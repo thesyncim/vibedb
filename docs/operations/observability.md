@@ -185,6 +185,15 @@ node-log syncs, checkpoints, local/remote dispatch, read authority, and storage
 folds into `<node-dir>/rf3-diagnostics.json`. For migration pacing counters,
 run [`vibedb cluster status --profile <profile> --operation <id> --json`](migration.md#observability-and-timeouts).
 
+## What doctor does not check
+
+`vibedb cluster doctor` returns `OK` for any check whose backing metrics or `/status` fields are absent, so a clean exit code `0` does not verify every condition its check names suggest:
+
+- **Per-group quorum and leadership balance**: the runtime exports aggregate `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total`, and `vibedb_txn_recovery_stuck` gauges, not the per-group `vibedb_raft_*` metrics (`vibedb_raft_groups_without_leader`, `vibedb_raft_quorum_lost_groups`, `vibedb_raft_under_replicated_groups`, `vibedb_raft_leader_groups`, `vibedb_raft_leaders`, `vibedb_raft_group_leader`). Those checks only evaluate if a target serves a `/status` JSON payload with `raft_groups` or `leader_count`.
+- **Backup recency**: the runtime does not export `vibedb_backup_last_success_timestamp_seconds` or `vibedb_backup_faults_total`. `wal_backup` checks the exported `vibedb_pitr_*` archive lag, gap, flush-failure, and retention-ceiling metrics; backup freshness is only evaluated when a target serves `/status` with `last_backup_time`.
+
+Verify quorum and backups directly with `vibedb cluster nodes` and `vibedb-gateway backup-repository list` / `verify`.
+
 ## Interpretation rules
 
 - Metrics do **not** represent a simultaneous cluster-wide snapshot; each remote member sample carries its own collection timestamp and saturating `uint64` aggregate.

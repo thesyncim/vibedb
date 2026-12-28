@@ -110,7 +110,7 @@ development DDL prepared table="employees"; reloading 3 nodes
 | --- | --- |
 | `Connection refused` | The supervisor has not printed its ready line, or you connected to another port. |
 | `server closed the connection unexpectedly` | You connected to the address on the ready line. That is the native endpoint. Use the `--pg-listen` address. |
-| `INSERT` fails with `53100` and `disk free-space floor breached`, while `CREATE TABLE` succeeds | The volume holding the root is at least 92% used or has under 256 MiB free, the nodes' [disk hard reserve](../reference/limits.md#before-starting-the-process). `cluster dev` has no option to change it. Free space, or put `--root` on another volume. |
+| `CREATE TABLE` or `INSERT` fails with `53100` | The volume holding the root is at least 92% used or has under 256 MiB free, the nodes' [disk hard reserve](../reference/limits.md#before-starting-the-process). Free space, or put `--root` on another volume. To change the thresholds on a disposable cluster, pass `--node-disk-hard-reserve-pct`, `--node-disk-soft-pressure-pct` or `--node-disk-min-free-bytes` on every start; the root does not retain them. |
 
 A `CREATE TABLE` that fails (for example while its Raft group is being provisioned) leaves no partial state behind; its name remains available, subsequent `CREATE TABLE` statements succeed, and the cluster restarts cleanly.
 
@@ -166,7 +166,7 @@ $ curl -s http://127.0.0.1:9090/readyz
 
 ### Read-authority policy
 
-On Linux, a newly created RF3 root enables quorum read authority by default, allowing a leader to serve strong reads without a Raft round while holding a grant of at most 5 seconds measured on `CLOCK_BOOTTIME`. Because macOS lacks a qualified elapsed clock, every strong read there confirms leadership via `ReadIndex`. The root persists whichever policy was chosen; see [reads, leases and time](../design/reads-and-time.md#read-authority) for details.
+On Linux, a newly created RF3 root enables quorum read authority by default, allowing a leader to serve strong reads without a Raft round while holding a grant of at most 500 ms measured on `CLOCK_BOOTTIME`. Roots created under the earlier policy 1 keep its 5-second grant. Because macOS lacks a qualified elapsed clock, every strong read there confirms leadership via `ReadIndex`. The root persists whichever policy was chosen; see [reads, leases and time](../design/reads-and-time.md#read-authority) for details.
 
 To force `ReadIndex` on Linux as well, pass `--read-authority=false` on the initial start. Passing `--read-authority=true` on macOS fails with `explicit read authority requires a qualified elapsed clock`. Omit the flag on subsequent restarts, because passing a value that conflicts with the root fails with `read authority flag differs from retained cluster policy`.
 

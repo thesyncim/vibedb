@@ -11,7 +11,18 @@ Consult this guide when sizing cluster nodes, tuning admission budgets, or diagn
 
 ## Admission watermarks (`ResourceGuard`)
 
-At startup, the gateway, `serve-node`, and `serve-rf3` validate listener caps against `RLIMIT_NOFILE`. They refuse new work when memory exceeds `-max-memory-bytes` (defaulting to 90% of any finite cgroup limit) or when free space on `-disk-watermark-path` drops below `-min-free-disk-bytes`; the disk threshold governs admission only. A finite memory bound logs a detailed plan at startup dividing that bound across the shares below:
+At startup, the gateway, `serve-node`, and `serve-rf3` validate listener caps against `RLIMIT_NOFILE`. They then refuse new work at a memory or disk threshold. Disk thresholds govern admission only; reads continue.
+
+| Process | Threshold | Default | Refused work |
+| --- | --- | --- | --- |
+| All three | `-max-memory-bytes` | 90% of a finite cgroup limit | New requests |
+| Gateway | `-min-free-disk-bytes` on `-disk-watermark-path` | `0` (disabled) | New requests |
+| `serve-node`, `serve-rf3` | Soft tier: `-disk-soft-pressure-pct`, or free space below twice `-disk-min-free-bytes` | 85% used, or under 512 MiB free | Bulk and backup writes |
+| `serve-node`, `serve-rf3` | Hard tier: `-disk-hard-reserve-pct`, or free space below `-disk-min-free-bytes` | 92% used, or under 256 MiB free | User writes and DDL that consumes space, with SQLSTATE `53100` |
+
+At the hard tier, `DROP TABLE`, `DROP INDEX`, `TRUNCATE`, and `ALTER TABLE` statements that only drop columns or constraints stay admitted so that an operator can free space with DDL. On the shard commands, `-min-free-disk-bytes` is a legacy alias for `-disk-min-free-bytes`. See [before starting the process](../reference/limits.md#before-starting-the-process) for every flag.
+
+A finite memory bound logs a plan at startup that divides the bound across these shares:
 
 | Share | What happens under pressure |
 | --- | --- |
@@ -31,7 +42,7 @@ Compare `vibedb_memory_page_cache_grants_over_share_bytes` against actual RSS: t
 | Resource | Default / limit | Scope |
 | --- | ---: | --- |
 | Group replicas per node | 64 (checked-in manifests) | Physical node (3 internal + tables + split children) |
-| Shared node log | 32 MiB segments, 20 MiB max wave | Physical node (segments reclaim after checkpoint) |
+| Shared node log | 24 MiB segments, 17 MiB + 16 B max wave | Physical node (segments reclaim after checkpoint) |
 | Per-group WAL (standalone) | 256 MiB file, 80 MiB record, 128 MiB live (max 4 GiB / 96 MiB / 2 GiB) | Group replica |
 | RF3 native in-flight frames | 112 MiB (40 MiB worst-case SQL reservation) | Shard process |
 | Native read in-flight bytes | 256 MiB | Frontend |
@@ -60,8 +71,15 @@ Repeat this calculation for the largest writes your workload runs concurrently. 
 
 Leaf fill directly governs how many leaves, bytes on disk, and split checkpoints a table requires. Time-ordered keys pack each compact leaf close to its cap: a batch whose new keys all sort after a full leaf's last row splits at a prefix that leaves the page within 1% of full. Other insert patterns split a full leaf into equal-weight ranges that subsequently refill, so random-key tables typically operate between half full and full ([format](../format.md#page-envelope-and-table-graph)).
 
-`TestRandomKeyBatchIngestReport` in `store/durable` measures this. With 1,000
-operations that each write three fresh 40-byte keys and one fixed key (3,001
+`TestRandomKeyBatchIngestReport` in `store/durable` measures this. The test is
+skipped unless `VIBEDB_RANDOM_INGEST_REPORT` sets the operation count:
+
+```sh
+VIBEDB_RANDOM_INGEST_REPORT=1000 go test -count=1 -v \
+  -run '^TestRandomKeyBatchIngestReport$' ./store/durable
+```
+
+With 1,000 operations that each write three fresh 40-byte keys and one fixed key (3,001
 rows of 96-byte constant values or overflow references; one leaf caps at
 about 1,230 rows), random keys end in 4 leaves of 736 to 770 rows, about 60%
 of that cap, after 3 splits. Ascending keys that sort after every existing
@@ -76,16 +94,20 @@ such a group member split 449 times and leave a median of 3 rows per leaf.
 | Listener | Max connections | Concurrent TLS handshakes |
 | --- | ---: | ---: |
 | Frontend native client | 1,024 | 64 |
-| RF3 native service | 64 | 16 |
-| Replica control | 32 | 8 |
+| RF3 native service | 512 | 64 |
+| Replica control | 256 | 32 |
+| Retired-source control | 32 | 8 |
 | Frontend → shard pool (each) | 4,096 | 64 |
 | Loopback dev `pgwire` | 16 | — |
 
 Size host `ulimit -n` well above the sum across processes on the machine. Moving
-a shard of size $S$ takes at least `S / 32 MiB/s` on network alone (longer
+a shard of size `S` takes at least `S / 32 MiB/s` on network alone (longer
 under foreground pressure backoff, down to 12.5% rate). See
 [defaults and limits](../reference/limits.md) for the complete table.
 
 ## Source map
 
-- [cmd/vibedb-shard/rf3_manifest.go](../../cmd/vibedb-shard/rf3_manifest.go) · [internal/resourceguard/](../../internal/resourceguard/) · [internal/migrationbudget/budget.go](../../internal/migrationbudget/budget.go)
+- Listener defaults: [cmd/vibedb-shard/serve_rf3.go](../../cmd/vibedb-shard/serve_rf3.go)
+- Group and WAL bounds: [cmd/vibedb-shard/rf3_manifest.go](../../cmd/vibedb-shard/rf3_manifest.go), [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go)
+- Memory and disk admission: [internal/resourceguard/](../../internal/resourceguard/), [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
+- Migration budget: [internal/migrationbudget/budget.go](../../internal/migrationbudget/budget.go)
