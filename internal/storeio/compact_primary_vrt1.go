@@ -189,6 +189,38 @@ type VRT1StripeScratch struct {
 	colDir     []uint32
 }
 
+// ClearBorrowed drops borrowed views into index and input buffers while
+// keeping owned scratch slices for zero-allocation reuse.
+func (s *VRT1StripeScratch) ClearBorrowed() {
+	clear(s.texts[:cap(s.texts)])
+	s.texts = s.texts[:0]
+	s.alpView = ALPView{}
+	s.structCol = StructuralColumn{}
+	clear(s.structural.fsst.sample[:cap(s.structural.fsst.sample)])
+	s.structural.fsst.sample = s.structural.fsst.sample[:0]
+	s.structural.fsst.hintBody = nil
+}
+
+// RetainedBytes reports the approximate capacity held by owned scratch slices
+// so callers can enforce pool retention budgets.
+func (s *VRT1StripeScratch) RetainedBytes() int {
+	return 8*(cap(s.ints)+cap(s.floats)) +
+		24*cap(s.texts) +
+		cap(s.packed) + cap(s.dictBuf) + cap(s.dictCodes) + cap(s.altBuf) +
+		4*(cap(s.dictOffs)+cap(s.dictEnds)+cap(s.colDir)) +
+		8*(cap(s.alp.encoded)+cap(s.alp.deltas)+cap(s.alp.excBits)+cap(s.alp.decWork)) +
+		4*cap(s.alp.excPos) + 2*cap(s.alp.excLens) +
+		cap(s.alp.excBytes) + cap(s.alp.packed) + cap(s.alp.bestBuf) +
+		cap(s.structural.rawBuf) + cap(s.structural.candBuf) +
+		8*cap(s.structural.tsValues) +
+		cap(s.structural.uuidRaws) + cap(s.structural.uuidBits) + cap(s.structural.ipRaws) +
+		8*cap(s.structural.decodeEnds) +
+		24*cap(s.structural.fsst.sample) + cap(s.structural.fsst.compBuf) + 8*cap(s.structural.fsst.compLens) +
+		8*(cap(s.structural.alp.encoded)+cap(s.structural.alp.deltas)+cap(s.structural.alp.excBits)+cap(s.structural.alp.decWork)) +
+		4*cap(s.structural.alp.excPos) + 2*cap(s.structural.alp.excLens) +
+		cap(s.structural.alp.excBytes) + cap(s.structural.alp.packed) + cap(s.structural.alp.bestBuf)
+}
+
 // CompactVRT1Stripe is a validated, zero-copy reader over a VRS1 stripe.
 type CompactVRT1Stripe struct {
 	src      []byte
