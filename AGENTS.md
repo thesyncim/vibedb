@@ -46,11 +46,37 @@ command.
   [sql_path_comparison_test.go](query/sql_path_comparison_test.go), including
   embedded `tin.TextScratch`).
 - **Bounded reuse without wiping hot scratch:** Use `internal/memlife`
-  (`Pool[T]`, `BytePool`, `OffHeapSlab`) instead of raw `sync.Pool`. Separate
-  `Clear()` (drop borrowed references, keep warm capacity across calls) from
-  `ResetBounded(maxBytes)` (drop only individual oversized buffers on pool
-  return); never call an unconditional full-struct `Reset()` inside a hot
-  per-scan or per-page defer.
+  (`Pool[T]`, `BytePool`, `OffHeapSlab`, `TieredSlab`, `ByteVec`) instead of raw
+  `sync.Pool`. Separate `Clear()` (drop borrowed references, keep warm capacity
+  across calls) from `ResetBounded(maxBytes)` (drop only individual oversized
+  buffers on pool return); never call an unconditional full-struct `Reset()`
+  inside a hot per-scan or per-page defer.
+
+## Canonical zero-cost abstractions and complexity rules
+
+Reuse these canonical pure-Go, zero-`unsafe` packages instead of hand-rolling
+duplicated containers, probing loops, or slab wrappers:
+
+- **Byte/string-keyed tables:** Use `internal/bytemap` (`Table[V]`,
+  `BytesTable`, `Set`, `OrderedSlab`). Do not write bespoke byte/string hash
+  tables.
+- **Integer-keyed maps and sets:** Use `internal/flatmap` (`Table[K, V]`,
+  `Set[K]`, `SmallSet[K]`). Do not write bespoke open-addressed probing loops.
+  Use `SmallSet[K]` when common cardinality is `<= 8` to stay stack-allocated
+  with transparent spill to `Set[K]`.
+- **Off-heap buffers, packed vectors, and bounded pools:**
+  - Use `internal/memlife.TieredSlab` + value-typed `SlabLease` for transient
+    off-heap buffers (`>= 64 KiB`) with size-classed slabs, automatic mmap spill,
+    and safe Go-heap fallback.
+  - Use `internal/memlife.ByteVec` for pointer-free packed byte vectors instead
+    of `[][]byte` or `[]string`.
+  - Use `internal/memlife.Pool[T]` for bounded `sync.Pool` reuse.
+  - Use `internal/scratchlease.Pool[T]` for cache-line-padded lock-free
+    fixed-slot leases.
+- **Multi-phase operation decomposition:** Decompose complex multi-phase
+  operations (commit, DDL lowering, B-tree topology/relocation, binary container
+  decoding) into explicit stack-allocated phase helpers (`<= ~120` lines per
+  phase) with zero heap-escaping closures and zero interface boxing.
 - **Clear memory lifecycle and reuse:** Every buffer, arena, scratch struct,
   and borrowed view must have one clear owner, an explicit `Reset` / `Release`
   / `Close` boundary, and a bounded retention cap checked before growing:
