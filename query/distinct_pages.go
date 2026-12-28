@@ -92,7 +92,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 		}
 		d.keyScratch = key
 		hash := keyhash.Bytes(key)
-		_, pos, found := g.slab.index.lookupBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
+		_, pos, found := g.slab.index.lookupSlabBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
 		if found {
 			continue
 		}
@@ -105,7 +105,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 				return err
 			}
 			g.slab.configure(d.visibleCount, 0)
-			_, pos, _ = g.slab.index.lookupBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
+			_, pos, _ = g.slab.index.lookupSlabBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
 		}
 		valOff := uint64(len(g.slab.valData))
 		if valOff > math.MaxUint32 {

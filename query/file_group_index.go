@@ -73,11 +73,14 @@ func (t *fileGroupIndex) lookupBytesHash(
 	return id, ok
 }
 
-// lookupBytesSlot probes for key using its precomputed keyhash. On a miss, pos
-// is the first unoccupied slot in the current table (valid for insertAt while
-// t.count < t.limit and no other mutation occurs).
 func (t *fileGroupIndex) lookupBytesSlot(
 	key []byte, hash uint32, groups []fileGroup,
+) (id int, pos uint, ok bool) {
+	return t.lookupStringSlot(string(key), hash, groups)
+}
+
+func (t *fileGroupIndex) lookupSlabBytesSlot(
+	key []byte, hash uint32, descs []noscanGroupDesc, keyData []byte,
 ) (id int, pos uint, ok bool) {
 	slots := t.slots
 	if len(slots) == 0 {
@@ -94,27 +97,12 @@ func (t *fileGroupIndex) lookupBytesSlot(
 	for {
 		base := g * swissGroupWidth
 		grp := (*[16]byte)(ctrl[base:])
-		if swissUseSparseSWAR {
-			m0, m1 := swissMatchH2Sparse(grp, h2)
-			for ; m0 != 0; m0 &= m0 - 1 {
-				cand := base + uint(bits.TrailingZeros64(m0)>>3)
-				s := slots[cand]
-				if s.hash == hash && string(key) == groups[s.groupID].key {
-					return int(s.groupID), cand, true
-				}
-			}
-			for ; m1 != 0; m1 &= m1 - 1 {
-				cand := base + 8 + uint(bits.TrailingZeros64(m1)>>3)
-				s := slots[cand]
-				if s.hash == hash && string(key) == groups[s.groupID].key {
-					return int(s.groupID), cand, true
-				}
-			}
-		} else {
-			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-				cand := base + uint(bits.TrailingZeros16(matches))
-				s := slots[cand]
-				if s.hash == hash && string(key) == groups[s.groupID].key {
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + uint(bits.TrailingZeros16(matches))
+			s := slots[cand]
+			if s.hash == hash {
+				d := descs[s.groupID]
+				if string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen]) {
 					return int(s.groupID), cand, true
 				}
 			}

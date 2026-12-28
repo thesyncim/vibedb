@@ -216,7 +216,7 @@ func TestAggregateAndDistinctSlabsScaleAndGC(t *testing.T) {
 	slab.configure(1, 2)
 	var scratch [2]aggAcc
 	for i := range n {
-		_, pos, found := slab.index.lookupBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
+		_, pos, found := slab.index.lookupSlabBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
 		if found {
 			t.Fatalf("unexpected duplicate %d", i)
 		}
@@ -268,7 +268,7 @@ func BenchmarkNoscanAggregateSlab(b *testing.B) {
 			slab.reset()
 			slab.configure(1, 2)
 			for i := range n {
-				id, pos, found := slab.index.lookupBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
+				id, pos, found := slab.index.lookupSlabBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
 				if !found {
 					valOff := uint32(len(slab.valData))
 					slab.valData = appendSlabScalar(slab.valData, scalar{kind: kindString, sval: keyStr[i]})

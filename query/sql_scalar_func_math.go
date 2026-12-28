@@ -14,8 +14,14 @@ func (r *statementScalar) evalMathFunc(
 	argc int,
 	arena *[]byte,
 ) (statementScalarValue, error) {
+	finiteFloat := func(res float64) (statementScalarValue, error) {
+		if math.IsNaN(res) || math.IsInf(res, 0) {
+			return statementScalarValue{}, ErrScalarNumericRange
+		}
+		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+	}
 	switch name {
-	case "ceil", "ceiling":
+	case "ceil", "ceiling", "floor":
 		if argc == 1 {
 			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
 				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
@@ -24,20 +30,13 @@ func (r *statementScalar) evalMathFunc(
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
+		}
+		if name == "floor" {
+			return statementScalarValue{value: arenaFloatScalar(arena, math.Floor(n))}, nil
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Ceil(n))}, nil
-	case "floor":
-		if argc == 1 {
-			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
-			}
-		}
-		n, err := r.requireOneNumber(name, argIdx)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, math.Floor(n))}, nil
-	case "round":
+	case "round", "trunc":
+		doRound := name == "round"
 		if argc == 1 {
 			arg0 := r.values[argIdx[0]]
 			if arg0.value.kind == kindNumber && arg0.value.isInt {
@@ -47,33 +46,8 @@ func (r *statementScalar) evalMathFunc(
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			return statementScalarValue{value: arenaFloatScalar(arena, math.Round(n))}, nil
-		}
-		if argc == 2 {
-			n, err := requireNumberArg(name, r.values[argIdx[0]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			scale, err := requireNumberArg(name, r.values[argIdx[1]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			res, err := roundOrTruncScale(n, scale, true)
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
-		}
-		return statementScalarValue{}, fmt.Errorf("%w: round takes 1 or 2 arguments", ErrScalarType)
-	case "trunc":
-		if argc == 1 {
-			arg0 := r.values[argIdx[0]]
-			if arg0.value.kind == kindNumber && arg0.value.isInt {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
-			}
-			n, err := requireNumberArg(name, arg0)
-			if err != nil {
-				return statementScalarValue{}, err
+			if doRound {
+				return statementScalarValue{value: arenaFloatScalar(arena, math.Round(n))}, nil
 			}
 			return statementScalarValue{value: arenaFloatScalar(arena, math.Trunc(n))}, nil
 		}
@@ -86,13 +60,13 @@ func (r *statementScalar) evalMathFunc(
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			res, err := roundOrTruncScale(n, scale, false)
+			res, err := roundOrTruncScale(n, scale, doRound)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
 			return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
 		}
-		return statementScalarValue{}, fmt.Errorf("%w: trunc takes 1 or 2 arguments", ErrScalarType)
+		return statementScalarValue{}, fmt.Errorf("%w: %s takes 1 or 2 arguments", ErrScalarType, name)
 	case "power", "pow":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
@@ -105,11 +79,7 @@ func (r *statementScalar) evalMathFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		res := math.Pow(a, b)
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+		return finiteFloat(math.Pow(a, b))
 	case "sqrt":
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
@@ -141,11 +111,7 @@ func (r *statementScalar) evalMathFunc(
 		if b == 0 {
 			return statementScalarValue{}, ErrScalarDivisionByZero
 		}
-		res := math.Mod(a, b)
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+		return finiteFloat(math.Mod(a, b))
 	case "sign":
 		if argc == 1 {
 			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
@@ -177,11 +143,7 @@ func (r *statementScalar) evalMathFunc(
 		if n <= 0 {
 			return statementScalarValue{}, ErrScalarNumericRange
 		}
-		res := math.Log(n)
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+		return finiteFloat(math.Log(n))
 	case "log", "log10":
 		if argc == 1 {
 			n, err := requireNumberArg(name, r.values[argIdx[0]])
@@ -191,11 +153,7 @@ func (r *statementScalar) evalMathFunc(
 			if n <= 0 {
 				return statementScalarValue{}, ErrScalarNumericRange
 			}
-			res := math.Log10(n)
-			if math.IsNaN(res) || math.IsInf(res, 0) {
-				return statementScalarValue{}, ErrScalarNumericRange
-			}
-			return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+			return finiteFloat(math.Log10(n))
 		}
 		if argc == 2 && name == "log" {
 			base, err := requireNumberArg(name, r.values[argIdx[0]])
@@ -209,11 +167,7 @@ func (r *statementScalar) evalMathFunc(
 			if base <= 0 || base == 1 || val <= 0 {
 				return statementScalarValue{}, ErrScalarNumericRange
 			}
-			res := math.Log(val) / math.Log(base)
-			if math.IsNaN(res) || math.IsInf(res, 0) {
-				return statementScalarValue{}, ErrScalarNumericRange
-			}
-			return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+			return finiteFloat(math.Log(val) / math.Log(base))
 		}
 		return statementScalarValue{}, fmt.Errorf("%w: %s invalid argument count", ErrScalarType, name)
 	case "exp":
@@ -221,67 +175,41 @@ func (r *statementScalar) evalMathFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		res := math.Exp(n)
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return statementScalarValue{}, ErrScalarNumericRange
-		}
-		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+		return finiteFloat(math.Exp(n))
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
 }
 
 func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
+	roundOp := math.Trunc
+	if doRound {
+		roundOp = math.Round
+	}
 	sc := math.Trunc(scale)
 	if sc == 0 {
-		if doRound {
-			return math.Round(n), nil
-		}
-		return math.Trunc(n), nil
+		return roundOp(n), nil
 	}
-	if sc < 0 {
-		neg := -sc
-		var pow float64
-		if neg < float64(len(pow10Exact)) {
-			pow = pow10Exact[int(neg)]
-		} else {
-			pow = math.Pow(10, neg)
-		}
-		if math.IsInf(pow, 0) {
-			// Huge negative scale: rounds/truncates to 0.
-			return 0, nil
-		}
-		scaled := n / pow
-		var res float64
-		if doRound {
-			res = math.Round(scaled) * pow
-		} else {
-			res = math.Trunc(scaled) * pow
-		}
-		if math.IsNaN(res) || math.IsInf(res, 0) {
-			return 0, ErrScalarNumericRange
-		}
-		return res, nil
-	}
-	var pow float64
-	if sc < float64(len(pow10Exact)) {
-		pow = pow10Exact[int(sc)]
-	} else {
-		pow = math.Pow(10, sc)
+	absSc := math.Abs(sc)
+	pow := math.Pow(10, absSc)
+	if absSc < float64(len(pow10Exact)) {
+		pow = pow10Exact[int(absSc)]
 	}
 	if math.IsInf(pow, 0) {
-		// Huge positive scale: float64 already has fewer fractional digits.
-		return n, nil
-	}
-	scaled := n * pow
-	if math.IsInf(scaled, 0) {
+		if sc < 0 {
+			return 0, nil
+		}
 		return n, nil
 	}
 	var res float64
-	if doRound {
-		res = math.Round(scaled) / pow
+	if sc < 0 {
+		res = roundOp(n/pow) * pow
 	} else {
-		res = math.Trunc(scaled) / pow
+		scaled := n * pow
+		if math.IsInf(scaled, 0) {
+			return n, nil
+		}
+		res = roundOp(scaled) / pow
 	}
 	if math.IsNaN(res) || math.IsInf(res, 0) {
 		return 0, ErrScalarNumericRange

@@ -58,146 +58,7 @@ func appendLower(
 	intermediate *intermediateBudget,
 	charge *int64,
 ) (string, error) {
-	b := byteview.Bytes(s)
-	var orAll, upperMask uint64
-	i := 0
-	for ; i+16 <= len(b); i += 16 {
-		w0 := binary.LittleEndian.Uint64(b[i:])
-		w1 := binary.LittleEndian.Uint64(b[i+8:])
-		orAll |= w0 | w1
-		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'A' <= byte <= 'Z'.
-		upperMask |= ((w0 + 0x3f3f3f3f3f3f3f3f) ^ (w0 + 0x2525252525252525)) |
-			((w1 + 0x3f3f3f3f3f3f3f3f) ^ (w1 + 0x2525252525252525))
-	}
-	for ; i+8 <= len(b); i += 8 {
-		w := binary.LittleEndian.Uint64(b[i:])
-		orAll |= w
-		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'A' <= byte <= 'Z'.
-		upperMask |= (w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)
-	}
-	if orAll&swarHighBits == 0 {
-		needsChange := upperMask&swarHighBits != 0
-		nonASCIIIdx := -1
-		for ; i < len(b); i++ {
-			c := b[i]
-			if c >= utf8.RuneSelf {
-				nonASCIIIdx = i
-				break
-			}
-			if c >= 'A' && c <= 'Z' {
-				needsChange = true
-			}
-		}
-		if nonASCIIIdx < 0 {
-			if !needsChange {
-				return s, nil
-			}
-			if err := intermediate.reserveScalarArena(charge, arena, int64(len(b)), "scalar lower workspace"); err != nil {
-				return "", err
-			}
-			growScalarArena(arena, len(b))
-			start := len(*arena)
-			dst := (*arena)[start : start+len(b)]
-			j := 0
-			for ; j+16 <= len(b); j += 16 {
-				w0 := binary.LittleEndian.Uint64(b[j:])
-				w1 := binary.LittleEndian.Uint64(b[j+8:])
-				m0 := ((w0 + 0x3f3f3f3f3f3f3f3f) ^ (w0 + 0x2525252525252525)) & swarHighBits
-				m1 := ((w1 + 0x3f3f3f3f3f3f3f3f) ^ (w1 + 0x2525252525252525)) & swarHighBits
-				binary.LittleEndian.PutUint64(dst[j:], w0|(m0>>2))
-				binary.LittleEndian.PutUint64(dst[j+8:], w1|(m1>>2))
-			}
-			for ; j+8 <= len(b); j += 8 {
-				w := binary.LittleEndian.Uint64(b[j:])
-				mask := ((w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)) & swarHighBits
-				binary.LittleEndian.PutUint64(dst[j:], w|(mask>>2))
-			}
-			for ; j < len(b); j++ {
-				c := b[j]
-				if c >= 'A' && c <= 'Z' {
-					c += 'a' - 'A'
-				}
-				dst[j] = c
-			}
-			*arena = (*arena)[:start+len(b)]
-			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
-		}
-	}
-	return appendLowerSlowUTF8(arena, s, intermediate, charge)
-}
-
-func appendLowerSlowUTF8(
-	arena *[]byte,
-	s string,
-	intermediate *intermediateBudget,
-	charge *int64,
-) (string, error) {
-	needsChange := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= utf8.RuneSelf {
-			need := int64(i)
-			for j := i; j < len(s); {
-				b := s[j]
-				if b < utf8.RuneSelf {
-					need++
-					j++
-					continue
-				}
-				ch, size := utf8.DecodeRuneInString(s[j:])
-				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToLower(ch))))
-				j += size
-			}
-			if err := intermediate.reserveScalarArena(charge, arena, need, "scalar lower workspace"); err != nil {
-				return "", err
-			}
-			growScalarArena(arena, int(need))
-			start := len(*arena)
-			*arena = append(*arena, s[:i]...)
-			if needsChange {
-				dst := (*arena)[start : start+i]
-				for j := range dst {
-					if dst[j] >= 'A' && dst[j] <= 'Z' {
-						dst[j] += 'a' - 'A'
-					}
-				}
-			}
-			for i < len(s) {
-				b := s[i]
-				if b < utf8.RuneSelf {
-					if b >= 'A' && b <= 'Z' {
-						b += 'a' - 'A'
-					}
-					*arena = append(*arena, b)
-					i++
-					continue
-				}
-				ch, size := utf8.DecodeRuneInString(s[i:])
-				*arena = utf8.AppendRune(*arena, unicode.ToLower(ch))
-				i += size
-			}
-			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
-		}
-		if c >= 'A' && c <= 'Z' {
-			needsChange = true
-		}
-	}
-	if !needsChange {
-		return s, nil
-	}
-	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar lower workspace"); err != nil {
-		return "", err
-	}
-	growScalarArena(arena, len(s))
-	start := len(*arena)
-	*arena = append(*arena, s...)
-	dst := (*arena)[start:len(*arena)]
-	for i := range dst {
-		if dst[i] >= 'A' && dst[i] <= 'Z' {
-			dst[i] += 'a' - 'A'
-		}
-	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
+	return appendCase(arena, s, true, intermediate, charge)
 }
 
 func appendUpper(
@@ -206,25 +67,39 @@ func appendUpper(
 	intermediate *intermediateBudget,
 	charge *int64,
 ) (string, error) {
+	return appendCase(arena, s, false, intermediate, charge)
+}
+
+func appendCase(
+	arena *[]byte,
+	s string,
+	lower bool,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	b := byteview.Bytes(s)
-	var orAll, lowerMask uint64
+	addHi, addLo := uint64(0x1f1f1f1f1f1f1f1f), uint64(0x0505050505050505)
+	loCh, hiCh := byte('a'), byte('z')
+	if lower {
+		addHi, addLo = 0x3f3f3f3f3f3f3f3f, 0x2525252525252525
+		loCh, hiCh = 'A', 'Z'
+	}
+	var orAll, caseMask uint64
 	i := 0
 	for ; i+16 <= len(b); i += 16 {
 		w0 := binary.LittleEndian.Uint64(b[i:])
 		w1 := binary.LittleEndian.Uint64(b[i+8:])
 		orAll |= w0 | w1
-		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'a' <= byte <= 'z'.
-		lowerMask |= ((w0 + 0x1f1f1f1f1f1f1f1f) ^ (w0 + 0x0505050505050505)) |
-			((w1 + 0x1f1f1f1f1f1f1f1f) ^ (w1 + 0x0505050505050505))
+		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff loCh <= byte <= hiCh.
+		caseMask |= ((w0 + addHi) ^ (w0 + addLo)) | ((w1 + addHi) ^ (w1 + addLo))
 	}
 	for ; i+8 <= len(b); i += 8 {
 		w := binary.LittleEndian.Uint64(b[i:])
 		orAll |= w
-		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'a' <= byte <= 'z'.
-		lowerMask |= (w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)
+		caseMask |= (w + addHi) ^ (w + addLo)
 	}
 	if orAll&swarHighBits == 0 {
-		needsChange := lowerMask&swarHighBits != 0
+		needsChange := caseMask&swarHighBits != 0
 		nonASCIIIdx := -1
 		for ; i < len(b); i++ {
 			c := b[i]
@@ -232,7 +107,7 @@ func appendUpper(
 				nonASCIIIdx = i
 				break
 			}
-			if c >= 'a' && c <= 'z' {
+			if c >= loCh && c <= hiCh {
 				needsChange = true
 			}
 		}
@@ -240,7 +115,11 @@ func appendUpper(
 			if !needsChange {
 				return s, nil
 			}
-			if err := intermediate.reserveScalarArena(charge, arena, int64(len(b)), "scalar upper workspace"); err != nil {
+			label := "scalar upper workspace"
+			if lower {
+				label = "scalar lower workspace"
+			}
+			if err := intermediate.reserveScalarArena(charge, arena, int64(len(b)), label); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, len(b))
@@ -250,20 +129,33 @@ func appendUpper(
 			for ; j+16 <= len(b); j += 16 {
 				w0 := binary.LittleEndian.Uint64(b[j:])
 				w1 := binary.LittleEndian.Uint64(b[j+8:])
-				m0 := ((w0 + 0x1f1f1f1f1f1f1f1f) ^ (w0 + 0x0505050505050505)) & swarHighBits
-				m1 := ((w1 + 0x1f1f1f1f1f1f1f1f) ^ (w1 + 0x0505050505050505)) & swarHighBits
-				binary.LittleEndian.PutUint64(dst[j:], w0&^(m0>>2))
-				binary.LittleEndian.PutUint64(dst[j+8:], w1&^(m1>>2))
+				m0 := ((w0 + addHi) ^ (w0 + addLo)) & swarHighBits
+				m1 := ((w1 + addHi) ^ (w1 + addLo)) & swarHighBits
+				if lower {
+					binary.LittleEndian.PutUint64(dst[j:], w0|(m0>>2))
+					binary.LittleEndian.PutUint64(dst[j+8:], w1|(m1>>2))
+				} else {
+					binary.LittleEndian.PutUint64(dst[j:], w0&^(m0>>2))
+					binary.LittleEndian.PutUint64(dst[j+8:], w1&^(m1>>2))
+				}
 			}
 			for ; j+8 <= len(b); j += 8 {
 				w := binary.LittleEndian.Uint64(b[j:])
-				mask := ((w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)) & swarHighBits
-				binary.LittleEndian.PutUint64(dst[j:], w&^(mask>>2))
+				mask := ((w + addHi) ^ (w + addLo)) & swarHighBits
+				if lower {
+					binary.LittleEndian.PutUint64(dst[j:], w|(mask>>2))
+				} else {
+					binary.LittleEndian.PutUint64(dst[j:], w&^(mask>>2))
+				}
 			}
 			for ; j < len(b); j++ {
 				c := b[j]
-				if c >= 'a' && c <= 'z' {
-					c -= 'a' - 'A'
+				if c >= loCh && c <= hiCh {
+					if lower {
+						c += 'a' - 'A'
+					} else {
+						c -= 'a' - 'A'
+					}
 				}
 				dst[j] = c
 			}
@@ -271,15 +163,33 @@ func appendUpper(
 			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 		}
 	}
-	return appendUpperSlowUTF8(arena, s, intermediate, charge)
+	return appendCaseSlowUTF8(arena, s, lower, intermediate, charge)
 }
 
-func appendUpperSlowUTF8(
+func appendCaseSlowUTF8(
 	arena *[]byte,
 	s string,
+	lower bool,
 	intermediate *intermediateBudget,
 	charge *int64,
 ) (string, error) {
+	loCh, hiCh := byte('a'), byte('z')
+	mapRune := unicode.ToUpper
+	label := "scalar upper workspace"
+	if lower {
+		loCh, hiCh = 'A', 'Z'
+		mapRune = unicode.ToLower
+		label = "scalar lower workspace"
+	}
+	mapASCII := func(c byte) byte {
+		if c >= loCh && c <= hiCh {
+			if lower {
+				return c + ('a' - 'A')
+			}
+			return c - ('a' - 'A')
+		}
+		return c
+	}
 	needsChange := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -293,10 +203,10 @@ func appendUpperSlowUTF8(
 					continue
 				}
 				ch, size := utf8.DecodeRuneInString(s[j:])
-				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToUpper(ch))))
+				need = saturatedBytes(need, int64(utf8.RuneLen(mapRune(ch))))
 				j += size
 			}
-			if err := intermediate.reserveScalarArena(charge, arena, need, "scalar upper workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, need, label); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, int(need))
@@ -305,35 +215,30 @@ func appendUpperSlowUTF8(
 			if needsChange {
 				dst := (*arena)[start : start+i]
 				for j := range dst {
-					if dst[j] >= 'a' && dst[j] <= 'z' {
-						dst[j] -= 'a' - 'A'
-					}
+					dst[j] = mapASCII(dst[j])
 				}
 			}
 			for i < len(s) {
 				b := s[i]
 				if b < utf8.RuneSelf {
-					if b >= 'a' && b <= 'z' {
-						b -= 'a' - 'A'
-					}
-					*arena = append(*arena, b)
+					*arena = append(*arena, mapASCII(b))
 					i++
 					continue
 				}
 				ch, size := utf8.DecodeRuneInString(s[i:])
-				*arena = utf8.AppendRune(*arena, unicode.ToUpper(ch))
+				*arena = utf8.AppendRune(*arena, mapRune(ch))
 				i += size
 			}
 			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 		}
-		if c >= 'a' && c <= 'z' {
+		if c >= loCh && c <= hiCh {
 			needsChange = true
 		}
 	}
 	if !needsChange {
 		return s, nil
 	}
-	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar upper workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), label); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, len(s))
@@ -341,9 +246,7 @@ func appendUpperSlowUTF8(
 	*arena = append(*arena, s...)
 	dst := (*arena)[start:len(*arena)]
 	for i := range dst {
-		if dst[i] >= 'a' && dst[i] <= 'z' {
-			dst[i] -= 'a' - 'A'
-		}
+		dst[i] = mapASCII(dst[i])
 	}
 	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
@@ -817,6 +720,24 @@ func appendInitcap(
 	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
+func translateRune(ch rune, from, to string) (rune, bool) {
+	fi := 0
+	for _, fc := range from {
+		if fc == ch {
+			ti := 0
+			for _, tc := range to {
+				if ti == fi {
+					return tc, true
+				}
+				ti++
+			}
+			return 0, false
+		}
+		fi++
+	}
+	return ch, true
+}
+
 func appendTranslate(
 	arena *[]byte,
 	s, from, to string,
@@ -836,7 +757,7 @@ func appendTranslate(
 		for i := range tbl {
 			tbl[i] = -1
 		}
-		for i := 0; i < len(from); i++ {
+		for i := range len(from) {
 			ch := from[i]
 			if tbl[ch] != -1 {
 				continue
@@ -847,14 +768,10 @@ func appendTranslate(
 				tbl[ch] = -2
 			}
 		}
-		for i := 0; i < len(s); i++ {
-			mapped := tbl[s[i]]
-			if mapped == -2 {
-				continue
-			}
-			if mapped >= 0 {
+		for i := range len(s) {
+			if mapped := tbl[s[i]]; mapped >= 0 {
 				*arena = append(*arena, byte(mapped))
-			} else {
+			} else if mapped == -1 {
 				*arena = append(*arena, s[i])
 			}
 		}
@@ -862,26 +779,8 @@ func appendTranslate(
 	}
 	var need int64
 	for _, ch := range s {
-		matchIdx := -1
-		fi := 0
-		for _, fc := range from {
-			if fc == ch {
-				matchIdx = fi
-				break
-			}
-			fi++
-		}
-		if matchIdx < 0 {
-			need = saturatedBytes(need, int64(utf8.RuneLen(ch)))
-			continue
-		}
-		ti := 0
-		for _, tc := range to {
-			if ti == matchIdx {
-				need = saturatedBytes(need, int64(utf8.RuneLen(tc)))
-				break
-			}
-			ti++
+		if out, keep := translateRune(ch, from, to); keep {
+			need = saturatedBytes(need, int64(utf8.RuneLen(out)))
 		}
 	}
 	if err := intermediate.reserveScalarArena(charge, arena, need, "scalar translate workspace"); err != nil {
@@ -890,32 +789,8 @@ func appendTranslate(
 	growScalarArena(arena, int(need))
 	start := len(*arena)
 	for _, ch := range s {
-		matchIdx := -1
-		fi := 0
-		for _, fc := range from {
-			if fc == ch {
-				matchIdx = fi
-				break
-			}
-			fi++
-		}
-		if matchIdx < 0 {
-			*arena = utf8.AppendRune(*arena, ch)
-			continue
-		}
-		ti := 0
-		found := false
-		for _, tc := range to {
-			if ti == matchIdx {
-				*arena = utf8.AppendRune(*arena, tc)
-				found = true
-				break
-			}
-			ti++
-		}
-		if !found {
-			// Deleted rune (matchIdx >= len(to runes)).
-			continue
+		if out, keep := translateRune(ch, from, to); keep {
+			*arena = utf8.AppendRune(*arena, out)
 		}
 	}
 	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil

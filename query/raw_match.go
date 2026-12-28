@@ -96,6 +96,19 @@ func rawTopLevelScalars(
 	dst [][]vibejson.RawValue,
 	row int,
 ) bool {
+	return rawTopLevelScalarsFiltered(src, paths, -1, -1, dst, row)
+}
+
+// rawTopLevelScalarsFiltered extracts one row of simple top-level paths from a
+// validated JSON object without building a structural tape. Paths matching
+// innerJoinSlot or skipCol are ignored (pass -1 to disable either filter).
+func rawTopLevelScalarsFiltered(
+	src []byte,
+	paths []compiledPath,
+	innerJoinSlot, skipCol int,
+	dst [][]vibejson.RawValue,
+	row int,
+) bool {
 	i := rawSkipSpace(src, 0)
 	if i >= len(src) || src[i] != '{' {
 		return false
@@ -129,27 +142,32 @@ func rawTopLevelScalars(
 		}
 		key := src[keyStart+1 : keyEnd-1]
 		value := vibejson.RawValue{Src: src[valueStart:valueEnd]}
-		switch len(paths) {
-		case 1:
-			if rawEqualString(key, paths[0].name) {
-				dst[0][row] = value
+		if innerJoinSlot < 0 && skipCol < 0 && len(paths) <= 3 {
+			switch len(paths) {
+			case 1:
+				if rawEqualString(key, paths[0].name) {
+					dst[0][row] = value
+				}
+			case 2:
+				if rawEqualString(key, paths[0].name) {
+					dst[0][row] = value
+				} else if rawEqualString(key, paths[1].name) {
+					dst[1][row] = value
+				}
+			case 3:
+				if rawEqualString(key, paths[0].name) {
+					dst[0][row] = value
+				} else if rawEqualString(key, paths[1].name) {
+					dst[1][row] = value
+				} else if rawEqualString(key, paths[2].name) {
+					dst[2][row] = value
+				}
 			}
-		case 2:
-			if rawEqualString(key, paths[0].name) {
-				dst[0][row] = value
-			} else if rawEqualString(key, paths[1].name) {
-				dst[1][row] = value
-			}
-		case 3:
-			if rawEqualString(key, paths[0].name) {
-				dst[0][row] = value
-			} else if rawEqualString(key, paths[1].name) {
-				dst[1][row] = value
-			} else if rawEqualString(key, paths[2].name) {
-				dst[2][row] = value
-			}
-		default:
+		} else {
 			for col := range paths {
+				if col == skipCol || (innerJoinSlot >= 0 && paths[col].join == innerJoinSlot) {
+					continue
+				}
 				if rawEqualString(key, paths[col].name) {
 					dst[col][row] = value
 					break

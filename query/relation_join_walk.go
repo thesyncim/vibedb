@@ -116,282 +116,84 @@ func (j *statementRelationJoin) walkStage(
 	}
 
 	probeRightSide := stage.ref.Join == sqlast.JoinRight || (stage.ref.Join == sqlast.JoinInner && !buildRight && len(stage.keys) != 0)
-	if probeRightSide {
-		if len(stage.keys) == 0 {
-			for rrow := 0; rrow < right.rows; rrow++ {
-				if err := cancel.checkpoint(rrow); err != nil {
-					return pairs, err
-				}
-				found := false
-				for lrow := 0; lrow < left.rows; lrow++ {
-					ok, err := evalResidual(lrow, rrow)
-					if err != nil {
-						return pairs, err
-					}
-					if !ok {
-						continue
-					}
-					found = true
-					if err := emit(lrow, rrow); err != nil {
-						return pairs, err
-					}
-				}
-				if !found && stage.ref.Join == sqlast.JoinRight {
-					if err := emit(-1, rrow); err != nil {
-						return pairs, err
-					}
-				}
-			}
-			return pairs, cancel.err()
+	isFull := !probeRightSide && stage.ref.Join == sqlast.JoinFull
+	emitUnmatched := stage.ref.Join == sqlast.JoinRight || stage.ref.Join == sqlast.JoinLeft || isFull
+	pairFor := func(probeRow, buildRow int) (int, int) {
+		if probeRightSide {
+			return buildRow, probeRow
 		}
-
-		mask := uint64(len(j.buckets) - 1)
-		if j.buildIntOnly {
-			probePath := stage.keys[0].right
-			var probeCol []spoolCell
-			var probeOwner *relationSpool
-			useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(right.columns)
-			if useRoot {
-				probeCol = right.columns[probePath.column].cells
-				probeOwner = right.colOwner(probePath.column)
-			}
-			nextChain := j.next
-			pb := j.pinnedBuild
-			for rrow := 0; rrow < right.rows; rrow++ {
-				if cancel != nil {
-					if err := cancel.checkpoint(rrow); err != nil {
-						return pairs, err
-					}
-				}
-				var probeKey int64
-				keyOK := false
-				isNull := false
-				var val scalar
-				if useRoot {
-					c := probeCol[rrow]
-					if c.flags&spoolFlagExternal == 0 {
-						switch c.kind() {
-						case kindNull:
-							isNull = true
-						case kindNumber:
-							if c.isInt() {
-								probeKey = c.ival
-								keyOK = true
-							} else {
-								val = probeOwner.scalarOf(c)
-							}
-						default:
-							val = probeOwner.scalarOf(c)
-						}
-					} else {
-						val = probeOwner.scalarOf(c)
-					}
-				} else if probePath.singleKeyOK {
-					var err error
-					probeKey, isNull, keyOK, val, err = right.joinPathInt64Fast(rrow, probePath, &j.rightText)
-					if err != nil {
-						return pairs, err
-					}
-				} else {
-					j.rightText = j.rightText[:0]
-					var err error
-					val, err = right.joinPathScalar(rrow, probePath, &j.rightText)
-					if err != nil {
-						return pairs, err
-					}
-					if val.kind == kindNull {
-						isNull = true
-					} else if val.kind == kindNumber && val.isInt {
-						probeKey = val.ival
-						keyOK = true
-					}
-				}
-				found := false
-				if !isNull {
-					if !keyOK {
-						if err := validateRelationJoinKeyDomains(
-							stage.keyPositions[0], stage.keyReversed[0],
-							j.keyKinds[0], val, true,
-						); err != nil {
-							return pairs, err
-						}
-						probeKey, keyOK = scalarExactInt64(val)
-					}
-					if keyOK && pb != nil {
-						h := hashExactJoinInt64(pb.seed, probeKey)
-						if !pb.bloomOn || pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask].test(uint32(h)) {
-							for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
-								if pb.intKeys[idx] != probeKey {
-									continue
-								}
-								lrow := int(pb.rows[idx])
-								if hasResidual {
-									ok, err := evalResidual(lrow, rrow)
-									if err != nil {
-										return pairs, err
-									}
-									if !ok {
-										continue
-									}
-								}
-								found = true
-								if err := emit(lrow, rrow); err != nil {
-									return pairs, err
-								}
-							}
-						}
-					} else if keyOK {
-						h := swissHashInt64(probeKey, j.intSeed)
-						h2 := byte(h & 0x7f)
-						head := int32(relationJoinEmpty)
-						for g := (h >> 7) & j.swissGroupMask; ; g = (g + 1) & j.swissGroupMask {
-							base := g * swissGroupWidth
-							grp := (*[16]byte)(j.swissCtrl[base:])
-							for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
-								cand := j.swissSlots[base+uint64(bits.TrailingZeros16(match))]
-								if j.buildI64[cand] == probeKey {
-									head = cand
-									goto foundRightSwiss
-								}
-							}
-							if swissMatchEmpty(grp) != 0 {
-								break
-							}
-						}
-					foundRightSwiss:
-						for at := head; at != relationJoinEmpty; at = nextChain[at] {
-							if hasResidual {
-								ok, err := evalResidual(int(at), rrow)
-								if err != nil {
-									return pairs, err
-								}
-								if !ok {
-									continue
-								}
-							}
-							found = true
-							if err := emit(int(at), rrow); err != nil {
-								return pairs, err
-							}
-						}
-					}
-				}
-				if !found && stage.ref.Join == sqlast.JoinRight {
-					if err := emit(-1, rrow); err != nil {
-						return pairs, err
-					}
-				}
-			}
-			return pairs, cancel.err()
-		}
-
-		for rrow := 0; rrow < right.rows; rrow++ {
-			if err := cancel.checkpoint(rrow); err != nil {
-				return pairs, err
-			}
-			found := false
-			hash, known, err := j.probeHashInto(stage, left, right, rrow, true, probeBuf)
-			if err != nil {
-				return pairs, err
-			}
-			if known {
-				for at := j.buckets[hash&mask]; at != relationJoinEmpty; at = j.next[at] {
-					if j.hashes[at] != hash {
-						continue
-					}
-					matched, err := j.keysMatchCachedProbe(stage, left, int(at), true, probeBuf)
-					if err != nil {
-						return pairs, err
-					}
-					if !matched {
-						continue
-					}
-					if hasResidual {
-						ok, err := evalResidual(int(at), rrow)
-						if err != nil {
-							return pairs, err
-						}
-						if !ok {
-							continue
-						}
-					}
-					found = true
-					if err := emit(int(at), rrow); err != nil {
-						return pairs, err
-					}
-				}
-			}
-			if !found && stage.ref.Join == sqlast.JoinRight {
-				if err := emit(-1, rrow); err != nil {
-					return pairs, err
-				}
-			}
-		}
-		return pairs, cancel.err()
+		return probeRow, buildRow
 	}
-
-	// Probe left against right build side (INNER, LEFT, FULL, CROSS).
+	probeSpool, buildSpool := left, right
+	if probeRightSide {
+		probeSpool, buildSpool = right, left
+	}
+	emitMatch := func(probeRow, buildRow int, found *bool) error {
+		lrow, rrow := pairFor(probeRow, buildRow)
+		if hasResidual {
+			ok, err := evalResidual(lrow, rrow)
+			if err != nil || !ok {
+				return err
+			}
+		}
+		*found = true
+		if isFull {
+			j.matched[buildRow] = j.epoch
+		}
+		return emit(lrow, rrow)
+	}
 	if len(stage.keys) == 0 {
-		for lrow := 0; lrow < left.rows; lrow++ {
-			if err := cancel.checkpoint(lrow); err != nil {
+		for prow := 0; prow < probeSpool.rows; prow++ {
+			if err := cancel.checkpoint(prow); err != nil {
 				return pairs, err
 			}
 			found := false
-			for rrow := 0; rrow < right.rows; rrow++ {
-				ok, err := evalResidual(lrow, rrow)
-				if err != nil {
-					return pairs, err
-				}
-				if !ok {
-					continue
-				}
-				found = true
-				if stage.ref.Join == sqlast.JoinFull {
-					j.matched[rrow] = j.epoch
-				}
-				if err := emit(lrow, rrow); err != nil {
+			for brow := 0; brow < buildSpool.rows; brow++ {
+				if err := emitMatch(prow, brow, &found); err != nil {
 					return pairs, err
 				}
 			}
-			if !found && (stage.ref.Join == sqlast.JoinLeft || stage.ref.Join == sqlast.JoinFull) {
-				if err := emit(lrow, -1); err != nil {
+			if !found && emitUnmatched {
+				lrow, rrow := pairFor(prow, -1)
+				if err := emit(lrow, rrow); err != nil {
 					return pairs, err
 				}
 			}
 		}
 	} else if j.buildIntOnly {
 		probePath := stage.keys[0].left
+		textScratch := &j.leftText
+		if probeRightSide {
+			probePath = stage.keys[0].right
+			textScratch = &j.rightText
+		}
 		var probeCol []spoolCell
 		var probeOwner *relationSpool
-		useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(left.columns)
+		useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(probeSpool.columns)
 		if useRoot {
-			probeCol = left.columns[probePath.column].cells
-			probeOwner = left.colOwner(probePath.column)
+			probeCol = probeSpool.columns[probePath.column].cells
+			probeOwner = probeSpool.colOwner(probePath.column)
 		}
 		nextChain := j.next
 		pb := j.pinnedBuild
-		isFull := stage.ref.Join == sqlast.JoinFull
-		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
-		for lrow := 0; lrow < left.rows; lrow++ {
+		for prow := 0; prow < probeSpool.rows; prow++ {
 			if cancel != nil {
-				if err := cancel.checkpoint(lrow); err != nil {
+				if err := cancel.checkpoint(prow); err != nil {
 					return pairs, err
 				}
 			}
 			var probeKey int64
-			keyOK := false
-			isNull := false
+			keyOK, isNull := false, false
 			var val scalar
 			if useRoot {
-				c := probeCol[lrow]
+				c := probeCol[prow]
 				if c.flags&spoolFlagExternal == 0 {
 					switch c.kind() {
 					case kindNull:
 						isNull = true
 					case kindNumber:
 						if c.isInt() {
-							probeKey = c.ival
-							keyOK = true
+							probeKey, keyOK = c.ival, true
 						} else {
 							val = probeOwner.scalarOf(c)
 						}
@@ -403,22 +205,21 @@ func (j *statementRelationJoin) walkStage(
 				}
 			} else if probePath.singleKeyOK {
 				var err error
-				probeKey, isNull, keyOK, val, err = left.joinPathInt64Fast(lrow, probePath, &j.leftText)
+				probeKey, isNull, keyOK, val, err = probeSpool.joinPathInt64Fast(prow, probePath, textScratch)
 				if err != nil {
 					return pairs, err
 				}
 			} else {
-				j.leftText = j.leftText[:0]
+				*textScratch = (*textScratch)[:0]
 				var err error
-				val, err = left.joinPathScalar(lrow, probePath, &j.leftText)
+				val, err = probeSpool.joinPathScalar(prow, probePath, textScratch)
 				if err != nil {
 					return pairs, err
 				}
 				if val.kind == kindNull {
 					isNull = true
 				} else if val.kind == kindNumber && val.isInt {
-					probeKey = val.ival
-					keyOK = true
+					probeKey, keyOK = val.ival, true
 				}
 			}
 			found := false
@@ -426,7 +227,7 @@ func (j *statementRelationJoin) walkStage(
 				if !keyOK {
 					if err := validateRelationJoinKeyDomains(
 						stage.keyPositions[0], stage.keyReversed[0],
-						j.keyKinds[0], val, false,
+						j.keyKinds[0], val, probeRightSide,
 					); err != nil {
 						return pairs, err
 					}
@@ -439,21 +240,7 @@ func (j *statementRelationJoin) walkStage(
 							if pb.intKeys[idx] != probeKey {
 								continue
 							}
-							rrow := int(pb.rows[idx])
-							if hasResidual {
-								ok, err := evalResidual(lrow, rrow)
-								if err != nil {
-									return pairs, err
-								}
-								if !ok {
-									continue
-								}
-							}
-							found = true
-							if isFull {
-								j.matched[rrow] = j.epoch
-							}
-							if err := emit(lrow, rrow); err != nil {
+							if err := emitMatch(prow, int(pb.rows[idx]), &found); err != nil {
 								return pairs, err
 							}
 						}
@@ -469,50 +256,36 @@ func (j *statementRelationJoin) walkStage(
 							cand := j.swissSlots[base+uint64(bits.TrailingZeros16(match))]
 							if j.buildI64[cand] == probeKey {
 								head = cand
-								goto foundLeftSwiss
+								goto foundSwiss
 							}
 						}
 						if swissMatchEmpty(grp) != 0 {
 							break
 						}
 					}
-				foundLeftSwiss:
+				foundSwiss:
 					for at := head; at != relationJoinEmpty; at = nextChain[at] {
-						if hasResidual {
-							ok, err := evalResidual(lrow, int(at))
-							if err != nil {
-								return pairs, err
-							}
-							if !ok {
-								continue
-							}
-						}
-						found = true
-						if isFull {
-							j.matched[at] = j.epoch
-						}
-						if err := emit(lrow, int(at)); err != nil {
+						if err := emitMatch(prow, int(at), &found); err != nil {
 							return pairs, err
 						}
 					}
 				}
 			}
-			if !found && emitUnmatchedLeft {
-				if err := emit(lrow, -1); err != nil {
+			if !found && emitUnmatched {
+				lrow, rrow := pairFor(prow, -1)
+				if err := emit(lrow, rrow); err != nil {
 					return pairs, err
 				}
 			}
 		}
 	} else {
 		mask := uint64(len(j.buckets) - 1)
-		isFull := stage.ref.Join == sqlast.JoinFull
-		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
-		for lrow := 0; lrow < left.rows; lrow++ {
-			if err := cancel.checkpoint(lrow); err != nil {
+		for prow := 0; prow < probeSpool.rows; prow++ {
+			if err := cancel.checkpoint(prow); err != nil {
 				return pairs, err
 			}
 			found := false
-			hash, known, err := j.probeHashInto(stage, left, right, lrow, false, probeBuf)
+			hash, known, err := j.probeHashInto(stage, left, right, prow, probeRightSide, probeBuf)
 			if err != nil {
 				return pairs, err
 			}
@@ -521,40 +294,28 @@ func (j *statementRelationJoin) walkStage(
 					if j.hashes[at] != hash {
 						continue
 					}
-					matched, err := j.keysMatchCachedProbe(stage, right, int(at), false, probeBuf)
+					matched, err := j.keysMatchCachedProbe(stage, buildSpool, int(at), probeRightSide, probeBuf)
 					if err != nil {
 						return pairs, err
 					}
 					if !matched {
 						continue
 					}
-					if hasResidual {
-						ok, err := evalResidual(lrow, int(at))
-						if err != nil {
-							return pairs, err
-						}
-						if !ok {
-							continue
-						}
-					}
-					found = true
-					if isFull {
-						j.matched[at] = j.epoch
-					}
-					if err := emit(lrow, int(at)); err != nil {
+					if err := emitMatch(prow, int(at), &found); err != nil {
 						return pairs, err
 					}
 				}
 			}
-			if !found && emitUnmatchedLeft {
-				if err := emit(lrow, -1); err != nil {
+			if !found && emitUnmatched {
+				lrow, rrow := pairFor(prow, -1)
+				if err := emit(lrow, rrow); err != nil {
 					return pairs, err
 				}
 			}
 		}
 	}
 
-	if stage.ref.Join == sqlast.JoinFull {
+	if isFull {
 		for rrow := 0; rrow < right.rows; rrow++ {
 			if err := cancel.checkpoint(rrow); err != nil {
 				return pairs, err
@@ -599,41 +360,27 @@ func (j *statementRelationJoin) writePair(
 	if j.keepPairs {
 		return j.writeUsing(stage, left, right, out, row, lrow, rrow)
 	}
+	copySide := func(src *relationSpool, srcRow, count int, outOffset int, remap []int) {
+		for col := 0; col < count; col++ {
+			dst := outOffset + col
+			if remap != nil {
+				dst = remap[col]
+			}
+			out.columns[dst].owner = src.colOwner(col)
+			if srcRow < 0 {
+				out.columns[dst].cells[row] = spoolNullBytesCell()
+			} else {
+				out.columns[dst].cells[row] = src.columns[col].cells[srcRow]
+			}
+		}
+	}
 	if len(stage.leftOutOffsets) != 0 {
-		for column, dst := range stage.leftOutOffsets {
-			out.columns[dst].owner = left.colOwner(column)
-			if lrow < 0 {
-				out.columns[dst].cells[row] = spoolNullBytesCell()
-			} else {
-				out.columns[dst].cells[row] = left.columns[column].cells[lrow]
-			}
-		}
-		for column, dst := range stage.rightOutOffsets {
-			out.columns[dst].owner = right.colOwner(column)
-			if rrow < 0 {
-				out.columns[dst].cells[row] = spoolNullBytesCell()
-			} else {
-				out.columns[dst].cells[row] = right.columns[column].cells[rrow]
-			}
-		}
+		copySide(left, lrow, len(stage.leftOutOffsets), 0, stage.leftOutOffsets)
+		copySide(right, rrow, len(stage.rightOutOffsets), 0, stage.rightOutOffsets)
 		return nil
 	}
-	for column := 0; column < stage.leftColumns; column++ {
-		out.columns[column].owner = left.colOwner(column)
-		if lrow < 0 {
-			out.columns[column].cells[row] = spoolNullBytesCell()
-		} else {
-			out.columns[column].cells[row] = left.columns[column].cells[lrow]
-		}
-	}
-	for column := 0; column < len(right.columns); column++ {
-		out.columns[stage.rightOffset+column].owner = right.colOwner(column)
-		if rrow < 0 {
-			out.columns[stage.rightOffset+column].cells[row] = spoolNullBytesCell()
-		} else {
-			out.columns[stage.rightOffset+column].cells[row] = right.columns[column].cells[rrow]
-		}
-	}
+	copySide(left, lrow, stage.leftColumns, 0, nil)
+	copySide(right, rrow, len(right.columns), stage.rightOffset, nil)
 	return j.writeUsing(stage, left, right, out, row, lrow, rrow)
 }
 

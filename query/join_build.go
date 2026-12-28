@@ -180,12 +180,8 @@ func (b *joinBuild) index() error {
 	if err != nil {
 		return err
 	}
-	if cap(b.buckets) < buckets {
-		b.buckets = make([]int32, buckets)
-	} else {
-		b.buckets = b.buckets[:buckets]
-	}
-	fillRelationJoinBucketsEmpty(b.buckets)
+	b.buckets = resize(b.buckets, buckets)
+	fillSlice(b.buckets, relationJoinEmpty)
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
 	useBloom := !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
@@ -282,6 +278,22 @@ func int64ToInt(n int64) int {
 	return int(n)
 }
 
+func matchJoinScalar(v *scalar, cell scalar) bool {
+	if v.kind == cell.kind {
+		switch v.kind {
+		case kindNumber:
+			if v.isInt && cell.isInt {
+				return v.ival == cell.ival
+			}
+		case kindString:
+			return v.sval == cell.sval
+		case kindBool:
+			return v.bval == cell.bval
+		}
+	}
+	return compareScalar(*v, cell) == 0
+}
+
 // appendMatches appends the joined rows whose join value equals cell, in
 // ascending joined-row address order, and reports how many it appended.
 //
@@ -291,8 +303,6 @@ func int64ToInt(n int64) int {
 // the semi-join would keep.
 func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) ([]store.Location, int, bool) {
 	if !b.active || cell.kind == kindNull {
-		// A null or absent driving key joins to nothing, the rule every other
-		// comparison in this engine applies.
 		return dst, 0, false
 	}
 	found := 0
@@ -313,27 +323,7 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 		return dst, found, false
 	}
 	for i := b.buckets[uint32(hashJoinValue(b.seed, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		v := &b.values[i]
-		matched := false
-		if v.kind == cell.kind {
-			switch v.kind {
-			case kindNumber:
-				if v.isInt && cell.isInt {
-					matched = v.ival == cell.ival
-				} else {
-					matched = compareScalar(*v, cell) == 0
-				}
-			case kindString:
-				matched = v.sval == cell.sval
-			case kindBool:
-				matched = v.bval == cell.bval
-			default:
-				matched = compareScalar(*v, cell) == 0
-			}
-		} else {
-			matched = compareScalar(*v, cell) == 0
-		}
-		if matched {
+		if matchJoinScalar(&b.values[i], cell) {
 			if limit >= 0 && len(dst) >= limit {
 				return dst, found, true
 			}
@@ -351,46 +341,7 @@ func (b *joinBuild) has(cell scalar) bool {
 	if !b.active || cell.kind == kindNull {
 		return false
 	}
-	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
-		want := cell.ival
-		entries := b.int64Entries
-		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; {
-			ent := entries[i]
-			if ent.key == want {
-				return true
-			}
-			i = ent.next
-		}
-		return false
-	}
-	for i := b.buckets[uint32(hashJoinValue(b.seed, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		v := &b.values[i]
-		if v.kind == cell.kind {
-			switch v.kind {
-			case kindNumber:
-				if v.isInt && cell.isInt {
-					if v.ival == cell.ival {
-						return true
-					}
-					continue
-				}
-			case kindString:
-				if v.sval == cell.sval {
-					return true
-				}
-				continue
-			case kindBool:
-				if v.bval == cell.bval {
-					return true
-				}
-				continue
-			}
-		}
-		if compareScalar(*v, cell) == 0 {
-			return true
-		}
-	}
-	return false
+	return b.hasHash(cell, b.canonicalHash(cell))
 }
 
 // hashJoinValue hashes a join value so that two values compareScalar reports

@@ -495,6 +495,13 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 		return r.compilePredicate(s, existsTruth(expr))
 	}
 	node := statementScalarPredicate{kind: expr.Kind, op: expr.Op, left: -1, right: -1, negated: expr.Negated}
+	if handled, err := r.compilePredicateShared(s, expr, &node, false); handled {
+		if err != nil {
+			return 0, err
+		}
+		r.predicates = append(r.predicates, node)
+		return int32(len(r.predicates) - 1), nil
+	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
 		for _, kid := range expr.Kids {
@@ -503,88 +510,6 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 				return 0, err
 			}
 			node.kids = append(node.kids, index)
-		}
-	case sqlast.ExprScalarCompare:
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		right, err := r.compileExpr(s, expr.ScalarRight)
-		if err != nil {
-			return 0, err
-		}
-		node.left, node.right = left, right
-	case sqlast.ExprScalarIsNull:
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		node.left = left
-	case sqlast.ExprScalarTruth:
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		domain := r.nodeDomain(left)
-		if domain != caseDomainDynamic && domain != caseDomainNull && domain != caseDomainBoolean {
-			return 0, &ScalarTypeError{Pos: expr.Pos, Operation: "Boolean predicate", Left: r.nodeType(left), Right: TypeBool}
-		}
-		r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarBooleanNode, left: left, pos: expr.Pos})
-		node.left = int32(len(r.nodes) - 1)
-	case sqlast.ExprArrayQuant:
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		node.left = left
-		node.insensitive = expr.Insensitive
-		node.pos = expr.Pos
-		if expr.ScalarRight != nil {
-			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
-			if err != nil {
-				return 0, err
-			}
-			// A literal or placeholder is bound once as an element list; a
-			// computed array (a function result) is read per row as JSON.
-			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
-			node.right = rhsIdx
-		} else if expr.Path != nil {
-			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
-			if err != nil {
-				return 0, err
-			}
-			node.right = rhsIdx
-		} else {
-			return 0, fmt.Errorf("query: malformed scalar ANY/ALL predicate")
-		}
-	case sqlast.ExprLike:
-		var left int32
-		var err error
-		if expr.ScalarLeft != nil {
-			left, err = r.compileExpr(s, expr.ScalarLeft)
-		} else {
-			left, err = r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
-		}
-		if err != nil {
-			return 0, err
-		}
-		var right int32
-		if expr.ScalarRight != nil {
-			right, err = r.compileExpr(s, expr.ScalarRight)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			right = r.compileCaseOperand(expr.Value)
-		}
-		node.left = left
-		node.right = right
-		node.insensitive = expr.Insensitive
-		node.pos = expr.Pos
-		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
-			if err := validateLikePattern(expr.Value.Text); err != nil {
-				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
-			}
 		}
 	default:
 		return 0, fmt.Errorf("query: invalid scalar predicate kind %d", expr.Kind)

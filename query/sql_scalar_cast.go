@@ -269,7 +269,7 @@ func castScalarArray(
 				*arena = append(*arena, ',')
 			}
 			first = false
-			for i < len(inner) && sqlSpace(inner[i]) {
+			for i < len(inner) && isASCIISpace(inner[i]) {
 				i++
 			}
 			if i >= len(inner) {
@@ -302,7 +302,7 @@ func castScalarArray(
 					return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
 				}
 				*arena = append(*arena, '"')
-				for i < len(inner) && sqlSpace(inner[i]) {
+				for i < len(inner) && isASCIISpace(inner[i]) {
 					i++
 				}
 				if i < len(inner) {
@@ -381,8 +381,8 @@ func evalScalarSubscript(
 	case right.value.kind == kindNumber && right.value.isInt:
 		idx = right.value.ival
 	case right.value.kind == kindNumber && len(right.value.num) > 0:
-		v, err := parseStrictInt64Bytes(right.value.num)
-		if err != nil {
+		v, ok := parseASCIIInt64(right.value.num)
+		if !ok {
 			return nullScalarValue(), nil
 		}
 		idx = v
@@ -426,58 +426,15 @@ func evalScalarSubscript(
 	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: val.kind == kindContainer}, nil
 }
 
-func parseStrictInt64Bytes(b []byte) (int64, error) {
-	if len(b) == 0 {
-		return 0, ErrScalarInvalidText
-	}
-	neg := false
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
-	} else if b[0] == '+' {
-		i = 1
-	}
-	if i >= len(b) {
-		return 0, ErrScalarInvalidText
-	}
-	var acc uint64
-	for ; i < len(b); i++ {
-		if b[i] < '0' || b[i] > '9' {
-			return 0, ErrScalarInvalidText
-		}
-		acc = acc*10 + uint64(b[i]-'0')
-		if acc > 1<<63 {
-			return 0, ErrScalarInvalidText
-		}
-	}
-	if neg {
-		return -int64(acc), nil
-	}
-	if acc >= 1<<63 {
-		return 0, ErrScalarInvalidText
-	}
-	return int64(acc), nil
-}
-
 func trimSQLSpace(text string) string {
 	start, end := 0, len(text)
-	for start < end && sqlSpace(text[start]) {
+	for start < end && isASCIISpace(text[start]) {
 		start++
 	}
-	for end > start && sqlSpace(text[end-1]) {
+	for end > start && isASCIISpace(text[end-1]) {
 		end--
 	}
 	return text[start:end]
-}
-
-func sqlSpace(b byte) bool {
-	switch b {
-	case ' ', '\t', '\n', '\r', '\v', '\f':
-		return true
-	default:
-		return false
-	}
 }
 
 // appendSQLNumeric accepts the exact decimal grammar SQL users expect from a

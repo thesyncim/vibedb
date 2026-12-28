@@ -271,16 +271,7 @@ prefixLoop:
 		}
 	}
 
-	type origKeyInfo struct {
-		leftSrc  int
-		rightSrc int
-		left     relationJoinPath
-		right    relationJoinPath
-		leftAST  *sqlast.PathExpr
-		rightAST *sqlast.PathExpr
-		pos      int
-		reversed bool
-	}
+	type origKeyInfo = prefixJoinKeyInfo
 	var allKeys []origKeyInfo
 	var edges []planner.JoinEdgeInput
 	for stageIdx := 0; stageIdx < prefixLen-1; stageIdx++ {
@@ -447,37 +438,55 @@ prefixLoop:
 		return
 	}
 
-	// Build optimized execution stages for [0..prefixLen-2].
+	j.execPlan = j.buildPrefixExecPlan(prefixLen, plan.Order, plan.BuildRight, allKeys, plan.Reordered, false)
+}
+
+type prefixJoinKeyInfo struct {
+	leftSrc  int
+	rightSrc int
+	left     relationJoinPath
+	right    relationJoinPath
+	leftAST  *sqlast.PathExpr
+	rightAST *sqlast.PathExpr
+	pos      int
+	reversed bool
+}
+
+func (j *statementRelationJoin) buildPrefixExecPlan(
+	prefixLen int,
+	order []int,
+	buildRight []bool,
+	allKeys []prefixJoinKeyInfo,
+	scatter bool,
+	inlj bool,
+) *relationJoinExecPlan {
 	execPlan := &relationJoinExecPlan{
 		prefixLen:    prefixLen,
-		firstOperand: plan.Order[0],
+		firstOperand: order[0],
 		stages:       make([]relationJoinStage, prefixLen-1),
 		rightOperand: make([]int, prefixLen-1),
-		buildRight:   append([]bool(nil), plan.BuildRight...),
+		buildRight:   make([]bool, prefixLen-1),
 	}
-
+	if len(buildRight) == prefixLen-1 {
+		copy(execPlan.buildRight, buildRight)
+	}
 	inJoined := make([]bool, prefixLen)
 	curOffset := make([]int, prefixLen)
-	inJoined[plan.Order[0]] = true
-	curOffset[plan.Order[0]] = 0
-	leftCols := j.operands[plan.Order[0]].columns
+	inJoined[order[0]] = true
+	leftCols := j.operands[order[0]].columns
 
-	// Track which original source owns each column in the current left spool.
-	leftOwnerSrc := make([]int, 0, j.stages[prefixLen-2].outputColumns)
-	leftOwnerLocal := make([]int, 0, j.stages[prefixLen-2].outputColumns)
-	for c := 0; c < j.operands[plan.Order[0]].columns; c++ {
-		leftOwnerSrc = append(leftOwnerSrc, plan.Order[0])
+	totalOutCols := j.stages[prefixLen-2].outputColumns
+	leftOwnerSrc := make([]int, 0, totalOutCols)
+	leftOwnerLocal := make([]int, 0, totalOutCols)
+	for c := 0; c < leftCols; c++ {
+		leftOwnerSrc = append(leftOwnerSrc, order[0])
 		leftOwnerLocal = append(leftOwnerLocal, c)
 	}
-
 	for step := 0; step < prefixLen-1; step++ {
-		rightSrc := plan.Order[step+1]
+		rightSrc := order[step+1]
 		rightCols := j.operands[rightSrc].columns
 		execPlan.rightOperand[step] = rightSrc
 
-		// Synthesize a TableRef with JoinInner and non-residual On when equijoin
-		// keys connect rightSrc to the joined prefix, or JoinCross when no key
-		// connects it (genuine cross product).
 		refCopy := *j.operands[rightSrc].ref
 		refCopy.Join = sqlast.JoinInner
 		refCopy.On = &sqlast.JoinCond{}
@@ -492,29 +501,25 @@ prefixLoop:
 				stageKeys = append(stageKeys, relationJoinKey{left: lp, right: ki.right})
 				stagePositions = append(stagePositions, ki.pos)
 				stageReversed = append(stageReversed, ki.reversed)
-				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{
-					Left:  ki.leftAST,
-					Right: ki.rightAST,
-				})
+				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{Left: ki.leftAST, Right: ki.rightAST})
 			} else if inJoined[ki.rightSrc] && ki.leftSrc == rightSrc {
 				lp := ki.right
 				lp.column += curOffset[ki.rightSrc]
 				stageKeys = append(stageKeys, relationJoinKey{left: lp, right: ki.left})
 				stagePositions = append(stagePositions, ki.pos)
 				stageReversed = append(stageReversed, !ki.reversed)
-				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{
-					Left:  ki.rightAST,
-					Right: ki.leftAST,
-				})
+				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{Left: ki.rightAST, Right: ki.leftAST})
 			}
 		}
-
-		algo := "nested-loop-cross"
-		if len(stageKeys) != 0 {
-			algo = "composite-hash"
-		} else {
-			refCopy.Join = sqlast.JoinCross
-			refCopy.On = nil
+		algo := joinAlgoIndexNestedLoop
+		if !inlj {
+			if len(stageKeys) != 0 {
+				algo = "composite-hash"
+			} else {
+				algo = "nested-loop-cross"
+				refCopy.Join = sqlast.JoinCross
+				refCopy.On = nil
+			}
 		}
 		outCols := leftCols + rightCols
 		stage := relationJoinStage{
@@ -528,23 +533,16 @@ prefixLoop:
 			keyReversed:   stageReversed,
 			algorithm:     algo,
 		}
-
-		if plan.Reordered && step == prefixLen-2 {
-			// Final stage of a reordered prefix: scatter columns directly into
-			// their exact authored j.sources[src].offset positions so downstream
-			// SELECT/WHERE/GROUP BY/ORDER BY and any subsequent outer joins see
-			// the exact expected tuple layout with zero extra copy.
+		if scatter && step == prefixLen-2 {
 			stage.leftOutOffsets = make([]int, leftCols)
 			for c := 0; c < leftCols; c++ {
-				src := leftOwnerSrc[c]
-				stage.leftOutOffsets[c] = j.sources[src].offset + leftOwnerLocal[c]
+				stage.leftOutOffsets[c] = j.sources[leftOwnerSrc[c]].offset + leftOwnerLocal[c]
 			}
 			stage.rightOutOffsets = make([]int, rightCols)
 			for c := 0; c < rightCols; c++ {
 				stage.rightOutOffsets[c] = j.sources[rightSrc].offset + c
 			}
 		}
-
 		execPlan.stages[step] = stage
 		inJoined[rightSrc] = true
 		curOffset[rightSrc] = leftCols
@@ -554,8 +552,7 @@ prefixLoop:
 		}
 		leftCols = outCols
 	}
-
-	j.execPlan = execPlan
+	return execPlan
 }
 
 func collectWhereConjuncts(e *sqlast.Expr, dst *[]*sqlast.Expr) {

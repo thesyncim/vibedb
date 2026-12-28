@@ -203,72 +203,122 @@ func (e *windowExecutor) execute(
 	frame *statementFrame,
 	cancel *CancelFlag,
 ) (charge int64, err error) {
-	if e == nil || frame == nil {
-		return 0, fmt.Errorf("%w: nil executor or statement frame", errWindowInput)
-	}
-	if input == &e.result {
-		return 0, errWindowAlias
-	}
-	resultWasEmpty := cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
-	e.result.reset()
-	e.resetTransient()
-	if err := cancel.err(); err != nil {
-		return 0, err
-	}
-	shape, err := input.measureWindowExecution(plan, cancel)
+	shape, baseCharge, resultWasEmpty, workReserved, baseReserved, err := e.beginExecute(input, plan, frame, cancel)
 	if err != nil {
 		return 0, err
 	}
-	if err := frame.intermediate.reserve("window workspace", shape.workCharge); err != nil {
-		return 0, err
-	}
-	workReserved := true
-	baseReserved := int64(0)
 	var writer windowOutputWriter
 	defer func() {
-		if err != nil {
-			if resultWasEmpty {
-				e.result.release()
-			} else {
-				e.result.reset()
-			}
-			e.resetTransient()
-			if held := baseReserved + writer.reservedPayload; held > 0 {
-				frame.intermediate.release(held)
-			}
-		}
-		if workReserved {
-			frame.intermediate.release(shape.workCharge)
-		}
+		e.finishExecuteDeferred(err, resultWasEmpty, frame, shape.workCharge, workReserved, baseReserved, writer.reservedPayload)
 	}()
-
-	if err = e.prepare(shape, cancel); err != nil {
-		return 0, err
-	}
 	if err = e.sortRows(input, plan, cancel); err != nil {
 		return 0, err
 	}
-	baseCharge := relationSpoolRetainedBytes(shape.rows, shape.functions, 0)
+	writer, baseReserved, err = e.beginResultWriter(shape, baseCharge, frame, cancel)
+	if err != nil {
+		return 0, err
+	}
+	if err = e.walk(input, plan, shape, &writer, cancel); err != nil {
+		return 0, err
+	}
+	charge, err = e.completeExecute(shape, frame, &writer, baseReserved, cancel)
+	if err != nil {
+		return 0, err
+	}
+	workReserved = false
+	return charge, nil
+}
+
+func (e *windowExecutor) beginExecute(
+	input *relationSpool,
+	plan *windowPlan,
+	frame *statementFrame,
+	cancel *CancelFlag,
+) (shape windowExecutionShape, baseCharge int64, resultWasEmpty, workReserved bool, baseReserved int64, err error) {
+	if e == nil || frame == nil {
+		return shape, 0, false, false, 0, fmt.Errorf("%w: nil executor or statement frame", errWindowInput)
+	}
+	if input == &e.result {
+		return shape, 0, false, false, 0, errWindowAlias
+	}
+	resultWasEmpty = cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
+	e.result.reset()
+	e.resetTransient()
+	if err = cancel.err(); err != nil {
+		return shape, 0, resultWasEmpty, false, 0, err
+	}
+	shape, err = input.measureWindowExecution(plan, cancel)
+	if err != nil {
+		return shape, 0, resultWasEmpty, false, 0, err
+	}
+	if err = frame.intermediate.reserve("window workspace", shape.workCharge); err != nil {
+		return shape, 0, resultWasEmpty, false, 0, err
+	}
+	workReserved = true
+	if err = e.prepare(shape, cancel); err != nil {
+		frame.intermediate.release(shape.workCharge)
+		return shape, 0, resultWasEmpty, false, 0, err
+	}
+	baseCharge = relationSpoolRetainedBytes(shape.rows, shape.functions, 0)
 	if baseCharge == math.MaxInt64 {
-		return 0, errWindowSize
+		frame.intermediate.release(shape.workCharge)
+		return shape, 0, resultWasEmpty, false, 0, errWindowSize
 	}
-	if err = frame.intermediate.reserve("window result", baseCharge); err != nil {
-		return 0, err
+	return shape, baseCharge, resultWasEmpty, workReserved, 0, nil
+}
+
+func (e *windowExecutor) beginResultWriter(
+	shape windowExecutionShape,
+	baseCharge int64,
+	frame *statementFrame,
+	cancel *CancelFlag,
+) (windowOutputWriter, int64, error) {
+	if err := frame.intermediate.reserve("window result", baseCharge); err != nil {
+		return windowOutputWriter{}, 0, err
 	}
-	baseReserved = baseCharge
-	if err = e.result.beginGrow(shape.rows, shape.functions); err != nil {
-		return 0, err
+	if err := e.result.beginGrow(shape.rows, shape.functions); err != nil {
+		return windowOutputWriter{}, baseCharge, err
 	}
-	writer = windowOutputWriter{
+	return windowOutputWriter{
 		dst:        &e.result,
 		frame:      frame,
 		cancel:     cancel,
 		baseCharge: baseCharge,
 		initialCap: windowInitialDataHint(shape.rows, shape.functions),
+	}, baseCharge, nil
+}
+
+func (e *windowExecutor) finishExecuteDeferred(
+	err error,
+	resultWasEmpty bool,
+	frame *statementFrame,
+	workCharge int64,
+	workReserved bool,
+	baseReserved, writerReserved int64,
+) {
+	if err != nil {
+		if resultWasEmpty {
+			e.result.release()
+		} else {
+			e.result.reset()
+		}
+		e.resetTransient()
+		if held := baseReserved + writerReserved; held > 0 {
+			frame.intermediate.release(held)
+		}
 	}
-	if err = e.walk(input, plan, shape, &writer, cancel); err != nil {
-		return 0, err
+	if workReserved {
+		frame.intermediate.release(workCharge)
 	}
+}
+
+func (e *windowExecutor) completeExecute(
+	shape windowExecutionShape,
+	frame *statementFrame,
+	writer *windowOutputWriter,
+	baseReserved int64,
+	cancel *CancelFlag,
+) (int64, error) {
 	if slack := writer.reservedPayload - writer.payload; slack > 0 {
 		frame.intermediate.release(slack)
 		writer.reservedPayload -= slack
@@ -279,18 +329,16 @@ func (e *windowExecutor) execute(
 			errWindowSize, writer.payload, e.result.dataBytes(),
 		)
 	}
-	charge = relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
+	charge := relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
 	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
 		return 0, errWindowSize
 	}
-	if err = cancel.err(); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, err
 	}
-
 	e.result.rows = shape.rows
 	e.result.plannedData = e.result.dataBytes()
 	frame.intermediate.release(shape.workCharge)
-	workReserved = false
 	e.resetTransient()
 	return charge, nil
 }
@@ -321,112 +369,60 @@ func (e *windowExecutor) resetTransient() {
 	e.rangeCandidate.reset()
 }
 
+func ensureSliceLen[T any](s []T, n int) []T {
+	if n == 0 {
+		return s[:0]
+	}
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
 func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag) error {
-	if cap(e.order) < shape.rows {
-		e.order = make([]int, shape.rows)
-	} else {
-		e.order = e.order[:shape.rows]
-	}
-	if cap(e.sortScratch) < shape.rows {
-		e.sortScratch = make([]int, shape.rows)
-	} else {
-		e.sortScratch = e.sortScratch[:shape.rows]
-	}
+	e.order = ensureSliceLen(e.order, shape.rows)
+	e.sortScratch = ensureSliceLen(e.sortScratch, shape.rows)
+	partN, ordN, histN := 0, 0, 0
 	if shape.needsRadixPart {
-		if cap(e.radixPartKeys) < shape.rows {
-			e.radixPartKeys = make([]uint64, shape.rows)
-		} else {
-			e.radixPartKeys = e.radixPartKeys[:shape.rows]
-		}
-		if cap(e.radixPartNull) < shape.rows {
-			e.radixPartNull = make([]byte, shape.rows)
-		} else {
-			e.radixPartNull = e.radixPartNull[:shape.rows]
-		}
-	} else {
-		e.radixPartKeys = e.radixPartKeys[:0]
-		e.radixPartNull = e.radixPartNull[:0]
+		partN = shape.rows
 	}
 	if shape.needsRadixOrd {
-		if cap(e.radixOrdKeys) < shape.rows {
-			e.radixOrdKeys = make([]uint64, shape.rows)
-		} else {
-			e.radixOrdKeys = e.radixOrdKeys[:shape.rows]
-		}
-		if cap(e.radixOrdNull) < shape.rows {
-			e.radixOrdNull = make([]byte, shape.rows)
-		} else {
-			e.radixOrdNull = e.radixOrdNull[:shape.rows]
-		}
-	} else {
-		e.radixOrdKeys = e.radixOrdKeys[:0]
-		e.radixOrdNull = e.radixOrdNull[:0]
+		ordN = shape.rows
 	}
 	if shape.needsRadixPart || shape.needsRadixOrd {
-		needHist := radix11Passes * radix11Buckets
-		if cap(e.radixHist) < needHist {
-			e.radixHist = make([]int, needHist)
-		} else {
-			e.radixHist = e.radixHist[:needHist]
-		}
-	} else {
-		e.radixHist = e.radixHist[:0]
+		histN = radix11Passes * radix11Buckets
 	}
+	e.radixPartKeys = ensureSliceLen(e.radixPartKeys, partN)
+	e.radixPartNull = ensureSliceLen(e.radixPartNull, partN)
+	e.radixOrdKeys = ensureSliceLen(e.radixOrdKeys, ordN)
+	e.radixOrdNull = ensureSliceLen(e.radixOrdNull, ordN)
+	e.radixHist = ensureSliceLen(e.radixHist, histN)
+	e.dequePos = ensureSliceLen(e.dequePos, shape.intDequeCap)
+	e.dequeVals = ensureSliceLen(e.dequeVals, shape.intDequeCap)
+	if shape.distinctEntries != 0 && !e.distinctReady {
+		e.distinctSeed = maphash.MakeSeed()
+		e.distinctReady = true
+	}
+	return e.prepareSharedScratch(shape, cancel)
+}
+
+func (e *windowExecutor) prepareSharedScratch(shape windowExecutionShape, cancel *CancelFlag) error {
+	e.sortScratch = ensureSliceLen(e.sortScratch, shape.rows)
 	if shape.needsDeque {
-		if cap(e.deque) < shape.rows {
-			e.deque = make([]int, 0, shape.rows)
-		} else {
-			e.deque = e.deque[:0]
-		}
+		e.deque = ensureSliceCap(e.deque, shape.rows)
 	} else {
 		e.deque = e.deque[:0]
 	}
-	if shape.intDequeCap != 0 {
-		if cap(e.dequePos) < shape.intDequeCap {
-			e.dequePos = make([]int32, shape.intDequeCap)
-		} else {
-			e.dequePos = e.dequePos[:shape.intDequeCap]
-		}
-		if cap(e.dequeVals) < shape.intDequeCap {
-			e.dequeVals = make([]int64, shape.intDequeCap)
-		} else {
-			e.dequeVals = e.dequeVals[:shape.intDequeCap]
-		}
-	} else {
-		e.dequePos = e.dequePos[:0]
-		e.dequeVals = e.dequeVals[:0]
-	}
-	if shape.extremaEntries != 0 {
-		if cap(e.extrema) < shape.extremaEntries {
-			e.extrema = make([]int, shape.extremaEntries)
-		} else {
-			e.extrema = e.extrema[:shape.extremaEntries]
-		}
-	} else {
-		e.extrema = e.extrema[:0]
-	}
+	e.extrema = ensureSliceLen(e.extrema, shape.extremaEntries)
 	if shape.needsGroups {
-		need := shape.rows + 1
-		if cap(e.groups) < need {
-			e.groups = make([]int, 0, need)
-		} else {
-			e.groups = e.groups[:0]
-		}
+		e.groups = ensureSliceCap(e.groups, shape.rows+1)
 	} else {
 		e.groups = e.groups[:0]
 	}
 	if shape.needsNonNull {
-		if cap(e.nonNull) < shape.rows {
-			e.nonNull = make([]int, 0, shape.rows)
-		} else {
-			e.nonNull = e.nonNull[:0]
-		}
+		e.nonNull = ensureSliceCap(e.nonNull, shape.rows)
 	} else {
 		e.nonNull = e.nonNull[:0]
-	}
-	if shape.distinctEntries != 0 && !e.distinctReady {
-		e.distinctSeed = maphash.MakeSeed()
-		e.distinctReady = true
 	}
 	if shape.distinctSlots == 0 {
 		e.distinctCtrl = e.distinctCtrl[:0]
@@ -434,11 +430,7 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 		e.distinctGroupMask = 0
 	} else {
 		ctrlLen := shape.distinctSlots + swissGroupWidth
-		if cap(e.distinctCtrl) < ctrlLen {
-			e.distinctCtrl = make([]byte, ctrlLen)
-		} else {
-			e.distinctCtrl = e.distinctCtrl[:ctrlLen]
-		}
+		e.distinctCtrl = ensureSliceLen(e.distinctCtrl, ctrlLen)
 		if cancel == nil {
 			fillSwissCtrlEmpty(e.distinctCtrl)
 		} else {
@@ -449,28 +441,12 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])
 			}
 		}
-		if cap(e.distinctSlots) < shape.distinctSlots {
-			e.distinctSlots = make([]uint32, shape.distinctSlots)
-		} else {
-			e.distinctSlots = e.distinctSlots[:shape.distinctSlots]
-		}
+		e.distinctSlots = ensureSliceLen(e.distinctSlots, shape.distinctSlots)
 		e.distinctGroupMask = uint64(shape.distinctSlots/swissGroupWidth - 1)
 	}
-	if cap(e.distinctEntries) < shape.distinctEntries {
-		e.distinctEntries = make([]windowDistinctEntry, 0, shape.distinctEntries)
-	} else {
-		e.distinctEntries = e.distinctEntries[:0]
-	}
-	if cap(e.numberOut) < shape.numberOutputBytes {
-		e.numberOut = make([]byte, 0, shape.numberOutputBytes)
-	} else {
-		e.numberOut = e.numberOut[:0]
-	}
-	if cap(e.negative) < shape.negativeBytes {
-		e.negative = make([]byte, 0, shape.negativeBytes)
-	} else {
-		e.negative = e.negative[:0]
-	}
+	e.distinctEntries = ensureSliceCap(e.distinctEntries, shape.distinctEntries)
+	e.numberOut = ensureSliceCap(e.numberOut, shape.numberOutputBytes)
+	e.negative = ensureSliceCap(e.negative, shape.negativeBytes)
 	return nil
 }
 

@@ -487,12 +487,44 @@ func (s *Statement) runExtAggIntoFrame(
 		ext.surviving = append(ext.surviving, int32(g))
 	}
 
+	out, retained, err := ext.finalizeSurvivingGroups(e, budget, args, cancel, rootIntermediate, resRows, resBytes, numSpecs)
+	if err != nil {
+		releaseAll()
+		return Cursor{}, 0, err
+	}
+
+	// All returned Cells reference only ext.valArena; drop any oversized working
+	// hash/staging slabs immediately and release their intermediate charge.
+	ext.resetWorkingSlabs()
+	if charged > 0 {
+		budget.release(charged)
+		charged = 0
+	}
+
+	cur, err := NewResultCursor(out)
+	if err != nil {
+		ext.resetExecution()
+		return Cursor{}, 0, err
+	}
+	return cur, retained, nil
+}
+
+func (ext *statementExtAgg) finalizeSurvivingGroups(
+	e *Exec,
+	budget *intermediateBudget,
+	args []any,
+	cancel *CancelFlag,
+	rootIntermediate bool,
+	resRows int,
+	resBytes int64,
+	numSpecs int,
+) (*Result, int64, error) {
 	off := 0
+	var err error
 	if ext.offset != nil {
 		off, err = rowCount(ext.offset, args, "OFFSET")
 		if err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
+			return nil, 0, err
 		}
 	}
 	hasLim := ext.limit != nil
@@ -500,8 +532,7 @@ func (s *Statement) runExtAggIntoFrame(
 	if hasLim {
 		lim, err = rowCount(ext.limit, args, "LIMIT")
 		if err != nil {
-			releaseAll()
-			return Cursor{}, 0, err
+			return nil, 0, err
 		}
 	}
 
@@ -537,8 +568,7 @@ func (s *Statement) runExtAggIntoFrame(
 					}
 					return -1
 				}
-				c := compareExtAggCells(ca, cb)
-				if c != 0 {
+				if c := compareExtAggCells(ca, cb); c != 0 {
 					if ord.desc {
 						return -c
 					}
@@ -552,18 +582,15 @@ func (s *Statement) runExtAggIntoFrame(
 		} else if topK > 0 && topK < len(surviving) {
 			surviving, err = topNFuncCancelable(surviving, topK, cancel, cmpGroup)
 			if err != nil {
-				releaseAll()
-				return Cursor{}, 0, err
+				return nil, 0, err
 			}
 		} else {
 			if err := cancel.err(); err != nil {
-				releaseAll()
-				return Cursor{}, 0, err
+				return nil, 0, err
 			}
 			slices.SortStableFunc(surviving, cmpGroup)
 			if err := cancel.err(); err != nil {
-				releaseAll()
-				return Cursor{}, 0, err
+				return nil, 0, err
 			}
 		}
 	}
@@ -600,8 +627,7 @@ func (s *Statement) runExtAggIntoFrame(
 	}
 	required, err := out.checkResultBudget(vis, len(surviving), resultPayload)
 	if err != nil {
-		releaseAll()
-		return Cursor{}, 0, err
+		return nil, 0, err
 	}
 	out.resultBytesUsed = required
 
@@ -623,22 +649,9 @@ func (s *Statement) runExtAggIntoFrame(
 		out.Columns[i].Cells = cells
 	}
 
-	// All returned Cells reference only ext.valArena; drop any oversized working
-	// hash/staging slabs immediately and release their intermediate charge.
-	ext.resetWorkingSlabs()
-	if charged > 0 {
-		budget.release(charged)
-		charged = 0
-	}
-
-	cur, err := NewResultCursor(out)
-	if err != nil {
-		ext.resetExecution()
-		return Cursor{}, 0, err
-	}
 	retained := int64(0)
 	if rootIntermediate {
 		retained = saturatedBytes(budget.used, out.resultBytesUsed)
 	}
-	return cur, retained, nil
+	return out, retained, nil
 }

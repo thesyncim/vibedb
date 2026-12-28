@@ -628,72 +628,28 @@ func normalizePGIdentArg(raw string, arena *[]byte, intermediate *intermediateBu
 	return appendLower(arena, s, intermediate, charge)
 }
 
+var pgStaticTypeNames = map[int64]string{
+	0: "-", 16: "boolean", 17: "bytea", 18: `"char"`, 19: "name",
+	20: "bigint", 21: "smallint", 23: "integer", 25: "text", 26: "oid",
+	114: "json", 142: "xml", 199: "json[]", 650: "cidr", 700: "real",
+	701: "double precision", 790: "money", 829: "macaddr", 869: "inet",
+	1000: "boolean[]", 1001: "bytea[]", 1003: "name[]", 1005: "smallint[]",
+	1007: "integer[]", 1009: "text[]", 1014: "character[]", 1015: "character varying[]",
+	1016: "bigint[]", 1021: "real[]", 1022: "double precision[]", 1028: "oid[]",
+	1082: "date", 1115: "timestamp without time zone[]", 1182: "date[]",
+	1183: "time without time zone[]", 1185: "timestamp with time zone[]",
+	1186: "interval", 1231: "numeric[]", 2205: "regclass", 2206: "regtype",
+	2950: "uuid", 2951: "uuid[]", 3614: "tsvector", 3615: "tsquery",
+	3802: "jsonb", 3807: "jsonb[]",
+}
+
 // formatPGTypeStatic returns the canonical PostgreSQL SQL type name when the
 // result is a fixed string literal that requires no formatting.
 func formatPGTypeStatic(oid, typmod int64) (string, bool) {
+	if s, ok := pgStaticTypeNames[oid]; ok {
+		return s, true
+	}
 	switch oid {
-	case 0:
-		return "-", true
-	case 16:
-		return "boolean", true
-	case 17:
-		return "bytea", true
-	case 18:
-		return `"char"`, true
-	case 19:
-		return "name", true
-	case 20:
-		return "bigint", true
-	case 21:
-		return "smallint", true
-	case 23:
-		return "integer", true
-	case 25:
-		return "text", true
-	case 26:
-		return "oid", true
-	case 114:
-		return "json", true
-	case 142:
-		return "xml", true
-	case 199:
-		return "json[]", true
-	case 650:
-		return "cidr", true
-	case 700:
-		return "real", true
-	case 701:
-		return "double precision", true
-	case 790:
-		return "money", true
-	case 829:
-		return "macaddr", true
-	case 869:
-		return "inet", true
-	case 1000:
-		return "boolean[]", true
-	case 1001:
-		return "bytea[]", true
-	case 1003:
-		return "name[]", true
-	case 1005:
-		return "smallint[]", true
-	case 1007:
-		return "integer[]", true
-	case 1009:
-		return "text[]", true
-	case 1014:
-		return "character[]", true
-	case 1015:
-		return "character varying[]", true
-	case 1016:
-		return "bigint[]", true
-	case 1021:
-		return "real[]", true
-	case 1022:
-		return "double precision[]", true
-	case 1028:
-		return "oid[]", true
 	case 1042:
 		if typmod <= 4 {
 			return "character", true
@@ -702,8 +658,6 @@ func formatPGTypeStatic(oid, typmod int64) (string, bool) {
 		if typmod <= 4 {
 			return "character varying", true
 		}
-	case 1082:
-		return "date", true
 	case 1083:
 		if typmod < 0 {
 			return "time without time zone", true
@@ -712,22 +666,10 @@ func formatPGTypeStatic(oid, typmod int64) (string, bool) {
 		if typmod < 0 {
 			return "timestamp without time zone", true
 		}
-	case 1115:
-		return "timestamp without time zone[]", true
-	case 1182:
-		return "date[]", true
-	case 1183:
-		return "time without time zone[]", true
 	case 1184:
 		if typmod < 0 {
 			return "timestamp with time zone", true
 		}
-	case 1185:
-		return "timestamp with time zone[]", true
-	case 1186:
-		return "interval", true
-	case 1231:
-		return "numeric[]", true
 	case 1266:
 		if typmod < 0 {
 			return "time with time zone", true
@@ -744,22 +686,6 @@ func formatPGTypeStatic(oid, typmod int64) (string, bool) {
 		if typmod <= 4 {
 			return "numeric", true
 		}
-	case 2205:
-		return "regclass", true
-	case 2206:
-		return "regtype", true
-	case 2950:
-		return "uuid", true
-	case 2951:
-		return "uuid[]", true
-	case 3614:
-		return "tsvector", true
-	case 3615:
-		return "tsquery", true
-	case 3802:
-		return "jsonb", true
-	case 3807:
-		return "jsonb[]", true
 	}
 	return "", false
 }
@@ -770,39 +696,25 @@ func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
 	if s, ok := formatPGTypeStatic(oid, typmod); ok {
 		return append(dst, s...)
 	}
+	var prefix, suffix string
+	val := typmod
 	switch oid {
 	case 1042:
-		dst = append(dst, "character("...)
-		dst = strconv.AppendInt(dst, typmod-4, 10)
-		return append(dst, ')')
+		prefix, suffix, val = "character(", ")", typmod-4
 	case 1043:
-		dst = append(dst, "character varying("...)
-		dst = strconv.AppendInt(dst, typmod-4, 10)
-		return append(dst, ')')
+		prefix, suffix, val = "character varying(", ")", typmod-4
 	case 1083:
-		dst = append(dst, "time("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ") without time zone"...)
+		prefix, suffix = "time(", ") without time zone"
 	case 1114:
-		dst = append(dst, "timestamp("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ") without time zone"...)
+		prefix, suffix = "timestamp(", ") without time zone"
 	case 1184:
-		dst = append(dst, "timestamp("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ") with time zone"...)
+		prefix, suffix = "timestamp(", ") with time zone"
 	case 1266:
-		dst = append(dst, "time("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ") with time zone"...)
+		prefix, suffix = "time(", ") with time zone"
 	case 1560:
-		dst = append(dst, "bit("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ')')
+		prefix, suffix = "bit(", ")"
 	case 1562:
-		dst = append(dst, "bit varying("...)
-		dst = strconv.AppendInt(dst, typmod, 10)
-		return append(dst, ')')
+		prefix, suffix = "bit varying(", ")"
 	case 1700:
 		precision := ((typmod - 4) >> 16) & 0xffff
 		scale := ((typmod-4)&0x7ff ^ 1024) - 1024 // an 11-bit signed field
@@ -814,6 +726,9 @@ func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
 	default:
 		return strconv.AppendInt(dst, oid, 10)
 	}
+	dst = append(dst, prefix...)
+	dst = strconv.AppendInt(dst, val, 10)
+	return append(dst, suffix...)
 }
 
 // formatPGType maps a PostgreSQL type OID and optional typmod onto its canonical

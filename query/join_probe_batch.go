@@ -25,7 +25,6 @@ func (b *joinBuild) probePairsBatch(
 			for i := range n {
 				dst[i] = makeJoinProbeUnmatched(uint32(i))
 			}
-			return dst, joinProbeStats{}
 		}
 		return dst, joinProbeStats{}
 	}
@@ -40,73 +39,13 @@ func (b *joinBuild) probePairsBatch(
 		}
 		return dst, stats
 	}
-	return b.probePairsParallel(dst, keys, kind, useBloom, workers, morselSize, arena)
-}
-
-func (b *joinBuild) probePairsParallel(
-	dst []joinProbePair,
-	keys []scalar,
-	kind joinProbeKind,
-	useBloom bool,
-	workers, morselSize int,
-	arena *joinProbeArena,
-) ([]joinProbePair, joinProbeStats) {
-	n := len(keys)
-	pooled := false
-	if arena == nil {
-		arena = joinProbeArenaPool.Get()
-		pooled = true
-	}
-	nMorsels := (n + morselSize - 1) / morselSize
-	arena.prepare(workers, nMorsels)
-	arena.nextMorsel.Store(0)
-	runWorker := func(w *joinProbeWorker, id uint16) {
-		for {
-			m := int(arena.nextMorsel.Add(1) - 1)
-			if m >= nMorsels {
-				break
-			}
-			start := m * morselSize
-			end := start + morselSize
-			if end > n {
-				end = n
-			}
-			off := len(w.pairs)
-			w.pairs = b.probePairsMorsel(w.pairs, keys, start, end, kind, useBloom, &w.scratch)
-			ln := len(w.pairs) - off
-			w.spans = append(w.spans, joinProbeSpan{morsel: uint32(m), start: uint32(off), length: uint32(ln)})
-			arena.morselMap[m] = joinProbeMorselLoc{worker: id, start: uint32(off), length: uint32(ln)}
-		}
-		w.stats = w.scratch.stats
-	}
-	arena.wg.Add(workers - 1)
-	for wIdx := 1; wIdx < workers; wIdx++ {
-		go func(w *joinProbeWorker, id uint16) {
-			defer arena.wg.Done()
-			runWorker(w, id)
-		}(&arena.workers[wIdx], uint16(wIdx))
-	}
-	runWorker(&arena.workers[0], 0)
-	arena.wg.Wait()
-	total := 0
-	var stats joinProbeStats
-	for i := range workers {
-		total += len(arena.workers[i].pairs)
-		stats.add(arena.workers[i].stats)
-	}
-	dst = ensureJoinProbePairsCap(dst, total)
-	for m := range nMorsels {
-		loc := arena.morselMap[m]
-		if loc.length == 0 {
-			continue
-		}
-		src := arena.workers[loc.worker].pairs[loc.start : loc.start+loc.length]
-		dst = append(dst, src...)
-	}
-	if pooled {
-		joinProbeArenaPool.Put(arena)
-	}
-	return dst, stats
+	return runJoinProbeParallel(
+		dst, n, useBloom, workers, morselSize, arena,
+		func(w *joinProbeWorker) *[]joinProbePair { return &w.pairs },
+		func(out []joinProbePair, s, e int, ub bool, sc *joinProbeScratch) []joinProbePair {
+			return b.probePairsMorsel(out, keys, s, e, kind, ub, sc)
+		},
+	)
 }
 
 // probeRowsBatch probes keys against the immutable joinBuild b for SEMI or ANTI
@@ -125,7 +64,7 @@ func (b *joinBuild) probeRowsBatch(
 	}
 	if !b.active {
 		if kind == joinProbeAnti {
-			dst = ensureUint32Cap(dst, n)
+			dst = ensureSliceCap(dst, n)
 			for i := range n {
 				dst = append(dst, uint32(i))
 			}
@@ -143,73 +82,13 @@ func (b *joinBuild) probeRowsBatch(
 		}
 		return dst, stats
 	}
-	return b.probeRowsParallel(dst, keys, kind, useBloom, workers, morselSize, arena)
-}
-
-func (b *joinBuild) probeRowsParallel(
-	dst []uint32,
-	keys []scalar,
-	kind joinProbeKind,
-	useBloom bool,
-	workers, morselSize int,
-	arena *joinProbeArena,
-) ([]uint32, joinProbeStats) {
-	n := len(keys)
-	pooled := false
-	if arena == nil {
-		arena = joinProbeArenaPool.Get()
-		pooled = true
-	}
-	nMorsels := (n + morselSize - 1) / morselSize
-	arena.prepare(workers, nMorsels)
-	arena.nextMorsel.Store(0)
-	runWorker := func(w *joinProbeWorker, id uint16) {
-		for {
-			m := int(arena.nextMorsel.Add(1) - 1)
-			if m >= nMorsels {
-				break
-			}
-			start := m * morselSize
-			end := start + morselSize
-			if end > n {
-				end = n
-			}
-			off := len(w.rows)
-			w.rows = b.probeRowsMorsel(w.rows, keys, start, end, kind, useBloom, &w.scratch)
-			ln := len(w.rows) - off
-			w.spans = append(w.spans, joinProbeSpan{morsel: uint32(m), start: uint32(off), length: uint32(ln)})
-			arena.morselMap[m] = joinProbeMorselLoc{worker: id, start: uint32(off), length: uint32(ln)}
-		}
-		w.stats = w.scratch.stats
-	}
-	arena.wg.Add(workers - 1)
-	for wIdx := 1; wIdx < workers; wIdx++ {
-		go func(w *joinProbeWorker, id uint16) {
-			defer arena.wg.Done()
-			runWorker(w, id)
-		}(&arena.workers[wIdx], uint16(wIdx))
-	}
-	runWorker(&arena.workers[0], 0)
-	arena.wg.Wait()
-	total := 0
-	var stats joinProbeStats
-	for i := range workers {
-		total += len(arena.workers[i].rows)
-		stats.add(arena.workers[i].stats)
-	}
-	dst = ensureUint32Cap(dst, total)
-	for m := range nMorsels {
-		loc := arena.morselMap[m]
-		if loc.length == 0 {
-			continue
-		}
-		src := arena.workers[loc.worker].rows[loc.start : loc.start+loc.length]
-		dst = append(dst, src...)
-	}
-	if pooled {
-		joinProbeArenaPool.Put(arena)
-	}
-	return dst, stats
+	return runJoinProbeParallel(
+		dst, n, useBloom, workers, morselSize, arena,
+		func(w *joinProbeWorker) *[]uint32 { return &w.rows },
+		func(out []uint32, s, e int, ub bool, sc *joinProbeScratch) []uint32 {
+			return b.probeRowsMorsel(out, keys, s, e, kind, ub, sc)
+		},
+	)
 }
 
 // probeInt64PairsBatch probes typed int64 keys against the immutable joinBuild b
@@ -248,73 +127,13 @@ func (b *joinBuild) probeInt64PairsBatch(
 		}
 		return dst, stats
 	}
-	return b.probeInt64PairsParallel(dst, keys, kind, useBloom, workers, morselSize, arena)
-}
-
-func (b *joinBuild) probeInt64PairsParallel(
-	dst []joinProbePair,
-	keys []int64,
-	kind joinProbeKind,
-	useBloom bool,
-	workers, morselSize int,
-	arena *joinProbeArena,
-) ([]joinProbePair, joinProbeStats) {
-	n := len(keys)
-	pooled := false
-	if arena == nil {
-		arena = joinProbeArenaPool.Get()
-		pooled = true
-	}
-	nMorsels := (n + morselSize - 1) / morselSize
-	arena.prepare(workers, nMorsels)
-	arena.nextMorsel.Store(0)
-	runWorker := func(w *joinProbeWorker, id uint16) {
-		for {
-			m := int(arena.nextMorsel.Add(1) - 1)
-			if m >= nMorsels {
-				break
-			}
-			start := m * morselSize
-			end := start + morselSize
-			if end > n {
-				end = n
-			}
-			off := len(w.pairs)
-			w.pairs = b.probeInt64PairsMorsel(w.pairs, keys, start, end, kind, useBloom, &w.scratch)
-			ln := len(w.pairs) - off
-			w.spans = append(w.spans, joinProbeSpan{morsel: uint32(m), start: uint32(off), length: uint32(ln)})
-			arena.morselMap[m] = joinProbeMorselLoc{worker: id, start: uint32(off), length: uint32(ln)}
-		}
-		w.stats = w.scratch.stats
-	}
-	arena.wg.Add(workers - 1)
-	for wIdx := 1; wIdx < workers; wIdx++ {
-		go func(w *joinProbeWorker, id uint16) {
-			defer arena.wg.Done()
-			runWorker(w, id)
-		}(&arena.workers[wIdx], uint16(wIdx))
-	}
-	runWorker(&arena.workers[0], 0)
-	arena.wg.Wait()
-	total := 0
-	var stats joinProbeStats
-	for i := range workers {
-		total += len(arena.workers[i].pairs)
-		stats.add(arena.workers[i].stats)
-	}
-	dst = ensureJoinProbePairsCap(dst, total)
-	for m := range nMorsels {
-		loc := arena.morselMap[m]
-		if loc.length == 0 {
-			continue
-		}
-		src := arena.workers[loc.worker].pairs[loc.start : loc.start+loc.length]
-		dst = append(dst, src...)
-	}
-	if pooled {
-		joinProbeArenaPool.Put(arena)
-	}
-	return dst, stats
+	return runJoinProbeParallel(
+		dst, n, useBloom, workers, morselSize, arena,
+		func(w *joinProbeWorker) *[]joinProbePair { return &w.pairs },
+		func(out []joinProbePair, s, e int, ub bool, sc *joinProbeScratch) []joinProbePair {
+			return b.probeInt64PairsMorsel(out, keys, s, e, kind, ub, sc)
+		},
+	)
 }
 
 // probeInt64RowsBatch probes typed int64 keys against the immutable joinBuild b
@@ -333,7 +152,7 @@ func (b *joinBuild) probeInt64RowsBatch(
 	}
 	if !b.active {
 		if kind == joinProbeAnti {
-			dst = ensureUint32Cap(dst, n)
+			dst = ensureSliceCap(dst, n)
 			for i := range n {
 				dst = append(dst, uint32(i))
 			}
@@ -351,18 +170,24 @@ func (b *joinBuild) probeInt64RowsBatch(
 		}
 		return dst, stats
 	}
-	return b.probeInt64RowsParallel(dst, keys, kind, useBloom, workers, morselSize, arena)
+	return runJoinProbeParallel(
+		dst, n, useBloom, workers, morselSize, arena,
+		func(w *joinProbeWorker) *[]uint32 { return &w.rows },
+		func(out []uint32, s, e int, ub bool, sc *joinProbeScratch) []uint32 {
+			return b.probeInt64RowsMorsel(out, keys, s, e, kind, ub, sc)
+		},
+	)
 }
 
-func (b *joinBuild) probeInt64RowsParallel(
-	dst []uint32,
-	keys []int64,
-	kind joinProbeKind,
+func runJoinProbeParallel[Out any](
+	dst []Out,
+	n int,
 	useBloom bool,
 	workers, morselSize int,
 	arena *joinProbeArena,
-) ([]uint32, joinProbeStats) {
-	n := len(keys)
+	workerOut func(*joinProbeWorker) *[]Out,
+	morselFn func([]Out, int, int, bool, *joinProbeScratch) []Out,
+) ([]Out, joinProbeStats) {
 	pooled := false
 	if arena == nil {
 		arena = joinProbeArenaPool.Get()
@@ -372,19 +197,17 @@ func (b *joinBuild) probeInt64RowsParallel(
 	arena.prepare(workers, nMorsels)
 	arena.nextMorsel.Store(0)
 	runWorker := func(w *joinProbeWorker, id uint16) {
+		out := workerOut(w)
 		for {
 			m := int(arena.nextMorsel.Add(1) - 1)
 			if m >= nMorsels {
 				break
 			}
 			start := m * morselSize
-			end := start + morselSize
-			if end > n {
-				end = n
-			}
-			off := len(w.rows)
-			w.rows = b.probeInt64RowsMorsel(w.rows, keys, start, end, kind, useBloom, &w.scratch)
-			ln := len(w.rows) - off
+			end := min(start+morselSize, n)
+			off := len(*out)
+			*out = morselFn(*out, start, end, useBloom, &w.scratch)
+			ln := len(*out) - off
 			w.spans = append(w.spans, joinProbeSpan{morsel: uint32(m), start: uint32(off), length: uint32(ln)})
 			arena.morselMap[m] = joinProbeMorselLoc{worker: id, start: uint32(off), length: uint32(ln)}
 		}
@@ -402,16 +225,16 @@ func (b *joinBuild) probeInt64RowsParallel(
 	total := 0
 	var stats joinProbeStats
 	for i := range workers {
-		total += len(arena.workers[i].rows)
+		total += len(*workerOut(&arena.workers[i]))
 		stats.add(arena.workers[i].stats)
 	}
-	dst = ensureUint32Cap(dst, total)
+	dst = ensureSliceCap(dst, total)
 	for m := range nMorsels {
 		loc := arena.morselMap[m]
 		if loc.length == 0 {
 			continue
 		}
-		src := arena.workers[loc.worker].rows[loc.start : loc.start+loc.length]
+		src := (*workerOut(&arena.workers[loc.worker]))[loc.start : loc.start+loc.length]
 		dst = append(dst, src...)
 	}
 	if pooled {
@@ -427,16 +250,9 @@ func resizeJoinProbePairs(dst []joinProbePair, n int) []joinProbePair {
 	return dst[:n]
 }
 
-func ensureJoinProbePairsCap(dst []joinProbePair, n int) []joinProbePair {
+func ensureSliceCap[T any](dst []T, n int) []T {
 	if cap(dst) < n {
-		return make([]joinProbePair, 0, n)
-	}
-	return dst[:0]
-}
-
-func ensureUint32Cap(dst []uint32, n int) []uint32 {
-	if cap(dst) < n {
-		return make([]uint32, 0, n)
+		return make([]T, 0, n)
 	}
 	return dst[:0]
 }

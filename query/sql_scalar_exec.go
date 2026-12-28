@@ -190,42 +190,18 @@ func (r *statementScalar) execute(
 		}
 	}
 
-	rowLimit, byteLimit, err := normalizeResultBudget(options)
-	if err != nil {
+	if err := r.prepareResultBudget(result, options, intermediateResource, frame, rows); err != nil {
 		result.abortResult()
 		return Cursor{}, err
 	}
-	if intermediateResource != "" {
-		rowLimit = -1
-		byteLimit = frame.intermediate.remaining()
-	}
-	result.resultRowsLimit = rowLimit
-	result.resultBytesLimit = byteLimit
-	result.resultBytesUsed = 0
-	required, err := result.checkResultBudget(len(r.outputs), rows, 0)
-	if err != nil {
-		result.abortResult()
-		return Cursor{}, err
-	}
-	result.resultBytesUsed = required
 
 	columns := max(len(r.outputs), len(result.Columns))
-	if cap(result.Columns) < columns {
-		result.Columns = append(result.Columns, make([]ResultColumn, columns-len(result.Columns))...)
-	} else {
-		result.Columns = result.Columns[:columns]
-	}
+	result.Columns = resize(result.Columns, columns)
 	// Dependency columns remain at input cardinality until every input row has
 	// been evaluated. Shrinking an overlapping output column here would make a
 	// filtered/tail result overwrite the very dependency rows it still needs.
 	for column := r.resultDependencyColumns(); column < len(r.outputs); column++ {
-		cells := result.Columns[column].Cells
-		if cap(cells) < rows {
-			cells = append(cells, make([]Cell, rows-len(cells))...)
-		} else {
-			cells = cells[:rows]
-		}
-		result.Columns[column].Cells = cells
+		result.Columns[column].Cells = resize(result.Columns[column].Cells, rows)
 	}
 
 	if r.customFuncProvider() != nil && rows > 0 {
@@ -481,22 +457,9 @@ func (r *statementScalar) executeOrdered(
 	orderCharge = saturatedBytes(orderCharge, cellBytes)
 	ordered.cells = resize(ordered.cells, cellCount)
 
-	rowLimit, byteLimit, err := normalizeResultBudget(options)
-	if err != nil {
+	if err := r.prepareResultBudget(result, options, intermediateResource, frame, rows); err != nil {
 		return Cursor{}, err
 	}
-	if intermediateResource != "" {
-		rowLimit = -1
-		byteLimit = frame.intermediate.remaining()
-	}
-	result.resultRowsLimit = rowLimit
-	result.resultBytesLimit = byteLimit
-	result.resultBytesUsed = 0
-	required, err := result.checkResultBudget(len(r.outputs), rows, 0)
-	if err != nil {
-		return Cursor{}, err
-	}
-	result.resultBytesUsed = required
 
 	r.resultArena.enableOffHeap()
 	r.resultArena.reset()
@@ -552,23 +515,53 @@ func (r *statementScalar) executeOrdered(
 	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
+	if err := r.clearHiddenColumns(result, options.Cancel, operations); err != nil {
+		return Cursor{}, err
+	}
+	result.Columns = result.Columns[:len(r.outputs)]
+	result.RowCount = rows
+	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+}
+
+func (r *statementScalar) prepareResultBudget(
+	result *Result,
+	options ExecOptions,
+	intermediateResource string,
+	frame *statementFrame,
+	rows int,
+) error {
+	rowLimit, byteLimit, err := normalizeResultBudget(options)
+	if err != nil {
+		return err
+	}
+	if intermediateResource != "" {
+		rowLimit = -1
+		byteLimit = frame.intermediate.remaining()
+	}
+	result.resultRowsLimit = rowLimit
+	result.resultBytesLimit = byteLimit
+	result.resultBytesUsed = 0
+	required, err := result.checkResultBudget(len(r.outputs), rows, 0)
+	if err != nil {
+		return err
+	}
+	result.resultBytesUsed = required
+	return nil
+}
+
+func (r *statementScalar) clearHiddenColumns(result *Result, cancel *CancelFlag, operations int) error {
 	for column := len(r.outputs); column < len(result.Columns); column++ {
 		cells := result.Columns[column].Cells
 		for row := range cells {
-			if err := options.Cancel.checkpoint(operations); err != nil {
-				return Cursor{}, err
+			if err := cancel.checkpoint(operations); err != nil {
+				return err
 			}
 			operations++
 			cells[row] = Cell{}
 		}
 		result.Columns[column] = ResultColumn{Cells: cells[:0]}
 	}
-	if err := options.Cancel.err(); err != nil {
-		return Cursor{}, err
-	}
-	result.Columns = result.Columns[:len(r.outputs)]
-	result.RowCount = rows
-	return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+	return cancel.err()
 }
 
 func (r *statementScalar) publishEmptyOrdered(
@@ -581,28 +574,11 @@ func (r *statementScalar) publishEmptyOrdered(
 	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
-	rowLimit, byteLimit, err := normalizeResultBudget(options)
-	if err != nil {
+	if err := r.prepareResultBudget(result, options, intermediateResource, frame, 0); err != nil {
 		return Cursor{}, err
 	}
-	if intermediateResource != "" {
-		rowLimit = -1
-		byteLimit = frame.intermediate.remaining()
-	}
-	result.resultRowsLimit = rowLimit
-	result.resultBytesLimit = byteLimit
-	result.resultBytesUsed = 0
-	required, err := result.checkResultBudget(len(r.outputs), 0, 0)
-	if err != nil {
-		return Cursor{}, err
-	}
-	result.resultBytesUsed = required
 	columns := max(len(r.outputs), len(result.Columns))
-	if cap(result.Columns) < columns {
-		result.Columns = append(result.Columns, make([]ResultColumn, columns-len(result.Columns))...)
-	} else {
-		result.Columns = result.Columns[:columns]
-	}
+	result.Columns = resize(result.Columns, columns)
 	operations := 0
 	for column := range result.Columns {
 		cells := result.Columns[column].Cells

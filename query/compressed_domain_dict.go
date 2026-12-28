@@ -228,24 +228,6 @@ func (d *CDEDictColumn) PrepareEq(needle []byte, scratch *CDEDictFilterScratch) 
 	return nil
 }
 
-// PrepareEqFirstMatch finds the single dictionary code matching needle in O(|dict|).
-func (d *CDEDictColumn) FindEqCode(needle []byte) (uint32, bool, error) {
-	dl := d.DictLen()
-	needleGS, needleOK := newGermanStringAt(needle, 0, 0)
-	for code := range dl {
-		lo := d.DictOffsets[code]
-		hi := d.DictOffsets[code+1]
-		if hi < lo || int(hi) > len(d.DictData) {
-			return 0, false, ErrCDEInvalidInput
-		}
-		entry := d.DictData[lo:hi]
-		if (needleOK && needleGS.EqualBytes(entry, needle)) || (!needleOK && bytes.Equal(entry, needle)) {
-			return uint32(code), true, nil
-		}
-	}
-	return 0, false, nil
-}
-
 // PrepareLike evaluates SQL LIKE (`%`, `_`, `\` escape) once over the
 // dictionary (O(|dict|)), enabling branch-minimal array-indexed scanning over
 // Codes with zero per-row string reads.

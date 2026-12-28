@@ -537,37 +537,7 @@ func (p *plan) extractOuterJoinBatch(
 		}
 		if rawOK {
 			ctx.s, ctx.rows = nil, rows
-			ctx.values = resize(ctx.values, len(p.valuePaths))
-			need := 0
-			for col, path := range p.valuePaths {
-				if path.join == j.slot || col == skipVal {
-					continue
-				}
-				esc, err := escapedTextBytesCancelable(w.raws[col], w.cancel)
-				if err != nil {
-					return nil, err
-				}
-				need += esc
-			}
-			if err := w.admitDecodedText(need); err != nil {
-				return nil, err
-			}
-			w.text = w.text[:0]
-			if cap(w.text) < need {
-				w.text = make([]byte, 0, growCap(cap(w.text), need))
-			}
-			for col, path := range p.valuePaths {
-				if path.join == j.slot || col == skipVal {
-					continue
-				}
-				vals := resize(ctx.values[col], rows)
-				raws := w.raws[col]
-				for row := 0; row < rows; row++ {
-					vals[row] = classifyRawInto(raws[row], &w.text)
-				}
-				ctx.values[col] = vals
-			}
-			return ctx, nil
+			return w.classifyRawColsFiltered(p.valuePaths, j.slot, skipVal, rows)
 		}
 	}
 
@@ -581,7 +551,6 @@ func (p *plan) extractOuterJoinBatch(
 		start = end
 	}
 	ctx.s, ctx.rows = docs, docs.Len()
-	ctx.values = resize(ctx.values, len(p.valuePaths))
 	w.raws = resize(w.raws, len(p.valuePaths))
 	for col, path := range p.valuePaths {
 		if path.join == j.slot || col == skipVal {
@@ -601,9 +570,15 @@ func (p *plan) extractOuterJoinBatch(
 			}
 		}
 	}
+	return w.classifyRawColsFiltered(p.valuePaths, j.slot, skipVal, rows)
+}
+
+func (w *Workspace) classifyRawColsFiltered(paths []compiledPath, skipJoin, skipVal, rows int) (*execCtx, error) {
+	ctx := &w.ctx
+	ctx.values = resize(ctx.values, len(paths))
 	need := 0
-	for col, path := range p.valuePaths {
-		if path.join == j.slot || col == skipVal {
+	for col, path := range paths {
+		if path.join == skipJoin || col == skipVal {
 			continue
 		}
 		esc, err := escapedTextBytesCancelable(w.raws[col], w.cancel)
@@ -619,8 +594,8 @@ func (p *plan) extractOuterJoinBatch(
 	if cap(w.text) < need {
 		w.text = make([]byte, 0, growCap(cap(w.text), need))
 	}
-	for col, path := range p.valuePaths {
-		if path.join == j.slot || col == skipVal {
+	for col, path := range paths {
+		if path.join == skipJoin || col == skipVal {
 			continue
 		}
 		vals := resize(ctx.values[col], rows)
@@ -640,61 +615,7 @@ func rawTopLevelScalarsJoinSkip(
 	dst [][]vibejson.RawValue,
 	row int,
 ) bool {
-	i := rawSkipSpace(src, 0)
-	if i >= len(src) || src[i] != '{' {
-		return false
-	}
-	i++
-	for {
-		i = rawSkipSpace(src, i)
-		if i >= len(src) {
-			return false
-		}
-		if src[i] == '}' {
-			return true
-		}
-		if src[i] != '"' {
-			return false
-		}
-		keyStart := i
-		keyEnd, escaped, ok := rawScanString(src, i)
-		if !ok || escaped {
-			return false
-		}
-		i = rawSkipSpace(src, keyEnd)
-		if i >= len(src) || src[i] != ':' {
-			return false
-		}
-		i = rawSkipSpace(src, i+1)
-		valueStart := i
-		valueEnd, ok := rawSkipValue(src, i)
-		if !ok {
-			return false
-		}
-		key := src[keyStart+1 : keyEnd-1]
-		value := vibejson.RawValue{Src: src[valueStart:valueEnd]}
-		for col := range paths {
-			if paths[col].join == innerJoinSlot || col == skipCol {
-				continue
-			}
-			if rawEqualString(key, paths[col].name) {
-				dst[col][row] = value
-				break
-			}
-		}
-		i = rawSkipSpace(src, valueEnd)
-		if i >= len(src) {
-			return false
-		}
-		switch src[i] {
-		case ',':
-			i++
-		case '}':
-			return true
-		default:
-			return false
-		}
-	}
+	return rawTopLevelScalarsFiltered(src, paths, innerJoinSlot, skipCol, dst, row)
 }
 
 func (result *Result) sortFileTinJoined(p *plan, in *fileTinJoinInner, cancel *CancelFlag) error {

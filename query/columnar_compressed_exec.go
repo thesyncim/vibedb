@@ -596,54 +596,6 @@ func scanWideBlocksParallel(
 	return totalStats, firstErr
 }
 
-// decodeSelectedWideChunks decodes ONLY <= 4096-row chunks containing at least
-// one row in sel (or all chunks when !hasSel) for projCols, and invokes fn with
-// the chunk Batch and chunk-local uint16 selection vector (nil if all rows).
-func decodeSelectedWideChunks(
-	dst *columnbatch.Batch,
-	stripe []byte,
-	totalRows int,
-	projCols []int,
-	sel []uint32,
-	hasSel bool,
-	sel16Buf []uint16,
-	fn func(b *columnbatch.Batch, sel16 []uint16) error,
-) ([]uint16, error) {
-	if !hasSel {
-		for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
-			chunkRows := min(columnbatch.MaxBatchRows, totalRows-start)
-			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, projCols); err != nil {
-				return sel16Buf, err
-			}
-			if err := fn(dst, nil); err != nil {
-				return sel16Buf, err
-			}
-		}
-		return sel16Buf, nil
-	}
-	si := 0
-	for si < len(sel) {
-		chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
-		chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, totalRows)
-		chunkRows := chunkEnd - chunkStart
-		if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, projCols); err != nil {
-			return sel16Buf, err
-		}
-		sel16Buf = sel16Buf[:0]
-		for si < len(sel) && int(sel[si]) < chunkEnd {
-			sel16Buf = append(sel16Buf, uint16(int(sel[si])-chunkStart))
-			si++
-		}
-		if len(sel16Buf) == 0 {
-			continue
-		}
-		if err := fn(dst, sel16Buf); err != nil {
-			return sel16Buf, err
-		}
-	}
-	return sel16Buf, nil
-}
-
 // runMultiFileColumnarSourceInto executes a compiled plan across 0, 1, or N
 // "VCSB" columnar snapshots directly over wide blocks in parallel across cores:
 //  1. Skip pruning FIRST (WSK1 typed min/max + VTT1 Binary-Fuse3) — 0 overflow reads.

@@ -50,102 +50,61 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires an even number of arguments", ErrScalarType, name)
 		}
 		nPairs := argc / 2
-		if name == "jsonb_build_object" && nPairs > 1 {
-			var keyStack [16]string
-			var keys []string
-			if nPairs <= len(keyStack) {
-				keys = keyStack[:nPairs]
-			} else {
-				keys = make([]string, nPairs)
-			}
-			for i := 0; i < nPairs; i++ {
-				k := r.values[argIdx[i*2]]
-				if k.isNull() {
-					return statementScalarValue{}, fmt.Errorf("%w: %s key must not be null", ErrScalarType, name)
-				}
-				if k.value.kind == kindString {
-					keys[i] = k.value.sval
-				} else {
-					kLen := scalarDisplayLen(k)
-					if err := intermediate.reserveScalarArena(intermediateCharge, arena, kLen, "scalar jsonb_build_object workspace"); err != nil {
-						return statementScalarValue{}, err
-					}
-					growScalarArena(arena, int(kLen))
-					ks := len(*arena)
-					*arena = appendScalarDisplay(*arena, k)
-					keys[i] = byteview.String((*arena)[ks:len(*arena):len(*arena)])
-				}
-			}
-			var need int64 = 2
-			var dupMask uint64
-			wroteCount := false
-			for i := 0; i < nPairs; i++ {
-				dup := false
-				for j := i + 1; j < nPairs; j++ {
-					if keys[j] == keys[i] {
-						dup = true
-						break
-					}
-				}
-				if dup {
-					if i < 64 {
-						dupMask |= uint64(1) << uint(i)
-					}
-					continue
-				}
-				if wroteCount {
-					need = saturatedBytes(need, 1)
-				}
-				wroteCount = true
-				need = saturatedBytes(need, jsonStringEncodedLen(keys[i]))
-				need = saturatedBytes(need, 1)
-				need = saturatedBytes(need, scalarJSONEncodedLen(r.values[argIdx[i*2+1]]))
-			}
-			if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar jsonb_build_object workspace"); err != nil {
-				return statementScalarValue{}, err
-			}
-			growScalarArena(arena, int(need))
-			start := len(*arena)
-			*arena = append(*arena, '{')
-			wrote := false
-			for i := 0; i < nPairs; i++ {
-				var dup bool
-				if i < 64 {
-					dup = dupMask&(uint64(1)<<uint(i)) != 0
-				} else {
-					for j := i + 1; j < nPairs; j++ {
-						if keys[j] == keys[i] {
-							dup = true
-							break
-						}
-					}
-				}
-				if dup {
-					continue
-				}
-				if wrote {
-					*arena = append(*arena, ',')
-				}
-				wrote = true
-				*arena = appendJSONString(*arena, keys[i])
-				*arena = append(*arena, ':')
-				*arena = appendScalarJSON(*arena, r.values[argIdx[i*2+1]])
-			}
-			*arena = append(*arena, '}')
-			return arenaJSONValue(arena, start), nil
+		dedup := name == "jsonb_build_object" && nPairs > 1
+		var keyStack [16]string
+		var keys []string
+		if nPairs <= len(keyStack) {
+			keys = keyStack[:nPairs]
+		} else {
+			keys = make([]string, nPairs)
 		}
-		var need int64 = 2
-		for i := 0; i < argc; i += 2 {
-			k := r.values[argIdx[i]]
+		for i := range nPairs {
+			k := r.values[argIdx[i*2]]
 			if k.isNull() {
 				return statementScalarValue{}, fmt.Errorf("%w: %s key must not be null", ErrScalarType, name)
 			}
-			if i > 0 {
+			if k.value.kind == kindString {
+				keys[i] = k.value.sval
+			} else if !dedup && (k.direct || k.exact) && len(k.cell.raw) != 0 {
+				keys[i] = byteview.String(k.cell.raw)
+			} else {
+				kLen := scalarDisplayLen(k)
+				if err := intermediate.reserveScalarArena(intermediateCharge, arena, kLen, "scalar json_build_object workspace"); err != nil {
+					return statementScalarValue{}, err
+				}
+				growScalarArena(arena, int(kLen))
+				ks := len(*arena)
+				*arena = appendScalarDisplay(*arena, k)
+				keys[i] = byteview.String((*arena)[ks:len(*arena):len(*arena)])
+			}
+		}
+		var dupMask uint64
+		isDup := func(i int) bool {
+			if !dedup {
+				return false
+			}
+			for j := i + 1; j < nPairs; j++ {
+				if keys[j] == keys[i] {
+					return true
+				}
+			}
+			return false
+		}
+		var need int64 = 2
+		wroteCount := false
+		for i := range nPairs {
+			if isDup(i) {
+				if i < 64 {
+					dupMask |= uint64(1) << uint(i)
+				}
+				continue
+			}
+			if wroteCount {
 				need = saturatedBytes(need, 1)
 			}
-			need = saturatedBytes(need, scalarDisplayJSONStringLen(k))
-			need = saturatedBytes(need, 1)
-			need = saturatedBytes(need, scalarJSONEncodedLen(r.values[argIdx[i+1]]))
+			wroteCount = true
+			need = saturatedBytes(saturatedBytes(need, jsonStringEncodedLen(keys[i])), 1)
+			need = saturatedBytes(need, scalarJSONEncodedLen(r.values[argIdx[i*2+1]]))
 		}
 		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar json_build_object workspace"); err != nil {
 			return statementScalarValue{}, err
@@ -153,22 +112,18 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = append(*arena, '{')
-		for i := 0; i < argc; i += 2 {
-			k := r.values[argIdx[i]]
-			if i > 0 {
+		wrote := false
+		for i := range nPairs {
+			if dedup && ((i < 64 && dupMask&(uint64(1)<<uint(i)) != 0) || (i >= 64 && isDup(i))) {
+				continue
+			}
+			if wrote {
 				*arena = append(*arena, ',')
 			}
-			if k.value.kind == kindString {
-				*arena = appendJSONString(*arena, k.value.sval)
-			} else if (k.direct || k.exact) && len(k.cell.raw) != 0 {
-				*arena = appendJSONString(*arena, byteview.String(k.cell.raw))
-			} else {
-				var kbuf [64]byte
-				kb := appendScalarDisplay(kbuf[:0], k)
-				*arena = appendJSONString(*arena, byteview.String(kb))
-			}
+			wrote = true
+			*arena = appendJSONString(*arena, keys[i])
 			*arena = append(*arena, ':')
-			*arena = appendScalarJSON(*arena, r.values[argIdx[i+1]])
+			*arena = appendScalarJSON(*arena, r.values[argIdx[i*2+1]])
 		}
 		*arena = append(*arena, '}')
 		return arenaJSONValue(arena, start), nil
@@ -497,15 +452,31 @@ func parsePGJSONPathInto(
 }
 
 func trimASCIIBytes(b []byte) []byte {
-	start := 0
-	for start < len(b) && isASCIISpace(b[start]) {
+	start, end := 0, len(b)
+	for start < end && isASCIISpace(b[start]) {
 		start++
 	}
-	end := len(b)
 	for end > start && isASCIISpace(b[end-1]) {
 		end--
 	}
 	return b[start:end]
+}
+
+func appendJSONStringFallback(
+	arena *[]byte,
+	s string,
+	intermediate *intermediateBudget,
+	charge *int64,
+	resource string,
+) ([]byte, error) {
+	need := jsonStringEncodedLen(s)
+	if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
+		return nil, err
+	}
+	growScalarArena(arena, int(need))
+	start := len(*arena)
+	*arena = appendJSONString(*arena, s)
+	return (*arena)[start:len(*arena):len(*arena)], nil
 }
 
 func scalarJSONSetTarget(
@@ -520,14 +491,7 @@ func scalarJSONSetTarget(
 		if len(trimmed) > 0 && vibejson.Valid(byteview.Bytes(trimmed)) {
 			return byteview.Bytes(trimmed), nil
 		}
-		need := jsonStringEncodedLen(v.value.sval)
-		if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
-			return nil, err
-		}
-		growScalarArena(arena, int(need))
-		start := len(*arena)
-		*arena = appendJSONString(*arena, v.value.sval)
-		return (*arena)[start:len(*arena):len(*arena)], nil
+		return appendJSONStringFallback(arena, v.value.sval, intermediate, charge, resource)
 	}
 	rawBytes, err := scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
 	if err != nil {
@@ -576,27 +540,13 @@ func scalarJSONSetValue(
 		if vibejson.Valid(raw) {
 			return raw, nil
 		}
-		need := jsonStringEncodedLen(byteview.String(raw))
-		if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
-			return nil, err
-		}
-		growScalarArena(arena, int(need))
-		start := len(*arena)
-		*arena = appendJSONString(*arena, byteview.String(raw))
-		return (*arena)[start:len(*arena):len(*arena)], nil
+		return appendJSONStringFallback(arena, byteview.String(raw), intermediate, charge, resource)
 	}
 	if v.value.kind == kindString {
 		if vibejson.Valid(byteview.Bytes(v.value.sval)) {
 			return byteview.Bytes(v.value.sval), nil
 		}
-		need := jsonStringEncodedLen(v.value.sval)
-		if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
-			return nil, err
-		}
-		growScalarArena(arena, int(need))
-		start := len(*arena)
-		*arena = appendJSONString(*arena, v.value.sval)
-		return (*arena)[start:len(*arena):len(*arena)], nil
+		return appendJSONStringFallback(arena, v.value.sval, intermediate, charge, resource)
 	}
 	return scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
 }
