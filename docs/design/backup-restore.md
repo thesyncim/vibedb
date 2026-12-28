@@ -2,55 +2,54 @@
 
 [Documentation](../README.md) / [Design](README.md) / Backup and restore
 
-A backup can be complete and still capture different points in time.
-Consider an order and its payment on separate shards. An export can see
-the order after commit and the payment while it is still prepared.
-Restore drops prepared state. A successful index audit cannot rule out
-this kind of partial transaction, so the default backup cuts every group
-at one timestamp.
+Independent per-group snapshots can each be internally complete yet still
+violate cross-group atomicity. If a distributed transaction updates an order
+row on one shard and its payment row on another, independent exports can capture
+the order after commit while the payment is still prepared. Because restore
+discards prepared state, a successful index audit alone cannot detect this
+partial transaction. Default cluster backups therefore cut every Raft group at
+a single hybrid logical timestamp `T`.
 
-**Invariant.** A published default backup contains each distributed
-transaction in every participating group's artifact or in none. The
-gateway publishes only when every group returned an artifact at the same
-`T` and the catalog's generation and digest did not change during the
-collection.
+**Invariant.** A published default backup contains each distributed transaction
+in every participating group's artifact or in none. The gateway publishes a
+backup only when every group returns an artifact at the same `T` and neither
+the catalog generation nor its digest changed during collection.
 
-| Mode | What the repository verifies |
+| Mode | Guarantee verified by the repository |
 | --- | --- |
-| Default | The [coordinator](../../internal/gatewayruntime/backup_operator.go) requests one hybrid logical timestamp `T` for every group. A companion certificate binds the cuts to it. |
-| `--allow-partial-transactions` | Each group exported a valid snapshot under the same catalog. Each group chooses its own position, called a cut. |
+| Default | The [coordinator](../../internal/gatewayruntime/backup_operator.go) selects one hybrid logical timestamp `T` for every group and binds all cuts to it with a companion certificate. |
+| `--allow-partial-transactions` | Every group exports a valid snapshot under the same catalog, but each group chooses its own cut independently. |
 
-### Why one timestamp captures a transaction whole
+### Shared-timestamp consistency
 
-A distributed transaction commits at one timestamp `s` on every
-participant. A group's closed timestamp stays below the prepare timestamp
-of every transaction it still holds prepared, so a group admits `T` only
-after every transaction with `s <= T` is applied there. The
-[backup reader](as-of-reads.md#backup-at-a-timestamp) pins the latest
-snapshot and rewinds each user relation to `T` with the before-image
-window, so a transaction with `s > T` is absent even where it was
-already applied. Each transaction is therefore in every group's artifact
-or in none.
+A distributed transaction commits at a single timestamp `s` across every
+participating group. Because each group's closed timestamp remains strictly
+below the prepare timestamp of any transaction it still holds prepared, a group
+admits a backup cut at `T` only after every transaction with `s <= T` has
+applied there. Conversely, the [backup reader](as-of-reads.md#backup-at-a-timestamp)
+pins the latest snapshot and rewinds each user relation back to `T` using the
+before-image window, so any transaction with `s > T` is undone even on groups
+that have already applied it. Every transaction therefore appears in either all
+participating artifacts or none.
 
-For example, an order row lives in group A and its payment row in group
-B, and their transaction commits at `s = 105`. With `T = 100`, group A may
-already have applied the order when its export starts. Its reader rewinds
-the order row to the value it had at 100, so the order is absent. Group B
-may still hold the payment prepared. If the prepare timestamp is at or
-below 100, B refuses the cut until the decision arrives. Either way the
-payment was not committed at 100, so B's artifact has no payment. With
-`T = 110`, group B refuses until it has applied the commit, and then both
-rows are present.
+For a transaction writing an order in group A and a payment in group B with
+commit timestamp `s = 105`, a backup cut at `T = 100` rewinds the order on A
+even if A already applied the commit. On B, if the payment is still prepared
+with a prepare timestamp at or below 100, B refuses the cut until the decision
+arrives; otherwise B's state at 100 also predates the commit. In either case
+both artifacts exclude the transaction. At `T = 110`, B refuses until it has
+applied the commit, so both artifacts include it.
 
-A group refuses `T` when its closure is held below it or its history
-floor is above it. With a coordinator-chosen `T` the gateway discards
-the drafts, which were never submitted, and probes a fresh `T`. It tries
-at most four timestamps, waiting 20, 40 and 80 ms between them. It never
-falls back to independent cuts. An explicit `T` is never moved or retried.
+A group refuses `T` whenever its closed timestamp is held below `T` or its
+history floor has advanced above `T`. When the coordinator chose `T` itself,
+the gateway discards the unsubmitted drafts and probes a fresh timestamp,
+making at most four attempts with 20 ms, 40 ms, and 80 ms backoff between them;
+it never falls back to independent cuts. An operator-supplied `T` is neither
+shifted nor retried.
 
-Use the [backup runbook](../operations/backup-restore.md) for commands.
-The rest of this page explains how to distinguish a published backup from
-an interrupted export.
+Operational commands live in the [backup runbook](../operations/backup-restore.md).
+The sections below describe how publication and restore distinguish committed
+artifacts from interrupted exports.
 
 ## Backup: certificate-last cut vector
 
@@ -62,114 +61,118 @@ flowchart LR
     Repo -->|all drafts fsynced| Cert[Publish certificate last]
 ```
 
-1. Read the catalog's list of groups, including the catalog itself,
-   the request ledger and the data shards.
-2. Probe each leader's clock and choose the highest commit clock as `T`,
-   unless the operator gave one. The probe also makes each group start
-   recording before-images, so changes above `T` can be undone later. An
-   explicit `T` is probed too: it must be at or above every group's
-   retained history floor, or the backup is refused before any export
-   with the earliest time every group retains. Ask each leader over `vibedb-shard-control` for a snapshot at
-   a `ReadIndex` cut, rewound to `T`. One pass computes the size and
-   hash. A second streams the same bytes into a draft file.
-3. Check each cut's ownership epoch, range and schema generation against
-   its route. Read the catalog again and compare both generation and digest.
-   A split, move or schema change can invalidate the inventory. Discard
-   those drafts and start again. Three failed attempts return
-   `gateway.ErrBackupCatalogDrift`, which reads `gateway: catalog changed
-   during backup collection`.
-4. Submit the catalog operation only after this check. Its inventory
-   becomes immutable. Verify and sync all drafts, publish the certificate
-   and then advance the operation.
+1. Read the catalog's complete list of groups, covering the catalog itself, the
+   request ledger, and all data shards.
+2. Probe each leader's clock and select the highest commit clock as `T` unless
+   the operator supplied one. The probe also arms before-image recording on each
+   group so writes above `T` can be undone during export. Explicit timestamps
+   are probed as well: if `T` falls below any group's retained floor, the
+   backup is refused before any data streams and reports the earliest retained
+   timestamp across all groups. The controller then requests a snapshot from
+   each leader over `vibedb-shard-control` at a `ReadIndex` cut rewound to `T`.
+   The first pass computes the size and hash, and the second streams the exact
+   same bytes into a draft file.
+3. Verify each cut's ownership epoch, key range, and schema generation against
+   its route. Re-read the catalog and compare both its generation and digest so
+   a concurrent split, move, or schema change invalidates the inventory. On
+   mismatch, discard the drafts and restart collection; three failed attempts
+   return `gateway.ErrBackupCatalogDrift` (`gateway: catalog changed during
+   backup collection`).
+4. Submit the catalog operation only after that check succeeds, freezing its
+   inventory. Verify and sync all draft files, publish the certificate last,
+   and advance the catalog operation.
 
-The certificate includes the writer's `buildgate` identities for the wire
-and disk formats. Export requires `backup` and needs no restore target.
+The certificate records the writer's `buildgate` wire and disk format
+identities. Export requires the `backup` capability and needs no restore
+target.
 
-| Last durable change before a crash | What recovery can do |
+| Last durable change before a crash | Recovery action |
 | --- | --- |
-| Drafts only | Remove orphaned files. The backup has no publication authority. |
-| Submitted catalog intent without a certificate | Recollect only if the original catalog inventory still matches. Otherwise use a new ID. |
-| Certificate published but catalog still collecting | Retry on the same repository. The gateway checks the certificate against the original inventory, requested mode and timestamp before advancing the catalog. No old shard leaders are needed, even after a split. |
-| Certificate renamed to a deletion marker and synced | Finish releasing the backup. Only this marker permits unlinking the artifacts. |
+| Drafts only | Remove orphaned files; without a certificate the backup holds no publication authority. |
+| Submitted catalog intent without a certificate | Recollect only if the original catalog inventory still matches; otherwise start under a new backup ID. |
+| Certificate published while catalog remains in collecting state | Retry against the same repository. The gateway validates the certificate against the original inventory, mode, and timestamp before advancing the catalog, without contacting old shard leaders even after a split. |
+| Certificate renamed to a deletion marker and synced | Finish releasing the backup; only this marker authorizes unlinking the artifacts. |
 
 ## Restore: fresh identities and gated activation
 
-**Restore creates a fork. The source remains writable.** Keep client traffic
-away from the target until you have decided which cluster should own it.
+**Restore creates an independent fork while the source cluster remains
+writable.** Keep client traffic away from the target until ownership is
+decided.
 
-### Validate the inputs
+### Validate inputs
 
-Artifact verification, admission, staging, sealing and reopening all check
-the format identities before reading artifact data. A mismatch returns
-`clusterbackup.ErrBuildIdentity`. Once verified, the staging directory
-is an independent repository. Restore can continue without the original.
+Artifact verification, admission, staging, sealing, and reopening all verify
+format build identities before reading artifact data, returning
+`clusterbackup.ErrBuildIdentity` on mismatch. Once verified, the staging
+directory is self-contained and restore can proceed without the original
+repository.
 
 A staged retry must match the complete permit, including the destination
-cluster and incarnation. Finish in-flight restores before upgrading.
-Older staged proofs cover only the restore ID and certificate, so this
-build refuses to continue those operations. Backup files and staging
-permits keep their existing encoding.
+cluster ID and incarnation. Because older staged proofs cover only the restore
+ID and certificate, this build refuses to resume them; in-flight restores must
+finish before upgrading, though backup files and staging permits retain their
+existing encoding.
 
 The sealed operation fixes the certificate, artifacts, destination schemas,
-policy and generation-1 catalog. The destination needs a different pair of
-cluster ID and incarnation. Reusing the cluster ID with a new incarnation
-is valid. Choose fresh group, shard-incarnation, member, node and store IDs.
-The target starts closed with fresh catalog genesis, head and policy rows.
+policy, and generation-1 catalog. The destination must supply a distinct
+`(cluster ID, incarnation)` pair (reusing the cluster ID with a new incarnation
+is valid) along with fresh group, shard-incarnation, member, node, and store
+IDs. The target starts closed with fresh catalog genesis, head, and policy
+rows.
 
-### Check the indexes
+### Check indexes
 
-Local writes rebuild exact indexes. Global indexes travel as rows in their
-own relations. Before installing any group or opening a catalog session,
-`restore-activate` checks every ready global index.
+Local writes rebuild exact indexes on demand, whereas global indexes travel as
+rows in their own relations. Before installing any group or opening a catalog
+session, `restore-activate` audits every ready global index:
 
-1. Stream all artifacts. Derive the expected entry key and locator from
-   each base row with the gateway's own index program.
-2. Compare expected and stored entries, including duplicates, using 1,024
+1. Stream all artifacts and derive the expected index entry key and locator
+   from each base row using the gateway's index program.
+2. Compare expected and stored entries (including duplicates) across 1,024
    buckets of additive SHA-256 digests per index.
-3. Rescan mismatched buckets, keeping at most 4,096 candidates per side.
-   Report up to 16 keys. Reject an index relation without a corresponding
-   ready index in the target catalog.
+3. Rescan any mismatched buckets while retaining at most 4,096 candidates per
+   side, reporting up to 16 differing keys. Reject any index relation lacking a
+   corresponding ready index in the target catalog.
 
-Activation requires `gateway.RestoreIndexAudit`. A row and its index
-disagreeing blocks activation, even if both files passed their checksums.
+Activation requires `gateway.RestoreIndexAudit`; any disagreement between base
+rows and global index entries blocks activation even if every artifact passed
+its checksum.
 
 ### Open the target
 
 `restore-activate` records an activation witness in the three-replica target
-catalog. A separate `ReadIndex` confirms the write. The gateway then
-installs a serving grant on every node. A grant lives in process memory,
-so a restarted replica needs one again before taking requests.
+catalog and confirms it with a separate `ReadIndex`. The gateway then installs
+an in-memory serving grant on every node; because grants are not persisted, a
+restarted replica requires a fresh grant before serving requests.
 
 ## Limitations
 
-- The target accepts only ready global indexes. A backup taken during
-  an index build cannot restore that index.
+- The target accepts only ready global indexes, so a backup captured during an
+  index build cannot restore that in-progress index.
 - Restore cannot migrate schemas or cross incompatible build identities.
-- Each export reads the logical data twice. No required CI test combines
-  live export, foreground load and leader loss.
-- Changes above `T` must still be in the group's before-image window,
-  which keeps about six seconds. All groups of a process share one 64 MiB
-  budget for the records and their indexes. Each group pins that history
-  only when its own export starts. The gateway runs at most eight exports
-  at once, and each shard process streams only `max_source_concurrent`
-  of them (2 by default), so a node leading several groups starts its
-  later ones only as earlier streams finish. A busy group whose export
-  starts more than about six seconds after `T` is refused; the
-  coordinator then retries at a fresh `T` within its four-attempt bound.
-  Pinning every group before streaming any is not implemented.
-- A group keeps history only from when recording started. An explicit `T`
-  older than that, for example one before the first backup or `AS OF` read
-  on an idle cluster, is refused. A `T` ahead of the groups' commit clocks
-  must close within the shard's 500 ms wait, or it is refused as not
-  closed; an explicit `T` is never retried, so pick one at or slightly
-  below the current time and above the reported floor.
-- A shard process admits as many concurrent backup streams as its
-  replica-control manifest's `max_source_concurrent` allows, and the
-  prepare commands write 2. A request beyond that gets a typed busy
-  refusal before any artifact byte, and the gateway waits for a slot with
-  jittered backoff (2 ms doubling to 250 ms) bounded only by the request
-  timeout, so a node leading many exported groups slows the backup
-  instead of failing it.
+- Each export scans logical data twice, and no required CI test combines live
+  export, foreground load, and leader loss.
+- Writes above `T` must remain inside each group's before-image window
+  (approximately six seconds, drawn from a per-process 64 MiB shared pool for
+  records and indexes). Because each group pins its history only when its own
+  export begins, and because the gateway runs at most eight concurrent exports
+  while each shard process streams `max_source_concurrent` of them (2 by
+  default), a busy group queued behind earlier streams can age past six seconds
+  and refuse `T`. Coordinator-chosen backups retry at a fresh `T` within the
+  four-attempt bound; pinning every group before streaming any is not
+  implemented.
+- Recording starts only when a group is probed or receives an `AS OF` read, so
+  an explicit `T` predating the first probe on an idle cluster is refused. An
+  explicit `T` ahead of the groups' commit clocks must close within the shard's
+  500 ms wait or fail as not closed; because explicit timestamps are never
+  retried, callers should choose a `T` at or slightly below current time and
+  above the reported floor.
+- A shard process admits up to `max_source_concurrent` concurrent backup streams
+  from its replica-control manifest (prepare commands write 2). Requests past
+  that limit receive a typed busy refusal before any artifact byte streams, and
+  the gateway retries with jittered backoff (2 ms doubling to 250 ms) bounded
+  only by the request timeout, so high group counts slow backups rather than
+  failing them.
 
 ## Tests that pin this design
 
@@ -189,9 +192,9 @@ so a restarted replica needs one again before taking requests.
 | [`TestRestoreActivationRequiresIndependentTargetCapabilityBeforeEffects`](../../gateway/restore_activation_test.go) | Activation checks the operator's capabilities before it changes anything. |
 | [`TestRestoredRF3ExternalProcessServingAndFailover`](../../cmd/vibedb-shard/restore_rf3_process_test.go) | Real restored processes serve only after the activation witness is committed to the target catalog and read back, and keep serving across a failover. It is the CI gate below. |
 
-No test drives the shard's own backup reader
+No test currently drives the shard's own backup reader
 ([rf3_backup_consistent.go](../../cmd/vibedb-shard/rf3_backup_consistent.go))
-through a live export. The service tests substitute their own reader.
+through a live export; the service tests substitute a stub reader.
 
 ## Source map
 
