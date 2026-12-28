@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"math/bits"
 	"sort"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -86,15 +85,9 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 
 	// Documents in deterministic DocID order.
 	docIDs := make([]DocID, 0, ix.docs.Len())
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			docIDs = append(docIDs, DocID(gr.keys[slot]))
-		}
-	}
+	ix.docs.ForEach(func(k uint64, _ docMeta) {
+		docIDs = append(docIDs, DocID(k))
+	})
 	sort.Slice(docIDs, func(i, j int) bool { return docIDs[i] < docIDs[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(docIDs)))
 	for _, id := range docIDs {
@@ -109,15 +102,9 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 
 	// Postings in deterministic hash order.
 	hashes := make([]uint64, 0, ix.postIdx.Len())
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			hashes = append(hashes, gr.keys[slot])
-		}
-	}
+	ix.postIdx.ForEach(func(k uint64, _ uint32) {
+		hashes = append(hashes, k)
+	})
 	sort.Slice(hashes, func(i, j int) bool { return hashes[i] < hashes[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(hashes)))
 	for _, h := range hashes {

@@ -380,16 +380,14 @@ func (sh *reactorShard) syncFastConns() {
 			idx++
 		}
 	}
-	for i := range sh.extra.slots {
-		if !sh.extra.slots[i].used {
-			continue
-		}
+	sh.extra.forEach(func(_ int, rc *reactorConn) bool {
 		if idx >= reactorSoloMaxConns {
-			break
+			return false
 		}
-		sh.fastConns[idx] = sh.extra.slots[i].val
+		sh.fastConns[idx] = rc
 		idx++
-	}
+		return true
+	})
 }
 
 func (sh *reactorShard) lookupConn(fd int) *reactorConn {
@@ -476,13 +474,16 @@ func (sh *reactorShard) closeAllConns() {
 		rc.Shutdown()
 		go rc.finalize()
 	}
-	for i := range sh.extra.slots {
-		if !sh.extra.slots[i].used {
-			continue
+	if n := sh.extra.len(); n > 0 {
+		extra := make([]*reactorConn, 0, n)
+		sh.extra.forEach(func(_ int, rc *reactorConn) bool {
+			extra = append(extra, rc)
+			return true
+		})
+		for _, rc := range extra {
+			sh.detachConn(rc)
+			rc.Shutdown()
+			go rc.finalize()
 		}
-		rc := sh.extra.slots[i].val
-		sh.detachConn(rc)
-		rc.Shutdown()
-		go rc.finalize()
 	}
 }

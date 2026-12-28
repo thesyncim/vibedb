@@ -160,6 +160,22 @@ func (s *Set[K]) Reserve(n int) {
 	}
 }
 
+// Range calls fn for each live element until fn returns false.
+// Iteration order is unspecified.
+func (s *Set[K]) Range(fn func(K) bool) {
+	if s.len == 0 {
+		return
+	}
+	if s.hasZero && !fn(0) {
+		return
+	}
+	for _, k := range s.keys {
+		if k != 0 && !fn(k) {
+			return
+		}
+	}
+}
+
 // AppendTo appends all elements in the set to dst and returns the extended
 // slice. Iteration order is unspecified.
 func (s *Set[K]) AppendTo(dst []K) []K {

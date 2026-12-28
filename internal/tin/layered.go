@@ -1,7 +1,6 @@
 package tin
 
 import (
-	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -109,17 +108,11 @@ func (s *dfMemoSnap) lookup(term uint64) (uint32, bool) {
 
 func buildDFMemoSnap(m *u64Map[dfEntry]) *dfMemoSnap {
 	exact := 0
-	for gi := range m.groups {
-		gr := &m.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			if !gr.vals[slot].stale {
-				exact++
-			}
+	m.ForEach(func(_ uint64, e dfEntry) {
+		if !e.stale {
+			exact++
 		}
-	}
+	})
 	if exact == 0 {
 		return nil
 	}
@@ -129,24 +122,16 @@ func buildDFMemoSnap(m *u64Map[dfEntry]) *dfMemoSnap {
 	}
 	slots := make([]dfMemoSlot, size)
 	mask := uint64(size - 1)
-	for gi := range m.groups {
-		gr := &m.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			e := gr.vals[slot]
-			if e.stale {
-				continue
-			}
-			term := gr.keys[slot]
-			idx := (term * 0x9e3779b97f4a7c15) >> 32
-			for slots[idx&mask].used != 0 {
-				idx++
-			}
-			slots[idx&mask] = dfMemoSlot{key: term, dead: e.dead, used: 1}
+	m.ForEach(func(term uint64, e dfEntry) {
+		if e.stale {
+			return
 		}
-	}
+		idx := (term * 0x9e3779b97f4a7c15) >> 32
+		for slots[idx&mask].used != 0 {
+			idx++
+		}
+		slots[idx&mask] = dfMemoSlot{key: term, dead: e.dead, used: 1}
+	})
 	return &dfMemoSnap{slots: slots, mask: mask}
 }
 
@@ -171,18 +156,11 @@ func (l *Layered) Derive(dead *Tombstones) *Layered {
 	l.memo.mu.RLock()
 	if l.memo.m.Len() > 0 {
 		c.memo.m.Reserve(l.memo.m.Len())
-		for gi := range l.memo.m.groups {
-			gr := &l.memo.m.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				e := gr.vals[slot]
-				if !e.stale {
-					c.memo.m.Set(gr.keys[slot], dfEntry{dead: e.dead, stale: true})
-				}
+		l.memo.m.ForEach(func(k uint64, e dfEntry) {
+			if !e.stale {
+				c.memo.m.Set(k, dfEntry{dead: e.dead, stale: true})
 			}
-		}
+		})
 	}
 	l.memo.mu.RUnlock()
 	return c
@@ -250,17 +228,9 @@ func (l *Layered) ForEachLiveDocID(fn func(DocID) bool) {
 		}
 	}
 	if l.delta != nil && l.delta.nDocs > 0 {
-		for gi := range l.delta.docs.groups {
-			gr := &l.delta.docs.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				if !fn(DocID(gr.keys[slot])) {
-					return
-				}
-			}
-		}
+		l.delta.docs.Range(func(k uint64, _ docMeta) bool {
+			return fn(DocID(k))
+		})
 	}
 }
 

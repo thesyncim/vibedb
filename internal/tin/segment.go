@@ -3,7 +3,6 @@ package tin
 import (
 	"encoding/binary"
 	"fmt"
-	"math/bits"
 	"slices"
 )
 
@@ -52,15 +51,9 @@ func (ix *Index) ExportSegment() *Segment {
 	defer ix.mu.RUnlock()
 
 	dictHashes := make([]uint64, 0, ix.dict.Len())
-	for gi := range ix.dict.groups {
-		gr := &ix.dict.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			dictHashes = append(dictHashes, gr.keys[slot])
-		}
-	}
+	ix.dict.ForEach(func(k uint64, _ spellSpan) {
+		dictHashes = append(dictHashes, k)
+	})
 	slices.Sort(dictHashes)
 	dictOffsets := make([]uint32, len(dictHashes)+1)
 	arenaBytes := 0
@@ -76,15 +69,9 @@ func (ix *Index) ExportSegment() *Segment {
 	}
 
 	docIDs := make([]DocID, 0, ix.docs.Len())
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			docIDs = append(docIDs, DocID(gr.keys[slot]))
-		}
-	}
+	ix.docs.ForEach(func(k uint64, _ docMeta) {
+		docIDs = append(docIDs, DocID(k))
+	})
 	slices.Sort(docIDs)
 	docLens := make([]uint32, len(docIDs))
 	for i, id := range docIDs {
@@ -93,18 +80,12 @@ func (ix *Index) ExportSegment() *Segment {
 	}
 
 	lists := make([]SegmentList, 0, ix.postIdx.Len())
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			p := &ix.postHdrs[gr.vals[slot]]
-			if p.sealed != nil {
-				lists = append(lists, SegmentList{Term: gr.keys[slot], Postings: p.sealed})
-			}
+	ix.postIdx.ForEach(func(k uint64, idx uint32) {
+		p := &ix.postHdrs[idx]
+		if p.sealed != nil {
+			lists = append(lists, SegmentList{Term: k, Postings: p.sealed})
 		}
-	}
+	})
 	slices.SortFunc(lists, func(a, b SegmentList) int {
 		if a.Term < b.Term {
 			return -1

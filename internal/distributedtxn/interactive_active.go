@@ -29,14 +29,7 @@ func (s *activeTxnShard) entries(yield func(uint64, activeTxnEntry) bool) {
 		yield(s.id, s.first)
 		return
 	}
-	for i := range s.txns.slots {
-		if !s.txns.slots[i].used {
-			continue
-		}
-		if !yield(s.txns.slots[i].key, s.txns.slots[i].val) {
-			return
-		}
-	}
+	s.txns.forEach(yield)
 }
 
 type inFlightCommitEntry struct {

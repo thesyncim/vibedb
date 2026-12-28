@@ -3,7 +3,6 @@ package tin
 import (
 	"fmt"
 	"math"
-	"math/bits"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -127,14 +126,8 @@ func (m *MultiFieldIndex) ScoreTINQL(tinql string, topK int, fieldWeights map[st
 		return nil, nil
 	}
 	out := make([]Scored, 0, combined.Len())
-	for gi := range combined.groups {
-		gr := &combined.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			out = append(out, Scored{Doc: DocID(gr.keys[slot]), Score: gr.vals[slot]})
-		}
-	}
+	combined.ForEach(func(k uint64, score float64) {
+		out = append(out, Scored{Doc: DocID(k), Score: score})
+	})
 	return topKScored(out, topK), nil
 }

@@ -125,14 +125,14 @@ func (parent *DeltaOverlay) DeriveBuilder(generation uint64) (*DeltaBuilder, err
 		amendedNodes:  newU32NodeMetaMap(parent.amendedNodes.len()),
 		addedBaseAnc:  newU32U32Map(parent.addedBaseAncExplicit.len()),
 		hashEntries:   newU64U32Map(len(parent.hashDelta)),
-		addedOut:      newU32SliceMap[CSREdge](parent.addedOutIdx.count),
-		addedIn:       newU32SliceMap[CSREdge](parent.addedInIdx.count),
+		addedOut:      newU32SliceMap[CSREdge](parent.addedOutIdx.len()),
+		addedIn:       newU32SliceMap[CSREdge](parent.addedInIdx.len()),
 		payloadWidths: parent.payloadWidths,
 		addedSpans:    append([]ProvenanceSpan(nil), parent.addedSpans...),
-		addedHypers:   newU32SliceMap[HyperTuple](parent.addedHypersIdx.count),
-		extraDocSpans: newU32SliceMap[DocSpanRange](parent.extraDocSpansIdx.count),
+		addedHypers:   newU32SliceMap[HyperTuple](parent.addedHypersIdx.len()),
+		extraDocSpans: newU32SliceMap[DocSpanRange](parent.extraDocSpansIdx.len()),
 		overlayOrds:   append([]uint32(nil), parent.overlayDocOrds...),
-		coldOverrides: newU32SliceMap[byte](parent.coldOverridesIdx.count),
+		coldOverrides: newU32SliceMap[byte](parent.coldOverridesIdx.len()),
 	}
 
 	parent.tombOutCount.forEach(func(id uint32, cnt uint64) {
@@ -167,14 +167,14 @@ func (parent *DeltaOverlay) DeriveBuilder(generation uint64) (*DeltaBuilder, err
 		b.addedIn.set(id, edges)
 		b.deltaNodes.add(id)
 	})
-	if parent.addedOutPayloadsIdx.count > 0 {
-		b.addedOutPayloads = newU32SliceMap[[]byte](parent.addedOutPayloadsIdx.count)
+	if parent.addedOutPayloadsIdx.len() > 0 {
+		b.addedOutPayloads = newU32SliceMap[[]byte](parent.addedOutPayloadsIdx.len())
 		parent.addedOutPayloadsIdx.forEach(func(id uint32, off uint64, ln uint32) {
 			b.addedOutPayloads.set(id, append([][]byte(nil), parent.addedOutPayloadsData[off:off+uint64(ln)]...))
 		})
 	}
-	if parent.addedInPayloadsIdx.count > 0 {
-		b.addedInPayloads = newU32SliceMap[[]byte](parent.addedInPayloadsIdx.count)
+	if parent.addedInPayloadsIdx.len() > 0 {
+		b.addedInPayloads = newU32SliceMap[[]byte](parent.addedInPayloadsIdx.len())
 		parent.addedInPayloadsIdx.forEach(func(id uint32, off uint64, ln uint32) {
 			b.addedInPayloads.set(id, append([][]byte(nil), parent.addedInPayloadsData[off:off+uint64(ln)]...))
 		})

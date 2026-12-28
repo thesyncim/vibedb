@@ -10,6 +10,7 @@ package flatmap
 import (
 	"math"
 	"math/bits"
+	"slices"
 )
 
 // IntKey matches built-in and defined integer key types supported by flatmap.
@@ -126,8 +127,29 @@ func (t *Table[K, V]) Get(k K) (V, bool) {
 	}
 }
 
-// Set inserts or replaces the value for k.
-func (t *Table[K, V]) Set(k K, v V) {
+// GetPtr returns a pointer to the stored value slot for k, or nil if absent.
+// The pointer is invalidated by any mutating call that grows, deletes, resets,
+// or clears the table.
+func (t *Table[K, V]) GetPtr(k K) *V {
+	if len(t.keys) == 0 {
+		return nil
+	}
+	mask := t.mask
+	idx := hashKey(k) & mask
+	for {
+		if t.used[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+			return nil
+		}
+		if t.keys[idx] == k {
+			return &t.vals[idx]
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+// Put inserts or replaces the value for k, returning the previous value and
+// whether k was already present.
+func (t *Table[K, V]) Put(k K, v V) (prev V, replaced bool) {
 	if len(t.keys) == 0 {
 		t.grow(minCap)
 	}
@@ -140,20 +162,26 @@ func (t *Table[K, V]) Set(k K, v V) {
 			if t.len >= t.maxLoad {
 				t.grow(len(t.keys) << 1)
 				t.insertUnique(k, v)
-				return
+				return prev, false
 			}
 			t.used[word] |= bit
 			t.keys[idx] = k
 			t.vals[idx] = v
 			t.len++
-			return
+			return prev, false
 		}
 		if t.keys[idx] == k {
+			prev = t.vals[idx]
 			t.vals[idx] = v
-			return
+			return prev, true
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+// Set inserts or replaces the value for k.
+func (t *Table[K, V]) Set(k K, v V) {
+	_, _ = t.Put(k, v)
 }
 
 // PutIfAbsent inserts (k, v) if k is not present and returns (v, true).
@@ -187,19 +215,20 @@ func (t *Table[K, V]) PutIfAbsent(k K, v V) (V, bool) {
 	}
 }
 
-// Delete removes k using tombstone-free backward-shift deletion and reports
-// whether k was present.
-func (t *Table[K, V]) Delete(k K) bool {
+// DeleteGet removes k using tombstone-free backward-shift deletion and returns
+// its previous value and whether k was present.
+func (t *Table[K, V]) DeleteGet(k K) (prev V, deleted bool) {
 	if t.len == 0 {
-		return false
+		return prev, false
 	}
 	mask := t.mask
 	idx := hashKey(k) & mask
 	for {
 		if t.used[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
-			return false
+			return prev, false
 		}
 		if t.keys[idx] == k {
+			prev = t.vals[idx]
 			break
 		}
 		idx = (idx + 1) & mask
@@ -225,7 +254,43 @@ func (t *Table[K, V]) Delete(k K) bool {
 	t.keys[hole] = zk
 	t.vals[hole] = zv
 	t.len--
-	return true
+	return prev, true
+}
+
+// Delete removes k using tombstone-free backward-shift deletion and reports
+// whether k was present.
+func (t *Table[K, V]) Delete(k K) bool {
+	_, deleted := t.DeleteGet(k)
+	return deleted
+}
+
+// Clone returns an independent copy of t. Sparse tables are compacted to match
+// the live entry count.
+func (t *Table[K, V]) Clone() Table[K, V] {
+	if t.len == 0 {
+		return Table[K, V]{}
+	}
+	if t.len*4 < len(t.keys) && len(t.keys) > minCap {
+		var cp Table[K, V]
+		cp.grow(capForHint(t.len))
+		for wi, w := range t.used {
+			base := wi << 6
+			for w != 0 {
+				idx := base + bits.TrailingZeros64(w)
+				cp.insertUnique(t.keys[idx], t.vals[idx])
+				w &= w - 1
+			}
+		}
+		return cp
+	}
+	return Table[K, V]{
+		keys:    slices.Clone(t.keys),
+		vals:    slices.Clone(t.vals),
+		used:    slices.Clone(t.used),
+		mask:    t.mask,
+		len:     t.len,
+		maxLoad: t.maxLoad,
+	}
 }
 
 // SlotAt returns the key and value at raw slot index i if occupied, covering

@@ -538,14 +538,16 @@ func (j *Journal) rebuildControlReserveLocked() error {
 			return ErrTooLarge
 		}
 	}
-	for i := range j.decisions.slots {
-		if !j.decisions.slots[i].used {
-			continue
-		}
-		record := j.decisions.slots[i].val
+	ok := true
+	j.decisions.forEach(func(_ uint64, record *journalDecisionRecord) bool {
 		if !add(record.reserve) {
-			return ErrTooLarge
+			ok = false
+			return false
 		}
+		return true
+	})
+	if !ok {
+		return ErrTooLarge
 	}
 	if j.retainedBytes > MaxRetainedJournalBytes ||
 		reserve > MaxRetainedJournalBytes-j.retainedBytes {

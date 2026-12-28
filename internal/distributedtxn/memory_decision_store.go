@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
+	"github.com/thesyncim/vibedb/internal/flatmap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -35,159 +36,35 @@ func u64NextPow2(n int) int {
 	return size
 }
 
-type u64Slot[V any] struct {
-	key  uint64
-	val  V
-	used bool
-}
-
-// u64Table is a flat, open-addressed hash table keyed by uint64 with Knuth
-// Algorithm R backward-shift deletion (zero tombstones, single-probe locality).
-// For pointer-free V, the backing slice resides entirely on noscan spans.
+// u64Table is a flat, open-addressed hash table keyed by uint64 backed by
+// flatmap.Table (tombstone-free backward-shift deletion, zero GC pointers when
+// V is pointer-free).
 type u64Table[V any] struct {
-	slots []u64Slot[V]
-	n     int
+	tbl flatmap.Table[uint64, V]
 }
 
-func (t *u64Table[V]) len() int { return t.n }
-
-func (t *u64Table[V]) initCap(capHint int) {
-	if capHint <= 0 {
-		return
-	}
-	t.slots = make([]u64Slot[V], u64NextPow2(capHint*2))
-	t.n = 0
-}
-
-func (t *u64Table[V]) reset() {
-	if len(t.slots) > 0 {
-		clear(t.slots)
-	}
-	t.n = 0
-}
-
+func (t *u64Table[V]) len() int         { return t.tbl.Len() }
+func (t *u64Table[V]) active() bool     { return t.tbl.Cap() > 0 }
+func (t *u64Table[V]) initCap(hint int) { t.tbl.Reset(); t.tbl.Reserve(hint) }
+func (t *u64Table[V]) reset()           { t.tbl.Reset() }
 func (t *u64Table[V]) clone() u64Table[V] {
-	if t.n == 0 {
-		return u64Table[V]{}
-	}
-	return u64Table[V]{
-		slots: slices.Clone(t.slots),
-		n:     t.n,
-	}
+	return u64Table[V]{tbl: t.tbl.Clone()}
 }
-
-func (t *u64Table[V]) grow(newCap int) {
-	old := t.slots
-	t.slots = make([]u64Slot[V], newCap)
-	mask := uint64(newCap - 1)
-	for i := range old {
-		if !old[i].used {
-			continue
-		}
-		pos := u64Hash(old[i].key) & mask
-		for t.slots[pos].used {
-			pos = (pos + 1) & mask
-		}
-		t.slots[pos] = old[i]
-	}
-}
-
-func (t *u64Table[V]) get(key uint64) (V, bool) {
-	if len(t.slots) == 0 {
-		var zero V
-		return zero, false
-	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	for {
-		s := &t.slots[pos]
-		if !s.used {
-			var zero V
-			return zero, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		pos = (pos + 1) & mask
-	}
-}
-
+func (t *u64Table[V]) get(key uint64) (V, bool) { return t.tbl.Get(key) }
 func (t *u64Table[V]) getOrZero(key uint64) V {
-	v, _ := t.get(key)
+	v, _ := t.tbl.Get(key)
 	return v
 }
-
-func (t *u64Table[V]) has(key uint64) bool {
-	_, ok := t.get(key)
-	return ok
-}
-
-func (t *u64Table[V]) set(key uint64, val V) {
-	if len(t.slots) == 0 {
-		t.slots = make([]u64Slot[V], 16)
-	} else if (t.n+1)*2 > len(t.slots) {
-		t.grow(len(t.slots) * 2)
-	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	for {
-		s := &t.slots[pos]
-		if !s.used {
-			s.key = key
-			s.val = val
-			s.used = true
-			t.n++
-			return
-		}
-		if s.key == key {
-			s.val = val
-			return
-		}
-		pos = (pos + 1) & mask
-	}
-}
+func (t *u64Table[V]) has(key uint64) bool             { return t.tbl.Has(key) }
+func (t *u64Table[V]) set(key uint64, val V)           { t.tbl.Set(key, val) }
+func (t *u64Table[V]) forEach(fn func(uint64, V) bool) { t.tbl.Range(fn) }
 
 func (t *u64Table[V]) delete(key uint64) bool {
-	if t.n == 0 || len(t.slots) == 0 {
+	if !t.tbl.Delete(key) {
 		return false
 	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	for {
-		s := &t.slots[pos]
-		if !s.used {
-			return false
-		}
-		if s.key == key {
-			break
-		}
-		pos = (pos + 1) & mask
-	}
-	t.n--
-	i := pos
-	j := i
-	for {
-		j = (j + 1) & mask
-		if !t.slots[j].used {
-			break
-		}
-		k := u64Hash(t.slots[j].key) & mask
-		if i <= j {
-			if i < k && k <= j {
-				continue
-			}
-		} else {
-			if i < k || k <= j {
-				continue
-			}
-		}
-		t.slots[i] = t.slots[j]
-		i = j
-	}
-	var zero u64Slot[V]
-	t.slots[i] = zero
-	if t.n > 0 && len(t.slots) > 64 && t.n*8 < len(t.slots) {
-		t.grow(max(u64NextPow2(t.n*2), 64))
+	if t.tbl.Len() > 0 && t.tbl.Cap() > 64 && t.tbl.Len()*8 < t.tbl.Cap() {
+		t.tbl = t.tbl.Clone()
 	}
 	return true
 }
@@ -699,11 +576,8 @@ func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]De
 		sh.mu.RLock()
 		if sh.unresolved.len() > 0 {
 			out = slices.Grow(out, sh.unresolved.len())
-			for j := range sh.unresolved.slots {
-				if !sh.unresolved.slots[j].used {
-					continue
-				}
-				id := sh.unresolved.slots[j].key
+			var iterErr error
+			sh.unresolved.forEach(func(id uint64, _ struct{}) bool {
 				if entry, ok := sh.records.get(id); ok && !entry.resolved {
 					var (
 						rec DecisionRecord
@@ -715,11 +589,16 @@ func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]De
 						rec, err = DecodeDecisionRecord(sh.overflow.getOrZero(id))
 					}
 					if err != nil {
-						sh.mu.RUnlock()
-						return nil, err
+						iterErr = err
+						return false
 					}
 					out = append(out, rec)
 				}
+				return true
+			})
+			if iterErr != nil {
+				sh.mu.RUnlock()
+				return nil, iterErr
 			}
 		}
 		sh.mu.RUnlock()

@@ -189,7 +189,7 @@ func (t *InteractiveTxn) overKeyLimitLocked() bool {
 }
 
 func (ws *txnWorkspace) findGroup(groupID uint64) int {
-	if len(ws.groupIndex.slots) > 0 {
+	if ws.groupIndex.active() {
 		if i, ok := ws.groupIndex.get(groupID); ok {
 			return i
 		}
@@ -218,7 +218,7 @@ func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
 	} else {
 		ws.groups = append(ws.groups, txnGroupState{groupID: groupID})
 	}
-	if len(ws.groupIndex.slots) > 0 {
+	if ws.groupIndex.active() {
 		ws.groupIndex.set(groupID, idx)
 	} else if idx == txnGroupLinearThreshold {
 		ws.groupIndex.initCap(len(ws.groups))

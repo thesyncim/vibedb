@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/flatmap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/textscan"
 	"github.com/thesyncim/vibedb/query"
@@ -375,7 +376,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	tables := collectSelectPhysicalTables(tree)
 	var initDB store.Database
 	primaryTable := ""
-	var touchedGroups uint64SmallSet
+	var touchedGroups flatmap.SmallSet[uint64]
 	pointLookup := false
 	var tableIdx bytemap.Table[uint32]
 	if len(tables) > 0 {
@@ -404,7 +405,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
-				touchedGroups.add(groupID)
+				touchedGroups.Add(groupID)
 				pointLookup = true
 				key, _, keyErr := encodeTableDistributedKey(table, orderedKey)
 				if keyErr != nil {
@@ -430,7 +431,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 		}
 		for _, sh := range shards {
-			touchedGroups.add(sh.groupID)
+			touchedGroups.Add(sh.groupID)
 		}
 		scanErr := s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
 			r = r.clone()
@@ -916,7 +917,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		return query.Cursor{}, nil, distributedTxQueryStats{}, runErr
 	}
 	return cursor, exec, distributedTxQueryStats{
-		shardsFanned: touchedGroups.len(),
+		shardsFanned: touchedGroups.Len(),
 		pointLookup:  pointLookup,
 	}, nil
 }

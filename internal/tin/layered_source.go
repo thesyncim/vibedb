@@ -1,7 +1,5 @@
 package tin
 
-import "math/bits"
-
 // layeredScratch is one layered query's staging inside SealedReadScratch:
 // the two source views and the delta layer's runs before they merge.
 type layeredScratch struct {
@@ -165,15 +163,9 @@ func (s *layeredSource) appendAllDocs(out []DocID) []DocID {
 func (s *layeredSource) appendAllSpans(out []spanHit) []spanHit {
 	out = s.base.appendAllSpans(out)
 	if d := s.l.delta; d != nil {
-		for gi := range d.docs.groups {
-			gr := &d.docs.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				out = append(out, spanHit{doc: DocID(gr.keys[slot]), start: 0, end: gr.vals[slot].length})
-			}
-		}
+		d.docs.ForEach(func(k uint64, meta docMeta) {
+			out = append(out, spanHit{doc: DocID(k), start: 0, end: meta.length})
+		})
 		sortSpanHits(out)
 	}
 	return out

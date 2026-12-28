@@ -543,3 +543,67 @@ func TestZeroAllocsSteadyState(t *testing.T) {
 		}
 	})
 }
+
+func TestTablePutGetPtrDeleteGetCloneAndSetRange(t *testing.T) {
+	var tbl Table[uint64, int]
+	if tbl.GetPtr(0) != nil {
+		t.Fatal("empty GetPtr(0) != nil")
+	}
+	if _, rep := tbl.Put(0, 10); rep {
+		t.Fatal("first Put(0) reported replace")
+	}
+	if prev, rep := tbl.Put(0, 20); !rep || prev != 10 {
+		t.Fatalf("second Put(0) = (%d, %v), want (10, true)", prev, rep)
+	}
+	ptr := tbl.GetPtr(0)
+	if ptr == nil || *ptr != 20 {
+		t.Fatalf("GetPtr(0) = %v, want 20", ptr)
+	}
+	*ptr = 30
+	if v, ok := tbl.Get(0); !ok || v != 30 {
+		t.Fatalf("Get(0) after GetPtr mutation = (%d, %v), want (30, true)", v, ok)
+	}
+	for i := uint64(1); i < 64; i++ {
+		tbl.Put(i, int(i*2))
+	}
+	cp := tbl.Clone()
+	if prev, del := tbl.DeleteGet(0); !del || prev != 30 {
+		t.Fatalf("DeleteGet(0) = (%d, %v), want (30, true)", prev, del)
+	}
+	if _, del := tbl.DeleteGet(0); del {
+		t.Fatal("second DeleteGet(0) reported deleted")
+	}
+	if v, ok := cp.Get(0); !ok || v != 30 {
+		t.Fatalf("Clone mutated: Get(0) = (%d, %v), want (30, true)", v, ok)
+	}
+	// Sparse clone compacts backing slices.
+	for i := uint64(1); i < 60; i++ {
+		tbl.Delete(i)
+	}
+	sparse := tbl.Clone()
+	if sparse.Len() != tbl.Len() || sparse.Cap() >= tbl.Cap() {
+		t.Fatalf("sparse Clone len=%d/%d cap=%d/%d", sparse.Len(), tbl.Len(), sparse.Cap(), tbl.Cap())
+	}
+
+	var s Set[uint32]
+	s.Add(0)
+	s.Add(7)
+	s.Add(42)
+	var seen []uint32
+	s.Range(func(k uint32) bool {
+		seen = append(seen, k)
+		return true
+	})
+	slices.Sort(seen)
+	if !slices.Equal(seen, []uint32{0, 7, 42}) {
+		t.Fatalf("Set.Range = %v, want [0 7 42]", seen)
+	}
+	stopped := 0
+	s.Range(func(uint32) bool {
+		stopped++
+		return false
+	})
+	if stopped != 1 {
+		t.Fatalf("Set.Range early stop called %d times, want 1", stopped)
+	}
+}

@@ -131,17 +131,20 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 			}
 		}
 	}
-	for i := range j.decisions.slots {
-		if !j.decisions.slots[i].used {
-			continue
-		}
-		record := j.decisions.slots[i].val
+	ok := true
+	j.decisions.forEach(func(_ uint64, record *journalDecisionRecord) bool {
 		if record == nil || len(record.raw) == 0 || !add(len(record.raw)) {
-			return total, false
+			ok = false
+			return false
 		}
 		if record.resolved && !add(0) {
-			return total, false
+			ok = false
+			return false
 		}
+		return true
+	})
+	if !ok {
+		return total, false
 	}
 	return total, true
 }
@@ -443,11 +446,10 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 	}
 	if j.decisions.len() > 0 {
 		decisionIDs := make([]uint64, 0, j.decisions.len())
-		for i := range j.decisions.slots {
-			if j.decisions.slots[i].used {
-				decisionIDs = append(decisionIDs, j.decisions.slots[i].key)
-			}
-		}
+		j.decisions.forEach(func(id uint64, _ *journalDecisionRecord) bool {
+			decisionIDs = append(decisionIDs, id)
+			return true
+		})
 		slices.Sort(decisionIDs)
 		for _, txnID := range decisionIDs {
 			record := j.decisions.getOrZero(txnID)

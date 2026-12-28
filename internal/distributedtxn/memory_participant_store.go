@@ -236,11 +236,10 @@ func (s *MemoryParticipantStore) PendingIntentCount(groupID uint64) int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	total := 0
-	for i := range g.txnIntents.slots {
-		if g.txnIntents.slots[i].used {
-			total += len(g.txnIntents.slots[i].val)
-		}
-	}
+	g.txnIntents.forEach(func(_ uint64, refs []stagedIntentRef) bool {
+		total += len(refs)
+		return true
+	})
 	return total
 }
 

@@ -202,11 +202,12 @@ func (h *notifyHub) rebuildSnapshotLocked() {
 		nameOff := uint32(len(snap.nameArena))
 		snap.nameArena = append(snap.nameArena, ch...)
 		subOff := uint32(len(snap.allSubs))
-		for _, slot := range h.chanSlab[idx].subs.slots {
-			if slot.key != 0 {
-				snap.allSubs = append(snap.allSubs, slot.val)
+		h.chanSlab[idx].subs.forEach(func(k uint64, v *session) bool {
+			if k != 0 {
+				snap.allSubs = append(snap.allSubs, v)
 			}
-		}
+			return true
+		})
 		entryIdx := uint32(len(snap.entries))
 		snap.entries = append(snap.entries, notifyChannelEntry{
 			nameOff: nameOff,
