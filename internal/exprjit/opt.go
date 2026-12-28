@@ -260,13 +260,13 @@ func Optimize(p *Program) (*Program, error) {
 	if err := p.verify(nil, true); err != nil {
 		return nil, err
 	}
-	out, _ := p.optimizedCopy(nil, false)
+	out, _ := p.optimizedCopy(nil)
 	return out, nil
 }
 
-func (p *Program) optimizedCopy(ranges []ColRange, useRanges bool) (*Program, BlockStatus) {
+func (p *Program) optimizedCopy(ranges []ColRange) (*Program, BlockStatus) {
 	var buf [MaxOps]Node
-	out, status := p.optimizeCore(ranges, useRanges, buf[:0])
+	out, status := p.optimizeCore(ranges, buf[:0])
 	owned := out.clone()
 	return &owned, status
 }
@@ -279,7 +279,7 @@ func (p *Program) OptimizeInto(dstNodes []Node) (Program, error) {
 	if cap(dstNodes) < MaxOps {
 		dstNodes = make([]Node, 0, MaxOps)
 	}
-	out, _ := p.optimizeCore(nil, false, dstNodes[:0])
+	out, _ := p.optimizeCore(nil, dstNodes[:0])
 	return out, nil
 }
 
@@ -291,7 +291,7 @@ func (vp *VerifiedProgram) PartialEval(ranges []ColRange) (*Program, BlockStatus
 	if vp == nil {
 		return nil, BlockPartial
 	}
-	return vp.Program.optimizedCopy(ranges, true)
+	return vp.Program.optimizedCopy(ranges)
 }
 
 // PartialEvalInto executes PartialEval using caller-owned node storage with 0 allocs warm.
@@ -302,7 +302,7 @@ func PartialEvalInto(vp *VerifiedProgram, ranges []ColRange, dstNodes []Node) (P
 	if cap(dstNodes) < MaxOps {
 		dstNodes = make([]Node, 0, MaxOps)
 	}
-	return vp.Program.optimizeCore(ranges, true, dstNodes[:0])
+	return vp.Program.optimizeCore(ranges, dstNodes[:0])
 }
 
 func hashNodeKey(n Node) uint32 {
@@ -317,877 +317,194 @@ func hashNodeKey(n Node) uint32 {
 	return uint32(h)
 }
 
-func (p *Program) optimizeCore(ranges []ColRange, useRanges bool, dstNodes []Node) (Program, BlockStatus) {
+const cseSize = 2 * MaxOps // power of two, at most half full
+
+// The integer optimizer holds one canonical DAG and its inferred facts.
+// Source and destination may share storage, so only compact writes to dst.
+type optimizer struct {
+	work      [MaxOps]Node
+	workTypes [MaxOps]ValueType
+	remap     [MaxOps]int32
+	isConst   [MaxOps]bool
+	constVal  [MaxOps]int64
+	nState    [MaxOps]nullState
+	ivs       [MaxOps]ivRange
+	alwaysFN  [MaxOps]bool // provably false or NULL on every row (sound for FilterNode -> BlockSkip)
+	cseSlots  [cseSize]int32
+	workLen   int
+	live      [MaxOps]bool
+}
+
+func (p *Program) optimizeCore(ranges []ColRange, dstNodes []Node) (Program, BlockStatus) {
+	if !p.canOptimizeInts() {
+		return p.copyInto(dstNodes), BlockPartial
+	}
+	var o optimizer
+	for i := range o.cseSlots {
+		o.cseSlots[i] = -1
+	}
+	for i, n := range p.Nodes {
+		idx := o.fold(n.remapped(&o.remap), ranges)
+		if idx < 0 { // Synthetic nodes would exceed the verifier's limit.
+			return p.copyInto(dstNodes), BlockPartial
+		}
+		o.remap[i] = idx
+	}
+	out, status := o.roots(*p)
+	return o.compact(out, dstNodes), status
+}
+
+func (p *Program) copyInto(dst []Node) Program {
+	out := *p
+	out.Nodes = append(dst[:0], p.Nodes...)
+	return out
+}
+
+func (p *Program) canOptimizeInts() bool {
 	// Float64, semi-join bitmap probe, prefix, hash, and special NULL-semantics ops
 	// bypass integer-only algebraic rewrites cleanly (driven by opMeta.FPEligible).
 	for i := range p.Nodes {
 		op := p.Nodes[i].Op
 		if op <= OpInvalid || op >= opMax || opMeta[op].FPEligible {
-			out := *p
-			out.Nodes = append(dstNodes[:0], p.Nodes...)
-			return out, BlockPartial
+			return false
 		}
 		switch op {
 		case OpBitsetLookup, OpBitsetSlot, OpPrefixEq, OpPrefixLt, OpHashMix64, OpNullIf, OpIsDistinctFrom:
-			out := *p
-			out.Nodes = append(dstNodes[:0], p.Nodes...)
-			return out, BlockPartial
+			return false
 		}
 	}
+	return true
+}
 
-	const cseSize = 256 // power of 2 >= 2 * MaxOps
-	var (
-		work       [MaxOps]Node
-		workTypes  [MaxOps]ValueType
-		remap      [MaxOps]int32
-		isConst    [MaxOps]bool
-		constVal   [MaxOps]int64
-		nState     [MaxOps]nullState
-		ivs        [MaxOps]ivRange
-		alwaysFN   [MaxOps]bool // provably false or NULL on every row (sound for FilterNode -> BlockSkip)
-		cseSlots   [cseSize]int32
-		workLen    int
-		live       [MaxOps]bool
-		compactMap [MaxOps]int32
-	)
-	for i := range cseSlots {
-		cseSlots[i] = -1
+func (n Node) remapped(indices *[MaxOps]int32) Node {
+	if n.A >= 0 {
+		n.A = indices[n.A]
 	}
-
-	// Helpers to inspect canonicalized node index in work[].
-	matchCmpConst := func(idx int32) (target int32, op Op, c int64, ok bool) {
-		n := work[idx]
-		switch n.Op {
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-			if isConst[n.B] && nState[n.B] == nsNever {
-				return n.A, n.Op, constVal[n.B], true
-			}
-			if isConst[n.A] && nState[n.A] == nsNever {
-				return n.B, swapCmpOp(n.Op), constVal[n.A], true
-			}
-		}
-		return -1, OpInvalid, 0, false
+	if n.B >= 0 {
+		n.B = indices[n.B]
 	}
-	matchEqConst := func(idx int32) (target int32, c int64, ok bool) {
-		n := work[idx]
-		if n.Op == OpEq {
-			if isConst[n.B] && nState[n.B] == nsNever {
-				return n.A, constVal[n.B], true
-			}
-			if isConst[n.A] && nState[n.A] == nsNever {
-				return n.B, constVal[n.A], true
-			}
-		}
-		return -1, 0, false
+	if n.C >= 0 {
+		n.C = indices[n.C]
 	}
-	matchInSet := func(idx int32) (target int32, base int64, mask uint64, ok bool) {
-		if t, c, okEq := matchEqConst(idx); okEq {
-			return t, c, 1, true
-		}
-		n := work[idx]
-		if n.Op == OpInBitset64 && n.Mask != 0 {
-			return n.A, n.Imm, n.Mask, true
-		}
-		return -1, 0, 0, false
+	return n
+}
+
+func (o *optimizer) insertWork(n Node, tp ValueType, ns nullState, iv ivRange, hasC bool, cVal int64, afn bool) int32 {
+	if isCommutativeOp(n.Op) && n.B < n.A {
+		n.A, n.B = n.B, n.A
 	}
-	mergeInSets := func(b1 int64, m1 uint64, b2 int64, m2 uint64) (base int64, mask uint64, ok bool) {
-		if b1 > math.MaxInt64-63 || b2 > math.MaxInt64-63 {
-			return 0, 0, false
+	// Hash-consed CSE lookup (exact node equality).
+	h := hashNodeKey(n) & (cseSize - 1)
+	for {
+		slot := o.cseSlots[h]
+		if slot < 0 {
+			break
 		}
-		min1 := b1 + int64(bits.TrailingZeros64(m1))
-		max1 := b1 + int64(63-bits.LeadingZeros64(m1))
-		min2 := b2 + int64(bits.TrailingZeros64(m2))
-		max2 := b2 + int64(63-bits.LeadingZeros64(m2))
-		lo := min(min1, min2)
-		hi := max(max1, max2)
-		// Ensure span fits in 64 bits with zero signed overflow/wraparound.
-		if uint64(hi-lo) >= 64 || lo > math.MaxInt64-63 {
-			return 0, 0, false
+		if o.work[slot] == n && o.workTypes[slot] == tp {
+			return slot
 		}
-		shift1 := uint(b1 + int64(bits.TrailingZeros64(m1)) - lo)
-		norm1 := (m1 >> uint(bits.TrailingZeros64(m1))) << shift1
-		shift2 := uint(b2 + int64(bits.TrailingZeros64(m2)) - lo)
-		norm2 := (m2 >> uint(bits.TrailingZeros64(m2))) << shift2
-		return lo, norm1 | norm2, true
+		h = (h + 1) & (cseSize - 1)
 	}
-
-	insertWork := func(n Node, tp ValueType, ns nullState, iv ivRange, hasC bool, cVal int64, afn bool) int32 {
-		if isCommutativeOp(n.Op) && n.B < n.A {
-			n.A, n.B = n.B, n.A
-		}
-		// Hash-consed CSE lookup (exact node equality).
-		h := hashNodeKey(n) & (cseSize - 1)
-		for {
-			slot := cseSlots[h]
-			if slot < 0 {
-				break
-			}
-			if work[slot] == n && workTypes[slot] == tp {
-				return slot
-			}
-			h = (h + 1) & (cseSize - 1)
-		}
-		idx := int32(workLen)
-		work[workLen] = n
-		workTypes[workLen] = tp
-		nState[workLen] = ns
-		ivs[workLen] = iv
-		isConst[workLen] = hasC
-		constVal[workLen] = cVal
-		alwaysFN[workLen] = afn
-		workLen++
-		cseSlots[h] = idx
-		return idx
+	if o.workLen >= MaxOps {
+		return -1
 	}
+	idx := int32(o.workLen)
+	o.work[o.workLen] = n
+	o.workTypes[o.workLen] = tp
+	o.nState[o.workLen] = ns
+	o.ivs[o.workLen] = iv
+	o.isConst[o.workLen] = hasC
+	o.constVal[o.workLen] = cVal
+	o.alwaysFN[o.workLen] = afn
+	o.workLen++
+	o.cseSlots[h] = idx
+	return idx
+}
 
-	emitConst := func(v int64) int32 {
-		return insertWork(ConstI64(v), TypeInt64, nsNever, ivRange{lo: v, hi: v}, true, v, v == 0)
+func (o *optimizer) emitConst(v int64) int32 {
+	return o.insertWork(ConstI64(v), TypeInt64, nsNever, ivRange{lo: v, hi: v}, true, v, v == 0)
+}
+
+func (o *optimizer) emitBoolConst(v int64) int32 {
+	// Keep a strict TypeBool node for FilterNode / boolean contexts.
+	if v != 0 {
+		c0 := o.emitConst(0)
+		return o.insertWork(Binary(OpEq, c0, c0), TypeBool, nsNever, ivRange{lo: 1, hi: 1}, true, 1, false)
 	}
-	emitBoolConst := func(v int64) int32 {
-		// Keep a strict TypeBool node for FilterNode / boolean contexts.
-		if v != 0 {
-			c0 := emitConst(0)
-			return insertWork(Binary(OpEq, c0, c0), TypeBool, nsNever, ivRange{lo: 1, hi: 1}, true, 1, false)
-		}
-		c0 := emitConst(0)
-		c1 := emitConst(1)
-		return insertWork(Binary(OpEq, c0, c1), TypeBool, nsNever, ivRange{lo: 0, hi: 0}, true, 0, true)
+	c0 := o.emitConst(0)
+	c1 := o.emitConst(1)
+	return o.insertWork(Binary(OpEq, c0, c1), TypeBool, nsNever, ivRange{lo: 0, hi: 0}, true, 0, true)
+}
+
+func (o *optimizer) keep(n Node, tp ValueType, ns nullState, iv ivRange, afn bool) int32 {
+	// Reserve space for subsequent constant and range rewrites.
+	if o.workLen+4 >= MaxOps {
+		return -1
 	}
+	return o.insertWork(n, tp, ns, iv, false, 0, afn)
+}
 
-	srcNodes := p.Nodes
-	for i := range srcNodes {
-		orig := srcNodes[i]
-		n := orig
-		if n.A >= 0 {
-			n.A = remap[n.A]
-		}
-		if n.B >= 0 {
-			n.B = remap[n.B]
-		}
-		if n.C >= 0 {
-			n.C = remap[n.C]
-		}
-
-		var tp ValueType
-		ns := nsMaybe
-		iv := fullRange()
-		hasC := false
-		var cVal int64
-		afn := false
-
-		// Compute inferred type, nullability, interval, and fold/simplify.
-		switch n.Op {
-		case OpColRef:
-			tp = TypeInt64
-			if useRanges && int(n.Col) < len(ranges) {
-				cr := ranges[n.Col]
-				if cr.Min <= cr.Max {
-					iv = ivRange{lo: cr.Min, hi: cr.Max}
-					if cr.Min == cr.Max && !cr.HasNulls {
-						remap[i] = emitConst(cr.Min)
-						continue
-					}
-				}
-				if !cr.HasNulls {
-					ns = nsNever
-				}
-			}
-
-		case OpConstI64:
-			remap[i] = emitConst(n.Imm)
-			continue
-
-		case OpNeg:
-			tp = TypeInt64
-			ns = nState[n.A]
-			iv = negRange(ivs[n.A])
-			if isConst[n.A] && ns == nsNever {
-				remap[i] = emitConst(-constVal[n.A])
-				continue
-			}
-			if work[n.A].Op == OpNeg {
-				remap[i] = work[n.A].A
-				continue
-			}
-
-		case OpAbs:
-			tp = TypeInt64
-			ns = nState[n.A]
-			aIV := ivs[n.A]
-			if isConst[n.A] && ns == nsNever {
-				v := constVal[n.A]
-				if v < 0 {
-					v = -v
-				}
-				remap[i] = emitConst(v)
-				continue
-			}
-			if aIV.lo >= 0 {
-				remap[i] = n.A
-				continue
-			}
-			if aIV.hi <= 0 && aIV.lo > math.MinInt64 {
-				iv = ivRange{lo: -aIV.hi, hi: -aIV.lo}
-			} else if aIV.lo > math.MinInt64 {
-				hi := aIV.hi
-				if -aIV.lo > hi {
-					hi = -aIV.lo
-				}
-				iv = ivRange{lo: 0, hi: hi}
-			}
-
-		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpMin2, OpMax2:
-			tp = TypeInt64
-			nsA, nsB := nState[n.A], nState[n.B]
-			if nsA == nsNever && nsB == nsNever {
-				ns = nsNever
-			}
-			cA, vA := isConst[n.A] && nsA == nsNever, constVal[n.A]
-			cB, vB := isConst[n.B] && nsB == nsNever, constVal[n.B]
-			if cA && cB {
-				if fv, ok := foldBinaryConst(n.Op, vA, vB); ok {
-					remap[i] = emitConst(fv)
-					continue
-				}
-			}
-			// Algebraic identities (strictly 3VL-exact!).
-			switch n.Op {
-			case OpAdd:
-				iv = addRange(ivs[n.A], ivs[n.B])
-				if cB && vB == 0 {
-					remap[i] = n.A
-					continue
-				}
-				if cA && vA == 0 {
-					remap[i] = n.B
-					continue
-				}
-			case OpSub:
-				iv = subRange(ivs[n.A], ivs[n.B])
-				if cB && vB == 0 {
-					remap[i] = n.A
-					continue
-				}
-				if n.A == n.B && nsA == nsNever {
-					remap[i] = emitConst(0)
-					continue
-				}
-			case OpMul:
-				iv = mulRange(ivs[n.A], ivs[n.B])
-				if cB && vB == 1 {
-					remap[i] = n.A
-					continue
-				}
-				if cA && vA == 1 {
-					remap[i] = n.B
-					continue
-				}
-				if (cB && vB == 0 && nsA == nsNever) || (cA && vA == 0 && nsB == nsNever) {
-					remap[i] = emitConst(0)
-					continue
-				}
-				if cB && vB == -1 {
-					remap[i] = insertWork(Unary(OpNeg, n.A), TypeInt64, nsA, negRange(ivs[n.A]), false, 0, false)
-					continue
-				}
-				if cA && vA == -1 {
-					remap[i] = insertWork(Unary(OpNeg, n.B), TypeInt64, nsB, negRange(ivs[n.B]), false, 0, false)
-					continue
-				}
-				// Exact two's complement strength reduction: x * 2^k -> x << k.
-				if cB {
-					if sh, ok := isPow2I64(vB); ok {
-						shC := emitConst(sh)
-						n = Binary(OpShl, n.A, shC)
-						iv = fullRange()
-					}
-				} else if cA {
-					if sh, ok := isPow2I64(vA); ok {
-						shC := emitConst(sh)
-						n = Binary(OpShl, n.B, shC)
-						iv = fullRange()
-					}
-				}
-			case OpBitAnd:
-				if n.A == n.B {
-					remap[i] = n.A
-					continue
-				}
-				if (cB && vB == 0 && nsA == nsNever) || (cA && vA == 0 && nsB == nsNever) {
-					remap[i] = emitConst(0)
-					continue
-				}
-				if cB && vB == -1 {
-					remap[i] = n.A
-					continue
-				}
-				if cA && vA == -1 {
-					remap[i] = n.B
-					continue
-				}
-			case OpBitOr:
-				if n.A == n.B {
-					remap[i] = n.A
-					continue
-				}
-				if cB && vB == 0 {
-					remap[i] = n.A
-					continue
-				}
-				if cA && vA == 0 {
-					remap[i] = n.B
-					continue
-				}
-				if (cB && vB == -1 && nsA == nsNever) || (cA && vA == -1 && nsB == nsNever) {
-					remap[i] = emitConst(-1)
-					continue
-				}
-			case OpBitXor:
-				if n.A == n.B && nsA == nsNever {
-					remap[i] = emitConst(0)
-					continue
-				}
-				if cB && vB == 0 {
-					remap[i] = n.A
-					continue
-				}
-				if cA && vA == 0 {
-					remap[i] = n.B
-					continue
-				}
-			case OpShl, OpShr:
-				if cB && (uint64(vB)&63) == 0 {
-					remap[i] = n.A
-					continue
-				}
-			case OpMin2:
-				if n.A == n.B {
-					remap[i] = n.A
-					continue
-				}
-				if ivs[n.A].hi <= ivs[n.B].lo && nsB == nsNever {
-					remap[i] = n.A
-					continue
-				}
-				if ivs[n.B].hi <= ivs[n.A].lo && nsA == nsNever {
-					remap[i] = n.B
-					continue
-				}
-				iv = ivRange{lo: min(ivs[n.A].lo, ivs[n.B].lo), hi: min(ivs[n.A].hi, ivs[n.B].hi)}
-			case OpMax2:
-				if n.A == n.B {
-					remap[i] = n.A
-					continue
-				}
-				if ivs[n.A].lo >= ivs[n.B].hi && nsB == nsNever {
-					remap[i] = n.A
-					continue
-				}
-				if ivs[n.B].lo >= ivs[n.A].hi && nsA == nsNever {
-					remap[i] = n.B
-					continue
-				}
-				iv = ivRange{lo: max(ivs[n.A].lo, ivs[n.B].lo), hi: max(ivs[n.A].hi, ivs[n.B].hi)}
-			}
-
-		case OpDivConst:
-			tp = TypeInt64
-			ns = nState[n.A]
-			if isConst[n.A] && ns == nsNever {
-				if n.Imm == -1 {
-					remap[i] = emitConst(-constVal[n.A])
-				} else {
-					remap[i] = emitConst(constVal[n.A] / n.Imm)
-				}
-				continue
-			}
-			if n.Imm == 1 {
-				remap[i] = n.A
-				continue
-			}
-			if n.Imm == -1 {
-				n = Unary(OpNeg, n.A)
-				iv = negRange(ivs[n.A])
-			} else if ivs[n.A].lo >= 0 && n.Imm > 0 && workLen+4 < MaxOps {
-				if sh, ok := isPow2I64(n.Imm); ok {
-					shC := emitConst(sh)
-					n = Binary(OpShr, n.A, shC)
-					iv = ivRange{lo: ivs[n.A].lo >> uint(sh), hi: ivs[n.A].hi >> uint(sh)}
-				}
-			}
-
-		case OpModConst:
-			tp = TypeInt64
-			ns = nState[n.A]
-			if isConst[n.A] && ns == nsNever {
-				if n.Imm == -1 {
-					remap[i] = emitConst(0)
-				} else {
-					remap[i] = emitConst(constVal[n.A] % n.Imm)
-				}
-				continue
-			}
-			if (n.Imm == 1 || n.Imm == -1) && ns == nsNever {
-				remap[i] = emitConst(0)
-				continue
-			}
-			if ivs[n.A].lo >= 0 && n.Imm > 0 && workLen+4 < MaxOps {
-				if _, ok := isPow2I64(n.Imm); ok {
-					maskC := emitConst(n.Imm - 1)
-					n = Binary(OpBitAnd, n.A, maskC)
-					iv = ivRange{lo: 0, hi: min(ivs[n.A].hi, n.Imm-1)}
-				}
-			}
-
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-			tp = TypeBool
-			nsA, nsB := nState[n.A], nState[n.B]
-			if nsA == nsNever && nsB == nsNever {
-				ns = nsNever
-			}
-			cA, vA := isConst[n.A] && nsA == nsNever, constVal[n.A]
-			cB, vB := isConst[n.B] && nsB == nsNever, constVal[n.B]
-			if cA && cB {
-				fv, _ := foldBinaryConst(n.Op, vA, vB)
-				remap[i] = emitBoolConst(fv)
-				continue
-			}
-			rA, rB := ivs[n.A], ivs[n.B]
-			known := -1
-			switch n.Op {
-			case OpEq:
-				if rA.hi < rB.lo || rB.hi < rA.lo {
-					known = 0
-				} else if rA.lo == rA.hi && rB.lo == rB.hi && rA.lo == rB.lo {
-					known = 1
-				}
-			case OpNe:
-				if rA.hi < rB.lo || rB.hi < rA.lo {
-					known = 1
-				} else if rA.lo == rA.hi && rB.lo == rB.hi && rA.lo == rB.lo {
-					known = 0
-				}
-			case OpLt:
-				if rA.hi < rB.lo {
-					known = 1
-				} else if rA.lo >= rB.hi {
-					known = 0
-				}
-			case OpLe:
-				if rA.hi <= rB.lo {
-					known = 1
-				} else if rA.lo > rB.hi {
-					known = 0
-				}
-			case OpGt:
-				if rA.lo > rB.hi {
-					known = 1
-				} else if rA.hi <= rB.lo {
-					known = 0
-				}
-			case OpGe:
-				if rA.lo >= rB.hi {
-					known = 1
-				} else if rA.hi < rB.lo {
-					known = 0
-				}
-			}
-			if known == 0 {
-				if ns == nsNever {
-					remap[i] = emitBoolConst(0)
-					continue
-				}
-				afn = true
-			} else if known == 1 && ns == nsNever {
-				remap[i] = emitBoolConst(1)
-				continue
-			}
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpBetween:
-			tp = TypeBool
-			if nState[n.A] == nsNever && nState[n.B] == nsNever && nState[n.C] == nsNever {
-				ns = nsNever
-			}
-			if isConst[n.A] && isConst[n.B] && isConst[n.C] && ns == nsNever {
-				v := constVal[n.A]
-				if v >= constVal[n.B] && v <= constVal[n.C] {
-					remap[i] = emitBoolConst(1)
-				} else {
-					remap[i] = emitBoolConst(0)
-				}
-				continue
-			}
-			rA, rB, rC := ivs[n.A], ivs[n.B], ivs[n.C]
-			if rA.hi < rB.lo || rA.lo > rC.hi || rB.lo > rC.hi {
-				if ns == nsNever {
-					remap[i] = emitBoolConst(0)
-					continue
-				}
-				afn = true
-			} else if rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
-				remap[i] = emitBoolConst(1)
-				continue
-			}
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpInBitset64:
-			tp = TypeBool
-			ns = nState[n.A]
-			if isConst[n.A] && ns == nsNever {
-				d := uint64(constVal[n.A]) - uint64(n.Imm)
-				if d < 64 && ((n.Mask>>d)&1) != 0 {
-					remap[i] = emitBoolConst(1)
-				} else {
-					remap[i] = emitBoolConst(0)
-				}
-				continue
-			}
-			t, f := inSetRange(ivs[n.A], n.Imm, n.Mask)
-			if f {
-				if ns == nsNever {
-					remap[i] = emitBoolConst(0)
-					continue
-				}
-				afn = true
-			} else if t && ns == nsNever {
-				remap[i] = emitBoolConst(1)
-				continue
-			}
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpNot:
-			tp = TypeBool
-			ns = nState[n.A]
-			if isConst[n.A] && ns == nsNever {
-				remap[i] = emitBoolConst(constVal[n.A] ^ 1)
-				continue
-			}
-			if work[n.A].Op == OpNot {
-				remap[i] = work[n.A].A
-				continue
-			}
-			if inv, ok := invertCmpOp(work[n.A].Op); ok {
-				n = Binary(inv, work[n.A].A, work[n.A].B)
-			}
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpAnd:
-			tp = TypeBool
-			nsA, nsB := nState[n.A], nState[n.B]
-			cA, vA := isConst[n.A] && nsA == nsNever, constVal[n.A]
-			cB, vB := isConst[n.B] && nsB == nsNever, constVal[n.B]
-			if (cA && vA == 0) || (cB && vB == 0) {
-				remap[i] = emitBoolConst(0)
-				continue
-			}
-			if cA && vA != 0 {
-				remap[i] = n.B
-				continue
-			}
-			if cB && vB != 0 {
-				remap[i] = n.A
-				continue
-			}
-			if n.A == n.B {
-				remap[i] = n.A
-				continue
-			}
-			// 3VL-exact range-predicate folding on the same target node with non-NULL constants.
-			if tA, opA, kA, okA := matchCmpConst(n.A); okA {
-				if tB, opB, kB, okB := matchCmpConst(n.B); okB && tA == tB && workLen+5 < MaxOps {
-					// Normalize lower bound (>= lo) and upper bound (<= hi).
-					loOf := func(op Op, k int64) (int64, bool, bool) { // (lo, isLower, impossible)
-						switch op {
-						case OpGe:
-							return k, true, false
-						case OpGt:
-							if k == math.MaxInt64 {
-								return 0, true, true
-							}
-							return k + 1, true, false
-						}
-						return 0, false, false
-					}
-					hiOf := func(op Op, k int64) (int64, bool, bool) { // (hi, isUpper, impossible)
-						switch op {
-						case OpLe:
-							return k, true, false
-						case OpLt:
-							if k == math.MinInt64 {
-								return 0, true, true
-							}
-							return k - 1, true, false
-						}
-						return 0, false, false
-					}
-					if opA == OpEq {
-						if fv, okF := foldBinaryConst(opB, kA, kB); okF {
-							if fv != 0 {
-								remap[i] = n.A
-							} else if nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-							} else {
-								afn = true
-								remap[i] = insertWork(n, tp, ns, ivRange{lo: 0, hi: 1}, false, 0, true)
-							}
-							continue
-						}
-					}
-					if opB == OpEq {
-						if fv, okF := foldBinaryConst(opA, kB, kA); okF {
-							if fv != 0 {
-								remap[i] = n.B
-							} else if nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-							} else {
-								afn = true
-								remap[i] = insertWork(n, tp, ns, ivRange{lo: 0, hi: 1}, false, 0, true)
-							}
-							continue
-						}
-					}
-					loA, isLoA, impLoA := loOf(opA, kA)
-					loB, isLoB, impLoB := loOf(opB, kB)
-					hiA, isHiA, impHiA := hiOf(opA, kA)
-					hiB, isHiB, impHiB := hiOf(opB, kB)
-					if isLoA && isLoB {
-						if impLoA || impLoB {
-							if nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-								continue
-							}
-							afn = true
-						} else if loA >= loB {
-							remap[i] = n.A
-							continue
-						} else {
-							remap[i] = n.B
-							continue
-						}
-					} else if isHiA && isHiB {
-						if impHiA || impHiB {
-							if nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-								continue
-							}
-							afn = true
-						} else if hiA <= hiB {
-							remap[i] = n.A
-							continue
-						} else {
-							remap[i] = n.B
-							continue
-						}
-					} else if (isLoA && isHiB) || (isHiA && isLoB) {
-						lo, hi, imp := loA, hiB, impLoA || impHiB
-						if isHiA && isLoB {
-							lo, hi, imp = loB, hiA, impLoB || impHiA
-						}
-						if imp || lo > hi {
-							if nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-								continue
-							}
-							afn = true
-						} else if lo == hi {
-							cLo := emitConst(lo)
-							remap[i] = insertWork(Binary(OpEq, tA, cLo), TypeBool, nState[tA], ivRange{lo: 0, hi: 1}, false, 0, false)
-							continue
-						} else {
-							cLo := emitConst(lo)
-							cHi := emitConst(hi)
-							remap[i] = insertWork(Ternary(OpBetween, tA, cLo, cHi), TypeBool, nState[tA], ivRange{lo: 0, hi: 1}, false, 0, false)
-							continue
-						}
-					}
-				}
-			}
-			if nsA == nsNever && nsB == nsNever {
-				ns = nsNever
-			}
-			afn = afn || alwaysFN[n.A] || alwaysFN[n.B]
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpOr:
-			tp = TypeBool
-			nsA, nsB := nState[n.A], nState[n.B]
-			cA, vA := isConst[n.A] && nsA == nsNever, constVal[n.A]
-			cB, vB := isConst[n.B] && nsB == nsNever, constVal[n.B]
-			if (cA && vA != 0) || (cB && vB != 0) {
-				remap[i] = emitBoolConst(1)
-				continue
-			}
-			if cA && vA == 0 {
-				remap[i] = n.B
-				continue
-			}
-			if cB && vB == 0 {
-				remap[i] = n.A
-				continue
-			}
-			if n.A == n.B {
-				remap[i] = n.A
-				continue
-			}
-			// Collapse (x == c1 || x == c2) and (x IN S1 || x IN S2) into one branchless OpInBitset64!
-			if tA, bA, mA, okA := matchInSet(n.A); okA {
-				if tB, bB, mB, okB := matchInSet(n.B); okB && tA == tB {
-					if base, mask, okM := mergeInSets(bA, mA, bB, mB); okM {
-						if workLen+4 < MaxOps {
-							t, f := inSetRange(ivs[tA], base, mask)
-							afnMerged := f
-							if f && nState[tA] == nsNever {
-								remap[i] = emitBoolConst(0)
-								continue
-							}
-							if t && nState[tA] == nsNever {
-								remap[i] = emitBoolConst(1)
-								continue
-							}
-							remap[i] = insertWork(InBitset64(tA, base, mask), TypeBool, nState[tA], ivRange{lo: 0, hi: 1}, false, 0, afnMerged)
-							continue
-						}
-					}
-				}
-			}
-			if nsA == nsNever && nsB == nsNever {
-				ns = nsNever
-			}
-			afn = alwaysFN[n.A] && alwaysFN[n.B]
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpSelect:
-			tp = workTypes[n.B]
-			if isConst[n.A] && nState[n.A] == nsNever {
-				if constVal[n.A] != 0 {
-					remap[i] = n.B
-				} else {
-					remap[i] = n.C
-				}
-				continue
-			}
-			if n.B == n.C {
-				remap[i] = n.B
-				continue
-			}
-			if nState[n.B] == nsNever && nState[n.C] == nsNever {
-				ns = nsNever
-			}
-			iv = ivRange{lo: min(ivs[n.B].lo, ivs[n.C].lo), hi: max(ivs[n.B].hi, ivs[n.C].hi)}
-
-		case OpCoalesce:
-			tp = workTypes[n.A]
-			if nState[n.A] == nsNever {
-				remap[i] = n.A
-				continue
-			}
-			if n.A == n.B {
-				remap[i] = n.A
-				continue
-			}
-			if nState[n.B] == nsNever {
-				ns = nsNever
-			}
-			iv = ivRange{lo: min(ivs[n.A].lo, ivs[n.B].lo), hi: max(ivs[n.A].hi, ivs[n.B].hi)}
-
-		case OpIsNull:
-			tp = TypeBool
-			ns = nsNever
-			if nState[n.A] == nsNever {
-				remap[i] = emitBoolConst(0)
-				continue
-			}
-			iv = ivRange{lo: 0, hi: 1}
-
-		case OpIsNotNull:
-			tp = TypeBool
-			ns = nsNever
-			if nState[n.A] == nsNever {
-				remap[i] = emitBoolConst(1)
-				continue
-			}
-			iv = ivRange{lo: 0, hi: 1}
-		}
-
-		// Guard against any synthetic expansion exceeding MaxOps (fallback cleanly to original node).
-		if workLen+4 >= MaxOps {
-			out := *p
-			out.Nodes = append(dstNodes[:0], p.Nodes...)
-			return out, BlockPartial
-		}
-		remap[i] = insertWork(n, tp, ns, iv, hasC, cVal, afn)
-	}
-
-	out := *p
+func (o *optimizer) roots(out Program) (Program, BlockStatus) {
 	status := BlockPartial
-	if p.FilterNode >= 0 {
-		rf := remap[p.FilterNode]
+	if out.FilterNode >= 0 {
+		rf := o.remap[out.FilterNode]
 		out.FilterNode = int(rf)
-		if isConst[rf] && nState[rf] == nsNever {
-			if constVal[rf] != 0 {
+		if o.isConst[rf] && o.nState[rf] == nsNever {
+			if o.constVal[rf] != 0 {
 				out.FilterNode = -1
 				status = BlockAllMatch
 			} else {
 				status = BlockSkip
 			}
-		} else if alwaysFN[rf] {
+		} else if o.alwaysFN[rf] {
 			status = BlockSkip
 		}
 	} else {
 		status = BlockAllMatch
 	}
-	if p.ValueNode >= 0 {
-		out.ValueNode = int(remap[p.ValueNode])
+	if out.ValueNode >= 0 {
+		out.ValueNode = int(o.remap[out.ValueNode])
 	}
+	return out, status
+}
 
-	// Dead-code elimination (DCE): keep only nodes reachable from live roots.
-	var mark func(idx int32)
-	mark = func(idx int32) {
-		if idx < 0 || live[idx] {
-			return
-		}
-		live[idx] = true
-		wn := work[idx]
-		mark(wn.A)
-		mark(wn.B)
-		mark(wn.C)
+func (o *optimizer) mark(idx int32) {
+	if idx < 0 || o.live[idx] {
+		return
 	}
+	o.live[idx] = true
+	wn := o.work[idx]
+	o.mark(wn.A)
+	o.mark(wn.B)
+	o.mark(wn.C)
+}
+
+func (o *optimizer) compact(out Program, dstNodes []Node) Program {
+	// Dead-code elimination (DCE): keep only nodes reachable from live roots.
 	if out.FilterNode >= 0 {
-		mark(int32(out.FilterNode))
+		o.mark(int32(out.FilterNode))
 	}
 	if out.ValueNode >= 0 && sinkMeta[out.Sink].NeedsValue {
-		mark(int32(out.ValueNode))
+		o.mark(int32(out.ValueNode))
 	}
 
-	// Ensure non-empty DAG even when SinkCount has no filter (keep 1 constant root).
+	var indices [MaxOps]int32
 	dst := dstNodes[:0]
-	for i := range workLen {
-		if !live[i] {
-			continue
+	for i := range o.workLen {
+		if o.live[i] {
+			indices[i] = int32(len(dst))
+			dst = append(dst, o.work[i].remapped(&indices))
 		}
-		compactMap[i] = int32(len(dst))
-		n := work[i]
-		if n.A >= 0 {
-			n.A = compactMap[n.A]
-		}
-		if n.B >= 0 {
-			n.B = compactMap[n.B]
-		}
-		if n.C >= 0 {
-			n.C = compactMap[n.C]
-		}
-		dst = append(dst, n)
 	}
 	if len(dst) == 0 {
 		dst = append(dst, ConstI64(0))
 	}
 	if out.FilterNode >= 0 {
-		out.FilterNode = int(compactMap[out.FilterNode])
+		out.FilterNode = int(indices[out.FilterNode])
 	}
 	if out.ValueNode >= 0 {
-		out.ValueNode = int(compactMap[out.ValueNode])
+		out.ValueNode = int(indices[out.ValueNode])
 	}
 	out.Nodes = dst
-	return out, status
+	return out
 }

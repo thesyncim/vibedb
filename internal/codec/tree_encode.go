@@ -10,7 +10,7 @@ import (
 
 // --- Int64 MDL Tree ---------------------------------------------------------
 
-func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (TreeStrategy, uint16, uint16, []byte) {
+func (sc *TreeEncodeScratch) encodeBestInt64(vals []int64, prev []TreeColumn) (TreeStrategy, uint16, uint16, []byte) {
 	n := len(vals)
 	bestStrat := StratRaw
 	var bestP0, bestP1 uint16
@@ -34,8 +34,8 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 		consider(StratRANS, 0, 0, c)
 	}
 	// 2. FOR + FOR+VRA1.
-	consider(StratFOR, 0, 0, encodeFORBytes(vals, false, sc))
-	consider(StratFORRANS, 0, 0, encodeFORBytes(vals, true, sc))
+	consider(StratFOR, 0, 0, sc.encodeFORBytes(vals, false))
+	consider(StratFORRANS, 0, 0, sc.encodeFORBytes(vals, true))
 	// 3. Delta + FOR + VRA1.
 	if n > 1 {
 		deltas := resizeScratch(sc.deltas, n)
@@ -44,10 +44,10 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 			deltas[i] = vals[i] - vals[i-1]
 		}
 		sc.deltas = deltas
-		consider(StratDeltaFORRANS, 0, 0, encodeFORBytes(deltas, true, sc))
+		consider(StratDeltaFORRANS, 0, 0, sc.encodeFORBytes(deltas, true))
 	}
 	// 4. Dictionary + VRA1 (low NDV).
-	if dictCand, ok := encodeInt64DictRANS(vals, sc); ok {
+	if dictCand, ok := sc.encodeInt64DictRANS(vals); ok {
 		consider(StratDictRANS, 0, 0, dictCand)
 	}
 	// 5. Lossless inter-column predictors against earlier int64 columns.
@@ -63,7 +63,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 			for i := range n {
 				res[i] = vals[i] - px[i]
 			}
-			consider(StratDiffPred, uint16(pi), 0, encodeFORBytes(res, true, sc))
+			consider(StratDiffPred, uint16(pi), 0, sc.encodeFORBytes(res, true))
 		}
 		// Rounded ratio: y - (x*num + round)/den (exact for tax/discount/scaled derivations).
 		if num, den, rnd, ok := detectExactRatio(vals, px); ok {
@@ -74,7 +74,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 			binary.LittleEndian.PutUint64(hdr[0:8], uint64(num))
 			binary.LittleEndian.PutUint64(hdr[8:16], uint64(den))
 			binary.LittleEndian.PutUint64(hdr[16:24], uint64(rnd))
-			enc := encodeFORBytes(res, true, sc)
+			enc := sc.encodeFORBytes(res, true)
 			pay := append(sc.ratioPay[:0], hdr[:]...)
 			pay = append(pay, enc...)
 			sc.ratioPay = pay
@@ -109,7 +109,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 				for i := range n {
 					res[i] = vals[i] - (pa[i] + pb[i])
 				}
-				consider(StratSumPred, uint16(a), uint16(b), encodeFORBytes(res, true, sc))
+				consider(StratSumPred, uint16(a), uint16(b), sc.encodeFORBytes(res, true))
 			}
 		}
 	}
@@ -177,7 +177,7 @@ func detectExactRatio(y, x []int64) (num, den, rnd int64, ok bool) {
 
 // encodeFORBytes encodes vals as minVal(8B) + widthBytes(1B) + fixed-width
 // delta bytes (optionally wrapped in VRA1). widthBytes == 0 stores constant in 9B.
-func encodeFORBytes(vals []int64, useRANS bool, sc *TreeEncodeScratch) []byte {
+func (sc *TreeEncodeScratch) encodeFORBytes(vals []int64, useRANS bool) []byte {
 	n := len(vals)
 	out := &sc.forOut
 	if n == 0 {
@@ -272,7 +272,7 @@ func encodeFORBytes(vals []int64, useRANS bool, sc *TreeEncodeScratch) []byte {
 	return buf
 }
 
-func encodeInt64DictRANS(vals []int64, sc *TreeEncodeScratch) ([]byte, bool) {
+func (sc *TreeEncodeScratch) encodeInt64DictRANS(vals []int64) ([]byte, bool) {
 	sc.intDict.reset(64)
 	dict := sc.intDictArr[:0]
 	codes := sc.intCodes
@@ -325,7 +325,7 @@ func encodeInt64DictRANS(vals []int64, sc *TreeEncodeScratch) ([]byte, bool) {
 
 // --- Float64 MDL Tree -------------------------------------------------------
 
-func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []byte) {
+func (sc *TreeEncodeScratch) encodeBestFloat64(vals []float64) (TreeStrategy, []byte) {
 	n := len(vals)
 	bestStrat := StratRaw
 	raw := growBytes(sc.rawBuf, n*8)
@@ -351,7 +351,7 @@ func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []b
 		bitsArr[i] = int64(math.Float64bits(v))
 	}
 	sc.fltBits = bitsArr
-	if dc, ok := encodeInt64DictRANS(bitsArr, sc); ok {
+	if dc, ok := sc.encodeInt64DictRANS(bitsArr); ok {
 		consider(StratDictRANS, dc)
 	}
 	// Exact decimal-scaled int64 (100% IEEE754 bit-exact roundtrip verified!).
@@ -374,7 +374,7 @@ func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []b
 		if exact {
 			var sh [8]byte
 			binary.LittleEndian.PutUint64(sh[:], math.Float64bits(scale))
-			enc := encodeFORBytes(scaled, true, sc)
+			enc := sc.encodeFORBytes(scaled, true)
 			pay := append(sc.fltPay[:0], sh[:]...)
 			pay = append(pay, enc...)
 			sc.fltPay = pay
@@ -394,7 +394,7 @@ func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []b
 
 // --- Bytes MDL Tree ---------------------------------------------------------
 
-func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeEncodeScratch) (TreeStrategy, uint16, []byte, uint32) {
+func (sc *TreeEncodeScratch) encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32) (TreeStrategy, uint16, []byte, uint32) {
 	rawBody := encodeRawBytesPayloadInto(sc.rawBuf, rows)
 	sc.rawBuf = rawBody
 	bestStrat := StratRaw
@@ -419,7 +419,7 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 		consider(StratHexPack, 0, hp)
 	}
 	// 2b. Dotted-quad canonical uint8 tuples (e.g. IPv4) compressed per-octet via FOR+VRA1.
-	if dq, ok := encodeDotQuadInto(rows, sc); ok {
+	if dq, ok := sc.encodeDotQuadInto(rows); ok {
 		consider(StratDotQuad, 0, dq)
 	}
 	// 3. GSH1 grammar shredding + VRA1 wrapper.
@@ -435,7 +435,7 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 	}
 	// 4. Dictionary + VRA1 (and optional Cond Bayes-net child against earlier low-NDV string col).
 	var myCard uint32
-	if dictCand, codes, card, ok := encodeBytesDictRANS(rows, ci, nRows, sc); ok {
+	if dictCand, codes, card, ok := sc.encodeBytesDictRANS(rows, ci, nRows); ok {
 		myCard = card
 		consider(StratDictRANS, 0, dictCand)
 		// sc.bytesDictRaw already stores dict entries in sequential code order 0..card-1.
@@ -505,7 +505,7 @@ func encodeRawBytesPayloadInto(dst []byte, rows [][]byte) []byte {
 	return out
 }
 
-func encodeBytesDictRANS(rows [][]byte, ci, nRows int, sc *TreeEncodeScratch) ([]byte, []uint32, uint32, bool) {
+func (sc *TreeEncodeScratch) encodeBytesDictRANS(rows [][]byte, ci, nRows int) ([]byte, []uint32, uint32, bool) {
 	n := len(rows)
 	sc.bytesDictIdx.Reset()
 	dictArena := sc.bytesDictArena[:0]
@@ -575,7 +575,7 @@ func encodeBytesDictRANS(rows [][]byte, ci, nRows int, sc *TreeEncodeScratch) ([
 // encodeDotQuadInto packs canonical dotted-quad strings (a.b.c.d with 0..255
 // non-leading-zero decimal octets, e.g. IPv4 addresses) into 4 independent
 // FOR+VRA1 octet columns for exact bit-exact roundtrip.
-func encodeDotQuadInto(rows [][]byte, sc *TreeEncodeScratch) ([]byte, bool) {
+func (sc *TreeEncodeScratch) encodeDotQuadInto(rows [][]byte) ([]byte, bool) {
 	n := len(rows)
 	if n == 0 {
 		return nil, false
@@ -619,7 +619,7 @@ func encodeDotQuadInto(rows [][]byte, sc *TreeEncodeScratch) ([]byte, bool) {
 	}
 	out := sc.dotOut[:0]
 	for k := range 4 {
-		enc := encodeFORBytes(sc.oct[k], true, sc)
+		enc := sc.encodeFORBytes(sc.oct[k], true)
 		out = appendU32LE(out, uint32(len(enc)))
 		out = append(out, enc...)
 	}

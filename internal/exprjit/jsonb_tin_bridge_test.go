@@ -829,7 +829,7 @@ func TestShortCircuitConjunctsAndVerifierRejection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("VerifyIR: %v", err)
 			}
-			if buildConjunctPlan(p) == nil {
+			if p.buildConjunctPlan() == nil {
 				t.Fatal("expected buildConjunctPlan to activate")
 			}
 			aw, _, err := vp.EmitARM64NoNull()
@@ -923,7 +923,7 @@ func TestShortCircuitConjunctsAndVerifierRejection(t *testing.T) {
 		},
 	}
 	if vp, err := VerifyIR(sharedProg); err == nil {
-		cp := buildConjunctPlan(sharedProg)
+		cp := sharedProg.buildConjunctPlan()
 		if cp != nil && cp.spineMask[2] {
 			t.Fatal("shared OpAnd node 2 was unsafely collapsed into spineMask")
 		}

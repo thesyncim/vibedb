@@ -36,8 +36,8 @@ func TestSIMDVsScalarParity(t *testing.T) {
 			}
 			for _, op := range ops {
 				for _, target := range []int64{math.MinInt64, -10, 0, 50, math.MaxInt64} {
-					got := filterInt64Dense(op, col, target, nil)
-					want := filterInt64DenseScalar(op, col, target, nil)
+					got := col.filterInt64Dense(op, target, nil)
+					want := col.filterInt64DenseScalar(op, target, nil)
 					if !slices.Equal(got, want) {
 						t.Fatalf("filterInt64Dense(n=%d, nulls=%v, op=%v, target=%d) = %v, want %v", n, withNulls, op, target, got, want)
 					}
@@ -73,8 +73,8 @@ func TestSIMDVsScalarParity(t *testing.T) {
 			}
 			for _, op := range ops {
 				for _, target := range []float64{math.NaN(), 0, -2.5, math.Inf(1)} {
-					got := filterFloat64Dense(op, col, target, nil)
-					want := filterFloat64DenseScalar(op, col, target, nil)
+					got := col.filterFloat64Dense(op, target, nil)
+					want := col.filterFloat64DenseScalar(op, target, nil)
 					if !slices.Equal(got, want) {
 						t.Fatalf("filterFloat64Dense(n=%d, nulls=%v, op=%v, target=%v) = %v, want %v", n, withNulls, op, target, got, want)
 					}
@@ -98,23 +98,23 @@ func TestSIMDVsScalarParity(t *testing.T) {
 					col.hasNulls = true
 				}
 			}
-			got1 := filterDictCodeSingleDense(col, 3, nil)
-			want1 := filterDictCodeSingleDenseScalar(col, 3, nil)
+			got1 := col.filterDictCodeSingleDense(3, nil)
+			want1 := col.filterDictCodeSingleDenseScalar(3, nil)
 			if !slices.Equal(got1, want1) {
 				t.Fatalf("filterDictCodeSingleDense(n=%d, nulls=%v) mismatch", n, withNulls)
 			}
-			got2 := filterDictCodeDualDense(col, 2, 5, nil)
-			want2 := filterDictCodeDualDenseScalar(col, 2, 5, nil)
+			got2 := col.filterDictCodeDualDense(2, 5, nil)
+			want2 := col.filterDictCodeDualDenseScalar(2, 5, nil)
 			if !slices.Equal(got2, want2) {
 				t.Fatalf("filterDictCodeDualDense(n=%d, nulls=%v) mismatch", n, withNulls)
 			}
-			gotR := filterDictCodeRangeDense(col, 2, 4, nil)
-			wantR := filterDictCodeRangeDenseScalar(col, 2, 4, nil)
+			gotR := col.filterDictCodeRangeDense(2, 4, nil)
+			wantR := col.filterDictCodeRangeDenseScalar(2, 4, nil)
 			if !slices.Equal(gotR, wantR) {
 				t.Fatalf("filterDictCodeRangeDense(n=%d, nulls=%v) mismatch", n, withNulls)
 			}
-			got4 := filterDictCodeIn4Dense(col, 0, 2, 4, 6, nil)
-			want4 := filterDictCodeIn4DenseScalar(col, 0, 2, 4, 6, nil)
+			got4 := col.filterDictCodeIn4Dense(0, 2, 4, 6, nil)
+			want4 := col.filterDictCodeIn4DenseScalar(0, 2, 4, 6, nil)
 			if !slices.Equal(got4, want4) {
 				t.Fatalf("filterDictCodeIn4Dense(n=%d, nulls=%v) mismatch", n, withNulls)
 			}
@@ -252,18 +252,18 @@ func TestSIMDVsScalarParity(t *testing.T) {
 			col.AppendInt64(int64(i*17-500) * 1000)
 			fcol.AppendFloat64(float64(i) * 0.25)
 		}
-		gs, gc, gov := sumInt64Dense(col)
-		ws, wc, wov := sumInt64DenseScalar(col)
+		gs, gc, gov := col.sumInt64Dense()
+		ws, wc, wov := col.sumInt64DenseScalar()
 		if gs != ws || gc != wc || gov != wov {
 			t.Fatalf("sumInt64Dense(n=%d) mismatch", n)
 		}
-		gmn, gmx, gmc := minMaxInt64Dense(col)
-		wmn, wmx, wmc := minMaxInt64DenseScalar(col)
+		gmn, gmx, gmc := col.minMaxInt64Dense()
+		wmn, wmx, wmc := col.minMaxInt64DenseScalar()
 		if gmn != wmn || gmx != wmx || gmc != wmc {
 			t.Fatalf("minMaxInt64Dense(n=%d) mismatch", n)
 		}
-		gfs, gfc := sumFloat64Dense(fcol)
-		wfs, wfc := sumFloat64DenseScalar(fcol)
+		gfs, gfc := fcol.sumFloat64Dense()
+		wfs, wfc := fcol.sumFloat64DenseScalar()
 		if gfs != wfs || gfc != wfc {
 			t.Fatalf("sumFloat64Dense(n=%d) = (%v,%d), want (%v,%d)", n, gfs, gfc, wfs, wfc)
 		}

@@ -86,7 +86,7 @@ func TestFilterInt64ParityAndEdgeCases(t *testing.T) {
 			for _, op := range ops {
 				for _, tgt := range targets {
 					got := FilterInt64(op, &col, tgt, nil, selBufSIMD)
-					want := filterInt64DenseScalar(op, &col, tgt, selBufScalar)
+					want := col.filterInt64DenseScalar(op, tgt, selBufScalar)
 					if !slices.Equal(got, want) {
 						t.Fatalf("n=%d nulls=%v op=%d tgt=%d: got %v, want %v", n, withNulls, op, tgt, got, want)
 					}
@@ -137,7 +137,7 @@ func TestFilterFloat64ParityAndNaN(t *testing.T) {
 	for _, op := range ops {
 		for _, tgt := range targets {
 			got := FilterFloat64(op, &col, tgt, nil, bufA)
-			want := filterFloat64DenseScalar(op, &col, tgt, bufB)
+			want := col.filterFloat64DenseScalar(op, tgt, bufB)
 			if !slices.Equal(got, want) {
 				t.Fatalf("FilterFloat64 op=%d tgt=%v: got %v, want %v", op, tgt, got, want)
 			}
@@ -196,12 +196,12 @@ func TestAggregatesOverflowAndMinMax(t *testing.T) {
 		col.AppendInt64(int64(i*7 - 3000))
 	}
 	gotSum, gotCnt, gotOv := SumInt64(&col, nil)
-	wantSum, wantCnt, wantOv := sumInt64DenseScalar(&col)
+	wantSum, wantCnt, wantOv := col.sumInt64DenseScalar()
 	if gotSum != wantSum || gotCnt != wantCnt || gotOv != wantOv {
 		t.Fatalf("SumInt64: got (%d,%d,%v) want (%d,%d,%v)", gotSum, gotCnt, gotOv, wantSum, wantCnt, wantOv)
 	}
 	gMin, gMax, gCnt := MinMaxInt64(&col, nil)
-	wMin, wMax, wCnt := minMaxInt64DenseScalar(&col)
+	wMin, wMax, wCnt := col.minMaxInt64DenseScalar()
 	if gMin != wMin || gMax != wMax || gCnt != wCnt {
 		t.Fatalf("MinMaxInt64: got (%d,%d,%d) want (%d,%d,%d)", gMin, gMax, gCnt, wMin, wMax, wCnt)
 	}
@@ -257,7 +257,7 @@ func TestAggregatesOverflowAndMinMax(t *testing.T) {
 		fcol.AppendFloat64(float64(i) * 0.25)
 	}
 	fSum, fCnt := SumFloat64(&fcol, nil)
-	wFSum, wFCnt := sumFloat64DenseScalar(&fcol)
+	wFSum, wFCnt := fcol.sumFloat64DenseScalar()
 	if fCnt != wFCnt || math.Abs(fSum-wFSum) > 1e-9 {
 		t.Fatalf("SumFloat64: got (%v,%d) want (%v,%d)", fSum, fCnt, wFSum, wFCnt)
 	}

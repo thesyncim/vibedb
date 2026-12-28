@@ -12,7 +12,7 @@ import (
 )
 
 func TestShredNoUnsafeNoGoroutines(t *testing.T) {
-	for _, fn := range []string{"shred.go"} {
+	for _, fn := range []string{"shred.go", "shred_decode.go"} {
 		data, err := os.ReadFile(fn)
 		if err != nil {
 			t.Fatal(err)

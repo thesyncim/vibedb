@@ -68,9 +68,9 @@ func FilterInt64(op CompareOp, col *Column, target int64, selIn, selOut []uint16
 		return selOut[:0]
 	}
 	if selIn != nil {
-		return filterInt64SelScalar(op, col, target, selIn, selOut)
+		return col.filterInt64SelScalar(op, target, selIn, selOut)
 	}
-	return filterInt64Dense(op, col, target, selOut)
+	return col.filterInt64Dense(op, target, selOut)
 }
 
 // FilterFloat64 evaluates (col[row] <op> target) for TypeFloat64 columns using
@@ -82,9 +82,9 @@ func FilterFloat64(op CompareOp, col *Column, target float64, selIn, selOut []ui
 		return selOut[:0]
 	}
 	if selIn != nil {
-		return filterFloat64SelScalar(op, col, target, selIn, selOut)
+		return col.filterFloat64SelScalar(op, target, selIn, selOut)
 	}
-	return filterFloat64Dense(op, col, target, selOut)
+	return col.filterFloat64Dense(op, target, selOut)
 }
 
 // MaxDictFilterEntries is the maximum dictionary cardinality supported by the
@@ -127,15 +127,11 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 	if matchCount == len(col.DictRefs) {
 		return FilterNotNull(col, selIn, selOut)
 	}
-	codes := col.DictCodes[:col.Rows]
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-
 	// Fast paths for dense scans with 1, 2, 3-4, or contiguous-range matching
 	// dictionary codes (SIMD on amd64/arm64, 8-wide LUT compaction otherwise).
 	if selIn == nil {
 		if matchCount == 1 {
-			return filterDictCodeSingleDense(col, singleCode, selOut)
+			return col.filterDictCodeSingleDense(singleCode, selOut)
 		}
 		if matchCount <= 4 {
 			var cs [4]uint32
@@ -151,13 +147,13 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 				}
 			}
 			if found == 2 {
-				return filterDictCodeDualDense(col, cs[0], cs[1], selOut)
+				return col.filterDictCodeDualDense(cs[0], cs[1], selOut)
 			}
 			if found == 3 {
-				return filterDictCodeIn4Dense(col, cs[0], cs[1], cs[2], cs[2], selOut)
+				return col.filterDictCodeIn4Dense(cs[0], cs[1], cs[2], cs[2], selOut)
 			}
 			if found == 4 {
-				return filterDictCodeIn4Dense(col, cs[0], cs[1], cs[2], cs[3], selOut)
+				return col.filterDictCodeIn4Dense(cs[0], cs[1], cs[2], cs[3], selOut)
 			}
 		} else {
 			// Detect contiguous code range [lo, hi] for SIMD range compare.
@@ -174,10 +170,42 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 				hi = (w << 6) + 63 - bits.LeadingZeros64(word)
 			}
 			if lo >= 0 && hi-lo+1 == matchCount {
-				return filterDictCodeRangeDense(col, uint32(lo), uint32(hi), selOut)
+				return col.filterDictCodeRangeDense(uint32(lo), uint32(hi), selOut)
 			}
 		}
 	}
+
+	if matchCount == 1 && len(col.DictRefs) > 64 {
+		return col.filterDictCodeSingleSelected(singleCode, selIn, selOut)
+	}
+	return col.filterDictBitset(matchBits, selIn, selOut)
+}
+
+func (col *Column) filterDictCodeSingleSelected(singleCode uint32, selIn, selOut []uint16) []uint16 {
+	out := selOut[:0]
+	codes := col.DictCodes[:col.Rows]
+	nulls := col.Nulls
+	if !col.hasNulls {
+		for _, r := range selIn {
+			if codes[r] == singleCode {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	for _, r := range selIn {
+		if codes[r] == singleCode && (nulls[r>>6]>>(uint(r)&63))&1 == 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (col *Column) filterDictBitset(matchBits *[32]uint64, selIn, selOut []uint16) []uint16 {
+	out := selOut[:0]
+	codes := col.DictCodes[:col.Rows]
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
 
 	// Fast path: <= 64 dictionary entries fit in a single uint64 register.
 	// Uses 8-wide unrolled branchless bitset-lookup + LUT compaction to avoid
@@ -246,26 +274,6 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 			n += int(((m0 >> (c & 63)) & notNull) & 1)
 		}
 		return dst[:n]
-	}
-
-	if matchCount == 1 {
-		if selIn == nil {
-			return filterDictCodeSingleDense(col, singleCode, selOut)
-		}
-		if !hasNulls {
-			for _, r := range selIn {
-				if codes[r] == singleCode {
-					out = append(out, r)
-				}
-			}
-			return out
-		}
-		for _, r := range selIn {
-			if codes[r] == singleCode && (nulls[r>>6]>>(uint(r)&63))&1 == 0 {
-				out = append(out, r)
-			}
-		}
-		return out
 	}
 
 	if selIn == nil {
@@ -359,6 +367,13 @@ func FilterBytesEQ(col *Column, target []byte, selIn, selOut []uint16) []uint16 
 		return FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
 	}
 
+	return col.filterRefsEQ(target, selIn, selOut)
+}
+
+func (col *Column) filterRefsEQ(target []byte, selIn, selOut []uint16) []uint16 {
+	out := selOut[:0]
+	tLen := uint64(len(target))
+	arena := col.Arena
 	refs := col.Refs[:col.Rows]
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
@@ -452,6 +467,13 @@ func FilterBytesPrefix(col *Column, prefix []byte, selIn, selOut []uint16) []uin
 		return FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
 	}
 
+	return col.filterRefsPrefix(prefix, selIn, selOut)
+}
+
+func (col *Column) filterRefsPrefix(prefix []byte, selIn, selOut []uint16) []uint16 {
+	out := selOut[:0]
+	pLen := uint64(len(prefix))
+	arena := col.Arena
 	refs := col.Refs[:col.Rows]
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
@@ -520,17 +542,7 @@ func FilterIsNull(col *Column, selIn, selOut []uint16) []uint16 {
 	if col == nil || col.Rows == 0 || !col.hasNulls {
 		return out
 	}
-	nulls := col.Nulls
-	if selIn == nil {
-		return filterBitsetDense(nulls, col.Rows, false, selOut)
-	}
-
-	for _, r := range selIn {
-		if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-			out = append(out, r)
-		}
-	}
-	return out
+	return col.filterNulls(selIn, selOut, false)
 }
 
 // FilterNotNull selects all non-NULL rows using word-at-a-time SIMD/LUT bitset
@@ -548,13 +560,18 @@ func FilterNotNull(col *Column, selIn, selOut []uint16) []uint16 {
 		return out
 	}
 
+	return col.filterNulls(selIn, selOut, true)
+}
+
+func (col *Column) filterNulls(selIn, selOut []uint16, invert bool) []uint16 {
 	nulls := col.Nulls
 	if selIn == nil {
-		return filterBitsetDense(nulls, col.Rows, true, selOut)
+		return filterBitsetDense(nulls, col.Rows, invert, selOut)
 	}
-
+	out := selOut[:0]
 	for _, r := range selIn {
-		if (nulls[r>>6]>>(uint(r)&63))&1 == 0 {
+		isNull := (nulls[r>>6]>>(uint(r)&63))&1 != 0
+		if isNull != invert {
 			out = append(out, r)
 		}
 	}
@@ -569,9 +586,9 @@ func SumInt64(col *Column, sel []uint16) (sum int64, count int64, overflow bool)
 		return 0, 0, false
 	}
 	if sel != nil {
-		return sumInt64SelScalar(col, sel)
+		return col.sumInt64SelScalar(sel)
 	}
-	return sumInt64Dense(col)
+	return col.sumInt64Dense()
 }
 
 // MinMaxInt64 computes the minimum and maximum of non-null int64 values (for
@@ -581,9 +598,9 @@ func MinMaxInt64(col *Column, sel []uint16) (minVal, maxVal int64, count int64) 
 		return 0, 0, 0
 	}
 	if sel != nil {
-		return minMaxInt64SelScalar(col, sel)
+		return col.minMaxInt64SelScalar(sel)
 	}
-	return minMaxInt64Dense(col)
+	return col.minMaxInt64Dense()
 }
 
 // SumFloat64 computes the sum and non-null count of a TypeFloat64 column.
@@ -592,9 +609,9 @@ func SumFloat64(col *Column, sel []uint16) (sum float64, count int64) {
 		return 0, 0
 	}
 	if sel != nil {
-		return sumFloat64SelScalar(col, sel)
+		return col.sumFloat64SelScalar(sel)
 	}
-	return sumFloat64Dense(col)
+	return col.sumFloat64Dense()
 }
 
 // CountNonNull returns the number of non-null rows in col (restricted to sel if
@@ -612,6 +629,10 @@ func CountNonNull(col *Column, sel []uint16) int64 {
 	if !col.hasNulls {
 		return int64(len(sel))
 	}
+	return col.countNonNullSelected(sel)
+}
+
+func (col *Column) countNonNullSelected(sel []uint16) int64 {
 	nulls := col.Nulls
 	var count int64
 	for _, r := range sel {
@@ -654,6 +675,11 @@ func HashColumn64(col *Column, sel []uint16, hashesOut []uint64) []uint64 {
 		hashesOut = hashesOut[:n]
 	}
 
+	return col.mixHashes(sel, hashesOut)
+}
+
+func (col *Column) mixHashes(sel []uint16, hashesOut []uint64) []uint64 {
+	n := len(hashesOut)
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
 

@@ -144,18 +144,18 @@ type fsstCandidate struct {
 type fsstEncoderScratch struct {
 	sample   []byte
 	sampleOf []uint32 // row ends within sample
-	pairs    [fsstPairTabSz]fsstPairEntry
-	pairUsed [fsstPairTabSz]uint16
-	pairCnt  int
-	symFreq  [fsstMaxSymbols + 1]uint32
-	escFreq  [256]uint32
 	cands    []fsstCandidate
-	table    fsstTable
 	outBuf   []byte
 	offsets  []uint32
 	stream   []byte
 	blooms   [][4]uint64
 	foldBits []uint64
+	pairs    [fsstPairTabSz]fsstPairEntry
+	pairUsed [fsstPairTabSz]uint16
+	pairCnt  int
+	symFreq  [fsstMaxSymbols + 1]uint32
+	escFreq  [256]uint32
+	table    fsstTable
 }
 
 func (f *fsstTable) rebuildIndex() {

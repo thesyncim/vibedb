@@ -240,11 +240,11 @@ func (e *StripeEncoder) tryEncodeALP(col *Column, rows int, sizeLimit int) ([]by
 	buf = binary.LittleEndian.AppendUint64(buf, uint64(maxM))
 	var noneCol Column
 	if mode == 0 {
-		buf = packFORInt64(buf, &noneCol, mantissas, mantissas[0], minM, bw)
+		buf = noneCol.packFORInt64(buf, mantissas, mantissas[0], minM, bw)
 	} else {
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(mantissas[0]))
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(minD))
-		buf = packDeltaInt64(buf, &noneCol, mantissas, mantissas[0], minD, bw)
+		buf = noneCol.packDeltaInt64(buf, mantissas, mantissas[0], minD, bw)
 	}
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(excIdx)))
 	for _, idx := range excIdx {
@@ -375,11 +375,7 @@ func (batch *Batch) decodeALPColumn(col *Column, rows int, data []byte) error {
 	return nil
 }
 
-func (batch *Batch) decodeALPRow(col *Column, rows, rowIdx int, data []byte) error {
-	m, err := parseALPMeta(data, rows)
-	if err != nil {
-		return err
-	}
+func (m *alpMeta) exceptionAt(rowIdx int) (float64, bool) {
 	// Binary search exception list first (O(log excCount)).
 	lo, hi := 0, m.excCount
 	target := uint32(rowIdx)
@@ -392,11 +388,22 @@ func (batch *Batch) decodeALPRow(col *Column, rows, rowIdx int, data []byte) err
 			hi = mid
 		} else {
 			bitsVal := binary.LittleEndian.Uint64(m.excBits[mid*8 : mid*8+8])
-			col.resizeF64(1)
-			col.F64[0] = math.Float64frombits(bitsVal)
-			col.Rows = 1
-			return nil
+			return math.Float64frombits(bitsVal), true
 		}
+	}
+	return 0, false
+}
+
+func (batch *Batch) decodeALPRow(col *Column, rows, rowIdx int, data []byte) error {
+	m, err := parseALPMeta(data, rows)
+	if err != nil {
+		return err
+	}
+	if v, ok := m.exceptionAt(rowIdx); ok {
+		col.resizeF64(1)
+		col.F64[0] = v
+		col.Rows = 1
+		return nil
 	}
 
 	col.resizeF64(1)

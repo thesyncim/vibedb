@@ -19,12 +19,12 @@ type PackedCol struct {
 type PackedQuery struct {
 	Width  uint8    // 8 or 16
 	Op     Op       // OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpBetween, OpInBitset64
+	Sink   SinkKind // SinkCount, SinkSumI64, SinkFilterIndices
 	C0     int64    // comparison constant or Between low (logical value)
 	C1     int64    // Between high (logical value)
 	InBase int64    // OpInBitset64 base (logical value)
 	InMask uint64   // OpInBitset64 membership mask
 	Base   int64    // FOR base matching PackedCol.Base
-	Sink   SinkKind // SinkCount, SinkSumI64, SinkFilterIndices
 }
 
 // packedArgs is the fixed 64-byte pointer-free ABI passed to packed native code.
@@ -63,11 +63,11 @@ const (
 type packedPlan struct {
 	width   uint8
 	kind    packedPlanKind
+	sink    SinkKind
 	lo, hi  uint16 // reduced raw unsigned code range (for Eq: lo==hi, for Ne: lo==hi)
 	inBase  int64  // reduced base in logical space (checked against Base+code)
 	inMask  uint64
 	forBase int64
-	sink    SinkKind
 }
 
 func validatePackedQuery(q PackedQuery) error {

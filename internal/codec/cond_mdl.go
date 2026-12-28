@@ -5,7 +5,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Table-level MDL Bayes-net conditional code domain model (in-degree <= 2,
@@ -130,7 +131,7 @@ func SelectOptimalBitWidth(rankHist []uint32, n int, cardY uint32) (bestB uint8,
 
 type condLearnScratch struct {
 	margEnt     []float64
-	margOrder   [][]uint32
+	margOrder   []uint32
 	counts      []uint32
 	used        []bool
 	ctxCounts   []uint32
@@ -144,8 +145,26 @@ type condLearnScratch struct {
 	sortTmp     []uint32
 }
 
-var condLearnPool = sync.Pool{
-	New: func() any { return &condLearnScratch{} },
+// Limit each uint32 buffer to one full candidate contingency table.
+const condPoolMaxCodes = 1 << 20
+
+var condLearnPool = memlife.NewPool(nil, (*condLearnScratch).resetForPool)
+
+func (sc *condLearnScratch) resetForPool() bool {
+	sc.margEnt = memlife.ReuseCap(sc.margEnt, cmdlMaxCols)
+	sc.used = memlife.ReuseCap(sc.used, cmdlMaxCols)
+	sc.margOrder = memlife.ReuseCap(sc.margOrder, condPoolMaxCodes)
+	sc.counts = memlife.ReuseCap(sc.counts, condPoolMaxCodes)
+	sc.ctxCounts = memlife.ReuseCap(sc.ctxCounts, condPoolMaxCodes)
+	sc.tbl = memlife.ReuseCap(sc.tbl, condPoolMaxCodes)
+	sc.arena = memlife.ReuseCap(sc.arena, condPoolMaxCodes)
+	sc.rankOff = memlife.ReuseCap(sc.rankOff, condPoolMaxCodes)
+	sc.bestArena = memlife.ReuseCap(sc.bestArena, condPoolMaxCodes)
+	sc.bestRankOff = memlife.ReuseCap(sc.bestRankOff, condPoolMaxCodes)
+	sc.inv = memlife.ReuseCap(sc.inv, condPoolMaxCodes)
+	sc.rankHist = memlife.ReuseCap(sc.rankHist, condPoolMaxCodes)
+	sc.sortTmp = memlife.ReuseCap(sc.sortTmp, condPoolMaxCodes)
+	return true
 }
 
 func growU32Zero(s []uint32, n int) []uint32 {
@@ -248,7 +267,7 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 		return nil
 	}
 
-	sc := condLearnPool.Get().(*condLearnScratch)
+	sc := condLearnPool.Get()
 	defer condLearnPool.Put(sc)
 
 	// Precompute marginal entropy & ordering per column using pooled scratch.
@@ -257,13 +276,20 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 	} else {
 		sc.margEnt = sc.margEnt[:mCols]
 	}
-	if cap(sc.margOrder) < mCols {
-		grown := make([][]uint32, mCols)
-		copy(grown, sc.margOrder)
-		sc.margOrder = grown
-	} else {
-		sc.margOrder = sc.margOrder[:mCols]
+	// Keep the column views on the stack. The pool owns only flat codes.
+	var total uint64
+	for _, card := range cards {
+		total += uint64(card)
 	}
+	if total > math.MaxInt/4 {
+		return ErrCondInvalid
+	}
+	if cap(sc.margOrder) < int(total) {
+		sc.margOrder = make([]uint32, int(total))
+	}
+	remaining := sc.margOrder[:int(total)]
+	var margOrder [cmdlMaxCols][]uint32
+
 	if cap(sc.used) < mCols {
 		sc.used = make([]bool, mCols)
 	} else {
@@ -271,7 +297,6 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 		clear(sc.used)
 	}
 	margEnt := sc.margEnt
-	margOrder := sc.margOrder
 	used := sc.used
 	for c := range mCols {
 		sc.counts = growU32Zero(sc.counts, int(cards[c]))
@@ -281,7 +306,9 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 			}
 		}
 		margEnt[c] = shannonEntropy(sc.counts, n)
-		margOrder[c] = sortedCodesByCountInto(margOrder[c], sc.counts)
+		width := len(sc.counts)
+		margOrder[c] = sortedCodesByCountInto(remaining[:width:width], sc.counts)
+		remaining = remaining[width:]
 	}
 
 	// Greedy edge selection sorted by positive net MDL gain while maintaining
@@ -308,7 +335,7 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 				if cards[p0] > 4096 || model.wouldCreateCycleOrExceedDepth(child, p0, -1, opts.MaxDepth) {
 					continue
 				}
-				cand, gain := evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
+				cand, gain := sc.evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
 				if gain > 0 && (bestChild < 0 ||
 					(cand.BitWidth == 0 && bestEdge.BitWidth > 0 && gain >= bestGain*0.98) ||
 					(!(bestEdge.BitWidth == 0 && cand.BitWidth > 0 && bestGain >= gain*0.98) && gain > bestGain)) {
@@ -338,7 +365,7 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 						if model.wouldCreateCycleOrExceedDepth(child, p0, p1, opts.MaxDepth) {
 							continue
 						}
-						cand, gain := evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
+						cand, gain := sc.evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
 						if gain > bestGain {
 							bestGain = gain
 							bestChild = child
@@ -364,7 +391,7 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 	return nil
 }
 
-func evalCandidateEdge(
+func (sc *condLearnScratch) evalCandidateEdge(
 	cols [][]uint32,
 	cards []uint32,
 	child, p0, p1 int,
@@ -373,7 +400,6 @@ func evalCandidateEdge(
 	minSupport int,
 	heatPenBit float64,
 	baseFlatBits float64,
-	sc *condLearnScratch,
 ) (CondEdge, float64) {
 	n := len(cols[child])
 	cardY := cards[child]

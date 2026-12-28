@@ -24,17 +24,17 @@ func VerifyARM64Code(words []uint32) error {
 	}
 
 	type a64Effect struct {
+		target    int
 		dst       uint32
+		rn, rm    uint32
+		derefBase uint32
+		clobMask  uint16
 		isPtrLoad bool
 		isAddPtr  bool
 		isMovPtr  bool
-		rn, rm    uint32
-		derefBase uint32
 		hasDeref  bool
 		isUncond  bool
 		isCond    bool
-		target    int
-		clobMask  uint16
 	}
 	effects := make([]a64Effect, len(words)-1)
 

@@ -441,3 +441,14 @@ func BenchmarkCond64k(b *testing.B) {
 		}
 	})
 }
+
+func TestCondLearnPoolBounds(t *testing.T) {
+	sc := condLearnScratch{
+		margEnt:   make([]float64, cmdlMaxCols+1),
+		margOrder: make([]uint32, condPoolMaxCodes+1),
+		tbl:       make([]uint32, 4, 16),
+	}
+	if !sc.resetForPool() || sc.margEnt != nil || sc.margOrder != nil || len(sc.tbl) != 0 || cap(sc.tbl) != 16 {
+		t.Fatal("unexpected conditional model scratch retention")
+	}
+}

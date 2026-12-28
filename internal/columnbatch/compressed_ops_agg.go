@@ -393,7 +393,8 @@ func GroupByEncodedDict(
 			return dst, false, err
 		}
 		sc.grpF64 = growScratch(sc.grpF64, dictCount)
-		if err := aggregateDictValues(&groups, &aci, aggOp, ac.F64, sc.grpF64); err != nil {
+		acc := dictAccumulator[float64]{values: ac.F64, results: sc.grpF64, op: aggOp}
+		if err := acc.aggregate(&groups, &aci); err != nil {
 			return dst, false, err
 		}
 		for d, count := range groups.counts {
@@ -407,7 +408,8 @@ func GroupByEncodedDict(
 			return dst, false, err
 		}
 		sc.grpI64 = growScratch(sc.grpI64, dictCount)
-		if err := aggregateDictValues(&groups, &aci, aggOp, ac.I64, sc.grpI64); err != nil {
+		acc := dictAccumulator[int64]{values: ac.I64, results: sc.grpI64, op: aggOp}
+		if err := acc.aggregate(&groups, &aci); err != nil {
 			return dst, false, err
 		}
 		for d, count := range groups.counts {
@@ -480,27 +482,34 @@ func (g *dictGroups) runAt(off, row int) (int, uint32, error) {
 	return end, code, nil
 }
 
-func aggregateDictValues[T int64 | float64](g *dictGroups, values *stripeColInfo, op DictAggOp, vals, results []T) error {
-	// Start at the first non-null value. In particular, do not replace
-	// negative zero or a leading NaN with a synthetic initial value.
-	combine := func(prev, v T, count uint64) T {
-		if count == 0 {
+type dictAccumulator[T int64 | float64] struct {
+	values, results []T
+	op              DictAggOp
+}
+
+// Start at the first non-null value. In particular, do not replace
+// negative zero or a leading NaN with a synthetic initial value.
+func (a *dictAccumulator[T]) combine(prev, v T, count uint64) T {
+	if count == 0 {
+		return v
+	}
+	switch a.op {
+	case DictAggSumInt64, DictAggSumFloat64:
+		return prev + v
+	case DictAggMinInt64, DictAggMinFloat64:
+		if v < prev {
 			return v
 		}
-		switch op {
-		case DictAggSumInt64, DictAggSumFloat64:
-			return prev + v
-		case DictAggMinInt64, DictAggMinFloat64:
-			if v < prev {
-				return v
-			}
-		case DictAggMaxInt64, DictAggMaxFloat64:
-			if v > prev {
-				return v
-			}
+	case DictAggMaxInt64, DictAggMaxFloat64:
+		if v > prev {
+			return v
 		}
-		return prev
 	}
+	return prev
+}
+
+func (a *dictAccumulator[T]) aggregate(g *dictGroups, values *stripeColInfo) error {
+	vals, results := a.values, a.results
 	key := g.key
 	// Keep the accumulator local for an entire run of identical keys.
 	addRun := func(code uint32, start, end int) {
@@ -509,7 +518,7 @@ func aggregateDictValues[T int64 | float64](g *dictGroups, values *stripeColInfo
 			if key.isNull(row) || values.isNull(row) {
 				continue
 			}
-			value = combine(value, vals[row], count)
+			value = a.combine(value, vals[row], count)
 			count++
 		}
 		g.counts[code], results[code] = count, value
@@ -538,7 +547,7 @@ func aggregateDictValues[T int64 | float64](g *dictGroups, values *stripeColInfo
 			if code >= uint32(len(g.counts)) {
 				return ErrCorruptStream
 			}
-			results[code] = combine(results[code], vals[i], g.counts[code])
+			results[code] = a.combine(results[code], vals[i], g.counts[code])
 			g.counts[code]++
 		}
 	}

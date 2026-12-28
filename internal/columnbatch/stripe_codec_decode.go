@@ -58,6 +58,7 @@ func (dst *Batch) prepareDecode(rows, cols int) {
 }
 
 func (col *Column) setStripeMetadata(src []byte, sp *stripeColSpan) {
+	col.detachView()
 	// Compare before copying so a warm schema needs no name allocations.
 	name := src[sp.nameStart:sp.nameEnd]
 	if col.Name != string(name) {

@@ -138,7 +138,7 @@ func TestStripeEncoderZeroAllocWarmAndPooled(t *testing.T) {
 		rawScratch: make([]byte, 0, stripeEncoderPoolMaxCap+1024),
 		lz4Scratch: make([]byte, 0, stripeEncoderPoolMaxCap+1024),
 	}
-	oversized.release()
+	oversized.resetForPool()
 	if oversized.rawScratch != nil || oversized.lz4Scratch != nil {
 		t.Fatalf("expected oversized scratch buffers to be released on pool return")
 	}
@@ -453,7 +453,7 @@ func TestBitUnpackParityAllWidthsAndLengths(t *testing.T) {
 			if n > 0 {
 				firstVal = col.I64[0]
 			}
-			packed := packFORInt64(nil, &col, col.I64, firstVal, base, bw)
+			packed := col.packFORInt64(nil, col.I64, firstVal, base, bw)
 			if len(packed) != packedByteLen(n, bw) {
 				t.Fatalf("FOR bw=%d n=%d: packed len=%d want %d", bw, n, len(packed), packedByteLen(n, bw))
 			}
@@ -486,7 +486,7 @@ func TestBitUnpackParityAllWidthsAndLengths(t *testing.T) {
 				u := rng.Uint64() & mask
 				cur += uint64(minDelta) + u
 			}
-			packed := packDeltaInt64(nil, &col, col.I64, first, minDelta, bw)
+			packed := col.packDeltaInt64(nil, col.I64, first, minDelta, bw)
 			wantLen := 0
 			if n > 1 {
 				wantLen = packedByteLen(n-1, bw)

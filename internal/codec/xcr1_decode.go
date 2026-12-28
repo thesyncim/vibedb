@@ -22,10 +22,13 @@ func DecodeXCR1Into(dst *XCR1Decoded, frame []byte, sc *XCR1Scratch) error {
 	}
 	dst.prepare(rows, ncols)
 	sc.ensureCols(ncols)
-	nullBytes := (rows + 7) >> 3
+	return dst.decodeColumns(frame, sc)
+}
 
-	for ci := range ncols {
-		m := metas[ci]
+func (dst *XCR1Decoded) decodeColumns(frame []byte, sc *XCR1Scratch) error {
+	rows := dst.Rows
+	nullBytes := (rows + 7) >> 3
+	for ci, m := range sc.metas {
 		dst.Kinds[ci] = m.Kind
 		dst.Modes[ci] = m.Mode
 		dst.Parents[ci] = m.Parent
@@ -200,9 +203,9 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 
 	codes := sc.colCodes[ci]
 	if m.Mode == XCR1ModeFDCat {
-		codes, err = decodeFDCodes(codes, rows, card, sc.colCodes[parent], rest, sc)
+		codes, err = sc.decodeFDCodes(codes, rows, card, sc.colCodes[parent], rest)
 	} else {
-		codes, err = decodeDictCodesStream(codes, rows, card, rest, sc)
+		codes, err = sc.decodeDictCodesStream(codes, rows, card, rest)
 	}
 	sc.colCodes[ci] = codes
 	if err != nil {
@@ -213,7 +216,7 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 	return codes, nil
 }
 
-func decodeFDCodes(dst []uint32, rows int, card uint32, parentCodes []uint32, rest []byte, sc *XCR1Scratch) ([]uint32, error) {
+func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parentCodes []uint32, rest []byte) ([]uint32, error) {
 	if len(rest) < 6 {
 		return dst, ErrXCR1Corrupt
 	}
@@ -356,7 +359,7 @@ func decodeFDCodes(dst []uint32, rows int, card uint32, parentCodes []uint32, re
 	return out, nil
 }
 
-func decodeDictCodesStream(dst []uint32, rows int, card uint32, rest []byte, sc *XCR1Scratch) ([]uint32, error) {
+func (sc *XCR1Scratch) decodeDictCodesStream(dst []uint32, rows int, card uint32, rest []byte) ([]uint32, error) {
 	if len(rest) < 6 {
 		return dst, ErrXCR1Corrupt
 	}

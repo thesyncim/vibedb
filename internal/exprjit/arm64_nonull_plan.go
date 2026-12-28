@@ -215,7 +215,7 @@ func (pl *noNullPlan) allocateSink() uint32 {
 	return sinkEnd
 }
 
-func buildNoNullPlan(p *Program) (noNullPlan, int) {
+func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 	nodes := p.Nodes
 	pl := noNullPlan{
 		p:             p,
@@ -227,7 +227,7 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		mixC1Reg:      -1,
 		mixC2Reg:      -1,
 		divMagicReg:   -1,
-		cp:            buildConjunctPlan(p),
+		cp:            p.buildConjunctPlan(),
 	}
 	for s := range MaxBitsets {
 		pl.slotPtrReg[s] = -1

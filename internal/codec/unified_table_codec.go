@@ -316,76 +316,82 @@ func DecodeUnifiedTableInto(dst *UnifiedDecoded, frame []byte, sc *UnifiedTableS
 
 	switch backend {
 	case UnifiedBackendCTR1:
-		if err := sc.treeFrame.Open(body); err != nil {
-			return err
-		}
-		if sc.treeFrame.RowCount() != rows {
-			return ErrUnifiedTableCorrupt
-		}
-		nCols := sc.treeFrame.ColCount()
-		dst.prepare(backend, rows, nCols)
-		for ci := range nCols {
-			dst.HasNulls[ci] = false
-			dst.NullsData[ci] = dst.NullsData[ci][:0]
-			switch sc.treeFrame.cols[ci].kind {
-			case TreeInt64:
-				dst.Kinds[ci] = UnifiedInt64
-				var err error
-				dst.IntsData[ci], err = sc.treeFrame.DecodeColumnInt64Into(dst.IntsData[ci], ci, &sc.treeDecode)
-				if err != nil {
-					return err
-				}
-			case TreeFloat64:
-				dst.Kinds[ci] = UnifiedFloat64
-				var err error
-				dst.FltData[ci], err = sc.treeFrame.DecodeColumnFloat64Into(dst.FltData[ci], ci, &sc.treeDecode)
-				if err != nil {
-					return err
-				}
-			case TreeBytes:
-				dst.Kinds[ci] = UnifiedBytes
-				var err error
-				dst.BytesData[ci], dst.Arenas[ci], err = sc.treeFrame.DecodeColumnBytesInto(dst.BytesData[ci], dst.Arenas[ci], ci, &sc.treeDecode)
-				if err != nil {
-					return err
-				}
-			default:
-				return ErrUnifiedTableCorrupt
-			}
-		}
-		return nil
-
+		return dst.decodeCTR1Body(body, rows, sc)
 	case UnifiedBackendXCR1:
-		if err := DecodeXCR1Into(&dst.xcrOut, body, &sc.xcrScratch); err != nil {
-			return err
-		}
-		if dst.xcrOut.Rows != rows {
-			return ErrUnifiedTableCorrupt
-		}
-		nCols := dst.xcrOut.Cols
-		dst.prepare(backend, rows, nCols)
-		for ci := range nCols {
-			dst.HasNulls[ci] = dst.xcrOut.HasNulls[ci]
-			dst.NullsData[ci] = dst.xcrOut.NullsData[ci]
-			switch dst.xcrOut.Kinds[ci] {
-			case XCR1Int64:
-				dst.Kinds[ci] = UnifiedInt64
-				dst.IntsData[ci] = dst.xcrOut.IntsData[ci]
-			case XCR1Bytes:
-				dst.Kinds[ci] = UnifiedBytes
-				dst.BytesData[ci] = dst.xcrOut.BytesData[ci]
-			default:
-				return ErrUnifiedTableCorrupt
-			}
-		}
-		return nil
-
+		return dst.decodeXCR1Body(body, rows, sc)
 	case UnifiedBackendRaw:
 		return dst.decodeRawBody(body, rows)
 
 	default:
 		return ErrUnifiedTableCorrupt
 	}
+}
+
+func (dst *UnifiedDecoded) decodeCTR1Body(body []byte, rows int, sc *UnifiedTableScratch) error {
+	if err := sc.treeFrame.Open(body); err != nil {
+		return err
+	}
+	if sc.treeFrame.RowCount() != rows {
+		return ErrUnifiedTableCorrupt
+	}
+	nCols := sc.treeFrame.ColCount()
+	dst.prepare(UnifiedBackendCTR1, rows, nCols)
+	for ci := range nCols {
+		dst.HasNulls[ci] = false
+		dst.NullsData[ci] = dst.NullsData[ci][:0]
+		switch sc.treeFrame.cols[ci].kind {
+		case TreeInt64:
+			dst.Kinds[ci] = UnifiedInt64
+			var err error
+			dst.IntsData[ci], err = sc.treeFrame.DecodeColumnInt64Into(dst.IntsData[ci], ci, &sc.treeDecode)
+			if err != nil {
+				return err
+			}
+		case TreeFloat64:
+			dst.Kinds[ci] = UnifiedFloat64
+			var err error
+			dst.FltData[ci], err = sc.treeFrame.DecodeColumnFloat64Into(dst.FltData[ci], ci, &sc.treeDecode)
+			if err != nil {
+				return err
+			}
+		case TreeBytes:
+			dst.Kinds[ci] = UnifiedBytes
+			var err error
+			dst.BytesData[ci], dst.Arenas[ci], err = sc.treeFrame.DecodeColumnBytesInto(dst.BytesData[ci], dst.Arenas[ci], ci, &sc.treeDecode)
+			if err != nil {
+				return err
+			}
+		default:
+			return ErrUnifiedTableCorrupt
+		}
+	}
+	return nil
+}
+
+func (dst *UnifiedDecoded) decodeXCR1Body(body []byte, rows int, sc *UnifiedTableScratch) error {
+	if err := DecodeXCR1Into(&dst.xcrOut, body, &sc.xcrScratch); err != nil {
+		return err
+	}
+	if dst.xcrOut.Rows != rows {
+		return ErrUnifiedTableCorrupt
+	}
+	nCols := dst.xcrOut.Cols
+	dst.prepare(UnifiedBackendXCR1, rows, nCols)
+	for ci := range nCols {
+		dst.HasNulls[ci] = dst.xcrOut.HasNulls[ci]
+		dst.NullsData[ci] = dst.xcrOut.NullsData[ci]
+		switch dst.xcrOut.Kinds[ci] {
+		case XCR1Int64:
+			dst.Kinds[ci] = UnifiedInt64
+			dst.IntsData[ci] = dst.xcrOut.IntsData[ci]
+		case XCR1Bytes:
+			dst.Kinds[ci] = UnifiedBytes
+			dst.BytesData[ci] = dst.xcrOut.BytesData[ci]
+		default:
+			return ErrUnifiedTableCorrupt
+		}
+	}
+	return nil
 }
 
 func (dst *UnifiedDecoded) decodeRawBody(body []byte, rows int) error {

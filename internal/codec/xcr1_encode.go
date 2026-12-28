@@ -41,7 +41,7 @@ func EncodeXCR1Into(dst []byte, cols []XCR1Column, sc *XCR1Scratch) ([]byte, err
 	bodyStart := len(out)
 
 	for ci := range cols {
-		out = encodeOneXCR1Col(out, ci, rows, &cols[ci], sc)
+		out = sc.encodeColumn(out, ci, rows, &cols[ci])
 	}
 
 	bodyLen := len(out) - bodyStart
@@ -67,7 +67,7 @@ func colRowCount(c XCR1Column) int {
 	return len(c.Ints)
 }
 
-func encodeOneXCR1Col(out []byte, ci, rows int, col *XCR1Column, sc *XCR1Scratch) []byte {
+func (sc *XCR1Scratch) encodeColumn(out []byte, ci, rows int, col *XCR1Column) []byte {
 	hasNulls := hasAnyNull(col.Nulls)
 	flags := uint8(0)
 	var nullsEnc []byte
@@ -84,9 +84,9 @@ func encodeOneXCR1Col(out []byte, ci, rows int, col *XCR1Column, sc *XCR1Scratch
 	sc.bestBuf = sc.bestBuf[:0]
 
 	if col.Kind == XCR1Bytes {
-		bestMode, bestParent = encodeBestXCR1Bytes(ci, rows, col.Bytes, col.Nulls, sc)
+		bestMode, bestParent = sc.encodeBestBytes(ci, rows, col.Bytes, col.Nulls)
 	} else {
-		bestMode, bestParent = encodeBestXCR1Int64(ci, rows, col.Ints, col.Nulls, sc)
+		bestMode, bestParent = sc.encodeBestInt64(ci, rows, col.Ints, col.Nulls)
 	}
 
 	// Column header:
@@ -156,10 +156,10 @@ func (sc *XCR1Scratch) tryDictionary(ci, rows int, nulls []byte, bestMode *XCR1M
 	sc.resBuf = append(sc.resBuf[:0], sc.dictBuf...)
 	sc.resBuf = appendXCR1Block(append(sc.resBuf, flag, byte(wb)), packed)
 	replaceBest(bestMode, bestParent, &sc.bestBuf, XCR1ModeDict, xcrNoParent, sc.resBuf)
-	tryBestFDCat(ci, rows, card, codes, nulls, bestMode, bestParent, sc)
+	sc.tryBestFDCat(ci, rows, card, codes, nulls, bestMode, bestParent)
 }
 
-func encodeBestXCR1Bytes(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scratch) (XCR1Mode, uint16) {
+func (sc *XCR1Scratch) encodeBestBytes(ci, rows int, vals [][]byte, nulls []byte) (XCR1Mode, uint16) {
 	// 1. Build Raw candidate (with fixed-length fast path -> ~1.00x on SHA256).
 	allSameLen := true
 	firstLen := 0
@@ -196,7 +196,7 @@ func encodeBestXCR1Bytes(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scra
 	}
 
 	// 3. Dictionary build via pointer-free bytemap.Table[uint32].
-	if rows > 0 && buildBytesDict(ci, rows, vals, nulls, sc) {
+	if rows > 0 && sc.buildBytesDict(ci, rows, vals, nulls) {
 		card := sc.colCards[ci]
 		sc.modalRawBuf = sc.modalRawBuf[:0]
 		for d := range int(card) {
@@ -210,7 +210,7 @@ func encodeBestXCR1Bytes(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scra
 	return bestMode, bestParent
 }
 
-func buildBytesDict(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scratch) bool {
+func (sc *XCR1Scratch) buildBytesDict(ci, rows int, vals [][]byte, nulls []byte) bool {
 	sc.byteDict.Reset()
 	sc.dictSlab.Reset()
 	codes := resizeScratch(sc.colCodes[ci], rows)
@@ -246,7 +246,7 @@ func buildBytesDict(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scratch) 
 	return true
 }
 
-func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scratch) (XCR1Mode, uint16) {
+func (sc *XCR1Scratch) encodeBestInt64(ci, rows int, vals []int64, nulls []byte) (XCR1Mode, uint16) {
 	// 1. Raw int64 LE.
 	sc.rawBuf = growBytes(sc.rawBuf[:0], rows*8)
 	for i, v := range vals {
@@ -293,7 +293,7 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 	}
 
 	// 4. Dictionary + FD Quotient (categorical) when NDV <= xcrMaxDictCard.
-	if rows > 0 && buildInt64Dict(ci, rows, vals, nulls, sc) {
+	if rows > 0 && sc.buildInt64Dict(ci, rows, vals, nulls) {
 		card := sc.colCards[ci]
 		sc.modalRawBuf = growBytes(sc.modalRawBuf[:0], int(card)*8)
 		for d := range int(card) {
@@ -307,7 +307,7 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 	// majority voting per parent code so noisy numeric FDs (>4096 distinct
 	// values, e.g. sku -> modal_price +/- jitter) still compress directly.
 	if rows > 0 {
-		tryBestFDIntResidual(ci, rows, vals, nulls, &bestMode, &bestParent, sc)
+		sc.tryBestFDIntResidual(ci, rows, vals, nulls, &bestMode, &bestParent)
 	}
 	// Publish parent codes only when the winning mode reconstructs them on decode.
 	switch bestMode {
@@ -372,7 +372,7 @@ func putUintDeltas(dst []byte, vals []int64, minV int64, wb int) {
 	}
 }
 
-func buildInt64Dict(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scratch) bool {
+func (sc *XCR1Scratch) buildInt64Dict(ci, rows int, vals []int64, nulls []byte) bool {
 	sc.intDict.reset(min(rows, xcrMaxDictCard))
 	sc.intVals = sc.intVals[:0]
 	codes := resizeScratch(sc.colCodes[ci], rows)
@@ -406,7 +406,7 @@ func buildInt64Dict(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scratch) b
 // tryBestFDCat evaluates up to xcrMaxFDParents earlier dictionary-coded columns
 // and encodes the child column as modal_Y[parentCode] + sparse exception bitmap
 // + exception codes whenever strictly smaller than the current best candidate.
-func tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, bestMode *XCR1Mode, bestParent *uint16, sc *XCR1Scratch) {
+func (sc *XCR1Scratch) tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, bestMode *XCR1Mode, bestParent *uint16) {
 	tried := 0
 	wb := codeWidthBytes(cardY)
 	bmBytes := (rows + 7) >> 3
@@ -586,7 +586,7 @@ func (sc *XCR1Scratch) voteModalInts(parent int, vals []int64, yNulls []byte) {
 // it works for arbitrary child cardinality without hash tables.
 // Ranks candidate parents by total raw ZigZag-varint byte length and runs rANS
 // only on the top 2 parents to avoid redundant entropy passes.
-func tryBestFDIntResidual(ci, rows int, vals []int64, yNulls []byte, bestMode *XCR1Mode, bestParent *uint16, sc *XCR1Scratch) {
+func (sc *XCR1Scratch) tryBestFDIntResidual(ci, rows int, vals []int64, yNulls []byte, bestMode *XCR1Mode, bestParent *uint16) {
 	type cand struct {
 		parent   int
 		estBytes uint64
