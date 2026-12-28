@@ -60,23 +60,24 @@ the [security model](security.md). Operational commands live in the
 ## Index of design notes
 
 Each design note appears once below. Where a note defines a core invariant,
-the last column summarizes it and the linked page names the tests that pin it
-by file and function.
+the last column summarizes it, and the linked page names the source files and
+tests behind it. An empty cell marks a note without a single governing
+invariant, such as one that records measurements or a work plan.
 
 | Page | Scope | Core invariant |
 | --- | --- | --- |
-| [As-of reads](as-of-reads.md) | Historical reads at a past timestamp via closed timestamps and the before-image window. |  |
+| [As-of reads](as-of-reads.md) | Historical reads at a past timestamp via closed timestamps and the before-image window. | An `AS OF` query returns the rows committed at or below its timestamp in every group it reads, or it fails. |
 | [Backup and restore internals](backup-restore.md) | Shared-timestamp cluster backups, certificate-last publication, and gated restore activation. | A published default backup holds each distributed transaction in every participating group's artifact or in none. |
 | [Distributed transactions](distributed-transactions.md) | Cross-group two-phase commit, intent reservation, inline recovery, reclaim floors, and phantom protection. | The groups a coordinated write touches all publish its rows or none do. |
 | [Exactly-once writes](exactly-once-writes.md) | Request identities, durable ledger lifecycle, direct-lane retries, ledger splits, and split receipts. | One request identity has at most one outcome, and a retry never applies it twice. |
-| [Expression JIT](exprjit.md) | W^X expression compiler, SSA IR, ABI layout, static machine-code verification, and differential oracle. |  |
-| [Live snapshots](live-snapshots.md) | Consistent `Save` snapshots, continuous journal cursors, publisher checkpoints, packed frames, and oversized cuts. |  |
-| [Backups, mirrors and promotion](local-promotion.md) | Decision matrix and schema preconditions across backups, mirrors, handoff, and RF3 promotion. |  |
-| [Mirror snapshots](mirror-snapshots.md) | Offline versioned snapshots, HTTPS mirroring, delta transfers, and coordinated mirror workers. |  |
-| [Offline promotion](offline-promotion.md) | Promoting a closed standalone database to three local replicas and recovering interrupted runs. |  |
-| [Online index builds](online-index-builds.md) | Proposed F1-style asynchronous index DDL removing the shadow image and write drain. |  |
+| [Expression JIT](exprjit.md) | W^X expression compiler, SSA IR, ABI layout, static machine-code verification, and differential oracle. | Native code runs only after it passes verification; a program that fails any check runs in the interpreter. |
+| [Live snapshots](live-snapshots.md) | Consistent `Save` snapshots, continuous journal cursors, publisher checkpoints, packed frames, and oversized cuts. | A restore point is one complete committed cut; a torn or corrupt frame is never applied. |
+| [Backups, mirrors and promotion](local-promotion.md) | Decision matrix and schema preconditions across backups, mirrors, handoff, and RF3 promotion. | A destination that cannot keep every schema rule is refused before the source is fenced. |
+| [Mirror snapshots](mirror-snapshots.md) | Offline versioned snapshots, HTTPS mirroring, delta transfers, and coordinated mirror workers. | `CURRENT` names only a version whose files have been verified and synced. |
+| [Offline promotion](offline-promotion.md) | Promoting a closed standalone database to three local replicas and recovering interrupted runs. | The source is fenced only after every replica copy verifies, and nodes start only from an active job. |
+| [Online index builds](online-index-builds.md) | Proposed F1-style asynchronous index DDL removing the shadow image and write drain. | Proposed: at most two adjacent schema versions are live at once. |
 | [Online promotion](online-promotion.md) | Bootstrapping three replicas from a live database with incremental catch-up and fenced cutover. | At most one side accepts writes at any moment. |
-| [Paged transaction targets](paged-transaction-targets.md) | Chain-rooted multi-command staging, release, and abort for write sets exceeding one Raft command. |  |
+| [Paged transaction targets](paged-transaction-targets.md) | Chain-rooted multi-command staging, release, and abort for write sets exceeding one Raft command. | A target votes yes only after its digest chain proves every page, and then every release page succeeds. |
 | [Promotion costs](promotion-costs.md) | Measurements of cutover downtime, catch-up throughput, replay memory, and split retention overhead. |  |
 | [Promotion voters](promotion-voters.md) | Three-host voter placement, launcher protocol, ledger recovery, and resumable seed transfer. |  |
 | [Property graphs](property-graphs.md) | Live SQL-backed property graphs, replicated traversals, adjacency index selection, and cached route revalidation. |  |

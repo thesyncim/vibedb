@@ -6,9 +6,12 @@ Transactions commit their writes atomically under multi-version
 concurrency control (MVCC), which determines the row versions visible
 to each statement. The isolation level governs which conflicts abort
 a transaction, while durability depends on the
-[storage mode](#storage-guarantees).
+[storage mode](#storage-guarantees). An embedded or file session
+enforces both inside the process; on a cluster, the gateway
+coordinates the transaction and each Raft group validates and persists
+its own share of the writes.
 
-[Commit and retry](#commit-and-retry) · [Savepoints](#savepoints) · [Graph visibility](#graph-visibility) · [Large file transactions](#large-transactions) · [Large RF3 transactions](#large-rf3-transactions)
+[Isolation](#isolation-and-conflicts) · [Row locks](#row-locks) · [Commit order](#commit-order) · [Commit and retry](#commit-and-retry) · [Savepoints](#savepoints) · [Graph visibility](#graph-visibility) · [Large file transactions](#large-transactions) · [Large RF3 transactions](#large-rf3-transactions)
 
 ## Transaction boundaries in Go
 
@@ -76,26 +79,69 @@ account 3 absent, sequential calls produce:
 
 ## Isolation and conflicts
 
+The same SQL level names select different mechanisms in an embedded
+session and on a cluster. No level permits dirty reads, and
+[`READ UNCOMMITTED` over `pgwire`](api/pgwire.md#choose-a-transaction-mode)
+runs as read committed.
+
+### Embedded and file sessions
+
 | Isolation level | Read view | Commit validation |
 | --- | --- | --- |
-| Read committed | Fresh snapshot per statement | Conflicting writes |
+| Read committed (default) | Fresh snapshot per statement | Conflicting writes |
 | Repeatable read | Snapshot at `BEGIN` | Conflicting writes (write skew remains possible) |
 | Serializable | Snapshot at `BEGIN` | Conflicting writes and read dependencies |
 
-Verify the [session's isolation support](api/sql.md#transactions-and-savepoints)
-before choosing a level. On a cluster, the gateway relies on a
-[distributed coordinator](design/distributed-transactions.md) for
-cross-shard transactions.
-
-When two file transactions modify the same version of a row, the first
-to commit succeeds and the conflicting commit returns
-`driver.ErrTransactionConflict` without applying its writes. The
-diagnostic below comes from two `database/sql` transactions against
-the same file catalog:
+Writers do not block one another. When two file transactions modify
+the same version of a row, the first to commit succeeds and the
+conflicting commit returns `driver.ErrTransactionConflict` without
+applying its writes. The diagnostic below comes from two
+`database/sql` transactions against the same file catalog:
 
 ```text
 vibedb: transaction conflict: table "accounts" key "00\x81\x01\v\x00" changed after BEGIN
 ```
+
+Each table keeps a [conflict clock](../internal/txnclock/clock.go) that
+records which keys changed since its oldest open transaction began. A
+table whose revision has not moved since `BEGIN` passes without a
+per-key check. The clock has fixed bounds, and reaching one makes
+validation conservative: it can reject a transaction that had no real
+conflict but never admits one that did.
+
+| Condition | Effect on validation |
+| --- | --- |
+| More than 4,096 changed keys retained for one table | Transactions older than the retained history conflict; later transactions keep exact per-key checks. |
+| More than 4,096 keys or 1 MiB of serializable read keys in one table | The read dependency widens from individual keys to the whole table. |
+| Table dropped or replaced after `BEGIN` | The transaction conflicts. |
+
+### Cluster sessions
+
+The gateway maps each SQL level onto the
+[interactive coordinator](design/distributed-transactions.md), which
+gives the whole transaction one read cut on the hybrid logical clock:
+
+| Isolation level | Read view | Commit validation |
+| --- | --- | --- |
+| Read committed (default) | One read cut chosen at `BEGIN`, advanced only by a [locking read](#re-evaluation-after-a-wait) that meets a newer row | Conflicting writes, read keys, and scanned spans |
+| Repeatable read | One read cut chosen at `BEGIN` | Conflicting writes (write skew remains possible) |
+| Serializable | One read cut chosen at `BEGIN` | Conflicting writes, read keys, and scanned spans |
+
+A read-committed transaction on a cluster therefore does not take a
+fresh snapshot per statement. A second `SELECT` in the same block does
+not see rows that others committed after `BEGIN`, and `COMMIT` can
+return `40001` because a row the transaction only read has changed.
+Applications that depend on per-statement snapshots must run those
+reads as separate autocommit statements. A gateway without an
+interactive coordinator accepts only read committed and serves each
+statement as an independent quorum read.
+
+When a read meets a version inside the clock's uncertainty interval,
+the coordinator advances the cut in place if the transaction has no
+earlier reads or writes, and otherwise fails the statement with
+`40001`.
+
+### Retry a conflict
 
 PostgreSQL clients receive SQLSTATE `40001` for serialization
 conflicts. Retry the entire transaction from scratch with fresh reads
@@ -112,6 +158,163 @@ for attempt := 0; attempt < 3; attempt++ {
 return err
 ```
 
+## Row locks
+
+`SELECT ... FOR UPDATE` and its weaker forms lock the selected rows
+until the transaction ends, or until the statement ends in autocommit.
+[`internal/rowlock`](../internal/rowlock/rowlock.go) defines the
+conflict matrix used by the coordinator and by shard leaders, and the
+[embedded driver](../sql/driver/row_lock.go) applies the same matrix to
+its in-process lock table:
+
+| Requested lock | Held `KEY SHARE` | Held `SHARE` | Held `NO KEY UPDATE` | Held `UPDATE` |
+| --- | --- | --- | --- | --- |
+| `FOR KEY SHARE` | Granted | Granted | Granted | Waits |
+| `FOR SHARE` | Granted | Granted | Waits | Waits |
+| `FOR NO KEY UPDATE` | Granted | Waits | Waits | Waits |
+| `FOR UPDATE` | Waits | Waits | Waits | Waits |
+
+A transaction never conflicts with its own locks, and a stronger
+request upgrades a lock it already holds. `NOWAIT` returns `55P03` at
+the first conflicting row, and `SKIP LOCKED` omits that row. A
+read-only transaction may take the two share strengths but not the two
+update strengths. On a cluster, `lock_timeout` bounds each wait and
+also returns `55P03`; an embedded wait ends only on release or context
+cancellation.
+
+Plain `UPDATE` and `DELETE` statements do not acquire row locks in
+either mode, and the two modes treat a row locked by another
+transaction differently:
+
+- An embedded session ignores the lock. A plain write to a row that
+  another transaction selected `FOR UPDATE` proceeds, and the two
+  conflict at commit only if both write the row. Embedded row locks
+  therefore coordinate locking readers with one another, not readers
+  with writers.
+- On a cluster, the [shard leader](../shardservice/row_lock_write.go)
+  delays the write until every other owner has released the row. Any
+  held strength blocks a write, including `KEY SHARE`, and a write that
+  outlasts the request timeout returns `55P03`.
+
+### Where locks live
+
+| Property | Embedded and file sessions | Cluster |
+| --- | --- | --- |
+| Owner of the lock table | The open database in the process | The Raft leader of each data group |
+| Persistence | None | None; a new leader term starts with an empty table |
+| Lifetime | Until commit, rollback, or `ROLLBACK TO` an earlier savepoint | The same, limited by a renewable [lease](#row-lock-leases) |
+| Capacity | Process memory | 65,536 locks per group and 262,144 per server |
+
+A leader change discards locks, so commit does not rely on them for
+correctness. The gateway records a digest of every locked row, and each
+group checks those digests before the transaction commits.
+
+### Deadlocks
+
+An embedded session has no deadlock detector. Two transactions that
+lock the same rows in opposite orders with blocking locks wait until a
+caller's context is cancelled, so acquire locks in a fixed key order
+and pass a context with a deadline.
+
+On a cluster, the [lock wait path](../shardservice/row_lock_wait.go)
+applies two checks before a request blocks, and either one ends the
+requester with `40P01`:
+
+1. **Local cycle check.** The leader searches its wait-for graph and
+   refuses a request that would close a cycle inside the group.
+2. **Wait-Die.** No single leader can see a cycle that spans groups, so
+   a requester that already holds locks is refused when any conflicting
+   holder is older, comparing transaction timestamps and then owner
+   IDs. An older requester waits for a younger holder.
+
+A transaction that holds no locks cannot be part of a cycle and never
+dies under the second rule. The gateway also acquires each statement's
+locks in ascending group and key order, except under `SKIP LOCKED`,
+which never waits. Retry the whole transaction after `40P01`.
+
+### Re-evaluation after a wait
+
+A row can change between the statement's snapshot and the moment its
+lock is granted. At read committed, a locking `SELECT` follows
+PostgreSQL's EvalPlanQual rule: it reads the row again under the lock,
+evaluates the predicate against the latest committed version, and
+releases the lock on a row that no longer qualifies.
+
+| Session | Read committed | Repeatable read and serializable |
+| --- | --- | --- |
+| [Embedded](../sql/driver/row_lock_query.go) | Refreshes the statement snapshot while holding the locks and evaluates again; the statement fails after 64 attempts | `40001` if a selected row changed |
+| [Cluster](../gateway/distributed_tx_row_lock.go) | Reads the latest version of each locked key, advances the transaction's read cut, and evaluates again | `40001` if a selected row changed |
+
+With `LIMIT`, a cluster statement locks further candidates to replace
+rejected rows for at most eight rounds, so it can return fewer rows
+than the limit when many candidates change at once. Plain `UPDATE` and
+`DELETE` statements do not re-evaluate; a concurrent change surfaces as
+`40001` at commit.
+
+[Matrix tests](../shardservice/row_lock_strength_test.go) · [Deadlock tests](../shardservice/row_lock_manager_test.go) · [Snapshot race tests](../sql/driver/row_lock_toctou_test.go) · [PostgreSQL comparison](../integration/pgcompat/isolation/locking_test.go)
+
+## Commit order
+
+Visibility and durability are separate events. With the default
+durability settings, every commit path orders them so that no reader
+observes a row that a crash could still discard.
+
+| Path | Commit point | Rows become visible |
+| --- | --- | --- |
+| Memory session | Publication in the process | At the same instant; nothing is durable |
+| One table in a file catalog | Sync of that table's journal record or checkpoint | After the sync |
+| Several tables in a file catalog | Sync of one decision in `txn.vtm` | After the decision, in all tables together |
+| One Raft group | Majority persistence of one command | When the group applies the command |
+| Several Raft groups | Majority persistence of the committed decision record | As each group releases its intents |
+
+A file catalog follows the
+[conditional prepare protocol](durability.md#cross-table-commit). On a
+cluster, [`InteractiveTxn.Commit`](../internal/distributedtxn/interactive_commit.go)
+returns immediately for a transaction without writes and otherwise
+takes a commit timestamp above both the read cut and every conflicting
+timestamp it has observed. A transaction whose writes all belong to one
+group commits in a single command, provided that it carries no scan
+fences or deferred row checks, that its serializable reads belong to
+the same group, and that the write set fits the group's one-phase
+limit. Any other transaction uses two phases:
+
+```mermaid
+sequenceDiagram
+    participant S as Gateway session
+    participant D as Anchor group
+    participant A as Group A
+    participant B as Group B
+    S->>D: Pending decision with participant list
+    D-->>S: Persisted by a majority
+    par Stage and validate A
+        S->>A: Write intents, validate reads and spans
+        A-->>S: Vote
+    and Stage and validate B
+        S->>B: Write intents, validate reads and spans
+        B-->>S: Vote
+    end
+    S->>D: Committed decision
+    D-->>S: Persisted by a majority (commit point)
+    par Release A
+        S->>A: Publish rows, clear intents
+    and Release B
+        S->>B: Publish rows, clear intents
+    end
+```
+
+The anchor is the lowest-numbered group that the transaction wrote. If
+a group refuses only because a later read already used the proposed
+timestamp, the coordinator raises the timestamp and stages again, up to
+four times. After the commit point, a reader that meets an intent
+settles it from the decision record instead of returning the old row.
+Release ignores the caller's cancellation, and the next request that
+meets an intent finishes an interrupted release.
+
+Intent conflicts during commit follow a separate Wait-Die order on the
+transaction ID: an older transaction waits for a bounded time for the
+younger one's commit to finish, while a younger transaction aborts with
+`40001` at once.
+
 ## Commit and retry
 
 Inspect the return value of `WithTx` to determine the outcome, and
@@ -123,6 +326,25 @@ keep irreversible external actions outside the callback.
 | `driver.ErrTransactionConflict` | Retry the entire transaction within the attempt limit. |
 | Callback rejects a precondition | Return the error; correct the input or wait for the required state change. |
 | Connection loss or uncertain outcome during commit | Reconcile the original operation before retrying, since the write may already be durable. |
+
+Over `pgwire`, the SQLSTATE identifies the outcome:
+
+| SQLSTATE | Condition | Retry |
+| --- | --- | --- |
+| `40001` | Write conflict, failed read validation, or changed locked row | The whole transaction, with fresh reads |
+| `40P01` | Row-lock deadlock or Wait-Die refusal on a cluster | The whole transaction |
+| `55P03` | `NOWAIT` conflict, `lock_timeout`, or a write held back by a row lock | The whole transaction, or from a savepoint taken before the lock |
+| `40003` | `ErrCommitOutcomeUnknown`: neither commit nor abort was confirmed | Only after reconciliation |
+| `25P02` | An earlier statement in the block failed | Send `ROLLBACK`, then retry the transaction |
+| `25P03` | The idle timeout aborted the transaction | The whole transaction |
+| `25006` | Write or update-strength lock in a read-only transaction | Not until the transaction is read-write |
+| `54000` | The write set or savepoint count exceeds a limit | Not without a smaller transaction |
+| `53100` | The scratch disk is full | After freeing space |
+
+On a cluster, `40003` means that the coordinator could neither record an
+outcome nor read one back. It leaves the intents in place, and the next
+request that meets one settles the transaction through its decision
+record.
 
 To make a transfer retryable, insert a unique operation ID and
 request payload in the same transaction as the balance updates. After
@@ -378,8 +600,9 @@ interactive transaction can span more than 256 groups (the gateway
 indexes group IDs past the first 16 and retains per-group metadata).
 Operators can
 [set admission limits](reference/limits.md#limits-you-can-set). The
-replicated decision must fit in one control command, while the local
-coordinator journal encodes up to 4,096 participants.
+decision record lists every participant group and must fit in one
+control command; its [codec](../internal/distributedtxn/interactive_mvcc.go)
+accepts at most 4,096 participants.
 
 Groups stage large write sets as
 [paged transaction targets](design/paged-transaction-targets.md),
@@ -452,13 +675,15 @@ interval; no background timer renews locks.
 Waiters holding locks wake in time to renew their own leases, and
 waits terminate on release or a known deadline; however, a lease lapse
 or leader change can invalidate a lock without immediate notification.
-Commit verifies each locked row's preimage digest, failing with
-`40001` if a row changed. When idle expiry is disabled, an idle
+Commit verifies each locked row's preimage digest at every isolation
+level, failing with `40001` if a row changed. When idle expiry is disabled, an idle
 transaction can outlive its locks.
 
 #### MVCC history
 
-Each commit prunes cached history for the keys it wrote. Every 1,024th
+The gateway's [participant store](../gateway/replicated_participant_store.go)
+caches recent versions of the keys it has read or written in each
+group. A commit prunes cached history for the keys it wrote. Every 1,024th
 operation on a group refreshes the cutoff from the oldest active read
 timestamp, and groups tracking more than 4,096 keys sweep all keys on
 that operation; expired transactions do not retain history.
@@ -470,6 +695,13 @@ that operation; expired transactions do not retain history.
 | Memory | Closing the database discards all writes. |
 | File catalog | [Redo journals and a decision log](durability.md) protect local commits; staged commits use the recovery file described above. |
 | RF3 | [Raft majorities](design/replication.md) persist commands; a durable decision controls release of coordinated changes. |
+
+Isolation governs visibility and holds in every storage mode, including
+memory. Durability depends on the storage mode alone: raising the
+isolation level does not protect a commit from power loss, and a
+[relaxed storage mode](durability.md#low-level-storedurable-modes) can
+show readers a consistent state before that state would survive a
+crash.
 
 The storage layer exposes batch publication through `store.UpdateTables`
 and `durable.Database.Update`, and the
