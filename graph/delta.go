@@ -352,16 +352,10 @@ func (d *DeltaOverlay) DocSpansInto(id NodeID, dst []DocSpanRange) []DocSpanRang
 		return dst
 	}
 	defer d.inner.Unpin()
-	tr, ok := d.inner.NodeTreeLinkUnpinned(uint32(id))
-	if ok && tr.DocSpanCount > 0 {
-		src := DocSpanSourceImplicit
-		if d.inner.Base().HasDocSpanTable() {
-			src = DocSpanSourceBaseTable
-		}
-		dst = append(dst, DocSpanRange{Start: tr.DocSpanStart, Count: tr.DocSpanCount, Source: src})
-	}
-	if d.inner.NodeHasDelta(uint32(id)) {
-		for _, sp := range d.inner.ExtraDocSpans(uint32(id)) {
+	uid := uint32(id)
+	dst = appendBaseDocSpans(dst, d.inner.Base(), uid)
+	if d.inner.NodeHasDelta(uid) {
+		for _, sp := range d.inner.ExtraDocSpans(uid) {
 			dst = append(dst, DocSpanRange{
 				Start:  sp.Start,
 				Count:  sp.Count,
@@ -387,46 +381,7 @@ func (d *DeltaOverlay) OutEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []
 		return dst
 	}
 	defer d.inner.Unpin()
-	uid := uint32(id)
-	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
-	if !d.inner.NodeHasDelta(uid) {
-		raw := d.inner.Base().RawOutEdges(uid)
-		if noFilter {
-			for i := range raw {
-				dst = append(dst, fromVGraphEdge(raw[i]))
-			}
-			return dst
-		}
-		for i := range raw {
-			e := fromVGraphEdge(raw[i])
-			if filter.Matches(e) {
-				dst = append(dst, e)
-			}
-		}
-		return dst
-	}
-
-	base := d.inner.Base()
-	if start, end, ok := base.OutEdgeRangeUnpinned(uid); ok {
-		raw := base.RawOutEdges(uid)
-		for idx := uint64(0); idx < end-start; idx++ {
-			if d.inner.OutTombstoned(start + idx) {
-				continue
-			}
-			e := fromVGraphEdge(raw[idx])
-			if noFilter || filter.Matches(e) {
-				dst = append(dst, e)
-			}
-		}
-	}
-	added := d.inner.AddedOutEdges(uid)
-	for i := range added {
-		e := fromVGraphEdge(added[i])
-		if noFilter || filter.Matches(e) {
-			dst = append(dst, e)
-		}
-	}
-	return dst
+	return appendVGraphEdgesInto(d.inner.Base(), d.inner, id, filter, false, dst)
 }
 
 // InEdgesInto implements View with zero allocations under a lock-free pin.
@@ -436,46 +391,7 @@ func (d *DeltaOverlay) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []E
 		return dst
 	}
 	defer d.inner.Unpin()
-	uid := uint32(id)
-	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
-	if !d.inner.NodeHasDelta(uid) {
-		raw := d.inner.Base().RawInEdges(uid)
-		if noFilter {
-			for i := range raw {
-				dst = append(dst, fromVGraphEdge(raw[i]))
-			}
-			return dst
-		}
-		for i := range raw {
-			e := fromVGraphEdge(raw[i])
-			if filter.Matches(e) {
-				dst = append(dst, e)
-			}
-		}
-		return dst
-	}
-
-	base := d.inner.Base()
-	if start, end, ok := base.InEdgeRangeUnpinned(uid); ok {
-		raw := base.RawInEdges(uid)
-		for idx := uint64(0); idx < end-start; idx++ {
-			if d.inner.InTombstoned(start + idx) {
-				continue
-			}
-			e := fromVGraphEdge(raw[idx])
-			if noFilter || filter.Matches(e) {
-				dst = append(dst, e)
-			}
-		}
-	}
-	added := d.inner.AddedInEdges(uid)
-	for i := range added {
-		e := fromVGraphEdge(added[i])
-		if noFilter || filter.Matches(e) {
-			dst = append(dst, e)
-		}
-	}
-	return dst
+	return appendVGraphEdgesInto(d.inner.Base(), d.inner, id, filter, true, dst)
 }
 
 // PayloadWidth implements View with zero allocations.
@@ -577,171 +493,53 @@ func (d *DeltaOverlay) HyperByContextInto(contextID NodeID, filter HyperFilter, 
 		return dst
 	}
 	defer d.inner.Unpin()
-	uid := uint32(contextID)
-	noFilter := !filter.HasType && !filter.HasRole && !filter.HasMaxFromDay
-	raw := d.inner.Base().RawHypers(uid)
-	if len(raw) > 0 {
-		if noFilter {
-			for i := range raw {
-				dst = append(dst, fromVGraphHyper(raw[i]))
-			}
-		} else {
-			for i := range raw {
-				h := fromVGraphHyper(raw[i])
-				if filter.Matches(h) {
-					dst = append(dst, h)
-				}
-			}
-		}
-	}
-	if !d.inner.NodeHasDelta(uid) {
-		return dst
-	}
-	added := d.inner.AddedHypers(uid)
-	for i := range added {
-		h := fromVGraphHyper(added[i])
-		if noFilter || filter.Matches(h) {
-			dst = append(dst, h)
-		}
-	}
-	return dst
+	return appendVGraphHypersInto(d.inner.Base(), d.inner, contextID, filter, dst)
 }
 
 // SubtreeUnionIntersectInto runs SubtreeUnionIntersectInto over base + overlay.
-func (d *DeltaOverlay) SubtreeUnionIntersectInto(
-	anchor, subtreeRoot NodeID,
-	filter EdgeFilter,
-	scratch *IntersectScratch,
-	dst []NodeID,
-) []NodeID {
+func (d *DeltaOverlay) SubtreeUnionIntersectInto(anchor, subtreeRoot NodeID, filter EdgeFilter, scratch *IntersectScratch, dst []NodeID) []NodeID {
 	if d == nil || d.inner == nil {
 		return dst
 	}
-	if scratch == nil {
-		scratch = &IntersectScratch{}
-	}
-	scratch.inner.Dir = vgraph.Direction(scratch.Dir)
-	scratch.inner.DirectOnly = scratch.DirectOnly
-	scratch.outBuf = d.inner.SubtreeUnionIntersectInto(
-		uint32(anchor), uint32(subtreeRoot),
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
-	)
-	return appendNodeIDs(dst, scratch.outBuf)
+	return runSubtreeUnionIntersect(d.inner, anchor, subtreeRoot, filter, scratch, dst)
 }
 
 // PPRInto runs deterministic fixed-point Forward-Push PPR over base + overlay.
-func (d *DeltaOverlay) PPRInto(
-	seeds []NodeID,
-	cfg PPRConfig,
-	scratch *PPRScratch,
-	dst []PPRScore,
-) []PPRScore {
-	if d == nil || d.inner == nil || len(seeds) == 0 {
-		if scratch != nil {
-			scratch.inner.ResetStats()
-		}
-		return dst
+func (d *DeltaOverlay) PPRInto(seeds []NodeID, cfg PPRConfig, scratch *PPRScratch, dst []PPRScore) []PPRScore {
+	if d == nil || d.inner == nil {
+		return runPPR[*vgraph.DeltaOverlay](false, nil, seeds, cfg, scratch, dst)
 	}
-	if scratch == nil {
-		scratch = &PPRScratch{}
-	}
-	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
-	scratch.resBuf = d.inner.PPRInto(
-		scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0],
-	)
-	return appendVGraphPPRScores(dst, scratch.resBuf)
+	return runPPR(true, d.inner, seeds, cfg, scratch, dst)
 }
 
 // PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR over base + overlay.
-func (d *DeltaOverlay) PushPPRInto(
-	seeds []NodeID,
-	cfg PushPPRConfig,
-	scratch *PushPPRScratch,
-	dst []PPRScore,
-) []PPRScore {
-	if d == nil || d.inner == nil || len(seeds) == 0 {
-		if scratch != nil {
-			scratch.inner.ResetStats()
-		}
-		return dst
+func (d *DeltaOverlay) PushPPRInto(seeds []NodeID, cfg PushPPRConfig, scratch *PushPPRScratch, dst []PPRScore) []PPRScore {
+	if d == nil || d.inner == nil {
+		return runPushPPR[*vgraph.DeltaOverlay](false, nil, seeds, cfg, scratch, dst)
 	}
-	if scratch == nil {
-		scratch = &PushPPRScratch{}
-	}
-	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
-	if cfg.HubLookup != nil {
-		defer scratch.clearHubLookup()
-	}
-	scratch.resBuf = d.inner.PushPPRInto(
-		scratch.seedBuf, scratch.config(cfg), &scratch.inner, scratch.resBuf[:0],
-	)
-	return appendVGraphPPRScores(dst, scratch.resBuf)
+	return runPushPPR(true, d.inner, seeds, cfg, scratch, dst)
 }
 
 // TypedWalkInto executes a bounded multi-hop DFA traversal over base + overlay,
 // returning (out, truncatedFlags, err).
-func (d *DeltaOverlay) TypedWalkInto(
-	dfa *WalkDFA,
-	seeds []NodeID,
-	asOf Day,
-	scratch *WalkScratch,
-	out []WalkHit,
-) ([]WalkHit, uint32, error) {
-	if err := scratch.checkWalk(d != nil && d.inner != nil, dfa); err != nil {
-		return out, WalkTruncatedNone, err
+func (d *DeltaOverlay) TypedWalkInto(dfa *WalkDFA, seeds []NodeID, asOf Day, scratch *WalkScratch, out []WalkHit) ([]WalkHit, uint32, error) {
+	if d == nil || d.inner == nil {
+		return runTypedWalk[*vgraph.DeltaOverlay](false, nil, dfa, seeds, asOf, scratch, out)
 	}
-	if scratch == nil {
-		scratch = &WalkScratch{}
-	}
-	scratch.populateDFA(dfa)
-	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
-	var trunc uint32
-	var err error
-	scratch.hitBuf, trunc, err = d.inner.TypedWalkInto(
-		&scratch.innerDFA, scratch.seedBuf, int32(asOf), &scratch.inner, scratch.hitBuf[:0],
-	)
-	if err != nil {
-		return out, trunc, err
-	}
-	return appendVGraphWalkHits(out, scratch.hitBuf), trunc, nil
+	return runTypedWalk(true, d.inner, dfa, seeds, asOf, scratch, out)
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
 // subgraph on nodes across base + overlay.
-func (d *DeltaOverlay) SignedComponentsInto(
-	nodes []NodeID,
-	posEdgeMask, negEdgeMask uint64,
-	asOf Day,
-	scratch *SignedScratch,
-) (SignedResult, error) {
+func (d *DeltaOverlay) SignedComponentsInto(nodes []NodeID, posEdgeMask, negEdgeMask uint64, asOf Day, scratch *SignedScratch) (SignedResult, error) {
 	if d == nil || d.inner == nil {
 		return SignedResult{}, vgraph.ErrClosed
 	}
-	if scratch == nil {
-		scratch = &SignedScratch{}
-	}
-	if !scratch.configure(len(nodes)) {
-		return SignedResult{}, ErrScratchTooSmall
-	}
-	scratch.nodeBuf = copyNodeIDsToUint32(scratch.nodeBuf, nodes)
-	raw, err := d.inner.SignedComponentsInto(
-		scratch.nodeBuf, posEdgeMask, negEdgeMask, int32(asOf), &scratch.inner,
-	)
-	if err != nil {
-		return SignedResult{}, err
-	}
-	return scratch.copyResult(raw)
+	return runSignedComponents(d.inner, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
 }
 
 // TraverseTypedInto performs bounded-hop deterministic BFS over base + overlay.
-func (d *DeltaOverlay) TraverseTypedInto(
-	seeds []NodeID,
-	maxHops int,
-	dir Direction,
-	filter EdgeFilter,
-	scratch *TraverseScratch,
-	dst []NodeID,
-) []NodeID {
+func (d *DeltaOverlay) TraverseTypedInto(seeds []NodeID, maxHops int, dir Direction, filter EdgeFilter, scratch *TraverseScratch, dst []NodeID) []NodeID {
 	if d == nil || d.inner == nil || len(seeds) == 0 {
 		return dst
 	}
@@ -757,83 +555,32 @@ func (d *DeltaOverlay) TraverseTypedInto(
 }
 
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
-// over base + overlay; see Analyzer.ShortestPathInto for the cost model and
-// tie-break rule, which depend only on the live edge set (never on tombstone
-// or add order). Once scratch has reached the high-water mark of the queries it
-// serves and path has spare capacity, it allocates 0 B/op, including when
-// weight is non-nil.
-func (d *DeltaOverlay) ShortestPathInto(
-	src, dst NodeID,
-	dir Direction,
-	filter EdgeFilter,
-	weight func(Edge) uint64,
-	scratch *ShortestPathScratch,
-	path []NodeID,
-) ([]NodeID, uint64, bool) {
+// over base + overlay; see Analyzer.ShortestPathInto.
+func (d *DeltaOverlay) ShortestPathInto(src, dst NodeID, dir Direction, filter EdgeFilter, weight func(Edge) uint64, scratch *ShortestPathScratch, path []NodeID) ([]NodeID, uint64, bool) {
 	if d == nil || d.inner == nil {
 		return path, 0, false
 	}
-	if scratch == nil {
-		scratch = &ShortestPathScratch{}
-	}
-	wf := scratch.bindWeight(weight)
-	if weight != nil {
-		defer scratch.clearWeight()
-	}
-	var cost uint64
-	var ok bool
-	scratch.pathBuf, cost, ok = d.inner.ShortestPathInto(
-		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
-	)
-	if !ok {
-		return path, 0, false
-	}
-	return appendNodeIDs(path, scratch.pathBuf), cost, true
+	return runShortestPath(d.inner, src, dst, dir, filter, weight, scratch, path)
 }
 
 // StronglyConnectedComponentsInto partitions base + overlay nodes into
 // strongly connected components over live edges; see
-// Analyzer.StronglyConnectedComponentsInto. Edges are filtered inline. With a
-// prepared or reused scratch and output slices with spare capacity it
-// allocates 0 B/op.
-func (d *DeltaOverlay) StronglyConnectedComponentsInto(
-	filter EdgeFilter,
-	scratch *ComponentScratch,
-	members []NodeID,
-	offsets []uint32,
-) ([]NodeID, []uint32) {
+// Analyzer.StronglyConnectedComponentsInto.
+func (d *DeltaOverlay) StronglyConnectedComponentsInto(filter EdgeFilter, scratch *ComponentScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32) {
 	if d == nil || d.inner == nil {
 		return members, append(offsets, 0)
 	}
-	if scratch == nil {
-		scratch = &ComponentScratch{}
-	}
-	scratch.memberBuf, offsets = d.inner.StronglyConnectedComponentsInto(
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
-	)
-	return appendNodeIDs(members, scratch.memberBuf), offsets
+	return runComponents(d.inner, true, filter, scratch, members, offsets)
 }
 
 // WeaklyConnectedComponentsInto partitions base + overlay nodes into weakly
 // connected components over live edges; see
-// Analyzer.WeaklyConnectedComponentsInto. With a prepared or reused scratch
-// and output slices with spare capacity it allocates 0 B/op.
-func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
-	filter EdgeFilter,
-	scratch *ComponentScratch,
-	members []NodeID,
-	offsets []uint32,
-) ([]NodeID, []uint32) {
+// Analyzer.WeaklyConnectedComponentsInto.
+func (d *DeltaOverlay) WeaklyConnectedComponentsInto(filter EdgeFilter, scratch *ComponentScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32) {
 	if d == nil || d.inner == nil {
 		return members, append(offsets, 0)
 	}
-	if scratch == nil {
-		scratch = &ComponentScratch{}
-	}
-	scratch.memberBuf, offsets = d.inner.WeaklyConnectedComponentsInto(
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
-	)
-	return appendNodeIDs(members, scratch.memberBuf), offsets
+	return runComponents(d.inner, false, filter, scratch, members, offsets)
 }
 
 // Closed reports whether Close has already been initiated on d.

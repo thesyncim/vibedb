@@ -23,26 +23,11 @@ const (
 func (j JoinType) isInnerOrCross() bool { return j == JoinInner || j == JoinCross }
 
 func (j JoinType) String() string {
-	switch j {
-	case JoinInner:
-		return "inner"
-	case JoinLeft:
-		return "left"
-	case JoinRight:
-		return "right"
-	case JoinFull:
-		return "full"
-	case JoinSemi:
-		return "semi"
-	case JoinAnti:
-		return "anti"
-	case JoinMark:
-		return "mark"
-	case JoinCross:
-		return "cross"
-	default:
-		return "unknown"
+	names := [...]string{"inner", "left", "right", "full", "semi", "anti", "mark", "cross"}
+	if int(j) < len(names) {
+		return names[j]
 	}
+	return "unknown"
 }
 
 // AggFunc classifies aggregate functions for decomposability and pushdown.
@@ -61,12 +46,7 @@ const (
 // Decomposable reports whether the aggregate can be split into two-phase
 // partial + final aggregation across distributed partitions.
 func (a AggFunc) Decomposable() bool {
-	switch a {
-	case AggCount, AggSum, AggMin, AggMax, AggAvg:
-		return true
-	default:
-		return false
-	}
+	return a <= AggAvg
 }
 
 // ProjectItem describes one output column produced by OpLogicalProject.

@@ -130,39 +130,73 @@ func (s *ComponentScratch) Prepare(nodeCount uint32) {
 	}
 }
 
-// SubtreeUnionIntersectInto runs SubtreeUnionIntersectInto on r with zero allocations
-// when scratch and dst are pre-sized or reused.
-func (r *VGraphReader) SubtreeUnionIntersectInto(
-	anchor, subtreeRoot NodeID,
-	filter EdgeFilter,
-	scratch *IntersectScratch,
-	dst []NodeID,
-) []NodeID {
-	if r == nil || r.inner == nil {
-		return dst
-	}
+func runSubtreeUnionIntersect[R interface {
+	SubtreeUnionIntersectInto(uint32, uint32, vgraph.EdgeFilter, *vgraph.IntersectScratch, []uint32) []uint32
+}](inner R, anchor, subtreeRoot NodeID, filter EdgeFilter, scratch *IntersectScratch, dst []NodeID) []NodeID {
 	if scratch == nil {
 		scratch = &IntersectScratch{}
 	}
 	scratch.inner.Dir = vgraph.Direction(scratch.Dir)
 	scratch.inner.DirectOnly = scratch.DirectOnly
-	scratch.outBuf = r.inner.SubtreeUnionIntersectInto(
+	scratch.outBuf = inner.SubtreeUnionIntersectInto(
 		uint32(anchor), uint32(subtreeRoot),
 		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
 	)
 	return appendNodeIDs(dst, scratch.outBuf)
 }
 
+func runShortestPath[R interface {
+	ShortestPathInto(uint32, uint32, vgraph.Direction, vgraph.EdgeFilter, func(vgraph.CSREdge) uint64, *vgraph.ShortestPathScratch, []uint32) ([]uint32, uint64, bool)
+}](inner R, src, dst NodeID, dir Direction, filter EdgeFilter, weight func(Edge) uint64, scratch *ShortestPathScratch, path []NodeID) ([]NodeID, uint64, bool) {
+	if scratch == nil {
+		scratch = &ShortestPathScratch{}
+	}
+	wf := scratch.bindWeight(weight)
+	if weight != nil {
+		defer scratch.clearWeight()
+	}
+	var cost uint64
+	var ok bool
+	scratch.pathBuf, cost, ok = inner.ShortestPathInto(
+		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
+	)
+	if !ok {
+		return path, 0, false
+	}
+	return appendNodeIDs(path, scratch.pathBuf), cost, true
+}
+
+func runComponents[R interface {
+	StronglyConnectedComponentsInto(vgraph.EdgeFilter, *vgraph.ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+	WeaklyConnectedComponentsInto(vgraph.EdgeFilter, *vgraph.ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+}](inner R, strong bool, filter EdgeFilter, scratch *ComponentScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32) {
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	if strong {
+		scratch.memberBuf, offsets = inner.StronglyConnectedComponentsInto(
+			toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+		)
+	} else {
+		scratch.memberBuf, offsets = inner.WeaklyConnectedComponentsInto(
+			toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+		)
+	}
+	return appendNodeIDs(members, scratch.memberBuf), offsets
+}
+
+// SubtreeUnionIntersectInto runs SubtreeUnionIntersectInto on r with zero allocations
+// when scratch and dst are pre-sized or reused.
+func (r *VGraphReader) SubtreeUnionIntersectInto(anchor, subtreeRoot NodeID, filter EdgeFilter, scratch *IntersectScratch, dst []NodeID) []NodeID {
+	if r == nil || r.inner == nil {
+		return dst
+	}
+	return runSubtreeUnionIntersect(r.inner, anchor, subtreeRoot, filter, scratch, dst)
+}
+
 // TraverseTypedInto performs bounded-hop deterministic BFS on r with zero
 // allocations when scratch and dst are pre-sized or reused.
-func (r *VGraphReader) TraverseTypedInto(
-	seeds []NodeID,
-	maxHops int,
-	dir Direction,
-	filter EdgeFilter,
-	scratch *TraverseScratch,
-	dst []NodeID,
-) []NodeID {
+func (r *VGraphReader) TraverseTypedInto(seeds []NodeID, maxHops int, dir Direction, filter EdgeFilter, scratch *TraverseScratch, dst []NodeID) []NodeID {
 	if r == nil || r.inner == nil || len(seeds) == 0 {
 		return dst
 	}
@@ -178,80 +212,30 @@ func (r *VGraphReader) TraverseTypedInto(
 }
 
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
-// on r; see Analyzer.ShortestPathInto for the cost model and tie-break rule.
-// Once scratch has reached the high-water mark of the queries it serves and
-// path has spare capacity, it allocates 0 B/op, including when weight is
-// non-nil.
-func (r *VGraphReader) ShortestPathInto(
-	src, dst NodeID,
-	dir Direction,
-	filter EdgeFilter,
-	weight func(Edge) uint64,
-	scratch *ShortestPathScratch,
-	path []NodeID,
-) ([]NodeID, uint64, bool) {
+// on r; see Analyzer.ShortestPathInto.
+func (r *VGraphReader) ShortestPathInto(src, dst NodeID, dir Direction, filter EdgeFilter, weight func(Edge) uint64, scratch *ShortestPathScratch, path []NodeID) ([]NodeID, uint64, bool) {
 	if r == nil || r.inner == nil {
 		return path, 0, false
 	}
-	if scratch == nil {
-		scratch = &ShortestPathScratch{}
-	}
-	wf := scratch.bindWeight(weight)
-	if weight != nil {
-		defer scratch.clearWeight()
-	}
-	var cost uint64
-	var ok bool
-	scratch.pathBuf, cost, ok = r.inner.ShortestPathInto(
-		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
-	)
-	if !ok {
-		return path, 0, false
-	}
-	return appendNodeIDs(path, scratch.pathBuf), cost, true
+	return runShortestPath(r.inner, src, dst, dir, filter, weight, scratch, path)
 }
 
 // StronglyConnectedComponentsInto partitions r's nodes into strongly connected
-// components; see Analyzer.StronglyConnectedComponentsInto for the output
-// shape and ordering. Edges are filtered inline. With a prepared or reused
-// scratch and output slices with spare capacity it allocates 0 B/op.
-func (r *VGraphReader) StronglyConnectedComponentsInto(
-	filter EdgeFilter,
-	scratch *ComponentScratch,
-	members []NodeID,
-	offsets []uint32,
-) ([]NodeID, []uint32) {
+// components; see Analyzer.StronglyConnectedComponentsInto.
+func (r *VGraphReader) StronglyConnectedComponentsInto(filter EdgeFilter, scratch *ComponentScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32) {
 	if r == nil || r.inner == nil {
 		return members, append(offsets, 0)
 	}
-	if scratch == nil {
-		scratch = &ComponentScratch{}
-	}
-	scratch.memberBuf, offsets = r.inner.StronglyConnectedComponentsInto(
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
-	)
-	return appendNodeIDs(members, scratch.memberBuf), offsets
+	return runComponents(r.inner, true, filter, scratch, members, offsets)
 }
 
 // WeaklyConnectedComponentsInto partitions r's nodes into weakly connected
-// components; see Analyzer.WeaklyConnectedComponentsInto. With a prepared or
-// reused scratch and output slices with spare capacity it allocates 0 B/op.
-func (r *VGraphReader) WeaklyConnectedComponentsInto(
-	filter EdgeFilter,
-	scratch *ComponentScratch,
-	members []NodeID,
-	offsets []uint32,
-) ([]NodeID, []uint32) {
+// components; see Analyzer.WeaklyConnectedComponentsInto.
+func (r *VGraphReader) WeaklyConnectedComponentsInto(filter EdgeFilter, scratch *ComponentScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32) {
 	if r == nil || r.inner == nil {
 		return members, append(offsets, 0)
 	}
-	if scratch == nil {
-		scratch = &ComponentScratch{}
-	}
-	scratch.memberBuf, offsets = r.inner.WeaklyConnectedComponentsInto(
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
-	)
-	return appendNodeIDs(members, scratch.memberBuf), offsets
+	return runComponents(r.inner, false, filter, scratch, members, offsets)
 }
 
 func appendNodeIDs(dst []NodeID, ids []uint32) []NodeID {

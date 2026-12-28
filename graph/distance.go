@@ -141,6 +141,13 @@ func (r *DistanceReader) promoteSeen(v NodeID) {
 	r.enqueue(v)
 }
 
+func (r *DistanceReader) pushQueue(v NodeID) {
+	if len(r.queue) == cap(r.queue) {
+		r.growQueue()
+	}
+	r.queue = append(r.queue, v)
+}
+
 func (r *DistanceReader) enqueue(v NodeID) {
 	if r.seen == nil {
 		h := (uint32(v) * 2654435761) >> (32 - 7)
@@ -157,10 +164,7 @@ func (r *DistanceReader) enqueue(v NodeID) {
 				}
 				r.smallSeen[h] = key
 				r.smallCount++
-				if len(r.queue) == cap(r.queue) {
-					r.growQueue()
-				}
-				r.queue = append(r.queue, v)
+				r.pushQueue(v)
 				return
 			}
 			h = (h + 1) & distanceSmallMask
@@ -170,10 +174,7 @@ func (r *DistanceReader) enqueue(v NodeID) {
 	bit := uint64(1) << (v & 63)
 	if *w&bit == 0 {
 		*w |= bit
-		if len(r.queue) == cap(r.queue) {
-			r.growQueue()
-		}
-		r.queue = append(r.queue, v)
+		r.pushQueue(v)
 	}
 }
 

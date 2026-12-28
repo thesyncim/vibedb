@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -430,23 +431,7 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 		if used&(1<<i) != 0 {
 			continue
 		}
-		e := ExactEstimate(0)
-		column, ok := s.Column(q.Path)
-		if !ok {
-			e = unknownEqualitySelectivity()
-		} else {
-			for _, v := range q.Values {
-				x := column.EqualitySelectivityEstimate(v)
-				e.Value += x.Value
-				e.Lower += x.Lower
-				e.Upper += x.Upper
-				e.Confidence = min(e.Confidence, x.Confidence)
-			}
-		}
-		e.Value = min(1, e.Value)
-		e.Lower = min(e.Value, e.Lower)
-		e.Upper = min(1, max(e.Value, e.Upper))
-		factors[count] = e
+		factors[count] = tableColumnEqualitySetEstimate(s, q)
 		count++
 	}
 	slices.SortFunc(factors[:count], func(a, b Estimate) int {
@@ -469,36 +454,39 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 	return result, true
 }
 
+func tableColumnEqualitySetEstimate(s TableStatistic, q EqualityConstraint) Estimate {
+	col, ok := s.Column(q.Path)
+	if !ok {
+		return unknownEqualitySelectivity()
+	}
+	e := ExactEstimate(0)
+	e.Confidence = col.Distinct().Confidence
+	for _, v := range q.Values {
+		x := col.EqualitySelectivityEstimate(v)
+		e.Value += x.Value
+		e.Lower += x.Lower
+		e.Upper += x.Upper
+		e.Confidence = min(e.Confidence, x.Confidence)
+	}
+	e.Value = min(1, e.Value)
+	e.Lower = min(e.Value, e.Lower)
+	e.Upper = min(1, max(e.Value, e.Upper))
+	return e
+}
+
 // Directories are ordered by table, partition, then path set. A hot lookup
 // searches only one publication's group run, never every shard in the catalog.
 func (c *StatisticsCatalog) groupEntries(table uint32, partition string) []compactGroupStatistic {
-	compare := func(g compactGroupStatistic) int {
-		if g.table < table {
-			return -1
-		}
-		if g.table > table {
+	cmp := func(g compactGroupStatistic) int {
+		if g.table != table {
+			if g.table < table {
+				return -1
+			}
 			return 1
 		}
 		return strings.Compare(c.groupString(g.partition), partition)
 	}
-	lo, hi := 0, len(c.groups)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if compare(c.groups[mid]) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	start := lo
-	hi = len(c.groups)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if compare(c.groups[mid]) <= 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return c.groups[start:lo]
+	start := sort.Search(len(c.groups), func(i int) bool { return cmp(c.groups[i]) >= 0 })
+	end := sort.Search(len(c.groups)-start, func(i int) bool { return cmp(c.groups[start+i]) > 0 })
+	return c.groups[start : start+end]
 }

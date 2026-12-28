@@ -152,10 +152,15 @@ func (n *RelNode) estimateConjunctSelectivity(conjuncts []Pred, eq *EquivClasses
 	return CombineSelectivitiesBackoff(sels)
 }
 
+func nonNullFrac(cs ColumnStatistic) float64 {
+	return max(0, 1-cs.NullFraction())
+}
+
 func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) float64 {
 	if c == nil || c.Kind == PredTrue {
 		return 1.0
 	}
+	clamp := func(v, hi float64) float64 { return clampSelectivity(v, 1e-6, hi) }
 	switch c.Kind {
 	case PredFalse:
 		return 0
@@ -167,8 +172,6 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 		if len(c.Kids) == 0 {
 			return 0
 		}
-		// Inclusion-exclusion under independence: 1 - Π(1 - s_i).
-		// (Same-column equalities were already merged into PredIn by Fold.)
 		missProb := 1.0
 		for i := range c.Kids {
 			sk := n.estimatePredicateSelectivity(&c.Kids[i], priorNotNull)
@@ -176,7 +179,7 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 				return 1.0
 			}
 			if sk > 0 {
-				missProb *= (1.0 - sk)
+				missProb *= 1.0 - sk
 			}
 		}
 		return clampSelectivity(1.0-missProb, 0, 1.0)
@@ -192,33 +195,65 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			return n.estimatePredicateSelectivity(ColIsNull(inner.Col), priorNotNull)
 		}
 		innerSel := n.estimatePredicateSelectivity(inner, priorNotNull)
-		// For strict single-column predicates, NULL rows remain UNKNOWN under NOT.
 		used := inner.UsedCols()
 		if used.Len() == 1 {
 			if col, ok := used.First(); ok && inner.RejectsNulls(NewColSet(col)) {
 				nonNull := 1.0
 				if !priorNotNull.Contains(col) {
 					if cs, hasCol := n.columnStat(col); hasCol {
-						nonNull = max(0, 1.0-cs.NullFraction())
+						nonNull = nonNullFrac(cs)
 					}
 				}
 				return clampSelectivity(max(0, nonNull-innerSel), 0, nonNull)
 			}
 		}
 		return clampSelectivity(1.0-innerSel, 0, 1.0)
-	case PredEq:
+	case PredEq, PredNeq, PredLike, PredLt, PredLte, PredGt, PredGte:
 		if isNullScalarJSON(c.ValueJSON) {
 			return 0
 		}
-		s := 0.1
-		if cs, exists := n.columnStat(c.Col); exists {
-			if c.ValueJSON == "" {
-				s = max(0, 1-cs.NullFraction()) / max(1, cs.Distinct().Value)
-			} else {
-				s = cs.EqualitySelectivity(c.ValueJSON)
+		cs, hasCol := n.columnStat(c.Col)
+		switch c.Kind {
+		case PredEq:
+			s := 0.1
+			if hasCol {
+				if c.ValueJSON == "" {
+					s = nonNullFrac(cs) / max(1, cs.Distinct().Value)
+				} else {
+					s = cs.EqualitySelectivity(c.ValueJSON)
+				}
 			}
+			return clamp(s, 1.0)
+		case PredNeq:
+			if !hasCol {
+				return 0.9
+			}
+			nn := nonNullFrac(cs)
+			eqSel := nn / max(1, cs.Distinct().Value)
+			if c.ValueJSON != "" {
+				eqSel = cs.EqualitySelectivity(c.ValueJSON)
+			}
+			return clamp(max(0, nn-eqSel), nn)
+		case PredLike:
+			if hasCol {
+				if c.ValueJSON == "" {
+					nn := nonNullFrac(cs)
+					return clamp(0.15*nn, nn)
+				}
+				return clamp(cs.LikeSelectivityEstimate(c.ValueJSON).Value, 1.0)
+			}
+			if c.ValueJSON == "" {
+				return 0.15
+			}
+			kind, _, litRunes := classifyLikePattern(rawLikePattern(c.ValueJSON))
+			return clamp(unknownLikeSelectivity(kind, litRunes).Value, 1.0)
+		default:
+			var bounds scalarRange
+			if c.ValueJSON != "" {
+				bounds.addComparison(c)
+			}
+			return clamp(bounds.estimate(cs, hasCol).Value, 1.0)
 		}
-		return clampSelectivity(s, 1e-6, 1.0)
 	case PredIn:
 		nonNull := canonicalizeNonNullScalars(c.ValuesJSON)
 		if len(nonNull) == 0 {
@@ -230,59 +265,15 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			for _, v := range nonNull {
 				sum += cs.EqualitySelectivity(v)
 			}
-			s = min(max(0, 1-cs.NullFraction()), sum)
+			s = min(nonNullFrac(cs), sum)
 		}
-		return clampSelectivity(s, 1e-6, 1.0)
-	case PredNeq:
-		if isNullScalarJSON(c.ValueJSON) {
-			return 0
-		}
-		if cs, exists := n.columnStat(c.Col); exists {
-			nonNull := max(0, 1-cs.NullFraction())
-			eqSel := nonNull / max(1, cs.Distinct().Value)
-			if c.ValueJSON != "" {
-				eqSel = cs.EqualitySelectivity(c.ValueJSON)
-			}
-			return clampSelectivity(max(0, nonNull-eqSel), 1e-6, nonNull)
-		}
-		return 0.9
-	case PredLike:
-		if isNullScalarJSON(c.ValueJSON) {
-			return 0
-		}
-		if cs, exists := n.columnStat(c.Col); exists {
-			if c.ValueJSON == "" {
-				nonNull := max(0, 1-cs.NullFraction())
-				return clampSelectivity(0.15*nonNull, 1e-6, nonNull)
-			}
-			return clampSelectivity(cs.LikeSelectivityEstimate(c.ValueJSON).Value, 1e-6, 1.0)
-		}
-		if c.ValueJSON == "" {
-			return 0.15
-		}
-		kind, _, litRunes := classifyLikePattern(rawLikePattern(c.ValueJSON))
-		return clampSelectivity(unknownLikeSelectivity(kind, litRunes).Value, 1e-6, 1.0)
-	case PredLt, PredLte, PredGt, PredGte:
-		if isNullScalarJSON(c.ValueJSON) {
-			return 0
-		}
-		var bounds scalarRange
-		if c.ValueJSON != "" {
-			bounds.addComparison(c)
-		}
-		cs, hasCol := n.columnStat(c.Col)
-		est := bounds.estimate(cs, hasCol)
-		return clampSelectivity(est.Value, 1e-6, 1.0)
+		return clamp(s, 1.0)
 	case PredIsNull:
 		if priorNotNull.Contains(c.Col) {
 			return 0
 		}
 		if cs, exists := n.columnStat(c.Col); exists {
-			nf := cs.NullFraction()
-			if nf <= 0 {
-				return 1e-6
-			}
-			return clampSelectivity(nf, 1e-6, 1.0)
+			return clamp(cs.NullFraction(), 1.0)
 		}
 		return 0.05
 	case PredIsNotNull:
@@ -290,11 +281,11 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			return 1.0
 		}
 		if cs, exists := n.columnStat(c.Col); exists {
-			nonNull := max(0, 1-cs.NullFraction())
-			if nonNull <= 0 {
+			nn := nonNullFrac(cs)
+			if nn <= 0 {
 				return 0
 			}
-			return clampSelectivity(nonNull, 1e-6, 1.0)
+			return clamp(nn, 1.0)
 		}
 		return 0.95
 	default:

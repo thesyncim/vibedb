@@ -169,15 +169,10 @@ func (s *PushPPRScratch) LastStats() PPRStats {
 	return s.inner.LastStats()
 }
 
-// PPRInto runs deterministic fixed-point Forward-Push PPR on r with zero
-// allocations when scratch and dst are pre-sized or reused.
-func (r *VGraphReader) PPRInto(
-	seeds []NodeID,
-	cfg PPRConfig,
-	scratch *PPRScratch,
-	dst []PPRScore,
-) []PPRScore {
-	if r == nil || r.inner == nil || len(seeds) == 0 {
+func runPPR[R interface {
+	PPRInto([]uint32, vgraph.PPRConfig, *vgraph.PPRScratch, []vgraph.PPRScore) []vgraph.PPRScore
+}](valid bool, inner R, seeds []NodeID, cfg PPRConfig, scratch *PPRScratch, dst []PPRScore) []PPRScore {
+	if !valid || len(seeds) == 0 {
 		if scratch != nil {
 			scratch.inner.ResetStats()
 		}
@@ -187,21 +182,14 @@ func (r *VGraphReader) PPRInto(
 		scratch = &PPRScratch{}
 	}
 	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
-	scratch.resBuf = r.inner.PPRInto(
-		scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0],
-	)
+	scratch.resBuf = inner.PPRInto(scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0])
 	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
 
-// PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR on r with
-// zero allocations when scratch and dst are pre-sized or reused.
-func (r *VGraphReader) PushPPRInto(
-	seeds []NodeID,
-	cfg PushPPRConfig,
-	scratch *PushPPRScratch,
-	dst []PPRScore,
-) []PPRScore {
-	if r == nil || r.inner == nil || len(seeds) == 0 {
+func runPushPPR[R interface {
+	PushPPRInto([]uint32, vgraph.PushPPRConfig, *vgraph.PushPPRScratch, []vgraph.PPRScore) []vgraph.PPRScore
+}](valid bool, inner R, seeds []NodeID, cfg PushPPRConfig, scratch *PushPPRScratch, dst []PPRScore) []PPRScore {
+	if !valid || len(seeds) == 0 {
 		if scratch != nil {
 			scratch.inner.ResetStats()
 		}
@@ -214,10 +202,26 @@ func (r *VGraphReader) PushPPRInto(
 	if cfg.HubLookup != nil {
 		defer scratch.clearHubLookup()
 	}
-	scratch.resBuf = r.inner.PushPPRInto(
-		scratch.seedBuf, scratch.config(cfg), &scratch.inner, scratch.resBuf[:0],
-	)
+	scratch.resBuf = inner.PushPPRInto(scratch.seedBuf, scratch.config(cfg), &scratch.inner, scratch.resBuf[:0])
 	return appendVGraphPPRScores(dst, scratch.resBuf)
+}
+
+// PPRInto runs deterministic fixed-point Forward-Push PPR on r with zero
+// allocations when scratch and dst are pre-sized or reused.
+func (r *VGraphReader) PPRInto(seeds []NodeID, cfg PPRConfig, scratch *PPRScratch, dst []PPRScore) []PPRScore {
+	if r == nil || r.inner == nil {
+		return runPPR[*vgraph.Reader](false, nil, seeds, cfg, scratch, dst)
+	}
+	return runPPR(true, r.inner, seeds, cfg, scratch, dst)
+}
+
+// PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR on r with
+// zero allocations when scratch and dst are pre-sized or reused.
+func (r *VGraphReader) PushPPRInto(seeds []NodeID, cfg PushPPRConfig, scratch *PushPPRScratch, dst []PPRScore) []PPRScore {
+	if r == nil || r.inner == nil {
+		return runPushPPR[*vgraph.Reader](false, nil, seeds, cfg, scratch, dst)
+	}
+	return runPushPPR(true, r.inner, seeds, cfg, scratch, dst)
 }
 
 func appendVGraphPPRScores(dst []PPRScore, src []vgraph.PPRScore) []PPRScore {

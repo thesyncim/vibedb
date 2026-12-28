@@ -21,8 +21,7 @@ type scalarRange struct {
 	loInc, hiInc bool
 }
 
-type catalogColFilterState struct {
-	path       string
+type scalarDomain struct {
 	eqSingle   string
 	eqVals     []string // non-nil only for multi-value IN/intersected domains
 	neqSingle  string
@@ -30,24 +29,83 @@ type catalogColFilterState struct {
 	likeSingle string
 	likePats   []string // extra LIKE patterns beyond likeSingle
 	scalarRange
-	unboundNeq    int
-	unboundLike   int
-	otherCount    int
-	rangeOther    int
 	hasEq         bool
-	hasUnboundEq  bool
-	hasIsNull     bool
-	hasIsNotNull  bool
-	hasStrict     bool
 	hasNeqSingle  bool
 	hasLikeSingle bool
 }
 
-func (st *catalogColFilterState) excludedByNeq(v string) bool {
-	if st.hasNeqSingle && equalCanonicalScalars(v, st.neqSingle) {
+func (d *scalarDomain) addEqSingle(raw string) bool {
+	c := canonicalScalarOrRaw(raw)
+	if c == "null" {
+		return false
+	}
+	if !d.hasEq {
+		d.hasEq, d.eqSingle = true, c
 		return true
 	}
-	for _, nv := range st.neqVals {
+	if len(d.eqVals) == 0 {
+		return equalCanonicalScalars(d.eqSingle, c)
+	}
+	one := [1]string{c}
+	d.eqVals = intersectCanonicalScalars(d.eqVals, one[:])
+	return len(d.eqVals) > 0
+}
+
+func (d *scalarDomain) addEqValues(rawVals []string) bool {
+	if len(rawVals) == 1 {
+		return d.addEqSingle(rawVals[0])
+	}
+	canon := canonicalizeNonNullScalars(rawVals)
+	if len(canon) == 0 {
+		// SQL `x = NULL` evaluates to UNKNOWN (never true).
+		return false
+	}
+	if len(canon) == 1 {
+		return d.addEqSingle(canon[0])
+	}
+	if !d.hasEq {
+		d.hasEq, d.eqVals = true, canon
+		return true
+	}
+	if len(d.eqVals) == 0 {
+		one := [1]string{d.eqSingle}
+		d.eqVals = intersectCanonicalScalars(canon, one[:])
+	} else {
+		d.eqVals = intersectCanonicalScalars(d.eqVals, canon)
+	}
+	return len(d.eqVals) > 0
+}
+
+func (d *scalarDomain) addNeq(val string) bool {
+	if isNullScalarJSON(val) {
+		return false
+	}
+	val = canonicalScalarOrRaw(val)
+	if !d.hasNeqSingle {
+		d.hasNeqSingle, d.neqSingle = true, val
+	} else if val != d.neqSingle && !slices.Contains(d.neqVals, val) {
+		d.neqVals = append(d.neqVals, val)
+	}
+	return true
+}
+
+func (d *scalarDomain) addLike(pat string) bool {
+	if isNullScalarJSON(pat) {
+		return false
+	}
+	if !d.hasLikeSingle {
+		d.hasLikeSingle, d.likeSingle = true, pat
+	} else {
+		d.likePats = append(d.likePats, pat)
+	}
+	return true
+}
+
+func (d *scalarDomain) excludedByNeq(v string) bool {
+	if d.hasNeqSingle && equalCanonicalScalars(v, d.neqSingle) {
+		return true
+	}
+	for _, nv := range d.neqVals {
 		if equalCanonicalScalars(v, nv) {
 			return true
 		}
@@ -55,26 +113,81 @@ func (st *catalogColFilterState) excludedByNeq(v string) bool {
 	return false
 }
 
-func (st *catalogColFilterState) matchesAllLikes(v string) bool {
-	if !st.hasLikeSingle {
+func (d *scalarDomain) matchesAllLikes(v string) bool {
+	if !d.hasLikeSingle {
 		return true
 	}
 	decoded, ok := decodeCanonicalJSONString(v)
 	if !ok {
 		return true
 	}
-	matchOne := func(pat string) bool {
-		return sqlLikeMatch(decoded, rawLikePattern(pat))
-	}
-	if !matchOne(st.likeSingle) {
+	if !sqlLikeMatch(decoded, rawLikePattern(d.likeSingle)) {
 		return false
 	}
-	for _, pat := range st.likePats {
-		if !matchOne(pat) {
+	for _, pat := range d.likePats {
+		if !sqlLikeMatch(decoded, rawLikePattern(pat)) {
 			return false
 		}
 	}
 	return true
+}
+
+func (d *scalarDomain) allows(v string) bool {
+	return d.contains(v) && !d.excludedByNeq(v) && d.matchesAllLikes(v)
+}
+
+func (d *scalarDomain) clearConstraints() {
+	d.hasLo, d.hasHi = false, false
+	d.hasNeqSingle, d.neqVals = false, nil
+	d.hasLikeSingle, d.likePats = false, nil
+}
+
+// filterEqValues narrows the finite Eq/In domain against range, NEQ, and LIKE.
+// Returns (remaining, false) when the domain becomes empty.
+func (d *scalarDomain) narrowEq() bool {
+	if len(d.eqVals) == 0 {
+		return d.allows(d.eqSingle)
+	}
+	filtered := d.eqVals[:0]
+	for _, v := range d.eqVals {
+		if d.allows(v) {
+			filtered = append(filtered, v)
+		}
+	}
+	d.eqVals = filtered
+	return len(d.eqVals) > 0
+}
+
+type catalogColFilterState struct {
+	path string
+	scalarDomain
+	unboundNeq   int
+	unboundLike  int
+	otherCount   int
+	rangeOther   int
+	hasUnboundEq bool
+	hasIsNull    bool
+	hasIsNotNull bool
+	hasStrict    bool
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func findOrAddCol[T any](cols []T, match func(*T) bool, makeNew func() T) ([]T, *T) {
+	for i := range cols {
+		if match(&cols[i]) {
+			return cols, &cols[i]
+		}
+	}
+	cols = append(cols, makeNew())
+	return cols, &cols[len(cols)-1]
 }
 
 // EstimateTableSelectivity estimates the combined selectivity of filters over
@@ -93,120 +206,29 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 
 	var colsBuf [8]catalogColFilterState
 	cols := colsBuf[:0]
-	findOrAddCol := func(path string) *catalogColFilterState {
-		for i := range cols {
-			if cols[i].path == path {
-				return &cols[i]
-			}
-		}
-		cols = append(cols, catalogColFilterState{path: path})
-		return &cols[len(cols)-1]
-	}
-
-	applySingleEq := func(st *catalogColFilterState, raw string) bool {
-		c, err := CanonicalScalarJSON(raw)
-		if err != nil {
-			c = raw
-		}
-		if c == "null" {
-			return false
-		}
-		if !st.hasEq {
-			st.hasEq = true
-			st.eqSingle = c
-			return true
-		}
-		if len(st.eqVals) == 0 {
-			return equalCanonicalScalars(st.eqSingle, c)
-		}
-		one := [1]string{c}
-		st.eqVals = intersectCanonicalScalars(st.eqVals, one[:])
-		return len(st.eqVals) > 0
-	}
-
 	for _, f := range filters {
-		st := findOrAddCol(f.Path)
+		var st *catalogColFilterState
+		cols, st = findOrAddCol(cols,
+			func(c *catalogColFilterState) bool { return c.path == f.Path },
+			func() catalogColFilterState { return catalogColFilterState{path: f.Path} },
+		)
 		switch f.Op {
 		case JoinFilterEq:
 			st.hasStrict = true
-			if len(f.Values) == 0 && f.LowerJSON == "" && f.UpperJSON == "" {
-				st.hasUnboundEq = true
-				continue
-			}
-			if len(f.Values) == 1 {
-				if !applySingleEq(st, f.Values[0]) {
-					return ExactEstimate(0)
-				}
-				continue
-			}
 			if len(f.Values) == 0 {
-				raw := f.LowerJSON
+				raw := firstNonEmpty(f.LowerJSON, f.UpperJSON)
 				if raw == "" {
-					raw = f.UpperJSON
-				}
-				if !applySingleEq(st, raw) {
+					st.hasUnboundEq = true
+				} else if !st.addEqSingle(raw) {
 					return ExactEstimate(0)
 				}
-				continue
-			}
-			canon := canonicalizeNonNullScalars(f.Values)
-			if len(canon) == 0 {
-				// SQL `x = NULL` evaluates to UNKNOWN (never true).
+			} else if !st.addEqValues(f.Values) {
 				return ExactEstimate(0)
-			}
-			if len(canon) == 1 {
-				if !applySingleEq(st, canon[0]) {
-					return ExactEstimate(0)
-				}
-				continue
-			}
-			if !st.hasEq {
-				st.hasEq = true
-				st.eqVals = canon
-			} else if len(st.eqVals) == 0 {
-				one := [1]string{st.eqSingle}
-				st.eqVals = intersectCanonicalScalars(canon, one[:])
-				if len(st.eqVals) == 0 {
-					return ExactEstimate(0)
-				}
-			} else {
-				st.eqVals = intersectCanonicalScalars(st.eqVals, canon)
-				if len(st.eqVals) == 0 {
-					return ExactEstimate(0)
-				}
 			}
 		case JoinFilterIn:
 			st.hasStrict = true
-			if len(f.Values) == 1 {
-				if !applySingleEq(st, f.Values[0]) {
-					return ExactEstimate(0)
-				}
-				continue
-			}
-			vals := canonicalizeNonNullScalars(f.Values)
-			if len(vals) == 0 {
+			if !st.addEqValues(f.Values) {
 				return ExactEstimate(0)
-			}
-			if len(vals) == 1 {
-				if !applySingleEq(st, vals[0]) {
-					return ExactEstimate(0)
-				}
-				continue
-			}
-			if !st.hasEq {
-				st.hasEq = true
-				st.eqVals = vals
-			} else if len(st.eqVals) == 0 {
-				one := [1]string{st.eqSingle}
-				st.eqVals = intersectCanonicalScalars(vals, one[:])
-				if len(st.eqVals) == 0 {
-					return ExactEstimate(0)
-				}
-			} else {
-				st.eqVals = intersectCanonicalScalars(st.eqVals, vals)
-				if len(st.eqVals) == 0 {
-					return ExactEstimate(0)
-				}
 			}
 		case JoinFilterLt, JoinFilterLte:
 			st.hasStrict = true
@@ -247,48 +269,19 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			st.hasIsNotNull = true
 		case JoinFilterNeq:
 			st.hasStrict = true
-			val := ""
-			if len(f.Values) > 0 {
-				val = f.Values[0]
-			} else if f.LowerJSON != "" {
-				val = f.LowerJSON
-			} else if f.UpperJSON != "" {
-				val = f.UpperJSON
-			}
-			if val != "" {
-				if isNullScalarJSON(val) {
-					return ExactEstimate(0)
-				}
-				if c, err := CanonicalScalarJSON(val); err == nil {
-					val = c
-				}
-				if !st.hasNeqSingle {
-					st.hasNeqSingle = true
-					st.neqSingle = val
-				} else if val != st.neqSingle && !slices.Contains(st.neqVals, val) {
-					st.neqVals = append(st.neqVals, val)
-				}
-			} else {
+			val := firstNonEmpty(firstNonEmpty(f.Values...), f.LowerJSON, f.UpperJSON)
+			if val == "" {
 				st.unboundNeq++
+			} else if !st.addNeq(val) {
+				return ExactEstimate(0)
 			}
 		case JoinFilterLike:
 			st.hasStrict = true
-			pat := f.LowerJSON
-			if pat == "" && len(f.Values) > 0 {
-				pat = f.Values[0]
-			}
+			pat := firstNonEmpty(f.LowerJSON, firstNonEmpty(f.Values...))
 			if pat == "" {
 				st.unboundLike++
-				continue
-			}
-			if isNullScalarJSON(pat) {
+			} else if !st.addLike(pat) {
 				return ExactEstimate(0)
-			}
-			if !st.hasLikeSingle {
-				st.hasLikeSingle = true
-				st.likeSingle = pat
-			} else {
-				st.likePats = append(st.likePats, pat)
 			}
 		default:
 			st.otherCount++
@@ -313,48 +306,32 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		if empty, point := st.canonicalBounds(); empty {
 			return ExactEstimate(0)
 		} else if point {
-			if !applySingleEq(st, st.loVal) {
+			if !st.addEqSingle(st.loVal) {
 				return ExactEstimate(0)
 			}
 			st.hasLo, st.hasHi = false, false
 		}
-		if st.hasEq {
-			var qVals []string
-			if len(st.eqVals) == 0 {
-				v := st.eqSingle
-				if !st.contains(v) ||
-					st.excludedByNeq(v) || !st.matchesAllLikes(v) {
-					return ExactEstimate(0)
-				}
-				if singleValsUsed < len(singleValsBuf) {
-					singleValsBuf[singleValsUsed][0] = v
-					qVals = singleValsBuf[singleValsUsed][:]
-					singleValsUsed++
-				} else {
-					qVals = []string{v}
-				}
-			} else {
-				// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
-				filtered := st.eqVals[:0]
-				for _, v := range st.eqVals {
-					if !st.contains(v) ||
-						st.excludedByNeq(v) || !st.matchesAllLikes(v) {
-						continue
-					}
-					filtered = append(filtered, v)
-				}
-				st.eqVals = filtered
-				if len(st.eqVals) == 0 {
-					return ExactEstimate(0)
-				}
-				qVals = st.eqVals
-			}
-			// Range, NEQ, LIKE, and IS NOT NULL on this column are now fully reflected in eqVals.
-			st.hasLo, st.hasHi = false, false
-			st.hasNeqSingle, st.neqVals = false, nil
-			st.hasLikeSingle, st.likePats = false, nil
-			eqConstraints = append(eqConstraints, EqualityConstraint{Path: st.path, Values: qVals})
+		if !st.hasEq {
+			continue
 		}
+		if !st.narrowEq() {
+			return ExactEstimate(0)
+		}
+		var qVals []string
+		if len(st.eqVals) == 0 {
+			if singleValsUsed < len(singleValsBuf) {
+				singleValsBuf[singleValsUsed][0] = st.eqSingle
+				qVals = singleValsBuf[singleValsUsed][:]
+				singleValsUsed++
+			} else {
+				qVals = []string{st.eqSingle}
+			}
+		} else {
+			qVals = st.eqVals
+		}
+		// Range, NEQ, LIKE, and IS NOT NULL on this column are now fully reflected in eqVals.
+		st.clearConstraints()
+		eqConstraints = append(eqConstraints, EqualityConstraint{Path: st.path, Values: qVals})
 	}
 
 	// Phase 2: Evaluate equality/IN constraints using TableStatistics.Groups when available.
@@ -366,24 +343,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			}
 		}
 		for _, q := range eqConstraints {
-			col, ok := stats.Column(q.Path)
-			if !ok {
-				factors = append(factors, unknownEqualitySelectivity())
-				continue
-			}
-			e := ExactEstimate(0)
-			e.Confidence = col.Distinct().Confidence
-			for _, v := range q.Values {
-				x := col.EqualitySelectivityEstimate(v)
-				e.Value += x.Value
-				e.Lower += x.Lower
-				e.Upper += x.Upper
-				e.Confidence = min(e.Confidence, x.Confidence)
-			}
-			e.Value = min(1, e.Value)
-			e.Lower = min(e.Value, e.Lower)
-			e.Upper = min(1, max(e.Value, e.Upper))
-			factors = append(factors, e)
+			factors = append(factors, tableColumnEqualitySetEstimate(stats, q))
 		}
 	}
 
@@ -395,7 +355,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			if hasCol {
 				factors = append(factors, ExactEstimate(col.NullFraction()))
 			} else {
-				factors = append(factors, Estimate{Value: 0.05, Lower: 0, Upper: 1, Confidence: 0})
+				factors = append(factors, unknownEstimate(0.05))
 			}
 			continue
 		}
@@ -404,10 +364,8 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				nonNull := max(0.0, 1.0-col.NullFraction())
 				d := col.Distinct()
 				factors = append(factors, Estimate{
-					Value:      min(1.0, nonNull/max(1.0, d.Value)),
-					Lower:      min(1.0, nonNull/max(1.0, d.Upper)),
-					Upper:      min(1.0, nonNull/max(1.0, d.Lower)),
-					Confidence: d.Confidence,
+					Value: min(1.0, nonNull/max(1.0, d.Value)), Lower: min(1.0, nonNull/max(1.0, d.Upper)),
+					Upper: min(1.0, nonNull/max(1.0, d.Lower)), Confidence: d.Confidence,
 				}.Normalize(0.1))
 			} else {
 				factors = append(factors, unknownEqualitySelectivity())
@@ -417,7 +375,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			factors = append(factors, st.estimate(col, hasCol))
 		}
 		for range st.rangeOther {
-			factors = append(factors, Estimate{Value: 0.33, Lower: 0, Upper: 1, Confidence: 0})
+			factors = append(factors, unknownEstimate(0.33))
 		}
 		if st.hasLikeSingle {
 			evalLike := func(pat string) {
@@ -436,63 +394,53 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		for range st.unboundLike {
 			if hasCol {
 				nonNull := max(0.0, 1.0-col.NullFraction())
-				factors = append(factors, Estimate{Value: 0.15 * nonNull, Lower: 0, Upper: nonNull, Confidence: 0})
+				factors = append(factors, Estimate{Value: 0.15 * nonNull, Lower: 0, Upper: nonNull})
 			} else {
-				factors = append(factors, Estimate{Value: 0.15, Lower: 0, Upper: 1, Confidence: 0})
+				factors = append(factors, unknownEstimate(0.15))
 			}
 		}
 		if st.hasNeqSingle {
 			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
-				exclVal, exclLo, exclHi := 0.0, 0.0, 0.0
-				conf := col.Distinct().Confidence
-				eq := col.EqualitySelectivityEstimate(st.neqSingle)
-				exclVal += eq.Value
-				exclLo += eq.Lower
-				exclHi += eq.Upper
-				conf = min(conf, eq.Confidence)
-				for _, v := range st.neqVals {
-					eq = col.EqualitySelectivityEstimate(v)
-					exclVal += eq.Value
-					exclLo += eq.Lower
-					exclHi += eq.Upper
+				exclVal, exclLo, exclHi, conf := 0.0, 0.0, 0.0, col.Distinct().Confidence
+				addExcl := func(v string) {
+					eq := col.EqualitySelectivityEstimate(v)
+					exclVal, exclLo, exclHi = exclVal+eq.Value, exclLo+eq.Lower, exclHi+eq.Upper
 					conf = min(conf, eq.Confidence)
 				}
+				addExcl(st.neqSingle)
+				for _, v := range st.neqVals {
+					addExcl(v)
+				}
 				factors = append(factors, Estimate{
-					Value:      max(0, nonNull-exclVal),
-					Lower:      max(0, nonNull-exclHi),
-					Upper:      max(0, nonNull-exclLo),
-					Confidence: conf,
+					Value: max(0, nonNull-exclVal), Lower: max(0, nonNull-exclHi),
+					Upper: max(0, nonNull-exclLo), Confidence: conf,
 				}.Normalize(0.9))
 			} else {
-				nNeq := 1 + len(st.neqVals)
-				factors = append(factors, Estimate{Value: max(0.1, 1.0-0.1*float64(nNeq)), Lower: 0, Upper: 1, Confidence: 0})
+				factors = append(factors, unknownEstimate(max(0.1, 1.0-0.1*float64(1+len(st.neqVals)))))
 			}
 		}
 		for range st.unboundNeq {
 			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
 				d := col.Distinct()
-				eqVal := nonNull / max(1.0, d.Value)
 				factors = append(factors, Estimate{
-					Value:      max(0, nonNull-eqVal),
-					Lower:      max(0, nonNull-nonNull/max(1.0, d.Lower)),
-					Upper:      max(0, nonNull-nonNull/max(1.0, d.Upper)),
-					Confidence: d.Confidence,
+					Value: max(0, nonNull-nonNull/max(1.0, d.Value)), Lower: max(0, nonNull-nonNull/max(1.0, d.Lower)),
+					Upper: max(0, nonNull-nonNull/max(1.0, d.Upper)), Confidence: d.Confidence,
 				}.Normalize(0.9))
 			} else {
-				factors = append(factors, Estimate{Value: 0.9, Lower: 0, Upper: 1, Confidence: 0})
+				factors = append(factors, unknownEstimate(0.9))
 			}
 		}
 		if st.hasIsNotNull && !st.hasStrict {
 			if hasCol {
 				factors = append(factors, ExactEstimate(max(0, 1-col.NullFraction())))
 			} else {
-				factors = append(factors, Estimate{Value: 0.95, Lower: 0, Upper: 1, Confidence: 0})
+				factors = append(factors, unknownEstimate(0.95))
 			}
 		}
 		for range st.otherCount {
-			factors = append(factors, Estimate{Value: 0.5, Lower: 0, Upper: 1, Confidence: 0})
+			factors = append(factors, unknownEstimate(0.5))
 		}
 	}
 
@@ -597,26 +545,13 @@ type histBucketInfo struct {
 }
 
 func findHistogramBucket(s ColumnStatistic, canonicalVal string) (histBucketInfo, bool) {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	entry, ok := s.colEntry()
+	if !ok || entry.histCount == 0 {
 		return histBucketInfo{}, false
 	}
-	entry := s.catalog.columns[s.index]
-	if entry.histCount == 0 {
+	lo, ok := s.histSearch(entry, canonicalVal)
+	if !ok {
 		return histBucketInfo{}, false
-	}
-	lo, hi := uint32(0), entry.histCount
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		bucket := s.catalog.histogram[entry.histBase+mid]
-		comparison, err := CompareCanonicalScalarJSON(s.catalog.string(bucket.upper), canonicalVal)
-		if err != nil {
-			return histBucketInfo{}, false
-		}
-		if comparison < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
 	}
 	var info histBucketInfo
 	info.index = lo

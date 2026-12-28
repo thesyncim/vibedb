@@ -326,7 +326,6 @@ func (m RelMask) Overlaps(o RelMask) bool     { return m&o != 0 }
 func (m RelMask) Empty() bool                 { return m == 0 }
 func (m RelMask) Count() int                  { return bits.OnesCount64(uint64(m)) }
 func (m RelMask) LowestBit() int              { return bits.TrailingZeros64(uint64(m)) }
-func (m RelMask) HighestBit() int             { return 63 - bits.LeadingZeros64(uint64(m)) }
 
 // LowestBitMask returns a RelMask containing only the lowest set bit of m.
 func (m RelMask) LowestBitMask() RelMask { return m & (-m) }

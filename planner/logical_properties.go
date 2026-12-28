@@ -254,35 +254,15 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			leftJoinCols, rightJoinCols := n.Predicate.joinKeySets(lCols, rCols)
 			rightKeyUnique := rp.HasUniqueKey(rightJoinCols)
 			leftKeyUnique := lp.HasUniqueKey(leftJoinCols)
-			if rightKeyUnique && (jt == JoinInner || jt == JoinLeft) {
-				p.UniqueKeys = append(p.UniqueKeys, cloneUniqueKeys(lp.UniqueKeys)...)
-			}
-			if leftKeyUnique && (jt == JoinInner || jt == JoinRight) {
-				p.UniqueKeys = append(p.UniqueKeys, cloneUniqueKeys(rp.UniqueKeys)...)
-			}
-			if len(p.UniqueKeys) == 0 && len(lp.UniqueKeys) > 0 && len(rp.UniqueKeys) > 0 && jt == JoinInner {
-				// Composite key (leftKey ∪ rightKey) is always a unique key of inner join.
-				combined := append(slices.Clone(lp.UniqueKeys[0]), rp.UniqueKeys[0]...)
-				p.UniqueKeys = append(p.UniqueKeys, combined)
-			}
+			p.UniqueKeys = propagateJoinUniqueKeys(lp, rp, jt, leftKeyUnique, rightKeyUnique)
 			// Cardinality estimation respecting PK-FK unique keys.
-			estRows := lp.Rows.Value * rp.Rows.Value
-			if jt == JoinInner || jt == JoinLeft || jt == JoinRight || jt == JoinFull {
-				switch {
-				case rightKeyUnique && !leftJoinCols.Empty():
-					estRows = lp.Rows.Value
-				case leftKeyUnique && !rightJoinCols.Empty():
-					estRows = rp.Rows.Value
-				case !leftJoinCols.Empty() && !rightJoinCols.Empty():
-					estRows = max(1, (lp.Rows.Value*rp.Rows.Value)/max(1, max(lp.Rows.Value, rp.Rows.Value)))
-				}
-				if jt == JoinLeft {
-					estRows = max(lp.Rows.Value, estRows)
-				} else if jt == JoinRight {
-					estRows = max(rp.Rows.Value, estRows)
-				} else if jt == JoinFull {
-					estRows = max(lp.Rows.Value+rp.Rows.Value-min(lp.Rows.Value, rp.Rows.Value), estRows)
-				}
+			estRows := estimateJoinBaseRows(lp.Rows.Value, rp.Rows.Value, leftKeyUnique, rightKeyUnique, leftJoinCols, rightJoinCols)
+			if jt == JoinLeft {
+				estRows = max(lp.Rows.Value, estRows)
+			} else if jt == JoinRight {
+				estRows = max(rp.Rows.Value, estRows)
+			} else if jt == JoinFull {
+				estRows = max(lp.Rows.Value+rp.Rows.Value-min(lp.Rows.Value, rp.Rows.Value), estRows)
 			}
 			if p.Equiv.Contradictory() && jt == JoinInner {
 				estRows = 0
@@ -404,6 +384,33 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 	}
 	n.Props = p
 	return p
+}
+
+func propagateJoinUniqueKeys(lp, rp LogicalProperties, jt JoinType, leftKeyUnique, rightKeyUnique bool) [][]ColumnID {
+	var keys [][]ColumnID
+	if rightKeyUnique && (jt == JoinInner || jt == JoinLeft) {
+		keys = append(keys, cloneUniqueKeys(lp.UniqueKeys)...)
+	}
+	if leftKeyUnique && (jt == JoinInner || jt == JoinRight) {
+		keys = append(keys, cloneUniqueKeys(rp.UniqueKeys)...)
+	}
+	if len(keys) == 0 && len(lp.UniqueKeys) > 0 && len(rp.UniqueKeys) > 0 && jt == JoinInner {
+		keys = append(keys, append(slices.Clone(lp.UniqueKeys[0]), rp.UniqueKeys[0]...))
+	}
+	return keys
+}
+
+func estimateJoinBaseRows(lRows, rRows float64, leftKeyUnique, rightKeyUnique bool, lJoin, rJoin ColSet) float64 {
+	switch {
+	case rightKeyUnique && !lJoin.Empty():
+		return lRows
+	case leftKeyUnique && !rJoin.Empty():
+		return rRows
+	case !lJoin.Empty() && !rJoin.Empty():
+		return max(1, (lRows*rRows)/max(1, max(lRows, rRows)))
+	default:
+		return lRows * rRows
+	}
 }
 
 func (p *Pred) extractEquivalences(eq *EquivClasses, notNull *ColSet) {

@@ -45,28 +45,28 @@ func (c *joinColumns) values() []string {
 	return c.inline[:c.n]
 }
 
-func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) joinNodeRef {
-	edges := arena.copyEdges(preds)
-	outDistCols := arena.copyStrings(e.outDistCols.values())
-	outOrdering := arena.copyStrings(e.outOrdering.values())
-	leftMask := arena.node(e.left).RelMask
-	rightMask := arena.node(e.right).RelMask
-	ref, node := arena.allocNode()
-	*node = JoinTreeNode{
+func (e *joinStepEval) buildNode(arena *joinNodeArena, preds []JoinEdgeInput, left, right *JoinTreeNode) JoinTreeNode {
+	return JoinTreeNode{
 		IsLeaf:         false,
-		RelMask:        leftMask.Union(rightMask),
+		RelMask:        left.RelMask.Union(right.RelMask),
 		JoinType:       e.joinType,
 		Strategy:       e.strategy,
 		BuildRight:     e.buildRight,
-		Edges:          edges,
+		Edges:          arena.copyEdges(preds),
 		OutputDist:     e.outDist,
-		OutputDistCols: outDistCols,
-		OutputOrdering: outOrdering,
+		OutputDistCols: arena.copyStrings(e.outDistCols.values()),
+		OutputOrdering: arena.copyStrings(e.outOrdering.values()),
 		EstimatedRows:  e.outRows,
 		RowBytes:       e.outWidth,
 		Cost:           e.cost,
 		TotalScore:     e.score,
 	}
+}
+
+func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) joinNodeRef {
+	left, right := arena.node(e.left), arena.node(e.right)
+	ref, node := arena.allocNode()
+	*node = e.buildNode(arena, preds, left, right)
 	arena.links[ref-1] = joinNodeLink{left: e.left, right: e.right}
 	return ref
 }
@@ -74,29 +74,10 @@ func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) 
 // materializeDirect writes directly into a pre-sized non-pooled arena (GOO),
 // avoiding both the links slice and the extra tree copy at the end of search.
 func (e *joinStepEval) materializeDirect(arena *joinNodeArena, preds []JoinEdgeInput) joinNodeRef {
-	edges := arena.copyEdges(preds)
-	outDistCols := arena.copyStrings(e.outDistCols.values())
-	outOrdering := arena.copyStrings(e.outOrdering.values())
-	left := arena.node(e.left)
-	right := arena.node(e.right)
+	left, right := arena.node(e.left), arena.node(e.right)
 	ref, node := arena.allocNodeDirect()
-	*node = JoinTreeNode{
-		IsLeaf:         false,
-		RelMask:        left.RelMask.Union(right.RelMask),
-		Left:           left,
-		Right:          right,
-		JoinType:       e.joinType,
-		Strategy:       e.strategy,
-		BuildRight:     e.buildRight,
-		Edges:          edges,
-		OutputDist:     e.outDist,
-		OutputDistCols: outDistCols,
-		OutputOrdering: outOrdering,
-		EstimatedRows:  e.outRows,
-		RowBytes:       e.outWidth,
-		Cost:           e.cost,
-		TotalScore:     e.score,
-	}
+	*node = e.buildNode(arena, preds, left, right)
+	node.Left, node.Right = left, right
 	return ref
 }
 
@@ -246,72 +227,37 @@ func (out *joinStepEval) evaluateWithIncumbent(
 			)
 		}
 
-		// Strategy 3: Broadcast Right (replicate right to all left shards; right is build side).
-		// Valid for Inner, Cross, Left, Semi, Anti!
-		if (rBytes <= cfg.MaxBroadcastBytes || right.OutputDist.Kind == DistributionReplicated) &&
-			joinType != JoinRight && joinType != JoinFull {
-			execShards := max(1.0, float64(max(1, left.OutputDist.Partitions)))
-			netFanout := execShards
-			if right.OutputDist.Kind == DistributionReplicated {
-				netFanout = 0
+		// Strategy 3/4: Broadcast Right (valid for Inner, Cross, Left, Semi, Anti)
+		// and Broadcast Left (valid for Inner, Cross, Right).
+		considerBroadcast := func(bcast, probe *JoinTreeNode, bBytes float64, strategy JoinStrategy, buildRight bool) {
+			if bBytes > cfg.MaxBroadcastBytes && bcast.OutputDist.Kind != DistributionReplicated {
+				return
 			}
-			netCost := rBytes * netFanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
+			netFanout := max(1.0, float64(max(1, probe.OutputDist.Partitions)))
 			rpcStartup := cfg.NetworkRPCRoundTrip
-			if netFanout == 0 {
-				rpcStartup = 0
+			if bcast.OutputDist.Kind == DistributionReplicated {
+				netFanout, rpcStartup = 0, 0
 			}
-			bcastMem := right.EstimatedRows * (right.RowBytes + 32)
+			netCost := bBytes * netFanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
+			bcastMem := bcast.EstimatedRows * (bcast.RowBytes + 32)
 			bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
-			bStartup := rpcStartup + right.EstimatedRows*cfg.HashBuildRowCPU
-			bCPU := right.EstimatedRows*cfg.HashBuildRowCPU + left.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty
 			consider(
-				JoinStrategyBroadcastRight,
+				strategy,
 				Cost{
-					Startup: bStartup,
-					CPU:     bCPU,
+					Startup: rpcStartup + bcast.EstimatedRows*cfg.HashBuildRowCPU,
+					CPU:     bcast.EstimatedRows*cfg.HashBuildRowCPU + probe.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty,
 					IO:      bSpillIO,
 					Network: netCost,
 					Memory:  bcastMem,
 				},
-				left.OutputDist,
-				left.OutputDistCols,
-				nil,
-				true,
+				probe.OutputDist, probe.OutputDistCols, nil, buildRight,
 			)
 		}
-
-		// Strategy 4: Broadcast Left (replicate left to all right shards; left is build side).
-		// Valid for Inner, Cross, Right!
-		if (lBytes <= cfg.MaxBroadcastBytes || left.OutputDist.Kind == DistributionReplicated) &&
-			(joinType == JoinInner || joinType == JoinCross || joinType == JoinRight) {
-			execShards := max(1.0, float64(max(1, right.OutputDist.Partitions)))
-			netFanout := execShards
-			if left.OutputDist.Kind == DistributionReplicated {
-				netFanout = 0
-			}
-			netCost := lBytes * netFanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
-			rpcStartup := cfg.NetworkRPCRoundTrip
-			if netFanout == 0 {
-				rpcStartup = 0
-			}
-			bcastMem := left.EstimatedRows * (left.RowBytes + 32)
-			bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
-			bStartup := rpcStartup + left.EstimatedRows*cfg.HashBuildRowCPU
-			bCPU := left.EstimatedRows*cfg.HashBuildRowCPU + right.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty
-			consider(
-				JoinStrategyBroadcastLeft,
-				Cost{
-					Startup: bStartup,
-					CPU:     bCPU,
-					IO:      bSpillIO,
-					Network: netCost,
-					Memory:  bcastMem,
-				},
-				right.OutputDist,
-				right.OutputDistCols,
-				nil,
-				false,
-			)
+		if joinType != JoinRight && joinType != JoinFull {
+			considerBroadcast(right, left, rBytes, JoinStrategyBroadcastRight, true)
+		}
+		if joinType == JoinInner || joinType == JoinCross || joinType == JoinRight {
+			considerBroadcast(left, right, lBytes, JoinStrategyBroadcastLeft, false)
 		}
 
 		// Strategy 5: Shuffle / Repartition Hash Join.

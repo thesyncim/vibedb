@@ -87,10 +87,7 @@ func (d *DistributedTraversal) PushPPRInto(ctx context.Context, seeds []NodeID, 
 	}
 	defer g.release()
 	g.run.access = replayPages
-	s.seedBuf = s.seedBuf[:0]
-	for _, v := range seeds {
-		s.seedBuf = append(s.seedBuf, uint32(v))
-	}
+	s.seedBuf = copyNodeIDsToUint32(s.seedBuf, seeds)
 	if cfg.HubLookup != nil {
 		defer s.clearHubLookup()
 	}
@@ -101,10 +98,7 @@ func (d *DistributedTraversal) PushPPRInto(ctx context.Context, seeds []NodeID, 
 	if err != nil {
 		return dst, err
 	}
-	for _, v := range s.resBuf {
-		dst = append(dst, PPRScore{Node: NodeID(v.Node), Score: v.Score})
-	}
-	return dst, nil
+	return appendVGraphPPRScores(dst, s.resBuf), nil
 }
 
 // TypedWalkInto applies the local DFA and truncation rules across shards.
@@ -123,19 +117,13 @@ func (d *DistributedTraversal) TypedWalkInto(ctx context.Context, dfa *WalkDFA, 
 	}
 	defer g.release()
 	s.populateDFA(dfa)
-	s.seedBuf = s.seedBuf[:0]
-	for _, v := range seeds {
-		s.seedBuf = append(s.seedBuf, uint32(v))
-	}
+	s.seedBuf = copyNodeIDsToUint32(s.seedBuf, seeds)
 	var trunc uint32
 	s.hitBuf, trunc, err = s.inner.PagedWalk(g, &s.innerDFA, s.seedBuf, int32(asOf), s.hitBuf[:0])
 	if err != nil {
 		return out, trunc, err
 	}
-	for _, v := range s.hitBuf {
-		out = append(out, fromVGraphWalkHit(v))
-	}
-	return out, trunc, nil
+	return appendVGraphWalkHits(out, s.hitBuf), trunc, nil
 }
 
 // SignedComponentsInto returns scratch-backed positive clusters, conflicts
@@ -144,7 +132,7 @@ func (d *DistributedTraversal) SignedComponentsInto(ctx context.Context, nodes [
 	if s == nil {
 		s = &SignedScratch{}
 	}
-	if s.FixedCapacity && (len(nodes) > s.Capacity() || len(nodes) > cap(s.nodeBuf)) {
+	if !s.configure(len(nodes)) {
 		return SignedResult{}, ErrScratchTooSmall
 	}
 	g, err := d.pages(ctx, &s.remote, EdgeFilter{}, true)
@@ -152,11 +140,7 @@ func (d *DistributedTraversal) SignedComponentsInto(ctx context.Context, nodes [
 		return SignedResult{}, err
 	}
 	defer g.release()
-	s.inner.FixedCapacity, s.inner.TypeClass = s.FixedCapacity, s.TypeClass
-	s.nodeBuf = s.nodeBuf[:0]
-	for _, v := range nodes {
-		s.nodeBuf = append(s.nodeBuf, uint32(v))
-	}
+	s.nodeBuf = copyNodeIDsToUint32(s.nodeBuf, nodes)
 	raw, err := s.inner.PagedSigned(g, s.nodeBuf, pos, neg, int32(asOf))
 	if err != nil {
 		return SignedResult{}, err

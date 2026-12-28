@@ -138,17 +138,10 @@ func (s *WalkScratch) checkWalk(hasReader bool, dfa *WalkDFA) error {
 	return ErrInvalidDFA
 }
 
-// TypedWalkInto executes a bounded multi-hop DFA traversal on r with zero
-// allocations when scratch and out are pre-sized or reused, returning
-// (out, truncatedFlags, err).
-func (r *VGraphReader) TypedWalkInto(
-	dfa *WalkDFA,
-	seeds []NodeID,
-	asOf Day,
-	scratch *WalkScratch,
-	out []WalkHit,
-) ([]WalkHit, uint32, error) {
-	if err := scratch.checkWalk(r != nil && r.inner != nil, dfa); err != nil {
+func runTypedWalk[R interface {
+	TypedWalkInto(*vgraph.WalkDFA, []uint32, int32, *vgraph.WalkScratch, []vgraph.WalkHit) ([]vgraph.WalkHit, uint32, error)
+}](valid bool, inner R, dfa *WalkDFA, seeds []NodeID, asOf Day, scratch *WalkScratch, out []WalkHit) ([]WalkHit, uint32, error) {
+	if err := scratch.checkWalk(valid, dfa); err != nil {
 		return out, WalkTruncatedNone, err
 	}
 	if scratch == nil {
@@ -158,13 +151,23 @@ func (r *VGraphReader) TypedWalkInto(
 	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	var trunc uint32
 	var err error
-	scratch.hitBuf, trunc, err = r.inner.TypedWalkInto(
+	scratch.hitBuf, trunc, err = inner.TypedWalkInto(
 		&scratch.innerDFA, scratch.seedBuf, int32(asOf), &scratch.inner, scratch.hitBuf[:0],
 	)
 	if err != nil {
 		return out, trunc, err
 	}
 	return appendVGraphWalkHits(out, scratch.hitBuf), trunc, nil
+}
+
+// TypedWalkInto executes a bounded multi-hop DFA traversal on r with zero
+// allocations when scratch and out are pre-sized or reused, returning
+// (out, truncatedFlags, err).
+func (r *VGraphReader) TypedWalkInto(dfa *WalkDFA, seeds []NodeID, asOf Day, scratch *WalkScratch, out []WalkHit) ([]WalkHit, uint32, error) {
+	if r == nil || r.inner == nil {
+		return runTypedWalk[*vgraph.Reader](false, nil, dfa, seeds, asOf, scratch, out)
+	}
+	return runTypedWalk(true, r.inner, dfa, seeds, asOf, scratch, out)
 }
 
 func appendVGraphWalkHits(dst []WalkHit, src []vgraph.WalkHit) []WalkHit {

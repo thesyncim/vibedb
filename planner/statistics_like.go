@@ -117,121 +117,70 @@ func classifyLikePattern(pattern string) (kind likePatternKind, literal string, 
 	if pattern == "" {
 		return likePatternExact, "", 0
 	}
-	// Fast path without escapes: zero allocations for match-all, exact literal,
-	// pure prefix (`prefix%`), and general wildcard patterns.
-	if strings.IndexByte(pattern, '\\') < 0 {
-		firstPct := -1
-		sawUnderscore := false
-		sawNonWildAfterPercent := false
-		sawAnyLiteral := false
-		for i := 0; i < len(pattern); {
-			c := pattern[i]
-			if c < utf8.RuneSelf {
-				i++
-				if c == '%' {
-					if firstPct < 0 {
-						firstPct = i - 1
-					}
-					continue
-				}
-				if c == '_' {
-					sawUnderscore = true
-					if firstPct >= 0 {
-						sawNonWildAfterPercent = true
-					}
-					continue
-				}
-				sawAnyLiteral = true
-				litRunes++
-				if firstPct >= 0 {
-					sawNonWildAfterPercent = true
-				}
-				continue
-			}
-			_, w := utf8.DecodeRuneInString(pattern[i:])
-			i += w
-			sawAnyLiteral = true
-			litRunes++
-			if firstPct >= 0 {
-				sawNonWildAfterPercent = true
-			}
-		}
-		switch {
-		case !sawAnyLiteral && !sawUnderscore && firstPct >= 0:
-			return likePatternMatchAll, "", 0
-		case firstPct < 0 && !sawUnderscore:
-			return likePatternExact, pattern, litRunes
-		case firstPct > 0 && !sawUnderscore && !sawNonWildAfterPercent:
-			return likePatternPrefix, pattern[:firstPct], litRunes
-		default:
-			return likePatternGeneral, "", litRunes
+	var litBuf strings.Builder
+	hasEscape := strings.IndexByte(pattern, '\\') >= 0
+	firstPct := -1
+	sawPercent, sawUnderscore, sawNonWildAfterPercent, sawAnyLiteral, escaped := false, false, false, false, false
+	recordLiteral := func(r rune) {
+		sawAnyLiteral = true
+		litRunes++
+		if sawPercent {
+			sawNonWildAfterPercent = true
+		} else if hasEscape && !sawUnderscore {
+			litBuf.WriteRune(r)
 		}
 	}
-	var litBuf strings.Builder
-	sawPercent := false
-	sawUnderscore := false
-	sawNonWildAfterPercent := false
-	sawAnyLiteral := false
-	escaped := false
-
 	for i := 0; i < len(pattern); {
-		r, w := utf8.DecodeRuneInString(pattern[i:])
+		var r rune
+		var w int
+		if c := pattern[i]; c < utf8.RuneSelf {
+			r, w = rune(c), 1
+		} else {
+			r, w = utf8.DecodeRuneInString(pattern[i:])
+		}
 		i += w
 		if escaped {
 			escaped = false
-			sawAnyLiteral = true
-			litRunes++
-			if sawPercent {
-				sawNonWildAfterPercent = true
-			} else if !sawUnderscore {
-				litBuf.WriteRune(r)
-			}
+			recordLiteral(r)
 			continue
 		}
-		if r == '\\' {
+		switch r {
+		case '\\':
 			escaped = true
-			continue
-		}
-		if r == '%' {
+		case '%':
+			if !sawPercent {
+				firstPct = i - 1
+			}
 			sawPercent = true
-			continue
-		}
-		if r == '_' {
+		case '_':
 			sawUnderscore = true
 			if sawPercent {
 				sawNonWildAfterPercent = true
 			}
-			continue
-		}
-		sawAnyLiteral = true
-		litRunes++
-		if sawPercent {
-			sawNonWildAfterPercent = true
-		} else if !sawUnderscore {
-			litBuf.WriteRune(r)
+		default:
+			recordLiteral(r)
 		}
 	}
 	if escaped {
-		// Trailing backslash treated literally.
-		sawAnyLiteral = true
-		litRunes++
-		if sawPercent {
-			sawNonWildAfterPercent = true
-		} else if !sawUnderscore {
-			litBuf.WriteByte('\\')
-		}
+		recordLiteral('\\')
 	}
-
 	switch {
 	case !sawAnyLiteral && !sawUnderscore && sawPercent:
 		return likePatternMatchAll, "", 0
 	case !sawPercent && !sawUnderscore:
+		if !hasEscape {
+			return likePatternExact, pattern, litRunes
+		}
 		return likePatternExact, litBuf.String(), litRunes
-	case sawPercent && !sawUnderscore && !sawNonWildAfterPercent && litBuf.Len() > 0:
-		return likePatternPrefix, litBuf.String(), litRunes
-	default:
-		return likePatternGeneral, "", litRunes
+	case sawPercent && !sawUnderscore && !sawNonWildAfterPercent:
+		if !hasEscape && firstPct > 0 {
+			return likePatternPrefix, pattern[:firstPct], litRunes
+		}
+		if hasEscape && litBuf.Len() > 0 {
+			return likePatternPrefix, litBuf.String(), litRunes
+		}
 	}
+	return likePatternGeneral, "", litRunes
 }
 
 func unknownLikeSelectivity(kind likePatternKind, litRunes int) Estimate {
