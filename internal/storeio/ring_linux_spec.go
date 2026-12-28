@@ -3,11 +3,14 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"sync/atomic"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // These layouts and constants are copied from Linux's stable UAPI
@@ -479,8 +482,12 @@ func (r *Ring) prepareSlot(
 		r.nextToken = 1
 	}
 	token := r.nextToken*uint64(len(r.requests)) + uint64(requestIndex)
-	if token == 0 {
-		r.nextToken++
+	if token == 0 || token == MsgRingWakeUserData {
+		if token == MsgRingWakeUserData {
+			r.nextToken = 1
+		} else {
+			r.nextToken++
+		}
 		token = r.nextToken*uint64(len(r.requests)) + uint64(requestIndex)
 	}
 	request := &r.requests[requestIndex]
@@ -654,12 +661,29 @@ func (r *Ring) PopBatch(max uint32) ([]Completion, error) {
 	if !r.reactor && r.activeMultishot == 0 {
 		if available > r.outstanding ||
 			available > uint32(len(r.freeRequests))-r.freeCount {
-			return nil, fmt.Errorf("%w: completion count exceeds request accounting", ErrOverflow)
+			var nonWake uint32
+			for index := uint32(0); index < available; index++ {
+				if r.cqes[(head+index)&*r.cqMask].UserData != MsgRingWakeUserData {
+					nonWake++
+				}
+			}
+			if nonWake > r.outstanding ||
+				nonWake > uint32(len(r.freeRequests))-r.freeCount {
+				return nil, fmt.Errorf("%w: completion count exceeds request accounting", ErrOverflow)
+			}
 		}
 	}
 
 	for index := uint32(0); index < available; index++ {
 		cqe := r.cqes[(head+index)&*r.cqMask]
+		if cqe.UserData == MsgRingWakeUserData {
+			// Accept unsolicited IORING_OP_MSG_RING wakeups on any ring without
+			// disturbing local request accounting.
+			r.popScratch[index] = Completion{
+				UserData: cqe.UserData, Result: cqe.Result, Flags: cqe.Flags,
+			}
+			continue
+		}
 		requestIndex := r.requestIndex(cqe.UserData)
 		request := &r.requests[requestIndex]
 		if !request.outstanding || request.token != cqe.UserData {
@@ -743,4 +767,54 @@ func ioUringEnterRaw(fd int, submit, complete, flags uint32) (uint32, error) {
 		return 0, errno
 	}
 	return uint32(n), nil
+}
+
+func (*Ring) openWakeEventFD() (int, error) {
+	return unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+}
+
+func (*Ring) signalWakeEventFD(fd int) {
+	var one [8]byte
+	binary.LittleEndian.PutUint64(one[:], 1)
+	_, _ = unix.Write(fd, one[:])
+}
+
+func (*Ring) drainWakeEventFD(fd int) {
+	var buf [8]byte
+	for {
+		n, err := unix.Read(fd, buf[:])
+		if n <= 0 || err != nil {
+			return
+		}
+	}
+}
+
+func (*Ring) closeWakeEventFD(fd int) {
+	if fd >= 0 {
+		_ = unix.Close(fd)
+	}
+}
+
+// closeFDForIdleMultishot closes the io_uring fd first when the only
+// outstanding requests are multishot polls (zero file DMA, writes, reads, or
+// fsyncs in flight). The kernel synchronously cancels those polls and drops
+// registered files/buffers so the subsequent Close call only unmaps arenas.
+func (r *Ring) closeFDForIdleMultishot() error {
+	if r == nil || r.closed || r.fd < 0 {
+		return nil
+	}
+	if r.outstanding != r.activeMultishot {
+		return nil
+	}
+	if err := syscall.Close(r.fd); err != nil {
+		return err
+	}
+	r.fd = -1
+	r.outstanding = 0
+	r.pending = 0
+	r.activeMultishot = 0
+	r.buffers = 0
+	r.files = 0
+	r.readArena = nil
+	return nil
 }

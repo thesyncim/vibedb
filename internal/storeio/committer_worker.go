@@ -66,10 +66,6 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 	if locked {
 		defer unlockThread()
 	}
-	if rd, ok := device.(*ringDevice); ok && rd.ring != nil {
-		c.ringFD.Store(int64(rd.ring.FD()))
-		defer c.ringFD.Store(-1)
-	}
 	c.device = device
 	c.backend = device.Backend()
 	c.buffers = make([][]byte, c.bufferCount)
@@ -86,6 +82,24 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		}
 		c.buffers[i] = buffer
 	}
+	if rd, ok := device.(*ringDevice); ok && rd.ring != nil {
+		wakeFD, ops, enabled, wakeErr := rd.enableWakePoll()
+		if wakeErr != nil {
+			_ = device.Close()
+			c.setFailure(wakeErr)
+			c.notifyFailureDrained()
+			initialized <- committerInit{err: wakeErr}
+			close(c.done)
+			c.broadcast()
+			return
+		}
+		if enabled {
+			c.wakeOps = ops
+			c.wakeRing = rd
+			c.wakeFD.Store(int64(wakeFD))
+		}
+		c.ringFD.Store(int64(rd.ring.FD()))
+	}
 	initialized <- committerInit{}
 	defer func() {
 		c.notifyFailureDrained()
@@ -96,8 +110,17 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		// alias device-owned staging memory; unmapping before Close would
 		// SIGSEGV the producer while it formats or aborts that Batch.
 		<-c.stop
+		c.wakeFDMu.Lock()
+		c.ringFD.Store(-1)
+		wakeFD := c.wakeFD.Swap(-1)
+		wakeOps := c.wakeOps
+		c.wakeRing = nil
+		c.wakeFDMu.Unlock()
 		if closeErr := device.Close(); closeErr != nil {
 			c.setFailure(closeErr)
+		}
+		if wakeFD >= 0 && wakeOps != nil {
+			wakeOps.closeWakeEventFD(int(wakeFD))
 		}
 		close(c.done)
 		c.broadcast()
@@ -516,6 +539,13 @@ func (c *Committer) waitForCheckpointRequest() bool {
 			}
 		}
 		c.workerWait.Store(1)
+		if c.stopClosed.Load() {
+			c.workerWait.Store(0)
+			if c.head.Load() == c.tail.Load() {
+				return false
+			}
+			continue
+		}
 		head = c.head.Load()
 		if head != c.tail.Load() {
 			if c.headAuthorized() {
@@ -527,16 +557,33 @@ func (c *Committer) waitForCheckpointRequest() bool {
 				continue
 			}
 		}
-		select {
-		case <-c.wake:
-		case <-c.stop:
-			c.workerWait.Store(0)
+		stopped, err := c.waitForWakeSignal()
+		c.workerWait.Store(0)
+		if err != nil {
+			c.setFailure(err)
+			return false
+		}
+		if stopped {
 			if c.head.Load() == c.tail.Load() {
 				return false
 			}
 			continue
 		}
-		c.workerWait.Store(0)
+	}
+}
+
+func (c *Committer) waitForWakeSignal() (stopped bool, err error) {
+	if c.wakeRing != nil && c.wakeFD.Load() >= 0 {
+		if err := c.wakeRing.waitForWake(); err != nil {
+			return false, err
+		}
+		return c.stopClosed.Load(), nil
+	}
+	select {
+	case <-c.wake:
+		return false, nil
+	case <-c.stop:
+		return true, nil
 	}
 }
 
@@ -745,20 +792,29 @@ func (c *Committer) nextBatch(wait bool) (*Batch, bool) {
 			}
 		}
 		c.workerWait.Store(1)
-		if batch, ok := c.tryPopBatch(); ok {
-			c.workerWait.Store(0)
-			return batch, true
-		}
-		select {
-		case <-c.wake:
-		case <-c.stop:
+		if c.stopClosed.Load() {
 			c.workerWait.Store(0)
 			if batch, ok := c.tryPopBatch(); ok {
 				return batch, true
 			}
 			return nil, false
 		}
+		if batch, ok := c.tryPopBatch(); ok {
+			c.workerWait.Store(0)
+			return batch, true
+		}
+		stopped, err := c.waitForWakeSignal()
 		c.workerWait.Store(0)
+		if err != nil {
+			c.setFailure(err)
+			return nil, false
+		}
+		if stopped {
+			if batch, ok := c.tryPopBatch(); ok {
+				return batch, true
+			}
+			return nil, false
+		}
 	}
 }
 

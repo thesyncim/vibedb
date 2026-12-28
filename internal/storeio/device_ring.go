@@ -17,6 +17,23 @@ const (
 	ringRootSyncTag
 )
 
+const (
+	// MsgRingWakeUserData is the dedicated sentinel CQE UserData accepted as
+	// an unsolicited IORING_OP_MSG_RING wakeup on any Ring without tripping
+	// ErrOverflow. Callers waking Committer.RingFD() must pass this value as
+	// the msg argument to PrepareMsgRing.
+	MsgRingWakeUserData = ^uint64(0) - 16
+	ringWakePollTag     = ^uint64(0) - 17
+)
+
+type ringWakeOps interface {
+	openWakeEventFD() (int, error)
+	signalWakeEventFD(fd int)
+	drainWakeEventFD(fd int)
+	closeWakeEventFD(fd int)
+	closeFDForIdleMultishot() error
+}
+
 type ringQueue interface {
 	submissionCapacity() int
 	vectorWriteCapacity() int
@@ -33,18 +50,22 @@ type ringQueue interface {
 }
 
 type ringDevice struct {
-	ring       *Ring
-	queue      ringQueue
-	bufferSize int
-	buffers    int
-	seen       []uint64
-	frameArena []byte
-	frameSize  int
-	powerSafe  bool
-	dsyncOff   bool
-	closed     bool
-	syncs      *SyncCounters
-	deferral   *SyncDeferral
+	ring              *Ring
+	queue             ringQueue
+	bufferSize        int
+	buffers           int
+	seen              []uint64
+	frameArena        []byte
+	frameSize         int
+	powerSafe         bool
+	dsyncOff          bool
+	closed            bool
+	syncs             *SyncCounters
+	deferral          *SyncDeferral
+	wakeOps           ringWakeOps
+	wakeEventFD       int
+	wakePollArmed     bool
+	completionScratch []Completion
 }
 
 func (d *ringDevice) ioRing() ringQueue {
@@ -52,6 +73,167 @@ func (d *ringDevice) ioRing() ringQueue {
 		return d.queue
 	}
 	return d.ring
+}
+
+func (d *ringDevice) submissionCapacity() int {
+	capacity := d.ioRing().submissionCapacity()
+	if d.wakePollArmed && capacity > 1 {
+		return capacity - 1
+	}
+	return capacity
+}
+
+func isWakeCompletion(userData uint64) bool {
+	return userData == MsgRingWakeUserData || userData == ringWakePollTag
+}
+
+func (d *ringDevice) observeWakeCompletion(c Completion) bool {
+	if c.UserData == MsgRingWakeUserData {
+		return true
+	}
+	if c.UserData == ringWakePollTag {
+		if d.wakeOps != nil && d.wakeEventFD >= 0 {
+			d.wakeOps.drainWakeEventFD(d.wakeEventFD)
+		}
+		if c.Flags&CQEFlagMore == 0 {
+			d.wakePollArmed = false
+		}
+		return true
+	}
+	return false
+}
+
+func (d *ringDevice) waitCompletions(want uint32) ([]Completion, error) {
+	ring := d.ioRing()
+	if err := ring.SubmitAndWait(want); err != nil {
+		return nil, err
+	}
+	completions, err := ring.PopBatch(want)
+	if err != nil {
+		return nil, err
+	}
+	hasWake := false
+	for _, c := range completions {
+		if d.observeWakeCompletion(c) {
+			hasWake = true
+		}
+	}
+	if !hasWake {
+		return completions, nil
+	}
+	if cap(d.completionScratch) < int(want) {
+		d.completionScratch = make([]Completion, 0, want)
+	} else {
+		d.completionScratch = d.completionScratch[:0]
+	}
+	for _, c := range completions {
+		if !isWakeCompletion(c.UserData) {
+			d.completionScratch = append(d.completionScratch, c)
+		}
+	}
+	for uint32(len(d.completionScratch)) < want {
+		rem := want - uint32(len(d.completionScratch))
+		if err := ring.SubmitAndWait(rem); err != nil {
+			return nil, err
+		}
+		batch, err := ring.PopBatch(rem)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			return nil, ErrOverflow
+		}
+		for _, c := range batch {
+			if !d.observeWakeCompletion(c) {
+				d.completionScratch = append(d.completionScratch, c)
+			}
+		}
+	}
+	return d.completionScratch, nil
+}
+
+func (d *ringDevice) enableWakePoll() (int, ringWakeOps, bool, error) {
+	if d == nil || d.closed || d.ring == nil || d.ring.submissionCapacity() < 4 {
+		return -1, nil, false, nil
+	}
+	ops, ok := any(d.ring).(ringWakeOps)
+	if !ok {
+		return -1, nil, false, nil
+	}
+	fd, err := ops.openWakeEventFD()
+	if err != nil {
+		return -1, nil, false, nil
+	}
+	if err := d.ring.PreparePollAdd(fd, PollIn, true, ringWakePollTag); err != nil {
+		ops.closeWakeEventFD(fd)
+		return -1, nil, false, nil
+	}
+	if err := d.ring.SubmitAndWait(0); err != nil {
+		ops.closeWakeEventFD(fd)
+		return -1, nil, false, err
+	}
+	// Verify the kernel accepted IORING_POLL_ADD_MULTI rather than completing
+	// immediately with -EINVAL (pre-5.13 kernels).
+	if avail := d.ring.Available(); avail > 0 {
+		maxPop := min(avail, uint32(d.ring.submissionCapacity()))
+		comps, popErr := d.ring.PopBatch(maxPop)
+		if popErr != nil {
+			ops.closeWakeEventFD(fd)
+			return -1, nil, false, popErr
+		}
+		for _, c := range comps {
+			if c.UserData == ringWakePollTag {
+				if c.Result < 0 {
+					ops.closeWakeEventFD(fd)
+					return -1, nil, false, nil
+				}
+				ops.drainWakeEventFD(fd)
+				if c.Flags&CQEFlagMore == 0 {
+					ops.closeWakeEventFD(fd)
+					return -1, nil, false, nil
+				}
+			}
+		}
+	}
+	d.wakeOps = ops
+	d.wakeEventFD = fd
+	d.wakePollArmed = true
+	return fd, ops, true, nil
+}
+
+func (d *ringDevice) waitForWake() error {
+	if d.wakeOps == nil || d.wakeEventFD < 0 {
+		return ErrUnavailable
+	}
+	if !d.wakePollArmed {
+		if err := d.ring.PreparePollAdd(d.wakeEventFD, PollIn, true, ringWakePollTag); err != nil {
+			return err
+		}
+		d.wakePollArmed = true
+	}
+	var minWait uint32
+	if d.ring.Available() == 0 {
+		minWait = 1
+	}
+	if err := d.ring.SubmitAndWait(minWait); err != nil {
+		if errors.Is(err, syscall.EINTR) {
+			return nil
+		}
+		return err
+	}
+	avail := d.ring.Available()
+	if avail == 0 {
+		return nil
+	}
+	maxPop := min(avail, uint32(d.ring.submissionCapacity()))
+	comps, err := d.ring.PopBatch(maxPop)
+	if err != nil {
+		return err
+	}
+	for _, c := range comps {
+		d.observeWakeCompletion(c)
+	}
+	return nil
 }
 
 func openRingDevice(file *os.File, options DeviceOptions) (*ringDevice, error) {
@@ -68,14 +250,15 @@ func openRingDevice(file *os.File, options DeviceOptions) (*ringDevice, error) {
 		return nil, classifyRingSetupError("register buffers", err)
 	}
 	return &ringDevice{
-		ring:       ring,
-		queue:      ring,
-		bufferSize: options.BufferSize,
-		buffers:    options.BufferCount,
-		seen:       make([]uint64, (options.BufferCount+63)/64),
-		powerSafe:  options.CheckpointSync == CheckpointSyncPowerSafe,
-		syncs:      options.SyncCounters,
-		deferral:   options.SyncDeferral,
+		ring:        ring,
+		queue:       ring,
+		bufferSize:  options.BufferSize,
+		buffers:     options.BufferCount,
+		seen:        make([]uint64, (options.BufferCount+63)/64),
+		powerSafe:   options.CheckpointSync == CheckpointSyncPowerSafe,
+		syncs:       options.SyncCounters,
+		deferral:    options.SyncDeferral,
+		wakeEventFD: -1,
 	}, nil
 }
 
@@ -100,14 +283,10 @@ func (d *ringDevice) prepareSync(
 func (d *ringDevice) submitSync(
 	userData uint64, counter *atomic.Uint64,
 ) error {
-	ring := d.ioRing()
 	if err := d.prepareSync(userData, false, counter); err != nil {
 		return err
 	}
-	if err := ring.SubmitAndWait(1); err != nil {
-		return err
-	}
-	completions, err := ring.PopBatch(1)
+	completions, err := d.waitCompletions(1)
 	if err != nil {
 		return err
 	}
@@ -140,11 +319,7 @@ func (d *ringDevice) bindFrameArena(arena []byte, frameSize int) error {
 }
 
 func (d *ringDevice) awaitSingleRoot(root Write) error {
-	ring := d.ioRing()
-	if err := ring.SubmitAndWait(1); err != nil {
-		return err
-	}
-	completions, err := ring.PopBatch(1)
+	completions, err := d.waitCompletions(1)
 	if err != nil {
 		return err
 	}
@@ -179,7 +354,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 	}
 
 	ring := d.ioRing()
-	if len(pages) != 0 && ring.submissionCapacity() < 2 {
+	if len(pages) != 0 && d.submissionCapacity() < 2 {
 		if err := d.submitSync(ringDataSyncTag, d.syncs.dataBarriers()); err != nil {
 			return err
 		}
@@ -214,10 +389,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 	if len(pages) != 0 {
 		want++
 	}
-	if err := ring.SubmitAndWait(want); err != nil {
-		return commitOutcomeUnknown(err)
-	}
-	completions, err := ring.PopBatch(want)
+	completions, err := d.waitCompletions(want)
 	if err != nil {
 		return commitOutcomeUnknown(err)
 	}
@@ -267,7 +439,7 @@ func (d *ringDevice) commitDeferred(pages []Write, root Write) error {
 // linked root write, and final whole-file data sync sequence.
 func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 	ring := d.ioRing()
-	sqCap := ring.submissionCapacity()
+	sqCap := d.submissionCapacity()
 	if dataBarrier && sqCap < 3 {
 		if err := d.submitSync(ringDataSyncTag, d.syncs.dataBarriers()); err != nil {
 			return err
@@ -306,10 +478,7 @@ func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 	if dataBarrier {
 		want++
 	}
-	if err := ring.SubmitAndWait(want); err != nil {
-		return commitOutcomeUnknown(err)
-	}
-	completions, err := ring.PopBatch(want)
+	completions, err := d.waitCompletions(want)
 	if err != nil {
 		return commitOutcomeUnknown(err)
 	}
@@ -336,7 +505,7 @@ func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 func (d *ringDevice) vectorCommitEligible(pages []Write, root Write) bool {
 	ring := d.ioRing()
 	if d.dsyncOff || len(pages) == 0 ||
-		ring.submissionCapacity() < 2 ||
+		d.submissionCapacity() < 2 ||
 		len(pages) > ring.vectorWriteCapacity() {
 		return false
 	}
@@ -387,10 +556,7 @@ func (d *ringDevice) commitVector(pages []Write, root Write) error {
 		return err
 	}
 	countSync(d.syncs.rootSyncs())
-	if err := ring.SubmitAndWait(2); err != nil {
-		return commitOutcomeUnknown(err)
-	}
-	completions, err := ring.PopBatch(2)
+	completions, err := d.waitCompletions(2)
 	if err != nil {
 		return commitOutcomeUnknown(err)
 	}
@@ -456,8 +622,7 @@ func (d *ringDevice) submitDataWrites(pages []Write) error {
 	if len(pages) == 0 {
 		return nil
 	}
-	ring := d.ioRing()
-	batchCap := ring.submissionCapacity()
+	batchCap := d.submissionCapacity()
 	if batchCap <= 0 {
 		return ErrQueueFull
 	}
@@ -472,10 +637,7 @@ func (d *ringDevice) submitDataWrites(pages []Write) error {
 			}
 		}
 		want := uint32(len(batch))
-		if err := ring.SubmitAndWait(want); err != nil {
-			return err
-		}
-		completions, err := ring.PopBatch(want)
+		completions, err := d.waitCompletions(want)
 		if err != nil {
 			return err
 		}
@@ -608,7 +770,7 @@ func (d *ringDevice) materializationCombinedRootPhase(
 		return false, false, ErrInvalidWrite
 	}
 	ring := d.ioRing()
-	batchCap := ring.submissionCapacity()
+	batchCap := d.submissionCapacity()
 	if batchCap <= 0 {
 		return false, false, ErrQueueFull
 	}
@@ -652,10 +814,7 @@ func (d *ringDevice) materializationCombinedRootPhase(
 	}
 	rootAttempted = true
 	want := uint32(len(remaining) + 1)
-	if err := ring.SubmitAndWait(want); err != nil {
-		return true, false, err
-	}
-	completions, err := ring.PopBatch(want)
+	completions, err := d.waitCompletions(want)
 	if err != nil {
 		return true, false, err
 	}
@@ -719,11 +878,18 @@ func (d *ringDevice) Close() error {
 	d.closed = true
 	d.seen = nil
 	d.frameArena = nil
+	d.completionScratch = nil
+	var wakeErr error
+	if d.wakeOps != nil && d.wakePollArmed && d.ring != nil {
+		wakeErr = d.wakeOps.closeFDForIdleMultishot()
+		d.wakePollArmed = false
+	}
+	var err error
 	if d.queue != nil {
-		return d.queue.Close()
+		err = d.queue.Close()
+	} else if d.ring != nil {
+		err = d.ring.Close()
 	}
-	if d.ring != nil {
-		return d.ring.Close()
-	}
-	return nil
+	d.wakeEventFD = -1
+	return errors.Join(wakeErr, err)
 }

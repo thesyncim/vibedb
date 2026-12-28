@@ -314,7 +314,7 @@ func (c *Committer) publishRetiring(
 	authorized := !c.options.ManualCheckpoint ||
 		generation <= c.checkpointThrough.Load()
 	prewritePressure := c.prewritePressure()
-	if (authorized || prewritePressure) && c.workerWait.Load() != 0 {
+	if (authorized || prewritePressure) && c.workerWait.CompareAndSwap(1, 2) {
 		c.wakeWorker()
 	}
 	return superseded, nil
@@ -337,7 +337,9 @@ func (c *Committer) requestCurrentCheckpoint() uint64 {
 		c.checkpointThrough.Store(generation)
 	}
 	c.manualMu.Unlock()
-	c.wakeWorker()
+	if c.workerWait.CompareAndSwap(1, 2) {
+		c.wakeWorker()
+	}
 	return generation
 }
 
