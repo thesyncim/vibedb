@@ -1,5 +1,7 @@
 # `internal/exprjit` Architecture & Specification
 
+[Documentation](../README.md) / [Design](README.md) / Expression JIT
+
 `internal/exprjit` is VibeDB's formally verified, W^X, zero-allocation expression
 compiler for pure relational predicates, projections, aggregations, hash
 grouping, and zero-decompression packed-column scans.

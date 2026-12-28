@@ -1,18 +1,19 @@
-# How a query finds its rows
+# Query execution and access paths
 
-[Documentation](../README.md) / [Design](README.md)
+[Documentation](../README.md) / [Design](README.md) / Query execution
 
-After creating the [scores table](../data-model.md), ask for the ten
-highest scores of at least 40. Break ties by player ID so two pages of
-results agree about the order.
+Query execution separates logical compilation, snapshot-pinned access-path
+selection, late materialization, and distributed fan-out. On a file catalog,
+`EXPLAIN` returns a single row containing the planned JSON tree without
+scanning table data. For a range filter with tie-breaking sort order on the
+[scores table](../data-model.md):
 
 ```sql
 EXPLAIN SELECT id FROM scores
 WHERE score >= 40 ORDER BY score DESC, id LIMIT 10;
 ```
 
-A file catalog answers with one row holding a JSON plan, reformatted
-here:
+The file catalog returns the following JSON plan (reformatted for readability):
 
 ```json
 {"version": 1, "plan": {
@@ -26,15 +27,18 @@ here:
   "limit": 10}}
 ```
 
-The scan lists `score` in `filter_columns` and `id` in `late_columns`.
-The engine needs the score to decide which rows qualify. It can defer
-reading the ID. The order still matters. Stopping at the first ten
-qualifying rows in storage order could miss the winner.
+Because `score` determines qualification, it appears in `filter_columns`,
+while `id` is deferred to `late_columns` until after filtering. The sort order
+remains required: stopping at the first ten qualifying rows in storage order
+would miss higher-scoring rows stored later.
 
-### Did the index help?
+<a id="did-the-index-help"></a>
 
-`EXPLAIN ANALYZE` runs the query and adds an `analyze` object to the same
-plan. Add a second row to the scores table in a file catalog:
+### Measuring index usage with `EXPLAIN ANALYZE`
+
+`EXPLAIN ANALYZE` executes the statement and attaches an `analyze` object to
+the JSON plan. Adding a row and creating a secondary index on a file catalog
+illustrates how the planned and runtime access paths diverge:
 
 ```sql
 INSERT INTO scores (id, score) VALUES (2, 55);
@@ -44,7 +48,7 @@ EXPLAIN ANALYZE SELECT id FROM scores WHERE score = 55;
 EXPLAIN ANALYZE SELECT id FROM scores WHERE id = 2;
 ```
 
-These fields of the three `analyze` objects answer the question:
+The resulting `analyze` objects compare as follows:
 
 | Field | No index | With `by_score` | `WHERE id = 2` |
 | --- | --- | --- | --- |
@@ -55,18 +59,17 @@ These fields of the three `analyze` objects answer the question:
 | `index_lookups` | 0 | 1 | 0 |
 | `rows` (returned) | 1 | 1 | 1 |
 
-The planned path names a choice the engine makes at run time, and
-`actual_access_path` says which side it took.
+`access_path` reflects the adaptive choice compiled into the plan, while
+`actual_access_path` records the branch actually executed.
 
-A memory session reports less. Its plans say `"scope": "logical"`,
-the planned path is named from the shape of the predicate alone
-(`adaptive-posting-or-scan` for the equality above, with or without the
-index), and `analyze` reports `"actual_access_path": "temp-scan"` with
-zero scan and index counters. Measure index questions on a file catalog.
+Memory sessions report less detail: plans carry `"scope": "logical"`, name the
+planned path purely from predicate shape (`adaptive-posting-or-scan` for the
+equality above regardless of whether an index exists), and report
+`"actual_access_path": "temp-scan"` with zero scan and index counters. Evaluate
+index selection against a file catalog instead.
 
-A cluster answers in a different form, as text lines from the gateway's
-distributed planner. The first statement on a one-shard development
-cluster:
+On a cluster, `EXPLAIN` emits text from the gateway's distributed planner. On
+a one-shard development cluster, the first query above prints:
 
 ```text
 remote-query private=1 [singleton/1] score-cost={startup=1.000 cpu=1000.000 io=128000.000 net=0.000 memory=128000}
@@ -74,27 +77,27 @@ Route: Scatter, Shards: 1, Scatter: UnknownRoute
 Fingerprint: 00000000000000000000000000000000
 ```
 
-`EXPLAIN ANALYZE` there appends one line. On an empty table it was
-`Actual Rows: 0, Shards Fanned: 1, Execution Time: 0.300 ms`.
+`EXPLAIN ANALYZE` appends one execution summary line; on an empty table this
+reads `Actual Rows: 0, Shards Fanned: 1, Execution Time: 0.300 ms`.
 
 ## Execution pipeline
 
-1. Compile the statement into an immutable plan. Bind values for this run.
-2. Pin the source view and choose an access path using the indexes
-   available on that generation.
-3. Check predicates against candidate rows. Read the remaining columns
-   needed for output and other operators.
-4. Apply the required joins, grouping, windows and ordering. Enforce
-   the final offset and limit.
-5. Consume the result and release it. With the [Go query API](../api/query.md),
-   give each concurrent caller its own `Exec`. The workspace owns the
-   lifetime of reusable result buffers and snapshot references.
+1. Compile the statement into an immutable plan and bind parameters for this
+   invocation.
+2. Pin the source view and select an access path from the indexes present in
+   that generation.
+3. Evaluate filter predicates on candidate rows, then decode the remaining
+   columns required by output expressions and downstream operators.
+4. Execute joins, grouping, windows, ordering, offset, and limit.
+5. Consume and release the result. With the [Go query API](../api/query.md),
+   assign each concurrent caller its own `Exec`, since the workspace owns the
+   reusable result buffers and snapshot references.
 
-For a columnar scan, the [projection binder](../../query/columnar_projection.go)
-maps field names to batch slots. Two expressions reading the same column
-share a slot. With at least 16 fields and 16 references, the binder builds
-a reusable lookup table of integer positions. A 512-column schema uses
-4 KiB for this table. Schemas above 65,535 columns use linear lookup.
+For columnar scans, the [projection binder](../../query/columnar_projection.go)
+maps field names to batch slots so duplicate references share one slot. Once a
+query involves at least 16 fields and 16 references, it constructs a reusable
+integer lookup table (4 KiB for a 512-column schema); schemas exceeding 65,535
+columns fall back to linear lookup.
 
 ## Access paths
 
@@ -108,163 +111,143 @@ a reusable lookup table of integer positions. A 512-column schema uses
 
 ## Relational operators and `EXPLAIN`
 
-`Query.Explain()` shows the logical plan as JSON. SQL `EXPLAIN` can
-include source information. `EXPLAIN ANALYZE` executes the query and
-reports measured work. Compare `rows_scanned` with `rows`, as in
-[the table above](#did-the-index-help), before deciding whether an index
-helped.
+`Query.Explain()` prints the logical plan as JSON, SQL `EXPLAIN` adds source
+information when available, and `EXPLAIN ANALYZE` runs the query and records
+measured counts; compare `rows_scanned` against `rows` (as in
+[the table above](#did-the-index-help)) to verify index selectivity.
 
-- A builder join without an alias tests for existence. A builder query
-  can have at most one join that produces multiple matches per input.
-  SQL supports inner, left, right, full and cross joins, `USING` and a
-  bounded set of `ON` expressions.
-- Decimal aggregates have a separate 16 MiB default budget for exact
-  state. `STRING_AGG`, `ARRAY_AGG`, JSON and boolean aggregates,
-  `DISTINCT`, `FILTER` and `DISTINCT ON` reuse execution storage.
-  [Allocation tests](../../query/sql_agg_ext_test.go) cover specific
-  warmed queries.
-- Materializing common table expressions consumes intermediate space.
-  View expansion allows 32 levels and 1,024 references. Recursion stops
-  at 1 GiB of rows.
+- Builder joins without an alias perform existence checks, and a builder query
+  accepts at most one join that emits multiple matches per input row. SQL
+  supports inner, left, right, full, and cross joins, `USING`, and a bounded
+  set of `ON` expressions.
+- Decimal aggregates carry a separate 16 MiB default budget for exact state,
+  while `STRING_AGG`, `ARRAY_AGG`, JSON and boolean aggregates, `DISTINCT`,
+  `FILTER`, and `DISTINCT ON` reuse execution storage (covered by
+  [allocation tests](../../query/sql_agg_ext_test.go) for warmed queries).
+- Materializing CTEs consumes intermediate space; view expansion is capped at
+  32 levels and 1,024 references, and recursive evaluation stops at 1 GiB of
+  rows.
 
 ## Distributed execution
 
-The gateway pins a catalog version to locate shards. An equality filter
-on a distribution key can eliminate entire shards. When every group
-belongs to one shard, that shard can finish its groups. Otherwise the
-gateway combines partial results. A bounded heap can retain the best
-candidates for an ordered page. See the [distributed optimizer](../distributed-optimizer.md)
-for how placement changes the cost of the same query.
+The gateway pins a catalog generation to locate shards. Equality filters on a
+distribution key prune non-matching shards; when every group maps to a single
+shard, that shard completes aggregation locally, and otherwise the gateway
+merges partial states. Ordered pagination can retain only top candidates in a
+bounded heap. See the [distributed optimizer](../distributed-optimizer.md) for
+how placement shapes query cost.
 
 ### Two cluster read paths
 
-A cluster `SELECT` runs on one of two paths.
+Every cluster `SELECT` executes on one of two paths:
 
-1. **Pushed-down plan.** Each shard runs the statement, or its partial
-   aggregate, against one data cut and replies once. The gateway merges
-   the replies: a k-way merge for `ORDER BY`, a partial-state merge for
-   groups, and the [coordinator](../../gateway/coordinator_query.go) for
-   joins and nested statements. A reply that outgrows its tier continues
-   as a [shard cursor](#shard-cursors). Each RPC attempt is
-   bounded by the statement's execution deadline plus the transport
-   timeout. Over `pgwire`, that deadline is what remains of
-   `statement_timeout`. Without one, a read has no deadline and streams
-   for as long as its client keeps reading.
-2. **Snapshot stream.** A read-only transaction reads at one read cut
-   across every shard, and the gateway pages rows through the local
-   operators:
-   - table pages of 1,024 keys, reached from 32 for replayed join inputs;
+1. **Pushed-down plan.** Each shard evaluates the statement (or its partial
+   aggregate) against a single data cut and sends one reply. The gateway
+   combines replies via a k-way merge for `ORDER BY`, partial-state merging
+   for grouping, or the [coordinator](../../gateway/coordinator_query.go) for
+   joins and nested queries; replies outgrowing their tier continue as
+   [shard cursors](#shard-cursors). Each RPC attempt is bounded by the
+   statement's execution deadline plus transport timeout. Over `pgwire`, that
+   deadline is the remaining `statement_timeout`; without one, a read has no
+   deadline and streams as long as the client consumes rows.
+2. **Snapshot stream.** A read-only transaction reads a single cut across all
+   shards while the gateway streams rows through local operators:
+   - table pages of 1,024 keys (starting from 32 for replayed join inputs);
    - spilling sorts and spilling groups;
-   - a [Grace hash join](../reference/sql.md#hash-two-table-equi-joins)
-     for two-table equi-joins, and page replay for other joins;
+   - a [Grace hash join](../reference/sql.md#hash-two-table-equi-joins) for
+     two-table equi-joins, and page replay for other joins;
    - paged windows.
 
-   A transaction's scan page is a leader SQL read too. It carries the
-   remaining `statement_timeout`, or no deadline, and the shard bounds
-   its execution against that. The RF3 attempt timeout (5 s by default)
-   covers only transport and admission around the read. A page that is
-   still making progress on a loaded shard is therefore never cut at a
-   fixed age and retried from the start. The read is still abandoned
-   when its connection fails or when another member proves a newer
-   leadership term. It is also abandoned when the leader stops
-   answering liveness probes. While such a read is outstanding, each
-   leader-watch sweep also probes the leader. After two consecutive
-   missed probes, the read is aborted and retried through discovery. A
-   stalled or partitioned leader that keeps its term therefore cannot
-   hold a read with no `statement_timeout` forever.
+   Each scan page runs as a leader SQL read carrying the remaining
+   `statement_timeout` (or no deadline), while the RF3 attempt timeout (5 s by
+   default) covers only transport and admission around the read so a page
+   making progress on a loaded shard is never cancelled at a fixed age and
+   restarted. Reads still abort on connection failure, proof of a newer
+   leadership term, or missed liveness probes: each leader-watch sweep probes
+   the leader while a read is in flight, aborting and retrying via discovery
+   after two consecutive misses so a stalled or partitioned leader keeping its
+   term cannot hang an unbounded read forever. Because the stream holds only
+   its current page and operator state, it has no row or byte cap; read-only
+   transactions retain no read set.
 
-   The stream retains only its current page and operator state, so its
-   result has no row or byte cap. A read-only transaction keeps no read
-   set.
-
-Statements inside a transaction stream when their shape allows it. An
-autocommit statement runs the pushed-down plan first, because that path
-uses shard indexes and partial aggregation. If that plan's reply or
-result exceeds its fixed bound, the statement continues on the stream
-before any row reaches the client.
+Statements inside explicit transactions stream whenever their shape allows.
+Autocommit statements try the pushed-down plan first to exploit shard indexes
+and partial aggregation, escalating to the snapshot stream before emitting any
+row to the client if the reply or result exceeds its fixed bound.
 
 ### Merging temporary files
 
-When a file query sorts more rows than fit in memory, it writes sorted
-runs. An intermediate merge keeps one current row per input. It validates
-the row, compares its sort keys and copies the original encoded frame to
-the output before reusing the input buffer. A run left alone at the end
-of a merge pass goes straight to the next pass.
+File queries whose sort inputs exceed memory spill sorted runs. Intermediate
+merges retain one current row per input run, validate each row, compare sort
+keys, and copy the original encoded frame to the output before reusing the
+input buffer; a lone trailing run advances directly to the next pass.
 
-For grouped queries, the merge keeps the current key alive while it
-combines partial counts, sums and extrema from other runs. It releases
-the numeric memory reservation for each consumed partial group. A
-`LIMIT` can also discard groups from the result heap. Only groups that
-enter that heap need their keys and values copied out of the input.
+Grouped merges keep the current key alive while folding partial counts, sums,
+and extrema across runs, releasing each consumed partial group's numeric
+memory reservation immediately. Under a `LIMIT`, groups evicted from the
+result heap never need their keys or values copied out of the input frame.
 
-For an ordered file query the executor counts rows as it consumes the
-source batches. The final merge reserves space for the result columns
-after applying the row limit and checking the budget. It copies projected
-cells straight into those columns before reusing the input frame. Sort
-keys stay with the merge readers. A complete merge rejects a row count
-that differs from the source.
-
-Materialized results still need memory for every returned cell. Grouped
-queries also keep a temporary set of candidate groups until the result
-owns its values. The executor clears those references before returning.
+For ordered file queries, the executor counts rows while consuming source
+batches. The final merge reserves result-column storage after applying the
+limit and checking budgets, copying projected cells directly into those
+columns before reusing the input frame while sort keys stay with the merge
+readers; a completed merge rejects any row-count mismatch against the source.
+Materialized results still require memory for all returned cells, and grouped
+queries hold a temporary candidate set until the result owns its values,
+clearing those references before return.
 
 ### Shard cursors
 
-Local procedure cursors and replicated reads share the rules for choosing
-a single-table scan, ordered scan, grouped aggregate or window. For example,
-a scan can project `n + 2` on each page. An aggregate inside a `CASE`
-condition needs the complete group before evaluating that condition.
-Each reader also checks whether it can preserve its snapshot across pages.
-These rules apply within one input and do not guarantee that the gateway
-can combine results from several shards incrementally.
+Local procedure cursors and replicated reads share the eligibility rules for
+single-table scans, ordered scans, grouped aggregates, and windows (for
+instance, projecting `n + 2` per page is streamable, whereas an aggregate
+inside `CASE` requires the complete group first). Each reader also verifies
+whether its snapshot stays pinned across pages; these rules apply within one
+input and do not guarantee incremental cross-shard merging.
 
-A shard serves a large reply in pages from one cursor. The statement
-first runs on the ordinary executor, with shard indexes and cached plans,
-within its reply tier and without spilling. A reply that fits returns
-whole. If the result outgrows the tier, or a sort, group or join would
-spill, the shard reopens the statement as a cursor on the same data cut.
-The cursor replies with a page of about 1 MiB and an ID. The gateway asks for each next
-page only after it has consumed the previous one, so the shard never
-runs ahead of the client.
+Large shard replies stream from a server-side cursor. A statement initially
+runs on the standard executor (using shard indexes and cached plans) within
+its reply tier without spilling. Replies that fit return whole; if the reply
+outgrows its tier or an operator would spill, the shard reopens the statement
+as a cursor at the same data cut and emits pages of roughly 1 MiB alongside a
+cursor ID. The gateway fetches the next page only after consuming the previous
+one so the shard never runs ahead of the client.
 
-- **Resumable shapes.** A single-table scan with filters, projections,
-  `LIMIT` and `OFFSET` resumes from the last primary key it read. An
-  `ORDER BY` feeds a spilling sort, and simple groups feed spilling
-  partial groups. Other shapes keep the one-reply path and its bound.
-- **State.** A cursor holds its data cut, which pins the snapshot it
-  reads, its operator state and a node memory reservation. Between pages
-  it gives back its read admission slot. It holds no goroutine.
-- **Expiry.** A cursor expires after 30 seconds idle. The shard checks
-  expiry on each cursor request and shares one timer across the registry
-  so abandoned cursors release their memory even if traffic stops. The
-  timer never expires a cursor while it is serving a page.
-- **Lost cursors.** A step reaches the replica and serving fence that
-  opened its cursor. If that replica stopped, lost leadership or expired
-  the cursor, the step fails with `40001`. The gateway has not yet
-  released any of the statement's rows, so it restarts the statement on a
-  new cut.
-- **Release.** The gateway sends a close to the same replica when the
-  consumer stops, the statement is canceled or a page request fails.
-  A shard that can identify the cursor releases its query charge even
-  when it refuses the request under memory pressure. If a page is still
-  running, the shard releases the cursor when that page finishes. Memory
-  pressure returns `53200` and client cancellation returns `57014`.
-  Close and error replies carry the same replica state as the pinned
-  read. If the cursor is gone and the replica cannot confirm the
-  original serving fence, it reports the source as unavailable.
-- **Streaming to the client.** When the client can take rows in batches,
-  a scatter read that the gateway only concatenates or merges by
-  `ORDER BY` returns a stream: each batch holds 1,024 merged rows, and a
-  shard's next page is requested only when the merge has used up its
-  current one. A single-shard read streams once its first reply shows
-  more pages, so a point read pays nothing extra.
+- **Resumable shapes.** Single-table scans with filters, projections, `LIMIT`,
+  and `OFFSET` resume from the last primary key read; `ORDER BY` feeds a
+  spilling sort, and simple groups feed spilling partial groups. Other shapes
+  retain the single-reply path and its bound.
+- **State.** A cursor holds its pinned data cut, operator state, and node
+  memory reservation, releasing its read admission slot between pages and
+  holding no goroutine.
+- **Expiry.** Cursors expire after 30 seconds idle. Shards check expiry on each
+  cursor request and share one timer across the registry so abandoned cursors
+  reclaim memory even when traffic stops; the timer never expires a cursor
+  currently serving a page.
+- **Lost cursors.** Requests route to the exact replica and serving fence that
+  opened the cursor. If that replica restarted, lost leadership, or expired the
+  cursor, the step fails with `40001`, and because no rows have reached the
+  client yet, the gateway restarts the statement at a fresh cut.
+- **Release.** The gateway sends a close when the consumer finishes, the
+  statement cancels, or a page fetch fails. A shard that identifies the cursor
+  releases its query charge even when refusing under memory pressure (deferring
+  release if a page is still active). Memory pressure returns `53200` and
+  client cancellation returns `57014`. Close and error replies carry the same
+  replica state as the pinned read, or report the source unavailable if the
+  cursor is gone and the replica cannot confirm the original serving fence.
+- **Streaming to the client.** When the client accepts batched rows, a scatter
+  read that the gateway only concatenates or merges by `ORDER BY` returns a
+  stream yielding 1,024 merged rows per batch and requesting each shard's next
+  page only when its current page is exhausted. Single-shard reads switch to
+  streaming once the first reply indicates additional pages, adding no overhead
+  to point reads.
 
 ### Probe results
 
-`TestClusterLargeQueryProbe` loads 120,000 rows into `big` and 50,000
-into `dim` on a three-node development cluster, then runs each shape as
-an autocommit statement over `pgwire`. Before shard cursors and
-streaming, these were the results:
+`TestClusterLargeQueryProbe` loads 120,000 rows into `big` and 50,000 into `dim`
+on a three-node development cluster and runs each shape as an autocommit
+statement over `pgwire`. Before and after introducing shard cursors and
+streaming:
 
 | Shape | Before | After |
 | --- | --- | --- |
@@ -277,50 +260,45 @@ streaming, these were the results:
 | `GROUP BY g ORDER BY g` | `57014` after 5.4 s | `57014` after 5.2 s |
 | Window, joins, `UNION`, `IN (SELECT ...)` | `54000` or `57014` | `54000` or `57014` |
 
-The shapes that still fail are listed below.
-
-Inside `BEGIN READ ONLY`, every shape failed with `57014` after 5 to
-15 s. Each snapshot page asks every shard for the next 1,024 primary keys
-after the last one read. A replica that owns only part of the table's
-placement scanned and sorted all its rows for every page and synced each
-sort run to disk, so one page outgrew the 5 s RF3 attempt timeout. Such a
-replica now seeks the primary-key span and drops the keys it does not own,
-and sort runs are never synced. Nine of the thirteen shapes now complete
-in 6 to 27 s. `GROUP BY g ORDER BY g`, both joins and the `IN` subquery
-still fail with `54000`: the gateway's operators exceed a fixed workspace
-or result bound instead of spilling.
+Inside `BEGIN READ ONLY`, every shape previously failed with `57014` after 5 to
+15 seconds because each snapshot page requested the next 1,024 primary keys
+and partial-placement replicas scanned and sorted all local rows per page
+while syncing each sort run to disk, exceeding the 5 s RF3 attempt timeout.
+Those replicas now seek the primary-key span and skip unowned keys, and sort
+runs are no longer synced. Nine of the thirteen shapes now complete in 6 to 27
+seconds, while `GROUP BY g ORDER BY g`, both joins, and the `IN` subquery
+still fail with `54000` because gateway operators exceed fixed workspace or
+result bounds instead of spilling.
 
 ### Remaining gaps
 
-These gaps keep cluster execution from being bounded by memory alone.
-Each was measured by `TestClusterLargeQueryProbe` in
-[integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go).
+The following gaps prevent cluster execution from being bounded purely by
+memory, as measured by `TestClusterLargeQueryProbe` in
+[integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go):
 
-- **Some merged results are still collected.** Aggregates, groups,
-  `DISTINCT` and full-text plans still collect the merged result under
-  the gateway's row and byte caps. A larger result falls back to the
-  snapshot stream, which ships whole documents and filters at the
-  gateway.
-- **Mid-stream failover is not resumed.** If a replica that holds a
-  cursor stops after rows have reached the client, the statement fails
-  with `40001`.
-- **Some shapes do not stream.** `DISTINCT`, set operations, subqueries
-  and CTEs run only on the coordinator, which copies every input relation
-  into gateway memory.
-- **No repartitioning between shards.** Joins and groups across groups
-  are evaluated at the gateway. The exchange mailboxes serve only grouped
+- **Some merged results are still collected.** Aggregates, groups, `DISTINCT`,
+  and full-text plans still collect the merged result under gateway row and
+  byte caps, falling back to the snapshot stream (which ships whole documents
+  and filters at the gateway) when exceeded.
+- **Mid-stream failover is not resumed.** If a replica holding a cursor stops
+  after rows have been sent to the client, the statement fails with `40001`.
+- **Some shapes do not stream.** `DISTINCT`, set operations, subqueries, and
+  CTEs run exclusively on the coordinator, copying every input relation into
+  gateway memory.
+- **No repartitioning between shards.** Joins and groups spanning multiple
+  groups execute at the gateway; exchange mailboxes handle only grouped
   aggregates.
-- **Read-write scans track individual keys.** The coordinator spills large
-  read sets to disk. A [regression test](../../internal/distributedtxn/interactive_wide_test.go)
-  checks a conflict on key 65,537. This test exercises the coordinator
-  with an in-memory participant. It does not qualify every RF3 SQL plan.
+- **Read-write scans track individual keys.** The coordinator spills large read
+  sets to disk. A [regression test](../../internal/distributedtxn/interactive_wide_test.go)
+  verifies a conflict on key 65,537 against an in-memory participant; it does
+  not qualify every RF3 SQL plan.
 
 ## Limitations
 
-Local execution uses rules and adapts to the source. The distributed
-gateway also compares costs across equivalent plans. In either case,
-[resource limits](../reference/limits.md) apply to individual kinds of
-work. Monitor process memory separately.
+Local execution applies rule-based choices adapted to the storage source,
+while the distributed gateway compares costs across equivalent plans. In both
+modes, [resource limits](../reference/limits.md) apply independently per
+category, so process memory must be monitored separately.
 
 ## Tests that pin this design
 
