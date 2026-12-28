@@ -127,6 +127,7 @@ type Ring struct {
 	writeVectorBusy      bool
 	writeVectorSupported bool
 	readArena            []byte
+	wakeDrainBuf         [8]byte
 }
 
 // Open constructs and maps a ring, then probes the exact operations needed by

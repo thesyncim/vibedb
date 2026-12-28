@@ -121,7 +121,7 @@ type target struct{ name, dir, pkg, output, roots, files string }
 
 var targets = []target{
 	{"bootstrap", "cmd/vibedb", "main", "cluster_dev_wire_generated.go", "devPrepareNodeManifest devReplicaControlManifest devClusterManifest devPolicy devTableInventory devCatalogGenesisPlan", "cluster_dev.go cluster_dev_types.go cluster_dev_node.go cluster_dev_tables.go cluster_dev_catalog_genesis.go"},
-	{"catalog", "gateway", "gateway", "catalog_wire_generated.go", "persistedCatalog", "catalog.go replicated_table.go replicated_table_retirement.go replicated_catalog.go replicated_request_ledger_catalog.go replicated_split_origin.go"},
+	{"catalog", "gateway", "gateway", "catalog_wire_generated.go", "persistedCatalog", "catalog.go replicated_table.go replicated_table_retirement.go replicated_catalog.go replicated_catalog_persist.go replicated_request_ledger_catalog.go replicated_split_origin.go"},
 }
 
 func lookupTarget(name string) (target, bool) {

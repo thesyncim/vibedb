@@ -138,8 +138,9 @@ func (v *ByteVec) growData(add int) {
 	if newCap < 64 {
 		newCap = 64
 	}
-	if uint64(newCap) > math.MaxUint32 {
-		newCap = math.MaxUint32
+	const maxByteVecCap = min(uint64(math.MaxUint32), uint64(math.MaxInt))
+	if uint64(newCap) > maxByteVecCap {
+		newCap = int(maxByteVecCap)
 	}
 	v.reallocData(newCap)
 }

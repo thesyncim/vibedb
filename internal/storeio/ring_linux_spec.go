@@ -3,7 +3,6 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -773,16 +772,18 @@ func (*Ring) openWakeEventFD() (int, error) {
 	return unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 }
 
+// wakeEventFDValue is the immutable little-endian uint64(1) payload written
+// to eventfds (all build-tagged Linux arches here are little-endian). Keeping
+// it out of stack locals avoids heap escapes under -race.
+var wakeEventFDValue = [8]byte{1}
+
 func (*Ring) signalWakeEventFD(fd int) {
-	var one [8]byte
-	binary.LittleEndian.PutUint64(one[:], 1)
-	_, _ = unix.Write(fd, one[:])
+	_, _ = unix.Write(fd, wakeEventFDValue[:])
 }
 
-func (*Ring) drainWakeEventFD(fd int) {
-	var buf [8]byte
+func (r *Ring) drainWakeEventFD(fd int) {
 	for {
-		n, err := unix.Read(fd, buf[:])
+		n, err := unix.Read(fd, r.wakeDrainBuf[:])
 		if n <= 0 || err != nil {
 			return
 		}
