@@ -468,15 +468,15 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	if flags&binFlagBinaryResult == 0 {
 		fmts = textFormatSlice[:]
 	}
-	if dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer); ok && len(stmt.directColOIDs) != 0 &&
-		(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
+	if stmt.directWriter != nil && len(stmt.directColOIDs) != 0 &&
+		(stmt.directSeqParamCount < 0 || int(stmt.directSeqParamCount) == nParams) {
 		base := s.w.out[:0]
 		if cap(base) < binReplyHdrLen {
 			base = make([]byte, binReplyHdrLen, 256)
 		} else {
 			base = base[:binReplyHdrLen]
 		}
-		written, rows, handled, err := dw.WriteDirectPGv3Int64(
+		written, rows, handled, err := stmt.directWriter.WriteDirectPGv3Int64(
 			s.operationContext(),
 			base,
 			stmt.directColOIDs,
@@ -536,6 +536,91 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	return werr == nil
 }
 
+// drainBinaryInlineFrames executes consecutive complete VDB1 binOpExecInt64
+// read-only SELECT frames directly on the reactor goroutine into dst, hoisting
+// session idle checks, operation context, and repeated stmtID metadata across
+// pipelined batches.
+func (s *session) drainBinaryInlineFrames(in, dst []byte) ([]byte, int) {
+	if len(in) < binExecReq1Len || in[0] != binOpExecInt64 {
+		return dst, 0
+	}
+	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle || s.notifyPending.Load() {
+		return dst, 0
+	}
+	ctx := s.operationContext()
+	stmts := s.binaryStmts
+	nStmts := uint32(len(stmts))
+	lastStmtID := ^uint32(0)
+	var (
+		lastDW   BackendDirectPGv3Int64Writer
+		lastOIDs []int32
+		lastSeq  int8
+	)
+	pos := 0
+	for len(in)-pos >= binExecReq1Len {
+		frame := in[pos:]
+		if frame[0] != binOpExecInt64 {
+			break
+		}
+		flags := frame[1]
+		nParams := int(binary.BigEndian.Uint16(frame[2:4]))
+		stmtID := binary.BigEndian.Uint32(frame[4:8])
+		if nParams > 2 || stmtID >= nStmts {
+			break
+		}
+		step := binExecReq1Len
+		var params [2]int64
+		params[0] = int64(binary.BigEndian.Uint64(frame[8:16]))
+		if nParams == 2 {
+			if len(frame) < binExecReq2Len {
+				break
+			}
+			step = binExecReq2Len
+			params[1] = int64(binary.BigEndian.Uint64(frame[16:24]))
+		}
+		if stmtID != lastStmtID {
+			stmt := stmts[stmtID]
+			if stmt == nil || stmt.directWriter == nil || len(stmt.directColOIDs) == 0 {
+				break
+			}
+			lastStmtID = stmtID
+			lastDW = stmt.directWriter
+			lastOIDs = stmt.directColOIDs
+			lastSeq = stmt.directSeqParamCount
+		}
+		if lastSeq >= 0 && int(lastSeq) != nParams {
+			break
+		}
+		fmts := binaryFormatSlice[:]
+		if flags&binFlagBinaryResult == 0 {
+			fmts = textFormatSlice[:]
+		}
+		baseLen := len(dst)
+		if cap(dst)-baseLen < binReplyHdrLen+64 {
+			break
+		}
+		written, rows, handled, werr := lastDW.WriteDirectPGv3Int64(
+			ctx,
+			dst[:baseLen+binReplyHdrLen],
+			lastOIDs,
+			fmts,
+			params,
+			nParams,
+			inlineRejectFlush,
+		)
+		if !handled || werr != nil {
+			dst = dst[:baseLen]
+			break
+		}
+		written[baseLen] = binStatusOK
+		binary.BigEndian.PutUint32(written[baseLen+1:baseLen+5], uint32(rows))
+		binary.BigEndian.PutUint32(written[baseLen+5:baseLen+9], uint32(len(written)-baseLen-binReplyHdrLen))
+		dst = written
+		pos += step
+	}
+	return dst, pos
+}
+
 // tryBinaryExecInline executes one complete VDB1 binOpExecInt64 read-only
 // SELECT directly on the reactor goroutine into dst with zero allocations and
 // zero bufio overhead.
@@ -563,21 +648,10 @@ func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int,
 		params[1] = int64(binary.BigEndian.Uint64(in[16:24]))
 	}
 	stmt := s.binaryStmts[stmtID]
-	if stmt == nil || stmt.runtime == nil || !stmt.runtime.ReturnsRows() || len(stmt.directColOIDs) == 0 {
+	if stmt == nil || stmt.directWriter == nil || len(stmt.directColOIDs) == 0 {
 		return dst, 0, false
 	}
-	if stmt.paramOrder != nil {
-		if len(stmt.paramOrder) != nParams {
-			return dst, 0, false
-		}
-		for i := range nParams {
-			if stmt.paramOrder[i] != i+1 {
-				return dst, 0, false
-			}
-		}
-	}
-	dw, isDirect := stmt.runtime.(BackendDirectPGv3Int64Writer)
-	if !isDirect {
+	if stmt.directSeqParamCount >= 0 && int(stmt.directSeqParamCount) != nParams {
 		return dst, 0, false
 	}
 	fmts := binaryFormatSlice[:]
@@ -588,10 +662,9 @@ func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int,
 	if cap(dst)-baseLen < binReplyHdrLen+64 {
 		return dst, 0, false
 	}
-	start := append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
+	written, rows, handled, werr := stmt.directWriter.WriteDirectPGv3Int64(
 		s.operationContext(),
-		start,
+		dst[:baseLen+binReplyHdrLen],
 		stmt.directColOIDs,
 		fmts,
 		params,
@@ -813,6 +886,31 @@ func (c *BinaryClient) ExecInt64(stmtID uint32, param int64, dst []byte) (uint32
 }
 
 func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
+	if peek, err := c.br.Peek(binReplyHdrLen); err == nil {
+		if avail := c.br.Buffered(); avail > len(peek) {
+			peek, _ = c.br.Peek(avail)
+		}
+		if peek[0] != binStatusOK {
+			_, _ = c.br.Discard(binReplyHdrLen)
+			return 0, dst, fmt.Errorf("pgwire binary exec error (status=%d)", peek[0])
+		}
+		rows := binary.BigEndian.Uint32(peek[1:5])
+		plen := int(binary.BigEndian.Uint32(peek[5:9]))
+		if len(peek) >= binReplyHdrLen+plen {
+			start := len(dst)
+			if cap(dst)-start < plen {
+				grown := make([]byte, start, start+plen)
+				copy(grown, dst)
+				dst = grown
+			}
+			dst = dst[:start+plen]
+			if plen > 0 {
+				copy(dst[start:], peek[binReplyHdrLen:binReplyHdrLen+plen])
+			}
+			_, _ = c.br.Discard(binReplyHdrLen + plen)
+			return rows, dst, nil
+		}
+	}
 	if _, err := io.ReadFull(c.br, c.hdrBuf[:]); err != nil {
 		return 0, dst, err
 	}
@@ -856,13 +954,62 @@ func (c *BinaryClient) ExecInt64Pipeline(stmtID uint32, ids []int64, dst []byte)
 		return 0, dst, err
 	}
 	var total uint64
-	for range ids {
-		rows, next, err := c.readOneReply(dst)
+	done := 0
+	for done < len(ids) {
+		if avail := c.br.Buffered(); avail < binReplyHdrLen {
+			if _, err := c.br.Peek(binReplyHdrLen); err != nil {
+				rows, next, rerr := c.readOneReply(dst)
+				if rerr != nil {
+					return total, next, rerr
+				}
+				total += uint64(rows)
+				dst = next
+				done++
+				continue
+			}
+		}
+		peek, err := c.br.Peek(c.br.Buffered())
 		if err != nil {
-			return total, next, err
+			return total, dst, err
+		}
+		off := 0
+		for done < len(ids) && len(peek)-off >= binReplyHdrLen {
+			hdr := peek[off:]
+			if hdr[0] != binStatusOK {
+				_, _ = c.br.Discard(off + binReplyHdrLen)
+				return total, dst, fmt.Errorf("pgwire binary exec error (status=%d)", hdr[0])
+			}
+			rows := binary.BigEndian.Uint32(hdr[1:5])
+			plen := int(binary.BigEndian.Uint32(hdr[5:9]))
+			step := binReplyHdrLen + plen
+			if len(hdr) < step {
+				break
+			}
+			start := len(dst)
+			if cap(dst)-start < plen {
+				grown := make([]byte, start, start+plen)
+				copy(grown, dst)
+				dst = grown
+			}
+			dst = dst[:start+plen]
+			if plen > 0 {
+				copy(dst[start:], hdr[binReplyHdrLen:step])
+			}
+			total += uint64(rows)
+			off += step
+			done++
+		}
+		if off > 0 {
+			_, _ = c.br.Discard(off)
+			continue
+		}
+		rows, next, rerr := c.readOneReply(dst)
+		if rerr != nil {
+			return total, next, rerr
 		}
 		total += uint64(rows)
 		dst = next
+		done++
 	}
 	return total, dst, nil
 }

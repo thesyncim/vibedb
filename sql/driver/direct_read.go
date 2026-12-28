@@ -2,7 +2,9 @@ package driver
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,9 +25,12 @@ type directRead struct {
 	epoch *catalogLayoutEpoch // the tables that it was planned for
 	table *durable.Table      // nil when the statement needs the executor
 
-	key   string
-	value sqlast.Operand // the key, unless there are bounds
-	cols  []string
+	key           string
+	value         sqlast.Operand // the key, unless there are bounds
+	valueKind     uint8          // directValue* classification of value
+	literalKeyLen uint8
+	literalKey    [16]byte
+	cols          []string
 
 	computed *computedArgs // the parameters that the statement computes
 
@@ -55,6 +60,11 @@ type directBound struct {
 }
 
 const (
+	directValueGeneral uint8 = iota
+	directValueParam0
+	directValueParam1
+	directValueLiteral
+
 	// directRangeBytes is how much of a reply is worth holding back until the
 	// rows turn out to be of one moment. The executor streams longer ones.
 	directRangeBytes = 32 << 10
@@ -62,6 +72,66 @@ const (
 	// moved its rows.
 	directRangeAttempts = 4
 )
+
+var directPow10 = [20]uint64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+}
+
+func writeDirectInt64TextAt(buf []byte, pos int, v int64) int {
+	out := buf[pos:]
+	if uint64(v) < 10000 {
+		if v < 10 {
+			out[0], out[1], out[2], out[3], out[4] = 0, 0, 0, 1, byte('0'+v)
+			return pos + 5
+		}
+		if v < 100 {
+			r := v * 2
+			out[0], out[1], out[2], out[3] = 0, 0, 0, 2
+			out[4], out[5] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+			return pos + 6
+		}
+		q := v / 100
+		r := (v - q*100) * 2
+		if q < 10 {
+			out[0], out[1], out[2], out[3] = 0, 0, 0, 3
+			out[4], out[5], out[6] = byte('0'+q), fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+			return pos + 7
+		}
+		p := q * 2
+		out[0], out[1], out[2], out[3] = 0, 0, 0, 4
+		out[4], out[5], out[6], out[7] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+		return pos + 8
+	}
+	u, sign := uint64(v), 0
+	if v < 0 {
+		u, sign = -u, 1
+	}
+	n := bits.Len64(u|1) * 1233 >> 12
+	if u >= directPow10[n] {
+		n++
+	}
+	n = max(n, 1) + sign
+	digits := out[4 : 4+n]
+	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(n)
+	if sign != 0 {
+		digits[0] = '-'
+	}
+	i := len(digits)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		u = q
+		i -= 2
+		digits[i], digits[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+	}
+	if u >= 10 {
+		digits[i-2], digits[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
+	} else {
+		digits[i-1] = byte('0' + u)
+	}
+	return pos + 4 + n
+}
 
 // directRead returns the plan of s for the current tables.
 func (s *stmt) directRead() *directRead {
@@ -177,6 +247,20 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 	}
 	d.key, d.cols, d.computed = key, cols, s.computed
 	if d.bounds == nil {
+		switch {
+		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 0:
+			d.valueKind = directValueParam0
+		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
+			d.valueKind = directValueParam1
+		default:
+			if lit, ok := extractVRS1Int64OperandRaw(d.value, [2]int64{}, 0); ok {
+				k := orderedkey.AppendInt64Ascending(d.literalKey[:0], lit)
+				if len(k) <= len(d.literalKey) {
+					d.valueKind = directValueLiteral
+					d.literalKeyLen = uint8(len(k))
+				}
+			}
+		}
 		if prev != nil && cap(prev.vals) >= len(cols) {
 			d.vals = prev.vals[:len(cols)]
 		} else {
@@ -252,13 +336,34 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	if d.bounds != nil {
 		return d.appendRange(dst, oids, formats, params, paramCount)
 	}
-	n, ok := d.integer(d.value, params, paramCount)
-	if !ok || len(oids) != len(d.cols) {
+	width := len(oids)
+	if width != len(d.cols) {
 		return dst, 0, false
 	}
-	var keyBuf [32]byte
-	key := orderedkey.AppendInt64Ascending(keyBuf[:0], n)
-	_, found, supported, err := d.table.ProjectPointFields(key, d.key, d.cols, d.vals, d.scratch)
+	var keyBuf [16]byte
+	var key []byte
+	switch d.valueKind {
+	case directValueParam0:
+		if paramCount < 1 {
+			return dst, 0, false
+		}
+		key = orderedkey.AppendInt64Ascending(keyBuf[:0], params[0])
+	case directValueParam1:
+		if paramCount < 2 {
+			return dst, 0, false
+		}
+		key = orderedkey.AppendInt64Ascending(keyBuf[:0], params[1])
+	case directValueLiteral:
+		key = d.literalKey[:d.literalKeyLen]
+	default:
+		n, valid := d.integer(d.value, params, paramCount)
+		if !valid {
+			return dst, 0, false
+		}
+		key = orderedkey.AppendInt64Ascending(keyBuf[:0], n)
+	}
+	vals := d.vals[:width]
+	_, found, supported, err := d.table.ProjectPointFields(key, d.key, d.cols, vals, d.scratch)
 	if err != nil {
 		return dst, 0, false
 	}
@@ -268,9 +373,69 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	if !found {
 		return dst, 0, true
 	}
-	out, start := pgv3enc.BeginDataRow(dst, uint16(len(oids)))
-	for i := range d.vals {
-		if out, ok = d.appendValue(out, &d.vals[i], oids[i], pgDirectFormatFor(formats, i)); !ok {
+	if width <= 8 && len(formats) <= 1 {
+		var fmtCode int16
+		if len(formats) == 1 {
+			fmtCode = formats[0]
+		}
+		start := len(dst)
+		perCol := 24
+		if fmtCode == 1 {
+			perCol = 12
+		}
+		need := 7 + width*perCol
+		if cap(dst)-start >= need {
+			buf := dst[:start+need]
+			buf[start] = 'D'
+			binary.BigEndian.PutUint16(buf[start+5:start+7], uint16(width))
+			pos := start + 7
+			if fmtCode == 0 {
+				for i := range width {
+					v := &vals[i]
+					if v.Kind == durable.PointFieldInt64 && oids[i] == pgDirectOIDInt8 {
+						pos = writeDirectInt64TextAt(buf, pos, v.IntVal)
+						continue
+					}
+					out = buf[:pos]
+					for j := i; j < width; j++ {
+						if out, ok = d.appendValue(out, &vals[j], oids[j], 0); !ok {
+							return dst, 0, false
+						}
+					}
+					if len(out)-start-1 > pgDirectMaxDataRowBytes {
+						return dst, 0, false
+					}
+					return pgv3enc.FinishDataRow(out, start), 1, true
+				}
+				binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(pos-start-1))
+				return buf[:pos], 1, true
+			}
+			for i := range width {
+				v := &vals[i]
+				if v.Kind == durable.PointFieldInt64 && oids[i] == pgDirectOIDInt8 {
+					buf[pos], buf[pos+1], buf[pos+2], buf[pos+3] = 0, 0, 0, 8
+					binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v.IntVal))
+					pos += 12
+					continue
+				}
+				out = buf[:pos]
+				for j := i; j < width; j++ {
+					if out, ok = d.appendValue(out, &vals[j], oids[j], 1); !ok {
+						return dst, 0, false
+					}
+				}
+				if len(out)-start-1 > pgDirectMaxDataRowBytes {
+					return dst, 0, false
+				}
+				return pgv3enc.FinishDataRow(out, start), 1, true
+			}
+			binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(pos-start-1))
+			return buf[:pos], 1, true
+		}
+	}
+	out, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range vals {
+		if out, ok = d.appendValue(out, &vals[i], oids[i], pgDirectFormatFor(formats, i)); !ok {
 			return dst, 0, false
 		}
 	}
@@ -456,6 +621,11 @@ func (d *directRead) appendValue(dst []byte, v *durable.PointFieldValue, oid int
 	case durable.PointFieldInt64:
 		if oid == pgDirectOIDFloat8 {
 			return appendPGDirectFloat64(dst, float64(v.IntVal), oid, format)
+		}
+		if oid == pgDirectOIDInt8 && format == 0 && cap(dst)-len(dst) >= 24 {
+			pos := len(dst)
+			end := writeDirectInt64TextAt(dst[:cap(dst)], pos, v.IntVal)
+			return dst[:end], true
 		}
 		return appendPGDirectInt64(dst, v.IntVal, oid, format)
 	case durable.PointFieldBool:
