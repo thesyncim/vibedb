@@ -521,84 +521,58 @@ func decimalSpellingInRange(raw []byte, lo, hi ALPDecimal, loIncl, hiIncl bool) 
 	return alpInFloatRange(f, loF, hiF, loIncl, hiIncl)
 }
 
-func decimalValInRange(m int64, sc uint8, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
-	cmp := func(a ALPDecimal, b ALPDecimal) int {
-		if a.Scale == b.Scale {
-			if a.Mant < b.Mant {
-				return -1
-			}
-			if a.Mant > b.Mant {
-				return 1
-			}
-			return 0
+func scaleDecimalMant(m int64, diff int) (int64, int) {
+	if diff <= alpMaxScale {
+		mult := alpIntPow10[diff]
+		if m >= 0 && m <= math.MaxInt64/mult {
+			return m * mult, 0
 		}
-		if a.Scale < b.Scale {
-			diff := int(b.Scale - a.Scale)
-			if diff <= alpMaxScale {
-				mult := alpIntPow10[diff]
-				if a.Mant >= 0 && a.Mant <= math.MaxInt64/mult {
-					am := a.Mant * mult
-					if am < b.Mant {
-						return -1
-					}
-					if am > b.Mant {
-						return 1
-					}
-					return 0
-				}
-				if a.Mant < 0 && a.Mant >= math.MinInt64/mult {
-					am := a.Mant * mult
-					if am < b.Mant {
-						return -1
-					}
-					if am > b.Mant {
-						return 1
-					}
-					return 0
-				}
-			}
-		} else {
-			diff := int(a.Scale - b.Scale)
-			if diff <= alpMaxScale {
-				mult := alpIntPow10[diff]
-				if b.Mant >= 0 && b.Mant <= math.MaxInt64/mult {
-					bm := b.Mant * mult
-					if a.Mant < bm {
-						return -1
-					}
-					if a.Mant > bm {
-						return 1
-					}
-					return 0
-				}
-				if b.Mant < 0 && b.Mant >= math.MinInt64/mult {
-					bm := b.Mant * mult
-					if a.Mant < bm {
-						return -1
-					}
-					if a.Mant > bm {
-						return 1
-					}
-					return 0
-				}
-			}
+		if m < 0 && m >= math.MinInt64/mult {
+			return m * mult, 0
 		}
-		af := float64(a.Mant) / alpPow10[a.Scale]
-		bf := float64(b.Mant) / alpPow10[b.Scale]
-		if af < bf {
-			return -1
-		}
-		if af > bf {
-			return 1
-		}
-		return 0
 	}
+	if m < 0 {
+		return 0, -1
+	}
+	return 0, 1
+}
+
+func cmpALPDecimal(a, b ALPDecimal) int {
+	switch {
+	case a.Scale == b.Scale:
+		return cmpInt64(a.Mant, b.Mant)
+	case a.Scale < b.Scale:
+		if am, dir := scaleDecimalMant(a.Mant, int(b.Scale-a.Scale)); dir == 0 {
+			return cmpInt64(am, b.Mant)
+		} else {
+			return dir
+		}
+	default:
+		if bm, dir := scaleDecimalMant(b.Mant, int(a.Scale-b.Scale)); dir == 0 {
+			return cmpInt64(a.Mant, bm)
+		} else {
+			return -dir
+		}
+	}
+}
+
+func cmpInt64(a, b int64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func decimalValInRange(m int64, sc uint8, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
 	cur := ALPDecimal{Mant: m, Scale: sc}
-	cl := cmp(cur, lo)
+	cl := cmpALPDecimal(cur, lo)
 	if cl < 0 || (!loIncl && cl == 0) {
 		return false
 	}
-	ch := cmp(cur, hi)
+	ch := cmpALPDecimal(cur, hi)
 	return ch < 0 || (hiIncl && ch == 0)
 }
 

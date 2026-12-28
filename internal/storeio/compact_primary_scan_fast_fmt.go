@@ -198,6 +198,16 @@ func writeFixedUint9Fast(dst []byte, v uint32) {
 	writeFixedUint8Fast(dst[1:], v-top*100_000_000)
 }
 
+func compactBitMask(width uint8) uint64 {
+	if width == 0 {
+		return 0
+	}
+	if width >= 64 {
+		return ^uint64(0)
+	}
+	return (uint64(1) << uint(width)) - 1
+}
+
 // scanCopyTiny is kept small so the Go compiler inlines short static JSON
 // fragments and key prefixes without calling scanCopyFast or runtime.memmove.
 func scanCopyTiny(dst, src []byte) int {

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -142,41 +141,7 @@ func (v *DictBSIView) upperBoundExclusive(target []byte, lo, hi int) int {
 	return lo
 }
 
-// BuildDictBSIInto builds a CRC32C-checked VBD1 block from vals/valid (len(valid)
-// may be 0 when all rows are non-null). Returns ErrVBD1HighCard if unique strings
-// exceed maxCard (DefaultDictBSIMaxCard when maxCard <= 0).
-func BuildDictBSIInto(dst []byte, vals [][]byte, valid []bool, maxCard int, sc *DictBSIScratch) ([]byte, error) {
-	if len(valid) != 0 && len(valid) != len(vals) {
-		return dst, errors.New("storeio: BuildDictBSIInto len(valid) != len(vals)")
-	}
-	if maxCard <= 0 {
-		maxCard = DefaultDictBSIMaxCard
-	}
-	if sc == nil {
-		sc = &DictBSIScratch{}
-	}
-
-	// Collect unique non-null byte slices directly via bytemap so build-time
-	// deduplication avoids string([]byte) conversions and per-entry copies.
-	sc.dictMap.Reset()
-	if sc.dictMap.SlotCount() == 0 && len(vals) > 0 {
-		sc.dictMap.Reserve(min(len(vals), 64))
-	}
-	allNonNull := len(valid) == 0
-	for i, s := range vals {
-		if !allNonNull && !valid[i] {
-			continue
-		}
-		if sc.dictMap.Has(s) {
-			continue
-		}
-		if sc.dictMap.Len() >= maxCard {
-			return dst, ErrVBD1HighCard
-		}
-		sc.dictMap.Put(s, 0)
-	}
-
-	// Sort lexicographically and assign order-preserving IDs 0..card-1.
+func finalizeDictMap(sc *DictBSIScratch) ([][]byte, int) {
 	unique := sc.unique[:0]
 	sc.dictMap.Iterate(func(k []byte, _ int32) bool {
 		unique = append(unique, k)
@@ -191,7 +156,49 @@ func BuildDictBSIInto(dst []byte, vals [][]byte, valid []bool, maxCard int, sc *
 		dataLen += len(s)
 	}
 	sc.unique = unique
+	return unique, dataLen
+}
 
+func buildDictBSIGeneric[S []byte | string](dst []byte, vals []S, valid []bool, maxCard int, sc *DictBSIScratch, fnName string) ([]byte, error) {
+	if len(valid) != 0 && len(valid) != len(vals) {
+		return dst, errors.New("storeio: " + fnName + " len(valid) != len(vals)")
+	}
+	if maxCard <= 0 {
+		maxCard = DefaultDictBSIMaxCard
+	}
+	if sc == nil {
+		sc = &DictBSIScratch{}
+	}
+	sc.dictMap.Reset()
+	if sc.dictMap.SlotCount() == 0 && len(vals) > 0 {
+		sc.dictMap.Reserve(min(len(vals), 64))
+	}
+	allNonNull := len(valid) == 0
+	for i, s := range vals {
+		if !allNonNull && !valid[i] {
+			continue
+		}
+		var has bool
+		switch v := any(s).(type) {
+		case []byte:
+			has = sc.dictMap.Has(v)
+		case string:
+			has = sc.dictMap.HasString(v)
+		}
+		if has {
+			continue
+		}
+		if sc.dictMap.Len() >= maxCard {
+			return dst, ErrVBD1HighCard
+		}
+		switch v := any(s).(type) {
+		case []byte:
+			sc.dictMap.Put(v, 0)
+		case string:
+			sc.dictMap.PutString(v, 0)
+		}
+	}
+	unique, dataLen := finalizeDictMap(sc)
 	if cap(sc.idBuf) < len(vals) {
 		sc.idBuf = make([]int64, len(vals))
 	}
@@ -201,69 +208,26 @@ func BuildDictBSIInto(dst []byte, vals [][]byte, valid []bool, maxCard int, sc *
 		if !allNonNull && !valid[i] {
 			continue
 		}
-		id, _ := sc.dictMap.Get(s)
+		var id int32
+		switch v := any(s).(type) {
+		case []byte:
+			id, _ = sc.dictMap.Get(v)
+		case string:
+			id, _ = sc.dictMap.GetString(v)
+		}
 		ids[i] = int64(id)
 	}
-
 	return buildDictBSIFromSorted(dst, unique, dataLen, ids, valid, sc)
+}
+
+// BuildDictBSIInto builds a CRC32C-checked VBD1 block from vals/valid.
+func BuildDictBSIInto(dst []byte, vals [][]byte, valid []bool, maxCard int, sc *DictBSIScratch) ([]byte, error) {
+	return buildDictBSIGeneric(dst, vals, valid, maxCard, sc, "BuildDictBSIInto")
 }
 
 // BuildDictBSIFromStringsInto builds a VBD1 block from []string values.
 func BuildDictBSIFromStringsInto(dst []byte, vals []string, valid []bool, maxCard int, sc *DictBSIScratch) ([]byte, error) {
-	if len(valid) != 0 && len(valid) != len(vals) {
-		return dst, errors.New("storeio: BuildDictBSIFromStringsInto len(valid) != len(vals)")
-	}
-	if maxCard <= 0 {
-		maxCard = DefaultDictBSIMaxCard
-	}
-	if sc == nil {
-		sc = &DictBSIScratch{}
-	}
-	sc.dictMap.Reset()
-	if sc.dictMap.SlotCount() == 0 && len(vals) > 0 {
-		sc.dictMap.Reserve(min(len(vals), 64))
-	}
-	allNonNull := len(valid) == 0
-	for i, s := range vals {
-		if !allNonNull && !valid[i] {
-			continue
-		}
-		if sc.dictMap.HasString(s) {
-			continue
-		}
-		if sc.dictMap.Len() >= maxCard {
-			return dst, ErrVBD1HighCard
-		}
-		sc.dictMap.PutString(s, 0)
-	}
-	unique := sc.unique[:0]
-	sc.dictMap.Iterate(func(k []byte, _ int32) bool {
-		unique = append(unique, k)
-		return true
-	})
-	slices.SortFunc(unique, bytes.Compare)
-	dataLen := 0
-	for id, s := range unique {
-		if p, ok := sc.dictMap.GetPtr(s); ok {
-			*p = int32(id)
-		}
-		dataLen += len(s)
-	}
-	sc.unique = unique
-
-	if cap(sc.idBuf) < len(vals) {
-		sc.idBuf = make([]int64, len(vals))
-	}
-	ids := sc.idBuf[:len(vals)]
-	clear(ids)
-	for i, s := range vals {
-		if !allNonNull && !valid[i] {
-			continue
-		}
-		id, _ := sc.dictMap.GetString(s)
-		ids[i] = int64(id)
-	}
-	return buildDictBSIFromSorted(dst, unique, dataLen, ids, valid, sc)
+	return buildDictBSIGeneric(dst, vals, valid, maxCard, sc, "BuildDictBSIFromStringsInto")
 }
 
 func buildDictBSIFromSorted(dst []byte, unique [][]byte, dataLen int, ids []int64, valid []bool, sc *DictBSIScratch) ([]byte, error) {
@@ -879,45 +843,12 @@ func sumChunkBM128Raw(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (resHi
 	}
 	var addHi, addLo uint64
 	for b, sb := range aggPtrs {
-		if sb == nil {
-			continue
+		if sb != nil {
+			bsiAccumBitWeight(&addHi, &addLo, uint64(rpBitmapAndCount(cur, sb)), b)
 		}
-		c := uint64(rpBitmapAndCount(cur, sb))
-		if c == 0 {
-			continue
-		}
-		sh := uint(b)
-		lo := c << sh
-		hi := uint64(0)
-		if sh > 0 {
-			hi = c >> (64 - sh)
-		}
-		var carry uint64
-		addLo, carry = bits.Add64(addLo, lo, 0)
-		addHi += hi + carry
 	}
-	var baseHi int64
-	var baseLo uint64
-	if aggMin >= 0 {
-		hi, lo := bits.Mul64(uint64(aggMin), nn)
-		if hi > math.MaxInt64 {
-			return 0, 0, true, false
-		}
-		baseHi, baseLo = int64(hi), lo
-	} else {
-		mag := uint64(-aggMin)
-		hi, lo := bits.Mul64(mag, nn)
-		negLo := ^lo + 1
-		carry := uint64(0)
-		if negLo == 0 {
-			carry = 1
-		}
-		negHi := ^hi + carry
-		baseHi, baseLo = int64(negHi), negLo
-	}
-	resLo, carry := bits.Add64(baseLo, addLo, 0)
-	resHi = baseHi + int64(addHi+carry)
-	return resHi, resLo, true, true
+	resHi, resLo, good := bsiCombineSum128(aggMin, nn, addHi, addLo)
+	return resHi, resLo, true, good
 }
 
 func sumChunkBM128(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (sum int64, nonNull, ok bool) {

@@ -118,35 +118,38 @@ func (dec *fsstDecoder) matchPrefix(src, prefix []byte) bool {
 	return pos == pLen
 }
 
-// FilterEqualInto appends row indices whose decoded bytes equal needle.
-// On canonical VFC1 streams it uses SIMD 16/32-row compressed-length block
-// skipping and direct compressed memcmp (zero decoding). On general VFD1
-// streams it falls back to exact streaming register comparison (zero false
-// negatives even for adversarial non-canonical escape encodings).
-func (c *TableDictFSSTColumn) FilterEqualInto(
-	dst []uint32, needle []byte, dict *TableDict, sc *FSSTFilterScratch,
-) ([]uint32, error) {
+func (c *TableDictFSSTColumn) scanEqual(
+	dst []uint32, needle []byte, dict *TableDict, sc *FSSTFilterScratch, collect bool,
+) ([]uint32, int, error) {
 	if c == nil || c.dec == nil {
-		return dst, ErrTableDictCorrupt
+		return dst, 0, ErrTableDictCorrupt
 	}
 	if c.rows == 0 {
-		return dst, nil
+		return dst, 0, nil
 	}
 	if sc == nil {
 		var local FSSTFilterScratch
 		sc = &local
 	}
+	hits := 0
+	record := func(row int) {
+		if collect {
+			dst = append(dst, uint32(row))
+		} else {
+			hits++
+		}
+	}
 	if len(needle) == 0 {
 		for r := range c.rows {
 			s, e, err := c.idx.rowSpan(r, len(c.data))
 			if err != nil {
-				return dst, ErrTableDictCorrupt
+				return dst, 0, ErrTableDictCorrupt
 			}
 			if s == e {
-				dst = append(dst, uint32(r))
+				record(r)
 			}
 		}
-		return dst, nil
+		return dst, hits, nil
 	}
 
 	// Fast canonical path: VFC1 guarantees exact greedy encoding equality.
@@ -154,8 +157,7 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 		encNeedle := dict.fsstEncs[c.dictID].encodeRow(sc.encoded[:0], needle)
 		sc.encoded = encNeedle
 		nLen := len(encNeedle)
-		nFirst := encNeedle[0]
-		nLast := encNeedle[nLen-1]
+		nFirst, nLast := encNeedle[0], encNeedle[nLen-1]
 		if c.idx.lenWidth == 1 && nLen <= 0xFF {
 			targetLen := uint8(nLen)
 			blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
@@ -177,33 +179,32 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 					s := int(pos)
 					row := c.data[s : s+nLen]
 					if row[0] == nFirst && row[nLen-1] == nLast && bytes.Equal(row, encNeedle) {
-						dst = append(dst, uint32(baseRow+i))
+						record(baseRow + i)
 					}
 					pos += uint32(nLen)
 					i++
 					mask &= mask - 1
 				}
 			}
-			return dst, nil
+			return dst, hits, nil
 		}
 		for r := range c.rows {
 			s, e, err := c.idx.rowSpan(r, len(c.data))
 			if err != nil {
-				return dst, ErrTableDictCorrupt
+				return dst, 0, ErrTableDictCorrupt
 			}
 			if e-s == nLen && c.data[s] == nFirst && bytes.Equal(c.data[s:e], encNeedle) {
-				dst = append(dst, uint32(r))
+				record(r)
 			}
 		}
-		return dst, nil
+		return dst, hits, nil
 	}
 
 	// Sound non-canonical VFD1 fallback: first-byte symbol bitmap + zero-buffer match.
-	firstByte := needle[0]
-	sc.resetFirstOK(c.dec, firstByte)
+	sc.resetFirstOK(c.dec, needle[0])
 	firstOK := &sc.firstOK
 	minComp := (len(needle) + fsstMaxSymLen - 1) / fsstMaxSymLen
-	if c.idx.lenWidth == 1 && minComp <= 0xFF {
+	if collect && c.idx.lenWidth == 1 && minComp <= 0xFF {
 		blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
 		minB := uint8(minComp)
 		for b := range blocks {
@@ -226,19 +227,19 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 				code := src[0]
 				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
 					c.dec.matchEqual(src, needle) {
-					dst = append(dst, uint32(baseRow+i))
+					record(baseRow + i)
 				}
 				pos += l
 				i++
 				mask &= mask - 1
 			}
 		}
-		return dst, nil
+		return dst, hits, nil
 	}
 	for r := range c.rows {
 		s, e, err := c.idx.rowSpan(r, len(c.data))
 		if err != nil {
-			return dst, ErrTableDictCorrupt
+			return dst, 0, ErrTableDictCorrupt
 		}
 		if e-s < minComp {
 			continue
@@ -249,110 +250,25 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 			continue
 		}
 		if c.dec.matchEqual(src, needle) {
-			dst = append(dst, uint32(r))
+			record(r)
 		}
 	}
-	return dst, nil
+	return dst, hits, nil
+}
+
+// FilterEqualInto appends row indices whose decoded bytes equal needle.
+func (c *TableDictFSSTColumn) FilterEqualInto(
+	dst []uint32, needle []byte, dict *TableDict, sc *FSSTFilterScratch,
+) ([]uint32, error) {
+	out, _, err := c.scanEqual(dst, needle, dict, sc, true)
+	return out, err
 }
 
 // CountEqual counts rows whose decoded bytes equal needle without building an
 // index slice or allocating.
 func (c *TableDictFSSTColumn) CountEqual(needle []byte, dict *TableDict, sc *FSSTFilterScratch) (int, error) {
-	if c == nil || c.dec == nil {
-		return 0, ErrTableDictCorrupt
-	}
-	if c.rows == 0 {
-		return 0, nil
-	}
-	if sc == nil {
-		var local FSSTFilterScratch
-		sc = &local
-	}
-	if len(needle) == 0 {
-		hits := 0
-		for r := range c.rows {
-			s, e, err := c.idx.rowSpan(r, len(c.data))
-			if err != nil {
-				return 0, ErrTableDictCorrupt
-			}
-			if s == e {
-				hits++
-			}
-		}
-		return hits, nil
-	}
-	if c.canonical && dict != nil && int(c.dictID) < len(dict.fsstEncs) {
-		encNeedle := dict.fsstEncs[c.dictID].encodeRow(sc.encoded[:0], needle)
-		sc.encoded = encNeedle
-		nLen := len(encNeedle)
-		nFirst := encNeedle[0]
-		nLast := encNeedle[nLen-1]
-		hits := 0
-		if c.idx.lenWidth == 1 && nLen <= 0xFF {
-			targetLen := uint8(nLen)
-			blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
-			for b := range blocks {
-				baseRow := b * structuralOffsetBlockRows
-				cnt := min(structuralOffsetBlockRows, c.rows-baseRow)
-				lens := c.idx.lens[baseRow : baseRow+cnt]
-				mask := fsstBlockLenEqMaskImpl(lens, targetLen)
-				if mask == 0 {
-					continue
-				}
-				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				i := 0
-				for mask != 0 {
-					tz := bits.TrailingZeros32(mask)
-					for ; i < tz; i++ {
-						pos += uint32(lens[i])
-					}
-					s := int(pos)
-					row := c.data[s : s+nLen]
-					if row[0] == nFirst && row[nLen-1] == nLast && bytes.Equal(row, encNeedle) {
-						hits++
-					}
-					pos += uint32(nLen)
-					i++
-					mask &= mask - 1
-				}
-			}
-			return hits, nil
-		}
-		for r := range c.rows {
-			s, e, err := c.idx.rowSpan(r, len(c.data))
-			if err != nil {
-				return 0, ErrTableDictCorrupt
-			}
-			if e-s == nLen && c.data[s] == nFirst && bytes.Equal(c.data[s:e], encNeedle) {
-				hits++
-			}
-		}
-		return hits, nil
-	}
-	// Sound fallback for non-canonical VFD1.
-	firstByte := needle[0]
-	sc.resetFirstOK(c.dec, firstByte)
-	firstOK := &sc.firstOK
-	minComp := (len(needle) + fsstMaxSymLen - 1) / fsstMaxSymLen
-	hits := 0
-	for r := range c.rows {
-		s, e, err := c.idx.rowSpan(r, len(c.data))
-		if err != nil {
-			return 0, ErrTableDictCorrupt
-		}
-		if e-s < minComp {
-			continue
-		}
-		src := c.data[s:e]
-		code := src[0]
-		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
-			continue
-		}
-		if c.dec.matchEqual(src, needle) {
-			hits++
-		}
-	}
-	return hits, nil
+	_, hits, err := c.scanEqual(nil, needle, dict, sc, false)
+	return hits, err
 }
 
 // FilterPrefixInto appends row indices whose decoded bytes start with prefix.

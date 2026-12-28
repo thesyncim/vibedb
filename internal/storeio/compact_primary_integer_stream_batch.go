@@ -151,6 +151,38 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 	}
 }
 
+func unpackReservoirDict(dst *[32]int64, dict *[256]int64, data []byte, cursor, w, n int) {
+	mask := uint64(1)<<uint(w) - 1
+	var reservoir uint64
+	available := 0
+	for i := range n {
+		for available < w {
+			reservoir |= uint64(data[cursor]) << uint(available)
+			cursor++
+			available += 8
+		}
+		dst[i] = dict[reservoir&mask]
+		reservoir >>= uint(w)
+		available -= w
+	}
+}
+
+func unpackReservoirFOR(dst *[32]int64, base int64, data []byte, cursor, w, n int) {
+	mask := uint64(1)<<uint(w) - 1
+	var reservoir uint64
+	available := 0
+	for i := range n {
+		for available < w {
+			reservoir |= uint64(data[cursor]) << uint(available)
+			cursor++
+			available += 8
+		}
+		dst[i] = base + int64(reservoir&mask)
+		reservoir >>= uint(w)
+		available -= w
+	}
+}
+
 // decodeBatch fills dst[:n] for rows [row, row+n). row must be a multiple of
 // 32 (guaranteeing byte alignment for every packed bit width) and 1 <= n <= 32.
 func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool {
@@ -255,19 +287,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				}
 				return true
 			}
-			mask := uint64(127)
-			var reservoir uint64
-			available, cursor := 0, byteOff
-			for i := range n {
-				for available < 7 {
-					reservoir |= uint64(d.data[cursor]) << uint(available)
-					cursor++
-					available += 8
-				}
-				dst[i] = dict[reservoir&mask]
-				reservoir >>= 7
-				available -= 7
-			}
+			unpackReservoirDict(dst, dict, d.data, byteOff, 7, n)
 			return true
 		case 8:
 			src := d.data[row : row+n]
@@ -283,19 +303,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			}
 			return true
 		default:
-			mask := uint64(1)<<uint(w) - 1
-			var reservoir uint64
-			available, cursor := 0, (row*w)>>3
-			for i := range n {
-				for available < w {
-					reservoir |= uint64(d.data[cursor]) << uint(available)
-					cursor++
-					available += 8
-				}
-				dst[i] = dict[reservoir&mask]
-				reservoir >>= uint(w)
-				available -= w
-			}
+			unpackReservoirDict(dst, dict, d.data, (row*w)>>3, w, n)
 			return true
 		}
 	case intFastFOR:
@@ -341,18 +349,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				}
 				return true
 			}
-			var reservoir uint64
-			available, cursor := 0, byteOff
-			for i := range n {
-				for available < 7 {
-					reservoir |= uint64(d.data[cursor]) << uint(available)
-					cursor++
-					available += 8
-				}
-				dst[i] = base + int64(reservoir&127)
-				reservoir >>= 7
-				available -= 7
-			}
+			unpackReservoirFOR(dst, base, d.data, byteOff, 7, n)
 			return true
 		case 8:
 			if n == 32 {
@@ -377,18 +374,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				compactUnpackFOR10x32SIMD(dst, (*[40]uint8)(d.data[byteOff:]), base)
 				return true
 			}
-			var reservoir uint64
-			available, cursor := 0, byteOff
-			for i := range n {
-				for available < 10 {
-					reservoir |= uint64(d.data[cursor]) << uint(available)
-					cursor++
-					available += 8
-				}
-				dst[i] = base + int64(reservoir&1023)
-				reservoir >>= 10
-				available -= 10
-			}
+			unpackReservoirFOR(dst, base, d.data, byteOff, 10, n)
 			return true
 		case 16:
 			if n == 32 {
@@ -422,19 +408,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			return true
 		default:
 			if w <= 56 {
-				mask := uint64(1)<<uint(w) - 1
-				var reservoir uint64
-				available, cursor := 0, (row*w)>>3
-				for i := range n {
-					for available < w {
-						reservoir |= uint64(d.data[cursor]) << uint(available)
-						cursor++
-						available += 8
-					}
-					dst[i] = base + int64(reservoir&mask)
-					reservoir >>= uint(w)
-					available -= w
-				}
+				unpackReservoirFOR(dst, base, d.data, (row*w)>>3, w, n)
 				return true
 			}
 			for i := range n {

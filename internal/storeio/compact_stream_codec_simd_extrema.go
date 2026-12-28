@@ -118,6 +118,26 @@ func countCompactPackedExtrema(
 	return minimum, maximum, true, true
 }
 
+func mergeCompactPackedExtremaTail(
+	minimum, maximum uint64,
+	tail func([]byte, int) (uint64, uint64, bool, bool),
+	remaining []byte,
+	rem int,
+) (uint64, uint64, bool, bool) {
+	if rem <= 0 {
+		return minimum, maximum, true, true
+	}
+	tailMin, tailMax, tailFound, tailSupported := tail(remaining, rem)
+	if !tailSupported {
+		return 0, 0, false, false
+	}
+	if tailFound {
+		minimum = min(minimum, tailMin)
+		maximum = max(maximum, tailMax)
+	}
+	return minimum, maximum, true, true
+}
+
 func countCompactPacked8ExtremaScalar(
 	data []byte, count int,
 ) (minimum, maximum uint64, found, supported bool) {

@@ -356,97 +356,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 // column (zero per-leaf training, 10 B header) before falling back to local
 // per-leaf FSST training.
 func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	if s.tableDict == nil || s.tableDict.FSSTCount() == 0 {
-		return s.tryEncodeStructural(values, limit)
-	}
-	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
-	if maxPayload <= structuralHdrLen {
-		return compactStreamEncoding{}, false
-	}
-	s.structuralRows = slices.Grow(s.structuralRows[:0], len(values))[:len(values)]
-	rows := s.structuralRows
-	for i, v := range values {
-		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
-			return compactStreamEncoding{}, false
-		}
-		rows[i] = v[1 : len(v)-1]
-	}
-	if s.structural == nil {
-		s.structural = new(StructuralScratch)
-	}
-	bestLen := maxPayload
-	bestKind := StructuralRaw
-	dst := s.structuralBuf[:0]
-	if enc, ok := tryEncodeTimestamps(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
-			bestKind = StructuralTimestamp
-		}
-	}
-	if enc, ok := tryEncodeUUIDs(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
-			bestKind = StructuralUUID
-		}
-	}
-	if enc, ok := tryEncodeIPs(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestKind = StructuralIP
-		}
-	}
-	if bestKind != StructuralRaw {
-		s.structuralBuf = dst
-		if len(dst) > int(^uint16(0)) {
-			return compactStreamEncoding{}, false
-		}
-		return compactStreamEncoding{
-			kind:  compactStreamStructural,
-			count: len(values),
-			data:  dst,
-		}, true
-	}
-	var dictID uint16
-	var dictOK bool
-	s.structural.candBuf, dictID, dictOK = s.tableDict.PickFSSTID(rows, s.structural.candBuf[:0])
-	if dictOK {
-		if s.tableDictScratch == nil {
-			s.tableDictScratch = new(TableDictScratch)
-		}
-		enc, err := s.tableDict.EncodeFSSTColumnInto(s.structuralBuf[:0], dictID, rows, s.tableDictScratch)
-		s.structuralBuf = enc
-		if err == nil && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
-			return compactStreamEncoding{
-				kind:  compactStreamDictFSST,
-				count: len(values),
-				data:  enc,
-			}, true
-		}
-	}
-	if s.skipFSST {
-		return compactStreamEncoding{}, false
-	}
-	if len(s.fsstHintBody) > 0 {
-		s.structural.fsst.hintBody = s.fsstHintBody
-	}
-	enc, ok := tryEncodeFSSTBounded(s.structuralBuf[:0], rows, maxPayload, &s.structural.fsst)
-	s.structural.fsst.hintBody = nil
-	if enc != nil {
-		s.structuralBuf = enc
-	}
-	if ok && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
-		return compactStreamEncoding{
-			kind:  compactStreamStructural,
-			count: len(values),
-			data:  enc,
-		}, true
-	}
-	return compactStreamEncoding{}, false
+	return s.tryEncodeStructuralString(values, limit, s.tableDict != nil && s.tableDict.FSSTCount() > 0)
 }
 
 // tryEncodeStructural compresses JSON-quoted string columns using Timestamp,
@@ -454,6 +364,10 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 // than limit bytes. Inner string bytes are kept verbatim (no unescape/re-escape)
 // for exact byte-for-byte round-trip fidelity.
 func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	return s.tryEncodeStructuralString(values, limit, false)
+}
+
+func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit int, allowDictFSST bool) (compactStreamEncoding, bool) {
 	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
 	if maxPayload <= structuralHdrLen {
 		return compactStreamEncoding{}, false
@@ -472,35 +386,47 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 	bestLen := maxPayload
 	bestKind := StructuralRaw
 	dst := s.structuralBuf[:0]
-	if enc, ok := tryEncodeTimestamps(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
-			bestKind = StructuralTimestamp
+	for _, cand := range [3]struct {
+		kind StructuralKind
+		fn   func([]byte, [][]byte, *StructuralScratch) ([]byte, bool)
+	}{
+		{StructuralTimestamp, tryEncodeTimestamps},
+		{StructuralUUID, tryEncodeUUIDs},
+		{StructuralIP, tryEncodeIPs},
+	} {
+		if enc, ok := cand.fn(s.structural.candBuf[:0], rows, s.structural); ok {
+			s.structural.candBuf = enc
+			if len(enc) < bestLen {
+				dst = append(dst[:0], enc...)
+				bestLen = len(enc)
+				bestKind = cand.kind
+			}
 		}
 	}
-	if enc, ok := tryEncodeUUIDs(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
-			bestKind = StructuralUUID
-		}
-	}
-	if enc, ok := tryEncodeIPs(s.structural.candBuf[:0], rows, s.structural); ok {
-		s.structural.candBuf = enc
-		if len(enc) < bestLen {
-			dst = append(dst[:0], enc...)
-			bestKind = StructuralIP
+	if bestKind == StructuralRaw && allowDictFSST {
+		var dictID uint16
+		var dictOK bool
+		s.structural.candBuf, dictID, dictOK = s.tableDict.PickFSSTID(rows, s.structural.candBuf[:0])
+		if dictOK {
+			if s.tableDictScratch == nil {
+				s.tableDictScratch = new(TableDictScratch)
+			}
+			enc, err := s.tableDict.EncodeFSSTColumnInto(dst[:0], dictID, rows, s.tableDictScratch)
+			s.structuralBuf = enc
+			if err == nil && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+				return compactStreamEncoding{
+					kind:  compactStreamDictFSST,
+					count: len(values),
+					data:  enc,
+				}, true
+			}
+			dst = enc
 		}
 	}
 	if bestKind == StructuralRaw && !s.skipFSST {
 		if len(s.fsstHintBody) > 0 {
 			s.structural.fsst.hintBody = s.fsstHintBody
 		}
-		// dst is empty when no earlier structural codec matched, so encode
-		// directly into structuralBuf without a second buffer or copy.
 		enc, ok := tryEncodeFSSTBounded(dst[:0], rows, bestLen, &s.structural.fsst)
 		s.structural.fsst.hintBody = nil
 		if enc != nil {

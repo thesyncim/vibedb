@@ -11,17 +11,6 @@ func (v *BSIView) activeMask(mask *RoaringView, sc *BSIScratch) (*RoaringView, e
 	if mask == nil {
 		return &v.ebm, nil
 	}
-	if mask.Count() == 0 || v.ebm.Count() == 0 {
-		var err error
-		sc.curBuf, err = AndInto(sc.curBuf[:0], &v.ebm, mask, &sc.rp)
-		if err != nil {
-			return nil, err
-		}
-		if err := openVRP1TrustedInto(sc.curBuf, &sc.vCur); err != nil {
-			return nil, err
-		}
-		return &sc.vCur, nil
-	}
 	var err error
 	sc.curBuf, err = AndInto(sc.curBuf[:0], &v.ebm, mask, &sc.rp)
 	if err != nil {
@@ -454,9 +443,43 @@ func (v *BSIView) Count(mask *RoaringView) uint64 {
 	return CountAnd(&v.ebm, mask)
 }
 
+func bsiCombineSum128(minVal int64, cnt, addHi, addLo uint64) (resHi int64, resLo uint64, ok bool) {
+	var baseHi int64
+	var baseLo uint64
+	if minVal >= 0 {
+		hi, lo := bits.Mul64(uint64(minVal), cnt)
+		if hi > math.MaxInt64 {
+			return 0, 0, false
+		}
+		baseHi, baseLo = int64(hi), lo
+	} else {
+		hi, lo := bits.Mul64(uint64(-minVal), cnt)
+		negLo := ^lo + 1
+		var carry uint64
+		if negLo == 0 {
+			carry = 1
+		}
+		baseHi, baseLo = int64(^hi+carry), negLo
+	}
+	resLo, carry := bits.Add64(baseLo, addLo, 0)
+	return baseHi + int64(addHi+carry), resLo, true
+}
+
+func bsiAccumBitWeight(addHi, addLo *uint64, c uint64, b int) {
+	if c == 0 {
+		return
+	}
+	sh := uint(b)
+	var hi, carry uint64
+	if sh > 0 {
+		hi = c >> (64 - sh)
+	}
+	*addLo, carry = bits.Add64(*addLo, c<<sh, 0)
+	*addHi += hi + carry
+}
+
 // Sum returns the exact SQL SUM over non-null rows matching mask with ZERO row
-// decoding. Returns (sum, nonNull, ok); ok is false only if the exact sum
-// overflows int64, and nonNull is false if no non-null rows matched.
+// decoding.
 func (v *BSIView) Sum(mask *RoaringView, sc *BSIScratch) (sum int64, nonNull, ok bool, err error) {
 	if v.ebm.Count() == 0 {
 		return 0, false, true, nil
@@ -466,8 +489,7 @@ func (v *BSIView) Sum(mask *RoaringView, sc *BSIScratch) (sum int64, nonNull, ok
 		if sc == nil {
 			sc = &BSIScratch{}
 		}
-		active, err = v.activeMask(mask, sc)
-		if err != nil {
+		if active, err = v.activeMask(mask, sc); err != nil {
 			return 0, false, false, err
 		}
 	}
@@ -475,51 +497,14 @@ func (v *BSIView) Sum(mask *RoaringView, sc *BSIScratch) (sum int64, nonNull, ok
 	if cnt == 0 {
 		return 0, false, true, nil
 	}
-
-	// Accumulate exact 128-bit sum = minVal * cnt + Σ popcount(active ∩ S_b) * 2^b.
-	// Note: intermediate signed/unsigned terms may exceed int64 even when final sum fits.
 	var addHi, addLo uint64
 	for b := range int(v.bitWidth) {
-		c := CountAnd(active, &v.slices[b])
-		if c == 0 {
-			continue
-		}
-		sh := uint(b)
-		lo := c << sh
-		hi := uint64(0)
-		if sh > 0 {
-			hi = c >> (64 - sh)
-		}
-		var carry uint64
-		addLo, carry = bits.Add64(addLo, lo, 0)
-		addHi += hi + carry
+		bsiAccumBitWeight(&addHi, &addLo, CountAnd(active, &v.slices[b]), b)
 	}
-
-	// Combine signed minVal * cnt with unsigned (addHi, addLo) in exact 128-bit two's complement.
-	var baseHi int64
-	var baseLo uint64
-	if v.minVal >= 0 {
-		hi, lo := bits.Mul64(uint64(v.minVal), cnt)
-		if hi > math.MaxInt64 {
-			return 0, true, false, nil
-		}
-		baseHi, baseLo = int64(hi), lo
-	} else {
-		mag := uint64(-v.minVal) // works even for math.MinInt64 (1<<63)
-		hi, lo := bits.Mul64(mag, cnt)
-		// Negate 128-bit (hi, lo).
-		negLo := ^lo + 1
-		carry := uint64(0)
-		if negLo == 0 {
-			carry = 1
-		}
-		negHi := ^hi + carry
-		baseHi, baseLo = int64(negHi), negLo
+	resHi, resLo, good := bsiCombineSum128(v.minVal, cnt, addHi, addLo)
+	if !good {
+		return 0, true, false, nil
 	}
-
-	resLo, carry := bits.Add64(baseLo, addLo, 0)
-	resHi := baseHi + int64(addHi+carry)
-	// Exact int64 range check: sign-extension of resLo must equal resHi.
 	res := int64(resLo)
 	if resHi != res>>63 {
 		return 0, true, false, nil
@@ -527,9 +512,7 @@ func (v *BSIView) Sum(mask *RoaringView, sc *BSIScratch) (sum int64, nonNull, ok
 	return res, true, true, nil
 }
 
-// Min returns the exact SQL MIN over non-null rows matching mask in O(bitWidth)
-// CountAnd calls with zero row decoding.
-func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (val int64, nonNull bool, err error) {
+func (v *BSIView) extrema(mask *RoaringView, sc *BSIScratch, isMax bool) (val int64, nonNull bool, err error) {
 	if v.ebm.Count() == 0 {
 		return 0, false, nil
 	}
@@ -551,92 +534,44 @@ func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 	for b := int(v.bitWidth) - 1; b >= 0; b-- {
 		curCnt := cur.Count()
 		withB := CountAnd(cur, &v.slices[b])
-		if curCnt == 1 {
-			if withB > 0 {
-				u |= uint64(1) << uint(b)
-			}
-			continue
-		}
-		if withB < curCnt {
-			// At least one row has bit b == 0: restrict only if some rows have bit b == 1.
-			if withB > 0 {
-				if useA {
-					sc.ppA, err = AndNotInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vA
-				} else {
-					sc.ppB, err = AndNotInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vB
-				}
-				useA = !useA
-			}
-		} else {
+		takeOne := (isMax && withB > 0) || (!isMax && withB == curCnt)
+		if takeOne {
 			u |= uint64(1) << uint(b)
+		}
+		if curCnt > 1 && withB > 0 && withB < curCnt {
+			buf, dst := sc.ppA[:0], &sc.vA
+			if !useA {
+				buf, dst = sc.ppB[:0], &sc.vB
+			}
+			if isMax {
+				buf, err = AndInto(buf, cur, &v.slices[b], &sc.rp)
+			} else {
+				buf, err = AndNotInto(buf, cur, &v.slices[b], &sc.rp)
+			}
+			if err != nil {
+				return 0, false, err
+			}
+			if err := openVRP1TrustedInto(buf, dst); err != nil {
+				return 0, false, err
+			}
+			if useA {
+				sc.ppA = buf
+			} else {
+				sc.ppB = buf
+			}
+			cur = dst
+			useA = !useA
 		}
 	}
 	return int64(uint64(v.minVal) + u), true, nil
 }
 
-// Max returns the exact SQL MAX over non-null rows matching mask in O(bitWidth)
-// CountAnd calls with zero row decoding.
-func (v *BSIView) Max(mask *RoaringView, sc *BSIScratch) (val int64, nonNull bool, err error) {
-	if v.ebm.Count() == 0 {
-		return 0, false, nil
-	}
-	if sc == nil {
-		sc = &BSIScratch{}
-	}
-	cur, err := v.activeMask(mask, sc)
-	if err != nil {
-		return 0, false, err
-	}
-	if cur.Count() == 0 {
-		return 0, false, nil
-	}
-	if v.bitWidth == 0 {
-		return v.minVal, true, nil
-	}
-	var u uint64
-	useA := true
-	for b := int(v.bitWidth) - 1; b >= 0; b-- {
-		curCnt := cur.Count()
-		withB := CountAnd(cur, &v.slices[b])
-		if withB > 0 {
-			u |= uint64(1) << uint(b)
-			if curCnt > 1 && withB < curCnt {
-				if useA {
-					sc.ppA, err = AndInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vA
-				} else {
-					sc.ppB, err = AndInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
-					if err != nil {
-						return 0, false, err
-					}
-					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
-						return 0, false, err
-					}
-					cur = &sc.vB
-				}
-				useA = !useA
-			}
-		}
-	}
-	return int64(uint64(v.minVal) + u), true, nil
+// Min returns the exact SQL MIN over non-null rows matching mask.
+func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (int64, bool, error) {
+	return v.extrema(mask, sc, false)
+}
+
+// Max returns the exact SQL MAX over non-null rows matching mask.
+func (v *BSIView) Max(mask *RoaringView, sc *BSIScratch) (int64, bool, error) {
+	return v.extrema(mask, sc, true)
 }
