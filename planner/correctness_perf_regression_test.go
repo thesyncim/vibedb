@@ -279,7 +279,7 @@ func TestIntraBucketHistogramRangeAndNullAndUnboundSelectivity(t *testing.T) {
 	}
 	eq := NewEquivClasses()
 	var nn ColSet
-	if sel := scan.estimateConjunctSelectivity([]*Pred{ColEqConst(1, "null")}, eq, &nn); sel != 0 {
+	if sel := scan.estimateConjunctSelectivity([]Pred{*ColEqConst(1, "null")}, eq, &nn); sel != 0 {
 		t.Fatalf("estimateConjunctSelectivity(c1 = null) = %v, want 0", sel)
 	}
 	props := nullFilter.DeriveProperties()

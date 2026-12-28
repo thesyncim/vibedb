@@ -71,7 +71,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		if p.Equiv == nil {
 			p.Equiv = NewEquivClasses()
 		}
-		var conjBuf [16]*Pred
+		var conjBuf [16]Pred
 		conjuncts := AppendConjuncts(conjBuf[:0], n.Predicate)
 		sel := n.Children[0].estimateConjunctSelectivity(conjuncts, p.Equiv, &p.NotNullCols)
 		if p.Equiv.Contradictory() || sel == 0 || (n.Predicate != nil && n.Predicate.Kind == PredFalse) {
@@ -290,8 +290,8 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			p.Rows = ExactEstimate(estRows)
 		}
 		used := n.Predicate.UsedCols()
-		for _, cpPred := range n.CorrelatedPreds {
-			used.UnionWith(cpPred.UsedCols())
+		for i := range n.CorrelatedPreds {
+			used.UnionWith(n.CorrelatedPreds[i].UsedCols())
 		}
 		avail := lCols.Union(rCols)
 		p.OuterRefs = lp.OuterRefs.Union(rp.OuterRefs).Union(used.Difference(avail))
@@ -410,8 +410,10 @@ func (p *Pred) extractEquivalences(eq *EquivClasses, notNull *ColSet) {
 	if p == nil {
 		return
 	}
-	var conjBuf [16]*Pred
-	for _, c := range AppendConjuncts(conjBuf[:0], p) {
+	var conjBuf [16]Pred
+	flat := AppendConjuncts(conjBuf[:0], p)
+	for i := range flat {
+		c := &flat[i]
 		switch c.Kind {
 		case PredEq:
 			if !isNullScalarJSON(c.ValueJSON) {
@@ -444,8 +446,10 @@ func (p *Pred) joinKeySets(lCols, rCols ColSet) (ColSet, ColSet) {
 	if p == nil {
 		return leftKeys, rightKeys
 	}
-	var conjBuf [16]*Pred
-	for _, c := range AppendConjuncts(conjBuf[:0], p) {
+	var conjBuf [16]Pred
+	flat := AppendConjuncts(conjBuf[:0], p)
+	for i := range flat {
+		c := &flat[i]
 		if c.Kind != PredColEq {
 			continue
 		}

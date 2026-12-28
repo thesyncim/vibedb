@@ -128,8 +128,15 @@ func (e *JoinHyperedge) borrowPredicates() []JoinEdgeInput {
 // large join graphs (30-100+ tables) by indexing active subtrees per relation
 // and iterating only over active hyperedges.
 func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
-	_, trees := buildJoinLeaves(&hg, nil, nil)
-	n := len(trees)
+	n := len(hg.Relations)
+	arena := joinNodeArena{
+		nodes: make([]JoinTreeNode, 0, max(1, 2*n-1)),
+	}
+	buildJoinLeaves(&hg, &arena)
+	trees := make([]joinNodeRef, n)
+	for i := range n {
+		trees[i] = joinNodeRef(i + 1)
+	}
 	// relToTree[r] gives the current index in trees containing relation r.
 	// Intrusive linked lists (headRel/tailRel/nextRel) track members per tree
 	// without allocating per-tree slices.
@@ -166,8 +173,6 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 		candidates.slots = make([]greedyPairSlot, max(64, nextIndexPow2(len(edges)*2+1)))
 		candidates.order = make([]greedyPair, 0, len(edges))
 	}
-	arena := joinNodeArena{}
-	arena.nodes.head = make([]JoinTreeNode, max(1, n-1))
 	arena.edges.head = make([]JoinEdgeInput, max(1, len(edges)))
 
 	pairs := 0
@@ -203,9 +208,9 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 				}
 				pairs++
 				if bestEval.evaluateWithSets(
-					trees[tL], trees[tR],
+					&arena, trees[tL], trees[tR],
 					treeSets[tL], treeSets[tR],
-					ge.edge.JoinType, preds, hg.Relations, hg.Config, hg.Objective, nil,
+					ge.edge.JoinType, preds, hg.Relations, hg.Config, hg.Objective, 0,
 				) {
 					hasBest = true
 					bestPreds = preds
@@ -225,7 +230,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 					continue
 				}
 				if n <= 64 {
-					unionMask := trees[tL].RelMask.Union(trees[tR].RelMask)
+					unionMask := arena.node(trees[tL]).RelMask.Union(arena.node(trees[tR]).RelMask)
 					if !ge.edge.conflictSatisfied(unionMask) {
 						continue
 					}
@@ -249,7 +254,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 					inc = &bestEval
 				}
 				if candEval.evaluateWithIncumbent(
-					trees[lIdx], trees[rIdx],
+					&arena, trees[lIdx], trees[rIdx],
 					treeSets[lIdx], treeSets[rIdx],
 					acc.joinType, acc.preds, hg.Relations, hg.Config, hg.Objective, inc,
 				) {
@@ -264,14 +269,15 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 		if !hasBest {
 			// Disconnected components: combine the two smallest trees via cross product.
 			bestI, bestJ = 0, 1
-			if trees[1].EstimatedRows < trees[0].EstimatedRows {
+			if arena.node(trees[1]).EstimatedRows < arena.node(trees[0]).EstimatedRows {
 				bestI, bestJ = 1, 0
 			}
 			for i := 2; i < len(trees); i++ {
-				if trees[i].EstimatedRows < trees[bestI].EstimatedRows {
+				rowsI := arena.node(trees[i]).EstimatedRows
+				if rowsI < arena.node(trees[bestI]).EstimatedRows {
 					bestJ = bestI
 					bestI = i
-				} else if trees[i].EstimatedRows < trees[bestJ].EstimatedRows {
+				} else if rowsI < arena.node(trees[bestJ]).EstimatedRows {
 					bestJ = i
 				}
 			}
@@ -280,15 +286,15 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 			}
 			pairs++
 			bestEval.evaluateWithSets(
-				trees[bestI], trees[bestJ],
+				&arena, trees[bestI], trees[bestJ],
 				treeSets[bestI], treeSets[bestJ],
-				JoinCross, nil, hg.Relations, hg.Config, hg.Objective, nil,
+				JoinCross, nil, hg.Relations, hg.Config, hg.Objective, 0,
 			)
 			bestPreds = nil
 		}
 
-		// Materialize only the winning merge.
-		trees[bestI] = bestEval.materialize(&arena, bestPreds)
+		// Materialize only the winning merge directly into the pre-sized slab.
+		trees[bestI] = bestEval.materializeDirect(&arena, bestPreds)
 		// Splice bestJ's intrusive relation list onto bestI in O(|bestJ|).
 		for r := headRel[bestJ]; r != -1; r = nextRel[r] {
 			relToTree[r] = bestI
@@ -313,7 +319,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 		treeSets = treeSets[:last]
 	}
 
-	root := trees[0]
+	root := &arena.nodes[trees[0]-1]
 	return JoinTreePlan{
 		Root:        root,
 		Algorithm:   "goo",

@@ -173,15 +173,25 @@ func resizeJoinBuffer[T any](buf []T, n int) []T {
 	return buf[:n]
 }
 
-func buildJoinLeaves(hg *JoinHypergraph, slab []JoinTreeNode, leaves []*JoinTreeNode) ([]JoinTreeNode, []*JoinTreeNode) {
+type joinNodeRef uint32
+
+// joinNodeLink stores child indices parallel to joinNodeArena.nodes so DPhyp
+// never writes or scans *JoinTreeNode pointers during DP search.
+type joinNodeLink struct {
+	left  joinNodeRef
+	right joinNodeRef
+}
+
+func buildJoinLeaves(hg *JoinHypergraph, arena *joinNodeArena) {
 	n := len(hg.Relations)
-	slab = resizeJoinBuffer(slab, n)
-	leaves = resizeJoinBuffer(leaves, n)
-	for i := range n {
-		slab[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
-		leaves[i] = &slab[i]
+	if cap(arena.nodes) < n {
+		arena.nodes = make([]JoinTreeNode, n)
+	} else {
+		arena.nodes = arena.nodes[:n]
 	}
-	return slab, leaves
+	for i := range n {
+		arena.nodes[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
+	}
 }
 
 func buildLeafJoinNodeValue(idx int, spec JoinRelationSpec, cfg CostConfig, obj Objective) JoinTreeNode {
@@ -321,71 +331,6 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	return est
 }
 
-func (root *JoinTreeNode) cloneOwned() *JoinTreeNode {
-	if root == nil {
-		return nil
-	}
-	var numNodes, numEdges, numCols int
-	var count func(*JoinTreeNode)
-	count = func(n *JoinTreeNode) {
-		if n == nil {
-			return
-		}
-		numNodes++
-		if !n.IsLeaf {
-			numEdges += len(n.Edges)
-			numCols += len(n.OutputDistCols) + len(n.OutputOrdering)
-			count(n.Left)
-			count(n.Right)
-		}
-	}
-	count(root)
-	nodes := make([]JoinTreeNode, numNodes)
-	var edges []JoinEdgeInput
-	if numEdges > 0 {
-		edges = make([]JoinEdgeInput, numEdges)
-	}
-	var cols []string
-	if numCols > 0 {
-		cols = make([]string, numCols)
-	}
-	ni, ei, ci := 0, 0, 0
-	var clone func(*JoinTreeNode) *JoinTreeNode
-	clone = func(n *JoinTreeNode) *JoinTreeNode {
-		if n == nil {
-			return nil
-		}
-		dst := &nodes[ni]
-		ni++
-		*dst = *n
-		if n.IsLeaf {
-			return dst
-		}
-		if len(n.Edges) > 0 {
-			end := ei + len(n.Edges)
-			copy(edges[ei:end], n.Edges)
-			dst.Edges = edges[ei:end:end]
-			ei = end
-		}
-		if len(n.OutputDistCols) > 0 {
-			end := ci + len(n.OutputDistCols)
-			copy(cols[ci:end], n.OutputDistCols)
-			dst.OutputDistCols = cols[ci:end:end]
-			ci = end
-		}
-		if len(n.OutputOrdering) > 0 {
-			end := ci + len(n.OutputOrdering)
-			copy(cols[ci:end], n.OutputOrdering)
-			dst.OutputOrdering = cols[ci:end:end]
-			ci = end
-		}
-		dst.Left = clone(n.Left)
-		dst.Right = clone(n.Right)
-		return dst
-	}
-	return clone(root)
-}
-
 type chunkBuf[T any] struct {
 	head   []T
 	chunks [][]T
@@ -459,13 +404,27 @@ func (c *chunkBuf[T]) reset() {
 }
 
 type joinNodeArena struct {
-	nodes chunkBuf[JoinTreeNode]
+	nodes []JoinTreeNode
+	links []joinNodeLink
 	edges chunkBuf[JoinEdgeInput]
 	cols  chunkBuf[string]
 }
 
-func (a *joinNodeArena) allocNode() *JoinTreeNode {
-	return &a.nodes.alloc(1, 64)[0]
+func (a *joinNodeArena) node(ref joinNodeRef) *JoinTreeNode {
+	return &a.nodes[ref-1]
+}
+
+func (a *joinNodeArena) allocNode() (joinNodeRef, *JoinTreeNode) {
+	idx := len(a.nodes)
+	a.nodes = append(a.nodes, JoinTreeNode{})
+	a.links = append(a.links, joinNodeLink{})
+	return joinNodeRef(idx + 1), &a.nodes[idx]
+}
+
+func (a *joinNodeArena) allocNodeDirect() (joinNodeRef, *JoinTreeNode) {
+	idx := len(a.nodes)
+	a.nodes = append(a.nodes, JoinTreeNode{})
+	return joinNodeRef(idx + 1), &a.nodes[idx]
 }
 
 func (a *joinNodeArena) copyEdges(preds []JoinEdgeInput) []JoinEdgeInput {
@@ -486,8 +445,104 @@ func (a *joinNodeArena) copyStrings(vals []string) []string {
 	return dst
 }
 
+func (a *joinNodeArena) materializeTree(root joinNodeRef) *JoinTreeNode {
+	if root == 0 {
+		return nil
+	}
+	var numNodes, numEdges, numCols int
+	var count func(joinNodeRef)
+	count = func(ref joinNodeRef) {
+		if ref == 0 {
+			return
+		}
+		numNodes++
+		n := &a.nodes[ref-1]
+		if !n.IsLeaf {
+			numEdges += len(n.Edges)
+			numCols += len(n.OutputDistCols) + len(n.OutputOrdering)
+			lk := a.links[ref-1]
+			count(lk.left)
+			count(lk.right)
+		}
+	}
+	count(root)
+	nodes := make([]JoinTreeNode, numNodes)
+	var edges []JoinEdgeInput
+	if numEdges > 0 {
+		edges = make([]JoinEdgeInput, numEdges)
+	}
+	var cols []string
+	if numCols > 0 {
+		cols = make([]string, numCols)
+	}
+	ni, ei, ci := 0, 0, 0
+	var clone func(joinNodeRef) *JoinTreeNode
+	clone = func(ref joinNodeRef) *JoinTreeNode {
+		if ref == 0 {
+			return nil
+		}
+		n := &a.nodes[ref-1]
+		dst := &nodes[ni]
+		ni++
+		*dst = *n
+		if n.IsLeaf {
+			return dst
+		}
+		if len(n.Edges) > 0 {
+			end := ei + len(n.Edges)
+			copy(edges[ei:end], n.Edges)
+			dst.Edges = edges[ei:end:end]
+			ei = end
+		}
+		if len(n.OutputDistCols) > 0 {
+			end := ci + len(n.OutputDistCols)
+			copy(cols[ci:end], n.OutputDistCols)
+			dst.OutputDistCols = cols[ci:end:end]
+			ci = end
+		}
+		if len(n.OutputOrdering) > 0 {
+			end := ci + len(n.OutputOrdering)
+			copy(cols[ci:end], n.OutputOrdering)
+			dst.OutputOrdering = cols[ci:end:end]
+			ci = end
+		}
+		lk := a.links[ref-1]
+		dst.Left = clone(lk.left)
+		dst.Right = clone(lk.right)
+		return dst
+	}
+	return clone(root)
+}
+
+func (a *joinNodeArena) isReordered(root joinNodeRef) bool {
+	expected := 0
+	reordered := false
+	var walk func(joinNodeRef)
+	walk = func(ref joinNodeRef) {
+		if ref == 0 || reordered {
+			return
+		}
+		n := &a.nodes[ref-1]
+		if n.IsLeaf {
+			if n.RelIdx != expected {
+				reordered = true
+			}
+			expected++
+			return
+		}
+		lk := a.links[ref-1]
+		walk(lk.left)
+		walk(lk.right)
+	}
+	walk(root)
+	return reordered
+}
+
 func (a *joinNodeArena) reset() {
-	a.nodes.reset()
+	clear(a.nodes)
+	a.nodes = a.nodes[:0]
+	clear(a.links)
+	a.links = a.links[:0]
 	a.edges.reset()
 	a.cols.reset()
 }

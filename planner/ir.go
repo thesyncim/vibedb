@@ -118,7 +118,7 @@ type RelNode struct {
 	HasTableStats bool
 	EstRows       float64
 	RowBytes      float64
-	PushedFilters []*Pred
+	PushedFilters []Pred
 	PushedLimit   int64
 	HasPushedLim  bool
 
@@ -126,7 +126,7 @@ type RelNode struct {
 	Predicate       *Pred
 	JoinType        JoinType
 	MarkCol         ColumnID
-	CorrelatedPreds []*Pred
+	CorrelatedPreds []Pred
 	IsLateral       bool
 
 	// Project metadata.
