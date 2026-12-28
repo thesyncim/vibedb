@@ -29,8 +29,14 @@ func buildPrimaryLeaves(
 	plans []primaryLeafPlan,
 	placements []PrimaryGraphPlacement,
 	summaries []vibejson.CompiledPointer,
+	builtBuf []primaryBuiltLeaf,
 ) ([]primaryBuiltLeaf, error) {
-	built := make([]primaryBuiltLeaf, len(plans))
+	var built []primaryBuiltLeaf
+	if cap(builtBuf) >= len(plans) {
+		built = builtBuf[:len(plans)]
+	} else {
+		built = make([]primaryBuiltLeaf, len(plans))
+	}
 	var unifiedBuilder *UnifiedPrimaryLeafBuilder
 	defer func() {
 		if unifiedBuilder != nil {
@@ -123,33 +129,76 @@ func recordPrimaryPlacements(
 func buildPrimaryTablets(
 	sink PrimaryGraphBuildSink,
 	leaves []primaryBuiltLeaf,
+	tabletsBuf []primaryCatalogChild,
+	floorBuf []byte,
 ) ([]primaryCatalogChild, error) {
 	tabletCount := (len(leaves) + TabletLocalIdentityLocalCount - 1) /
 		TabletLocalIdentityLocalCount
 	if tabletCount > TabletLocalIdentityTabletCount {
 		return nil, fmt.Errorf("%w: tablet namespace exhausted", ErrInvalidWrite)
 	}
-	tablets := make([]primaryCatalogChild, tabletCount)
-	var previousTabletMax []byte
+	var tablets []primaryCatalogChild
+	if cap(tabletsBuf) >= tabletCount {
+		tablets = tabletsBuf[:tabletCount]
+	} else {
+		tablets = make([]primaryCatalogChild, tabletCount)
+	}
+	var (
+		fencesStack       [64][]byte
+		routerStack       [64]SegmentedTabletRouterLeaf
+		locatorStack      [64]GlobalTabletCatalogLocatorEntry
+		fenceBufStack     [512]byte
+		fenceBufHeap      []byte
+		floorUsed         int
+		previousTabletMax []byte
+	)
 	for tabletAt := range tabletCount {
 		first := tabletAt * TabletLocalIdentityLocalCount
 		last := min(first+TabletLocalIdentityLocalCount, len(leaves))
 		tabletLeaves := leaves[first:last]
 		tabletID := uint32(tabletAt)
-		fences := make([][]byte, len(tabletLeaves))
-		routerLeaves := make([]SegmentedTabletRouterLeaf, len(tabletLeaves))
-		locatorEntries := make([]GlobalTabletCatalogLocatorEntry, len(tabletLeaves))
+		n := len(tabletLeaves)
+		var (
+			fences         [][]byte
+			routerLeaves   []SegmentedTabletRouterLeaf
+			locatorEntries []GlobalTabletCatalogLocatorEntry
+		)
+		if n <= len(fencesStack) {
+			fences = fencesStack[:n]
+			routerLeaves = routerStack[:n]
+			locatorEntries = locatorStack[:n]
+			clear(fences)
+		} else {
+			fences = make([][]byte, n)
+			routerLeaves = make([]SegmentedTabletRouterLeaf, n)
+			locatorEntries = make([]GlobalTabletCatalogLocatorEntry, n)
+		}
+		fenceNeed := 0
+		for rank := 1; rank < n; rank++ {
+			fenceNeed += len(tabletLeaves[rank].firstKey)
+		}
+		var fenceBuf []byte
+		if fenceNeed <= len(fenceBufStack) {
+			fenceBuf = fenceBufStack[:fenceNeed]
+		} else {
+			if cap(fenceBufHeap) < fenceNeed {
+				fenceBufHeap = make([]byte, fenceNeed)
+			}
+			fenceBuf = fenceBufHeap[:fenceNeed]
+		}
+		fenceOff := 0
 		for rank := range tabletLeaves {
 			if rank != 0 {
-				fence := make([]byte, len(tabletLeaves[rank].firstKey))
+				need := len(tabletLeaves[rank].firstKey)
 				var err error
 				fences[rank], err = ShortestPrimaryFence(
-					fence, tabletLeaves[rank-1].lastKey,
+					fenceBuf[fenceOff:fenceOff+need], tabletLeaves[rank-1].lastKey,
 					tabletLeaves[rank].firstKey,
 				)
 				if err != nil {
 					return nil, err
 				}
+				fenceOff += need
 			}
 			localID := uint16(rank)
 			routerLeaves[rank] = SegmentedTabletRouterLeaf{
@@ -170,7 +219,13 @@ func buildPrimaryTablets(
 
 		var floor []byte
 		if tabletAt != 0 {
-			floor = make([]byte, len(tabletLeaves[0].firstKey))
+			need := len(tabletLeaves[0].firstKey)
+			if floorUsed+need <= cap(floorBuf) {
+				floor = floorBuf[floorUsed : floorUsed+need]
+				floorUsed += need
+			} else {
+				floor = make([]byte, need)
+			}
 			floor, err = ShortestPrimaryFence(
 				floor, previousTabletMax, tabletLeaves[0].firstKey,
 			)
@@ -318,8 +373,12 @@ func buildPrimaryCatalog(
 	if leafFanout == 0 || rootFanout == 0 {
 		return PageRef{}, fmt.Errorf("%w: primary catalog geometry", ErrInvalidWrite)
 	}
+	var (
+		leafStack   [4]primaryCatalogChild
+		branchStack [4]primaryCatalogChild
+	)
 	leaves, err := buildPrimaryCatalogLevel(
-		sink, GlobalTabletCatalogLeaf, tablets, leafFanout,
+		sink, GlobalTabletCatalogLeaf, tablets, leafFanout, leafStack[:0],
 	)
 	if err != nil {
 		return PageRef{}, err
@@ -328,7 +387,7 @@ func buildPrimaryCatalog(
 	rootChildLevel := GlobalTabletCatalogLeaf
 	if len(leaves) > rootFanout {
 		rootChildren, err = buildPrimaryCatalogLevel(
-			sink, GlobalTabletCatalogBranch, leaves, leafFanout,
+			sink, GlobalTabletCatalogBranch, leaves, leafFanout, branchStack[:0],
 		)
 		if err != nil {
 			return PageRef{}, err
@@ -345,7 +404,8 @@ func buildPrimaryCatalog(
 	if err != nil {
 		return PageRef{}, err
 	}
-	entries := primaryCatalogEntries(rootChildren)
+	var entriesStack [16]GlobalTabletCatalogNodeEntry
+	entries := primaryCatalogEntriesInto(entriesStack[:0], rootChildren)
 	if _, err := EncodeGlobalTabletCatalogNode(
 		rootPage.Bytes(),
 		GlobalTabletCatalogNodeHeader{
@@ -371,6 +431,7 @@ func buildPrimaryCatalogLevel(
 	level GlobalTabletCatalogNodeLevel,
 	children []primaryCatalogChild,
 	fanout int,
+	resultBuf []primaryCatalogChild,
 ) ([]primaryCatalogChild, error) {
 	count := (len(children) + fanout - 1) / fanout
 	limit := GlobalTabletCatalogMaxLeafPages
@@ -380,7 +441,13 @@ func buildPrimaryCatalogLevel(
 	if count > limit {
 		return nil, fmt.Errorf("%w: primary catalog level capacity", ErrInvalidWrite)
 	}
-	result := make([]primaryCatalogChild, count)
+	var result []primaryCatalogChild
+	if cap(resultBuf) >= count {
+		result = resultBuf[:count]
+	} else {
+		result = make([]primaryCatalogChild, count)
+	}
+	var entriesStack [16]GlobalTabletCatalogNodeEntry
 	for pageID := range count {
 		first := pageID * fanout
 		last := min(first+fanout, len(children))
@@ -411,7 +478,7 @@ func buildPrimaryCatalogLevel(
 				Kind: PagePrimaryCatalog, ChildKind: childKind,
 				ChildLength: childLength, Bounds: primaryCatalogBounds(sink),
 			},
-			primaryCatalogEntries(children[first:last]),
+			primaryCatalogEntriesInto(entriesStack[:0], children[first:last]),
 		); err != nil {
 			return nil, err
 		}
@@ -425,10 +492,16 @@ func buildPrimaryCatalogLevel(
 	return result, nil
 }
 
-func primaryCatalogEntries(
+func primaryCatalogEntriesInto(
+	dst []GlobalTabletCatalogNodeEntry,
 	children []primaryCatalogChild,
 ) []GlobalTabletCatalogNodeEntry {
-	entries := make([]GlobalTabletCatalogNodeEntry, len(children))
+	var entries []GlobalTabletCatalogNodeEntry
+	if cap(dst) >= len(children) {
+		entries = dst[:len(children)]
+	} else {
+		entries = make([]GlobalTabletCatalogNodeEntry, len(children))
+	}
 	for at := range children {
 		entries[at] = GlobalTabletCatalogNodeEntry{
 			ID: children[at].id, Ref: children[at].ref,

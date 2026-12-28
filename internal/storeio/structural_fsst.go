@@ -180,7 +180,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	}
 	sc.compBuf = compBuf
 	if aborted {
-		return nil, false
+		return dst[:0], false
 	}
 
 	// Header + symbol table + offsets + compressed bytes.

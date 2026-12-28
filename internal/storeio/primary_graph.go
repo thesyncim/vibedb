@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -60,12 +61,38 @@ const primaryLeafPlanRecordBytes = int(unsafe.Sizeof(CommonPrimaryLeafRecord{}))
 // mutate them. Reusing the plan prevents each phase from re-encoding every
 // candidate leaf solely to rediscover identical boundaries.
 type PrimaryGraphPlan struct {
-	storeID   [16]byte
-	records   []PrimaryGraphRecord
-	leaves    []primaryLeafPlan
-	pages     int
-	placed    bool
-	summaries []vibejson.CompiledPointer
+	storeID     [16]byte
+	records     []PrimaryGraphRecord
+	leaves      []primaryLeafPlan
+	pages       int
+	placed      bool
+	summaries   []vibejson.CompiledPointer
+	payloadSlab *primaryGraphPayloadSlab
+}
+
+type primaryGraphPayloadSlab struct {
+	buf []byte
+}
+
+const primaryGraphPayloadSlabMaxBytes = 4 << 20
+
+var primaryGraphPayloadSlabPool = memlife.NewPool[primaryGraphPayloadSlab](nil, func(s *primaryGraphPayloadSlab) bool {
+	s.buf = memlife.ReuseBytes(s.buf, primaryGraphPayloadSlabMaxBytes)
+	return s.buf != nil
+})
+
+// Release returns any pooled payload slab held by the plan. Safe to call on a
+// nil or already-released plan; callers must not use Build* afterward.
+func (p *PrimaryGraphPlan) Release() {
+	if p == nil || p.payloadSlab == nil {
+		return
+	}
+	slab := p.payloadSlab
+	p.payloadSlab = nil
+	for i := range p.leaves {
+		p.leaves[i].payload = nil
+	}
+	primaryGraphPayloadSlabPool.Put(slab)
 }
 
 // PlanPrimaryGraph computes exact compact leaf boundaries and total graph page
@@ -109,8 +136,8 @@ func planPrimaryGraph(
 	if placed {
 		maxRows = CommonPrimaryLeafWideSlots
 	}
-	leaves, err := planCompactPrimaryLeavesSummarized(
-		storeID, records, maxRows, maxExtent, summaries,
+	leaves, slab, err := planCompactPrimaryLeavesSummarizedSlab(
+		storeID, records, maxRows, maxExtent, summaries, true,
 	)
 	if err != nil {
 		return PrimaryGraphPlan{}, err
@@ -118,16 +145,20 @@ func planPrimaryGraph(
 	if len(leaves) == 1 && leaves[0].extent <= DirectPrimaryLeafMaxBytes &&
 		len(records) <= directPrimaryLeafMaxBulkRecords {
 		return PrimaryGraphPlan{
-			storeID:   storeID,
-			records:   records,
-			leaves:    leaves,
-			summaries: summaries,
-			pages:     1,
-			placed:    placed,
+			storeID:     storeID,
+			records:     records,
+			leaves:      leaves,
+			summaries:   summaries,
+			pages:       1,
+			placed:      placed,
+			payloadSlab: slab,
 		}, nil
 	}
 	pages, err := primaryGraphPageCountForLeaves(len(leaves))
 	if err != nil {
+		if slab != nil {
+			primaryGraphPayloadSlabPool.Put(slab)
+		}
 		return PrimaryGraphPlan{}, err
 	}
 	// Row-count sizing is a lower bound for anchor pages. Qualify the exact
@@ -183,7 +214,8 @@ func planPrimaryGraph(
 	return PrimaryGraphPlan{
 		storeID: storeID, records: records, leaves: leaves,
 		pages: pages, placed: placed,
-		summaries: append([]vibejson.CompiledPointer(nil), summaries...),
+		summaries:   append([]vibejson.CompiledPointer(nil), summaries...),
+		payloadSlab: slab,
 	}, nil
 }
 
@@ -408,8 +440,9 @@ func BuildPlannedPrimaryGraphToSink(
 			return PageRef{}, fmt.Errorf("%w: planned sink extent", ErrInvalidWrite)
 		}
 	}
+	var builtStack [16]primaryBuiltLeaf
 	built, err := buildPrimaryLeaves(
-		sink, plan.records, plan.leaves, placements, plan.summaries,
+		sink, plan.records, plan.leaves, placements, plan.summaries, builtStack[:0],
 	)
 	if err != nil {
 		return PageRef{}, err
@@ -418,7 +451,9 @@ func BuildPlannedPrimaryGraphToSink(
 		len(plan.records) <= directPrimaryLeafMaxBulkRecords {
 		return built[0].ref, nil
 	}
-	tablets, err := buildPrimaryTablets(sink, built)
+	var tabletsStack [4]primaryCatalogChild
+	var floorBufStack [128]byte
+	tablets, err := buildPrimaryTablets(sink, built, tabletsStack[:0], floorBufStack[:0])
 	if err != nil {
 		return PageRef{}, err
 	}
@@ -520,16 +555,45 @@ func planCompactPrimaryLeavesSummarized(
 	maxRows, maxExtent int,
 	summaries []vibejson.CompiledPointer,
 ) ([]primaryLeafPlan, error) {
+	plans, _, err := planCompactPrimaryLeavesSummarizedSlab(
+		storeID, records, maxRows, maxExtent, summaries, false,
+	)
+	return plans, err
+}
+
+func planCompactPrimaryLeavesSummarizedSlab(
+	storeID [16]byte,
+	records []PrimaryGraphRecord,
+	maxRows, maxExtent int,
+	summaries []vibejson.CompiledPointer,
+	usePool bool,
+) ([]primaryLeafPlan, *primaryGraphPayloadSlab, error) {
 	if storeID == ([16]byte{}) || maxRows < 1 ||
 		maxRows > CompactPrimaryStripeMaxRows ||
 		maxExtent < int(physicalPageQuantum) || maxExtent > CommonPrimaryLeafMaxExtentBytes {
-		return nil, fmt.Errorf("%w: compact primary plan geometry", ErrInvalidWrite)
+		return nil, nil, fmt.Errorf("%w: compact primary plan geometry", ErrInvalidWrite)
 	}
 	plans := make([]primaryLeafPlan, 0, max((len(records)+maxRows-1)/maxRows, 1))
 	builder := acquireUnifiedPrimaryLeafBuilder()
 	defer releaseUnifiedPrimaryLeafBuilder(builder)
 	if err := builder.SetCompactPrimarySummaries(summaries); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var slab *primaryGraphPayloadSlab
+	var payloadBuf []byte
+	type span struct{ off, n int }
+	var spansStack [16]span
+	spans := spansStack[:0]
+	if usePool {
+		slab = primaryGraphPayloadSlabPool.Get()
+		payloadBuf = slab.buf[:0]
+	}
+	fail := func(err error) ([]primaryLeafPlan, *primaryGraphPayloadSlab, error) {
+		if slab != nil {
+			slab.buf = payloadBuf[:0]
+			primaryGraphPayloadSlabPool.Put(slab)
+		}
+		return nil, nil, err
 	}
 	countHint := 0
 	for first := 0; first < len(records); {
@@ -537,7 +601,7 @@ func planCompactPrimaryLeavesSummarized(
 		window := records[first : first+hi]
 		placed := maxRows <= CommonPrimaryLeafWideSlots
 		if err := prepareCompactPrimaryGraphStripe(window, placed, builder); err != nil {
-			return nil, err
+			return fail(err)
 		}
 		builtCount := 0
 		var builtPayload []byte
@@ -565,7 +629,7 @@ func planCompactPrimaryLeavesSummarized(
 			// first oversized window establishes the exact hint used below.
 			candidate, fullWindowFits, err := fits(hi)
 			if err != nil {
-				return nil, err
+				return fail(err)
 			}
 			if fullWindowFits {
 				count, extent = hi, candidate
@@ -574,7 +638,7 @@ func planCompactPrimaryLeavesSummarized(
 				mid := (lo + high) / 2
 				candidate, ok, err := fits(mid)
 				if err != nil {
-					return nil, err
+					return fail(err)
 				}
 				if ok {
 					count, extent = mid, candidate
@@ -592,7 +656,7 @@ func planCompactPrimaryLeavesSummarized(
 			probe := min(countHint, hi)
 			candidate, ok, err := fits(probe)
 			if err != nil {
-				return nil, err
+				return fail(err)
 			}
 			step := max(countHint/8, 1)
 			failed := hi + 1
@@ -602,7 +666,7 @@ func planCompactPrimaryLeavesSummarized(
 					next := min(hi, count+step)
 					candidate, ok, err = fits(next)
 					if err != nil {
-						return nil, err
+						return fail(err)
 					}
 					if !ok {
 						failed = next
@@ -617,7 +681,7 @@ func planCompactPrimaryLeavesSummarized(
 					next := max(1, failed-step)
 					candidate, ok, err = fits(next)
 					if err != nil {
-						return nil, err
+						return fail(err)
 					}
 					if ok {
 						count, extent = next, candidate
@@ -634,7 +698,7 @@ func planCompactPrimaryLeavesSummarized(
 				mid := (lo + high) / 2
 				candidate, ok, err = fits(mid)
 				if err != nil {
-					return nil, err
+					return fail(err)
 				}
 				if ok {
 					count, extent = mid, candidate
@@ -645,19 +709,19 @@ func planCompactPrimaryLeavesSummarized(
 			}
 		}
 		if count == 0 {
-			return nil, fmt.Errorf("%w: compact primary record exceeds extent", ErrInvalidWrite)
+			return fail(fmt.Errorf("%w: compact primary record exceeds extent", ErrInvalidWrite))
 		}
 		if builtCount != count {
 			var err error
 			builtPayload, err = buildPreparedCompactPrimaryGraphStripePayload(window[:count], builder)
 			if err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		need := PageHeaderSize + len(builtPayload) + PageTrailerSize
 		plannedExtent := (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
 		if plannedExtent != extent || plannedExtent > maxExtent {
-			return nil, fmt.Errorf("%w: compact primary plan drift", ErrInvalidWrite)
+			return fail(fmt.Errorf("%w: compact primary plan drift", ErrInvalidWrite))
 		}
 		plan := primaryLeafPlan{
 			first: first, last: first + count,
@@ -665,11 +729,24 @@ func planCompactPrimaryLeavesSummarized(
 			extent: extent,
 		}
 		if len(builtPayload) <= count*primaryLeafPlanRecordBytes {
-			plan.payload = append([]byte(nil), builtPayload...)
+			off := len(payloadBuf)
+			payloadBuf = append(payloadBuf, builtPayload...)
+			spans = append(spans, span{off: off, n: len(builtPayload)})
+		} else {
+			spans = append(spans, span{})
 		}
 		plans = append(plans, plan)
 		countHint = count
 		first += count
 	}
-	return plans, nil
+	for i := range plans {
+		if spans[i].n != 0 {
+			end := spans[i].off + spans[i].n
+			plans[i].payload = payloadBuf[spans[i].off:end:end]
+		}
+	}
+	if slab != nil {
+		slab.buf = payloadBuf
+	}
+	return plans, slab, nil
 }

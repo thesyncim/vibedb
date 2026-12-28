@@ -1,6 +1,9 @@
 package storeio
 
-import "fmt"
+import (
+	"fmt"
+	"math/bits"
+)
 
 // PrimaryGraphBuildPage is one page borrowed from an incremental graph sink.
 // Builders must Stage it before requesting another page.
@@ -23,6 +26,35 @@ type PrimaryGraphBuildSink interface {
 
 type transactionPrimaryGraphSink struct{ tx *WriteTransaction }
 
+type txBuildPage struct {
+	page TransactionPage
+	slot int8
+}
+
+func (p *txBuildPage) Bytes() []byte { return p.page.Bytes() }
+func (p *txBuildPage) Ref() PageRef  { return p.page.Ref() }
+func (p *txBuildPage) Stage() error {
+	err := p.page.Stage()
+	if err == nil && p.slot >= 0 && p.page.tx != nil {
+		p.page.tx.buildPageMask &^= uint32(1) << uint(p.slot)
+		p.page.tx = nil
+		p.page.bytes = nil
+	}
+	return err
+}
+
+func (t *WriteTransaction) wrapBuildPage(p TransactionPage) PrimaryGraphBuildPage {
+	slot := bits.TrailingZeros32(^t.buildPageMask)
+	if slot < len(t.buildPageSlots) {
+		t.buildPageMask |= uint32(1) << uint(slot)
+		bp := &t.buildPageSlots[slot]
+		bp.page = p
+		bp.slot = int8(slot)
+		return bp
+	}
+	return &txBuildPage{page: p, slot: -1}
+}
+
 // AllocatePage and the Build* accessors let a live transaction participate in
 // the same sink abstraction directly. They are deliberately thin aliases over
 // Allocate and its immutable transaction options.
@@ -33,7 +65,7 @@ func (t *WriteTransaction) AllocatePage(
 	if err != nil {
 		return nil, err
 	}
-	return &p, nil
+	return t.wrapBuildPage(p), nil
 }
 func (t *WriteTransaction) StoreIdentity() [16]byte    { return t.StoreID() }
 func (t *WriteTransaction) BuildGeneration() uint64    { return t.Generation() }
@@ -55,7 +87,7 @@ func (s transactionPrimaryGraphSink) AllocatePage(kind PageKind, length uint32, 
 	if err != nil {
 		return nil, err
 	}
-	return &p, nil
+	return s.tx.wrapBuildPage(p), nil
 }
 func (s transactionPrimaryGraphSink) StoreIdentity() [16]byte    { return s.tx.options.StoreID }
 func (s transactionPrimaryGraphSink) BuildGeneration() uint64    { return s.tx.options.Generation }

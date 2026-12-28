@@ -34,7 +34,7 @@ func (c *Committer) stopAccepting() {
 	}
 }
 
-func (c *Committer) run(file *os.File, initialized chan<- committerInit, open deviceOpener) {
+func (c *Committer) run(file *os.File, open deviceOpener) {
 	locked := false
 	var unlockThread func()
 	if c.pinCoreSet {
@@ -54,7 +54,8 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		}
 		c.setFailure(err)
 		c.notifyFailureDrained()
-		initialized <- committerInit{err: err}
+		c.initResult = committerInit{err: err}
+		c.initDone.Done()
 		close(c.done)
 		c.broadcast()
 		return
@@ -75,7 +76,8 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 			_ = device.Close()
 			c.setFailure(bufferErr)
 			c.notifyFailureDrained()
-			initialized <- committerInit{err: bufferErr}
+			c.initResult = committerInit{err: bufferErr}
+			c.initDone.Done()
 			close(c.done)
 			c.broadcast()
 			return
@@ -88,7 +90,8 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 			_ = device.Close()
 			c.setFailure(wakeErr)
 			c.notifyFailureDrained()
-			initialized <- committerInit{err: wakeErr}
+			c.initResult = committerInit{err: wakeErr}
+			c.initDone.Done()
 			close(c.done)
 			c.broadcast()
 			return
@@ -100,7 +103,8 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		}
 		c.ringFD.Store(int64(rd.ring.FD()))
 	}
-	initialized <- committerInit{}
+	c.initResult = committerInit{}
+	c.initDone.Done()
 	defer func() {
 		c.notifyFailureDrained()
 		c.broadcast()

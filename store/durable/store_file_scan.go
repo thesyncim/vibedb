@@ -412,8 +412,9 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	var scanErr error
 	bundle := compactPrimaryScanDecoderPool.Get()
 	decoder := &bundle.decoder
+	fast := &bundle.fast
 	for scanErr == nil {
-		key, ref, err := cursor.VisitInlineDecoded(decoder, fn)
+		key, ref, err := cursor.VisitInlineFast(decoder, fast, fn)
 		if err != nil {
 			scanErr = err
 			break

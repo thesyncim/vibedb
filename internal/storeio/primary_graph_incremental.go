@@ -355,6 +355,7 @@ func stagePrimaryCatalogWindow(
 	if err != nil {
 		return primaryCatalogChild{}, err
 	}
+	var entriesStack [16]GlobalTabletCatalogNodeEntry
 	if _, err := EncodeGlobalTabletCatalogNode(
 		page.Bytes(),
 		GlobalTabletCatalogNodeHeader{
@@ -363,7 +364,7 @@ func stagePrimaryCatalogWindow(
 			Kind: PagePrimaryCatalog, ChildKind: childKind,
 			ChildLength: childLength, Bounds: primaryCatalogBounds(sink),
 		},
-		primaryCatalogEntries(children),
+		primaryCatalogEntriesInto(entriesStack[:0], children),
 	); err != nil {
 		return primaryCatalogChild{}, err
 	}
@@ -682,6 +683,7 @@ func (f *PrimaryGraphCatalogFolder) Finish() (PageRef, error) {
 	if err != nil {
 		return PageRef{}, err
 	}
+	var entriesStack [16]GlobalTabletCatalogNodeEntry
 	if _, err := EncodeGlobalTabletCatalogNode(
 		page.Bytes(),
 		GlobalTabletCatalogNodeHeader{
@@ -692,7 +694,7 @@ func (f *PrimaryGraphCatalogFolder) Finish() (PageRef, error) {
 			ChildLength: GlobalTabletCatalogNodeBytes,
 			Bounds:      primaryCatalogBounds(f.sink),
 		},
-		primaryCatalogEntries(rootChildren),
+		primaryCatalogEntriesInto(entriesStack[:0], rootChildren),
 	); err != nil {
 		return PageRef{}, err
 	}

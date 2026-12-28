@@ -357,6 +357,18 @@ type Committer struct {
 	observer     func(uint64, []byte) error
 	producerSeen []uint64
 
+	freeBuffersVal      indexPool
+	freeBatchesVal      indexPool
+	waitCond            sync.Cond
+	initDone            sync.WaitGroup
+	initResult          committerInit
+	batchInline         [1]Batch
+	batchPagesInline    [16]Write
+	batchIndexesInline  [18]uint32
+	groupScratchInline  [1]*Batch
+	producerSeenInline  [1]uint64
+	commitScratchInline [16]Write
+
 	ingress     *coremesh.MPSC[*Batch]
 	peeked      *Batch
 	pending     []*Batch
@@ -498,18 +510,38 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		options:         normalizedCommitter,
 		bufferSize:      normalizedDevice.BufferSize,
 		bufferCount:     arenaDevice.BufferCount,
-		freeBuffers:     newIndexPool(arenaDevice.BufferCount),
-		freeBatches:     newIndexPool(normalizedCommitter.QueueSlots),
-		batches:         make([]Batch, normalizedCommitter.QueueSlots),
-		producerSeen:    make([]uint64, (arenaDevice.BufferCount+63)/64),
 		pendingCap:      uint64(normalizedCommitter.QueueSlots),
 		wake:            make(chan struct{}, 1),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 		failed:          make(chan struct{}),
 		failureNotified: make(chan struct{}),
-		commitScratch:   make([]Write, 0, min(initialCommitWrites, normalizedDevice.BufferCount)),
 		groupPageLimit:  normalizedDevice.BufferCount,
+	}
+	initIndexPool(&c.freeBuffersVal, arenaDevice.BufferCount)
+	c.freeBuffers = &c.freeBuffersVal
+	initIndexPool(&c.freeBatchesVal, normalizedCommitter.QueueSlots)
+	c.freeBatches = &c.freeBatchesVal
+	if normalizedCommitter.QueueSlots == len(c.batchInline) {
+		c.batches = c.batchInline[:]
+		if normalizedCommitter.MaxPagesPerBatch <= len(c.batchPagesInline) {
+			c.batches[0].pages = c.batchPagesInline[:0]
+			c.batches[0].bufferIndexes = c.batchIndexesInline[:0]
+		}
+	} else {
+		c.batches = make([]Batch, normalizedCommitter.QueueSlots)
+	}
+	seenWords := (arenaDevice.BufferCount + 63) / 64
+	if seenWords <= len(c.producerSeenInline) {
+		c.producerSeen = c.producerSeenInline[:seenWords]
+	} else {
+		c.producerSeen = make([]uint64, seenWords)
+	}
+	commitCap := min(initialCommitWrites, normalizedDevice.BufferCount)
+	if commitCap <= len(c.commitScratchInline) {
+		c.commitScratch = c.commitScratchInline[:0]
+	} else {
+		c.commitScratch = make([]Write, 0, commitCap)
 	}
 	c.observer = normalizedCommitter.PublicationObserver
 	if normalizedCommitter.ManualCheckpoint {
@@ -532,18 +564,24 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		// ordinary automatic group limit is smaller.
 		groupCapacity = normalizedCommitter.QueueSlots
 	}
-	c.groupScratch = make([]*Batch, 0, groupCapacity)
-	c.wait = sync.NewCond(&c.waitMu)
+	if groupCapacity <= len(c.groupScratchInline) {
+		c.groupScratch = c.groupScratchInline[:0]
+	} else {
+		c.groupScratch = make([]*Batch, 0, groupCapacity)
+	}
+	c.waitCond.L = &c.waitMu
+	c.wait = &c.waitCond
 	c.materializationNextSequence.Store(1)
 	for i := range c.batches {
 		batch := &c.batches[i]
 		batch.committer = c
 		batch.index = uint32(i)
 	}
-	initialized := make(chan committerInit, 1)
-	go c.run(file, initialized, open)
-	if result := <-initialized; result.err != nil {
-		return nil, result.err
+	c.initDone.Add(1)
+	go c.run(file, open)
+	c.initDone.Wait()
+	if c.initResult.err != nil {
+		return nil, c.initResult.err
 	}
 	return c, nil
 }

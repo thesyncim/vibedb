@@ -206,6 +206,11 @@ func scanCopyTiny(dst, src []byte) int {
 		*(*[16]byte)(dst) = *(*[16]byte)(src[:16])
 		return n
 	}
+	return scanCopyTinySlow(dst, src)
+}
+
+func scanCopyTinySlow(dst, src []byte) int {
+	n := len(src)
 	if n <= 32 && cap(src) >= 32 {
 		*(*[32]byte)(dst) = *(*[32]byte)(src[:32])
 		return n

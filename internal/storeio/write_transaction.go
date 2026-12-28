@@ -63,17 +63,19 @@ type ReuseEdit struct {
 // append extents, and publishes exactly one state root. It is single-owner and
 // must be aborted or published.
 type WriteTransaction struct {
-	committer    *Committer
-	cache        *PageCache
-	batch        *Batch
-	options      WriteTransactionOptions
-	fileEnd      uint64
-	nextID       uint64
-	allocated    int
-	writeLimit   int // includes any materialization patch descriptors
-	reuseEdits   []ReuseEdit
-	reuseEnabled bool
-	active       bool
+	committer      *Committer
+	cache          *PageCache
+	batch          *Batch
+	options        WriteTransactionOptions
+	fileEnd        uint64
+	nextID         uint64
+	allocated      int
+	writeLimit     int // includes any materialization patch descriptors
+	reuseEdits     []ReuseEdit
+	reuseEnabled   bool
+	active         bool
+	buildPageSlots [SegmentedTabletRouterMaxPages + 2]txBuildPage
+	buildPageMask  uint32
 }
 
 // UnrootedGenerationReservation is an append-only physical/logical namespace

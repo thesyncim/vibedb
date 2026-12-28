@@ -58,7 +58,7 @@ func TestBucketFoldBoundariesSurviveCollection(t *testing.T) {
 		t.Skip("no off-heap mapping on this platform")
 	}
 	t.Cleanup(func() {
-		_ = overlay.block.Close()
+		_ = overlay.Close()
 	})
 	const bucket = storeio.BucketID(33)
 	mutation := []primaryUnifiedOverlayBatchMutation{{
