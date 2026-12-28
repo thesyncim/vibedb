@@ -135,6 +135,7 @@ func BenchmarkStoreIndexTinSegments(b *testing.B) {
 				b.StopTimer()
 				tbl.mu.Lock()
 				clear(tbl.tinSegCache)
+				tbl.tinSegCache = tbl.tinSegCache[:0]
 				tbl.mu.Unlock()
 				b.StartTimer()
 				got, err := tbl.TinSegments(snap, "body", segs)

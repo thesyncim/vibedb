@@ -78,7 +78,7 @@ type Segment struct {
 	tapeRefs []ShapeTapeRef
 	narrow   []ShapeNarrowValue
 	shapes   *ShapeCache
-	widened  map[int][]vibejson.IndexEntry
+	widened  *segmentWidenedCache
 
 	// postings is the inverted existence/containment layer (segment_postings.go),
 	// built at commit under the Postings opt-in and nil until the first indexed
@@ -470,9 +470,9 @@ func (s *Segment) Reset() {
 	s.narrow = s.narrow[:0]
 	// The widened tape cache is keyed by document ordinal, and ordinals restart
 	// at zero. Left in place it would answer Doc(0) on the next batch with the
-	// previous batch's document — a wrong-answer bug, not a space one. Clearing
-	// keeps the map's buckets.
-	clear(s.widened)
+	// previous batch's document — a wrong-answer bug, not a space one. Reset
+	// clears entry slice headers while retaining backing capacity.
+	s.widened.reset()
 	// The postings index is dropped rather than emptied.
 	s.postings = nil
 	// The value dictionary is cleared while retaining its arena and table

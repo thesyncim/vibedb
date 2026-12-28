@@ -57,7 +57,7 @@ type Builder struct {
 	keyBytes int
 	closed   bool
 	shapes   []*ShapeRecord
-	shapeSet map[*ShapeRecord]struct{}
+	shapeIdx shapeIDIndex
 	// sourceHint is the exact JSON bytes in the preceding full chunk. It lets
 	// the next unpublished chunk reserve one bounded arena instead of retaining
 	// every geometric growth generation through already-built Index slices.
@@ -261,15 +261,12 @@ func storeBuilderSourceHeadroom(size, chunkDocuments int) int {
 func (b *Builder) flush() {
 	if b.options.ShapeTapes {
 		b.current.Docs.compactBuilderShapes()
-		if b.shapeSet == nil {
-			b.shapeSet = make(map[*ShapeRecord]struct{})
-		}
 		for _, rec := range b.current.Docs.shapes.shapes {
-			if _, exists := b.shapeSet[rec]; exists {
+			if _, exists := b.shapeIdx.find(b.shapes, rec); exists {
 				continue
 			}
-			b.shapeSet[rec] = struct{}{}
 			b.shapes = append(b.shapes, rec)
+			b.shapeIdx.insertLast(b.shapes)
 		}
 	}
 	// The page takes no further row: b.current is cleared below and every later
@@ -385,8 +382,6 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 		state.Generation = 1
 	}
 	collection := &Table{Options: b.options, options: b.options}
-	collection.free.pos = make(map[uint32]int)
-	collection.postingChunks.pos = make(map[uint32]int)
 	for id := uint32(0); id < b.chunks.Count; id++ {
 		chunk := b.chunks.Get(id)
 		if chunk != nil && int(chunk.Count) < b.options.ChunkDocuments {
@@ -405,7 +400,7 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 	b.chunks = storeChunkVector{}
 	b.current = nil
 	b.shapes = nil
-	b.shapeSet = nil
+	b.shapeIdx = shapeIDIndex{}
 	b.sourceHint = 0
 	b.entryHint = 0
 	b.keyBytes = 0

@@ -100,7 +100,8 @@ type docPostings struct {
 	keys      KeyInterner
 	keyShapes [][]int32
 	shapeDocs [][]int32
-	shapeIDs  map[*ShapeRecord]int32
+	shapeRecs []*ShapeRecord
+	shapeIdx  shapeIDIndex
 	remainder []int32
 
 	// Value-containment family. Maps a (path, canonical value) bucket to the
@@ -126,9 +127,7 @@ type docPostings struct {
 func (s *Segment) indexPostings(ord int, index vibejson.Index, ref ShapeTapeRef) {
 	p := s.postings
 	if p == nil {
-		p = &docPostings{
-			shapeIDs: make(map[*ShapeRecord]int32),
-		}
+		p = &docPostings{}
 		s.postings = p
 	}
 	o := int32(ord)
@@ -151,10 +150,12 @@ func (s *Segment) indexPostings(ord int, index vibejson.Index, ref ShapeTapeRef)
 // ordinal after later shape documents were indexed, so the cold branch inserts
 // that ordinal at its sorted position.
 func (p *docPostings) addShapeDoc(rec *ShapeRecord, ord int32) {
-	sid, seen := p.shapeIDs[rec]
+	sidU, seen := p.shapeIdx.find(p.shapeRecs, rec)
+	sid := int32(sidU)
 	if !seen {
 		sid = int32(len(p.shapeDocs))
-		p.shapeIDs[rec] = sid
+		p.shapeRecs = append(p.shapeRecs, rec)
+		p.shapeIdx.insertLast(p.shapeRecs)
 		p.shapeDocs = append(p.shapeDocs, nil)
 		for i := range rec.Fields {
 			id := p.keys.InternString(rec.Fields[i].decoded)

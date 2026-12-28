@@ -435,11 +435,7 @@ func TestTinCacheEvictionAndEmptySegments(t *testing.T) {
 
 	// Caching t2 on an already-cached state must not evict any other state.
 	c.mu.Lock()
-	var existing *State
-	for st := range c.tinCache {
-		existing = st
-		break
-	}
+	existing := c.tinCache[0].state
 	beforeCount := len(c.tinCache)
 	c.mu.Unlock()
 	if _, err := c.TinIndex(Snapshot{state: existing, coll: c}, "t2"); err != nil {

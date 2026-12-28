@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"unsafe"
 
@@ -112,7 +113,49 @@ func storeDocumentTemplateEqual(a, b vibejson.Index) bool {
 	return true
 }
 
-func newStoreDocumentTemplate(index vibejson.Index) *DocumentTemplate {
+// storeRowLayoutBuf holds transient per-row layout plans. Buffers of at least
+// storeSlabMinBytes are backed by bounded memlife off-heap slabs or mmap
+// regions and released deterministically via release.
+type storeRowLayoutBuf struct {
+	heap []storeOwnedRowLayout
+	slab storeSlabLease
+	n    int
+}
+
+func newStoreRowLayoutBuf(count int) storeRowLayoutBuf {
+	if count <= 0 {
+		return storeRowLayoutBuf{}
+	}
+	if count <= math.MaxInt/4 && count*4 >= storeSlabMinBytes {
+		return storeRowLayoutBuf{slab: acquireStoreSlab(count * 4), n: count}
+	}
+	return storeRowLayoutBuf{heap: make([]storeOwnedRowLayout, count), n: count}
+}
+
+func (b storeRowLayoutBuf) len() int { return b.n }
+
+func (b storeRowLayoutBuf) get(i int) storeOwnedRowLayout {
+	if b.slab.buf != nil {
+		return storeOwnedRowLayout(binary.LittleEndian.Uint32(b.slab.buf[i*4 : i*4+4]))
+	}
+	return b.heap[i]
+}
+
+func (b storeRowLayoutBuf) set(i int, v storeOwnedRowLayout) {
+	if b.slab.buf != nil {
+		binary.LittleEndian.PutUint32(b.slab.buf[i*4:i*4+4], uint32(v))
+		return
+	}
+	b.heap[i] = v
+}
+
+func (b *storeRowLayoutBuf) release() {
+	b.slab.release()
+	b.heap = nil
+	b.n = 0
+}
+
+func newStoreDocumentTemplate(index vibejson.Index) DocumentTemplate {
 	src := bytes.Clone(index.Src)
 	entries := make([]vibejson.IndexEntry, len(index.Entries))
 	copy(entries, index.Entries)
@@ -126,7 +169,7 @@ func newStoreDocumentTemplate(index vibejson.Index) *DocumentTemplate {
 		spanIndex[i] = spanCount
 		spanCount++
 	}
-	return &DocumentTemplate{
+	return DocumentTemplate{
 		Index: vibejson.Index{Src: src, Entries: entries}, spanIndex: spanIndex, spanCount: spanCount,
 	}
 }
@@ -137,14 +180,14 @@ func newStoreDocumentTemplate(index vibejson.Index) *DocumentTemplate {
 // exactly equal second layout promotes both rows. Classic and template rows
 // both end aligned to eight bytes, so promotion cannot change the alignment of
 // intervening rows; the asserted saving is an exact multiple of eight.
-func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*DocumentTemplate, []storeOwnedRowLayout, int, error) {
-	layouts := make([]storeOwnedRowLayout, count)
+func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]DocumentTemplate, storeRowLayoutBuf, int, error) {
+	layouts := newStoreRowLayoutBuf(count)
 	// Pointer-free open-addressed bucket heads (candidateID + 1; 0 = empty),
 	// chained through candidate.next. Replaces map[uint64][]uint16 and avoids
 	// per-bucket slice heap allocations.
 	buckets := make([]uint16, 128)
 	candidates := make([]storeDocumentTemplateCandidate, 0, 64)
-	templates := make([]*DocumentTemplate, 0, 16)
+	templates := make([]DocumentTemplate, 0, 16)
 	var recent [4]uint16
 	for i := range recent {
 		recent[i] = storeDocumentCandidateNone
@@ -159,7 +202,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 			ref := chunk.Docs.ShapeTapeRefAt(i)
 			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			if ref.Narrow {
-				layouts[row] = storeMakeOwnedRowLayout(narrowKind, 0, false)
+				layouts.set(row, storeMakeOwnedRowLayout(narrowKind, 0, false))
 			}
 			if ref.Rec != nil || !storeDocumentTemplateEligible(index) {
 				var ok bool
@@ -183,10 +226,10 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 					candidate.template = uint32(len(templates))
 					templates = append(templates, newStoreDocumentTemplate(candidate.index))
 					kind, _, _ := storeDocumentTemplateMetrics(candidate.index)
-					layouts[candidate.firstRow] = storeMakeOwnedRowLayout(kind, candidate.template, true)
+					layouts.set(candidate.firstRow, storeMakeOwnedRowLayout(kind, candidate.template, true))
 				}
 				rowTplKind, rowTplWidth, rowTplSpans = storeDocumentTemplateMetrics(index)
-				layouts[row] = storeMakeOwnedRowLayout(rowTplKind, candidate.template, true)
+				layouts.set(row, storeMakeOwnedRowLayout(rowTplKind, candidate.template, true))
 				matched = true
 				recent[recentNext] = candidateID
 				recentNext = (recentNext + 1) & (len(recent) - 1)
@@ -278,7 +321,8 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 		return true
 	})
 	if !valid || total > uint64(math.MaxInt) {
-		return nil, nil, 0, ErrCheckpointTooLarge
+		layouts.release()
+		return nil, storeRowLayoutBuf{}, 0, ErrCheckpointTooLarge
 	}
 	return templates, layouts, int(total), nil
 }

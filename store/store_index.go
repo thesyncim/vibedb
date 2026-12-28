@@ -235,8 +235,8 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		// Warm the sidecar for the current state; queries build lazily
 		// anyway, so backfill is an eager cache fill, never a requirement.
 		if state := c.state.Load(); state != nil {
-			if entry := c.tinCache[state]; entry != nil {
-				if cached, ok := entry.get(name); ok && cached.path == tdef.path && cached.index != nil {
+			if i := c.findTinCacheLocked(state); i >= 0 {
+				if cached, ok := c.tinCache[i].cache.get(name); ok && cached.path == tdef.path && cached.index != nil {
 					return tdef.indexInfo(), nil
 				}
 			}

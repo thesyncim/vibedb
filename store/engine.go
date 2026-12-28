@@ -11,7 +11,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storekey"
-	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -154,12 +153,12 @@ type Table struct {
 	// tinCache pins built tin indexes per snapshot State (see store_index_tin.go).
 	tinDefs              []tinDefinition
 	tinDefByName         bytemap.Table[uint32]
-	tinCache             map[*State]*tinStateCache
+	tinCache             []tinCacheState
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64
 	// tinSegCache pins segmented tin builds per State, keyed by index
 	// name and segment count.
-	tinSegCache map[*State]map[tinSegKey][]*tin.Index
+	tinSegCache []tinSegCacheState
 }
 
 // WithBulkSnapshot runs fn with c's current State (materializing an
@@ -235,34 +234,141 @@ type Chunk struct {
 	Count      uint8
 }
 
+const (
+	storeIDSetLinearLimit = 8
+	storeIDSetMinSlots    = 32
+	storeIDHashMul        = uint64(0x9e3779b97f4a7c15)
+)
+
+func storeIDHash(id uint32) uint64 {
+	return (uint64(id) * storeIDHashMul) >> 32
+}
+
+// storeIDSet maintains an O(1) dense set of uint32 chunk IDs using a flat
+// pointer-free open-addressed table packing (id<<32)|(pos+1). Sets of at most
+// storeIDSetLinearLimit elements scan ids directly with zero table allocation.
 type storeIDSet struct {
-	ids []uint32
-	pos map[uint32]int
+	ids   []uint32
+	slots []uint64
+}
+
+func (s *storeIDSet) growSlots(capacity int) {
+	slots := make([]uint64, capacity)
+	mask := uint64(capacity - 1)
+	for pos, id := range s.ids {
+		slot := storeIDHash(id) & mask
+		for slots[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		slots[slot] = uint64(id)<<32 | uint64(pos+1)
+	}
+	s.slots = slots
+}
+
+func (s *storeIDSet) setSlotPos(id uint32, pos int) {
+	mask := uint64(len(s.slots) - 1)
+	for slot := storeIDHash(id) & mask; ; slot = (slot + 1) & mask {
+		v := s.slots[slot]
+		if uint32(v>>32) == id {
+			s.slots[slot] = uint64(id)<<32 | uint64(pos+1)
+			return
+		}
+	}
 }
 
 func (s *storeIDSet) add(id uint32) {
-	if s.pos == nil {
-		s.pos = make(map[uint32]int)
+	if len(s.slots) == 0 {
+		for _, existing := range s.ids {
+			if existing == id {
+				return
+			}
+		}
+		if len(s.ids) < storeIDSetLinearLimit {
+			s.ids = append(s.ids, id)
+			return
+		}
+		s.growSlots(storeIDSetMinSlots)
+	} else {
+		mask := uint64(len(s.slots) - 1)
+		for slot := storeIDHash(id) & mask; ; slot = (slot + 1) & mask {
+			v := s.slots[slot]
+			if v == 0 {
+				break
+			}
+			if uint32(v>>32) == id {
+				return
+			}
+		}
+		if (len(s.ids)+1)*4 > len(s.slots)*3 {
+			s.growSlots(len(s.slots) * 2)
+		}
 	}
-	if _, exists := s.pos[id]; exists {
-		return
-	}
-	s.pos[id] = len(s.ids)
+	pos := len(s.ids)
 	s.ids = append(s.ids, id)
+	mask := uint64(len(s.slots) - 1)
+	slot := storeIDHash(id) & mask
+	for s.slots[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	s.slots[slot] = uint64(id)<<32 | uint64(pos+1)
 }
 
 func (s *storeIDSet) remove(id uint32) {
-	pos, exists := s.pos[id]
-	if !exists {
+	if len(s.slots) == 0 {
+		for pos, existing := range s.ids {
+			if existing == id {
+				last := len(s.ids) - 1
+				s.ids[pos] = s.ids[last]
+				s.ids = s.ids[:last]
+				return
+			}
+		}
 		return
+	}
+	mask := uint64(len(s.slots) - 1)
+	var delSlot uint64
+	var pos int
+	found := false
+	for slot := storeIDHash(id) & mask; ; slot = (slot + 1) & mask {
+		v := s.slots[slot]
+		if v == 0 {
+			return
+		}
+		if uint32(v>>32) == id {
+			delSlot = slot
+			pos = int(uint32(v)) - 1
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	// Backward-shift deletion keeps probe chains contiguous with zero tombstones.
+	hole := delSlot
+	scan := delSlot
+	for {
+		scan = (scan + 1) & mask
+		v := s.slots[scan]
+		if v == 0 {
+			s.slots[hole] = 0
+			break
+		}
+		home := storeIDHash(uint32(v>>32)) & mask
+		if (hole-home)&mask < (scan-home)&mask {
+			s.slots[hole] = v
+			hole = scan
+		}
 	}
 	last := len(s.ids) - 1
 	other := s.ids[last]
 	s.ids[pos] = other
 	s.ids = s.ids[:last]
-	delete(s.pos, id)
 	if pos != last {
-		s.pos[other] = pos
+		s.setSlotPos(other, pos)
+	}
+	if len(s.ids) == 0 && len(s.slots) > storeIDSetMinSlots*2 {
+		s.slots = nil
 	}
 }
 
@@ -286,7 +392,6 @@ func (c *Table) initLocked() (*State, error) {
 		return nil, err
 	}
 	c.options = options
-	c.free.pos = make(map[uint32]int)
 	state := &State{
 		seed: maphash.MakeSeed(), StateOptions: options.stateOptions(),
 	}

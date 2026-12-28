@@ -630,3 +630,73 @@ func (r FieldRef) In(v vibejson.Node) (vibejson.Node, bool) {
 	}
 	return vibejson.Node{Src: v.Src, Entry: entryAt(ke, 1)}, true
 }
+
+const (
+	shapeIDLinearLimit = 8
+	shapeIDMinSlots    = 32
+)
+
+// shapeIDIndex maps immutable *ShapeRecord pointers to their index in a
+// companion []*ShapeRecord slice without Go maps. Slots store 1-based indexes
+// (0 = empty), hashed on rec.fingerprint and verified by pointer equality so
+// fingerprint collisions remain exact. Slices up to shapeIDLinearLimit scan
+// directly with zero table allocation.
+type shapeIDIndex struct {
+	slots []uint32
+}
+
+func (idx shapeIDIndex) find(recs []*ShapeRecord, rec *ShapeRecord) (uint32, bool) {
+	if len(idx.slots) == 0 {
+		for i, existing := range recs {
+			if existing == rec {
+				return uint32(i), true
+			}
+		}
+		return 0, false
+	}
+	mask := uint64(len(idx.slots) - 1)
+	for slot := rec.fingerprint & mask; ; slot = (slot + 1) & mask {
+		stored := idx.slots[slot]
+		if stored == 0 {
+			return 0, false
+		}
+		if recs[stored-1] == rec {
+			return stored - 1, true
+		}
+	}
+}
+
+func (idx *shapeIDIndex) grow(recs []*ShapeRecord, capacity int) {
+	slots := make([]uint32, capacity)
+	mask := uint64(capacity - 1)
+	for i, rec := range recs {
+		slot := rec.fingerprint & mask
+		for slots[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		slots[slot] = uint32(i + 1)
+	}
+	idx.slots = slots
+}
+
+// insertLast registers recs[len(recs)-1], which must not already be indexed.
+func (idx *shapeIDIndex) insertLast(recs []*ShapeRecord) {
+	n := len(recs)
+	if len(idx.slots) == 0 {
+		if n <= shapeIDLinearLimit {
+			return
+		}
+		idx.grow(recs, shapeIDMinSlots)
+		return
+	}
+	if n*4 > len(idx.slots)*3 {
+		idx.grow(recs, len(idx.slots)*2)
+		return
+	}
+	mask := uint64(len(idx.slots) - 1)
+	slot := recs[n-1].fingerprint & mask
+	for idx.slots[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	idx.slots[slot] = uint32(n)
+}

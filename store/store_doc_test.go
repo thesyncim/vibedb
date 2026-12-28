@@ -162,7 +162,8 @@ func BenchmarkStoreDocumentTemplateBuild(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tpls, _, _, err := buildStoreDocumentTemplates(cv, count)
+		tpls, layouts, _, err := buildStoreDocumentTemplates(cv, count)
+		layouts.release()
 		if err != nil || len(tpls) != 32 {
 			b.Fatalf("buildStoreDocumentTemplates: tpls=%d err=%v", len(tpls), err)
 		}

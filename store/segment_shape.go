@@ -340,10 +340,119 @@ func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeT
 // lifetime so repeated Doc calls return stable handles. The lock makes Doc
 // safe for concurrent readers once appending stops, matching the classic
 // contract; classic documents never take it.
+const (
+	segmentWidenedLinearLimit = 8
+	segmentWidenedMinSlots    = 32
+)
+
+type segmentWidenedEntry struct {
+	entries []vibejson.IndexEntry
+	doc     int
+}
+
+// segmentWidenedCache memoizes widened classic tapes by document ordinal
+// without Go maps. Slots store 1-based indexes into items (0 = empty) and are
+// allocated only once more than segmentWidenedLinearLimit entries are cached.
+type segmentWidenedCache struct {
+	items []segmentWidenedEntry
+	slots []uint32
+}
+
+func (c *segmentWidenedCache) len() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.items)
+}
+
+func (c *segmentWidenedCache) reset() {
+	if c == nil {
+		return
+	}
+	clear(c.items)
+	c.items = c.items[:0]
+	clear(c.slots)
+}
+
+func (c *segmentWidenedCache) get(doc int) ([]vibejson.IndexEntry, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if len(c.slots) == 0 {
+		for i := range c.items {
+			if c.items[i].doc == doc {
+				return c.items[i].entries, true
+			}
+		}
+		return nil, false
+	}
+	mask := uint64(len(c.slots) - 1)
+	for slot := (uint64(doc) * storeIDHashMul) & mask; ; slot = (slot + 1) & mask {
+		ref := c.slots[slot]
+		if ref == 0 {
+			return nil, false
+		}
+		item := &c.items[ref-1]
+		if item.doc == doc {
+			return item.entries, true
+		}
+	}
+}
+
+func (c *segmentWidenedCache) growSlots(capacity int) {
+	slots := make([]uint32, capacity)
+	mask := uint64(capacity - 1)
+	for i := range c.items {
+		slot := (uint64(c.items[i].doc) * storeIDHashMul) & mask
+		for slots[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		slots[slot] = uint32(i + 1)
+	}
+	c.slots = slots
+}
+
+func (c *segmentWidenedCache) put(doc int, entries []vibejson.IndexEntry) {
+	if len(c.slots) == 0 {
+		for i := range c.items {
+			if c.items[i].doc == doc {
+				c.items[i].entries = entries
+				return
+			}
+		}
+		c.items = append(c.items, segmentWidenedEntry{entries: entries, doc: doc})
+		if len(c.items) > segmentWidenedLinearLimit {
+			c.growSlots(segmentWidenedMinSlots)
+		}
+		return
+	}
+	mask := uint64(len(c.slots) - 1)
+	for slot := (uint64(doc) * storeIDHashMul) & mask; ; slot = (slot + 1) & mask {
+		ref := c.slots[slot]
+		if ref == 0 {
+			break
+		}
+		if c.items[ref-1].doc == doc {
+			c.items[ref-1].entries = entries
+			return
+		}
+	}
+	c.items = append(c.items, segmentWidenedEntry{entries: entries, doc: doc})
+	if len(c.items)*4 > len(c.slots)*3 {
+		c.growSlots(len(c.slots) * 2)
+		return
+	}
+	slot := (uint64(doc) * storeIDHashMul) & mask
+	for c.slots[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	c.slots[slot] = uint32(len(c.items))
+}
+
 func (s *Segment) widenShapeTape(i int, r ShapeTapeRef) vibejson.Index {
 	s.widenMu.Lock()
 	defer s.widenMu.Unlock()
-	if entries, ok := s.widened[i]; ok {
+	if entries, ok := s.widened.get(i); ok {
 		return vibejson.Index{Src: s.DocAt(i).Src, Entries: entries}
 	}
 	index := vibejson.Index{Src: s.DocAt(i).Src, Entries: s.synthShapeTape(i, r)}
@@ -351,9 +460,9 @@ func (s *Segment) widenShapeTape(i int, r ShapeTapeRef) vibejson.Index {
 		enrichKeyHashes(&index)
 	}
 	if s.widened == nil {
-		s.widened = make(map[int][]vibejson.IndexEntry)
+		s.widened = &segmentWidenedCache{}
 	}
-	s.widened[i] = index.Entries
+	s.widened.put(i, index.Entries)
 	return index
 }
 
@@ -512,7 +621,7 @@ func (s *Segment) Stats() SegmentStats {
 		}
 	}
 	s.widenMu.Lock()
-	st.Widened = len(s.widened)
+	st.Widened = s.widened.len()
 	s.widenMu.Unlock()
 	if s.ValueDict {
 		s.fillValueDictStats(&st)

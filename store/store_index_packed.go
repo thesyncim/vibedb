@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
@@ -169,6 +170,115 @@ func (node *storeIndexMaskBranch) appendMasks(level uint8, prefix uint32, dst *[
 	}
 }
 
+// storePackedSpanBuf and storePackedMaskBuf hold transient span and chunk-mask
+// arrays during packIndex. Buffers at or above storeSlabMinBytes are backed by
+// bounded memlife off-heap slabs or mmap regions and released deterministically.
+type storePackedSpanBuf struct {
+	heap []storePackedStreamSpan
+	slab storeSlabLease
+	n    int
+}
+
+func newStorePackedSpanBuf(n int) storePackedSpanBuf {
+	if n <= 0 {
+		return storePackedSpanBuf{}
+	}
+	if n <= math.MaxInt/16 && n*16 >= storeSlabMinBytes {
+		return storePackedSpanBuf{slab: acquireStoreSlab(n * 16), n: n}
+	}
+	return storePackedSpanBuf{heap: make([]storePackedStreamSpan, n), n: n}
+}
+
+func (b storePackedSpanBuf) len() int { return b.n }
+
+func (b storePackedSpanBuf) get(i int) storePackedStreamSpan {
+	if b.slab.buf != nil {
+		off := i * 16
+		raw := b.slab.buf[off : off+16]
+		return storePackedStreamSpan{
+			hash:  binary.LittleEndian.Uint64(raw[0:8]),
+			start: binary.LittleEndian.Uint32(raw[8:12]),
+			count: binary.LittleEndian.Uint32(raw[12:16]),
+		}
+	}
+	return b.heap[i]
+}
+
+func (b storePackedSpanBuf) set(i int, s storePackedStreamSpan) {
+	if b.slab.buf != nil {
+		off := i * 16
+		raw := b.slab.buf[off : off+16]
+		binary.LittleEndian.PutUint64(raw[0:8], s.hash)
+		binary.LittleEndian.PutUint32(raw[8:12], s.start)
+		binary.LittleEndian.PutUint32(raw[12:16], s.count)
+		return
+	}
+	b.heap[i] = s
+}
+
+func (b *storePackedSpanBuf) release() {
+	b.slab.release()
+	b.heap = nil
+	b.n = 0
+}
+
+type storePackedMaskBuf struct {
+	heap []storeIndexChunkMask
+	slab storeSlabLease
+	n    int
+}
+
+func newStorePackedMaskBuf(capacity int) storePackedMaskBuf {
+	if capacity <= 0 {
+		return storePackedMaskBuf{}
+	}
+	if capacity <= math.MaxInt/16 && capacity*16 >= storeSlabMinBytes {
+		return storePackedMaskBuf{slab: acquireStoreSlab(capacity * 16)}
+	}
+	return storePackedMaskBuf{heap: make([]storeIndexChunkMask, 0, capacity)}
+}
+
+func (b storePackedMaskBuf) len() int { return b.n }
+
+func (b *storePackedMaskBuf) append(v storeIndexChunkMask) {
+	if b.slab.buf != nil {
+		off := b.n * 16
+		raw := b.slab.buf[off : off+16]
+		binary.LittleEndian.PutUint32(raw[0:4], v.chunk)
+		binary.LittleEndian.PutUint64(raw[8:16], v.mask)
+		b.n++
+		return
+	}
+	b.heap = append(b.heap, v)
+	b.n++
+}
+
+func (b storePackedMaskBuf) loadRange(start, count uint32, scratch []storeIndexChunkMask) (out, nextScratch []storeIndexChunkMask) {
+	if b.slab.buf == nil {
+		return b.heap[start : start+count], scratch
+	}
+	s := scratch[:0]
+	if cap(s) < int(count) {
+		s = make([]storeIndexChunkMask, 0, int(count))
+	}
+	buf := b.slab.buf
+	for i := uint32(0); i < count; i++ {
+		off := int(start+i) * 16
+		raw := buf[off : off+16]
+		s = append(s, storeIndexChunkMask{
+			chunk: binary.LittleEndian.Uint32(raw[0:4]),
+			mask:  binary.LittleEndian.Uint64(raw[8:16]),
+		})
+	}
+	return s, s
+}
+
+func (b *storePackedMaskBuf) release() {
+	b.slab.release()
+	b.heap = nil
+	b.n = 0
+}
+
 // packIndex folds a completed transient posting HAMT directly
 // into an immutable packed base using two pointer-free flat slices (spans and
 // chunk-mask arena), eliminating the intermediate map and per-stream slices.
@@ -193,7 +303,9 @@ func (root *storeIndexPostingNode) packIndex() (*storePackedIndex, error) {
 
 // packIndex builds an immutable packed base directly from
 // an O(1)-grouped pointer-free backfill table, sorting only the distinct
-// tuple hashes and reusing the single span encoder.
+// tuple hashes and reusing the single span encoder. Transient span and arena
+// buffers at or above storeSlabMinBytes are backed off-heap and released
+// before return.
 func (m *storeIndexBulkMap) packIndex() (*storePackedIndex, error) {
 	if m == nil || len(m.groups) == 0 {
 		return nil, nil
@@ -204,23 +316,32 @@ func (m *storeIndexBulkMap) packIndex() (*storePackedIndex, error) {
 	slices.SortFunc(m.groups, func(a, b storeIndexBulkGroup) int {
 		return cmp.Compare(a.hash, b.hash)
 	})
-	spans := make([]storePackedStreamSpan, len(m.groups))
-	arena := make([]storeIndexChunkMask, 0, len(m.nodes))
+	spans := newStorePackedSpanBuf(len(m.groups))
+	defer spans.release()
+	arena := newStorePackedMaskBuf(len(m.nodes))
+	defer arena.release()
 	nodes := m.nodes
 	for i := range m.groups {
 		g := m.groups[i]
-		start := uint32(len(arena))
+		start := uint32(arena.len())
 		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
 			n := nodes[cur-1]
-			arena = append(arena, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+			arena.append(storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
 		}
-		spans[i] = storePackedStreamSpan{hash: g.hash, start: start, count: g.count}
+		spans.set(i, storePackedStreamSpan{hash: g.hash, start: start, count: g.count})
 	}
-	return newStorePackedIndexFromSpans(spans, arena)
+	return newStorePackedIndexFromBufs(spans, arena)
 }
 
 func newStorePackedIndexFromSpans(spans []storePackedStreamSpan, arena []storeIndexChunkMask) (*storePackedIndex, error) {
-	if len(spans) == 0 {
+	return newStorePackedIndexFromBufs(
+		storePackedSpanBuf{heap: spans, n: len(spans)},
+		storePackedMaskBuf{heap: arena, n: len(arena)},
+	)
+}
+
+func newStorePackedIndexFromBufs(spans storePackedSpanBuf, arena storePackedMaskBuf) (*storePackedIndex, error) {
+	if spans.len() == 0 {
 		return nil, nil
 	}
 	pageCount, err := storePackedIndexPageCountSpans(spans, arena)
@@ -231,11 +352,11 @@ func newStorePackedIndexFromSpans(spans []storePackedStreamSpan, arena []storeIn
 		return nil, ErrCheckpointTooLarge
 	}
 	if pageCount < 0 || pageCount > math.MaxInt/storePackedIndexPageSize ||
-		len(spans) > math.MaxInt/storePackedIndexRefBytes {
+		spans.len() > math.MaxInt/storePackedIndexRefBytes {
 		return nil, ErrCheckpointTooLarge
 	}
 	pageBytes := pageCount * storePackedIndexPageSize
-	refBytes := len(spans) * storePackedIndexRefBytes
+	refBytes := spans.len() * storePackedIndexRefBytes
 	if pageBytes > math.MaxInt-refBytes {
 		return nil, ErrCheckpointTooLarge
 	}
@@ -244,10 +365,10 @@ func newStorePackedIndexFromSpans(spans []storePackedStreamSpan, arena []storeIn
 		return nil, err
 	}
 	data := block.Bytes()
-	refs := unsafe.Slice((*storePackedIndexRef)(unsafe.Pointer(&data[pageBytes])), len(spans))
+	refs := unsafe.Slice((*storePackedIndexRef)(unsafe.Pointer(&data[pageBytes])), spans.len())
 	packed := &storePackedIndex{
 		refs: refs, views: make([]storeio.PostingPageView, pageCount), block: block,
-		fingerprints: uint64(len(spans)),
+		fingerprints: uint64(spans.len()),
 	}
 	runtime.SetFinalizer(packed, (*storePackedIndex).release)
 	if err := packed.encodeSpans(data[:pageBytes], spans, arena); err != nil {
@@ -280,7 +401,7 @@ func (p *storePackedIndex) externalBytes() uint64 {
 	return uint64(p.block.Len())
 }
 
-func storePackedIndexPageCountSpans(spans []storePackedStreamSpan, arena []storeIndexChunkMask) (int, error) {
+func storePackedIndexPageCountSpans(spans storePackedSpanBuf, arena storePackedMaskBuf) (int, error) {
 	pages := 0
 	used := storeio.PostingPagePayloadHeaderSize
 	flush := func() {
@@ -289,8 +410,12 @@ func storePackedIndexPageCountSpans(spans []storePackedStreamSpan, arena []store
 			used = storeio.PostingPagePayloadHeaderSize
 		}
 	}
-	for _, span := range spans {
-		remaining := arena[span.start : span.start+span.count]
+	var scratchBuf [MaxChunkDocuments]storeIndexChunkMask
+	scratch := scratchBuf[:0]
+	for i := range spans.len() {
+		span := spans.get(i)
+		var remaining []storeIndexChunkMask
+		remaining, scratch = arena.loadRange(span.start, span.count, scratch)
 		for len(remaining) != 0 {
 			capacity := storePackedIndexPageSize - storeio.PageHeaderSize - storeio.PageTrailerSize -
 				used - storeio.PostingSegmentHeaderSize
@@ -338,13 +463,13 @@ func storePackedIndexPrefix(entries []storeIndexChunkMask, capacity int) (count,
 	return count, encoded, nil
 }
 
-func (p *storePackedIndex) encodeSpans(pageBytes []byte, spans []storePackedStreamSpan, arena []storeIndexChunkMask) error {
+func (p *storePackedIndex) encodeSpans(pageBytes []byte, spans storePackedSpanBuf, arena storePackedMaskBuf) error {
 	var storeID [16]byte
 	if _, err := rand.Read(storeID[:]); err != nil {
 		return fmt.Errorf("vibedb: packed exact-index identity: %w", err)
 	}
-	segments := make([]storeio.PostingSegment, 0, min(len(spans), storePackedIndexMaxSegments))
-	entries := make([]storeio.PostingEntry, 0, min(len(arena), storePackedIndexMaxEntries))
+	segments := make([]storeio.PostingSegment, 0, min(spans.len(), storePackedIndexMaxSegments))
+	entries := make([]storeio.PostingEntry, 0, min(arena.len(), storePackedIndexMaxEntries))
 	pageIndex := 0
 	used := storeio.PostingPagePayloadHeaderSize
 	nextLogicalID := storePackedIndexFirstLogicalID + uint64(len(p.views))
@@ -373,8 +498,12 @@ func (p *storePackedIndex) encodeSpans(pageBytes []byte, spans []storePackedStre
 		return nil
 	}
 
-	for streamIndex, span := range spans {
-		remaining := arena[span.start : span.start+span.count]
+	var scratchBuf [MaxChunkDocuments]storeIndexChunkMask
+	scratch := scratchBuf[:0]
+	for streamIndex := range spans.len() {
+		span := spans.get(streamIndex)
+		var remaining []storeIndexChunkMask
+		remaining, scratch = arena.loadRange(span.start, span.count, scratch)
 		first := true
 		for len(remaining) != 0 {
 			capacity := storePackedIndexPageSize - storeio.PageHeaderSize - storeio.PageTrailerSize -

@@ -106,15 +106,12 @@ func (m *storeIndexBulkMap) applyTo(root *storeIndexPostingNode) *storeIndexPost
 		// The trie consumes low radix digits first.
 		return cmp.Compare(bits.Reverse64(a.hash), bits.Reverse64(b.hash))
 	})
-	var stack [MaxChunkDocuments]storeIndexChunkMask
-	scratch := stack[:0]
-	return root.mergeBulk(m.groups, m.nodes, 0, &scratch)
+	return root.mergeBulk(m.groups, m.nodes, 0)
 }
 
 func (g storeIndexBulkGroup) postingLeaf(
 	nodes []storeIndexBulkNode,
 	existing *storeIndexPostingLeaf,
-	scratch *[]storeIndexChunkMask,
 ) *storeIndexPostingLeaf {
 	if existing == nil && g.count <= storeIndexInlineMasks {
 		var masks storeIndexMasks
@@ -128,15 +125,15 @@ func (g storeIndexBulkGroup) postingLeaf(
 		}
 		return &storeIndexPostingLeaf{hash: g.hash, masks: masks}
 	}
-	s := (*scratch)[:0]
-	if cap(s) < int(g.count) {
+	var stack [MaxChunkDocuments]storeIndexChunkMask
+	s := stack[:0]
+	if int(g.count) > len(stack) {
 		s = make([]storeIndexChunkMask, 0, int(g.count))
 	}
 	for cur := g.head; cur != 0; cur = nodes[cur-1].next {
 		n := nodes[cur-1]
 		s = append(s, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
 	}
-	*scratch = s
 	if existing != nil {
 		return &storeIndexPostingLeaf{hash: g.hash, masks: existing.masks.mergeBulk(s)}
 	}
@@ -147,7 +144,6 @@ func (root *storeIndexPostingNode) mergeBulk(
 	groups []storeIndexBulkGroup,
 	nodes []storeIndexBulkNode,
 	shift uint,
-	scratch *[]storeIndexChunkMask,
 ) *storeIndexPostingNode {
 	if len(groups) == 0 {
 		return root
@@ -156,7 +152,7 @@ func (root *storeIndexPostingNode) mergeBulk(
 	if root != nil {
 		*out = *root
 	}
-	out.mergeBulkInto(groups, nodes, shift, scratch)
+	out.mergeBulkInto(groups, nodes, shift)
 	return out
 }
 
@@ -164,7 +160,6 @@ func (out *storeIndexPostingNode) mergeBulkInto(
 	groups []storeIndexBulkGroup,
 	nodes []storeIndexBulkNode,
 	shift uint,
-	scratch *[]storeIndexChunkMask,
 ) {
 	nextShift := shift + storeIndexTrieBits
 	for first := 0; first < len(groups); {
@@ -177,22 +172,22 @@ func (out *storeIndexPostingNode) mergeBulkInto(
 		if last-first == 1 {
 			g := groups[first]
 			if slot.child != nil {
-				slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift, scratch)
+				slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift)
 			} else if slot.leaf == nil {
-				slot.leaf = g.postingLeaf(nodes, nil, scratch)
+				slot.leaf = g.postingLeaf(nodes, nil)
 			} else if slot.leaf.hash == g.hash {
-				slot.leaf = g.postingLeaf(nodes, slot.leaf, scratch)
+				slot.leaf = g.postingLeaf(nodes, slot.leaf)
 			} else {
-				slot.child = storeIndexPostingSplit(nextShift, slot.leaf, g.postingLeaf(nodes, nil, scratch))
+				slot.child = storeIndexPostingSplit(nextShift, slot.leaf, g.postingLeaf(nodes, nil))
 				slot.leaf = nil
 			}
 		} else if slot.child != nil || slot.leaf == nil {
-			slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift, scratch)
+			slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift)
 		} else {
 			existing := slot.leaf
 			seed := new(storeIndexPostingNode)
 			seed.slots[(existing.hash>>nextShift)&storeIndexTrieMask].leaf = existing
-			seed.mergeBulkInto(groups[first:last], nodes, nextShift, scratch)
+			seed.mergeBulkInto(groups[first:last], nodes, nextShift)
 			slot.child = seed
 			slot.leaf = nil
 		}
