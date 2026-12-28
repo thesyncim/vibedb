@@ -297,34 +297,58 @@ func (c *Table) punchDurableFreeExtentsLocked() error {
 	return err
 }
 
-// punchDurableFreeExtentsBatchLocked does nothing while DeferSyncs is in
-// effect. Neither fence it must follow has been issued then, and the load that
-// deferred them reuses the freed extents it would punch, so the punch would
-// only be paid for twice. The pass returns authority zero, so the first
-// physical generation after ResumeSyncs runs it as usual.
-func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
+type holePunchBatch struct {
+	state            *fileStoreState
+	ranges           []storeio.FreeExtent
+	limit            int
+	reusableCursor   uint64
+	pendingCursor    storeio.PunchableExtentCursor
+	absorbedCursor   uint64
+	source           int
+	current          uint64
+	fallback         uint64
+	candidateRanges  [fileStoreHolePunchCandidateRuns][2]int
+	candidateSources [fileStoreHolePunchCandidateRuns]uint8
+	sourceCandidates [fileStoreHolePunchSourceCount]int
+	completed        [fileStoreHolePunchCandidateWindow]bool
+	sourceActive     [fileStoreHolePunchSourceCount]bool
+	activeCount      int
+	candidateCount   int
+	sourceByteBudget [fileStoreHolePunchSourceCount]uint64
+	physical         [fileStoreHolePunchCandidateRuns]storeio.FreeExtent
+	deferred         [fileStoreHolePunchCandidateRuns]bool
+	partialCandidate [fileStoreHolePunchCandidateRuns]bool
+	partialFinishes  [fileStoreHolePunchCandidateRuns]bool
+	partialProgress  [fileStoreHolePunchCandidateRuns]uint64
+	attempted        [fileStoreHolePunchCandidateRuns]bool
+	sourceResolved   [fileStoreHolePunchSourceCount]int
+	selected         int
+	selectedBytes    uint64
+}
+
+func (c *Table) prepareHolePunchBatchLocked() (state *fileStoreState, current, fallback uint64, ready bool, err error) {
 	if c == nil || c.file == nil || c.committer == nil || c.reclaimer == nil ||
 		c.holePunchDisabled || c.holePunchInBackoff() ||
 		c.syncDeferral.Deferred() ||
 		(cap(c.freeImageScratch) == 0 && c.freeImageScratchCapacity == 0) {
-		return 0, nil
+		return nil, 0, 0, false, nil
 	}
 	if c.freeImageScratchInUse {
-		return 0, fmt.Errorf(
+		return nil, 0, 0, false, fmt.Errorf(
 			"%w: hole punch raced free-image planner",
 			storeio.ErrFreeLogCorrupt,
 		)
 	}
 	if len(c.reusable) == 0 && c.reclaimer.PendingCount() == 0 &&
 		len(c.retirementAbsorbed) == 0 {
-		return 0, nil
+		return nil, 0, 0, false, nil
 	}
 	if cap(c.freeImageScratch) < fileStoreHolePunchCandidateWindow &&
 		c.freeImageScratchCapacity > 0 {
 		if err := c.ensureFreeScratchCapacityLocked(
 			0, fileStoreHolePunchCandidateWindow,
 		); err != nil {
-			return 0, err
+			return nil, 0, 0, false, err
 		}
 	}
 
@@ -333,16 +357,16 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	// gate used by that callback; the generation returned from this function is
 	// therefore exactly the generation whose safety floor the planner used.
 	c.snapshotGate.Lock()
-	state := c.durableState.Load()
+	state = c.durableState.Load()
 	if state == nil || state.root.Generation == 0 {
 		c.snapshotGate.Unlock()
-		return 0, nil
+		return nil, 0, 0, false, nil
 	}
-	current := c.committer.DurableGeneration()
-	fallback := c.effectiveRecoveryFloor(state.root.Generation)
+	current = c.committer.DurableGeneration()
+	fallback = c.effectiveRecoveryFloor(state.root.Generation)
 	if current == 0 || fallback == 0 || state.root.Generation < current {
 		c.snapshotGate.Unlock()
-		return 0, nil
+		return nil, 0, 0, false, nil
 	}
 	// recycleRecoveryJournalLocked can deliberately retain a newer carried
 	// suffix while an older physical cut drains. A nil return in that case is a
@@ -350,213 +374,197 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	// later physical root whose successful recycle covers this exact watermark.
 	if c.journalEnabled() && c.journal.BaseGeneration() < current {
 		c.snapshotGate.Unlock()
-		return 0, nil
+		return nil, 0, 0, false, nil
 	}
+	return state, current, fallback, true, nil
+}
 
-	c.beginReaderFence()
-	readerFenceHeld := true
-	releaseReaderFence := func() {
-		if !readerFenceHeld {
-			return
-		}
-		readerFenceHeld = false
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
-	}
-	defer releaseReaderFence()
-
-	ranges := c.freeImageScratch[:0]
-	defer func() {
-		clear(ranges)
-		c.freeImageScratch = c.freeImageScratch[:0]
-	}()
-	limit := min(cap(ranges), fileStoreHolePunchCandidateWindow)
-	reusableCursor := c.holePunchReusableCursor
-	pendingCursor := c.holePunchPendingCursor
-	absorbedCursor := c.holePunchAbsorbedCursor
-	source := int(c.holePunchCandidateSource % fileStoreHolePunchSourceCount)
-	var candidateRanges [fileStoreHolePunchCandidateRuns][2]int
-	var candidateSources [fileStoreHolePunchCandidateRuns]uint8
-	var sourceCandidates [fileStoreHolePunchSourceCount]int
-	var completed [fileStoreHolePunchCandidateWindow]bool
-	candidateCount := 0
-
+func (c *Table) probeHolePunchSources(b *holePunchBatch) {
 	// Probe one identity per source before partitioning the fixed discovery
 	// budget. Equal fixed thirds strand two thirds of the work whenever pending
 	// and absorbed are empty, which lets the reusable sweep fall behind sustained
 	// churn even though the foreground bound has ample room. Three fixed probes
 	// keep the decision bounded; the full 1,024-identity/64-run budget is then
 	// divided only among sources that currently have work.
-	var sourceActive [fileStoreHolePunchSourceCount]bool
-	activeCount := 0
 	for turn := 0; turn < fileStoreHolePunchSourceCount; turn++ {
-		candidateSource := (source + turn) % fileStoreHolePunchSourceCount
+		candidateSource := (b.source + turn) % fileStoreHolePunchSourceCount
 		var probe [1]storeio.FreeExtent
 		switch candidateSource {
 		case 0:
 			copied, next := appendHolePunchOffsetWindow(
-				probe[:0], c.reusable, reusableCursor, 1,
+				probe[:0], c.reusable, b.reusableCursor, 1,
 			)
-			sourceActive[candidateSource] = len(copied) != 0
-			if !sourceActive[candidateSource] {
-				reusableCursor = next
+			b.sourceActive[candidateSource] = len(copied) != 0
+			if !b.sourceActive[candidateSource] {
+				b.reusableCursor = next
 			}
 		case 1:
 			copied, next, _ := c.reclaimer.AppendPunchableAfter(
-				probe[:0], current, fallback, pendingCursor, 1,
+				probe[:0], b.current, b.fallback, b.pendingCursor, 1,
 			)
-			sourceActive[candidateSource] = len(copied) != 0
-			if !sourceActive[candidateSource] {
-				pendingCursor = next
+			b.sourceActive[candidateSource] = len(copied) != 0
+			if !b.sourceActive[candidateSource] {
+				b.pendingCursor = next
 			}
 		case 2:
 			copied, next := appendHolePunchIndexWindow(
-				probe[:0], c.retirementAbsorbed, absorbedCursor, 1,
+				probe[:0], c.retirementAbsorbed, b.absorbedCursor, 1,
 			)
-			sourceActive[candidateSource] = len(copied) != 0
-			if !sourceActive[candidateSource] {
-				absorbedCursor = next
+			b.sourceActive[candidateSource] = len(copied) != 0
+			if !b.sourceActive[candidateSource] {
+				b.absorbedCursor = next
 			}
 		}
-		if sourceActive[candidateSource] {
-			activeCount++
+		if b.sourceActive[candidateSource] {
+			b.activeCount++
 		}
 	}
+}
 
-	appendSource := func(
-		candidateSource, identityLimit, rangeLimit int,
-	) (identities, candidateRuns int, done bool) {
-		if identityLimit <= 0 || rangeLimit <= 0 {
-			return 0, 0, false
+func (c *Table) appendHolePunchSource(
+	b *holePunchBatch, candidateSource, identityLimit, rangeLimit int,
+) (identities, candidateRuns int, done bool) {
+	if identityLimit <= 0 || rangeLimit <= 0 {
+		return 0, 0, false
+	}
+	before := len(b.ranges)
+	switch candidateSource {
+	case 0:
+		beforeCursor := b.reusableCursor
+		b.ranges, b.reusableCursor = appendHolePunchOffsetWindow(
+			b.ranges, c.reusable, b.reusableCursor, identityLimit,
+		)
+		done = b.reusableCursor == fileStoreHolePunchOffsetSweepDone
+		for rank := before; rank < len(b.ranges); rank++ {
+			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
 		}
-		before := len(ranges)
-		switch candidateSource {
-		case 0:
-			beforeCursor := reusableCursor
-			ranges, reusableCursor = appendHolePunchOffsetWindow(
-				ranges, c.reusable, reusableCursor, identityLimit,
+		kept, _ := fileStoreHolePunchCandidatePrefix(
+			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
+		)
+		if kept < len(b.ranges)-before {
+			b.ranges = b.ranges[:before]
+			b.reusableCursor = beforeCursor
+			b.ranges, b.reusableCursor = appendHolePunchOffsetWindow(
+				b.ranges, c.reusable, b.reusableCursor, kept,
 			)
-			done = reusableCursor == fileStoreHolePunchOffsetSweepDone
-			for rank := before; rank < len(ranges); rank++ {
-				completed[rank] = c.holePunchCompleted(ranges[rank])
+			for rank := before; rank < len(b.ranges); rank++ {
+				b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
 			}
-			kept, _ := fileStoreHolePunchCandidatePrefix(
-				ranges[before:], completed[before:len(ranges)], rangeLimit,
-			)
-			if kept < len(ranges)-before {
-				ranges = ranges[:before]
-				reusableCursor = beforeCursor
-				ranges, reusableCursor = appendHolePunchOffsetWindow(
-					ranges, c.reusable, reusableCursor, kept,
-				)
-				for rank := before; rank < len(ranges); rank++ {
-					completed[rank] = c.holePunchCompleted(ranges[rank])
-				}
-				done = false
-			}
-		case 1:
-			beforeCursor := pendingCursor
-			ranges, pendingCursor, done = c.reclaimer.AppendPunchableAfter(
-				ranges, current, fallback, pendingCursor, identityLimit,
-			)
-			for rank := before; rank < len(ranges); rank++ {
-				completed[rank] = c.holePunchCompleted(ranges[rank])
-			}
-			kept, _ := fileStoreHolePunchCandidatePrefix(
-				ranges[before:], completed[before:len(ranges)], rangeLimit,
-			)
-			if kept < len(ranges)-before {
-				ranges = ranges[:before]
-				pendingCursor = beforeCursor
-				ranges, pendingCursor, _ = c.reclaimer.AppendPunchableAfter(
-					ranges, current, fallback, pendingCursor, kept,
-				)
-				for rank := before; rank < len(ranges); rank++ {
-					completed[rank] = c.holePunchCompleted(ranges[rank])
-				}
-				done = false
-			}
-		case 2:
-			beforeCursor := absorbedCursor
-			ranges, absorbedCursor = appendHolePunchIndexWindow(
-				ranges, c.retirementAbsorbed, absorbedCursor, identityLimit,
-			)
-			done = absorbedCursor >= uint64(len(c.retirementAbsorbed))
-			for rank := before; rank < len(ranges); rank++ {
-				completed[rank] = c.holePunchCompleted(ranges[rank])
-			}
-			kept, _ := fileStoreHolePunchCandidatePrefix(
-				ranges[before:], completed[before:len(ranges)], rangeLimit,
-			)
-			if kept < len(ranges)-before {
-				ranges = ranges[:before+kept]
-				absorbedCursor = beforeCursor + uint64(kept)
-				done = false
-			}
+			done = false
 		}
-		identities = len(ranges) - before
-		first, previous := -1, -1
-		runBytes := uint64(0)
-		for rank := before; rank <= len(ranges); rank++ {
-			if rank != len(ranges) && completed[rank] {
-				if first >= 0 {
-					candidateRanges[candidateCount] = [2]int{first, rank}
-					candidateSources[candidateCount] = uint8(candidateSource)
-					candidateCount++
-					candidateRuns++
-					sourceCandidates[candidateSource]++
-					first = -1
-				}
-				previous = -1
-				runBytes = 0
-				continue
+	case 1:
+		beforeCursor := b.pendingCursor
+		b.ranges, b.pendingCursor, done = c.reclaimer.AppendPunchableAfter(
+			b.ranges, b.current, b.fallback, b.pendingCursor, identityLimit,
+		)
+		for rank := before; rank < len(b.ranges); rank++ {
+			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
+		}
+		kept, _ := fileStoreHolePunchCandidatePrefix(
+			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
+		)
+		if kept < len(b.ranges)-before {
+			b.ranges = b.ranges[:before]
+			b.pendingCursor = beforeCursor
+			b.ranges, b.pendingCursor, _ = c.reclaimer.AppendPunchableAfter(
+				b.ranges, b.current, b.fallback, b.pendingCursor, kept,
+			)
+			for rank := before; rank < len(b.ranges); rank++ {
+				b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
 			}
-			if rank != len(ranges) && first < 0 {
-				first, previous = rank, rank
-				runBytes = ranges[rank].Length
-				continue
-			}
-			if rank != len(ranges) && previous >= 0 &&
-				fileStoreHolePunchRunContinues(
-					ranges[previous], ranges[rank], runBytes,
-				) {
-				previous = rank
-				runBytes += ranges[rank].Length
-				continue
-			}
+			done = false
+		}
+	case 2:
+		beforeCursor := b.absorbedCursor
+		b.ranges, b.absorbedCursor = appendHolePunchIndexWindow(
+			b.ranges, c.retirementAbsorbed, b.absorbedCursor, identityLimit,
+		)
+		done = b.absorbedCursor >= uint64(len(c.retirementAbsorbed))
+		for rank := before; rank < len(b.ranges); rank++ {
+			b.completed[rank] = c.holePunchCompleted(b.ranges[rank])
+		}
+		kept, _ := fileStoreHolePunchCandidatePrefix(
+			b.ranges[before:], b.completed[before:len(b.ranges)], rangeLimit,
+		)
+		if kept < len(b.ranges)-before {
+			b.ranges = b.ranges[:before+kept]
+			b.absorbedCursor = beforeCursor + uint64(kept)
+			done = false
+		}
+	}
+	identities = len(b.ranges) - before
+	candidateRuns = recordHolePunchCandidateRuns(b, candidateSource, before)
+	return identities, candidateRuns, done
+}
+
+func recordHolePunchCandidateRuns(
+	b *holePunchBatch, candidateSource, before int,
+) int {
+	candidateRuns := 0
+	first, previous := -1, -1
+	runBytes := uint64(0)
+	for rank := before; rank <= len(b.ranges); rank++ {
+		if rank != len(b.ranges) && b.completed[rank] {
 			if first >= 0 {
-				candidateRanges[candidateCount] = [2]int{first, rank}
-				candidateSources[candidateCount] = uint8(candidateSource)
-				candidateCount++
+				b.candidateRanges[b.candidateCount] = [2]int{first, rank}
+				b.candidateSources[b.candidateCount] = uint8(candidateSource)
+				b.candidateCount++
 				candidateRuns++
-				sourceCandidates[candidateSource]++
+				b.sourceCandidates[candidateSource]++
+				first = -1
 			}
-			if rank != len(ranges) {
-				first, previous = rank, rank
-				runBytes = ranges[rank].Length
-			}
+			previous = -1
+			runBytes = 0
+			continue
 		}
-		return identities, candidateRuns, done
+		if rank != len(b.ranges) && first < 0 {
+			first, previous = rank, rank
+			runBytes = b.ranges[rank].Length
+			continue
+		}
+		if rank != len(b.ranges) && previous >= 0 &&
+			fileStoreHolePunchRunContinues(
+				b.ranges[previous], b.ranges[rank], runBytes,
+			) {
+			previous = rank
+			runBytes += b.ranges[rank].Length
+			continue
+		}
+		if first >= 0 {
+			b.candidateRanges[b.candidateCount] = [2]int{first, rank}
+			b.candidateSources[b.candidateCount] = uint8(candidateSource)
+			b.candidateCount++
+			candidateRuns++
+			b.sourceCandidates[candidateSource]++
+		}
+		if rank != len(b.ranges) {
+			first, previous = rank, rank
+			runBytes = b.ranges[rank].Length
+		}
 	}
+	return candidateRuns
+}
 
+func (c *Table) discoverHolePunchCandidates(b *holePunchBatch) {
+	c.probeHolePunchSources(b)
 	// Give every active source an equal first share. If one source exhausts its
 	// window early, repeat with the unused identities/runs divided among the
 	// survivors. The fixed three-round cap keeps mixed contiguous/fragmented
 	// source shapes from turning quota redistribution into a long control loop;
 	// any residual budget waits for the next physical generation. Global copy and
 	// run totals never exceed the original fixed bounds.
-	remainingIdentities := limit
+	remainingIdentities := b.limit
 	remainingRuns := fileStoreHolePunchCandidateRuns
 	for round := 0; round < fileStoreHolePunchSourceCount &&
-		activeCount != 0 && remainingIdentities != 0 && remainingRuns != 0; round++ {
-		roundActive := activeCount
+		b.activeCount != 0 && remainingIdentities != 0 && remainingRuns != 0; round++ {
+		roundActive := b.activeCount
 		roundIdentities := remainingIdentities
 		roundRuns := remainingRuns
 		activeRank := 0
 		progress := false
 		for turn := 0; turn < fileStoreHolePunchSourceCount; turn++ {
-			candidateSource := (source + turn) % fileStoreHolePunchSourceCount
-			if !sourceActive[candidateSource] {
+			candidateSource := (b.source + turn) % fileStoreHolePunchSourceCount
+			if !b.sourceActive[candidateSource] {
 				continue
 			}
 			identityShare := roundIdentities / roundActive
@@ -568,15 +576,15 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 				runShare++
 			}
 			activeRank++
-			identities, runs, done := appendSource(
-				candidateSource, identityShare, runShare,
+			identities, runs, done := c.appendHolePunchSource(
+				b, candidateSource, identityShare, runShare,
 			)
 			remainingIdentities -= identities
 			remainingRuns -= runs
 			progress = progress || identities != 0 || runs != 0
 			if done {
-				sourceActive[candidateSource] = false
-				activeCount--
+				b.sourceActive[candidateSource] = false
+				b.activeCount--
 			}
 		}
 		if !progress {
@@ -586,18 +594,14 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	if c.holePunchCandidateFenced != nil {
 		c.holePunchCandidateFenced()
 	}
-	// The exact reader/recovery floors have now been sampled and the bounded
-	// candidate values copied while new readers were diverted. The caller still
-	// holds writer, so no allocator can reuse those extents; a reader admitted
-	// after this point can select only the unchanged current root and therefore
-	// cannot address them. Release the reader fence before validation and, most
-	// importantly, before any filesystem deallocation syscall.
-	releaseReaderFence()
+}
+
+func (c *Table) refreshHolePunchCompletions(b *holePunchBatch) {
 	var retained [fileStoreHolePunchCandidateWindow]storeio.FreeExtent
 	retainedCount := 0
-	for rank := range len(ranges) {
-		if completed[rank] {
-			retained[retainedCount] = ranges[rank]
+	for rank := range len(b.ranges) {
+		if b.completed[rank] {
+			retained[retainedCount] = b.ranges[rank]
 			retainedCount++
 		}
 	}
@@ -606,66 +610,43 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	for rank := range retainedCount {
 		c.rememberHolePunchCompletion(retained[rank])
 	}
-	if len(ranges) == 0 {
-		c.holePunchReusableCursor = reusableCursor
-		c.holePunchPendingCursor = pendingCursor
-		c.holePunchAbsorbedCursor = absorbedCursor
-		c.holePunchCandidateSource = uint8(
-			(source + 1) % fileStoreHolePunchSourceCount,
-		)
-		return current, nil
-	}
-	if candidateCount == 0 {
-		c.holePunchReusableCursor = reusableCursor
-		c.holePunchPendingCursor = pendingCursor
-		c.holePunchAbsorbedCursor = absorbedCursor
-		c.holePunchCandidateSource = uint8(
-			(source + 1) % fileStoreHolePunchSourceCount,
-		)
-		clear(c.holePunchCompletions[:])
-		return current, nil
-	}
+}
 
-	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
-	if err != nil {
-		return current, err
-	}
-	pageSize := uint64(state.root.PageSize)
-	var sourceByteBudget [fileStoreHolePunchSourceCount]uint64
-	var physical [fileStoreHolePunchCandidateRuns]storeio.FreeExtent
-	var deferred [fileStoreHolePunchCandidateRuns]bool
-	logicalFileEnd := state.fileEnd
+func (c *Table) validateAndCoalesceHolePunchRuns(
+	b *holePunchBatch, dataStart, pageSize uint64,
+) error {
+	logicalFileEnd := b.state.fileEnd
 	if logical := c.state.Load(); logical != nil &&
-		logical.root.Generation >= state.root.Generation {
+		logical.root.Generation >= b.state.root.Generation {
 		logicalFileEnd = max(logicalFileEnd, logical.fileEnd)
 	}
-	for candidate := 0; candidate < candidateCount; candidate++ {
-		first, last := candidateRanges[candidate][0], candidateRanges[candidate][1]
+	for candidate := 0; candidate < b.candidateCount; candidate++ {
+		first, last := b.candidateRanges[candidate][0], b.candidateRanges[candidate][1]
 		for rank := first; rank < last; rank++ {
-			validationFileEnd := state.fileEnd
-			if candidateSources[candidate] != 1 {
+			validationFileEnd := b.state.fileEnd
+			if b.candidateSources[candidate] != 1 {
 				validationFileEnd = logicalFileEnd
 			}
 			if err := validateFileStoreHolePunchExtent(
-				ranges[rank], layout.DataStart, pageSize, validationFileEnd,
+				b.ranges[rank], dataStart, pageSize, validationFileEnd,
 			); err != nil {
-				return current, err
+				return err
 			}
-			if ranges[rank].Offset+ranges[rank].Length > state.fileEnd {
+			if b.ranges[rank].Offset+b.ranges[rank].Length > b.state.fileEnd {
 				// Reusable and exact-absorbed sources can legitimately contain
 				// logical future-root debt. Keep their source window pinned and
 				// continue reclaiming independent in-root sources. Pending reached
 				// here only through the strict physical/fallback floor above, so its
 				// out-of-root form was rejected by validation.
-				deferred[candidate] = true
+				b.deferred[candidate] = true
 			}
 		}
-		extent := ranges[first]
+		extent := b.ranges[first]
 		end := extent.Offset + extent.Length
 		for rank := first + 1; rank < last; rank++ {
-			next := ranges[rank]
+			next := b.ranges[rank]
 			if next.Offset != end {
-				return current, fmt.Errorf(
+				return fmt.Errorf(
 					"%w: non-adjacent hole-punch range %+v after end %d",
 					storeio.ErrFreeLogCorrupt, next, end,
 				)
@@ -676,28 +657,34 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 			)
 		}
 		extent.Length = end - extent.Offset
-		physical[candidate] = extent
+		b.physical[candidate] = extent
 	}
 	// The three candidate sources are disjoint by allocator construction. Check
 	// that invariant before the first destructive syscall rather than letting a
 	// bookkeeping bug turn the fixed budget into overlapping duplicate work.
-	for i := 0; i < candidateCount; i++ {
-		iEnd := physical[i].Offset + physical[i].Length
+	for i := 0; i < b.candidateCount; i++ {
+		iEnd := b.physical[i].Offset + b.physical[i].Length
 		for j := 0; j < i; j++ {
-			jEnd := physical[j].Offset + physical[j].Length
-			if physical[i].Offset < jEnd && physical[j].Offset < iEnd {
-				return current, fmt.Errorf(
+			jEnd := b.physical[j].Offset + b.physical[j].Length
+			if b.physical[i].Offset < jEnd && b.physical[j].Offset < iEnd {
+				return fmt.Errorf(
 					"%w: overlapping hole-punch candidates %+v and %+v",
-					storeio.ErrFreeLogCorrupt, physical[j], physical[i],
+					storeio.ErrFreeLogCorrupt, b.physical[j], b.physical[i],
 				)
 			}
 		}
 	}
+	return nil
+}
+
+func (c *Table) planHolePunchBudgetsAndPartials(
+	b *holePunchBatch, pageSize uint64,
+) error {
 	var activeSources [fileStoreHolePunchSourceCount]bool
 	spendActiveCount := 0
-	for candidate := 0; candidate < candidateCount; candidate++ {
-		sourceIndex := int(candidateSources[candidate])
-		if !deferred[candidate] && !activeSources[sourceIndex] {
+	for candidate := 0; candidate < b.candidateCount; candidate++ {
+		sourceIndex := int(b.candidateSources[candidate])
+		if !b.deferred[candidate] && !activeSources[sourceIndex] {
 			activeSources[sourceIndex] = true
 			spendActiveCount++
 		}
@@ -706,7 +693,7 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 		budgetPages := fileStoreHolePunchSelectedBytes / pageSize
 		activeRank := 0
 		for turn := 0; turn < fileStoreHolePunchSourceCount; turn++ {
-			candidateSource := (source + turn) % fileStoreHolePunchSourceCount
+			candidateSource := (b.source + turn) % fileStoreHolePunchSourceCount
 			if !activeSources[candidateSource] {
 				continue
 			}
@@ -714,35 +701,34 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 			if uint64(activeRank) < budgetPages%uint64(spendActiveCount) {
 				pages++
 			}
-			sourceByteBudget[candidateSource] = pages * pageSize
+			b.sourceByteBudget[candidateSource] = pages * pageSize
 			activeRank++
 		}
 	}
-
 	// A source can expose more than one oversized identity in its fair window,
 	// but one retained partial is enough: advance the existing partial when it is
 	// present, otherwise the first oversized identity. Other identities stay
 	// unresolved at the same exact source cursor.
 	activeOversize := [fileStoreHolePunchSourceCount]int{-1, -1, -1}
 	firstOversize := [fileStoreHolePunchSourceCount]int{-1, -1, -1}
-	for candidate := 0; candidate < candidateCount; candidate++ {
-		sourceIndex := int(candidateSources[candidate])
-		if deferred[candidate] ||
-			physical[candidate].Length <= sourceByteBudget[sourceIndex] {
+	for candidate := 0; candidate < b.candidateCount; candidate++ {
+		sourceIndex := int(b.candidateSources[candidate])
+		if b.deferred[candidate] ||
+			b.physical[candidate].Length <= b.sourceByteBudget[sourceIndex] {
 			continue
 		}
-		first, last := candidateRanges[candidate][0], candidateRanges[candidate][1]
+		first, last := b.candidateRanges[candidate][0], b.candidateRanges[candidate][1]
 		if last != first+1 {
-			return current, fmt.Errorf(
+			return fmt.Errorf(
 				"%w: oversized coalesced hole-punch candidate %+v",
-				storeio.ErrFreeLogCorrupt, physical[candidate],
+				storeio.ErrFreeLogCorrupt, b.physical[candidate],
 			)
 		}
 		if firstOversize[sourceIndex] < 0 {
 			firstOversize[sourceIndex] = candidate
 		}
 		partial := c.holePunchPartials[sourceIndex]
-		if partial.completed != 0 && partial.extent == ranges[first] {
+		if partial.completed != 0 && partial.extent == b.ranges[first] {
 			activeOversize[sourceIndex] = candidate
 		}
 	}
@@ -751,142 +737,222 @@ func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 			activeOversize[sourceIndex] = firstOversize[sourceIndex]
 		}
 	}
-	var partialCandidate [fileStoreHolePunchCandidateRuns]bool
-	var partialFinishes [fileStoreHolePunchCandidateRuns]bool
-	var partialProgress [fileStoreHolePunchCandidateRuns]uint64
-	for candidate := 0; candidate < candidateCount; candidate++ {
-		sourceIndex := int(candidateSources[candidate])
-		if physical[candidate].Length <= sourceByteBudget[sourceIndex] {
+	for candidate := 0; candidate < b.candidateCount; candidate++ {
+		sourceIndex := int(b.candidateSources[candidate])
+		if b.physical[candidate].Length <= b.sourceByteBudget[sourceIndex] {
 			continue
 		}
 		if candidate != activeOversize[sourceIndex] {
-			deferred[candidate] = true
+			b.deferred[candidate] = true
 			continue
 		}
-		first := candidateRanges[candidate][0]
-		parent := ranges[first]
+		parent := b.ranges[b.candidateRanges[candidate][0]]
 		progress := uint64(0)
 		partial := c.holePunchPartials[sourceIndex]
 		if partial.extent == parent && partial.completed < parent.Length {
 			progress = partial.completed
 		}
-		chunk := min(parent.Length-progress, sourceByteBudget[sourceIndex])
-		physical[candidate] = storeio.FreeExtent{
+		chunk := min(parent.Length-progress, b.sourceByteBudget[sourceIndex])
+		b.physical[candidate] = storeio.FreeExtent{
 			Offset:            parent.Offset + progress,
 			Length:            chunk,
 			RetiredGeneration: parent.RetiredGeneration,
 		}
-		partialCandidate[candidate] = true
-		partialProgress[candidate] = progress
-		partialFinishes[candidate] = progress+chunk == parent.Length
+		b.partialCandidate[candidate] = true
+		b.partialProgress[candidate] = progress
+		b.partialFinishes[candidate] = progress+chunk == parent.Length
 	}
+	sortHolePunchCandidatesDescending(b)
+	return nil
+}
+
+func sortHolePunchCandidatesDescending(b *holePunchBatch) {
 	// Put the largest ranges first without allocating. CandidateCount is fixed
 	// above, so this bounded selection sort is cheaper than maintaining another
 	// heap in the reader-fenced discovery pass.
-	for left := 0; left < candidateCount; left++ {
+	for left := 0; left < b.candidateCount; left++ {
 		largest := left
-		for right := left + 1; right < candidateCount; right++ {
-			if physical[right].Length > physical[largest].Length {
+		for right := left + 1; right < b.candidateCount; right++ {
+			if b.physical[right].Length > b.physical[largest].Length {
 				largest = right
 			}
 		}
-		physical[left], physical[largest] = physical[largest], physical[left]
-		candidateRanges[left], candidateRanges[largest] =
-			candidateRanges[largest], candidateRanges[left]
-		candidateSources[left], candidateSources[largest] =
-			candidateSources[largest], candidateSources[left]
-		deferred[left], deferred[largest] = deferred[largest], deferred[left]
-		partialCandidate[left], partialCandidate[largest] =
-			partialCandidate[largest], partialCandidate[left]
-		partialFinishes[left], partialFinishes[largest] =
-			partialFinishes[largest], partialFinishes[left]
-		partialProgress[left], partialProgress[largest] =
-			partialProgress[largest], partialProgress[left]
+		b.physical[left], b.physical[largest] = b.physical[largest], b.physical[left]
+		b.candidateRanges[left], b.candidateRanges[largest] =
+			b.candidateRanges[largest], b.candidateRanges[left]
+		b.candidateSources[left], b.candidateSources[largest] =
+			b.candidateSources[largest], b.candidateSources[left]
+		b.deferred[left], b.deferred[largest] = b.deferred[largest], b.deferred[left]
+		b.partialCandidate[left], b.partialCandidate[largest] =
+			b.partialCandidate[largest], b.partialCandidate[left]
+		b.partialFinishes[left], b.partialFinishes[largest] =
+			b.partialFinishes[largest], b.partialFinishes[left]
+		b.partialProgress[left], b.partialProgress[largest] =
+			b.partialProgress[largest], b.partialProgress[left]
 	}
-	selected := 0
-	selectedBytes := uint64(0)
-	var attempted [fileStoreHolePunchCandidateRuns]bool
-	var sourceResolved [fileStoreHolePunchSourceCount]int
-	selectCandidate := func(candidate int) bool {
-		extent := physical[candidate]
-		first, last := candidateRanges[candidate][0], candidateRanges[candidate][1]
-		if attempted[candidate] || deferred[candidate] ||
-			selected == fileStoreHolePunchSelectedCalls ||
-			extent.Length > fileStoreHolePunchSelectedBytes-selectedBytes {
-			return true
-		}
-		attempted[candidate] = true
-		constituents := ranges[first:last]
-		if partialCandidate[candidate] {
-			constituents = nil
-		}
-		if !c.punchFileStoreConstituents(extent, constituents) {
-			return false
-		}
-		selected++
-		selectedBytes += extent.Length
-		sourceIndex := int(candidateSources[candidate])
-		if !partialCandidate[candidate] {
-			sourceResolved[sourceIndex]++
-			return true
-		}
-		parent := ranges[first]
-		if partialFinishes[candidate] {
-			c.rememberHolePunchCompletion(parent)
-			c.holePunchPartials[sourceIndex] = fileStoreHolePunchPartial{}
-			sourceResolved[sourceIndex]++
-			return true
-		}
-		c.holePunchPartials[sourceIndex] = fileStoreHolePunchPartial{
-			extent: parent, completed: partialProgress[candidate] + extent.Length,
-		}
+}
+
+func (c *Table) selectAndPunchHolePunchCandidate(b *holePunchBatch, candidate int) bool {
+	extent := b.physical[candidate]
+	first, last := b.candidateRanges[candidate][0], b.candidateRanges[candidate][1]
+	if b.attempted[candidate] || b.deferred[candidate] ||
+		b.selected == fileStoreHolePunchSelectedCalls ||
+		extent.Length > fileStoreHolePunchSelectedBytes-b.selectedBytes {
 		return true
 	}
+	b.attempted[candidate] = true
+	constituents := b.ranges[first:last]
+	if b.partialCandidate[candidate] {
+		constituents = nil
+	}
+	if !c.punchFileStoreConstituents(extent, constituents) {
+		return false
+	}
+	b.selected++
+	b.selectedBytes += extent.Length
+	sourceIndex := int(b.candidateSources[candidate])
+	if !b.partialCandidate[candidate] {
+		b.sourceResolved[sourceIndex]++
+		return true
+	}
+	parent := b.ranges[first]
+	if b.partialFinishes[candidate] {
+		c.rememberHolePunchCompletion(parent)
+		c.holePunchPartials[sourceIndex] = fileStoreHolePunchPartial{}
+		b.sourceResolved[sourceIndex]++
+		return true
+	}
+	c.holePunchPartials[sourceIndex] = fileStoreHolePunchPartial{
+		extent: parent, completed: b.partialProgress[candidate] + extent.Length,
+	}
+	return true
+}
 
+func (c *Table) executeHolePunchBatch(b *holePunchBatch) bool {
 	// Reserve one call and the fair byte share for every active source before
 	// redistributing spare work by descending range size.
 	for turn := 0; turn < fileStoreHolePunchSourceCount; turn++ {
-		candidateSource := (source + turn) % fileStoreHolePunchSourceCount
-		for candidate := 0; candidate < candidateCount; candidate++ {
-			if int(candidateSources[candidate]) != candidateSource ||
-				deferred[candidate] ||
-				physical[candidate].Length > sourceByteBudget[candidateSource] {
+		candidateSource := (b.source + turn) % fileStoreHolePunchSourceCount
+		for candidate := 0; candidate < b.candidateCount; candidate++ {
+			if int(b.candidateSources[candidate]) != candidateSource ||
+				b.deferred[candidate] ||
+				b.physical[candidate].Length > b.sourceByteBudget[candidateSource] {
 				continue
 			}
-			if !selectCandidate(candidate) {
-				return current, nil
+			if !c.selectAndPunchHolePunchCandidate(b, candidate) {
+				return false
 			}
 			break
 		}
 	}
-	for candidate := 0; candidate < candidateCount; candidate++ {
-		if !selectCandidate(candidate) {
-			return current, nil
+	for candidate := 0; candidate < b.candidateCount; candidate++ {
+		if !c.selectAndPunchHolePunchCandidate(b, candidate) {
+			return false
 		}
 	}
+	return true
+}
 
+func (c *Table) finalizeHolePunchCursors(b *holePunchBatch) {
 	allResolved := true
 	for sourceIndex := range fileStoreHolePunchSourceCount {
-		if sourceResolved[sourceIndex] != sourceCandidates[sourceIndex] {
+		if b.sourceResolved[sourceIndex] != b.sourceCandidates[sourceIndex] {
 			allResolved = false
 			continue
 		}
 		switch sourceIndex {
 		case 0:
-			c.holePunchReusableCursor = reusableCursor
+			c.holePunchReusableCursor = b.reusableCursor
 		case 1:
-			c.holePunchPendingCursor = pendingCursor
+			c.holePunchPendingCursor = b.pendingCursor
 		case 2:
-			c.holePunchAbsorbedCursor = absorbedCursor
+			c.holePunchAbsorbedCursor = b.absorbedCursor
 		}
 	}
 	c.holePunchCandidateSource = uint8(
-		(source + 1) % fileStoreHolePunchSourceCount,
+		(b.source + 1) % fileStoreHolePunchSourceCount,
 	)
 	if allResolved {
 		clear(c.holePunchCompletions[:])
 		c.holePunchCompletionVictim = 0
 	}
+}
+
+// punchDurableFreeExtentsBatchLocked does nothing while DeferSyncs is in
+// effect. Neither fence it must follow has been issued then, and the load that
+// deferred them reuses the freed extents it would punch, so the punch would
+// only be paid for twice. The pass returns authority zero, so the first
+// physical generation after ResumeSyncs runs it as usual.
+func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
+	state, current, fallback, ready, err := c.prepareHolePunchBatchLocked()
+	if err != nil || !ready {
+		return 0, err
+	}
+
+	c.beginReaderFence()
+	readerFenceHeld := true
+	defer func() {
+		if readerFenceHeld {
+			c.endReaderFence()
+			c.snapshotGate.Unlock()
+		}
+	}()
+
+	var batch holePunchBatch
+	batch.state = state
+	batch.ranges = c.freeImageScratch[:0]
+	defer func() {
+		clear(batch.ranges)
+		c.freeImageScratch = c.freeImageScratch[:0]
+	}()
+	batch.limit = min(cap(batch.ranges), fileStoreHolePunchCandidateWindow)
+	batch.reusableCursor = c.holePunchReusableCursor
+	batch.pendingCursor = c.holePunchPendingCursor
+	batch.absorbedCursor = c.holePunchAbsorbedCursor
+	batch.source = int(c.holePunchCandidateSource % fileStoreHolePunchSourceCount)
+	batch.current = current
+	batch.fallback = fallback
+
+	c.discoverHolePunchCandidates(&batch)
+	// The exact reader/recovery floors have now been sampled and the bounded
+	// candidate values copied while new readers were diverted. The caller still
+	// holds writer, so no allocator can reuse those extents; a reader admitted
+	// after this point can select only the unchanged current root and therefore
+	// cannot address them. Release the reader fence before validation and, most
+	// importantly, before any filesystem deallocation syscall.
+	readerFenceHeld = false
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+
+	c.refreshHolePunchCompletions(&batch)
+	if len(batch.ranges) == 0 || batch.candidateCount == 0 {
+		c.holePunchReusableCursor = batch.reusableCursor
+		c.holePunchPendingCursor = batch.pendingCursor
+		c.holePunchAbsorbedCursor = batch.absorbedCursor
+		c.holePunchCandidateSource = uint8(
+			(batch.source + 1) % fileStoreHolePunchSourceCount,
+		)
+		if len(batch.ranges) != 0 {
+			clear(c.holePunchCompletions[:])
+		}
+		return current, nil
+	}
+
+	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
+	if err != nil {
+		return current, err
+	}
+	pageSize := uint64(state.root.PageSize)
+	if err := c.validateAndCoalesceHolePunchRuns(&batch, layout.DataStart, pageSize); err != nil {
+		return current, err
+	}
+	if err := c.planHolePunchBudgetsAndPartials(&batch, pageSize); err != nil {
+		return current, err
+	}
+	if !c.executeHolePunchBatch(&batch) {
+		return current, nil
+	}
+	c.finalizeHolePunchCursors(&batch)
 	return current, nil
 }
 
