@@ -71,6 +71,93 @@ func (sc *bp128MergeScratch) release() {
 // eligible for exact BP128 evaluation (phrases, prefixes, or weights), letting
 // the caller fall back to fanoutFTS / tin cleanly. Warm calls reusing dst and
 // scratch execute with 0 B/op, 0 allocs/op.
+func searchBP128GlobalTopKInto(
+	nShards int,
+	indexAt func(int) *pgfts.BP128Index,
+	q *pgfts.TSQuery,
+	offset, limit int,
+	dst []tin.ShardHit,
+	sc *bp128MergeScratch,
+	totalDocs, totalDocLen uint64,
+) ([]tin.ShardHit, bool, error) {
+	need := offset + limit
+	sc.terms = append(sc.terms[:0], sc.shardStats[0].Terms...)
+	nTerms := len(sc.terms)
+	if cap(sc.termDFs) < nTerms {
+		sc.termDFs = make([]uint64, nTerms)
+	} else {
+		sc.termDFs = sc.termDFs[:nTerms]
+	}
+	clear(sc.termDFs)
+	for i := range nShards {
+		dfs := sc.shardStats[i].TermDFs
+		for t := range nTerms {
+			sc.termDFs[t] += dfs[t]
+		}
+	}
+	global := pgfts.BP128GlobalParams{
+		TotalDocs: totalDocs,
+		AvgDocLen: float64(totalDocLen) / float64(totalDocs),
+		Terms:     sc.terms,
+		TermDFs:   sc.termDFs,
+	}
+	if cap(sc.scoredBuf) < nShards*need {
+		sc.scoredBuf = make([]tin.Scored, 0, nShards*need)
+	} else {
+		sc.scoredBuf = sc.scoredBuf[:0]
+	}
+	if cap(sc.shardResults) < nShards {
+		sc.shardResults = make([]tin.ShardResult, 0, nShards)
+	} else {
+		sc.shardResults = sc.shardResults[:0]
+	}
+	for s := range nShards {
+		if sc.shardStats[s].DocCount == 0 {
+			continue
+		}
+		hits, handled, err := indexAt(s).SearchBM25GlobalInto(q, need, &global, sc.shardHits[:0], &sc.pgftsScratch)
+		sc.shardHits = hits
+		if err != nil {
+			return dst[:0], false, err
+		}
+		if !handled {
+			return dst[:0], false, nil
+		}
+		if len(hits) == 0 {
+			continue
+		}
+		start := len(sc.scoredBuf)
+		for _, h := range hits {
+			sc.scoredBuf = append(sc.scoredBuf, tin.Scored{
+				Doc:   tin.DocID(h.DocID),
+				Score: float64(h.Score),
+			})
+		}
+		sc.shardResults = append(sc.shardResults, tin.ShardResult{
+			ShardID: uint32(s),
+			Hits:    sc.scoredBuf[start:len(sc.scoredBuf)],
+		})
+	}
+	if len(sc.shardResults) == 0 {
+		return dst[:0], true, nil
+	}
+	sc.mergedHits = sc.merger.Merge(sc.shardResults, need, sc.mergedHits[:0])
+	if offset >= len(sc.mergedHits) {
+		return dst[:0], true, nil
+	}
+	win := sc.mergedHits[offset:]
+	if len(win) > limit {
+		win = win[:limit]
+	}
+	if cap(dst) < len(win) {
+		dst = make([]tin.ShardHit, len(win))
+	} else {
+		dst = dst[:len(win)]
+	}
+	copy(dst, win)
+	return dst, true, nil
+}
+
 func SearchDistributedBP128TopKInto(
 	shards []*pgfts.BP128Index,
 	q *pgfts.TSQuery,
@@ -98,8 +185,6 @@ func SearchDistributedBP128TopKInto(
 	} else {
 		sc.shardStats = sc.shardStats[:len(shards)]
 	}
-
-	// Phase 1: gather and merge exact cluster-wide document count, length, and DFs.
 	var totalDocs, totalDocLen uint64
 	for i, ix := range shards {
 		if !ix.ShardStatsInto(q, &sc.shardStats[i]) {
@@ -111,86 +196,8 @@ func SearchDistributedBP128TopKInto(
 	if totalDocs == 0 {
 		return dst[:0], true, nil
 	}
-	sc.terms = append(sc.terms[:0], sc.shardStats[0].Terms...)
-	nTerms := len(sc.terms)
-	if cap(sc.termDFs) < nTerms {
-		sc.termDFs = make([]uint64, nTerms)
-	} else {
-		sc.termDFs = sc.termDFs[:nTerms]
-	}
-	clear(sc.termDFs)
-	for i := range shards {
-		dfs := sc.shardStats[i].TermDFs
-		for t := range nTerms {
-			sc.termDFs[t] += dfs[t]
-		}
-	}
-	global := pgfts.BP128GlobalParams{
-		TotalDocs: totalDocs,
-		AvgDocLen: float64(totalDocLen) / float64(totalDocs),
-		Terms:     sc.terms,
-		TermDFs:   sc.termDFs,
-	}
-
-	// Phase 2: per-shard exact global-BM25 top-(offset+limit) scoring.
-	need := offset + limit
-	if cap(sc.scoredBuf) < len(shards)*need {
-		sc.scoredBuf = make([]tin.Scored, 0, len(shards)*need)
-	} else {
-		sc.scoredBuf = sc.scoredBuf[:0]
-	}
-	if cap(sc.shardResults) < len(shards) {
-		sc.shardResults = make([]tin.ShardResult, 0, len(shards))
-	} else {
-		sc.shardResults = sc.shardResults[:0]
-	}
-	for s, ix := range shards {
-		if sc.shardStats[s].DocCount == 0 {
-			continue
-		}
-		hits, handled, err := ix.SearchBM25GlobalInto(q, need, &global, sc.shardHits[:0], &sc.pgftsScratch)
-		sc.shardHits = hits
-		if err != nil {
-			return dst[:0], false, err
-		}
-		if !handled {
-			return dst[:0], false, nil
-		}
-		if len(hits) == 0 {
-			continue
-		}
-		start := len(sc.scoredBuf)
-		for _, h := range hits {
-			sc.scoredBuf = append(sc.scoredBuf, tin.Scored{
-				Doc:   tin.DocID(h.DocID),
-				Score: float64(h.Score),
-			})
-		}
-		sc.shardResults = append(sc.shardResults, tin.ShardResult{
-			ShardID: uint32(s),
-			Hits:    sc.scoredBuf[start:len(sc.scoredBuf)],
-		})
-	}
-	if len(sc.shardResults) == 0 {
-		return dst[:0], true, nil
-	}
-
-	// Phase 3: deterministic k-way top-K merge via tin.DistributedTopKMerger.
-	sc.mergedHits = sc.merger.Merge(sc.shardResults, need, sc.mergedHits[:0])
-	if offset >= len(sc.mergedHits) {
-		return dst[:0], true, nil
-	}
-	win := sc.mergedHits[offset:]
-	if len(win) > limit {
-		win = win[:limit]
-	}
-	if cap(dst) < len(win) {
-		dst = make([]tin.ShardHit, len(win))
-	} else {
-		dst = dst[:len(win)]
-	}
-	copy(dst, win)
-	return dst, true, nil
+	return searchBP128GlobalTopKInto(len(shards), func(i int) *pgfts.BP128Index { return shards[i] },
+		q, offset, limit, dst, sc, totalDocs, totalDocLen)
 }
 
 // SearchDistributedBP128BMWTopKInto executes exact two-phase top-K BM25 search
@@ -250,12 +257,10 @@ func SearchDistributedBP128BMWTopKInto(
 	if totalDocs == 0 {
 		return dst[:0], true, nil
 	}
-	need := offset + limit
-
 	// Single non-empty shard: local == global exactly; run Block-Max WAND directly.
 	if nonEmpty == 1 {
 		m := shards[lastNonEmpty]
-		hits, bmwOK, err := m.SearchTSQueryBMWInto(q, need, sc.shardHits[:0], &sc.bmwScratch)
+		hits, bmwOK, err := m.SearchTSQueryBMWInto(q, offset+limit, sc.shardHits[:0], &sc.bmwScratch)
 		sc.shardHits = hits
 		if err != nil {
 			return dst[:0], false, err
@@ -284,81 +289,6 @@ func SearchDistributedBP128BMWTopKInto(
 			return dst, true, nil
 		}
 	}
-
-	// Multi-shard (or complex boolean shape): exact global-BM25 scoring + k-way merge.
-	sc.terms = append(sc.terms[:0], sc.shardStats[0].Terms...)
-	nTerms := len(sc.terms)
-	if cap(sc.termDFs) < nTerms {
-		sc.termDFs = make([]uint64, nTerms)
-	} else {
-		sc.termDFs = sc.termDFs[:nTerms]
-	}
-	clear(sc.termDFs)
-	for i := range shards {
-		dfs := sc.shardStats[i].TermDFs
-		for t := range nTerms {
-			sc.termDFs[t] += dfs[t]
-		}
-	}
-	global := pgfts.BP128GlobalParams{
-		TotalDocs: totalDocs,
-		AvgDocLen: float64(totalDocLen) / float64(totalDocs),
-		Terms:     sc.terms,
-		TermDFs:   sc.termDFs,
-	}
-	if cap(sc.scoredBuf) < len(shards)*need {
-		sc.scoredBuf = make([]tin.Scored, 0, len(shards)*need)
-	} else {
-		sc.scoredBuf = sc.scoredBuf[:0]
-	}
-	if cap(sc.shardResults) < len(shards) {
-		sc.shardResults = make([]tin.ShardResult, 0, len(shards))
-	} else {
-		sc.shardResults = sc.shardResults[:0]
-	}
-	for s, m := range shards {
-		if sc.shardStats[s].DocCount == 0 {
-			continue
-		}
-		hits, handled, err := m.Index().SearchBM25GlobalInto(q, need, &global, sc.shardHits[:0], &sc.pgftsScratch)
-		sc.shardHits = hits
-		if err != nil {
-			return dst[:0], false, err
-		}
-		if !handled {
-			return dst[:0], false, nil
-		}
-		if len(hits) == 0 {
-			continue
-		}
-		start := len(sc.scoredBuf)
-		for _, h := range hits {
-			sc.scoredBuf = append(sc.scoredBuf, tin.Scored{
-				Doc:   tin.DocID(h.DocID),
-				Score: float64(h.Score),
-			})
-		}
-		sc.shardResults = append(sc.shardResults, tin.ShardResult{
-			ShardID: uint32(s),
-			Hits:    sc.scoredBuf[start:len(sc.scoredBuf)],
-		})
-	}
-	if len(sc.shardResults) == 0 {
-		return dst[:0], true, nil
-	}
-	sc.mergedHits = sc.merger.Merge(sc.shardResults, need, sc.mergedHits[:0])
-	if offset >= len(sc.mergedHits) {
-		return dst[:0], true, nil
-	}
-	win := sc.mergedHits[offset:]
-	if len(win) > limit {
-		win = win[:limit]
-	}
-	if cap(dst) < len(win) {
-		dst = make([]tin.ShardHit, len(win))
-	} else {
-		dst = dst[:len(win)]
-	}
-	copy(dst, win)
-	return dst, true, nil
+	return searchBP128GlobalTopKInto(len(shards), func(i int) *pgfts.BP128Index { return shards[i].Index() },
+		q, offset, limit, dst, sc, totalDocs, totalDocLen)
 }

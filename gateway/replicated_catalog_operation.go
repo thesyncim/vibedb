@@ -7,7 +7,6 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -354,36 +353,14 @@ func (authority *ReplicatedCatalogAuthority) submitOperations(
 			return ErrReplicatedCatalog
 		}
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	mutations, err := authority.prepareOperationAdmission(ctx, ordered, expected, checkDirectory)
-	if err != nil {
-		return err
-	}
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		mutations, err := authority.prepareOperationAdmission(ctx, ordered, expected, checkDirectory)
+		if err != nil {
+			return err
 		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
+		result, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 // prepareOperationAdmission builds a directory-fenced admission batch while
@@ -437,16 +414,7 @@ func (authority *ReplicatedCatalogAuthority) prepareOperationAdmission(
 		return nil, err
 	}
 	directoryBytes := authority.scratch[recordBytes:]
-	directoryMutation := NativeMutation{
-		Kind: replication.MutationPutAbsentOrEqual,
-		Key:  replicatedOperationDirectoryKey[:], Value: directoryBytes,
-	}
-	if directoryResult.Found {
-		digest := sha256.Sum256(directoryResult.Value)
-		directoryMutation.Kind = replication.MutationPutDigestEqual
-		directoryMutation.ExpectedValueLength = uint64(len(directoryResult.Value))
-		directoryMutation.ExpectedValueDigest = replication.Digest(digest)
-	}
+	directoryMutation := scalingDirectoryMutation(directoryResult, replicatedOperationDirectoryKey[:], directoryBytes)
 	mutations := make([]NativeMutation, 0, len(ordered)+1)
 	start := 0
 	for index, record := range ordered {
@@ -468,62 +436,39 @@ func (authority *ReplicatedCatalogAuthority) PublishOperation(
 		!validReplicatedOperation(record) || record.Revision != expectedRevision+1 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := replicatedOperationKey(record.ID)
-	current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
-	if err != nil {
-		return err
-	}
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedOperation(authority.scratch, record)
-	if err != nil {
-		return err
-	}
-	var result NativeResult
-	if !current.Found {
-		if expectedRevision != 0 {
-			return ErrReplicatedCatalogConflict
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := replicatedOperationKey(record.ID)
+		current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
+		if err != nil {
+			return err
 		}
-		result, err = authority.session.PutIfAbsentOrEqual(ctx, key[:], authority.scratch)
-	} else {
-		prior, openErr := openReplicatedOperation(current.Value)
-		if openErr != nil || prior.ID != record.ID || prior.Revision != expectedRevision ||
-			prior.Kind != record.Kind || prior.State >= ReplicatedOperationComplete ||
-			prior.IntentDigest != record.IntentDigest || !bytes.Equal(prior.Intent, record.Intent) {
-			return errors.Join(openErr, ErrReplicatedCatalogConflict)
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedOperation(authority.scratch, record)
+		if err != nil {
+			return err
 		}
-		if !ValidReplicatedOperationSuccessor(prior, record) {
-			return ErrReplicatedCatalogConflict
+		var result NativeResult
+		if !current.Found {
+			if expectedRevision != 0 {
+				return ErrReplicatedCatalogConflict
+			}
+			result, err = authority.session.PutIfAbsentOrEqual(ctx, key[:], authority.scratch)
+		} else {
+			prior, openErr := openReplicatedOperation(current.Value)
+			if openErr != nil || prior.ID != record.ID || prior.Revision != expectedRevision ||
+				prior.Kind != record.Kind || prior.State >= ReplicatedOperationComplete ||
+				prior.IntentDigest != record.IntentDigest || !bytes.Equal(prior.Intent, record.Intent) {
+				return errors.Join(openErr, ErrReplicatedCatalogConflict)
+			}
+			if !ValidReplicatedOperationSuccessor(prior, record) {
+				return ErrReplicatedCatalogConflict
+			}
+			result, err = authority.session.ComparePut(
+				ctx, key[:], authority.scratch, uint64(len(current.Value)), scalingDigest(current.Value),
+			)
 		}
-		digest := sha256.Sum256(current.Value)
-		result, err = authority.session.ComparePut(
-			ctx, key[:], authority.scratch, uint64(len(current.Value)), replication.Digest(digest),
-		)
-	}
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
-		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 // Split operation cursor slots. Slots 0-2 name the action (kind, child,
@@ -611,52 +556,29 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaMoveAbandonment(
 		record.State != ReplicatedOperationCancelled || record.Revision != expectedRevision+1 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := replicatedOperationKey(record.ID)
-	current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
-	if err != nil {
-		return err
-	}
-	if !current.Found {
-		return ErrReplicatedCatalogConflict
-	}
-	prior, openErr := openReplicatedOperation(current.Value)
-	if openErr != nil || prior.ID != record.ID || prior.Revision != expectedRevision ||
-		prior.Kind != ReplicatedOperationMove || prior.State >= ReplicatedOperationComplete {
-		return errors.Join(openErr, ErrReplicatedCatalogConflict)
-	}
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedOperation(authority.scratch, record)
-	if err != nil {
-		return err
-	}
-	digest := sha256.Sum256(current.Value)
-	result, err := authority.session.ComparePut(ctx, key[:], authority.scratch,
-		uint64(len(current.Value)), replication.Digest(digest))
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := replicatedOperationKey(record.ID)
+		current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
+		if err != nil {
+			return err
 		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
+		if !current.Found {
+			return ErrReplicatedCatalogConflict
+		}
+		prior, openErr := openReplicatedOperation(current.Value)
+		if openErr != nil || prior.ID != record.ID || prior.Revision != expectedRevision ||
+			prior.Kind != ReplicatedOperationMove || prior.State >= ReplicatedOperationComplete {
+			return errors.Join(openErr, ErrReplicatedCatalogConflict)
+		}
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedOperation(authority.scratch, record)
+		if err != nil {
+			return err
+		}
+		result, err := authority.session.ComparePut(ctx, key[:], authority.scratch,
+			uint64(len(current.Value)), scalingDigest(current.Value))
+		return scalingMutationError(result, err, authority.session)
+	})
 }
 
 // DeleteOperation garbage-collects only a terminal record with the exact
@@ -669,85 +591,51 @@ func (authority *ReplicatedCatalogAuthority) DeleteOperation(
 		id == ([32]byte{}) || expectedRevision == 0 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	key := replicatedOperationKey(id)
-	current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
-	if err != nil {
-		return err
-	}
-	if !current.Found {
-		directory, directoryErr := authority.ReadOperationIDs(ctx)
-		if directoryErr != nil {
-			return directoryErr
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		key := replicatedOperationKey(id)
+		current, err := authority.readRaw(ctx, key[:], MaxReplicatedOperationBytes)
+		if err != nil {
+			return err
 		}
-		for index := range directory {
-			if directory[index] == id {
+		if !current.Found {
+			directory, directoryErr := authority.ReadOperationIDs(ctx)
+			if directoryErr != nil {
+				return directoryErr
+			}
+			if slices.Contains(directory, id) {
 				return ErrReplicatedCatalogConflict
 			}
+			return nil
 		}
-		return nil
-	}
-	record, err := openReplicatedOperation(current.Value)
-	if err != nil || record.ID != id || record.Revision != expectedRevision ||
-		record.State < ReplicatedOperationComplete {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	directoryResult, err := authority.readRaw(
-		ctx, replicatedOperationDirectoryKey[:], maxReplicatedOperationDirectoryBytes,
-	)
-	if err != nil || !directoryResult.Found {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	ids, err := openReplicatedOperationDirectory(directoryResult.Value)
-	if err != nil {
-		return err
-	}
-	position := 0
-	for position < len(ids) && ids[position] != id {
-		position++
-	}
-	if position == len(ids) {
-		return ErrReplicatedCatalogConflict
-	}
-	copy(ids[position:], ids[position+1:])
-	ids = ids[:len(ids)-1]
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedOperationDirectory(authority.scratch, ids)
-	if err != nil {
-		return err
-	}
-	recordDigest := sha256.Sum256(current.Value)
-	directoryDigest := sha256.Sum256(directoryResult.Value)
-	result, err := authority.session.MutateBatch(ctx, []NativeMutation{
-		{Kind: replication.MutationDeleteDigestEqual, Key: key[:],
-			ExpectedValueLength: uint64(len(current.Value)),
-			ExpectedValueDigest: replication.Digest(recordDigest)},
-		{Kind: replication.MutationPutDigestEqual, Key: replicatedOperationDirectoryKey[:],
-			Value: authority.scratch, ExpectedValueLength: uint64(len(directoryResult.Value)),
-			ExpectedValueDigest: replication.Digest(directoryDigest)},
+		record, err := openReplicatedOperation(current.Value)
+		if err != nil || record.ID != id || record.Revision != expectedRevision ||
+			record.State < ReplicatedOperationComplete {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		directoryResult, err := authority.readRaw(
+			ctx, replicatedOperationDirectoryKey[:], maxReplicatedOperationDirectoryBytes,
+		)
+		if err != nil || !directoryResult.Found {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		ids, err := openReplicatedOperationDirectory(directoryResult.Value)
+		if err != nil {
+			return err
+		}
+		position := slices.Index(ids, id)
+		if position < 0 {
+			return ErrReplicatedCatalogConflict
+		}
+		ids = slices.Delete(ids, position, position+1)
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedOperationDirectory(authority.scratch, ids)
+		if err != nil {
+			return err
+		}
+		result, err := authority.session.MutateBatch(ctx, []NativeMutation{
+			scalingDeleteMutation(current, key[:]),
+			scalingDirectoryMutation(directoryResult, replicatedOperationDirectoryKey[:], authority.scratch),
+		})
+		return scalingMutationError(result, err, authority.session)
 	})
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
-		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
 }

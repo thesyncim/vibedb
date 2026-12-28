@@ -11,8 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -209,100 +207,66 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaHealthRevision(
 	if err != nil || !catalog.validReplicaHealthRevision(revision) {
 		return errors.Join(err, ErrReplicatedFailureAuthority)
 	}
-	ctx, err = authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	recordKey, pageKey := replicatedFailureKeys(revision.Group, revision.SuspectMember)
-	current, err := authority.readRaw(ctx, recordKey[:], maxReplicatedFailureRecordBytes)
-	if err != nil {
-		return err
-	}
-	page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedFailurePageBytes)
-	if err != nil {
-		return err
-	}
-	var prior replicatedFailureRecord
-	exactRetry := false
-	if current.Found {
-		prior, err = openReplicatedFailureRecord(current.Value)
-		if err != nil || openPersistedMembershipGrantGroup(prior.Group) != revision.Group ||
-			prior.SuspectMember != revision.SuspectMember ||
-			(revision.Revision != prior.Revision && revision.Revision != prior.Revision+1) {
-			return errors.Join(err, ErrReplicatedCatalogConflict)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		recordKey, pageKey := replicatedFailureKeys(revision.Group, revision.SuspectMember)
+		current, err := authority.readRaw(ctx, recordKey[:], maxReplicatedFailureRecordBytes)
+		if err != nil {
+			return err
 		}
-		exactRetry = revision.Revision == prior.Revision
-	} else if revision.Revision != 1 {
-		return ErrReplicatedCatalogConflict
-	}
-	identities, err := openOptionalReplicatedFailurePage(pageKey.bucket(), page)
-	if err != nil {
-		return err
-	}
-	identity := persistedFailureIdentity{Group: persistMembershipGrantGroup(revision.Group), Suspect: revision.SuspectMember}
-	position, found := findReplicatedFailureIdentity(identities, identity)
-	if !found {
-		if len(identities) >= maxReplicatedFailureGroupsPerPage {
+		page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedFailurePageBytes)
+		if err != nil {
+			return err
+		}
+		var prior replicatedFailureRecord
+		exactRetry := false
+		if current.Found {
+			prior, err = openReplicatedFailureRecord(current.Value)
+			if err != nil || openPersistedMembershipGrantGroup(prior.Group) != revision.Group ||
+				prior.SuspectMember != revision.SuspectMember ||
+				(revision.Revision != prior.Revision && revision.Revision != prior.Revision+1) {
+				return errors.Join(err, ErrReplicatedCatalogConflict)
+			}
+			exactRetry = revision.Revision == prior.Revision
+		} else if revision.Revision != 1 {
 			return ErrReplicatedCatalogConflict
 		}
-		identities = append(identities, persistedFailureIdentity{})
-		copy(identities[position+1:], identities[position:])
-		identities[position] = identity
-	}
-	record := makeReplicatedFailureRecord(revision, prior)
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedFailureRecord(authority.scratch, record)
-	if err != nil {
-		return err
-	}
-	recordBytes := len(authority.scratch)
-	if exactRetry {
-		if !found || !bytes.Equal(current.Value, authority.scratch[:recordBytes]) {
-			return ErrReplicatedCatalogConflict
+		identities, err := openOptionalReplicatedFailurePage(pageKey.bucket(), page)
+		if err != nil {
+			return err
 		}
-		return nil
-	}
-	authority.scratch, err = appendReplicatedFailurePage(authority.scratch, pageKey.bucket(), identities)
-	if err != nil {
-		return err
-	}
-	mutations := []NativeMutation{{Kind: replication.MutationPutAbsentOrEqual, Key: recordKey[:], Value: authority.scratch[:recordBytes]}}
-	if current.Found {
-		digest := sha256.Sum256(current.Value)
-		mutations[0].Kind = replication.MutationPutDigestEqual
-		mutations[0].ExpectedValueLength = uint64(len(current.Value))
-		mutations[0].ExpectedValueDigest = replication.Digest(digest)
-	}
-	pageMutation := NativeMutation{Kind: replication.MutationPutAbsentOrEqual, Key: pageKey[:], Value: authority.scratch[recordBytes:]}
-	if page.Found {
-		digest := sha256.Sum256(page.Value)
-		pageMutation.Kind = replication.MutationPutDigestEqual
-		pageMutation.ExpectedValueLength = uint64(len(page.Value))
-		pageMutation.ExpectedValueDigest = replication.Digest(digest)
-	}
-	mutations = append(mutations, pageMutation)
-	result, err := authority.session.MutateBatch(ctx, mutations)
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
+		identity := persistedFailureIdentity{Group: persistMembershipGrantGroup(revision.Group), Suspect: revision.SuspectMember}
+		position, found := findReplicatedFailureIdentity(identities, identity)
+		if !found {
+			if len(identities) >= maxReplicatedFailureGroupsPerPage {
+				return ErrReplicatedCatalogConflict
+			}
+			identities = append(identities, persistedFailureIdentity{})
+			copy(identities[position+1:], identities[position:])
+			identities[position] = identity
 		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedFailureAuthority
-	}
-	return nil
+		record := makeReplicatedFailureRecord(revision, prior)
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedFailureRecord(authority.scratch, record)
+		if err != nil {
+			return err
+		}
+		recordBytes := len(authority.scratch)
+		if exactRetry {
+			if !found || !bytes.Equal(current.Value, authority.scratch[:recordBytes]) {
+				return ErrReplicatedCatalogConflict
+			}
+			return nil
+		}
+		authority.scratch, err = appendReplicatedFailurePage(authority.scratch, pageKey.bucket(), identities)
+		if err != nil {
+			return err
+		}
+		result, err := authority.session.MutateBatch(ctx, []NativeMutation{
+			scalingRecordMutation(current, recordKey[:], authority.scratch[:recordBytes]),
+			scalingDirectoryMutation(page, pageKey[:], authority.scratch[recordBytes:]),
+		})
+		return scalingMutationErrorWith(result, err, authority.session, ErrReplicatedFailureAuthority)
+	})
 }
 
 // VisitReplicaFailureCertificates is the restart-safe source for cmd health
@@ -354,65 +318,47 @@ func (authority *ReplicatedCatalogAuthority) DeleteReplicaHealthRecord(
 	if authority == nil || authority.session == nil || ctx == nil || !validMembershipGrantGroup(group) || suspect == 0 || expectedRevision == 0 {
 		return ErrReplicatedFailureAuthority
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	recordKey, pageKey := replicatedFailureKeys(group, suspect)
-	current, err := authority.readRaw(ctx, recordKey[:], maxReplicatedFailureRecordBytes)
-	if err != nil {
-		return err
-	}
-	if !current.Found {
-		return nil
-	}
-	record, err := openReplicatedFailureRecord(current.Value)
-	if err != nil || record.Revision != expectedRevision {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedFailurePageBytes)
-	if err != nil || !page.Found {
-		return errors.Join(err, ErrReplicatedCatalogConflict)
-	}
-	identities, err := openReplicatedFailurePage(pageKey.bucket(), page.Value)
-	if err != nil {
-		return err
-	}
-	identity := persistedFailureIdentity{Group: persistMembershipGrantGroup(group), Suspect: suspect}
-	position, found := findReplicatedFailureIdentity(identities, identity)
-	if !found {
-		return ErrReplicatedCatalogConflict
-	}
-	copy(identities[position:], identities[position+1:])
-	identities = identities[:len(identities)-1]
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedFailurePage(authority.scratch, pageKey.bucket(), identities)
-	if err != nil {
-		return err
-	}
-	recordDigest, pageDigest := sha256.Sum256(current.Value), sha256.Sum256(page.Value)
-	result, err := authority.session.MutateBatch(ctx, []NativeMutation{
-		{Kind: replication.MutationDeleteDigestEqual, Key: recordKey[:], ExpectedValueLength: uint64(len(current.Value)), ExpectedValueDigest: replication.Digest(recordDigest)},
-		{Kind: replication.MutationPutDigestEqual, Key: pageKey[:], Value: authority.scratch, ExpectedValueLength: uint64(len(page.Value)), ExpectedValueDigest: replication.Digest(pageDigest)},
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		recordKey, pageKey := replicatedFailureKeys(group, suspect)
+		current, err := authority.readRaw(ctx, recordKey[:], maxReplicatedFailureRecordBytes)
+		if err != nil {
+			return err
+		}
+		if !current.Found {
+			return nil
+		}
+		record, err := openReplicatedFailureRecord(current.Value)
+		if err != nil || record.Revision != expectedRevision {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedFailurePageBytes)
+		if err != nil || !page.Found {
+			return errors.Join(err, ErrReplicatedCatalogConflict)
+		}
+		identities, err := openReplicatedFailurePage(pageKey.bucket(), page.Value)
+		if err != nil {
+			return err
+		}
+		identity := persistedFailureIdentity{Group: persistMembershipGrantGroup(group), Suspect: suspect}
+		position, found := findReplicatedFailureIdentity(identities, identity)
+		if !found {
+			return ErrReplicatedCatalogConflict
+		}
+		identities = append(identities[:position], identities[position+1:]...)
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedFailurePage(authority.scratch, pageKey.bucket(), identities)
+		if err != nil {
+			return err
+		}
+		result, err := authority.session.MutateBatch(ctx, []NativeMutation{
+			scalingDeleteMutation(current, recordKey[:]),
+			scalingDirectoryMutation(page, pageKey[:], authority.scratch),
+		})
+		if err != nil {
+			return err
+		}
+		return catalogResultError(result, ErrReplicatedFailureAuthority)
 	})
-	if err != nil {
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedFailureAuthority
-	}
-	return nil
 }
 
 func (catalog *Snapshot) validReplicaHealthRevision(revision ReplicaHealthRevision) bool {

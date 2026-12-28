@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -783,15 +782,7 @@ func (authority *ReplicatedCatalogAuthority) PublishEnrollmentReceipt(ctx contex
 				ExpectedValueLength: uint64(len(grantResult.Value)), ExpectedValueDigest: replication.Digest(grantDigest)})
 		}
 	}
-	if !grantPageResult.Found {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutAbsentOrEqual,
-			Key: grantPageKey[:], Value: grantPageBytes})
-	} else {
-		grantPageDigest := sha256.Sum256(grantPageResult.Value)
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: grantPageKey[:], Value: grantPageBytes,
-			ExpectedValueLength: uint64(len(grantPageResult.Value)), ExpectedValueDigest: replication.Digest(grantPageDigest)})
-	}
+	mutations = append(mutations, scalingDirectoryMutation(grantPageResult, grantPageKey[:], grantPageBytes))
 	result, err := authority.session.MutateBatch(ctx, mutations)
 	if err != nil {
 		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
@@ -801,11 +792,8 @@ func (authority *ReplicatedCatalogAuthority) PublishEnrollmentReceipt(ctx contex
 		}
 		return GroupEnrollmentIntent{}, err
 	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return GroupEnrollmentIntent{}, ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return GroupEnrollmentIntent{}, ErrReplicatedCatalog
+	if err = catalogResultError(result, ErrReplicatedCatalog); err != nil {
+		return GroupEnrollmentIntent{}, err
 	}
 	if err = authority.observePublishedCatalog(ctx, certified); err != nil {
 		return GroupEnrollmentIntent{}, err

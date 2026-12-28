@@ -64,34 +64,12 @@ func (authority *ReplicatedCatalogAuthority) scalingCompletionFenceMutations(
 	if err != nil {
 		return nil, err
 	}
-	descriptors := []struct {
-		key      []byte
-		maximum  uint32
-		expected replication.Digest
-		empty    []byte
-	}{
+	return authority.verifyPresenceFences(ctx, []presenceFence{
 		{key: scalingNodeDirectoryKey, maximum: maxScalingNodeDirectoryBytes, expected: evidence.ScanDirectoryDigest},
 		{key: replicatedCatalogHeadKey, maximum: maxReplicatedCatalogBytes, expected: evidence.CatalogHeadDigest},
 		{key: enrollmentDirectoryKey, maximum: maxEnrollmentDirectoryBytes, expected: evidence.EnrollmentDirectoryDigest, empty: emptyEnrollment},
 		{key: replicatedOperationDirectoryKey[:], maximum: maxReplicatedOperationDirectoryBytes, expected: evidence.OperationDirectoryDigest, empty: emptyOperations},
-	}
-	mutations := make([]NativeMutation, 0, len(descriptors))
-	for _, descriptor := range descriptors {
-		result, readErr := authority.readRaw(ctx, descriptor.key, descriptor.maximum)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if (result.Found && descriptor.expected == (replication.Digest{})) ||
-			(!result.Found && descriptor.expected != (replication.Digest{})) ||
-			(result.Found && scalingDigest(result.Value) != descriptor.expected) {
-			return nil, ErrScalingRevision
-		}
-		if !result.Found && len(descriptor.empty) == 0 {
-			return nil, ErrScalingRevision
-		}
-		mutations = append(mutations, scalingPresenceFenceMutation(result, descriptor.key, descriptor.empty))
-	}
-	return mutations, nil
+	}, true)
 }
 
 func (authority *ReplicatedCatalogAuthority) PutScalingIntent(ctx context.Context, intent ScalingIntent, expectedRevision uint64) error {

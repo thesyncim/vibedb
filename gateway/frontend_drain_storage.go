@@ -384,47 +384,15 @@ func (authority *ReplicatedCatalogAuthority) ReadFrontendDrainServiceCut(
 	ctx context.Context,
 ) (uint64, []serviceauthz.CommittedFrontendContinuationGrant,
 	[]serviceauthz.CommittedFrontendDrainFence, []FrontendDrainRecord, error) {
-	if authority == nil || ctx == nil || authority.executor == nil {
-		return 0, nil, nil, nil, ErrReplicatedCatalog
+	revision, records, err := authority.ReadFrontendDrainRecordCut(ctx)
+	if err != nil || len(records) == 0 {
+		return revision, nil, nil, records, err
 	}
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directory, indexResult, err := authority.readFrontendDrainDirectory(ctx)
-		if err != nil {
-			return 0, nil, nil, nil, err
-		}
-		if !indexResult.Found {
-			return 0, nil, nil, nil, nil
-		}
-		records := make([]FrontendDrainRecord, len(directory.Drains))
-		complete := true
-		for index, entry := range directory.Drains {
-			record, _, readErr := frontendDrainRecordFromEntry(ctx, authority, entry)
-			if errors.Is(readErr, ErrReplicatedCatalogConflict) {
-				complete = false
-				break
-			}
-			if readErr != nil {
-				return 0, nil, nil, nil, readErr
-			}
-			records[index] = record
-		}
-		if !complete {
-			continue
-		}
-		latest, err := authority.readRaw(ctx, replicatedServiceDirectoryKey,
-			maxReplicatedServiceDirectoryBytes)
-		if err != nil {
-			return 0, nil, nil, nil, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, indexResult.Value) {
-			grants, fences, materialErr := frontendDrainServiceMaterial(records)
-			if materialErr != nil {
-				return 0, nil, nil, nil, materialErr
-			}
-			return directory.Revision, grants, fences, records, nil
-		}
+	grants, fences, err := frontendDrainServiceMaterial(records)
+	if err != nil {
+		return 0, nil, nil, nil, err
 	}
-	return 0, nil, nil, nil, ErrReplicatedCatalogConflict
+	return revision, grants, fences, records, nil
 }
 
 // ReadFrontendDrainRuntimeCut reads all three durable sources and verifies

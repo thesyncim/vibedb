@@ -349,11 +349,9 @@ func loadReplicatedCatalogRouteSeedCandidateAt(
 	return snapshot, persisted, raw, before, file, nil
 }
 
-func stageReplicatedCatalogRouteSeedAfter(
+func withLockedReplicatedCatalogRouteSeed(
 	path string,
-	expectedGeneration uint64,
-	next *Snapshot,
-	candidateRaw []byte,
+	fn func(root *os.Root, base string, lockInfo os.FileInfo, current *Snapshot, currentEntry os.FileInfo, currentErr error) (bool, error),
 ) (err error) {
 	if !catalogDurabilitySupported() {
 		return ErrCatalogDurabilityUnsupported
@@ -364,8 +362,7 @@ func stageReplicatedCatalogRouteSeedAfter(
 	}
 	published := false
 	defer func() {
-		closeErr := root.Close()
-		if closeErr != nil {
+		if closeErr := root.Close(); closeErr != nil {
 			if published {
 				err = errors.Join(err, ErrCatalogPublishOutcomeUnknown, closeErr)
 			} else {
@@ -378,8 +375,7 @@ func stageReplicatedCatalogRouteSeedAfter(
 		return err
 	}
 	defer func() {
-		closeErr := errors.Join(storeio.UnlockWriter(lock), lock.Close())
-		if closeErr != nil {
+		if closeErr := errors.Join(storeio.UnlockWriter(lock), lock.Close()); closeErr != nil {
 			if published {
 				err = errors.Join(err, ErrCatalogPublishOutcomeUnknown, closeErr)
 			} else {
@@ -397,53 +393,64 @@ func stageReplicatedCatalogRouteSeedAfter(
 	if currentErr != nil && !errors.Is(currentErr, os.ErrNotExist) {
 		return currentErr
 	}
-	pending, _, pendingRaw, pendingEntry, pendingFile, pendingErr :=
-		loadReplicatedCatalogRouteSeedCandidateAt(root, base+replicatedCatalogRouteSeedCandidateSuffix)
-	if pendingFile != nil {
-		pendingErr = errors.Join(pendingErr, pendingFile.Close())
-	}
-	if pendingErr == nil {
-		if currentErr == nil && (os.SameFile(currentEntry, pendingEntry) ||
-			os.SameFile(currentEntry, lockInfo)) || os.SameFile(pendingEntry, lockInfo) {
-			return ErrReplicatedCatalogConflict
-		}
-		equal, compareErr := pending.equalCatalog(next)
-		if compareErr == nil && equal && bytes.Equal(pendingRaw, candidateRaw) {
-			return nil
-		}
-		return errors.Join(compareErr, ErrReplicatedCatalogConflict)
-	}
-	if !errors.Is(pendingErr, os.ErrNotExist) {
-		return pendingErr
-	}
-	if currentErr == nil {
-		if os.SameFile(currentEntry, lockInfo) {
-			return ErrReplicatedCatalogConflict
-		}
-		if current.Generation() != expectedGeneration {
-			return fmt.Errorf("%w: expected=%d durable=%d",
-				ErrCatalogGenerationMismatch, expectedGeneration, current.Generation())
-		}
-		switch {
-		case next.Generation() < current.Generation():
-			return ErrStaleGeneration
-		case next.Generation() == current.Generation():
-			equal, compareErr := current.equalCatalog(next)
-			if compareErr != nil || !equal {
-				return errors.Join(compareErr, ErrReplicatedCatalogConflict)
-			}
-			return nil
-		}
-	} else if expectedGeneration != 0 {
-		return fmt.Errorf("%w: expected=%d durable=0",
-			ErrCatalogGenerationMismatch, expectedGeneration)
-	}
-	published, err = replaceReplicatedCatalogRouteSeedEntry(
-		root, base+replicatedCatalogRouteSeedCandidateSuffix,
-		candidateRaw, maxReplicatedCatalogRouteSeedCandidateBytes,
-		base+".lock", lockInfo, nil,
-	)
+	published, err = fn(root, base, lockInfo, current, currentEntry, currentErr)
 	return err
+}
+
+func stageReplicatedCatalogRouteSeedAfter(
+	path string,
+	expectedGeneration uint64,
+	next *Snapshot,
+	candidateRaw []byte,
+) error {
+	return withLockedReplicatedCatalogRouteSeed(path, func(root *os.Root, base string, lockInfo os.FileInfo, current *Snapshot, currentEntry os.FileInfo, currentErr error) (bool, error) {
+		pending, _, pendingRaw, pendingEntry, pendingFile, pendingErr :=
+			loadReplicatedCatalogRouteSeedCandidateAt(root, base+replicatedCatalogRouteSeedCandidateSuffix)
+		if pendingFile != nil {
+			pendingErr = errors.Join(pendingErr, pendingFile.Close())
+		}
+		if pendingErr == nil {
+			if currentErr == nil && (os.SameFile(currentEntry, pendingEntry) ||
+				os.SameFile(currentEntry, lockInfo)) || os.SameFile(pendingEntry, lockInfo) {
+				return false, ErrReplicatedCatalogConflict
+			}
+			equal, compareErr := pending.equalCatalog(next)
+			if compareErr == nil && equal && bytes.Equal(pendingRaw, candidateRaw) {
+				return false, nil
+			}
+			return false, errors.Join(compareErr, ErrReplicatedCatalogConflict)
+		}
+		if !errors.Is(pendingErr, os.ErrNotExist) {
+			return false, pendingErr
+		}
+		if currentErr == nil {
+			if os.SameFile(currentEntry, lockInfo) {
+				return false, ErrReplicatedCatalogConflict
+			}
+			if current.Generation() != expectedGeneration {
+				return false, fmt.Errorf("%w: expected=%d durable=%d",
+					ErrCatalogGenerationMismatch, expectedGeneration, current.Generation())
+			}
+			switch {
+			case next.Generation() < current.Generation():
+				return false, ErrStaleGeneration
+			case next.Generation() == current.Generation():
+				equal, compareErr := current.equalCatalog(next)
+				if compareErr != nil || !equal {
+					return false, errors.Join(compareErr, ErrReplicatedCatalogConflict)
+				}
+				return false, nil
+			}
+		} else if expectedGeneration != 0 {
+			return false, fmt.Errorf("%w: expected=%d durable=0",
+				ErrCatalogGenerationMismatch, expectedGeneration)
+		}
+		return replaceReplicatedCatalogRouteSeedEntry(
+			root, base+replicatedCatalogRouteSeedCandidateSuffix,
+			candidateRaw, maxReplicatedCatalogRouteSeedCandidateBytes,
+			base+".lock", lockInfo, nil,
+		)
+	})
 }
 
 func promoteReplicatedCatalogRouteSeed(
@@ -452,111 +459,70 @@ func promoteReplicatedCatalogRouteSeed(
 	observedCandidateDigest [sha256.Size]byte,
 	observedHeadBytes uint64,
 	observedHeadDigest [sha256.Size]byte,
-) (err error) {
-	if !catalogDurabilitySupported() {
-		return ErrCatalogDurabilityUnsupported
-	}
-	root, base, err := openCatalogRoot(path)
-	if err != nil {
-		return err
-	}
-	published := false
-	defer func() {
-		closeErr := root.Close()
-		if closeErr != nil {
-			if published {
-				err = errors.Join(err, ErrCatalogPublishOutcomeUnknown, closeErr)
-			} else {
-				err = errors.Join(err, closeErr)
-			}
+) error {
+	return withLockedReplicatedCatalogRouteSeed(path, func(root *os.Root, base string, lockInfo os.FileInfo, current *Snapshot, currentEntry os.FileInfo, currentErr error) (bool, error) {
+		pending, persisted, pendingRaw, pendingEntry, pendingFile, pendingErr :=
+			loadReplicatedCatalogRouteSeedCandidateAt(root, base+replicatedCatalogRouteSeedCandidateSuffix)
+		if pendingFile != nil {
+			pendingErr = errors.Join(pendingErr, pendingFile.Close())
 		}
-	}()
-	lock, lockInfo, err := lockReplicatedCatalogRouteSeed(root, base)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		closeErr := errors.Join(storeio.UnlockWriter(lock), lock.Close())
-		if closeErr != nil {
-			if published {
-				err = errors.Join(err, ErrCatalogPublishOutcomeUnknown, closeErr)
-			} else {
-				err = errors.Join(err, closeErr)
-			}
+		if pendingErr != nil {
+			return false, errors.Join(pendingErr, ErrReplicatedCatalogConflict)
 		}
-	}()
-	if err = rejectReplicatedCatalogRouteSeedAliases(root, base, lockInfo); err != nil {
-		return err
-	}
-	current, currentEntry, currentFile, currentErr := loadSnapshotAt(root, base)
-	if currentFile != nil {
-		currentErr = errors.Join(currentErr, currentFile.Close())
-	}
-	if currentErr != nil && !errors.Is(currentErr, os.ErrNotExist) {
-		return currentErr
-	}
-	pending, persisted, pendingRaw, pendingEntry, pendingFile, pendingErr :=
-		loadReplicatedCatalogRouteSeedCandidateAt(root, base+replicatedCatalogRouteSeedCandidateSuffix)
-	if pendingFile != nil {
-		pendingErr = errors.Join(pendingErr, pendingFile.Close())
-	}
-	if pendingErr != nil {
-		return errors.Join(pendingErr, ErrReplicatedCatalogConflict)
-	}
-	if persisted.ExpectedGeneration != expectedGeneration ||
-		sha256.Sum256(pendingRaw) != observedCandidateDigest ||
-		persisted.HeadBytes != observedHeadBytes || persisted.HeadDigest != observedHeadDigest ||
-		os.SameFile(pendingEntry, lockInfo) ||
-		currentErr == nil && (os.SameFile(currentEntry, pendingEntry) || os.SameFile(currentEntry, lockInfo)) {
-		return ErrReplicatedCatalogConflict
-	}
-	if currentErr == nil && current.Generation() != expectedGeneration {
-		equal, compareErr := current.equalCatalog(pending)
-		if compareErr != nil || !equal || current.Generation() != pending.Generation() {
-			return errors.Join(compareErr, ErrReplicatedCatalogConflict)
+		if persisted.ExpectedGeneration != expectedGeneration ||
+			sha256.Sum256(pendingRaw) != observedCandidateDigest ||
+			persisted.HeadBytes != observedHeadBytes || persisted.HeadDigest != observedHeadDigest ||
+			os.SameFile(pendingEntry, lockInfo) ||
+			currentErr == nil && (os.SameFile(currentEntry, pendingEntry) || os.SameFile(currentEntry, lockInfo)) {
+			return false, ErrReplicatedCatalogConflict
+		}
+		if currentErr == nil && current.Generation() != expectedGeneration {
+			equal, compareErr := current.equalCatalog(pending)
+			if compareErr != nil || !equal || current.Generation() != pending.Generation() {
+				return false, errors.Join(compareErr, ErrReplicatedCatalogConflict)
+			}
+			if err := verifyCatalogEntryUnchanged(root,
+				base+replicatedCatalogRouteSeedCandidateSuffix, pendingEntry); err != nil {
+				return false, err
+			}
+			if err := root.Remove(base + replicatedCatalogRouteSeedCandidateSuffix); err != nil {
+				return false, err
+			}
+			if err := fsyncCatalogRoot(root); err != nil {
+				return true, errors.Join(ErrCatalogPublishOutcomeUnknown, err)
+			}
+			return true, nil
+		}
+		if currentErr != nil && expectedGeneration != 0 {
+			return false, fmt.Errorf("%w: expected=%d durable=0",
+				ErrCatalogGenerationMismatch, expectedGeneration)
+		}
+		if currentErr == nil && current.Generation() != expectedGeneration {
+			return false, fmt.Errorf("%w: expected=%d durable=%d",
+				ErrCatalogGenerationMismatch, expectedGeneration, current.Generation())
+		}
+		raw, err := appendDurableCatalogSnapshot(nil, pending)
+		if err != nil {
+			return false, err
+		}
+		published, err := replaceReplicatedCatalogRouteSeedEntry(
+			root, base, raw, maxCatalogBytes, base+".lock", lockInfo, currentEntry,
+		)
+		if err != nil {
+			return published, err
 		}
 		if err = verifyCatalogEntryUnchanged(root,
 			base+replicatedCatalogRouteSeedCandidateSuffix, pendingEntry); err != nil {
-			return err
+			return published, errors.Join(ErrCatalogPublishOutcomeUnknown, err)
 		}
 		if err = root.Remove(base + replicatedCatalogRouteSeedCandidateSuffix); err != nil {
-			return err
+			return published, errors.Join(ErrCatalogPublishOutcomeUnknown, err)
 		}
-		published = true
 		if err = fsyncCatalogRoot(root); err != nil {
-			return errors.Join(ErrCatalogPublishOutcomeUnknown, err)
+			return published, errors.Join(ErrCatalogPublishOutcomeUnknown, err)
 		}
-		return nil
-	}
-	if currentErr != nil && expectedGeneration != 0 {
-		return fmt.Errorf("%w: expected=%d durable=0",
-			ErrCatalogGenerationMismatch, expectedGeneration)
-	}
-	if currentErr == nil && current.Generation() != expectedGeneration {
-		return fmt.Errorf("%w: expected=%d durable=%d",
-			ErrCatalogGenerationMismatch, expectedGeneration, current.Generation())
-	}
-	raw, err := appendDurableCatalogSnapshot(nil, pending)
-	if err != nil {
-		return err
-	}
-	published, err = replaceReplicatedCatalogRouteSeedEntry(
-		root, base, raw, maxCatalogBytes, base+".lock", lockInfo, currentEntry,
-	)
-	if err != nil {
-		return err
-	}
-	if err = verifyCatalogEntryUnchanged(root,
-		base+replicatedCatalogRouteSeedCandidateSuffix, pendingEntry); err != nil {
-		return errors.Join(ErrCatalogPublishOutcomeUnknown, err)
-	}
-	if err = root.Remove(base + replicatedCatalogRouteSeedCandidateSuffix); err != nil {
-		return errors.Join(ErrCatalogPublishOutcomeUnknown, err)
-	}
-	if err = fsyncCatalogRoot(root); err != nil {
-		return errors.Join(ErrCatalogPublishOutcomeUnknown, err)
-	}
-	return nil
+		return published, nil
+	})
 }
 
 func lockReplicatedCatalogRouteSeed(
@@ -653,7 +619,7 @@ func replaceReplicatedCatalogRouteSeedEntry(
 	if err = tmp.Chmod(0o600); err != nil {
 		return false, err
 	}
-	if err = writeNativeSessionJournalFull(tmp, raw); err != nil {
+	if err = writeFull(tmp, raw); err != nil {
 		return false, err
 	}
 	if err = tmp.Sync(); err != nil {

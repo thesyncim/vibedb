@@ -468,39 +468,12 @@ func (snapshot *Snapshot) withCatalogLineage(
 	indexHighWater uint64,
 	shardHighWaters []distribution.ShardAllocationGeneration,
 ) *Snapshot {
-	out := &Snapshot{
-		config:                         snapshot.config,
-		endpoints:                      snapshot.endpoints,
-		generation:                     snapshot.generation,
-		planner:                        snapshot.planner,
-		plannerIndexes:                 snapshot.plannerIndexes,
-		plannerIndexPaths:              snapshot.plannerIndexPaths,
-		plannerIndexRelations:          snapshot.plannerIndexRelations,
-		plannerGlobalIndexPrograms:     snapshot.plannerGlobalIndexPrograms,
-		plannerGlobalIndexPointers:     snapshot.plannerGlobalIndexPointers,
-		plannerGlobalPointerExtraBytes: snapshot.plannerGlobalPointerExtraBytes,
-		plannerIndexSpans:              snapshot.plannerIndexSpans,
-		plannerIndexStrings:            snapshot.plannerIndexStrings,
-		statistics:                     snapshot.statistics,
-		replicatedShards:               snapshot.replicatedShards,
-		replicatedReplicas:             snapshot.replicatedReplicas,
-		replicatedTables:               snapshot.replicatedTables,
-		replicatedTableDeclarations:    snapshot.replicatedTableDeclarations,
-		tableRetirement:                snapshot.tableRetirement,
-		durableRequestLedgerTopology:   snapshot.durableRequestLedgerTopology,
-		indexLineage:                   snapshot.indexLineage,
-		shardLineage:                   snapshot.shardLineage,
-		indexIDHighWater:               indexHighWater,
-		shardGenerationHighWaters:      slices.Clone(shardHighWaters),
-		catalogLineagePresent:          true,
-		planSeed:                       snapshot.planSeed,
-		extensions:                     snapshot.extensions,
-		rbac:                           snapshot.rbac,
-		propertyGraphs:                 snapshot.propertyGraphs,
-		objects:                        snapshot.objects,
-	}
-	out.planCache.Store(snapshot.planCache.Load())
-	out.graphPlans.Store(snapshot.graphPlans.Load())
+	out := snapshot.withCatalogState(snapshot.extensions, snapshot.rbac, snapshot.objects, snapshot.generation)
+	out.indexIDHighWater = indexHighWater
+	out.shardGenerationHighWaters = slices.Clone(shardHighWaters)
+	out.catalogLineagePresent = true
+	out.liveStatistics = nil
+	out.liveStatsEpoch = nil
 	return out
 }
 

@@ -459,43 +459,51 @@ func validateSchemaRolloutTarget(
 	return nil
 }
 
+func (authority *ReplicatedCatalogAuthority) prepareSchemaRollout(
+	ctx context.Context, id [32]byte, target *Snapshot,
+) (ReplicatedOperationRecord, schemaRolloutIntent, []byte, replicatedCatalogCut, bool, bool, error) {
+	if authority == nil || ctx == nil || target == nil || id == ([32]byte{}) {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, ErrSchemaRollout
+	}
+	if authority.session.Status().Pending {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, ErrReplicatedCatalogPending
+	}
+	record, err := authority.ReadOperation(ctx, id)
+	if err != nil {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, err
+	}
+	intent, err := openSchemaRolloutOperation(record)
+	if err != nil {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, err
+	}
+	if record.State == ReplicatedOperationCancelled {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, ErrSchemaRolloutConflict
+	}
+	targetRaw, err := target.schemaRolloutCatalogDocument()
+	if err != nil {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, errors.Join(err, ErrSchemaRollout)
+	}
+	cut, err := authority.readCatalogCut(ctx)
+	if err != nil {
+		return ReplicatedOperationRecord{}, schemaRolloutIntent{}, nil, replicatedCatalogCut{}, false, false, err
+	}
+	baseActive := schemaRolloutHeadMatches(intent.BaseCatalogGeneration, intent.BaseHeadBytes,
+		intent.BaseHeadDigest, cut.snapshot, cut.head)
+	targetActive := schemaRolloutHeadMatches(intent.TargetCatalogGeneration,
+		intent.TargetHeadBytes, intent.TargetHeadDigest, cut.snapshot, cut.head)
+	return record, intent, targetRaw, cut, baseActive, targetActive, nil
+}
+
 // AuthorizeSchemaRollout crosses the no-return boundary without publishing the
 // target catalog. A controller must durably reach this state before issuing
 // shard activation certificates; after it succeeds Abort is forbidden.
 func (authority *ReplicatedCatalogAuthority) AuthorizeSchemaRollout(
 	ctx context.Context, id [32]byte, target *Snapshot,
 ) (ReplicatedOperationRecord, error) {
-	if authority == nil || ctx == nil || target == nil || id == ([32]byte{}) {
-		return ReplicatedOperationRecord{}, ErrSchemaRollout
-	}
-	if authority.session.Status().Pending {
-		return ReplicatedOperationRecord{}, ErrReplicatedCatalogPending
-	}
-	record, err := authority.ReadOperation(ctx, id)
+	record, intent, targetRaw, cut, baseActive, targetActive, err := authority.prepareSchemaRollout(ctx, id, target)
 	if err != nil {
 		return ReplicatedOperationRecord{}, err
 	}
-	intent, err := openSchemaRolloutOperation(record)
-	if err != nil {
-		return ReplicatedOperationRecord{}, err
-	}
-	if record.State == ReplicatedOperationCancelled {
-		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
-	}
-	targetRaw, err := target.schemaRolloutCatalogDocument()
-	if err != nil {
-		return ReplicatedOperationRecord{}, errors.Join(err, ErrSchemaRollout)
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return ReplicatedOperationRecord{}, err
-	}
-	baseActive := schemaRolloutHeadMatches(
-		intent.BaseCatalogGeneration, intent.BaseHeadBytes,
-		intent.BaseHeadDigest, cut.snapshot, cut.head,
-	)
-	targetActive := schemaRolloutHeadMatches(intent.TargetCatalogGeneration,
-		intent.TargetHeadBytes, intent.TargetHeadDigest, cut.snapshot, cut.head)
 	if record.State == ReplicatedOperationComplete {
 		if !targetActive {
 			return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
@@ -531,36 +539,11 @@ func (authority *ReplicatedCatalogAuthority) AuthorizeSchemaRollout(
 func (authority *ReplicatedCatalogAuthority) CommitSchemaRollout(
 	ctx context.Context, id [32]byte, target *Snapshot,
 ) (ReplicatedOperationRecord, error) {
-	if authority == nil || ctx == nil || target == nil || id == ([32]byte{}) {
-		return ReplicatedOperationRecord{}, ErrSchemaRollout
-	}
-	if authority.session.Status().Pending {
-		return ReplicatedOperationRecord{}, ErrReplicatedCatalogPending
-	}
-	record, err := authority.ReadOperation(ctx, id)
+	record, intent, targetRaw, cut, baseActive, targetActive, err := authority.prepareSchemaRollout(ctx, id, target)
 	if err != nil {
 		return ReplicatedOperationRecord{}, err
 	}
-	intent, err := openSchemaRolloutOperation(record)
-	if err != nil {
-		return ReplicatedOperationRecord{}, err
-	}
-	if record.State == ReplicatedOperationCancelled || record.State == ReplicatedOperationPlanned {
-		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
-	}
-	targetRaw, err := target.schemaRolloutCatalogDocument()
-	if err != nil {
-		return ReplicatedOperationRecord{}, errors.Join(err, ErrSchemaRollout)
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return ReplicatedOperationRecord{}, err
-	}
-	baseActive := schemaRolloutHeadMatches(intent.BaseCatalogGeneration, intent.BaseHeadBytes,
-		intent.BaseHeadDigest, cut.snapshot, cut.head)
-	targetActive := schemaRolloutHeadMatches(intent.TargetCatalogGeneration, intent.TargetHeadBytes,
-		intent.TargetHeadDigest, cut.snapshot, cut.head)
-	if !baseActive && !targetActive {
+	if record.State == ReplicatedOperationPlanned || (!baseActive && !targetActive) {
 		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
 	}
 	var base *Snapshot

@@ -83,49 +83,43 @@ func (authority *ReplicatedCatalogAuthority) AcquireDistributionTransition(ctx c
 	if authority == nil || ctx == nil || !key.Valid() {
 		return GroupTransitionOwnerLease{}, ErrGroupTransition
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return GroupTransitionOwnerLease{}, err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return GroupTransitionOwnerLease{}, err
-	}
-	if authority.session.Status().Pending {
-		return GroupTransitionOwnerLease{}, ErrReplicatedCatalogPending
-	}
-	id := transitionDocumentID("move-own/", key.Distribution)
-	result, err := authority.readRaw(ctx, fixedControlPlaneKey(id), 8192)
-	if err != nil {
-		return GroupTransitionOwnerLease{}, err
-	}
-	record := distributionTransitionOwnerRecord{Key: key, Revision: 1}
-	if result.Found {
-		var prior distributionTransitionOwnerRecord
-		if err = decodeTransitionDocument(result.Value, id, &prior, 8192); err != nil || !prior.Key.Valid() || prior.Revision == 0 || prior.Key.Distribution != key.Distribution {
-			return GroupTransitionOwnerLease{}, errors.Join(err, ErrGroupTransition)
+	var lease GroupTransitionOwnerLease
+	err := authority.withMutation(ctx, true, func(ctx context.Context) error {
+		id := transitionDocumentID("move-own/", key.Distribution)
+		result, err := authority.readRaw(ctx, fixedControlPlaneKey(id), 8192)
+		if err != nil {
+			return err
 		}
-		if !prior.Released {
-			if prior.Key != key {
-				return GroupTransitionOwnerLease{}, ErrTransitionOwnerBusy
+		record := distributionTransitionOwnerRecord{Key: key, Revision: 1}
+		if result.Found {
+			var prior distributionTransitionOwnerRecord
+			if err = decodeTransitionDocument(result.Value, id, &prior, 8192); err != nil || !prior.Key.Valid() || prior.Revision == 0 || prior.Key.Distribution != key.Distribution {
+				return errors.Join(err, ErrGroupTransition)
 			}
-			return ownerLease(prior, result.Value), nil
+			if !prior.Released {
+				if prior.Key != key {
+					return ErrTransitionOwnerBusy
+				}
+				lease = ownerLease(prior, result.Value)
+				return nil
+			}
+			if prior.Key == key || prior.Revision == ^uint64(0) {
+				return ErrTransitionOwnerStale
+			}
+			record.Revision = prior.Revision + 1
 		}
-		if prior.Key == key || prior.Revision == ^uint64(0) {
-			return GroupTransitionOwnerLease{}, ErrTransitionOwnerStale
+		raw, err := encodeTransitionDocument(id, record, 8192)
+		if err != nil {
+			return err
 		}
-		record.Revision = prior.Revision + 1
-	}
-	raw, err := encodeTransitionDocument(id, record, 8192)
-	if err != nil {
-		return GroupTransitionOwnerLease{}, err
-	}
-	native, err := authority.session.MutateBatch(ctx, []NativeMutation{scalingDirectoryMutation(result, fixedControlPlaneKey(id), raw)})
-	if err = scalingMutationError(native, err, authority.session); err != nil {
-		return GroupTransitionOwnerLease{}, err
-	}
-	return ownerLease(record, raw), nil
+		native, err := authority.session.MutateBatch(ctx, []NativeMutation{scalingDirectoryMutation(result, fixedControlPlaneKey(id), raw)})
+		if err = scalingMutationError(native, err, authority.session); err != nil {
+			return err
+		}
+		lease = ownerLease(record, raw)
+		return nil
+	})
+	return lease, err
 }
 
 func (authority *ReplicatedCatalogAuthority) readTransitionRecord(ctx context.Context, key GroupTransitionKey) (groupTransitionRecord, ReplicatedPointResult, error) {

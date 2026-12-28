@@ -3,14 +3,11 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 var jobsID = []byte("schema/jobs")
@@ -72,39 +69,27 @@ func (a *ReplicatedCatalogAuthority) SwapJobs(ctx context.Context, old, next []b
 }
 
 func (a *ReplicatedCatalogAuthority) swapCatalogDocument(ctx context.Context, key, prior, doc []byte) (bool, error) {
-	ctx, err := a.authorizedContext(ctx)
-	if err != nil {
-		return false, err
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err = a.requireRouteSeedServingLocked(); err != nil {
-		return false, err
-	}
-	if a.session == nil {
+	if a == nil || a.session == nil {
 		return false, ErrReplicatedCatalog
 	}
-	if a.session.Status().Pending {
-		return false, ErrReplicatedCatalogPending
-	}
-	var result NativeResult
-	if len(prior) == 0 {
-		result, err = a.session.PutIfAbsentOrEqual(ctx, key, doc)
-	} else {
-		result, err = a.session.ComparePut(ctx, key, doc, uint64(len(prior)), replication.Digest(sha256.Sum256(prior)))
-	}
-	if err != nil {
-		if a.session.Status().Pending {
-			return false, errors.Join(ErrReplicatedCatalogPending, err)
+	swapped := false
+	err := a.withMutation(ctx, true, func(ctx context.Context) error {
+		var result NativeResult
+		var err error
+		if len(prior) == 0 {
+			result, err = a.session.PutIfAbsentOrEqual(ctx, key, doc)
+		} else {
+			result, err = a.session.ComparePut(ctx, key, doc, uint64(len(prior)), scalingDigest(prior))
 		}
-		return false, err
-	}
-	switch result.Completion.ResultCode {
-	case replicatedstate.ResultIndexConflict:
-		return false, nil
-	case replicatedstate.ResultApplied:
-		return true, nil
-	default:
-		return false, ErrReplicatedCatalog
-	}
+		err = scalingMutationError(result, err, a.session)
+		if errors.Is(err, ErrReplicatedCatalogConflict) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		swapped = true
+		return nil
+	})
+	return swapped, err
 }

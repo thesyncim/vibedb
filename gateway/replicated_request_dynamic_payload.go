@@ -211,6 +211,16 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 		}
 	}
 	head := headRow.Head
+	applyCAS := func(cas DurableRequestLifecycleCAS) error {
+		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, cas)
+		if applyErr != nil {
+			return applyErr
+		}
+		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
+			return durableRequestLedgerRefusal(result.Ledger.ResultCode)
+		}
+		return nil
+	}
 	var build requestledger.PayloadBuildRecord
 	if buildRow.Found {
 		if buildRow.Kind != replicatedstate.RequestLedgerReadPayloadBuild {
@@ -240,19 +250,15 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 			}
 			return durableRequestDynamicPayload(sealed, exact, uint64(len(target)))
 		}
-		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+		if err := applyCAS(DurableRequestLifecycleCAS{
 			Operation: requestledger.OperationBeginPayloadBuild,
 			// The build row has its own revision domain, beginning at absent->1.
 			// Its authenticated head identity, wave and continuation remain bound
 			// inside PayloadBuild; the head's revision is not a build revision.
 			ExpectedRevision: 0, Revision: build.Revision,
 			PayloadBuild: build,
-		})
-		if applyErr != nil {
-			return DurableRequestDynamicPayload{}, applyErr
-		}
-		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+		}); err != nil {
+			return DurableRequestDynamicPayload{}, err
 		}
 	}
 	// A crash can leave the first page durable before the wave is sealed.
@@ -281,13 +287,6 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 	if buildRow.Found && build.Phase == requestledger.PayloadBuildSealed &&
 		build.CommandEpoch == commandEpoch && build.ContentRoot != root &&
 		durableRequestDynamicBuildMatches(build, head, build.ContentRoot, build.TotalBytes) {
-		// The wave was staged before, from an older catalog: its sealed bytes
-		// carry the serving fences, and for a coordinator begin the
-		// participants' route references, of that catalog. Once sealed they
-		// are the wave, whatever this rebuild derived; the proposal path
-		// sends them under the group's current fences
-		// (durableRequestWaveProposal). Only the target group must be the
-		// same.
 		staged, openErr := store.openPayloadBytes(ctx, home, key, build, headRow.Applied)
 		if openErr != nil {
 			return DurableRequestDynamicPayload{}, openErr
@@ -312,16 +311,12 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 		if advanceErr != nil {
 			return DurableRequestDynamicPayload{}, errors.Join(advanceErr, ErrDurableRequestConflict)
 		}
-		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+		if err := applyCAS(DurableRequestLifecycleCAS{
 			Operation:        requestledger.OperationStagePayloadChunk,
 			ExpectedRevision: build.Revision, Revision: next.Revision,
 			Head: head, PayloadChunk: chunk,
-		})
-		if applyErr != nil {
-			return DurableRequestDynamicPayload{}, applyErr
-		}
-		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+		}); err != nil {
+			return DurableRequestDynamicPayload{}, err
 		}
 		build = next
 	}
@@ -330,16 +325,12 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 		if sealErr != nil {
 			return DurableRequestDynamicPayload{}, errors.Join(sealErr, ErrDurableRequestConflict)
 		}
-		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+		if err := applyCAS(DurableRequestLifecycleCAS{
 			Operation:        requestledger.OperationSealPayload,
 			ExpectedRevision: build.Revision, Revision: sealed.Revision,
 			PayloadBuild: sealed,
-		})
-		if applyErr != nil {
-			return DurableRequestDynamicPayload{}, applyErr
-		}
-		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+		}); err != nil {
+			return DurableRequestDynamicPayload{}, err
 		}
 		build = sealed
 	}

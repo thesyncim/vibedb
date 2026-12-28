@@ -278,43 +278,9 @@ func (reader *ReplicatedDataReader) Read(
 		return ReplicatedTableReadResult{}, ErrReplicatedDataRead
 	}
 
-	result, generation, err := reader.readPinned(ctx, request, minimumApplied, linearizable)
-	if err == nil {
-		return result, nil
-	}
-	if errors.Is(err, errReplicatedTableCatalogMiss) {
-		// Route resolution was definite and no data admission or I/O happened.
-		// Refresh once, then reacquire and resolve the original request against
-		// one immutable newer generation.
-		if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-			return ReplicatedTableReadResult{}, preserveCatalogMiss(err, refreshErr)
-		}
-		result, _, err = reader.readPinned(ctx, request, minimumApplied, linearizable)
-		return result, err
-	}
-	for provesCatalogBehind(err) {
-		// The replica applied a route this catalog does not publish yet; the
-		// read executed nowhere. Wait for the covering publication, re-resolve.
-		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
-			return ReplicatedTableReadResult{}, waitErr
-		}
-		result, generation, err = reader.readPinned(ctx, request, minimumApplied, linearizable)
-		if err == nil {
-			return result, nil
-		}
-	}
-	if !errors.Is(err, raftservice.ErrServingFence) {
-		return result, err
-	}
-	// A serving-fence refusal is definite: the read did not execute against the
-	// rejected route. Coalesce one authenticated catalog refresh, re-resolve the
-	// original byte-native request, and retry exactly once. Transport ambiguity
-	// and every other failure return without refresh or replay.
-	if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-		return ReplicatedTableReadResult{}, errors.Join(err, refreshErr)
-	}
-	result, _, err = reader.readPinned(ctx, request, minimumApplied, linearizable)
-	return result, err
+	return readWithCatalogRetry(ctx, reader, errReplicatedTableCatalogMiss, func() (ReplicatedTableReadResult, uint64, error) {
+		return reader.readPinned(ctx, request, minimumApplied, linearizable)
+	})
 }
 
 // ReadBatch executes a same-group, multi-table linearizable read through one
@@ -327,24 +293,33 @@ func (reader *ReplicatedDataReader) ReadBatch(
 	if err := reader.validateTableBatchRead(ctx, request); err != nil {
 		return ReplicatedTableBatchReadResult{}, err
 	}
-	result, generation, err := reader.readBatchPinned(ctx, request)
+	return readWithCatalogRetry(ctx, reader, errReplicatedTableCatalogMiss, func() (ReplicatedTableBatchReadResult, uint64, error) {
+		return reader.readBatchPinned(ctx, request)
+	})
+}
+
+func readWithCatalogRetry[T any](
+	ctx context.Context,
+	reader *ReplicatedDataReader,
+	missErr error,
+	fn func() (T, uint64, error),
+) (T, error) {
+	result, generation, err := fn()
 	if err == nil {
 		return result, nil
 	}
-	if errors.Is(err, errReplicatedTableCatalogMiss) {
+	if errors.Is(err, missErr) {
 		if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-			return ReplicatedTableBatchReadResult{}, preserveCatalogMiss(err, refreshErr)
+			return result, preserveCatalogMiss(err, refreshErr)
 		}
-		result, _, err = reader.readBatchPinned(ctx, request)
+		result, _, err = fn()
 		return result, err
 	}
 	for provesCatalogBehind(err) {
-		// The replica applied a route this catalog does not publish yet; the
-		// read executed nowhere. Wait for the covering publication, re-resolve.
 		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
-			return ReplicatedTableBatchReadResult{}, waitErr
+			return result, waitErr
 		}
-		result, generation, err = reader.readBatchPinned(ctx, request)
+		result, generation, err = fn()
 		if err == nil {
 			return result, nil
 		}
@@ -353,9 +328,9 @@ func (reader *ReplicatedDataReader) ReadBatch(
 		return result, err
 	}
 	if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-		return ReplicatedTableBatchReadResult{}, errors.Join(err, refreshErr)
+		return result, errors.Join(err, refreshErr)
 	}
-	result, _, err = reader.readBatchPinned(ctx, request)
+	result, _, err = fn()
 	return result, err
 }
 

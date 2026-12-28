@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -237,47 +236,8 @@ func (s *Snapshot) cachedLiveGraphPlan(name string, budget int64) (liveGraphPlan
 }
 
 func (s *Snapshot) withCatalogPropertyGraphs(set *catalogPropertyGraphs, generation uint64) *Snapshot {
-	out := &Snapshot{
-		config:                         s.config,
-		endpoints:                      s.endpoints,
-		generation:                     generation,
-		planner:                        s.planner,
-		plannerIndexes:                 s.plannerIndexes,
-		plannerIndexPaths:              s.plannerIndexPaths,
-		plannerIndexRelations:          s.plannerIndexRelations,
-		plannerGlobalIndexPrograms:     s.plannerGlobalIndexPrograms,
-		plannerGlobalIndexPointers:     s.plannerGlobalIndexPointers,
-		plannerGlobalPointerExtraBytes: s.plannerGlobalPointerExtraBytes,
-		plannerIndexSpans:              s.plannerIndexSpans,
-		plannerIndexStrings:            s.plannerIndexStrings,
-		statistics:                     s.statistics,
-		replicatedShards:               s.replicatedShards,
-		replicatedReplicas:             s.replicatedReplicas,
-		replicatedTables:               s.replicatedTables,
-		replicatedTableDeclarations:    s.replicatedTableDeclarations,
-		tableRetirement:                s.tableRetirement,
-		durableRequestLedgerTopology:   s.durableRequestLedgerTopology,
-		indexLineage:                   s.indexLineage,
-		shardLineage:                   s.shardLineage,
-		indexIDHighWater:               s.indexIDHighWater,
-		shardGenerationHighWaters:      s.shardGenerationHighWaters,
-		catalogLineagePresent:          s.catalogLineagePresent,
-		planSeed:                       s.planSeed,
-		liveStatistics:                 s.liveStatistics,
-		liveStatsEpoch:                 s.liveStatsEpoch,
-		extensions:                     s.extensions,
-		rbac:                           s.rbac,
-		propertyGraphs:                 set,
-		objects:                        s.objects,
-	}
-	if generation == s.generation {
-		out.planCache.Store(s.planCache.Load())
-		out.graphPlans.Store(s.graphPlans.Load())
-	} else if s.durableRequestLedgerTopology != nil {
-		topology := s.durableRequestLedgerTopology.clone()
-		topology.Generation = generation
-		out.durableRequestLedgerTopology = topology
-	}
+	out := s.withCatalogState(s.extensions, s.rbac, s.objects, generation)
+	out.propertyGraphs = set
 	return out
 }
 
@@ -294,34 +254,30 @@ func ApplyPropertyGraphDDL(ctx context.Context, authority *ReplicatedCatalogAuth
 	if authority == nil || ctx == nil || tree == nil || (tree.CreatePropertyGraph == nil) == (tree.DropPropertyGraph == nil) {
 		return fmt.Errorf("%w: invalid property graph DDL", ErrReplicatedCatalog)
 	}
-	for {
-		current, err := authority.Read(ctx)
-		if err != nil {
-			return err
-		}
+	return publishCatalogCAS(ctx, authority, func(current *Snapshot) (*Snapshot, []NativeMutation, error) {
 		installed := current.persistedPropertyGraphs()
 		if create := tree.CreatePropertyGraph; create != nil {
 			if _, exists := current.PropertyGraph(create.Name); exists {
 				if create.IfNotExists {
-					return nil
+					return nil, nil, nil
 				}
-				return fmt.Errorf("%w: %q", driver.ErrPropertyGraphExists, create.Name)
+				return nil, nil, fmt.Errorf("%w: %q", driver.ErrPropertyGraphExists, create.Name)
 			}
 			if _, exists := current.Placement(create.Name); exists {
-				return fmt.Errorf("%w: relation %q already exists", driver.ErrPropertyGraphExists, create.Name)
+				return nil, nil, fmt.Errorf("%w: relation %q already exists", driver.ErrPropertyGraphExists, create.Name)
 			}
 			if len(installed)+1 > maxClusterCatalogPropertyGraphs {
-				return fmt.Errorf("%w: maximum is %d", driver.ErrTooManyPropertyGraphs, maxClusterCatalogPropertyGraphs)
+				return nil, nil, fmt.Errorf("%w: maximum is %d", driver.ErrTooManyPropertyGraphs, maxClusterCatalogPropertyGraphs)
 			}
 			def, err := driver.DescribePropertyGraph(create, "")
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			if err := driver.ValidatePropertyGraphPredicate(def.Predicate); err != nil {
-				return err
+				return nil, nil, err
 			}
 			if _, err := current.planLiveGraph(def, -1); err != nil {
-				return err
+				return nil, nil, err
 			}
 			rec := defToPersistedGraph(def)
 			idx, _ := slices.BinarySearchFunc(installed, rec, func(a, b persistedCatalogPropertyGraph) int {
@@ -331,33 +287,23 @@ func ApplyPropertyGraphDDL(ctx context.Context, authority *ReplicatedCatalogAuth
 		} else {
 			drop := tree.DropPropertyGraph
 			if _, exists := current.Placement(drop.Name); exists {
-				return fmt.Errorf("%w: DROP PROPERTY GRAPH requires a property graph; relation %q is a table", driver.ErrWrongObjectType, drop.Name)
+				return nil, nil, fmt.Errorf("%w: DROP PROPERTY GRAPH requires a property graph; relation %q is a table", driver.ErrWrongObjectType, drop.Name)
 			}
 			idx := slices.IndexFunc(installed, func(r persistedCatalogPropertyGraph) bool { return r.Name == drop.Name })
 			if idx < 0 {
 				if drop.IfExists {
-					return nil
+					return nil, nil, nil
 				}
-				return fmt.Errorf("%w: %q", driver.ErrPropertyGraphNotFound, drop.Name)
+				return nil, nil, fmt.Errorf("%w: %q", driver.ErrPropertyGraphNotFound, drop.Name)
 			}
 			installed = slices.Delete(installed, idx, idx+1)
 		}
 		set, err := newCatalogPropertyGraphs(installed)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		next := current.withCatalogPropertyGraphs(set, current.Generation()+1)
-		err = authority.Publish(ctx, current.Generation(), next)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrCatalogGenerationMismatch) && !errors.Is(err, ErrReplicatedCatalogConflict) {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
+		return current.withCatalogPropertyGraphs(set, current.Generation()+1), nil, nil
+	})
 }
 
 // DropPropertyGraphsForTable atomically removes every persistent property graph
@@ -366,11 +312,7 @@ func DropPropertyGraphsForTable(ctx context.Context, authority *ReplicatedCatalo
 	if authority == nil || ctx == nil || table == "" {
 		return fmt.Errorf("%w: invalid property graph cascade drop", ErrReplicatedCatalog)
 	}
-	for {
-		current, err := authority.Read(ctx)
-		if err != nil {
-			return err
-		}
+	return publishCatalogCAS(ctx, authority, func(current *Snapshot) (*Snapshot, []NativeMutation, error) {
 		installed := current.persistedPropertyGraphs()
 		kept := installed[:0]
 		changed := false
@@ -382,24 +324,14 @@ func DropPropertyGraphsForTable(ctx context.Context, authority *ReplicatedCatalo
 			kept = append(kept, rec)
 		}
 		if !changed {
-			return nil
+			return nil, nil, nil
 		}
 		set, err := newCatalogPropertyGraphs(kept)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		next := current.withCatalogPropertyGraphs(set, current.Generation()+1)
-		err = authority.Publish(ctx, current.Generation(), next)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrCatalogGenerationMismatch) && !errors.Is(err, ErrReplicatedCatalogConflict) {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
+		return current.withCatalogPropertyGraphs(set, current.Generation()+1), nil, nil
+	})
 }
 
 func (current *Snapshot) checkClusterPropertyGraphsForAlter(

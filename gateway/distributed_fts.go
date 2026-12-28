@@ -128,98 +128,73 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 		cancel()
 	}
 
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				select {
-				case <-opctx.Done():
-					return
-				default:
-				}
-
-				base := pl.calls[i].req
-				var params []shardservice.Param
-				if pl.fts.shardParamCount > 0 && pl.fts.shardParamCount <= len(base.Params) {
-					params = base.Params[:pl.fts.shardParamCount]
-				}
-				var paramTypes []sqldriver.ParamType
-				if len(base.ParamTypes) > 0 && pl.fts.shardParamCount <= len(base.ParamTypes) {
-					paramTypes = base.ParamTypes[:pl.fts.shardParamCount]
-				}
-
-				req := shardRequestPool.Get()
-				*req = shardservice.ShardRequest{
-					Authority:            base.Authority,
-					SQL:                  pl.fts.shardSQL,
-					Params:               params,
-					ParamTypes:           paramTypes,
-					Distribution:         base.Distribution,
-					Shard:                base.Shard,
-					AllocationGeneration: base.AllocationGeneration,
-					RoutingVersion:       base.RoutingVersion,
-					OwnershipEpoch:       base.OwnershipEpoch,
-					ReadPolicy:           base.ReadPolicy,
-					ReadCut:              base.ReadCut,
-					ExecutionMode:        shardservice.ExecutionReadOnly,
-					Deadline:             p.PerShardDeadline,
-					MaxRows:              p.PerShardRows,
-					MaxResultBytes:       p.PerShardBytes,
-					BucketBits:           base.BucketBits,
-					AccessScopes:         base.AccessScopes,
-					ReadFenceID:          base.ReadFenceID,
-					FTSGlobalScore: shardservice.FTSGlobalScoreRequest{
-						Query:        pl.fts.query,
-						GlobalStats:  globalStatsBytes,
-						ScoreCols:    pl.fts.scoreCols,
-						TextCol:      pl.fts.textCol,
-						StripTextCol: pl.fts.stripTextCol,
-						OrderByScore: pl.fts.orderByScore,
-						ScoreAsc:     pl.fts.scoreAsc,
-						TopK:         shardTopK,
-					},
-				}
-
-				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
-				resp, err := e.client.Do(sctx, pl.calls[i].address, req)
-				sc()
-				shardRequestPool.Put(req)
-
-				if err != nil {
-					fail(err)
-					return
-				}
-				results[i] = resp
-
-				rows := uint64(resp.Rows.Len())
-				b := responseBytes(resp)
-				mu.Lock()
-				totalRows += rows
-				totalBytes += b
-				over := checkAggregate(p, totalRows, totalBytes)
-				mu.Unlock()
-				if over != nil {
-					fail(over)
-					return
-				}
-			}
-		})
-	}
-	go func() {
-		defer close(jobs)
-		for i := range pl.calls {
-			if scratch.shardStats[i].DocCount == 0 {
-				continue
-			}
-			select {
-			case jobs <- i:
-			case <-opctx.Done():
-				return
-			}
+	runFanoutWorkers(opctx, nShards, workers, func(i int) bool {
+		return scratch.shardStats[i].DocCount > 0
+	}, func(i int) {
+		base := pl.calls[i].req
+		var params []shardservice.Param
+		if pl.fts.shardParamCount > 0 && pl.fts.shardParamCount <= len(base.Params) {
+			params = base.Params[:pl.fts.shardParamCount]
 		}
-	}()
-	wg.Wait()
+		var paramTypes []sqldriver.ParamType
+		if len(base.ParamTypes) > 0 && pl.fts.shardParamCount <= len(base.ParamTypes) {
+			paramTypes = base.ParamTypes[:pl.fts.shardParamCount]
+		}
+
+		req := shardRequestPool.Get()
+		*req = shardservice.ShardRequest{
+			Authority:            base.Authority,
+			SQL:                  pl.fts.shardSQL,
+			Params:               params,
+			ParamTypes:           paramTypes,
+			Distribution:         base.Distribution,
+			Shard:                base.Shard,
+			AllocationGeneration: base.AllocationGeneration,
+			RoutingVersion:       base.RoutingVersion,
+			OwnershipEpoch:       base.OwnershipEpoch,
+			ReadPolicy:           base.ReadPolicy,
+			ReadCut:              base.ReadCut,
+			ExecutionMode:        shardservice.ExecutionReadOnly,
+			Deadline:             p.PerShardDeadline,
+			MaxRows:              p.PerShardRows,
+			MaxResultBytes:       p.PerShardBytes,
+			BucketBits:           base.BucketBits,
+			AccessScopes:         base.AccessScopes,
+			ReadFenceID:          base.ReadFenceID,
+			FTSGlobalScore: shardservice.FTSGlobalScoreRequest{
+				Query:        pl.fts.query,
+				GlobalStats:  globalStatsBytes,
+				ScoreCols:    pl.fts.scoreCols,
+				TextCol:      pl.fts.textCol,
+				StripTextCol: pl.fts.stripTextCol,
+				OrderByScore: pl.fts.orderByScore,
+				ScoreAsc:     pl.fts.scoreAsc,
+				TopK:         shardTopK,
+			},
+		}
+
+		sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
+		resp, err := e.client.Do(sctx, pl.calls[i].address, req)
+		sc()
+		shardRequestPool.Put(req)
+
+		if err != nil {
+			fail(err)
+			return
+		}
+		results[i] = resp
+
+		rows := uint64(resp.Rows.Len())
+		b := responseBytes(resp)
+		mu.Lock()
+		totalRows += rows
+		totalBytes += b
+		over := checkAggregate(p, totalRows, totalBytes)
+		mu.Unlock()
+		if over != nil {
+			fail(over)
+		}
+	})
 
 	if firstErr != nil {
 		return nil, firstErr
@@ -297,75 +272,51 @@ func (e *Executor) fanoutFTSStats(
 		cancel()
 	}
 
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				select {
-				case <-opctx.Done():
-					return
-				default:
-				}
-
-				base := pl.calls[i].req
-				req := shardRequestPool.Get()
-				*req = shardservice.ShardRequest{
-					Authority:            base.Authority,
-					Distribution:         base.Distribution,
-					Shard:                base.Shard,
-					AllocationGeneration: base.AllocationGeneration,
-					RoutingVersion:       base.RoutingVersion,
-					OwnershipEpoch:       base.OwnershipEpoch,
-					ReadPolicy:           base.ReadPolicy,
-					ReadCut:              base.ReadCut,
-					ExecutionMode:        shardservice.ExecutionReadOnly,
-					Deadline:             p.PerShardDeadline,
-					MaxRows:              p.PerShardRows,
-					MaxResultBytes:       p.PerShardBytes,
-					BucketBits:           base.BucketBits,
-					AccessScopes:         base.AccessScopes,
-					ReadFenceID:          base.ReadFenceID,
-					FTSStats: shardservice.FTSStatsRequest{
-						Table:   pl.fts.table,
-						Path:    pl.fts.matchPath,
-						Query:   pl.fts.query,
-						ShardID: uint32(i),
-					},
-				}
-
-				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
-				resp, err := e.client.Do(sctx, pl.calls[i].address, req)
-				sc()
-				shardRequestPool.Put(req)
-
-				if err != nil {
-					fail(err)
-					return
-				}
-				if resp == nil || resp.Kind != shardservice.ResponseRecords ||
-					len(resp.Records) != 1 || len(resp.Records[0]) != 1 || resp.Records[0][0].Null {
-					fail(ErrUnmergeableResult)
-					return
-				}
-				if decErr := scratch.shardStats[i].Decode(resp.Records[0][0].Bytes); decErr != nil {
-					fail(decErr)
-					return
-				}
-			}
-		})
-	}
-	go func() {
-		defer close(jobs)
-		for i := range pl.calls {
-			select {
-			case jobs <- i:
-			case <-opctx.Done():
-				return
-			}
+	runFanoutWorkers(opctx, len(pl.calls), workers, nil, func(i int) {
+		base := pl.calls[i].req
+		req := shardRequestPool.Get()
+		*req = shardservice.ShardRequest{
+			Authority:            base.Authority,
+			Distribution:         base.Distribution,
+			Shard:                base.Shard,
+			AllocationGeneration: base.AllocationGeneration,
+			RoutingVersion:       base.RoutingVersion,
+			OwnershipEpoch:       base.OwnershipEpoch,
+			ReadPolicy:           base.ReadPolicy,
+			ReadCut:              base.ReadCut,
+			ExecutionMode:        shardservice.ExecutionReadOnly,
+			Deadline:             p.PerShardDeadline,
+			MaxRows:              p.PerShardRows,
+			MaxResultBytes:       p.PerShardBytes,
+			BucketBits:           base.BucketBits,
+			AccessScopes:         base.AccessScopes,
+			ReadFenceID:          base.ReadFenceID,
+			FTSStats: shardservice.FTSStatsRequest{
+				Table:   pl.fts.table,
+				Path:    pl.fts.matchPath,
+				Query:   pl.fts.query,
+				ShardID: uint32(i),
+			},
 		}
-	}()
-	wg.Wait()
+
+		sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
+		resp, err := e.client.Do(sctx, pl.calls[i].address, req)
+		sc()
+		shardRequestPool.Put(req)
+
+		if err != nil {
+			fail(err)
+			return
+		}
+		if resp == nil || resp.Kind != shardservice.ResponseRecords ||
+			len(resp.Records) != 1 || len(resp.Records[0]) != 1 || resp.Records[0][0].Null {
+			fail(ErrUnmergeableResult)
+			return
+		}
+		if decErr := scratch.shardStats[i].Decode(resp.Records[0][0].Bytes); decErr != nil {
+			fail(decErr)
+		}
+	})
 
 	if firstErr != nil {
 		return firstErr
