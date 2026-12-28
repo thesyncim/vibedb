@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 139 non-test Go files that import `unsafe`:
+The root module contains 97 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -56,9 +56,6 @@ gateway/live_graph_lanes.go
 gateway/pgwire_write.go
 gateway/replicated_request_ledger_stream_reader.go
 gateway/replicated_table.go
-graph/analysis.go
-graph/distance.go
-graph/shard_file.go
 graph/targets_arm64.go
 graph/workspace.go
 internal/colbert/sealed_v2.go
@@ -116,47 +113,8 @@ internal/vgraph/layout.go
 internal/vgraph/mmap_windows.go
 pgwire/extended.go
 pgwire/pgerror.go
-planner/memo.go
-planner/optimizer.go
-planner/statistics.go
-planner/statistics_groups.go
-query/aggregate_pages.go
-query/aggregate_runs.go
-query/apply_cache.go
-query/apply_kernel.go
-query/compiler.go
-query/correlated_mark_runtime.go
-query/correlation_slots.go
 query/exec.go
-query/exec_read_reuse.go
-query/file_candidates.go
-query/file_group_index.go
-query/file_projection.go
-query/group_scratch.go
-query/heap_work_budget.go
-query/join_file.go
-query/join_inlj.go
-query/join_pair_budget.go
-query/join_pairs.go
-query/lateral_statement.go
-query/mutation_join.go
 query/portal_disk_unix.go
-query/recursive_fixpoint_storage.go
-query/relation_execute.go
-query/relation_join.go
-query/relation_runtime.go
-query/relation_spool.go
-query/result.go
-query/result_budget.go
-query/set_kernel.go
-query/set_tree.go
-query/source_filter.go
-query/sql_scalar_statement.go
-query/sqlstmt_read_reuse.go
-query/table_batch.go
-query/window_kernel.go
-query/window_kernel_parallel.go
-query/wire_cells.go
 sql/driver/insert_select_exec.go
 sql/driver/replicated_point_read_session.go
 sql/driver/replicated_read_executor.go

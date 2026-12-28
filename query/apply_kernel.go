@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sync/atomic"
-	"unsafe"
 )
 
 const (
@@ -922,7 +922,7 @@ func (r ApplyResult) Cell(row, column int) Cell { return r.view.cell(row, column
 // Missing reports whether an output NULL retains the missing-path marker.
 func (r ApplyResult) Missing(row, column int) bool { return r.view.missing(row, column) }
 
-const applyCellBytes = int64(unsafe.Sizeof(Cell{}))
+var applyCellBytes = int64(reflect.TypeFor[Cell]().Size())
 
 var (
 	_ ApplySource = ApplyResult{}

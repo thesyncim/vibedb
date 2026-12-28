@@ -6,7 +6,7 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
-	"unsafe"
+	"reflect"
 )
 
 // setOperation is the physical SQL set-operation mode. It is deliberately
@@ -376,13 +376,13 @@ func setWorkspaceRetainedBytes(slots, entries, selected int) int64 {
 	return saturatedBytes(
 		ctrlBytes,
 		saturatedBytes(
-			saturatedProduct(int64(slots), int64(unsafe.Sizeof(uint32(0)))),
+			saturatedProduct(int64(slots), 4),
 			saturatedBytes(
 				saturatedProduct(
-					int64(entries), int64(unsafe.Sizeof(setHashEntry{})),
+					int64(entries), int64(reflect.TypeFor[setHashEntry]().Size()),
 				),
 				saturatedProduct(
-					int64(selected), int64(unsafe.Sizeof(setRowRef{})),
+					int64(selected), int64(reflect.TypeFor[setRowRef]().Size()),
 				),
 			),
 		),

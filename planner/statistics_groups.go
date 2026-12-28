@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
-	"unsafe"
 )
 
 // GroupStatistics describes a joint distribution, including tuples containing
@@ -166,8 +166,15 @@ func normalizeGroup(table string, group GroupStatistics) (GroupStatistics, error
 func (c *StatisticsCatalog) groupString(ref statisticStringRef) string {
 	return c.groupArena[ref.offset : uint64(ref.offset)+uint64(ref.length)]
 }
+
+var (
+	compactGroupStatisticBytes = uint64(reflect.TypeFor[compactGroupStatistic]().Size())
+	statisticStringRefBytes    = uint64(reflect.TypeFor[statisticStringRef]().Size())
+	compactTupleFrequencyBytes = uint64(reflect.TypeFor[compactTupleFrequency]().Size())
+)
+
 func (c *StatisticsCatalog) groupRetainedBytes() uint64 {
-	return uint64(cap(c.groups))*uint64(unsafe.Sizeof(compactGroupStatistic{})) + uint64(cap(c.groupPaths))*uint64(unsafe.Sizeof(statisticStringRef{})) + uint64(cap(c.tuples))*uint64(unsafe.Sizeof(compactTupleFrequency{})) + uint64(cap(c.tupleValues))*uint64(unsafe.Sizeof(statisticStringRef{})) + uint64(len(c.groupArena))
+	return uint64(cap(c.groups))*compactGroupStatisticBytes + uint64(cap(c.groupPaths))*statisticStringRefBytes + uint64(cap(c.tuples))*compactTupleFrequencyBytes + uint64(cap(c.tupleValues))*statisticStringRefBytes + uint64(len(c.groupArena))
 }
 func (c *StatisticsCatalog) groupDescriptors(table uint32, partition string) []GroupStatistics {
 	var out []GroupStatistics

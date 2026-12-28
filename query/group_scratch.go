@@ -2,7 +2,6 @@ package query
 
 import (
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 )
@@ -45,5 +44,5 @@ func (g *pageGroups) release() {
 }
 
 func decodedBytes(g fileGroup, buf []byte) int64 {
-	return int64(cap(buf)) + int64(cap(g.scalars))*int64(unsafe.Sizeof(scalar{})) + int64(cap(g.accs))*int64(unsafe.Sizeof(aggAcc{}))
+	return int64(cap(buf)) + int64(cap(g.scalars))*int64(scalarStructBytes) + int64(cap(g.accs))*int64(aggAccStructBytes)
 }

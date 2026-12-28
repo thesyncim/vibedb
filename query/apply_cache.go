@@ -3,7 +3,7 @@ package query
 import (
 	"hash/maphash"
 	"math"
-	"unsafe"
+	"reflect"
 )
 
 const applyEmptyKeyHash = uint64(0x6a09e667f3bcc909)
@@ -247,12 +247,14 @@ func applyMemoCapacity(entries int) (int, error) {
 	return capacity, nil
 }
 
+var applyMemoEntryBytes = int64(reflect.TypeFor[applyMemoEntry]().Size())
+
 func applyMemoIndexBytes(slots, entries int) int64 {
 	if slots < 0 || entries < 0 {
 		return math.MaxInt64
 	}
 	return saturatedBytes(
-		saturatedProduct(int64(slots), int64(unsafe.Sizeof(uint32(0)))),
-		saturatedProduct(int64(entries), int64(unsafe.Sizeof(applyMemoEntry{}))),
+		saturatedProduct(int64(slots), 4),
+		saturatedProduct(int64(entries), applyMemoEntryBytes),
 	)
 }

@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
-	"unsafe"
+	"reflect"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -125,11 +125,11 @@ func (w *Workspace) buildCorrelationNeedles() error {
 	}
 	required := int64(payload)
 	required = saturatedBytes(required,
-		saturatedProduct(int64(count), int64(unsafe.Sizeof(vibejson.Index{}))))
+		saturatedProduct(int64(count), int64(reflect.TypeFor[vibejson.Index]().Size())))
 	required = saturatedBytes(required,
-		saturatedProduct(int64(count+1), int64(unsafe.Sizeof(int(0)))))
+		saturatedProduct(int64(count+1), int64(wordBytes)))
 	required = saturatedBytes(required,
-		saturatedProduct(int64(count), int64(unsafe.Sizeof(vibejson.IndexEntry{}))))
+		saturatedProduct(int64(count), int64(reflect.TypeFor[vibejson.IndexEntry]().Size())))
 	if required == math.MaxInt64 {
 		return &WorkBudgetError{Resource: "correlation slot exact needles", Bytes: required, Limit: w.activeHeapWorkBudget().limit}
 	}

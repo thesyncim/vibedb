@@ -5,7 +5,6 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -547,6 +546,7 @@ func (e *windowExecutor) sortRowsParallel(
 
 	// Phase 2: stable bottom-up pairwise merge across chunks in parallel.
 	src, dst := e.order, e.sortScratch
+	inOrder := true
 	cur := spans
 	for len(cur) > 1 {
 		pairs := len(cur) / 2
@@ -598,9 +598,10 @@ func (e *windowExecutor) sortRowsParallel(
 			next = append(next, odd)
 		}
 		src, dst = dst, src
+		inOrder = !inOrder
 		cur = next
 	}
-	if len(src) != 0 && unsafe.SliceData(src) != unsafe.SliceData(e.order) {
+	if len(src) != 0 && !inOrder {
 		copy(e.order, src)
 	}
 	return cancel.err()
@@ -616,6 +617,7 @@ func (input *relationSpool) mergeSortWindowRange(
 		return cancel.err()
 	}
 	src, dst := order, scratch
+	inOrder := true
 	for width := 1; width < rows; {
 		for left := 0; left < rows; {
 			middle := left + min(width, rows-left)
@@ -629,13 +631,14 @@ func (input *relationSpool) mergeSortWindowRange(
 			left = right
 		}
 		src, dst = dst, src
+		inOrder = !inOrder
 		if width > rows/2 {
 			width = rows
 		} else {
 			width *= 2
 		}
 	}
-	if unsafe.SliceData(src) != unsafe.SliceData(order) {
+	if !inOrder {
 		copy(order, src)
 	}
 	return cancel.err()

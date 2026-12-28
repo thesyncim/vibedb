@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"unsafe"
 )
 
 var (
@@ -658,7 +657,7 @@ func (o *Optimizer) searchGroup(group GroupID, required PhysicalProperties, uppe
 					return nil, fmt.Errorf("planner: child requirement for %s: %w", record.expr.Op, err)
 				}
 			}
-			childWorkspace, ok := addMemoRun(0, len(record.expr.Children), unsafe.Sizeof((*Plan)(nil)))
+			childWorkspace, ok := addMemoRun(0, len(record.expr.Children), plannerPlanPtrBytes)
 			if !ok {
 				return nil, fmt.Errorf("%w: child-plan workspace overflow", ErrSearchBudget)
 			}
@@ -1078,33 +1077,33 @@ func (o *Optimizer) reservePlanNode(bytes uint64, ok bool) error {
 func propertyStatePayloadBytes(required PhysicalProperties) (uint64, bool) {
 	// One active property and one completed cache entry can coexist while a
 	// recursive state unwinds. Charge both records and both owned runs.
-	total := uint64(unsafe.Sizeof(activeEntry{})) + uint64(unsafe.Sizeof(bestEntry{}))
+	total := plannerActiveEntryBytes + plannerBestEntryBytes
 	var ok bool
-	if total, ok = addMemoRun(total, len(required.Distribution.Keys), unsafe.Sizeof(ColumnID(0))); !ok {
+	if total, ok = addMemoRun(total, len(required.Distribution.Keys), plannerColumnIDBytes); !ok {
 		return 0, false
 	}
-	if total, ok = addMemoRun(total, len(required.Distribution.Keys), unsafe.Sizeof(ColumnID(0))); !ok {
+	if total, ok = addMemoRun(total, len(required.Distribution.Keys), plannerColumnIDBytes); !ok {
 		return 0, false
 	}
-	if total, ok = addMemoRun(total, len(required.Ordering), unsafe.Sizeof(OrderingColumn{})); !ok {
+	if total, ok = addMemoRun(total, len(required.Ordering), plannerOrderingColumnBytes); !ok {
 		return 0, false
 	}
-	return addMemoRun(total, len(required.Ordering), unsafe.Sizeof(OrderingColumn{}))
+	return addMemoRun(total, len(required.Ordering), plannerOrderingColumnBytes)
 }
 
 func planPayloadBytes(expressionChildren, planChildren int, provided PhysicalProperties) (uint64, bool) {
-	total := uint64(unsafe.Sizeof(Plan{}))
+	total := plannerPlanBytes
 	var ok bool
-	if total, ok = addMemoRun(total, expressionChildren, unsafe.Sizeof(GroupID(0))); !ok {
+	if total, ok = addMemoRun(total, expressionChildren, plannerGroupIDBytes); !ok {
 		return 0, false
 	}
-	if total, ok = addMemoRun(total, planChildren, unsafe.Sizeof((*Plan)(nil))); !ok {
+	if total, ok = addMemoRun(total, planChildren, plannerPlanPtrBytes); !ok {
 		return 0, false
 	}
-	if total, ok = addMemoRun(total, len(provided.Distribution.Keys), unsafe.Sizeof(ColumnID(0))); !ok {
+	if total, ok = addMemoRun(total, len(provided.Distribution.Keys), plannerColumnIDBytes); !ok {
 		return 0, false
 	}
-	return addMemoRun(total, len(provided.Ordering), unsafe.Sizeof(OrderingColumn{}))
+	return addMemoRun(total, len(provided.Ordering), plannerOrderingColumnBytes)
 }
 
 func (p *Plan) digest() planDigest {

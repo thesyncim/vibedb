@@ -4,10 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"unsafe"
-
-	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson"
 )
 
 const defaultJoinPairBytes = NoByteLimit
@@ -139,9 +135,9 @@ func (b *joinPairBudget) admitBuild(bytes int64) error {
 
 func joinBuildEntryBytes(cell scalar) int64 {
 	const directoryBytesPerEntry = int64(16) // next power-of-two table is <4n.
-	bytes := int64(unsafe.Sizeof(scalar{})) +
-		int64(unsafe.Sizeof(store.Location{})) +
-		int64(unsafe.Sizeof(int32(0))) +
+	bytes := int64(scalarStructBytes) +
+		storeLocationBytes +
+		4 +
 		directoryBytesPerEntry
 	switch cell.kind {
 	case kindNumber:
@@ -182,16 +178,16 @@ func (p *plan) joinPairBytesPerRow(join *planJoin) int64 {
 	// numeric column, the borrowed RawValue columns used to classify late
 	// values, and the one reused numeric RawValue gather. Decoded escaped text
 	// is charged at its exact size by admitText before that arena grows.
-	bytes := int64(unsafe.Sizeof(int(0))) * 2
+	bytes := int64(wordBytes) * 2
 	if join.left && (len(join.innerCols) != 0 || len(join.innerNums) != 0) {
-		bytes += int64(unsafe.Sizeof(int(0)))
+		bytes += int64(wordBytes)
 	}
-	bytes += int64(unsafe.Sizeof(store.Location{})) * 2
-	bytes += int64(len(p.valuePaths)+len(p.numPaths)) * int64(unsafe.Sizeof(scalar{}))
+	bytes += storeLocationBytes * 2
+	bytes += int64(len(p.valuePaths)+len(p.numPaths)) * int64(scalarStructBytes)
 	rawColumns := len(p.lateCols) + len(join.innerCols)
 	if len(p.numPaths) != 0 {
 		rawColumns++
 	}
-	bytes += int64(rawColumns) * int64(unsafe.Sizeof(vibejson.RawValue{}))
+	bytes += int64(rawColumns) * vibejsonRawValueBytes
 	return max(bytes, 1)
 }

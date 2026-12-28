@@ -1,8 +1,6 @@
 package query
 
 import (
-	"unsafe"
-
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -22,7 +20,7 @@ func NewFileFilterSource(filter FileKeyFilter) FileFilterSource {
 }
 
 func FromFileFiltered(snapshot *durable.Snapshot, filter *FileFilterSource) Source {
-	return Source{kind: sourceFileFiltered, file: snapshot, payload: unsafe.Pointer(filter)}
+	return newFilePayloadSource(sourceFileFiltered, snapshot, filter)
 }
 
 // Reuse the existing bounded candidate/batch executor's deletion mechanism.

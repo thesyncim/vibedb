@@ -3,7 +3,6 @@ package query
 import (
 	"fmt"
 	"strconv"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 )
@@ -27,7 +26,7 @@ func (p *plan) runRelationInto(
 	if spool.pairs.kept {
 		// A join's rows count towards JoinPairBytes, column by column as they
 		// are read. The selection comes on top.
-		if err := spool.admitPairs(int64(unsafe.Sizeof(int(0))), w); err != nil {
+		if err := spool.admitPairs(int64(wordBytes), w); err != nil {
 			return err
 		}
 	} else {
@@ -164,7 +163,7 @@ func (ctx *execCtx) extractRelationValues(
 		if gLen < 2 {
 			continue
 		}
-		perCol := int64(unsafe.Sizeof(vibejson.RawValue{}) + unsafe.Sizeof(scalar{}))
+		perCol := vibejsonRawValueBytes + int64(scalarStructBytes)
 		for g := range gLen {
 			if err := spool.admitPairs(perCol, w); err != nil {
 				return err
@@ -196,7 +195,7 @@ func (ctx *execCtx) extractRelationValues(
 			continue
 		}
 		if !m.grouped {
-			if err := spool.admitPairs(int64(unsafe.Sizeof(vibejson.RawValue{})+unsafe.Sizeof(scalar{})), w); err != nil {
+			if err := spool.admitPairs(vibejsonRawValueBytes+int64(scalarStructBytes), w); err != nil {
 				return err
 			}
 			raws, err := appendRelationPathColumn(
@@ -269,7 +268,7 @@ func (ctx *execCtx) extractRelationNums(
 			ctx.nums[column].denseInt = false
 			continue
 		}
-		if err := spool.admitPairs(int64(unsafe.Sizeof(vibejson.RawValue{})+unsafe.Sizeof(scalar{})), w); err != nil {
+		if err := spool.admitPairs(vibejsonRawValueBytes+int64(scalarStructBytes), w); err != nil {
 			return err
 		}
 		raws, err := appendRelationPathColumn(

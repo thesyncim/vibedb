@@ -2,7 +2,7 @@ package query
 
 import (
 	"math"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -43,34 +43,34 @@ func fileProjectionMetadataBytes(
 		return math.MaxInt64
 	}
 	bytes := saturatedProduct(
-		int64(shapeSeenCap), int64(unsafe.Sizeof(int(0))),
+		int64(shapeSeenCap), int64(wordBytes),
 	)
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(shapeWorkCap), int64(unsafe.Sizeof(storeio.UnifiedProjectionShapeWorkspace{})),
+		int64(shapeWorkCap), int64(reflect.TypeFor[storeio.UnifiedProjectionShapeWorkspace]().Size()),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(streamCap), int64(unsafe.Sizeof(storeio.UnifiedProjectionStreamWorkspace{})),
+		int64(streamCap), int64(reflect.TypeFor[storeio.UnifiedProjectionStreamWorkspace]().Size()),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(fieldCap), int64(unsafe.Sizeof(storeio.UnifiedProjectionField{})),
+		int64(fieldCap), int64(reflect.TypeFor[storeio.UnifiedProjectionField]().Size()),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(cellCap), int64(unsafe.Sizeof(Cell{})),
+		int64(cellCap), int64(reflect.TypeFor[Cell]().Size()),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(pathCap), int64(unsafe.Sizeof("")),
+		int64(pathCap), int64(stringBytes),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(ordinalCap), int64(unsafe.Sizeof(int(0))),
+		int64(ordinalCap), int64(wordBytes),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(outputMapCap), int64(unsafe.Sizeof(int(0))),
+		int64(outputMapCap), int64(wordBytes),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(scalarCap), int64(unsafe.Sizeof(scalar{})),
+		int64(scalarCap), int64(scalarStructBytes),
 	))
 	return saturatedBytes(bytes, saturatedProduct(
-		int64(slotCap), int64(unsafe.Sizeof([]scalar(nil))),
+		int64(slotCap), int64(sliceBytes),
 	))
 }
 
@@ -90,7 +90,7 @@ func fileProjectionFilterPathBytes(path string) int64 {
 	bytes := saturatedProduct(int64(len(path)), 2)
 	bytes = saturatedBytes(bytes, int64(pathCap))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(segmentCap), int64(unsafe.Sizeof([2]int32{})),
+		int64(segmentCap), 8,
 	))
 	return bytes
 }
@@ -103,16 +103,16 @@ func (p *plan) fileProjectionFilterBytesForRange(
 	if !ok {
 		return math.MaxInt64
 	}
-	bytes := int64(unsafe.Sizeof(durable.ProjectionFilter{}))
-	bytes = saturatedBytes(bytes, int64(unsafe.Sizeof(storeio.UnifiedProjectionFilter{})))
+	bytes := int64(reflect.TypeFor[durable.ProjectionFilter]().Size())
+	bytes = saturatedBytes(bytes, int64(reflect.TypeFor[storeio.UnifiedProjectionFilter]().Size()))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(fieldCount), int64(unsafe.Sizeof(storeio.UnifiedHoleResolver{})),
+		int64(fieldCount), int64(reflect.TypeFor[storeio.UnifiedHoleResolver]().Size()),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(fieldCount), int64(unsafe.Sizeof("")),
+		int64(fieldCount), int64(stringBytes),
 	))
 	bytes = saturatedBytes(bytes, saturatedProduct(
-		int64(fieldCount), int64(unsafe.Sizeof([]byte(nil))),
+		int64(fieldCount), int64(sliceBytes),
 	))
 	covered, _ := p.fileProjectionBase(span, ordered)
 	add := func(ordinal int) {
@@ -243,13 +243,14 @@ func (s *fileSmallScan) ensureFileProjectionWorkspace(
 		return false
 	}
 	maxInt := int64(^uint(0) >> 1)
-	if int64(fieldCount) > maxInt/int64(unsafe.Sizeof(storeio.UnifiedProjectionStreamWorkspace{})) ||
-		int64(scalarCount) > maxInt/int64(unsafe.Sizeof(scalar{})) {
+	streamWSBytes := int64(reflect.TypeFor[storeio.UnifiedProjectionStreamWorkspace]().Size())
+	if int64(fieldCount) > maxInt/streamWSBytes ||
+		int64(scalarCount) > maxInt/int64(scalarStructBytes) {
 		return false
 	}
-	perShape := int64(unsafe.Sizeof(int(0))) +
-		int64(unsafe.Sizeof(storeio.UnifiedProjectionShapeWorkspace{})) +
-		int64(fieldCount)*int64(unsafe.Sizeof(storeio.UnifiedProjectionStreamWorkspace{}))
+	perShape := int64(wordBytes) +
+		int64(reflect.TypeFor[storeio.UnifiedProjectionShapeWorkspace]().Size()) +
+		int64(fieldCount)*streamWSBytes
 	if perShape <= 0 {
 		return false
 	}
@@ -262,7 +263,7 @@ func (s *fileSmallScan) ensureFileProjectionWorkspace(
 		scratchCap = remaining
 	}
 	fieldBytes := saturatedProduct(
-		int64(fieldCount), int64(unsafe.Sizeof(storeio.UnifiedProjectionField{})),
+		int64(fieldCount), int64(reflect.TypeFor[storeio.UnifiedProjectionField]().Size()),
 	)
 	if fieldBytes >= remaining {
 		return false
@@ -454,7 +455,7 @@ func (s *fileSmallScan) tryFileProjected(
 	retained = saturatedBytes(retained, int64(cap(s.projectionFallback)))
 	retained = saturatedBytes(retained, saturatedProduct(
 		int64(cap(s.work.eval.entries)),
-		int64(unsafe.Sizeof(vibejson.IndexEntry{})),
+		int64(reflect.TypeFor[vibejson.IndexEntry]().Size()),
 	))
 	if retained > work.remaining() {
 		return false, nil

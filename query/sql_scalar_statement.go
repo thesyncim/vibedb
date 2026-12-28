@@ -3,18 +3,18 @@ package query
 import (
 	"errors"
 	"fmt"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-const (
-	scalarOrderRowBytes   = int64(unsafe.Sizeof(statementScalarOrderRow{}))
-	scalarValueEntryBytes = int64(unsafe.Sizeof(scalar{}))
-	scalarOrderEntryBytes = int64(unsafe.Sizeof(scalarOrderEntry{}))
-	scalarCellBytes       = int64(unsafe.Sizeof(Cell{}))
-	scalarStmtValueBytes  = int64(unsafe.Sizeof(statementScalarValue{}))
+var (
+	scalarOrderRowBytes   = int64(reflect.TypeFor[statementScalarOrderRow]().Size())
+	scalarValueEntryBytes = int64(scalarStructBytes)
+	scalarOrderEntryBytes = int64(reflect.TypeFor[scalarOrderEntry]().Size())
+	scalarCellBytes       = int64(reflect.TypeFor[Cell]().Size())
+	scalarStmtValueBytes  = int64(reflect.TypeFor[statementScalarValue]().Size())
 )
 
 var ErrScalarType = errors.New("query: scalar expression type mismatch")

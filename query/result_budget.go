@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
-	"unsafe"
 )
 
 const (
@@ -60,9 +60,9 @@ func (e *ResultBudgetError) Error() string {
 // Unwrap lets callers classify the error with errors.Is.
 func (e *ResultBudgetError) Unwrap() error { return ErrResultBudget }
 
-const (
-	resultColumnBytes = int64(unsafe.Sizeof(ResultColumn{}))
-	resultCellBytes   = int64(unsafe.Sizeof(Cell{}))
+var (
+	resultColumnBytes = int64(reflect.TypeFor[ResultColumn]().Size())
+	resultCellBytes   = int64(reflect.TypeFor[Cell]().Size())
 )
 
 func normalizeResultBudget(options ExecOptions) (int, int64, error) {

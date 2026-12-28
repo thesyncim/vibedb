@@ -1,7 +1,5 @@
 package query
 
-import "unsafe"
-
 // joinedPairs lets a relation name the rows of a join instead of holding a copy
 // of them: column c of row r is a value of one input, at the row that the pair
 // r names. A column is copied out when it is first read, so a join costs its
@@ -35,7 +33,7 @@ func (s *relationSpool) columnInto(dst []scalar, c int, w *Workspace) ([]scalar,
 		return out, nil
 	}
 	from := &s.pairs.from[c]
-	if err := s.admitPairs(int64(unsafe.Sizeof(spoolCell{})), w); err != nil {
+	if err := s.admitPairs(joinSpoolCellBytes, w); err != nil {
 		return nil, err
 	}
 	cells := resize(s.columns[c].cells, s.rows)

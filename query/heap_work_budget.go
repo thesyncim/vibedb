@@ -3,8 +3,8 @@ package query
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -294,8 +294,19 @@ func (b *heapWorkBudget) canAdmitGroupKeyScratch(upper int64) bool {
 	return true
 }
 
+var (
+	vibejsonRawValueBytes   = int64(reflect.TypeFor[vibejson.RawValue]().Size())
+	vibejsonIndexBytes      = int64(reflect.TypeFor[vibejson.Index]().Size())
+	vibejsonIndexEntryBytes = int64(reflect.TypeFor[vibejson.IndexEntry]().Size())
+	storeMaskBytes          = int64(reflect.TypeFor[store.Mask]().Size())
+	storeLocationBytes      = int64(reflect.TypeFor[store.Location]().Size())
+	joinBloomBlockBytes     = int64(reflect.TypeFor[joinBloomBlock]().Size())
+	scanWorkerBytes         = int64(reflect.TypeFor[scanWorker]().Size())
+	groupStructBytes        = int64(reflect.TypeFor[group]().Size())
+)
+
 func (b *heapWorkBudget) admitJoinMember() error {
-	fixed := saturatedProduct(int64(unsafe.Sizeof(scalar{})), 2)
+	fixed := saturatedProduct(int64(scalarStructBytes), 2)
 	return b.admit("heap join membership workspace", fixed)
 }
 
@@ -316,7 +327,7 @@ func (b *heapWorkBudget) admitContainmentTape(
 ) error {
 	required := saturatedProduct(
 		entries,
-		int64(unsafe.Sizeof(vibejson.IndexEntry{})),
+		vibejsonIndexEntryBytes,
 	)
 	return b.admitHighWater(
 		"JSON containment index workspace",
@@ -326,9 +337,9 @@ func (b *heapWorkBudget) admitContainmentTape(
 }
 
 func (b *heapWorkBudget) admitJoinNeedles(entries int, payloadBytes int64) error {
-	perEntry := int64(unsafe.Sizeof(vibejson.Index{})) +
-		int64(unsafe.Sizeof(vibejson.IndexEntry{})) +
-		int64(unsafe.Sizeof(int(0)))
+	perEntry := vibejsonIndexBytes +
+		vibejsonIndexEntryBytes +
+		int64(wordBytes)
 	fixed := saturatedProduct(
 		saturatedProduct(int64(entries), perEntry),
 		2,
@@ -352,7 +363,7 @@ func (b *heapWorkBudget) admitJoinCandidates(
 		required = saturatedProduct(
 			saturatedProduct(
 				int64(maskCount),
-				int64(unsafe.Sizeof(store.Mask{})),
+				storeMaskBytes,
 			),
 			2,
 		)
@@ -373,7 +384,7 @@ func (b *heapWorkBudget) admitJoinBatch(
 			saturatedProduct(
 				saturatedProduct(
 					int64(rows),
-					int64(unsafe.Sizeof(string(""))),
+					int64(stringBytes),
 				),
 				2,
 			),
@@ -387,7 +398,7 @@ func (b *heapWorkBudget) resetJoinBloom(filter *joinBloom, keys int) error {
 		"join Bloom-filter workspace",
 		saturatedProduct(
 			int64(joinBloomBlocks(keys)),
-			int64(unsafe.Sizeof(joinBloomBlock{})),
+			joinBloomBlockBytes,
 		),
 	); err != nil {
 		return err
@@ -410,11 +421,10 @@ func (p *plan) heapRowFixedBytes(
 	}
 
 	const capacityFactor = int64(2)
-	intBytes := int64(unsafe.Sizeof(int(0)))
-	rawBytes := int64(unsafe.Sizeof(vibejson.RawValue{}))
-	scalarBytes := int64(unsafe.Sizeof(scalar{}))
-	locationBytes := int64(unsafe.Sizeof(store.Location{}))
-	sliceBytes := int64(unsafe.Sizeof([]byte{}))
+	intBytes := int64(wordBytes)
+	rawBytes := vibejsonRawValueBytes
+	scalarBytes := int64(scalarStructBytes)
+	locationBytes := storeLocationBytes
 
 	// One raw and one classified scalar per value path; numeric paths retain a
 	// scalar column and share one reusable raw gather. Four ordinal slices
@@ -448,7 +458,7 @@ func (p *plan) heapRowFixedBytes(
 		n := scanWorkerCount(rows, workers)
 		required = saturatedBytes(
 			required,
-			saturatedProduct(int64(n), int64(unsafe.Sizeof(scanWorker{}))),
+			saturatedProduct(int64(n), scanWorkerBytes),
 		)
 	}
 
@@ -475,7 +485,7 @@ func (p *plan) heapPlannerFixedBytes(
 	headers := saturatedProduct(
 		saturatedProduct(
 			buffers,
-			int64(unsafe.Sizeof([]byte{})),
+			int64(sliceBytes),
 		),
 		capacityFactor,
 	)
@@ -486,7 +496,7 @@ func (p *plan) heapPlannerFixedBytes(
 		}
 		candidate := saturatedProduct(
 			int64(rows),
-			int64(unsafe.Sizeof(int(0))),
+			int64(wordBytes),
 		)
 		return saturatedBytes(
 			headers,
@@ -498,7 +508,7 @@ func (p *plan) heapPlannerFixedBytes(
 	case heapWorkSnapshot:
 		candidate := saturatedProduct(
 			int64(maskCount),
-			int64(unsafe.Sizeof(store.Mask{})),
+			storeMaskBytes,
 		)
 		return saturatedBytes(
 			headers,
@@ -520,11 +530,10 @@ func (p *plan) heapGroupFixedBytes(rows int) int64 {
 	if rows <= 0 {
 		return 0
 	}
-	scalarBytes := int64(unsafe.Sizeof(scalar{}))
-	accBytes := int64(unsafe.Sizeof(aggAcc{}))
-	groupBytes := int64(unsafe.Sizeof(group{}))
-	intBytes := int64(unsafe.Sizeof(int(0)))
-	sliceBytes := int64(unsafe.Sizeof([]byte{}))
+	scalarBytes := int64(scalarStructBytes)
+	accBytes := int64(aggAccStructBytes)
+	groupBytes := groupStructBytes
+	intBytes := int64(wordBytes)
 
 	scalarCap := int64(max(8, len(p.groupCols)))
 	accCap := int64(max(8, len(p.columns)))

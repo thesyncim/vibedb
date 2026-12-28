@@ -1,14 +1,14 @@
 package query
 
 import (
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
-const joinSpoolCellBytes = int64(unsafe.Sizeof(spoolCell{}))
+var joinSpoolCellBytes = int64(reflect.TypeFor[spoolCell]().Size())
 
 const (
 	joinAlgoIndexNestedLoop = "index-nested-loop"

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"sync"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/vgraph"
 )
@@ -179,15 +178,15 @@ func buildFileShard(ctx context.Context, dir string, src TraversalSource, ids Ne
 	}
 	// The file is private to this process. Its native uint64 index begins
 	// at a page boundary and its pointer-free CSR array is 8-byte aligned.
-	s := TraversalShard{owned: owned, offsets: unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), int(indexBytes/8))}
+	s := TraversalShard{owned: owned, offsets: mappedSlice[uint64](b, int(indexBytes/8))}
 	if total > indexBytes {
-		s.edges = unsafe.Slice((*vgraph.CSREdge)(unsafe.Pointer(&b[indexBytes])), int((total-indexBytes)/uint64(unsafe.Sizeof(vgraph.CSREdge{}))))
+		s.edges = mappedSlice[vgraph.CSREdge](b[indexBytes:], int((total-indexBytes)/csrEdgeBytes))
 	}
 	return &FileTraversalShard{&fileShardState{shard: s, release: release}}, nil
 }
 
 func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids NeighborSource, owned TraversalRange, nodes uint32, indexBytes uint64) (uint64, error) {
-	const stride = uint64(unsafe.Sizeof(vgraph.CSREdge{}))
+	const stride = csrEdgeBytes
 	wb := shardWriteBufPool.Get().(*shardWriteBuf)
 	wb.f = f
 	wb.ctx = ctx

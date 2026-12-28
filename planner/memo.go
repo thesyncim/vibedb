@@ -6,8 +6,8 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
+	"reflect"
 	"slices"
-	"unsafe"
 )
 
 var (
@@ -160,6 +160,22 @@ type MemoStatistics struct {
 	RetainedBytes          uint64
 }
 
+var (
+	plannerMemoGroupBytes       = uint64(reflect.TypeFor[memoGroup]().Size())
+	plannerMemoExpressionBytes  = uint64(reflect.TypeFor[memoExpression]().Size())
+	plannerColumnIDBytes        = reflect.TypeFor[ColumnID]().Size()
+	plannerGroupIDBytes         = reflect.TypeFor[GroupID]().Size()
+	plannerColumnIDSliceBytes   = reflect.TypeFor[[]ColumnID]().Size()
+	plannerFunctionalDepBytes   = reflect.TypeFor[FunctionalDep]().Size()
+	plannerEquivClassBytes      = reflect.TypeFor[EquivClass]().Size()
+	plannerColumnGroupStatBytes = reflect.TypeFor[ColumnGroupStat]().Size()
+	plannerActiveEntryBytes     = uint64(reflect.TypeFor[activeEntry]().Size())
+	plannerBestEntryBytes       = uint64(reflect.TypeFor[bestEntry]().Size())
+	plannerOrderingColumnBytes  = reflect.TypeFor[OrderingColumn]().Size()
+	plannerPlanBytes            = uint64(reflect.TypeFor[Plan]().Size())
+	plannerPlanPtrBytes         = reflect.TypeFor[*Plan]().Size()
+)
+
 // Statistics returns an instantaneous search-space snapshot.
 func (m *Memo) Statistics() MemoStatistics {
 	if m == nil {
@@ -169,19 +185,19 @@ func (m *Memo) Statistics() MemoStatistics {
 		Groups: uint32(len(m.groups)), Expressions: uint32(len(m.expressions)),
 		ExpressionIndexEntries: uint64(len(m.expressions)) * 2,
 		RuleApplications:       m.ruleApps, PayloadBytes: m.payloadBytes,
-		RetainedBytes: uint64(cap(m.groups))*uint64(unsafe.Sizeof(memoGroup{})) +
-			uint64(cap(m.expressions))*uint64(unsafe.Sizeof(memoExpression{})),
+		RetainedBytes: uint64(cap(m.groups))*plannerMemoGroupBytes +
+			uint64(cap(m.expressions))*plannerMemoExpressionBytes,
 	}
 	for i := range m.groups {
 		group := &m.groups[i]
-		stats.RetainedBytes += uint64(cap(group.logical.Columns)) * uint64(unsafe.Sizeof(ColumnID(0)))
-		stats.RetainedBytes += uint64(cap(group.logical.UniqueKeys)) * uint64(unsafe.Sizeof([]ColumnID(nil)))
+		stats.RetainedBytes += uint64(cap(group.logical.Columns)) * uint64(plannerColumnIDBytes)
+		stats.RetainedBytes += uint64(cap(group.logical.UniqueKeys)) * uint64(plannerColumnIDSliceBytes)
 		for _, key := range group.logical.UniqueKeys {
-			stats.RetainedBytes += uint64(cap(key)) * uint64(unsafe.Sizeof(ColumnID(0)))
+			stats.RetainedBytes += uint64(cap(key)) * uint64(plannerColumnIDBytes)
 		}
 	}
 	for i := range m.expressions {
-		stats.RetainedBytes += uint64(cap(m.expressions[i].expr.Children)) * uint64(unsafe.Sizeof(GroupID(0)))
+		stats.RetainedBytes += uint64(cap(m.expressions[i].expr.Children)) * uint64(plannerGroupIDBytes)
 	}
 	return stats
 }
@@ -464,46 +480,46 @@ func nextIndexPow2(n int) int {
 }
 
 func groupPayloadBytes(logical LogicalProperties) (uint64, bool) {
-	total := uint64(unsafe.Sizeof(memoGroup{}))
+	total := plannerMemoGroupBytes
 	var ok bool
-	if total, ok = addMemoRun(total, len(logical.Columns), unsafe.Sizeof(ColumnID(0))); !ok {
+	if total, ok = addMemoRun(total, len(logical.Columns), plannerColumnIDBytes); !ok {
 		return 0, false
 	}
-	if total, ok = addMemoRun(total, len(logical.UniqueKeys), unsafe.Sizeof([]ColumnID(nil))); !ok {
+	if total, ok = addMemoRun(total, len(logical.UniqueKeys), plannerColumnIDSliceBytes); !ok {
 		return 0, false
 	}
 	for _, key := range logical.UniqueKeys {
-		if total, ok = addMemoRun(total, len(key), unsafe.Sizeof(ColumnID(0))); !ok {
+		if total, ok = addMemoRun(total, len(key), plannerColumnIDBytes); !ok {
 			return 0, false
 		}
 	}
 	if len(logical.OutputCols.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.OutputCols.extra), unsafe.Sizeof(uint64(0))); !ok {
+		if total, ok = addMemoRun(total, len(logical.OutputCols.extra), 8); !ok {
 			return 0, false
 		}
 	}
 	if len(logical.NotNullCols.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.NotNullCols.extra), unsafe.Sizeof(uint64(0))); !ok {
+		if total, ok = addMemoRun(total, len(logical.NotNullCols.extra), 8); !ok {
 			return 0, false
 		}
 	}
 	if len(logical.OuterRefs.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.OuterRefs.extra), unsafe.Sizeof(uint64(0))); !ok {
+		if total, ok = addMemoRun(total, len(logical.OuterRefs.extra), 8); !ok {
 			return 0, false
 		}
 	}
 	if len(logical.FDs.Deps) > 0 {
-		if total, ok = addMemoRun(total, len(logical.FDs.Deps), unsafe.Sizeof(FunctionalDep{})); !ok {
+		if total, ok = addMemoRun(total, len(logical.FDs.Deps), plannerFunctionalDepBytes); !ok {
 			return 0, false
 		}
 	}
 	if logical.Equiv != nil && len(logical.Equiv.classes) > 0 {
-		if total, ok = addMemoRun(total, len(logical.Equiv.classes), unsafe.Sizeof(EquivClass{})); !ok {
+		if total, ok = addMemoRun(total, len(logical.Equiv.classes), plannerEquivClassBytes); !ok {
 			return 0, false
 		}
 	}
 	if logical.Stats != nil && len(logical.Stats.Columns) > 0 {
-		if total, ok = addMemoRun(total, len(logical.Stats.Columns), unsafe.Sizeof(ColumnGroupStat{})); !ok {
+		if total, ok = addMemoRun(total, len(logical.Stats.Columns), plannerColumnGroupStatBytes); !ok {
 			return 0, false
 		}
 	}
@@ -511,8 +527,8 @@ func groupPayloadBytes(logical LogicalProperties) (uint64, bool) {
 }
 
 func expressionPayloadBytes(expr Expression) (uint64, bool) {
-	total := uint64(unsafe.Sizeof(memoExpression{}))
-	return addMemoRun(total, len(expr.Children), unsafe.Sizeof(GroupID(0)))
+	total := plannerMemoExpressionBytes
+	return addMemoRun(total, len(expr.Children), plannerGroupIDBytes)
 }
 
 func addMemoRun(total uint64, count int, elementBytes uintptr) (uint64, bool) {

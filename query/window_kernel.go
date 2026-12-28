@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
-	"unsafe"
+	"reflect"
 )
 
 const (
-	windowIntSize           = int64(unsafe.Sizeof(int(0)))
-	windowU32Size           = int64(unsafe.Sizeof(uint32(0)))
-	windowDistinctEntrySize = int64(unsafe.Sizeof(windowDistinctEntry{}))
+	windowIntSize int64 = wordBytes
+	windowU32Size int64 = 4
 )
+
+var windowDistinctEntrySize = int64(reflect.TypeFor[windowDistinctEntry]().Size())
 
 // windowFunctionKind is independent of the SQL AST. Lowering supplies only
 // ordinal input columns and already-validated window metadata.

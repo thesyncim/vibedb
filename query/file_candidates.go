@@ -2,7 +2,7 @@ package query
 
 import (
 	"math"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
@@ -200,11 +200,11 @@ func (p *plan) fileIndexPlanMemoryBytes(
 		return 0
 	}
 	maskBuffer := filePlannerSliceBytes(
-		bound.MaskCount, uint64(unsafe.Sizeof(store.Mask{})),
+		bound.MaskCount, uint64(reflect.TypeFor[store.Mask]().Size()),
 	)
 	masks := saturatedProduct(buffers, maskBuffer)
 	headers := filePlannerSliceBytes(
-		uint64(buffers), uint64(unsafe.Sizeof([]store.Mask{})),
+		uint64(buffers), uint64(sliceBytes),
 	)
 	return saturatedBytes(
 		bound.CatalogBytes,

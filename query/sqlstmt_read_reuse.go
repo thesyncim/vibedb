@@ -3,7 +3,7 @@ package query
 import (
 	"bytes"
 	"fmt"
-	"unsafe"
+	"reflect"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -52,7 +52,7 @@ func (s *Statement) ResetReadBindingsForReuse() (retainedBytes int64, ok bool) {
 		// budget includes that object for a complete storage decision, but only
 		// its dynamic backing and separately allocated plan/result objects belong
 		// in the additional retained-byte count.
-		compilerObjectBytes := int64(unsafe.Sizeof(s.c))
+		compilerObjectBytes := int64(reflect.TypeFor[compiler]().Size())
 		if compilerBytes < compilerObjectBytes {
 			compilerRetained = false
 			compilerBytes = 0
@@ -249,7 +249,7 @@ func readReusePredicate(expr *sqlast.Expr, params, depth int) (int, bool) {
 }
 
 func (s *Statement) readReuseBytes() (int64, bool) {
-	total := int64(unsafe.Sizeof(*s))
+	total := int64(reflect.TypeFor[Statement]().Size())
 	add := func(n int64) bool {
 		if n < 0 || total > maxReadReuseInt64-n {
 			return false
@@ -283,7 +283,7 @@ func (c *compiler) readReuseBytes() (int64, bool) {
 	if c == nil || c.oneShot {
 		return 0, false
 	}
-	total := int64(unsafe.Sizeof(*c))
+	total := int64(reflect.TypeFor[compiler]().Size())
 	add := func(n int64) bool {
 		if n < 0 || total > maxReadReuseInt64-n {
 			return false
@@ -342,10 +342,10 @@ func (c *compiler) readReuseBytes() (int64, bool) {
 			}
 		}
 	}
-	if c.plan != nil && !add(int64(unsafe.Sizeof(*c.plan))) {
+	if c.plan != nil && !add(int64(reflect.TypeFor[plan]().Size())) {
 		return 0, false
 	}
-	if c.result != nil && !add(int64(unsafe.Sizeof(*c.result))) {
+	if c.result != nil && !add(int64(reflect.TypeFor[Result]().Size())) {
 		return 0, false
 	}
 	return total, true
@@ -377,7 +377,7 @@ func readReuseStatementSliceBytes[T any](slice []T) int64 {
 		return 0
 	}
 	count := uint64(cap(slice))
-	size := uint64(unsafe.Sizeof(*new(T)))
+	size := uint64(reflect.TypeFor[T]().Size())
 	if size == 0 || count == 0 {
 		return 0
 	}
