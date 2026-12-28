@@ -132,7 +132,7 @@ func TestMemoryParticipantStoreLockTableStress(t *testing.T) {
 	if errCount.Load() != 0 {
 		t.Fatalf("unexpected errors during row-lock stress: %d", errCount.Load())
 	}
-	lt := store.getLockTable(store.getGroup(1))
+	lt := store.getGroup(1).locks.Load()
 	if lt == nil || lt.active.Load() != 0 {
 		t.Fatalf("leaked active row-lock slots after stress: %v", lt)
 	}

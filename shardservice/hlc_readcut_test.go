@@ -476,8 +476,8 @@ func TestServerSharedClosedTimestampTrackerShardIsolation(t *testing.T) {
 		RoutingVersion:       1,
 		Epoch:                1,
 	}
-	if ShardClosedTimestampGroupID(ownA) == ShardClosedTimestampGroupID(ownB) {
-		t.Fatalf("distinct shards collided on default ClosedTimestampGroupID: %d", ShardClosedTimestampGroupID(ownA))
+	if ownA.ClosedTimestampGroupID() == ownB.ClosedTimestampGroupID() {
+		t.Fatalf("distinct shards collided on default ClosedTimestampGroupID: %d", ownA.ClosedTimestampGroupID())
 	}
 
 	openOwned := func(own Ownership, name string) *Server {

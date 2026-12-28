@@ -126,7 +126,7 @@ func roundTripReplicated(
 		}
 		return nil, err
 	}
-	maximumResponse, boundErr := maximumReplicatedResponseBodyValidated(request)
+	maximumResponse, boundErr := request.maxResponseBodyValidated()
 	if boundErr != nil {
 		return nil, boundErr
 	}

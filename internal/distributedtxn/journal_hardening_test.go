@@ -201,7 +201,7 @@ func TestJournalControlReserveCompletesCleanupAtAdmissionEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	usage := j.Usage()
-	wantReserve := coordinatorControlReserve(CoordinatorStaging, true)
+	wantReserve := CoordinatorStaging.controlReserve(true)
 	if usage.ControlReserveBytes != wantReserve || usage.ActiveManifestBytes != uint64(len(pages[0])) {
 		t.Fatalf("staging usage = %+v, reserve want %d", usage, wantReserve)
 	}
@@ -220,7 +220,7 @@ func TestJournalControlReserveCompletesCleanupAtAdmissionEdge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserved abort = %v", err)
 	}
-	if aborted.Revision != 2 || j.controlReserve != coordinatorControlReserve(CoordinatorAborted, true) {
+	if aborted.Revision != 2 || j.controlReserve != CoordinatorAborted.controlReserve(true) {
 		t.Fatalf("abort accounting = %+v usage=%+v", aborted, j.Usage())
 	}
 	retired, err := j.TransitionCoordinator(id, 2, CoordinatorRetired)

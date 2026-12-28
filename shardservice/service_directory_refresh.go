@@ -83,8 +83,7 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectoryRefresh(
 	scope, scoped := FrontendContinuationScopeForReplicatedRequest(request)
 	if scoped && request.Continuation != nil {
 		var scopeOK bool
-		scope, scopeOK = FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
-			request.Continuation.Scope.Protocol)
+		scope, scopeOK = request.FrontendContinuationScope(request.Continuation.Scope.Protocol)
 		if !scopeOK {
 			return false
 		}

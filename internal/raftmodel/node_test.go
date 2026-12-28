@@ -542,7 +542,7 @@ func TestRecoveryRejectsDifferentSnapshotBytesAtPublishedCut(t *testing.T) {
 	}
 	stable := &fakeStable{
 		MemoryStorage: memory,
-		conf:          cloneConfState(different.GetMetadata().GetConfState()),
+		conf:          CloneConfState(different.GetMetadata().GetConfState()),
 		durableIDs:    make(map[readyKey]struct{}),
 	}
 	if _, err := NewNode(1, 2, stable, machine); err == nil {
@@ -1055,7 +1055,7 @@ func TestConfigurationResultCannotExceedRecoveryMemberBound(t *testing.T) {
 	if err := ValidateConfState(unsorted, 1); err == nil {
 		t.Fatal("unsorted member list passed canonical validation")
 	}
-	overflow := cloneConfState(exact)
+	overflow := CloneConfState(exact)
 	overflow.Learners = append(overflow.Learners, uint64(MaxConfStateMembers+1))
 	if err := ValidateConfState(overflow, 1); !errors.Is(err, ErrAdmissionBound) {
 		t.Fatalf("member bound overflow error = %v", err)
@@ -1746,7 +1746,7 @@ type fakeStable struct {
 
 func (s *fakeStable) InitialState() (*pb.HardState, *pb.ConfState, error) {
 	hardState, _, err := s.MemoryStorage.InitialState()
-	return hardState, cloneConfState(s.conf), err
+	return hardState, CloneConfState(s.conf), err
 }
 
 func (s *fakeStable) Persist(batch PersistBatch) error {
@@ -1762,7 +1762,7 @@ func (s *fakeStable) Persist(batch PersistBatch) error {
 		if err := s.MemoryStorage.ApplySnapshot(batch.Snapshot); err != nil {
 			return err
 		}
-		s.conf = cloneConfState(batch.Snapshot.GetMetadata().GetConfState())
+		s.conf = CloneConfState(batch.Snapshot.GetMetadata().GetConfState())
 	}
 	if len(batch.Entries) != 0 {
 		if err := s.MemoryStorage.Append(batch.Entries); err != nil {
@@ -1874,12 +1874,12 @@ func (m *fakeStateMachine) ApplyConfiguration(meta ApplyMeta, state *pb.ConfStat
 	if m.fail != nil {
 		return Publication{}, m.fail
 	}
-	m.calls = append(m.calls, applyCall{meta: meta, conf: cloneConfState(state)})
+	m.calls = append(m.calls, applyCall{meta: meta, conf: CloneConfState(state)})
 	if err := m.advanceClock(meta); err != nil {
 		return Publication{}, err
 	}
 	m.pub.Applied = meta.Index
-	m.pub.ConfState = cloneConfState(state)
+	m.pub.ConfState = CloneConfState(state)
 	m.pub.ReplicaSetVersion = meta.Index
 	return m.Published(), nil
 }
@@ -1914,10 +1914,10 @@ func (m *fakeStateMachine) InstallSnapshot(snapshot *pb.Snapshot) (Publication, 
 	m.snapshotTerm = metadata.GetTerm()
 	m.snapshotDigest = digest
 	m.snapshotReplicaSetVersion = expectedVersion
-	m.snapshotConfState = cloneConfState(metadata.GetConfState())
+	m.snapshotConfState = CloneConfState(metadata.GetConfState())
 	m.pub.Applied = index
 	m.pub.DataChainDigest = sha256.Sum256(snapshot.GetData())
-	m.pub.ConfState = cloneConfState(metadata.GetConfState())
+	m.pub.ConfState = CloneConfState(metadata.GetConfState())
 	m.pub.ReplicaSetVersion = expectedVersion
 	if m.snapshotBadVersionAfterPublish != nil {
 		m.pub.ReplicaSetVersion = *m.snapshotBadVersionAfterPublish
@@ -1941,7 +1941,7 @@ func newTestNodeWithConfState(
 	t.Helper()
 	index, term := uint64(1), uint64(1)
 	snapshot := &pb.Snapshot{Metadata: &pb.SnapshotMetadata{
-		ConfState: cloneConfState(confState),
+		ConfState: CloneConfState(confState),
 		Index:     &index,
 		Term:      &term,
 	}}
@@ -1954,18 +1954,18 @@ func newTestNodeWithConfState(
 	}
 	stable := &fakeStable{
 		MemoryStorage: memory,
-		conf:          cloneConfState(confState),
+		conf:          CloneConfState(confState),
 		durableIDs:    make(map[readyKey]struct{}),
 	}
 	machine := &fakeStateMachine{pub: Publication{
 		Applied:           index,
 		DataChainDigest:   sha256.Sum256(snapshot.GetData()),
-		ConfState:         cloneConfState(confState),
+		ConfState:         CloneConfState(confState),
 		ReplicaSetVersion: index,
 	}, snapshotIndex: index, snapshotTerm: term,
 		snapshotDigest:            testSnapshotIdentity(snapshot),
 		snapshotReplicaSetVersion: index,
-		snapshotConfState:         cloneConfState(confState),
+		snapshotConfState:         CloneConfState(confState),
 	}
 	node, err := NewNode(memberID, incarnation, stable, machine)
 	if err != nil {

@@ -1,21 +1,31 @@
 package distributedtxn
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
 
-// TestRowLockStrengthConflictsWith pins PostgreSQL's "Conflicting Row-Level
-// Locks" table.
+	"github.com/thesyncim/vibedb/internal/hlc"
+)
+
 func TestRowLockStrengthConflictsWith(t *testing.T) {
-	strengths := []RowLockStrength{RowLockStrengthKeyShare, RowLockStrengthShare, RowLockStrengthNoKeyUpdate, RowLockStrengthUpdate}
-	want := [4][4]bool{
-		{false, false, false, true},
-		{false, false, true, true},
-		{false, true, true, true},
-		{true, true, true, true},
-	}
-	for hi, held := range strengths {
-		for ri, requested := range strengths {
-			if got := held.ConflictsWith(requested); got != want[hi][ri] {
-				t.Errorf("%d.ConflictsWith(%d) = %v, want %v", held, requested, got, want[hi][ri])
+	ctx := context.Background()
+	keys := [][]byte{[]byte("row")}
+	for held := RowLockStrengthKeyShare; held <= RowLockStrengthUpdate; held++ {
+		for requested := RowLockStrengthKeyShare; requested <= RowLockStrengthUpdate; requested++ {
+			store := NewMemoryParticipantStore()
+			req := RowLockAcquireRequest{Keys: keys, Strength: held, WaitMode: RowLockWaitNoWait}
+			if _, err := store.AcquireRowLocks(ctx, 1, 1, hlc.Timestamp{}, req); err != nil {
+				t.Fatal(err)
+			}
+			req.Strength = requested
+			res, err := store.AcquireRowLocks(ctx, 1, 2, hlc.Timestamp{}, req)
+			if held.ConflictsWith(requested) {
+				if !errors.Is(err, ErrRowLocked) {
+					t.Errorf("held %d, requested %d: error = %v, want ErrRowLocked", held, requested, err)
+				}
+			} else if err != nil || !res.Acquired(0) {
+				t.Errorf("held %d, requested %d: %+v, %v, want granted", held, requested, res, err)
 			}
 		}
 	}

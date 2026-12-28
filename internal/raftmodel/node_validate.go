@@ -284,7 +284,7 @@ func (s recoveryStorage) Snapshot() (*pb.Snapshot, error) {
 	if err != nil || term == 0 || term == math.MaxUint64 {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
-	confState := cloneConfState(s.confState)
+	confState := CloneConfState(s.confState)
 	if err := ValidateConfState(confState, base); err != nil {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
@@ -298,5 +298,5 @@ func (s recoveryStorage) InitialState() (*pb.HardState, *pb.ConfState, error) {
 		commit := s.commitFloor
 		hardState.Commit = &commit
 	}
-	return hardState, cloneConfState(s.confState), err
+	return hardState, CloneConfState(s.confState), err
 }

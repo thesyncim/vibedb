@@ -38,7 +38,7 @@ func (server *ReplicatedServer) scanOpenRequests(
 	}
 	wireScan := request.OpenRequestScan
 	result, readLease, readErr := owner.ScanOpenRequests(ctx, raftservice.OpenRequestScanRequest{
-		Fence:      replicatedServingFence(request.Fence),
+		Fence:      request.Fence.servingFence(),
 		Capability: request.Capability, RangeIdentity: wireScan.RangeIdentity, After: wireScan.After, Limit: int(wireScan.Limit),
 		MinimumApplied: wireScan.MinimumApplied, Authorize: authorize,
 	})
@@ -48,15 +48,15 @@ func (server *ReplicatedServer) scanOpenRequests(
 	}
 	if readErr == nil {
 		wireState = replicatedWireState(result.State)
-		wireState = replicatedReadState(wireState, request.Fence, result.Applied)
+		wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 		value, encodeErr := AppendReplicatedOpenRequestScanValue(nil,
 			ReplicatedOpenRequestScanValue{Requests: result.Requests, Next: result.Next})
-		response := ensureReplicatedResponse(dst)
+		response := dst.ensure()
 		*response = ReplicatedResponse{
 			Kind: ReplicatedOpenRequestScanResult, HasState: true, State: wireState,
 			ReadApplied: result.Applied, Value: value, readLease: readLease,
 		}
-		return finishRecoveryRead(response, encodeErr == nil && result.Applied >= wireScan.MinimumApplied &&
+		return response.finishRecoveryRead(encodeErr == nil && result.Applied >= wireScan.MinimumApplied &&
 			len(result.Requests) <= int(wireScan.Limit))
 	}
 	return server.recoveryReadFailure(ctx, request, wireState, readErr, dst)

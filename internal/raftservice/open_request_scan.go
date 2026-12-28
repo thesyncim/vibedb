@@ -74,49 +74,33 @@ func (owner *Owner) ScanOpenRequests(
 	if !ok {
 		return OpenRequestScanResult{}, nil, ErrInvalidOwner
 	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	var read controlRead
+	defer read.finish(owner)
+	if err := read.begin(ctx, owner, requestReadRequestLedger, request.Fence,
+		request.MinimumApplied, request.Authorize, responseCharge); err != nil {
 		return OpenRequestScanResult{}, nil, err
 	}
-	releaseReservation := true
-	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
-		}
-	}()
-	delivery := owner.acquireReadDelivery()
-	reply, err := owner.enqueueRead(ctx, ownerRequest{
-		kind: requestReadRequestLedger, group: request.Fence.Group, reply: delivery.reply,
-		read: readRequest{
-			fence: request.Fence, minimumApplied: request.MinimumApplied, delivery: delivery,
-			authorize: request.Authorize,
-		},
-	}, delivery)
-	if err != nil {
-		return OpenRequestScanResult{}, nil, err
-	}
-	defer reply.read.generation.release()
-	source, ok := reply.read.requestLedger.(OpenRequestScanSource)
+	source, ok := read.requestLedger.(OpenRequestScanSource)
 	if !ok {
 		return OpenRequestScanResult{}, nil, ErrServingFence
 	}
 	value, err := source.ScanOpenRequestHeads(
-		request.RangeIdentity, request.After, request.Limit, reply.read.minimumApplied,
+		request.RangeIdentity, request.After, request.Limit, read.minimumApplied,
 	)
 	if err != nil {
 		return OpenRequestScanResult{}, nil, err
 	}
 	if !pointReadFenceMatches(value.Fence, request.Fence) ||
-		value.Fence.Applied < reply.read.minimumApplied ||
+		value.Fence.Applied < read.minimumApplied ||
 		!replicatedstate.ValidOpenRequestScanPage(
 			request.After, request.Limit, value.Requests, value.Next,
 		) {
 		return OpenRequestScanResult{}, nil, ErrServingFence
 	}
-	releaseReservation = false
 	return OpenRequestScanResult{
 		Applied: value.Fence.Applied, Requests: value.Requests[:len(value.Requests):len(value.Requests)],
-		Next: value.Next, State: reply.read.state,
-	}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
+		Next: value.Next, State: read.state,
+	}, read.lease(owner), nil
 }
 
 func (owners *ExecutionOwners) ScanOpenRequests(

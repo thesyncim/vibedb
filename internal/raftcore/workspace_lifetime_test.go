@@ -1,9 +1,31 @@
 package raft
 
 import (
-	pb "go.etcd.io/raft/v3/raftpb"
 	"testing"
+
+	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+func TestEntryCloneAtInlineBoundary(t *testing.T) {
+	for _, data := range [][]byte{nil, {}, make([]byte, 64), make([]byte, 65)} {
+		src := &pb.Entry{Type: pb.EntryConfChangeV2.Enum(), Data: data}
+		dst := cloneEntryDirect(src, 7, 42)
+		if dst.GetTerm() != 7 || dst.GetIndex() != 42 || dst.GetType() != pb.EntryConfChangeV2 ||
+			(dst.Data == nil) != (data == nil) || len(dst.Data) != len(data) || cap(dst.Data) != len(data) {
+			t.Fatalf("unexpected clone of %d-byte entry %v", len(data), dst)
+		}
+		*dst.Type = pb.EntryConfChange
+		if src.GetType() != pb.EntryConfChangeV2 {
+			t.Fatal("entry type aliases source")
+		}
+		if len(data) != 0 {
+			dst.Data[0] = 1
+			if data[0] != 0 {
+				t.Fatal("entry data aliases source")
+			}
+		}
+	}
+}
 
 func TestHeartbeatLifetime(t *testing.T) {
 	if StateTraceDeployed {

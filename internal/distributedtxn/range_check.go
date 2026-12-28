@@ -121,7 +121,7 @@ func (c RangeCheck) Contains(key []byte) bool {
 	return len(c.Through) == 0 || bytes.Compare(key, c.Through) <= 0
 }
 
-func rangeCheckValid(c RangeCheck) bool {
+func (c RangeCheck) valid() bool {
 	return c.Relation != 0 && !c.Owner.IsZero() &&
 		len(c.After) <= MaxRangeCheckKeyBytes && len(c.Through) <= MaxRangeCheckKeyBytes &&
 		(len(c.After) == 0 || len(c.Through) == 0 || bytes.Compare(c.After, c.Through) < 0)
@@ -134,7 +134,7 @@ func AppendRangeChecks(dst []byte, checks []RangeCheck) ([]byte, error) {
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(checks)))
 	for _, c := range checks {
-		if !rangeCheckValid(c) {
+		if !c.valid() {
 			return dst, ErrCorrupt
 		}
 		var open byte
@@ -224,7 +224,7 @@ func (it *RangeCheckIterator) Next() bool {
 	if throughLen == 0 {
 		c.Through = nil
 	}
-	if !rangeCheckValid(c) {
+	if !c.valid() {
 		it.err = ErrCorrupt
 		return false
 	}

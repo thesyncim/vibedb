@@ -127,22 +127,17 @@ func validReplicatedOpenRequestScanValue(raw []byte) bool {
 	return err == nil
 }
 
-func encodeReplicatedOpenRequestScan(e *encbuf, request ReplicatedOpenRequestScanRequest) {
+func (e *encbuf) openRequestScan(request ReplicatedOpenRequestScanRequest) {
 	e.b = append(e.b, request.RangeIdentity[:]...)
 	e.b = requestledger.AppendRequestKeyFields(e.b, request.After)
 	e.u64(request.MinimumApplied)
-	e.b = binary.BigEndian.AppendUint16(e.b, request.Limit)
+	e.u16(request.Limit)
 }
 
-func decodeReplicatedOpenRequestScan(d *deccur) ReplicatedOpenRequestScanRequest {
+func (d *deccur) openRequestScan() ReplicatedOpenRequestScanRequest {
 	request := ReplicatedOpenRequestScanRequest{RangeIdentity: requestledger.Digest(d.fixed32())}
-	request.After = decodeReplicatedRequestKey(d)
+	request.After = d.requestKey()
 	request.MinimumApplied = d.u64()
-	if len(d.b) < 2 {
-		d.fail(errTruncated)
-	} else {
-		request.Limit = binary.BigEndian.Uint16(d.b[:2])
-		d.b = d.b[2:]
-	}
+	request.Limit = d.u16()
 	return request
 }

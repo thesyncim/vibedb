@@ -233,7 +233,7 @@ func initialCurrent(header headerState, walEnd int64, sequence uint64, chain [32
 	term := header.reference.term
 	return currentState{
 		activeSlot: 0, generation: 1, walEnd: walEnd, recordSequence: sequence, chainDigest: chain,
-		hard:  &pb.HardState{Term: uint64Pointer(term), Vote: uint64Pointer(0), Commit: uint64Pointer(index)},
+		hard:  newHardState(term, 0, index),
 		first: index + 1, last: index, snapshotID: header.reference.id, snapshotIndex: index,
 		snapshotTerm: term, snapshotSize: header.reference.size, snapshotChunks: 1,
 		snapshotDigest: header.reference.digest, topologyRecoveryEpoch: header.topologyRecoveryEpoch,
@@ -493,7 +493,7 @@ func unmarshalCurrentPayload(data []byte) (currentState, error) {
 	}
 	state := currentState{
 		walEnd: int64(walEnd), recordSequence: sequence, currentIncarnation: currentIncarnation,
-		hard:  &pb.HardState{Term: uint64Pointer(term), Vote: uint64Pointer(vote), Commit: uint64Pointer(commit)},
+		hard:  newHardState(term, vote, commit),
 		first: first, last: last, retryPresent: flags&1 != 0,
 		retry: retryKey{incarnation: incarnation, readyID: readyID}, snapshotIndex: snapshotIndex,
 		snapshotTerm: snapshotTerm, snapshotSize: snapshotSize, snapshotChunks: snapshotChunks,

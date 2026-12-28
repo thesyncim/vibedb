@@ -56,7 +56,7 @@ func testReplicatedQueryRequest(query []byte) *ReplicatedRequest {
 func testReplicatedQueryRequestForFrameSize(t *testing.T, frameSize int) *ReplicatedRequest {
 	t.Helper()
 	request := testReplicatedQueryRequest([]byte{'q'})
-	base, err := ReplicatedRequestFrameBytes(request)
+	base, err := request.FrameBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func testReplicatedQueryRequestForFrameSize(t *testing.T, frameSize int) *Replic
 		t.Fatalf("frame size %d is smaller than query base %d", frameSize, base)
 	}
 	request.Query = bytes.Repeat([]byte{'q'}, len(request.Query)+frameSize-base)
-	actual, err := ReplicatedRequestFrameBytes(request)
+	actual, err := request.FrameBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestFrameEncoderBorrowedCanonicalBoundaries(t *testing.T) {
 			}
 			// A query carries a payload, so it borrows a pooled scratch buffer
 			// for the frame prefix instead of the connection-owned arena;
-			// releaseReplicatedBorrowedScratch (tested separately) scrubs that
+			// release (tested separately) scrubs that
 			// scratch on release, and the arena must stay untouched here.
 			if len(encoder.arena) != 0 {
 				t.Fatal("payload-bearing request unexpectedly retained an arena")
@@ -226,7 +226,7 @@ func TestReleaseReplicatedBorrowedScratchScrubsBytes(t *testing.T) {
 	// This private pool has no borrowers, so inspecting scratch is safe even
 	// when sync.Pool drops the entry instead of retaining it.
 	var pool sync.Pool
-	releaseReplicatedBorrowedScratchTo(scratch, used, &pool)
+	scratch.releaseTo(used, &pool)
 	for index, value := range scratch.bytes[:used] {
 		if value != 0 {
 			t.Fatalf("scratch byte %d retained %#x", index, value)

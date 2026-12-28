@@ -250,7 +250,7 @@ func TestReplicatedServerSettledCatalogStaleRefusalKeepsWitnessAndRetryBytes(t *
 	first := server.executeReplicated(context.Background(), request)
 	second := server.executeReplicated(context.Background(), request)
 	if first.Kind != ReplicatedCompletion || second.Kind != ReplicatedCompletion ||
-		!validReplicatedResponse(first) || !validReplicatedResponse(second) ||
+		!first.valid() || !second.valid() ||
 		first.Outcome.Code != raftserve.OutcomeCompletion ||
 		second.Outcome.Code != raftserve.OutcomeCompletion ||
 		first.Outcome.AppliedIndex != 15 || second.Outcome.AppliedIndex != 15 ||

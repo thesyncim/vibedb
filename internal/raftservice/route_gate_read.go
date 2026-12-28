@@ -54,37 +54,21 @@ func (owner *Owner) ReadRouteGate(
 	if !ok {
 		return RouteGateReadResult{}, nil, ErrInvalidOwner
 	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	var read controlRead
+	defer read.finish(owner)
+	if err := read.begin(ctx, owner, requestReadRouteGate, request.Fence,
+		request.MinimumApplied, request.Authorize, responseCharge); err != nil {
 		return RouteGateReadResult{}, nil, err
 	}
-	releaseReservation := true
-	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
-		}
-	}()
-	delivery := owner.acquireReadDelivery()
-	reply, err := owner.enqueueRead(ctx, ownerRequest{
-		kind: requestReadRouteGate, group: request.Fence.Group, reply: delivery.reply,
-		read: readRequest{
-			fence: request.Fence, minimumApplied: request.MinimumApplied, delivery: delivery,
-			authorize: request.Authorize,
-		},
-	}, delivery)
-	if err != nil {
-		return RouteGateReadResult{}, nil, err
-	}
-	defer reply.read.generation.release()
-	value, err := reply.read.routeGate.RouteGateRead(reply.read.minimumApplied)
+	value, err := read.routeGate.RouteGateRead(read.minimumApplied)
 	if err != nil {
 		return RouteGateReadResult{}, nil, err
 	}
 	if !pointReadFenceMatches(value.Fence, request.Fence) ||
-		value.Fence.Applied < reply.read.minimumApplied {
+		value.Fence.Applied < read.minimumApplied {
 		return RouteGateReadResult{}, nil, ErrServingFence
 	}
-	releaseReservation = false
 	return RouteGateReadResult{
-		Applied: value.Fence.Applied, Status: value.Status, State: reply.read.state,
-	}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
+		Applied: value.Fence.Applied, Status: value.Status, State: read.state,
+	}, read.lease(owner), nil
 }

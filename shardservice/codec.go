@@ -196,7 +196,6 @@ var errBadGraphRead = errors.New("shardservice: invalid replicated graph read")
 
 var errBadExtensions = errors.New("shardservice: invalid extension image")
 
-// requests encode to identical bytes.
 // EncodeRequest emits one request frame with a fresh arena. Connections
 // making repeated requests should hold a FrameEncoder and call its method
 // instead, reusing one arena across the connection's lifetime.
@@ -230,7 +229,7 @@ func AppendRequestBytes(dst []byte, req *ShardRequest) ([]byte, error) {
 		buf = make([]byte, 5, size)
 	}
 	e := encbuf{b: buf}
-	if err := encodeRequestBody(&e, req); err != nil {
+	if err := e.requestBody(req); err != nil {
 		return nil, err
 	}
 	if len(e.b) != size {
@@ -245,23 +244,23 @@ func AppendRequestBytes(dst []byte, req *ShardRequest) ([]byte, error) {
 // EncodeRequest encodes one request frame into the encoder's owned arena,
 // writes it, and retains the arena for the next call.
 func (f *FrameEncoder) EncodeRequest(w io.Writer, req *ShardRequest) error {
-	if err := ValidateRequest(req); err != nil {
+	if err := req.Validate(); err != nil {
 		return err
 	}
 
 	e := newFrameEncoder(f.arena, len(req.Exchange.Batch.Data))
 	defer func() { f.arena = keepFrameArena(e.b) }()
-	if err := encodeRequestBody(&e, req); err != nil {
+	if err := e.requestBody(req); err != nil {
 		return err
 	}
 	return writeEncodedFrame(w, tagRequest, e.b)
 }
 
-// encodeRequestBody writes the request body (after the 5-byte header the
+// requestBody writes the request body (after the 5-byte header the
 // caller reserved). Splitting body from framing lets the streaming encoder
 // and the single-alloc bytes variant share one grammar: any drift between
 // them breaks wire determinism, which the codec tests pin byte-exact.
-func encodeRequestBody(e *encbuf, req *ShardRequest) error {
+func (e *encbuf) requestBody(req *ShardRequest) error {
 	e.u8(wireVersion)
 	e.str(req.SQL)
 	e.str(string(req.Distribution))
@@ -359,15 +358,15 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 	}
 	if req.Repartition.present() {
 		e.u8(repartitionMarker)
-		encodeRepartitionRequest(e, req.Repartition)
+		e.repartitionRequest(req.Repartition)
 	}
 	if req.Exchange.present() {
 		e.u8(exchangeMarker)
-		encodeExchangeRequest(e, req.Exchange)
+		e.exchangeRequest(req.Exchange)
 	}
 	if req.Transaction.Operation != TransactionNone {
 		e.u8(transactionMarker)
-		encodeTransactionRequest(e, req.Transaction)
+		e.transactionRequest(req.Transaction)
 	}
 	if req.Authority.Valid() {
 		e.u8(authorityMarker)
@@ -499,11 +498,11 @@ func decodeRequestBody(body []byte, req *ShardRequest) error {
 	if d.u8() != wireVersion {
 		return errBadVersion
 	}
-	return decodeRequestFields(&d, req)
+	return d.requestFields(req)
 }
 
-// decodeRequestFields fills a request shell from one decoded frame.
-func decodeRequestFields(d *deccur, req *ShardRequest) error {
+// requestFields fills a request shell from one decoded frame.
+func (d *deccur) requestFields(req *ShardRequest) error {
 	var err error
 	req.SQL = byteview.String(d.slice())
 	req.Distribution = distribution.DistributionName(byteview.String(d.slice()))
@@ -694,21 +693,21 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	}
 	if len(d.b) != 0 && d.b[0] == repartitionMarker {
 		d.u8()
-		req.Repartition, err = decodeRepartitionRequest(d)
+		req.Repartition, err = d.repartitionRequest()
 		if err != nil {
 			return err
 		}
 	}
 	if len(d.b) != 0 && d.b[0] == exchangeMarker {
 		d.u8()
-		req.Exchange, err = decodeExchangeRequest(d)
+		req.Exchange, err = d.exchangeRequest()
 		if err != nil {
 			return err
 		}
 	}
 	if len(d.b) != 0 && d.b[0] == transactionMarker {
 		d.u8()
-		req.Transaction, err = decodeTransactionRequest(d)
+		req.Transaction, err = d.transactionRequest()
 		if err != nil {
 			return err
 		}
@@ -839,7 +838,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 				return errBadGraphRead
 			}
 		}
-		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
+		if d.bad() || uint32(g.Relation) != id || !req.validGraphRead() {
 			return errBadGraphRead
 		}
 	}
@@ -860,7 +859,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.Cursor.ID = d.u64()
 		req.Cursor.WorkMemBytes = int64(d.u64())
 		req.Cursor.TempFileLimitBytes = int64(d.u64())
-		if d.bad() || !req.Cursor.present() || !validSQLCursorRequest(req) {
+		if d.bad() || !req.Cursor.present() || !req.validSQLCursor() {
 			return errBadSQLCursor
 		}
 	} else {
@@ -883,7 +882,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.CommittedReadTransaction = d.fixed16()
 		relation := d.u32()
 		req.CommittedReadRelation = replication.RelationID(relation)
-		if d.bad() || uint32(req.CommittedReadRelation) != relation || !validCommittedRead(req) {
+		if d.bad() || uint32(req.CommittedReadRelation) != relation || !req.validCommittedRead() {
 			return errBadCommittedRead
 		}
 	}
@@ -896,13 +895,13 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	if !validReadAppliedFloor(policy, req.ReadAppliedFloor) {
 		return errBadReadAppliedFloor
 	}
-	if err := validateExchangeRequest(req); err != nil {
+	if err := req.validateExchange(); err != nil {
 		return err
 	}
-	if err := validateRepartitionRequest(req); err != nil {
+	if err := req.validateRepartition(); err != nil {
 		return err
 	}
-	return validateRequestCrossFields(req)
+	return req.validateCrossFields()
 }
 
 // EncodeResponse writes resp as one framed message. It is deterministic: equal

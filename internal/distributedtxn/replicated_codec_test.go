@@ -43,7 +43,7 @@ func replicatedTestTarget() ReplicatedCommand {
 	}
 }
 
-func fencedReplicatedTestCommand(command ReplicatedCommand) ReplicatedCommand {
+func (command ReplicatedCommand) withTestFence() ReplicatedCommand {
 	command.ControllerEpoch = 7
 	command.ExecutionPinDigest = digest("execution-pin")
 	return command
@@ -56,11 +56,11 @@ func replicatedTestInlineBegin(t testing.TB, payload []byte) ReplicatedCommand {
 	t.Helper()
 	stage := fusedTargetStage(ReplicatedBeginPrepareCoordinator, 0, digest("mutation"))
 	stage.BucketBits, stage.IntentScopes = 0, nil
-	return fencedReplicatedTestCommand(ReplicatedCommand{
+	return (ReplicatedCommand{
 		Role: ReplicatedRoleCoordinator, Operation: ReplicatedBeginPrepareCoordinator,
 		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
 		Payload: payload, Target: stage,
-	})
+	}).withTestFence()
 }
 
 // replicatedTestManifestBegin is a fused manifest coordinator begin carrying
@@ -72,7 +72,7 @@ func replicatedTestManifestBegin(
 ) ReplicatedCommand {
 	t.Helper()
 	count := min(len(pages), MaxManifestSegmentsPerCommand)
-	return fencedReplicatedTestCommand(ReplicatedCommand{
+	return (ReplicatedCommand{
 		Role:      ReplicatedRoleCoordinator,
 		Operation: ReplicatedBeginPrepareManifestCoordinator,
 		ID:        testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
@@ -80,16 +80,16 @@ func replicatedTestManifestBegin(
 		Target: fusedTargetStage(
 			ReplicatedBeginPrepareManifestCoordinator, 0, manifestTarget(0).MutationDigest,
 		),
-	})
+	}).withTestFence()
 }
 
 // replicatedTestAppendSegments appends the canonical page sequence pages.
 func replicatedTestAppendSegments(pages []byte) ReplicatedCommand {
-	return fencedReplicatedTestCommand(ReplicatedCommand{
+	return (ReplicatedCommand{
 		Role: ReplicatedRoleCoordinator, Operation: ReplicatedAppendManifestSegments,
 		ID: testID(), ExpectedRevision: 1,
 		PayloadKind: ReplicatedPayloadManifestSegments, Payload: pages,
-	})
+	}).withTestFence()
 }
 
 func TestReplicatedTargetStageRoundTripCanonicalAndCompact(t *testing.T) {
@@ -156,7 +156,7 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 			ID: testID(), ExpectedRevision: 2, PayloadKind: ReplicatedPayloadNone},
 	}
 	for i, command := range cases {
-		command = fencedReplicatedTestCommand(command)
+		command = command.withTestFence()
 		encoded, appendErr := AppendReplicatedCommand(nil, command)
 		if appendErr != nil {
 			t.Fatalf("case %d append: %v", i, appendErr)
@@ -190,10 +190,10 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 
 // The retired pulse operation slot and its header byte are refused.
 func TestReplicatedRetiredRecoveryPulseIsRefused(t *testing.T) {
-	command := fencedReplicatedTestCommand(ReplicatedCommand{
+	command := (ReplicatedCommand{
 		Role: ReplicatedRoleCoordinator, Operation: replicatedRetiredPulseCoordinator,
 		ID: testID(), ExpectedRevision: 9, PayloadKind: ReplicatedPayloadNone,
-	})
+	}).withTestFence()
 	if _, err := AppendReplicatedCommand(nil, command); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("retired pulse err=%v", err)
 	}
@@ -489,7 +489,7 @@ func TestFusedReplicatedTargetOperationsEncodeCanonically(t *testing.T) {
 			ReplicatedStagePrepareTarget, 4096, digest("fused-participant"),
 		),
 	}
-	target = fencedReplicatedTestCommand(target)
+	target = target.withTestFence()
 	encoded, err := AppendReplicatedCommand(nil, target)
 	if err != nil {
 		t.Fatal(err)
@@ -506,7 +506,7 @@ func TestFusedReplicatedTargetOperationsEncodeCanonically(t *testing.T) {
 			Role: ReplicatedRoleTarget, Operation: operation, ID: testID(),
 			ExpectedRevision: 2, PayloadKind: ReplicatedPayloadNone,
 		}
-		command = fencedReplicatedTestCommand(command)
+		command = command.withTestFence()
 		if _, err := AppendReplicatedCommand(nil, command); err != nil {
 			t.Fatalf("operation %d: %v", operation, err)
 		}
@@ -519,7 +519,7 @@ func TestFusedReplicatedTargetOperationsEncodeCanonically(t *testing.T) {
 			ReplicatedApplySingleTarget, 0, digest("direct-participant"),
 		),
 	}
-	direct = fencedReplicatedTestCommand(direct)
+	direct = direct.withTestFence()
 	if _, err := AppendReplicatedCommand(nil, direct); err != nil {
 		t.Fatalf("direct operation: %v", err)
 	}
@@ -536,7 +536,7 @@ func TestReplicatedTargetAbortFenceIsCanonicalAndCompact(t *testing.T) {
 		ID: testID(), PayloadKind: ReplicatedPayloadTargetStage,
 		Target: stage,
 	}
-	command = fencedReplicatedTestCommand(command)
+	command = command.withTestFence()
 	encoded, err := AppendReplicatedCommand(nil, command)
 	if err != nil {
 		t.Fatal(err)
@@ -576,7 +576,7 @@ func TestReplicatedTargetAbortFenceRejectsAmbiguousShapes(t *testing.T) {
 		ID: testID(), PayloadKind: ReplicatedPayloadTargetStage,
 		Target: stage,
 	}
-	valid = fencedReplicatedTestCommand(valid)
+	valid = valid.withTestFence()
 	tests := []func(*ReplicatedCommand){
 		func(c *ReplicatedCommand) { c.PayloadKind = ReplicatedPayloadNone },
 		func(c *ReplicatedCommand) { c.ExpectedRevision = 2 },
@@ -616,7 +616,7 @@ func TestFusedInlineCoordinatorBindsTargetOrdinal(t *testing.T) {
 		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
 		Payload: payload, Target: stage,
 	}
-	command = fencedReplicatedTestCommand(command)
+	command = command.withTestFence()
 	encoded, err := AppendReplicatedCommand(nil, command)
 	if err != nil {
 		t.Fatal(err)
@@ -684,7 +684,7 @@ func TestManifestSegmentSequenceFusedPackingAndOrdinalBinding(t *testing.T) {
 			ReplicatedBeginPrepareManifestCoordinator, ordinal, want.MutationDigest,
 		),
 	}
-	command = fencedReplicatedTestCommand(command)
+	command = command.withTestFence()
 	encoded, err := AppendReplicatedCommand(nil, command)
 	if err != nil {
 		t.Fatal(err)
@@ -711,7 +711,7 @@ func TestManifestSegmentSequenceFusedPackingAndOrdinalBinding(t *testing.T) {
 		ID: testID(), ExpectedRevision: 1,
 		PayloadKind: ReplicatedPayloadManifestSegments, Payload: laterBytes,
 	}
-	later = fencedReplicatedTestCommand(later)
+	later = later.withTestFence()
 	if _, err := AppendReplicatedCommand(nil, later); err != nil {
 		t.Fatal(err)
 	}
@@ -911,7 +911,7 @@ func TestReplicatedRetireCoordinatorRequiresRetirementSummary(t *testing.T) {
 		ID: testID(), ExpectedRevision: 2,
 		PayloadKind: ReplicatedPayloadRetirement, Payload: payload,
 	}
-	command = fencedReplicatedTestCommand(command)
+	command = command.withTestFence()
 	encoded, err := AppendReplicatedCommand(nil, command)
 	if err != nil {
 		t.Fatal(err)

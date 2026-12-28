@@ -41,7 +41,7 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 		// DataWrite); ReadLinearizableBarrier expects CapabilityDataRead for the
 		// underlying ReadIndex quorum fence.
 		barrierRes, barrierErr := barrierOwner.ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
-			Fence:      replicatedServingFence(request.Fence),
+			Fence:      request.Fence.servingFence(),
 			Capability: serviceauthz.CapabilityDataRead,
 			Authorize:  authorize,
 		})
@@ -54,32 +54,23 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 				}
 			}
 			cancel()
-			if !validReplicatedMemberState(wireState) {
+			if !wireState.valid() {
 				return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 			}
 			switch {
 			case errors.Is(barrierErr, raftmodel.ErrNotLeader), errors.Is(barrierErr, raftmodel.ErrReadLeadershipLost):
 				return &ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: true, State: wireState}
 			case errors.Is(barrierErr, raftservice.ErrServingFence):
-				return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalStaleFence, HasState: true, State: wireState}
+				return wireState.refusal(ReplicatedRefusalStaleFence)
 			case errors.Is(barrierErr, raftservice.ErrIngressFull), errors.Is(barrierErr, raftservice.ErrPendingReadsFull):
-				return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound, HasState: true, State: wireState}
+				return wireState.refusal(ReplicatedRefusalAdmissionBound)
 			default:
-				return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+				return wireState.refusal(ReplicatedRefusalUnavailable)
 			}
 		}
 		wireState = replicatedWireState(barrierRes.State)
 		wireState.Fence = request.Fence
-		if wireState.Commit < barrierRes.MinimumApplied {
-			wireState.Commit = barrierRes.MinimumApplied
-		}
 		readApplied = barrierRes.MinimumApplied
-		if readApplied == 0 {
-			readApplied = 1
-			if wireState.Commit < 1 {
-				wireState.Commit = 1
-			}
-		}
 		term = request.Fence.Term
 	} else {
 		state, probeErr := server.owner.Probe(ctx, request.Fence.Group)
@@ -88,7 +79,7 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 		}
 		wireState = replicatedWireState(state)
 		if authorize != nil && !authorize(state) {
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+			return wireState.refusal(ReplicatedRefusalUnavailable)
 		}
 		if state.Status.Term > request.Fence.Term {
 			server.rowLocks.DropBelowTerm(request.Fence.Group, state.Status.Term)
@@ -101,17 +92,14 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 			state.Identity.NodeIncarnation != request.Fence.NodeIncarnation ||
 			state.Status.Term != request.Fence.Term ||
 			state.Command != request.Fence.Command {
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalStaleFence, HasState: true, State: wireState}
+			return wireState.refusal(ReplicatedRefusalStaleFence)
 		}
 		readApplied = state.Status.Commit
-		if readApplied == 0 {
-			readApplied = 1
-			if wireState.Commit < 1 {
-				wireState.Commit = 1
-			}
-		}
 		term = state.Status.Term
 	}
+
+	readApplied = max(readApplied, 1)
+	wireState.Commit = max(wireState.Commit, readApplied)
 
 	var (
 		resVal ReplicatedRowLockResultValue
@@ -127,7 +115,7 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 	case RowLockActionVerify:
 		resVal, opErr = server.rowLocks.Verify(request.Fence.Group, term, lockReq.OwnerID, lockReq.Keys)
 	default:
-		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+		return wireState.refusal(ReplicatedRefusalUnavailable)
 	}
 
 	if opErr != nil {
@@ -137,26 +125,26 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 				wireState = replicatedWireState(refreshed)
 			}
 			cancel()
-			return &ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: validReplicatedMemberState(wireState), State: wireState}
+			return &ReplicatedResponse{Kind: ReplicatedNotLeader, HasState: wireState.valid(), State: wireState}
 		}
 		switch {
 		case errors.Is(opErr, ErrRowLockDeadlock):
-			return withRowLockHolder(&ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalDeadlock, HasState: true, State: wireState}, opErr)
+			return wireState.refusal(ReplicatedRefusalDeadlock).withRowLockHolder(opErr)
 		case errors.Is(opErr, ErrRowLocked),
 			(lockReq.Action == RowLockActionAcquire && errors.Is(opErr, context.DeadlineExceeded)):
-			return withRowLockHolder(&ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRowLocked, HasState: true, State: wireState}, opErr)
+			return wireState.refusal(ReplicatedRefusalRowLocked).withRowLockHolder(opErr)
 		case errors.Is(opErr, ErrRowLockLimit):
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound, HasState: true, State: wireState}
+			return wireState.refusal(ReplicatedRefusalAdmissionBound)
 		default:
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+			return wireState.refusal(ReplicatedRefusalUnavailable)
 		}
 	}
 
 	encoded, encErr := AppendReplicatedRowLockResultValue(nil, resVal)
 	if encErr != nil {
-		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+		return wireState.refusal(ReplicatedRefusalUnavailable)
 	}
-	response := ensureReplicatedResponse(dst)
+	response := dst.ensure()
 	*response = ReplicatedResponse{
 		Kind:        ReplicatedRowLockResult,
 		HasState:    true,
@@ -164,15 +152,15 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 		ReadApplied: readApplied,
 		Value:       encoded,
 	}
-	if validReplicatedResponse(response) {
+	if response.valid() {
 		return response
 	}
-	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+	return wireState.refusal(ReplicatedRefusalUnavailable)
 }
 
 // withRowLockHolder names the holder err's refused acquire met on a
 // row-lock or deadlock refusal.
-func withRowLockHolder(response *ReplicatedResponse, err error) *ReplicatedResponse {
+func (response *ReplicatedResponse) withRowLockHolder(err error) *ReplicatedResponse {
 	if holder, tag, ok := RowLockConflictHolder(err); ok {
 		response.IntentOwner = holder
 		response.LockHolderTag = tag

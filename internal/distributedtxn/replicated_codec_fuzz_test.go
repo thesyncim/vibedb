@@ -45,7 +45,7 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 	widePayload := appendManifestPages(wideCoordinator, widePages[:wideCount])
 	wideOrdinal := uint32(64)
 	wideMutation := manifestTarget(uint64(wideOrdinal)).MutationDigest
-	fused, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
+	fused, err := AppendReplicatedCommand(nil, (ReplicatedCommand{
 		Role:      ReplicatedRoleCoordinator,
 		Operation: ReplicatedBeginPrepareManifestCoordinator,
 		ID:        testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
@@ -53,7 +53,7 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 		Target: fusedTargetStage(
 			ReplicatedBeginPrepareManifestCoordinator, wideOrdinal, wideMutation,
 		),
-	}))
+	}).withTestFence())
 	if err != nil {
 		f.Fatal(err)
 	}

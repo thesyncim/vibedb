@@ -1,20 +1,19 @@
-# Keep a reservation across restarts
+# Getting started with an embedded file catalog
 
 [VibeDB](../README.md) / [Documentation](README.md) / Getting started
 
-Train 7 has two seats. Can a third customer buy one after the program
-restarts? Use Go 1.27 and a writable directory. Both paths run inside
-your Go process.
+`vibedb.Open` creates or reopens a file catalog in the application
+process. This example uses a conditional `UPDATE ... RETURNING` to
+decrement a persistent counter. Each run opens the same catalog in a
+new process.
 
-| Choose your path | Start here | What stays on disk |
-| --- | --- | --- |
-| Try three sales in one process | Run `go run ./examples/restart` from the repository root. [Compare the output](../README.md#3-keep-it-across-restarts). | The [example](../examples/restart/main.go) removes its temporary directory. |
-| Run three separate processes | [Create a module](#1-create-a-go-module) in a fresh directory. | You keep the catalog and its companion files. |
-| Already ran the program? | [Inspect the files](#4-look-at-the-files) or [diagnose a failure](#if-something-goes-wrong). | Keep the files together while investigating. |
+Use Go 1.27 and a writable directory. For a single-process test, run
+`go run ./examples/restart` from the repository root. The [example](../examples/restart/main.go)
+removes its temporary directory on exit. [Expected output](../README.md#3-keep-it-across-restarts)
 
 ## 1. Create a Go module
 
-Start in a directory where `train-disk` does not yet exist.
+Start in an empty directory.
 
 ```sh
 mkdir train-disk && cd train-disk
@@ -22,14 +21,15 @@ go mod init example.com/train-disk
 go get github.com/thesyncim/vibedb@main
 ```
 
-Keep `go.mod` and `go.sum` to rebuild the revision you fetched. VibeDB
-is [pre-release](status.md#build-and-data-compatibility). The storage
-format can change between builds.
+Keep `go.mod` and `go.sum` to reproduce the selected revision.
+VibeDB is [pre-release](status.md#build-and-data-compatibility).
+The storage format can change between builds.
 
-## 2. Open a catalog and sell one seat
+## 2. Open the catalog and update a row
 
-Save this program as `main.go` in `train-disk`. It creates `rail.vdb` on
-the first run. Each later run opens the same catalog.
+Save the program as `main.go` in the module directory. The first run
+creates `rail.vdb` and inserts a row with an initial count of two.
+Later runs preserve the current value with `ON CONFLICT DO NOTHING`.
 
 ```go
 package main
@@ -85,11 +85,17 @@ func sell(ctx context.Context) (err error) {
 }
 ```
 
-## 3. Run it three times
+`vibedb.Open` acquires the catalog's writer lease. `QueryInto` writes
+the result into a caller-owned `Cursor`. The deferred calls close the
+cursor before the session and propagate errors from both operations.
+Closing the session releases the lease.
 
-Run one line at a time from `train-disk`. The program resolves `rail.vdb`
-relative to the working directory. **If a write or close fails, stop and
-[check the outcome](#if-something-goes-wrong) before another run.**
+## 3. Verify persistence across processes
+
+Run each command separately from the module directory. The catalog
+path is relative to the working directory. **Stop on any write or close
+error.** [Resolve the outcome](#if-something-goes-wrong) before the next
+invocation.
 
 ```sh
 go run .
@@ -103,21 +109,20 @@ seats left: 0
 sold out
 ```
 
-The second sale returns **one row containing zero**. The third returns
-**no row**. With no seat available, `Next` returns false and the statement
-changes nothing.
+| Run | Matched rows | Result |
+| --- | --- | --- |
+| 1 | 1 | The update decrements the stored value from 2 to 1. |
+| 2 | 1 | `RETURNING` produces one row containing 0. |
+| 3 | 0 | The predicate fails. `Next()` returns false. The stored value remains 0. |
 
-| Operation | Why it matters |
-| --- | --- |
-| `vibedb.Open("rail.vdb")` | Takes the writer lease. `db.Close()` releases it. |
-| `CREATE TABLE IF NOT EXISTS` | Leaves the existing table in place. |
-| `ON CONFLICT DO NOTHING` | Keeps the current count when train 7 already exists. |
-| `WHERE id = ? AND seats > 0 RETURNING seats` | Checks availability and sells the seat in one statement. |
-| `rows.Close()` | Releases the result before the session closes. The program reports close errors. |
+The predicate and decrement execute atomically. An empty result means
+the statement changed no rows.
 
-## 4. Look at the files
+<a id="4-look-at-the-files"></a>
 
-After the program exits, list the files beside `main.go`.
+## 4. Inspect the catalog files
+
+List the files beside `main.go` after the program exits.
 
 ```sh
 ls -d rail.vdb*
@@ -130,46 +135,51 @@ rail.vdb.lock
 rail.vdb.tables
 ```
 
-| Path | What to keep |
+| Path | Contents |
 | --- | --- |
-| `rail.vdb` | The SQL catalog maps tables to their files. |
-| `rail.vdb.tables/` | Each table has a `.vjc` file and its `.vjc.rjournal` redo journal. |
-| `rail.vdb.jobs` | The journal of [schema jobs](api/jobs.md), including table creation. |
-| `rail.vdb.lock` | The writer coordination file. Leave it in place. |
+| `rail.vdb` | SQL catalog mapping tables to storage files |
+| `rail.vdb.tables/` | Table files (`.vjc`) and their redo journals (`.vjc.rjournal`) |
+| `rail.vdb.jobs` | [Schema job journal](api/jobs.md), including table creation |
+| `rail.vdb.lock` | Writer coordination file |
 
-**These paths form one database.** Stop the writer before copying or
-moving them. [Back up the whole directory](operations/embedded-backup.md)
-so you also catch any [additional recovery files](format.md#recovery-unit).
-If the application must stay open, [save a live snapshot](design/live-snapshots.md#capture-a-live-session).
+**Stop the writer before copying or moving the files.**
+[Back up the entire directory](operations/embedded-backup.md) to include
+any [additional recovery files](format.md#recovery-unit). For an open
+database, [capture a live snapshot](design/live-snapshots.md#capture-a-live-session).
 
-On a copy, [inspect both root headers](format.md#inspect-the-tutorial-database)
-to find a checkpoint. The [Internals Manual](formats/README.md) explains
-the [leaves](formats/storage-leaves.md) and [redo records](formats/wal-and-durability.md).
+On a copy, [inspect the two root headers](format.md#inspect-the-tutorial-database)
+to identify checkpoint generations. The [Internals Manual](formats/README.md)
+specifies the [storage leaves](formats/storage-leaves.md) and
+[redo records](formats/wal-and-durability.md).
 
-## If something goes wrong
+<a id="if-something-goes-wrong"></a>
 
-| Symptom | What to do |
+## Troubleshooting
+
+| Symptom | Action |
 | --- | --- |
-| `seats left: 1` every time | Check the working directory. Call `Open` with the same path each time. `OpenMemory` starts fresh. |
-| `Store page file already has a writer` | Close the other process or session holding the lease. **Never delete the lock file to bypass it.** |
-| `SQL catalog parent directory must already exist` | Create the directory first. `Open` creates only the catalog and its companions. |
-| An error from a write or `Close` | Preserve the files. The sale may have committed. [Check the outcome](durability.md#operator-rules) before repeating it. |
+| The first result repeats on every run | Verify the working directory and catalog path. `OpenMemory` creates a new database on each call. |
+| `Store page file already has a writer` | Close the session or process holding the lease. **Never delete the lock file to bypass the lease.** |
+| `SQL catalog parent directory must already exist` | Create the parent directory before calling `Open`. |
+| A write or `Close` returns an error | Preserve the files. The write may have committed. [Check durable state](durability.md#operator-rules) before retrying. |
 
-To start over, choose a fresh catalog name. If you want to discard this
-tutorial database, stop the writer first and remove all four paths together.
+Use a fresh catalog name to reset the example. Stop the writer before
+removing the example catalog and all its companion files.
 
-## Make it a real booking
+## Retry safety
 
-A count alone cannot identify whose sale committed. Give each reservation
-a unique ID and insert it in [the same transaction](transactions.md) as
-the decrement. After a lost reply, look up that ID before selling again.
+The counter alone cannot identify a committed request. For retryable
+operations, insert a unique request ID in the [same transaction](transactions.md)
+as the decrement. Look up that ID after a lost reply. Reuse it on retry
+to prevent a duplicate update.
 
-From the VibeDB repository root, run `go run ./examples/transaction` to
-see [Ana keep her original ticket](../examples/transaction/main.go) when
-the later train is full.
+Run `go run ./examples/transaction` from the VibeDB repository root.
+The [transaction example](../examples/transaction/main.go) rolls back
+earlier writes when a conditional update matches no rows.
 
 ## Next steps
 
-- [Prepare the sale once](../README.md#1-sell-the-last-seat) and [reuse the cursor](api/sql.md) for later bookings.
-- [Search, rank and route](../README.md#take-the-tour) over the same tables.
-- [Connect with `psql`](operations/local-cluster.md) and check a row after a cluster restart. To move existing bookings, [check the promotion requirements](design/local-promotion.md#check-before-you-move) first.
+- [Prepare a conditional update](../README.md#1-sell-the-last-seat) and [reuse the cursor](api/sql.md).
+- [Run search and graph queries](../README.md#take-the-tour) over relational tables.
+- [Connect to RF3 with `psql`](operations/local-cluster.md) and verify persistence after restart.
+- [Check promotion requirements](design/local-promotion.md#check-before-you-move) before migrating a local catalog.

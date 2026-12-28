@@ -19,14 +19,14 @@ type fencedSQLResult struct {
 	semantic *ShardResponse
 }
 
-// replicatedSQLResponseFits reports whether response is of a shape an RF3 SQL
+// fitsSQLBudget reports whether response is of a shape an RF3 SQL
 // reply may have and is within limit bytes. Rows are checked for their shape
 // and are not charged: their encoder or materializer bounded their values, and
 // a decoded frame is bounded by its length and its DecodeLimits.
-func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
+func (response *ShardResponse) fitsSQLBudget(limit int) bool {
 	if response == nil || response.HasReadPosition || !response.ReadPosition.IsZero() ||
 		!response.DocumentScan.canonical() || response.DocumentScan.Present || !response.Exchange.canonical() || response.Exchange.present() ||
-		validateTransactionReply(response.Transaction) != nil || response.Transaction.Role != TransactionRoleNone ||
+		response.Transaction.validate() != nil || response.Transaction.Role != TransactionRoleNone ||
 		response.RowBatch != (RowBatchReply{}) || response.RowsAffected != 0 {
 		return false
 	}
@@ -99,15 +99,15 @@ func takeColumns(take func(int) bool, columns []Column) bool {
 	return true
 }
 
-func replicatedSemanticSQLResultValid(response *ShardResponse) bool {
+func (response *ShardResponse) validSemanticSQLResult() bool {
 	return response != nil && response.Kind.AnswersRead() &&
-		replicatedSQLResponseFits(response, MaxReplicatedSQLResultBytes)
+		response.fitsSQLBudget(MaxReplicatedSQLResultBytes)
 }
 
-// replicatedSQLResultRows returns the per-reply row ceiling requested by req,
+// sqlResultRows returns the per-reply row ceiling requested by req,
 // or -1 when req omits MaxRows so ResultBytes and the node memory reservation
 // bound the reply instead of a fixed row count.
-func replicatedSQLResultRows(req *ShardRequest) int {
+func (req *ShardRequest) sqlResultRows() int {
 	if req.MaxRows == 0 {
 		return -1
 	}
@@ -115,7 +115,7 @@ func replicatedSQLResultRows(req *ShardRequest) int {
 }
 
 // Only data snapshots support the global index lookup envelope.
-func validFencedSQLRead(req *ShardRequest, allowIndexLookup bool) bool {
+func (req *ShardRequest) validFencedSQLRead(allowIndexLookup bool) bool {
 	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
 		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
 		req.DocumentScan.present() || req.mutationCapturePresent() ||
@@ -128,14 +128,14 @@ func validFencedSQLRead(req *ShardRequest, allowIndexLookup bool) bool {
 
 // fencedSQLReply enforces the frame budget on errors and record replies,
 // including replies delivered directly to an in-process caller.
-func fencedSQLReply(resp *ShardResponse, limit int, semanticDirect bool) (fencedSQLResult, error) {
+func (resp *ShardResponse) fencedSQLReply(limit int, semanticDirect bool) (fencedSQLResult, error) {
 	if semanticDirect {
-		if !replicatedSQLResponseFits(resp, limit) {
+		if !resp.fitsSQLBudget(limit) {
 			return fencedSQLResult{}, errSQLReadFrameBound
 		}
 		return fencedSQLResult{semantic: resp}, nil
 	}
-	encoded, err := encodeSQLReadError(resp, limit)
+	encoded, err := resp.encodeSQLReadError(limit)
 	return fencedSQLResult{encoded: encoded}, err
 }
 
@@ -146,7 +146,7 @@ func (budget replicatedSQLBudget) execOptions(req *ShardRequest, flag *query.Can
 	}
 	return query.ExecOptions{
 		Clock: req.SQLClock, Cancel: flag,
-		ResultRows: replicatedSQLResultRows(req), ResultBytes: int64(maxBytes),
+		ResultRows: req.sqlResultRows(), ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes, SpillBytes: budget.spillBytes,
@@ -164,9 +164,8 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 }, cut *replicatedstate.DataReadCut, req *ShardRequest, budget replicatedSQLBudget, frame *replicatedSQLLease, semanticDirect bool) (res fencedSQLResult, err error) {
 	defer res.checkContext(ctx, &err)
-	if !validFencedSQLRead(req, true) {
-		return fencedSQLReply(NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode"),
-			budget.resultBytes, semanticDirect)
+	if !req.validFencedSQLRead(true) {
+		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
 	flag := &frame.cancel
 	flag.Reset()
@@ -206,7 +205,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		} else {
 			resp = RecordsResponse([]Column{{Name: "locator", TypeOID: pgOIDJSON}}, outRows)
 		}
-		return fencedSQLReply(resp, budget.resultBytes, semanticDirect)
+		return resp.fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
 	if reusable, ok := source.(replicatedSQLDataReadReuseSource); ok {
 		lease, acquireErr := reusable.AcquireReplicatedDataRead(
@@ -237,9 +236,8 @@ func executeFencedSQLPointBudget(
 	semanticDirect bool,
 ) (res fencedSQLResult, err error) {
 	defer res.checkContext(ctx, &err)
-	if !validFencedSQLRead(req, false) {
-		return fencedSQLReply(NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode"),
-			budget.resultBytes, semanticDirect)
+	if !req.validFencedSQLRead(false) {
+		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
 	flag := &frame.cancel
 	flag.Reset()

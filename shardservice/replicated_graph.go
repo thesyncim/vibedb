@@ -51,7 +51,7 @@ type graphProbeSource interface {
 
 func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.DataReadCut, req *ShardRequest, frame *replicatedSQLLease, limit int, work int64, direct bool) (fencedSQLResult, error) {
 	reader, ok := source.(graphProbeSource)
-	if !ok || !validGraphRead(req) || limit < 128 {
+	if !ok || !req.validGraphRead() || limit < 128 {
 		return fencedSQLResult{}, errBadGraphRead
 	}
 	if frame.graph == nil {

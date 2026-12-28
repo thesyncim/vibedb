@@ -45,7 +45,7 @@ func TestReplicatedRetryRetiredWireRequiresExactPreAdmissionShape(t *testing.T) 
 		t.Run(mutation.name, func(t *testing.T) {
 			candidate := valid
 			mutation.edit(&candidate)
-			if validReplicatedResponse(&candidate) {
+			if candidate.valid() {
 				t.Fatalf("malformed retirement accepted: %+v", candidate)
 			}
 		})
@@ -53,7 +53,7 @@ func TestReplicatedRetryRetiredWireRequiresExactPreAdmissionShape(t *testing.T) 
 	for code := raftserve.OutcomePending; code <= raftserve.OutcomeProposalAbandoned; code++ {
 		candidate := valid
 		candidate.Outcome.Code = code
-		if validReplicatedResponse(&candidate) != (code == raftserve.OutcomeRetryRetired) {
+		if candidate.valid() != (code == raftserve.OutcomeRetryRetired) {
 			t.Fatalf("retirement accepted unrelated outcome %d", code)
 		}
 	}
@@ -88,7 +88,7 @@ func TestReplicatedServerPreservesPreAdmissionRetryRetired(t *testing.T) {
 			}
 			if response.Kind != ReplicatedRefusal || response.Refusal != test.want ||
 				response.Outcome != test.outcome || response.State.Fence != request.Fence ||
-				response.RequestDigest != replicatedRequestDigest(request.Command) || !validReplicatedResponse(response) {
+				response.RequestDigest != replicatedRequestDigest(request.Command) || !response.valid() {
 				t.Fatalf("retirement response = %+v", response)
 			}
 			if test.want == ReplicatedRefusalRetryRetired &&

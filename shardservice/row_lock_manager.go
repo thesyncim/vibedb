@@ -12,13 +12,10 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 )
 
 const (
-	// DefaultRowLockLeaseTTL is the default lease duration for shard-leader
-	// row locks when the request specifies LeaseTTLMs == 0.
-	DefaultRowLockLeaseTTL = 30 * time.Second
-
 	// MaxRowLocksPerGroup bounds memory per shard group.
 	MaxRowLocksPerGroup = 65536
 
@@ -213,12 +210,7 @@ func (m *RowLockManager) dropAllShardsLocked(gt *groupLockTable, nextTerm uint64
 }
 
 func effectiveLeaseTTL(ms uint32) time.Duration {
-	if ms == 0 {
-		return DefaultRowLockLeaseTTL
-	}
-	// The holder's lease is its idle window, whatever the gateway set
-	// it to; the wire's millisecond count cannot overflow a Duration.
-	return time.Duration(ms) * time.Millisecond
+	return rowlock.LeaseTTL(time.Duration(ms) * time.Millisecond)
 }
 
 // ReapExpired sweeps all expired lock owners across all shard groups at now
@@ -305,10 +297,6 @@ func sortRowLockKeys(keys []ReplicatedRowLockKey, buf []sortedLockKey) []sortedL
 	return buf
 }
 
-func setBitmapBit(bitmap []byte, idx int) {
-	bitmap[idx>>3] |= 1 << uint(idx&7)
-}
-
 // Acquire acquires row locks for req on (group, term).
 func (m *RowLockManager) Acquire(
 	ctx context.Context,
@@ -319,7 +307,7 @@ func (m *RowLockManager) Acquire(
 	if m == nil || term == 0 {
 		return ReplicatedRowLockResultValue{}, ErrRowLockInvalid
 	}
-	if err := ValidateReplicatedRowLockRequest(req); err != nil || req.Action != RowLockActionAcquire {
+	if _, err := req.validatedSize(); err != nil || req.Action != RowLockActionAcquire {
 		return ReplicatedRowLockResultValue{}, ErrRowLockInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -342,7 +330,7 @@ func (m *RowLockManager) Acquire(
 		}
 	}
 	firstShardIdx := bits.TrailingZeros16(shardMask)
-	bitmapLen := (len(req.Keys) + 7) / 8
+	bitmapLen := rowlock.BitmapBytes(len(req.Keys))
 	bitmap := make([]byte, bitmapLen)
 
 	gt := m.getOrCreateGroup(group, term)
@@ -416,7 +404,7 @@ func (m *RowLockManager) Acquire(
 				item := sorted[i]
 				if item.sameAsPrv {
 					if lastGranted {
-						setBitmapBit(bitmap, item.origIndex)
+						rowlock.SetAcquired(bitmap, item.origIndex)
 						acquired++
 					}
 					continue
@@ -441,7 +429,7 @@ func (m *RowLockManager) Acquire(
 					grantedAny = true
 				}
 				m.grantKeyInShardLocked(gt, sh, lease, item.rel, item.key, req.Strength)
-				setBitmapBit(bitmap, item.origIndex)
+				rowlock.SetAcquired(bitmap, item.origIndex)
 				acquired++
 				lastGranted = true
 			}
@@ -501,7 +489,7 @@ func (m *RowLockManager) Acquire(
 					sh := &gt.shards[item.shard]
 					m.grantKeyInShardLocked(gt, sh, lease, item.rel, item.key, req.Strength)
 				}
-				setBitmapBit(bitmap, item.origIndex)
+				rowlock.SetAcquired(bitmap, item.origIndex)
 			}
 			rem := lease.state.Add(-1)
 			gt.unlockShards(shardMask)
@@ -523,19 +511,19 @@ func (m *RowLockManager) Acquire(
 		if req.WaitMode == RowLockWaitNoWait {
 			refusal = ErrRowLocked
 		} else {
-			blockers = collectBlockers(req.OwnerID, conflictSlot, req.Strength, blockersBuf[:0])
+			blockers = conflictSlot.collectBlockers(req.OwnerID, req.Strength, blockersBuf[:0])
 			switch {
 			case gt.wouldCycle(req.OwnerID, blockers):
 				refusal = ErrRowLockDeadlock
 			case (req.HasPriorLocks || lease.state.Load() > 0) &&
-				waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, req.Strength, conflictSlot):
+				conflictSlot.waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, req.Strength):
 				refusal = ErrRowLockDeadlock
 			case waitExpired || !waitDeadline.IsZero() && !now.Before(waitDeadline):
 				refusal = ErrRowLocked
 			}
 		}
 		if refusal != nil {
-			err := conflictLocked(conflictSlot, req.OwnerID, refusal)
+			err := conflictSlot.conflictLocked(req.OwnerID, refusal)
 			gt.unlockShards(shardMask)
 			gt.tryRetireOwnerLease(lease)
 			gt.retireOwnerLeases(retired)
@@ -544,7 +532,7 @@ func (m *RowLockManager) Acquire(
 
 		gt.setWaitingOn(req.OwnerID, blockers)
 		ch := conflictSlot.ensureWaitCh()
-		earliestExpiry := earliestConflictExpiryLocked(req.OwnerID, conflictSlot)
+		earliestExpiry := conflictSlot.earliestConflictExpiryLocked(req.OwnerID)
 		gt.unlockShards(shardMask)
 		gt.retireOwnerLeases(retired)
 
@@ -716,7 +704,7 @@ func (m *RowLockManager) Verify(
 	var held uint16
 	if len(keys) > 0 {
 		shardMask := rowLockKeyMask(keys)
-		bitmap = make([]byte, (len(keys)+7)/8)
+		bitmap = make([]byte, rowlock.BitmapBytes(len(keys)))
 		if shardMask != 0 {
 			firstIdx := bits.TrailingZeros16(shardMask)
 			gt.lockShards(shardMask)
@@ -735,7 +723,7 @@ func (m *RowLockManager) Verify(
 				}
 				sh := &gt.shards[hashRowLockKey(k.Relation, k.Key)]
 				if slot := sh.lookupSlotLocked(k.Relation, k.Key); slot != nil && slot.heldBy(ownerID) {
-					setBitmapBit(bitmap, i)
+					rowlock.SetAcquired(bitmap, i)
 					held++
 				}
 			}
