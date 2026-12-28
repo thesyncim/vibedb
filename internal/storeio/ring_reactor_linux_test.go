@@ -434,3 +434,51 @@ func TestReactorRingTimeout(t *testing.T) {
 		t.Fatalf("post-Close FD=%d pending=%d", ring.FD(), ring.PendingCompletions())
 	}
 }
+
+func TestReactorRingCloseWithActiveMultishotPollDoesNotHang(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	ring, err := OpenReactorRing(Config{Entries: 16, SingleIssuer: true, DeferTaskRun: true})
+	if errors.Is(err, ErrUnavailable) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ring.Features().PollAdd {
+		_ = ring.Close()
+		t.Skip("kernel does not support IORING_OP_POLL_ADD")
+	}
+
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		_ = ring.Close()
+		t.Fatal(err)
+	}
+	defer syscall.Close(fds[0])
+	defer syscall.Close(fds[1])
+
+	if err := ring.PreparePollAdd(fds[0], PollIn, true, 1); err != nil {
+		_ = ring.Close()
+		t.Fatal(err)
+	}
+	if err := ring.SubmitAndWait(0); err != nil {
+		_ = ring.Close()
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := ring.Close(); err != nil {
+		t.Fatalf("Close with active multishot poll: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("Close took %v, want < 1s", elapsed)
+	}
+	if ring.FD() != -1 || ring.PendingCompletions() != 0 {
+		t.Fatalf("post-Close FD=%d pending=%d", ring.FD(), ring.PendingCompletions())
+	}
+	if err := ring.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
