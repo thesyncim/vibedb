@@ -49,24 +49,25 @@ func newRF3CanonicalSourceControl(profile *rafttransport.PeerTLS, policy *servic
 	)
 }
 
-func startRF3ServiceCutRefresh(ctx context.Context, manifest *rf3Manifest,
-	reader *rf3FrontendDrainPreparedAckCutReader, rows gateway.FrontendDrainRuntimeCutRowReader,
-	profile *rafttransport.PeerTLS, policy *serviceauthz.Policy, server *shardservice.ReplicatedServer,
-) <-chan struct{} {
+func (a *rf3Admission) startServiceCutRefresh(ctx context.Context) (<-chan struct{}, <-chan error) {
 	ready := make(chan struct{})
-	var source rf3LatestServiceCutReader = reader
-	if rows != nil {
+	done := make(chan error, 1)
+	var source rf3LatestServiceCutReader = a.ackReader
+	if a.canonicalRows != nil {
 		source = rf3PreferLocalServiceCutReader{
-			local:  rf3LocalCatalogServiceCutReader{rows: rows, profile: profile, policyGeneration: policy.Generation()},
-			remote: reader,
+			local:  rf3LocalCatalogServiceCutReader{rows: a.canonicalRows, profile: a.profile, policyGeneration: a.policy.Generation()},
+			remote: a.ackReader,
 		}
 	}
 	initialPoll := time.Second
-	if manifest.promotedStart {
+	if a.manifest.promotedStart {
 		initialPoll = 40 * time.Millisecond
 	}
-	go runRF3FrontendDrainServiceCutRefresh(ctx, source, profile, manifest.NodeIncarnation, server, initialPoll, ready)
-	return ready
+	incarnation := a.manifest.NodeIncarnation
+	go func() {
+		done <- runRF3FrontendDrainServiceCutRefresh(ctx, source, a.profile, incarnation, a.server, initialPoll, ready)
+	}()
+	return ready, done
 }
 
 type rf3LatestServiceCutReader interface {

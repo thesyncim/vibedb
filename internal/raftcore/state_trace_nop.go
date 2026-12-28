@@ -28,24 +28,24 @@ type TraceLogger interface{}
 
 type TracingEvent struct{}
 
-func traceInitState(*raft) {}
+func (*raft) traceInitState() {}
 
-func traceReady(*raft) {}
+func (*raft) traceReady() {}
 
-func traceCommit(*raft) {}
+func (*raft) traceCommit() {}
 
-func traceReplicate(*raft, ...*raftpb.Entry) {}
+func (*raft) traceReplicate(...*raftpb.Entry) {}
 
-func traceBecomeFollower(*raft) {}
+func (*raft) traceBecomeFollower() {}
 
-func traceBecomeCandidate(*raft) {}
+func (*raft) traceBecomeCandidate() {}
 
-func traceBecomeLeader(*raft) {}
+func (*raft) traceBecomeLeader() {}
 
-func traceChangeConfEvent(raftpb.ConfChangeI, *raft) {}
+func (*raft) traceChangeConfEvent(raftpb.ConfChangeI) {}
 
-func traceConfChangeEvent(tracker.Config, *raft) {}
+func (*raft) traceConfChangeEvent(tracker.Config) {}
 
-func traceSendMessage(*raft, *raftpb.Message) {}
+func (*raft) traceSendMessage(*raftpb.Message) {}
 
-func traceReceiveMessage(*raft, *raftpb.Message) {}
+func (*raft) traceReceiveMessage(*raftpb.Message) {}

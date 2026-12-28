@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
@@ -492,60 +493,31 @@ func physicalPeerDigest(peers map[NodeID]PhysicalPeer) [sha256.Size]byte {
 	return digest
 }
 
-func clonePhysicalPeers(peers map[NodeID]PhysicalPeer) map[NodeID]PhysicalPeer {
-	copyPeers := make(map[NodeID]PhysicalPeer, len(peers))
-	for node, peer := range peers {
-		copyPeers[node] = peer
+// A fresh enrollment may have no tables yet. Each clone must be writable
+// and independent of every immutable publication still held by readers.
+func cloneEnrollmentTable[K comparable, V any](table map[K]V) map[K]V {
+	if len(table) == 0 {
+		return make(map[K]V)
 	}
-	return copyPeers
+	return maps.Clone(table)
 }
 
-func cloneDynamicEnrollment(current *dynamicEnrollment) *dynamicEnrollment {
-	next := &dynamicEnrollment{
-		nodes: make(map[memberKey]memberRecord), members: make(map[nodeKey]uint64),
-		retiredMembers: make(map[memberKey]struct{}),
-		physical:       make(map[NodeID]PhysicalPeer),
-		purgedPhysical: make(map[NodeID]struct{}),
-		legacyDigests:  make(map[raftmember.GroupKey][sha256.Size]byte),
-		localMembers:   make(map[raftmember.GroupKey]uint64),
-		digests:        make(map[raftmember.GroupKey][sha256.Size]byte),
-		authorities:    make(map[raftmember.GroupKey]*authoritySlot),
-	}
+func (current *dynamicEnrollment) clone() *dynamicEnrollment {
 	if current == nil {
-		return next
+		current = &dynamicEnrollment{}
 	}
-	next.memberCount = current.memberCount
-	next.retiredCount = current.retiredCount
-	next.peerDigest = current.peerDigest
-	next.directoryRevision = current.directoryRevision
-	for key, value := range current.nodes {
-		next.nodes[key] = value
-	}
-	for key, value := range current.members {
-		next.members[key] = value
-	}
-	for key := range current.retiredMembers {
-		next.retiredMembers[key] = struct{}{}
-	}
-	for node := range current.purgedPhysical {
-		next.purgedPhysical[node] = struct{}{}
-	}
-	for key, value := range current.physical {
-		next.physical[key] = value
-	}
-	for group, digest := range current.legacyDigests {
-		next.legacyDigests[group] = digest
-	}
-	for key, value := range current.localMembers {
-		next.localMembers[key] = value
-	}
-	for key, value := range current.digests {
-		next.digests[key] = value
-	}
-	for key, value := range current.authorities {
-		next.authorities[key] = value
-	}
-	return next
+	next := *current
+	next.nodes = cloneEnrollmentTable(current.nodes)
+	next.members = cloneEnrollmentTable(current.members)
+	next.retiredMembers = cloneEnrollmentTable(current.retiredMembers)
+	next.physical = cloneEnrollmentTable(current.physical)
+	next.purgedPhysical = cloneEnrollmentTable(current.purgedPhysical)
+	next.legacyDigests = cloneEnrollmentTable(current.legacyDigests)
+	next.localMembers = cloneEnrollmentTable(current.localMembers)
+	next.digests = cloneEnrollmentTable(current.digests)
+	// Preserve the shared atomic slots while detaching the membership table.
+	next.authorities = cloneEnrollmentTable(current.authorities)
+	return &next
 }
 
 // LocalMember returns the sole local member ID for group.

@@ -259,9 +259,14 @@ func TestConfigurationReplayRebindsSamePublishedVersion(t *testing.T) {
 	// The interface permits alternative implementations. Idempotence must not
 	// panic when one contains a slice or other non-comparable dynamic value.
 	other := nonComparableConfigurationReplay{1}
-	for range 2 {
-		if err := registry.PublishCommittedAuthorityWithReplay(group, 8, conf, other); err != nil {
-			t.Fatal(err)
+	wrapped := struct {
+		raftmember.CommittedConfigurationReplay
+	}{other}
+	for _, replay := range []raftmember.CommittedConfigurationReplay{other, wrapped} {
+		for range 2 {
+			if err := registry.PublishCommittedAuthorityWithReplay(group, 8, conf, replay); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

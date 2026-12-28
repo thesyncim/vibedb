@@ -462,7 +462,7 @@ func TestRegistrySettlementValidatesTransactionResultIdentityWithoutAllocations(
 	}
 	batch := newTestAppliedBatch(group, applied, 3, command)
 	batch.lookups[0].lookup = lookup
-	if err = settleAppliedBatch(registry, batch); err != nil {
+	if err = unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	completion := make([]byte, 0, replicatedstate.MaxCompletionEnvelopeBytes)
@@ -505,7 +505,7 @@ func TestRegistrySettlesBatchPrefixAtomicallyAndReplaysIdempotently(t *testing.T
 
 	firstBatch := newTestAppliedBatch(group, 30, 4, firstCommand)
 	firstBatch.lookups[0].lookup = testCompletion(t, group, firstCommand, 30)
-	if err := settleAppliedBatch(registry, firstBatch); err != nil {
+	if err := unownedBatch(firstBatch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if outcome, ready, err := first.Poll(); err != nil || !ready ||
@@ -519,7 +519,7 @@ func TestRegistrySettlesBatchPrefixAtomicallyAndReplaysIdempotently(t *testing.T
 	firstAttempt := &registry.attempts[firstRecord.attempt]
 	wantAttempt := *firstAttempt
 	wakeCount := len(firstRecord.wake)
-	if err := settleAppliedBatch(registry, firstBatch); err != nil {
+	if err := unownedBatch(firstBatch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if len(firstRecord.wake) != wakeCount || *firstAttempt != wantAttempt {
@@ -533,7 +533,7 @@ func TestRegistrySettlesBatchPrefixAtomicallyAndReplaysIdempotently(t *testing.T
 	} {
 		replay := firstBatch
 		mutate(&replay.source)
-		if err := settleAppliedBatch(registry, replay); err != nil {
+		if err := unownedBatch(replay).settle(registry); err != nil {
 			t.Fatal(err)
 		}
 		if *firstAttempt != wantAttempt {
@@ -543,7 +543,7 @@ func TestRegistrySettlesBatchPrefixAtomicallyAndReplaysIdempotently(t *testing.T
 
 	secondBatch := newTestAppliedBatch(group, 31, 5, secondCommand)
 	secondBatch.lookups[0].lookup = testCompletion(t, group, secondCommand, 31)
-	if err := settleAppliedBatch(registry, secondBatch); err != nil {
+	if err := unownedBatch(secondBatch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if outcome, ready, err := second.Poll(); err != nil || !ready ||
@@ -572,7 +572,7 @@ func TestRegistrySettlementAcceptsNoWaiterReplayAndEmptyEntries(t *testing.T) {
 	}
 	batch := newTestAppliedBatch(group, 40, 8, nil, command, nil)
 	batch.lookups[1].lookup = testCompletion(t, group, command, 41)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if got := registry.Stats(); got.OutstandingIdentities != 0 || got.Waiters != 0 {
@@ -593,7 +593,7 @@ func TestRegistrySettlementFailsClosedOnMalformedApplicationData(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			batch := newTestAppliedBatch(group, 50, 9, test.data)
-			if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrSettlementResult) {
+			if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrSettlementResult) {
 				t.Fatalf("settlement = %v", err)
 			}
 		})
@@ -625,11 +625,11 @@ func TestRegistrySettlementAcceptsAuthenticatedSchemaControlEntry(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = settleAppliedBatch(registry, newTestAppliedBatch(group, 50, 9, command)); err != nil {
+	if err = unownedBatch(newTestAppliedBatch(group, 50, 9, command)).settle(registry); err != nil {
 		t.Fatalf("schema settlement = %v", err)
 	}
 	foreign := newTestAppliedBatch(testGroup(27), 50, 9, command)
-	if err = settleAppliedBatch(registry, foreign); !errors.Is(err, ErrSettlementResult) {
+	if err = unownedBatch(foreign).settle(registry); !errors.Is(err, ErrSettlementResult) {
 		t.Fatalf("foreign schema settlement = %v", err)
 	}
 }
@@ -656,7 +656,7 @@ func TestRegistrySettlementRejectsIncompleteSourceIdentity(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			candidate := base
 			test.mutate(&candidate)
-			if err := settleAppliedBatch(registry, candidate); !errors.Is(err, ErrSettlementRange) {
+			if err := unownedBatch(candidate).settle(registry); !errors.Is(err, ErrSettlementRange) {
 				t.Fatalf("settlement = %v", err)
 			}
 		})
@@ -696,7 +696,7 @@ func TestRegistrySettlementDeduplicatesExactAttemptAndLogicalCompletion(t *testi
 	for index := range batch.lookups {
 		batch.lookups[index].lookup = completion
 	}
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	for index, waiter := range []Waiter{first, exact, second} {
@@ -730,7 +730,7 @@ func TestRegistrySettlementRollsBackInconsistentSecondOccurrence(t *testing.T) {
 	batch.lookups[0].lookup = testCompletion(t, group, data, 130)
 	batch.lookups[1].lookup = batch.lookups[0].lookup
 	batch.lookups[1].lookup.AppliedSequence++
-	if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrSettlementResult) {
+	if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrSettlementResult) {
 		t.Fatalf("inconsistent occurrence = %v", err)
 	}
 	registry.mu.Lock()
@@ -747,7 +747,7 @@ func TestRegistrySettlementRollsBackInconsistentSecondOccurrence(t *testing.T) {
 		t.Fatalf("rollback waiter = ready %v, %v", ready, err)
 	}
 	batch.lookups[1].lookup = batch.lookups[0].lookup
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -770,7 +770,7 @@ func TestRegistrySettlementMixedCompletionAndRefusalIsAtomic(t *testing.T) {
 	completion := testCompletion(t, group, completedData, 140)
 	batch.lookups[0].lookup = completion
 	batch.lookups[1].err = replicatedstate.ErrCompletionNotFound
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	completedOutcome, completedReady, completedErr := completed.Poll()
@@ -803,7 +803,7 @@ func TestRegistrySettlementLookupDoesNotBlockUnrelatedGroupEnqueueAndWait(t *tes
 	gate := newTestBatchLookupGate()
 	gated := gatedTestAppliedBatch{testAppliedBatch: batch, gate: gate}
 	settled := make(chan error, 1)
-	go func() { settled <- settleAppliedBatch(registry, gated) }()
+	go func() { settled <- unownedBatch(gated).settle(registry) }()
 	<-gate.entered
 
 	registry.mu.Lock()
@@ -884,10 +884,7 @@ func TestRegistrySettlementLifecycleCallbacksWhileLookupIsStaged(t *testing.T) {
 			}
 			settled := make(chan error, 1)
 			go func() {
-				settled <- settleAppliedBatch(
-					registry,
-					gatedTestAppliedBatch{testAppliedBatch: batch, gate: gate},
-				)
+				settled <- unownedBatch(gatedTestAppliedBatch{testAppliedBatch: batch, gate: gate}).settle(registry)
 			}()
 			<-gate.entered
 
@@ -945,9 +942,7 @@ func TestRegistryTerminateGroupWaitsForStagedSettlement(t *testing.T) {
 	gate := newTestBatchLookupGate()
 	settled := make(chan error, 1)
 	go func() {
-		settled <- settleAppliedBatch(
-			registry, gatedTestAppliedBatch{testAppliedBatch: batch, gate: gate},
-		)
+		settled <- unownedBatch(gatedTestAppliedBatch{testAppliedBatch: batch, gate: gate}).settle(registry)
 	}()
 	<-gate.entered
 	terminated := make(chan error, 1)

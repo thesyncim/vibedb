@@ -151,7 +151,7 @@ func devManifestFields(raw []byte, groups *[]json.RawMessage) (devManifestFieldM
 	return fields, nil
 }
 
-func devGroupBundle(source, split *devManifestFieldMap) ([]byte, error) {
+func (source *devManifestFieldMap) groupBundle(split *devManifestFieldMap) ([]byte, error) {
 	var fields devManifestFieldMap
 	fields.reserve(5)
 	fields.set("child_registry", split.value("child_registry"))

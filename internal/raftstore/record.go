@@ -480,7 +480,7 @@ func marshalReadyPayloadInto(destination []byte, batch raftmodel.PersistBatch) (
 	return result, nil
 }
 
-// A scan reuses only the pointer vector. commitImageDelta copies that
+// A scan reuses only the pointer vector. commitDelta copies that
 // vector into the image and takes ownership of its detached entries.
 type readyDecoder struct {
 	entries []*pb.Entry
@@ -499,7 +499,7 @@ type readyPayloadHeader struct {
 	commit      uint64
 }
 
-func decodeReadyPayloadHeader(reader *decoder, options normalizedOptions) (readyPayloadHeader, error) {
+func (reader *decoder) decodeReadyPayloadHeader(options normalizedOptions) (readyPayloadHeader, error) {
 	version, err := reader.u16()
 	if err != nil || version != codecVersion {
 		return readyPayloadHeader{}, fmt.Errorf("%w: Ready codec version", ErrCorrupt)
@@ -548,7 +548,7 @@ func decodeReadyPayloadHeader(reader *decoder, options normalizedOptions) (ready
 	}, nil
 }
 
-func decodeReadyEntry(reader *decoder, options normalizedOptions, totalData int64) (retainedEntry, int, error) {
+func (reader *decoder) decodeReadyEntry(options normalizedOptions, totalData int64) (retainedEntry, int, error) {
 	entryType, decodeErr := reader.u32()
 	if decodeErr != nil {
 		return retainedEntry{}, 0, decodeErr
@@ -589,16 +589,15 @@ func decodeReadyEntry(reader *decoder, options normalizedOptions, totalData int6
 	}, dataOff, nil
 }
 
-// unmarshalReadyPayloadInto decodes a Ready payload directly into dst without
+// unmarshalReadyPayload decodes a Ready payload directly into dst without
 // allocating protobuf Entry or HardState objects. Entry payloads alias data
 // until dst is reset or data is reused.
-func unmarshalReadyPayloadInto(
-	dst *retainedEntryBatch,
+func (dst *retainedEntryBatch) unmarshalReadyPayload(
 	data []byte,
 	options normalizedOptions,
 ) (readyPayloadHeader, error) {
 	reader := decoder{data: data}
-	hdr, err := decodeReadyPayloadHeader(&reader, options)
+	hdr, err := reader.decodeReadyPayloadHeader(options)
 	if err != nil {
 		return readyPayloadHeader{}, err
 	}
@@ -612,7 +611,7 @@ func unmarshalReadyPayloadInto(
 	}
 	var totalData int64
 	for range hdr.entryCount {
-		entry, _, decodeErr := decodeReadyEntry(&reader, options, totalData)
+		entry, _, decodeErr := reader.decodeReadyEntry(options, totalData)
 		if decodeErr != nil {
 			return readyPayloadHeader{}, decodeErr
 		}
@@ -631,7 +630,7 @@ func unmarshalReadyPayloadMode(
 	owned *readyDecoder,
 ) (readyPayload, error) {
 	reader := decoder{data: data}
-	hdr, err := decodeReadyPayloadHeader(&reader, options)
+	hdr, err := reader.decodeReadyPayloadHeader(options)
 	if err != nil {
 		return readyPayload{}, err
 	}
@@ -650,7 +649,7 @@ func unmarshalReadyPayloadMode(
 	}
 	var totalData int64
 	for position := range result.entries {
-		entry, dataOff, decodeErr := decodeReadyEntry(&reader, options, totalData)
+		entry, dataOff, decodeErr := reader.decodeReadyEntry(options, totalData)
 		if decodeErr != nil {
 			return readyPayload{}, decodeErr
 		}

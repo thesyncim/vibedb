@@ -53,7 +53,7 @@ func (registry *StaticRegistry) BindLocalPeerContext(ctx context.Context, intent
 	if registry.currentDirectoryRevision(current) == ^uint64(0) {
 		return ErrPeerConflict
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	if next.physical == nil {
 		next.physical = make(map[NodeID]PhysicalPeer)
 	}

@@ -120,7 +120,7 @@ func TestRetainedEntryBatchCodecRoundTripAndReuse(t *testing.T) {
 	// Decode view (borrowed), then switch to detach on the same batch without corrupting wire bytes.
 	wireCopy := append([]byte(nil), want...)
 	var decoded retainedEntryBatch
-	if err := unmarshalRetainedEntryBatchInto(&decoded, wireCopy, options, false); err != nil {
+	if err := decoded.unmarshal(wireCopy, options, false); err != nil {
 		t.Fatal(err)
 	}
 	if !decoded.borrowed || decoded.len() != batch.len() {
@@ -132,7 +132,7 @@ func TestRetainedEntryBatchCodecRoundTripAndReuse(t *testing.T) {
 		}
 	}
 
-	if err := unmarshalRetainedEntryBatchInto(&decoded, wireCopy, options, true); err != nil {
+	if err := decoded.unmarshal(wireCopy, options, true); err != nil {
 		t.Fatal(err)
 	}
 	if decoded.borrowed {
@@ -156,7 +156,7 @@ func TestRetainedEntryBatchCodecRoundTripAndReuse(t *testing.T) {
 
 	// Warm round-trip must allocate zero bytes.
 	encodeBuf := make([]byte, 0, len(want))
-	if err := unmarshalRetainedEntryBatchInto(&decoded, want, options, true); err != nil {
+	if err := decoded.unmarshal(want, options, true); err != nil {
 		t.Fatal(err)
 	}
 	allocs := testing.AllocsPerRun(100, func() {
@@ -164,7 +164,7 @@ func TestRetainedEntryBatchCodecRoundTripAndReuse(t *testing.T) {
 		if encErr != nil {
 			t.Fatal(encErr)
 		}
-		if decErr := unmarshalRetainedEntryBatchInto(&decoded, out, options, false); decErr != nil {
+		if decErr := decoded.unmarshal(out, options, false); decErr != nil {
 			t.Fatal(decErr)
 		}
 	})
@@ -210,7 +210,7 @@ func BenchmarkRetainedEntryBatch256(b *testing.B) {
 	b.Run("unmarshal_view", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if decErr := unmarshalRetainedEntryBatchInto(&decoded, raw, options, false); decErr != nil {
+			if decErr := decoded.unmarshal(raw, options, false); decErr != nil {
 				b.Fatal(decErr)
 			}
 		}
@@ -218,7 +218,7 @@ func BenchmarkRetainedEntryBatch256(b *testing.B) {
 	b.Run("unmarshal_detach", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if decErr := unmarshalRetainedEntryBatchInto(&decoded, raw, options, true); decErr != nil {
+			if decErr := decoded.unmarshal(raw, options, true); decErr != nil {
 				b.Fatal(decErr)
 			}
 		}

@@ -232,7 +232,7 @@ func (i *TailOperationIterator) Next() bool {
 	for i.next < len(i.transitions) {
 		ordinal := i.next
 		i.next++
-		if operation, found := tailOperationForChild(&i.transitions[ordinal], i.routes[ordinal], i.child); found {
+		if operation, found := i.transitions[ordinal].operationForChild(i.routes[ordinal], i.child); found {
 			i.current = operation
 			return true
 		}
@@ -378,7 +378,7 @@ func (p *Partitioner) TranslateTailEntry(
 	for ordinal := range entry.Transitions {
 		transition := &entry.Transitions[ordinal]
 		relation, ok := p.resolveTransitionRelation(transition.Relation)
-		if !ok || !validTailTransition(transition, relation, previousRelation, previousKey) {
+		if !ok || !transition.valid(relation, previousRelation, previousKey) {
 			return cursor, TailStats{}, ErrTailEntry
 		}
 		route := tailRoute{before: tailChildMissing, after: tailChildMissing}
@@ -413,18 +413,18 @@ func (p *Partitioner) TranslateTailEntry(
 		workspace.hashTransition(transition, relation, multiRelation, before, route)
 		if route.after != tailChildMissing {
 			child := int(route.after)
-			if !addTailOperation(stats, child, transition.Key, transition.After) {
+			if !stats.addOperation(child, transition.Key, transition.After) {
 				return cursor, TailStats{}, ErrTailEntry
 			}
-			operation, _ := tailOperationForChild(transition, route, uint8(child))
+			operation, _ := transition.operationForChild(route, uint8(child))
 			workspace.hashTailOperation(child, operation)
 		}
 		if route.before != tailChildMissing && route.before != route.after {
 			child := int(route.before)
-			if !addTailOperation(stats, child, transition.Key, nil) {
+			if !stats.addOperation(child, transition.Key, nil) {
 				return cursor, TailStats{}, ErrTailEntry
 			}
-			operation, _ := tailOperationForChild(transition, route, uint8(child))
+			operation, _ := transition.operationForChild(route, uint8(child))
 			workspace.hashTailOperation(child, operation)
 		}
 		previousRelation = relation
@@ -669,8 +669,7 @@ func (p *Partitioner) resolveTransitionRelation(relation replication.RelationID)
 	return relation, true
 }
 
-func validTailTransition(
-	transition *TailTransition,
+func (transition *TailTransition) valid(
 	relation replication.RelationID,
 	previousRelation replication.RelationID,
 	previousKey []byte,
@@ -713,7 +712,7 @@ func (p *Partitioner) tailBeforeWitness(
 	}, nil
 }
 
-func addTailOperation(stats *TailStats, child int, key, value []byte) bool {
+func (stats *TailStats) addOperation(child int, key, value []byte) bool {
 	if stats.Operations[child] == math.MaxUint64 {
 		return false
 	}

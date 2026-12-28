@@ -75,7 +75,7 @@ func remoteActionTargetsChild(kind ActionKind) bool {
 	}
 }
 
-func remoteActionTarget(plan *Plan, observed Observation, action Action) (ShardActionTarget, error) {
+func (plan *Plan) remoteActionTarget(observed Observation, action Action) (ShardActionTarget, error) {
 	if plan == nil || action.Kind < ActionAwaitSourceLeader || action.Kind > ActionComplete {
 		return ShardActionTarget{}, ErrRemoteExecution
 	}
@@ -119,7 +119,7 @@ func remoteActionTarget(plan *Plan, observed Observation, action Action) (ShardA
 			SchemaGeneration: binding.SchemaGeneration, RoutingVersion: binding.RoutingVersion,
 			RouteGeneration: binding.RouteGeneration,
 		},
-		RelationManifestDigest: planRelationManifestDigest(plan),
+		RelationManifestDigest: plan.relationManifestDigest(),
 	}
 	if !result.valid() {
 		return ShardActionTarget{}, ErrRemoteExecution
@@ -127,8 +127,8 @@ func remoteActionTarget(plan *Plan, observed Observation, action Action) (ShardA
 	return result, nil
 }
 
-func remoteActionTargetForChildReplica(
-	plan *Plan, child uint8, replica ChildReplicaTarget,
+func (plan *Plan) remoteActionTargetForChildReplica(
+	child uint8, replica ChildReplicaTarget,
 ) (ShardActionTarget, error) {
 	if plan == nil {
 		return ShardActionTarget{}, ErrRemoteExecution
@@ -171,7 +171,7 @@ func targetMatchesPreparedReplica(target ChildTarget, replica ChildReplicaTarget
 	return false
 }
 
-func planRelationManifestDigest(plan *Plan) [32]byte {
+func (plan *Plan) relationManifestDigest() [32]byte {
 	if plan == nil || plan.relationDigest != ([32]byte{}) {
 		if plan == nil {
 			return [32]byte{}
@@ -457,13 +457,13 @@ func (runtime *ShardActionRuntimeDispatcher) ExecuteWitnessedAction(
 			return errors.Join(ErrRemoteExecution, err)
 		}
 		if payload.Catalog == grant.Admission.CatalogGeneration {
-			if !validRetainedPruneCertificate(grant.Plan, grant.Catalog, *observed.Certificate, certificate) {
+			if !grant.Plan.validRetainedPruneCertificate(grant.Catalog, *observed.Certificate, certificate) {
 				return ErrRemoteExecution
 			}
 		} else {
 			stage, stageErr := grant.Plan.catalogStage(grant.Catalog)
 			if stageErr != nil || stage != catalogTarget ||
-				!validSourceTopologyPruneCertificate(grant.Plan, payload, observed, certificate) {
+				!grant.Plan.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 				return errors.Join(ErrRemoteExecution, stageErr)
 			}
 		}

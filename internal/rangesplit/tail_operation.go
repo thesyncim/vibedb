@@ -15,7 +15,7 @@ import (
 // the wire: their exact length, placement point and digest suffice.
 const tailBatchOperationHeaderBytes = sourceCaptureTransitionHeaderBytes
 
-func tailOperationForChild(transition *TailTransition, route tailRoute, child uint8) (TailOperation, bool) {
+func (transition *TailTransition) operationForChild(route tailRoute, child uint8) (TailOperation, bool) {
 	relation := transition.Relation
 	if relation == 0 {
 		relation = 1

@@ -130,7 +130,7 @@ func (p *Planner) selectTargetLocked(
 		}
 
 		// Hard disk / memory / load headroom safety rails.
-		dstAfter, ok := projectedNodePressureAfterAdd(dst, r, p.policy)
+		dstAfter, ok := dst.pressureAfterAdd(r, p.policy)
 		if !ok {
 			continue
 		}
@@ -192,7 +192,7 @@ func (p *Planner) selectTargetLocked(
 	return bestIdx, bestDstBefore, bestDstAfter, bestImprovement, skip
 }
 
-func projectedNodePressureAfterRemove(node *projectedNode, r *RangeState) uint64 {
+func (node *projectedNode) pressureAfterRemove(r *RangeState) uint64 {
 	diskUsed := saturatingSub(node.diskUsed, r.SizeBytes)
 	memUsed := saturatingSub(node.memUsed, r.MemoryBytes)
 	loadUsed := saturatingSub(node.loadUsed, r.Load)
@@ -215,8 +215,7 @@ func projectedUtilization(used, added, capacity uint64) uint64 {
 	return utilizationPPM(used+added, capacity)
 }
 
-func projectedNodePressureAfterAdd(
-	node *projectedNode,
+func (node *projectedNode) pressureAfterAdd(
 	r *RangeState,
 	policy PlannerPolicy,
 ) (uint64, bool) {
@@ -235,7 +234,7 @@ func projectedNodePressureAfterAdd(
 	return max(disk, mem, load), true
 }
 
-func applyProjectedMove(src, dst *projectedNode, r *RangeState, policy PlannerPolicy) {
+func (src *projectedNode) moveTo(dst *projectedNode, r *RangeState, policy PlannerPolicy) {
 	src.diskUsed = saturatingSub(src.diskUsed, r.SizeBytes)
 	src.memUsed = saturatingSub(src.memUsed, r.MemoryBytes)
 	src.loadUsed = saturatingSub(src.loadUsed, r.Load)

@@ -77,7 +77,7 @@ func serveBackupLine(t *testing.T, runtime gatewayBackupOperator, line string) s
 		t.Fatal(err)
 	}
 	request = wire.request
-	if serveRequestCapability(&request) != serviceauthz.CapabilityBackup {
+	if request.capability() != serviceauthz.CapabilityBackup {
 		t.Fatalf("%s is not gated by the backup capability", request.Op)
 	}
 	var output bytes.Buffer

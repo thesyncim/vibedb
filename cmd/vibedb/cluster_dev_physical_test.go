@@ -252,7 +252,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 				}
 				inventory.Tables = append(inventory.Tables, table)
 				inventory.NextPlacement++
-				if err := reserveDevPhysicalTablePlans(&cluster, inventory); err != nil {
+				if err := cluster.reservePhysicalTablePlans(inventory); err != nil {
 					t.Fatal(err)
 				}
 				for _, target := range table.PhysicalNodes {
@@ -284,7 +284,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 			bad := inventory
 			bad.Tables = append([]devTableProvision(nil), inventory.Tables...)
 			bad.Tables[0].GroupRoots[0] = bad.Tables[0].GroupRoots[1]
-			if err := reserveDevPhysicalTablePlans(&cluster, bad); err == nil {
+			if err := cluster.reservePhysicalTablePlans(bad); err == nil {
 				t.Fatal("accepted a substituted physical root")
 			}
 			for index := range cluster.NodeManifests {

@@ -153,9 +153,7 @@ func (service *RemoteActionService) ExecuteAction(
 			return shardcontrol.Response{}, ErrRemoteExecution
 		}
 		certificate, openErr := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
-		if openErr != nil || !validRetainedPruneCertificate(
-			plan, observed.Catalog, *observed.Certificate, certificate,
-		) {
+		if openErr != nil || !plan.validRetainedPruneCertificate(observed.Catalog, *observed.Certificate, certificate) {
 			return shardcontrol.Response{}, errors.Join(ErrRemoteExecution, openErr)
 		}
 		observed.OlderCatalogDrained = true
@@ -164,12 +162,12 @@ func (service *RemoteActionService) ExecuteAction(
 	} else if len(payload.RetainedPrune) != 0 {
 		return shardcontrol.Response{}, ErrRemoteExecution
 	}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || shardcontrol.Action(action.Kind) != request.Action || action.Child != request.Child ||
 		observed.Catalog == nil || observed.Catalog.Generation() != payload.Catalog {
 		return shardcontrol.Response{}, errors.Join(ErrRemoteExecution, err)
 	}
-	expectedTarget, err := remoteActionTarget(plan, observed, action)
+	expectedTarget, err := plan.remoteActionTarget(observed, action)
 	if err != nil || expectedTarget != payload.Target ||
 		remoteActionTargetsChild(action.Kind) && !targetMatchesChild(payload.Target, plan.targets[action.Child]) ||
 		!remoteActionTargetsChild(action.Kind) && !targetMatchesSourceState(payload.Target, observed.SourceState) {

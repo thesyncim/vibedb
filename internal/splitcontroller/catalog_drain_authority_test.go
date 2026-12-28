@@ -32,12 +32,12 @@ func testRetainedPruneCertificate(
 		t.Fatal(err)
 	}
 	drain, err := coordinator.CertifyClusterCatalogDrain(
-		context.Background(), clusterPlanCatalogDrainRequest(planCatalogDrainRequest(plan, digest)),
+		context.Background(), clusterPlanCatalogDrainRequest(plan.catalogDrainRequest(digest)),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certificate, err := deriveRetainedPruneCertificate(plan, published, cutover, drain)
+	certificate, err := plan.deriveRetainedPruneCertificate(published, cutover, drain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,17 +75,17 @@ func TestClusterPlanCatalogDrainAuthorityCarriesExternallyVerifiableCertificate(
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := planCatalogDrainRequest(plan, digest)
+	request := plan.catalogDrainRequest(digest)
 	proof, err := (ClusterPlanCatalogDrainAuthority{Certifier: coordinator}).
 		ObservePlanCatalogDrain(t.Context(), request)
 	if err != nil || proof.RequestDigest != request.RequestDigest ||
 		!proof.Certificate.ValidFor(clusterPlanCatalogDrainRequest(request)) ||
-		!validCatalogDrainCertificate(plan, published, proof.Certificate) {
+		!plan.validCatalogDrainCertificate(published, proof.Certificate) {
 		t.Fatalf("proof=%+v err=%v", proof, err)
 	}
 	tampered := proof.Certificate
 	tampered.Request.CatalogDigest[0]++
-	if validCatalogDrainCertificate(plan, published, tampered) {
+	if plan.validCatalogDrainCertificate(published, tampered) {
 		t.Fatal("tampered external drain certificate accepted")
 	}
 }

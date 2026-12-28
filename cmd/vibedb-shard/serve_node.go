@@ -41,14 +41,14 @@ type rf3EmbeddedGateway struct {
 	client  *gateway.ReplicatedNodeClient
 }
 
-// bindRF3EmbeddedGatewayCanonicalRows attaches the local catalog-owner source
+// bindCanonicalRows attaches the local catalog-owner source
 // only when this process actually owns the reserved catalog group. The route
 // seed is the durable reachability coordinate; an absent active seed uses the
 // immutable catalog snapshot for genuine first start. No source is attached to
 // a storage-only process, and an absent catalog during explicit bootstrap is
 // left to the normal catalog genesis path.
-func bindRF3EmbeddedGatewayCanonicalRows(
-	state *rf3EmbeddedGateway, peer *raftservice.AuthenticatedExecutionPeerRuntime,
+func (state *rf3EmbeddedGateway) bindCanonicalRows(
+	peer *raftservice.AuthenticatedExecutionPeerRuntime,
 	identities []raftmember.RuntimeIdentity,
 ) error {
 	if state == nil || peer == nil || peer.Owners() == nil {
@@ -392,7 +392,7 @@ func runServeNode(args []string) int {
 		}
 		manifest.Gateway.RuntimeOps = ops
 	}
-	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
+	stopReload := manifest.configureReload(*manifestPath, *reload)
 	defer stopReload()
 	manifest.credentialReload = true
 	var diagnostics chan os.Signal
@@ -553,7 +553,7 @@ func prepareRF3EmbeddedGateway(
 		encoded.RuntimeOps.DiskSoftPressurePct > 0 || encoded.RuntimeOps.DiskHardReservePct > 0 || encoded.RuntimeOps.DiskMinFreeBytes > 0) {
 		var diskGuard *resourceguard.DiskSpaceGuard
 		if encoded.RuntimeOps.DiskSoftPressurePct > 0 || encoded.RuntimeOps.DiskHardReservePct > 0 || encoded.RuntimeOps.DiskMinFreeBytes > 0 {
-			paths := rf3DiskGuardPaths(&manifest, "", encoded.RuntimeOps.DiskWatermarkPath)
+			paths := manifest.diskGuardPaths("", encoded.RuntimeOps.DiskWatermarkPath)
 			var dgErr error
 			diskGuard, dgErr = newRF3DiskSpaceGuard(rf3DiskGuardConfig{
 				Paths:           paths,

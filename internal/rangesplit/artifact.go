@@ -353,9 +353,7 @@ func (w *childArtifactWriter) prepare(
 		reusableHasher = sha256.New()
 	}
 	w.hasher = reusableHasher
-	header, digest, err := makeChildArtifactHeader(
-		p, child, cut, target, w.headerBuffer, w.hasher, &w.computedDigest,
-	)
+	header, digest, err := p.makeChildArtifactHeader(child, cut, target, w.headerBuffer, w.hasher, &w.computedDigest)
 	if err != nil {
 		return err
 	}
@@ -545,8 +543,7 @@ func (p *Partitioner) artifactDescriptor(child uint8) ChildArtifactDescriptor {
 	}
 }
 
-func makeChildArtifactHeader(
-	p *Partitioner,
+func (p *Partitioner) makeChildArtifactHeader(
 	child uint8,
 	cut ChildArtifactSourceCut,
 	target int,

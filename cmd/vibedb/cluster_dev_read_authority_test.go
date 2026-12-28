@@ -160,7 +160,7 @@ func TestDevReadAuthorityRetainedPolicyIsExactAndFlagMismatchRefuses(t *testing.
 	resolved, err := resolveDevReadAuthority(devClusterOptions{
 		replicas: devClusterRF3, physicalNodes: devClusterPhysicalNodes3,
 	}, retained)
-	if err != nil || !resolved.readAuthority || !devReadAuthorityEqual(retained.ReadAuthority, newDevReadAuthority(true)) {
+	if err != nil || !resolved.readAuthority || !retained.ReadAuthority.equal(newDevReadAuthority(true)) {
 		t.Fatalf("omitted retained enabled policy = enabled=%t err=%v policy=%+v", resolved.readAuthority, err, retained.ReadAuthority)
 	}
 	if _, err := resolveDevReadAuthority(devClusterOptions{

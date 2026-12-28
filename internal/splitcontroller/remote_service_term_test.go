@@ -26,7 +26,7 @@ func TestWitnessFromAnEarlierTermIsAConflict(t *testing.T) {
 	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state),
 		SourceNode: rafttransport.NodeID{1}}
 	observed.SourceServing = raftservice.ServingState{Status: observed.SourceStatus}
-	target, err := remoteActionTarget(plan, observed, Action{Kind: ActionCatchUpTail})
+	target, err := plan.remoteActionTarget(observed, Action{Kind: ActionCatchUpTail})
 	if err != nil {
 		t.Fatal(err)
 	}

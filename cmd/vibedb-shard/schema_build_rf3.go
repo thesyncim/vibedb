@@ -137,7 +137,7 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.quiesced {
-		return resumeStoppedRF3SchemaBuild(state, operation, group)
+		return state.resumeStoppedBuild(operation, group)
 	}
 	if state.apply == nil {
 		return request, "", target, false, schemainstall.ErrConflict
@@ -212,14 +212,14 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 			record.SourceApplied, record.Target = current, rebased
 		}
 	}
-	request, err = rf3ResumedSchemaBuildRequest(state, group, record)
+	request, err = state.resumedBuildRequest(group, record)
 	if err != nil {
 		return schemainstall.BuildRequest{}, "", target, false, err
 	}
 	return request, record.SQL, record.Target, completed, nil
 }
 
-func rf3ResumedSchemaBuildRequest(state *rf3SchemaGeneration, group raftmember.GroupKey,
+func (state *rf3SchemaGeneration) resumedBuildRequest(group raftmember.GroupKey,
 	record sqldriver.ReplicatedSchemaDDLBuildRecord,
 ) (schemainstall.BuildRequest, error) {
 	request := schemainstall.BuildRequest{
@@ -235,10 +235,10 @@ func rf3ResumedSchemaBuildRequest(state *rf3SchemaGeneration, group raftmember.G
 	return request, err
 }
 
-// resumeStoppedRF3SchemaBuild answers for a member that stopped its source
+// resumeStoppedBuild answers for a member that stopped its source
 // generation for operation's committed successor but has not installed that
 // yet. The receipt lets a new coordinator repeat the activation.
-func resumeStoppedRF3SchemaBuild(state *rf3SchemaGeneration, operation [32]byte, group raftmember.GroupKey,
+func (state *rf3SchemaGeneration) resumeStoppedBuild(operation [32]byte, group raftmember.GroupKey,
 ) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
 	fail := func(err error) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
 		return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false,
@@ -256,7 +256,7 @@ func resumeStoppedRF3SchemaBuild(state *rf3SchemaGeneration, operation [32]byte,
 		return fail(err)
 	}
 	record.SourceRelationManifestDigest = transition.FromManifest
-	request, err := rf3ResumedSchemaBuildRequest(state, group, record)
+	request, err := state.resumedBuildRequest(group, record)
 	if err != nil {
 		return fail(err)
 	}

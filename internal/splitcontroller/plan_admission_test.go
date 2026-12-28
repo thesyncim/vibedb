@@ -34,10 +34,10 @@ func TestPlanAdmissionAuthenticatesCatalogAndPersistsCompactRestartWitness(t *te
 		t.Fatal(err)
 	}
 	lease := &RuntimeStoreLease{store: store}
-	if err = PersistPlanAdmission(lease, admission); err != nil {
+	if err = lease.PersistPlanAdmission(admission); err != nil {
 		t.Fatal(err)
 	}
-	if err = PersistPlanAdmission(lease, admission); err != nil {
+	if err = lease.PersistPlanAdmission(admission); err != nil {
 		t.Fatalf("exact retry: %v", err)
 	}
 	if err = store.Close(); err != nil {
@@ -101,13 +101,13 @@ func TestPlanAdmissionPersistsOneMonotonicPostPublicationRebind(t *testing.T) {
 	}
 	defer store.Close()
 	lease := &RuntimeStoreLease{store: store}
-	if err = PersistPlanAdmission(lease, first); err != nil {
+	if err = lease.PersistPlanAdmission(first); err != nil {
 		t.Fatal(err)
 	}
-	if err = PersistPlanAdmission(lease, second); err != nil {
+	if err = lease.PersistPlanAdmission(second); err != nil {
 		t.Fatal(err)
 	}
-	if err = PersistPlanAdmission(lease, first); !errors.Is(err, ErrPlanAdmission) {
+	if err = lease.PersistPlanAdmission(first); !errors.Is(err, ErrPlanAdmission) {
 		t.Fatalf("catalog admission downgrade err=%v", err)
 	}
 	state, present, err := store.Load(RuntimeStatePlanAdmission, 0)

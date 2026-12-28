@@ -144,7 +144,7 @@ func (a *childStageImageAccumulator) addWitness(
 		a.rows == math.MaxUint64 || a.bytes > math.MaxUint64-rowBytes {
 		return ErrChildStage
 	}
-	digest := childStageRowDigest(workspace, relation, multiRelation, key, valueBytes, valueDigest)
+	digest := workspace.rowDigest(relation, multiRelation, key, valueBytes, valueDigest)
 	addChildStageDigest(&a.root, digest)
 	a.rows++
 	a.bytes += rowBytes
@@ -169,15 +169,14 @@ func (a *childStageImageAccumulator) removeRelationWitness(
 	if a == nil || len(key) == 0 || valueBytes == 0 || a.rows == 0 || a.bytes < rowBytes {
 		return ErrChildStage
 	}
-	digest := childStageRowDigest(workspace, relation, multiRelation, key, valueBytes, valueDigest)
+	digest := workspace.rowDigest(relation, multiRelation, key, valueBytes, valueDigest)
 	subtractChildStageDigest(&a.root, digest)
 	a.rows--
 	a.bytes -= rowBytes
 	return nil
 }
 
-func childStageRowDigest(
-	workspace *childStageImageWorkspace,
+func (workspace *childStageImageWorkspace) rowDigest(
 	relation replication.RelationID,
 	multiRelation bool,
 	key []byte, valueBytes uint32,

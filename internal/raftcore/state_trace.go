@@ -18,10 +18,10 @@
 package raft
 
 import (
-	upstream "go.etcd.io/raft/v3"
 	"strconv"
 	"time"
 
+	upstream "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
@@ -88,7 +88,7 @@ type TracingMessage = upstream.TracingMessage
 type SingleConfChange = upstream.SingleConfChange
 type TracingConfChange = upstream.TracingConfChange
 
-func makeTracingState(r *raft) TracingState {
+func (r *raft) tracingState() TracingState {
 	hs := r.hardState()
 	return TracingState{
 		Term:   hs.GetTerm(),
@@ -129,25 +129,30 @@ type TraceLogger interface {
 	TraceEvent(*TracingEvent)
 }
 
-func traceEvent(evt stateMachineEventType, r *raft, m *raftpb.Message, prop map[string]any) {
+func (r *raft) traceEvent(evt stateMachineEventType, m *raftpb.Message, change *TracingConfChange) {
 	if r.traceLogger == nil {
 		return
 	}
 
-	r.traceLogger.TraceEvent(&TracingEvent{
-		Name:       evt.String(),
-		NodeID:     strconv.FormatUint(r.id, 10),
-		State:      makeTracingState(r),
-		LogSize:    r.raftLog.lastIndex(),
-		Conf:       [2][]string{formatConf(r.trk.Voters[0].Slice()), formatConf(r.trk.Voters[1].Slice())},
-		Role:       r.state.String(),
-		Message:    makeTracingMessage(m),
-		Properties: prop,
-	})
-}
-
-func traceNodeEvent(evt stateMachineEventType, r *raft) {
-	traceEvent(evt, r, nil, nil)
+	event := &TracingEvent{
+		Name:    evt.String(),
+		NodeID:  strconv.FormatUint(r.id, 10),
+		State:   r.tracingState(),
+		LogSize: r.raftLog.lastIndex(),
+		Conf:    [2][]string{formatConf(r.trk.Voters[0].Slice()), formatConf(r.trk.Voters[1].Slice())},
+		Role:    r.state.String(),
+		Message: makeTracingMessage(m),
+	}
+	// Properties is part of the upstream trace format. Build it only for
+	// events that carry a configuration change or append progress.
+	if change != nil {
+		event.Properties = map[string]any{"cc": change}
+	} else if evt == rsmSendAppendEntriesRequest && m.GetType() == raftpb.MsgApp {
+		if progress, ok := r.trk.Progress[m.GetFrom()]; ok {
+			event.Properties = map[string]any{"match": progress.Match, "next": progress.Next}
+		}
+	}
+	r.traceLogger.TraceEvent(event)
 }
 
 func formatConf(s []uint64) []string {
@@ -164,43 +169,46 @@ func formatConf(s []uint64) []string {
 
 // Use following helper functions to trace specific state and/or
 // transition at corresponding code lines
-func traceInitState(r *raft) {
+func (r *raft) traceInitState() {
 	if r.traceLogger == nil {
 		return
 	}
 
-	traceNodeEvent(rsmInitState, r)
+	r.traceEvent(rsmInitState, nil, nil)
 }
 
-func traceReady(r *raft) {
-	traceNodeEvent(rsmReady, r)
+func (r *raft) traceReady() {
+	r.traceEvent(rsmReady, nil, nil)
 }
 
-func traceCommit(r *raft) {
-	traceNodeEvent(rsmCommit, r)
+func (r *raft) traceCommit() {
+	r.traceEvent(rsmCommit, nil, nil)
 }
 
-func traceReplicate(r *raft, es ...*raftpb.Entry) {
+func (r *raft) traceReplicate(es ...*raftpb.Entry) {
 	for i := range es {
 		if es[i].GetType() == raftpb.EntryNormal {
-			traceNodeEvent(rsmReplicate, r)
+			r.traceEvent(rsmReplicate, nil, nil)
 		}
 	}
 }
 
-func traceBecomeFollower(r *raft) {
-	traceNodeEvent(rsmBecomeFollower, r)
+func (r *raft) traceBecomeFollower() {
+	r.traceEvent(rsmBecomeFollower, nil, nil)
 }
 
-func traceBecomeCandidate(r *raft) {
-	traceNodeEvent(rsmBecomeCandidate, r)
+func (r *raft) traceBecomeCandidate() {
+	r.traceEvent(rsmBecomeCandidate, nil, nil)
 }
 
-func traceBecomeLeader(r *raft) {
-	traceNodeEvent(rsmBecomeLeader, r)
+func (r *raft) traceBecomeLeader() {
+	r.traceEvent(rsmBecomeLeader, nil, nil)
 }
 
-func traceChangeConfEvent(cci raftpb.ConfChangeI, r *raft) {
+func (r *raft) traceChangeConfEvent(cci raftpb.ConfChangeI) {
+	if r.traceLogger == nil {
+		return
+	}
 	cc2 := cci.AsV2()
 	cc := &TracingConfChange{
 		Changes: []SingleConfChange{},
@@ -230,12 +238,10 @@ func traceChangeConfEvent(cci raftpb.ConfChangeI, r *raft) {
 		return
 	}
 
-	p := map[string]any{}
-	p["cc"] = cc
-	traceEvent(rsmChangeConf, r, nil, p)
+	r.traceEvent(rsmChangeConf, nil, cc)
 }
 
-func traceConfChangeEvent(cfg tracker.Config, r *raft) {
+func (r *raft) traceConfChangeEvent(cfg tracker.Config) {
 	if r.traceLogger == nil {
 		return
 	}
@@ -245,30 +251,17 @@ func traceConfChangeEvent(cfg tracker.Config, r *raft) {
 		NewConf: formatConf(cfg.Voters[0].Slice()),
 	}
 
-	p := map[string]any{}
-	p["cc"] = cc
-	traceEvent(rsmApplyConfChange, r, nil, p)
+	r.traceEvent(rsmApplyConfChange, nil, cc)
 }
 
-func traceSendMessage(r *raft, m *raftpb.Message) {
+func (r *raft) traceSendMessage(m *raftpb.Message) {
 	if r.traceLogger == nil {
 		return
 	}
 
-	var prop map[string]any
-
 	var evt stateMachineEventType
 	switch m.GetType() {
-	case raftpb.MsgApp:
-		evt = rsmSendAppendEntriesRequest
-		if p, exist := r.trk.Progress[m.GetFrom()]; exist {
-			prop = map[string]any{
-				"match": p.Match,
-				"next":  p.Next,
-			}
-		}
-
-	case raftpb.MsgHeartbeat, raftpb.MsgSnap:
+	case raftpb.MsgApp, raftpb.MsgHeartbeat, raftpb.MsgSnap:
 		evt = rsmSendAppendEntriesRequest
 	case raftpb.MsgAppResp, raftpb.MsgHeartbeatResp:
 		evt = rsmSendAppendEntriesResponse
@@ -280,10 +273,10 @@ func traceSendMessage(r *raft, m *raftpb.Message) {
 		return
 	}
 
-	traceEvent(evt, r, m, prop)
+	r.traceEvent(evt, m, nil)
 }
 
-func traceReceiveMessage(r *raft, m *raftpb.Message) {
+func (r *raft) traceReceiveMessage(m *raftpb.Message) {
 	if r.traceLogger == nil {
 		return
 	}
@@ -303,5 +296,5 @@ func traceReceiveMessage(r *raft, m *raftpb.Message) {
 	}
 
 	time.Sleep(time.Millisecond) // sleep 1ms to reduce time shift impact accross node
-	traceEvent(evt, r, m, nil)
+	r.traceEvent(evt, m, nil)
 }

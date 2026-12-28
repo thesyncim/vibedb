@@ -100,7 +100,7 @@ func writeNativeDataResponseDirect(
 	response *nativeDataWireResponse,
 	scratch *nativeDataResponseScratch,
 ) error {
-	if out == nil || scratch == nil || !validNativeDataResponse(response) {
+	if out == nil || scratch == nil || !response.valid() {
 		return errInvalidNativeDataResponse
 	}
 	prefix := scratch.prefix[:0]
@@ -144,7 +144,7 @@ func writeNativeDataResponseDirect(
 	return writeNativeResponseBytes(out, suffix)
 }
 
-func validNativeDataResponse(response *nativeDataWireResponse) bool {
+func (response *nativeDataWireResponse) valid() bool {
 	if response == nil ||
 		(response.HasRequest && response.RequestID == (replication.ID128{})) {
 		return false

@@ -53,7 +53,7 @@ func TestGatewayBackupRequestUsesDedicatedAuthorityAndCanonicalResponse(t *testi
 		Cursor: [8]uint64{3}, Proof: sha256.Sum256([]byte("export")),
 	}, certificate: clusterbackup.Certificate{Digest: certificateDigest}}
 	request := serveRequest{Op: "backup", BackupID: hex.EncodeToString(operation[:]), AllowPartialTransactions: true}
-	if capability := serveRequestCapability(&request); capability != serviceauthz.CapabilityBackup {
+	if capability := request.capability(); capability != serviceauthz.CapabilityBackup {
 		t.Fatalf("capability=%v", capability)
 	}
 	response := executeGatewayBackup(context.Background(), operator, request)

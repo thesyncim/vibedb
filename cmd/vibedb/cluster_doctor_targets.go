@@ -48,7 +48,7 @@ func publishDevDoctorEndpoints(root string, metrics []string) error {
 	return replaceDevFile(path, append(raw, '\n'))
 }
 
-func resolveDoctorTargets(opts *doctorOptions) ([]doctorTarget, error) {
+func (opts *doctorOptions) resolveTargets() ([]doctorTarget, error) {
 	hasTLS := opts.caCert != "" || opts.clientCert != "" || opts.clientKey != ""
 	defaultScheme := "http"
 	if hasTLS {

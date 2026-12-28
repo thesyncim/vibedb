@@ -315,7 +315,7 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 		len(merged) >= peerLimit(registry.limits) {
 		return ErrRegistryBound
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	if next.physical == nil {
 		next.physical = make(map[NodeID]PhysicalPeer)
 	}
@@ -473,7 +473,7 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		if intent.DirectoryRevision != registry.currentDirectoryRevision(current) {
 			return ErrPeerConflict
 		}
-		next := cloneDynamicEnrollment(current)
+		next := current.clone()
 		if next.physical == nil {
 			next.physical = make(map[NodeID]PhysicalPeer)
 		}
@@ -541,7 +541,7 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		len(merged) >= peerLimit(registry.limits) {
 		return ErrRegistryBound
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	if successor {
 		// The authenticated successor names the exact current RF3. Older
 		// mappings and their one previous handoff have no remaining role.
@@ -806,7 +806,7 @@ func (registry *StaticRegistry) installGroup(
 	}
 	view := &authorityView{version: version, roles: roles, roleList: buildRoleList(roles)}
 	if grant != (membershipgrant.Grant{}) {
-		if grant.Group != group || !grantFitsCommittedCut(view, grant) {
+		if grant.Group != group || !view.grantFitsCommittedCut(grant) {
 			return ErrReplicaSet
 		}
 		var initial [3]membershipgrant.RosterMember
@@ -829,7 +829,7 @@ func (registry *StaticRegistry) installGroup(
 		view.grant = grant
 	}
 	slices.SortFunc(detached, compareMembers)
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	for _, member := range detached {
 		next.nodes[memberKey{group: group, memberID: member.MemberID}] = memberRecord{node: member.Node, revision: 1}
 		next.members[nodeKey{group: group, node: member.Node}] = member.MemberID
@@ -880,7 +880,7 @@ func (registry *StaticRegistry) RemoveGroup(
 	if current == nil || current.authorities[group] == nil {
 		return ErrGroupNotFound
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	removed := 0
 	for key := range next.nodes {
 		if key.group == group {

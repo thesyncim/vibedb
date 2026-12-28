@@ -46,11 +46,11 @@ func TestBoundPlanAdmissionRebindsOnePublishedCatalogGeneration(t *testing.T) {
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := remoteActionTarget(plan, observed, action)
+	target, err := plan.remoteActionTarget(observed, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,11 +123,11 @@ func TestDynamicShardActionGrantAppearsOnlyThroughBoundAdmission(t *testing.T) {
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := remoteActionTarget(plan, observed, action)
+	target, err := plan.remoteActionTarget(observed, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,11 +182,11 @@ func TestBoundPlanAdmissionRollsBackAllPreparedExecutorsBeforeVisibility(t *test
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := remoteActionTarget(plan, observed, action)
+	target, err := plan.remoteActionTarget(observed, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,12 +241,12 @@ func TestSourceActionGrantTargetsOnlyTheEvidenceOwner(t *testing.T) {
 	// Every source action, BuildArtifacts included, names the member whose
 	// cut the decision read: the split's evidence owner.
 	for _, kind := range []ActionKind{ActionStartCapture, ActionBuildArtifacts, ActionCatchUpTail, ActionSealSource, ActionCertifyCutover} {
-		target, err := remoteActionTarget(plan, observed, Action{Kind: kind})
+		target, err := plan.remoteActionTarget(observed, Action{Kind: kind})
 		if err != nil || target.Member != 2 {
 			t.Fatalf("action %d target=%+v err=%v", kind, target, err)
 		}
 	}
-	local, err := remoteActionTarget(plan, observed, Action{Kind: ActionBuildArtifacts})
+	local, err := plan.remoteActionTarget(observed, Action{Kind: ActionBuildArtifacts})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -148,10 +148,9 @@ func TestReceiptExchangeCancelJoinsIO(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	b := receiptBuffers.Get().(*receiptLookupBuffers)
+	b := receiptBuffers.Get()
 	defer receiptBuffers.Put(b)
 	b.conn = &splitReceiptTestConn{Conn: client}
-	defer func() { b.conn = nil }()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result := make(chan bool, 1)

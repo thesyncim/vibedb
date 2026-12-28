@@ -127,7 +127,7 @@ func validDevReadAuthority(config devReadAuthority) bool {
 	return true
 }
 
-func devReadAuthorityEqual(left, right *devReadAuthority) bool {
+func (left *devReadAuthority) equal(right *devReadAuthority) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
@@ -136,7 +136,7 @@ func devReadAuthorityEqual(left, right *devReadAuthority) bool {
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftRaw, rightRaw)
 }
 
-func cloneDevReadAuthority(config *devReadAuthority) *devReadAuthority {
+func (config *devReadAuthority) clone() *devReadAuthority {
 	if config == nil {
 		return nil
 	}
@@ -180,7 +180,7 @@ func validateDevReadAuthorityFields(fields devManifestFieldMap, expected *devRea
 	if err := vibejson.Unmarshal(encoded, &actual); err != nil {
 		return errors.Join(errDevCluster, err)
 	}
-	if expected == nil || !validDevReadAuthority(actual) || !devReadAuthorityEqual(&actual, expected) {
+	if expected == nil || !validDevReadAuthority(actual) || !actual.equal(expected) {
 		return fmt.Errorf("%w: prepared artifact read authority differs from cluster policy", errDevCluster)
 	}
 	return nil

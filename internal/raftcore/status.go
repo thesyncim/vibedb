@@ -24,7 +24,7 @@ import (
 type Status = upstream.Status
 type BasicStatus = upstream.BasicStatus
 
-func getProgressCopy(r *raft) map[uint64]tracker.Progress {
+func (r *raft) progressCopy() map[uint64]tracker.Progress {
 	m := make(map[uint64]tracker.Progress)
 	r.trk.Visit(func(id uint64, pr *tracker.Progress) {
 		p := *pr
@@ -36,7 +36,7 @@ func getProgressCopy(r *raft) map[uint64]tracker.Progress {
 	return m
 }
 
-func getBasicStatus(r *raft) BasicStatus {
+func (r *raft) basicStatus() BasicStatus {
 	s := BasicStatus{
 		ID:             r.id,
 		LeadTransferee: r.leadTransferee,
@@ -47,12 +47,12 @@ func getBasicStatus(r *raft) BasicStatus {
 	return s
 }
 
-// getStatus gets a copy of the current raft status.
-func getStatus(r *raft) Status {
+// status gets a copy of the current raft status.
+func (r *raft) status() Status {
 	var s Status
-	s.BasicStatus = getBasicStatus(r)
+	s.BasicStatus = r.basicStatus()
 	if s.RaftState == StateLeader {
-		s.Progress = getProgressCopy(r)
+		s.Progress = r.progressCopy()
 	}
 	s.Config = r.trk.Config.Clone()
 	return s

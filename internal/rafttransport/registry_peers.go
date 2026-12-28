@@ -214,7 +214,7 @@ func (registry *StaticRegistry) peerReplicates(node NodeID) bool {
 			return false
 		}
 		view, ok := registry.currentAuthority(key.group)
-		return ok && replicationRole(view, key.memberID) != MemberEnrolled
+		return ok && view.replicationRole(key.memberID) != MemberEnrolled
 	}
 	for key, record := range registry.nodes {
 		if active(key, record) {
@@ -273,7 +273,7 @@ func (registry *StaticRegistry) RetirePhysicalPeer(
 	if registry.peerInUse(proof.NodeID) {
 		return ErrPeerInUse
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	retired := peer
 	retired.State = PeerRetired
 	next.physical[proof.NodeID] = retired
@@ -326,7 +326,7 @@ func (registry *StaticRegistry) ForgetRetiredPeer(proof PeerRetirementProof) err
 	if registry.peerInUse(proof.NodeID) {
 		return ErrPeerInUse
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	delete(next.physical, proof.NodeID)
 	if _, immutable := registry.physical[proof.NodeID]; immutable {
 		next.purgedPhysical[proof.NodeID] = struct{}{}
@@ -376,7 +376,7 @@ func (registry *StaticRegistry) CompleteRosterHandoff(
 	if registry.groupHasPendingEnrollment(proof.Group, current) {
 		return ErrEnrollmentConflict
 	}
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	delete(next.legacyDigests, proof.Group)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	registry.publishDynamic(next)
@@ -437,7 +437,7 @@ func (registry *StaticRegistry) RetireMember(
 		return ErrEnrollmentConflict
 	}
 
-	next := cloneDynamicEnrollment(current)
+	next := current.clone()
 	if _, already := next.retiredMembers[key]; already {
 		if len(commit) == 1 && commit[0] != nil {
 			return commit[0]()

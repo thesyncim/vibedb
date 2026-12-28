@@ -140,7 +140,7 @@ func (registry *DynamicSplitData) OpenSplitArtifact(
 		return nil, ErrRemoteExecution
 	}
 	plan, actions, lease := entry.plan, entry.source, entry.sourceLease
-	artifacts, err := loadObservedArtifacts(lease)
+	artifacts, err := lease.loadObservedArtifacts()
 	if err != nil || artifacts == nil || int(identity.Child) >= len(artifacts.Children) {
 		return nil, errors.Join(ErrRemoteExecution, err)
 	}
@@ -163,7 +163,7 @@ func (registry *DynamicSplitData) ResolveSplitTail(
 		return TailStreamResolvedTarget{}, ErrTailStreamControl
 	}
 	plan, actions, lease := entry.plan, entry.children[child], entry.childLeases[child]
-	artifacts, err := loadObservedArtifacts(lease)
+	artifacts, err := lease.loadObservedArtifacts()
 	if err != nil || artifacts == nil {
 		return TailStreamResolvedTarget{}, errors.Join(ErrTailStreamControl, err)
 	}

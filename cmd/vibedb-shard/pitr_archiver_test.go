@@ -624,14 +624,17 @@ func TestLegacyServeRefusesPITRFlags(t *testing.T) {
 	}
 }
 
-func TestStripRF3RuntimeOpsClearsPITRForManifestReload(t *testing.T) {
-	m := rf3Manifest{
-		PITR: &rf3PITRConfig{
-			Store: pitr.StoreConfig{ArchiveDir: "/tmp/pitr"},
-		},
+func TestRF3ReloadIgnoresPITRRuntimeConfig(t *testing.T) {
+	next, err := parseRF3Manifest([]byte(canonicalRF3Manifest))
+	if err != nil {
+		t.Fatal(err)
 	}
-	stripped := stripRF3RuntimeOps(m)
-	if stripped.PITR != nil {
-		t.Fatalf("expected stripRF3RuntimeOps to clear PITR runtime config, got %+v", stripped.PITR)
+	current := next
+	current.PITR = &rf3PITRConfig{Store: pitr.StoreConfig{ArchiveDir: "/tmp/pitr"}}
+	if err := validateRF3GroupTransition(current, next); err != nil {
+		t.Fatalf("reload with process-only PITR settings: %v", err)
+	}
+	if current.PITR == nil {
+		t.Fatal("reload cleared the active PITR configuration")
 	}
 }

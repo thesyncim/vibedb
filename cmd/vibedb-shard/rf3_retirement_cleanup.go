@@ -17,7 +17,7 @@ type rf3RetiredDonors interface {
 // Called only after the action journal and serialized owner have authorized
 // and closed this exact source. Schema evolution does not change its physical
 // identity, while a replacement member must keep its own service inventory.
-func rf3ReplicaRetirementCleanup(schemas *rf3SchemaActivator, donors rf3RetiredDonors, serving *atomic.Int64, native ...*rf3NativeAuthorities) func(context.Context, replicaaction.Request) error {
+func (schemas *rf3SchemaActivator) replicaRetirementCleanup(donors rf3RetiredDonors, serving *atomic.Int64, native ...*rf3NativeAuthorities) func(context.Context, replicaaction.Request) error {
 	var serial sync.Mutex
 	return func(ctx context.Context, request replicaaction.Request) error {
 		if ctx == nil || schemas == nil || request.Kind != replicaaction.SourceRetirement {

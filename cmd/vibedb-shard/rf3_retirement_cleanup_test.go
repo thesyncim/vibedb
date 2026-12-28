@@ -41,7 +41,7 @@ func TestRF3RetirementCleanupWithdrawsOnlyExactLiveInventory(t *testing.T) {
 	donors := new(retirementDonorProbe)
 	var serving atomic.Int64
 	serving.Store(2)
-	cleanup := rf3ReplicaRetirementCleanup(schemas, donors, &serving)
+	cleanup := schemas.replicaRetirementCleanup(donors, &serving)
 	for _, mutate := range []func(*replicaaction.Request){
 		func(r *replicaaction.Request) { r.Fence.MemberID++ }, func(r *replicaaction.Request) { r.Fence.StoreID[0]++ },
 		func(r *replicaaction.Request) { r.Fence.NodeIncarnation++ }, func(r *replicaaction.Request) { r.Fence.AllocationGeneration++ },
@@ -90,7 +90,7 @@ func TestRF3RetirementCleanupAfterClosedSourceMatchesStorageIdentity(t *testing.
 	schemas := &rf3SchemaActivator{groups: map[raftmember.GroupKey]*rf3SchemaGeneration{identity.Group: {identity: identity}}}
 	var serving atomic.Int64
 	serving.Store(1)
-	cleanup := rf3ReplicaRetirementCleanup(schemas, nil, &serving)
+	cleanup := schemas.replicaRetirementCleanup(nil, &serving)
 	request := replicaaction.Request{Kind: replicaaction.SourceRetirement, Fence: raftservice.ServingFence{
 		Group: identity.Group, MemberID: 2, StoreID: identity.StoreID, AllocationGeneration: 4}}
 	foreign := request
@@ -112,7 +112,7 @@ func TestRF3RetirementCleanupRetriesFailedDonorClose(t *testing.T) {
 	donors := &retirementDonorProbe{err: errors.New("export close failed")}
 	var serving atomic.Int64
 	serving.Store(1)
-	cleanup := rf3ReplicaRetirementCleanup(schemas, donors, &serving)
+	cleanup := schemas.replicaRetirementCleanup(donors, &serving)
 	request := replicaaction.Request{Kind: replicaaction.SourceRetirement, Fence: raftservice.ServingFence{Group: identity.Group, MemberID: 2, StoreID: identity.StoreID, AllocationGeneration: 4, NodeIncarnation: 5}}
 	if err := cleanup(context.Background(), request); !errors.Is(err, donors.err) {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestRF3RetirementAfterCompletedLearnerColdRecovery(t *testing.T) {
 	}}
 	var serving atomic.Int64
 	serving.Store(2)
-	cleanup := rf3ReplicaRetirementCleanup(schemas, runtime, &serving)
+	cleanup := schemas.replicaRetirementCleanup(runtime, &serving)
 	request := replicaaction.Request{Kind: replicaaction.SourceRetirement, Fence: raftservice.ServingFence{
 		Group: identity.Group, MemberID: identity.MemberID, StoreID: identity.StoreID,
 		AllocationGeneration: identity.AllocationGeneration, NodeIncarnation: identity.NodeIncarnation}}
@@ -181,7 +181,7 @@ func TestRF3RetirementAfterCompletedLearnerColdRecovery(t *testing.T) {
 	if len(learner.services) != 0 || serving.Load() != 1 {
 		t.Fatalf("retired learner retained: services=%d serving=%d", len(learner.services), serving.Load())
 	}
-	directory, err := newRF3CapacitySourceDirectory(schemas, nil,
+	directory, err := schemas.newCapacitySourceDirectory(nil,
 		func(context.Context) (replicacontrol.NodeCapacity, error) { return replicacontrol.NodeCapacity{}, nil }, nil)
 	if err != nil {
 		t.Fatal(err)

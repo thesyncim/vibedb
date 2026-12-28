@@ -60,7 +60,7 @@ type RawNode struct {
 func NewRawNode(config *Config) (*RawNode, error) {
 	r := newRaft(config)
 	r.recycle = config.AsyncStorageWrites
-	r.raftLog.unstable.syncReuse = !config.AsyncStorageWrites && !StateTraceDeployed
+	r.raftLog.unstable.syncReuse = !config.AsyncStorageWrites && !r.tracing()
 	rn := &RawNode{
 		raft: r,
 	}
@@ -75,7 +75,7 @@ func NewRawNode(config *Config) (*RawNode, error) {
 
 func (rn *RawNode) nextHardState(r *raft) *pb.HardState {
 	var slot *hardStateSlab
-	if rn.asyncStorageWrites || StateTraceDeployed {
+	if rn.asyncStorageWrites || r.tracing() {
 		slot = new(hardStateSlab)
 	} else {
 		slot = &rn.hardStateSlots[rn.hardStateIdx&1]
@@ -177,12 +177,12 @@ func (rn *RawNode) readyWithoutAccept() Ready {
 	if rn.asyncStorageWrites {
 		// If async storage writes are enabled, enqueue messages to
 		// local storage threads, where applicable.
-		if needStorageAppendMsg(r, rd) {
-			m := newStorageAppendMsg(r, rd)
+		if r.needStorageAppendMsg(rd) {
+			m := r.newStorageAppendMsg(rd)
 			rd.Messages = append(rd.Messages, m)
 		}
 		if needStorageApplyMsg(rd) {
-			m := newStorageApplyMsg(r, rd)
+			m := r.newStorageApplyMsg(rd)
 			rd.Messages = append(rd.Messages, m)
 		}
 	} else {
@@ -211,7 +211,7 @@ func MustSync(st, prevst *pb.HardState, entsnum int) bool {
 	return entsnum != 0 || st.GetVote() != prevst.GetVote() || st.GetTerm() != prevst.GetTerm()
 }
 
-func needStorageAppendMsg(r *raft, rd Ready) bool {
+func (r *raft) needStorageAppendMsg(rd Ready) bool {
 	// Return true if log entries, hard state, or a snapshot need to be written
 	// to stable storage. Also return true if any messages are contingent on all
 	// prior MsgStorageAppend being processed.
@@ -221,7 +221,7 @@ func needStorageAppendMsg(r *raft, rd Ready) bool {
 		len(r.msgsAfterAppend) > 0
 }
 
-func needStorageAppendRespMsg(r *raft, rd Ready) bool {
+func (r *raft) needStorageAppendRespMsg(rd Ready) bool {
 	// Return true if raft needs to hear about stabilized entries or an applied
 	// snapshot. See the comment in newStorageAppendRespMsg, which explains why
 	// we check hasNextOrInProgressUnstableEnts instead of len(rd.Entries) > 0.
@@ -234,7 +234,7 @@ func needStorageAppendRespMsg(r *raft, rd Ready) bool {
 // state, and apply a snapshot. The message also carries a set of responses
 // that should be delivered after the rest of the message is processed. Used
 // with AsyncStorageWrites.
-func newStorageAppendMsg(r *raft, rd Ready) *pb.Message {
+func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
 	s := new(msgSlab)
 	s.from = r.id
 	s.msg = pb.Message{
@@ -255,14 +255,14 @@ func newStorageAppendMsg(r *raft, rd Ready) *pb.Message {
 		s.msg.Snapshot = rd.Snapshot
 	}
 	s.msg.Responses = r.msgsAfterAppend
-	if needStorageAppendRespMsg(r, rd) {
-		resp := newStorageAppendRespMsgInto(new(msgSlab), r, rd)
+	if r.needStorageAppendRespMsg(rd) {
+		resp := new(msgSlab).storageAppendResponse(r, rd)
 		s.msg.Responses = append(s.msg.GetResponses(), resp)
 	}
 	return &s.msg
 }
 
-func newStorageAppendRespMsgInto(s *msgSlab, r *raft, rd Ready) *pb.Message {
+func (s *msgSlab) storageAppendResponse(r *raft, rd Ready) *pb.Message {
 	s.to = r.id
 	s.term = r.Term
 	s.msg = pb.Message{
@@ -287,7 +287,7 @@ func newStorageAppendRespMsgInto(s *msgSlab, r *raft, rd Ready) *pb.Message {
 func needStorageApplyMsg(rd Ready) bool     { return len(rd.CommittedEntries) > 0 }
 func needStorageApplyRespMsg(rd Ready) bool { return needStorageApplyMsg(rd) }
 
-func newStorageApplyMsg(r *raft, rd Ready) *pb.Message {
+func (r *raft) newStorageApplyMsg(rd Ready) *pb.Message {
 	ents := rd.CommittedEntries
 	s := new(msgSlab)
 	s.from = r.id
@@ -297,12 +297,12 @@ func newStorageApplyMsg(r *raft, rd Ready) *pb.Message {
 		From:      &s.from,
 		Term:      &ptrZeroU64,
 		Entries:   ents,
-		Responses: []*pb.Message{newStorageApplyRespMsgInto(new(msgSlab), r, ents)},
+		Responses: []*pb.Message{new(msgSlab).storageApplyResponse(r, ents)},
 	}
 	return &s.msg
 }
 
-func newStorageApplyRespMsgInto(s *msgSlab, r *raft, ents []*pb.Entry) *pb.Message {
+func (s *msgSlab) storageApplyResponse(r *raft, ents []*pb.Entry) *pb.Message {
 	s.to = r.id
 	s.msg = pb.Message{
 		Type:    &ptrMsgStorageApplyResp,
@@ -339,12 +339,12 @@ func (rn *RawNode) acceptReady(rd Ready) {
 				rn.stepsOnAdvance = append(rn.stepsOnAdvance, m)
 			}
 		}
-		if needStorageAppendRespMsg(rn.raft, rd) {
-			m := newStorageAppendRespMsgInto(&rn.appendRespBox, rn.raft, rd)
+		if rn.raft.needStorageAppendRespMsg(rd) {
+			m := rn.appendRespBox.storageAppendResponse(rn.raft, rd)
 			rn.stepsOnAdvance = append(rn.stepsOnAdvance, m)
 		}
 		if needStorageApplyRespMsg(rd) {
-			m := newStorageApplyRespMsgInto(&rn.applyRespBox, rn.raft, rd.CommittedEntries)
+			m := rn.applyRespBox.storageApplyResponse(rn.raft, rd.CommittedEntries)
 			rn.stepsOnAdvance = append(rn.stepsOnAdvance, m)
 		}
 	}
@@ -363,7 +363,7 @@ func (rn *RawNode) acceptReady(rd Ready) {
 		rn.raft.raftLog.acceptApplying(index, entsSize(ents), rn.applyUnstableEntries())
 	}
 
-	traceReady(rn.raft)
+	rn.raft.traceReady()
 }
 
 // applyUnstableEntries returns whether entries are allowed to be applied once
@@ -442,14 +442,14 @@ func (rn *RawNode) Advance(_ Ready) {
 // Status returns the current status of the given group. This allocates, see
 // BasicStatus and WithProgress for allocation-friendlier choices.
 func (rn *RawNode) Status() Status {
-	status := getStatus(rn.raft)
+	status := rn.raft.status()
 	return status
 }
 
 // BasicStatus returns a BasicStatus. Notably this does not contain the
 // Progress map; see WithProgress for an allocation-free way to inspect it.
 func (rn *RawNode) BasicStatus() BasicStatus {
-	return getBasicStatus(rn.raft)
+	return rn.raft.basicStatus()
 }
 
 // ScalarStatus holds the fixed-width fields of BasicStatus without allocating

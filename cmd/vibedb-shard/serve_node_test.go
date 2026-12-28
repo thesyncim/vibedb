@@ -174,13 +174,13 @@ func TestRF3EmbeddedGatewayPeersAllowGlobalRosterSuperset(t *testing.T) {
 func TestServeNodeReloadConfigurationUsesProductionManifestPath(t *testing.T) {
 	manifest := new(rf3Manifest)
 	const path = "/srv/vibedb/node.vibejson"
-	stop := configureRF3ManifestReload(manifest, path, true)
+	stop := manifest.configureReload(path, true)
 	defer stop()
 	if manifest.reloadPath != path || manifest.reloadSignals == nil {
 		t.Fatalf("reload configuration = path %q channel %v", manifest.reloadPath, manifest.reloadSignals)
 	}
 	withoutReload := new(rf3Manifest)
-	if stop := configureRF3ManifestReload(withoutReload, path, false); withoutReload.reloadPath != "" || withoutReload.reloadSignals != nil {
+	if stop := withoutReload.configureReload(path, false); withoutReload.reloadPath != "" || withoutReload.reloadSignals != nil {
 		stop()
 		t.Fatalf("disabled reload unexpectedly configured: path %q channel %v", withoutReload.reloadPath, withoutReload.reloadSignals)
 	} else {

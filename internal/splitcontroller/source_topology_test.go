@@ -55,7 +55,7 @@ func newSourceTopologyFixture(t *testing.T) sourceTopologyFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requests, execution, err := buildRemoteExecution(plan, observed, action, 3, false)
+	requests, execution, err := plan.buildRemoteExecution(observed, action, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,10 +173,10 @@ func TestSourceTopologyCaptureGeometryAndPhase(t *testing.T) {
 		}
 		return v
 	}
-	if !validSourceTopologyCommand(f.plan, f.observed, payload, ActionStartCapture, view(f.command)) {
+	if !f.plan.validSourceTopologyCommand(f.observed, payload, ActionStartCapture, view(f.command)) {
 		t.Fatal("valid capture denied")
 	}
-	if validSourceTopologyCommand(f.plan, f.observed, payload, ActionBuildArtifacts, view(f.command)) {
+	if f.plan.validSourceTopologyCommand(f.observed, payload, ActionBuildArtifacts, view(f.command)) {
 		t.Fatal("capture outside committed phase")
 	}
 	other := *f.plan
@@ -186,7 +186,7 @@ func TestSourceTopologyCaptureGeometryAndPhase(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.command.SplitCaptureActivation = wrong
-	if validSourceTopologyCommand(f.plan, f.observed, payload, ActionStartCapture, view(f.command)) {
+	if f.plan.validSourceTopologyCommand(f.observed, payload, ActionStartCapture, view(f.command)) {
 		t.Fatal("foreign capture geometry")
 	}
 }
@@ -411,17 +411,17 @@ func testSourceTopologyPruneAuthorityWithCertificate(t *testing.T, plan *Plan, c
 	}
 	payload := remoteStepPayload{Catalog: plan.next, CatalogDigest: digest}
 	observed := Observation{Catalog: published, Certificate: &cutover}
-	if !validSourceTopologyPruneCertificate(plan, payload, observed, certificate) {
+	if !plan.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 		t.Fatal("valid committed prune certificate rejected")
 	}
 	payload.CatalogDigest[0]++
-	if validSourceTopologyPruneCertificate(plan, payload, observed, certificate) {
+	if plan.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 		t.Fatal("prune borrowed another catalog drain")
 	}
 	payload.CatalogDigest = digest
 	other := *plan
 	other.children[other.retained].Range.Start[0]++
-	if validSourceTopologyPruneCertificate(&other, payload, observed, certificate) {
+	if other.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 		t.Fatal("prune retained geometry widened")
 	}
 	testGlobalIndexRetainedPruneAuthorityWithCertificate(t, plan, cutover)

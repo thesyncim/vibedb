@@ -62,7 +62,7 @@ func buildNativeSQLBatchReadRequest(
 	}, nil
 }
 
-func validateNativeSQLBatchResponse(response *nativeSQLBatchWireResponse) error {
+func (response *nativeSQLBatchWireResponse) validate() error {
 	if response == nil || response.Result == nil || response.Expected <= 0 ||
 		response.Maximum == 0 || response.Result.Count() != response.Expected ||
 		len(response.Result.Packed) == 0 || len(response.Result.Observations) == 0 {
@@ -159,7 +159,7 @@ func writeNativeSQLBatchResponse(
 		return errInvalidNativeSQLBatchResponse
 	}
 	if response.bytes == 0 {
-		if err := validateNativeSQLBatchResponse(response); err != nil {
+		if err := response.validate(); err != nil {
 			return err
 		}
 	}

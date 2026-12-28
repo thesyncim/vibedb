@@ -43,7 +43,7 @@ func routeRemoteActionWave(ctx context.Context, plan *Plan, observed Observation
 	if router == nil {
 		return ErrRemoteExecution
 	}
-	requests, _, err := buildRemoteExecution(plan, observed, action, 1, allChildren)
+	requests, _, err := plan.buildRemoteExecution(observed, action, 1, allChildren)
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 			return err
 		}
 		if record.ExecutionSettled {
-			_, candidate, err := buildRemoteExecution(plan, observed, action, record.ExecutionRevision, allChildren)
+			_, candidate, err := plan.buildRemoteExecution(observed, action, record.ExecutionRevision, allChildren)
 			if err != nil {
 				return err
 			}
@@ -86,7 +86,7 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 		next := record
 		next.Revision++
 		next.ExecutionRevision, next.ExecutionSettled = next.Revision, false
-		requests, next.Execution, err = buildRemoteExecution(plan, observed, action, next.ExecutionRevision, allChildren)
+		requests, next.Execution, err = plan.buildRemoteExecution(observed, action, next.ExecutionRevision, allChildren)
 		if err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 	return settleReplicatedOperationPublish(ctx, journal, record.Revision, next)
 }
 
-func buildRemoteExecution(plan *Plan, observed Observation, action Action, revision uint64, allChildren bool) ([]shardcontrol.Request, []byte, error) {
+func (plan *Plan) buildRemoteExecution(observed Observation, action Action, revision uint64, allChildren bool) ([]shardcontrol.Request, []byte, error) {
 	var targets []ShardActionTarget
 	if allChildren && remoteActionTargetsChild(action.Kind) {
 		target, found := plan.Target(action.Child)
@@ -141,14 +141,14 @@ func buildRemoteExecution(plan *Plan, observed Observation, action Action, revis
 			return nil, nil, ErrRemoteExecution
 		}
 		for _, replica := range target.Replicas {
-			destination, err := remoteActionTargetForChildReplica(plan, action.Child, replica)
+			destination, err := plan.remoteActionTargetForChildReplica(action.Child, replica)
 			if err != nil {
 				return nil, nil, err
 			}
 			targets = append(targets, destination)
 		}
 	} else {
-		target, err := remoteActionTarget(plan, observed, action)
+		target, err := plan.remoteActionTarget(observed, action)
 		if err != nil {
 			return nil, nil, err
 		}

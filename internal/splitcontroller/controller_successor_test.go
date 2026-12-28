@@ -32,7 +32,7 @@ func detachFlowObservation(observed Observation) Observation {
 	detached.Prune = cloneObservationPointer(observed.Prune)
 	for child := range observed.Stages {
 		detached.Stages[child] = cloneObservationPointer(observed.Stages[child])
-		detached.Children[child] = cloneChildPlanRuntime(observed.Children[child])
+		detached.Children[child] = observed.Children[child].clone()
 	}
 	return detached
 }
@@ -162,7 +162,7 @@ func TestSuccessorResumesAtEveryStepBoundary(t *testing.T) {
 	id := [32]byte(plan.OperationID())
 	const owner, otherLeader = 1, 3
 	for index, boundary := range boundaries {
-		phase, ok := phaseOf(plan, boundary.action, boundary.observed)
+		phase, ok := plan.phaseOf(boundary.action, boundary.observed)
 		if !ok {
 			t.Fatalf("boundary %d action %d has no phase", index, boundary.action.Kind)
 		}
@@ -198,7 +198,7 @@ func TestSuccessorResumesAtEveryStepBoundary(t *testing.T) {
 					}
 					var retained [][]byte
 					if wave != "no wave" {
-						requests, execution, err := buildRemoteExecution(plan, boundary.observed, boundary.action, row.Revision, false)
+						requests, execution, err := plan.buildRemoteExecution(boundary.observed, boundary.action, row.Revision, false)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -279,7 +279,7 @@ func TestSuccessorResumesAtEveryStepBoundary(t *testing.T) {
 					case source == "owner without evidence":
 						wantBarrier = BarrierObservationBehindCursor
 					case source == "owner as follower":
-						if action, _ := Reconcile(plan, view.Observed); action.Kind == ActionAwaitSourceLeader {
+						if action, _ := plan.Reconcile(view.Observed); action.Kind == ActionAwaitSourceLeader {
 							wantBarrier = BarrierSourceOwnerNotLeader
 						}
 					}
@@ -339,7 +339,7 @@ func TestUnroutableWaveIsNotJournaled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if action, err := Reconcile(plan, observer.observed); err != nil || action.Kind != ActionBuildArtifacts {
+	if action, err := plan.Reconcile(observer.observed); err != nil || action.Kind != ActionBuildArtifacts {
 		t.Fatalf("fixture action=%+v err=%v", action, err)
 	}
 	router := &frameRecordingRouter{routeErr: fmt.Errorf("%w: operation has no admitted route set", ErrShardControlRoute)}
@@ -395,10 +395,10 @@ func TestUnappliedSealReturnsToTailCatchUp(t *testing.T) {
 	if seal < 0 || catchUp < 0 {
 		t.Fatalf("flow has no seal (%d) after an unsealed catch-up (%d)", seal, catchUp)
 	}
-	sealPhase, _ := phaseOf(plan, boundaries[seal].action, boundaries[seal].observed)
+	sealPhase, _ := plan.phaseOf(boundaries[seal].action, boundaries[seal].observed)
 	row := gateway.ReplicatedOperationRecord{ID: [32]byte(plan.OperationID()), Kind: gateway.ReplicatedOperationSplit,
 		Cursor: operationCursor(boundaries[seal].action, sealPhase, 0)}
-	decision, err := Resume(plan, row, testView(boundaries[catchUp].observed))
+	decision, err := plan.Resume(row, testView(boundaries[catchUp].observed))
 	if err != nil || decision.Waiting() || decision.Action.Kind != ActionCatchUpTail || decision.Phase != sealPhase {
 		t.Fatalf("seal phase %d then unsealed tail: decision=%+v err=%v", sealPhase, decision, err)
 	}
@@ -484,7 +484,7 @@ func TestEvidenceBearingCutPreferredOverLeaderCut(t *testing.T) {
 	}
 	row := gateway.ReplicatedOperationRecord{Kind: gateway.ReplicatedOperationSplit,
 		Cursor: operationCursor(Action{Kind: ActionCatchUpTail}, PhaseSeal, 0)}
-	if decision, err := Resume(plan, row, view); err != nil || decision.Barrier != BarrierObservationBehindCursor {
+	if decision, err := plan.Resume(row, view); err != nil || decision.Barrier != BarrierObservationBehindCursor {
 		t.Fatalf("evidence-less leader decision=%+v err=%v", decision, err)
 	}
 }

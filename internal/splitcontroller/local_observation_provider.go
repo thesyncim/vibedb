@@ -334,16 +334,16 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 			result.CaptureHead = captureHead
 		}
 	}
-	if result.Artifacts, err = loadObservedArtifacts(lease); err != nil {
+	if result.Artifacts, err = lease.loadObservedArtifacts(); err != nil {
 		return SourcePlanObservation{}, err
 	}
-	if result.Tail, err = loadObservedTail(lease); err != nil {
+	if result.Tail, err = lease.loadObservedTail(); err != nil {
 		return SourcePlanObservation{}, err
 	}
-	if result.Certificate, err = loadObservedCertificate(lease); err != nil {
+	if result.Certificate, err = lease.loadObservedCertificate(); err != nil {
 		return SourcePlanObservation{}, err
 	}
-	if result.Prune, err = loadObservedPrune(lease); err != nil {
+	if result.Prune, err = lease.loadObservedPrune(); err != nil {
 		return SourcePlanObservation{}, err
 	}
 	return result, nil
@@ -445,7 +445,7 @@ func compareObservationGroup(left, right raftmember.GroupKey) int {
 	return 0
 }
 
-func loadObservedArtifacts(lease *RuntimeStoreLease) (*rangesplit.ChildArtifactSet, error) {
+func (lease *RuntimeStoreLease) loadObservedArtifacts() (*rangesplit.ChildArtifactSet, error) {
 	raw, present, err := lease.Load(RuntimeStateArtifacts, 0)
 	if err != nil || !present {
 		return nil, err
@@ -457,7 +457,7 @@ func loadObservedArtifacts(lease *RuntimeStoreLease) (*rangesplit.ChildArtifactS
 	return &value, nil
 }
 
-func loadObservedTail(lease *RuntimeStoreLease) (*rangesplit.TailCursor, error) {
+func (lease *RuntimeStoreLease) loadObservedTail() (*rangesplit.TailCursor, error) {
 	raw, present, err := lease.Load(RuntimeStateTail, 0)
 	if err != nil || !present {
 		return nil, err
@@ -469,7 +469,7 @@ func loadObservedTail(lease *RuntimeStoreLease) (*rangesplit.TailCursor, error) 
 	return &value, nil
 }
 
-func loadObservedCertificate(lease *RuntimeStoreLease) (*rangesplit.CutoverCertificate, error) {
+func (lease *RuntimeStoreLease) loadObservedCertificate() (*rangesplit.CutoverCertificate, error) {
 	raw, present, err := lease.Load(RuntimeStateCertificate, 0)
 	if err != nil || !present {
 		return nil, err
@@ -481,7 +481,7 @@ func loadObservedCertificate(lease *RuntimeStoreLease) (*rangesplit.CutoverCerti
 	return value, nil
 }
 
-func loadObservedPrune(lease *RuntimeStoreLease) (*rangesplit.RetainedPruneCursor, error) {
+func (lease *RuntimeStoreLease) loadObservedPrune() (*rangesplit.RetainedPruneCursor, error) {
 	raw, present, err := lease.Load(RuntimeStatePrune, 0)
 	if err != nil || !present {
 		return nil, err

@@ -124,7 +124,7 @@ func AppendRetainedPruneCursorWithWorkspace(
 	cursor *RetainedPruneCursor,
 	workspace *RetainedPruneCursorWorkspace,
 ) ([]byte, error) {
-	if workspace == nil || !validRetainedPruneCursor(cursor) {
+	if workspace == nil || !cursor.valid() {
 		return dst, ErrRetainedPrune
 	}
 	total := retainedPruneCursorHeader + len(cursor.scanAfter) +
@@ -170,7 +170,7 @@ func AppendRetainedPruneCursorWithWorkspace(
 	if at != total-sha256.Size {
 		panic("rangesplit: retained prune cursor size diverged")
 	}
-	retainedPruneCursorDigestInto(workspace, frame[:at])
+	workspace.digestInto(frame[:at])
 	copy(frame[at:], workspace.digest[:])
 	return dst, nil
 }
@@ -197,7 +197,7 @@ func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
 		return nil, ErrRetainedPrune
 	}
 	var workspace RetainedPruneCursorWorkspace
-	retainedPruneCursorDigestInto(&workspace, raw[:len(raw)-sha256.Size])
+	workspace.digestInto(raw[:len(raw)-sha256.Size])
 	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
 		return nil, ErrRetainedPrune
 	}
@@ -231,14 +231,13 @@ func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
 	cursor.resumeAfter = bytes.Clone(raw[at : at+resumeBytes])
 	at += resumeBytes
 	cursor.pendingKeys = bytes.Clone(raw[at : at+pendingBytes])
-	if !validRetainedPruneCursor(cursor) {
+	if !cursor.valid() {
 		return nil, ErrRetainedPrune
 	}
 	return cursor, nil
 }
 
-func retainedPruneCursorDigestInto(
-	workspace *RetainedPruneCursorWorkspace,
+func (workspace *RetainedPruneCursorWorkspace) digestInto(
 	frame []byte,
 ) {
 	if workspace.hasher == nil {
@@ -250,7 +249,7 @@ func retainedPruneCursorDigestInto(
 	_ = workspace.hasher.Sum(workspace.digest[:0])
 }
 
-func validRetainedPruneCursor(cursor *RetainedPruneCursor) bool {
+func (cursor *RetainedPruneCursor) valid() bool {
 	if cursor == nil || cursor.retained >= 3 || cursor.applied == 0 ||
 		cursor.relation == 0 || cursor.relationCount == 0 ||
 		cursor.relationCount > replication.MaxRelationsPerBundle || uint16(cursor.relation) > cursor.relationCount ||
@@ -272,7 +271,7 @@ func validRetainedPruneCursor(cursor *RetainedPruneCursor) bool {
 			cursor.pendingEntry != ([sha256.Size]byte{}) && len(cursor.resumeAfter) != 0 &&
 			cursor.remainingRows == 0 && cursor.remainingBytes == 0 &&
 			cursor.snapshotGeneration == 0 && cursor.retainedDigest == ([sha256.Size]byte{}) &&
-			validPendingPruneKeys(cursor)
+			cursor.validPendingPruneKeys()
 	}
 	// A pending delete and its resume position belong exclusively to the
 	// awaiting-apply phase, even when a scan spans several relations.

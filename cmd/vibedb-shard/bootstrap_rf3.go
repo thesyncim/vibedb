@@ -237,7 +237,7 @@ func bootstrapPreparedRF3(
 		resultErr = errors.Join(resultErr, prepared.close())
 	}()
 	var capacityRevision atomic.Uint64
-	capacityDirectory, err := newRF3CapacitySourceDirectory(nil, []*preparedColdRF3Group{prepared}, nil,
+	capacityDirectory, err := (*rf3SchemaActivator)(nil).newCapacitySourceDirectory([]*preparedColdRF3Group{prepared}, nil,
 		func(ctx context.Context, _ replicacontrol.CapacityRequest, samples []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error) {
 			return RF3CapacityNodeFromPhysical(ctx, profile.LocalIdentity().Node, target.NodeIncarnation,
 				uint64(max(raftstore.DefaultMaxFileBytes, int64(member.WAL.Options.MaxFileBytes))), migrationBudget, &capacityRevision, samples)

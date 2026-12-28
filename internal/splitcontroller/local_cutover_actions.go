@@ -37,7 +37,7 @@ func ExecutePublishCatalog(
 	} else if changed {
 		plan = rebased
 	}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || action.Kind != ActionPublishCatalog ||
 		action.CatalogGeneration != plan.next {
 		return errors.Join(ErrTopologyConflict, err)
@@ -111,9 +111,7 @@ func (a *LocalSourceActions) ExecuteCertifiedPruneRetained(
 ) error {
 	if a == nil || ctx == nil || plan == nil || proposer == nil ||
 		plan.operation != a.store.operation || observed.Catalog == nil || observed.Certificate == nil ||
-		!validRetainedPruneCertificate(
-			plan, observed.Catalog, *observed.Certificate, observed.RetainedPruneCertificate,
-		) {
+		!plan.validRetainedPruneCertificate(observed.Catalog, *observed.Certificate, observed.RetainedPruneCertificate) {
 		return ErrInvalidPlan
 	}
 	// Publication and the exact drain certificate already establish the
@@ -137,9 +135,7 @@ func (a *LocalSourceActions) ExecuteCertifiedPruneRetained(
 		return ErrTopologyConflict
 	}
 	certificate := *observed.Certificate
-	proof, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, manifest, plan.planTargetRouteGeneration(), [32]byte(plan.operation),
-	)
+	proof, err := plan.partitioner.NewRetainedPruneAuthorityProof(certificate, manifest, plan.planTargetRouteGeneration(), [32]byte(plan.operation))
 	if err != nil {
 		return errors.Join(ErrTopologyConflict, err)
 	}
@@ -192,7 +188,7 @@ func (a *LocalSourceActions) executeCertifiedPruneLocked(
 	if err != nil {
 		return err
 	}
-	receipt, err := retainedPruneStepReceipt(plan, observed)
+	receipt, err := plan.retainedPruneStepReceipt(observed)
 	if err != nil {
 		return err
 	}
@@ -225,9 +221,7 @@ func (a *LocalSourceActions) executeCertifiedPruneLocked(
 			return errors.Join(ErrTopologyConflict, encodeErr)
 		}
 	}
-	pruner, err := rangesplit.NewCertifiedRetainedPruner(
-		plan.partitioner, certificate, proof, persisted,
-	)
+	pruner, err := plan.partitioner.NewCertifiedRetainedPruner(certificate, proof, persisted)
 	if err != nil {
 		return err
 	}

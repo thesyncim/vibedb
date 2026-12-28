@@ -12,6 +12,16 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+func (partitioner *Partitioner) newChildStageBundle(
+	expected ChildArtifactManifest,
+	collections []*durable.Table,
+	persistedCursor []byte,
+) (*ChildStage, error) {
+	return NewChildStageBundleWithOptions(
+		partitioner, expected, collections, persistedCursor, ChildStageOptions{},
+	)
+}
+
 func TestChildStageBundleRejectsSwappedRelationKinds(t *testing.T) {
 	const bucketBits = distribution.DefaultVirtualBucketBits
 	var mid distribution.KeyspacePoint
@@ -85,16 +95,16 @@ func TestChildStageBundleRejectsSwappedRelationKinds(t *testing.T) {
 	})
 
 	// Opaque table in JSON slot 0 must fail.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{opaqueCol, idx1Col, idx2Col}, nil); err == nil {
-		t.Fatal("NewChildStageBundle accepted opaque collection for RelationJSON")
+	if _, err := part.newChildStageBundle(set.Children[1], []*durable.Table{opaqueCol, idx1Col, idx2Col}, nil); err == nil {
+		t.Fatal("child stage bundle accepted opaque collection for RelationJSON")
 	}
 	// Opaque table in GlobalIndex slot 1 must fail.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{jsonCol, opaqueCol, idx2Col}, nil); err == nil {
-		t.Fatal("NewChildStageBundle accepted opaque collection for RelationGlobalIndex")
+	if _, err := part.newChildStageBundle(set.Children[1], []*durable.Table{jsonCol, opaqueCol, idx2Col}, nil); err == nil {
+		t.Fatal("child stage bundle accepted opaque collection for RelationGlobalIndex")
 	}
 	// Correct non-opaque tables succeed.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{jsonCol, idx1Col, idx2Col}, nil); err != nil {
-		t.Fatalf("NewChildStageBundle rejected valid collection bundle: %v", err)
+	if _, err := part.newChildStageBundle(set.Children[1], []*durable.Table{jsonCol, idx1Col, idx2Col}, nil); err != nil {
+		t.Fatalf("child stage bundle rejected valid collection bundle: %v", err)
 	}
 }
 
@@ -189,7 +199,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 		_ = rIdx2F.Close()
 	})
 
-	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, nil)
+	stage, err := part.newChildStageBundle(set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +267,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			reopened, err = NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, receiptRaw)
+			reopened, err = part.newChildStageBundle(set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, receiptRaw)
 			if err != nil {
 				return fmt.Errorf("reopen after partial multi-relation apply: %w", err)
 			}
@@ -277,7 +287,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 		t.Fatal("tail not sealed")
 	}
 	// Reopen sealed ChildStageBundle to force full multi-relation verifySealedImage audit.
-	sealedReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, persistedCursor)
+	sealedReopened, err := part.newChildStageBundle(set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, persistedCursor)
 	if err != nil {
 		t.Fatalf("verifySealedImage after mid-batch crash recovery failed: %v", err)
 	}

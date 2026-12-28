@@ -127,7 +127,7 @@ func ExecuteReplicatedStep(
 		}
 		return Decision{Action: prior, Phase: SplitRowPhase(record)}, execute(ctx, plan.OperationID(), prior)
 	}
-	decision, err := Resume(plan, record, view)
+	decision, err := plan.Resume(record, view)
 	if err != nil {
 		return Decision{}, err
 	}

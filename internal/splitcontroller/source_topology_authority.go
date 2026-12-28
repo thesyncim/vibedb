@@ -148,7 +148,7 @@ func authorizeSourceTopology(record gateway.ReplicatedOperationRecord, catalog *
 		return deny()
 	}
 	command, err := replication.OpenCommand(request.Native.Command)
-	if err != nil || !validSourceTopologyCommand(plan, observed, payload, action.Kind, command) {
+	if err != nil || !plan.validSourceTopologyCommand(observed, payload, action.Kind, command) {
 		return deny()
 	}
 	return route, destination, nil
@@ -159,7 +159,7 @@ func authorizeSourceTopology(record gateway.ReplicatedOperationRecord, catalog *
 // (release) admits the capture retirement on the prune session and the
 // retirement and release of either operation session, and nothing that opens
 // a session or deletes rows.
-func validSourceTopologyCommand(plan *Plan, observed Observation, payload remoteStepPayload, action ActionKind, command replication.CommandView) bool {
+func (plan *Plan) validSourceTopologyCommand(observed Observation, payload remoteStepPayload, action ActionKind, command replication.CommandView) bool {
 	release := false
 	if action == ActionPruneRetained {
 		step, err := plan.retainedSourceStep(observed)
@@ -212,7 +212,7 @@ func validSourceTopologyCommand(plan *Plan, observed Observation, payload remote
 			return false
 		}
 		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
-		if err != nil || !validSourceTopologyPruneCertificate(plan, payload, observed, certificate) {
+		if err != nil || !plan.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 			return false
 		}
 		retire, err := command.OpenSplitCaptureRetire()
@@ -223,7 +223,7 @@ func validSourceTopologyCommand(plan *Plan, observed Observation, payload remote
 			return false
 		}
 		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
-		if err != nil || !validSourceTopologyPruneCertificate(plan, payload, observed, certificate) {
+		if err != nil || !plan.validSourceTopologyPruneCertificate(payload, observed, certificate) {
 			return false
 		}
 		proof, ok := command.RetainedPruneProof()

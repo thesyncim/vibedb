@@ -513,7 +513,7 @@ func (registry *Registry) deleteGroupSlotLocked(hole uint32) bool {
 			(slot.pendingAttempts != 0 && slot.identityCount == 0) ||
 			(slot.ownerEpoch == 0 && (slot.allocationGeneration != 0 || slot.memberID != 0 ||
 				slot.storeID != ([16]byte{}) || slot.nodeIncarnation != 0)) ||
-			(slot.ownerEpoch != 0 && !validAppliedSourceOwner(groupSlotOwner(&slot))) {
+			(slot.ownerEpoch != 0 && !validAppliedSourceOwner(slot.owner())) {
 			registry.corruptLocked(errors.New("group table deletion found a corrupt slot"))
 			return false
 		}

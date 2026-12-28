@@ -39,7 +39,7 @@ func TestDirectControllerPassKeepsCatalogAuthorityInGateway(t *testing.T) {
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestControllerServiceReconstructsRF3PlanBeforeFencedRemoteStep(t *testing.T
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}

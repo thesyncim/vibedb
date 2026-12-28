@@ -86,7 +86,7 @@ func (r *raft) quorumCommitted() uint64 {
 }
 
 func (r *raft) maybeCommit() bool {
-	defer traceCommit(r)
+	defer r.traceCommit()
 
 	return r.raftLog.maybeCommit(entryID{term: r.Term, index: r.quorumCommitted()})
 }
@@ -123,7 +123,7 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 		s.term = r.Term
 		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
 		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-		traceSendMessage(r, &s.msg)
+		r.traceSendMessage(&s.msg)
 		return
 	}
 	r.logger.Debugf("%x [logterm: %d, index: %d] rejected MsgApp [logterm: %d, index: %d] from %x",
@@ -150,7 +150,7 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 		Term:       &s.term,
 	}
 	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-	traceSendMessage(r, &s.msg)
+	r.traceSendMessage(&s.msg)
 }
 
 func (r *raft) handleHeartbeat(m *pb.Message) {
@@ -277,7 +277,7 @@ func (r *raft) applyConfChange(cc *pb.ConfChangeV2) *pb.ConfState {
 //
 // The inputs usually result from restoring a ConfState or applying a ConfChange.
 func (r *raft) switchToConfig(cfg tracker.Config, trk tracker.ProgressMap) *pb.ConfState {
-	traceConfChangeEvent(cfg, r)
+	r.traceConfChangeEvent(cfg)
 
 	r.trk.Config = cfg
 	r.trk.Progress = trk
@@ -362,7 +362,7 @@ func (r *raft) responseToReadIndexReq(req *pb.Message, readIndex uint64) *pb.Mes
 	}
 }
 
-func releasePendingReadIndexMessages(r *raft) {
+func (r *raft) releasePendingReadIndexMessages() {
 	if len(r.pendingReadIndexMessages) == 0 {
 		// Fast path for the common case to avoid a call to storage.LastIndex()
 		// via committedEntryInCurrentTerm.
@@ -377,11 +377,11 @@ func releasePendingReadIndexMessages(r *raft) {
 	r.pendingReadIndexMessages = nil
 
 	for _, m := range msgs {
-		sendMsgReadIndexResponse(r, m)
+		r.sendMsgReadIndexResponse(m)
 	}
 }
 
-func sendMsgReadIndexResponse(r *raft, m *pb.Message) {
+func (r *raft) sendMsgReadIndexResponse(m *pb.Message) {
 	// thinking: use an internally defined context instead of the user given context.
 	// We can express this in terms of the term and index instead of a user-supplied value.
 	// This would allow multiple reads to piggyback on the same message.

@@ -36,7 +36,7 @@ func TestCaptureActivationUsesCoherentCutAfterTopologySessionOpen(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer store.Close()
-	source, err := NewLocalSourceActions(store, fixture.machine, fixture.capture)
+	source, err := store.NewLocalSourceActions(fixture.machine, fixture.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestCompositeShardActionExecutorDispatchesDurableSourceCapture(t *testing.T
 		t.Fatal(err)
 	}
 	defer store.Close()
-	source, err := NewLocalSourceActions(store, sourceFixture.machine, sourceFixture.capture)
+	source, err := store.NewLocalSourceActions(sourceFixture.machine, sourceFixture.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestCompositeShardActionExecutorDispatchesDurableSourceCapture(t *testing.T
 		Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state),
 		SourceServing: sourceServingState(t, sourceFixture.machine, state),
 	}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || action.Kind != ActionStartCapture {
 		t.Fatalf("action=%+v err=%v", action, err)
 	}
@@ -157,7 +157,7 @@ func TestCompositeShardActionExecutorRequiresOnePruneSessionAuthority(t *testing
 		t.Fatal(err)
 	}
 	defer store.Close()
-	source, err := NewLocalSourceActions(store, sourceFixture.machine, sourceFixture.capture)
+	source, err := store.NewLocalSourceActions(sourceFixture.machine, sourceFixture.capture)
 	if err != nil {
 		t.Fatal(err)
 	}

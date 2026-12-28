@@ -80,7 +80,7 @@ func (installer *rf3DynamicLearnerInstaller) registerDonorServices(identity raft
 	}, nil
 }
 
-func newRF3DynamicDonorServices(schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry,
+func (schemas *rf3SchemaActivator) newDynamicDonorServices(registry *rafttransport.StaticRegistry,
 	policy *serviceauthz.Policy, manifest rf3Manifest, budget *migrationbudget.Budget,
 	deadline rafttransport.DeadlineFunc,
 ) (*rf3DynamicDonorServices, error) {
@@ -91,7 +91,7 @@ func newRF3DynamicDonorServices(schemas *rf3SchemaActivator, registry *rafttrans
 		options: manifest.ReplicaControl, budget: budget, deadline: deadline,
 		groups: make(map[raftmember.GroupKey]*rf3DynamicDonorGroup)}
 	var err error
-	donors.Preparation, err = newRF3PreparationSource(schemas, registry, policy,
+	donors.Preparation, err = schemas.newPreparationSource(registry, policy,
 		manifest.ReplicaControl.SourceDataRoot, deadline)
 	if err != nil {
 		return nil, err

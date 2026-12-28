@@ -49,7 +49,7 @@ func TestRF3DynamicDonorsRecoverJournalAndWithdrawExactReplica(t *testing.T) {
 		MaxSourceArtifacts: 4, MaxSourceArtifactBytes: 1 << 20, MaxSourceDiskBytes: 4 << 20,
 		SourceChunkBytes: snapshottransfer.MinChunkBytes, MaxSourceConcurrent: 1}}
 	open := func() *rf3DynamicDonorServices {
-		donors, err := newRF3DynamicDonorServices(schemas, registry, policy, manifest, budget,
+		donors, err := schemas.newDynamicDonorServices(registry, policy, manifest, budget,
 			func() time.Time { return time.Now().Add(time.Second) })
 		if err != nil {
 			t.Fatal(err)

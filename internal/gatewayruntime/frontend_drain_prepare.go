@@ -170,7 +170,7 @@ func (runtime *Runtime) PrepareFrontendDrain(ctx context.Context, node gateway.N
 	if record.AdmissionClosedProofDigest == (replication.Digest{}) {
 		return gateway.ErrScalingState
 	}
-	if len(frontendAcceptedTokens(runtime.frontend)) != 0 {
+	if len(runtime.frontend.acceptedTokens()) != 0 {
 		grant, ok := runtime.buildFrontendContinuationGrant(node)
 		if !ok {
 			return gateway.ErrScalingState
@@ -509,7 +509,7 @@ func (runtime *Runtime) decommissionIntentForNode(
 	return match, nil
 }
 
-func frontendAcceptedTokens(frontend *frontendAdmission) []serviceauthz.FrontendConnToken {
+func (frontend *frontendAdmission) acceptedTokens() []serviceauthz.FrontendConnToken {
 	if frontend == nil {
 		return nil
 	}

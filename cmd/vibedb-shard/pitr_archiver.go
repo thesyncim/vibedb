@@ -328,9 +328,9 @@ func legacyPITRGroupSource(g preparedRF3Group) (pitrGroupSource, bool) {
 	}, true
 }
 
-// preparePITRRuntime creates the shared archive state and, on a node-log
+// prepareRuntime creates the shared archive state and, on a node-log
 // process, installs the checkpoint hold before any Runtime is adopted.
-func preparePITRRuntime(cfg *rf3PITRConfig, profile *rafttransport.PeerTLS, nodeOwner *rf3NodeOwner) {
+func (cfg *rf3PITRConfig) prepareRuntime(profile *rafttransport.PeerTLS, nodeOwner *rf3NodeOwner) {
 	if !cfg.Enabled() {
 		return
 	}

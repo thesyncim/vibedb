@@ -453,7 +453,7 @@ func TestCommitImageDeltaPublishesConflictingSuffixCopyOnWrite(t *testing.T) {
 	image := logImage{entries: []*pb.Entry{entry(2, 2, "a"), entry(3, 2, "b"), entry(4, 2, "c")}, first: 2, last: 4, hard: hard(2, 2), baseTerm: 1}
 	old := image.entries
 	delta := imageDelta{replace: true, prefixLength: 1, entries: []*pb.Entry{entry(3, 3, "B")}, last: 3, hard: hard(3, 2)}
-	commitImageDelta(&image, delta)
+	image.commitDelta(delta)
 	if len(image.entries) != 2 || string(image.entries[1].GetData()) != "B" {
 		t.Fatalf("published entries = %v", image.entries)
 	}

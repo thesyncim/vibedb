@@ -58,7 +58,7 @@ func parsePrometheusLine(line string) (promSample, bool) {
 		if closeBrace < 0 {
 			return promSample{}, false
 		}
-		appendPrometheusLabels(&labels, line[brace+1:closeBrace])
+		labels.appendRaw(line[brace+1 : closeBrace])
 		fields = strings.Fields(line[closeBrace+1:])
 	} else {
 		fields = strings.Fields(line)
@@ -102,7 +102,7 @@ func findClosingLabelBrace(line string, start int) int {
 	return -1
 }
 
-func appendPrometheusLabels(labels *promLabels, raw string) {
+func (labels *promLabels) appendRaw(raw string) {
 	i := 0
 	n := len(raw)
 	for i < n {

@@ -234,11 +234,11 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 
 	// Retained prune #1 on root (now childA), interleaved with concurrent in-range write to childA
 	op1 := sha256.Sum256([]byte("descendant-split-op-1"))
-	proof1, err := NewRetainedPruneAuthorityProof(part1, cert1, splitPlan1.Manifest(), cert1.SourceCoordinates().RouteGeneration, op1)
+	proof1, err := part1.NewRetainedPruneAuthorityProof(cert1, splitPlan1.Manifest(), cert1.SourceCoordinates().RouteGeneration, op1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pruner1, err := NewCertifiedRetainedPruner(part1, cert1, proof1, nil)
+	pruner1, err := part1.NewCertifiedRetainedPruner(cert1, proof1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,11 +455,11 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 
 	// Retained prune #2 on root (now grandchildA1)
 	op2 := sha256.Sum256([]byte("descendant-split-op-2"))
-	proof2, err := NewRetainedPruneAuthorityProof(part2, cert2, splitPlan2.Manifest(), cert2.SourceCoordinates().RouteGeneration, op2)
+	proof2, err := part2.NewRetainedPruneAuthorityProof(cert2, splitPlan2.Manifest(), cert2.SourceCoordinates().RouteGeneration, op2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pruner2, err := NewCertifiedRetainedPruner(part2, cert2, proof2, nil)
+	pruner2, err := part2.NewCertifiedRetainedPruner(cert2, proof2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -829,11 +829,11 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 
 	// Prune childB (now grandchildB1)
 	op2 := sha256.Sum256([]byte("non-retained-descendant-op-2"))
-	proof2, err := NewRetainedPruneAuthorityProof(part2, cert2, splitPlan2.Manifest(), cert2.SourceCoordinates().RouteGeneration, op2)
+	proof2, err := part2.NewRetainedPruneAuthorityProof(cert2, splitPlan2.Manifest(), cert2.SourceCoordinates().RouteGeneration, op2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pruner2, err := NewCertifiedRetainedPruner(part2, cert2, proof2, nil)
+	pruner2, err := part2.NewCertifiedRetainedPruner(cert2, proof2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

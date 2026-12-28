@@ -367,7 +367,7 @@ func executeReplicatedMoveStep(
 		record.Cursor[6] <= cut.LeaderStatus.Term &&
 		catalogEvidenceOK &&
 		record.Cursor[4] == cut.Publication.ReplicaSetVersion &&
-		recordBaseDigest == replicaMovePlanBaseDigest(plan)
+		recordBaseDigest == plan.boundBaseDigest()
 	sameAction := sameReplicaMoveAction(record.Cursor, wanted)
 	// ActionRefreshCatalogFence.ReplicaSetVersion is always re-derived from
 	// the live observation (Reconcile sets it from
@@ -446,7 +446,7 @@ func executeReplicatedMoveStep(
 			(action.Kind == ActionPublishCatalog || action.Kind == ActionRefreshCatalogFence) &&
 			ActionKind(record.Cursor[0]) == action.Kind && record.Cursor[1] == wanted[1] &&
 			record.Cursor[2] == record.CatalogGeneration+1 && wanted[2] == cut.Catalog.Generation()+1 &&
-			recordBaseDigest == replicaMovePlanBaseDigest(plan)
+			recordBaseDigest == plan.boundBaseDigest()
 		refreshPlanned := record.State == gateway.ReplicatedOperationPlanned &&
 			record.Cursor[3] == replicaMoveCursorReady &&
 			(sameAction || headAdvanced || passiveReplicaMoveAction(ActionKind(record.Cursor[0])) || learnerObserved) &&
@@ -461,7 +461,7 @@ func executeReplicatedMoveStep(
 		next.Revision++
 		next.CatalogGeneration = cut.Catalog.Generation()
 		next.Cursor = wanted
-		next.Proof = replicaMoveActionProof(operation, next.IntentDigest, replicaMovePlanBaseDigest(plan), wanted)
+		next.Proof = replicaMoveActionProof(operation, next.IntentDigest, plan.boundBaseDigest(), wanted)
 		if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 			return Action{}, err
 		}

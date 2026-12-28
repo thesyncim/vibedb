@@ -366,7 +366,7 @@ func TestShardDiskGuardAndObservabilityCLIFlags(t *testing.T) {
 		}
 	}
 
-	// Verify rf3DiskGuardPaths collects and deduplicates NodeLog, SourceDataRoot, WAL, and SQL dirs.
+	// Verify diskGuardPaths collects and deduplicates NodeLog, SourceDataRoot, WAL, and SQL dirs.
 	root := t.TempDir()
 	m := &rf3Manifest{
 		NodeLog: &rf3NodeLogManifest{Path: filepath.Join(root, "wal", "node.wal")},
@@ -384,18 +384,18 @@ func TestShardDiskGuardAndObservabilityCLIFlags(t *testing.T) {
 			},
 		},
 	}
-	paths := rf3DiskGuardPaths(m, filepath.Join(root, "serve-rf3.vibejson"), "")
+	paths := m.diskGuardPaths(filepath.Join(root, "serve-rf3.vibejson"), "")
 	want := []string{
 		filepath.Join(root, "wal"),
 		filepath.Join(root, "data"),
 		filepath.Join(root, "wal2"),
 	}
 	if len(paths) != len(want) {
-		t.Fatalf("rf3DiskGuardPaths = %v, want %v", paths, want)
+		t.Fatalf("diskGuardPaths = %v, want %v", paths, want)
 	}
 	for i := range want {
 		if paths[i] != want[i] {
-			t.Fatalf("rf3DiskGuardPaths[%d] = %q, want %q", i, paths[i], want[i])
+			t.Fatalf("diskGuardPaths[%d] = %q, want %q", i, paths[i], want[i])
 		}
 	}
 }

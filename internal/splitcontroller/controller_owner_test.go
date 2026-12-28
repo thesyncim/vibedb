@@ -67,7 +67,7 @@ type ownerHarness struct {
 // with the given evidence owner, as a fresh successor would find it.
 func newOwnerHarness(t *testing.T, plan *Plan, boundary flowBoundary, action Action, owner uint64) *ownerHarness {
 	t.Helper()
-	phase, ok := phaseOf(plan, action, boundary.observed)
+	phase, ok := plan.phaseOf(action, boundary.observed)
 	if !ok {
 		t.Fatalf("action %d has no phase", action.Kind)
 	}
@@ -205,7 +205,7 @@ func TestSourceEvidenceReadOnlyFromOwner(t *testing.T) {
 	}
 	row := gateway.ReplicatedOperationRecord{Kind: gateway.ReplicatedOperationSplit,
 		Cursor: operationCursor(Action{Kind: ActionCatchUpTail}, PhaseSeal, 2)}
-	if decision, err := Resume(plan, row, view); err != nil || decision.Barrier != BarrierSourceOwnerUnreachable {
+	if decision, err := plan.Resume(row, view); err != nil || decision.Barrier != BarrierSourceOwnerUnreachable {
 		t.Fatalf("missing owner decision=%+v err=%v", decision, err)
 	}
 }
@@ -267,7 +267,7 @@ func TestRefusedSealWaveClearsOnceTheSourceMovesOn(t *testing.T) {
 		t.Fatal("flow has no seal followed by a later boundary")
 	}
 	harness := newOwnerHarness(t, plan, boundaries[seal], boundaries[seal].action, 1)
-	requests, execution, err := buildRemoteExecution(plan, boundaries[seal].observed, boundaries[seal].action, harness.row.Revision, false)
+	requests, execution, err := plan.buildRemoteExecution(boundaries[seal].observed, boundaries[seal].action, harness.row.Revision, false)
 	if err != nil || len(requests) != 1 {
 		t.Fatalf("seal wave requests=%d err=%v", len(requests), err)
 	}

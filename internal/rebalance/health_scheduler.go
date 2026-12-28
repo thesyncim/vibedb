@@ -196,7 +196,7 @@ func PlanFailedReplicaReplacement(cut FailedReplicaPlanningCut) (FailedReplicaMo
 	if err != nil {
 		return FailedReplicaMoveIntent{}, err
 	}
-	if authorizeFailedReplicaMove(plan, cut, donor, target) != nil {
+	if plan.authorizeFailedReplicaMove(cut, donor, target) != nil {
 		return FailedReplicaMoveIntent{}, ErrFailureEvidence
 	}
 	intent, err := AppendReplicaMoveIntent(nil, cut.Catalog, plan)

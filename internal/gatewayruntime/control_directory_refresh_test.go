@@ -18,6 +18,40 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
+func TestPublishedFrontendDrainSourceOwnsGrantEvidence(t *testing.T) {
+	grant := serviceauthz.CommittedFrontendContinuationGrant{
+		AcceptedConnectionTokens:    []serviceauthz.FrontendConnToken{{1}},
+		AcceptedConnectionProtocols: []serviceauthz.FrontendContinuationScope{serviceauthz.FrontendScopeNative},
+	}
+	cut := gateway.FrontendDrainRuntimeCut{
+		DrainRecords:       []gateway.FrontendDrainRecord{{ContinuationGrant: &grant}},
+		ContinuationGrants: []serviceauthz.CommittedFrontendContinuationGrant{grant},
+	}
+	cached := makePublishedFrontendDrainSource(cut, 7)
+	if !cached.matches(cut, 7) || cached.matches(cut, 8) {
+		t.Fatal("published cut did not match exactly one authorization generation")
+	}
+	grant.Revision++
+	if cached.matches(cut, 7) {
+		t.Fatal("nested grant revision aliased the reader")
+	}
+	grant.Revision--
+	grant.AcceptedConnectionTokens[0][0]++
+	if cached.matches(cut, 7) {
+		t.Fatal("accepted token aliased the reader")
+	}
+	grant.AcceptedConnectionTokens[0][0]--
+	cut.ContinuationGrants[0].AcceptedConnectionProtocols = []serviceauthz.FrontendContinuationScope{serviceauthz.FrontendScopePostgreSQL}
+	if cached.matches(cut, 7) {
+		t.Fatal("updated continuation scope matched")
+	}
+	cut.ContinuationGrants[0] = grant
+	cut.DrainFences = []serviceauthz.CommittedFrontendDrainFence{}
+	if cached.matches(cut, 7) {
+		t.Fatal("absent and explicitly empty fence lists matched")
+	}
+}
+
 func TestRefreshLiveControlDirectoryCancellationWhileWaitingForRound(t *testing.T) {
 	runtime := new(Runtime)
 	held, run, err := runtime.controlDirectoryRefresh.acquire(t.Context())

@@ -85,7 +85,7 @@ func TestPostgreSQLPreparedWriteRestartsWithoutReevaluation(t *testing.T) {
 	}
 	corrupt := writer.record
 	corrupt.Version = 3
-	if validPostgresWriteJournalVersion(&corrupt) {
+	if corrupt.validJournalVersion() {
 		t.Fatal("recipe journal accepted old version")
 	}
 	if err = writer.Close(); err != nil {

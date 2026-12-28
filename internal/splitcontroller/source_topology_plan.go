@@ -95,7 +95,7 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 	return plan, nil
 }
 
-func validSourceTopologyPruneCertificate(plan *Plan, payload remoteStepPayload, observed Observation, certificate gateway.RetainedPruneCertificate) bool {
+func (plan *Plan) validSourceTopologyPruneCertificate(payload remoteStepPayload, observed Observation, certificate gateway.RetainedPruneCertificate) bool {
 	if observed.Certificate == nil || payload.Catalog < plan.planTargetRouteGeneration() || plan.partitioner.VerifyCutoverCertificate(*observed.Certificate) != nil ||
 		plan.partitioner.ValidateRetainedPruneAuthority(plan.targetManifest, plan.planTargetRouteGeneration(), *observed.Certificate) != nil {
 		return false
@@ -107,5 +107,5 @@ func validSourceTopologyPruneCertificate(plan *Plan, payload remoteStepPayload, 
 	retained := plan.children[plan.retained].Range
 	binding := gateway.RetainedPruneCertificateBinding{Generation: payload.Catalog, Operation: [32]byte(plan.operation), PlanDigest: plan.partitioner.Digest(), CutoverDigest: observed.Certificate.Digest(), TargetManifestDigest: manifestDigest,
 		RetainedRange: retained, RetainedRangeLineage: gateway.RetainedRangeLineageDigest(manifestDigest, retained)}
-	return certificate.ValidFor(binding) && certificate.CatalogDrain().ValidFor(clusterPlanCatalogDrainRequest(planCatalogDrainRequestAt(plan, payload.Catalog, payload.CatalogDigest)))
+	return certificate.ValidFor(binding) && certificate.CatalogDrain().ValidFor(clusterPlanCatalogDrainRequest(plan.catalogDrainRequestAt(payload.Catalog, payload.CatalogDigest)))
 }

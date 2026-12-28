@@ -431,7 +431,7 @@ func (registry *Registry) settleOwnedAppliedBatchSharded(
 		return ErrRegistryClosed
 	}
 	if registry.shardByPosition {
-		return settleAppliedBatchPositionSharded(registry, batch, token, true)
+		return ownedBatch(batch, token).settleByPosition(registry)
 	}
 	return registry.shardForGroup(owner.Group).settleOwnedAppliedBatch(owner, token, batch)
 }

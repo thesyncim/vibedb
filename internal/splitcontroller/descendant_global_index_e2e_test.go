@@ -632,7 +632,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srcStore.Close() })
-	srcActions, err := NewLocalSourceActions(srcStore, root.machine, root.capture)
+	srcActions, err := srcStore.NewLocalSourceActions(root.machine, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,7 +764,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	}
 
 	// Retry via TerminalSplitOperationRetirer + DynamicSplitData!
-	srcActions, err = NewLocalSourceActions(srcStore, root.machine, root.capture)
+	srcActions, err = srcStore.NewLocalSourceActions(root.machine, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}

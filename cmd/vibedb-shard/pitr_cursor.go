@@ -80,7 +80,7 @@ func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (pitrCursor
 			if rec.LSN <= through {
 				return nil
 			}
-			advancePITRCursor(&cursors, rec)
+			cursors.advance(rec)
 			return nil
 		}); err != nil {
 			return pitrCursorTable{}, fmt.Errorf("pitr: decode wal segment %q for cursor recovery: %w", obj.Key, err)
@@ -89,8 +89,8 @@ func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (pitrCursor
 	return cursors, nil
 }
 
-// advancePITRCursor moves the cursor past an archived entry or gap record.
-func advancePITRCursor(cursors *pitrCursorTable, rec pitr.WALRecord) {
+// advance moves the cursor past an archived entry or gap record.
+func (cursors *pitrCursorTable) advance(rec pitr.WALRecord) {
 	switch rec.Kind {
 	case pitr.RecordPut:
 		if group, idx, ok := pitr.ParseEntryKey(rec.Key); ok {

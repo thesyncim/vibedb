@@ -478,7 +478,7 @@ func (manifest *rf3Manifest) parseGroups(fields *vibejson.ObjectIter) error {
 		(len(manifest.GatewaySeeds) != 0 || len(manifest.CanonicalSourceSeeds) != 0) {
 		return errInvalidRF3Manifest
 	}
-	if err := validateRF3ReadAuthority(manifest.ReadAuthority, manifest.Groups, false); err != nil {
+	if err := manifest.ReadAuthority.validate(manifest.Groups, false); err != nil {
 		return err
 	}
 	controlPaths := [...]string{
@@ -519,7 +519,7 @@ func (manifest *rf3Manifest) parseSingleRoster(fields *vibejson.ObjectIter) erro
 		return err
 	}
 	roster := []rf3ManifestGroup{{Members: manifest.Members, MemberCount: manifest.MemberCount}}
-	if err := validateRF3ReadAuthority(manifest.ReadAuthority, roster, manifest.DevelopmentOnly); err != nil {
+	if err := manifest.ReadAuthority.validate(roster, manifest.DevelopmentOnly); err != nil {
 		return err
 	}
 	if node, ok := takeRF3Field(fields, `"enrolled_target"`); ok {

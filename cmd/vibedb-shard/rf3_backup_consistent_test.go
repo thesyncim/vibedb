@@ -257,7 +257,7 @@ func TestRF3BackupClockReaderArmsTheWindowAndReportsItsFloor(t *testing.T) {
 		t.Fatalf("unhosted probe = %+v, want clocks without a window", result)
 	}
 	// The production constructor tolerates an activator without the group.
-	if result, err := rf3BackupClockReader(&rf3SchemaActivator{})(context.Background(), g.group, state); err != nil || result.AsOfArmed {
+	if result, err := (&rf3SchemaActivator{}).backupClockReader()(context.Background(), g.group, state); err != nil || result.AsOfArmed {
 		t.Fatalf("empty activator probe = %+v, %v", result, err)
 	}
 }

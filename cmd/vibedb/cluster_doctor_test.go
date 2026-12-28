@@ -34,7 +34,7 @@ func BenchmarkParsePrometheusLabels(b *testing.B) {
 	for b.Loop() {
 		dst.index.Reset()
 		dst.vals = dst.vals[:0]
-		appendPrometheusLabels(&dst, raw)
+		dst.appendRaw(raw)
 		_ = dst.equal("profile", "gateway")
 	}
 }
@@ -52,7 +52,7 @@ func TestDoctorPrometheusLabelsZeroAlloc(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() {
 		labels.index.Reset()
 		labels.vals = labels.vals[:0]
-		appendPrometheusLabels(&labels, raw)
+		labels.appendRaw(raw)
 		if !labels.equal("kind", "new") {
 			t.Fatal("lost duplicate label on reuse")
 		}

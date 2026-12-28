@@ -256,7 +256,7 @@ func (r *RuntimeStoreRegistry) Acquire(operation OperationID) (*RuntimeStoreLeas
 			return nil, ErrRuntimeStore
 		}
 		entry.references++
-		return newRuntimeStoreLease(r, operation, entry.store), nil
+		return r.newLease(operation, entry.store), nil
 	}
 	if len(r.active) >= r.maxActive {
 		return nil, ErrRuntimeRegistryCapacity
@@ -266,11 +266,10 @@ func (r *RuntimeStoreRegistry) Acquire(operation OperationID) (*RuntimeStoreLeas
 		return nil, err
 	}
 	r.active[operation] = &runtimeRegistryEntry{store: store, references: 1}
-	return newRuntimeStoreLease(r, operation, store), nil
+	return r.newLease(operation, store), nil
 }
 
-func newRuntimeStoreLease(
-	registry *RuntimeStoreRegistry,
+func (registry *RuntimeStoreRegistry) newLease(
 	operation OperationID,
 	store *DurableRuntimeStore,
 ) *RuntimeStoreLease {

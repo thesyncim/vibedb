@@ -77,7 +77,7 @@ type planObservationWireChild struct {
 	RuntimeIdentity raftmember.RuntimeIdentity
 }
 
-func appendWireChildObservation(runtime *ChildObservation) *planObservationWireChild {
+func (runtime *ChildObservation) wire() *planObservationWireChild {
 	if runtime == nil {
 		return nil
 	}

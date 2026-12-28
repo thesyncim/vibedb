@@ -230,7 +230,7 @@ func TestRegistrySettlesExecutionPinAndExactRetry(t *testing.T) {
 	}
 	batch := newTestAppliedBatch(group, 100, 2, data)
 	batch.lookups[0].lookup = lookup
-	if err = settleAppliedBatch(registry, batch); err != nil {
+	if err = unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := waiter.TakeCompletionInto(make([]byte, 0, completionSlotBytes))
@@ -243,7 +243,7 @@ func TestRegistrySettlesExecutionPinAndExactRetry(t *testing.T) {
 	}
 	batch = newTestAppliedBatch(group, 101, 2, data)
 	batch.lookups[0].lookup = lookup
-	if err = settleAppliedBatch(registry, batch); err != nil {
+	if err = unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	outcome, ready, err := retry.Poll()

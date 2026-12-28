@@ -33,7 +33,7 @@ func TestShardValidatesEnabledReadAuthorityBeforeRuntime(t *testing.T) {
 		},
 		MemberCount: rf3ManifestMembers,
 	}
-	if err := validateRF3ReadAuthority(config, []rf3ManifestGroup{group}, false); err != nil {
+	if err := config.validate([]rf3ManifestGroup{group}, false); err != nil {
 		t.Fatalf("valid enabled policy error = %v", err)
 	}
 }

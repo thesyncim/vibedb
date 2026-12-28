@@ -38,8 +38,7 @@ type RF3RetainedPruneProposerOptions struct {
 // NewRF3RetainedPruneProposerForPlan binds the destructive proposal to the
 // immutable split geometry across base relation 1 and every planned global
 // index relation (2..1+len(plan.indexRelations)).
-func NewRF3RetainedPruneProposerForPlan(
-	plan *Plan,
+func (plan *Plan) NewRF3RetainedPruneProposerForPlan(
 	observed Observation,
 	session *gateway.NativeSession,
 	maxKeys int,

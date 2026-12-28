@@ -371,9 +371,9 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stageRight, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, nil)
+	stageRight, err := part.newChildStageBundle(set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, nil)
 	if err != nil {
-		t.Fatalf("NewChildStageBundle: %v", err)
+		t.Fatalf("child stage bundle: %v", err)
 	}
 	var stageRightRaw []byte
 	persistRight := func(raw []byte) error {
@@ -426,7 +426,7 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 		t.Fatal("global-index split tail not sealed")
 	}
 
-	stageRightReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, stageRightRaw)
+	stageRightReopened, err := part.newChildStageBundle(set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, stageRightRaw)
 	if err != nil {
 		t.Fatalf("reopen sealed ChildStageBundle: %v", err)
 	}
@@ -486,11 +486,11 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 
 	// Multi-relation retained prune on source (left child), interleaved with in-range global index write!
 	op := sha256.Sum256([]byte("global-index-split-op"))
-	proof, err := NewRetainedPruneAuthorityProof(part, cert, splitPlan.Manifest(), cert.SourceCoordinates().RouteGeneration, op)
+	proof, err := part.NewRetainedPruneAuthorityProof(cert, splitPlan.Manifest(), cert.SourceCoordinates().RouteGeneration, op)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pruner, err := NewCertifiedRetainedPruner(part, cert, proof, nil)
+	pruner, err := part.NewCertifiedRetainedPruner(cert, proof, nil)
 	if err != nil {
 		t.Fatalf("NewCertifiedRetainedPruner multi-relation: %v", err)
 	}

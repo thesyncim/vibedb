@@ -36,7 +36,7 @@ func decodeDurableExecBatchRequest(raw []byte, request *serveRequest,
 	if request == nil || scratch == nil || len(raw) == 0 || len(raw) > maxServeRequestBytes {
 		return errInvalidDurableExecBatch
 	}
-	resetServeRequestScratch(scratch, len(raw))
+	scratch.reset(len(raw))
 	*request = serveRequest{}
 	scratch.durableTarget.Request = request
 	scratch.durableTarget.Scratch = scratch

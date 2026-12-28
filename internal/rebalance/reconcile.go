@@ -152,67 +152,74 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 	}
 
 	if catalog == catalogTargetPreRemove || catalog == catalogTargetPostRemove {
-		if !plan.targetBindingApplied(observed.TargetState) ||
-			(catalog == catalogTargetPreRemove &&
-				membership != membershipVoter && membership != membershipRemoved) ||
-			(catalog == catalogTargetPostRemove && membership != membershipRemoved) {
-			return Action{}, ErrTopologyConflict
-		}
-		if catalog == catalogTargetPostRemove &&
-			!plan.postRemoveCatalogFence(observed.Catalog, observed.Publication.ReplicaSetVersion) {
-			return Action{}, ErrTopologyConflict
-		}
-		if !targetPublicationApplied(observed) {
+		return plan.reconcilePublished(observed, catalog, membership)
+	}
+	return plan.reconcileSource(observed, membership)
+}
+
+func (plan *Plan) reconcilePublished(observed Observation, catalog catalogStage, membership membershipStage) (Action, error) {
+	if !plan.targetBindingApplied(observed.TargetState) ||
+		(catalog == catalogTargetPreRemove &&
+			membership != membershipVoter && membership != membershipRemoved) ||
+		(catalog == catalogTargetPostRemove && membership != membershipRemoved) {
+		return Action{}, ErrTopologyConflict
+	}
+	if catalog == catalogTargetPostRemove &&
+		!plan.postRemoveCatalogFence(observed.Catalog, observed.Publication.ReplicaSetVersion) {
+		return Action{}, ErrTopologyConflict
+	}
+	if !targetPublicationApplied(observed) {
+		return Action{Kind: ActionAwaitCatchUp, Member: plan.request.TargetMember}, nil
+	}
+	if observed.LeaderStatus.MemberID == plan.request.RetiringMember {
+		if !plan.targetCaughtUp(observed, false) {
 			return Action{Kind: ActionAwaitCatchUp, Member: plan.request.TargetMember}, nil
 		}
-		if observed.LeaderStatus.MemberID == plan.request.RetiringMember {
-			if !plan.targetCaughtUp(observed, false) {
-				return Action{Kind: ActionAwaitCatchUp, Member: plan.request.TargetMember}, nil
-			}
-			return Action{Kind: ActionTransferLeader, Member: plan.request.TargetMember}, nil
+		return Action{Kind: ActionTransferLeader, Member: plan.request.TargetMember}, nil
+	}
+	drainGeneration := plan.nextCatalogGeneration
+	if plan.transitionReady {
+		if observed.TransitionReceiptFound {
+			drainGeneration = observed.TransitionReceipt.CommittedHeadGeneration
+		} else if catalog == catalogTargetPostRemove {
+			return Action{}, ErrTopologyConflict
 		}
-		drainGeneration := plan.nextCatalogGeneration
+	} else if catalog == catalogTargetPostRemove {
+		drainGeneration = plan.postRemoveGeneration
+	}
+	drained := observed.DrainedCatalogGeneration == drainGeneration
+	if plan.transitionReady {
+		// A complete drain of a newer head also excludes readers of this receipt's
+		// placement. The current head still has to match the owned group receipt.
+		drained = observed.DrainedCatalogGeneration >= drainGeneration
+		drainGeneration = observed.Catalog.Generation()
+	}
+	if !drained {
+		return Action{Kind: ActionAwaitCatalogDrain, CatalogGeneration: drainGeneration}, nil
+	}
+	if catalog == catalogTargetPreRemove && membership == membershipVoter {
+		return Action{Kind: ActionRemoveSource, Member: plan.request.RetiringMember}, nil
+	}
+	if catalog == catalogTargetPreRemove {
+		generation := plan.postRemoveGeneration
 		if plan.transitionReady {
-			if observed.TransitionReceiptFound {
-				drainGeneration = observed.TransitionReceipt.CommittedHeadGeneration
-			} else if catalog == catalogTargetPostRemove {
+			if observed.Catalog.Generation() == ^uint64(0) {
 				return Action{}, ErrTopologyConflict
 			}
-		} else if catalog == catalogTargetPostRemove {
-			drainGeneration = plan.postRemoveGeneration
+			generation = observed.Catalog.Generation() + 1
 		}
-		drained := observed.DrainedCatalogGeneration == drainGeneration
-		if plan.transitionReady {
-			// A complete drain of a newer head also excludes readers of this receipt's
-			// placement. The current head still has to match the owned group receipt.
-			drained = observed.DrainedCatalogGeneration >= drainGeneration
-			drainGeneration = observed.Catalog.Generation()
-		}
-		if !drained {
-			return Action{Kind: ActionAwaitCatalogDrain, CatalogGeneration: drainGeneration}, nil
-		}
-		if catalog == catalogTargetPreRemove && membership == membershipVoter {
-			return Action{Kind: ActionRemoveSource, Member: plan.request.RetiringMember}, nil
-		}
-		if catalog == catalogTargetPreRemove {
-			generation := plan.postRemoveGeneration
-			if plan.transitionReady {
-				if observed.Catalog.Generation() == ^uint64(0) {
-					return Action{}, ErrTopologyConflict
-				}
-				generation = observed.Catalog.Generation() + 1
-			}
-			return Action{
-				Kind: ActionRefreshCatalogFence, CatalogGeneration: generation,
-				ReplicaSetVersion: observed.Publication.ReplicaSetVersion,
-			}, nil
-		}
-		if !observed.RetiringReplicaRetired {
-			return Action{Kind: ActionRetireSource, Member: plan.request.RetiringMember}, nil
-		}
-		return Action{Kind: ActionComplete}, nil
+		return Action{
+			Kind: ActionRefreshCatalogFence, CatalogGeneration: generation,
+			ReplicaSetVersion: observed.Publication.ReplicaSetVersion,
+		}, nil
 	}
+	if !observed.RetiringReplicaRetired {
+		return Action{Kind: ActionRetireSource, Member: plan.request.RetiringMember}, nil
+	}
+	return Action{Kind: ActionComplete}, nil
+}
 
+func (plan *Plan) reconcileSource(observed Observation, membership membershipStage) (Action, error) {
 	switch membership {
 	case membershipInitial:
 		if plan.baseBound {

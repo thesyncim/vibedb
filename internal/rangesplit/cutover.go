@@ -220,7 +220,7 @@ func (p *Partitioner) CertifyCutover(
 			certificate.childImages[child] = workspace.stages[child].imageDigest
 		}
 	}
-	certificate.digest = cutoverDigest(&certificate, &workspace.verify)
+	certificate.digest = certificate.computeDigest(&workspace.verify)
 	return certificate, nil
 }
 
@@ -237,7 +237,7 @@ func (p *Partitioner) VerifyCutoverCertificateWithWorkspace(
 	certificate CutoverCertificate,
 	workspace *CutoverVerifyWorkspace,
 ) error {
-	if p == nil || !validCutoverCertificate(&certificate) ||
+	if p == nil || !certificate.valid() ||
 		workspace == nil ||
 		certificate.plan != p.digest ||
 		certificate.placement != p.program.Digest() ||
@@ -248,7 +248,7 @@ func (p *Partitioner) VerifyCutoverCertificateWithWorkspace(
 		(p.targetGeneration != 0 && certificate.coordinates.RouteGeneration != p.targetGeneration) {
 		return ErrCutoverCertificate
 	}
-	if cutoverDigest(&certificate, workspace) != certificate.digest {
+	if certificate.computeDigest(workspace) != certificate.digest {
 		return ErrCutoverCertificate
 	}
 	return nil
@@ -269,8 +269,8 @@ func AppendCutoverCertificateWithWorkspace(
 	certificate *CutoverCertificate,
 	workspace *CutoverWorkspace,
 ) ([]byte, error) {
-	if workspace == nil || !validCutoverCertificate(certificate) ||
-		cutoverDigest(certificate, &workspace.verify) != certificate.digest {
+	if workspace == nil || !certificate.valid() ||
+		certificate.computeDigest(&workspace.verify) != certificate.digest {
 		return dst, ErrCutoverCertificate
 	}
 	start := len(dst)
@@ -322,8 +322,8 @@ func OpenCutoverCertificate(raw []byte) (*CutoverCertificate, error) {
 	}
 	copy(certificate.digest[:], raw[cutoverCertificateBody:cutoverCertificateBytes])
 	var workspace CutoverVerifyWorkspace
-	if !validCutoverCertificate(certificate) ||
-		cutoverDigest(certificate, &workspace) != certificate.digest {
+	if !certificate.valid() ||
+		certificate.computeDigest(&workspace) != certificate.digest {
 		return nil, ErrCutoverCertificate
 	}
 	return certificate, nil
@@ -358,8 +358,7 @@ func appendCutoverBody(dst []byte, certificate *CutoverCertificate) []byte {
 	return dst
 }
 
-func cutoverDigest(
-	certificate *CutoverCertificate,
+func (certificate *CutoverCertificate) computeDigest(
 	workspace *CutoverVerifyWorkspace,
 ) [sha256.Size]byte {
 	if workspace.hasher == nil {
@@ -374,7 +373,7 @@ func cutoverDigest(
 	return workspace.digest
 }
 
-func validCutoverCertificate(certificate *CutoverCertificate) bool {
+func (certificate *CutoverCertificate) valid() bool {
 	if certificate == nil || certificate.childCount < 2 ||
 		certificate.childCount > autosplit.MaxSplitChildren ||
 		certificate.retained >= certificate.childCount ||

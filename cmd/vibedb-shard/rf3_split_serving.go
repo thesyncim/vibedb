@@ -160,7 +160,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 				if openErr != nil {
 					return nil, openErr
 				}
-				source, openErr := splitcontroller.NewLocalSourceRuntimeActions(store, apply)
+				source, openErr := store.NewLocalSourceRuntimeActions(apply)
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -443,7 +443,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 	if err != nil {
 		return closeOnError(err)
 	}
-	retirer, err := splitcontroller.NewLocalTerminalRetirer(binder, grants, data)
+	retirer, err := binder.NewLocalTerminalRetirer(grants, data)
 	if err != nil {
 		return closeOnError(err)
 	}

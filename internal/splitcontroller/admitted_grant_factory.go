@@ -194,7 +194,7 @@ func (factory *LocalAdmittedGrantFactory) BuildAdmittedShardActionGrants(
 			if err != nil {
 				return nil, err
 			}
-			targetIdentity, err := remoteActionTargetForChildReplica(plan, child, replica)
+			targetIdentity, err := plan.remoteActionTargetForChildReplica(child, replica)
 			if err != nil {
 				return nil, err
 			}

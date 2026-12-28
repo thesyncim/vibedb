@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,5 +73,33 @@ func TestRF3ServingEventsCancelBeforeGatewayReady(t *testing.T) {
 	if err := events.wait(ctx, &signals); err != nil || events.gatewayOpened == nil || events.gateway != nil ||
 		events.gatewayDone == nil || events.peer == nil {
 		t.Fatalf("cancellation lost a join or published readiness: %v", err)
+	}
+}
+
+func TestRF3AdmissionDrainJoinsStartedServices(t *testing.T) {
+	primary := errors.New("startup failed")
+	listenerErr := errors.New("control shutdown failed")
+	var stopped []string
+	service := func(name string, result error) (context.CancelCauseFunc, <-chan error) {
+		done := make(chan error, 1)
+		return func(error) {
+			stopped = append(stopped, name)
+			done <- result
+		}, done
+	}
+	a := rf3Admission{rf3Services: &rf3Services{}}
+	enrollment, enrollmentDone := service("enrollment", context.Canceled)
+	a.stopEnrollment = func() { enrollment(context.Canceled) }
+	a.events.enrollment = enrollmentDone
+	a.stopGateway, a.events.gatewayDone = service("gateway", context.Canceled)
+	a.stopNative, a.events.native = service("native", net.ErrClosed)
+	a.stopSnapshot, a.events.snapshot = service("snapshot", nil)
+	a.stopControl, a.events.control = service("control", listenerErr)
+	err := a.drain(primary)
+	if !errors.Is(err, primary) || !errors.Is(err, listenerErr) || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
+		t.Fatalf("drain errors = %v", err)
+	}
+	if !slices.Equal(stopped, []string{"enrollment", "gateway", "native", "snapshot", "control"}) {
+		t.Fatalf("service shutdown order = %v", stopped)
 	}
 }

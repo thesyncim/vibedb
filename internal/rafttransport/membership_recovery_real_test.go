@@ -271,7 +271,7 @@ func (c *membershipRecoveryCluster) settle(t *testing.T) {
 				// The remaining quorum must still elect and replicate the entry.
 				switch message.GetType() {
 				case pb.MsgVote, pb.MsgPreVote, pb.MsgVoteResp, pb.MsgPreVoteResp:
-					if errors.Is(err, ErrUnauthorized) && (!votingMember(view, from) || !votingMember(view, to)) {
+					if errors.Is(err, ErrUnauthorized) && (!view.votingMember(from) || !view.votingMember(to)) {
 						continue
 					}
 				}

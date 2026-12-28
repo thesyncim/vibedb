@@ -66,7 +66,7 @@ func TestRF3AdmissionSettlesEveryMemberBeforePublishingExactRoutes(t *testing.T)
 	}
 	client.mu.Unlock()
 
-	childTarget, err := remoteActionTarget(plan, Observation{}, Action{Kind: ActionStageChild, Child: 1})
+	childTarget, err := plan.remoteActionTarget(Observation{}, Action{Kind: ActionStageChild, Child: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestAdmittedSourceSealRoutesAndGrantsStayExactBeforeCatalogPublication(t *t
 	}
 	state := testSourceState(plan)
 	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state)}
-	parent, err := remoteActionTarget(plan, observed, Action{Kind: ActionStartCapture})
+	parent, err := plan.remoteActionTarget(observed, Action{Kind: ActionStartCapture})
 	if err != nil {
 		t.Fatal(err)
 	}

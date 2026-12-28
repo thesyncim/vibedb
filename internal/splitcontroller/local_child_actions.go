@@ -22,8 +22,7 @@ type LocalChildActions struct {
 	checkpointBytes uint64
 }
 
-func NewLocalChildActions(
-	store *DurableRuntimeStore,
+func (store *DurableRuntimeStore) NewLocalChildActions(
 	collection *durable.Table,
 	checkpointBytes uint64,
 ) (*LocalChildActions, error) {
@@ -43,8 +42,7 @@ func NewLocalChildActions(
 // NewLocalChildBundleActions owns one dense non-serving multi-relation child
 // bundle (Relation 1 at index 0, global index relations at 1..) and its typed
 // manifest-bound progress record.
-func NewLocalChildBundleActions(
-	store *DurableRuntimeStore,
+func (store *DurableRuntimeStore) NewLocalChildBundleActions(
 	collections []*durable.Table,
 	checkpointBytes uint64,
 ) (*LocalChildActions, error) {

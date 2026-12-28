@@ -170,7 +170,7 @@ func TestPostgreSQLModeVersionAndIssuerFences(t *testing.T) {
 	} {
 		corrupt := record
 		mutate(&corrupt)
-		if validPostgresWriteJournalVersion(&corrupt) {
+		if corrupt.validJournalVersion() {
 			t.Fatalf("accepted corrupt mode journal: %+v", corrupt)
 		}
 	}

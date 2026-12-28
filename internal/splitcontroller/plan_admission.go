@@ -134,7 +134,7 @@ func (admission PlanAdmission) Open(catalog *gateway.Snapshot) (*Plan, error) {
 // PersistPlanAdmission durably settles the compact operation witness before a
 // caller publishes an in-memory action capability. Conflicting reinstallation
 // fails closed; an exact retry is idempotent, including after outcome unknown.
-func PersistPlanAdmission(lease *RuntimeStoreLease, admission PlanAdmission) error {
+func (lease *RuntimeStoreLease) PersistPlanAdmission(admission PlanAdmission) error {
 	if lease == nil || !validPlanAdmission(admission) {
 		return ErrPlanAdmission
 	}

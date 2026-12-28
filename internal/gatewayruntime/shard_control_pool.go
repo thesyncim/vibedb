@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
@@ -403,8 +404,7 @@ type gatewayPooledPeerConnection struct {
 	cancelRedial  context.CancelFunc
 }
 
-func newGatewayPooledPeerConnection(
-	opener *gatewayShardControlOpener,
+func (opener *gatewayShardControlOpener) newPooledPeerConnection(
 	key gatewayShardControlPoolKey,
 	conn rafttransport.PeerConnection,
 	tlsGen uint64,
@@ -441,10 +441,16 @@ type receiptConnection struct {
 	frame [160]byte
 }
 
-var receiptConnections = sync.Pool{New: func() any { return new(receiptConnection) }}
+var receiptConnections = memlife.NewPool(nil, (*receiptConnection).reset)
 
-func borrowReceiptConnection(opener *gatewayShardControlOpener, key gatewayShardControlPoolKey, idle gatewayIdleShardControlConn) *receiptConnection {
-	c := receiptConnections.Get().(*receiptConnection)
+func (c *receiptConnection) reset() bool {
+	// Drop the opener, transport and any request spill beyond the inline frame.
+	*c = receiptConnection{}
+	return true
+}
+
+func (opener *gatewayShardControlOpener) borrowReceiptConnection(key gatewayShardControlPoolKey, idle gatewayIdleShardControlConn) *receiptConnection {
+	c := receiptConnections.Get()
 	c.init(opener, key, idle.conn, idle.tlsGen, true, nil)
 	c.reqBuf = c.frame[:0]
 	return c
@@ -453,7 +459,6 @@ func borrowReceiptConnection(opener *gatewayShardControlOpener, key gatewayShard
 func (c *receiptConnection) Close() error {
 	err := c.gatewayPooledPeerConnection.Close()
 	<-c.opener.slots
-	*c = receiptConnection{}
 	receiptConnections.Put(c)
 	return err
 }

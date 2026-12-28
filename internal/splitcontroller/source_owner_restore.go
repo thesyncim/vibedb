@@ -208,7 +208,7 @@ type SourceOwnerRestorer interface {
 // RF3SourceOwnerRestorer sends a restore to each source replica in parallel.
 type RF3SourceOwnerRestorer struct{ client *SourceOwnerRestoreClient }
 
-func NewRF3SourceOwnerRestorer(client *SourceOwnerRestoreClient) (*RF3SourceOwnerRestorer, error) {
+func (client *SourceOwnerRestoreClient) NewRF3Restorer() (*RF3SourceOwnerRestorer, error) {
 	if client == nil {
 		return nil, ErrSourceOwnerRestore
 	}

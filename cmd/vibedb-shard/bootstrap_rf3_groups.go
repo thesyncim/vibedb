@@ -233,7 +233,7 @@ func bootstrapPreparedRF3Groups(
 			return replicacontrol.ErrCapacityUnavailable
 		}
 	}
-	capacityDirectory, err := newRF3CapacitySourceDirectory(nil, prepared, nil,
+	capacityDirectory, err := (*rf3SchemaActivator)(nil).newCapacitySourceDirectory(prepared, nil,
 		func(ctx context.Context, _ replicacontrol.CapacityRequest, samples []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error) {
 			if len(samples) == 0 {
 				return replicacontrol.NodeCapacity{}, replicacontrol.ErrCapacityUnavailable
@@ -423,7 +423,7 @@ func combineColdRF3MemberManifests(members []rf3Manifest) (rf3Manifest, error) {
 		if len(bundles) != 1 || member.Listeners != combined.Listeners || !member.TLS.equal(combined.TLS) ||
 			member.AuthorizationPolicy != combined.AuthorizationPolicy || member.DevelopmentOnly != combined.DevelopmentOnly ||
 			member.ReplicaControl.Migration != combined.ReplicaControl.Migration ||
-			!rf3ReadAuthorityManifestEqual(member.ReadAuthority, combined.ReadAuthority) {
+			!member.ReadAuthority.equal(combined.ReadAuthority) {
 			return rf3Manifest{}, errInvalidBootstrapRF3Manifest
 		}
 		combined.Groups = append(combined.Groups, bundles[0])

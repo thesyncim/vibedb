@@ -73,7 +73,7 @@ func (connection *tailStreamPeerConn) bytesWritten() []byte {
 
 func TestTailStreamTransportRestartsSenderAfterDurableApplyAndLostResponse(t *testing.T) {
 	plan, artifacts, childActions, before, batch := testTailStreamTransportFixture(t)
-	resolved, err := ResolveLocalTailStreamTarget(plan, artifacts, 1, childActions)
+	resolved, err := plan.ResolveLocalTailStreamTarget(artifacts, 1, childActions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func testTailStreamTransportFixture(t testing.TB) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sourceStore.Close() })
-	sourceActions, err := NewLocalSourceActions(sourceStore, source.machine, source.capture)
+	sourceActions, err := sourceStore.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,9 +343,7 @@ func testTailStreamTransportFixture(t testing.TB) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = childStore.Close() })
-	childActions, err := NewLocalChildActions(
-		childStore, collection, rangesplit.MaxChildArtifactChunkBytes,
-	)
+	childActions, err := childStore.NewLocalChildActions(collection, rangesplit.MaxChildArtifactChunkBytes)
 	if err != nil {
 		t.Fatal(err)
 	}

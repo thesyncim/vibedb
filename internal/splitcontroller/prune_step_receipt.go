@@ -54,7 +54,7 @@ func openRetainedPruneRecord(raw []byte) ([]byte, [32]byte, error) {
 	return raw, receipt, nil
 }
 
-func retainedPruneStepReceipt(plan *Plan, observed Observation) ([32]byte, error) {
+func (plan *Plan) retainedPruneStepReceipt(observed Observation) ([32]byte, error) {
 	var zero [32]byte
 	if plan == nil || observed.Catalog == nil || observed.Certificate == nil {
 		return zero, ErrTopologyConflict

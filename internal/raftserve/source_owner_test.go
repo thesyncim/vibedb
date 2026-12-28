@@ -192,25 +192,25 @@ func TestRegistryAppliedSourceClaimFencesIdentityRegistryAndABA(t *testing.T) {
 	}
 
 	batch := newTestAppliedBatch(group, 10, 3, nil)
-	if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrSourceOwnerMismatch) {
+	if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrSourceOwnerMismatch) {
 		t.Fatalf("ownerless settlement with live owner = %v", err)
 	}
 	wrongToken := token
 	wrongToken.OwnerEpoch++
-	if err := settleAppliedBatchOwned(registry, batch, wrongToken); !errors.Is(err, ErrSourceOwnerMismatch) {
+	if err := ownedBatch(batch, wrongToken).settle(registry); !errors.Is(err, ErrSourceOwnerMismatch) {
 		t.Fatalf("wrong-epoch settlement = %v", err)
 	}
 	wrongRegistry := token
 	wrongRegistry.RegistryID++
-	if err := settleAppliedBatchOwned(registry, batch, wrongRegistry); !errors.Is(err, ErrSourceOwnerMismatch) {
+	if err := ownedBatch(batch, wrongRegistry).settle(registry); !errors.Is(err, ErrSourceOwnerMismatch) {
 		t.Fatalf("wrong-registry settlement = %v", err)
 	}
 	wrongSource := batch
 	wrongSource.source.NodeIncarnation++
-	if err := settleAppliedBatchOwned(registry, wrongSource, token); !errors.Is(err, ErrSourceOwnerMismatch) {
+	if err := ownedBatch(wrongSource, token).settle(registry); !errors.Is(err, ErrSourceOwnerMismatch) {
 		t.Fatalf("wrong-source settlement = %v", err)
 	}
-	if err := settleAppliedBatchOwned(registry, batch, token); err != nil {
+	if err := ownedBatch(batch, token).settle(registry); err != nil {
 		t.Fatalf("owned settlement = %v", err)
 	}
 	if err := registry.Close(); !errors.Is(err, ErrSourceOwnersLive) {

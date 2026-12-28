@@ -29,11 +29,11 @@ func TestShardActionRuntimeDispatcherRequiresExactOperationPlanAndGroupGrant(t *
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := remoteActionTarget(plan, observed, action)
+	target, err := plan.remoteActionTarget(observed, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestExactShardActionRouteResolverUsesPreGrantedUnpublishedGroup(t *testing.
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestRemoteActionEnvelopeBindsOwnedRangeAndRejectsNonCanonicalBytes(t *testi
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func FuzzOpenRemoteActionTarget(f *testing.F) {
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		f.Fatal(err)
 	}

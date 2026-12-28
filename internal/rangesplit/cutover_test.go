@@ -199,7 +199,7 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 	if lagged {
 		wrong := certificate
 		wrong.coordinates.RouteGeneration++
-		wrong.digest = cutoverDigest(&wrong, &CutoverVerifyWorkspace{})
+		wrong.digest = wrong.computeDigest(&CutoverVerifyWorkspace{})
 		if err := partitioner.VerifyCutoverCertificate(wrong); !errors.Is(err, ErrCutoverCertificate) {
 			t.Fatalf("resealed unauthorized target generation accepted: %v", err)
 		}

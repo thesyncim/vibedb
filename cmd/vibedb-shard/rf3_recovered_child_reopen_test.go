@@ -56,10 +56,10 @@ func TestRF3RecoveredChildReopensItsWALWithoutNodeBootstrap(t *testing.T) {
 	defer reopened.Close()
 
 	owner := &rf3NodeOwner{}
-	if got := rf3SelectedNodeOwner(owner, 0, 1); got != owner {
+	if got := owner.forInitialGroup(0, 1); got != owner {
 		t.Fatal("manifest group did not retain shared node-log ownership")
 	}
-	if got := rf3SelectedNodeOwner(owner, 1, 1); got != nil {
+	if got := owner.forInitialGroup(1, 1); got != nil {
 		t.Fatal("adopted child retained shared node-log ownership")
 	}
 	source := &preparedRF3Group{wal: reopened}

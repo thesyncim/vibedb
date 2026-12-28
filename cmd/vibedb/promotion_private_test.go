@@ -119,7 +119,7 @@ func TestVoterSeedWideDirectory(t *testing.T) {
 	}
 	var out bytes.Buffer
 	w := voterSeedWriter{out: &out}
-	if err := writeVoterTree(&w, root, dir, 2, make([]byte, 1024)); err != nil {
+	if err := w.writeTree(root, dir, 2, make([]byte, 1024)); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {

@@ -83,7 +83,7 @@ func decodeDurableExecBatchAckRequest(
 		return errInvalidDurableExecBatchAckRequest
 	}
 	if err := durableExecBatchAckRequestDecoder.Decode(source, request); err != nil ||
-		!validDurableExecBatchAckRequest(request) {
+		!request.valid() {
 		return errInvalidDurableExecBatchAckRequest
 	}
 	return nil
@@ -167,13 +167,13 @@ func (request *durableExecBatchAckWireRequest) UnmarshalVibeJSON(
 	if cursor, err = decodeDurableExecBatchAckFixedHex(cursor, request.AckToken[:]); err != nil {
 		return cursor, err
 	}
-	if !cursor.ExpectObjectClose() || !validDurableExecBatchAckRequest(request) {
+	if !cursor.ExpectObjectClose() || !request.valid() {
 		return cursor, errInvalidDurableExecBatchAckRequest
 	}
 	return cursor, nil
 }
 
-func validDurableExecBatchAckRequest(request *durableExecBatchAckWireRequest) bool {
+func (request *durableExecBatchAckWireRequest) valid() bool {
 	return request != nil &&
 		request.Identity.RequestID != (replication.ID128{}) &&
 		request.Identity.RequestDigest != (replication.Digest{}) &&
@@ -187,8 +187,8 @@ func validDurableExecBatchAckRequest(request *durableExecBatchAckWireRequest) bo
 		request.AckToken != (requestledger.AckToken{})
 }
 
-func validDurableExecBatchAckResponse(response *durableExecBatchAckWireResponse) bool {
-	return response != nil && validDurableExecBatchAckRequest(&response.durableExecBatchAckWireRequest) &&
+func (response *durableExecBatchAckWireResponse) valid() bool {
+	return response != nil && response.durableExecBatchAckWireRequest.valid() &&
 		response.Applied != 0
 }
 
@@ -196,7 +196,7 @@ func writeDurableExecBatchAckResponse(
 	writer *vibejson.Writer,
 	response *durableExecBatchAckWireResponse,
 ) error {
-	if writer == nil || !validDurableExecBatchAckResponse(response) {
+	if writer == nil || !response.valid() {
 		return errInvalidDurableExecBatchAckResponse
 	}
 	if err := writer.BeginObject(); err != nil {

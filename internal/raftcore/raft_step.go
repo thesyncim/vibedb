@@ -36,7 +36,7 @@ func (r *raft) Step(m *pb.Message) error {
 	if m == nil {
 		return errors.New("nil message")
 	}
-	traceReceiveMessage(r, m)
+	r.traceReceiveMessage(m)
 
 	mTerm := m.GetTerm()
 	mt := m.GetType()
@@ -220,7 +220,7 @@ func (r *raft) Step(m *pb.Message) error {
 
 type stepFunc func(r *raft, m *pb.Message) error
 
-func stepLeader(r *raft, m *pb.Message) error {
+func (r *raft) stepLeader(m *pb.Message) error {
 	// These message types do not require any progress for m.From.
 	switch m.GetType() {
 	case pb.MsgBeat:
@@ -289,7 +289,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 					m.GetEntries()[i] = &pb.Entry{Type: pb.EntryNormal.Enum()}
 				} else {
 					r.pendingConfIndex = r.raftLog.lastIndex() + uint64(i) + 1
-					traceChangeConfEvent(cc, r)
+					r.traceChangeConfEvent(cc)
 				}
 			}
 		}
@@ -315,7 +315,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 			return nil
 		}
 
-		sendMsgReadIndexResponse(r, m)
+		r.sendMsgReadIndexResponse(m)
 
 		return nil
 	case pb.MsgForgetLeader:
@@ -499,7 +499,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 				if r.maybeCommit() {
 					// committed index has progressed for the term, so it is safe
 					// to respond to pending read index requests
-					releasePendingReadIndexMessages(r)
+					r.releasePendingReadIndexMessages()
 					r.bcastAppend()
 				} else if r.id != from && pr.CanBumpCommit(r.raftLog.committed) {
 					// This node may be missing the latest commit index, so send it.
@@ -619,7 +619,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 
 // stepCandidate is shared by StateCandidate and StatePreCandidate; the difference is
 // whether they respond to MsgVoteResp or MsgPreVoteResp.
-func stepCandidate(r *raft, m *pb.Message) error {
+func (r *raft) stepCandidate(m *pb.Message) error {
 	// Only handle vote responses corresponding to our candidacy (while in
 	// StateCandidate, we may get stale MsgPreVoteResp messages in this term from
 	// our pre-candidate state).
@@ -664,7 +664,7 @@ func stepCandidate(r *raft, m *pb.Message) error {
 	return nil
 }
 
-func stepFollower(r *raft, m *pb.Message) error {
+func (r *raft) stepFollower(m *pb.Message) error {
 	switch m.GetType() {
 	case pb.MsgProp:
 		if r.lead == None {

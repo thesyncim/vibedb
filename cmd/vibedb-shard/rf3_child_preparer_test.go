@@ -26,8 +26,7 @@ func TestRF3ChildPreparerAcceptsOnlyExactLocalManifestSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparer, err := newRF3ChildPreparer(
-		registry, node,
+	preparer, err := registry.newChildPreparer(node,
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1101},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1102},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1103},

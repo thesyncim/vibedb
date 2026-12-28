@@ -89,9 +89,9 @@ func newRF3DiskSpaceGuard(cfg rf3DiskGuardConfig) (*resourceguard.DiskSpaceGuard
 	return resourceguard.NewDiskSpaceGuard(opts), nil
 }
 
-// rf3DiskGuardPaths collects the deduplicated data and WAL root directories
+// diskGuardPaths collects the deduplicated data and WAL root directories
 // owned by manifest (plus any explicit override path and manifest parent dir).
-func rf3DiskGuardPaths(manifest *rf3Manifest, manifestPath, overridePath string) []string {
+func (manifest *rf3Manifest) diskGuardPaths(manifestPath, overridePath string) []string {
 	var paths []string
 	seen := bytemap.NewSet(8)
 	add := func(p string) {
@@ -254,7 +254,7 @@ func (flags *rf3ResourceFlags) configureForManifest(manifestPath string, manifes
 		fmt.Fprintf(os.Stderr, "RF3 %s\n", plan.Node.Describe())
 	}
 
-	paths := rf3DiskGuardPaths(manifest, manifestPath, *flags.diskWatermarkPath)
+	paths := manifest.diskGuardPaths(manifestPath, *flags.diskWatermarkPath)
 	hardMinFree := flags.effectiveDiskMinFreeBytes()
 	diskGuard, err := newRF3DiskSpaceGuard(rf3DiskGuardConfig{
 		Paths:           paths,

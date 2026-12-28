@@ -172,11 +172,11 @@ func (registry *StaticRegistry) preflightOutbound(
 	if err != nil {
 		return outboundFramePlan{}, err
 	}
-	if err := validateAuthorizedMessage(view, outbound.Message, true); err != nil {
-		if retiredOutboundDestination(view, outbound.Message) {
+	if err := view.validateAuthorizedMessage(outbound.Message, true); err != nil {
+		if view.retiredOutboundDestination(outbound.Message) {
 			return outboundFramePlan{}, fmt.Errorf("%w: %w", err, errRetiredOutboundDestination)
 		}
-		if retiredOutboundSource(view, outbound.Message) {
+		if view.retiredOutboundSource(outbound.Message) {
 			return outboundFramePlan{}, fmt.Errorf("%w: %w", err, errRetiredOutboundSource)
 		}
 		return outboundFramePlan{}, err
@@ -492,10 +492,10 @@ func (registry *StaticRegistry) decodeInbound(
 	if discardCommittedPrefix {
 		message.Entries = nil
 	}
-	authorityErr := validateAuthorizedMessage(view, message, false)
+	authorityErr := view.validateAuthorizedMessage(message, false)
 	message.Entries = entries
 	if authorityErr != nil {
-		retiredResp := message.GetType() == pb.MsgHeartbeatResp && retiredOutboundSource(view, message)
+		retiredResp := message.GetType() == pb.MsgHeartbeatResp && view.retiredOutboundSource(message)
 		if heartbeat != nil {
 			heartbeat.put()
 		}
@@ -725,8 +725,7 @@ func byteSlicesOverlap(left, right []byte) bool {
 	return leftStart-rightStart < uintptr(len(right))
 }
 
-func validateAuthorizedMessage(
-	view *authorityView,
+func (view *authorityView) validateAuthorizedMessage(
 	message *pb.Message,
 	outbound bool,
 ) error {
@@ -736,7 +735,7 @@ func validateAuthorizedMessage(
 	fromRole := view.roleOf(message.GetFrom())
 	toRole := view.roleOf(message.GetTo())
 	if len(message.Entries) != 0 {
-		if _, err := validateAuthorizedConfiguration(view, message.Entries); err != nil {
+		if _, err := view.validateAuthorizedConfiguration(message.Entries); err != nil {
 			return err
 		}
 	}
@@ -744,10 +743,10 @@ func validateAuthorizedMessage(
 	switch msgType {
 	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgAppResp, pb.MsgHeartbeatResp:
 		if fromRole == MemberEnrolled {
-			fromRole = replicationRole(view, message.GetFrom())
+			fromRole = view.replicationRole(message.GetFrom())
 		}
 		if toRole == MemberEnrolled {
-			toRole = replicationRole(view, message.GetTo())
+			toRole = view.replicationRole(message.GetTo())
 		}
 	}
 	if fromRole == MemberEnrolled || toRole == MemberEnrolled {
@@ -769,7 +768,7 @@ func validateAuthorizedMessage(
 			return fmt.Errorf("%w: response target is not a member", ErrUnauthorized)
 		}
 	case pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp:
-		if !votingMember(view, message.GetFrom()) || !votingMember(view, message.GetTo()) {
+		if !view.votingMember(message.GetFrom()) || !view.votingMember(message.GetTo()) {
 			return fmt.Errorf("%w: vote traffic requires voters", ErrUnauthorized)
 		}
 		if outbound && (msgType == pb.MsgVote || msgType == pb.MsgPreVote) && fromRole != MemberVoter {
@@ -789,7 +788,7 @@ func validateAuthorizedMessage(
 // disconnected follower can miss addition and promotion before that exact
 // target becomes leader. Merely adding an endpoint or retaining an old grant
 // does not authorize it: the grant must still name this exact initial cut.
-func replicationRole(view *authorityView, member uint64) MemberRole {
+func (view *authorityView) replicationRole(member uint64) MemberRole {
 	if role := view.roleOf(member); role != MemberEnrolled {
 		return role
 	}
@@ -801,7 +800,7 @@ func replicationRole(view *authorityView, member uint64) MemberRole {
 	return MemberEnrolled
 }
 
-func votingMember(view *authorityView, member uint64) bool {
+func (view *authorityView) votingMember(member uint64) bool {
 	role := view.roleOf(member)
 	if role == MemberVoter {
 		return true
@@ -816,9 +815,9 @@ func votingMember(view *authorityView, member uint64) bool {
 // installed grant's ordered transitions without retaining projected membership
 // or authorizing any sender role. Historical entries require durable replay or
 // the same grant's already applied result.
-func validateAuthorizedConfiguration(view *authorityView, entries []*pb.Entry) (bool, error) {
+func (view *authorityView) validateAuthorizedConfiguration(entries []*pb.Entry) (bool, error) {
 	found := false
-	stage := grantConfigurationStage(view)
+	stage := view.grantConfigurationStage()
 	future := 0
 	for _, entry := range entries {
 		if entry.GetType() == pb.EntryNormal {
@@ -830,7 +829,7 @@ func validateAuthorizedConfiguration(view *authorityView, entries []*pb.Entry) (
 		}
 		if entry.GetIndex() != 0 && entry.GetIndex() <= view.version {
 			if view.replay != nil && view.replay.MatchesCommittedConfiguration(entry, view.version) ||
-				authorizedCommittedConfReplay(view, change, member, digest) {
+				view.authorizedCommittedConfReplay(change, member, digest) {
 				found = true
 				continue
 			}
@@ -852,7 +851,7 @@ func validateAuthorizedConfiguration(view *authorityView, entries []*pb.Entry) (
 	return found, nil
 }
 
-func grantConfigurationStage(view *authorityView) int {
+func (view *authorityView) grantConfigurationStage() int {
 	switch view.roleOf(view.grant.TargetMember) {
 	case MemberEnrolled:
 		return 0
@@ -873,8 +872,7 @@ func grantConfigurationStage(view *authorityView) int {
 // containing that already committed transition. The exact retained grant and
 // resulting roles authorize only historical entries; they do not grant a new
 // transition, a past sender role, or an older frame generation.
-func authorizedCommittedConfReplay(
-	view *authorityView,
+func (view *authorityView) authorizedCommittedConfReplay(
 	change pb.ConfChangeType,
 	member uint64,
 	digest [raftmember.MembershipTransitionDigestBytes]byte,

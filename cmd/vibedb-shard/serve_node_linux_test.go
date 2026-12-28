@@ -122,12 +122,12 @@ func testServeNodeFrontendOpenFailure(t *testing.T, retireGroups bool) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	err = servePreparedRF3WithEmbeddedGateway(ctx, manifest, rf3DefaultExecutionLanes, func(_, address string) (net.Listener, error) {
+	err = servePreparedRF3WithEmbeddedGatewayAndDiagnostics(ctx, manifest, rf3DefaultExecutionLanes, func(_, address string) (net.Listener, error) {
 		if listener := byAddress[address]; listener != nil {
 			return listener, nil
 		}
 		return nil, fmt.Errorf("unexpected listener %q", address)
-	})
+	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "open embedded gateway") {
 		t.Fatalf("frontend Open failure was not returned: %v", err)
 	}

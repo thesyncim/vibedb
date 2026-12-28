@@ -83,7 +83,7 @@ func TestStructuredExecBatchBindsExactAuthorityAndReturnsAckHandle(t *testing.T)
 		LaneOrdinal: 2, GrantDigest: strings.Repeat("03", 32), IssuerSequence: 9,
 		Statements: []serveStatement{{SQL: `DELETE FROM docs WHERE id = 1`}},
 	}
-	identity, ok := structuredExecBatchIdentity(&request)
+	identity, ok := request.structuredExecBatchIdentity()
 	if !ok {
 		t.Fatal("structured identity rejected")
 	}
@@ -196,7 +196,7 @@ func TestArbitraryRequestIDOnlyExecBatchFailsClosed(t *testing.T) {
 		Op: "exec_batch", RequestID: "01000000000000000000000000000000",
 		Statements: []serveStatement{{SQL: `DELETE FROM docs WHERE id = 1`}},
 	}
-	if _, ok := structuredExecBatchIdentity(&request); ok {
+	if _, ok := request.structuredExecBatchIdentity(); ok {
 		t.Fatal("request_id-only request became a structured identity")
 	}
 	response := execRequest(context.Background(), nil, request)
@@ -204,7 +204,7 @@ func TestArbitraryRequestIDOnlyExecBatchFailsClosed(t *testing.T) {
 		t.Fatalf("response=%+v", response)
 	}
 	request.IssuerEpoch = 7
-	if _, ok := structuredExecBatchIdentity(&request); ok {
+	if _, ok := request.structuredExecBatchIdentity(); ok {
 		t.Fatal("partial issuer identity accepted")
 	}
 }

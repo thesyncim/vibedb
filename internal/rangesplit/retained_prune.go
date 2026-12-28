@@ -82,8 +82,7 @@ type RetainedPruneAuthorityProof struct {
 	cutover    [sha256.Size]byte
 }
 
-func NewRetainedPruneAuthorityProof(
-	partitioner *Partitioner,
+func (partitioner *Partitioner) NewRetainedPruneAuthorityProof(
 	certificate CutoverCertificate,
 	manifest *distribution.Manifest,
 	generation uint64,
@@ -101,8 +100,7 @@ func NewRetainedPruneAuthorityProof(
 
 // NewCertifiedRetainedPruner consumes only a proof constructed by this
 // package's exact manifest validator.
-func NewCertifiedRetainedPruner(
-	partitioner *Partitioner,
+func (partitioner *Partitioner) NewCertifiedRetainedPruner(
 	certificate CutoverCertificate,
 	authority RetainedPruneAuthorityProof,
 	persistedCursor []byte,
@@ -115,7 +113,7 @@ func NewCertifiedRetainedPruner(
 		) != nil {
 		return nil, ErrRetainedPrune
 	}
-	return newRetainedPruner(partitioner, certificate, authority.operation, persistedCursor)
+	return partitioner.newRetainedPruner(certificate, authority.operation, persistedCursor)
 }
 
 // RetainedPruneWorkspace owns scan and serialization scratch. Reuse it
@@ -139,8 +137,7 @@ type RetainedPruneWorkspace struct {
 	bound      *retainedPruneScan
 }
 
-func newRetainedPruner(
-	partitioner *Partitioner,
+func (partitioner *Partitioner) newRetainedPruner(
 	certificate CutoverCertificate,
 	operation [sha256.Size]byte,
 	persistedCursor []byte,
@@ -163,7 +160,7 @@ func newRetainedPruner(
 		return pruner, nil
 	}
 	cursor, err := OpenRetainedPruneCursor(persistedCursor)
-	if err != nil || cursor.operation != operation || !retainedPruneCursorMatches(partitioner, certificate, cursor) {
+	if err != nil || cursor.operation != operation || !partitioner.retainedPruneCursorMatches(certificate, cursor) {
 		return nil, ErrRetainedPrune
 	}
 	pruner.installCursor(*cursor)
@@ -192,8 +189,8 @@ func (p *Partitioner) VerifyRetainedPruneCompletion(
 ) error {
 	if p == nil || p.VerifyCutoverCertificate(certificate) != nil ||
 		operation == ([sha256.Size]byte{}) || cursor.operation != operation ||
-		!validRetainedPruneCursor(&cursor) || cursor.phase != RetainedPruneComplete ||
-		!retainedPruneCursorMatches(p, certificate, &cursor) {
+		!cursor.valid() || cursor.phase != RetainedPruneComplete ||
+		!p.retainedPruneCursorMatches(certificate, &cursor) {
 		return ErrRetainedPrune
 	}
 	return nil
@@ -262,7 +259,7 @@ func (p *RetainedPruner) Advance(
 		return RetainedPruneBatch{}, false, ErrRetainedPrune
 	}
 	if !fenceMatchesRetainedCursor(snapshot.Fence(), &p.cursor) ||
-		!captureMatchesRetainedCursor(capture, &p.cursor) {
+		!capture.matchesRetainedCursor(&p.cursor) {
 		return RetainedPruneBatch{}, false, ErrRetainedPrune
 	}
 	planned, scanned, eof, err := p.scan(snapshot, limits, workspace)
@@ -305,14 +302,14 @@ func (p *RetainedPruner) Advance(
 		return RetainedPruneBatch{}, false, p.persistCursor(next, persist)
 	}
 	collection, ok := snapshot.Relation(1)
-	if !ok || collection == nil || !captureMatchesRetainedCursor(capture, &p.cursor) {
+	if !ok || collection == nil || !capture.matchesRetainedCursor(&p.cursor) {
 		return RetainedPruneBatch{}, false, ErrRetainedPrune
 	}
 	next.phase = RetainedPruneVerify
 	next.relation = 1
 	next.scanAfter = nil
 	next.snapshotGeneration = collection.Generation()
-	h := retainedPruneHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(retainedPruneProofDomain)
 	_, _ = h.Write(p.certificate.digest[:])
 	_ = h.Sum(next.retainedDigest[:0])
@@ -329,7 +326,7 @@ func (p *RetainedPruner) advanceRetainedEntry(
 		return errors.Join(ErrRetainedPrune, err)
 	}
 	next := p.cursor
-	advanceRetainedCursorPublication(&next, entry)
+	next.advancePublication(entry)
 	return p.persistCursor(next, persist)
 }
 
@@ -346,12 +343,12 @@ func (p *RetainedPruner) advanceCompletedRetainedEntry(
 		return errors.Join(ErrRetainedPrune, err)
 	}
 	next := p.cursor
-	advanceRetainedCursorPublication(&next, entry)
-	if !advanceCompletedRetainedCounts(&next, entry) {
+	next.advancePublication(entry)
+	if !next.advanceCompletedCounts(entry) {
 		return ErrRetainedPrune
 	}
 	next.snapshotGeneration = collection.Generation()
-	h := retainedPruneHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(retainedPruneProofDomain)
 	_, _ = h.Write(p.cursor.retainedDigest[:])
 	_, _ = h.Write(entry.EntryDigest[:])
@@ -364,7 +361,7 @@ func (p *RetainedPruner) advanceCompletedRetainedEntry(
 	return p.persistCursor(next, persist)
 }
 
-func advanceCompletedRetainedCounts(next *RetainedPruneCursor, entry TailEntry) bool {
+func (next *RetainedPruneCursor) advanceCompletedCounts(entry TailEntry) bool {
 	for index := range entry.Transitions {
 		transition := &entry.Transitions[index]
 		beforeBytes, afterBytes := uint64(0), uint64(0)
@@ -460,12 +457,12 @@ func (p *RetainedPruner) retainedRow(
 	return err == nil && p.partitioner.childFor(point) == int(p.partitioner.retained)
 }
 
-func advanceRetainedCursorPublication(next *RetainedPruneCursor, entry TailEntry) {
+func (next *RetainedPruneCursor) advancePublication(entry TailEntry) {
 	next.applied, next.term = entry.Applied, entry.Term
 	next.dataChain, next.entry = entry.AfterDataChainDigest, entry.EntryDigest
 }
 
-func retainedPruneHasher(workspace *RetainedPruneWorkspace) hash.Hash {
+func (workspace *RetainedPruneWorkspace) resetHasher() hash.Hash {
 	if workspace.hasher == nil {
 		workspace.hasher = sha256.New()
 	}
@@ -513,7 +510,7 @@ func fenceMatchesRetainedCursor(
 		fence.Binding.RouteGeneration == cursor.routeGeneration
 }
 
-func captureMatchesRetainedCursor(capture *SourceCapture, cursor *RetainedPruneCursor) bool {
+func (capture *SourceCapture) matchesRetainedCursor(cursor *RetainedPruneCursor) bool {
 	if capture == nil || cursor == nil {
 		return false
 	}
@@ -529,8 +526,7 @@ func captureMatchesRetainedCursor(capture *SourceCapture, cursor *RetainedPruneC
 		}
 }
 
-func retainedPruneCursorMatches(
-	partitioner *Partitioner,
+func (partitioner *Partitioner) retainedPruneCursorMatches(
 	certificate CutoverCertificate,
 	cursor *RetainedPruneCursor,
 ) bool {

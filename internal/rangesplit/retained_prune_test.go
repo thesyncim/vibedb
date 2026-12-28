@@ -23,7 +23,7 @@ func TestRetainedPrunePendingRowsRoundTripExactOldDocuments(t *testing.T) {
 		relation: 1, relationCount: 1,
 		pendingCount: 2, pendingKeyBytes: 2, pendingKeys: raw,
 	}}
-	if !validPendingPruneKeys(&pruner.cursor) {
+	if !pruner.cursor.validPendingPruneKeys() {
 		t.Fatal("canonical pending rows rejected")
 	}
 	var workspace RetainedPruneWorkspace
@@ -332,9 +332,7 @@ func TestRetainedPrunerResumesAcrossBothApplyCrashWindows(t *testing.T) {
 	); !errors.Is(err, ErrRetainedPrune) {
 		t.Fatalf("unpublished prune authority=%v", err)
 	}
-	if _, err := NewCertifiedRetainedPruner(
-		partitioner, certificate, RetainedPruneAuthorityProof{}, nil,
-	); !errors.Is(err, ErrRetainedPrune) {
+	if _, err := partitioner.NewCertifiedRetainedPruner(certificate, RetainedPruneAuthorityProof{}, nil); !errors.Is(err, ErrRetainedPrune) {
 		t.Fatalf("pruner accepted unpublished source authority=%v", err)
 	}
 	corrupt := bytes.Clone(persisted)
@@ -719,7 +717,7 @@ func newTestRetainedPruner(
 	persisted []byte,
 ) (*RetainedPruner, error) {
 	t.Helper()
-	return newRetainedPruner(partitioner, certificate, [sha256.Size]byte{1}, persisted)
+	return partitioner.newRetainedPruner(certificate, [sha256.Size]byte{1}, persisted)
 }
 
 func retainedPruneCommand(

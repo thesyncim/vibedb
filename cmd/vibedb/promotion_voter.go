@@ -351,7 +351,7 @@ func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, off
 		if e != nil || !voterFileAllowed(name, i+1) {
 			return fmt.Errorf("invalid voter file %s", path)
 		}
-		return writeVoterMember(t, path, filepath.ToSlash(name), buf)
+		return t.writeMember(path, filepath.ToSlash(name), buf)
 	}
 	// No client keys, other member keys, or the standalone source image.
 	for _, p := range []string{node.Certificate, node.Key, node.GatewayCertificate, node.GatewayKey, c.Roots, c.AuthorizationPolicy, c.DurableAckKey, c.CatalogPath, devPhysicalControlPath(c, i), filepath.Join(root, "initial-node-directory.vibejson"), filepath.Join(root, fmt.Sprintf("catalog-genesis-node-%d.vibejson", i+1))} {
@@ -359,7 +359,7 @@ func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, off
 			return e
 		}
 	}
-	err := writeVoterTree(t, root, filepath.Dir(node.ServeManifest), i+1, buf)
+	err := t.writeTree(root, filepath.Dir(node.ServeManifest), i+1, buf)
 	if err != nil {
 		return err
 	}

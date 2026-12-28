@@ -70,7 +70,7 @@ func TestRemoteActionServiceReconcilesExactRequestBeforeExecution(t *testing.T) 
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func witnessedActionFixture(t *testing.T, probe sourceServingProbe) (*RemoteActi
 			ReplicaSetVersion:      state.ReplicaSetVersion,
 			ActivePolicyGeneration: binding.ActivePolicyGeneration, ProtectionEpoch: binding.ProtectionEpoch,
 			OwnershipEpoch: binding.OwnershipEpoch, SchemaGeneration: binding.SchemaGeneration,
-			RelationManifestDigest: planRelationManifestDigest(plan), RoutingVersion: binding.RoutingVersion,
+			RelationManifestDigest: plan.relationManifestDigest(), RoutingVersion: binding.RoutingVersion,
 			RouteGeneration: binding.RouteGeneration,
 		},
 		Status: raftmember.RuntimeStatus{MemberID: 1, LeaderID: 1, Term: state.LastTerm,
@@ -124,7 +124,7 @@ func witnessedActionFixture(t *testing.T, probe sourceServingProbe) (*RemoteActi
 	}
 	observed := Observation{Catalog: catalog, SourceState: state,
 		SourceStatus: serving.Status, SourceServing: serving, SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || action.Kind != ActionStartCapture {
 		t.Fatalf("action=%+v err=%v", action, err)
 	}

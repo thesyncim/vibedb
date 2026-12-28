@@ -149,7 +149,7 @@ func validAppliedSourceOwner(owner raftmember.AppliedSourceOwner) bool {
 		owner.MemberID != 0 && owner.StoreID != ([16]byte{}) && owner.NodeIncarnation != 0
 }
 
-func groupSlotOwner(slot *pendingGroupSlot) raftmember.AppliedSourceOwner {
+func (slot *pendingGroupSlot) owner() raftmember.AppliedSourceOwner {
 	if slot == nil || slot.ownerEpoch == 0 {
 		return raftmember.AppliedSourceOwner{}
 	}
@@ -176,7 +176,7 @@ func (registry *Registry) validateSourceOwnerLocked(
 		return noIndex, ErrSourceOwnerMismatch
 	}
 	slot := &registry.groupTable[index]
-	if slot.ownerEpoch != token.OwnerEpoch || groupSlotOwner(slot) != owner {
+	if slot.ownerEpoch != token.OwnerEpoch || slot.owner() != owner {
 		return noIndex, ErrSourceOwnerMismatch
 	}
 	return index, nil

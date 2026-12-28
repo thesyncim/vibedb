@@ -58,7 +58,7 @@ func testRF3ReadAuthorityPolicy() raftauthority.ReadAuthorityPolicy {
 func TestRF3ReadAuthorityManifestRequiresExactVoterRoster(t *testing.T) {
 	config := testRF3ReadAuthorityConfig()
 	group := testRF3ReadAuthorityGroup()
-	if err := validateRF3ReadAuthority(config, []rf3ManifestGroup{group}, false); err != nil {
+	if err := config.validate([]rf3ManifestGroup{group}, false); err != nil {
 		t.Fatalf("valid RF3 policy rejected: %v", err)
 	}
 	for name, mutate := range map[string]func(*rf3ManifestReadAuthority, *rf3ManifestGroup){
@@ -79,7 +79,7 @@ func TestRF3ReadAuthorityManifestRequiresExactVoterRoster(t *testing.T) {
 		badGroup := group
 		mutate(&badConfig, &badGroup)
 		developmentOnly := name == "development"
-		if err := validateRF3ReadAuthority(&badConfig, []rf3ManifestGroup{badGroup}, developmentOnly); err == nil {
+		if err := badConfig.validate([]rf3ManifestGroup{badGroup}, developmentOnly); err == nil {
 			t.Fatalf("%s configuration accepted", name)
 		}
 	}

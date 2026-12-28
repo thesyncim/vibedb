@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 )
 
-func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
+func (t *voterSeedWriter) writeMember(path, name string, buf []byte) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -67,7 +67,7 @@ func writeDevExclusive(path string, data []byte) error {
 	return errors.Join(werr, serr, cerr)
 }
 
-func writeVoterTree(t *voterSeedWriter, root, dir string, number int, buf []byte) error {
+func (t *voterSeedWriter) writeTree(root, dir string, number int, buf []byte) error {
 	return filepath.WalkDir(dir, func(p string, f fs.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -83,6 +83,6 @@ func writeVoterTree(t *voterSeedWriter, root, dir string, number int, buf []byte
 		if f.IsDir() {
 			return t.member(name, 0, true)
 		}
-		return writeVoterMember(t, p, name, buf)
+		return t.writeMember(p, name, buf)
 	})
 }

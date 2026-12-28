@@ -26,8 +26,7 @@ func TestPreparedPlanObservationDirectoryResolvesUnpublishedRF3Exactly(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := newPlanObservationRequest(
-		plan, snapshot, digest, plan.source.Distribution, plan.children[1].Shard,
+	request := plan.newObservationRequest(snapshot, digest, plan.source.Distribution, plan.children[1].Shard,
 		plan.children[1].AllocationGeneration, 1, rf3ChildLeaders(),
 	)
 	directory, err := NewPreparedPlanObservationPeerDirectory(catalog)

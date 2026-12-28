@@ -400,7 +400,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			}
 			break
 		}
-		raw, err := encodeDevNodePlan(&nodeInput)
+		raw, err := nodeInput.encode()
 		if err != nil {
 			return devClusterManifest{}, err
 		}
@@ -458,7 +458,7 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 			return fmt.Errorf("%w: physical node has no prepared groups", errDevCluster)
 		}
 		for _, group := range input.Groups {
-			if !devReadAuthorityEqual(group.ReadAuthority, manifest.ReadAuthority) ||
+			if !group.ReadAuthority.equal(manifest.ReadAuthority) ||
 				group.ReadAuthority != nil && !validDevReadAuthority(*group.ReadAuthority) {
 				return fmt.Errorf("%w: physical node read authority differs from cluster policy", errDevCluster)
 			}
@@ -615,7 +615,7 @@ func writeDevPhysicalControls(cluster devClusterManifest) error {
 		if index != 0 {
 			manifest.SplitSources = nil
 		}
-		raw, err := encodeDevReplicaControl(&manifest)
+		raw, err := manifest.encode()
 		if err != nil {
 			return err
 		}

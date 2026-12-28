@@ -103,7 +103,7 @@ func TestReplicatedSplitUsesAppliedSourceFenceNotCatalogCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifacts := testArtifactSet(t, plan, state)
-	action, err := Reconcile(plan, Observation{
+	action, err := plan.Reconcile(Observation{
 		Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state),
 		CaptureHead: state.Applied, Artifacts: &artifacts,
 	})

@@ -21,7 +21,7 @@ func TestServeRequestCapabilitySeparatesReadWriteSchemaAndMixedBatch(t *testing.
 		}}, serviceauthz.CapabilitySchema | serviceauthz.CapabilityDataWrite},
 	}
 	for _, check := range checks {
-		if got := serveRequestCapability(&check.request); got != check.want {
+		if got := check.request.capability(); got != check.want {
 			t.Fatalf("capability=%x want %x", got, check.want)
 		}
 	}

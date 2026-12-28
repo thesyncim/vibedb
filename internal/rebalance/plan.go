@@ -191,7 +191,7 @@ func newPlan(
 		sourceManifest:        sourceManifest, targetManifest: targetManifest,
 		initialConf: initial, learnerConf: learner, voterConf: voter, removedConf: removed,
 	}
-	plan.operation = replicaMoveOperationID(plan)
+	plan.operation = plan.computeOperationID()
 	if plan.operation == (OperationID{}) {
 		return nil, ErrInvalidPlan
 	}
@@ -293,8 +293,7 @@ func (p *Plan) installTransitionIntent(current *gateway.Snapshot) bool {
 // certificate. The certificate must describe the same shard/group/catalog
 // fence and the exact expected learner membership.
 
-func bindCertificate(
-	plan *Plan,
+func (plan *Plan) bindCertificate(
 	certificate replicatedstate.SnapshotBaseCertificate,
 ) (*Plan, error) {
 	state := certificate.Manifest.State
@@ -407,7 +406,7 @@ func recoverReplicaMoveCertificate(
 	if err != nil {
 		return nil, err
 	}
-	plan, err = bindCertificate(plan, certificate)
+	plan, err = plan.bindCertificate(certificate)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +514,7 @@ func (p *Plan) CatalogSnapshotAtHead(
 	return gateway.BuildGroupOwnedShardTransition(current, intent, phase, replacement, command)
 }
 
-func replicaMoveOperationID(plan *Plan) OperationID {
+func (plan *Plan) computeOperationID() OperationID {
 	if plan == nil || plan.sourceManifest == nil || plan.initialConf == nil {
 		return OperationID{}
 	}

@@ -38,8 +38,8 @@ func (authority ClusterPlanCatalogDrainAuthority) ObservePlanCatalogDrain(
 	return PlanCatalogDrainProof{RequestDigest: request.RequestDigest, Certificate: certificate}, nil
 }
 
-func validCatalogDrainCertificate(
-	plan *Plan, catalog *gateway.Snapshot, certificate gateway.ClusterCatalogDrainCertificate,
+func (plan *Plan) validCatalogDrainCertificate(
+	catalog *gateway.Snapshot, certificate gateway.ClusterCatalogDrainCertificate,
 ) bool {
 	if plan == nil || catalog == nil {
 		return false
@@ -52,18 +52,18 @@ func validCatalogDrainCertificate(
 	if err != nil {
 		return false
 	}
-	request := planCatalogDrainRequestAt(plan, catalog.Generation(), digest)
+	request := plan.catalogDrainRequestAt(catalog.Generation(), digest)
 	return certificate.ValidFor(clusterPlanCatalogDrainRequest(request))
 }
 
-func retainedPruneCertificateBinding(
-	plan *Plan, catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
+func (plan *Plan) retainedPruneCertificateBinding(
+	catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
 ) (gateway.RetainedPruneCertificateBinding, error) {
-	return retainedPruneCertificateBindingAt(plan, catalog, catalog.Generation(), cutover)
+	return plan.retainedPruneCertificateBindingAt(catalog, catalog.Generation(), cutover)
 }
 
-func retainedPruneCertificateBindingAt(
-	plan *Plan, catalog *gateway.Snapshot, generation uint64, cutover rangesplit.CutoverCertificate,
+func (plan *Plan) retainedPruneCertificateBindingAt(
+	catalog *gateway.Snapshot, generation uint64, cutover rangesplit.CutoverCertificate,
 ) (gateway.RetainedPruneCertificateBinding, error) {
 	if plan == nil || catalog == nil || generation < plan.planTargetRouteGeneration() ||
 		generation > catalog.Generation() || plan.partitioner == nil ||
@@ -91,14 +91,14 @@ func retainedPruneCertificateBindingAt(
 	}, nil
 }
 
-func deriveRetainedPruneCertificate(
-	plan *Plan, catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
+func (plan *Plan) deriveRetainedPruneCertificate(
+	catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
 	drain gateway.ClusterCatalogDrainCertificate,
 ) (gateway.RetainedPruneCertificate, error) {
-	if !validCatalogDrainCertificate(plan, catalog, drain) {
+	if !plan.validCatalogDrainCertificate(catalog, drain) {
 		return gateway.RetainedPruneCertificate{}, ErrTopologyConflict
 	}
-	binding, err := retainedPruneCertificateBinding(plan, catalog, cutover)
+	binding, err := plan.retainedPruneCertificateBinding(catalog, cutover)
 	if err != nil {
 		return gateway.RetainedPruneCertificate{}, err
 	}
@@ -109,8 +109,8 @@ func deriveRetainedPruneCertificate(
 	return certificate, nil
 }
 
-func validRetainedPruneCertificate(
-	plan *Plan, catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
+func (plan *Plan) validRetainedPruneCertificate(
+	catalog *gateway.Snapshot, cutover rangesplit.CutoverCertificate,
 	certificate gateway.RetainedPruneCertificate,
 ) bool {
 	if plan == nil || catalog == nil {
@@ -118,9 +118,9 @@ func validRetainedPruneCertificate(
 	}
 	certGen := certificate.Binding().Generation
 	if certGen == catalog.Generation() {
-		binding, err := retainedPruneCertificateBinding(plan, catalog, cutover)
+		binding, err := plan.retainedPruneCertificateBinding(catalog, cutover)
 		if err != nil || !certificate.ValidFor(binding) ||
-			!validCatalogDrainCertificate(plan, catalog, certificate.CatalogDrain()) {
+			!plan.validCatalogDrainCertificate(catalog, certificate.CatalogDrain()) {
 			return false
 		}
 		raw, err := gateway.AppendRetainedPruneCertificate(nil, certificate)
@@ -133,12 +133,12 @@ func validRetainedPruneCertificate(
 	if certGen < plan.planTargetRouteGeneration() || certGen > catalog.Generation() {
 		return false
 	}
-	binding, err := retainedPruneCertificateBindingAt(plan, catalog, certGen, cutover)
+	binding, err := plan.retainedPruneCertificateBindingAt(catalog, certGen, cutover)
 	if err != nil || !certificate.ValidFor(binding) {
 		return false
 	}
 	drain := certificate.CatalogDrain()
-	request := planCatalogDrainRequestAt(plan, certGen, drain.Request.CatalogDigest)
+	request := plan.catalogDrainRequestAt(certGen, drain.Request.CatalogDigest)
 	if !drain.ValidFor(clusterPlanCatalogDrainRequest(request)) {
 		return false
 	}

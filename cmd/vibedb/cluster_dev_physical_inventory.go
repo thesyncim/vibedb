@@ -39,7 +39,7 @@ func reconcileDevPhysicalNodeGroup(member devClusterMember, appendMissing bool, 
 	if err != nil {
 		return fmt.Errorf("%w: group split-control child registry", errDevCluster)
 	}
-	bundleRaw, err := devGroupBundle(&groupSource, &split)
+	bundleRaw, err := groupSource.groupBundle(&split)
 	if err != nil {
 		return err
 	}

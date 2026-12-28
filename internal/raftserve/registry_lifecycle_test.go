@@ -32,7 +32,7 @@ func (host *settleThenRejectHost) EnqueueTrackedProposal(
 	_ []byte,
 	_ multiraft.ProposalToken,
 ) error {
-	host.settle = settleAppliedBatch(host.registry, host.batch)
+	host.settle = unownedBatch(host.batch).settle(host.registry)
 	return multiraft.ErrQueueFull
 }
 
@@ -113,7 +113,7 @@ func TestRegistryCancellationRetainsUnresolvedAndAdmittedAttempt(t *testing.T) {
 
 	batch := newTestAppliedBatch(group, 80, 12, data)
 	batch.lookups[0].lookup = testCompletion(t, group, data, 80)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if got := registry.Stats(); got.OutstandingAttempts != 0 ||
@@ -177,7 +177,7 @@ func TestRegistryPrecompletionPreservesLifecycleUntilEveryAdmissionOutcome(t *te
 			token := host.token
 			batch := newTestAppliedBatch(group, 122, 18, data)
 			batch.lookups[0].lookup = testCompletion(t, group, data, 122)
-			if err := settleAppliedBatch(registry, batch); err != nil {
+			if err := unownedBatch(batch).settle(registry); err != nil {
 				t.Fatal(err)
 			}
 			if test.mode == "consumed" {
@@ -251,7 +251,7 @@ func TestRegistryZeroWaiterPrecompletionWaitsForAdmissionOutcome(t *testing.T) {
 			}
 			batch := newTestAppliedBatch(group, 125, 21, data)
 			batch.lookups[0].lookup = testCompletion(t, group, data, 125)
-			if err := settleAppliedBatch(registry, batch); err != nil {
+			if err := unownedBatch(batch).settle(registry); err != nil {
 				t.Fatal(err)
 			}
 			if got := registry.Stats(); got.OutstandingAttempts != 1 || got.Waiters != 0 {
@@ -329,7 +329,7 @@ func TestRegistryProposalRefusalAndMalformedLifecycleNeverHang(t *testing.T) {
 		t.Fatalf("poisoned enqueue = %v", err)
 	}
 	batch := newTestAppliedBatch(group, 90, 13, other)
-	if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrRegistryCorrupt) {
+	if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrRegistryCorrupt) {
 		t.Fatalf("poisoned settlement = %v", err)
 	}
 }
@@ -467,7 +467,7 @@ func TestWaitContextSingleClaimCancellationAndCompletionRace(t *testing.T) {
 	}
 	batch := newTestAppliedBatch(group, 100, 14, data)
 	batch.lookups[0].lookup = testCompletion(t, group, data, 100)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	readyContext, readyCancel := context.WithCancel(context.Background())
@@ -529,7 +529,7 @@ func TestWaiterCancelDefersSlotReuseUntilBlockingClaimantAcknowledges(t *testing
 	}
 	batch := newTestAppliedBatch(group, 120, 16, data)
 	batch.lookups[0].lookup = testCompletion(t, group, data, 120)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if outcome, ready, pollErr := replacement.Poll(); pollErr != nil || !ready ||
@@ -558,7 +558,7 @@ func TestTakeCompletionIntoRejectsBlockingClaimantWithoutReleasingSlot(t *testin
 	<-ctx.entered
 	batch := newTestAppliedBatch(group, 121, 17, data)
 	batch.lookups[0].lookup = testCompletion(t, group, data, 121)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	dst := []byte{1, 2, 3}
@@ -642,7 +642,7 @@ func TestRegistryCloseWakesWaitersClearsBoundsAndFailsClosed(t *testing.T) {
 		t.Fatalf("closed NewHost = %v", err)
 	}
 	batch := newTestAppliedBatch(group, 110, 15, data)
-	if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrRegistryClosed) {
+	if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrRegistryClosed) {
 		t.Fatalf("closed settlement = %v", err)
 	}
 }
@@ -1028,7 +1028,7 @@ func TestRegistryCyclicWaiterSignalPoisonsInsteadOfHanging(t *testing.T) {
 	registry.mu.Unlock()
 	batch := newTestAppliedBatch(group, 124, 20, data)
 	batch.lookups[0].lookup = testCompletion(t, group, data, 124)
-	if err := settleAppliedBatch(registry, batch); !errors.Is(err, ErrRegistryCorrupt) {
+	if err := unownedBatch(batch).settle(registry); !errors.Is(err, ErrRegistryCorrupt) {
 		t.Fatalf("cyclic waiter settlement = %v", err)
 	}
 	if _, _, err := waiter.Poll(); !errors.Is(err, ErrRegistryCorrupt) {
@@ -1082,7 +1082,7 @@ func TestRegistryGroupTerminationReleasesAdmittedAttemptsAndIgnoresLateApply(t *
 	}
 	late := newTestAppliedBatch(group, 160, 20, data)
 	late.lookups[0].lookup = testCompletion(t, group, data, 160)
-	if err := settleAppliedBatch(registry, late); err != nil {
+	if err := unownedBatch(late).settle(registry); err != nil {
 		t.Fatalf("late apply poisoned terminal attempt: %v", err)
 	}
 	if outcome, ready, err := waiter.Poll(); err != nil || !ready ||
@@ -1111,7 +1111,7 @@ func TestRegistryGroupTerminationReleasesAdmittedAttemptsAndIgnoresLateApply(t *
 	}
 	abandonedLate := newTestAppliedBatch(group, 161, 21, data)
 	abandonedLate.lookups[0].lookup = testCompletion(t, group, data, 161)
-	if err := settleAppliedBatch(registry, abandonedLate); err != nil {
+	if err := unownedBatch(abandonedLate).settle(registry); err != nil {
 		t.Fatalf("late apply poisoned abandoned attempt: %v", err)
 	}
 	if outcome, ready, err := retry.Poll(); err != nil || !ready ||
@@ -1179,7 +1179,7 @@ func TestRegistryGroupCapacityAndPendingSignalHaveExactLiveCounts(t *testing.T) 
 
 	batch := newTestAppliedBatch(firstGroup, 170, 22, firstData)
 	batch.lookups[0].lookup = testCompletion(t, firstGroup, firstData, 170)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	if registry.hasPendingGroup(firstGroup) {

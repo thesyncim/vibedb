@@ -191,7 +191,7 @@ func TestRF3DiagnosticInventorySnapshotFailsClosed(t *testing.T) {
 	inventory := &rf3AdoptedGroupInventory{failed: true}
 	children := rf3NativeChildren{group: {Group: group}}
 	inventory.nativeChildren.Store(&children)
-	snapshot := snapshotRF3DiagnosticInventory(inventory)
+	snapshot := inventory.diagnosticSnapshot()
 	if snapshot.usable || len(snapshot.nativeGroups) != 1 || len(snapshot.providers) != 0 {
 		t.Fatalf("failed inventory snapshot usable=%t native=%d providers=%d", snapshot.usable,
 			len(snapshot.nativeGroups), len(snapshot.providers))

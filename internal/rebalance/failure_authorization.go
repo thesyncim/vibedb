@@ -36,15 +36,15 @@ func (plan *Plan) FailedReplicaAuthorizationDigests() (
 		return evidence, placement, false
 	}
 	authorization, err := openFailureAuthorization(plan.failureAuthorization)
-	if err != nil || !validFailedReplicaAuthorization(plan, authorization) {
+	if err != nil || !plan.validFailedReplicaAuthorization(authorization) {
 		return evidence, placement, false
 	}
 	return failureEvidenceDigest(authorization.certificate),
 		replacementPlacementDigest(authorization.candidate), true
 }
 
-func authorizeFailedReplicaMove(
-	plan *Plan, cut FailedReplicaPlanningCut, donor HealthyReplica, candidate ReplacementCandidate,
+func (plan *Plan) authorizeFailedReplicaMove(
+	cut FailedReplicaPlanningCut, donor HealthyReplica, candidate ReplacementCandidate,
 ) error {
 	if plan == nil || len(plan.failureAuthorization) != 0 {
 		return ErrFailureEvidence
@@ -57,7 +57,7 @@ func authorizeFailedReplicaMove(
 		},
 		leader: cut.Leader, donor: donor, candidate: candidate,
 	}
-	if !validFailedReplicaAuthorization(plan, authorization) {
+	if !plan.validFailedReplicaAuthorization(authorization) {
 		return ErrFailureEvidence
 	}
 	raw, err := appendFailureAuthorization(nil, authorization)
@@ -65,7 +65,7 @@ func authorizeFailedReplicaMove(
 		return err
 	}
 	plan.failureAuthorization = raw
-	plan.operation = replicaMoveOperationID(plan)
+	plan.operation = plan.computeOperationID()
 	// Failure evidence is part of the operation identity. Keep the still-local
 	// transition ownership on that final identity before either is persisted.
 	if plan.transitionReady {
@@ -77,16 +77,16 @@ func authorizeFailedReplicaMove(
 	return nil
 }
 
-func restoreFailedReplicaAuthorization(plan *Plan, raw []byte) error {
+func (plan *Plan) restoreFailedReplicaAuthorization(raw []byte) error {
 	if plan == nil || len(raw) == 0 || len(plan.failureAuthorization) != 0 {
 		return ErrFailureEvidence
 	}
 	authorization, err := openFailureAuthorization(raw)
-	if err != nil || !validFailedReplicaAuthorization(plan, authorization) {
+	if err != nil || !plan.validFailedReplicaAuthorization(authorization) {
 		return errors.Join(err, ErrFailureEvidence)
 	}
 	plan.failureAuthorization = bytes.Clone(raw)
-	plan.operation = replicaMoveOperationID(plan)
+	plan.operation = plan.computeOperationID()
 	// Failure evidence is part of the operation identity. Keep the still-local
 	// transition ownership on that final identity before either is persisted.
 	if plan.transitionReady {
@@ -95,7 +95,7 @@ func restoreFailedReplicaAuthorization(plan *Plan, raw []byte) error {
 	return nil
 }
 
-func validFailedReplicaAuthorization(plan *Plan, auth failedReplicaAuthorization) bool {
+func (plan *Plan) validFailedReplicaAuthorization(auth failedReplicaAuthorization) bool {
 	if plan == nil || plan.initialConf == nil || auth.publication.ConfState == nil {
 		return false
 	}

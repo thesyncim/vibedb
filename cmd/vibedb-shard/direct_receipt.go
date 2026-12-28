@@ -65,7 +65,7 @@ func rf3AbortLookup(gate *serviceauthz.Gate, authority serviceauthz.Authority, r
 		if peer != (gateway.ReplicatedEndpoint{}) {
 			return remoteReceiptQuery(ctx, tls, open, peer, group, q)
 		}
-		buf := receiptBuffers.Get().(*receiptLookupBuffers)
+		buf := receiptBuffers.Get()
 		defer receiptBuffers.Put(buf)
 		return inventory.lookupReceipt(group, q, &buf.proof)
 	}

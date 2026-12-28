@@ -38,7 +38,7 @@ func TestRetainedPrunePendingReplayZeroAlloc(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() {
 		retry, err := pruner.openPendingBatch(&workspace)
 		if err != nil || retry.Digest != batch.Digest || retry.DocumentBytes != 3 ||
-			retry.KeyBytes != 3 || retry.Count != 2 || !validRetainedPruneCursor(&pruner.cursor) {
+			retry.KeyBytes != 3 || retry.Count != 2 || !pruner.cursor.valid() {
 			t.Fatalf("retry=%+v err=%v", retry, err)
 		}
 	}); allocs != 0 {
@@ -46,7 +46,7 @@ func TestRetainedPrunePendingReplayZeroAlloc(t *testing.T) {
 	}
 	for end := range cursor.pendingKeys {
 		pruner.cursor.pendingKeys = cursor.pendingKeys[:end]
-		if _, err := pruner.openPendingBatch(&workspace); err == nil || validRetainedPruneCursor(&pruner.cursor) {
+		if _, err := pruner.openPendingBatch(&workspace); err == nil || pruner.cursor.valid() {
 			t.Fatalf("accepted truncated pending frames at byte %d", end)
 		}
 	}
@@ -94,7 +94,7 @@ func TestRetainedPruneRelationFramesAndDigestAreExact(t *testing.T) {
 		}
 		wrong := *reopened
 		wrong.relation = replication.RelationID(3 - int(relation))
-		if validPendingPruneKeys(&wrong) || validRetainedPruneCursor(&wrong) {
+		if wrong.validPendingPruneKeys() || wrong.valid() {
 			t.Fatal("pending rows accepted under another relation")
 		}
 	}
@@ -129,7 +129,7 @@ func TestRetainedPruneCursorRejectsNonRelationCoordinates(t *testing.T) {
 			changed := bytes.Clone(raw)
 			test.edit(changed)
 			var codec RetainedPruneCursorWorkspace
-			retainedPruneCursorDigestInto(&codec, changed[:len(changed)-sha256.Size])
+			codec.digestInto(changed[:len(changed)-sha256.Size])
 			copy(changed[len(changed)-sha256.Size:], codec.digest[:])
 			if _, err := OpenRetainedPruneCursor(changed); err == nil {
 				t.Fatal("resealed noncanonical relation cursor accepted")
@@ -139,7 +139,7 @@ func TestRetainedPruneCursorRejectsNonRelationCoordinates(t *testing.T) {
 	for _, keys := range [][][]byte{{[]byte("a"), []byte("a")}, {[]byte("z"), []byte("a")}} {
 		cursor.pendingCount, cursor.pendingKeyBytes = 2, 2
 		cursor.pendingKeys = appendPendingPruneRows(nil, 2, keys, [][]byte{{1}, {2}})
-		if validPendingPruneKeys(&cursor) {
+		if cursor.validPendingPruneKeys() {
 			t.Fatal("duplicate/reordered relation keys accepted")
 		}
 	}
@@ -148,7 +148,7 @@ func TestRetainedPruneCursorRejectsNonRelationCoordinates(t *testing.T) {
 	for _, offset := range []int{2, 7} {
 		cursor.pendingKeys = bytes.Clone(validPending)
 		binary.LittleEndian.PutUint32(cursor.pendingKeys[offset:offset+4], ^uint32(0))
-		if validPendingPruneKeys(&cursor) {
+		if cursor.validPendingPruneKeys() {
 			t.Fatal("unbounded row length accepted before int conversion")
 		}
 	}

@@ -33,7 +33,7 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 	assertOpenAndReconcile := func(observed Observation, want ActionKind, wantGen uint64) (*Plan, Action) {
 		t.Helper()
 		// Original un-rebased plan must reconcile cleanly via internal rebase.
-		action, reconcileErr := Reconcile(plan, observed)
+		action, reconcileErr := plan.Reconcile(observed)
 		if reconcileErr != nil || action.Kind != want || action.CatalogGeneration != wantGen {
 			t.Fatalf("Reconcile(origPlan) at gen=%d => (%+v, %v), want kind=%v gen=%d",
 				observed.Catalog.Generation(), action, reconcileErr, want, wantGen)
@@ -51,7 +51,7 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 		if encodeErr != nil || !bytes.Equal(reencoded, origIntent) || sha256.Sum256(reencoded) != origDigest {
 			t.Fatalf("AppendPlanIntent digest drifted at gen=%d: err=%v", observed.Catalog.Generation(), encodeErr)
 		}
-		reopenedAction, reopenedErr := Reconcile(reopened, observed)
+		reopenedAction, reopenedErr := reopened.Reconcile(observed)
 		if reopenedErr != nil || reopenedAction != action {
 			t.Fatalf("Reconcile(reopened) at gen=%d => (%+v, %v), want %+v",
 				observed.Catalog.Generation(), reopenedAction, reopenedErr, action)
@@ -296,7 +296,7 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 	postView.Observed.SourceNode = rafttransport.NodeID{1}
 	postView.Observed.Stages = observed.Stages
 	postView.Observed.Children = observed.Children
-	if postAction, postErr := Reconcile(plan, postView.Observed); postErr != nil || postAction.Kind != ActionPruneRetained {
+	if postAction, postErr := plan.Reconcile(postView.Observed); postErr != nil || postAction.Kind != ActionPruneRetained {
 		t.Fatalf("Reconcile(CoherentPlanObserver post-publish 26) = (%+v, %v), want ActionPruneRetained",
 			postAction, postErr)
 	}
@@ -317,8 +317,8 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 		t.Fatalf("openRemoteStepPayload(prune at 26): %v", err)
 	}
 	decodedCert, err := gateway.OpenRetainedPruneCertificate(prunePayload.RetainedPrune)
-	if err != nil || !validRetainedPruneCertificate(plan, catalog26, certificate, decodedCert) ||
-		!validSourceTopologyPruneCertificate(plan, prunePayload, observed, decodedCert) {
+	if err != nil || !plan.validRetainedPruneCertificate(catalog26, certificate, decodedCert) ||
+		!plan.validSourceTopologyPruneCertificate(prunePayload, observed, decodedCert) {
 		t.Fatalf("post-publish rebased prune certificate rejected: err=%v", err)
 	}
 
@@ -326,13 +326,11 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 	// completion, retire capture, release sessions, and observe ActionComplete
 	// even after another unrelated DDL (26 -> 27)!
 	publishedManifest, _ := catalog26.Manifest(plan.source.Distribution)
-	pruneAuth, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, publishedManifest, plan.planTargetRouteGeneration(), [32]byte(plan.OperationID()),
-	)
+	pruneAuth, err := plan.partitioner.NewRetainedPruneAuthorityProof(certificate, publishedManifest, plan.planTargetRouteGeneration(), [32]byte(plan.OperationID()))
 	if err != nil {
 		t.Fatalf("NewRetainedPruneAuthorityProof: %v", err)
 	}
-	pruner, err := rangesplit.NewCertifiedRetainedPruner(plan.partitioner, certificate, pruneAuth, nil)
+	pruner, err := plan.partitioner.NewCertifiedRetainedPruner(certificate, pruneAuth, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +353,7 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 		if advErr != nil || closeErr != nil || hasBatch {
 			t.Fatalf("pruner advance hasBatch=%v err=%v close=%v", hasBatch, advErr, closeErr)
 		}
-		pruner, err = rangesplit.NewCertifiedRetainedPruner(plan.partitioner, certificate, pruneAuth, pruneRaw)
+		pruner, err = plan.partitioner.NewCertifiedRetainedPruner(certificate, pruneAuth, pruneRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +407,7 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 	}
 	badObserved := observed
 	badObserved.Catalog = conflictingPost
-	if _, err := Reconcile(plan, badObserved); !errors.Is(err, ErrTopologyConflict) {
+	if _, err := plan.Reconcile(badObserved); !errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("conflicting post-publish Reconcile err = %v, want ErrTopologyConflict", err)
 	}
 }
@@ -439,7 +437,7 @@ func TestControllerServiceAndWitnessedExecutionSurviveUnrelatedCatalogRebase(t *
 		Catalog: catalog22, SourceState: state, SourceStatus: serving.Status,
 		SourceServing: serving,
 	}
-	target, err := remoteActionTarget(plan, obsAt22, Action{Kind: ActionStartCapture})
+	target, err := plan.remoteActionTarget(obsAt22, Action{Kind: ActionStartCapture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,7 +468,7 @@ func TestControllerServiceAndWitnessedExecutionSurviveUnrelatedCatalogRebase(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PersistPlanAdmission(lease, admission19); err != nil {
+	if err := lease.PersistPlanAdmission(admission19); err != nil {
 		t.Fatalf("PersistPlanAdmission(19): %v", err)
 	}
 	binder, err := NewBoundPlanAdmissionBinder(&planAdmissionGrantFactoryStub{
@@ -507,7 +505,7 @@ func TestControllerServiceAndWitnessedExecutionSurviveUnrelatedCatalogRebase(t *
 		if acqErr != nil {
 			return acqErr
 		}
-		if err := PersistPlanAdmission(stepLease, adm); err != nil {
+		if err := stepLease.PersistPlanAdmission(adm); err != nil {
 			_ = stepLease.Release()
 			return err
 		}
@@ -566,7 +564,7 @@ func TestControllerServiceAndWitnessedExecutionSurviveUnrelatedCatalogRebase(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PersistPlanAdmission(lease25, admission25); err != nil {
+	if err := lease25.PersistPlanAdmission(admission25); err != nil {
 		t.Fatalf("PersistPlanAdmission(25): %v", err)
 	}
 	if err := binder.BindPlanAdmission(t.Context(), catalog25, rebased25, admission25, []*RuntimeStoreLease{lease25}); err != nil {
@@ -646,7 +644,7 @@ func TestControllerServiceAndWitnessedExecutionSurviveUnrelatedCatalogRebase(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PersistPlanAdmission(lease26, admission26); err != nil {
+	if err := lease26.PersistPlanAdmission(admission26); err != nil {
 		t.Fatalf("PersistPlanAdmission(post-publish 26): %v", err)
 	}
 	if err := binder.BindPlanAdmission(t.Context(), postPublish26, plan, admission26, []*RuntimeStoreLease{lease26}); err != nil {

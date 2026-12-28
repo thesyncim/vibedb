@@ -78,7 +78,7 @@ func decodeServeRequest(src []byte, request *serveRequest, scratch *serveRequest
 	if request == nil || scratch == nil || len(src) == 0 || len(src) > maxServeRequestBytes {
 		return errInvalidServeRequest
 	}
-	resetServeRequestScratch(scratch, len(src))
+	scratch.reset(len(src))
 	*request = serveRequest{}
 	scratch.target.request = request
 	scratch.target.scratch = scratch
@@ -88,7 +88,7 @@ func decodeServeRequest(src []byte, request *serveRequest, scratch *serveRequest
 	return nil
 }
 
-func resetServeRequestScratch(scratch *serveRequestDecodeScratch, sourceBytes int) {
+func (scratch *serveRequestDecodeScratch) reset(sourceBytes int) {
 	scratch.text = scratch.text[:0]
 	if cap(scratch.text) < sourceBytes {
 		scratch.text = make([]byte, 0, sourceBytes)
@@ -132,7 +132,7 @@ func (target *serveRequestDecodeTarget) UnmarshalVibeJSON(
 		case 0:
 			var text []byte
 			cursor, text, err = decodeServeText(cursor, target.scratch)
-			if err != nil || !setServeOperation(request, text) {
+			if err != nil || !request.setOperation(text) {
 				return cursor, errInvalidServeRequest
 			}
 		case 1:
@@ -173,7 +173,7 @@ func (target *serveRequestDecodeTarget) UnmarshalVibeJSON(
 			request.SQL = ""
 			// The source or caller-owned escape arena backs SQL until this
 			// request's synchronous execution completes.
-			requestSQLSet(request, requestSQL)
+			request.sqlSet(requestSQL)
 		case 10:
 			var value []byte
 			cursor, value, err = decodeServeText(cursor, target.scratch)
@@ -224,7 +224,7 @@ func (target *serveRequestDecodeTarget) UnmarshalVibeJSON(
 	return cursor, nil
 }
 
-func requestSQLSet(request *serveRequest, value []byte) {
+func (request *serveRequest) sqlSet(value []byte) {
 	// Store the top-level SQL in a hidden sentinel statement slot would make
 	// copies fragile. A dedicated field is kept in serveRequest (see serve.go).
 	request.wireSQL = value
@@ -401,7 +401,7 @@ func decodeServeUint64(cursor vibejson.DecodeCursor) (vibejson.DecodeCursor, uin
 	return cursor, value, nil
 }
 
-func setServeOperation(request *serveRequest, value []byte) bool {
+func (request *serveRequest) setOperation(value []byte) bool {
 	switch string(value) {
 	case "":
 		request.Op = ""

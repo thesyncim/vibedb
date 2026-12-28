@@ -56,8 +56,7 @@ type generationScratch struct {
 	sourceLast        uint64
 }
 
-func newGenerationScratch(
-	store *Store,
+func (store *Store) newGenerationScratch(
 	baseIndex uint64,
 	baseTerm uint64,
 	baseKnown bool,
@@ -101,7 +100,7 @@ func (scratch *generationScratch) clearBuffers() {
 }
 
 // Retained records and replayed Ready records share the same decoded bounds.
-func validateGenerationBatch(batch *retainedEntryBatch, maxEntries uint64) error {
+func (batch *retainedEntryBatch) validateGeneration(maxEntries uint64) error {
 	count := batch.len()
 	if count > MaxReadyEntries || uint64(count) > maxEntries {
 		return fmt.Errorf("%w: Ready entry count", ErrBounds)
@@ -529,7 +528,7 @@ func (scratch *generationScratch) readChunkInto(
 		record.envelope.previous != chunk.previous || record.digest != chunk.digest {
 		return fmt.Errorf("%w: generation scratch identity", ErrCorrupt)
 	}
-	if err := unmarshalRetainedEntryBatchInto(dst, record.payload, scratch.store.options, false); err != nil {
+	if err := dst.unmarshal(record.payload, scratch.store.options, false); err != nil {
 		return errors.Join(ErrCorrupt, err)
 	}
 	if dst.len() == 0 || dst.entries[0].index != chunk.first ||

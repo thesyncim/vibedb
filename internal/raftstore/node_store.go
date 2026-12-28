@@ -255,7 +255,7 @@ func (s *NodeStore) usableReadRCU() (*nodeStateSnapshot, error) {
 	return snap, nil
 }
 
-func descriptorForLogKeySnap(snap *nodeStateSnapshot, group uint64) (GroupDescriptor, bool) {
+func (snap *nodeStateSnapshot) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 	if group == 0 || group >= snap.nextLogKey || group > uint64(len(snap.descriptors)) {
 		return GroupDescriptor{}, false
 	}
@@ -728,7 +728,7 @@ func (v *GroupView) Descriptor() (GroupDescriptor, error) {
 	if err != nil {
 		return GroupDescriptor{}, err
 	}
-	d, ok := descriptorForLogKeySnap(snap, v.group)
+	d, ok := snap.descriptorForLogKey(v.group)
 	if !ok {
 		return GroupDescriptor{}, ErrInvalid
 	}
@@ -773,7 +773,7 @@ func (v *GroupView) NodeIdentity() (NodeIdentity, error) {
 	if err != nil {
 		return NodeIdentity{}, err
 	}
-	if _, ok := descriptorForLogKeySnap(snap, v.group); !ok {
+	if _, ok := snap.descriptorForLogKey(v.group); !ok {
 		return NodeIdentity{}, ErrInvalid
 	}
 	return v.store.identity, nil

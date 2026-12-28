@@ -43,7 +43,7 @@ func marshalDevManifest[T any](value *T) ([]byte, error) {
 	return w.Bytes()
 }
 
-func encodeDevNodePlan(plan *devPrepareNodeManifest) ([]byte, error) { return marshalDevManifest(plan) }
-func encodeDevReplicaControl(plan *devReplicaControlManifest) ([]byte, error) {
+func (plan *devPrepareNodeManifest) encode() ([]byte, error) { return marshalDevManifest(plan) }
+func (plan *devReplicaControlManifest) encode() ([]byte, error) {
 	return marshalDevManifest(plan)
 }

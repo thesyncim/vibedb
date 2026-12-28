@@ -43,7 +43,7 @@ func TestRegistryReturnDocSidecarLifecycleBoundsAndDelivery(t *testing.T) {
 		returnDocs:       [][]byte{frame},
 	}
 	batch.lookups[0].lookup = testCompletion(t, group, command, 10)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatalf("settleAppliedBatch: %v", err)
 	}
 	if registry.returnDocCount != 1 {
@@ -81,7 +81,7 @@ func TestRegistryReturnDocSidecarLifecycleBoundsAndDelivery(t *testing.T) {
 			returnDocs:       [][]byte{frame},
 		}
 		b.lookups[0].lookup = testCompletion(t, group, cmd, uint64(20+i))
-		if err := settleAppliedBatch(registry, b); err != nil {
+		if err := unownedBatch(b).settle(registry); err != nil {
 			t.Fatalf("settle %d: %v", i, err)
 		}
 	}

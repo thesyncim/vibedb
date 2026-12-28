@@ -76,14 +76,14 @@ func (r *raft) tickHeartbeat() {
 }
 
 func (r *raft) becomeFollower(term uint64, lead uint64) {
-	r.step = stepFollower
+	r.step = (*raft).stepFollower
 	r.reset(term)
 	r.tick = r.tickElection
 	r.lead = lead
 	r.state = StateFollower
 	r.logger.Infof("%x became follower at term %d", r.id, r.Term)
 
-	traceBecomeFollower(r)
+	r.traceBecomeFollower()
 }
 
 func (r *raft) becomeCandidate() {
@@ -91,14 +91,14 @@ func (r *raft) becomeCandidate() {
 	if r.state == StateLeader {
 		panic("invalid transition [leader -> candidate]")
 	}
-	r.step = stepCandidate
+	r.step = (*raft).stepCandidate
 	r.reset(r.Term + 1)
 	r.tick = r.tickElection
 	r.Vote = r.id
 	r.state = StateCandidate
 	r.logger.Infof("%x became candidate at term %d", r.id, r.Term)
 
-	traceBecomeCandidate(r)
+	r.traceBecomeCandidate()
 }
 
 func (r *raft) becomePreCandidate() {
@@ -109,7 +109,7 @@ func (r *raft) becomePreCandidate() {
 	// Becoming a pre-candidate changes our step functions and state,
 	// but doesn't change anything else. In particular it does not increase
 	// r.Term or change r.Vote.
-	r.step = stepCandidate
+	r.step = (*raft).stepCandidate
 	r.trk.ResetVotes()
 	r.tick = r.tickElection
 	r.lead = None
@@ -122,7 +122,7 @@ func (r *raft) becomeLeader() {
 	if r.state == StateFollower {
 		panic("invalid transition [follower -> leader]")
 	}
-	r.step = stepLeader
+	r.step = (*raft).stepLeader
 	r.reset(r.Term)
 	r.tick = r.tickHeartbeat
 	r.lead = r.id
@@ -144,7 +144,7 @@ func (r *raft) becomeLeader() {
 	// could be expensive.
 	r.pendingConfIndex = r.raftLog.lastIndex()
 
-	traceBecomeLeader(r)
+	r.traceBecomeLeader()
 	emptyEnt := &pb.Entry{Data: nil}
 	if !r.appendEntry(emptyEnt) {
 		// This won't happen because we just called reset() above.

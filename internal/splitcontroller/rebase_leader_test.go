@@ -83,7 +83,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 		t.Fatalf("pre-owner failover chose member=%d leader=%d term=%d, want 2/2/6",
 			view.Member, view.Leader, view.Observed.SourceStatus.Term)
 	}
-	decision, err := Resume(plan, gateway.ReplicatedOperationRecord{Kind: gateway.ReplicatedOperationSplit}, view)
+	decision, err := plan.Resume(gateway.ReplicatedOperationRecord{Kind: gateway.ReplicatedOperationSplit}, view)
 	if err != nil || decision.Waiting() || decision.Action.Kind != ActionStartCapture {
 		t.Fatalf("Resume(pre-owner failover) = (%+v, %v), want ActionStartCapture", decision, err)
 	}
@@ -181,7 +181,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 		Kind:   gateway.ReplicatedOperationSplit,
 		Cursor: operationCursor(Action{Kind: ActionStageChild, Child: 1}, PhaseStage, 1),
 	}
-	sealDecision, err := Resume(plan, ownerRow, ownerView)
+	sealDecision, err := plan.Resume(ownerRow, ownerView)
 	if err != nil || sealDecision.Barrier != BarrierSourceOwnerNotLeader {
 		t.Fatalf("Resume(deposed owner seal) = (%+v, %v), want BarrierSourceOwnerNotLeader", sealDecision, err)
 	}
@@ -193,7 +193,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 	catchUpView.Observed.SourceStatus.Applied = flowState.Applied + 1
 	catchUpView.Observed.SourceStatus.Commit = flowState.Applied + 1
 	catchUpView.Observed.CaptureHead = flowState.Applied + 1
-	catchUpDecision, err := Resume(plan, ownerRow, catchUpView)
+	catchUpDecision, err := plan.Resume(ownerRow, catchUpView)
 	if err != nil || catchUpDecision.Waiting() || catchUpDecision.Action.Kind != ActionCatchUpTail {
 		t.Fatalf("Resume(deposed owner catchup) = (%+v, %v), want ActionCatchUpTail", catchUpDecision, err)
 	}
@@ -213,7 +213,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 		t.Fatalf("ObservePlan(restored owner) = (%d, %d, %v), want (1, 1, nil)", restoredView.Member, restoredView.Leader, err)
 	}
 	restoredView.Observed.Stages[1] = &stageCursor
-	restoredDecision, err := Resume(plan, ownerRow, restoredView)
+	restoredDecision, err := plan.Resume(ownerRow, restoredView)
 	if err != nil || restoredDecision.Waiting() || restoredDecision.Action.Kind != ActionSealSource {
 		t.Fatalf("Resume(restored owner) = (%+v, %v), want ActionSealSource", restoredDecision, err)
 	}
@@ -229,7 +229,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 			unknownView.Member, unknownView.Leader, err)
 	}
 	unknownView.Observed.Stages[1] = &stageCursor
-	unknownDecision, err := Resume(plan, ownerRow, unknownView)
+	unknownDecision, err := plan.Resume(ownerRow, unknownView)
 	if err != nil || unknownDecision.Barrier != BarrierSourceLeaderUnknown {
 		t.Fatalf("Resume(unreachable higher-term leader) = (%+v, %v), want BarrierSourceLeaderUnknown",
 			unknownDecision, err)
