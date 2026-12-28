@@ -50,9 +50,16 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 	}
 	var sumView *storeio.BSIView
 	var costTarget *storeio.BSIView
+	var colViewsBuf [8]*storeio.BSIView
+	var colViews []*storeio.BSIView
+	if len(p.columns) <= len(colViewsBuf) {
+		colViews = colViewsBuf[:len(p.columns)]
+	} else {
+		colViews = make([]*storeio.BSIView, len(p.columns))
+	}
 	needCount := false
 	needMinMax := false
-	for _, col := range p.columns {
+	for c, col := range p.columns {
 		switch col.agg {
 		case aggCount:
 			if col.value >= 0 {
@@ -72,6 +79,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 			}
 			sumView = iv
 			costTarget = iv
+			colViews[c] = iv
 		case aggMin, aggMax:
 			if col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
 				return false, nil
@@ -83,6 +91,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 			if costTarget == nil {
 				costTarget = iv
 			}
+			colViews[c] = iv
 			needMinMax = true
 		default:
 			return false, nil
@@ -160,8 +169,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(sumVal)}
 			}
 		case aggMin:
-			iv, _ := b.Int.Column(p.numPaths[col.num].indexPath())
-			mv, ok, err := iv.Min(maskV, &sc.dict.BSI)
+			mv, ok, err := colViews[c].Min(maskV, &sc.dict.BSI)
 			if err != nil {
 				return true, err
 			}
@@ -171,8 +179,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(mv)}
 			}
 		case aggMax:
-			iv, _ := b.Int.Column(p.numPaths[col.num].indexPath())
-			mv, ok, err := iv.Max(maskV, &sc.dict.BSI)
+			mv, ok, err := colViews[c].Max(maskV, &sc.dict.BSI)
 			if err != nil {
 				return true, err
 			}
@@ -275,12 +282,26 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 
 	overflow := false
 	nonNullRows := uint64(0)
+	var nnGroupSum int64
+	nnGroupHasAny := false
+	nnGroupSumOvf := false
 	err = dv.GroupByStringCountSum(maskV, aggView, &sc.dict, func(val []byte, count uint64, sum int64, sumNN, sumOK bool) bool {
 		if !sumOK {
 			overflow = true
 			return false
 		}
 		nonNullRows += count
+		if sumNN {
+			nnGroupHasAny = true
+			if !nnGroupSumOvf {
+				next, ok := checkedAddInt64(nnGroupSum, sum)
+				if ok {
+					nnGroupSum = next
+				} else {
+					nnGroupSumOvf = true
+				}
+			}
+		}
 		// Copy key bytes into sc.keySlab (0 allocs warm) so Result writes safely.
 		off := len(sc.keySlab)
 		sc.keySlab = append(sc.keySlab, val...)
@@ -321,22 +342,21 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 				}
 				nSum, nNN, nOK, err = aggView.Sum(&sc.nullView, &sc.dict.BSI)
 			} else {
-				// Build complement of dv.BSI().EBM() via full-range minus EBM?
-				// Simpler: total sum minus non-null group sum (exact when no overflow!).
+				// Reuse non-null group sum computed above when it did not overflow int64.
 				var tSum int64
 				var tNN, tOK bool
 				tSum, tNN, tOK, err = aggView.Sum(nil, &sc.dict.BSI)
 				if err == nil && tOK {
-					var nnSum int64
-					var nnNN, nnOK bool
-					nnSum, nnNN, nnOK, err = aggView.Sum(dv.BSI().EBM(), &sc.dict.BSI)
+					nnSum, nnOK := nnGroupSum, !nnGroupSumOvf
+					if !nnOK {
+						nnSum, _, nnOK, err = aggView.Sum(dv.BSI().EBM(), &sc.dict.BSI)
+					}
 					if err == nil && nnOK {
 						nOK = true
-						nNN = tNN && (!nnNN || aggView.NonNullCount() > 0)
 						nSum = tSum - nnSum
-						// Check if any NULL group row actually has a non-null agg value.
-						if aggView.NonNullCount() == storeio.CountAnd(aggView.EBM(), dv.BSI().EBM()) {
-							nNN, nSum = false, 0
+						nNN = tNN && (!nnGroupHasAny || aggView.NonNullCount() > storeio.CountAnd(aggView.EBM(), dv.BSI().EBM()))
+						if !nNN {
+							nSum = 0
 						}
 					} else {
 						nOK = nnOK

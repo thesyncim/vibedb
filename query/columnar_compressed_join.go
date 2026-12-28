@@ -1,7 +1,6 @@
 package query
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -32,6 +31,8 @@ type joinExecScratch struct {
 	dimSelMap    []bool
 	dimCols      []int
 	factCols     []int
+	outSlots     []int
+	active       compressedJoin
 	dimBlocks    []joinDimBlock
 	dimDecoded   []*columnbatch.Batch
 	dimJoinCols  []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
@@ -66,7 +67,9 @@ func joinFindOrInsertGroup(
 	groups *[]joinGroupEntry,
 	groupAggs *[]columnarAggState,
 	groupTab *[]uint32,
-	arena []byte,
+	tableArena []byte,
+	copyInto *[]byte,
+	keyArena []byte,
 	kv columnarGroupKeyVal,
 	h uint64,
 	outputs []CompressedJoinOutput,
@@ -94,6 +97,11 @@ func joinFindOrInsertGroup(
 	for {
 		entry := tab[slot]
 		if entry == 0 {
+			if copyInto != nil && !kv.isNull && kv.typ == columnbatch.TypeBytes {
+				off := len(*copyInto)
+				*copyInto = append(*copyInto, keyArena[kv.strOff:kv.strOff+kv.strLen]...)
+				kv.strOff = off
+			}
 			gIdx = len(gs)
 			nOut := len(outputs)
 			aggStart := len(*groupAggs)
@@ -116,7 +124,7 @@ func joinFindOrInsertGroup(
 			return gIdx, true
 		}
 		idx := int(entry - 1)
-		if gs[idx].hash == h && joinKeyEqual(gs[idx].key, kv, arena, arena) {
+		if gs[idx].hash == h && joinKeyEqual(gs[idx].key, kv, tableArena, keyArena) {
 			return idx, false
 		}
 		slot = (slot + 1) & mask
@@ -166,8 +174,10 @@ func CompressedDictHashJoin(
 		defer sc.Release()
 	}
 
-	// Capture build-side stripes (materialized into owned copies only when multiple blocks exist).
-	var buildStripes [][]byte
+	// Capture build-side stripes in one reusable arena (zero per-stripe clones).
+	var offBuf [16][2]int
+	buildOffs := offBuf[:0]
+	buildArena := sc.join.dimArena[:0]
 	if err = buildSnap.ScanColumnarRawStripesInto(&sc.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		s, merr := v.MaterializeStripeInto(sc.dimStripe)
 		if merr != nil {
@@ -176,12 +186,16 @@ func CompressedDictHashJoin(
 		if v.HasStripeOverflow() {
 			sc.dimStripe = s
 		}
-		buildStripes = append(buildStripes, bytes.Clone(s))
+		start := len(buildArena)
+		buildArena = append(buildArena, s...)
+		buildOffs = append(buildOffs, [2]int{start, len(buildArena)})
 		return nil
 	}); err != nil {
+		sc.join.dimArena = buildArena
 		return 0, stats, err
 	}
-	if len(buildStripes) == 0 {
+	sc.join.dimArena = buildArena
+	if len(buildOffs) == 0 {
 		return 0, stats, nil
 	}
 
@@ -228,7 +242,8 @@ func CompressedDictHashJoin(
 			}
 		}
 
-		for _, bStripe := range buildStripes {
+		for _, bo := range buildOffs {
+			bStripe := buildArena[bo[0]:bo[1]:bo[1]]
 			ok, merr := columnbatch.BuildEncodedDictCodeMap(bStripe, buildCol, pStripe, probeCol, &sc.codeMap, &sc.opScratch)
 			if merr != nil {
 				return merr
@@ -236,7 +251,21 @@ func CompressedDictHashJoin(
 			if !ok {
 				return fmt.Errorf("vibedb: compressed dict join requires EncDict/EncRLE/EncConst columns on both sides")
 			}
-			pairs, ok, merr := columnbatch.JoinEncodedDictStripes(bStripe, buildCol, pStripe, probeCol, mode, &sc.codeMap, sc.joinPairs, &sc.opScratch)
+			var pairs []columnbatch.JoinPair
+			if hasSel && mode == columnbatch.JoinInner {
+				pairs, ok, merr = columnbatch.ProbeEncodedDictSelected(bStripe, buildCol, pStripe, probeCol, sel, &sc.codeMap, sc.joinPairs, &sc.opScratch)
+				if merr != nil {
+					return merr
+				}
+				if !ok {
+					return fmt.Errorf("vibedb: ProbeEncodedDictSelected declined column")
+				}
+				sc.joinPairs = pairs
+				matches += uint64(len(pairs))
+				stats.RowsMatched += uint64(len(pairs))
+				continue
+			}
+			pairs, ok, merr = columnbatch.JoinEncodedDictStripes(bStripe, buildCol, pStripe, probeCol, mode, &sc.codeMap, sc.joinPairs, &sc.opScratch)
 			if merr != nil {
 				return merr
 			}
@@ -334,7 +363,8 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		return Cursor{}, false, nil
 	}
 
-	join := compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+	join := &sc.cSc.join.active
+	*join = compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
 	join.planColumns()
 	defer join.coord.releaseDimensions()
 	if err := join.buildDimensions(&sc.cSc); err != nil {
@@ -352,7 +382,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	if err := join.merge(e); err != nil {
 		return joinFailure(err)
 	}
-	join.publish(&e.Result)
+	if !join.directPublished {
+		join.publish(&e.Result)
+	}
 	sc.compressedStats = stats
 	e.Stats = ExecStats{
 		Workers:            len(join.workers),
@@ -381,14 +413,17 @@ func joinFailure(err error) (Cursor, bool, error) {
 // The coordinator owns the dimension batches until every worker has stopped.
 // During probing only the worker indexed by the scanner mutates its scratch.
 type compressedJoin struct {
-	spec        *CompressedJoinSpec
-	coord       *joinExecScratch
-	cancel      *CancelFlag
-	workers     []*CompressedExecScratch
-	factOutCols []int
-	dimJoinSlot int
-	aggregate   bool
-	countOnly   bool
+	spec            *CompressedJoinSpec
+	coord           *joinExecScratch
+	cancel          *CancelFlag
+	workers         []*CompressedExecScratch
+	factOutCols     []int
+	dimJoinSlot     int
+	groupSlot       int
+	outSlots        []int
+	aggregate       bool
+	countOnly       bool
+	directPublished bool
 }
 
 func (j *compressedJoin) planColumns() {
@@ -397,14 +432,19 @@ func (j *compressedJoin) planColumns() {
 	sc.factCols = sc.factCols[:0]
 	j.aggregate = spec.Grouped
 	j.countOnly = !spec.Grouped
+	j.groupSlot = -1
 	if spec.Grouped {
-		j.addColumn(spec.GroupSide, spec.GroupCol)
+		j.groupSlot = j.addColumn(spec.GroupSide, spec.GroupCol)
 	}
-	for _, out := range spec.Outputs {
+	sc.outSlots = resize(sc.outSlots, len(spec.Outputs))
+	j.outSlots = sc.outSlots
+	for i, out := range spec.Outputs {
 		j.aggregate = j.aggregate || out.Kind != JoinOutputGroupKey
 		if out.Kind != JoinOutputCountStar {
 			j.countOnly = false
-			j.addColumn(out.Side, out.Col)
+			j.outSlots[i] = j.addColumn(out.Side, out.Col)
+		} else {
+			j.outSlots[i] = -1
 		}
 	}
 	for i := range spec.DimPreds {
@@ -419,12 +459,11 @@ func (j *compressedJoin) planColumns() {
 	j.dimJoinSlot = joinColPos(sc.dimCols, spec.DimCol)
 }
 
-func (j *compressedJoin) addColumn(side uint8, col int) {
+func (j *compressedJoin) addColumn(side uint8, col int) int {
 	if side == 1 {
-		addJoinCol(&j.coord.dimCols, col)
-	} else {
-		addJoinCol(&j.coord.factCols, col)
+		return addJoinCol(&j.coord.dimCols, col)
 	}
+	return addJoinCol(&j.coord.factCols, col)
 }
 
 func releaseJoinBatches(batches []*columnbatch.Batch) {
