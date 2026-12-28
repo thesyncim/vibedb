@@ -2,31 +2,32 @@
 
 [Documentation](../README.md) / [Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-fused-node-comparison.py)
 
-Use this test when a change affects how a node hosts several replica
-groups. Run the same workload with each revision first in turn. The
-runner also includes a pinned CockroachDB image by default.
+Use this harness to evaluate changes affecting how a single node hosts multiple
+replica groups. It runs the same workload with each VibeDB revision going first
+in turn, and it also includes a pinned CockroachDB image by default.
 
 | Setting | Configuration |
 | --- | --- |
-| Containers | Separate runs with 12 CPUs, 24 GiB of RAM and swap disabled |
-| VibeDB | Three replicas and a shared node log. The candidate selects three or six physical nodes. |
-| Memory | VibeDB derives defaults from the [cgroup limit](../reference/limits.md). CockroachDB gets 512 MiB each for cache and SQL memory per node. |
-| Overrides | `--parent-arg` and `--candidate-arg` append flags to the corresponding command. |
+| Containers | Separate runs with 12 CPUs, 24 GiB of RAM, and swap disabled. |
+| VibeDB | Three replicas with a shared node log; the candidate can run on three or six physical nodes. |
+| Memory | VibeDB derives defaults from the [cgroup limit](../reference/limits.md). CockroachDB receives 512 MiB for cache and 512 MiB for SQL memory per node. |
+| Overrides | `--parent-arg` and `--candidate-arg` append flags to the matching server command. |
 
-The script changes CockroachDB host authentication and leaves storage
-and sync settings at their defaults.
+The script adjusts CockroachDB host authentication only and leaves storage and
+synchronization settings at their defaults for both engines.
 
 ## Run
 
-You need Docker, Python 3 and Go 1.27. The runner creates a detached
-worktree for each revision, builds every server and client binary before
-the first timed run, and gives each engine, order and case a fresh Docker
-volume. All processes share one host: six nodes here are six processes,
-not six machines.
+Running the comparison requires Docker, Python 3, and Go 1.27. The runner
+checks out a detached worktree for each revision, builds all server and client
+binaries before the first timed run, and isolates every engine, order, and case
+on a fresh Docker volume. Because all processes share one host, a six-node
+configuration represents six processes on one machine rather than six physical
+hosts.
 
-Set `parent` and `candidate` to the two commits you want to compare.
-These examples use the previous commit and the current checkout's
-commit. Keep the two evidence directories separate.
+Set `parent` and `candidate` to the two commits under test (the example below
+compares the previous commit with `HEAD`), and write the base and expanded
+matrices to separate evidence directories.
 
 ```sh
 parent=$(git rev-parse HEAD^)
@@ -38,9 +39,9 @@ python3 scripts/bench/run-fused-node-comparison.py "$out/base" \
   --vibedb-sql-ports 5432 --order both
 ```
 
-Expand to three and six physical nodes with four tables. Compare uniform
-and skewed traffic through a single endpoint and through one endpoint
-per node.
+The expanded matrix runs across three and six physical nodes with four tables,
+comparing uniform and skewed traffic sent through either a single endpoint or
+one endpoint per node.
 
 ```sh
 python3 scripts/bench/run-fused-node-comparison.py "$out/full" \
@@ -53,24 +54,25 @@ python3 scripts/bench/run-fused-node-comparison.py "$out/full" \
 
 ## Protocol and gate
 
-The [base workloads](crdb-sql-method.md#workloads-and-verification)
-measure hits, misses, ordered ranges, aggregates and updates with one
-and eight clients. The expanded run adds `mixed_read_update`.
-The shared `rf3-sqlbench` client in `integration/pgclient` checks every
-returned field and verifies the table after each trial.
+The [base workloads](crdb-sql-method.md#workloads-and-verification) measure
+point hits, misses, ordered ranges, aggregates, and updates at one and eight
+clients, while the expanded matrix adds `mixed_read_update`. The shared
+`rf3-sqlbench` client in `integration/pgclient` validates every returned field
+and verifies the full table after each trial.
 
-Inspect `server_argv` in both reports and the candidate's `SIGUSR1`
-diagnostics in `rf3-diagnostics.json` before attributing changes to
-the new build. To compare a pair of reports, pass the VibeDB file first.
+Before attributing differences to the candidate build, inspect `server_argv` in
+both reports and review the candidate's `SIGUSR1` diagnostics in
+`rf3-diagnostics.json`. To summarize a pair of JSON reports directly, pass the
+VibeDB file first:
 
 ```sh
 python3 scripts/bench/summarize-crdb-sql.py vibedb.json cockroachdb.json
 ```
 
-**A successful exit means the matrix completed.** The runner exits
-nonzero on failure or incomplete runs. It records `not_evaluated` in
-`manifest.json` for the performance criteria. Evaluate them separately
-using both orders.
+**A zero exit status only confirms that the matrix completed.** The runner
+exits nonzero on failures or incomplete runs, and it records `not_evaluated` in
+`manifest.json` for the performance gate. Evaluate the criteria below
+separately across both run orders.
 
 | Criterion | Required result |
 | --- | --- |

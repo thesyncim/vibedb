@@ -2,47 +2,50 @@
 
 [Documentation](../README.md) / [Benchmark recipes](README.md#distributed-scans-and-procedure-results) · [Performance guide](../performance.md)
 
-These experiments answer different questions. For example, 64 sessions
-can reuse their client buffers without allocating, yet a TCP run can
-still allocate as Go adds threads. Check the measurement boundary before
-comparing two rows. A zero in `allocs/op` is a rounded average.
+The experiments below isolate different measurement boundaries. For example,
+64 concurrent sessions can reuse client buffers with zero heap allocations
+while a loopback TCP run still allocates when the Go runtime spawns new OS
+threads. Check what each timer and counter includes before comparing rows, and
+note that `0` in `allocs/op` is a rounded average rather than proof of zero
+allocations.
 
-| Question | Experiment |
+| Focus | Experiment |
 | --- | --- |
-| What happens when many sessions overlap? | [Wide rows, memory use and TCP](#cursor-reuse-under-contention) |
-| What if a sort needs several merge passes? | [Peak RSS and spill costs](#overlapping-readers-and-multi-pass-spills) |
-| Can a batch hide one allocation? | [Process totals](#checking-for-occasional-allocations) |
-| How much work does paging avoid? | [Paged and materialized queries](#cursor-and-join-measurements) |
-| How much does first use cost? | [New connections and files](#cold-cursors-and-spill-costs) |
-| What changes when groups spill? | [Local and gateway aggregation](#multiway-joins-and-grouped-results) |
+| Overlapping sessions, wide rows, and TCP thread growth | [Cursor reuse under contention](#cursor-reuse-under-contention) |
+| Multi-pass sort merges and peak RSS | [Overlapping readers and multi-pass spills](#overlapping-readers-and-multi-pass-spills) |
+| Single allocations hidden by per-operation rounding | [Checking for occasional allocations](#checking-for-occasional-allocations) |
+| Work avoided by paging versus materialization | [Cursor and join measurements](#cursor-and-join-measurements) |
+| First-use cost on new connections and spill files | [Cold cursors and spill costs](#cold-cursors-and-spill-costs) |
+| Spill behavior during local and gateway aggregation | [Multiway joins and grouped results](#multiway-joins-and-grouped-results) |
 
-Each comparison uses the baseline identified in its section. Some older
-results lack a revision or a machine description. Use these as historical
-observations and rerun the workload before making a capacity decision.
+Each comparison is paired with the baseline revision noted in its section.
+Several older runs omit a target revision or machine specification; treat them
+as historical observations and rerun the relevant command before making
+capacity decisions.
 
 ## How to read the tables
 
 | Column or term | Meaning |
 | --- | --- |
-| `B/op`, `allocs/op` | Go's `-benchmem` averages over the iterations in one run. `allocs/op` is an integer, so one allocation in 500 operations prints as 0. |
-| `bytes/batch`, `allocs/batch` | The change in the process totals `TotalAlloc` and `Mallocs` across the whole timed batch, after five untimed warmups. They count every goroutine in the process, including the scheduler. |
-| `net-threads/batch` | Operating-system threads the Go runtime created during the batch. |
-| Previous, Main, before | The baseline commit named in that section: `f4357181`, `b1e1a0fd` or `3c9f0d77`. |
-| Updated, after | The build that was measured against it. The page does not record that build's revision. |
-| Peak RSS | Maximum resident set size of the whole test process from `/usr/bin/time -l`, including the Go runtime and the fixture. |
+| `B/op`, `allocs/op` | Go `-benchmem` averages across iterations in a single run. Because `allocs/op` is truncated to an integer, one allocation across 500 operations reports as 0. |
+| `bytes/batch`, `allocs/batch` | Process-wide `TotalAlloc` and `Mallocs` deltas over the full timed batch after five untimed warmups, capturing every goroutine including the runtime scheduler. |
+| `net-threads/batch` | Operating-system threads created by the Go runtime during the batch. |
+| Previous, Main, before | The baseline commit named in that section (`f4357181`, `b1e1a0fd`, or `3c9f0d77`). |
+| Updated, after | The build compared against the baseline. This page does not record the candidate revision hash. |
+| Peak RSS | Maximum resident set size of the entire test process reported by `/usr/bin/time -l`, including the Go runtime and test fixture. |
 
-The three batch counters come from
-[`internal/benchalloc`](../../internal/benchalloc/measure.go). Every
-section below links to the command that reruns its workload. A rerun
-measures the current checkout on your machine, so compare your own
-before and after and do not expect these figures.
+The three batch counters are collected by
+[`internal/benchalloc`](../../internal/benchalloc/measure.go). Each section
+links to its reproduction command, which measures the current checkout on your
+hardware; compare matched before-and-after runs locally rather than expecting
+identical numbers.
 
 ## Cursor reuse under contention
 
-The following measurements compare the same fixtures against `f4357181`
-on an Apple M4 Max. One overlap operation holds every listed session
-open before releasing any buffers. The scratch benchmark exercises
-client memory only. TCP transactions are measured separately.
+These measurements compare identical fixtures against `f4357181` on an Apple
+M4 Max. Each overlap iteration keeps every listed session open simultaneously
+before releasing buffers. The scratch benchmark exercises client memory only,
+while TCP transactions are timed separately.
 
 | Warm operation | Previous B/op | Previous allocs/op | Updated B/op | Updated allocs/op |
 | --- | ---: | ---: | ---: | ---: |
@@ -54,25 +57,24 @@ client memory only. TCP transactions are measured separately.
 | Snapshot with one 128 KiB value | 139,264 | 1 | 0 | 0 |
 | Eight 1,025-column rows with 96 KiB of text each | 738,432 | 37 | 0 | 0 |
 
-Both 10,000-round client runs reported zero total heap bytes at each
-size with overlapping leases and with concurrent workers. The oversized
-snapshots also reported zero bytes across two 100-operation batches,
-including forced spills. These fixtures fit the [shared idle budgets](../reference/limits.md#query-sql-and-pgwire).
-Cold growth, larger values and changes in the mix of row widths can
-still allocate. No query waits for another session to return a buffer.
+At every session count, both 10,000-round client runs reported zero total heap
+bytes for overlapping leases as well as concurrent workers. Both 100-operation
+batches of oversized snapshots also reported zero bytes, including forced
+spills. These fixtures fit within the [shared idle budgets](../reference/limits.md#query-sql-and-pgwire)
+without blocking on another session to return a buffer, though cold growth,
+larger values, or shifting row widths can still allocate.
 
-A 512-column procedure returning 48 rows through an exported cursor
-also ran without heap allocations across 100 prepared executions.
-The 512-column, 16-row detached header benchmark fell from 92,864 bytes
-and nine allocations per operation to zero. The 32-session procedure
-scratch benchmark fell from 697,732 bytes and 69 allocations to zero.
+A 512-column procedure returning 48 rows via an exported cursor likewise ran
+with zero heap allocations across 100 prepared executions. The 512-column,
+16-row detached header benchmark dropped from 92,864 bytes and nine allocations
+per operation to zero, and the 32-session procedure scratch benchmark dropped
+from 697,732 bytes and 69 allocations to zero.
 
-For grouped reads, each reader holds 257 groups. A forced spill sets
-the intermediate budget to 16 KiB. Readers stay open together until
-every reader has produced a page. Each cell below reports a median
-from three fresh processes per build with `GOMAXPROCS=5`. Peak RSS
-includes the Go runtime and fixtures. Times include concurrent compiler
-load and varied substantially across runs.
+In the grouped-read fixture, each reader tracks 257 groups, forced spills cap
+the intermediate budget at 16 KiB, and all readers remain open until every
+reader has emitted a page. Each cell reports the median of three fresh
+processes per build with `GOMAXPROCS=5`. Peak RSS covers the Go runtime and
+fixtures, and elapsed times reflect concurrent compiler load on the host.
 
 | Readers | Allocs/op before → after | Peak RSS before → after | Time per round before → after |
 | --- | ---: | ---: | ---: |
@@ -80,23 +82,23 @@ load and varied substantially across runs.
 | 32 spilling | 6,936 → 0 | 33.25 → 27.05 MiB | 157 → 135 ms |
 | 64 spilling | 16,163 → 0 | 44.89 → 34.97 MiB | 363 → 243 ms |
 
-The 32-reader runs used eight rounds each and the 64-reader runs used
-five. All nine updated batches reported zero total heap bytes.
+The 32-reader cases ran eight rounds each and the 64-reader case ran five; all
+nine updated batches recorded zero total heap bytes.
 
-For prepared loopback transactions, the server can now read the header
-and a short body together. It preserves any pipelined bytes for the
-next request. The [reproduction commands](README.md#cursor-reuse-under-contention) isolate these paths.
+For prepared loopback transactions, the server now reads the request header
+together with a short body while preserving any pipelined bytes for the next
+request. The [reproduction commands](README.md#cursor-reuse-under-contention)
+isolate these paths.
 
-Check `net-threads/batch` alongside `bytes/batch` and `allocs/batch`.
-A run of 1,000 rounds with eight TCP sessions reproduced 15,960 bytes
-and 18 allocations while the Go runtime added three threads. The
-allocation profile attributed 5,320 bytes per thread to runtime thread
-creation on this machine. A rounded zero in `allocs/op` can hide this
-cost. The process totals include it.
+Always inspect `net-threads/batch` alongside `bytes/batch` and
+`allocs/batch`. One 1,000-round run with eight TCP sessions recorded 15,960
+bytes and 18 allocations while the Go runtime created three OS threads, and
+allocation profiling attributed 5,320 bytes per thread to runtime thread
+creation on this machine. A rounded `0` in `allocs/op` hides that cost,
+whereas process-wide batch totals capture it.
 
-Across three consecutive 1,000-round batches in one process, the
-updated TCP benchmark reported the following totals. Each session
-executes one transaction per round.
+Across three consecutive 1,000-round batches in a single process, where each
+session runs one transaction per round, the updated TCP benchmark reported:
 
 | Sessions | Bytes in batches 1 / 2 / 3 | New threads in batches 1 / 2 / 3 |
 | --- | ---: | ---: |
@@ -104,28 +106,26 @@ executes one transaction per round.
 | 16 | 0 / 5,320 / 0 | 0 / 1 / 0 |
 | 32 | 0 / 0 / 10,640 | 0 / 0 / 2 |
 
-In a separate comparison across three fresh processes per build,
-median times for 8, 16 and 32 transactions per round went from
-1.63, 3.42 and 4.94 ms to 1.78, 3.08 and 5.05 ms respectively.
-Concurrent builds made these results too variable to establish a
-latency improvement.
+In a separate comparison across three fresh processes per build, median times
+for 8, 16, and 32 transactions per round shifted from 1.63, 3.42, and 4.94 ms
+to 1.78, 3.08, and 5.05 ms respectively. Because concurrent builds were active
+during sampling, these variations do not establish a latency improvement.
 
 ## Overlapping readers and multi-pass spills
 
-Rerun with the [overlap commands](README.md#overlapping-readers-and-multi-pass-spills).
+Rerun these workloads with the [overlap commands](README.md#overlapping-readers-and-multi-pass-spills).
 
-`GroupOverlapWarm` holds all readers open before draining any one of
-them. Each reader groups 257 distinct keys and checks the key and sum.
-The spill cases use a 16 KiB intermediate budget. The 4,096-group
-fixture checks that more than 64 runs were written. Both sorts can
-merge through multiple levels.
+`GroupOverlapWarm` keeps every reader open until all of them have started,
+with each reader grouping 257 distinct keys and verifying both key and sum.
+The spill configuration caps the intermediate budget at 16 KiB, and the
+4,096-group fixture verifies that more than 64 runs were written so merges can
+span multiple levels.
 
-For the memory comparison, each binary ran the same fixture in a
-separate process. The table shows medians of three alternating runs
-against `b1e1a0fd`, using 20 iterations for overlapping readers and
-five for the larger group count. Peak RSS from `/usr/bin/time -l`
-includes the test binary, Go runtime and fixture. Each operation in
-the first two rows processes all eight readers.
+To compare memory footprints, each binary executed the same fixture in its own
+process across three alternating runs against `b1e1a0fd` (20 iterations for
+overlapping readers, five for the 4,096-group case). Peak RSS from
+`/usr/bin/time -l` includes the test binary, Go runtime, and fixture, and each
+operation in the first two rows drives all eight readers together.
 
 | Workload | Previous allocs/op | Updated allocs/op | Previous peak RSS | Updated peak RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -133,46 +133,45 @@ the first two rows processes all eight readers.
 | 8 readers, forced spill | 2,296 | 0 | 23.52 MiB | 19.91 MiB |
 | 4,096 groups, multi-pass spill | 14,138 | 0 | 24.72 MiB | 19.73 MiB |
 
-One updated in-memory RSS run recorded a single 16-byte allocation
-across 20 iterations. All six updated spill runs reported zero total
-allocated bytes. Disk load varied substantially. The three multi-pass
-runs ranged from 112 ms to 2.25 s per operation before the change and
-18.5 to 160 ms after it. A separate three-run test with 100 iterations
-and `GOMAXPROCS=3` measured 9.97 ms per operation after the change.
+One updated in-memory RSS run recorded a single 16-byte allocation across 20
+iterations, while all six updated spill runs reported zero total allocated
+bytes. Disk contention varied widely: the three multi-pass runs spanned 112 ms
+to 2.25 s per operation before the change and 18.5 to 160 ms afterward. A
+separate three-run measurement with 100 iterations and `GOMAXPROCS=3` measured
+9.97 ms per operation after the change.
 
-All 42 batches of 100 warmed query operations reported zero total heap
-bytes and allocations. This includes four overlapping text snapshots,
-a 128-column integer projection and a 64-column projection containing
-20 KiB of text. A separate 32-column procedure opens 640 rows, fetches
-row 319 and closes the spilled cursor. Its median was 1.57 ms in memory
-and 1.80 ms on durable storage. All six 100-operation batches reported
-zero total bytes and allocations.
+All 42 batches of 100 warmed query operations—covering four overlapping text
+snapshots, a 128-column integer projection, and a 64-column projection with
+20 KiB of text—reported zero total heap bytes and zero allocations. A separate
+32-column procedure that opens 640 rows, fetches row 319, and closes the
+spilled cursor ran at a median of 1.57 ms in memory and 1.80 ms on durable
+storage, with zero total bytes and zero allocations across all six
+100-operation batches.
 
-The concurrent benchmarks run eight goroutines. Each completes five
-warmup operations before the timed batch begins. Across three batches
-of 1,000 iterations each, the median time per eight operations was
-6.84 µs for registry and snapshot acquisition, use and release, and
-151 µs for eight independent prepared loopback transactions. All three
-local batches and two TCP batches measured zero total heap allocations.
-The other TCP batch included 18 allocations totaling 15,960 bytes,
-consistent with three Go runtime thread starts. These process-wide
-counters include scheduler activity. They give no guarantee of zero
-allocations at arbitrary concurrency.
+The concurrent benchmarks launch eight goroutines, each completing five warmup
+operations before timing starts. Across three batches of 1,000 iterations,
+median latency per eight operations was 6.84 µs for registry and snapshot
+acquisition, use, and release, and 151 µs for eight independent prepared
+loopback transactions. All three local batches and two of the three TCP
+batches recorded zero total heap allocations; the remaining TCP batch saw 18
+allocations totaling 15,960 bytes, matching three Go runtime thread starts.
+Because process-wide counters include scheduler activity, these results do not
+guarantee zero allocations at arbitrary concurrency.
 
 ## Checking for occasional allocations
 
-Rerun with the [warm batch command](README.md#checking-for-occasional-allocations).
+Rerun this suite with the [warm batch command](README.md#checking-for-occasional-allocations).
 
-The warm benchmarks prime each fixture five times and measure the
-change in process-wide Go heap counters across the entire batch.
-`allocs/batch` and `bytes/batch` expose occasional allocations that
-round down to zero per operation. They include runtime and concurrent
-goroutine activity. They exclude the memory already held by the fixture.
+Each warm benchmark runs five priming iterations and then measures process-wide
+Go heap counter deltas across the entire batch. Reporting `allocs/batch` and
+`bytes/batch` exposes rare allocations that would round down to zero per
+operation; the deltas include runtime and concurrent goroutine activity while
+excluding memory already retained by the fixture.
 
-After reusing the write window across the two sort orders and binding
-participant and result capabilities during setup, all 27 batches of
-500 operations reported 0 bytes and 0 allocations per batch on the M4
-Max. The table shows median operation times for these warm batches.
+After reusing the write window across both sort orders and binding participant
+and result capabilities during setup, all 27 batches of 500 operations on the
+M4 Max reported 0 bytes and 0 allocations per batch, with the median operation
+times below.
 
 | Workload | Warm time per operation |
 | --- | ---: |
@@ -184,11 +183,12 @@ Max. The table shows median operation times for these warm batches.
 
 ## Cursor and join measurements
 
-Apple M4 Max, darwin/arm64, SIMD enabled, `GOMAXPROCS=5`. These are
-medians of three 1,000-iteration runs. See the [scan fixtures](README.md#distributed-scans-and-procedure-results) for timing boundaries.
-The last two columns report allocation traffic per operation, including
-amortized startup costs. The Go benchmark rounds allocation counts down.
-These figures do not measure peak RSS or disk usage.
+These medians summarize three 1,000-iteration runs on an Apple M4 Max
+(darwin/arm64, SIMD enabled, `GOMAXPROCS=5`); see the
+[scan fixtures](README.md#distributed-scans-and-procedure-results) for timing
+boundaries. The final two columns report per-operation allocation traffic
+including amortized startup costs, with allocation counts truncated by Go
+benchmark reporting. Peak RSS and disk usage are not measured here.
 
 | Workload | Materialized | Paged | Paged B/op | Paged allocs/op |
 | --- | ---: | ---: | ---: | ---: |
@@ -201,10 +201,10 @@ These figures do not measure peak RSS or disk usage.
 | Aggregate | 160 µs | 14.4 µs | 7 | 0 |
 | Ordered scan | 582 µs | 116 µs | 66 | 0 |
 
-The mixed join shares a single input page across aliases. Materializing it
-used 54,757 B and 264 allocations per query. The short lookahead combines
-`LEAD(n,3,-1)` with a running sum ending two rows ahead. The distant case
-uses 80 for both.
+The mixed join shares a single input page across aliases; materializing it
+cost 54,757 B and 264 allocations per query. The short lookahead combines
+`LEAD(n,3,-1)` with a running sum ending two rows ahead, while the distant case
+uses 80 for both offsets.
 
 | Prepared operation | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
@@ -223,18 +223,18 @@ uses 80 for both.
 | In-memory ROW_NUMBER, 69 rows after offset | 31.7 µs | 52 | 0 |
 | In-memory count and sum, 1,024 rows | 151 µs | 76 | 0 |
 
-The ownership benchmark pins a split read cut and opens the cursor
-directly on the prepared source. It excludes routing and replication.
-The other local OPEN benchmarks include the procedure call and CLOSE.
-Setup and transaction creation are outside those timers.
+The ownership benchmark pins a split read cut and opens the cursor directly on
+the prepared source, excluding routing and replication. The other local OPEN
+benchmarks include the procedure call and `CLOSE`, with setup and transaction
+creation outside the timer.
 
 ## Cold cursors and spill costs
 
-Rerun with the [cold and first-use commands](README.md#cold-cursors-and-spill-costs).
+Rerun these measurements with the [cold and first-use commands](README.md#cold-cursors-and-spill-costs).
 
-Seven paired runs against `3c9f0d77` used 1,000 warm TCP transactions,
-150 first transactions on new connections and 100 spills per run.
-Connection setup, DDL and preparation finish before timing starts.
+Seven paired runs against `3c9f0d77` executed 1,000 warm TCP transactions,
+150 first transactions on new connections, and 100 spills per run, with
+connection setup, DDL, and statement preparation completed before timing.
 
 | Operation | Main | Updated | Updated B/op | Updated allocs/op |
 | --- | ---: | ---: | ---: | ---: |
@@ -242,43 +242,43 @@ Connection setup, DDL and preparation finish before timing starts.
 | First transaction per connection | 92.7 µs | 80.7 µs | 0 | 0 |
 | Spill 20,000 integers and close | 5.08 ms | 1.71 ms | 0 | 0 |
 
-The first-use comparison ran each workload in nine separate processes. The medians below include the first
-use of the buffers. The first TCP transaction is sensitive to scheduling.
-These historical measurements used a timer that restarted after
-connection teardown. One of nine TCP samples included a 16-byte event.
-The current benchmark times only the transaction, from `BEGIN` through
-`ROLLBACK`, including `CALL` and draining all result sets. Independent
-counters around that interval reported zero bytes across 120 fresh
-processes. With the corrected timer, all 300 subsequent single-iteration
-runs reported zero bytes and zero allocations. Their median was 182 µs.
-Connection setup, preparation and teardown can allocate.
+The first-use comparison ran each workload across nine separate processes so
+that medians include initial buffer use, although the first TCP transaction
+remains sensitive to OS scheduling. Those historical measurements used a timer
+that restarted after connection teardown, and one of the nine TCP samples saw
+a 16-byte event. The current benchmark times only the transaction from `BEGIN`
+through `ROLLBACK`—including `CALL` and draining all result sets—and
+independent counters around that window recorded zero bytes across 120 fresh
+processes. With the corrected timer, all 300 subsequent single-iteration runs
+reported zero bytes and zero allocations with a median of 182 µs, while
+connection setup, preparation, and teardown remain free to allocate.
 
 | First use | Main time | Updated time | Main bytes / allocations | Updated bytes / allocations |
 | --- | ---: | ---: | ---: | ---: |
 | Prepared TCP transaction | 231 µs | 227 µs | 13,408 / 21 | 0 / 0 |
 | Spill 20,000 integers | 13.5 ms | 2.73 ms | 614,488 / 66 | 0 / 0 |
 
-File creation times varied with disk load. An earlier five-process
-comparison measured 1.56 ms and 1.18 ms for the same spill. The
-first TCP transaction measured 246 µs and 270 µs in that comparison.
-The single-call samples do not establish a TCP latency improvement.
+File creation time depends heavily on disk load. An earlier five-process run
+measured 1.56 ms and 1.18 ms for the same spill and 246 µs and 270 µs for the
+first TCP transaction, so these single-call samples do not establish a TCP
+latency improvement.
 
-The fixed-width example writes 160,000 bytes including row checksums.
-The process reserves 144 KiB of pointer-free block storage, a small
-cursor slot and a 256-cell prefix with 4 KiB of payload. The small TCP
-result path reserves about 10 KiB across the client and server. These
-buffers have one owner at a time. Additional owners can borrow
-[bounded shared scratch](../reference/limits.md#query-sql-and-pgwire).
-Growing buffers, exhausting idle capacity or using the portable file path
-can allocate.
+The fixed-width workload writes 160,000 bytes including row checksums. The
+process reserves 144 KiB of pointer-free block storage, a small cursor slot,
+and a 256-cell prefix with 4 KiB of payload, while the small TCP result path
+reserves about 10 KiB across client and server. Each buffer has a single owner
+at a time, and additional owners can borrow
+[bounded shared scratch](../reference/limits.md#query-sql-and-pgwire). Growing
+buffers, exhausting idle capacity, or falling back to the portable file path
+can still allocate.
 
 ## Multiway joins and grouped results
 
-Rerun with the [reducer and gateway commands](README.md#multiway-joins-and-grouped-results).
+Rerun these workloads with the [reducer and gateway commands](README.md#multiway-joins-and-grouped-results).
 
-The local cursor joins the same input three times with a full join followed
-by a left join. The 35-row case fits in a single page per input. The
-67-row case enumerates combinations of smaller pages. All four cases
+The local cursor joins the same input three times with a full join followed by
+a left join. At 35 rows each input fits in a single page, whereas at 67 rows
+the operator enumerates combinations of smaller pages; all four cases
 reported zero allocations per operation over 1,000 iterations.
 
 | Rows per input | In memory | Durable |
@@ -286,11 +286,11 @@ reported zero allocations per operation over 1,000 iterations.
 | 35 | 64.3 µs | 59.8 µs |
 | 67 | 1.63 ms | 1.51 ms |
 
-The reducer processes 1,024 rows in 16 pages. The gateway fixture uses
-257 distinct keys, a `HAVING` predicate and in-process participants.
-The spill case sets a 16 KiB intermediate budget. The table shows medians
-of three runs of 100 iterations. Bytes include arena
-growth and temporary file handling across the operation.
+The reducer aggregates 1,024 rows across 16 pages, while the gateway fixture
+processes 257 distinct keys with a `HAVING` predicate and in-process
+participants (with forced spills setting a 16 KiB intermediate budget). The
+table reports medians of three 100-iteration runs, where byte counts include
+arena growth and temporary file handling across the operation.
 
 | Workload | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
@@ -299,9 +299,10 @@ growth and temporary file handling across the operation.
 | Gateway, 257 groups in memory | 208 µs | 791 | 0 |
 | Gateway, 257 groups with forced spill | 1.23 ms | 981 | 0 |
 
-Before packing sorted runs into shared files, the forced gateway spill
-took 18.3 ms and 1,023 allocations per operation. The 1,024-group
-reducer took 1.80 ms and 168 allocations. The latter was slower in
-the repeat run. Disk load varied between these measurements. Use
-`TestDistributedStreamGroupReuse` to check warmed allocations on Linux
-and macOS. See [overlap measurements](#overlapping-readers-and-multi-pass-spills) for larger merges.
+Before sorted runs were packed into shared files, the forced gateway spill
+took 18.3 ms and 1,023 allocations per operation, while the 1,024-group
+reducer ran in 1.80 ms with 168 allocations—faster than in the repeat run,
+reflecting disk load variation between measurements. Use
+`TestDistributedStreamGroupReuse` to check warmed allocations on Linux and
+macOS, and see [overlap measurements](#overlapping-readers-and-multi-pass-spills)
+for larger merges.
