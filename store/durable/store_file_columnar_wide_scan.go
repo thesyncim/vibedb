@@ -116,7 +116,7 @@ func (s *Snapshot) ScanColumnarRawStripesInto(
 	}
 	c := s.collection
 	state := s.state
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	if sc == nil {
 		var tmp ColumnarRawScanScratch
 		return s.ScanColumnarRawStripesInto(&tmp, fn)

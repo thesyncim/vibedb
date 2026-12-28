@@ -736,15 +736,17 @@ func TestOverflowCollectExtentsRejectsCorruptChain(t *testing.T) {
 	defer cache.Close()
 
 	tbl := &Table{
-		storeID: storeID,
-		cache:   cache,
-		options: normalizedFileStoreOptions{
-			Options: Options{
-				PageSize:         int(pageSize),
-				MaxPageSize:      64 << 10,
-				MaxDocumentBytes: 8192,
+		tableResources: tableResources{
+			storeID: storeID,
+			options: normalizedFileStoreOptions{
+				Options: Options{
+					PageSize:         int(pageSize),
+					MaxPageSize:      64 << 10,
+					MaxDocumentBytes: 8192,
+				},
 			},
 		},
+		cache: cache,
 	}
 	bounds := storeio.CommonPrimaryLeafBounds{
 		FileEnd:           fileEnd,

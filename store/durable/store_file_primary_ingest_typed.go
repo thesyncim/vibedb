@@ -30,12 +30,12 @@ func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (stats IngestSta
 	if err := c.prepareIngestLocked(true); err != nil {
 		return IngestStats{}, err
 	}
-	ws := getIngestWorkspace()
+	ws := ingestWorkspacePool.Get()
 	ws.reset(nil)
 	winCols := ws.typedWin[:0]
 	defer func() {
 		ws.typedWin = winCols[:0]
-		ws.release()
+		ingestWorkspacePool.Put(ws)
 	}()
 	if primarySlotGeometryMaintained(c.state.Load().root) {
 		ws.rows = storeio.CommonPrimaryLeafWideSlots

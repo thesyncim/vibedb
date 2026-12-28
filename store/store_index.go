@@ -77,7 +77,7 @@ type storeIndexBuild struct {
 	refs     uint32
 }
 
-func storeExactIndexEqual(a, b *ExactIndex) bool {
+func (a *ExactIndex) samePaths(b *ExactIndex) bool {
 	if a == nil || b == nil || a.N != b.N {
 		return false
 	}
@@ -136,7 +136,7 @@ func (c *Table) deleteIndexLocked(name string) (*storeIndexBuild, bool) {
 
 func (c *Table) equivalentExactIndexLocked(exact *ExactIndex) *storeIndexBuild {
 	for _, existing := range c.indexes {
-		if storeExactIndexEqual(existing.exact, exact) {
+		if existing.exact.samePaths(exact) {
 			return existing
 		}
 	}
@@ -240,7 +240,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 					return tdef.indexInfo(), nil
 				}
 			}
-			ix, err := buildTinIndex(state, tdef)
+			ix, err := state.buildTinIndex(tdef)
 			if err != nil {
 				return IndexInfo{}, err
 			}
@@ -303,7 +303,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			err  error
 		)
 		if bulkRoot == nil && len(bulk.groups) != 0 {
-			base, err = newStorePackedIndexFromBulk(&bulk)
+			base, err = bulk.packIndex()
 			if err != nil {
 				// Keep the complete heap root and Building state retryable. A later
 				// BackfillIndex call can retry only the fold without rescanning rows.
@@ -314,7 +314,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			if len(bulk.groups) != 0 {
 				b.root = bulk.applyTo(bulkRoot)
 			}
-			base, err = newStorePackedIndexFromRoot(b.root)
+			base, err = b.root.packIndex()
 			if err != nil {
 				// Keep the complete heap root and Building state retryable. A later
 				// BackfillIndex call can retry only the fold without rescanning rows.

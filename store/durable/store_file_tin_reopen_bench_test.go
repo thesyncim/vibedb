@@ -104,8 +104,8 @@ func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Table, *t
 		_ = db.Close()
 		b.Fatal("missing docs table after reopen")
 	}
-	waitTinSidecarSaverIdle(c)
-	waitTinCompactorIdle(c)
+	c.waitTinSidecarSaverIdle()
+	c.waitTinCompactorIdle()
 	c.tinSaver.mu.Lock()
 	c.tinSaver.closed = true
 	c.tinSaver.mu.Unlock()

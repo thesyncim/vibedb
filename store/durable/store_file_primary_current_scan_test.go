@@ -144,8 +144,7 @@ func assertBufferedCurrentScan(
 	}
 }
 
-func verifyBufferedCurrentScanWithHook(
-	collection *Table,
+func (collection *Table) verifyBufferedCurrentScanWithHook(
 	oracle map[string][]byte,
 	hook func(key []byte) error,
 ) error {
@@ -496,8 +495,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferStructuralMutationStartsNextCut(t *
 	mutated := false
 	scanDone := make(chan error, 1)
 	go func() {
-		scanErr := verifyBufferedCurrentScanWithHook(
-			collection, oracleAtStart,
+		scanErr := collection.verifyBufferedCurrentScanWithHook(oracleAtStart,
 			func(key []byte) error {
 				if mutated || string(key) != fixture.keys[5] {
 					return nil
@@ -601,8 +599,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferDoesNotBlockFlushCallback(t *testin
 	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCallback) }) })
 	scanDone := make(chan error, 1)
 	go func() {
-		scanDone <- verifyBufferedCurrentScanWithHook(
-			collection, oracle,
+		scanDone <- collection.verifyBufferedCurrentScanWithHook(oracle,
 			func(key []byte) error {
 				if string(key) == fixture.keys[5] {
 					enteredOnce.Do(func() { close(callbackEntered) })
@@ -810,8 +807,7 @@ func TestTableCloseAdmissionRejectsNewReadersWhileCurrentScanPinned(
 	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCallback) }) })
 	scanDone := make(chan error, 1)
 	go func() {
-		scanDone <- verifyBufferedCurrentScanWithHook(
-			collection, oracle,
+		scanDone <- collection.verifyBufferedCurrentScanWithHook(oracle,
 			func([]byte) error {
 				enteredOnce.Do(func() { close(callbackEntered) })
 				<-releaseCallback

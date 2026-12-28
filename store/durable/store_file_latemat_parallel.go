@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -177,10 +178,34 @@ type lateMatMergeSlots struct {
 }
 
 var (
-	lateMatAggWorkerPool = sync.Pool{New: func() any { return new(lateMatAggWorker) }}
-	lateMatGBWorkerPool  = sync.Pool{New: func() any { return new(lateMatGBWorker) }}
-	lateMatFencePool     = sync.Pool{New: func() any { return new(lateMatFenceScratch) }}
-	lateMatMergeSlotPool = sync.Pool{New: func() any { return new(lateMatMergeSlots) }}
+	lateMatAggWorkerPool = memlife.NewPool[lateMatAggWorker](nil, func(w *lateMatAggWorker) bool {
+		w.cur = storeio.PrimaryGraphCursor{}
+		w.lm = storeio.LateMatScratch{}
+		w.fallback = memlife.ReuseBytes(w.fallback, storeio.CommonPrimaryLeafMaxExtentBytes)
+		w.reset()
+		return true
+	})
+	lateMatGBWorkerPool = memlife.NewPool[lateMatGBWorker](nil, func(w *lateMatGBWorker) bool {
+		w.cur = storeio.PrimaryGraphCursor{}
+		w.gb.LateMat = storeio.LateMatScratch{}
+		w.fallback = memlife.ReuseBytes(w.fallback, storeio.CommonPrimaryLeafMaxExtentBytes)
+		w.rows = nil
+		w.err = nil
+		return true
+	})
+	lateMatFencePool = memlife.NewPool[lateMatFenceScratch](nil, func(fs *lateMatFenceScratch) bool {
+		const maxFences = 16 << 10
+		fs.fences = memlife.ResetSlice(fs.fences, maxFences)
+		fs.buf = memlife.ReuseBytes(fs.buf, 1<<20)
+		fs.tmp = memlife.ReuseBytes(fs.tmp, storeio.CommonPrimaryLeafMaxKeyBytes)
+		fs.starts = memlife.ReuseCap(fs.starts, maxFences)
+		fs.ends = memlife.ReuseCap(fs.ends, maxFences)
+		return true
+	})
+	lateMatMergeSlotPool = memlife.NewPool[lateMatMergeSlots](nil, func(ms *lateMatMergeSlots) bool {
+		const maxSlots = 4 * storeio.MaxLateMatGroupCardinality
+		return cap(ms.intSlots) <= maxSlots && cap(ms.strSlots) <= maxSlots
+	})
 )
 
 // planLateMatMorsels partitions the snapshot's immutable primary leaf graph
@@ -271,7 +296,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 		NextLogicalID:     root.NextLogicalID,
 		AllocationQuantum: root.PageSize,
 	}
-	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
+	fs := lateMatFencePool.Get()
 	defer lateMatFencePool.Put(fs)
 	fences, err := s.planLateMatMorsels(leafBounds, fs)
 	if err != nil {
@@ -288,8 +313,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	var statesBuf [lateMatMaxParallelRows]*lateMatAggWorker
 	states := statesBuf[:workers]
 	for wi := range workers {
-		w := lateMatAggWorkerPool.Get().(*lateMatAggWorker)
-		w.reset()
+		w := lateMatAggWorkerPool.Get()
 		states[wi] = w
 	}
 	defer func() {
@@ -464,7 +488,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 		NextLogicalID:     root.NextLogicalID,
 		AllocationQuantum: root.PageSize,
 	}
-	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
+	fs := lateMatFencePool.Get()
 	defer lateMatFencePool.Put(fs)
 	fences, err := s.planLateMatMorsels(leafBounds, fs)
 	if err != nil {
@@ -481,7 +505,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	var statesBuf [lateMatMaxParallelRows]*lateMatGBWorker
 	states := statesBuf[:workers]
 	for wi := range workers {
-		w := lateMatGBWorkerPool.Get().(*lateMatGBWorker)
+		w := lateMatGBWorkerPool.Get()
 		w.reset(len(specs))
 		states[wi] = w
 	}
@@ -626,7 +650,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	}
 	keySlab := gs.keySlab
 	nullIdx := -1
-	ms := lateMatMergeSlotPool.Get().(*lateMatMergeSlots)
+	ms := lateMatMergeSlotPool.Get()
 	defer lateMatMergeSlotPool.Put(ms)
 	slotCap := 16
 	for slotCap < totalEst*2 {

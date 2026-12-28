@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -16,15 +17,16 @@ type fieldDeltaBatchWaiter struct {
 	reqs    []*fieldDeltaReq
 }
 
-var fieldDeltaBatchWaiterPool = sync.Pool{
-	New: func() any {
-		return &fieldDeltaBatchWaiter{
-			done:    make(chan struct{}, 1),
-			promote: make(chan *fieldDeltaReq, 1),
-			reqs:    make([]*fieldDeltaReq, 0, 16),
-		}
-	},
-}
+var fieldDeltaBatchWaiterPool = memlife.NewPool[fieldDeltaBatchWaiter](func() *fieldDeltaBatchWaiter {
+	return &fieldDeltaBatchWaiter{
+		done:    make(chan struct{}, 1),
+		promote: make(chan *fieldDeltaReq, 1),
+		reqs:    make([]*fieldDeltaReq, 0, 16),
+	}
+}, func(w *fieldDeltaBatchWaiter) bool {
+	w.reqs = memlife.ResetSlice(w.reqs, 64)
+	return true
+})
 
 type fieldDeltaReq struct {
 	keyBuf      [fieldDeltaInlineKeyCap]byte
@@ -45,11 +47,13 @@ func (r *fieldDeltaReq) key() []byte      { return r.keyBuf[:r.keyLen] }
 func (r *fieldDeltaReq) fieldKey() []byte { return r.fieldKeyBuf[:r.fieldKeyLen] }
 func (r *fieldDeltaReq) signal()          { r.done <- struct{}{} }
 
-var fieldDeltaReqPool = sync.Pool{
-	New: func() any {
-		return &fieldDeltaReq{done: make(chan struct{}, 1)}
-	},
-}
+var fieldDeltaReqPool = memlife.NewPool[fieldDeltaReq](func() *fieldDeltaReq {
+	return &fieldDeltaReq{done: make(chan struct{}, 1)}
+}, func(r *fieldDeltaReq) bool {
+	r.keyLen, r.fieldKeyLen = 0, 0
+	r.err, r.batchWaiter = nil, nil
+	return true
+})
 
 type fieldDeltaStaged struct {
 	key        []byte
@@ -241,7 +245,7 @@ func (c *Table) submitFieldDeltaGroup(
 	op FieldDeltaOp,
 	operand int64,
 ) (handled, updated bool, err error) {
-	req := fieldDeltaReqPool.Get().(*fieldDeltaReq)
+	req := fieldDeltaReqPool.Get()
 	req.keyLen = uint8(copy(req.keyBuf[:], key))
 	req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], fieldKey))
 	req.op = op
@@ -271,16 +275,12 @@ func (c *Table) submitFieldDeltaGroup(
 		}
 	}
 	handled, updated, err = req.handled, req.updated, req.err
-	req.keyLen = 0
-	req.fieldKeyLen = 0
-	req.err = nil
-	req.batchWaiter = nil
 	fieldDeltaReqPool.Put(req)
 	return handled, updated, err
 }
 
 func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int) error {
-	bw := fieldDeltaBatchWaiterPool.Get().(*fieldDeltaBatchWaiter)
+	bw := fieldDeltaBatchWaiterPool.Get()
 	reqs := bw.reqs[:0]
 	if cap(reqs) < eligible {
 		reqs = make([]*fieldDeltaReq, 0, eligible)
@@ -292,7 +292,7 @@ func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int
 			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 			continue
 		}
-		req := fieldDeltaReqPool.Get().(*fieldDeltaReq)
+		req := fieldDeltaReqPool.Get()
 		req.keyLen = uint8(copy(req.keyBuf[:], op.Key))
 		req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], op.FieldKey))
 		req.op = op.Op
@@ -349,18 +349,9 @@ batchDone:
 		if firstErr == nil && req.err != nil {
 			firstErr = req.err
 		}
-		req.keyLen = 0
-		req.fieldKeyLen = 0
-		req.err = nil
-		req.batchWaiter = nil
 		fieldDeltaReqPool.Put(req)
 	}
-	clear(reqs)
-	if cap(reqs) <= 64 {
-		bw.reqs = reqs[:0]
-	} else {
-		bw.reqs = nil
-	}
+	bw.reqs = reqs
 	fieldDeltaBatchWaiterPool.Put(bw)
 	return firstErr
 }

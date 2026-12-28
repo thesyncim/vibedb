@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/crc32c"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/pageio"
 
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	vibejson "github.com/thesyncim/vibejson"
@@ -83,9 +84,9 @@ func BP128SidecarPath(tableFile, fieldPath string) string {
 	return fmt.Sprintf("%s.bp128.%s", tableFile, hex.EncodeToString(sum[:6]))
 }
 
-// BuildBP128TableIndex scans the table's current committed snapshot once via
+// BuildBP128Index scans the table's current committed snapshot once via
 // RangeRawCurrentBuffer and seals a pointer-free BP128TableIndex.
-func BuildBP128TableIndex(c *Table, fieldPath string, cfg pgfts.Config) (*BP128TableIndex, error) {
+func (c *Table) BuildBP128Index(fieldPath string, cfg pgfts.Config) (*BP128TableIndex, error) {
 	if c == nil {
 		return nil, errors.New("durable: nil table for BP128 FTS build")
 	}
@@ -181,7 +182,7 @@ func OpenOrBuildBP128TableIndex(c *Table, sidecarPath, fieldPath string, cfg pgf
 			}
 		}
 	}
-	built, err := BuildBP128TableIndex(c, fieldPath, cfg)
+	built, err := c.BuildBP128Index(fieldPath, cfg)
 	if err != nil {
 		return nil, false, err
 	}

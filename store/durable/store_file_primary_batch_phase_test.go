@@ -15,7 +15,7 @@ import (
 // phaseWorkload is the scripted single-table Update used to pin that the
 // stage → kind-3 fence → publish recomposition stays byte-identical to the
 // pre-split path for journal record grammar and final content.
-func phaseWorkload(batch *WriteBatch) error {
+func (batch *WriteBatch) phaseWorkload() error {
 	if err := batch.Put([]byte("a"), []byte(`{"v":1}`)); err != nil {
 		return err
 	}
@@ -49,7 +49,7 @@ func TestPrimaryBatchPhaseSplitByteIdenticalFrozenContract(t *testing.T) {
 		t.Run(lane.name, func(t *testing.T) {
 			coll, file, path := openPrimaryBatchStore(t, lane.options)
 			beforeJournal, beforeStore := readStoreJournalOptional(t, path)
-			if err := coll.Update(phaseWorkload); err != nil {
+			if err := coll.Update((*WriteBatch).phaseWorkload); err != nil {
 				t.Fatalf("Update: %v", err)
 			}
 			if lane.name == "buffered" {
@@ -194,7 +194,7 @@ func TestPrimaryBatchPhaseUnwindOnPrepareFailure(t *testing.T) {
 
 	coll.writer.Lock()
 	batch := coll.fileWriteBatch()
-	if err := phaseWorkload(batch); err != nil {
+	if err := batch.phaseWorkload(); err != nil {
 		coll.writer.Unlock()
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestPrimaryBatchPhasePrepareFailureOutcomeUnknown(t *testing.T) {
 			}
 			coll.writer.Lock()
 			batch := coll.fileWriteBatch()
-			if err := phaseWorkload(batch); err != nil {
+			if err := batch.phaseWorkload(); err != nil {
 				coll.writer.Unlock()
 				t.Fatal(err)
 			}
@@ -335,7 +335,7 @@ func TestPrimaryBatchPhaseManualRecomposeMatchesUpdate(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
 	oracle, oracleFile, _ := openPrimaryBatchStore(t, options)
 	defer oracleFile.Close()
-	if err := oracle.Update(phaseWorkload); err != nil {
+	if err := oracle.Update((*WriteBatch).phaseWorkload); err != nil {
 		t.Fatalf("oracle Update: %v", err)
 	}
 	want := primaryStoreContent(t, oracle)
@@ -347,7 +347,7 @@ func TestPrimaryBatchPhaseManualRecomposeMatchesUpdate(t *testing.T) {
 
 	coll.writer.Lock()
 	batch := coll.fileWriteBatch()
-	if err := phaseWorkload(batch); err != nil {
+	if err := batch.phaseWorkload(); err != nil {
 		coll.writer.Unlock()
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 	t.Run("metadata-only history sweep", func(t *testing.T) {
 		_, members, group := newTailSplitFixture(t, 4096)
 		user := members[1].Table
-		if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
+		if err := group.writeTailSplitRows(members[1:], "user", 0); err != nil {
 			t.Fatalf("seed rows: %v", err)
 		}
 		if err := group.Checkpoint(); err != nil {
@@ -22,7 +22,7 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 			t.Fatalf("pin pre-split snapshot: %v", err)
 		}
 		t.Cleanup(func() { _ = snapshot.Close() })
-		if err := writeTailSplitRows(group, members[1:], "user", 64); err != nil {
+		if err := group.writeTailSplitRows(members[1:], "user", 64); err != nil {
 			t.Fatalf("split tail: %v", err)
 		}
 		if user.primaryTailSplit == nil ||
@@ -67,7 +67,7 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 	t.Run("fold keeps reader history in later admission", func(t *testing.T) {
 		_, members, group := newTailSplitFixture(t, 4096)
 		user := members[1].Table
-		if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
+		if err := group.writeTailSplitRows(members[1:], "user", 0); err != nil {
 			t.Fatalf("seed rows: %v", err)
 		}
 		if err := group.Checkpoint(); err != nil {
@@ -78,7 +78,7 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 			t.Fatalf("pin pre-split snapshot: %v", err)
 		}
 		t.Cleanup(func() { _ = snapshot.Close() })
-		if err := writeTailSplitRows(group, members[1:], "user", 64); err != nil {
+		if err := group.writeTailSplitRows(members[1:], "user", 64); err != nil {
 			t.Fatalf("split tail: %v", err)
 		}
 		if user.primaryTailRetiredRouterBytes.Load() == 0 {

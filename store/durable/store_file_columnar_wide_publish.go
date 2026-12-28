@@ -123,7 +123,7 @@ func (w *wideWrite) retireReplaced() error {
 	}
 	// Capture only the retained references so the write stays on the stack.
 	kept := w.keptOverflowRefs
-	bounds := c.columnarCatalogBounds(state)
+	bounds := c.primaryCatalogBounds(state)
 	return storeio.VisitPrimaryGraphRefs(c.cache, state.root.PrimaryRoot, bounds, func(ref storeio.PageRef) error {
 		if _, keep := kept[ref]; keep {
 			return nil
@@ -200,7 +200,7 @@ func (w *wideWrite) publish(newRoot storeio.PageRef, totalRows uint64, operation
 
 	// Keep reads on the resident router when the rebuild succeeds.
 	if newRoot != (storeio.PageRef{}) {
-		newBounds := c.columnarCatalogBounds(nextState)
+		newBounds := c.primaryCatalogBounds(nextState)
 		if nextRouter, rerr := storeio.BuildResidentPrimaryRouter(c.cache, newRoot, newBounds); rerr == nil {
 			c.primaryRouter.Store(nextRouter)
 		}
@@ -231,7 +231,7 @@ func (c *Table) publishWideBlocksLocked(
 
 	var totalRows uint64
 	if appendExisting && state.root.PrimaryRoot != (storeio.PageRef{}) {
-		catBounds := c.columnarCatalogBounds(state)
+		catBounds := c.primaryCatalogBounds(state)
 		walkErr := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 			lease, err := c.cache.Acquire(route.Ref)
 			if err != nil {

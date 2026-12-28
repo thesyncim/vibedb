@@ -83,8 +83,7 @@ func runNativeOneTableCapability(
 	}
 
 	callbackRan := false
-	err = applyNativeCapability(
-		fixture.collection, capability.Transaction, keys,
+	err = fixture.collection.applyNativeCapability(capability.Transaction, keys,
 		operation, func() { callbackRan = true },
 	)
 	if capability.Result == conformance.DocumentedError {
@@ -266,8 +265,7 @@ func (f *nativeCapabilityFixture) close(t *testing.T) {
 	}
 }
 
-func applyNativeCapability(
-	collection *Table, transaction conformance.Transaction,
+func (collection *Table) applyNativeCapability(transaction conformance.Transaction,
 	keys conformance.Keys, operation conformance.Operation, callback func(),
 ) error {
 	if transaction == conformance.Autocommit {
@@ -432,7 +430,7 @@ func runNativeDatabaseTxnCapability(
 			if collErr != nil {
 				return collErr
 			}
-			if applyErr := applyNativeDatabaseTxnBatch(wb, keys, operation); applyErr != nil {
+			if applyErr := wb.applyNativeDatabaseTxnBatch(keys, operation); applyErr != nil {
 				return applyErr
 			}
 		}
@@ -621,8 +619,7 @@ func (f *nativeDatabaseTxnFixture) close(t *testing.T) {
 	}
 }
 
-func applyNativeDatabaseTxnBatch(
-	batch *WriteBatch, keys conformance.Keys, operation conformance.Operation,
+func (batch *WriteBatch) applyNativeDatabaseTxnBatch(keys conformance.Keys, operation conformance.Operation,
 ) error {
 	switch operation {
 	case conformance.Insert:

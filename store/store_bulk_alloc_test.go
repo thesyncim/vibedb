@@ -25,7 +25,7 @@ func storeBulkDoc(i int) []byte {
 		`"note":"steady state, no anomalies observed in the reporting window"}`)
 }
 
-// storeBulkTapeArenas counts the distinct backing arrays the page's document
+// bulkTapeArenas counts the distinct backing arrays the page's document
 // tapes live in. One is the whole point of reserving the arena up front: every
 // additional array is a growth generation that buildDoc reached through the
 // ErrIndexFull spill path, and every one of them stays live for the builder's
@@ -36,7 +36,7 @@ func storeBulkDoc(i int) []byte {
 // than identifying the array is the only way to ask the question at all: a
 // slice header names its first element, which differs for every row whether or
 // not the rows share storage.
-func storeBulkTapeArenas(docs *Segment) int {
+func (docs *Segment) bulkTapeArenas() int {
 	const stride = unsafe.Sizeof(vibejson.IndexEntry{})
 	arenas, previous := 0, uintptr(0)
 	for i := range docs.docs {
@@ -94,7 +94,7 @@ func TestStoreBuilderPageArenaAllocation(t *testing.T) {
 			continue
 		}
 		docs := &chunk.Docs
-		if arenas := storeBulkTapeArenas(docs); arenas != 1 {
+		if arenas := docs.bulkTapeArenas(); arenas != 1 {
 			t.Fatalf("page %d tapes span %d entry arenas, want 1: the page grew "+
 				"its arena and every superseded generation is still live", id, arenas)
 		}

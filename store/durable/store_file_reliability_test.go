@@ -519,7 +519,7 @@ func assertRecoveredIndexCounts(t *testing.T, collection *Table, name string, ol
 		return index
 	}
 	count := func(value string) int {
-		masks, err := collectionIndexMasks(collection, nil, "status", needle([]byte(value)))
+		masks, err := collection.indexMasksForTest(nil, "status", needle([]byte(value)))
 		if err != nil {
 			t.Fatalf("%s index probe %s: %v", name, value, err)
 		}

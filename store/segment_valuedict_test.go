@@ -181,7 +181,7 @@ func vdCheckNode(t *testing.T, seg *Segment, ord int, node vibejson.Node, a *exh
 		if l, ok := mv.ObjectLen(); !ok || l != len(a.keys) {
 			t.Fatalf("%s: handle ObjectLen=(%d,%v), want %d", path, l, ok, len(a.keys))
 		}
-		order, last := bexEffectiveMembers(a)
+		order, last := a.effectiveMembers()
 		for _, k := range order {
 			child, ok := node.Get(k)
 			if !ok {
@@ -282,7 +282,7 @@ func vdCheckColumns(t *testing.T, seg *Segment, doc *exhaustiveValue, src []byte
 				walk(e, append(tokens[:len(tokens):len(tokens)], fmt.Sprintf("%d", i)))
 			}
 		case document.Object:
-			order, last := bexEffectiveMembers(a)
+			order, last := a.effectiveMembers()
 			for _, k := range order {
 				walk(last[k], append(tokens[:len(tokens):len(tokens)], k))
 			}

@@ -203,18 +203,22 @@ type overlayPointScratchBuf struct {
 	buf []byte
 }
 
-var overlayPointScratchMap sync.Map // map[weak.Pointer[PointFieldScratch]]*overlayPointScratchBuf
+type overlayPointScratchCache struct {
+	buffers sync.Map // weak.Pointer[PointFieldScratch] to *overlayPointScratchBuf
+}
 
-func overlayPointScratchBuffer(sc *PointFieldScratch) *overlayPointScratchBuf {
+var overlayPointBuffers overlayPointScratchCache
+
+func (cache *overlayPointScratchCache) buffer(sc *PointFieldScratch) *overlayPointScratchBuf {
 	wp := weak.Make(sc)
-	if v, ok := overlayPointScratchMap.Load(wp); ok {
+	if v, ok := cache.buffers.Load(wp); ok {
 		return v.(*overlayPointScratchBuf)
 	}
 	b := &overlayPointScratchBuf{}
-	actual, loaded := overlayPointScratchMap.LoadOrStore(wp, b)
+	actual, loaded := cache.buffers.LoadOrStore(wp, b)
 	if !loaded {
 		runtime.AddCleanup(sc, func(k weak.Pointer[PointFieldScratch]) {
-			overlayPointScratchMap.Delete(k)
+			cache.buffers.Delete(k)
 		}, wp)
 	}
 	return actual.(*overlayPointScratchBuf)
@@ -423,7 +427,7 @@ func projectOverlayPointFieldsWithSpans(
 	}
 	// Materialize all String/Raw slices into a single per-scratch buffer before
 	// leaving the read epoch so callers never alias overlay.arena.
-	sb := overlayPointScratchBuffer(sc)
+	sb := overlayPointBuffers.buffer(sc)
 	if cap(sb.buf) < totalCopyBytes {
 		sb.buf = make([]byte, totalCopyBytes)
 	} else {

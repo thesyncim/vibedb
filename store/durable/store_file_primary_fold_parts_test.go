@@ -180,7 +180,7 @@ func (f *foldPartsTable) change(rows int) map[string]string {
 }
 
 // checkFoldPartsIndexes compares what the indexes find with the rows.
-func checkFoldPartsIndexes(c *Table, model map[string]string) error {
+func (c *Table) checkFoldPartsIndexes(model map[string]string) error {
 	snapshot, err := c.Snapshot()
 	if err != nil {
 		return err
@@ -248,7 +248,7 @@ func (f *foldPartsTable) count(t *testing.T, rows int) {
 	}
 }
 
-func checkFoldPartsRows(c *Table, model map[string]string) error {
+func (c *Table) checkFoldPartsRows(model map[string]string) error {
 	want := slices.Sorted(maps.Keys(model))
 	at := 0
 	if err := c.RangeRawCurrent(func(k, v []byte) error {
@@ -269,7 +269,7 @@ func checkFoldPartsRows(c *Table, model map[string]string) error {
 		}
 	}
 	if len(c.options.Indexes) != 0 {
-		return checkFoldPartsIndexes(c, model)
+		return c.checkFoldPartsIndexes(model)
 	}
 	return nil
 }
@@ -309,7 +309,7 @@ func checkFoldPartsFile(t *testing.T, path string, options Options, when string,
 	}
 	defer c.Close()
 	for _, model := range models {
-		if err = checkFoldPartsRows(c, model); err == nil {
+		if err = c.checkFoldPartsRows(model); err == nil {
 			return partial
 		}
 	}
@@ -394,7 +394,7 @@ func testFoldPartsMatchModel(t *testing.T, indexes ...store.IndexDefinition) {
 		if err := f.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+		if err := f.Table.checkFoldPartsRows(f.model); err != nil {
 			t.Fatalf("step %d: %v", step, err)
 		}
 	}
@@ -501,7 +501,7 @@ func TestFoldPartsByLeafCount(t *testing.T) {
 		if err := f.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+		if err := f.Table.checkFoldPartsRows(f.model); err != nil {
 			t.Fatalf("step %d: %v", step, err)
 		}
 	}
@@ -536,7 +536,7 @@ func testFoldPartSkipsGeneration(t *testing.T, indexes ...store.IndexDefinition)
 		f.write(t, f.change(1+step%2*3))
 		f.checkCrash(t, fmt.Sprint("write ", step))
 	}
-	if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+	if err := f.Table.checkFoldPartsRows(f.model); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -578,7 +578,7 @@ func TestFoldPartsAfterCreateIndex(t *testing.T) {
 		if err := f.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+		if err := f.Table.checkFoldPartsRows(f.model); err != nil {
 			t.Fatal(err)
 		}
 	}

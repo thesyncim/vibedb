@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/paxblock"
 )
 
@@ -88,7 +89,9 @@ type PAXSnapshot struct {
 	sealedRows int
 	totalRows  int
 	stats      PAXTableStats
-	scratchP   sync.Pool // *paxblock.QueryScratch for Thread-safe TableReader calls
+	// Decoding is bounded by paxblock.MaxRows and MaxCols. A scratch
+	// belongs to this snapshot, which also owns every sealed input.
+	scratchP memlife.Pool[paxblock.QueryScratch]
 }
 
 // PAXTable is a self-morphing multi-block HTAP table backed by internal/paxblock.
@@ -459,6 +462,10 @@ func (t *PAXTable) Snapshot() *PAXSnapshot {
 		}
 	}
 	snap := &PAXSnapshot{
+		scratchP: memlife.NewPool(nil, func(q *paxblock.QueryScratch) bool {
+			q.Reset()
+			return true
+		}),
 		schema:     t.schema,
 		pkCol:      t.pkCol,
 		sealed:     t.sealed,

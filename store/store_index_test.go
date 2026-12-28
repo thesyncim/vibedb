@@ -111,7 +111,7 @@ func BenchmarkStorePackedIndexFoldFromRoot(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		packed, err := newStorePackedIndexFromRoot(root)
+		packed, err := root.packIndex()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -254,7 +254,7 @@ func TestStoreIndexPackedFromRootMatchesPendingMap(t *testing.T) {
 		t.Fatalf("setup backfill: info=%+v err=%v", info, err)
 	}
 	root := tbl.indexByNameLocked("v").root
-	ref, err := newStorePackedIndex(storeIndexPending(root))
+	ref, err := newStorePackedIndex(root.pending())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestStoreIndexPackedFromRootMatchesPendingMap(t *testing.T) {
 		runtime.SetFinalizer(ref, nil)
 		ref.release()
 	}()
-	got, err := newStorePackedIndexFromRoot(root)
+	got, err := root.packIndex()
 	if err != nil {
 		t.Fatal(err)
 	}

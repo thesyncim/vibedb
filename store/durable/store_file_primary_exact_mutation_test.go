@@ -146,10 +146,10 @@ func TestFilePrimaryIndexedMutationMatchesRebuild(t *testing.T) {
 	// not just the untouched build-time bytes.
 	dir2 := t.TempDir()
 	again, _ := run(dir2)
-	if err := flushPhysicalForTest(mutated); err != nil {
+	if err := mutated.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
-	if err := flushPhysicalForTest(again); err != nil {
+	if err := again.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	mutatedExact := mutated.primaryEpoch.exact
@@ -460,7 +460,7 @@ func runIndexedPrimaryFaultPass(
 	for i := 0; i < ops; i++ {
 		_, opErr := coll.Put([]byte(indexedCrashKey(i)), indexedCrashValue(i))
 		if opErr == nil {
-			opErr = flushPhysicalForTest(coll)
+			opErr = coll.flushPhysicalForTest()
 		}
 		if dev.Faulted() {
 			break

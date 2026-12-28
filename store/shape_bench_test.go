@@ -64,7 +64,7 @@ func BenchmarkShapeSteadyState(b *testing.B) {
 	set := shapeBenchDocs(1024, true, b)
 	docs := set.Len()
 	var cache ShapeCache
-	shape, ok := resolveCompiled(&cache, set.Doc(0).Root())
+	shape, ok := cache.resolveCompiled(set.Doc(0).Root())
 	if !ok {
 		b.Fatal("Resolve declined the batch shape")
 	}
@@ -170,7 +170,7 @@ func BenchmarkShapeFingerprintFold(b *testing.B) {
 				}
 				var cache ShapeCache
 				root := tape.Root()
-				if _, ok := resolveCompiled(&cache, root); !ok {
+				if _, ok := cache.resolveCompiled(root); !ok {
 					b.Fatal("Resolve declined")
 				}
 				b.ReportAllocs()
@@ -267,7 +267,7 @@ func BenchmarkShapeMiss(b *testing.B) {
 	b.Run("SteadyHetero", func(b *testing.B) {
 		var cache ShapeCache
 		for d := range docs {
-			if _, ok := resolveCompiled(&cache, set.Doc(d).Root()); !ok {
+			if _, ok := cache.resolveCompiled(set.Doc(d).Root()); !ok {
 				b.Fatal("Resolve declined")
 			}
 		}
@@ -300,7 +300,7 @@ func BenchmarkShapeMultiField(b *testing.B) {
 	for _, group := range []string{"Fields4", "Fields16"} {
 		names := fieldSets[group]
 		var cache ShapeCache
-		shape, ok := resolveCompiled(&cache, set.Doc(0).Root())
+		shape, ok := cache.resolveCompiled(set.Doc(0).Root())
 		if !ok {
 			b.Fatal("Resolve declined")
 		}

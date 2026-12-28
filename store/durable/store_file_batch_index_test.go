@@ -19,7 +19,7 @@ func BenchmarkWriteBatchKeys(b *testing.B) {
 			b.Run(fmt.Sprintf("rows=%d/cold=%t", n, cold), func(b *testing.B) {
 				var k [8]byte
 				doc := []byte("{}")
-				w := newOwnedWriteBatch(&c, c.options.MaxBatchDocuments)
+				w := c.newOwnedWriteBatch(c.options.MaxBatchDocuments)
 				run := func() {
 					w.reset()
 					for i := range n {
@@ -36,7 +36,7 @@ func BenchmarkWriteBatchKeys(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					if cold {
-						w = newOwnedWriteBatch(&c, c.options.MaxBatchDocuments)
+						w = c.newOwnedWriteBatch(c.options.MaxBatchDocuments)
 					}
 					run()
 				}
@@ -51,7 +51,7 @@ func TestWriteBatchIndexReuse(t *testing.T) {
 	c.options.MaxBatchBytes = 1 << 20
 	c.options.MaxKeyBytes = 64
 	c.options.MaxDocumentBytes = 64
-	w := newOwnedWriteBatch(&c, 1)
+	w := c.newOwnedWriteBatch(1)
 	var k [8]byte
 	for _, n := range []int{8, 9, 513, 10, 1, 16, 17, 64, 65, 513} {
 		w.reset()
@@ -109,7 +109,9 @@ func TestTxnIdleBatchDetachesTables(t *testing.T) {
 		runtime.GC()
 	}
 	ws.writeBackings[0].values = make([]byte, 0, 1<<20)
-	if ws.smallBatch() {
+	log.idleBatch = nil
+	log.returnBatch(ws)
+	if log.idleBatch != nil {
 		t.Fatal("oversized backing retained")
 	}
 	if err := log.Close(); err != nil || log.idleBatch != nil {

@@ -12,8 +12,10 @@ func TestEffectiveRecoveryFloorIncludesExactRootBanksAndReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	collection := &Table{
-		leases:     leases,
-		readEpochs: storeio.NewReadEpochs(),
+		tableResources: tableResources{
+			leases:     leases,
+			readEpochs: storeio.NewReadEpochs(),
+		},
 	}
 	if err := collection.installExactRootRecoveryFloor(5); err != nil {
 		t.Fatal(err)
@@ -107,7 +109,7 @@ func TestPrimaryEpochReusesOverlayOnlyAfterReadersLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Table{leases: leases, readEpochs: storeio.NewReadEpochs()}
+	c := &Table{tableResources: tableResources{leases: leases, readEpochs: storeio.NewReadEpochs()}}
 	state := new(fileStoreState)
 	state.root.Generation = 12
 	c.visibleState.Store(state)

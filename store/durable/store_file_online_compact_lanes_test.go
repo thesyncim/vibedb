@@ -61,7 +61,7 @@ func laneKey(i int) (string, string) {
 
 // putLaneRows writes rows [from, from+n) without waiting for them to be
 // durable on the async lane.
-func putLaneRows(c *Table, from, n int) error {
+func (c *Table) putLaneRows(from, n int) error {
 	for i := from; i < from+n; i++ {
 		key, value := laneKey(i)
 		if _, err := c.Put([]byte(key), []byte(value)); err != nil {
@@ -105,7 +105,7 @@ func checkLaneRecovery(t *testing.T, label string, image storeImage, fixture ret
 			t.Fatalf("%s: unexpected row %s", label, key)
 		}
 	}
-	if err := rewriteRetireFixtureRows(collection, cloneRows(want), rowRange(fixture.rows)[:50], 900); err != nil {
+	if err := collection.rewriteRetireFixtureRows(cloneRows(want), rowRange(fixture.rows)[:50], 900); err != nil {
 		t.Fatalf("%s: writes after reopen: %v", label, err)
 	}
 	if _, err := collection.CompactOnline(); err != nil {
@@ -155,10 +155,10 @@ func TestCompactOnlineGrowthAfterUnflushedWritesReopens(t *testing.T) {
 				fc.device.Program(storeio.FaultPlan{Commit: fc.device.Commits(), Phase: phase, Hold: hold})
 				if fixture.durability == DurabilitySync {
 					// The chain-fence lane waits for each write's root.
-					go func() { _ = putLaneRows(collection, 0, 2) }()
+					go func() { _ = collection.putLaneRows(0, 2) }()
 					time.Sleep(50 * time.Millisecond)
 				} else {
-					_ = putLaneRows(collection, 0, 2)
+					_ = collection.putLaneRows(0, 2)
 				}
 				_, _, growErr := collection.growOnlineMigrationStaging(manifestStore, 64<<10, 4)
 				if !fc.device.Faulted() {
@@ -183,10 +183,10 @@ func TestCompactOnlineGrowthAfterUnflushedWritesReopens(t *testing.T) {
 // them: growths and an abandonment through an abandon list, then an install
 // and its retirement batches. It stops at the first error, as a process
 // whose persistence failed would.
-func laneWorkload(c *Table) error {
+func (c *Table) laneWorkload() error {
 	next := 0
 	put := func(n int) error {
-		err := putLaneRows(c, next, n)
+		err := c.putLaneRows(next, n)
 		next += n
 		return err
 	}
@@ -262,7 +262,7 @@ func laneCrashPass(
 	manifest.File = file
 	storeio.ProgramGenerationMigrationManifestFault(manifest)
 	defer storeio.ProgramGenerationMigrationManifestFault(storeio.GenerationMigrationManifestFaultPlan{})
-	workErr := laneWorkload(collection)
+	workErr := collection.laneWorkload()
 	writes, manifestFired := storeio.GenerationMigrationManifestFaultState()
 	crashed := captureStoreImage(t, path)
 	_ = collection.Close()

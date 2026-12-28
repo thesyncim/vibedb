@@ -115,7 +115,8 @@ func TestIndexSessionHasNoPublicState(t *testing.T) {
 }
 
 func TestNewIndexSessionBindsSnapshot(t *testing.T) {
-	session := NewIndexSession(nil)
+	var snapshot *Snapshot
+	session := snapshot.NewIndexSession()
 	if session == nil {
 		t.Fatal("NewIndexSession returned nil")
 	}

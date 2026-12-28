@@ -15,7 +15,7 @@ import (
 
 // waitTinSidecarSaverIdle blocks until the table's saver goroutine has
 // exited. It never polls: the saver broadcasts idle under its mutex.
-func waitTinSidecarSaverIdle(c *Table) {
+func (c *Table) waitTinSidecarSaverIdle() {
 	s := &c.tinSaver
 	s.mu.Lock()
 	for s.running {
@@ -134,7 +134,7 @@ func freshTinSearchKeys(t *testing.T, c *Table, query string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build, err := buildTinSnapshot(snap, paths)
+	build, err := snap.buildTinSnapshot(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestDurableTinSidecarNeverTrustsLostGeneration(t *testing.T) {
 	if got := tinSearchKeys(t, c, "lostword"); len(got) != n {
 		t.Fatalf("pre-crash lostword hits = %d, want %d", len(got), n)
 	}
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	crash := t.TempDir()
 	copyDirFiles(t, dir, crash)
 	if err := db.Close(); err != nil {
@@ -249,7 +249,7 @@ func TestDurableTinSidecarWrittenOnlyForDurableGenerations(t *testing.T) {
 				putTinWords(t, c, 16, fmt.Sprintf("round%d", round))
 				assertTinMatchesFresh(t, c, "live", fmt.Sprintf("round%d", round))
 				if mode == DurabilityBufferedVisible {
-					waitTinSidecarSaverIdle(c)
+					c.waitTinSidecarSaverIdle()
 					if generation, ok := tinSidecarFileGeneration(t, sidecar); ok && generation > c.committer.DurableGeneration() {
 						t.Fatalf("buffered sidecar generation %d before Flush (durable %d)", generation, c.committer.DurableGeneration())
 					}
@@ -400,7 +400,7 @@ func TestDurableTinSidecarSaveDoesNotBlockQueries(t *testing.T) {
 		t.Fatal("sidecar landed while its write was blocked")
 	}
 	close(release)
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	if generation, ok := tinSidecarFileGeneration(t, sidecar); !ok || generation != newest {
 		t.Fatalf("sidecar names %d (present %v), want %d", generation, ok, newest)
 	}
@@ -450,7 +450,7 @@ func TestDurableTinSidecarOlderBuildNeverOverwritesNewer(t *testing.T) {
 		<-entered
 		c.offerTinSidecarSave(older)
 		close(release)
-		waitTinSidecarSaverIdle(c)
+		c.waitTinSidecarSaverIdle()
 		if generation, _ := tinSidecarFileGeneration(t, c.tinSidecarPath); generation != newer.build.generation {
 			t.Fatalf("sidecar names %d, want newer %d", generation, newer.build.generation)
 		}
@@ -485,7 +485,7 @@ func TestDurableTinSidecarOlderBuildNeverOverwritesNewer(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		waitTinSidecarSaverIdle(c)
+		c.waitTinSidecarSaverIdle()
 		if generation, _ := tinSidecarFileGeneration(t, c.tinSidecarPath); generation != newer.build.generation {
 			t.Fatalf("sidecar names %d, want newer %d", generation, newer.build.generation)
 		}
@@ -504,7 +504,7 @@ func TestDurableTinSidecarSaveCrashMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	tinSearchKeys(t, c, "first")
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	if _, ok := tinSidecarFileGeneration(t, c.tinSidecarPath); !ok {
 		t.Fatal("setup: no durable sidecar")
 	}
@@ -529,7 +529,7 @@ func TestDurableTinSidecarSaveCrashMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	tinSearchKeys(t, c, "second")
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	setTinSidecarSaveHook(t, nil)
 	if captureErr != nil {
 		t.Fatal(captureErr)

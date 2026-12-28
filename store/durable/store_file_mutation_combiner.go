@@ -6,16 +6,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
 const primaryMutationCombinerMaxGroup = groupCommitMaxBatch
-
-// primaryMutationPoolMaxBufBytes caps the per-request key/value buffer capacity
-// retained in primaryMutationRequestPool so occasional oversized writes never
-// pin giant buffers across pooled requests.
-const primaryMutationPoolMaxBufBytes = 64 << 10
 
 // combinerCacheLineBytes separates contended atomics, mutexes, and leader
 // scratch across cache lines on both 64-byte (x86) and 128-byte (ARM64 M-series).
@@ -31,7 +27,6 @@ const (
 
 type primaryMutationRequest struct {
 	kind        primaryMutationKind
-	borrowed    bool // caller retains key/value until done fires; skip copy & clear
 	promoted    bool // outgoing leader transferred leadership to this waiter
 	needsDirect bool // fallback outside c.writer after pre-publish isolation
 	key         []byte
@@ -48,79 +43,30 @@ func (r *primaryMutationRequest) signal() {
 	r.done <- struct{}{}
 }
 
-var primaryMutationRequestPool = sync.Pool{
-	New: func() any {
-		return &primaryMutationRequest{
-			done: make(chan struct{}, 1),
-		}
-	},
-}
-
-func acquirePrimaryMutationRequest(
-	kind primaryMutationKind, key, value []byte,
-) *primaryMutationRequest {
-	req := primaryMutationRequestPool.Get().(*primaryMutationRequest)
-	req.kind = kind
-	req.key = append(req.key[:0], key...)
-	if len(value) != 0 {
-		req.value = append(req.value[:0], value...)
-	} else {
-		req.value = req.value[:0]
+var primaryMutationRequestPool = memlife.NewPool[primaryMutationRequest](func() *primaryMutationRequest {
+	return &primaryMutationRequest{
+		done: make(chan struct{}, 1),
 	}
-	req.created = false
-	req.deleted = false
-	req.promoted = false
-	req.needsDirect = false
-	req.err = nil
-	req.nextWake = nil
-	return req
-}
+}, (*primaryMutationRequest).reset)
 
 func acquirePrimaryMutationRequestBorrowed(
 	kind primaryMutationKind, key, value []byte,
 ) *primaryMutationRequest {
-	req := primaryMutationRequestPool.Get().(*primaryMutationRequest)
+	req := primaryMutationRequestPool.Get()
 	req.kind = kind
-	req.borrowed = true
-	req.promoted = false
-	req.needsDirect = false
-	req.key = key
-	req.value = value
-	req.created = false
-	req.deleted = false
-	req.err = nil
-	req.nextWake = nil
+	req.key = key[:len(key):len(key)]
+	req.value = value[:len(value):len(value)]
 	return req
 }
 
 func (req *primaryMutationRequest) release() {
-	req.kind = 0
-	req.created = false
-	req.deleted = false
-	req.promoted = false
-	req.needsDirect = false
-	req.err = nil
-	req.nextWake = nil
-	if req.borrowed {
-		req.borrowed = false
-		req.key = nil
-		req.value = nil
-		primaryMutationRequestPool.Put(req)
-		return
-	}
-	if cap(req.key) > primaryMutationPoolMaxBufBytes {
-		req.key = nil
-	} else {
-		clear(req.key)
-		req.key = req.key[:0]
-	}
-	if cap(req.value) > primaryMutationPoolMaxBufBytes {
-		req.value = nil
-	} else {
-		clear(req.value)
-		req.value = req.value[:0]
-	}
 	primaryMutationRequestPool.Put(req)
+}
+
+func (req *primaryMutationRequest) reset() bool {
+	// The waiter owns both buffers. Only the signal channel survives a checkout.
+	*req = primaryMutationRequest{done: req.done}
+	return true
 }
 
 // primaryMutationCombiner is a bounded arrival queue for synchronous

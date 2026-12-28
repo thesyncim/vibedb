@@ -1,11 +1,6 @@
 package store
 
-import (
-	"math/bits"
-	"reflect"
-
-	"github.com/thesyncim/vibejson"
-)
+import "math/bits"
 
 // IndexStats describes the physical footprint of one declared exact
 // index in a Snapshot. The counts describe only the currently reachable
@@ -48,11 +43,11 @@ func (s Snapshot) IndexStats(name string) (IndexStats, error) {
 		return IndexStats{}, ErrIndexNotFound
 	}
 	stats := IndexStats{Info: info}
-	stats.EstimatedBytes = uint64(reflect.TypeFor[storeIndexSnapshot]().Size()) + uint64(reflect.TypeFor[ExactIndex]().Size())
+	stats.EstimatedBytes = storeIndexSnapshotBytes + exactIndexBytes
 	stats.EstimatedBytes += uint64(len(index.name))
 	for i := 0; i < int(index.exact.N); i++ {
 		stats.EstimatedBytes += uint64(len(index.exact.Specs[i]))
-		stats.EstimatedBytes += uint64(len(index.exact.Paths[i].Tokens)) * uint64(reflect.TypeFor[vibejson.CompiledPointerToken]().Size())
+		stats.EstimatedBytes += uint64(len(index.exact.Paths[i].Tokens)) * compiledPointerTokenBytes
 	}
 	if index.base != nil {
 		stats.Fingerprints += index.base.fingerprints
@@ -97,7 +92,7 @@ func (node *storeIndexPostingNode) accumulateStats(stats *IndexStats) {
 		return
 	}
 	stats.DirectoryNodes++
-	stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexPostingNode]().Size())
+	stats.EstimatedBytes += storeIndexPostingNodeBytes
 	for i := range node.slots {
 		slot := node.slots[i]
 		if slot.child != nil {
@@ -107,7 +102,7 @@ func (node *storeIndexPostingNode) accumulateStats(stats *IndexStats) {
 			continue
 		}
 		stats.Fingerprints++
-		stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexPostingLeaf]().Size())
+		stats.EstimatedBytes += storeIndexPostingLeafBytes
 		stats.ChunkWords += uint64(slot.leaf.masks.n) + uint64(slot.leaf.masks.wide.words)
 		slot.leaf.masks.each(func(_ uint32, mask uint64) bool {
 			stats.CandidateRows += uint64(bits.OnesCount64(mask))
@@ -131,7 +126,7 @@ func (leaf *storeIndexMaskLeaf) accumulateStats(stats *IndexStats) {
 		return
 	}
 	stats.BitmapNodes++
-	stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexMaskLeaf]().Size())
+	stats.EstimatedBytes += storeIndexMaskLeafBytes
 }
 
 func (node *storeIndexMaskBranch) accumulateStats(level uint8, stats *IndexStats) {
@@ -139,7 +134,7 @@ func (node *storeIndexMaskBranch) accumulateStats(level uint8, stats *IndexStats
 		return
 	}
 	stats.BitmapNodes++
-	stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexMaskBranch]().Size())
+	stats.EstimatedBytes += storeIndexMaskBranchBytes
 	if level == 1 {
 		for _, leaf := range node.leaves {
 			leaf.accumulateStats(stats)

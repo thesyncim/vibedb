@@ -54,7 +54,7 @@ type IndexSessionMetrics struct {
 // NewIndexSession returns a session bound to snapshot. Callers that retain a
 // session in another object can use its zero value plus Reset to avoid this one
 // construction allocation.
-func NewIndexSession(snapshot *Snapshot) *IndexSession {
+func (snapshot *Snapshot) NewIndexSession() *IndexSession {
 	session := new(IndexSession)
 	session.Reset(snapshot)
 	return session

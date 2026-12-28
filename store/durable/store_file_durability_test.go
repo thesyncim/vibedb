@@ -231,7 +231,9 @@ func TestFileStoreAsyncCreatedSyncReopenChainFenceFailureFailsClosed(t *testing.
 
 func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
 	collection := &Table{
-		options:        normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}},
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}},
+		},
 		pendingVisible: make([]*fileStoreState, 4),
 	}
 	initial := durabilityTestState(1)
@@ -257,8 +259,10 @@ func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
 
 func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
 	collection := &Table{
-		options: normalizedFileStoreOptions{
-			Options: Options{Durability: DurabilityBufferedVisible},
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{
+				Options: Options{Durability: DurabilityBufferedVisible},
+			},
 		},
 		pendingVisible: make([]*fileStoreState, 1_024),
 	}
@@ -287,11 +291,13 @@ func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
 
 func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
 	collection := &Table{
-		options: normalizedFileStoreOptions{
-			// With no journal, synchronous visibility is gated by the physical
-			// committer watermark. The state can become visible only if the
-			// promotion sees the pending entry recorded by this same call.
-			Options: Options{Durability: DurabilitySync},
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{
+				// With no journal, synchronous visibility is gated by the physical
+				// committer watermark. The state can become visible only if the
+				// promotion sees the pending entry recorded by this same call.
+				Options: Options{Durability: DurabilitySync},
+			},
 		},
 		pendingVisible: make([]*fileStoreState, 4),
 	}
@@ -319,8 +325,10 @@ func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
 
 func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
 	collection := &Table{
-		options: normalizedFileStoreOptions{
-			Options: Options{Durability: DurabilityBufferedVisible},
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{
+				Options: Options{Durability: DurabilityBufferedVisible},
+			},
 		},
 		pendingVisible: make([]*fileStoreState, 8),
 	}
@@ -387,8 +395,10 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 	volatile := durabilityTestState(2)
 
 	copyOnWrite := &Table{
-		options: normalizedFileStoreOptions{
-			Options: Options{Durability: DurabilityAsyncVisible},
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{
+				Options: Options{Durability: DurabilityAsyncVisible},
+			},
 		},
 		pendingVisible: make([]*fileStoreState, 4),
 	}
@@ -400,10 +410,12 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 	}
 
 	canonical := &Table{
-		options: normalizedFileStoreOptions{
-			Options: Options{
-				Durability:                   DurabilityAsyncVisible,
-				MaterializationDamageGranule: 512,
+		tableResources: tableResources{
+			options: normalizedFileStoreOptions{
+				Options: Options{
+					Durability:                   DurabilityAsyncVisible,
+					MaterializationDamageGranule: 512,
+				},
 			},
 		},
 		pendingVisible: make([]*fileStoreState, 4),
@@ -603,7 +615,7 @@ func BenchmarkFileStoreVisibilityAdvance(b *testing.B) {
 }
 
 func TestFileStoreDurablePromotionGenerationJumps(t *testing.T) {
-	c := &Table{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}}, pendingVisible: make([]*fileStoreState, 2)}
+	c := &Table{tableResources: tableResources{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}}}, pendingVisible: make([]*fileStoreState, 2)}
 	held := durabilityTestState(1)
 	c.initializeFileState(held)
 	for i := uint64(2); i < 100; i += 4 {
@@ -623,7 +635,7 @@ func TestFileStoreDurablePromotionGenerationJumps(t *testing.T) {
 }
 
 func TestFileStoreDurablePromotionFullQueue(t *testing.T) {
-	c := &Table{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilityAsyncVisible}}, pendingVisible: make([]*fileStoreState, 2)}
+	c := &Table{tableResources: tableResources{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilityAsyncVisible}}}, pendingVisible: make([]*fileStoreState, 2)}
 	c.initializeFileState(durabilityTestState(1))
 	for i := uint64(2); i < 101; i++ {
 		state := durabilityTestState(i)

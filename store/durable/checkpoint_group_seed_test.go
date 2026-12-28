@@ -632,7 +632,7 @@ func TestCheckpointGroupSeedCrashCuts(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				clearCheckpointGroupTestPoison(group)
+				group.clearTestPoison()
 				_ = group.Close()
 			})
 			fault := errors.New("seed crash point")

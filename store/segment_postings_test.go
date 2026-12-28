@@ -457,7 +457,7 @@ func postingsRefExists(asts []*exhaustiveValue, key string) []int {
 		if a.kind != document.Object {
 			continue
 		}
-		if _, last := bexEffectiveMembers(a); last[key] != nil {
+		if _, last := a.effectiveMembers(); last[key] != nil {
 			res = append(res, i)
 		}
 	}
@@ -466,15 +466,15 @@ func postingsRefExists(asts []*exhaustiveValue, key string) []int {
 
 // postingsRefContains is the AST-backed containment reference: the ordinals
 // whose effective value at key contains needle, by the independent jsonb @>
-// definition (exhaustiveContains, top-level).
+// definition (contains, top-level).
 func postingsRefContains(asts []*exhaustiveValue, key string, needle *exhaustiveValue) []int {
 	var res []int
 	for i, a := range asts {
 		if a.kind != document.Object {
 			continue
 		}
-		_, last := bexEffectiveMembers(a)
-		if v := last[key]; v != nil && exhaustiveContains(v, needle, true) {
+		_, last := a.effectiveMembers()
+		if v := last[key]; v != nil && v.contains(needle, true) {
 			res = append(res, i)
 		}
 	}

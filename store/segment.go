@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -214,12 +215,13 @@ const (
 	singleAppendTapeMaxCap     = 4096
 )
 
-var singleAppendTapePool = sync.Pool{
-	New: func() any {
-		buf := make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
-		return &buf
-	},
-}
+var singleAppendTapePool = memlife.NewPool[[]vibejson.IndexEntry](func() *[]vibejson.IndexEntry {
+	buf := make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
+	return &buf
+}, func(tape *[]vibejson.IndexEntry) bool {
+	*tape = memlife.ReuseCap(*tape, singleAppendTapeMaxCap)
+	return *tape != nil
+})
 
 // appendSingleWithScratch reuses the table writer's private tape. The
 // published chunk only retains the exact entries still needed after compaction.
@@ -276,7 +278,7 @@ func (s *Segment) buildSingleDocWithScratch(src []byte, schema *Schema, scratch 
 // On overflow it builds in scratch and commits only the compacted entries.
 func (s *Segment) buildDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTapeRef, error) {
 	if s.singleAppend {
-		scratch := singleAppendTapePool.Get().(*[]vibejson.IndexEntry)
+		scratch := singleAppendTapePool.Get()
 		index, ref, err := s.buildSingleDocWithScratch(src, schema, scratch)
 		singleAppendTapePool.Put(scratch)
 		return index, ref, err

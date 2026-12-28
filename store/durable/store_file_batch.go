@@ -88,7 +88,7 @@ func (b *WriteBatch) owned() bool {
 		b.writeBatchWorkspace.owner == b
 }
 
-func newWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
+func (workspace *writeBatchWorkspace) newHandle() *WriteBatch {
 	if workspace == nil {
 		return nil
 	}
@@ -97,9 +97,9 @@ func newWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
 	return batch
 }
 
-// newPrivateWriteBatchHandle returns the workspace's reusable private handle.
+// privateHandle returns the workspace's reusable private handle.
 // Only package-owned callbacks that cannot escape to callers may borrow it.
-func newPrivateWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
+func (workspace *writeBatchWorkspace) privateHandle() *WriteBatch {
 	if workspace == nil {
 		return nil
 	}
@@ -112,10 +112,10 @@ func newPrivateWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
 	return batch
 }
 
-func newOwnedWriteBatch(collection *Table, maxDocuments int) *WriteBatch {
+func (collection *Table) newOwnedWriteBatch(maxDocuments int) *WriteBatch {
 	workspace := &writeBatchWorkspace{collection: collection}
 	workspace.positionHint = maxDocuments
-	return newWriteBatchHandle(workspace)
+	return workspace.newHandle()
 }
 
 // Len reports how many distinct keys the batch will mutate.
@@ -400,7 +400,7 @@ func (c *Table) fileWriteBatch() *WriteBatch {
 	}
 	workspace := c.batch
 	workspace.reset()
-	return newWriteBatchHandle(workspace)
+	return workspace.newHandle()
 }
 
 // filePrivateWriteBatch borrows one stable internal handle. This is reserved
@@ -412,7 +412,7 @@ func (c *Table) filePrivateWriteBatch() *WriteBatch {
 	}
 	workspace := c.batch
 	workspace.reset()
-	return newPrivateWriteBatchHandle(workspace)
+	return workspace.privateHandle()
 }
 
 func (c *Table) releaseFileWriteBatch(batch *WriteBatch) {

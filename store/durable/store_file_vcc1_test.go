@@ -75,8 +75,7 @@ func TestDurableVCC1ParityPersistenceAndStaleness(t *testing.T) {
 	tbl, snap := buildTestVCC1Table(t, rows)
 	var cbSc ColumnBlockScratch
 
-	idx, err := BuildTableVCC1(
-		snap,
+	idx, err := snap.BuildVCC1(
 		[][2]string{{"/created_at", "/updated_at"}, {"/created_at", "/noise"}},
 		[][2]string{{"/country", "/currency"}, {"/endpoint", "/service"}, {"/country", "/endpoint"}},
 		128, 5, &cbSc,
@@ -179,8 +178,7 @@ func TestDurableVCC1ZeroAllocs(t *testing.T) {
 	const rows = 4096
 	_, snap := buildTestVCC1Table(t, rows)
 	var cbSc ColumnBlockScratch
-	idx, err := BuildTableVCC1(
-		snap,
+	idx, err := snap.BuildVCC1(
 		[][2]string{{"/created_at", "/updated_at"}},
 		[][2]string{{"/country", "/currency"}},
 		128, 5, &cbSc,
@@ -223,8 +221,7 @@ func BenchmarkDurableVCC1(b *testing.B) {
 	const rows = 32768
 	_, snap := buildTestVCC1Table(b, rows)
 	var cbSc ColumnBlockScratch
-	idx, err := BuildTableVCC1(
-		snap,
+	idx, err := snap.BuildVCC1(
 		[][2]string{{"/created_at", "/updated_at"}},
 		[][2]string{{"/country", "/currency"}, {"/endpoint", "/service"}},
 		128, 5, &cbSc,

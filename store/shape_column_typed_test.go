@@ -25,7 +25,7 @@ import (
 // refFieldInt64 is the exact per-document reference for AppendFieldInt64:
 // root Get then Node.Int64 on every document in ordinal order, with the
 // cell zeroed on any false verdict.
-func refFieldInt64(s *Segment, name string) ([]int64, []bool) {
+func (s *Segment) refFieldInt64(name string) ([]int64, []bool) {
 	vals := make([]int64, 0, s.Len())
 	oks := make([]bool, 0, s.Len())
 	for d := 0; d < s.Len(); d++ {
@@ -43,7 +43,7 @@ func refFieldInt64(s *Segment, name string) ([]int64, []bool) {
 }
 
 // refFieldFloat64 is the Float64 reference under refFieldInt64's rules.
-func refFieldFloat64(s *Segment, name string) ([]float64, []bool) {
+func (s *Segment) refFieldFloat64(name string) ([]float64, []bool) {
 	vals := make([]float64, 0, s.Len())
 	oks := make([]bool, 0, s.Len())
 	for d := 0; d < s.Len(); d++ {
@@ -61,7 +61,7 @@ func refFieldFloat64(s *Segment, name string) ([]float64, []bool) {
 }
 
 // refFieldBool is the Bool reference under refFieldInt64's rules.
-func refFieldBool(s *Segment, name string) ([]bool, []bool) {
+func (s *Segment) refFieldBool(name string) ([]bool, []bool) {
 	vals := make([]bool, 0, s.Len())
 	oks := make([]bool, 0, s.Len())
 	for d := 0; d < s.Len(); d++ {
@@ -82,9 +82,9 @@ func refFieldBool(s *Segment, name string) ([]bool, []bool) {
 // match its reference, floats bit-for-bit.
 func checkTypedField(t *testing.T, cache *ShapeCache, s *Segment, name, label string) {
 	t.Helper()
-	wantInts, wantIntOK := refFieldInt64(s, name)
-	wantFloats, wantFloatOK := refFieldFloat64(s, name)
-	wantBools, wantBoolOK := refFieldBool(s, name)
+	wantInts, wantIntOK := s.refFieldInt64(name)
+	wantFloats, wantFloatOK := s.refFieldFloat64(name)
+	wantBools, wantBoolOK := s.refFieldBool(name)
 	for pass := range 2 {
 		ints, intOK := cache.AppendFieldInt64(nil, nil, s, name)
 		if len(ints) != s.Len() || len(intOK) != s.Len() {
@@ -179,7 +179,7 @@ func TestAppendFieldTypedDifferential(t *testing.T) {
 		for _, hashKeys := range []bool{false, true} {
 			set := shapeColumnSegment(t, docs, hashKeys)
 			var cache ShapeCache
-			for _, q := range shapeColumnQueries(set) {
+			for _, q := range set.shapeColumnQueries() {
 				checkTypedField(t, &cache, set, q,
 					fmt.Sprintf("%s hashKeys=%v", label, hashKeys))
 			}
@@ -339,9 +339,9 @@ func TestGCCorruptionShapeColumnTyped(t *testing.T) {
 		set := shapeColumnSegment(t, docs, true)
 		for _, name := range names {
 			w := &wantCol{}
-			w.ints, w.intOK = refFieldInt64(set, name)
-			w.floats, w.floatOK = refFieldFloat64(set, name)
-			w.bools, w.boolOK = refFieldBool(set, name)
+			w.ints, w.intOK = set.refFieldInt64(name)
+			w.floats, w.floatOK = set.refFieldFloat64(name)
+			w.bools, w.boolOK = set.refFieldBool(name)
 			reference[name] = w
 		}
 	}

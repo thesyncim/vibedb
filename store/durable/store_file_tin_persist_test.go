@@ -296,7 +296,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if build.indexAt("body_tin") != nil {
 		t.Fatal("expected zero heap hydration (build.indexAt(body_tin) == nil) after streaming queries")
 	}
-	if open, _, _, _ := tinBaseFileStats(docs2); open != 1 {
+	if open, _, _, _ := docs2.tinBaseFileStats(); open != 1 {
 		t.Fatalf("%d open base files while the table is open, want the sidecar", open)
 	}
 
@@ -359,7 +359,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if open, _, _, forced := tinBaseFileStats(docs2); open != 0 || forced != 0 {
+	if open, _, _, forced := docs2.tinBaseFileStats(); open != 0 || forced != 0 {
 		t.Fatalf("after Close: %d base files open, %d force-closed; want every one released by its holders", open, forced)
 	}
 
@@ -456,7 +456,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if baseBuild.indexAt("body_tin") != nil {
 		t.Fatal("expected unhydrated sidecar baseBuild")
 	}
-	derived, inc, err := buildTinSnapshotIncremental(snap2, baseBuild, baseBuild.paths)
+	derived, inc, err := snap2.buildTinSnapshotIncremental(baseBuild, baseBuild.paths)
 	if err != nil || !inc || derived == nil {
 		t.Fatalf("expected zero-leaf incremental share, got inc=%v err=%v", inc, err)
 	}
@@ -502,10 +502,10 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].Key != "doc-000" {
 		t.Fatalf("stale sidecar incremental TinSearch: hits=%+v err=%v", hits, err)
 	}
-	if open, _, _, _ := tinBaseFileStats(docs3); open != 1 {
+	if open, _, _, _ := docs3.tinBaseFileStats(); open != 1 {
 		t.Fatal("the layered build's on-disk base was closed under it")
 	}
-	if streaming, hydrated, cached := TinBuildStateForTest(docs3, snap3, "body_tin"); !cached || !streaming || hydrated {
+	if streaming, hydrated, cached := docs3.TinBuildStateForTest(snap3, "body_tin"); !cached || !streaming || hydrated {
 		t.Fatalf("incremental build over the stale sidecar: streaming=%v hydrated=%v cached=%v, want streaming and unhydrated", streaming, hydrated, cached)
 	}
 	if err := snap3.Close(); err != nil {

@@ -61,7 +61,7 @@ func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
 		}
 		defer snap.Close()
 		build := retainTinBuild(t, c, snap)
-		waitTinSidecarSaverIdle(c)
+		c.waitTinSidecarSaverIdle()
 		return build, snap.state.root.StoreID
 	}
 	older, storeID := derive("doc-00011", 1)
@@ -106,7 +106,7 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	for step := 0; step < steps; step++ {
 		mustPut(t, c, fmt.Sprintf("doc-%05d", (step*263)%3000), layeredDoc(step, 23))
 		_ = tinSearchKeys(t, c, "apple")
-		waitTinCompactorIdle(c)
+		c.waitTinCompactorIdle()
 		c.tinCompactor.mu.Lock()
 		failures, rows := c.tinCompactor.failures, c.tinCompactor.failedRows
 		c.tinCompactor.mu.Unlock()
@@ -154,8 +154,8 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		waitTinSidecarSaverIdle(c)
-		waitTinCompactorIdle(c)
+		c.waitTinSidecarSaverIdle()
+		c.waitTinCompactorIdle()
 	}
 	c.tinMu.Lock()
 	installed := c.tinInstalls > installs
@@ -192,7 +192,7 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	if layered.layerCount == 0 {
 		t.Fatal("setup: the build is not layered")
 	}
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	c.tinSaver.mu.Lock()
 	if c.tinSaver.pending != nil {
 		c.tinSaver.pending.build.release()

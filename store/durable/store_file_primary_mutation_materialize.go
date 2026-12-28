@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -237,6 +236,19 @@ func (c *Table) materializePrimaryParentsOnceLocked() error {
 	return c.flushPublishedPhysicalLocked()
 }
 
+// primaryCheckpointCut binds every stage of a fold to one base and generation.
+// The writer owns it until publication or abort.
+type primaryCheckpointCut struct {
+	table               *Table
+	tx                  *storeio.WriteTransaction
+	base, visible       *fileStoreState
+	generation          uint64
+	part                bool
+	root                storeio.PageRef
+	promoted            bool
+	reserved, published bool
+}
+
 // materializePrimaryCutLocked writes the leaves of every pending change in one
 // commit. With a partGeneration it is one part of a checkpoint that needs
 // several: it writes some of the leaves under a root of that generation, and
@@ -282,28 +294,8 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 		return nil
 	}
 	c.clearPrimaryVolatileRetiredLocked()
-	pendingRetirements := 0
-	if c.primaryTailSplit != nil {
-		pendingRetirements = len(c.primaryTailSplit.leaves)
-	} else {
-		for index := range c.primaryPendingParents {
-			if c.primaryPendingParents[index].volatileRef != (storeio.PageRef{}) {
-				pendingRetirements++
-			}
-		}
-	}
-	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
-		len(c.primaryVolatileRetired) + pendingRetirements,
-	); err != nil {
-		// An active reader may keep the existing entries pinned, but the configured
-		// maximum is still the hard bound. Reserve before staging so every later
-		// retirePrimaryVolatileRefLocked call is infallible and publication remains
-		// failure-atomic.
-		return c.absorbRetirementPressure(
-			primaryVolatileRetiredCapacityError(
-				c.options.MaxRetiredExtents,
-			),
-		)
+	if err := c.reserveFoldRetirements(0); err != nil {
+		return err
 	}
 	// The base is the previous primary checkpoint, not necessarily the durable
 	// one. A flush-less materialize (Snapshot, snapshot-contended mutation) leaves
@@ -330,6 +322,31 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 	if part {
 		generation = partGeneration
 	}
+	cut := primaryCheckpointCut{table: c, base: base, visible: visible, generation: generation, part: part, root: base.root.PrimaryRoot}
+	if err := cut.begin(); err != nil {
+		return err
+	}
+	defer func() {
+		if !cut.published {
+			if cut.reserved {
+				err = errors.Join(err, c.reclaimer.CancelRetiredGeneration(base.root.Generation))
+			}
+			err = errors.Join(err, cut.tx.Abort())
+		}
+	}()
+	var pair [2]primaryTailSplitFoldLeaf
+	tailFold, err := cut.stageLeaves(pair[:0])
+	if err != nil {
+		return err
+	}
+	if err := cut.stageGraph(); err != nil {
+		return err
+	}
+	return cut.commit(tailFold)
+}
+
+func (cut *primaryCheckpointCut) begin() error {
+	c, base, generation := cut.table, cut.base, cut.generation
 	for index := range c.primaryPendingParents {
 		pending := &c.primaryPendingParents[index]
 		pending.checkpointLeaf = storeio.PageRef{}
@@ -362,731 +379,45 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 	if err != nil {
 		return err
 	}
-	abort := true
-	retirementReserved := false
-	defer func() {
-		if abort {
-			if retirementReserved {
-				_ = c.reclaimer.CancelRetiredGeneration(
-					base.root.Generation,
-				)
-			}
-			err = errors.Join(err, tx.Abort())
-		}
-	}()
+	cut.tx = tx
 	c.retireScratch = c.retireScratch[:0]
 	c.retireRefScratch = c.retireRefScratch[:0]
 	c.primaryCheckpointVolatileOverflow =
 		c.primaryCheckpointVolatileOverflow[:0]
-	var tailFold []primaryTailSplitFoldLeaf
+	return nil
+}
 
-	layout, layoutErr := storeio.MutableStoreLayout(uint32(c.options.PageSize))
-	if layoutErr != nil {
-		return layoutErr
-	}
-
+// Reserve before writing leaves and again once overflow restaging has
+// determined the final number of volatile references.
+func (c *Table) reserveFoldRetirements(extra int) error {
+	pendingRetirements := 0
 	if c.primaryTailSplit != nil {
-		var pair [2]primaryTailSplitFoldLeaf
-		tailFold, err = c.stagePrimaryTailSplitCheckpointLocked(
-			tx, base, visible, generation, pair[:0],
+		pendingRetirements = len(c.primaryTailSplit.leaves)
+	} else {
+		for index := range c.primaryPendingParents {
+			if c.primaryPendingParents[index].volatileRef != (storeio.PageRef{}) {
+				pendingRetirements++
+			}
+		}
+	}
+	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
+		len(c.primaryVolatileRetired) + pendingRetirements + extra,
+	); err != nil {
+		// An active reader may keep the existing entries pinned, but the configured
+		// maximum is still the hard bound. Reserve before staging so every later
+		// retirePrimaryVolatileRefLocked call is infallible and publication remains
+		// failure-atomic.
+		return c.absorbRetirementPressure(
+			primaryVolatileRetiredCapacityError(
+				c.options.MaxRetiredExtents,
+			),
 		)
-		if err != nil {
-			return err
-		}
-	} else if len(c.primaryPendingParents) != 0 {
-		// Allocate the checkpointed leaves in ascending lexical rank so consecutive
-		// ranks claim consecutive reusable extents. The nearest-fit placement below
-		// only preserves order if the requests arrive in order: an out-of-order high
-		// rank would otherwise take a low reusable slot a lower rank wanted. The
-		// subsequent parent loops group by page reference and are order independent,
-		// so this reordering is confined to placement quality.
-		slices.SortFunc(c.primaryPendingParents, func(a, b filePrimaryPendingParent) int {
-			switch {
-			case a.leafRoute.Bucket < b.leafRoute.Bucket:
-				return -1
-			case a.leafRoute.Bucket > b.leafRoute.Bucket:
-				return 1
-			default:
-				return 0
-			}
-		})
-
-		// Native compact VCS1 work is CPU-only until a sealed image exists. Run that
-		// qualification and encoding in small foreground waves, then consume every
-		// result in the same lexical order as before. AllocateNear, Stage, retirement,
-		// parent rewrites, and publication therefore remain strictly serial.
-		nativeContexts := 0
-		if !part {
-			nativeContexts = c.primaryNativeFoldActiveContexts(
-				len(c.primaryPendingParents),
-			)
-		}
-		if nativeContexts != 0 {
-			// Results borrow the overlay arena. Drop their live slice prefixes after
-			// workers have stopped, including every error/abort path.
-			defer c.resetPrimaryNativeFoldResults(nativeContexts)
-		}
-		nativeWorkersRunning := false
-		if nativeContexts > 1 {
-			c.startPrimaryNativeFoldWorkers(nativeContexts)
-			nativeWorkersRunning = true
-			defer func() {
-				if nativeWorkersRunning {
-					c.stopPrimaryNativeFoldWorkers(nativeContexts)
-				}
-			}()
-		}
-		lane := primaryFoldLane{
-			page: c.primaryLeafScratch, rows: c.primaryLeafMutationScratch,
-			builder: c.primaryUnifiedBuilder,
-			changes: c.batchPrimaryChanges, replacements: c.batchPrimaryReplacements,
-		}
-		defer func() {
-			c.batchPrimaryChanges, c.batchPrimaryReplacements = lane.changes, lane.replacements
-		}()
-		var crew *primaryFoldCrew
-		var folded []primaryFoldSlot
-		if nativeContexts == 0 {
-			if crew, err = c.startPrimaryFoldCrew(base, visible, generation); err != nil {
-				return err
-			}
-			defer func() {
-				if crew != nil {
-					crew.finish()
-				}
-			}()
-		}
-		waveWidth := max(1, nativeContexts)
-		for index := range c.primaryPendingParents {
-			waveIndex := index % waveWidth
-			if nativeContexts != 0 && waveIndex == 0 {
-				waveCount := min(
-					waveWidth, len(c.primaryPendingParents)-index,
-				)
-				c.preparePrimaryNativeFoldWave(
-					index, waveCount, base, generation,
-				)
-			}
-			pending := &c.primaryPendingParents[index]
-			var prepared *primaryNativeFoldContext
-			if nativeContexts != 0 {
-				prepared = &c.primaryNativeFoldContexts[waveIndex]
-				if prepared.retrySerial {
-					// Every worker in this wave has joined and released its lease.
-					// Retry the native certificate once on the coordinator so a
-					// transient parallel cache pin cannot select a different extent
-					// or force the expensive full planner nondeterministically.
-					c.preparePrimaryNativeFold(
-						prepared, pending, base, generation,
-					)
-				}
-				if prepared.err != nil {
-					return prepared.err
-				}
-				if prepared.native {
-					page, allocateErr := tx.AllocateNear(
-						storeio.PagePrimaryLeaf,
-						uint32(len(prepared.image)),
-						pending.volatileRef.LogicalID,
-						primaryLeafPlacementHint(
-							pending.leafRoute.Bucket, layout.DataStart,
-						),
-					)
-					if allocateErr == nil {
-						copy(page.Bytes(), prepared.image)
-						allocateErr = page.Stage()
-					}
-					if allocateErr != nil {
-						return allocateErr
-					}
-					pending.checkpointLeaf = page.Ref()
-					if appendErr := c.appendPrimaryRetirement(
-						base, pending.leafRoute.Ref,
-					); appendErr != nil {
-						return appendErr
-					}
-					continue
-				}
-			}
-			if crew != nil {
-				if len(folded) == 0 {
-					folded = crew.encode(c.primaryPendingParents[index:])
-				}
-				leaf := &folded[0]
-				folded = folded[1:]
-				if leaf.ok {
-					if stageErr := c.stageFoldedPrimaryLeaf(
-						tx, base, pending, layout.DataStart, &leaf.primaryFoldedLeaf,
-					); stageErr != nil {
-						return stageErr
-					}
-					continue
-				}
-			}
-			lease, acquireErr := c.cache.Acquire(
-				pending.volatileRef,
-			)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			header := lease.Header()
-			if storeio.PrimaryLeafClassPayload(lease.Payload()) ==
-				storeio.CommonPrimaryLeafCompact {
-				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
-					header, lease.Page(), c.storeID, pending.leafRoute.Bucket,
-				)
-				if !ok {
-					pageBytes := len(lease.Page())
-					lease.Release()
-					return fmt.Errorf(
-						"%w: checkpoint compact bucket=%d ref=%+v header=%+v bytes=%d",
-						storeio.ErrCommonPrimaryLeafCorrupt,
-						pending.leafRoute.Bucket, pending.volatileRef,
-						header, pageBytes,
-					)
-				}
-				leaf, encodeErr := c.encodeFoldedPrimaryLeaf(
-					&lane, tx, base, visible, pending.volatileRef, lease.Page(), &stripe,
-					pending.leafRoute.Bucket, generation,
-				)
-				if encodeErr == nil {
-					encodeErr = c.stageFoldedPrimaryLeaf(tx, base, pending, layout.DataStart, &leaf)
-				}
-				if encodeErr == nil && leaf.rows == 0 && leaf.was > 0 &&
-					c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
-					slot := c.primaryEmptyCount
-					if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
-						c.primaryEmptyKeys[slot] = key
-						c.primaryEmptyCount++
-					}
-				}
-				lease.Release()
-				if encodeErr != nil {
-					return encodeErr
-				}
-				continue
-			}
-			// Draw the checkpointed leaf toward its sorted-rank target rather than its
-			// last physical offset, so churn pulls each leaf back into lexical order
-			// instead of scattering it. See primaryLeafPlacementHint.
-			page, allocateErr := tx.AllocateNear(
-				storeio.PagePrimaryLeaf, header.PageSize,
-				pending.volatileRef.LogicalID,
-				primaryLeafPlacementHint(pending.leafRoute.Bucket, layout.DataStart),
-			)
-			if allocateErr != nil {
-				lease.Release()
-				return allocateErr
-			}
-			header.Generation = generation
-			var initErr error
-			if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
-				initErr = storeio.RestampColumnarPrimaryLeafPage(
-					page.Bytes(), lease.Page(), generation, pending.leafRoute.Bucket,
-				)
-			} else {
-				var payload []byte
-				payload, initErr = storeio.InitPage(
-					page.Bytes(), header,
-				)
-				if initErr == nil {
-					copy(payload, lease.Payload())
-					// A leaf carrying a volatile overflow head must have its chain minted
-					// durable in this checkpoint transaction and its head patched to the
-					// durable one in place before the leaf seals; a head the base already
-					// made durable is carried forward untouched. Reading the volatile chain
-					// resolves against the visible bounds it was minted under.
-					view := storeio.AdmittedCommonPrimaryLeaf(
-						lease.Page(), c.storeID, pending.leafRoute.Bucket,
-						c.primaryLeafBounds(visible),
-					)
-					if view.HasOverflowRows() {
-						initErr = view.RewriteOverflowRefs(
-							payload, func(head storeio.PageRef) (storeio.PageRef, error) {
-								if head.Offset < base.fileEnd {
-									return head, nil
-								}
-								// The volatile chain is superseded by the durable one minted
-								// here; restaging records its extents so their memory-only
-								// frames drop once this checkpoint publishes.
-								return c.restagePrimaryOverflowChain(
-									tx, head, c.primaryLeafBounds(visible), generation,
-								)
-							},
-						)
-					}
-					if initErr == nil {
-						_, initErr = storeio.SealPage(page.Bytes())
-					}
-				}
-			}
-			lease.Release()
-			if initErr != nil {
-				return initErr
-			}
-			if stageErr := page.Stage(); stageErr != nil {
-				return stageErr
-			}
-			pending.checkpointLeaf = page.Ref()
-			if appendErr := c.appendPrimaryRetirement(
-				base, pending.leafRoute.Ref,
-			); appendErr != nil {
-				return appendErr
-			}
-		}
-		if crew != nil {
-			crew.finish()
-			crew = nil
-		}
-		if nativeWorkersRunning {
-			c.stopPrimaryNativeFoldWorkers(nativeContexts)
-			nativeWorkersRunning = false
-		}
 	}
+	return nil
+}
 
-	// Retire the durable overflow chains that buffered Puts and Deletes superseded
-	// since the base. Their pages predate this checkpoint, so they retire against
-	// the base generation through the same reclaim accounting as the graph pages
-	// above; the just-minted durable re-materializations above are unaffected.
-	for _, ref := range c.primaryPendingOverflowRetire {
-		if appendErr := c.appendPrimaryRetirement(base, ref); appendErr != nil {
-			return appendErr
-		}
-	}
-
-	nextPrimaryRoot := base.root.PrimaryRoot
-	promotedDirectLeaf := false
-	if base.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
-		if len(c.primaryPendingParents) != 1 ||
-			c.primaryPendingParents[0].checkpointLeaf == (storeio.PageRef{}) {
-			return storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		leafRef := c.primaryPendingParents[0].checkpointLeaf
-		if leafRef.Length <= storeio.DirectPrimaryLeafMaxBytes {
-			nextPrimaryRoot = leafRef
-		} else {
-			promotedRoot, promoteErr := storeio.PromotePrimaryLeavesToCatalog(
-				tx, []storeio.SegmentedTabletRouterLeaf{{
-					LocalID: 0, Ref: leafRef,
-				}},
-			)
-			if promoteErr != nil {
-				return promoteErr
-			}
-			nextPrimaryRoot = promotedRoot
-			promotedDirectLeaf = true
-		}
-		goto stageCheckpointExactAndState
-	}
-
-	if len(c.primaryPendingParents) != 0 || c.primaryTailSplit != nil {
-		bounds := func() storeio.GlobalTabletCatalogBounds {
-			return storeio.GlobalTabletCatalogBounds{
-				StoreID:                c.storeID,
-				SelectedRootGeneration: generation,
-				FileEnd:                tx.FileEnd(),
-				NextLogicalID:          tx.NextLogicalID(),
-			}
-		}
-		var anchorRewrites [filePrimaryPendingParentLimit]storeio.GlobalTabletCatalogAnchorHandleRewrite
-		for index := range c.primaryPendingParents {
-			pending := &c.primaryPendingParents[index]
-			if pending.checkpointAnchor != (storeio.PageRef{}) {
-				continue
-			}
-			tabletLease, acquireErr := c.cache.Acquire(
-				pending.tabletRoute.Ref,
-			)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(
-				tabletLease.Page(),
-				storeio.GlobalTabletCatalogBounds{
-					StoreID:                c.storeID,
-					SelectedRootGeneration: base.root.Generation,
-					FileEnd:                base.fileEnd,
-					NextLogicalID:          base.root.NextLogicalID,
-				},
-			)
-			anchorLease, anchorErr := c.cache.Acquire(
-				pending.anchorRoute.Ref,
-			)
-			if anchorErr != nil {
-				tabletLease.Release()
-				return anchorErr
-			}
-			anchor := storeio.AdmittedGlobalTabletCatalogAnchor(
-				anchorLease.Page(), &tablet,
-				pending.anchorRoute.PageID,
-			)
-			rewriteCount := 0
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.anchorRoute.Ref !=
-					pending.anchorRoute.Ref {
-					continue
-				}
-				anchorRewrites[rewriteCount] =
-					storeio.GlobalTabletCatalogAnchorHandleRewrite{
-						Route: other.leafRoute,
-						Ref:   other.checkpointLeaf,
-					}
-				rewriteCount++
-			}
-			anchorPage, allocateErr := tx.AllocateNear(
-				storeio.PagePrimaryAnchor,
-				storeio.SegmentedTabletRouterAnchorPageBytes,
-				pending.anchorRoute.Ref.LogicalID, pending.anchorRoute.Ref.Offset,
-			)
-			if allocateErr == nil {
-				_, allocateErr = tablet.RewriteAnchorHandles(
-					anchorPage.Bytes(), generation,
-					anchorRewrites[:rewriteCount],
-					anchorPage.Ref(), &anchor,
-				)
-			}
-			anchorLease.Release()
-			tabletLease.Release()
-			if allocateErr != nil {
-				return allocateErr
-			}
-			if stageErr := anchorPage.Stage(); stageErr != nil {
-				return stageErr
-			}
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.anchorRoute.Ref ==
-					pending.anchorRoute.Ref {
-					other.checkpointAnchor = anchorPage.Ref()
-				}
-			}
-			if appendErr := c.appendPrimaryRetirement(
-				base, pending.anchorRoute.Ref,
-			); appendErr != nil {
-				return appendErr
-			}
-		}
-
-		var rootRewrites [storeio.SegmentedTabletRouterMaxPages]storeio.GlobalTabletCatalogAnchorRefRewrite
-		for index := range c.primaryPendingParents {
-			pending := &c.primaryPendingParents[index]
-			if pending.checkpointTablet != (storeio.PageRef{}) {
-				continue
-			}
-			tabletLease, acquireErr := c.cache.Acquire(
-				pending.tabletRoute.Ref,
-			)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(
-				tabletLease.Page(),
-				storeio.GlobalTabletCatalogBounds{
-					StoreID:                c.storeID,
-					SelectedRootGeneration: base.root.Generation,
-					FileEnd:                base.fileEnd,
-					NextLogicalID:          base.root.NextLogicalID,
-				},
-			)
-			rewriteCount := 0
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.tabletRoute.Ref !=
-					pending.tabletRoute.Ref {
-					continue
-				}
-				duplicate := false
-				for prior := 0; prior < rewriteCount; prior++ {
-					if rootRewrites[prior].PageID ==
-						other.anchorRoute.PageID {
-						duplicate = true
-						break
-					}
-				}
-				if duplicate {
-					continue
-				}
-				rootRewrites[rewriteCount] =
-					storeio.GlobalTabletCatalogAnchorRefRewrite{
-						PageID: other.anchorRoute.PageID,
-						Ref:    other.checkpointAnchor,
-					}
-				rewriteCount++
-			}
-			tabletPage, allocateErr := tx.AllocateNear(
-				storeio.PageTabletRoute,
-				storeio.GlobalTabletCatalogTabletBytes,
-				pending.tabletRoute.Ref.LogicalID, pending.tabletRoute.Ref.Offset,
-			)
-			var rawRoot []byte
-			if allocateErr == nil {
-				rawRoot, allocateErr = tablet.RewriteAnchorRefs(
-					c.primaryRootScratch, generation,
-					rootRewrites[:rewriteCount],
-				)
-			}
-			locator, locatorOK := tablet.LocatorRef()
-			if allocateErr == nil && !locatorOK {
-				allocateErr = storeio.ErrGlobalTabletCatalogCorrupt
-			}
-			if allocateErr == nil {
-				_, allocateErr =
-					storeio.EncodeGlobalTabletCatalogTabletRoot(
-						tabletPage.Bytes(),
-						storeio.PageHeader{
-							StoreID:    c.storeID,
-							Generation: generation,
-							LogicalID:  tabletPage.Ref().LogicalID,
-							PageSize: storeio.
-								GlobalTabletCatalogTabletBytes,
-							PayloadLength: storeio.
-								GlobalTabletCatalogRootHeader +
-								storeio.
-									SegmentedTabletRouterRootBytes,
-							Kind: storeio.PageTabletRoute,
-						},
-						bounds(), locator, rawRoot,
-					)
-			}
-			tabletLease.Release()
-			if allocateErr != nil {
-				return allocateErr
-			}
-			if stageErr := tabletPage.Stage(); stageErr != nil {
-				return stageErr
-			}
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.tabletRoute.Ref ==
-					pending.tabletRoute.Ref {
-					other.checkpointTablet = tabletPage.Ref()
-				}
-			}
-			if appendErr := c.appendPrimaryRetirement(
-				base, pending.tabletRoute.Ref,
-			); appendErr != nil {
-				return appendErr
-			}
-		}
-
-		var nodeRewrites [filePrimaryPendingParentLimit]storeio.GlobalTabletCatalogNodeHandleRewrite
-		for index := range c.primaryPendingParents {
-			pending := &c.primaryPendingParents[index]
-			if pending.checkpointCatalog != (storeio.PageRef{}) {
-				continue
-			}
-			catalogLease, acquireErr := c.cache.Acquire(
-				pending.catalogRef,
-			)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			catalog := storeio.AdmittedGlobalTabletCatalogNode(
-				catalogLease.Page(),
-				storeio.GlobalTabletCatalogBounds{
-					StoreID:                c.storeID,
-					SelectedRootGeneration: base.root.Generation,
-					FileEnd:                base.fileEnd,
-					NextLogicalID:          base.root.NextLogicalID,
-				},
-			)
-			rewriteCount := 0
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.catalogRef != pending.catalogRef {
-					continue
-				}
-				duplicate := false
-				for prior := 0; prior < rewriteCount; prior++ {
-					if nodeRewrites[prior].ID ==
-						other.tabletRoute.ID {
-						duplicate = true
-						break
-					}
-				}
-				if duplicate {
-					continue
-				}
-				nodeRewrites[rewriteCount] =
-					storeio.GlobalTabletCatalogNodeHandleRewrite{
-						ID:  other.tabletRoute.ID,
-						Ref: other.checkpointTablet,
-					}
-				rewriteCount++
-			}
-			catalogPage, allocateErr := tx.AllocateNear(
-				storeio.PagePrimaryCatalog,
-				storeio.GlobalTabletCatalogNodeBytes,
-				pending.catalogRef.LogicalID, pending.catalogRef.Offset,
-			)
-			if allocateErr == nil {
-				_, allocateErr = catalog.RewriteHandles(
-					catalogPage.Bytes(), generation, bounds(),
-					nodeRewrites[:rewriteCount],
-				)
-			}
-			catalogLease.Release()
-			if allocateErr != nil {
-				return allocateErr
-			}
-			if stageErr := catalogPage.Stage(); stageErr != nil {
-				return stageErr
-			}
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.catalogRef == pending.catalogRef {
-					other.checkpointCatalog = catalogPage.Ref()
-				}
-			}
-			if appendErr := c.appendPrimaryRetirement(
-				base, pending.catalogRef,
-			); appendErr != nil {
-				return appendErr
-			}
-		}
-
-		for index := range c.primaryPendingParents {
-			pending := &c.primaryPendingParents[index]
-			if !pending.hasBranch ||
-				pending.checkpointBranch != (storeio.PageRef{}) {
-				continue
-			}
-			branchLease, acquireErr := c.cache.Acquire(
-				pending.branchRef,
-			)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			branch := storeio.AdmittedGlobalTabletCatalogNode(
-				branchLease.Page(),
-				storeio.GlobalTabletCatalogBounds{
-					StoreID:                c.storeID,
-					SelectedRootGeneration: base.root.Generation,
-					FileEnd:                base.fileEnd,
-					NextLogicalID:          base.root.NextLogicalID,
-				},
-			)
-			rewriteCount := 0
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.branchRef != pending.branchRef {
-					continue
-				}
-				duplicate := false
-				for prior := 0; prior < rewriteCount; prior++ {
-					if nodeRewrites[prior].ID ==
-						other.catalogRoute.ID {
-						duplicate = true
-						break
-					}
-				}
-				if duplicate {
-					continue
-				}
-				nodeRewrites[rewriteCount] =
-					storeio.GlobalTabletCatalogNodeHandleRewrite{
-						ID:  other.catalogRoute.ID,
-						Ref: other.checkpointCatalog,
-					}
-				rewriteCount++
-			}
-			branchPage, allocateErr := tx.AllocateNear(
-				storeio.PagePrimaryCatalog,
-				storeio.GlobalTabletCatalogNodeBytes,
-				pending.branchRef.LogicalID, pending.branchRef.Offset,
-			)
-			if allocateErr == nil {
-				_, allocateErr = branch.RewriteHandles(
-					branchPage.Bytes(), generation, bounds(),
-					nodeRewrites[:rewriteCount],
-				)
-			}
-			branchLease.Release()
-			if allocateErr != nil {
-				return allocateErr
-			}
-			if stageErr := branchPage.Stage(); stageErr != nil {
-				return stageErr
-			}
-			for candidate := range c.primaryPendingParents {
-				other := &c.primaryPendingParents[candidate]
-				if other.branchRef == pending.branchRef {
-					other.checkpointBranch = branchPage.Ref()
-				}
-			}
-			if appendErr := c.appendPrimaryRetirement(
-				base, pending.branchRef,
-			); appendErr != nil {
-				return appendErr
-			}
-		}
-
-		rootLease, err := c.cache.Acquire(base.root.PrimaryRoot)
-		if err != nil {
-			return err
-		}
-		root := storeio.AdmittedGlobalTabletCatalogNode(
-			rootLease.Page(),
-			storeio.GlobalTabletCatalogBounds{
-				StoreID:                c.storeID,
-				SelectedRootGeneration: base.root.Generation,
-				FileEnd:                base.fileEnd,
-				NextLogicalID:          base.root.NextLogicalID,
-			},
-		)
-		rewriteCount := 0
-		for index := range c.primaryPendingParents {
-			pending := &c.primaryPendingParents[index]
-			id := pending.catalogRoute.ID
-			ref := pending.checkpointCatalog
-			if pending.hasBranch {
-				id = pending.rootRoute.ID
-				ref = pending.checkpointBranch
-			}
-			duplicate := false
-			for prior := 0; prior < rewriteCount; prior++ {
-				if nodeRewrites[prior].ID == id {
-					duplicate = true
-					break
-				}
-			}
-			if duplicate {
-				continue
-			}
-			nodeRewrites[rewriteCount] =
-				storeio.GlobalTabletCatalogNodeHandleRewrite{
-					ID: id, Ref: ref,
-				}
-			rewriteCount++
-		}
-		rootPage, err := tx.AllocateNear(
-			storeio.PagePrimaryCatalog,
-			base.root.PrimaryRoot.Length,
-			base.root.PrimaryRoot.LogicalID, base.root.PrimaryRoot.Offset,
-		)
-		if err == nil {
-			_, err = root.RewriteHandles(
-				rootPage.Bytes(), generation, bounds(),
-				nodeRewrites[:rewriteCount],
-			)
-		}
-		rootLease.Release()
-		if err != nil {
-			return err
-		}
-		if err := rootPage.Stage(); err != nil {
-			return err
-		}
-		if err := c.appendPrimaryRetirement(
-			base, base.root.PrimaryRoot,
-		); err != nil {
-			return err
-		}
-		nextPrimaryRoot = rootPage.Ref()
-	}
-
-stageCheckpointExactAndState:
+func (cut *primaryCheckpointCut) commit(tailFold []primaryTailSplitFoldLeaf) (err error) {
+	c, tx, base, generation := cut.table, cut.tx, cut.base, cut.generation
 	// Fold the overlay into durable exact pages in the same checkpoint
 	// transaction that seals the graph. Per-mutation buffered edits only
 	// append overlay records; this is where they resolve onto the base
@@ -1105,12 +436,12 @@ stageCheckpointExactAndState:
 	var exactPrepared primaryExactPrepared
 	var quietExact []primaryExactResident
 	defer func() {
-		if abort && exactPrepared.epoch != nil {
+		if !cut.published && exactPrepared.epoch != nil {
 			c.unwindPrimaryExactPrepared(&exactPrepared)
 		}
 	}()
 	exactActive := c.primaryExactActive()
-	if exactActive && part {
+	if exactActive && cut.part {
 		exactRoot = base.root.ExactIndexRoot
 	} else if exactActive {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
@@ -1138,7 +469,6 @@ stageCheckpointExactAndState:
 			tx, base, generation, staged,
 		)
 		if err != nil {
-			c.unwindPrimaryExactPrepared(&exactPrepared)
 			return err
 		}
 	}
@@ -1153,14 +483,67 @@ stageCheckpointExactAndState:
 		)
 	}
 	nextState, nextInline, err := c.stagePrimaryState(
-		tx, base, generation, nextPrimaryRoot,
+		tx, base, generation, cut.root,
 		freeLog.head, freeLog.inline,
-		visible.root.DocumentCount,
+		cut.visible.root.DocumentCount,
 	)
 	if err != nil {
 		return err
 	}
 	storedRoot := nextState.root
+	if err := cut.prepareRoot(nextState, &storedRoot); err != nil {
+		return err
+	}
+	if exactActive {
+		nextState.root.ExactIndexRoot = exactRoot
+		storedRoot.ExactIndexRoot = exactRoot
+	}
+	extra := 0
+	for _, ref := range c.primaryCheckpointVolatileOverflow {
+		if ref != (storeio.PageRef{}) {
+			extra++
+		}
+	}
+	if err := c.reserveFoldRetirements(extra); err != nil {
+		return err
+	}
+	if err := c.reserveFileRetirements(); err != nil {
+		return fmt.Errorf(
+			"vibedb: reserve primary checkpoint retirements: %w",
+			err,
+		)
+	}
+	cut.reserved = true
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	retiring := !c.anyActiveReaders()
+	absorbedStart := len(c.retirementAbsorbed)
+	if err := c.publishPrimaryMutationInline(tx, storedRoot, nextInline, retiring); err != nil {
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		return err
+	}
+	cut.published = true
+	cut.install(nextState, tailFold, exactPrepared, quietExact, retiring, absorbedStart)
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	clear(c.primaryPendingParents)
+	c.primaryPendingParents = c.primaryPendingParents[:0]
+	c.primaryPendingParentsNonEmpty.Store(false)
+	c.clearPrimaryPendingOverflowRetireLocked()
+	// Record the published cut so the next materialize derives its base from it
+	// rather than a durableState a flush has not yet advanced. A following
+	// checkpointBufferedLocked flush advances durableState past this generation,
+	// and the base selection above then drops the pointer.
+	c.primaryCheckpointBase = nextState
+	return nil
+}
+
+func (cut *primaryCheckpointCut) prepareRoot(nextState *fileStoreState, storedRoot *storeio.StateRoot) error {
+	c, part, base, tx := cut.table, cut.part, cut.base, cut.tx
 	storedRoot.Options &^= storeio.StateOptionPartialFold
 	if part {
 		// Readers add the logical cut's row count to that of their state, and the
@@ -1193,71 +576,15 @@ stageCheckpointExactAndState:
 			storeio.ErrTooManyPages, tx.FileEnd(), reservationEnd,
 		)
 	}
-	if exactActive {
-		nextState.root.ExactIndexRoot = exactRoot
-		storedRoot.ExactIndexRoot = exactRoot
-	}
-	volatileRetirements := 0
-	if tailFold != nil {
-		volatileRetirements = len(tailFold)
-	} else {
-		for index := range c.primaryPendingParents {
-			if c.primaryPendingParents[index].volatileRef != (storeio.PageRef{}) {
-				volatileRetirements++
-			}
-		}
-	}
-	for _, ref := range c.primaryCheckpointVolatileOverflow {
-		if ref != (storeio.PageRef{}) {
-			volatileRetirements++
-		}
-	}
-	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
-		len(c.primaryVolatileRetired) + volatileRetirements,
-	); err != nil {
-		// All volatile leaf and overflow references that will be retired are
-		// known before PublishInline. Reserve their complete count against the
-		// configured limit while the transaction can still abort atomically.
-		return c.absorbRetirementPressure(
-			primaryVolatileRetiredCapacityError(
-				c.options.MaxRetiredExtents,
-			),
-		)
-	}
-	if err := c.reserveFileRetirements(); err != nil {
-		return fmt.Errorf(
-			"vibedb: reserve primary checkpoint retirements: %w",
-			err,
-		)
-	}
-	retirementReserved = true
+	return nil
+}
 
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
-	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			storedRoot, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(storedRoot, nextInline)
-	}
-	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed =
-			c.retirementAbsorbed[:absorbedStart]
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
-		return err
-	}
-	abort = false
-	if promotedDirectLeaf && c.primaryNextCatalogLeafID == 0 {
+// install runs after the transaction publishes, inside the reader fence.
+func (cut *primaryCheckpointCut) install(nextState *fileStoreState, tailFold []primaryTailSplitFoldLeaf,
+	exactPrepared primaryExactPrepared, quietExact []primaryExactResident, retiring bool, absorbedStart int,
+) {
+	c, generation := cut.table, cut.generation
+	if cut.promoted && c.primaryNextCatalogLeafID == 0 {
 		c.primaryNextCatalogLeafID = 1
 	}
 	router := c.primaryRouter.Load()
@@ -1288,8 +615,8 @@ stageCheckpointExactAndState:
 	}
 	c.installPrimaryExactResidentLocked(exactPrepared)
 	c.pageValidator.update(nextState)
-	if part {
-		c.publishFoldPart(nextState, visible.root.Generation)
+	if cut.part {
+		c.publishFoldPart(nextState, cut.visible.root.Generation)
 	} else {
 		c.declareSameRows(generation)
 		c.publishFileState(nextState)
@@ -1326,21 +653,6 @@ stageCheckpointExactAndState:
 	for _, ref := range c.primaryCheckpointVolatileOverflow {
 		c.retirePrimaryVolatileRefLocked(ref)
 	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
-	clear(c.primaryPendingParents)
-	c.primaryPendingParents = c.primaryPendingParents[:0]
-	c.primaryPendingParentsNonEmpty.Store(false)
-	c.clearPrimaryPendingOverflowRetireLocked()
-	// Record the published cut so the next materialize derives its base from it
-	// rather than a durableState a flush has not yet advanced. A following
-	// checkpointBufferedLocked flush advances durableState past this generation,
-	// and the base selection above then drops the pointer.
-	c.primaryCheckpointBase = nextState
-	return nil
 }
 
 // primaryVolatileReservationEnd returns the first address available to

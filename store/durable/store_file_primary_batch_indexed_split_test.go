@@ -115,8 +115,7 @@ func createIndexedSplitTable(
 
 // putIndexedSplitBatch writes ids as one Update and records them in ref only
 // when the batch is acknowledged.
-func putIndexedSplitBatch(
-	collection *Table, ids []int, ref map[string]string,
+func (collection *Table) putIndexedSplitBatch(ids []int, ref map[string]string,
 ) error {
 	if err := collection.Update(func(batch *WriteBatch) error {
 		for _, id := range ids {
@@ -240,7 +239,7 @@ func assertIndexedSplitDurable(
 ) {
 	t.Helper()
 	assertIndexedSplitState(t, collection, kind, ref, "live")
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatalf("physical flush: %v", err)
 	}
 	if kind.exact {
@@ -304,9 +303,7 @@ func TestPrimaryBatchIndexedLeafSplit(t *testing.T) {
 			for start := 0; start < rows; start += tc.batch {
 				pending := collection.overlay().hasPending()
 				before := collection.Stats().PrimaryLeafSplits
-				if err := putIndexedSplitBatch(
-					collection, ids[start:min(start+tc.batch, rows)], ref,
-				); err != nil {
+				if err := collection.putIndexedSplitBatch(ids[start:min(start+tc.batch, rows)], ref); err != nil {
 					t.Fatalf("Update after %d rows: %v", start, err)
 				}
 				if !probed && collection.Stats().PrimaryLeafSplits != before {
@@ -419,9 +416,7 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 						ids := indexedSplitIDs(order, rows, 2*rows, int64(batch))
 						ref := make(map[string]string, rows)
 						for start := 0; start < rows; start += batch {
-							if err := putIndexedSplitBatch(
-								collection, ids[start:min(start+batch, rows)], ref,
-							); err != nil {
+							if err := collection.putIndexedSplitBatch(ids[start:min(start+batch, rows)], ref); err != nil {
 								t.Fatalf("Update after %d rows: %v", start, err)
 							}
 						}
@@ -448,7 +443,7 @@ func TestPrimaryBatchIndexedTailRecovery(t *testing.T) {
 		for i := range ids {
 			ids[i] = start + len(ids) - 1 - i
 		}
-		if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+		if err := table.putIndexedSplitBatch(ids[:], ref); err != nil {
 			t.Fatalf("batch %d: %v", start, err)
 		}
 		if start == 512 || start == 640 || start == 1024 || start == 3072 || start == 3520 {
@@ -462,7 +457,7 @@ func TestPrimaryBatchIndexedTailRecovery(t *testing.T) {
 			}
 		}
 	}
-	if err := putIndexedSplitBatch(table, []int{1, 1000, 2800}, ref); err != nil {
+	if err := table.putIndexedSplitBatch([]int{1, 1000, 2800}, ref); err != nil {
 		t.Fatal(err)
 	}
 	assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "after non-tail batch")
@@ -479,7 +474,7 @@ func TestPrimaryBatchIndexedTailPointBarrier(t *testing.T) {
 			for i := range ids {
 				ids[i] = start + i
 			}
-			if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+			if err := table.putIndexedSplitBatch(ids[:], ref); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -550,7 +545,7 @@ func TestIndexedRAMSplitsSurviveLongAppend(t *testing.T) {
 			for i := range ids {
 				ids[i] = start + i
 			}
-			if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+			if err := table.putIndexedSplitBatch(ids[:], ref); err != nil {
 				t.Fatalf("hold=%v batch %d: %v", hold, start, err)
 			}
 			split = split || table.overlay().ramSplitActive.Load()

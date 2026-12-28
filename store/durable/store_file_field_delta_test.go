@@ -775,7 +775,7 @@ func TestFieldDeltaReachesVRS1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	idx, err := snap.BuildVRS1(schema, 0)
 	_ = snap.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -795,7 +795,7 @@ func TestFieldDeltaReachesVRS1(t *testing.T) {
 			if got, _, err = idx.ReadRowInt64(2, int(id-1)); err != nil {
 				t.Fatal(err)
 			}
-		} else if r := deltaRowOf(delta, id); r >= 0 {
+		} else if r := delta.rowOf(id); r >= 0 {
 			got, found = delta.Ints[2][r], true
 		}
 		if found != ok || got != want {

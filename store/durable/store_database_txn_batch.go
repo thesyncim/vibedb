@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -86,18 +86,15 @@ func (b *DatabaseBatch) TableHandle(collection *Table) (*WriteBatch, error) {
 	return nil, ErrTxnTable
 }
 
-var txnBatchWorkspacePool = sync.Pool{
-	New: func() any {
-		return &checkpointGroupBatchWorkspace{}
-	},
-}
+var txnBatchWorkspacePool = memlife.NewPool[checkpointGroupBatchWorkspace](nil, (*checkpointGroupBatchWorkspace).reusable)
 
 // Keep one small reusable workspace independent of GC. Larger batches
 // and concurrent callers still share the reclaimable pool. Never wait for
 // another commit to finish just to put scratch away.
 func (l *TxnLog) returnBatch(ws *checkpointGroupBatchWorkspace) {
 	clear(ws.members)
-	if ws.smallBatch() && l.commitMu.TryLock() {
+	clear(ws.dirty[:cap(ws.dirty)])
+	if ws.fitsBatch(localBatchMembers, 8192, 128) && l.commitMu.TryLock() {
 		if l.idleBatch == nil && l.root != nil {
 			l.idleBatch = ws
 			l.commitMu.Unlock()
@@ -108,16 +105,22 @@ func (l *TxnLog) returnBatch(ws *checkpointGroupBatchWorkspace) {
 	txnBatchWorkspacePool.Put(ws)
 }
 
+// release has invalidated every handle and detached the caller's tables.
+// Keep workspaces for up to 64 members with bounded staging per member.
+func (ws *checkpointGroupBatchWorkspace) reusable() bool {
+	return ws.fitsBatch(64, 64<<10, 1024)
+}
+
 const localBatchMembers = 8
 
-func (ws *checkpointGroupBatchWorkspace) smallBatch() bool {
-	if cap(ws.members) > localBatchMembers || cap(ws.writeBackings) > localBatchMembers {
+func (ws *checkpointGroupBatchWorkspace) fitsBatch(maxMembers, maxBytes, maxEntries int) bool {
+	if cap(ws.members) > maxMembers || cap(ws.writeBackings) > maxMembers || ws.nameIdx.SlotCount() > 4*maxMembers {
 		return false
 	}
 	backings := ws.writeBackings[:cap(ws.writeBackings)]
 	for i := range backings {
 		w := &backings[i]
-		if cap(w.keys)+cap(w.values) > 8192 || cap(w.entries) > 128 || cap(w.position) > 256 {
+		if cap(w.keys)+cap(w.values) > maxBytes || cap(w.entries) > maxEntries || cap(w.position) > 2*maxEntries {
 			return false
 		}
 	}
@@ -170,7 +173,7 @@ func (l *TxnLog) updateTables(members []NamedTable, limits TxnLimits, fn func(*D
 	// prepare validates member identities and hints before the callback.
 	// Keep a private copy so callback mutations cannot change membership.
 	if ws == nil {
-		ws = txnBatchWorkspacePool.Get().(*checkpointGroupBatchWorkspace)
+		ws = txnBatchWorkspacePool.Get()
 	}
 	ws.members = append(ws.members[:0], members...)
 	ordered := ws.members

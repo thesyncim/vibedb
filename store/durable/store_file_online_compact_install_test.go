@@ -90,7 +90,7 @@ func TestCompactOnlineInstallSurvivesAFailedPublishedAdvance(t *testing.T) {
 					t.Fatalf("open left phase %d", manifest.Phase)
 				}
 				for round := range rounds {
-					if err := rewriteRetireFixtureRows(reopened, want, rowRange(fixture.rows), 40+round); err != nil {
+					if err := reopened.rewriteRetireFixtureRows(want, rowRange(fixture.rows), 40+round); err != nil {
 						t.Fatal(err)
 					}
 				}

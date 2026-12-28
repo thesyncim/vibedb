@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -567,27 +568,25 @@ func TestRepackBoundedStreamingAndExactArenaPrealloc(t *testing.T) {
 }
 
 func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
-	// 1. Verify oversized buffers (> 64 KiB) are dropped on release and
-	// ordinary buffers are scrubbed + retained cleanly.
-	hugeKey := bytes.Repeat([]byte("k"), primaryMutationPoolMaxBufBytes+128)
-	hugeVal := bytes.Repeat([]byte("v"), primaryMutationPoolMaxBufBytes+1024)
-	req := acquirePrimaryMutationRequest(primaryMutationPut, hugeKey, hugeVal)
-	req.release()
-	if req.key != nil || req.value != nil {
-		t.Fatalf("oversized buffers were not dropped: keyCap=%d valCap=%d",
-			cap(req.key), cap(req.value))
+	// All input is borrowed. Both small and oversized slices must be detached
+	// without modifying caller memory. Inspect before handing ownership back.
+	for _, n := range []int{8, 64<<10 + 128} {
+		key := bytes.Repeat([]byte("k"), n)
+		value := bytes.Repeat([]byte("v"), n)
+		req := acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, value)
+		done := req.done
+		req.nextWake = req
+		req.err = ErrClosed
+		if !req.reset() || req.key != nil || req.value != nil || req.nextWake != nil || req.err != nil || req.done != done {
+			t.Fatalf("reset retained caller state or lost signal channel for %d-byte slices", n)
+		}
+		if !bytes.Equal(key, bytes.Repeat([]byte("k"), n)) || !bytes.Equal(value, bytes.Repeat([]byte("v"), n)) {
+			t.Fatal("reset changed borrowed buffers")
+		}
+		req.release()
 	}
 
-	smallReq := acquirePrimaryMutationRequest(primaryMutationPut, []byte("secret-key"), []byte("secret-val"))
-	keyBacking := smallReq.key[:cap(smallReq.key)]
-	valBacking := smallReq.value[:cap(smallReq.value)]
-	smallReq.release()
-	if bytes.Contains(keyBacking, []byte("secret-key")) ||
-		bytes.Contains(valBacking, []byte("secret-val")) {
-		t.Fatal("release did not scrub payload bytes")
-	}
-
-	// 2. Verify warm submitPrimaryMutation + takePrimaryMutationGroup + signal
+	// Verify warm submitPrimaryMutation + takePrimaryMutationGroup + signal
 	// runs at 0 allocs/op.
 	combiner := newPrimaryMutationCombiner(64, 64, 1<<20)
 	coll := &Table{mutationCombiner: combiner}
@@ -651,7 +650,7 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 		t.Fatalf("warm submitPrimaryMutation allocated %.2f allocs/op, want 0", allocs)
 	}
 
-	// 3. Verify concurrent submitPrimaryMutation racing with combiner.stop()
+	// Verify concurrent submitPrimaryMutation racing with combiner.stop()
 	// cleanly returns ErrClosed with zero races or panics.
 	combiner2 := newPrimaryMutationCombiner(32, 16, 1<<20)
 	coll2 := &Table{mutationCombiner: combiner2}
@@ -682,4 +681,36 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 		pending.signal()
 	}
 	subWG.Wait()
+}
+
+func TestPooledScratchDetachesBorrowedRows(t *testing.T) {
+	// A shorter final step must also release borrowed views in the unused tail.
+	key := []byte("caller")
+	records := []storeio.CommonPrimaryLeafRecord{{Key: key}, {Key: key}}
+	ws := ingestWorkspace{
+		records: records[:1], headKey: key, headValue: key,
+		bulkSegLens: []uint16{1}, bulkHeadLens: []uint16{1},
+	}
+	if !ws.recycle() || cap(ws.records) != len(records) || len(ws.records) != 0 ||
+		ws.headKey != nil || ws.headValue != nil || ws.bulkSegLens != nil || ws.bulkHeadLens != nil ||
+		records[0].Key != nil || records[1].Key != nil {
+		t.Fatal("ingest retained a borrowed view or discarded small scratch")
+	}
+	ws.arena = make([]byte, 0, ingestPoolMaxArenaBytes+1)
+	if ws.recycle() {
+		t.Fatal("oversized ingest arena accepted")
+	}
+
+	merged := [][]byte{key, key}
+	s := columnarMergeScratch{
+		merged:   merged[:1],
+		existing: make([][]byte, 0, storeio.ColumnarPrimaryLeafMaxRows+1),
+	}
+	if !s.reset() || s.existing != nil || cap(s.merged) != len(merged) || len(s.merged) != 0 ||
+		merged[0] != nil || merged[1] != nil {
+		t.Fatal("columnar merge retained borrowed keys or oversized scratch")
+	}
+	if string(key) != "caller" {
+		t.Fatal("reset changed the caller's key")
+	}
 }

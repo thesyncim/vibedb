@@ -155,7 +155,7 @@ func TestTableVRS1AttachInvalidatesOnWriteAndColumnarBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	idx, err := snap.BuildVRS1(schema, 0)
 	_ = snap.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +283,7 @@ func TestTableVRS1PooledBuildIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx1, err := BuildTableVRS1FromSnapshot(snap1, schema, 0)
+	idx1, err := snap1.BuildVRS1(schema, 0)
 	_ = snap1.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestTableVRS1PooledBuildIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx2, err := BuildTableVRS1FromSnapshot(snap2, schema, 0)
+	idx2, err := snap2.BuildVRS1(schema, 0)
 	_ = snap2.Close()
 	if err != nil {
 		t.Fatal(err)

@@ -41,9 +41,7 @@ func TestSessionReleaseSingleTableCrashAtomicity(t *testing.T) {
 			} else {
 				plan.AppendIndex = 0
 			}
-			fault := durable.InstallTableJournalFaultForSessionLifecycleTest(
-				fixture.collections[0], plan,
-			)
+			fault := fixture.collections[0].InstallJournalFaultForSessionLifecycleTest(plan)
 			if fault == nil {
 				t.Fatal("system recovery journal did not install the test fault device")
 			}
@@ -96,9 +94,7 @@ func TestSessionReleaseCaptureTransactionCrashAtomicity(t *testing.T) {
 			} else {
 				plan.AppendIndex = 0
 			}
-			fault := durable.InstallTxnMarkerFaultForSessionLifecycleTest(
-				fixture.log, plan,
-			)
+			fault := fixture.log.InstallMarkerFaultForSessionLifecycleTest(plan)
 			if fault == nil {
 				t.Fatal("capture transactions did not mint txn.vtm before release")
 			}

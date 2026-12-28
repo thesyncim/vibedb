@@ -27,8 +27,8 @@ func TestCheckpointGroupTailFittingAppendsPreserveTopologyAndCheckpointCut(t *te
 		beforeUserStats := user.Stats()
 		beforeGeneration := user.Generation()
 		beforeBuckets := tailFittingRouteBuckets(t, user)
-		beforeLocals := tailFittingLineageLocalIDs(user)
-		if err := appendTailFittingRows(group, members, fit.start, fit.count); err != nil {
+		beforeLocals := user.tailFittingLineageLocalIDs()
+		if err := group.appendTailFittingRows(members, fit.start, fit.count); err != nil {
 			t.Fatalf("append fitting rows [%d,%d): %v", fit.start,
 				fit.start+fit.count, err)
 		}
@@ -52,7 +52,7 @@ func TestCheckpointGroupTailFittingAppendsPreserveTopologyAndCheckpointCut(t *te
 			t.Fatalf("fitting append changed route topology: before=%v after=%v",
 				beforeBuckets, got)
 		}
-		if got := tailFittingLineageLocalIDs(user); !equalTailFittingLocals(beforeLocals, got) {
+		if got := user.tailFittingLineageLocalIDs(); !equalTailFittingLocals(beforeLocals, got) {
 			t.Fatalf("fitting append changed descendant identities: before=%v after=%v",
 				beforeLocals, got)
 		}
@@ -97,7 +97,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 				const row = 128
 				key := []byte(fmt.Sprintf("tail-row-%08d", row))
 				value := []byte(`{"n":128,"payload":"replacement"}`)
-				if err := updateTailFittingBatch(group, members, 1, func(write *WriteBatch) error {
+				if err := group.updateTailFittingBatch(members, 1, func(write *WriteBatch) error {
 					return write.Put(key, value)
 				}); err != nil {
 					t.Fatalf("replace tail row: %v", err)
@@ -115,7 +115,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 				replacementValue := []byte(`{"n":128,"payload":"mixed replacement"}`)
 				appendKey := []byte(fmt.Sprintf("tail-row-%08d", replacementRow+1))
 				appendValue := tailSplitQualificationValue(replacementRow + 1)
-				if err := updateTailFittingBatch(group, members, 2, func(write *WriteBatch) error {
+				if err := group.updateTailFittingBatch(members, 2, func(write *WriteBatch) error {
 					if err := write.Put(replacementKey, replacementValue); err != nil {
 						return err
 					}
@@ -134,7 +134,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 				user := members[1].Table
 				lower, interior := tailFittingInteriorKey(t, user, 129)
 				value := []byte(`{"n":129,"payload":"interior"}`)
-				if err := updateTailFittingBatch(group, members, 1, func(write *WriteBatch) error {
+				if err := group.updateTailFittingBatch(members, 1, func(write *WriteBatch) error {
 					return write.Put(interior, value)
 				}); err != nil {
 					t.Fatalf("insert absent interior key after %q: %v", lower, err)
@@ -155,7 +155,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 			fitBeforeUser := user.Stats()
 			fitGeneration := user.Generation()
 			fitBuckets := tailFittingRouteBuckets(t, user)
-			if err := appendTailFittingRows(group, members, 128, 1); err != nil {
+			if err := group.appendTailFittingRows(members, 128, 1); err != nil {
 				t.Fatalf("valid fitting append before invalidating batch: %v", err)
 			}
 			if user.Generation() != fitGeneration+1 ||
@@ -201,13 +201,13 @@ func startTailFittingLineage(
 	t *testing.T, members []NamedTable, group *CheckpointGroup,
 ) {
 	t.Helper()
-	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
+	if err := group.writeTailSplitRows(members[1:], "user", 0); err != nil {
 		t.Fatalf("seed tail-fitting rows: %v", err)
 	}
 	if err := group.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint tail-fitting seed: %v", err)
 	}
-	if err := writeTailSplitRows(group, members[1:], "user", 64); err != nil {
+	if err := group.writeTailSplitRows(members[1:], "user", 64); err != nil {
 		t.Fatalf("split tail-fitting rows: %v", err)
 	}
 	if user := members[1].Table; user.primaryTailSplit == nil {
@@ -215,10 +215,9 @@ func startTailFittingLineage(
 	}
 }
 
-func appendTailFittingRows(
-	group *CheckpointGroup, members []NamedTable, start, count int,
+func (group *CheckpointGroup) appendTailFittingRows(members []NamedTable, start, count int,
 ) error {
-	return updateTailFittingBatch(group, members, uint64(count), func(write *WriteBatch) error {
+	return group.updateTailFittingBatch(members, uint64(count), func(write *WriteBatch) error {
 		for row := start; row < start+count; row++ {
 			if err := write.Put(
 				[]byte(fmt.Sprintf("tail-row-%08d", row)),
@@ -231,8 +230,7 @@ func appendTailFittingRows(
 	})
 }
 
-func updateTailFittingBatch(
-	group *CheckpointGroup,
+func (group *CheckpointGroup) updateTailFittingBatch(
 	members []NamedTable,
 	span uint64,
 	mutate func(*WriteBatch) error,
@@ -320,7 +318,7 @@ func tailFittingRouteBuckets(t *testing.T, collection *Table) []storeio.BucketID
 	return buckets
 }
 
-func tailFittingLineageLocalIDs(collection *Table) []uint16 {
+func (collection *Table) tailFittingLineageLocalIDs() []uint16 {
 	if collection.primaryTailSplit == nil {
 		return nil
 	}

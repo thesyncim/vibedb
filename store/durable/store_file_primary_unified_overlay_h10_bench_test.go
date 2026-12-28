@@ -24,7 +24,7 @@ func newH10Overlay(b *testing.B) *primaryUnifiedOverlay {
 	return o
 }
 
-func seedH10Overlay(o *primaryUnifiedOverlay, n int) (keys [][]byte, hashes []uint64, buckets []storeio.BucketID) {
+func (o *primaryUnifiedOverlay) seedH10Overlay(n int) (keys [][]byte, hashes []uint64, buckets []storeio.BucketID) {
 	keys = make([][]byte, n)
 	hashes = make([]uint64, n)
 	buckets = make([]storeio.BucketID, n)
@@ -47,7 +47,7 @@ func seedH10Overlay(o *primaryUnifiedOverlay, n int) (keys [][]byte, hashes []ui
 
 func BenchmarkH10OverlayLookupHit(b *testing.B) {
 	o := newH10Overlay(b)
-	keys, hashes, buckets := seedH10Overlay(o, 1024)
+	keys, hashes, buckets := o.seedH10Overlay(1024)
 	gen := uint64(1024)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -62,7 +62,7 @@ func BenchmarkH10OverlayLookupHit(b *testing.B) {
 
 func BenchmarkH10OverlayLookupMiss(b *testing.B) {
 	o := newH10Overlay(b)
-	seedH10Overlay(o, 1024)
+	o.seedH10Overlay(1024)
 	missKey := []byte("k/999999")
 	missHash := uint64(0xdeadbeefcafebabe)
 	gen := uint64(1024)

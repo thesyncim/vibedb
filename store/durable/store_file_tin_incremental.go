@@ -2,9 +2,9 @@ package durable
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
@@ -25,8 +25,7 @@ import (
 // falls back to a full rooted RangeRaw scan; a layered delta past
 // tinLayeredDeclineRows declines with errTinLayeredTooLarge, which the
 // caller records against base (deriveTinBuildLocked).
-func buildTinSnapshotIncremental(
-	snap *Snapshot,
+func (snap *Snapshot) buildTinSnapshotIncremental(
 	base *tinSnapshotBuild,
 	paths []tinDefSpec,
 ) (*tinSnapshotBuild, bool, error) {
@@ -42,7 +41,7 @@ func buildTinSnapshotIncremental(
 	if !ok {
 		return nil, false, nil
 	}
-	defer releaseTinNewKeySet(diff.newKeySet)
+	defer tinNewKeySetPool.Put(diff.newKeySet)
 	generation := snap.Generation()
 	if len(diff.changedRoutes) == 0 && len(diff.removedBuckets) == 0 {
 		// No leaf changed across this generation boundary: share the immutable
@@ -109,30 +108,24 @@ type tinLeafDiff struct {
 	newBucketKeys  map[storeio.BucketID][][]byte
 }
 
-var tinNewKeySetPool = sync.Pool{
-	New: func() any {
-		return bytemap.NewSet(0)
-	},
-}
+const tinPooledKeys = 8192
+
+var tinNewKeySetPool = memlife.NewPool[bytemap.Set](func() *bytemap.Set {
+	return bytemap.NewSet(0)
+}, func(s *bytemap.Set) bool {
+	if s.Len() > tinPooledKeys {
+		return false
+	}
+	s.Reset()
+	return true
+})
 
 func acquireTinNewKeySet(expectedRows int) *bytemap.Set {
-	s := tinNewKeySetPool.Get().(*bytemap.Set)
-	s.Reset()
+	s := tinNewKeySetPool.Get()
 	if expectedRows > 0 {
-		s.Reserve(expectedRows)
+		s.Reserve(min(expectedRows, tinPooledKeys))
 	}
 	return s
-}
-
-func releaseTinNewKeySet(s *bytemap.Set) {
-	if s == nil {
-		return
-	}
-	if s.Len() > 8192 {
-		return
-	}
-	s.Reset()
-	tinNewKeySetPool.Put(s)
 }
 
 // diffTinLeaves collects snap's leaf diff against base, reading only the
@@ -210,6 +203,7 @@ func (s *Snapshot) diffTinLeaves(base *tinSnapshotBuild) (*tinLeafDiff, bool) {
 	for _, route := range diff.changedRoutes {
 		lease, err := router.AcquireLeaf(c.cache, route)
 		if err != nil {
+			tinNewKeySetPool.Put(diff.newKeySet)
 			return nil, false
 		}
 		bucket := uint32(route.Bucket)
@@ -258,14 +252,14 @@ func (s *Snapshot) diffTinLeaves(base *tinSnapshotBuild) (*tinLeafDiff, bool) {
 		)
 		lease.Release()
 		if err != nil || declined {
-			releaseTinNewKeySet(diff.newKeySet)
+			tinNewKeySetPool.Put(diff.newKeySet)
 			diff.newKeySet = nil
 			return nil, false
 		}
 		diff.newBucketKeys[route.Bucket] = bKeys
 	}
 	if router.Generation() != generation {
-		releaseTinNewKeySet(diff.newKeySet)
+		tinNewKeySetPool.Put(diff.newKeySet)
 		diff.newKeySet = nil
 		return nil, false
 	}

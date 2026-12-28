@@ -86,13 +86,13 @@ func (f retireFixture) write(t testing.TB, path string) map[string]string {
 		t.Fatal(err)
 	}
 	want := make(map[string]string, f.rows)
-	if err := rewriteRetireFixtureRows(collection, want, rowRange(f.rows), 0); err != nil {
+	if err := collection.rewriteRetireFixtureRows(want, rowRange(f.rows), 0); err != nil {
 		t.Fatal(err)
 	}
 	random := rand.New(rand.NewPCG(uint64(f.rows), uint64(f.churnRounds)))
 	for round := 1; round <= f.churnRounds; round++ {
 		order := random.Perm(f.rows)
-		if err := rewriteRetireFixtureRows(collection, want, order[:f.rows/2], round); err != nil {
+		if err := collection.rewriteRetireFixtureRows(want, order[:f.rows/2], round); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -111,7 +111,7 @@ func rowRange(rows int) []int {
 }
 
 // rewriteRetireFixtureRows writes rows in Update batches of 16.
-func rewriteRetireFixtureRows(collection *Table, want map[string]string, rows []int, round int) error {
+func (collection *Table) rewriteRetireFixtureRows(want map[string]string, rows []int, round int) error {
 	step := 16
 	if collection.options.MaxRetiredExtents < 1024 {
 		// A smaller table bounds the pages one batch may retire.
@@ -268,7 +268,7 @@ func TestCompactOnlineRetirementSurvivesWritesBetweenSteps(t *testing.T) {
 	file, collection := openRetireFixture(t, path, fixture.options())
 	random := rand.New(rand.NewPCG(2, 2))
 	batches := installThenRetire(t, collection, func(step int) error {
-		return rewriteRetireFixtureRows(collection, want, random.Perm(fixture.rows)[:400], 10+step)
+		return collection.rewriteRetireFixtureRows(want, random.Perm(fixture.rows)[:400], 10+step)
 	})
 	if batches < 3 {
 		t.Fatalf("retirement took %d batches; the fixture must need at least three", batches)
@@ -356,7 +356,7 @@ func resumeAfterRetirementCrash(
 	path := writeStoreJournal(t, t.TempDir(), crashed.store, crashed.journal)
 	file, reopened := openRetireFixture(t, path, fixture.options())
 	expected := cloneRows(want)
-	if err := rewriteRetireFixtureRows(reopened, expected, rewrite, 1000); err != nil {
+	if err := reopened.rewriteRetireFixtureRows(expected, rewrite, 1000); err != nil {
 		t.Fatalf("%s: %v", label, err)
 	}
 	if _, err := reopened.CompactOnline(); err != nil {
@@ -389,7 +389,7 @@ func TestCompactOnlineRetiresPrimaryAcrossBatches(t *testing.T) {
 					var between func(int) error
 					if interleave {
 						between = func(step int) error {
-							return rewriteRetireFixtureRows(collection, want, random.Perm(fixture.rows)[:200], 100+step)
+							return collection.rewriteRetireFixtureRows(want, random.Perm(fixture.rows)[:200], 100+step)
 						}
 					}
 					if batches := installThenRetire(t, collection, between); batches < 3 {
@@ -783,7 +783,7 @@ func TestCompactOnlineRetirementWaitsForPinnedReaders(t *testing.T) {
 		if stats := collection.reclaimer.Stats(); stats.Pending >= 300 && stats.OldestRetired >= snapshot.Generation() {
 			break
 		}
-		if err := rewriteRetireFixtureRows(collection, want, []int{row}, 7); err != nil {
+		if err := collection.rewriteRetireFixtureRows(want, []int{row}, 7); err != nil {
 			t.Fatalf("write while pinned: %v", err)
 		}
 		if err := collection.Flush(); err != nil {

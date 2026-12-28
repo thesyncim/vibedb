@@ -645,7 +645,7 @@ func BenchmarkWide20ColPointProjection(b *testing.B) {
 
 func BenchmarkH10OverlayLookupDirectHit(b *testing.B) {
 	o := newH10Overlay(b)
-	keys, hashes, buckets := seedH10Overlay(o, 1024)
+	keys, hashes, buckets := o.seedH10Overlay(1024)
 	gen := uint64(1024)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -660,7 +660,7 @@ func BenchmarkH10OverlayLookupDirectHit(b *testing.B) {
 
 func BenchmarkH10OverlayLookupDirectMiss(b *testing.B) {
 	o := newH10Overlay(b)
-	seedH10Overlay(o, 1024)
+	o.seedH10Overlay(1024)
 	missKey := []byte("k/999999")
 	missHash := uint64(0xdeadbeefcafebabe)
 	gen := uint64(1024)

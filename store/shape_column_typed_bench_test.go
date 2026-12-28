@@ -30,7 +30,7 @@ var (
 // appendFieldNodes is the trivial-helper alternative: fieldScan's routing,
 // emitting the resolved value Node per document (the zero Node for absent)
 // instead of a parsed cell.
-func appendFieldNodes(c *ShapeCache, dst []vibejson.Node, s *Segment, name string) []vibejson.Node {
+func (c *ShapeCache) appendFieldNodes(dst []vibejson.Node, s *Segment, name string) []vibejson.Node {
 	fs := newFieldScan(name)
 	for i := range s.docs {
 		root := s.docs[i].Root()
@@ -91,7 +91,7 @@ func BenchmarkTypedColumnInt64(b *testing.B) {
 	docs := set.Len()
 	b.Run("Fused", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
 		b.ReportAllocs()
@@ -105,7 +105,7 @@ func BenchmarkTypedColumnInt64(b *testing.B) {
 	})
 	b.Run("RawParse", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		raw := make([]vibejson.RawValue, 0, docs)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
@@ -128,14 +128,14 @@ func BenchmarkTypedColumnInt64(b *testing.B) {
 	})
 	b.Run("NodesParse", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		nodes := make([]vibejson.Node, 0, docs)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			nodes = appendFieldNodes(&cache, nodes[:0], set, "ts")
+			nodes = cache.appendFieldNodes(nodes[:0], set, "ts")
 			cells, valid = cells[:0], valid[:0]
 			for _, v := range nodes {
 				n, ok := v.Int64()
@@ -192,7 +192,7 @@ func BenchmarkTypedColumnFloat64(b *testing.B) {
 		docs := set.Len()
 		b.Run(corpus.name+"/Fused", func(b *testing.B) {
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			cells := make([]float64, 0, docs)
 			valid := make([]bool, 0, docs)
 			b.ReportAllocs()
@@ -206,7 +206,7 @@ func BenchmarkTypedColumnFloat64(b *testing.B) {
 		})
 		b.Run(corpus.name+"/RawParse", func(b *testing.B) {
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			raw := make([]vibejson.RawValue, 0, docs)
 			cells := make([]float64, 0, docs)
 			valid := make([]bool, 0, docs)
@@ -261,7 +261,7 @@ func BenchmarkTypedColumnBool(b *testing.B) {
 	docs := set.Len()
 	b.Run("Fused", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		cells := make([]bool, 0, docs)
 		valid := make([]bool, 0, docs)
 		b.ReportAllocs()
@@ -303,7 +303,7 @@ func BenchmarkTypedColumnMixedValidity(b *testing.B) {
 	docs := set.Len()
 	b.Run("Fused", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
 		b.ReportAllocs()
@@ -316,7 +316,7 @@ func BenchmarkTypedColumnMixedValidity(b *testing.B) {
 	})
 	b.Run("RawParse", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		raw := make([]vibejson.RawValue, 0, docs)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
@@ -411,7 +411,7 @@ func BenchmarkTypedColumnAdversarial(b *testing.B) {
 		set := shapeBenchDocs(1024, true, b)
 		docs := set.Len()
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		cells := make([]int64, 0, docs)
 		valid := make([]bool, 0, docs)
 		b.ReportAllocs()

@@ -329,7 +329,7 @@ func repackTestAdjacency(t *testing.T, collection *Table) (float64, uint64) {
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	leaves, _, err := primaryChurnWalkGraph(collection)
+	leaves, _, err := collection.walkChurnGraph()
 	if err != nil {
 		t.Fatalf("graph walk: %v", err)
 	}

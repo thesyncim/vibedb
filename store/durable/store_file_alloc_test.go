@@ -37,8 +37,8 @@ func TestWriteBatchWarmedRecordAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection := &Table{options: options}
-	batch := newOwnedWriteBatch(collection, 4)
+	collection := &Table{tableResources: tableResources{options: options}}
+	batch := collection.newOwnedWriteBatch(4)
 	key := []byte("alpha")
 	values := [][]byte{[]byte(`{"n":1}`), []byte(`{"n":2}`)}
 	for index := range values {

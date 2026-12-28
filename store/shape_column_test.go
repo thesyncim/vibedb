@@ -49,7 +49,7 @@ func shapeColumnSegment(t testing.TB, docs []string, hashKeys bool) *Segment {
 // refAppendField is the exact per-document reference for AppendField: the
 // root Get on every document in ordinal order, absence and non-object roots
 // contributing the zero RawValue.
-func refAppendField(s *Segment, name string) []vibejson.RawValue {
+func (s *Segment) refAppendField(name string) []vibejson.RawValue {
 	dst := make([]vibejson.RawValue, 0, s.Len())
 	for d := 0; d < s.Len(); d++ {
 		if v, ok := s.Doc(d).Root().Get(name); ok {
@@ -64,7 +64,7 @@ func refAppendField(s *Segment, name string) []vibejson.RawValue {
 // shapeColumnQueries returns the query battery for a set: the union of every
 // distinct root layout's keyHashQuerySet — decoded keys plus absent
 // neighbours shadowing their shapes.
-func shapeColumnQueries(s *Segment) []string {
+func (s *Segment) shapeColumnQueries() []string {
 	seen := map[string]struct{}{}
 	var queries []string
 	for d := 0; d < s.Len(); d++ {
@@ -85,7 +85,7 @@ func shapeColumnQueries(s *Segment) []string {
 // the reference on both.
 func checkAppendField(t *testing.T, cache *ShapeCache, s *Segment, name, label string) {
 	t.Helper()
-	want := refAppendField(s, name)
+	want := s.refAppendField(name)
 	for pass := range 2 {
 		got := cache.AppendField(nil, s, name)
 		if len(got) != len(want) {
@@ -201,7 +201,7 @@ func TestAppendFieldDifferential(t *testing.T) {
 		for _, hashKeys := range []bool{false, true} {
 			set := shapeColumnSegment(t, docs, hashKeys)
 			var cache ShapeCache
-			for _, q := range shapeColumnQueries(set) {
+			for _, q := range set.shapeColumnQueries() {
 				checkAppendField(t, &cache, set, q,
 					fmt.Sprintf("%s hashKeys=%v", label, hashKeys))
 			}
@@ -251,7 +251,7 @@ func TestAppendFieldsDifferential(t *testing.T) {
 					}
 					var single ShapeCache
 					for j, name := range names {
-						want := refAppendField(set, name)
+						want := set.refAppendField(name)
 						one := single.AppendField(nil, set, name)
 						if len(cols[j]) != len(want) || len(one) != len(want) {
 							t.Fatalf("%s pass %d: column %q lengths %d/%d, want %d",
@@ -382,7 +382,7 @@ func TestGCCorruptionShapeColumn(t *testing.T) {
 		set := shapeColumnSegment(t, docs, true)
 		for _, name := range names {
 			var vals []string
-			for _, v := range refAppendField(set, name) {
+			for _, v := range set.refAppendField(name) {
 				vals = append(vals, string(v.Bytes()))
 			}
 			reference[name] = vals

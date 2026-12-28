@@ -81,7 +81,7 @@ func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 func TestTinLayeredDeclineNotRetriedOverSameBase(t *testing.T) {
 	setTinCompactRows(t, math.MaxInt/8)
 	_, c := openReopenedLayeredFixture(t, t.TempDir(), 3000)
-	stopTinSaver(c)
+	c.stopTinSaver()
 	c.tinCompactor.mu.Lock()
 	c.tinCompactor.closed = true
 	c.tinCompactor.mu.Unlock()

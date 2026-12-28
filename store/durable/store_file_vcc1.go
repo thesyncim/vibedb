@@ -128,12 +128,11 @@ func (idx *TableVCC1Index) FilterFDEqInto(dst []byte, colA, colB string, val []b
 	return dst, ErrTableVCCNotFound
 }
 
-// BuildTableVCC1 scans s once per pair group via VisitColumnBlocks and builds
+// BuildVCC1 scans s once per pair group via VisitColumnBlocks and builds
 // VCD1 cross-column deltas and VFD1 functional-dependency folded categoricals.
 // Any pair that is wrong type, high-card, >maxExcPct, or fails to save bytes
 // is cleanly marked unsupported.
-func BuildTableVCC1(
-	s *Snapshot,
+func (s *Snapshot) BuildVCC1(
 	deltaPairs [][2]string,
 	fdPairs [][2]string,
 	maxCard int,

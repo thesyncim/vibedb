@@ -147,7 +147,12 @@ func (workspace *checkpointGroupBatchWorkspace) release() {
 		workspace.writeBackings[index].collection = nil
 		workspace.batches[index] = nil
 	}
-	workspace.nameIdx.Reset()
+	// Bound copied table names independently of the member count.
+	if workspace.nameIdx.ArenaBytes() > 64<<10 {
+		workspace.nameIdx = bytemap.Table[uint32]{}
+	} else {
+		workspace.nameIdx.Reset()
+	}
 	clear(workspace.dirty)
 	workspace.batches = workspace.batches[:0]
 	workspace.dirty = workspace.dirty[:0]
@@ -212,7 +217,7 @@ func (g *CheckpointGroup) Seed(
 		return err
 	}
 
-	wb := newOwnedWriteBatch(owned, 1)
+	wb := owned.newOwnedWriteBatch(1)
 	defer closeDurableWriteBatches([]*WriteBatch{wb})
 	if err := wb.Put(key, seed.Envelope); err != nil {
 		return err

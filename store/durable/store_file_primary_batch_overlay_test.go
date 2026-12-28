@@ -398,7 +398,9 @@ func TestPrimaryUnifiedOverlayBatchRetentionCountsCompleteBucketUnion(t *testing
 	}
 	overlay.publishBatch(&prepared)
 	collection := &Table{
-		primaryPendingParents: make([]filePrimaryPendingParent, 1, 2),
+		tableLeafBuffers: tableLeafBuffers{
+			primaryPendingParents: make([]filePrimaryPendingParent, 1, 2),
+		},
 	}
 	collection.overlayWindow.Store(overlay)
 	collection.primaryPendingParents[0].leafRoute.Bucket = 1
@@ -603,7 +605,7 @@ func TestPrimaryBatchShouldSkipInsertOverlayUsesMajority(t *testing.T) {
 
 	// Case 1: entry 0 is a new insert, entries 1..39 are updates to existing keys.
 	// Majority (39/40) are updates, so overlay must NOT be skipped.
-	updateHeavy := newOwnedWriteBatch(c, 64)
+	updateHeavy := c.newOwnedWriteBatch(64)
 	if err := updateHeavy.Put([]byte("brand-new-entry-0"), []byte(`{"v":2}`)); err != nil {
 		c.writer.Unlock()
 		t.Fatal(err)
@@ -626,7 +628,7 @@ func TestPrimaryBatchShouldSkipInsertOverlayUsesMajority(t *testing.T) {
 
 	// Case 2: entry 0 is an update, entries 1..39 are new inserts.
 	// Majority (39/40) are new inserts, so overlay SHOULD be skipped.
-	insertHeavy := newOwnedWriteBatch(c, 64)
+	insertHeavy := c.newOwnedWriteBatch(64)
 	if err := insertHeavy.Put([]byte(testCheckpointOverlayKey(0)), []byte(`{"v":3}`)); err != nil {
 		c.writer.Unlock()
 		t.Fatal(err)

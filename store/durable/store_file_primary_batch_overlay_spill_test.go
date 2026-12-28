@@ -137,7 +137,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 			count = 2
 			bucket, rows := tailRows(next)
 			if rows >= nearFull && (!flushedAny || bucket != flushed) {
-				if err := flushPhysicalForTest(collection); err != nil {
+				if err := collection.flushPhysicalForTest(); err != nil {
 					t.Fatalf("physical flush at row %d: %v", next, err)
 				}
 				flushed, flushedAny = bucket, true
@@ -156,7 +156,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 			t.Fatalf("macro spill at row %d was not reached from an absorbing batch", next)
 		}
 		assertTail(next, "after macro spill")
-		if err := flushPhysicalForTest(collection); err != nil {
+		if err := collection.flushPhysicalForTest(); err != nil {
 			t.Fatalf("physical flush after macro spill at row %d: %v", next, err)
 		}
 		assertTail(next, "after macro spill and physical flush")
@@ -241,7 +241,7 @@ func TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay(t *testing.T) {
 	ref := make(map[string]string, total)
 	put := func(first, count int) {
 		t.Helper()
-		if err := putIndexedSplitBatch(collection, ids[first:first+count], ref); err != nil {
+		if err := collection.putIndexedSplitBatch(ids[first:first+count], ref); err != nil {
 			t.Fatalf("Update at row %d: %v", first, err)
 		}
 	}
@@ -261,7 +261,7 @@ func TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay(t *testing.T) {
 	for first := 0; first < seeded; first += 64 {
 		put(first, 64)
 	}
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if leaves := collection.primaryRouter.Load().Len(); leaves < 3 {

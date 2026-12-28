@@ -121,7 +121,7 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Table, snap *Snapshot, lab
 	if err != nil {
 		t.Fatalf("%s compileTinPaths: %v", label, err)
 	}
-	fresh, err := buildTinSnapshot(snap, paths)
+	fresh, err := snap.buildTinSnapshot(paths)
 	if err != nil {
 		t.Fatalf("%s buildTinSnapshot: %v", label, err)
 	}

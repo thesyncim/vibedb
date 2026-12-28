@@ -50,8 +50,8 @@ func benchTinResidentHeap(b *testing.B, corpus, writes int) {
 		search(c, "luxury")
 	}
 	b.StopTimer()
-	waitTinSidecarSaverIdle(c)
-	waitTinCompactorIdle(c)
+	c.waitTinSidecarSaverIdle()
+	c.waitTinCompactorIdle()
 	runtime.GC()
 	runtime.GC()
 	var with, without runtime.MemStats
@@ -109,7 +109,7 @@ func benchTinCompactionPeakHeap(b *testing.B, corpus, writes int) {
 	defer db.Close()
 	// Saves would fold the delta too: hold them off so it grows with the
 	// writes.
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	c.tinSaver.mu.Lock()
 	c.tinSaver.closed = true
 	c.tinSaver.mu.Unlock()

@@ -82,7 +82,7 @@ func nodeIsFlatObject(v vibejson.Node) bool {
 // resolveCompiled resolves v through the sighting gate: Resolve declines the
 // first sighting of a new layout and compiles on the second, so one retry
 // yields the final verdict whether the layout was fresh or already cached.
-func resolveCompiled(cache *ShapeCache, v vibejson.Node) (Shape, bool) {
+func (cache *ShapeCache) resolveCompiled(v vibejson.Node) (Shape, bool) {
 	if shape, ok := cache.Resolve(v); ok {
 		return shape, true
 	}
@@ -94,7 +94,7 @@ func resolveCompiled(cache *ShapeCache, v vibejson.Node) (Shape, bool) {
 // and every present field must return the identical entry.
 func checkShapeDifferential(t *testing.T, cache *ShapeCache, v vibejson.Node, label string) {
 	t.Helper()
-	shape, ok := resolveCompiled(cache, v)
+	shape, ok := cache.resolveCompiled(v)
 	if want := nodeIsFlatObject(v); ok != want {
 		t.Fatalf("%s: Resolve = %v, flat-object expectation %v", label, ok, want)
 	}
@@ -181,7 +181,7 @@ func TestShapeSameShapeBatch(t *testing.T) {
 			}
 		}
 		var cache ShapeCache
-		first, ok := resolveCompiled(&cache, set.Doc(0).Root())
+		first, ok := cache.resolveCompiled(set.Doc(0).Root())
 		if !ok {
 			t.Fatalf("hashKeys=%v: Resolve declined the batch shape", hashKeys)
 		}
@@ -229,7 +229,7 @@ func TestShapeCrossEnrichment(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cache ShapeCache
-	a, okA := resolveCompiled(&cache, plain.Root())
+	a, okA := cache.resolveCompiled(plain.Root())
 	// The enriched build must hit the compiled shape on its first sighting:
 	// the stored-hash fold and the inline fold agree exactly.
 	b, okB := cache.Resolve(enriched.Root())
@@ -288,7 +288,7 @@ func TestShapeMismatchSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shape, ok := resolveCompiled(&cache, baseTape.Root())
+	shape, ok := cache.resolveCompiled(baseTape.Root())
 	if !ok {
 		t.Fatal("Resolve declined the base shape")
 	}
@@ -364,7 +364,7 @@ func TestShapeFingerprintCollision(t *testing.T) {
 	docB := build(fmt.Sprintf(`{"%s":3,"%s":4}`, p, p)) // collides: q vs p at position 1
 
 	var cache ShapeCache
-	shapeA, ok := resolveCompiled(&cache, docA.Root())
+	shapeA, ok := cache.resolveCompiled(docA.Root())
 	if !ok {
 		t.Fatal("Resolve declined the base document")
 	}
@@ -418,7 +418,7 @@ func TestShapeZeroValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shape, ok := resolveCompiled(&cache, tape.Root())
+	shape, ok := cache.resolveCompiled(tape.Root())
 	if !ok || shape.Len() != 0 {
 		t.Fatalf("empty object: Resolve = (%v, %v)", shape, ok)
 	}
@@ -472,7 +472,7 @@ func TestShapeCacheGrowth(t *testing.T) {
 			t.Fatal(err)
 		}
 		tapes[i] = tape
-		shape, ok := resolveCompiled(&cache, tape.Root())
+		shape, ok := cache.resolveCompiled(tape.Root())
 		if !ok {
 			t.Fatalf("shape %d declined", i)
 		}
@@ -549,7 +549,7 @@ func TestGCCorruptionShapeResolve(t *testing.T) {
 					errs <- fmt.Errorf("worker %d iter %d: %v", id, it, err)
 					return
 				}
-				resolved, ok := resolveCompiled(&cache, tape.Root())
+				resolved, ok := cache.resolveCompiled(tape.Root())
 				if !ok || (it > 0 && resolved != shape) {
 					errs <- fmt.Errorf("worker %d iter %d: Resolve = (%v, %v)", id, it, resolved, ok)
 					return
@@ -571,7 +571,7 @@ func TestGCCorruptionShapeResolve(t *testing.T) {
 							errs <- err
 							return
 						}
-						if _, ok := resolveCompiled(&cache, extraTape.Root()); !ok {
+						if _, ok := cache.resolveCompiled(extraTape.Root()); !ok {
 							errs <- fmt.Errorf("worker %d: filler shape %d declined", id, extra)
 							return
 						}

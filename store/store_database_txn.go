@@ -7,8 +7,8 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -79,10 +79,18 @@ type writeBatchBuf struct {
 	values   []byte
 }
 
-var writeBatchBufPool = sync.Pool{
-	New: func() any {
-		return &writeBatchBuf{}
-	},
+var writeBatchBufPool = memlife.NewPool[writeBatchBuf](nil, (*writeBatchBuf).reset)
+
+func (b *writeBatchBuf) reset() bool {
+	b.entries = memlife.ReuseCap(b.entries, writeBatchPoolMaxEntries)
+	b.keys = memlife.ReuseBytes(b.keys, writeBatchPoolMaxKeys)
+	b.values = memlife.ReuseBytes(b.values, writeBatchPoolMaxValues)
+	n := len(b.posTable)
+	b.posTable = memlife.ResetSlice(b.posTable, writeBatchPoolMaxPosTable)
+	if b.posTable != nil {
+		b.posTable = b.posTable[:n]
+	}
+	return true
 }
 
 // WriteBatch accumulates the mutations one target contributes to an
@@ -133,7 +141,7 @@ func (b *WriteBatch) attachPoolBuf() {
 	if b.buf != nil || !b.pooled {
 		return
 	}
-	buf := writeBatchBufPool.Get().(*writeBatchBuf)
+	buf := writeBatchBufPool.Get()
 	b.buf = buf
 	b.entries = buf.entries[:0]
 	b.keys = buf.keys[:0]
@@ -147,29 +155,7 @@ func (b *WriteBatch) close() {
 	if b.buf != nil {
 		buf := b.buf
 		b.buf = nil
-		if cap(b.entries) <= writeBatchPoolMaxEntries {
-			buf.entries = b.entries[:0]
-		} else {
-			buf.entries = nil
-		}
-		if cap(b.keys) <= writeBatchPoolMaxKeys {
-			buf.keys = b.keys[:0]
-		} else {
-			buf.keys = nil
-		}
-		if cap(b.values) <= writeBatchPoolMaxValues {
-			buf.values = b.values[:0]
-		} else {
-			buf.values = nil
-		}
-		if cap(b.posTable) <= writeBatchPoolMaxPosTable {
-			if b.posActive {
-				clear(b.posTable)
-			}
-			buf.posTable = b.posTable
-		} else {
-			buf.posTable = nil
-		}
+		buf.entries, buf.keys, buf.values, buf.posTable = b.entries, b.keys, b.values, b.posTable
 		writeBatchBufPool.Put(buf)
 	}
 	b.entries = nil

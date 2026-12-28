@@ -251,7 +251,7 @@ func TestDurableLeafZoneExactParity(t *testing.T) {
 			defer snap.Close()
 
 			var scratch ColumnBlockScratch
-			idx, err := BuildLeafZoneIndex(snap, cols, &scratch)
+			idx, err := snap.BuildLeafZoneIndex(cols, &scratch)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -384,7 +384,7 @@ func TestDurableLeafZoneVZM1RoundTripAndCorruption(t *testing.T) {
 	}
 	defer snap.Close()
 
-	idx, err := BuildLeafZoneIndex(snap, cols, nil)
+	idx, err := snap.BuildLeafZoneIndex(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +450,7 @@ func TestDurableLeafZoneStaleSnapshotFallback(t *testing.T) {
 	}
 	defer snap1.Close()
 
-	idx, err := BuildLeafZoneIndex(snap1, cols, nil)
+	idx, err := snap1.BuildLeafZoneIndex(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +505,7 @@ func TestDurableLeafZoneZeroAllocs(t *testing.T) {
 	}
 	defer snap.Close()
 
-	idx, err := BuildLeafZoneIndex(snap, cols, nil)
+	idx, err := snap.BuildLeafZoneIndex(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func BenchmarkDurableLeafZoneScan(b *testing.B) {
 	defer snap.Close()
 
 	var scratch ColumnBlockScratch
-	idx, err := BuildLeafZoneIndex(snap, cols, &scratch)
+	idx, err := snap.BuildLeafZoneIndex(cols, &scratch)
 	if err != nil {
 		b.Fatal(err)
 	}

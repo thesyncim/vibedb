@@ -22,7 +22,7 @@ import (
 // is still memoized per shape change, and all fallbacks match. The delta to
 // AppendField is therefore exactly the inline cache: the table probe skipped
 // on a run-extending document plus the hoisted call boundaries.
-func appendFieldResolveEach(c *ShapeCache, dst []vibejson.RawValue, s *Segment, name string) []vibejson.RawValue {
+func (c *ShapeCache) appendFieldResolveEach(dst []vibejson.RawValue, s *Segment, name string) []vibejson.RawValue {
 	key := vibejson.CompileKey(name)
 	var (
 		rec *ShapeRecord
@@ -100,7 +100,7 @@ func shapeColumnNestedDocs(count int, b testing.TB) *Segment {
 
 // warmShapeColumn resolves every document once so the sighting gate has
 // compiled each recurring layout before measurement.
-func warmShapeColumn(cache *ShapeCache, set *Segment, b *testing.B) {
+func (cache *ShapeCache) warmShapeColumn(set *Segment, b *testing.B) {
 	for d := 0; d < set.Len(); d++ {
 		cache.Resolve(set.Doc(d).Root())
 	}
@@ -124,7 +124,7 @@ func BenchmarkShapeColumnSteadyState(b *testing.B) {
 	}
 	b.Run("AppendField", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		dst := make([]vibejson.RawValue, 0, docs)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -135,18 +135,18 @@ func BenchmarkShapeColumnSteadyState(b *testing.B) {
 	})
 	b.Run("ResolveEach", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		dst := make([]vibejson.RawValue, 0, docs)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			dst = appendFieldResolveEach(&cache, dst[:0], set, "ts")
+			dst = cache.appendFieldResolveEach(dst[:0], set, "ts")
 		}
 		perDoc(b, len(dst))
 	})
 	b.Run("ResolveIn", func(b *testing.B) {
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		shape, ok := cache.Resolve(set.Doc(0).Root())
 		if !ok {
 			b.Fatal("Resolve declined the batch shape")
@@ -220,12 +220,12 @@ func BenchmarkShapeColumnClustered(b *testing.B) {
 			return cache.AppendField(dst, set, "ts")
 		}},
 		{"InlineOff", func(cache *ShapeCache, dst []vibejson.RawValue) []vibejson.RawValue {
-			return appendFieldResolveEach(cache, dst, set, "ts")
+			return cache.appendFieldResolveEach(dst, set, "ts")
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			dst := make([]vibejson.RawValue, 0, docs)
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -289,12 +289,12 @@ func BenchmarkShapeColumnAlternating(b *testing.B) {
 				return cache.AppendField(dst, set, "ts")
 			}},
 			{"InlineOff", func(cache *ShapeCache, dst []vibejson.RawValue) []vibejson.RawValue {
-				return appendFieldResolveEach(cache, dst, set, "ts")
+				return cache.appendFieldResolveEach(dst, set, "ts")
 			}},
 		} {
 			b.Run(corpus.name+"/"+tc.name, func(b *testing.B) {
 				var cache ShapeCache
-				warmShapeColumn(&cache, set, b)
+				cache.warmShapeColumn(set, b)
 				dst := make([]vibejson.RawValue, 0, docs)
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -383,7 +383,7 @@ func BenchmarkShapeColumnAdversarial(b *testing.B) {
 		set := shapeBenchDocs(1024, true, b)
 		docs := set.Len()
 		var cache ShapeCache
-		warmShapeColumn(&cache, set, b)
+		cache.warmShapeColumn(set, b)
 		dst := make([]vibejson.RawValue, 0, docs)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -443,7 +443,7 @@ func BenchmarkShapeColumnMultiField(b *testing.B) {
 		}
 		b.Run(group+"/AppendFields", func(b *testing.B) {
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			cols := newColumns()
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -458,7 +458,7 @@ func BenchmarkShapeColumnMultiField(b *testing.B) {
 			// one Resolve per document, hoisted FieldRefs, one verified read
 			// and append per name, exact fallback on any miss.
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			shape, ok := cache.Resolve(set.Doc(0).Root())
 			if !ok {
 				b.Fatal("Resolve declined the batch shape")
@@ -493,7 +493,7 @@ func BenchmarkShapeColumnMultiField(b *testing.B) {
 		})
 		b.Run(group+"/AppendFieldN", func(b *testing.B) {
 			var cache ShapeCache
-			warmShapeColumn(&cache, set, b)
+			cache.warmShapeColumn(set, b)
 			cols := newColumns()
 			b.ReportAllocs()
 			b.ResetTimer()
