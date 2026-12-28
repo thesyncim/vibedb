@@ -141,21 +141,21 @@ func expectShimResult(t *testing.T, msgs []backendMessage,
 	// Decoded locally rather than with rowsOf because this assertion needs
 	// the distinction rowsOf erases: a NULL (length -1) and an empty string
 	// (length 0) are different wire values, and the shim emits both.
-	var rows [][]*string
+	var rows [][]catalogCell
 	for _, m := range msgs {
 		if m.tag != msgDataRow {
 			continue
 		}
 		f := fields{b: m.body}
 		n := f.int16()
-		row := make([]*string, 0, n)
+		row := make([]catalogCell, 0, n)
 		for range n {
 			size := f.int32()
 			if size == -1 {
-				row = append(row, nil)
+				row = append(row, catalogCell{})
 				continue
 			}
-			row = append(row, strPtr(string(f.slice(int(size)))))
+			row = append(row, cellVal(string(f.slice(int(size)))))
 		}
 		if err := f.end(); err != nil {
 			t.Fatalf("malformed DataRow: %v", err)
@@ -172,14 +172,14 @@ func expectShimResult(t *testing.T, msgs []backendMessage,
 		for i, cell := range want {
 			switch expected := cell.(type) {
 			case nil:
-				if rows[r][i] != nil {
-					t.Errorf("row %d column %d = %q, want NULL", r, i, *rows[r][i])
+				if rows[r][i].valid {
+					t.Errorf("row %d column %d = %q, want NULL", r, i, rows[r][i].val)
 				}
 			case string:
-				if rows[r][i] == nil {
+				if !rows[r][i].valid {
 					t.Errorf("row %d column %d is NULL, want %q", r, i, expected)
-				} else if *rows[r][i] != expected {
-					t.Errorf("row %d column %d = %q, want %q", r, i, *rows[r][i], expected)
+				} else if rows[r][i].val != expected {
+					t.Errorf("row %d column %d = %q, want %q", r, i, rows[r][i].val, expected)
 				}
 			default:
 				t.Fatalf("row %d column %d: unsupported expectation %T", r, i, cell)
@@ -659,12 +659,9 @@ func FuzzCatalogShimRecognizer(f *testing.F) {
 		if err := w.rowDescription(fixed.cols, nil); err != nil {
 			t.Fatalf("%s produced an unencodable RowDescription: %v", shape.command, err)
 		}
-		for _, row := range fixed.rows {
-			if len(row) != len(fixed.cols) {
-				t.Fatalf("%s produced a row of width %d against %d columns",
-					shape.command, len(row), len(fixed.cols))
-			}
-			if err := w.fixedRow(fixed.cols, row, nil); err != nil {
+		for r := range fixed.rows.nrows {
+			off := r * fixed.rows.ncols
+			if err := w.fixedRow(fixed.cols, fixed.rows.vals[off:off+fixed.rows.ncols], fixed.rows.valid, off, nil); err != nil {
 				t.Fatalf("%s produced an unencodable row: %v", shape.command, err)
 			}
 		}

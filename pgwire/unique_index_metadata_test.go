@@ -20,7 +20,7 @@ func uniqueIndexMetadataTable() sqldriver.TableInfo {
 	}
 }
 
-func fixedRowByValue(t *testing.T, result *fixedResult, column, value string) []*string {
+func fixedRowByValue(t *testing.T, result *fixedResult, column, value string) int {
 	t.Helper()
 	position := -1
 	for i := range result.cols {
@@ -32,30 +32,31 @@ func fixedRowByValue(t *testing.T, result *fixedResult, column, value string) []
 	if position < 0 {
 		t.Fatalf("result has no %q column", column)
 	}
-	for _, row := range result.rows {
-		if row[position] != nil && *row[position] == value {
-			return row
+	for r := range result.rows.nrows {
+		c := result.rows.at(r, position)
+		if c.valid && c.val == value {
+			return r
 		}
 	}
 	t.Fatalf("result has no row with %s=%q", column, value)
-	return nil
+	return -1
 }
 
-func fixedValue(t *testing.T, result *fixedResult, row []*string, column string) *string {
+func fixedValue(t *testing.T, result *fixedResult, row int, column string) catalogCell {
 	t.Helper()
 	for i := range result.cols {
 		if result.cols[i].name == column {
-			return row[i]
+			return result.rows.at(row, i)
 		}
 	}
 	t.Fatalf("result has no %q column", column)
-	return nil
+	return catalogCell{}
 }
 
-func requireFixedValue(t *testing.T, result *fixedResult, row []*string, column, want string) {
+func requireFixedValue(t *testing.T, result *fixedResult, row int, column, want string) {
 	t.Helper()
 	got := fixedValue(t, result, row, column)
-	if got == nil || *got != want {
+	if !got.valid || got.val != want {
 		t.Fatalf("%s = %v, want %q", column, got, want)
 	}
 }
@@ -84,8 +85,8 @@ func TestPSQLUniqueSecondaryIndexMetadata(t *testing.T) {
 	requireFixedValue(t, result, unique, "pg_get_indexdef",
 		"CREATE UNIQUE INDEX docs_email_key ON public.docs USING exact (email)")
 	for _, column := range []string{"pg_get_constraintdef", "contype", "condeferrable", "condeferred"} {
-		if got := fixedValue(t, result, unique, column); got != nil {
-			t.Fatalf("unique index unexpectedly exposed %s=%q constraint metadata", column, *got)
+		if got := fixedValue(t, result, unique, column); got.valid {
+			t.Fatalf("unique index unexpectedly exposed %s=%q constraint metadata", column, got.val)
 		}
 	}
 
@@ -149,8 +150,8 @@ func TestJDBCUniqueSecondaryIndexMetadata(t *testing.T) {
 		requireFixedValue(t, result, primary, "non_unique", "f")
 		if uniqueOnly {
 			seenUniqueOnly = true
-			if len(result.rows) != 2 {
-				t.Fatalf("unique-only JDBC rows = %d, want primary plus secondary unique", len(result.rows))
+			if result.rows.len() != 2 {
+				t.Fatalf("unique-only JDBC rows = %d, want primary plus secondary unique", result.rows.len())
 			}
 			continue
 		}

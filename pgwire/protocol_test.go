@@ -2037,10 +2037,10 @@ func TestSessionResultLimitSettings(t *testing.T) {
 func TestBackendResultMessagesAreAdmittedBeforeEncoding(t *testing.T) {
 	value := strings.Repeat("x", maxDataRowBytes/maxResultColumns+1)
 	cols := make([]column, maxResultColumns)
-	values := make([]*string, maxResultColumns)
+	values := make([]string, maxResultColumns)
 	for i := range cols {
 		cols[i] = column{name: value, typ: typeText}
-		values[i] = &value
+		values[i] = value
 	}
 
 	t.Run("RowDescription", func(t *testing.T) {
@@ -2059,7 +2059,7 @@ func TestBackendResultMessagesAreAdmittedBeforeEncoding(t *testing.T) {
 	t.Run("fixed DataRow", func(t *testing.T) {
 		var sink bytes.Buffer
 		w := newWriter(&sink, 1024)
-		err := w.fixedRow(cols, values, nil)
+		err := w.fixedRow(cols, values, nil, 0, nil)
 		var pg *pgError
 		if !errors.As(err, &pg) || pg.code != sqlstateProgramLimitExceeded {
 			t.Fatalf("oversized fixed DataRow = %v", err)

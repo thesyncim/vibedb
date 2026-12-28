@@ -235,25 +235,25 @@ func resolveSettable(name string) (resolvedSetting, *pgError) {
 // currentSetting is current_setting(name [, missing_ok]): the value SHOW
 // reports. With missingOK an unknown or invalid name yields NULL instead of
 // its error, as in PostgreSQL.
-func (s *session) currentSetting(name string, missingOK bool) (*string, error) {
+func (s *session) currentSetting(name string, missingOK bool) (catalogCell, error) {
 	if eqFoldASCIIUpper(name, "ALL") {
 		if missingOK {
-			return nil, nil
+			return catalogCell{}, nil
 		}
-		return nil, unrecognizedParameter(name)
+		return catalogCell{}, unrecognizedParameter(name)
 	}
 	fixed, err := s.showResult(name)
 	if err != nil {
 		if pgErr, ok := err.(*pgError); ok && missingOK &&
 			(pgErr.code == sqlstateUndefinedObject || pgErr.code == sqlstateInvalidName) {
-			return nil, nil
+			return catalogCell{}, nil
 		}
-		return nil, err
+		return catalogCell{}, err
 	}
-	if len(fixed.rows) != 1 || len(fixed.rows[0]) != 1 {
-		return nil, unrecognizedParameter(name)
+	if fixed.rows.nrows != 1 || fixed.rows.ncols != 1 {
+		return catalogCell{}, unrecognizedParameter(name)
 	}
-	return fixed.rows[0][0], nil
+	return fixed.rows.at(0, 0), nil
 }
 
 // setConfig is set_config(name, value, is_local): SET, or SET LOCAL when
@@ -261,16 +261,16 @@ func (s *session) currentSetting(name string, missingOK bool) (*string, error) {
 // value. A NULL value resets the parameter. As in PostgreSQL, a local change
 // outside a transaction block lasts only for its own statement, so it changes
 // nothing that a later statement can see, and it does not warn.
-func (s *session) setConfig(name string, value *string, isLocal bool) (*string, error) {
+func (s *session) setConfig(name string, value catalogCell, isLocal bool) (catalogCell, error) {
 	cmd := setCommand{name: name, local: isLocal}
-	if value == nil {
+	if !value.valid {
 		cmd.reset = true
 	} else {
-		cmd.value = *value
+		cmd.value = value.val
 	}
 	converted, isTransaction, err := transactionParameterSet(cmd)
 	if err != nil {
-		return nil, err
+		return catalogCell{}, err
 	}
 	if isTransaction {
 		cmd = converted
@@ -282,20 +282,20 @@ func (s *session) setConfig(name string, value *string, isLocal bool) (*string, 
 		}
 		setting, err := resolveSettable(name)
 		if err != nil {
-			return nil, err
+			return catalogCell{}, err
 		}
 		if setting.class == settingCustom {
 			if !s.hasParam(setting.name) {
 				s.setParameter(setting.name, customParameter, "")
 			}
 		}
-		if value == nil {
+		if !value.valid {
 			return s.currentSetting(name, false)
 		}
 		return value, nil
 	}
 	if err := s.applySet(cmd); err != nil {
-		return nil, err
+		return catalogCell{}, err
 	}
 	return s.currentSetting(name, false)
 }
@@ -444,25 +444,37 @@ func (s *session) executeSettingSelect(p *portal) error {
 	}
 	stmt := p.stmt
 	if p.row == 0 {
-		values := make([]*string, len(stmt.settingCalls))
+		n := len(stmt.settingCalls)
+		vals := make([]string, n)
+		var valid []uint64
 		for i, call := range stmt.settingCalls {
-			args := make([]*string, len(call.args))
+			args := make([]catalogCell, len(call.args))
 			for j, arg := range call.args {
 				v, null, err := resolvePGNotifyArg(arg, p.wireArgs)
 				if err != nil {
 					return err
 				}
 				if !null {
-					args[j] = &v
+					args[j] = cellVal(v)
 				}
 			}
 			value, err := s.evalSettingCall(call.setConfig, args)
 			if err != nil {
 				return err
 			}
-			values[i] = value
+			vals[i] = value.val
+			if !value.valid {
+				if valid == nil {
+					valid = make([]uint64, (n+63)>>6)
+					for j := range i {
+						valid[j>>6] |= uint64(1) << (j & 63)
+					}
+				}
+			} else if valid != nil {
+				valid[i>>6] |= uint64(1) << (i & 63)
+			}
 		}
-		if err := s.w.fixedRow(stmt.cols, values, p.formats); err != nil {
+		if err := s.w.fixedRow(stmt.cols, vals, valid, 0, p.formats); err != nil {
 			return err
 		}
 		p.row = 1
@@ -472,40 +484,40 @@ func (s *session) executeSettingSelect(p *portal) error {
 	return nil
 }
 
-func (s *session) evalSettingCall(setConfig bool, args []*string) (*string, error) {
-	boolArg := func(v *string) (bool, error) {
-		if v == nil {
+func (s *session) evalSettingCall(setConfig bool, args []catalogCell) (catalogCell, error) {
+	boolArg := func(v catalogCell) (bool, error) {
+		if !v.valid {
 			return false, nil
 		}
-		on, ok := parseBoolSetting(strings.TrimSpace(*v))
+		on, ok := parseBoolSetting(strings.TrimSpace(v.val))
 		if !ok {
 			return false, newError(sqlstateInvalidTextRepresentation,
-				fmt.Sprintf("invalid input syntax for type boolean: %q", *v))
+				fmt.Sprintf("invalid input syntax for type boolean: %q", v.val))
 		}
 		return on, nil
 	}
 	if setConfig {
-		if args[0] == nil {
-			return nil, newError(sqlstateNullValueNotAllowed, "SET requires parameter name")
+		if !args[0].valid {
+			return catalogCell{}, newError(sqlstateNullValueNotAllowed, "SET requires parameter name")
 		}
 		isLocal, err := boolArg(args[2])
 		if err != nil {
-			return nil, err
+			return catalogCell{}, err
 		}
-		return s.setConfig(*args[0], args[1], isLocal)
+		return s.setConfig(args[0].val, args[1], isLocal)
 	}
 	// current_setting is strict: a NULL argument yields NULL.
-	if args[0] == nil || len(args) == 2 && args[1] == nil {
-		return nil, nil
+	if !args[0].valid || len(args) == 2 && !args[1].valid {
+		return catalogCell{}, nil
 	}
 	missingOK := false
 	if len(args) == 2 {
 		var err error
 		if missingOK, err = boolArg(args[1]); err != nil {
-			return nil, err
+			return catalogCell{}, err
 		}
 	}
-	return s.currentSetting(*args[0], missingOK)
+	return s.currentSetting(args[0].val, missingOK)
 }
 
 // boolParam reads a Boolean run-time parameter, already validated when it

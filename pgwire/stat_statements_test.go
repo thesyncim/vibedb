@@ -372,34 +372,34 @@ func TestVirtualCatalogOrderByStrictWeakOrderingAndInt64Precision(t *testing.T) 
 	// Two 64-bit integers that collide when converted to float64 (2^53+1 vs 2^53+2).
 	a := strconv.FormatInt((1<<53)+1, 10)
 	b := strconv.FormatInt((1<<53)+2, 10)
-	if !compareVirtualCatalogCell(&a, &b, virtualSortInt64, false) {
+	if !compareVirtualCatalogCellVal(cellVal(a), cellVal(b), virtualSortInt64, false) {
 		t.Fatalf("int64 ASC failed to distinguish %s < %s", a, b)
 	}
-	if compareVirtualCatalogCell(&b, &a, virtualSortInt64, false) {
+	if compareVirtualCatalogCellVal(cellVal(b), cellVal(a), virtualSortInt64, false) {
 		t.Fatalf("int64 ASC asymmetry for %s vs %s", b, a)
 	}
-	if !compareVirtualCatalogCell(&b, &a, virtualSortInt64, true) {
+	if !compareVirtualCatalogCellVal(cellVal(b), cellVal(a), virtualSortInt64, true) {
 		t.Fatalf("int64 DESC failed to distinguish %s > %s", b, a)
 	}
 
 	// Verify strict weak ordering (irreflexive, asymmetric, transitive) across
 	// mixed numeric-looking and non-numeric strings for all sort modes.
-	vals := []*string{nil, strPtr(""), strPtr("2"), strPtr("10"), strPtr("1a"), strPtr("-5"), strPtr("2.5"), strPtr("NaN")}
+	vals := []catalogCell{{}, cellVal(""), cellVal("2"), cellVal("10"), cellVal("1a"), cellVal("-5"), cellVal("2.5"), cellVal("NaN")}
 	for _, mode := range []virtualCatalogSortKind{virtualSortString, virtualSortInt64, virtualSortFloat64} {
 		for _, desc := range []bool{false, true} {
 			for i, x := range vals {
-				if compareVirtualCatalogCell(x, x, mode, desc) {
+				if compareVirtualCatalogCellVal(x, x, mode, desc) {
 					t.Fatalf("mode=%d desc=%v not irreflexive on idx=%d", mode, desc, i)
 				}
 				for j, y := range vals {
-					xy := compareVirtualCatalogCell(x, y, mode, desc)
-					yx := compareVirtualCatalogCell(y, x, mode, desc)
+					xy := compareVirtualCatalogCellVal(x, y, mode, desc)
+					yx := compareVirtualCatalogCellVal(y, x, mode, desc)
 					if xy && yx {
 						t.Fatalf("mode=%d desc=%v not asymmetric on (%d, %d)", mode, desc, i, j)
 					}
 					if xy {
 						for k, z := range vals {
-							if compareVirtualCatalogCell(y, z, mode, desc) && !compareVirtualCatalogCell(x, z, mode, desc) {
+							if compareVirtualCatalogCellVal(y, z, mode, desc) && !compareVirtualCatalogCellVal(x, z, mode, desc) {
 								t.Fatalf("mode=%d desc=%v not transitive on (%d, %d, %d)", mode, desc, i, j, k)
 							}
 						}

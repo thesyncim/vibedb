@@ -28,7 +28,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 		defer wg.Done()
 		for {
 			combiner.mu.Lock()
-			for len(combiner.queue) == 0 && !combiner.closed {
+			for combiner.ringLen == 0 && !combiner.closed {
 				combiner.mu.Unlock()
 				select {
 				case <-stop:

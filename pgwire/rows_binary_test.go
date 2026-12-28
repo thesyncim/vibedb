@@ -275,7 +275,8 @@ func TestFloat8SpecialValuesAndFixedRow(t *testing.T) {
 	negZero := "-0"
 	if err := w.fixedRow(
 		[]column{{name: "f", typ: typeFloat8}, {name: "nz", typ: typeFloat8}},
-		[]*string{&val, &negZero},
+		[]string{val, negZero},
+		nil, 0,
 		[]int16{formatBinary},
 	); err != nil {
 		t.Fatalf("fixedRow binary float8: %v", err)
@@ -292,7 +293,7 @@ func TestFloat8SpecialValuesAndFixedRow(t *testing.T) {
 	}
 
 	bad := "not-a-float"
-	if err := w.fixedRow([]column{{name: "f", typ: typeFloat8}}, []*string{&bad}, []int16{formatBinary}); err == nil {
+	if err := w.fixedRow([]column{{name: "f", typ: typeFloat8}}, []string{bad}, nil, 0, []int16{formatBinary}); err == nil {
 		t.Fatal("fixedRow accepted invalid float8 in binary format")
 	}
 }

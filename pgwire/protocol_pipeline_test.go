@@ -236,7 +236,7 @@ func TestCoalescedPipelineFlushAndDeadlines(t *testing.T) {
 		kind: kindSelect,
 		fixed: &fixedResult{
 			cols: []column{{name: "n", typ: typeInt8}},
-			rows: [][]*string{{ptrString("42")}},
+			rows: singleRowFixed([]string{"42"}, nil),
 			tag:  "SELECT 1",
 		},
 		cols: []column{{name: "n", typ: typeInt8}},
@@ -588,7 +588,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			kind: kindSelect,
 			fixed: &fixedResult{
 				cols: []column{{name: "n", typ: typeInt8}},
-				rows: [][]*string{{ptrString("42")}},
+				rows: singleRowFixed([]string{"42"}, nil),
 				tag:  "SELECT 1",
 			},
 			cols: []column{{name: "n", typ: typeInt8}},

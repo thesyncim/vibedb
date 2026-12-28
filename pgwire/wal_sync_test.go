@@ -19,10 +19,10 @@ func TestShowWalSyncMethod(t *testing.T) {
 		if err != nil {
 			t.Fatalf("showResult(wal_sync_method) [%s]: %v", m, err)
 		}
-		if len(res.rows) != 1 || len(res.rows[0]) != 1 || res.rows[0][0] == nil {
+		if res.rows.nrows != 1 || res.rows.ncols != 1 || !res.rows.at(0, 0).valid {
 			t.Fatalf("unexpected SHOW wal_sync_method result: %+v", res.rows)
 		}
-		if got := *res.rows[0][0]; got != m.String() {
+		if got := res.rows.at(0, 0).val; got != m.String() {
 			t.Fatalf("SHOW wal_sync_method = %q, want %q", got, m.String())
 		}
 		all, err := s.showResult("ALL")
@@ -30,11 +30,11 @@ func TestShowWalSyncMethod(t *testing.T) {
 			t.Fatalf("showResult(ALL): %v", err)
 		}
 		found := false
-		for _, row := range all.rows {
-			if len(row) >= 2 && row[0] != nil && *row[0] == "wal_sync_method" {
+		for r := range all.rows.nrows {
+			if all.rows.ncols >= 2 && all.rows.at(r, 0).valid && all.rows.at(r, 0).val == "wal_sync_method" {
 				found = true
-				if row[1] == nil || *row[1] != m.String() {
-					t.Fatalf("SHOW ALL wal_sync_method = %v, want %q", row[1], m.String())
+				if c := all.rows.at(r, 1); !c.valid || c.val != m.String() {
+					t.Fatalf("SHOW ALL wal_sync_method = %v, want %q", c, m.String())
 				}
 			}
 		}

@@ -120,7 +120,7 @@ func BenchmarkVirtualCatalogRows(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				cols, rows := buildVirtualCatalogRowsWithMeta(view, "vibedb", "postgres", tables, nil, meta)
-				if len(cols) == 0 || len(rows) == 0 {
+				if len(cols) == 0 || rows.len() == 0 {
 					b.Fatalf("empty result for %s", view)
 				}
 			}

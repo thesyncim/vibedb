@@ -7,6 +7,101 @@ import (
 	"strconv"
 )
 
+// fixedRows stores a rectangular table of nullable text values in a flat
+// contiguous []string buffer (16 bytes/cell, zero padding) plus a lazy
+// occupancy bitset (1 bit/cell, nil when every cell is non-NULL).
+type fixedRows struct {
+	ncols int
+	nrows int
+	vals  []string
+	valid []uint64 // nil means all cells non-NULL; bit (r*ncols+c)==1 means non-NULL
+}
+
+func (r fixedRows) len() int { return r.nrows }
+
+func (r fixedRows) isValid(idx int) bool {
+	return r.valid == nil || r.valid[idx>>6]&(uint64(1)<<(idx&63)) != 0
+}
+
+func (r fixedRows) at(row, col int) catalogCell {
+	idx := row*r.ncols + col
+	if !r.isValid(idx) {
+		return catalogCell{}
+	}
+	return catalogCell{val: r.vals[idx], valid: true}
+}
+
+func (r *fixedRows) reserve(nrows int) {
+	if nrows <= 0 || r.ncols <= 0 {
+		return
+	}
+	need := nrows * r.ncols
+	if need > cap(r.vals) {
+		next := make([]string, len(r.vals), need)
+		copy(next, r.vals)
+		r.vals = next
+	}
+	words := (need + 63) >> 6
+	if words > cap(r.valid) {
+		next := make([]uint64, len(r.valid), words)
+		copy(next, r.valid)
+		r.valid = next
+	}
+}
+
+// addBlankRow reserves one all-NULL row and returns its base index in vals.
+func (r *fixedRows) addBlankRow() int {
+	base := len(r.vals)
+	need := base + r.ncols
+	if need > cap(r.vals) {
+		newCap := max(cap(r.vals)*2, need, r.ncols*16)
+		next := make([]string, need, newCap)
+		copy(next, r.vals)
+		r.vals = next
+	} else {
+		r.vals = r.vals[:need]
+	}
+	words := (need + 63) >> 6
+	if words > cap(r.valid) {
+		newCap := max(cap(r.valid)*2, words)
+		next := make([]uint64, words, newCap)
+		copy(next, r.valid)
+		r.valid = next
+	} else if words > len(r.valid) {
+		r.valid = r.valid[:words]
+	}
+	r.nrows++
+	return base
+}
+
+func (r *fixedRows) discardLastRow() {
+	if r.nrows <= 0 {
+		return
+	}
+	r.nrows--
+	base := r.nrows * r.ncols
+	clear(r.vals[base:])
+	r.vals = r.vals[:base]
+	if r.valid != nil {
+		for i := base; i < base+r.ncols; i++ {
+			r.valid[i>>6] &^= uint64(1) << (i & 63)
+		}
+	}
+}
+
+func (r *fixedRows) set(base, col int, val string) {
+	if col < 0 {
+		return
+	}
+	idx := base + col
+	r.vals[idx] = val
+	r.valid[idx>>6] |= uint64(1) << (idx & 63)
+}
+
+func singleRowFixed(vals []string, valid []uint64) fixedRows {
+	return fixedRows{ncols: len(vals), nrows: 1, vals: vals, valid: valid}
+}
+
 // A fixedResult is a result set this package produces itself rather than
 // executing: SHOW, and the handful of niladic expressions a driver's handshake
 // asks for.
@@ -18,9 +113,9 @@ type fixedResult struct {
 	// pg_cancel_backend, pg_terminate_backend) MUST use eval so Parse/Describe
 	// and malformed queries never trigger side effects and repeated Executions
 	// of a prepared statement re-run the function.
-	eval func() [][]*string
+	eval func() fixedRows
 	cols []column
-	rows [][]*string
+	rows fixedRows
 	// tag is the CommandComplete tag, which for a fixed result is always one of
 	// PostgreSQL's own command tags so a client's tag parsing keeps working.
 	tag string
@@ -46,8 +141,8 @@ type shimFunctions struct {
 // A shimColumn is one recognized select-list item.
 type shimColumn struct {
 	name  string
-	value *string
-	eval  func() *string
+	value catalogCell
+	eval  func() catalogCell
 	typ   columnType
 }
 
@@ -77,8 +172,9 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		return fixedResult{}, false, nil
 	}
 	var cols []column
-	var row []*string
-	var evals []func() *string
+	var vals []string
+	var valid []uint64
+	var evals []func() catalogCell
 	hasEval := false
 	for {
 		col, ok := fn.parseShimItem(&s)
@@ -93,8 +189,22 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 			return fixedResult{}, true, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"a SELECT list may hold at most %d columns", maxResultColumns))
 		}
+		idx := len(cols)
 		cols = append(cols, column{name: col.name, typ: col.typ})
-		row = append(row, col.value)
+		vals = append(vals, col.value.val)
+		if !col.value.valid {
+			if valid == nil {
+				valid = make([]uint64, (idx+64)>>6)
+				for i := range idx {
+					valid[i>>6] |= uint64(1) << (i & 63)
+				}
+			}
+		} else if valid != nil {
+			if (idx >> 6) >= len(valid) {
+				valid = append(valid, 0)
+			}
+			valid[idx>>6] |= uint64(1) << (idx & 63)
+		}
 		evals = append(evals, col.eval)
 		if col.eval != nil {
 			hasEval = true
@@ -107,26 +217,44 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		return fixedResult{}, false, nil
 	}
 	if hasEval {
-		baseRow := row
+		baseVals := vals
+		baseValid := valid
 		colEvals := evals
 		return fixedResult{
 			cols: cols,
-			eval: func() [][]*string {
-				out := make([]*string, len(baseRow))
-				copy(out, baseRow)
+			eval: func() fixedRows {
+				out := make([]string, len(baseVals))
+				copy(out, baseVals)
+				var outValid []uint64
+				if baseValid != nil {
+					outValid = make([]uint64, len(baseValid))
+					copy(outValid, baseValid)
+				}
 				for i, ev := range colEvals {
 					if ev != nil {
-						out[i] = ev()
+						c := ev()
+						out[i] = c.val
+						if !c.valid {
+							if outValid == nil {
+								outValid = make([]uint64, (len(out)+63)>>6)
+								for j := range len(out) {
+									outValid[j>>6] |= uint64(1) << (j & 63)
+								}
+							}
+							outValid[i>>6] &^= uint64(1) << (i & 63)
+						} else if outValid != nil {
+							outValid[i>>6] |= uint64(1) << (i & 63)
+						}
 					}
 				}
-				return [][]*string{out}
+				return singleRowFixed(out, outValid)
 			},
 			tag: "SELECT 1",
 		}, true, nil
 	}
 	return fixedResult{
 		cols: cols,
-		rows: [][]*string{row},
+		rows: singleRowFixed(vals, valid),
 		tag:  "SELECT 1",
 	}, true, nil
 }
@@ -158,8 +286,7 @@ func (fn shimFunctions) userShimColumn(word string) (shimColumn, bool) {
 	case eqUpperASCII(word, "USER"):
 		return fn.currentUserColumn("user"), true
 	case eqUpperASCII(word, "SESSION_USER"):
-		v := fn.user
-		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
+		return shimColumn{name: "session_user", value: cellVal(fn.user), typ: typeText}, true
 	}
 	return shimColumn{}, false
 }
@@ -170,14 +297,12 @@ func (fn shimFunctions) currentUserColumn(name string) shimColumn {
 		return shimColumn{
 			name: name,
 			typ:  typeText,
-			eval: func() *string {
-				v := get()
-				return &v
+			eval: func() catalogCell {
+				return cellVal(get())
 			},
 		}
 	}
-	v := fn.user
-	return shimColumn{name: name, value: &v, typ: typeText}
+	return shimColumn{name: name, value: cellVal(fn.user), typ: typeText}
 }
 
 // parseShimItem recognizes one select-list item.
@@ -191,11 +316,10 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 			return shimColumn{}, false
 		}
 		v, typ := integerLiteral(n)
-		return shimColumn{name: "?column?", value: &v, typ: typ}, true
+		return shimColumn{name: "?column?", value: cellVal(v), typ: typ}, true
 	}
 	if str, ok := s.quoted(); ok {
-		v := str
-		return shimColumn{name: "?column?", value: &v, typ: typeText}, true
+		return shimColumn{name: "?column?", value: cellVal(str), typ: typeText}, true
 	}
 	word := s.word()
 	if word == "" {
@@ -211,13 +335,12 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	}
 	switch {
 	case eqUpperASCII(word, "NULL"):
-		return shimColumn{name: "?column?", value: nil, typ: typeText}, true
+		return shimColumn{name: "?column?", typ: typeText}, true
 	case eqUpperASCII(word, "TRUE"), eqUpperASCII(word, "FALSE"):
 		v := boolWord(eqUpperASCII(word, "TRUE"), "t", "f")
-		return shimColumn{name: "?column?", value: &v, typ: typeBool}, true
+		return shimColumn{name: "?column?", value: cellVal(v), typ: typeBool}, true
 	case eqUpperASCII(word, "CURRENT_CATALOG"):
-		v := fn.database
-		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
+		return shimColumn{name: "current_catalog", value: cellVal(fn.database), typ: typeText}, true
 	}
 	if eqUpperASCII(word, "VIBEDB_CANCEL_JOB") && fn.session != nil && s.symbol('(') {
 		lit, ok := s.number()
@@ -225,7 +348,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		if !ok || err != nil || !s.symbol(')') {
 			return shimColumn{}, false
 		}
-		return shimColumn{name: "vibedb_cancel_job", typ: typeBool, eval: func() *string {
+		return shimColumn{name: "vibedb_cancel_job", typ: typeBool, eval: func() catalogCell {
 			v := "f"
 			if c, ok := fn.session.sql.(interface {
 				CancelJob(context.Context, uint64) (bool, error)
@@ -234,7 +357,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 					v = "t"
 				}
 			}
-			return &v
+			return cellVal(v)
 		}}, true
 	}
 	// Single-argument backend control functions: pg_cancel_backend(pid) and
@@ -259,7 +382,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		return shimColumn{
 			name: name,
 			typ:  typeBool,
-			eval: func() *string {
+			eval: func() catalogCell {
 				var signaled bool
 				if isTerminate {
 					signaled = srv.terminateBackendByPID(user, targetPID)
@@ -270,7 +393,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 				if signaled {
 					v = "t"
 				}
-				return &v
+				return cellVal(v)
 			},
 		}, true
 	}
@@ -291,7 +414,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		default:
 			return shimColumn{}, false
 		}
-		return shimColumn{name: "current_schemas", value: &v, typ: columnType{oid: 1009, size: -1}}, true
+		return shimColumn{name: "current_schemas", value: cellVal(v), typ: columnType{oid: 1009, size: -1}}, true
 	}
 	// The remaining forms are function calls and must be followed by "()".
 	if !s.symbol('(') || !s.symbol(')') {
@@ -302,27 +425,23 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	}
 	switch {
 	case eqUpperASCII(word, "VERSION"):
-		v := versionString
-		return shimColumn{name: "version", value: &v, typ: typeText}, true
+		return shimColumn{name: "version", value: cellVal(versionString), typ: typeText}, true
 	case eqUpperASCII(word, "CURRENT_DATABASE"):
-		v := fn.database
-		return shimColumn{name: "current_database", value: &v, typ: typeText}, true
+		return shimColumn{name: "current_database", value: cellVal(fn.database), typ: typeText}, true
 	case eqUpperASCII(word, "CURRENT_SCHEMA"):
-		v := "public"
-		return shimColumn{name: "current_schema", value: &v, typ: typeText}, true
+		return shimColumn{name: "current_schema", value: cellVal("public"), typ: typeText}, true
 	case eqUpperASCII(word, "PG_BACKEND_PID"):
-		v := strconv.Itoa(int(fn.pid))
-		return shimColumn{name: "pg_backend_pid", value: &v, typ: typeInt8}, true
+		return shimColumn{name: "pg_backend_pid", value: cellVal(strconv.Itoa(int(fn.pid))), typ: typeInt8}, true
 	case eqUpperASCII(word, "PG_STAT_STATEMENTS_RESET"):
 		srv := fn.server
 		return shimColumn{
 			name: "pg_stat_statements_reset",
 			typ:  typeText,
-			eval: func() *string {
+			eval: func() catalogCell {
 				if srv != nil {
 					srv.resetStatementStats()
 				}
-				return nil
+				return catalogCell{}
 			},
 		}, true
 	}

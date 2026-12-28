@@ -9,55 +9,105 @@ import (
 // JDBC COLUMN_NAME/DATA_TYPE layout. Keep the captured wire contract exact.
 func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer, args []any) (*fixedResult, error) {
 	cols := shape.resultCols
-	var rows [][]*string
+	ncols := len(cols)
+	rows := fixedRows{ncols: ncols}
 	var buildErr error
 	var totalBytes int64
-	add := func(v ...*string) bool {
+	newRow := func() int {
+		if buildErr != nil || ncols == 0 {
+			return -1
+		}
+		if buildErr = s.cancellationError(); buildErr != nil {
+			return -1
+		}
+		if s.server.opts.MaxResultRows >= 0 && rows.nrows >= s.server.opts.MaxResultRows {
+			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
+			return -1
+		}
+		return rows.addBlankRow()
+	}
+	finishRow := func(base int) bool {
 		if buildErr != nil {
 			return false
 		}
-		if buildErr = s.cancellationError(); buildErr != nil {
-			return false
-		}
-		charge := int64(24 + len(v)*24)
-		for _, x := range v {
-			if x != nil {
-				charge += int64(len(*x))
+		charge := int64(24 + ncols*16)
+		for i := range ncols {
+			if rows.isValid(base + i) {
+				charge += int64(len(rows.vals[base+i]))
 			}
 		}
-		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes) {
+		if s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes {
+			rows.discardLastRow()
 			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
 			return false
 		}
 		totalBytes += charge
-		rows = append(rows, v)
 		return true
 	}
 	switch shape.Name {
 	case "JDBC catalogs":
-		add(strPtr(a.database))
+		if r := newRow(); r >= 0 {
+			rows.set(r, 0, a.database)
+			finishRow(r)
+		}
 	case "JDBC schemas", "JDBC public schemas":
 		if !f.hasSchemaName || discoveryLike("public", f.schemaName) {
-			add(dPtrPublic, nil)
+			if r := newRow(); r >= 0 {
+				rows.set(r, 0, dValPublic)
+				finishRow(r)
+			}
 		}
 	case "JDBC all tables":
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			if !add(nil, dPtrPublic, strPtr(t.Name), dPtrTable, nil, dPtrEmpty, dPtrEmpty, dPtrEmpty, dPtrEmpty, dPtrEmpty) {
+			r := newRow()
+			if r < 0 {
+				break
+			}
+			rows.set(r, 1, dValPublic)
+			rows.set(r, 2, t.Name)
+			rows.set(r, 3, dValTable)
+			rows.set(r, 5, dValEmpty)
+			rows.set(r, 6, dValEmpty)
+			rows.set(r, 7, dValEmpty)
+			rows.set(r, 8, dValEmpty)
+			rows.set(r, 9, dValEmpty)
+			if !finishRow(r) {
 				break
 			}
 		}
 	case "JDBC columns documents":
+		colHint := 0
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if f.includes(t.Name) {
+				// discoveryColumnsVisit always appends /$doc (and PK when absent).
+				n := len(t.Columns) + 1
+				if t.PrimaryKey != "" {
+					foundPK := false
+					for ci := range t.Columns {
+						if t.Columns[ci].Path == t.PrimaryKey {
+							foundPK = true
+							break
+						}
+					}
+					if !foundPK {
+						n++
+					}
+				}
+				colHint += n
+			}
+		}
+		rows.reserve(colHint)
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			tNamePtr := strPtr(t.Name)
 			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
 				if buildErr != nil {
 					return
@@ -66,31 +116,79 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if f.hasColumnPattern && !discoveryLike(name, f.columnPattern) {
 					return
 				}
-				add(dPtrPublic, tNamePtr, strPtr(name), dPtrJSONOID, dBoolPtr(required && types&sqlast.TypeNull == 0), dPtrNegOne, dPtrNegOne, dPtrNegOne, dSmallIntPtr(pos), nil, nil, nil, nil, dPtrZero, dPtrB)
+				r := newRow()
+				if r < 0 {
+					return
+				}
+				rows.set(r, 0, dValPublic)
+				rows.set(r, 1, t.Name)
+				rows.set(r, 2, name)
+				rows.set(r, 3, dValJSONOID)
+				rows.set(r, 4, dBoolVal(required && types&sqlast.TypeNull == 0))
+				rows.set(r, 5, dValNegOne)
+				rows.set(r, 6, dValNegOne)
+				rows.set(r, 7, dValNegOne)
+				rows.set(r, 8, dSmallIntVal(pos))
+				rows.set(r, 13, dValZero)
+				rows.set(r, 14, dValB)
+				finishRow(r)
 			})
 			if buildErr != nil {
 				break
 			}
 		}
 	case "JDBC primary keys":
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if f.includes(t.Name) {
-				if !add(nil, dPtrPublic, strPtr(t.Name), strPtr(pointerDisplayName(t.PrimaryKey)), dPtrOne, strPtr(t.Name+"_pkey")) {
+				r := newRow()
+				if r < 0 {
+					break
+				}
+				rows.set(r, 1, dValPublic)
+				rows.set(r, 2, t.Name)
+				rows.set(r, 3, pointerDisplayName(t.PrimaryKey))
+				rows.set(r, 4, dValOne)
+				rows.set(r, 5, t.Name+"_pkey")
+				if !finishRow(r) {
 					break
 				}
 			}
 		}
 	case "JDBC indexes":
 		uniqueOnly := shape.uniqueOnly
+		idxHint := 0
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			tNamePtr := strPtr(t.Name)
-			if !add(nil, dPtrPublic, tNamePtr, dPtrFalse, nil, strPtr(t.Name+"_pkey"), dPtrThree, dPtrOne, strPtr(pointerDisplayName(t.PrimaryKey)), nil, nil, nil, nil) {
+			idxHint++
+			for ii := range t.Indexes {
+				if !uniqueOnly || t.Indexes[ii].Unique {
+					idxHint += len(t.Indexes[ii].Paths)
+				}
+			}
+		}
+		rows.reserve(idxHint)
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			r := newRow()
+			if r < 0 {
+				break
+			}
+			rows.set(r, 1, dValPublic)
+			rows.set(r, 2, t.Name)
+			rows.set(r, 3, dValFalse)
+			rows.set(r, 5, t.Name+"_pkey")
+			rows.set(r, 6, dValThree)
+			rows.set(r, 7, dValOne)
+			rows.set(r, 8, pointerDisplayName(t.PrimaryKey))
+			if !finishRow(r) {
 				break
 			}
 			for ii := range t.Indexes {
@@ -98,10 +196,20 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				if uniqueOnly && !index.Unique {
 					continue
 				}
-				idxNamePtr := strPtr(index.Name)
-				nonUniquePtr := dBoolPtr(!index.Unique)
+				nonUnique := dBoolVal(!index.Unique)
 				for k, path := range index.Paths {
-					if !add(nil, dPtrPublic, tNamePtr, nonUniquePtr, nil, idxNamePtr, dPtrThree, dSmallIntPtr(k+1), strPtr(pointerDisplayName(path)), nil, nil, nil, nil) {
+					ir := newRow()
+					if ir < 0 {
+						break
+					}
+					rows.set(ir, 1, dValPublic)
+					rows.set(ir, 2, t.Name)
+					rows.set(ir, 3, nonUnique)
+					rows.set(ir, 5, index.Name)
+					rows.set(ir, 6, dValThree)
+					rows.set(ir, 7, dSmallIntVal(k+1))
+					rows.set(ir, 8, pointerDisplayName(path))
+					if !finishRow(ir) {
 						break
 					}
 				}
@@ -114,26 +222,51 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 			}
 		}
 	case "JDBC best row identifier":
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if f.includes(t.Name) {
-				if !add(strPtr(pointerDisplayName(t.PrimaryKey)), dPtrJSONOID, dPtrNegOne) {
+				r := newRow()
+				if r < 0 {
+					break
+				}
+				rows.set(r, 0, pointerDisplayName(t.PrimaryKey))
+				rows.set(r, 1, dValJSONOID)
+				rows.set(r, 2, dValNegOne)
+				if !finishRow(r) {
 					break
 				}
 			}
 		}
 	case "JDBC imported keys":
-		add(dPtrFour) // supported exact-index key arity
+		if r := newRow(); r >= 0 {
+			rows.set(r, 0, dValFour) // supported exact-index key arity
+			finishRow(r)
+		}
 	case "JDBC client info properties":
-		add(dPtrNegOne) // no PostgreSQL name-width constraint
+		if r := newRow(); r >= 0 {
+			rows.set(r, 0, dValNegOne) // no PostgreSQL name-width constraint
+			finishRow(r)
+		}
 	case "JDBC type info":
+		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
-			add(t.name, t.oid)
+			if r := newRow(); r >= 0 {
+				rows.set(r, 0, t.name)
+				rows.set(r, 1, t.oid)
+				finishRow(r)
+			}
 		}
 	case "JDBC type cache":
+		rows.reserve(len(jdbcBuiltinTypes))
 		for _, t := range jdbcBuiltinTypes {
-			add(dPtrFalse, dPtrB, t.name, t.oid)
+			if r := newRow(); r >= 0 {
+				rows.set(r, 0, dValFalse)
+				rows.set(r, 1, dValB)
+				rows.set(r, 2, t.name)
+				rows.set(r, 3, t.oid)
+				finishRow(r)
+			}
 		}
 	case "JDBC version columns":
 		// There is no xmin/MVCC system column. No such PostgreSQL type is
@@ -148,13 +281,13 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	return catalogResult(cols, rows), nil
 }
 
-var jdbcBuiltinTypes = [...]struct{ name, oid *string }{
-	{dPtrBool, dPtrOIDBool},
-	{dPtrInt8, dPtrOIDInt8},
-	{dPtrInt4, dPtrOIDInt4},
-	{dPtrText, dPtrOIDText},
-	{dPtrJSON, dPtrJSONOID},
-	{dPtrNumeric, dPtrOIDNumeric},
+var jdbcBuiltinTypes = [...]struct{ name, oid string }{
+	{dValBool, dValOIDBool},
+	{dValInt8, dValOIDInt8},
+	{dValInt4, dValOIDInt4},
+	{dValText, dValOIDText},
+	{dValJSON, dValJSONOID},
+	{dValNumeric, dValOIDNumeric},
 }
 
 func jdbcDiscoveryColumnTypes(cols []column) {

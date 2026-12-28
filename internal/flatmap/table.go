@@ -57,15 +57,19 @@ func capForHint(hint int) int {
 	return int(c)
 }
 
-// Table is a power-of-two open-addressed hash table with flat parallel keys and
-// values slices, an occupancy bitset, and tombstone-free backward-shift
+type tableEntry[K IntKey, V any] struct {
+	key K
+	val V
+}
+
+// Table is a power-of-two open-addressed hash table with a flat interleaved
+// entry slice, an occupancy bitset, and tombstone-free backward-shift
 // deletion. When V contains no pointers, Go allocates zero scannable heap
 // pointers for the table storage.
 //
 // Zero value is an empty table ready for use. Not safe for concurrent use.
 type Table[K IntKey, V any] struct {
-	keys    []K
-	vals    []V
+	entries []tableEntry[K, V]
 	used    []uint64
 	mask    uint64
 	len     int
@@ -87,11 +91,11 @@ func (t *Table[K, V]) Len() int { return t.len }
 
 // Cap returns the current slot capacity of the backing arrays (always 0 or a
 // power of two).
-func (t *Table[K, V]) Cap() int { return len(t.keys) }
+func (t *Table[K, V]) Cap() int { return len(t.entries) }
 
 // Has reports whether k is present in the table.
 func (t *Table[K, V]) Has(k K) bool {
-	if len(t.keys) == 0 {
+	if len(t.entries) == 0 {
 		return false
 	}
 	mask := t.mask
@@ -100,7 +104,7 @@ func (t *Table[K, V]) Has(k K) bool {
 		if t.used[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
 			return false
 		}
-		if t.keys[idx] == k {
+		if t.entries[idx].key == k {
 			return true
 		}
 		idx = (idx + 1) & mask
@@ -109,7 +113,7 @@ func (t *Table[K, V]) Has(k K) bool {
 
 // Get returns the value associated with k and whether k was present.
 func (t *Table[K, V]) Get(k K) (V, bool) {
-	if len(t.keys) == 0 {
+	if len(t.entries) == 0 {
 		var zero V
 		return zero, false
 	}
@@ -120,8 +124,8 @@ func (t *Table[K, V]) Get(k K) (V, bool) {
 			var zero V
 			return zero, false
 		}
-		if t.keys[idx] == k {
-			return t.vals[idx], true
+		if e := &t.entries[idx]; e.key == k {
+			return e.val, true
 		}
 		idx = (idx + 1) & mask
 	}
@@ -131,7 +135,7 @@ func (t *Table[K, V]) Get(k K) (V, bool) {
 // The pointer is invalidated by any mutating call that grows, deletes, resets,
 // or clears the table.
 func (t *Table[K, V]) GetPtr(k K) *V {
-	if len(t.keys) == 0 {
+	if len(t.entries) == 0 {
 		return nil
 	}
 	mask := t.mask
@@ -140,8 +144,8 @@ func (t *Table[K, V]) GetPtr(k K) *V {
 		if t.used[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
 			return nil
 		}
-		if t.keys[idx] == k {
-			return &t.vals[idx]
+		if e := &t.entries[idx]; e.key == k {
+			return &e.val
 		}
 		idx = (idx + 1) & mask
 	}
@@ -150,7 +154,7 @@ func (t *Table[K, V]) GetPtr(k K) *V {
 // Put inserts or replaces the value for k, returning the previous value and
 // whether k was already present.
 func (t *Table[K, V]) Put(k K, v V) (prev V, replaced bool) {
-	if len(t.keys) == 0 {
+	if len(t.entries) == 0 {
 		t.grow(minCap)
 	}
 	mask := t.mask
@@ -160,19 +164,18 @@ func (t *Table[K, V]) Put(k K, v V) (prev V, replaced bool) {
 		bit := uint64(1) << (idx & 63)
 		if t.used[word]&bit == 0 {
 			if t.len >= t.maxLoad {
-				t.grow(len(t.keys) << 1)
+				t.grow(len(t.entries) << 1)
 				t.insertUnique(k, v)
 				return prev, false
 			}
 			t.used[word] |= bit
-			t.keys[idx] = k
-			t.vals[idx] = v
+			t.entries[idx] = tableEntry[K, V]{key: k, val: v}
 			t.len++
 			return prev, false
 		}
-		if t.keys[idx] == k {
-			prev = t.vals[idx]
-			t.vals[idx] = v
+		if e := &t.entries[idx]; e.key == k {
+			prev = e.val
+			e.val = v
 			return prev, true
 		}
 		idx = (idx + 1) & mask
@@ -188,7 +191,7 @@ func (t *Table[K, V]) Set(k K, v V) {
 // If k is already present, it leaves the table unchanged and returns
 // (existing, false).
 func (t *Table[K, V]) PutIfAbsent(k K, v V) (V, bool) {
-	if len(t.keys) == 0 {
+	if len(t.entries) == 0 {
 		t.grow(minCap)
 	}
 	mask := t.mask
@@ -198,18 +201,17 @@ func (t *Table[K, V]) PutIfAbsent(k K, v V) (V, bool) {
 		bit := uint64(1) << (idx & 63)
 		if t.used[word]&bit == 0 {
 			if t.len >= t.maxLoad {
-				t.grow(len(t.keys) << 1)
+				t.grow(len(t.entries) << 1)
 				t.insertUnique(k, v)
 				return v, true
 			}
 			t.used[word] |= bit
-			t.keys[idx] = k
-			t.vals[idx] = v
+			t.entries[idx] = tableEntry[K, V]{key: k, val: v}
 			t.len++
 			return v, true
 		}
-		if t.keys[idx] == k {
-			return t.vals[idx], false
+		if e := &t.entries[idx]; e.key == k {
+			return e.val, false
 		}
 		idx = (idx + 1) & mask
 	}
@@ -227,8 +229,8 @@ func (t *Table[K, V]) DeleteGet(k K) (prev V, deleted bool) {
 		if t.used[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
 			return prev, false
 		}
-		if t.keys[idx] == k {
-			prev = t.vals[idx]
+		if e := &t.entries[idx]; e.key == k {
+			prev = e.val
 			break
 		}
 		idx = (idx + 1) & mask
@@ -237,22 +239,19 @@ func (t *Table[K, V]) DeleteGet(k K) (prev V, deleted bool) {
 	hole := idx
 	j := (idx + 1) & mask
 	for t.used[j>>6]&(uint64(1)<<(j&63)) != 0 {
-		cand := t.keys[j]
-		home := hashKey(cand) & mask
+		cand := t.entries[j]
+		home := hashKey(cand.key) & mask
 		// Shift cand back into hole iff moving it does not cross its home slot.
 		if (hole-home)&mask < (j-home)&mask {
-			t.keys[hole] = cand
-			t.vals[hole] = t.vals[j]
+			t.entries[hole] = cand
 			hole = j
 		}
 		j = (j + 1) & mask
 	}
 
 	t.used[hole>>6] &^= uint64(1) << (hole & 63)
-	var zk K
-	var zv V
-	t.keys[hole] = zk
-	t.vals[hole] = zv
+	var zero tableEntry[K, V]
+	t.entries[hole] = zero
 	t.len--
 	return prev, true
 }
@@ -270,22 +269,22 @@ func (t *Table[K, V]) Clone() Table[K, V] {
 	if t.len == 0 {
 		return Table[K, V]{}
 	}
-	if t.len*4 < len(t.keys) && len(t.keys) > minCap {
+	if t.len*4 < len(t.entries) && len(t.entries) > minCap {
 		var cp Table[K, V]
 		cp.grow(capForHint(t.len))
 		for wi, w := range t.used {
 			base := wi << 6
 			for w != 0 {
 				idx := base + bits.TrailingZeros64(w)
-				cp.insertUnique(t.keys[idx], t.vals[idx])
+				e := t.entries[idx]
+				cp.insertUnique(e.key, e.val)
 				w &= w - 1
 			}
 		}
 		return cp
 	}
 	return Table[K, V]{
-		keys:    slices.Clone(t.keys),
-		vals:    slices.Clone(t.vals),
+		entries: slices.Clone(t.entries),
 		used:    slices.Clone(t.used),
 		mask:    t.mask,
 		len:     t.len,
@@ -296,12 +295,13 @@ func (t *Table[K, V]) Clone() Table[K, V] {
 // SlotAt returns the key and value at raw slot index i if occupied, covering
 // all slots in [0, Cap()) including key 0.
 func (t *Table[K, V]) SlotAt(i int) (K, V, bool) {
-	if i < 0 || i >= len(t.keys) || t.used[uint(i)>>6]&(uint64(1)<<(uint(i)&63)) == 0 {
+	if i < 0 || i >= len(t.entries) || t.used[uint(i)>>6]&(uint64(1)<<(uint(i)&63)) == 0 {
 		var zk K
 		var zv V
 		return zk, zv, false
 	}
-	return t.keys[i], t.vals[i], true
+	e := t.entries[i]
+	return e.key, e.val, true
 }
 
 // Reset removes all entries while retaining backing slice capacity for
@@ -311,7 +311,7 @@ func (t *Table[K, V]) Reset() {
 		return
 	}
 	clear(t.used)
-	clear(t.vals)
+	clear(t.entries)
 	t.len = 0
 }
 
@@ -326,7 +326,7 @@ func (t *Table[K, V]) Reserve(n int) {
 		return
 	}
 	want := capForHint(n)
-	if want > len(t.keys) {
+	if want > len(t.entries) {
 		t.grow(want)
 	}
 }
@@ -341,7 +341,8 @@ func (t *Table[K, V]) Range(fn func(K, V) bool) {
 		base := wi << 6
 		for w != 0 {
 			idx := base + bits.TrailingZeros64(w)
-			if !fn(t.keys[idx], t.vals[idx]) {
+			e := t.entries[idx]
+			if !fn(e.key, e.val) {
 				return
 			}
 			w &= w - 1
@@ -356,8 +357,7 @@ func (t *Table[K, V]) insertUnique(k K, v V) {
 		idx = (idx + 1) & mask
 	}
 	t.used[idx>>6] |= uint64(1) << (idx & 63)
-	t.keys[idx] = k
-	t.vals[idx] = v
+	t.entries[idx] = tableEntry[K, V]{key: k, val: v}
 	t.len++
 }
 
@@ -365,16 +365,14 @@ func (t *Table[K, V]) grow(newCap int) {
 	if newCap < minCap {
 		newCap = minCap
 	}
-	if newCap > math.MaxInt/2 && len(t.keys) >= newCap {
+	if newCap > math.MaxInt/2 && len(t.entries) >= newCap {
 		panic("flatmap: table capacity overflow")
 	}
-	oldKeys := t.keys
-	oldVals := t.vals
+	oldEntries := t.entries
 	oldUsed := t.used
 	oldLen := t.len
 
-	t.keys = make([]K, newCap)
-	t.vals = make([]V, newCap)
+	t.entries = make([]tableEntry[K, V], newCap)
 	t.used = make([]uint64, (newCap+63)>>6)
 	t.mask = uint64(newCap - 1)
 	t.len = 0
@@ -387,7 +385,8 @@ func (t *Table[K, V]) grow(newCap int) {
 		base := wi << 6
 		for w != 0 {
 			idx := base + bits.TrailingZeros64(w)
-			t.insertUnique(oldKeys[idx], oldVals[idx])
+			e := oldEntries[idx]
+			t.insertUnique(e.key, e.val)
 			w &= w - 1
 		}
 	}

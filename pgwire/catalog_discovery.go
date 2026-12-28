@@ -45,75 +45,78 @@ type discoveryShape struct {
 	uniqueOnly bool
 }
 
+const (
+	dValEmpty        = ""
+	dValZero         = "0"
+	dValNegOne       = "-1"
+	dValOne          = "1"
+	dValThree        = "3"
+	dValFour         = "4"
+	dValTrue         = "t"
+	dValFalse        = "f"
+	dValPublic       = "public"
+	dValPublicArray  = "{public}"
+	dValTable        = "TABLE"
+	dValRelKindR     = "r"
+	dValPersistenceP = "p"
+	dValIndexTypeI   = "i"
+	dValOnActionA    = "a"
+	dValMatchTypeS   = "s"
+	dValB            = "b"
+	dValUTC          = "UTC"
+	dValExact        = "exact"
+	dValJSON         = "json"
+	dValJSONOID      = "114"
+	dValSchemaOID    = "2200"
+	dValAMID         = "9000"
+	dValBool         = "bool"
+	dValInt8         = "int8"
+	dValInt4         = "int4"
+	dValText         = "text"
+	dValNumeric      = "numeric"
+	dValOIDBool      = "16"
+	dValOIDInt8      = "20"
+	dValOIDInt4      = "23"
+	dValOIDText      = "25"
+	dValOIDNumeric   = "1700"
+)
+
 var (
-	dPtrEmpty        = strPtr("")
-	dPtrZero         = strPtr("0")
-	dPtrNegOne       = strPtr("-1")
-	dPtrOne          = strPtr("1")
-	dPtrThree        = strPtr("3")
-	dPtrFour         = strPtr("4")
-	dPtrTrue         = strPtr("t")
-	dPtrFalse        = strPtr("f")
-	dPtrPublic       = strPtr("public")
-	dPtrPublicArray  = strPtr("{public}")
-	dPtrTable        = strPtr("TABLE")
-	dPtrRelKindR     = strPtr("r")
-	dPtrPersistenceP = strPtr("p")
-	dPtrIndexTypeI   = strPtr("i")
-	dPtrOnActionA    = strPtr("a")
-	dPtrMatchTypeS   = strPtr("s")
-	dPtrB            = strPtr("b")
-	dPtrUTC          = strPtr("UTC")
-	dPtrExact        = strPtr("exact")
-	dPtrJSON         = strPtr("json")
-	dPtrJSONOID      = strPtr("114")
-	dPtrSchemaOID    = strPtr("2200")
-	dPtrAMID         = strPtr("9000")
-	dPtrBool         = strPtr("bool")
-	dPtrInt8         = strPtr("int8")
-	dPtrInt4         = strPtr("int4")
-	dPtrText         = strPtr("text")
-	dPtrNumeric      = strPtr("numeric")
-	dPtrOIDBool      = strPtr("16")
-	dPtrOIDInt8      = strPtr("20")
-	dPtrOIDInt4      = strPtr("23")
-	dPtrOIDText      = strPtr("25")
-	dPtrOIDNumeric   = strPtr("1700")
-	dPtrSmallInts    = func() [65]*string {
-		var a [65]*string
+	dSmallInts = func() [65]string {
+		var a [65]string
 		for i := range a {
-			a[i] = strPtr(strconv.Itoa(i))
+			a[i] = strconv.Itoa(i)
 		}
 		return a
 	}()
-	dPtrBracedInts = func() [65]*string {
-		var a [65]*string
+	dBracedInts = func() [65]string {
+		var a [65]string
 		for i := range a {
-			a[i] = strPtr("{" + strconv.Itoa(i) + "}")
+			a[i] = "{" + strconv.Itoa(i) + "}"
 		}
 		return a
 	}()
 )
 
-func dSmallIntPtr(n int) *string {
-	if n >= 0 && n < len(dPtrSmallInts) {
-		return dPtrSmallInts[n]
+func dSmallIntVal(n int) string {
+	if n >= 0 && n < len(dSmallInts) {
+		return dSmallInts[n]
 	}
-	return strPtr(strconv.Itoa(n))
+	return strconv.Itoa(n)
 }
 
-func dBracedIntPtr(n int) *string {
-	if n >= 0 && n < len(dPtrBracedInts) {
-		return dPtrBracedInts[n]
+func dBracedIntVal(n int) string {
+	if n >= 0 && n < len(dBracedInts) {
+		return dBracedInts[n]
 	}
-	return strPtr("{" + strconv.Itoa(n) + "}")
+	return "{" + strconv.Itoa(n) + "}"
 }
 
-func dBoolPtr(b bool) *string {
+func dBoolVal(b bool) string {
 	if b {
-		return dPtrTrue
+		return dValTrue
 	}
-	return dPtrFalse
+	return dValFalse
 }
 
 func (s *discoveryShape) slot(name string) int {
@@ -708,100 +711,102 @@ func (shape *discoveryShape) resultColumns() []column {
 func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer) (*fixedResult, error) {
 	cols := shape.resultCols
 	ncols := len(cols)
-	var rows [][]*string
+	rows := fixedRows{ncols: ncols}
 	var buildErr error
 	var totalBytes int64
-	addRow := func(row []*string) bool {
-		if buildErr != nil {
-			return false
+	newRow := func() int {
+		if buildErr != nil || ncols == 0 {
+			return -1
 		}
 		if err := s.cancellationError(); err != nil {
 			buildErr = err
+			return -1
+		}
+		if s.server.opts.MaxResultRows >= 0 && rows.nrows >= s.server.opts.MaxResultRows {
+			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
+			return -1
+		}
+		return rows.addBlankRow()
+	}
+	finishRow := func(base int) bool {
+		if buildErr != nil {
 			return false
 		}
 		charge := int64(24 + ncols*16)
-		for _, v := range row {
-			if v != nil {
-				charge += int64(len(*v))
+		for i := range ncols {
+			if rows.isValid(base + i) {
+				charge += int64(len(rows.vals[base+i]))
 			}
 		}
-		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes) {
+		if s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes {
+			rows.discardLastRow()
 			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
 			return false
 		}
 		totalBytes += charge
-		rows = append(rows, row)
 		return true
 	}
-	set := func(row []*string, slot int, val *string) {
-		if slot >= 0 {
-			row[slot] = val
-		}
-	}
-	var rowSlab []*string
-	newRow := func() []*string {
-		if ncols == 0 {
-			return nil
-		}
-		if len(rowSlab) < ncols {
-			batch := max(len(a.tables), 16)
-			rowSlab = make([]*string, ncols*batch)
-		}
-		r := rowSlab[:ncols:ncols]
-		rowSlab = rowSlab[ncols:]
-		return r
-	}
-	ownerPtr := strPtr(a.user)
-	dbPtr := strPtr(a.database)
+	ownerStr := a.user
+	dbStr := a.database
 
 	switch shape.Name {
 	case "GoLand search path":
-		r := newRow()
-		set(r, shape.slot("a"), dbPtr)
-		set(r, shape.slot("b"), dPtrPublicArray)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("a"), dbStr)
+			rows.set(r, shape.slot("b"), dValPublicArray)
+			finishRow(r)
+		}
 	case "ServerStartupTime":
-		r := newRow()
-		set(r, shape.slot("startup_time"), strPtr(strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10)))
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("startup_time"), strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10))
+			finishRow(r)
+		}
 	case "IsSuperUser":
-		r := newRow()
-		set(r, shape.slot("usesuper"), dPtrFalse)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("usesuper"), dValFalse)
+			finishRow(r)
+		}
 	case "ListDatabases":
-		r := newRow()
-		set(r, shape.slot("id"), dPtrOne)
-		set(r, shape.slot("name"), dbPtr)
-		set(r, shape.slot("is_template"), dPtrFalse)
-		set(r, shape.slot("allow_connections"), dPtrTrue)
-		set(r, shape.slot("owner"), ownerPtr)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("id"), dValOne)
+			rows.set(r, shape.slot("name"), dbStr)
+			rows.set(r, shape.slot("is_template"), dValFalse)
+			rows.set(r, shape.slot("allow_connections"), dValTrue)
+			rows.set(r, shape.slot("owner"), ownerStr)
+			finishRow(r)
+		}
 	case "ListSchemas":
-		r := newRow()
-		set(r, shape.slot("id"), dPtrSchemaOID)
-		set(r, shape.slot("name"), dPtrPublic)
-		set(r, shape.slot("owner"), ownerPtr)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("id"), dValSchemaOID)
+			rows.set(r, shape.slot("name"), dValPublic)
+			rows.set(r, shape.slot("owner"), ownerStr)
+			finishRow(r)
+		}
 	case "StateNumber", "CurrentXid":
-		addRow(newRow())
+		if r := newRow(); r >= 0 {
+			finishRow(r)
+		}
 	case "RetrieveTimeZones":
-		r := newRow()
-		set(r, shape.slot("name"), dPtrUTC)
-		set(r, shape.slot("is_dst"), dPtrFalse)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("name"), dValUTC)
+			rows.set(r, shape.slot("is_dst"), dValFalse)
+			finishRow(r)
+		}
 	case "RetrieveAccessMethods":
-		r := newRow()
-		set(r, shape.slot("access_method_id"), dPtrAMID)
-		set(r, shape.slot("access_method_name"), dPtrExact)
-		set(r, shape.slot("access_method_type"), dPtrIndexTypeI)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("access_method_id"), dValAMID)
+			rows.set(r, shape.slot("access_method_name"), dValExact)
+			rows.set(r, shape.slot("access_method_type"), dValIndexTypeI)
+			finishRow(r)
+		}
 	case "RetrieveExistentAccessMethods":
-		r := newRow()
-		set(r, shape.slot("oid"), dPtrAMID)
-		addRow(r)
+		if r := newRow(); r >= 0 {
+			rows.set(r, shape.slot("oid"), dValAMID)
+			finishRow(r)
+		}
 	case "RetrieveExistentTables":
 		sOID := shape.slot("oid")
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
@@ -809,8 +814,11 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			}
 			oid, _ := a.oidByName(t.Name)
 			r := newRow()
-			set(r, sOID, strPtr(strconv.FormatUint(uint64(oid), 10)))
-			if !addRow(r) {
+			if r < 0 {
+				break
+			}
+			rows.set(r, sOID, strconv.FormatUint(uint64(oid), 10))
+			if !finishRow(r) {
 				break
 			}
 		}
@@ -824,7 +832,7 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 		sPart := shape.slot("is_partition")
 		sAM := shape.slot("am_id")
 		sOwner := shape.slot("owner")
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
@@ -832,16 +840,19 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			}
 			oid, _ := a.oidByName(t.Name)
 			r := newRow()
-			set(r, sKind, dPtrRelKindR)
-			set(r, sName, strPtr(t.Name))
-			set(r, sID, strPtr(strconv.FormatUint(uint64(oid), 10)))
-			set(r, sWithOIDs, dPtrFalse)
-			set(r, sTS, dPtrZero)
-			set(r, sPers, dPtrPersistenceP)
-			set(r, sPart, dPtrFalse)
-			set(r, sAM, dPtrZero)
-			set(r, sOwner, ownerPtr)
-			if !addRow(r) {
+			if r < 0 {
+				break
+			}
+			rows.set(r, sKind, dValRelKindR)
+			rows.set(r, sName, t.Name)
+			rows.set(r, sID, strconv.FormatUint(uint64(oid), 10))
+			rows.set(r, sWithOIDs, dValFalse)
+			rows.set(r, sTS, dValZero)
+			rows.set(r, sPers, dValPersistenceP)
+			rows.set(r, sPart, dValFalse)
+			rows.set(r, sAM, dValZero)
+			rows.set(r, sOwner, ownerStr)
+			if !finishRow(r) {
 				break
 			}
 		}
@@ -850,7 +861,7 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 		sSchema := shape.slot("schemaid")
 		sKind := shape.slot("kind")
 		sName := shape.slot("name")
-		rows = make([][]*string, 0, len(a.tables))
+		rows.reserve(len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
@@ -858,11 +869,14 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			}
 			oid, _ := a.oidByName(t.Name)
 			r := newRow()
-			set(r, sOID, strPtr(strconv.FormatUint(uint64(oid), 10)))
-			set(r, sSchema, dPtrSchemaOID)
-			set(r, sKind, dPtrRelKindR)
-			set(r, sName, strPtr(t.Name))
-			if !addRow(r) {
+			if r < 0 {
+				break
+			}
+			rows.set(r, sOID, strconv.FormatUint(uint64(oid), 10))
+			rows.set(r, sSchema, dValSchemaOID)
+			rows.set(r, sKind, dValRelKindR)
+			rows.set(r, sName, t.Name)
+			if !finishRow(r) {
 				break
 			}
 		}
@@ -884,38 +898,63 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 		sKind := shape.slot("kind")
 		sPos := shape.slot("position")
 		sName := shape.slot("name")
+		colHint := 0
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if f.includes(t.Name) {
+				// discoveryColumnsVisit always appends /$doc (and PK when absent).
+				n := len(t.Columns) + 1
+				if t.PrimaryKey != "" {
+					foundPK := false
+					for ci := range t.Columns {
+						if t.Columns[ci].Path == t.PrimaryKey {
+							foundPK = true
+							break
+						}
+					}
+					if !foundPK {
+						n++
+					}
+				}
+				colHint += n
+			}
+		}
+		rows.reserve(colHint)
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
 			oid, _ := a.oidByName(t.Name)
-			idPtr := strPtr(strconv.FormatUint(uint64(oid), 10))
+			idStr := strconv.FormatUint(uint64(oid), 10)
 			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
 				if buildErr != nil {
 					return
 				}
-				posPtr := dSmallIntPtr(pos)
-				namePtr := strPtr(pointerDisplayName(path))
 				r := newRow()
-				set(r, sTableID, idPtr)
-				set(r, sColPos, posPtr)
-				set(r, sColName, namePtr)
-				set(r, sTypeMod, dPtrNegOne)
-				set(r, sDims, dPtrZero)
-				set(r, sTypeSpec, dPtrJSON)
-				set(r, sTypeID, dPtrJSONOID)
-				set(r, sMandatory, dBoolPtr(required && types&sqlast.TypeNull == 0))
-				set(r, sInherited, dPtrFalse)
-				set(r, sDropped, dPtrFalse)
-				set(r, sIdent, dPtrEmpty)
-				set(r, sGen, dPtrEmpty)
-				set(r, sSchema, dPtrSchemaOID)
-				set(r, sMajor, idPtr)
-				set(r, sKind, dPtrRelKindR)
-				set(r, sPos, posPtr)
-				set(r, sName, namePtr)
-				addRow(r)
+				if r < 0 {
+					return
+				}
+				posStr := dSmallIntVal(pos)
+				nameStr := pointerDisplayName(path)
+				rows.set(r, sTableID, idStr)
+				rows.set(r, sColPos, posStr)
+				rows.set(r, sColName, nameStr)
+				rows.set(r, sTypeMod, dValNegOne)
+				rows.set(r, sDims, dValZero)
+				rows.set(r, sTypeSpec, dValJSON)
+				rows.set(r, sTypeID, dValJSONOID)
+				rows.set(r, sMandatory, dBoolVal(required && types&sqlast.TypeNull == 0))
+				rows.set(r, sInherited, dValFalse)
+				rows.set(r, sDropped, dValFalse)
+				rows.set(r, sIdent, dValEmpty)
+				rows.set(r, sGen, dValEmpty)
+				rows.set(r, sSchema, dValSchemaOID)
+				rows.set(r, sMajor, idStr)
+				rows.set(r, sKind, dValRelKindR)
+				rows.set(r, sPos, posStr)
+				rows.set(r, sName, nameStr)
+				finishRow(r)
 			})
 			if buildErr != nil {
 				break
@@ -952,91 +991,108 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 		sOnUpd := shape.slot("on_update")
 		sOnDel := shape.slot("on_delete")
 		sMatch := shape.slot("match_type")
-		emitIndex := func(t *sqldriver.TableInfo, idPtr *string, name string, paths []string, unique, primary bool) {
+		emitIndex := func(t *sqldriver.TableInfo, idStr string, name string, paths []string, unique, primary bool) {
 			if buildErr != nil {
 				return
 			}
-			indexIDPtr := strPtr(strconv.FormatUint(uint64(s.server.discoveryOID("index\x00"+t.Name+"\x00"+name)), 10))
+			indexIDStr := strconv.FormatUint(uint64(s.server.discoveryOID("index\x00"+t.Name+"\x00"+name)), 10)
 			switch shape.Name {
 			case "RetrieveExistentIndices":
-				r := newRow()
-				set(r, sIdxRelID, indexIDPtr)
-				addRow(r)
+				if r := newRow(); r >= 0 {
+					rows.set(r, sIdxRelID, indexIDStr)
+					finishRow(r)
+				}
 			case "RetrieveIndices":
-				r := newRow()
-				set(r, sTableID, idPtr)
-				set(r, sTableKind, dPtrRelKindR)
-				set(r, sIdxName, strPtr(name))
-				set(r, sIdxID, indexIDPtr)
-				set(r, sUnique, dBoolPtr(unique))
-				set(r, sPrimary, dBoolPtr(primary))
-				set(r, sNulls, dPtrFalse)
-				set(r, sTS, dPtrZero)
-				set(r, sAM, dPtrAMID)
-				addRow(r)
+				if r := newRow(); r >= 0 {
+					rows.set(r, sTableID, idStr)
+					rows.set(r, sTableKind, dValRelKindR)
+					rows.set(r, sIdxName, name)
+					rows.set(r, sIdxID, indexIDStr)
+					rows.set(r, sUnique, dBoolVal(unique))
+					rows.set(r, sPrimary, dBoolVal(primary))
+					rows.set(r, sNulls, dValFalse)
+					rows.set(r, sTS, dValZero)
+					rows.set(r, sAM, dValAMID)
+					finishRow(r)
+				}
 			case "RetrieveIndexColumns":
 				for k, path := range paths {
 					if pos := discoveryColumnPosition(t, path); pos > 0 {
 						r := newRow()
-						set(r, sIdxID, indexIDPtr)
-						set(r, sColIdx, dSmallIntPtr(k+1))
-						set(r, sInKey, dPtrTrue)
-						set(r, sColPos, dSmallIntPtr(pos))
-						set(r, sColOpts, dPtrZero)
-						set(r, sCanOrder, dPtrFalse)
-						if !addRow(r) {
+						if r < 0 {
+							return
+						}
+						rows.set(r, sIdxID, indexIDStr)
+						rows.set(r, sColIdx, dSmallIntVal(k+1))
+						rows.set(r, sInKey, dValTrue)
+						rows.set(r, sColPos, dSmallIntVal(pos))
+						rows.set(r, sColOpts, dValZero)
+						rows.set(r, sCanOrder, dValFalse)
+						if !finishRow(r) {
 							return
 						}
 					}
 				}
 			case "RetrieveExistentConstraints":
 				if primary {
-					r := newRow()
-					set(r, sOID, indexIDPtr)
-					addRow(r)
+					if r := newRow(); r >= 0 {
+						rows.set(r, sOID, indexIDStr)
+						finishRow(r)
+					}
 				}
 			case "RetrieveConstraints":
 				if primary {
-					pos := discoveryColumnPosition(t, t.PrimaryKey)
-					r := newRow()
-					set(r, sTableID, idPtr)
-					set(r, sTableKind, dPtrRelKindR)
-					set(r, sConID, indexIDPtr)
-					set(r, sConName, strPtr(name))
-					set(r, sConKind, dPtrPersistenceP)
-					set(r, sConCols, dBracedIntPtr(pos))
-					set(r, sIdxID, indexIDPtr)
-					set(r, sRefTable, dPtrZero)
-					set(r, sDefer, dPtrFalse)
-					set(r, sInitDef, dPtrFalse)
-					set(r, sNotEnf, dPtrFalse)
-					set(r, sNotVal, dPtrFalse)
-					set(r, sPeriod, dPtrFalse)
-					set(r, sNoInh, dPtrTrue)
-					set(r, sOnUpd, dPtrOnActionA)
-					set(r, sOnDel, dPtrOnActionA)
-					set(r, sMatch, dPtrMatchTypeS)
-					addRow(r)
+					if r := newRow(); r >= 0 {
+						pos := discoveryColumnPosition(t, t.PrimaryKey)
+						rows.set(r, sTableID, idStr)
+						rows.set(r, sTableKind, dValRelKindR)
+						rows.set(r, sConID, indexIDStr)
+						rows.set(r, sConName, name)
+						rows.set(r, sConKind, dValPersistenceP)
+						rows.set(r, sConCols, dBracedIntVal(pos))
+						rows.set(r, sIdxID, indexIDStr)
+						rows.set(r, sRefTable, dValZero)
+						rows.set(r, sDefer, dValFalse)
+						rows.set(r, sInitDef, dValFalse)
+						rows.set(r, sNotEnf, dValFalse)
+						rows.set(r, sNotVal, dValFalse)
+						rows.set(r, sPeriod, dValFalse)
+						rows.set(r, sNoInh, dValTrue)
+						rows.set(r, sOnUpd, dValOnActionA)
+						rows.set(r, sOnDel, dValOnActionA)
+						rows.set(r, sMatch, dValMatchTypeS)
+						finishRow(r)
+					}
 				}
 			}
 		}
 		var pkPath [1]string
+		idxHint := 0
+		for ti := range a.tables {
+			if f.includes(a.tables[ti].Name) {
+				idxHint++
+				if shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints" {
+					idxHint += len(a.tables[ti].Indexes)
+				}
+			}
+		}
+		rows.reserve(idxHint)
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
 			oid, _ := a.oidByName(t.Name)
-			idPtr := strPtr(strconv.FormatUint(uint64(oid), 10))
+			idStr := strconv.FormatUint(uint64(oid), 10)
 			pkPath[0] = t.PrimaryKey
-			emitIndex(t, idPtr, t.Name+"_pkey", pkPath[:], true, true)
+			emitIndex(t, idStr, t.Name+"_pkey", pkPath[:], true, true)
 			if buildErr != nil {
 				break
 			}
 			if shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints" {
 				for ii := range t.Indexes {
 					idx := &t.Indexes[ii]
-					emitIndex(t, idPtr, idx.Name, idx.Paths, idx.Unique, false)
+					emitIndex(t, idStr, idx.Name, idx.Paths, idx.Unique, false)
 					if buildErr != nil {
 						break
 					}

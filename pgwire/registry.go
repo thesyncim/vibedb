@@ -197,7 +197,7 @@ type BackendSettingCatalog interface {
 
 // buildSettingsRows serves pg_settings: one row per parameter with the
 // session's value in the setting's base unit and the source it came from.
-func (s *session) buildSettingsRows() ([]column, [][]*string) {
+func (s *session) buildSettingsRows() ([]column, fixedRows) {
 	cols := textCols("name", "setting", "unit", "category", "short_desc", "extra_desc",
 		"context", "vartype", "source", "min_val", "max_val", "enumvals",
 		"boot_val", "reset_val", "sourcefile", "sourceline", "pending_restart")
@@ -269,25 +269,27 @@ func (s *session) paramSource(name string, p *parameter) settings.Source {
 // per (database, role) scope with its name=value list. vibedb's catalog has no
 // object identifiers, so setdatabase and setrole carry names; an empty name
 // means every database or every role, where PostgreSQL stores OID 0.
-func (s *session) buildDBRoleSettingRows() ([]column, [][]*string, error) {
+func (s *session) buildDBRoleSettingRows() ([]column, fixedRows, error) {
 	cols := textCols("setdatabase", "setrole", "setconfig")
 	provider, ok := s.sql.(BackendSettingCatalog)
 	if !ok {
-		return cols, nil, nil
+		return cols, fixedRows{ncols: len(cols)}, nil
 	}
 	catalog, err := provider.SettingCatalog(s.operationContext())
 	if err != nil {
-		return nil, nil, err
+		return nil, fixedRows{}, err
 	}
-	rows := make([][]*string, 0, len(catalog.DBRole))
+	b := newCatalogRowBuilder(len(cols), len(catalog.DBRole))
 	for _, row := range catalog.DBRole {
 		items := make([]string, len(row.Config))
 		for i, e := range row.Config {
 			items[i] = quoteArrayElement(e.Name + "=" + e.Value)
 		}
-		rows = append(rows, []*string{strPtr(row.Database), strPtr(row.Role), strPtr("{" + strings.Join(items, ",") + "}")})
+		b.add(row.Database)
+		b.add(row.Role)
+		b.add("{" + strings.Join(items, ",") + "}")
 	}
-	return cols, rows, nil
+	return cols, b.materialize(), nil
 }
 
 // quoteArrayElement renders one text[] element in PostgreSQL's array output.
