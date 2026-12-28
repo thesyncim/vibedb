@@ -57,6 +57,10 @@ type HyperConfig struct {
 	Workers int
 	// Seed optionally overrides the hash seed (0 defaults to hyperDefaultSeed).
 	Seed uint64
+	// Yield optionally checks for waiting higher-priority requests between
+	// radix partitions and morsels. Nil disables yielding with zero overhead.
+	// CooperativeYield is safe for concurrent use by parallel workers.
+	Yield *CooperativeYield
 }
 
 func (c HyperConfig) normalize(totalRows int) (threshold, radixBits, workers int, seed uint64) {
@@ -171,6 +175,7 @@ func (rb *hyperRadixBuf) partitionJoin(
 	radixBits int,
 	workers int,
 	seed uint64,
+	yield *CooperativeYield,
 ) {
 	n := len(keys)
 	parts := 1 << radixBits
@@ -215,6 +220,9 @@ func (rb *hyperRadixBuf) partitionJoin(
 	}
 
 	// Prefix sum into global offsets and strictly disjoint per-worker cursors.
+	if yield != nil {
+		yield.Check()
+	}
 	off := 0
 	for p := range parts {
 		rb.offsets[p] = off
@@ -290,6 +298,7 @@ func (rb *hyperRadixBuf) partitionAgg(
 	radixBits int,
 	workers int,
 	seed uint64,
+	yield *CooperativeYield,
 ) {
 	n := len(keys)
 	parts := 1 << radixBits
@@ -332,6 +341,9 @@ func (rb *hyperRadixBuf) partitionAgg(
 		wg.Wait()
 	}
 
+	if yield != nil {
+		yield.Check()
+	}
 	off := 0
 	for p := range parts {
 		rb.offsets[p] = off
