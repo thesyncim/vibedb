@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -21,33 +22,57 @@ var errStopTableScan = errors.New("gateway: table scan stopped")
 
 // clone detaches a visited row from the page that holds it.
 func (r distributedCandidateRow) clone() distributedCandidateRow {
-	r.key, r.doc = bytes.Clone(r.key), bytes.Clone(r.doc)
+	key := bytes.Clone(r.key)
+	var pk []byte
+	if len(r.pk) > 0 {
+		if off := len(key) - len(r.pk); off >= 0 && bytes.Equal(key[off:], r.pk) {
+			pk = key[off:]
+		} else {
+			pk = bytes.Clone(r.pk)
+		}
+	}
+	r.key, r.pk, r.doc = key, pk, bytes.Clone(r.doc)
 	return r
 }
 
 // tableRowKeys rebuilds stored row keys from the contract keys a table scan
-// delivers, in one reused buffer.
+// delivers, in one reused buffer backed by inline arrays for common keys.
 type tableRowKeys struct {
-	prefix []byte // table, NUL, NUL
-	key    []byte
-	table  int // len(table)
+	prefix    []byte // table, NUL, NUL
+	key       []byte
+	table     int // len(table)
+	prefixBuf [256]byte
+	keyBuf    [256]byte
 }
 
-func newTableRowKeys(table string) tableRowKeys {
-	return tableRowKeys{prefix: append(append([]byte(nil), table...), 0, 0), table: len(table)}
+func (k *tableRowKeys) init(table string) {
+	k.table = len(table)
+	k.prefix = append(append(k.prefixBuf[:0], table...), 0, 0)
+	k.key = k.keyBuf[:0]
 }
 
-// row returns batch row i as a candidate row whose key is borrowed until
-// the next call.
+func (k *tableRowKeys) resetForPool() bool {
+	k.prefix = memlife.ReuseBytes(k.prefix, 4096)
+	k.key = memlife.ReuseBytes(k.key, 4096)
+	k.table = 0
+	return true
+}
+
+var tableRowKeysPool = memlife.NewPool(nil, (*tableRowKeys).resetForPool)
+
+// row returns batch row i as a candidate row whose key and pk are borrowed
+// until the next call.
 func (k *tableRowKeys) row(group uint64, b *tableaccess.RowBatch, i int) distributedCandidateRow {
 	k.key = append(append(k.key[:0], k.prefix...), b.Key(i)...)
-	return distributedCandidateRow{groupID: group, key: k.key, pk: string(k.key[k.table+1:]), doc: b.Doc(i)}
+	return distributedCandidateRow{groupID: group, key: k.key, pk: k.key[k.table+1:], doc: b.Doc(i)}
 }
 
 // forEachTableRow visits every row of table visible to the transaction.
-// The row's key and doc are borrowed until fn returns.
+// The row's key, pk, and doc are borrowed until fn returns.
 func (s *DistributedTxSession) forEachTableRow(ctx context.Context, snap *Snapshot, table string, fn func(row distributedCandidateRow) error) error {
-	keys := newTableRowKeys(table)
+	keys := tableRowKeysPool.Get()
+	defer tableRowKeysPool.Put(keys)
+	keys.init(table)
 	return s.scanTable(ctx, snap, table, nil, func(group uint64, _ int, b *tableaccess.RowBatch) error {
 		for i := range b.Len() {
 			if err := fn(keys.row(group, b, i)); err != nil {
@@ -83,7 +108,9 @@ func (s *DistributedTxSession) forEachDMLTarget(
 	args []any,
 	visit func(row distributedCandidateRow) error,
 ) error {
-	keys := newTableRowKeys(table)
+	keys := tableRowKeysPool.Get()
+	defer tableRowKeysPool.Put(keys)
+	keys.init(table)
 	var (
 		push   *tableaccess.Pushdown
 		filter *query.Filter
@@ -110,7 +137,7 @@ func (s *DistributedTxSession) forEachDMLTarget(
 			// before the next, so group is still the batch's.
 			filter, err = dml.Filter(exec, args, func(pk, doc []byte) error {
 				keys.key = append(append(keys.key[:0], keys.prefix[:keys.table+1]...), pk...)
-				return visit(distributedCandidateRow{groupID: group, key: keys.key, pk: string(pk), doc: doc})
+				return visit(distributedCandidateRow{groupID: group, key: keys.key, pk: keys.key[keys.table+1:], doc: doc})
 			})
 			if err != nil {
 				return err
@@ -183,7 +210,9 @@ func (s *DistributedTxSession) collectTableRows(ctx context.Context, snap *Snaps
 		rows   []distributedCandidateRow
 		shards []int
 	)
-	keys := newTableRowKeys(table)
+	keys := tableRowKeysPool.Get()
+	defer tableRowKeysPool.Put(keys)
+	keys.init(table)
 	err := s.scanTable(ctx, snap, table, nil, func(group uint64, shard int, b *tableaccess.RowBatch) error {
 		for i := range b.Len() {
 			rows = append(rows, keys.row(group, b, i).clone())

@@ -250,6 +250,8 @@ func (s *MergeSource) updated(cp *mergeClausePlan, doc, old []byte) ([]byte, err
 	return doc, s.meta.validateRowChecks(doc, !s.triggers, s.env)
 }
 
+var mergeZeroKey = []byte("0")
+
 // assign evaluates an UPDATE clause's SET list.
 func (s *MergeSource) assign(cl *sqlast.MergeWhenClause, cp *mergeClausePlan, old, source []byte) ([]byte, error) {
 	s.patches = s.patches[:0]
@@ -264,10 +266,10 @@ func (s *MergeSource) assign(cl *sqlast.MergeWhenClause, cp *mergeClausePlan, ol
 				return nil, err
 			}
 		}
-		if _, err := s.target.Put([]byte("0"), old); err != nil {
+		if _, err := s.target.Put(mergeZeroKey, old); err != nil {
 			return nil, err
 		}
-		if _, err := s.source.Put([]byte("0"), source); err != nil {
+		if _, err := s.source.Put(mergeZeroKey, source); err != nil {
 			return nil, err
 		}
 		cursor, err := s.project(cl, cp, query.FromDatabase(s.pair.Snapshot(), s.Plan.targetAlias))

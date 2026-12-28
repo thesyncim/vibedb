@@ -67,7 +67,7 @@ func (s *DistributedTxSession) runMerge(
 		Plan: plan.shared, Args: args, Rows: rows, Exec: execOpts, Canonical: true,
 		Target: func(visit func(key, doc []byte) error) error {
 			for i := range target {
-				if err := visit([]byte(target[i].contractKey()), target[i].doc); err != nil {
+				if err := visit(target[i].contractKey(), target[i].doc); err != nil {
 					return err
 				}
 			}
@@ -113,7 +113,7 @@ func (s *DistributedTxSession) runMerge(
 }
 
 // contractKey is the row's key in the table access contract.
-func (r *distributedCandidateRow) contractKey() string { return r.pk[1:] }
+func (r *distributedCandidateRow) contractKey() []byte { return r.pk[1:] }
 
 // mergeForeignKeys checks and carries out the foreign keys of the rows a
 // MERGE wrote.

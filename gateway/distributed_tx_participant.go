@@ -71,6 +71,57 @@ func (a *ShardParticipantAdapter) ReadMVCC(
 	return a.Store.ReadMVCC(ctx, groupID, key, cut, readerTxnID)
 }
 
+// ReadMVCCBatchInto implements distributedtxn.ParticipantBatchScratchReader,
+// forwarding to the wrapped store when supported and honoring OnReadMVCC hooks.
+func (a *ShardParticipantAdapter) ReadMVCCBatchInto(
+	ctx context.Context,
+	groupID uint64,
+	keys [][]byte,
+	cut hlc.ReadCut,
+	readerTxnID uint64,
+	scratch *distributedtxn.ScanScratch,
+) ([]distributedtxn.ParticipantReadResult, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if a.OnReadMVCC == nil {
+		if br, ok := a.Store.(distributedtxn.ParticipantBatchScratchReader); ok {
+			return br.ReadMVCCBatchInto(ctx, groupID, keys, cut, readerTxnID, scratch)
+		}
+		if br, ok := a.Store.(distributedtxn.ParticipantBatchReader); ok {
+			res, err := br.ReadMVCCBatch(ctx, groupID, keys, cut, readerTxnID)
+			if err != nil || scratch == nil {
+				return res, err
+			}
+			out := scratch.AllocBatchResults(len(res))
+			for i, r := range res {
+				if r.Found && len(r.Value) > 0 {
+					r.Value = scratch.AppendValue(r.Value)
+				}
+				out[i] = r
+			}
+			return out, nil
+		}
+	}
+	var out []distributedtxn.ParticipantReadResult
+	if scratch != nil {
+		out = scratch.AllocBatchResults(len(keys))
+	} else {
+		out = make([]distributedtxn.ParticipantReadResult, len(keys))
+	}
+	for i, key := range keys {
+		res, err := a.ReadMVCC(ctx, groupID, key, cut, readerTxnID)
+		if err != nil {
+			return nil, err
+		}
+		if scratch != nil && res.Found && len(res.Value) > 0 {
+			res.Value = scratch.AppendValue(res.Value)
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
 // StageIntents implements distributedtxn.ParticipantStore.
 func (a *ShardParticipantAdapter) StageIntents(
 	ctx context.Context,

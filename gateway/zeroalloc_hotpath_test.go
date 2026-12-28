@@ -13,10 +13,11 @@ import (
 )
 
 func TestZeroAllocHotPathEdgeCases(t *testing.T) {
-	// formatReturningDocID must match fmt.Sprintf("%08d", i) for all boundary values.
+	// appendReturningDocID must match fmt.Sprintf("%08d", i) for all boundary values.
+	var idBuf [32]byte
 	for _, i := range []int{-1, 0, 1, 42, 99999999, 100000000, 1234567890} {
-		if got, want := formatReturningDocID(i), fmt.Sprintf("%08d", i); got != want {
-			t.Fatalf("formatReturningDocID(%d) = %q, want %q", i, got, want)
+		if got, want := string(appendReturningDocID(idBuf[:0], i)), fmt.Sprintf("%08d", i); got != want {
+			t.Fatalf("appendReturningDocID(%d) = %q, want %q", i, got, want)
 		}
 	}
 

@@ -541,6 +541,17 @@ type ParticipantBatchReader interface {
 	ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error)
 }
 
+// ParticipantBatchScratchReader is an optional ParticipantStore extension that
+// reads multiple keys directly into scratch so results and visible values are
+// copied at most once without per-batch or per-row heap allocations.
+//
+// Implementations must allocate the returned slice via scratch.AllocBatchResults
+// and populate each visible result's Value via scratch.AppendValue (or return
+// slices valid for the lifetime of scratch's current page).
+type ParticipantBatchScratchReader interface {
+	ReadMVCCBatchInto(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64, scratch *ScanScratch) ([]ParticipantReadResult, error)
+}
+
 // ParticipantTxnCleaner is an optional ParticipantStore extension implemented
 // by backends that retain per-transaction read-tracking state (such as SSI
 // observed snapshots) and should release it when a transaction finishes without

@@ -459,7 +459,7 @@ func childRow(group uint64, key, doc []byte, table int) distributedCandidateRow 
 		groupID: group,
 		key:     k,
 		doc:     d,
-		pk:      string(k[table+1:]),
+		pk:      k[table+1:],
 	}
 }
 

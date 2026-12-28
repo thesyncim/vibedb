@@ -605,11 +605,11 @@ func (s *postgresSession) execEphemeralUpdate(
 			if target.hasRow(pk) {
 				continue
 			}
-			candidates = append(candidates, distributedCandidateRow{pk: string(pk), doc: doc})
+			candidates = append(candidates, distributedCandidateRow{pk: bytes.Clone(pk), doc: doc})
 		}
 	}
 	for _, idx := range target.order {
-		candidates = append(candidates, distributedCandidateRow{pk: string(target.keys.get(idx)), doc: target.docAtEntry(idx)})
+		candidates = append(candidates, distributedCandidateRow{pk: bytes.Clone(target.keys.get(idx)), doc: target.docAtEntry(idx)})
 	}
 	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
@@ -665,7 +665,7 @@ func (s *postgresSession) execEphemeralUpdate(
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if string(newPK) != row.pk {
+		if !bytes.Equal(newPK, row.pk) {
 			return nil, driver.ErrUpdatePrimaryKey
 		}
 		if constraints != nil && constraints.HasSchema() {
@@ -735,11 +735,11 @@ func (s *postgresSession) execEphemeralDelete(
 			if target.hasRow(pk) {
 				continue
 			}
-			candidates = append(candidates, distributedCandidateRow{pk: string(pk), doc: doc})
+			candidates = append(candidates, distributedCandidateRow{pk: bytes.Clone(pk), doc: doc})
 		}
 	}
 	for _, idx := range target.order {
-		candidates = append(candidates, distributedCandidateRow{pk: string(target.keys.get(idx)), doc: target.docAtEntry(idx)})
+		candidates = append(candidates, distributedCandidateRow{pk: bytes.Clone(target.keys.get(idx)), doc: target.docAtEntry(idx)})
 	}
 	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
@@ -747,7 +747,7 @@ func (s *postgresSession) execEphemeralDelete(
 	}
 	var returningDocs [][]byte
 	for _, row := range matched {
-		target.deleteDoc([]byte(row.pk))
+		target.deleteDoc(row.pk)
 		if parsed.ReturnsRows() {
 			returningDocs = append(returningDocs, row.doc)
 		}

@@ -226,6 +226,14 @@ func (p *zeroAllocParticipants) ReadMVCCBatch(_ context.Context, groupID uint64,
 	return res, nil
 }
 
+func (p *zeroAllocParticipants) ReadMVCCBatchInto(_ context.Context, _ uint64, keys [][]byte, _ hlc.ReadCut, _ uint64, scratch *distributedtxn.ScanScratch) ([]distributedtxn.ParticipantReadResult, error) {
+	res := scratch.AllocBatchResults(len(keys))
+	for i := range res {
+		res[i] = distributedtxn.ParticipantReadResult{Decision: hlc.ReadVisible, Found: true}
+	}
+	return res, nil
+}
+
 func TestClusterForeignKeyBatchZeroAlloc(t *testing.T) {
 	exec, _ := buildFKTestSnapshot(t, []struct {
 		name string
