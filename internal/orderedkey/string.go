@@ -21,12 +21,20 @@ func nonASCIIOrZero(w uint64) uint64 {
 // component; embedded zero is escaped as zero-0xff. This is prefix-free and
 // preserves byte order.
 func AppendString(dst, decoded []byte, direction Direction) ([]byte, bool) {
-	return appendString(dst, decoded, direction)
+	dst, rem, start, mask, ok := appendStringFast(dst, decoded, direction)
+	if !ok || len(rem) == 0 {
+		return dst, ok
+	}
+	return appendStringTailBytes(dst, start, rem, mask)
 }
 
 // AppendStringString encodes a string without copying it to a byte slice.
 func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte, bool) {
-	return appendString(dst, decoded, direction)
+	dst, rem, start, mask, ok := appendStringFast(dst, decoded, direction)
+	if !ok || len(rem) == 0 {
+		return dst, ok
+	}
+	return appendStringTailString(dst, start, rem, mask)
 }
 
 // Constant offsets into a fixed-length window let the compiler load each
@@ -37,9 +45,10 @@ func stringWord[S ~[]byte | ~string](w S, off int) uint64 {
 		uint64(w[off+4])<<32 | uint64(w[off+5])<<40 | uint64(w[off+6])<<48 | uint64(w[off+7])<<56
 }
 
-func appendString[S []byte | string](dst []byte, decoded S, direction Direction) ([]byte, bool) {
+func appendStringFast[S []byte | string](dst []byte, decoded S, direction Direction) ([]byte, S, int, byte, bool) {
+	var zero S
 	if direction > Descending {
-		return dst, false
+		return dst, zero, 0, 0, false
 	}
 	n := len(decoded)
 	start := len(dst)
@@ -87,27 +96,41 @@ func appendString[S []byte | string](dst []byte, decoded S, direction Direction)
 		payload[i] = b ^ mask
 	}
 	binary.LittleEndian.PutUint16(out[1+n:], uint16(mask64))
-	return dst[:end], true
+	return dst[:end], zero, start, mask, true
 
 slow:
-	return appendStringTail(dst[:start+1+i], start, decoded[i:], mask)
+	return dst[:start+1+i], decoded[i:], start, mask, true
 }
 
-func appendStringTail[S []byte | string](dst []byte, start int, rem S, mask byte) ([]byte, bool) {
-	if !utf8.Valid([]byte(rem)) {
+func appendStringTailBytes(dst []byte, start int, rem []byte, mask byte) ([]byte, bool) {
+	if !utf8.Valid(rem) {
 		return dst[:start], false
 	}
 	tailStart := len(dst)
 	for len(rem) > 0 {
-		// Use the native search for each input. Converting the remaining
-		// string to []byte for bytes.IndexByte would copy it at every NUL.
-		var idx int
-		switch tail := any(rem).(type) {
-		case string:
-			idx = strings.IndexByte(tail, 0)
-		case []byte:
-			idx = bytes.IndexByte(tail, 0)
+		idx := bytes.IndexByte(rem, 0)
+		if idx < 0 {
+			dst = append(dst, rem...)
+			break
 		}
+		dst = append(dst, rem[:idx]...)
+		dst = append(dst, 0, 0xff)
+		rem = rem[idx+1:]
+	}
+	dst = append(dst, 0, 0)
+	if mask != 0 {
+		invert(dst[tailStart:])
+	}
+	return dst, true
+}
+
+func appendStringTailString(dst []byte, start int, rem string, mask byte) ([]byte, bool) {
+	if !utf8.ValidString(rem) {
+		return dst[:start], false
+	}
+	tailStart := len(dst)
+	for len(rem) > 0 {
+		idx := strings.IndexByte(rem, 0)
 		if idx < 0 {
 			dst = append(dst, rem...)
 			break
