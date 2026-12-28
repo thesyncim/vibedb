@@ -99,8 +99,6 @@ SELECT
 ----
 42	123	4	3.500
 
-# Known VibeDB gap: integer-to-boolean CAST is rejected (PG 18.6 accepts 1/0).
-skipif vibedb
 query BB
 SELECT CAST(1 AS BOOLEAN), CAST(0 AS BOOLEAN)
 ----
@@ -130,8 +128,6 @@ SELECT
 ----
 Hello World	Hello	Hello	MIXED
 
-# Known VibeDB gap: SQL-standard SUBSTRING(s FROM 2 FOR 3) syntax not supported.
-skipif vibedb
 query ITT
 SELECT
     LENGTH('abcdef'),
@@ -153,8 +149,6 @@ SELECT 'foo' || '_' || 'bar', COALESCE(NULL || 'x', 'null-prop')
 ----
 foo_bar	null-prop
 
-# Known VibeDB gap: POSITION(sub IN str) function not supported.
-skipif vibedb
 query II
 SELECT POSITION('beta' IN 'alpha_beta_gamma'), POSITION('xyz' IN 'alpha_beta_gamma')
 ----

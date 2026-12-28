@@ -73,6 +73,15 @@ func (r *statementScalar) evalCast(
 		}
 		return out, nil
 	case sqlast.ScalarCastBoolean:
+		if left.value.kind == kindNumber && left.value.isInt {
+			var source sqlast.SQLType
+			if node.left >= 0 && int(node.left) < len(r.nodes) {
+				source = r.nodes[node.left].sqlType
+			}
+			if source == sqlast.SQLTypeInt4 || source == sqlast.SQLTypeInt2 {
+				return statementScalarValue{value: scalar{kind: kindBool, bval: left.value.ival != 0}}, nil
+			}
+		}
 		return castScalarBoolean(node.pos, left)
 	case sqlast.ScalarCastNumeric:
 		if node.sqlType.IsInteger() {

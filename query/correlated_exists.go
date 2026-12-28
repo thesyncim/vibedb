@@ -182,6 +182,12 @@ func (s *Statement) prepareDecorrelatedExists() error {
 				// as a boolean scalar subquery (lowerCorrelatedExists).
 				continue
 			}
+			if canLowerCorrelatedAggregateCompare(predicate) {
+				// A correlated aggregate scalar comparison changes empty-input
+				// cardinality and runs per row as a scalar subquery
+				// (lowerCorrelatedExists).
+				continue
+			}
 			return err
 		}
 		s.ensureNested().decorrelated = append(
@@ -895,6 +901,9 @@ func (s *Statement) lowerCorrelatedExistsExpr(expr *sqlast.Expr) (*sqlast.Expr, 
 		expr.Subquery.Correlation != nil && s.decorrelatedExistsFor(expr) == nil {
 		return existsTruth(expr), true
 	}
+	if canLowerCorrelatedAggregateCompare(expr) && s.decorrelatedExistsFor(expr) == nil {
+		return compareSubqueryTruth(expr), true
+	}
 	if len(expr.Kids) == 0 || s.decorrelatedExistsFor(expr) != nil {
 		return expr, false
 	}
@@ -915,4 +924,62 @@ func (s *Statement) lowerCorrelatedExistsExpr(expr *sqlast.Expr) (*sqlast.Expr, 
 	out := *expr
 	out.Kids = kids
 	return &out, true
+}
+
+func canLowerCorrelatedAggregateCompare(expr *sqlast.Expr) bool {
+	if expr == nil || expr.Kind != sqlast.ExprCompare || expr.Subquery == nil ||
+		expr.Subquery.Correlation == nil || expr.Path == nil || expr.RightPath != nil {
+		return false
+	}
+	child := expr.Subquery
+	if child.Set != nil || child.With != nil || child.Distinct ||
+		len(child.GroupBy) != 0 || child.Having != nil || selectHasWindows(child) ||
+		len(child.OrderBy) != 0 || child.Limit != nil || child.Offset != nil ||
+		len(child.Columns) != 1 {
+		return false
+	}
+	if _, nested := firstNestedPredicateSubqueryPos(child.Where); nested {
+		return false
+	}
+	_, hasAgg := firstProjectionAggregatePos(child)
+	return hasAgg && validateCorrelationSpec(child.Correlation) == nil
+}
+
+func compareSubqueryTruth(expr *sqlast.Expr) *sqlast.Expr {
+	left := &sqlast.ScalarExpr{
+		Kind: sqlast.ScalarPath,
+		Path: expr.Path,
+		Pos:  expr.Pos,
+	}
+	if expr.Agg != sqlast.AggNone {
+		left = &sqlast.ScalarExpr{
+			Kind:          sqlast.ScalarAggregate,
+			Agg:           expr.Agg,
+			TypedConstant: expr.AggDistinct,
+			Path:          expr.Path,
+			Pos:           expr.Pos,
+		}
+	}
+	holder := *expr
+	holder.Kind = sqlast.ExprConstant
+	holder.Negated = false
+	holder.Path = nil
+	holder.Agg = sqlast.AggNone
+	right := &sqlast.ScalarExpr{
+		Kind:  sqlast.ScalarSubquery,
+		Whens: []sqlast.ScalarWhen{{Predicate: &holder, Pos: expr.Pos}},
+		Pos:   expr.Pos,
+	}
+	cmp := &sqlast.Expr{
+		Kind:        sqlast.ExprScalarCompare,
+		Op:          expr.Op,
+		Column:      -1,
+		ScalarLeft:  left,
+		ScalarRight: right,
+		Pos:         expr.Pos,
+	}
+	if expr.Negated {
+		return &sqlast.Expr{Kind: sqlast.ExprNot, Column: -1, Kids: []*sqlast.Expr{cmp}, Pos: expr.Pos}
+	}
+	return cmp
 }

@@ -254,7 +254,25 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		openPos := p.tok.pos
 		p.advance()
 		if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
-			return nil, p.errHere("a SELECT subquery cannot stand alone as a condition; use EXISTS (SELECT ...)")
+			var sub *SelectStmt
+			var err error
+			if p.inSelectList {
+				sub, err = p.parseDeferredSelectScalarSubquery(openPos, false)
+			} else {
+				sub, err = p.parsePredicateSubquery(false)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !p.inSelectList {
+				if err := p.validateScalarSubqueryColumns(sub, openPos); err != nil {
+					return nil, err
+				}
+			}
+			if p.atBooleanTruthTerminator() || predicateTruthTerminator(p.tok) {
+				return nil, p.errAt(openPos+1, "a SELECT subquery cannot stand alone as a condition; use EXISTS (SELECT ...)")
+			}
+			return p.parseScalarCondition(ctx, p.newScalarSubquery(sub, openPos), openPos)
 		}
 		// Check for PostgreSQL row-value comparison: (p1, p2, ...) <op> (v1, v2, ...).
 		// Only inspect when the first token is a plain path head (not a boolean

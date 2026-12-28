@@ -96,7 +96,7 @@ func TestRejectsNonPredicateExpressions(t *testing.T) {
 func TestRejectsConstructsTheEngineCannotExecute(t *testing.T) {
 	runRejections(t, []rejection{
 		{"DISTINCT and ALL", `SELECT DISTINCT ALL a FROM t`, 16, "mutually exclusive"},
-		{"a scalar subquery on the left", `SELECT a FROM t WHERE (SELECT 1 FROM u) = 1`, 23, "cannot stand alone"},
+		{"a standalone scalar subquery", `SELECT a FROM t WHERE (SELECT 1 FROM u)`, 23, "cannot stand alone"},
 		{"scalar functions", `SELECT unknown_fn(a) FROM t`, 17, "not a supported function"},
 		// Parse is the SELECT-only entry point. These three are statements the
 		// dialect does support, through ParseStatement, so the message names
