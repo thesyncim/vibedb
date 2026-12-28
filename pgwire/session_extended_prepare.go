@@ -110,12 +110,14 @@ type prepared struct {
 	wireParams int
 
 	// Pre-encoded wire frames built lazily on first Describe/Execute.
-	paramDescFrame []byte
-	rowDescText    []byte
-	rowDescBin     []byte
-	rowDescCustom  []byte
-	rowDescFormats []int16
-	directColOIDs  []int32
+	paramDescFrame      []byte
+	rowDescText         []byte
+	rowDescBin          []byte
+	rowDescCustom       []byte
+	rowDescFormats      []int16
+	directColOIDs       []int32
+	directWriter        BackendDirectPGv3Int64Writer
+	directSeqParamCount int8 // -1: paramOrder==nil; 1: [1]; 2: [1,2]; 0: other
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -141,6 +143,8 @@ func (p *prepared) release() {
 	p.rowDescCustom = nil
 	p.rowDescFormats = nil
 	p.directColOIDs = nil
+	p.directWriter = nil
+	p.directSeqParamCount = 0
 	p.statTable = nil
 	p.statEntry = nil
 }
@@ -464,6 +468,19 @@ func (s *session) prepare(
 		p.directColOIDs = make([]int32, len(p.cols))
 		for i, col := range p.cols {
 			p.directColOIDs[i] = col.typ.oid
+		}
+		if len(p.directColOIDs) != 0 {
+			if dw, ok := runtime.(BackendDirectPGv3Int64Writer); ok {
+				p.directWriter = dw
+			}
+			switch {
+			case order == nil:
+				p.directSeqParamCount = -1
+			case len(order) == 1 && order[0] == 1:
+				p.directSeqParamCount = 1
+			case len(order) == 2 && order[0] == 1 && order[1] == 2:
+				p.directSeqParamCount = 2
+			}
 		}
 	}
 	if ep, ok := s.sql.(BackendCatalogEpoch); ok {

@@ -18,25 +18,22 @@ import (
 )
 
 func (s *session) drainInlineFrames(data, out []byte) ([]byte, int) {
-	pos := 0
 	if s.binaryMode {
-		for pos < len(data) {
-			nextOut, used, ok := s.tryBinaryExecInline(data[pos:], out)
-			if !ok {
-				break
-			}
-			out = nextOut
-			pos += used
-		}
-		return out, pos
+		return s.drainBinaryInlineFrames(data, out)
 	}
-	for pos+5 <= len(data) && (data[pos] == msgBind || data[pos] == msgQuery || data[pos] == msgParse) {
+	pos := 0
+	for pos+5 <= len(data) {
+		tag := data[pos]
+		if tag != msgBind && tag != msgQuery && tag != msgParse {
+			break
+		}
 		start, answered := pos, len(out)
-		if data[pos] == msgParse {
+		if tag == msgParse {
 			parse := s.parseAgain(data[pos:])
 			if pos += parse; parse == 0 || pos+5 > len(data) || data[pos] != msgBind {
 				return out, start
 			}
+			tag = msgBind
 			out = append(out, frameParseComplete[:]...)
 		}
 		msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
@@ -47,7 +44,7 @@ func (s *session) drainInlineFrames(data, out []byte) ([]byte, int) {
 		if bindEnd > len(data) {
 			return out[:answered], start
 		}
-		if data[pos] == msgQuery {
+		if tag == msgQuery {
 			text := data[pos+5 : bindEnd]
 			end := len(text) - 1
 			if end < 0 || bytes.IndexByte(text, 0) != end {
@@ -126,7 +123,6 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 	// Fast inline path: drain single or back-to-back pipelined requests
 	// straight into sh.txBuf (supports both VDB1 native binary and PGv3).
 	out, pos := rc.sess.drainInlineFrames(data, sh.ensureTxBuf())
-	defer sh.saveTxBuf(out)
 
 	if len(out) > 0 {
 		wn, werr := unix.Write(rc.fd, out)
@@ -134,22 +130,26 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 			wn = 0
 		}
 		if werr != nil && werr != unix.EAGAIN && werr != unix.EWOULDBLOCK && werr != unix.EINTR {
+			sh.saveTxBuf(out)
 			sh.detachConn(rc)
 			go rc.finalize()
 			return false
 		}
 		if wn < len(out) {
 			rc.bufferPendingWrite(out[wn:])
+			sh.saveTxBuf(out)
 			rc.bufferUnread(data[pos:])
 			sh.setConnWrite(rc)
 			return false
 		}
 		if pos == len(data) {
+			sh.saveTxBuf(out)
 			// Full inline hit with zero remaining bytes: EVFILT_READ/EPOLLIN
 			// stays persistently armed with zero kernel filter mutation.
 			return true
 		}
 	}
+	sh.saveTxBuf(out)
 
 	// Inline miss (write DML, Parse, SimpleQuery, partial/pipelined frame,
 	// Terminate, LISTEN, or streaming SELECT): synchronously disarm the fd

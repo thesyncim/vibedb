@@ -312,6 +312,8 @@ func (s *stmt) Close() error {
 	s.hnswPlan = nil
 	s.sidecar = nil
 	s.pointPredicate = nil
+	s.pointProjSc = nil
+	s.direct = nil
 	s.vrs1JoinCache = nil
 	if p := s.projection; p != nil && s.conn != nil && s.conn.temps != nil {
 		p.schema = nil
