@@ -128,7 +128,7 @@ func TestSQLFromlessNestedPhysicalSourcesPreserveCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := docs.Put("present", []byte(`{"id":"present"}`)); err != nil {
+	if _, err := docs.Put([]byte("present"), []byte(`{"id":"present"}`)); err != nil {
 		t.Fatal(err)
 	}
 

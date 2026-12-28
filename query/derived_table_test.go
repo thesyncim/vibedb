@@ -190,7 +190,7 @@ func TestSQLDerivedTablePreservesExactJSONCells(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := docs.Put("a", []byte(
+	if _, err := docs.Put([]byte("a"), []byte(
 		`{"n":12345678901234567890.0100,"v":{"x":[1,2]},"z":null}`,
 	)); err != nil {
 		t.Fatal(err)
@@ -338,7 +338,7 @@ func TestSQLDerivedTableLargePayloadWarmExecutionIsAllocationFree(t *testing.T) 
 		t.Fatal(err)
 	}
 	payload := strings.Repeat("x", 4096)
-	if _, err := docs.Put("one", []byte(fmt.Sprintf(`{"value":%q}`, payload))); err != nil {
+	if _, err := docs.Put([]byte("one"), []byte(fmt.Sprintf(`{"value":%q}`, payload))); err != nil {
 		t.Fatal(err)
 	}
 	stmt, err := PrepareStatement(

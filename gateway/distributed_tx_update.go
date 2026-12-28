@@ -344,8 +344,9 @@ func selectDistributedCandidates(
 	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
 	defer exec.Release()
 	matched := make([]distributedCandidateRow, 0, len(candidates))
+	rowKey := []byte("row")
 	for i := range candidates {
-		if _, err := col.Put("row", candidates[i].doc); err != nil {
+		if _, err := col.Put(rowKey, candidates[i].doc); err != nil {
 			return nil, err
 		}
 		cursor, err := rows.RunInto(exec, query.FromDatabase(db.Snapshot(), rows.Table()), args)

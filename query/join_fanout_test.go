@@ -445,7 +445,7 @@ func TestFanOutOrderIsDrivingThenJoined(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, ref := range []string{"a", "b", "a"} {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i),
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i),
 			[]byte(fmt.Sprintf(`{"id":%d,"ref":%q}`, i, ref))); err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +457,7 @@ func TestFanOutOrderIsDrivingThenJoined(t *testing.T) {
 	// Inserted in seat order, so the table's scan order is seat order and
 	// the expected pair order can be written down.
 	for i, code := range []string{"a", "b", "a", "a"} {
-		if _, err := inner.Put(fmt.Sprintf("i%d", i),
+		if _, err := inner.Put(fmt.Appendf(nil, "i%d", i),
 			[]byte(fmt.Sprintf(`{"code":%q,"seat":%d}`, code, i))); err != nil {
 			t.Fatal(err)
 		}
@@ -555,14 +555,14 @@ func TestFanOutAliasWinsOverADrivingField(t *testing.T) {
 	}
 	// The driving document has a nested "o.seat" of its own, which the alias
 	// must shadow.
-	if _, err := outer.Put("o0", []byte(`{"ref":"a","o":{"seat":99}}`)); err != nil {
+	if _, err := outer.Put([]byte("o0"), []byte(`{"ref":"a","o":{"seat":99}}`)); err != nil {
 		t.Fatal(err)
 	}
 	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inner.Put("i0", []byte(`{"code":"a","seat":7}`)); err != nil {
+	if _, err := inner.Put([]byte("i0"), []byte(`{"code":"a","seat":7}`)); err != nil {
 		t.Fatal(err)
 	}
 	catalog := db.Snapshot()
@@ -602,7 +602,7 @@ func TestFanOutAbsentJoinedPathIsNull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := outer.Put("o0", []byte(`{"ref":"a"}`)); err != nil {
+	if _, err := outer.Put([]byte("o0"), []byte(`{"ref":"a"}`)); err != nil {
 		t.Fatal(err)
 	}
 	inner, err := db.CreateTable("inner", store.Options{})
@@ -613,7 +613,7 @@ func TestFanOutAbsentJoinedPathIsNull(t *testing.T) {
 		"absent":  `{"code":"a"}`,
 		"present": `{"code":"a","seat":null}`,
 	} {
-		if _, err := inner.Put(key, []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -715,7 +715,7 @@ func joinFanOutDatabase(t testing.TB, orderRows, users int) *store.Database {
 		t.Fatal(err)
 	}
 	for i := 0; i < users; i++ {
-		if _, err := people.Put(fmt.Sprintf("u%d", i),
+		if _, err := people.Put(fmt.Appendf(nil, "u%d", i),
 			[]byte(fmt.Sprintf(`{"id":%d,"name":"user-%d"}`, i, i))); err != nil {
 			t.Fatal(err)
 		}
@@ -729,7 +729,7 @@ func joinFanOutDatabase(t testing.TB, orderRows, users int) *store.Database {
 		if i%3 == 0 {
 			tier = "pro"
 		}
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(fmt.Sprintf(
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(fmt.Sprintf(
 			`{"user_id":%d,"seat":%d,"tier":%q}`, i%users, i, tier))); err != nil {
 			t.Fatal(err)
 		}
@@ -756,7 +756,7 @@ func TestFanOutSharesOneShapeCacheAcrossTables(t *testing.T) {
 	}
 	// Driving layout: ref first, then seat.
 	for i := 0; i < 8; i++ {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i),
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i),
 			[]byte(fmt.Sprintf(`{"ref":%d,"seat":%d}`, i%2, 100+i))); err != nil {
 			t.Fatal(err)
 		}
@@ -768,7 +768,7 @@ func TestFanOutSharesOneShapeCacheAcrossTables(t *testing.T) {
 	// Joined layout: seat first, then code, then a field the driving side does
 	// not have — the same names in a different order and a different arity.
 	for i := 0; i < 4; i++ {
-		if _, err := inner.Put(fmt.Sprintf("i%d", i),
+		if _, err := inner.Put(fmt.Appendf(nil, "i%d", i),
 			[]byte(fmt.Sprintf(`{"seat":%d,"code":%d,"extra":true}`, 200+i, i%2))); err != nil {
 			t.Fatal(err)
 		}

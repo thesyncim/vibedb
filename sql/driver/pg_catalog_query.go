@@ -190,7 +190,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 						if err := checkRow(len(key), len(doc)); err != nil {
 							return err
 						}
-						if _, err := col.Put(string(key), doc); err != nil {
+						if _, err := col.Put(key, doc); err != nil {
 							return err
 						}
 						return nil
@@ -206,7 +206,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					if err := checkRow(len(key), len(m.document())); err != nil {
 						return nil, err
 					}
-					if _, err := col.Put(key, m.document()); err != nil {
+					if _, err := col.Put([]byte(key), m.document()); err != nil {
 						return nil, err
 					}
 				}
@@ -228,7 +228,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					if err := checkRow(len(key), len(doc)); err != nil {
 						return err
 					}
-					_, putErr := col.Put(string(key), doc)
+					_, putErr := col.Put(key, doc)
 					return putErr
 				})
 				closeErr := ps.snap.Close()

@@ -61,7 +61,7 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			(uint64((row*73)&127)+1)*filePackedCountLabelSalt,
 			filePackedCountNumber(row),
 		)
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), doc); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
@@ -101,7 +101,7 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			filePackedCountWideLabel(row),
 			filePackedCountWideNumber(row),
 		)
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), doc); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}

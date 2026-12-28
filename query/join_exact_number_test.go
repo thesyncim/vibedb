@@ -83,7 +83,7 @@ func TestExactNumericJoinFeedsExactAggregates(t *testing.T) {
 		"o2": `{"k":9007199254740994,"v":1}`,
 		"o3": `{"k":1e` + exponent + `,"v":7}`,
 	} {
-		if _, err := outer.Put(key, []byte(document)); err != nil {
+		if _, err := outer.Put([]byte(key), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -96,7 +96,7 @@ func TestExactNumericJoinFeedsExactAggregates(t *testing.T) {
 		"i2": `{"code":9007199254740994e0,"amount":0.75}`,
 		"i3": `{"code":10e` + previousExponent + `,"amount":0.5}`,
 	} {
-		if _, err := inner.Put(key, []byte(document)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}

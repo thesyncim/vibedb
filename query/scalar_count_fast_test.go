@@ -29,7 +29,7 @@ func TestScalarCountFastPathMatchesJSONSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, doc := range docs {
-		if _, err := db.Put(string(rune('a'+i)), doc); err != nil {
+		if _, err := db.Put([]byte(string(rune('a'+i))), doc); err != nil {
 			t.Fatal(err)
 		}
 	}

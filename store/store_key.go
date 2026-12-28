@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"hash/maphash"
 
 	"github.com/thesyncim/vibejson"
@@ -14,14 +15,13 @@ import (
 // repeated reads.
 //
 // A CompiledKey remains correct across updates and snapshots. When its key is
-// still live at the cached stable slot, lookup bypasses both string hashing and
+// still live at the cached stable slot, lookup bypasses both byte hashing and
 // the key directories. Delete/reinsert movement, an initially absent key, or
 // use with another collection falls back to a complete seeded-hash and full-key
-// lookup. The key spelling is borrowed like [vibejson.CompiledKey]; keep that string
-// immutable.
+// lookup. CompileKey copies key so later caller mutations cannot alias it.
 // The zero value names the empty key and is safe to use.
 type CompiledKey struct {
-	key  string
+	key  []byte
 	seed maphash.Seed
 	hash uint64
 	loc  Location
@@ -33,26 +33,26 @@ type CompiledKey struct {
 }
 
 // String returns the key spelling.
-func (k CompiledKey) String() string { return k.key }
+func (k CompiledKey) String() string { return string(k.key) }
 
 // CompileKey returns a reusable lookup for key in this snapshot. Compilation
 // performs one ordinary key lookup so later hits can take the verified stable-
 // slot fast path. Compiling against an empty snapshot is valid; later use on a
 // non-empty table falls back to its ordinary lookup.
-func (s Snapshot) CompileKey(key string) CompiledKey {
-	compiled := CompiledKey{key: key}
+func (s Snapshot) CompileKey(key []byte) CompiledKey {
+	compiled := CompiledKey{key: bytes.Clone(key)}
 	if s.state == nil {
 		return compiled
 	}
 	compiled.seed = s.state.seed
-	compiled.hash = maphash.String(compiled.seed, key)
+	compiled.hash = maphash.Bytes(compiled.seed, key)
 	_, compiled.loc, compiled.located = s.state.lookupKeyChunk(compiled.hash, key)
 	compiled.generation = s.state.Generation
 	return compiled
 }
 
 // CompileKey is the current-snapshot convenience form of Snapshot.CompileKey.
-func (c *Table) CompileKey(key string) CompiledKey {
+func (c *Table) CompileKey(key []byte) CompiledKey {
 	snap, _ := c.Snapshot()
 	return snap.CompileKey(key)
 }
@@ -66,7 +66,7 @@ func (s *State) lookupCompiledFallback(key CompiledKey) (*Chunk, Location, bool)
 	}
 	hash := key.hash
 	if key.seed != s.seed {
-		hash = maphash.String(s.seed, key.key)
+		hash = maphash.Bytes(s.seed, key.key)
 	}
 	chunk, loc, ok := s.lookupKeyChunk(hash, key.key)
 	if !ok {
@@ -83,7 +83,7 @@ func (s Snapshot) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
 		loc := key.loc
 		chunk := state.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
-			(key.generation == state.Generation || chunk.Key(int(loc.Slot)) == key.key) {
+			(key.generation == state.Generation || bytes.Equal(chunk.KeyBytes(int(loc.Slot)), key.key)) {
 			return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
 		}
 	}
@@ -102,7 +102,7 @@ func (s Snapshot) GetKey(key CompiledKey) (vibejson.Index, bool) {
 		loc := key.loc
 		chunk := state.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
-			(key.generation == state.Generation || chunk.Key(int(loc.Slot)) == key.key) {
+			(key.generation == state.Generation || bytes.Equal(chunk.KeyBytes(int(loc.Slot)), key.key)) {
 			return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
 		}
 	}
@@ -129,7 +129,7 @@ func (c *Table) GetKey(key CompiledKey) (vibejson.Index, bool) {
 // the lifetime-independent counterpart to GetRaw: with sufficient capacity it
 // allocates nothing, and the returned bytes remain valid after the Snapshot or
 // a caller-owned mapped table image is released. A miss leaves dst unchanged.
-func (s Snapshot) AppendRaw(dst []byte, key string) ([]byte, bool) {
+func (s Snapshot) AppendRaw(dst []byte, key []byte) ([]byte, bool) {
 	raw, ok := s.GetRaw(key)
 	if !ok {
 		return dst, false
@@ -147,7 +147,7 @@ func (s Snapshot) AppendRawKey(dst []byte, key CompiledKey) ([]byte, bool) {
 }
 
 // AppendRaw is the current-snapshot convenience form of Snapshot.AppendRaw.
-func (c *Table) AppendRaw(dst []byte, key string) ([]byte, bool) {
+func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool) {
 	snap2, _ := c.Snapshot()
 	return snap2.AppendRaw(dst, key)
 }

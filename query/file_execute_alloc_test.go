@@ -42,7 +42,7 @@ func durableScanCorpus(tb testing.TB, n int) *durable.Snapshot {
 				`"b1":"tag-%06d","b2":"tag-%06d","b3":"tag-%06d","b4":"tag-%06d"}`,
 			i, i%128, i*3, i, i%3 != 0, i,
 			i, i+1, i+2, i+3, i+4, i+5, i+6, i+7, i, i%97, i%31, i%7)
-		if _, err := source.Put(fmt.Sprintf("key-%07d", i), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "key-%07d", i), doc); err != nil {
 			tb.Fatal(err)
 		}
 	}

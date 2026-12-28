@@ -6,7 +6,6 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // HeapReader reads an in-memory store snapshot. The snapshot is immutable,
@@ -16,7 +15,7 @@ type HeapReader struct {
 	snap store.Snapshot
 
 	// Scan state, reused so a warmed Scan allocates nothing.
-	visit     func(key string, value vibejson.RawValue) bool
+	visit     func(key []byte, value vibejson.RawValue) bool
 	visitHeap func(id uint32, chunk *store.Chunk) bool
 	span      Span
 	bounded   bool
@@ -54,7 +53,7 @@ func (r *HeapReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, foun
 				return err
 			}
 		}
-		raw, ok := r.snap.GetRaw(byteview.String(key))
+		raw, ok := r.snap.GetRaw(key)
 		found[i] = ok
 		if ok {
 			// The snapshot is immutable: lend the row instead of copying it.
@@ -97,12 +96,11 @@ func (r *HeapReader) Scan(ctx context.Context, span Span, push *Pushdown, batchR
 	return err
 }
 
-func (r *HeapReader) visitRow(key string, value vibejson.RawValue) bool {
-	k := byteview.Bytes(key)
-	if r.bounded && !r.span.Contains(k) {
+func (r *HeapReader) visitRow(key []byte, value vibejson.RawValue) bool {
+	if r.bounded && !r.span.Contains(key) {
 		return true
 	}
-	r.batch.views = append(r.batch.views, k, value.Src)
+	r.batch.views = append(r.batch.views, key, value.Src)
 	if r.rows++; r.rows < r.batchRows {
 		return true
 	}
@@ -143,7 +141,7 @@ func (r *HeapReader) visitChunk(_ uint32, chunk *store.Chunk) bool {
 	batchRows := r.batchRows
 	for live := chunk.Live; live != 0; live &= live - 1 {
 		slot := bits.TrailingZeros64(live)
-		views = append(views, byteview.Bytes(chunk.Key(slot)), chunk.Raw(slot))
+		views = append(views, chunk.KeyBytes(slot), chunk.Raw(slot))
 		if rows++; rows < batchRows {
 			continue
 		}

@@ -256,7 +256,7 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 	for i := range outerRows {
 		key := fmt.Sprintf("o%04d", i)
 		doc := fmt.Sprintf(`{"id":%d,"ref":"k%04d"}`, i, i%innerRows)
-		if _, err := heapOuter.Put(key, []byte(doc)); err != nil {
+		if _, err := heapOuter.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatalf("heap Put outer: %v", err)
 		}
 	}
@@ -275,7 +275,7 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 			tier = "pro"
 		}
 		doc := fmt.Sprintf(`{"tier":%q,"seat":%d,"pad":%q}`, tier, i, innerJoinPadding(i))
-		if _, err := heapInner.Put(key, []byte(doc)); err != nil {
+		if _, err := heapInner.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatalf("heap Put inner: %v", err)
 		}
 	}
@@ -563,7 +563,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 		for i := range outerRows {
 			doc := fmt.Appendf(nil, `{"id":%d,"customer":"c%06d","total":%d}`,
 				i, i%innerRows, i%997)
-			if _, err := c.Put(fmt.Sprintf("o%07d", i), doc); err != nil {
+			if _, err := c.Put(fmt.Appendf(nil, "o%07d", i), doc); err != nil {
 				tb.Fatal(err)
 			}
 		}
@@ -575,7 +575,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 				tier = "pro"
 			}
 			doc := fmt.Appendf(nil, `{"tier":%q,"seat":%d}`, tier, i)
-			if _, err := c.Put(fmt.Sprintf("c%06d", i), doc); err != nil {
+			if _, err := c.Put(fmt.Appendf(nil, "c%06d", i), doc); err != nil {
 				tb.Fatal(err)
 			}
 		}

@@ -126,7 +126,7 @@ func rankAffineQueryBenchSnapshot(
 	tb.Cleanup(func() { _ = file.Close() })
 	source := &store.Table{}
 	for row := range rankAffineQueryBenchRows {
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), rankAffineQueryBenchDocument(row, sparse)); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), rankAffineQueryBenchDocument(row, sparse)); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}

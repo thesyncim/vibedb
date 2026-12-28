@@ -8,7 +8,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Publisher applies one table's staged write set as a single atomic
@@ -51,9 +50,9 @@ func (p HeapPublisher) Publish(_ context.Context, ws *WriteSet) error {
 		e, _ := ws.lookup(key)
 		var err error
 		if e.deleted {
-			_, err = p.Table.Delete(byteview.String(key))
+			_, err = p.Table.Delete(key)
 		} else {
-			_, err = p.Table.Put(byteview.String(key), ws.doc(e))
+			_, err = p.Table.Put(key, ws.doc(e))
 		}
 		if err != nil {
 			return err

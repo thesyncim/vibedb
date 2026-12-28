@@ -22,7 +22,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 		if i%40 == 0 {
 			body = fmt.Sprintf("luxury vintage watch item %d", i)
 		}
-		if _, err := c.Put(fmt.Sprintf("k%04d", i), []byte(fmt.Sprintf(`{"body":%q}`, body))); err != nil {
+		if _, err := c.Put(fmt.Appendf(nil, "k%04d", i), []byte(fmt.Sprintf(`{"body":%q}`, body))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -43,7 +43,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	}
 
 	// 1. Insert a new document.
-	if _, err := c.Put("k9001", []byte(`{"body":"luxury sapphire watch"}`)); err != nil {
+	if _, err := c.Put([]byte("k9001"), []byte(`{"body":"luxury sapphire watch"}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap1, err := c.Snapshot()
@@ -51,7 +51,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 2. Update an existing document's text.
-	if _, err := c.Put("k0000", []byte(`{"body":"ordinary replaced item"}`)); err != nil {
+	if _, err := c.Put([]byte("k0000"), []byte(`{"body":"ordinary replaced item"}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap2, err := c.Snapshot()
@@ -59,7 +59,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 3. Replace a string field with non-string (must remove from tin index).
-	if _, err := c.Put("k0040", []byte(`{"body":12345}`)); err != nil {
+	if _, err := c.Put([]byte("k0040"), []byte(`{"body":12345}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap3, err := c.Snapshot()
@@ -67,7 +67,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 4. Delete an existing matching document.
-	if _, err := c.Delete("k0080"); err != nil {
+	if _, err := c.Delete([]byte("k0080")); err != nil {
 		t.Fatal(err)
 	}
 	snap4, err := c.Snapshot()
@@ -174,7 +174,7 @@ func TestHeapTinIncrementalRandomizedMultiIndexParity(t *testing.T) {
 	}
 	n := 400
 	for i := 0; i < n; i++ {
-		if _, err := c.Put(fmt.Sprintf("k%04d", i), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, 0), text(i*3, 1)))); err != nil {
+		if _, err := c.Put(fmt.Appendf(nil, "k%04d", i), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, 0), text(i*3, 1)))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -227,11 +227,11 @@ func TestHeapTinIncrementalRandomizedMultiIndexParity(t *testing.T) {
 	for step := 0; step < 12; step++ {
 		for m := 0; m < 1+step%3; m++ {
 			i := next(n)
-			key := fmt.Sprintf("k%04d", i)
+			key := fmt.Appendf(nil, "k%04d", i)
 			var err error
 			switch next(5) {
 			case 0:
-				_, err = c.Put(fmt.Sprintf("k%04d", n), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, step+1), text(i, step+2))))
+				_, err = c.Put(fmt.Appendf(nil, "k%04d", n), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, step+1), text(i, step+2))))
 				n++
 			case 1:
 				_, err = c.Put(key, []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, step+1), text(i, step+2))))

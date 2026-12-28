@@ -5,6 +5,8 @@
 // retained in a node.
 package storekey
 
+import "bytes"
+
 // Persistent hash trie for a mutable keyed store.
 //
 // The first 15 hash bits use cache-hot fixed 32-way nodes. Their terminal
@@ -28,7 +30,7 @@ type Location struct {
 
 type keyLeaf struct {
 	hash uint64
-	key  string
+	key  []byte
 	loc  Location
 	next *keyLeaf
 }
@@ -45,7 +47,7 @@ type Node struct {
 }
 
 // Lookup resolves the exact key selected by hash.
-func Lookup(root *Node, hash uint64, key string) (Location, bool) {
+func Lookup(root *Node, hash uint64, key []byte) (Location, bool) {
 	for bits := hash; root != nil; bits >>= trieBits {
 		slot := &root.slots[bits&(keyBranchFactor-1)]
 		if slot.leaf != nil {
@@ -56,9 +58,9 @@ func Lookup(root *Node, hash uint64, key string) (Location, bool) {
 	return Location{}, false
 }
 
-func (leaf *keyLeaf) lookup(hash uint64, key string) (Location, bool) {
+func (leaf *keyLeaf) lookup(hash uint64, key []byte) (Location, bool) {
 	for ; leaf != nil; leaf = leaf.next {
-		if leaf.hash == hash && leaf.key == key {
+		if leaf.hash == hash && bytes.Equal(leaf.key, key) {
 			return leaf.loc, true
 		}
 	}
@@ -66,8 +68,9 @@ func (leaf *keyLeaf) lookup(hash uint64, key string) (Location, bool) {
 }
 
 // Insert returns a new root containing key. The caller has already established
-// whether this is an insert or a location replacement.
-func Insert(root *Node, hash uint64, key string, loc Location) *Node {
+// whether this is an insert or a location replacement and owns key's backing
+// bytes so later caller mutations cannot alias the retained directory.
+func Insert(root *Node, hash uint64, key []byte, loc Location) *Node {
 	return root.insertAt(0, &keyLeaf{hash: hash, key: key, loc: loc})
 }
 
@@ -122,7 +125,7 @@ func (head *keyLeaf) insert(add *keyLeaf) *keyLeaf {
 	if head == nil {
 		return add
 	}
-	if head.key == add.key {
+	if bytes.Equal(head.key, add.key) {
 		return &keyLeaf{hash: add.hash, key: add.key, loc: add.loc, next: head.next}
 	}
 	return &keyLeaf{
@@ -149,12 +152,12 @@ func (leaf *keyLeaf) count() int {
 }
 
 // Delete returns a root without key. Missing keys preserve the original root.
-func Delete(root *Node, hash uint64, key string) *Node {
+func Delete(root *Node, hash uint64, key []byte) *Node {
 	out, _ := root.deleteAt(0, hash, key)
 	return out
 }
 
-func (root *Node) deleteAt(shift uint, hash uint64, key string) (*Node, bool) {
+func (root *Node) deleteAt(shift uint, hash uint64, key []byte) (*Node, bool) {
 	if root == nil {
 		return nil, false
 	}
@@ -187,11 +190,11 @@ func (root *Node) deleteAt(shift uint, hash uint64, key string) (*Node, bool) {
 	return &out, true
 }
 
-func (head *keyLeaf) delete(hash uint64, key string) (*keyLeaf, bool) {
+func (head *keyLeaf) delete(hash uint64, key []byte) (*keyLeaf, bool) {
 	if head == nil {
 		return nil, false
 	}
-	if head.hash == hash && head.key == key {
+	if head.hash == hash && bytes.Equal(head.key, key) {
 		return head.next, true
 	}
 	next, changed := head.next.delete(hash, key)

@@ -97,15 +97,15 @@ func TestRelationKeysOnSecondOperand(t *testing.T) {
 	target, _ := db.CreateTable("t", store.Options{})
 	source, _ := db.CreateTable("src", store.Options{})
 	for _, k := range []string{"k1", "k2"} {
-		if _, err := target.Put(k, []byte(`{"a":1,"v":10}`)); err != nil {
+		if _, err := target.Put([]byte(k), []byte(`{"a":1,"v":10}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := target.Put("k3", []byte(`{"a":3,"v":30}`)); err != nil {
+	if _, err := target.Put([]byte("k3"), []byte(`{"a":3,"v":30}`)); err != nil {
 		t.Fatal(err)
 	}
 	for i, doc := range []string{`{"a":9}`, `{"a":1}`, `{"a":3}`} {
-		if _, err := source.Put(string([]byte{0, byte(i)}), []byte(doc)); err != nil {
+		if _, err := source.Put([]byte{0, byte(i)}, []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

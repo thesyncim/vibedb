@@ -9,12 +9,12 @@ import (
 
 func ExampleTable() {
 	var s store.Table
-	_, _ = s.Put("user:42", []byte(`{"name":"Ada","score":7}`))
+	_, _ = s.Put([]byte("user:42"), []byte(`{"name":"Ada","score":7}`))
 	before, _ := s.Snapshot()
 
-	created, _ := s.Put("user:42", []byte(`{"name":"Ada","score":8}`))
-	current, _ := s.GetRaw("user:42")
-	old, _ := before.GetRaw("user:42")
+	created, _ := s.Put([]byte("user:42"), []byte(`{"name":"Ada","score":8}`))
+	current, _ := s.GetRaw([]byte("user:42"))
+	old, _ := before.GetRaw([]byte("user:42"))
 	fmt.Printf("created=%v current=%s old=%s\n", created, current.Bytes(), old.Bytes())
 
 	// Output:
@@ -28,7 +28,7 @@ func ExampleBuilder() {
 	s, _ := builder.Build()
 
 	snapshot, _ := s.Snapshot()
-	raw, _ := snapshot.GetRaw("user:1")
+	raw, _ := snapshot.GetRaw([]byte("user:1"))
 	fmt.Println(s.Generation(), string(raw.Bytes()))
 
 	// Output:
@@ -39,9 +39,9 @@ func ExampleTable_AppendWhereContainsIndexKeys() {
 	// A table born with postings serves the containment probe from its
 	// physical index on every chunk.
 	s, _ := store.New(store.Options{ChunkDocuments: 2, ShapeTapes: true, Postings: true})
-	_, _ = s.Put("a", []byte(`{"team":"compiler"}`))
-	_, _ = s.Put("b", []byte(`{"team":"runtime"}`))
-	_, _ = s.Put("c", []byte(`{"team":"compiler"}`))
+	_, _ = s.Put([]byte("a"), []byte(`{"team":"compiler"}`))
+	_, _ = s.Put([]byte("b"), []byte(`{"team":"runtime"}`))
+	_, _ = s.Put([]byte("c"), []byte(`{"team":"compiler"}`))
 
 	src := []byte(`"compiler"`)
 	need, _ := vibejson.RequiredIndexEntries(src)

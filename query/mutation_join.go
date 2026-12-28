@@ -6,7 +6,6 @@ import (
 
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // RunWithTargetKeysInto executes a joined mutation filter while preserving
@@ -103,8 +102,8 @@ func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *Can
 			return fmt.Errorf("query: missing mutation target %q", name)
 		}
 		var err error
-		snap.Range(func(key string, doc vibejson.RawValue) bool {
-			err = visit(byteview.Bytes(key), doc.Bytes())
+		snap.Range(func(key []byte, doc vibejson.RawValue) bool {
+			err = visit(key, doc.Bytes())
 			return err == nil
 		})
 		if err != nil {

@@ -25,7 +25,7 @@ func windowStatementDatabase(t testing.TB) *store.Database {
 		`{"id":"d","team":"y","score":1,"value":7}`,
 		`{"id":"e","team":"y","score":2,"value":3}`,
 	} {
-		if _, err := collection.Put(fmt.Sprintf("event-%d", i), []byte(document)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "event-%d", i), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -294,7 +294,7 @@ func TestSQLWindowRangeOffsetsTreatNullAndMissingAsPeers(t *testing.T) {
 		"event-null":    `{"id":"n","team":"z","score":null,"value":100}`,
 		"event-missing": `{"id":"m","team":"z","value":200}`,
 	} {
-		if _, err := collection.Put(key, []byte(document)); err != nil {
+		if _, err := collection.Put([]byte(key), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}

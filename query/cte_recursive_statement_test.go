@@ -111,7 +111,7 @@ func recursiveStatementDatabase(
 	}
 	for node := 0; node < 8; node++ {
 		document := []byte(fmt.Sprintf(`{"node":%d,"label":"node-%d"}`, node, node))
-		if _, err := seeds.Put(strconv.Itoa(node), document); err != nil {
+		if _, err := seeds.Put([]byte(strconv.Itoa(node)), document); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -120,7 +120,7 @@ func recursiveStatementDatabase(
 			`{"src":%d,"dst":%d,"enabled":true}`,
 			edge[0], edge[1],
 		))
-		if _, err := edgeTable.Put(strconv.Itoa(ordinal), document); err != nil {
+		if _, err := edgeTable.Put([]byte(strconv.Itoa(ordinal)), document); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -169,7 +169,7 @@ func TestRecursiveCTEStatementGraphClosureUsesBaseAndDeltaSnapshot(t *testing.T)
 	// The adapter must retain input.Base as the one coherent cut. A hidden
 	// resnapshot by the recursive term would make this late edge visible.
 	if _, err := liveEdges.Put(
-		"late", []byte(`{"src":5,"dst":7,"enabled":true}`),
+		[]byte("late"), []byte(`{"src":5,"dst":7,"enabled":true}`),
 	); err != nil {
 		t.Fatal(err)
 	}

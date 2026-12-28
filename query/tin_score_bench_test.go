@@ -31,7 +31,7 @@ func scoreBenchDatabase(b testing.TB) *store.Database {
 			body += " zipf"
 		}
 		doc := `{"id":"d` + fmt.Sprintf("%04d", i) + `","body":` + strconv.Quote(body) + `}`
-		if _, err := coll.Put(fmt.Sprintf("d%04d", i), []byte(doc)); err != nil {
+		if _, err := coll.Put(fmt.Appendf(nil, "d%04d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}

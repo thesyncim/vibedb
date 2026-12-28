@@ -258,12 +258,12 @@ func TestCorrelatedValueHeapDurableAndIndexDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i, document := range correlatedValueOuterDocuments {
-				if _, err := outer.Put(fmt.Sprintf("o%02d", i), []byte(document)); err != nil {
+				if _, err := outer.Put(fmt.Appendf(nil, "o%02d", i), []byte(document)); err != nil {
 					t.Fatal(err)
 				}
 			}
 			for i, document := range correlatedValueInnerDocuments {
-				if _, err := inner.Put(fmt.Sprintf("i%02d", i), []byte(document)); err != nil {
+				if _, err := inner.Put(fmt.Appendf(nil, "i%02d", i), []byte(document)); err != nil {
 					t.Fatal(err)
 				}
 			}

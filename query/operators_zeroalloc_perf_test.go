@@ -631,7 +631,7 @@ func TestParallelSIMDFilterEquivalenceAndFallback(t *testing.T) {
 		if _, err := seg.Append(doc); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := coll.Put(fmt.Sprintf("k-%05d", i), doc); err != nil {
+		if _, err := coll.Put(fmt.Appendf(nil, "k-%05d", i), doc); err != nil {
 			t.Fatal(err)
 		}
 	}

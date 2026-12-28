@@ -17,7 +17,7 @@ func sharedFanOutDatabase(t testing.TB, outerRows, innerRows int) *store.Databas
 	}
 	for i := range outerRows {
 		if _, err := outer.Put(
-			fmt.Sprintf("o%d", i),
+			fmt.Appendf(nil, "o%d", i),
 			fmt.Appendf(nil, `{"id":%d,"join":"shared"}`, i),
 		); err != nil {
 			t.Fatal(err)
@@ -29,7 +29,7 @@ func sharedFanOutDatabase(t testing.TB, outerRows, innerRows int) *store.Databas
 	}
 	for i := range innerRows {
 		if _, err := inner.Put(
-			fmt.Sprintf("i%d", i),
+			fmt.Appendf(nil, "i%d", i),
 			fmt.Appendf(nil, `{"join":"shared","seat":%d,"label":"a\\u0062"}`, i),
 		); err != nil {
 			t.Fatal(err)
@@ -381,7 +381,7 @@ func buildJoinDatabase(t testing.TB, outerDocs []string, innerRows []int, index 
 		t.Fatalf("CreateTable(outer): %v", err)
 	}
 	for i, doc := range outerDocs {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatalf("Put(o%d, %s): %v", i, doc, err)
 		}
 	}
@@ -390,7 +390,7 @@ func buildJoinDatabase(t testing.TB, outerDocs []string, innerRows []int, index 
 		t.Fatalf("CreateTable(inner): %v", err)
 	}
 	for _, r := range innerRows {
-		if _, err := inner.Put(innerJoinPool[r].key, []byte(innerJoinPool[r].doc)); err != nil {
+		if _, err := inner.Put([]byte(innerJoinPool[r].key), []byte(innerJoinPool[r].doc)); err != nil {
 			t.Fatalf("Put(%s): %v", innerJoinPool[r].key, err)
 		}
 	}
@@ -502,7 +502,7 @@ func joinScaleDatabaseIndexed(t testing.TB, outerRows, customers, matching int, 
 	}
 	for i := 0; i < outerRows; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"customer":"c%d","total":%d}`, i, i%customers, i)
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -528,7 +528,7 @@ func joinScaleDatabaseIndexed(t testing.TB, outerRows, customers, matching int, 
 		// to reset between rows rather than let grow.
 		doc := fmt.Sprintf(`{"tier":%q,"seat":%d,"name":"c%d","label":"lab\u0065l-%d"}`,
 			tier, i, i, i%4)
-		if _, err := buyers.Put(fmt.Sprintf("c%d", i), []byte(doc)); err != nil {
+		if _, err := buyers.Put(fmt.Appendf(nil, "c%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

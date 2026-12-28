@@ -90,7 +90,7 @@ func exampleDatabase() *store.Database {
 		"o3": `{"id":3,"customer_id":"c3","total":50,"active":true}`,
 		"o4": `{"id":4,"customer_id":"c1","total":20,"active":false}`,
 	} {
-		if _, err := orders.Put(key, []byte(doc)); err != nil {
+		if _, err := orders.Put([]byte(key), []byte(doc)); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -103,7 +103,7 @@ func exampleDatabase() *store.Database {
 		"c2": `{"tier":"free","region":"eu"}`,
 		"c3": `{"tier":"pro","region":"us"}`,
 	} {
-		if _, err := customers.Put(key, []byte(doc)); err != nil {
+		if _, err := customers.Put([]byte(key), []byte(doc)); err != nil {
 			log.Fatal(err)
 		}
 	}

@@ -38,12 +38,13 @@ func TestStoreMappedKeysGroupProbeCollisionDifferential(t *testing.T) {
 		}
 	}
 	for key, loc := range want {
-		hash := maphash.String(seed, key) & 7
-		if got, ok := mapped.lookup(hash, key); !ok || got != loc {
+		keyBytes := []byte(key)
+		hash := maphash.Bytes(seed, keyBytes) & 7
+		if got, ok := mapped.lookup(hash, keyBytes); !ok || got != loc {
 			t.Fatalf("lookup %q = (%+v, %v), want %+v", key, got, ok, loc)
 		}
 	}
-	if _, ok := mapped.lookup(0, "absent"); ok {
+	if _, ok := mapped.lookup(0, []byte("absent")); ok {
 		t.Fatal("absent collision lookup hit")
 	}
 	if mapped.insert(maphash.String(seed, "collision-key-100")&7, 100) {
@@ -70,7 +71,7 @@ func TestStoreMappedKeysReleaseClosesSourceBlockWithoutMainBlock(t *testing.T) {
 	if got := m.externalBytes(); got != 0 {
 		t.Fatalf("externalBytes = %d, want 0", got)
 	}
-	if _, ok := m.lookup(0, "k"); ok {
+	if _, ok := m.lookup(0, []byte("k")); ok {
 		t.Fatal("lookup succeeded after release")
 	}
 	// Double release and nil release must be safe.

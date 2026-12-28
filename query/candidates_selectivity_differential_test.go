@@ -81,7 +81,7 @@ func TestAndCandidatesSelectivityDifferentialHeapAndDurable(t *testing.T) {
 		}
 		key := fmt.Sprintf("k%04d", i)
 		docBytes := []byte(doc)
-		if _, err := heapCol.Put(key, docBytes); err != nil {
+		if _, err := heapCol.Put([]byte(key), docBytes); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := fullSeg.Append(docBytes); err != nil {
@@ -267,7 +267,7 @@ func TestAndCandidatesSelectivitySteadyAllocs(t *testing.T) {
 			status = "inactive"
 		}
 		doc := fmt.Sprintf(`{"user_id":%d,"status":"%s","v":%d}`, i, status, i*2)
-		if _, err := col.Put(fmt.Sprintf("k%04d", i), []byte(doc)); err != nil {
+		if _, err := col.Put(fmt.Appendf(nil, "k%04d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -352,7 +352,7 @@ func TestAndCandidatesSelectivityConcurrentRace(t *testing.T) {
 			status = "inactive"
 		}
 		doc := fmt.Sprintf(`{"user_id":%d,"status":"%s","v":%d}`, i, status, i)
-		if _, err := col.Put(fmt.Sprintf("k%04d", i), []byte(doc)); err != nil {
+		if _, err := col.Put(fmt.Appendf(nil, "k%04d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -438,7 +438,7 @@ func BenchmarkAndCandidatesSelectivityLowBeforeHigh(b *testing.B) {
 			status = "inactive"
 		}
 		doc := fmt.Sprintf(`{"status":"%s","user_id":%d,"payload":%d}`, status, i, i*3)
-		if _, err := col.Put(fmt.Sprintf("k%06d", i), []byte(doc)); err != nil {
+		if _, err := col.Put(fmt.Appendf(nil, "k%06d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}

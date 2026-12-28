@@ -66,9 +66,7 @@ func openMutationBenchTable(
 		b.Fatal(err)
 	}
 	for i, key := range corpus.keys {
-		// source is the heap store (string-keyed); convert at this untimed
-		// setup boundary.
-		if _, err := source.Put(string(key), corpus.documents[0][i]); err != nil {
+		if _, err := source.Put(key, corpus.documents[0][i]); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -394,7 +392,7 @@ func BenchmarkFileStoreCreateFromFloor(b *testing.B) {
 		b.Fatal(err)
 	}
 	for i := range documents {
-		if _, err := source.Put(fmt.Sprintf("key-%09d", i), benchBatchDocument(i)); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "key-%09d", i), benchBatchDocument(i)); err != nil {
 			b.Fatal(err)
 		}
 	}

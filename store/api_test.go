@@ -20,7 +20,7 @@ func TestCanonicalStoreAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Put("user:1", []byte(`{"profile":{"country":"PT"}}`)); err != nil {
+	if _, err := db.Put([]byte("user:1"), []byte(`{"profile":{"country":"PT"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	info, err := db.CreateIndex(store.IndexDefinition{
@@ -33,7 +33,7 @@ func TestCanonicalStoreAPI(t *testing.T) {
 		t.Fatalf("BackfillIndex = (%+v,%v)", info, err)
 	}
 	snapshot, _ := db.Snapshot()
-	if raw, ok := snapshot.GetRaw("user:1"); !ok || string(raw.Bytes()) != `{"profile":{"country":"PT"}}` {
+	if raw, ok := snapshot.GetRaw([]byte("user:1")); !ok || string(raw.Bytes()) != `{"profile":{"country":"PT"}}` {
 		t.Fatalf("GetRaw = (%q,%v)", raw.Bytes(), ok)
 	}
 }

@@ -41,7 +41,7 @@ func fileProjectionBenchSnapshot(tb testing.TB) *durable.Snapshot {
 			`{"id":%q,"bucket":%d,"score":%d,"payload":%q}`,
 			id, row%16, row, payload,
 		)
-		if _, err := source.Put(id, document); err != nil {
+		if _, err := source.Put([]byte(id), document); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}

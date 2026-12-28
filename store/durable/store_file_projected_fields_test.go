@@ -112,7 +112,7 @@ func newPrimaryProjectionTestFixture(
 	path := file.Name()
 	source := &store.Table{}
 	for row := range rows {
-		if _, err := source.Put(keys[row], docs[row]); err != nil {
+		if _, err := source.Put([]byte(keys[row]), docs[row]); err != nil {
 			_ = file.Close()
 			t.Fatalf("source Put(%s): %v", keys[row], err)
 		}

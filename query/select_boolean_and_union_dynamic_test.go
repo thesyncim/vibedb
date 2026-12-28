@@ -197,7 +197,7 @@ func TestRecursiveCTEAndUnionDynamicWithTypedScalars(t *testing.T) {
 		`{"x":1,"s":"alpha","flag":true}`,
 		`{"x":2,"s":"beta","flag":false}`,
 	} {
-		if _, err := c1.Put(fmt.Sprintf("c1-%d", i), []byte(doc)); err != nil {
+		if _, err := c1.Put(fmt.Appendf(nil, "c1-%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

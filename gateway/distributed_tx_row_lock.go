@@ -375,7 +375,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if found {
 					r := distributedCandidateRow{groupID: groupID, key: key, pk: pkKey, doc: doc}
 					rowStore.put(r)
-					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+					if _, putErr := col.Put([]byte(r.pk), r.doc); putErr != nil {
 						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 					}
 				}
@@ -393,7 +393,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		scanErr := s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
 			r = r.clone()
 			rowStore.put(r)
-			_, putErr := col.Put(r.pk, r.doc)
+			_, putErr := col.Put([]byte(r.pk), r.doc)
 			return putErr
 		})
 		if scanErr != nil {
@@ -532,7 +532,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 			if !scannedRows[ti].locked {
 				for ri := range scannedRows[ti].rows {
 					r := &scannedRows[ti].rows[ri]
-					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+					if _, putErr := col.Put([]byte(r.pk), r.doc); putErr != nil {
 						return false, putErr
 					}
 				}
@@ -546,7 +546,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if !ok || len(doc) == 0 {
 					return false, nil
 				}
-				if _, putErr := col.Put(ref.pk, doc); putErr != nil {
+				if _, putErr := col.Put([]byte(ref.pk), doc); putErr != nil {
 					return false, putErr
 				}
 			}
@@ -848,7 +848,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		if scannedRows[ti].locked {
 			ld := &finalLockedDocs[ti]
 			for i := range ld.pks {
-				if _, putErr := col.Put(ld.pks[i], ld.docs[i]); putErr != nil {
+				if _, putErr := col.Put([]byte(ld.pks[i]), ld.docs[i]); putErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 				}
 			}
@@ -856,7 +856,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		}
 		for ri := range scannedRows[ti].rows {
 			r := &scannedRows[ti].rows[ri]
-			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+			if _, putErr := col.Put([]byte(r.pk), r.doc); putErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 			}
 		}

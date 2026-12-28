@@ -68,7 +68,7 @@ func joinBenchDurableDatabase(b testing.TB, dir string, outerRows, customers, ma
 		for i := 0; i < outerRows; i++ {
 			doc := fmt.Appendf(nil, `{"id":%d,"customer":"c%d","total":%d,"region":"r%d"}`,
 				i, i%customers, i%997, i%8)
-			if _, err := c.Put(fmt.Sprintf("o%d", i), doc); err != nil {
+			if _, err := c.Put(fmt.Appendf(nil, "o%d", i), doc); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -84,7 +84,7 @@ func joinBenchDurableDatabase(b testing.TB, dir string, outerRows, customers, ma
 				tier = "pro"
 			}
 			doc := fmt.Appendf(nil, `{"tier":%q,"seat":%d,"name":"c%d"}`, tier, i, i)
-			if _, err := c.Put(fmt.Sprintf("c%d", i), doc); err != nil {
+			if _, err := c.Put(fmt.Appendf(nil, "c%d", i), doc); err != nil {
 				b.Fatal(err)
 			}
 		}

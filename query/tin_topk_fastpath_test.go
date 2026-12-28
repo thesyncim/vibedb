@@ -496,7 +496,7 @@ func TestDurableTinJoinScoreParity(t *testing.T) {
 		if _, err := dDips.Put([]byte(d.key), []byte(d.doc)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := hDips.Put(d.key, []byte(d.doc)); err != nil {
+		if _, err := hDips.Put([]byte(d.key), []byte(d.doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -535,7 +535,7 @@ func TestDurableTinJoinScoreParity(t *testing.T) {
 		if _, err := dArts.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := hArts.Put(key, []byte(doc)); err != nil {
+		if _, err := hArts.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

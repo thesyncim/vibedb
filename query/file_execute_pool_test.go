@@ -30,7 +30,7 @@ func poolReuseCorpus(t *testing.T, documents int) (*durable.Snapshot, *store.Seg
 		if _, err := set.Append(doc); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := source.Put(fmt.Sprintf("key-%05d", i), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "key-%05d", i), doc); err != nil {
 			t.Fatal(err)
 		}
 	}

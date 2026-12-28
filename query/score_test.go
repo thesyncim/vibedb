@@ -328,7 +328,7 @@ func TestSQLScoreFieldName(t *testing.T) {
 		{"s1", `{"id":"s1","score":42}`},
 		{"s2", `{"id":"s2","score":"high"}`},
 	} {
-		if _, err := coll.Put(doc.key, []byte(doc.body)); err != nil {
+		if _, err := coll.Put([]byte(doc.key), []byte(doc.body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -571,7 +571,7 @@ func TestSQLScoreLimitTieStability(t *testing.T) {
 	}
 	for i := range 200 {
 		body := `{"id":"d` + fmt.Sprintf("%04d", i) + `","body":"identical body text for every document here"}`
-		if _, err := coll.Put(fmt.Sprintf("d%04d", i), []byte(body)); err != nil {
+		if _, err := coll.Put(fmt.Appendf(nil, "d%04d", i), []byte(body)); err != nil {
 			t.Fatal(err)
 		}
 	}

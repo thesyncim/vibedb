@@ -24,7 +24,7 @@ func relationJoinDatabase(t testing.TB) *store.Database {
 			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		for i, doc := range docs {
-			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, i), []byte(doc)); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "%s-%d", name, i), []byte(doc)); err != nil {
 				t.Fatalf("Put(%q, %d): %v", name, i, err)
 			}
 		}
@@ -716,7 +716,7 @@ func TestRelationJoinDeterministicRandomizedDifferential(t *testing.T) {
 				`{"id":%d,"k":%d,"zone":%d,"keep":%t}`,
 				row.id, row.key, row.zone, row.keep,
 			)
-			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, row.id), []byte(document)); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "%s-%d", name, row.id), []byte(document)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -848,10 +848,10 @@ func TestRelationJoinSinglePassPairBufferBoundedByIntermediateBudget(t *testing.
 		t.Fatal(err)
 	}
 	for i := 0; i < sideRows; i++ {
-		if _, err := aColl.Put(fmt.Sprintf("a-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
+		if _, err := aColl.Put(fmt.Appendf(nil, "a-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := bColl.Put(fmt.Sprintf("b-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
+		if _, err := bColl.Put(fmt.Appendf(nil, "b-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -902,7 +902,7 @@ func BenchmarkRelationJoinSinglePass(b *testing.B) {
 			`{"id":%d,"k":%d,"zone":"z%d","score":%d,"label":"left-%04d"}`,
 			i, i%250, i%4, i%100, i,
 		)
-		if _, err := leftColl.Put(fmt.Sprintf("l-%d", i), []byte(doc)); err != nil {
+		if _, err := leftColl.Put(fmt.Appendf(nil, "l-%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -915,7 +915,7 @@ func BenchmarkRelationJoinSinglePass(b *testing.B) {
 			`{"id":%d,"k":%d,"zone":"z%d","score":%d,"keep":%t,"label":"right-%04d"}`,
 			i, i%250, i%4, (i*3)%100, i%2 == 0, i,
 		)
-		if _, err := rightColl.Put(fmt.Sprintf("r-%d", i), []byte(doc)); err != nil {
+		if _, err := rightColl.Put(fmt.Appendf(nil, "r-%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}

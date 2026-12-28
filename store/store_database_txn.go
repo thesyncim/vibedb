@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storekey"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Multi-table write (Memory / heap profile).
@@ -119,8 +119,8 @@ type writeBatchEntry struct {
 	remove                   bool
 }
 
-func (b *WriteBatch) keyView(entry writeBatchEntry) string {
-	return byteview.String(b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength])
+func (b *WriteBatch) keyBytes(entry writeBatchEntry) []byte {
+	return b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength]
 }
 
 func (b *WriteBatch) value(entry writeBatchEntry) []byte {
@@ -176,7 +176,7 @@ func (b *WriteBatch) Len() int {
 // Put records key with src. It reports ErrBatchTooLarge or ErrBatchClosed
 // immediately; malformed JSON and schema violations are reported when the
 // owning UpdateTables applies the batch.
-func (b *WriteBatch) Put(key string, src []byte) error {
+func (b *WriteBatch) Put(key []byte, src []byte) error {
 	if b == nil || !b.active {
 		return ErrBatchClosed
 	}
@@ -185,7 +185,7 @@ func (b *WriteBatch) Put(key string, src []byte) error {
 
 // Delete records the removal of key. Removing a key the table does not
 // hold is not an error and publishes nothing for it.
-func (b *WriteBatch) Delete(key string) error {
+func (b *WriteBatch) Delete(key []byte) error {
 	if b == nil || !b.active {
 		return ErrBatchClosed
 	}
@@ -197,34 +197,34 @@ func (b *WriteBatch) Delete(key string) error {
 // directly (a no-alloc byte compare), so single-key commits — the common
 // transaction — never buy index storage while repeat-key replacement keeps
 // exact deduplication semantics with zero string or pointer allocations.
-func (b *WriteBatch) positionOf(key string) (int, bool) {
+func (b *WriteBatch) positionOf(key []byte) (int, bool) {
 	if len(b.entries) == 0 {
 		return 0, false
 	}
 	if len(b.entries) == 1 {
-		if b.keyView(b.entries[0]) == key {
+		if bytes.Equal(b.keyBytes(b.entries[0]), key) {
 			return 0, true
 		}
 		return 0, false
 	}
 	mask := uint64(len(b.posTable) - 1)
-	slot := maphash.String(b.posSeed, key) & mask
+	slot := maphash.Bytes(b.posSeed, key) & mask
 	for {
 		idx := b.posTable[slot]
 		if idx == 0 {
 			return 0, false
 		}
 		at := int(idx - 1)
-		if b.keyView(b.entries[at]) == key {
+		if bytes.Equal(b.keyBytes(b.entries[at]), key) {
 			return at, true
 		}
 		slot = (slot + 1) & mask
 	}
 }
 
-func (b *WriteBatch) posInsert(key string, index int) {
+func (b *WriteBatch) posInsert(key []byte, index int) {
 	mask := uint64(len(b.posTable) - 1)
-	slot := maphash.String(b.posSeed, key) & mask
+	slot := maphash.Bytes(b.posSeed, key) & mask
 	for b.posTable[slot] != 0 {
 		slot = (slot + 1) & mask
 	}
@@ -240,11 +240,11 @@ func (b *WriteBatch) growPosTable(size int) {
 	}
 	b.posActive = true
 	for i := range b.entries {
-		b.posInsert(b.keyView(b.entries[i]), i)
+		b.posInsert(b.keyBytes(b.entries[i]), i)
 	}
 }
 
-func (b *WriteBatch) record(key string, src []byte, remove bool) error {
+func (b *WriteBatch) record(key []byte, src []byte, remove bool) error {
 	if len(b.entries) == 0 && b.pooled && b.buf == nil {
 		b.attachPoolBuf()
 	}
@@ -284,12 +284,12 @@ func (b *WriteBatch) record(key string, src []byte, remove bool) error {
 				}
 			}
 			b.posActive = true
-			b.posInsert(b.keyView(b.entries[0]), 0)
-			b.posInsert(b.keyView(b.entries[1]), 1)
+			b.posInsert(b.keyBytes(b.entries[0]), 0)
+			b.posInsert(b.keyBytes(b.entries[1]), 1)
 		} else if len(b.entries)*2 > len(b.posTable) {
 			b.growPosTable(len(b.posTable) * 2)
 		} else {
-			b.posInsert(b.keyView(entry), len(b.entries)-1)
+			b.posInsert(b.keyBytes(entry), len(b.entries)-1)
 		}
 	}
 	return nil
@@ -637,8 +637,8 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	// same chunk coalesce into a single rebuild below.
 	for entryIdx := range batch.entries {
 		entry := batch.entries[entryIdx]
-		key := batch.keyView(entry)
-		hash := maphash.String(state.seed, key)
+		key := batch.keyBytes(entry)
+		hash := maphash.Bytes(state.seed, key)
 		old, loc, found := state.lookupKeyChunk(hash, key)
 		if entry.remove {
 			if !found {
@@ -754,10 +754,10 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	for _, op := range keyOps {
 		entry := batch.entries[op.entry]
 		if op.remove {
-			working.keys = storekey.Delete(working.keys, op.hash, batch.keyView(entry))
+			working.keys = storekey.Delete(working.keys, op.hash, batch.keyBytes(entry))
 		} else {
 			working.keys = storekey.Insert(
-				working.keys, op.hash, strings.Clone(batch.keyView(entry)), op.loc,
+				working.keys, op.hash, bytes.Clone(batch.keyBytes(entry)), op.loc,
 			)
 		}
 	}

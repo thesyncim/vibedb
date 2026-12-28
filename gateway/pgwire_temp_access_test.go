@@ -164,7 +164,7 @@ func BenchmarkTempMaterializeOldPut128(b *testing.B) {
 			b.Fatal(err)
 		}
 		for i, doc := range docs {
-			if _, err := col.Put(fmt.Sprintf("__t_%020d", i+1), doc); err != nil {
+			if _, err := col.Put(fmt.Appendf(nil, "__t_%020d", i+1), doc); err != nil {
 				b.Fatal(err)
 			}
 		}

@@ -370,13 +370,13 @@ func TestRecursiveCTEGraphClosureUsesBaseAndDeltaAtOneSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := seeds.Put("seed", []byte(`{"node":1}`)); err != nil {
+	if _, err := seeds.Put([]byte("seed"), []byte(`{"node":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	graph := [][2]int{{1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}}
 	for i, edge := range graph {
 		doc := []byte(fmt.Sprintf(`{"from":%d,"to":%d}`, edge[0], edge[1]))
-		if _, err := edges.Put(strconv.Itoa(i), doc); err != nil {
+		if _, err := edges.Put([]byte(strconv.Itoa(i)), doc); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -384,7 +384,7 @@ func TestRecursiveCTEGraphClosureUsesBaseAndDeltaAtOneSnapshot(t *testing.T) {
 	// This edge exists in the live database but not in the source snapshot.
 	// A recursive term that resnapshots base tables would incorrectly
 	// include node 99 in the closure.
-	if _, err := edges.Put("late", []byte(`{"from":5,"to":99}`)); err != nil {
+	if _, err := edges.Put([]byte("late"), []byte(`{"from":5,"to":99}`)); err != nil {
 		t.Fatal(err)
 	}
 

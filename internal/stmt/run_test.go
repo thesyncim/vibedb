@@ -17,7 +17,7 @@ func open(t *testing.T, keys ...string) (*tableaccess.LocalTxn, Target) {
 		t.Fatal(err)
 	}
 	for _, key := range keys {
-		if _, err := table.Put(key, []byte(`{}`)); err != nil {
+		if _, err := table.Put([]byte(key), []byte(`{}`)); err != nil {
 			t.Fatal(err)
 		}
 	}

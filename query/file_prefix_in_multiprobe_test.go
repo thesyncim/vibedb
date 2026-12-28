@@ -52,7 +52,7 @@ func TestInMultiProbeAndLeftmostPrefixParityAcrossLifecycle(t *testing.T) {
 				)
 				keys = append(keys, key)
 				docs = append(docs, doc)
-				if _, err := heapColl.Put(string(key), doc); err != nil {
+				if _, err := heapColl.Put(key, doc); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -71,7 +71,7 @@ func TestInMultiProbeAndLeftmostPrefixParityAcrossLifecycle(t *testing.T) {
 		key := fmt.Appendf(nil, "edge_%02d", i+1)
 		keys = append(keys, key)
 		docs = append(docs, []byte(d))
-		if _, err := heapColl.Put(string(key), []byte(d)); err != nil {
+		if _, err := heapColl.Put(key, []byte(d)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -428,7 +428,7 @@ func TestZeroAllocWarmPrefixAndInMultiProbe(t *testing.T) {
 			`{"id":%d,"tag":"t%02d","a":"g%d","b":%d,"p":"diploma","q":%d,"r":"rel_%d"}`,
 			i, i%32, i%8, i%16, i%16, i%4,
 		)
-		if _, err := heapColl.Put(string(keys[i]), docs[i]); err != nil {
+		if _, err := heapColl.Put(keys[i], docs[i]); err != nil {
 			t.Fatal(err)
 		}
 	}

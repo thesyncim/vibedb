@@ -27,7 +27,7 @@ func TestRunSnapshotDeclaredIndexesDifferential(t *testing.T) {
 		if _, err := set.Append([]byte(doc)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if _, err := s.Put(fmt.Appendf(nil, "k%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -111,7 +111,7 @@ func TestRunSnapshotIntoSteadyAllocs(t *testing.T) {
 	}
 	for i := 0; i < 128; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"bucket":%d,"nested":{"country":"PT"}}`, i, i&7)
-		if _, err := s.Put(fmt.Sprintf("k%03d", i), []byte(doc)); err != nil {
+		if _, err := s.Put(fmt.Appendf(nil, "k%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -161,7 +161,7 @@ func indexedCountFixture(t testing.TB) (Source, *Query) {
 			value = 1
 		}
 		doc := fmt.Sprintf(`{"id":%d,"v":%d,"g":%d,"nested":{"bucket":%d}}`, i, value, i%5, i%7)
-		if _, err := s.Put(fmt.Sprintf("k%03d", i), []byte(doc)); err != nil {
+		if _, err := s.Put(fmt.Appendf(nil, "k%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -390,7 +390,7 @@ func TestRunSnapshotCategoricalGroupFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, doc := range []string{`{"g":"ab"}`, `{"g":"ab"}`} {
-		if _, err := escaped.Put(fmt.Sprintf("e%d", i), []byte(doc)); err != nil {
+		if _, err := escaped.Put(fmt.Appendf(nil, "e%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -411,7 +411,7 @@ func TestRunSnapshotSingleMemberContainmentUsesExactIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, doc := range docs {
-		if _, err := s.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if _, err := s.Put(fmt.Appendf(nil, "k%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

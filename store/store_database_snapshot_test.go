@@ -23,10 +23,10 @@ func TestDatabaseSnapshotCapturesEveryTable(t *testing.T) {
 	orders := mustTable(t, &db, "orders")
 	customers := mustTable(t, &db, "customers")
 
-	if _, err := orders.Put("o1", []byte(`{"customer":"c1"}`)); err != nil {
+	if _, err := orders.Put([]byte("o1"), []byte(`{"customer":"c1"}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if _, err := customers.Put("c1", []byte(`{"tier":"pro"}`)); err != nil {
+	if _, err := customers.Put([]byte("c1"), []byte(`{"tier":"pro"}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -41,7 +41,7 @@ func TestDatabaseSnapshotCapturesEveryTable(t *testing.T) {
 	if !ok {
 		t.Fatal("orders absent from the snapshot")
 	}
-	if raw, found := view.GetRaw("o1"); !found || string(raw.Bytes()) != `{"customer":"c1"}` {
+	if raw, found := view.GetRaw([]byte("o1")); !found || string(raw.Bytes()) != `{"customer":"c1"}` {
 		t.Fatalf("GetRaw(o1)=%q,%v", raw.Bytes(), found)
 	}
 	if _, ok := snapshot.Table("absent"); ok {
@@ -55,16 +55,16 @@ func TestDatabaseSnapshotCapturesEveryTable(t *testing.T) {
 func TestDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	var db Database
 	orders := mustTable(t, &db, "orders")
-	if _, err := orders.Put("o1", []byte(`{"n":1}`)); err != nil {
+	if _, err := orders.Put([]byte("o1"), []byte(`{"n":1}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
 	snapshot := db.Snapshot()
 
-	if _, err := orders.Put("o1", []byte(`{"n":2}`)); err != nil {
+	if _, err := orders.Put([]byte("o1"), []byte(`{"n":2}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if _, err := orders.Put("o2", []byte(`{"n":3}`)); err != nil {
+	if _, err := orders.Put([]byte("o2"), []byte(`{"n":3}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	mustTable(t, &db, "later")
@@ -74,10 +74,10 @@ func TestDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	if !ok {
 		t.Fatal("a dropped table must remain in a snapshot taken before the drop")
 	}
-	if raw, _ := view.GetRaw("o1"); string(raw.Bytes()) != `{"n":1}` {
+	if raw, _ := view.GetRaw([]byte("o1")); string(raw.Bytes()) != `{"n":1}` {
 		t.Fatalf("GetRaw(o1)=%q want the captured value", raw.Bytes())
 	}
-	if _, found := view.GetRaw("o2"); found {
+	if _, found := view.GetRaw([]byte("o2")); found {
 		t.Fatal("a key written after the snapshot is visible in it")
 	}
 	if _, ok := snapshot.Table("later"); ok {
@@ -150,7 +150,7 @@ func TestDatabaseSnapshotIsASingleInstant(t *testing.T) {
 			for i := range writes {
 				c := handles[(w+i)%collections]
 				started.Add(1)
-				if _, err := c.Put(fmt.Sprintf("w%d-%d", w, i), fmt.Appendf(nil, `{"w":%d,"i":%d}`, w, i)); err != nil {
+				if _, err := c.Put(fmt.Appendf(nil, "w%d-%d", w, i), fmt.Appendf(nil, `{"w":%d,"i":%d}`, w, i)); err != nil {
 					t.Errorf("Put: %v", err)
 					return
 				}
@@ -209,7 +209,7 @@ func TestDatabaseSnapshotConcurrentCapturesDoNotDeadlock(t *testing.T) {
 	var db Database
 	for _, name := range []string{"zeta", "alpha", "mu", "beta", "omega"} {
 		c := mustTable(t, &db, name)
-		if _, err := c.Put("k", []byte(`{"v":1}`)); err != nil {
+		if _, err := c.Put([]byte("k"), []byte(`{"v":1}`)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}

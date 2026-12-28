@@ -82,7 +82,7 @@ func newIntegerGroupTestFixture(
 		if document != nil {
 			doc = document(row, group, sum)
 		}
-		if _, err := source.Put(key, doc); err != nil {
+		if _, err := source.Put([]byte(key), doc); err != nil {
 			_ = file.Close()
 			t.Fatalf("source Put(%s): %v", key, err)
 		}

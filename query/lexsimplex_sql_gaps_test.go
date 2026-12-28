@@ -17,7 +17,7 @@ func buildGapTestCatalog(t *testing.T, tables map[string][]string) store.Databas
 			t.Fatalf("create table %q: %v", name, err)
 		}
 		for i, doc := range docs {
-			if _, err := col.Put(docKey(i), []byte(doc)); err != nil {
+			if _, err := col.Put([]byte(docKey(i)), []byte(doc)); err != nil {
 				t.Fatalf("put %q[%d]: %v", name, i, err)
 			}
 		}

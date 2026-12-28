@@ -117,7 +117,7 @@ func TestHashJoinSwissParityAndZeroAllocs(t *testing.T) {
 		default:
 			k = fmt.Sprintf("%d", i%32)
 		}
-		if _, err := leftColl.Put(fmt.Sprintf("l-%d", i), fmt.Appendf(nil, `{"id":%d,"k":%s,"s":%d}`, i, k, i%5)); err != nil {
+		if _, err := leftColl.Put(fmt.Appendf(nil, "l-%d", i), fmt.Appendf(nil, `{"id":%d,"k":%s,"s":%d}`, i, k, i%5)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -131,7 +131,7 @@ func TestHashJoinSwissParityAndZeroAllocs(t *testing.T) {
 		default:
 			k = fmt.Sprintf("%d", (i%28)+2)
 		}
-		if _, err := rightColl.Put(fmt.Sprintf("r-%d", i), fmt.Appendf(nil, `{"id":%d,"k":%s,"s":%d}`, i, k, i%7)); err != nil {
+		if _, err := rightColl.Put(fmt.Appendf(nil, "r-%d", i), fmt.Appendf(nil, `{"id":%d,"k":%s,"s":%d}`, i, k, i%7)); err != nil {
 			t.Fatal(err)
 		}
 	}

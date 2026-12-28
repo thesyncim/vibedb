@@ -10,7 +10,7 @@ func TestStoreTableRejectsUniqueIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("one", []byte(`{"email":"same@example.com"}`)); err != nil {
+	if _, err := collection.Put([]byte("one"), []byte(`{"email":"same@example.com"}`)); err != nil {
 		t.Fatal(err)
 	}
 	before := collection.Stats()

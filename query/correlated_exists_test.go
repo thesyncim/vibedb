@@ -89,7 +89,7 @@ func correlatedExistsHeapDatabase(
 		t.Fatal(err)
 	}
 	for i, doc := range outerDocs {
-		if _, err := outer.Put(fmt.Sprintf("o%03d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -109,7 +109,7 @@ func correlatedExistsHeapDatabase(
 		t.Fatal(err)
 	}
 	for i, doc := range innerDocs {
-		if _, err := inner.Put(fmt.Sprintf("i%03d", i), []byte(doc)); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "i%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -516,7 +516,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 		`{"id":"c","k":"z"}`,
 		`{"id":"missing"}`,
 	} {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(document)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -529,7 +529,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 		`{"id":"a2","k":"x"}`,
 		`{"id":"b1","k":"y"}`,
 	} {
-		if _, err := allow.Put(fmt.Sprintf("a%d", i), []byte(document)); err != nil {
+		if _, err := allow.Put(fmt.Appendf(nil, "a%d", i), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -537,7 +537,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := block.Put("b0", []byte(`{"id":"blocked","k":"y"}`)); err != nil {
+	if _, err := block.Put([]byte("b0"), []byte(`{"id":"blocked","k":"y"}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -741,7 +741,7 @@ func TestCorrelatedAntiBoundMembershipLookupHeapAndDurable(t *testing.T) {
 	heap := correlatedExistsHeapDatabase(t, outer, nil, true)
 	heapInner, _ := heap.Table("ce_inner")
 	for i, key := range []string{"k1", "k2"} {
-		if _, err := heapInner.Put(key, []byte(inner[i])); err != nil {
+		if _, err := heapInner.Put([]byte(key), []byte(inner[i])); err != nil {
 			t.Fatal(err)
 		}
 	}

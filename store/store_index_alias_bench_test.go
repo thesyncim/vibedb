@@ -20,7 +20,7 @@ func BenchmarkStoreExactIndexAliasMutation(b *testing.B) {
 			doc0 := []byte(`{"v0":0,"v1":0,"v2":0,"v3":0,"v4":0,"v5":0,"v6":0,"v7":0}`)
 			doc1 := []byte(`{"v0":1,"v1":1,"v2":1,"v3":1,"v4":1,"v5":1,"v6":1,"v7":1}`)
 			for i := range 64 {
-				if _, err := collection.Put(fmt.Sprintf("k%02d", i), doc0); err != nil {
+				if _, err := collection.Put(fmt.Appendf(nil, "k%02d", i), doc0); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -40,6 +40,7 @@ func BenchmarkStoreExactIndexAliasMutation(b *testing.B) {
 				}
 			}
 
+			key := []byte("k00")
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -47,7 +48,7 @@ func BenchmarkStoreExactIndexAliasMutation(b *testing.B) {
 				if i&1 == 0 {
 					doc = doc1
 				}
-				if created, err := collection.Put("k00", doc); err != nil || created {
+				if created, err := collection.Put(key, doc); err != nil || created {
 					b.Fatalf("Put = (%v,%v)", created, err)
 				}
 			}

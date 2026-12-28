@@ -18,7 +18,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -709,7 +708,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				// The general executor reads an in-memory table; pages go
 				// straight into it, with no second copy of the rows.
 				err = s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
-					_, putErr := col.Put(r.pk, r.doc)
+					_, putErr := col.Put([]byte(r.pk), r.doc)
 					return putErr
 				})
 			}
@@ -718,7 +717,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			}
 		}
 		for _, r := range rows {
-			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+			if _, putErr := col.Put([]byte(r.pk), r.doc); putErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 			}
 		}
@@ -893,7 +892,7 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 					}
 					for i, key := range keys {
 						if found[i] && len(key) > len(prefix) {
-							if err := w.Put(byteview.String(key[len(prefix):]), values[i]); err != nil {
+							if err := w.Put(key[len(prefix):], values[i]); err != nil {
 								return err
 							}
 						}
@@ -905,7 +904,7 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 				if errors.Is(err, store.ErrBatchTooLarge) {
 					for i, key := range keys {
 						if found[i] && len(key) > len(prefix) {
-							if _, err := col.Put(string(key[len(prefix):]), values[i]); err != nil {
+							if _, err := col.Put(key[len(prefix):], values[i]); err != nil {
 								return err
 							}
 						}

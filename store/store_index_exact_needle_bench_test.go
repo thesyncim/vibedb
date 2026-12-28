@@ -14,7 +14,7 @@ import (
 func benchNeedleTable(b *testing.B) *Table {
 	b.Helper()
 	collection := &Table{Options: Options{ChunkDocuments: 4}}
-	if _, err := collection.Put("a", []byte(`{"v":"needle-value"}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"v":"needle-value"}`)); err != nil {
 		b.Fatal(err)
 	}
 	info, err := collection.CreateIndex(IndexDefinition{Name: "v", Paths: []string{"/v"}})

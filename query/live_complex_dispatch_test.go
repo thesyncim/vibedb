@@ -241,13 +241,13 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 			lastExpr,
 			creExpr,
 		)
-		if _, err := entDB.Put(fmt.Sprintf("e:%d", r), []byte(doc)); err != nil {
+		if _, err := entDB.Put(fmt.Appendf(nil, "e:%d", r), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i, r := range cand {
 		doc := fmt.Sprintf(`{"tenant_id":1,"account_id":42,"entity_id":%d}`, entities.EntityID[r])
-		if _, err := memDB.Put(fmt.Sprintf("m:%d", i), []byte(doc)); err != nil {
+		if _, err := memDB.Put(fmt.Appendf(nil, "m:%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -503,13 +503,13 @@ func BenchmarkLiveComplexSQLDispatch(b *testing.B) {
 			boolOrNullJSON(entities.DeletedValid, entities.DeletedTrue, uint32(r)),
 			entities.LastEventAt[r], entities.CreatedAt[r],
 		)
-		if _, err := entDB.Put(fmt.Sprintf("e:%d", r), []byte(doc)); err != nil {
+		if _, err := entDB.Put(fmt.Appendf(nil, "e:%d", r), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
 	for i, r := range cand {
 		doc := fmt.Sprintf(`{"tenant_id":1,"account_id":42,"entity_id":%d}`, entities.EntityID[r])
-		if _, err := memDB.Put(fmt.Sprintf("m:%d", i), []byte(doc)); err != nil {
+		if _, err := memDB.Put(fmt.Appendf(nil, "m:%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}

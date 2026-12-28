@@ -11,7 +11,8 @@ import (
 )
 
 func putCatalogRow(col *store.Table, seq int, doc []byte) error {
-	_, err := col.Put(strconv.Itoa(seq), doc)
+	var buf [20]byte
+	_, err := col.Put(strconv.AppendInt(buf[:0], int64(seq), 10), doc)
 	return err
 }
 

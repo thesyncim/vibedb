@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibedb/internal/storemem"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // storeMappedKeyRef is the compact, pointer-free authority for one key in a
@@ -246,10 +246,10 @@ func (m *storeMappedKeys) externalBytes() uint64 {
 	return bytes
 }
 
-func (m *storeMappedKeys) key(ref uint64) string {
+func (m *storeMappedKeys) keyBytes(ref uint64) []byte {
 	off, length := m.keySpan(ref)
 	end := off + uint64(length)
-	key := byteview.String(m.source[off:end])
+	key := m.source[off:end]
 	runtime.KeepAlive(m)
 	return key
 }
@@ -360,7 +360,7 @@ func storeMappedKeyHasEmpty(word uint64) bool {
 // complete-key duplicate; hashes and seven-bit fingerprints are routing only.
 func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 	wantOff, wantLen := m.keySpan(ref)
-	want := byteview.String(m.source[wantOff : wantOff+uint64(wantLen)])
+	want := m.source[wantOff : wantOff+uint64(wantLen)]
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
 	for {
@@ -371,7 +371,7 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 			if byte(word>>(lane*8)) == fingerprint {
 				slot := (index + uint64(lane)) & m.mask
 				curOff, curLen := m.keySpan(m.slotRef(slot) - 1)
-				if curLen == wantLen && byteview.String(m.source[curOff:curOff+uint64(curLen)]) == want {
+				if curLen == wantLen && bytes.Equal(m.source[curOff:curOff+uint64(curLen)], want) {
 					runtime.KeepAlive(m)
 					return false
 				}
@@ -399,7 +399,7 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 	}
 }
 
-func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
+func (m *storeMappedKeys) lookup(hash uint64, key []byte) (Location, bool) {
 	if m == nil || m.count == 0 {
 		return Location{}, false
 	}
@@ -431,7 +431,7 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 				slot := (index + uint64(lane)) & mask
 				ref := uint64(slots32[slot]) - 1
 				r := refs[ref]
-				if keyLen == r.length && bytesEqualString(source[r.off:r.off+uint64(r.length)], key) {
+				if keyLen == r.length && bytes.Equal(source[r.off:r.off+uint64(r.length)], key) {
 					loc := Location{
 						Chunk: r.loc >> storeMappedLocationSlotBits,
 						Slot:  uint8(r.loc & (1<<storeMappedLocationSlotBits - 1)),
@@ -450,7 +450,7 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 	}
 }
 
-func (m *storeMappedKeys) lookupDense32(hash uint64, key string) (Location, bool) {
+func (m *storeMappedKeys) lookupDense32(hash uint64, key []byte) (Location, bool) {
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
 	controls := m.controls
@@ -472,7 +472,7 @@ func (m *storeMappedKeys) lookupDense32(hash uint64, key string) (Location, bool
 				r := dense[ref]
 				if keyLen == r.length {
 					off := uint64(r.off)
-					if bytesEqualString(source[off:off+uint64(r.length)], key) {
+					if bytes.Equal(source[off:off+uint64(r.length)], key) {
 						loc := Location{
 							Chunk: uint32(ref >> denseShift),
 							Slot:  uint8(ref & slotMask),
@@ -495,7 +495,7 @@ func (m *storeMappedKeys) lookupDense32(hash uint64, key string) (Location, bool
 // lookupFlexible serves ordinal-derived, compact, wide-location, and 64-bit
 // slot layouts. Layout selection is exact metadata routing; every candidate
 // still receives a full key-byte comparison before its location is returned.
-func (m *storeMappedKeys) lookupFlexible(hash uint64, key string) (Location, bool) {
+func (m *storeMappedKeys) lookupFlexible(hash uint64, key []byte) (Location, bool) {
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
 	for {
@@ -532,7 +532,7 @@ func (m *storeMappedKeys) lookupFlexible(hash uint64, key string) (Location, boo
 					}
 				}
 				end := off + uint64(length)
-				if uint32(len(key)) == length && bytesEqualString(m.source[off:end], key) {
+				if uint32(len(key)) == length && bytes.Equal(m.source[off:end], key) {
 					runtime.KeepAlive(m)
 					return loc, true
 				}
@@ -547,15 +547,15 @@ func (m *storeMappedKeys) lookupFlexible(hash uint64, key string) (Location, boo
 	}
 }
 
-func (m *storeMappedKeys) keyAt(base uint64, ordinal uint8) string {
-	return m.key(base + uint64(ordinal))
+func (m *storeMappedKeys) keyBytesAt(base uint64, ordinal uint8) []byte {
+	return m.keyBytes(base + uint64(ordinal))
 }
 
 // lookupKeyChunk returns the already-resolved chunk with the stable
 // location. Hot callers therefore walk the persistent chunk vector once. The
 // mapped base's table already performed exact-key comparison; only a page that
 // has since been rebuilt needs a second comparison against its current slot.
-func (s *State) lookupKeyChunk(hash uint64, key string) (*Chunk, Location, bool) {
+func (s *State) lookupKeyChunk(hash uint64, key []byte) (*Chunk, Location, bool) {
 	if s == nil {
 		return nil, Location{}, false
 	}
@@ -568,7 +568,7 @@ func (s *State) lookupKeyChunk(hash uint64, key string) (*Chunk, Location, bool)
 	if loc, ok := s.baseKeys.lookup(hash, key); ok {
 		chunk := s.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
-			(chunk.mappedKeys == s.baseKeys || chunk.Key(int(loc.Slot)) == key) {
+			(chunk.mappedKeys == s.baseKeys || bytes.Equal(chunk.KeyBytes(int(loc.Slot)), key)) {
 			return chunk, loc, true
 		}
 	}

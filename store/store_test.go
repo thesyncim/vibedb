@@ -60,14 +60,14 @@ func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
 		"a": `{"v":"old"}`,
 		"b": `{"v":"other"}`,
 	} {
-		if _, err := collection.Put(key, []byte(doc)); err != nil {
+		if _, err := collection.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	old, _ := collection.Snapshot()
-	compiled := old.CompileKey("a")
-	empty := old.CompileKey("")
-	absent := old.CompileKey("later")
+	compiled := old.CompileKey([]byte("a"))
+	empty := old.CompileKey(nil)
+	absent := old.CompileKey([]byte("later"))
 	if raw, ok := old.GetRawKey(compiled); !ok || string(raw.Bytes()) != `{"v":"old"}` {
 		t.Fatalf("compiled old read = (%q,%v)", raw.Bytes(), ok)
 	}
@@ -75,13 +75,13 @@ func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
 		t.Fatalf("compiled empty-key read = (%q,%v)", raw.Bytes(), ok)
 	}
 
-	if _, err := collection.Put("a", []byte(`{"v":"new"}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"v":"new"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("a", []byte(`{"v":"moved"}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"v":"moved"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("later", []byte(`{"v":"appeared"}`)); err != nil {
+	if _, err := collection.Put([]byte("later"), []byte(`{"v":"appeared"}`)); err != nil {
 		t.Fatal(err)
 	}
 	current, _ := collection.Snapshot()
@@ -96,7 +96,7 @@ func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
 	}
 
 	other := &Table{Options: Options{}}
-	if _, err := other.Put("a", []byte(`{"v":"other-store"}`)); err != nil {
+	if _, err := other.Put([]byte("a"), []byte(`{"v":"other-store"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if raw, ok := other.GetRawKey(compiled); !ok || string(raw.Bytes()) != `{"v":"other-store"}` {
@@ -106,11 +106,11 @@ func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
 
 func TestStoreCompiledKeySteadyAllocs(t *testing.T) {
 	collection := &Table{Options: Options{ShapeTapes: true}}
-	if _, err := collection.Put("key", []byte(`{"value":1}`)); err != nil {
+	if _, err := collection.Put([]byte("key"), []byte(`{"value":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, _ := collection.Snapshot()
-	key := snapshot.CompileKey("key")
+	key := snapshot.CompileKey([]byte("key"))
 	if allocs := testing.AllocsPerRun(1000, func() {
 		if raw, ok := snapshot.GetRawKey(key); !ok || len(raw.Bytes()) == 0 {
 			panic("compiled key miss")
@@ -123,10 +123,10 @@ func TestStoreCompiledKeySteadyAllocs(t *testing.T) {
 func TestStoreCompiledKeyMutationDifferential(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 7, ShapeTapes: true}}
 	const keyCount = 96
-	keys := make([]string, keyCount)
+	keys := make([][]byte, keyCount)
 	compiled := make([]CompiledKey, keyCount)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("key-%02d", i)
+		keys[i] = fmt.Appendf(nil, "key-%02d", i)
 		if i%3 != 0 {
 			if _, err := collection.Put(keys[i], []byte(fmt.Sprintf(`{"step":0,"key":%d}`, i))); err != nil {
 				t.Fatal(err)
@@ -208,7 +208,7 @@ func TestStoreMutationSnapshotDifferential(t *testing.T) {
 					held = append(held, before)
 				}
 				doc := fmt.Sprintf(`{"id":%d,"key":%q,"g":%d,"value":"v-%03d"}`, step, key, step%11, rng.Intn(80))
-				created, err := collection.Put(key, []byte(doc))
+				created, err := collection.Put([]byte(key), []byte(doc))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -227,7 +227,7 @@ func TestStoreMutationSnapshotDifferential(t *testing.T) {
 				// Holding old versions while the writer churns is the lifetime
 				// assertion; a traversal under checkptr/race must remain sound.
 				count := 0
-				snapshot.Range(func(_ string, value vibejson.RawValue) bool {
+				snapshot.Range(func(_ []byte, value vibejson.RawValue) bool {
 					if !vibejson.Valid(value.Bytes()) {
 						t.Fatal("held snapshot contains invalid JSON")
 					}
@@ -246,14 +246,15 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 8 {
 		doc := fmt.Sprintf(`{"id":%d,"group":1,"active":true,"name":"old"}`, i)
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	lookupSource := func(key string) []byte {
 		state := collection.state.Load()
-		loc, ok := storekey.Lookup(state.keys, maphash.String(state.seed, key), key)
+		keyBytes := []byte(key)
+		loc, ok := storekey.Lookup(state.keys, maphash.Bytes(state.seed, keyBytes), keyBytes)
 		if !ok {
 			t.Fatalf("missing key %q", key)
 		}
@@ -291,7 +292,7 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 	}
 
 	replacement := []byte(`{"id":3,"group":9,"active":false,"name":"new"}`)
-	if created, err := collection.Put("k3", replacement); err != nil || created {
+	if created, err := collection.Put([]byte("k3"), replacement); err != nil || created {
 		t.Fatalf("Put update = (%v,%v), want (false,nil)", created, err)
 	}
 	replacement[7] = '8'
@@ -312,10 +313,10 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 	if &afterChunk.Docs.narrow[0] == &beforeChunk.Docs.narrow[0] {
 		t.Fatal("new chunk reused the published narrow-value slab")
 	}
-	if raw, ok := before.GetRaw("k3"); !ok || string(raw.Bytes()) != `{"id":3,"group":1,"active":true,"name":"old"}` {
+	if raw, ok := before.GetRaw([]byte("k3")); !ok || string(raw.Bytes()) != `{"id":3,"group":1,"active":true,"name":"old"}` {
 		t.Fatalf("old snapshot changed after update: %q, %v", raw.Bytes(), ok)
 	}
-	if raw, ok := after.GetRaw("k3"); !ok || string(raw.Bytes()) != `{"id":3,"group":9,"active":false,"name":"new"}` {
+	if raw, ok := after.GetRaw([]byte("k3")); !ok || string(raw.Bytes()) != `{"id":3,"group":9,"active":false,"name":"new"}` {
 		t.Fatalf("new snapshot aliases caller input: %q, %v", raw.Bytes(), ok)
 	}
 
@@ -323,14 +324,14 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 	// only B: sharing live immutable records cannot turn into shape history.
 	churn := &Table{Options: Options{ChunkDocuments: 3, ShapeTapes: true}}
 	for i := range 3 {
-		_, _ = churn.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"a":%d,"x":true}`, i)))
+		_, _ = churn.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"a":%d,"x":true}`, i)))
 	}
 	oldRec := churn.state.Load().Chunks.Get(0).Docs.ShapeTapeRefAt(0).Rec
 	if oldRec == nil {
 		t.Fatal("layout A row carries no shape record")
 	}
 	for i := range 3 {
-		if _, err := churn.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"b":%d,"y":false}`, i))); err != nil {
+		if _, err := churn.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"b":%d,"y":false}`, i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -359,22 +360,23 @@ func checkTableSnapshot(t testing.TB, snapshot Snapshot, want map[string]string)
 		t.Fatalf("Snapshot.Len = %d, want %d", snapshot.Len(), len(want))
 	}
 	seen := make(map[string]bool, len(want))
-	snapshot.Range(func(key string, value vibejson.RawValue) bool {
-		if seen[key] {
-			t.Fatalf("Range repeated %q", key)
+	snapshot.Range(func(key []byte, value vibejson.RawValue) bool {
+		k := string(key)
+		if seen[k] {
+			t.Fatalf("Range repeated %q", k)
 		}
-		seen[key] = true
-		if string(value.Bytes()) != want[key] {
-			t.Fatalf("Range(%q) = %s, want %s", key, value.Bytes(), want[key])
+		seen[k] = true
+		if string(value.Bytes()) != want[k] {
+			t.Fatalf("Range(%q) = %s, want %s", k, value.Bytes(), want[k])
 		}
 		return true
 	})
 	for key, doc := range want {
-		raw, ok := snapshot.GetRaw(key)
+		raw, ok := snapshot.GetRaw([]byte(key))
 		if !ok || string(raw.Bytes()) != doc {
 			t.Fatalf("GetRaw(%q) = (%s,%v), want (%s,true)", key, raw.Bytes(), ok, doc)
 		}
-		index, ok := snapshot.Get(key)
+		index, ok := snapshot.Get([]byte(key))
 		if !ok || string(index.Root().Raw().Bytes()) != doc {
 			t.Fatalf("Get(%q) mismatch", key)
 		}
@@ -383,14 +385,14 @@ func checkTableSnapshot(t testing.TB, snapshot Snapshot, want map[string]string)
 
 func TestStoreInvalidPutRollback(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
-	if _, err := collection.Put("bad", []byte(`{"x":`)); err == nil {
+	if _, err := collection.Put([]byte("bad"), []byte(`{"x":`)); err == nil {
 		t.Fatal("invalid Put succeeded")
 	}
 	if collection.Len() != 0 || collection.Generation() != 0 {
 		t.Fatalf("failed Put changed visible state: Len=%d Generation=%d", collection.Len(), collection.Generation())
 	}
 	for i := range 100 {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -398,7 +400,7 @@ func TestStoreInvalidPutRollback(t *testing.T) {
 	// snapshot taken now keeps its exact 100-row view while the writer churns on.
 	old, _ := collection.Snapshot()
 	for i := range 100 {
-		if _, err := collection.Put(fmt.Sprintf("r%d", i), []byte(fmt.Sprintf(`{"n":%d}`, -i))); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "r%d", i), []byte(fmt.Sprintf(`{"n":%d}`, -i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -421,7 +423,7 @@ func TestStoreAddressSpaceOverflow(t *testing.T) {
 	next.Chunks.Count = ^uint32(0)
 	collection.state.Store(&next)
 	collection.mu.Unlock()
-	if _, err := collection.Put("overflow", []byte(`{"v":1}`)); !errors.Is(err, ErrTooLarge) {
+	if _, err := collection.Put([]byte("overflow"), []byte(`{"v":1}`)); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Put overflow error = %v, want %v", err, ErrTooLarge)
 	}
 }
@@ -429,16 +431,17 @@ func TestStoreAddressSpaceOverflow(t *testing.T) {
 func TestStoreSnapshotReadSteadyAllocs(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 32 {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"x"}`, i))); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"x"}`, i))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	snapshot, _ := collection.Snapshot()
-	if _, ok := snapshot.GetRaw("k17"); !ok {
+	key := []byte("k17")
+	if _, ok := snapshot.GetRaw(key); !ok {
 		t.Fatal("warm GetRaw miss")
 	}
 	allocs := testing.AllocsPerRun(100, func() {
-		if raw, ok := snapshot.GetRaw("k17"); !ok || len(raw.Bytes()) == 0 {
+		if raw, ok := snapshot.GetRaw(key); !ok || len(raw.Bytes()) == 0 {
 			panic("GetRaw miss")
 		}
 	})
@@ -447,7 +450,7 @@ func TestStoreSnapshotReadSteadyAllocs(t *testing.T) {
 	}
 	allocs = testing.AllocsPerRun(100, func() {
 		count := 0
-		snapshot.Range(func(_ string, _ vibejson.RawValue) bool {
+		snapshot.Range(func(_ []byte, _ vibejson.RawValue) bool {
 			count++
 			return true
 		})
@@ -471,21 +474,21 @@ func TestStoreSnapshotReadSteadyAllocs(t *testing.T) {
 func TestStoreConcurrentSnapshots(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true, ValueDict: true, Postings: true}}
 	for i := range 64 {
-		_, _ = collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"same"}`, i)))
+		_, _ = collection.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"same"}`, i)))
 	}
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for i := range 1000 {
 				snapshot, _ := collection.Snapshot()
-				if raw, ok := snapshot.GetRaw(fmt.Sprintf("k%d", i%64)); ok && !vibejson.Valid(raw.Bytes()) {
+				if raw, ok := snapshot.GetRaw(fmt.Appendf(nil, "k%d", i%64)); ok && !vibejson.Valid(raw.Bytes()) {
 					t.Error("reader observed invalid JSON")
 				}
 			}
 		})
 	}
 	for i := range 1000 {
-		key := fmt.Sprintf("k%d", i%64)
+		key := fmt.Appendf(nil, "k%d", i%64)
 		if _, err := collection.Put(key, []byte(fmt.Sprintf(`{"n":%d,"s":"same"}`, i))); err != nil {
 			t.Fatal(err)
 		}
@@ -496,7 +499,7 @@ func TestStoreConcurrentSnapshots(t *testing.T) {
 func TestStoreBornWithPostingsProbes(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
 	for i := range 14 {
-		_, _ = collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i)))
+		_, _ = collection.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i)))
 	}
 	needle := refIndex(t, `1`)
 	wantContains := []string{"k1", "k4", "k7", "k10", "k13"}
@@ -529,7 +532,7 @@ func TestStoreIndexedSnapshotProbeSteadyAllocs(t *testing.T) {
 	seed := func(options Options) Snapshot {
 		collection := &Table{Options: options}
 		for i := range 32 {
-			if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i))); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -572,14 +575,14 @@ func TestStoreIndexedSnapshotProbeSteadyAllocs(t *testing.T) {
 func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
 	src := []byte(`{"v":"owned"}`)
-	created, err := collection.Put("", src)
+	created, err := collection.Put(nil, src)
 	if err != nil || !created {
 		t.Fatalf("Put empty key = (%v,%v), want (true,nil)", created, err)
 	}
 	for i := range src {
 		src[i] = 'x'
 	}
-	raw, ok := collection.GetRaw("")
+	raw, ok := collection.GetRaw(nil)
 	if !ok || string(raw.Bytes()) != `{"v":"owned"}` {
 		t.Fatalf("table retained caller source: (%s,%v)", raw.Bytes(), ok)
 	}
@@ -588,7 +591,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 	// initialization must not change the representation of later chunks.
 	collection.Options.ChunkDocuments = 64
 	for i := range 4 {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(`{"v":1}`)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(`{"v":1}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -598,7 +601,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 	}
 
 	invalid := &Table{Options: Options{ChunkDocuments: MaxChunkDocuments + 1}}
-	if _, err := invalid.Put("k", []byte(`null`)); err == nil {
+	if _, err := invalid.Put([]byte("k"), []byte(`null`)); err == nil {
 		t.Fatal("Put accepted invalid Options")
 	}
 	if _, err := invalid.CreateIndex(IndexDefinition{Name: "i", Paths: []string{"/v"}}); err == nil {
@@ -696,7 +699,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 			want := make(map[string]string, 10)
 			for i := range 10 {
 				key := fmt.Sprintf("k%d", i)
-				if _, err := collection.Put(key, []byte(doc(i))); err != nil {
+				if _, err := collection.Put([]byte(key), []byte(doc(i))); err != nil {
 					t.Fatal(err)
 				}
 				want[key] = doc(i)
@@ -706,7 +709,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 			// A replacement is a rebuild that parses the one new document; the
 			// surviving rows it carries in by reference must keep the exact tapes
 			// they were given, and the published chunk must still be sealed.
-			if created, err := collection.Put("k3", []byte(doc(300))); err != nil || created {
+			if created, err := collection.Put([]byte("k3"), []byte(doc(300))); err != nil || created {
 				t.Fatalf("Put update = (%v,%v), want (false,nil)", created, err)
 			}
 			want["k3"] = doc(300)

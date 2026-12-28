@@ -88,7 +88,7 @@ func TestHeapContainmentBudgetPropagatesAcrossSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("row", document); err != nil {
+	if _, err := collection.Put([]byte("row"), document); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := collection.Snapshot()
@@ -203,10 +203,10 @@ func TestJoinedContainmentBudgetPropagatesFromInnerAndOuter(t *testing.T) {
 			} else {
 				innerDocument = []byte(`{"join":"match","hay":` + haystack + `}`)
 			}
-			if _, err := outer.Put("outer-key", outerDocument); err != nil {
+			if _, err := outer.Put([]byte("outer-key"), outerDocument); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := inner.Put("inner-key", innerDocument); err != nil {
+			if _, err := inner.Put([]byte("inner-key"), innerDocument); err != nil {
 				t.Fatal(err)
 			}
 

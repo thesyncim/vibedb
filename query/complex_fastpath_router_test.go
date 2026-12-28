@@ -59,13 +59,13 @@ func buildComplexRouterP2Fixture(t testing.TB, entityCount, memberCount int) (*E
 		}
 		doc := fmt.Sprintf(`{"entity_id":%d,"tenant_id":%d,"kind":%d,"disabled":%s,"hidden":%s,"deleted":%s,"last_event_at":%s,"created_at":%s}`,
 			entities.EntityID[r], entities.TenantID[r], entities.Kind[r], dis, hid, del, last, cre)
-		if _, err := entDB.Put(fmt.Sprintf("e:%d", r), []byte(doc)); err != nil {
+		if _, err := entDB.Put(fmt.Appendf(nil, "e:%d", r), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i, r := range cand {
 		doc := fmt.Sprintf(`{"tenant_id":1,"account_id":42,"entity_id":%d}`, entities.EntityID[r])
-		if _, err := memDB.Put(fmt.Sprintf("m:%d", i), []byte(doc)); err != nil {
+		if _, err := memDB.Put(fmt.Appendf(nil, "m:%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

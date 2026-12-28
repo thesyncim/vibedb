@@ -10,10 +10,10 @@ func TestTableDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("a", []byte(`{"group":"x"}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"group":"x"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("b", []byte(`{"group":"x"}`)); err != nil {
+	if _, err := collection.Put([]byte("b"), []byte(`{"group":"x"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := collection.CreateIndex(IndexDefinition{Name: "by_group", Paths: []string{"/group"}}); err != nil {
@@ -25,17 +25,17 @@ func TestTableDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 	before, _ := collection.Snapshot()
 	beforeGeneration := collection.Generation()
 
-	deleted, err := collection.Delete("a")
+	deleted, err := collection.Delete([]byte("a"))
 	if err != nil || !deleted {
 		t.Fatalf("Delete = %v,%v", deleted, err)
 	}
 	if collection.Generation() != beforeGeneration+1 || collection.Len() != 1 {
 		t.Fatalf("state = generation %d len %d", collection.Generation(), collection.Len())
 	}
-	if _, ok := collection.GetRaw("a"); ok {
+	if _, ok := collection.GetRaw([]byte("a")); ok {
 		t.Fatal("deleted key remains in current table")
 	}
-	if raw, ok := before.GetRaw("a"); !ok || string(raw.Bytes()) != `{"group":"x"}` {
+	if raw, ok := before.GetRaw([]byte("a")); !ok || string(raw.Bytes()) != `{"group":"x"}` {
 		t.Fatalf("old snapshot = %q,%v", raw.Bytes(), ok)
 	}
 	current, _ := collection.Snapshot()
@@ -46,7 +46,7 @@ func TestTableDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 	if !slices.Equal(keys, []string{"b"}) {
 		t.Fatalf("indexed keys = %v", keys)
 	}
-	if deleted, err := collection.Delete("missing"); err != nil || deleted {
+	if deleted, err := collection.Delete([]byte("missing")); err != nil || deleted {
 		t.Fatalf("missing Delete = %v,%v", deleted, err)
 	}
 	if collection.Generation() != beforeGeneration+1 {
@@ -66,16 +66,16 @@ func TestTableDeleteMappedBaseAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deleted, err := collection.Delete("base"); err != nil || !deleted {
+	if deleted, err := collection.Delete([]byte("base")); err != nil || !deleted {
 		t.Fatalf("Delete mapped key = %v,%v", deleted, err)
 	}
-	if _, ok := collection.GetRaw("base"); ok {
+	if _, ok := collection.GetRaw([]byte("base")); ok {
 		t.Fatal("mapped key remains visible")
 	}
-	if created, err := collection.Put("base", []byte(`{"v":2}`)); err != nil || !created {
+	if created, err := collection.Put([]byte("base"), []byte(`{"v":2}`)); err != nil || !created {
 		t.Fatalf("reinsert = created %v, err %v", created, err)
 	}
-	raw, ok := collection.GetRaw("base")
+	raw, ok := collection.GetRaw([]byte("base"))
 	if !ok || string(raw.Bytes()) != `{"v":2}` {
 		t.Fatalf("reinserted value = %q,%v", raw.Bytes(), ok)
 	}

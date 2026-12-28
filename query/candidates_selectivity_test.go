@@ -160,7 +160,7 @@ func TestAndCandidatesSelectivityOrderAndShortCircuitHeap(t *testing.T) {
 				`{"user_id":%d,"status":"%s","skew":"%s","rare":"%s","payload":%d}`,
 				i, status, skew, rare, i*3,
 			)
-			if _, err := col.Put(fmt.Sprintf("k%05d", i), []byte(doc)); err != nil {
+			if _, err := col.Put(fmt.Appendf(nil, "k%05d", i), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := seg.Append([]byte(doc)); err != nil {

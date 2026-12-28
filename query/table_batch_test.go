@@ -52,7 +52,7 @@ func tableBatchSources(t *testing.T, size int, driving string) (batches, documen
 			for c, name := range names {
 				members[c] = fmt.Sprintf("%q:%s", name, row[c])
 			}
-			if _, err := stored.Put(fmt.Sprintf("%04d", i), []byte("{"+strings.Join(members, ",")+"}")); err != nil {
+			if _, err := stored.Put(fmt.Appendf(nil, "%04d", i), []byte("{"+strings.Join(members, ",")+"}")); err != nil {
 				t.Fatal(err)
 			}
 		}

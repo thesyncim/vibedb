@@ -171,7 +171,7 @@ func (e *ephemeralClusterTable) populateStoreDB(db *store.Database) error {
 		return err
 	}
 	for _, idx := range e.order {
-		if _, err := col.Put(string(e.keys.get(idx)), e.docAtEntry(idx)); err != nil {
+		if _, err := col.Put(e.keys.get(idx), e.docAtEntry(idx)); err != nil {
 			return err
 		}
 	}
@@ -274,13 +274,13 @@ func (s *postgresSession) queryTxDDLLocalInto(
 					doc = repl
 				}
 			}
-			if _, err := col.Put(string(pk), doc); err != nil {
+			if _, err := col.Put(pk, doc); err != nil {
 				return err
 			}
 		}
 		if ov != nil {
 			for _, idx := range ov.order {
-				if _, err := col.Put(string(ov.keys.get(idx)), ov.docAtEntry(idx)); err != nil {
+				if _, err := col.Put(ov.keys.get(idx), ov.docAtEntry(idx)); err != nil {
 					return err
 				}
 			}

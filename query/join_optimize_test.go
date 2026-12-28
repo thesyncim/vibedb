@@ -52,7 +52,7 @@ func buildJoinOptimizeTestDB(t testing.TB, hugeRows, midRows, tinyRows int) (*st
 			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		for i, doc := range docs {
-			if _, err := col.Put(fmt.Sprintf("%s-%05d", name, i), []byte(doc)); err != nil {
+			if _, err := col.Put(fmt.Appendf(nil, "%s-%05d", name, i), []byte(doc)); err != nil {
 				t.Fatalf("Put(%q, %d): %v", name, i, err)
 			}
 		}

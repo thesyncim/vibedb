@@ -158,7 +158,7 @@ func TestJoinPrimaryKeyMatchingIsNotCoerced(t *testing.T) {
 		`{"id":6,"ref":"x"}`,
 	}
 	for i, doc := range outerDocs {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -167,7 +167,7 @@ func TestJoinPrimaryKeyMatchingIsNotCoerced(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"", "unrelated"} {
-		if _, err := inner.Put(key, []byte(`{"tier":"pro"}`)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(`{"tier":"pro"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -218,7 +218,7 @@ func TestJoinNullInnerKeysAreNotCollected(t *testing.T) {
 		`{"id":2,"ref":null}`,
 		`{"id":3}`,
 	} {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -237,7 +237,7 @@ func TestJoinNullInnerKeysAreNotCollected(t *testing.T) {
 		"i1": `{"code":null}`,
 		"i2": `{}`,
 	} {
-		if _, err := inner.Put(key, []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -279,7 +279,7 @@ func TestJoinContainerKeysDeclineIndexLowering(t *testing.T) {
 		`{"id":3,"ref":[1,2]}`,
 		`{"id":4,"ref":"scalar"}`,
 	} {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,7 +298,7 @@ func TestJoinContainerKeysDeclineIndexLowering(t *testing.T) {
 		"b": `{"code":{}}`,
 		"c": `{"code":"scalar"}`,
 	} {
-		if _, err := inner.Put(key, []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -334,7 +334,7 @@ func TestJoinDuplicateInnerMatchesKeepOuterRowOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(`{"ref":"shared"}`)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(`{"ref":"shared"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -343,7 +343,7 @@ func TestJoinDuplicateInnerMatchesKeepOuterRowOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := inner.Put(fmt.Sprintf("i%d", i), []byte(`{"code":"shared"}`)); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "i%d", i), []byte(`{"code":"shared"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}

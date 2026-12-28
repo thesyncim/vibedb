@@ -24,7 +24,7 @@ func legacySQLJoinDatabase(
 		t.Fatal(err)
 	}
 	for i, doc := range leftDocs {
-		if _, err := left.Put(fmt.Sprintf("l%d", i), []byte(doc)); err != nil {
+		if _, err := left.Put(fmt.Appendf(nil, "l%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -43,7 +43,7 @@ func legacySQLJoinDatabase(
 		t.Fatal(err)
 	}
 	for i, doc := range rightDocs {
-		if _, err := right.Put(fmt.Sprintf("r%d", i), []byte(doc)); err != nil {
+		if _, err := right.Put(fmt.Appendf(nil, "r%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

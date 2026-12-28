@@ -18,7 +18,7 @@ import (
 func indexedScalarTable(t *testing.T) *Table {
 	t.Helper()
 	collection := &Table{Options: Options{ChunkDocuments: 4}}
-	if _, err := collection.Put("a", []byte(`{"v":1}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	info, err := collection.CreateIndex(IndexDefinition{Name: "v", Paths: []string{"/v"}})

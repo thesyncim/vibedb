@@ -33,7 +33,7 @@ func lateralStatementDatabase(t testing.TB) *store.Database {
 			t.Fatal(err)
 		}
 		for i, doc := range docs {
-			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, i), []byte(doc)); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "%s-%d", name, i), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -312,7 +312,7 @@ func TestSQLLateralMidApplyTypeFailurePublishesNothingAndRecovers(t *testing.T) 
 				t.Fatal(err)
 			}
 			for i, doc := range docs {
-				if _, err := collection.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+				if _, err := collection.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -436,7 +436,7 @@ func TestSQLLateralExactDecimalStringNullAndMissingBindings(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, doc := range docs {
-			if _, err := collection.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+			if _, err := collection.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -800,7 +800,7 @@ func TestSQLLateralDoesNotMemoizeWithoutVolatilityProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, doc := range []string{`{"id":"x","k":1}`, `{"id":"y","k":1}`} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -808,7 +808,7 @@ func TestSQLLateralDoesNotMemoizeWithoutVolatilityProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inner.Put("0", []byte(`{"id":"match","k":1}`)); err != nil {
+	if _, err := inner.Put([]byte("0"), []byte(`{"id":"match","k":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	statement, exec, got := runLateralStatement(t, db, `
@@ -837,7 +837,7 @@ func TestSQLLateralOuterGateLeafKindsAndNullMissingSemantics(t *testing.T) {
 		`{"id":2,"tag":"Beta","nullable":1}`,
 		`{"id":3,"tag":"gamma"}`,
 	} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -846,7 +846,7 @@ func TestSQLLateralOuterGateLeafKindsAndNullMissingSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
-		if _, err := inner.Put(fmt.Sprint(i), []byte(fmt.Sprintf(`{"owner":%d}`, i))); err != nil {
+		if _, err := inner.Put([]byte(fmt.Sprint(i)), []byte(fmt.Sprintf(`{"owner":%d}`, i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -902,7 +902,7 @@ func TestSQLLateralCorrelatedProjectionPreservesExactContainersNullAndMissing(t 
 		`{"id":1,"v":{"tier":"gold"},"n":null}`,
 		`{"id":2,"v":[1,2]}`,
 	} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -911,7 +911,7 @@ func TestSQLLateralCorrelatedProjectionPreservesExactContainersNullAndMissing(t 
 		t.Fatal(err)
 	}
 	for i, doc := range []string{`{"owner":1}`, `{"owner":2}`} {
-		if _, err := inner.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -447,7 +447,7 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 	t.Cleanup(func() { _ = emptyFile.Close() })
 	emptyOpts := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	emptySource := &store.Table{}
-	if _, err := emptySource.Put("seed", []byte(`{"k":1,"v":1}`)); err != nil {
+	if _, err := emptySource.Put([]byte("seed"), []byte(`{"k":1,"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := durable.CreateFromPrimary(emptySource, emptyFile, emptyOpts); err != nil {

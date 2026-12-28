@@ -40,7 +40,7 @@ func joinBenchDatabase(b testing.TB, outerRows, customers, matching int, indexed
 	for i := 0; i < outerRows; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"customer":"c%d","total":%d,"region":"r%d"}`,
 			i, i%customers, i%997, i%8)
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -60,7 +60,7 @@ func joinBenchDatabase(b testing.TB, outerRows, customers, matching int, indexed
 			tier = "pro"
 		}
 		doc := fmt.Sprintf(`{"tier":%q,"seat":%d,"name":"c%d"}`, tier, i, i)
-		if _, err := buyers.Put(fmt.Sprintf("c%d", i), []byte(doc)); err != nil {
+		if _, err := buyers.Put(fmt.Appendf(nil, "c%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -302,7 +302,7 @@ func joinSelectiveDatabase(b testing.TB, outerRows, customers, matching int) *st
 		// Spread over the whole customer space with a stride coprime to it, so
 		// the references are scattered across chunks rather than clustered.
 		doc := fmt.Sprintf(`{"id":%d,"customer":"c%d","total":%d}`, i, (i*7919)%customers, i%997)
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -316,7 +316,7 @@ func joinSelectiveDatabase(b testing.TB, outerRows, customers, matching int) *st
 			tier = "pro"
 		}
 		doc := fmt.Sprintf(`{"tier":%q,"seat":%d,"name":"c%d"}`, tier, i, i)
-		if _, err := buyers.Put(fmt.Sprintf("c%d", i), []byte(doc)); err != nil {
+		if _, err := buyers.Put(fmt.Appendf(nil, "c%d", i), []byte(doc)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -483,7 +483,7 @@ func benchFanOutDatabase(b testing.TB, orderRows, users int) *store.Database {
 		b.Fatal(err)
 	}
 	for i := 0; i < users; i++ {
-		if _, err := people.Put(fmt.Sprintf("u%d", i),
+		if _, err := people.Put(fmt.Appendf(nil, "u%d", i),
 			[]byte(fmt.Sprintf(`{"id":%d,"name":"user-%d"}`, i, i))); err != nil {
 			b.Fatal(err)
 		}
@@ -493,7 +493,7 @@ func benchFanOutDatabase(b testing.TB, orderRows, users int) *store.Database {
 		b.Fatal(err)
 	}
 	for i := 0; i < orderRows; i++ {
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(fmt.Sprintf(
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(fmt.Sprintf(
 			`{"user_id":%d,"seat":%d,"total":%d}`, i%users, i, i%997))); err != nil {
 			b.Fatal(err)
 		}

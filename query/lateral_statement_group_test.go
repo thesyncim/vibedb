@@ -156,7 +156,7 @@ func TestSQLLateralCorrelatedAggregateExactDecimalsNullMissingAndContainers(t *t
 		`{"id":3}`,
 		`{"id":4,"v":{"exact":true}}`,
 	} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestSQLLateralCorrelatedAggregateExactDecimalsNullMissingAndContainers(t *t
 		`{"owner":2,"x":null}`, `{"owner":3}`,
 		`{"owner":4,"x":{"exact":true}}`,
 	} {
-		if _, err := inner.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

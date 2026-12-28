@@ -278,7 +278,7 @@ func fileProjectionIndexedSnapshot(tb testing.TB) (*durable.Snapshot, *store.Seg
 			`{"id":%q,"bucket":%d,"score":%d}`,
 			id, row%16, row,
 		)
-		if _, err := source.Put(id, document); err != nil {
+		if _, err := source.Put([]byte(id), document); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 		if _, err := docs.Append(document); err != nil {
