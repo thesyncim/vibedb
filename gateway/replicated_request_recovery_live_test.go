@@ -147,7 +147,7 @@ func TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest(t *testing.T) 
 	var executions atomic.Int32
 	pins := newLiveRacePins(ledger, &executions)
 	close(pins.execute)
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,11 +204,11 @@ func TestDurableRequestClientFollowsAnotherGatewaysRecovery(t *testing.T) {
 		pinsA.later = ErrDurableRequestPinHeld
 		pinsB := newLiveRacePins(ledger, &executions)
 		close(pinsB.resume)
-		gatewayA, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pinsA)
+		gatewayA, err := topology.newService(ledger, typedServiceRunnerStop{}, pinsA)
 		if err != nil {
 			t.Fatal(err)
 		}
-		gatewayB, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pinsB)
+		gatewayB, err := topology.newService(ledger, typedServiceRunnerStop{}, pinsB)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +269,7 @@ func TestDurableRequestFollowEndsWithTheCallersContext(t *testing.T) {
 	pins := newLiveRacePins(ledger, &executions)
 	close(pins.resume)
 	pins.first, pins.later = ErrDurableRequestPinHeld, ErrDurableRequestPinHeld
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

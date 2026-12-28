@@ -128,7 +128,7 @@ func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		table, err := newClusterTable(s, snap, "items")
+		table, err := s.newClusterTable(snap, "items")
 		if err != nil {
 			t.Fatal(err)
 		}

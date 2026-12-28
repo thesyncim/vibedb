@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"sync"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -240,9 +240,8 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 	}
 	// RETURNING only reads the written images, in mutation order. A segment
 	// avoids creating a database, primary index and synthetic keys per write.
-	w, _ := returningWorkspaces.Get().(*returningWorkspace)
-	if w == nil {
-		w = new(returningWorkspace)
+	w := returningWorkspaces.Get()
+	if w.closeRows == nil {
 		w.closeRows = w.release
 	}
 	_, docs, err := p.execWrite(ctx, args, &w.image)
@@ -286,7 +285,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 
 // The cursor exclusively owns the workspace until Close, even if the
 // statement is closed or executed again before the rows are consumed.
-var returningWorkspaces sync.Pool
+var returningWorkspaces memlife.Pool[returningWorkspace]
 
 type returningWorkspace struct {
 	image     returningImage

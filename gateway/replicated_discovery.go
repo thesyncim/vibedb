@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -38,9 +39,9 @@ type discoveryScratch struct {
 	hedge   *time.Timer
 }
 
-var discoveryScratchPool = sync.Pool{New: func() any {
+var discoveryScratchPool = memlife.NewPool(func() *discoveryScratch {
 	return &discoveryScratch{results: make(chan discoveryObservation, ServingReplicaCount+1)}
-}}
+}, nil)
 
 func (s *discoveryScratch) release(cancel context.CancelFunc) {
 	cancel()
@@ -69,7 +70,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	// including refreshes. Wait for worker results on attempt timeout so
 	// the caller retains transport errors and missed-voter observations.
 	attempt, cancel := tightenTimeoutSignal(ctx, executor.attemptTimeout)
-	scratch := discoveryScratchPool.Get().(*discoveryScratch)
+	scratch := discoveryScratchPool.Get()
 	results := scratch.results
 	defer scratch.release(cancel)
 	var visited uint8

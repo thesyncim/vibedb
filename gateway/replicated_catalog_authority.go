@@ -520,7 +520,7 @@ func (authority *ReplicatedCatalogAuthority) ReadAttested(
 ) (ReplicatedCatalogSeedReceipt, error) {
 	if authority != nil {
 		if tracker := authority.routeSeed.Load(); tracker != nil && tracker.immutable != immutableGenesis {
-			equal, compareErr := equalCatalogSnapshots(tracker.immutable, immutableGenesis)
+			equal, compareErr := tracker.immutable.equalCatalog(immutableGenesis)
 			if compareErr != nil || !equal {
 				return ReplicatedCatalogSeedReceipt{}, errors.Join(
 					compareErr, ErrReplicatedCatalogConflict,
@@ -911,7 +911,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 			return stateErr
 		}
 		if splitBase != nil {
-			if equal, err := equalCatalogSnapshots(current, splitBase); err != nil || !equal {
+			if equal, err := current.equalCatalog(splitBase); err != nil || !equal {
 				return errors.Join(err, ErrReplicatedCatalogConflict)
 			}
 		} else if _, stateErr = state.advanceCatalogState(next); stateErr != nil {
@@ -995,7 +995,7 @@ func (authority *ReplicatedCatalogAuthority) publishCommittedCatalogAfter(
 	if current == nil || next == nil || current.Generation() != next.Generation() {
 		return err
 	}
-	equal, compareErr := equalCatalogSnapshots(current, next)
+	equal, compareErr := current.equalCatalog(next)
 	if compareErr != nil {
 		return errors.Join(err, compareErr)
 	}

@@ -602,7 +602,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 				t.Fatalf("duplicate backfill err = %T %v, want 23505 / ErrUniqueConstraint", backfillErr, backfillErr)
 			}
 			// Stage 3a: Clean rollback removes incomplete IndexBuilding descriptor and placement.
-			aborted, abortErr := BuildGlobalIndexAbortTransition(buildingSnap, "items", "idx_ab")
+			aborted, abortErr := buildingSnap.BuildGlobalIndexAbortTransition("items", "idx_ab")
 			if abortErr != nil {
 				t.Fatalf("BuildGlobalIndexAbortTransition: %v", abortErr)
 			}

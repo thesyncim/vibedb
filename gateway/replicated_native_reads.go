@@ -92,11 +92,8 @@ func runRecoveryRead[T any](ctx context.Context, executor *ReplicatedExecutor, r
 	template shardservice.ReplicatedRequest, expected shardservice.ReplicatedResponseKind, minimum uint64,
 	decode func(*shardservice.ReplicatedResponse, int) (T, error)) (T, error) {
 	var zero T
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-	defer func() {
-		*req = shardservice.ReplicatedRequest{}
-		replicatedRequestPool.Put(req)
-	}()
+	req := replicatedRequestPool.Get()
+	defer replicatedRequestPool.Put(req)
 	preferred := route.Replicas[0].Member
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
@@ -495,26 +492,15 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 		return ReplicatedBatchPointResult{}, ErrReplicatedRoute
 	}
 	route.membershipStable = true
-	var packedBuf []byte
-	if bufPtr, ok := replicatedBatchReadBufPool.Get().(*[]byte); ok {
-		packedBuf = (*bufPtr)[:0]
-		defer func() {
-			if cap(packedBuf) <= 64<<10 {
-				*bufPtr = packedBuf[:0]
-				replicatedBatchReadBufPool.Put(bufPtr)
-			}
-		}()
-	}
-	packed, err := replicatedstate.AppendPointReadBatch(packedBuf, read.Points)
+	bufPtr := replicatedBatchReadBufPool.Get(0)
+	defer replicatedBatchReadBufPool.Put(bufPtr)
+	packed, err := replicatedstate.AppendPointReadBatch(*bufPtr, read.Points)
 	if err != nil {
 		return ReplicatedBatchPointResult{}, ErrReplicatedRoute
 	}
-	packedBuf = packed
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-	defer func() {
-		*req = shardservice.ReplicatedRequest{}
-		replicatedRequestPool.Put(req)
-	}()
+	*bufPtr = packed
+	req := replicatedRequestPool.Get()
+	defer replicatedRequestPool.Put(req)
 	preferred := route.Replicas[0].Member
 	var joined error
 	overloaded := false
@@ -714,11 +700,8 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 		route.membershipStable = true
 	}
 	preferred := route.Replicas[0].Member
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-	defer func() {
-		*req = shardservice.ReplicatedRequest{}
-		replicatedRequestPool.Put(req)
-	}()
+	req := replicatedRequestPool.Get()
+	defer replicatedRequestPool.Put(req)
 	var joined error
 	overloaded := false
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {

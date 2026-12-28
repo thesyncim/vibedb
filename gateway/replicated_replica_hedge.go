@@ -299,10 +299,11 @@ type replicaHedger struct {
 // testing/synctest bubble, for one) that created it, and an executor never
 // crosses such a boundary.
 func (executor *ReplicatedExecutor) getHedger() *replicaHedger {
-	if hedger, ok := executor.hedgers.Get().(*replicaHedger); ok {
+	hedger := executor.hedgers.Get()
+	if hedger.timer != nil {
 		return hedger
 	}
-	hedger := &replicaHedger{result: make(chan replicaProbeResult, 1)}
+	hedger.result = make(chan replicaProbeResult, 1)
 	hedger.timer = time.AfterFunc(time.Hour, hedger.fire)
 	hedger.timer.Stop()
 	return hedger

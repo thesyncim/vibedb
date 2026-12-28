@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
@@ -203,8 +204,8 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 		recordCursorLoss("missing_pin", pin, nil, nil)
 		return nil, ErrSQLCursorLost
 	}
-	call := getReplicatedCall()
-	defer putReplicatedCall(call)
+	call := replicatedCallPool.Get()
+	defer replicatedCallPool.Put(call)
 	call.Request.Operation = shardservice.ReplicatedQueryLeader
 	call.Request.Authority = req.Authority
 	call.Request.Capability = serviceauthz.CapabilityDataRead
@@ -253,16 +254,7 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 // owns the shell for exactly its duration (attempts are sequential, the
 // envelope encoder only reads, and the reply never aliases the call), so a
 // full scrub on release is sufficient discipline.
-var replicatedCallPool = sync.Pool{New: func() any { return &shardservice.ReplicatedCall{} }}
-
-func getReplicatedCall() *shardservice.ReplicatedCall {
-	return replicatedCallPool.Get().(*shardservice.ReplicatedCall)
-}
-
-func putReplicatedCall(call *shardservice.ReplicatedCall) {
-	*call = shardservice.ReplicatedCall{}
-	replicatedCallPool.Put(call)
-}
+var replicatedCallPool = memlife.NewPool(nil, clearPooled[shardservice.ReplicatedCall])
 
 func (executor *ReplicatedExecutor) QuerySQL(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
 	return executor.QuerySQLDirect(ctx, route, req, nil)
@@ -319,7 +311,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	if pin != nil && req.Cursor.Op != shardservice.SQLCursorNone && req.Cursor.Op != shardservice.SQLCursorOpen {
 		return executor.stepSQLCursor(ctx, route, req, size, pin)
 	}
-	call := getReplicatedCall()
+	call := replicatedCallPool.Get()
 	call.Request.Operation = shardservice.ReplicatedQueryLeader
 	call.Request.Authority = req.Authority
 	call.Request.Capability = serviceauthz.CapabilityDataRead
@@ -327,7 +319,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	call.SQL = req
 	call.SQLFrameBytes = size
 	call.DirectSQL = directTarget
-	defer putReplicatedCall(call)
+	defer replicatedCallPool.Put(call)
 	preferred := route.Replicas[0].Member
 	fallbackToLeader := false
 	var skippedFollowers [ServingReplicaCount]uint64

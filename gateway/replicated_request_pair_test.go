@@ -117,7 +117,7 @@ func BenchmarkParticipantProposalPair(b *testing.B) {
 						p.Propose(ctx, route, nil)
 						continue
 					}
-					batch := proposalBatches.Get().(*proposalBatch)
+					batch := proposalBatches.Get()
 					if err := batch.run(ctx, p, width); err != nil {
 						b.Fatal(err)
 					}

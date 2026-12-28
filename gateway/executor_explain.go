@@ -78,7 +78,7 @@ func (e *Executor) explainPrepared(ctx context.Context, snap *Snapshot, q Query,
 	if prepared.manifest == nil {
 		return e.explainCoordinator(ctx, snap, q, prepared, profile, args)
 	}
-	bindScratch := planBindScratchPool.Get().(*planBindScratch)
+	bindScratch := planBindScratchPool.Get()
 	defer planBindScratchPool.Put(bindScratch)
 	var boundPlan BoundPlan
 	if err := prepared.bindIntoWithScratch(args, &boundPlan, bindScratch); err != nil {

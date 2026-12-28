@@ -63,9 +63,7 @@ func TestScannedOpenRequestReplaysItsAbandonedHead(t *testing.T) {
 	request := durableFaultRequest(t, targets)
 	ledger := new(typedServiceLedger)
 	pins := new(replayPinRecorder)
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

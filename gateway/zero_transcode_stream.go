@@ -3,7 +3,6 @@ package gateway
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -11,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -35,8 +35,7 @@ import (
 //
 //	Optional pushdown section (inside metaLen, ordered by flag bit):
 //	  VZT1FlagHasSelMask: ceil(rowCount/8) bytes (LSB-first; unused high bits must be 0)
-//	  VZT1FlagHasBloom:   magic("DBL1",4B) | kHashes(u8) | reserved(u8=0) |
-//	                      blockCount(u16) | bloomLen(u32) | bloomBytes(bloomLen)
+//	  VZT1FlagHasBloom:   one complete DBLM1 frame (header, CRC32C and optional blocks)
 //	  VZT1FlagHasBWV1:    bwv1Len(u32) | bwv1Bytes(bwv1Len)
 //
 //	Column descriptors (colCount * 20 bytes inside metaLen):
@@ -61,17 +60,11 @@ const (
 	vzt1Magic2 = 'T'
 	vzt1Magic3 = '1'
 
-	vzt1BloomMagic0 = 'D'
-	vzt1BloomMagic1 = 'B'
-	vzt1BloomMagic2 = 'L'
-	vzt1BloomMagic3 = '1'
-
 	vzt1Version         byte = 1
 	vzt1HeaderLen            = 32
 	vzt1HeaderCRCOff         = 28
 	vzt1TrailerLen           = 4
 	vzt1ColDescLen           = 20
-	vzt1BloomHdrLen          = 12
 	vzt1BWV1HdrLen           = 4
 	vzt1DefaultMaxFrame      = 64 << 20 // 64 MiB
 )
@@ -80,7 +73,7 @@ const (
 const (
 	// VZT1FlagHasSelMask marks an LSB-first row-selection bitmask in the pushdown section.
 	VZT1FlagHasSelMask uint8 = 1 << iota
-	// VZT1FlagHasBloom marks a DBLM1 bloom filter mask section in the pushdown header.
+	// VZT1FlagHasBloom marks a complete DBLM1 frame in the pushdown header.
 	VZT1FlagHasBloom
 	// VZT1FlagHasBWV1 marks a validated BWV1 byte-slice predicate payload in the pushdown header.
 	VZT1FlagHasBWV1
@@ -158,15 +151,14 @@ type VZT1ColumnInput struct {
 
 // VZT1ChunkSpec specifies one VZT1 frame to encode via EncodeVZT1Into.
 type VZT1ChunkSpec struct {
-	Cols        []VZT1ColumnInput
-	RowCount    uint32
-	ChunkSeq    uint32
-	Flags       uint8 // caller may set VZT1FlagCWPTPayload / VZT1FlagFinalChunk
-	SelMask     []byte
-	Bloom       []byte // optional DBLM1 bloom filter mask bytes
-	BloomK      uint8
-	BloomBlocks uint16
-	BWV1        []byte // optional BWV1 serialized column bytes (validated via storeio.OpenBWV1View)
+	Cols     []VZT1ColumnInput
+	RowCount uint32
+	ChunkSeq uint32
+	Flags    uint8 // caller may set VZT1FlagCWPTPayload / VZT1FlagFinalChunk
+	SelMask  []byte
+	Bloom    []byte // optional complete DBLM1 frame
+
+	BWV1 []byte // optional BWV1 serialized column bytes (validated via storeio.OpenBWV1View)
 }
 
 // VZT1ColumnView exposes zero-copy borrowed slices into the caller's wire buffer.
@@ -197,20 +189,19 @@ func (c *VZT1ColumnView) IsNull(row uint32) bool {
 // VZT1 frame. Reusing the same VZT1FrameView across DecodeVZT1ViewInto calls
 // allocates 0 bytes / 0 allocs warm.
 type VZT1FrameView struct {
-	Version     uint8
-	Flags       uint8
-	ColCount    uint16
-	RowCount    uint32
-	KeepRows    uint32
-	ChunkSeq    uint32
-	SelMask     []byte
-	Bloom       []byte
-	BloomK      uint8
-	BloomBlocks uint16
-	BWV1        []byte
-	Cols        []VZT1ColumnView
-	RawFrame    []byte
-	Consumed    int
+	Version  uint8
+	Flags    uint8
+	ColCount uint16
+	RowCount uint32
+	KeepRows uint32
+	ChunkSeq uint32
+	SelMask  []byte
+	Bloom    []byte
+
+	BWV1     []byte
+	Cols     []VZT1ColumnView
+	RawFrame []byte
+	Consumed int
 }
 
 func (v *VZT1FrameView) reset() {
@@ -386,11 +377,11 @@ func EncodeVZT1Into(dst []byte, spec *VZT1ChunkSpec) ([]byte, error) {
 		metaLen += uint64(len(spec.SelMask))
 	}
 	if len(spec.Bloom) > 0 {
-		if uint64(len(spec.Bloom)) > math.MaxUint32 {
-			return dst, ErrVZT1Overflow
+		if _, err := distBloomFrame(spec.Bloom, false); err != nil {
+			return dst, ErrVZT1BadPushdown
 		}
 		flags |= VZT1FlagHasBloom
-		metaLen += vzt1BloomHdrLen + uint64(len(spec.Bloom))
+		metaLen += uint64(len(spec.Bloom))
 	}
 	if len(spec.BWV1) > 0 {
 		if uint64(len(spec.BWV1)) > math.MaxUint32 {
@@ -463,15 +454,6 @@ func EncodeVZT1Into(dst []byte, spec *VZT1ChunkSpec) ([]byte, error) {
 		pos += copy(dst[pos:], spec.SelMask)
 	}
 	if flags&VZT1FlagHasBloom != 0 {
-		dst[pos] = vzt1BloomMagic0
-		dst[pos+1] = vzt1BloomMagic1
-		dst[pos+2] = vzt1BloomMagic2
-		dst[pos+3] = vzt1BloomMagic3
-		dst[pos+4] = spec.BloomK
-		dst[pos+5] = 0
-		binary.LittleEndian.PutUint16(dst[pos+6:pos+8], spec.BloomBlocks)
-		binary.LittleEndian.PutUint32(dst[pos+8:pos+12], uint32(len(spec.Bloom)))
-		pos += vzt1BloomHdrLen
 		pos += copy(dst[pos:], spec.Bloom)
 	}
 	if flags&VZT1FlagHasBWV1 != 0 {
@@ -603,7 +585,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 		if need > uint64(len(meta))-mpos {
 			return nil, ErrVZT1BadPushdown
 		}
-		selMask = meta[mpos : mpos+need]
+		selMask = meta[mpos : mpos+need : mpos+need]
 		pop, ok := vzt1PopcountAndCheckMask(selMask, rowCount)
 		if !ok || pop != keepRows {
 			return nil, ErrVZT1BadPushdown
@@ -614,26 +596,13 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 	}
 
 	var bloom []byte
-	var bloomK uint8
-	var bloomBlocks uint16
 	if flags&VZT1FlagHasBloom != 0 {
-		if vzt1BloomHdrLen > uint64(len(meta))-mpos {
+		var err error
+		bloom, err = distBloomFrame(meta[mpos:], true)
+		if err != nil {
 			return nil, ErrVZT1BadPushdown
 		}
-		bh := meta[mpos : mpos+vzt1BloomHdrLen]
-		if bh[0] != vzt1BloomMagic0 || bh[1] != vzt1BloomMagic1 ||
-			bh[2] != vzt1BloomMagic2 || bh[3] != vzt1BloomMagic3 || bh[5] != 0 {
-			return nil, ErrVZT1BadPushdown
-		}
-		bloomK = bh[4]
-		bloomBlocks = binary.LittleEndian.Uint16(bh[6:8])
-		bloomLen := uint64(binary.LittleEndian.Uint32(bh[8:12]))
-		mpos += vzt1BloomHdrLen
-		if bloomLen == 0 || bloomLen > uint64(len(meta))-mpos {
-			return nil, ErrVZT1BadPushdown
-		}
-		bloom = meta[mpos : mpos+bloomLen]
-		mpos += bloomLen
+		mpos += uint64(len(bloom))
 	}
 
 	var bwv1 []byte
@@ -646,7 +615,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 		if blen == 0 || blen > uint64(len(meta))-mpos {
 			return nil, ErrVZT1BadPushdown
 		}
-		bwv1 = meta[mpos : mpos+blen]
+		bwv1 = meta[mpos : mpos+blen : mpos+blen]
 		if _, err := storeio.OpenBWV1View(bwv1); err != nil {
 			return nil, ErrVZT1BadPushdown
 		}
@@ -683,7 +652,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 			if nullLen != wantNullLen || nullOff != payCursor || nullLen > payloadLen-payCursor {
 				return nil, ErrVZT1BadDescriptor
 			}
-			nullMask = payload[nullOff : nullOff+nullLen]
+			nullMask = payload[nullOff : nullOff+nullLen : nullOff+nullLen]
 			payCursor += nullLen
 		} else if nullOff != 0 || nullLen != 0 {
 			return nil, ErrVZT1BadDescriptor
@@ -697,7 +666,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 			if dataOff != payCursor || dataLen > payloadLen-payCursor {
 				return nil, ErrVZT1BadDescriptor
 			}
-			data = payload[dataOff : dataOff+dataLen]
+			data = payload[dataOff : dataOff+dataLen : dataOff+dataLen]
 			payCursor += dataLen
 		} else if dataOff != 0 {
 			return nil, ErrVZT1BadDescriptor
@@ -722,11 +691,10 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 	dst.ChunkSeq = chunkSeq
 	dst.SelMask = selMask
 	dst.Bloom = bloom
-	dst.BloomK = bloomK
-	dst.BloomBlocks = bloomBlocks
+
 	dst.BWV1 = bwv1
 	dst.Cols = cols
-	dst.RawFrame = src[:total]
+	dst.RawFrame = src[:total:total]
 	dst.Consumed = total
 	return src[total:], nil
 }
@@ -739,10 +707,7 @@ func EncodeCWPTAsVZT1Into(
 	cwptFrame []byte,
 	cwptCols int,
 	rowCount, chunkSeq uint32,
-	selMask, bloom []byte,
-	bloomK uint8,
-	bloomBlocks uint16,
-	bwv1 []byte,
+	selMask, bloom, bwv1 []byte,
 	final bool,
 ) ([]byte, error) {
 	if cwptCols <= 0 || cwptCols > math.MaxUint16 {
@@ -768,15 +733,14 @@ func EncodeCWPTAsVZT1Into(
 		Data:     cwptFrame,
 	}
 	spec := VZT1ChunkSpec{
-		Cols:        colArr[:],
-		RowCount:    rowCount,
-		ChunkSeq:    chunkSeq,
-		Flags:       flags,
-		SelMask:     selMask,
-		Bloom:       bloom,
-		BloomK:      bloomK,
-		BloomBlocks: bloomBlocks,
-		BWV1:        bwv1,
+		Cols:     colArr[:],
+		RowCount: rowCount,
+		ChunkSeq: chunkSeq,
+		Flags:    flags,
+		SelMask:  selMask,
+		Bloom:    bloom,
+
+		BWV1: bwv1,
 	}
 	return EncodeVZT1Into(dst, &spec)
 }

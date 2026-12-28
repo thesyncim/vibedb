@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -32,15 +33,12 @@ type distributedTxSlot struct {
 	workspace  DistributedTxWorkspace
 }
 
-var distributedTxSlots sync.Pool
+var distributedTxSlots memlife.Pool[distributedTxSlot]
 
 // BeginDistributedTx starts a transaction on the current catalog. Use
 // BeginDistributedTxInto for explicit control of workspace lifetime.
 func (e *Executor) BeginDistributedTx(ctx context.Context, coord *distributedtxn.InteractiveCoordinator, opts driver.TxOptions) (DistributedTx, error) {
-	slot, _ := distributedTxSlots.Get().(*distributedTxSlot)
-	if slot == nil {
-		slot = new(distributedTxSlot)
-	}
+	slot := distributedTxSlots.Get()
 	slot.mu.Lock()
 	_, err := e.BeginDistributedTxInto(ctx, coord, opts, &slot.workspace)
 	if err != nil {
@@ -85,8 +83,10 @@ func (slot *distributedTxSlot) recycleLocked() {
 		return
 	}
 	s := &slot.workspace.session
-	s.executor, s.coord, s.txn, s.triggerInvoker = nil, nil, nil, nil
-	s.savepointNames = resetSavepointStack(s.savepointNames)
+	*s = DistributedTxSession{
+		savepointNames: resetSavepointStack(s.savepointNames),
+		cascades:       memlife.ResetSlice(s.cascades, 64),
+	}
 	// Never wrap a generation counter and revive an ancient handle.
 	if slot.generation != ^uint64(0) {
 		distributedTxSlots.Put(slot)

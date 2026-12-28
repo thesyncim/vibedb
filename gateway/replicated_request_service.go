@@ -154,11 +154,10 @@ func NewDurableRequestService(
 	if _, ok := pins.(DurableRequestExecutionPinAckRetirer); !ok {
 		return nil, ErrDurableRequest
 	}
-	return newDurableRequestService(topology, ledger, runner, pins)
+	return topology.newService(ledger, runner, pins)
 }
 
-func newDurableRequestService(
-	topology *DurableRequestLedgerTopologyHolder,
+func (topology *DurableRequestLedgerTopologyHolder) newService(
 	ledger DurableRequestLedger,
 	runner DurableRequestTypedRunner,
 	pins DurableRequestExecutionPinAuthority,

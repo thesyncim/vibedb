@@ -21,7 +21,7 @@ func BenchmarkTxnReadLogRecordLookup(b *testing.B) {
 		b.Run(fmt.Sprintf("keys=%d", n), func(b *testing.B) {
 			keys := makeBenchReadKeys(n)
 			// Warm pool once.
-			warm := acquireTxnReadLog()
+			warm := txnReadLogPool.Get()
 			for i := range keys {
 				warm.record(keys[i], true, val, int64(i))
 			}
@@ -29,7 +29,7 @@ func BenchmarkTxnReadLogRecordLookup(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				log := acquireTxnReadLog()
+				log := txnReadLogPool.Get()
 				for i := range keys {
 					log.record(keys[i], true, val, int64(i))
 				}
@@ -47,7 +47,7 @@ func BenchmarkTxnReadLogRecordLookup(b *testing.B) {
 func BenchmarkTxnReadLogClonePooled(b *testing.B) {
 	val := []byte(`{"id":1,"status":"paid","total":42}`)
 	keys := makeBenchReadKeys(64)
-	src := acquireTxnReadLog()
+	src := txnReadLogPool.Get()
 	defer src.release()
 	for i := range keys {
 		src.record(keys[i], true, val, int64(i))
@@ -69,7 +69,7 @@ func BenchmarkTxnReadLogGCPause(b *testing.B) {
 	val := []byte(`{"id":1,"status":"paid","total":42}`)
 	logs := make([]*txnReadLog, logsCount)
 	for i := range logs {
-		l := acquireTxnReadLog()
+		l := txnReadLogPool.Get()
 		for j := range keys {
 			l.record(keys[j], true, val, int64(j))
 		}

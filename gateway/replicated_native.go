@@ -5,11 +5,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -162,7 +162,8 @@ type ReplicatedExecutor struct {
 	readServing    replicatedReadServingCounters
 	replicaHealth  replicaHealthTable
 	// Pooled hedge state with its timers; see getHedger.
-	hedgers, leaderWatches sync.Pool
+	hedgers       memlife.Pool[replicaHedger]
+	leaderWatches memlife.Pool[leaderWatch]
 	// A small fan-out can migrate across Ps without repopulating a
 	// per-P pool. Cleared watches retain only a timer and a call shell.
 	spareWatches [4]atomic.Pointer[leaderWatch]
@@ -226,18 +227,9 @@ func replicatedRequestDigest(command []byte) [sha256.Size]byte {
 	return sha256.Sum256(command)
 }
 
-var replicatedBatchReadBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 512)
-		return &b
-	},
-}
+var replicatedBatchReadBufPool = memlife.NewBytePool(512, 64<<10)
 
-var replicatedResponsePool = sync.Pool{
-	New: func() any {
-		return new(shardservice.ReplicatedResponse)
-	},
-}
+var replicatedResponsePool = memlife.NewPool(nil, clearPooled[shardservice.ReplicatedResponse])
 
 type replicatedIntoRoundTripper interface {
 	DoReplicatedInto(
@@ -265,21 +257,19 @@ func (executor *ReplicatedExecutor) doReplicatedInto(
 	forwarded := request
 	var pooledCopy *shardservice.ReplicatedRequest
 	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
-		pooledCopy = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		pooledCopy = replicatedRequestPool.Get()
 		*pooledCopy = *request
 		pooledCopy.Authority = authority
 		forwarded = pooledCopy
 	}
 	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
 		if pooledCopy != nil {
-			*pooledCopy = shardservice.ReplicatedRequest{}
 			replicatedRequestPool.Put(pooledCopy)
 		}
 		return nil, err
 	}
 	err := into.DoReplicatedInto(attemptCtx, endpoint, forwarded, dst, payloadBuf)
 	if pooledCopy != nil {
-		*pooledCopy = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(pooledCopy)
 	}
 	if err != nil {
@@ -304,21 +294,19 @@ func (executor *ReplicatedExecutor) doReplicated(
 	forwarded := request
 	var pooledCopy *shardservice.ReplicatedRequest
 	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
-		pooledCopy = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		pooledCopy = replicatedRequestPool.Get()
 		*pooledCopy = *request
 		pooledCopy.Authority = authority
 		forwarded = pooledCopy
 	}
 	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
 		if pooledCopy != nil {
-			*pooledCopy = shardservice.ReplicatedRequest{}
 			replicatedRequestPool.Put(pooledCopy)
 		}
 		return nil, err
 	}
 	response, err := executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
 	if pooledCopy != nil {
-		*pooledCopy = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(pooledCopy)
 	}
 	if err == nil && response != nil && response.HasState &&

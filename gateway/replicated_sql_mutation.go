@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -209,9 +209,7 @@ func (statement *replicatedSQLBoundStatement) globalIndexRange(
 	return start, end
 }
 
-func sameReplicatedSQLGlobalIndexTarget(
-	left, right *boundGlobalIndexMutation,
-) bool {
+func (left *boundGlobalIndexMutation) sameTarget(right *boundGlobalIndexMutation) bool {
 	return left != nil && right != nil &&
 		left.metadata.IndexID == right.metadata.IndexID &&
 		left.metadata.Incarnation == right.metadata.Incarnation &&
@@ -472,31 +470,17 @@ func appendReplicatedSQLScalarKey(
 	}
 }
 
-var replicatedSQLDocumentWorkspacePool = sync.Pool{
-	New: func() any {
-		return &GlobalIndexWorkspace{
-			entries: make([]vibejson.IndexEntry, 0, 64),
-		}
-	},
-}
-
-func acquireReplicatedSQLDocumentWorkspace() *GlobalIndexWorkspace {
-	return replicatedSQLDocumentWorkspacePool.Get().(*GlobalIndexWorkspace)
-}
+var replicatedSQLDocumentWorkspacePool = memlife.NewPool(func() *GlobalIndexWorkspace {
+	return &GlobalIndexWorkspace{entries: make([]vibejson.IndexEntry, 0, 64)}
+}, nil)
 
 func (workspace *GlobalIndexWorkspace) releaseSQLDocument() {
 	if workspace == nil {
 		return
 	}
-	if cap(workspace.entries) > 1024 {
-		workspace.entries = nil
-	} else {
-		workspace.entries = workspace.entries[:0]
-	}
-	if cap(workspace.decoded) > 4096 {
-		workspace.decoded = nil
-	} else {
-		workspace.decoded = workspace.decoded[:0]
+	*workspace = GlobalIndexWorkspace{
+		entries: memlife.ReuseCap(workspace.entries, 1024),
+		decoded: memlife.ReuseBytes(workspace.decoded, 4096),
 	}
 	replicatedSQLDocumentWorkspacePool.Put(workspace)
 }

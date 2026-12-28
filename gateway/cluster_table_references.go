@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -37,7 +38,7 @@ type referencedKeys struct {
 	compared bool
 }
 
-func newReferencedKeys(fk *clusterForeignKey, tuples [][]distribution.Scalar) (*referencedKeys, error) {
+func (fk *clusterForeignKey) newReferencedKeys(tuples [][]distribution.Scalar) (*referencedKeys, error) {
 	k := &referencedKeys{
 		table: fk.Child, cols: fk.ChildColumns, tuples: tuples,
 	}
@@ -328,7 +329,7 @@ func waitReferencingBackoff(ctx context.Context, waits int) error {
 // transaction has added one by then. With refuse set, the first row is the
 // violation it returns, now or at commit, and no rows are returned.
 func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapshot, fk *clusterForeignKey, tuples [][]distribution.Scalar, refuse error) ([]distributedCandidateRow, error) {
-	keys, err := newReferencedKeys(fk, tuples)
+	keys, err := fk.newReferencedKeys(tuples)
 	if err != nil {
 		return nil, err
 	}
@@ -598,17 +599,25 @@ type requiredParentGroup struct {
 }
 
 func (s *requiredParentsScratch) reset() {
-	clear(s.keys)
-	clear(s.scalars)
-	s.groups, s.keys = s.groups[:0], s.keys[:0]
-	s.arena, s.ends, s.ordered = s.arena[:0], s.ends[:0], s.ordered[:0]
-	s.colOrder, s.scalars, s.exist = s.colOrder[:0], s.scalars[:0], s.exist[:0]
+	// A later batch can use fewer slots than an earlier one.
+	s.groups = memlife.ReuseCap(s.groups, maxPooledParentRows)
+	s.keys = memlife.ResetSlice(s.keys[:cap(s.keys)], maxPooledParentRows)
+	s.arena = memlife.ReuseBytes(s.arena, maxPooledInsertBytes)
+	s.ends = memlife.ReuseCap(s.ends, maxPooledParentRows)
+	s.ordered = memlife.ReuseBytes(s.ordered, maxPooledInsertBytes)
+	s.colOrder = memlife.ReuseCap(s.colOrder, maxPooledParentRows)
+	s.scalars = memlife.ResetSlice(s.scalars[:cap(s.scalars)], maxPooledParentRows)
+	s.exist = memlife.ReuseCap(s.exist, maxPooledParentRows)
+	if cap(s.list) > 128 {
+		s.list = nil
+	}
 	for i := range s.list {
 		g := &s.list[i]
-		clear(g.keys)
-		g.idx, g.keys = g.idx[:0], g.keys[:0]
+		g.idx = memlife.ReuseCap(g.idx, maxPooledParentRows)
+		g.keys = memlife.ResetSlice(g.keys[:cap(g.keys)], maxPooledParentRows)
 		g.found, g.err, g.latest = nil, nil, false
 		g.scratch.Clear()
+		g.scratch.Reset()
 	}
 	s.active, s.ctx, s.txn, s.hasReader = 0, nil, nil, false
 }

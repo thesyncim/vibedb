@@ -12,6 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -155,45 +156,24 @@ type scatterReadWorkspace struct {
 	values         []replicatedScatterValue
 }
 
-func (ws *scatterReadWorkspace) reset() {
-	clear(ws.values)
-	if cap(ws.values) > 1024 {
-		ws.values = nil
-	} else {
-		ws.values = ws.values[:0]
+func (ws *scatterReadWorkspace) resetForPool() bool {
+	ws.values = memlife.ResetSlice(ws.values, 1024)
+	// A route error can precede publication of the final group lengths.
+	ws.replicaBacking = memlife.ResetSlice(ws.replicaBacking[:cap(ws.replicaBacking)], 128*ServingReplicaCount)
+	ws.groups = memlife.ReuseCap(ws.groups, 128)
+	groups := ws.groups[:cap(ws.groups)]
+	for i := range groups {
+		g := &groups[i]
+		*g = replicatedScatterGroup{
+			points:         memlife.ResetSlice(g.points, 1024),
+			pressurePoints: memlife.ReuseCap(g.pressurePoints, 1024),
+			ordinals:       memlife.ReuseCap(g.ordinals, 1024),
+		}
 	}
-	for i := range ws.groups {
-		clear(ws.groups[i].points)
-		ws.groups[i].points = ws.groups[i].points[:0]
-		clear(ws.groups[i].pressurePoints)
-		ws.groups[i].pressurePoints = ws.groups[i].pressurePoints[:0]
-		ws.groups[i].ordinals = ws.groups[i].ordinals[:0]
-		ws.groups[i].route = ReplicatedRoute{}
-		ws.groups[i].routeID = replication.Digest{}
-		ws.groups[i].authority = replication.RouteAuthority{}
-		ws.groups[i].source = autosplit.SourceIdentity{}
-		ws.groups[i].fixed = 0
-		ws.groups[i].result = ReplicatedBatchPointResult{}
-		ws.groups[i].err = nil
-	}
-	if cap(ws.groups) > 128 {
-		ws.groups = nil
-	} else {
-		ws.groups = ws.groups[:0]
-	}
-	clear(ws.replicaBacking)
-	if cap(ws.replicaBacking) > 128*ServingReplicaCount {
-		ws.replicaBacking = nil
-	} else {
-		ws.replicaBacking = ws.replicaBacking[:0]
-	}
+	return true
 }
 
-var scatterReadWorkspacePool = sync.Pool{
-	New: func() any {
-		return &scatterReadWorkspace{}
-	},
-}
+var scatterReadWorkspacePool = memlife.NewPool(nil, (*scatterReadWorkspace).resetForPool)
 
 type scatterBatchTask struct {
 	reader          *ReplicatedDataReader
@@ -296,11 +276,8 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 	if snapshot == nil || generation == 0 {
 		return ReplicatedTableScatterReadResult{}, generation, ErrNoCatalog
 	}
-	ws := scatterReadWorkspacePool.Get().(*scatterReadWorkspace)
-	defer func() {
-		ws.reset()
-		scatterReadWorkspacePool.Put(ws)
-	}()
+	ws := scatterReadWorkspacePool.Get()
+	defer scatterReadWorkspacePool.Put(ws)
 	neededGroups := min(len(request.Points), 64)
 	if cap(ws.groups) < neededGroups {
 		ws.groups = make([]replicatedScatterGroup, 0, neededGroups)

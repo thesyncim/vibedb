@@ -89,7 +89,7 @@ func (s *DistributedTxSession) execInsertRows(
 	}
 
 	env := sqlExprEnv(ctx, s.executor.clusterIDGen())
-	w := clusterInserts.Get().(*clusterInsert)
+	w := clusterInserts.Get()
 	defer w.release()
 	var earlier [][]byte
 	if s.triggerDepth == 0 { // a trigger's INSERT has rows of its own

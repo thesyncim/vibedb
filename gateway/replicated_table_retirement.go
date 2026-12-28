@@ -100,10 +100,10 @@ func (s *Snapshot) attachPersistedReplicatedTableRetirement(p *persistedReplicat
 	return nil
 }
 
-// buildReplicatedTableRetirementTarget constructs the exact catalog image for
+// buildTableRetirementTarget constructs the exact catalog image for
 // one independently provisioned table. Shared distributions fail closed: they
 // require a relation-level protocol rather than topology deprovisioning.
-func buildReplicatedTableRetirementTarget(current *Snapshot, retirement replicatedTableRetirement) (*Snapshot, error) {
+func (current *Snapshot) buildTableRetirementTarget(retirement replicatedTableRetirement) (*Snapshot, error) {
 	if current == nil || !retirement.valid() || retirement.SourceGeneration != current.Generation() ||
 		current.Generation() == math.MaxUint64 {
 		return nil, ErrInvalidCatalog
@@ -197,7 +197,7 @@ func (current *Snapshot) certifiedTableRetirementTarget(retirement replicatedTab
 	if err != nil {
 		return nil, err
 	}
-	expected, err := buildReplicatedTableRetirementTarget(state, retirement)
+	expected, err := state.buildTableRetirementTarget(retirement)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +227,7 @@ func (current *Snapshot) advanceCatalogStateTableRetirement(next *Snapshot) (*Sn
 	return expected, nil
 }
 
-func buildReplicatedTableRetirementCleanupTarget(current *Snapshot) (*Snapshot, error) {
+func (current *Snapshot) buildTableRetirementCleanupTarget() (*Snapshot, error) {
 	if current == nil || current.tableRetirement == nil || current.Generation() == math.MaxUint64 {
 		return nil, ErrInvalidCatalog
 	}
@@ -243,7 +243,7 @@ func buildReplicatedTableRetirementCleanupTarget(current *Snapshot) (*Snapshot, 
 }
 
 func (current *Snapshot) advanceCatalogStateTableRetirementCleanup(next *Snapshot) (*Snapshot, error) {
-	expected, err := buildReplicatedTableRetirementCleanupTarget(current)
+	expected, err := current.buildTableRetirementCleanupTarget()
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func (authority *ReplicatedCatalogAuthority) ConfirmProvisionedTableRetirement(c
 	if current.tableRetirement.Table != table {
 		return ErrSchemaRolloutConflict
 	}
-	next, err := buildReplicatedTableRetirementCleanupTarget(current)
+	next, err := current.buildTableRetirementCleanupTarget()
 	if err != nil {
 		return err
 	}

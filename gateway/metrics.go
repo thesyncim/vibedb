@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // LatencyBucketCount is the fixed number of logarithmic latency histogram
@@ -128,26 +130,37 @@ type metricsShard struct {
 }
 
 // Metrics accumulates route and fan-out counters across every operation an
-// Executor runs. Its fields are sharded per-P via sync.Pool so concurrent
-// readers never contend on a shared counter cache line; a caller reads a
-// consistent-enough view with Snapshot. It is not copied by value.
+// Executor runs. Its fields are sharded across a bounded set of atomic counters.
+// Snapshot reads the counters without locking. Do not copy Metrics after use.
 type Metrics struct {
-	pool   sync.Pool
+	pool   memlife.Pool[metricsSlot]
+	next   uint32
 	mu     sync.Mutex
 	all    []*metricsShard
 	shards atomic.Pointer[[]*metricsShard]
 }
 
-func (m *Metrics) acquireShard() *metricsShard {
-	if s, ok := m.pool.Get().(*metricsShard); ok {
+// Slots can be evicted by GC. Registered counters live for the lifetime of
+// Metrics, so later slots share the atomic counters once the set is full.
+const maxMetricsShards = 128
+
+type metricsSlot struct{ *metricsShard }
+
+func (m *Metrics) acquireShard() *metricsSlot {
+	s := m.pool.Get()
+	if s.metricsShard != nil {
 		return s
 	}
-	s := new(metricsShard)
 	m.mu.Lock()
-	m.all = append(m.all, s)
-	snap := make([]*metricsShard, len(m.all))
-	copy(snap, m.all)
-	m.shards.Store(&snap)
+	if len(m.all) < maxMetricsShards {
+		s.metricsShard = new(metricsShard)
+		m.all = append(m.all, s.metricsShard)
+		snap := slices.Clone(m.all)
+		m.shards.Store(&snap)
+	} else {
+		s.metricsShard = m.all[m.next%maxMetricsShards]
+		m.next++
+	}
 	m.mu.Unlock()
 	return s
 }

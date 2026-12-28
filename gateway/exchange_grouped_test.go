@@ -191,9 +191,9 @@ func TestConsumeReducedPartitionVZT1ParityAndFailClosed(t *testing.T) {
 	var vw VZT1StreamWriter
 	vztData0, kept0, err := encodeGroupedRowsVZT1Into(nil, &batch0Rows, &vw, &VZT1PushdownOpts{
 		SelMask: selMask,
-		Bloom:   bytes.Repeat([]byte{0x3c}, 16),
-		BloomK:  3,
-		Final:   true,
+		Bloom:   testVZT1Bloom(t),
+
+		Final: true,
 	})
 	if err != nil {
 		t.Fatalf("encodeGroupedRowsVZT1Into: %v", err)

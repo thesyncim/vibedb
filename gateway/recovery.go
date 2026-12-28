@@ -333,7 +333,7 @@ func (e *Executor) recoverManifestCoordinator(
 		return result, nil
 	}
 	arena := newManifestRecoveryArena(profile)
-	routes, err := buildRecoveryRouteIndex(snapshot, profile)
+	routes, err := snapshot.buildRecoveryRouteIndex(profile)
 	if err != nil {
 		return RecoveryResult{}, err
 	}
@@ -521,8 +521,7 @@ func manifestTargetCount(descriptor distributedtxn.ManifestDescriptor) int {
 	return int(descriptor.TargetCount)
 }
 
-func buildRecoveryRouteIndex(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) buildRecoveryRouteIndex(
 	profile Profile,
 ) (recoveryRouteIndex, error) {
 	if snapshot == nil {

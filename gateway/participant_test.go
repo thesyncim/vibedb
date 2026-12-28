@@ -11,7 +11,7 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	val2 := []byte(`{"id":1,"status":"void","total":0}`)
 	keys := makeBenchReadKeys(128)
 
-	log := acquireTxnReadLog()
+	log := txnReadLogPool.Get()
 	defer log.release()
 	for i := range keys {
 		log.record(keys[i], true, val, int64(i))
@@ -71,7 +71,7 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	logs := make([]*txnReadLog, 1000)
 	for i := range logs {
-		l := acquireTxnReadLog()
+		l := txnReadLogPool.Get()
 		for j := range 64 {
 			l.record(keys[j], true, val, int64(j))
 		}
@@ -99,13 +99,13 @@ func TestTxnReadLogZeroAllocsWarm(t *testing.T) {
 	for _, n := range []int{16, 64, 128} {
 		t.Run(fmt.Sprintf("record_lookup_%d", n), func(t *testing.T) {
 			sub := keys[:n]
-			warm := acquireTxnReadLog()
+			warm := txnReadLogPool.Get()
 			for i := range sub {
 				warm.record(sub[i], true, val, int64(i))
 			}
 			warm.release()
 			allocs := testing.AllocsPerRun(200, func() {
-				l := acquireTxnReadLog()
+				l := txnReadLogPool.Get()
 				for i := range sub {
 					l.record(sub[i], true, val, int64(i))
 				}
@@ -122,7 +122,7 @@ func TestTxnReadLogZeroAllocsWarm(t *testing.T) {
 		})
 	}
 	t.Run("clone_pooled_64", func(t *testing.T) {
-		src := acquireTxnReadLog()
+		src := txnReadLogPool.Get()
 		defer src.release()
 		for i := range 64 {
 			src.record(keys[i], true, val, int64(i))

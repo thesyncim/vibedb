@@ -74,7 +74,7 @@ func AuditRestoreGlobalIndexes(ctx context.Context, catalog *Snapshot,
 	for i := range operation.Targets {
 		groups[i] = operation.Targets[i].Group
 	}
-	audit, err := newRestoreIndexAuditor(catalog, groups)
+	audit, err := catalog.newRestoreIndexAuditor(groups)
 	if err != nil {
 		return RestoreIndexAudit{}, err
 	}
@@ -173,7 +173,7 @@ type restoreIndexAuditor struct {
 	pass   int
 }
 
-func newRestoreIndexAuditor(catalog *Snapshot, groups []raftmember.GroupKey) (*restoreIndexAuditor, error) {
+func (catalog *Snapshot) newRestoreIndexAuditor(groups []raftmember.GroupKey) (*restoreIndexAuditor, error) {
 	audit := &restoreIndexAuditor{groups: make([]map[replication.RelationID]*restoreRelationSlot, len(groups))}
 	var indexByRelation bytemap.Table[uint32]
 	for _, placement := range catalog.config.Placements {

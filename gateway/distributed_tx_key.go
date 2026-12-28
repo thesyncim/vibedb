@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rowkey"
@@ -371,26 +372,46 @@ func operandToDistributedScalar(op sqlast.Operand, args []any) (distribution.Sca
 	}
 }
 
-// rowKeyEncoders recycles primary-key encoders. Rebinding one to the table
-// it last encoded is a comparison, so a warmed statement compiles nothing.
-var rowKeyEncoders = sync.Pool{New: func() any { return new(rowkey.Encoder) }}
+// A compiled pointer keeps its source string. Keep a bounded, owned copy
+// of the last binding so a cached encoder never pins a catalog or SQL text.
+type pooledRowKey struct {
+	rowkey.Encoder
+	paths     [distribution.KeyspaceWidth]string
+	oversized bool
+}
 
-// borrowRowKey returns a pooled encoder bound to a table's primary key, the
-// one encoder the memory and file engines and the replica's key check use.
-// Borrow once per statement, not per row; return it with releaseRowKey.
-func borrowRowKey(pkPointers []string) (*rowkey.Encoder, error) {
+var rowKeyEncoders = memlife.NewPool(nil, func(e *pooledRowKey) bool {
+	return !e.oversized
+})
+
+func borrowRowKey(pkPointers []string) (*pooledRowKey, error) {
 	if len(pkPointers) == 0 || len(pkPointers) > distribution.KeyspaceWidth {
 		return nil, fmt.Errorf("gateway: invalid primary key arity %d", len(pkPointers))
 	}
-	enc := rowKeyEncoders.Get().(*rowkey.Encoder)
-	if err := enc.Bind(pkPointers); err != nil {
-		rowKeyEncoders.Put(enc)
+	enc := rowKeyEncoders.Get()
+	if slices.Equal(enc.paths[:enc.Arity()], pkPointers) {
+		return enc, nil
+	}
+	*enc = pooledRowKey{}
+	for i, path := range pkPointers {
+		if len(path) > 1024 {
+			enc.oversized = true
+		}
+		enc.paths[i] = strings.Clone(path)
+	}
+	if err := enc.Bind(enc.paths[:len(pkPointers)]); err != nil {
 		return nil, err
 	}
 	return enc, nil
 }
 
-func releaseRowKey(enc *rowkey.Encoder) { rowKeyEncoders.Put(enc) }
+func (e *pooledRowKey) Append(dst, doc []byte, maxKeyBytes int) ([]byte, error) {
+	// The private index can grow to one entry per input byte.
+	if len(doc) > maxPooledInsertBytes/indexEntryBytes {
+		e.oversized = true
+	}
+	return e.Encoder.Append(dst, doc, maxKeyBytes)
+}
 
 // appendDistributedPrimaryKey appends doc's primary key, the orderedkey
 // tuple every engine stores the row under, to dst.
@@ -399,7 +420,7 @@ func appendDistributedPrimaryKey(dst, doc []byte, pkPointers []string) ([]byte, 
 	if err != nil {
 		return dst, err
 	}
-	defer releaseRowKey(enc)
+	defer rowKeyEncoders.Put(enc)
 	return enc.Append(dst, doc, math.MaxInt)
 }
 

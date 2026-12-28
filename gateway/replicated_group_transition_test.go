@@ -431,7 +431,7 @@ func TestOwnedGroupPublicationSurvivesUnrelatedCatalogHead(t *testing.T) {
 	}
 	cold := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(nil), 0x96)
 	loaded, err := cold.Read(ctx)
-	equal, compareErr := equalCatalogSnapshots(refreshed, loaded)
+	equal, compareErr := refreshed.equalCatalog(loaded)
 	if err != nil || compareErr != nil || !equal {
 		t.Fatalf("warm and cold committed readers disagree: read=%v compare=%v", err, compareErr)
 	}

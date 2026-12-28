@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -220,8 +220,12 @@ type streamBuffers struct {
 	colPld  columnPagePayload
 }
 
-var streamBufferPool = sync.Pool{New: func() any { return new(streamBuffers) }}
-var scanScratchPool = sync.Pool{New: func() any { return new(distributedtxn.ScanScratch) }}
+var streamBufferPool memlife.Pool[streamBuffers]
+var scanScratchPool = memlife.NewPool(nil, func(s *distributedtxn.ScanScratch) bool {
+	s.Clear()
+	s.Reset()
+	return true
+})
 
 func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTxSession, ephemeral bool, args []any, opts query.ExecOptions) (*distributedRowStream, error) {
 	snap := dtx.executor.catalog.Current()
@@ -261,7 +265,7 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	}
 	s.ctx, s.dtx, s.ephemeral, s.args, s.snap = ctx, dtx, ephemeral, args, snap
 	if s.streamBuffers == nil {
-		s.streamBuffers = streamBufferPool.Get().(*streamBuffers)
+		s.streamBuffers = streamBufferPool.Get()
 	}
 	s.exec.Options = opts
 	// The session's result quota bounds a materialized result. A stream
@@ -278,7 +282,7 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 		s.exec.Release()
 		return nil, err
 	}
-	s.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
+	s.scratch = scanScratchPool.Get()
 	return s, nil
 }
 
@@ -531,13 +535,12 @@ func (s *distributedRowStream) Close() error {
 		s.colPld = columnPagePayload{}
 		s.exec.Release()
 	} else {
-		s.colPage.Reset()
-		s.colPld.rows = nil
+		s.colPage.Release()
+		s.colPld = columnPagePayload{}
 		s.exec.ResetReadForReuse(64 << 10)
 		streamBufferPool.Put(s.streamBuffers)
 	}
 	if s.scratch != nil {
-		s.scratch.Reset()
 		scanScratchPool.Put(s.scratch)
 		s.scratch = nil
 	}

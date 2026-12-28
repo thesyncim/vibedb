@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"context"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -20,13 +20,12 @@ type transitionBatch struct {
 	engine   *distributedTriggerEmitter
 }
 
-var transitionBatchPool sync.Pool
+var transitionBatchPool = memlife.NewPool(nil, clearPooled[transitionBatch])
 
 func popTransitionBatch(link **transitionBatch) {
 	b := *link
 	*link = b.previous
 	b.engine.release()
-	*b = transitionBatch{}
 	transitionBatchPool.Put(b)
 }
 
@@ -36,10 +35,7 @@ func (s *DistributedTxSession) openTransitionBatches(ctx context.Context, snap *
 		if !target.HasStatementTriggers(sqlast.TriggerInsert) {
 			return nil
 		}
-		b, _ := transitionBatchPool.Get().(*transitionBatch)
-		if b == nil {
-			b = new(transitionBatch)
-		}
+		b := transitionBatchPool.Get()
 		*b = transitionBatch{previous: s.batch, insert: insert, depth: s.triggerDepth, engine: s.borrowTriggerEmitter(ctx, snap)}
 		b.stream.Table, b.stream.Engine = target, b.engine
 		b.stream.Add(sqlast.TriggerInsert, true)

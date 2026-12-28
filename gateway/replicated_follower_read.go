@@ -245,8 +245,8 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 	if err != nil || state.LeaderID == state.Fence.MemberID {
 		return nil, false, err
 	}
-	call := getReplicatedCall()
-	defer putReplicatedCall(call)
+	call := replicatedCallPool.Get()
+	defer replicatedCallPool.Put(call)
 	call.Request.Operation = shardservice.ReplicatedQueryLeader
 	call.Request.Authority = req.Authority
 	call.Request.Capability = serviceauthz.CapabilityDataRead

@@ -97,14 +97,14 @@ func (s *postgresSession) buildHybridInsertStatement(
 	}
 	var onConflictClause, returningClause string
 	if ins.Returning != nil {
-		if retIdx := findTopLevelKeyword(strings.ToUpper(text[ins.SourcePos:]), "RETURNING"); retIdx >= 0 {
+		if retIdx := findTopLevelKeyword(text[ins.SourcePos:], "RETURNING"); retIdx >= 0 {
 			returningClause = strings.TrimSuffix(strings.TrimSpace(text[ins.SourcePos+retIdx:]), ";")
 		}
 	}
 	if ins.OnConflictPos > 0 && ins.OnConflictPos < len(text) {
 		end := len(text)
 		if ins.Returning != nil {
-			if retIdx := findTopLevelKeyword(strings.ToUpper(text[ins.OnConflictPos:]), "RETURNING"); retIdx >= 0 {
+			if retIdx := findTopLevelKeyword(text[ins.OnConflictPos:], "RETURNING"); retIdx >= 0 {
 				end = ins.OnConflictPos + retIdx
 			}
 		}

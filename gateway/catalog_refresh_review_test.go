@@ -193,7 +193,7 @@ func TestCatalogRefreshReviewFailureReplaysExactRetainedRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			pins := new(typedServicePinStop)
-			service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+			service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 			if err != nil {
 				t.Fatal(err)
 			}

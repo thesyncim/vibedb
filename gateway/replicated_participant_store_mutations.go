@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -623,11 +623,7 @@ func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
 	}
 }
 
-var participantControlBufPool = sync.Pool{
-	New: func() any {
-		return new([distributedtxn.MaxSingleTargetControlBytes]byte)
-	},
-}
+var participantControlBufPool memlife.Pool[[distributedtxn.MaxSingleTargetControlBytes]byte]
 
 func (s *ReplicatedShardParticipantStore) encodeTargetCommand(
 	route ReplicatedRoute,
@@ -637,7 +633,7 @@ func (s *ReplicatedShardParticipantStore) encodeTargetCommand(
 	var controlDst []byte
 	var pooled *([distributedtxn.MaxSingleTargetControlBytes]byte)
 	if size, sizeErr := distributedtxn.ReplicatedCommandSize(control); sizeErr == nil && size <= distributedtxn.MaxSingleTargetControlBytes {
-		pooled = participantControlBufPool.Get().(*[distributedtxn.MaxSingleTargetControlBytes]byte)
+		pooled = participantControlBufPool.Get()
 		controlDst = pooled[:0]
 		defer participantControlBufPool.Put(pooled)
 	}

@@ -3,9 +3,10 @@ package gateway
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 // DBLM1 wire format constants.
@@ -119,10 +120,26 @@ func (f *DistBloomFilter) KeyCount() uint32 { return f.keyCount }
 
 // WireSize returns the exact encoded DBLM1 byte size.
 func (f *DistBloomFilter) WireSize() int {
-	if f.flags&(distBloomFlagEmpty|distBloomFlagFull) != 0 {
+	return distBloomSize(f.wireFlags(), len(f.blocks))
+}
+
+func (f *DistBloomFilter) wireFlags() uint16 {
+	if f.flags&distBloomFlagFull == 0 && f.keyCount == 0 {
+		return distBloomFlagEmpty
+	}
+	return f.flags
+}
+
+func distBloomSize(flags uint16, blocks int) int {
+	if flags != 0 {
 		return distBloomHeaderBytes
 	}
-	return distBloomHeaderBytes + len(f.blocks)*distBloomBlockBytes
+	return distBloomHeaderBytes + blocks*distBloomBlockBytes
+}
+
+func distBloomChecksum(wire []byte) uint32 {
+	crc := crc32.Update(0, distBloomCastagnoliTable, wire[:20])
+	return crc32.Update(crc, distBloomCastagnoliTable, wire[distBloomHeaderBytes:])
 }
 
 // InsertUint64 inserts a uint64 join key deterministically.
@@ -325,18 +342,24 @@ func (f *DistBloomFilter) MergeInto(other *DistBloomFilter) error {
 	return nil
 }
 
+func validateDistBloomHeader(flags uint16, blocks uint32) error {
+	if flags & ^distBloomKnownFlag != 0 || flags&distBloomFlagEmpty != 0 && flags&distBloomFlagFull != 0 {
+		return ErrDistBloomBadFlags
+	}
+	if blocks == 0 || blocks > distBloomMaxBlocks || blocks&(blocks-1) != 0 {
+		return ErrDistBloomBadBlocks
+	}
+	return nil
+}
+
 // EncodeInto writes the DBLM1 wire frame into dst[:total] (zero allocations
 // when cap(dst) >= f.WireSize()).
 func (f *DistBloomFilter) EncodeInto(dst []byte) ([]byte, error) {
-	flags := f.flags
-	if flags&distBloomFlagFull == 0 && f.keyCount == 0 {
-		flags |= distBloomFlagEmpty
+	flags := f.wireFlags()
+	if err := validateDistBloomHeader(flags, uint32(len(f.blocks))); err != nil {
+		return nil, err
 	}
-	payloadBytes := 0
-	if flags&(distBloomFlagEmpty|distBloomFlagFull) == 0 {
-		payloadBytes = len(f.blocks) * distBloomBlockBytes
-	}
-	total := distBloomHeaderBytes + payloadBytes
+	total := distBloomSize(flags, len(f.blocks))
 	if cap(dst) < total {
 		dst = make([]byte, total)
 	} else {
@@ -350,7 +373,7 @@ func (f *DistBloomFilter) EncodeInto(dst []byte) ([]byte, error) {
 	binary.LittleEndian.PutUint32(dst[12:16], f.keyCount)
 	binary.LittleEndian.PutUint32(dst[16:20], f.seed)
 
-	if payloadBytes > 0 {
+	if total > distBloomHeaderBytes {
 		off := distBloomHeaderBytes
 		for i := range f.blocks {
 			b := &f.blocks[i]
@@ -366,65 +389,54 @@ func (f *DistBloomFilter) EncodeInto(dst []byte) ([]byte, error) {
 		}
 	}
 
-	crc := crc32.Update(0, distBloomCastagnoliTable, dst[0:20])
-	if payloadBytes > 0 {
-		crc = crc32.Update(crc, distBloomCastagnoliTable, dst[distBloomHeaderBytes:total])
-	}
-	binary.LittleEndian.PutUint32(dst[20:24], crc)
+	binary.LittleEndian.PutUint32(dst[20:24], distBloomChecksum(dst))
 	return dst, nil
 }
 
-// DecodeInto validates the DBLM1 wire frame (magic, version, flags, power-of-two
-// blockCount, exact length, and hardware Castagnoli CRC32C) and loads it into
-// dst with 0 B/op, 0 allocs/op warm.
-func DecodeDistBloomInto(wire []byte, dst *DistBloomFilter) error {
+// distBloomFrame validates one complete DBLM1 frame without materializing its
+// blocks. Only an embedded frame may be followed by other metadata.
+func distBloomFrame(wire []byte, embedded bool) ([]byte, error) {
 	if len(wire) < distBloomHeaderBytes {
-		return ErrDistBloomTruncated
+		return nil, ErrDistBloomTruncated
 	}
 	if string(wire[0:5]) != distBloomMagic {
-		return ErrDistBloomBadMagic
+		return nil, ErrDistBloomBadMagic
 	}
 	if wire[5] != distBloomVersion {
-		return ErrDistBloomBadVersion
+		return nil, ErrDistBloomBadVersion
 	}
 	flags := binary.LittleEndian.Uint16(wire[6:8])
-	if flags & ^distBloomKnownFlag != 0 {
-		return ErrDistBloomBadFlags
-	}
-	if flags&distBloomFlagEmpty != 0 && flags&distBloomFlagFull != 0 {
-		return ErrDistBloomBadFlags
-	}
 	blockCount := binary.LittleEndian.Uint32(wire[8:12])
-	if blockCount == 0 || blockCount > distBloomMaxBlocks || blockCount&(blockCount-1) != 0 {
-		return ErrDistBloomBadBlocks
+	if err := validateDistBloomHeader(flags, blockCount); err != nil {
+		return nil, err
 	}
+	size := distBloomSize(flags, int(blockCount))
+	if len(wire) < size || !embedded && len(wire) != size {
+		return nil, ErrDistBloomBadLength
+	}
+	frame := wire[:size:size]
+	if distBloomChecksum(frame) != binary.LittleEndian.Uint32(frame[20:24]) {
+		return nil, ErrDistBloomBadChecksum
+	}
+	return frame, nil
+}
+
+// DecodeDistBloomInto validates the entire DBLM1 frame before reusing dst.
+func DecodeDistBloomInto(wire []byte, dst *DistBloomFilter) error {
+	if _, err := distBloomFrame(wire, false); err != nil {
+		return err
+	}
+	flags := binary.LittleEndian.Uint16(wire[6:8])
+	blockCount := binary.LittleEndian.Uint32(wire[8:12])
 	keyCount := binary.LittleEndian.Uint32(wire[12:16])
 	seed := binary.LittleEndian.Uint32(wire[16:20])
-	wantCRC := binary.LittleEndian.Uint32(wire[20:24])
-
-	payloadBytes := 0
-	if flags&(distBloomFlagEmpty|distBloomFlagFull) == 0 {
-		payloadBytes = int(blockCount) * distBloomBlockBytes
-	}
-	if len(wire) != distBloomHeaderBytes+payloadBytes {
-		return ErrDistBloomBadLength
-	}
-
-	gotCRC := crc32.Update(0, distBloomCastagnoliTable, wire[0:20])
-	if payloadBytes > 0 {
-		gotCRC = crc32.Update(gotCRC, distBloomCastagnoliTable, wire[distBloomHeaderBytes:])
-	}
-	if gotCRC != wantCRC {
-		return ErrDistBloomBadChecksum
-	}
-
 	bc := int(blockCount)
 	if cap(dst.blocks) < bc {
 		dst.blocks = make([]distBloomBlock, bc)
 	} else {
 		dst.blocks = dst.blocks[:bc]
 	}
-	if payloadBytes > 0 {
+	if len(wire) > distBloomHeaderBytes {
 		off := distBloomHeaderBytes
 		for i := range bc {
 			dst.blocks[i] = distBloomBlock{

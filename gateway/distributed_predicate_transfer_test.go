@@ -315,3 +315,10 @@ func BenchmarkDistBloomEncodeDecodeAndProbe16Shard(b *testing.B) {
 		b.ReportMetric(float64(shards*len(payload)), "wire_B")
 	})
 }
+
+func TestDistBloomEncodeRejectsUninitializedFilter(t *testing.T) {
+	var f DistBloomFilter
+	if _, err := f.EncodeInto(nil); err != ErrDistBloomBadBlocks {
+		t.Fatalf("uninitialized filter: %v", err)
+	}
+}

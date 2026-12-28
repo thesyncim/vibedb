@@ -675,7 +675,7 @@ func (current *Snapshot) validateReplicatedCatalogTransition(next *Snapshot) err
 				oldManifest.Distribution(), oldMetadata.ID,
 			)}
 		}
-		if !sameReplicatedSplitOrigin(candidate.splitOrigin, old.splitOrigin) || candidate.rangeIdentity != old.rangeIdentity ||
+		if !candidate.splitOrigin.equal(old.splitOrigin) || candidate.rangeIdentity != old.rangeIdentity ||
 			candidate.lineageDigest != old.lineageDigest ||
 			candidate.forwardingDigest != old.forwardingDigest {
 			return &CatalogError{Reason: fmt.Sprintf(
@@ -697,8 +697,8 @@ func (current *Snapshot) validateReplicatedCatalogTransition(next *Snapshot) err
 		// change. Do not let a catalog reload imply that membership completed:
 		// an installed ReplicaSetVersion transition must certify that cut.
 		if candidate.command.ReplicaSetVersion != old.command.ReplicaSetVersion ||
-			!sameReplicatedCatalogRoster(current, old, next, candidate) ||
-			!sameCatalogRetiringSource(current, old, next, candidate) {
+			!current.sameReplicaRoster(old, next, candidate) ||
+			!current.sameRetiringSource(old, next, candidate) {
 			return &CatalogError{Reason: fmt.Sprintf(
 				"replicated shard %q/%q changed its roster without a membership transition",
 				oldManifest.Distribution(), oldMetadata.ID,
@@ -708,7 +708,7 @@ func (current *Snapshot) validateReplicatedCatalogTransition(next *Snapshot) err
 	return nil
 }
 
-func sameCatalogRetiringSource(current *Snapshot, old replicatedCatalogShard, next *Snapshot, candidate replicatedCatalogShard) bool {
+func (current *Snapshot) sameRetiringSource(old replicatedCatalogShard, next *Snapshot, candidate replicatedCatalogShard) bool {
 	if old.hasRetiringSource != candidate.hasRetiringSource {
 		return false
 	}
@@ -754,13 +754,13 @@ func (current *Snapshot) validateCertifiedReplicaReplacement(
 		oldManifest := current.config.Manifests[old.manifest]
 		oldMetadata, _ := oldManifest.ShardMetadataAt(int(old.shard))
 		candidate, found := next.replicatedShardAt(oldManifest.Distribution(), oldMetadata.ID)
-		if !found || candidate.group != old.group || candidate.allocation != old.allocation || candidate.logicalSchema != old.logicalSchema || !sameReplicatedSplitOrigin(candidate.splitOrigin, old.splitOrigin) {
+		if !found || candidate.group != old.group || candidate.allocation != old.allocation || candidate.logicalSchema != old.logicalSchema || !candidate.splitOrigin.equal(old.splitOrigin) {
 			return &CatalogError{Reason: "replica replacement changed allocation identity"}
 		}
 		if old.group != grant.Group {
 			if candidate.command != old.command ||
-				!sameReplicatedCatalogRoster(current, old, next, candidate) ||
-				!sameCatalogRetiringSource(current, old, next, candidate) {
+				!current.sameReplicaRoster(old, next, candidate) ||
+				!current.sameRetiringSource(old, next, candidate) {
 				return &CatalogError{Reason: "replica replacement changed an unrelated RF3 group"}
 			}
 			continue
@@ -865,8 +865,7 @@ func replicatedCommandFenceRegresses(old, next raftservice.CommandFence) bool {
 		next.RouteGeneration < old.RouteGeneration
 }
 
-func sameReplicatedCatalogRoster(
-	oldSnapshot *Snapshot,
+func (oldSnapshot *Snapshot) sameReplicaRoster(
 	old replicatedCatalogShard,
 	nextSnapshot *Snapshot,
 	next replicatedCatalogShard,
@@ -1048,7 +1047,7 @@ func (pc persistedCatalog) replicatedDescriptors() ([]ReplicatedShardDescriptor,
 				RouteGeneration:        persisted.RouteGeneration,
 			},
 			Replicas:    make([]ReplicatedReplicaDescriptor, len(persisted.Replicas)),
-			SplitOrigin: openReplicatedSplitOrigin(persisted.SplitOrigin),
+			SplitOrigin: persisted.SplitOrigin.open(),
 		}
 		for replicaOrdinal, replica := range persisted.Replicas {
 			decoded, err := openPersistedReplicatedReplica(replica)

@@ -459,12 +459,10 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 	original := command[:len(command):len(command)]
 	requestDigest := replicatedRequestDigest(original)
 	preferred := route.Replicas[0].Member
-	respBuf := replicatedResponsePool.Get().(*shardservice.ReplicatedResponse)
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	respBuf := replicatedResponsePool.Get()
+	req := replicatedRequestPool.Get()
 	defer func() {
-		*req = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(req)
-		*respBuf = shardservice.ReplicatedResponse{}
 		replicatedResponsePool.Put(respBuf)
 	}()
 	var lastUnknown error

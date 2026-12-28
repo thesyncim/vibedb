@@ -245,7 +245,7 @@ func requireRecoverRacingTerminalReturnsTheOutcome(t *testing.T, lostReply bool)
 		return shardservice.ReplicatedRefusalExecutionPinRefused
 	}
 	pins := &endedRequestPins{authority: f.authority, execution: f.execution}
-	service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

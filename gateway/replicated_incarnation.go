@@ -46,11 +46,8 @@ func (client *AuthenticatedReplicatedClient) probeReplicatedBound(
 	if !validReplicatedRoute(route) || !validAuthenticatedEndpoint(endpoint) {
 		return nil, ErrReplicatedRoute
 	}
-	request := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-	defer func() {
-		*request = shardservice.ReplicatedRequest{}
-		replicatedRequestPool.Put(request)
-	}()
+	request := replicatedRequestPool.Get()
+	defer replicatedRequestPool.Put(request)
 	*request = shardservice.ReplicatedRequest{
 		Operation: shardservice.ReplicatedProbe, Authority: authority, Capability: capability,
 		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
@@ -159,13 +156,12 @@ func (executor *ReplicatedExecutor) probeReplicated(ctx context.Context, route R
 // Use the same synchronous request ownership as the replicated point path.
 // No returned probe state borrows the outbound request.
 func (executor *ReplicatedExecutor) doDiscoveryProbe(ctx context.Context, route ReplicatedRoute, endpoint ReplicatedEndpoint, capability serviceauthz.Capability) (*shardservice.ReplicatedResponse, error) {
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	req := replicatedRequestPool.Get()
 	*req = shardservice.ReplicatedRequest{
 		Operation: shardservice.ReplicatedProbe, Capability: capability,
 		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration, Command: route.Command},
 	}
 	response, err := executor.doReplicated(ctx, endpoint, req)
-	*req = shardservice.ReplicatedRequest{}
 	replicatedRequestPool.Put(req)
 	return response, err
 }

@@ -13,12 +13,11 @@ import (
 
 // VZT1PushdownOpts supplies optional pushdown bitmasks embedded into a VZT1 frame.
 type VZT1PushdownOpts struct {
-	SelMask     []byte
-	Bloom       []byte
-	BloomK      uint8
-	BloomBlocks uint16
-	BWV1        []byte
-	Final       bool
+	SelMask []byte
+	Bloom   []byte
+
+	BWV1  []byte
+	Final bool
 }
 
 // EncodePartialAggVZT1Into encodes this Stage-1 aggregator's flat pointer-free
@@ -238,8 +237,7 @@ func (t *PartialAggTable) EncodePartialAggVZT1Into(
 	if opts != nil {
 		vspec.SelMask = opts.SelMask
 		vspec.Bloom = opts.Bloom
-		vspec.BloomK = opts.BloomK
-		vspec.BloomBlocks = opts.BloomBlocks
+
 		vspec.BWV1 = opts.BWV1
 		if opts.Final {
 			vspec.Flags = VZT1FlagFinalChunk

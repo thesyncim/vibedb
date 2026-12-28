@@ -153,7 +153,7 @@ func testReplicatedDataReader(
 		t.Fatal(err)
 	}
 	holder := NewCatalogHolder(snapshot)
-	reader, err := NewReplicatedDataReader(holder, executor)
+	reader, err := holder.NewReplicatedDataReader(executor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func BenchmarkReplicatedDataReaderBatchSameGroupEightPoints(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	reader, err := NewReplicatedDataReader(NewCatalogHolder(snapshot), executor)
+	reader, err := NewCatalogHolder(snapshot).NewReplicatedDataReader(executor)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestReplicatedDataReaderBatchUsesOneReadForTwoTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := NewReplicatedDataReader(NewCatalogHolder(snapshot), executor)
+	reader, err := NewCatalogHolder(snapshot).NewReplicatedDataReader(executor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,8 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -23,13 +23,7 @@ type requestDigestStreamWorkspace struct {
 	digest replication.Digest
 }
 
-var requestDigestStreamPool = sync.Pool{
-	New: func() any {
-		return &requestDigestStreamWorkspace{
-			hasher: sha256.New(),
-		}
-	},
-}
+var requestDigestStreamPool = memlife.NewPool(func() *requestDigestStreamWorkspace { return &requestDigestStreamWorkspace{hasher: sha256.New()} }, nil)
 
 // replicatedSQLTransactionRequestDigest binds a request ID to the exact caller
 // input before any catalog pin or SQL lowering. It is intentionally independent
@@ -118,7 +112,7 @@ func replicatedSQLTransactionRequestDigestStream(
 	domain []byte,
 	typed bool,
 ) replication.Digest {
-	ws := requestDigestStreamPool.Get().(*requestDigestStreamWorkspace)
+	ws := requestDigestStreamPool.Get()
 	h := ws.hasher
 	h.Reset()
 	n := 0

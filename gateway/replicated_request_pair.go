@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
@@ -146,11 +146,11 @@ func (p *proposalBatch) propose(i int) {
 	p.results[i], p.errs[i] = p.proposer.Propose(p.ctx, p.routes[i], p.commands[i])
 }
 
-var proposalBatches = sync.Pool{New: func() any {
+var proposalBatches = memlife.NewPool(func() *proposalBatch {
 	p := new(proposalBatch)
 	p.visit = p.propose
 	return p
-}}
+}, nil)
 
 func (b *proposalBatch) release() {
 	*b = proposalBatch{visit: b.visit}

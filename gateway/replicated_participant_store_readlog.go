@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"hash/maphash"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -77,27 +77,9 @@ func (l *txnReadLog) forEachLocked(fn func([]byte)) {
 	}
 }
 
-var txnReadLogPool = sync.Pool{
-	New: func() any {
-		return &txnReadLog{
-			entries: make([]txnReadEntry, 0, 8),
-			keyBuf:  make([]byte, 0, 256),
-		}
-	},
-}
-
-func acquireTxnReadLog() *txnReadLog {
-	log := txnReadLogPool.Get().(*txnReadLog)
-	log.entries = log.entries[:0]
-	log.keyBuf = log.keyBuf[:0]
-	if len(log.index) != 0 {
-		clear(log.index)
-		log.index = log.index[:0]
-	}
-	log.lastAccess = 0
-	log.spill, log.borrowed, log.scratchDir, log.noLockedChecks = nil, false, "", false
-	return log
-}
+var txnReadLogPool = memlife.NewPool(func() *txnReadLog {
+	return &txnReadLog{entries: make([]txnReadEntry, 0, 8), keyBuf: make([]byte, 0, 256)}
+}, nil)
 
 func (log *txnReadLog) release() {
 	if log == nil || log.borrowed {
@@ -107,25 +89,11 @@ func (log *txnReadLog) release() {
 		log.spill.close()
 		log.spill = nil
 	}
-	if cap(log.entries) > txnReadLogMaxPoolEntries {
-		log.entries = nil
-	} else {
-		log.entries = log.entries[:0]
+	*log = txnReadLog{
+		entries: memlife.ReuseCap(log.entries, txnReadLogMaxPoolEntries),
+		keyBuf:  memlife.ReuseBytes(log.keyBuf, txnReadLogMaxPoolKeyBytes),
+		index:   memlife.ResetSlice(log.index, txnReadLogMaxPoolIndex*4),
 	}
-	if cap(log.keyBuf) > txnReadLogMaxPoolKeyBytes {
-		log.keyBuf = nil
-	} else {
-		log.keyBuf = log.keyBuf[:0]
-	}
-	if log.index != nil {
-		if cap(log.index) > txnReadLogMaxPoolIndex*4 {
-			log.index = nil
-		} else if len(log.index) != 0 {
-			clear(log.index)
-			log.index = log.index[:0]
-		}
-	}
-	log.lastAccess = 0
 	txnReadLogPool.Put(log)
 }
 
@@ -262,7 +230,7 @@ func (l *txnReadLog) clonePooled() *txnReadLog {
 	if l == nil || len(l.entries) == 0 {
 		return nil
 	}
-	dst := acquireTxnReadLog()
+	dst := txnReadLogPool.Get()
 	dst.entries = append(dst.entries[:0], l.entries...)
 	dst.keyBuf = append(dst.keyBuf[:0], l.keyBuf...)
 	dst.lastAccess = l.lastAccess
@@ -315,7 +283,7 @@ func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byt
 	}
 	reads := g.txnReads[txnID]
 	if reads == nil {
-		reads = acquireTxnReadLog()
+		reads = txnReadLogPool.Get()
 		reads.scratchDir = g.scratchDir
 		g.txnReads[txnID] = reads
 		if len(g.txnReads) > g.txnReadsHighWater {

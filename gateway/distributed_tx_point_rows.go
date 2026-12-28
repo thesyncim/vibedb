@@ -3,9 +3,9 @@ package gateway
 import (
 	"context"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -22,7 +22,7 @@ type wirePointRows struct {
 	close    func() error
 }
 
-var wirePointPool sync.Pool
+var wirePointPool memlife.Pool[wirePointRows]
 
 // Empty segments are immutable throughout query execution.
 var emptyPointInput store.Segment
@@ -62,9 +62,8 @@ func (s *DistributedTxSession) tryPointRows(ctx context.Context, compiled *query
 	if err != nil {
 		return true, err
 	}
-	r, _ := wirePointPool.Get().(*wirePointRows)
-	if r == nil {
-		r = new(wirePointRows)
+	r := wirePointPool.Get()
+	if r.close == nil {
 		r.close = r.release
 	}
 	r.key = append(r.key[:0], table...)

@@ -98,11 +98,7 @@ func (p *postgresPortal) QueryInto(ctx context.Context, args []any, rows *pgwire
 		return err
 	}
 	defer s.endStatement()
-	o, _ := callOutputs.Get().(*callOutput)
-	if o == nil {
-		o = new(callOutput)
-		o.closeRows = o.release
-	}
+	o := acquireCallOutput()
 	o.exec.Options = query.ExecOptions{Clock: p.session.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions()}
 	cur, err := p.cmd.Fetch(&s.portals, &o.exec)
 	if err == nil {

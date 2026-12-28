@@ -1,19 +1,14 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -53,6 +48,7 @@ const (
 )
 
 type replicatedSQLBoundStatement struct {
+	inputCount           int
 	prepared             *PreparedPlan
 	bound                *BoundWritePlan
 	profile              ReplicatedTableProfile
@@ -178,6 +174,8 @@ func (executor *Executor) planReplicatedSQLTransactionWithData(
 }
 
 type replicatedSQLPlanWorkspace struct {
+	planner           replicatedSQLPlanner
+	paramTypes        [maxCachedTypedValidationParams]query.ParameterType
 	argsBuf           []any
 	numArgsBuf        []query.Number
 	strArgsBuf        []string
@@ -191,10 +189,13 @@ type replicatedSQLPlanWorkspace struct {
 	insertDocs        [][]byte
 	insertDocBorrowed bool
 	insertReuse       insertBindBuffers
+	identities        []replicatedSQLMutationIdentity
+	replicaScratch    [ServingReplicaCount]ReplicatedEndpoint
 	keyScalar         [replication.MaxMutationKeyBytes + 16]byte
 }
 
-func (ws *replicatedSQLPlanWorkspace) reset() {
+func (ws *replicatedSQLPlanWorkspace) resetForPool() bool {
+	ws.planner = replicatedSQLPlanner{}
 	for i := range ws.boundWrites {
 		b := &ws.boundWrites[i]
 		if b.reuse != nil {
@@ -204,54 +205,29 @@ func (ws *replicatedSQLPlanWorkspace) reset() {
 		}
 		b.resetWrite()
 	}
-	if cap(ws.boundWrites) > 512 {
-		ws.boundWrites = nil
-	} else {
-		ws.boundWrites = ws.boundWrites[:0]
+	// The first bound INSERT can use the embedded buffers. If resetWrite
+	// rejected them, the workspace itself must also relinquish that storage.
+	if len(ws.boundWrites) == 0 || ws.boundWrites[0].reuse != &ws.insertReuse {
+		ws.insertReuse = insertBindBuffers{}
 	}
-	clear(ws.statements)
-	if cap(ws.statements) > 512 {
-		ws.statements = nil
-	} else {
-		ws.statements = ws.statements[:0]
-	}
-	clear(ws.argsBuf)
-	if cap(ws.argsBuf) > 1024 {
-		ws.argsBuf = nil
-	} else {
-		ws.argsBuf = ws.argsBuf[:0]
-	}
-	clear(ws.numArgsBuf)
-	if cap(ws.numArgsBuf) > 1024 {
-		ws.numArgsBuf = nil
-	} else {
-		ws.numArgsBuf = ws.numArgsBuf[:0]
-	}
-	clear(ws.strArgsBuf)
-	if cap(ws.strArgsBuf) > 1024 {
-		ws.strArgsBuf = nil
-	} else {
-		ws.strArgsBuf = ws.strArgsBuf[:0]
-	}
+	ws.boundWrites = memlife.ReuseCap(ws.boundWrites, 512)
+	ws.statements = memlife.ResetSlice(ws.statements, 512)
+	ws.identities = memlife.ResetSlice(ws.identities, 1024)
+	ws.argsBuf = memlife.ResetSlice(ws.argsBuf, 1024)
+	ws.numArgsBuf = memlife.ResetSlice(ws.numArgsBuf, 1024)
+	ws.strArgsBuf = memlife.ResetSlice(ws.strArgsBuf, 1024)
+	clear(ws.replicaScratch[:])
 	ws.bindScratch.Reset()
 	ws.insertPlan.Reset()
-	clear(ws.insertDocs)
-	if cap(ws.insertDocs) > 1024 {
-		ws.insertDocs = nil
-	} else {
-		ws.insertDocs = ws.insertDocs[:0]
-	}
-	if cap(ws.insertTape)*32 > maxPooledInsertBytes {
-		ws.insertTape = nil
-	} else {
-		ws.insertTape = ws.insertTape[:0]
-	}
-	if ws.insertDocBorrowed || cap(ws.insertDocArena) > maxPooledInsertBytes {
+	ws.insertDocs = memlife.ResetSlice(ws.insertDocs[:cap(ws.insertDocs)], 1024)
+	ws.insertTape = memlife.ReuseCap(ws.insertTape, maxPooledInsertBytes/indexEntryBytes)
+	if ws.insertDocBorrowed {
 		ws.insertDocArena = nil
 	} else {
-		ws.insertDocArena = ws.insertDocArena[:0]
+		ws.insertDocArena = memlife.ReuseBytes(ws.insertDocArena, maxPooledInsertBytes)
 	}
 	ws.insertDocBorrowed = false
+	return true
 }
 
 func (ws *replicatedSQLPlanWorkspace) prepare(queryCount, totalParams int) {
@@ -275,6 +251,7 @@ func (ws *replicatedSQLPlanWorkspace) prepare(queryCount, totalParams int) {
 	} else {
 		ws.boundWrites = ws.boundWrites[:queryCount]
 	}
+	ws.statements = slices.Grow(ws.statements[:0], queryCount)[:queryCount]
 	ws.bindScratch.Reserve(queryCount, queryCount)
 }
 
@@ -300,11 +277,7 @@ func (ws *replicatedSQLPlanWorkspace) appendRuntimeArgs(params []shardservice.Pa
 	return args, nil
 }
 
-var replicatedSQLPlanWorkspacePool = sync.Pool{
-	New: func() any {
-		return &replicatedSQLPlanWorkspace{}
-	},
-}
+var replicatedSQLPlanWorkspacePool = memlife.NewPool(nil, (*replicatedSQLPlanWorkspace).resetForPool)
 
 func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 	ctx context.Context,
@@ -328,69 +301,96 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	preimageMode replicatedSQLPreimageMode,
 	typedValidated bool,
 	outSinglePrepared **PreparedPlan,
-) (targets []ReplicatedTransactionTarget, handled bool, err error) {
-	if executor == nil || snapshot == nil ||
-		len(queries) == 0 {
+) ([]ReplicatedTransactionTarget, bool, error) {
+	if executor == nil || snapshot == nil || len(queries) == 0 {
 		return nil, false, nil
 	}
 	if preimageMode == replicatedSQLCommittedLeaderPreimage && len(queries) != 1 {
 		return nil, true, errPreparedDirectFallback
 	}
-	ws := replicatedSQLPlanWorkspacePool.Get().(*replicatedSQLPlanWorkspace)
-	defer func() {
-		ws.reset()
-		replicatedSQLPlanWorkspacePool.Put(ws)
-	}()
+	ws := replicatedSQLPlanWorkspacePool.Get()
+	defer replicatedSQLPlanWorkspacePool.Put(ws)
+
+	p := &ws.planner
+	p.ctx, p.executor, p.snapshot, p.data = ctx, executor, snapshot, data
+	p.ws, p.profile, p.preimageMode = ws, profile, preimageMode
+	defer p.close()
+	handled, err := p.bind(queries, typedValidated, outSinglePrepared)
+	if !handled || err != nil {
+		return nil, handled, err
+	}
+	if err = p.lower(); err != nil {
+		return nil, true, p.preimageError(err)
+	}
+	return p.targets, true, nil
+}
+
+// replicatedSQLPlanner owns one lowering pass. Targets and their keys survive
+// it. Bound expressions, routing scratch and duplicate checks do not.
+type replicatedSQLPlanner struct {
+	ctx      context.Context
+	executor *Executor
+	snapshot *Snapshot
+	data     *ReplicatedExecutor
+	profile  Profile
+	ws       *replicatedSQLPlanWorkspace
+
+	preimageMode          replicatedSQLPreimageMode
+	committedPreimageRead bool
+	expressionCancel      *query.CancelFlag
+	stopExpressionCancel  func() bool
+	insertBytes           uint64
+
+	targets                      []ReplicatedTransactionTarget
+	byGroup                      map[raftmember.GroupKey]int
+	storage                      []replicatedSQLTargetStorage
+	keyArena                     []byte
+	prep                         replicatedTableResolvePrep
+	lastRoute                    ReplicatedRoute
+	haveRoute                    bool
+	mutationHint                 int
+	mutationCount, mutationBytes uint64
+
+	returning       bool
+	returningDocs   [][]byte
+	needsReturnDocs bool
+}
+
+func (p *replicatedSQLPlanner) close() {
+	if p.stopExpressionCancel != nil {
+		p.stopExpressionCancel()
+	}
+	for i := range p.ws.statements {
+		s := &p.ws.statements[i]
+		if s.updateExec != nil {
+			s.updateExec.Release()
+		}
+		if s.assignmentExpression != nil {
+			s.assignmentExpression.Release()
+		}
+	}
+}
+
+// Only an error derived from a successfully read committed row needs a
+// linearizable retry. Binding, transport and fence errors keep their class.
+func (p *replicatedSQLPlanner) preimageError(err error) error {
+	if !p.committedPreimageRead || errors.Is(err, errPreparedDirectFallback) {
+		return err
+	}
+	if p.ctx != nil && context.Cause(p.ctx) != nil {
+		return context.Cause(p.ctx)
+	}
+	return errors.Join(errPreparedDirectFallback, err)
+}
+
+func (p *replicatedSQLPlanner) bind(queries []Query, typedValidated bool, outSinglePrepared **PreparedPlan) (bool, error) {
+	ws, snapshot, ctx := p.ws, p.snapshot, p.ctx
 	totalParams := 0
 	for index := range queries {
 		totalParams += len(queries[index].Params)
 	}
 	ws.prepare(len(queries), totalParams)
-	var inlineStatements [4]replicatedSQLBoundStatement
-	var statements []replicatedSQLBoundStatement
-	if len(queries) <= len(inlineStatements) {
-		statements = inlineStatements[:len(queries)]
-	} else {
-		if cap(ws.statements) < len(queries) {
-			ws.statements = make([]replicatedSQLBoundStatement, len(queries))
-		} else {
-			ws.statements = ws.statements[:len(queries)]
-		}
-		statements = ws.statements
-	}
-	var expressionCancel *query.CancelFlag
-	committedPreimageRead := false
-	if preimageMode == replicatedSQLCommittedLeaderPreimage {
-		defer func() {
-			// Only errors derived from a successfully read committed row need
-			// a fresh linearizable evaluation. Binding/transport/fence errors
-			// retain their original class without repeating unrelated work.
-			if !committedPreimageRead || err == nil || errors.Is(err, errPreparedDirectFallback) {
-				return
-			}
-			if ctx != nil && context.Cause(ctx) != nil {
-				err = context.Cause(ctx)
-				return
-			}
-			err = errors.Join(errPreparedDirectFallback, err)
-		}()
-	}
-	var stopExpressionCancel func() bool
-	defer func() {
-		if stopExpressionCancel != nil {
-			stopExpressionCancel()
-		}
-		for index := range statements {
-			if statements[index].updateExec != nil {
-				statements[index].updateExec.Release()
-			}
-			if statements[index].assignmentExpression != nil {
-				statements[index].assignmentExpression.Release()
-			}
-		}
-	}()
 	replicatedCount := 0
-	var insertBytes uint64
 	var kept *keptInsertRows
 	if len(queries) == 1 {
 		kept = keptInsertRowsFrom(ctx)
@@ -398,864 +398,178 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	for index := range queries {
 		if !typedValidated {
 			if err := validateTypedQuery(ctx, &queries[index]); err != nil {
-				return nil, false, err
+				return false, err
 			}
 		}
 		args, err := ws.appendRuntimeArgs(queries[index].Params)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		prepared, err := snapshot.Prepare(ctx, queries[index].SQL)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		if len(queries) == 1 && outSinglePrepared != nil {
 			*outSinglePrepared = prepared
 		}
 		if prepared.statement.Kind == sqlast.KindSelect {
-			return nil, false, ErrExecRequiresMutation
+			return false, ErrExecRequiresMutation
 		}
 		entry, replicated := snapshot.replicatedTableAtBytes(
 			byteview.Bytes(prepared.table),
 		)
 		var tableProfile ReplicatedTableProfile
 		if replicated {
-			if insert := prepared.statement.Insert; prepared.statement.Kind == sqlast.KindInsert && insert != nil {
-				if insert.Source != nil {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				if insert.OnConflictUpdate != nil && !replicatedConflictActionSupported(insert.OnConflictUpdate) {
-					unsupported := sqlast.NewFeatureNotSupportedError(
-						queries[index].SQL,
-						replicatedSQLConflictActionPosition(insert),
-						"RF3 ON CONFLICT requires branch-aware replicated writes",
-					)
-					return nil, true, errors.Join(
-						ErrReplicatedSQLTransactionUnsupported, unsupported,
-					)
-				}
-				if insert.HasConflictAction() && (insert.Returning != nil || len(prepared.writeGlobalIndexes) != 0) {
-					unsupported := sqlast.NewFeatureNotSupportedError(
-						queries[index].SQL,
-						replicatedSQLConflictActionPosition(insert),
-						"RF3 ON CONFLICT requires branch-aware replicated writes",
-					)
-					return nil, true, errors.Join(
-						ErrReplicatedSQLTransactionUnsupported, unsupported,
-					)
-				}
+			if err := prepared.validateReplicatedInsert(queries[index].SQL); err != nil {
+				return true, err
 			}
 			var ok bool
 			tableProfile, ok = snapshot.replicatedTableProfileAt(entry)
 			if !ok {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
+				return true, ErrReplicatedSQLTransactionUnsupported
 			}
 		}
 		if prepared.writeNeedsTriggers {
-			return nil, true, errTriggerNeedsInteractive
+			return true, errTriggerNeedsInteractive
 		}
-		var bound *BoundWritePlan
 		if replicated && prepared.alwaysReason != "" &&
 			(prepared.statement.Kind == sqlast.KindUpdate || prepared.statement.Kind == sqlast.KindDelete) {
-			return nil, true, ErrReplicatedSQLTransactionUnsupported
-		} else {
-			bound = &ws.boundWrites[index]
-			if index == 0 && prepared.statement.Kind == sqlast.KindInsert && bound.reuse == nil {
-				bound.reuse = &ws.insertReuse
-			}
-			if err = prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
-				return nil, false, err
-			}
+			return true, ErrReplicatedSQLTransactionUnsupported
 		}
-		statements[index].prepared = prepared
-		statements[index].bound = bound
+		bound := &ws.boundWrites[index]
+		if index == 0 && prepared.statement.Kind == sqlast.KindInsert && bound.reuse == nil {
+			bound.reuse = &ws.insertReuse
+		}
+		if err = prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
+			return false, err
+		}
+
+		statement := &ws.statements[index]
+		statement.prepared, statement.bound = prepared, bound
 		if !replicated {
-			preimageMode = replicatedSQLLinearizablePreimage
+			p.preimageMode = replicatedSQLLinearizablePreimage
 			continue
 		}
-		statements[index].profile = tableProfile
-		if prepared.statement.Kind == sqlast.KindUpdate &&
-			!prepared.isReplicatedExactPKUpdate(bound, tableProfile.PrimaryKeys) {
-			return nil, true, ErrReplicatedSQLTransactionUnsupported
-		} else if prepared.statement.Kind == sqlast.KindDelete &&
-			!prepared.isReplicatedFinitePKDelete(bound, tableProfile.PrimaryKeys) {
-			return nil, true, ErrReplicatedSQLTransactionUnsupported
-		}
-		if preimageMode == replicatedSQLCommittedLeaderPreimage &&
-			!preparedDirectUpdateCandidate(
-				queries, &statements[index], tableProfile,
-			) && !preparedDirectDeleteReturningCandidate(
-			queries, &statements[index], tableProfile,
-		) {
-			// The statement is already parsed and bound. Preserve ordinary
-			// lowering without binding INSERT, DELETE or indexed UPDATE twice.
-			preimageMode = replicatedSQLLinearizablePreimage
-		}
-		if preimageMode == replicatedSQLCommittedLeaderPreimage {
-			statements[index].int64Delta, _ = snapshot.preparedDirectInt64Delta(&statements[index], tableProfile)
-		}
-		var conflictParameterTypes []query.ParameterType
-		if (hasComputedUpdateAssignments(&prepared.statement) && len(statements[index].int64Delta) == 0) ||
-			hasConflictExpressions(&prepared.statement) {
-			var paramTypesBuf [maxCachedTypedValidationParams]query.ParameterType
-			parameterTypes, typeErr := resolveQueryParameterTypesInto(
-				paramTypesBuf[:0], queries[index].ParamTypes, prepared.params,
-			)
-			if typeErr != nil {
-				return nil, true, typeErr
-			}
-			expression, expressionErr := query.PrepareParsedDMLWithParameterTypes(
-				queries[index].SQL, &prepared.statement, parameterTypes,
-			)
-			if expressionErr != nil {
-				return nil, true, expressionErr
-			}
-			statements[index].assignmentExpression = expression
-			if expression.HasConflictUpdateExpressions() {
-				conflictParameterTypes = parameterTypes
-				expressionErr = expression.ValidateConflictUpdateExpressionBindings(args)
-			} else if expression.HasUpdateExpressions() {
-				expressionErr = expression.ValidateUpdateExpressionBindings(args)
-			} else {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			if expressionErr != nil {
-				return nil, true, expressionErr
-			}
-			if expressionCancel == nil {
-				expressionCancel = new(query.CancelFlag)
-			}
-			if ctx != nil && ctx.Done() != nil && stopExpressionCancel == nil {
-				stopExpressionCancel = context.AfterFunc(ctx, expressionCancel.Cancel)
-			}
-			// The replicas evaluate a conflict's assignments; an UPDATE's are
-			// evaluated here.
-			if expression.HasUpdateExpressions() {
-				updateExec := &query.Exec{}
-				updateExec.Options.Cancel = expressionCancel
-				updateExec.Options.Clock = sqlClockFrom(ctx)
-				statements[index].updateExec = updateExec
-			}
-		}
-		if prepared.statement.Kind == sqlast.KindInsert {
-			rowBytes, rowErr := executor.prepareReplicatedInsertRows(
-				ctx, snapshot, kept, queries[index].SQL,
-				prepared, bound, tableProfile, args, profile, insertBytes, ws,
-			)
-			if rowErr != nil {
-				return nil, true, rowErr
-			}
-			insertBytes += rowBytes
-		}
-		if prepared.statement.Kind == sqlast.KindInsert &&
-			prepared.statement.Insert.Returning == nil &&
-			sqldriver.ReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate) {
-			action, encodeErr := sqldriver.BindConflictDefaults(
-				prepared.statement.Insert.OnConflictUpdate, snapshot.declaredTableConstraints(prepared.table),
-				int(tableProfile.MaxDocumentBytes), sqlExprEnv(ctx, executor.clusterIDGen()),
-			)
-			if encodeErr != nil {
-				return nil, true, encodeErr
-			}
-			program, encodeErr := sqldriver.EncodeReplicatedConflictProgram(action, args, conflictParameterTypes)
-			if encodeErr != nil {
-				return nil, true, encodeErr
-			}
-			statements[index].conflictProgram = program
+		statement.profile = tableProfile
+		if err := p.bindMutation(statement, queries, index, kept, args); err != nil {
+			return true, err
 		}
 		replicatedCount++
 	}
 	if replicatedCount == 0 {
-		return nil, false, nil
+		return false, nil
 	}
-	if replicatedCount != len(statements) {
-		return nil, true, ErrReplicatedSQLTransactionMixed
+	if replicatedCount != len(queries) {
+		return true, ErrReplicatedSQLTransactionMixed
 	}
-	// Size the hot vectors from the exact, already-bounded base mutation count.
-	// This avoids logarithmic slice growth for one wide VALUES/IN statement
-	// without eagerly reserving its potential global-index side effects.
-	returning := len(queries) == 1 && statements[0].prepared != nil && statements[0].prepared.statement.ReturnsRows()
-	baseMutationCount := 0
-	for statementIndex := range statements {
-		count, countErr := statements[statementIndex].mutationInputCount(returning)
-		if countErr != nil {
-			return nil, true, countErr
-		}
-		if uint64(count) > profile.MaxTransactionMutations-uint64(baseMutationCount) {
-			return nil, true, ErrTransactionMutationLimit
-		}
-		baseMutationCount += count
-	}
-	if baseMutationCount == 0 {
-		return nil, true, nil
-	}
+	return true, nil
+}
 
-	// Targets are built directly in the result slice: the former builder
-	// wrapper held exactly one ReplicatedTransactionTarget, so a second
-	// slice plus a final copy taxed every transaction for no reason.
-	targets = make([]ReplicatedTransactionTarget, 0, min(baseMutationCount, 8))
-	var inlineIdentities [8]replicatedSQLMutationIdentity
-	var identities []replicatedSQLMutationIdentity
-	if baseMutationCount <= len(inlineIdentities) {
-		identities = inlineIdentities[:0]
-	} else {
-		identities = make([]replicatedSQLMutationIdentity, 0, min(baseMutationCount, 256))
+func (prepared *PreparedPlan) validateReplicatedInsert(text string) error {
+	insert := prepared.statement.Insert
+	if prepared.statement.Kind != sqlast.KindInsert || insert == nil {
+		return nil
 	}
-	keyArena := make([]byte, 0, min(baseMutationCount, 256)*32)
-	targetHint := min(baseMutationCount, 4)
-	// The slots past the ones targets own are the resolve scratch.
-	replicas := make([]ReplicatedEndpoint, (targetHint+1)*ServingReplicaCount)
-	owned := targetHint * ServingReplicaCount
-	slab := replicatedSQLTargetSlab{
-		replicas: replicas[:0:owned],
-		batches:  make([]replication.RelationMutationBatch, 0, targetHint),
+	if insert.Source != nil {
+		return ErrReplicatedSQLTransactionUnsupported
 	}
-	var byGroup map[raftmember.GroupKey]int
-	var mutationBytes uint64
-	var mutationCount uint64
-	// One shared resolve scratch pair serves every mutation: resolved routes
-	// are consumed synchronously (preimage reads) or duplicated on new groups
-	// (appendReplicatedSQLMutation), so the shared backing never escapes the
-	// call. Per-table prep and the last route are cached across statements;
-	// the route digest is skipped everywhere here — grouping compares full
-	// routes and participant digests are computed at proposal time.
-	var txnPrep replicatedTableResolvePrep
-	txnHavePrep := false
-	var txnReuse ReplicatedRoute
-	txnHaveReuse := false
-
-	var returningDocs [][]byte
-	needsReturnDocs := false
-	for statementIndex := range statements {
-		statement := &statements[statementIndex]
-		inputCount, err := statement.mutationInputCount(returning)
-		if err != nil {
-			return nil, true, err
-		}
-		// The placement mapper depends only on the statement spec; building
-		// it once per statement preserves the exact first-mutation panic
-		// timing of the per-mutation build it replaces.
-		var statementMapper *distribution.NativeMapper
-		hasOutgoingFKs := len(snapshot.declaredTableConstraints(statement.profile.Table).ForeignKeys()) != 0
-		hasReferencingFKs := len(snapshot.referencingForeignKeys(statement.profile.Table)) != 0
-		var (
-			fkCheckDocs   [][]byte
-			parentUpdates []parentUpdateDocs
-			deletedTuples [][]distribution.Scalar
-			deletedDocs   [][]byte
+	if insert.OnConflictUpdate != nil && !replicatedConflictActionSupported(insert.OnConflictUpdate) ||
+		insert.HasConflictAction() && (insert.Returning != nil || len(prepared.writeGlobalIndexes) != 0) {
+		unsupported := sqlast.NewFeatureNotSupportedError(
+			text, replicatedSQLConflictActionPosition(insert),
+			"RF3 ON CONFLICT requires branch-aware replicated writes",
 		)
-		for inputOrdinal := 0; inputOrdinal < inputCount; inputOrdinal++ {
-			tuple, document, kind, inputErr := statement.mutationInput(inputOrdinal)
-			if inputErr != nil {
-				return nil, true, inputErr
-			}
-
-			var encodedKey [replication.MaxMutationKeyBytes]byte
-			key, ok := appendReplicatedSQLTupleKey(encodedKey[:0], tuple.slice())
-			if !ok || len(key) == 0 || len(key) > int(statement.profile.MaxKeyBytes) {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			if kind == replication.MutationPutPresent && len(document) != 0 {
-				if keyErr := checkReplicatedSQLDocumentKey(document, statement.profile.PrimaryKeys, key); keyErr != nil {
-					return nil, true, keyErr
-				}
-			}
-			if len(document) > int(statement.profile.MaxDocumentBytes) {
-				return nil, true, ErrTransactionByteLimit
-			}
-			if statementMapper == nil {
-				statementMapper = distribution.NewNativeMapperWithBucketBits(
-					statement.bound.spec.Arity, statement.bound.spec.EffectiveBucketBits(),
-				)
-			}
-			point, pointErr := statementMapper.PointFor(tuple.slice())
-			if pointErr != nil {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			target, targetOK := statement.bound.manifest.ResolvePointTarget(point)
-			if !targetOK {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			bits := statement.bound.spec.EffectiveBucketBits()
-			bucket, bucketOK := distribution.VirtualBucketForPoint(point, bits)
-			owner, ownerOK := statement.bound.manifest.ResolveVirtualBucket(bucket, bits)
-			if !bucketOK || !ownerOK || owner.Shard != target.Shard ||
-				owner.AllocationGeneration != target.AllocationGeneration {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-
-			keyStart := len(keyArena)
-			keyArena = append(keyArena, key...)
-			ownedKey := keyArena[keyStart:len(keyArena):len(keyArena)]
-			table := byteview.Bytes(statement.bound.table)
-			if !txnHavePrep || !bytes.Equal(txnPrep.table, table) {
-				fresh, prepOK := snapshot.replicatedTableResolvePrepFor(table)
-				if !prepOK {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				txnPrep, txnHavePrep, txnHaveReuse = fresh, true, false
-			}
-			var txnReuseRoute ReplicatedRoute
-			if txnHaveReuse {
-				txnReuseRoute = txnReuse
-			}
-			resolved, resolvedOK := snapshot.resolveReplicatedTableKeyPrepared(
-				&txnPrep, ownedKey, ws.keyScalar[:0], replicas[owned:owned:len(replicas)],
-				false, txnReuseRoute, txnHaveReuse,
-			)
-			if !resolvedOK || resolved.Profile.Relation != statement.profile.Relation {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			// Same reuse discipline as the read paths: only value fields are
-			// read back, so the shared backing never escapes the call.
-			txnReuse, txnHaveReuse = resolved.Route, true
-			var (
-				baseMutation replication.Mutation
-				indexStart   = len(statement.bound.globalIndexes)
-				indexEnd     = len(statement.bound.globalIndexes)
-			)
-			var oldDocument []byte
-			missingPartial := false
-			if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) != 0 {
-				var found bool
-				oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, preimageMode)
-				if preimageMode == replicatedSQLCommittedLeaderPreimage {
-					committedPreimageRead = err == nil
-				}
-				if err != nil {
-					return nil, true, err
-				}
-				if !found {
-					if preimageMode == replicatedSQLCommittedLeaderPreimage {
-						return nil, true, errPreparedDirectFallback
-					}
-					// Retain a real participant so the durable request ledger can
-					// prove this zero-row result. Replicated apply checks PutPresent
-					// presence before schema validation and never publishes this value.
-					document = []byte("{}")
-					missingPartial = true
-				} else if statement.assignmentExpression != nil {
-					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
-					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
-						document, err = sqldriver.MaterializePreparedUpdateAssignmentsWithDefaults(
-							statement.assignmentExpression, statement.updateExec,
-							oldDocument, statement.bound.updateArgs,
-							int(statement.profile.MaxDocumentBytes),
-							constraints, sqlExprEnv(ctx, executor.clusterIDGen()),
-						)
-						if err == nil && constraints.HasGenerated() {
-							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
-						}
-						if err == nil {
-							document, err = vibejson.AppendCanonicalize(nil, document)
-						}
-					}
-				} else {
-					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
-					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
-						document, err = sqldriver.ApplyColumnAssignmentsWithDefaults(
-							oldDocument, statement.bound.updateAssignments,
-							statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
-							constraints, sqlExprEnv(ctx, executor.clusterIDGen()),
-						)
-						if err == nil && constraints.HasGenerated() {
-							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
-						}
-						if err == nil && (constraints.HasGenerated() || constraints.HasDefaults()) {
-							document, err = vibejson.AppendCanonicalize(nil, document)
-						}
-					}
-				}
-				if err != nil {
-					return nil, true, err
-				}
-				if len(document) > int(statement.profile.MaxDocumentBytes) {
-					return nil, true, ErrTransactionByteLimit
-				}
-				statement.bound.updateDoc = document
-			} else if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) == 0 && len(document) != 0 {
-				constraints := snapshot.declaredTableConstraints(statement.profile.Table)
-				if constraints.HasGenerated() {
-					document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
-					if err == nil {
-						document, err = vibejson.AppendCanonicalize(nil, document)
-					}
-					if err != nil {
-						return nil, true, err
-					}
-					if len(document) > int(statement.profile.MaxDocumentBytes) {
-						return nil, true, ErrTransactionByteLimit
-					}
-					statement.bound.updateDoc = document
-				}
-			}
-			if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) == 0 && hasReferencingFKs && oldDocument == nil {
-				if data == nil {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				var found bool
-				oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
-				if err != nil {
-					return nil, true, err
-				}
-				if !found {
-					document = []byte("{}")
-					missingPartial = true
-				}
-			}
-			if kind == replication.MutationPutPresent && !missingPartial {
-				if keyErr := checkReplicatedSQLDocumentKey(document, statement.profile.PrimaryKeys, key); keyErr != nil {
-					return nil, true, keyErr
-				}
-				if hasOutgoingFKs {
-					fkCheckDocs = append(fkCheckDocs, document)
-				}
-				if hasReferencingFKs && len(oldDocument) > 0 {
-					parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: oldDocument, newDoc: document})
-				}
-			}
-			if statement.bound.kind == sqlast.KindInsert && len(document) > 0 && hasOutgoingFKs {
-				fkCheckDocs = append(fkCheckDocs, document)
-			}
-			if statement.bound.kind == sqlast.KindDelete && hasReferencingFKs {
-				rowTuple := make([]distribution.Scalar, tuple.arity)
-				copy(rowTuple, tuple.slice())
-				deletedTuples = append(deletedTuples, rowTuple)
-				if len(oldDocument) > 0 {
-					deletedDocs = append(deletedDocs, oldDocument)
-				}
-			}
-
-			if kind == replication.MutationPutConflict {
-				document, err = replication.AppendConflictValue(nil, document, statement.conflictProgram)
-				if err != nil {
-					return nil, true, err
-				}
-			}
-			baseMutation = replication.Mutation{Kind: kind, Key: ownedKey, Value: document}
-			if !missingPartial && len(statement.prepared.writeGlobalIndexes) != 0 &&
-				(statement.bound.kind == sqlast.KindUpdate || statement.bound.kind == sqlast.KindDelete) {
-				if oldDocument == nil {
-					var readErr error
-					oldDocument, readErr = data.readSQLIndexedDocument(ctx, resolved.Route, statement.profile, ownedKey)
-					if readErr != nil {
-						return nil, true, readErr
-					}
-				}
-				postimage := shardservice.Cell{Null: true}
-				if statement.bound.kind == sqlast.KindUpdate {
-					postimage = shardservice.Cell{Bytes: document}
-				}
-				captureRows := [][]shardservice.Cell{{
-					{Bytes: ownedKey}, {Bytes: oldDocument}, postimage,
-				}}
-				if captureErr := statement.prepared.bindGlobalIndexCapture(
-					statement.bound, target, captureRows,
-				); captureErr != nil {
-					return nil, true, captureErr
-				}
-				indexStart = 0
-				baseMutation.ExpectedValueLength = uint64(len(oldDocument))
-				baseMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(oldDocument))
-				if baseMutation.ExpectedValueDigest == (replication.Digest{}) {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				if kind == replication.MutationDelete {
-					baseMutation.Kind = replication.MutationDeleteDigestEqual
-				} else {
-					baseMutation.Kind = replication.MutationPutDigestEqual
-				}
-			}
-			if kind == replication.MutationPutPresent && !missingPartial && len(oldDocument) != 0 && baseMutation.Kind == replication.MutationPutPresent {
-				baseMutation.ExpectedValueLength = uint64(len(oldDocument))
-				baseMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(oldDocument))
-				baseMutation.Kind = replication.MutationPutDigestEqual
-			}
-			if returning {
-				switch statement.bound.kind {
-				case sqlast.KindInsert:
-					returningDocs = append(returningDocs, bytes.Clone(document))
-				case sqlast.KindUpdate:
-					if baseMutation.Kind == replication.MutationJSONInt64Delta {
-						// Replica evaluates the delta/patch and returns the exact
-						// canonical post-image in the same consensus round (1 RT).
-						baseMutation.ReturnDoc = true
-						needsReturnDocs = true
-						break
-					}
-					if len(statement.bound.updateAssignments) == 0 && oldDocument == nil {
-						if data == nil {
-							return nil, true, ErrReplicatedSQLTransactionUnsupported
-						}
-						var found bool
-						oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
-						if err != nil {
-							return nil, true, err
-						}
-						if !found {
-							document = []byte("{}")
-							missingPartial = true
-						}
-					}
-					if !missingPartial {
-						returningDocs = append(returningDocs, bytes.Clone(document))
-						if len(oldDocument) != 0 && baseMutation.Kind == replication.MutationPutPresent {
-							baseMutation.ExpectedValueLength = uint64(len(oldDocument))
-							baseMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(oldDocument))
-							baseMutation.Kind = replication.MutationPutDigestEqual
-						}
-					}
-				case sqlast.KindDelete:
-					if oldDocument == nil {
-						if preimageMode == replicatedSQLCommittedLeaderPreimage &&
-							len(statement.prepared.writeGlobalIndexes) == 0 &&
-							!hasReferencingFKs && inputCount == 1 {
-							// Replica returns the deleted pre-image in the same
-							// consensus round (1 RT, zero pre-read).
-							baseMutation.ReturnDoc = true
-							needsReturnDocs = true
-							break
-						}
-						if data == nil {
-							return nil, true, ErrReplicatedSQLTransactionUnsupported
-						}
-						var found bool
-						oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
-						if err != nil {
-							return nil, true, err
-						}
-						if found {
-							returningDocs = append(returningDocs, bytes.Clone(oldDocument))
-							baseMutation.ExpectedValueLength = uint64(len(oldDocument))
-							baseMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(oldDocument))
-							baseMutation.Kind = replication.MutationDeleteDigestEqual
-						}
-					} else {
-						returningDocs = append(returningDocs, bytes.Clone(oldDocument))
-					}
-				}
-			}
-			indexEnd = len(statement.bound.globalIndexes)
-			if statement.bound.kind == sqlast.KindInsert {
-				indexStart, indexEnd = statement.globalIndexRange(inputOrdinal)
-			}
-			if baseMutation.Kind.StoresRow() {
-				rules := snapshot.declaredTableConstraints(statement.bound.table)
-				if rules.ReadsClock() || baseMutation.Kind == replication.MutationPutConflict && rules.ConflictReadsClock() {
-					times := statementTimes(ctx)
-					baseMutation.Times = &times
-				}
-			}
-			targetIndex, appendErr := appendReplicatedSQLMutation(
-				&targets, &byGroup, &slab, resolved.Route, bits,
-				distributedtxn.IntentScope{Start: uint32(bucket), End: uint32(bucket) + 1},
-				statement.profile.Relation, baseMutation, min(baseMutationCount, replicatedstate.MaxDistinctMutations),
-			)
-			if appendErr != nil {
-				return nil, true, appendErr
-			}
-			if err := admitReplicatedSQLMutation(
-				profile, &mutationCount, &mutationBytes, baseMutation,
-			); err != nil {
-				return nil, true, err
-			}
-			identities = append(identities, replicatedSQLMutationIdentity{
-				target: targetIndex, relation: statement.profile.Relation, key: ownedKey,
-			})
-
-			for indexOrdinal := indexStart; indexOrdinal < indexEnd; indexOrdinal++ {
-				index := &statement.bound.globalIndexes[indexOrdinal]
-				indexRoute, indexProfile, routeErr := snapshot.resolveReplicatedSQLGlobalIndex(index)
-				if routeErr != nil {
-					return nil, true, routeErr
-				}
-				entryKey := statement.bound.globalIndexArena[index.entryStart:index.entryEnd]
-				locator := statement.bound.globalIndexArena[index.valueStart:index.valueEnd]
-				indexMutation := replication.Mutation{
-					Kind: replication.MutationPutAbsentOrEqual, Key: entryKey, Value: locator,
-				}
-				if index.kind == shardservice.MutationGlobalIndexDelete &&
-					indexOrdinal+1 < indexEnd {
-					next := &statement.bound.globalIndexes[indexOrdinal+1]
-					nextKey := statement.bound.globalIndexArena[next.entryStart:next.entryEnd]
-					if sameReplicatedSQLGlobalIndexTarget(index, next) &&
-						next.kind == shardservice.MutationGlobalIndexPut &&
-						bytes.Equal(entryKey, nextKey) {
-						nextLocator := statement.bound.globalIndexArena[next.valueStart:next.valueEnd]
-						if len(nextLocator) == 0 || len(nextLocator) > int(indexProfile.MaxDocumentBytes) {
-							return nil, true, ErrTransactionByteLimit
-						}
-						indexMutation.Kind = replication.MutationPutDigestEqual
-						indexMutation.Value = nextLocator
-						indexMutation.ExpectedValueLength = uint64(len(locator))
-						indexMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(locator))
-						indexOrdinal++
-					}
-				}
-				if len(entryKey) == 0 || len(entryKey) > int(indexProfile.MaxKeyBytes) ||
-					len(locator) == 0 || len(locator) > int(indexProfile.MaxDocumentBytes) {
-					return nil, true, ErrTransactionByteLimit
-				}
-				if index.kind == shardservice.MutationGlobalIndexDelete {
-					if indexMutation.Kind != replication.MutationPutDigestEqual {
-						indexMutation.Kind = replication.MutationDeleteDigestEqual
-						indexMutation.Value = nil
-						indexMutation.ExpectedValueLength = uint64(len(locator))
-						indexMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(locator))
-					}
-				} else if index.kind != shardservice.MutationGlobalIndexPut {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				if (indexMutation.Kind == replication.MutationDeleteDigestEqual ||
-					indexMutation.Kind == replication.MutationPutDigestEqual) &&
-					indexMutation.ExpectedValueDigest == (replication.Digest{}) {
-					return nil, true, ErrReplicatedSQLTransactionUnsupported
-				}
-				indexTarget, indexErr := appendReplicatedSQLMutation(
-					&targets, &byGroup, &slab, indexRoute, index.bucketBits, index.scope,
-					indexProfile.Relation, indexMutation, 1,
-				)
-				if indexErr != nil {
-					return nil, true, indexErr
-				}
-				if err := admitReplicatedSQLMutation(
-					profile, &mutationCount, &mutationBytes, indexMutation,
-				); err != nil {
-					return nil, true, err
-				}
-				uniqueIndex := ""
-				if index.metadata.Flags&IndexUnique != 0 {
-					uniqueIndex = index.metadata.Name
-				}
-				identities = append(identities, replicatedSQLMutationIdentity{
-					target: indexTarget, relation: indexProfile.Relation, key: entryKey,
-					table: index.metadata.Table, uniqueIndex: uniqueIndex, kind: indexMutation.Kind,
-				})
-			}
-		}
-		if len(fkCheckDocs) > 0 {
-			if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, fkCheckDocs, profile); fkErr != nil {
-				return nil, true, fkErr
-			}
-		}
-		if len(parentUpdates) > 0 {
-			if fkErr := executor.validateClusterForeignKeysOnUpdateAutocommit(ctx, snapshot, data, statement.profile.Table, parentUpdates, profile); fkErr != nil {
-				return nil, true, fkErr
-			}
-		}
-		if len(deletedTuples) > 0 {
-			if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, deletedTuples, deletedDocs, profile); fkErr != nil {
-				return nil, true, fkErr
-			}
-		}
+		return errors.Join(ErrReplicatedSQLTransactionUnsupported, unsupported)
 	}
-
-	slices.SortFunc(identities, func(left, right replicatedSQLMutationIdentity) int {
-		if left.target != right.target {
-			return left.target - right.target
-		}
-		if left.relation < right.relation {
-			return -1
-		}
-		if left.relation > right.relation {
-			return 1
-		}
-		return bytes.Compare(left.key, right.key)
-	})
-	for index := 1; index < len(identities); index++ {
-		prior, current := identities[index-1], identities[index]
-		if prior.target == current.target && prior.relation == current.relation &&
-			bytes.Equal(prior.key, current.key) {
-			if prior.uniqueIndex != "" &&
-				prior.kind == replication.MutationPutAbsentOrEqual &&
-				current.kind == replication.MutationPutAbsentOrEqual {
-				return nil, true, &ReplicatedDataRefusalError{
-					Code:  replicatedstate.ResultUniqueIndexViolation,
-					Table: prior.table,
-					Index: prior.uniqueIndex,
-					cause: sqldriver.ErrUniqueConstraint,
-				}
-			}
-			return nil, true, ErrReplicatedSQLTransactionDuplicate
-		}
-	}
-
-	for index := range targets {
-		slices.SortFunc(targets[index].Batches, func(
-			left, right replication.RelationMutationBatch,
-		) int {
-			return int(left.Relation) - int(right.Relation)
-		})
-		targets[index].IntentScopes = coalesceIntentScopes(targets[index].IntentScopes)
-		if len(targets[index].IntentScopes) == 0 ||
-			len(targets[index].IntentScopes) > distributedtxn.MaxIntentScopes {
-			return nil, true, ErrReplicatedSQLTransactionUnsupported
-		}
-	}
-	if committedPreimageRead && !preparedDirectFullRowGuard(targets) {
-		return nil, true, errPreparedDirectFallback
-	}
-	if returning && len(targets) > 0 {
-		if len(returningDocs) > 0 {
-			targets[0].ReturningDocs = returningDocs
-		}
-		if needsReturnDocs {
-			targets[0].NeedsReturnDocs = true
-		}
-	}
-	if len(targets) > 0 && len(ws.insertDocArena) > 0 {
-		ws.insertDocBorrowed = true
-	}
-	return targets, true, nil
-}
-
-type replicatedSQLTargetSlab struct {
-	replicas []ReplicatedEndpoint
-	batches  []replication.RelationMutationBatch
-}
-
-func (s *replicatedSQLTargetSlab) copyReplicas(src []ReplicatedEndpoint) []ReplicatedEndpoint {
-	if s != nil && len(s.replicas)+len(src) <= cap(s.replicas) {
-		start := len(s.replicas)
-		s.replicas = append(s.replicas, src...)
-		return s.replicas[start:len(s.replicas):len(s.replicas)]
-	}
-	replicas := make([]ReplicatedEndpoint, len(src))
-	copy(replicas, src)
-	return replicas
-}
-
-func (s *replicatedSQLTargetSlab) allocBatchSlice() []replication.RelationMutationBatch {
-	if s != nil && len(s.batches) < cap(s.batches) {
-		start := len(s.batches)
-		s.batches = s.batches[:start+1]
-		return s.batches[start : start : start+1]
-	}
-	return make([]replication.RelationMutationBatch, 0, 1)
-}
-
-func appendReplicatedSQLMutation(
-	targets *[]ReplicatedTransactionTarget,
-	byGroup *map[raftmember.GroupKey]int,
-	slab *replicatedSQLTargetSlab,
-	route ReplicatedRoute,
-	bucketBits uint8,
-	scope distributedtxn.IntentScope,
-	relation replication.RelationID,
-	mutation replication.Mutation,
-	mutationHint int,
-) (int, error) {
-	if targets == nil || byGroup == nil || relation == 0 || bucketBits == 0 ||
-		!distributedtxn.ValidateIntentScope(scope, bucketBits) {
-		return -1, ErrReplicatedSQLTransactionUnsupported
-	}
-	if mutationHint < 1 {
-		mutationHint = 1
-	}
-	targetIndex := replicatedSQLTargetIndex(*targets, *byGroup, route.Group)
-	if targetIndex < 0 {
-		route.Replicas = slab.copyReplicas(route.Replicas)
-		*targets = append(*targets, ReplicatedTransactionTarget{
-			Route: route, BucketBits: bucketBits,
-			Batches:      slab.allocBatchSlice(),
-			IntentScopes: make([]distributedtxn.IntentScope, 0, mutationHint),
-		})
-		targetIndex = len(*targets) - 1
-		if *byGroup != nil {
-			(*byGroup)[route.Group] = targetIndex
-		} else if len(*targets) == 16 {
-			index := make(map[raftmember.GroupKey]int, len(*targets))
-			for targetOrdinal := range *targets {
-				index[(*targets)[targetOrdinal].Route.Group] = targetOrdinal
-			}
-			*byGroup = index
-		}
-	} else if !sameReplicatedSQLRoute(
-		(*targets)[targetIndex].Route, route,
-	) || (*targets)[targetIndex].BucketBits != bucketBits {
-		return -1, ErrReplicatedSQLTransactionUnsupported
-	}
-
-	builder := &(*targets)[targetIndex]
-	batchIndex := replicatedSQLRelationBatch(builder.Batches, relation)
-	if batchIndex < 0 {
-		if len(builder.Batches) == replication.MaxRelationBatches {
-			return -1, ErrTransactionMutationLimit
-		}
-		builder.Batches = append(builder.Batches, replication.RelationMutationBatch{
-			Relation:  relation,
-			Mutations: make([]replication.Mutation, 0, mutationHint),
-		})
-		batchIndex = len(builder.Batches) - 1
-	}
-	batch := &builder.Batches[batchIndex]
-	if len(batch.Mutations) >= replicatedstate.MaxDistinctMutations {
-		return -1, ErrTransactionMutationLimit
-	}
-	batch.Mutations = append(batch.Mutations, mutation)
-	builder.IntentScopes = append(builder.IntentScopes, scope)
-	return targetIndex, nil
-}
-
-func admitReplicatedSQLMutation(
-	profile Profile,
-	count *uint64,
-	bytesUsed *uint64,
-	mutation replication.Mutation,
-) error {
-	if count == nil || bytesUsed == nil || *count >= profile.MaxTransactionMutations {
-		return ErrTransactionMutationLimit
-	}
-	itemBytes := uint64(len(mutation.Key)) + uint64(len(mutation.Value))
-	if mutation.Kind == replication.MutationDeleteDigestEqual ||
-		mutation.Kind == replication.MutationPutDigestEqual ||
-		mutation.Kind == replication.MutationCheckDigestEqual {
-		itemBytes += replication.MutationDigestCompareBytes
-	}
-	if *bytesUsed > profile.MaxTransactionBytes ||
-		itemBytes > profile.MaxTransactionBytes-*bytesUsed {
-		return ErrTransactionByteLimit
-	}
-	(*count)++
-	*bytesUsed += itemBytes
 	return nil
 }
 
-func replicatedSQLTargetIndex(
-	targets []ReplicatedTransactionTarget,
-	byGroup map[raftmember.GroupKey]int,
-	group raftmember.GroupKey,
-) int {
-	if byGroup != nil {
-		if index, ok := byGroup[group]; ok {
-			return index
-		}
-		return -1
+func (p *replicatedSQLPlanner) bindMutation(statement *replicatedSQLBoundStatement, queries []Query, index int, kept *keptInsertRows, args []any) error {
+	prepared, bound, tableProfile := statement.prepared, statement.bound, statement.profile
+	if prepared.statement.Kind == sqlast.KindUpdate &&
+		!prepared.isReplicatedExactPKUpdate(bound, tableProfile.PrimaryKeys) {
+		return ErrReplicatedSQLTransactionUnsupported
+	} else if prepared.statement.Kind == sqlast.KindDelete &&
+		!prepared.isReplicatedFinitePKDelete(bound, tableProfile.PrimaryKeys) {
+		return ErrReplicatedSQLTransactionUnsupported
 	}
-	for index := range targets {
-		if targets[index].Route.Group == group {
-			return index
-		}
+	if p.preimageMode == replicatedSQLCommittedLeaderPreimage &&
+		!preparedDirectUpdateCandidate(queries, statement, tableProfile) &&
+		!preparedDirectDeleteReturningCandidate(queries, statement, tableProfile) {
+		// The statement is already parsed and bound. Preserve ordinary
+		// lowering without binding INSERT, DELETE or indexed UPDATE twice.
+		p.preimageMode = replicatedSQLLinearizablePreimage
 	}
-	return -1
+	if p.preimageMode == replicatedSQLCommittedLeaderPreimage {
+		statement.int64Delta, _ = p.snapshot.preparedDirectInt64Delta(statement, tableProfile)
+	}
+
+	types, err := p.bindExpressions(statement, queries[index], args)
+	if err != nil || prepared.statement.Kind != sqlast.KindInsert {
+		return err
+	}
+	rowBytes, err := p.executor.prepareReplicatedInsertRows(
+		p.ctx, p.snapshot, kept, queries[index].SQL,
+		prepared, bound, tableProfile, args, p.profile, p.insertBytes, p.ws,
+	)
+	if err != nil {
+		return err
+	}
+	p.insertBytes += rowBytes
+	insert := prepared.statement.Insert
+	if insert.Returning == nil && sqldriver.ReplicatedConflictProgram(insert.OnConflictUpdate) {
+		action, err := sqldriver.BindConflictDefaults(
+			insert.OnConflictUpdate, p.snapshot.declaredTableConstraints(prepared.table),
+			int(tableProfile.MaxDocumentBytes), sqlExprEnv(p.ctx, p.executor.clusterIDGen()),
+		)
+		if err != nil {
+			return err
+		}
+		statement.conflictProgram, err = sqldriver.EncodeReplicatedConflictProgram(action, args, types)
+		return err
+	}
+	return nil
 }
 
-func replicatedSQLRelationBatch(
-	batches []replication.RelationMutationBatch,
-	relation replication.RelationID,
-) int {
-	for index := range batches {
-		if batches[index].Relation == relation {
-			return index
+func (p *replicatedSQLPlanner) bindExpressions(statement *replicatedSQLBoundStatement, q Query, args []any) ([]query.ParameterType, error) {
+	prepared := statement.prepared
+	if !(hasComputedUpdateAssignments(&prepared.statement) && len(statement.int64Delta) == 0) &&
+		!hasConflictExpressions(&prepared.statement) {
+		return nil, nil
+	}
+	parameterTypes, err := resolveQueryParameterTypesInto(p.ws.paramTypes[:0], q.ParamTypes, prepared.params)
+	if err != nil {
+		return nil, err
+	}
+	expression, err := query.PrepareParsedDMLWithParameterTypes(q.SQL, &prepared.statement, parameterTypes)
+	if err != nil {
+		return nil, err
+	}
+	statement.assignmentExpression = expression
+	var conflictTypes []query.ParameterType
+	switch {
+	case expression.HasConflictUpdateExpressions():
+		conflictTypes = parameterTypes
+		err = expression.ValidateConflictUpdateExpressionBindings(args)
+	case expression.HasUpdateExpressions():
+		err = expression.ValidateUpdateExpressionBindings(args)
+	default:
+		return nil, ErrReplicatedSQLTransactionUnsupported
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p.expressionCancel == nil {
+		p.expressionCancel = new(query.CancelFlag)
+		if p.ctx != nil && p.ctx.Done() != nil {
+			p.stopExpressionCancel = context.AfterFunc(p.ctx, p.expressionCancel.Cancel)
 		}
 	}
-	return -1
-}
-
-func sameReplicatedSQLRoute(left, right ReplicatedRoute) bool {
-	return left.Distribution == right.Distribution && left.Shard == right.Shard &&
-		left.Group == right.Group && left.AllocationGeneration == right.AllocationGeneration &&
-		left.Command == right.Command && left.RangeIdentity == right.RangeIdentity &&
-		left.LineageDigest == right.LineageDigest &&
-		left.ForwardingRuleDigest == right.ForwardingRuleDigest
+	// The replicas evaluate a conflict's assignments. An UPDATE's run here.
+	if expression.HasUpdateExpressions() {
+		statement.updateExec = new(query.Exec)
+		statement.updateExec.Options.Cancel = p.expressionCancel
+		statement.updateExec.Options.Clock = sqlClockFrom(p.ctx)
+	}
+	return conflictTypes, nil
 }

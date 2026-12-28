@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -35,11 +34,6 @@ const (
 	// Table.Put (which rebuilds its chunk on every insert) to bulk
 	// store.Builder once a table has enough rows to amortize compaction.
 	coordinatorBuilderThreshold = 32
-)
-
-var (
-	coordinatorIndexEntryBytes = uint64(reflect.TypeFor[vibejson.IndexEntry]().Size())
-	coordinatorCellBytes       = uint64(reflect.TypeFor[query.Cell]().Size())
 )
 
 // coordinatorPhysicalTables follows resolved relation kinds, including nested
@@ -332,7 +326,7 @@ func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []i
 
 // cellBytes is what the received rows take.
 func (s *coordinatorSource) cellBytes() uint64 {
-	total := uint64(len(s.columns)) * uint64(s.rows) * coordinatorCellBytes
+	total := uint64(len(s.columns)) * uint64(s.rows) * resultCellBytes
 	for _, column := range s.columns {
 		for i := range column {
 			total += uint64(query.CellPayloadSize(&column[i]))
@@ -548,7 +542,7 @@ func evalCoordinatorRowsWithStats(
 				}
 				// Charge exact document payload + structural tape bytes + header overhead.
 				actualCost := uint64(len(doc)) +
-					uint64(len(seg.Doc(ord).Entries))*coordinatorIndexEntryBytes +
+					uint64(len(seg.Doc(ord).Entries))*uint64(indexEntryBytes) +
 					coordinatorSegmentRowOverhead
 				if actualCost > profile.MaxAggregateBytes-sourceBytes {
 					return colwire.Rows{}, ErrResultLimit

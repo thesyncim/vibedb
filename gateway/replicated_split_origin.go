@@ -104,7 +104,7 @@ func (origin *ReplicatedSplitOrigin) persist() *persistedReplicatedSplitOrigin {
 		Creation: persistReplicatedSplitCreation(origin.Creation), Receipts: origin.receipts.bytes()}
 }
 
-func openReplicatedSplitOrigin(origin *persistedReplicatedSplitOrigin) *ReplicatedSplitOrigin {
+func (origin *persistedReplicatedSplitOrigin) open() *ReplicatedSplitOrigin {
 	if origin == nil {
 		return nil
 	}
@@ -151,7 +151,7 @@ func (origin *ReplicatedSplitOrigin) validCreation(descriptor ReplicatedShardDes
 		!replicatedCommandFenceRegresses(creation.Fence, descriptor.Command)
 }
 
-func sameReplicatedSplitOrigin(left, right *ReplicatedSplitOrigin) bool {
+func (left *ReplicatedSplitOrigin) equal(right *ReplicatedSplitOrigin) bool {
 	if left == nil || right == nil {
 		return left == right
 	}

@@ -311,15 +311,8 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 					// The common snapshot must fence their complete union.
 					// The existing call already owns the full shard access scope.
 					// This call's request shell is unused; recycle it.
-					if call.req != nil {
-						*call.req = shardservice.ShardRequest{}
-						shardRequestPool.Put(call.req)
-					}
-					if call.pkScratch != nil {
-						clear(call.pkScratch.key[:])
-						call.pkScratch.keys[0] = nil
-						pkPointScratchPool.Put(call.pkScratch)
-					}
+					shardRequestPool.Put(call.req)
+					pkPointScratchPool.Put(call.pkScratch)
 					continue
 				}
 				call.req.SQL = fragment

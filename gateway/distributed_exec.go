@@ -478,7 +478,7 @@ func (p *DistPartitionTopN) insertRow(r *DistRow, topN int, desc bool) {
 
 	base := slot * topN
 	cnt := p.partCounts[slot]
-	if cnt == topN && !distSortBefore(r, &p.partRows[base+cnt-1], desc) {
+	if cnt == topN && !r.sortBefore(&p.partRows[base+cnt-1], desc) {
 		return
 	}
 	pos := cnt
@@ -487,7 +487,7 @@ func (p *DistPartitionTopN) insertRow(r *DistRow, topN int, desc bool) {
 	} else {
 		p.partCounts[slot] = cnt + 1
 	}
-	for pos > 0 && distSortBefore(r, &p.partRows[base+pos-1], desc) {
+	for pos > 0 && r.sortBefore(&p.partRows[base+pos-1], desc) {
 		p.partRows[base+pos] = p.partRows[base+pos-1]
 		pos--
 	}

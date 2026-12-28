@@ -1231,10 +1231,10 @@ func sameNodeIdentityExceptSnapshot(left, right NodeRecord) bool {
 		left.DataAddress == right.DataAddress && left.NativeAddress == right.NativeAddress &&
 		left.ControlAddress == right.ControlAddress && left.GatewayAddress == right.GatewayAddress &&
 		left.FailureDomain == right.FailureDomain && left.Roles == right.Roles && left.Gateway == right.Gateway &&
-		sameNodeReplacement(left.Replacement, right.Replacement)
+		left.Replacement.equal(right.Replacement)
 }
 
-func sameNodeReplacement(left, right *NodeReplacementProof) bool {
+func (left *NodeReplacementProof) equal(right *NodeReplacementProof) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}

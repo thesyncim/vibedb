@@ -405,13 +405,10 @@ func BuildReplicaReplacementPostRemoveTransition(
 	grant membershipgrant.Grant,
 	observedReplicaSetVersion uint64,
 ) (*Snapshot, error) {
-	return buildReplicaReplacementPostRemoveTransition(
-		current, nextGeneration, grant, observedReplicaSetVersion,
-	)
+	return current.buildReplicaReplacementPostRemoveTransition(nextGeneration, grant, observedReplicaSetVersion)
 }
 
-func buildReplicaReplacementPostRemoveTransition(
-	current *Snapshot,
+func (current *Snapshot) buildReplicaReplacementPostRemoveTransition(
 	nextGeneration uint64,
 	grant membershipgrant.Grant,
 	observedReplicaSetVersion uint64,
@@ -466,9 +463,7 @@ func (current *Snapshot) validateReplicaReplacementPostRemoveTransition(
 	if current == nil || next == nil {
 		return ErrReplicatedCatalogConflict
 	}
-	expected, err := buildReplicaReplacementPostRemoveTransition(
-		current, next.Generation(), grant, observedReplicaSetVersion,
-	)
+	expected, err := current.buildReplicaReplacementPostRemoveTransition(next.Generation(), grant, observedReplicaSetVersion)
 	if err != nil {
 		return err
 	}

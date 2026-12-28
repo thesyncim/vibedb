@@ -42,9 +42,7 @@ func TestDurableSQLRequestExecutorFusesLoweringCreateAndTypedExecution(t *testin
 	if err = topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		topology, ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,9 +93,7 @@ func TestDurableSQLRequestExecutorAdmitsAtomicMultiRowCrossShardInsert(t *testin
 	if err = topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		topology, ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +132,7 @@ func TestDurableSQLRequestExecutorReplaysOwnPreparedIntent(t *testing.T) {
 	if err := topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,9 +182,7 @@ func TestDurableSQLComputedUpdateRetryRecoversRetainedProgramAfterReevaluationEr
 	if err := topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		topology, ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,9 +231,7 @@ func TestDurableSQLRequestExecutorAdmitsAtomicFiniteCrossShardDelete(t *testing.
 	if err = topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		topology, ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +375,7 @@ func TestDurableSQLReplayUsesRetainedBytesWithoutCurrentPlannerSemantics(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger,
+	service, err := durableFaultTopology(t, targets).newService(ledger,
 		typedServiceRunnerStop{}, new(typedServicePinStop),
 	)
 	if err != nil {
@@ -437,9 +428,7 @@ func TestDurableSQLRequestExecutorRejectsCatalogLedgerGenerationMixBeforeAdmissi
 	}
 	targets := durableFaultTargets(t)
 	ledger := new(typedServiceLedger)
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, new(typedServicePinStop),
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 	if err != nil {
 		t.Fatal(err)
 	}

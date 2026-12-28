@@ -115,7 +115,7 @@ func (current *Snapshot) validateCommittedCatalogAdvance(next *Snapshot) error {
 			return &CatalogError{Reason: "committed replica identity regressed or forked"}
 		}
 		if candidate.group != old.group || candidate.rangeIdentity != old.rangeIdentity ||
-			!sameReplicatedSplitOrigin(candidate.splitOrigin, old.splitOrigin) {
+			!candidate.splitOrigin.equal(old.splitOrigin) {
 			return &CatalogError{Reason: "committed replica identity regressed or forked"}
 		}
 		// A later membership, ownership, or route publication may replace the
@@ -126,7 +126,7 @@ func (current *Snapshot) validateCommittedCatalogAdvance(next *Snapshot) error {
 		}
 		if candidate.lineageDigest != old.lineageDigest || candidate.forwardingDigest != old.forwardingDigest ||
 			candidate.command.SchemaGeneration == old.command.SchemaGeneration && candidate.logicalSchema != old.logicalSchema ||
-			!sameReplicatedCatalogRoster(current, old, next, candidate) {
+			!current.sameReplicaRoster(old, next, candidate) {
 			return &CatalogError{Reason: "committed replica identity regressed or forked"}
 		}
 	}

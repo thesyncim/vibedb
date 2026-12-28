@@ -790,8 +790,8 @@ func expandVirtualPGMatviewsStar(text string, tree *sqlast.SelectStmt) (string, 
 		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
 		return text, false
 	}
-	relLower := strings.ToLower(tree.From[0].Name)
-	if relLower != "pg_matviews" && relLower != "pg_catalog.pg_matviews" {
+	rel := tree.From[0].Name
+	if !eqFoldASCII(rel, "pg_matviews") && !eqFoldASCII(rel, "pg_catalog.pg_matviews") {
 		return text, false
 	}
 	if !slices.ContainsFunc(tree.Columns, func(c sqlast.ResultColumn) bool { return isStarColumn(&c) }) {

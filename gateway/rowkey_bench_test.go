@@ -4,7 +4,6 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -12,7 +11,7 @@ var rowKeyBenchDoc = []byte(`{"tenant":"acme","id":42,"name":"alice","email":"a@
 
 // keyInsertRow is what an interactive INSERT does per row to key a document:
 // derive the key into the statement's arena and find its placement point.
-func keyInsertRow(tb testing.TB, enc *rowkey.Encoder, arena []byte) []byte {
+func keyInsertRow(tb testing.TB, enc *pooledRowKey, arena []byte) []byte {
 	const table = "users"
 	arena = append(append(arena, table...), 0, 0)
 	arena, err := enc.Append(arena, rowKeyBenchDoc, math.MaxInt)
@@ -41,7 +40,7 @@ func BenchmarkInsertRowKey(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer releaseRowKey(enc)
+			defer rowKeyEncoders.Put(enc)
 			var arena []byte
 			b.ReportAllocs()
 			for range b.N {
@@ -65,7 +64,7 @@ func TestInsertRowKeyAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 			arena = keyInsertRow(t, enc, arena[:0])
-			releaseRowKey(enc)
+			rowKeyEncoders.Put(enc)
 		})
 		if allocs != 0 {
 			t.Fatalf("%v: %.1f allocs per row", pointers, allocs)

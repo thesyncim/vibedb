@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/rowkey"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -43,17 +42,26 @@ type fkHasParentScratch struct {
 	missing   bytemap.Table[uint32]
 }
 
+const maxPooledParentRows = 4096
+
+func resetParentIndex(idx *bytemap.Table[uint32]) {
+	if idx.SlotCount() > 2*maxPooledParentRows || idx.ArenaBytes() > maxPooledInsertBytes {
+		*idx = bytemap.Table[uint32]{}
+		return
+	}
+	idx.Reset()
+}
+
 func (sc *fkHasParentScratch) reset() {
-	sc.askedIdx.Reset()
-	sc.askedHead = sc.askedHead[:0]
-	sc.askedNext = sc.askedNext[:0]
-	sc.keyBuf = sc.keyBuf[:0]
-	sc.rowKeyBuf = sc.rowKeyBuf[:0]
-	sc.keyEnds = sc.keyEnds[:0]
-	clear(sc.tuples)
-	sc.tuples = sc.tuples[:0]
-	sc.exist = sc.exist[:0]
-	sc.missing.Reset()
+	resetParentIndex(&sc.askedIdx)
+	sc.askedHead = memlife.ReuseCap(sc.askedHead, maxPooledParentRows)
+	sc.askedNext = memlife.ReuseCap(sc.askedNext, maxPooledParentRows)
+	sc.keyBuf = memlife.ReuseBytes(sc.keyBuf, maxPooledInsertBytes)
+	sc.rowKeyBuf = memlife.ReuseBytes(sc.rowKeyBuf, maxPooledInsertBytes)
+	sc.keyEnds = memlife.ReuseCap(sc.keyEnds, maxPooledParentRows)
+	sc.tuples = memlife.ResetSlice(sc.tuples, maxPooledParentRows)
+	sc.exist = memlife.ReuseCap(sc.exist, maxPooledParentRows)
+	resetParentIndex(&sc.missing)
 }
 
 var _ stmt.ForeignKeyEngine = (*clusterForeignKeys)(nil)
@@ -67,7 +75,7 @@ type clusterForeignKey struct {
 	known   bytemap.Set
 }
 
-var clusterForeignKeysPool = sync.Pool{New: func() any { return new(clusterForeignKeys) }}
+var clusterForeignKeysPool memlife.Pool[clusterForeignKeys]
 
 // enforceForeignKeys checks the foreign keys of the rows a statement wrote to
 // table and runs the referential actions they cause. What must wait for the
@@ -76,7 +84,7 @@ func (s *DistributedTxSession) enforceForeignKeys(ctx context.Context, snap *Sna
 	if c.Len() == 0 || len(snap.declaredTableConstraints(table).ForeignKeys()) == 0 && len(snap.referencingForeignKeys(table)) == 0 {
 		return nil
 	}
-	k := clusterForeignKeysPool.Get().(*clusterForeignKeys)
+	k := clusterForeignKeysPool.Get()
 	k.session, k.snap, k.check.Engine, k.check.Table = s, snap, k, table
 	err := k.check.Changed(ctx, c)
 	if err == nil {
@@ -112,9 +120,12 @@ func (s *DistributedTxSession) dropCascades(base int) {
 
 func (k *clusterForeignKeys) release() {
 	k.check.Close()
-	clear(k.keys)
-	k.session, k.snap, k.keys = nil, nil, k.keys[:0]
+	k.keys = memlife.ResetSlice(k.keys, 128)
+	k.session, k.snap = nil, nil
 	k.batch.Reset()
+	if k.batch.Cap() > maxPooledInsertBytes {
+		k.batch = tableaccess.RowBatch{}
+	}
 	k.parents.reset()
 	k.asked.reset()
 	clusterForeignKeysPool.Put(k)
@@ -385,7 +396,7 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid referenced columns on table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 	}
-	sc.missing.Reset()
+	resetParentIndex(&sc.missing)
 	useMissing := len(sc.keyEnds) > 16
 	remaining := len(sc.keyEnds)
 	if useMissing {
@@ -475,7 +486,7 @@ type cascadedTable struct {
 	snap     *Snapshot
 	rules    *driver.ClusterTableConstraints
 	event    sqlast.TriggerEvent
-	keys     *rowkey.Encoder
+	keys     *pooledRowKey
 	maxBytes int
 	assign   []sqlast.UpdateAssignment
 	// triggers and slot are the statement's own when it performs the event on
@@ -486,7 +497,7 @@ type cascadedTable struct {
 }
 
 func (k *clusterForeignKeys) Cascaded(ctx context.Context, table string, event sqlast.TriggerEvent) (to stmt.Cascaded, began bool, err error) {
-	t, err := newClusterTable(k.session, k.snap, table)
+	t, err := k.session.newClusterTable(k.snap, table)
 	if err != nil {
 		return nil, false, err
 	}
@@ -510,7 +521,7 @@ func (k *clusterForeignKeys) Cascaded(ctx context.Context, table string, event s
 }
 
 func (t *cascadedTable) Close() {
-	releaseRowKey(t.keys)
+	rowKeyEncoders.Put(t.keys)
 	if t.borrowed {
 		t.triggers.release()
 	}
@@ -524,7 +535,7 @@ func (t *cascadedTable) Triggers() (statement, row, rewrites bool) {
 func (t *cascadedTable) Statement(ctx context.Context, after bool) (again bool, err error) {
 	err = t.triggers.FireStatement(ctx, t.rules, t.slot, t.event, after)
 	if frame := t.triggers.frames[t.slot]; after && frame != nil {
-		releaseTransitionAggregates(frame)
+		transitionAggregatesPool.Put(frame)
 		t.triggers.frames[t.slot] = nil
 		again = true
 	}

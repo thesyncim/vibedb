@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
@@ -30,7 +32,7 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 	}
 	rows := make([]promotionRow, 0, len(definitions)+len(triggers))
 	for name, spec := range definitions {
-		if name == "" || strings.ContainsRune(name, 0) || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" || strings.ToLower(name) != name {
+		if !validPromotionName(name) || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" {
 			return nil, ErrReplicatedCatalog
 		}
 		digest := sha256.Sum256([]byte(jobID + name))
@@ -44,7 +46,7 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 		rows = append(rows, promotionRow{name: name, raw: raw})
 	}
 	for name, body := range triggers {
-		if name == "" || strings.ContainsRune(name, 0) || strings.ToLower(name) != name {
+		if !validPromotionName(name) {
 			return nil, ErrReplicatedCatalog
 		}
 		if _, err := sqlfunc.CompileTrigger(body); err != nil {
@@ -159,4 +161,16 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Conte
 		return ErrReplicatedCatalogConflict
 	}
 	return err
+}
+
+func validPromotionName(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if r == 0 || unicode.ToLower(r) != r {
+			return false
+		}
+	}
+	return name != ""
 }
