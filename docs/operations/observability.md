@@ -2,21 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-For a local cluster started with
-[three metrics addresses](local-cluster.md#2-start-the-cluster), check
-all nodes together first.
+On a local cluster started with [three metrics addresses](local-cluster.md#2-start-the-cluster), begin by checking every node together:
 
 ```sh
 vibedb cluster doctor --endpoints http://127.0.0.1:9090,http://127.0.0.1:9091,http://127.0.0.1:9092 --json
 ```
 
-The command exits with status 0 when every check is `OK`, 1 when the
-worst is `WARN` and 2 when any is `CRIT`. [Troubleshooting](troubleshooting.md)
-shows the text form from a real run.
-
-Look at each `WARN` or `CRIT` finding and identify the affected process.
-Compare two samples from that process. Calculate rates before aggregating
-across nodes because counters reset at restart.
+`cluster doctor` exits with status `0` when all checks report `OK`, `1` when the worst finding is `WARN`, and `2` when any check reports `CRIT`; see [troubleshooting](troubleshooting.md) for text output from a live run. For each `WARN` or `CRIT` finding, inspect the affected process across two samples and compute per-process rates before aggregating across nodes, since cumulative counters reset on restart.
 
 | Symptom | Start here |
 | --- | --- |
@@ -54,9 +46,7 @@ curl -s http://127.0.0.1:9090/metrics
 | `/healthz` | `200` and `{"status":"ok"}` | `503` and `{"status":"closing"}` |
 | `/readyz` | `200` and `{"status":"ready"}` | `503` and `{"status":"not_ready","reason":"<reason>"}` |
 
-A gateway or `serve-node` gives the reason `closing`, `draining` once
-frontend drain begins, or `no_catalog`. `serve-rf3` gives `closing` or
-`starting`, and does not report drain.
+A gateway or `serve-node` returns `closing`, `draining` (once frontend drain begins), or `no_catalog`, whereas `serve-rf3` reports `closing` or `starting` and does not expose drain state.
 
 ### Exported Prometheus metrics
 
@@ -120,23 +110,9 @@ classifies each attempt exactly once. Label sets are fixed.
 | `vibedb_txn_recovery_skipped_local_total` | none | Candidates not attempted because a call in the same gateway was driving them; such a request is live, not abandoned |
 | `vibedb_txn_recovery_open_requests` | none | Open requests counted by the last completed sweep of every ledger range |
 
-The driver aborts a request stalled for a reason that can never clear
-before commit: `route_mismatch` when its sealed target no longer resolves (a
-schema change before its first wave, a dropped table), `descriptor_mismatch`
-when a participant stepped between the commands of a coordinator manifest
-larger than 15 segments, `payload_mismatch` when an unsealed multi-chunk
-staging was rebuilt differently, and `participant_refused`. A request it
-settles that way counts under `vibedb_txn_recovery_resolved_total`. A non-zero
-`vibedb_txn_recovery_stuck` therefore means one of two things: the reason
-is one the driver does not abort (`identity_conflict`, `ledger_not_found`,
-`ledger_wrong_range`, `payload_over_reservation`), or the abort itself
-failed
-([limitations](../design/exactly-once-writes.md#limitations)). The gateway
-logs each stuck request once as `gateway: durable request recovery: request
-<digest> stuck (phase=<n> wave=<n> revision=<n> reason=<reason>)`. A wave a split
-or replica move overtook is not stuck: the next attempt sends it under the
-group's new fences, and one whose keys the step moved away aborts
-([overtaken waves](../design/exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
+Before commit, the driver automatically aborts requests stalled for unrecoverable reasons (`route_mismatch` when a sealed target no longer resolves after a schema change or dropped table, `descriptor_mismatch` when a participant stepped between commands of a coordinator manifest exceeding 15 segments, `payload_mismatch` when unsealed multi-chunk staging was rebuilt differently, and `participant_refused`) and records them under `vibedb_txn_recovery_resolved_total`. Consequently, a non-zero `vibedb_txn_recovery_stuck` gauge indicates either a stall reason the driver does not automatically abort (`identity_conflict`, `ledger_not_found`, `ledger_wrong_range`, `payload_over_reservation`) or a failed abort attempt ([limitations](../design/exactly-once-writes.md#limitations)). Each stuck request is logged once as `gateway: durable request recovery: request <digest> stuck (phase=<n> wave=<n> revision=<n> reason=<reason>)`.
+
+A wave overtaken by a split or replica move is not considered stuck: the next attempt resubmits it under the group's updated fences, and aborts if that step moved its keys away ([overtaken waves](../design/exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
 
 ### Replica read serving
 
@@ -211,15 +187,9 @@ run [`vibedb cluster status --profile <profile> --operation <id> --json`](migrat
 
 ## Interpretation rules
 
-- Metrics are **not** a simultaneous cluster snapshot; each remote member
-  sample has its own collection time and saturating `uint64` aggregate.
-- Successful live backups report `backup_scan_bytes = 2 × backup_logical_bytes`
-  (two-pass hash + stream). `wal_syncs` counts durability phases (2 per Ready),
-  not raw device flushes.
-- Pair VibeDB metrics with host CPU, disk, and network telemetry; memory,
-  disk headroom (`vibedb_disk_guard_*`), and descriptor limits are exported above.
-  OpenTelemetry tracing (`internal/telemetry`) stays zero-allocation (`NoopTracer`)
-  until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
+- Metrics do **not** represent a simultaneous cluster-wide snapshot; each remote member sample carries its own collection timestamp and saturating `uint64` aggregate.
+- Successful live backups report `backup_scan_bytes = 2 × backup_logical_bytes` due to the two-pass hash and stream. `wal_syncs` counts durability phases (two per Raft `Ready`) rather than raw device flushes.
+- Pair VibeDB counters with host CPU, disk, and network telemetry alongside the exported memory, disk headroom (`vibedb_disk_guard_*`), and descriptor gauges. OpenTelemetry tracing (`internal/telemetry`) stays zero-allocation (`NoopTracer`) until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
 
 ## Source map
 

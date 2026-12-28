@@ -2,10 +2,7 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Scaling
 
-Use this page to add a storage node to a running cluster, spread replicas
-across nodes, or retire a node without losing a replica. A node can join
-successfully without receiving a replica. Track membership, placement and
-retirement as three separate outcomes.
+This runbook covers adding a storage node to a live cluster, rebalancing replicas across nodes, and retiring a node without losing replica quorum. Because a node can join successfully without immediately receiving replicas, track membership, placement, and retirement as three separate outcomes:
 
 | Goal | Evidence before proceeding |
 | --- | --- |
@@ -13,19 +10,11 @@ retirement as three separate outcomes.
 | Spread traffic | Check moved-group counts and any [placement advisories](#failure-domains). |
 | Stop a process | Confirm `state=decommissioned`, `safe_to_stop=true` and no `blocker=` line. |
 
-Use a surviving frontend for every command. There is no cancellation or
-rollback command. Save each request ID before submitting the change.
-[Reuse the ID](#retry-and-exit-rules) after a disconnect. The
-[Linux test](../benchmarks/seamless-scale-in-out-method.md) adds a fourth
-node and returns to three under load.
+Submit every command against a surviving frontend. Scaling operations cannot be cancelled or rolled back, so record each request ID before submitting and [reuse that ID](#retry-and-exit-rules) after any disconnect. The [Linux scale-in/out benchmark](../benchmarks/seamless-scale-in-out-method.md) exercises adding a fourth node and returning to three under load.
 
 ## Prerequisites: bootstrap operator and node credentials
 
-Use the same build for every node and CLI. Replace the sample paths and
-loopback addresses with your own. Set `gateway_id` to the 32-hex ID of
-the surviving frontend. The first two commands use the CA key and update
-authorization policy. Keep the resulting private material off public hosts.
-Run `serve-node` in its own terminal.
+Run the same build across every node and CLI, replacing the example paths and loopback addresses with your environment's values and setting `gateway_id` to the 32-hex ID of the surviving frontend. The first two commands consume the CA key and update the authorization policy, so keep the generated private material restricted to trusted hosts; start `serve-node` in its own terminal.
 
 ```sh
 # 1. Mint operator cert + operator-profile.vibejson and grant membership+topology
@@ -48,10 +37,7 @@ vibedb-shard prepare-node-rf3 -manifest /abs/node-4/init/prepare-node.vibejson
 vibedb-shard serve-node -manifest /abs/node-4/data/serve-rf3.vibejson -reload-prepared-groups
 ```
 
-`--grant-node` is required. It names each controller or frontend node
-allowed to drive the new node, and repeats or takes a comma-separated
-list. Without it `init-node` names the missing flags, prints its usage
-and exits with status 2.
+`--grant-node` is required and accepts repeated flags or a comma-separated list naming every controller or frontend node authorized to drive the new node; omitting it causes `init-node` to print the missing flags and usage text and exit with status `2`.
 
 Each step reports what it wrote:
 
@@ -77,13 +63,11 @@ op=cluster_nodes ok=true request_id=<64 hex> catalog_generation=<n> directory_re
 node=<32 hex> incarnation=<n> lifecycle=active revision=<n> catalog_generation=<n> safe_to_stop=false
 ```
 
-`lifecycle` is `joining`, `active`, `draining` or `decommissioned`. Record
-each node's 32-hex ID and `incarnation` (required by `decommission`).
+`lifecycle` is one of `joining`, `active`, `draining`, or `decommissioned`. Record each node's 32-hex ID and `incarnation`, both of which are required by `decommission`.
 
 ## Add a node (`join`)
 
-Generate a 64-hex ID once. Save the operation ID returned by `join`
-as `operation` for later status checks.
+Generate a 64-hex request ID once and save the operation ID returned by `join` as `operation` for subsequent status polling:
 
 ```sh
 req_id=$(openssl rand -hex 32)
@@ -96,9 +80,7 @@ vibedb cluster status --profile /abs/operator/operator-profile.vibejson \
   --operation "${operation:?}" --wait 5m --json
 ```
 
-**Success:** `state=complete`, no blockers, node `active` in `cluster nodes`.
-Without `--wait` a mutating command returns at once with `state=reserved`,
-and you follow it with `status`.
+**Success:** `state=complete`, zero blockers, and the new node listed as `active` in `cluster nodes`. Without `--wait`, mutating commands return immediately with `state=reserved` and must be tracked with `status`.
 
 | Error | Cause |
 | --- | --- |
@@ -115,27 +97,18 @@ current node when every node that could receive it already serves that group
 (`existing-member`) or shares a failure domain with another replica of the group
 (`failure-domain`).
 
-A `join` or `rebalance` is not stuck in that case. When nothing else can move,
-it completes and reports the replicas it left in place as advisories, not
-blockers:
+A `join` or `rebalance` is not considered stuck when placement constraints apply: once no further replicas can move, the operation completes and reports the stationary replicas as advisories rather than blockers:
 
 ```text
 op=cluster_status ok=true request_id=<64 hex> operation_id=<64 hex> state=complete catalog_generation=<n> directory_revision=<n> safe_to_stop=false
 advisory=unplaced_failure_domain replicas=2 detail=completed with 2 replicas not movable to the requested target: failure-domain (its failure domain is already used by another replica of the group); they remain on their current nodes
 ```
 
-A rebalance words the target as `any other storage node`.
-
-`--json` carries the same data in `advisories` (`code`, `replicas`, `detail`).
-If every replica is constrained, the joined node is `active` and receives no
-replica. A `join` whose node shares its label with existing storage nodes also
-returns `advisory=shared_failure_domain` when it is submitted; the join is still
-admitted. Decommission has no such exception: the retiring node's replicas must
-leave, so a decommission with no admissible target stays blocked.
+For `rebalance`, the target phrase reads `any other storage node`. JSON output exposes the same information under `advisories` (`code`, `replicas`, and `detail`). If every replica is constrained, the newly joined node becomes `active` without receiving any replicas; joining a node whose label matches existing storage nodes also emits `advisory=shared_failure_domain` on submission without rejecting the join. Decommission has no equivalent advisory path: because every replica must vacate the retiring node, a decommission with no admissible target stays blocked.
 
 ## Rebalance
 
-Generate the ID once and record it. For a retry, reuse the saved value.
+Generate and save the request ID once, reusing it across retries:
 
 ```sh
 rebalance_id=$(openssl rand -hex 32)
@@ -145,17 +118,11 @@ vibedb cluster rebalance --profile /abs/operator/operator-profile.vibejson \
   --request-id "$rebalance_id" --wait 10m --json
 ```
 
-Flags: `--desired-node-count` (≤4096), `--max-moves` (default and maximum
-4096), `--max-migration-bytes` (default 1 GiB), `--hysteresis-ppm` (default
-0, at most 1000000). Move and byte budgets apply across the entire durable
-operation (including restarts). A count above 4096 prints that limit and
-the usage line, and exits with status 2.
+Flags: `--desired-node-count` (≤4096), `--max-moves` (default and maximum 4096), `--max-migration-bytes` (default 1 GiB), and `--hysteresis-ppm` (default 0, at most 1000000). Move and byte budgets span the full lifetime of the durable operation, including across restarts; supplying a count above 4096 prints that limit with usage text and exits with status `2`.
 
 ## Decommission a node
 
-Set `retiring_id` and `incarnation` from the saved `cluster nodes` output.
-Confirm the node is not the sole designated controller. Generate and save
-the request ID once. Reuse it for retries.
+Read `retiring_id` and `incarnation` from the saved `cluster nodes` output and confirm that the node is not the sole designated controller. Generate and save the request ID once so retries remain idempotent:
 
 ```sh
 decommission_id=$(openssl rand -hex 32)
@@ -165,17 +132,7 @@ vibedb cluster decommission --profile /abs/operator/operator-profile.vibejson \
   --request-id "$decommission_id" --wait 10m --json
 ```
 
-Poll `cluster status --operation <id>` until the first line reads
-`state=decommissioned` and `safe_to_stop=true` and no `blocker=` line
-follows. Only then stop the process. A decommission never reports
-`state=complete`: its state is the node's lifecycle, `draining` and then
-`decommissioned`. With `--json`, `"safe_to_stop":true` is always present,
-while `blockers` and `retiring_references` are left out once they are
-empty or zero.
-Open client sessions on the retiring frontend hold blocker `gateway_sessions`
-until they disconnect (or until `-frontend-drain-grace-period` force-closes
-them). Do not retire a sole designated controller
-(`sole_designated_controller`).
+Do not stop the process until `cluster status --operation <id>` reports `state=decommissioned` and `safe_to_stop=true` with no `blocker=` lines. A decommission never transitions to `state=complete`; its reported state tracks the node's lifecycle from `draining` to `decommissioned`. In `--json` output, `"safe_to_stop":true` is always included, whereas `blockers` and `retiring_references` are omitted once empty or zero. Open client sessions on the retiring frontend hold the `gateway_sessions` blocker until clients disconnect (or until `-frontend-drain-grace-period` closes them), and attempting to retire the sole designated controller raises `sole_designated_controller`.
 
 ## Read blockers
 
@@ -202,25 +159,10 @@ response warns that the new node's label is already in use.
 
 ## Retry and exit rules
 
-- `--wait` holds up to `24h` without cancelling the operation on timeout.
-  A longer value prints `--wait exceeds the 24-hour bound` and exits with
-  status 2. The wait ends as soon as the operation completes, is safe to
-  stop or reports any blocker. A decommission reports its progress as
-  blockers, so `decommission --wait 10m` usually returns at once. Poll
-  `status` in a loop instead.
-- Exit `0` means `ok=true` (still inspect blockers); exit `1` is `ok=false` or
-  transport error; exit `2` is usage error. Use `--json` for full phase,
-  budget, and moved-group counts.
-- `status` lists each active group enrollment of the operation
-  (`enrollment group=... ordinal=... state=... target=... move_operation_id=...`;
-  `enrollments` in JSON), so a stalled move names its row state and move.
-- `nodes` and `status` report migration throttling per node
-  (`throttled_calls`, `throttled_bytes`, printed only when non-zero) and,
-  with `--json`, as a cluster `budget` sum. Both
-  are process-lifetime counters: a process restart resets a node's values and
-  a retired node stops reporting, so the cluster sum can drop. To measure the
-  throttling of one operation, compare each node's values against a reading
-  taken before it, per node and incarnation.
+- `--wait` accepts durations up to `24h` (longer values print `--wait exceeds the 24-hour bound` and exit with status `2`) and never cancels the operation on timeout. Waiting returns as soon as the operation completes, becomes safe to stop, or reports any blocker; because a decommission emits its progress as blockers, `decommission --wait 10m` typically returns immediately and should be followed by a `status` polling loop.
+- Exit status `0` indicates `ok=true` (still inspect blockers), `1` indicates `ok=false` or a transport failure, and `2` indicates a usage error. Pass `--json` to inspect full phase, budget, and moved-group counts.
+- `status` lists every active group enrollment (`enrollment group=... ordinal=... state=... target=... move_operation_id=...`, or `enrollments` in JSON), pinpointing the row state and move ID of any stalled transfer.
+- `nodes` and `status` report per-node migration throttling (`throttled_calls` and `throttled_bytes`, printed only when non-zero) alongside a cluster-wide `budget` sum in `--json` output. Because these are process-lifetime counters that reset on restart and vanish once a node retires, the cluster sum can decrease; to measure throttling for a single operation, diff each node's values (keyed by node ID and incarnation) against a baseline captured beforehand.
 
 ## Limitations
 

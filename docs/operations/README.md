@@ -2,10 +2,7 @@
 
 [VibeDB](../../README.md) / [Documentation](../README.md) / Operations
 
-**Check quorum for each affected group.** A three-replica Raft group
-(RF3) needs two reachable voters to commit. Include the catalog and
-request ledger in the quorum check. Preserve the original data
-directories, logs, build IDs and request IDs.
+Before taking corrective action on a replicated cluster, verify quorum for every affected Raft group (including the catalog and request ledger groups), because a three-replica (RF3) group requires two reachable voters to commit. Preserve the original data directories, logs, build IDs, and request IDs until the incident is resolved.
 
 | Symptom | Immediate action |
 | --- | --- |
@@ -13,8 +10,8 @@ directories, logs, build IDs and request IDs.
 | Unresponsive host | [Check quorum and disk health](node-failure.md) before changing membership. Never force a new majority. |
 | Node rejects work | [Identify the admission limit](capacity-planning.md) before raising it. |
 | Stalled replica move | [Identify the blocker](scaling.md#read-blockers) before restarting a node. |
-| Suspected file corruption | Preserve the original. [Verify a closed copy](verification.md). |
-| Unknown cause | [Run cluster diagnostics](troubleshooting.md) on every node. Inspect the `WARN` and `CRIT` lines. |
+| Suspected file corruption | Keep the original untouched and [verify a closed copy](verification.md). |
+| Unknown cause | [Run cluster diagnostics](troubleshooting.md) against every node and inspect the `WARN` and `CRIT` lines. |
 
 [First deployment](#plan-and-deploy) · [Monitoring and scaling](#operate-and-observe) · [Backup and repair](#protect-and-repair-data) · [Limitations](../status.md)
 
@@ -47,20 +44,13 @@ directories, logs, build IDs and request IDs.
 | Back up a closed embedded catalog | [Close, copy and restore](embedded-backup.md) | Keep the entire directory together. |
 | Back up an open session | [Save a live snapshot](../design/live-snapshots.md#capture-a-live-session) | Use an idle session. |
 | Restore an RF3 cluster | [Cluster backup and restore](backup-restore.md) | Confirm `consistent=true`. Restore with the original build and fresh identities. |
-| Replay one group | [Raft log archive](backup-restore.md#raft-log-archiving-and-wal-export) | Verify the final group index. Check for gaps. |
+| Replay one group | [Raft log archive](backup-restore.md#raft-log-archiving-and-wal-export) | Verify the final group index and check for gaps. |
 | Recover surviving rows or reclaim space | [Verification and repair](verification.md) | Work on copies of closed files. |
 
-**Preserve cross-group atomicity.** The default cluster backup uses one
-timestamp for all groups. With `--allow-partial-transactions`, a restore
-can include only a subset of a transaction's writes across groups.
+**Preserve cross-group atomicity.** By default, cluster backups capture every group at a single shared timestamp. Passing `--allow-partial-transactions` disables that guarantee, so a restored cluster can contain only part of a cross-group transaction.
 
 ## Preserve recovery options
 
-Keep journals, manifests and keys with their original owners. A successful
-file check establishes neither replica membership nor readiness to serve
-traffic.
+Keep journals, manifests, and key material paired with their original owners; a clean file verification check proves only local structural integrity, not replica membership or readiness to serve traffic.
 
-Use [Format 0](../format.md#recovery-unit) to identify the files that
-belong together. The [Internals Manual](../formats/README.md) describes
-[journal recovery](../formats/wal-and-durability.md) and
-[replicated state and Raft transport](../formats/distributed-and-replication.md).
+See [Format 0](../format.md#recovery-unit) for the set of files that make up a single recovery unit, and consult the [Internals Manual](../formats/README.md) for [journal recovery](../formats/wal-and-durability.md) and [replicated state and Raft transport](../formats/distributed-and-replication.md).

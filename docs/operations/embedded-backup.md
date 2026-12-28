@@ -2,9 +2,7 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Embedded backup
 
-Use this page to copy a database that one Go process opens from a file, and
-to prove the copy opens. Choose the method by how the application holds its
-data.
+This runbook covers backing up an embedded VibeDB database opened directly by a single Go process and verifying that the resulting copy reopens cleanly. Select the backup method based on how the application holds the database:
 
 | Source | What to save |
 | --- | --- |
@@ -13,17 +11,13 @@ data.
 | A low-level `durable.Database` directory | Copy the closed directory and run the directory verifier on the copy. |
 | A replicated cluster | Follow the [RF3 procedure](backup-restore.md). |
 
-**Stop the writer first.** A copy taken while the process runs can mix
-files from different commits. Keep the application stopped for the whole
-copy, including any automatic restart by a supervisor.
+**Stop the writer before copying.** Copying files while the process is active can mix generations from different commits. Keep the application, and any supervisor that might automatically restart it, stopped for the entire duration of the copy.
 
 ## Prerequisites
 
-- The database lives in a directory of its own. `vibedb.Open("app.vdb")`
-  creates `app.vdb`, `app.vdb.lock` and `app.vdb.tables/` side by side, and
-  later files join them.
-- A destination path that does not exist yet, outside that directory.
-- A `vibedb-verify` built from the revision that wrote the data:
+- The database resides in its own directory. Opening `vibedb.Open("app.vdb")` creates `app.vdb`, `app.vdb.lock`, and `app.vdb.tables/` side by side, and additional companion files can appear alongside them over time.
+- A destination path outside the source directory that does not already exist.
+- A `vibedb-verify` binary built from the same revision that wrote the data:
 
   ```sh
   mkdir -p ./bin
@@ -32,16 +26,11 @@ copy, including any automatic restart by a supervisor.
 
 ## 1. Close the database
 
-Close cursors, snapshots, transactions and sessions, and check the error
-`Close` returns. Investigate a persistence error even if teardown
-finished. For a low-level database, `CloseCompleted() == false` means a
-table, descriptor or writer lock is still held. Release the outstanding
-handles and call `Close` again.
+Close all cursors, snapshots, transactions, and sessions, then inspect the error returned by `Close`; investigate any persistence error even if teardown appeared to finish. For a low-level `durable.Database`, `CloseCompleted() == false` indicates that a table, descriptor, or writer lock is still held, so release those handles and call `Close` again before copying.
 
 ## 2. Copy the directory
 
-Set `source_dir` to the database's directory and `backup_dir` to the new
-path. The guard refuses to write into an existing destination.
+Assign `source_dir` to the database directory and `backup_dir` to the new destination path. The `test ! -e` guard refuses to overwrite an existing destination.
 
 ```sh
 (
@@ -52,12 +41,9 @@ path. The guard refuses to write into an existing destination.
 )
 ```
 
-The subshell prints nothing and exits with status 0. Status 1 with no
-output means `backup_dir` already exists.
+On success, the subshell prints nothing and exits with status `0`; exiting with status `1` and no output means `backup_dir` already exists.
 
-Copy the directory, never a list of files. Beside the three files above, a
-catalog can have these companions, and a copy without one that existed is
-not a backup:
+Always copy the entire directory rather than selecting individual files. In addition to the three paths listed above, a catalog directory may contain the companion files below, and omitting any existing companion produces an incomplete backup:
 
 | File | Holds |
 | --- | --- |
@@ -67,9 +53,7 @@ not a backup:
 
 ## 3. Verify the copy
 
-**SQL database.** Verify the copied catalog. The verifier reads the
-catalog's table list and checks the store and recovery journal of every
-table it names:
+**SQL database.** Run `vibedb-verify verify` against the copied catalog path so the verifier reads the catalog's table list and checks the store and recovery journal for every table it references:
 
 ```sh
 ./bin/vibedb-verify verify "$backup_dir"/app.vdb
@@ -84,45 +68,26 @@ summary txn_log=absent decisions=0 journals=1 members=1 unknown=0 findings=0
 result ok
 ```
 
-Require `result ok` and exit status 0, a `member` line for every table you
-expect, and the `documents=` count you expect for each. A table the
-catalog names whose store is absent fails as `missing_table`. A store that
-lost its newest root, while its recovery journal had already moved past
-that root, fails as `journal_ahead`: open would refuse that table.
+Confirm that the verifier exits with status `0` and prints `result ok`, with one `member` line and the expected `documents=` count for every table. If a store referenced by the catalog is absent, verification fails with `missing_table`. If a store lost its newest root after its recovery journal had already advanced past it, verification fails with `journal_ahead` and reopening that table will be refused.
 
-**Low-level directory.** Verify the directory itself:
+**Low-level directory.** Pass the copied directory path directly:
 
 ```sh
 ./bin/vibedb-verify verify "$backup_dir"
 ```
 
-Expect one `member table=... findings=0 ... result=ok` line per table, a
-`summary` line with `findings=0`, a final `result ok` and exit status 0.
-An `unknown entry` line names a file the database does not own. Find out
-why it is there.
+Expect one `member table=... findings=0 ... result=ok` line per table, a `summary` line reporting `findings=0`, a final `result ok` line, and exit status `0`. An `unknown entry` line flags a file not owned by the database and should be investigated.
 
-Any finding prints `finding kind=... detail="..."` lines, ends with `result
-fail findings=N` and exits with status 1. Keep the source, and see
-[verification](verification.md) for what each kind means.
-
-Record the build's commit and the verifier output with the backup.
+If any check fails, the verifier prints `finding kind=... detail="..."` lines, ends with `result fail findings=N`, and exits with status `1`. Keep the original source intact and consult [verification](verification.md) to interpret each finding kind. Record both the writer build's commit and the verifier output alongside the backup.
 
 ## 4. Test a restore
 
-1. Leave the backup untouched. Copy it again into an empty directory.
-2. Open that second copy with the build that wrote it. For SQL, pass the
-   path of the copied catalog, such as `restore/app.vdb`. For a low-level
-   database, pass the copied directory.
-3. Compare the table list and row counts with your inventory. Read a known
-   key directly and through an index. The verifier cannot tell that a
-   whole table is missing.
-4. Close the copy and require a clean close. Record the build, the results
-   and how long the restore took.
+1. Leave the backup directory untouched and copy it into a new empty directory.
+2. Open that second copy using the exact build that wrote it, passing the copied catalog path (such as `restore/app.vdb`) for SQL databases, or the directory path for low-level databases.
+3. Compare the table list and row counts against your inventory, and read a known key both directly and through an index, because `vibedb-verify` cannot detect an omitted table.
+4. Close the restored copy cleanly, then record the build revision, verification results, and restore duration.
 
-If the open fails, keep both copies and the source for
-[diagnosis](verification.md). An open that reports `recovery journal is
-ahead of the store root` means a table file is older than its journal: the
-copy mixed generations, or a table file was damaged.
+If reopening fails, retain the source, backup, and restore copy for [diagnosis](verification.md). An error reporting `recovery journal is ahead of the store root` indicates that a table file is older than its journal, meaning either the copy mixed generations or a table file was damaged.
 
 ## Source map
 

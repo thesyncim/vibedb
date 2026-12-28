@@ -2,24 +2,15 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Replica migration
 
-Use this page when a [rebalance](scaling.md) or [split](hot-shard-splits.md)
-slows down and you need to know whether the node is pacing the transfer
-or something is blocking it. Compare progress at both ends of the transfer. Each node shares a
-single budget among its groups while it serves application requests.
-Starting another move can reduce the rate of the first.
+Use this guide when a [rebalance](scaling.md) or [split](hot-shard-splits.md) progresses slowly and you need to determine whether the node's migration budget is intentionally pacing the transfer or a barrier is blocking it. Inspect progress at both source and destination: each node shares a single migration budget across all hosted groups alongside foreground client traffic, so launching a second move can throttle the first.
 
-1. Save the operation ID and record the source and destination.
-2. Sample the [budget counters](#observability-and-timeouts) twice.
-   Check for a restart before subtracting cumulative counts.
-3. If throttling increases, compare the [pressure signals](#foreground-pressure-feedback)
-   with their thresholds. Otherwise check the [operation blockers](scaling.md#read-blockers).
+1. Record the operation ID along with the source and destination nodes.
+2. Sample the [budget counters](#observability-and-timeouts) twice, checking for a process restart before subtracting cumulative values.
+3. If throttling counters climbed, compare the [pressure signals](#foreground-pressure-feedback) against their thresholds; otherwise inspect the [operation blockers](scaling.md#read-blockers).
 
 ## Node budget defaults
 
-Set the optional `migration_budget` object on each entry of `groups` in the
-`prepare-node-rf3` manifest. It is fixed at node preparation, and every
-group on a node must carry the same value. Leave it out to take these
-defaults:
+The optional `migration_budget` object can be specified on each entry of `groups` in the `prepare-node-rf3` manifest. It is fixed at node preparation, and every group hosted on the same node must carry identical values. Omit it to use the defaults below:
 
 | Class | Sustained rate | Burst |
 | --- | ---: | ---: |
@@ -29,9 +20,7 @@ defaults:
 | `max_active` (concurrent heavy phases) | 2 (range 1–256) | — |
 | Transient chunk workspaces | 16 MiB total, not configurable | — |
 
-Each class is an object with two keys, both required and non-zero:
-`bytes_per_second`, at most 1 TiB per second, and `burst_bytes`, at most
-1 GiB. The fragment below spells out the defaults.
+Each rate class requires both non-zero fields: `bytes_per_second` (at most 1 TiB/s) and `burst_bytes` (at most 1 GiB). The JSON fragment below spells out the default configuration:
 
 ```json
 "migration_budget": {
@@ -60,27 +49,17 @@ automatically without holding foreground locks:
 | Backpressure submissions | Any | Any |
 | Go scheduler latency p99 | ≥5 ms | Never pauses (throttles only) |
 
-A window is quiet when the queue is at most 25% full, nothing was pushed
-back, the scheduler is below its mark and the average wait is under 25 ms.
-Three quiet windows in a row restore 12.5% of the rate and resume paused
-work. A window that is neither high nor quiet starts the count again.
-
-Disk and memory use do not feed this control: the sampler reads only the
-four signals above.
+A window counts as quiet when queue occupancy is at most 25%, no submissions experienced backpressure, scheduler latency stays below 5 ms, and the average ready-queue wait is under 25 ms. Three consecutive quiet windows restore 12.5% of the base rate and resume paused work; any window that is neither high nor quiet resets the streak. Disk and memory usage do not feed this controller; it inspects only the four signals listed above.
 
 ## Observability and timeouts
 
-Use the profile and operation ID from the original move.
+Query the operation using the profile and ID from the original move:
 
 ```sh
 vibedb cluster status --profile "${profile:?}" --operation "${operation:?}" --json
 ```
 
-Inspect `budget.throttled_calls`, `throttled_bytes`, `peak_active` and
-`max_active`. The `budget` object appears only with `--json`, and is left
-out when the operation has no budget status yet. The text form prints
-`throttled_calls=` and `throttled_bytes=` on a `node=` line only when they
-are non-zero. Embedded callers can use `Budget.Metrics()`.
+Inspect `budget.throttled_calls`, `throttled_bytes`, `peak_active`, and `max_active`. The `budget` object is emitted only with `--json` and is omitted until the operation reports budget status; text output prints `throttled_calls=` and `throttled_bytes=` on a `node=` line only when non-zero. Embedded callers can read the same counters via `Budget.Metrics()`.
 
 | What two samples show | Meaning |
 | --- | --- |
@@ -88,10 +67,7 @@ are non-zero. Embedded callers can use `Budget.Metrics()`.
 | `peak_active` equals `max_active` | Heavy phases are queueing for a slot. Another move on the node is competing. |
 | Neither changed | The budget is not the limit. Read the [operation blockers](scaling.md#read-blockers). |
 
-Allow at least `shard_bytes / effective_rate` for transfer alone. At
-16 MiB/s, 8 GiB takes about 512 seconds before coordination or retries.
-An expired `--wait` ends the client's wait. Reconnect under the same ID
-so the transfer can resume at the last durable offset.
+Allow at least `shard_bytes / effective_rate` for data transfer alone: at 16 MiB/s, an 8 GiB shard takes roughly 512 seconds before accounting for coordination or retries. If `--wait` expires, only the client wait ends; reconnect using the same operation ID so the transfer resumes from its last durable offset.
 
 ## Limitations
 
