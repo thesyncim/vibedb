@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -242,7 +243,7 @@ type ReplicatedMuxConn struct {
 	// Cache-line-padded sharded tagged-index lock-free freelist.
 	freeShards  [muxFreeShards]muxFreeShard
 	freeNext    atomic.Uint32
-	freePool    sync.Pool
+	freePool    memlife.Pool[muxFreeShard]
 	_           cpu.CacheLinePad
 	freeWaiters atomic.Int32
 	_           cpu.CacheLinePad
@@ -328,6 +329,9 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		closedCh:           make(chan struct{}),
 		readerDone:         make(chan struct{}),
 	}
+	c.freePool = memlife.NewPool(func() *muxFreeShard {
+		return &c.freeShards[c.freeNext.Add(1)&muxFreeMask]
+	}, nil)
 	for s := range c.freeShards {
 		c.freeShards[s].idx = uint32(s)
 		c.freeShards[s].head.Store(uint64(muxFreeEmpty))
@@ -749,13 +753,6 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 }
 
-func (c *ReplicatedMuxConn) getFreeShard() *muxFreeShard {
-	if s, ok := c.freePool.Get().(*muxFreeShard); ok && s != nil {
-		return s
-	}
-	return &c.freeShards[c.freeNext.Add(1)&muxFreeMask]
-}
-
 func (c *ReplicatedMuxConn) popFreeShard(s *muxFreeShard) (uint32, bool) {
 	for {
 		head := s.head.Load()
@@ -785,7 +782,7 @@ func (c *ReplicatedMuxConn) pushFreeShard(s *muxFreeShard, idx uint32) {
 }
 
 func (c *ReplicatedMuxConn) popFreeSlot() (uint32, bool) {
-	s := c.getFreeShard()
+	s := c.freePool.Get()
 	if idx, ok := c.popFreeShard(s); ok {
 		c.freePool.Put(s)
 		return idx, true
@@ -866,7 +863,7 @@ func (c *ReplicatedMuxConn) acquireSlotIdx(ctx context.Context) (uint32, error) 
 }
 
 func (c *ReplicatedMuxConn) releaseSlotIdx(slotIdx uint32) {
-	s := c.getFreeShard()
+	s := c.freePool.Get()
 	c.pushFreeShard(s, slotIdx)
 	c.freePool.Put(s)
 	if c.freeWaiters.Load() > 0 {

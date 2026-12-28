@@ -2039,9 +2039,19 @@ func TestInteractiveReleaseTimestampJournalVersions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if string(raw[:4]) != "VTX1" {
+			t.Fatalf("shared=%t decision magic = %q", shared, raw[:4])
+		}
 		got, err := DecodeDecisionRecord(raw)
 		if err != nil {
 			t.Fatal(err)
+		}
+		// A valid checksum cannot turn a different record type into a decision.
+		copy(raw, "VTD1")
+		end := len(raw) - decisionTrailerSize
+		binary.LittleEndian.PutUint32(raw[end:], crc32.Checksum(raw[:end], castagnoli))
+		if _, err := DecodeDecisionRecord(raw); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("shared=%t accepted foreign magic: %v", shared, err)
 		}
 		want := hlc.Timestamp{}
 		if shared {
@@ -2050,5 +2060,21 @@ func TestInteractiveReleaseTimestampJournalVersions(t *testing.T) {
 		if ts := coord.releaseTimestamp(got); ts != want {
 			t.Fatalf("shared=%t release=%v want=%v", shared, ts, want)
 		}
+	}
+}
+
+func TestTxnWorkspaceResetDropsBorrowedState(t *testing.T) {
+	keys := [][]byte{[]byte("visible"), []byte("rolled back")}
+	checks := []CommitCheck{func(context.Context, uint64, func(uint64, []byte) bool) error { return nil }}
+	ws := txnWorkspace{
+		checks: checks[:0], readKeysBuf: keys[:1], scratchDir: "temporary",
+		arena: make([]byte, 0, 256<<10+1), lockLog: make([]lockLogEntry, 0, 257),
+	}
+	ws.reset()
+	if checks[0] != nil || keys[0] != nil || keys[1] != nil || ws.scratchDir != "" {
+		t.Fatal("workspace retained caller state after rollback")
+	}
+	if ws.arena != nil || ws.lockLog != nil || cap(ws.readKeysBuf) != 2 {
+		t.Fatal("workspace retained the wrong buffer capacities")
 	}
 }

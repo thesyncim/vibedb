@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"hash"
 	"hash/crc32"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Each template hole keeps its static offset and decoding state together.
@@ -619,42 +619,61 @@ type compactBatchCursorScratch struct {
 	digest         [sha256.Size]byte
 }
 
-var compactBatchCursorScratchPool = sync.Pool{
-	New: func() any {
-		return &compactBatchCursorScratch{val: make([]byte, 0, 1024)}
-	},
-}
+const (
+	maxPooledCompactValueBytes = 64 << 10
+	maxPooledCompactRows       = 4096
+	maxPooledCompactCells      = 32 << 10
+)
+
+var compactBatchCursorScratchPool = memlife.NewPool(func() *compactBatchCursorScratch {
+	return &compactBatchCursorScratch{val: make([]byte, 0, 1024)}
+}, func(s *compactBatchCursorScratch) bool {
+	s.val = memlife.ReuseBytes(s.val, maxPooledCompactValueBytes)
+	return s.cursor.resetFrame()
+})
 
 // AcquireCompactBatchCursor borrows a reusable CompactBatchCursor for O(1)-RAM
-// streaming validation or inspection. Call ReleaseCompactBatchCursor when done.
+// streaming validation or inspection. Call Release when done.
 func AcquireCompactBatchCursor() *CompactBatchCursor {
-	return compactBatchCursorPool.Get().(*CompactBatchCursor)
+	return compactBatchCursorPool.Get()
 }
 
-// ReleaseCompactBatchCursor returns a cursor previously obtained from
+// Release returns a cursor previously obtained from
 // AcquireCompactBatchCursor.
-func ReleaseCompactBatchCursor(c *CompactBatchCursor) {
-	if c == nil {
-		return
-	}
-	c.resetFrame()
+func (c *CompactBatchCursor) Release() {
 	compactBatchCursorPool.Put(c)
 }
 
-func (s *compactBatchCursorScratch) release() {
-	s.cursor.resetFrame()
-	compactBatchCursorScratchPool.Put(s)
-}
-
-func (c *CompactBatchCursor) resetFrame() {
-	c.body = nil
-	c.keyPrefix = nil
-	c.dictEntries = c.dictEntries[:0]
+// A failed decode can leave borrowed strings and null masks in any column,
+// including beyond the current row and column counts after a shorter frame.
+func (c *CompactBatchCursor) resetFrame() bool {
+	c.body, c.keyPrefix, c.vcrSegData = nil, nil, nil
+	c.MaxRows, c.rows, c.rowIdx = 0, 0, 0
 	c.isVCR1 = false
-	c.vcrBatch.Rows = 0
-	c.vcrSegData = nil
+	c.dictEntries = memlife.ReuseCap(c.dictEntries, vcrMaxDictCount)
+	c.vcrSegs = memlife.ReuseCap(c.vcrSegs, int(vcrMaxCols))
+	b := &c.vcrBatch
+	b.Rows, b.Cols = 0, 0
+	b.Ops = memlife.ReuseCap(b.Ops, maxPooledCompactRows)
+	b.PKs = memlife.ReuseCap(b.PKs, maxPooledCompactRows)
+	b.LSNs = memlife.ReuseCap(b.LSNs, maxPooledCompactRows)
+	b.Schema = memlife.ReuseCap(b.Schema, int(vcrMaxCols))
+	b.Columns = memlife.ReuseCap(b.Columns, int(vcrMaxCols))
+	remaining := maxPooledCompactCells
+	columns := b.Columns[:cap(b.Columns)]
+	for i := range columns {
+		col := &columns[i]
+		col.NullMask = nil
+		col.Strs = memlife.ResetSlice(col.Strs[:cap(col.Strs)], min(remaining, maxPooledCompactRows))
+		remaining -= cap(col.Strs)
+		col.Ints = memlife.ReuseCap(col.Ints, min(remaining, maxPooledCompactRows))
+		remaining -= cap(col.Ints)
+	}
+	s := &c.vcrScratch
+	s.u64Buf = memlife.ReuseCap(s.u64Buf, maxPooledCompactRows)
+	s.packBuf = memlife.ReuseCap(s.packBuf, maxPooledCompactRows)
+	s.dictSpans = memlife.ReuseCap(s.dictSpans, vcrMaxDictCount)
+	return true
 }
 
-var compactBatchCursorPool = sync.Pool{
-	New: func() any { return new(CompactBatchCursor) },
-}
+var compactBatchCursorPool = memlife.NewPool(nil, (*CompactBatchCursor).resetFrame)

@@ -264,7 +264,7 @@ func (m *Machine) planManifestSegmentsStage(
 	existing.ManifestNextPage += uint32(segments.Count())
 	existing.ManifestNextTarget += segments.TargetCount()
 	existing.ManifestEncodedBytes += segments.EncodedBytes()
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err
@@ -465,7 +465,7 @@ func (m *Machine) planCoordinatorTransition(
 		plan.delta.payloadRows = -rows
 		plan.delta.residentByte = -int64(removed)
 	}
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err

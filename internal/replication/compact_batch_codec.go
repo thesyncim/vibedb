@@ -130,12 +130,12 @@ func compactRowLimit(limit int) int {
 	return limit
 }
 
-func validCompactMutation(m *Mutation) bool {
+func (m *Mutation) validCompact() bool {
 	return len(m.Key) <= MaxMutationKeyBytes && len(m.Value) <= MaxMutationValueBytes &&
 		m.Kind != 0 && m.Kind <= MutationCheckAbsent
 }
 
-func hasCompactAux(m *Mutation) bool {
+func (m *Mutation) hasCompactAux() bool {
 	return m.Times != nil || m.Kind.carriesCompare() || m.ReturnDoc
 }
 
@@ -152,10 +152,10 @@ func (e *CompactBatchEncoder) EncodeInto(dst []byte, muts []Mutation) ([]byte, e
 
 	hasAux := false
 	for i := range muts {
-		if !validCompactMutation(&muts[i]) {
+		if !muts[i].validCompact() {
 			return dst, ErrCompactBatchCorrupt
 		}
-		hasAux = hasAux || hasCompactAux(&muts[i])
+		hasAux = hasAux || muts[i].hasCompactAux()
 	}
 
 	body, mode := e.encodeRMBBody(muts, hasAux)

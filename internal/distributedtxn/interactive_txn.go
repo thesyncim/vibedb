@@ -293,7 +293,7 @@ func (t *InteractiveTxn) LastActivityAt() time.Time {
 
 func (t *InteractiveTxn) ensureWorkspaceLocked() *txnWorkspace {
 	if t.ws == nil {
-		t.ws = txnWorkspacePool.Get().(*txnWorkspace)
+		t.ws = txnWorkspacePool.Get()
 		t.ws.scratchDir = t.coord.cfg.ScratchDir
 	}
 	return t.ws
@@ -540,7 +540,6 @@ func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 
 func (t *InteractiveTxn) clearLocalStateLocked() {
 	if t.ws != nil {
-		t.ws.reset()
 		txnWorkspacePool.Put(t.ws)
 		t.ws = nil
 	}

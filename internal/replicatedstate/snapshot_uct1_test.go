@@ -200,3 +200,25 @@ func BenchmarkSnapshotChunkUCT1(b *testing.B) {
 		}
 	})
 }
+
+func TestSnapshotUCT1ScratchReset(t *testing.T) {
+	payload, rows := buildSnapshotTestChunkPayload(3)
+	var sc SnapshotUCT1Scratch
+	if _, err := EncodeSnapshotChunkUCT1(nil, payload, ^uint32(0), &sc); !errors.Is(err, ErrSnapshotArtifact) || sc.keys != nil {
+		t.Fatalf("unbounded row count: %v", err)
+	}
+	if _, err := EncodeSnapshotChunkUCT1(nil, payload, rows, &sc); err != nil {
+		t.Fatal(err)
+	}
+	keys, vals := sc.keys, sc.vals
+	sc.keys, sc.vals = keys[:1], vals[:1]
+	sc.encoded = make([]byte, 0, snapshotMaxPooledBytes+1)
+	if !sc.reset() || sc.encoded != nil || sc.cols[0].Bytes != nil || sc.cols[1].Bytes != nil {
+		t.Fatal("retained frame or oversized encoding buffer")
+	}
+	for i := range keys {
+		if keys[i] != nil || vals[i] != nil {
+			t.Fatalf("retained borrowed snapshot row %d", i)
+		}
+	}
+}

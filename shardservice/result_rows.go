@@ -4,11 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"sync"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -26,21 +26,34 @@ const emptyResult = "\x00\x00\x00\x00"
 
 var errBadResultRows = errors.New("shardservice: result rows are malformed")
 
-var resultWriterPool = sync.Pool{New: func() any {
+// Limit the batch geometry as well as encoded bytes. A compressed column
+// may represent many more cells than its wire length suggests.
+const (
+	maxPooledResultColumns = 256
+	maxPooledResultCells   = 32 << 10
+	maxPooledResultBytes   = 1 << 20
+)
+
+func poolResultShape(rows, columns int) bool {
+	return columns <= maxPooledResultColumns && rows <= maxPooledResultCells/max(1, columns)
+}
+
+var resultWriterPool = memlife.NewPool(func() *colwire.StreamWriter {
 	return colwire.NewStreamWriter(0, colwire.StreamOptions{})
-}}
+}, nil)
 
 // resultWriter is a pooled stream writer over a frame buffer: the values of
 // the result go straight into the frame.
 type resultWriter struct {
 	*colwire.StreamWriter
-	at int
+	at      int
+	columns int
 }
 
 // beginResultRows starts a result of columns columns at the end of dst. The
 // result fails with colwire.ErrStreamBytes beyond maxBytes before compression.
 func beginResultRows(dst []byte, columns, maxBytes int) resultWriter {
-	w := resultWriter{resultWriterPool.Get().(*colwire.StreamWriter), len(dst)}
+	w := resultWriter{StreamWriter: resultWriterPool.Get(), at: len(dst), columns: columns}
 	w.SetMaxBytes(maxBytes)
 	w.Reset(columns, dst)
 	return w
@@ -76,8 +89,11 @@ func (w resultWriter) finishRead(err error) ([]byte, int) {
 }
 
 func (w resultWriter) release() {
+	keep := poolResultShape(w.Rows(), w.columns) && len(w.Buffer())-w.at <= maxPooledResultBytes
 	w.Release()
-	resultWriterPool.Put(w.StreamWriter)
+	if keep {
+		resultWriterPool.Put(w.StreamWriter)
+	}
 }
 
 func (e *encbuf) resultRows(rows *colwire.Rows, columns int) error {
@@ -100,7 +116,11 @@ func (e *encbuf) resultRows(rows *colwire.Rows, columns int) error {
 	return nil
 }
 
-var resultDecoderPool = sync.Pool{New: func() any { return new(colwire.Decoder) }}
+var resultDecoderPool = memlife.NewPool(nil, func(d *colwire.Decoder) bool {
+	keep := poolResultShape(d.Rows(), d.Columns())
+	d.Detach()
+	return keep
+})
 
 // resultRows decodes a result into resp. Its cells borrow the frame. When
 // allowRaw and ws.RawColwire are set, it validates the colwire stream headers
@@ -131,7 +151,8 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 			return errBadResultRows
 		}
 		ws.RawIsCWPT = true
-		ws.RawStream = d.b[:len(d.b)-len(rest)]
+		end := len(d.b) - len(rest)
+		ws.RawStream = d.b[:end:end]
 		ws.RawRows = rows
 		ws.RawColumns = columns
 		ws.RawLimits = limits
@@ -145,7 +166,8 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 			return errBadResultRows
 		}
 		ws.RawIsCWPT = false
-		ws.RawStream = d.b[:len(d.b)-len(rest)]
+		end := len(d.b) - len(rest)
+		ws.RawStream = d.b[:end:end]
 		ws.RawRows = rows
 		ws.RawColumns = columns
 		ws.RawLimits = limits
@@ -181,9 +203,8 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 			resp.Rows = ws.rows
 			return nil
 		}
-		decoder := resultDecoderPool.Get().(*colwire.Decoder)
+		decoder := resultDecoderPool.Get()
 		_, err = decoder.ReadRows(&resp.Rows, cw, limits)
-		decoder.Detach()
 		resultDecoderPool.Put(decoder)
 		if err != nil {
 			return errBadResultRows
@@ -200,9 +221,8 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		resp.Rows = ws.rows
 		return nil
 	}
-	decoder := resultDecoderPool.Get().(*colwire.Decoder)
+	decoder := resultDecoderPool.Get()
 	rest, err := decoder.ReadRows(&resp.Rows, d.b, limits)
-	decoder.Detach()
 	resultDecoderPool.Put(decoder)
 	if err != nil {
 		return errBadResultRows
@@ -349,20 +369,54 @@ type cwptToColwireScratch struct {
 	csbNullOff  []int
 }
 
-var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
+var cwptToColwirePool = memlife.NewPool(nil, (*cwptToColwireScratch).reset)
+
+func (s *cwptToColwireScratch) reset() bool {
+	if !poolResultShape(s.dec.Rows(), cap(s.outputs)) || cap(s.shapeNext) > maxPooledResultCells ||
+		cap(s.shapeDense) > maxPooledResultCells || cap(s.csbSpec) > maxPooledResultColumns {
+		return false
+	}
+	s.dec.Release()
+	s.blkWS.Release()
+	s.blocks = memlife.ResetSlice(s.blocks[:cap(s.blocks)], maxPooledResultColumns)
+	s.spelled = memlife.ResetSlice(s.spelled[:cap(s.spelled)], maxPooledResultColumns)
+	s.spans = memlife.ReuseCap(s.spans, maxPooledResultColumns)
+	s.cellBuf = memlife.ReuseBytes(s.cellBuf, maxFrameArenaBytes)
+	s.buf = memlife.ReuseBytes(s.buf, maxPooledResultBytes)
+	if s.csbDec != nil {
+		s.csbDec.Reset()
+	}
+	cells, size := maxPooledResultCells, maxPooledResultBytes
+	cols := s.csbOut.Cols[:cap(s.csbOut.Cols)]
+	for i := range cols {
+		col := &cols[i]
+		cells -= cap(col.Ints) + cap(col.Floats) + cap(col.Strings)
+		if cells < 0 {
+			return false
+		}
+		col.Strings = memlife.ResetSlice(col.Strings[:cap(col.Strings)], maxPooledResultCells)
+	}
+	for _, data := range s.csbOut.StringBytes[:cap(s.csbOut.StringBytes)] {
+		size -= cap(data)
+		if size < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCallerDst bool) ([]byte, []byte, error) {
-	s := cwptToColwirePool.Get().(*cwptToColwireScratch)
+	s := cwptToColwirePool.Get()
+	ncols, total := limits.Columns, 0
 	defer func() {
-		s.dec.Release()
-		s.blkWS.Release()
-		clear(s.blocks)
-		clear(s.spelled)
-		cwptToColwirePool.Put(s)
+		// The last frame can be much smaller than the earlier frames
+		// that sized the decoder's internal workspace.
+		if poolResultShape(total, ncols) {
+			cwptToColwirePool.Put(s)
+		}
 	}()
 	s.dec.MaxRows = limits.Rows
 	s.dec.MaxBytes = limits.Bytes
-	ncols := limits.Columns
 	if cap(s.outputs) < ncols {
 		s.outputs = make([]int, ncols)
 	} else {
@@ -385,7 +439,6 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 		return nil, nil, errBadResultRows
 	}
 	rem := src
-	total := 0
 	for colwire.IsPassthrough(rem) || isCSBA(rem) {
 		if isCSBA(rem) {
 			colTypes, nullColMask, nullRows, csb2Frame, nrows, _, next, perr := parseCSBAFrame(rem, limits)
@@ -476,6 +529,8 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			}
 			continue
 		}
+		// A shorter frame can hide columns and masks from the next Release.
+		s.dec.Release()
 		var err error
 		rem, err = s.dec.Decode(rem)
 		if err != nil || s.dec.Columns() != ncols {

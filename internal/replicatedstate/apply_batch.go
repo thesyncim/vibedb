@@ -3,10 +3,10 @@ package replicatedstate
 import (
 	"fmt"
 	"math"
-	"sync"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -47,18 +47,14 @@ type normalBatchTelemetry struct {
 	retainedBytes              uint64
 }
 
-var normalBatchWorkspacePool = sync.Pool{
-	New: func() any { return new(normalBatchWorkspace) },
-}
+// The owner releases the workspace before Put to publish its retained bytes.
+var normalBatchWorkspacePool memlife.Pool[normalBatchWorkspace]
 
 func (workspace *normalBatchWorkspace) release() uint64 {
 	if workspace == nil {
 		return 0
 	}
-	if len(workspace.keys) != 0 {
-		clear(workspace.keys)
-		workspace.keys = workspace.keys[:0]
-	}
+	workspace.keys = memlife.ResetSlice(workspace.keys[:cap(workspace.keys)], maxNormalBatchRetainedOverlayEntries)
 	workspace.system.release()
 	workspace.user.release()
 	workspace.attempted.release()
@@ -71,8 +67,8 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 		attemptedBank[i].release()
 	}
 	workspace.plan.release()
-	workspace.relationMarks = workspace.relationMarks[:0]
-	workspace.attemptedMarks = workspace.attemptedMarks[:0]
+	workspace.relationMarks = memlife.ReuseCap(workspace.relationMarks, replication.MaxRelationsPerBundle)
+	workspace.attemptedMarks = memlife.ReuseCap(workspace.attemptedMarks, replication.MaxRelationsPerBundle)
 	if len(workspace.excluded) != 0 {
 		if len(workspace.excluded) > maxNormalBatchRetainedOverlayEntries {
 			workspace.excluded = nil
@@ -80,33 +76,15 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 			clear(workspace.excluded)
 		}
 	}
-	if len(workspace.controlUpdates) != 0 {
-		clear(workspace.controlUpdates)
-		workspace.controlUpdates = workspace.controlUpdates[:0]
-	}
-	if cap(workspace.controlUpdates) > maxNormalBatchRetainedOverlayEntries {
-		workspace.controlUpdates = nil
-	}
-	workspace.controlArena = resetRetainedBytes(workspace.controlArena, maxNormalBatchRetainedBufferBytes)
-	if cap(workspace.commandScopes) > distributedtxn.MaxIntentScopes {
-		workspace.commandScopes = nil
-	} else {
-		workspace.commandScopes = workspace.commandScopes[:0]
-	}
-	if cap(workspace.controlScopes) > distributedtxn.MaxIntentScopes {
-		workspace.controlScopes = nil
-	} else {
-		workspace.controlScopes = workspace.controlScopes[:0]
-	}
-	workspace.state = resetRetainedBytes(workspace.state, maxNormalBatchRetainedBufferBytes)
-	workspace.completion = resetRetainedBytes(workspace.completion, raftmodel.MaxNormalApplyCompletionBytes)
-	if cap(workspace.keys) > maxNormalBatchRetainedOverlayEntries {
-		workspace.keys = nil
-	}
-	retained := uint64(workspace.retainedBytes())
-	workspace.relationExtra = workspace.relationExtra[:0]
-	workspace.attemptedExtra = workspace.attemptedExtra[:0]
-	return retained
+	workspace.controlUpdates = memlife.ResetSlice(workspace.controlUpdates[:cap(workspace.controlUpdates)], maxNormalBatchRetainedOverlayEntries)
+	workspace.controlArena = memlife.ReuseBytes(workspace.controlArena, maxNormalBatchRetainedBufferBytes)
+	workspace.commandScopes = memlife.ReuseCap(workspace.commandScopes, distributedtxn.MaxIntentScopes)
+	workspace.controlScopes = memlife.ReuseCap(workspace.controlScopes, distributedtxn.MaxIntentScopes)
+	workspace.state = memlife.ReuseBytes(workspace.state, maxNormalBatchRetainedBufferBytes)
+	workspace.completion = memlife.ReuseBytes(workspace.completion, raftmodel.MaxNormalApplyCompletionBytes)
+	workspace.relationExtra = memlife.ReuseCap(workspace.relationExtra, replication.MaxRelationsPerBundle)
+	workspace.attemptedExtra = memlife.ReuseCap(workspace.attemptedExtra, replication.MaxRelationsPerBundle)
+	return uint64(workspace.retainedBytes())
 }
 
 func (workspace *normalBatchWorkspace) ensureCommandScopes() []distributedtxn.IntentScope {
@@ -323,7 +301,7 @@ func (m *Machine) applyNormalBatch(
 	}
 
 	systemBase, relationSnapshots := m.liveBundleApplyCutLocked()
-	batch := normalBatchWorkspacePool.Get().(*normalBatchWorkspace)
+	batch := normalBatchWorkspacePool.Get()
 	defer func() {
 		telemetry := normalBatchTelemetry{
 			logicalValueReads:          batch.plan.logicalValueReads,
@@ -506,12 +484,12 @@ func (m *Machine) applyNormalBatch(
 				deferredErr = fmt.Errorf("%w: plan normal batch entry %d", deferredErr, meta.Index)
 				break
 			}
-			if deferredErr = applyCommandPlanToState(&next, plan); deferredErr != nil {
+			if deferredErr = next.applyCommandPlan(plan); deferredErr != nil {
 				deferredErr = fmt.Errorf("%w: apply normal batch state at entry %d", deferredErr, meta.Index)
 				break
 			}
 			if transaction {
-				if deferredErr = applyTransactionStateDelta(&next, transactionDelta); deferredErr != nil {
+				if deferredErr = next.applyTransactionDelta(transactionDelta); deferredErr != nil {
 					deferredErr = fmt.Errorf("%w: apply transaction batch state at entry %d", deferredErr, meta.Index)
 					break
 				}

@@ -3,9 +3,9 @@ package distributedtxn
 import (
 	"bytes"
 	"context"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/settings"
 )
 
@@ -92,7 +92,7 @@ func (g *txnGroupState) reset() {
 	g.readMap.reset()
 	g.spans.reset(16)
 	g.spanTail = 0
-	g.locks = g.locks[:0]
+	g.locks = memlife.ReuseCap(g.locks, 256)
 	g.activeLocks = 0
 	g.lockMap.reset()
 }
@@ -139,21 +139,13 @@ type txnWorkspace struct {
 
 func (ws *txnWorkspace) reset() {
 	ws.closeSpill()
-	clear(ws.checks)
-	ws.checks = ws.checks[:0]
-	if cap(ws.fences) > 64 {
-		ws.fences = nil
-	} else {
-		ws.fences = ws.fences[:0]
-	}
+	ws.scratchDir = ""
+	ws.checks = memlife.ResetSlice(ws.checks[:cap(ws.checks)], 64)
+	ws.fences = memlife.ReuseCap(ws.fences, 64)
 	if ws.prefix != nil {
 		ws.releaseWritePrefix()
 	}
-	if cap(ws.arena) > 256<<10 {
-		ws.arena = nil
-	} else {
-		ws.arena = ws.arena[:0]
-	}
+	ws.arena = memlife.ReuseBytes(ws.arena, 256<<10)
 	for i := range ws.groups {
 		ws.groups[i].reset()
 	}
@@ -177,45 +169,17 @@ func (ws *txnWorkspace) reset() {
 		clear(ws.groupIndex)
 		ws.groups = ws.groups[:0]
 	}
-	if cap(ws.timed) > 64<<10 {
-		ws.timed = nil
-	}
+	ws.timed = memlife.ReuseBytes(ws.timed, 64<<10)
 	ws.writeLog.reset(512)
 	ws.readLog.reset(256)
-	if cap(ws.lockLog) > 256 {
-		ws.lockLog = nil
-	} else {
-		ws.lockLog = ws.lockLog[:0]
-	}
+	ws.lockLog = memlife.ReuseCap(ws.lockLog, 256)
 	ws.logBase = 0
-	if cap(ws.logCuts) > 32 {
-		ws.logCuts = nil
-	} else {
-		ws.logCuts = ws.logCuts[:0]
-	}
-	clear(ws.savepoints)
-	if cap(ws.savepoints) > 32 {
-		ws.savepoints = nil
-	} else {
-		ws.savepoints = ws.savepoints[:0]
-	}
-	clear(ws.intentsBuf)
-	if cap(ws.intentsBuf) > 256 {
-		ws.intentsBuf = nil
-	} else {
-		ws.intentsBuf = ws.intentsBuf[:0]
-	}
-	clear(ws.readKeysBuf)
-	if cap(ws.readKeysBuf) > 256 {
-		ws.readKeysBuf = nil
-	} else {
-		ws.readKeysBuf = ws.readKeysBuf[:0]
-	}
-	if cap(ws.participantsBuf) > 32 {
-		ws.participantsBuf = nil
-	} else {
-		ws.participantsBuf = ws.participantsBuf[:0]
-	}
+	ws.logCuts = memlife.ReuseCap(ws.logCuts, 32)
+	// Rollback and fan-out can shorten these slices before release.
+	ws.savepoints = memlife.ResetSlice(ws.savepoints[:cap(ws.savepoints)], 32)
+	ws.intentsBuf = memlife.ResetSlice(ws.intentsBuf[:cap(ws.intentsBuf)], 256)
+	ws.readKeysBuf = memlife.ResetSlice(ws.readKeysBuf[:cap(ws.readKeysBuf)], 256)
+	ws.participantsBuf = memlife.ReuseCap(ws.participantsBuf, 32)
 }
 
 // overKeyLimitLocked reports an operator-configured key limit reached.
@@ -320,11 +284,10 @@ func (ws *txnWorkspace) hasUncoveredReads(g *txnGroupState) bool {
 	return false
 }
 
-var txnWorkspacePool = sync.Pool{
-	New: func() any {
-		return &txnWorkspace{}
-	},
-}
+var txnWorkspacePool = memlife.NewPool(nil, func(ws *txnWorkspace) bool {
+	ws.reset()
+	return true
+})
 
 func (ws *txnWorkspace) indexRead(g *txnGroupState, key []byte, ridx int) error {
 	if g.readMap.active() {

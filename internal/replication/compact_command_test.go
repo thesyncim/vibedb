@@ -126,7 +126,7 @@ func TestAppendCommandCompactGatingAndRoundTrip(t *testing.T) {
 		cur := AcquireCompactBatchCursor()
 		tail, err := cur.Open(it.Batch().MutationBytes())
 		if err != nil || len(tail) != 0 || cur.Rows() != n {
-			ReleaseCompactBatchCursor(cur)
+			cur.Release()
 			t.Fatalf("n=%d cur.Open: rows=%d tail=%d err=%v", n, cur.Rows(), len(tail), err)
 		}
 		var kb [MaxMutationKeyBytes]byte
@@ -135,16 +135,16 @@ func TestAppendCommandCompactGatingAndRoundTrip(t *testing.T) {
 		for i := range n {
 			mv, ok, decErr := cur.NextMutationInto(kb[:0], vb[:0], &tm)
 			if decErr != nil || !ok {
-				ReleaseCompactBatchCursor(cur)
+				cur.Release()
 				t.Fatalf("n=%d row %d: ok=%v err=%v", n, i, ok, decErr)
 			}
 			vb = mv.Value
 			if mv.Kind != muts[i].Kind || !bytes.Equal(mv.Key, muts[i].Key) || !bytes.Equal(mv.Value, muts[i].Value) {
-				ReleaseCompactBatchCursor(cur)
+				cur.Release()
 				t.Fatalf("n=%d row %d mismatch", n, i)
 			}
 		}
-		ReleaseCompactBatchCursor(cur)
+		cur.Release()
 	}
 
 	// Multi-relation + ReturnDoc + Times + DigestEqual round-trip.
@@ -186,7 +186,7 @@ func TestAppendCommandCompactGatingAndRoundTrip(t *testing.T) {
 		b := it.Batch()
 		cur := AcquireCompactBatchCursor()
 		if _, err := cur.Open(b.MutationBytes()); err != nil {
-			ReleaseCompactBatchCursor(cur)
+			cur.Release()
 			t.Fatal(err)
 		}
 		var kb [MaxMutationKeyBytes]byte
@@ -195,7 +195,7 @@ func TestAppendCommandCompactGatingAndRoundTrip(t *testing.T) {
 		for i, want := range wantBatches[bi] {
 			mv, ok, err := cur.NextMutationInto(kb[:0], vb[:0], &tm)
 			if err != nil || !ok {
-				ReleaseCompactBatchCursor(cur)
+				cur.Release()
 				t.Fatalf("batch %d row %d: ok=%v err=%v", bi, i, ok, err)
 			}
 			vb = mv.Value
@@ -203,15 +203,15 @@ func TestAppendCommandCompactGatingAndRoundTrip(t *testing.T) {
 				!bytes.Equal(mv.Key, want.Key) || !bytes.Equal(mv.Value, want.Value) ||
 				mv.ExpectedValueLength != want.ExpectedValueLength ||
 				mv.ExpectedValueDigest != want.ExpectedValueDigest {
-				ReleaseCompactBatchCursor(cur)
+				cur.Release()
 				t.Fatalf("batch %d row %d mismatch: got=%+v want=%+v", bi, i, mv, want)
 			}
 			if (mv.Times != nil) != (want.Times != nil) || (want.Times != nil && *mv.Times != *want.Times) {
-				ReleaseCompactBatchCursor(cur)
+				cur.Release()
 				t.Fatalf("batch %d row %d times mismatch", bi, i)
 			}
 		}
-		ReleaseCompactBatchCursor(cur)
+		cur.Release()
 		bi++
 	}
 	if bi != 2 {

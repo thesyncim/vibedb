@@ -72,18 +72,8 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := sqlReadSinkPool.Get().(*sqlReadSink)
-	defer func() {
-		sink.w = resultWriter{}
-		sink.dst = nil
-		sink.names = nil
-		sink.limit = 0
-		sink.started = false
-		sink.cwptOut = nil
-		sink.cwptRows = 0
-		sink.cwptUsed = false
-		sqlReadSinkPool.Put(sink)
-	}()
+	sink := sqlReadSinkPool.Get()
+	defer sqlReadSinkPool.Put(sink)
 	dst := make([]byte, 0, 1<<20)
 	var ws ResponseDecodeWorkspace
 
@@ -351,18 +341,8 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 	outputs := []int{0, 1, 2, 3, 4, 5, 6}
 
 	b.Run("CWPT_TryStreamRaw_4096x7", func(b *testing.B) {
-		sink := sqlReadSinkPool.Get().(*sqlReadSink)
-		defer func() {
-			sink.w = resultWriter{}
-			sink.dst = nil
-			sink.names = nil
-			sink.limit = 0
-			sink.started = false
-			sink.cwptOut = nil
-			sink.cwptRows = 0
-			sink.cwptUsed = false
-			sqlReadSinkPool.Put(sink)
-		}()
+		sink := sqlReadSinkPool.Get()
+		defer sqlReadSinkPool.Put(sink)
 		dst := make([]byte, 0, 1<<20)
 		var wireBytes int
 		b.ReportAllocs()
@@ -386,18 +366,8 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 	})
 
 	b.Run("RawColwire1262_VisitColumnBlocks_4096x7", func(b *testing.B) {
-		sink := sqlReadSinkPool.Get().(*sqlReadSink)
-		defer func() {
-			sink.w = resultWriter{}
-			sink.dst = nil
-			sink.names = nil
-			sink.limit = 0
-			sink.started = false
-			sink.cwptOut = nil
-			sink.cwptRows = 0
-			sink.cwptUsed = false
-			sqlReadSinkPool.Put(sink)
-		}()
+		sink := sqlReadSinkPool.Get()
+		defer sqlReadSinkPool.Put(sink)
 		var blkWS durable.ColumnBlockScratch
 		dst := make([]byte, 0, 1<<20)
 		var wireBytes int
@@ -427,18 +397,8 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 	})
 
 	b.Run("CWPT_Filtered_tenant_acme_4096x7", func(b *testing.B) {
-		sink := sqlReadSinkPool.Get().(*sqlReadSink)
-		defer func() {
-			sink.w = resultWriter{}
-			sink.dst = nil
-			sink.names = nil
-			sink.limit = 0
-			sink.started = false
-			sink.cwptOut = nil
-			sink.cwptRows = 0
-			sink.cwptUsed = false
-			sqlReadSinkPool.Put(sink)
-		}()
+		sink := sqlReadSinkPool.Get()
+		defer sqlReadSinkPool.Put(sink)
 		lq := storeio.LeafQuery{
 			Preds: []storeio.LeafPredicate{
 				{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("acme")},
@@ -478,18 +438,8 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 		{"DecodeCWPT_Workspace_tenant_in", &storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredInStrings, Strs: [][]byte{[]byte("acme"), []byte("globex")}}}}, n / 2},
 	} {
 		b.Run(dc.name, func(b *testing.B) {
-			sink := sqlReadSinkPool.Get().(*sqlReadSink)
-			defer func() {
-				sink.w = resultWriter{}
-				sink.dst = nil
-				sink.names = nil
-				sink.limit = 0
-				sink.started = false
-				sink.cwptOut = nil
-				sink.cwptRows = 0
-				sink.cwptUsed = false
-				sqlReadSinkPool.Put(sink)
-			}()
+			sink := sqlReadSinkPool.Get()
+			defer sqlReadSinkPool.Put(sink)
 			dst := make([]byte, 0, 1<<20)
 			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil

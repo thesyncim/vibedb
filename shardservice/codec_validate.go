@@ -2,10 +2,10 @@ package shardservice
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -230,23 +230,14 @@ type transactionManifestScratch struct {
 	identities [distributedtxn.MaxManifestPageTargets * distributedtxn.MaxShardIdentityBytes * 2]byte
 }
 
-var transactionManifestScratchPool = sync.Pool{New: func() any {
-	return new(transactionManifestScratch)
-}}
-
-func borrowTransactionManifestScratch() *transactionManifestScratch {
-	return transactionManifestScratchPool.Get().(*transactionManifestScratch)
-}
-
-func (scratch *transactionManifestScratch) release() {
-	if scratch != nil {
-		transactionManifestScratchPool.Put(scratch)
-	}
-}
+var transactionManifestScratchPool = memlife.NewPool(nil, func(s *transactionManifestScratch) bool {
+	clear(s.targets[:])
+	return true
+})
 
 func inspectTransactionManifestSegment(raw []byte) (transactionManifestSegmentMeta, error) {
-	scratch := borrowTransactionManifestScratch()
-	defer scratch.release()
+	scratch := transactionManifestScratchPool.Get()
+	defer transactionManifestScratchPool.Put(scratch)
 	page, err := distributedtxn.OpenManifestSegment(raw, scratch.targets[:], scratch.identities[:])
 	if err != nil {
 		return transactionManifestSegmentMeta{}, err
@@ -262,8 +253,8 @@ func inspectTransactionManifestFirstSegment(
 	if err != nil {
 		return transactionManifestSegmentMeta{}, err
 	}
-	scratch := borrowTransactionManifestScratch()
-	defer scratch.release()
+	scratch := transactionManifestScratchPool.Get()
+	defer transactionManifestScratchPool.Put(scratch)
 	page, err := reader.OpenNext(raw, scratch.targets[:], scratch.identities[:])
 	if err != nil {
 		return transactionManifestSegmentMeta{}, err
@@ -437,7 +428,7 @@ func (req *ShardRequest) validateCrossFields() error {
 // exclusions as the authenticated wire path. It deliberately does not mutate
 // req or retain any of its borrowed buffers.
 func (req *ShardRequest) Validate() error {
-	_, err := RequestFrameBytes(req)
+	_, err := req.frameBytes()
 	return err
 }
 
@@ -558,13 +549,13 @@ func (req *ShardRequest) validateFields() error {
 // checked size grammar used by ShardRequest.Validate for admission
 // reservations at semantic and remote transport boundaries.
 func RequestFrameBytes(req *ShardRequest) (int, error) {
-	if err := req.validateFields(); err != nil {
-		return 0, err
-	}
 	return req.frameBytes()
 }
 
 func (req *ShardRequest) frameBytes() (int, error) {
+	if err := req.validateFields(); err != nil {
+		return 0, err
+	}
 	fc := frameSizeCounter{total: 1} // wire version
 	add := fc.add
 	addBytes := fc.addBytes

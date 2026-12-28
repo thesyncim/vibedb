@@ -80,7 +80,7 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectoryRefresh(
 		server.authorizeReplicatedPeerWithDirectory(current, peer, request) {
 		return true
 	}
-	scope, scoped := FrontendContinuationScopeForReplicatedRequest(request)
+	scope, scoped := request.FrontendContinuationScope(serviceauthz.FrontendScopeNative)
 	if scoped && request.Continuation != nil {
 		var scopeOK bool
 		scope, scopeOK = request.FrontendContinuationScope(request.Continuation.Scope.Protocol)

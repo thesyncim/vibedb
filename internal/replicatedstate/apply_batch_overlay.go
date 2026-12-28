@@ -6,6 +6,7 @@ import (
 	"hash/maphash"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -121,32 +122,16 @@ func (o *logicalOverlay) resetContents() {
 }
 
 func (o *logicalOverlay) release() {
-	coldEntries := cap(o.entries) > maxNormalBatchRetainedOverlayEntries
-	coldSlots := cap(o.slots) > maxNormalBatchRetainedOverlaySlots
-	coldOrder := cap(o.order) > maxNormalBatchRetainedOverlayEntries
-	coldUndo := cap(o.undo) > maxNormalBatchRetainedOverlayEntries
-	if coldSlots {
+	if cap(o.slots) > maxNormalBatchRetainedOverlaySlots {
 		o.slots = nil
 	}
 	o.reset(nil)
-	if coldEntries {
-		o.entries = nil
-	}
-	if coldOrder {
-		o.order = nil
-	}
-	if cap(o.ranked) > maxNormalBatchRetainedOverlayEntries {
-		o.ranked = nil
-	}
-	if coldUndo {
-		o.undo = nil
-	}
-	if cap(o.arena) > maxNormalBatchRetainedBufferBytes {
-		o.arena = nil
-	}
-	if cap(o.probe) > maxNormalBatchRetainedBufferBytes {
-		o.probe = nil
-	}
+	o.entries = memlife.ReuseCap(o.entries, maxNormalBatchRetainedOverlayEntries)
+	o.order = memlife.ReuseCap(o.order, maxNormalBatchRetainedOverlayEntries)
+	o.ranked = memlife.ReuseCap(o.ranked, maxNormalBatchRetainedOverlayEntries)
+	o.undo = memlife.ReuseCap(o.undo, maxNormalBatchRetainedOverlayEntries)
+	o.arena = memlife.ReuseBytes(o.arena, maxNormalBatchRetainedBufferBytes)
+	o.probe = memlife.ReuseBytes(o.probe, maxNormalBatchRetainedBufferBytes)
 }
 
 func (o *logicalOverlay) mark() logicalOverlayMark {

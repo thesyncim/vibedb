@@ -122,7 +122,7 @@ func PrepareStagedSnapshotBundle(
 		if err := validateRelationIndexCatalog(snapshot, relation.localIndexes); err != nil {
 			return nil, errors.Join(ErrStagedSnapshot, err)
 		}
-		image, placement, err := openedRelationImageDigest(relation, snapshot, binding.OwnedRange)
+		image, placement, err := relation.imageDigest(snapshot, binding.OwnedRange)
 		if err != nil || userRows > math.MaxUint64-snapshot.Len() {
 			return nil, errors.Join(ErrStagedSnapshot, err)
 		}

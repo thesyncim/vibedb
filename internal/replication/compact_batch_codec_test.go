@@ -608,3 +608,24 @@ func TestCompactBatchVCR1FailClosedAndMagicSpoof(t *testing.T) {
 		t.Fatal("non-mutation VCR1 frame accepted by CompactBatchCursor")
 	}
 }
+
+func TestCompactBatchCursorResetFrame(t *testing.T) {
+	frame := []byte("borrowed")
+	strings := [][]byte{frame, frame}
+	cols := []VCRColumnView{
+		{NullMask: frame, Strs: strings[:1]},
+		{NullMask: frame, Strs: make([][]byte, 0, maxPooledCompactRows+1)},
+	}
+	c := CompactBatchCursor{body: frame, keyPrefix: frame, vcrSegData: frame, MaxRows: 10}
+	c.vcrBatch.Columns = cols[:1]
+	c.vcrBatch.PKs = make([]uint64, 0, maxPooledCompactRows+1)
+	if !c.resetFrame() || c.MaxRows != 0 || c.body != nil || c.keyPrefix != nil || c.vcrSegData != nil {
+		t.Fatal("cursor retained the frame or row limit")
+	}
+	if strings[0] != nil || strings[1] != nil || cols[0].NullMask != nil || cols[1].NullMask != nil {
+		t.Fatal("cursor retained borrowed column data")
+	}
+	if cap(cols[0].Strs) != 2 || cols[1].Strs != nil || c.vcrBatch.PKs != nil {
+		t.Fatal("cursor retained the wrong column capacities")
+	}
+}

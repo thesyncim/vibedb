@@ -132,7 +132,7 @@ type VCRRow struct {
 }
 
 // VCRColumnView holds one decoded or input columnar stream.
-// On DecodeVCR1ViewInto, Strs elements borrow directly from the input frame
+// On DecodeVCR1, Strs elements borrow directly from the input frame
 // slice (zero-copy, zero unsafe) and NullMask borrows directly from the frame.
 type VCRColumnView struct {
 	Kind     VCRColKind
@@ -199,8 +199,8 @@ func (b *VCRBatchView) Reset(rows int, schema []VCRColumnSchema) {
 	}
 }
 
-// VCRRowsToBatch transposes row-oriented mutations into a reusable columnar VCRBatchView.
-func VCRRowsToBatch(dst *VCRBatchView, schema []VCRColumnSchema, rows []VCRRow) error {
+// FromRows transposes row-oriented mutations into a reusable columnar VCRBatchView.
+func (dst *VCRBatchView) FromRows(schema []VCRColumnSchema, rows []VCRRow) error {
 	if dst == nil {
 		return ErrVCR1Invalid
 	}
@@ -250,7 +250,7 @@ type vcrSpan struct {
 }
 
 // VCRScratch holds reusable caller-owned scratch buffers so EncodeVCR1Into and
-// DecodeVCR1ViewInto perform 0 B/op, 0 allocs/op warm.
+// DecodeVCR1 perform 0 B/op, 0 allocs/op warm.
 type VCRScratch struct {
 	u64Buf    []uint64
 	packBuf   []uint64
@@ -352,7 +352,7 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 	nullOff := uint32(len(out))
 	for c := range ncols {
 		cv := &batch.Columns[c]
-		hasNull, allNull := scanColumnNulls(cv, n)
+		hasNull, allNull := cv.scanNulls(n)
 		var fl uint8
 		if hasNull {
 			fl |= vcrColFlagHasNull
@@ -386,7 +386,7 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 		}
 		startLen := len(out)
 		if cv.Kind == VCRColInt64 {
-			vals := fillInt64NullsForEncode(scratch, cv, n)
+			vals := scratch.fillInt64NullsForEncode(cv, n)
 			out = encodeUint64Stream(out, vals, true, scratch)
 			scratch.colModes[c] = out[startLen] // mode byte encoded at start of int stream
 		} else {
@@ -446,11 +446,11 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 	return out, nil
 }
 
-// DecodeVCR1ViewInto validates header, bounds, offsets, and Castagnoli CRC32C,
+// DecodeVCR1 validates header, bounds, offsets, and Castagnoli CRC32C,
 // then decodes frame into reusable dst. On any error, dst.Rows is set to 0
 // (fail-closed). String slices and null masks borrow directly from frame with
 // zero unsafe and 0 B/op, 0 allocs/op warm.
-func DecodeVCR1ViewInto(dst *VCRBatchView, frame []byte, scratch *VCRScratch) error {
+func (dst *VCRBatchView) DecodeVCR1(frame []byte, scratch *VCRScratch) error {
 	if dst == nil {
 		return ErrVCR1Invalid
 	}
@@ -642,7 +642,7 @@ func DecodeVCR1ViewInto(dst *VCRBatchView, frame []byte, scratch *VCRScratch) er
 				clear(cv.Strs)
 				continue
 			}
-			if err := decodeStringStream(cv, payload, encMode, n, scratch); err != nil {
+			if err := cv.decodeStringStream(payload, encMode, n, scratch); err != nil {
 				return fail(err)
 			}
 		}
@@ -655,7 +655,7 @@ func DecodeVCR1ViewInto(dst *VCRBatchView, frame []byte, scratch *VCRScratch) er
 	return nil
 }
 
-func scanColumnNulls(cv *VCRColumnView, n int) (hasNull, allNull bool) {
+func (cv *VCRColumnView) scanNulls(n int) (hasNull, allNull bool) {
 	if !cv.HasNulls || n == 0 {
 		return false, n == 0
 	}
@@ -670,7 +670,7 @@ func scanColumnNulls(cv *VCRColumnView, n int) (hasNull, allNull bool) {
 	return hasNull, allNull
 }
 
-func fillInt64NullsForEncode(scratch *VCRScratch, cv *VCRColumnView, n int) []uint64 {
+func (scratch *VCRScratch) fillInt64NullsForEncode(cv *VCRColumnView, n int) []uint64 {
 	buf := slices.Grow(scratch.u64Buf[:0], n)[:n]
 	var prev uint64
 	if !cv.HasNulls {

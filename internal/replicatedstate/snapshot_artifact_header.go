@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
-func validSnapshotRelation(relation *SnapshotArtifactRelation, ordinal int) bool {
+func (relation *SnapshotArtifactRelation) validAt(ordinal int) bool {
 	return relation.Relation == replication.RelationID(ordinal+1) &&
 		(relation.Kind == RelationJSON || relation.Kind == RelationGlobalIndex) &&
 		len(relation.Table) != 0 && len(relation.Table) <= replication.MaxIdentityBytes &&
@@ -33,7 +33,7 @@ func readSnapshotArtifactHeader(
 	hashScratch *snapshotSHA256Scratch,
 ) (SnapshotArtifactManifest, []byte, uint64, uint32, error) {
 	if hashScratch == nil {
-		hashScratch = snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+		hashScratch = snapshotSHA256Pool.Get()
 		defer snapshotSHA256Pool.Put(hashScratch)
 	}
 	fixed := hashScratch.headerBuf[:snapshotArtifactHeaderFixedBytes]
@@ -131,7 +131,7 @@ func readSnapshotArtifactHeader(
 			cursor += snapshotArtifactRelationFixedBytes
 			relation.Table = bytes.Clone(header[cursor : cursor+nameBytes])
 			cursor += nameBytes
-			if !validSnapshotRelation(relation, i) ||
+			if !relation.validAt(i) ||
 				bytes.Equal(relation.Table, []byte(systemTableName)) {
 				return SnapshotArtifactManifest{}, nil, 0, 0, fmt.Errorf("%w: relation identity", ErrSnapshotArtifact)
 			}
@@ -168,7 +168,7 @@ func appendSnapshotArtifactHeaderWithLimit(
 		descriptorBytes = sha256.Size
 		for i := range relations {
 			relation := &relations[i]
-			if !validSnapshotRelation(relation, i) ||
+			if !relation.validAt(i) ||
 				bytes.Equal(relation.Table, []byte(systemTableName)) ||
 				relation.Rows != 0 || relation.ImageDigest != ([sha256.Size]byte{}) {
 				return nil, [sha256.Size]byte{}, fmt.Errorf("%w: relation header %d", ErrSnapshotArtifact, i+1)
@@ -266,7 +266,7 @@ func matchSnapshotArtifactHeader(
 // A streamed base and an installation candidate must agree on every byte
 // counted by the header, relation certificates and footer.
 func validSnapshotArtifactStream(stateEnvelope []byte, m *SnapshotArtifactManifest) bool {
-	scratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	scratch := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(scratch)
 	_, headerBytes, ok := matchSnapshotArtifactHeader(stateEnvelope, m, scratch)
 	if !ok {
@@ -276,6 +276,6 @@ func validSnapshotArtifactStream(stateEnvelope []byte, m *SnapshotArtifactManife
 	if !ok || total != m.EncodedBytes {
 		return false
 	}
-	_, digest := makeSnapshotArtifactFooter(m, scratch)
+	_, digest := m.makeFooter(scratch)
 	return digest == m.Digest
 }

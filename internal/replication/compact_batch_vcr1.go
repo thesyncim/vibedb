@@ -17,10 +17,10 @@ func (e *CompactBatchEncoder) EncodeVCR1MutationsInto(dst []byte, muts []Mutatio
 		return dst, false, ErrCompactBatchCorrupt
 	}
 	for i := range muts {
-		if !validCompactMutation(&muts[i]) {
+		if !muts[i].validCompact() {
 			return dst, false, ErrCompactBatchCorrupt
 		}
-		if hasCompactAux(&muts[i]) {
+		if muts[i].hasCompactAux() {
 			return dst, false, nil
 		}
 	}
@@ -340,7 +340,7 @@ func (c *CompactBatchCursor) openVCR1(src []byte, maxRows int) ([]byte, error) {
 		return nil, errors.Join(ErrCompactBatchCorrupt, ErrVCR1Corrupt)
 	}
 	frame := src[:totalLen]
-	if err := DecodeVCR1ViewInto(&c.vcrBatch, frame, &c.vcrScratch); err != nil {
+	if err := c.vcrBatch.DecodeVCR1(frame, &c.vcrScratch); err != nil {
 		return nil, errors.Join(ErrCompactBatchCorrupt, err)
 	}
 	n := int(c.vcrBatch.Rows)

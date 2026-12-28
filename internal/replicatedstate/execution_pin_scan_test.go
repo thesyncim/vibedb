@@ -49,7 +49,7 @@ func scanPinRecords(pins []scanPin) []executionpin.Record {
 }
 
 // otherScanGroup is a ledger-home group no pin of the fixture is homed on.
-func otherScanGroup(m *homeLedgerMachine) executionpin.ID {
+func (m *homeLedgerMachine) otherScanGroup() executionpin.ID {
 	group := executionpin.ID(m.fixture.binding.GroupID)
 	group[1] ^= 0xff
 	return group
@@ -118,7 +118,7 @@ func TestActiveExecutionPinScanIsBoundedResumableExactAndDurable(t *testing.T) {
 	group := pins[0].record.Binding.LedgerHomeGroup
 	records := scanPinRecords(pins)
 	assertActivePinScan(t, m.fixture.machine, group, records)
-	assertActivePinScan(t, m.fixture.machine, otherScanGroup(m), nil)
+	assertActivePinScan(t, m.fixture.machine, m.otherScanGroup(), nil)
 
 	// The middle request ends: its terminal entry releases and deletes its
 	// pin. The scan must skip it and still resume across its former
@@ -144,7 +144,7 @@ func TestActiveExecutionPinScanIsBoundedResumableExactAndDurable(t *testing.T) {
 	for restart := 0; restart < 2; restart++ {
 		reopened := m.reopened()
 		assertActivePinScan(t, reopened, group, active)
-		assertActivePinScan(t, reopened, otherScanGroup(m), nil)
+		assertActivePinScan(t, reopened, m.otherScanGroup(), nil)
 	}
 }
 
@@ -228,5 +228,5 @@ func TestActiveExecutionPinScanSurvivesSnapshotTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertActivePinScan(t, staged, group, records)
-	assertActivePinScan(t, staged, otherScanGroup(m), nil)
+	assertActivePinScan(t, staged, m.otherScanGroup(), nil)
 }

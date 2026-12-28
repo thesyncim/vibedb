@@ -192,10 +192,10 @@ func OpenBundle(
 			placement = options.SchemaImageAudit.images[i].placement
 		} else if len(m.relations) == 1 {
 			relationImage, importedIncrementalImage, placement, relationErr =
-				openedRelationImageDigests(&m.relations[i], snapshot, binding.OwnedRange)
+				m.relations[i].imageDigests(snapshot, binding.OwnedRange)
 		} else {
-			relationImage, placement, relationErr = openedRelationImageDigest(
-				&m.relations[i], snapshot, binding.OwnedRange,
+			relationImage, placement, relationErr = m.relations[i].imageDigest(
+				snapshot, binding.OwnedRange,
 			)
 		}
 		if relationErr != nil {
@@ -513,20 +513,24 @@ func newMachineFromOpenInputs(prepared openInputs) *Machine {
 	routeGateMax := routeGateRecordLimit()
 	gate, _ := routegate.NewMachine(1, routeGateMax)
 	return &Machine{
-		binding: binding, bootstrap: prepared.bootstrap,
-		bootstrapDigest: prepared.bootstrapDigest, system: prepared.system,
-		userName: prepared.userName, user: prepared.user,
-		relations: prepared.relations, manifestDigest: prepared.manifestDigest,
-		members:      prepared.members,
-		distribution: []byte(binding.Distribution), shard: []byte(binding.Shard),
-		applyContract: prepared.applyContract,
-		dataChainHash: newDataChainHasher(),
-		entryHasher:   normalEntryHasher{h: sha256.New()},
-		txnLog:        prepared.txnLog, checkpointGroup: prepared.checkpointGroup,
-		options:   prepared.options,
-		routeGate: gate, routeGateMaxRecords: routeGateMax,
-		reservedCaptureTarget: prepared.options.TransitionCaptureTarget,
-		transitionMembers:     make([]durable.NamedTable, 0, len(prepared.relations)+2),
+		machineCatalog: machineCatalog{
+			binding: binding, bootstrap: prepared.bootstrap,
+			bootstrapDigest: prepared.bootstrapDigest, system: prepared.system,
+			userName: prepared.userName, user: prepared.user,
+			relations: prepared.relations, manifestDigest: prepared.manifestDigest,
+			members:      prepared.members,
+			distribution: []byte(binding.Distribution), shard: []byte(binding.Shard),
+			applyContract: prepared.applyContract,
+		},
+		txnLog: prepared.txnLog, checkpointGroup: prepared.checkpointGroup,
+		options:             prepared.options,
+		machineTransactions: machineTransactions{routeGate: gate, routeGateMaxRecords: routeGateMax},
+		machineCapture:      machineCapture{reservedCaptureTarget: prepared.options.TransitionCaptureTarget},
+		machineApplyScratch: machineApplyScratch{
+			dataChainHash:     newDataChainHasher(),
+			entryHasher:       normalEntryHasher{h: sha256.New()},
+			transitionMembers: make([]durable.NamedTable, 0, len(prepared.relations)+2),
+		},
 	}
 }
 

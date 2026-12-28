@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // AddCommitCheck registers a check that runs at every isolation level.
@@ -639,16 +640,14 @@ type pooledFanoutCtx struct {
 	cancel   context.CancelFunc
 }
 
-var pooledFanoutCtxPool = sync.Pool{
-	New: func() any {
-		p := &pooledFanoutCtx{}
-		p.cancel = p.triggerCancel
-		return p
-	},
-}
+var pooledFanoutCtxPool = memlife.NewPool(func() *pooledFanoutCtx {
+	p := &pooledFanoutCtx{}
+	p.cancel = p.triggerCancel
+	return p
+}, nil)
 
 func acquirePooledFanoutCtx(parent context.Context) *pooledFanoutCtx {
-	p := pooledFanoutCtxPool.Get().(*pooledFanoutCtx)
+	p := pooledFanoutCtxPool.Get()
 	p.parent = parent
 	p.canceled.Store(false)
 	p.closed = false
