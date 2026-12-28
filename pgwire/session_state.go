@@ -79,6 +79,9 @@ type sessionTransport struct {
 	// handedOff marks ownership transferred to Server.reactors so serve/serveConn
 	// skip releasing resources now owned by reactorConn.finalize().
 	handedOff bool
+	// preferredShardPlusOne records a SO_REUSEPORT listener's shard affinity
+	// (shard index + 1); zero means round-robin reactor placement.
+	preferredShardPlusOne int
 }
 
 type sessionSettings struct {

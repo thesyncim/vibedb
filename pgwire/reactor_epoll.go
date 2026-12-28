@@ -4,6 +4,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -11,6 +12,8 @@ import (
 type reactorPoller struct {
 	epfd   int
 	wakeFD int
+	ringFD atomic.Int32
+	uring  *ioUringPoller
 	events [64]unix.EpollEvent
 }
 
@@ -30,7 +33,9 @@ func newReactorPoller() (*reactorPoller, error) {
 		_ = unix.Close(epfd)
 		return nil, err
 	}
-	return &reactorPoller{epfd: epfd, wakeFD: wakeFD}, nil
+	p := &reactorPoller{epfd: epfd, wakeFD: wakeFD}
+	p.ringFD.Store(-1)
+	return p, nil
 }
 
 func (p *reactorPoller) arm(fd int, events uint32) {
@@ -41,6 +46,10 @@ func (p *reactorPoller) arm(fd int, events uint32) {
 }
 
 func (p *reactorPoller) queueRead(fd int) {
+	if p.uring != nil {
+		p.uring.queueRead(fd)
+		return
+	}
 	ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}
 	if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, &ev); err == unix.EEXIST {
 		_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, fd, &ev)
@@ -48,6 +57,10 @@ func (p *reactorPoller) queueRead(fd int) {
 }
 
 func (p *reactorPoller) queueWrite(fd int) {
+	if p.uring != nil {
+		p.uring.queueWrite(fd)
+		return
+	}
 	ev := unix.EpollEvent{Events: unix.EPOLLOUT, Fd: int32(fd)}
 	if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, &ev); err == unix.EEXIST {
 		_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, fd, &ev)
@@ -55,6 +68,10 @@ func (p *reactorPoller) queueWrite(fd int) {
 }
 
 func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
+	if p.uring != nil {
+		p.uring.transitionToWrite(fd, prev)
+		return
+	}
 	if prev == reactorArmWrite {
 		return
 	}
@@ -62,6 +79,10 @@ func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
 }
 
 func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
+	if p.uring != nil {
+		p.uring.transitionToRead(fd, prev)
+		return
+	}
 	if prev == reactorArmRead {
 		return
 	}
@@ -69,6 +90,10 @@ func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
 }
 
 func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
+	if p.uring != nil {
+		p.uring.deleteSync(fd, armed)
+		return
+	}
 	if armed == reactorArmNone {
 		return
 	}
@@ -92,6 +117,9 @@ func (p *reactorPoller) drainWake() {
 }
 
 func (p *reactorPoller) wait(timeoutMS int) (int, error) {
+	if p.uring != nil {
+		return p.uring.wait(timeoutMS)
+	}
 	n, err := unix.EpollWait(p.epfd, p.events[:], timeoutMS)
 	if err != nil {
 		if err == unix.EINTR {
@@ -103,6 +131,9 @@ func (p *reactorPoller) wait(timeoutMS int) (int, error) {
 }
 
 func (p *reactorPoller) eventAt(i int) (fd int, kind reactorEventKind) {
+	if p.uring != nil {
+		return p.uring.eventAt(i)
+	}
 	ev := &p.events[i]
 	fd = int(ev.Fd)
 	if fd == p.wakeFD {
@@ -122,10 +153,23 @@ func (p *reactorPoller) eventAt(i int) (fd int, kind reactorEventKind) {
 }
 
 func (p *reactorPoller) close() error {
-	err1 := unix.Close(p.wakeFD)
-	err2 := unix.Close(p.epfd)
-	if err1 != nil {
-		return err1
+	p.ringFD.Store(-1)
+	var errUring error
+	if p.uring != nil {
+		errUring = p.uring.close()
+		p.uring = nil
 	}
-	return err2
+	var errEp error
+	if p.epfd >= 0 {
+		errEp = unix.Close(p.epfd)
+		p.epfd = -1
+	}
+	errWake := unix.Close(p.wakeFD)
+	if errUring != nil {
+		return errUring
+	}
+	if errWake != nil {
+		return errWake
+	}
+	return errEp
 }

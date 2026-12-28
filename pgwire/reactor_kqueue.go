@@ -246,6 +246,16 @@ func (p *reactorPoller) eventAt(i int) (fd int, kind reactorEventKind) {
 	return fd, reactorEventClose
 }
 
+func ioUringSupportedPlatform() bool { return false }
+
+func (*reactorPoller) tryEnableIOUring(_ int) bool { return false }
+
+func (*reactorPoller) wakeShard(target *reactorPoller) {
+	if target != nil {
+		target.wake()
+	}
+}
+
 func (p *reactorPoller) close() error {
 	return unix.Close(p.kq)
 }

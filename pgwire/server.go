@@ -195,6 +195,17 @@ type Options struct {
 	// implements BackendNotificationBroker; if neither provides one,
 	// notifications remain purely local to this Server with zero overhead.
 	NotificationBroker NotificationBroker
+
+	// PinReactorCores locks each reactor shard loop to an OS thread and pins
+	// it to its corresponding CPU core on Linux via runtimeopt.PinCore.
+	PinReactorCores bool
+
+	// UseIOUringReactor enables the io_uring reactor poller backend on
+	// supported Linux architectures (amd64, arm64, riscv64, loong64) with
+	// automatic seamless fallback to epoll when unavailable or unsupported.
+	// It defaults to false for conservative compatibility; callers opting into
+	// thread-per-core io_uring multiplexing set it to true.
+	UseIOUringReactor bool
 }
 
 type serverLifecycleState uint8
@@ -368,7 +379,7 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		sessions:     map[int32]*session{},
 		conns:        map[net.Conn]struct{}{},
 		listeners:    map[net.Listener]struct{}{},
-		reactors:     newReactorPool(defaultReactorShards()),
+		reactors:     newReactorPool(defaultReactorShards(), opts.PinReactorCores, opts.UseIOUringReactor),
 	}
 	if broker != nil {
 		srv.notifyUnsubscribe = broker.Subscribe(srv.deliverExternalNotification)
@@ -534,13 +545,21 @@ func (s *Server) ServeConn(conn net.Conn) {
 // while this connection still contributed to wg would make Close wait for the
 // callback that was itself calling Close.
 func (s *Server) serveAdmittedConnection(conn net.Conn) {
-	err := s.serveConn(conn)
+	s.serveAdmittedConnectionShard(conn, -1)
+}
+
+func (s *Server) serveAdmittedConnectionShard(conn net.Conn, shardIdx int) {
+	err := s.serveConnShard(conn, shardIdx)
 	if err != nil && s.opts.OnError != nil {
 		s.opts.OnError(err)
 	}
 }
 
 func (s *Server) serveConn(conn net.Conn) (err error) {
+	return s.serveConnShard(conn, -1)
+}
+
+func (s *Server) serveConnShard(conn net.Conn, shardIdx int) (err error) {
 	// Done was added by admitConnection. Declare it before the resource
 	// defers so LIFO ordering removes and closes the connection first.
 	defer s.wg.Done()
@@ -578,6 +597,9 @@ func (s *Server) serveConn(conn net.Conn) (err error) {
 	}()
 	enableKeepAlive(conn)
 	sess = s.newSession(conn)
+	if shardIdx >= 0 {
+		sess.preferredShardPlusOne = shardIdx + 1
+	}
 	return sess.serve()
 }
 

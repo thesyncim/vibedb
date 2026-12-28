@@ -9,12 +9,18 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/coremesh"
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"golang.org/x/sys/unix"
 )
@@ -42,7 +48,8 @@ const (
 	reactorRetainedScratchSize = 8 << 10
 	reactorMaxIdleTickMS       = 100
 	reactorMinIdleTimeout      = 200 * time.Millisecond
-	reactorQueueCap            = 512
+	reactorQueueCap            = 1024
+	reactorContQueueCap        = 64
 	reactorTimeoutWaitStep     = 100 * time.Millisecond
 	reactorMaxFlatFD           = 65536
 	reactorInitialFlatFD       = 128
@@ -82,9 +89,8 @@ func reactorDeadlineToNano(t time.Time) int64 {
 	return t.UnixNano()
 }
 
-// reactorPool owns N sharded kqueue/epoll event loops driving idle and hot
-// read-only PGv3 connections with zero per-connection goroutines and zero
-// LockOSThread pinning.
+// reactorPool owns N sharded kqueue/epoll/io_uring event loops driving idle
+// and hot read-only PGv3 connections with zero per-connection goroutines.
 type reactorPool struct {
 	mu          sync.RWMutex
 	shards      []*reactorShard
@@ -92,28 +98,40 @@ type reactorPool struct {
 	activeConns atomic.Int64
 	wg          sync.WaitGroup
 	closed      atomic.Bool
+	pinCores    bool
+	useIOUring  bool
 	giveBack    func() // the processors of the shards
 }
 
-func newReactorPool(n int) *reactorPool {
+func newReactorPool(n int, pinCores, useIOUring bool) *reactorPool {
 	if n <= 0 {
 		n = defaultReactorShards()
 	}
 	p := &reactorPool{
-		shards: make([]*reactorShard, 0, n),
+		shards:     make([]*reactorShard, 0, n),
+		pinCores:   pinCores,
+		useIOUring: useIOUring,
 	}
-	for range n {
+	for i := range n {
 		poller, err := newReactorPoller()
 		if err != nil {
-			p.close()
+			p.cleanupUnstarted()
 			return nil
 		}
 		sh := &reactorShard{
 			pool:      p,
+			shardID:   i,
 			poller:    poller,
-			addCh:     make(chan *reactorConn, reactorQueueCap),
+			addQueue:  coremesh.NewMPSC[*reactorConn](reactorQueueCap),
+			contQueue: coremesh.NewMPSC[func() bool](reactorContQueueCap),
 			connsByFD: make([]*reactorConn, reactorInitialFlatFD),
 			maxFD:     -1,
+		}
+		sh.continuations.Init(reactorContQueueCap)
+		if err := sh.initSlab(); err != nil {
+			_ = poller.close()
+			p.cleanupUnstarted()
+			return nil
 		}
 		p.shards = append(p.shards, sh)
 	}
@@ -123,6 +141,31 @@ func newReactorPool(n int) *reactorPool {
 		go sh.run()
 	}
 	return p
+}
+
+func (p *reactorPool) cleanupUnstarted() {
+	for _, sh := range p.shards {
+		sh.closeSlab()
+		if sh.poller != nil {
+			_ = sh.poller.close()
+		}
+	}
+	p.shards = nil
+}
+
+func (p *reactorPool) shardCount() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.shards)
+}
+
+func (p *reactorPool) shard(idx int) *reactorShard {
+	if p == nil || len(p.shards) == 0 {
+		return nil
+	}
+	n := len(p.shards)
+	return p.shards[((idx%n)+n)%n]
 }
 
 func (p *reactorPool) close() {
@@ -152,7 +195,20 @@ func (p *reactorPool) close() {
 // Returns true when ownership of sess, its Server registry slot, and its
 // Server.wg reference has transferred to the reactor.
 func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
-	if p == nil || p.closed.Load() || sess == nil || sess.server == nil || origConn == nil {
+	if p == nil || len(p.shards) == 0 {
+		return false
+	}
+	idx := int((p.nextShard.Add(1) - 1) % uint64(len(p.shards)))
+	return p.handOffToShard(sess, origConn, idx)
+}
+
+// handOffToShard transfers an authenticated, idle plain *net.TCPConn or
+// *net.UnixConn onto the specified reactor shard (wrapped modulo shard count).
+//
+// Returns true when ownership of sess, its Server registry slot, and its
+// Server.wg reference has transferred to the reactor.
+func (p *reactorPool) handOffToShard(sess *session, origConn net.Conn, shardIdx int) bool {
+	if p == nil || len(p.shards) == 0 || p.closed.Load() || sess == nil || sess.server == nil || origConn == nil {
 		return false
 	}
 	if sess.r == nil || sess.w == nil || sess.r.buffered() != 0 || sess.w.buffered() != 0 {
@@ -204,7 +260,8 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	localAddr := origConn.LocalAddr()
 	remoteAddr := origConn.RemoteAddr()
 
-	shard := p.shards[(p.nextShard.Add(1)-1)%uint64(len(p.shards))]
+	n := len(p.shards)
+	shard := p.shards[((shardIdx%n)+n)%n]
 	rc := &reactorConn{
 		fd:         dupFD,
 		shard:      shard,
@@ -216,10 +273,11 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 		rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
 	}
 
-	// Acquire p.mu.RLock across closed check + transferConnToReactor + enqueue
-	// so p.close() can never exit leaving an orphaned rc in addCh.
+	// Acquire p.mu.RLock across closed check + capacity check +
+	// transferConnToReactor + enqueue so p.close() can never exit leaving an
+	// orphaned rc in addQueue.
 	p.mu.RLock()
-	if p.closed.Load() {
+	if p.closed.Load() || shard.addQueue.Len() >= shard.addQueue.Cap() {
 		p.mu.RUnlock()
 		_ = unix.Close(dupFD)
 		return false
@@ -254,23 +312,134 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 }
 
 type reactorShard struct {
-	pool       *reactorPool
-	poller     *reactorPoller
-	addCh      chan *reactorConn
-	connsByFD  []*reactorConn
-	extra      map[int]*reactorConn
-	fastConns  [reactorSoloMaxConns]*reactorConn
-	connCount  int
-	maxFD      int
-	timedConns int
-	rxBuf      []byte
-	txBuf      []byte
-	waiting    atomic.Bool
+	pool          *reactorPool
+	shardID       int
+	poller        *reactorPoller
+	addQueue      *coremesh.MPSC[*reactorConn]
+	contQueue     *coremesh.MPSC[func() bool]
+	continuations query.ContinuationQueue
+	pendingOLTP   atomic.Uint32
+	slab          *memlife.OffHeapSlab
+	rxHandle      memlife.SlabHandle
+	txHandle      memlife.SlabHandle
+	rxSlab        []byte
+	txSlab        []byte
+	connsByFD     []*reactorConn
+	extra         map[int]*reactorConn
+	fastConns     [reactorSoloMaxConns]*reactorConn
+	connCount     int
+	maxFD         int
+	timedConns    int
+	rxBuf         []byte
+	txBuf         []byte
+	waiting       atomic.Bool
+}
+
+func (sh *reactorShard) initSlab() error {
+	slab, err := memlife.NewOffHeapSlab(memlife.TagScratchLease, reactorScratchSize, 2, false)
+	if err != nil {
+		return err
+	}
+	rxH, rxB, ok1 := slab.Alloc()
+	txH, txB, ok2 := slab.Alloc()
+	if !ok1 || !ok2 {
+		_ = slab.Close()
+		return memlife.ErrClosed
+	}
+	sh.slab = slab
+	sh.rxHandle = rxH
+	sh.txHandle = txH
+	sh.rxSlab = rxB
+	sh.txSlab = txB
+	sh.rxBuf = rxB[:reactorInitialScratchSize]
+	sh.txBuf = txB[:0]
+	return nil
+}
+
+func (sh *reactorShard) closeSlab() {
+	if sh.slab == nil {
+		return
+	}
+	if sh.rxHandle != 0 {
+		_ = sh.slab.Free(sh.rxHandle)
+		sh.rxHandle = 0
+	}
+	if sh.txHandle != 0 {
+		_ = sh.slab.Free(sh.txHandle)
+		sh.txHandle = 0
+	}
+	_ = sh.slab.Close()
+	sh.slab = nil
+	sh.rxSlab = nil
+	sh.txSlab = nil
+	sh.rxBuf = nil
+	sh.txBuf = nil
+}
+
+// PendingOLTPPtr exposes the shard's OLTP-activity flag for cooperative
+// query.CooperativeYield checks.
+func (sh *reactorShard) PendingOLTPPtr() *atomic.Uint32 {
+	if sh == nil {
+		return nil
+	}
+	return &sh.pendingOLTP
+}
+
+// SubmitContinuation enqueues a resumable OLAP step function onto the shard's
+// cooperative continuation queue. It is safe for concurrent use by any
+// goroutine and returns false if step is nil, the shard is closed, or the
+// inbound continuation queue is full.
+func (sh *reactorShard) SubmitContinuation(step func() bool) bool {
+	if sh == nil || step == nil || sh.contQueue == nil {
+		return false
+	}
+	if sh.pool != nil {
+		sh.pool.mu.RLock()
+		if sh.pool.closed.Load() {
+			sh.pool.mu.RUnlock()
+			return false
+		}
+		ok := sh.contQueue.TryPush(step)
+		if ok && sh.waiting.Load() {
+			sh.poller.wake()
+		}
+		sh.pool.mu.RUnlock()
+		return ok
+	}
+	ok := sh.contQueue.TryPush(step)
+	if ok && sh.waiting.Load() && sh.poller != nil {
+		sh.poller.wake()
+	}
+	return ok
+}
+
+func (sh *reactorShard) drainContQueue() {
+	if sh.contQueue == nil {
+		return
+	}
+	avail := sh.continuations.Cap() - sh.continuations.Len()
+	if avail <= 0 {
+		return
+	}
+	sh.contQueue.Drain(avail, func(step func() bool) {
+		sh.continuations.Enqueue(step)
+	})
+}
+
+func (sh *reactorShard) clearContinuations() {
+	if sh.contQueue != nil {
+		sh.contQueue.Drain(0, nil)
+	}
+	sh.continuations = query.ContinuationQueue{}
 }
 
 func (sh *reactorShard) ensureRxBuf() []byte {
 	if sh.rxBuf == nil {
-		sh.rxBuf = make([]byte, reactorInitialScratchSize)
+		if sh.rxSlab != nil {
+			sh.rxBuf = sh.rxSlab[:reactorInitialScratchSize]
+		} else {
+			sh.rxBuf = make([]byte, reactorInitialScratchSize)
+		}
 	}
 	return sh.rxBuf
 }
@@ -278,18 +447,30 @@ func (sh *reactorShard) ensureRxBuf() []byte {
 func (sh *reactorShard) growRxBufIfFull(rn int) {
 	if rn == len(sh.rxBuf) && len(sh.rxBuf) < reactorScratchSize {
 		next := min(len(sh.rxBuf)*2, reactorScratchSize)
-		sh.rxBuf = make([]byte, next)
+		if sh.rxSlab != nil && next <= len(sh.rxSlab) {
+			sh.rxBuf = sh.rxSlab[:next]
+		} else {
+			sh.rxBuf = make([]byte, next)
+		}
 	}
 }
 
 func (sh *reactorShard) ensureTxBuf() []byte {
 	if sh.txBuf == nil {
-		sh.txBuf = make([]byte, 0, reactorInitialScratchSize)
+		if sh.txSlab != nil {
+			sh.txBuf = sh.txSlab[:0]
+		} else {
+			sh.txBuf = make([]byte, 0, reactorInitialScratchSize)
+		}
 	}
 	return sh.txBuf[:0]
 }
 
 func (sh *reactorShard) saveTxBuf(out []byte) {
+	if sh.txSlab != nil {
+		sh.txBuf = sh.txSlab[:0]
+		return
+	}
 	if cap(out) <= reactorRetainedScratchSize {
 		sh.txBuf = out[:0]
 	} else {
@@ -429,15 +610,18 @@ func (sh *reactorShard) closeAllConns() {
 }
 
 func (sh *reactorShard) enqueue(rc *reactorConn) {
-	sh.addCh <- rc
+	if !sh.addQueue.TryPush(rc) {
+		sh.poller.wake()
+		sh.addQueue.PushSpin(rc)
+	}
 	if sh.waiting.Load() {
 		sh.poller.wake()
 	}
 }
 
 // requeue hands a worker's connection back to the shard. Holding p.mu across
-// the closed check keeps it from landing in addCh after the shard has exited,
-// where nothing would finalize it and Server.Close would wait forever.
+// the closed check keeps it from landing in addQueue after the shard has
+// exited, where nothing would finalize it and Server.Close would wait forever.
 func (sh *reactorShard) requeue(rc *reactorConn) {
 	sh.pool.mu.RLock()
 	closed := sh.pool.closed.Load()
@@ -450,26 +634,38 @@ func (sh *reactorShard) requeue(rc *reactorConn) {
 	}
 }
 
-func (sh *reactorShard) drainAddCh() {
-	for {
-		select {
-		case rc := <-sh.addCh:
-			if rc.closed.Load() || sh.pool.closed.Load() {
-				go rc.finalize()
-				continue
-			}
-			sh.attachConn(rc)
-			if rc.txRing != nil && !rc.txRing.IsEmpty() {
-				sh.poller.queueWrite(rc.fd)
-				rc.armed = reactorArmWrite
-			} else {
-				sh.poller.queueRead(rc.fd)
-				rc.armed = reactorArmRead
-			}
-		default:
+func (sh *reactorShard) wakeShard(target *reactorShard) {
+	if target == nil || target == sh || sh.pool == nil {
+		return
+	}
+	sh.pool.mu.RLock()
+	if !sh.pool.closed.Load() {
+		sh.poller.wakeShard(target.poller)
+	}
+	sh.pool.mu.RUnlock()
+}
+
+func (sh *reactorShard) drainAddQueue() bool {
+	if sh.addQueue == nil {
+		return false
+	}
+	attached := false
+	sh.addQueue.Drain(0, func(rc *reactorConn) {
+		if rc.closed.Load() || sh.pool.closed.Load() {
+			go rc.finalize()
 			return
 		}
-	}
+		sh.attachConn(rc)
+		attached = true
+		if rc.txRing != nil && !rc.txRing.IsEmpty() {
+			sh.poller.queueWrite(rc.fd)
+			rc.armed = reactorArmWrite
+		} else {
+			sh.poller.queueRead(rc.fd)
+			rc.armed = reactorArmRead
+		}
+	})
+	return attached
 }
 
 func (sh *reactorShard) nextTimeoutMS() int {
@@ -623,7 +819,7 @@ func (sh *reactorShard) tryFastReadSpin() (rc *reactorConn, data []byte, ok bool
 	deadline := time.Now().Add(budget)
 	for spin := 0; ; spin++ {
 		if spin&reactorSoloSpinCheckMod == 0 {
-			if sh.pool.closed.Load() || len(sh.addCh) > 0 ||
+			if sh.pool.closed.Load() || !sh.addQueue.Empty() || !sh.contQueue.Empty() ||
 				(spin > 0 && !time.Now().Before(deadline)) {
 				return nil, nil, false, false
 			}
@@ -647,20 +843,43 @@ func (sh *reactorShard) tryFastReadSpin() (rc *reactorConn, data []byte, ok bool
 
 func (sh *reactorShard) run() {
 	defer sh.pool.wg.Done()
+	var unlock func()
+	if sh.pool.pinCores {
+		unlock, _, _ = runtimeopt.PinCore(sh.shardID)
+	} else if sh.pool.useIOUring && ioUringSupportedPlatform() {
+		runtime.LockOSThread()
+		unlock = sync.OnceFunc(runtime.UnlockOSThread)
+	}
+	if unlock != nil {
+		defer unlock()
+	}
+	if sh.pool.useIOUring {
+		sh.poller.tryEnableIOUring(sh.shardID)
+	}
 	defer sh.poller.close()
+	defer sh.closeSlab()
+
+	var waitBackoff cpuwait.Backoff
 	spinReady := false
 	for {
-		sh.drainAddCh()
+		attached := sh.drainAddQueue()
+		sh.drainContQueue()
 		if sh.pool.closed.Load() {
 			spinReady = false
+			sh.pendingOLTP.Store(0)
 			sh.closeAllConns()
-			sh.drainAddCh()
-			if sh.connCount == 0 {
+			sh.drainAddQueue()
+			sh.clearContinuations()
+			if sh.connCount == 0 && sh.addQueue.Empty() {
 				return
 			}
 		}
+		if attached {
+			sh.pendingOLTP.Store(1)
+		}
 		if spinReady && sh.connCount > 0 && sh.connCount <= reactorSoloMaxConns &&
-			sh.pool.activeConns.Load() <= reactorSoloMaxConns && len(sh.addCh) == 0 {
+			sh.pool.activeConns.Load() <= reactorSoloMaxConns &&
+			sh.addQueue.Empty() && sh.contQueue.Empty() && sh.continuations.Empty() {
 			rc, data, ok, eof := sh.tryFastReadSpin()
 			if eof {
 				spinReady = false
@@ -671,30 +890,41 @@ func (sh *reactorShard) run() {
 				continue
 			}
 			if ok {
+				sh.pendingOLTP.Store(1)
 				spinReady = sh.processReadData(rc, data)
+				sh.pendingOLTP.Store(0)
 				continue
 			}
 			spinReady = false
 		}
-		var n int
-		var err error
 		timeoutMS := sh.nextTimeoutMS()
+		if !sh.continuations.Empty() {
+			timeoutMS = 0
+		}
 		sh.waiting.Store(true)
-		if len(sh.addCh) > 0 || sh.pool.closed.Load() {
+		if !sh.addQueue.Empty() || !sh.contQueue.Empty() || sh.pool.closed.Load() {
 			sh.waiting.Store(false)
+			waitBackoff.Spin()
 			continue
 		}
-		n, err = sh.poller.wait(timeoutMS)
+		waitBackoff.Reset()
+		n, err := sh.poller.wait(timeoutMS)
 		sh.waiting.Store(false)
 		if err != nil {
+			sh.pendingOLTP.Store(0)
 			sh.closeAllConns()
 			return
 		}
 		spinReady = false
+		hadSocketEvent := false
 		for i := range n {
 			fd, kind := sh.poller.eventAt(i)
 			if kind == reactorEventWake {
 				continue
+			}
+			if !hadSocketEvent {
+				hadSocketEvent = true
+				sh.pendingOLTP.Store(1)
 			}
 			rc := sh.lookupConn(fd)
 			if rc == nil {
@@ -715,6 +945,12 @@ func (sh *reactorShard) run() {
 		}
 		if sh.timedConns > 0 {
 			sh.expireIdle()
+		}
+		if !hadSocketEvent && !sh.continuations.Empty() && sh.addQueue.Empty() && !sh.pool.closed.Load() {
+			sh.pendingOLTP.Store(0)
+			sh.continuations.RunBudget(&sh.pendingOLTP, 1)
+		} else {
+			sh.pendingOLTP.Store(0)
 		}
 	}
 }
@@ -784,9 +1020,13 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 			go rc.finalize()
 			return false
 		}
-		data = rc.rxRing.DrainInto(sh.rxBuf[:0])
-		if cap(data) <= reactorScratchSize {
-			sh.rxBuf = data[:cap(data)]
+		if sh.rxSlab != nil {
+			data = rc.rxRing.DrainInto(sh.rxSlab[:0])
+		} else {
+			data = rc.rxRing.DrainInto(sh.rxBuf[:0])
+			if cap(data) <= reactorScratchSize {
+				sh.rxBuf = data[:cap(data)]
+			}
 		}
 	} else {
 		rn, rerr := unix.Read(rc.fd, rxBuf)
