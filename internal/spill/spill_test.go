@@ -141,6 +141,9 @@ func TestWriteFailurePoisons(t *testing.T) {
 	log := NewLog(f)
 	writeHook = func(*fileHandle, []byte, int64) (int, error) { return 0, errors.New("disk full") }
 	_, err := log.Append([]byte("x"))
+	if err == nil {
+		err = log.Flush()
+	}
 	writeHook = nil
 	if err == nil {
 		t.Fatal("the failed write succeeded")

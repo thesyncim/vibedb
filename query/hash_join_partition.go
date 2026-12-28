@@ -6,7 +6,6 @@ import (
 	"hash/maphash"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/spill"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -17,16 +16,25 @@ func (h *hashJoin) createFile() error {
 	if h.file != nil {
 		return nil
 	}
-	f, err := spill.Create(h.budget.dir)
-	if err != nil {
+	if err := h.spillFile.Create(h.budget.dir); err != nil {
 		return err
 	}
-	h.file, h.log, h.chain = f, spill.NewLog(f), spill.NewArray(f, hashJoinChainRecord)
-	h.routes = make([]hashJoinRoute, hashJoinFanout)
+	h.spillLog.Reset(&h.spillFile)
+	h.spillArr.Reset(&h.spillFile, hashJoinChainRecord)
+	h.file, h.log, h.chain = &h.spillFile, &h.spillLog, &h.spillArr
+	if cap(h.routes) < hashJoinFanout {
+		h.routes = make([]hashJoinRoute, hashJoinFanout)
+	} else {
+		h.routes = h.routes[:hashJoinFanout]
+	}
 	if cap(h.pending) < hashJoinFanout {
 		h.pending = make([]hashJoinPair, 0, hashJoinFanout)
 	}
-	routeSlab := make([]byte, hashJoinFanout*h.block)
+	needSlab := hashJoinFanout * h.block
+	if cap(h.routeSlab) < needSlab {
+		h.routeSlab = make([]byte, needSlab)
+	}
+	routeSlab := h.routeSlab[:needSlab]
 	for i := range h.routes {
 		off := i * h.block
 		h.routes[i].buf = routeSlab[off : off : off+h.block]
@@ -39,37 +47,91 @@ func (h *hashJoin) compileKeys() error {
 	for i := range h.seeds {
 		h.seeds[i] = maphash.MakeSeed()
 	}
-	nKeys := len(h.plan.tree.From[1].On.Keys)
-	if cap(h.keys[0]) < nKeys {
-		h.keys[0] = make([]vibejson.CompiledPointer, 0, nKeys)
-		h.keys[1] = make([]vibejson.CompiledPointer, 0, nKeys)
-		h.kinds[0] = make([]uint8, 0, nKeys)
-		h.kinds[1] = make([]uint8, 0, nKeys)
+	onKeys := h.plan.tree.From[1].On.Keys
+	var want [2]int
+	for _, key := range onKeys {
+		want[key.Left.Source]++
+		want[key.Right.Source]++
 	}
-	for _, key := range h.plan.tree.From[1].On.Keys {
+	if len(h.keys[0]) == want[0] && len(h.keys[1]) == want[1] &&
+		len(h.keyPaths[0]) == want[0] && len(h.keyPaths[1]) == want[1] {
+		matched := true
+		var idx [2]int
+		for _, key := range onKeys {
+			for _, path := range [2]*sqlast.PathExpr{key.Left, key.Right} {
+				s := path.Source
+				tmp := appendJSONPointer(h.key[:0], path.Segments)
+				h.key = tmp
+				if string(tmp) != h.keyPaths[s][idx[s]] {
+					matched = false
+					break
+				}
+				idx[s]++
+			}
+			if !matched {
+				break
+			}
+		}
+		if matched {
+			if cap(h.kinds[0]) < want[0] {
+				h.kinds[0] = make([]uint8, want[0])
+			} else {
+				h.kinds[0] = h.kinds[0][:want[0]]
+				clear(h.kinds[0])
+			}
+			if cap(h.kinds[1]) < want[1] {
+				h.kinds[1] = make([]uint8, want[1])
+			} else {
+				h.kinds[1] = h.kinds[1][:want[1]]
+				clear(h.kinds[1])
+			}
+			return nil
+		}
+	}
+	h.keys[0], h.keys[1] = h.keys[0][:0], h.keys[1][:0]
+	h.keyPaths[0], h.keyPaths[1] = h.keyPaths[0][:0], h.keyPaths[1][:0]
+	h.kinds[0], h.kinds[1] = h.kinds[0][:0], h.kinds[1][:0]
+	for _, key := range onKeys {
 		for _, path := range [2]*sqlast.PathExpr{key.Left, key.Right} {
-			pointer, err := vibejson.CompilePointer(jsonPointer(path.Segments))
+			tmp := appendJSONPointer(h.key[:0], path.Segments)
+			h.key = tmp
+			ptrStr := string(tmp)
+			pointer, err := vibejson.CompilePointer(ptrStr)
 			if err != nil {
+				h.keys[0], h.keys[1] = h.keys[0][:0], h.keys[1][:0]
+				h.keyPaths[0], h.keyPaths[1] = h.keyPaths[0][:0], h.keyPaths[1][:0]
+				h.kinds[0], h.kinds[1] = h.kinds[0][:0], h.kinds[1][:0]
 				return err
 			}
-			h.keys[path.Source] = append(h.keys[path.Source], pointer)
-			h.kinds[path.Source] = append(h.kinds[path.Source], 0)
+			s := path.Source
+			h.keys[s] = append(h.keys[s], pointer)
+			h.keyPaths[s] = append(h.keyPaths[s], ptrStr)
+			h.kinds[s] = append(h.kinds[s], 0)
 		}
 	}
 	return nil
 }
 
-func jsonPointer(segments []sqlast.Segment) string {
-	var b strings.Builder
+func appendJSONPointer(dst []byte, segments []sqlast.Segment) []byte {
 	for _, seg := range segments {
+		dst = append(dst, '/')
 		if seg.IsIndex {
-			b.WriteByte('/')
-			b.WriteString(strconv.Itoa(seg.Index))
+			dst = strconv.AppendInt(dst, int64(seg.Index), 10)
 			continue
 		}
-		b.WriteString(colPointer(seg.Key))
+		key := seg.Key
+		for i := range len(key) {
+			switch key[i] {
+			case '~':
+				dst = append(dst, '~', '0')
+			case '/':
+				dst = append(dst, '~', '1')
+			default:
+				dst = append(dst, key[i])
+			}
+		}
 	}
-	return b.String()
+	return dst
 }
 
 // hash hashes the canonical form of a row's key. Values that compare equal
@@ -330,6 +392,12 @@ func (h *hashJoin) flush() error {
 				return err
 			}
 		}
+	}
+	if err := h.log.Flush(); err != nil {
+		return err
+	}
+	if err := h.chain.Flush(); err != nil {
+		return err
 	}
 	return h.file.Err()
 }
