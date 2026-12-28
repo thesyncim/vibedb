@@ -630,10 +630,10 @@ func TestTransactionConflictClockIsHardBounded(t *testing.T) {
 	old := clock.begin()
 	for i := 0; i <= txConflictHistoryKeys; i++ {
 		clock.recordKeys([]string{fmt.Sprintf("key-%d", i)})
-		if len(clock.writes) > txConflictHistoryKeys {
+		if len(clock.clock.Writes) > txConflictHistoryKeys {
 			t.Fatalf(
 				"conflict history grew to %d keys, limit %d",
-				len(clock.writes), txConflictHistoryKeys,
+				len(clock.clock.Writes), txConflictHistoryKeys,
 			)
 		}
 	}
@@ -656,14 +656,14 @@ func TestTransactionConflictClockIsHardBounded(t *testing.T) {
 		)
 	}
 	clock.finish(old)
-	if len(clock.writes) != 1 {
-		t.Fatalf("history after doomed transaction finished = %d, want 1", len(clock.writes))
+	if len(clock.clock.Writes) != 1 {
+		t.Fatalf("history after doomed transaction finished = %d, want 1", len(clock.clock.Writes))
 	}
 	clock.finish(afterOverflow)
-	if clock.writes != nil || clock.active != nil {
+	if clock.clock.Writes != nil || clock.clock.Active != nil {
 		t.Fatalf(
 			"last transaction retained history: writes %d active %d",
-			len(clock.writes), len(clock.active),
+			len(clock.clock.Writes), len(clock.clock.Active),
 		)
 	}
 }
@@ -681,9 +681,9 @@ func TestTransactionConflictClockInactiveWriteIsAllocationFree(t *testing.T) {
 	}); allocations != 0 {
 		t.Fatalf("inactive clock write allocations = %.2f", allocations)
 	}
-	if clock.observe() <= before || clock.writes != nil || clock.active != nil {
+	if clock.observe() <= before || clock.clock.Writes != nil || clock.clock.Active != nil {
 		t.Fatalf("inactive clock = revision %d writes %v active %v",
-			clock.observe(), clock.writes, clock.active)
+			clock.observe(), clock.clock.Writes, clock.clock.Active)
 	}
 	active := clock.begin()
 	if clock.recordWriteIfNoActive() {

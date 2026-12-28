@@ -101,7 +101,7 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 
 	// Pre-compile any default parameter expressions.
 	if fn.minArgs < fn.maxArgs {
-		fn.defaults = make([]*CompiledFunc, len(norm.Params))
+		fn.defaults = make([]CompiledFunc, len(norm.Params))
 		for i, param := range norm.Params {
 			if !param.HasDefault {
 				continue
@@ -117,7 +117,7 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 			if err != nil {
 				return nil, fmt.Errorf("%w: parameter %d default expression: %v", ErrCompile, i+1, err)
 			}
-			fn.defaults[i] = defFn
+			fn.defaults[i] = *defFn
 		}
 	}
 
@@ -192,7 +192,7 @@ func (c *compiler) addBytesConst(s string) uint32 {
 
 func (c *compiler) addRegexConst(re *compiledRegex) uint32 {
 	idx := uint32(len(c.fn.regexes))
-	c.fn.regexes = append(c.fn.regexes, re)
+	c.fn.regexes = append(c.fn.regexes, *re)
 	return idx
 }
 

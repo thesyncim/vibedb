@@ -82,6 +82,11 @@ func (e *rowLockEntry) removeHolder(owner *tx) bool {
 	return true
 }
 
+type rowLockWaiter struct {
+	owner    *tx
+	blockers []*tx
+}
+
 // rowLockTable coordinates PostgreSQL SELECT ... FOR UPDATE / NO KEY UPDATE /
 // SHARE / KEY SHARE row locks across concurrent transactions. Its mutex is
 // never held while waiting on a conflicting lock, and every transaction
@@ -91,7 +96,32 @@ type rowLockTable struct {
 	index   *bytemap.Table[uint32]
 	slots   []rowLockEntry
 	free    []uint32
-	waiters map[*tx][]*tx // lazily allocated only when a transaction blocks
+	waiters []rowLockWaiter // lazily populated only when a transaction blocks
+}
+
+func (rl *rowLockTable) setWaiterLocked(owner *tx, blockers []*tx) {
+	if idx := int(owner.waiterIdx) - 1; idx >= 0 {
+		rl.waiters[idx].blockers = blockers
+		return
+	}
+	rl.waiters = append(rl.waiters, rowLockWaiter{owner: owner, blockers: blockers})
+	owner.waiterIdx = int32(len(rl.waiters))
+}
+
+func (rl *rowLockTable) removeWaiterLocked(owner *tx) {
+	idx := int(owner.waiterIdx) - 1
+	if idx < 0 {
+		return
+	}
+	last := len(rl.waiters) - 1
+	if idx != last {
+		moved := rl.waiters[last]
+		rl.waiters[idx] = moved
+		moved.owner.waiterIdx = int32(idx + 1)
+	}
+	rl.waiters[last] = rowLockWaiter{}
+	rl.waiters = rl.waiters[:last]
+	owner.waiterIdx = 0
 }
 
 // hasWaitCycleLocked reports whether adding an edge from owner to each tx in
@@ -102,9 +132,13 @@ func (rl *rowLockTable) hasWaitCycleLocked(owner *tx, blockers []*tx) bool {
 	}
 	var stackBuf [8]*tx
 	stack := append(stackBuf[:0], blockers...)
-	var visitedBuf [8]*tx
-	visited := visitedBuf[:0]
-	var visitedMap map[*tx]struct{}
+	var visitedBuf [16]bool
+	var visited []bool
+	if len(rl.waiters) <= len(visitedBuf) {
+		visited = visitedBuf[:len(rl.waiters)]
+	} else {
+		visited = make([]bool, len(rl.waiters))
+	}
 
 	for len(stack) > 0 {
 		curr := stack[len(stack)-1]
@@ -112,33 +146,12 @@ func (rl *rowLockTable) hasWaitCycleLocked(owner *tx, blockers []*tx) bool {
 		if curr == owner {
 			return true
 		}
-		if visitedMap != nil {
-			if _, seen := visitedMap[curr]; seen {
-				continue
-			}
-			visitedMap[curr] = struct{}{}
-		} else {
-			seen := false
-			for _, v := range visited {
-				if v == curr {
-					seen = true
-					break
-				}
-			}
-			if seen {
-				continue
-			}
-			if len(visited) < len(visitedBuf) {
-				visited = append(visited, curr)
-			} else {
-				visitedMap = make(map[*tx]struct{}, len(visited)+8)
-				for _, v := range visited {
-					visitedMap[v] = struct{}{}
-				}
-				visitedMap[curr] = struct{}{}
-			}
+		wi := int(curr.waiterIdx) - 1
+		if wi < 0 || visited[wi] {
+			continue
 		}
-		if nexts := rl.waiters[curr]; len(nexts) > 0 {
+		visited[wi] = true
+		if nexts := rl.waiters[wi].blockers; len(nexts) > 0 {
 			stack = append(stack, nexts...)
 		}
 	}
@@ -204,7 +217,7 @@ func (rl *rowLockTable) acquire(
 	for {
 		rl.mu.Lock()
 		if waiting {
-			delete(rl.waiters, owner)
+			rl.removeWaiterLocked(owner)
 			waiting = false
 		}
 		if err := ctx.Err(); err != nil {
@@ -260,10 +273,7 @@ func (rl *rowLockTable) acquire(
 				Detail: fmt.Sprintf("table %q key %q", table, pk),
 			}
 		}
-		if rl.waiters == nil {
-			rl.waiters = make(map[*tx][]*tx)
-		}
-		rl.waiters[owner] = blockers
+		rl.setWaiterLocked(owner, blockers)
 		waiting = true
 		if entry.waitCh == nil {
 			entry.waitCh = make(chan struct{})
@@ -276,7 +286,7 @@ func (rl *rowLockTable) acquire(
 			waited = true
 		case <-ctx.Done():
 			rl.mu.Lock()
-			delete(rl.waiters, owner)
+			rl.removeWaiterLocked(owner)
 			rl.mu.Unlock()
 			return false, waited, false, ctx.Err()
 		}

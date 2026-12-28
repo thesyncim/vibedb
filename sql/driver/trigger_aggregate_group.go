@@ -16,6 +16,7 @@ import (
 // Flat accumulator runs preserve first-seen order.
 type transitionGroups struct {
 	width               int
+	seeded              bool
 	seed                maphash.Seed
 	buckets             []uint32 // power-of-2; 0 = empty, else 1-based index into entries
 	entries             []transitionGroupEntry
@@ -45,8 +46,9 @@ func (a *TransitionAggregates) resetGroups() {
 		return
 	}
 	bytes, slots, entries := 0, 0, 0
-	for _, g := range a.groups {
-		if g == nil {
+	for i := range a.groups {
+		g := &a.groups[i]
+		if !g.seeded {
 			continue
 		}
 		bytes += cap(g.arena) + cap(g.scratch) + cap(g.raw)
@@ -69,12 +71,14 @@ func (a *TransitionAggregates) resetGroups() {
 
 func (a *TransitionAggregates) groupSet(start int) *transitionGroups {
 	if start >= len(a.groups) {
-		a.groups = append(a.groups, make([]*transitionGroups, start+1-len(a.groups))...)
+		a.groups = append(a.groups, make([]transitionGroups, start+1-len(a.groups))...)
 	}
-	if a.groups[start] == nil {
-		a.groups[start] = &transitionGroups{seed: maphash.MakeSeed()}
+	g := &a.groups[start]
+	if !g.seeded {
+		g.seed = maphash.MakeSeed()
+		g.seeded = true
 	}
-	return a.groups[start]
+	return g
 }
 
 func (g *transitionGroups) growBuckets() {

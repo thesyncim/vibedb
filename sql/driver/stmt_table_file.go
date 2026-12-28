@@ -139,7 +139,7 @@ func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, er
 	defer a.claims.Release(maxRetainedAccessBytes)
 	n, bytes, taken := 0, 0, error(nil)
 	pgftsEntries := a.c.db.pgftsIdx.tableEntries(a.name)
-	pgftsUnchanged := len(pgftsEntries) != 0 && c.Len() != 0
+	pgftsUnchanged := pgftsEntries.len() != 0 && c.Len() != 0
 	for ; n < c.Len(); n++ {
 		oldKey, oldDoc := c.Old(n)
 		key, document := c.New(n)

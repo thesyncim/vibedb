@@ -36,19 +36,19 @@ func TestDriverRCUZeroAllocs(t *testing.T) {
 		if !rr.hasIndexName("idx_orders_span") || !rr.hasTableEntries("orders") {
 			t.Fatal("range miss")
 		}
-		if len(rr.tableEntries("orders")) != 1 || rr.lookupGiST("orders", "/span") != re {
+		if rr.tableEntries("orders").len() != 1 || rr.lookupGiST("orders", "/span") != re {
 			t.Fatal("range lookup mismatch")
 		}
 		if emptyRR.hasTableEntries("orders") {
 			t.Fatal("empty range hit")
 		}
-		if !hr.hasTableIndexes("docs") || len(hr.tableEntries("docs")) != 1 || hr.lookupForQuery("docs", "/vec", 0) != he {
+		if !hr.hasTableIndexes("docs") || hr.tableEntries("docs").len() != 1 || hr.lookupForQuery("docs", "/vec", 0) != he {
 			t.Fatal("hnsw lookup mismatch")
 		}
 		if emptyHR.hasTableIndexes("docs") {
 			t.Fatal("empty hnsw hit")
 		}
-		if !pr.hasIndexName("idx_posts_fts") || !pr.hasTableIndexes("posts") || len(pr.tableEntries("posts")) != 1 || pr.lookup("posts", "/body") != pe {
+		if !pr.hasIndexName("idx_posts_fts") || !pr.hasTableIndexes("posts") || pr.tableEntries("posts").len() != 1 || pr.lookup("posts", "/body") != pe {
 			t.Fatal("pgfts lookup mismatch")
 		}
 		if emptyPR.hasTableIndexes("posts") {
@@ -135,7 +135,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				rr.mu.RLock()
-				sink += len(rr.tableEntriesLocked("orders"))
+				sink += rr.tableEntriesLocked("orders").len()
 				rr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -151,7 +151,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				sink += len(rr.tableEntries("orders"))
+				sink += rr.tableEntries("orders").len()
 			}
 			if iters > 0 && sink == 0 {
 				b.Fatal("empty sink")
@@ -167,7 +167,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				hr.mu.RLock()
-				sink += len(hr.tableEntriesLocked("docs"))
+				sink += hr.tableEntriesLocked("docs").len()
 				hr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -183,7 +183,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				sink += len(hr.tableEntries("docs"))
+				sink += hr.tableEntries("docs").len()
 			}
 			if iters > 0 && sink == 0 {
 				b.Fatal("empty sink")
@@ -199,7 +199,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				pr.mu.RLock()
-				sink += len(pr.tableEntriesLocked("posts"))
+				sink += pr.tableEntriesLocked("posts").len()
 				pr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -215,7 +215,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				sink += len(pr.tableEntries("posts"))
+				sink += pr.tableEntries("posts").len()
 			}
 			if iters > 0 && sink == 0 {
 				b.Fatal("empty sink")

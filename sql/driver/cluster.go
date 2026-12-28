@@ -18,7 +18,7 @@ import (
 type clusterRouting struct {
 	config     distribution.ClusterConfig
 	bindingIdx bytemap.Table[uint32]
-	bindings   []*placementBinding
+	bindings   []placementBinding
 }
 
 // newClusterRouting compiles one placement binding per placed table from an
@@ -27,7 +27,7 @@ type clusterRouting struct {
 func newClusterRouting(cfg distribution.ClusterConfig) (*clusterRouting, error) {
 	routing := &clusterRouting{
 		config:   cfg,
-		bindings: make([]*placementBinding, 0, len(cfg.Placements)),
+		bindings: make([]placementBinding, 0, len(cfg.Placements)),
 	}
 	routing.bindingIdx.Reserve(len(cfg.Placements))
 	for i := range cfg.Placements {
@@ -55,7 +55,7 @@ func (cr *clusterRouting) binding(table string) *placementBinding {
 	if !ok {
 		return nil
 	}
-	return cr.bindings[idx]
+	return &cr.bindings[idx]
 }
 
 // validateOpenedSchema enforces the uniqueness-locality invariant for every

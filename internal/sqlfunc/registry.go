@@ -31,12 +31,12 @@ type funcRange struct {
 type sqlfuncGroup struct {
 	schema string
 	name   string
-	fns    []*CompiledFunc // sorted by maxArgs
+	fns    []CompiledFunc // sorted by maxArgs
 }
 
 type sqlfuncRegistrySnap struct {
 	byName bytemap.Table[funcRange]
-	funcs  []*CompiledFunc
+	funcs  []CompiledFunc
 	count  int
 }
 
@@ -106,7 +106,7 @@ func (r *Registry) publishLocked() {
 		r.snap.Store(nil)
 		return
 	}
-	funcs := make([]*CompiledFunc, 0, total)
+	funcs := make([]CompiledFunc, 0, total)
 	snap := &sqlfuncRegistrySnap{
 		funcs: funcs,
 		count: total,
@@ -164,17 +164,17 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 
 	if gIdx, ok := r.index.Get(key); ok {
 		g := &r.groups[gIdx]
-		for i, existing := range g.fns {
-			if existing.maxArgs == fn.maxArgs {
+		for i := range g.fns {
+			if g.fns[i].maxArgs == fn.maxArgs {
 				if !spec.OrReplace {
 					return nil, fmt.Errorf("%w: %s(%d args)", ErrFunctionExists, fn.spec.QualifiedName(), fn.maxArgs)
 				}
-				g.fns[i] = fn
+				g.fns[i] = *fn
 				r.publishLocked()
 				return fn, nil
 			}
 		}
-		g.fns = append(g.fns, fn)
+		g.fns = append(g.fns, *fn)
 		sortFuncsByArity(g.fns)
 		r.publishLocked()
 		return fn, nil
@@ -184,7 +184,7 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 	r.groups = append(r.groups, sqlfuncGroup{
 		schema: fn.spec.Schema,
 		name:   fn.spec.Name,
-		fns:    []*CompiledFunc{fn},
+		fns:    []CompiledFunc{*fn},
 	})
 	r.index.Put(key, gIdx)
 	r.publishLocked()
@@ -249,9 +249,12 @@ func (r *Registry) DropIfExists(name string, arity int) bool {
 
 	g := &r.groups[gIdx]
 	found := false
-	for i, fn := range g.fns {
-		if fn.maxArgs == arity {
-			g.fns = append(g.fns[:i], g.fns[i+1:]...)
+	for i := range g.fns {
+		if g.fns[i].maxArgs == arity {
+			last := len(g.fns) - 1
+			copy(g.fns[i:], g.fns[i+1:])
+			g.fns[last] = CompiledFunc{}
+			g.fns = g.fns[:last]
 			found = true
 			break
 		}
@@ -296,7 +299,7 @@ func (r *Registry) lookupKey(key []byte, arity int) (*CompiledFunc, bool) {
 		return nil, false
 	}
 	if rng.end-rng.start == 1 {
-		fn := snap.funcs[rng.start]
+		fn := &snap.funcs[rng.start]
 		if arity >= fn.minArgs && arity <= fn.maxArgs {
 			return fn, true
 		}
@@ -304,7 +307,7 @@ func (r *Registry) lookupKey(key []byte, arity int) (*CompiledFunc, bool) {
 	}
 	var defMatch *CompiledFunc
 	for i := rng.start; i < rng.end; i++ {
-		cand := snap.funcs[i]
+		cand := &snap.funcs[i]
 		if cand.maxArgs == arity {
 			return cand, true
 		}
@@ -336,8 +339,8 @@ func (r *Registry) List() []FuncSpec {
 		return []FuncSpec{}
 	}
 	specs := make([]FuncSpec, 0, len(snap.funcs))
-	for _, fn := range snap.funcs {
-		specs = append(specs, fn.Spec())
+	for i := range snap.funcs {
+		specs = append(specs, snap.funcs[i].Spec())
 	}
 
 	slices.SortFunc(specs, func(a, b FuncSpec) int {
@@ -445,18 +448,18 @@ func (r *Registry) Load(path string) error {
 		key := encodeFuncKey(keyBuf[:], fn.spec.Schema, fn.spec.Name)
 		if gIdx, ok := newIndex.Get(key); ok {
 			g := &newGroups[gIdx]
-			for _, existing := range g.fns {
-				if existing.maxArgs == fn.maxArgs {
+			for i := range g.fns {
+				if g.fns[i].maxArgs == fn.maxArgs {
 					return fmt.Errorf("%w: duplicate overload %s(%d args) in snapshot", ErrFunctionExists, fn.spec.QualifiedName(), fn.maxArgs)
 				}
 			}
-			g.fns = append(g.fns, fn)
+			g.fns = append(g.fns, *fn)
 		} else {
 			gIdx := uint32(len(newGroups))
 			newGroups = append(newGroups, sqlfuncGroup{
 				schema: fn.spec.Schema,
 				name:   fn.spec.Name,
-				fns:    []*CompiledFunc{fn},
+				fns:    []CompiledFunc{*fn},
 			})
 			newIndex.Put(key, gIdx)
 		}
@@ -476,17 +479,17 @@ func (r *Registry) Load(path string) error {
 	return nil
 }
 
-func sortFuncsByArity(fns []*CompiledFunc) {
-	slices.SortFunc(fns, func(a, b *CompiledFunc) int {
+func sortFuncsByArity(fns []CompiledFunc) {
+	slices.SortFunc(fns, func(a, b CompiledFunc) int {
 		return cmp.Compare(a.maxArgs, b.maxArgs)
 	})
 }
 
 func (fn *CompiledFunc) attachRegistry(r *Registry) {
 	fn.reg = r
-	for _, def := range fn.defaults {
-		if def != nil {
-			def.reg = r
+	for i := range fn.defaults {
+		if fn.defaults[i].spec.Name != "" {
+			fn.defaults[i].reg = r
 		}
 	}
 }

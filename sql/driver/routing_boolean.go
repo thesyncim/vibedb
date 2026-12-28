@@ -7,7 +7,7 @@ import (
 
 type booleanConstraintProgram struct {
 	union    bool
-	children []*ConstraintProgram
+	children []ConstraintProgram
 }
 
 func containsRoutingDisjunction(e *sqlast.Expr) bool {
@@ -31,16 +31,16 @@ func compileBooleanConstraints(columns []string, e *sqlast.Expr) *booleanConstra
 	if containsRuntimeSQLPathComparison(e) || !containsRoutingDisjunction(e) {
 		return nil
 	}
-	node := &booleanConstraintProgram{union: e.Kind == sqlast.ExprOr}
-	for _, kid := range e.Kids {
-		node.children = append(node.children, CompileConstraintProgram(columns, kid))
+	node := &booleanConstraintProgram{union: e.Kind == sqlast.ExprOr, children: make([]ConstraintProgram, len(e.Kids))}
+	for i, kid := range e.Kids {
+		node.children[i] = *CompileConstraintProgram(columns, kid)
 	}
 	return node
 }
 func (p *booleanConstraintProgram) bind(args []any) (distribution.BoundConstraints, error) {
 	var result distribution.BoundConstraints
-	for _, kid := range p.children {
-		child, err := kid.Bind(args)
+	for i := range p.children {
+		child, err := p.children[i].Bind(args)
 		if err != nil {
 			return nil, err
 		}

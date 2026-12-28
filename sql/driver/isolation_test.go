@@ -149,7 +149,7 @@ func TestReadCommittedCapturesOnlyStatementDependencies(t *testing.T) {
 	}
 	transaction.conn.db.mu.RLock()
 	for name, table := range transaction.conn.db.tables.all {
-		if len(table.conflicts.active) != 0 {
+		if table.conflicts.activeCount != 0 {
 			transaction.conn.db.mu.RUnlock()
 			t.Fatalf("READ COMMITTED BEGIN registered conflict clock for %s", name)
 		}
@@ -175,7 +175,7 @@ func TestReadCommittedCapturesOnlyStatementDependencies(t *testing.T) {
 		if name == "docs_000" {
 			want = 1
 		}
-		if got := len(table.conflicts.active); got != want {
+		if got := table.conflicts.activeCount; got != want {
 			t.Fatalf("active conflict registrations for %s = %d, want %d",
 				name, got, want)
 		}

@@ -24,14 +24,18 @@ type rangeIndexEntry struct{}
 type rangeRegistry struct{}
 type rangeQueryPlan struct{}
 
-func (r *rangeRegistry) hasIndexName(_ string) bool                { return false }
-func (r *rangeRegistry) hasTableEntries(_ string) bool             { return false }
-func (r *rangeRegistry) hasExcludes(_ string) bool                 { return false }
-func (r *rangeRegistry) tableEntries(_ string) []*rangeIndexEntry  { return nil }
-func (r *rangeRegistry) tableHasDirtyColumn(_, _ string) bool      { return false }
-func (r *rangeRegistry) tableExcludes(_ string) []*rangeIndexEntry { return nil }
-func (r *rangeRegistry) lookupGiST(_, _ string) *rangeIndexEntry   { return nil }
-func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta           { return nil }
+func (r *rangeRegistry) hasIndexName(_ string) bool    { return false }
+func (r *rangeRegistry) hasTableEntries(_ string) bool { return false }
+func (r *rangeRegistry) hasExcludes(_ string) bool     { return false }
+func (r *rangeRegistry) tableEntries(_ string) sidecarEntrySlice[rangeIndexEntry] {
+	return sidecarEntrySlice[rangeIndexEntry]{}
+}
+func (r *rangeRegistry) tableHasDirtyColumn(_, _ string) bool { return false }
+func (r *rangeRegistry) tableExcludes(_ string) sidecarEntrySlice[rangeIndexEntry] {
+	return sidecarEntrySlice[rangeIndexEntry]{}
+}
+func (r *rangeRegistry) lookupGiST(_, _ string) *rangeIndexEntry { return nil }
+func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta         { return nil }
 
 func (d *database) rangeRegistryLocked() (*rangeRegistry, error) { return nil, nil }
 func (d *database) flushRangeIndexesLocked() error               { return nil }

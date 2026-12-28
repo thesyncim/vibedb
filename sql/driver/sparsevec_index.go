@@ -85,9 +85,9 @@ func (r *sparseRegistry) hasTableIndexes(tableName string) bool {
 	return r.snap.Load().findTable(tableName) != nil
 }
 
-func (r *sparseRegistry) tableEntries(tableName string) []*sparseIndexEntry {
+func (r *sparseRegistry) tableEntries(tableName string) sidecarEntrySlice[sparseIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[sparseIndexEntry]{}
 	}
 	return r.snap.Load().tableEntries(tableName)
 }
@@ -96,7 +96,9 @@ func (r *sparseRegistry) lookup(tableName, colPath string) *sparseIndexEntry {
 	if r == nil {
 		return nil
 	}
-	for _, e := range r.snap.Load().tableEntries(tableName) {
+	entries := r.snap.Load().tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.ColumnPath == colPath {
 			return e
 		}
@@ -518,7 +520,9 @@ func (d *database) sparseOnPutSeedsLocked(tableName string, t *table, seeds []se
 	if d.sparseIdx == nil || len(seeds) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
+	entries := d.sparseIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
@@ -532,7 +536,9 @@ func (d *database) sparseOnDeleteKeysLocked(tableName string, t *table, keys []s
 	if d.sparseIdx == nil || len(keys) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
+	entries := d.sparseIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
@@ -546,7 +552,9 @@ func (d *database) sparseOnTxTableCommitLocked(tableName string, t *table, state
 	if d.sparseIdx == nil || state == nil || !d.sparseIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
+	entries := d.sparseIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if state.truncated {
 			_ = d.rebuildSparseEntryLocked(e, t)
 			e.mu.Lock()
@@ -577,7 +585,9 @@ func (d *database) sparseOnFKEditsLocked(tableName string, t *table, tp *fkTable
 	if d.sparseIdx == nil || tp == nil || len(tp.edits) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
+	entries := d.sparseIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range tp.edits {
 			ed := &tp.edits[i]
@@ -604,7 +614,9 @@ func (d *database) sparseOnTruncateTableLocked(tableName string, t *table) {
 	if t != nil && t.collection != nil {
 		tableGen = t.collection.Generation()
 	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
+	entries := d.sparseIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
@@ -629,7 +641,8 @@ func (d *database) sparseOnDropTableLocked(tableName string) {
 		return
 	}
 	entries := d.sparseIdx.tableEntries(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		d.sparseIdx.removeEntry(e.meta.Name)
 		_ = os.Remove(e.vspvPath)
 		_ = os.Remove(e.mapPath)

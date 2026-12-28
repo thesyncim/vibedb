@@ -120,7 +120,7 @@ func (c *conn) prepareSimpleMultiInsert(ctx context.Context, sc *simpleMultiInse
 		return plan, true, err
 	}
 	pgftsEntries := d.pgftsIdx.tableEntries(tableName)
-	hasPGFTS := len(pgftsEntries) > 0
+	hasPGFTS := pgftsEntries.len() > 0
 	idxTSVColPath, idxTSVColPos := findSimpleMultiInsertPGFTS(pgftsEntries, sc, nCols)
 	d.mu.RUnlock()
 
@@ -138,8 +138,9 @@ func (c *conn) prepareSimpleMultiInsert(ctx context.Context, sc *simpleMultiInse
 	}, true, nil
 }
 
-func findSimpleMultiInsertPGFTS(pgftsEntries []*pgftsIndexEntry, sc *simpleMultiInsertScratch, nCols int) (string, int) {
-	for _, e := range pgftsEntries {
+func findSimpleMultiInsertPGFTS(pgftsEntries sidecarEntrySlice[pgftsIndexEntry], sc *simpleMultiInsertScratch, nCols int) (string, int) {
+	for i := range pgftsEntries.len() {
+		e := pgftsEntries.at(i)
 		p := e.meta.ColumnPath
 		if sc.hasGen && p == sc.genColPath {
 			return p, -1

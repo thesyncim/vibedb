@@ -690,8 +690,9 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		}
 		// Selective index diffing: only mark PGFTS dirty if a SET column matches
 		// an indexed column path.
-		if !pgftsDirty && len(pgftsEntries) != 0 {
-			for _, e := range pgftsEntries {
+		if !pgftsDirty && pgftsEntries.len() != 0 {
+			for i := range pgftsEntries.len() {
+				e := pgftsEntries.at(i)
 				p := e.meta.ColumnPath
 				if len(p) == len(colName)+1 && p[0] == '/' && p[1:] == colName {
 					pgftsDirty = true
