@@ -123,6 +123,10 @@ func (d *BP128DeltaOverlay) countExactInto(q *TSQuery, sc *BP128Scratch) int64 {
 	return count
 }
 
+func (q *TSQuery) supportsDeltaSearch() bool {
+	return SupportsExactBP128Query(q) && q.requiresPositiveMatch(q.Root, false)
+}
+
 // CountExactWithDeltaInto returns the exact live count of documents matching q
 // across the immutable base BP128Index and incremental BP128DeltaOverlay.
 // Warm calls execute with 0 B/op, 0 allocs/op.
@@ -136,12 +140,13 @@ func CountExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q *TSQu
 	if q == nil || q.Empty() {
 		return 0, true, nil
 	}
-	if !SupportsExactBP128Query(q) {
+	if !q.supportsDeltaSearch() {
 		return 0, false, nil
 	}
-	if !q.requiresPositiveMatch(q.Root, false) {
-		return 0, false, nil
-	}
+	return base.countWithDelta(delta, q, sc)
+}
+
+func (base *BP128Index) countWithDelta(delta *BP128DeltaOverlay, q *TSQuery, sc *BP128Scratch) (int64, bool, error) {
 	if sc == nil {
 		var local BP128Scratch
 		sc = &local
@@ -178,12 +183,13 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	if q == nil || q.Empty() || k <= 0 {
 		return dst[:0], true, nil
 	}
-	if !SupportsExactBP128Query(q) {
+	if !q.supportsDeltaSearch() {
 		return dst[:0], false, nil
 	}
-	if !q.requiresPositiveMatch(q.Root, false) {
-		return dst[:0], false, nil
-	}
+	return base.searchWithDelta(delta, q, k, dst, sc)
+}
+
+func (base *BP128Index) searchWithDelta(delta *BP128DeltaOverlay, q *TSQuery, k int, dst []BM25Hit, sc *BP128Scratch) ([]BM25Hit, bool, error) {
 	liveN := base.numDocs - delta.deadBaseCount + delta.LiveDeltaDocs()
 	if liveN <= 0 {
 		return dst[:0], true, nil

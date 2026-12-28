@@ -9,16 +9,16 @@ type PageSource interface {
 	Span(id uint32) (ProvenanceSpan, bool, error)
 }
 
-func PagedSigned(src PageSource, nodes []uint32, pos, neg uint64, asOf int32, s *SignedScratch) (SignedResult, error) {
-	return signedComponentsInto(nil, nil, nodes, pos, neg, asOf, s, src)
+func (s *SignedScratch) PagedSigned(src PageSource, nodes []uint32, pos, neg uint64, asOf int32) (SignedResult, error) {
+	return s.componentsInto(nil, nil, nodes, pos, neg, asOf, src)
 }
 
-func PagedWalk(src PageSource, dfa *WalkDFA, seeds []uint32, asOf int32, s *WalkScratch, out []WalkHit) ([]WalkHit, uint32, error) {
-	return typedWalkInto(nil, nil, dfa, seeds, asOf, s, out, src)
+func (s *WalkScratch) PagedWalk(src PageSource, dfa *WalkDFA, seeds []uint32, asOf int32, out []WalkHit) ([]WalkHit, uint32, error) {
+	return s.walkInto(nil, nil, dfa, seeds, asOf, out, src)
 }
 
-func PagedPushPPR(src PageSource, seeds []uint32, cfg PushPPRConfig, s *PushPPRScratch, out []PPRScore) ([]PPRScore, error) {
+func (s *PushPPRScratch) PagedPushPPR(src PageSource, seeds []uint32, cfg PushPPRConfig, out []PPRScore) ([]PPRScore, error) {
 	var err error
-	scores := pushPPRInto(nil, nil, seeds, cfg, s, out, src, &err)
+	scores := s.pushInto(nil, nil, seeds, cfg, out, src, &err)
 	return scores, err
 }

@@ -54,7 +54,7 @@ func BenchmarkLane32E_VGraph(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			clear(next)
-			if _, err := AccumulatePageRank(ctx, r, nil, EdgeFilter{}, rank, next); err != nil {
+			if _, err := r.AccumulatePageRank(ctx, nil, EdgeFilter{}, rank, next); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -71,7 +71,7 @@ func BenchmarkLane32E_VGraph(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			clear(next)
-			if _, err := AccumulatePageRank(ctx, r, nil, f, rank, next); err != nil {
+			if _, err := r.AccumulatePageRank(ctx, nil, f, rank, next); err != nil {
 				b.Fatal(err)
 			}
 		}

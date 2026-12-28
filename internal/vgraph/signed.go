@@ -284,16 +284,15 @@ func (r *Reader) SignedComponentsInto(
 		return SignedResult{}, ErrClosed
 	}
 	defer r.Unpin()
-	return signedComponentsInto(r, nil, nodes, posEdgeMask, negEdgeMask, asOf, scratch, nil)
+	return scratch.componentsInto(r, nil, nodes, posEdgeMask, negEdgeMask, asOf, nil)
 }
 
-func signedComponentsInto(
+func (scratch *SignedScratch) componentsInto(
 	base *Reader,
 	delta *DeltaOverlay,
 	nodes []uint32,
 	posEdgeMask, negEdgeMask uint64,
 	asOf int32,
-	scratch *SignedScratch,
 	src PageSource,
 ) (SignedResult, error) {
 	if (posEdgeMask & negEdgeMask) != 0 {
@@ -302,7 +301,7 @@ func signedComponentsInto(
 	if len(nodes) == 0 {
 		return SignedResult{}, nil
 	}
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if src != nil {
 		n = src.NodeCount()
 	}

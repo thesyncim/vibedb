@@ -566,11 +566,11 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 			}
 		}
 		payBuf := cp[HeaderSize : HeaderSize+PayloadHeaderSize]
-		encodePayloadHeader(payBuf, &ph)
+		ph.encode(payBuf)
 		ph.PayloadHeaderCRC32C = crc32.Checksum(payBuf[:payloadHeaderCRC32COff], crc32cTable)
 		binary.LittleEndian.PutUint32(payBuf[payloadHeaderCRC32COff:PayloadHeaderSize], ph.PayloadHeaderCRC32C)
 
-		encodeHeader(cp[:HeaderSize], &hdr)
+		hdr.encode(cp[:HeaderSize])
 		hdr.HeaderCRC32C = crc32.Checksum(cp[:headerCRC32COff], crc32cTable)
 		binary.LittleEndian.PutUint32(cp[headerCRC32COff:HeaderSize], hdr.HeaderCRC32C)
 	}
@@ -607,7 +607,7 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 		cp := append([]byte(nil), base...)
 		ph := decodePayloadHeader(cp[HeaderSize : HeaderSize+PayloadHeaderSize])
 		ph.Sections[PayloadSecBlob].Length -= 1
-		encodePayloadHeader(cp[HeaderSize:HeaderSize+PayloadHeaderSize], &ph)
+		ph.encode(cp[HeaderSize : HeaderSize+PayloadHeaderSize])
 		repairV2(cp, PayloadSecBlob)
 		if _, err := OpenBytes(cp); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("truncated blob got %v, want ErrCorrupt", err)
@@ -616,7 +616,7 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 		cp2 := append([]byte(nil), base...)
 		ph2 := decodePayloadHeader(cp2[HeaderSize : HeaderSize+PayloadHeaderSize])
 		ph2.Sections[PayloadSecInMap].Length -= 4
-		encodePayloadHeader(cp2[HeaderSize:HeaderSize+PayloadHeaderSize], &ph2)
+		ph2.encode(cp2[HeaderSize : HeaderSize+PayloadHeaderSize])
 		repairV2(cp2, PayloadSecInMap)
 		if _, err := OpenBytes(cp2); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("truncated inMap got %v, want ErrCorrupt", err)
@@ -693,7 +693,7 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 		cp2 := append([]byte(nil), base...)
 		hdr := decodeHeader(cp2[:HeaderSize])
 		hdr.HeaderFlags = 0
-		encodeHeader(cp2[:HeaderSize], &hdr)
+		hdr.encode(cp2[:HeaderSize])
 		repairV2(cp2, -1)
 		if _, err := OpenBytes(cp2); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("v2 zero HeaderFlags got %v, want ErrCorrupt", err)
@@ -702,7 +702,7 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 		cp3 := append([]byte(nil), base...)
 		ph3 := decodePayloadHeader(cp3[HeaderSize : HeaderSize+PayloadHeaderSize])
 		ph3.Flags = 1
-		encodePayloadHeader(cp3[HeaderSize:HeaderSize+PayloadHeaderSize], &ph3)
+		ph3.encode(cp3[HeaderSize : HeaderSize+PayloadHeaderSize])
 		repairV2(cp3, -1)
 		if _, err := OpenBytes(cp3); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("v2 reserved payload flags got %v, want ErrCorrupt", err)
@@ -893,7 +893,7 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 	ov1.Unpin()
 
 	// Derive child overlay ov2 updating overlay edge e01 in place (must NOT mutate ov1!).
-	db2, err := DeriveDeltaBuilder(ov1, 3)
+	db2, err := ov1.DeriveBuilder(3)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -560,10 +560,13 @@ func (c *Cluster) RangeCount() int {
 	return total
 }
 
-// TableRangeCounts returns the active range count per relation.
+// TableRangeCounts returns a caller-owned snapshot of the active range counts.
 func (c *Cluster) TableRangeCounts() map[string]int {
 	c.rangesMu.RLock()
 	defer c.rangesMu.RUnlock()
+	if len(c.tableTopos) == 0 {
+		return nil
+	}
 	out := make(map[string]int, len(c.tableTopos))
 	for _, topo := range c.tableTopos {
 		out[topo.spec.name] = len(topo.ranges)

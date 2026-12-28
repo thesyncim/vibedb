@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 var reconcileDurationBuckets = [...]float64{
@@ -39,11 +41,22 @@ type metricsRenderScratch struct {
 	phaseKeys []clusterMetricKey
 }
 
-var metricsScratchPool = sync.Pool{
-	New: func() any {
-		return &metricsRenderScratch{buf: make([]byte, 0, 2048)}
-	},
+const (
+	maxMetricsBuffer = 256 << 10
+	maxMetricKeys    = 1024
+)
+
+func (s *metricsRenderScratch) reset() bool {
+	s.buf = memlife.ReuseBytes(s.buf, maxMetricsBuffer)
+	s.recKeys = memlife.ResetSlice(s.recKeys, maxMetricKeys)
+	s.errKeys = memlife.ResetSlice(s.errKeys, maxMetricKeys)
+	s.phaseKeys = memlife.ResetSlice(s.phaseKeys, maxMetricKeys)
+	return true
 }
+
+var metricsScratchPool = memlife.NewPool(func() *metricsRenderScratch {
+	return &metricsRenderScratch{buf: make([]byte, 0, 2048)}
+}, (*metricsRenderScratch).reset)
 
 // OperatorMetrics tracks operator reconciliation counters, latency histograms,
 // cluster phases, and watch stream reconnects in pure Go stdlib Prometheus format.
@@ -170,16 +183,8 @@ func (m *OperatorMetrics) cachedPrometheus() []byte {
 		return snap.body
 	}
 
-	scratch := metricsScratchPool.Get().(*metricsRenderScratch)
-	defer func() {
-		if cap(scratch.buf) <= 256<<10 {
-			scratch.buf = scratch.buf[:0]
-			scratch.recKeys = scratch.recKeys[:0]
-			scratch.errKeys = scratch.errKeys[:0]
-			scratch.phaseKeys = scratch.phaseKeys[:0]
-			metricsScratchPool.Put(scratch)
-		}
-	}()
+	scratch := metricsScratchPool.Get()
+	defer metricsScratchPool.Put(scratch)
 
 	m.mu.RLock()
 	ver = m.version.Load()

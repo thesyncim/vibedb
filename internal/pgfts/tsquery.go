@@ -66,24 +66,7 @@ func (q *TSQuery) parse(cfg Config, expr string, analyze bool) error {
 // surviving stems into dst (PostgreSQL plainto_tsquery). Never returns a syntax
 // error. Warm calls reusing dst execute with 0 B/op, 0 allocs/op.
 func PlainToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
-	if dst == nil {
-		dst = &TSQuery{}
-	}
-	dst.Reset()
-	dst.Config = cfg
-	dst.scratch.toks = dst.scratch.toks[:0]
-
-	n := dst.tokenizeText(cfg, text, false)
-	if n == 0 {
-		return dst
-	}
-	root := dst.addLexemeNode(dst.scratch.toks[0], 0, false)
-	for i := 1; i < n; i++ {
-		right := dst.addLexemeNode(dst.scratch.toks[i], 0, false)
-		root = dst.addBinaryNode(OpAnd, root, right, 0)
-	}
-	dst.Root = root
-	return dst
+	return dst.buildText(cfg, text, OpAnd)
 }
 
 // PhraseToTSQueryInto tokenizes text under cfg and joins surviving stems with
@@ -91,43 +74,63 @@ func PlainToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 // matching PostgreSQL phraseto_tsquery). Never returns a syntax error.
 // Warm calls reusing dst execute with 0 B/op, 0 allocs/op.
 func PhraseToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
-	if dst == nil {
-		dst = &TSQuery{}
-	}
-	dst.Reset()
-	dst.Config = cfg
-	dst.scratch.toks = dst.scratch.toks[:0]
+	return dst.buildText(cfg, text, OpPhrase)
+}
 
-	n := dst.tokenizeText(cfg, text, false)
-	if n == 0 {
-		return dst
+func (q *TSQuery) startText(cfg Config) *TSQuery {
+	if q == nil {
+		q = &TSQuery{}
 	}
-	dst.Root = dst.addPhraseChain(dst.scratch.toks[:n], 0, false)
-	return dst
+	q.Reset()
+	q.Config = cfg
+	q.scratch.toks = q.scratch.toks[:0]
+	return q
+}
+
+func (q *TSQuery) buildText(cfg Config, text string, op QueryOp) *TSQuery {
+	q = q.startText(cfg)
+	n := q.tokenizeText(cfg, text, false)
+	if n == 0 {
+		return q
+	}
+	toks := q.scratch.toks[:n:n]
+	if op == OpPhrase {
+		q.Root = q.addPhraseChain(toks, 0, false)
+		return q
+	}
+	root := q.addLexemeNode(toks[0], 0, false)
+	for _, tok := range toks[1:] {
+		right := q.addLexemeNode(tok, 0, false)
+		root = q.addBinaryNode(OpAnd, root, right, 0)
+	}
+	q.Root = root
+	return q
 }
 
 // WebsearchToTSQueryInto parses PostgreSQL 11+ websearch syntax ("exact phrase",
 // OR, -excluded, unmatched quotes handled gracefully without syntax error) into
 // dst using regconfig cfg. Warm calls reusing dst execute with 0 B/op, 0 allocs/op.
 func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
-	if dst == nil {
-		dst = &TSQuery{}
-	}
-	dst.Reset()
-	dst.Config = cfg
-	dst.scratch.orNodes = dst.scratch.orNodes[:0]
-	dst.scratch.andNodes = dst.scratch.andNodes[:0]
+	dst = dst.startText(cfg)
+	dst.parseWebsearch(text)
+	return dst
+}
+
+func (q *TSQuery) parseWebsearch(text string) {
+	cfg := q.Config
+	q.scratch.orNodes = q.scratch.orNodes[:0]
+	q.scratch.andNodes = q.scratch.andNodes[:0]
 
 	flushAnd := func() {
-		if len(dst.scratch.andNodes) == 0 {
+		if len(q.scratch.andNodes) == 0 {
 			return
 		}
-		acc := dst.scratch.andNodes[0]
-		for _, id := range dst.scratch.andNodes[1:] {
-			acc = dst.addBinaryNode(OpAnd, acc, id, 0)
+		acc := q.scratch.andNodes[0]
+		for _, id := range q.scratch.andNodes[1:] {
+			acc = q.addBinaryNode(OpAnd, acc, id, 0)
 		}
-		dst.scratch.orNodes = append(dst.scratch.orNodes, acc)
-		dst.scratch.andNodes = dst.scratch.andNodes[:0]
+		q.scratch.orNodes = append(q.scratch.orNodes, acc)
+		q.scratch.andNodes = q.scratch.andNodes[:0]
 	}
 
 	i, n := 0, len(text)
@@ -171,16 +174,16 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 			closeIdx := i + 1 + closeRel
 			inner := text[i+1 : closeIdx]
 			i = closeIdx + 1
-			dst.scratch.toks = dst.scratch.toks[:0]
-			cnt := dst.tokenizeText(cfg, inner, false)
+			q.scratch.toks = q.scratch.toks[:0]
+			cnt := q.tokenizeText(cfg, inner, false)
 			if cnt == 0 {
 				continue
 			}
-			node := dst.addPhraseChain(dst.scratch.toks[:cnt], 0, false)
+			node := q.addPhraseChain(q.scratch.toks[:cnt], 0, false)
 			if negated {
-				node = dst.addUnaryNode(OpNot, node)
+				node = q.addUnaryNode(OpNot, node)
 			}
-			dst.scratch.andNodes = append(dst.scratch.andNodes, node)
+			q.scratch.andNodes = append(q.scratch.andNodes, node)
 			continue
 		}
 
@@ -202,36 +205,35 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 			i++
 		}
 		segment := text[start:i]
-		dst.scratch.toks = dst.scratch.toks[:0]
-		cnt := dst.tokenizeText(cfg, segment, false)
+		q.scratch.toks = q.scratch.toks[:0]
+		cnt := q.tokenizeText(cfg, segment, false)
 		if cnt == 0 {
 			continue
 		}
 		var node int32
 		if cnt == 1 {
-			node = dst.addLexemeNode(dst.scratch.toks[0], 0, false)
+			node = q.addLexemeNode(q.scratch.toks[0], 0, false)
 		} else {
 			// Hyphenated / punctuation-split compound token (e.g. 'bem-estar'):
 			// join its analyzed pieces as a phrase, matching PG websearch behavior.
-			node = dst.addPhraseChain(dst.scratch.toks[:cnt], 0, false)
+			node = q.addPhraseChain(q.scratch.toks[:cnt], 0, false)
 		}
 		if negated {
-			node = dst.addUnaryNode(OpNot, node)
+			node = q.addUnaryNode(OpNot, node)
 		}
-		dst.scratch.andNodes = append(dst.scratch.andNodes, node)
+		q.scratch.andNodes = append(q.scratch.andNodes, node)
 	}
 
 	flushAnd()
-	if len(dst.scratch.orNodes) == 0 {
-		dst.Root = NoNode
-		return dst
+	if len(q.scratch.orNodes) == 0 {
+		q.Root = NoNode
+		return
 	}
-	root := dst.scratch.orNodes[0]
-	for _, id := range dst.scratch.orNodes[1:] {
-		root = dst.addBinaryNode(OpOr, root, id, 0)
+	root := q.scratch.orNodes[0]
+	for _, id := range q.scratch.orNodes[1:] {
+		root = q.addBinaryNode(OpOr, root, id, 0)
 	}
-	dst.Root = root
-	return dst
+	q.Root = root
 }
 
 func isWebWordStart(s string) bool {

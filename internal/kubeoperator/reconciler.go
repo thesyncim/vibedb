@@ -36,7 +36,6 @@ type Reconciler struct {
 
 	waitMu           sync.Mutex
 	rolloutWaitSince map[NamespacedName]time.Time
-	memberIndexPool  sync.Pool
 }
 
 // NewReconciler constructs a Reconciler with safe defaults.
@@ -109,7 +108,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	}
 
 	// Ensure finalizer is attached before mutating child resources.
-	if !hasFinalizer(cluster, FinalizerName) {
+	if !cluster.hasFinalizer(FinalizerName) {
 		updated := cluster.DeepCopy()
 		updated.Metadata.Finalizers = append(updated.Metadata.Finalizers, FinalizerName)
 		cluster, err = r.Client.UpdateCluster(ctx, updated)
@@ -262,7 +261,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 					fenceErr := fmt.Errorf("%w: desired image %q (%s) is below active cluster version %s",
 						clusterversion.ErrVersionDowngrade, desired.Spec.Image, targetVer, upState.ActiveVersion)
 					status.Phase = PhaseDegraded
-					setUpgradeConditions(&status, cluster.Metadata.Generation, ConditionFalse, "VersionDowngradeRejected", fenceErr.Error(), "VersionDowngradeRejected", fenceErr.Error(), r.now())
+					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse, "VersionDowngradeRejected", fenceErr.Error(), "VersionDowngradeRejected", fenceErr.Error(), r.now())
 					_ = r.updateStatus(ctx, cluster, status)
 					return ReconcileResult{}, fenceErr
 				}
@@ -270,7 +269,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 					skipErr := fmt.Errorf("%w: desired image %q (%s) skips beyond N+1 from active %s",
 						clusterversion.ErrVersionSkip, desired.Spec.Image, targetVer, upState.ActiveVersion)
 					status.Phase = PhaseDegraded
-					setUpgradeConditions(&status, cluster.Metadata.Generation, ConditionFalse, "VersionSkipRejected", skipErr.Error(), "VersionSkipRejected", skipErr.Error(), r.now())
+					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse, "VersionSkipRejected", skipErr.Error(), "VersionSkipRejected", skipErr.Error(), r.now())
 					_ = r.updateStatus(ctx, cluster, status)
 					return ReconcileResult{}, skipErr
 				}
@@ -354,13 +353,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		}, r.now())
 	}
 
-	memberByPod := r.acquireMemberIndex(quorum.Members)
-	defer r.releaseMemberIndex(memberByPod)
+	memberByPod := acquireMemberIndex(quorum.Members)
+	defer memberIndexPool.Put(memberByPod)
 
 	// 11. Scale-out: wait for new pods to become ready and join them into the Raft cluster.
 	if r.Admin != nil && quorumErr == nil && quorum.QuorumHealthy && len(quorum.Members) > 0 {
 		var names [8]string
-		joins := appendJoinCandidates(names[:0], shardPods, memberByPod)
+		joins := memberByPod.appendJoinCandidates(names[:0], shardPods)
 		for _, name := range joins {
 			if joinErr := r.Admin.JoinNode(ctx, desired, name); joinErr != nil {
 				status.Phase = PhaseDegraded
@@ -451,10 +450,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 			}
 		}
 		nextReplicas := currentSTSReplicas - 1
-		if _, err := r.Client.ApplyStatefulSet(ctx, buildShardStatefulSet(desired, nextReplicas, tlsState)); err != nil {
+		if _, err := r.Client.ApplyStatefulSet(ctx, desired.buildShardStatefulSet(nextReplicas, tlsState)); err != nil {
 			return ReconcileResult{}, err
 		}
-		if _, err := r.Client.ApplyPodDisruptionBudget(ctx, buildShardPDB(desired, nextReplicas)); err != nil {
+		if _, err := r.Client.ApplyPodDisruptionBudget(ctx, desired.buildShardPDB(nextReplicas)); err != nil {
 			return ReconcileResult{}, err
 		}
 		status.Phase = PhaseScaling
@@ -477,7 +476,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	if tlsState.valid {
 		effectiveTLSHashForRoll = tlsState.hash
 	}
-	plan := planRollout(shardPods, gatewayPods, desired.Spec.Image, effectiveTLSHashForRoll, quorum.LeaderPod, memberByPod)
+	plan := memberByPod.planRollout(shardPods, gatewayPods, desired.Spec.Image, effectiveTLSHashForRoll, quorum.LeaderPod)
 	upgradeNeedsFinalize := r.UpgradeControl != nil && hasUpgradeState &&
 		(observedUpgradeState.Phase.Active() || (hasTargetVer && targetVer.Compare(observedUpgradeState.ActiveVersion) > 0))
 	upgradeInProgress := plan.shards > 0 || r.hasRolloutWait(key) ||
@@ -579,7 +578,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 }
 
 func (r *Reconciler) reconcileDelete(ctx context.Context, cluster *VibeDBCluster) error {
-	if !hasFinalizer(cluster, FinalizerName) {
+	if !cluster.hasFinalizer(FinalizerName) {
 		return nil
 	}
 	// Best-effort cleanup of backup CronJob before releasing finalizer.
@@ -606,7 +605,7 @@ func (r *Reconciler) updateStatus(ctx context.Context, cluster *VibeDBCluster, s
 
 // --- Pod & helper utilities ---
 
-func hasFinalizer(cluster *VibeDBCluster, name string) bool {
+func (cluster *VibeDBCluster) hasFinalizer(name string) bool {
 	return slices.Contains(cluster.Metadata.Finalizers, name)
 }
 

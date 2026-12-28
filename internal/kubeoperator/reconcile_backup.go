@@ -31,8 +31,8 @@ func (r *Reconciler) executeRestore(ctx context.Context, cluster *VibeDBCluster)
 		Metadata: ObjectMeta{
 			Name:            cluster.Metadata.Name + "-restore",
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "restore"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("restore"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Data: map[string]string{
 			"operationID":  spec.RestoreOperationKey(),

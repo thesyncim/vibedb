@@ -155,7 +155,7 @@ func (r *Reader) ShortestPathInto(
 		return path, 0, false
 	}
 	defer r.Unpin()
-	return shortestPathInto(r, nil, src, dst, dir, filter, weightFn, scratch, path)
+	return r.shortestPathInto(nil, src, dst, dir, filter, weightFn, scratch, path)
 }
 
 // pathSearch carries one ShortestPathInto query's immutable context.
@@ -332,8 +332,7 @@ func pathHeapClean(h []pathHeapEntry, state []uint32, cost []uint64, hops []uint
 	return h
 }
 
-func shortestPathInto(
-	base *Reader,
+func (base *Reader) shortestPathInto(
 	delta *DeltaOverlay,
 	src, dst uint32,
 	dir Direction,
@@ -342,7 +341,7 @@ func shortestPathInto(
 	scratch *ShortestPathScratch,
 	path []uint32,
 ) ([]uint32, uint64, bool) {
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 || src >= n || dst >= n {
 		return path, 0, false
 	}

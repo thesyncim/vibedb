@@ -521,9 +521,9 @@ const (
 	payloadHeaderCRC32COff = 508
 )
 
-// encodePayloadHeader serializes ph into dst (len >= PayloadHeaderSize) in
+// encode serializes ph into dst (len >= PayloadHeaderSize) in
 // deterministic little-endian byte order.
-func encodePayloadHeader(dst []byte, ph *PayloadHeader) {
+func (ph *PayloadHeader) encode(dst []byte) {
 	binary.LittleEndian.PutUint64(dst[0:8], ph.PayloadEdgeCount)
 	binary.LittleEndian.PutUint32(dst[8:12], ph.Flags)
 	binary.LittleEndian.PutUint32(dst[12:16], ph.Reserved0)
@@ -566,9 +566,9 @@ func decodePayloadHeader(src []byte) PayloadHeader {
 	return ph
 }
 
-// encodeHeader serializes h into dst (which must have length >= HeaderSize) in
+// encode serializes h into dst (which must have length >= HeaderSize) in
 // deterministic little-endian byte order.
-func encodeHeader(dst []byte, h *FileHeader) {
+func (h *FileHeader) encode(dst []byte) {
 	copy(dst[0:8], h.Magic[:])
 	binary.LittleEndian.PutUint32(dst[8:12], h.Version)
 	binary.LittleEndian.PutUint32(dst[12:16], h.HeaderFlags)

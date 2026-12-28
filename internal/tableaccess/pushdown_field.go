@@ -123,7 +123,7 @@ func topField(doc []byte, name string) (val []byte, found, ok bool) {
 // topFieldsInto finds the last top-level occurrence of every projected column
 // in a single pass over doc. It reports ok=false when doc has an escaped key,
 // is not an object, or is malformed; the caller then uses the validating path.
-func topFieldsInto(doc []byte, pf *projFast, starts, ends *[maxMultiProject]int) (present uint16, ok bool) {
+func (pf *projFast) topFieldsInto(doc []byte, starts, ends *[maxMultiProject]int) (present uint16, ok bool) {
 	n := len(doc)
 	if n == 0 {
 		return 0, false

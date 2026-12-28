@@ -160,10 +160,10 @@ func (r *VGraphReader) SignedComponentsInto(
 	if err != nil {
 		return SignedResult{}, err
 	}
-	return copySignedResultIntoScratch(raw, scratch)
+	return scratch.copyResult(raw)
 }
 
-func copySignedResultIntoScratch(raw vgraph.SignedResult, scratch *SignedScratch) (SignedResult, error) {
+func (scratch *SignedScratch) copyResult(raw vgraph.SignedResult) (SignedResult, error) {
 	if scratch.FixedCapacity {
 		if len(raw.Nodes) > cap(scratch.outNodes) ||
 			len(raw.Components) > cap(scratch.outComps) ||

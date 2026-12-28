@@ -30,7 +30,7 @@ func NewBP128Builder(cfg Config) *BP128Builder {
 // AddDocBytes tokenizes raw text under the builder's Config using reusable
 // scratch storage and appends it as the next sequential DocID.
 func (b *BP128Builder) AddDocBytes(raw []byte) uint32 {
-	ToTSVectorBytesInto(&b.scratch, b.cfg, raw)
+	b.scratch.build(b.cfg, raw)
 	return b.AddTSVector(&b.scratch)
 }
 

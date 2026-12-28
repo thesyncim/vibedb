@@ -148,7 +148,7 @@ func EvaluateConsistencySnapshot(
 	recentAborted []string,
 ) InvariantResult {
 	scratch := newInvariantCheckScratch(max(len(snap.Accounts), expectedAccounts))
-	res, _ := evaluateConsistencySnapshotWithScratch(
+	res, _ := scratch.evaluateSnapshot(
 		phase,
 		elapsedMS,
 		snap,
@@ -156,12 +156,11 @@ func EvaluateConsistencySnapshot(
 		initialBalance,
 		recentCommitted,
 		recentAborted,
-		&scratch,
 	)
 	return res
 }
 
-func evaluateConsistencySnapshotWithScratch(
+func (scratch *invariantCheckScratch) evaluateSnapshot(
 	phase string,
 	elapsedMS int64,
 	snap ConsistencySnapshot,
@@ -169,7 +168,6 @@ func evaluateConsistencySnapshotWithScratch(
 	initialBalance int64,
 	recentCommitted []string,
 	recentAborted []string,
-	scratch *invariantCheckScratch,
 ) (InvariantResult, uint64) {
 	expectedTotal := int64(expectedAccounts) * initialBalance
 	res := InvariantResult{
@@ -608,7 +606,7 @@ func (r *SoakRunner) runInvariantCheck(
 	committed, aborted := tracker.snapshotRecentTransferIDsInto(scratch.committedIDs, scratch.abortedIDs)
 	scratch.committedIDs = committed
 	scratch.abortedIDs = aborted
-	res, accountsAndLedgerBytes := evaluateConsistencySnapshotWithScratch(
+	res, accountsAndLedgerBytes := scratch.evaluateSnapshot(
 		phase,
 		time.Since(started).Milliseconds(),
 		snap,
@@ -616,7 +614,6 @@ func (r *SoakRunner) runInvariantCheck(
 		r.config.InitialBalance,
 		committed,
 		aborted,
-		scratch,
 	)
 	tracker.setSnapshotLogicalBytes(accountsAndLedgerBytes)
 	return res

@@ -2,18 +2,56 @@ package kubeoperator
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
+func TestMemberIndexRelease(t *testing.T) {
+	var idx shardMemberIndex
+	idx.build([]ShardMemberHealth{{PodName: "shard", NodeID: "node", Role: ShardRoleLeader}})
+	entries := idx.entries
+	if !idx.release() || len(idx.entries) != 0 || idx.byPod.Len() != 0 || entries[0] != (shardMemberEntry{}) {
+		t.Fatal("released index retained member state")
+	}
+	idx.build([]ShardMemberHealth{{PodName: strings.Repeat("x", maxPooledPodBytes+1)}})
+	if idx.release() {
+		t.Fatal("pooled an oversized pod name arena")
+	}
+	var large shardMemberIndex
+	large.build(make([]ShardMemberHealth, maxPooledMembers+1))
+	if large.release() {
+		t.Fatal("pooled too many member entries")
+	}
+}
+
+func TestMetricsRenderScratchReset(t *testing.T) {
+	rec := []reconcileCounterKey{{namespace: "ns", cluster: "db", result: "error"}}
+	errs := []clusterMetricKey{{namespace: "ns", cluster: "db"}}
+	phases := []clusterMetricKey{{namespace: "ns", cluster: "db"}}
+	s := metricsRenderScratch{buf: []byte("metrics"), recKeys: rec, errKeys: errs, phaseKeys: phases}
+	if !s.reset() || len(s.buf)+len(s.recKeys)+len(s.errKeys)+len(s.phaseKeys) != 0 {
+		t.Fatal("scratch did not reset")
+	}
+	if rec[0] != (reconcileCounterKey{}) || errs[0] != (clusterMetricKey{}) || phases[0] != (clusterMetricKey{}) {
+		t.Fatal("scratch retained metric labels")
+	}
+	s.buf = make([]byte, 0, maxMetricsBuffer+1)
+	s.recKeys = make([]reconcileCounterKey, 0, maxMetricKeys+1)
+	s.errKeys = make([]clusterMetricKey, 0, maxMetricKeys+1)
+	s.phaseKeys = make([]clusterMetricKey, 0, maxMetricKeys+1)
+	if s.reset() && (s.buf != nil || s.recKeys != nil || s.errKeys != nil || s.phaseKeys != nil) {
+		t.Fatal("pooled oversized metric buffers")
+	}
+}
+
 func TestShardMemberIndexAndBootstrapTable(t *testing.T) {
-	r := NewReconciler(nil, nil, nil)
 	members := []ShardMemberHealth{
 		{PodName: "db-shards-0", Role: ShardRoleLeader, Healthy: true, CaughtUp: true},
 		{PodName: "db-shards-1", Role: ShardRoleFollower, Healthy: true, CaughtUp: true},
 		{PodName: "db-shards-2", Role: ShardRoleFollower, Healthy: true, CaughtUp: false, LagEntries: 4},
 	}
-	idx := r.acquireMemberIndex(members)
-	defer r.releaseMemberIndex(idx)
+	idx := acquireMemberIndex(members)
+	defer memberIndexPool.Put(idx)
 
 	if !idx.has("db-shards-0") || idx.has("db-shards-9") {
 		t.Fatalf("unexpected has results on shardMemberIndex")
@@ -41,7 +79,6 @@ func TestShardMemberIndexAndBootstrapTable(t *testing.T) {
 }
 
 func BenchmarkShardMemberIndexResetLookup(b *testing.B) {
-	r := NewReconciler(nil, nil, nil)
 	members := make([]ShardMemberHealth, 7)
 	for i := range members {
 		role := ShardRoleFollower
@@ -56,14 +93,14 @@ func BenchmarkShardMemberIndexResetLookup(b *testing.B) {
 		}
 	}
 	// Warm pool once.
-	r.releaseMemberIndex(r.acquireMemberIndex(members))
+	memberIndexPool.Put(acquireMemberIndex(members))
 	b.ReportAllocs()
 	for b.Loop() {
-		idx := r.acquireMemberIndex(members)
+		idx := acquireMemberIndex(members)
 		if !idx.isLeader("vibedb-shards-0") || !idx.has("vibedb-shards-6") {
 			b.Fatal("unexpected member lookup")
 		}
-		r.releaseMemberIndex(idx)
+		memberIndexPool.Put(idx)
 	}
 }
 

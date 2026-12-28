@@ -133,8 +133,10 @@ func Rank(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 	if v == nil || q == nil || q.Empty() || len(v.Entries) == 0 {
 		return 0
 	}
-	w := resolveWeights(weights)
+	return v.rank(q, resolveWeights(weights), norm)
+}
 
+func (v *TSVector) rank(q *TSQuery, w [4]float32, norm uint32) float32 {
 	var leafStack [64]rankLeaf
 	var hasAnd, hasPhrase, hasNot bool
 	leaves := v.collectPositiveLeaves(q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
@@ -305,8 +307,10 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 	if v == nil || q == nil || q.Empty() || len(v.Positions) == 0 {
 		return 0
 	}
-	w := resolveWeights(weights)
+	return v.rankCD(q, resolveWeights(weights), norm)
+}
 
+func (v *TSVector) rankCD(q *TSQuery, w [4]float32, norm uint32) float32 {
 	var leafStack [64]rankLeaf
 	var hasAnd, hasPhrase, hasNot bool
 	leaves := v.collectPositiveLeaves(q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)

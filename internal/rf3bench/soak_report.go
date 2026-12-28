@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -155,7 +156,7 @@ type SoakReport struct {
 	FailureReasons       []string            `json:"failure_reasons,omitempty"`
 }
 
-func captureResourceSample(started time.Time, tracker *workloadTracker, cluster SoakCluster, forceGC bool) ResourceSample {
+func (tracker *workloadTracker) captureResourceSample(started time.Time, cluster SoakCluster, forceGC bool) ResourceSample {
 	if forceGC {
 		runtime.GC()
 		// Allow brief scheduler yield for closing goroutines to exit cleanly.
@@ -459,11 +460,14 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 	if len(report.OpBreakdown) > 0 {
 		fmt.Fprintf(&b, "## Operation & Error Breakdown\n\n")
 		fmt.Fprintf(&b, "| Category | Count |\n|---|---|\n")
-		keys := appendSortedMapKeys(nil, report.OpBreakdown)
+		var keyBuf [16]string
+		keys := slices.AppendSeq(keyBuf[:0], maps.Keys(report.OpBreakdown))
+		slices.Sort(keys)
 		for _, k := range keys {
 			fmt.Fprintf(&b, "| op:%s | `%d` |\n", k, report.OpBreakdown[k])
 		}
-		keys = appendSortedMapKeys(keys[:0], report.ErrorBreakdown)
+		keys = slices.AppendSeq(keys[:0], maps.Keys(report.ErrorBreakdown))
+		slices.Sort(keys)
 		for _, k := range keys {
 			fmt.Fprintf(&b, "| err:%s | `%d` |\n", k, report.ErrorBreakdown[k])
 		}
@@ -585,13 +589,4 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 
 func bytesToMiB(n uint64) float64 {
 	return float64(n) / (1024 * 1024)
-}
-
-func appendSortedMapKeys(dst []string, m map[string]uint64) []string {
-	dst = dst[:0]
-	for k := range m {
-		dst = append(dst, k)
-	}
-	slices.Sort(dst)
-	return dst
 }

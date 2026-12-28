@@ -669,7 +669,7 @@ func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action a
 		(t.event == ast.TriggerDelete || len(t.keys.declared) == 1 && !t.rewrites && action != ast.ReferentialSetDefault) {
 		return nil
 	}
-	fkDeclared := declaredIndex(t.keys, fk.ForeignKey)
+	fkDeclared := t.keys.declaredIndex(fk.ForeignKey)
 	for i := range children {
 		c := &children[i]
 		row := cascadeRow{table: tIdx, old: c.doc, cause: -1, parent: c.parent, key: int32(at)}
@@ -720,7 +720,7 @@ func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action a
 	return nil
 }
 
-func declaredIndex(keys *tableKeys, target *ForeignKey) int32 {
+func (keys *tableKeys) declaredIndex(target *ForeignKey) int32 {
 	for i := range keys.declared {
 		if keys.declared[i].ForeignKey == target {
 			return int32(i)

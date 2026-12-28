@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"time"
 )
@@ -44,7 +45,15 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 		}
 		return tlsInspection{}, err
 	}
-	hash := hashSecretData(secret)
+	// Hashing and certificate checks use the same deterministic key order.
+	var keyBuf [16]string
+	keys := slices.AppendSeq(keyBuf[:0], maps.Keys(secret.Data))
+	split := len(keys)
+	keys = slices.AppendSeq(keys, maps.Keys(secret.StringData))
+	dataKeys, stringKeys := keys[:split:split], keys[split:]
+	slices.Sort(dataKeys)
+	slices.Sort(stringKeys)
+	hash := secret.dataHash(dataKeys, stringKeys)
 	now := r.now()
 	var rotationWindow time.Duration
 	if cluster.Spec.TLS.RotationInterval != "" {
@@ -95,15 +104,12 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 		return nil
 	}
 
-	var keyBuf [16]string
-	keys := appendSortedMapKeys(keyBuf[:0], secret.Data)
-	for _, k := range keys {
+	for _, k := range dataKeys {
 		if failure := checkPEM(k, secret.Data[k]); failure != nil {
 			return *failure, nil
 		}
 	}
-	sKeys := appendSortedMapKeys(keyBuf[:0], secret.StringData)
-	for _, k := range sKeys {
+	for _, k := range stringKeys {
 		if failure := checkPEM(k, []byte(secret.StringData[k])); failure != nil {
 			return *failure, nil
 		}
@@ -147,29 +153,17 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 	}, nil
 }
 
-func appendSortedMapKeys[V any](dst []string, m map[string]V) []string {
-	start := len(dst)
-	for k := range m {
-		dst = append(dst, k)
-	}
-	slices.Sort(dst[start:])
-	return dst
-}
-
-func hashSecretData(secret *Secret) string {
+func (secret *Secret) dataHash(dataKeys, stringKeys []string) string {
 	h := sha256.New()
-	var keyBuf [16]string
-	keys := appendSortedMapKeys(keyBuf[:0], secret.Data)
 	var sep [1]byte
-	for _, k := range keys {
+	for _, k := range dataKeys {
 		_, _ = io.WriteString(h, "d:")
 		_, _ = io.WriteString(h, k)
 		_, _ = h.Write(sep[:])
 		_, _ = h.Write(secret.Data[k])
 		_, _ = h.Write(sep[:])
 	}
-	sKeys := appendSortedMapKeys(keyBuf[:0], secret.StringData)
-	for _, k := range sKeys {
+	for _, k := range stringKeys {
 		_, _ = io.WriteString(h, "s:")
 		_, _ = io.WriteString(h, k)
 		_, _ = h.Write(sep[:])

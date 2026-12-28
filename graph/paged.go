@@ -97,7 +97,7 @@ func (d *DistributedTraversal) PushPPRInto(ctx context.Context, seeds []NodeID, 
 	// Shards have already applied the filter. Unweighted diffusion
 	// therefore needs only target IDs, including on the degree pass.
 	cfg.Filter = EdgeFilter{}
-	s.resBuf, err = vgraph.PagedPushPPR(g, s.seedBuf, toVGraphPushPPRConfig(cfg, s), &s.inner, s.resBuf[:0])
+	s.resBuf, err = s.inner.PagedPushPPR(g, s.seedBuf, s.config(cfg), s.resBuf[:0])
 	if err != nil {
 		return dst, err
 	}
@@ -122,13 +122,13 @@ func (d *DistributedTraversal) TypedWalkInto(ctx context.Context, dfa *WalkDFA, 
 		return out, 0, err
 	}
 	defer g.release()
-	populateVGraphWalkDFA(dfa, s)
+	s.populateDFA(dfa)
 	s.seedBuf = s.seedBuf[:0]
 	for _, v := range seeds {
 		s.seedBuf = append(s.seedBuf, uint32(v))
 	}
 	var trunc uint32
-	s.hitBuf, trunc, err = vgraph.PagedWalk(g, &s.innerDFA, s.seedBuf, int32(asOf), &s.inner, s.hitBuf[:0])
+	s.hitBuf, trunc, err = s.inner.PagedWalk(g, &s.innerDFA, s.seedBuf, int32(asOf), s.hitBuf[:0])
 	if err != nil {
 		return out, trunc, err
 	}
@@ -157,18 +157,18 @@ func (d *DistributedTraversal) SignedComponentsInto(ctx context.Context, nodes [
 	for _, v := range nodes {
 		s.nodeBuf = append(s.nodeBuf, uint32(v))
 	}
-	raw, err := vgraph.PagedSigned(g, s.nodeBuf, pos, neg, int32(asOf), &s.inner)
+	raw, err := s.inner.PagedSigned(g, s.nodeBuf, pos, neg, int32(asOf))
 	if err != nil {
 		return SignedResult{}, err
 	}
-	return copySignedResultIntoScratch(raw, s)
+	return s.copyResult(raw)
 }
 
 func (d *DistributedTraversal) SubtreeContains(ctx context.Context, root, node NodeID, s *ReadScratch) (bool, error) {
 	if root >= d.count || node >= d.count {
 		return false, ctx.Err()
 	}
-	words, err := readScratch(s).read(ctx, d, readContains, root, 0, 0, []NodeID{node})
+	words, err := s.orNew().read(ctx, d, readContains, root, 0, 0, []NodeID{node})
 	if err != nil {
 		return false, err
 	}

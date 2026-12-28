@@ -49,13 +49,13 @@ func TestTailPromotionAndDeleteDemotion(t *testing.T) {
 	if boundary.child == nil || boundary.leaf != nil {
 		t.Fatalf("third key did not promote terminal bucket: %+v", boundary)
 	}
-	if _, ok := nodeLeafBucket(boundary.child); ok {
+	if _, ok := boundary.child.leafBucket(); ok {
 		t.Fatal("promoted tail incorrectly fits the leaf bucket")
 	}
 	old := root
 	last := keyLeafBucket
 	root = Delete(root, uint64(last)<<tailShift, fmt.Sprintf("k%d", last))
-	if root.slots[0].child != nil || leafCount(root.slots[0].leaf) != keyLeafBucket {
+	if root.slots[0].child != nil || root.slots[0].leaf.count() != keyLeafBucket {
 		t.Fatalf("tail did not flatten and collapse: %+v", root.slots[0])
 	}
 	for i := 0; i < keyLeafBucket; i++ {

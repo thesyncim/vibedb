@@ -272,11 +272,11 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 	gatewayConfig.putString("initial-node-directory.vibejson", directoryRaw, bootstrapEntryBinary)
 	manifests.putString("authorization-policy.vibejson", policyRaw, bootstrapEntryBinary)
 	var out bytes.Buffer
-	appendConfigMap(&out, c.Namespace, c.ManifestConfigMap, &manifests)
-	appendSecret(&out, c.Namespace, c.TLSSecret, &shardSecret)
-	appendConfigMap(&out, c.Namespace, c.GatewayConfigMap, &gatewayConfig)
-	appendSecret(&out, c.Namespace, c.GatewayTLSSecret, &gatewaySecret)
-	appendSecret(&out, c.Namespace, "vibedb-qualification-client-tls", &clientSecret)
+	manifests.appendConfigMap(&out, c.Namespace, c.ManifestConfigMap)
+	shardSecret.appendSecret(&out, c.Namespace, c.TLSSecret)
+	gatewayConfig.appendConfigMap(&out, c.Namespace, c.GatewayConfigMap)
+	gatewaySecret.appendSecret(&out, c.Namespace, c.GatewayTLSSecret)
+	clientSecret.appendSecret(&out, c.Namespace, "vibedb-qualification-client-tls")
 	return out.Bytes(), state, nil
 }
 
@@ -322,17 +322,17 @@ func bootstrapCredentials(random io.Reader, now time.Time, domain rafttransport.
 	return result, roots, nil
 }
 
-func appendConfigMap(w *bytes.Buffer, ns, name string, data *bootstrapDataTable) {
+func (data *bootstrapDataTable) appendConfigMap(w *bytes.Buffer, ns, name string) {
 	fmt.Fprintf(w, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s, namespace: %s}\nbinaryData:\n", name, ns)
-	appendBootstrapData(w, data)
+	data.appendData(w)
 }
 
-func appendSecret(w *bytes.Buffer, ns, name string, data *bootstrapDataTable) {
+func (data *bootstrapDataTable) appendSecret(w *bytes.Buffer, ns, name string) {
 	fmt.Fprintf(w, "apiVersion: v1\nkind: Secret\nmetadata: {name: %s, namespace: %s}\ntype: Opaque\ndata:\n", name, ns)
-	appendBootstrapData(w, data)
+	data.appendData(w)
 }
 
-func appendBootstrapData(w *bytes.Buffer, data *bootstrapDataTable) {
+func (data *bootstrapDataTable) appendData(w *bytes.Buffer) {
 	var stack [32]bootstrapDataEntry
 	for _, e := range data.appendSortedEntries(stack[:0]) {
 		fmt.Fprintf(w, "  %s: %s\n", e.key, base64.StdEncoding.EncodeToString(e.val))

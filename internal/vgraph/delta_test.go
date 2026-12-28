@@ -241,7 +241,7 @@ func TestDeltaOverlayBaseVerificationMutationsAndParity(t *testing.T) {
 	}
 
 	// Derive generation 9 from d1 (CoW derivation) and verify d1 stays immutable!
-	db2, err := DeriveDeltaBuilder(d1, 9)
+	db2, err := d1.DeriveBuilder(9)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestSiblingOverlaysPinBaseAcrossBaseClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db2, err := DeriveDeltaBuilder(d1, 9)
+	db2, err := d1.DeriveBuilder(9)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +533,7 @@ func openMappedForTest(data []byte, unmap func() error) (*Reader, error) {
 }
 
 // TestChainedDerivationAfterBaseCloseUnmapsExactlyOnce verifies P1-1:
-// base -> overlay1 -> base.Close() -> DeriveDeltaBuilder(overlay1) -> Build()
+// base -> overlay1 -> base.Close() -> overlay1.DeriveBuilder() -> Build()
 // -> overlay1.Close() -> concurrent reads on overlay2 -> overlay2.Close()
 // succeeds cleanly under -race and unmaps base ONLY when overlay2 closes.
 func TestChainedDerivationAfterBaseCloseUnmapsExactlyOnce(t *testing.T) {
@@ -583,9 +583,9 @@ func TestChainedDerivationAfterBaseCloseUnmapsExactlyOnce(t *testing.T) {
 	}
 
 	// Failed Build on a derived builder after base.Close() must release its pin too.
-	badDB, err := DeriveDeltaBuilder(ov1, 9)
+	badDB, err := ov1.DeriveBuilder(9)
 	if err != nil {
-		t.Fatalf("DeriveDeltaBuilder after base.Close: %v", err)
+		t.Fatalf("DeriveBuilder after base.Close: %v", err)
 	}
 	if _, err := badDB.AddNode(NodeMeta{Tree: TreeLink{Parent: 0, SubtreeEnd: 7}}); err != nil {
 		t.Fatal(err)
@@ -595,9 +595,9 @@ func TestChainedDerivationAfterBaseCloseUnmapsExactlyOnce(t *testing.T) {
 	}
 
 	// Chained derivation AFTER base.Close().
-	db2, err := DeriveDeltaBuilder(ov1, 10)
+	db2, err := ov1.DeriveBuilder(10)
 	if err != nil {
-		t.Fatalf("DeriveDeltaBuilder(ov1) after base.Close: %v", err)
+		t.Fatalf("ov1.DeriveBuilder after base.Close: %v", err)
 	}
 	if err := db2.AddEdge(4, CSREdge{Target: 0, Span: InvalidSpanID, FromDay: 0, Type: 3, Conf: 150}); err != nil {
 		t.Fatal(err)
@@ -785,7 +785,7 @@ func TestPPRDeltaHubO1LiveDegreeParity(t *testing.T) {
 	}
 	defer ov.Close()
 
-	if gotDeg := liveOutDegreeUnpinned(base, ov, hub); gotDeg != 1998 {
+	if gotDeg := base.liveOutDegreeUnpinned(ov, hub); gotDeg != 1998 {
 		t.Fatalf("liveOutDegreeUnpinned(hub) = %d, want 1998", gotDeg)
 	}
 

@@ -378,7 +378,7 @@ func (s *WalkScratch) clearTouched() {
 	s.queue = s.queue[:0]
 }
 
-func validateWalkDFA(dfa *WalkDFA) error {
+func (dfa *WalkDFA) validate() error {
 	if dfa == nil {
 		return fmt.Errorf("%w: nil DFA", ErrInvalidDFA)
 	}
@@ -419,7 +419,7 @@ func validateWalkDFA(dfa *WalkDFA) error {
 	return nil
 }
 
-func graphSpanUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32) (ProvenanceSpan, bool) {
+func (base *Reader) spanUnpinned(delta *DeltaOverlay, spanID uint32) (ProvenanceSpan, bool) {
 	if spanID == InvalidSpanID {
 		return ProvenanceSpan{}, false
 	}
@@ -435,7 +435,7 @@ func graphSpanUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32) (Proven
 	return ProvenanceSpan{}, false
 }
 
-func spanMatchesEdgeUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32, sf SpanFilter, src PageSource, failure *error) bool {
+func (base *Reader) spanMatchesEdgeUnpinned(delta *DeltaOverlay, spanID uint32, sf SpanFilter, src PageSource, failure *error) bool {
 	if !sf.Active {
 		return true
 	}
@@ -450,7 +450,7 @@ func spanMatchesEdgeUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32, s
 			return false
 		}
 	} else {
-		sp, ok = graphSpanUnpinned(base, delta, spanID)
+		sp, ok = base.spanUnpinned(delta, spanID)
 	}
 	if !ok {
 		return sf.AllowMissingSpan
@@ -484,27 +484,26 @@ func (r *Reader) TypedWalkInto(
 		return out, WalkTruncatedNone, ErrClosed
 	}
 	defer r.Unpin()
-	return typedWalkInto(r, nil, dfa, seeds, asOf, scratch, out, nil)
+	return scratch.walkInto(r, nil, dfa, seeds, asOf, out, nil)
 }
 
-func typedWalkInto(
+func (scratch *WalkScratch) walkInto(
 	base *Reader,
 	delta *DeltaOverlay,
 	dfa *WalkDFA,
 	seeds []uint32,
 	asOf int32,
-	scratch *WalkScratch,
 	out []WalkHit,
 	src PageSource,
 ) ([]WalkHit, uint32, error) {
-	if err := validateWalkDFA(dfa); err != nil {
+	if err := dfa.validate(); err != nil {
 		if scratch != nil {
 			scratch.lastTruncated = WalkTruncatedNone
 			scratch.lastVisits = 0
 		}
 		return out, WalkTruncatedNone, err
 	}
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if src != nil {
 		n = src.NodeCount()
 	}
@@ -734,7 +733,7 @@ func typedWalkInto(
 								continue
 							}
 							if hasDFASpan && !tr.SkipDFASpanFilter {
-								if !spanMatchesEdgeUnpinned(base, delta, e.Span, dfaSpan, src, &spanErr) {
+								if !base.spanMatchesEdgeUnpinned(delta, e.Span, dfaSpan, src, &spanErr) {
 									if spanErr != nil {
 										scratch.clearTouched()
 										scratch.ResetStats()
@@ -744,7 +743,7 @@ func typedWalkInto(
 								}
 							}
 							if tr.SpanFilter.Active {
-								if !spanMatchesEdgeUnpinned(base, delta, e.Span, tr.SpanFilter, src, &spanErr) {
+								if !base.spanMatchesEdgeUnpinned(delta, e.Span, tr.SpanFilter, src, &spanErr) {
 									if spanErr != nil {
 										scratch.clearTouched()
 										scratch.ResetStats()

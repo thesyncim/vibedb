@@ -462,7 +462,7 @@ func (p *Pushdown) appendProjected(dst, doc []byte) ([]byte, error) {
 	first := true
 	if pf := p.projFast; pf != nil {
 		var starts, ends [maxMultiProject]int
-		if present, ok := topFieldsInto(doc, pf, &starts, &ends); ok {
+		if present, ok := pf.topFieldsInto(doc, &starts, &ends); ok {
 			for mask := present; mask != 0; mask &= mask - 1 {
 				k := bits.TrailingZeros16(mask)
 				if !first {

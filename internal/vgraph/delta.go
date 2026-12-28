@@ -378,7 +378,7 @@ func (d *DeltaOverlay) SubtreeUnionIntersectInto(
 		return dst
 	}
 	defer d.Unpin()
-	return subtreeUnionIntersectInto(d.base, d, anchor, subtreeRoot, filter, scratch, dst)
+	return d.base.subtreeUnionIntersectInto(d, anchor, subtreeRoot, filter, scratch, dst)
 }
 
 // PPRInto runs deterministic fixed-point Forward-Push PPR over base + overlay.
@@ -393,7 +393,7 @@ func (d *DeltaOverlay) PPRInto(
 		return dst
 	}
 	defer d.Unpin()
-	return pprInto(d.base, d, seeds, cfg, scratch, dst)
+	return d.base.pprInto(d, seeds, cfg, scratch, dst)
 }
 
 // PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR over base + overlay.
@@ -408,7 +408,7 @@ func (d *DeltaOverlay) PushPPRInto(
 		return dst
 	}
 	defer d.Unpin()
-	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst, nil, nil)
+	return scratch.pushInto(d.base, d, seeds, cfg, dst, nil, nil)
 }
 
 // TypedWalkInto runs a bounded multi-hop DFA traversal over base + overlay,
@@ -428,7 +428,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 		return out, WalkTruncatedNone, ErrClosed
 	}
 	defer d.Unpin()
-	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out, nil)
+	return scratch.walkInto(d.base, d, dfa, seeds, asOf, out, nil)
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
@@ -443,7 +443,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 		return SignedResult{}, ErrClosed
 	}
 	defer d.Unpin()
-	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch, nil)
+	return scratch.componentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, nil)
 }
 
 // TraverseTypedInto runs bounded-hop deterministic BFS over base + overlay.
@@ -478,7 +478,7 @@ func (d *DeltaOverlay) ShortestPathInto(
 		return path, 0, false
 	}
 	defer d.Unpin()
-	return shortestPathInto(d.base, d, src, dst, dir, filter, weightFn, scratch, path)
+	return d.base.shortestPathInto(d, src, dst, dir, filter, weightFn, scratch, path)
 }
 
 // StronglyConnectedComponentsInto runs Reader.StronglyConnectedComponentsInto
@@ -493,7 +493,7 @@ func (d *DeltaOverlay) StronglyConnectedComponentsInto(
 		return members, append(offsets, 0)
 	}
 	defer d.Unpin()
-	return stronglyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
+	return d.base.stronglyConnectedComponentsInto(d, filter, scratch, members, offsets)
 }
 
 // WeaklyConnectedComponentsInto runs Reader.WeaklyConnectedComponentsInto over
@@ -508,7 +508,7 @@ func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
 		return members, append(offsets, 0)
 	}
 	defer d.Unpin()
-	return weaklyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
+	return d.base.weaklyConnectedComponentsInto(d, filter, scratch, members, offsets)
 }
 
 // Closed reports whether Close has been initiated on d.

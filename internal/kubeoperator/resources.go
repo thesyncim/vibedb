@@ -7,29 +7,29 @@ import (
 )
 
 func (r *Reconciler) convergeResources(ctx context.Context, cluster *VibeDBCluster, shardReplicas int32, tlsState tlsInspection) error {
-	if _, err := r.Client.ApplyConfigMap(ctx, buildClusterConfigMap(cluster)); err != nil {
+	if _, err := r.Client.ApplyConfigMap(ctx, cluster.buildConfigMap()); err != nil {
 		return fmt.Errorf("apply configmap: %w", err)
 	}
-	if _, err := r.Client.ApplyService(ctx, buildShardPeerService(cluster)); err != nil {
+	if _, err := r.Client.ApplyService(ctx, cluster.buildShardPeerService()); err != nil {
 		return fmt.Errorf("apply shard peer service: %w", err)
 	}
-	if _, err := r.Client.ApplyService(ctx, buildGatewayService(cluster)); err != nil {
+	if _, err := r.Client.ApplyService(ctx, cluster.buildGatewayService()); err != nil {
 		return fmt.Errorf("apply gateway service: %w", err)
 	}
-	if _, err := r.Client.ApplyPodDisruptionBudget(ctx, buildShardPDB(cluster, shardReplicas)); err != nil {
+	if _, err := r.Client.ApplyPodDisruptionBudget(ctx, cluster.buildShardPDB(shardReplicas)); err != nil {
 		return fmt.Errorf("apply shard pdb: %w", err)
 	}
-	if _, err := r.Client.ApplyPodDisruptionBudget(ctx, buildGatewayPDB(cluster)); err != nil {
+	if _, err := r.Client.ApplyPodDisruptionBudget(ctx, cluster.buildGatewayPDB()); err != nil {
 		return fmt.Errorf("apply gateway pdb: %w", err)
 	}
-	if _, err := r.Client.ApplyStatefulSet(ctx, buildShardStatefulSet(cluster, shardReplicas, tlsState)); err != nil {
+	if _, err := r.Client.ApplyStatefulSet(ctx, cluster.buildShardStatefulSet(shardReplicas, tlsState)); err != nil {
 		return fmt.Errorf("apply shard statefulset: %w", err)
 	}
-	if _, err := r.Client.ApplyDeployment(ctx, buildGatewayDeployment(cluster, tlsState)); err != nil {
+	if _, err := r.Client.ApplyDeployment(ctx, cluster.buildGatewayDeployment(tlsState)); err != nil {
 		return fmt.Errorf("apply gateway deployment: %w", err)
 	}
 	if cluster.Spec.Backup.Enabled {
-		if _, err := r.Client.ApplyCronJob(ctx, buildBackupCronJob(cluster)); err != nil {
+		if _, err := r.Client.ApplyCronJob(ctx, cluster.buildBackupCronJob()); err != nil {
 			return fmt.Errorf("apply backup cronjob: %w", err)
 		}
 	} else {
@@ -51,7 +51,7 @@ func gatewayPDBName(clusterName string) string        { return clusterName + "-g
 func clusterConfigMapName(clusterName string) string  { return clusterName + "-config" }
 func backupCronJobName(clusterName string) string     { return clusterName + "-backup" }
 
-func ownerRef(cluster *VibeDBCluster) OwnerReference {
+func (cluster *VibeDBCluster) ownerRef() OwnerReference {
 	return OwnerReference{
 		APIVersion:         CRDAPIVersion,
 		Kind:               CRDKind,
@@ -62,7 +62,7 @@ func ownerRef(cluster *VibeDBCluster) OwnerReference {
 	}
 }
 
-func clusterLabels(cluster *VibeDBCluster, component string) map[string]string {
+func (cluster *VibeDBCluster) labels(component string) map[string]string {
 	return map[string]string{
 		LabelCluster:   cluster.Metadata.Name,
 		LabelName:      "vibedb-" + component,
@@ -72,14 +72,14 @@ func clusterLabels(cluster *VibeDBCluster, component string) map[string]string {
 	}
 }
 
-func selectorLabels(cluster *VibeDBCluster, component string) map[string]string {
+func (cluster *VibeDBCluster) selectorLabels(component string) map[string]string {
 	return map[string]string{
 		LabelCluster:   cluster.Metadata.Name,
 		LabelComponent: component,
 	}
 }
 
-func buildClusterConfigMap(cluster *VibeDBCluster) *ConfigMap {
+func (cluster *VibeDBCluster) buildConfigMap() *ConfigMap {
 	data := map[string]string{
 		"cluster.name":       cluster.Metadata.Name,
 		"shards.replicas":    strconv.FormatInt(int64(cluster.Spec.Shards.Replicas), 10),
@@ -103,26 +103,26 @@ func buildClusterConfigMap(cluster *VibeDBCluster) *ConfigMap {
 		Metadata: ObjectMeta{
 			Name:            clusterConfigMapName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "config"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("config"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Data: data,
 	}
 }
 
-func buildShardPeerService(cluster *VibeDBCluster) *Service {
+func (cluster *VibeDBCluster) buildShardPeerService() *Service {
 	return &Service{
 		TypeMeta: TypeMeta{APIVersion: "v1", Kind: "Service"},
 		Metadata: ObjectMeta{
 			Name:            shardPeerServiceName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "shard"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("shard"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: ServiceSpec{
 			ClusterIP:                "None",
 			PublishNotReadyAddresses: true,
-			Selector:                 selectorLabels(cluster, "shard"),
+			Selector:                 cluster.selectorLabels("shard"),
 			Ports: []ServicePort{
 				{Name: "peer", Port: 7411, TargetPort: *StrVal("peer"), Protocol: "TCP"},
 				{Name: "native", Port: 7511, TargetPort: *StrVal("native"), Protocol: "TCP"},
@@ -133,18 +133,18 @@ func buildShardPeerService(cluster *VibeDBCluster) *Service {
 	}
 }
 
-func buildGatewayService(cluster *VibeDBCluster) *Service {
+func (cluster *VibeDBCluster) buildGatewayService() *Service {
 	return &Service{
 		TypeMeta: TypeMeta{APIVersion: "v1", Kind: "Service"},
 		Metadata: ObjectMeta{
 			Name:            gatewayServiceName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "gateway"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("gateway"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: ServiceSpec{
 			Type:     cluster.Spec.Gateways.ServiceType,
-			Selector: selectorLabels(cluster, "gateway"),
+			Selector: cluster.selectorLabels("gateway"),
 			Ports: []ServicePort{
 				{Name: "client", Port: 7400, TargetPort: *StrVal("client"), Protocol: "TCP"},
 				{Name: "control", Port: 7401, TargetPort: *StrVal("control"), Protocol: "TCP"},
@@ -153,23 +153,23 @@ func buildGatewayService(cluster *VibeDBCluster) *Service {
 	}
 }
 
-func buildShardPDB(cluster *VibeDBCluster, replicas int32) *PodDisruptionBudget {
+func (cluster *VibeDBCluster) buildShardPDB(replicas int32) *PodDisruptionBudget {
 	return &PodDisruptionBudget{
 		TypeMeta: TypeMeta{APIVersion: "policy/v1", Kind: "PodDisruptionBudget"},
 		Metadata: ObjectMeta{
 			Name:            shardPDBName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "shard"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("shard"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: PodDisruptionBudgetSpec{
 			MinAvailable: IntVal(MinQuorum(replicas)),
-			Selector:     &LabelSelector{MatchLabels: selectorLabels(cluster, "shard")},
+			Selector:     &LabelSelector{MatchLabels: cluster.selectorLabels("shard")},
 		},
 	}
 }
 
-func buildGatewayPDB(cluster *VibeDBCluster) *PodDisruptionBudget {
+func (cluster *VibeDBCluster) buildGatewayPDB() *PodDisruptionBudget {
 	minAvail := cluster.Spec.Gateways.Replicas - 1
 	if minAvail < 1 {
 		minAvail = 1
@@ -179,12 +179,12 @@ func buildGatewayPDB(cluster *VibeDBCluster) *PodDisruptionBudget {
 		Metadata: ObjectMeta{
 			Name:            gatewayPDBName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
-			Labels:          clusterLabels(cluster, "gateway"),
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			Labels:          cluster.labels("gateway"),
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: PodDisruptionBudgetSpec{
 			MinAvailable: IntVal(minAvail),
-			Selector:     &LabelSelector{MatchLabels: selectorLabels(cluster, "gateway")},
+			Selector:     &LabelSelector{MatchLabels: cluster.selectorLabels("gateway")},
 		},
 	}
 }
@@ -207,7 +207,7 @@ func hardenedContainerSecurityContext() *SecurityContext {
 	}
 }
 
-func templateAnnotations(cluster *VibeDBCluster, tlsState tlsInspection) map[string]string {
+func (cluster *VibeDBCluster) templateAnnotations(tlsState tlsInspection) map[string]string {
 	ann := map[string]string{
 		AnnotationDesiredImage: cluster.Spec.Image,
 	}
@@ -223,9 +223,9 @@ func templateAnnotations(cluster *VibeDBCluster, tlsState tlsInspection) map[str
 	return ann
 }
 
-func buildShardStatefulSet(cluster *VibeDBCluster, replicas int32, tlsState tlsInspection) *StatefulSet {
-	sel := selectorLabels(cluster, "shard")
-	labels := clusterLabels(cluster, "shard")
+func (cluster *VibeDBCluster) buildShardStatefulSet(replicas int32, tlsState tlsInspection) *StatefulSet {
+	sel := cluster.selectorLabels("shard")
+	labels := cluster.labels("shard")
 
 	env := []EnvVar{
 		{Name: "VIBEDB_CLUSTER_NAME", Value: cluster.Metadata.Name},
@@ -270,7 +270,7 @@ func buildShardStatefulSet(cluster *VibeDBCluster, replicas int32, tlsState tlsI
 			Name:            shardStatefulSetName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
 			Labels:          labels,
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: StatefulSetSpec{
 			ServiceName:          shardPeerServiceName(cluster.Metadata.Name),
@@ -289,7 +289,7 @@ func buildShardStatefulSet(cluster *VibeDBCluster, replicas int32, tlsState tlsI
 			Template: PodTemplateSpec{
 				Metadata: ObjectMeta{
 					Labels:      labels,
-					Annotations: templateAnnotations(cluster, tlsState),
+					Annotations: cluster.templateAnnotations(tlsState),
 				},
 				Spec: PodSpec{
 					AutomountServiceAccountToken:  boolPtr(false),
@@ -348,9 +348,9 @@ func buildShardStatefulSet(cluster *VibeDBCluster, replicas int32, tlsState tlsI
 	}
 }
 
-func buildGatewayDeployment(cluster *VibeDBCluster, tlsState tlsInspection) *Deployment {
-	sel := selectorLabels(cluster, "gateway")
-	labels := clusterLabels(cluster, "gateway")
+func (cluster *VibeDBCluster) buildGatewayDeployment(tlsState tlsInspection) *Deployment {
+	sel := cluster.selectorLabels("gateway")
+	labels := cluster.labels("gateway")
 
 	mounts := []VolumeMount{
 		{Name: "config", MountPath: "/etc/vibedb", ReadOnly: true},
@@ -374,7 +374,7 @@ func buildGatewayDeployment(cluster *VibeDBCluster, tlsState tlsInspection) *Dep
 			Name:            gatewayDeploymentName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
 			Labels:          labels,
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: DeploymentSpec{
 			Replicas: int32Ptr(cluster.Spec.Gateways.Replicas),
@@ -389,7 +389,7 @@ func buildGatewayDeployment(cluster *VibeDBCluster, tlsState tlsInspection) *Dep
 			Template: PodTemplateSpec{
 				Metadata: ObjectMeta{
 					Labels:      labels,
-					Annotations: templateAnnotations(cluster, tlsState),
+					Annotations: cluster.templateAnnotations(tlsState),
 				},
 				Spec: PodSpec{
 					AutomountServiceAccountToken:  boolPtr(false),
@@ -421,15 +421,15 @@ func buildGatewayDeployment(cluster *VibeDBCluster, tlsState tlsInspection) *Dep
 	}
 }
 
-func buildBackupCronJob(cluster *VibeDBCluster) *CronJob {
-	labels := clusterLabels(cluster, "backup")
+func (cluster *VibeDBCluster) buildBackupCronJob() *CronJob {
+	labels := cluster.labels("backup")
 	return &CronJob{
 		TypeMeta: TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
 		Metadata: ObjectMeta{
 			Name:            backupCronJobName(cluster.Metadata.Name),
 			Namespace:       cluster.Metadata.Namespace,
 			Labels:          labels,
-			OwnerReferences: []OwnerReference{ownerRef(cluster)},
+			OwnerReferences: []OwnerReference{cluster.ownerRef()},
 		},
 		Spec: CronJobSpec{
 			Schedule:                   cluster.Spec.Backup.Schedule,
