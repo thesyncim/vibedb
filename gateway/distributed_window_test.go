@@ -293,13 +293,15 @@ func TestDistributedWindowWarmZeroAllocs(t *testing.T) {
 	if _, err := ExecuteDistributedWindow(&aParts, alignedShards, aPlan, 16, &aSc); err != nil {
 		t.Fatal(err)
 	}
-	aAllocs := testing.AllocsPerRun(50, func() {
-		if _, err := ExecuteDistributedWindow(&aParts, alignedShards, aPlan, 16, &aSc); err != nil {
-			t.Fatal(err)
+	if !raceDetectorEnabled {
+		aAllocs := testing.AllocsPerRun(50, func() {
+			if _, err := ExecuteDistributedWindow(&aParts, alignedShards, aPlan, 16, &aSc); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if aAllocs != 0 {
+			t.Fatalf("aligned WINDOW warm allocs=%v, want 0", aAllocs)
 		}
-	})
-	if aAllocs != 0 {
-		t.Fatalf("aligned WINDOW warm allocs=%v, want 0", aAllocs)
 	}
 
 	repShards := makeWindowTestShards(16, 128, 16, 27182, false, false)

@@ -3,8 +3,9 @@ package query
 import (
 	"math"
 	"math/bits"
-	"runtime"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 const (
@@ -295,12 +296,14 @@ func (t *LEOFeedbackTable) Reset() {
 	if t == nil {
 		return
 	}
+	var backoff cpuwait.Backoff
 	for i := range t.slots {
 		s := &t.slots[i]
+		backoff.Reset()
 		for {
 			cur := s.seq.Load()
 			if cur&1 != 0 {
-				runtime.Gosched()
+				backoff.Spin()
 				continue
 			}
 			if !s.seq.CompareAndSwap(cur, cur+1) {
@@ -562,10 +565,11 @@ func (t *LEOFeedbackTable) recordInternal(
 		victimSlot = (h + (evictOffset & (leoMaxProbe - 1))) & mask
 	}
 	slot := &t.slots[victimSlot]
+	var backoff cpuwait.Backoff
 	for spin := 0; spin < leoMaxSpins; spin++ {
 		s := slot.seq.Load()
 		if s&1 != 0 {
-			runtime.Gosched()
+			backoff.Spin()
 			continue
 		}
 		if !slot.seq.CompareAndSwap(s, s+1) {

@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
@@ -338,6 +338,7 @@ func (s *Share) tryChargeRefill(n int64, idx uint8, countRefused bool) bool {
 	ceiling := s.cacheCeiling
 	batch := s.cacheBatch
 	drained := false
+	var backoff cpuwait.Backoff
 	for spins := 0; ; spins++ {
 		committed := s.committed.Load()
 		if n > limit-committed {
@@ -371,7 +372,7 @@ func (s *Share) tryChargeRefill(n int64, idx uint8, countRefused bool) bool {
 			s.contended.Store(true)
 		}
 		if spins >= 4 && spins&3 == 0 {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }
@@ -392,6 +393,7 @@ func (s *Share) tryChargeDirect(n int64, countRefused bool) bool {
 func (s *Share) tryChargeDirectSlow(n int64, countRefused bool) bool {
 	limit := s.limit
 	drained := s.cacheBatch == 0
+	var backoff cpuwait.Backoff
 	for spins := 0; ; spins++ {
 		committed := s.committed.Load()
 		if n > limit-committed {
@@ -412,7 +414,7 @@ func (s *Share) tryChargeDirectSlow(n int64, countRefused bool) bool {
 			return true
 		}
 		if spins >= 4 && spins&3 == 0 {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }

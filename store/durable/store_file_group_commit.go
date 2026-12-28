@@ -5,11 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"runtime"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
@@ -324,6 +324,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 	}
 	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
 		deadline := time.Now().Add(adaptiveFullSyncWait(ewmaNanos))
+		var backoff cpuwait.Backoff
 		for spin := 0; ; spin++ {
 			if closed != nil && closed.Load() {
 				return
@@ -335,7 +336,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 				if spin&7 == 7 && !time.Now().Before(deadline) {
 					return
 				}
-				runtime.Gosched()
+				backoff.Spin()
 				continue
 			}
 			remaining := time.Until(deadline)
@@ -343,7 +344,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 				return
 			}
 			if remaining <= 20*time.Microsecond {
-				runtime.Gosched()
+				backoff.Spin()
 			} else {
 				time.Sleep(20 * time.Microsecond)
 			}
@@ -356,6 +357,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 	lastGrow := now
 	lastLen := queueLen.Load()
 	const pollBatch = 64
+	var backoff cpuwait.Backoff
 	for {
 		grew := false
 		for range pollBatch {
@@ -372,7 +374,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 				break
 			}
 			if !multiCore {
-				runtime.Gosched()
+				backoff.Spin()
 				break
 			}
 		}

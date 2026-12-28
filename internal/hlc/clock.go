@@ -3,10 +3,11 @@ package hlc
 import (
 	"errors"
 	"math"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 const (
@@ -136,6 +137,7 @@ func (c *Clock) MaxOffset() time.Duration {
 // Peek returns the latest timestamp generated or observed by the clock without
 // advancing it. Peek is lock-free and never writes to the clock's cache line.
 func (c *Clock) Peek() Timestamp {
+	var backoff cpuwait.Backoff
 	for spins := 0; ; spins++ {
 		if ep := c.epoch.Load(); ep != nil {
 			p := ep.packed.Load()
@@ -147,7 +149,7 @@ func (c *Clock) Peek() Timestamp {
 		s1 := c.seq.Load()
 		if s1&1 != 0 {
 			if spins >= maxSpinIters {
-				runtime.Gosched()
+				backoff.Spin()
 			}
 			continue
 		}
@@ -161,7 +163,7 @@ func (c *Clock) Peek() Timestamp {
 			return Timestamp{WallTime: w, Logical: l}
 		}
 		if spins >= maxSpinIters {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }
@@ -196,6 +198,7 @@ func (c *Clock) tryNowFast(pt int64) (Timestamp, bool) {
 		}
 		base := ep.baseWall
 		retired := false
+		var backoff cpuwait.Backoff
 		for spins := 0; ; spins++ {
 			p := ep.packed.Load()
 			if p&packedSlowBit != 0 {
@@ -224,7 +227,7 @@ func (c *Clock) tryNowFast(pt int64) (Timestamp, bool) {
 				return Timestamp{WallTime: newW, Logical: newL}, true
 			}
 			if spins >= maxSpinIters {
-				runtime.Gosched()
+				backoff.Spin()
 			}
 		}
 		if retired && c.epoch.Load() != ep {
@@ -296,6 +299,7 @@ func (c *Clock) tryUpdateFast(remote Timestamp, pt int64) (Timestamp, error, boo
 		}
 		base := ep.baseWall
 		retired := false
+		var backoff cpuwait.Backoff
 		for spins := 0; ; spins++ {
 			p := ep.packed.Load()
 			if p&packedSlowBit != 0 {
@@ -315,7 +319,7 @@ func (c *Clock) tryUpdateFast(remote Timestamp, pt int64) (Timestamp, error, boo
 				return Timestamp{WallTime: newW, Logical: newL}, nil, true
 			}
 			if spins >= maxSpinIters {
-				runtime.Gosched()
+				backoff.Spin()
 			}
 		}
 		if retired && c.epoch.Load() != ep {
@@ -372,6 +376,7 @@ func (c *Clock) tryAbsorbFast(floor Timestamp, pt int64) (Timestamp, bool) {
 		}
 		base := ep.baseWall
 		retired := false
+		var backoff cpuwait.Backoff
 		for spins := 0; ; spins++ {
 			p := ep.packed.Load()
 			if p&packedSlowBit != 0 {
@@ -388,7 +393,7 @@ func (c *Clock) tryAbsorbFast(floor Timestamp, pt int64) (Timestamp, bool) {
 				return next, true
 			}
 			if spins >= maxSpinIters {
-				runtime.Gosched()
+				backoff.Spin()
 			}
 		}
 		if retired && c.epoch.Load() != ep {

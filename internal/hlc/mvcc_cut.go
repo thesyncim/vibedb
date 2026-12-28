@@ -2,10 +2,11 @@ package hlc
 
 import (
 	"math"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 // ReadDecision classifies an MVCC version timestamp against a ReadCut's
@@ -243,6 +244,7 @@ func (s *closedTimestampSlot) tryAdvance(closedTS Timestamp, yield bool) (done, 
 		}
 		return false, false
 	}
+	var backoff cpuwait.Backoff
 	for spins := 0; ; spins++ {
 		p := s.packed.Load()
 		if p&packedSlowBit != 0 {
@@ -261,7 +263,7 @@ func (s *closedTimestampSlot) tryAdvance(closedTS Timestamp, yield bool) (done, 
 			return true, true
 		}
 		if yield && spins >= maxSpinIters {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }
@@ -313,6 +315,7 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 // zero Timestamp if no closed timestamp has been recorded for that group.
 func (t *ClosedTimestampTracker) SafeFollowerReadTS(groupID uint64) Timestamp {
 	shard := &t.shards[closedShardIdx(groupID)]
+	var backoff cpuwait.Backoff
 	for spins := 0; ; spins++ {
 		slot := shard.snap.Load().lookup(groupID)
 		if slot == nil {
@@ -327,7 +330,7 @@ func (t *ClosedTimestampTracker) SafeFollowerReadTS(groupID uint64) Timestamp {
 			return Timestamp{WallTime: w, Logical: l}
 		}
 		if spins >= maxSpinIters {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }

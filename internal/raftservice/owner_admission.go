@@ -3,8 +3,8 @@ package raftservice
 import (
 	"context"
 	"errors"
-	"runtime"
 
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -37,9 +37,11 @@ func (owner *Owner) closePublishGate() {
 	for i := range owner.publishGate {
 		owner.publishGate[i].state.Or(publishClosedBit)
 	}
+	var backoff cpuwait.Backoff
 	for i := range owner.publishGate {
+		backoff.Reset()
 		for owner.publishGate[i].state.Load()&^publishClosedBit != 0 {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }
