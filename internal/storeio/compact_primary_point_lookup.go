@@ -100,6 +100,19 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 				goto headCmpDone
 			}
 		}
+		if i+4 <= cmpLen {
+			hw := binary.BigEndian.Uint32(head[i:])
+			kw := binary.BigEndian.Uint32(key[i:])
+			if hw != kw {
+				if hw < kw {
+					cmp = -1
+				} else {
+					cmp = 1
+				}
+				goto headCmpDone
+			}
+			i += 4
+		}
 		for ; i < cmpLen; i++ {
 			if head[i] != key[i] {
 				if head[i] < key[i] {
@@ -173,68 +186,203 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		}
 		matched += 8
 	}
+	if matched+4 <= minHead {
+		diff := binary.LittleEndian.Uint32(head[matched:]) ^ binary.LittleEndian.Uint32(key[matched:])
+		if diff != 0 {
+			matched += bits.TrailingZeros32(diff) >> 3
+			goto headMatchedDone
+		}
+		matched += 4
+	}
 	for matched < minHead && head[matched] == key[matched] {
 		matched++
 	}
 headMatchedDone:
 	cursor += length
+	limit := len(data) - 16
+	// Invariant: whenever we have not returned on k[row-1], k[row-1] < key
+	// strictly, so matched < keyLen and key[matched] is always in bounds.
+	keyAtMatched := key[matched]
 	for row := rowStart + 1; row < rowEnd; row++ {
-		if cursor >= len(data) {
-			return -1, false
+		if matched < 15 && cursor <= limit {
+			// Tight inner loop: packed != 0xff && prefix == matched && suffix in 1..15
+			// iff uint8(packed - (matched<<4) - 1) < 15. Because keys are strictly
+			// ascending, checking the last key's differing byte in a 4-row (suffix=1)
+			// or 3-row (suffix=2) window proves the whole window is < key in one load.
+			basePack := byte(matched << 4)
+			want1Pattern := uint64(basePack+1) * 0x0001000100010001
+			want2Pattern := uint64(basePack+2) * 0x0001000001000001
+			for row < rowEnd && cursor <= limit {
+				w := binary.LittleEndian.Uint64(data[cursor:])
+				sub := byte(w) - basePack - 1
+				if sub >= 15 {
+					break
+				}
+				if sub == 0 && row+4 <= rowEnd && w&0x00ff00ff00ff00ff == want1Pattern && byte(w>>56) < keyAtMatched {
+					previousLen = matched + 1
+					cursor += 8
+					row += 4
+					continue
+				}
+				if sub == 1 && row+3 <= rowEnd && w&0x00ff0000ff0000ff == want2Pattern && byte(w>>56) < keyAtMatched {
+					previousLen = matched + 2
+					cursor += 9
+					row += 3
+					continue
+				}
+				if byte(w>>8) < keyAtMatched {
+					suffix := int(sub) + 1
+					previousLen = matched + suffix
+					cursor += 1 + suffix
+					row++
+					continue
+				}
+				break
+			}
+			if row >= rowEnd {
+				return rowEnd, false
+			}
 		}
-		packed := data[cursor]
-		cursor++
-		var prefix, suffix int
-		if packed != 0xff {
-			prefix = int(packed >> 4)
-			suffix = int(packed & 15)
-		} else {
-			p, pn, ok := readCompactUvarint(data[cursor:])
-			if !ok {
-				return -1, false
+		var prefix, suffix, tailStart int
+		if cursor <= limit {
+			pair := binary.LittleEndian.Uint16(data[cursor:])
+			packed := byte(pair)
+			if packed != 0xff {
+				prefix = int(packed >> 4)
+				suffix = int(packed & 15)
+				if prefix > previousLen {
+					return -1, false
+				}
+				previousLen = prefix + suffix
+				tailStart = cursor + 1
+				cursor = tailStart + suffix
+				if prefix > matched {
+					continue
+				}
+				if prefix == matched {
+					if suffix == 0 {
+						continue
+					}
+					tc := byte(pair >> 8)
+					if tc < keyAtMatched {
+						continue
+					}
+					if tc > keyAtMatched {
+						return row, false
+					}
+					if suffix == 1 {
+						matched = prefix + 1
+						if matched == keyLen {
+							return row, true
+						}
+						keyAtMatched = key[matched]
+						continue
+					}
+					goto tailMatchFrom1
+				}
+				if suffix == 0 {
+					matched = prefix
+					keyAtMatched = key[matched]
+					continue
+				}
+				tc := byte(pair >> 8)
+				kc := key[prefix]
+				if tc > kc {
+					return row, false
+				}
+				if tc < kc {
+					matched = prefix
+					keyAtMatched = kc
+					continue
+				}
+				if suffix == 1 {
+					matched = prefix + 1
+					if matched == keyLen {
+						return row, true
+					}
+					keyAtMatched = key[matched]
+					continue
+				}
+				goto tailMatchFrom1
 			}
-			cursor += pn
-			s, sn, ok := readCompactUvarint(data[cursor:])
-			if !ok {
-				return -1, false
-			}
-			cursor += sn
-			if p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
-				return -1, false
-			}
-			prefix, suffix = int(p), int(s)
 		}
-		if prefix > previousLen || suffix > len(data)-cursor {
-			return -1, false
+		{
+			rem := len(data) - cursor
+			if rem <= 0 {
+				return -1, false
+			}
+			packed := data[cursor]
+			cursor++
+			rem--
+			if packed != 0xff {
+				prefix = int(packed >> 4)
+				suffix = int(packed & 15)
+			} else {
+				p, pn, ok := readCompactUvarint(data[cursor:])
+				if !ok {
+					return -1, false
+				}
+				cursor += pn
+				rem -= pn
+				s, sn, ok := readCompactUvarint(data[cursor:])
+				if !ok {
+					return -1, false
+				}
+				cursor += sn
+				rem -= sn
+				if p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
+					return -1, false
+				}
+				prefix, suffix = int(p), int(s)
+			}
+			if prefix > previousLen || suffix > rem {
+				return -1, false
+			}
 		}
 		previousLen = prefix + suffix
-		tailStart := cursor
+		tailStart = cursor
 		cursor += suffix
 		if prefix > matched {
 			continue
 		}
-		restLen := keyLen - prefix
-		if suffix == 1 && restLen >= 1 {
+		if suffix == 0 {
+			if prefix == keyLen {
+				return row, true
+			}
+			matched = prefix
+			keyAtMatched = key[matched]
+			continue
+		}
+		if prefix == keyLen {
+			return row, false
+		}
+		{
 			tc := data[tailStart]
 			kc := key[prefix]
-			if tc == kc {
-				if restLen == 1 {
-					return row, true
-				}
-				matched = prefix + 1
-				continue
-			}
 			if tc > kc {
 				return row, false
 			}
-			matched = prefix
+			if tc < kc {
+				matched = prefix
+				keyAtMatched = kc
+				continue
+			}
+		}
+		if suffix == 1 {
+			matched = prefix + 1
+			if matched == keyLen {
+				return row, true
+			}
+			keyAtMatched = key[matched]
 			continue
 		}
-		same := 0
+	tailMatchFrom1:
+		restLen := keyLen - prefix
 		cmpLen := suffix
 		if restLen < cmpLen {
 			cmpLen = restLen
 		}
+		same := 1
 		for same+8 <= cmpLen {
 			diff := binary.LittleEndian.Uint64(data[tailStart+same:]) ^ binary.LittleEndian.Uint64(key[prefix+same:])
 			if diff != 0 {
@@ -254,6 +402,7 @@ headMatchedDone:
 			return row, false
 		}
 		matched = prefix + same
+		keyAtMatched = key[matched]
 	}
 	return rowEnd, false
 }

@@ -420,15 +420,17 @@ func (s *Snapshot) BatchProbeProjectedInto(
 		projectedOut[i] = ok
 		if found && ok {
 			for j := range rowDst {
-				if len(rowDst[j].Text) > 0 {
-					start := len(sc.batchText)
-					sc.batchText = append(sc.batchText, rowDst[j].Text...)
-					rowDst[j].Text = sc.batchText[start:len(sc.batchText)]
-				}
 				if len(rowDst[j].Raw) > 0 {
 					start := len(sc.batchText)
 					sc.batchText = append(sc.batchText, rowDst[j].Raw...)
-					rowDst[j].Raw = sc.batchText[start:len(sc.batchText)]
+					rowDst[j].Raw = sc.batchText[start:len(sc.batchText):len(sc.batchText)]
+					if rowDst[j].Kind == PointFieldString {
+						rowDst[j].Text = rowDst[j].Raw[1 : len(rowDst[j].Raw)-1]
+					}
+				} else if len(rowDst[j].Text) > 0 {
+					start := len(sc.batchText)
+					sc.batchText = append(sc.batchText, rowDst[j].Text...)
+					rowDst[j].Text = sc.batchText[start:len(sc.batchText):len(sc.batchText)]
 				}
 			}
 		}

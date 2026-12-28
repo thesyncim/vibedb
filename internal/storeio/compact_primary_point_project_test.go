@@ -260,3 +260,59 @@ func TestProjectPointFieldsWithoutWhere(t *testing.T) {
 		})
 	}
 }
+
+func TestFrontLowerBoundFastSWARWindowsAndPrefixInt(t *testing.T) {
+	// Exercise front-coded suffix=2 (3-row SWAR window) and suffix=1 (4-row SWAR window)
+	// plus matched==14 / matched>=15 boundary transitions.
+	for _, tc := range []struct {
+		name string
+		key  func(i int) []byte
+	}{
+		{"suffix2_pair", func(i int) []byte { return []byte{'k', 'e', 'y', ':', byte(1 + i/100), byte(i % 100), 0} }},
+		{"suffix1_wide", func(i int) []byte { return []byte{0x80, 0x01, 0x02, 0x03, byte('a' + (i / 60)), byte(1 + (i % 60))} }},
+		{"matched14_15", func(i int) []byte { return fmt.Appendf(nil, "0123456789abcd:%03d", i) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const n = 200
+			recs := make([]CommonPrimaryLeafRecord, n)
+			for i := range n {
+				recs[i] = CommonPrimaryLeafRecord{
+					Key:   tc.key(i),
+					Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"code":"ent-%06d","grp":%d,"ts":%d}`, i, i%8, 1700000000+i*10)},
+				}
+			}
+			view := compactProjectionTestView(t, recs)
+			var sc CompactPointScratch
+			for i := range n {
+				wantRank, wantOK := view.FindKey(recs[i].Key)
+				gotRank, gotOK := view.FindKeyPointScratch(recs[i].Key, &sc)
+				if gotRank != wantRank || gotOK != wantOK {
+					t.Fatalf("hit %d: got (%d,%v) want (%d,%v)", i, gotRank, gotOK, wantRank, wantOK)
+				}
+				miss := append(append([]byte(nil), recs[i].Key...), 'z')
+				wantRank, wantOK = view.FindKey(miss)
+				gotRank, gotOK = view.FindKeyPointScratch(miss, &sc)
+				if gotRank != wantRank || gotOK != wantOK {
+					t.Fatalf("miss %d: got (%d,%v) want (%d,%v)", i, gotRank, gotOK, wantRank, wantOK)
+				}
+			}
+			// Duplicate projKeys + whereKey == projKey + missing projKey.
+			proj := []string{"missing", "code", "ts", "code", "grp"}
+			var dst [5]CompactPointValue
+			for i := 0; i < n; i += 11 {
+				wv, wf, sup := view.ProjectPointFields(i, "code", proj, dst[:], &sc)
+				wantCode := fmt.Sprintf("ent-%06d", i)
+				if !sup || !wf || wv.Kind != CompactPointString || string(wv.Text) != wantCode {
+					t.Fatalf("row %d where=%+v wf=%v sup=%v", i, wv, wf, sup)
+				}
+				if dst[0].Kind != CompactPointMissing ||
+					dst[1].Kind != CompactPointString || string(dst[1].Text) != wantCode ||
+					dst[2].Kind != CompactPointInt64 || dst[2].IntVal != int64(1700000000+i*10) ||
+					dst[3].Kind != CompactPointString || string(dst[3].Text) != wantCode ||
+					dst[4].Kind != CompactPointInt64 || dst[4].IntVal != int64(i%8) {
+					t.Fatalf("row %d dst=%+v", i, dst)
+				}
+			}
+		})
+	}
+}
