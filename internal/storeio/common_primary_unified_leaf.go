@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -773,5 +774,211 @@ func (b *UnifiedPrimaryLeafBuilder) rowMatchesTemplate(at int, shape *unifiedPri
 			textAt = spans[segment].End
 		}
 	}
+	return true
+}
+
+const (
+	unifiedBuilderPoolMaxBytes  = 512 << 10
+	unifiedBuilderPoolMaxSpans  = 1 << 17
+	unifiedBuilderPoolMaxTable  = 65536
+	unifiedBuilderPoolMaxShapes = 4096
+)
+
+var unifiedPrimaryLeafBuilderPool = memlife.NewPool(
+	NewUnifiedPrimaryLeafBuilder,
+	(*UnifiedPrimaryLeafBuilder).resetForPool,
+)
+
+func acquireUnifiedPrimaryLeafBuilder() *UnifiedPrimaryLeafBuilder {
+	return unifiedPrimaryLeafBuilderPool.Get()
+}
+
+func releaseUnifiedPrimaryLeafBuilder(b *UnifiedPrimaryLeafBuilder) {
+	unifiedPrimaryLeafBuilderPool.Put(b)
+}
+
+func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
+	if b.counts.SlotCount() > unifiedBuilderPoolMaxTable || b.counts.ArenaBytes() > unifiedBuilderPoolMaxBytes ||
+		b.dictionaryID.SlotCount() > unifiedBuilderPoolMaxTable || b.dictionaryID.ArenaBytes() > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.stream.dictionaryTable) > unifiedBuilderPoolMaxTable ||
+		cap(b.compact.stream.dictionaryStamp) > unifiedBuilderPoolMaxTable {
+		return false
+	}
+	if cap(b.heap) > unifiedBuilderPoolMaxBytes ||
+		cap(b.spans) > unifiedBuilderPoolMaxSpans ||
+		cap(b.rows) > CompactPrimaryStripeMaxRows ||
+		cap(b.shapes) > unifiedBuilderPoolMaxShapes ||
+		cap(b.records) > CompactPrimaryStripeMaxRows ||
+		cap(b.ws.scratch) > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.payload) > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.overflow) > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.rawDocs) > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.stream.structuralBuf) > unifiedBuilderPoolMaxBytes ||
+		cap(b.compact.stream.structuralRows) > CompactPrimaryStripeMaxRows ||
+		cap(b.compact.streamValues) > unifiedBuilderPoolMaxSpans {
+		return false
+	}
+	b.indexStore = memlife.ResetSlice(b.indexStore[:cap(b.indexStore)], 16384)
+	b.ws.members = memlife.ReuseCap(b.ws.members, 16384)
+	b.ws.aux = memlife.ReuseCap(b.ws.aux, 16384)
+	b.ws.scratch = memlife.ReuseBytes(b.ws.scratch, unifiedBuilderPoolMaxBytes)
+	b.opaqueValues = false
+	b.vrt1Shape = 0
+	b.typedDocument = nil
+	b.heap = memlife.ReuseBytes(b.heap, unifiedBuilderPoolMaxBytes)
+	b.spans = memlife.ReuseCap(b.spans, unifiedBuilderPoolMaxSpans)
+	b.rows = memlife.ReuseCap(b.rows, CompactPrimaryStripeMaxRows)
+	b.shapes = memlife.ResetSlice(b.shapes[:cap(b.shapes)], unifiedBuilderPoolMaxShapes)
+	b.records = memlife.ResetSlice(b.records[:cap(b.records)], CompactPrimaryStripeMaxRows)
+	b.graphRecords = nil
+	b.graphPlaced = false
+	b.unplaced = false
+	b.plan = unifiedPrefixPlan{
+		templated:      memlife.ReuseCap(b.plan.templated, unifiedBuilderPoolMaxShapes),
+		templateShapes: memlife.ReuseCap(b.plan.templateShapes, unifiedBuilderPoolMaxShapes),
+	}
+	b.shapeRows = memlife.ReuseCap(b.shapeRows, unifiedBuilderPoolMaxShapes)
+	b.shapeSavings = memlife.ReuseCap(b.shapeSavings, unifiedBuilderPoolMaxShapes)
+	b.counts.Reset()
+	b.dictionary = memlife.ResetSlice(b.dictionary[:cap(b.dictionary)], unifiedBuilderPoolMaxShapes)
+	b.dictionaryID.Reset()
+	b.patchValues = memlife.ResetSlice(b.patchValues[:cap(b.patchValues)], CompactPrimaryStripeMaxRows)
+
+	b.compactSummaryPointers = memlife.ResetSlice(b.compactSummaryPointers[:cap(b.compactSummaryPointers)], PageCatalogMaxSkipIndexes)
+	b.compactSummaryMin = memlife.ResetSlice(b.compactSummaryMin[:cap(b.compactSummaryMin)], PageCatalogMaxSkipIndexes)
+	b.compactSummaryMax = memlife.ResetSlice(b.compactSummaryMax[:cap(b.compactSummaryMax)], PageCatalogMaxSkipIndexes)
+	b.compactSummaryValid = memlife.ReuseCap(b.compactSummaryValid, PageCatalogMaxSkipIndexes)
+	b.compactSummaryArena = memlife.ReuseBytes(b.compactSummaryArena, unifiedBuilderPoolMaxBytes)
+	b.compactSummaryProbe = memlife.ReuseBytes(b.compactSummaryProbe, unifiedBuilderPoolMaxBytes)
+
+	c := &b.compact
+	c.payload = memlife.ReuseBytes(c.payload, unifiedBuilderPoolMaxBytes)
+	c.shapeOrder = memlife.ReuseCap(c.shapeOrder, CompactPrimaryStripeMaxRows)
+	c.shapeEnds = memlife.ReuseCap(c.shapeEnds, unifiedBuilderPoolMaxShapes)
+	c.shapeCodes = memlife.ReuseBytes(c.shapeCodes, CompactPrimaryStripeMaxRows)
+	c.streamValues = memlife.ResetSlice(c.streamValues[:cap(c.streamValues)], unifiedBuilderPoolMaxSpans)
+	c.counts = memlife.ReuseCap(c.counts, CompactPrimaryStripeMaxRows)
+	c.overflow = memlife.ReuseBytes(c.overflow, unifiedBuilderPoolMaxBytes)
+	c.patchHeap = memlife.ReuseBytes(c.patchHeap, unifiedBuilderPoolMaxBytes)
+	c.patchEnds = memlife.ReuseCap(c.patchEnds, CompactPrimaryStripeMaxRows)
+	c.patchValues = memlife.ResetSlice(c.patchValues[:cap(c.patchValues)], unifiedBuilderPoolMaxSpans)
+	c.patchMods = memlife.ResetSlice(c.patchMods[:cap(c.patchMods)], CompactPrimaryStripeMaxRows)
+	c.patchGroups = memlife.ResetSlice(c.patchGroups[:cap(c.patchGroups)], unifiedBuilderPoolMaxShapes)
+	c.patchStreams = memlife.ReuseBytes(c.patchStreams, unifiedBuilderPoolMaxBytes)
+	c.shapeDeltas = memlife.ReuseCap(c.shapeDeltas, unifiedBuilderPoolMaxShapes)
+	c.shapeRemap = memlife.ReuseCap(c.shapeRemap, unifiedBuilderPoolMaxShapes)
+	c.shapeRaw = memlife.ReuseCap(c.shapeRaw, unifiedBuilderPoolMaxShapes)
+	c.rawDocs = memlife.ReuseBytes(c.rawDocs, unifiedBuilderPoolMaxBytes)
+	c.rawEnds = memlife.ReuseCap(c.rawEnds, CompactPrimaryStripeMaxRows)
+	c.enableVCC1 = false
+	c.bulkFSSTEnabled = false
+	c.bulkCanonical = false
+	c.bulkFSSTHints = memlife.ResetSlice(c.bulkFSSTHints[:cap(c.bulkFSSTHints)], 64)
+	for i := range c.bulkShapeHints {
+		h := &c.bulkShapeHints[i]
+		h.template = memlife.ReuseBytes(h.template, unifiedBuilderPoolMaxBytes)
+		h.skipMask = 0
+		h.hints = memlife.ResetSlice(h.hints[:cap(h.hints)], 64)
+	}
+	c.bulkShapeOn = false
+	c.bulkShapeHoles = 0
+	c.bulkShapeStatic = 0
+	c.bulkShapeSegLens = nil
+	c.bulkShapeHoleLens = nil
+
+	c.stamp.stamps = memlife.ReuseCap(c.stamp.stamps, CompactPrimaryStripeMaxRows)
+	c.stamp.entries = memlife.ReuseCap(c.stamp.entries, CompactPrimaryStripeMaxRows)
+	c.stamp.section = memlife.ReuseBytes(c.stamp.section, unifiedBuilderPoolMaxBytes)
+	c.stamp.ranks = memlife.ReuseCap(c.stamp.ranks, CompactPrimaryStripeMaxRows)
+
+	u := &c.union
+	u.payload = memlife.ReuseBytes(u.payload, unifiedBuilderPoolMaxBytes)
+	u.eligible = memlife.ReuseCap(u.eligible, CompactPrimaryStripeMaxRows)
+	u.shapeRemap = memlife.ReuseCap(u.shapeRemap, unifiedBuilderPoolMaxShapes)
+	u.shapeCounts = memlife.ReuseCap(u.shapeCounts, unifiedBuilderPoolMaxShapes)
+	u.counts = memlife.ReuseCap(u.counts, CompactPrimaryStripeMaxRows)
+	u.shapeEnds = memlife.ReuseCap(u.shapeEnds, unifiedBuilderPoolMaxShapes)
+	u.shapeOrder = memlife.ReuseCap(u.shapeOrder, CompactPrimaryStripeMaxRows)
+	u.shapeCodes = memlife.ReuseBytes(u.shapeCodes, CompactPrimaryStripeMaxRows)
+	u.members = memlife.ReuseCap(u.members, unifiedBuilderPoolMaxSpans)
+	u.rowMemStart = memlife.ReuseCap(u.rowMemStart, CompactPrimaryStripeMaxRows)
+	u.rowMemEnd = memlife.ReuseCap(u.rowMemEnd, CompactPrimaryStripeMaxRows)
+	u.keyHeap = memlife.ReuseBytes(u.keyHeap, unifiedBuilderPoolMaxBytes)
+	u.keySpans = memlife.ReuseCap(u.keySpans, unifiedBuilderPoolMaxSpans)
+	u.keyBuckets = memlife.ReuseCap(u.keyBuckets, unifiedBuilderPoolMaxTable)
+	u.keys = memlife.ReuseCap(u.keys, unifiedBuilderPoolMaxShapes)
+	u.unquotedHeap = memlife.ReuseBytes(u.unquotedHeap, unifiedBuilderPoolMaxBytes)
+	u.order = memlife.ReuseCap(u.order, unifiedBuilderPoolMaxShapes)
+	u.oldToNew = memlife.ReuseCap(u.oldToNew, unifiedBuilderPoolMaxShapes)
+	u.unionRows = memlife.ReuseCap(u.unionRows, CompactPrimaryStripeMaxRows)
+	u.denseMap = memlife.ReuseCap(u.denseMap, unifiedBuilderPoolMaxShapes)
+	u.rowCols = memlife.ReuseCap(u.rowCols, unifiedBuilderPoolMaxSpans)
+	u.colPop = memlife.ReuseCap(u.colPop, unifiedBuilderPoolMaxShapes)
+	u.varIndex = memlife.ReuseCap(u.varIndex, unifiedBuilderPoolMaxShapes)
+	u.always = memlife.ReuseBytes(u.always, unifiedBuilderPoolMaxBytes)
+	u.rawMasks = memlife.ReuseBytes(u.rawMasks, unifiedBuilderPoolMaxBytes)
+	u.dictMasks = memlife.ReuseBytes(u.dictMasks, unifiedBuilderPoolMaxBytes)
+	u.dictBuckets = memlife.ReuseCap(u.dictBuckets, unifiedBuilderPoolMaxTable)
+
+	v := &c.vcc
+	v.reset()
+	v.intVals = memlife.ResetSlice(v.intVals[:cap(v.intVals)], unifiedBuilderPoolMaxShapes)
+	v.intFlat = memlife.ReuseCap(v.intFlat, unifiedBuilderPoolMaxSpans)
+	v.dateVals = memlife.ResetSlice(v.dateVals[:cap(v.dateVals)], unifiedBuilderPoolMaxShapes)
+	v.dateFlat = memlife.ReuseCap(v.dateFlat, unifiedBuilderPoolMaxSpans)
+	v.dictIDs = memlife.ResetSlice(v.dictIDs[:cap(v.dictIDs)], unifiedBuilderPoolMaxShapes)
+	v.dictFlat = memlife.ReuseCap(v.dictFlat, unifiedBuilderPoolMaxSpans)
+	v.deltas = memlife.ReuseCap(v.deltas, CompactPrimaryStripeMaxRows)
+	v.fdCounts = memlife.ReuseCap(v.fdCounts, unifiedBuilderPoolMaxTable)
+	v.fdWinner = memlife.ReuseCap(v.fdWinner, unifiedBuilderPoolMaxTable)
+	v.fdBestWinner = memlife.ReuseCap(v.fdBestWinner, unifiedBuilderPoolMaxTable)
+	v.fdBuf = memlife.ReuseBytes(v.fdBuf, unifiedBuilderPoolMaxBytes)
+	v.deltaBuf = memlife.ReuseBytes(v.deltaBuf, unifiedBuilderPoolMaxBytes)
+
+	st := &c.stream
+	clear(st.candidates[:])
+	for i := range st.data {
+		st.data[i] = memlife.ReuseBytes(st.data[i], unifiedBuilderPoolMaxBytes)
+	}
+	for i := range st.dict {
+		st.dict[i] = memlife.ResetSlice(st.dict[i][:cap(st.dict[i])], CompactPrimaryStripeMaxRows)
+	}
+	st.dictRowIDs = memlife.ReuseCap(st.dictRowIDs, CompactPrimaryStripeMaxRows)
+	st.dictOrder = memlife.ReuseCap(st.dictOrder, CompactPrimaryStripeMaxRows)
+	st.dictRemap = memlife.ReuseCap(st.dictRemap, CompactPrimaryStripeMaxRows)
+	for i := range st.alphabet {
+		st.alphabet[i] = memlife.ReuseBytes(st.alphabet[i], unifiedBuilderPoolMaxBytes)
+	}
+	st.integers = memlife.ReuseCap(st.integers, CompactPrimaryStripeMaxRows)
+	st.dates = memlife.ReuseCap(st.dates, CompactPrimaryStripeMaxRows)
+	st.parsed = memlife.ReuseCap(st.parsed, CompactPrimaryStripeMaxRows)
+	st.noStructural = false
+	st.skipFSST = false
+	st.skipHighCardDict = false
+	st.fsstHintView = nil
+	st.fsstHintBody = nil
+	st.structuralBuf = memlife.ReuseBytes(st.structuralBuf, unifiedBuilderPoolMaxBytes)
+	st.structuralRows = memlife.ResetSlice(st.structuralRows[:cap(st.structuralRows)], CompactPrimaryStripeMaxRows)
+	st.tableDict = nil
+	st.tableDictScratch = nil
+
+	m := &b.merge
+	m.records = memlife.ResetSlice(m.records[:cap(m.records)], CompactPrimaryStripeMaxRows)
+	m.source = memlife.ReuseCap(m.source, CompactPrimaryStripeMaxRows)
+	m.shapeOf = memlife.ReuseCap(m.shapeOf, CompactPrimaryStripeMaxRows)
+	m.ordinal = memlife.ReuseCap(m.ordinal, CompactPrimaryStripeMaxRows)
+	m.first = memlife.ReuseCap(m.first, unifiedBuilderPoolMaxShapes)
+	m.mapped = memlife.ReuseCap(m.mapped, unifiedBuilderPoolMaxShapes)
+	m.raw = memlife.ReuseCap(m.raw, unifiedBuilderPoolMaxShapes)
+	m.keys = memlife.ReuseBytes(m.keys, unifiedBuilderPoolMaxBytes)
+	m.keyEnds = memlife.ReuseCap(m.keyEnds, CompactPrimaryStripeMaxRows)
+	m.rawDocs = memlife.ReuseBytes(m.rawDocs, unifiedBuilderPoolMaxBytes)
+	m.rawEnds = memlife.ReuseCap(m.rawEnds, CompactPrimaryStripeMaxRows)
+	m.keep = false
+	m.replaces = false
+	m.stored = memlife.ReuseBytes(m.stored, unifiedBuilderPoolMaxBytes)
+	m.columns = memlife.ResetSlice(m.columns[:cap(m.columns)], unifiedBuilderPoolMaxSpans)
+	m.from = nil
+	m.integers = memlife.ReuseCap(m.integers, CompactPrimaryStripeMaxRows)
 	return true
 }

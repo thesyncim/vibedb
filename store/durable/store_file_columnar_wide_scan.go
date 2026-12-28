@@ -1,8 +1,6 @@
 package durable
 
 import (
-	"bytes"
-
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -303,9 +301,13 @@ func (c *Table) streamWideColumnarLeafChunks(
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
 	}
+	var inlineStripeBuf *[]byte
 	if hasStripeOv || hasKeysOv {
 		if !hasStripeOv {
-			inlineStripeCopy = bytes.Clone(inlineStripeCopy)
+			inlineStripeBuf = columnarInlineStripePool.Get(len(inlineStripeCopy))
+			defer columnarInlineStripePool.Put(inlineStripeBuf)
+			inlineStripeCopy = append((*inlineStripeBuf)[:0], inlineStripeCopy...)
+			*inlineStripeBuf = inlineStripeCopy
 		}
 		lease.Release()
 	} else {
@@ -314,14 +316,20 @@ func (c *Table) streamWideColumnarLeafChunks(
 
 	stripe := inlineStripeCopy
 	if hasStripeOv {
+		stripeBufPtr := columnarOverflowPool.Get(0)
+		defer columnarOverflowPool.Put(stripeBufPtr)
 		var err error
-		stripe, err = c.readColumnarOverflowChainInto(nil, sHead, sTotal, state)
+		stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
+		*stripeBufPtr = stripe
 		if err != nil {
 			return err
 		}
 	}
 	if keys != nil && hasKeysOv {
-		keyBuf, err := c.readColumnarOverflowChainInto(nil, kHead, kTotal, state)
+		keyBufPtr := columnarOverflowPool.Get(0)
+		defer columnarOverflowPool.Put(keyBufPtr)
+		keyBuf, err := c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
+		*keyBufPtr = keyBuf
 		if err != nil {
 			return err
 		}

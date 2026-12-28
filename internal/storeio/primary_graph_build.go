@@ -3,8 +3,25 @@ package storeio
 import (
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 )
+
+type tabletStageScratch struct {
+	rawRoot    [SegmentedTabletRouterRootBytes]byte
+	rawLocator [SegmentedTabletRouterLocatorBytes]byte
+	rawAnchors []byte
+}
+
+var tabletStageScratchPool = memlife.NewPool[tabletStageScratch](nil, func(s *tabletStageScratch) bool {
+	const maxAnchors = SegmentedTabletRouterMaxPages * SegmentedTabletRouterAnchorPageBytes
+	if cap(s.rawAnchors) > maxAnchors {
+		s.rawAnchors = nil
+	} else {
+		s.rawAnchors = memlife.ReuseBytes(s.rawAnchors, maxAnchors)
+	}
+	return true
+})
 
 func buildPrimaryLeaves(
 	sink PrimaryGraphBuildSink,
@@ -15,6 +32,11 @@ func buildPrimaryLeaves(
 ) ([]primaryBuiltLeaf, error) {
 	built := make([]primaryBuiltLeaf, len(plans))
 	var unifiedBuilder *UnifiedPrimaryLeafBuilder
+	defer func() {
+		if unifiedBuilder != nil {
+			releaseUnifiedPrimaryLeafBuilder(unifiedBuilder)
+		}
+	}()
 	for rank := range plans {
 		tabletID := uint32(rank / TabletLocalIdentityLocalCount)
 		localID := uint32(rank % TabletLocalIdentityLocalCount)
@@ -45,7 +67,7 @@ func buildPrimaryLeaves(
 			)
 		} else {
 			if unifiedBuilder == nil {
-				unifiedBuilder = NewUnifiedPrimaryLeafBuilder()
+				unifiedBuilder = acquireUnifiedPrimaryLeafBuilder()
 				if err := unifiedBuilder.SetCompactPrimarySummaries(summaries); err != nil {
 					return nil, err
 				}
@@ -173,8 +195,12 @@ func (layout *TabletLayout) stagePrimaryTablet(
 	if anchorPagesCount == 0 || anchorPagesCount > SegmentedTabletRouterMaxPages {
 		return PageRef{}, fmt.Errorf("%w: primary anchor count", ErrInvalidWrite)
 	}
-	anchorPages := make([]PrimaryGraphBuildPage, anchorPagesCount)
-	anchorRefs := make([]PageRef, anchorPagesCount)
+	var (
+		anchorPagesBuf [SegmentedTabletRouterMaxPages]PrimaryGraphBuildPage
+		anchorRefsBuf  [SegmentedTabletRouterMaxPages]PageRef
+	)
+	anchorPages := anchorPagesBuf[:anchorPagesCount]
+	anchorRefs := anchorRefsBuf[:anchorPagesCount]
 	for pageID := 0; pageID < anchorPagesCount; pageID++ {
 		anchorLogical, ok := GlobalTabletCatalogAnchorLogicalID(tabletID, uint8(pageID))
 		if !ok {
@@ -206,9 +232,15 @@ func (layout *TabletLayout) stagePrimaryTablet(
 	if err != nil {
 		return PageRef{}, err
 	}
-	rawRoot := make([]byte, SegmentedTabletRouterRootBytes)
-	rawLocator := make([]byte, SegmentedTabletRouterLocatorBytes)
-	rawAnchors := make([]byte, anchorPagesCount*SegmentedTabletRouterAnchorPageBytes)
+	stageBuf := tabletStageScratchPool.Get()
+	defer tabletStageScratchPool.Put(stageBuf)
+	rawRoot := stageBuf.rawRoot[:]
+	rawLocator := stageBuf.rawLocator[:]
+	needAnchors := anchorPagesCount * SegmentedTabletRouterAnchorPageBytes
+	if cap(stageBuf.rawAnchors) < needAnchors {
+		stageBuf.rawAnchors = make([]byte, needAnchors)
+	}
+	rawAnchors := stageBuf.rawAnchors[:needAnchors]
 	header := SegmentedTabletRouterHeader{
 		StoreID: sink.StoreIdentity(), TabletID: tabletID,
 		Generation: sink.BuildGeneration(),

@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -114,7 +115,10 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 	}
 
 	// Build strictly sorted, deduplicated (last-write-wins) row order.
-	sortedKeys, sortedOrder := sortDedupeColumnarKeys(keys)
+	sortedKeys, sortedOrder, sortScratch := sortDedupeColumnarKeysPooled(keys)
+	if sortScratch != nil {
+		defer columnarSortScratchPool.Put(sortScratch)
+	}
 	src := columnarRowSource{
 		batches: batches,
 		offsets: offsets,
@@ -248,19 +252,58 @@ func (o columnarOrder) row(i int) int {
 	return o.rows[o.start+i]
 }
 
-func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
-	n := len(keys)
-	alreadySorted := true
-	for i := 1; i < n; i++ {
+const columnarSortScratchMaxLen = 65536
+
+type columnarSortScratch struct {
+	order    []int
+	outKeys  [][]byte
+	outOrder []int
+}
+
+var columnarSortScratchPool = memlife.NewPool[columnarSortScratch](nil, (*columnarSortScratch).reset)
+
+func (s *columnarSortScratch) reset() bool {
+	if cap(s.order) > columnarSortScratchMaxLen ||
+		cap(s.outKeys) > columnarSortScratchMaxLen ||
+		cap(s.outOrder) > columnarSortScratchMaxLen {
+		*s = columnarSortScratch{}
+		return false
+	}
+	s.order = memlife.ReuseCap(s.order, columnarSortScratchMaxLen)
+	s.outOrder = memlife.ReuseCap(s.outOrder, columnarSortScratchMaxLen)
+	s.outKeys = memlife.ResetSlice(s.outKeys, columnarSortScratchMaxLen)
+	return true
+}
+
+func columnarKeysSorted(keys [][]byte) bool {
+	for i := 1; i < len(keys); i++ {
 		if bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			alreadySorted = false
-			break
+			return false
 		}
 	}
-	if alreadySorted {
+	return true
+}
+
+func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
+	if columnarKeysSorted(keys) {
 		return keys, columnarOrder{}
 	}
-	order := make([]int, n)
+	var scratch columnarSortScratch
+	return sortDedupeColumnarKeysWithScratch(keys, &scratch)
+}
+
+func sortDedupeColumnarKeysPooled(keys [][]byte) ([][]byte, columnarOrder, *columnarSortScratch) {
+	if columnarKeysSorted(keys) {
+		return keys, columnarOrder{}, nil
+	}
+	sc := columnarSortScratchPool.Get()
+	outKeys, outOrder := sortDedupeColumnarKeysWithScratch(keys, sc)
+	return outKeys, outOrder, sc
+}
+
+func sortDedupeColumnarKeysWithScratch(keys [][]byte, sc *columnarSortScratch) ([][]byte, columnarOrder) {
+	n := len(keys)
+	order := slices.Grow(sc.order[:0], n)[:n]
 	for i := range n {
 		order[i] = i
 	}
@@ -269,8 +312,8 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
 		return bytes.Compare(keys[a], keys[b])
 	})
 	// Deduplicate keeping last write (largest original index for equal keys).
-	outKeys := make([][]byte, 0, n)
-	outOrder := make([]int, 0, n)
+	outKeys := slices.Grow(sc.outKeys[:0], n)[:0]
+	outOrder := slices.Grow(sc.outOrder[:0], n)[:0]
 	for _, rowIdx := range order {
 		k := keys[rowIdx]
 		if len(outKeys) > 0 && bytes.Equal(outKeys[len(outKeys)-1], k) {
@@ -280,6 +323,9 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
 		outKeys = append(outKeys, k)
 		outOrder = append(outOrder, rowIdx)
 	}
+	sc.order = order
+	sc.outKeys = outKeys
+	sc.outOrder = outOrder
 	return outKeys, columnarOrder{rows: outOrder}
 }
 

@@ -174,7 +174,10 @@ func (c *Table) DeleteColumnarKeys(keys [][]byte) (int, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
-	sortedKeys, _ := sortDedupeColumnarKeys(keys)
+	sortedKeys, _, sortScratch := sortDedupeColumnarKeysPooled(keys)
+	if sortScratch != nil {
+		defer columnarSortScratchPool.Put(sortScratch)
+	}
 
 	c.writer.Lock()
 	defer c.writer.Unlock()
