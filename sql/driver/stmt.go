@@ -45,6 +45,7 @@ type stmt struct {
 	pointProjSc    *durable.PointFieldScratch
 	vrs1Cache      *stmtVRS1Cache
 	direct         *directRead
+	fastUpd        *fastIntUpdatePlan
 	vrs1JoinCache  *stmtVRS1JoinCache
 	complexPlan    *complexRouterPlan
 	primaryRange   *primaryRangeProgram
@@ -286,6 +287,7 @@ func (s *stmt) Close() error {
 	s.query = nil
 	s.mutation = nil
 	s.insertSource = nil
+	s.fastUpd = nil
 	if s.views != nil && s.views.ddl != nil && s.views.ddl.refreshPlan != nil {
 		_ = s.views.ddl.refreshPlan.Close()
 	}

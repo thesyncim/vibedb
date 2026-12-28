@@ -9,20 +9,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
 	"runtime/pprof"
 	"sync"
 	"syscall"
 
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func main() {
-	if _, set := os.LookupEnv("GOGC"); !set {
-		debug.SetGCPercent(25)
-	}
+	_ = runtimeopt.Tune(runtimeopt.Config{})
 	addr := flag.String("addr", "127.0.0.1:15432", "TCP listen address")
 	unixSock := flag.String("unix-sock", "", "optional AF_UNIX socket listen path")
 	dir := flag.String("dir", "", "database directory")

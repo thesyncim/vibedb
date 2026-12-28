@@ -256,11 +256,8 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	if !ok || len(oids) != len(d.cols) {
 		return dst, 0, false
 	}
-	var number, keyBuf [48]byte
-	key, ok := orderedkey.AppendNumber(keyBuf[:0], strconv.AppendInt(number[:0], n, 10), orderedkey.Ascending)
-	if !ok {
-		return dst, 0, false
-	}
+	var keyBuf [32]byte
+	key := orderedkey.AppendInt64Ascending(keyBuf[:0], n)
 	_, found, supported, err := d.table.ProjectPointFields(key, d.key, d.cols, d.vals, d.scratch)
 	if err != nil {
 		return dst, 0, false
@@ -328,13 +325,8 @@ func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, para
 	if empty || low > high || limit == 0 {
 		return dst, 0, true
 	}
-	var number [24]byte
-	if d.lower, ok = orderedkey.AppendNumber(d.lower[:0], strconv.AppendInt(number[:0], low, 10), orderedkey.Ascending); !ok {
-		return dst, 0, false
-	}
-	if d.upper, ok = orderedkey.AppendNumber(d.upper[:0], strconv.AppendInt(number[:0], high, 10), orderedkey.Ascending); !ok {
-		return dst, 0, false
-	}
+	d.lower = orderedkey.AppendInt64Ascending(d.lower[:0], low)
+	d.upper = orderedkey.AppendInt64Ascending(d.upper[:0], high)
 	d.upper = append(d.upper, 0) // the next key there could be
 	d.start, d.oids, d.formats = len(dst), oids, formats
 	ok = false
