@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -502,6 +503,11 @@ func (s *Snapshot) GetColumnarInto(
 	return s.collection.getColumnarAtState(s.state, key, cols, dst)
 }
 
+var (
+	columnarInlineStripePool = memlife.NewBytePool(0, storeio.CommonPrimaryLeafMaxExtentBytes)
+	columnarOverflowPool     = memlife.NewBytePool(0, 4<<20)
+)
+
 func (c *Table) getColumnarAtState(
 	state *fileStoreState,
 	key []byte,
@@ -553,10 +559,6 @@ func (c *Table) getColumnarAtState(
 		hasStripeOv := view.HasStripeOverflow()
 		sHead := view.StripeOverflowHead()
 		sTotal := view.StripeTotalBytes()
-		var inlineStripe []byte
-		if !hasStripeOv {
-			inlineStripe = bytes.Clone(view.InlineStripe())
-		}
 		hasKeysOv := view.HasKeysOverflow()
 		kHead := view.KeyOverflowHead()
 		kTotal := view.KeyBlockTotalBytes()
@@ -575,9 +577,29 @@ func (c *Table) getColumnarAtState(
 				return false, nil
 			}
 		}
-		lease.Release()
+		var (
+			inlineStripe    []byte
+			inlineStripeBuf *[]byte
+		)
+		if !hasStripeOv {
+			src := view.InlineStripe()
+			if hasKeysOv {
+				inlineStripeBuf = columnarInlineStripePool.Get(len(src))
+				defer columnarInlineStripePool.Put(inlineStripeBuf)
+				inlineStripe = append((*inlineStripeBuf)[:0], src...)
+				*inlineStripeBuf = inlineStripe
+			} else {
+				inlineStripe = src
+			}
+		}
+		if hasKeysOv || hasStripeOv {
+			lease.Release()
+		}
 		if hasKeysOv {
-			keyBuf, err := c.readColumnarOverflowChainInto(nil, kHead, kTotal, state)
+			keyBufPtr := columnarOverflowPool.Get(0)
+			defer columnarOverflowPool.Put(keyBufPtr)
+			keyBuf, err := c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
+			*keyBufPtr = keyBuf
 			if err != nil {
 				return false, err
 			}
@@ -592,8 +614,11 @@ func (c *Table) getColumnarAtState(
 		}
 		stripe := inlineStripe
 		if hasStripeOv {
+			stripeBufPtr := columnarOverflowPool.Get(0)
+			defer columnarOverflowPool.Put(stripeBufPtr)
 			var err error
-			stripe, err = c.readColumnarOverflowChainInto(nil, sHead, sTotal, state)
+			stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
+			*stripeBufPtr = stripe
 			if err != nil {
 				return false, err
 			}

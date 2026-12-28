@@ -500,7 +500,8 @@ func planCompactPrimaryLeavesSummarized(
 		return nil, fmt.Errorf("%w: compact primary plan geometry", ErrInvalidWrite)
 	}
 	var plans []primaryLeafPlan
-	builder := NewUnifiedPrimaryLeafBuilder()
+	builder := acquireUnifiedPrimaryLeafBuilder()
+	defer releaseUnifiedPrimaryLeafBuilder(builder)
 	if err := builder.SetCompactPrimarySummaries(summaries); err != nil {
 		return nil, err
 	}

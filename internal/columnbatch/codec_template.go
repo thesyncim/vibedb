@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // EncTemplate stores literal fragments interleaved with typed slot columns.
@@ -717,6 +719,52 @@ func (col *Column) appendTemplateValue(dst []byte, row int) ([]byte, error) {
 	return appendTemplateBytes(dst, col.Bytes(row))
 }
 
+const tplDecodeScratchMaxBytes = 512 << 10
+
+type tplDecodeScratch struct {
+	batch  Batch
+	resCol Column
+	cols   []Column
+}
+
+var tplDecodeScratchPool = memlife.NewPool[tplDecodeScratch](nil, (*tplDecodeScratch).reset)
+
+func columnOwnedBytes(c *Column) int {
+	return cap(c.Arena) + cap(c.Kinds) + 4*cap(c.DictCodes) +
+		8*(cap(c.Nulls)+cap(c.I64)+cap(c.F64)+cap(c.Bools)+cap(c.Refs)+cap(c.DictRefs)+cap(c.Words))
+}
+
+func (sc *tplDecodeScratch) reset() bool {
+	sc.batch.ResetWorkspace(tplDecodeScratchMaxBytes, false)
+	if cap(sc.cols) > tplMaxTemplates*tplMaxSlots {
+		*sc = tplDecodeScratch{}
+		return false
+	}
+	total := cap(sc.batch.scratch) + 4*cap(sc.batch.dictIndices) + cap(sc.batch.auxBytes) +
+		8*cap(sc.batch.auxI64) + 4*cap(sc.batch.auxU32) + 8*cap(sc.batch.auxRefs)
+	total += columnOwnedBytes(&sc.resCol)
+	sc.resCol.Name = ""
+	sc.resCol.detachView()
+	sc.resCol.Reset()
+	sc.resCol.Arena = memlife.ReuseBytes(sc.resCol.Arena, -1)
+	sc.cols = sc.cols[:cap(sc.cols)]
+	for i := range sc.cols {
+		c := &sc.cols[i]
+		total += columnOwnedBytes(c)
+		c.Name = ""
+		c.detachView()
+		c.Reset()
+		c.Arena = memlife.ReuseBytes(c.Arena, -1)
+	}
+	sc.cols = sc.cols[:0]
+	sc.batch.scratch = memlife.ReuseBytes(sc.batch.scratch, -1)
+	if total > tplDecodeScratchMaxBytes {
+		*sc = tplDecodeScratch{}
+		return false
+	}
+	return true
+}
+
 func (batch *Batch) decodeTemplateColumn(col *Column, rows int, data []byte) error {
 	// decodeColumn has validated the bitmap, including padding in the last
 	// word. The caller sets col.Rows only after a successful decode.
@@ -736,16 +784,33 @@ func (batch *Batch) decodeTemplateColumn(col *Column, rows int, data []byte) err
 	ids := batch.resizeDictIndices(rows)
 	unpackUint32(ids, v.idsPacked, v.idBW)
 
-	var tplCols [tplMaxTemplates][tplMaxSlots]Column
-	var tmpBatch Batch
+	totalSlots := 0
 	for t := range v.numTemplates {
-		if err := v.tpls[t].decodeSlots(&tmpBatch, tplCols[t][:]); err != nil {
+		totalSlots += v.tpls[t].numSlots
+	}
+	sc := tplDecodeScratchPool.Get()
+	defer tplDecodeScratchPool.Put(sc)
+	if cap(sc.cols) < totalSlots {
+		sc.cols = make([]Column, totalSlots)
+	} else {
+		sc.cols = sc.cols[:totalSlots]
+	}
+	var tplCols [tplMaxTemplates][]Column
+	slotOff := 0
+	for t := range v.numTemplates {
+		ns := v.tpls[t].numSlots
+		tplCols[t] = sc.cols[slotOff : slotOff+ns]
+		slotOff += ns
+		if err := v.tpls[t].decodeSlots(&sc.batch, tplCols[t]); err != nil {
 			return err
 		}
 	}
-	resCol := Column{Type: TypeBytes, Rows: v.residualRows}
+	resCol := &sc.resCol
+	resCol.Reset()
+	resCol.Type = TypeBytes
+	resCol.Rows = v.residualRows
 	if v.residualRows > 0 {
-		if err := tmpBatch.decodeColumn(&resCol, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
+		if err := sc.batch.decodeColumn(resCol, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
 			return err
 		}
 	}
@@ -868,9 +933,10 @@ func (col *Column) decodeTemplateRow(colFlags uint8, nullBytes []byte, rows, row
 	}
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
-	var tmpBatch Batch
-	var tmpCol Column
-	arena, err := v.appendRow(col.Arena[:0], id, subIdx, &tmpBatch, &tmpCol)
+	sc := tplDecodeScratchPool.Get()
+	defer tplDecodeScratchPool.Put(sc)
+	sc.resCol.Reset()
+	arena, err := v.appendRow(col.Arena[:0], id, subIdx, &sc.batch, &sc.resCol)
 	if err != nil {
 		return err
 	}
