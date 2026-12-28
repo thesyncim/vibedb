@@ -112,8 +112,8 @@ func (fixture *admissionTestFixture) serve(reply func(ownerRequest) ownerReply) 
 			case <-fixture.stop:
 				return
 			case request := <-fixture.owner.ingress:
-				request.reply.send(reply(request))
 				fixture.owner.release(request.bytes)
+				request.reply.send(reply(request))
 			}
 		}
 	}()
