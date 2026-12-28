@@ -194,14 +194,14 @@ func pageCacheGhostKey(key pageCacheKey) uint64 {
 	return s3MixHash(h)
 }
 
-func s3FrameFreq(frame *pageCacheFrame) uint32 {
+func (frame *pageCacheFrame) s3Freq() uint32 {
 	return (frame.flags.Load() & pageCacheFrameS3FreqMask) >> pageCacheFrameS3FreqShift
 }
 
-// recordS3FrameHit increments the frame's 2-bit saturating S3-FIFO counter.
+// recordS3Hit increments the frame's 2-bit saturating S3-FIFO counter.
 // Once saturated at 3, repeated hits perform zero atomic RMWs and zero
 // cache-line writes on the shared pageCacheFrame.
-func recordS3FrameHit(frame *pageCacheFrame) {
+func (frame *pageCacheFrame) recordS3Hit() {
 	flags := frame.flags.Load()
 	cur := (flags & pageCacheFrameS3FreqMask) >> pageCacheFrameS3FreqShift
 	if cur == 3 {
@@ -217,7 +217,7 @@ func recordS3FrameHit(frame *pageCacheFrame) {
 	}
 }
 
-func decS3FrameFreq(frame *pageCacheFrame) bool {
+func (frame *pageCacheFrame) decS3Freq() bool {
 	flags := frame.flags.Load()
 	for {
 		cur := (flags & pageCacheFrameS3FreqMask) >> pageCacheFrameS3FreqShift
@@ -381,7 +381,7 @@ func (c *PageCache) reserveS3FIFOLocked(span int) (int, bool) {
 			continue
 		}
 		if !fromMain {
-			if s3FrameFreq(frame) > 0 {
+			if frame.s3Freq() > 0 {
 				// Promote hot page from Small to Main, clearing freq.
 				flags := frame.flags.Load()
 				for !frame.flags.CompareAndSwap(flags, (flags&^pageCacheFrameS3FreqMask)|pageCacheFrameInMain) {
@@ -422,7 +422,7 @@ func (c *PageCache) reserveS3FIFOLocked(span int) (int, bool) {
 		}
 
 		// Main queue: decrement freq for multi-chance protection; evict at 0.
-		if decS3FrameFreq(frame) {
+		if frame.decS3Freq() {
 			frame.lock.Unlock()
 			c.s3PushLocked(&c.s3.main, true, gen, uIdx)
 			continue

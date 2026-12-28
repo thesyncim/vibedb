@@ -200,7 +200,7 @@ func vkl1PackWindow(s []byte) uint64 {
 	return binary.BigEndian.Uint64(buf[:])
 }
 
-func vkl1FitFront(m *vkl1LeafModel, data []byte, rows, numBlocks int, firstOff, lastOff uint32) bool {
+func (m *vkl1LeafModel) fitFront(data []byte, rows, numBlocks int, firstOff, lastOff uint32) bool {
 	m.setTag(len(data), rows, firstOff, lastOff, uint8(compactStreamFront))
 	if numBlocks < vkl1MinBlocks {
 		return false
@@ -500,7 +500,7 @@ func vkl1ReadAlphaRestartMeta(data []byte, rows, block int) (base uint64, length
 	return base, lengthWidth, lengthBytes, headerEnd, (headerEnd + lengthBytes) * 8, int(length), true
 }
 
-func vkl1FitAlpha(m *vkl1LeafModel, data []byte, dataBits, rows, numBlocks, symWidth int, symMask, alphaLen uint64, firstOff, lastOff uint32) bool {
+func (m *vkl1LeafModel) fitAlpha(data []byte, dataBits, rows, numBlocks, symWidth int, symMask, alphaLen uint64, firstOff, lastOff uint32) bool {
 	m.setTag(len(data), rows, firstOff, lastOff, uint8(compactStreamAlphabet))
 	if numBlocks < vkl1MinBlocks || alphaLen < 2 {
 		return false

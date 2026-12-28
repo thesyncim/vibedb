@@ -27,23 +27,13 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 		end := binary.LittleEndian.Uint32(ends[hole*4:])
 		dst = append(dst, static[previous:end]...)
 		previous = end
-		if len(streamRaw) < compactStreamHeader {
+		dictCount, dirEnd, dataOff, total := compactStreamBounds(streamRaw)
+		if total == 0 {
 			return dst[:start], false
 		}
 		kind := streamRaw[0]
 		width := streamRaw[1]
-		dictCount := int(binary.LittleEndian.Uint16(streamRaw[2:]))
 		count := int(binary.LittleEndian.Uint32(streamRaw[4:]))
-		dictBytes := int(binary.LittleEndian.Uint16(streamRaw[8:]))
-		dataBytes := int(binary.LittleEndian.Uint16(streamRaw[10:]))
-		dirBytes := 2 * dictCount
-		total64 := uint64(compactStreamHeader) + uint64(dirBytes) +
-			uint64(dictBytes) + uint64(dataBytes)
-		if total64 > uint64(len(streamRaw)) {
-			return dst[:start], false
-		}
-		total := int(total64)
-		dataOff := compactStreamHeader + dirBytes + dictBytes
 		data := streamRaw[dataOff:total]
 		switch kind {
 		case compactStreamDictionary:
@@ -68,10 +58,10 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 				refDictMask |= 1 << uint(hole)
 			}
 			if dictCount == 1 && width == 0 {
-				dst = append(dst, streamRaw[compactStreamHeader+dirBytes:dataOff]...)
+				dst = append(dst, streamRaw[dirEnd:dataOff]...)
 			} else {
-				dictDir := streamRaw[compactStreamHeader : compactStreamHeader+dirBytes]
-				dictData := streamRaw[compactStreamHeader+dirBytes : dataOff]
+				dictDir := streamRaw[compactStreamHeader:dirEnd]
+				dictData := streamRaw[dirEnd:dataOff]
 				if int(id) >= dictCount {
 					return dst[:start], false
 				}
@@ -95,8 +85,8 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 			}
 			stream := compactStreamView{
 				kind: kind, width: width, count: count, dictCount: dictCount,
-				dictDir:  streamRaw[compactStreamHeader : compactStreamHeader+dirBytes],
-				dictData: streamRaw[compactStreamHeader+dirBytes : dataOff],
+				dictDir:  streamRaw[compactStreamHeader:dirEnd],
+				dictData: streamRaw[dirEnd:dataOff],
 				data:     data, encoded: total, dict: v.dict,
 			}
 			var ok bool
@@ -193,8 +183,8 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 		default:
 			stream := compactStreamView{
 				kind: kind, width: width, count: count, dictCount: dictCount,
-				dictDir:  streamRaw[compactStreamHeader : compactStreamHeader+dirBytes],
-				dictData: streamRaw[compactStreamHeader+dirBytes : dataOff],
+				dictDir:  streamRaw[compactStreamHeader:dirEnd],
+				dictData: streamRaw[dirEnd:dataOff],
 				data:     data, encoded: total, dict: v.dict,
 			}
 			var ok bool
@@ -307,7 +297,7 @@ func (v *CompactPrimaryStripeView) valueLengthVCC1(
 			part = len(val)
 		default:
 			var ok bool
-			part, _, ok = compactProjectionValueLen(stream, stream.shapeCoordinate(row, ordinal))
+			part, _, ok = stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
 			if !ok {
 				return 0, false
 			}

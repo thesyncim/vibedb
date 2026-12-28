@@ -104,8 +104,7 @@ func unifiedScanMixedFixture(
 	return view, edits, want
 }
 
-func resetUnifiedScanCursor(
-	cursor *PrimaryGraphCursor,
+func (cursor *PrimaryGraphCursor) resetUnifiedScan(
 	view CommonPrimaryUnifiedLeafView,
 	scratch []byte,
 ) {
@@ -115,8 +114,7 @@ func resetUnifiedScanCursor(
 	cursor.unifiedRenderer.Reset(view)
 }
 
-func driveUnifiedScanEdits(
-	cursor *PrimaryGraphCursor,
+func (cursor *PrimaryGraphCursor) driveUnifiedScanEdits(
 	view CommonPrimaryUnifiedLeafView,
 	edits []unifiedScanEdit,
 	visit func(key, value []byte) error,
@@ -181,7 +179,7 @@ func TestCommonPrimaryUnifiedRowScannerMixedEditsOverflowAndAllocations(t *testi
 	var cursor PrimaryGraphCursor
 	scratch := make([]byte, 0, 1024)
 	check := func() error {
-		resetUnifiedScanCursor(&cursor, view, scratch)
+		cursor.resetUnifiedScan(view, scratch)
 		at := 0
 		visit := func(key, value []byte) error {
 			if at >= len(want) || !bytes.Equal(key, want[at].key) ||
@@ -201,8 +199,8 @@ func TestCommonPrimaryUnifiedRowScannerMixedEditsOverflowAndAllocations(t *testi
 			return nil
 		}
 		var err error
-		scratch, err = driveUnifiedScanEdits(
-			&cursor, view, edits, visit, visitOverflow,
+		scratch, err = cursor.driveUnifiedScanEdits(
+			view, edits, visit, visitOverflow,
 		)
 		if err != nil {
 			return err
@@ -237,11 +235,11 @@ func TestCommonPrimaryUnifiedScanSpanAndConsumeValidation(t *testing.T) {
 	visit := func(_, _ []byte) error { return nil }
 	var cursor PrimaryGraphCursor
 
-	resetUnifiedScanCursor(&cursor, view, nil)
+	cursor.resetUnifiedScan(view, nil)
 	if _, _, err := cursor.visitCurrentLeafInlineUntil(count+1, visit); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
 		t.Fatalf("past-end span error = %v", err)
 	}
-	resetUnifiedScanCursor(&cursor, view, nil)
+	cursor.resetUnifiedScan(view, nil)
 	if err := cursor.ConsumeCurrentLeafBase([]byte("wrong")); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
 		t.Fatalf("wrong base certificate error = %v", err)
 	}
@@ -253,7 +251,7 @@ func TestCommonPrimaryUnifiedScanSpanAndConsumeValidation(t *testing.T) {
 	}
 
 	overflowView, _, _ := unifiedScanMixedFixture(t)
-	resetUnifiedScanCursor(&cursor, overflowView, nil)
+	cursor.resetUnifiedScan(overflowView, nil)
 	if _, ref, err := cursor.visitCurrentLeafInlineUntil(20, visit); err != nil || ref != (PageRef{}) {
 		t.Fatalf("span before overflow row = ref %+v, err %v", ref, err)
 	}
@@ -301,10 +299,10 @@ func BenchmarkCommonPrimaryUnifiedRowScanner(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				resetUnifiedScanCursor(&cursor, view, scratch)
+				cursor.resetUnifiedScan(view, scratch)
 				var err error
-				scratch, err = driveUnifiedScanEdits(
-					&cursor, view, edits, visit, nil,
+				scratch, err = cursor.driveUnifiedScanEdits(
+					view, edits, visit, nil,
 				)
 				if err != nil {
 					b.Fatal("scan", err)

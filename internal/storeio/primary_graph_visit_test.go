@@ -52,7 +52,7 @@ func TestAppendPrimaryTabletKeyBoundsReadsOnlyBoundaryGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	var firstScratch, lastScratch [CommonPrimaryLeafMaxKeyBytes]byte
-	first, last, err := AppendPrimaryTabletKeyBounds(cache, tablet, image.bounds, firstScratch[:0], lastScratch[:0])
+	first, last, err := cache.AppendPrimaryTabletKeyBounds(tablet, image.bounds, firstScratch[:0], lastScratch[:0])
 	if err != nil {
 		t.Fatal(err)
 	}

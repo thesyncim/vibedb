@@ -21,7 +21,7 @@ func TestCompactProjectionFrontBoundsRestartPeakBeforeAppend(t *testing.T) {
 		t.Fatalf("front stream kind=%d", view.kind)
 	}
 
-	length, peak, ok := compactProjectionValueLen(view, 1)
+	length, peak, ok := view.projectionValueLen(1)
 	if !ok || length != len(values[1]) || peak <= length {
 		t.Fatalf("target length=%d peak=%d ok=%v, want short target with long restart peak", length, peak, ok)
 	}
@@ -33,7 +33,7 @@ func TestCompactProjectionFrontBoundsRestartPeakBeforeAppend(t *testing.T) {
 	capBefore := cap(scratch)
 	lenBefore := len(scratch)
 	allocs := testing.AllocsPerRun(100, func() {
-		gotLength, gotPeak, gotOK := compactProjectionValueLen(view, 1)
+		gotLength, gotPeak, gotOK := view.projectionValueLen(1)
 		if !gotOK || gotLength != length || gotPeak != peak {
 			t.Fatalf("inconsistent projection bound length=%d peak=%d", gotLength, gotPeak)
 		}
@@ -217,7 +217,7 @@ func TestCompactProjectionRejectsWrappedAlphabetLength(t *testing.T) {
 	data = append(data, 1, 64) // base length 1, one 64-bit delta
 	data = binary.LittleEndian.AppendUint64(data, math.MaxUint64)
 	v := compactStreamView{kind: compactStreamAlphabet, count: 1, dictCount: 1, dictDir: []byte{1, 0}, dictData: []byte("x"), data: data}
-	if _, _, ok := compactProjectionValueLen(v, 0); ok {
+	if _, _, ok := v.projectionValueLen(0); ok {
 		t.Fatal("wrapped alphabet length was accepted")
 	}
 }
@@ -278,7 +278,7 @@ func TestLinearProjectionCursorResume(t *testing.T) {
 	var fields [1]UnifiedProjectionField
 	var seen [1]int
 	var scratch [128]byte
-	if !prepareUnifiedProjectionShape(&view, 0, f.resolvers, &meta[0], streams[:], scratch[:0]) {
+	if !view.prepareProjectionShape(0, f.resolvers, &meta[0], streams[:], scratch[:0]) {
 		t.Fatal("missing shape")
 	}
 	if _, _, ok := streams[0].view.barePrefixIntegerArithmetic(); !ok {
@@ -332,7 +332,7 @@ func TestCompactProjectionVCC1ParityAndZeroAllocs(t *testing.T) {
 		}
 	}
 	view := compactProjectionTestView(t, records)
-	if !vcc1HasFlag(&view) {
+	if !view.hasVCC1() {
 		t.Fatal("expected VCC1-encoded fixture")
 	}
 	f, err := NewUnifiedProjectionFilter([][]byte{[]byte("/a"), []byte("/b"), []byte("/tier"), []byte("/region")})

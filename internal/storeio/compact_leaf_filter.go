@@ -274,7 +274,7 @@ func (v *CompactPrimaryStripeView) execLateMatUnion(
 		return v.execLateMatMultiShape(query, sc, visit)
 	}
 	for i := range query.Project {
-		col, always, varIdx, st, kv, ok := resolveUnionKey(&u, v.dict, query.Project[i], sc.unqBuf[:0])
+		col, always, varIdx, st, kv, ok := u.resolveKey(v.dict, query.Project[i], sc.unqBuf[:0])
 		if !ok {
 			return 0, false, nil
 		}
@@ -513,7 +513,7 @@ func (sc *LateMatScratch) resolveStandardColumns(
 	return true
 }
 
-func resolveUnionKey(u *compactPrimaryUnionView, dict *TableDict, key []byte, unq []byte) (col int, always bool, varIdx int, st compactStreamView, inKV bool, ok bool) {
+func (u *compactPrimaryUnionView) resolveKey(dict *TableDict, key []byte, unq []byte) (col int, always bool, varIdx int, st compactStreamView, inKV bool, ok bool) {
 	keyCursor := 0
 	streamRaw := u.streamRaw
 	vIdx := 0
@@ -559,7 +559,7 @@ func (v *CompactPrimaryStripeView) readRowField(row int, key []byte, sc *LateMat
 		if !ok {
 			return nil, false, false
 		}
-		col, always, varIdx, st, kv, ok := resolveUnionKey(&u, v.dict, key, sc.unqBuf[:0])
+		col, always, varIdx, st, kv, ok := u.resolveKey(v.dict, key, sc.unqBuf[:0])
 		if !ok {
 			return nil, false, false
 		}
@@ -653,7 +653,7 @@ func (v *CompactPrimaryStripeView) readRowField(row int, key []byte, sc *LateMat
 			return nil, false, false
 		}
 		if holes == 1 && bytes.Equal(k, key) {
-			if vcc1HasFlag(v) {
+			if v.hasVCC1() {
 				if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
 					return nil, false, false
 				}

@@ -798,7 +798,7 @@ func (v *DictBSIView) GroupByStringCountSum(
 			}
 		}
 		minID := uint64(v.bsi.MinBound())
-		if !groupDictBMRecurse(v, root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, sc.lvlAndBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit) {
+		if !v.groupBMRecurse(root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, sc.lvlAndBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit) {
 			return nil
 		}
 		return nil
@@ -818,8 +818,7 @@ func (v *DictBSIView) GroupByStringCountSum(
 	return err
 }
 
-func groupDictBMRecurse(
-	v *DictBSIView,
+func (v *DictBSIView) groupBMRecurse(
 	cur []byte,
 	curCnt int,
 	minID uint64,
@@ -851,19 +850,19 @@ func groupDictBMRecurse(
 	}
 	sb := slicePtrs[b]
 	if sb == nil {
-		return groupDictBMRecurse(v, cur, curCnt, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit)
+		return v.groupBMRecurse(cur, curCnt, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit)
 	}
 	// Single-pass fused split: reads cur and sb once instead of three times.
 	withB, zeros := rpBitmapAndAndNotInto(lvlAndBM[b][:], lvlBM[b][:], cur, sb)
 	// Left subtree: bit b == 0.
 	if zeros > 0 {
-		if !groupDictBMRecurse(v, lvlBM[b][:], zeros, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
+		if !v.groupBMRecurse(lvlBM[b][:], zeros, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
 			return false
 		}
 	}
 	// Right subtree: bit b == 1.
 	if withB > 0 {
-		if !groupDictBMRecurse(v, lvlAndBM[b][:], withB, minID, prefix|(uint64(1)<<uint(b)), b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
+		if !v.groupBMRecurse(lvlAndBM[b][:], withB, minID, prefix|(uint64(1)<<uint(b)), b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
 			return false
 		}
 	}

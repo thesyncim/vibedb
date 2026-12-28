@@ -230,7 +230,7 @@ func (k *CompactStripeColumnKernel) DecodeInt64Range(dst []int64, start, end int
 			return 0, false
 		}
 		for i := range n {
-			v, isDate, ok := decodeCrossDeltaValueAt(&k.stream, &k.refs.streams, k.refs.count, start+i)
+			v, isDate, ok := k.stream.decodeCrossDeltaValueAt(&k.refs.streams, k.refs.count, start+i)
 			if !ok || isDate {
 				return 0, false
 			}
@@ -261,7 +261,7 @@ func (k *CompactStripeColumnKernel) DecodeDateOrdinalRange(dst []int32, start, e
 			return 0, false
 		}
 		for i := range n {
-			v, isDate, ok := decodeCrossDeltaValueAt(&k.stream, &k.refs.streams, k.refs.count, start+i)
+			v, isDate, ok := k.stream.decodeCrossDeltaValueAt(&k.refs.streams, k.refs.count, start+i)
 			if !ok || !isDate {
 				return 0, false
 			}
@@ -338,7 +338,7 @@ func (k *CompactStripeColumnKernel) DecodeDateJSONRange(dst []byte, start, end i
 	}
 	pos := 0
 	for i := range n {
-		v, isDate, ok := decodeCrossDeltaValueAt(&k.stream, &k.refs.streams, k.refs.count, start+i)
+		v, isDate, ok := k.stream.decodeCrossDeltaValueAt(&k.refs.streams, k.refs.count, start+i)
 		day := int32(v)
 		if !ok || !isDate || day < 0 || day >= dateLimit {
 			return dst[:baseLen], false
@@ -371,7 +371,7 @@ func (k *CompactStripeColumnKernel) DecodeDictIDsRange(dst []uint32, start, end 
 		var bad uint32
 		limit := k.dictCount
 		for i := range n {
-			id, ok := decodeCrossFDValueIDAt(&k.stream, &k.refs.streams, k.refs.count, start+i)
+			id, ok := k.stream.decodeCrossFDValueIDAt(&k.refs.streams, k.refs.count, start+i)
 			if !ok || id < 0 || uint64(id) >= uint64(limit) {
 				return 0, false
 			}

@@ -370,14 +370,14 @@ func NewVSK1Builder(cfg VSK1Config) (*VSK1Builder, error) {
 func (b *VSK1Builder) encodeCurve(c [3]uint32) uint64 {
 	if b.cfg.BBoxDims == 2 {
 		if b.cfg.Hilbert {
-			return HilbertEncode2D(c[0], c[1])
+			return hilbertEncode2D(c[0], c[1])
 		}
-		return MortonEncode2D(c[0], c[1])
+		return mortonEncode2D(c[0], c[1])
 	}
 	if b.cfg.Hilbert {
-		return HilbertEncode3D(c[0], c[1], c[2])
+		return hilbertEncode3D(c[0], c[1], c[2])
 	}
-	return MortonEncode3D(c[0], c[1], c[2])
+	return mortonEncode3D(c[0], c[1], c[2])
 }
 
 // AddLeaf encodes and appends one leaf's column skip descriptors, Binary-Fuse/XOR

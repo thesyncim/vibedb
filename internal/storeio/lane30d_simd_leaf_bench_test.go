@@ -440,7 +440,7 @@ func TestLane30DLateMatAggFusionParityAndZeroAllocs(t *testing.T) {
 				match := true
 				for i := range tc.query.Preds {
 					p := &tc.query.Preds[i]
-					if !evalPredicateOnValue(p, fields[string(p.Key)], fields[string(p.Key)] != nil) {
+					if !p.matchesValue(fields[string(p.Key)], fields[string(p.Key)] != nil) {
 						match = false
 						break
 					}
@@ -456,8 +456,8 @@ func TestLane30DLateMatAggFusionParityAndZeroAllocs(t *testing.T) {
 						continue
 					}
 					if raw := fields[string(sp.Key)]; raw != nil {
-						if !aggRawValue(sp, raw, &want[a]) {
-							t.Fatalf("aggRawValue failed row=%d agg=%d raw=%q", r, a, raw)
+						if !sp.aggregateRaw(raw, &want[a]) {
+							t.Fatalf("aggregateRaw failed row=%d agg=%d raw=%q", r, a, raw)
 						}
 					}
 				}

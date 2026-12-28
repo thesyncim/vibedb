@@ -63,7 +63,7 @@ func acquireOverflowLZ4Scratch(minBuf int) (*overflowLZ4Scratch, []byte) {
 	return s, make([]byte, minBuf)
 }
 
-func releaseOverflowLZ4Scratch(s *overflowLZ4Scratch) {
+func (s *overflowLZ4Scratch) release() {
 	if cap(s.buf) > overflowLZ4MaxPooledScratchBytes {
 		s.buf = nil
 	}
@@ -201,7 +201,7 @@ func PrepareOverflowPiece(scratch, data []byte, allocationQuantum uint32) (Overf
 			}
 			s, _ := acquireOverflowLZ4Scratch(0)
 			n, err := s.comp.CompressBlock(data, compDst)
-			releaseOverflowLZ4Scratch(s)
+			s.release()
 			if err == nil && overflowLZ4SavesSpace(n, len(data)) {
 				stored = compDst[:n:n]
 				flags = OverflowFlagLZ4
@@ -234,7 +234,7 @@ func OverflowPageCompressedExtentSize(data []byte, allocationQuantum uint32) (ex
 		if bound > 0 && bound <= maxIntValue {
 			s, workBuf := acquireOverflowLZ4Scratch(bound)
 			n, compErr := s.comp.CompressBlock(data, workBuf)
-			releaseOverflowLZ4Scratch(s)
+			s.release()
 			if compErr == nil && overflowLZ4SavesSpace(n, len(data)) {
 				storedLen = n
 				compressed = true
@@ -284,7 +284,7 @@ func EncodeOverflowPage(dst []byte, header OverflowPageHeader, data []byte, file
 	}
 	page, err := encodeOverflowPageStored(dst, header, stored, len(data), flags, fileEnd, nextLogicalID, allocationQuantum)
 	if s != nil {
-		releaseOverflowLZ4Scratch(s)
+		s.release()
 	}
 	return page, err
 }
@@ -550,7 +550,7 @@ func validateOverflowLZ4Payload(stored []byte, uncompressedLen int) error {
 	}
 	s, workBuf := acquireOverflowLZ4Scratch(uncompressedLen)
 	n, err := lz4.UncompressBlock(stored, workBuf)
-	releaseOverflowLZ4Scratch(s)
+	s.release()
 	if err != nil || n != uncompressedLen {
 		return fmt.Errorf("%w: lz4 decode", ErrOverflowPageCorrupt)
 	}
@@ -669,7 +669,6 @@ func validateOverflowPageStored(
 
 func pageRefWithinFile(ref PageRef, kind PageKind, header OverflowPageHeader, fileEnd, nextLogicalID uint64, allocationQuantum uint32) bool {
 	quantum := uint64(allocationQuantum)
-	length := uint64(ref.Length)
 	layout, err := MutableStoreLayout(allocationQuantum)
 	if err != nil {
 		return false
@@ -681,5 +680,5 @@ func pageRefWithinFile(ref PageRef, kind PageKind, header OverflowPageHeader, fi
 		ref.Generation != 0 && ref.Generation <= header.Generation &&
 		ref.LogicalID != 0 && ref.LogicalID < nextLogicalID && ref.LogicalID != header.LogicalID &&
 		ref.Offset >= layout.DataStart && ref.Offset%quantum == 0 &&
-		ref.Offset <= maxSuperblockFileOffset && length <= fileEnd && ref.Offset <= fileEnd-length
+		ref.Offset <= maxSuperblockFileOffset && ref.fitsIn(fileEnd)
 }

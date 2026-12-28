@@ -1,8 +1,8 @@
 package storeio
 
-// residentPrimaryRouterScalingFinalize installs the candidate's persistent
+// finalizeScaling installs the candidate's persistent
 // route representations. Fixture construction remains outside benchmark time.
-func residentPrimaryRouterScalingFinalize(router *ResidentPrimaryRouter) {
+func (router *ResidentPrimaryRouter) finalizeScaling() {
 	router.buildSearchKeys()
 	router.buildPersistentTree()
 	router.fences = nil

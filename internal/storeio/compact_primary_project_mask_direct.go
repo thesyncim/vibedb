@@ -26,8 +26,7 @@ func (v *compactStreamView) uvarintDeltaOffset() int {
 	return -1
 }
 
-func uvarintDeltaIntegerSeq(
-	v *compactStreamView,
+func (v *compactStreamView) uvarintDeltaIntegerSeq(
 	prefix int,
 	row int,
 	primed bool,
@@ -100,7 +99,7 @@ func (sc *MaskProjectScratch) decodeDictCached(st *compactStreamView, id int, se
 	return val, true
 }
 
-func isPlainJSONStreamParts(st *compactStreamView) bool {
+func (st *compactStreamView) hasPlainJSONParts() bool {
 	if st.kind == compactStreamPrefixInt && st.dictCount == 2 {
 		p, pOK := st.dictionaryEntry(0)
 		sf, sOK := st.dictionaryEntry(1)
@@ -164,8 +163,8 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 			coord := st.shapeCoordinate(rank, ords[ri])
 			var iv int64
 			var ok bool
-			iv, dpBlock, dpSteps, dpVal, dpBitPos, ok = packedDeltaIntegerSeq(
-				st, 0, coord, primed, dpBlock, dpSteps, dpVal, dpBitPos,
+			iv, dpBlock, dpSteps, dpVal, dpBitPos, ok = st.packedDeltaIntegerSeq(
+				0, coord, primed, dpBlock, dpSteps, dpVal, dpBitPos,
 			)
 			if !ok {
 				return false
@@ -182,8 +181,8 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 			coord := st.shapeCoordinate(rank, ords[ri])
 			var iv int64
 			var ok bool
-			iv, uvBlock, uvSteps, uvVal, uvCursor, ok = uvarintDeltaIntegerSeq(
-				st, 0, coord, primed, uvBlock, uvSteps, uvVal, uvCursor,
+			iv, uvBlock, uvSteps, uvVal, uvCursor, ok = st.uvarintDeltaIntegerSeq(
+				0, coord, primed, uvBlock, uvSteps, uvVal, uvCursor,
 			)
 			if !ok {
 				return false
@@ -275,9 +274,9 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 					coord := st.shapeCoordinate(rank, ords[ri])
 					var ok bool
 					if mode == 4 {
-						iv, blk, stp, prevVal, pos, ok = packedDeltaIntegerSeq(st, 2, coord, primed, blk, stp, prevVal, pos)
+						iv, blk, stp, prevVal, pos, ok = st.packedDeltaIntegerSeq(2, coord, primed, blk, stp, prevVal, pos)
 					} else {
-						iv, blk, stp, prevVal, pos, ok = uvarintDeltaIntegerSeq(st, 2, coord, primed, blk, stp, prevVal, pos)
+						iv, blk, stp, prevVal, pos, ok = st.uvarintDeltaIntegerSeq(2, coord, primed, blk, stp, prevVal, pos)
 					}
 					if !ok {
 						return false
@@ -305,7 +304,7 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 	case compactStreamAlphabet:
 		ti := sc.shapeTplIdx[shape]
 		if ti < maxMaskCachedShapes {
-			plainStr := isPlainJSONStreamParts(st)
+			plainStr := st.hasPlainJSONParts()
 			seq := &sc.seqState[ti]
 			primed := false
 			for ri, rank := range ranks {
@@ -345,8 +344,7 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 	return true
 }
 
-func packedDeltaIntegerSeq(
-	v *compactStreamView,
+func (v *compactStreamView) packedDeltaIntegerSeq(
 	prefix int, // where the block offsets start in v.data
 	row int,
 	primed bool,

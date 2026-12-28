@@ -132,7 +132,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 					return original, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
 				}
 				posting := &derived[i].postings[j]
-				*posting = deriveIndexTermLeafPosting(input, &masks)
+				*posting = input.derive(&masks)
 				if posting.kind == indexTermLeafAdaptiveInline {
 					posting.inputTerm, posting.inputPosting = uint16(i), uint16(j)
 				}
@@ -200,7 +200,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 			if j != 0 {
 				delta = uint64(posting.tileID - previousTile - 1)
 			}
-			postingBytes += indexTermLeafPostingBytes(posting, delta)
+			postingBytes += posting.encodedBytes(delta)
 			previousTile = posting.tileID
 		}
 	}
@@ -468,8 +468,7 @@ func (input *IndexTermLeafPosting) payload() []byte {
 	return input.Component
 }
 
-func deriveIndexTermLeafPosting(
-	input *IndexTermLeafPosting,
+func (input *IndexTermLeafPosting) derive(
 	masks *[TermPostingTileChunks]uint64,
 ) indexTermLeafDerivedPosting {
 	posting := &input.Posting
@@ -504,11 +503,8 @@ func deriveIndexTermLeafPosting(
 	return derived
 }
 
-// deriveChunk0IndexTermLeafPosting is deriveIndexTermLeafPosting specialized
-// for a posting whose only populated chunk is chunk 0: exactly the direct
-// branches of the general derivation (one non-zero chunk can never reach the
-// adaptive fallthrough), with no 64-chunk scan and no mask-array
-// materialization.
+// deriveChunk0IndexTermLeafPosting selects the direct encoding for a posting
+// confined to chunk 0. This skips the 64-chunk scan and mask array.
 func deriveChunk0IndexTermLeafPosting(
 	tileID uint32, rows uint16, chunk0 uint64,
 ) indexTermLeafDerivedPosting {
@@ -551,8 +547,7 @@ func indexTermLeafPayloadIdentityEqual(
 		bytes.Equal(a.payload(terms), b.payload(terms))
 }
 
-func indexTermLeafPostingBytes(
-	posting *indexTermLeafDerivedPosting,
+func (posting *indexTermLeafDerivedPosting) encodedBytes(
 	tileDelta uint64,
 ) int {
 	base := 1 + indexTermLeafUvarintBytes(tileDelta)

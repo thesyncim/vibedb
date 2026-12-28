@@ -314,10 +314,7 @@ func OpenColumnarPrimaryLeaf(
 	if err != nil {
 		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: %w", ErrCommonPrimaryLeafCorrupt, err)
 	}
-	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
-	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
-		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
-		pageHeader.Kind != PagePrimaryLeaf {
+	if !pageHeader.matches(storeID, expected) {
 		return corrupt("identity")
 	}
 	view, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
@@ -347,10 +344,7 @@ func ValidateColumnarPrimaryLeafLoaded(
 		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
 		return corrupt("selector")
 	}
-	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
-	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
-		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
-		pageHeader.Kind != PagePrimaryLeaf ||
+	if !pageHeader.matches(storeID, expected) ||
 		pageHeader.PayloadLength != uint32(len(payload)) {
 		return corrupt("identity")
 	}

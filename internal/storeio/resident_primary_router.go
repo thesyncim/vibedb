@@ -458,7 +458,7 @@ func (r *ResidentPrimaryRouter) PrepareTabletRange(tablet uint32, leaves []Segme
 		return TabletUpdates{}, false
 	}
 	locals, ok := r.buckets.tabletLocals(tablet)
-	if !ok || residentTabletLocalCount(locals) != len(leaves) {
+	if !ok || locals.count() != len(leaves) {
 		return TabletUpdates{}, false
 	}
 	base, ok := MakeTabletLocalIdentityBucket(tablet, uint32(leaves[0].LocalID))
@@ -920,7 +920,7 @@ func (r *ResidentPrimaryRouter) RotateTabletRouter(old *ResidentPrimaryRouter, t
 	r.replacedTablet = tablet
 }
 
-func residentTabletLocalCount(set *residentTabletLocalSet) int {
+func (set *residentTabletLocalSet) count() int {
 	count := 0
 	for _, word := range set.words {
 		count += bits.OnesCount64(word)
@@ -1162,7 +1162,7 @@ func (r *ResidentPrimaryRouter) SplitLeafPartitionAllocationUpperBound(
 	if !mulAdd(10, branchSize) {
 		return 0, false
 	}
-	// replaceResidentTreeRange also holds one routed-entry scratch slice and a
+	// replaceRange also holds one routed-entry scratch slice and a
 	// bounded path of child pointers while it packs the changed tree image.
 	if !mulAdd(uint64(replacementCount)+residentRouteBlockSize, unsafe.Sizeof(residentRouteEntry{})) ||
 		!mulAdd(uint64(8*residentRouteFanout), unsafe.Sizeof((*residentRouteNode)(nil))) {

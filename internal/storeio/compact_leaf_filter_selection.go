@@ -70,7 +70,7 @@ func (m *leafSelMask) count() int {
 		bits.OnesCount64(m.words[3])
 }
 
-func leafStaticMayHaveKey(v *CompactPrimaryStripeView, key []byte) bool {
+func (v *CompactPrimaryStripeView) staticMayHaveKey(key []byte) bool {
 	if v == nil || len(key) == 0 || v.shapeCount == 0 {
 		return true
 	}
@@ -156,13 +156,13 @@ func (sc *LateMatScratch) begin(query *LeafQuery) bool {
 func (v *CompactPrimaryStripeView) templateMayMatch(preds, orPreds []LeafPredicate) bool {
 	for i := range preds {
 		p := &preds[i]
-		if !p.Negate && p.Op.RequiresPresence() && !leafStaticMayHaveKey(v, p.Key) {
+		if !p.Negate && p.Op.RequiresPresence() && !v.staticMayHaveKey(p.Key) {
 			return false
 		}
 	}
 	for i := range orPreds {
 		p := &orPreds[i]
-		if p.Negate || !p.Op.RequiresPresence() || leafStaticMayHaveKey(v, p.Key) {
+		if p.Negate || !p.Op.RequiresPresence() || v.staticMayHaveKey(p.Key) {
 			return true
 		}
 	}
@@ -186,7 +186,7 @@ func (v *CompactPrimaryStripeView) standardFilterShape(sc *LateMatScratch) (comp
 	if !ok {
 		return compactPrimaryShapeView{}, false
 	}
-	if vcc1HasFlag(v) {
+	if v.hasVCC1() {
 		if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
 			return compactPrimaryShapeView{}, false
 		}
@@ -197,7 +197,7 @@ func (v *CompactPrimaryStripeView) standardFilterShape(sc *LateMatScratch) (comp
 
 func (c *leafPredicateColumns) resolveUnion(u *compactPrimaryUnionView, dict *TableDict, preds []LeafPredicate, unq []byte) (inKV, ok bool) {
 	for i := range preds {
-		col, always, varIdx, st, kv, ok := resolveUnionKey(u, dict, preds[i].Key, unq)
+		col, always, varIdx, st, kv, ok := u.resolveKey(dict, preds[i].Key, unq)
 		if !ok || kv {
 			return kv, ok
 		}
@@ -278,7 +278,7 @@ func (s *leafSelection) apply(cols *leafPredicateColumns, opened *uint32, p *Lea
 		if s.lazy != nil {
 			constants = &s.sc.tplConstants
 		}
-		if !evalPredicateOnValue(p, constants.value(slotBase+i), true) {
+		if !p.matchesValue(constants.value(slotBase+i), true) {
 			mask.clear(mask.rows)
 		}
 	default:
@@ -307,7 +307,7 @@ func (s *leafSelection) apply(cols *leafPredicateColumns, opened *uint32, p *Lea
 func (v *CompactPrimaryStripeView) matchesLeafRow(row int, preds, orPreds []LeafPredicate, sc *LateMatScratch) (match, supported bool) {
 	for _, i := range sc.order[:len(preds)] {
 		val, present, ok := v.readRowField(row, preds[i].Key, sc)
-		if !ok || !evalPredicateOnValue(&preds[i], val, present) {
+		if !ok || !preds[i].matchesValue(val, present) {
 			return false, ok
 		}
 	}
@@ -316,7 +316,7 @@ func (v *CompactPrimaryStripeView) matchesLeafRow(row int, preds, orPreds []Leaf
 		if !ok {
 			return false, false
 		}
-		if evalPredicateOnValue(&orPreds[i], val, present) {
+		if orPreds[i].matchesValue(val, present) {
 			return true, true
 		}
 	}

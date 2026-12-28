@@ -33,7 +33,7 @@ func TestResidentBucketReplaceManyMatchesRebuild(t *testing.T) {
 		}
 		for range rng.IntN(64) {
 			e := entry(uint32(rng.IntN(5)), uint32(rng.IntN(300)))
-			b := mustResidentCellBucket(e.cell)
+			b := e.cell.mustBucket()
 			if _, dup := live[b]; dup {
 				continue
 			}

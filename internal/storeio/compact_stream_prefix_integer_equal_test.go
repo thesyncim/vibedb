@@ -645,7 +645,7 @@ func TestPlainLinearIntegerDecoding(t *testing.T) {
 			}
 			var buf [64]byte
 			var field UnifiedProjectionField
-			if _, ok := compactProjectionPrefixFieldAt(&v, i, buf[:0], &field, nil); !ok {
+			if _, ok := v.projectionPrefixFieldAt(i, buf[:0], &field, nil); !ok {
 				t.Fatal(tc)
 			}
 			if field.Kind == UnifiedProjectionFieldInteger {

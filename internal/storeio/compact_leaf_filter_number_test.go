@@ -33,7 +33,7 @@ func TestIntPredicatesOnOtherNumbers(t *testing.T) {
 				if v == math.MinInt64 && c.p.LoIncl || v == math.MaxInt64 && c.p.HiIncl {
 					continue // an open end
 				}
-				if got := evalPredicateOnValue(&c.p, []byte(number), true); got != c.want {
+				if got := c.p.matchesValue([]byte(number), true); got != c.want {
 					t.Errorf("%s against %d with %+v: %v, want %v", number, v, c.p, got, c.want)
 				}
 			}
@@ -42,8 +42,8 @@ func TestIntPredicatesOnOtherNumbers(t *testing.T) {
 	p := LeafPredicate{Op: LeafPredRangeInt, IntLo: 1, IntHi: 9}
 	raw, long := []byte("4.75"), []byte("4.75e0")
 	if allocs := testing.AllocsPerRun(100, func() {
-		evalPredicateOnValue(&p, raw, true)
-		evalPredicateOnValue(&p, long, true)
+		p.matchesValue(raw, true)
+		p.matchesValue(long, true)
 	}); allocs != 0 {
 		t.Fatalf("%v allocations", allocs)
 	}

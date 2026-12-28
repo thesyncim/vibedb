@@ -6,8 +6,7 @@ import "fmt"
 // and last document keys by opening only its boundary anchor and leaf pages.
 // Caller-owned fixed key buffers keep final vector-to-catalog folding
 // allocation-free.
-func AppendPrimaryTabletKeyBounds(
-	cache *PageCache,
+func (cache *PageCache) AppendPrimaryTabletKeyBounds(
 	ref PageRef,
 	bounds GlobalTabletCatalogBounds,
 	firstDst, lastDst []byte,

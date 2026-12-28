@@ -24,6 +24,35 @@ func resealTestPage(page []byte) {
 	binary.LittleEndian.PutUint32(page[trailer+4:], ^checksum)
 }
 
+func TestPageReferenceIdentityAndBounds(t *testing.T) {
+	h := testPageHeader(PageOverflow, 19, 7)
+	ref := PageRef{
+		Offset: 4096, Length: h.PageSize, Kind: h.Kind,
+		LogicalID: h.LogicalID, Generation: h.Generation,
+	}
+	end := ref.Offset + uint64(ref.Length)
+	if !h.matches(testStoreID, ref) || !ref.fitsIn(end) || ref.fitsIn(end-1) || ref.fitsIn(0) {
+		t.Fatal("incorrect page identity or end-of-file check")
+	}
+	for _, change := range []func(*PageHeader){
+		func(h *PageHeader) { h.StoreID[0] ^= 1 },
+		func(h *PageHeader) { h.LogicalID++ },
+		func(h *PageHeader) { h.Generation++ },
+		func(h *PageHeader) { h.PageSize *= 2 },
+		func(h *PageHeader) { h.Kind = PageIndexPosting },
+	} {
+		other := h
+		change(&other)
+		if other.matches(testStoreID, ref) {
+			t.Fatalf("accepted mismatched header %+v", other)
+		}
+	}
+	ref.Offset = ^uint64(0) - uint64(ref.Length) + 1
+	if ref.fitsIn(^uint64(0)) {
+		t.Fatal("accepted wrapping page extent")
+	}
+}
+
 func TestPageCodecRoundTripAndEveryByteCorruption(t *testing.T) {
 	page := make([]byte, testSuperblockPageSize)
 	wantHeader := testPageHeader(PageOverflow, 19, 7)

@@ -680,7 +680,7 @@ func validateRecoveredStateRef(
 	}
 	header, _, openErr := OpenPage(page)
 	if openErr != nil ||
-		!recoveryPageHeaderMatchesRef(header, root.StoreID, ref) {
+		!header.matches(root.StoreID, ref) {
 		return false, nil
 	}
 
@@ -726,18 +726,6 @@ func validateRecoveredStateRef(
 		return false, nil
 	}
 	return openErr == nil, nil
-}
-
-func recoveryPageHeaderMatchesRef(
-	header PageHeader,
-	storeID [16]byte,
-	ref PageRef,
-) bool {
-	return header.StoreID == storeID &&
-		header.LogicalID == ref.LogicalID &&
-		header.Generation == ref.Generation &&
-		header.PageSize == ref.Length &&
-		header.Kind == ref.Kind
 }
 
 func recoveryFreeHeaderMatchesRef(

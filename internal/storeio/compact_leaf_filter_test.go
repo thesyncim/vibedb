@@ -90,7 +90,7 @@ func bruteLateMat(t testing.TB, view *CompactPrimaryStripeView, q *LeafQuery) ([
 		for i := range q.Preds {
 			p := &q.Preds[i]
 			val, present := fields[string(p.Key)]
-			if !evalPredicateOnValue(p, val, present) {
+			if !p.matchesValue(val, present) {
 				pass = false
 				break
 			}
@@ -100,7 +100,7 @@ func bruteLateMat(t testing.TB, view *CompactPrimaryStripeView, q *LeafQuery) ([
 			for i := range q.OrPreds {
 				p := &q.OrPreds[i]
 				val, present := fields[string(p.Key)]
-				if evalPredicateOnValue(p, val, present) {
+				if p.matchesValue(val, present) {
 					hit = true
 					break
 				}
@@ -574,7 +574,7 @@ func BenchmarkCompressedLateMat(b *testing.B) {
 							}
 							child = val + int(entries[val].Next)
 						}
-						if !evalPredicateOnValue(p, raw, present) {
+						if !p.matchesValue(raw, present) {
 							pass = false
 							break
 						}

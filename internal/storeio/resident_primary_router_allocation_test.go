@@ -40,7 +40,7 @@ func residentPrimaryRouterAllocationFixture(
 		t.Fatalf("build bucket index: %v", err)
 	}
 	tree := buildResidentRouteTree(entries)
-	if direct := denseRouteBuckets(tree); direct != nil {
+	if direct := tree.denseBuckets(); direct != nil {
 		index = direct
 	}
 	router := &ResidentPrimaryRouter{

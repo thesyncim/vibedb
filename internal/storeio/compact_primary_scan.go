@@ -549,7 +549,7 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 	if holes > compactPrimaryScanHoles {
 		return dst, false
 	}
-	if len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0 {
+	if v.hasVCC1() {
 		return v.appendValueOrdinal(dst, row, shape, ordinal)
 	}
 	start := len(dst)
@@ -669,7 +669,7 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 		}
 		return true
 	}
-	if len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0 {
+	if v.hasVCC1() {
 		d.lastRow = row
 		return true
 	}

@@ -421,7 +421,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 	for s := range numShapes {
 		sc.shapeTplIdx[s] = -1
 	}
-	hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+	hasVCC1 := v.hasVCC1()
 
 	for _, s := range sc.shapes {
 		if sc.shapeTplIdx[s] >= 0 {
@@ -614,7 +614,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 						packedAt = st.packedDeltaOffset()
 						uvAt = st.uvarintDeltaOffset()
 						isCross = hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD)
-						plainStr = isPlainJSONStreamParts(st)
+						plainStr = st.hasPlainJSONParts()
 					}
 				}
 			}
@@ -674,8 +674,8 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 				} else if packedAt >= 0 && ti < maxMaskCachedShapes {
 					bit := uint16(1) << uint(ti)
 					var iv int64
-					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = packedDeltaIntegerSeq(
-						st, packedAt, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.packedDeltaIntegerSeq(
+						packedAt, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
 					)
 					if ok {
 						dpPrimedMask |= bit
@@ -698,8 +698,8 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 				} else if uvAt >= 0 && ti < maxMaskCachedShapes {
 					bit := uint16(1) << uint(ti)
 					var iv int64
-					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = uvarintDeltaIntegerSeq(
-						st, uvAt, coord, uvPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.uvarintDeltaIntegerSeq(
+						uvAt, coord, uvPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
 					)
 					if ok {
 						uvPrimedMask |= bit

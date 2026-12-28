@@ -106,7 +106,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			}
 		case scanExtPrefixIntPacked, scanExtPrefixIntRestart:
 			st := &f.extState[firstStream+i]
-			if !decodeDeltaRestartStep(st, op.data, 2, ordinal, op.kind == scanExtPrefixIntPacked) || st.value < 0 {
+			if !st.decodeDeltaRestartStep(op.data, 2, ordinal, op.kind == scanExtPrefixIntPacked) || st.value < 0 {
 				return out, pos, false
 			}
 			if hasDyn {
@@ -137,7 +137,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			}
 		case scanExtDelta, scanExtDeltaPack:
 			st := &f.extState[firstStream+i]
-			if !decodeDeltaRestartStep(st, op.data, 0, ordinal, op.kind == scanExtDeltaPack) {
+			if !st.decodeDeltaRestartStep(op.data, 0, ordinal, op.kind == scanExtDeltaPack) {
 				return out, pos, false
 			}
 			if refNeed&(1<<uint(i)) != 0 {

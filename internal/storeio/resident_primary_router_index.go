@@ -27,12 +27,12 @@ type residentDenseBuckets struct {
 	locals  residentTabletLocalSet
 }
 
-func denseRouteBuckets(root *residentRouteNode) *residentBucketIndex {
+func (root *residentRouteNode) denseBuckets() *residentBucketIndex {
 	if root == nil || len(root.leaves) < 2 || len(root.leaves) > residentRouteBlockSize {
 		return nil
 	}
 	for i, entry := range root.leaves {
-		if entry.cell == nil || mustResidentCellBucket(entry.cell) != BucketID(i) {
+		if entry.cell == nil || entry.cell.mustBucket() != BucketID(i) {
 			return nil
 		}
 	}
@@ -198,7 +198,7 @@ func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, er
 			index.maximum, index.hasMax = bucket, true
 		}
 	}
-	residentBucketFinalizeBytes(index.root)
+	index.root.finalizeBytes()
 	return index, nil
 }
 
@@ -290,9 +290,9 @@ func (index *residentBucketIndex) replaceBucket(old BucketID, repl []residentRou
 		}
 		return index.replaceMany(nil, repl)
 	}
-	if len(repl) > 0 && mustResidentCellBucket(repl[0].cell) == old {
+	if len(repl) > 0 && repl[0].cell.mustBucket() == old {
 		if len(repl) == 2 && index != nil && index.single == nil {
-			right := mustResidentCellBucket(repl[1].cell)
+			right := repl[1].cell.mustBucket()
 			if right != old && right>>4 == old>>4 {
 				if prev, ok := index.lookup(old); ok && len(prev.fence) == len(repl[0].fence) {
 					next, err := index.set(right, repl[1])
@@ -311,7 +311,7 @@ func (index *residentBucketIndex) replaceBucket(old BucketID, repl []residentRou
 		index, _ = index.delete(old)
 	}
 	for _, entry := range repl {
-		index, _ = index.set(mustResidentCellBucket(entry.cell), entry)
+		index, _ = index.set(entry.cell.mustBucket(), entry)
 	}
 	return index
 }
@@ -321,7 +321,7 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	if !ok || entryBucket != bucket {
 		return nil, fmt.Errorf("%w: resident bucket set identity", ErrInvalidWrite)
 	}
-	if indexCount(index) == 0 || index.count == 1 && index.maximum == bucket {
+	if index.len() == 0 || index.count == 1 && index.maximum == bucket {
 		return singleResidentBucket(bucket, entry), nil
 	}
 	if index.dense != nil {
@@ -344,23 +344,23 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 		})
 		next = &image.index
 		spine := &image.spine
-		prev := indexRoot(index)
+		prev := index.rootOrNil()
 		for i := 0; i < 5; i++ {
 			spine[i].child[0] = &spine[i+1]
 			if prev != nil {
 				prev = prev.child[0]
 			}
 		}
-		fillResidentBucketBranch(&spine[5], prev, bucket, entry, 5, &image.locals)
+		spine[5].fill(prev, bucket, entry, 5, &image.locals)
 		for i := 4; i >= 0; i-- {
-			residentBucketRecountBytes(&spine[i])
+			spine[i].recountBytes()
 		}
 		root = &spine[0]
 	} else {
-		root = residentBucketSet(indexRoot(index), bucket, entry, 0)
+		root = index.rootOrNil().set(bucket, entry, 0)
 		next = new(residentBucketIndex)
 	}
-	*next = residentBucketIndex{root: root, count: indexCount(index), maximum: bucket, hasMax: true}
+	*next = residentBucketIndex{root: root, count: index.len(), maximum: bucket, hasMax: true}
 	if existed {
 		next.maximum, next.hasMax = index.maximum, index.hasMax
 	} else if index != nil && index.hasMax && index.maximum > bucket {
@@ -372,13 +372,14 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	return next, nil
 }
 
-func indexRoot(index *residentBucketIndex) *residentBucketBranch {
+func (index *residentBucketIndex) rootOrNil() *residentBucketBranch {
 	if index == nil {
 		return nil
 	}
 	return index.root
 }
-func indexCount(index *residentBucketIndex) int {
+
+func (index *residentBucketIndex) len() int {
 	if index == nil {
 		return 0
 	}
@@ -398,23 +399,23 @@ func newResidentBucketTerminal(node *residentBucketBranch) *residentBucketBranch
 	return &pair.branch
 }
 
-func residentBucketSet(node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8) *residentBucketBranch {
+func (node *residentBucketBranch) set(bucket BucketID, entry residentRouteEntry, depth uint8) *residentBucketBranch {
 	if depth == 7 {
 		next := newResidentBucketTerminal(node)
 		slot := residentBucketNibble(bucket, 7)
 		next.leaf.present |= uint16(1) << slot
 		next.leaf.entry[slot] = entry
-		residentBucketRecountBytes(next)
+		next.recountBytes()
 		return next
 	}
 	var locals *residentTabletLocalSet
 	if depth == 5 {
 		locals = new(residentTabletLocalSet)
 	}
-	return fillResidentBucketBranch(new(residentBucketBranch), node, bucket, entry, depth, locals)
+	return new(residentBucketBranch).fill(node, bucket, entry, depth, locals)
 }
 
-func fillResidentBucketBranch(next, node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8, set *residentTabletLocalSet) *residentBucketBranch {
+func (next *residentBucketBranch) fill(node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8, set *residentTabletLocalSet) *residentBucketBranch {
 	if node != nil {
 		*next = *node
 	}
@@ -427,8 +428,8 @@ func fillResidentBucketBranch(next, node *residentBucketBranch, bucket BucketID,
 		next.locals = set
 	}
 	nibble := residentBucketNibble(bucket, depth)
-	next.child[nibble] = residentBucketSet(next.child[nibble], bucket, entry, depth+1)
-	residentBucketRecountBytes(next)
+	next.child[nibble] = next.child[nibble].set(bucket, entry, depth+1)
+	next.recountBytes()
 	return next
 }
 
@@ -443,12 +444,12 @@ func (index *residentBucketIndex) delete(bucket BucketID) (*residentBucketIndex,
 	if index.single != nil {
 		return &residentBucketIndex{}, true
 	}
-	root := residentBucketDelete(index.root, bucket, 0)
+	root := index.root.delete(bucket, 0)
 	next := &residentBucketIndex{root: root, count: index.count - 1, maximum: index.maximum, hasMax: index.hasMax}
 	if next.count == 0 {
 		next.maximum, next.hasMax = 0, false
 	} else if bucket == index.maximum {
-		next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
+		next.maximum, next.hasMax = root.maximum(0, 0)
 	}
 	return next.compactSingle(), true
 }
@@ -463,7 +464,7 @@ func (index *residentBucketIndex) compactSingle() *residentBucketIndex {
 	return index
 }
 
-func residentBucketDelete(node *residentBucketBranch, bucket BucketID, depth uint8) *residentBucketBranch {
+func (node *residentBucketBranch) delete(bucket BucketID, depth uint8) *residentBucketBranch {
 	if node == nil {
 		return nil
 	}
@@ -472,7 +473,7 @@ func residentBucketDelete(node *residentBucketBranch, bucket BucketID, depth uin
 		set := *next.locals
 		_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
 		set.words[localID>>6] &^= uint64(1) << (localID & 63)
-		if residentTabletLocalEmpty(&set) {
+		if set.empty() {
 			next.locals = nil
 		} else {
 			next.locals = &set
@@ -487,25 +488,25 @@ func residentBucketDelete(node *residentBucketBranch, bucket BucketID, depth uin
 			return nil
 		}
 		next.leaf = &leaf
-		residentBucketRecountBytes(&next)
+		next.recountBytes()
 		return &next
 	}
 	nibble := residentBucketNibble(bucket, depth)
-	next.child[nibble] = residentBucketDelete(next.child[nibble], bucket, depth+1)
+	next.child[nibble] = next.child[nibble].delete(bucket, depth+1)
 	if next.leaf == nil && next.locals == nil {
 		for _, child := range next.child {
 			if child != nil {
-				residentBucketRecountBytes(&next)
+				next.recountBytes()
 				return &next
 			}
 		}
 		return nil
 	}
-	residentBucketRecountBytes(&next)
+	next.recountBytes()
 	return &next
 }
 
-func residentTabletLocalEmpty(set *residentTabletLocalSet) bool {
+func (set *residentTabletLocalSet) empty() bool {
 	for _, word := range set.words {
 		if word != 0 {
 			return false
@@ -514,7 +515,7 @@ func residentTabletLocalEmpty(set *residentTabletLocalSet) bool {
 	return true
 }
 
-func residentBucketMaximum(node *residentBucketBranch, depth uint8, prefix uint32) (BucketID, bool) {
+func (node *residentBucketBranch) maximum(depth uint8, prefix uint32) (BucketID, bool) {
 	if node == nil {
 		return 0, false
 	}
@@ -527,7 +528,7 @@ func residentBucketMaximum(node *residentBucketBranch, depth uint8, prefix uint3
 	}
 	for nibble := 15; nibble >= 0; nibble-- {
 		if node.child[nibble] != nil {
-			return residentBucketMaximum(node.child[nibble], depth+1,
+			return node.child[nibble].maximum(depth+1,
 				prefix|uint32(nibble)<<uint(28-4*depth))
 		}
 	}
@@ -560,29 +561,29 @@ func (index *residentBucketIndex) retainedBytes() int {
 	if index.root == nil {
 		return 0
 	}
-	return int(unsafe.Sizeof(*index)) + residentBucketOwnedBytes(index.root)
+	return int(unsafe.Sizeof(*index)) + index.root.ownedBytes()
 }
 
-func residentBucketOwnedBytes(node *residentBucketBranch) int {
+func (node *residentBucketBranch) ownedBytes() int {
 	if node == nil {
 		return 0
 	}
 	return node.bytes
 }
 
-// residentBucketFinalizeBytes visits the private bulk-built tree once before
+// finalizeBytes visits the private bulk-built tree once before
 // publication. Persistent edits recount only their fixed-depth copied path.
-func residentBucketFinalizeBytes(node *residentBucketBranch) int {
+func (node *residentBucketBranch) finalizeBytes() int {
 	if node == nil {
 		return 0
 	}
 	for _, child := range node.child {
-		residentBucketFinalizeBytes(child)
+		child.finalizeBytes()
 	}
-	return residentBucketRecountBytes(node)
+	return node.recountBytes()
 }
 
-func residentBucketRecountBytes(node *residentBucketBranch) int {
+func (node *residentBucketBranch) recountBytes() int {
 	total := int(unsafe.Sizeof(*node))
 	if node.leaf != nil {
 		total += int(unsafe.Sizeof(*node.leaf))
@@ -627,9 +628,9 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 	if index != nil && index.dense != nil {
 		root = index.dense.seed(batch)
 	} else {
-		root = own(indexRoot(index))
+		root = own(index.rootOrNil())
 	}
-	count := indexCount(index)
+	count := index.len()
 	edit := func(bucket BucketID, entry residentRouteEntry, insert bool) {
 		node := root
 		for depth := uint8(0); depth < 7; depth++ {
@@ -679,20 +680,20 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 		edit(index.maximum, index.single.entries[0], true)
 	}
 	for _, entry := range old {
-		edit(mustResidentCellBucket(entry.cell), residentRouteEntry{}, false)
+		edit(entry.cell.mustBucket(), residentRouteEntry{}, false)
 	}
 	for _, entry := range repl {
-		edit(mustResidentCellBucket(entry.cell), entry, true)
+		edit(entry.cell.mustBucket(), entry, true)
 	}
-	root = residentBucketSettle(root, batch)
+	root = root.settle(batch)
 	next := &residentBucketIndex{root: root, count: count}
-	next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
+	next.maximum, next.hasMax = root.maximum(0, 0)
 	return next.compactSingle()
 }
 
-// residentBucketSettle prunes the batch's emptied private nodes and recounts
+// settle prunes the batch's emptied private nodes and recounts
 // their bytes. Shared nodes keep their counts.
-func residentBucketSettle(node *residentBucketBranch, batch *residentBucketBatch) *residentBucketBranch {
+func (node *residentBucketBranch) settle(batch *residentBucketBatch) *residentBucketBranch {
 	if node == nil || node.owner != batch {
 		return node
 	}
@@ -701,7 +702,7 @@ func residentBucketSettle(node *residentBucketBranch, batch *residentBucketBatch
 		if child == nil {
 			continue
 		}
-		node.child[i] = residentBucketSettle(child, batch)
+		node.child[i] = child.settle(batch)
 		if node.child[i] != nil {
 			empty = false
 		}
@@ -709,12 +710,12 @@ func residentBucketSettle(node *residentBucketBranch, batch *residentBucketBatch
 	if node.leaf != nil && node.leaf.present == 0 {
 		node.leaf = nil
 	}
-	if node.locals != nil && residentTabletLocalEmpty(node.locals) {
+	if node.locals != nil && node.locals.empty() {
 		node.locals = nil
 	}
 	if empty && node.leaf == nil && node.locals == nil {
 		return nil
 	}
-	residentBucketRecountBytes(node)
+	node.recountBytes()
 	return node
 }

@@ -324,8 +324,7 @@ func scanReadBitsWord(data []byte, ordinal, width int, mask uint64) (uint64, boo
 	return scanReadBitsAt(data, bitPos, width)
 }
 
-func decodeDeltaRestartStep(
-	st *scanExtStreamState,
+func (st *scanExtStreamState) decodeDeltaRestartStep(
 	data []byte,
 	tableOff, ordinal int,
 	packed bool,

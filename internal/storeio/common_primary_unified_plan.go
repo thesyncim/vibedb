@@ -43,8 +43,8 @@ func AppendCommonPrimaryUnifiedLeafStarts(
 			first = last
 			continue
 		}
-		count, extent, err := planUnifiedLeaf(
-			builder, seed, records[first:last],
+		count, extent, err := builder.planLeaf(
+			seed, records[first:last],
 		)
 		if err != nil {
 			return dst[:mark], err

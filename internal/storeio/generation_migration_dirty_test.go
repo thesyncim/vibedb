@@ -109,8 +109,8 @@ func TestReconcileGenerationMigrationIteratesAndBoundsStarvation(t *testing.T) {
 		t.Fatal(err)
 	}
 	recopies := 0
-	stats, err := ReconcileGenerationMigration(
-		dirty, 4, make([]uint64, 0, dirty.Capacity()),
+	stats, err := dirty.Reconcile(
+		4, make([]uint64, 0, dirty.Capacity()),
 		func(id uint64) error {
 			recopies++
 			if id == 1 && recopies == 1 {
@@ -131,8 +131,8 @@ func TestReconcileGenerationMigrationIteratesAndBoundsStarvation(t *testing.T) {
 	if err := dirty.Mark(7, 12); err != nil {
 		t.Fatal(err)
 	}
-	stats, err = ReconcileGenerationMigration(
-		dirty, 2, make([]uint64, 0, dirty.Capacity()),
+	stats, err = dirty.Reconcile(
+		2, make([]uint64, 0, dirty.Capacity()),
 		func(id uint64) error { return dirty.Mark(id, 13) },
 		func() error { return nil },
 	)

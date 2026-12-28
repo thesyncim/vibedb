@@ -543,7 +543,7 @@ func BenchmarkResidentPrimaryRouterSplitLeaf4096(b *testing.B) {
 		hints:  make([]pageCacheFrameHint, count),
 		empty:  make([]atomic.Uint32, count),
 	}
-	residentPrimaryRouterScalingFinalize(router)
+	router.finalizeScaling()
 	router.generation.Store(100)
 	route, ok := router.Route([]byte("f2048"))
 	if !ok {

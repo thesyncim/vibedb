@@ -338,14 +338,8 @@ func openTxnMarkerInRoot(
 		// The portable contract requires only the exact geometry checked above.
 		// Reopen does not modify that file, so there is no new durability fence.
 		if !header.PortableCapacity {
-			if err := StrictlyAllocateFile(file, total); err != nil {
-				return nil, nil, fmt.Errorf("%w: reprove transaction marker: %w", ErrSealedCapacityMismatch, err)
-			}
-			if err := strictAllocationDataSync(file); err != nil {
-				return nil, nil, fmt.Errorf("%w: sync transaction marker allocation: %w", ErrSealedCapacityMismatch, err)
-			}
-			if err := requireExactRegularFileSize(file, total); err != nil {
-				return nil, nil, fmt.Errorf("%w: transaction marker after allocation sync: %w", ErrSealedCapacityMismatch, err)
+			if err := reproveSealedAllocation(file, total, "transaction marker"); err != nil {
+				return nil, nil, err
 			}
 		}
 	}

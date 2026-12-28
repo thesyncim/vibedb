@@ -64,8 +64,8 @@ func TestStructuralVRT1RoundTripAndCompression(t *testing.T) {
 				t.Fatalf("expected StructuralVRT1 to compress %s (raw=%d)", tc.name, rawBytes)
 			}
 			var col StructuralColumn
-			if err := openStructuralColumnInto(&col, enc.data, true); err != nil {
-				t.Fatalf("openStructuralColumnInto: %v", err)
+			if err := col.open(enc.data, true); err != nil {
+				t.Fatalf("open: %v", err)
 			}
 			if col.Kind() != StructuralVRT1 || col.Len() != tc.rows {
 				t.Fatalf("got kind=%s rows=%d, want vrt1/%d", col.Kind(), col.Len(), tc.rows)
@@ -121,7 +121,7 @@ func TestStructuralVRT1FailClosed(t *testing.T) {
 	// Truncations at key boundaries must fail closed.
 	for _, cut := range []int{0, 1, 7, 8, 10, len(enc.data) / 2, len(enc.data) - 1} {
 		var col StructuralColumn
-		if err := openStructuralColumnInto(&col, enc.data[:cut], true); err == nil {
+		if err := col.open(enc.data[:cut], true); err == nil {
 			t.Fatalf("expected corrupt error for truncation at %d", cut)
 		}
 	}
@@ -129,12 +129,12 @@ func TestStructuralVRT1FailClosed(t *testing.T) {
 	bad := append([]byte(nil), enc.data...)
 	bad[8] |= 0x80
 	var col StructuralColumn
-	if err := openStructuralColumnInto(&col, bad, true); err == nil {
+	if err := col.open(bad, true); err == nil {
 		t.Fatal("expected corrupt error for bad flags")
 	}
 	bad2 := append([]byte(nil), enc.data...)
 	bad2[11] = 99
-	if err := openStructuralColumnInto(&col, bad2, true); err == nil {
+	if err := col.open(bad2, true); err == nil {
 		t.Fatal("expected corrupt error for unknown plane kind")
 	}
 }

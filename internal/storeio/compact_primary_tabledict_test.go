@@ -132,7 +132,7 @@ func buildTableDictFromStripe(t testing.TB, records []CommonPrimaryLeafRecord) *
 				}
 				if st.kind == compactStreamStructural {
 					var col StructuralColumn
-					if err := openStructuralColumnInto(&col, st.data, true); err == nil && col.kind == StructuralFSST {
+					if err := col.open(st.data, true); err == nil && col.kind == StructuralFSST {
 						rows, _ := decodeAllRowsForTrain(t, &col)
 						if _, err := db.TrainAndAddFSST(rows, &sc); err != nil {
 							t.Fatal(err)
@@ -158,7 +158,7 @@ func buildTableDictFromStripe(t testing.TB, records []CommonPrimaryLeafRecord) *
 			}
 			if st.kind == compactStreamStructural {
 				var col StructuralColumn
-				if err := openStructuralColumnInto(&col, st.data, true); err == nil && col.kind == StructuralFSST {
+				if err := col.open(st.data, true); err == nil && col.kind == StructuralFSST {
 					rows, _ := decodeAllRowsForTrain(t, &col)
 					if _, err := db.TrainAndAddFSST(rows, &sc); err != nil {
 						t.Fatal(err)

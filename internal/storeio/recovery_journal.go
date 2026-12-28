@@ -496,14 +496,8 @@ func openRecoveryJournal(
 		// Their successful create/append fences already persist the selected
 		// bytes. Opening them performs no allocation repair and needs no sync.
 		if !inspectionOnly && !header.PortableCapacity {
-			if err := StrictlyAllocateFile(file, total); err != nil {
-				return nil, fmt.Errorf("%w: reprove recovery journal: %w", ErrSealedCapacityMismatch, err)
-			}
-			if err := strictAllocationDataSync(file); err != nil {
-				return nil, fmt.Errorf("%w: sync recovery journal allocation: %w", ErrSealedCapacityMismatch, err)
-			}
-			if err := requireExactRegularFileSize(file, total); err != nil {
-				return nil, fmt.Errorf("%w: recovery journal after allocation sync: %w", ErrSealedCapacityMismatch, err)
+			if err := reproveSealedAllocation(file, total, "recovery journal"); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -524,20 +518,6 @@ func openRecoveryJournal(
 		}
 	}
 	return rj, nil
-}
-
-func requireExactRegularFileSize(file *os.File, expected int64) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() != expected {
-		return fmt.Errorf(
-			"file mode=%v size=%d want regular size=%d",
-			info.Mode(), info.Size(), expected,
-		)
-	}
-	return nil
 }
 
 func newRecoveryJournalManager(file *os.File, h RecoveryJournalHeader) *RecoveryJournal {

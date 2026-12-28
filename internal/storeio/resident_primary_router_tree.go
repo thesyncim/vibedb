@@ -40,10 +40,10 @@ func newResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
 }
 
 func ownedResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
-	return initOwnedResidentRouteLeaf(new(residentRouteNode), entries)
+	return new(residentRouteNode).initOwnedLeaf(entries)
 }
 
-func initOwnedResidentRouteLeaf(n *residentRouteNode, owned []residentRouteEntry) *residentRouteNode {
+func (n *residentRouteNode) initOwnedLeaf(owned []residentRouteEntry) *residentRouteNode {
 	n.leaves, n.total = owned, len(owned)
 	if len(owned) > 0 {
 		n.first = owned[0].fence
@@ -479,11 +479,11 @@ func (r *ResidentPrimaryRouter) BuildRankViewInto(dst []*residentRouteCell) Resi
 	} else {
 		dst = dst[:n]
 	}
-	fillResidentRankView(r.tree, dst, 0)
+	r.tree.fillRankView(dst, 0)
 	return ResidentPrimaryRankView{cells: dst}
 }
 
-func fillResidentRankView(node *residentRouteNode, cells []*residentRouteCell, pos int) int {
+func (node *residentRouteNode) fillRankView(cells []*residentRouteCell, pos int) int {
 	if len(node.children) == 0 {
 		for _, e := range node.leaves {
 			cells[pos] = e.cell
@@ -492,7 +492,7 @@ func fillResidentRankView(node *residentRouteNode, cells []*residentRouteCell, p
 		return pos
 	}
 	for _, child := range node.children {
-		pos = fillResidentRankView(child, cells, pos)
+		pos = child.fillRankView(cells, pos)
 	}
 	return pos
 }
@@ -528,7 +528,7 @@ func (r *ResidentPrimaryRouter) buildPersistentTree() {
 	}
 	r.tree = residentTreeRoot(leaves)
 	r.treeBytes = r.tree.bytes
-	r.buckets = denseRouteBuckets(r.tree)
+	r.buckets = r.tree.denseBuckets()
 	if r.buckets == nil {
 		r.buckets, _ = residentBucketBuild(r.treeEntries())
 	}
@@ -570,7 +570,7 @@ func appendResidentTreeEntries(dst []residentRouteEntry, node *residentRouteNode
 	return dst
 }
 
-func replaceResidentTreeRange(root *residentRouteNode, rank, remove int, repl []residentRouteEntry) *residentRouteNode {
+func (root *residentRouteNode) replaceRange(rank, remove int, repl []residentRouteEntry) *residentRouteNode {
 	var top [2]*residentRouteNode
 	return residentTreeRoot(appendResidentTreeRange(top[:0], root, rank, remove, repl))
 }
@@ -609,7 +609,7 @@ func appendResidentTreeRange(nodes []*residentRouteNode, root *residentRouteNode
 			repl = repl[m:]
 			used := copy(block.leaves[k+m:], after)
 			after = after[used:]
-			nodes = append(nodes, initOwnedResidentRouteLeaf(block, block.leaves))
+			nodes = append(nodes, block.initOwnedLeaf(block.leaves))
 			total -= n
 		}
 		return nodes
@@ -658,8 +658,8 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 		image.node.searchKeys = image.keys[:]
 		next := &image.router
 		next.storeID = r.storeID
-		next.buckets = image.index.init(mustResidentCellBucket(repl[0].cell), repl[0])
-		next.tree = initOwnedResidentRouteLeaf(&image.node, image.index.one.entries[:])
+		next.buckets = image.index.init(repl[0].cell.mustBucket(), repl[0])
+		next.tree = image.node.initOwnedLeaf(image.index.one.entries[:])
 		next.treeBytes = next.tree.bytes
 		next.generation.Store(generation)
 		next.bounds = generation
@@ -670,10 +670,10 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 	for i := range old {
 		old[i], _ = r.tree.at(rank + i)
 	}
-	root := replaceResidentTreeRange(r.tree, rank, remove, repl)
-	buckets := denseRouteBuckets(root)
+	root := r.tree.replaceRange(rank, remove, repl)
+	buckets := root.denseBuckets()
 	if buckets == nil && remove == 1 {
-		buckets = r.buckets.replaceBucket(mustResidentCellBucket(old[0].cell), repl)
+		buckets = r.buckets.replaceBucket(old[0].cell.mustBucket(), repl)
 	} else if buckets == nil {
 		buckets = r.buckets.replaceMany(old, repl)
 	}
@@ -771,14 +771,14 @@ func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRoute
 			root, next = &image.node, &image.router
 			root.searchKeys = image.keys[:n]
 		}
-		initOwnedResidentRouteLeaf(root, entries)
+		root.initOwnedLeaf(entries)
 	} else {
 		next = new(ResidentPrimaryRouter)
-		root = replaceResidentTreeRange(r.tree, rank, 1, repl)
+		root = r.tree.replaceRange(rank, 1, repl)
 	}
-	next.buckets = denseRouteBuckets(root)
+	next.buckets = root.denseBuckets()
 	if next.buckets == nil {
-		next.buckets = r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
+		next.buckets = r.buckets.replaceBucket(old.cell.mustBucket(), repl)
 	}
 	next.storeID, next.tree, next.treeBytes = r.storeID, root, root.bytes
 	next.generation.Store(generation)
@@ -787,6 +787,6 @@ func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRoute
 	return next
 }
 
-func mustResidentCellBucket(c *residentRouteCell) BucketID {
+func (c *residentRouteCell) mustBucket() BucketID {
 	return BucketID(uint32(c.meta.Load() >> 32))
 }

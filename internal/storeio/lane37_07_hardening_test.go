@@ -289,17 +289,17 @@ func TestTableDictErrorResetAndExtendFromDecoderOnly(t *testing.T) {
 	}
 	raw := b.AppendEncoded(nil)
 	var td TableDict
-	if err := DecodeTableDictInto(&td, raw, false); err != nil {
-		t.Fatalf("DecodeTableDictInto valid: %v", err)
+	if err := td.Decode(raw, false); err != nil {
+		t.Fatalf("Decode valid: %v", err)
 	}
 	// Failed decode must reset dst so Template(0) returns false instead of stale/OOB.
 	corrupt := append([]byte(nil), raw...)
 	corrupt[len(corrupt)-1] ^= 0xff
-	if err := DecodeTableDictInto(&td, corrupt, false); err == nil {
+	if err := td.Decode(corrupt, false); err == nil {
 		t.Fatalf("expected error on corrupt table dict")
 	}
 	if _, ok := td.Template(0); ok {
-		t.Fatalf("expected dst reset after failed DecodeTableDictInto")
+		t.Fatalf("expected dst reset after failed Decode")
 	}
 	// ExtendFrom on decoder-only TableDict keeps fsstEncs aligned.
 	var b2 TableDictBuilder

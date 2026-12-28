@@ -96,7 +96,7 @@ func encodeUnifiedTestBench(
 	b.Helper()
 	storeID := unifiedTestStoreID()
 	builder := NewUnifiedPrimaryLeafBuilder()
-	count, extent, err := planUnifiedLeaf(builder, storeID, records)
+	count, extent, err := builder.planLeaf(storeID, records)
 	if err != nil {
 		b.Fatal(err)
 	}

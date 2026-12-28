@@ -9,8 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
-func aggStreamGroupOnRange(
-	st *compactStreamView,
+func (st *compactStreamView) aggGroupOnRange(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
 	firstIdx int,
@@ -27,7 +26,7 @@ func aggStreamGroupOnRange(
 		var mask leafSelMask
 		if count <= 256 {
 			mask.setAll(count)
-			return aggStreamOnChunk(st, &specs[firstIdx], base, count, &mask, surv, fullLeaf, &acc[firstIdx], sc)
+			return st.aggOnChunk(&specs[firstIdx], base, count, &mask, surv, fullLeaf, &acc[firstIdx], sc)
 		}
 	}
 
@@ -110,19 +109,19 @@ func aggStreamGroupOnRange(
 	}
 
 	// Full-range ALP DecimalFOR / DecimalDelta fused single-pass path.
-	if st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+	if st.kind == compactStreamStructural && sc.colCache.open(st.data, false) == nil &&
 		sc.colCache.kind == StructuralALP {
 		var mask leafSelMask
 		if count <= 256 {
 			mask.setAll(count)
-			if aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, base, count, &mask, count, true, sc) {
+			if sc.colCache.alp.aggDecimalGroupOnChunk(specs, acc, groupMask, base, count, &mask, count, true, sc) {
 				return true
 			}
 		} else {
 			for b := base; b < base+count; b += 256 {
 				n := min(256, base+count-b)
 				mask.setAll(n)
-				if !aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, b, n, &mask, n, true, sc) {
+				if !sc.colCache.alp.aggDecimalGroupOnChunk(specs, acc, groupMask, b, n, &mask, n, true, sc) {
 					goto fallbackChunks
 				}
 			}
@@ -136,15 +135,14 @@ fallbackChunks:
 		n := min(256, base+count-b)
 		var mask leafSelMask
 		mask.setAll(n)
-		if !aggStreamGroupOnChunk(st, specs, acc, firstIdx, groupMask, b, n, &mask, n, sc) {
+		if !st.aggGroupOnChunk(specs, acc, firstIdx, groupMask, b, n, &mask, n, sc) {
 			return false
 		}
 	}
 	return true
 }
 
-func aggStreamGroupOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) aggGroupOnChunk(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
 	firstIdx int,
@@ -309,21 +307,21 @@ func aggStreamGroupOnChunk(
 	}
 
 	// Fused ALP1 DecimalFOR / DecimalDelta masked group (O(N) sequential delta walk, block unpack, advancing exc cursor).
-	if st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+	if st.kind == compactStreamStructural && sc.colCache.open(st.data, false) == nil &&
 		sc.colCache.kind == StructuralALP {
-		if aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, base, chunkRows, mask, surv, surv == chunkRows, sc) {
+		if sc.colCache.alp.aggDecimalGroupOnChunk(specs, acc, groupMask, base, chunkRows, mask, surv, surv == chunkRows, sc) {
 			return true
 		}
 	}
 
 	// Fused VCC1 CrossDelta / CrossFD group.
 	if st.kind == compactStreamCrossDelta {
-		if aggCrossDeltaGroupOnChunk(st, specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
+		if st.aggCrossDeltaGroupOnChunk(specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
 			return true
 		}
 	}
 	if st.kind == compactStreamCrossFD {
-		if aggCrossFDGroupOnChunk(st, specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
+		if st.aggCrossFDGroupOnChunk(specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
 			return true
 		}
 	}
@@ -333,15 +331,14 @@ func aggStreamGroupOnChunk(
 	for gm := groupMask; gm != 0; {
 		idx := bits.TrailingZeros32(gm)
 		gm &= gm - 1
-		if !aggStreamOnChunk(st, &specs[idx], base, chunkRows, mask, surv, fullLeaf, &acc[idx], sc) {
+		if !st.aggOnChunk(&specs[idx], base, chunkRows, mask, surv, fullLeaf, &acc[idx], sc) {
 			return false
 		}
 	}
 	return true
 }
 
-func aggALPDecimalGroupOnChunk(
-	alp *ALPView,
+func (alp *ALPView) aggDecimalGroupOnChunk(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
 	groupMask uint32,
@@ -761,8 +758,7 @@ func aggALPDecimalGroupOnChunk(
 	return true
 }
 
-func aggStreamOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) aggOnChunk(
 	sp *LeafAggSpec,
 	base, chunkRows int,
 	mask *leafSelMask,
@@ -784,13 +780,13 @@ func aggStreamOnChunk(
 				case LeafAggMinInt, LeafAggMaxInt:
 					if mn, mx, found, sup := st.countIntegerExtrema(); sup && found {
 						if sp.Op == LeafAggMinInt {
-							return aggAddInt(acc, mn, sp.Op)
+							return acc.addInt(mn, sp.Op)
 						}
-						return aggAddInt(acc, mx, sp.Op)
+						return acc.addInt(mx, sp.Op)
 					}
 				case LeafAggSumInt:
 					if sum, ok := closedFormLinearSum(first, step, n); ok {
-						return aggAddInt(acc, sum, sp.Op)
+						return acc.addInt(sum, sp.Op)
 					}
 					return false
 				}
@@ -804,9 +800,9 @@ func aggStreamOnChunk(
 				case LeafAggMinInt, LeafAggMaxInt:
 					if mn, mx, found, sup := st.countIntegerExtrema(); sup && found {
 						if sp.Op == LeafAggMinInt {
-							return aggAddInt(acc, mn, sp.Op)
+							return acc.addInt(mn, sp.Op)
 						}
-						return aggAddInt(acc, mx, sp.Op)
+						return acc.addInt(mx, sp.Op)
 					}
 				case LeafAggSumInt:
 					if st.width == 8 || st.width == 16 || st.width == 32 {
@@ -864,7 +860,7 @@ func aggStreamOnChunk(
 				}
 			}
 		case compactStreamStructural:
-			if openStructuralColumnInto(&sc.colCache, st.data, false) == nil && sc.colCache.kind == StructuralALP {
+			if sc.colCache.open(st.data, false) == nil && sc.colCache.kind == StructuralALP {
 				alp := &sc.colCache.alp
 				if (alp.mode == ALPModeDecimalFOR || alp.mode == ALPModeDecimalDelta) && alp.excCount == 0 && alp.scale <= sp.Scale {
 					switch sp.Op {
@@ -880,7 +876,7 @@ func aggStreamOnChunk(
 							}
 							if scaled, ok := checkedScaleInt64(val, factor); ok {
 								acc.Scale = sp.Scale
-								return aggAddInt(acc, scaled, sp.Op)
+								return acc.addInt(scaled, sp.Op)
 							}
 						}
 						return false
@@ -915,7 +911,7 @@ func aggStreamOnChunk(
 						} else {
 							iv = int64(uint64(fBase) + compactReadBits(packed, (base+local)*width, width))
 						}
-						if !aggAddInt(acc, iv, sp.Op) {
+						if !acc.addInt(iv, sp.Op) {
 							return false
 						}
 					}
@@ -938,8 +934,8 @@ func aggStreamOnChunk(
 						bit := bits.TrailingZeros64(w)
 						w &= w - 1
 						local := wi*64 + bit
-						iv, ok := compactStreamIntegerValue(st, base+local)
-						if !ok || !aggAddInt(acc, iv, sp.Op) {
+						iv, ok := st.integerValue(base + local)
+						if !ok || !acc.addInt(iv, sp.Op) {
 							return false
 						}
 					}
@@ -951,7 +947,7 @@ func aggStreamOnChunk(
 
 	// Fast ALP1 exact decimal stream (FOR & Delta, block unpack, advancing exc cursor).
 	if (sp.Op == LeafAggCount || sp.Op == LeafAggSumDecimal || sp.Op == LeafAggMinDecimal || sp.Op == LeafAggMaxDecimal) &&
-		st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+		st.kind == compactStreamStructural && sc.colCache.open(st.data, false) == nil &&
 		sc.colCache.kind == StructuralALP {
 		alp := &sc.colCache.alp
 		if sp.Op == LeafAggCount {
@@ -961,7 +957,7 @@ func aggStreamOnChunk(
 		// Find slot index inside specs? Use single-element local slice wrapper.
 		oneSpec := [1]LeafAggSpec{*sp}
 		oneAcc := [1]LeafAggAcc{*acc}
-		if aggALPDecimalGroupOnChunk(alp, oneSpec[:], oneAcc[:], 1, base, chunkRows, mask, surv, surv == chunkRows, sc) {
+		if alp.aggDecimalGroupOnChunk(oneSpec[:], oneAcc[:], 1, base, chunkRows, mask, surv, surv == chunkRows, sc) {
 			*acc = oneAcc[0]
 			return true
 		}
@@ -1055,7 +1051,7 @@ func aggStreamOnChunk(
 				}
 				if sp.Op == LeafAggCount {
 					acc.Count++
-				} else if !aggAddInt(acc, vals[id], sp.Op) {
+				} else if !acc.addInt(vals[id], sp.Op) {
 					return false
 				}
 			}
@@ -1071,7 +1067,7 @@ func aggStreamOnChunk(
 			bit := bits.TrailingZeros64(w)
 			w &= w - 1
 			row := base + wi*64 + bit
-			if !aggStreamRow(st, sp, row, acc, sc) {
+			if !st.aggRow(sp, row, acc, sc) {
 				return false
 			}
 		}
@@ -1079,13 +1075,13 @@ func aggStreamOnChunk(
 	return true
 }
 
-func aggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
+func (st *compactStreamView) aggRow(sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
 	if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-		return vcc1AggStreamRow(st, sp, row, acc, sc)
+		return st.aggVCC1Row(sp, row, acc, sc)
 	}
 	if sp.Op == LeafAggSumInt || sp.Op == LeafAggMinInt || sp.Op == LeafAggMaxInt {
-		if iv, ok := compactStreamIntegerValue(st, row); ok {
-			return aggAddInt(acc, iv, sp.Op)
+		if iv, ok := st.integerValue(row); ok {
+			return acc.addInt(iv, sp.Op)
 		}
 	}
 	raw, ok := st.appendValue(sc.rawBuf[:0], row)
@@ -1093,5 +1089,5 @@ func aggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggA
 		return false
 	}
 	sc.rawBuf = raw
-	return aggRawValue(sp, raw, acc)
+	return sp.aggregateRaw(raw, acc)
 }

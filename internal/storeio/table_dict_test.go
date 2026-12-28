@@ -210,7 +210,7 @@ func TestTableDictZeroAllocs(t *testing.T) {
 	dict := b.Build()
 	encoded := dict.AppendEncoded(nil)
 	var decoded TableDict
-	if err := DecodeTableDictInto(&decoded, encoded, true); err != nil {
+	if err := decoded.Decode(encoded, true); err != nil {
 		t.Fatal(err)
 	}
 	encBuf := make([]byte, 0, 16<<10)
@@ -241,8 +241,8 @@ func TestTableDictZeroAllocs(t *testing.T) {
 	check("AppendEncoded", func() {
 		encBuf = decoded.AppendEncoded(encBuf[:0])
 	})
-	check("DecodeTableDictInto", func() {
-		if err := DecodeTableDictInto(&decoded, encoded, true); err != nil {
+	check("Decode", func() {
+		if err := decoded.Decode(encoded, true); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -282,7 +282,7 @@ func FuzzTableDictDecode(f *testing.F) {
 	f.Add([]byte("VTD1"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var d TableDict
-		if err := DecodeTableDictInto(&d, data, false); err == nil {
+		if err := d.Decode(data, false); err == nil {
 			for i := range d.TemplateCount() {
 				if _, ok := d.Template(uint16(i)); !ok {
 					t.Fatalf("missing template %d", i)

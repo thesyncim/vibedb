@@ -109,7 +109,7 @@ func TestLateMatGroupByAndSIMD(t *testing.T) {
 			t.Fatal("AppendValue failed")
 		}
 		fields := parseTopLevelJSONFields(t, doc)
-		if !evalPredicateOnValue(&q.Preds[0], fields["url"], fields["url"] != nil) {
+		if !q.Preds[0].matchesValue(fields["url"], fields["url"] != nil) {
 			continue
 		}
 		wantMatched++

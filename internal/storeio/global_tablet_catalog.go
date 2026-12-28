@@ -658,10 +658,7 @@ func globalTabletCatalogHeaderMatchesRef(
 	header PageHeader, ref PageRef, bounds GlobalTabletCatalogBounds,
 ) bool {
 	return ref.Offset != 0 && ref.Offset&4095 == 0 &&
-		header.StoreID == bounds.StoreID &&
-		header.LogicalID == ref.LogicalID &&
-		header.Generation == ref.Generation &&
-		header.PageSize == ref.Length && header.Kind == ref.Kind && bounds.contains(ref)
+		header.matches(bounds.StoreID, ref) && bounds.contains(ref)
 }
 
 func (b GlobalTabletCatalogBounds) valid() bool {
@@ -673,13 +670,11 @@ func (b GlobalTabletCatalogBounds) valid() bool {
 }
 
 func (b GlobalTabletCatalogBounds) contains(ref PageRef) bool {
-	length := uint64(ref.Length)
 	return b.valid() && ref.LogicalID != 0 &&
 		ref.LogicalID < b.NextLogicalID &&
 		ref.Generation != 0 &&
 		ref.Generation <= b.SelectedRootGeneration &&
-		length != 0 && length <= b.FileEnd &&
-		ref.Offset <= b.FileEnd-length
+		ref.Length != 0 && ref.fitsIn(b.FileEnd)
 }
 
 func (b GlobalTabletCatalogBounds) extends(previous GlobalTabletCatalogBounds) bool {
