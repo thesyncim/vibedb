@@ -1,6 +1,6 @@
 # Write a TinyGo WebAssembly function
 
-[Documentation](../../docs/README.md) · [Embedded SQL](../../docs/api/sql.md#extending-sql) · [Host runtime](../../internal/wasmext/)
+[Documentation](../../docs/README.md) · [Embedded SQL](../../docs/api/sql.md#extending-sql) · [Host runtime](https://github.com/thesyncim/vibedb-wasm)
 
 Start with [math_batch](examples/math_batch/). Its integer kernel turns
 `[1, 2, 3]` into `[10, 13, 16]` with one call across the WebAssembly boundary.
