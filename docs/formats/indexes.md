@@ -5,7 +5,7 @@
 This chapter specifies the on-disk byte layouts, in-memory representations,
 validation invariants, checksum rules, concurrency contracts, and failure
 modes of VibeDB's live index access methods verified at repository revision
-`8536349d4`.
+`fbc9715d1`.
 
 Every serialized format described here is an **unstable development format**:
 incompatible changes may reuse version `1` without backwards compatibility.
@@ -53,7 +53,7 @@ sidecars.
 | Trigram sidecar (durable) | `VTRGM001` / `VTRGMEND` | `LIKE` / `ILIKE` / regex trigram prefiltering | `.vtrgm` file + `VTMAP001` map | Atomic save; CRC32C verified |
 | Range & exclusion sidecar | `VRNG0001` / `VRNGEND1` | Interval overlap / `EXCLUDE` / `daterange` scans | `.vrng` file + `VRMAP001` (v1/v2) map | Atomic save; dual header+footer CRC32C |
 | Bidirectional property graph | `VGRAPH01` (v1/v2), `BFS1` | Temporal CSR traversal, hyperedges, BFS streaming | 64 KiB-aligned mmap (`MADV_RANDOM`/`SEQUENTIAL`) | Immutable sealed image; `BFS1` RPC frame |
-| Column stats & BSI sidecars | `VCS1`, `BSI1`, `VBD1` | Cardinality, histograms, MCVs, bit-sliced OLAP predicates | Zero-copy `noscan` views inside `VSB1` | Snapshot-pinned; compressed-domain bitmap algebra |
+| Column stats & BSI sidecars | `VST1`, `BSI1`, `VBD1` | Cardinality, histograms, MCVs, bit-sliced OLAP predicates | Zero-copy `noscan` views inside `VSB1` | Snapshot-pinned; compressed-domain bitmap algebra |
 
 ### 3.1.1 Byte Order, Checksums, and Pointer-Free Views
 
@@ -825,23 +825,25 @@ dedicated authenticated stream (`traversalMagic = 0x31534642`, ASCII `"BFS1"`):
 
 ## 3.7 Column Statistics and Bit-Sliced Index Sidecars
 
-### 3.7.1 `VCS1` Table and Column Statistics Block
+### 3.7.1 `VST1` Table and Column Statistics Block
 
-> **Context disambiguation:** The 4-byte ASCII tag **`"VCS1"`**
-> (`0x31534356` LE) is reused in two distinct contexts: (1) compact primary
-> leaf stripes (`internal/storeio/compact_primary_stripe.go`, documented in
-> [Storage leaves and sidecar bundle](storage-leaves.md)), and (2) table/column
-> statistics blocks embedded inside `VSB1` section 4 (`internal/storeio/vcs1_stats.go`,
-> specified here). Always dispatch by enclosing container before matching magic
-> bytes.
+> **Wire magic note:** The wire magic is **`"VST1"`** (`0x31545356` LE),
+> separating statistics blocks inside `VSB1` section 4 from compact primary
+> leaf stripes (`"VCS1"`, `internal/storeio/compact_primary_stripe.go`,
+> documented in [Storage leaves and sidecar bundle](storage-leaves.md)). Go
+> exported symbols in `internal/storeio` retain `VCS1*` names (`VCS1StatsView`,
+> `VCS1ColumnView`, `VCS1Builder`, `OpenVCS1Into`, `OpenVCS1Stats`, and
+> `VSB1.VCS1`).
 
-Authoritative source: [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go).
+Authoritative sources:
+[`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
+[`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go).
 
 **Header (32 bytes, little-endian):**
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VCS1"` (`0x31534356` LE) |
+| 0 | 4 | ASCII | Magic `"VST1"` (`0x31545356` LE) |
 | 4 | 1 | `u8` | `version`: `1` |
 | 5 | 1 | `u8` | `flags`: `0` |
 | 6 | 2 | `u16` | `colCount` (`<= 1024`) |
@@ -865,7 +867,8 @@ Authoritative source: [`internal/storeio/vcs1_stats.go`](../../internal/storeio/
    `key: u64`, `count: u64`).
 3. **Correlation table** (`corrCount * 24` B, strictly ascending `(colA, colB)`,
    `colA < colB`): `colA: u32`, `colB: u32`, `corrMilli: i16`,
-   `fdABMilli: u16`, `fdBAMilli: u16`, `flags: u16` (`1`=VCD1, `2`=VFD1),
+   `fdABMilli: u16`, `fdBAMilli: u16`, `flags: u16` (`1`=VCD1/`VCS1CorrFlagVCD1`,
+   `2`=VDF1/`VCS1CorrFlagVFD1`),
    `jointNDV: u64`.
 4. **Trailer** (4 B, LE): Castagnoli CRC32C over `[0, len-4)`.
 
@@ -927,7 +930,7 @@ Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`. Sentinels:
 ## 3.8 Removed Legacy Formats
 
 The following legacy prototype formats referenced in older documentation revisions
-are **no longer present** in the source tree at revision `8536349d4`:
+are **no longer present** in the source tree at revision `fbc9715d1`:
 
 | Legacy Magic | Prior Source Path | Status |
 | --- | --- | --- |
@@ -975,6 +978,6 @@ are **no longer present** in the source tree at revision `8536349d4`:
 | `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](../../internal/vgraph/format.go), [`internal/vgraph/reader.go`](../../internal/vgraph/reader.go), [`internal/vgraph/errors.go`](../../internal/vgraph/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](../../graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
-| `VCS1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
+| `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
 | `BSI1` bit-sliced index | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
 | `VBD1` string dict BSI | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |

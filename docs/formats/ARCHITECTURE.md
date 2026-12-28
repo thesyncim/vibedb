@@ -3,13 +3,13 @@
 [Internals Manual](README.md) · [Documentation](../README.md) · [Format 0](../format.md)
 
 This document describes VibeDB's **actual** binary format and wire protocol
-architecture on `origin/main` at revision `8536349d4`. It replaces earlier
+architecture on `origin/main` at revision `fbc9715d1`. It replaces earlier
 speculative target plans that referenced deleted or unlanded packages, maps
-the live layering across storage, codecs, indexes, replication, and RPC, calls
-out real magic overlaps and collisions, and outlines an incremental
-consolidation path grounded in live code.
+the live layering across storage, codecs, indexes, replication, and RPC,
+records the resolved magic collisions and remaining functional overlaps, and
+tracks the incremental consolidation path grounded in live code.
 
-## Live architecture at `8536349d4`
+## Live architecture at `fbc9715d1`
 
 VibeDB separates durable storage, typed columnar codecs, derived indexes,
 client/exchange wire framing, and consensus/replication envelopes across
@@ -23,7 +23,7 @@ distinct packages:
         v                                       v
 +----------------------------------+  +--------------------------------+
 | Gateway & Distributed Exec       |  | Direct Local Durable           |
-| VZT1/DBL1, DBLM1, exchange XCB2  |  | sql/driver, store/durable      |
+| VZT1 (DBLM1), DBLM1, exchange XCB2 |  | sql/driver, store/durable      |
 +----------------------------------+  +--------------------------------+
         |                                       |
         v                                       |
@@ -38,8 +38,8 @@ distinct packages:
 +----------------------------------------------------------------------+
 | Consensus, Replication & Distributed Txn                             |
 | Raft peer: VDRF (BE, mTLS ALPN), VDBGATE, VBENROL/VBENACK            |
-| Log/state: VDBCMD/VDBCMP, RMB1, VCR1, JID1/JID2/JCP1, VRL1, VDBRSM   |
-| 2PC/MVCC:  VTC1, VTP1, VTD1, VTI1, VTCI, VTJ1, VTM1, VTCM, VTRC      |
+| Log/state: VDBCMD/VDBCMP, RMB1, VCR1, JID1/JCP1, VRL1, VDBRSM        |
+| 2PC/MVCC:  VTC1, VTP1, VTX1, VTI1, VTCI, VTJ1, VTM1, VTCM, VTRC      |
 | Transfer:  VDBSNAP (UCT1/LZ4), VBSNAP/VBSREQ/BKI1, VBSPREQ           |
 +----------------------------------------------------------------------+
                             |
@@ -48,10 +48,10 @@ distinct packages:
 | Storage, Codecs, WAL & Derived Indexes                               |
 | Pages/WAL: SJPAGE00, SJINL000, VJOURNAL, VRED, VJW1, MVB1, VSP1      |
 | Leaves:    VCS1 (stripe), VCSB, VRS1/VRT1/TVR1, VXP1                 |
-| Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFC1/VCD1/VFD1,                |
+| Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFD1/VFC1/VCD1/VDF1,           |
 |            internal/codec (CTR1, XCR1, UCT1, FRL1, HXP1, AFM1, GSH1) |
 | Indexes:   VLI2, LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,        |
-|            VZM1, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VCS1          |
+|            VZM1, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VST1          |
 +----------------------------------------------------------------------+
 ```
 
@@ -59,19 +59,20 @@ distinct packages:
 
 Earlier drafts described planned packages (`internal/extent`, `internal/leaf`,
 `internal/derive`, `internal/ledger`) and dozens of prototype formats that do
-not exist on `8536349d4`. Current live ownership is:
+not exist on `fbc9715d1`. Current live ownership is:
 
-| Package | Live contents at `8536349d4` |
+| Package | Live contents at `fbc9715d1` |
 | --- | --- |
-| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VSB1`, `VCS1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
+| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VSB1`, `VST1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
 | [`internal/codec`](../../internal/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`internal/delta`](../../internal/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`internal/index`](../../internal/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
 | [`internal/colwire`](../../internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
 | [`internal/exchange`](../../internal/exchange) | `XCB2` shuffle blocks and bounded `Mailbox` |
-| [`internal/replication`](../../internal/replication) | `VDBCMD`, `VDBCMP`, `RMB1`, `VCR1`, `JID1`/`JID2`/`JCP1` |
+| [`internal/replication`](../../internal/replication) | `VDBCMD`, `VDBCMP`, `RMB1`, `VCR1`, `JID1`/`JCP1` |
 | [`internal/replicatedstate`](../../internal/replicatedstate) | `VRL1`, `VDBRSM`, `VDBT*`, `VDBSNAP`/`UCT1` artifacts |
-| [`internal/distributedtxn`](../../internal/distributedtxn) | `VTC1`, `VTP1`, `VTD1`, `VTI1`, `VTCI`, `VTJ1`, `VTCT`, `VTTT`, `VTM1`, `VTCM`, `VTRC` |
+| [`internal/distributedtxn`](../../internal/distributedtxn) | `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTCT`, `VTTT`, `VTM1`, `VTCM`, `VTRC` |
+| [`query`](../../query) | `VQS1` out-of-core spill blocks (`out_of_core_exec.go`), `HLL1`, `DDS1`, `SBF1` |
 | [`internal/rafttransport`](../../internal/rafttransport) | `VDRF` peer frames, mTLS ALPN classes, `VBENROL`/`VBENACK` |
 | [`internal/buildgate`](../../internal/buildgate) | `VDBGATE` 104-byte compatibility preface |
 | [`internal/snapshottransfer`](../../internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
@@ -81,16 +82,19 @@ not exist on `8536349d4`. Current live ownership is:
 | [`internal/backupimage`](../../internal/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
 | [`internal/crc32c`](../../internal/crc32c) | Shared Castagnoli CRC32C table and helpers |
 
-## Real overlaps and collisions at `8536349d4`
+## Resolved collisions and remaining overlaps at `fbc9715d1`
 
-### Four live 4-byte magic collisions
+### Zero live 4-byte magic collisions
 
-1. **`VCS1`**: compact primary leaf stripe (`internal/storeio/compact_primary_stripe.go`) vs optimizer stats block inside `VSB1` (`internal/storeio/vcs1_stats.go`).
-2. **`VTD1`**: shared immutable `TableDict` (`internal/storeio/table_dict.go`) vs interactive MVCC transaction decision (`internal/distributedtxn/interactive_mvcc.go`).
-3. **`VFD1`**: FD dictionary fold inside `TVC1` (`internal/storeio/vcc1_correlation.go`) vs shared-`TableDict` FSST string column (`internal/storeio/table_dict.go`).
-4. **`VSP1`**: Format 0 split image archive (`internal/storeio/image_archive.go`) vs out-of-core query spill block (`query/out_of_core_exec.go`).
+All four historical 4-byte magic collisions are resolved (`4 -> 0`) on
+`origin/main` at `fbc9715d1`:
 
-Note: `VPC2` now identifies only the local publisher checkpoint `.publisher-v1` (`snapshot/publisher_resume.go`) after retiring the `internal/storeio` cascade frame codec.
+1. **`VCS1` -> `VST1` (`0x31545356`)** for the optimizer stats block inside `VSB1` (`internal/storeio/vcs1_stats.go`, `vcs1_stats_builder.go`). `VCS1` now identifies only the compact primary leaf stripe (`internal/storeio/compact_primary_stripe.go`). Go exported symbols retain `VCS1*` names.
+2. **`VTD1` -> `VTX1` (`0x31585456`)** for the interactive MVCC decision record (`internal/distributedtxn/interactive_mvcc.go`). `VTD1` now identifies only the shared immutable `TableDict` (`internal/storeio/table_dict.go`).
+3. **`VFD1` -> `VDF1` (`0x31464456`)** for the FD dictionary fold inside `TVC1` (`internal/storeio/vcc1_correlation.go`, `vcc1_funcdep.go`). `VFD1` now identifies only the shared-`TableDict` FSST string column (`internal/storeio/table_dict.go`). Go symbols retain `VFD1*` names.
+4. **`VSP1` -> `VQS1` (`0x31535156`)** for the out-of-core query spill block (`query/out_of_core_exec.go`). `VSP1` now identifies only the Format 0 split image archive (`internal/storeio/image_archive.go`).
+
+Note: `VPC2` now identifies only the local publisher checkpoint `.publisher-v1` (`snapshot/publisher_resume.go`) after retiring the `internal/storeio` cascade frame codec. Similarly, `DBL1` has been retired and unified onto `DBLM1` across both standalone transfers and `VZT1FlagHasBloom` pushdown headers, and `JID2` has been retired and unified onto the single `JID1` format (`1..1024` fields).
 
 ### Real functional overlaps across live codecs
 
@@ -100,7 +104,6 @@ Note: `VPC2` now identifies only the local publisher checkpoint `.publisher-v1` 
 | Columnar compression containers | `VRS1`, `CTR1`, `XCR1`, `UCT1`, `PAX1` | `UCT1` already unifies `CTR1`, `XCR1`, and `Raw` and is live in snapshot chunks (`snapshot_uct1.go`) and `PJA1` hash-group pushdown. |
 | Endianness & checksum conventions | LE + trailing CRC32C vs LE + header CRC32C vs BE + no frame CRC (mTLS) | `CWPT` and `CSBA` checksum only `body`; `VZT1` checksums header and full frame; `VDBCMD`/`VDBCMP` append `CRC32C \|\| ^CRC32C`; `internal/replicatedstate` appends domain-separated SHA-256; `VDRF` and `shardservice` RPCs are big-endian. |
 | Replication snapshot codecs | `VDBSNAP` (`internal/replicatedstate`), `BKI1` (`internal/backupimage`) | `VDBSNAP` + `BKI1` serve live RF3 snapshot transfer. |
-| Bloom filter framing | `DBL1` (embedded inside `VZT1`) vs `DBLM1` (standalone) | Both live in `gateway/` with different magic lengths (4 B vs 5 B) and headers. |
 
 ## Core design invariants
 
@@ -140,14 +143,14 @@ encoding of superseded versions.
 Rather than introducing new parallel packages before callers migrate,
 consolidation should proceed incrementally in four low-risk steps:
 
-1. **Eliminate colliding 4-byte magics** on the next incompatible revision
-   bump (`VCS1` stats, `VTD1` interactive decision, `VFD1` correlation fold,
-   `VSP1` query spill).
+1. **Eliminate colliding 4-byte magics** — *done at `fbc9715d1`* (`VST1`, `VTX1`,
+   `VDF1`, `VQS1`; zero live 4-byte collisions remain).
 2. **Converge columnar compression on `UCT1`:** `UCT1` already wraps `CTR1`,
    `XCR1`, and `Raw` across snapshots and `PJA1`. Gradually move standalone
    `PAX1` callers only when benchmarks verify zero regression.
-3. **Converge Bloom transfer headers:** unify `DBL1` (inside `VZT1`) and
-   standalone `DBLM1` onto a single self-describing header format.
+3. **Converge Bloom transfer headers** — *done at `fbc9715d1`* (`DBL1` retired;
+   both `VZT1` pushdown headers and standalone predicate transfers now carry
+   the 5-byte-magic `DBLM1` frame).
 4. **Keep transport boundaries explicit:** do not force big-endian control
    RPCs (`VDRF`, `VDBGATE`, `VBSNAP`, `VBSPREQ`, `shardservice`) into
    little-endian columnar envelopes; their fixed-width layouts exist for
