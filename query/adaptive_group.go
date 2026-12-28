@@ -281,6 +281,7 @@ func (g *AdaptiveInt64GroupBy) AddInt64Batch(keys, vals []int64, sel []uint16) {
 		if !g.anchored {
 			g.anchor(keys[0])
 		}
+		_ = vals[len(keys)-1]
 		base := uint64(g.baseKey)
 		capU := uint64(g.directCap)
 		counts := g.counts
@@ -288,9 +289,34 @@ func (g *AdaptiveInt64GroupBy) AddInt64Batch(keys, vals []int64, sel []uint16) {
 		minT := g.minTouched
 		maxT := g.maxTouched
 		dlen := g.directLen
+		freshBatch := g.directLen == 0 && !g.hasNull &&
+			len(keys) > hyperDefaultRadixThreshold && len(keys) == len(vals) &&
+			(g.swiss == nil || (g.swiss.len == 0 && !g.swiss.hyperMode && !g.swiss.hasNull && len(g.swiss.valCounts) == 0))
 		for r, k := range keys {
 			idx := uint64(k) - base
 			if idx >= capU {
+				if freshBatch {
+					// No prior direct-mode state exists: discard the small
+					// prefix written so far and route the full batch through
+					// SwissInt64Agg.AddInt64Batch so it can dispatch straight
+					// to radix-partitioned HyperExecAgg.
+					if maxT >= minT {
+						clear(counts[minT : maxT+1])
+						clear(sums[minT : maxT+1])
+					}
+					g.minTouched = g.directCap
+					g.maxTouched = -1
+					g.directLen = 0
+					g.anchored = false
+					g.baseKey = 0
+					if g.swiss == nil {
+						g.swiss = NewSwissInt64Agg(g.directCap*2, g.trackMM)
+					}
+					g.mode = AdaptiveGroupModeSwiss
+					g.promotions++
+					g.swiss.AddInt64Batch(keys, vals, nil)
+					return
+				}
 				g.minTouched = minT
 				g.maxTouched = maxT
 				g.directLen = dlen
@@ -354,15 +380,7 @@ func (g *AdaptiveInt64GroupBy) addBatchSwiss(keys, vals []int64, sel []uint16) {
 		}
 		return
 	}
-	if vals == nil {
-		for _, k := range keys {
-			s.AddInt64Key(k)
-		}
-		return
-	}
-	for i, k := range keys {
-		s.AddInt64(k, vals[i])
-	}
+	s.AddInt64Batch(keys, vals, nil)
 }
 
 // AddInt64BatchNullable aggregates a batch with optional key/value NULL bitmaps

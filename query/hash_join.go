@@ -84,6 +84,7 @@ type hashJoinRun struct {
 	keys      [2][]vibejson.CompiledPointer
 	kinds     [2][]uint8 // value domains seen per key
 	seeds     [hashJoinMaxDepth + 1]maphash.Seed
+	rec       [hashJoinChainRecord]byte // reusable chain record buffer (avoids escape in write)
 }
 
 // hashJoinPair is one partition of both sides, by newest block.

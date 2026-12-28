@@ -3,7 +3,6 @@ package query
 import (
 	"errors"
 	"math/bits"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/cores"
 )
@@ -140,6 +139,44 @@ func hyperGrowSlice[T any](s []T, n int) []T {
 	return s[:n]
 }
 
+// hyperPhaseSync coordinates a single wave of workers-1 goroutines alongside
+// the calling goroutine (worker 0) across radix histogram, prefix-sum, scatter,
+// and build/probe/aggregate phases with zero closure allocations and zero
+// persistent background goroutines.
+type hyperPhaseSync struct {
+	goCh   []chan struct{}
+	doneCh chan struct{}
+}
+
+func (s *hyperPhaseSync) ensure(subWorkers int) {
+	if subWorkers <= 0 {
+		return
+	}
+	if len(s.goCh) < subWorkers {
+		next := make([]chan struct{}, subWorkers)
+		copy(next, s.goCh)
+		for i := len(s.goCh); i < subWorkers; i++ {
+			next[i] = make(chan struct{}, 1)
+		}
+		s.goCh = next
+	}
+	if cap(s.doneCh) < subWorkers {
+		s.doneCh = make(chan struct{}, subWorkers)
+	}
+}
+
+func (s *hyperPhaseSync) release(subWorkers int) {
+	for i := range subWorkers {
+		s.goCh[i] <- struct{}{}
+	}
+}
+
+func (s *hyperPhaseSync) await(subWorkers int) {
+	for range subWorkers {
+		<-s.doneCh
+	}
+}
+
 // hyperRadixBuf holds flat, 100% noscan buffers for 2-pass cache-conscious
 // radix partitioning of parallel (key, aux) uint64/uint32 streams.
 type hyperRadixBuf struct {
@@ -166,184 +203,36 @@ func (rb *hyperRadixBuf) ensureWorkers(w int) {
 	}
 }
 
-// partitionJoin scatters (keys, rowIDs) into P = 1<<radixBits contiguous
-// noscan partitions using morsel-parallel counting + disjoint scatter (zero
-// atomics, zero locks, deterministic intra-partition order, 0 B/0 warm).
-func (rb *hyperRadixBuf) partitionJoin(
-	keys []int64,
-	rowIDs []uint32,
-	radixBits int,
-	workers int,
-	seed uint64,
-	yield *CooperativeYield,
-) {
-	n := len(keys)
-	parts := 1 << radixBits
-	shift := uint(64 - radixBits)
+func (rb *hyperRadixBuf) prepareJoin(n, workers int) {
 	rb.keys = hyperGrowSlice(rb.keys, n)
 	rb.auxU32 = hyperGrowSlice(rb.auxU32, n)
-	if n == 0 {
-		clear(rb.offsets[:parts+1])
-		return
-	}
-	if workers > n {
-		workers = n
-	}
-	if workers < 1 {
-		workers = 1
-	}
 	rb.ensureWorkers(workers)
-
-	// Pass 1: per-worker histograms (zero shared writes).
-	if workers == 1 {
-		h := &rb.workerHist[0]
-		clear(h[:parts])
-		for _, k := range keys {
-			h[(hyperHashInt64(k, seed)>>shift)&(hyperMaxPartitions-1)]++
-		}
-	} else {
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := range workers {
-			lo := (w * n) / workers
-			hi := ((w + 1) * n) / workers
-			go func(w, lo, hi int) {
-				defer wg.Done()
-				h := &rb.workerHist[w]
-				clear(h[:parts])
-				for i := lo; i < hi; i++ {
-					h[hyperHashInt64(keys[i], seed)>>shift]++
-				}
-			}(w, lo, hi)
-		}
-		wg.Wait()
-	}
-
-	// Prefix sum into global offsets and strictly disjoint per-worker cursors.
-	if yield != nil {
-		yield.Check()
-	}
-	off := 0
-	for p := range parts {
-		rb.offsets[p] = off
-		for w := range workers {
-			rb.workerCur[w][p] = off
-			off += rb.workerHist[w][p]
-		}
-	}
-	rb.offsets[parts] = off
-
-	// Pass 2: strictly disjoint scatter (zero atomics, zero locks).
-	dstK := rb.keys
-	dstR := rb.auxU32
-	if workers == 1 {
-		cur := &rb.workerCur[0]
-		if rowIDs == nil {
-			for i, k := range keys {
-				p := hyperHashInt64(k, seed) >> shift
-				idx := cur[p]
-				cur[p] = idx + 1
-				dstK[idx] = k
-				dstR[idx] = uint32(i)
-			}
-		} else {
-			for i, k := range keys {
-				p := hyperHashInt64(k, seed) >> shift
-				idx := cur[p]
-				cur[p] = idx + 1
-				dstK[idx] = k
-				dstR[idx] = rowIDs[i]
-			}
-		}
-		return
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := range workers {
-		lo := (w * n) / workers
-		hi := ((w + 1) * n) / workers
-		go func(w, lo, hi int) {
-			defer wg.Done()
-			cur := &rb.workerCur[w]
-			if rowIDs == nil {
-				for i := lo; i < hi; i++ {
-					k := keys[i]
-					p := hyperHashInt64(k, seed) >> shift
-					idx := cur[p]
-					cur[p] = idx + 1
-					dstK[idx] = k
-					dstR[idx] = uint32(i)
-				}
-			} else {
-				for i := lo; i < hi; i++ {
-					k := keys[i]
-					p := hyperHashInt64(k, seed) >> shift
-					idx := cur[p]
-					cur[p] = idx + 1
-					dstK[idx] = k
-					dstR[idx] = rowIDs[i]
-				}
-			}
-		}(w, lo, hi)
-	}
-	wg.Wait()
 }
 
-// partitionAgg scatters (keys, vals) into P = 1<<radixBits contiguous noscan
-// partitions using morsel-parallel counting + disjoint scatter (0 B/0 warm).
-func (rb *hyperRadixBuf) partitionAgg(
-	keys []int64,
-	vals []int64,
-	radixBits int,
-	workers int,
-	seed uint64,
-	yield *CooperativeYield,
-) {
-	n := len(keys)
-	parts := 1 << radixBits
-	shift := uint(64 - radixBits)
+func (rb *hyperRadixBuf) prepareAgg(n, workers int) {
 	rb.keys = hyperGrowSlice(rb.keys, n)
 	rb.auxI64 = hyperGrowSlice(rb.auxI64, n)
+	rb.ensureWorkers(workers)
+}
+
+func (rb *hyperRadixBuf) histRange(keys []int64, w, workers, parts int, shift uint, seed uint64) {
+	h := &rb.workerHist[w]
+	clear(h[:parts])
+	n := len(keys)
 	if n == 0 {
-		clear(rb.offsets[:parts+1])
 		return
 	}
-	if workers > n {
-		workers = n
+	lo := (w * n) / workers
+	hi := ((w + 1) * n) / workers
+	if lo >= hi {
+		return
 	}
-	if workers < 1 {
-		workers = 1
+	for _, k := range keys[lo:hi] {
+		h[(hyperHashInt64(k, seed)>>shift)&(hyperMaxPartitions-1)]++
 	}
-	rb.ensureWorkers(workers)
+}
 
-	if workers == 1 {
-		h := &rb.workerHist[0]
-		clear(h[:parts])
-		for _, k := range keys {
-			h[(hyperHashInt64(k, seed)>>shift)&(hyperMaxPartitions-1)]++
-		}
-	} else {
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := range workers {
-			lo := (w * n) / workers
-			hi := ((w + 1) * n) / workers
-			go func(w, lo, hi int) {
-				defer wg.Done()
-				h := &rb.workerHist[w]
-				clear(h[:parts])
-				for i := lo; i < hi; i++ {
-					h[hyperHashInt64(keys[i], seed)>>shift]++
-				}
-			}(w, lo, hi)
-		}
-		wg.Wait()
-	}
-
-	if yield != nil {
-		yield.Check()
-	}
+func (rb *hyperRadixBuf) prefixSum(workers, parts int) {
 	off := 0
 	for p := range parts {
 		rb.offsets[p] = off
@@ -353,39 +242,63 @@ func (rb *hyperRadixBuf) partitionAgg(
 		}
 	}
 	rb.offsets[parts] = off
+}
 
+func (rb *hyperRadixBuf) scatterJoinRange(keys []int64, rowIDs []uint32, w, workers int, shift uint, seed uint64) {
+	n := len(keys)
+	if n == 0 {
+		return
+	}
+	lo := (w * n) / workers
+	hi := ((w + 1) * n) / workers
+	if lo >= hi {
+		return
+	}
+	cur := &rb.workerCur[w]
 	dstK := rb.keys
-	dstV := rb.auxI64
-	if workers == 1 {
-		srcV := vals[:n]
-		cur := &rb.workerCur[0]
-		for i, k := range keys {
+	dstR := rb.auxU32
+	if rowIDs == nil {
+		for i := lo; i < hi; i++ {
+			k := keys[i]
 			p := (hyperHashInt64(k, seed) >> shift) & (hyperMaxPartitions - 1)
 			idx := cur[p]
 			cur[p] = idx + 1
 			dstK[idx] = k
-			dstV[idx] = srcV[i]
+			dstR[idx] = uint32(i)
 		}
 		return
 	}
-
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := range workers {
-		lo := (w * n) / workers
-		hi := ((w + 1) * n) / workers
-		go func(w, lo, hi int) {
-			defer wg.Done()
-			cur := &rb.workerCur[w]
-			for i := lo; i < hi; i++ {
-				k := keys[i]
-				p := hyperHashInt64(k, seed) >> shift
-				idx := cur[p]
-				cur[p] = idx + 1
-				dstK[idx] = k
-				dstV[idx] = vals[i]
-			}
-		}(w, lo, hi)
+	srcR := rowIDs[:hi]
+	for i := lo; i < hi; i++ {
+		k := keys[i]
+		p := (hyperHashInt64(k, seed) >> shift) & (hyperMaxPartitions - 1)
+		idx := cur[p]
+		cur[p] = idx + 1
+		dstK[idx] = k
+		dstR[idx] = srcR[i]
 	}
-	wg.Wait()
+}
+
+func (rb *hyperRadixBuf) scatterAggRange(keys []int64, vals []int64, w, workers int, shift uint, seed uint64) {
+	n := len(keys)
+	if n == 0 {
+		return
+	}
+	lo := (w * n) / workers
+	hi := ((w + 1) * n) / workers
+	if lo >= hi {
+		return
+	}
+	cur := &rb.workerCur[w]
+	dstK := rb.keys
+	dstV := rb.auxI64
+	srcV := vals[:hi]
+	for i := lo; i < hi; i++ {
+		k := keys[i]
+		p := (hyperHashInt64(k, seed) >> shift) & (hyperMaxPartitions - 1)
+		idx := cur[p]
+		cur[p] = idx + 1
+		dstK[idx] = k
+		dstV[idx] = srcV[i]
+	}
 }
