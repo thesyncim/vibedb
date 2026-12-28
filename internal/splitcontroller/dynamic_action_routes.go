@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -27,14 +26,37 @@ type admittedPlanRoutes struct {
 	sealedSource gateway.ReplicatedRoute
 }
 
+type admittedPlanRouteEntry struct {
+	key    admittedPlanRouteKey
+	routes admittedPlanRoutes
+}
+
+func findAdmittedPlanRoute(entries []admittedPlanRouteEntry, key admittedPlanRouteKey) (int, bool) {
+	for i := range entries {
+		if entries[i].key == key {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func cloneAdmittedPlanRoutes(src []admittedPlanRouteEntry) []admittedPlanRouteEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]admittedPlanRouteEntry, len(src))
+	copy(dst, src)
+	return dst
+}
+
 // DynamicShardActionRoutes is the bounded gateway-local routing capability
 // for admitted split operations. Child routes come from the authenticated
 // PlanIntent and the exact catalog endpoint directory; no DNS or manifest
 // fallback exists. A route becomes visible only after RF3 admission settles.
 type DynamicShardActionRoutes struct {
 	mu    sync.Mutex
-	plans map[admittedPlanRouteKey]admittedPlanRoutes
-	snap  atomic.Pointer[map[admittedPlanRouteKey]admittedPlanRoutes]
+	plans []admittedPlanRouteEntry
+	snap  atomic.Pointer[[]admittedPlanRouteEntry]
 	limit int
 }
 
@@ -42,9 +64,9 @@ func NewDynamicShardActionRoutes(limit int) (*DynamicShardActionRoutes, error) {
 	if limit <= 0 || limit > AbsoluteMaxShardActionGrants {
 		return nil, ErrShardControlRoute
 	}
-	plans := make(map[admittedPlanRouteKey]admittedPlanRoutes, min(limit, 64))
-	routes := &DynamicShardActionRoutes{plans: plans, limit: limit}
-	routes.snap.Store(&plans)
+	var empty []admittedPlanRouteEntry
+	routes := &DynamicShardActionRoutes{plans: make([]admittedPlanRouteEntry, 0, min(limit, 64)), limit: limit}
+	routes.snap.Store(&empty)
 	return routes, nil
 }
 
@@ -69,11 +91,17 @@ func (directory *DynamicShardActionRoutes) InstallPlanRoutes(
 	key := admittedPlanRouteKey{operation: admission.Operation, digest: admission.PlanDigest}
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
-	if _, found := directory.plans[key]; !found && len(directory.plans) == directory.limit {
-		return ErrShardControlRoute
+	if idx, found := findAdmittedPlanRoute(directory.plans, key); found {
+		directory.plans[idx].routes = admittedPlanRoutes{routes: routes, sealedSource: sealed}
+	} else {
+		if len(directory.plans) == directory.limit {
+			return ErrShardControlRoute
+		}
+		directory.plans = append(directory.plans, admittedPlanRouteEntry{
+			key: key, routes: admittedPlanRoutes{routes: routes, sealedSource: sealed},
+		})
 	}
-	directory.plans[key] = admittedPlanRoutes{routes: routes, sealedSource: sealed}
-	next := maps.Clone(directory.plans)
+	next := cloneAdmittedPlanRoutes(directory.plans)
 	directory.snap.Store(&next)
 	return nil
 }
@@ -90,7 +118,9 @@ func (directory *DynamicShardActionRoutes) ResolveShardControl(
 	var set admittedPlanRoutes
 	var found bool
 	if snapPtr != nil {
-		set, found = (*snapPtr)[key]
+		if idx, ok := findAdmittedPlanRoute(*snapPtr, key); ok {
+			set, found = (*snapPtr)[idx].routes, true
+		}
 	}
 	if found {
 		// These control-only coordinates are derived from the admitted plan,
@@ -119,9 +149,12 @@ func (directory *DynamicShardActionRoutes) retire(operation OperationID, digest 
 	}
 	directory.mu.Lock()
 	key := admittedPlanRouteKey{operation: operation, digest: digest}
-	if _, found := directory.plans[key]; found {
-		delete(directory.plans, key)
-		next := maps.Clone(directory.plans)
+	if idx, found := findAdmittedPlanRoute(directory.plans, key); found {
+		last := len(directory.plans) - 1
+		directory.plans[idx] = directory.plans[last]
+		directory.plans[last] = admittedPlanRouteEntry{}
+		directory.plans = directory.plans[:last]
+		next := cloneAdmittedPlanRoutes(directory.plans)
 		directory.snap.Store(&next)
 	}
 	directory.mu.Unlock()

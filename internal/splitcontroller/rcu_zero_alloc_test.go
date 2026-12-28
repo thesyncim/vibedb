@@ -47,8 +47,8 @@ func TestSplitControllerRCUZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	gKey := shardActionGrantKey{operation: op, digest: digest, target: target}
-	grants.grants[gKey] = ShardActionGrant{Operation: op, PlanDigest: digest, Target: target, Actions: actionBit(ActionCatchUpTail)}
-	gSnap := grants.grants
+	grants.grants = upsertGrantEntry(grants.grants, gKey, ShardActionGrant{Operation: op, PlanDigest: digest, Target: target, Actions: actionBit(ActionCatchUpTail)})
+	gSnap := cloneGrantEntries(grants.grants)
 	grants.snap.Store(&gSnap)
 	if allocs := testing.AllocsPerRun(100, func() {
 		if _, ok := grants.resolve(op, digest, target); !ok {
@@ -88,7 +88,6 @@ func TestSplitControllerRCUZeroAllocs(t *testing.T) {
 
 	// 3. RoutedShardControl.hintedReplica + unchanged rememberLeader
 	router := &RoutedShardControl{
-		hints: make(map[shardControlHintKey]uint64),
 		limit: 16,
 	}
 	hintKey := shardControlHintKey{group: group, allocation: 1}
@@ -129,7 +128,6 @@ func TestSplitControllerRCUConcurrentStress(t *testing.T) {
 	group, target, _ := testRCUCoords()
 	grants, _ := NewDynamicShardActionGrants(64)
 	router := &RoutedShardControl{
-		hints: make(map[shardControlHintKey]uint64),
 		limit: 64,
 	}
 	hintKey := shardControlHintKey{group: group, allocation: 1}
@@ -166,9 +164,9 @@ func BenchmarkSplitControllerRCU(b *testing.B) {
 	for i := range 16 {
 		o := OperationID{byte(i + 1), 2, 3}
 		k := shardActionGrantKey{operation: o, digest: digest, target: target}
-		grants.grants[k] = ShardActionGrant{Operation: o, PlanDigest: digest, Target: target, Actions: actionBit(ActionCatchUpTail)}
+		grants.grants = upsertGrantEntry(grants.grants, k, ShardActionGrant{Operation: o, PlanDigest: digest, Target: target, Actions: actionBit(ActionCatchUpTail)})
 	}
-	gSnap := grants.grants
+	gSnap := cloneGrantEntries(grants.grants)
 	grants.snap.Store(&gSnap)
 
 	var obsReg RuntimeStoreRegistry
@@ -193,7 +191,7 @@ func BenchmarkSplitControllerRCU(b *testing.B) {
 	}
 	obsReq.RequestDigest = planObservationRequestDigest(obsReq)
 
-	router := &RoutedShardControl{hints: make(map[shardControlHintKey]uint64), limit: 64}
+	router := &RoutedShardControl{limit: 64}
 	hintKey := shardControlHintKey{group: group, allocation: 1}
 	router.rememberLeader(hintKey, 2)
 	replicas := []gateway.ReplicatedEndpoint{{Member: 1}, {Member: 2}, {Member: 3}}

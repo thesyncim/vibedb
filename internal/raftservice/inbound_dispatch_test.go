@@ -252,12 +252,10 @@ func TestExecutionOwnersStalledLaneDoesNotBlockHealthySiblingOnSharedStream(t *t
 		done:    make(chan struct{}),
 	}
 	owners.state.Store(executionOwnersRunning)
-	owners.byGroup.Store(&executionOwnerGroups{
-		values: map[raftmember.GroupKey]executionOwnerRoute{
-			groupStalled: {owner: stalledOwner},
-			groupHealthy: {owner: healthyOwner},
-		},
-	})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: groupStalled, route: executionOwnerRoute{owner: stalledOwner}},
+		{group: groupHealthy, route: executionOwnerRoute{owner: healthyOwner}},
+	}))
 
 	stalledDone := make(chan error, 1)
 	healthyDone := make(chan error, 1)
@@ -728,11 +726,9 @@ func TestExecutionOwnersTryInboundBestEffortDropsUnknownGroupWithoutKillingStrea
 		done:    make(chan struct{}),
 	}
 	owners.state.Store(executionOwnersRunning)
-	owners.byGroup.Store(&executionOwnerGroups{
-		values: map[raftmember.GroupKey]executionOwnerRoute{
-			liveGroup: {owner: liveOwner},
-		},
-	})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: liveGroup, route: executionOwnerRoute{owner: liveOwner}},
+	}))
 
 	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
 	receiver, err := rafttransport.NewOrdinaryReceiver(rafttransport.OrdinaryReceiverOptions{
@@ -931,12 +927,10 @@ func TestOrdinaryReceiverBestEffortConcurrentStreamsNoBufferAliasingRace(t *test
 		done:    make(chan struct{}),
 	}
 	owners.state.Store(executionOwnersRunning)
-	owners.byGroup.Store(&executionOwnerGroups{
-		values: map[raftmember.GroupKey]executionOwnerRoute{
-			group0: {owner: owner0},
-			group1: {owner: owner1},
-		},
-	})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: group0, route: executionOwnerRoute{owner: owner0}},
+		{group: group1, route: executionOwnerRoute{owner: owner1}},
+	}))
 	done0 := make(chan error, 1)
 	done1 := make(chan error, 1)
 	go func() { done0 <- owner0.Run(ctx) }()

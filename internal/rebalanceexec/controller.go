@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,8 +28,60 @@ type MoveDirectory interface {
 }
 
 type moveOpBackoff struct {
+	id       [32]byte
 	nextPass uint64
 	failures uint8
+}
+
+type moveFailureEntry struct {
+	id     [32]byte
+	detail string
+}
+
+type moveFailureSnapshot struct {
+	entries []moveFailureEntry
+}
+
+func (s *moveFailureSnapshot) lookup(id [32]byte) string {
+	if s == nil {
+		return ""
+	}
+	for i := range s.entries {
+		if s.entries[i].id == id {
+			return s.entries[i].detail
+		}
+	}
+	return ""
+}
+
+func setMoveFailure(entries []moveFailureEntry, id [32]byte, detail string) []moveFailureEntry {
+	for i := range entries {
+		if entries[i].id == id {
+			entries[i].detail = detail
+			return entries
+		}
+	}
+	return append(entries, moveFailureEntry{id: id, detail: detail})
+}
+
+func findMoveOpBackoff(entries []moveOpBackoff, id [32]byte) int {
+	for i := range entries {
+		if entries[i].id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func deleteMoveOpBackoff(entries []moveOpBackoff, id [32]byte) []moveOpBackoff {
+	idx := findMoveOpBackoff(entries, id)
+	if idx < 0 {
+		return entries
+	}
+	last := len(entries) - 1
+	entries[idx] = entries[last]
+	entries[last] = moveOpBackoff{}
+	return entries[:last]
 }
 
 // Controller composes durable move discovery with the exact one-step
@@ -49,12 +102,12 @@ type Controller struct {
 	backoffBasePasses uint32
 	backoffMaxPasses  uint32
 	passCounter       uint64
-	opBackoff         map[[32]byte]moveOpBackoff
+	opBackoff         []moveOpBackoff
 	budget            *migrationbudget.ConcurrencyBudget
 
 	// Diagnostic only: replaced after each complete directory pass and never
 	// consulted by the reconciler or any authorization/completion decision.
-	failures    atomic.Pointer[map[[32]byte]string]
+	failures    atomic.Pointer[moveFailureSnapshot]
 	lastPass    atomic.Pointer[MoveControllerPassDiagnostic]
 	lastAttempt atomic.Pointer[MoveControllerAttemptDiagnostic]
 }
@@ -91,6 +144,7 @@ func (controller *Controller) SetFailureBackoff(basePasses, maxPasses uint32) {
 	controller.backoffMaxPasses = maxPasses
 	if basePasses == 0 {
 		clear(controller.opBackoff)
+		controller.opBackoff = controller.opBackoff[:0]
 	}
 	controller.passMu.Unlock()
 }
@@ -111,10 +165,7 @@ func (controller *Controller) LastFailure(operation [32]byte) string {
 	if controller == nil {
 		return ""
 	}
-	if failures := controller.failures.Load(); failures != nil {
-		return (*failures)[operation]
-	}
-	return ""
+	return controller.failures.Load().lookup(operation)
 }
 
 func (controller *Controller) InstallAbandonmentScheduler(scheduler *AbandonmentScheduler) bool {
@@ -217,15 +268,28 @@ func (controller *Controller) prepareSet(ctx context.Context, plans []*rebalance
 	if err != nil {
 		return nil, nil, err
 	}
-	planByGroup := make(map[raftmember.GroupKey]*rebalance.Plan, len(plans))
+	type planGroupEntry struct {
+		group raftmember.GroupKey
+		plan  *rebalance.Plan
+	}
+	var planGroupsStack [16]planGroupEntry
+	var planByGroup []planGroupEntry
+	if len(plans) <= len(planGroupsStack) {
+		planByGroup = planGroupsStack[:0]
+	} else {
+		planByGroup = make([]planGroupEntry, 0, len(plans))
+	}
 	for _, plan := range plans {
 		if plan == nil {
 			return nil, nil, ErrControllerConfig
 		}
-		if _, dup := planByGroup[plan.Group()]; dup {
-			return nil, nil, ErrControllerConfig
+		g := plan.Group()
+		for i := range planByGroup {
+			if planByGroup[i].group == g {
+				return nil, nil, ErrControllerConfig
+			}
 		}
-		planByGroup[plan.Group()] = plan
+		planByGroup = append(planByGroup, planGroupEntry{group: g, plan: plan})
 	}
 	for _, id := range ids {
 		record, readErr := controller.directory.ReadOperation(ctx, id)
@@ -239,8 +303,15 @@ func (controller *Controller) prepareSet(ctx context.Context, plans []*rebalance
 		if inspectErr != nil {
 			return nil, nil, inspectErr
 		}
-		if plan, matches := planByGroup[identity.Request.Group]; matches &&
-			(record.State != gateway.ReplicatedOperationComplete || identity.SourceGeneration == plan.CatalogGeneration()) {
+		var matched *rebalance.Plan
+		for i := range planByGroup {
+			if planByGroup[i].group == identity.Request.Group {
+				matched = planByGroup[i].plan
+				break
+			}
+		}
+		if matched != nil &&
+			(record.State != gateway.ReplicatedOperationComplete || identity.SourceGeneration == matched.CatalogGeneration()) {
 			// A newer failure certificate can assign a different operation ID
 			// to the same physical replacement. RunPass must resume the original
 			// immutable intent; never admit a competing saga for that group.
@@ -424,12 +495,12 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		return ControllerPass{}, err
 	}
 	pass := ControllerPass{Discovered: uint32(len(ids))}
-	var reported map[[32]byte]string
+	var reported []moveFailureEntry
 	defer func() {
 		if len(reported) == 0 {
 			controller.failures.Store(nil)
 		} else {
-			controller.failures.Store(&reported)
+			controller.failures.Store(&moveFailureSnapshot{entries: reported})
 		}
 	}()
 	var failures error
@@ -450,15 +521,14 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		controller.passCounter++
 		passNum = controller.passCounter
 		if len(controller.opBackoff) > 0 {
-			active := make(map[[32]byte]struct{}, len(ids))
-			for _, id := range ids {
-				active[id] = struct{}{}
-			}
-			for id := range controller.opBackoff {
-				if _, exists := active[id]; !exists {
-					delete(controller.opBackoff, id)
+			kept := controller.opBackoff[:0]
+			for i := range controller.opBackoff {
+				if slices.Contains(ids, controller.opBackoff[i].id) {
+					kept = append(kept, controller.opBackoff[i])
 				}
 			}
+			clear(controller.opBackoff[len(kept):])
+			controller.opBackoff = kept
 		}
 	}
 	budget := controller.budget
@@ -490,7 +560,7 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		}
 		pass.Moves++
 		if backoffEnabled {
-			if st, exists := controller.opBackoff[record.ID]; exists && passNum < st.nextPass {
+			if idx := findMoveOpBackoff(controller.opBackoff, record.ID); idx >= 0 && passNum < controller.opBackoff[idx].nextPass {
 				pass.BackoffSkipped++
 				continue
 			}
@@ -499,8 +569,8 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		if inspectErr == nil && record.State != gateway.ReplicatedOperationComplete &&
 			(!moveRecordFound || record.Revision > highestRevision.Revision) {
 			highestRevision = MoveControllerRecordDiagnostic{
-				OperationID: fmt.Sprintf("%x", record.ID),
-				GroupID:     fmt.Sprintf("%x", identity.Request.Group.GroupID),
+				OperationID: hex.EncodeToString(record.ID[:]),
+				GroupID:     hex.EncodeToString(identity.Request.Group.GroupID[:]),
 				Revision:    record.Revision, State: record.State, Cursor: record.Cursor,
 			}
 			moveRecordFound = true
@@ -550,7 +620,7 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		}
 		record := item.record
 		attempt := &MoveControllerAttemptDiagnostic{
-			StartedAt: time.Now().UTC(), OperationID: fmt.Sprintf("%x", record.ID),
+			StartedAt: time.Now().UTC(), OperationID: hex.EncodeToString(record.ID[:]),
 			Revision: record.Revision, State: record.State, Cursor: record.Cursor,
 		}
 		action, stepErr := controller.Resume(ctx, rebalance.OperationID(record.ID))
@@ -573,15 +643,31 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		// Partition active moves into shard-disjoint lanes by GroupKey so
 		// independent shards advance concurrently while any records sharing a
 		// group (or with uninspectable intent) remain strictly serialized.
-		laneIndexByGroup := make(map[raftmember.GroupKey]int, len(work))
+		type groupLane struct {
+			group raftmember.GroupKey
+			lane  int
+		}
+		var laneGroupStack [16]groupLane
+		var laneGroups []groupLane
+		if len(work) <= len(laneGroupStack) {
+			laneGroups = laneGroupStack[:0]
+		} else {
+			laneGroups = make([]groupLane, 0, len(work))
+		}
 		lanes := make([][]int, 0, len(work))
 		unknownLane := -1
 		for idx, item := range work {
 			if item.hasGroup {
-				laneIdx, exists := laneIndexByGroup[item.group]
-				if !exists {
+				laneIdx := -1
+				for i := range laneGroups {
+					if laneGroups[i].group == item.group {
+						laneIdx = laneGroups[i].lane
+						break
+					}
+				}
+				if laneIdx < 0 {
 					laneIdx = len(lanes)
-					laneIndexByGroup[item.group] = laneIdx
+					laneGroups = append(laneGroups, groupLane{group: item.group, lane: laneIdx})
 					lanes = append(lanes, nil)
 				}
 				lanes[laneIdx] = append(lanes[laneIdx], idx)
@@ -644,7 +730,7 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			// by reason and named in the diagnostics, never joined into
 			// the pass error.
 			if backoffEnabled {
-				delete(controller.opBackoff, record.ID)
+				controller.opBackoff = deleteMoveOpBackoff(controller.opBackoff, record.ID)
 			}
 			if barrier.Reason < rebalance.BarrierReasonCount {
 				pass.Barriers[barrier.Reason]++
@@ -652,18 +738,17 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			pass.Waiting = append(pass.Waiting, MoveBarrier{
 				Operation: record.ID, Action: out.action.Kind, Reason: barrier.Reason, Cause: barrier.Cause,
 			})
-			if reported == nil {
-				reported = make(map[[32]byte]string)
-			}
-			reported[record.ID] = fmt.Sprintf("move operation=%x revision=%d waits at %s: %v",
-				record.ID, record.Revision, out.action.Kind, out.stepErr)
+			reported = setMoveFailure(reported, record.ID, formatMoveWaitDetail(record.ID, record.Revision, out.action.Kind, out.stepErr))
 		} else if out.stepErr != nil {
 			failures = errors.Join(failures, out.stepErr)
 			if backoffEnabled && !errors.Is(out.stepErr, context.Canceled) && !errors.Is(out.stepErr, context.DeadlineExceeded) {
-				if controller.opBackoff == nil {
-					controller.opBackoff = make(map[[32]byte]moveOpBackoff)
+				idx := findMoveOpBackoff(controller.opBackoff, record.ID)
+				var st moveOpBackoff
+				if idx >= 0 {
+					st = controller.opBackoff[idx]
+				} else {
+					st.id = record.ID
 				}
-				st := controller.opBackoff[record.ID]
 				if st.failures < 16 {
 					st.failures++
 				}
@@ -680,20 +765,20 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 					delay = ceiling
 				}
 				st.nextPass = passNum + delay
-				controller.opBackoff[record.ID] = st
+				if idx >= 0 {
+					controller.opBackoff[idx] = st
+				} else {
+					controller.opBackoff = append(controller.opBackoff, st)
+				}
 			}
-			if reported == nil {
-				reported = make(map[[32]byte]string)
-			}
-			detail := fmt.Sprintf("move operation=%x revision=%d state=%d cursor=%x failure_at=%s: %v",
-				record.ID, record.Revision, record.State, record.Cursor, out.attempt.FinishedAt.Format(time.RFC3339Nano), out.stepErr)
+			detail := formatMoveFailureDetail(record.ID, record.Revision, record.State, record.Cursor, out.attempt.FinishedAt, out.stepErr)
 			if len(detail) > 2048 {
 				detail = detail[:2048]
 			}
-			reported[record.ID] = detail
+			reported = setMoveFailure(reported, record.ID, detail)
 		} else {
 			if backoffEnabled {
-				delete(controller.opBackoff, record.ID)
+				controller.opBackoff = deleteMoveOpBackoff(controller.opBackoff, record.ID)
 			}
 			pass.Advanced++
 			if out.action.Kind == rebalance.ActionComplete {
@@ -703,6 +788,43 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		controller.lastAttempt.Store(out.attempt)
 	}
 	return pass, failures
+}
+
+func formatMoveWaitDetail(id [32]byte, revision uint64, action rebalance.ActionKind, err error) string {
+	var buf [256]byte
+	b := buf[:0]
+	b = append(b, "move operation="...)
+	b = hex.AppendEncode(b, id[:])
+	b = append(b, " revision="...)
+	b = strconv.AppendUint(b, revision, 10)
+	b = append(b, " waits at "...)
+	b = append(b, action.String()...)
+	b = append(b, ": "...)
+	b = append(b, errorString(err)...)
+	return string(b)
+}
+
+func formatMoveFailureDetail(id [32]byte, revision uint64, state gateway.ReplicatedOperationState, cursor [8]uint64, finishedAt time.Time, err error) string {
+	var buf [512]byte
+	b := buf[:0]
+	b = append(b, "move operation="...)
+	b = hex.AppendEncode(b, id[:])
+	b = append(b, " revision="...)
+	b = strconv.AppendUint(b, revision, 10)
+	b = append(b, " state="...)
+	b = strconv.AppendUint(b, uint64(state), 10)
+	b = append(b, " cursor=["...)
+	for i, v := range cursor {
+		if i > 0 {
+			b = append(b, ' ')
+		}
+		b = strconv.AppendUint(b, v, 16)
+	}
+	b = append(b, "] failure_at="...)
+	b = finishedAt.AppendFormat(b, time.RFC3339Nano)
+	b = append(b, ": "...)
+	b = append(b, errorString(err)...)
+	return string(b)
 }
 
 func errorString(err error) string {

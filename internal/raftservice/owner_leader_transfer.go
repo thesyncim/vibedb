@@ -45,10 +45,7 @@ func (owner *Owner) beginLeaderTransfer(request ownerRequest) error {
 		request.reply.send(ownerReply{err: errors.Join(errOwnerTransferCanceled, context.Canceled)})
 		return nil
 	}
-	if owner.pendingTransfers == nil {
-		owner.pendingTransfers = make(map[raftmember.GroupKey]*pendingLeaderTransfer)
-	}
-	if pending, exists := owner.pendingTransfers[request.group]; exists {
+	if pending := owner.getPendingTransfer(request.group); pending != nil {
 		if delivery := pending.request.transferDelivery; delivery == nil ||
 			delivery.state.Load() != transferDeliveryCanceled {
 			return raftmember.ErrLeaderTransferAlreadyPrepared
@@ -93,7 +90,7 @@ func (owner *Owner) retainPendingLeaderTransfer(
 	key raftmember.GroupKey, pending *pendingLeaderTransfer,
 ) {
 	pending.received = time.Now()
-	owner.pendingTransfers[key] = pending
+	owner.setPendingTransfer(key, pending)
 	owner.pendingTransferOrder = append(owner.pendingTransferOrder, key)
 	if owner.pendingTransferSweep > 0 {
 		// The active cancellation sweep must also visit a request appended
@@ -180,8 +177,8 @@ func (owner *Owner) settlePendingLeaderTransfer(
 	if pending.request.transferDelivery != nil {
 		pending.request.transferDelivery.state.Store(transferDeliveryCompleted)
 	}
-	if current, exists := owner.pendingTransfers[key]; exists && current == pending {
-		delete(owner.pendingTransfers, key)
+	if current := owner.getPendingTransfer(key); current == pending {
+		owner.deletePendingTransfer(key)
 		owner.untrackPendingLeaderTransfer(key)
 	}
 	pending.request.reply.send(ownerReply{err: err})
@@ -215,9 +212,9 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 		}
 		key := owner.pendingTransferOrder[owner.pendingTransferCursor]
 		owner.pendingTransferCursor++
-		pending := owner.pendingTransfers[key]
+		pending := owner.getPendingTransfer(key)
 		if pending == nil {
-			delete(owner.pendingTransfers, key)
+			owner.deletePendingTransfer(key)
 			owner.untrackPendingLeaderTransfer(key)
 			continue
 		}
@@ -350,9 +347,11 @@ func (owner *Owner) settleAdmittedLeaderTransfer(key raftmember.GroupKey, pendin
 }
 
 func (owner *Owner) finishPendingLeaderTransfers(cause error) {
-	for key, pending := range owner.pendingTransfers {
+	for len(owner.pendingTransfers) > 0 {
+		entry := owner.pendingTransfers[len(owner.pendingTransfers)-1]
+		key, pending := entry.group, entry.pending
 		if pending == nil {
-			delete(owner.pendingTransfers, key)
+			owner.deletePendingTransfer(key)
 			owner.untrackPendingLeaderTransfer(key)
 			continue
 		}
@@ -365,10 +364,8 @@ func (owner *Owner) finishPendingLeaderTransfers(cause error) {
 			}
 			delivery.state.Store(transferDeliveryCompleted)
 		}
-		if current, exists := owner.pendingTransfers[key]; exists && current == pending {
-			delete(owner.pendingTransfers, key)
-			owner.untrackPendingLeaderTransfer(key)
-		}
+		owner.deletePendingTransfer(key)
+		owner.untrackPendingLeaderTransfer(key)
 		if pending.request.reply != nil {
 			replyErr := cause
 			if wasCanceled {

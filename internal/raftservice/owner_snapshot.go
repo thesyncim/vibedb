@@ -275,7 +275,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	if member.identity != expected {
 		return ErrServingFence
 	}
-	if pending := owner.pendingTransfers[group]; pending != nil {
+	if pending := owner.getPendingTransfer(group); pending != nil {
 		return multiraft.ErrGroupBusy
 	}
 	owner.revokeServingFencePermit(group)
@@ -477,7 +477,7 @@ func (owner *Owner) validateReplicaRetirement(request ownerRequest) error {
 	if status.LeaderID == request.sourceMember || status.Term != request.fence.Term {
 		return &NotLeaderError{Status: status}
 	}
-	if pending := owner.pendingTransfers[request.group]; pending != nil {
+	if pending := owner.getPendingTransfer(request.group); pending != nil {
 		return multiraft.ErrGroupBusy
 	}
 	return nil

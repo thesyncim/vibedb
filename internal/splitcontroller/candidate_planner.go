@@ -56,10 +56,48 @@ type CandidatePlannerPolicy struct {
 	Budget                 *migrationbudget.ConcurrencyBudget
 }
 
+type candidateSkipEntry struct {
+	key SplitCandidateKey
+	err error
+}
+
 type candidateBackoffState struct {
+	key          SplitCandidateKey
 	backoffUntil uint64
 	failures     uint8
 	lastErr      error
+}
+
+type candidateCooldownEntry struct {
+	key   SplitCandidateKey
+	until uint64
+}
+
+func findSkipEntry(entries []candidateSkipEntry, key SplitCandidateKey) int {
+	for i := range entries {
+		if entries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func findBackoffEntry(entries []candidateBackoffState, key SplitCandidateKey) int {
+	for i := range entries {
+		if entries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func findCooldownEntry(entries []candidateCooldownEntry, key SplitCandidateKey) int {
+	for i := range entries {
+		if entries[i].key == key {
+			return i
+		}
+	}
+	return -1
 }
 
 // CandidatePlanner prevents an unplannable hot shard (one refused before
@@ -79,9 +117,9 @@ type CandidatePlanner struct {
 	policy            CandidatePlannerPolicy
 	catalogGeneration uint64
 	pressureCut       uint64
-	skipped           map[SplitCandidateKey]error
-	backoff           map[SplitCandidateKey]candidateBackoffState
-	cooldownUntil     map[SplitCandidateKey]uint64
+	skipped           []candidateSkipEntry
+	backoff           []candidateBackoffState
+	cooldownUntil     []candidateCooldownEntry
 	orderBuf          []SplitCandidate
 }
 
@@ -95,10 +133,7 @@ func NewCandidatePlanner() *CandidatePlanner {
 // cluster/per-table split concurrency budgeting.
 func NewCandidatePlannerWithPolicy(policy CandidatePlannerPolicy) *CandidatePlanner {
 	return &CandidatePlanner{
-		policy:        policy,
-		skipped:       make(map[SplitCandidateKey]error),
-		backoff:       make(map[SplitCandidateKey]candidateBackoffState),
-		cooldownUntil: make(map[SplitCandidateKey]uint64),
+		policy: policy,
 	}
 }
 
@@ -110,8 +145,11 @@ func (planner *CandidatePlanner) Reset() {
 	}
 	planner.mu.Lock()
 	clear(planner.skipped)
+	planner.skipped = planner.skipped[:0]
 	clear(planner.backoff)
+	planner.backoff = planner.backoff[:0]
 	clear(planner.cooldownUntil)
+	planner.cooldownUntil = planner.cooldownUntil[:0]
 	planner.catalogGeneration = 0
 	planner.pressureCut = 0
 	planner.mu.Unlock()
@@ -127,8 +165,7 @@ func (planner *CandidatePlanner) IsSkipped(catalogGeneration uint64, key SplitCa
 	if planner.catalogGeneration != catalogGeneration {
 		return false
 	}
-	_, found := planner.skipped[key]
-	return found
+	return findSkipEntry(planner.skipped, key) >= 0
 }
 
 // IsBackedOff reports whether key is currently suppressed by failure backoff or
@@ -139,10 +176,10 @@ func (planner *CandidatePlanner) IsBackedOff(pressureCut uint64, key SplitCandid
 	}
 	planner.mu.Lock()
 	defer planner.mu.Unlock()
-	if st, found := planner.backoff[key]; found && pressureCut < st.backoffUntil {
+	if idx := findBackoffEntry(planner.backoff, key); idx >= 0 && pressureCut < planner.backoff[idx].backoffUntil {
 		return true
 	}
-	if until, found := planner.cooldownUntil[key]; found && pressureCut < until {
+	if idx := findCooldownEntry(planner.cooldownUntil, key); idx >= 0 && pressureCut < planner.cooldownUntil[idx].until {
 		return true
 	}
 	return false
@@ -159,6 +196,27 @@ func (planner *CandidatePlanner) RecordSplitFailure(key SplitCandidateKey, press
 	return planner.recordFailureLocked(key, pressureCut, cause)
 }
 
+func (planner *CandidatePlanner) clearBackoffLocked(key SplitCandidateKey) {
+	if idx := findBackoffEntry(planner.backoff, key); idx >= 0 {
+		last := len(planner.backoff) - 1
+		planner.backoff[idx] = planner.backoff[last]
+		planner.backoff[last] = candidateBackoffState{}
+		planner.backoff = planner.backoff[:last]
+	}
+}
+
+func (planner *CandidatePlanner) setCooldownLocked(key SplitCandidateKey, pressureCut uint64) {
+	until := uint64(math.MaxUint64)
+	if pressureCut <= math.MaxUint64-planner.policy.CooldownCuts {
+		until = pressureCut + planner.policy.CooldownCuts
+	}
+	if idx := findCooldownEntry(planner.cooldownUntil, key); idx >= 0 {
+		planner.cooldownUntil[idx].until = until
+		return
+	}
+	planner.cooldownUntil = append(planner.cooldownUntil, candidateCooldownEntry{key: key, until: until})
+}
+
 // RecordSplitSuccess clears any accumulated failure backoff for key and arms
 // post-split cooldown when CooldownCuts is configured.
 func (planner *CandidatePlanner) RecordSplitSuccess(key SplitCandidateKey, pressureCut uint64) {
@@ -167,16 +225,9 @@ func (planner *CandidatePlanner) RecordSplitSuccess(key SplitCandidateKey, press
 	}
 	planner.mu.Lock()
 	defer planner.mu.Unlock()
-	delete(planner.backoff, key)
+	planner.clearBackoffLocked(key)
 	if planner.policy.CooldownCuts > 0 {
-		if planner.cooldownUntil == nil {
-			planner.cooldownUntil = make(map[SplitCandidateKey]uint64)
-		}
-		if pressureCut > math.MaxUint64-planner.policy.CooldownCuts {
-			planner.cooldownUntil[key] = math.MaxUint64
-		} else {
-			planner.cooldownUntil[key] = pressureCut + planner.policy.CooldownCuts
-		}
+		planner.setCooldownLocked(key, pressureCut)
 	}
 }
 
@@ -184,10 +235,13 @@ func (planner *CandidatePlanner) recordFailureLocked(key SplitCandidateKey, pres
 	if planner.policy.FailureBackoffBaseCuts == 0 {
 		return 0
 	}
-	if planner.backoff == nil {
-		planner.backoff = make(map[SplitCandidateKey]candidateBackoffState)
+	idx := findBackoffEntry(planner.backoff, key)
+	var st candidateBackoffState
+	if idx >= 0 {
+		st = planner.backoff[idx]
+	} else {
+		st.key = key
 	}
-	st := planner.backoff[key]
 	if st.failures < 16 {
 		st.failures++
 	}
@@ -213,7 +267,11 @@ func (planner *CandidatePlanner) recordFailureLocked(key SplitCandidateKey, pres
 		st.backoffUntil = pressureCut + delay
 	}
 	st.lastErr = cause
-	planner.backoff[key] = st
+	if idx >= 0 {
+		planner.backoff[idx] = st
+	} else {
+		planner.backoff = append(planner.backoff, st)
+	}
 	return delay
 }
 
@@ -242,19 +300,22 @@ func (planner *CandidatePlanner) PlanNext(
 
 	var result CandidatePlanResult
 	planner.mu.Lock()
-	if planner.skipped == nil {
-		planner.skipped = make(map[SplitCandidateKey]error)
-	}
 	if planner.catalogGeneration != catalogGeneration {
 		clear(planner.skipped)
+		planner.skipped = planner.skipped[:0]
 		planner.catalogGeneration = catalogGeneration
 	}
 	planner.pressureCut = pressureCut
-	// Prune expired cooldown/backoff entries lazily to keep memory bounded.
-	for key, until := range planner.cooldownUntil {
-		if pressureCut >= until {
-			delete(planner.cooldownUntil, key)
+	// Prune expired cooldown entries lazily to keep memory bounded.
+	if len(planner.cooldownUntil) > 0 {
+		kept := planner.cooldownUntil[:0]
+		for i := range planner.cooldownUntil {
+			if pressureCut < planner.cooldownUntil[i].until {
+				kept = append(kept, planner.cooldownUntil[i])
+			}
 		}
+		clear(planner.cooldownUntil[len(kept):])
+		planner.cooldownUntil = kept
 	}
 	if cap(planner.orderBuf) < len(candidates) {
 		planner.orderBuf = make([]SplitCandidate, len(candidates))
@@ -268,15 +329,15 @@ func (planner *CandidatePlanner) PlanNext(
 	// locking/unlocking on every candidate.
 	eligible := make([]SplitCandidate, 0, len(planner.orderBuf))
 	for _, candidate := range planner.orderBuf {
-		if prevErr, alreadySkipped := planner.skipped[candidate.Key]; alreadySkipped {
+		if idx := findSkipEntry(planner.skipped, candidate.Key); idx >= 0 {
 			result.Skipped = append(result.Skipped, CandidateSkip{
 				Candidate: candidate,
-				Err:       prevErr,
+				Err:       planner.skipped[idx].err,
 			})
 			continue
 		}
-		if st, backedOff := planner.backoff[candidate.Key]; backedOff && pressureCut < st.backoffUntil {
-			err := st.lastErr
+		if idx := findBackoffEntry(planner.backoff, candidate.Key); idx >= 0 && pressureCut < planner.backoff[idx].backoffUntil {
+			err := planner.backoff[idx].lastErr
 			if err == nil {
 				err = ErrInvalidPlan
 			}
@@ -286,7 +347,7 @@ func (planner *CandidatePlanner) PlanNext(
 			})
 			continue
 		}
-		if until, cooling := planner.cooldownUntil[candidate.Key]; cooling && pressureCut < until {
+		if idx := findCooldownEntry(planner.cooldownUntil, candidate.Key); idx >= 0 && pressureCut < planner.cooldownUntil[idx].until {
 			result.Skipped = append(result.Skipped, CandidateSkip{
 				Candidate: candidate,
 				Err:       ErrInvalidPlan,
@@ -318,16 +379,9 @@ func (planner *CandidatePlanner) PlanNext(
 		plan, err := build(ctx, candidate)
 		if err == nil && plan != nil {
 			planner.mu.Lock()
-			delete(planner.backoff, candidate.Key)
+			planner.clearBackoffLocked(candidate.Key)
 			if planner.policy.CooldownCuts > 0 {
-				if planner.cooldownUntil == nil {
-					planner.cooldownUntil = make(map[SplitCandidateKey]uint64)
-				}
-				if pressureCut > math.MaxUint64-planner.policy.CooldownCuts {
-					planner.cooldownUntil[candidate.Key] = math.MaxUint64
-				} else {
-					planner.cooldownUntil[candidate.Key] = pressureCut + planner.policy.CooldownCuts
-				}
+				planner.setCooldownLocked(candidate.Key, pressureCut)
 			}
 			planner.mu.Unlock()
 			result.Selected = plan
@@ -346,7 +400,11 @@ func (planner *CandidatePlanner) PlanNext(
 		}
 		planner.mu.Lock()
 		if planner.catalogGeneration == catalogGeneration {
-			planner.skipped[candidate.Key] = err
+			if idx := findSkipEntry(planner.skipped, candidate.Key); idx >= 0 {
+				planner.skipped[idx].err = err
+			} else {
+				planner.skipped = append(planner.skipped, candidateSkipEntry{key: candidate.Key, err: err})
+			}
 		}
 		planner.recordFailureLocked(candidate.Key, pressureCut, err)
 		planner.mu.Unlock()

@@ -252,9 +252,9 @@ func TestExecutionOwnersForwardLinearizablePointReadAndCancellation(t *testing.T
 		MaxPendingReadItems: 1, MaxPendingReadBytes: 1,
 	}}
 	owners := &ExecutionOwners{}
-	owners.byGroup.Store(&executionOwnerGroups{values: map[raftmember.GroupKey]executionOwnerRoute{
-		group: {owner: owner},
-	}})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: group, route: executionOwnerRoute{owner: owner}},
+	}))
 	go func() {
 		request := <-owner.ingress
 		owner.release(request.bytes)

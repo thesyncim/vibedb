@@ -63,8 +63,64 @@ type ExecutionOwners struct {
 	done    chan struct{}
 }
 
+const executionOwnerLinearCap = 16
+
+type executionOwnerEntry struct {
+	group raftmember.GroupKey
+	route executionOwnerRoute
+}
+
 type executionOwnerGroups struct {
-	values map[raftmember.GroupKey]executionOwnerRoute
+	entries []executionOwnerEntry
+	index   []int32 // open-addressed hash table (entryIdx+1, 0=empty) when len(entries) > executionOwnerLinearCap
+}
+
+func newExecutionOwnerGroups(entries []executionOwnerEntry) *executionOwnerGroups {
+	g := &executionOwnerGroups{entries: entries}
+	if len(entries) > executionOwnerLinearCap {
+		capSize := 64
+		for capSize < len(entries)*2 {
+			capSize <<= 1
+		}
+		index := make([]int32, capSize)
+		mask := uint64(capSize - 1)
+		for i := range entries {
+			slot := hashGroupKey(entries[i].group) & mask
+			for index[slot] != 0 {
+				slot = (slot + 1) & mask
+			}
+			index[slot] = int32(i + 1)
+		}
+		g.index = index
+	}
+	return g
+}
+
+func (g *executionOwnerGroups) lookup(group raftmember.GroupKey) (executionOwnerRoute, bool) {
+	if g == nil || len(g.entries) == 0 {
+		return executionOwnerRoute{}, false
+	}
+	if len(g.index) != 0 {
+		mask := uint64(len(g.index) - 1)
+		slot := hashGroupKey(group) & mask
+		for {
+			entry := g.index[slot]
+			if entry == 0 {
+				return executionOwnerRoute{}, false
+			}
+			idx := int(entry - 1)
+			if g.entries[idx].group == group {
+				return g.entries[idx].route, true
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	for i := range g.entries {
+		if g.entries[i].group == group {
+			return g.entries[i].route, true
+		}
+	}
+	return executionOwnerRoute{}, false
 }
 
 type executionOwnerRoute struct {
@@ -99,12 +155,38 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 		recoveries []TransactionRecoverySource
 	}
 	metadata := make([]laneMetadata, count)
-	seen := make(map[raftmember.GroupKey]struct{}, len(options.Members))
-	for index, member := range options.Members {
-		if _, duplicate := seen[member.Group]; duplicate {
-			return nil, ErrInvalidOwner
+	seen := make([]raftmember.GroupKey, 0, len(options.Members))
+	var seenIdx []int32
+	if len(options.Members) > executionOwnerLinearCap {
+		capSize := 64
+		for capSize < len(options.Members)*2 {
+			capSize <<= 1
 		}
-		seen[member.Group] = struct{}{}
+		seenIdx = make([]int32, capSize)
+	}
+	for index, member := range options.Members {
+		if len(seenIdx) != 0 {
+			mask := uint64(len(seenIdx) - 1)
+			slot := hashGroupKey(member.Group) & mask
+			for {
+				entry := seenIdx[slot]
+				if entry == 0 {
+					seenIdx[slot] = int32(len(seen) + 1)
+					break
+				}
+				if seen[entry-1] == member.Group {
+					return nil, ErrInvalidOwner
+				}
+				slot = (slot + 1) & mask
+			}
+		} else {
+			for i := range seen {
+				if seen[i] == member.Group {
+					return nil, ErrInvalidOwner
+				}
+			}
+		}
+		seen = append(seen, member.Group)
 		lane, err := options.Lanes.Lane(member.Group)
 		if err != nil {
 			return nil, ErrInvalidOwner
@@ -125,7 +207,7 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 		pulse:   options.Pulse, ticks: make([]chan struct{}, count),
 		started: make(chan struct{}), done: make(chan struct{}),
 	}
-	groups := &executionOwnerGroups{values: make(map[raftmember.GroupKey]executionOwnerRoute, len(options.Members))}
+	entries := make([]executionOwnerEntry, 0, len(options.Members))
 	for lane := 0; lane < count; lane++ {
 		view, err := options.Lanes.OwnerLane(lane)
 		if err != nil {
@@ -149,10 +231,13 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 		}
 		result.owners[lane] = owner
 		for _, member := range item.members {
-			groups.values[member.Group] = executionOwnerRoute{owner: owner, point: pointSlots[member.Group]}
+			entries = append(entries, executionOwnerEntry{
+				group: member.Group,
+				route: executionOwnerRoute{owner: owner, point: pointSlots[member.Group]},
+			})
 		}
 	}
-	result.byGroup.Store(groups)
+	result.byGroup.Store(newExecutionOwnerGroups(entries))
 	return result, nil
 }
 
@@ -221,7 +306,7 @@ func (owners *ExecutionOwners) ownerRoute(group raftmember.GroupKey) (executionO
 	if groups == nil {
 		return executionOwnerRoute{}, ErrExecutionGroup
 	}
-	route, found := groups.values[group]
+	route, found := groups.lookup(group)
 	if !found || route.owner == nil || route.ready != nil && !route.ready.Load() {
 		return executionOwnerRoute{}, ErrExecutionGroup
 	}
@@ -248,12 +333,19 @@ func (owners *ExecutionOwners) installGroup(group ExecutionGroup, change func(fu
 		return change(func(publish func()) error {
 			return install(func() {
 				current := owners.byGroup.Load()
-				next := &executionOwnerGroups{values: make(map[raftmember.GroupKey]executionOwnerRoute, len(current.values)+1)}
-				for key, value := range current.values {
-					next.values[key] = value
+				var curLen int
+				if current != nil {
+					curLen = len(current.entries)
 				}
-				next.values[group.Identity.Group] = executionOwnerRoute{owner: owner, ready: ready, point: point}
-				owners.byGroup.Store(next)
+				nextEntries := make([]executionOwnerEntry, curLen, curLen+1)
+				if current != nil {
+					copy(nextEntries, current.entries)
+				}
+				nextEntries = append(nextEntries, executionOwnerEntry{
+					group: group.Identity.Group,
+					route: executionOwnerRoute{owner: owner, ready: ready, point: point},
+				})
+				owners.byGroup.Store(newExecutionOwnerGroups(nextEntries))
 				publish()
 				ready.Store(true)
 			})
@@ -274,7 +366,7 @@ func (owners *ExecutionOwners) removeGroup(
 	if err != nil {
 		return err
 	}
-	route := owners.byGroup.Load().values[group]
+	route, _ := owners.byGroup.Load().lookup(group)
 	return owner.removeExecutionGroup(identity, func(remove func(func()) error) error {
 		return change(func(withdraw func()) error {
 			return remove(func() {
@@ -283,13 +375,13 @@ func (owners *ExecutionOwners) removeGroup(
 				}
 				withdraw()
 				current := owners.byGroup.Load()
-				next := &executionOwnerGroups{values: make(map[raftmember.GroupKey]executionOwnerRoute, len(current.values)-1)}
-				for key, value := range current.values {
-					if key != group {
-						next.values[key] = value
+				nextEntries := make([]executionOwnerEntry, 0, len(current.entries)-1)
+				for i := range current.entries {
+					if current.entries[i].group != group {
+						nextEntries = append(nextEntries, current.entries[i])
 					}
 				}
-				owners.byGroup.Store(next)
+				owners.byGroup.Store(newExecutionOwnerGroups(nextEntries))
 			})
 		})
 	})

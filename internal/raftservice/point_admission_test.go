@@ -96,9 +96,9 @@ func newPointAdmissionFixture(t testing.TB) pointAdmissionFixture {
 		t.Fatal("point admission permit was not published")
 	}
 	owners := &ExecutionOwners{}
-	owners.byGroup.Store(&executionOwnerGroups{values: map[raftmember.GroupKey]executionOwnerRoute{
-		base.group: {owner: base.owner, point: slot},
-	}})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: base.group, route: executionOwnerRoute{owner: base.owner, point: slot}},
+	}))
 	return pointAdmissionFixture{readAuthorityOwnerFixture: base, host: host, slot: slot, owners: owners}
 }
 

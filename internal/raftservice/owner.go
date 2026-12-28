@@ -361,9 +361,9 @@ type Owner struct {
 	// state. parkedReadItems mirrors their total (abandoned entries included
 	// until reclaimed) for the shared MaxPendingReadItems bound; it is atomic
 	// only so diagnostics may observe it off the lane.
-	parkedReads           map[raftmember.GroupKey][]*readDelivery
+	parkedReads           []parkedReadGroup
 	parkedReadItems       atomic.Int64
-	pendingTransfers      map[raftmember.GroupKey]*pendingLeaderTransfer
+	pendingTransfers      []pendingTransferEntry
 	pendingTransferOrder  []raftmember.GroupKey
 	pendingTransferCursor int
 	// transferCancelWake is set by a caller that wins Pending->Canceled.
@@ -498,6 +498,67 @@ func NewOwner(options Options) (*Owner, error) {
 	return newOwner(options, options.Host, false)
 }
 
+type parkedReadGroup struct {
+	group   raftmember.GroupKey
+	waiters []*readDelivery
+}
+
+type pendingTransferEntry struct {
+	group   raftmember.GroupKey
+	pending *pendingLeaderTransfer
+}
+
+func (owner *Owner) findPendingTransfer(group raftmember.GroupKey) int {
+	for i := range owner.pendingTransfers {
+		if owner.pendingTransfers[i].group == group {
+			return i
+		}
+	}
+	return -1
+}
+
+func (owner *Owner) getPendingTransfer(group raftmember.GroupKey) *pendingLeaderTransfer {
+	if idx := owner.findPendingTransfer(group); idx >= 0 {
+		return owner.pendingTransfers[idx].pending
+	}
+	return nil
+}
+
+func (owner *Owner) setPendingTransfer(group raftmember.GroupKey, pending *pendingLeaderTransfer) {
+	if idx := owner.findPendingTransfer(group); idx >= 0 {
+		owner.pendingTransfers[idx].pending = pending
+		return
+	}
+	owner.pendingTransfers = append(owner.pendingTransfers, pendingTransferEntry{group: group, pending: pending})
+}
+
+func (owner *Owner) deletePendingTransfer(group raftmember.GroupKey) {
+	idx := owner.findPendingTransfer(group)
+	if idx < 0 {
+		return
+	}
+	last := len(owner.pendingTransfers) - 1
+	owner.pendingTransfers[idx] = owner.pendingTransfers[last]
+	owner.pendingTransfers[last] = pendingTransferEntry{}
+	owner.pendingTransfers = owner.pendingTransfers[:last]
+}
+
+func (owner *Owner) findParkedReads(group raftmember.GroupKey) int {
+	for i := range owner.parkedReads {
+		if owner.parkedReads[i].group == group {
+			return i
+		}
+	}
+	return -1
+}
+
+func (owner *Owner) parkedReadsFor(group raftmember.GroupKey) []*readDelivery {
+	if idx := owner.findParkedReads(group); idx >= 0 {
+		return owner.parkedReads[idx].waiters
+	}
+	return nil
+}
+
 func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) {
 	limits := options.Limits
 	if options.Registry == nil || host == nil || (!allowEmpty && len(options.Members) == 0) ||
@@ -557,15 +618,14 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 	return &Owner{
 		registry: options.Registry, host: host, groups: groups, members: members,
 		outbound: options.Outbound, pulse: options.Pulse, limits: limits,
-		authority:        options.MembershipAuthority,
-		metrics:          options.ProgressMetrics,
-		ingress:          make(chan ownerRequest, limits.MaxIngressItems),
-		ready:            make(chan struct{}),
-		done:             make(chan struct{}),
-		transferNotify:   make(chan struct{}, 1),
-		wakeAllNotify:    make(chan struct{}, 1),
-		pendingReads:     make(map[[16]byte]*readDelivery, limits.MaxPendingReadItems),
-		pendingTransfers: make(map[raftmember.GroupKey]*pendingLeaderTransfer),
+		authority:      options.MembershipAuthority,
+		metrics:        options.ProgressMetrics,
+		ingress:        make(chan ownerRequest, limits.MaxIngressItems),
+		ready:          make(chan struct{}),
+		done:           make(chan struct{}),
+		transferNotify: make(chan struct{}, 1),
+		wakeAllNotify:  make(chan struct{}, 1),
+		pendingReads:   make(map[[16]byte]*readDelivery, limits.MaxPendingReadItems),
 	}, nil
 }
 

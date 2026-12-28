@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -38,6 +39,179 @@ type collectorEntry struct {
 	recorder *autosplit.Recorder
 }
 
+type sourceIndexSlot struct {
+	entry int32 // -1 means empty
+}
+
+type endpointNodeEntry struct {
+	endpoint distribution.EndpointID
+	node     rafttransport.NodeID
+}
+
+type endpointIdxEntry struct {
+	endpoint distribution.EndpointID
+	index    int
+}
+
+type nodeIdxEntry struct {
+	node  rafttransport.NodeID
+	index int
+}
+
+func hashSourceIdentity(s autosplit.SourceIdentity) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s.Distribution); i++ {
+		h ^= uint64(s.Distribution[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(s.Shard); i++ {
+		h ^= uint64(s.Shard[i])
+		h *= prime64
+	}
+	var buf [32]byte
+	binary.LittleEndian.PutUint64(buf[0:8], uint64(s.AllocationGeneration))
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(s.RoutingVersion))
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(s.OwnershipEpoch))
+	buf[24] = s.BucketBits
+	for i := 0; i < 25; i++ {
+		h ^= uint64(buf[i])
+		h *= prime64
+	}
+	for _, b := range s.Range.Start {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	h ^= 0xfe
+	h *= prime64
+	for _, b := range s.Range.End.Point {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	if s.Range.End.Max {
+		h ^= 1
+		h *= prime64
+	}
+	return h ^ (h >> 33)
+}
+
+func compareEndpointID(a, b distribution.EndpointID) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func compareNodeID(a, b rafttransport.NodeID) int {
+	return bytes.Compare(a[:], b[:])
+}
+
+func lookupEndpointNode(entries []endpointNodeEntry, endpoint distribution.EndpointID) (rafttransport.NodeID, bool) {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].endpoint < endpoint {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].endpoint == endpoint {
+		return entries[lo].node, true
+	}
+	return rafttransport.NodeID{}, false
+}
+
+func lookupEndpointIdx(entries []endpointIdxEntry, endpoint distribution.EndpointID) (int, bool) {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].endpoint < endpoint {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].endpoint == endpoint {
+		return entries[lo].index, true
+	}
+	return 0, false
+}
+
+func lookupNodeIdx(entries []nodeIdxEntry, node rafttransport.NodeID) (int, bool) {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(entries[mid].node[:], node[:]) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].node == node {
+		return entries[lo].index, true
+	}
+	return 0, false
+}
+
+func equalSourceIdentity(a, b autosplit.SourceIdentity) bool {
+	return a == b
+}
+
+func (collector *Collector) rebuildSourceIndex() bool {
+	tableCap := 16
+	for tableCap < len(collector.entries)*2 {
+		tableCap <<= 1
+	}
+	collector.sourceTable = make([]sourceIndexSlot, tableCap)
+	for i := range collector.sourceTable {
+		collector.sourceTable[i].entry = -1
+	}
+	mask := uint64(tableCap - 1)
+	for index := range collector.entries {
+		entry := &collector.entries[index]
+		slot := hashSourceIdentity(entry.source) & mask
+		for {
+			existing := collector.sourceTable[slot].entry
+			if existing < 0 {
+				collector.sourceTable[slot].entry = int32(index)
+				break
+			}
+			if equalSourceIdentity(collector.entries[existing].source, entry.source) {
+				return false
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	return true
+}
+
+func (collector *Collector) lookupSource(source autosplit.SourceIdentity) (int, bool) {
+	if len(collector.sourceTable) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(collector.sourceTable) - 1)
+	slot := hashSourceIdentity(source) & mask
+	for {
+		idx := collector.sourceTable[slot].entry
+		if idx < 0 {
+			return 0, false
+		}
+		if equalSourceIdentity(collector.entries[idx].source, source) {
+			return int(idx), true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 // Collector is the bounded gateway intake for routed read/write pressure. One
 // striped recorder is retained per physical RF3 allocation in the catalog cut;
 // neither requests nor tenants can increase its cardinality.
@@ -46,8 +220,8 @@ type Collector struct {
 	provider      CapacityProvider
 	policy        autosplit.Policy
 	entries       []collectorEntry
-	bySource      map[autosplit.SourceIdentity]int
-	endpointNodes map[distribution.EndpointID]rafttransport.NodeID
+	sourceTable   []sourceIndexSlot
+	endpointNodes []endpointNodeEntry
 
 	catalogGeneration uint64
 	sequence          uint64
@@ -57,8 +231,8 @@ type Collector struct {
 	// Reusable per-publish scratch buffers eliminate O(N) Sketch and node-index
 	// heap churn on every rotation at 500-range scale.
 	scratchSketch  autosplit.Sketch
-	nodeByEndpoint map[distribution.EndpointID]int
-	nodeByIdentity map[rafttransport.NodeID]int
+	nodeByEndpoint []endpointIdxEntry
+	nodeByIdentity []nodeIdxEntry
 }
 
 func NewCollector(
@@ -76,19 +250,83 @@ func NewCollector(
 	collector := &Collector{provider: provider, policy: policy, sequence: firstSequence,
 		catalogGeneration: catalog.Generation(),
 		entries:           make([]collectorEntry, 0, len(descriptors)),
-		bySource:          make(map[autosplit.SourceIdentity]int, len(descriptors)),
-		endpointNodes:     make(map[distribution.EndpointID]rafttransport.NodeID, len(descriptors)*gateway.ServingReplicaCount)}
-	bucketBitsByDist := make(map[distribution.DistributionName]uint8, catalog.DistributionCount())
+		endpointNodes:     make([]endpointNodeEntry, 0, len(descriptors)*gateway.ServingReplicaCount)}
+	type distBucketBits struct {
+		name distribution.DistributionName
+		bits uint8
+	}
+	bucketBitsByDist := make([]distBucketBits, 0, catalog.DistributionCount())
 	for ordinal := 0; ordinal < catalog.DistributionCount(); ordinal++ {
 		if spec, found := catalog.DistributionAt(ordinal); found {
-			bucketBitsByDist[spec.Name] = spec.EffectiveBucketBits()
+			bucketBitsByDist = append(bucketBitsByDist, distBucketBits{name: spec.Name, bits: spec.EffectiveBucketBits()})
 		}
 	}
-	type shardAllocKey struct {
+	type shardAllocEntry struct {
 		shard      distribution.ShardID
 		allocation distribution.ShardAllocationGeneration
+		ordinal    int
 	}
-	manifestIndex := make(map[distribution.DistributionName]map[shardAllocKey]int, len(bucketBitsByDist))
+	type manifestCacheEntry struct {
+		name   distribution.DistributionName
+		shards []shardAllocEntry
+	}
+	manifestIndex := make([]manifestCacheEntry, 0, len(bucketBitsByDist))
+	findBucketBits := func(name distribution.DistributionName) uint8 {
+		for i := range bucketBitsByDist {
+			if bucketBitsByDist[i].name == name {
+				return bucketBitsByDist[i].bits
+			}
+		}
+		return 0
+	}
+	findManifestOrdinal := func(name distribution.DistributionName, manifest *distribution.Manifest, shard distribution.ShardID, alloc distribution.ShardAllocationGeneration) (int, bool) {
+		var cached *manifestCacheEntry
+		for i := range manifestIndex {
+			if manifestIndex[i].name == name {
+				cached = &manifestIndex[i]
+				break
+			}
+		}
+		if cached == nil {
+			shards := make([]shardAllocEntry, 0, manifest.ShardCount())
+			for ordinal := 0; ordinal < manifest.ShardCount(); ordinal++ {
+				if metadata, found := manifest.ShardMetadataAt(ordinal); found {
+					shards = append(shards, shardAllocEntry{shard: metadata.ID, allocation: metadata.AllocationGeneration, ordinal: ordinal})
+				}
+			}
+			slices.SortFunc(shards, func(a, b shardAllocEntry) int {
+				if a.shard < b.shard {
+					return -1
+				}
+				if a.shard > b.shard {
+					return 1
+				}
+				if a.allocation < b.allocation {
+					return -1
+				}
+				if a.allocation > b.allocation {
+					return 1
+				}
+				return 0
+			})
+			manifestIndex = append(manifestIndex, manifestCacheEntry{name: name, shards: shards})
+			cached = &manifestIndex[len(manifestIndex)-1]
+		}
+		shards := cached.shards
+		lo, hi := 0, len(shards)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if shards[mid].shard < shard || (shards[mid].shard == shard && shards[mid].allocation < alloc) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(shards) && shards[lo].shard == shard && shards[lo].allocation == alloc {
+			return shards[lo].ordinal, true
+		}
+		return 0, false
+	}
 	for _, descriptor := range descriptors {
 		for _, replica := range descriptor.Replicas {
 			if !collector.bindReplicaEndpoints(replica) {
@@ -99,18 +337,8 @@ func NewCollector(
 		if !ok || descriptor.Group == (raftmember.GroupKey{}) {
 			return nil, ErrInvalidPressureCut
 		}
-		byShard, cached := manifestIndex[descriptor.Distribution]
-		if !cached {
-			byShard = make(map[shardAllocKey]int, manifest.ShardCount())
-			for ordinal := 0; ordinal < manifest.ShardCount(); ordinal++ {
-				if metadata, found := manifest.ShardMetadataAt(ordinal); found {
-					byShard[shardAllocKey{shard: metadata.ID, allocation: metadata.AllocationGeneration}] = ordinal
-				}
-			}
-			manifestIndex[descriptor.Distribution] = byShard
-		}
-		ordinal, found := byShard[shardAllocKey{shard: descriptor.Shard, allocation: descriptor.AllocationGeneration}]
-		bucketBits := bucketBitsByDist[descriptor.Distribution]
+		ordinal, found := findManifestOrdinal(descriptor.Distribution, manifest, descriptor.Shard, descriptor.AllocationGeneration)
+		bucketBits := findBucketBits(descriptor.Distribution)
 		if !found || bucketBits == 0 {
 			return nil, ErrInvalidPressureCut
 		}
@@ -136,14 +364,12 @@ func NewCollector(
 		return compareGroup(left.group, right.group)
 	})
 	for index := range collector.entries {
-		entry := &collector.entries[index]
-		if index != 0 && compareGroup(collector.entries[index-1].group, entry.group) >= 0 {
+		if index != 0 && compareGroup(collector.entries[index-1].group, collector.entries[index].group) >= 0 {
 			return nil, ErrInvalidPressureCut
 		}
-		if _, duplicate := collector.bySource[entry.source]; duplicate {
-			return nil, ErrInvalidPressureCut
-		}
-		collector.bySource[entry.source] = index
+	}
+	if !collector.rebuildSourceIndex() {
+		return nil, ErrInvalidPressureCut
 	}
 	return collector, nil
 }
@@ -157,10 +383,24 @@ func (collector *Collector) bindReplicaEndpoints(replica gateway.ReplicatedRepli
 		if endpoint == "" {
 			continue
 		}
-		if prior, found := collector.endpointNodes[endpoint]; found && prior != replica.Node {
-			return false
+		lo, hi := 0, len(collector.endpointNodes)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if collector.endpointNodes[mid].endpoint < endpoint {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
 		}
-		collector.endpointNodes[endpoint] = replica.Node
+		if lo < len(collector.endpointNodes) && collector.endpointNodes[lo].endpoint == endpoint {
+			if collector.endpointNodes[lo].node != replica.Node {
+				return false
+			}
+			continue
+		}
+		collector.endpointNodes = append(collector.endpointNodes, endpointNodeEntry{})
+		copy(collector.endpointNodes[lo+1:], collector.endpointNodes[lo:])
+		collector.endpointNodes[lo] = endpointNodeEntry{endpoint: endpoint, node: replica.Node}
 	}
 	return true
 }
@@ -172,7 +412,7 @@ func (collector *Collector) ObservePressure(observation gateway.PressureObservat
 	if collector == nil {
 		return
 	}
-	index, found := collector.bySource[observation.Source]
+	index, found := collector.lookupSource(observation.Source)
 	if !found {
 		return
 	}
@@ -317,29 +557,47 @@ func (collector *Collector) rotate(nodes []topologyscheduler.NodeCapacity) (View
 const ambiguousNodeIndex = -1
 
 func (collector *Collector) indexRotateNodes(nodes []topologyscheduler.NodeCapacity) {
-	if collector.nodeByEndpoint == nil {
-		collector.nodeByEndpoint = make(map[distribution.EndpointID]int, len(nodes))
+	if cap(collector.nodeByEndpoint) < len(nodes) {
+		collector.nodeByEndpoint = make([]endpointIdxEntry, 0, len(nodes))
 	} else {
-		clear(collector.nodeByEndpoint)
+		collector.nodeByEndpoint = collector.nodeByEndpoint[:0]
 	}
-	if collector.nodeByIdentity == nil {
-		collector.nodeByIdentity = make(map[rafttransport.NodeID]int, len(nodes))
+	if cap(collector.nodeByIdentity) < len(nodes) {
+		collector.nodeByIdentity = make([]nodeIdxEntry, 0, len(nodes))
 	} else {
-		clear(collector.nodeByIdentity)
+		collector.nodeByIdentity = collector.nodeByIdentity[:0]
 	}
 	for index := range nodes {
 		endpoint := nodes[index].Endpoint
-		if _, exists := collector.nodeByEndpoint[endpoint]; !exists {
-			collector.nodeByEndpoint[endpoint] = index
-		}
-		if identity, found := collector.endpointNodes[endpoint]; found && identity != (rafttransport.NodeID{}) {
-			if _, exists := collector.nodeByIdentity[identity]; exists {
-				collector.nodeByIdentity[identity] = ambiguousNodeIndex
-			} else {
-				collector.nodeByIdentity[identity] = index
-			}
+		collector.nodeByEndpoint = append(collector.nodeByEndpoint, endpointIdxEntry{endpoint: endpoint, index: index})
+		if identity, found := lookupEndpointNode(collector.endpointNodes, endpoint); found && identity != (rafttransport.NodeID{}) {
+			collector.nodeByIdentity = append(collector.nodeByIdentity, nodeIdxEntry{node: identity, index: index})
 		}
 	}
+	slices.SortFunc(collector.nodeByEndpoint, func(a, b endpointIdxEntry) int {
+		return compareEndpointID(a.endpoint, b.endpoint)
+	})
+	epOut := collector.nodeByEndpoint[:0]
+	for i := range collector.nodeByEndpoint {
+		if len(epOut) > 0 && epOut[len(epOut)-1].endpoint == collector.nodeByEndpoint[i].endpoint {
+			continue
+		}
+		epOut = append(epOut, collector.nodeByEndpoint[i])
+	}
+	collector.nodeByEndpoint = epOut
+
+	slices.SortFunc(collector.nodeByIdentity, func(a, b nodeIdxEntry) int {
+		return compareNodeID(a.node, b.node)
+	})
+	idOut := collector.nodeByIdentity[:0]
+	for i := range collector.nodeByIdentity {
+		if len(idOut) > 0 && idOut[len(idOut)-1].node == collector.nodeByIdentity[i].node {
+			idOut[len(idOut)-1].index = ambiguousNodeIndex
+			continue
+		}
+		idOut = append(idOut, collector.nodeByIdentity[i])
+	}
+	collector.nodeByIdentity = idOut
 }
 
 func (collector *Collector) addIndexedNodeDemand(
@@ -347,15 +605,15 @@ func (collector *Collector) addIndexedNodeDemand(
 	endpoint distribution.EndpointID,
 	demand autosplit.CapacityVector,
 ) bool {
-	if idx, found := collector.nodeByEndpoint[endpoint]; found {
+	if idx, found := lookupEndpointIdx(collector.nodeByEndpoint, endpoint); found {
 		addDemandAt(&nodes[idx], demand)
 		return true
 	}
-	identity, found := collector.endpointNodes[endpoint]
+	identity, found := lookupEndpointNode(collector.endpointNodes, endpoint)
 	if !found || identity == (rafttransport.NodeID{}) {
 		return false
 	}
-	idx, ok := collector.nodeByIdentity[identity]
+	idx, ok := lookupNodeIdx(collector.nodeByIdentity, identity)
 	if !ok || idx == ambiguousNodeIndex {
 		return false
 	}
@@ -382,13 +640,13 @@ func (collector *Collector) addNodeDemand(nodes []topologyscheduler.NodeCapacity
 	if addNodeDemand(nodes, endpoint, demand) {
 		return true
 	}
-	identity, found := collector.endpointNodes[endpoint]
+	identity, found := lookupEndpointNode(collector.endpointNodes, endpoint)
 	if !found || identity == (rafttransport.NodeID{}) {
 		return false
 	}
 	var canonical distribution.EndpointID
 	for _, node := range nodes {
-		if collector.endpointNodes[node.Endpoint] != identity {
+		if n, ok := lookupEndpointNode(collector.endpointNodes, node.Endpoint); !ok || n != identity {
 			continue
 		}
 		if canonical != "" {

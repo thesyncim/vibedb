@@ -3,7 +3,6 @@ package raftservice
 import (
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -26,9 +25,9 @@ func TestExecutionOwnersRouteGateReadRejectsUnpublishedGroup(t *testing.T) {
 	}
 	owners := &ExecutionOwners{}
 	ready := &atomic.Bool{}
-	owners.byGroup.Store(&executionOwnerGroups{values: map[raftmember.GroupKey]executionOwnerRoute{
-		group: {owner: &Owner{}, ready: ready},
-	}})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: group, route: executionOwnerRoute{owner: &Owner{}, ready: ready}},
+	}))
 	if _, lease, err := owners.ReadRouteGate(t.Context(), request); !errors.Is(err, ErrExecutionGroup) || lease != nil {
 		t.Fatalf("unready group: %v", err)
 	}

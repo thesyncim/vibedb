@@ -29,20 +29,65 @@ const proposalWaveLinearCap = 16
 type proposalWaveTracker struct {
 	lastIdx  int
 	states   []proposalWaveGroupEntry
-	index    map[raftmember.GroupKey]int
+	index    []int32 // open-addressed hash table: slot stores state index + 1, 0 = empty
 	timer    *time.Timer
 	timerC   <-chan time.Time
 	deadline time.Time
+}
+
+func hashGroupKey(group raftmember.GroupKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, b := range group.GroupID {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	for _, b := range group.ShardIncarnation {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	h ^= group.TopologyRecoveryEpoch
+	h *= prime64
+	return h ^ (h >> 33)
+}
+
+func (t *proposalWaveTracker) growIndex() {
+	capSize := max(len(t.index)*2, 64)
+	for capSize < len(t.states)*2 {
+		capSize <<= 1
+	}
+	t.index = make([]int32, capSize)
+	mask := uint64(capSize - 1)
+	for i := range t.states {
+		slot := hashGroupKey(t.states[i].group) & mask
+		for t.index[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		t.index[slot] = int32(i + 1)
+	}
 }
 
 func (t *proposalWaveTracker) stateFor(group raftmember.GroupKey) *proposalWaveGroupState {
 	if t.lastIdx < len(t.states) && t.states[t.lastIdx].group == group {
 		return &t.states[t.lastIdx].state
 	}
-	if t.index != nil {
-		if idx, ok := t.index[group]; ok {
-			t.lastIdx = idx
-			return &t.states[idx].state
+	if len(t.index) != 0 {
+		mask := uint64(len(t.index) - 1)
+		slot := hashGroupKey(group) & mask
+		for {
+			entry := t.index[slot]
+			if entry == 0 {
+				break
+			}
+			idx := int(entry - 1)
+			if t.states[idx].group == group {
+				t.lastIdx = idx
+				return &t.states[idx].state
+			}
+			slot = (slot + 1) & mask
 		}
 	} else {
 		for i := range t.states {
@@ -54,13 +99,19 @@ func (t *proposalWaveTracker) stateFor(group raftmember.GroupKey) *proposalWaveG
 	}
 	idx := len(t.states)
 	t.states = append(t.states, proposalWaveGroupEntry{group: group})
-	if t.index != nil {
-		t.index[group] = idx
-	} else if len(t.states) > proposalWaveLinearCap {
-		t.index = make(map[raftmember.GroupKey]int, len(t.states)*2)
-		for i := range t.states {
-			t.index[t.states[i].group] = i
+	if len(t.index) != 0 {
+		if len(t.states)*2 > len(t.index) {
+			t.growIndex()
+		} else {
+			mask := uint64(len(t.index) - 1)
+			slot := hashGroupKey(group) & mask
+			for t.index[slot] != 0 {
+				slot = (slot + 1) & mask
+			}
+			t.index[slot] = int32(idx + 1)
 		}
+	} else if len(t.states) > proposalWaveLinearCap {
+		t.growIndex()
 	}
 	t.lastIdx = idx
 	return &t.states[idx].state

@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
@@ -15,9 +14,9 @@ func TestExecutionOwnersPointBatchRejectsUnpublishedGroup(t *testing.T) {
 	request := PointReadBatchRequest{Fence: ServingFence{Group: group}}
 	ready := new(atomic.Bool)
 	owners := &ExecutionOwners{}
-	owners.byGroup.Store(&executionOwnerGroups{values: map[raftmember.GroupKey]executionOwnerRoute{
-		group: {owner: &Owner{}, ready: ready},
-	}})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{
+		{group: group, route: executionOwnerRoute{owner: &Owner{}, ready: ready}},
+	}))
 	for _, candidate := range []*ExecutionOwners{nil, {}, owners} {
 		result, lease, err := candidate.ReadPointBatch(t.Context(), request)
 		if !errors.Is(err, ErrExecutionGroup) || lease != nil || result.Applied != 0 || result.Data != nil {
@@ -66,7 +65,7 @@ func TestExecutionOwnersPointBatchPreservesReadIndexAndLease(t *testing.T) {
 		MaxPendingReadItems: 1, MaxPendingReadBytes: charge,
 	}}
 	owners := &ExecutionOwners{}
-	owners.byGroup.Store(&executionOwnerGroups{values: map[raftmember.GroupKey]executionOwnerRoute{group: {owner: owner}}})
+	owners.byGroup.Store(newExecutionOwnerGroups([]executionOwnerEntry{{group: group, route: executionOwnerRoute{owner: owner}}}))
 	authorize := func() {
 		request := <-owner.ingress
 		if request.kind != requestReadLinear || request.group != group || request.read.fence != serving || request.read.minimumApplied != 7 {

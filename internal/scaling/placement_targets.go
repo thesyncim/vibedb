@@ -26,27 +26,33 @@ type placementCandidate struct {
 	initialRelief   uint64
 }
 
+func findRequestedTarget(targets []gateway.NodeReference, nodeID rafttransport.NodeID) (gateway.NodeReference, bool) {
+	// Keep last-entry-wins semantics identical to inserting into a map.
+	for i := len(targets) - 1; i >= 0; i-- {
+		if targets[i].NodeID == nodeID {
+			return targets[i], true
+		}
+	}
+	return gateway.NodeReference{}, false
+}
+
 func targetOrdinals(
 	request gateway.ScalingIntentRequest,
 	nodes []gateway.NodeRecord,
-	byIdentity map[nodeIdentity]int,
-	nodeIDs map[rafttransport.NodeID]struct{},
+	byIdentity nodeLookup,
 	order []int,
 	generation uint64,
-	residents map[rafttransport.NodeID]uint32,
+	residents []nodeResidentCount,
 	plan *PlacementPlan,
 ) []int {
-	requested := make(map[rafttransport.NodeID]gateway.NodeReference, len(request.Targets))
+	hasRequested := len(request.Targets) != 0
 	for _, target := range request.Targets {
-		requested[target.NodeID] = target
-	}
-	for _, target := range request.Targets {
-		if _, ok := nodeIDs[target.NodeID]; !ok {
+		if !byIdentity.hasNode(target.NodeID) {
 			plan.addBlocker(PlacementBlocker{
 				Code: BlockerMissingNode, Detail: "requested target is absent from the directory",
 				Node: target.NodeID,
 			})
-		} else if _, ok := byIdentity[nodeIdentity{node: target.NodeID, incarnation: target.Incarnation}]; !ok {
+		} else if _, ok := byIdentity.lookup(target.NodeID, target.Incarnation); !ok {
 			plan.addBlocker(PlacementBlocker{
 				Code: BlockerStaleIncarnation, Detail: "requested target incarnation differs from the directory",
 				Node: target.NodeID, Revision: latestNodeRevision(nodes, target.NodeID),
@@ -56,8 +62,8 @@ func targetOrdinals(
 	result := make([]int, 0, len(nodes))
 	for _, index := range order {
 		node := nodes[index]
-		if len(requested) != 0 {
-			target, ok := requested[node.NodeID]
+		if hasRequested {
+			target, ok := findRequestedTarget(request.Targets, node.NodeID)
 			if !ok {
 				continue
 			}
@@ -70,12 +76,12 @@ func targetOrdinals(
 			continue
 		}
 		if node.Roles&gateway.NodeRoleStorage == 0 || node.Lifecycle == gateway.NodeDraining || node.Lifecycle == gateway.NodeDecommissioned {
-			if len(requested) != 0 {
+			if hasRequested {
 				plan.addBlocker(PlacementBlocker{Code: BlockerInvalidLifecycle, Detail: "target is not a live storage node", Node: node.NodeID, Revision: node.Revision})
 			}
 			continue
 		}
-		if len(requested) != 0 && node.Lifecycle != gateway.NodeActive {
+		if hasRequested && node.Lifecycle != gateway.NodeActive {
 			plan.addBlocker(PlacementBlocker{Code: BlockerInvalidLifecycle, Detail: "target must be Active before enrollment reservation", Node: node.NodeID, Revision: node.Revision})
 			continue
 		}
@@ -91,12 +97,12 @@ func targetOrdinals(
 			// non-empty after an earlier wave of the same durable intent; its
 			// identity and revision are still checked above and hard capacity
 			// admission below applies to every subsequent copy.
-			freshPhysical := residents[node.NodeID] == 0 && zeroCapacityVector(node.Used)
+			freshPhysical := residentCount(residents, node.NodeID) == 0 && zeroCapacityVector(node.Used)
 			if freshPhysical && (node.ActiveReceives != 0 || node.MigrationUsed != 0) {
 				plan.addBlocker(PlacementBlocker{Code: BlockerTargetNotEmpty, Detail: "scale-out target has active work before first enrollment", Node: node.NodeID, Revision: node.Revision})
 				continue
 			}
-			if len(requested) == 0 && !freshPhysical {
+			if !hasRequested && !freshPhysical {
 				plan.addBlocker(PlacementBlocker{Code: BlockerTargetNotEmpty, Detail: "scale-out target must be an empty active storage node", Node: node.NodeID, Revision: node.Revision})
 				continue
 			}
@@ -105,7 +111,7 @@ func targetOrdinals(
 				continue
 			}
 		}
-		if _, ok := byIdentity[nodeIdentity{node: node.NodeID, incarnation: node.Incarnation}]; ok {
+		if _, ok := byIdentity.lookup(node.NodeID, node.Incarnation); ok {
 			result = append(result, index)
 		}
 	}
@@ -124,17 +130,16 @@ func latestNodeRevision(nodes []gateway.NodeRecord, nodeID rafttransport.NodeID)
 
 func (candidate *placementCandidate) resolveSourceNode(
 	nodes []gateway.NodeRecord,
-	byIdentity map[nodeIdentity]int,
-	nodeIDs map[rafttransport.NodeID]struct{},
+	byIdentity nodeLookup,
 	generation uint64,
 	request gateway.ScalingIntentRequest,
 	plan *PlacementPlan,
 ) (int, bool) {
-	index, found := byIdentity[nodeIdentity{node: candidate.replica.Node, incarnation: candidate.replica.NodeIncarnation}]
+	index, found := byIdentity.lookup(candidate.replica.Node, candidate.replica.NodeIncarnation)
 	if !found {
 		code := BlockerMissingNode
 		detail := "route replica has no physical node record"
-		if _, hasNode := nodeIDs[candidate.replica.Node]; hasNode {
+		if byIdentity.hasNode(candidate.replica.Node) {
 			code = BlockerStaleIncarnation
 			detail = "route replica incarnation differs from source node record"
 		}
@@ -220,6 +225,7 @@ func compareCandidates(left, right placementCandidate, kind gateway.ScalingKind)
 func (candidate *placementCandidate) chooseTarget(
 	targets []int,
 	nodes []gateway.NodeRecord,
+	byIdentity nodeLookup,
 	state *placementState,
 	request gateway.ScalingIntentRequest,
 	policy PlacementPolicy,
@@ -245,7 +251,7 @@ func (candidate *placementCandidate) chooseTarget(
 			return
 		}
 		if policy.DistinctFailureDomains {
-			if ok, stale := candidate.targetDomainAvailable(node, nodes); !ok && !stale {
+			if ok, stale := candidate.targetDomainAvailable(node, nodes, byIdentity); !ok && !stale {
 				noteConstraint(BlockerFailureDomain, "target failure domain is already used by another replica", node)
 				return
 			}
@@ -296,7 +302,7 @@ func (candidate *placementCandidate) chooseTarget(
 			noteFirst(blocker)
 			continue
 		}
-		if _, duplicate := state.groupTargets[groupNodeKey{group: candidate.route.Group, node: target}]; duplicate {
+		if state.hasGroupTarget(candidate.route.Group, target) {
 			noteRefusal(target)
 			noteFirst(PlacementBlocker{Code: BlockerConcurrentGroup, Detail: "target already selected for this group"})
 			continue
@@ -317,7 +323,7 @@ func (candidate *placementCandidate) chooseTarget(
 			continue
 		}
 		if policy.DistinctFailureDomains {
-			ok, stale := candidate.targetDomainAvailable(node, nodes)
+			ok, stale := candidate.targetDomainAvailable(node, nodes, byIdentity)
 			if !ok {
 				if stale {
 					sawOther = true
@@ -379,19 +385,13 @@ func (candidate *placementCandidate) chooseTarget(
 	return -1, firstBlocker, settled
 }
 
-func (candidate *placementCandidate) targetDomainAvailable(target *gateway.NodeRecord, nodes []gateway.NodeRecord) (bool, bool) {
+func (candidate *placementCandidate) targetDomainAvailable(target *gateway.NodeRecord, nodes []gateway.NodeRecord, byIdentity nodeLookup) (bool, bool) {
 	for index, replica := range candidate.route.Replicas {
 		if uint8(index) == candidate.ordinal {
 			continue
 		}
-		nodeIndex := -1
-		for candidateIndex := range nodes {
-			if nodes[candidateIndex].NodeID == replica.Node && nodes[candidateIndex].Incarnation == replica.NodeIncarnation {
-				nodeIndex = candidateIndex
-				break
-			}
-		}
-		if nodeIndex < 0 {
+		nodeIndex, found := byIdentity.lookup(replica.Node, replica.NodeIncarnation)
+		if !found {
 			return false, true
 		}
 		if nodes[nodeIndex].FailureDomain == target.FailureDomain {

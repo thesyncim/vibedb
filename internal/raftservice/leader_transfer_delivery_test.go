@@ -347,7 +347,6 @@ func newOwnerTransferFixture(groupCount int, membership bool) *ownerTransferFixt
 		pendingReads:         make(map[[16]byte]*readDelivery),
 		sharedBarrierWaiters: make(map[[16]byte][]*readDelivery),
 		inflightBarrier:      make(map[raftmember.GroupKey]sharedReadBarrier),
-		pendingTransfers:     make(map[raftmember.GroupKey]*pendingLeaderTransfer),
 		transferNotify:       make(chan struct{}, 1),
 	}
 	if membership {

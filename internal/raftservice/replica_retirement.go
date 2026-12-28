@@ -149,7 +149,7 @@ func (owner *Owner) validateProvenReplicaRetirement(request ownerRequest, member
 	}
 	// A removed replica can campaign into a higher isolated term. That cannot
 	// reverse a committed removal and must not block its durable local fence.
-	if owner.pendingTransfers[request.group] != nil {
+	if owner.getPendingTransfer(request.group) != nil {
 		return multiraft.ErrGroupBusy
 	}
 	return nil

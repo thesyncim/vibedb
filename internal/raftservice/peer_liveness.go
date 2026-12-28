@@ -1,6 +1,8 @@
 package raftservice
 
 import (
+	"bytes"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,19 +82,31 @@ type peerEntry struct {
 }
 
 // peerTable is an immutable copy-on-write snapshot of known peers. Small
-// clusters (<= 32 peers) use a flat slice to skip map hashing on every frame;
-// larger clusters fall back to byNode.
+// clusters (<= 32 peers) use a flat slice; larger clusters use a sorted slice
+// with binary search, eliminating Go map hashing on every frame.
 type peerTable struct {
 	flat   []peerEntry
-	byNode map[rafttransport.NodeID]*peerSeen
+	sorted bool
 }
 
 func (t *peerTable) lookup(node rafttransport.NodeID) *peerSeen {
 	if t == nil {
 		return nil
 	}
-	if t.byNode != nil {
-		return t.byNode[node]
+	if t.sorted {
+		lo, hi := 0, len(t.flat)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(t.flat[mid].node[:], node[:]) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(t.flat) && t.flat[lo].node == node {
+			return t.flat[lo].seen
+		}
+		return nil
 	}
 	for i := range t.flat {
 		if t.flat[i].node == node {
@@ -103,18 +117,13 @@ func (t *peerTable) lookup(node rafttransport.NodeID) *peerSeen {
 }
 
 func buildPeerTable(entries []peerEntry) *peerTable {
-	t := &peerTable{}
 	if len(entries) <= maxFlatPeerEntries {
-		t.flat = entries
-		return t
+		return &peerTable{flat: entries}
 	}
-	m := make(map[rafttransport.NodeID]*peerSeen, len(entries))
-	for i := range entries {
-		m[entries[i].node] = entries[i].seen
-	}
-	t.flat = entries
-	t.byNode = m
-	return t
+	slices.SortFunc(entries, func(a, b peerEntry) int {
+		return bytes.Compare(a.node[:], b.node[:])
+	})
+	return &peerTable{flat: entries, sorted: true}
 }
 
 // peerLiveness is one node's view of its peers' liveness. Every inbound frame
@@ -305,10 +314,17 @@ func (liveness *peerLiveness) notify(node rafttransport.NodeID, kind nodeWakeKin
 type nodeWakeSet struct {
 	mu       sync.Mutex
 	resolver memberNodeResolver
-	led      map[rafttransport.NodeID]struct{}
-	member   map[rafttransport.NodeID]struct{}
-	spareLed map[rafttransport.NodeID]struct{}
-	spareMem map[rafttransport.NodeID]struct{}
+	led      []rafttransport.NodeID
+	member   []rafttransport.NodeID
+	spareLed []rafttransport.NodeID
+	spareMem []rafttransport.NodeID
+}
+
+func addUniqueNodeID(dst []rafttransport.NodeID, node rafttransport.NodeID) []rafttransport.NodeID {
+	if slices.Contains(dst, node) {
+		return dst
+	}
+	return append(dst, node)
 }
 
 func (set *nodeWakeSet) add(node rafttransport.NodeID, kind nodeWakeKind) {
@@ -316,20 +332,14 @@ func (set *nodeWakeSet) add(node rafttransport.NodeID, kind nodeWakeKind) {
 	defer set.mu.Unlock()
 	switch kind {
 	case nodeWakeLed:
-		if set.led == nil {
-			set.led = make(map[rafttransport.NodeID]struct{})
-		}
-		set.led[node] = struct{}{}
+		set.led = addUniqueNodeID(set.led, node)
 	case nodeWakeMember:
-		if set.member == nil {
-			set.member = make(map[rafttransport.NodeID]struct{})
-		}
-		set.member[node] = struct{}{}
+		set.member = addUniqueNodeID(set.member, node)
 	}
 }
 
 // take detaches the pending sets. The caller returns them with release.
-func (set *nodeWakeSet) take() (led, member map[rafttransport.NodeID]struct{}, resolver memberNodeResolver) {
+func (set *nodeWakeSet) take() (led, member []rafttransport.NodeID, resolver memberNodeResolver) {
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	led, member = set.led, set.member
@@ -338,9 +348,9 @@ func (set *nodeWakeSet) take() (led, member map[rafttransport.NodeID]struct{}, r
 	return led, member, set.resolver
 }
 
-func (set *nodeWakeSet) release(led, member map[rafttransport.NodeID]struct{}) {
-	clear(led)
-	clear(member)
+func (set *nodeWakeSet) release(led, member []rafttransport.NodeID) {
+	led = led[:0]
+	member = member[:0]
 	set.mu.Lock()
 	set.spareLed, set.spareMem = led, member
 	set.mu.Unlock()
@@ -351,7 +361,7 @@ func (set *nodeWakeSet) release(led, member map[rafttransport.NodeID]struct{}) {
 // so does every group whose leader or member cannot be mapped to a node.
 func nodeWakeMatch(
 	resolver memberNodeResolver,
-	led, member map[rafttransport.NodeID]struct{},
+	led, member []rafttransport.NodeID,
 ) multiraft.QuiescentMatch {
 	return func(key raftmember.GroupKey, leader uint64, conf *pb.ConfState) bool {
 		if resolver == nil {
@@ -362,7 +372,7 @@ func nodeWakeMatch(
 			if err != nil {
 				return true
 			}
-			if _, ok := led[node]; ok {
+			if slices.Contains(led, node) {
 				return true
 			}
 		}
@@ -376,7 +386,7 @@ func nodeWakeMatch(
 					if err != nil {
 						return true
 					}
-					if _, ok := member[node]; ok {
+					if slices.Contains(member, node) {
 						return true
 					}
 				}

@@ -4,7 +4,6 @@
 package scaling
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -205,7 +204,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		policy = DefaultPlacementPolicy()
 	}
 
-	nodes, nodeByIdentity, nodeIDs, nodeOrder, err := prepareNodes(input.Nodes)
+	nodes, nodeByIdentity, nodeOrder, err := prepareNodes(input.Nodes)
 	if err != nil {
 		return PlacementPlan{}, err
 	}
@@ -213,7 +212,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	if err != nil {
 		return PlacementPlan{}, err
 	}
-	intents, err := prepareIntents(input.InFlight)
+	activeIntents, err := prepareIntents(input.InFlight)
 	if err != nil {
 		return PlacementPlan{}, err
 	}
@@ -223,7 +222,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		ExpectedCatalogGeneration: generation,
 	}
 	if input.Request.Kind == gateway.ScalingScaleIn || input.Request.Kind == gateway.ScalingDecommission {
-		if !prepareDrain(input.Request.Drain, nodes, nodeByIdentity, nodeIDs, generation, &plan) {
+		if !prepareDrain(input.Request.Drain, nodes, nodeByIdentity, generation, &plan) {
 			plan.State = PlacementBlocked
 			return plan, nil
 		}
@@ -236,19 +235,49 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	if routeCount > MaxPlacementGroups {
 		return PlacementPlan{}, ErrPlacementBound
 	}
-	candidates := make([]placementCandidate, 0, min(routeCount, MaxPlacementGroups))
-	residents := make(map[rafttransport.NodeID]uint32, len(nodes))
-	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	var candidateStack [48]placementCandidate
+	var candidates []placementCandidate
+	if routeCount*gateway.ServingReplicaCount <= len(candidateStack) {
+		candidates = candidateStack[:0]
+	} else {
+		candidates = make([]placementCandidate, 0, routeCount*gateway.ServingReplicaCount)
+	}
+	var residentStack [16]nodeResidentCount
+	var residents []nodeResidentCount
+	if len(nodes) <= len(residentStack) {
+		residents = residentStack[:0]
+	} else {
+		residents = make([]nodeResidentCount, 0, len(nodes))
+	}
+	var replicaStack [16 * gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	var allReplicas []gateway.ReplicatedEndpoint
+	if routeCount <= 16 {
+		allReplicas = replicaStack[:0]
+	} else {
+		allReplicas = make([]gateway.ReplicatedEndpoint, 0, routeCount*gateway.ServingReplicaCount)
+	}
 	for routeIndex := 0; routeIndex < routeCount; routeIndex++ {
-		route, ok := snapshot.ReplicatedRouteAt(routeIndex, replicas[:0])
+		startRep := len(allReplicas)
+		route, ok := snapshot.ReplicatedRouteAt(routeIndex, allReplicas[startRep:])
 		if !ok || route.Group == (raftmember.GroupKey{}) || route.Distribution == "" ||
 			route.Shard == "" || len(route.Replicas) != gateway.ServingReplicaCount {
 			return PlacementPlan{}, fmt.Errorf("%w: invalid route at ordinal %d", ErrInvalidPlacementInput, routeIndex)
 		}
-		// ReplicatedRouteAt borrows the caller-provided replica workspace. A
-		// candidate retains its route until all waves and target checks finish,
-		// so detach this fixed three-element slice before the next route call.
-		route.Replicas = slices.Clone(route.Replicas)
+		if startRep+gateway.ServingReplicaCount <= cap(allReplicas) {
+			allReplicas = allReplicas[:startRep+gateway.ServingReplicaCount]
+			// ReplicatedRouteAt writes into the slice passed in; slice it to
+			// retain only this route's three endpoints without per-route allocs.
+			if len(route.Replicas) == gateway.ServingReplicaCount && &route.Replicas[0] == &allReplicas[startRep] {
+				route.Replicas = allReplicas[startRep : startRep+gateway.ServingReplicaCount]
+			} else {
+				copy(allReplicas[startRep:startRep+gateway.ServingReplicaCount], route.Replicas)
+				route.Replicas = allReplicas[startRep : startRep+gateway.ServingReplicaCount]
+			}
+		} else {
+			detached := make([]gateway.ReplicatedEndpoint, gateway.ServingReplicaCount)
+			copy(detached, route.Replicas)
+			route.Replicas = detached
+		}
 		for ordinal, replica := range route.Replicas {
 			if replica.Member == 0 || replica.Node == (rafttransport.NodeID{}) ||
 				replica.NodeIncarnation == 0 || replica.StoreID == ([16]byte{}) ||
@@ -262,7 +291,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 					return PlacementPlan{}, fmt.Errorf("%w: route %d repeats a physical node", ErrInvalidPlacementInput, routeIndex)
 				}
 			}
-			residents[replica.Node]++
+			residents = addResident(residents, replica.Node)
 			if input.Request.Kind == gateway.ScalingScaleIn || input.Request.Kind == gateway.ScalingDecommission {
 				if replica.Node != input.Request.Drain.NodeID {
 					continue
@@ -278,7 +307,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 					continue
 				}
 			}
-			demand, evidenceOK := demandByKey[demandKey{group: route.Group, ordinal: uint8(ordinal)}]
+			demand, evidenceOK := demandByKey.lookup(input.Demands, route.Group, uint8(ordinal))
 			candidates = append(candidates, placementCandidate{
 				route: route, replica: replica, ordinal: uint8(ordinal),
 				demand: demand.Demand, migrationBytes: demand.MigrationBytes, demandOK: evidenceOK,
@@ -294,7 +323,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	// The route inventory is authoritative; node records are only eligibility
 	// and capacity evidence. Prepare an ordered target list once so every
 	// candidate sees exactly the same deterministic target order.
-	targets := targetOrdinals(input.Request, nodes, nodeByIdentity, nodeIDs, nodeOrder, generation, residents, &plan)
+	targets := targetOrdinals(input.Request, nodes, nodeByIdentity, nodeOrder, generation, residents, &plan)
 	if len(targets) == 0 {
 		plan.addBlocker(PlacementBlocker{
 			Code: BlockerNoTarget, Detail: "no current-generation storage node is eligible for this scaling mode",
@@ -309,7 +338,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	}
 	if input.Request.Kind == gateway.ScalingScaleOut {
 		for _, target := range targets {
-			budgets[target].freshScaleOut = residents[nodes[target].NodeID] == 0 &&
+			budgets[target].freshScaleOut = residentCount(residents, nodes[target].NodeID) == 0 &&
 				zeroCapacityVector(nodes[target].Used) && nodes[target].ActiveReceives == 0 &&
 				nodes[target].MigrationUsed == 0
 		}
@@ -318,7 +347,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	for index := range candidates {
 		candidate := &candidates[index]
 		candidate.sourceNode, candidate.sourceOK = candidate.resolveSourceNode(
-			nodes, nodeByIdentity, nodeIDs, generation, input.Request, &plan,
+			nodes, nodeByIdentity, generation, input.Request, &plan,
 		)
 		if candidate.sourceOK {
 			candidate.initialPressure, candidate.initialRelief = candidate.initialSourcePressure(nodes[candidate.sourceNode])
@@ -329,43 +358,22 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	})
 
 	state := placementState{
-		budgets:      budgets,
-		groups:       make(map[raftmember.GroupKey]struct{}, len(input.InFlight)),
-		groupTargets: make(map[groupNodeKey]struct{}, len(input.InFlight)),
+		budgets: budgets,
 	}
-	activeIntents := make([]gateway.GroupEnrollmentIntent, 0, len(intents))
-	for _, intent := range intents {
-		activeIntents = append(activeIntents, intent)
-	}
-	slices.SortStableFunc(activeIntents, func(left, right gateway.GroupEnrollmentIntent) int {
-		if order := compareGroups(left.Group, right.Group); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(left.ReplicaOrdinal, right.ReplicaOrdinal); order != 0 {
-			return order
-		}
-		if order := bytes.Compare(left.Target.Node[:], right.Target.Node[:]); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(left.Target.NodeIncarnation, right.Target.NodeIncarnation); order != 0 {
-			return order
-		}
-		return bytes.Compare(left.IntentID[:], right.IntentID[:])
-	})
 	for _, intent := range activeIntents {
 		group := intent.Group
-		state.groups[group] = struct{}{}
+		state.addGroup(group)
 		// A durable enrollment occupies its source slot even when its target
 		// fence is stale or missing. Invalid target evidence prevents another
 		// receive there; it does not cancel the enrollment's source work.
-		sourceIndex, sourceFound := nodeByIdentity[nodeIdentity{node: intent.Source.Node, incarnation: intent.Source.NodeIncarnation}]
+		sourceIndex, sourceFound := nodeByIdentity.lookup(intent.Source.Node, intent.Source.NodeIncarnation)
 		if sourceFound {
 			state.budgets[sourceIndex].sourceMoves++
 		}
-		targetIndex, ok := nodeByIdentity[nodeIdentity{node: intent.Target.Node, incarnation: intent.Target.NodeIncarnation}]
+		targetIndex, ok := nodeByIdentity.lookup(intent.Target.Node, intent.Target.NodeIncarnation)
 		if !ok {
 			code := BlockerMissingNode
-			if _, hasNode := nodeIDs[intent.Target.Node]; hasNode {
+			if nodeByIdentity.hasNode(intent.Target.Node) {
 				code = BlockerStaleIncarnation
 			}
 			plan.addBlocker(PlacementBlocker{
@@ -417,7 +425,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		}
 		if !sourceFound {
 			code := BlockerMissingNode
-			if _, hasNode := nodeIDs[intent.Source.Node]; hasNode {
+			if nodeByIdentity.hasNode(intent.Source.Node) {
 				code = BlockerStaleIncarnation
 			}
 			invalidateTarget(PlacementBlocker{
@@ -428,7 +436,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			})
 			continue
 		}
-		demand, demandOK := demandByKey[demandKey{group: intent.Group, ordinal: intent.ReplicaOrdinal}]
+		demand, demandOK := demandByKey.lookup(input.Demands, intent.Group, intent.ReplicaOrdinal)
 		if !demandOK {
 			invalidateTarget(PlacementBlocker{
 				Code: BlockerCapacityEvidence, Detail: "in-flight enrollment has no generation-fenced storage and migration measurement",
@@ -439,7 +447,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			continue
 		}
 		state.budgets[targetIndex].targetMoves++
-		state.groupTargets[groupNodeKey{group: intent.Group, node: targetIndex}] = struct{}{}
+		state.addGroupTarget(intent.Group, targetIndex)
 		if ok, reason := state.reserveInFlight(targetIndex, targetNode, demand.Demand, demand.MigrationBytes); !ok {
 			invalidateTarget(PlacementBlocker{
 				Code: reason, Detail: "in-flight reservation exceeds a hard target bound",
@@ -483,7 +491,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			scaleOutTargetsSatisfied(candidate.route, input.Request.Targets) {
 			continue
 		}
-		if _, found := state.groups[candidate.route.Group]; found {
+		if state.hasGroup(candidate.route.Group) {
 			plan.addCandidateBlocker(candidate, PlacementBlocker{
 				Code: BlockerConcurrentGroup, Detail: "group already has an in-flight or selected enrollment",
 			})
@@ -496,7 +504,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 				continue
 			}
 		}
-		selected, blocker, settled := candidate.chooseTarget(targets, nodes, &state, input.Request, policy)
+		selected, blocker, settled := candidate.chooseTarget(targets, nodes, nodeByIdentity, &state, input.Request, policy)
 		if blocker.Code != "" {
 			if blocker.Code != BlockerNoImprovement && settled.Code != "" &&
 				settledByConstraint(input.Request.Kind, settled.Code) {
@@ -557,8 +565,8 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			// the same improving objective as an activated target.
 			state.budgets[selected].freshScaleOut = false
 		}
-		state.groups[candidate.route.Group] = struct{}{}
-		state.groupTargets[groupNodeKey{group: candidate.route.Group, node: selected}] = struct{}{}
+		state.addGroup(candidate.route.Group)
+		state.addGroupTarget(candidate.route.Group, selected)
 	}
 	if len(plan.Moves) != 0 {
 		plan.State = PlacementMoves
