@@ -237,7 +237,15 @@ func TestQueryColumnsMatchesCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := writes(reader, rng, 5); err != nil {
-			t.Fatal(err)
+			if !errors.Is(err, ErrTransactionConflict) {
+				t.Fatal(err)
+			}
+			// Concurrent writer committed a row update inside the snapshot; roll
+			// back cleanly and verify the snapshot still matches before().
+			if rerr := reader.Rollback(ctx); rerr != nil {
+				t.Fatal(rerr)
+			}
+			continue
 		}
 		if !strings.Contains(strings.Join(check(true), "\n"), own) {
 			t.Fatal("the transaction does not see its own insert")

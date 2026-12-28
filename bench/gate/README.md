@@ -27,7 +27,8 @@ rows marked FAIL above.`
 
 ## Pass rules and exit codes
 
-The gate takes the smallest value of each metric across three runs.
+The gate takes the smallest value of each metric across three runs with
+`-cpu=1` (preventing per-P `sync.Pool` shard cold-miss noise across Ps).
 This reduces noise from runtime allocations and can miss occasional
 allocations. Inspect raw batch totals separately for those. Measure
 latency in a separate run.

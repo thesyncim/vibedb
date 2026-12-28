@@ -267,12 +267,15 @@ func benchExperiment() string {
 // goTestBench runs one benchmark group and returns its stdout. It fixes
 // -run '^$' (no tests), -count=measurements (an explicit count also disables
 // result caching), and -benchmem (so B/op and allocs/op are always present).
+// It pins -cpu=1 so per-P sync.Pool caches stay deterministic instead of
+// triggering extra cold refills when iterations migrate across Ps.
 func goTestBench(dir, pkg, pattern, benchtime string) (string, error) {
 	cmd := exec.Command("go", "test",
 		"-run", "^$",
 		"-bench", pattern,
 		"-benchmem",
 		"-benchtime", benchtime,
+		"-cpu=1",
 		"-count="+strconv.Itoa(measurements),
 		pkg,
 	)

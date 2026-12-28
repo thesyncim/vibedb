@@ -19,5 +19,6 @@ func sumVisible(values []uint64) uint64 {
 	}
 	var lanes [4]uint64
 	a.Add(b).Add(c.Add(d)).Store(lanes[:])
+	archsimd.ClearAVXUpperBits()
 	return lanes[0] + lanes[1] + lanes[2] + lanes[3] + sumVisibleScalar(values[i:])
 }

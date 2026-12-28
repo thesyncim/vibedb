@@ -26,6 +26,7 @@ func andAny(dst, src *[ChunkWords]uint64) bool {
 	}
 	var lanes [4]uint64
 	a.Or(b).Store(lanes[:])
+	archsimd.ClearAVXUpperBits()
 	return lanes[0]|lanes[1]|lanes[2]|lanes[3] != 0
 }
 
@@ -44,6 +45,7 @@ func andNot(dst, src *[ChunkWords]uint64) {
 		x3 := archsimd.LoadUint64x4(dst[i+12:]).AndNot(archsimd.LoadUint64x4(src[i+12:]))
 		x3.Store(dst[i+12:])
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func orWords(dst, src []uint64) {
@@ -58,5 +60,6 @@ func orWords(dst, src []uint64) {
 		x1 := archsimd.LoadUint64x4(dst[i+4:]).Or(archsimd.LoadUint64x4(src[i+4:]))
 		x1.Store(dst[i+4:])
 	}
+	archsimd.ClearAVXUpperBits()
 	orWordsScalar(dst[i:], src[i:])
 }

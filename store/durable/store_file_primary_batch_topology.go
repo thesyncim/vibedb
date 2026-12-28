@@ -392,6 +392,7 @@ func (c *Table) planTopologyFloors(
 ) (floorPlan topologyFloors, fitSingle bool, err error) {
 	if target.cut != nil {
 		floorPlan.floors = target.cut.floors
+		floorPlan.floors[0] = rows.currentLeaves[rows.sourceIndex].fence
 		return floorPlan, false, nil
 	}
 	var cuts, unionKeys [][]byte
