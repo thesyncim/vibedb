@@ -388,6 +388,17 @@ type sidecarTableSpan struct {
 	flags uint8
 }
 
+// sidecarEntrySlice is a zero-alloc read-only view over one table's sidecar
+// entries inside a sidecarRegistrySnap, backed by a pointer-free []uint32
+// index slice into snap.all.
+type sidecarEntrySlice[E any] struct {
+	all []sidecarEntryRec[E]
+	ids []uint32
+}
+
+func (v sidecarEntrySlice[E]) len() int    { return len(v.ids) }
+func (v sidecarEntrySlice[E]) at(i int) *E { return v.all[v.ids[i]].entry }
+
 // sidecarRegistrySnap is an immutable RCU snapshot backed by flat slices and
 // lazy pointer-free bytemap tables (created only past sidecarIndexThreshold).
 type sidecarRegistrySnap[E any] struct {
@@ -395,7 +406,7 @@ type sidecarRegistrySnap[E any] struct {
 	tableIdx *bytemap.Table[uint32]
 	all      []sidecarEntryRec[E]
 	tables   []sidecarTableSpan
-	byTable  []*E
+	byTable  []uint32
 }
 
 func (s *sidecarRegistrySnap[E]) findName(key string) *E {
@@ -434,28 +445,28 @@ func (s *sidecarRegistrySnap[E]) findTable(table string) *sidecarTableSpan {
 	return nil
 }
 
-func (s *sidecarRegistrySnap[E]) tableEntries(table string) []*E {
+func (s *sidecarRegistrySnap[E]) tableEntries(table string) sidecarEntrySlice[E] {
 	sp := s.findTable(table)
 	if sp == nil {
-		return nil
+		return sidecarEntrySlice[E]{}
 	}
-	return s.byTable[sp.start : sp.start+sp.len : sp.start+sp.len]
+	return sidecarEntrySlice[E]{all: s.all, ids: s.byTable[sp.start : sp.start+sp.len : sp.start+sp.len]}
 }
 
-func (s *sidecarRegistrySnap[E]) flaggedTableEntries(table string) []*E {
+func (s *sidecarRegistrySnap[E]) flaggedTableEntries(table string) sidecarEntrySlice[E] {
 	sp := s.findTable(table)
 	if sp == nil || sp.split == 0 {
-		return nil
+		return sidecarEntrySlice[E]{}
 	}
-	return s.byTable[sp.start : sp.start+sp.split : sp.start+sp.split]
+	return sidecarEntrySlice[E]{all: s.all, ids: s.byTable[sp.start : sp.start+sp.split : sp.start+sp.split]}
 }
 
-func (s *sidecarRegistrySnap[E]) unflaggedTableEntries(table string) []*E {
+func (s *sidecarRegistrySnap[E]) unflaggedTableEntries(table string) sidecarEntrySlice[E] {
 	sp := s.findTable(table)
 	if sp == nil || sp.split == sp.len {
-		return nil
+		return sidecarEntrySlice[E]{}
 	}
-	return s.byTable[sp.start+sp.split : sp.start+sp.len : sp.start+sp.len]
+	return sidecarEntrySlice[E]{all: s.all, ids: s.byTable[sp.start+sp.split : sp.start+sp.len : sp.start+sp.len]}
 }
 
 // sidecarRegistry stores sidecar index entries in one flat slice with an atomic
@@ -520,7 +531,7 @@ func (r *sidecarRegistry[E]) publishLocked() {
 			sp.split++
 		}
 	}
-	byTable := make([]*E, len(all))
+	byTable := make([]uint32, len(all))
 	var cursor uint32
 	for i := range tables {
 		sp := &tables[i]
@@ -538,10 +549,10 @@ func (r *sidecarRegistry[E]) publishLocked() {
 		rec := &all[i]
 		ti := findSpan(rec.table)
 		if rec.flags&1 != 0 {
-			byTable[flaggedCursor[ti]] = rec.entry
+			byTable[flaggedCursor[ti]] = uint32(i)
 			flaggedCursor[ti]++
 		} else {
-			byTable[unflaggedCursor[ti]] = rec.entry
+			byTable[unflaggedCursor[ti]] = uint32(i)
 			unflaggedCursor[ti]++
 		}
 	}
@@ -575,11 +586,11 @@ func (r *sidecarRegistry[E]) findLocked(key string) (*E, bool) {
 	return nil, false
 }
 
-func (r *sidecarRegistry[E]) tableEntriesLocked(table string) []*E {
+func (r *sidecarRegistry[E]) tableEntriesLocked(table string) sidecarEntrySlice[E] {
 	if snap := r.snap.Load(); snap != nil {
 		return snap.tableEntries(table)
 	}
-	return nil
+	return sidecarEntrySlice[E]{}
 }
 
 func (r *sidecarRegistry[E]) addLocked(key, table string, flags uint8, e *E) {

@@ -102,9 +102,9 @@ type CompiledFunc struct {
 	constInts       []int64
 	constFloats     []float64
 	constBytes      [][]byte
-	regexes         []*compiledRegex
+	regexes         []compiledRegex
 	userCalls       []userCallRef
-	defaults        []*CompiledFunc
+	defaults        []CompiledFunc
 	numLocals       int
 	minArgs         int
 	maxArgs         int

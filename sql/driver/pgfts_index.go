@@ -96,9 +96,9 @@ func (r *pgftsRegistry) hasTableIndexes(tableName string) bool {
 	return r.snap.Load().findTable(tableName) != nil
 }
 
-func (r *pgftsRegistry) tableEntries(tableName string) []*pgftsIndexEntry {
+func (r *pgftsRegistry) tableEntries(tableName string) sidecarEntrySlice[pgftsIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[pgftsIndexEntry]{}
 	}
 	return r.snap.Load().tableEntries(tableName)
 }
@@ -107,7 +107,9 @@ func (r *pgftsRegistry) lookup(tableName, colPath string) *pgftsIndexEntry {
 	if r == nil {
 		return nil
 	}
-	for _, e := range r.snap.Load().tableEntries(tableName) {
+	entries := r.snap.Load().tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.ColumnPath == colPath {
 			return e
 		}
@@ -702,8 +704,9 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key []byte) {
 // pgftsAllColumnsUnchanged reports whether every pgfts index entry on a table
 // sees the exact same raw JSON value in oldDoc and newDoc.
 // Safe without locking entry.mu because entry.colPtr is immutable.
-func pgftsAllColumnsUnchanged(entries []*pgftsIndexEntry, oldDoc, newDoc []byte) bool {
-	for _, e := range entries {
+func pgftsAllColumnsUnchanged(entries sidecarEntrySlice[pgftsIndexEntry], oldDoc, newDoc []byte) bool {
+	for i := range entries.len() {
+		e := entries.at(i)
 		oldVal, oldFound, oldErr := e.colPtr.GetRaw(oldDoc)
 		if oldErr != nil {
 			return false
@@ -726,7 +729,9 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 	if d.pgftsIdx == nil || len(seeds) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			for i := range seeds {
@@ -750,7 +755,9 @@ func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []st
 	if d.pgftsIdx == nil || len(keys) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			for _, k := range keys {
@@ -771,7 +778,9 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 	if d.pgftsIdx == nil || state == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if state.truncated {
 			_ = d.rebuildPGFTSEntryLocked(e, t)
 			e.mu.Lock()
@@ -816,7 +825,9 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, tp *fkTableP
 	if d.pgftsIdx == nil || tp == nil || len(tp.edits) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			for i := range tp.edits {
@@ -859,7 +870,9 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 	if t != nil && t.collection != nil {
 		tableGen = t.collection.Generation()
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.deadDocs = 0
@@ -887,7 +900,8 @@ func (d *database) pgftsOnDropTableLocked(tableName string) {
 		return
 	}
 	entries := d.pgftsIdx.tableEntries(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		d.pgftsIdx.removeEntry(e.meta.Name)
 		_ = os.Remove(e.vftsPath)
 		_ = os.Remove(e.vbp1Path)

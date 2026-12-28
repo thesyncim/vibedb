@@ -269,7 +269,7 @@ func appendExcludePartitionKey(dst []byte, doc []byte, ptrs []vibejson.CompiledP
 	return out, true, nil
 }
 
-func buildExcludeMeta(tableName string, def sqlast.ExcludeConstraintDef, existing []*rangeIndexEntry) (rangeIndexMeta, error) {
+func buildExcludeMeta(tableName string, def sqlast.ExcludeConstraintDef, existing sidecarEntrySlice[rangeIndexEntry]) (rangeIndexMeta, error) {
 	var partCols []string
 	var rangeCol string
 	for _, el := range def.Elements {
@@ -299,8 +299,8 @@ func buildExcludeMeta(tableName string, def sqlast.ExcludeConstraintDef, existin
 		name = base
 		for suffix := 1; ; suffix++ {
 			collision := false
-			for _, ex := range existing {
-				if ex.meta.Name == name {
+			for i := range existing.len() {
+				if existing.at(i).meta.Name == name {
 					collision = true
 					break
 				}
@@ -410,7 +410,8 @@ func (d *database) validateExcludeConstraintsLocked(
 		return nil
 	}
 	entries := d.rangeIdx.tableExcludes(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		if err := e.validateExcludeBatch(seeds, replacedKeys, allowSelfKey); err != nil {
 			return err
 		}
@@ -502,7 +503,8 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 		return nil
 	}
 	entries := d.rangeIdx.tableExcludes(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		// Build set of docIDs masked by tx pending/deleted/truncated state.
 		var maskedDocIDs uint64Set

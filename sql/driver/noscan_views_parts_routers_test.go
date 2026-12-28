@@ -14,30 +14,36 @@ func TestNoscanWASMFuncSnapshotUnified(t *testing.T) {
 		t.Fatal("expected emptyWASMFuncSnapshot singleton")
 	}
 
-	sqlFn := &compiledSQLFunc{name: "shared_fn"}
-	sqlOnly := &compiledSQLFunc{name: "only_sql"}
+	sqlFn := compiledSQLFunc{name: "shared_fn"}
+	sqlOnly := compiledSQLFunc{name: "only_sql"}
 	longName := strings.Repeat("a", 70)
-	longSQL := &compiledSQLFunc{name: longName}
-	wasmFn := &compiledWASMFunc{meta: persistedWASMFunc{Name: "shared_fn"}}
-	wasmOnly := &compiledWASMFunc{meta: persistedWASMFunc{Name: "only_wasm"}}
+	longSQL := compiledSQLFunc{name: longName}
+	wasmFn := compiledWASMFunc{meta: persistedWASMFunc{Name: "shared_fn"}}
+	wasmOnly := compiledWASMFunc{meta: persistedWASMFunc{Name: "only_wasm"}}
 
 	reg := newWASMFuncRegistry()
 	reg.snap.Store(buildWASMFuncSnapshot(
-		[]*compiledWASMFunc{wasmFn, wasmOnly},
-		[]*compiledSQLFunc{sqlFn, sqlOnly, longSQL},
+		[]compiledWASMFunc{wasmFn, wasmOnly},
+		[]compiledSQLFunc{sqlFn, sqlOnly, longSQL},
 	))
 
 	if got := reg.Count(); got != 5 {
 		t.Fatalf("Count()=%d, want 5", got)
 	}
-	if got, ok := reg.LookupCustomFunc("SHARED_FN"); !ok || got != wasmFn {
+	if got, ok := reg.LookupCustomFunc("SHARED_FN"); !ok {
 		t.Fatalf("WASM must win on collision: got (%v, %v)", got, ok)
+	} else if wf, isWASM := got.(*compiledWASMFunc); !isWASM || wf.meta.Name != wasmFn.meta.Name {
+		t.Fatalf("WASM must win on collision: got %T (%v)", got, got)
 	}
-	if got, ok := reg.LookupCustomFunc("Only_SQL"); !ok || got != sqlOnly {
+	if got, ok := reg.LookupCustomFunc("Only_SQL"); !ok {
 		t.Fatalf("SQL lookup mismatch: got (%v, %v)", got, ok)
+	} else if sf, isSQL := got.(*compiledSQLFunc); !isSQL || sf.name != sqlOnly.name {
+		t.Fatalf("SQL lookup mismatch: got %T (%v)", got, got)
 	}
-	if got, ok := reg.LookupCustomFunc(strings.ToUpper(longName)); !ok || got != longSQL {
+	if got, ok := reg.LookupCustomFunc(strings.ToUpper(longName)); !ok {
 		t.Fatalf("long >64B mixed-case lookup mismatch: got (%v, %v)", got, ok)
+	} else if sf, isSQL := got.(*compiledSQLFunc); !isSQL || sf.name != longSQL.name {
+		t.Fatalf("long >64B mixed-case lookup mismatch: got %T (%v)", got, got)
 	}
 	if reg.HasFunc("missing") {
 		t.Fatal("unexpected hit for missing function")

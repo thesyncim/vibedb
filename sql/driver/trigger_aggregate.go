@@ -16,7 +16,7 @@ import (
 type TransitionAggregates struct {
 	joins      transitionJoinRows
 	queries    transitionQueryRows
-	groups     []*transitionGroups
+	groups     []transitionGroups
 	groupBytes int64
 	slots      []transitionValue
 	args       []any
@@ -270,10 +270,10 @@ func (a *TransitionAggregates) emitAggregate(p *triggerProgram, start int, emit 
 	if len(p.fn.GroupBy) == 0 {
 		return p.emitAggregateRow(emit, args, a.values(start, n))
 	}
-	if start >= len(a.groups) || a.groups[start] == nil {
+	if start >= len(a.groups) || !a.groups[start].seeded {
 		return nil
 	}
-	g := a.groups[start]
+	g := &a.groups[start]
 	keys := g.keys
 	for off := 0; off < len(g.values); off += g.width {
 		for i, spec := range p.fn.Aggregates {

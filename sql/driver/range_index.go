@@ -99,16 +99,16 @@ func (r *rangeRegistry) hasExcludes(tableName string) bool {
 	return sp != nil && sp.flags&rangeEntryExclude != 0
 }
 
-func (r *rangeRegistry) tableEntries(tableName string) []*rangeIndexEntry {
+func (r *rangeRegistry) tableEntries(tableName string) sidecarEntrySlice[rangeIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[rangeIndexEntry]{}
 	}
 	return r.snap.Load().tableEntries(tableName)
 }
 
-func (r *rangeRegistry) tableExcludes(tableName string) []*rangeIndexEntry {
+func (r *rangeRegistry) tableExcludes(tableName string) sidecarEntrySlice[rangeIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[rangeIndexEntry]{}
 	}
 	return r.snap.Load().flaggedTableEntries(tableName)
 }
@@ -117,7 +117,9 @@ func (r *rangeRegistry) lookupGiST(tableName, colPath string) *rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	for _, e := range r.snap.Load().unflaggedTableEntries(tableName) {
+	entries := r.snap.Load().unflaggedTableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.RangeColumn == colPath {
 			return e
 		}
@@ -608,7 +610,9 @@ func (d *database) rangeOnPutSeedsLocked(tableName string, t *table, seeds []see
 	if d.rangeIdx == nil || len(seeds) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return
 	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
+	entries := d.rangeIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
@@ -622,7 +626,9 @@ func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
 	if r == nil || !r.hasTableEntries(tableName) {
 		return false
 	}
-	for _, e := range r.tableEntries(tableName) {
+	entries := r.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.WhereSQL != "" {
 			return true
 		}
@@ -642,7 +648,9 @@ func (d *database) rangeOnDeleteKeysLocked(tableName string, t *table, keys []st
 	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return
 	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
+	entries := d.rangeIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
@@ -656,7 +664,9 @@ func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state 
 	if d.rangeIdx == nil || state == nil || !d.rangeIdx.hasTableEntries(tableName) {
 		return
 	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
+	entries := d.rangeIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if state.truncated {
 			_ = d.rebuildRangeEntryLocked(e, t)
 			e.mu.Lock()
@@ -687,7 +697,9 @@ func (d *database) rangeOnFKEditsLocked(tableName string, t *table, tp *fkTableP
 	if d.rangeIdx == nil || tp == nil || len(tp.edits) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return
 	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
+	entries := d.rangeIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range tp.edits {
 			ed := &tp.edits[i]
@@ -714,7 +726,9 @@ func (d *database) rangeOnTruncateTableLocked(tableName string, t *table) {
 	if t != nil && t.collection != nil {
 		tableGen = t.collection.Generation()
 	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
+	entries := d.rangeIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -736,7 +750,8 @@ func (d *database) rangeOnDropTableLocked(tableName string) {
 		return
 	}
 	entries := d.rangeIdx.tableEntries(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		d.rangeIdx.removeByKey(rangeRegistryKey(e.meta))
 		_ = os.Remove(e.vrngPath)
 		_ = os.Remove(e.mapPath)

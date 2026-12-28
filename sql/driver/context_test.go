@@ -439,7 +439,7 @@ func TestReadCommittedCanceledFirstCaptureInstallsNoLazyState(t *testing.T) {
 	transaction.conn.db.mu.RLock()
 	defer transaction.conn.db.mu.RUnlock()
 	for name, table := range transaction.conn.db.tables.all {
-		if len(table.conflicts.active) != 0 {
+		if table.conflicts.activeCount != 0 {
 			t.Fatalf("canceled first capture registered conflict clock for %s", name)
 		}
 	}

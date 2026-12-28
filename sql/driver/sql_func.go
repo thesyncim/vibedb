@@ -282,7 +282,7 @@ func (d *database) sqlFuncsFilePath() string {
 	return filepath.Join(d.dataDir, sqlFunctionsSidecarFilename)
 }
 
-func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []*compiledSQLFunc {
+func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []compiledSQLFunc {
 	if sqlReg == nil || sqlReg.Count() == 0 {
 		return nil
 	}
@@ -290,14 +290,14 @@ func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []*compiledSQLFunc {
 	slices.SortFunc(specs, func(a, b sqlfunc.FuncSpec) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-	out := make([]*compiledSQLFunc, 0, len(specs))
+	out := make([]compiledSQLFunc, 0, len(specs))
 	for i := 0; i < len(specs); {
 		sp := specs[i]
 		j := i + 1
 		for j < len(specs) && specs[j].Name == sp.Name {
 			j++
 		}
-		entry := &compiledSQLFunc{
+		entry := compiledSQLFunc{
 			reg:     sqlReg,
 			name:    sp.Name,
 			retKind: sqlFuncReturnExtKind(sp.ReturnType),

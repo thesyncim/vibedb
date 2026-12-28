@@ -154,7 +154,9 @@ func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key []byte
 	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			if e.meta.ColumnPath == colPath && tsv != nil {
@@ -177,7 +179,9 @@ func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs 
 	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	entries := d.pgftsIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			colPath := e.meta.ColumnPath
@@ -221,7 +225,9 @@ func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+	pgftsEntries := d.pgftsIdx.tableEntries(tableName)
+	for i := range pgftsEntries.len() {
+		e := pgftsEntries.at(i)
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			colPath := e.meta.ColumnPath

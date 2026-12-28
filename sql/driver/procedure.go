@@ -39,11 +39,11 @@ type Procedure struct {
 
 type procedureSnap struct {
 	index      bytemap.Table[uint32]
-	procs      []*Procedure
+	procs      []Procedure
 	generation uint64
 }
 
-func buildProcedureSnap(procs []*Procedure, generation uint64) *procedureSnap {
+func buildProcedureSnap(procs []Procedure, generation uint64) *procedureSnap {
 	if len(procs) == 0 {
 		return &procedureSnap{generation: generation}
 	}
@@ -52,8 +52,8 @@ func buildProcedureSnap(procs []*Procedure, generation uint64) *procedureSnap {
 		generation: generation,
 	}
 	snap.index.Reserve(len(procs))
-	for i, proc := range procs {
-		snap.index.PutString(proc.spec.Name, uint32(i))
+	for i := range procs {
+		snap.index.PutString(procs[i].spec.Name, uint32(i))
 	}
 	return snap
 }
@@ -70,7 +70,7 @@ func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
 			return nil, snap.generation, true
 		}
 		if idx, ok := snap.index.GetString(name); ok {
-			return snap.procs[idx], snap.generation, true
+			return &snap.procs[idx], snap.generation, true
 		}
 		return nil, snap.generation, true
 	}
@@ -204,7 +204,7 @@ func (r *procedureCatalog) load(path string) error {
 	if r.snap.Load() != nil {
 		return nil
 	}
-	var procs []*Procedure
+	var procs []Procedure
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -218,7 +218,7 @@ func (r *procedureCatalog) load(path string) error {
 			if doc.Version != 1 || doc.Procedures == nil {
 				return errors.New("invalid procedure catalog")
 			}
-			procs = make([]*Procedure, 0, len(doc.Procedures))
+			procs = make([]Procedure, 0, len(doc.Procedures))
 			for name, spec := range doc.Procedures {
 				if name != spec.Name {
 					return errors.New("invalid procedure catalog key")
@@ -227,7 +227,7 @@ func (r *procedureCatalog) load(path string) error {
 				if e != nil {
 					return e
 				}
-				procs = append(procs, p)
+				procs = append(procs, *p)
 			}
 		}
 	}
@@ -235,15 +235,15 @@ func (r *procedureCatalog) load(path string) error {
 	return nil
 }
 
-func newImageProcedures(procs []*Procedure) ImageProcedures {
+func newImageProcedures(procs []Procedure) ImageProcedures {
 	definitions := make(ImageProcedures, len(procs))
-	for _, proc := range procs {
-		definitions[proc.spec.Name] = proc.spec
+	for i := range procs {
+		definitions[procs[i].spec.Name] = procs[i].spec
 	}
 	return definitions
 }
 
-func marshalProcedures(procs []*Procedure) ([]byte, error) {
+func marshalProcedures(procs []Procedure) ([]byte, error) {
 	return json.Marshal(procedureFile{Version: 1, Procedures: newImageProcedures(procs)})
 }
 
@@ -288,20 +288,21 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 	if err != nil || !changed {
 		return driver.RowsAffected(0), err
 	}
-	var next []*Procedure
+	var next []Procedure
 	if cur != nil {
-		next = make([]*Procedure, 0, len(cur.procs)+1)
+		next = make([]Procedure, 0, len(cur.procs)+1)
 		next = append(next, cur.procs...)
 	}
 	if compiled != nil {
 		if oldIdx >= 0 {
-			next[oldIdx] = compiled
+			next[oldIdx] = *compiled
 		} else {
-			next = append(next, compiled)
+			next = append(next, *compiled)
 		}
 	} else if oldIdx >= 0 {
 		last := len(next) - 1
 		next[oldIdx] = next[last]
+		next[last] = Procedure{}
 		next = next[:last]
 	}
 	if path != "" {
@@ -355,7 +356,7 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 		if err == nil {
 			if snap := r.snap.Load(); snap != nil {
 				if idx, ok := snap.index.GetString(name); ok {
-					def = snap.procs[idx]
+					def = &snap.procs[idx]
 				}
 				generation = snap.generation
 			}

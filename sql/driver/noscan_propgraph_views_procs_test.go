@@ -197,18 +197,18 @@ func TestNoscanProcedureSnapValueEmbedded(t *testing.T) {
 		t.Fatalf("empty lookup = (%v, %d, %v)", p, gen, ok)
 	}
 
-	p1 := &Procedure{spec: sqlfunc.FuncSpec{Name: "alpha"}}
-	p2 := &Procedure{spec: sqlfunc.FuncSpec{Name: "beta"}}
-	snap := buildProcedureSnap([]*Procedure{p1, p2}, 8)
+	p1 := Procedure{spec: sqlfunc.FuncSpec{Name: "alpha"}}
+	p2 := Procedure{spec: sqlfunc.FuncSpec{Name: "beta"}}
+	snap := buildProcedureSnap([]Procedure{p1, p2}, 8)
 	pc.snap.Store(snap)
-	if p, gen, ok := pc.lookup("alpha"); p != p1 || gen != 8 || !ok {
+	if p, gen, ok := pc.lookup("alpha"); p == nil || p.spec.Name != p1.spec.Name || gen != 8 || !ok {
 		t.Fatalf("alpha lookup = (%v, %d, %v)", p, gen, ok)
 	}
 	if p, gen, ok := pc.lookup("missing"); p != nil || gen != 8 || !ok {
 		t.Fatalf("missing lookup = (%v, %d, %v)", p, gen, ok)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if p, _, ok := pc.lookup("beta"); !ok || p != p2 {
+		if p, _, ok := pc.lookup("beta"); !ok || p == nil || p.spec.Name != p2.spec.Name {
 			t.Fatal("beta mismatch")
 		}
 	}); allocs != 0 {
@@ -252,9 +252,9 @@ func BenchmarkFirstDependentViewLocked(b *testing.B) {
 }
 
 func BenchmarkBuildProcedureSnap(b *testing.B) {
-	entries := make([]*Procedure, 16)
+	entries := make([]Procedure, 16)
 	for i := range 16 {
-		entries[i] = &Procedure{spec: sqlfunc.FuncSpec{Name: fmt.Sprintf("proc_%02d", i)}}
+		entries[i] = Procedure{spec: sqlfunc.FuncSpec{Name: fmt.Sprintf("proc_%02d", i)}}
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

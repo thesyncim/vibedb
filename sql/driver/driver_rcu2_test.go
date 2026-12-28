@@ -19,8 +19,8 @@ func TestDriverRCU2ZeroAllocs(t *testing.T) {
 	var emptyDB database
 
 	var pc procedureCatalog
-	proc := &Procedure{spec: sqlfunc.FuncSpec{Name: "do_work"}}
-	pc.snap.Store(buildProcedureSnap([]*Procedure{proc}, 1))
+	proc := Procedure{spec: sqlfunc.FuncSpec{Name: "do_work"}}
+	pc.snap.Store(buildProcedureSnap([]Procedure{proc}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -41,16 +41,16 @@ func TestDriverRCU2ZeroAllocs(t *testing.T) {
 			t.Fatal("empty sequence hit")
 		}
 		gotProc, gen, ok := pc.lookup("do_work")
-		if !ok || gen != 1 || gotProc != proc {
+		if !ok || gen != 1 || gotProc == nil || gotProc.spec.Name != proc.spec.Name {
 			t.Fatalf("procedure lookup mismatch: ok=%v gen=%d", ok, gen)
 		}
-		if !tr.hasIndexName("idx_docs_trgm") || !tr.hasTableIndexes("docs") || len(tr.tableEntries("docs")) != 1 || tr.lookup("docs", "/body") != te {
+		if !tr.hasIndexName("idx_docs_trgm") || !tr.hasTableIndexes("docs") || tr.tableEntries("docs").len() != 1 || tr.lookup("docs", "/body") != te {
 			t.Fatal("trgm lookup mismatch")
 		}
 		if emptyTR.hasTableIndexes("docs") {
 			t.Fatal("empty trgm hit")
 		}
-		if !sr.hasIndexName("idx_docs_sparse") || !sr.hasTableIndexes("docs") || len(sr.tableEntries("docs")) != 1 || sr.lookup("docs", "/vec") != se {
+		if !sr.hasIndexName("idx_docs_sparse") || !sr.hasTableIndexes("docs") || sr.tableEntries("docs").len() != 1 || sr.lookup("docs", "/vec") != se {
 			t.Fatal("sparse lookup mismatch")
 		}
 		if emptySR.hasTableIndexes("docs") {
@@ -67,7 +67,7 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 		Start: 1, Increment: 1, MinValue: 1, MaxValue: 1_000_000, Cache: 1,
 	})
 	var pc procedureCatalog
-	pc.snap.Store(buildProcedureSnap([]*Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}, 1))
+	pc.snap.Store(buildProcedureSnap([]Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -97,7 +97,7 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 		})
 		_ = db.retireSequences([]string{"s0"})
 
-		next := []*Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}
+		next := []Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}
 		pc.mu.Lock()
 		nextGen := pc.generation.Load() + 1
 		pc.snap.Store(buildProcedureSnap(next, nextGen))
@@ -124,7 +124,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 	var pc procedureCatalog
 	legacyProc := &Procedure{spec: sqlfunc.FuncSpec{Name: "do_work"}}
 	legacyProcs := map[string]*Procedure{"do_work": legacyProc}
-	pc.snap.Store(buildProcedureSnap([]*Procedure{legacyProc}, 1))
+	pc.snap.Store(buildProcedureSnap([]Procedure{*legacyProc}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -214,7 +214,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				tr.mu.RLock()
-				sink += len(tr.tableEntriesLocked("docs"))
+				sink += tr.tableEntriesLocked("docs").len()
 				tr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -230,7 +230,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				sink += len(tr.tableEntries("docs"))
+				sink += tr.tableEntries("docs").len()
 			}
 			if iters > 0 && sink == 0 {
 				b.Fatal("empty sink")
@@ -246,7 +246,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				sr.mu.RLock()
-				sink += len(sr.tableEntriesLocked("docs"))
+				sink += sr.tableEntriesLocked("docs").len()
 				sr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -262,7 +262,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				sink += len(sr.tableEntries("docs"))
+				sink += sr.tableEntries("docs").len()
 			}
 			if iters > 0 && sink == 0 {
 				b.Fatal("empty sink")

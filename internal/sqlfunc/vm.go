@@ -160,8 +160,8 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 	// Evaluate default expressions for omitted trailing arguments.
 	if argc < fn.maxArgs {
 		for i := argc; i < fn.maxArgs; i++ {
-			defFn := fn.defaults[i]
-			if defFn == nil {
+			defFn := &fn.defaults[i]
+			if defFn.spec.Name == "" {
 				continue
 			}
 			val, err := defFn.evalFrame(nil, s)

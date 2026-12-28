@@ -82,9 +82,9 @@ func (r *trgmRegistry) hasTableIndexes(tableName string) bool {
 	return r.snap.Load().findTable(tableName) != nil
 }
 
-func (r *trgmRegistry) tableEntries(tableName string) []*trgmIndexEntry {
+func (r *trgmRegistry) tableEntries(tableName string) sidecarEntrySlice[trgmIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[trgmIndexEntry]{}
 	}
 	return r.snap.Load().tableEntries(tableName)
 }
@@ -93,7 +93,9 @@ func (r *trgmRegistry) lookup(tableName, colPath string) *trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	for _, e := range r.snap.Load().tableEntries(tableName) {
+	entries := r.snap.Load().tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.ColumnPath == colPath {
 			return e
 		}
@@ -435,7 +437,9 @@ func (d *database) trgmOnPutSeedsLocked(tableName string, t *table, seeds []seed
 	if d.trgmIdx == nil || len(seeds) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
+	entries := d.trgmIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
@@ -449,7 +453,9 @@ func (d *database) trgmOnDeleteKeysLocked(tableName string, t *table, keys []str
 	if d.trgmIdx == nil || len(keys) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
+	entries := d.trgmIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
@@ -463,7 +469,9 @@ func (d *database) trgmOnTxTableCommitLocked(tableName string, t *table, state *
 	if d.trgmIdx == nil || state == nil || !d.trgmIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
+	entries := d.trgmIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if state.truncated {
 			_ = d.rebuildTrgmEntryLocked(e, t)
 			e.mu.Lock()
@@ -494,7 +502,9 @@ func (d *database) trgmOnFKEditsLocked(tableName string, t *table, tp *fkTablePl
 	if d.trgmIdx == nil || tp == nil || len(tp.edits) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
+	entries := d.trgmIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range tp.edits {
 			ed := &tp.edits[i]
@@ -521,7 +531,9 @@ func (d *database) trgmOnTruncateTableLocked(tableName string, t *table) {
 	if t != nil && t.collection != nil {
 		tableGen = t.collection.Generation()
 	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
+	entries := d.trgmIdx.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -538,7 +550,8 @@ func (d *database) trgmOnDropTableLocked(tableName string) {
 		return
 	}
 	entries := d.trgmIdx.tableEntries(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		d.trgmIdx.removeEntry(e.meta.Name)
 		_ = os.Remove(e.vtrgmPath)
 		_ = os.Remove(e.mapPath)

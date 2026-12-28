@@ -56,27 +56,27 @@ const (
 
 type wasmFuncSnapshot struct {
 	index *bytemap.Table[uint32] // lowercase name -> (wasmFuncKindWASM | slot) or sql slot
-	wasm  []*compiledWASMFunc
-	sql   []*compiledSQLFunc
+	wasm  []compiledWASMFunc
+	sql   []compiledSQLFunc
 }
 
 var emptyWASMFuncSnapshot = &wasmFuncSnapshot{}
 
-func buildWASMFuncSnapshot(wasm []*compiledWASMFunc, sql []*compiledSQLFunc) *wasmFuncSnapshot {
+func buildWASMFuncSnapshot(wasm []compiledWASMFunc, sql []compiledSQLFunc) *wasmFuncSnapshot {
 	total := len(wasm) + len(sql)
 	if total == 0 {
 		return emptyWASMFuncSnapshot
 	}
 	idx := bytemap.NewTable[uint32](total)
-	for i, fn := range sql {
-		if fn != nil {
-			idx.PutString(fn.name, uint32(i))
+	for i := range sql {
+		if sql[i].name != "" {
+			idx.PutString(sql[i].name, uint32(i))
 		}
 	}
 	// WASM functions take precedence over SQL functions on name collision.
-	for i, fn := range wasm {
-		if fn != nil {
-			idx.PutString(fn.meta.Name, wasmFuncKindWASM|uint32(i))
+	for i := range wasm {
+		if wasm[i].meta.Name != "" {
+			idx.PutString(wasm[i].meta.Name, wasmFuncKindWASM|uint32(i))
 		}
 	}
 	return &wasmFuncSnapshot{
@@ -103,7 +103,7 @@ func (s *wasmFuncSnapshot) findWASM(canon string) (int, *compiledWASMFunc) {
 		return -1, nil
 	}
 	slot := int(enc & wasmFuncIdxMask)
-	return slot, s.wasm[slot]
+	return slot, &s.wasm[slot]
 }
 
 // wasmFuncRegistry manages per-database compiled runtime TinyGo/WASM UDFs and
@@ -148,9 +148,9 @@ func (r *wasmFuncRegistry) LookupCustomFunc(name string) (query.CustomFunc, bool
 	}
 	slot := enc & wasmFuncIdxMask
 	if enc&wasmFuncKindWASM != 0 {
-		return s.wasm[slot], true
+		return &s.wasm[slot], true
 	}
-	return s.sql[slot], true
+	return &s.sql[slot], true
 }
 
 func (r *wasmFuncRegistry) CloseAll() {
@@ -160,10 +160,8 @@ func (r *wasmFuncRegistry) CloseAll() {
 	r.mu.Lock()
 	old := r.snap.Swap(emptyWASMFuncSnapshot)
 	r.mu.Unlock()
-	for _, fn := range old.wasm {
-		if fn != nil {
-			fn.Close()
-		}
+	for i := range old.wasm {
+		old.wasm[i].Close()
 	}
 }
 

@@ -370,14 +370,14 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 			return nil, err
 		}
 
-		var nextWASM []*compiledWASMFunc
+		var nextWASM []compiledWASMFunc
 		if exists {
 			nextWASM = slices.Clone(cur.wasm)
-			nextWASM[oldSlot] = compiled
+			nextWASM[oldSlot] = *compiled
 		} else {
-			nextWASM = make([]*compiledWASMFunc, len(cur.wasm)+1)
+			nextWASM = make([]compiledWASMFunc, len(cur.wasm)+1)
 			copy(nextWASM, cur.wasm)
-			nextWASM[len(cur.wasm)] = compiled
+			nextWASM[len(cur.wasm)] = *compiled
 		}
 		if err := c.db.persistWASMFuncsLocked(nextWASM); err != nil {
 			compiled.Close()
@@ -407,7 +407,7 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 				msg:  fmt.Sprintf("function %q does not exist", canon),
 			}
 		}
-		nextWASM := make([]*compiledWASMFunc, 0, len(cur.wasm)-1)
+		nextWASM := make([]compiledWASMFunc, 0, len(cur.wasm)-1)
 		nextWASM = append(nextWASM, cur.wasm[:oldSlot]...)
 		nextWASM = append(nextWASM, cur.wasm[oldSlot+1:]...)
 		if err := c.db.persistWASMFuncsLocked(nextWASM); err != nil {
@@ -434,7 +434,7 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 		return d.wasmFuncs, nil
 	}
 	reg := newWASMFuncRegistry()
-	var loadedWASM []*compiledWASMFunc
+	var loadedWASM []compiledWASMFunc
 	if path := d.wasmFuncsFilePath(); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -446,38 +446,38 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 			if err := json.Unmarshal(raw, &doc); err != nil {
 				return nil, fmt.Errorf("vibedb: decode WASM functions catalog %s: %w", path, err)
 			}
-			loaded := make([]*compiledWASMFunc, 0, len(doc.Functions))
+			loaded := make([]compiledWASMFunc, 0, len(doc.Functions))
 			var seen bytemap.Table[uint32]
 			for _, rec := range doc.Functions {
 				wasmBytes, decErr := decodeWASMFunctionSource(rec.WasmBase64)
 				if decErr != nil {
-					for _, fn := range loaded {
-						fn.Close()
+					for i := range loaded {
+						loaded[i].Close()
 					}
 					return nil, fmt.Errorf("vibedb: restore WASM function %q: %w", rec.Name, decErr)
 				}
 				rec.Name = lowerASCIIOwned(rec.Name)
 				compiled, compErr := compileWASMFunc(context.Background(), rec, wasmBytes)
 				if compErr != nil {
-					for _, fn := range loaded {
-						fn.Close()
+					for i := range loaded {
+						loaded[i].Close()
 					}
 					return nil, fmt.Errorf("vibedb: restore WASM function %q: %w", rec.Name, compErr)
 				}
 				if prevIdx, dup := seen.GetString(rec.Name); dup {
 					loaded[prevIdx].Close()
-					loaded[prevIdx] = compiled
+					loaded[prevIdx] = *compiled
 				} else {
 					seen.PutString(rec.Name, uint32(len(loaded)))
-					loaded = append(loaded, compiled)
+					loaded = append(loaded, *compiled)
 				}
 			}
 			loadedWASM = loaded
 		}
 	}
 	if err := d.loadSQLFuncsIntoLocked(reg); err != nil {
-		for _, fn := range loadedWASM {
-			fn.Close()
+		for i := range loadedWASM {
+			loadedWASM[i].Close()
 		}
 		return nil, err
 	}
@@ -488,7 +488,7 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 	return reg, nil
 }
 
-func (d *database) persistWASMFuncsLocked(funcs []*compiledWASMFunc) error {
+func (d *database) persistWASMFuncsLocked(funcs []compiledWASMFunc) error {
 	path := d.wasmFuncsFilePath()
 	if path == "" {
 		return nil
@@ -497,10 +497,8 @@ func (d *database) persistWASMFuncsLocked(funcs []*compiledWASMFunc) error {
 		Version:   1,
 		Functions: make([]persistedWASMFunc, 0, len(funcs)),
 	}
-	for _, fn := range funcs {
-		if fn != nil {
-			doc.Functions = append(doc.Functions, fn.meta)
-		}
+	for i := range funcs {
+		doc.Functions = append(doc.Functions, funcs[i].meta)
 	}
 	slices.SortFunc(doc.Functions, func(a, b persistedWASMFunc) int {
 		return strings.Compare(a.Name, b.Name)

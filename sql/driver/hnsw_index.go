@@ -166,7 +166,9 @@ func (r *hnswRegistry) lookupForQuery(tableName, colPath string, metric hnsw.Met
 	if r == nil {
 		return nil
 	}
-	for _, e := range r.snap.Load().tableEntries(tableName) {
+	entries := r.snap.Load().tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		if e.meta.ColumnPath == colPath && e.metric == metric {
 			return e
 		}
@@ -181,9 +183,9 @@ func (r *hnswRegistry) hasTableIndexes(tableName string) bool {
 	return r.snap.Load().findTable(tableName) != nil
 }
 
-func (r *hnswRegistry) tableEntries(tableName string) []*hnswIndexEntry {
+func (r *hnswRegistry) tableEntries(tableName string) sidecarEntrySlice[hnswIndexEntry] {
 	if r == nil {
-		return nil
+		return sidecarEntrySlice[hnswIndexEntry]{}
 	}
 	return r.snap.Load().tableEntries(tableName)
 }
@@ -600,7 +602,9 @@ func (d *database) hnswOnPutSeedsLocked(tableName string, t *table, seeds []seed
 	if d.hnsw == nil || len(seeds) == 0 || !d.hnsw.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
+	entries := d.hnsw.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range seeds {
 			e.upsertKeyDocLocked(seeds[i].key, seeds[i].document)
@@ -614,7 +618,9 @@ func (d *database) hnswOnDeleteKeysLocked(tableName string, t *table, keys []str
 	if d.hnsw == nil || len(keys) == 0 || !d.hnsw.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
+	entries := d.hnsw.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
@@ -628,7 +634,9 @@ func (d *database) hnswOnTxTableCommitLocked(tableName string, t *table, state *
 	if d.hnsw == nil || state == nil || !d.hnsw.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
+	entries := d.hnsw.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for wi := range state.writes.count() {
 			k, m := state.writes.at(wi)
@@ -650,7 +658,9 @@ func (d *database) hnswOnFKEditsLocked(tableName string, t *table, tp *fkTablePl
 	if d.hnsw == nil || tp == nil || len(tp.edits) == 0 || !d.hnsw.hasTableIndexes(tableName) {
 		return
 	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
+	entries := d.hnsw.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		for i := range tp.edits {
 			ed := &tp.edits[i]
@@ -677,7 +687,9 @@ func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 	if t != nil && t.collection != nil {
 		tableGen = t.collection.Generation()
 	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
+	entries := d.hnsw.tableEntries(tableName)
+	for i := range entries.len() {
+		e := entries.at(i)
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
@@ -703,7 +715,8 @@ func (d *database) hnswOnDropTableLocked(tableName string) {
 		return
 	}
 	entries := d.hnsw.tableEntries(tableName)
-	for _, e := range entries {
+	for i := range entries.len() {
+		e := entries.at(i)
 		d.hnsw.removeEntryLocked(e.meta.Name)
 		_ = os.Remove(e.vhnswPath)
 		_ = os.Remove(e.mapPath)

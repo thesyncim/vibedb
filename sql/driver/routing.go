@@ -35,33 +35,33 @@ type placementBinding struct {
 // one shard-key pointer per placement column and selects the frozen native
 // mapper for the distribution's arity. The zero-value RoutePolicy is fail-closed
 // (targeted routes only), the correct default for current single-shard writes.
-func newPlacementBinding(cfg distribution.ClusterConfig, table string) (*placementBinding, bool, error) {
+func newPlacementBinding(cfg distribution.ClusterConfig, table string) (placementBinding, bool, error) {
 	placement, ok := cfg.Placement(table)
 	if !ok {
-		return nil, false, nil
+		return placementBinding{}, false, nil
 	}
 	spec, ok := cfg.Spec(placement.Distribution)
 	if !ok {
-		return nil, false, fmt.Errorf(
+		return placementBinding{}, false, fmt.Errorf(
 			"vibedb: table %q references unknown distribution %q", table, placement.Distribution)
 	}
 	manifest, ok := cfg.Manifest(placement.Distribution)
 	if !ok {
-		return nil, false, fmt.Errorf(
+		return placementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q has no manifest", placement.Distribution)
 	}
 	if spec.MapperVersion != distribution.NativeMapperVersion {
-		return nil, false, fmt.Errorf(
+		return placementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q requires unsupported mapper version %d",
 			placement.Distribution, spec.MapperVersion)
 	}
 	if spec.Arity < 1 || spec.Arity > distribution.KeyspaceWidth {
-		return nil, false, fmt.Errorf(
+		return placementBinding{}, false, fmt.Errorf(
 			"vibedb: distribution %q has arity %d outside 1..%d",
 			placement.Distribution, spec.Arity, distribution.KeyspaceWidth)
 	}
 	if len(placement.Columns) != spec.Arity {
-		return nil, false, fmt.Errorf(
+		return placementBinding{}, false, fmt.Errorf(
 			"vibedb: table %q lists %d shard-key columns but distribution %q has arity %d",
 			table, len(placement.Columns), placement.Distribution, spec.Arity)
 	}
@@ -69,12 +69,12 @@ func newPlacementBinding(cfg distribution.ClusterConfig, table string) (*placeme
 	for i, col := range placement.Columns {
 		p, err := vibejson.CompilePointer(col)
 		if err != nil {
-			return nil, false, fmt.Errorf("vibedb: compile shard-key path %q: %w", col, err)
+			return placementBinding{}, false, fmt.Errorf("vibedb: compile shard-key path %q: %w", col, err)
 		}
 		pointers[i] = p
 	}
 	native := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	return &placementBinding{
+	return placementBinding{
 		placement: placement,
 		spec:      spec,
 		mapper:    native,

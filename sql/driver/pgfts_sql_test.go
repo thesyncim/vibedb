@@ -399,14 +399,14 @@ func TestPGFTSDeferredFlushCrashRecoveryParity(t *testing.T) {
 			t.Fatalf("expected pgftsIdx registry")
 		}
 		entries := c.db.pgftsIdx.tableEntries("items")
-		if len(entries) != 1 {
-			t.Fatalf("expected 1 pgfts entry, got %d", len(entries))
+		if entries.len() != 1 {
+			t.Fatalf("expected 1 pgfts entry, got %d", entries.len())
 		}
-		entries[0].mu.RLock()
-		dirty := entries[0].dirty
-		dirtyOps := entries[0].dirtyOps
-		mapPath = entries[0].mapPath
-		entries[0].mu.RUnlock()
+		entries.at(0).mu.RLock()
+		dirty := entries.at(0).dirty
+		dirtyOps := entries.at(0).dirtyOps
+		mapPath = entries.at(0).mapPath
+		entries.at(0).mu.RUnlock()
 		if !dirty || dirtyOps != 320 {
 			t.Fatalf("expected dirty=true dirtyOps=320 before close, got dirty=%v dirtyOps=%d", dirty, dirtyOps)
 		}
@@ -654,10 +654,10 @@ func TestPGFTSSkipsUnchangedColumnOnUpdate(t *testing.T) {
 		}
 	}
 	entries := sess.conn.db.pgftsIdx.tableEntries("items")
-	if len(entries) != 1 {
-		t.Fatalf("pgfts entries = %d, want 1", len(entries))
+	if entries.len() != 1 {
+		t.Fatalf("pgfts entries = %d, want 1", entries.len())
 	}
-	entry := entries[0]
+	entry := entries.at(0)
 
 	// Warm BP128 index via an FTS query so bp128Stale is false.
 	var c Cursor

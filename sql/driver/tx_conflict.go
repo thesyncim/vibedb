@@ -25,8 +25,8 @@ const (
 // Every method is called with database.mu held. The driver arms once on the
 // first recorded write and never disarms: under db.mu the unarmed fast path is
 // unused, matching the pre-extraction always-on semantics. writes and active
-// mirror the inner clock's history maps so in-package white-box tests keep
-// their existing field shape without touching other driver files.
+// writes and active are omitted; activeCount mirrors len(c.clock.Active) for
+// white-box tests without retaining duplicate history map headers.
 type txConflictClock struct {
 	// Retain only the empty registration map for a single revision.
 	// Concurrent revisions can grow it arbitrarily, so drop it once wide.
@@ -36,8 +36,7 @@ type txConflictClock struct {
 	driverArmed    bool
 	hasActive      atomic.Bool
 	pendingAtomic  atomic.Uint64
-	writes         map[uint64]uint64
-	active         map[uint64]uint32
+	activeCount    int
 }
 
 func (c *txConflictClock) flushPendingAtomic() {
@@ -64,9 +63,8 @@ func (c *txConflictClock) recordWriteNoActiveAtomic() bool {
 }
 
 func (c *txConflictClock) syncView() {
-	c.writes = c.clock.Writes
-	c.active = c.clock.Active
-	c.hasActive.Store(len(c.clock.Active) != 0)
+	c.activeCount = len(c.clock.Active)
+	c.hasActive.Store(c.activeCount != 0)
 }
 
 func (c *txConflictClock) armDriver() {
