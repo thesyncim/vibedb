@@ -2,23 +2,29 @@
 
 [Documentation](README.md) · [Compatibility](status.md) · [Recovery](durability.md)
 
-This page specifies the Format 0 on-disk layout for VibeDB's SQL
-catalog, table primary files, redo journals, cross-table decision log,
-and Raft write-ahead log (WAL). For each table, three files work
-together during recovery: the primary root identifies the pages that
-form a checkpoint, the redo journal records subsequent changes, and a
-decision log makes cross-table prepares atomic so transactions survive
-a crash before their rows reach the primary file.
+This page specifies the Format 0 on-disk layout of the SQL catalog, the
+table primary files, the redo journals, the cross-table decision log,
+and the private rows that replicated state machines persist. Three files
+cooperate to recover each table: the primary root identifies the pages
+that form a checkpoint, the redo journal records the changes made since
+that checkpoint, and the decision log resolves cross-table prepares, so
+a transaction survives a crash that occurs before its rows reach the
+primary file.
 
-This reference is intended for tooling authors, recovery debugging,
-and codec reviews; application users can start with
-[durability and crash recovery](durability.md).
+The reference is written for tooling authors, recovery debugging, and
+codec review; [durability and crash recovery](durability.md) describes
+the same machinery from the application's point of view. Leaf encodings,
+index formats, and log framing have their own chapters in the
+[internal format manual](formats/README.md), and each section below links
+to the chapter that owns the detail.
 
 | Section | Contents |
 | --- | --- |
 | [Recovery unit](#recovery-unit) | Files that must remain together for recovery and backup |
 | [Find the root](#find-the-root) and [Python reader](#inspect-the-tutorial-database) | Root slots and header inspection |
+| [Free-space records](#free-space-records) | Allocator state carried by the root and by free-log pages |
 | [Decode a referenced page](#decode-a-referenced-page) and [Follow a key](#follow-a-key) | Page envelopes, overflow chains, and leaf layouts |
+| [Online compaction manifest](#online-compaction-manifest) | Migration slots, phases, and retirement |
 | [Recovery journal](#recovery-journal) | Redo records, proofs, checkpoints, and split archives |
 | [Resolve a cross-table decision](#resolve-a-cross-table-decision) | Conditional prepares and decision log records |
 | [Raft WAL and replicated hidden state](#raft-wal-and-replicated-hidden-state) | Node store, session pins, route gates, and request ledger |
@@ -29,6 +35,18 @@ development build, and incompatible changes can retain version number
 against the [golden images](../internal/storeio/testdata/format0/README.md)
 before interpreting a file. The [corpus snapshot](../corpus/persist.go)
 uses a separate format.
+
+Every decoder fails closed. A record whose checksum verifies but whose
+version, flags, reserved bytes, or bounds are not recognized is
+corruption rather than an older or newer dialect, and it stops the open
+instead of being skipped. The only bytes recovery discards are those
+that fail their checksum at a position where an interrupted write can
+leave them: one of two alternating slots, or the tail of a journal.
+Reserved ranges are verified by the
+[`zerospan`](../internal/storeio/zerospan/span.go) scanner, which tests
+64-byte blocks with SIMD instructions when the build enables them and
+32-byte blocks otherwise; both paths return the same answer for every
+input ([tests](../internal/storeio/zerospan/span_test.go)).
 
 ## Recovery unit
 
@@ -46,11 +64,12 @@ the only copy can mutate it through replay and cleanup.
 | --- | --- |
 | `app.vdb` | SQL catalog and, when present, the job state committed alongside the schema |
 | `app.vdb.jobs` | Active jobs and recent history; may hold a newer revision than the catalog |
+| `app.vdb.sequences` | Sequence positions reserved since the catalog was written, in a checksummed envelope |
 | `app.vdb.lock` | Writer coordination; leave the path intact while the database is open |
 | `*.vjc` | Checkpoint pages and two generations of root slots |
 | Matching `*.vjc.rjournal` | Redo since the checkpoint, including conditional writes; keep every required journal paired with its primary |
 | `txn.vtm` | Decisions for cross-table transactions; keep alongside all participating files |
-| `app.vdb.txstage` | Present only while a [large commit](transactions.md#large-transactions) is being copied into its tables; open finishes applying it and removes it. Once created, any copy without it is torn, so include it with the tables. Format 0 is a stream of checksummed records. Format 1 is a renamed spill file with a commit record, two fence slots, and a footer describing its regions. A table applied by sorted ingest sets footer flag 2; flag 4 adds an order region (whose offset follows the flags) holding the apply order as one little-endian u64 row position per row. File size can shrink while copying runs as applied regions are deallocated. |
+| `app.vdb.txstage` | Present only while a [large commit](transactions.md#large-transactions) is being copied into its tables; open finishes applying it and removes it. Once it exists, a copy that omits it is torn, so include it with the tables. Its layout is described under [staged commits](#staged-commits). |
 | `app.vdb.txspill-*` | Private scratch for one open transaction's [pending rows](transactions.md#large-transactions); not needed for recovery and excluded from backups. Removed when the transaction ends or, after a crash, on the next open. |
 | `.tin` | Optional full-text cache for a durable generation. CRC32C protects `vdbT` metadata and footer-indexed `tinF` streams; a missing, corrupt, truncated, or mismatched file falls back to a table scan. |
 | `extensions.json`, `hnsw_indexes.json`, `hnsw_*.vhnsw`, `hnsw_*.vhnsw.map` | Enabled SQL extensions and [HNSW vector indexes](api/vectors.md) stored in the table directory. Keep them with the tables (layout not covered on this page). |
@@ -64,19 +83,39 @@ can omit member redo journals and recover from the Raft log instead.
 
 ### SQL catalog and job journal
 
-The [catalog envelope](../sql/driver/catalog_envelope.go) begins with
-eight magic bytes followed by a 32-byte SHA-256 digest computed over
-the domain, magic, and body in that order. Catalog files are capped at
-16 MiB, and each escape sequence below denotes one byte:
+The [catalog envelope](../sql/driver/catalog_envelope.go) and the
+[sequence state file](../sql/driver/sequence_state.go) share one framing:
 
-| Magic | Domain | Body |
-| --- | --- | --- |
-| `VDBCAT\x00\x01` | `vibedb/sql/catalog/1\x00` | Canonical JSON catalog |
-| `VDBCAT\x00\x02` | `vibedb/sql/catalog/2\x00` | Little-endian u64 revision, one redo put padded to 512-byte sectors, then the JSON catalog |
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 8 | Magic, which also selects the body grammar |
+| 8 | 32 | SHA-256 over the domain string, the magic, and the body, in that order |
+| 40 | variable | Body; an empty body is rejected |
+
+Each escape sequence below denotes one byte. Both catalog forms are
+current: the writer emits the second whenever a job frame accompanies the
+schema and the first otherwise.
+
+| File | Magic | Domain | Body |
+| --- | --- | --- | --- |
+| `app.vdb` | `VDBCAT\x00\x01` | `vibedb/sql/catalog/1\x00` | Canonical JSON catalog |
+| `app.vdb` | `VDBCAT\x00\x02` | `vibedb/sql/catalog/2\x00` | Little-endian u64 revision, one redo put padded to 512-byte sectors, then the JSON catalog |
+| `app.vdb.sequences` | `VDBSEQ\x00\x01` | `vibedb/sql/sequences/1\x00` | JSON object that maps each sequence name to its persisted value, called flag, and generation |
+
+Catalog files are capped at 16 MiB and sequence files at 4 MiB. A
+truncated envelope, an unknown magic, or a digest mismatch returns
+`ErrCatalogCorrupt` or `ErrSequenceStateCorrupt`.
 
 The embedded put uses key `sql/jobs`, and its sequence, generation,
 and job directory revision must all match the leading revision so the
 schema and job outcome share one checksum and one atomic rename.
+
+Promotion of a standalone database to a cluster retires the source
+catalog by prefixing the intact envelope with the ASCII string
+`VIBEDB-PROMOTED-1 `, a 64-character job ID, and a newline. Open verifies
+the envelope that follows and then fails with `ErrDirectWriteFenced`, so
+a promoted source cannot accept direct writes. A nested prefix is
+corruption.
 
 The separate [job journal](../internal/dbjob/file.go) alternates slots
 at byte offsets 0 and 266,240. Each slot begins with the SHA-256 of
@@ -86,7 +125,9 @@ writes version byte 3, a u64 revision, u16 active count, and u16
 history count. Active records precede history; each starts with four
 u64s (ID, progress, pulse, attempt) followed by eight length-prefixed
 strings (u32 byte length) in the order kind, table, operation, state,
-owner, coordinator, checkpoint, and plan.
+owner, coordinator, checkpoint, and plan. The decoder still accepts
+version 1, which has no pulse, and version 2, which has neither attempt
+nor plan; the next write replaces either one with version 3.
 
 On open, `readCatalogWithJobs` validates the catalog envelope and
 passes its job frame to `RestoreCatalog`. The journal selects the
@@ -96,6 +137,61 @@ precedence in memory: for instance, after a schema commit at revision
 later journal at revision 13 preserves its newer progress. Both files
 are therefore required in a closed copy (see the
 [commit recovery tests](../sql/driver/job_commit_test.go)).
+
+### Staged commits
+
+A transaction too large for one publication commits through
+`app.vdb.txstage`. Both formats begin with the eight bytes `VDBTXSTG` and
+a little-endian u32 format number. In both, one durable step decides the
+transaction. A crash before that step leaves no trace of the
+transaction, and a crash after it obliges the next open to finish
+applying the rows before the database serves a statement.
+
+Format 0, written by the [record-stream codec](../sql/driver/staged_commit.go),
+follows a 16-byte header (magic, format, and a reserved u32) with
+self-checking records:
+
+| Record field | Width | Contents |
+| --- | ---: | --- |
+| Length | 4 | Length of the kind and body together, from 1 byte to 1 GiB |
+| Kind | 1 | 1 table, 2 put, 3 delete, 4 barrier, 5 commit |
+| Body | variable | Kind-specific body; a commit holds a u64 record count and the u32 CRC32C of all preceding bytes |
+| Checksum | 4 | CRC32C over length, kind, and body |
+
+The durable commit record is the decision. A stream that ends in a torn
+or checksum-invalid record before it is uncommitted, and because the
+commit record covers every earlier byte, it cannot vouch for a page that
+never reached the disk. Committed contents that do not decode are
+corruption and fail the open.
+
+Format 1, written by the [spill-stage codec](../sql/driver/tx_stage.go),
+turns the transaction's existing spill file into the stage, so its rows
+are not copied a second time:
+
+| File range | Contents |
+| --- | --- |
+| 0–48 | Commit record: magic, u32 format 1, u32 reserved, u64 footer offset, u64 footer length, u32 footer CRC32C, u32 reserved, u32 CRC32C over bytes 0–40, u32 reserved |
+| 4,096–4,136 | Fence slot A: u64 sequence, table, pass, and ordinal, then u32 CRC32C over the first 32 bytes and u32 reserved |
+| 8,192–8,232 | Fence slot B, same layout |
+| 65,536 onward | Row data logs, entry arrays, optional order regions, and the footer |
+
+The footer is a sequence of unsigned varints that names each table, its
+storage identity, its flags, and the offset and length of its regions.
+Flag 1 marks a table with a unique index, whose deletes apply before its
+puts. Flag 2 selects sorted ingest, and flag 4 adds an order region,
+whose offset follows the flags, that holds the apply order as one
+little-endian u64 entry ordinal per row.
+
+The rename to `app.vdb.txstage` is the decision; a crash before it leaves
+a private spill file, which open removes. The writer syncs the rows,
+entries, and footer before it writes the commit record, syncs the commit
+record before the rename, and syncs the directory after it. Checksums on the footer and on each entry detect
+later damage. During apply, a fence slot records the first operation not
+yet known to be durable in its table. Slots alternate, so a torn fence
+leaves the previous one readable, and a region is released only after a
+durable fence covers it. The file can therefore shrink while the copy
+runs. Entries hold final row images, which makes replay from a fence
+idempotent ([crash tests](../sql/driver/tx_stage_test.go)).
 
 ## Page envelope and table graph
 
@@ -120,25 +216,124 @@ allocates four slots:
 | 16,384 | variable | Allocator-managed extents |
 
 Each [root](../internal/storeio/inline_superblock.go) begins with
-`SJINL000`. Validate both slots before selecting the newest usable
-generation, since the slot index alone does not indicate recency.
+`SJINL000`. Recovery validates both slots, orders the valid ones by
+generation, and takes the newest whose references also resolve; the slot
+index alone does not indicate recency. A torn or invalid newest root
+falls back to the preceding generation, and a file with no valid root
+does not open.
 
 | Slot bytes | Meaning |
 | --- | --- |
-| 0–16 | Magic, u32 format, u32 slot size |
+| 0–8 | Magic `SJINL000` |
+| 8–16 | u32 format 0, u32 slot size 4,096 |
 | 16–24 | Four reserved bytes, u32 base page size |
-| 24–40 | u64 generation and its u64 complement |
-| 40–48 | u64 logical file end |
-| 48–96 | Reserved space with the 16-byte store ID at 72–88 |
-| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity, migration state, and an online index build's staging region |
-| 608–4088 | Inline free-space changes and zero fill |
+| 24–40 | u64 generation (nonzero) and its u64 complement |
+| 40–48 | u64 logical file end, a multiple of the page size |
+| 48–72 | Reserved zeros |
+| 72–88 | Store ID, 16 bytes, nonzero |
+| 88–96 | Reserved zeros |
+| 96–608 | [State root](#state-root) |
+| 608–4088 | [Inline free-space changes](#free-space-records) and zero fill |
 | 4088–4096 | Checksum pair over bytes 0–4088 |
 
-To publish a checkpoint, the writer writes modified pages, issues a
-data barrier, writes the alternate root, and syncs again. If the root
-write or final sync fails, reopen before deciding whether to retry.
-The [undo capsules](../internal/storeio/materialization_journal.go)
+The checksum is verified before any embedded offset is trusted, and a
+mismatch, a nonzero reserved byte, or an out-of-range reference returns
+`ErrSuperblockCorrupt` for that slot.
+
+```mermaid
+sequenceDiagram
+    participant W as Checkpoint writer
+    participant F as Primary file
+    W->>F: Write changed pages to unreferenced extents
+    W->>F: Data barrier
+    W->>F: Write the alternate root slot
+    W->>F: Sync
+    Note over W,F: The new generation is durable here
+    W->>W: Release extents only the older root references
+```
+
+If the root write or the final sync fails, the outcome is unknown until
+the file is reopened, so reopen before deciding whether to retry. The
+[undo capsules](formats/wal-and-durability.md#26-page-materialization-undo-capsule-sjmtrl00)
 protect bounded in-place patches independently of logical redo.
+
+### State root
+
+The 512-byte [state root](../internal/storeio/state_root.go) embedded in
+each slot holds everything a checkpoint publishes. Offsets are relative
+to slot byte 96:
+
+| Offset | Type | Field |
+| ---: | --- | --- |
+| 0 | u32 | Version 0 |
+| 4 | u32 | Option bits, described below |
+| 8 | u64 | Row count |
+| 16 | u64 | Next logical page ID |
+| 24 | u32 | Exact-index count |
+| 28 | u32 | Maximum index path depth |
+| 32 | u64 | Index catalog hash |
+| 40 | u32 | Damage granule for in-place materialization |
+| 44 | u32 | Maximum page size |
+| 48 | 32 bytes | Store catalog head reference |
+| 80 | 16 bytes | Store catalog digest |
+| 96 | u32 | Store catalog length |
+| 100 | u32 | Maximum key length |
+| 104 | u32 | Inline value limit |
+| 108 | u32 | Maximum document length |
+| 112 | 32 bytes | Primary root reference |
+| 144 | 16 bytes | Redo journal ID |
+| 160 | 32 bytes | Exact-index root reference |
+| 192 | u64 | Physical capacity limit; zero means the file grows on demand |
+| 200 | u64 | Migration manifest offset; zero outside compaction |
+| 208 | u64 | Generation that installed a migration |
+| 216 | u64 | Staging region offset for an online index build |
+| 224 | u64 | Staging region length |
+| 232–512 | — | Reserved zeros |
+
+| Option bit | Value | Meaning |
+| ---: | ---: | --- |
+| 0 | 1 | The catalog hash also binds an application-supplied schema, and reopening with a different one fails. |
+| 1 | 2 | The catalog also binds the paths of min/max skip indexes. |
+| 2 | 4 | The file may contain in-place page replacements protected by undo capsules. |
+| 3 | 8 | Values are opaque bytes, with no document or index semantics. |
+| 4 | 16 | The catalog also binds full-text index definitions. |
+| 5 | 32 | The root is a non-final commit of a checkpoint that spans several. Rows in the journal may be missing from the leaves, so open replays the whole journal. |
+
+An unknown bit fails closed with `ErrStateRootCorrupt`. Bits 4 and 5 are
+the only ones that a later generation may set or clear; the others are
+fixed when the table is created.
+
+### Free-space records
+
+The [allocator](../internal/storeio/free_log.go) persists changes as
+deltas so an ordinary commit never rewrites the full free list. The root
+slot carries the newest changes inline:
+
+| Slot bytes | Field |
+| --- | --- |
+| 608–612 | u32 version 0 |
+| 612–614 | u16 record count, at most 106 |
+| 614–616 | Reserved zeros |
+| 616–648 | Reference to the previous delta page (kind 4), or zeros |
+| 648–680 | Reference to the free-space segment index (kind 5), or zeros |
+| 680 onward | Delta records in ascending offset order, then zeros to byte 4088 |
+
+A delta record is 32 bytes: u8 operation (1 set, 2 delete), seven zero
+bytes, and three u64s for extent offset, length, and retired generation.
+An extent becomes reusable only after neither recovery root nor any open
+reader can reach its retired generation. Changes that do not fit inline
+go to delta pages chained through the previous-page reference. Once that
+chain is long enough, the writer folds it: it rewrites the image pages
+whose extents changed and the segment index that names them.
+
+| Page kind | Payload header | Record |
+| --- | ---: | --- |
+| 3, free-space image | 64 bytes | 24 bytes: u64 offset, length, and retired generation, sorted and non-overlapping |
+| 4, free-space delta | 96 bytes, with the previous-page reference at 16 and the index reference at 48 | The 32-byte delta record above |
+| 5, free-space segment index | 64 bytes, with the previous-page reference at 16 | 56 bytes: image page reference, u64 first offset, u64 largest free extent, u32 extent count, and four reserved bytes |
+
+All three headers begin with a u32 version, two zero bytes, and a u16
+record count. Malformed records return `ErrFreeLogCorrupt`.
 
 ### Inspect the tutorial database
 
@@ -185,7 +380,9 @@ A 32-byte `PageRef` contains offset, logical ID, and generation (three
 u64s), extent length (u32), kind (u8), and three zero bytes. Always
 check the range against the root's file end before reading. Extents
 span one or more 4 KiB units, with a default maximum of 64 KiB and a
-codec ceiling of 64 MiB.
+codec ceiling of 64 MiB. Overflow, primary-leaf, exact-pack, and
+exact-inventory extents may be any multiple of 4 KiB, while every other
+kind uses a power-of-two length.
 
 | Page bytes | Field |
 | --- | --- |
@@ -196,7 +393,7 @@ codec ceiling of 64 MiB.
 | 24–40 | u64 generation, u64 logical ID |
 | 40–56 | Store ID, 16 bytes |
 | 56–64 | Reserved zeros |
-| 64 through byte 64 + P − 1 | Payload selected by kind |
+| 64 to 64 + P, end excluded | Payload selected by kind |
 | 64 + P to N − 8, end excluded | Zero padding |
 | Last eight bytes | Checksum pair over the entire preceding page, including padding |
 
@@ -204,6 +401,10 @@ For example, [posting_page.hex](../internal/storeio/testdata/format0/posting_pag
 has kind 2, N = 4,096, P = 99, generation 7, and logical ID 4; bytes
 64–163 contain the postings and the checksum starts at offset 4088, so
 a decoder hashing only the first 163 bytes will reject this valid page.
+
+The writer zeroes the padding and the checksum covers it, so opening a
+page does not scan it again. A bad header, checksum, or reserved byte
+returns `ErrPageCorrupt`.
 
 Verify identity, generation, length, and kind against both the
 incoming reference and the store, and dispatch strictly by
@@ -234,9 +435,15 @@ piece begins with a 60-byte payload header:
 | 56–60 | u32 uncompressed piece length |
 | 60 onward | Raw bytes or an LZ4 block when flag bit 0 is set |
 
-Validate the uncompressed length against the codec bound before
-allocating. Offsets index decoded bytes, and compression is optional
-per piece.
+The writer compresses each piece independently. It keeps the LZ4 block
+only when the piece is at least 32 bytes long and shrinks to at most
+seven eighths of its original size. Before allocating, a reader must
+confirm that a compressed piece is shorter than its uncompressed length
+and that the uncompressed length does not exceed 255 times the stored
+length plus 24, the most LZ4 can expand. Piece offsets index
+decoded bytes, and one value spans at most 64 MiB. A violation, an
+unknown flag, or a nonzero reserved byte returns
+`ErrOverflowPageCorrupt`.
 
 A compact class-6 `VCS1` leaf holds up to 4,096 rows within 64 KiB,
 and arithmetic scalar sequences can encode runs of 64 or more values.
@@ -261,9 +468,21 @@ compete against numeric and other encodings.
 | Payload bytes | Field |
 | --- | --- |
 | 0–8 | `VCS1`, u32 row count |
-| 8–12 | u16 shape count, u8 shape code width in bits, u8 flags |
+| 8–12 | u16 shape count, u8 shape code width in bits, u8 [flags](formats/storage-leaves.md) |
 | 12–32 | Five u32 byte lengths for keys, shape codes, rank data, shape data, and slot map, in that order |
 | 32–40 | u16 summary count, two reserved bytes, u32 summary length |
+
+| Flag bit | Meaning |
+| ---: | --- |
+| 0 | An overflow bitmap and its page references are present. |
+| 1 | A version-stamp section ends the payload. |
+| 2 | At least one shape uses the union layout. |
+| 3 | Streams may use the structural encoding. |
+| 4 | Streams may refer to the table dictionary, which the caller must supply; opening the leaf without it fails. |
+| 5 | Streams may use a cross-column encoding, in which one column is derived from an earlier one. |
+
+A stream whose encoding requires a clear flag, or an unknown flag bit, is
+corruption.
 
 Because the header lengths appear in a different order than the body
 sections, walk the payload starting at byte 40 in this sequence:
@@ -301,6 +520,10 @@ sections, walk the payload starting at byte 40 in this sequence:
    mode. Patching existing rows re-encodes only this section. No other
    leaf class stores stamps, and writers refuse to place stamped rows
    into other leaf classes.
+
+Each variable position's stream selects its own encoding. The
+[storage leaves chapter](formats/storage-leaves.md) specifies those
+encodings and the rules for skipping rows that a predicate cannot match.
 
 ### Read a columnar leaf
 
@@ -351,11 +574,47 @@ replacement, restart recovery checks both the manifest and the
 selected root.
 
 [Online compaction](../store/durable/store_file_online_compact.go)
-maintains two 4 KiB slots starting at `MigrationManifestOffset`, each
-with magic `SGMIGR00`, a 608-byte header, and a CRC32C trailer; the
-highest valid sequence wins. Each step makes the current root durable
-before updating the manifest, and syncs the manifest before publishing
-a dependent root.
+maintains two 4 KiB slots starting at `MigrationManifestOffset`. The
+highest valid manifest sequence wins. Each step makes the current root
+durable before updating the manifest, and syncs the manifest before
+publishing a dependent root. The
+[manifest codec](../internal/storeio/generation_migration_manifest.go)
+lays out each slot as follows:
+
+| Slot bytes | Field |
+| --- | --- |
+| 0–8 | Magic `SGMIGR00` |
+| 8–16 | u32 version 0, u8 phase, three zero bytes |
+| 16–48 | Store ID and migration ID, 16 bytes each |
+| 48–96 | Six u64s: source and target generation, captured and applied sequence, source and target file end |
+| 96–128 | Reserved zeros |
+| 128–320 | Six page references: source primary, exact-index, and catalog roots, then the target's in the same order |
+| 320–332 | Three u32s: cursor key length, source catalog length, source index count |
+| 332–336 | Reserved zeros |
+| 336–344 | u64 manifest sequence |
+| 344–368 | Three u64s: retirement ordinal, retirement-list entry count, and list start |
+| 368–400 | Reference to the newest staging-chain page |
+| 400–464 | Eight u64s: staging extents, allocated bytes, used bytes, pending offset, pending bytes, first pending logical ID, pending count, and chain sequence |
+| 464–472 | u64 next logical page ID in the source |
+| 472–512 | Reference to the newest retirement-list page and u64 list page count |
+| 512–552 | Retirement cursor: page reference and u64 entry |
+| 552–608 | Retirement intent: u64 generation, u64 ordinal, page reference, and u64 entry |
+| 608–4088 | Cursor key, then zeros |
+| 4088–4096 | Checksum pair over bytes 0–4088 |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Copying: 1, reserve the target region
+    Copying --> Ready: 3, target complete and synced
+    Copying --> Abandoned: 5, build failed or was interrupted
+    Ready --> Published: 4, installation root is durable
+    Ready --> Abandoned: 5, installation root did not survive
+    Published --> [*]: old extents retired, manifest freed
+    Abandoned --> [*]: staging extents retired, manifest freed
+```
+
+The codec also admits phase 2, `CatchingUp`, which no current writer
+emits.
 
 | Interruption | Recovery action on open |
 | --- | --- |
@@ -429,8 +688,8 @@ below it. The complete file, including both header slots, must fit in
 a signed 64-bit offset. The high bit of a WAL entry offset identifies
 packed blocks, no entry may extend past the last complete sector, and
 each record remains bounded by the ordinary journal limit. Restore
-validates both copies of an extended growth header before resizing;
-readers without flag 16 support reject extended journals.
+validates both copies of an extended growth header before resizing.
+Header validation rejects every flag not listed here.
 
 Flag 8 applies only to the redo journal and combines with the capacity
 flags so a checkpointed publisher can carry a cryptographic proof
@@ -451,8 +710,7 @@ generation; an empty window leaves the previous proof unchanged.
 
 Capacity changes preserve the proof, whereas recycling without a
 verified chain clears it when the base advances. Recovery still
-validates the root, journal, and decisions independently. Upgrade all
-readers to support flag 8 before enabling a checkpointed publisher.
+validates the root, journal, and decisions independently.
 
 The local `.publisher-v1` checkpoint may also carry a 32-byte
 `PrefixProof` per table, starting at the beginning of the journal
@@ -465,9 +723,8 @@ the publisher to verify
 by extending its saved chain to that point.
 
 When recovery folds the full atomic window with one generation per
-record, the first recycle writes the complete chain into the existing
-flag 8 proof field even when no publisher is active, so readers must
-support flag 8 before opening a database recovered by this build. On a
+record, the first recycle writes the complete chain into the
+flag 8 proof field even when no publisher is active. On a
 subsequent open with a matching retention index and an empty current
 window, the source reconstructs the chain from the previous header and
 validates every record through the new base sequence, restoring the
@@ -476,11 +733,11 @@ own checkpoint and WAL before consuming those records.
 
 ### Local publisher checkpoint
 
-Although the filename remains `.publisher-v1`, new writers emit the
-binary layout below (readers also accept checksummed JSON checkpoints
-from earlier builds, though downgrading may require reseeding). A
-checkpoint is at most 4 MiB including the trailing SHA-256 of all
-preceding bytes, which must be verified before decoding. All integers
+The [publisher checkpoint](../snapshot/publisher_resume.go) lives in a
+file named `.publisher-v1` and uses the binary layout below. The reader
+also accepts a checksummed JSON checkpoint, which no current writer
+produces. A checkpoint is at most 4 MiB including the trailing SHA-256 of
+all preceding bytes, which must be verified before decoding. All integers
 are little-endian.
 
 | Field | Encoding |
@@ -509,12 +766,15 @@ invalid for a source position.
 
 ### Publisher retention index
 
-An explicit local checkpoint writes `.publisher-retention-v1` under
-the source tables directory. Its first 32 bytes are the SHA-256 of the
+An explicit local checkpoint writes the
+[retention index](../sql/driver/journal_retention.go)
+`.publisher-retention-v1` under the source tables directory. Its first 32
+bytes are the SHA-256 of the
 ASCII string `publisher-retention-v1`, a zero byte, and the 64
-lowercase hex characters of the base snapshot ID (older indexes used
-the exact checkpoint checksum, and recovery accepts either key for
-startup retention).
+lowercase hex characters of the base snapshot ID, so every checkpoint of
+one seed shares it. Startup retention accepts this key or the exact
+checkpoint checksum, whereas a live handoff requires the checksum, and
+neither key substitutes for verifying the journal.
 
 Each 40-byte entry stores the 16-byte journal ID followed by three
 little-endian u64 values for base generation, base sequence, and
@@ -534,7 +794,8 @@ authorize replay (see
 ### Split archive
 
 While waiting for a publisher to reconnect, a local source may cache
-pending journal records in `<table>.vjc.vsplit`. Treat this file as
+pending journal records in the [split archive](../internal/storeio/image_archive.go)
+`<table>.vjc.vsplit`. Treat this file as
 table data; it is optional, so its absence never blocks database
 recovery.
 
@@ -562,17 +823,16 @@ header, descriptors, and payload.
 The first frame may contain multiple windows, while every appended
 frame holds a single window starting at offset zero with the previous
 frame's ending base generation and sequence and matching retention key,
-store ID, and journal ID (appending adds 200 bytes plus the new
-records). Older readers expecting a single frame may need a fresh seed.
+store ID, and journal ID. Appending therefore adds 200 bytes plus the new
+records: a 120-byte header, one 48-byte descriptor, and a 32-byte digest.
 
 Total record payload across all frames is budgeted at 512 MiB per
-table, with each descriptor still referencing a range within a single
-journal window of at most 51,563 sectors of 512 bytes (older readers
-may require a new seed for larger archives). Archives larger than
-1 MiB plus the 152-byte envelope stream to scratch with at most 30,720
-descriptors in a streamed chain; on-disk fields are unchanged. Before
-narrowing physical offsets in memory, readers check journal capacity
-and verify that the generation delta equals
+table, and each descriptor references a range within a single
+journal window of at most 51,563 sectors of 512 bytes. Archives larger
+than 1 MiB plus the 152-byte envelope stream to scratch with at most
+30,720 descriptors in a streamed chain and use the same on-disk fields.
+Before narrowing physical offsets in memory, readers check journal
+capacity and verify that the generation delta equals
 `next_sequence - 1 - base_sequence`, while mirror offsets remain
 64-bit.
 
@@ -595,23 +855,47 @@ bytes, u64 sequence, u64 generation, and two u32 fields completing the
 | 3 atomic batch | Entry count and body length | Ordered entries for one generation |
 | 4 conditional batch | Entry count and body length | 32-byte prepare binding followed by entries |
 | 5 delta batch | Entry count and body length | Entries for consecutive generations |
+| 7 compressed batch | Entry count and body length | [`VJW1`](formats/wal-and-durability.md#23-vjw1-compressed-batch-body) encoding of a kind 3 body |
+| 8 compressed delta batch | Entry count and body length | `VJW1` encoding of a kind 5 body |
+| 9 field delta | Key length and value length | Key then one integer field change |
 
 Each batch entry holds u16 kind, two reserved bytes, u32 key length,
-u32 value length, key, and value. Entry kind is 1 (put), 2 (delete),
-or 6 (stamped put, valid only inside a batch). A stamped put prefixes
-its nonempty row value with a 12-byte row stamp (i64 wall time and i32
-logical counter, both nonnegative and not both zero); readers without
-stamp support reject kind 6 as unknown. A checksum pair follows the
-body (covering both prefix and body), followed by alignment padding.
-For example, a standalone put with a three-byte key and five-byte
-value occupies 48 bytes including framing, padded to 512 bytes on a
-512-byte journal.
+u32 value length, key, and value. The entry kinds are:
 
-Replay stops at the end of the contiguous valid prefix so a torn final
-append contributes no partial batch; never scan ahead for a later magic
-string. A checksum-valid unknown record kind or invalid magic is a
-format error. Both open and replay run identical record validation, and
-zero magic alone does not prove a journal is empty.
+| Entry kind | Value | Allowed in |
+| ---: | --- | --- |
+| 1 put | Row value | Kinds 3, 4, 5 |
+| 2 delete | Empty | Kinds 3, 4, 5 |
+| 6 stamped put | 12-byte row stamp (i64 wall time and i32 logical counter, both nonnegative and not both zero), then a nonempty row value | Kinds 3, 4, 5 |
+| 9 field delta | u8 operation (0 add, 1 set), zigzag varint operand, u8 field-key length, and the quoted field key with its trailing colon | Kinds 3, 5 |
+
+Kinds 3 and 4 require strictly ascending keys, because the batch is one
+generation in which each key has one final value. Kind 5 keeps entries in
+commit order and may repeat a key. Kind 6 never appears as a top-level
+record.
+
+A checksum pair follows the body and covers both prefix and body. The
+remaining bytes to the next sector boundary are alignment padding. They
+are not zeroed: when at least eight bytes remain, the writer stores a
+[guard word](../internal/storeio/recovery_journal_framing.go) derived from
+the generation and checksum and leaves the rest untouched, and a shorter
+remainder is cleared. Readers bound each record by its lengths and never
+interpret padding. For example, a standalone put with a three-byte key
+and five-byte value occupies 48 bytes including framing and pads to 512
+bytes on a 512-byte journal.
+
+Replay accepts the longest contiguous prefix of valid records and
+applies the same validation whether it runs at open or during
+replay:
+
+| Condition at the append position | Result |
+| --- | --- |
+| The checksum pair fails, the declared length does not fit the region, or the sequence is not the next one | The valid prefix ends here. The bytes are a torn append or a stale record from before a recycle, and the next append overwrites them. |
+| The checksum pair verifies, but the magic, kind, entry grammar, generation order, or conditional chain is invalid | Corruption, reported as `ErrRecoveryJournalRecord`; the open fails. |
+
+A torn final append therefore contributes no partial batch. Never scan
+ahead for a later magic string, and do not treat zero magic alone as proof
+that a journal is empty.
 
 ### Resolve a cross-table decision
 
@@ -620,12 +904,16 @@ contains a 16-byte marker ID, u64 epoch, and u64 transaction ID. The
 [decision log](../internal/storeio/txn_marker.go) alternates two
 512-byte headers starting with `VTXNMRK\x00`, u32 format, u32 size,
 16-byte marker ID, and u64 epoch, base sequence, capacity, and recycle
-count, with flags at offset 64 and the checksum pair at offset 504.
+count, with flags at offset 64 and the checksum pair at offset 504. The
+valid header with the greater recycle count wins.
 
 A `VTMR` decision (kind 1) encodes its sequence, transaction ID, and
 target count in a 32-byte prefix, followed by 40-byte targets holding
-store ID, journal ID, and prepared generation; kind 2 records
-retirement.
+store ID, journal ID, and prepared generation. Kind 2 records the
+retirement of one store and has no body. The
+[transaction marker layout](formats/wal-and-durability.md#25-cross-table-transaction-decision-log-vtxnmrk-and-vtmr)
+lists every field and the rules that separate a torn tail from
+corruption.
 
 When two table journals both carry a prepare for transaction 42, only
 a matching decision commits both; two valid prepare checksums without
@@ -634,18 +922,35 @@ of the directory cannot determine the transaction outcome.
 
 ## Raft WAL and replicated hidden state
 
-The [node store](../internal/raftstore/node_store.go) maintains a
-descriptor catalog and a [segmented log](../internal/raftstore/seglog/).
-The separate Raft WAL uses preallocated, 4 KiB-aligned AES-256-GCM
-records with digest chaining and alternating current slots. Replaying
-a Ready batch carrying the same node incarnation and Ready ID is
-idempotent; VibeDB transfers snapshots as certified artifacts and
+Two Raft log formats are current. The
+[node store](../internal/raftstore/node_store.go) shares one
+[segmented log](../internal/raftstore/seglog/) and descriptor catalog
+among all the groups on a node. The
+[individual log](../internal/raftstore/header.go) serves a single group
+and uses preallocated, 4 KiB-aligned AES-256-GCM records with digest
+chaining and alternating current slots. The
+[durability chapter](formats/wal-and-durability.md) specifies both.
+Replaying a Ready batch carrying the same node incarnation and Ready ID
+is idempotent. VibeDB transfers snapshots as certified artifacts and
 activates a new WAL base rather than sending `MsgSnap`.
 
 Because the replicated state machine stores private rows alongside
 user data and reopen rejects unknown rows, decode the
 [state document](../internal/replicatedstate/state_codec.go) before
-checking snapshot counts.
+checking snapshot counts. Each owner allocates row keys inside one
+16-prefix [key block](../internal/systemkey/prefix.go), and compile-time
+checks keep the blocks adjacent and disjoint:
+
+| First key byte | Owner |
+| --- | --- |
+| `0x10`–`0x1f` | Distributed transactions |
+| `0x20`–`0x2f` | Route gates |
+| `0x30`–`0x3f` | Backup |
+| `0x40`–`0x4f` | Request ledger |
+| `0x50`–`0x5f` | Execution pins |
+| `0x60`–`0x6f` | Split-capture activation |
+| `0x70`–`0x7f` | In-place relation manifest |
+| `0x80`–`0xff` | Unallocated; any such row fails the open |
 
 ### Sessions and pins
 
@@ -689,8 +994,9 @@ reconstructs the count from transaction controls. Result rows are 232
 bytes.
 
 The state document counts lapse rows, while route-gate rows (prefix
-`0x20`) and the split-capture activation row require a separate tally
-even when they sort ahead of ledger rows. The verifier checks the
+`0x20`), the split-capture activation row, and the relation-manifest row
+require a separate tally even when they sort ahead of ledger rows. The
+verifier checks the
 running total after each chunk and the exact combined total at the
 system-table boundary and footer; bytes 440–448 of the resume cursor's
 448-byte fixed prefix store this extra tally as a little-endian u64.
@@ -756,17 +1062,21 @@ session-based acquisition.
 ## Related binary format specifications
 
 - [Internal storage and index formats](formats/README.md) holds the master
-  magic registry and context disambiguation table.
-- [Storage leaves and sidecar bundle](formats/storage-leaves.md) covers
-  `VPK1`/`VPT2`, `ALP1`, `BWV1`, `VPC2`, `FSST`, `VCC2`/`VCD1`/`VFD1`,
-  `VRS1`/`VRT1`/`TVR1`, `DML1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`,
-  `TVC1`, `VCS1`), `VSK1`, and `HCS1`.
-- [WAL and durability formats](formats/wal-and-durability.md) covers the `VJW`
-  codec family (`VJW1` journal batches, `VJW2` standalone WAL frames) and
-  `SMF1` checkpoint manifests.
-- [Index formats](formats/indexes.md) covers `VLI2` PGM learned indexes,
-  `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max
-  WAND full-text indexes.
+  magic registry and the context rules for tags that share a name.
+- [Format architecture](formats/ARCHITECTURE.md) maps each format family to
+  the package that owns it.
+- [Storage leaves and sidecar bundle](formats/storage-leaves.md) covers the
+  `VCS1` and `VCSB` leaves, their column encodings, and the `VSB1` sidecar
+  bundle.
+- [Index formats](formats/indexes.md) covers learned, exact, full-text,
+  vector, spatial, and columnar secondary indexes.
+- [WAL and durability formats](formats/wal-and-durability.md) covers redo
+  framing, `VJW1` batch compression, decision markers, undo capsules,
+  checkpoint certificates, and both Raft logs.
+- [Distributed and replication formats](formats/distributed-and-replication.md)
+  covers replicated state, snapshot artifacts, backups, and exchange blocks.
+- [Wire protocols](formats/wire-protocols.md) covers the client and
+  inter-node transports.
 
 ## Source map
 

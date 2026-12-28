@@ -12,13 +12,32 @@ a single hybrid logical timestamp `T`.
 
 **Invariant.** A published default backup contains each distributed transaction
 in every participating group's artifact or in none. The gateway publishes a
-backup only when every group returns an artifact at the same `T` and neither
-the catalog generation nor its digest changed during collection.
+backup only when every group returns an artifact at the same `T`, every cut
+matches its catalog route, and neither the catalog generation nor its digest
+changed during collection.
 
 | Mode | Guarantee verified by the repository |
 | --- | --- |
 | Default | The [coordinator](../../internal/gatewayruntime/backup_operator.go) selects one hybrid logical timestamp `T` for every group and binds all cuts to it with a companion certificate. |
 | `--allow-partial-transactions` | Every group exports a valid snapshot under the same catalog, but each group chooses its own cut independently. |
+
+A repository remembers which mode published an operation. Repeating a backup ID
+under the other mode fails with `ErrBackupMode` rather than reinterpreting the
+published cuts.
+
+Operational commands live in the [backup runbook](../operations/backup-restore.md).
+The sections below describe how publication and restore distinguish committed
+artifacts from interrupted exports.
+
+## Component ownership
+
+| Component | Owns | Does not decide |
+| --- | --- | --- |
+| Gateway coordinator | The catalog inventory, `T`, retries, and the catalog operation record | Whether a group can still reconstruct `T` |
+| Shard backup reader | The pinned snapshot and the rewind to `T` for one group | Which groups belong to the backup |
+| Backup repository | Drafts, artifacts, the consistency sidecar, and the certificate that makes a backup exist | Whether the catalog changed during collection |
+| Catalog Raft group | The durable stage of each backup operation | Artifact contents |
+| Restore controller | The sealed operation, fresh identities, and the activation witness | Whether the source cluster should stop accepting writes |
 
 ### Shared-timestamp consistency
 
@@ -47,51 +66,74 @@ making at most four attempts with 20 ms, 40 ms, and 80 ms backoff between them;
 it never falls back to independent cuts. An operator-supplied `T` is neither
 shifted nor retried.
 
-Operational commands live in the [backup runbook](../operations/backup-restore.md).
-The sections below describe how publication and restore distinguish committed
-artifacts from interrupted exports.
-
 ## Backup: certificate-last cut vector
 
 ```mermaid
-flowchart LR
-    Cat[Catalog RF3 inventory] --> Ctl[Backup controller]
-    Ctl -->|per group| L["Group leader<br/>ReadIndex + pinned snapshot"]
-    L -->|two-pass stream| Repo[(Backup repository)]
-    Repo -->|all drafts fsynced| Cert[Publish certificate last]
+sequenceDiagram
+    participant G as Gateway coordinator
+    participant C as Catalog group
+    participant S as Group leaders
+    participant R as Backup repository
+    G->>C: Read inventory (generation, digest)
+    G->>S: Probe clocks, arm windows
+    G->>S: Export at T
+    S-->>R: Stream artifacts into fsynced drafts
+    G->>G: Check cut fences against routes
+    G->>C: Reread generation and digest
+    G->>C: Submit operation (collecting)
+    G->>R: Rename drafts, write sidecar, sync directory
+    G->>R: Rename certificate (commit point), sync directory
+    G->>C: Advance operation (certified, exported)
 ```
 
-1. Read the catalog's complete list of groups, covering the catalog itself, the
-   request ledger, and all data shards.
-2. Probe each leader's clock and select the highest commit clock as `T` unless
-   the operator supplied one. The probe also arms before-image recording on each
-   group so writes above `T` can be undone during export. Explicit timestamps
-   are probed as well: if `T` falls below any group's retained floor, the
-   backup is refused before any data streams and reports the earliest retained
-   timestamp across all groups. The controller then requests a snapshot from
-   each leader over `vibedb-shard-control` at a `ReadIndex` cut rewound to `T`.
-   The first pass computes the size and hash, and the second streams the exact
-   same bytes into a draft file.
-3. Verify each cut's ownership epoch, key range, and schema generation against
-   its route. Re-read the catalog and compare both its generation and digest so
-   a concurrent split, move, or schema change invalidates the inventory. On
-   mismatch, discard the drafts and restart collection; three failed attempts
-   return `gateway.ErrBackupCatalogDrift` (`gateway: catalog changed during
-   backup collection`).
-4. Submit the catalog operation only after that check succeeds, freezing its
-   inventory. Verify and sync all draft files, publish the certificate last,
-   and advance the catalog operation.
+1. **Read the inventory.** Read the catalog's complete list of groups, covering
+   the catalog itself, the request ledger, and all data shards.
+2. **Choose `T`.** Probe each leader's clock and select the highest commit clock
+   as `T` unless the operator supplied one. The probe also arms before-image
+   recording on each group so writes above `T` can be undone during export.
+   Explicit timestamps are probed as well: if `T` falls below any group's
+   retained floor, the backup is refused before any data streams and reports
+   the earliest retained timestamp across all groups.
+3. **Export.** Request a snapshot from each leader over `vibedb-shard-control`,
+   at a `ReadIndex` cut rewound to `T`, with at most eight groups streaming at
+   once. The shard reads the pinned cut twice: the first pass computes the size
+   and hash that precede the body, and the second must reproduce the same bytes.
+   The gateway hashes the stream independently, compares it with the shard's
+   evidence, and syncs each draft file.
+4. **Certify the inventory.** Verify each cut's ownership epoch, key range, and
+   schema generation against its route, then reread the catalog and compare
+   both its generation and digest. A concurrent split, move, or schema change
+   therefore invalidates the inventory: the gateway discards the drafts and
+   restarts collection, and three failed attempts return
+   `gateway.ErrBackupCatalogDrift` (`gateway: catalog changed during backup
+   collection`).
+5. **Submit the catalog operation.** Only a certified inventory is submitted,
+   because the operation's intent binds that inventory and never changes.
+6. **Publish.** Rename the drafts to their artifact names, write and sync the
+   `consistent-<digest>.cert` sidecar that binds every cut to `T`, and sync the
+   repository directory. Then write and sync the certificate under a temporary
+   name, rename it, and sync the directory again. The certificate rename is the
+   only commit point; everything a certificate refers to is durable before it
+   exists.
+7. **Advance the catalog operation** from collecting to certified and exported.
 
-The certificate records the writer's `buildgate` wire and disk format
-identities. Export requires the `backup` capability and needs no restore
+The repository reserves the certificate and sidecar bytes before the first
+export begins, so a disk quota that admits the artifacts cannot run out while
+publishing them. The certificate records the writer's `buildgate` wire and disk
+format identities. Export requires the `backup` capability and needs no restore
 target.
 
 | Last durable change before a crash | Recovery action |
 | --- | --- |
-| Drafts only | Remove orphaned files; without a certificate the backup holds no publication authority. |
-| Submitted catalog intent without a certificate | Recollect only if the original catalog inventory still matches; otherwise start under a new backup ID. |
-| Certificate published while catalog remains in collecting state | Retry against the same repository. The gateway validates the certificate against the original inventory, mode, and timestamp before advancing the catalog, without contacting old shard leaders even after a split. |
+| Drafts, artifacts, or a sidecar without a certificate | Remove the orphaned files when the repository next opens; without a certificate the backup does not exist. |
+| Submitted catalog intent without a certificate | Recollect only if the original catalog inventory still matches; otherwise the gateway returns `ErrBackupCatalogDrift` and the backup needs a new ID. |
+| Certificate published while the catalog remains in the collecting state | Retry against the same repository. The gateway validates the certificate against the original inventory, mode, and timestamp before advancing the catalog, without contacting old shard leaders even after a split. |
 | Certificate renamed to a deletion marker and synced | Finish releasing the backup; only this marker authorizes unlinking the artifacts. |
+
+A client that loses the reply to a backup request repeats the same backup ID.
+The outcome is decided by the repository and the catalog operation, so the
+retry either finds the published certificate or collects again; it never
+publishes a second backup under that ID.
 
 ## Restore: fresh identities and gated activation
 
@@ -107,11 +149,11 @@ format build identities before reading artifact data, returning
 directory is self-contained and restore can proceed without the original
 repository.
 
-A staged retry must match the complete permit, including the destination
-cluster ID and incarnation. Because older staged proofs cover only the restore
-ID and certificate, this build refuses to resume them; in-flight restores must
-finish before upgrading, though backup files and staging permits retain their
-existing encoding.
+A 184-byte staging permit names the restore ID, the certificate, and the
+destination cluster ID and incarnation, and it is written only after every
+artifact is durable. A retry resumes the staging directory only when its permit
+is byte-identical to the one the retry would write; any difference refuses the
+directory instead of merging two restores.
 
 The sealed operation fixes the certificate, artifacts, destination schemas,
 policy, and generation-1 catalog. The destination must supply a distinct
@@ -122,9 +164,10 @@ rows.
 
 ### Check indexes
 
-Local writes rebuild exact indexes on demand, whereas global indexes travel as
-rows in their own relations. Before installing any group or opening a catalog
-session, `restore-activate` audits every ready global index:
+Local exact indexes are never copied: the destination rebuilds them from the
+restored rows through its ordinary durable writes. Global indexes, by contrast,
+travel as rows in their own relations. Before installing any group or opening a
+catalog session, `restore-activate` audits every ready global index:
 
 1. Stream all artifacts and derive the expected index entry key and locator
    from each base row using the gateway's index program.
@@ -140,10 +183,20 @@ its checksum.
 
 ### Open the target
 
-`restore-activate` records an activation witness in the three-replica target
-catalog and confirms it with a separate `ReadIndex`. The gateway then installs
-an in-memory serving grant on every node; because grants are not persisted, a
-restarted replica requires a fresh grant before serving requests.
+`ActivateRestore` opens the target in a fixed order, and a crash between steps
+repeats from the first one because each step recognizes its own completed work:
+
+1. Check the operator's restore capability on the independent target.
+2. Check that the index audit covers this operation and this target catalog.
+3. Install every group on its three fresh replica roots.
+4. Commit the activation witness to the three-replica target catalog.
+5. Observe the witness with a separate `ReadIndex`.
+6. Install a serving grant on every member.
+
+The grant is held in memory and is not persisted, so a restarted replica
+requires a fresh grant before serving requests. A replica that never receives
+one stays closed, which makes a partially activated target unavailable rather
+than inconsistent.
 
 ## Limitations
 
@@ -152,6 +205,10 @@ restarted replica requires a fresh grant before serving requests.
 - Restore cannot migrate schemas or cross incompatible build identities.
 - Each export scans logical data twice, and no required CI test combines live
   export, foreground load, and leader loss.
+- The gateway always collects complete artifacts and releases backups one at a
+  time. The repository also implements incremental collection and policy-based
+  pruning (`CollectConsistentIncrementalLive`, `PruneRepository`), but no
+  gateway request or command invokes them.
 - Writes above `T` must remain inside each group's before-image window
   (approximately six seconds, drawn from a per-process 64 MiB shared pool for
   records and indexes). Because each group pins its history only when its own
@@ -167,12 +224,12 @@ restarted replica requires a fresh grant before serving requests.
   500 ms wait or fail as not closed; because explicit timestamps are never
   retried, callers should choose a `T` at or slightly below current time and
   above the reported floor.
-- A shard process admits up to `max_source_concurrent` concurrent backup streams
-  from its replica-control manifest (prepare commands write 2). Requests past
-  that limit receive a typed busy refusal before any artifact byte streams, and
-  the gateway retries with jittered backoff (2 ms doubling to 250 ms) bounded
-  only by the request timeout, so high group counts slow backups rather than
-  failing them.
+- A shard process admits up to `max_source_concurrent` concurrent backup
+  requests, clock probes included, from its replica-control manifest (prepare
+  commands write 2). Requests past that limit receive a typed busy refusal
+  before any artifact byte streams, and the gateway retries with jittered
+  backoff (2 ms doubling to 250 ms) bounded only by the request timeout, so
+  high group counts slow backups rather than failing them.
 
 ## Tests that pin this design
 
@@ -181,23 +238,24 @@ restarted replica requires a fresh grant before serving requests.
 | [`TestGatewayBackupIsConsistentByDefault`](../../internal/gatewayruntime/serve_backup_test.go) | A `backup` request without the opt-out takes the shared-timestamp path. |
 | [`TestCollectConsistentLiveCoordinatesSharedHLCSnapshot`](../../internal/clusterbackup/consistent_test.go) | Every group's cut is certified at one timestamp under one companion certificate. |
 | [`TestAsOfArtifactCapturesCrossGroupTransactionAllOrNone`](../../internal/replicatedstate/as_of_artifact_test.go) | A transaction across groups is in every rewound artifact or in none. |
-| [`TestRF3ExplicitTimestampBackupArmsHistory`](../../cmd/vibedb-shard/rf3_backup_explicit_timestamp_test.go) | An explicit timestamp starts each group's history itself and is refused up front, naming the floor, only when it is below retained history. |
+| [`TestRF3BackupAsOfSnapshotReaderCutsAtTheRequestedTimestamp`](../../cmd/vibedb-shard/rf3_backup_consistent_test.go) | The shard's own reader cuts exactly at the requested timestamp. |
+| [`TestRF3BackupAsOfSnapshotReaderWaitsForAnIdleGroupToClose`](../../cmd/vibedb-shard/rf3_backup_consistent_test.go) | An idle group is nudged until its closed timestamp reaches the cut. |
+| [`TestRF3ExplicitTimestampBackupArmsHistory`](../../cmd/vibedb-shard/rf3_backup_explicit_timestamp_test.go) | An explicit timestamp starts each group's history itself and is refused up front, naming the floor, only when it is below retained history. The test connects the shard readers, the wire service, and the repository. |
 | [`TestRF3BackupWaitsForTheShardsStreamSlots`](../../cmd/vibedb-shard/rf3_backup_source_busy_test.go) | Three groups on one shard that admits two streams still back up: the third export waits for a slot. |
 | [`TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp`](../../internal/gatewayruntime/backup_consistent_test.go) | A refused timestamp is discarded and a fresh one is probed, within the retry bound. |
 | [`TestBackupCatalogDriftExhaustsBudgetWithNamedError`](../../internal/gatewayruntime/backup_drift_test.go) | Catalog drift discards the drafts, and three attempts end with the named error. |
+| [`TestCollectConsistentLiveCrashPointsNeverWedgeAndRecoverCleanly`](../../internal/clusterbackup/consistent_test.go) | A crash around the sidecar and certificate leaves a repository that reopens and accepts a retry. |
 | [`TestRepositoryCrashBoundariesNeverExposePartialPublicationOrReleasedBackup`](../../internal/clusterbackup/repository_test.go) | A crash at each durable step leaves either no backup, a published one or a finished release. |
 | [`TestServiceAsOfFailsClosedOnPrunedHistoryMissingHookAndLaggingCut`](../../internal/clusterbackupservice/service_test.go) | The shard service refuses a timestamp it cannot rewind to. |
 | [`TestRestoreRefusesBackupFromAnotherBuildBeforeReadingArtifacts`](../../internal/clusterbackup/build_identity_test.go) | Restore rejects another build's backup before reading artifact data. |
+| [`TestRestoreStagingRootPublishesPermitLastAndReopensExactArtifacts`](../../internal/clusterbackup/staging_root_test.go) | The staging permit is written after the artifacts, and a reopened directory must match it. |
+| [`TestReplicatedRestoreRebuildsLocalExactIndexes`](../../sql/driver/replicated_restore_local_index_test.go) | Every local index posting on the target is implied by a restored row. |
 | [`TestRestoreIndexAuditProvesGlobalIndexesAcrossGroups`](../../gateway/restore_index_audit_test.go) | The audit accepts matching index and base rows and reports a mismatch. |
 | [`TestRestoreActivationRequiresIndependentTargetCapabilityBeforeEffects`](../../gateway/restore_activation_test.go) | Activation checks the operator's capabilities before it changes anything. |
 | [`TestRestoredRF3ExternalProcessServingAndFailover`](../../cmd/vibedb-shard/restore_rf3_process_test.go) | Real restored processes serve only after the activation witness is committed to the target catalog and read back, and keep serving across a failover. It is the CI gate below. |
 
-No test currently drives the shard's own backup reader
-([rf3_backup_consistent.go](../../cmd/vibedb-shard/rf3_backup_consistent.go))
-through a live export; the service tests substitute a stub reader.
-
 ## Source map
 
-- Backup: [internal/clusterbackup/certificate.go](../../internal/clusterbackup/certificate.go), [consistent.go](../../internal/clusterbackup/consistent.go), [repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [cmd/vibedb-shard/rf3_backup_consistent.go](../../cmd/vibedb-shard/rf3_backup_consistent.go), [internal/replicatedstate/as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go)
-- Restore: [gateway/restore_index_audit.go](../../gateway/restore_index_audit.go), [internal/clusterrestore/operation.go](../../internal/clusterrestore/operation.go), [serving_grant.go](../../internal/clusterrestore/serving_grant.go), [internal/restoreservice/installer.go](../../internal/restoreservice/installer.go)
+- Backup: [internal/clusterbackup/certificate.go](../../internal/clusterbackup/certificate.go), [consistent.go](../../internal/clusterbackup/consistent.go), [live_collect.go](../../internal/clusterbackup/live_collect.go), [repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [internal/gatewayruntime/backup_operator.go](../../internal/gatewayruntime/backup_operator.go), [cmd/vibedb-shard/rf3_backup_consistent.go](../../cmd/vibedb-shard/rf3_backup_consistent.go), [internal/replicatedstate/as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go)
+- Restore: [internal/clusterbackup/staging_root.go](../../internal/clusterbackup/staging_root.go), [gateway/restore_index_audit.go](../../gateway/restore_index_audit.go), [gateway/restore_activation.go](../../gateway/restore_activation.go), [internal/clusterrestore/operation.go](../../internal/clusterrestore/operation.go), [serving_grant.go](../../internal/clusterrestore/serving_grant.go), [internal/restoreservice/installer.go](../../internal/restoreservice/installer.go)
 - CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)
