@@ -277,21 +277,33 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 			c.All = true
 		}
 	}
-	parts := strings.Fields(strings.ToLower(prefix))
+	var fields [3]string
+	parts := fields[:0]
+	for word := range strings.FieldsSeq(prefix) {
+		if len(parts) == cap(parts) {
+			return bad()
+		}
+		parts = append(parts, word)
+	}
 	if c.IsClose {
 		if len(parts) != 0 {
 			return bad()
 		}
 		return c, true, nil
 	}
-	if n := len(parts); n > 0 && (parts[n-1] == "from" || parts[n-1] == "in") {
+	if n := len(parts); n > 0 && (eqFoldASCII(parts[n-1], "from") || eqFoldASCII(parts[n-1], "in")) {
 		parts = parts[:n-1]
 	}
 	c.count = 1
 	if len(parts) > 0 {
-		switch parts[0] {
-		case "next", "prior", "first", "last", "relative", "absolute":
-			c.direction = parts[0]
+		for _, direction := range [...]string{"next", "prior", "first", "last", "relative", "absolute"} {
+			if eqFoldASCII(parts[0], direction) {
+				c.direction = direction
+				break
+			}
+		}
+		switch {
+		case c.direction != "":
 			parts = parts[1:]
 			if c.direction == "relative" || c.direction == "absolute" {
 				if len(parts) != 1 {
@@ -307,8 +319,8 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 			if len(parts) != 0 {
 				return bad()
 			}
-		case "forward", "backward":
-			c.backwards = parts[0] == "backward"
+		case eqFoldASCII(parts[0], "forward"), eqFoldASCII(parts[0], "backward"):
+			c.backwards = eqFoldASCII(parts[0], "backward")
 			parts = parts[1:]
 		}
 	}
@@ -316,7 +328,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 		return bad()
 	}
 	if len(parts) == 1 {
-		if parts[0] == "all" {
+		if eqFoldASCII(parts[0], "all") {
 			c.All = true
 		} else {
 			n, err := strconv.Atoi(parts[0])

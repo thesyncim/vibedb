@@ -66,7 +66,7 @@ func TestNameTableDeleteDuringScanAndRestore(t *testing.T) {
 			t.Fatalf("lookup %q after removal = %d, %t", k, v, ok)
 		}
 	}
-	names = restoreNamedMeta(names, snap, false)
+	names = names.restore(snap, false)
 	for i, k := range keys {
 		if v, ok := names.find(k); !ok || v != i {
 			t.Fatalf("lookup %q after restore = %d, %t", k, v, ok)

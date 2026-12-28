@@ -25,7 +25,7 @@ func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCat
 	if s == nil {
 		return cur, false, errors.New("vibedb: internal CREATE ROLE statement is nil")
 	}
-	if sota5EqFoldASCII(s.Name, sqlast.PublicRole) {
+	if eqFoldASCII(s.Name, sqlast.PublicRole) {
 		return cur, false, errors.New("vibedb: role name cannot be PUBLIC")
 	}
 	next := cur.Clone()

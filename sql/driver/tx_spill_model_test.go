@@ -30,7 +30,7 @@ func TestTxSpillSetModel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer sp.close()
-			set, err := newTxSpillSet(sp)
+			set, err := sp.newSet()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,7 +151,7 @@ func TestTxSpillPutAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer sp.close()
-			set, err := newTxSpillSet(sp)
+			set, err := sp.newSet()
 			if err != nil {
 				t.Fatal(err)
 			}

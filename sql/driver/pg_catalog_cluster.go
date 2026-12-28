@@ -293,7 +293,8 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 }
 
 func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
-	switch strings.ToUpper(f.SQLType) {
+	var fold foldBuffer
+	switch fold.upper(f.SQLType) {
 	case "DATE":
 		return pgBuiltinTypes[13] // date (1082)
 	case "TIME":

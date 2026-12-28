@@ -598,19 +598,12 @@ type database struct {
 	// after that cut definitely failed. The table remains owned by tables;
 	// this list is only a fail-closed registration barrier. Every later catalog
 	// or data mutation retries it before doing work.
-	txnReattach          []*durable.Table
-	catalogWritePending  bool
-	catalogFencePending  bool
-	tableDirFencePending bool
-	bulkLoad             bool // see beginBulkLoadLocked
-	bulkDeferred         []*durable.Table
+	txnReattach  []*durable.Table
+	bulkDeferred []*durable.Table
 	// primaryKeyRewrites counts ALTER TABLE ADD PRIMARY KEY statements that
 	// rebuilt a populated table's storage under the new key; see
 	// (*conn).PrimaryKeyRewrites.
 	primaryKeyRewrites atomic.Uint64
-	closed             bool
-	closedAtomic       atomic.Bool
-	closeDone          bool
 	// txnLog is the caller-owned decision log for multi-table commits. Initial
 	// recovery opens the complete hidden+user table set as one private
 	// phase before this handle becomes reachable.
@@ -624,16 +617,6 @@ type database struct {
 	// It is recovered before any table becomes reachable and gracefully
 	// checkpointed before table/TxnLog close.
 	checkpointGroup *durable.CheckpointGroup
-	// replicatedSeedRecovery authorizes only the exact child-stage reopen path
-	// to inspect a missing certificate beside a clean staged user image.
-	// replicatedSeedPending keeps that image non-serving until a sealed stage
-	// proves the seed and installs its exact immutable snapshot base through the
-	// group-owned same-index transition.
-	replicatedSeedRecovery bool
-	replicatedSeedPending  bool
-	// Snapshot recovery can include imported hidden rows before certification,
-	// but must reject ordinary initialized checkpoints before replay begins.
-	replicatedSnapshotRecovery bool
 	// txnLimits is the driver's normalized cross-table commit bound, matching
 	// durable's package defaults. UpdateTables is fail-closed at zero.
 	txnLimits durable.TxnLimits
@@ -685,7 +668,6 @@ type database struct {
 	// recovery opener. It authorizes target checkpoint membership selection and
 	// exact target-machine replay before any serving claim can be minted.
 	schemaTransition          []byte
-	schemaMembershipSelected  bool
 	schemaMembership          durable.CheckpointMembershipWitness
 	schemaCheckpointAuthority [32]byte
 	schemaAuthorization       [32]byte
@@ -704,6 +686,25 @@ type database struct {
 	sparseIdx           *sparseRegistry
 	pgftsIdx            *pgftsRegistry
 	tableSchemaRevSeq   uint64
+
+	catalogWritePending  bool
+	catalogFencePending  bool
+	tableDirFencePending bool
+	bulkLoad             bool // see beginBulkLoadLocked
+	closed               bool
+	closedAtomic         atomic.Bool
+	closeDone            bool
+	// replicatedSeedRecovery authorizes only the exact child-stage reopen path
+	// to inspect a missing certificate beside a clean staged user image.
+	// replicatedSeedPending keeps that image non-serving until a sealed stage
+	// proves the seed and installs its exact immutable snapshot base through the
+	// group-owned same-index transition.
+	replicatedSeedRecovery bool
+	replicatedSeedPending  bool
+	// Snapshot recovery can include imported hidden rows before certification,
+	// but must reject ordinary initialized checkpoints before replay begins.
+	replicatedSnapshotRecovery bool
+	schemaMembershipSelected   bool
 }
 
 func (d *database) nextTableSchemaRevLocked() uint64 {

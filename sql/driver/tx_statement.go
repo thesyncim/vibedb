@@ -365,7 +365,7 @@ func (t *tx) execMutationOver(
 		}
 		actionMeta = state.incarnation.meta
 		upsert := event == sqlast.TriggerInsert && statement.Tree().Insert.OnConflictUpdate != nil
-		triggers = newDMLTriggers(prepared, actionMeta, event, upsert)
+		triggers = prepared.dmlTriggers(actionMeta, event, upsert)
 	}
 
 	// A BEFORE statement program may have already written to other tables
@@ -451,7 +451,7 @@ func (t *tx) execMutationOver(
 	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	if err := checkTransactionUnique(ctx, state, staged); err != nil {
+	if err := state.checkUnique(ctx, staged); err != nil {
 		return nil, err
 	}
 	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {

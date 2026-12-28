@@ -152,17 +152,17 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				include = true
 			}
 			trimmedSQLType := strings.TrimSpace(col.SQLType)
-			if sota5EqFoldASCII(trimmedSQLType, "JSON") {
+			if eqFoldASCII(trimmedSQLType, "JSON") {
 				f.SQLType = "JSON"
 				hasJSONCols = true
 				include = true
-			} else if sota5EqFoldASCII(trimmedSQLType, "JSONB") {
+			} else if eqFoldASCII(trimmedSQLType, "JSONB") {
 				f.SQLType = "JSONB"
 				hasJSONCols = true
 				include = true
 			}
 			if kind, _ := classifyTypedSQLType(trimmedSQLType); kind != typedNone {
-				f.SQLType = sota5ToUpperASCIIFast(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
+				f.SQLType = strings.ToUpper(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
 				hasTypedCols = true
 				include = true
 			} else if trimmedSQLType == "" {
@@ -239,14 +239,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	if len(triggers) > 0 {
-		if err := (&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}).validateReplicatedTriggers(); err != nil {
+		if err := (&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: eqFoldASCII(ct.AccessMethod, "columnar")}).validateReplicatedTriggers(); err != nil {
 			return nil, err
 		}
 	}
 	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}
+	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: eqFoldASCII(ct.AccessMethod, "columnar")}
 	// The catalog describes user keys. Physical shard descriptors instead
 	// use an encoded storage key, which cannot validate a transition join.
 	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
@@ -592,54 +592,18 @@ func isSeqFuncIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func containsSQLFuncCall(lower, name string) bool {
-	offset := 0
-	for {
-		idx := strings.Index(lower[offset:], name)
-		if idx < 0 {
-			return false
-		}
-		pos := offset + idx
-		beforeOK := pos == 0 || !isSeqFuncIdentByte(lower[pos-1])
-		after := pos + len(name)
-		for after < len(lower) && (lower[after] == ' ' || lower[after] == '\t' || lower[after] == '\n' || lower[after] == '\r') {
-			after++
-		}
-		if beforeOK && after < len(lower) && lower[after] == '(' {
-			return true
-		}
-		offset = pos + len(name)
-	}
-}
-
 func containsSQLFuncCallFold(src, name string) bool {
-	if len(name) == 0 || len(src) < len(name) {
+	if name == "" {
 		return false
 	}
-	first := sota5ToLowerASCII(name[0])
 	offset := 0
 	for offset <= len(src)-len(name) {
-		idx := -1
-		for i := offset; i <= len(src)-len(name); i++ {
-			if sota5ToLowerASCII(src[i]) != first {
-				continue
-			}
-			matched := true
-			for j := 1; j < len(name); j++ {
-				if sota5ToLowerASCII(src[i+j]) != name[j] {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				idx = i
-				break
-			}
-		}
+		idx := indexFoldASCII(src[offset:], name)
 		if idx < 0 {
 			return false
 		}
-		beforeOK := idx == 0 || !isSeqFuncIdentByte(sota5ToLowerASCII(src[idx-1]))
+		idx += offset
+		beforeOK := idx == 0 || !isSeqFuncIdentByte(lowerASCIIByte(src[idx-1]))
 		after := idx + len(name)
 		for after < len(src) && (src[after] == ' ' || src[after] == '\t' || src[after] == '\n' || src[after] == '\r') {
 			after++

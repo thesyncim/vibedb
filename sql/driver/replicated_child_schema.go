@@ -5,9 +5,9 @@ package driver
 import (
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
@@ -42,7 +42,10 @@ func ValidateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 
 // Only retain parsers for small DDL batches. Unusually large schemas
 // should not keep their parsing arenas alive across provisioning calls.
-var childSchemaParsers = sync.Pool{New: func() any { return new(vibesql.Parser) }}
+var childSchemaParsers = memlife.NewPool[vibesql.Parser](nil, func(p *vibesql.Parser) bool {
+	p.Release()
+	return true
+})
 
 func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string, createTable string,
 	statements []string, globals []ReplicatedGlobalIndexRelation, expected *ReplicatedShardRelationIdentity,
@@ -77,7 +80,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			}
 		}
 	}
-	parser := childSchemaParsers.Get().(*vibesql.Parser)
+	parser := childSchemaParsers.Get()
 	if total <= 4096 {
 		defer childSchemaParsers.Put(parser)
 	}

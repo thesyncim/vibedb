@@ -45,7 +45,7 @@ func (t *tx) newStreamArbiter(state *txTable, index *indexMeta) (*streamArbiter,
 		}
 		t.spill = spill
 	}
-	tuples, err := newTxSpillSet(t.spill)
+	tuples, err := t.spill.newSet()
 	if err != nil {
 		return nil, err
 	}

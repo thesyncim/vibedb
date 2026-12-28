@@ -81,7 +81,7 @@ func (t *tx) commitTxStagedWithFK(
 	}
 	defer t.conn.db.mu.RUnlock()
 
-	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv())
+	plan := t.conn.exprEnv().newFKMutationPlan(t.conn.db, t)
 	plan.triggerOwner = owner
 	defer plan.close()
 
@@ -207,7 +207,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	// overlaid with this transaction's final pending writes across all dirty tables.
 	// The write sets overlay the live store directly; no per-row plan edit
 	// is built, so a write set of any size is checked in bounded memory.
-	plan := newFKMutationPlan(db, nil, t.conn.exprEnv())
+	plan := t.conn.exprEnv().newFKMutationPlan(db, nil)
 	defer plan.close()
 	plan.bindCommitTables(dirty)
 
@@ -406,7 +406,7 @@ func (t *tx) foreignKeyRowCheck(childName string, fk foreignKeyMeta) (check func
 	if err != nil {
 		return nil, nil, err
 	}
-	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv())
+	plan := t.conn.exprEnv().newFKMutationPlan(t.conn.db, t)
 	raw := make([][]byte, 0, store.MaxIndexColumns)
 	return func(doc []byte) error {
 		values, null, err := extractFKRawValues(doc, paths, raw[:0])

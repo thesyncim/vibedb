@@ -131,7 +131,7 @@ func (p *updatedParents) Done(ctx context.Context) error {
 	c := p.t.conn
 	c.db.mu.RLock()
 	defer c.db.mu.RUnlock()
-	plan := newFKMutationPlan(c.db, p.t, c.exprEnv())
+	plan := c.exprEnv().newFKMutationPlan(c.db, p.t)
 	plan.triggerOwner = p.owner
 	defer plan.close()
 	if err := plan.propagateUpdateBatch(ctx, p.table, p.rows, 0); err != nil {

@@ -164,7 +164,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		seeds = append(seeds, seedDocument{key: key, document: patched})
 	}
 	if t.hasUniqueIndexes() && len(seeds) > 0 {
-		if err := checkTableUnique(ctx, t, seeds); err != nil {
+		if err := t.checkUnique(ctx, seeds); err != nil {
 			return nil, nil, err
 		}
 	}

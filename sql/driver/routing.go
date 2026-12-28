@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -265,11 +265,11 @@ func matchPlacementColumn(path *sqlast.PathExpr, placementColumns []string) (int
 	return 0, false
 }
 
-var constraintBuilderPool = sync.Pool{
-	New: func() any {
-		return distribution.NewConstraintBuilder()
-	},
-}
+var constraintBuilderPool = memlife.NewPool[distribution.ConstraintBuilder](distribution.NewConstraintBuilder, func(b *distribution.ConstraintBuilder) bool {
+	// Reset alone leaves borrowed scalar strings in the builder's private arrays.
+	*b = distribution.ConstraintBuilder{}
+	return true
+})
 
 // ConstraintBindScratch holds caller-owned reusable staging buffers for
 // [ConstraintProgram.BindInto]. Slices and string views inside the returned
@@ -283,16 +283,14 @@ type ConstraintBindScratch struct {
 	builder     *distribution.ConstraintBuilder
 }
 
-var constraintBindScratchPool = sync.Pool{
-	New: func() any {
-		return &ConstraintBindScratch{
-			constraints: make(distribution.BoundConstraints, 0, 4),
-			scalars:     make([]distribution.Scalar, 0, 4),
-			opScratch:   make([]distribution.Scalar, 0, 4),
-			numBuf:      make([]byte, 0, 128),
-		}
-	},
-}
+var constraintBindScratchPool = memlife.NewPool[ConstraintBindScratch](func() *ConstraintBindScratch {
+	return &ConstraintBindScratch{
+		constraints: make(distribution.BoundConstraints, 0, 4),
+		scalars:     make([]distribution.Scalar, 0, 4),
+		opScratch:   make([]distribution.Scalar, 0, 4),
+		numBuf:      make([]byte, 0, 128),
+	}
+}, func(s *ConstraintBindScratch) bool { s.Reset(); return true })
 
 // Reset clears borrowed references in s and drops oversized buffers so s can be
 // safely retained in a pool across requests.
@@ -300,32 +298,11 @@ func (s *ConstraintBindScratch) Reset() {
 	if s == nil {
 		return
 	}
-	clear(s.constraints)
-	if cap(s.constraints) > 1024 {
-		s.constraints = nil
-	} else {
-		s.constraints = s.constraints[:0]
-	}
-	clear(s.scalars)
-	if cap(s.scalars) > 1024 {
-		s.scalars = nil
-	} else {
-		s.scalars = s.scalars[:0]
-	}
-	clear(s.opScratch)
-	if cap(s.opScratch) > 256 {
-		s.opScratch = nil
-	} else {
-		s.opScratch = s.opScratch[:0]
-	}
-	if cap(s.numBuf) > 4096 {
-		s.numBuf = nil
-	} else {
-		s.numBuf = s.numBuf[:0]
-	}
-	if s.builder != nil {
-		s.builder.Reset()
-	}
+	s.constraints = memlife.ResetSlice(s.constraints[:cap(s.constraints)], 1024)
+	s.scalars = memlife.ResetSlice(s.scalars[:cap(s.scalars)], 1024)
+	s.opScratch = memlife.ResetSlice(s.opScratch[:cap(s.opScratch)], 256)
+	s.numBuf = memlife.ReuseBytes(s.numBuf, 4096)
+	s.builder = nil
 }
 
 // Reserve ensures s has capacity for at least constraints and scalars entries
@@ -475,10 +452,6 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 		if len(slot.constraints) == 1 && !slot.constraints[0].unbindable && len(slot.constraints[0].operands) == 1 {
 			value, err := operandValue(slot.constraints[0].operands[0], args)
 			if err != nil {
-				if builder != nil {
-					builder.Reset()
-					constraintBuilderPool.Put(builder)
-				}
 				return nil, err
 			}
 			if value == nil {
@@ -487,10 +460,6 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 			}
 			scalar, ok, err := scalarFromValue(value)
 			if err != nil {
-				if builder != nil {
-					builder.Reset()
-					constraintBuilderPool.Put(builder)
-				}
 				return nil, err
 			}
 			if !ok {
@@ -504,7 +473,8 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 			continue
 		}
 		if builder == nil {
-			builder = constraintBuilderPool.Get().(*distribution.ConstraintBuilder)
+			builder = constraintBuilderPool.Get()
+			defer constraintBuilderPool.Put(builder)
 		}
 		builder.Reset()
 		for _, c := range slot.constraints {
@@ -514,8 +484,6 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 			}
 			scalars, unbindable, err := bindOperandScalars(c.operands, args, scratch[:0])
 			if err != nil {
-				builder.Reset()
-				constraintBuilderPool.Put(builder)
 				return nil, err
 			}
 			scratch = scalars
@@ -524,16 +492,10 @@ func (p *ConstraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 				continue
 			}
 			if err := builder.AddMembership(scalars); err != nil {
-				builder.Reset()
-				constraintBuilderPool.Put(builder)
 				return nil, err
 			}
 		}
 		cons[i] = builder.Domain()
-	}
-	if builder != nil {
-		builder.Reset()
-		constraintBuilderPool.Put(builder)
 	}
 	return cons, nil
 }
@@ -545,16 +507,8 @@ func (p *constraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 // Route binds args and resolves the placed statement to an immutable route using
 // the caller-owned router. It is the route-after-bind entry point.
 func (p *constraintProgram) Route(router *distribution.Router, args []any) (distribution.Route, error) {
-	scratch := constraintBindScratchPool.Get().(*ConstraintBindScratch)
-	defer func() {
-		clear(scratch.constraints)
-		scratch.constraints = scratch.constraints[:0]
-		clear(scratch.scalars)
-		scratch.scalars = scratch.scalars[:0]
-		clear(scratch.opScratch)
-		scratch.opScratch = scratch.opScratch[:0]
-		constraintBindScratchPool.Put(scratch)
-	}()
+	scratch := constraintBindScratchPool.Get()
+	defer constraintBindScratchPool.Put(scratch)
 	cons, err := p.shared.BindInto(scratch, args)
 	if err != nil {
 		return distribution.Route{}, err

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -248,7 +247,8 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	if err != nil || sourceImage.SchemaGeneration != transition.From.SchemaGeneration ||
 		sourceImage.RelationManifestDigest != transition.FromManifest || transition.From != from ||
 		!sourceCatalog.ReplicatedShardStore.Equal(base) ||
-		!reflect.DeepEqual(sourceCatalog.ReplicatedApply, &applyProfile) {
+		sourceCatalog.ReplicatedApply == nil || !sourceCatalog.ReplicatedApply.equal(applyProfile) ||
+		(sourceCatalog.ReplicatedApply.Placement.ShardKeys == nil) != (applyProfile.Placement.ShardKeys == nil) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	targetRaw, err := readReplicatedSchemaTargetCatalog(dataDir, proof.Catalog)

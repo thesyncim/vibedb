@@ -274,7 +274,7 @@ func BenchmarkComplexRouter(b *testing.B) {
 		b.Run("BuildIndex", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := buildComplexSnapIndex(plan, pt.meta, mt.meta, nil, idx.parentTok, idx.memberTok, complexTableToken{}, pSnap, mSnap, nil); err != nil {
+				if _, err := plan.buildSnapIndex(pt.meta, mt.meta, nil, idx.parentTok, idx.memberTok, complexTableToken{}, pSnap, mSnap, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

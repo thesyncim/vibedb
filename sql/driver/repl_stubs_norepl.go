@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"hash"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -327,12 +327,18 @@ func (s *relationDigestScratch) writeText(text string) {
 
 func (s *relationDigestScratch) finish() [sha256.Size]byte {
 	var out [sha256.Size]byte
-	copy(out[:], s.Sum(nil))
-	s.Reset()
+	copy(out[:], s.Sum(s.fields[:0]))
+	relationDigestPool.Put(s)
 	return out
 }
 
-var relationDigestPool = sync.Pool{New: func() any { return &relationDigestScratch{Hash: sha256.New()} }}
+var relationDigestPool = memlife.NewPool[relationDigestScratch](func() *relationDigestScratch {
+	return &relationDigestScratch{Hash: sha256.New()}
+}, func(h *relationDigestScratch) bool {
+	h.Reset()
+	clear(h.fields[:])
+	return true
+})
 
 func (*schemaMeta) replicatedDigest() [sha256.Size]byte {
 	return [sha256.Size]byte{}

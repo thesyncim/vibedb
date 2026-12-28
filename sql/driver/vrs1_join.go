@@ -3,9 +3,7 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"sync"
 
-	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -21,10 +19,6 @@ const (
 	vrs1AdaptivePilotRows       = 512
 	vrs1SemiFilterMinDimRows    = 64
 )
-
-var vrs1AdaptiveMorselPool = sync.Pool{
-	New: func() any { return &query.AdaptiveMorselScratch{} },
-}
 
 type vrs1JoinTableSpec struct {
 	tableName string
@@ -560,7 +554,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		dimTables[i] = dt
 	}
 
-	r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+	r := vrs1JoinRowsPool.Get()
 	r.reset(c, s, plan)
 	r.factCache = fc
 	if r.factDelta = deltas[0]; r.factDelta != nil {
@@ -617,7 +611,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		}
 		if !cdOK {
 			var builtOK bool
-			cd, builtOK, err = buildVRS1CollapsedDims(&plan, dimTables)
+			cd, builtOK, err = plan.buildCollapsedDims(dimTables)
 			if err != nil {
 				r.releaseToPool()
 				return nil, false, nil

@@ -53,7 +53,7 @@ func (c *conn) execInsertTemp(
 		if s.transitionChild != nil {
 			meta = s.transitionChild
 		}
-		triggers = newDMLTriggers(s, meta, sqlast.TriggerInsert, tree.OnConflictUpdate != nil)
+		triggers = s.dmlTriggers(meta, sqlast.TriggerInsert, tree.OnConflictUpdate != nil)
 	}
 	if actions {
 		if (triggers.beforeStatement || triggers.afterStatement || triggers.afterRows) && c.triggerDepth == 0 {

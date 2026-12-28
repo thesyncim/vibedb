@@ -68,13 +68,13 @@ func infoSchemaColumnDefault(c pgCatalogColSnap) string {
 func pgFKActionSQLName(action string) string {
 	trimmed := strings.TrimSpace(action)
 	switch {
-	case sota5EqFoldASCII(trimmed, "RESTRICT"):
+	case eqFoldASCII(trimmed, "RESTRICT"):
 		return "RESTRICT"
-	case sota5EqFoldASCII(trimmed, "CASCADE"):
+	case eqFoldASCII(trimmed, "CASCADE"):
 		return "CASCADE"
-	case sota5EqFoldASCII(trimmed, "SET NULL") || sota5EqFoldASCII(trimmed, "SET_NULL"):
+	case eqFoldASCII(trimmed, "SET NULL") || eqFoldASCII(trimmed, "SET_NULL"):
 		return "SET NULL"
-	case sota5EqFoldASCII(trimmed, "SET DEFAULT") || sota5EqFoldASCII(trimmed, "SET_DEFAULT"):
+	case eqFoldASCII(trimmed, "SET DEFAULT") || eqFoldASCII(trimmed, "SET_DEFAULT"):
 		return "SET DEFAULT"
 	default:
 		return "NO ACTION"
@@ -173,10 +173,10 @@ func populateInfoSchemaColumns(col *store.Table, snap *pgCatalogSnapshot) error 
 			isIdentity := "NO"
 			idGen := ""
 			switch {
-			case sota5EqFoldASCII(c.identity, "ALWAYS"):
+			case eqFoldASCII(c.identity, "ALWAYS"):
 				isIdentity = "YES"
 				idGen = "ALWAYS"
-			case sota5EqFoldASCII(c.identity, "BY DEFAULT") || sota5EqFoldASCII(c.identity, "BY_DEFAULT"):
+			case eqFoldASCII(c.identity, "BY DEFAULT") || eqFoldASCII(c.identity, "BY_DEFAULT"):
 				isIdentity = "YES"
 				idGen = "BY DEFAULT"
 			}
@@ -507,7 +507,8 @@ func populateInfoSchemaSequencesFromSnap(col *store.Table, snap *pgCatalogSnapsh
 		if catalogName == "" {
 			catalogName = defaultCatalog
 		}
-		dataType := sota5ToLowerASCIIFast(s.meta.DataType)
+		var fold foldBuffer
+		dataType := fold.lower(s.meta.DataType)
 		if dataType == "" {
 			dataType = "bigint"
 		}

@@ -426,7 +426,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 	}
 
 	mkInsert := func(val int64) *directWriteReq {
-		r := directWriteReqPool.Get().(*directWriteReq)
+		r := directWriteReqPool.Get()
 		r.kind = directWriteInsert
 		r.tableName = "items"
 		r.epoch = epoch
@@ -436,7 +436,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		return r
 	}
 	mkUpdate := func(delta int64) *directWriteReq {
-		r := directWriteReqPool.Get().(*directWriteReq)
+		r := directWriteReqPool.Get()
 		r.kind = directWriteUpdate
 		r.tableName = "items"
 		r.epoch = epoch
@@ -493,7 +493,6 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		if tc.wantUpd && !tc.r.updated {
 			t.Fatalf("%s: updated=false", tc.name)
 		}
-		tc.r.reset()
 		directWriteReqPool.Put(tc.r)
 	}
 

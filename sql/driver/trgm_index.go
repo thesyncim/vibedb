@@ -332,10 +332,10 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 	}
 	for _, p := range ddl.withParams {
 		switch {
-		case sota5EqFoldASCII(p.Name, "unaccent"):
-			meta.Unaccent = sota5EqFoldASCII(p.Value, "true") || sota5EqFoldASCII(p.Value, "on") || p.Value == "1"
-		case sota5EqFoldASCII(p.Name, "case_sensitive"):
-			meta.CaseSensitive = sota5EqFoldASCII(p.Value, "true") || sota5EqFoldASCII(p.Value, "on") || p.Value == "1"
+		case eqFoldASCII(p.Name, "unaccent"):
+			meta.Unaccent = eqFoldASCII(p.Value, "true") || eqFoldASCII(p.Value, "on") || p.Value == "1"
+		case eqFoldASCII(p.Name, "case_sensitive"):
+			meta.CaseSensitive = eqFoldASCII(p.Value, "true") || eqFoldASCII(p.Value, "on") || p.Value == "1"
 		}
 	}
 	entry, err := newTrgmIndexEntry(c.db.dataDir, meta)

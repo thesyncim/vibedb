@@ -540,7 +540,7 @@ type vrs1CollapsedDims struct {
 	textArena []byte
 }
 
-func buildVRS1CollapsedDims(plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vrs1DimTable) (*vrs1CollapsedDims, bool, error) {
+func (plan *vrs1JoinPlan) buildCollapsedDims(dimTables [vrs1JoinMaxTables]*vrs1DimTable) (*vrs1CollapsedDims, bool, error) {
 	for t := 1; t < plan.numTables; t++ {
 		if dimTables[t].delta != nil {
 			return nil, false, nil

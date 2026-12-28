@@ -222,7 +222,7 @@ type semiJoinCand struct {
 	out [semiJoinFTSMaxOutCols]semiJoinVal
 }
 
-func semiJoinCandCompare(a, b *semiJoinCand, sj *semiJoinFTSPlan) int {
+func (sj *semiJoinFTSPlan) compareCandidates(a, b *semiJoinCand) int {
 	c := compareSemiJoinOrder(a.ord[0], b.ord[0], sj.ord[0].desc, sj.ord[0].nullsFirst)
 	if c != 0 || sj.ordCount < 2 {
 		return c
@@ -237,7 +237,7 @@ type semiJoinHeap struct {
 	capK  int
 }
 
-func newSemiJoinHeap(sj *semiJoinFTSPlan) semiJoinHeap {
+func (sj *semiJoinFTSPlan) newHeap() semiJoinHeap {
 	need := sj.limit + sj.offset
 	return semiJoinHeap{
 		items: make([]semiJoinCand, 0, min(need, 256)),
@@ -279,7 +279,7 @@ func (h *semiJoinHeap) push(cand semiJoinCand) {
 		h.siftUp(len(h.items) - 1)
 		return
 	}
-	if semiJoinCandCompare(&cand, &h.items[0], h.sj) >= 0 {
+	if h.sj.compareCandidates(&cand, &h.items[0]) >= 0 {
 		return
 	}
 	h.items[0] = cand
@@ -289,7 +289,7 @@ func (h *semiJoinHeap) push(cand semiJoinCand) {
 func (h *semiJoinHeap) siftUp(i int) {
 	for i > 0 {
 		p := (i - 1) >> 1
-		if semiJoinCandCompare(&h.items[i], &h.items[p], h.sj) <= 0 {
+		if h.sj.compareCandidates(&h.items[i], &h.items[p]) <= 0 {
 			break
 		}
 		h.items[i], h.items[p] = h.items[p], h.items[i]
@@ -305,10 +305,10 @@ func (h *semiJoinHeap) siftDown(i int) {
 			break
 		}
 		worst := l
-		if r := l + 1; r < n && semiJoinCandCompare(&h.items[r], &h.items[l], h.sj) > 0 {
+		if r := l + 1; r < n && h.sj.compareCandidates(&h.items[r], &h.items[l]) > 0 {
 			worst = r
 		}
-		if semiJoinCandCompare(&h.items[worst], &h.items[i], h.sj) <= 0 {
+		if h.sj.compareCandidates(&h.items[worst], &h.items[i]) <= 0 {
 			break
 		}
 		h.items[i], h.items[worst] = h.items[worst], h.items[i]
@@ -500,7 +500,7 @@ func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) 
 	if !sj.compilePointers() {
 		return p, false
 	}
-	sj.queryKey = buildSemiJoinQueryKey(sj)
+	sj.queryKey = sj.buildQueryKey()
 
 	p.kind = complexKindSemiJoinFTSTopK
 	p.eligible = true
@@ -619,7 +619,7 @@ func (sj *semiJoinFTSPlan) compilePointers() bool {
 	return true
 }
 
-func buildSemiJoinQueryKey(sj *semiJoinFTSPlan) string {
+func (sj *semiJoinFTSPlan) buildQueryKey() string {
 	var b strings.Builder
 	b.Grow(160)
 	writeStr := func(s string) {

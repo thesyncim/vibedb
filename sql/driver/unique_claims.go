@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math/bits"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -84,7 +84,7 @@ func (t *slotTable) reset(n int) {
 	clear(*t)
 }
 
-var uniqueClaimsPool = sync.Pool{New: func() any { return &uniqueClaims{seed: maphash.MakeSeed()} }}
+var uniqueClaimsPool = memlife.NewPool[uniqueClaims](func() *uniqueClaims { return &uniqueClaims{seed: maphash.MakeSeed()} }, (*uniqueClaims).resetForPool)
 
 // maxPooledUniqueBytes bounds the scratch a pooled check keeps.
 const maxPooledUniqueBytes = 256 << 10
@@ -97,22 +97,23 @@ func checkUniqueChanges(ctx context.Context, indexes []compiledUniqueIndex, base
 	if len(indexes) == 0 || len(changes) == 0 {
 		return len(changes), nil
 	}
-	u := uniqueClaimsPool.Get().(*uniqueClaims)
+	u := uniqueClaimsPool.Get()
 	u.indexes, u.base, u.changes = indexes, base, changes
 	n, err := u.check(ctx)
-	u.release()
+	uniqueClaimsPool.Put(u)
 	return n, err
 }
 
-func (u *uniqueClaims) release() {
+func (u *uniqueClaims) resetForPool() bool {
 	u.workspace.Release()
+	u.snapshot = durable.Snapshot{}
 	u.indexes, u.base, u.changes = nil, uniqueBase{}, nil
-	clear(u.stored)
-	clear(u.own)
-	u.own = u.own[:0]
-	if 48*cap(u.own)+cap(u.tuples)+cap(u.raw)+32*cap(u.events)+4*(cap(u.values)+cap(u.keys))+16*cap(u.masks) <= maxPooledUniqueBytes {
-		uniqueClaimsPool.Put(u)
-	}
+	u.stored = memlife.ResetSlice(u.stored[:cap(u.stored)], 256)
+	u.own = memlife.ResetSlice(u.own, maxPooledUniqueBytes/48)
+	u.tuple = memlife.ReuseBytes(u.tuple, maxPooledUniqueBytes)
+	u.tuples = memlife.ReuseBytes(u.tuples, maxPooledUniqueBytes)
+	u.raw = memlife.ReuseBytes(u.raw, maxPooledUniqueBytes)
+	return 48*cap(u.own)+cap(u.tuple)+cap(u.tuples)+cap(u.raw)+32*cap(u.events)+4*(cap(u.values)+cap(u.keys))+16*cap(u.masks) <= maxPooledUniqueBytes
 }
 
 func (u *uniqueClaims) check(ctx context.Context) (int, error) {

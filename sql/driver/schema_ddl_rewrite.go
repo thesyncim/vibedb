@@ -208,7 +208,7 @@ func ValidateAlterTypeDefaultCompatibility(defaultSQL string, newType sqlast.JSO
 		raw = staticVal
 	} else {
 		var env ExprEnv
-		if containsSQLFuncCall(strings.ToLower(trimmed), "nextval") {
+		if containsSQLFuncCallFold(trimmed, "nextval") {
 			env.Sequences = dryRunSequenceProvider{}
 		}
 		var err error

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -132,7 +133,7 @@ func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
 		return nil
 	}
 	if typed := collection.TypedTupleSchema(); typed != nil {
-		e := typedRowEncoders.Get().(*typedRowEncoder)
+		e := typedRowEncoders.Get()
 		defer e.release()
 		if e.encodeSeeds(typed, seeds) {
 			if len(e.seeds) == 1 {
@@ -198,9 +199,10 @@ type flatInsertDocument struct {
 
 var flatInsertEncoder = sync.OnceValue(compileFlatInsertEncoder)
 
-var flatInsertDocumentPool = sync.Pool{
-	New: func() any { return new(flatInsertDocument) },
-}
+var flatInsertDocumentPool = memlife.NewPool[flatInsertDocument](nil, func(d *flatInsertDocument) bool {
+	*d = flatInsertDocument{}
+	return true
+})
 
 func compileFlatInsertEncoder() vibejson.Encoder[flatInsertDocument] {
 	encoder, err := vibejson.CompileEncoder[flatInsertDocument](vibejson.EncoderOptions{})
@@ -709,7 +711,7 @@ func encodeFlatInsertDocumentInto(
 		!addFlatEncodedBytes(&encodedBytes, structuralBytes, maxBytes) {
 		return dst, durable.ErrDocumentTooLarge
 	}
-	document := flatInsertDocumentPool.Get().(*flatInsertDocument)
+	document := flatInsertDocumentPool.Get()
 	*document = flatInsertDocument{
 		insert: insert, row: row, args: args, ordinals: ordinals, meta: meta,
 	}
@@ -723,16 +725,11 @@ func encodeFlatInsertDocumentInto(
 	}
 	encoded, err := flatInsertEncoder().AppendJSON(dst, document)
 	documentErr := document.err
-	document.release()
+	flatInsertDocumentPool.Put(document)
 	if documentErr != nil {
 		return dst, documentErr
 	}
 	return encoded, err
-}
-
-func (document *flatInsertDocument) release() {
-	*document = flatInsertDocument{}
-	flatInsertDocumentPool.Put(document)
 }
 
 func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {

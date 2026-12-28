@@ -638,24 +638,24 @@ func (c *conn) classifySidecarCreateIndex(ctx context.Context, ci *sqlast.Create
 	}
 	opClass := ""
 	if len(ci.OpClasses) > 0 {
-		opClass = strings.ToLower(strings.TrimSpace(ci.OpClasses[0]))
+		opClass = strings.TrimSpace(ci.OpClasses[0])
 	}
-	method := strings.ToLower(ci.Method)
+	method := ci.Method
 
 	// 1. SparseVec index: USING sparse OR sparsevec_*_ops on hnsw/ivfflat/gin.
-	if method == "sparse" || strings.HasPrefix(opClass, "sparsevec_") {
+	if eqFoldASCII(method, "sparse") || hasPrefixFoldASCII(opClass, "sparsevec_") {
 		return sidecarKindSparseVec, true
 	}
 	// 2. Trigram GIN index: USING gin (col gin_trgm_ops).
-	if method == "gin" && opClass == "gin_trgm_ops" {
+	if eqFoldASCII(method, "gin") && eqFoldASCII(opClass, "gin_trgm_ops") {
 		return sidecarKindTrgmGIN, true
 	}
 	// 3. Range GiST index: USING gist (col) on a DATERANGE column (or any single-column GiST).
-	if method == "gist" && opClass == "" {
+	if eqFoldASCII(method, "gist") && opClass == "" {
 		return sidecarKindRangeGiST, true
 	}
 	// 4. PG FTS GIN index: USING gin (fts) when target column is TSVECTOR.
-	if method == "gin" && opClass == "" && c.db != nil {
+	if eqFoldASCII(method, "gin") && opClass == "" && c.db != nil {
 		colPath := string(ci.Paths[0].AppendPointer(nil))
 		if err := rlockContext(ctx, &c.db.mu); err == nil {
 			t := c.db.tables.get(ci.Table)
@@ -679,11 +679,7 @@ func (meta *tableMeta) isColumnTSVector(colPath string) bool {
 			if strings.EqualFold(f.SQLType, "TSVECTOR") {
 				return true
 			}
-			low := strings.ToLower(f.GeneratedExpr)
-			if strings.Contains(low, "to_tsvector") || strings.Contains(low, "setweight") {
-				return true
-			}
-			return false
+			return containsFoldASCII(f.GeneratedExpr, "to_tsvector") || containsFoldASCII(f.GeneratedExpr, "setweight")
 		}
 	}
 	return false

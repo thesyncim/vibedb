@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -34,11 +35,13 @@ var (
 	vrs1PipelineMu    sync.RWMutex
 	vrs1PipelineCache = make(map[uint64]*exprjit.CompiledPipeline, 32)
 
-	vrs1PipelineScratchPool = sync.Pool{
-		New: func() any {
-			return exprjit.NewPipelineScratch(vrs1JITHashMinCap, 0)
-		},
-	}
+	vrs1PipelineScratchPool = memlife.NewPool[exprjit.PipelineScratch](func() *exprjit.PipelineScratch {
+		return exprjit.NewPipelineScratch(vrs1JITHashMinCap, 0)
+	}, func(sc *exprjit.PipelineScratch) bool {
+		sc.EvalIn = exprjit.EvalInput{}
+		sc.EvalRes = exprjit.EvalResult{}
+		return max(cap(sc.HashKeys), cap(sc.HashSums), cap(sc.HashCounts), cap(sc.TopKIdx), cap(sc.TopKScore), cap(sc.Indices)) <= vrs1JITHashMaxCap
+	})
 )
 
 func getVRS1JITCache() *exprjit.CodeCache {
@@ -46,21 +49,6 @@ func getVRS1JITCache() *exprjit.CodeCache {
 		vrs1JITCache = exprjit.NewCodeCache(vrs1JITCodeCacheBytes)
 	})
 	return vrs1JITCache
-}
-
-func getVRS1PipelineScratch() *exprjit.PipelineScratch {
-	return vrs1PipelineScratchPool.Get().(*exprjit.PipelineScratch)
-}
-
-func putVRS1PipelineScratch(sc *exprjit.PipelineScratch) {
-	if sc == nil {
-		return
-	}
-	// Never pin oversized hash scratch buffers back into the shared pool.
-	if len(sc.HashKeys) > vrs1JITHashMaxCap {
-		return
-	}
-	vrs1PipelineScratchPool.Put(sc)
 }
 
 func fnvMixU64Pipeline(h, v uint64) uint64 {
@@ -135,8 +123,8 @@ func ExecVRS1ColViewPipeline(
 		return out, exprjit.ErrBounds
 	}
 	if sc == nil {
-		sc = getVRS1PipelineScratch()
-		defer putVRS1PipelineScratch(sc)
+		sc = vrs1PipelineScratchPool.Get()
+		defer vrs1PipelineScratchPool.Put(sc)
 	}
 	prog := exprjit.Program{
 		Nodes:      spec.Nodes,

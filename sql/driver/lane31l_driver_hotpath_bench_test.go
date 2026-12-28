@@ -207,7 +207,7 @@ func BenchmarkLane31LTxStageOrderSingleRun(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer func() { _ = sp.close() }()
-	set, err := newTxSpillSet(sp)
+	set, err := sp.newSet()
 	if err != nil {
 		b.Fatal(err)
 	}

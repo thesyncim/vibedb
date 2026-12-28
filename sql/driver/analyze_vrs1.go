@@ -420,7 +420,8 @@ func (meta *tableMeta) schemaFieldVCS1Kind(name string) storeio.VCS1Kind {
 		if f.Path != target {
 			continue
 		}
-		sqlType := strings.ToUpper(strings.TrimSpace(f.SQLType))
+		var fold foldBuffer
+		sqlType := fold.upper(strings.TrimSpace(f.SQLType))
 		switch {
 		case strings.HasPrefix(sqlType, "INT"), sqlType == "BIGINT", sqlType == "SMALLINT", sqlType == "SERIAL", sqlType == "BIGSERIAL":
 			return storeio.VCS1KindInt64

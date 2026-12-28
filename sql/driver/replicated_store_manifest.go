@@ -9,8 +9,8 @@ import (
 	"hash"
 	"slices"
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -94,9 +94,13 @@ type relationDigestScratch struct {
 	fields [56]byte
 }
 
-var relationDigestPool = sync.Pool{New: func() any {
+var relationDigestPool = memlife.NewPool[relationDigestScratch](func() *relationDigestScratch {
 	return &relationDigestScratch{Hash: sha256.New()}
-}}
+}, func(h *relationDigestScratch) bool {
+	h.Reset()
+	clear(h.fields[:])
+	return true
+})
 
 // writeName hashes the length-prefixed name in bounded pieces.
 func (h *relationDigestScratch) writeName(name string) {
@@ -118,7 +122,6 @@ func (h *relationDigestScratch) writeText(name string) {
 func (h *relationDigestScratch) finish() [sha256.Size]byte {
 	var result [sha256.Size]byte
 	copy(result[:], h.Sum(h.fields[:0]))
-	h.Reset()
 	relationDigestPool.Put(h)
 	return result
 }
@@ -127,7 +130,7 @@ func (h *relationDigestScratch) finish() [sha256.Size]byte {
 // local exact manifest and the portable replicated apply manifest. Physical
 // image names are present only for the local identity.
 func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdentity, includeStorage bool) [sha256.Size]byte {
-	h := relationDigestPool.Get().(*relationDigestScratch)
+	h := relationDigestPool.Get()
 	_, _ = h.Write(domain)
 	fixed := &h.fields
 	binary.LittleEndian.PutUint64(fixed[0:8], identity.RelationSchemaGeneration)
@@ -215,7 +218,7 @@ func (meta *schemaMeta) replicatedDigest() [sha256.Size]byte {
 		fields = slices.Clone(fields)
 		slices.SortFunc(fields, byPath)
 	}
-	h := relationDigestPool.Get().(*relationDigestScratch)
+	h := relationDigestPool.Get()
 	fixed := h.fields[:8]
 	n := copy(h.fields[:], "vibedb/sql/declared-schema-definition/v1\x00")
 	_, _ = h.Write(h.fields[:n])
@@ -245,7 +248,7 @@ func replicatedLocalIndexDigest(indexes []indexMeta) [sha256.Size]byte {
 		canonical = slices.Clone(indexes)
 		slices.SortFunc(canonical, byName)
 	}
-	h := relationDigestPool.Get().(*relationDigestScratch)
+	h := relationDigestPool.Get()
 	_, _ = h.Write(replicatedLocalIndexManifestDomain)
 	count := h.fields[:8]
 	binary.LittleEndian.PutUint64(count[:], uint64(len(canonical)))

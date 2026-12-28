@@ -183,7 +183,7 @@ func (d *database) stageHasDerivedIndexesLocked(name string) bool {
 // sealHeapWriteSet copies a heap write set into a new spilled set of sp, so a
 // stage holds every table of a transaction in one file.
 func (sp *txSpill) sealHeapWriteSet(writes *txWriteSet) (*txSpillSet, error) {
-	set, err := newTxSpillSet(sp)
+	set, err := sp.newSet()
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +797,7 @@ func (st *txStageTable) firstPass() uint64 {
 func (d *database) applyStageLocked(s *txStage) error {
 	var chunk stagedChunk
 	var sinceFence uint64
-	encoder := typedRowEncoders.Get().(*typedRowEncoder)
+	encoder := typedRowEncoders.Get()
 	defer encoder.release()
 	for ti := s.mark.table; ti < uint64(len(s.tables)); ti++ {
 		st := &s.tables[ti]

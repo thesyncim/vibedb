@@ -93,7 +93,7 @@ func (d *database) validateViewCatalog() error {
 				"vibedb: revalidate SQL catalog view %q: %w", name, err,
 			)
 		}
-		if !equalViewMeta(meta, rebuilt) {
+		if !meta.equal(rebuilt) {
 			return fmt.Errorf(
 				"vibedb: SQL catalog view %q metadata does not match its normalized query",
 				name,
@@ -285,7 +285,7 @@ func rebaseViewDefinitionError(err error, base int) error {
 	return &viewDefinitionError{err: err, pos: base + position}
 }
 
-func equalViewMeta(left, right *viewMeta) bool {
+func (left *viewMeta) equal(right *viewMeta) bool {
 	if left == nil || right == nil || left.Query != right.Query {
 		return left == right
 	}

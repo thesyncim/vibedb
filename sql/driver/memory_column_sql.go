@@ -16,7 +16,7 @@ import (
 // These are admission thresholds for an encoding, never SQL limits.
 const maxColumnTextBytes = 256
 
-func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *memoryColumns {
+func (t *tempTable) newColumns(insert *sqlast.InsertStmt, order []uint32) *memoryColumns {
 	schema := t.meta.Schema
 	if schema == nil || len(schema.Fields) != len(order) || len(order) == 0 || len(order) > 64 ||
 		store.SchemaType(schema.Root) != store.SchemaObject {
@@ -181,7 +181,7 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		d, tc.recycled = tc.recycled, nil
 	}
 	if d == nil {
-		d = newMemoryColumns(t, in, order)
+		d = t.newColumns(in, order)
 		if d == nil {
 			return false, nil
 		}

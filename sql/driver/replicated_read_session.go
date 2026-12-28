@@ -59,7 +59,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 		options.Workers = driverQueryWorkers
 	}
 	reader := &ReplicatedReadSession{}
-	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
+	transaction := a.database.newReplicatedReadTx(reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replication.RelationID(ordinal + 1)
 		snapshot, admitted := baseCut.Relation(id)
@@ -122,7 +122,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 // the transaction, read cut, and executor are replaced with fresh state. A
 // prepared statement retained by the reuse lane points at those addresses, so
 // it never observes an old cut or a closed connection.
-func newReplicatedReadTx(db *database, reader *ReplicatedReadSession, relationCount uint16) *tx {
+func (db *database) newReplicatedReadTx(reader *ReplicatedReadSession, relationCount uint16) *tx {
 	epoch := db.layoutEpoch.Load()
 	return &tx{
 		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
@@ -187,7 +187,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		}
 		prepared = reader.session.prepared
 	}
-	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
+	transaction := a.database.newReplicatedReadTx(reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replication.RelationID(ordinal + 1)
 		snapshot, admitted := cut.Relation(id)

@@ -258,7 +258,7 @@ func (t *tx) spillWrites(state *txTable) error {
 		}
 		t.spill = spill
 	}
-	set, err := newTxSpillSet(t.spill)
+	set, err := t.spill.newSet()
 	if err != nil {
 		return err
 	}

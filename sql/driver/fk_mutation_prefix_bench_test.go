@@ -94,7 +94,7 @@ func BenchmarkSota6FKChildInsertTx(b *testing.B) {
 }
 
 func BenchmarkSota6FKPlanUniqueCheck1Row(b *testing.B) {
-	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer p.close()
 	tbl := &tempTable{
 		name: "u",
@@ -112,7 +112,7 @@ func BenchmarkSota6FKPlanUniqueCheck1Row(b *testing.B) {
 }
 
 func BenchmarkSota6FKPlanUniqueCheck4Rows(b *testing.B) {
-	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer p.close()
 	tbl := &tempTable{
 		name: "u",

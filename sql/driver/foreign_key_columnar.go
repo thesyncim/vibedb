@@ -48,7 +48,7 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 	}
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
-	buf := columnarJournalBuffers.Get().(*[512]byte)
+	buf := columnarJournalBuffers.Get()
 	defer columnarJournalBuffers.Put(buf)
 	doc := buf[:0]
 	return snap.ScanColumnarInto(nil, batch, func(b *columnbatch.Batch) error {

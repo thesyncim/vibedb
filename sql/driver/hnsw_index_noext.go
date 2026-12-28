@@ -81,11 +81,12 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	if stmt == nil {
 		return nil, errors.New("vibedb: missing SET configuration descriptor")
 	}
-	switch sota5ToLowerASCIIFast(stmt.Name) {
+	var fold foldBuffer
+	switch fold.lower(stmt.Name) {
 	case "client_encoding":
 		if !stmt.Reset {
 			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !sota5EqFoldASCII(v, "UTF8") && !sota5EqFoldASCII(v, "UTF-8") && !sota5EqFoldASCII(v, "UNICODE") && !sota5EqFoldASCII(v, "DEFAULT") {
+			if v != "" && !eqFoldASCII(v, "UTF8") && !eqFoldASCII(v, "UTF-8") && !eqFoldASCII(v, "UNICODE") && !eqFoldASCII(v, "DEFAULT") {
 				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
 			}
 		}
@@ -93,7 +94,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	case "standard_conforming_strings":
 		if !stmt.Reset {
 			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !sota5EqFoldASCII(v, "on") && !sota5EqFoldASCII(v, "true") && v != "1" && !sota5EqFoldASCII(v, "yes") && !sota5EqFoldASCII(v, "default") {
+			if v != "" && !eqFoldASCII(v, "on") && !eqFoldASCII(v, "true") && v != "1" && !eqFoldASCII(v, "yes") && !eqFoldASCII(v, "default") {
 				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
 			}
 		}
@@ -102,7 +103,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if !stmt.Reset {
 			for _, part := range strings.Split(stmt.Value, ",") {
 				p := strings.Trim(strings.TrimSpace(part), `"`)
-				if p == "" || sota5EqFoldASCII(p, "public") || sota5EqFoldASCII(p, "pg_catalog") || sota5EqFoldASCII(p, "$user") || sota5EqFoldASCII(p, "default") {
+				if p == "" || eqFoldASCII(p, "public") || eqFoldASCII(p, "pg_catalog") || eqFoldASCII(p, "$user") || eqFoldASCII(p, "default") {
 					continue
 				}
 				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)

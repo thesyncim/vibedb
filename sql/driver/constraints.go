@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -35,14 +35,14 @@ type compiledStmtRunner struct {
 // compiledStmtPool caches compiledStmtRunner instances for one SQL expression.
 // A 1-slot atomic hot cache guarantees deterministic zero-allocation reuse on
 // single-goroutine hot paths (including across GC cycles and under -race),
-// while sync.Pool scales concurrent writers without lock contention.
+// while the shared pool handles concurrent writers.
 type compiledStmtPool struct {
 	sql string
 	// columns types the row the expression reads, or nil.
 	columns    sqlast.ColumnTypeResolver
 	compileErr error
 	hot        atomic.Pointer[compiledStmtRunner]
-	pool       sync.Pool
+	pool       memlife.Pool[compiledStmtRunner]
 }
 
 // checkQuery selects the row when predicate is false. It projects the row, not
@@ -68,22 +68,33 @@ func (p *compiledStmtPool) acquire() (*compiledStmtRunner, error) {
 	if r := p.hot.Swap(nil); r != nil {
 		return r, nil
 	}
-	if v := p.pool.Get(); v != nil {
-		return v.(*compiledStmtRunner), nil
+	r := p.pool.Get()
+	if r.stmt == nil {
+		stmt, err := prepareRule(p.sql, p.columns)
+		if err != nil {
+			return nil, err
+		}
+		r.stmt = stmt
 	}
-	stmt, err := prepareRule(p.sql, p.columns)
-	if err != nil {
-		return nil, err
-	}
-	return &compiledStmtRunner{stmt: stmt}, nil
+	return r, nil
 }
 
 func (p *compiledStmtPool) release(r *compiledStmtRunner) {
 	if r == nil {
 		return
 	}
-	ExprEnv{}.bind(&r.exec.Options)
 	r.rawSrc.Bind(nil)
+	r.exec.ClearBorrowedViews()
+	r.exec.Options = query.ExecOptions{}
+	r.exec.Result.ResetForReuse(64 << 10)
+	if t := r.trigger; t != nil {
+		t.images = memlife.ReuseBytes(t.images, 64<<10)
+		if cap(t.args) > 1024 || cap(t.slots) > 1024 {
+			return
+		}
+		clear(t.args)
+		clear(t.slots)
+	}
 	if p.hot.CompareAndSwap(nil, r) {
 		return
 	}
@@ -374,12 +385,7 @@ func (df *compiledDefaultField) evalInto(
 	return dst, val, nil
 }
 
-var defaultValScratchPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, 256)
-		return &buf
-	},
-}
+var defaultValScratchPool = memlife.NewBytePool(256, 64<<10)
 
 type defaultFieldSlot struct {
 	key         string
@@ -525,14 +531,14 @@ func applyColumnDefaultsAndIdentityOnly(
 	var valScratchPtr *[]byte
 	var valScratch []byte
 	defer func() {
-		if valScratchPtr != nil && cap(valScratch) <= 64*1024 {
+		if valScratchPtr != nil {
 			*valScratchPtr = valScratch[:0]
 			defaultValScratchPool.Put(valScratchPtr)
 		}
 	}()
 	ensureValScratch := func() {
 		if valScratchPtr == nil {
-			valScratchPtr = defaultValScratchPool.Get().(*[]byte)
+			valScratchPtr = defaultValScratchPool.Get(0)
 			valScratch = (*valScratchPtr)[:0]
 		}
 	}

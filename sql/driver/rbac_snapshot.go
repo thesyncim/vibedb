@@ -198,7 +198,7 @@ func (s RBACCatalogSnapshot) Validate() error {
 	roleMap.Reserve(len(s.Roles))
 	for i := range s.Roles {
 		r := &s.Roles[i]
-		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || sota5EqFoldASCII(r.Name, sqlast.PublicRole) {
+		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || eqFoldASCII(r.Name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", r.Name)
 		}
 		if roleMap.Has(byteview.Bytes(r.Name)) {

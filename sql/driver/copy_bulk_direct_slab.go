@@ -5,9 +5,9 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -358,14 +358,10 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 	return nil
 }
 
-var copySlabPool = sync.Pool{
-	New: func() any {
-		return &txCopyBulkSlab{}
-	},
-}
+var copySlabPool = memlife.NewPool[txCopyBulkSlab](nil, (*txCopyBulkSlab).resetForPool)
 
 func borrowCopySlab(cols []copyBulkColMeta, pkPos int, limits durable.Options, now time.Time) *txCopyBulkSlab {
-	s := copySlabPool.Get().(*txCopyBulkSlab)
+	s := copySlabPool.Get()
 	s.emitted = s.emitted[:0]
 	s.quotedKeys = s.quotedKeys[:0]
 	pkHole := -1
@@ -400,16 +396,54 @@ func borrowCopySlab(cols []copyBulkColMeta, pkPos int, limits durable.Options, n
 }
 
 func (s *txCopyBulkSlab) release() {
-	if s == nil {
-		return
+	copySlabPool.Put(s)
+}
+
+// Retain small COPY batches, including scratch for out-of-order windows.
+// Count hidden columns too, since the next COPY may use a narrower schema.
+func (s *txCopyBulkSlab) resetForPool() bool {
+	const maxRows = 16 * copySlabChunkRows
+	if cap(s.chunks) > 16 || cap(s.spareChunks) > 16 || len(s.chunks)+len(s.spareChunks) > 16 || cap(s.winScratch) > 256 {
+		return false
+	}
+	s.limits = durable.Options{}
+	s.now = time.Time{}
+	s.emitted = memlife.ResetSlice(s.emitted, 256)
+	s.quotedKeys = memlife.ResetSlice(s.quotedKeys, 256)
+	s.pkInts = memlife.ReuseCap(s.pkInts, maxRows)
+	s.order = memlife.ReuseCap(s.order, maxRows)
+	s.radixTmp = memlife.ReuseCap(s.radixTmp, maxRows)
+	s.batchOrder = memlife.ReuseCap(s.batchOrder, maxRows)
+	s.valBuf = memlife.ReuseBytes(s.valBuf, 64<<10)
+	s.docBuf = memlife.ReuseBytes(s.docBuf, 64<<10)
+	s.keyBuf = memlife.ReuseBytes(s.keyBuf, 64<<10)
+	budget := 8<<20 - copySlabBytes(s.winScratch)
+	for _, chunks := range [][]copySlabChunk{s.chunks, s.spareChunks} {
+		for _, chunk := range chunks {
+			if cap(chunk.cols) > 256 {
+				return false
+			}
+			budget -= copySlabBytes(chunk.cols)
+			if budget < 0 {
+				return false
+			}
+		}
+	}
+	if budget < 0 {
+		return false
 	}
 	s.spareChunks = append(s.spareChunks, s.chunks...)
-	s.chunks = s.chunks[:0]
-	s.rows = 0
-	s.pkInts = s.pkInts[:0]
-	s.order = s.order[:0]
-	s.bytesAdded = 0
-	copySlabPool.Put(s)
+	s.chunks = memlife.ResetSlice(s.chunks, 16)
+	clear(s.spareChunks[len(s.spareChunks):cap(s.spareChunks)])
+	return true
+}
+
+func copySlabBytes(cols []copySlabColChunk) int {
+	total := 0
+	for _, c := range cols[:cap(cols)] {
+		total += 8*(cap(c.ints)+cap(c.floats)+cap(c.nulls)) + cap(c.bools) + cap(c.data) + 4*cap(c.offsets)
+	}
+	return total
 }
 
 func isNullBit(words []uint64, row int) bool {

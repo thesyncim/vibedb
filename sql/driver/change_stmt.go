@@ -337,7 +337,7 @@ func (k *changedForeignKeys) Done(ctx context.Context) error {
 	db := k.conn.db
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	plan := newFKMutationPlan(db, k.t, k.conn.exprEnv())
+	plan := k.conn.exprEnv().newFKMutationPlan(db, k.t)
 	keepPlan := false
 	defer func() {
 		if !keepPlan {
@@ -391,7 +391,7 @@ func (k *changedForeignKeys) commit(ctx context.Context) error {
 	if len(k.changes) == 0 {
 		return nil
 	}
-	plan := newFKMutationPlan(k.conn.db, nil, k.conn.exprEnv())
+	plan := k.conn.exprEnv().newFKMutationPlan(k.conn.db, nil)
 	defer plan.close()
 	if err := k.propagate(ctx, plan); err != nil {
 		return err
