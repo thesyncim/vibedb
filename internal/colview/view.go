@@ -141,13 +141,16 @@ func (c ColView) IsNull(row int) bool {
 	if row < 0 || row >= c.RowCount {
 		return true
 	}
-	return IsNullBit(c.Nulls, row)
+	return len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0
 }
 
 // Int64 returns the int64 value at row and true if c is a ColInt64 column, row
 // is in bounds, and the cell is non-NULL.
 func (c ColView) Int64(row int) (int64, bool) {
-	if c.Kind != ColInt64 || row < 0 || row >= c.RowCount || row >= len(c.Ints) || IsNullBit(c.Nulls, row) {
+	if c.Kind != ColInt64 || uint(row) >= uint(len(c.Ints)) || row >= c.RowCount {
+		return 0, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
 		return 0, false
 	}
 	return c.Ints[row], true
@@ -156,7 +159,10 @@ func (c ColView) Int64(row int) (int64, bool) {
 // Float64 returns the float64 value at row and true if c is a ColFloat64
 // column, row is in bounds, and the cell is non-NULL.
 func (c ColView) Float64(row int) (float64, bool) {
-	if c.Kind != ColFloat64 || row < 0 || row >= c.RowCount || row >= len(c.Floats) || IsNullBit(c.Nulls, row) {
+	if c.Kind != ColFloat64 || uint(row) >= uint(len(c.Floats)) || row >= c.RowCount {
+		return 0, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
 		return 0, false
 	}
 	return c.Floats[row], true
@@ -165,7 +171,10 @@ func (c ColView) Float64(row int) (float64, bool) {
 // Bool returns the bool value at row and true if c is a ColBool column, row is
 // in bounds, and the cell is non-NULL.
 func (c ColView) Bool(row int) (bool, bool) {
-	if c.Kind != ColBool || row < 0 || row >= c.RowCount || row >= len(c.Bools) || IsNullBit(c.Nulls, row) {
+	if c.Kind != ColBool || uint(row) >= uint(len(c.Bools)) || row >= c.RowCount {
+		return false, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
 		return false, false
 	}
 	return c.Bools[row], true
@@ -175,11 +184,14 @@ func (c ColView) Bool(row int) (bool, bool) {
 // row and true if c is ColDictText, row is in bounds, non-NULL, and the code
 // references a valid dictionary entry.
 func (c ColView) DictBytes(row int) ([]byte, bool) {
-	if c.Kind != ColDictText || row < 0 || row >= c.RowCount || row >= len(c.DictCodes) || IsNullBit(c.Nulls, row) {
+	if c.Kind != ColDictText || uint(row) >= uint(len(c.DictCodes)) || row >= c.RowCount {
 		return nil, false
 	}
-	code := uint64(c.DictCodes[row])
-	if code >= uint64(len(c.Dict)) {
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
+		return nil, false
+	}
+	code := uint(c.DictCodes[row])
+	if code >= uint(len(c.Dict)) {
 		return nil, false
 	}
 	return c.Dict[code], true
@@ -282,43 +294,76 @@ func (t TableView) NullBitmap(col int) []uint64 {
 
 // IsNull reports whether (col, row) is NULL or out of bounds.
 func (t TableView) IsNull(col, row int) bool {
-	if col < 0 || col >= len(t.cols) || row < 0 || row >= t.rows {
+	if uint(col) >= uint(len(t.cols)) || row < 0 || row >= t.rows {
 		return true
 	}
-	return t.cols[col].IsNull(row)
+	c := &t.cols[col]
+	return row >= c.RowCount || (len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0)
 }
 
 // Int64 returns the int64 value at (col, row) and true if non-NULL and valid.
 func (t TableView) Int64(col, row int) (int64, bool) {
-	if col < 0 || col >= len(t.cols) || row < 0 || row >= t.rows {
+	if uint(col) >= uint(len(t.cols)) {
 		return 0, false
 	}
-	return t.cols[col].Int64(row)
+	c := &t.cols[col]
+	if c.Kind != ColInt64 || uint(row) >= uint(len(c.Ints)) || row >= t.rows || row >= c.RowCount {
+		return 0, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
+		return 0, false
+	}
+	return c.Ints[row], true
 }
 
 // Float64 returns the float64 value at (col, row) and true if non-NULL and valid.
 func (t TableView) Float64(col, row int) (float64, bool) {
-	if col < 0 || col >= len(t.cols) || row < 0 || row >= t.rows {
+	if uint(col) >= uint(len(t.cols)) {
 		return 0, false
 	}
-	return t.cols[col].Float64(row)
+	c := &t.cols[col]
+	if c.Kind != ColFloat64 || uint(row) >= uint(len(c.Floats)) || row >= t.rows || row >= c.RowCount {
+		return 0, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
+		return 0, false
+	}
+	return c.Floats[row], true
 }
 
 // Bool returns the bool value at (col, row) and true if non-NULL and valid.
 func (t TableView) Bool(col, row int) (bool, bool) {
-	if col < 0 || col >= len(t.cols) || row < 0 || row >= t.rows {
+	if uint(col) >= uint(len(t.cols)) {
 		return false, false
 	}
-	return t.cols[col].Bool(row)
+	c := &t.cols[col]
+	if c.Kind != ColBool || uint(row) >= uint(len(c.Bools)) || row >= t.rows || row >= c.RowCount {
+		return false, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
+		return false, false
+	}
+	return c.Bools[row], true
 }
 
 // DictBytes returns a zero-copy byte slice at (col, row) and true if non-NULL
 // and valid.
 func (t TableView) DictBytes(col, row int) ([]byte, bool) {
-	if col < 0 || col >= len(t.cols) || row < 0 || row >= t.rows {
+	if uint(col) >= uint(len(t.cols)) {
 		return nil, false
 	}
-	return t.cols[col].DictBytes(row)
+	c := &t.cols[col]
+	if c.Kind != ColDictText || uint(row) >= uint(len(c.DictCodes)) || row >= t.rows || row >= c.RowCount {
+		return nil, false
+	}
+	if len(c.Nulls) > row>>6 && c.Nulls[row>>6]&(1<<uint(row&63)) != 0 {
+		return nil, false
+	}
+	code := uint(c.DictCodes[row])
+	if code >= uint(len(c.Dict)) {
+		return nil, false
+	}
+	return c.Dict[code], true
 }
 
 // Int64Slice returns the raw backing slice trimmed to t.Len() for a ColInt64

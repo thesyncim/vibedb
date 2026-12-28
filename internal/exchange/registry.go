@@ -44,15 +44,19 @@ type registryShardSnap struct {
 	table   []uint32 // open-addressed 1-based indices into entries; nil when len(entries) <= registryLinearCap
 }
 
-func registryKeyHash(key Key) uint64 {
-	lo := binary.LittleEndian.Uint64(key.Operation[:8])
-	hi := binary.LittleEndian.Uint64(key.Operation[8:])
+func registryKeyHashLoHi(lo, hi uint64, key Key) uint64 {
 	h := lo ^ (hi * 0x9e3779b97f4a7c15) ^ (uint64(key.Stage) << 32) ^ uint64(key.Partition) ^ (uint64(key.Attempt) * 0xbf58476d1ce4e5b9)
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
 	h ^= h >> 27
 	h *= 0x94d049bb133111eb
 	return h ^ (h >> 31)
+}
+
+func registryKeyHash(key Key) uint64 {
+	lo := binary.LittleEndian.Uint64(key.Operation[:8])
+	hi := binary.LittleEndian.Uint64(key.Operation[8:])
+	return registryKeyHashLoHi(lo, hi, key)
 }
 
 func newRegistryShardSnap(entries []registryEntry) *registryShardSnap {
@@ -76,13 +80,13 @@ func newRegistryShardSnap(entries []registryEntry) *registryShardSnap {
 	return snap
 }
 
-func (s *registryShardSnap) lookup(key Key) *Mailbox {
+func (s *registryShardSnap) lookupHash(key Key, h uint64) *Mailbox {
 	if s == nil {
 		return nil
 	}
 	if s.table != nil {
 		mask := uint64(len(s.table) - 1)
-		for pos := registryKeyHash(key) & mask; ; pos = (pos + 1) & mask {
+		for pos := h & mask; ; pos = (pos + 1) & mask {
 			slot := s.table[pos]
 			if slot == 0 {
 				return nil
@@ -92,6 +96,21 @@ func (s *registryShardSnap) lookup(key Key) *Mailbox {
 				return e.box
 			}
 		}
+	}
+	for i := range s.entries {
+		if s.entries[i].key == key {
+			return s.entries[i].box
+		}
+	}
+	return nil
+}
+
+func (s *registryShardSnap) lookup(key Key) *Mailbox {
+	if s == nil {
+		return nil
+	}
+	if s.table != nil {
+		return s.lookupHash(key, registryKeyHash(key))
 	}
 	for i := range s.entries {
 		if s.entries[i].key == key {
@@ -149,14 +168,15 @@ func (r *Registry) Open(spec Spec) (*Mailbox, error) {
 	if r == nil || !spec.Valid() {
 		return nil, ErrInvalidSpec
 	}
-	s := registryShardIndex(spec.Key)
+	h := registryKeyHash(spec.Key)
+	s := uint32(h) & (registryShards - 1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, ErrClosed
 	}
 	cur := r.shards[s].snap.Load()
-	if existing := cur.lookup(spec.Key); existing != nil {
+	if existing := cur.lookupHash(spec.Key, h); existing != nil {
 		if !sameOpenSpec(existing.spec, spec) {
 			return nil, ErrSpecConflict
 		}
@@ -195,10 +215,16 @@ func sameOpenSpec(a, b Spec) bool {
 }
 
 func (r *Registry) Lookup(key Key) (*Mailbox, bool) {
-	if r == nil || !key.valid() {
+	if r == nil {
 		return nil, false
 	}
-	box := r.shards[registryShardIndex(key)].snap.Load().lookup(key)
+	lo := binary.LittleEndian.Uint64(key.Operation[:8])
+	hi := binary.LittleEndian.Uint64(key.Operation[8:])
+	if lo|hi == 0 {
+		return nil, false
+	}
+	h := registryKeyHashLoHi(lo, hi, key)
+	box := r.shards[uint32(h)&(registryShards-1)].snap.Load().lookupHash(key, h)
 	return box, box != nil
 }
 

@@ -1,7 +1,6 @@
 package exchange
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -18,7 +17,7 @@ import (
 )
 
 func (e *csb2EncState) resetForPool() bool {
-	e.strRows = memlife.ResetSlice(e.strRows, 4096)
+	e.strRows = memlife.ResetSlice(e.strRows, maxPooledCSB2Bytes/24)
 	e.cols = memlife.ResetSlice(e.cols, int(MaxBlockColumns))
 	for i := range e.stages {
 		st := &e.stages[i]
@@ -38,6 +37,18 @@ func (d *csb2DecState) resetForPool() bool {
 	for i := range d.colBufs {
 		clear(d.colBufs[i])
 	}
+	d.dictCells = memlife.ResetSlice(d.dictCells, 65536)
+	d.dictSeen = memlife.ReuseCap(d.dictSeen, 65536)
+	allDictIDs := d.dictIDs[:cap(d.dictIDs)]
+	for i := range allDictIDs {
+		allDictIDs[i] = memlife.ReuseCap(allDictIDs[i], 65536)
+	}
+	if cap(d.dictIDs) > int(MaxBlockColumns) {
+		d.dictIDs = nil
+	} else {
+		d.dictIDs = d.dictIDs[:0]
+	}
+	d.u64 = memlife.ReuseCap(d.u64, 65536)
 	d.lz4Buf = memlife.ReuseBytes(d.lz4Buf, maxPooledCSB2Bytes)
 	return cap(d.spec) <= int(MaxBlockColumns) && cap(d.colBufs) <= int(MaxBlockColumns)
 }
@@ -295,13 +306,20 @@ func parseXCB2Header(data []byte, wantCols int) (kinds []uint8, flags uint8, bod
 }
 
 type csb2DecState struct {
-	spec    []colwire.StreamColSpec
-	need    []colwire.StreamColSpec
-	dec     *colwire.StreamBatchDecoder
-	out     colwire.StreamBatchOutput
-	colBufs [][]query.Cell
-	tmp     colwire.Rows
-	lz4Buf  []byte
+	spec        []colwire.StreamColSpec
+	need        []colwire.StreamColSpec
+	dec         *colwire.StreamBatchDecoder
+	view        colwire.CSB2FrameView
+	out         colwire.StreamBatchOutput
+	sc          colwire.StreamDictScratch
+	u64         []uint64
+	dictIDs     [][]uint32
+	dictCells   []query.Cell
+	dictSeen    []uint32
+	dictSeenGen uint32
+	colBufs     [][]query.Cell
+	tmp         colwire.Rows
+	lz4Buf      []byte
 }
 
 func (d *csb2DecState) ensureScratch(columns, n int) {
@@ -346,6 +364,10 @@ func (d *csb2DecState) ensureDecoder(kinds []uint8) *colwire.StreamBatchDecoder 
 		d.dec.Reset()
 	}
 	return d.dec
+}
+
+var decPow10 = [11]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
 }
 
 // fastParseDecimalFloat64 parses common plain canonical decimals (e.g. "123.45",
@@ -395,12 +417,9 @@ func fastParseDecimalFloat64(raw []byte) (float64, bool) {
 				}
 			}
 			if ok && digits > 0 && fracDigits <= 10 {
-				var pow10 = [11]float64{
-					1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
-				}
 				f := float64(mant)
 				if fracDigits > 0 {
-					f /= pow10[fracDigits]
+					f /= decPow10[fracDigits]
 				}
 				if neg {
 					f = -f
@@ -417,7 +436,28 @@ func fastParseDecimalFloat64(raw []byte) (float64, bool) {
 }
 
 func isValidCleanStringContent(b []byte) bool {
-	return bytes.IndexByte(b, '"') < 0 && bytes.IndexByte(b, '\\') < 0
+	const (
+		ones   uint64 = 0x0101010101010101
+		highs  uint64 = 0x8080808080808080
+		quotes uint64 = ones * '"'
+		backs  uint64 = ones * '\\'
+	)
+	i := 0
+	for len(b)-i >= 8 {
+		w := binary.LittleEndian.Uint64(b[i:])
+		q := w ^ quotes
+		bk := w ^ backs
+		if (((q-ones)&^q)|((bk-ones)&^bk))&highs != 0 {
+			return false
+		}
+		i += 8
+	}
+	for ; i < len(b); i++ {
+		if b[i] == '"' || b[i] == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 // readXCB2 decodes an XCB2/CSB2 batch into rows. If reusableArena is non-nil it
@@ -484,25 +524,111 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	}
 	side := rawPayload[off : off+sideLen]
 	frame := rawPayload[off+sideLen:]
+
+	var dec *colwire.StreamBatchDecoder
 	if csbCols == 0 {
 		if len(frame) != 0 {
 			return ErrBlockData
 		}
 	} else {
-		dec := st.ensureDecoder(kinds)
-		if err := dec.DecodeBatchInto(&st.out, frame); err != nil {
+		dec = st.ensureDecoder(kinds)
+		if err := colwire.OpenCSB2FrameView(frame, &st.view); err != nil {
 			return errors.Join(ErrBlockData, err)
 		}
-		if st.out.RowCount != n || len(st.out.Cols) != csbCols {
+		if st.view.FrameSeq != dec.FrameSeq() || st.view.RowCount != n || st.view.ColCount != csbCols {
 			return ErrBlockData
 		}
+		csbIdx := 0
+		for _, k := range kinds {
+			base := k & xcbColKindMask
+			if base == xcbColBool || base == xcbColNull {
+				continue
+			}
+			enc, _ := st.view.Column(csbIdx)
+			switch base {
+			case xcbColInt64:
+				if enc != colwire.StreamEncFORDelta {
+					return ErrBlockData
+				}
+			case xcbColDecimal:
+				if enc != colwire.StreamEncALPDecimal {
+					return ErrBlockData
+				}
+			case xcbColDict:
+				if enc != colwire.StreamEncDict {
+					return ErrBlockData
+				}
+			case xcbColStructural:
+				if enc != colwire.StreamEncStructural && enc != colwire.StreamEncTextLZ4 {
+					return ErrBlockData
+				}
+			}
+			csbIdx++
+		}
+		st.out.Prepare(st.spec)
+		st.out.RowCount = n
+		if cap(st.dictIDs) < csbCols {
+			grown := make([][]uint32, csbCols)
+			copy(grown, st.dictIDs[:cap(st.dictIDs)])
+			st.dictIDs = grown
+		} else {
+			st.dictIDs = st.dictIDs[:csbCols]
+		}
+		dec.BeginDictSnapshots()
+		for i, s := range st.spec {
+			enc, payload := st.view.Column(i)
+			switch s.Type {
+			case colwire.StreamColInt64:
+				var out []int64
+				var ok bool
+				out, st.u64, ok = colwire.FORDeltaDecodeI64Into(st.out.Cols[i].Ints[:0], payload, n, st.u64[:0])
+				if !ok {
+					dec.RollbackDictSnapshots()
+					return ErrBlockData
+				}
+				st.out.Cols[i].Ints = out
+			case colwire.StreamColDecimal:
+				b, r, _, derr := colwire.DecodeALPDecimalWireInto(st.out.StringBytes[i][:0], st.out.Cols[i].Strings[:0], payload, &st.sc)
+				if derr != nil {
+					dec.RollbackDictSnapshots()
+					return errors.Join(ErrBlockData, derr)
+				}
+				st.out.StringBytes[i] = b
+				st.out.Cols[i].Strings = r
+			case colwire.StreamColDict:
+				ids, derr := dec.DecodeDictColumnIDsInto(i, st.dictIDs[i][:0], payload)
+				if derr != nil {
+					dec.RollbackDictSnapshots()
+					return errors.Join(ErrBlockData, derr)
+				}
+				st.dictIDs[i] = ids
+			case colwire.StreamColStructural:
+				var b []byte
+				var r [][]byte
+				var derr error
+				if enc == colwire.StreamEncTextLZ4 {
+					b, r, st.lz4Buf, derr = colwire.DecodeTextLZ4Into(st.out.StringBytes[i][:0], st.out.Cols[i].Strings[:0], st.lz4Buf, payload, n)
+				} else {
+					b, r, _, derr = colwire.DecodeStructuralWireInto(st.out.StringBytes[i][:0], st.out.Cols[i].Strings[:0], payload, &st.sc)
+				}
+				if derr != nil {
+					dec.RollbackDictSnapshots()
+					return errors.Join(ErrBlockData, derr)
+				}
+				st.out.StringBytes[i] = b
+				st.out.Cols[i].Strings = r
+			}
+		}
+		dec.CommitFrame()
 	}
 
 	// Pre-compute total flat byte slab needed for non-null decimals and quoted strings.
+	// Dictionary columns deduplicate both validation and arena copies across unique IDs.
 	bm := bitmapBytes(n)
 	sideOff := 0
 	colIdx := 0
-	totalBytes := 0
+	arenaBytes := 0
+	logicalBytes := 0
 	for _, k := range kinds {
 		base := k & xcbColKindMask
 		var nulls []byte
@@ -527,9 +653,48 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 				if nulls != nil && bitmapGet(nulls, i) {
 					continue
 				}
-				totalBytes += len(raw)
+				arenaBytes += len(raw)
+				logicalBytes += len(raw)
 			}
-		case xcbColDict, xcbColStructural:
+		case xcbColDict:
+			ids := st.dictIDs[colIdx]
+			if len(ids) != n {
+				return ErrBlockData
+			}
+			dictCount, _, ok := dec.DictState(colIdx)
+			if !ok {
+				return ErrBlockData
+			}
+			st.dictSeenGen++
+			if st.dictSeenGen == 0 {
+				clear(st.dictSeen)
+				st.dictSeenGen = 1
+			}
+			gen := st.dictSeenGen
+			if cap(st.dictSeen) < dictCount {
+				st.dictSeen = make([]uint32, dictCount)
+			} else {
+				st.dictSeen = st.dictSeen[:dictCount]
+			}
+			for i, id := range ids {
+				if nulls != nil && bitmapGet(nulls, i) {
+					continue
+				}
+				raw, ok := dec.DictEntry(colIdx, id)
+				if !ok {
+					return ErrBlockData
+				}
+				entryBytes := len(raw) + 2
+				logicalBytes += entryBytes
+				if st.dictSeen[id] != gen {
+					st.dictSeen[id] = gen
+					if !isValidCleanStringContent(raw) {
+						return ErrBlockData
+					}
+					arenaBytes += entryBytes
+				}
+			}
+		case xcbColStructural:
 			strs := st.out.Cols[colIdx].Strings
 			if len(strs) != n {
 				return ErrBlockData
@@ -538,25 +703,28 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 				if nulls != nil && bitmapGet(nulls, i) {
 					continue
 				}
-				totalBytes += len(raw) + 2
+				entryBytes := len(raw) + 2
+				arenaBytes += entryBytes
+				logicalBytes += entryBytes
 			}
+		}
+		if logicalBytes > maxDecodedBlock {
+			return ErrBlockData
 		}
 		colIdx++
 	}
-	if totalBytes > maxDecodedBlock {
-		return ErrBlockData
-	}
 
 	var arena []byte
-	if totalBytes > 0 {
+	if arenaBytes > 0 {
 		if reusableArena != nil {
-			arena = slices.Grow((*reusableArena)[:0], totalBytes)[:0]
+			arena = slices.Grow((*reusableArena)[:0], arenaBytes)[:arenaBytes]
 		} else {
-			arena = make([]byte, 0, totalBytes)
+			arena = make([]byte, arenaBytes)
 		}
 	}
 
 	st.ensureScratch(columns, n)
+	arenaPos := 0
 	sideOff = 0
 	colIdx = 0
 	for c, k := range kinds {
@@ -616,11 +784,72 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 				if !ok {
 					return ErrBlockData
 				}
-				start := len(arena)
-				arena = append(arena, raw...)
-				cells[i] = query.FloatSpellingCell(f, arena[start:len(arena):len(arena)])
+				end := arenaPos + len(raw)
+				copy(arena[arenaPos:end], raw)
+				cells[i] = query.FloatSpellingCell(f, arena[arenaPos:end:end])
+				arenaPos = end
 			}
-		case xcbColDict, xcbColStructural:
+		case xcbColDict:
+			ids := st.dictIDs[colIdx]
+			dictCount, _, ok := dec.DictState(colIdx)
+			if !ok {
+				return ErrBlockData
+			}
+			st.dictSeenGen++
+			if st.dictSeenGen == 0 {
+				clear(st.dictSeen)
+				st.dictSeenGen = 1
+			}
+			gen := st.dictSeenGen
+			if cap(st.dictSeen) < dictCount {
+				st.dictSeen = make([]uint32, dictCount)
+			} else {
+				st.dictSeen = st.dictSeen[:dictCount]
+			}
+			if cap(st.dictCells) < dictCount {
+				st.dictCells = make([]query.Cell, dictCount)
+			} else {
+				st.dictCells = st.dictCells[:dictCount]
+			}
+			seen := st.dictSeen
+			dictCells := st.dictCells
+			if nulls == nil {
+				for i, id := range ids {
+					if seen[id] != gen {
+						seen[id] = gen
+						raw, _ := dec.DictEntry(colIdx, id)
+						end := arenaPos + len(raw) + 2
+						dst := arena[arenaPos:end:end]
+						dst[0] = '"'
+						copy(dst[1:], raw)
+						dst[len(raw)+1] = '"'
+						dictCells[id] = query.QuotedStringCell(dst)
+						arenaPos = end
+					}
+					cells[i] = dictCells[id]
+				}
+			} else {
+				for i, id := range ids {
+					if bitmapGet(nulls, i) {
+						cells[i] = query.NullCell()
+						continue
+					}
+					if seen[id] != gen {
+						seen[id] = gen
+						raw, _ := dec.DictEntry(colIdx, id)
+						end := arenaPos + len(raw) + 2
+						dst := arena[arenaPos:end:end]
+						dst[0] = '"'
+						copy(dst[1:], raw)
+						dst[len(raw)+1] = '"'
+						dictCells[id] = query.QuotedStringCell(dst)
+						arenaPos = end
+					}
+					cells[i] = dictCells[id]
+				}
+			}
+			colIdx++
+		case xcbColStructural:
 			strs := st.out.Cols[colIdx].Strings
 			colIdx++
 			if len(strs) != n {
@@ -634,11 +863,13 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 				if !isValidCleanStringContent(raw) {
 					return ErrBlockData
 				}
-				start := len(arena)
-				arena = append(arena, '"')
-				arena = append(arena, raw...)
-				arena = append(arena, '"')
-				cells[i] = query.QuotedStringCell(arena[start:len(arena):len(arena)])
+				end := arenaPos + len(raw) + 2
+				dst := arena[arenaPos:end:end]
+				dst[0] = '"'
+				copy(dst[1:], raw)
+				dst[len(raw)+1] = '"'
+				cells[i] = query.QuotedStringCell(dst)
+				arenaPos = end
 			}
 		default:
 			return ErrBlockData
@@ -646,7 +877,7 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	}
 	rows.Reset(columns)
 	rows.AppendRange(&st.tmp, 0, n)
-	if reusableArena != nil && totalBytes > 0 {
+	if reusableArena != nil && arenaBytes > 0 {
 		*reusableArena = arena
 	}
 	return nil

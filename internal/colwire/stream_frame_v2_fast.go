@@ -84,40 +84,39 @@ func tryAppendUUIDCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 	var seen uint8
 	lut := &csb2HexValLUT
 	for i, s := range rows {
-		if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		if len(s) != 36 || (s[8]^'-')|(s[13]^'-')|(s[18]^'-')|(s[23]^'-') != 0 {
 			return dst, false
 		}
 		_ = s[35]
 		o := raws[i*16 : i*16+16]
 		_ = o[15]
-		var acc uint8
 		a0, b0 := lut[s[0]], lut[s[1]]
 		a1, b1 := lut[s[2]], lut[s[3]]
 		a2, b2 := lut[s[4]], lut[s[5]]
 		a3, b3 := lut[s[6]], lut[s[7]]
-		acc |= a0 | b0 | a1 | b1 | a2 | b2 | a3 | b3
-		o[0] = (a0&0xf)<<4 | (b0 & 0xf)
-		o[1] = (a1&0xf)<<4 | (b1 & 0xf)
-		o[2] = (a2&0xf)<<4 | (b2 & 0xf)
-		o[3] = (a3&0xf)<<4 | (b3 & 0xf)
+		acc := a0 | b0 | a1 | b1 | a2 | b2 | a3 | b3
+		o[0] = (a0 << 4) | (b0 & 0xf)
+		o[1] = (a1 << 4) | (b1 & 0xf)
+		o[2] = (a2 << 4) | (b2 & 0xf)
+		o[3] = (a3 << 4) | (b3 & 0xf)
 
 		a4, b4 := lut[s[9]], lut[s[10]]
 		a5, b5 := lut[s[11]], lut[s[12]]
 		acc |= a4 | b4 | a5 | b5
-		o[4] = (a4&0xf)<<4 | (b4 & 0xf)
-		o[5] = (a5&0xf)<<4 | (b5 & 0xf)
+		o[4] = (a4 << 4) | (b4 & 0xf)
+		o[5] = (a5 << 4) | (b5 & 0xf)
 
 		a6, b6 := lut[s[14]], lut[s[15]]
 		a7, b7 := lut[s[16]], lut[s[17]]
 		acc |= a6 | b6 | a7 | b7
-		o[6] = (a6&0xf)<<4 | (b6 & 0xf)
-		o[7] = (a7&0xf)<<4 | (b7 & 0xf)
+		o[6] = (a6 << 4) | (b6 & 0xf)
+		o[7] = (a7 << 4) | (b7 & 0xf)
 
 		a8, b8 := lut[s[19]], lut[s[20]]
 		a9, b9 := lut[s[21]], lut[s[22]]
 		acc |= a8 | b8 | a9 | b9
-		o[8] = (a8&0xf)<<4 | (b8 & 0xf)
-		o[9] = (a9&0xf)<<4 | (b9 & 0xf)
+		o[8] = (a8 << 4) | (b8 & 0xf)
+		o[9] = (a9 << 4) | (b9 & 0xf)
 
 		a10, b10 := lut[s[24]], lut[s[25]]
 		a11, b11 := lut[s[26]], lut[s[27]]
@@ -126,12 +125,12 @@ func tryAppendUUIDCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 		a14, b14 := lut[s[32]], lut[s[33]]
 		a15, b15 := lut[s[34]], lut[s[35]]
 		acc |= a10 | b10 | a11 | b11 | a12 | b12 | a13 | b13 | a14 | b14 | a15 | b15
-		o[10] = (a10&0xf)<<4 | (b10 & 0xf)
-		o[11] = (a11&0xf)<<4 | (b11 & 0xf)
-		o[12] = (a12&0xf)<<4 | (b12 & 0xf)
-		o[13] = (a13&0xf)<<4 | (b13 & 0xf)
-		o[14] = (a14&0xf)<<4 | (b14 & 0xf)
-		o[15] = (a15&0xf)<<4 | (b15 & 0xf)
+		o[10] = (a10 << 4) | (b10 & 0xf)
+		o[11] = (a11 << 4) | (b11 & 0xf)
+		o[12] = (a12 << 4) | (b12 & 0xf)
+		o[13] = (a13 << 4) | (b13 & 0xf)
+		o[14] = (a14 << 4) | (b14 & 0xf)
+		o[15] = (a15 << 4) | (b15 & 0xf)
 
 		// Reject invalid hex OR mixed case within one UUID (matches storeio.parseUUIDStrict).
 		if acc&0x80 != 0 || acc&0x60 == 0x60 {
@@ -184,8 +183,7 @@ func tryAppendIPv4CSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 		}
 		s = s[:slen]
 		pos := 0
-		o := buf[i*4 : i*4+4]
-		_ = o[3]
+		var word uint32
 		for oi := range 4 {
 			if pos >= slen {
 				return dst, false
@@ -218,7 +216,7 @@ func tryAppendIPv4CSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 					pos++
 				}
 			}
-			o[oi] = byte(val)
+			word |= uint32(val) << uint(oi*8)
 			if oi < 3 {
 				if pos >= slen || s[pos] != '.' {
 					return dst, false
@@ -229,6 +227,7 @@ func tryAppendIPv4CSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 		if pos != slen {
 			return dst, false
 		}
+		binary.LittleEndian.PutUint32(buf[i*4:i*4+4], word)
 	}
 	total := structuralWireHeaderBytes + 8 + 1 + rawLen + streamDictCRCBytes
 	start := len(dst)
@@ -781,6 +780,9 @@ func DecodeTextLZ4Into(dstBytes []byte, dstRows [][]byte, lz4Buf, payload []byte
 		}
 	} else {
 		// Front-coded: rebuild full strings contiguously into dstBytes.
+		if cap(dstBytes) < rawLen {
+			dstBytes = make([]byte, 0, rawLen)
+		}
 		prevStart, prevEnd := 0, 0
 		for i := range rowCount {
 			if pos >= len(raw) {

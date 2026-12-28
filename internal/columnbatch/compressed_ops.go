@@ -376,10 +376,23 @@ func (ci *stripeColInfo) emitNonNullRange(start, end int, dst []uint32) []uint32
 		return dst
 	}
 	if ci == nil || !ci.hasNulls {
-		for i := start; i < end; i++ {
-			dst = append(dst, uint32(i))
+		n := end - start
+		out, pos := prepareU32Dst(dst, n)
+		d := out[pos : pos+n]
+		i := 0
+		base := uint32(start)
+		for ; i+4 <= n; i += 4 {
+			w := d[i : i+4 : i+4]
+			b := base + uint32(i)
+			w[0] = b
+			w[1] = b + 1
+			w[2] = b + 2
+			w[3] = b + 3
 		}
-		return dst
+		for ; i < n; i++ {
+			d[i] = base + uint32(i)
+		}
+		return out
 	}
 	pos := start
 	for pos < end {
