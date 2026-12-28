@@ -447,3 +447,14 @@ func (ci *stripeColInfo) emitAllNonNull(dst []uint32) []uint32 {
 	}
 	return ci.emitNonNullRange(0, ci.rows, dst)
 }
+
+func parseConstBytes(data []byte, checkMax bool) ([]byte, error) {
+	if len(data) < 4 {
+		return nil, ErrCorruptStream
+	}
+	l := binary.LittleEndian.Uint32(data[:4])
+	if (checkMax && l > MaxCellLen) || uint64(l) != uint64(len(data)-4) {
+		return nil, ErrCorruptStream
+	}
+	return data[4:], nil
+}

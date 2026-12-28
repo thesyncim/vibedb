@@ -339,10 +339,10 @@ func (c *compiler) emitCallExpr(e *callExpr) error {
 	// Special compile-time pre-compilation for regexp_replace and regexp_match.
 	if e.schema == "" || e.schema == "pg_catalog" || e.schema == "public" {
 		if e.name == "regexp_replace" {
-			return c.emitRegexpReplaceCall(e.args)
+			return c.emitRegexpCall("regexp_replace", 3, opRegexpReplaceConst, opRegexpReplaceDyn, e.args)
 		}
 		if e.name == "regexp_match" {
-			return c.emitRegexpMatchCall(e.args)
+			return c.emitRegexpCall("regexp_match", 2, opRegexpMatchConst, opRegexpMatchDyn, e.args)
 		}
 	}
 
@@ -366,15 +366,16 @@ func (c *compiler) emitCallExpr(e *callExpr) error {
 	return nil
 }
 
-func (c *compiler) emitRegexpReplaceCall(args []exprNode) error {
-	if len(args) < 3 || len(args) > 4 {
-		return fmt.Errorf("%w: regexp_replace expects 3 or 4 arguments, got %d", ErrCompile, len(args))
+func (c *compiler) emitRegexpCall(name string, minArgs int, constOp, dynOp opcode, args []exprNode) error {
+	maxArgs := minArgs + 1
+	if len(args) < minArgs || len(args) > maxArgs {
+		return fmt.Errorf("%w: %s expects %d or %d arguments, got %d", ErrCompile, name, minArgs, maxArgs, len(args))
 	}
 	patLit, patConst := args[1].(*litExpr)
-	flagsConst := len(args) == 3
+	flagsConst := len(args) == minArgs
 	flagsStr := ""
-	if len(args) == 4 {
-		if fl, ok := args[3].(*litExpr); ok && fl.kind == KindText {
+	if len(args) == maxArgs {
+		if fl, ok := args[minArgs].(*litExpr); ok && fl.kind == KindText {
 			flagsConst = true
 			flagsStr = fl.s
 		}
@@ -387,52 +388,19 @@ func (c *compiler) emitRegexpReplaceCall(args []exprNode) error {
 		if err := c.emitExpr(args[0]); err != nil {
 			return err
 		}
-		if err := c.emitExpr(args[2]); err != nil {
-			return err
+		if minArgs == 3 {
+			if err := c.emitExpr(args[2]); err != nil {
+				return err
+			}
 		}
-		c.emit(opRegexpReplaceConst, c.addRegexConst(re), 0)
+		c.emit(constOp, c.addRegexConst(re), 0)
 		return nil
 	}
-
 	for _, a := range args {
 		if err := c.emitExpr(a); err != nil {
 			return err
 		}
 	}
-	c.emit(opRegexpReplaceDyn, uint32(len(args)), 0)
-	return nil
-}
-
-func (c *compiler) emitRegexpMatchCall(args []exprNode) error {
-	if len(args) < 2 || len(args) > 3 {
-		return fmt.Errorf("%w: regexp_match expects 2 or 3 arguments, got %d", ErrCompile, len(args))
-	}
-	patLit, patConst := args[1].(*litExpr)
-	flagsConst := len(args) == 2
-	flagsStr := ""
-	if len(args) == 3 {
-		if fl, ok := args[2].(*litExpr); ok && fl.kind == KindText {
-			flagsConst = true
-			flagsStr = fl.s
-		}
-	}
-	if patConst && patLit.kind == KindText && flagsConst {
-		re, err := compilePGRegex(patLit.s, flagsStr, false)
-		if err != nil {
-			return err
-		}
-		if err := c.emitExpr(args[0]); err != nil {
-			return err
-		}
-		c.emit(opRegexpMatchConst, c.addRegexConst(re), 0)
-		return nil
-	}
-
-	for _, a := range args {
-		if err := c.emitExpr(a); err != nil {
-			return err
-		}
-	}
-	c.emit(opRegexpMatchDyn, uint32(len(args)), 0)
+	c.emit(dynOp, uint32(len(args)), 0)
 	return nil
 }

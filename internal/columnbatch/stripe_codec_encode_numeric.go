@@ -66,6 +66,37 @@ func (e *StripeEncoder) buildU64Dict(col *Column, rows int) (dictCount int, bw i
 	return dictCount, bw, dictBytes, true
 }
 
+func appendNumericRLE[T int64 | float64](dst []byte, vals []T, rows int, hasNulls bool, nulls []uint64, runs int, firstBits uint64, toBits func(T) uint64) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(runs))
+	runBits := firstBits
+	runLen := uint16(1)
+	for i := 1; i < rows; i++ {
+		b := toBits(vals[i])
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			b = runBits
+		}
+		if b == runBits {
+			runLen++
+		} else {
+			dst = binary.LittleEndian.AppendUint16(dst, runLen)
+			dst = binary.LittleEndian.AppendUint64(dst, runBits)
+			runBits = b
+			runLen = 1
+		}
+	}
+	dst = binary.LittleEndian.AppendUint16(dst, runLen)
+	return binary.LittleEndian.AppendUint64(dst, runBits)
+}
+
+func (e *StripeEncoder) encodeRawOrLZ4U64(dst []byte, rows int, write func(raw []byte)) ([]byte, Encoding) {
+	rawScratch := e.resizeRawScratch(rows * 8)
+	write(rawScratch)
+	if out, ok := e.tryLZ4(dst, rawScratch); ok {
+		return out, EncLZ4
+	}
+	return append(dst, rawScratch...), EncRaw
+}
+
 func (e *StripeEncoder) appendU64Dict(dst []byte, dictCount, bw int) []byte {
 	dst = binary.LittleEndian.AppendUint16(dst, uint16(dictCount))
 	dst = append(dst, uint8(bw))
@@ -233,39 +264,15 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 		return dst, EncDeltaFOR, nil
 
 	case EncRLE:
-		nulls := col.Nulls
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(runs))
-		runVal := v0
-		runLen := uint16(1)
-		for i := 1; i < rows; i++ {
-			v := vals[i]
-			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				v = runVal
-			}
-			if v == runVal {
-				runLen++
-			} else {
-				dst = binary.LittleEndian.AppendUint16(dst, runLen)
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(runVal))
-				runVal = v
-				runLen = 1
-			}
-		}
-		dst = binary.LittleEndian.AppendUint16(dst, runLen)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(runVal))
-		return dst, EncRLE, nil
+		return appendNumericRLE(dst, vals, rows, hasNulls, col.Nulls, runs, uint64(v0), func(v int64) uint64 { return uint64(v) }), EncRLE, nil
 
 	default:
-		// Try LZ4 over raw if raw is selected.
-		rawScratch := e.resizeRawScratch(rows * 8)
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(rawScratch[i*8:i*8+8], uint64(v))
-		}
-		if out, ok := e.tryLZ4(dst, rawScratch); ok {
-			return out, EncLZ4, nil
-		}
-		dst = append(dst, rawScratch...)
-		return dst, EncRaw, nil
+		out, enc := e.encodeRawOrLZ4U64(dst, rows, func(raw []byte) {
+			for i, v := range vals {
+				binary.LittleEndian.PutUint64(raw[i*8:i*8+8], uint64(v))
+			}
+		})
+		return out, enc, nil
 	}
 }
 
@@ -384,26 +391,7 @@ func (e *StripeEncoder) encodeFloat64Column(dst []byte, col *Column, rows int) (
 		return dst, EncDict, nil
 
 	case EncRLE:
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(runs))
-		runBits := b0
-		runLen := uint16(1)
-		for i := 1; i < rows; i++ {
-			b := math.Float64bits(vals[i])
-			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				b = runBits
-			}
-			if b == runBits {
-				runLen++
-			} else {
-				dst = binary.LittleEndian.AppendUint16(dst, runLen)
-				dst = binary.LittleEndian.AppendUint64(dst, runBits)
-				runBits = b
-				runLen = 1
-			}
-		}
-		dst = binary.LittleEndian.AppendUint16(dst, runLen)
-		dst = binary.LittleEndian.AppendUint64(dst, runBits)
-		return dst, EncRLE, nil
+		return appendNumericRLE(dst, vals, rows, hasNulls, nulls, runs, b0, math.Float64bits), EncRLE, nil
 
 	case EncDeltaFOR:
 		keep := 8 - tzBytes
@@ -432,15 +420,12 @@ func (e *StripeEncoder) encodeFloat64Column(dst []byte, col *Column, rows int) (
 		return dst, EncDeltaFOR, nil
 
 	default:
-		rawScratch := e.resizeRawScratch(rows * 8)
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(rawScratch[i*8:i*8+8], math.Float64bits(v))
-		}
-		if out, ok := e.tryLZ4(dst, rawScratch); ok {
-			return out, EncLZ4, nil
-		}
-		dst = append(dst, rawScratch...)
-		return dst, EncRaw, nil
+		out, enc := e.encodeRawOrLZ4U64(dst, rows, func(raw []byte) {
+			for i, v := range vals {
+				binary.LittleEndian.PutUint64(raw[i*8:i*8+8], math.Float64bits(v))
+			}
+		})
+		return out, enc, nil
 	}
 }
 

@@ -544,84 +544,24 @@ func (c *Column) ViewFloat64(vals []float64, nulls []uint64, hasNulls bool) {
 
 // resizeNulls resizes Nulls to NullWords(rows) without allocating if capacity suffices.
 func (c *Column) resizeNulls(rows int) {
-	nw := NullWords(rows)
-	if cap(c.Nulls) >= nw {
-		c.Nulls = c.Nulls[:nw]
-		clear(c.Nulls)
-	} else {
-		c.Nulls = make([]uint64, nw)
-	}
-}
-
-func (c *Column) resizeI64(rows int) {
-	if cap(c.I64) >= rows {
-		c.I64 = c.I64[:rows]
-	} else {
-		c.I64 = make([]int64, rows)
-	}
-}
-
-func (c *Column) resizeF64(rows int) {
-	if cap(c.F64) >= rows {
-		c.F64 = c.F64[:rows]
-	} else {
-		c.F64 = make([]float64, rows)
-	}
+	c.Nulls = growScratch(c.Nulls, NullWords(rows))
+	clear(c.Nulls)
 }
 
 func (c *Column) resizeBools(rows int) {
-	nw := NullWords(rows)
-	if cap(c.Bools) >= nw {
-		c.Bools = c.Bools[:nw]
-		clear(c.Bools)
-	} else {
-		c.Bools = make([]uint64, nw)
-	}
+	c.Bools = growScratch(c.Bools, NullWords(rows))
+	clear(c.Bools)
 }
 
-func (c *Column) resizeRefs(rows int) {
-	if cap(c.Refs) >= rows {
-		c.Refs = c.Refs[:rows]
-	} else {
-		c.Refs = make([]uint64, rows)
-	}
-}
-
-func (c *Column) resizeDictRefs(n int) {
-	if cap(c.DictRefs) >= n {
-		c.DictRefs = c.DictRefs[:n]
-	} else {
-		c.DictRefs = make([]uint64, n)
-	}
-}
-
-func (c *Column) resizeDictCodes(rows int) {
-	if cap(c.DictCodes) >= rows {
-		c.DictCodes = c.DictCodes[:rows]
-	} else {
-		c.DictCodes = make([]uint32, rows)
-	}
-}
-
-func (c *Column) resizeArena(n int) {
-	if cap(c.Arena) >= n {
-		c.Arena = c.Arena[:n]
-	} else {
-		c.Arena = make([]byte, n)
-	}
-}
-
+func (c *Column) resizeI64(rows int)    { c.I64 = growScratch(c.I64, rows) }
+func (c *Column) resizeF64(rows int)    { c.F64 = growScratch(c.F64, rows) }
+func (c *Column) resizeRefs(rows int)   { c.Refs = growScratch(c.Refs, rows) }
+func (c *Column) resizeDictRefs(n int)  { c.DictRefs = growScratch(c.DictRefs, n) }
+func (c *Column) resizeDictCodes(n int) { c.DictCodes = growScratch(c.DictCodes, n) }
+func (c *Column) resizeArena(n int)     { c.Arena = growScratch(c.Arena, n) }
 func (c *Column) resizeDynamic(rows int) {
-	if cap(c.Kinds) >= rows {
-		c.Kinds = c.Kinds[:rows]
-	} else {
-		c.Kinds = make([]uint8, rows)
-	}
-	if cap(c.Words) >= rows {
-		c.Words = c.Words[:rows]
-	} else {
-		c.Words = make([]uint64, rows)
-	}
+	c.Kinds = growScratch(c.Kinds, rows)
+	c.Words = growScratch(c.Words, rows)
 }
 
 // Batch is a columnar batch of up to MaxBatchRows rows across multiple Columns.

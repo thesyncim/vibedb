@@ -1,47 +1,102 @@
 package columnbatch
 
-import (
-	"encoding/binary"
-)
+import "encoding/binary"
 
-func unpackFORInt64BW4Scalar(dst []int64, packed []byte, baseU uint64) {
+func unpackBW4Scalar[T unpackTarget](dst []T, packed []byte, baseU uint64) {
 	n := len(dst)
 	i := 0
 	if n >= 16 {
 		groups := n >> 4
 		_ = packed[groups*8-1]
 		_ = dst[groups*16-1]
-		for g := 0; g < groups; g++ {
+		for g := range groups {
 			w := binary.LittleEndian.Uint64(packed[g*8 : g*8+8])
 			d := dst[g*16 : g*16+16 : g*16+16]
-			d[0] = int64(baseU + (w & 0x0f))
-			d[1] = int64(baseU + ((w >> 4) & 0x0f))
-			d[2] = int64(baseU + ((w >> 8) & 0x0f))
-			d[3] = int64(baseU + ((w >> 12) & 0x0f))
-			d[4] = int64(baseU + ((w >> 16) & 0x0f))
-			d[5] = int64(baseU + ((w >> 20) & 0x0f))
-			d[6] = int64(baseU + ((w >> 24) & 0x0f))
-			d[7] = int64(baseU + ((w >> 28) & 0x0f))
-			d[8] = int64(baseU + ((w >> 32) & 0x0f))
-			d[9] = int64(baseU + ((w >> 36) & 0x0f))
-			d[10] = int64(baseU + ((w >> 40) & 0x0f))
-			d[11] = int64(baseU + ((w >> 44) & 0x0f))
-			d[12] = int64(baseU + ((w >> 48) & 0x0f))
-			d[13] = int64(baseU + ((w >> 52) & 0x0f))
-			d[14] = int64(baseU + ((w >> 56) & 0x0f))
-			d[15] = int64(baseU + (w >> 60))
+			for k := range 16 {
+				d[k] = T(baseU + ((w >> uint(k*4)) & 0x0f))
+			}
 		}
 		i = groups << 4
 	}
 	for ; i+1 < n; i += 2 {
 		b := uint64(packed[i>>1])
-		dst[i] = int64(baseU + (b & 0x0f))
-		dst[i+1] = int64(baseU + (b >> 4))
+		dst[i] = T(baseU + (b & 0x0f))
+		dst[i+1] = T(baseU + (b >> 4))
 	}
 	if i < n {
-		dst[i] = int64(baseU + uint64(packed[i>>1]&0x0f))
+		dst[i] = T(baseU + uint64(packed[i>>1]&0x0f))
 	}
 }
+
+func unpackBW8Scalar[T unpackTarget](dst []T, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = packed[n-1]
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(packed[i : i+8])
+		d := dst[i : i+8 : i+8]
+		for k := range 8 {
+			d[k] = T(baseU + ((w >> uint(k*8)) & 0xff))
+		}
+	}
+	for ; i < n; i++ {
+		dst[i] = T(baseU + uint64(packed[i]))
+	}
+}
+
+func unpackBW16Scalar[T unpackTarget](dst []T, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = packed[n*2-1]
+	_ = dst[n-1]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		w := binary.LittleEndian.Uint64(packed[i*2 : i*2+8])
+		d := dst[i : i+4 : i+4]
+		for k := range 4 {
+			d[k] = T(baseU + ((w >> uint(k*16)) & 0xffff))
+		}
+	}
+	for ; i < n; i++ {
+		dst[i] = T(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
+	}
+}
+
+func unpackFORInt64Tail(dst []int64, p []byte, baseU uint64, bw int, mask uint64) {
+	bitPos := 0
+	for i := range dst {
+		byteIdx := bitPos >> 3
+		bitOff := uint(bitPos & 7)
+		var u uint64
+		for b := 0; b < 3 && byteIdx+b < len(p); b++ {
+			u |= uint64(p[byteIdx+b]) << (b * 8)
+		}
+		dst[i] = int64(baseU + ((u >> bitOff) & mask))
+		bitPos += bw
+	}
+}
+
+func unpackFORInt64BW4Scalar(dst []int64, packed []byte, baseU uint64) {
+	unpackBW4Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW8Scalar(dst []int64, packed []byte, baseU uint64) {
+	unpackBW8Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW16Scalar(dst []int64, packed []byte, baseU uint64) {
+	unpackBW16Scalar(dst, packed, baseU)
+}
+
+func unpackUint32BW4Scalar(dst []uint32, packed []byte)  { unpackBW4Scalar(dst, packed, 0) }
+func unpackUint32BW8Scalar(dst []uint32, packed []byte)  { unpackBW8Scalar(dst, packed, 0) }
+func unpackUint32BW16Scalar(dst []uint32, packed []byte) { unpackBW16Scalar(dst, packed, 0) }
 
 func unpackFORInt64BW10Scalar(dst []int64, packed []byte, baseU uint64) {
 	n := len(dst)
@@ -52,7 +107,7 @@ func unpackFORInt64BW10Scalar(dst []int64, packed []byte, baseU uint64) {
 	if groups > 0 {
 		_ = packed[groups*10-1]
 		_ = dst[groups*8-1]
-		for g := 0; g < groups; g++ {
+		for g := range groups {
 			p := packed[g*10 : g*10+10 : g*10+10]
 			lo := binary.LittleEndian.Uint64(p[0:8])
 			hi := uint64(binary.LittleEndian.Uint16(p[8:10]))
@@ -68,19 +123,7 @@ func unpackFORInt64BW10Scalar(dst []int64, packed []byte, baseU uint64) {
 		}
 	}
 	if rem := n & 7; rem != 0 {
-		i := groups * 8
-		bitPos := 0
-		p := packed[groups*10:]
-		for k := 0; k < rem; k++ {
-			byteIdx := bitPos >> 3
-			bitOff := uint(bitPos & 7)
-			var u uint64
-			for b := 0; b < 3 && byteIdx+b < len(p); b++ {
-				u |= uint64(p[byteIdx+b]) << (b * 8)
-			}
-			dst[i+k] = int64(baseU + ((u >> bitOff) & 0x3ff))
-			bitPos += 10
-		}
+		unpackFORInt64Tail(dst[groups*8:groups*8+rem], packed[groups*10:], baseU, 10, 0x3ff)
 	}
 }
 
@@ -93,7 +136,7 @@ func unpackFORInt64BW12Scalar(dst []int64, packed []byte, baseU uint64) {
 	if groups > 0 {
 		_ = packed[groups*12-1]
 		_ = dst[groups*8-1]
-		for g := 0; g < groups; g++ {
+		for g := range groups {
 			p := packed[g*12 : g*12+12 : g*12+12]
 			lo := binary.LittleEndian.Uint64(p[0:8])
 			hi := uint64(binary.LittleEndian.Uint32(p[8:12]))
@@ -109,65 +152,7 @@ func unpackFORInt64BW12Scalar(dst []int64, packed []byte, baseU uint64) {
 		}
 	}
 	if rem := n & 7; rem != 0 {
-		i := groups * 8
-		bitPos := 0
-		p := packed[groups*12:]
-		for k := 0; k < rem; k++ {
-			byteIdx := bitPos >> 3
-			bitOff := uint(bitPos & 7)
-			var u uint64
-			for b := 0; b < 3 && byteIdx+b < len(p); b++ {
-				u |= uint64(p[byteIdx+b]) << (b * 8)
-			}
-			dst[i+k] = int64(baseU + ((u >> bitOff) & 0xfff))
-			bitPos += 12
-		}
-	}
-}
-
-func unpackFORInt64BW8Scalar(dst []int64, packed []byte, baseU uint64) {
-	n := len(dst)
-	if n == 0 {
-		return
-	}
-	_ = dst[n-1]
-	_ = packed[n-1]
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := binary.LittleEndian.Uint64(packed[i : i+8])
-		d := dst[i : i+8 : i+8]
-		d[0] = int64(baseU + (w & 0xff))
-		d[1] = int64(baseU + ((w >> 8) & 0xff))
-		d[2] = int64(baseU + ((w >> 16) & 0xff))
-		d[3] = int64(baseU + ((w >> 24) & 0xff))
-		d[4] = int64(baseU + ((w >> 32) & 0xff))
-		d[5] = int64(baseU + ((w >> 40) & 0xff))
-		d[6] = int64(baseU + ((w >> 48) & 0xff))
-		d[7] = int64(baseU + (w >> 56))
-	}
-	for ; i < n; i++ {
-		dst[i] = int64(baseU + uint64(packed[i]))
-	}
-}
-
-func unpackFORInt64BW16Scalar(dst []int64, packed []byte, baseU uint64) {
-	n := len(dst)
-	if n == 0 {
-		return
-	}
-	_ = packed[n*2-1]
-	_ = dst[n-1]
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		w := binary.LittleEndian.Uint64(packed[i*2 : i*2+8])
-		d := dst[i : i+4 : i+4]
-		d[0] = int64(baseU + (w & 0xffff))
-		d[1] = int64(baseU + ((w >> 16) & 0xffff))
-		d[2] = int64(baseU + ((w >> 32) & 0xffff))
-		d[3] = int64(baseU + (w >> 48))
-	}
-	for ; i < n; i++ {
-		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
+		unpackFORInt64Tail(dst[groups*8:groups*8+rem], packed[groups*12:], baseU, 12, 0xfff)
 	}
 }
 
@@ -181,96 +166,10 @@ func unpackFORInt64BW32Scalar(dst []int64, packed []byte, baseU uint64) {
 	i := 0
 	for ; i+2 <= n; i += 2 {
 		w := binary.LittleEndian.Uint64(packed[i*4 : i*4+8])
-		d := dst[i : i+2 : i+2]
-		d[0] = int64(baseU + (w & 0xffffffff))
-		d[1] = int64(baseU + (w >> 32))
+		dst[i] = int64(baseU + (w & 0xffffffff))
+		dst[i+1] = int64(baseU + (w >> 32))
 	}
 	if i < n {
 		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
-	}
-}
-
-func unpackUint32BW4Scalar(dst []uint32, packed []byte) {
-	n := len(dst)
-	i := 0
-	if n >= 16 {
-		groups := n >> 4
-		_ = packed[groups*8-1]
-		_ = dst[groups*16-1]
-		for g := 0; g < groups; g++ {
-			w := binary.LittleEndian.Uint64(packed[g*8 : g*8+8])
-			d := dst[g*16 : g*16+16 : g*16+16]
-			d[0] = uint32(w & 0x0f)
-			d[1] = uint32((w >> 4) & 0x0f)
-			d[2] = uint32((w >> 8) & 0x0f)
-			d[3] = uint32((w >> 12) & 0x0f)
-			d[4] = uint32((w >> 16) & 0x0f)
-			d[5] = uint32((w >> 20) & 0x0f)
-			d[6] = uint32((w >> 24) & 0x0f)
-			d[7] = uint32((w >> 28) & 0x0f)
-			d[8] = uint32((w >> 32) & 0x0f)
-			d[9] = uint32((w >> 36) & 0x0f)
-			d[10] = uint32((w >> 40) & 0x0f)
-			d[11] = uint32((w >> 44) & 0x0f)
-			d[12] = uint32((w >> 48) & 0x0f)
-			d[13] = uint32((w >> 52) & 0x0f)
-			d[14] = uint32((w >> 56) & 0x0f)
-			d[15] = uint32(w >> 60)
-		}
-		i = groups << 4
-	}
-	for ; i+1 < n; i += 2 {
-		b := uint32(packed[i>>1])
-		dst[i] = b & 0x0f
-		dst[i+1] = b >> 4
-	}
-	if i < n {
-		dst[i] = uint32(packed[i>>1] & 0x0f)
-	}
-}
-
-func unpackUint32BW8Scalar(dst []uint32, packed []byte) {
-	n := len(dst)
-	if n == 0 {
-		return
-	}
-	_ = dst[n-1]
-	_ = packed[n-1]
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := binary.LittleEndian.Uint64(packed[i : i+8])
-		d := dst[i : i+8 : i+8]
-		d[0] = uint32(w & 0xff)
-		d[1] = uint32((w >> 8) & 0xff)
-		d[2] = uint32((w >> 16) & 0xff)
-		d[3] = uint32((w >> 24) & 0xff)
-		d[4] = uint32((w >> 32) & 0xff)
-		d[5] = uint32((w >> 40) & 0xff)
-		d[6] = uint32((w >> 48) & 0xff)
-		d[7] = uint32(w >> 56)
-	}
-	for ; i < n; i++ {
-		dst[i] = uint32(packed[i])
-	}
-}
-
-func unpackUint32BW16Scalar(dst []uint32, packed []byte) {
-	n := len(dst)
-	if n == 0 {
-		return
-	}
-	_ = packed[n*2-1]
-	_ = dst[n-1]
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		w := binary.LittleEndian.Uint64(packed[i*2 : i*2+8])
-		d := dst[i : i+4 : i+4]
-		d[0] = uint32(w & 0xffff)
-		d[1] = uint32((w >> 16) & 0xffff)
-		d[2] = uint32((w >> 32) & 0xffff)
-		d[3] = uint32(w >> 48)
-	}
-	for ; i < n; i++ {
-		dst[i] = uint32(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
 	}
 }

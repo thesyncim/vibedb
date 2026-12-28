@@ -47,8 +47,7 @@ func DecodeSelectedRowsInto(
 
 func (dst *Batch) decodeSelection(src []byte, spans []stripeColSpan, numRows int, sel []uint32, projCols []int, sc *CompressedOpScratch) error {
 	nSel := len(sel)
-	outCols := len(dst.Cols)
-	for i := range outCols {
+	for i := range dst.Cols {
 		idx := i
 		if projCols != nil {
 			idx = projCols[i]
@@ -60,14 +59,97 @@ func (dst *Batch) decodeSelection(src []byte, spans []stripeColSpan, numRows int
 		if nSel == 0 {
 			continue
 		}
-		payload := src[sp.payloadStart:sp.payloadEnd]
-		if err := col.decodeSelectedRows(sp.enc, sp.colFlags, numRows, sel, payload, sc); err != nil {
+		if err := col.decodeSelectedRows(sp.enc, sp.colFlags, numRows, sel, src[sp.payloadStart:sp.payloadEnd], sc); err != nil {
 			dst.Reset()
 			return err
 		}
 		col.Rows = nSel
 	}
 	return nil
+}
+
+func selRowIsNull(hasNulls bool, nullData []byte, r int) bool {
+	if !hasNulls {
+		return false
+	}
+	w := binary.LittleEndian.Uint64(nullData[(r>>6)*8 : (r>>6)*8+8])
+	return (w>>uint(r&63))&1 != 0
+}
+
+func (col *Column) markSelNull(i int) {
+	col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+	col.hasNulls = true
+}
+
+// decodeSelectedNumericCommon handles EncRaw, EncConst, and EncRLE for both
+// int64 and float64 columns. Returns handled=false for other encodings.
+func (col *Column) decodeSelectedNumericCommon(
+	enc Encoding,
+	rows int,
+	sel []uint32,
+	hasNulls bool,
+	nullData, data []byte,
+	setVal func(i int, raw uint64),
+) (bool, error) {
+	n := len(sel)
+	switch enc {
+	case EncRaw:
+		if len(data) != rows*8 {
+			return true, ErrCorruptStream
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			setVal(i, binary.LittleEndian.Uint64(data[r*8:r*8+8]))
+		}
+		return true, nil
+	case EncConst:
+		if len(data) != 8 {
+			return true, ErrCorruptStream
+		}
+		v := binary.LittleEndian.Uint64(data)
+		for i, rU32 := range sel {
+			if selRowIsNull(hasNulls, nullData, int(rU32)) {
+				col.markSelNull(i)
+				continue
+			}
+			setVal(i, v)
+		}
+		return true, nil
+	case EncRLE:
+		runs := numericRunCount(data, rows)
+		if runs == 0 {
+			return true, ErrCorruptStream
+		}
+		curRow, off, si := 0, 4, 0
+		for r := 0; r < runs && si < n; r++ {
+			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+			if runLen == 0 || curRow+runLen > rows {
+				return true, ErrCorruptStream
+			}
+			runEnd := curRow + runLen
+			val := binary.LittleEndian.Uint64(data[off+2 : off+10])
+			off += 10
+			for si < n && int(sel[si]) < runEnd {
+				if selRowIsNull(hasNulls, nullData, int(sel[si])) {
+					col.markSelNull(si)
+				} else {
+					setVal(si, val)
+				}
+				si++
+			}
+			curRow = runEnd
+		}
+		if si < n {
+			return true, ErrCorruptStream
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 func (col *Column) decodeSelectedRows(
@@ -94,8 +176,7 @@ func (col *Column) decodeSelectedRows(
 		col.zeroPayload(n)
 		return nil
 	case 0:
-		nw := NullWords(rows)
-		nullBytes := nw * 8
+		nullBytes := NullWords(rows) * 8
 		if len(data) < nullBytes {
 			return ErrCorruptStream
 		}
@@ -118,586 +199,22 @@ func (col *Column) decodeSelectedRows(
 		enc = EncRaw
 	}
 
-	isSelNull := func(r int) bool {
-		if !hasNulls {
-			return false
-		}
-		w := binary.LittleEndian.Uint64(nullData[(r>>6)*8 : (r>>6)*8+8])
-		return (w>>uint(r&63))&1 != 0
-	}
-
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
-		col.resizeI64(n)
-		col.resizeNulls(n)
-		col.hasNulls = false
-		dst := col.I64
-		switch enc {
-		case EncRaw:
-			if len(data) != rows*8 {
-				return ErrCorruptStream
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				dst[i] = int64(binary.LittleEndian.Uint64(data[r*8 : r*8+8]))
-			}
-			return nil
-		case EncConst:
-			if len(data) != 8 {
-				return ErrCorruptStream
-			}
-			v := int64(binary.LittleEndian.Uint64(data))
-			for i, rU32 := range sel {
-				if isSelNull(int(rU32)) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				dst[i] = v
-			}
-			return nil
-		case EncDict:
-			v, err := parseDictInt64Meta(data, rows)
-			if err != nil {
-				return err
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
-				if code >= uint32(v.dictCount) {
-					return ErrCorruptStream
-				}
-				dst[i] = v.valueAt(int(code))
-			}
-			return nil
-		case EncRLE:
-			runs := numericRunCount(data, rows)
-			if runs == 0 {
-				return ErrCorruptStream
-			}
-			curRow := 0
-			off := 4
-			si := 0
-			for r := 0; r < runs && si < n; r++ {
-				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-				if runLen == 0 || curRow+runLen > rows {
-					return ErrCorruptStream
-				}
-				runEnd := curRow + runLen
-				val := int64(binary.LittleEndian.Uint64(data[off+2 : off+10]))
-				off += 10
-				for si < n && int(sel[si]) < runEnd {
-					row := int(sel[si])
-					if isSelNull(row) {
-						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
-						col.hasNulls = true
-						dst[si] = 0
-					} else {
-						dst[si] = val
-					}
-					si++
-				}
-				curRow = runEnd
-			}
-			if si < n {
-				return ErrCorruptStream
-			}
-			return nil
-		case EncDeltaFOR:
-			if len(data) < 10 {
-				return ErrCorruptStream
-			}
-			mode := data[0]
-			bw := int(data[1])
-			if bw > 64 {
-				return ErrCorruptStream
-			}
-			base := int64(binary.LittleEndian.Uint64(data[2:10]))
-			if mode == 0 {
-				packed := data[10:]
-				if len(packed) != packedByteLen(rows, bw) {
-					return ErrCorruptStream
-				}
-				for i, rU32 := range sel {
-					r := int(rU32)
-					if isSelNull(r) {
-						col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-						col.hasNulls = true
-						dst[i] = 0
-						continue
-					}
-					u := unpackBitWidthAt(packed, r, bw)
-					dst[i] = int64(uint64(base) + u)
-				}
-				return nil
-			}
-			if mode == 1 {
-				if len(data) < 18 {
-					return ErrCorruptStream
-				}
-				minDelta := uint64(binary.LittleEndian.Uint64(data[10:18]))
-				packed := data[18:]
-				if len(packed) != packedByteLen(rows-1, bw) {
-					return ErrCorruptStream
-				}
-				curRow := 0
-				curV := uint64(base)
-				for i, rU32 := range sel {
-					r := int(rU32)
-					for curRow < r {
-						curV += minDelta + unpackBitWidthAt(packed, curRow, bw)
-						curRow++
-					}
-					if isSelNull(r) {
-						col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-						col.hasNulls = true
-						dst[i] = 0
-						continue
-					}
-					dst[i] = int64(curV)
-				}
-				return nil
-			}
-			return ErrCorruptStream
-		case EncDoD:
-			numBlocks, blocksStart, err := validateDoDHeader(data, rows)
-			if err != nil {
-				return err
-			}
-			var tmp [dodMiniBlockRows]int64
-			cachedBlock := -1
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				b := r >> 6
-				if b != cachedBlock {
-					blockData, err := dodBlockSlice(data, numBlocks, blocksStart, b)
-					if err != nil {
-						return err
-					}
-					rowStart := b << 6
-					blockRows := rows - rowStart
-					if blockRows > dodMiniBlockRows {
-						blockRows = dodMiniBlockRows
-					}
-					var nw uint64
-					if hasNulls {
-						nw = binary.LittleEndian.Uint64(nullData[b*8 : b*8+8])
-						if blockRows < 64 {
-							nw &= (uint64(1) << uint(blockRows)) - 1
-						}
-					}
-					if _, _, err := decodeDoDBlock(blockData, blockRows, nw, tmp[:blockRows]); err != nil {
-						return err
-					}
-					cachedBlock = b
-				}
-				dst[i] = tmp[r&63]
-			}
-			return nil
-		default:
-			return ErrInvalidEncoding
-		}
-
+		return col.decodeSelectedInt64(enc, rows, sel, hasNulls, nullData, data)
 	case TypeFloat64:
-		if enc == EncALP {
-			return col.decodeALPSelectedRows(rows, sel, nullData, hasNulls, data)
-		}
-		col.resizeF64(n)
-		col.resizeNulls(n)
-		col.hasNulls = false
-		dst := col.F64
-		switch enc {
-		case EncRaw:
-			if len(data) != rows*8 {
-				return ErrCorruptStream
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[r*8 : r*8+8]))
-			}
-			return nil
-		case EncConst:
-			if len(data) != 8 {
-				return ErrCorruptStream
-			}
-			v := math.Float64frombits(binary.LittleEndian.Uint64(data))
-			for i, rU32 := range sel {
-				if isSelNull(int(rU32)) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				dst[i] = v
-			}
-			return nil
-		case EncDict:
-			dictCount, bw, valsEnd := floatDictionaryLayout(data, rows)
-			if dictCount == 0 {
-				return ErrCorruptStream
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				code := unpackBitWidthAt(data[valsEnd:], r, bw)
-				if code >= uint64(dictCount) {
-					return ErrCorruptStream
-				}
-				off := 3 + int(code)*8
-				dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
-			}
-			return nil
-		case EncDeltaFOR:
-			keep := floatDeltaWidth(data, rows)
-			if keep == 0 {
-				return ErrCorruptStream
-			}
-			p := data[1:]
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					dst[i] = 0
-					continue
-				}
-				off := r * keep
-				if keep == 4 {
-					dst[i] = math.Float64frombits(uint64(binary.LittleEndian.Uint32(p[off:off+4])) << 32)
-					continue
-				}
-				var u uint64
-				for k := 0; k < keep; k++ {
-					u |= uint64(p[off+k]) << uint(k*8)
-				}
-				dst[i] = math.Float64frombits(u << uint((8-keep)*8))
-			}
-			return nil
-		case EncRLE:
-			runs := numericRunCount(data, rows)
-			if runs == 0 {
-				return ErrCorruptStream
-			}
-			curRow := 0
-			off := 4
-			si := 0
-			for r := 0; r < runs && si < n; r++ {
-				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-				if runLen == 0 || curRow+runLen > rows {
-					return ErrCorruptStream
-				}
-				runEnd := curRow + runLen
-				fv := math.Float64frombits(binary.LittleEndian.Uint64(data[off+2 : off+10]))
-				off += 10
-				for si < n && int(sel[si]) < runEnd {
-					row := int(sel[si])
-					if isSelNull(row) {
-						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
-						col.hasNulls = true
-						dst[si] = 0
-					} else {
-						dst[si] = fv
-					}
-					si++
-				}
-				curRow = runEnd
-			}
-			if si < n {
-				return ErrCorruptStream
-			}
-			return nil
-		default:
-			return ErrInvalidEncoding
-		}
-
+		return col.decodeSelectedFloat64(enc, rows, sel, hasNulls, nullData, data)
 	case TypeBool:
-		col.resizeBools(n)
-		col.resizeNulls(n)
-		col.hasNulls = false
-		switch enc {
-		case EncRaw:
-			nw := NullWords(rows)
-			if len(data) != nw*8 {
-				return ErrCorruptStream
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					continue
-				}
-				word := binary.LittleEndian.Uint64(data[(r>>6)*8 : (r>>6)*8+8])
-				if (word>>uint(r&63))&1 != 0 {
-					col.Bools[i>>6] |= uint64(1) << uint(i&63)
-				}
-			}
-			return nil
-		case EncConst:
-			if len(data) != 1 || (data[0] != 0 && data[0] != 1) {
-				return ErrCorruptStream
-			}
-			bval := data[0] == 1
-			for i, rU32 := range sel {
-				if isSelNull(int(rU32)) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					continue
-				}
-				if bval {
-					col.Bools[i>>6] |= uint64(1) << uint(i&63)
-				}
-			}
-			return nil
-		case EncRLE:
-			if len(data) < 5 || (data[0] != 0 && data[0] != 1) {
-				return ErrCorruptStream
-			}
-			runsU32 := binary.LittleEndian.Uint32(data[1:5])
-			if runsU32 == 0 || runsU32 > uint32(rows) {
-				return ErrCorruptStream
-			}
-			runs := int(runsU32)
-			if len(data) != 5+runs*2 {
-				return ErrCorruptStream
-			}
-			bit := data[0]
-			curRow := 0
-			off := 5
-			si := 0
-			for r := 0; r < runs && si < n; r++ {
-				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-				off += 2
-				if runLen == 0 || curRow+runLen > rows {
-					return ErrCorruptStream
-				}
-				runEnd := curRow + runLen
-				for si < n && int(sel[si]) < runEnd {
-					row := int(sel[si])
-					if isSelNull(row) {
-						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
-						col.hasNulls = true
-					} else if bit == 1 {
-						col.Bools[si>>6] |= uint64(1) << uint(si&63)
-					}
-					si++
-				}
-				curRow = runEnd
-				bit ^= 1
-			}
-			if si < n {
-				return ErrCorruptStream
-			}
-			return nil
-		default:
-			return ErrInvalidEncoding
-		}
-
+		return col.decodeSelectedBool(enc, rows, sel, hasNulls, nullData, data)
 	case TypeBytes:
-		if enc == EncTemplate {
-			ci := stripeColInfo{rows: rows, hasNulls: hasNulls, nullData: nullData, data: data}
-			return col.decodeTemplateSelectedRows(&ci, sel, sc)
-		}
-		col.DictRefs = col.DictRefs[:0]
-		col.DictCodes = col.DictCodes[:0]
-		col.resizeRefs(n)
-		col.resizeNulls(n)
-		col.hasNulls = false
-		arena := col.Arena[:0]
-		switch enc {
-		case EncRaw:
-			if len(data) < 4 {
-				return ErrCorruptStream
-			}
-			arenaLen := binary.LittleEndian.Uint32(data[0:4])
-			lensBytes := uint64(rows) * 4
-			if uint64(4)+lensBytes+uint64(arenaLen) != uint64(len(data)) {
-				return ErrCorruptStream
-			}
-			sc.dictOffs = growScratch(sc.dictOffs, rows+1)
-			offs := sc.dictOffs
-			offs[0] = 0
-			maxRow := int(sel[n-1])
-			var acc uint32
-			for i := 0; i <= maxRow; i++ {
-				l := binary.LittleEndian.Uint32(data[4+i*4 : 8+i*4])
-				if l > MaxCellLen || uint64(acc)+uint64(l) > uint64(arenaLen) {
-					return ErrCorruptStream
-				}
-				acc += l
-				offs[i+1] = acc
-			}
-			rawArena := data[4+int(lensBytes):]
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					col.Refs[i] = 0
-					continue
-				}
-				s := rawArena[offs[r]:offs[r+1]]
-				start := len(arena)
-				arena = append(arena, s...)
-				col.Refs[i] = PackRef(start, len(s))
-			}
-			col.Arena = arena
-			return nil
-		case EncConst:
-			if len(data) < 4 {
-				return ErrCorruptStream
-			}
-			nU32 := binary.LittleEndian.Uint32(data[:4])
-			if nU32 > MaxCellLen || uint64(nU32) != uint64(len(data)-4) {
-				return ErrCorruptStream
-			}
-			val := data[4:]
-			arena = append(arena, val...)
-			constRef := PackRef(0, len(val))
-			for i, rU32 := range sel {
-				if isSelNull(int(rU32)) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					col.Refs[i] = 0
-					continue
-				}
-				col.Refs[i] = constRef
-			}
-			col.Arena = arena
-			return nil
-		case EncDict:
-			v, offs, err := parseDictBytesMeta(data, rows, sc.dictOffs)
-			sc.dictOffs = offs
-			if err != nil {
-				return err
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					col.Refs[i] = 0
-					continue
-				}
-				code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
-				if code >= uint32(v.dictCount) {
-					return ErrCorruptStream
-				}
-				s := v.entryAt(int(code))
-				start := len(arena)
-				arena = append(arena, s...)
-				col.Refs[i] = PackRef(start, len(s))
-			}
-			col.Arena = arena
-			return nil
-		case EncRLE:
-			dc, lens, rArena, offs, runs, rData, err := parseRLEBytesMeta(data, rows, sc.dictOffs)
-			sc.dictOffs = offs
-			if err != nil {
-				return err
-			}
-			curRow := 0
-			off := 0
-			si := 0
-			for r := 0; r < runs && si < n; r++ {
-				runLen := int(binary.LittleEndian.Uint16(rData[off : off+2]))
-				code := uint32(binary.LittleEndian.Uint16(rData[off+2 : off+4]))
-				off += 4
-				if runLen == 0 || curRow+runLen > rows || code >= uint32(dc) {
-					return ErrCorruptStream
-				}
-				runEnd := curRow + runLen
-				if si < n && int(sel[si]) < runEnd {
-					s := rleBytesEntryAt(lens, rArena, offs, int(code))
-					start := len(arena)
-					arena = append(arena, s...)
-					runRef := PackRef(start, len(s))
-					for si < n && int(sel[si]) < runEnd {
-						row := int(sel[si])
-						if isSelNull(row) {
-							col.Nulls[si>>6] |= uint64(1) << uint(si&63)
-							col.hasNulls = true
-							col.Refs[si] = 0
-						} else {
-							col.Refs[si] = runRef
-						}
-						si++
-					}
-				}
-				curRow = runEnd
-			}
-			if si < n {
-				return ErrCorruptStream
-			}
-			col.Arena = arena
-			return nil
-		case EncFSST:
-			v, err := parseFSSTMeta(data, rows)
-			if err != nil {
-				return err
-			}
-			for i, rU32 := range sel {
-				r := int(rU32)
-				if isSelNull(r) {
-					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
-					col.hasNulls = true
-					col.Refs[i] = 0
-					continue
-				}
-				start := len(arena)
-				arena, err = v.decodeRowInto(arena, r)
-				if err != nil {
-					return err
-				}
-				cellLen := len(arena) - start
-				if cellLen > MaxCellLen {
-					return ErrBoundsExceeded
-				}
-				col.Refs[i] = PackRef(start, cellLen)
-			}
-			col.Arena = arena
-			return nil
-		default:
-			return ErrInvalidEncoding
-		}
-
+		return col.decodeSelectedBytes(enc, rows, sel, hasNulls, nullData, data, sc)
 	case TypeDynamic:
 		if enc != EncRaw {
 			return ErrInvalidEncoding
 		}
 		for _, rU32 := range sel {
 			r := int(rU32)
-			if isSelNull(r) {
+			if selRowIsNull(hasNulls, nullData, r) {
 				col.AppendNull()
 				continue
 			}
@@ -709,6 +226,405 @@ func (col *Column) decodeSelectedRows(
 	default:
 		return ErrInvalidColumn
 	}
+}
+
+func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, hasNulls bool, nullData, data []byte) error {
+	n := len(sel)
+	col.resizeI64(n)
+	col.resizeNulls(n)
+	col.hasNulls = false
+	dst := col.I64
+	if handled, err := col.decodeSelectedNumericCommon(enc, rows, sel, hasNulls, nullData, data, func(i int, raw uint64) {
+		dst[i] = int64(raw)
+	}); handled {
+		return err
+	}
+	switch enc {
+	case EncDict:
+		v, err := parseDictInt64Meta(data, rows)
+		if err != nil {
+			return err
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
+			if code >= uint32(v.dictCount) {
+				return ErrCorruptStream
+			}
+			dst[i] = v.valueAt(int(code))
+		}
+		return nil
+	case EncDeltaFOR:
+		if len(data) < 10 {
+			return ErrCorruptStream
+		}
+		mode, bw := data[0], int(data[1])
+		if bw > 64 {
+			return ErrCorruptStream
+		}
+		base := binary.LittleEndian.Uint64(data[2:10])
+		if mode == 0 {
+			packed := data[10:]
+			if len(packed) != packedByteLen(rows, bw) {
+				return ErrCorruptStream
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if selRowIsNull(hasNulls, nullData, r) {
+					col.markSelNull(i)
+					continue
+				}
+				dst[i] = int64(base + unpackBitWidthAt(packed, r, bw))
+			}
+			return nil
+		}
+		if mode == 1 {
+			if len(data) < 18 {
+				return ErrCorruptStream
+			}
+			minDelta := binary.LittleEndian.Uint64(data[10:18])
+			packed := data[18:]
+			if len(packed) != packedByteLen(rows-1, bw) {
+				return ErrCorruptStream
+			}
+			curRow, curV := 0, base
+			for i, rU32 := range sel {
+				r := int(rU32)
+				for curRow < r {
+					curV += minDelta + unpackBitWidthAt(packed, curRow, bw)
+					curRow++
+				}
+				if selRowIsNull(hasNulls, nullData, r) {
+					col.markSelNull(i)
+					continue
+				}
+				dst[i] = int64(curV)
+			}
+			return nil
+		}
+		return ErrCorruptStream
+	case EncDoD:
+		numBlocks, blocksStart, err := validateDoDHeader(data, rows)
+		if err != nil {
+			return err
+		}
+		var tmp [dodMiniBlockRows]int64
+		cachedBlock := -1
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			b := r >> 6
+			if b != cachedBlock {
+				blockData, err := dodBlockSlice(data, numBlocks, blocksStart, b)
+				if err != nil {
+					return err
+				}
+				blockRows := min(rows-(b<<6), dodMiniBlockRows)
+				var nw uint64
+				if hasNulls {
+					nw = binary.LittleEndian.Uint64(nullData[b*8 : b*8+8])
+					if blockRows < 64 {
+						nw &= (uint64(1) << uint(blockRows)) - 1
+					}
+				}
+				if _, _, err := decodeDoDBlock(blockData, blockRows, nw, tmp[:blockRows]); err != nil {
+					return err
+				}
+				cachedBlock = b
+			}
+			dst[i] = tmp[r&63]
+		}
+		return nil
+	default:
+		return ErrInvalidEncoding
+	}
+}
+
+func (col *Column) decodeSelectedFloat64(enc Encoding, rows int, sel []uint32, hasNulls bool, nullData, data []byte) error {
+	if enc == EncALP {
+		return col.decodeALPSelectedRows(rows, sel, nullData, hasNulls, data)
+	}
+	n := len(sel)
+	col.resizeF64(n)
+	col.resizeNulls(n)
+	col.hasNulls = false
+	dst := col.F64
+	if handled, err := col.decodeSelectedNumericCommon(enc, rows, sel, hasNulls, nullData, data, func(i int, raw uint64) {
+		dst[i] = math.Float64frombits(raw)
+	}); handled {
+		return err
+	}
+	switch enc {
+	case EncDict:
+		dictCount, bw, valsEnd := floatDictionaryLayout(data, rows)
+		if dictCount == 0 {
+			return ErrCorruptStream
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			code := unpackBitWidthAt(data[valsEnd:], r, bw)
+			if code >= uint64(dictCount) {
+				return ErrCorruptStream
+			}
+			off := 3 + int(code)*8
+			dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
+		}
+		return nil
+	case EncDeltaFOR:
+		keep := floatDeltaWidth(data, rows)
+		if keep == 0 {
+			return ErrCorruptStream
+		}
+		p := data[1:]
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			off := r * keep
+			if keep == 4 {
+				dst[i] = math.Float64frombits(uint64(binary.LittleEndian.Uint32(p[off:off+4])) << 32)
+				continue
+			}
+			var u uint64
+			for k := 0; k < keep; k++ {
+				u |= uint64(p[off+k]) << uint(k*8)
+			}
+			dst[i] = math.Float64frombits(u << uint((8-keep)*8))
+		}
+		return nil
+	default:
+		return ErrInvalidEncoding
+	}
+}
+
+func (col *Column) decodeSelectedBool(enc Encoding, rows int, sel []uint32, hasNulls bool, nullData, data []byte) error {
+	n := len(sel)
+	col.resizeBools(n)
+	col.resizeNulls(n)
+	col.hasNulls = false
+	switch enc {
+	case EncRaw:
+		if len(data) != NullWords(rows)*8 {
+			return ErrCorruptStream
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			word := binary.LittleEndian.Uint64(data[(r>>6)*8 : (r>>6)*8+8])
+			if (word>>uint(r&63))&1 != 0 {
+				col.Bools[i>>6] |= uint64(1) << uint(i&63)
+			}
+		}
+		return nil
+	case EncConst:
+		if len(data) != 1 || (data[0] != 0 && data[0] != 1) {
+			return ErrCorruptStream
+		}
+		bval := data[0] == 1
+		for i, rU32 := range sel {
+			if selRowIsNull(hasNulls, nullData, int(rU32)) {
+				col.markSelNull(i)
+				continue
+			}
+			if bval {
+				col.Bools[i>>6] |= uint64(1) << uint(i&63)
+			}
+		}
+		return nil
+	case EncRLE:
+		if len(data) < 5 || (data[0] != 0 && data[0] != 1) {
+			return ErrCorruptStream
+		}
+		runsU32 := binary.LittleEndian.Uint32(data[1:5])
+		if runsU32 == 0 || runsU32 > uint32(rows) || len(data) != 5+int(runsU32)*2 {
+			return ErrCorruptStream
+		}
+		bit, curRow, off, si := data[0], 0, 5, 0
+		for r := 0; r < int(runsU32) && si < n; r++ {
+			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+			off += 2
+			if runLen == 0 || curRow+runLen > rows {
+				return ErrCorruptStream
+			}
+			runEnd := curRow + runLen
+			for si < n && int(sel[si]) < runEnd {
+				if selRowIsNull(hasNulls, nullData, int(sel[si])) {
+					col.markSelNull(si)
+				} else if bit == 1 {
+					col.Bools[si>>6] |= uint64(1) << uint(si&63)
+				}
+				si++
+			}
+			curRow = runEnd
+			bit ^= 1
+		}
+		if si < n {
+			return ErrCorruptStream
+		}
+		return nil
+	default:
+		return ErrInvalidEncoding
+	}
+}
+
+func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, hasNulls bool, nullData, data []byte, sc *CompressedOpScratch) error {
+	if enc == EncTemplate {
+		ci := stripeColInfo{rows: rows, hasNulls: hasNulls, nullData: nullData, data: data}
+		return col.decodeTemplateSelectedRows(&ci, sel, sc)
+	}
+	n := len(sel)
+	col.DictRefs = col.DictRefs[:0]
+	col.DictCodes = col.DictCodes[:0]
+	col.resizeRefs(n)
+	col.resizeNulls(n)
+	col.hasNulls = false
+	arena := col.Arena[:0]
+	appendCell := func(i int, s []byte) {
+		start := len(arena)
+		arena = append(arena, s...)
+		col.Refs[i] = PackRef(start, len(s))
+	}
+	switch enc {
+	case EncRaw:
+		if len(data) < 4 {
+			return ErrCorruptStream
+		}
+		arenaLen := binary.LittleEndian.Uint32(data[0:4])
+		lensBytes := uint64(rows) * 4
+		if uint64(4)+lensBytes+uint64(arenaLen) != uint64(len(data)) {
+			return ErrCorruptStream
+		}
+		sc.dictOffs = growScratch(sc.dictOffs, rows+1)
+		offs := sc.dictOffs
+		offs[0] = 0
+		maxRow := int(sel[n-1])
+		var acc uint32
+		for i := 0; i <= maxRow; i++ {
+			l := binary.LittleEndian.Uint32(data[4+i*4 : 8+i*4])
+			if l > MaxCellLen || uint64(acc)+uint64(l) > uint64(arenaLen) {
+				return ErrCorruptStream
+			}
+			acc += l
+			offs[i+1] = acc
+		}
+		rawArena := data[4+int(lensBytes):]
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			appendCell(i, rawArena[offs[r]:offs[r+1]])
+		}
+	case EncConst:
+		val, err := parseConstBytes(data, true)
+		if err != nil {
+			return err
+		}
+		arena = append(arena, val...)
+		constRef := PackRef(0, len(val))
+		for i, rU32 := range sel {
+			if selRowIsNull(hasNulls, nullData, int(rU32)) {
+				col.markSelNull(i)
+				continue
+			}
+			col.Refs[i] = constRef
+		}
+	case EncDict:
+		v, offs, err := parseDictBytesMeta(data, rows, sc.dictOffs)
+		sc.dictOffs = offs
+		if err != nil {
+			return err
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
+			if code >= uint32(v.dictCount) {
+				return ErrCorruptStream
+			}
+			appendCell(i, v.entryAt(int(code)))
+		}
+	case EncRLE:
+		dc, lens, rArena, offs, runs, rData, err := parseRLEBytesMeta(data, rows, sc.dictOffs)
+		sc.dictOffs = offs
+		if err != nil {
+			return err
+		}
+		curRow, off, si := 0, 0, 0
+		for r := 0; r < runs && si < n; r++ {
+			runLen := int(binary.LittleEndian.Uint16(rData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(rData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || curRow+runLen > rows || code >= uint32(dc) {
+				return ErrCorruptStream
+			}
+			runEnd := curRow + runLen
+			if int(sel[si]) < runEnd {
+				s := rleBytesEntryAt(lens, rArena, offs, int(code))
+				start := len(arena)
+				arena = append(arena, s...)
+				runRef := PackRef(start, len(s))
+				for si < n && int(sel[si]) < runEnd {
+					if selRowIsNull(hasNulls, nullData, int(sel[si])) {
+						col.markSelNull(si)
+					} else {
+						col.Refs[si] = runRef
+					}
+					si++
+				}
+			}
+			curRow = runEnd
+		}
+		if si < n {
+			return ErrCorruptStream
+		}
+	case EncFSST:
+		v, err := parseFSSTMeta(data, rows)
+		if err != nil {
+			return err
+		}
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if selRowIsNull(hasNulls, nullData, r) {
+				col.markSelNull(i)
+				continue
+			}
+			start := len(arena)
+			arena, err = v.decodeRowInto(arena, r)
+			if err != nil {
+				return err
+			}
+			cellLen := len(arena) - start
+			if cellLen > MaxCellLen {
+				return ErrBoundsExceeded
+			}
+			col.Refs[i] = PackRef(start, cellLen)
+		}
+	default:
+		return ErrInvalidEncoding
+	}
+	col.Arena = arena
+	return nil
 }
 
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)

@@ -1,17 +1,34 @@
 package columnbatch
 
-func (col *Column) filterDictCodeSingleDenseScalar(code uint32, selOut []uint16) []uint16 {
+type scalarDictPred interface {
+	match(c uint32) bool
+}
+
+type dictSinglePred struct{ code uint32 }
+
+func (p dictSinglePred) match(c uint32) bool { return c == p.code }
+
+type dictDualPred struct{ c0, c1 uint32 }
+
+func (p dictDualPred) match(c uint32) bool { return c == p.c0 || c == p.c1 }
+
+type dictRangePred struct{ lo, span uint32 }
+
+func (p dictRangePred) match(c uint32) bool { return c-p.lo <= p.span }
+
+type dictIn4Pred struct{ c0, c1, c2, c3 uint32 }
+
+func (p dictIn4Pred) match(c uint32) bool {
+	return c == p.c0 || c == p.c1 || c == p.c2 || c == p.c3
+}
+
+func filterDictCodeDenseScalar[P scalarDictPred](col *Column, p P, selOut []uint16) []uint16 {
 	codes := col.DictCodes[:col.Rows]
 	n := len(codes)
 	if n == 0 {
 		return selOut[:0]
 	}
-	var dst []uint16
-	if cap(selOut) >= n {
-		dst = selOut[:n]
-	} else {
-		dst = make([]uint16, n)
-	}
+	dst := growScratch(selOut, n)
 	pos := 0
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
@@ -19,28 +36,28 @@ func (col *Column) filterDictCodeSingleDenseScalar(code uint32, selOut []uint16)
 	for ; i+8 <= n; i += 8 {
 		cw := codes[i : i+8 : i+8]
 		var mask uint8
-		if cw[0] == code {
+		if p.match(cw[0]) {
 			mask |= 1
 		}
-		if cw[1] == code {
+		if p.match(cw[1]) {
 			mask |= 2
 		}
-		if cw[2] == code {
+		if p.match(cw[2]) {
 			mask |= 4
 		}
-		if cw[3] == code {
+		if p.match(cw[3]) {
 			mask |= 8
 		}
-		if cw[4] == code {
+		if p.match(cw[4]) {
 			mask |= 16
 		}
-		if cw[5] == code {
+		if p.match(cw[5]) {
 			mask |= 32
 		}
-		if cw[6] == code {
+		if p.match(cw[6]) {
 			mask |= 64
 		}
-		if cw[7] == code {
+		if p.match(cw[7]) {
 			mask |= 128
 		}
 		if hasNulls {
@@ -51,192 +68,28 @@ func (col *Column) filterDictCodeSingleDenseScalar(code uint32, selOut []uint16)
 		}
 	}
 	for ; i < n; i++ {
-		if codes[i] == code && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
+		if p.match(codes[i]) && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
 			dst[pos] = uint16(i)
 			pos++
 		}
 	}
 	return dst[:pos]
+}
+
+func (col *Column) filterDictCodeSingleDenseScalar(code uint32, selOut []uint16) []uint16 {
+	return filterDictCodeDenseScalar(col, dictSinglePred{code}, selOut)
 }
 
 func (col *Column) filterDictCodeDualDenseScalar(c0, c1 uint32, selOut []uint16) []uint16 {
-	codes := col.DictCodes[:col.Rows]
-	n := len(codes)
-	if n == 0 {
-		return selOut[:0]
-	}
-	var dst []uint16
-	if cap(selOut) >= n {
-		dst = selOut[:n]
-	} else {
-		dst = make([]uint16, n)
-	}
-	pos := 0
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		cw := codes[i : i+8 : i+8]
-		var mask uint8
-		if cw[0] == c0 || cw[0] == c1 {
-			mask |= 1
-		}
-		if cw[1] == c0 || cw[1] == c1 {
-			mask |= 2
-		}
-		if cw[2] == c0 || cw[2] == c1 {
-			mask |= 4
-		}
-		if cw[3] == c0 || cw[3] == c1 {
-			mask |= 8
-		}
-		if cw[4] == c0 || cw[4] == c1 {
-			mask |= 16
-		}
-		if cw[5] == c0 || cw[5] == c1 {
-			mask |= 32
-		}
-		if cw[6] == c0 || cw[6] == c1 {
-			mask |= 64
-		}
-		if cw[7] == c0 || cw[7] == c1 {
-			mask |= 128
-		}
-		if hasNulls {
-			mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
-		}
-		if mask != 0 {
-			pos = emitMask8U16(dst, pos, uint16(i), mask)
-		}
-	}
-	for ; i < n; i++ {
-		c := codes[i]
-		if (c == c0 || c == c1) && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
-			dst[pos] = uint16(i)
-			pos++
-		}
-	}
-	return dst[:pos]
+	return filterDictCodeDenseScalar(col, dictDualPred{c0, c1}, selOut)
 }
 
 func (col *Column) filterDictCodeRangeDenseScalar(lo, hi uint32, selOut []uint16) []uint16 {
-	codes := col.DictCodes[:col.Rows]
-	n := len(codes)
-	if n == 0 {
-		return selOut[:0]
-	}
-	var dst []uint16
-	if cap(selOut) >= n {
-		dst = selOut[:n]
-	} else {
-		dst = make([]uint16, n)
-	}
-	pos := 0
-	span := hi - lo
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		cw := codes[i : i+8 : i+8]
-		var mask uint8
-		if cw[0]-lo <= span {
-			mask |= 1
-		}
-		if cw[1]-lo <= span {
-			mask |= 2
-		}
-		if cw[2]-lo <= span {
-			mask |= 4
-		}
-		if cw[3]-lo <= span {
-			mask |= 8
-		}
-		if cw[4]-lo <= span {
-			mask |= 16
-		}
-		if cw[5]-lo <= span {
-			mask |= 32
-		}
-		if cw[6]-lo <= span {
-			mask |= 64
-		}
-		if cw[7]-lo <= span {
-			mask |= 128
-		}
-		if hasNulls {
-			mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
-		}
-		if mask != 0 {
-			pos = emitMask8U16(dst, pos, uint16(i), mask)
-		}
-	}
-	for ; i < n; i++ {
-		if codes[i]-lo <= span && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
-			dst[pos] = uint16(i)
-			pos++
-		}
-	}
-	return dst[:pos]
+	return filterDictCodeDenseScalar(col, dictRangePred{lo, hi - lo}, selOut)
 }
 
 func (col *Column) filterDictCodeIn4DenseScalar(c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
-	codes := col.DictCodes[:col.Rows]
-	n := len(codes)
-	if n == 0 {
-		return selOut[:0]
-	}
-	var dst []uint16
-	if cap(selOut) >= n {
-		dst = selOut[:n]
-	} else {
-		dst = make([]uint16, n)
-	}
-	pos := 0
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		cw := codes[i : i+8 : i+8]
-		var mask uint8
-		if v := cw[0]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 1
-		}
-		if v := cw[1]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 2
-		}
-		if v := cw[2]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 4
-		}
-		if v := cw[3]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 8
-		}
-		if v := cw[4]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 16
-		}
-		if v := cw[5]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 32
-		}
-		if v := cw[6]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 64
-		}
-		if v := cw[7]; v == c0 || v == c1 || v == c2 || v == c3 {
-			mask |= 128
-		}
-		if hasNulls {
-			mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
-		}
-		if mask != 0 {
-			pos = emitMask8U16(dst, pos, uint16(i), mask)
-		}
-	}
-	for ; i < n; i++ {
-		v := codes[i]
-		if (v == c0 || v == c1 || v == c2 || v == c3) && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
-			dst[pos] = uint16(i)
-			pos++
-		}
-	}
-	return dst[:pos]
+	return filterDictCodeDenseScalar(col, dictIn4Pred{c0, c1, c2, c3}, selOut)
 }
 
 // sumInt64ByDictBitsetDenseScalar computes fused masked SUM and COUNT over

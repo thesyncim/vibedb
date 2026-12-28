@@ -111,14 +111,11 @@ func (ci *stripeColInfo) parseDictLikeMeta(offsBuf []uint32) (dictLikeView, []ui
 	case EncConst:
 		switch ci.colType {
 		case TypeBytes:
-			if len(ci.data) < 4 {
-				return dv, offsBuf, false, ErrCorruptStream
+			b, err := parseConstBytes(ci.data, false)
+			if err != nil {
+				return dv, offsBuf, false, err
 			}
-			l := binary.LittleEndian.Uint32(ci.data[0:4])
-			if uint64(l) != uint64(len(ci.data)-4) {
-				return dv, offsBuf, false, ErrCorruptStream
-			}
-			dv.constBytes = ci.data[4:]
+			dv.constBytes = b
 			dv.dictCount = 1
 			return dv, offsBuf, true, nil
 		case TypeInt64, TypeDecimal:
@@ -368,14 +365,10 @@ func (ci *stripeColInfo) filterDictRange(
 	}
 	switch ci.enc {
 	case EncConst:
-		if len(ci.data) < 4 {
-			return dst, false, ErrCorruptStream
+		val, err := parseConstBytes(ci.data, false)
+		if err != nil {
+			return dst, false, err
 		}
-		l := binary.LittleEndian.Uint32(ci.data[0:4])
-		if uint64(l) != uint64(len(ci.data)-4) {
-			return dst, false, ErrCorruptStream
-		}
-		val := ci.data[4:]
 		if (!hasLo || bytes.Compare(val, lo) >= 0) && (!hasHi || bytes.Compare(val, hi) <= 0) {
 			return ci.emitAllNonNull(dst), true, nil
 		}

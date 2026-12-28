@@ -467,14 +467,11 @@ func (batch *Batch) decodeBytesRow(col *Column, enc Encoding, colFlags uint8, fu
 		return col.decodeRawBytesRow(rows, rowIdx, data)
 
 	case EncConst:
-		if len(data) < 4 {
-			return ErrCorruptStream
+		val, err := parseConstBytes(data, true)
+		if err != nil {
+			return err
 		}
-		nU32 := binary.LittleEndian.Uint32(data[:4])
-		if nU32 > MaxCellLen || uint64(nU32) != uint64(len(data)-4) {
-			return ErrCorruptStream
-		}
-		col.AppendBytes(data[4:])
+		col.AppendBytes(val)
 		return nil
 
 	case EncRLE:
@@ -557,14 +554,11 @@ func (batch *Batch) decodeBytesRow(col *Column, enc Encoding, colFlags uint8, fu
 }
 
 func (col *Column) decodeRawBytesRow(rows, rowIdx int, data []byte) error {
-	if len(data) < 4 {
-		return ErrCorruptStream
+	arenaLenI, err := parseRawArenaLen(data)
+	if err != nil {
+		return err
 	}
-	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
-	if uint64(arenaLenU32) > stripeMaxArenaSize {
-		return ErrBoundsExceeded
-	}
-	arenaLen := uint64(arenaLenU32)
+	arenaLen := uint64(arenaLenI)
 	metaBytes := uint64(4) + uint64(rows)*4
 	if metaBytes+arenaLen != uint64(len(data)) {
 		return ErrCorruptStream
@@ -589,14 +583,11 @@ func (col *Column) decodeRawBytesRow(rows, rowIdx int, data []byte) error {
 }
 
 func (col *Column) decodeRawDynamicRow(rows, rowIdx int, data []byte) error {
-	if len(data) < 4 {
-		return ErrCorruptStream
+	arenaLenI, err := parseRawArenaLen(data)
+	if err != nil {
+		return err
 	}
-	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
-	if uint64(arenaLenU32) > stripeMaxArenaSize {
-		return ErrBoundsExceeded
-	}
-	arenaLen := uint64(arenaLenU32)
+	arenaLen := uint64(arenaLenI)
 	expected := uint64(4) + uint64(rows) + uint64(rows)*8 + arenaLen
 	if expected != uint64(len(data)) {
 		return ErrCorruptStream

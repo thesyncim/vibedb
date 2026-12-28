@@ -371,62 +371,69 @@ func floatDeltaWidth(data []byte, rows int) int {
 	return keep
 }
 
-func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data []byte) error {
-	col.resizeI64(rows)
-	dst := col.I64
+func decodeNumericCommon(enc Encoding, rows int, data []byte, set func(i int, raw uint64), fill func(start, n int, raw uint64)) (bool, error) {
 	switch enc {
 	case EncRaw:
 		if len(data) != rows*8 {
-			return ErrCorruptStream
+			return true, ErrCorruptStream
 		}
-		for i := 0; i < rows; i++ {
-			dst[i] = int64(binary.LittleEndian.Uint64(data[i*8 : i*8+8]))
+		for i := range rows {
+			set(i, binary.LittleEndian.Uint64(data[i*8:i*8+8]))
 		}
-		return nil
-
+		return true, nil
 	case EncConst:
 		if len(data) != 8 {
-			return ErrCorruptStream
+			return true, ErrCorruptStream
 		}
-		v := int64(binary.LittleEndian.Uint64(data))
-		for i := 0; i < rows; i++ {
-			dst[i] = v
-		}
-		return nil
-
-	case EncDict:
-		return batch.decodeDictInt64Column(col, rows, data)
-
+		fill(0, rows, binary.LittleEndian.Uint64(data))
+		return true, nil
 	case EncRLE:
 		runs := numericRunCount(data, rows)
 		if runs == 0 {
-			return ErrCorruptStream
+			return true, ErrCorruptStream
 		}
-		row := 0
-		off := 4
-		for r := 0; r < runs; r++ {
+		row, off := 0, 4
+		for range runs {
 			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			val := int64(binary.LittleEndian.Uint64(data[off+2 : off+10]))
+			val := binary.LittleEndian.Uint64(data[off+2 : off+10])
 			off += 10
 			if runLen == 0 || row+runLen > rows {
-				return ErrCorruptStream
+				return true, ErrCorruptStream
 			}
-			for k := 0; k < runLen; k++ {
-				dst[row+k] = val
-			}
+			fill(row, runLen, val)
 			row += runLen
 		}
 		if row != rows {
-			return ErrCorruptStream
+			return true, ErrCorruptStream
 		}
-		return nil
+		return true, nil
+	default:
+		return false, nil
+	}
+}
 
+func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data []byte) error {
+	col.resizeI64(rows)
+	dst := col.I64
+	if handled, err := decodeNumericCommon(enc, rows, data,
+		func(i int, raw uint64) { dst[i] = int64(raw) },
+		func(start, n int, raw uint64) {
+			v := int64(raw)
+			for k := range n {
+				dst[start+k] = v
+			}
+		},
+	); handled {
+		return err
+	}
+	switch enc {
+	case EncDict:
+		return batch.decodeDictInt64Column(col, rows, data)
 	case EncDeltaFOR:
 		if len(data) < 10 {
 			return ErrCorruptStream
 		}
-		mode := data[0]
-		bw := int(data[1])
+		mode, bw := data[0], int(data[1])
 		if bw > 64 {
 			return ErrCorruptStream
 		}
@@ -453,10 +460,8 @@ func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data 
 		default:
 			return ErrCorruptStream
 		}
-
 	case EncDoD:
 		return col.decodeDoD(rows, data)
-
 	default:
 		return ErrInvalidEncoding
 	}
@@ -465,56 +470,42 @@ func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data 
 func (batch *Batch) decodeFloat64Column(col *Column, enc Encoding, rows int, data []byte) error {
 	col.resizeF64(rows)
 	dst := col.F64
+	if handled, err := decodeNumericCommon(enc, rows, data,
+		func(i int, raw uint64) { dst[i] = math.Float64frombits(raw) },
+		func(start, n int, raw uint64) {
+			v := math.Float64frombits(raw)
+			for k := range n {
+				dst[start+k] = v
+			}
+		},
+	); handled {
+		return err
+	}
 	switch enc {
-	case EncRaw:
-		if len(data) != rows*8 {
-			return ErrCorruptStream
-		}
-		for i := 0; i < rows; i++ {
-			dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[i*8 : i*8+8]))
-		}
-		return nil
-
-	case EncConst:
-		if len(data) != 8 {
-			return ErrCorruptStream
-		}
-		v := math.Float64frombits(binary.LittleEndian.Uint64(data))
-		for i := 0; i < rows; i++ {
-			dst[i] = v
-		}
-		return nil
-
 	case EncDict:
 		dictCount, bw, valsEnd := floatDictionaryLayout(data, rows)
 		if dictCount == 0 {
 			return ErrCorruptStream
 		}
 		var dictVals [maxScalarDictEntries]float64
-		for d := 0; d < dictCount; d++ {
+		for d := range dictCount {
 			dictVals[d] = math.Float64frombits(binary.LittleEndian.Uint64(data[3+d*8 : 3+d*8+8]))
 		}
 		codes := batch.resizeDictIndices(rows)
 		unpackUint32(codes, data[valsEnd:], bw)
-		if uint32(1)<<uint(bw) > uint32(dictCount) {
-			if maxUint32Slice(codes) >= uint32(dictCount) {
-				return ErrCorruptStream
-			}
+		if uint32(1)<<uint(bw) > uint32(dictCount) && maxUint32Slice(codes) >= uint32(dictCount) {
+			return ErrCorruptStream
 		}
 		i := 0
 		for ; i+4 <= rows; i += 4 {
 			cw := codes[i : i+4 : i+4]
 			dw := dst[i : i+4 : i+4]
-			dw[0] = dictVals[cw[0]]
-			dw[1] = dictVals[cw[1]]
-			dw[2] = dictVals[cw[2]]
-			dw[3] = dictVals[cw[3]]
+			dw[0], dw[1], dw[2], dw[3] = dictVals[cw[0]], dictVals[cw[1]], dictVals[cw[2]], dictVals[cw[3]]
 		}
 		for ; i < rows; i++ {
 			dst[i] = dictVals[codes[i]]
 		}
 		return nil
-
 	case EncDeltaFOR:
 		keep := floatDeltaWidth(data, rows)
 		if keep == 0 {
@@ -524,50 +515,24 @@ func (batch *Batch) decodeFloat64Column(col *Column, enc Encoding, rows int, dat
 		if keep == 4 {
 			_ = dst[rows-1]
 			_ = p[rows*4-1]
-			for i := 0; i < rows; i++ {
+			for i := range rows {
 				dst[i] = math.Float64frombits(uint64(binary.LittleEndian.Uint32(p[i*4:i*4+4])) << 32)
 			}
 			return nil
 		}
 		shift := uint((8 - keep) * 8)
 		pos := 0
-		for i := 0; i < rows; i++ {
+		for i := range rows {
 			var u uint64
-			for k := 0; k < keep; k++ {
+			for k := range keep {
 				u |= uint64(p[pos+k]) << uint(k*8)
 			}
 			pos += keep
 			dst[i] = math.Float64frombits(u << shift)
 		}
 		return nil
-
-	case EncRLE:
-		runs := numericRunCount(data, rows)
-		if runs == 0 {
-			return ErrCorruptStream
-		}
-		row := 0
-		off := 4
-		for r := 0; r < runs; r++ {
-			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			val := math.Float64frombits(binary.LittleEndian.Uint64(data[off+2 : off+10]))
-			off += 10
-			if runLen == 0 || row+runLen > rows {
-				return ErrCorruptStream
-			}
-			for k := 0; k < runLen; k++ {
-				dst[row+k] = val
-			}
-			row += runLen
-		}
-		if row != rows {
-			return ErrCorruptStream
-		}
-		return nil
-
 	case EncALP:
 		return batch.decodeALPColumn(col, rows, data)
-
 	default:
 		return ErrInvalidEncoding
 	}
@@ -660,16 +625,13 @@ func (batch *Batch) decodeBytesColumn(col *Column, enc Encoding, rows int, data 
 		return col.decodeRawBytes(rows, data)
 
 	case EncConst:
-		if len(data) < 4 {
-			return ErrCorruptStream
+		val, err := parseConstBytes(data, true)
+		if err != nil {
+			return err
 		}
-		nU32 := binary.LittleEndian.Uint32(data[:4])
-		if nU32 > MaxCellLen || uint64(nU32) != uint64(len(data)-4) {
-			return ErrCorruptStream
-		}
-		n := int(nU32)
+		n := len(val)
 		col.resizeArena(n)
-		copy(col.Arena, data[4:])
+		copy(col.Arena, val)
 		col.resizeRefs(rows)
 		ref := PackRef(0, n)
 		for i := 0; i < rows; i++ {
@@ -775,17 +737,24 @@ func (batch *Batch) decodeBytesColumn(col *Column, enc Encoding, rows int, data 
 	}
 }
 
-func (col *Column) decodeRawBytes(rows int, data []byte) error {
-	col.DictRefs = col.DictRefs[:0]
-	col.DictCodes = col.DictCodes[:0]
+func parseRawArenaLen(data []byte) (int, error) {
 	if len(data) < 4 {
-		return ErrCorruptStream
+		return 0, ErrCorruptStream
 	}
 	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
 	if uint64(arenaLenU32) > stripeMaxArenaSize {
-		return ErrBoundsExceeded
+		return 0, ErrBoundsExceeded
 	}
-	arenaLen := int(arenaLenU32)
+	return int(arenaLenU32), nil
+}
+
+func (col *Column) decodeRawBytes(rows int, data []byte) error {
+	col.DictRefs = col.DictRefs[:0]
+	col.DictCodes = col.DictCodes[:0]
+	arenaLen, err := parseRawArenaLen(data)
+	if err != nil {
+		return err
+	}
 	metaBytes := uint64(4) + uint64(rows)*4
 	if metaBytes+uint64(arenaLen) != uint64(len(data)) {
 		return ErrCorruptStream
@@ -812,14 +781,10 @@ func (col *Column) decodeRawBytes(rows int, data []byte) error {
 }
 
 func (col *Column) decodeRawDynamic(rows int, data []byte) error {
-	if len(data) < 4 {
-		return ErrCorruptStream
+	arenaLen, err := parseRawArenaLen(data)
+	if err != nil {
+		return err
 	}
-	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
-	if uint64(arenaLenU32) > stripeMaxArenaSize {
-		return ErrBoundsExceeded
-	}
-	arenaLen := int(arenaLenU32)
 	expected := uint64(4) + uint64(rows) + uint64(rows)*8 + uint64(arenaLen)
 	if expected != uint64(len(data)) {
 		return ErrCorruptStream

@@ -217,35 +217,27 @@ func (pci *stripeColInfo) joinSemiAntiDictBW8(
 ) ([]JoinPair, error) {
 	rows := pci.rows
 	dc := uint32(dictCount)
-	// Fast direct-write path when dst has room for the whole stripe (common warm case).
 	if !pci.hasNulls {
-		if cap(dst)-len(dst) >= rows {
-			out := len(dst)
-			buf := dst[:cap(dst)]
-			for pr := 0; pr < rows; pr++ {
-				pc := uint32(packed[pr])
-				if pc >= dc {
-					return buf[:out], ErrCorruptStream
-				}
-				matched := (probeMatched[pc>>6]>>(pc&63))&1 != 0
-				if matched == wantMatch {
-					buf[out] = JoinPair{ProbeRow: uint32(pr)}
-					out++
-				}
-			}
-			return buf[:out], nil
+		out := len(dst)
+		need := out + rows
+		if cap(dst) < need {
+			grown := make([]JoinPair, need)
+			copy(grown, dst)
+			dst = grown
+		} else {
+			dst = dst[:need]
 		}
 		for pr := 0; pr < rows; pr++ {
 			pc := uint32(packed[pr])
 			if pc >= dc {
-				return dst, ErrCorruptStream
+				return dst[:out], ErrCorruptStream
 			}
-			matched := (probeMatched[pc>>6]>>(pc&63))&1 != 0
-			if matched == wantMatch {
-				dst = append(dst, JoinPair{ProbeRow: uint32(pr)})
+			if ((probeMatched[pc>>6]>>(pc&63))&1 != 0) == wantMatch {
+				dst[out] = JoinPair{ProbeRow: uint32(pr)}
+				out++
 			}
 		}
-		return dst, nil
+		return dst[:out], nil
 	}
 	pos := 0
 	for pos < rows {
@@ -262,8 +254,7 @@ func (pci *stripeColInfo) joinSemiAntiDictBW8(
 			if pc >= dc {
 				return dst, ErrCorruptStream
 			}
-			matched := (probeMatched[pc>>6]>>(pc&63))&1 != 0
-			if matched == wantMatch {
+			if ((probeMatched[pc>>6]>>(pc&63))&1 != 0) == wantMatch {
 				dst = append(dst, JoinPair{ProbeRow: uint32(pr)})
 			}
 			valid &= valid - 1
@@ -619,33 +610,12 @@ func ProbeEncodedDictSelected(
 
 	default: // EncDict
 		pBW, pPacked := pv.dictPacked()
-		if len(sel)*4 <= pci.rows {
-			for _, prU32 := range sel {
-				pr := int(prU32)
-				if pr >= pci.rows {
-					return dst, false, ErrBoundsExceeded
-				}
-				if pci.isNull(pr) {
-					continue
-				}
-				pc := uint32(unpackBitWidthAt(pPacked, pr, pBW))
-				if pc >= uint32(pv.dictCount) {
-					return dst, false, ErrCorruptStream
-				}
-				bc := codeMap.ProbeToBuild[pc]
-				if bc < 0 {
-					continue
-				}
-				start := sc.joinOffsets[bc]
-				end := sc.joinOffsets[bc+1]
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
-				}
-			}
-			return dst, true, nil
+		unpackDirect := len(sel)*4 <= pci.rows
+		var pCodes []uint32
+		if !unpackDirect {
+			pCodes = sc.ensureU32b(pci.rows)
+			unpackUint32(pCodes, pPacked, pBW)
 		}
-		pCodes := sc.ensureU32b(pci.rows)
-		unpackUint32(pCodes, pPacked, pBW)
 		for _, prU32 := range sel {
 			pr := int(prU32)
 			if pr >= pci.rows {
@@ -654,7 +624,12 @@ func ProbeEncodedDictSelected(
 			if pci.isNull(pr) {
 				continue
 			}
-			pc := pCodes[pr]
+			var pc uint32
+			if unpackDirect {
+				pc = uint32(unpackBitWidthAt(pPacked, pr, pBW))
+			} else {
+				pc = pCodes[pr]
+			}
 			if pc >= uint32(pv.dictCount) {
 				return dst, false, ErrCorruptStream
 			}
@@ -662,8 +637,7 @@ func ProbeEncodedDictSelected(
 			if bc < 0 {
 				continue
 			}
-			start := sc.joinOffsets[bc]
-			end := sc.joinOffsets[bc+1]
+			start, end := sc.joinOffsets[bc], sc.joinOffsets[bc+1]
 			for k := start; k < end; k++ {
 				dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
 			}
