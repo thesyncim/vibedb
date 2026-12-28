@@ -1,12 +1,12 @@
 # VibeDB
 
-VibeDB is a pure-Go multi-model database engine. It supports SQL,
-full-text search, vector similarity and property graphs without CGO.
-It runs as an embedded library, a PostgreSQL v3 wire server or a
+VibeDB is a pure-Go multi-model database engine supporting SQL,
+full-text search, vector similarity, and property graphs without CGO.
+It runs as an embedded library, a PostgreSQL v3 wire server, or a
 distributed Multi-Raft cluster with three replicas per group (RF3).
 
-**Pre-release.** Pin the build revision. Disk and wire formats can change
-between builds. [Compatibility and limits](docs/status.md)
+**Pre-release.** Pin the build revision; disk and wire formats can
+change between builds. [Compatibility and limits](docs/status.md)
 
 [Quickstarts](#quickstarts) · [Deployment](#choose-a-deployment) · [Examples](#take-the-tour) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md) · [Internals Manual](docs/formats/README.md)
 
@@ -14,31 +14,33 @@ between builds. [Compatibility and limits](docs/status.md)
 
 | Component | Implementation |
 | --- | --- |
-| [SQL](docs/reference/sql.md) | PostgreSQL-compatible dialect with MVCC transactions, joins, CTEs, window functions, `UPDATE ... RETURNING`, `JSON` and `JSONB`. [Compatibility is partial](docs/status.md#postgresql-compatibility). |
-| [Full-text search](docs/api/search.md) | Built-in `TIN` inverted indexes track table writes transactionally. `==>` matches documents. `SCORE()` ranks them with BM25. [`BP128` postings](docs/formats/indexes.md#351-pgb1-bp128bmwindex-and-bp1s-sidecar) support PostgreSQL text search. |
-| [Vector similarity](docs/api/vectors.md) | Native `VECTOR` columns support exact scans and HNSW search. The [index implementations](docs/formats/indexes.md) also include Vamana + RaBitQ, sparse vectors and ColBERT. |
-| [Property graphs](docs/api/sql-graph.md) | SQL traversals read live vertex and edge tables or a sealed `VGRAPH01` snapshot. Paths can use hop counts, edge weights and predicates. |
-| [Storage](docs/formats/storage-leaves.md) | Hybrid row and columnar storage with `VCS1` document stripes, `VCSB` columnar leaves and `VRS1` fixed-schema stripes. [Time-range partitioning](sql/driver/partition_test.go) supports pruning. [Vectorized execution](docs/simd.md) uses SIMD for eligible scans, joins and ranking. |
-| [Go API](docs/api/sql.md) | `Prepare` retains a plan for reuse. `QueryInto` fills a caller-owned `Cursor`. Warm prepared point reads can run with [zero allocations](#benchmarks). |
-| [Wire protocols](docs/formats/wire-protocols.md) | `pgwire` supports PostgreSQL v3, SCRAM-SHA-256, TLS and `COPY`. The separate `VDB1` binary protocol requires `Trust` authentication with `RequireTLS` disabled. |
-| [Durability](docs/durability.md) | Checksummed pages and redo journals protect file catalogs. RF3 commits writes by majority consensus. Crash recovery replays the Raft write-ahead log (WAL) from certified checkpoints. |
+| [SQL](docs/reference/sql.md) | PostgreSQL-compatible dialect with MVCC transactions, joins, CTEs, window functions, `UPDATE ... RETURNING`, `JSON`, and `JSONB`. [Compatibility is partial](docs/status.md#postgresql-compatibility). |
+| [Full-text search](docs/api/search.md) | Built-in `TIN` inverted indexes update transactionally alongside table writes, supporting document matching with `==>` and BM25 ranking via `SCORE()`. [`BP128` postings](docs/formats/indexes.md#351-pgb1-bp128bmwindex-and-bp1s-sidecar) back PostgreSQL text search. |
+| [Vector similarity](docs/api/vectors.md) | Native `VECTOR` columns support exact scans and HNSW search, while the [index implementations](docs/formats/indexes.md) also cover Vamana + RaBitQ, sparse vectors, and ColBERT. |
+| [Property graphs](docs/api/sql-graph.md) | SQL traversals read live vertex and edge tables or a sealed `VGRAPH01` snapshot, supporting hop counts, edge weights, and predicates. |
+| [Storage](docs/formats/storage-leaves.md) | Hybrid row and columnar storage using `VCS1` document stripes, `VCSB` columnar leaves, and `VRS1` fixed-schema stripes, with [time-range partitioning](sql/driver/partition_test.go) for partition pruning and [vectorized execution](docs/simd.md) for eligible scans, joins, and ranking. |
+| [Go API](docs/api/sql.md) | `Prepare` retains a compiled plan for reuse and `QueryInto` populates a caller-owned `Cursor`. Warm prepared point reads can run with [zero allocations](#benchmarks). |
+| [Wire protocols](docs/formats/wire-protocols.md) | `pgwire` supports PostgreSQL v3, SCRAM-SHA-256, TLS, and `COPY`. The separate `VDB1` binary protocol requires `Trust` authentication with `RequireTLS` disabled. |
+| [Durability](docs/durability.md) | Checksummed pages and redo journals protect file catalogs, while RF3 commits writes by majority consensus and recovers by replaying the Raft write-ahead log (WAL) from certified checkpoints. |
 
 <a id="try-it-in-a-minute"></a>
 
 ## In-memory example
 
 Run the [multi-model example](examples/tour/main.go) from the repository
-root with Go 1.27. It creates two in-memory tables without a server.
+root with Go 1.27; it creates two in-memory tables (`stops` and `legs`)
+with no server required.
 
 ```sh
 go run ./examples/tour
 ```
 
-The program runs a join, a ranked text search and an exact vector scan.
-It computes weighted paths to the text matches. A transaction updates
-an edge and an indexed text column. The live graph sees the pending
-edge. Rollback restores the original path. A second transaction commits
-both updates.
+The program runs a join, a ranked full-text search, and an exact vector
+scan, then computes weighted paths to the matching rows. Inside a
+transaction, it updates an edge row and an indexed text column.
+Uncommitted edge updates are visible immediately to live graph
+traversals in the same transaction, revert cleanly on `ROLLBACK`, and
+persist alongside the updated text index after `COMMIT`.
 
 <details>
 <summary>Expected output and SQL updates</summary>
@@ -71,14 +73,14 @@ UPDATE stops SET guide = 'Closed for track repairs' WHERE id = 2;
 
 ## Quickstarts
 
-Run the commands from the repository root with Go 1.27.
-The server examples require macOS or Linux, two terminals and `psql`.
+Run the commands below from the repository root with Go 1.27. The
+server examples require macOS or Linux, two terminals, and `psql`.
 
 ### Embedded Go
 
-The [embedded example](examples/embedded/main.go) opens a private memory
-session. It inserts a row with `PrepareInsert` and reads typed cells
-through `QueryInto`.
+The [embedded example](examples/embedded/main.go) opens a private
+in-memory session, inserts a row with `PrepareInsert`, and reads typed
+cells through `QueryInto`.
 
 ```sh
 go run ./examples/embedded
@@ -89,7 +91,7 @@ blue 42
 ```
 
 The [file example](examples/restart/main.go) opens and closes the same
-catalog three times. It removes its temporary directory on exit.
+file catalog three times, removing its temporary directory on exit.
 
 ```sh
 go run ./examples/restart
@@ -99,19 +101,20 @@ go run ./examples/restart
 
 ### PostgreSQL wire protocol v3 server
 
-**Keep both development listeners on trusted loopback interfaces.**
-They accept connections without a password or TLS. For application
+**Keep both development listeners on trusted loopback interfaces**, as
+they accept connections without a password or TLS. For application
 deployments, [configure TLS and SCRAM](docs/api/pgwire.md#start-a-server).
 
 In terminal 1, start the [benchmark server](bench/pgcompare/cmd/vibesrv/main.go)
-on an unused port. It serves a new file catalog as `bench`.
+on an unused port to serve a new file catalog named `bench`.
 
 ```sh
 dir=$(mktemp -d)
 go run ./bench/pgcompare/cmd/vibesrv -addr 127.0.0.1:15432 -dir "$dir"
 ```
 
-The server starts silently. In terminal 2, verify the SQL connection.
+The server produces no startup banner. In terminal 2, verify the SQL
+connection:
 
 ```sh
 psql -X -At -v ON_ERROR_STOP=1 \
@@ -122,19 +125,19 @@ psql -X -At -v ON_ERROR_STOP=1 \
 1
 ```
 
-Press Ctrl-C in terminal 1 to stop the server. The catalog remains in
+Press Ctrl-C in terminal 1 to stop the server; the catalog remains in
 `$dir`. [PostgreSQL compatibility](docs/status.md#postgresql-compatibility)
 
 <a id="8-run-it-on-three-replicas"></a>
 
 ### Three-node RF3 cluster
 
-This development cluster runs three processes on one host. The supervisor
-stops all three if one exits. Use the [node failure test](docs/operations/node-failure.md#verify-restart-behavior-locally)
-to test quorum loss.
+This development cluster runs three replica processes on one host, and
+the supervisor stops all three if any process exits. To test quorum
+loss, use the [node failure test](docs/operations/node-failure.md#verify-restart-behavior-locally).
 
-In terminal 1, build both binaries in the same directory. Use a short
-root path for Unix sockets. Keep the unauthenticated SQL listener on
+In terminal 1, build both binaries into the same directory, use a short
+root path for Unix sockets, and keep the unauthenticated SQL listener on
 loopback.
 
 ```sh
@@ -146,10 +149,10 @@ root=$(mktemp -d /tmp/vdb.XXXXXX)
   --root "$root" --pg-listen 127.0.0.1:7432
 ```
 
-Wait for `cluster ready`. The address in that message is the native
-endpoint. In terminal 2, connect to the SQL port specified by
-`--pg-listen`. Run [the graph script](examples/graph/airport.sql) once
-on a fresh catalog with autocommit enabled.
+Wait for `cluster ready`; the address printed there is the native
+endpoint. In terminal 2, connect to the SQL port passed to `--pg-listen`
+and run [the graph script](examples/graph/airport.sql) once on a fresh
+catalog with autocommit enabled.
 
 ```sh
 psql -X -At -v ON_ERROR_STOP=1 \
@@ -178,14 +181,14 @@ CREATE PROPERTY GRAPH
 [1,2,3,4]|[10,20,30]|12
 ```
 
-The blank line represents SQL `NULL`. The edge predicate excludes every
-path between the requested vertices after the update.
+The blank line represents SQL `NULL`, because the edge predicate
+excludes every path between the requested vertices after the update.
 
 </details>
 
-The final row, `[1,2,3,4]|[10,20,30]|12`, contains vertex IDs, edge IDs
-and total cost. The temporary graphs expire when `psql` disconnects.
-Press Ctrl-C in terminal 1 to stop the cluster.
+The final row (`[1,2,3,4]|[10,20,30]|12`) contains the vertex IDs, edge
+IDs, and total cost. The temporary graphs expire when `psql`
+disconnects. Press Ctrl-C in terminal 1 to stop the cluster.
 
 [Restart on the same root](docs/operations/local-cluster.md) · [Gateway process test](internal/gatewayruntime/pgwire_ddl_process_test.go)
 
@@ -194,13 +197,14 @@ Press Ctrl-C in terminal 1 to stop the cluster.
 | Execution path | Read view | Commit boundary |
 | --- | --- | --- |
 | Embedded memory | Private session tables | In-memory publication |
-| Embedded file | Pinned table generations | Synchronous redo or checkpoint. Multi-table writes share a commit decision. |
-| RF3 gateway | Replicas selected by the read policy | Two of three voters per participating Raft group. The coordinator records the decision for cross-group writes. |
+| Embedded file | Pinned table generations | Synchronous redo or checkpoint; multi-table writes share a commit decision |
+| RF3 gateway | Replicas selected by the read policy | Two of three voters per participating Raft group; the coordinator records the decision for cross-group writes |
 
-The SQL planner selects access paths for each statement. Live graph
-queries use the underlying tables. A [sealed graph](docs/api/sql-graph.md#query-a-sealed-graph)
-retains its own snapshot. In RF3, the gateway routes work to the groups
-that own the relevant ranges and indexes.
+For each statement, the SQL planner selects access paths over the
+relevant tables or indexes. Live graph queries read the underlying
+tables directly, whereas a [sealed graph](docs/api/sql-graph.md#query-a-sealed-graph)
+retains its own immutable snapshot. In RF3 mode, the gateway routes
+operations to the Raft groups that own the target ranges and indexes.
 
 [Architecture](docs/architecture.md) · [Query execution](docs/design/query-execution.md) · [Storage and index formats](docs/formats/README.md)
 
@@ -208,8 +212,8 @@ that own the relevant ranges and indexes.
 
 ## Example programs
 
-Run each [example](examples/README.md) from the repository root.
-Each program has a test that pins its output.
+Run each [example](examples/README.md) from the repository root; every
+program has a companion test that pins its output.
 
 | Command | Operation |
 | --- | --- |
@@ -228,16 +232,16 @@ Each program has a test that pins its output.
 ### 1. Conditional update
 
 The [prepared statement](examples/booking/main.go) tests and decrements
-a counter atomically. In this excerpt, `db` is a memory session and
-`ctx` is a Go context.
+an integer column atomically. In this excerpt, `db` is an in-memory
+session and `ctx` is a Go context.
 
 ```go
 reserve, err := db.Prepare(ctx, `UPDATE trains SET seats = seats - 1
 		WHERE id = ? AND seats > 0 RETURNING seats`)
 ```
 
-The first execution returns one row containing zero. The second matches
-no rows. The program closes the cursor before reusing it.
+The first execution returns one row containing zero, and the second
+matches no rows; the program closes the cursor before reusing it.
 
 <details>
 <summary>Expected output</summary>
@@ -255,9 +259,10 @@ Sam books a seat: sold out
 
 ### 2. Multi-row transaction
 
-The [transaction example](examples/transaction/main.go) uses
-[`vibedb.WithTx`](docs/transactions.md). A failed precondition rolls
-back earlier writes. The second attempt commits all three changes.
+The [transaction example](examples/transaction/main.go) runs updates
+inside [`vibedb.WithTx`](docs/transactions.md), rolling back earlier
+writes when a precondition fails and committing all three changes on
+the second attempt.
 
 <details>
 <summary>Expected output</summary>
@@ -278,8 +283,8 @@ End:            09:00 has 1 free. 10:00 has 0 free (Ana).
 
 ### 3. File persistence
 
-The [restart example](examples/restart/main.go) verifies the counter
-after each reopen. The catalog and its companion files form a
+The [restart example](examples/restart/main.go) checks the persisted
+counter after each reopen. The catalog and its companion files form a
 [single backup unit](docs/operations/embedded-backup.md).
 
 <details>
@@ -298,8 +303,9 @@ On disk: rail.vdb  rail.vdb.jobs  rail.vdb.lock  rail.vdb.tables/
 ### 4. Full-text search
 
 The [search example](examples/search/main.go) repeats a
-[ranked query](docs/api/search.md#search-from-sql) after an update.
-A change in document frequency can alter scores for unchanged rows.
+[ranked query](docs/api/search.md#search-from-sql) after updating a
+row, illustrating how a change in document frequency alters BM25 scores
+even for unchanged rows.
 
 <details>
 <summary>Expected output</summary>
@@ -321,8 +327,8 @@ lounge               -> Airport (0.37), Market (0.35), Central (0.35)
 ### 5. Vector similarity
 
 The [vector example](examples/vectors/main.go) orders rows by ascending
-[cosine distance](docs/api/vectors.md). It repeats the query after
-reopening the HNSW index.
+[cosine distance](docs/api/vectors.md) and repeats the query after
+reopening the file-backed HNSW index.
 
 <details>
 <summary>Expected output</summary>
@@ -340,8 +346,8 @@ After a restart:  Pier (0.00), Harbor (0.07)
 ### 6. Property graph traversal
 
 The [prepared graph query](examples/rail/main.go) reads
-[live edge rows](docs/api/sql-graph.md#query-a-graph-over-tables)
-on each execution.
+[live edge rows](docs/api/sql-graph.md#query-a-graph-over-tables) on
+each execution, reflecting subsequent updates and deletes.
 
 <details>
 <summary>Expected output</summary>
@@ -356,9 +362,10 @@ Service 1 is withdrawn: no route
 </details>
 
 For a weighted traversal, run [airport.sql](examples/graph/airport.sql)
-in an interactive `psql` session on a fresh catalog with autocommit.
-Run this query in the same session. The [cluster quickstart](#three-node-rf3-cluster)
-uses `psql -f`, which closes the session after the script.
+in an interactive `psql` session on a fresh catalog with autocommit,
+then execute this query in the same session. (The
+[cluster quickstart](#three-node-rf3-cluster) uses `psql -f`, which
+closes the session when the script finishes.)
 
 ```sql
 SELECT graph_path('airport', 1, 4, 'minutes') AS stops,
@@ -370,8 +377,8 @@ SELECT graph_path('airport', 1, 4, 'minutes') AS stops,
 ### 7. Go connection pool
 
 The [`database/sql` example](examples/databasesql/main.go) uses
-[`Scan` and `sql.Tx`](docs/api/go-sql.md). A failed conditional update
-rolls back the transaction.
+[`Scan` and `sql.Tx`](docs/api/go-sql.md), rolling back the transaction
+when a conditional update matches no rows.
 
 <details>
 <summary>Expected output</summary>
@@ -402,45 +409,51 @@ Departures with free seats
 | Go connection pool | `driver.OpenPool("app.vdb")` | [`database/sql`](docs/api/go-sql.md) manages connections inside the writer process. |
 | PostgreSQL client | [`pgwire.NewServer`](docs/api/pgwire.md#start-a-server) or a cluster gateway | The server owns the catalog or routes requests to replicas. |
 
-The first three entry points return sessions that implement
-[`vibedb.DB`](vibedb.go). Use each session from one goroutine at a time.
-Copy borrowed strings and bytes before advancing or closing the cursor.
-Close the cursor before the next request.
+The first three entry points return sessions implementing
+[`vibedb.DB`](vibedb.go). Use each session from one goroutine at a
+time, copy borrowed strings and bytes before advancing or closing the
+cursor, and close each cursor before issuing the next request.
 
 [Online promotion](docs/design/local-promotion.md#check-before-you-move)
-copies a snapshot and streams subsequent writes. **Cutover permanently
-stops source writes.** Clients must reconnect. The default configuration
-places all three voters on one host. Check [schema and placement
-requirements](docs/status.md#promotion-and-recovery) before promotion.
+copies a snapshot and streams subsequent writes to a cluster. **Cutover
+permanently stops source writes**, requiring clients to reconnect. By
+default, promotion places all three voters on one host; check the
+[schema and placement requirements](docs/status.md#promotion-and-recovery)
+before starting a migration.
 
 <a id="what-fits-in-memory"></a>
 
 ## Benchmarks
 
 [Recorded measurements](docs/benchmarks/README.md#reproduce-the-readme-numbers)
-use revision `259a02d2d`, Go 1.27.0 and an Apple M4 Max running macOS arm64.
+use revision `259a02d2d`, Go 1.27.0, and an Apple M4 Max running macOS
+arm64.
 
 | Embedded workload | Result |
 | --- | --- |
-| [Prepared integer lookup](vibedb_test.go) in a one-row table, including binding, typed read and cursor close | 117.6 ns in memory and 1,548 ns in a file catalog with a warm cache. Both reported 0 B/op and 0 allocs/op. |
-| [Load 16,384 rows](memory_layout_bench_test.go) in batches of 64 with four repeated team names | Median Go heap increase after GC was 2.52 bytes per row for consecutive integer keys, 6.53 for sparse integers and 17.53 for text. |
+| [Prepared integer lookup](vibedb_test.go) in a one-row table, including binding, typed read, and cursor close | 117.6 ns in memory and 1,548 ns in a file catalog with a warm cache; both reported 0 B/op and 0 allocs/op |
+| [Load 16,384 rows](memory_layout_bench_test.go) in batches of 64 with four repeated team names | Median Go heap increase after GC was 2.52 bytes per row for consecutive integer keys, 6.53 for sparse integers, and 17.53 for text |
 
-Consecutive keys can be implicit. Repeated names share a dictionary.
-Measure process RSS separately. [Benchmark procedures](docs/performance.md)
-cover workload selection and comparison.
+Consecutive integer keys can be stored implicitly and repeated names
+share a dictionary; measure process RSS separately. See
+[benchmark procedures](docs/performance.md) for workload selection and
+comparison guidelines.
 
 <a id="before-you-depend-on-it"></a>
 
 ## Compatibility and limits
 
 - **Builds.** VibeDB provides no backward compatibility guarantee.
-  Keep matching binaries with backups. Test upgrades on a copy.
-- **PostgreSQL.** Protocol v3 support covers a [subset of PostgreSQL](docs/status.md#postgresql-compatibility).
-  [Test the workload](docs/compatibility/sql-workload.md) through the intended driver.
+  Keep matching binaries alongside backups and test upgrades on a copy.
+- **PostgreSQL.** Protocol v3 support covers a [subset of PostgreSQL](docs/status.md#postgresql-compatibility);
+  [test the workload](docs/compatibility/sql-workload.md) through the
+  intended driver.
 - **Vectors.** Enable distance operators with `CREATE EXTENSION vector`.
-  RF3 persists the setting across endpoints and restarts. HNSW requires a file catalog.
-- **Live graphs.** Each graph binds one vertex table and one edge table.
-  `TEMP` bindings last for one session. RF3 traversals require strong autocommit.
+  RF3 persists that setting across endpoints and restarts, while HNSW
+  requires a file catalog.
+- **Live graphs.** Each graph binds one vertex table and one edge table;
+  `TEMP` bindings last for a single session, and RF3 traversals require
+  strong autocommit.
 
 [Known limitations](docs/status.md#known-limitations) · [Embedded write matrix](docs/capabilities.md) · [Distributed feature ledger](docs/distributed-feature-state.md)
 
@@ -457,7 +470,7 @@ cover workload selection and comparison.
 | Development | [Contributing](CONTRIBUTING.md) · [Developer guide](docs/development/README.md) · [Security](SECURITY.md) |
 
 The [Internals Manual](docs/formats/README.md) specifies byte layouts and
-checksums for a particular revision. Match the decoder to the writer.
+checksums for a specific revision; match the decoder to the writer.
 
 [1. Storage leaves](docs/formats/storage-leaves.md) · [2. WAL and durability](docs/formats/wal-and-durability.md) · [3. Indexes](docs/formats/indexes.md) · [4. Wire protocols](docs/formats/wire-protocols.md) · [5. Distributed exchange and replication](docs/formats/distributed-and-replication.md)
 
@@ -465,5 +478,5 @@ checksums for a particular revision. Match the decoder to the writer.
 
 ## License
 
-VibeDB has no published project license. The `LICENSE-*` files cover
-[third-party code](docs/provenance.md).
+VibeDB has no published project-wide license. The `LICENSE-*` files
+cover [third-party code](docs/provenance.md).

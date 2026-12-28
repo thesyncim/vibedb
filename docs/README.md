@@ -2,10 +2,10 @@
 
 [VibeDB](../README.md) / Documentation
 
-VibeDB runs embedded in Go, behind a PostgreSQL v3 server or in an RF3
-Multi-Raft cluster. The [compatibility guide](status.md) lists the
-supported SQL subset and deployment limits. Pin the revision and keep
-matching binaries with backups.
+VibeDB runs embedded in Go, behind a PostgreSQL v3 server, or in an RF3
+Multi-Raft cluster. The [compatibility guide](status.md) documents the
+supported SQL subset and deployment limits; pin the revision you build
+and keep matching binaries alongside backups.
 
 ## Getting started
 
@@ -17,8 +17,8 @@ matching binaries with backups.
 | Distributed SQL | [Local RF3 cluster](operations/local-cluster.md) | [PostgreSQL gateway](api/pgwire.md#writes-on-the-cluster-endpoint) · [Native TCP](api/native-tcp.md) |
 
 Run the [multi-model example](../examples/tour/main.go) from the
-repository root with Go 1.27. It executes SQL, full-text search, vector
-search and graph traversal in one memory session.
+repository root with Go 1.27 to execute SQL, full-text search, vector
+search, and graph traversal in a single in-memory session.
 
 ```sh
 go run ./examples/tour
@@ -52,18 +52,18 @@ go run ./examples/tour
 
 ### Internals Manual
 
-The [design notes](design/README.md) describe engine invariants.
-The [Internals and Binary Formats Manual](formats/README.md) specifies
-byte layouts. Match the decoder to the writer's revision. Incompatible
-builds can share a format number.
+While the [design notes](design/README.md) explain engine invariants,
+the [Internals and Binary Formats Manual](formats/README.md) specifies
+exact byte layouts. Always match the decoder to the writer's revision,
+because incompatible builds can share a format number.
 
 | Chapter | Contents |
 | --- | --- |
-| [1. Storage leaves](formats/storage-leaves.md) | Document stripes, columnar batches and fixed-schema layouts |
-| [2. WAL and durability](formats/wal-and-durability.md) | Redo records, journal framing and recovery |
-| [3. Indexes](formats/indexes.md) | Posting lists, vector indexes and sealed graphs |
-| [4. Wire protocols](formats/wire-protocols.md) | PostgreSQL v3, `COPY` and native binary frames |
-| [5. Distributed exchange and replication](formats/distributed-and-replication.md) | Shard results, replicated commands and Raft transport |
+| [1. Storage leaves](formats/storage-leaves.md) | Document stripes, columnar batches, and fixed-schema layouts |
+| [2. WAL and durability](formats/wal-and-durability.md) | Redo records, journal framing, and recovery |
+| [3. Indexes](formats/indexes.md) | Posting lists, vector indexes, and sealed graphs |
+| [4. Wire protocols](formats/wire-protocols.md) | PostgreSQL v3, `COPY`, and native binary frames |
+| [5. Distributed exchange and replication](formats/distributed-and-replication.md) | Shard results, replicated commands, and Raft transport |
 
 ## Development
 

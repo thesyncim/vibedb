@@ -2,15 +2,17 @@
 
 [VibeDB](../README.md) / [Documentation](README.md) / Data model
 
-Use a primary key for stable row identity. Declare typed columns for
-values used in constraints, joins, filters and ordering. Use `JSON` or
-`JSONB` for attributes that vary by row. Store independently updated
-entities in separate tables linked by foreign keys.
+Model entities with a primary key for stable row identity and typed
+columns for values used in constraints, joins, filters, and ordering.
+Reserve `JSON` or `JSONB` for attributes that vary across rows, and
+place independently updated entities in separate tables linked by
+foreign keys.
 
 ## Typed columns and JSON paths
 
-Run these statements in order on a fresh [memory or file session](api/sql.md).
-The table stores a required integer and an optional JSON object.
+Run the following statements in order on a fresh
+[memory or file session](api/sql.md). The table stores a required
+integer alongside an optional JSON object:
 
 ```sql
 CREATE TABLE scores (
@@ -27,25 +29,26 @@ UPDATE scores SET score = score + 1 WHERE id = 1;
 SELECT score, profile.team FROM scores WHERE id = 1;
 ```
 
-The query returns one row with the values `43` and `blue`. The update
-changes only `score`. The dotted path `profile.team` selects a field
-inside the JSON value.
+The query returns a single row with values `43` and `blue`. The update
+modifies only `score`, and the dotted path `profile.team` extracts a
+field from the JSON document.
 
-Both `JSON` and `JSONB` accept any JSON value. VibeDB sorts object
-keys and removes insignificant whitespace. `JSONB` retains the last
-value for a duplicate key and normalizes numeric spelling. See the
-[SQL type rules](reference/sql.md) for PostgreSQL compatibility limits.
+Both `JSON` and `JSONB` accept any JSON value, sorting object keys and
+stripping insignificant whitespace. `JSONB` additionally keeps only
+the last value for duplicate object keys and normalizes numeric
+spelling. See the [SQL type rules](reference/sql.md) for PostgreSQL
+compatibility limits.
 
 ## Missing fields and nulls
 
-`IS MISSING` tests path absence. `IS NULL` matches both an absent path
-and an explicit null. Run this query against the row above.
+`IS MISSING` tests whether a JSON path is absent, whereas `IS NULL`
+matches both absent paths and explicit JSON nulls. Against the row
+inserted above, the following query returns no rows because
+`profile.team` is present:
 
 ```sql
 SELECT id FROM scores WHERE profile.team IS MISSING;
 ```
-
-The query returns no rows because `profile.team` exists.
 
 | Stored `profile` | `profile.team IS MISSING` | `profile.team IS NULL` |
 | --- | --- | --- |
@@ -54,28 +57,30 @@ The query returns no rows because `profile.team` exists.
 | `{"team":"blue"}` | false | false |
 | SQL `NULL` | true | true |
 
-Use `IS NOT NULL` to require a present, non-null value.
-
-JSON numbers compare by exact decimal value. The predicate
-`profile.level = 1` matches `{"level":1}`, `{"level":1.0}` and
-`{"level":1e0}`. [Storage keys and JSON encoding](document-model.md)
-describes the representation used for comparisons and indexes.
+Use `IS NOT NULL` when a predicate must require a present, non-null
+value. JSON numbers compare by exact decimal value, so
+`profile.level = 1` matches `{"level":1}`, `{"level":1.0}`, and
+`{"level":1e0}`. See [storage keys and JSON encoding](document-model.md)
+for the underlying comparison and indexing representation.
 
 ## Indexes and access paths
 
-Select indexes by predicate and ordering requirements. Each additional
-index consumes space and adds work to writes that change indexed values.
+Choose indexes to match query predicates and ordering requirements,
+bearing in mind that each additional index consumes space and adds
+maintenance work when indexed values change.
 
 | Operation | Access path |
 | --- | --- |
-| Lookup by `id` | Use the primary key. For repeated reads, prepare the query and reuse a [caller-owned cursor](api/sql.md#embedded-sessions). Copy borrowed values before advancing or closing it. |
-| Equality filter on `score` | Create an exact index with `CREATE INDEX by_score ON scores(score)`. Inspect the [execution plan](design/query-execution.md). |
-| Text matching and ranking | Use a [`tin` index](api/search.md#search-from-sql) on a string path. Match with `==>` and rank with `SCORE()`. |
-| Nearest neighbors | Store a fixed dimension in a [`VECTOR` column](api/vectors.md). Use an exact scan or a file-backed HNSW index. |
-| Graph traversal | Define a [property graph](design/property-graphs.md) over vertex and edge tables. Use a [sealed snapshot](api/sql-graph.md#query-a-sealed-graph) for a fixed generation. |
-| Time-range scans | [Partition by range](../sql/driver/partition_test.go) on the time key. Predicates on that key can exclude unrelated partitions. |
+| Lookup by `id` | Use the primary key. For repeated reads, prepare the query and reuse a [caller-owned cursor](api/sql.md#embedded-sessions), copying borrowed values before advancing or closing it. |
+| Equality filter on `score` | Create an exact index with `CREATE INDEX by_score ON scores(score)` and inspect the [execution plan](design/query-execution.md). |
+| Text matching and ranking | Use a [`tin` index](api/search.md#search-from-sql) on a string path, matching with `==>` and ranking with `SCORE()`. |
+| Nearest neighbors | Store a fixed dimension in a [`VECTOR` column](api/vectors.md) and query with an exact scan or a file-backed HNSW index. |
+| Graph traversal | Define a [property graph](design/property-graphs.md) over vertex and edge tables, or use a [sealed snapshot](api/sql-graph.md#query-a-sealed-graph) for a fixed generation. |
+| Time-range scans | [Partition by range](../sql/driver/partition_test.go) on the time key so predicates on that key can prune unrelated partitions. |
 
 An [exact index](reference/sql.md#choose-an-index) covers one to eight
-scalar paths. It includes JSON nulls and skips missing fields, objects
-and arrays. On a file catalog, [inspect the executed plan](design/query-execution.md#relational-operators-and-explain)
-to compare the actual access path, rows scanned and rows returned.
+scalar paths, indexing JSON nulls while skipping missing fields,
+objects, and arrays. On a file catalog,
+[inspect the executed plan](design/query-execution.md#relational-operators-and-explain)
+to compare the chosen access path against the rows scanned and
+returned.
