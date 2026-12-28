@@ -441,7 +441,8 @@ func TraversePinnedInto[T ~uint32](
 	}
 	epoch := scratch.nextEpoch(n)
 	visited := scratch.visited
-	head := len(dst)
+	startLen := len(dst)
+	head := startLen
 	filterZero := filter.IsZero()
 
 	for _, s := range seeds {
@@ -468,7 +469,10 @@ func TraversePinnedInto[T ~uint32](
 		}
 		baseNodeCount := base.header.NodeCount
 		vis := visited[:n]
-		if cap(dst)-len(dst) >= int(n) {
+		// Every valid seed added above is distinct and already marked visited,
+		// so at most n - addedSeeds more nodes can ever be appended.
+		addedSeeds := len(dst) - startLen
+		if cap(dst)-len(dst) >= int(n)-addedSeeds {
 			w := len(dst)
 			buf := dst[:cap(dst)]
 			for hop := 0; hop < maxHops && head < w; hop++ {

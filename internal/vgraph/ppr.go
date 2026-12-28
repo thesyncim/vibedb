@@ -76,33 +76,42 @@ type PPRStats struct {
 	MassR            uint64
 }
 
-// PPRScratch holds reusable uint32 epoch-stamped p/r working arrays and ring
-// queue buffers for PPRInto. Incrementing epoch resets active state in O(1)
-// without zeroing multi-MB arrays between queries.
+const (
+	pprStateQueued uint32 = 1 << 31
+	pprEpochMask   uint32 = (1 << 31) - 1
+)
+
+// pprNodeState packs per-node PPR working state into 16 bytes (4 entries per
+// 64-byte cache line) so random neighbor updates touch a single cache line
+// instead of four separate arrays. PPRScale = 1<<30 fits cleanly in uint32.
+type pprNodeState struct {
+	epochFlags uint32 // low 31 bits = touchedEpoch, bit 31 = queued
+	degPlusOne uint32 // 0 = unknown; otherwise live out-degree + 1 (unfiltered DirOut)
+	p          uint32 // accumulated Q30 mass in [0, 1<<30]
+	r          uint32 // residual Q30 mass in [0, 1<<30]
+}
+
+// PPRScratch holds reusable epoch-stamped packed working state and ring queue
+// buffers for PPRInto. Incrementing epoch resets active state in O(1) without
+// zeroing multi-MB arrays between queries.
 type PPRScratch struct {
-	epoch        uint32
-	touchedEpoch []uint32
-	queuedEpoch  []uint32
-	p            []uint64
-	r            []uint64
-	touched      []uint32
-	queue        []uint32
-	seeds        []uint32
-	neighBuf     []uint32
-	edgeBuf      []CSREdge
-	scores       []PPRScore
-	lastStats    PPRStats
+	epoch     uint32
+	nodes     []pprNodeState
+	touched   []uint32
+	queue     []uint32
+	seeds     []uint32
+	neighBuf  []uint32
+	edgeBuf   []CSREdge
+	scores    []PPRScore
+	lastStats PPRStats
 }
 
 // Prepare pre-sizes scratch buffers for a graph of nodeCount nodes so every
 // subsequent PPRInto call (including the first) performs zero heap allocations.
 func (s *PPRScratch) Prepare(nodeCount uint32) {
 	n := int(nodeCount)
-	if len(s.touchedEpoch) < n {
-		s.touchedEpoch = make([]uint32, n)
-		s.queuedEpoch = make([]uint32, n)
-		s.p = make([]uint64, n)
-		s.r = make([]uint64, n)
+	if len(s.nodes) < n {
+		s.nodes = make([]pprNodeState, n)
 	}
 	if cap(s.touched) < n {
 		s.touched = make([]uint32, 0, n)
@@ -143,7 +152,7 @@ func (s *PPRScratch) ResetStats() {
 
 func (s *PPRScratch) nextEpoch(nodeCount uint32) uint32 {
 	n := int(nodeCount)
-	if len(s.touchedEpoch) < n || len(s.queuedEpoch) < n || len(s.p) < n || len(s.r) < n {
+	if len(s.nodes) < n {
 		s.Prepare(nodeCount)
 		s.epoch = 1
 		return 1
@@ -152,11 +161,10 @@ func (s *PPRScratch) nextEpoch(nodeCount uint32) uint32 {
 	if len(s.queue) < qCap {
 		s.queue = make([]uint32, qCap)
 	}
-	if s.epoch == math.MaxUint32 {
-		// Clear full slices (not just [:n]) so reuse across varying graph sizes
-		// can never observe stale MaxUint32 epochs.
-		clear(s.touchedEpoch)
-		clear(s.queuedEpoch)
+	if s.epoch >= pprEpochMask {
+		// Clear full slice (not just [:n]) so reuse across varying graph sizes
+		// can never observe stale epochs.
+		clear(s.nodes)
 		s.epoch = 1
 		return 1
 	}
@@ -249,10 +257,7 @@ func (base *Reader) pprInto(
 	}
 	epoch := scratch.nextEpoch(n)
 
-	touchedEpoch := scratch.touchedEpoch
-	queuedEpoch := scratch.queuedEpoch
-	pArr := scratch.p
-	rArr := scratch.r
+	nodes := scratch.nodes
 	touched := scratch.touched[:0]
 	queue := scratch.queue
 	qMask := uint32(len(queue) - 1)
@@ -260,12 +265,10 @@ func (base *Reader) pprInto(
 
 	validSeeds := scratch.seeds[:0]
 	for _, s := range seeds {
-		if s >= n || touchedEpoch[s] == epoch {
+		if s >= n || nodes[s].epochFlags&pprEpochMask == epoch {
 			continue
 		}
-		touchedEpoch[s] = epoch
-		pArr[s] = 0
-		rArr[s] = 0
+		nodes[s] = pprNodeState{epochFlags: epoch}
 		touched = append(touched, s)
 		validSeeds = append(validSeeds, s)
 	}
@@ -277,10 +280,11 @@ func (base *Reader) pprInto(
 	}
 
 	enqueue := func(v uint32) {
-		if queuedEpoch[v] == epoch {
+		st := &nodes[v]
+		if st.epochFlags&pprStateQueued != 0 {
 			return
 		}
-		queuedEpoch[v] = epoch
+		st.epochFlags |= pprStateQueued
 		queue[qTail] = v
 		qTail = (qTail + 1) & qMask
 		qCount++
@@ -290,13 +294,25 @@ func (base *Reader) pprInto(
 	// nodes use the exact same threshold (vDeg == 0 || rv/vDeg >= eps) so a
 	// metadata-only delta bit never alters FIFO push order or scores.
 	maybeEnqueue := func(v uint32, rv uint64) {
-		if queuedEpoch[v] == epoch || rv < eps {
+		st := &nodes[v]
+		if st.epochFlags&pprStateQueued != 0 || rv < eps {
 			return
 		}
 		if unfilteredOut {
-			vDeg := base.liveOutDegreeUnpinned(delta, v)
+			var vDeg uint64
+			if d1 := st.degPlusOne; d1 != 0 {
+				vDeg = uint64(d1 - 1)
+			} else {
+				vDeg = base.liveOutDegreeUnpinned(delta, v)
+				if vDeg < math.MaxUint32 {
+					st.degPlusOne = uint32(vDeg) + 1
+				}
+			}
 			if vDeg == 0 || (vDeg <= maxDegNoOverflow && rv >= vDeg*eps) {
-				enqueue(v)
+				st.epochFlags |= pprStateQueued
+				queue[qTail] = v
+				qTail = (qTail + 1) & qMask
+				qCount++
 			}
 			return
 		}
@@ -312,7 +328,7 @@ func (base *Reader) pprInto(
 		if uint64(i) < remSeedMass {
 			m++
 		}
-		rArr[s] = m
+		nodes[s].r = uint32(m)
 		maybeEnqueue(s, m)
 	}
 
@@ -320,12 +336,13 @@ func (base *Reader) pprInto(
 	var danglingLeak uint64
 
 	distributeDangling := func(u uint32, ru uint64) {
-		rArr[u] = 0
+		su := &nodes[u]
+		su.r = 0
 		stay := (ru * alpha) >> pprShift
 		if stay == 0 && ru > 0 {
 			stay = 1
 		}
-		pArr[u] += stay
+		su.p += uint32(stay)
 		leak := ru - stay
 		if leak > 0 {
 			danglingLeak += leak
@@ -339,8 +356,9 @@ func (base *Reader) pprInto(
 				if add == 0 {
 					continue
 				}
-				rArr[s] += add
-				maybeEnqueue(s, rArr[s])
+				nr := uint64(nodes[s].r) + add
+				nodes[s].r = uint32(nr)
+				maybeEnqueue(s, nr)
 			}
 		}
 		pushes++
@@ -359,9 +377,10 @@ func (base *Reader) pprInto(
 		u := queue[qHead]
 		qHead = (qHead + 1) & qMask
 		qCount--
-		queuedEpoch[u] = 0
+		su := &nodes[u]
+		su.epochFlags &^= pprStateQueued
 
-		ru := rArr[u]
+		ru := uint64(su.r)
 		if ru < eps {
 			continue
 		}
@@ -381,10 +400,10 @@ func (base *Reader) pprInto(
 			if stay == 0 {
 				stay = 1
 			}
-			pArr[u] += stay
+			su.p += uint32(stay)
 			rem := ru - stay
 			perEdge := rem / deg
-			rArr[u] = rem - perEdge*deg
+			su.r = uint32(rem - perEdge*deg)
 			pushes++
 			if perEdge == 0 {
 				continue
@@ -393,25 +412,36 @@ func (base *Reader) pprInto(
 			if delta == nil {
 				for pos := start; pos < end; pos++ {
 					v := outEdges[pos].Target
+					st := &nodes[v]
+					ef := st.epochFlags
 					var rv uint64
-					if touchedEpoch[v] != epoch {
-						touchedEpoch[v] = epoch
-						pArr[v] = 0
+					if ef&pprEpochMask != epoch {
+						ef = epoch
+						st.epochFlags = epoch
+						st.degPlusOne = 0
+						st.p = 0
 						rv = perEdge
-						rArr[v] = rv
+						st.r = uint32(rv)
 						touched = append(touched, v)
 					} else {
-						rv = rArr[v] + perEdge
-						rArr[v] = rv
+						rv = uint64(st.r) + perEdge
+						st.r = uint32(rv)
 					}
-					if queuedEpoch[v] != epoch && rv >= eps {
+					if ef&pprStateQueued == 0 && rv >= eps {
 						var vDeg uint64
-						if v < baseNodeCount {
-							vOff := outOffsets[v : v+2]
-							vDeg = vOff[1] - vOff[0]
+						if d1 := st.degPlusOne; d1 != 0 {
+							vDeg = uint64(d1 - 1)
+						} else {
+							if v < baseNodeCount {
+								vOff := outOffsets[v : v+2]
+								vDeg = vOff[1] - vOff[0]
+							}
+							if vDeg < math.MaxUint32 {
+								st.degPlusOne = uint32(vDeg) + 1
+							}
 						}
 						if vDeg == 0 || (vDeg <= maxDegNoOverflow && rv >= vDeg*eps) {
-							queuedEpoch[v] = epoch
+							st.epochFlags = ef | pprStateQueued
 							queue[qTail] = v
 							qTail = (qTail + 1) & qMask
 							qCount++
@@ -423,15 +453,20 @@ func (base *Reader) pprInto(
 
 			for pos := start; pos < end; pos++ {
 				v := outEdges[pos].Target
-				if touchedEpoch[v] != epoch {
-					touchedEpoch[v] = epoch
-					pArr[v] = 0
-					rArr[v] = perEdge
+				st := &nodes[v]
+				var rv uint64
+				if st.epochFlags&pprEpochMask != epoch {
+					st.epochFlags = epoch
+					st.degPlusOne = 0
+					st.p = 0
+					rv = perEdge
+					st.r = uint32(rv)
 					touched = append(touched, v)
 				} else {
-					rArr[v] += perEdge
+					rv = uint64(st.r) + perEdge
+					st.r = uint32(rv)
 				}
-				maybeEnqueue(v, rArr[v])
+				maybeEnqueue(v, rv)
 			}
 			continue
 		}
@@ -498,10 +533,10 @@ func (base *Reader) pprInto(
 		if stay == 0 {
 			stay = 1
 		}
-		pArr[u] += stay
+		su.p += uint32(stay)
 		rem := ru - stay
 		perEdge := rem / deg
-		rArr[u] = rem - perEdge*deg
+		su.r = uint32(rem - perEdge*deg)
 		pushes++
 		if perEdge == 0 {
 			continue
@@ -510,15 +545,20 @@ func (base *Reader) pprInto(
 			if v >= n {
 				continue
 			}
-			if touchedEpoch[v] != epoch {
-				touchedEpoch[v] = epoch
-				pArr[v] = 0
-				rArr[v] = perEdge
+			st := &nodes[v]
+			var rv uint64
+			if st.epochFlags&pprEpochMask != epoch {
+				st.epochFlags = epoch
+				st.degPlusOne = 0
+				st.p = 0
+				rv = perEdge
+				st.r = uint32(rv)
 				touched = append(touched, v)
 			} else {
-				rArr[v] += perEdge
+				rv = uint64(st.r) + perEdge
+				st.r = uint32(rv)
 			}
-			maybeEnqueue(v, rArr[v])
+			maybeEnqueue(v, rv)
 		}
 	}
 
@@ -529,9 +569,10 @@ func (base *Reader) pprInto(
 
 	if topK > 0 {
 		for _, u := range touched {
-			pu := pArr[u]
+			st := nodes[u]
+			pu := uint64(st.p)
 			massP += pu
-			massR += rArr[u]
+			massR += uint64(st.r)
 			if pu == 0 {
 				continue
 			}
@@ -547,9 +588,10 @@ func (base *Reader) pprInto(
 		slices.SortFunc(scores, pprCompareDesc)
 	} else {
 		for _, u := range touched {
-			pu := pArr[u]
+			st := nodes[u]
+			pu := uint64(st.p)
 			massP += pu
-			massR += rArr[u]
+			massR += uint64(st.r)
 			if pu > 0 {
 				scores = append(scores, PPRScore{Node: u, Score: pu})
 			}

@@ -206,11 +206,17 @@ type walkQueueItem struct {
 	_      [3]byte
 }
 
+type walkBucket struct {
+	key        uint64
+	idxPlusOne uint32
+	bestDayOrd int32
+}
+
 // WalkScratch holds reusable sparse working memory for TypedWalkInto. Reset
 // clears only the touched hash buckets (O(visited), never O(N)), guaranteeing
 // 0 B/op and 0 allocs/op after warmup independent of graph size N.
 type WalkScratch struct {
-	buckets        []uint32
+	buckets        []walkBucket
 	touchedBuckets []uint32
 	visited        []walkVisitedEntry
 	queue          []walkQueueItem
@@ -270,7 +276,7 @@ func (s *WalkScratch) Prepare(expectedVisited int) {
 	}
 	bCap := nextPow2Int(expectedVisited * 3)
 	if len(s.buckets) < bCap {
-		s.buckets = make([]uint32, bCap)
+		s.buckets = make([]walkBucket, bCap)
 	}
 	if cap(s.touchedBuckets) < expectedVisited {
 		s.touchedBuckets = make([]uint32, 0, expectedVisited)
@@ -291,7 +297,7 @@ func (s *WalkScratch) Prepare(expectedVisited int) {
 
 func (s *WalkScratch) ensureInit() {
 	if len(s.buckets) == 0 {
-		s.buckets = make([]uint32, 256)
+		s.buckets = make([]walkBucket, 256)
 	}
 }
 
@@ -300,15 +306,16 @@ func (s *WalkScratch) growBuckets() {
 	if newCap < 256 {
 		newCap = 256
 	}
-	buckets := make([]uint32, newCap)
+	buckets := make([]walkBucket, newCap)
 	mask := uint32(newCap - 1)
 	touched := s.touchedBuckets[:0]
 	for i := range s.visited {
-		h := hashWalkKey(s.visited[i].key) & mask
-		for buckets[h] != 0 {
+		ve := s.visited[i]
+		h := hashWalkKey(ve.key) & mask
+		for buckets[h].idxPlusOne != 0 {
 			h = (h + 1) & mask
 		}
-		buckets[h] = uint32(i) + 1
+		buckets[h] = walkBucket{key: ve.key, idxPlusOne: uint32(i) + 1, bestDayOrd: ve.bestDayOrd}
 		touched = append(touched, h)
 	}
 	s.buckets = buckets
@@ -338,8 +345,8 @@ func (s *WalkScratch) markVisited(node uint32, state uint8, effDay int32, visits
 	mask := uint32(len(buckets) - 1)
 	h := hashWalkKey(key) & mask
 	for {
-		bi := buckets[h]
-		if bi == 0 {
+		b := buckets[h]
+		if b.idxPlusOne == 0 {
 			if visits >= maxVisits {
 				return walkVisitCapped, 0
 			}
@@ -349,18 +356,19 @@ func (s *WalkScratch) markVisited(node uint32, state uint8, effDay int32, visits
 				bestDayOrd: ord,
 				hitPos:     walkNoHit,
 			})
-			buckets[h] = idx + 1
+			buckets[h] = walkBucket{key: key, idxPlusOne: idx + 1, bestDayOrd: ord}
 			s.touchedBuckets = append(s.touchedBuckets, h)
 			return walkVisitAccepted, idx
 		}
-		idx := bi - 1
-		if s.visited[idx].key == key {
-			if ord <= s.visited[idx].bestDayOrd {
+		if b.key == key {
+			idx := b.idxPlusOne - 1
+			if ord <= b.bestDayOrd {
 				return walkVisitSkip, idx
 			}
 			if visits >= maxVisits {
 				return walkVisitCapped, idx
 			}
+			buckets[h].bestDayOrd = ord
 			s.visited[idx].bestDayOrd = ord
 			return walkVisitAccepted, idx
 		}
@@ -371,7 +379,7 @@ func (s *WalkScratch) markVisited(node uint32, state uint8, effDay int32, visits
 func (s *WalkScratch) clearTouched() {
 	buckets := s.buckets
 	for _, bi := range s.touchedBuckets {
-		buckets[bi] = 0
+		buckets[bi] = walkBucket{}
 	}
 	s.touchedBuckets = s.touchedBuckets[:0]
 	s.visited = s.visited[:0]

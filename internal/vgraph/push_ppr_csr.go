@@ -18,8 +18,8 @@ func (scratch *PushPPRScratch) pushCSR(
 	var bEnd [batchCap]uint64
 	var bFirst [batchCap]CSREdge
 	var bNeed [batchCap]bool
-	var wTargets [8]uint32
-	var wWeights [8]uint32
+	var wTargets [32]uint32
+	var wWeights [32]uint32
 
 	for fifo.count > 0 && pushes < maxPushes {
 		batch := int(fifo.count)
@@ -138,12 +138,7 @@ func (scratch *PushPPRScratch) pushCSR(
 
 				var selfHit bool
 				for i := range edges {
-					var v uint32
-					if i == 0 && bNeed[k] {
-						v = bFirst[k].Target
-					} else {
-						v = edges[i].Target
-					}
+					v := edges[i].Target
 					if v >= n {
 						slots[uIdx].r += q32
 						continue
@@ -181,12 +176,7 @@ func (scratch *PushPPRScratch) pushCSR(
 			var minW uint64 = ^uint64(0)
 			small := len(edges) <= len(wTargets)
 			for i := range edges {
-				var e CSREdge
-				if i == 0 && bNeed[k] {
-					e = bFirst[k]
-				} else {
-					e = edges[i]
-				}
+				e := edges[i]
 				w32 := typeWeights[e.Type]
 				if w32 > 0 {
 					if small {
@@ -260,12 +250,18 @@ func (scratch *PushPPRScratch) pushCSR(
 			var distributed uint64
 			var selfHit bool
 			if small {
+				var lastW, lastShare uint64
 				for i := uint64(0); i < deg; i++ {
 					var share uint64
 					if uniformW {
 						share = uniformShare
 					} else {
-						share = (rem * uint64(wWeights[i])) / totalW
+						w := uint64(wWeights[i])
+						if w != lastW {
+							lastW = w
+							lastShare = (rem * w) / totalW
+						}
+						share = lastShare
 					}
 					if share == 0 {
 						continue
@@ -294,13 +290,9 @@ func (scratch *PushPPRScratch) pushCSR(
 					}
 				}
 			} else {
+				var lastW, lastShare uint64
 				for i := range edges {
-					var e CSREdge
-					if i == 0 && bNeed[k] {
-						e = bFirst[k]
-					} else {
-						e = edges[i]
-					}
+					e := edges[i]
 					w := uint64(typeWeights[e.Type])
 					if w == 0 {
 						continue
@@ -309,7 +301,11 @@ func (scratch *PushPPRScratch) pushCSR(
 					if uniformW {
 						share = uniformShare
 					} else {
-						share = (rem * w) / totalW
+						if w != lastW {
+							lastW = w
+							lastShare = (rem * w) / totalW
+						}
+						share = lastShare
 					}
 					if share == 0 {
 						continue

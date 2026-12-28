@@ -11,50 +11,56 @@ func (base *Reader) AccumulatePageRank(ctx context.Context, delta *DeltaOverlay,
 	if delta == nil && base != nil && len(base.outOffsets) > 0 {
 		outOffsets := base.outOffsets
 		outEdges := base.outEdges
-		nodeCount := base.header.NodeCount
+		nodeCount := int(base.header.NodeCount)
+		limit := min(len(rank), nodeCount)
 		if !filtered {
-			for i, mass := range rank {
+			for block := 0; block < limit; block += 1024 {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				blockEnd := min(block+1024, limit)
+				start := outOffsets[block]
+				for i := block; i < blockEnd; i++ {
+					end := outOffsets[i+1]
+					mass := rank[i]
+					if mass == 0 {
+						start = end
+						continue
+					}
+					edges := outEdges[start:end]
+					start = end
+					degree := len(edges)
+					if degree == 0 {
+						dangling += mass
+						continue
+					}
+					if degree == 1 {
+						next[edges[0].Target] += mass
+						continue
+					}
+					share := mass / float64(degree)
+					if degree <= 4096 {
+						for j := range edges {
+							next[edges[j].Target] += share
+						}
+						continue
+					}
+					for chunk := 0; chunk < degree; chunk += 4096 {
+						cEnd := min(chunk+4096, degree)
+						for j := chunk; j < cEnd; j++ {
+							next[edges[j].Target] += share
+						}
+						if cEnd < degree && ctx.Err() != nil {
+							return 0, ctx.Err()
+						}
+					}
+				}
+			}
+			for i := limit; i < len(rank); i++ {
 				if i&1023 == 0 && ctx.Err() != nil {
 					return 0, ctx.Err()
 				}
-				if mass == 0 {
-					continue
-				}
-				u := uint32(i)
-				if u >= nodeCount {
-					dangling += mass
-					continue
-				}
-				off := outOffsets[u : u+2]
-				edges := outEdges[off[0]:off[1]]
-				degree := len(edges)
-				if degree == 0 {
-					dangling += mass
-					continue
-				}
-				if degree == 1 {
-					next[edges[0].Target] += mass
-					continue
-				}
-				share := mass / float64(degree)
-				if degree <= 4096 {
-					for j := range edges {
-						next[edges[j].Target] += share
-					}
-					continue
-				}
-				for start := 0; start < degree; start += 4096 {
-					end := start + 4096
-					if end > degree {
-						end = degree
-					}
-					for j := start; j < end; j++ {
-						next[edges[j].Target] += share
-					}
-					if end < degree && ctx.Err() != nil {
-						return 0, ctx.Err()
-					}
-				}
+				dangling += rank[i]
 			}
 			return dangling, nil
 		}
@@ -63,25 +69,106 @@ func (base *Reader) AccumulatePageRank(ctx context.Context, delta *DeltaOverlay,
 		var targetBuf [256]uint32
 		if typeOnly {
 			ft := f.Type
-			for i, mass := range rank {
+			for block := 0; block < limit; block += 1024 {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				blockEnd := min(block+1024, limit)
+				start := outOffsets[block]
+				for i := block; i < blockEnd; i++ {
+					end := outOffsets[i+1]
+					mass := rank[i]
+					if mass == 0 {
+						start = end
+						continue
+					}
+					edges := outEdges[start:end]
+					start = end
+					if len(edges) <= len(targetBuf) {
+						// Branchless compaction avoids mispredicting random edge types.
+						// At iteration j, degree <= j <= 255, so degree&255 == degree.
+						degree := 0
+						for j := range edges {
+							e := edges[j]
+							targetBuf[degree&255] = e.Target
+							if e.Type == ft {
+								degree++
+							}
+						}
+						if degree == 0 {
+							dangling += mass
+							continue
+						}
+						if degree == 1 {
+							next[targetBuf[0]] += mass
+							continue
+						}
+						share := mass / float64(degree)
+						for _, t := range targetBuf[:degree] {
+							next[t] += share
+						}
+						continue
+					}
+					degree := 0
+					for chunk := 0; chunk < len(edges); chunk += 4096 {
+						cEnd := min(chunk+4096, len(edges))
+						for j := chunk; j < cEnd; j++ {
+							if edges[j].Type == ft {
+								degree++
+							}
+						}
+						if cEnd < len(edges) && ctx.Err() != nil {
+							return 0, ctx.Err()
+						}
+					}
+					if degree == 0 {
+						dangling += mass
+						continue
+					}
+					share := mass / float64(degree)
+					for chunk := 0; chunk < len(edges); chunk += 4096 {
+						cEnd := min(chunk+4096, len(edges))
+						for j := chunk; j < cEnd; j++ {
+							if edges[j].Type == ft {
+								next[edges[j].Target] += share
+							}
+						}
+						if cEnd < len(edges) && ctx.Err() != nil {
+							return 0, ctx.Err()
+						}
+					}
+				}
+			}
+			for i := limit; i < len(rank); i++ {
 				if i&1023 == 0 && ctx.Err() != nil {
 					return 0, ctx.Err()
 				}
+				dangling += rank[i]
+			}
+			return dangling, nil
+		}
+
+		for block := 0; block < limit; block += 1024 {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			blockEnd := min(block+1024, limit)
+			start := outOffsets[block]
+			for i := block; i < blockEnd; i++ {
+				end := outOffsets[i+1]
+				mass := rank[i]
 				if mass == 0 {
+					start = end
 					continue
 				}
-				u := uint32(i)
-				if u >= nodeCount {
-					dangling += mass
-					continue
-				}
-				off := outOffsets[u : u+2]
-				edges := outEdges[off[0]:off[1]]
+				edges := outEdges[start:end]
+				start = end
 				if len(edges) <= len(targetBuf) {
 					degree := 0
 					for j := range edges {
-						if edges[j].Type == ft {
-							targetBuf[degree] = edges[j].Target
+						e := edges[j]
+						targetBuf[degree&255] = e.Target
+						if f.Matches(e) {
 							degree++
 						}
 					}
@@ -100,17 +187,14 @@ func (base *Reader) AccumulatePageRank(ctx context.Context, delta *DeltaOverlay,
 					continue
 				}
 				degree := 0
-				for start := 0; start < len(edges); start += 4096 {
-					end := start + 4096
-					if end > len(edges) {
-						end = len(edges)
-					}
-					for j := start; j < end; j++ {
-						if edges[j].Type == ft {
+				for chunk := 0; chunk < len(edges); chunk += 4096 {
+					cEnd := min(chunk+4096, len(edges))
+					for j := chunk; j < cEnd; j++ {
+						if f.Matches(edges[j]) {
 							degree++
 						}
 					}
-					if end < len(edges) && ctx.Err() != nil {
+					if cEnd < len(edges) && ctx.Err() != nil {
 						return 0, ctx.Err()
 					}
 				}
@@ -119,94 +203,24 @@ func (base *Reader) AccumulatePageRank(ctx context.Context, delta *DeltaOverlay,
 					continue
 				}
 				share := mass / float64(degree)
-				for start := 0; start < len(edges); start += 4096 {
-					end := start + 4096
-					if end > len(edges) {
-						end = len(edges)
-					}
-					for j := start; j < end; j++ {
-						if edges[j].Type == ft {
+				for chunk := 0; chunk < len(edges); chunk += 4096 {
+					cEnd := min(chunk+4096, len(edges))
+					for j := chunk; j < cEnd; j++ {
+						if f.Matches(edges[j]) {
 							next[edges[j].Target] += share
 						}
 					}
-					if end < len(edges) && ctx.Err() != nil {
+					if cEnd < len(edges) && ctx.Err() != nil {
 						return 0, ctx.Err()
 					}
 				}
 			}
-			return dangling, nil
 		}
-
-		for i, mass := range rank {
+		for i := limit; i < len(rank); i++ {
 			if i&1023 == 0 && ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			if mass == 0 {
-				continue
-			}
-			u := uint32(i)
-			if u >= nodeCount {
-				dangling += mass
-				continue
-			}
-			off := outOffsets[u : u+2]
-			edges := outEdges[off[0]:off[1]]
-			if len(edges) <= len(targetBuf) {
-				degree := 0
-				for j := range edges {
-					if f.Matches(edges[j]) {
-						targetBuf[degree] = edges[j].Target
-						degree++
-					}
-				}
-				if degree == 0 {
-					dangling += mass
-					continue
-				}
-				if degree == 1 {
-					next[targetBuf[0]] += mass
-					continue
-				}
-				share := mass / float64(degree)
-				for _, t := range targetBuf[:degree] {
-					next[t] += share
-				}
-				continue
-			}
-			degree := 0
-			for start := 0; start < len(edges); start += 4096 {
-				end := start + 4096
-				if end > len(edges) {
-					end = len(edges)
-				}
-				for j := start; j < end; j++ {
-					if f.Matches(edges[j]) {
-						degree++
-					}
-				}
-				if end < len(edges) && ctx.Err() != nil {
-					return 0, ctx.Err()
-				}
-			}
-			if degree == 0 {
-				dangling += mass
-				continue
-			}
-			share := mass / float64(degree)
-			for start := 0; start < len(edges); start += 4096 {
-				end := start + 4096
-				if end > len(edges) {
-					end = len(edges)
-				}
-				for j := start; j < end; j++ {
-					if f.Matches(edges[j]) {
-						next[edges[j].Target] += share
-					}
-				}
-				if end < len(edges) && ctx.Err() != nil {
-					return 0, ctx.Err()
-				}
-			}
+			dangling += rank[i]
 		}
 		return dangling, nil
 	}
