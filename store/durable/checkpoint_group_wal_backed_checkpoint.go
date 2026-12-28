@@ -175,7 +175,7 @@ func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *E
 		// one member identity (and its geometry follows the count), so the
 		// vector goes to a replacement file renamed over the current one.
 		rvPath := filepath.Join(g.log.dir, ExactRootVectorFilename)
-		next, replaceErr := replaceExactRootVectorAtomic(g.log, g.rootVectorCheckpoint, rvPath, vector)
+		next, replaceErr := g.log.replaceExactRootVectorAtomic(g.rootVectorCheckpoint, rvPath, vector)
 		if replaceErr != nil {
 			g.rootVectorCheckpoint = nil
 			return g.poisonLocked(journalCommitOutcomeUnknown(replaceErr))

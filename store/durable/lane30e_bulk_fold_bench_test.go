@@ -189,7 +189,7 @@ func BenchmarkLane30E_CreateFromByteRecords(b *testing.B) {
 
 func TestLane30E_IngestWindowCursorAndFreeLocal(t *testing.T) {
 	ws := getIngestWorkspace()
-	defer putIngestWorkspace(ws)
+	defer ws.release()
 	ws.hasBulkShape = true
 	ws.bulkHoles = 2
 	for i := range 10 {
@@ -259,7 +259,7 @@ func TestLane30E_SameBackingArray(t *testing.T) {
 
 func BenchmarkLane30E_IngestWorkspaceShift(b *testing.B) {
 	ws := getIngestWorkspace()
-	defer putIngestWorkspace(ws)
+	defer ws.release()
 	key := []byte("0000000000000001")
 	val := bytes.Repeat([]byte("x"), 200)
 	b.ReportAllocs()

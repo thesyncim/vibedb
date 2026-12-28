@@ -161,7 +161,7 @@ func (c *Table) refreshReusableFor(
 		before := len(c.reusable)
 		reusable, pages, err := storeio.ReplayInlineFreeLog(
 			c.cache, &c.inlineFree,
-			fileStoreFreeLogBounds(state),
+			state.freeLogBounds(),
 			c.reusable, c.freeSetLimit, c.freeResidentBudget,
 		)
 		if err != nil {
@@ -281,14 +281,12 @@ func (c *Table) refreshReusableFor(
 	return c.mergeReusable(batch)
 }
 
-func fileStoreFreeLogBounds(
-	state *fileStoreState,
-) storeio.FreeLogBounds {
+func (s *fileStoreState) freeLogBounds() storeio.FreeLogBounds {
 	bounds := storeio.FreeLogBounds{
-		FileEnd:       state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID,
+		FileEnd:       s.fileEnd,
+		NextLogicalID: s.root.NextLogicalID,
 	}
-	if extent, ok := storeio.StateRootPageCatalogExtent(state.root); ok {
+	if extent, ok := storeio.StateRootPageCatalogExtent(s.root); ok {
 		bounds.ProtectedExtent = extent
 	}
 	return bounds

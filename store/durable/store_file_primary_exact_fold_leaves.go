@@ -42,7 +42,7 @@ func getPrimaryExactFoldScratch() *primaryExactFoldScratch {
 	return &primaryExactFoldScratch{}
 }
 
-func putPrimaryExactFoldScratch(sc *primaryExactFoldScratch) {
+func (sc *primaryExactFoldScratch) release() {
 	if sc == nil {
 		return
 	}
@@ -108,7 +108,7 @@ func (c *Table) foldPatchGiantTerm(
 	out []primaryExactLeaf,
 ) ([]primaryExactLeaf, error) {
 	sc := getPrimaryExactFoldScratch()
-	defer putPrimaryExactFoldScratch(sc)
+	defer sc.release()
 	overlay := overlaySlab[plan.overlayLo:plan.overlayHi]
 	pieceAt := plan.pieceLo
 	oi := 0
@@ -294,7 +294,7 @@ func (c *Table) foldRebuildRange(
 		maxTerms++
 	}
 	sc := getPrimaryExactFoldScratch()
-	defer putPrimaryExactFoldScratch(sc)
+	defer sc.release()
 	if cap(sc.postings) < maxPostings {
 		sc.postings = make([]storeio.IndexTermLeafPosting, 0, growFoldCap(cap(sc.postings), maxPostings))
 	}

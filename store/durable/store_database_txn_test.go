@@ -30,7 +30,7 @@ func newTxnTestDatabase(t testing.TB, names ...string) *Database {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	t.Cleanup(func() {
-		if log := detachDatabaseTxnLog(db); log != nil {
+		if log := db.detachTxnLog(); log != nil {
 			_ = log.Close()
 		}
 		_ = db.Close()
@@ -343,7 +343,7 @@ func TestTxnLogRescanRejectsReplacedMarker(t *testing.T) {
 		t.Fatalf("commit through replaced marker = %v, want marker corrupt", err)
 	}
 	log.commitMu.Lock()
-	_, err = rescanTxnLogMarker(log)
+	_, err = log.rescanMarker()
 	log.commitMu.Unlock()
 	if !errors.Is(err, storeio.ErrTxnMarkerCorrupt) {
 		t.Fatalf("replacement rescan = %v, want marker corrupt", err)
@@ -1006,15 +1006,15 @@ func TestDatabaseTxnLifecycleSeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attachDatabaseTxnLog(db1, log)
-	if got := lookupDatabaseTxnLog(db1); got != log {
+	db1.attachTxnLog(log)
+	if got := db1.lookupTxnLog(); got != log {
 		t.Fatal("lookup after attach mismatch")
 	}
-	detached := detachDatabaseTxnLog(db1)
+	detached := db1.detachTxnLog()
 	if detached != log {
 		t.Fatal("detach returned wrong log")
 	}
-	if lookupDatabaseTxnLog(db1) != nil {
+	if db1.lookupTxnLog() != nil {
 		t.Fatal("lookup after detach still present")
 	}
 	_ = log.Close()
@@ -1025,7 +1025,7 @@ func TestDatabaseTxnLifecycleSeam(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if l := detachDatabaseTxnLog(db2); l != nil {
+		if l := db2.detachTxnLog(); l != nil {
 			_ = l.Close()
 		}
 		_ = db2.Close()
@@ -1034,8 +1034,8 @@ func TestDatabaseTxnLifecycleSeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attachDatabaseTxnLog(db2, log2)
-	if got := lookupDatabaseTxnLog(db2); got != log2 {
+	db2.attachTxnLog(log2)
+	if got := db2.lookupTxnLog(); got != log2 {
 		t.Fatal("second attach/lookup failed")
 	}
 }
@@ -1394,7 +1394,7 @@ func TestDatabaseTxnApplyTableWritesReuse(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	log, err := ensureDatabaseTxnLog(db)
+	log, err := db.ensureTxnLog()
 	if err != nil {
 		t.Fatal(err)
 	}

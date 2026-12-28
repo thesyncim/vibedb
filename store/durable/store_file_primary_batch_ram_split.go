@@ -126,7 +126,7 @@ func (c *Table) fullBatchLeafLocked() (*primaryBatchLeaf, error) {
 				continue
 			}
 			_, found := stripe.FindKey(m.key)
-			value, disp, _ := overlay.lookupPending(leaf.resident.Bucket, m.resident.Hash, m.key)
+			value, disp, _, _ := overlay.lookupPending(leaf.resident.Bucket, m.resident.Hash, m.key)
 			switch {
 			case disp == primaryUnifiedOverlayValue:
 				size += len(m.stored.Inline) - len(value)
@@ -579,7 +579,7 @@ func (c *Table) prepareLeafSplitExactLocked(
 			termLinks: c.exactTermLinkScratch[:0], tileLinks: c.exactTileLinkScratch[:0],
 			termRecordMark: epoch.termRecordN, tileRecordMark: epoch.tileRecordN,
 		}
-		if cost.fitsExactWindowRoom(exactWindowRoom(epoch)) &&
+		if cost.fitsExactWindowRoom(epoch.windowRoom()) &&
 			c.emitSplitMoves(epoch, &prepared, &moves, terms, bucket, split.rightBucket, generation) {
 			return prepared, nil
 		}

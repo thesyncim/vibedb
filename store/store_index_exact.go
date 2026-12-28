@@ -200,8 +200,8 @@ func storeIndexRawValueHash(seed maphash.Seed, v vibejson.RawValue) (uint64, boo
 	}
 }
 
-func storeIndexExtract(chunk *Chunk, slot int, exact *ExactIndex, out *[MaxIndexColumns]vibejson.RawValue) (uint64, bool) {
-	if !ExtractIndexColumns(chunk, slot, exact, out) {
+func (c *Chunk) indexHash(slot int, exact *ExactIndex, out *[MaxIndexColumns]vibejson.RawValue) (uint64, bool) {
+	if !c.ExtractIndexColumns(slot, exact, out) {
 		return 0, false
 	}
 	return storeIndexTupleHash(exact.seed, out[:exact.N])
@@ -213,14 +213,14 @@ func storeIndexExtract(chunk *Chunk, slot int, exact *ExactIndex, out *[MaxIndex
 // document is correctly excluded from an exact index rather than stored under a
 // null tuple. out is caller-owned scratch; the written values borrow the
 // chunk's document bytes.
-func ExtractIndexColumns(chunk *Chunk, slot int, exact *ExactIndex, out *[MaxIndexColumns]vibejson.RawValue) bool {
-	if chunk == nil || chunk.Live&(uint64(1)<<uint(slot)) == 0 {
+func (c *Chunk) ExtractIndexColumns(slot int, exact *ExactIndex, out *[MaxIndexColumns]vibejson.RawValue) bool {
+	if c == nil || c.Live&(uint64(1)<<uint(slot)) == 0 {
 		return false
 	}
-	row := [1]int{int(chunk.Ord[slot])}
+	row := [1]int{int(c.Ord[slot])}
 	for i := 0; i < int(exact.N); i++ {
 		var one [1]vibejson.RawValue
-		values, err := chunk.Docs.AppendPointerRows(one[:0], row[:], exact.Paths[i])
+		values, err := c.Docs.AppendPointerRows(one[:0], row[:], exact.Paths[i])
 		if err != nil || len(values) != 1 || len(values[0].Bytes()) == 0 {
 			return false
 		}
@@ -229,44 +229,44 @@ func ExtractIndexColumns(chunk *Chunk, slot int, exact *ExactIndex, out *[MaxInd
 	return true
 }
 
-// storeIndexUpdateSlot moves one stable slot between tuple postings. Equal
+// updateSlot moves one stable slot between tuple postings. Equal
 // fingerprints require no physical change: exact verification reads the new
 // immutable chunk, and even the deliberately coarse wide-number bucket stays
 // correct. This makes an update outside the indexed paths metadata-free.
-func storeIndexUpdateSlot(root *storeIndexPostingNode, exact *ExactIndex, chunkID uint32, old, next *Chunk, slot int) *storeIndexPostingNode {
+func (root *storeIndexPostingNode) updateSlot(exact *ExactIndex, chunkID uint32, old, next *Chunk, slot int) *storeIndexPostingNode {
 	var oldValues, nextValues [MaxIndexColumns]vibejson.RawValue
-	oldHash, oldOK := storeIndexExtract(old, slot, exact, &oldValues)
-	nextHash, nextOK := storeIndexExtract(next, slot, exact, &nextValues)
+	oldHash, oldOK := old.indexHash(slot, exact, &oldValues)
+	nextHash, nextOK := next.indexHash(slot, exact, &nextValues)
 	if oldOK && nextOK && oldHash == nextHash {
 		return root
 	}
 	bit := uint64(1) << uint(slot)
 	if oldOK && nextOK {
-		oldMasks, _ := storeIndexPostingLookup(root, oldHash)
+		oldMasks, _ := root.lookup(oldHash)
 		oldMasks = oldMasks.update(chunkID, 0, bit)
 		var oldLeaf *storeIndexPostingLeaf
 		if !oldMasks.empty() {
 			oldLeaf = &storeIndexPostingLeaf{hash: oldHash, masks: oldMasks}
 		}
-		nextMasks, _ := storeIndexPostingLookup(root, nextHash)
+		nextMasks, _ := root.lookup(nextHash)
 		nextMasks = nextMasks.update(chunkID, bit, 0)
 		nextLeaf := &storeIndexPostingLeaf{hash: nextHash, masks: nextMasks}
-		return storeIndexPostingUpdatePair(root, 0, oldHash, oldLeaf, nextHash, nextLeaf)
+		return root.updatePair(0, oldHash, oldLeaf, nextHash, nextLeaf)
 	}
 	if oldOK {
-		root = storeIndexPostingSetMask(root, oldHash, chunkID, bit, false)
+		root = root.setMask(oldHash, chunkID, bit, false)
 	}
 	if nextOK {
-		root = storeIndexPostingSetMask(root, nextHash, chunkID, bit, true)
+		root = root.setMask(nextHash, chunkID, bit, true)
 	}
 	return root
 }
 
-func storeIndexSetChunk(root *storeIndexPostingNode, exact *ExactIndex, chunkID uint32, chunk *Chunk, present bool) *storeIndexPostingNode {
+func (root *storeIndexPostingNode) setChunk(exact *ExactIndex, chunkID uint32, chunk *Chunk, present bool) *storeIndexPostingNode {
 	var storage [MaxChunkDocuments]storeIndexHashMask
-	entries := storeIndexCollectChunk(storage[:0], exact, chunk)
+	entries := chunk.appendIndexMasks(storage[:0], exact)
 	for _, entry := range entries {
-		root = storeIndexPostingSetMask(root, entry.hash, chunkID, entry.mask, present)
+		root = root.setMask(entry.hash, chunkID, entry.mask, present)
 	}
 	return root
 }
@@ -276,8 +276,8 @@ type storeIndexHashMask struct {
 	mask uint64
 }
 
-func storeIndexCollectChunk(dst []storeIndexHashMask, exact *ExactIndex, chunk *Chunk) []storeIndexHashMask {
-	if chunk == nil || chunk.Live == 0 {
+func (c *Chunk) appendIndexMasks(dst []storeIndexHashMask, exact *ExactIndex) []storeIndexHashMask {
+	if c == nil || c.Live == 0 {
 		return dst
 	}
 	var (
@@ -285,16 +285,16 @@ func storeIndexCollectChunk(dst []storeIndexHashMask, exact *ExactIndex, chunk *
 		ords  [MaxChunkDocuments]int
 		n     int
 	)
-	for live := chunk.Live; live != 0; live &= live - 1 {
+	for live := c.Live; live != 0; live &= live - 1 {
 		slot := bits.TrailingZeros64(live)
 		slots[n] = uint8(slot)
-		ords[n] = int(chunk.Ord[slot])
+		ords[n] = int(c.Ord[slot])
 		n++
 	}
 	var colVals [MaxIndexColumns][MaxChunkDocuments]vibejson.RawValue
 	batchOK := true
 	for col := 0; col < int(exact.N); col++ {
-		vals, err := chunk.Docs.AppendPointerRows(colVals[col][:0], ords[:n], exact.Paths[col])
+		vals, err := c.Docs.AppendPointerRows(colVals[col][:0], ords[:n], exact.Paths[col])
 		if err != nil || len(vals) != n {
 			batchOK = false
 			break
@@ -324,7 +324,7 @@ func storeIndexCollectChunk(dst []storeIndexHashMask, exact *ExactIndex, chunk *
 		for i := range n {
 			slot := int(slots[i])
 			var values [MaxIndexColumns]vibejson.RawValue
-			hash, ok := storeIndexExtract(chunk, slot, exact, &values)
+			hash, ok := c.indexHash(slot, exact, &values)
 			if ok {
 				dst = append(dst, storeIndexHashMask{hash: hash, mask: uint64(1) << uint(slot)})
 			}
@@ -384,9 +384,9 @@ func storeIndexScalarEqual(a, b vibejson.RawValue) bool {
 	}
 }
 
-func storeIndexSlotEqual(chunk *Chunk, slot int, exact *ExactIndex, want []vibejson.RawValue) bool {
+func (c *Chunk) indexSlotEqual(slot int, exact *ExactIndex, want []vibejson.RawValue) bool {
 	var got [MaxIndexColumns]vibejson.RawValue
-	if !ExtractIndexColumns(chunk, slot, exact, &got) {
+	if !c.ExtractIndexColumns(slot, exact, &got) {
 		return false
 	}
 	for i := 0; i < int(exact.N); i++ {
@@ -437,7 +437,7 @@ func (s Snapshot) visitIndexMatches(name string, values []vibejson.Index, visit 
 		s.state.Chunks.Each(func(chunkID uint32, chunk *Chunk) bool {
 			for live := chunk.Live; live != 0; live &= live - 1 {
 				slot := bits.TrailingZeros64(live)
-				if storeIndexSlotEqual(chunk, slot, index.exact, want[:index.exact.N]) {
+				if chunk.indexSlotEqual(slot, index.exact, want[:index.exact.N]) {
 					visit(chunkID, chunk, slot)
 				}
 			}
@@ -445,14 +445,14 @@ func (s Snapshot) visitIndexMatches(name string, values []vibejson.Index, visit 
 		})
 		return nil
 	}
-	storeIndexEachCandidate(index, hash, func(chunkID uint32, candidates uint64) {
+	index.eachCandidate(hash, func(chunkID uint32, candidates uint64) {
 		chunk := s.state.Chunks.Get(chunkID)
 		if chunk == nil {
 			return
 		}
 		for live := candidates & chunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
-			if storeIndexSlotEqual(chunk, slot, index.exact, want[:index.exact.N]) {
+			if chunk.indexSlotEqual(slot, index.exact, want[:index.exact.N]) {
 				visit(chunkID, chunk, slot)
 			}
 		}
@@ -490,7 +490,7 @@ func (s Snapshot) AppendIndexCandidateMasks(dst []Mask, name string, values ...v
 	if index.state != IndexReady {
 		return s.AppendIndexMasks(dst, name, values...)
 	}
-	storeIndexEachCandidate(index, hash, func(chunkID uint32, candidates uint64) {
+	index.eachCandidate(hash, func(chunkID uint32, candidates uint64) {
 		chunk := s.state.Chunks.Get(chunkID)
 		if chunk == nil {
 			return
@@ -502,14 +502,14 @@ func (s Snapshot) AppendIndexCandidateMasks(dst []Mask, name string, values ...v
 	return dst, nil
 }
 
-// storeIndexEachCandidate merges the immutable packed base with the
+// eachCandidate merges the immutable packed base with the
 // path-copied mutation delta in chunk order. A dirty chunk is wholly shadowed:
 // its complete current postings live in root, while every old base word for
 // that chunk is skipped. This keeps writes O(one bounded chunk) and avoids a
 // corpus rebuild on the first mutation.
-func storeIndexEachCandidate(index storeIndexSnapshot, hash uint64, visit func(uint32, uint64)) {
+func (index storeIndexSnapshot) eachCandidate(hash uint64, visit func(uint32, uint64)) {
 	if index.base == nil {
-		delta, ok := storeIndexPostingLookup(index.root, hash)
+		delta, ok := index.root.lookup(hash)
 		if !ok {
 			return
 		}
@@ -520,7 +520,7 @@ func storeIndexEachCandidate(index storeIndexSnapshot, hash uint64, visit func(u
 		index.base.eachAll(hash, visit)
 		return
 	}
-	delta, _ := storeIndexPostingLookup(index.root, hash)
+	delta, _ := index.root.lookup(hash)
 	deltaIterator := delta.iterator()
 	deltaChunk, deltaMask, deltaOK := deltaIterator.next()
 	// The lookup-hit flag is deliberately dropped: a miss yields the zero

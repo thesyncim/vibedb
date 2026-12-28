@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,56 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
+
+func TestCopyBulkIngestTypedAcrossGenerations(t *testing.T) {
+	// Force publication between leaves and a new sibling tablet on append.
+	defer func(leaves, limit int) {
+		ingestLeavesPerGeneration, ingestTabletLeafLimit = leaves, limit
+	}(ingestLeavesPerGeneration, ingestTabletLeafLimit)
+	ingestLeavesPerGeneration, ingestTabletLeafLimit = 1, 2
+	const n = storeio.CompactPrimaryStripeMaxRows*2 + 17
+	ids := make([]int64, n)
+	want := make(map[string]string, n)
+	for i := range ids {
+		ids[i] = int64(i)
+		want[ingestKey(i)] = fmt.Sprintf(`{"i":%d}`, i)
+	}
+	src := &CopyTypedIngestSource{
+		QuotedKeys: []string{`"i":`},
+		RowCount:   n,
+		KeyAt: func(dst []byte, i int) []byte {
+			return append(dst, ingestKey(i)...)
+		},
+		Window: func(start, count int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn {
+			return append(dst[:0], storeio.TypedIngestColumn{
+				Kind: storeio.TypedIngestInt64, Ints: ids[start : start+count],
+			})
+		},
+	}
+	opts := ingestTestOptions()
+	table, file, _ := newIngestTable(t, opts)
+	defer file.Close()
+	stats, err := table.CopyBulkIngestTyped(src)
+	if err != nil || stats.Rows != n || stats.Inserted != n ||
+		stats.Generations < 3 || stats.LeavesWritten != stats.Generations {
+		t.Fatalf("typed ingest = %+v, %v", stats, err)
+	}
+	if _, err := table.CopyBulkIngestTyped(src); !errors.Is(err, ErrIngestUnsupported) {
+		t.Fatalf("typed ingest into nonempty table = %v", err)
+	}
+	checkIngestContent(t, table, want)
+	if err := table.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	checkIngestContent(t, reopened, want)
+}
 
 func makeCopyBulkTestRows(n int) []CopyBulkRow {
 	rows := make([]CopyBulkRow, n)

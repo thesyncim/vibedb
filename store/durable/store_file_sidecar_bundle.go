@@ -73,7 +73,7 @@ func (b *SidecarBundle) MatchesSnapshot(s *Snapshot) bool {
 	if b == nil || s == nil || s.collection == nil || s.state == nil {
 		return false
 	}
-	return b.Identity == snapshotIdentityOf(s)
+	return b.Identity == s.identity()
 }
 
 // Close releases any underlying mmap mapping owned by b. Safe to call multiple times.
@@ -100,7 +100,7 @@ func BuildSidecarBundle(s *Snapshot, opts SidecarBundleOptions) (*SidecarBundle,
 	}
 	var cbSc ColumnBlockScratch
 	sb := &SidecarBundle{
-		Identity: snapshotIdentityOf(s),
+		Identity: s.identity(),
 		RowCount: s.Len(),
 	}
 
@@ -220,7 +220,7 @@ func decodeSidecarBundleView(v *storeio.VSB1View, s *Snapshot) (*SidecarBundle, 
 		if s.collection == nil || s.state == nil {
 			return nil, ErrClosed
 		}
-		if id != snapshotIdentityOf(s) {
+		if id != s.identity() {
 			return nil, ErrSidecarBundleStale
 		}
 	}

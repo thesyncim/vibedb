@@ -399,7 +399,7 @@ func (b *vrs1DeltaBuilder) appendRow(schema *TypedTupleSchema, d *VRS1DeltaOverl
 }
 
 func (b *vrs1DeltaBuilder) appendTuple(schema *TypedTupleSchema, d *VRS1DeltaOverlay, tuple []byte) bool {
-	if validateTypedTupleHeader(schema, tuple) != nil {
+	if schema.validateHeader(tuple) != nil {
 		return false
 	}
 	bitmap := tuple[typedTupleHeaderBytes:schema.fixedStart]
@@ -593,7 +593,7 @@ func (c *Table) AttachVRS1(idx *TableVRS1Index) {
 func (c *Table) BuildVRS1(schema *TypedTupleSchema, pkCol int) (*TableVRS1Index, *VRS1DeltaOverlay, error) {
 	c.vrs1Build.Lock()
 	defer c.vrs1Build.Unlock()
-	if idx, delta, ok := c.AttachedVRS1LiveWithDelta(); ok && idx.SchemaHash == computeTypedSchemaHash(schema) {
+	if idx, delta, ok := c.AttachedVRS1LiveWithDelta(); ok && idx.SchemaHash == schema.hash() {
 		return idx, delta, nil
 	}
 	c.writer.Lock()

@@ -206,9 +206,7 @@ func (t *primaryLiveTable) lookupWord(tileID uint32) (uint64, bool) {
 // tile. It is the IndexTermLeafLiveLookup the epoch's base views close over;
 // hot probes read word(tileID) directly and single-threaded admission uses
 // admitLookup so this fallback rarely allocates.
-func (t *primaryLiveTable) lookup(
-	tileID uint32,
-) *[storeio.TermPostingTileChunks]uint64 {
+func (t *primaryLiveTable) lookup(tileID uint32) *[storeio.TermPostingTileChunks]uint64 {
 	word, ok := t.lookupWord(tileID)
 	if !ok {
 		return nil
@@ -565,10 +563,10 @@ type primaryExactBucketOverride struct {
 // a prepared but not yet installed record set is in flight (the canonical
 // mutation lane folds inside the same transaction that will publish the
 // records, so its fold must see them before the install links them).
-func pendingPostingHead(
-	epoch *primaryExactEpoch, pending *primaryExactPrepared, id uint32,
+func (e *primaryExactEpoch) pendingPostingHead(
+	pending *primaryExactPrepared, id uint32,
 ) uint32 {
-	posting := epoch.postings.at(id)
+	posting := e.postings.at(id)
 	if pending != nil {
 		if at := posting.link; at < uint32(len(pending.termLinks)) && pending.termLinks[at].entryIdx == id {
 			return pending.termLinks[at].headIdx
@@ -577,10 +575,10 @@ func pendingPostingHead(
 	return posting.head.Load()
 }
 
-func pendingTileHead(
-	epoch *primaryExactEpoch, pending *primaryExactPrepared, entryIdx uint32,
+func (e *primaryExactEpoch) pendingTileHead(
+	pending *primaryExactPrepared, entryIdx uint32,
 ) uint32 {
-	entry := epoch.tileEntries.at(entryIdx)
+	entry := e.tileEntries.at(entryIdx)
 	if pending != nil {
 		if at := entry.link; at < uint32(len(pending.tileLinks)) && pending.tileLinks[at].entryIdx == entryIdx {
 			return pending.tileLinks[at].headIdx
@@ -623,7 +621,7 @@ func (c *Table) resolvePrimaryExactState(
 		if entryIdx == primaryExactNilIdx {
 			return 0
 		}
-		return epoch.rebaseFrom(pendingTileHead(epoch, pending, entryIdx), atGen)
+		return epoch.rebaseFrom(epoch.pendingTileHead(pending, entryIdx), atGen)
 	}
 
 	// Liveness: flat table, minus dropped tiles, overlaid with the newest
@@ -643,7 +641,7 @@ func (c *Table) resolvePrimaryExactState(
 			if dropTile(entry.tileID) {
 				continue
 			}
-			for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
+			for recIdx := epoch.pendingTileHead(pending, entryIdx); recIdx != primaryExactNilIdx; {
 				record := epoch.tileRecords.at(recIdx)
 				recIdx = record.next
 				if record.gen > atGen {
@@ -728,7 +726,7 @@ func (c *Table) resolvePrimaryExactState(
 			termID := -1
 			for id := entry.newest.Load(); id != primaryExactNilIdx; {
 				posting := epoch.postings.at(id)
-				record := epoch.recordAt(pendingPostingHead(epoch, pending, id), atGen)
+				record := epoch.recordAt(epoch.pendingPostingHead(pending, id), atGen)
 				id = posting.next
 				if record == nil || dropTile(posting.tileID) {
 					continue
@@ -855,7 +853,7 @@ func (c *Table) preparePrimaryExactNewBucket(
 	var emptyLive [4]uint64
 	cost := countExactContributionDiff(emptyLive, finalLive, nil, finalByIndex)
 	checkpoint = cost.fitsDrainedExactWindow(epoch)
-	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
+	if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
 		return false, checkpoint, nil
 	}
 	if !c.emitExactContributionDiff(

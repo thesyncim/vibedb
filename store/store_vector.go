@@ -59,14 +59,14 @@ func (v storeChunkVector) set(id uint32, chunk *Chunk) storeChunkVector {
 		panic("vibedb: store chunk vector index out of range")
 	}
 	if v.depth == 0 {
-		v.rootLeaf = storeChunkLeafSet(v.rootLeaf, id, chunk)
+		v.rootLeaf = v.rootLeaf.set(id, chunk)
 		return v
 	}
-	v.root = storeChunkBranchSet(v.root, v.depth, id, chunk)
+	v.root = v.root.set(v.depth, id, chunk)
 	return v
 }
 
-func storeChunkLeafEmpty(leaf *storeChunkLeaf) bool {
+func (leaf *storeChunkLeaf) empty() bool {
 	for _, c := range leaf.leaves {
 		if c != nil {
 			return false
@@ -75,7 +75,7 @@ func storeChunkLeafEmpty(leaf *storeChunkLeaf) bool {
 	return true
 }
 
-func storeChunkBranchEmpty(node *storeChunkBranch, level uint8) bool {
+func (node *storeChunkBranch) empty(level uint8) bool {
 	if level == 1 {
 		for _, leaf := range node.leaves {
 			if leaf != nil {
@@ -92,31 +92,31 @@ func storeChunkBranchEmpty(node *storeChunkBranch, level uint8) bool {
 	return true
 }
 
-func storeChunkLeafSet(leaf *storeChunkLeaf, id uint32, chunk *Chunk) *storeChunkLeaf {
+func (leaf *storeChunkLeaf) set(id uint32, chunk *Chunk) *storeChunkLeaf {
 	var out storeChunkLeaf
 	if leaf != nil {
 		out = *leaf
 	}
 	out.leaves[id&15] = chunk
-	if chunk == nil && storeChunkLeafEmpty(&out) {
+	if chunk == nil && out.empty() {
 		return nil
 	}
 	return &out
 }
 
-func storeChunkBranchSet(node *storeChunkBranch, level uint8, id uint32, chunk *Chunk) *storeChunkBranch {
+func (node *storeChunkBranch) set(level uint8, id uint32, chunk *Chunk) *storeChunkBranch {
 	var out storeChunkBranch
 	if node != nil {
 		out = *node
 	}
 	if level == 1 {
 		i := (id >> 4) & 15
-		out.leaves[i] = storeChunkLeafSet(out.leaves[i], id, chunk)
+		out.leaves[i] = out.leaves[i].set(id, chunk)
 	} else {
 		i := (id >> (uint(level) * 4)) & 15
-		out.children[i] = storeChunkBranchSet(out.children[i], level-1, id, chunk)
+		out.children[i] = out.children[i].set(level-1, id, chunk)
 	}
-	if chunk == nil && storeChunkBranchEmpty(&out, level) {
+	if chunk == nil && out.empty(level) {
 		return nil
 	}
 	return &out
@@ -137,10 +137,10 @@ func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
 	}
 	v.Count++
 	if v.depth == 0 {
-		v.rootLeaf = storeChunkLeafSet(v.rootLeaf, id, chunk)
+		v.rootLeaf = v.rootLeaf.set(id, chunk)
 		return v, id
 	}
-	v.root = storeChunkBranchSet(v.root, v.depth, id, chunk)
+	v.root = v.root.set(v.depth, id, chunk)
 	return v, id
 }
 
@@ -190,10 +190,10 @@ func storeChunkBranchSetTransient(node **storeChunkBranch, level uint8, id uint3
 
 func (v storeChunkVector) Each(fn func(uint32, *Chunk) bool) {
 	if v.depth == 0 {
-		storeChunkLeafEach(v.rootLeaf, 0, v.Count, fn)
+		v.rootLeaf.each(0, v.Count, fn)
 		return
 	}
-	storeChunkBranchEach(v.root, v.depth, 0, v.Count, fn)
+	v.root.each(v.depth, 0, v.Count, fn)
 }
 
 // next returns the first materialized chunk whose id is at least from. It
@@ -205,15 +205,15 @@ func (v storeChunkVector) next(from uint64) (uint32, *Chunk, bool) {
 		return 0, nil, false
 	}
 	if v.depth == 0 {
-		return storeChunkLeafNext(v.rootLeaf, 0, uint64(v.Count), from)
+		return v.rootLeaf.next(0, uint64(v.Count), from)
 	}
 	if v.root == nil {
 		return 0, nil, false
 	}
-	return storeChunkBranchNext(v.root, v.depth, 0, uint64(v.Count), from)
+	return v.root.next(v.depth, 0, uint64(v.Count), from)
 }
 
-func storeChunkLeafNext(leaf *storeChunkLeaf, prefix, count, from uint64) (uint32, *Chunk, bool) {
+func (leaf *storeChunkLeaf) next(prefix, count, from uint64) (uint32, *Chunk, bool) {
 	if leaf == nil || prefix >= count {
 		return 0, nil, false
 	}
@@ -237,7 +237,7 @@ func storeChunkLeafNext(leaf *storeChunkLeaf, prefix, count, from uint64) (uint3
 	return 0, nil, false
 }
 
-func storeChunkBranchNext(node *storeChunkBranch, level uint8, prefix, count, from uint64) (uint32, *Chunk, bool) {
+func (node *storeChunkBranch) next(level uint8, prefix, count, from uint64) (uint32, *Chunk, bool) {
 	if node == nil || prefix >= count {
 		return 0, nil, false
 	}
@@ -257,7 +257,7 @@ func storeChunkBranchNext(node *storeChunkBranch, level uint8, prefix, count, fr
 				break
 			}
 			childFrom := max(from, childPrefix)
-			if id, chunk, ok := storeChunkLeafNext(node.leaves[i], childPrefix, count, childFrom); ok {
+			if id, chunk, ok := node.leaves[i].next(childPrefix, count, childFrom); ok {
 				return id, chunk, true
 			}
 		}
@@ -269,14 +269,14 @@ func storeChunkBranchNext(node *storeChunkBranch, level uint8, prefix, count, fr
 			break
 		}
 		childFrom := max(from, childPrefix)
-		if id, chunk, ok := storeChunkBranchNext(node.children[i], level-1, childPrefix, count, childFrom); ok {
+		if id, chunk, ok := node.children[i].next(level-1, childPrefix, count, childFrom); ok {
 			return id, chunk, true
 		}
 	}
 	return 0, nil, false
 }
 
-func storeChunkLeafEach(leaf *storeChunkLeaf, prefix, count uint32, fn func(uint32, *Chunk) bool) bool {
+func (leaf *storeChunkLeaf) each(prefix, count uint32, fn func(uint32, *Chunk) bool) bool {
 	if leaf == nil {
 		return true
 	}
@@ -292,10 +292,10 @@ func storeChunkLeafEach(leaf *storeChunkLeaf, prefix, count uint32, fn func(uint
 	return true
 }
 
-// storeChunkBranchEach descends only materialized branches. Empty chunks
+// each descends only materialized branches. Empty chunks
 // therefore never turn a delete-heavy scan into an O(historical high-water
 // mark) walk; no compaction pass is needed to recover read performance.
-func storeChunkBranchEach(node *storeChunkBranch, level uint8, prefix, count uint32, fn func(uint32, *Chunk) bool) bool {
+func (node *storeChunkBranch) each(level uint8, prefix, count uint32, fn func(uint32, *Chunk) bool) bool {
 	if node == nil {
 		return true
 	}
@@ -309,7 +309,7 @@ func storeChunkBranchEach(node *storeChunkBranch, level uint8, prefix, count uin
 			if childPrefix >= count {
 				return true
 			}
-			if !storeChunkLeafEach(leaf, childPrefix, count, fn) {
+			if !leaf.each(childPrefix, count, fn) {
 				return false
 			}
 		}
@@ -323,7 +323,7 @@ func storeChunkBranchEach(node *storeChunkBranch, level uint8, prefix, count uin
 		if childPrefix >= count {
 			return true
 		}
-		if !storeChunkBranchEach(child, level-1, childPrefix, count, fn) {
+		if !child.each(level-1, childPrefix, count, fn) {
 			return false
 		}
 	}

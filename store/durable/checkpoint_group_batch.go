@@ -137,12 +137,12 @@ func (workspace *checkpointGroupBatchWorkspace) prepareBatch(members []NamedTabl
 }
 
 func (workspace *checkpointGroupBatchWorkspace) release() {
-	closeDatabaseBatch(workspace.database)
+	workspace.database.close()
 	workspace.database = nil
 	for index := range workspace.batches {
 		write := workspace.batches[index]
 		if write != nil {
-			closeDurableWriteBatch(write)
+			write.close()
 		}
 		workspace.writeBackings[index].collection = nil
 		workspace.batches[index] = nil
@@ -200,7 +200,7 @@ func (g *CheckpointGroup) Seed(
 	// The seed member needs a one-entry DCSN/generation budget before building or
 	// staging its row. Clean undeclared journals remain exact no-ops during the
 	// mandatory final all-member checkpoint.
-	if err := checkpointGroupMemberMutationTerminalForDocuments(owned, 1); err != nil {
+	if err := owned.checkCheckpointMutation(1); err != nil {
 		return err
 	}
 	// Seed publishes and certifies one mutation before returning. Keep that final
@@ -410,7 +410,7 @@ func (g *CheckpointGroup) updateLocked(
 				ErrCheckpointGroupOwned, member.Name,
 			)
 		}
-		if err := checkpointGroupMemberMutationTerminal(member.Table); err != nil {
+		if err := member.Table.checkCheckpointMutation(member.Table.options.MaxBatchDocuments); err != nil {
 			return err
 		}
 	}
@@ -774,11 +774,11 @@ func checkpointNamedMembers(members []checkpointGroupMember) []NamedTable {
 	return result
 }
 
-func checkpointGroupMemberCheckpointRecycleTerminal(collection *Table) error {
-	if collection == nil || collection.journal == nil {
+func (c *Table) checkCheckpointRecycle() error {
+	if c == nil || c.journal == nil {
 		return ErrCheckpointGroupCorrupt
 	}
-	header := collection.journal.Header()
+	header := c.journal.Header()
 	if header.RecycleCount != math.MaxUint64 {
 		return nil
 	}
@@ -786,33 +786,21 @@ func checkpointGroupMemberCheckpointRecycleTerminal(collection *Table) error {
 	// anchored at this table's visible generation. A final-DCSN endpoint
 	// remains foldable for the same reason. Only a header-changing checkpoint
 	// needs a recycle successor.
-	if collection.journal.Cursor() == 0 &&
-		header.BaseGeneration == collection.Generation() {
+	if c.journal.Cursor() == 0 &&
+		header.BaseGeneration == c.Generation() {
 		return nil
 	}
 	return ErrCheckpointGroupSequence
 }
 
-func checkpointGroupMemberMutationTerminal(collection *Table) error {
-	if collection == nil {
-		return ErrCheckpointGroupCorrupt
-	}
-	return checkpointGroupMemberMutationTerminalForDocuments(
-		collection, collection.options.MaxBatchDocuments,
-	)
-}
-
-func checkpointGroupMemberMutationTerminalForDocuments(
-	collection *Table,
-	maxDocuments int,
-) error {
-	if collection == nil || collection.journal == nil {
+func (c *Table) checkCheckpointMutation(maxDocuments int) error {
+	if c == nil || c.journal == nil {
 		return ErrCheckpointGroupCorrupt
 	}
 	// A final legal append can consume DCSN Max and leave NextSequence at the
 	// zero sentinel. That terminal journal may still be certified and folded,
 	// but it cannot accept another mutation.
-	if collection.journal.NextSequence() == 0 {
+	if c.journal.NextSequence() == 0 {
 		return ErrCheckpointGroupSequence
 	}
 	if maxDocuments <= 0 {
@@ -831,11 +819,11 @@ func checkpointGroupMemberMutationTerminalForDocuments(
 		return ErrCheckpointGroupSequence
 	}
 	recycleRequired, ok := checkpointGroupMemberRecycleBudget(maxDocuments)
-	if !ok || collection.journal.Header().RecycleCount >
+	if !ok || c.journal.Header().RecycleCount >
 		math.MaxUint64-recycleRequired {
 		return ErrCheckpointGroupSequence
 	}
-	generation := collection.Generation()
+	generation := c.Generation()
 	if generation > fileLogicalCutGenerationMask ||
 		required > fileLogicalCutGenerationMask-generation {
 		return ErrCheckpointGroupSequence

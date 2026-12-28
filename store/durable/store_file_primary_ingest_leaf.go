@@ -374,15 +374,11 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 				return nil
 			}
 		}
-		if payload != nil {
-			// The fit's last encode is this leaf: seal it directly instead of
-			// encoding the same rows a second time. ws.records[:n] already
-			// carries canonical Slot=uint8(i) for narrow leaves.
-			ws.payload, ws.payloadRows = payload, n
-		}
+		// The fit's payload belongs only to its exact prefix. A shorter
+		// retry must encode its own rows.
 		for {
-			err := c.ingestEmit(ws, ws.records[:n])
-			ws.payload = nil
+			err := c.ingestEmit(ws, records[:n], payload, records[0].Key, records[n-1].Key)
+			payload = nil
 			if err == nil {
 				break
 			}
@@ -425,11 +421,14 @@ func (ws *ingestWorkspace) shift(n int) {
 	}
 }
 
-// ingestEmit encodes rows as one leaf and places it in the tablet or the
-// step's new right sibling.
-func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeafRecord) error {
+// ingestEmit places one leaf in the tablet or in its new right sibling.
+// Typed input supplies an encoded payload and key bounds without materializing
+// rows. Sorted input can also reuse the final probe's encoded payload.
+func (c *Table) ingestEmit(
+	ws *ingestWorkspace, rows []storeio.CommonPrimaryLeafRecord, payload, first, last []byte,
+) error {
 	if ws.nextFence == nil && !ws.firstOut {
-		if err := ws.setFence(rows[0].Key); err != nil {
+		if err := ws.setFence(first); err != nil {
 			return err
 		}
 	}
@@ -441,6 +440,9 @@ func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeaf
 	case !ws.siblingOn && ws.hasRoom(inTablet):
 		id, ok := ws.freeLocal()
 		if !ok {
+			if rows == nil {
+				return ErrPrimaryMacroSplitRequired
+			}
 			return errIngestTabletFull{from: ws.cur + 1}
 		}
 		tablet, local = ws.tabletID, id
@@ -466,7 +468,7 @@ func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeaf
 	if !ok {
 		return ErrPrimaryMacroSplitRequired
 	}
-	ref, err := c.ingestEncode(ws, storeio.BucketID(bucketU), rows)
+	ref, err := c.ingestEncode(ws, storeio.BucketID(bucketU), rows, payload)
 	if err != nil {
 		if !ws.siblingOn {
 			ws.used[local>>6] &^= 1 << (local & 63)
@@ -481,7 +483,7 @@ func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeaf
 	}
 	ws.leaves++
 	ws.stats.LeavesWritten++
-	ws.prevMax = append(ws.prevMax[:0], rows[len(rows)-1].Key...)
+	ws.prevMax = append(ws.prevMax[:0], last...)
 	ws.nextFence, ws.firstOut = nil, false
 	return nil
 }
@@ -497,30 +499,29 @@ func (ws *ingestWorkspace) freeLocal() (uint16, bool) {
 	return 0, false
 }
 
-// ingestEncode encodes rows (nil for an empty leaf) under bucket and stages
-// the page.
-func (c *Table) ingestEncode(ws *ingestWorkspace, bucket storeio.BucketID, rows []storeio.CommonPrimaryLeafRecord) (storeio.PageRef, error) {
-	if ws.payload != nil && len(rows) == ws.payloadRows {
-		need := storeio.PageHeaderSize + len(ws.payload) + storeio.PageTrailerSize
+// ingestEncode stages a fitted payload or encodes rows when no payload is
+// available. If both are nil, the output is an empty leaf.
+func (c *Table) ingestEncode(
+	ws *ingestWorkspace, bucket storeio.BucketID,
+	rows []storeio.CommonPrimaryLeafRecord, payload []byte,
+) (storeio.PageRef, error) {
+	if payload != nil {
+		need := storeio.PageHeaderSize + len(payload) + storeio.PageTrailerSize
 		extent := storeio.CompactPrimaryStripeExtentClass(need)
 		if extent > storeio.CommonPrimaryLeafMaxExtentBytes {
-			ws.payload = nil
 			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafFull
 		}
 		logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
 		if !ok {
-			ws.payload = nil
 			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		page, err := ws.tx.Allocate(storeio.PagePrimaryLeaf, uint32(extent), logicalID)
 		if err != nil {
-			ws.payload = nil
 			return storeio.PageRef{}, err
 		}
 		image, err := storeio.EncodeCompactPrimaryStripeImage(page.Bytes(),
 			storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: ws.generation, Bucket: bucket},
-			ws.payload)
-		ws.payload = nil
+			payload)
 		if err != nil {
 			return storeio.PageRef{}, err
 		}

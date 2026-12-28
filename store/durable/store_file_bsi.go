@@ -40,7 +40,7 @@ type SnapshotIdentity struct {
 	FileEnd     uint64
 }
 
-func snapshotIdentityOf(s *Snapshot) SnapshotIdentity {
+func (s *Snapshot) identity() SnapshotIdentity {
 	return SnapshotIdentity{
 		StoreID:     s.collection.storeID,
 		Generation:  s.state.root.Generation,
@@ -72,7 +72,7 @@ func (idx *TableBSIIndex) MatchesSnapshot(s *Snapshot) bool {
 	if idx == nil || s == nil || s.collection == nil || s.state == nil {
 		return false
 	}
-	return idx.Identity == snapshotIdentityOf(s)
+	return idx.Identity == s.identity()
 }
 
 // Column returns the validated BSIView for name, or (nil, false) if absent or unsupported.
@@ -267,7 +267,7 @@ func BuildTableBSIIndex(s *Snapshot, cols []string, scratch *ColumnBlockScratch)
 
 	var bsiSc storeio.BSIScratch
 	idx := &TableBSIIndex{
-		Identity: snapshotIdentityOf(s),
+		Identity: s.identity(),
 		RowCount: totalRows,
 		Cols:     make([]TableBSIColumn, len(cols)),
 	}

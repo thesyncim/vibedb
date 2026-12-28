@@ -106,11 +106,11 @@ func (s Snapshot) ReduceFieldFloat64(name string, cache *ShapeCache) Float64Aggr
 	return total
 }
 
-func resolveSnapshotChunkOrds(state *State, rows []Location, first int, ords *[MaxChunkDocuments]int) (*Chunk, int) {
+func (s *State) resolveChunkOrds(rows []Location, first int, ords *[MaxChunkDocuments]int) (*Chunk, int) {
 	chunkID := rows[first].Chunk
 	var chunk *Chunk
-	if state != nil {
-		chunk = state.Chunks.Get(chunkID)
+	if s != nil {
+		chunk = s.Chunks.Get(chunkID)
 	}
 	if chunk == nil {
 		panic("vibedb: Location chunk is not live in Snapshot")
@@ -134,7 +134,7 @@ func (s Snapshot) AppendPointerRows(dst []vibejson.RawValue, rows []Location, po
 	mark := len(dst)
 	var ords [MaxChunkDocuments]int
 	for first := 0; first < len(rows); {
-		chunk, last := resolveSnapshotChunkOrds(s.state, rows, first, &ords)
+		chunk, last := s.state.resolveChunkOrds(rows, first, &ords)
 		var err error
 		dst, err = chunk.Docs.AppendPointerRows(dst, ords[:last-first], pointer)
 		if err != nil {
@@ -165,7 +165,7 @@ func (s Snapshot) AppendFieldRows(dst []vibejson.RawValue, rows []Location, name
 	}
 	var ords [MaxChunkDocuments]int
 	for first := 0; first < len(rows); {
-		chunk, last := resolveSnapshotChunkOrds(s.state, rows, first, &ords)
+		chunk, last := s.state.resolveChunkOrds(rows, first, &ords)
 		dst = cache.AppendFieldRows(dst, &chunk.Docs, ords[:last-first], name)
 		first = last
 	}

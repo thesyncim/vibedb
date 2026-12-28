@@ -578,7 +578,7 @@ func TestExactTermArenaGrowth(t *testing.T) {
 	stop.Store(true)
 	readers.Wait()
 	buf := epoch.termBytes.Load()
-	if len(*buf) != primaryExactOverlayTermBytesCap || exactWindowRoom(epoch).termBytes != 0 {
+	if len(*buf) != primaryExactOverlayTermBytesCap || epoch.windowRoom().termBytes != 0 {
 		t.Fatal("changed the logical term budget")
 	}
 	if _, ok := epoch.reserveTermEntry(0, 1, []byte{7}); ok {
@@ -657,11 +657,11 @@ func TestStructuralEpochIsolation(t *testing.T) {
 	cost := exactDiffCost{terms: 512, termRecords: 512, tiles: 16, tileRecords: 16, termBytes: primaryExactInitialTermBytes}
 	large := cost
 	large.termRecords++
-	if structuralEpoch(base, large) != nil {
+	if base.structuralEpoch(large) != nil {
 		t.Fatal("oversized diff accepted")
 	}
 	run := func() {
-		e := structuralEpoch(base, cost)
+		e := base.structuralEpoch(cost)
 		if e == nil || e == base || e.live != base.live || e.baseGen != 17 || e.termEntryN != 0 || e.tileEntryN != 0 {
 			t.Fatal("invalid staging epoch")
 		}
@@ -674,7 +674,7 @@ func TestStructuralEpochIsolation(t *testing.T) {
 		if _, ok := e.reserveTileEntry(7); !ok {
 			t.Fatal("tile")
 		}
-		releaseStructuralEpoch(e)
+		e.releaseStructural()
 		if base.overlayAllocated() || string(base.exact[0].leaves[0].firstKey) != "original" {
 			t.Fatal("changed published epoch")
 		}
@@ -683,7 +683,7 @@ func TestStructuralEpochIsolation(t *testing.T) {
 		t.Fatal("warm structural workspace allocations", n)
 	}
 	base.ensureOverlayLocked()
-	if structuralEpoch(base, cost) != nil {
+	if base.structuralEpoch(cost) != nil {
 		t.Fatal("borrowed over active workspace")
 	}
 }

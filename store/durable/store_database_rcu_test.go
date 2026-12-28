@@ -44,7 +44,7 @@ func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {
 		if len(got) != tables {
 			t.Fatal("bad Names len")
 		}
-		_ = lookupDatabaseTxnLog(db)
+		_ = db.lookupTxnLog()
 	}); a != 0 {
 		_ = db.Close()
 		t.Fatalf("Database RCU reads allocated %v times warm, want 0", a)
@@ -65,7 +65,7 @@ func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {
 				_ = db.Len()
 				_ = db.CloseCompleted()
 				db.All(func(name string, _ *Table) bool { return name != "" })
-				_ = lookupDatabaseTxnLog(db)
+				_ = db.lookupTxnLog()
 			}
 		}()
 	}
@@ -88,17 +88,17 @@ func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {
 
 	// Exercise sharded TxnLog registry attach/lookup/detach.
 	fakeLog := &TxnLog{}
-	attachDatabaseTxnLog(db, fakeLog)
-	if got := lookupDatabaseTxnLog(db); got != fakeLog {
-		_ = detachDatabaseTxnLog(db)
+	db.attachTxnLog(fakeLog)
+	if got := db.lookupTxnLog(); got != fakeLog {
+		_ = db.detachTxnLog()
 		_ = db.Close()
-		t.Fatalf("lookupDatabaseTxnLog got %v, want %v", got, fakeLog)
+		t.Fatalf("lookupTxnLog got %v, want %v", got, fakeLog)
 	}
-	if got := detachDatabaseTxnLog(db); got != fakeLog {
+	if got := db.detachTxnLog(); got != fakeLog {
 		_ = db.Close()
-		t.Fatalf("detachDatabaseTxnLog got %v, want %v", got, fakeLog)
+		t.Fatalf("detachTxnLog got %v, want %v", got, fakeLog)
 	}
-	if got := lookupDatabaseTxnLog(db); got != nil {
+	if got := db.lookupTxnLog(); got != nil {
 		_ = db.Close()
 		t.Fatalf("expected nil after detach, got %v", got)
 	}
@@ -200,8 +200,8 @@ func BenchmarkDatabaseTableLookupParallel(b *testing.B) {
 
 	b.Run("TxnRegistryLookup/RCUSharded", func(b *testing.B) {
 		fake := &TxnLog{}
-		attachDatabaseTxnLog(db, fake)
-		defer detachDatabaseTxnLog(db)
+		db.attachTxnLog(fake)
+		defer db.detachTxnLog()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -209,7 +209,7 @@ func BenchmarkDatabaseTableLookupParallel(b *testing.B) {
 			iters := 0
 			for pb.Next() {
 				iters++
-				if lookupDatabaseTxnLog(db) != nil {
+				if db.lookupTxnLog() != nil {
 					sink++
 				}
 			}

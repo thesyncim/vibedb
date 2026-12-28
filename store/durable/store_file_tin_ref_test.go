@@ -233,7 +233,7 @@ func TestTinRefsRefuseAcquireAfterZero(t *testing.T) {
 	}
 	var set tinBaseFiles
 	base := set.adopt(f, "")
-	build := sealTinBuild(&tinSnapshotBuild{}, base)
+	build := (&tinSnapshotBuild{}).seal(base)
 	pin := &tinSnapshotPin{}
 	pin.init(build)
 	// Racers enter and leave the pin while the owner drops it: every racer
@@ -467,7 +467,7 @@ func TestTinPendingSlotsHoldTheirBase(t *testing.T) {
 	}
 	c := &Table{tinSidecarPath: f.Name() + ".tin"}
 	base := c.tinBases.adopt(f, "")
-	build := sealTinBuild(&tinSnapshotBuild{generation: 7, leafRefs: nil}, base)
+	build := (&tinSnapshotBuild{generation: 7, leafRefs: nil}).seal(base)
 	// The saver has no committer, so the offer waits in its slot; the
 	// compactor is marked running, so the offer waits in its slot too.
 	c.offerTinSidecarSave(&tinSidecarSave{path: c.tinSidecarPath, build: build})

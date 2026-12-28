@@ -355,7 +355,7 @@ func (s *Segment) committedEntries() int {
 
 // ensureShapeCache returns the ingest conformance cache, allocating a
 // bulk-policy cache on first use. Table chunks arrive with an
-// exact-minima cache from initChunkSegment when ShapeTapes is enabled;
+// exact-minima cache from initForChunk when ShapeTapes is enabled;
 // raw scratch Segments grow one here on their first conforming document.
 // Reads never touch the cache — Doc widens through each ref's Rec pointer —
 // so sealIngest releases it and no read path pays this branch.
@@ -424,7 +424,7 @@ func (s *Segment) sealIngest() {
 // serialized image (Open) or reconstructed as a table page borrows its
 // arenas from storage it does not own, so truncating them would claim length
 // over bytes belonging to a mapping. A table chunk — every segment built
-// through initChunkSegment, identified here by the arena-minimum and
+// through initForChunk, identified here by the arena-minimum and
 // single-append construction hints only that path sets — is published once and
 // then read by snapshots this segment cannot see; refilling it in place would
 // rewrite live readers' documents under them. That is also what keeps

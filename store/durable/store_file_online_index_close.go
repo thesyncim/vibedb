@@ -281,7 +281,7 @@ func (b *onlineIndexBuild) closeLocked(
 		cost := countExactContributionDiff(
 			change.before.live, change.after.live, beforeByIndex, afterByIndex,
 		)
-		if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
+		if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
 			// A bucket holds at most 256 rows and each row contributes at
 			// most one term per index, so one bucket's records and entries
 			// always fit a drained window; only its interned term bytes (up

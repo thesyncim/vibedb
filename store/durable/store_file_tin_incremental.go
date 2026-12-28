@@ -38,7 +38,7 @@ func buildTinSnapshotIncremental(
 	if base.numOrdinals() > 2*base.liveRows+1024 {
 		return nil, false, nil
 	}
-	diff, ok := diffTinLeaves(snap, base)
+	diff, ok := snap.diffTinLeaves(base)
 	if !ok {
 		return nil, false, nil
 	}
@@ -54,11 +54,11 @@ func buildTinSnapshotIncremental(
 		copy(slotsCopy, base.pathSlots)
 		idxCount := base.indexCount
 		base.materializeMu.Unlock()
-		file, ok := shareTinBase(base)
+		file, ok := base.shareBase()
 		if !ok {
 			return nil, false, nil
 		}
-		return sealTinBuild(&tinSnapshotBuild{
+		return (&tinSnapshotBuild{
 			generation:        generation,
 			pathIndex:         base.pathIndex,
 			pathSlots:         slotsCopy,
@@ -82,12 +82,12 @@ func buildTinSnapshotIncremental(
 			deltaBucketKeys:   base.deltaBucketKeys,
 			liveRows:          base.liveRows,
 			sharesBase:        true,
-		}, file), true, nil
+		}).seal(file), true, nil
 	}
 	if base.diskBacked() {
-		return applyTinDiffLayered(snap.TypedTupleSchema(), base, paths, generation, diff)
+		return base.applyLayeredDiff(snap.TypedTupleSchema(), paths, generation, diff)
 	}
-	return applyTinDiffHeap(snap.TypedTupleSchema(), base, paths, generation, diff)
+	return base.applyHeapDiff(snap.TypedTupleSchema(), paths, generation, diff)
 }
 
 // tinUpdatedRow is one live row of a changed leaf.
@@ -138,9 +138,9 @@ func releaseTinNewKeySet(s *bytemap.Set) {
 // diffTinLeaves collects snap's leaf diff against base, reading only the
 // changed leaves; ok is false for every decline the caller must answer
 // with a full scan.
-func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) {
-	router := snap.primaryRouter
-	generation := snap.Generation()
+func (s *Snapshot) diffTinLeaves(base *tinSnapshotBuild) (*tinLeafDiff, bool) {
+	router := s.primaryRouter
+	generation := s.Generation()
 	if router == nil || router.Generation() != generation {
 		return nil, false
 	}
@@ -199,8 +199,8 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 	diff.updatedRows = make([]tinUpdatedRow, 0, expectedRows)
 	diff.newBucketKeys = make(map[storeio.BucketID][][]byte, len(diff.changedRoutes))
 	var (
-		c        = snap.collection
-		state    = snap.state
+		c        = s.collection
+		state    = s.state
 		bounds   = c.primaryLeafBounds(state)
 		scratch  []byte
 		keyArena []byte
@@ -272,12 +272,11 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 	return diff, true
 }
 
-// applyTinDiffHeap derives a heap build: base's indexes cloned (sharing
+// applyHeapDiff derives a heap build: base's indexes cloned (sharing
 // every untouched sealed list), vanished keys removed, changed rows
 // re-added.
-func applyTinDiffHeap(
+func (b *tinSnapshotBuild) applyHeapDiff(
 	typed *TypedTupleSchema,
-	base *tinSnapshotBuild,
 	paths []tinDefSpec,
 	generation uint64,
 	diff *tinLeafDiff,
@@ -285,7 +284,7 @@ func applyTinDiffHeap(
 	idxSlice := make([]*tin.Index, len(paths))
 	pathSlots := make([]tinPathSlot, len(paths))
 	for i, p := range paths {
-		prevIx, err := base.ensureIndex(p.name)
+		prevIx, err := b.ensureIndex(p.name)
 		if err != nil || prevIx == nil {
 			return nil, false, nil
 		}
@@ -293,9 +292,9 @@ func applyTinDiffHeap(
 		idxSlice[i] = ix
 		pathSlots[i].index = ix
 	}
-	t := copyTinOrdinals(base)
+	t := b.copyOrdinals()
 	parser := tinRowParser{typed: typed}
-	err := t.applyKeys(base, diff,
+	err := t.applyKeys(b, diff,
 		func(ord uint64) {
 			for _, ix := range idxSlice {
 				ix.Remove(tin.DocID(ord))
@@ -318,9 +317,9 @@ func applyTinDiffHeap(
 	for _, ix := range idxSlice {
 		ix.Seal()
 	}
-	return sealTinBuild(&tinSnapshotBuild{
+	return (&tinSnapshotBuild{
 		generation:        generation,
-		pathIndex:         base.pathIndex,
+		pathIndex:         b.pathIndex,
 		pathSlots:         pathSlots,
 		indexCount:        len(paths),
 		keys:              t.baseKeys,
@@ -336,7 +335,7 @@ func applyTinDiffHeap(
 		baseBucketKeys:    t.baseBucketKeys,
 		deltaBucketKeys:   t.deltaBucketKeys,
 		liveRows:          t.liveRows,
-	}, nil), true, nil
+	}).seal(nil), true, nil
 }
 
 // Layered derivation bounds. A delta folds back onto disk two ways: every
@@ -422,7 +421,7 @@ func (b *tinSnapshotBuild) compactionRows() int {
 	return rows
 }
 
-// applyTinDiffLayered derives a layered build over base's on-disk postings:
+// applyLayeredDiff derives a layered build over base's on-disk postings:
 // each index's view derives from base's (or wraps base's sidecar reader),
 // all sharing one copy-on-write tombstone set. A vanished key, and every
 // row of a changed leaf, kills its ordinal — the delta document is
@@ -430,22 +429,21 @@ func (b *tinSnapshotBuild) compactionRows() int {
 // re-added to the delta under the same ordinal, so ordinals stay unique in
 // the live view and a key in a changed leaf was necessarily in a changed
 // or removed bucket of base (its old ordinal is found and killed there).
-func applyTinDiffLayered(
+func (b *tinSnapshotBuild) applyLayeredDiff(
 	typed *TypedTupleSchema,
-	base *tinSnapshotBuild,
 	paths []tinDefSpec,
 	generation uint64,
 	diff *tinLeafDiff,
 ) (*tinSnapshotBuild, bool, error) {
-	dead := base.dead.Derive()
+	dead := b.dead.Derive()
 	lays := make([]*tin.Layered, len(paths))
 	pathSlots := make([]tinPathSlot, len(paths))
 	for i, p := range paths {
 		var parent *tin.Layered
-		if idx, ok := base.pathSlotIndex(p.name); ok {
-			parent = base.pathSlots[idx].layer
+		if idx, ok := b.pathSlotIndex(p.name); ok {
+			parent = b.pathSlots[idx].layer
 			if parent == nil {
-				sr := base.pathSlots[idx].reader
+				sr := b.pathSlots[idx].reader
 				if sr == nil {
 					return nil, false, nil
 				}
@@ -464,9 +462,9 @@ func applyTinDiffLayered(
 		}
 		tin.TombstoneLayers(dead, lays, tin.DocID(ord))
 	}
-	t := copyTinOrdinals(base)
+	t := b.copyOrdinals()
 	parser := tinRowParser{typed: typed}
-	err := t.applyKeys(base, diff, kill,
+	err := t.applyKeys(b, diff, kill,
 		func(row *tinUpdatedRow, ord uint64, existed bool) error {
 			if existed {
 				kill(ord)
@@ -490,17 +488,17 @@ func applyTinDiffLayered(
 	for _, l := range lays {
 		l.Freeze()
 	}
-	file, ok := shareTinBase(base)
+	file, ok := b.shareBase()
 	if !ok {
 		return nil, false, nil
 	}
-	return sealTinBuild(&tinSnapshotBuild{
+	return (&tinSnapshotBuild{
 		generation:        generation,
-		pathIndex:         base.pathIndex,
+		pathIndex:         b.pathIndex,
 		pathSlots:         pathSlots,
 		layerCount:        len(paths),
 		dead:              dead,
-		baseEpoch:         base.baseEpoch,
+		baseEpoch:         b.baseEpoch,
 		keys:              t.baseKeys,
 		keyOverrides:      t.keyOverrides,
 		keyAppended:       t.keyAppended,
@@ -514,5 +512,5 @@ func applyTinDiffLayered(
 		baseBucketKeys:    t.baseBucketKeys,
 		deltaBucketKeys:   t.deltaBucketKeys,
 		liveRows:          t.liveRows,
-	}, file), true, nil
+	}).seal(file), true, nil
 }

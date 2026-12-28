@@ -124,8 +124,8 @@ func TestDurableVCC1ParityPersistenceAndStaleness(t *testing.T) {
 	}
 
 	// Verify byte-exact decode of /updated_at from /created_at.
-	created, _, _, _ := readVCCIntCol(snap, "/created_at", &cbSc)
-	updated, _, _, _ := readVCCIntCol(snap, "/updated_at", &cbSc)
+	created, _, _, _ := snap.readVCCIntCol("/created_at", &cbSc)
+	updated, _, _, _ := snap.readVCCIntCol("/updated_at", &cbSc)
 	dv, _ := decoded.DeltaEntry("/created_at", "/updated_at")
 	var vsc storeio.VCC1Scratch
 	gotUpdated, err := dv.DecodeInto(nil, created, &vsc)
@@ -137,7 +137,7 @@ func TestDurableVCC1ParityPersistenceAndStaleness(t *testing.T) {
 	}
 
 	// Verify zero-decode WHERE currency = 'EUR' / 'USD' / 'JPY' directly on /country!
-	currencies, cValid, _, _ := readVCCStringCol(snap, "/currency", 128, &cbSc)
+	currencies, cValid, _, _ := snap.readVCCStringCol("/currency", 128, &cbSc)
 	for _, target := range []string{"EUR", "USD", "JPY", "BRL", "ZZZ"} {
 		mRaw, err := decoded.FilterFDEqInto(nil, "/country", "/currency", []byte(target), nil, &vsc)
 		if err != nil {
@@ -188,7 +188,7 @@ func TestDurableVCC1ZeroAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, _, _, _ := readVCCIntCol(snap, "/created_at", &cbSc)
+	created, _, _, _ := snap.readVCCIntCol("/created_at", &cbSc)
 	dv, _ := idx.DeltaEntry("/created_at", "/updated_at")
 	var vsc storeio.VCC1Scratch
 	dstI := make([]int64, rows)
@@ -236,13 +236,13 @@ func BenchmarkDurableVCC1(b *testing.B) {
 	_, fdCur, _ := idx.FDEntry("/country", "/currency")
 	_, fdSvc, _ := idx.FDEntry("/endpoint", "/service")
 
-	curVals, _, _, _ := readVCCStringCol(snap, "/currency", 128, &cbSc)
+	curVals, _, _, _ := snap.readVCCStringCol("/currency", 128, &cbSc)
 	var curBuf bytes.Buffer
 	for _, s := range curVals {
 		curBuf.Write(s)
 		curBuf.WriteByte('\n')
 	}
-	svcVals, _, _, _ := readVCCStringCol(snap, "/service", 128, &cbSc)
+	svcVals, _, _, _ := snap.readVCCStringCol("/service", 128, &cbSc)
 	var svcBuf bytes.Buffer
 	for _, s := range svcVals {
 		svcBuf.Write(s)

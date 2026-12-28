@@ -170,23 +170,23 @@ func (b *tinSnapshotBuild) release() {
 	}
 }
 
-// sealTinBuild gives a newly made build its creator reference and its
+// seal gives a newly made build its creator reference and its
 // base-file reference. base must already be counted for the build: a fresh
 // file's adopting reference, or one acquired from the parent's file.
-func sealTinBuild(b *tinSnapshotBuild, base *tinBaseFile) *tinSnapshotBuild {
+func (b *tinSnapshotBuild) seal(base *tinBaseFile) *tinSnapshotBuild {
 	b.base = base
 	b.refs.init()
 	return b
 }
 
-// shareTinBase acquires parent's base file for a build derived from it: the
+// shareBase acquires parent's base file for a build derived from it: the
 // derivation reads the same file. ok is false when the file was already
 // released, which no holder of parent can observe.
-func shareTinBase(parent *tinSnapshotBuild) (*tinBaseFile, bool) {
-	if parent.base == nil {
+func (b *tinSnapshotBuild) shareBase() (*tinBaseFile, bool) {
+	if b.base == nil {
 		return nil, true
 	}
-	return parent.base, parent.base.acquire()
+	return b.base, b.base.acquire()
 }
 
 type tinReadScratch struct {

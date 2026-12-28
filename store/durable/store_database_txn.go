@@ -494,13 +494,13 @@ func (l *TxnLog) validateTablesForModeLocked(ordered []NamedTable, walBacked, ad
 		}
 		if walBacked {
 			if adoptExisting {
-				if !walBackedAdoptableMember(collection) {
+				if !collection.canAdoptForWAL() {
 					return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 				}
-			} else if !walBackedCheckpointLaneSupported(collection) {
+			} else if !collection.supportsWALBackedCheckpoint() {
 				return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 			}
-		} else if !databaseTxnLaneSupported(collection) {
+		} else if !collection.supportsDatabaseTxn() {
 			return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 		}
 		if collection.file == nil {
@@ -569,7 +569,7 @@ func (l *TxnLog) AdoptTable(c *Table) error {
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed || c.file == nil || !databaseTxnLaneSupported(c) {
+	if c.closed || c.file == nil || !c.supportsDatabaseTxn() {
 		return fmt.Errorf("%w: table is not transaction-capable", ErrTxnTable)
 	}
 	if !c.journalEnabled() || c.journal.Cursor() != 0 {
@@ -652,7 +652,7 @@ func (l *TxnLog) DetachTable(c *Table) error {
 	// rollback can use AdoptTable's deliberately strict empty-journal seam.
 	c.writer.Lock()
 	var checkpointErr error
-	if c.closed || c.file == nil || !databaseTxnLaneSupported(c) {
+	if c.closed || c.file == nil || !c.supportsDatabaseTxn() {
 		checkpointErr = fmt.Errorf(
 			"%w: table is not transaction-capable", ErrTxnTable,
 		)
@@ -701,7 +701,7 @@ func (l *TxnLog) unregisterTableLocked(c *Table) {
 func (l *TxnLog) poisonMarkerLocked(cause error) error {
 	l.poison = journalCommitOutcomeUnknown(cause)
 	for _, c := range l.registeredTables() {
-		_ = joinCatalogCommitOutcomeUnknown(c, cause)
+		_ = c.joinCatalogCommitOutcomeUnknown(cause)
 	}
 	return l.poison
 }
@@ -714,7 +714,7 @@ func (l *TxnLog) registeredTables() []*Table {
 	return out
 }
 
-func databaseTxnLaneSupported(c *Table) bool {
+func (c *Table) supportsDatabaseTxn() bool {
 	return c.syncJournalLane() || c.bufferedJournalAckLane()
 }
 
@@ -787,7 +787,7 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 		if c.closed {
 			return ErrClosed
 		}
-		if !databaseTxnLaneSupported(c) {
+		if !c.supportsDatabaseTxn() {
 			return fmt.Errorf(
 				"%w: %s", ErrDatabaseTransactionUnsupportedLane, order[i].Name,
 			)
@@ -1026,7 +1026,7 @@ func txnDecisionRecordBytes(targetCount int) (int, bool) {
 
 func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 	header := l.marker.Header()
-	decisions, err := rescanTxnLogMarker(l)
+	decisions, err := l.rescanMarker()
 	if err != nil {
 		return err
 	}
@@ -1088,7 +1088,7 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 }
 
 // Database↔TxnLog registry. Sharded across 64 cache-line-padded RCU buckets
-// with flat immutable entry slices so lookupDatabaseTxnLog is wait-free (1
+// with flat immutable entry slices so lookupTxnLog is wait-free (1
 // atomic load, 0 locks, 0 Go map scans, 0 allocs) and concurrent open/close
 // operations across databases never serialize on a single global mutex.
 const databaseTxnRegistryShardCount = 64
@@ -1106,17 +1106,17 @@ type databaseTxnShard struct {
 
 var databaseTxnRegistryShards [databaseTxnRegistryShardCount]databaseTxnShard
 
-func databaseTxnShardFor(d *Database) *databaseTxnShard {
+func (d *Database) txnShard() *databaseTxnShard {
 	h := d.registryID * 0x9e3779b97f4a7c15
 	h ^= h >> 32
 	return &databaseTxnRegistryShards[h&(databaseTxnRegistryShardCount-1)]
 }
 
-func attachDatabaseTxnLog(d *Database, l *TxnLog) {
+func (d *Database) attachTxnLog(l *TxnLog) {
 	if d == nil || l == nil {
 		return
 	}
-	s := databaseTxnShardFor(d)
+	s := d.txnShard()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var old []databaseTxnEntry
@@ -1137,11 +1137,11 @@ func attachDatabaseTxnLog(d *Database, l *TxnLog) {
 	s.snap.Store(&next)
 }
 
-func lookupDatabaseTxnLog(d *Database) *TxnLog {
+func (d *Database) lookupTxnLog() *TxnLog {
 	if d == nil {
 		return nil
 	}
-	p := databaseTxnShardFor(d).snap.Load()
+	p := d.txnShard().snap.Load()
 	if p == nil {
 		return nil
 	}
@@ -1153,11 +1153,11 @@ func lookupDatabaseTxnLog(d *Database) *TxnLog {
 	return nil
 }
 
-func detachDatabaseTxnLog(d *Database) *TxnLog {
+func (d *Database) detachTxnLog() *TxnLog {
 	if d == nil {
 		return nil
 	}
-	s := databaseTxnShardFor(d)
+	s := d.txnShard()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.snap.Load()
@@ -1182,14 +1182,14 @@ func detachDatabaseTxnLog(d *Database) *TxnLog {
 	return nil
 }
 
-func ensureDatabaseTxnLog(d *Database) (*TxnLog, error) {
+func (d *Database) ensureTxnLog() (*TxnLog, error) {
 	if d == nil {
 		return nil, ErrDatabaseClosed
 	}
-	if l := lookupDatabaseTxnLog(d); l != nil {
+	if l := d.lookupTxnLog(); l != nil {
 		return l, nil
 	}
-	s := databaseTxnShardFor(d)
+	s := d.txnShard()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var old []databaseTxnEntry

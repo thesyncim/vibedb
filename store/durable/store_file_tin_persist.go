@@ -66,12 +66,12 @@ func tinSidecarPath(primaryPath string) string {
 	return primaryPath + tinSidecarSuffix
 }
 
-func tinLeafRefsMatchRouter(snap *Snapshot, leafRefs map[storeio.BucketID]storeio.PageRef) bool {
-	if snap == nil || len(leafRefs) == 0 {
+func (s *Snapshot) tinLeafRefsMatchRouter(leafRefs map[storeio.BucketID]storeio.PageRef) bool {
+	if s == nil || len(leafRefs) == 0 {
 		return false
 	}
-	router := snap.primaryRouter
-	generation := snap.Generation()
+	router := s.primaryRouter
+	generation := s.Generation()
 	if router == nil || router.Generation() != generation {
 		return false
 	}
@@ -473,7 +473,7 @@ func (c *Table) openTinBaseWithOptions(
 	if err != nil {
 		return nil, err
 	}
-	return sealTinBuild(build, c.tinBases.adopt(f, "")), nil
+	return build.seal(c.tinBases.adopt(f, "")), nil
 }
 
 // openTinSnapshotBuild opens a streaming "vdbT" sidecar file without

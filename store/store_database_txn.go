@@ -653,7 +653,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 		entry := batch.entries[entryIdx]
 		key := batch.keyView(entry)
 		hash := maphash.String(state.seed, key)
-		old, loc, found := storeStateKeyLookupChunk(state, hash, key)
+		old, loc, found := state.lookupKeyChunk(hash, key)
 		if entry.remove {
 			if !found {
 				continue

@@ -115,9 +115,9 @@ func decodeCheckpointMemberIntents(src []byte) ([]checkpointMemberIntent, error)
 // writeCheckpointMemberIntents durably replaces the intent file (write and
 // sync a temporary, rename it over, sync the directory); an empty list
 // removes it.
-func writeCheckpointMemberIntents(log *TxnLog, intents []checkpointMemberIntent) error {
+func (l *TxnLog) writeCheckpointMemberIntents(intents []checkpointMemberIntent) error {
 	if len(intents) == 0 {
-		if err := log.root.Remove(checkpointMemberIntentFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := l.root.Remove(checkpointMemberIntentFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
@@ -126,7 +126,7 @@ func writeCheckpointMemberIntents(log *TxnLog, intents []checkpointMemberIntent)
 	if err != nil {
 		return err
 	}
-	file, err := log.root.OpenFile(checkpointMemberIntentTemp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := l.root.OpenFile(checkpointMemberIntentTemp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -135,24 +135,24 @@ func writeCheckpointMemberIntents(log *TxnLog, intents []checkpointMemberIntent)
 		writeErr = pageio.DataSync(file)
 	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
-		_ = log.root.Remove(checkpointMemberIntentTemp)
+		_ = l.root.Remove(checkpointMemberIntentTemp)
 		return err
 	}
-	if err := log.root.Rename(checkpointMemberIntentTemp, checkpointMemberIntentFilename); err != nil {
-		_ = log.root.Remove(checkpointMemberIntentTemp)
+	if err := l.root.Rename(checkpointMemberIntentTemp, checkpointMemberIntentFilename); err != nil {
+		_ = l.root.Remove(checkpointMemberIntentTemp)
 		return err
 	}
-	return syncTxnLogDirectory(log.root)
+	return syncTxnLogDirectory(l.root)
 }
 
 // settleCheckpointMemberIntents runs on open, after the root vector is
 // selected and before the directory-membership proof. It removes staged
 // member files, and every listed member file the vector does not name.
-func settleCheckpointMemberIntents(log *TxnLog, members []storeio.RootVectorMember) error {
+func (l *TxnLog) settleCheckpointMemberIntents(members []storeio.RootVectorMember) error {
 	removed := false
 	remove := func(name string) error {
 		for _, entry := range []string{name, filepath.Base(RecoveryJournalPath(name))} {
-			if err := log.root.Remove(entry); err == nil {
+			if err := l.root.Remove(entry); err == nil {
 				removed = true
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
@@ -160,7 +160,7 @@ func settleCheckpointMemberIntents(log *TxnLog, members []storeio.RootVectorMemb
 		}
 		return nil
 	}
-	entries, err := fs.ReadDir(log.root.FS(), ".")
+	entries, err := fs.ReadDir(l.root.FS(), ".")
 	if err != nil {
 		return err
 	}
@@ -172,12 +172,12 @@ func settleCheckpointMemberIntents(log *TxnLog, members []storeio.RootVectorMemb
 			}
 		}
 	}
-	_ = log.root.Remove(checkpointMemberIntentTemp)
+	_ = l.root.Remove(checkpointMemberIntentTemp)
 
-	file, err := log.root.Open(checkpointMemberIntentFilename)
+	file, err := l.root.Open(checkpointMemberIntentFilename)
 	if errors.Is(err, os.ErrNotExist) {
 		if removed {
-			return syncTxnLogDirectory(log.root)
+			return syncTxnLogDirectory(l.root)
 		}
 		return nil
 	}
@@ -198,7 +198,7 @@ func settleCheckpointMemberIntents(log *TxnLog, members []storeio.RootVectorMemb
 		}) {
 			continue
 		}
-		member, openErr := log.root.Open(intent.base)
+		member, openErr := l.root.Open(intent.base)
 		if errors.Is(openErr, os.ErrNotExist) {
 			if err := remove(intent.base); err != nil {
 				return err
@@ -221,11 +221,11 @@ func settleCheckpointMemberIntents(log *TxnLog, members []storeio.RootVectorMemb
 		}
 	}
 	if removed {
-		if err := syncTxnLogDirectory(log.root); err != nil {
+		if err := syncTxnLogDirectory(l.root); err != nil {
 			return err
 		}
 	}
-	return writeCheckpointMemberIntents(log, nil)
+	return l.writeCheckpointMemberIntents(nil)
 }
 
 // walBackedVectorMembers returns the members a root vector at cut names. With
@@ -370,7 +370,7 @@ func (g *CheckpointGroup) settleMemberIntentsLocked() {
 	if len(keep) == len(g.memberIntents) {
 		return
 	}
-	if writeCheckpointMemberIntents(g.log, keep) == nil {
+	if g.log.writeCheckpointMemberIntents(keep) == nil {
 		g.memberIntents = keep
 	}
 }
@@ -483,9 +483,9 @@ func (g *CheckpointGroup) AddMemberAt(
 		return nil, nil, err
 	}
 	storeID := created.storeID
-	supported := walBackedCheckpointLaneSupported(created)
+	supported := created.supportsWALBackedCheckpoint()
 	if adopt {
-		supported = walBackedAdoptableMember(created)
+		supported = created.canAdoptForWAL()
 	}
 	if err := errors.Join(created.Close(), stagingFile.Close()); err != nil || !supported {
 		removeStaging()
@@ -495,7 +495,7 @@ func (g *CheckpointGroup) AddMemberAt(
 		return nil, nil, err
 	}
 	intents := append(slices.Clone(g.memberIntents), checkpointMemberIntent{storeID: storeID, base: base})
-	if err := writeCheckpointMemberIntents(g.log, intents); err != nil {
+	if err := g.log.writeCheckpointMemberIntents(intents); err != nil {
 		removeStaging()
 		return nil, nil, err
 	}
@@ -545,7 +545,7 @@ func (g *CheckpointGroup) AddMemberAt(
 		return nil, nil, err
 	}
 	if adopt {
-		if err := adoptTableForWALBackedLocked(c); err != nil {
+		if err := c.adoptForWALLocked(); err != nil {
 			return fail(err)
 		}
 	}
@@ -633,7 +633,7 @@ func (g *CheckpointGroup) RemoveMemberAt(applied uint64, name string) error {
 	intents := append(slices.Clone(g.memberIntents), checkpointMemberIntent{
 		storeID: c.storeID, base: filepath.Base(c.file.Name()),
 	})
-	if err := writeCheckpointMemberIntents(g.log, intents); err != nil {
+	if err := g.log.writeCheckpointMemberIntents(intents); err != nil {
 		return err
 	}
 	g.memberIntents = intents

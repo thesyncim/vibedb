@@ -101,15 +101,13 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 				parts++
 			}
 			if ids, ok := structuralFreeLocalIDs(current, parts-1); ok {
-				return partitionReplacement(
-					c, tx, generation, tabletID, route.Bucket, current,
+				return c.partitionReplacement(tx, generation, tabletID, route.Bucket, current,
 					sourceIndex, rows, parts, ids,
 				)
 			}
 			for free := parts - 2; free > 0; free-- {
 				if ids, ok := structuralFreeLocalIDs(current, free); ok {
-					return partitionReplacement(
-						c, tx, generation, tabletID, route.Bucket, current,
+					return c.partitionReplacement(tx, generation, tabletID, route.Bucket, current,
 						sourceIndex, rows, free+1, ids,
 					)
 				}
@@ -127,8 +125,7 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 
 // partitionReplacement encodes rows as parts equal slices: the first keeps
 // the source leaf's identity, fence and zone, the others take ids in order.
-func partitionReplacement(
-	c *Table,
+func (c *Table) partitionReplacement(
 	tx *storeio.WriteTransaction,
 	generation uint64,
 	tabletID uint32,

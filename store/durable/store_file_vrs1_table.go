@@ -63,17 +63,17 @@ type TableVRS1Index struct {
 	colView     atomic.Pointer[colview.TableView]
 }
 
-func computeTypedSchemaHash(schema *TypedTupleSchema) uint64 {
+func (s *TypedTupleSchema) hash() uint64 {
 	h := fnv.New64a()
 	var buf [8]byte
-	binary.LittleEndian.PutUint32(buf[:4], uint32(len(schema.cols)))
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(s.cols)))
 	_, _ = h.Write(buf[:4])
-	for i, c := range schema.cols {
+	for i, c := range s.cols {
 		buf[0] = byte(c.kind)
 		_, _ = h.Write(buf[:1])
-		binary.LittleEndian.PutUint32(buf[:4], uint32(len(schema.names[i])))
+		binary.LittleEndian.PutUint32(buf[:4], uint32(len(s.names[i])))
 		_, _ = h.Write(buf[:4])
-		_, _ = h.Write([]byte(schema.names[i]))
+		_, _ = h.Write([]byte(s.names[i]))
 	}
 	return h.Sum64()
 }
@@ -83,7 +83,7 @@ func (idx *TableVRS1Index) MatchesSnapshot(s *Snapshot) bool {
 	if idx == nil || s == nil || s.collection == nil || s.state == nil {
 		return false
 	}
-	return idx.Identity == snapshotIdentityOf(s)
+	return idx.Identity == s.identity()
 }
 
 // MatchesTableState reports whether idx alone holds exactly c's visible rows.
@@ -381,7 +381,7 @@ func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *T
 		return fmt.Errorf("%w: column count mismatch (%d != %d)", ErrTableVRS1Schema, colCount, len(schema.cols))
 	}
 	gotHash := binary.LittleEndian.Uint64(src[64:72])
-	if gotHash != computeTypedSchemaHash(schema) {
+	if gotHash != schema.hash() {
 		return fmt.Errorf("%w: schema hash mismatch", ErrTableVRS1Schema)
 	}
 	stripeLen := int(binary.LittleEndian.Uint32(src[72:76]))

@@ -140,7 +140,7 @@ func UpdateTables(
 	if fn == nil {
 		return errors.New("vibedb: UpdateTables requires a function")
 	}
-	return updateTables(log, members, limits, fn, nil)
+	return log.updateTables(members, limits, fn, nil)
 }
 
 // ApplyTableWrites pulls consecutive writes for each member in input order.
@@ -150,20 +150,20 @@ func ApplyTableWrites(log *TxnLog, members []NamedTable, limits TxnLimits, next 
 	if next == nil {
 		return errors.New("vibedb: ApplyTableWrites requires an iterator")
 	}
-	return updateTables(log, members, limits, nil, next)
+	return log.updateTables(members, limits, nil, next)
 }
 
-func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*DatabaseBatch) error, next func(string) ([]byte, []byte, bool, bool)) error {
-	if log == nil {
+func (l *TxnLog) updateTables(members []NamedTable, limits TxnLimits, fn func(*DatabaseBatch) error, next func(string) ([]byte, []byte, bool, bool)) error {
+	if l == nil {
 		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
 	}
-	log.commitMu.Lock()
-	groupOwned := log.checkpointGroup != nil || log.checkpointGroupRetired
+	l.commitMu.Lock()
+	groupOwned := l.checkpointGroup != nil || l.checkpointGroupRetired
 	var ws *checkpointGroupBatchWorkspace
 	if !groupOwned && len(members) <= localBatchMembers {
-		ws, log.idleBatch = log.idleBatch, nil
+		ws, l.idleBatch = l.idleBatch, nil
 	}
-	log.commitMu.Unlock()
+	l.commitMu.Unlock()
 	if groupOwned {
 		return ErrCheckpointGroupOwned
 	}
@@ -176,12 +176,12 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 	ordered := ws.members
 	batch, err := ws.prepareBatch(ordered, next != nil)
 	if err != nil {
-		log.returnBatch(ws)
+		l.returnBatch(ws)
 		return err
 	}
 	defer func() {
 		ws.release()
-		log.returnBatch(ws)
+		l.returnBatch(ws)
 	}()
 
 	if next != nil {
@@ -217,15 +217,13 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 		return nil
 	}
 	if len(dirty) == 1 {
-		return applyWriteBatchViaUpdate(
-			dirty[0].Table, ws.batches[singleIdx],
-		)
+		return dirty[0].Table.applyPreparedPrimaryBatch(ws.batches[singleIdx])
 	}
 
 	if err := checkTxnLimits(limits, len(dirty), totalDocs, totalBytes); err != nil {
 		return err
 	}
-	return log.commitMulti(ws, ordered, limits)
+	return l.commitMulti(ws, ordered, limits)
 }
 
 func checkTxnLimits(limits TxnLimits, collections, documents int, bytes int64) error {
@@ -336,40 +334,30 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 
 func closeDurableWriteBatches(batches []*WriteBatch) {
 	for _, batch := range batches {
-		closeDurableWriteBatch(batch)
+		batch.close()
 	}
 }
 
-func closeDurableWriteBatch(batch *WriteBatch) {
-	if batch == nil {
+func (b *WriteBatch) close() {
+	if b == nil {
 		return
 	}
-	workspace := batch.writeBatchWorkspace
-	if workspace != nil && workspace.owner == batch {
+	workspace := b.writeBatchWorkspace
+	if workspace != nil && workspace.owner == b {
 		workspace.owner = nil
 		workspace.reset()
 	}
-	batch.writeBatchWorkspace = nil
+	b.writeBatchWorkspace = nil
 }
 
-func closeDatabaseBatch(batch *DatabaseBatch) {
-	if batch == nil {
+func (b *DatabaseBatch) close() {
+	if b == nil {
 		return
 	}
-	batch.owner = nil
-	batch.nameIdx = nil
-	batch.members = nil
-	batch.batches = nil
-}
-
-func applyWriteBatchViaUpdate(c *Table, src *WriteBatch) error {
-	if c == nil {
-		return ErrClosed
-	}
-	if src == nil || len(src.entries) == 0 {
-		return nil
-	}
-	return c.applyPreparedPrimaryBatch(src)
+	b.owner = nil
+	b.nameIdx = nil
+	b.members = nil
+	b.batches = nil
 }
 
 // Update is the catalog-owned convenience form of UpdateTables. It holds
@@ -388,7 +376,7 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if d.state != databaseOpen {
 		return ErrDatabaseClosed
 	}
-	log, err := ensureDatabaseTxnLog(d)
+	log, err := d.ensureTxnLog()
 	if err != nil {
 		return err
 	}

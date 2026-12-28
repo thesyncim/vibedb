@@ -164,7 +164,7 @@ func TestStoreBuilderCompactRefsRecoverTrimmedRoot(t *testing.T) {
 
 // TestStorePutRetainsMappedDocumentOwner is the regression test for a
 // use-after-free. A chunk rebuild carries surviving rows by reference out of
-// the mapped source block (appendStoreDoc copies nothing), and those borrowed
+// the mapped source block (appendDocFrom copies nothing), and those borrowed
 // pointers are invisible to the garbage collector. An earlier design detached
 // the state-level owner once every chunk had been rebuilt; the finalizer then
 // unmapped bytes the rebuilt chunks still aliased, and reading a carried row

@@ -69,14 +69,14 @@ func sortStorePackedStreamSpans(spans []storePackedStreamSpan) {
 	})
 }
 
-func countStoreIndexPosting(node *storeIndexPostingNode, streams, words *uint64) {
+func (node *storeIndexPostingNode) countPostings(streams, words *uint64) {
 	if node == nil {
 		return
 	}
 	for i := range node.slots {
 		slot := node.slots[i]
 		if slot.child != nil {
-			countStoreIndexPosting(slot.child, streams, words)
+			slot.child.countPostings(streams, words)
 		}
 		if slot.leaf != nil {
 			*streams++
@@ -85,8 +85,7 @@ func countStoreIndexPosting(node *storeIndexPostingNode, streams, words *uint64)
 	}
 }
 
-func collectStoreIndexPostingSpans(
-	node *storeIndexPostingNode,
+func (node *storeIndexPostingNode) collectSpans(
 	spans *[]storePackedStreamSpan,
 	arena *[]storeIndexChunkMask,
 ) {
@@ -96,7 +95,7 @@ func collectStoreIndexPostingSpans(
 	for i := range node.slots {
 		slot := node.slots[i]
 		if slot.child != nil {
-			collectStoreIndexPostingSpans(slot.child, spans, arena)
+			slot.child.collectSpans(spans, arena)
 		}
 		if slot.leaf == nil {
 			continue
@@ -108,14 +107,14 @@ func collectStoreIndexPostingSpans(
 				*arena = append(*arena, storeIndexChunkMask{chunk: m.chunks[j], mask: m.masks[j]})
 			}
 		} else {
-			storeIndexMaskBranchAppend(m.wide.root, m.wide.depth, 0, arena)
+			m.wide.root.appendMasks(m.wide.depth, 0, arena)
 		}
 		count := uint32(len(*arena)) - start
 		*spans = append(*spans, storePackedStreamSpan{hash: slot.leaf.hash, start: start, count: count})
 	}
 }
 
-func storeIndexMaskBranchAppend(node *storeIndexMaskBranch, level uint8, prefix uint32, dst *[]storeIndexChunkMask) {
+func (node *storeIndexMaskBranch) appendMasks(level uint8, prefix uint32, dst *[]storeIndexChunkMask) {
 	if node == nil {
 		return
 	}
@@ -152,7 +151,7 @@ func storeIndexMaskBranchAppend(node *storeIndexMaskBranch, level uint8, prefix 
 	children := &node.children
 	for i := range children {
 		if child := children[i]; child != nil {
-			storeIndexMaskBranchAppend(child, level-1, prefix|uint32(i)<<shift, dst)
+			child.appendMasks(level-1, prefix|uint32(i)<<shift, dst)
 		}
 	}
 }
@@ -165,7 +164,7 @@ func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex
 		return nil, nil
 	}
 	var totalStreams, totalWords uint64
-	countStoreIndexPosting(root, &totalStreams, &totalWords)
+	root.countPostings(&totalStreams, &totalWords)
 	if totalStreams == 0 {
 		return nil, nil
 	}
@@ -174,7 +173,7 @@ func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex
 	}
 	spans := make([]storePackedStreamSpan, 0, totalStreams)
 	arena := make([]storeIndexChunkMask, 0, totalWords)
-	collectStoreIndexPostingSpans(root, &spans, &arena)
+	root.collectSpans(&spans, &arena)
 	sortStorePackedStreamSpans(spans)
 	return newStorePackedIndexFromSpans(spans, arena)
 }

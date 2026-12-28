@@ -366,7 +366,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	if os.Remove(name) != nil {
 		linked = name
 	}
-	compacted := sealTinBuild(&tinSnapshotBuild{
+	compacted := (&tinSnapshotBuild{
 		generation:       build.generation,
 		pathIndex:        build.pathIndex,
 		pathSlots:        pathSlots,
@@ -380,7 +380,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 		leafRefCount:     len(ordLeafRefs),
 		baseBucketKeys:   ordBucketKeys,
 		liveRows:         build.liveRows,
-	}, c.tinBases.adopt(f, linked))
+	}).seal(c.tinBases.adopt(f, linked))
 	// The creator's reference: a redundant base closes with it (and loses
 	// any name it kept); an installed one stays open while the cache, a
 	// pending save, or a snapshot holds it.

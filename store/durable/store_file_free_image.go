@@ -52,7 +52,7 @@ func (c *Table) foldFreeLog(
 	if len(c.freeIndexPages) == 0 && len(c.freeDeltaPages) == 0 && len(c.freeSegments) == 0 &&
 		c.freeNonResident == 0 && !c.freeImageScratchInUse {
 		c.freeImageScratchInUse = true
-		bounds := fileStoreFreeLogBounds(state)
+		bounds := state.freeLogBounds()
 		bounds.FileEnd = tx.FileEnd()
 		live, buildErr := c.buildFoldImage(bounds)
 		if buildErr == nil && len(live) <= storeio.InlineFreeDeltaCapacity {
@@ -98,7 +98,7 @@ func (c *Table) foldFreeLog(
 	if err := c.retireFreeLogPages(state, true); err != nil {
 		return freeLogCommit{}, err
 	}
-	bounds := fileStoreFreeLogBounds(state)
+	bounds := state.freeLogBounds()
 	live, err := c.buildFoldImage(bounds)
 	if err != nil {
 		return freeLogCommit{}, err

@@ -257,9 +257,7 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 		}
 		for _, span := range terms {
 			term := arena[span.offset : span.offset+span.length]
-			if err := rejectPrimaryUniqueTermConflictWith(
-				&snapshot, &workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored,
-			); err != nil {
+			if err := snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored); err != nil {
 				return err
 			}
 		}
@@ -303,7 +301,7 @@ func (c *Table) primaryUniqueCurrentPosting(
 			return 0, 0, false, storeio.ErrPrimaryExactIndexCorrupt
 		}
 	}
-	_, disposition, overlaySlot := c.overlay().lookupPending(
+	_, disposition, overlaySlot, _ := c.overlay().lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	slot := baseSlot
@@ -418,9 +416,7 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 		}
 		for _, span := range terms {
 			term := arena[span.offset : span.offset+span.length]
-			if err := rejectPrimaryUniqueTermConflictWith(
-				&snapshot, &workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored,
-			); err != nil {
+			if err := snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored); err != nil {
 				return err
 			}
 		}
@@ -576,14 +572,12 @@ func (c *Table) rejectPrimaryUniqueTermConflict(
 	var workspace IndexWorkspace
 	var maskStorage [2]store.Mask
 	defer workspace.Release()
-	return rejectPrimaryUniqueTermConflictWith(
-		&snapshot, &workspace, maskStorage[:0],
+	return snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskStorage[:0],
 		indexID, term, ignoredTile, ignoredBits, ignored,
 	)
 }
 
-func rejectPrimaryUniqueTermConflictWith(
-	snapshot *Snapshot,
+func (s *Snapshot) rejectPrimaryUniqueTermConflictWith(
 	workspace *IndexWorkspace,
 	maskStorage []store.Mask,
 	indexID uint32,
@@ -592,7 +586,7 @@ func rejectPrimaryUniqueTermConflictWith(
 	ignoredBits uint64,
 	ignored *uniqueIgnoredSet,
 ) error {
-	masks, err := snapshot.appendPrimaryExactMasksKey(
+	masks, err := s.appendPrimaryExactMasksKey(
 		maskStorage, workspace, indexID, term,
 	)
 	if err != nil {

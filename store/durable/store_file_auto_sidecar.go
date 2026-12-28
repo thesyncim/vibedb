@@ -58,7 +58,7 @@ type autoSidecarWorker struct {
 	doneCh      chan struct{}
 }
 
-func getOrCreateAutoSidecarWorker(c *Table) *autoSidecarWorker {
+func (c *Table) getOrCreateAutoSidecarWorker() *autoSidecarWorker {
 	if v, ok := autoSidecarWorkers.Load(c); ok {
 		return v.(*autoSidecarWorker)
 	}
@@ -86,7 +86,7 @@ func (c *Table) PromoteOLAP() {
 	if c == nil || c.isColumnar() {
 		return
 	}
-	getOrCreateAutoSidecarWorker(c).olapActive.Store(true)
+	c.getOrCreateAutoSidecarWorker().olapActive.Store(true)
 }
 
 // PromoteOLAP marks s's backing table as an analytical table.
@@ -104,7 +104,7 @@ func (c *Table) PromoteAndRefreshAutoSidecar() {
 	if c == nil || c.isColumnar() {
 		return
 	}
-	w := getOrCreateAutoSidecarWorker(c)
+	w := c.getOrCreateAutoSidecarWorker()
 	first := !w.olapActive.Swap(true)
 	if !first && c.autoSidecar.Load() != nil {
 		return
@@ -125,7 +125,7 @@ func (s *Snapshot) PromoteAndRefreshAutoSidecar() {
 	if c.isColumnar() {
 		return
 	}
-	w := getOrCreateAutoSidecarWorker(c)
+	w := c.getOrCreateAutoSidecarWorker()
 	if w.olapActive.Swap(true) {
 		if cur := c.autoSidecar.Load(); cur != nil && cur.MatchesSnapshot(s) {
 			return
@@ -549,7 +549,7 @@ func (c *Table) maybeRefreshAutoSidecar() {
 	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
-	getOrCreateAutoSidecarWorker(c).trigger(c)
+	c.getOrCreateAutoSidecarWorker().trigger(c)
 }
 
 func (c *Table) runAutoSidecarRefreshOnce() {
@@ -636,7 +636,7 @@ func (c *Table) refreshAutoSidecarWithSnapshotReturn(snap *Snapshot, explicit *S
 		opts = *explicit
 	} else {
 		var ok bool
-		opts, ok = discoverAutoSidecarOptions(snap)
+		opts, ok = snap.discoverAutoSidecarOptions()
 		if !ok {
 			return nil, nil
 		}
@@ -674,7 +674,7 @@ const (
 	sampleKindMixed
 )
 
-func discoverAutoSidecarOptions(s *Snapshot) (SidecarBundleOptions, bool) {
+func (s *Snapshot) discoverAutoSidecarOptions() (SidecarBundleOptions, bool) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return SidecarBundleOptions{}, false
 	}

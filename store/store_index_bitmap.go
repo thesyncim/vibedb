@@ -101,7 +101,7 @@ func (m storeIndexMasks) each(fn func(uint32, uint64) bool) {
 
 func (m storeIndexMasks) eachAll(visit func(uint32, uint64)) {
 	if m.wide.root != nil {
-		storeIndexMaskBranchEachAll(m.wide.root, m.wide.depth, 0, visit)
+		m.wide.root.eachAll(m.wide.depth, 0, visit)
 		return
 	}
 	for i := 0; i < int(m.n); i++ {
@@ -322,7 +322,7 @@ func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) store
 		}
 		v = v.extend(id)
 	}
-	root, old, mask := storeIndexMaskBranchUpdate(v.root, v.depth, id, setBits, clearBits)
+	root, old, mask := v.root.update(v.depth, id, setBits, clearBits)
 	if old == mask {
 		return v
 	}
@@ -334,7 +334,7 @@ func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) store
 		if v.words == 0 {
 			return storeIndexMaskVector{}
 		}
-		for v.depth > storeIndexMaskMinDepth && storeIndexMaskOnlyFirstChild(v.root) {
+		for v.depth > storeIndexMaskMinDepth && v.root.onlyFirstChild() {
 			v.root = v.root.children[0]
 			v.depth--
 		}
@@ -342,7 +342,7 @@ func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) store
 	return v
 }
 
-func storeIndexMaskBranchUpdate(node *storeIndexMaskBranch, level uint8, id uint32, setBits, clearBits uint64) (*storeIndexMaskBranch, uint64, uint64) {
+func (node *storeIndexMaskBranch) update(level uint8, id uint32, setBits, clearBits uint64) (*storeIndexMaskBranch, uint64, uint64) {
 	if node == nil {
 		if setBits == 0 {
 			return nil, 0, 0
@@ -372,27 +372,27 @@ func storeIndexMaskBranchUpdate(node *storeIndexMaskBranch, level uint8, id uint
 			return node, old, old
 		}
 		out := *node
-		out.leaves[i] = storeIndexMaskLeafSet(leaf, id, mask)
-		if mask == 0 && storeIndexMaskBranchEmpty(&out, level) {
+		out.leaves[i] = leaf.set(id, mask)
+		if mask == 0 && out.empty(level) {
 			return nil, old, 0
 		}
 		return &out, old, mask
 	}
 	i := (id >> (uint(level) * 5)) & 31
-	child, old, mask := storeIndexMaskBranchUpdate(node.children[i], level-1, id, setBits, clearBits)
+	child, old, mask := node.children[i].update(level-1, id, setBits, clearBits)
 	if old == mask {
 		return node, old, old
 	}
 	out := *node
 	out.children[i] = child
-	if mask == 0 && storeIndexMaskBranchEmpty(&out, level) {
+	if mask == 0 && out.empty(level) {
 		return nil, old, 0
 	}
 	return &out, old, mask
 }
 
 // Only levels above the minimum depth can be shortened.
-func storeIndexMaskOnlyFirstChild(node *storeIndexMaskBranch) bool {
+func (node *storeIndexMaskBranch) onlyFirstChild() bool {
 	if node.children[0] == nil {
 		return false
 	}
@@ -412,13 +412,13 @@ func storeIndexMaskCapacity(depth uint8) uint64 {
 	return uint64(32) << (uint(depth) * 5)
 }
 
-func storeIndexMaskLeafSet(leaf *storeIndexMaskLeaf, id uint32, mask uint64) *storeIndexMaskLeaf {
+func (leaf *storeIndexMaskLeaf) set(id uint32, mask uint64) *storeIndexMaskLeaf {
 	var out storeIndexMaskLeaf
 	if leaf != nil {
 		out = *leaf
 	}
 	out.masks[id&31] = mask
-	if mask == 0 && storeIndexMaskLeafEmpty(&out) {
+	if mask == 0 && out.empty() {
 		return nil
 	}
 	return &out
@@ -512,12 +512,12 @@ func (v storeIndexMaskVector) mergeSorted(changes []storeIndexChunkMask) storeIn
 	}
 	v = v.extend(changes[len(changes)-1].chunk)
 	var added uint32
-	v.root, added = storeIndexMaskBranchMerge(v.root, v.depth, changes)
+	v.root, added = v.root.merge(v.depth, changes)
 	v.words += added
 	return v
 }
 
-func storeIndexMaskLeafMerge(old *storeIndexMaskLeaf, entries []storeIndexChunkMask) (*storeIndexMaskLeaf, uint32) {
+func (old *storeIndexMaskLeaf) merge(entries []storeIndexChunkMask) (*storeIndexMaskLeaf, uint32) {
 	if len(entries) == 0 {
 		return old, 0
 	}
@@ -550,7 +550,7 @@ func storeIndexMaskLeafMerge(old *storeIndexMaskLeaf, entries []storeIndexChunkM
 	return leaf, added
 }
 
-func storeIndexMaskBranchMerge(old *storeIndexMaskBranch, level uint8, entries []storeIndexChunkMask) (*storeIndexMaskBranch, uint32) {
+func (old *storeIndexMaskBranch) merge(level uint8, entries []storeIndexChunkMask) (*storeIndexMaskBranch, uint32) {
 	if len(entries) == 0 {
 		return old, 0
 	}
@@ -568,9 +568,9 @@ func storeIndexMaskBranchMerge(old *storeIndexMaskBranch, level uint8, entries [
 		}
 		var added uint32
 		if level == 1 {
-			node.leaves[i], added = storeIndexMaskLeafMerge(node.leaves[i], entries[first:last])
+			node.leaves[i], added = node.leaves[i].merge(entries[first:last])
 		} else {
-			node.children[i], added = storeIndexMaskBranchMerge(node.children[i], level-1, entries[first:last])
+			node.children[i], added = node.children[i].merge(level-1, entries[first:last])
 		}
 		totalAdded += added
 		first = last
@@ -578,7 +578,7 @@ func storeIndexMaskBranchMerge(old *storeIndexMaskBranch, level uint8, entries [
 	return node, totalAdded
 }
 
-func storeIndexMaskLeafEmpty(leaf *storeIndexMaskLeaf) bool {
+func (leaf *storeIndexMaskLeaf) empty() bool {
 	m := &leaf.masks
 	for i := 0; i < 32; i += 4 {
 		if m[i]|m[i+1]|m[i+2]|m[i+3] != 0 {
@@ -588,7 +588,7 @@ func storeIndexMaskLeafEmpty(leaf *storeIndexMaskLeaf) bool {
 	return true
 }
 
-func storeIndexMaskBranchEmpty(node *storeIndexMaskBranch, level uint8) bool {
+func (node *storeIndexMaskBranch) empty(level uint8) bool {
 	if level == 1 {
 		leaves := &node.leaves
 		for i := range leaves {
@@ -608,10 +608,10 @@ func storeIndexMaskBranchEmpty(node *storeIndexMaskBranch, level uint8) bool {
 }
 
 func (v storeIndexMaskVector) each(fn func(uint32, uint64) bool) {
-	storeIndexMaskBranchEach(v.root, v.depth, 0, fn)
+	v.root.each(v.depth, 0, fn)
 }
 
-func storeIndexMaskLeafEach(leaf *storeIndexMaskLeaf, prefix uint32, fn func(uint32, uint64) bool) bool {
+func (leaf *storeIndexMaskLeaf) each(prefix uint32, fn func(uint32, uint64) bool) bool {
 	if leaf == nil {
 		return true
 	}
@@ -636,7 +636,7 @@ func storeIndexMaskLeafEach(leaf *storeIndexMaskLeaf, prefix uint32, fn func(uin
 	return true
 }
 
-func storeIndexMaskBranchEach(node *storeIndexMaskBranch, level uint8, prefix uint32, fn func(uint32, uint64) bool) bool {
+func (node *storeIndexMaskBranch) each(level uint8, prefix uint32, fn func(uint32, uint64) bool) bool {
 	if node == nil {
 		return true
 	}
@@ -644,7 +644,7 @@ func storeIndexMaskBranchEach(node *storeIndexMaskBranch, level uint8, prefix ui
 	if level == 1 {
 		leaves := &node.leaves
 		for i := range leaves {
-			if leaf := leaves[i]; leaf != nil && !storeIndexMaskLeafEach(leaf, prefix|uint32(i)<<shift, fn) {
+			if leaf := leaves[i]; leaf != nil && !leaf.each(prefix|uint32(i)<<shift, fn) {
 				return false
 			}
 		}
@@ -652,14 +652,14 @@ func storeIndexMaskBranchEach(node *storeIndexMaskBranch, level uint8, prefix ui
 	}
 	children := &node.children
 	for i := range children {
-		if child := children[i]; child != nil && !storeIndexMaskBranchEach(child, level-1, prefix|uint32(i)<<shift, fn) {
+		if child := children[i]; child != nil && !child.each(level-1, prefix|uint32(i)<<shift, fn) {
 			return false
 		}
 	}
 	return true
 }
 
-func storeIndexMaskBranchEachAll(node *storeIndexMaskBranch, level uint8, prefix uint32, visit func(uint32, uint64)) {
+func (node *storeIndexMaskBranch) eachAll(level uint8, prefix uint32, visit func(uint32, uint64)) {
 	if node == nil {
 		return
 	}
@@ -696,7 +696,7 @@ func storeIndexMaskBranchEachAll(node *storeIndexMaskBranch, level uint8, prefix
 	children := &node.children
 	for i := range children {
 		if child := children[i]; child != nil {
-			storeIndexMaskBranchEachAll(child, level-1, prefix|uint32(i)<<shift, visit)
+			child.eachAll(level-1, prefix|uint32(i)<<shift, visit)
 		}
 	}
 }

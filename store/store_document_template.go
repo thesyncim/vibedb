@@ -157,7 +157,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 		for i := 0; i < chunk.Docs.Len(); i++ {
 			index := chunk.Docs.DocAt(i)
 			ref := chunk.Docs.ShapeTapeRefAt(i)
-			narrowKind, narrowWidth := storeOwnedNarrowStorage(&chunk.Docs, i, ref)
+			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			if ref.Narrow {
 				layouts[row] = storeMakeOwnedRowLayout(narrowKind, 0, false)
 			}
@@ -329,11 +329,11 @@ func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef,
 	return end, end <= uint64(math.MaxInt)
 }
 
-// storeOwnedNarrowStorage selects a scalar-tape width for one flat shape row.
+// ownedNarrowStorage selects a scalar-tape width for one flat shape row.
 // The five-byte form is the universal fallback. Short documents use two
 // one-byte coordinates; longer documents use a one-byte length only when
 // every scalar span proves it fits.
-func storeOwnedNarrowStorage(docs *Segment, row int, ref ShapeTapeRef) (uint8, uint64) {
+func (s *Segment) ownedNarrowStorage(row int, ref ShapeTapeRef) (uint8, uint64) {
 	if !ref.Narrow {
 		return storeOwnedDocNarrow, storeOwnedNarrowValueLen
 	}
@@ -342,7 +342,7 @@ func storeOwnedNarrowStorage(docs *Segment, row int, ref ShapeTapeRef) (uint8, u
 	}
 	packed9 := ref.End <= 0x1ff
 	for ordinal := range ref.Rec.Fields {
-		value := docs.NarrowAt(row, ref, ordinal)
+		value := s.NarrowAt(row, ref, ordinal)
 		start, end := value.Span&0xffff, value.Span>>16
 		if end-start > uint32(^uint8(0)) || value.Info>>document.InfoKindShift > 0x7f {
 			return storeOwnedDocNarrow, storeOwnedNarrowValueLen

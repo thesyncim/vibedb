@@ -133,7 +133,7 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	if err != nil || info.Name != "alias" || info.CoveredChunks != 1 {
 		t.Fatalf("alias partial backfill = (%+v,%v)", info, err)
 	}
-	if got := storeLogicalIndexInfo("primary", collection.indexByNameLocked("primary")); got.CoveredChunks != 1 {
+	if got := collection.indexByNameLocked("primary").logicalInfo("primary"); got.CoveredChunks != 1 {
 		t.Fatalf("primary coverage after alias backfill = %+v", got)
 	}
 	if info, err = collection.BackfillIndex("primary", 0); err != nil || info.State != IndexReady {
@@ -686,7 +686,7 @@ func TestStoreIndexMergeBulkMasksInterleaved(t *testing.T) {
 		currentEntries[i] = storeIndexChunkMask{chunk: uint32(i * 2), mask: 1}
 		changes[i] = storeIndexChunkMask{chunk: uint32(i*2 + 1), mask: 2}
 	}
-	merged := storeIndexMergeBulkMasks(storeIndexMasksFromSorted(currentEntries), changes)
+	merged := storeIndexMasksFromSorted(currentEntries).mergeBulk(changes)
 	it := merged.iterator()
 	for i := range words * 2 {
 		chunk, mask, ok := it.next()
@@ -703,8 +703,7 @@ func TestStoreIndexMergeBulkMasksInterleaved(t *testing.T) {
 		t.Fatal("interleaved merge returned a tail entry")
 	}
 
-	overlap := storeIndexMergeBulkMasks(
-		storeIndexMasksFromSorted([]storeIndexChunkMask{{chunk: 7, mask: 1}}),
+	overlap := storeIndexMasksFromSorted([]storeIndexChunkMask{{chunk: 7, mask: 1}}).mergeBulk(
 		[]storeIndexChunkMask{{chunk: 7, mask: 2}},
 	)
 	if got := overlap.get(7); got != 3 {
@@ -751,7 +750,7 @@ func TestStoreIndexMergeBulkMasksDifferential(t *testing.T) {
 		for chunk, mask := range changeMap {
 			want[chunk] |= mask
 		}
-		got := storeIndexMergeBulkMasks(storeIndexMasksFromSorted(currentEntries), changes)
+		got := storeIndexMasksFromSorted(currentEntries).mergeBulk(changes)
 		it := got.iterator()
 		seen := 0
 		var previous uint32
@@ -790,9 +789,9 @@ func TestStoreIndexPostingBulkBuild(t *testing.T) {
 			bulk.add(hash, entry.chunk, entry.mask)
 		}
 	}
-	root := storeIndexApplyBulkMap(nil, &bulk)
+	root := bulk.applyTo(nil)
 	for hash, want := range pending {
-		got, ok := storeIndexPostingLookup(root, hash)
+		got, ok := root.lookup(hash)
 		if !ok || got.get(want[0].chunk) != want[0].mask {
 			t.Fatalf("lookup %#x missed bulk-built posting", hash)
 		}
@@ -897,7 +896,7 @@ func TestStoreIndexApplyBulkMapPreservesSnapshotAndMergesCollisions(t *testing.T
 	first.reserve(4)
 	first.add(hA, 1, 1<<0)
 	first.add(hD, 2, 1<<1)
-	snap1 := storeIndexApplyBulkMap(nil, &first)
+	snap1 := first.applyTo(nil)
 
 	// Merge a batch that simultaneously:
 	// - updates existing singleton hA (same radix slot, matching hash)
@@ -909,30 +908,30 @@ func TestStoreIndexApplyBulkMapPreservesSnapshotAndMergesCollisions(t *testing.T
 	second.add(hA, 5, 1<<2)
 	second.add(hB, 3, 1<<3)
 	second.add(hC, 4, 1<<4)
-	snap2 := storeIndexApplyBulkMap(snap1, &second)
+	snap2 := second.applyTo(snap1)
 
 	// Old snapshot must remain untouched.
-	if m, ok := storeIndexPostingLookup(snap1, hA); !ok || m.get(1) != 1<<0 || m.get(5) != 0 {
+	if m, ok := snap1.lookup(hA); !ok || m.get(1) != 1<<0 || m.get(5) != 0 {
 		t.Fatalf("snap1 mutated for hA: ok=%v m(1)=%#x m(5)=%#x", ok, m.get(1), m.get(5))
 	}
-	if _, ok := storeIndexPostingLookup(snap1, hB); ok {
+	if _, ok := snap1.lookup(hB); ok {
 		t.Fatal("snap1 unexpectedly contains hB")
 	}
-	if _, ok := storeIndexPostingLookup(snap1, hC); ok {
+	if _, ok := snap1.lookup(hC); ok {
 		t.Fatal("snap1 unexpectedly contains hC")
 	}
 
 	// New snapshot must have merged hA and inserted hB, hC while preserving hD.
-	if m, ok := storeIndexPostingLookup(snap2, hA); !ok || m.get(1) != 1<<0 || m.get(5) != 1<<2 {
+	if m, ok := snap2.lookup(hA); !ok || m.get(1) != 1<<0 || m.get(5) != 1<<2 {
 		t.Fatalf("snap2 hA = (ok=%v, m1=%#x, m5=%#x)", ok, m.get(1), m.get(5))
 	}
-	if m, ok := storeIndexPostingLookup(snap2, hB); !ok || m.get(3) != 1<<3 {
+	if m, ok := snap2.lookup(hB); !ok || m.get(3) != 1<<3 {
 		t.Fatalf("snap2 hB = (ok=%v, m3=%#x)", ok, m.get(3))
 	}
-	if m, ok := storeIndexPostingLookup(snap2, hC); !ok || m.get(4) != 1<<4 {
+	if m, ok := snap2.lookup(hC); !ok || m.get(4) != 1<<4 {
 		t.Fatalf("snap2 hC = (ok=%v, m4=%#x)", ok, m.get(4))
 	}
-	if m, ok := storeIndexPostingLookup(snap2, hD); !ok || m.get(2) != 1<<1 {
+	if m, ok := snap2.lookup(hD); !ok || m.get(2) != 1<<1 {
 		t.Fatalf("snap2 hD = (ok=%v, m2=%#x)", ok, m.get(2))
 	}
 }

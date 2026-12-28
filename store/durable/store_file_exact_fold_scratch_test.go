@@ -18,7 +18,7 @@ func TestPrimaryExactFoldScratchSlotSurvivesGCAndBoundsOversize(t *testing.T) {
 	sc.terms = make([]storeio.IndexTermLeafTerm, 16, 256)
 	sc.keyArena = make([]byte, 64, 4096)
 	sc.keyOffsets = make([]int, 16, 256)
-	putPrimaryExactFoldScratch(sc)
+	sc.release()
 
 	// Force multiple GCs: unlike sync.Pool, the bounded atomic slot must retain
 	// its reusable slabs even under aggressive GOGC.
@@ -41,10 +41,10 @@ func TestPrimaryExactFoldScratchSlotSurvivesGCAndBoundsOversize(t *testing.T) {
 	}
 
 	// Zero-alloc gate on warm get/put cycle.
-	putPrimaryExactFoldScratch(got)
+	got.release()
 	if a := alloctest.PerRun(500, func() {
 		s := getPrimaryExactFoldScratch()
-		putPrimaryExactFoldScratch(s)
+		s.release()
 	}); a != 0 {
 		t.Fatalf("fold scratch get/put allocs = %.2f, want 0", a)
 	}
@@ -53,7 +53,7 @@ func TestPrimaryExactFoldScratchSlotSurvivesGCAndBoundsOversize(t *testing.T) {
 	// other three reusable slabs.
 	sc2 := getPrimaryExactFoldScratch()
 	sc2.postings = make([]storeio.IndexTermLeafPosting, 0, primaryExactFoldPoolMaxPostings+1)
-	putPrimaryExactFoldScratch(sc2)
+	sc2.release()
 
 	sc3 := getPrimaryExactFoldScratch()
 	if sc3.postings != nil {
@@ -63,5 +63,5 @@ func TestPrimaryExactFoldScratchSlotSurvivesGCAndBoundsOversize(t *testing.T) {
 		t.Fatalf("unrelated slabs dropped when only postings exceeded cap: caps=(terms=%d arena=%d offsets=%d)",
 			cap(sc3.terms), cap(sc3.keyArena), cap(sc3.keyOffsets))
 	}
-	putPrimaryExactFoldScratch(sc3)
+	sc3.release()
 }

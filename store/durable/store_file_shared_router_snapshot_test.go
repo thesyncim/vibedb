@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -66,8 +67,23 @@ func TestFilePrimarySharedRouterSnapshotAfterSplitAndUntouchedLeafUpdate(t *test
 	}
 
 	updatedValue := []byte(`{"id":99001,"group":99001,"name":"future row"}`)
-	if created, putErr := collection.Put(untouchedKey, updatedValue); putErr != nil || created {
-		t.Fatalf("untouched-leaf update = created %v, err %v", created, putErr)
+	// Advance a shared handle after the scan has already opened its first
+	// leaf. Every later row must still come from the original generation.
+	at := 0
+	err = oldSnapshot.RangeRaw(func(key, value []byte) error {
+		if at == 0 {
+			if created, putErr := collection.Put(untouchedKey, updatedValue); putErr != nil || created {
+				return fmt.Errorf("untouched-leaf update = created %v, err %v", created, putErr)
+			}
+		}
+		if at >= len(keys) || string(key) != keys[at] || !bytes.Equal(value, values[at]) {
+			return fmt.Errorf("old snapshot row %d = %q/%q", at, key, value)
+		}
+		at++
+		return nil
+	})
+	if err != nil || at != rows {
+		t.Fatalf("old snapshot scan = %d rows, %v", at, err)
 	}
 	sharedRoute, ok := oldRouter.Route(untouchedKey)
 	if !ok {

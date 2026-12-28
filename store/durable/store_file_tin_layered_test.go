@@ -184,7 +184,7 @@ func assertTieAwareRanking(t *testing.T, label string, got []TinHit, full []TinH
 // only the results are pinned.
 func assertLayeredDurableParity(t *testing.T, c *Table, snap *Snapshot, label string, onDisk ...bool) {
 	t.Helper()
-	paths, err := compileSnapshotTinPaths(snap)
+	paths, err := snap.compileTinPaths()
 	if err != nil {
 		t.Fatal(err)
 	}
