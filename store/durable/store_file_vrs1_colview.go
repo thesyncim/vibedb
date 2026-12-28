@@ -42,57 +42,16 @@ type VRS1ColViewScratch struct {
 }
 
 func (sc *VRS1ColViewScratch) prepare(ncols int) {
-	if cap(sc.cols) < ncols {
-		sc.cols = make([]colview.ColView, ncols)
-	} else {
-		sc.cols = sc.cols[:ncols]
-		clear(sc.cols)
-	}
-	if cap(sc.ints) < ncols {
-		sc.ints = make([][]int64, ncols)
-	} else {
-		sc.ints = sc.ints[:ncols]
-	}
-	if cap(sc.floats) < ncols {
-		sc.floats = make([][]float64, ncols)
-	} else {
-		sc.floats = sc.floats[:ncols]
-	}
-	if cap(sc.bools) < ncols {
-		sc.bools = make([][]bool, ncols)
-	} else {
-		sc.bools = sc.bools[:ncols]
-	}
-	if cap(sc.uuids) < ncols {
-		sc.uuids = make([][][16]byte, ncols)
-	} else {
-		sc.uuids = sc.uuids[:ncols]
-	}
-	if cap(sc.textArenas) < ncols {
-		sc.textArenas = make([][]byte, ncols)
-	} else {
-		sc.textArenas = sc.textArenas[:ncols]
-	}
-	if cap(sc.textSpans) < ncols {
-		sc.textSpans = make([][][]byte, ncols)
-	} else {
-		sc.textSpans = sc.textSpans[:ncols]
-	}
-	if cap(sc.dictCodes) < ncols {
-		sc.dictCodes = make([][]uint32, ncols)
-	} else {
-		sc.dictCodes = sc.dictCodes[:ncols]
-	}
-	if cap(sc.nullBytes) < ncols {
-		sc.nullBytes = make([][]byte, ncols)
-	} else {
-		sc.nullBytes = sc.nullBytes[:ncols]
-	}
-	if cap(sc.nullWords) < ncols {
-		sc.nullWords = make([][]uint64, ncols)
-	} else {
-		sc.nullWords = sc.nullWords[:ncols]
-	}
+	sc.cols = growSliceClear(sc.cols, ncols)
+	sc.ints = growSliceLen(sc.ints, ncols)
+	sc.floats = growSliceLen(sc.floats, ncols)
+	sc.bools = growSliceLen(sc.bools, ncols)
+	sc.uuids = growSliceLen(sc.uuids, ncols)
+	sc.textArenas = growSliceLen(sc.textArenas, ncols)
+	sc.textSpans = growSliceLen(sc.textSpans, ncols)
+	sc.dictCodes = growSliceLen(sc.dictCodes, ncols)
+	sc.nullBytes = growSliceLen(sc.nullBytes, ncols)
+	sc.nullWords = growSliceLen(sc.nullWords, ncols)
 }
 
 func packNullBytesToUint64Into(dst []uint64, src []byte, rows int) []uint64 {

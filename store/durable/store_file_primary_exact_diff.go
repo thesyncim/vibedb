@@ -136,6 +136,88 @@ func (d *exactDiffCost) add(o exactDiffCost) {
 	d.termBytes += o.termBytes
 }
 
+func exactDiffQMask(d0, d1, d2, d3 uint64, cost *exactDiffCost) uint8 {
+	var qMask uint8
+	if d0 != 0 {
+		qMask |= 1
+		cost.termRecords++
+	}
+	if d1 != 0 {
+		qMask |= 2
+		cost.termRecords++
+	}
+	if d2 != 0 {
+		qMask |= 4
+		cost.termRecords++
+	}
+	if d3 != 0 {
+		qMask |= 8
+		cost.termRecords++
+	}
+	return qMask
+}
+
+func exactDiffCountWords(m [4]uint64) int {
+	n := 0
+	for q := range 4 {
+		if m[q] != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func exactDiffUnseenBase(seen []uint64, baseLen int, fn func(baseID uint16)) {
+	for w, used := range seen {
+		rem := ^used
+		if w == len(seen)-1 {
+			if tail := uint(baseLen & 63); tail != 0 {
+				rem &= (uint64(1) << tail) - 1
+			}
+		}
+		for rem != 0 {
+			bit := bits.TrailingZeros64(rem)
+			rem &= rem - 1
+			fn(uint16(w<<6 + bit))
+		}
+	}
+}
+
+func exactContribLookupBase(base exactBucketIndexContribution, final exactBucketIndexContribution, id int, termBytes []byte) (uint16, bool) {
+	if len(base.masks) == 0 {
+		return 0, false
+	}
+	var h uint64
+	if id < len(final.hashes) {
+		h = final.hashes[id]
+	} else {
+		h = exactContribHash(termBytes)
+	}
+	return base.lookupIDHash(termBytes, h)
+}
+
+func (c *Table) emitExactDiffTermQuadrants(
+	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
+	indexID uint32, termBytes []byte,
+	bucket storeio.BucketID, generation uint64,
+	qMask uint8, finalMasks [4]uint64,
+) bool {
+	chainHash := primaryExactTermChainHash(
+		storeio.IndexTermRouteHash(c.storeID, termBytes), indexID,
+	)
+	for ; qMask != 0; qMask &= qMask - 1 {
+		quadrant := uint32(bits.TrailingZeros8(qMask))
+		tileID := uint32(bucket)<<2 | quadrant
+		if !c.emitPrimaryExactTermRecord(
+			epoch, prepared, chainHash, indexID, termBytes,
+			tileID, generation, finalMasks[quadrant],
+		) {
+			return false
+		}
+	}
+	return true
+}
+
 // countExactContributionDiff tallies the absolute records publishing the
 // base→final bucket change needs: one per changed live word and per changed
 // (term, tile) pair, with the union terms/tiles/bytes bounding new entries.
@@ -167,85 +249,29 @@ func countExactContributionDiff(
 			cost.termBytes += len(termBytes)
 			finalMasks := finalContrib.masks[finalID]
 			var baseMasks [4]uint64
-			if baseLen > 0 {
-				var h uint64
-				if finalID < len(finalContrib.hashes) {
-					h = finalContrib.hashes[finalID]
-				} else {
-					h = exactContribHash(termBytes)
-				}
-				if baseID, ok := baseContrib.lookupIDHash(termBytes, h); ok {
-					seen[baseID>>6] |= uint64(1) << uint(baseID&63)
-					baseMasks = baseContrib.masks[baseID]
-				}
+			if baseID, ok := exactContribLookupBase(baseContrib, finalContrib, finalID, termBytes); ok {
+				seen[baseID>>6] |= uint64(1) << uint(baseID&63)
+				baseMasks = baseContrib.masks[baseID]
 			}
-			d0 := finalMasks[0] ^ baseMasks[0]
-			d1 := finalMasks[1] ^ baseMasks[1]
-			d2 := finalMasks[2] ^ baseMasks[2]
-			d3 := finalMasks[3] ^ baseMasks[3]
-			if (d0 | d1 | d2 | d3) != 0 {
-				if d0 != 0 {
-					cost.termRecords++
-				}
-				if d1 != 0 {
-					cost.termRecords++
-				}
-				if d2 != 0 {
-					cost.termRecords++
-				}
-				if d3 != 0 {
-					cost.termRecords++
-				}
-			}
+			cost.termRecords += exactDiffCountWords([4]uint64{
+				finalMasks[0] ^ baseMasks[0],
+				finalMasks[1] ^ baseMasks[1],
+				finalMasks[2] ^ baseMasks[2],
+				finalMasks[3] ^ baseMasks[3],
+			})
 		}
-		for w, used := range seen {
-			rem := ^used
-			if w == len(seen)-1 {
-				if tail := uint(baseLen & 63); tail != 0 {
-					rem &= (uint64(1) << tail) - 1
-				}
-			}
-			for rem != 0 {
-				bit := bits.TrailingZeros64(rem)
-				rem &= rem - 1
-				baseID := uint16(w<<6 + bit)
-				termBytes := baseContrib.termBytes(baseID)
-				cost.terms++
-				cost.termBytes += len(termBytes)
-				bm := baseContrib.masks[baseID]
-				if bm[0] != 0 {
-					cost.termRecords++
-				}
-				if bm[1] != 0 {
-					cost.termRecords++
-				}
-				if bm[2] != 0 {
-					cost.termRecords++
-				}
-				if bm[3] != 0 {
-					cost.termRecords++
-				}
-			}
-		}
+		exactDiffUnseenBase(seen, baseLen, func(baseID uint16) {
+			cost.terms++
+			cost.termBytes += len(baseContrib.termBytes(baseID))
+			cost.termRecords += exactDiffCountWords(baseContrib.masks[baseID])
+		})
 	}
 	for indexID := len(finalByIndex); indexID < len(baseByIndex); indexID++ {
 		baseContrib := baseByIndex[indexID]
 		for baseID := range baseContrib.masks {
 			cost.terms++
 			cost.termBytes += len(baseContrib.termBytes(uint16(baseID)))
-			bm := baseContrib.masks[baseID]
-			if bm[0] != 0 {
-				cost.termRecords++
-			}
-			if bm[1] != 0 {
-				cost.termRecords++
-			}
-			if bm[2] != 0 {
-				cost.termRecords++
-			}
-			if bm[3] != 0 {
-				cost.termRecords++
-			}
+			cost.termRecords += exactDiffCountWords(baseContrib.masks[baseID])
 		}
 	}
 	return cost
@@ -388,71 +414,22 @@ func (c *Table) preparePrimaryExactBucketDiff(
 					bm = baseContrib.masks[baseID]
 				}
 			}
-			d0 := fm[0] ^ bm[0]
-			d1 := fm[1] ^ bm[1]
-			d2 := fm[2] ^ bm[2]
-			d3 := fm[3] ^ bm[3]
-			if (d0 | d1 | d2 | d3) != 0 {
-				var qMask uint8
-				if d0 != 0 {
-					qMask |= 1
-					cost.termRecords++
-				}
-				if d1 != 0 {
-					qMask |= 2
-					cost.termRecords++
-				}
-				if d2 != 0 {
-					qMask |= 4
-					cost.termRecords++
-				}
-				if d3 != 0 {
-					qMask |= 8
-					cost.termRecords++
-				}
+			if qMask := exactDiffQMask(fm[0]^bm[0], fm[1]^bm[1], fm[2]^bm[2], fm[3]^bm[3], &cost); qMask != 0 {
 				entries = append(entries, exactDiffEntry{
 					ref: uint32(finalID), qMask: qMask, finalMasks: fm,
 				})
 			}
 		}
-		for w, used := range seen {
-			rem := ^used
-			if w == len(seen)-1 {
-				if tail := uint(baseLen & 63); tail != 0 {
-					rem &= (uint64(1) << tail) - 1
-				}
+		exactDiffUnseenBase(seen, baseLen, func(baseID uint16) {
+			cost.terms++
+			cost.termBytes += len(baseContrib.termBytes(baseID))
+			bm := baseContrib.masks[baseID]
+			if qMask := exactDiffQMask(bm[0], bm[1], bm[2], bm[3], &cost); qMask != 0 {
+				entries = append(entries, exactDiffEntry{
+					ref: (1 << 16) | uint32(baseID), qMask: qMask,
+				})
 			}
-			for rem != 0 {
-				bit := bits.TrailingZeros64(rem)
-				rem &= rem - 1
-				baseID := uint16(w<<6 + bit)
-				cost.terms++
-				cost.termBytes += len(baseContrib.termBytes(baseID))
-				bm := baseContrib.masks[baseID]
-				var qMask uint8
-				if bm[0] != 0 {
-					qMask |= 1
-					cost.termRecords++
-				}
-				if bm[1] != 0 {
-					qMask |= 2
-					cost.termRecords++
-				}
-				if bm[2] != 0 {
-					qMask |= 4
-					cost.termRecords++
-				}
-				if bm[3] != 0 {
-					qMask |= 8
-					cost.termRecords++
-				}
-				if qMask != 0 {
-					entries = append(entries, exactDiffEntry{
-						ref: (1 << 16) | uint32(baseID), qMask: qMask,
-					})
-				}
-			}
-		}
+		})
 		ws.seenBase = seen[:0]
 		ws.indexRanges[indexID] = [2]int{start, len(entries)}
 	}
@@ -463,24 +440,7 @@ func (c *Table) preparePrimaryExactBucketDiff(
 			cost.terms++
 			cost.termBytes += len(baseContrib.termBytes(uint16(baseID)))
 			bm := baseContrib.masks[baseID]
-			var qMask uint8
-			if bm[0] != 0 {
-				qMask |= 1
-				cost.termRecords++
-			}
-			if bm[1] != 0 {
-				qMask |= 2
-				cost.termRecords++
-			}
-			if bm[2] != 0 {
-				qMask |= 4
-				cost.termRecords++
-			}
-			if bm[3] != 0 {
-				qMask |= 8
-				cost.termRecords++
-			}
-			if qMask != 0 {
+			if qMask := exactDiffQMask(bm[0], bm[1], bm[2], bm[3], &cost); qMask != 0 {
 				entries = append(entries, exactDiffEntry{
 					ref: (1 << 16) | uint32(baseID), qMask: qMask,
 				})
@@ -531,20 +491,11 @@ func (c *Table) preparePrimaryExactBucketDiff(
 		}
 		for i := range changed {
 			entry := &changed[i]
-			termBytes := refBytes(entry.ref)
-			chainHash := primaryExactTermChainHash(
-				storeio.IndexTermRouteHash(c.storeID, termBytes),
-				uint32(indexID),
-			)
-			for qMask := entry.qMask; qMask != 0; qMask &= qMask - 1 {
-				quadrant := uint32(bits.TrailingZeros8(qMask))
-				tileID := uint32(bucket)<<2 | quadrant
-				if !c.emitPrimaryExactTermRecord(
-					epoch, prepared, chainHash, uint32(indexID), termBytes,
-					tileID, generation, entry.finalMasks[quadrant],
-				) {
-					return false, checkpoint, nil
-				}
+			if !c.emitExactDiffTermQuadrants(
+				epoch, prepared, uint32(indexID), refBytes(entry.ref),
+				bucket, generation, entry.qMask, entry.finalMasks,
+			) {
+				return false, checkpoint, nil
 			}
 		}
 	}

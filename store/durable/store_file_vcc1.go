@@ -272,63 +272,7 @@ func (s *Snapshot) readVCCIntCol(path string, sc *ColumnBlockScratch) (vals []in
 			if !supported {
 				return nil
 			}
-			cb := &cols[0]
-			switch cb.Kind {
-			case storeio.ColumnBlockMissing:
-				for range rows {
-					vals = append(vals, 0)
-					valid = append(valid, false)
-				}
-			case storeio.ColumnBlockInts:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals = append(vals, 0)
-						valid = append(valid, false)
-						continue
-					}
-					vals = append(vals, cb.Ints[vi])
-					valid = append(valid, true)
-					vi++
-				}
-			case storeio.ColumnBlockDict:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals = append(vals, 0)
-						valid = append(valid, false)
-						continue
-					}
-					v, ok, isNull := parseStrictCanonicalInt64(cb.Entries[cb.Codes[vi]])
-					vi++
-					if !ok {
-						supported = false
-						return nil
-					}
-					vals = append(vals, v)
-					valid = append(valid, !isNull)
-				}
-			case storeio.ColumnBlockJSON:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals = append(vals, 0)
-						valid = append(valid, false)
-						continue
-					}
-					sp := cb.Spans[vi]
-					vi++
-					v, ok, isNull := parseStrictCanonicalInt64(cb.Data[sp.Start:sp.End])
-					if !ok {
-						supported = false
-						return nil
-					}
-					vals = append(vals, v)
-					valid = append(valid, !isNull)
-				}
-			default:
-				supported = false
-			}
+			vals, valid, supported = appendSidecarIntBlock(vals, valid, &cols[0], rows)
 			return nil
 		},
 		func([]byte) error {
@@ -449,43 +393,18 @@ func AppendTableVCC1Into(dst []byte, idx *TableVCC1Index) []byte {
 		return dst
 	}
 	start := len(dst)
-	var hdr [tableVCCHdrLen]byte
-	hdr[0], hdr[1], hdr[2], hdr[3] = tableVCCMagic0, tableVCCMagic1, tableVCCMagic2, tableVCCMagic3
-	hdr[4] = tableVCCVer
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(idx.Deltas)))
-	binary.LittleEndian.PutUint16(hdr[8:10], uint16(len(idx.FDs)))
-	copy(hdr[12:28], idx.Identity.StoreID[:])
-	binary.LittleEndian.PutUint64(hdr[28:36], idx.Identity.Generation)
-	binary.LittleEndian.PutUint64(hdr[36:44], idx.Identity.PrimaryRoot.Offset)
-	binary.LittleEndian.PutUint64(hdr[44:52], idx.Identity.PrimaryRoot.LogicalID)
-	binary.LittleEndian.PutUint64(hdr[52:60], idx.Identity.PrimaryRoot.Generation)
-	binary.LittleEndian.PutUint32(hdr[60:64], idx.Identity.PrimaryRoot.Length)
-	hdr[64] = byte(idx.Identity.PrimaryRoot.Kind)
-	binary.LittleEndian.PutUint64(hdr[68:76], idx.Identity.FileEnd)
-	binary.LittleEndian.PutUint64(hdr[76:84], idx.RowCount)
-	dst = append(dst, hdr[:]...)
-
+	dst = appendSidecarIdentityHeader(
+		dst, [4]byte{tableVCCMagic0, tableVCCMagic1, tableVCCMagic2, tableVCCMagic3},
+		tableVCCVer, uint16(len(idx.Deltas)), true, uint16(len(idx.FDs)), idx.Identity, idx.RowCount,
+	)
 	for i := range idx.Deltas {
 		d := &idx.Deltas[i]
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(d.ColA)))
-		dst = append(dst, d.ColA...)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(d.ColB)))
-		dst = append(dst, d.ColB...)
-		if d.Supported {
-			dst = append(dst, 1)
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(d.raw)))
-			dst = append(dst, d.raw...)
-		} else {
-			dst = append(dst, 0)
-			dst = binary.LittleEndian.AppendUint32(dst, 0)
-		}
+		dst = appendSidecarStr(appendSidecarStr(dst, d.ColA), d.ColB)
+		dst = appendSidecarOptionalBlob(dst, d.Supported, d.raw)
 	}
 	for i := range idx.FDs {
 		f := &idx.FDs[i]
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(f.ColA)))
-		dst = append(dst, f.ColA...)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(f.ColB)))
-		dst = append(dst, f.ColB...)
+		dst = appendSidecarStr(appendSidecarStr(dst, f.ColA), f.ColB)
 		if f.Supported {
 			dst = append(dst, 1)
 			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(f.rawDictA)))
@@ -498,86 +417,45 @@ func AppendTableVCC1Into(dst []byte, idx *TableVCC1Index) []byte {
 			dst = binary.LittleEndian.AppendUint32(dst, 0)
 		}
 	}
-	crc := storeio.PageChecksum(dst[start:])
-	return binary.LittleEndian.AppendUint32(dst, crc)
+	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
 // DecodeTableVCC1Into validates a TVC1 block fail-closed into dst.
 func DecodeTableVCC1Into(raw []byte, dst *TableVCC1Index) error {
-	if dst == nil || len(raw) < tableVCCHdrLen+tableVCCCRCLen {
+	if dst == nil {
 		return ErrTableVCCCorrupt
 	}
-	if raw[0] != tableVCCMagic0 || raw[1] != tableVCCMagic1 || raw[2] != tableVCCMagic2 || raw[3] != tableVCCMagic3 || raw[4] != tableVCCVer {
-		return ErrTableVCCCorrupt
+	nDeltas16, nFDs16, id, rowCount, pos, end, err := decodeSidecarIdentityHeader(
+		raw, [4]byte{tableVCCMagic0, tableVCCMagic1, tableVCCMagic2, tableVCCMagic3},
+		tableVCCVer, true, ErrTableVCCCorrupt,
+	)
+	if err != nil {
+		return err
 	}
-	if raw[5] != 0 || raw[10] != 0 || raw[11] != 0 || raw[65] != 0 || raw[66] != 0 || raw[67] != 0 {
-		return ErrTableVCCCorrupt
-	}
-	end := len(raw) - tableVCCCRCLen
-	if storeio.PageChecksum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
-		return ErrTableVCCCorrupt
-	}
-
-	nDeltas := int(binary.LittleEndian.Uint16(raw[6:8]))
-	nFDs := int(binary.LittleEndian.Uint16(raw[8:10]))
-	var id SnapshotIdentity
-	copy(id.StoreID[:], raw[12:28])
-	id.Generation = binary.LittleEndian.Uint64(raw[28:36])
-	id.PrimaryRoot = storeio.PageRef{
-		Offset:     binary.LittleEndian.Uint64(raw[36:44]),
-		LogicalID:  binary.LittleEndian.Uint64(raw[44:52]),
-		Generation: binary.LittleEndian.Uint64(raw[52:60]),
-		Length:     binary.LittleEndian.Uint32(raw[60:64]),
-		Kind:       storeio.PageKind(raw[64]),
-	}
-	id.FileEnd = binary.LittleEndian.Uint64(raw[68:76])
-	rowCount := binary.LittleEndian.Uint64(raw[76:84])
-
-	pos := tableVCCHdrLen
-	readStr := func() (string, bool) {
-		if pos+2 > end {
-			return "", false
-		}
-		l := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
-		pos += 2
-		if pos+l > end {
-			return "", false
-		}
-		s := string(raw[pos : pos+l])
-		pos += l
-		return s, true
-	}
-
-	deltas := make([]TableVCCDeltaEntry, nDeltas)
-	for i := range nDeltas {
-		ca, ok := readStr()
+	deltas := make([]TableVCCDeltaEntry, int(nDeltas16))
+	for i := range deltas {
+		ca, p, ok := decodeSidecarStr(raw, pos, end)
 		if !ok {
 			return ErrTableVCCCorrupt
 		}
-		cb, ok := readStr()
-		if !ok {
+		cb, p, ok := decodeSidecarStr(raw, p, end)
+		if !ok || end-p < 1 {
 			return ErrTableVCCCorrupt
 		}
-		if pos+5 > end {
+		sup := raw[p]
+		cRaw, p, ok := decodeSidecarBlob(raw, p+1, end)
+		if !ok || sup > 1 {
 			return ErrTableVCCCorrupt
 		}
-		sup := raw[pos]
-		pos++
-		bLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
-		pos += 4
-		if (sup != 0 && sup != 1) || pos+bLen > end {
-			return ErrTableVCCCorrupt
-		}
+		pos = p
 		d := &deltas[i]
 		d.ColA, d.ColB = ca, cb
 		if sup == 0 {
-			if bLen != 0 {
+			if len(cRaw) != 0 {
 				return ErrTableVCCCorrupt
 			}
 			continue
 		}
-		cRaw := raw[pos : pos+bLen]
-		pos += bLen
 		if err := storeio.OpenVCD1Into(cRaw, &d.view); err != nil || uint64(d.view.Rows()) != rowCount {
 			return ErrTableVCCCorrupt
 		}
@@ -585,39 +463,30 @@ func DecodeTableVCC1Into(raw []byte, dst *TableVCC1Index) error {
 		d.Supported = true
 	}
 
-	fds := make([]TableVCCFDEntry, nFDs)
-	for i := range nFDs {
-		ca, ok := readStr()
+	fds := make([]TableVCCFDEntry, int(nFDs16))
+	for i := range fds {
+		ca, p, ok := decodeSidecarStr(raw, pos, end)
 		if !ok {
 			return ErrTableVCCCorrupt
 		}
-		cb, ok := readStr()
+		cb, p, ok := decodeSidecarStr(raw, p, end)
+		if !ok || end-p < 1 {
+			return ErrTableVCCCorrupt
+		}
+		sup := raw[p]
+		aRaw, p, ok := decodeSidecarBlob(raw, p+1, end)
 		if !ok {
 			return ErrTableVCCCorrupt
 		}
-		if pos+9 > end {
+		fRaw, p, ok := decodeSidecarBlob(raw, p, end)
+		if !ok || sup > 1 {
 			return ErrTableVCCCorrupt
 		}
-		sup := raw[pos]
-		pos++
-		aLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
-		pos += 4
-		if pos+aLen+4 > end {
-			return ErrTableVCCCorrupt
-		}
-		aRaw := raw[pos : pos+aLen]
-		pos += aLen
-		fLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
-		pos += 4
-		if (sup != 0 && sup != 1) || pos+fLen > end {
-			return ErrTableVCCCorrupt
-		}
-		fRaw := raw[pos : pos+fLen]
-		pos += fLen
+		pos = p
 		f := &fds[i]
 		f.ColA, f.ColB = ca, cb
 		if sup == 0 {
-			if aLen != 0 || fLen != 0 {
+			if len(aRaw) != 0 || len(fRaw) != 0 {
 				return ErrTableVCCCorrupt
 			}
 			continue

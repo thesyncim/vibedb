@@ -488,15 +488,14 @@ func (c *Table) preparePrimaryBatchConditionalLocked(
 // live window already occupies the overlay) or build one fresh foreground
 // epoch from the final images of all touched buckets. Publication stays
 // atomic and no background or offline maintenance is required.
-func (c *Table) preparePrimaryBatchExact(
-	state *fileStoreState, generation uint64,
-) (primaryExactPrepared, error) {
+func (c *Table) preparePrimaryBatchExactLeaves(
+	state *fileStoreState, generation uint64, freshMask uint64, allowCheckpointOnDiff bool,
+) (prepared primaryExactPrepared, pressure, stablePressure, checkpointDiff bool, err error) {
 	epoch := c.primaryEpoch
 	if epoch == nil {
-		return primaryExactPrepared{}, nil
+		return primaryExactPrepared{}, false, false, false, nil
 	}
-	certifiedReplay := c.journalReplaying && c.primaryUniqueReplayValidated
-	prepared := primaryExactPrepared{
+	prepared = primaryExactPrepared{
 		active:         true,
 		gen:            generation,
 		termLinks:      c.exactTermLinkScratch[:0],
@@ -509,8 +508,6 @@ func (c *Table) preparePrimaryBatchExact(
 		NextLogicalID:     c.batchPrimaryNextLogicalID,
 		AllocationQuantum: state.root.PageSize,
 	}
-	pressure := false
-	stablePressure := false
 	for i := range c.batchPrimaryLeaves {
 		leaf := &c.batchPrimaryLeaves[i]
 		if leaf.skip {
@@ -531,11 +528,11 @@ func (c *Table) preparePrimaryBatchExact(
 					)
 					if resolveErr != nil {
 						c.unwindPrimaryExactPrepared(&prepared)
-						return primaryExactPrepared{}, resolveErr
+						return primaryExactPrepared{}, false, false, false, resolveErr
 					}
 					if !found {
 						c.unwindPrimaryExactPrepared(&prepared)
-						return primaryExactPrepared{}, storeio.ErrPrimaryExactIndexCorrupt
+						return primaryExactPrepared{}, false, false, false, storeio.ErrPrimaryExactIndexCorrupt
 					}
 					c.overflowValueScratch = resolved
 					oldRaw = resolved
@@ -547,39 +544,26 @@ func (c *Table) preparePrimaryBatchExact(
 				)
 				if deltaErr != nil {
 					c.unwindPrimaryExactPrepared(&prepared)
-					return primaryExactPrepared{}, deltaErr
+					return primaryExactPrepared{}, false, false, false, deltaErr
 				}
 				if !ok {
-					pressure = true
-					stablePressure = true
-					break
+					c.unwindPrimaryExactPrepared(&prepared)
+					return primaryExactPrepared{}, true, true, false, nil
 				}
-			}
-			if pressure {
-				break
 			}
 			continue
 		}
 		image := c.batchPrimaryLeafArena[leaf.imageOffset : leaf.imageOffset+leaf.imageLength]
-		var ok bool
-		var err error
-		if len(leaf.basePage) != 0 {
-			// Slot-rewriting batch with the base page retained: publish
-			// records only for changed pairs instead of a whole-bucket
-			// rebase.
-			var checkpoint bool
+		var ok, checkpoint bool
+		if freshMask&(uint64(1)<<uint(i)) != 0 {
+			ok, checkpoint, err = c.preparePrimaryExactNewBucket(
+				epoch, &prepared, image, leaf.resident.Bucket, generation, bounds,
+			)
+		} else if len(leaf.basePage) != 0 {
 			ok, checkpoint, err = c.preparePrimaryExactBucketDiff(
 				epoch, &prepared, leaf.basePage, image,
 				leaf.resident.Bucket, generation, bounds,
 			)
-			if err == nil && !ok && checkpoint {
-				// The diff fits a drained window: fold the window with a
-				// checkpoint and retry the batch instead of rebuilding.
-				// The retry re-derives from the checkpoint's fresh epoch,
-				// so the same emission is guaranteed room.
-				c.unwindPrimaryExactPrepared(&prepared)
-				return primaryExactPrepared{}, errPrimaryBatchExactCheckpointRequired
-			}
 		} else {
 			ok, err = c.preparePrimaryExactRebase(
 				epoch, &prepared, image, leaf.resident.Bucket,
@@ -588,23 +572,41 @@ func (c *Table) preparePrimaryBatchExact(
 		}
 		if err != nil {
 			c.unwindPrimaryExactPrepared(&prepared)
-			return primaryExactPrepared{}, err
+			return primaryExactPrepared{}, false, false, false, err
 		}
 		if !ok {
-			pressure = true
-			break
+			c.unwindPrimaryExactPrepared(&prepared)
+			return primaryExactPrepared{}, true, false, checkpoint && allowCheckpointOnDiff, nil
 		}
 	}
-	// Slot-stable batches, including indexed-field updates, publish overlay
-	// records. The checkpoint dirty-fold re-encodes only those terms; a full
-	// structural rebuild here was rewriting every leaf on every Update.
+	return prepared, false, false, false, nil
+}
+
+func (c *Table) preparePrimaryBatchExact(
+	state *fileStoreState, generation uint64,
+) (primaryExactPrepared, error) {
+	if c.primaryEpoch == nil {
+		return primaryExactPrepared{}, nil
+	}
+	certifiedReplay := c.journalReplaying && c.primaryUniqueReplayValidated
+	prepared, pressure, stablePressure, checkpointDiff, err :=
+		c.preparePrimaryBatchExactLeaves(state, generation, 0, true)
+	if err != nil {
+		return primaryExactPrepared{}, err
+	}
+	if checkpointDiff {
+		return primaryExactPrepared{}, errPrimaryBatchExactCheckpointRequired
+	}
 	if !pressure {
 		return prepared, nil
 	}
-
-	c.unwindPrimaryExactPrepared(&prepared)
-	if stablePressure && (certifiedReplay || !epoch.overlayEmpty()) {
+	if stablePressure && (certifiedReplay || !c.primaryEpoch.overlayEmpty()) {
 		return primaryExactPrepared{}, errPrimaryBatchExactCheckpointRequired
+	}
+	bounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           c.batchPrimaryFileEnd,
+		NextLogicalID:     c.batchPrimaryNextLogicalID,
+		AllocationQuantum: state.root.PageSize,
 	}
 	c.primaryExactStructuralRebuilds.Add(1)
 	c.resetStructuralExactLocked()

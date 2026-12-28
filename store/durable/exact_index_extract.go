@@ -21,11 +21,6 @@ func (s *ExactExtractScratch) RawValue(col int) vibejson.RawValue {
 	return s.vals[col]
 }
 
-// PresentMask returns the 64-bit mask of leaf columns present in the last document.
-func (s *ExactExtractScratch) PresentMask() uint64 {
-	return s.presentMask
-}
-
 // ExtractFieldsInto extracts all unique indexed leaf JSON values in a single
 // recursive trie pass over raw (supporting top-level and nested paths, RFC 6901
 // escapes, JSON-escaped object keys, and canonical array indices).
@@ -69,13 +64,37 @@ func (p *ExactIndexPlan) ExtractFieldsInto(raw []byte, sc *ExactExtractScratch) 
 	return sc.presentMask, nil
 }
 
+func (p *ExactIndexPlan) extractChildValue(raw []byte, pos int, childIdx int32, depth int, sc *ExactExtractScratch) (int, error) {
+	if childIdx < 0 {
+		return skipJSONValue(raw, pos, depth+1)
+	}
+	child := &p.trieNodes[childIdx]
+	vStart := pos
+	var err error
+	if child.edgeCount > 0 && raw[pos] == '{' {
+		pos, err = p.extractObject(raw, pos, childIdx, depth+1, sc)
+	} else if child.edgeCount > 0 && raw[pos] == '[' {
+		pos, err = p.extractArray(raw, pos, childIdx, depth+1, sc)
+	} else {
+		pos, err = skipJSONValue(raw, pos, depth+1)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if child.leafCol >= 0 {
+		col := uint(child.leafCol)
+		sc.vals[col] = vibejson.RawValue{Src: raw[vStart:pos]}
+		sc.presentMask |= uint64(1) << col
+	}
+	return pos, nil
+}
+
 func (p *ExactIndexPlan) extractObject(raw []byte, pos int, nodeIdx int32, depth int, sc *ExactExtractScratch) (int, error) {
 	if depth >= MaxExactTrieDepth {
 		return 0, ErrExactPlanMalformedJSON
 	}
 	node := &p.trieNodes[nodeIdx]
-	pos++ // skip '{'
-	pos = skipJSONWS(raw, pos)
+	pos = skipJSONWS(raw, pos+1)
 	if pos >= len(raw) {
 		return 0, ErrExactPlanMalformedJSON
 	}
@@ -98,8 +117,6 @@ func (p *ExactIndexPlan) extractObject(raw []byte, pos int, nodeIdx int32, depth
 		if pos >= len(raw) {
 			return 0, ErrExactPlanMalformedJSON
 		}
-
-		// Match keyBytes against current trie node's static outgoing edges.
 		childIdx := int32(-1)
 		if node.lenMask&exactTokLenBit(len(keyBytes)) != 0 {
 			if node.hashMask != 0 {
@@ -110,51 +127,26 @@ func (p *ExactIndexPlan) extractObject(raw []byte, pos int, nodeIdx int32, depth
 						break
 					}
 					e := &p.trieEdges[entry-1]
-					tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
-					if bytes.Equal(tok, keyBytes) {
+					if bytes.Equal(p.tokenArena[e.tokOff:e.tokOff+e.tokLen], keyBytes) {
 						childIdx = e.child
 						break
 					}
 					slot = (slot + 1) & node.hashMask
 				}
 			} else {
-				endEdge := node.edgeStart + node.edgeCount
-				for ei := node.edgeStart; ei < endEdge; ei++ {
+				for ei := node.edgeStart; ei < node.edgeStart+node.edgeCount; ei++ {
 					e := &p.trieEdges[ei]
-					tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
-					if bytes.Equal(tok, keyBytes) {
+					if bytes.Equal(p.tokenArena[e.tokOff:e.tokOff+e.tokLen], keyBytes) {
 						childIdx = e.child
 						break
 					}
 				}
 			}
 		}
-
-		if childIdx < 0 {
-			pos, err = skipJSONValue(raw, pos, depth+1)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			child := &p.trieNodes[childIdx]
-			vStart := pos
-			if child.edgeCount > 0 && raw[pos] == '{' {
-				pos, err = p.extractObject(raw, pos, childIdx, depth+1, sc)
-			} else if child.edgeCount > 0 && raw[pos] == '[' {
-				pos, err = p.extractArray(raw, pos, childIdx, depth+1, sc)
-			} else {
-				pos, err = skipJSONValue(raw, pos, depth+1)
-			}
-			if err != nil {
-				return 0, err
-			}
-			if child.leafCol >= 0 {
-				col := uint(child.leafCol)
-				sc.vals[col] = vibejson.RawValue{Src: raw[vStart:pos]}
-				sc.presentMask |= uint64(1) << col
-			}
+		pos, err = p.extractChildValue(raw, pos, childIdx, depth, sc)
+		if err != nil {
+			return 0, err
 		}
-
 		pos = skipJSONWS(raw, pos)
 		if pos >= len(raw) {
 			return 0, ErrExactPlanMalformedJSON
@@ -175,8 +167,7 @@ func (p *ExactIndexPlan) extractArray(raw []byte, pos int, nodeIdx int32, depth 
 		return 0, ErrExactPlanMalformedJSON
 	}
 	node := &p.trieNodes[nodeIdx]
-	pos++ // skip '['
-	pos = skipJSONWS(raw, pos)
+	pos = skipJSONWS(raw, pos+1)
 	if pos >= len(raw) {
 		return 0, ErrExactPlanMalformedJSON
 	}
@@ -194,29 +185,9 @@ func (p *ExactIndexPlan) extractArray(raw []byte, pos int, nodeIdx int32, depth 
 			}
 		}
 		var err error
-		if childIdx < 0 {
-			pos, err = skipJSONValue(raw, pos, depth+1)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			child := &p.trieNodes[childIdx]
-			vStart := pos
-			if child.edgeCount > 0 && raw[pos] == '{' {
-				pos, err = p.extractObject(raw, pos, childIdx, depth+1, sc)
-			} else if child.edgeCount > 0 && raw[pos] == '[' {
-				pos, err = p.extractArray(raw, pos, childIdx, depth+1, sc)
-			} else {
-				pos, err = skipJSONValue(raw, pos, depth+1)
-			}
-			if err != nil {
-				return 0, err
-			}
-			if child.leafCol >= 0 {
-				col := uint(child.leafCol)
-				sc.vals[col] = vibejson.RawValue{Src: raw[vStart:pos]}
-				sc.presentMask |= uint64(1) << col
-			}
+		pos, err = p.extractChildValue(raw, pos, childIdx, depth, sc)
+		if err != nil {
+			return 0, err
 		}
 		arrIdx++
 		pos = skipJSONWS(raw, pos)

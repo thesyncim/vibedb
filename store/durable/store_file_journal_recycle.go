@@ -141,6 +141,32 @@ func (c *Table) finishRecoveryJournalRecycleLocked(
 // entries fits before prepare appends. Capacity shortfalls take the ordinary
 // pressure-checkpoint path and are not persistence poisons. A bypassed sync
 // lane appends no conditional record either, so it needs no room.
+func (c *Table) tryFitConditionalJournalBatchLocked(
+	entries []storeio.RecoveryBatchEntry,
+) (bool, error) {
+	plan, err := c.journal.PrepareConditionalBatch(entries)
+	if err != nil {
+		return false, err
+	}
+	if c.journal.PreparedBatchFitsAllocated(plan) {
+		return true, nil
+	}
+	if c.journal.PreparedBatchFits(plan) {
+		if err := c.journal.EnsureAdaptiveCapacityForBatch(
+			plan, c.journalPowerSafe,
+		); err != nil {
+			return false, err
+		}
+		if c.journal.PreparedBatchFitsAllocated(plan) {
+			return true, nil
+		}
+	}
+	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
+		return false, err
+	}
+	return c.journal.PreparedBatchFitsAllocated(plan), nil
+}
+
 func (c *Table) ensurePrimaryBatchConditionalJournalRoom(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
@@ -150,64 +176,25 @@ func (c *Table) ensurePrimaryBatchConditionalJournalRoom(
 	if c.checkpointGroup.Load() != nil {
 		return c.ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(entries)
 	}
-	plan, err := c.journal.PrepareConditionalBatch(entries)
-	if err != nil {
+	if fits, err := c.tryFitConditionalJournalBatchLocked(entries); err != nil || fits {
 		return err
-	}
-	if c.journal.PreparedBatchFitsAllocated(plan) {
-		return nil
-	}
-	if c.journal.PreparedBatchFits(plan) {
-		if err := c.journal.EnsureAdaptiveCapacityForBatch(
-			plan, c.journalPowerSafe,
-		); err != nil {
-			return err
-		}
-		if c.journal.PreparedBatchFitsAllocated(plan) {
-			return nil
-		}
-	}
-	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
-		return err
-	}
-	if c.journal.PreparedBatchFitsAllocated(plan) {
-		return nil
 	}
 	if err := c.checkpointBufferedLocked(); err != nil {
 		return err
 	}
 	c.automaticCheckpoints.Add(1)
-	plan, err = c.journal.PrepareConditionalBatch(entries)
+	fits, err := c.tryFitConditionalJournalBatchLocked(entries)
 	if err != nil {
 		return err
 	}
-	if c.journal.PreparedBatchFitsAllocated(plan) {
-		return nil
-	}
-	if c.journal.PreparedBatchFits(plan) {
-		if err := c.journal.EnsureAdaptiveCapacityForBatch(
-			plan, c.journalPowerSafe,
-		); err != nil {
-			return err
-		}
-		if c.journal.PreparedBatchFitsAllocated(plan) {
-			return nil
-		}
-	}
-	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
-		return err
-	}
-	if !c.journal.PreparedBatchFitsAllocated(plan) {
+	if !fits {
 		return storeio.ErrRecoveryJournalFull
 	}
 	return nil
 }
 
-// journalHoldsConditional reports whether the journal's live window still holds
-// any kind-4 record for markerID at epoch. The caller must hold the writer.
-// Used by decision-log recycle legality and table-retirement barriers.
-func (c *Table) journalHoldsConditional(
-	markerID [16]byte, epoch uint64,
+func (c *Table) journalHoldsConditionalMatch(
+	match func(storeio.RecoveryConditionalHeader) bool,
 ) (bool, error) {
 	if !c.journalEnabled() || c.journal.Cursor() == 0 {
 		return false, nil
@@ -215,8 +202,7 @@ func (c *Table) journalHoldsConditional(
 	found := false
 	err := c.journal.Replay(c.journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch &&
-			rec.Conditional.MarkerID == markerID &&
-			rec.Conditional.MarkerEpoch == epoch {
+			(match == nil || match(rec.Conditional)) {
 			found = true
 		}
 		return nil
@@ -224,96 +210,58 @@ func (c *Table) journalHoldsConditional(
 	return found, err
 }
 
-// journalHoldsAnyConditional reports whether the live window contains any
-// database-transaction prepare. The caller holds writer. Checkpoint-group cold
-// activation uses this before folding ordinary journals with a nil decision
-// resolver; keeping the proof on the already-open journal also covers opaque
-// caller-owned filenames that a conservative directory namespace scan must
-// deliberately ignore.
+func (c *Table) journalHoldsConditional(markerID [16]byte, epoch uint64) (bool, error) {
+	return c.journalHoldsConditionalMatch(func(h storeio.RecoveryConditionalHeader) bool {
+		return h.MarkerID == markerID && h.MarkerEpoch == epoch
+	})
+}
+
 func (c *Table) journalHoldsAnyConditional() (bool, error) {
-	if !c.journalEnabled() || c.journal.Cursor() == 0 {
-		return false, nil
-	}
-	found := false
-	err := c.journal.Replay(c.journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
-		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			found = true
-		}
-		return nil
-	})
-	return found, err
+	return c.journalHoldsConditionalMatch(nil)
 }
 
-// checkpointPastConditionalsLocked performs one bounded foreground checkpoint
-// plus recycle that folds the live window past every conditional record. Used
-// by the table-retirement barrier and laggard folding under decision-log
-// region pressure. The caller holds the writer.
+func (c *Table) checkpointPastConditionalsPolicyLocked(
+	resolve recoveryJournalDecisionResolver, markerEpoch uint64, certifiedPrefix bool,
+) error {
+	if failure := c.PersistenceError(); failure != nil {
+		return failure
+	}
+	if err := c.preflightRecoveryJournalResolvedPolicy(resolve, markerEpoch, certifiedPrefix); err != nil {
+		return err
+	}
+	if err := c.checkpointBufferedLocked(); err != nil {
+		return err
+	}
+	physicalGeneration := c.committer.DurableGeneration()
+	recycleResolve := func(header storeio.RecoveryConditionalHeader, generation uint64) (bool, error) {
+		if resolve == nil {
+			return false, ErrTableInDoubt
+		}
+		return resolve(header.MarkerID, header.MarkerEpoch, header.TxnID, generation)
+	}
+	var err error
+	if certifiedPrefix {
+		err = c.recycleRecoveryJournalCertifiedPrefixLocked(physicalGeneration, recycleResolve)
+	} else {
+		err = c.recycleRecoveryJournalResolvedLocked(physicalGeneration, recycleResolve)
+	}
+	if err != nil {
+		return err
+	}
+	c.automaticCheckpoints.Add(1)
+	return nil
+}
+
 func (c *Table) checkpointPastConditionalsLocked(
 	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 ) error {
-	if failure := c.PersistenceError(); failure != nil {
-		return failure
-	}
-	if err := c.preflightRecoveryJournalResolved(resolve, markerEpoch); err != nil {
-		return err
-	}
-	if err := c.checkpointBufferedLocked(); err != nil {
-		return err
-	}
-	physicalGeneration := c.committer.DurableGeneration()
-	if err := c.recycleRecoveryJournalResolvedLocked(
-		physicalGeneration,
-		func(
-			header storeio.RecoveryConditionalHeader, generation uint64,
-		) (bool, error) {
-			if resolve == nil {
-				return false, ErrTableInDoubt
-			}
-			return resolve(
-				header.MarkerID, header.MarkerEpoch, header.TxnID, generation,
-			)
-		},
-	); err != nil {
-		return err
-	}
-	c.automaticCheckpoints.Add(1)
-	return nil
+	return c.checkpointPastConditionalsPolicyLocked(resolve, markerEpoch, false)
 }
 
-// checkpointPastCertifiedPrefixConditionalsLocked is the fixed-group variant.
-// The authenticated certificate commits one prefix and aborts every later
-// prepare. Aborted physical generations are validated and discarded without
-// requiring the durable root to cover them.
 func (c *Table) checkpointPastCertifiedPrefixConditionalsLocked(
 	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 ) error {
-	if failure := c.PersistenceError(); failure != nil {
-		return failure
-	}
-	if err := c.preflightRecoveryJournalCertifiedPrefix(resolve, markerEpoch); err != nil {
-		return err
-	}
-	if err := c.checkpointBufferedLocked(); err != nil {
-		return err
-	}
-	physicalGeneration := c.committer.DurableGeneration()
-	if err := c.recycleRecoveryJournalCertifiedPrefixLocked(
-		physicalGeneration,
-		func(
-			header storeio.RecoveryConditionalHeader, generation uint64,
-		) (bool, error) {
-			if resolve == nil {
-				return false, ErrTableInDoubt
-			}
-			return resolve(
-				header.MarkerID, header.MarkerEpoch, header.TxnID, generation,
-			)
-		},
-	); err != nil {
-		return err
-	}
-	c.automaticCheckpoints.Add(1)
-	return nil
+	return c.checkpointPastConditionalsPolicyLocked(resolve, markerEpoch, true)
 }
 
 // journalDepositLocked appends one redo record for a frame-deferred

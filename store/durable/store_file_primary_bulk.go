@@ -61,6 +61,45 @@ func CreateFromByteRecords(
 	return createFromBorrowedRecords(nil, input, file, options)
 }
 
+func validatePrimaryBulkCreate(
+	op string,
+	file *os.File,
+	options Options,
+) (normalizedFileStoreOptions, int, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return normalizedFileStoreOptions{}, 0, err
+	}
+	if info.Size() != 0 {
+		return normalizedFileStoreOptions{}, 0, ErrNotEmpty
+	}
+	if options.Table.Schema != nil {
+		return normalizedFileStoreOptions{}, 0, fmt.Errorf(
+			"%w: schemas are not available in %s",
+			ErrPrimaryCutoverUnsupported, op,
+		)
+	}
+	requestedBuffers := options.BufferCount
+	normalized, err := options.normalized()
+	if err != nil {
+		return normalizedFileStoreOptions{}, 0, err
+	}
+	if normalized.OpaqueValues {
+		return normalizedFileStoreOptions{}, 0, fmt.Errorf(
+			"%w: opaque values are not available in %s",
+			ErrPrimaryCutoverUnsupported, op,
+		)
+	}
+	if normalized.PageSize != 4096 ||
+		normalized.MaxPageSize < storeio.GlobalTabletCatalogRootBytes {
+		return normalizedFileStoreOptions{}, 0, fmt.Errorf(
+			"%w: %s requires 4 KiB pages and a 64 KiB maximum page",
+			ErrPrimaryCutoverUnsupported, op,
+		)
+	}
+	return normalized, requestedBuffers, nil
+}
+
 func createFromBorrowedRecords(
 	recordsIn []PrimaryBulkRecord,
 	byteRecordsIn []PrimaryBulkBytesRecord,
@@ -83,36 +122,9 @@ func createFromBorrowedRecords(
 			err = errors.Join(err, unlockErr)
 		}
 	}()
-	info, err := file.Stat()
+	normalized, requestedBuffers, err := validatePrimaryBulkCreate("CreateFromRecords", file, options)
 	if err != nil {
 		return 0, err
-	}
-	if info.Size() != 0 {
-		return 0, ErrNotEmpty
-	}
-	if options.Table.Schema != nil {
-		return 0, fmt.Errorf(
-			"%w: schemas are not available in CreateFromRecords",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	requestedBuffers := options.BufferCount
-	normalized, err := options.normalized()
-	if err != nil {
-		return 0, err
-	}
-	if normalized.OpaqueValues {
-		return 0, fmt.Errorf(
-			"%w: opaque values are not available in CreateFromRecords",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	if normalized.PageSize != 4096 ||
-		normalized.MaxPageSize < storeio.GlobalTabletCatalogRootBytes {
-		return 0, fmt.Errorf(
-			"%w: CreateFromRecords requires 4 KiB pages and a 64 KiB maximum page",
-			ErrPrimaryCutoverUnsupported,
-		)
 	}
 	count := len(recordsIn)
 	var source any = recordsIn
@@ -134,8 +146,7 @@ func createFromBorrowedRecords(
 	records := *pooledRecords
 	if byteRecordsIn != nil {
 		for i := range byteRecordsIn {
-			key := byteRecordsIn[i].Key
-			value := byteRecordsIn[i].Value
+			key, value := byteRecordsIn[i].Key, byteRecordsIn[i].Value
 			if len(key) == 0 || len(key) > maxKey {
 				return 0, ErrKeyTooLarge
 			}
@@ -149,8 +160,7 @@ func createFromBorrowedRecords(
 		}
 	} else {
 		for i := range recordsIn {
-			key := recordsIn[i].Key
-			value := recordsIn[i].Value
+			key, value := recordsIn[i].Key, recordsIn[i].Value
 			if len(key) == 0 || len(key) > maxKey {
 				return 0, ErrKeyTooLarge
 			}
@@ -174,14 +184,7 @@ func createFromBorrowedRecords(
 }
 
 // CreateFromPrimary writes one immutable ordered primary graph and publishes it
-// through StateRoot.PrimaryRoot. The
-// resulting table supports point reads, snapshots, and serialized
-// Put/Delete through the ordered-primary COW path.
-//
-// Exact indexes are built as posting tiles beside the ordered primary. Every
-// document is canonicalized once and every leaf uses the compact stripe
-// grammar. Schemas and overflow values are not implemented by this entry;
-// create an empty table with Create and load it through Put when required.
+// through StateRoot.PrimaryRoot.
 func CreateFromPrimary(
 	collection *store.Table,
 	file *os.File,
@@ -205,36 +208,9 @@ func CreateFromPrimary(
 			err = errors.Join(err, unlockErr)
 		}
 	}()
-	info, err := file.Stat()
+	normalized, requestedBuffers, err := validatePrimaryBulkCreate("CreateFromPrimary", file, options)
 	if err != nil {
 		return 0, err
-	}
-	if info.Size() != 0 {
-		return 0, ErrNotEmpty
-	}
-	if options.Table.Schema != nil {
-		return 0, fmt.Errorf(
-			"%w: schemas are not available in CreateFromPrimary",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	requestedBuffers := options.BufferCount
-	normalized, err := options.normalized()
-	if err != nil {
-		return 0, err
-	}
-	if normalized.OpaqueValues {
-		return 0, fmt.Errorf(
-			"%w: opaque values are not available in CreateFromPrimary",
-			ErrPrimaryCutoverUnsupported,
-		)
-	}
-	if normalized.PageSize != 4096 ||
-		normalized.MaxPageSize < storeio.GlobalTabletCatalogRootBytes {
-		return 0, fmt.Errorf(
-			"%w: CreateFromPrimary requires 4 KiB pages and a 64 KiB maximum page",
-			ErrPrimaryCutoverUnsupported,
-		)
 	}
 
 	var (

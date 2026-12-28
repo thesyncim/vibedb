@@ -113,20 +113,22 @@ func (s *Snapshot) RangeMasksRawRowsBuffer(
 // retain the lexical order of RangeRaw after non-contiguous bucket allocation.
 // Every selected bit is rechecked against the pinned exact epoch's live-slot
 // map, so a mask that names a dead or absent slot fails closed.
-func (s *Snapshot) rangePrimaryMasks(
+func (s *Snapshot) preparePrimaryMaskGroups(
 	masks []store.Mask,
-	lower, upper []byte,
-	lowerExclusive bool,
-	scratch []byte,
-	fn func(row store.Location, key, value []byte) error,
-) ([]byte, error) {
-	state := s.state
-	router := s.primaryRouter
+) (
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	bounds storeio.CommonPrimaryLeafBounds,
+	catalogBounds storeio.GlobalTabletCatalogBounds,
+	err error,
+) {
+	state = s.state
+	router = s.primaryRouter
 	if router == nil {
-		return scratch, store.ErrMaskChunk
+		return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 	}
-	bounds := s.collection.primaryLeafBounds(state)
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
+	bounds = s.collection.primaryLeafBounds(state)
+	catalogBounds = storeio.GlobalTabletCatalogBounds{
 		StoreID:                state.root.StoreID,
 		SelectedRootGeneration: state.root.PrimaryRoot.Generation,
 		FileEnd:                state.fileEnd,
@@ -137,8 +139,8 @@ func (s *Snapshot) rangePrimaryMasks(
 	// table — the same fence the probe's posting recheck uses.
 	epoch := s.epoch
 	if epoch != nil && !epoch.hydrated.Load() {
-		if err := epoch.ensureHydrated(s.collection); err != nil {
-			return scratch, err
+		if err = epoch.ensureHydrated(s.collection); err != nil {
+			return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, err
 		}
 	}
 	enforceLive := epoch != nil
@@ -154,11 +156,11 @@ func (s *Snapshot) rangePrimaryMasks(
 	var previous uint32
 	for at := 0; at < len(masks); {
 		if at != 0 && masks[at].Chunk <= previous {
-			return scratch, store.ErrMaskOrder
+			return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskOrder
 		}
 		bucket := masks[at].Chunk >> 2
 		if bucket >= storeio.PrimaryBucketIDLimit {
-			return scratch, store.ErrMaskChunk
+			return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 		}
 		group := primarySnapshotMaskGroup{
 			bucket: storeio.BucketID(bucket),
@@ -166,7 +168,7 @@ func (s *Snapshot) rangePrimaryMasks(
 		for at < len(masks) && masks[at].Chunk>>2 == bucket {
 			mask := masks[at]
 			if at != 0 && mask.Chunk <= previous {
-				return scratch, store.ErrMaskOrder
+				return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskOrder
 			}
 			previous = mask.Chunk
 			quadrant := mask.Chunk & 3
@@ -174,7 +176,7 @@ func (s *Snapshot) rangePrimaryMasks(
 				mask.Bits&^epoch.resolveLiveWord(
 					mask.Chunk, atGen, overlayTiles,
 				) != 0 {
-				return scratch, store.ErrMaskChunk
+				return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 			}
 			group.selected[quadrant] = mask.Bits
 			at++
@@ -182,14 +184,14 @@ func (s *Snapshot) rangePrimaryMasks(
 		var ok bool
 		group.route, group.floor, ok = router.ResolveBucketFloor(group.bucket)
 		if !ok {
-			return scratch, store.ErrMaskChunk
+			return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 		}
 		if len(s.maskGroups) != 0 {
 			order := bytes.Compare(
 				s.maskGroups[len(s.maskGroups)-1].floor, group.floor,
 			)
 			if order == 0 {
-				return scratch, store.ErrMaskChunk
+				return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 			}
 			floorsOrdered = floorsOrdered && order < 0
 		}
@@ -204,9 +206,100 @@ func (s *Snapshot) rangePrimaryMasks(
 		)
 		for i := 1; i < len(s.maskGroups); i++ {
 			if bytes.Equal(s.maskGroups[i-1].floor, s.maskGroups[i].floor) {
-				return scratch, store.ErrMaskChunk
+				return nil, nil, storeio.CommonPrimaryLeafBounds{}, storeio.GlobalTabletCatalogBounds{}, store.ErrMaskChunk
 			}
 		}
+	}
+	return state, router, bounds, catalogBounds, nil
+}
+
+func maskGroupLeafBounds(
+	groups []primarySnapshotMaskGroup,
+	groupAt int,
+	lower, upper []byte,
+	lowerExclusive bool,
+) (leafLower, leafUpper []byte, leafExclusive bool) {
+	leafLower, leafUpper, leafExclusive = lower, upper, lowerExclusive
+	group := &groups[groupAt]
+	if len(lower) != 0 && groupAt > 0 {
+		cmpFloor := bytes.Compare(group.floor, lower)
+		if cmpFloor > 0 || (cmpFloor == 0 && !lowerExclusive) {
+			leafLower, leafExclusive = nil, false
+		}
+	}
+	if len(upper) != 0 && groupAt+1 < len(groups) &&
+		bytes.Compare(groups[groupAt+1].floor, upper) <= 0 {
+		leafUpper = nil
+	}
+	return leafLower, leafUpper, leafExclusive
+}
+
+func (s *Snapshot) acquirePrimaryMaskGroupLeaf(
+	state *fileStoreState,
+	router *storeio.ResidentPrimaryRouter,
+	catalogBounds storeio.GlobalTabletCatalogBounds,
+	bounds storeio.CommonPrimaryLeafBounds,
+	group *primarySnapshotMaskGroup,
+	newest uint64,
+	cursor *storeio.PrimaryGraphCursor,
+	rooted *bool,
+) (
+	stripe storeio.CompactPrimaryStripeView,
+	header storeio.PageHeader,
+	payload []byte,
+	lease storeio.PageLease,
+	err error,
+) {
+	if group.route.Ref.Generation <= newest {
+		lease, err = router.AcquireLeaf(s.collection.cache, group.route)
+		if err != nil {
+			return stripe, header, nil, lease, err
+		}
+		return stripe, lease.Header(), lease.Payload(), lease, nil
+	}
+	if ref, split := s.live.splitLeaf(group.bucket); split {
+		lease, err = s.collection.cache.Acquire(ref)
+		if err != nil {
+			return stripe, header, nil, lease, err
+		}
+		return stripe, lease.Header(), lease.Payload(), lease, nil
+	}
+	if !*rooted {
+		if err = storeio.InitPrimaryGraphCursor(
+			cursor, s.collection.cache, state.root.PrimaryRoot,
+			catalogBounds, bounds, group.floor, nil,
+		); err != nil {
+			return stripe, header, nil, lease, err
+		}
+		*rooted = true
+	} else if err = cursor.NextLeaf(); err != nil {
+		return stripe, header, nil, lease, err
+	}
+	for {
+		bucket, curStripe, pageOK := cursor.CurrentUnifiedLeaf()
+		if !pageOK {
+			return stripe, header, nil, lease, store.ErrMaskChunk
+		}
+		if bucket == group.bucket {
+			_, header, payload, _ = cursor.CurrentUnifiedLeafHeaderPayload()
+			return curStripe, header, payload, lease, nil
+		}
+		if err = cursor.NextLeaf(); err != nil {
+			return stripe, header, nil, lease, err
+		}
+	}
+}
+
+func (s *Snapshot) rangePrimaryMasks(
+	masks []store.Mask,
+	lower, upper []byte,
+	lowerExclusive bool,
+	scratch []byte,
+	fn func(row store.Location, key, value []byte) error,
+) ([]byte, error) {
+	state, router, bounds, catalogBounds, err := s.preparePrimaryMaskGroups(masks)
+	if err != nil {
+		return scratch, err
 	}
 	if len(s.maskGroups) == 0 {
 		return scratch, nil
@@ -214,10 +307,8 @@ func (s *Snapshot) rangePrimaryMasks(
 	// A retained router handle whose leaf generation is not newer than the
 	// snapshot visibility cut still names an immutable page that belongs to this
 	// snapshot and takes the original one-pin fast path. A bucket rewritten after
-	// capture falls back to
-	// one lazy rooted cursor; multiple stale buckets share that descent and its
-	// lexical successors. Sampling the handle and generation through the router
-	// seqlock is race-safe even while a newer publisher flips it.
+	// capture falls back to one lazy rooted cursor; multiple stale buckets share
+	// that descent and its lexical successors.
 	var cursor storeio.PrimaryGraphCursor
 	defer cursor.Close()
 	rooted := false
@@ -237,64 +328,14 @@ func (s *Snapshot) rangePrimaryMasks(
 		if group.selected[0]|group.selected[1]|group.selected[2]|group.selected[3] == 0 {
 			continue
 		}
-		leafLower, leafUpper, leafExclusive := lower, upper, lowerExclusive
-		if len(lower) != 0 && groupAt > 0 {
-			cmpFloor := bytes.Compare(group.floor, lower)
-			if cmpFloor > 0 || (cmpFloor == 0 && !lowerExclusive) {
-				leafLower, leafExclusive = nil, false
-			}
-		}
-		if len(upper) != 0 && groupAt+1 < len(s.maskGroups) &&
-			bytes.Compare(s.maskGroups[groupAt+1].floor, upper) <= 0 {
-			leafUpper = nil
-		}
-		var (
-			stripe  storeio.CompactPrimaryStripeView
-			header  storeio.PageHeader
-			payload []byte
-			lease   storeio.PageLease
-			err     error
+		leafLower, leafUpper, leafExclusive := maskGroupLeafBounds(
+			s.maskGroups, groupAt, lower, upper, lowerExclusive,
 		)
-		if group.route.Ref.Generation <= newest {
-			lease, err = router.AcquireLeaf(s.collection.cache, group.route)
-			if err != nil {
-				return scratch, err
-			}
-			header = lease.Header()
-			payload = lease.Payload()
-		} else if ref, split := s.live.splitLeaf(group.bucket); split {
-			lease, err = s.collection.cache.Acquire(ref)
-			if err != nil {
-				return scratch, err
-			}
-			header = lease.Header()
-			payload = lease.Payload()
-		} else {
-			if !rooted {
-				if err = storeio.InitPrimaryGraphCursor(
-					&cursor, s.collection.cache, state.root.PrimaryRoot,
-					catalogBounds, bounds, group.floor, nil,
-				); err != nil {
-					return scratch, err
-				}
-				rooted = true
-			} else if err = cursor.NextLeaf(); err != nil {
-				return scratch, err
-			}
-			for {
-				bucket, rooted, pageOK := cursor.CurrentUnifiedLeaf()
-				if !pageOK {
-					return scratch, store.ErrMaskChunk
-				}
-				if bucket == group.bucket {
-					stripe = rooted
-					_, header, payload, _ = cursor.CurrentUnifiedLeafHeaderPayload()
-					break
-				}
-				if err = cursor.NextLeaf(); err != nil {
-					return scratch, err
-				}
-			}
+		stripe, header, payload, lease, err := s.acquirePrimaryMaskGroupLeaf(
+			state, router, catalogBounds, bounds, group, newest, &cursor, &rooted,
+		)
+		if err != nil {
+			return scratch, err
 		}
 		if s.waitingLeaf(group.bucket) {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(

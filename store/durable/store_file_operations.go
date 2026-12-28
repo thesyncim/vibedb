@@ -16,6 +16,29 @@ import (
 // returns: the store copies it wherever it stages the key (leaf frame,
 // recovery-journal record). Callers may reuse or mutate the backing array as
 // soon as Put returns.
+func (c *Table) retryConcurrentPrimaryPressure(
+	try func() (handled, changed bool, err error),
+	fallback func() (bool, error),
+	countFallback func(changed bool) bool,
+) (bool, error) {
+	c.primaryConcurrentPressure.Lock()
+	handled, changed, concurrentErr := try()
+	if handled {
+		c.primaryConcurrentPressure.Unlock()
+		return changed, nil
+	}
+	if concurrentErr != nil && !errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
+		c.primaryConcurrentPressure.Unlock()
+		return false, concurrentErr
+	}
+	changed, err := fallback()
+	if err == nil && countFallback(changed) {
+		c.concurrentPrimaryFallbacks.Add(1)
+	}
+	c.primaryConcurrentPressure.Unlock()
+	return changed, err
+}
+
 func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	if c == nil {
 		return false, ErrClosed
@@ -35,45 +58,25 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 		}
 		return !existed, nil
 	}
-	handled, concurrentCreated, concurrentErr :=
-		c.tryConcurrentPrimaryPut(key, src)
+	handled, concurrentCreated, concurrentErr := c.tryConcurrentPrimaryPut(key, src)
 	if handled {
 		return concurrentCreated, nil
 	}
 	if errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
-		// Exactly one member of a pressure cohort takes the exclusive fold/retry.
-		// Later members first retry the fast lane after that fold, so a full
-		// overlay cannot turn one combined group into N queued writer.Lock calls.
-		c.primaryConcurrentPressure.Lock()
-		handled, concurrentCreated, concurrentErr =
-			c.tryConcurrentPrimaryPut(key, src)
-		if handled {
-			c.primaryConcurrentPressure.Unlock()
-			return concurrentCreated, nil
-		}
-		if concurrentErr != nil &&
-			!errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
-			c.primaryConcurrentPressure.Unlock()
-			return false, concurrentErr
-		}
-		created, err = c.putPrimaryInRAM(key, src, nil)
-		if err == nil {
-			c.concurrentPrimaryFallbacks.Add(1)
-		}
-		c.primaryConcurrentPressure.Unlock()
-		return created, err
+		return c.retryConcurrentPrimaryPressure(
+			func() (bool, bool, error) { return c.tryConcurrentPrimaryPut(key, src) },
+			func() (bool, error) { return c.putPrimaryInRAM(key, src, nil) },
+			func(bool) bool { return true },
+		)
 	}
 	if concurrentErr != nil {
 		return false, concurrentErr
 	}
 	if len(src) > 0 && c.shouldQueuePrimaryMutation(key, src) {
-		created, _, err = c.submitPrimaryMutation(
-			primaryMutationPut, key, src,
-		)
+		created, _, err = c.submitPrimaryMutation(primaryMutationPut, key, src)
 		return created, err
 	}
-	created, err = c.putPrimaryInRAM(key, src, nil)
-	return created, err
+	return c.putPrimaryInRAM(key, src, nil)
 }
 
 // PutIfAbsent atomically inserts key->src only if key does not currently exist,
@@ -104,13 +107,10 @@ func (c *Table) PutIfAbsent(key []byte, src []byte) (created bool, err error) {
 		return created, nil
 	}
 	if len(src) > 0 && c.shouldQueuePrimaryMutation(key, src) {
-		created, _, err = c.submitPrimaryMutation(
-			primaryMutationPutIfAbsent, key, src,
-		)
+		created, _, err = c.submitPrimaryMutation(primaryMutationPutIfAbsent, key, src)
 		return created, err
 	}
-	created, err = c.putIfAbsentPrimaryDirect(key, src)
-	return created, err
+	return c.putIfAbsentPrimaryDirect(key, src)
 }
 
 // Delete removes one document by key through the routed ordered-primary path.
@@ -138,42 +138,25 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 		}
 		return true, nil
 	}
-	handled, concurrentDeleted, concurrentErr :=
-		c.tryConcurrentPrimaryDelete(key)
+	handled, concurrentDeleted, concurrentErr := c.tryConcurrentPrimaryDelete(key)
 	if handled {
 		return concurrentDeleted, nil
 	}
 	if errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
-		c.primaryConcurrentPressure.Lock()
-		handled, concurrentDeleted, concurrentErr =
-			c.tryConcurrentPrimaryDelete(key)
-		if handled {
-			c.primaryConcurrentPressure.Unlock()
-			return concurrentDeleted, nil
-		}
-		if concurrentErr != nil &&
-			!errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
-			c.primaryConcurrentPressure.Unlock()
-			return false, concurrentErr
-		}
-		deleted, err = c.deletePrimaryWithEmptyReclaim(key)
-		if err == nil && deleted {
-			c.concurrentPrimaryFallbacks.Add(1)
-		}
-		c.primaryConcurrentPressure.Unlock()
-		return deleted, err
+		return c.retryConcurrentPrimaryPressure(
+			func() (bool, bool, error) { return c.tryConcurrentPrimaryDelete(key) },
+			func() (bool, error) { return c.deletePrimaryWithEmptyReclaim(key) },
+			func(deleted bool) bool { return deleted },
+		)
 	}
 	if concurrentErr != nil {
 		return false, concurrentErr
 	}
 	if c.shouldQueuePrimaryMutation(key, nil) {
-		_, deleted, err = c.submitPrimaryMutation(
-			primaryMutationDelete, key, nil,
-		)
+		_, deleted, err = c.submitPrimaryMutation(primaryMutationDelete, key, nil)
 		return deleted, err
 	}
-	deleted, err = c.deletePrimaryWithEmptyReclaim(key)
-	return deleted, err
+	return c.deletePrimaryWithEmptyReclaim(key)
 }
 
 // StateMetrics is one coherent, constant-size observation of reader-visible

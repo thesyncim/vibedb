@@ -154,45 +154,12 @@ func (c *Table) validatePrimaryUniquePut(
 // current posting owned by an affected primary key is subtracted, so swaps and
 // cycles are admitted; duplicate final terms and conflicts with untouched rows
 // remain violations. Open recomputes this certificate on every replay attempt.
-func (c *Table) validatePrimaryUniqueRecoveryBatch(
-	entries []storeio.RecoveryBatchEntry,
+func (c *Table) validatePrimaryUniqueFinalTerms(
+	ignored *uniqueIgnoredSet,
+	count int,
+	dupMsg string,
+	valueAt func(i int) (value []byte, skip bool),
 ) error {
-	indexIDs := c.options.uniqueIndexIDs
-	if len(indexIDs) == 0 {
-		return nil
-	}
-	var (
-		ignored   uniqueIgnoredSet
-		spansBuf  [16]primaryUniqueTermSpan
-		arenaBuf  [512]byte
-		workspace IndexWorkspace
-		maskBuf   [2]store.Mask
-	)
-	defer workspace.Release()
-	for i := range entries {
-		kind := entries[i].Kind
-		if kind != storeio.RecoveryRecordKindPut &&
-			kind != storeio.RecoveryRecordKindDelete &&
-			kind != storeio.RecoveryRecordKindFieldDelta {
-			return fmt.Errorf(
-				"%w: unknown replay kind %d",
-				storeio.ErrRecoveryJournalRecord, kind,
-			)
-		}
-		if kind == storeio.RecoveryRecordKindFieldDelta {
-			continue
-		}
-		tileID, bits, found, err := c.primaryUniqueCurrentPosting(
-			entries[i].Key,
-		)
-		if err != nil {
-			return err
-		}
-		if found {
-			ignored.add(tileID, bits)
-		}
-	}
-
 	state := c.writerUniqueState()
 	if state == nil {
 		return storeio.ErrPrimaryExactIndexCorrupt
@@ -203,27 +170,34 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 		epoch:      c.primaryEpoch,
 		indexes:    c.options.indexes,
 	}
-	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	for _, indexID := range indexIDs {
-		exact := c.options.indexes[indexID]
+	var (
+		spansBuf   [16]primaryUniqueTermSpan
+		arenaBuf   [512]byte
+		workspace  IndexWorkspace
+		maskBuf    [2]store.Mask
+		components [store.MaxIndexColumns]storeio.IndexTermComponent
+		canonical  [storeio.IndexTermMaxKeyBytes]byte
+	)
+	defer workspace.Release()
+	schema := c.TypedTupleSchema()
+	for _, indexID := range c.options.uniqueIndexIDs {
 		if int(indexID) >= len(c.options.indexes) {
 			return storeio.ErrPrimaryExactIndexCorrupt
 		}
+		exact := c.options.indexes[indexID]
 		terms := spansBuf[:0]
 		arena := arenaBuf[:0]
-		if len(entries) > len(spansBuf) {
-			terms = make([]primaryUniqueTermSpan, 0, len(entries))
-			arena = make([]byte, 0, len(entries)*32)
+		if count > len(spansBuf) {
+			terms = make([]primaryUniqueTermSpan, 0, count)
+			arena = make([]byte, 0, count*32)
 		}
-		for i := range entries {
-			entry := &entries[i]
-			if entry.Kind == storeio.RecoveryRecordKindDelete ||
-				entry.Kind == storeio.RecoveryRecordKindFieldDelta {
+		for i := range count {
+			value, skip := valueAt(i)
+			if skip {
 				continue
 			}
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact, c.TypedTupleSchema(), entry.Value,
+				canonical[:0], components[:], exact, schema, value,
 			)
 			if termErr != nil {
 				return termErr
@@ -233,9 +207,7 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 			}
 			start := len(arena)
 			arena = append(arena, term...)
-			terms = append(terms, primaryUniqueTermSpan{
-				offset: start, length: len(term),
-			})
+			terms = append(terms, primaryUniqueTermSpan{offset: start, length: len(term)})
 		}
 		slices.SortFunc(terms, func(a, b primaryUniqueTermSpan) int {
 			return bytes.Compare(
@@ -249,20 +221,51 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 				arena[previous.offset:previous.offset+previous.length],
 				arena[current.offset:current.offset+current.length],
 			) {
-				return fmt.Errorf(
-					"%w: duplicate recovery final term",
-					store.ErrUniqueIndexViolation,
-				)
+				return fmt.Errorf("%w: %s", store.ErrUniqueIndexViolation, dupMsg)
 			}
 		}
 		for _, span := range terms {
 			term := arena[span.offset : span.offset+span.length]
-			if err := snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored); err != nil {
+			if err := snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, ignored); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (c *Table) validatePrimaryUniqueRecoveryBatch(
+	entries []storeio.RecoveryBatchEntry,
+) error {
+	if len(c.options.uniqueIndexIDs) == 0 {
+		return nil
+	}
+	var ignored uniqueIgnoredSet
+	for i := range entries {
+		kind := entries[i].Kind
+		if kind != storeio.RecoveryRecordKindPut &&
+			kind != storeio.RecoveryRecordKindDelete &&
+			kind != storeio.RecoveryRecordKindFieldDelta {
+			return fmt.Errorf(
+				"%w: unknown replay kind %d",
+				storeio.ErrRecoveryJournalRecord, kind,
+			)
+		}
+		if kind == storeio.RecoveryRecordKindFieldDelta {
+			continue
+		}
+		tileID, bits, found, err := c.primaryUniqueCurrentPosting(entries[i].Key)
+		if err != nil {
+			return err
+		}
+		if found {
+			ignored.add(tileID, bits)
+		}
+	}
+	return c.validatePrimaryUniqueFinalTerms(&ignored, len(entries), "duplicate recovery final term", func(i int) ([]byte, bool) {
+		e := &entries[i]
+		return e.Value, e.Kind == storeio.RecoveryRecordKindDelete || e.Kind == storeio.RecoveryRecordKindFieldDelta
+	})
 }
 
 func (c *Table) primaryUniqueCurrentPosting(
@@ -328,100 +331,22 @@ func (c *Table) primaryUniqueCurrentPosting(
 // Every current posting owned by a key in the batch is subtracted before the
 // probe result is judged, allowing swaps and delete-then-reuse atomically.
 func (c *Table) validatePrimaryUniqueBatch() error {
-	if c.uniqueReplayed() {
+	if c.uniqueReplayed() || len(c.options.uniqueIndexIDs) == 0 {
 		return nil
 	}
-	indexIDs := c.options.uniqueIndexIDs
-	if len(indexIDs) == 0 {
-		return nil
-	}
-	var (
-		ignored   uniqueIgnoredSet
-		spansBuf  [16]primaryUniqueTermSpan
-		arenaBuf  [512]byte
-		workspace IndexWorkspace
-		maskBuf   [2]store.Mask
-	)
-	defer workspace.Release()
+	var ignored uniqueIgnoredSet
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		if !mutation.found {
 			continue
 		}
-		tileID := uint32(mutation.resident.Bucket)<<2 |
-			uint32(mutation.oldSlot>>6)
+		tileID := uint32(mutation.resident.Bucket)<<2 | uint32(mutation.oldSlot>>6)
 		ignored.add(tileID, uint64(1)<<uint(mutation.oldSlot&63))
 	}
-
-	state := c.writerUniqueState()
-	if state == nil {
-		return storeio.ErrPrimaryExactIndexCorrupt
-	}
-	snapshot := Snapshot{
-		collection: c,
-		state:      state,
-		epoch:      c.primaryEpoch,
-		indexes:    c.options.indexes,
-	}
-	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	for _, indexID := range indexIDs {
-		if int(indexID) >= len(c.options.indexes) {
-			return storeio.ErrPrimaryExactIndexCorrupt
-		}
-		exact := c.options.indexes[indexID]
-		terms := spansBuf[:0]
-		arena := arenaBuf[:0]
-		if len(c.batchPrimaryMutations) > len(spansBuf) {
-			terms = make([]primaryUniqueTermSpan, 0, len(c.batchPrimaryMutations))
-			arena = make([]byte, 0, len(c.batchPrimaryMutations)*32)
-		}
-		for i := range c.batchPrimaryMutations {
-			mutation := &c.batchPrimaryMutations[i]
-			if mutation.remove {
-				continue
-			}
-			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact, c.TypedTupleSchema(), mutation.value,
-			)
-			if termErr != nil {
-				return termErr
-			}
-			if !present {
-				continue
-			}
-			start := len(arena)
-			arena = append(arena, term...)
-			terms = append(terms, primaryUniqueTermSpan{
-				offset: start, length: len(term),
-			})
-		}
-		slices.SortFunc(terms, func(a, b primaryUniqueTermSpan) int {
-			return bytes.Compare(
-				arena[a.offset:a.offset+a.length],
-				arena[b.offset:b.offset+b.length],
-			)
-		})
-		for i := 1; i < len(terms); i++ {
-			previous, current := terms[i-1], terms[i]
-			if bytes.Equal(
-				arena[previous.offset:previous.offset+previous.length],
-				arena[current.offset:current.offset+current.length],
-			) {
-				return fmt.Errorf(
-					"%w: duplicate final batch term",
-					store.ErrUniqueIndexViolation,
-				)
-			}
-		}
-		for _, span := range terms {
-			term := arena[span.offset : span.offset+span.length]
-			if err := snapshot.rejectPrimaryUniqueTermConflictWith(&workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return c.validatePrimaryUniqueFinalTerms(&ignored, len(c.batchPrimaryMutations), "duplicate final batch term", func(i int) ([]byte, bool) {
+		m := &c.batchPrimaryMutations[i]
+		return m.value, m.remove
+	})
 }
 
 type uniqueIgnoredEntry struct {

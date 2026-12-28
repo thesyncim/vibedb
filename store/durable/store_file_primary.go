@@ -653,29 +653,31 @@ func validateOpenedPrimaryGraph(
 	)
 }
 
-func validateOpenedPrimaryCatalogBranch(
+func validateOpenedPrimaryCatalogNode(
 	cache *storeio.PageCache,
 	route storeio.GlobalTabletCatalogNodeRoute,
 	bounds storeio.GlobalTabletCatalogBounds,
+	level storeio.GlobalTabletCatalogNodeLevel,
+	label string,
+	checkChild func(storeio.GlobalTabletCatalogNodeRoute) error,
 ) error {
 	return withOpenedPrimaryCatalogNode(
 		cache, route.Ref, bounds,
-		func(branch *storeio.GlobalTabletCatalogNodeView) error {
-			if branch.Level() != storeio.GlobalTabletCatalogBranch ||
-				branch.PageID() != route.ID ||
-				branch.ChildLevel() != storeio.GlobalTabletCatalogLeaf ||
-				branch.Count() == 0 {
-				return fmt.Errorf("vibedb: ordered primary catalog branch shape")
+		func(node *storeio.GlobalTabletCatalogNodeView) error {
+			if node.Level() != level || node.PageID() != route.ID || node.Count() == 0 {
+				return fmt.Errorf("vibedb: ordered primary catalog %s shape", label)
 			}
-			cursor := branch.LowerBound(nil)
+			if level == storeio.GlobalTabletCatalogBranch &&
+				node.ChildLevel() != storeio.GlobalTabletCatalogLeaf {
+				return fmt.Errorf("vibedb: ordered primary catalog %s shape", label)
+			}
+			cursor := node.LowerBound(nil)
 			for {
-				leafRoute, ok := cursor.Route()
+				child, ok := cursor.Route()
 				if !ok {
-					return fmt.Errorf("vibedb: ordered primary catalog branch cursor")
+					return fmt.Errorf("vibedb: ordered primary catalog %s cursor", label)
 				}
-				if err := validateOpenedPrimaryCatalogLeaf(
-					cache, leafRoute, bounds,
-				); err != nil {
+				if err := checkChild(child); err != nil {
 					return err
 				}
 				if !cursor.Next() {
@@ -687,38 +689,26 @@ func validateOpenedPrimaryCatalogBranch(
 	)
 }
 
+func validateOpenedPrimaryCatalogBranch(
+	cache *storeio.PageCache,
+	route storeio.GlobalTabletCatalogNodeRoute,
+	bounds storeio.GlobalTabletCatalogBounds,
+) error {
+	return validateOpenedPrimaryCatalogNode(cache, route, bounds, storeio.GlobalTabletCatalogBranch, "branch",
+		func(leafRoute storeio.GlobalTabletCatalogNodeRoute) error {
+			return validateOpenedPrimaryCatalogLeaf(cache, leafRoute, bounds)
+		})
+}
+
 func validateOpenedPrimaryCatalogLeaf(
 	cache *storeio.PageCache,
 	route storeio.GlobalTabletCatalogNodeRoute,
 	bounds storeio.GlobalTabletCatalogBounds,
 ) error {
-	return withOpenedPrimaryCatalogNode(
-		cache, route.Ref, bounds,
-		func(leaf *storeio.GlobalTabletCatalogNodeView) error {
-			if leaf.Level() != storeio.GlobalTabletCatalogLeaf ||
-				leaf.PageID() != route.ID || leaf.Count() == 0 {
-				return fmt.Errorf("vibedb: ordered primary catalog leaf shape")
-			}
-			cursor := leaf.LowerBound(nil)
-			for {
-				tabletRoute, ok := cursor.Route()
-				if !ok {
-					return fmt.Errorf(
-						"vibedb: ordered primary catalog leaf cursor",
-					)
-				}
-				if err := validateOpenedPrimaryTablet(
-					cache, tabletRoute.Ref, bounds,
-				); err != nil {
-					return err
-				}
-				if !cursor.Next() {
-					break
-				}
-			}
-			return nil
-		},
-	)
+	return validateOpenedPrimaryCatalogNode(cache, route, bounds, storeio.GlobalTabletCatalogLeaf, "leaf",
+		func(tabletRoute storeio.GlobalTabletCatalogNodeRoute) error {
+			return validateOpenedPrimaryTablet(cache, tabletRoute.Ref, bounds)
+		})
 }
 
 func validateOpenedPrimaryTablet(

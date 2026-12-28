@@ -113,54 +113,37 @@ type snapshotCutHold struct {
 // cannot cycle. On a materialize error the partial hold is released and the
 // error returned.
 func seizeSnapshotCut(order []*Table) (snapshotCutHold, error) {
-	hold := snapshotCutHold{order: order}
-	for _, collection := range order {
-		collection.writer.Lock()
-		hold.writers++
-	}
-	for _, collection := range order {
-		if collection.closed {
-			hold.release()
-			return snapshotCutHold{}, ErrClosed
-		}
-		if collection.deferredCanonicalLane() &&
-			collection.primaryRouter.Load() != nil &&
-			(len(collection.primaryPendingParents) != 0 ||
-				collection.overlay().hasPending()) {
-			if err := collection.materializePrimaryParentsLocked(primaryMaterializationSnapshot); err != nil {
-				hold.release()
-				return snapshotCutHold{}, err
-			}
-		}
-		collection.snapshotGate.RLock()
-		hold.gates++
-	}
-	return hold, nil
+	return seizeSnapshotCutContext(nil, order)
 }
 
-// seizeSnapshotCutContext is the cancellable external-catalog variant. The
-// ordinary Database and SnapshotTables paths stay on seizeSnapshotCut, so
-// opting out of cancellation adds no context branch to their acquisition loops.
+// seizeSnapshotCutContext acquires writer + snapshotGate across order,
+// checking ctx between steps when ctx != nil.
 func seizeSnapshotCutContext(
 	ctx context.Context, order []*Table,
 ) (snapshotCutHold, error) {
 	hold := snapshotCutHold{order: order}
 	for _, collection := range order {
-		if err := ctx.Err(); err != nil {
-			hold.release()
-			return snapshotCutHold{}, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				hold.release()
+				return snapshotCutHold{}, err
+			}
 		}
 		collection.writer.Lock()
 		hold.writers++
-		if err := ctx.Err(); err != nil {
-			hold.release()
-			return snapshotCutHold{}, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				hold.release()
+				return snapshotCutHold{}, err
+			}
 		}
 	}
 	for _, collection := range order {
-		if err := ctx.Err(); err != nil {
-			hold.release()
-			return snapshotCutHold{}, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				hold.release()
+				return snapshotCutHold{}, err
+			}
 		}
 		if collection.closed {
 			hold.release()
@@ -175,15 +158,19 @@ func seizeSnapshotCutContext(
 				return snapshotCutHold{}, err
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			hold.release()
-			return snapshotCutHold{}, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				hold.release()
+				return snapshotCutHold{}, err
+			}
 		}
 		collection.snapshotGate.RLock()
 		hold.gates++
-		if err := ctx.Err(); err != nil {
-			hold.release()
-			return snapshotCutHold{}, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				hold.release()
+				return snapshotCutHold{}, err
+			}
 		}
 	}
 	return hold, nil

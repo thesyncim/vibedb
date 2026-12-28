@@ -177,55 +177,8 @@ func (c *Table) updatePrimaryBatchPrivate(fn func(*WriteBatch) error) error {
 	return c.updatePrimaryBatchWithHandle(fn, true)
 }
 
-// applyPreparedPrimaryBatch commits an already-staged, caller-owned WriteBatch
-// (for example a single-table Database.Update / UpdateTables) without
-// cloning its entries, keys, or values into the table's scratch batch.
-func (c *Table) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
-	if c == nil {
-		return ErrClosed
-	}
-	c.writer.Lock()
-	var journalTarget uint64
-	defer func() {
-		groupWait := journalTarget != 0
-		if groupWait {
-			c.durabilityWait.Add(1)
-		}
-		c.writer.Unlock()
-		if groupWait {
-			err = errors.Join(err, c.journalGroupAwait(journalTarget))
-			c.durabilityWait.Done()
-		}
-	}()
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
-		return err
-	}
-	if c.closed {
-		return ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return failure
-	}
-	if !c.deferredCanonicalLane() {
-		return ErrPrimaryBatchUnsupportedLane
-	}
-	if batch == nil || len(batch.entries) == 0 {
-		return nil
-	}
-	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-		return err
-	}
-	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
-		return err
-	}
-	_, target, applyErr := c.applyPrimaryBatch(batch)
-	journalTarget = target
-	return applyErr
-}
-
-func (c *Table) updatePrimaryBatchWithHandle(
-	fn func(*WriteBatch) error,
-	private bool,
+func (c *Table) withPrimaryBatchWriter(
+	fn func() (journalTarget uint64, err error),
 ) (err error) {
 	if c == nil {
 		return ErrClosed
@@ -233,9 +186,6 @@ func (c *Table) updatePrimaryBatchWithHandle(
 	c.writer.Lock()
 	var journalTarget uint64
 	defer func() {
-		// The buffered-journal lane deposited the batch's single redo record under
-		// the writer; release the writer, then share one journal sync across
-		// concurrent Update/Put callers on the group fence (phase 1 group commit).
 		groupWait := journalTarget != 0
 		if groupWait {
 			c.durabilityWait.Add(1)
@@ -258,29 +208,54 @@ func (c *Table) updatePrimaryBatchWithHandle(
 	if !c.deferredCanonicalLane() {
 		return ErrPrimaryBatchUnsupportedLane
 	}
-	var batch *WriteBatch
-	if private {
-		batch = c.filePrivateWriteBatch()
-		defer c.releasePrivateFileWriteBatch(batch)
-	} else {
-		batch = c.fileWriteBatch()
-		defer c.releaseFileWriteBatch(batch)
-	}
-	if err := fn(batch); err != nil {
-		return err
-	}
-	if len(batch.entries) == 0 {
-		return c.settleUnheldLocked()
-	}
+	journalTarget, err = fn()
+	return err
+}
+
+func (c *Table) commitPrimaryBatchLocked(batch *WriteBatch) (uint64, error) {
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-		return err
+		return 0, err
 	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
-		return err
+		return 0, err
 	}
-	_, target, applyErr := c.applyPrimaryBatch(batch)
-	journalTarget = target
-	return applyErr
+	_, target, err := c.applyPrimaryBatch(batch)
+	return target, err
+}
+
+// applyPreparedPrimaryBatch commits an already-staged, caller-owned WriteBatch
+// (for example a single-table Database.Update / UpdateTables) without
+// cloning its entries, keys, or values into the table's scratch batch.
+func (c *Table) applyPreparedPrimaryBatch(batch *WriteBatch) error {
+	return c.withPrimaryBatchWriter(func() (uint64, error) {
+		if batch == nil || len(batch.entries) == 0 {
+			return 0, nil
+		}
+		return c.commitPrimaryBatchLocked(batch)
+	})
+}
+
+func (c *Table) updatePrimaryBatchWithHandle(
+	fn func(*WriteBatch) error,
+	private bool,
+) error {
+	return c.withPrimaryBatchWriter(func() (uint64, error) {
+		var batch *WriteBatch
+		if private {
+			batch = c.filePrivateWriteBatch()
+			defer c.releasePrivateFileWriteBatch(batch)
+		} else {
+			batch = c.fileWriteBatch()
+			defer c.releaseFileWriteBatch(batch)
+		}
+		if err := fn(batch); err != nil {
+			return 0, err
+		}
+		if len(batch.entries) == 0 {
+			return 0, c.settleUnheldLocked()
+		}
+		return c.commitPrimaryBatchLocked(batch)
+	})
 }
 
 // applyPrimaryBatch runs the stage/durability/publish protocol, retrying inside

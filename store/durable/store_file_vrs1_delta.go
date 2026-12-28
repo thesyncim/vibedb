@@ -360,9 +360,6 @@ func (d *VRS1DeltaOverlay) RowDead(r int) bool {
 	return d.rowDead != nil && r>>6 < len(d.rowDead) && d.rowDead[r>>6]&(1<<(uint(r)&63)) != 0
 }
 
-// AllRowsLive reports whether every overlay row counts.
-func (d *VRS1DeltaOverlay) AllRowsLive() bool { return d.deadRows == 0 }
-
 // vrs1DeltaBuilder turns a table's logged changes into overlays of one base
 // copy. Readers take turns: whoever finds the newest overlay behind the table
 // brings it up to date for everybody.

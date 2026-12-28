@@ -200,15 +200,6 @@ func OpenSidecarBundleMmap(path string, s *Snapshot) (*SidecarBundle, error) {
 	return sb, nil
 }
 
-// DecodeSidecarBundle validates an in-memory VSB1 slice into a SidecarBundle.
-func DecodeSidecarBundle(raw []byte, s *Snapshot) (*SidecarBundle, error) {
-	var v storeio.VSB1View
-	if err := storeio.OpenVSB1Into(raw, &v); err != nil {
-		return nil, ErrSidecarBundleCorrupt
-	}
-	return decodeSidecarBundleView(&v, s)
-}
-
 func decodeSidecarBundleView(v *storeio.VSB1View, s *Snapshot) (*SidecarBundle, error) {
 	id := SnapshotIdentity{
 		StoreID:     v.Identity.StoreID,

@@ -458,25 +458,20 @@ func (c *Table) preparePrimaryExactRebase(
 		contrib := &byIndex[indexID]
 		for i := range contrib.masks {
 			masks := contrib.masks[i]
-			if (masks[0] | masks[1] | masks[2] | masks[3]) == 0 {
+			var qMask uint8
+			for q := range 4 {
+				if masks[q] != 0 {
+					qMask |= 1 << uint(q)
+				}
+			}
+			if qMask == 0 {
 				continue
 			}
-			termBytes := contrib.termBytes(uint16(i))
-			chainHash := primaryExactTermChainHash(
-				storeio.IndexTermRouteHash(c.storeID, termBytes),
-				uint32(indexID),
-			)
-			for quadrant := uint32(0); quadrant < 4; quadrant++ {
-				if masks[quadrant] == 0 {
-					continue
-				}
-				tileID := uint32(bucket)<<2 | quadrant
-				if !c.emitPrimaryExactTermRecord(
-					epoch, prepared, chainHash, uint32(indexID), termBytes,
-					tileID, generation, masks[quadrant],
-				) {
-					return false, nil
-				}
+			if !c.emitExactDiffTermQuadrants(
+				epoch, prepared, uint32(indexID), contrib.termBytes(uint16(i)),
+				bucket, generation, qMask, masks,
+			) {
+				return false, nil
 			}
 		}
 	}

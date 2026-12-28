@@ -136,78 +136,10 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 					c.primaryMacroSplitRequired.Add(1)
 					return nil, nil, nil, ErrPrimaryMacroSplitRequired
 				}
-				var repStack [16]storeio.SegmentedTabletRouterLeaf
-				replacements := repStack[:0]
-				if parts > len(repStack) {
-					replacements = make([]storeio.SegmentedTabletRouterLeaf, 0, parts)
-				}
-				var fenceStack [256]byte
-				fenceArena := fenceStack[:0]
-				totalFence := 0
-				for p := 1; p < parts; p++ {
-					totalFence += len(rows[len(rows)*p/parts].Key)
-				}
-				if totalFence > len(fenceStack) {
-					fenceArena = make([]byte, 0, totalFence)
-				}
-				for p := range parts {
-					start := len(rows) * p / parts
-					end := len(rows) * (p + 1) / parts
-					var (
-						localID uint16
-						bucket  storeio.BucketID
-						fence   []byte
-						zone    storeio.BucketZone
-					)
-					if p == 0 {
-						localID = current[sourceIndex].localID
-						bucket = route.Bucket
-						fence = current[sourceIndex].fence
-						zone = current[sourceIndex].zone
-					} else {
-						localID = extraLocalIDs[p-1]
-						bucketU, bucketOK := storeio.MakeTabletLocalIdentityBucket(
-							tabletID, uint32(localID),
-						)
-						if !bucketOK {
-							return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
-						}
-						bucket = storeio.BucketID(bucketU)
-						fStart := len(fenceArena)
-						fEnd := fStart + len(rows[start].Key)
-						fenceArena = fenceArena[:fEnd]
-						var fenceErr error
-						fence, fenceErr = storeio.ShortestPrimaryFence(
-							fenceArena[fStart:fEnd:fEnd], rows[start-1].Key, rows[start].Key,
-						)
-						if fenceErr != nil {
-							return nil, nil, nil, fenceErr
-						}
-					}
-					partRef, encErr := c.encodeStructuralLeaf(
-						tx, generation, bucket, rows[start:end],
-					)
-					if encErr != nil {
-						return nil, nil, nil, encErr
-					}
-					replacements = append(replacements, storeio.SegmentedTabletRouterLeaf{
-						LocalID: localID, Fence: fence, Ref: partRef, Zone: zone,
-					})
-				}
-				final := make(
-					[]storeio.SegmentedTabletRouterLeaf, 0, len(current)+parts-1,
+				return c.partitionReplacement(
+					tx, generation, tabletID, route.Bucket, current,
+					sourceIndex, rows, parts, extraLocalIDs,
 				)
-				for at := range current {
-					if at != sourceIndex {
-						final = append(final, storeio.SegmentedTabletRouterLeaf{
-							LocalID: current[at].localID, Fence: current[at].fence,
-							Ref: current[at].ref, Zone: current[at].zone,
-						})
-						continue
-					}
-					final = append(final, replacements...)
-				}
-				return final, []storeio.PageRef{current[sourceIndex].ref}, nil, nil
 			}
 			median := len(rows) / 2
 			if len(rows) >= primarySplitFullLeafRows && bytes.Compare(keyBytes, rows[len(rows)-1].Key) > 0 {

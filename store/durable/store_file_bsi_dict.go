@@ -426,108 +426,52 @@ func AppendTableDictBSIInto(dst []byte, idx *TableDictBSIIndex) []byte {
 		return dst
 	}
 	start := len(dst)
-	var hdr [tableDictBSIHdrLen]byte
-	hdr[0], hdr[1], hdr[2], hdr[3] = tableDictBSIMagic0, tableDictBSIMagic1, tableDictBSIMagic2, tableDictBSIMagic3
-	hdr[4] = tableDictBSIVer
-	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(idx.Cols)))
-	copy(hdr[8:24], idx.Identity.StoreID[:])
-	binary.LittleEndian.PutUint64(hdr[24:32], idx.Identity.Generation)
-	binary.LittleEndian.PutUint64(hdr[32:40], idx.Identity.PrimaryRoot.Offset)
-	binary.LittleEndian.PutUint64(hdr[40:48], idx.Identity.PrimaryRoot.LogicalID)
-	binary.LittleEndian.PutUint64(hdr[48:56], idx.Identity.PrimaryRoot.Generation)
-	binary.LittleEndian.PutUint32(hdr[56:60], idx.Identity.PrimaryRoot.Length)
-	hdr[60] = byte(idx.Identity.PrimaryRoot.Kind)
-	binary.LittleEndian.PutUint64(hdr[64:72], idx.Identity.FileEnd)
-	binary.LittleEndian.PutUint64(hdr[72:80], idx.RowCount)
-	dst = append(dst, hdr[:]...)
-
+	dst = appendSidecarIdentityHeader(
+		dst, [4]byte{tableDictBSIMagic0, tableDictBSIMagic1, tableDictBSIMagic2, tableDictBSIMagic3},
+		tableDictBSIVer, uint16(len(idx.Cols)), false, 0, idx.Identity, idx.RowCount,
+	)
 	for i := range idx.Cols {
 		c := &idx.Cols[i]
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(c.Name)))
-		dst = append(dst, c.Name...)
-		if c.Supported {
-			dst = append(dst, 1)
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(c.raw)))
-			dst = append(dst, c.raw...)
-		} else {
-			dst = append(dst, 0)
-			dst = binary.LittleEndian.AppendUint32(dst, 0)
-		}
+		dst = appendSidecarStr(dst, c.Name)
+		dst = appendSidecarOptionalBlob(dst, c.Supported, c.raw)
 	}
-	crc := storeio.PageChecksum(dst[start:])
-	return binary.LittleEndian.AppendUint32(dst, crc)
+	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
 // DecodeTableDictBSIInto validates a TDI1 block (magic, version, flags, CRC32C,
 // trailing bytes, and every inner VBD1 column) fail-closed into dst.
 func DecodeTableDictBSIInto(raw []byte, dst *TableDictBSIIndex) error {
-	if dst == nil || len(raw) < tableDictBSIHdrLen+tableDictBSICRCLen {
+	if dst == nil {
 		return ErrTableDictBSICorrupt
 	}
-	if raw[0] != tableDictBSIMagic0 || raw[1] != tableDictBSIMagic1 || raw[2] != tableDictBSIMagic2 || raw[3] != tableDictBSIMagic3 || raw[4] != tableDictBSIVer {
-		return ErrTableDictBSICorrupt
+	colCount16, _, id, rowCount, pos, end, err := decodeSidecarIdentityHeader(
+		raw, [4]byte{tableDictBSIMagic0, tableDictBSIMagic1, tableDictBSIMagic2, tableDictBSIMagic3},
+		tableDictBSIVer, false, ErrTableDictBSICorrupt,
+	)
+	if err != nil {
+		return err
 	}
-	if raw[5] != 0 || raw[61] != 0 || raw[62] != 0 || raw[63] != 0 {
-		return ErrTableDictBSICorrupt
-	}
-	end := len(raw) - tableDictBSICRCLen
-	wantCRC := binary.LittleEndian.Uint32(raw[end:])
-	if storeio.PageChecksum(raw[:end]) != wantCRC {
-		return ErrTableDictBSICorrupt
-	}
-
-	colCount := int(binary.LittleEndian.Uint16(raw[6:8]))
-	var id SnapshotIdentity
-	copy(id.StoreID[:], raw[8:24])
-	id.Generation = binary.LittleEndian.Uint64(raw[24:32])
-	id.PrimaryRoot = storeio.PageRef{
-		Offset:     binary.LittleEndian.Uint64(raw[32:40]),
-		LogicalID:  binary.LittleEndian.Uint64(raw[40:48]),
-		Generation: binary.LittleEndian.Uint64(raw[48:56]),
-		Length:     binary.LittleEndian.Uint32(raw[56:60]),
-		Kind:       storeio.PageKind(raw[60]),
-	}
-	id.FileEnd = binary.LittleEndian.Uint64(raw[64:72])
-	rowCount := binary.LittleEndian.Uint64(raw[72:80])
-
-	cols := make([]TableDictBSIColumn, colCount)
-	pos := tableDictBSIHdrLen
-	for i := range colCount {
-		if pos+2 > end {
+	cols := make([]TableDictBSIColumn, int(colCount16))
+	for i := range cols {
+		name, nextPos, ok := decodeSidecarStr(raw, pos, end)
+		if !ok || end-nextPos < 1 {
 			return ErrTableDictBSICorrupt
 		}
-		nLen := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
-		pos += 2
-		if pos+nLen+5 > end {
+		sup := raw[nextPos]
+		colRaw, nextPos, ok := decodeSidecarBlob(raw, nextPos+1, end)
+		if !ok || sup > 1 {
 			return ErrTableDictBSICorrupt
 		}
-		name := string(raw[pos : pos+nLen])
-		pos += nLen
-		sup := raw[pos]
-		pos++
-		bLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
-		pos += 4
-		if sup != 0 && sup != 1 {
-			return ErrTableDictBSICorrupt
-		}
-		if pos+bLen > end {
-			return ErrTableDictBSICorrupt
-		}
+		pos = nextPos
 		col := &cols[i]
 		col.Name = name
 		if sup == 0 {
-			if bLen != 0 {
+			if len(colRaw) != 0 {
 				return ErrTableDictBSICorrupt
 			}
 			continue
 		}
-		colRaw := raw[pos : pos+bLen]
-		pos += bLen
-		if err := storeio.OpenVBD1Into(colRaw, &col.view); err != nil {
-			return ErrTableDictBSICorrupt
-		}
-		if uint64(col.view.Rows()) != rowCount {
+		if err := storeio.OpenVBD1Into(colRaw, &col.view); err != nil || uint64(col.view.Rows()) != rowCount {
 			return ErrTableDictBSICorrupt
 		}
 		col.raw = colRaw
