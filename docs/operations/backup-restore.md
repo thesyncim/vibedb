@@ -88,7 +88,7 @@ When a backup fails, the command prints `cluster backup create: <reason>` to sta
 | `consistent snapshot history unavailable` | The time is older than a group's before-image history. | For a default backup, retry with the same ID. If it keeps failing, see the [history limit](../design/backup-restore.md#limitations). For `--snapshot-timestamp`, choose a time at or above the earliest timestamp the message names, or omit the flag. |
 | `backup ID was published in the other mode` | The ID already published a backup in the other mode: consistent, or with `--allow-partial-transactions`. Either retry is refused. | Retry in the mode the message names, or use a new ID. |
 | `inconsistent HLC snapshot timestamp: published snapshot timestamp ... differs from requested` | The ID already published a backup at another `--snapshot-timestamp`. | Use a new ID. |
-| `gateway: catalog changed during backup collection: 3 attempts exhausted` | A split, merge, move or schema change kept invalidating the list of groups. Nothing was recorded. | Wait for the topology change to finish. Retry with the same ID. |
+| `gateway: catalog changed during backup collection: <detail> (3 attempts exhausted)` | A split, merge, move or schema change kept invalidating the list of groups. Nothing was recorded. | Wait for the topology change to finish. Retry with the same ID. |
 | `was submitted at catalog generation N, now M; use a new backup_id` | The ID is recorded against an older catalog. | Start a new backup with a new ID. |
 | `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. | [Release](#list-and-release-backups) a backup you no longer need. |
 | `vibedb-gateway: backup operator unavailable` | The gateway has no backup repository, or it rejected the request. | Check the `-backup-repository` options and the profile's capability. |
@@ -241,6 +241,15 @@ When `-pitr-archive-dir` or `-pitr-s3-bucket` is configured, `serve-node` and `s
 
 Archive replay operates on one group at a time; it cannot activate a replacement cluster or recover data written before archiving began.
 
+| `serve-node` / `serve-rf3` flag | Default | Meaning |
+| --- | --- | --- |
+| `-pitr-archive-dir` | unset | Local archive directory. Cannot be combined with `-pitr-s3-bucket`. |
+| `-pitr-s3-bucket`, `-pitr-s3-prefix` | unset | S3-compatible destination. |
+| `-pitr-s3-endpoint`, `-pitr-s3-region`, `-pitr-s3-path-style` | unset | Endpoint, region and addressing overrides. |
+| `-pitr-interval` | `5s` | Background flush interval. |
+| `-pitr-max-segment-records` | `4096` | Records per segment. |
+| `-pitr-retention-ceiling-bytes` | 1 GiB | Retained log above which a failing archive no longer holds checkpoints ([checkpoint hold](#how-the-archive-behaves)). |
+
 1. Check the archive. Set `archive` to the directory or `s3://` location.
 
    ```sh
@@ -251,13 +260,18 @@ Archive replay operates on one group at a time; it cannot activate a replacement
    chain_verified=true continuous=true gaps=0 backups=<n> segments=<n> total_records=<n> total_bytes=<n> lsn_range=<first>..<last>
    owner identity=cluster-<id>/node-<id>
    group name=<group> raft_index_range=<first>..<last> entries=<n>
+   gap group=<group> missing_raft_indexes=<from>..<to> lsn=<n> recorded=<bool> timestamp=<RFC 3339>
+   timestamp_range=<first>..<last>
+   backup id=<id> base_lsn=<n> timestamp=<RFC 3339> artifacts=<n> bytes=<n>
+   segment id=<n> lsn=<first>..<last> records=<n> compression=<name> bytes=<n> uncompressed=<n> min_ts=<RFC 3339> max_ts=<RFC 3339> sha256=<hex>
    ```
 
-   `continuous=false` comes with one `gap group=<group>
-   missing_raft_indexes=<from>..<to>` line per missing range. Choose a
-   group and an index before its first gap.
+   The `owner`, `group`, `gap`, `backup` and `segment` lines repeat, one per
+   item. `continuous=false` comes with one `gap` line per missing range.
+   Choose a group and an index before its first gap.
 
-2. Replay the group into a fresh output directory.
+2. Replay the group into a fresh output directory. `--group-id` may be omitted
+   when the archive holds one group.
 
    ```sh
    vibedb cluster pitr restore --archive "$archive" --group-id "$group" \
