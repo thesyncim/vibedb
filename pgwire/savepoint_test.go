@@ -148,18 +148,24 @@ func TestSavepointSerializationFailureRetryLoop(t *testing.T) {
 	blocker := dial(t, srv)
 	blocker.startup(map[string]string{"user": "tester", "database": "app"})
 
-	assertReadyStatus(t, requireQueryReady(t, c, `BEGIN`), statusInTx)
-	requireWireOK(t, c.query(
-		`UPDATE docs SET "$doc" = '{"id":"k","name":"loser"}' WHERE id = 'k'`))
-
 	assertReadyStatus(t, requireQueryReady(t, blocker, `BEGIN`), statusInTx)
 	requireWireOK(t, blocker.query(
 		`UPDATE docs SET "$doc" = '{"id":"k","name":"winner"}' WHERE id = 'k'`))
+
+	assertReadyStatus(t, requireQueryReady(t, c, `BEGIN ISOLATION LEVEL REPEATABLE READ`), statusInTx)
+	// Pin c's REPEATABLE READ snapshot before blocker commits.
+	requireSelect(t, c, `SELECT id FROM docs WHERE id = 'k'`)
+	conflictCh := make(chan []backendMessage, 1)
+	go func() {
+		conflictCh <- c.query(
+			`UPDATE docs SET "$doc" = '{"id":"k","name":"loser"}' WHERE id = 'k'`)
+	}()
 	assertReadyStatus(t, requireQueryReady(t, blocker, `COMMIT`), statusIdle)
 
-	conflict := c.query(`COMMIT`)
+	conflict := <-conflictCh
 	expectError(t, conflict, sqlstateSerializationFailure)
-	assertReadyStatus(t, conflict, statusIdle)
+	assertReadyStatus(t, conflict, statusFailedT)
+	assertReadyStatus(t, requireQueryReady(t, c, `ROLLBACK`), statusIdle)
 
 	// Caller retry loop: open a fresh transaction and re-apply the write.
 	assertReadyStatus(t, requireQueryReady(t, c, `BEGIN`), statusInTx)

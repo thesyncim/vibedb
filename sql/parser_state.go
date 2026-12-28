@@ -116,6 +116,9 @@ type parserOptional struct {
 	// selectSRF is the set-returning unnest(...) SELECT item awaiting its
 	// FROM item, or nil. It is cold: only such a statement allocates it.
 	selectSRF *selectSRF
+	// groupingSets is non-nil only for GROUPING SETS / ROLLUP / CUBE / () or
+	// queries calling GROUPING(...).
+	groupingSets *groupingSetsState
 	// nested is allocated only when the statement contains a subquery, keeping
 	// ordinary Parser values at one pointer of added state rather than a slice.
 	nested *nestedParsers

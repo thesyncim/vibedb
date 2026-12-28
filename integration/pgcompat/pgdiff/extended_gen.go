@@ -449,9 +449,9 @@ func (g *extGen) genGroupingSets() []Statement {
 	case 1:
 		return []Statement{{
 			SQL: fmt.Sprintf(
-				"SELECT grp, active, COUNT(*) AS cnt, SUM(val) AS sum_val "+
+				"SELECT grp, active, COUNT(*) AS cnt, SUM(val) AS sum_val, GROUPING(grp, active) AS gmask "+
 					"FROM %s GROUP BY ROLLUP (grp, active) "+
-					"ORDER BY grp ASC NULLS LAST, active ASC NULLS LAST",
+					"ORDER BY grp ASC NULLS LAST, active ASC NULLS LAST, gmask ASC",
 				g.pTable,
 			),
 			Kind:    StmtQuery,
@@ -460,9 +460,9 @@ func (g *extGen) genGroupingSets() []Statement {
 	default:
 		return []Statement{{
 			SQL: fmt.Sprintf(
-				"SELECT grp, active, COUNT(*) AS cnt, COALESCE(SUM(val), 0) AS sum_val "+
+				"SELECT grp, active, COUNT(*) AS cnt, COALESCE(SUM(val), 0) AS sum_val, GROUPING(grp, active) AS gmask "+
 					"FROM %s GROUP BY CUBE (grp, active) "+
-					"ORDER BY grp ASC NULLS LAST, active ASC NULLS LAST",
+					"ORDER BY grp ASC NULLS LAST, active ASC NULLS LAST, gmask ASC",
 				g.pTable,
 			),
 			Kind:    StmtQuery,

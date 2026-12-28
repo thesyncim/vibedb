@@ -243,6 +243,15 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 	c.recordKeys(keys)
 }
 
+func (d *database) observeTableConflict(name string) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if tbl := d.tables.get(name); tbl != nil {
+		return tbl.conflicts.observe()
+	}
+	return 0
+}
+
 // collectionMutationPublished recognizes both an ordinarily visible
 // publication and a durability failure whose in-process outcome is uncertain.
 // The latter must advance the logical clock conservatively: allowing a

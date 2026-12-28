@@ -81,6 +81,12 @@ func (p *Parser) scalarStarts(tok token) bool {
 	if scalarStarts(tok) {
 		return true
 	}
+	if tok.kind == tokIdent && tokenTextEqual(tok, "GROUPING") {
+		peek := p.lx
+		if peek.next().kind == tokLParen {
+			return true
+		}
+	}
 	// Unquoted built-ins were checked above. A quoted function name or
 	// a dynamically registered function still needs name resolution.
 	if tok.kind != tokQuotedIdent && p.funcResolver == nil {

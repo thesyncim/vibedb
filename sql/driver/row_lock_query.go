@@ -89,11 +89,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			// row-lock acquisition is guaranteed to be detected.
 			var snapRev uint64
 			if s.conn.tx.isolation == IsolationReadCommitted {
-				s.conn.db.mu.RLock()
-				if t := s.conn.db.tables.get(tableName); t != nil {
-					snapRev = t.conflicts.observe()
-				}
-				s.conn.db.mu.RUnlock()
+				snapRev = s.conn.db.observeTableConflict(tableName)
 			}
 			if err := s.conn.tx.beginQueryStatement(ctx, s); err != nil {
 				s.conn.db.rowLocks.releaseFrom(owner, lockMark)

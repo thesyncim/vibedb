@@ -156,21 +156,28 @@ func runPGWireDocumentedError(t *testing.T, capability conformance.Case, multi b
 	blocker := dial(t, srv)
 	blocker.startup(map[string]string{"user": "tester", "database": "app"})
 
-	assertReadyStatus(t, requireQueryReady(t, c, `BEGIN`), statusInTx)
-	for _, table := range pgCapabilityTables(multi) {
-		pgCapabilityMust(t, c.query(fmt.Sprintf(
-			`UPDATE %s SET "$doc" = '{"id":"a","grp":"loser","n":2}' WHERE id = 'a'`, table,
-		)))
-	}
-
 	assertReadyStatus(t, requireQueryReady(t, blocker, `BEGIN`), statusInTx)
 	pgCapabilityMust(t, blocker.query(
 		`UPDATE docs SET "$doc" = '{"id":"a","grp":"winner","n":3}' WHERE id = 'a'`))
+
+	assertReadyStatus(t, requireQueryReady(t, c, `BEGIN ISOLATION LEVEL REPEATABLE READ`), statusInTx)
+	// Pin c's REPEATABLE READ snapshot before blocker commits.
+	requireSelect(t, c, `SELECT id FROM docs WHERE id = 'a'`)
+	if multi {
+		pgCapabilityMust(t, c.query(
+			`UPDATE extras SET "$doc" = '{"id":"a","grp":"loser","n":2}' WHERE id = 'a'`))
+	}
+	conflictCh := make(chan []backendMessage, 1)
+	go func() {
+		conflictCh <- c.query(
+			`UPDATE docs SET "$doc" = '{"id":"a","grp":"loser","n":2}' WHERE id = 'a'`)
+	}()
 	assertReadyStatus(t, requireQueryReady(t, blocker, `COMMIT`), statusIdle)
 
-	conflict := c.query(`COMMIT`)
+	conflict := <-conflictCh
 	expectError(t, conflict, sqlstateSerializationFailure)
-	assertReadyStatus(t, conflict, statusIdle)
+	assertReadyStatus(t, conflict, statusFailedT)
+	assertReadyStatus(t, requireQueryReady(t, c, `ROLLBACK`), statusIdle)
 	// Winner published only on docs; every other participant stays at the
 	// pre-conflict cut — the loser's multi-table write set published nothing.
 	want["docs"]["a"] = "winner"

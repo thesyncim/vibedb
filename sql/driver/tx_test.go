@@ -420,11 +420,11 @@ func TestConcurrentTransactionsOnOneHandle(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"base","writer":"initial"}`); err != nil {
 		t.Fatal(err)
 	}
-	first, err := db.Begin()
+	first, err := db.BeginTx(context.Background(), &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := db.Begin()
+	second, err := db.BeginTx(context.Background(), &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,16 +432,26 @@ func TestConcurrentTransactionsOnOneHandle(t *testing.T) {
 		`{"id":"base","writer":"first"}`, "base"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Exec(`UPDATE docs SET "$doc" = ? WHERE id = ?`,
-		`{"id":"base","writer":"second"}`, "base"); err != nil {
+	// Pin second's snapshot before first commits; second's UPDATE blocks on
+	// first's row lock and aborts with ErrTransactionConflict once first commits.
+	var before string
+	if err := second.QueryRow(`SELECT writer FROM docs WHERE id = ?`, "base").Scan(&before); err != nil {
 		t.Fatal(err)
 	}
+	secondErr := make(chan error, 1)
+	go func() {
+		_, err := second.Exec(`UPDATE docs SET "$doc" = ? WHERE id = ?`,
+			`{"id":"base","writer":"second"}`, "base")
+		secondErr <- err
+	}()
 	if err := first.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Commit(); !errors.Is(err, ErrTransactionConflict) {
-		t.Fatalf("second Commit = %v, want ErrTransactionConflict", err)
+	if err := <-secondErr; !errors.Is(err, ErrTransactionConflict) {
+		_ = second.Rollback()
+		t.Fatalf("second UPDATE = %v, want ErrTransactionConflict", err)
 	}
+	_ = second.Rollback()
 }
 
 func TestTransactionRejectsABAWriteConflict(t *testing.T) {
@@ -457,14 +467,14 @@ func TestTransactionRejectsABAWriteConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	transaction, err := db.Begin()
+	transaction, err := db.BeginTx(context.Background(), &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := transaction.Exec(
-		`UPDATE docs SET "$doc" = ? WHERE id = ?`,
-		`{"id":"base","writer":"transaction"}`, "base",
-	); err != nil {
+	var before string
+	if err := transaction.QueryRow(
+		`SELECT writer FROM docs WHERE id = ?`, "base",
+	).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(
@@ -479,8 +489,20 @@ func TestTransactionRejectsABAWriteConflict(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := transaction.Commit(); !errors.Is(err, ErrTransactionConflict) {
-		t.Fatalf("Commit after X -> Y -> X = %v, want ErrTransactionConflict", err)
+	_, err = transaction.Exec(
+		`UPDATE docs SET "$doc" = ? WHERE id = ?`,
+		`{"id":"base","writer":"transaction"}`, "base",
+	)
+	if !errors.Is(err, ErrTransactionConflict) {
+		if err == nil {
+			err = transaction.Commit()
+		}
+		if !errors.Is(err, ErrTransactionConflict) {
+			_ = transaction.Rollback()
+			t.Fatalf("Update/Commit after X -> Y -> X = %v, want ErrTransactionConflict", err)
+		}
+	} else {
+		_ = transaction.Rollback()
 	}
 
 	var writer string

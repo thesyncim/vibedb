@@ -119,8 +119,71 @@ func (p *Parser) parseGroupBy() error {
 	if err := p.expectKeyword(kwBy, "BY after GROUP"); err != nil {
 		return err
 	}
-	totalKeys := 0
+	if p.atGroupingSetKeyword() || p.tok.kind == tokLParen {
+		firstSets, isExt, err := p.parseGroupingElement()
+		if err != nil {
+			return err
+		}
+		if isExt {
+			return p.parseGroupByWithSets(firstSets)
+		}
+		// Plain element parsed before noticing a later GROUPING SETS / ROLLUP / CUBE / ().
+		if len(firstSets) == 1 && len(firstSets[0].keys) == 1 {
+			k := firstSets[0].keys[0]
+			if k.path != nil {
+				p.groupBy = append(p.groupBy, k.path)
+			} else if k.scalar != nil {
+				ext := p.extensions()
+				ext.GroupByScalars = append(ext.GroupByScalars, k.scalar)
+			}
+			if p.tok.kind != tokComma {
+				p.out.GroupBy = p.groupBy
+				return nil
+			}
+			p.advance()
+		}
+	}
+	totalKeys := len(p.groupBy) + len(p.out.GroupByScalarExprs())
 	for {
+		if p.atGroupingSetKeyword() || p.tok.kind == tokLParen {
+			nextSets, isExt, err := p.parseGroupingElement()
+			if err != nil {
+				return err
+			}
+			if isExt {
+				var prefix []groupingKey
+				for _, path := range p.groupBy {
+					prefix = append(prefix, groupingKey{path: path})
+				}
+				for _, sc := range p.out.GroupByScalarExprs() {
+					prefix = append(prefix, groupingKey{scalar: sc})
+				}
+				combined, err := p.crossGroupingSets([]groupingSet{{keys: prefix}}, nextSets, p.tok.pos)
+				if err != nil {
+					return err
+				}
+				return p.parseGroupByWithSets(combined)
+			}
+			if len(nextSets) == 1 && len(nextSets[0].keys) == 1 {
+				k := nextSets[0].keys[0]
+				if k.path != nil {
+					p.groupBy = append(p.groupBy, k.path)
+				} else if k.scalar != nil {
+					ext := p.extensions()
+					ext.GroupByScalars = append(ext.GroupByScalars, k.scalar)
+				}
+				totalKeys++
+				if totalKeys > maxClauseItems {
+					return p.errfAt(p.tok.pos, "GROUP BY may hold at most %d keys", maxClauseItems)
+				}
+				if p.tok.kind != tokComma {
+					p.out.GroupBy = p.groupBy
+					return nil
+				}
+				p.advance()
+				continue
+			}
+		}
 		pos := p.tok.pos
 		switch {
 		case p.tok.kind == tokNumber:

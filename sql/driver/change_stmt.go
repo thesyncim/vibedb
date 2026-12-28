@@ -4,8 +4,10 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
+	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	dml "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
@@ -78,17 +80,123 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 	}
 	var keys []string
 	var err error
-	if join := statement.JoinFilter(); join != nil {
-		if err = t.readJoinTargets(ctx, m, join, args, joined); err == nil {
-			keys = w.joined.keys
+	lockRows := t.distributedTarget == nil && c.db != nil
+	lockMark := len(t.rowLocks)
+	lockMode := rowLockNoKeyUpdate
+	if lockRows && (statement.Kind() == query.DMLDelete || c.updateAssignsPrimaryKey(statement)) {
+		lockMode = rowLockUpdate
+	}
+	snapRev := m.snapRev
+	origIncarnation := state.incarnation
+	if !lockRows {
+		if join := statement.JoinFilter(); join != nil {
+			if err = t.readJoinTargets(ctx, m, join, args, joined); err == nil {
+				keys = w.joined.keys
+			}
+		} else {
+			keys, err = c.matchingKeysTransaction(ctx, t, statement, args, state, len(w.rows.document))
+		}
+		if err != nil {
+			return nil, err
 		}
 	} else {
-		keys, err = c.matchingKeysTransaction(ctx, t, statement, args, state, len(w.rows.document))
-	}
-	if err != nil {
-		return nil, err
+		epqDone := false
+		for attempt := 0; attempt < maxRowLockReadCommittedRetries; attempt++ {
+			if attempt > 0 {
+				w.joined.end()
+				snapRev = c.db.observeTableConflict(m.tableName)
+				if err = t.beginMutationStatement(ctx, statement, m.prepared); err != nil {
+					c.db.rowLocks.releaseFrom(t, lockMark)
+					return nil, err
+				}
+				var ok bool
+				state, ok = t.tables.find(m.tableName)
+				if !ok || state.incarnation != origIncarnation {
+					c.db.rowLocks.releaseFrom(t, lockMark)
+					return nil, fmt.Errorf(
+						"%w: table %q was dropped or replaced during update",
+						ErrTransactionConflict, m.tableName,
+					)
+				}
+				m.state = state
+			}
+			if join := statement.JoinFilter(); join != nil {
+				if err = t.readJoinTargets(ctx, m, join, args, joined); err == nil {
+					keys = w.joined.keys
+				}
+			} else {
+				keys, err = c.matchingKeysTransaction(ctx, t, statement, args, state, len(w.rows.document))
+			}
+			if err != nil {
+				c.db.rowLocks.releaseFrom(t, lockMark)
+				return nil, err
+			}
+			if len(t.rowLocks) > lockMark {
+				var keep bytemap.Set
+				keep.Reserve(len(keys))
+				for _, pk := range keys {
+					keep.AddString(pk)
+				}
+				c.db.rowLocks.releaseExcept(t, lockMark, m.tableName, &keep)
+			}
+			lockOrder := keys
+			if statement.JoinFilter() != nil && len(keys) > 1 {
+				lockOrder = slices.Clone(keys)
+				slices.Sort(lockOrder)
+			}
+			anyWaited := false
+			anyTransitioned := false
+			for _, pk := range lockOrder {
+				_, waited, transitioned, acqErr := c.db.rowLocks.acquire(
+					ctx, t, m.tableName, pk, lockMode, false, false,
+				)
+				if acqErr != nil {
+					c.db.rowLocks.releaseFrom(t, lockMark)
+					return nil, acqErr
+				}
+				if waited {
+					anyWaited = true
+				}
+				if transitioned {
+					anyTransitioned = true
+				}
+			}
+			if t.isolation == IsolationReadCommitted {
+				changed := anyWaited
+				if !changed && (attempt == 0 || anyTransitioned) && state.incarnation != nil && len(keys) > 0 {
+					c.db.mu.Lock()
+					c.db.drainPendingConflictsLocked()
+					changed = state.incarnation.conflicts.changedSince(snapRev)
+					c.db.mu.Unlock()
+				}
+				if changed {
+					continue
+				}
+			} else if state.conflicts != nil && len(keys) > 0 {
+				c.db.mu.Lock()
+				c.db.drainPendingConflictsLocked()
+				_, _, conflict := state.conflicts.conflict(state.conflictRevision, keys)
+				c.db.mu.Unlock()
+				if conflict {
+					c.db.rowLocks.releaseFrom(t, lockMark)
+					return nil, fmt.Errorf(
+						"%w: could not serialize access due to concurrent update on %q",
+						ErrTransactionConflict, m.tableName,
+					)
+				}
+			}
+			epqDone = true
+			break
+		}
+		if !epqDone {
+			c.db.rowLocks.releaseFrom(t, lockMark)
+			return nil, errors.New("vibedb: UPDATE/DELETE exceeded Read Committed re-evaluation limit")
+		}
 	}
 	if err := t.consumePrimaryMutationGuard(m.tableName, keys); err != nil {
+		if lockRows {
+			c.db.rowLocks.releaseFrom(t, lockMark)
+		}
 		return nil, err
 	}
 
@@ -138,6 +246,9 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 	}
 	n, err := w.write.Run(ctx, source, dml.Target{Txn: (*txAccess)(t), Writer: access, Rules: rules, After: w.after})
 	if err != nil {
+		if lockRows {
+			c.db.rowLocks.releaseFrom(t, lockMark)
+		}
 		return nil, err
 	}
 	if returning != nil {
