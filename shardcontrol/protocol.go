@@ -9,20 +9,19 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-var canonicalScratchPool = sync.Pool{New: func() any {
-	b := make([]byte, 0, 1024)
-	return &b
-}}
+const (
+	defaultScratchBytes = 1024
+	maxScratchBytes     = 64 << 10
+)
 
-var frameScratchPool = sync.Pool{New: func() any {
-	b := make([]byte, 0, 1024)
-	return &b
-}}
+var canonicalScratchPool = memlife.NewBytePool(defaultScratchBytes, maxScratchBytes)
+
+var frameScratchPool = memlife.NewBytePool(defaultScratchBytes, maxScratchBytes)
 
 var ErrWire = errors.New("shardcontrol: invalid control frame")
 
@@ -157,14 +156,12 @@ func canonicalPayload(payload []byte, allowEmpty bool) bool {
 		canonical, err := vibejson.AppendCanonicalize(stack[:0], payload)
 		return err == nil && bytes.Equal(canonical, payload)
 	}
-	bufPtr := canonicalScratchPool.Get().(*[]byte)
+	bufPtr := canonicalScratchPool.Get(0)
 	buf := (*bufPtr)[:0]
 	canonical, err := vibejson.AppendCanonicalize(buf, payload)
 	ok := err == nil && bytes.Equal(canonical, payload)
-	if cap(canonical) <= 64<<10 {
-		*bufPtr = canonical[:0]
-		canonicalScratchPool.Put(bufPtr)
-	}
+	*bufPtr = canonical
+	canonicalScratchPool.Put(bufPtr)
 	return ok
 }
 
@@ -269,15 +266,13 @@ func writeAndReleaseFrame(writer io.Writer, bufPtr *[]byte, frame []byte, err er
 	if err == nil {
 		err = writeFull(writer, frame)
 	}
-	if cap(frame) <= 64<<10 {
-		*bufPtr = frame[:0]
-		frameScratchPool.Put(bufPtr)
-	}
+	*bufPtr = frame
+	frameScratchPool.Put(bufPtr)
 	return err
 }
 
 func WriteRequest(writer io.Writer, request *Request) error {
-	bufPtr := frameScratchPool.Get().(*[]byte)
+	bufPtr := frameScratchPool.Get(0)
 	frame, err := AppendRequest((*bufPtr)[:0], request)
 	return writeAndReleaseFrame(writer, bufPtr, frame, err)
 }
@@ -291,7 +286,7 @@ func ReadRequest(reader io.Reader) (Request, error) {
 }
 
 func WriteResponse(writer io.Writer, response *Response) error {
-	bufPtr := frameScratchPool.Get().(*[]byte)
+	bufPtr := frameScratchPool.Get(0)
 	frame, err := AppendResponse((*bufPtr)[:0], response)
 	return writeAndReleaseFrame(writer, bufPtr, frame, err)
 }

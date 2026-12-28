@@ -13,10 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const snapshotBlock = imageblock.Size
@@ -85,7 +85,7 @@ func openSizedObject(path string) (*os.File, int64, error) {
 
 // One ordered stream per changed file. Each frame carries an offset,
 // length and payload. The zero-length trailer gives the new file size.
-var deltaHeaders = sync.Pool{New: func() any { return new([12]byte) }}
+var deltaHeaders = memlife.NewPool[[12]byte](nil, nil)
 
 func writeDeltaSpan(w io.Writer, frame *[12]byte, offset uint64, data []byte) error {
 	binary.LittleEndian.PutUint64(frame[:], offset)
@@ -105,7 +105,7 @@ func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) 
 	defer buf.Release()
 	prev := imageblock.Borrow()
 	defer prev.Release()
-	frame := deltaHeaders.Get().(*[12]byte)
+	frame := deltaHeaders.Get()
 	defer deltaHeaders.Put(frame)
 	for off := uint64(0); ; {
 		if err := ctx.Err(); err != nil {
@@ -188,7 +188,7 @@ func applySnapshotDelta(dst *os.File, src io.Reader, buf []byte) error {
 		return err
 	}
 	limit := info.Size()
-	frame := deltaHeaders.Get().(*[12]byte)
+	frame := deltaHeaders.Get()
 	defer deltaHeaders.Put(frame)
 	var end int64
 	for {

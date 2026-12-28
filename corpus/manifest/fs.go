@@ -13,17 +13,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32*1024)
-		return &b
-	},
-}
+var copyBufPool = memlife.NewBytePool(32*1024, 32*1024)
 
 func splitSafeSegments(relPath string) ([]string, error) {
 	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") || strings.ContainsRune(relPath, '\\') {
@@ -55,8 +50,8 @@ func hashRegularInRoot(root *os.Root, dirFile *os.File, relPath string) (string,
 	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
-	bufp := copyBufPool.Get().(*[]byte)
-	n, err := io.CopyBuffer(h, f, *bufp)
+	bufp := copyBufPool.Get(32 * 1024)
+	n, err := io.CopyBuffer(h, f, (*bufp)[:32*1024])
 	copyBufPool.Put(bufp)
 	if err != nil {
 		return "", 0, fmt.Errorf("manifest: read %q: %w", relPath, err)
@@ -89,8 +84,8 @@ func verifyFileRefInRoot(root *os.Root, dirFile *os.File, ref fileRef, syncFile 
 	}
 
 	h := sha256.New()
-	bufp := copyBufPool.Get().(*[]byte)
-	n, err := io.CopyBuffer(h, f, *bufp)
+	bufp := copyBufPool.Get(32 * 1024)
+	n, err := io.CopyBuffer(h, f, (*bufp)[:32*1024])
 	copyBufPool.Put(bufp)
 	if err != nil {
 		return nil, fmt.Errorf("%s (%q): read: %w", ref.role, ref.path, err)

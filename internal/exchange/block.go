@@ -2,9 +2,9 @@ package exchange
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -34,7 +34,7 @@ func ValidBlockLimits(columns, maxRows, maxBytes uint32) bool {
 func AppendBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error) {
 	start := len(dst)
 	if rows.Len() >= xcb2MinRows && rows.Columns() > 0 {
-		enc := csb2EncPool.Get().(*csb2EncState)
+		enc := csb2EncPool.Get()
 		out, ok := enc.tryEncodeRows(dst, rows)
 		csb2EncPool.Put(enc)
 		if ok {
@@ -49,7 +49,7 @@ func AppendBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error
 }
 
 func appendLegacyBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error) {
-	w := writers.Get().(*colwire.StreamWriter)
+	w := writers.Get()
 	defer putWriter(w)
 	start := len(dst)
 	w.Reset(rows.Columns(), dst)
@@ -63,16 +63,18 @@ func appendLegacyBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte,
 	return out, nil
 }
 
-var writers = sync.Pool{New: func() any {
+var writers = memlife.NewPool(func() *colwire.StreamWriter {
 	// A block is one batch, so nothing is written before Finish.
 	return colwire.NewStreamWriter(0, colwire.StreamOptions{
 		Options:   colwire.Options{LZ4: true},
 		BatchRows: int(MaxBatchRows) + 1, Small: true,
 	})
-}}
+}, func(w *colwire.StreamWriter) bool {
+	w.Release()
+	return true
+})
 
 func putWriter(w *colwire.StreamWriter) {
-	w.Release()
 	writers.Put(w)
 }
 
@@ -213,7 +215,7 @@ func (b *block) addLegacy(dst []byte, rows *colwire.Rows) error {
 }
 
 func (b *block) open(dst []byte) {
-	b.writer = writers.Get().(*colwire.StreamWriter)
+	b.writer = writers.Get()
 	b.writer.Reset(b.held.Columns(), dst)
 }
 

@@ -376,7 +376,7 @@ func (owner *Owner) submit(
 	var returnDocsSlot *returnDocsPoolBuf
 	var returnDocsDst []byte
 	if n, has := waiter.HasReturnDocs(); has && n <= raftmodel.MaxNormalApplyReturnDocsBytes {
-		returnDocsSlot = returnDocsBufPool.Get().(*returnDocsPoolBuf)
+		returnDocsSlot = returnDocsBufPool.Get()
 		returnDocsDst = returnDocsSlot.data[:0]
 	}
 	completion, refusal, returnDocs, taken, takeErr := waiter.TakeCompletionIntoWithSidecars(

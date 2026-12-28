@@ -3,10 +3,10 @@ package raftservice
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -18,15 +18,9 @@ const (
 	maxAuthorityReadScratchBytes     = 64 << 10
 )
 
-var authorityReadScratchPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, defaultAuthorityReadScratchBytes)
-		return &buf
-	},
-}
+var authorityReadScratchPool = memlife.NewBytePool(defaultAuthorityReadScratchBytes, maxAuthorityReadScratchBytes)
 
 func acquireAuthorityReadScratch(hintCap int) *[]byte {
-	buf := authorityReadScratchPool.Get().(*[]byte)
 	need := hintCap
 	if need < defaultAuthorityReadScratchBytes {
 		need = defaultAuthorityReadScratchBytes
@@ -34,23 +28,10 @@ func acquireAuthorityReadScratch(hintCap int) *[]byte {
 	if need > maxAuthorityReadScratchBytes {
 		need = maxAuthorityReadScratchBytes
 	}
-	if cap(*buf) < need {
-		*buf = make([]byte, 0, need)
-	} else {
-		*buf = (*buf)[:0]
-	}
-	return buf
+	return authorityReadScratchPool.Get(need)
 }
 
 func releaseAuthorityReadScratch(buf *[]byte) {
-	if buf == nil {
-		return
-	}
-	if cap(*buf) > maxAuthorityReadScratchBytes {
-		*buf = nil
-	} else {
-		*buf = (*buf)[:0]
-	}
 	authorityReadScratchPool.Put(buf)
 }
 

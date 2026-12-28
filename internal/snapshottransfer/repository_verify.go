@@ -8,8 +8,8 @@ import (
 	"hash"
 	"io"
 	"os"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -34,21 +34,27 @@ func (s *verifierScratch) Read(p []byte) (int, error) {
 	return n, err
 }
 
+const maxPooledVerifierPayloadBytes = 256 << 10
+
 func (s *verifierScratch) release() {
-	s.reader.Reset(nil)
-	s.limited.R = nil
 	verifierScratchPool.Put(s)
 }
 
-var verifierScratchPool = sync.Pool{
-	New: func() any {
-		return &verifierScratch{
-			reader:  bufio.NewReaderSize(nil, 64<<10),
-			payload: make([]byte, 0, 64<<10),
-			hash:    sha256.New(),
-		}
-	},
+func (s *verifierScratch) resetForPool() bool {
+	s.reader.Reset(nil)
+	s.limited.R = nil
+	s.hash.Reset()
+	s.payload = memlife.ReuseBytes(s.payload, maxPooledVerifierPayloadBytes)
+	return true
 }
+
+var verifierScratchPool = memlife.NewPool(func() *verifierScratch {
+	return &verifierScratch{
+		reader:  bufio.NewReaderSize(nil, 64<<10),
+		payload: make([]byte, 0, 64<<10),
+		hash:    sha256.New(),
+	}
+}, (*verifierScratch).resetForPool)
 
 func verifyArtifactFile(
 	ctx context.Context, budget *migrationbudget.Budget, lease *migrationbudget.Lease,
@@ -84,7 +90,7 @@ func verifyReplicatedArtifactWithHashBudgeted(
 	if budget != nil {
 		src = budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
 	}
-	scratch := verifierScratchPool.Get().(*verifierScratch)
+	scratch := verifierScratchPool.Get()
 	defer scratch.release()
 	scratch.hash.Reset()
 	scratch.limited.R = src
@@ -152,7 +158,7 @@ func verifyFileHashBudgeted(
 	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
 		return err
 	}
-	s := sha256Pool.Get().(*sha256Scratch)
+	s := sha256Pool.Get()
 	s.h.Reset()
 	defer sha256Pool.Put(s)
 	var reader io.Reader = f

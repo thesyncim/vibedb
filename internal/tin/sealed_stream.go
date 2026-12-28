@@ -2,7 +2,8 @@ package tin
 
 import (
 	"io"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Streaming on-disk sealed index format ("tinF") and io.ReaderAt reader.
@@ -81,17 +82,19 @@ const (
 	streamWriteChunk = 32 << 10
 )
 
-var (
-	sealedReadScratchPool = sync.Pool{
-		New: func() any { return &SealedReadScratch{} },
-	}
+const (
+	maxPooledSealedReadBytes = 1 << 20
+	maxPooledSealedReadWords = 256 << 10
+)
 
-	streamCRCBufPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, 32*1024)
-			return &b
-		},
-	}
+var (
+	sealedReadScratchPool = memlife.NewPool(nil, func(sc *SealedReadScratch) bool {
+		return cap(sc.hdrBytes) <= maxPooledSealedReadBytes &&
+			cap(sc.rawBytes) <= maxPooledSealedReadBytes &&
+			cap(sc.words) <= maxPooledSealedReadWords
+	})
+
+	streamCRCBufPool = memlife.NewBytePool(32*1024, 32*1024)
 )
 
 // CompactDict is a pointer-free, GC-invisible term dictionary backed by three
@@ -286,7 +289,7 @@ type SealedReader struct {
 }
 
 func getSealedReadScratch() *SealedReadScratch {
-	return sealedReadScratchPool.Get().(*SealedReadScratch)
+	return sealedReadScratchPool.Get()
 }
 
 // borrow uses the caller's scratch when available. Only a nil receiver

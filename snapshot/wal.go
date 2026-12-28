@@ -6,6 +6,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"hash"
 	"io"
 	"os"
@@ -13,14 +17,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-var walHashPool = sync.Pool{New: func() any { return sha256.New() }}
+type walHashState struct {
+	h hash.Hash
+}
+
+var walHashPool = memlife.NewPool(
+	func() *walHashState { return &walHashState{h: sha256.New()} },
+	func(s *walHashState) bool { s.h.Reset(); return true },
+)
 
 // Position identifies a durable commit in a particular immutable snapshot.
 // Pass String() to Restore to select exactly this version.
@@ -155,12 +161,12 @@ func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 		return l.append()
 	}
 
-	h := walHashPool.Get().(hash.Hash)
-	h.Reset()
-	h.Write(header)
-	h.Write(data)
-	digest := h.Sum(b[len(header):len(header)])
-	walHashPool.Put(h)
+	hs := walHashPool.Get()
+	hs.h.Reset()
+	hs.h.Write(header)
+	hs.h.Write(data)
+	digest := hs.h.Sum(b[len(header):len(header)])
+	walHashPool.Put(hs)
 	// A crash between writes leaves a short final frame. The durable
 	// position advances only after the checksum and the sync succeed.
 	at := l.pos.End
@@ -264,9 +270,10 @@ func (l *walLog) streamFrame(r io.Reader, size int, mode walReadMode) (err error
 	if !ok {
 		return errWAL
 	}
-	h := walHashPool.Get().(hash.Hash)
-	h.Reset()
-	defer walHashPool.Put(h)
+	hs := walHashPool.Get()
+	hs.h.Reset()
+	defer walHashPool.Put(hs)
+	h := hs.h
 	written := 0
 	if receive {
 		defer func() {

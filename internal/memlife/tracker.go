@@ -29,6 +29,7 @@ const (
 	TagVGraph
 	TagExprJIT
 	TagByteMap
+	TagQueryScratch
 	NumTags
 )
 
@@ -40,6 +41,7 @@ var tagNames = [NumTags]string{
 	TagVGraph:       "vgraph",
 	TagExprJIT:      "exprjit",
 	TagByteMap:      "bytemap",
+	TagQueryScratch: "query_scratch",
 }
 
 // String returns the canonical metric label for t.

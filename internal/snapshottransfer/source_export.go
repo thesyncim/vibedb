@@ -104,7 +104,7 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	}
 	defer stage.abort()
 
-	scratch := sha256Pool.Get().(*sha256Scratch)
+	scratch := sha256Pool.Get()
 	scratch.h.Reset()
 	defer sha256Pool.Put(scratch)
 	writer := singlePassExportWriter{
@@ -151,7 +151,7 @@ func exportPinnedSnapshotResumable(
 	lease *migrationbudget.Lease,
 	options replicatedstate.SnapshotArtifactOptions,
 ) (Descriptor, replicatedstate.SnapshotArtifactManifest, error) {
-	scratch := sha256Pool.Get().(*sha256Scratch)
+	scratch := sha256Pool.Get()
 	scratch.h.Reset()
 	defer sha256Pool.Put(scratch)
 	firstPass := budgetedWriter{

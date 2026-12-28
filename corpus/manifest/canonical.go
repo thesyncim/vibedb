@@ -8,7 +8,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // manifestBody mirrors GenerationManifest without ManifestSHA256 so the
@@ -26,28 +27,18 @@ type manifestBody struct {
 	Rollback        *RollbackMeta    `json:"rollback,omitempty"`
 }
 
-var canonicalJSONBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 8192)
-		return &b
-	},
-}
+var canonicalJSONBufPool = memlife.NewBytePool(8192, 64*1024)
 
 func sumCanonicalBodySHA256(m *GenerationManifest) ([sha256.Size]byte, error) {
-	bp := canonicalJSONBufPool.Get().(*[]byte)
+	bp := canonicalJSONBufPool.Get(0)
 	raw, ok := appendCanonicalBodyJSON((*bp)[:0], m)
 	if ok {
 		sum := sha256.Sum256(raw)
-		if cap(raw) <= 64*1024 {
-			*bp = raw[:0]
-			canonicalJSONBufPool.Put(bp)
-		}
+		*bp = raw
+		canonicalJSONBufPool.Put(bp)
 		return sum, nil
 	}
-	if cap(*bp) <= 64*1024 {
-		*bp = (*bp)[:0]
-		canonicalJSONBufPool.Put(bp)
-	}
+	canonicalJSONBufPool.Put(bp)
 	fallback, err := m.canonicalBodyJSON()
 	if err != nil {
 		return [sha256.Size]byte{}, err

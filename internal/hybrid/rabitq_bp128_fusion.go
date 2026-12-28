@@ -1,9 +1,9 @@
 package hybrid
 
 import (
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"math"
 	"math/bits"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
@@ -314,24 +314,37 @@ func (sc *FilteredFusionScratch) prepareFastFilter(f DocFilter) (empty bool) {
 	return false
 }
 
-var filteredFusionScratchPool = sync.Pool{
-	New: func() any { return NewFilteredFusionScratch() },
+const (
+	maxPooledFusionDists  = 16384
+	maxPooledFusionHits   = 4096
+	maxPooledFusionStages = 8
+)
+
+func (sc *FilteredFusionScratch) resetForPool() bool {
+	sc.activeFilter = DocFilter{}
+	sc.activeWords = nil
+	sc.hasFastWords = false
+	sc.rbqDists = memlife.ReuseCap(sc.rbqDists, maxPooledFusionDists)
+	sc.rbqIVFOut = memlife.ReuseCap(sc.rbqIVFOut, maxPooledFusionHits)
+	sc.bm25Hits = memlife.ReuseCap(sc.bm25Hits, maxPooledFusionHits)
+	sc.roaringIDs = memlife.ReuseCap(sc.roaringIDs, maxPooledFusionHits)
+	sc.filterWords = memlife.ReuseCap(sc.filterWords, flatFilterMaxWords)
+	sc.denseHeap = memlife.ReuseCap(sc.denseHeap, maxPooledFusionHits)
+	sc.stageLists = memlife.ResetSlice(sc.stageLists, maxPooledFusionStages)
+	sc.stageWeights = memlife.ReuseCap(sc.stageWeights, maxPooledFusionStages)
+	return true
 }
+
+var filteredFusionScratchPool = memlife.NewPool(NewFilteredFusionScratch, (*FilteredFusionScratch).resetForPool)
 
 // AcquireFilteredFusionScratch retrieves a reusable scratch from the pool.
 func AcquireFilteredFusionScratch() *FilteredFusionScratch {
-	return filteredFusionScratchPool.Get().(*FilteredFusionScratch)
+	return filteredFusionScratchPool.Get()
 }
 
 // ReleaseFilteredFusionScratch clears borrowed filter references and returns
 // sc to the pool.
 func ReleaseFilteredFusionScratch(sc *FilteredFusionScratch) {
-	if sc == nil {
-		return
-	}
-	sc.activeFilter = DocFilter{}
-	sc.activeWords = nil
-	sc.hasFastWords = false
 	filteredFusionScratchPool.Put(sc)
 }
 

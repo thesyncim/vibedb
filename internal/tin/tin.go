@@ -21,6 +21,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // DocID identifies an indexed document. It is opaque to the index: callers
@@ -154,9 +156,16 @@ type queryScratch struct {
 	lenCacheBase uint64
 }
 
-var queryScratchPool = sync.Pool{
-	New: func() any { return new(queryScratch) },
-}
+const (
+	maxPooledQueryScratchDocs  = 1 << 16
+	maxPooledQueryScratchTerms = 256
+)
+
+var queryScratchPool = memlife.NewPool(nil, func(sc *queryScratch) bool {
+	return cap(sc.decIDs) <= maxPooledQueryScratchDocs &&
+		cap(sc.matchCands) <= maxPooledQueryScratchDocs &&
+		cap(sc.termLists) <= maxPooledQueryScratchTerms
+})
 
 func (ix *Index) getQueryScratch() *queryScratch {
 	if ix.hotScratch.Load() != nil {
@@ -164,7 +173,7 @@ func (ix *Index) getQueryScratch() *queryScratch {
 			return sc
 		}
 	}
-	return queryScratchPool.Get().(*queryScratch)
+	return queryScratchPool.Get()
 }
 
 func (ix *Index) putQueryScratch(sc *queryScratch) {

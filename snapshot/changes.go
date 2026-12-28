@@ -7,11 +7,11 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -321,10 +321,13 @@ func (c *JournalChanges) deliver(name, data []byte, decisions *storeio.ImageDeci
 
 // The pool holds only the hash and fixed-size header scratch. The reader
 // borrows a separate 64 KiB block for the duration of a cold resume.
-var historyReaders = sync.Pool{New: func() any { return &walBlocks{digest: sha256.New()} }}
+var historyReaders = memlife.NewPool(
+	func() *walBlocks { return &walBlocks{digest: sha256.New()} },
+	func(b *walBlocks) bool { b.digest.Reset(); return true },
+)
 
 func (c *JournalChanges) resume(from Position) error {
-	b := historyReaders.Get().(*walBlocks)
+	b := historyReaders.Get()
 	defer historyReaders.Put(b)
 	scratch := imageblock.Borrow()
 	defer scratch.Release()

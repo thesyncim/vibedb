@@ -48,8 +48,8 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 			t.Fatalf("standard slab %d cap=%d exceeds max=%d", i, cap(slab), byteSlabMaxBytes)
 		}
 	}
-	if len(arena.largeSlabs) != 2 {
-		t.Fatalf("largeSlabs = %d, want 2", len(arena.largeSlabs))
+	if arena.largeSlabsLen() != 2 {
+		t.Fatalf("largeSlabs = %d, want 2", arena.largeSlabsLen())
 	}
 	wantLen := smallCells*cellSize + (300 << 10) + (420 << 10)
 	if arena.len() != wantLen {
@@ -95,7 +95,7 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 		}
 	}
 	arena.release()
-	if arena.len() != 0 || arena.cap() != 0 || arena.slabs != nil || arena.largeSlabs != nil {
+	if arena.len() != 0 || arena.cap() != 0 || arena.slabs != nil || arena.extra != nil {
 		t.Fatalf("release retained storage: %+v", arena)
 	}
 }
@@ -149,9 +149,9 @@ func TestResultFileDataSlabParityAndReuse(t *testing.T) {
 		if exec.Result.RowCount != rows {
 			t.Fatalf("run %d RowCount = %d, want %d", run, exec.Result.RowCount, rows)
 		}
-		if len(exec.Result.fileData.slabs) < 2 || len(exec.Result.fileData.largeSlabs) != 1 {
+		if len(exec.Result.fileData.slabs) < 2 || exec.Result.fileData.largeSlabsLen() != 1 {
 			t.Fatalf("run %d expected multi-slab + 1 largeSlab, got slabs=%d largeSlabs=%d",
-				run, len(exec.Result.fileData.slabs), len(exec.Result.fileData.largeSlabs))
+				run, len(exec.Result.fileData.slabs), exec.Result.fileData.largeSlabsLen())
 		}
 		for i := range rows {
 			got, ok := exec.Result.Columns[1].Cells[i].Text()
@@ -208,9 +208,9 @@ func TestStatementScalarOrderedSlabArenaMultiSlabAndOversized(t *testing.T) {
 			t.Fatalf("run %d RowCount = %d, want %d", run, exec.Result.RowCount, rows)
 		}
 		ord := stmt.scalarStatement().ordered
-		if len(ord.arena.slabs) < 2 || len(ord.arena.largeSlabs) != 1 {
+		if len(ord.arena.slabs) < 2 || ord.arena.largeSlabsLen() != 1 {
 			t.Fatalf("run %d expected multi-slab + 1 largeSlab in ordered.arena, got slabs=%d largeSlabs=%d",
-				run, len(ord.arena.slabs), len(ord.arena.largeSlabs))
+				run, len(ord.arena.slabs), ord.arena.largeSlabsLen())
 		}
 		for i := range rows {
 			wantID := int64(rows - 1 - i)

@@ -88,17 +88,15 @@ var (
 		return t
 	}()
 	shardSeed atomic.Uint64
-	shardPool = sync.Pool{
-		New: func() any {
-			return &shardTokens[shardSeed.Add(1)&registryShardMask]
-		},
-	}
+	shardPool = memlife.NewPool(func() *shardToken {
+		return &shardTokens[shardSeed.Add(1)&registryShardMask]
+	}, nil)
 )
 
 // pickShard returns a P-local shard hint in [0, registryShards) with zero
 // heap allocations and zero cross-core atomic contention on the warm path.
 func pickShard() uint8 {
-	tok := shardPool.Get().(*shardToken)
+	tok := shardPool.Get()
 	idx := tok.idx
 	shardPool.Put(tok)
 	return idx

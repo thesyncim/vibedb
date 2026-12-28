@@ -4,8 +4,8 @@ package serviceauthz
 
 import (
 	"slices"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -17,9 +17,11 @@ type authorizationSQLParser struct {
 	visited   []*sqlast.SelectStmt
 }
 
-var authorizationSQLParsers = sync.Pool{
-	New: func() any { return new(authorizationSQLParser) },
-}
+var authorizationSQLParsers = memlife.NewPool(nil, func(w *authorizationSQLParser) bool {
+	w.visited = memlife.ResetSlice(w.visited, 64)
+	w.statement = sqlast.Statement{}
+	return true
+})
 
 // SQLCapability parses the complete canonical statement and derives authority
 // from its sealed AST kind. A prefix is never sufficient evidence: malformed,
@@ -27,7 +29,7 @@ var authorizationSQLParsers = sync.Pool{
 // therefore fails closed before execution. Warm parsers are pooled so the
 // successful authorization path remains allocation-free.
 func SQLCapability(sql string) Capability {
-	workspace := authorizationSQLParsers.Get().(*authorizationSQLParser)
+	workspace := authorizationSQLParsers.Get()
 	err := workspace.parser.ParseStatement(&workspace.statement, sql)
 	kind := workspace.statement.Kind
 	unproven := false
@@ -41,9 +43,6 @@ func SQLCapability(sql string) Capability {
 			}
 		}
 	}
-	clear(workspace.visited)
-	workspace.visited = workspace.visited[:0]
-	workspace.statement = sqlast.Statement{}
 	if len(sql) > maxRetainedAuthorizationSQLBytes {
 		workspace.parser.Release()
 	}
