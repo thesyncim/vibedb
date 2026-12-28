@@ -42,30 +42,30 @@ type scannedLapse struct {
 // Headers precede slots and bindings. Tenant bytes are copied into one arena
 // because RangeRaw may reuse its value buffer on the very next row.
 type sessionImageScanner struct {
-	headers     map[[sha256.Size]byte]scannedSession
-	identities  map[[sha256.Size]byte][sha256.Size]byte
+	headers     rsFlatTable[[sha256.Size]byte, scannedSession]
+	identities  rsFlatTable[[sha256.Size]byte, [sha256.Size]byte]
 	tenantArena []byte
 	epochs      []uint64
 	lapses      []scannedLapse
 	lapsing     uint64
-	fences      map[[18]byte]sessionFence
-	fenceRefs   map[[18]byte]uint64
+	fences      rsFlatTable[[18]byte, sessionFence]
+	fenceRefs   rsFlatTable[[18]byte, uint64]
 	unfenced    uint64
 	slots       uint64
 	bindings    uint64
 }
 
 func (s *sessionImageScanner) init(state *State) {
-	s.headers = make(map[[sha256.Size]byte]scannedSession, int(state.SessionCount))
-	s.identities = make(map[[sha256.Size]byte][sha256.Size]byte, int(state.SessionCount))
+	s.headers.initCap(int(state.SessionCount))
+	s.identities.initCap(int(state.SessionCount))
 	s.tenantArena = make([]byte, 0, int(state.SessionCount)*16)
 	s.epochs = make([]uint64, 0, int(state.SessionCount))
-	s.fences = make(map[[18]byte]sessionFence, int(state.HistoricalFenceCount))
-	s.fenceRefs = make(map[[18]byte]uint64, int(state.HistoricalFenceCount))
+	s.fences.initCap(int(state.HistoricalFenceCount))
+	s.fenceRefs.initCap(int(state.HistoricalFenceCount))
 }
 
 func (s *sessionImageScanner) observeFence(state *State, key, value []byte) error {
-	if uint64(len(s.fences)) >= state.HistoricalFenceCount {
+	if uint64(s.fences.len()) >= state.HistoricalFenceCount {
 		return ErrSessionCorrupt
 	}
 	f, err := openSessionFence(value)
@@ -76,7 +76,7 @@ func (s *sessionImageScanner) observeFence(state *State, key, value []byte) erro
 	if !bytes.Equal(key, want[:]) {
 		return ErrSessionCorrupt
 	}
-	s.fences[want] = f
+	s.fences.set(want, f, rsFenceKeyHash)
 	return nil
 }
 
@@ -105,28 +105,28 @@ func (s *sessionImageScanner) observeHeader(state *State, key, value []byte, max
 		view.ClientEpoch > state.SessionEpochHighWater {
 		return fmt.Errorf("%w: session header", ErrSessionCorrupt)
 	}
-	if _, duplicate := s.headers[view.Digest]; duplicate {
+	if s.headers.has(view.Digest, rsSHA256Hash) {
 		return fmt.Errorf("%w: duplicate session", ErrSessionCorrupt)
 	}
-	if uint64(len(s.headers)) >= maxSessions {
+	if uint64(s.headers.len()) >= maxSessions {
 		return fmt.Errorf("%w: session count exceeds configured bound", ErrSessionCorrupt)
 	}
 	stableDigest := sessionAuthorityIdentityKey(view.AuthorityClass, view.Tenant, view.ClientID)
-	if _, duplicate := s.identities[stableDigest]; duplicate ||
+	if s.identities.has(stableDigest, rsSHA256Hash) ||
 		len(s.tenantArena) > math.MaxInt32-len(view.Tenant) {
 		return fmt.Errorf("%w: duplicate or excessive stable identity", ErrSessionCorrupt)
 	}
 	offset := len(s.tenantArena)
 	s.tenantArena = append(s.tenantArena, view.Tenant...)
-	s.headers[view.Digest] = scannedSession{
+	s.headers.set(view.Digest, scannedSession{
 		epoch: view.ClientEpoch, authorityClass: view.AuthorityClass,
 		tenantOffset: uint32(offset), tenantBytes: uint8(len(view.Tenant)),
 		clientID:     view.ClientID,
 		highSequence: view.HighSequence, leaseDeadline: view.LeaseDeadlineUnixNano,
 		physicalSlots: view.PhysicalSlotCount,
 		retryWindow:   view.RetryWindow, status: view.Status,
-	}
-	s.identities[stableDigest] = view.Digest
+	}, rsSHA256Hash)
+	s.identities.set(stableDigest, view.Digest, rsSHA256Hash)
 	s.epochs = append(s.epochs, view.ClientEpoch)
 
 	if executionSessionLapses(view.AuthorityClass, view.LeaseDeadlineUnixNano) {
@@ -144,7 +144,7 @@ func (s *sessionImageScanner) observeSlot(state *State, key, value []byte) error
 	if err != nil || !bytes.Equal(key, want[:]) {
 		return fmt.Errorf("%w: slot key mismatch", ErrSessionCorrupt)
 	}
-	summary, ok := s.headers[view.SessionDigest]
+	summary, ok := s.headers.get(view.SessionDigest, rsSHA256Hash)
 	if !ok || view.Slot >= summary.physicalSlots {
 		return fmt.Errorf("%w: slot outside session header", ErrSessionCorrupt)
 	}
@@ -154,13 +154,14 @@ func (s *sessionImageScanner) observeSlot(state *State, key, value []byte) error
 	// physicalSlots, the exact count checked after the scan proves the
 	// complete [0, physicalSlots) set without a per-session bitmap.
 	summary.seenSlots++
-	if err := validateStoredSessionSlot(*state, view, sessionFenceLookup{fences: s.fences}); err != nil {
+	if err := validateStoredSessionSlot(*state, view, sessionFenceLookup{fences: &s.fences}); err != nil {
 		return err
 	}
 	if view.ResultCode == ResultStaleFence {
 		s.unfenced++
 	} else if view.RoutingVersion != state.Binding.RoutingVersion || view.RouteGeneration != state.Binding.RouteGeneration {
-		s.fenceRefs[sessionFenceKey(view.RoutingVersion, view.RouteGeneration)]++
+		fk := sessionFenceKey(view.RoutingVersion, view.RouteGeneration)
+		s.fenceRefs.set(fk, s.fenceRefs.getOrZero(fk, rsFenceKeyHash)+1, rsFenceKeyHash)
 	}
 	if err := validateSessionSlotAgainstHeader(SessionView{
 		Digest: view.SessionDigest, ClientEpoch: summary.epoch,
@@ -178,7 +179,7 @@ func (s *sessionImageScanner) observeSlot(state *State, key, value []byte) error
 		summary.latestSeen = true
 		summary.latestResult = view.ResultCode
 	}
-	s.headers[view.SessionDigest] = summary
+	s.headers.set(view.SessionDigest, summary, rsSHA256Hash)
 	s.slots++
 	return nil
 }
@@ -193,11 +194,11 @@ func (s *sessionImageScanner) observeBinding(key, value []byte, maxSessions uint
 	// A binding lives exactly as long as its session. OpenSessionRecord
 	// already verified the session digest. After matching the tenant and
 	// client, remember the bound class directly on that session.
-	sessionDigest, active := s.identities[view.Digest]
+	sessionDigest, active := s.identities.get(view.Digest, rsSHA256Hash)
 	if !active {
 		return fmt.Errorf("%w: authority binding without session", ErrSessionCorrupt)
 	}
-	summary := s.headers[sessionDigest]
+	summary := s.headers.getOrZero(sessionDigest, rsSHA256Hash)
 	if summary.bindingSeen || s.bindings >= maxSessions {
 		return fmt.Errorf("%w: duplicate or excessive authority binding", ErrSessionCorrupt)
 	}
@@ -209,13 +210,13 @@ func (s *sessionImageScanner) observeBinding(key, value []byte, maxSessions uint
 	}
 	summary.bindingClass = view.AuthorityClass
 	summary.bindingSeen = true
-	s.headers[sessionDigest] = summary
+	s.headers.set(sessionDigest, summary, rsSHA256Hash)
 	s.bindings++
 	return nil
 }
 
-func (s *sessionImageScanner) checkCounts(state *State, pins map[executionpin.PinID]*scannedExecutionPin) error {
-	if uint64(len(s.headers)) != state.SessionCount || s.slots != state.SessionSlotCount ||
+func (s *sessionImageScanner) checkCounts(state *State, pins *rsFlatTable[executionpin.PinID, *scannedExecutionPin]) error {
+	if uint64(s.headers.len()) != state.SessionCount || s.slots != state.SessionSlotCount ||
 		s.bindings != state.AuthorityBindingCount {
 		return fmt.Errorf("%w: session row counts", ErrStateCorrupt)
 	}
@@ -225,23 +226,27 @@ func (s *sessionImageScanner) checkCounts(state *State, pins map[executionpin.Pi
 		return fmt.Errorf("%w: execution-session lapse rows", ErrSessionCorrupt)
 	}
 	for _, lapse := range s.lapses {
-		summary, ok := s.headers[lapse.digest]
+		summary, ok := s.headers.get(lapse.digest, rsSHA256Hash)
 		if !ok || summary.epoch != lapse.epoch || summary.leaseDeadline != lapse.deadline ||
 			!executionSessionLapses(summary.authorityClass, summary.leaseDeadline) {
 			return fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
 		}
 	}
-	if err := checkExecutionPinHolders(s.headers, pins); err != nil {
+	if err := checkExecutionPinHolders(&s.headers, pins); err != nil {
 		return err
 	}
 	var historicalSlots uint64
-	for key, f := range s.fences {
-		if s.fenceRefs[key] != f.refs || historicalSlots > math.MaxUint64-f.refs {
+	for i := range s.fences.slots {
+		if !s.fences.slots[i].used {
+			continue
+		}
+		key, f := s.fences.slots[i].key, s.fences.slots[i].val
+		if s.fenceRefs.getOrZero(key, rsFenceKeyHash) != f.refs || historicalSlots > math.MaxUint64-f.refs {
 			return ErrSessionCorrupt
 		}
 		historicalSlots += f.refs
 	}
-	if uint64(len(s.fences)) != state.HistoricalFenceCount || historicalSlots != state.HistoricalFenceSlots || s.unfenced != state.UnfencedSessionSlots {
+	if uint64(s.fences.len()) != state.HistoricalFenceCount || historicalSlots != state.HistoricalFenceSlots || s.unfenced != state.UnfencedSessionSlots {
 		return fmt.Errorf("%w: fence reference counts", ErrSessionCorrupt)
 	}
 	return nil
@@ -256,14 +261,22 @@ func (s *sessionImageScanner) checkRings() error {
 			return fmt.Errorf("%w: duplicate session epoch", ErrSessionCorrupt)
 		}
 	}
-	for authorityDigest, sessionDigest := range s.identities {
-		summary := s.headers[sessionDigest]
+	for i := range s.identities.slots {
+		if !s.identities.slots[i].used {
+			continue
+		}
+		authorityDigest, sessionDigest := s.identities.slots[i].key, s.identities.slots[i].val
+		summary := s.headers.getOrZero(sessionDigest, rsSHA256Hash)
 		if !summary.bindingSeen || summary.bindingClass != summary.authorityClass {
 			return fmt.Errorf("%w: session authority binding digest=%x class=%d",
 				ErrSessionCorrupt, authorityDigest, summary.authorityClass)
 		}
 	}
-	for _, summary := range s.headers {
+	for i := range s.headers.slots {
+		if !s.headers.slots[i].used {
+			continue
+		}
+		summary := s.headers.slots[i].val
 		// OpenSessionRecord requires physicalSlots == min(highSequence, retryWindow).
 		if summary.seenSlots != summary.physicalSlots || !summary.latestSeen ||
 			summary.order.finish(summary.highSequence, summary.retryWindow) != nil ||

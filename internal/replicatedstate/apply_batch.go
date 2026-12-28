@@ -26,7 +26,7 @@ type normalBatchWorkspace struct {
 	attemptedMarks []logicalOverlayMark
 	plan           commandPlanScratch
 	entryHasher    normalEntryHasher
-	excluded       map[[transactionControlStorageKeyBytes]byte]struct{}
+	excluded       retiredExclusionSet
 	controlUpdates []transactionRowMutation
 	controlArena   []byte
 	commandScopes  []distributedtxn.IntentScope
@@ -69,13 +69,7 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 	workspace.plan.release()
 	workspace.relationMarks = memlife.ReuseCap(workspace.relationMarks, replication.MaxRelationsPerBundle)
 	workspace.attemptedMarks = memlife.ReuseCap(workspace.attemptedMarks, replication.MaxRelationsPerBundle)
-	if len(workspace.excluded) != 0 {
-		if len(workspace.excluded) > maxNormalBatchRetainedOverlayEntries {
-			workspace.excluded = nil
-		} else {
-			clear(workspace.excluded)
-		}
-	}
+	workspace.excluded.reset(maxNormalBatchRetainedOverlayEntries)
 	workspace.controlUpdates = memlife.ResetSlice(workspace.controlUpdates[:cap(workspace.controlUpdates)], maxNormalBatchRetainedOverlayEntries)
 	workspace.controlArena = memlife.ReuseBytes(workspace.controlArena, maxNormalBatchRetainedBufferBytes)
 	workspace.commandScopes = memlife.ReuseCap(workspace.commandScopes, distributedtxn.MaxIntentScopes)
@@ -439,15 +433,12 @@ func (m *Machine) applyNormalBatch(
 			selectedSessions++
 			var transactionDelta transactionStateDelta
 			if transaction {
-				if batch.excluded == nil {
-					batch.excluded = make(map[[transactionControlStorageKeyBytes]byte]struct{}, 16)
-				}
 				batch.plan.captureReturnDocs = completions != nil
 				transactionPlan, planErr := m.planTransactionCommand(
 					command, meta.Index, working,
 					pointSnapshot{overlay: &batch.system},
 					planningSnapshots, entryCommitClock(working.CommitClock, meta), &batch.plan, nil,
-					batch.excluded,
+					&batch.excluded,
 				)
 				plan, transactionRows, transactionDelta =
 					transactionPlan.command, transactionPlan.rows, transactionPlan.delta

@@ -3,6 +3,7 @@ package replicatedstate
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +13,212 @@ import (
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+func rsMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func rsBytesHash(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for len(b) >= 8 {
+		h ^= binary.LittleEndian.Uint64(b)
+		h *= 1099511628211
+		b = b[8:]
+	}
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return rsMix64(h)
+}
+
+func rsSHA256Hash(k [sha256.Size]byte) uint64 {
+	return rsMix64(binary.LittleEndian.Uint64(k[0:8]) ^
+		binary.LittleEndian.Uint64(k[8:16])*0x9e3779b97f4a7c15 ^
+		binary.LittleEndian.Uint64(k[16:24])*0xbf58476d1ce4e5b9 ^
+		binary.LittleEndian.Uint64(k[24:32])*0x94d049bb133111eb)
+}
+
+func rsFenceKeyHash(k [18]byte) uint64 {
+	return rsBytesHash(k[:])
+}
+
+func rsTxControlKeyHash(k [transactionControlStorageKeyBytes]byte) uint64 {
+	return rsBytesHash(k[:])
+}
+
+func rsIntentIDHash(k transactionIntentIdentity) uint64 {
+	return rsMix64(uint64(k.relation)*0x9e3779b97f4a7c15 ^ rsSHA256Hash(k.digest))
+}
+
+func rsScannedTxnKeyHash(k scannedTransactionKey) uint64 {
+	h := uint64(k.role)*0x9e3779b97f4a7c15 ^ rsBytesHash(k.id[:])
+	return rsMix64(h)
+}
+
+func rsPinIDHash(k executionpin.PinID) uint64 {
+	return rsBytesHash(k[:])
+}
+
+func rsNextPow2(n int) int {
+	size := 16
+	for size < n {
+		size <<= 1
+	}
+	return size
+}
+
+type rsFlatSlot[K comparable, V any] struct {
+	key  K
+	val  V
+	used bool
+}
+
+// rsFlatTable is a flat, open-addressed hash table with Knuth Algorithm R
+// backward-shift deletion. No function pointer is stored on the struct, so
+// pointer-free K and V keep backing slices on noscan spans.
+type rsFlatTable[K comparable, V any] struct {
+	slots []rsFlatSlot[K, V]
+	n     int
+}
+
+func (t *rsFlatTable[K, V]) len() int {
+	if t == nil {
+		return 0
+	}
+	return t.n
+}
+
+func (t *rsFlatTable[K, V]) initCap(capHint int) {
+	if capHint <= 0 {
+		return
+	}
+	t.slots = make([]rsFlatSlot[K, V], rsNextPow2(capHint*2))
+	t.n = 0
+}
+
+func (t *rsFlatTable[K, V]) grow(newCap int, hashFn func(K) uint64) {
+	old := t.slots
+	t.slots = make([]rsFlatSlot[K, V], newCap)
+	mask := uint64(newCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		pos := hashFn(old[i].key) & mask
+		for t.slots[pos].used {
+			pos = (pos + 1) & mask
+		}
+		t.slots[pos] = old[i]
+	}
+}
+
+func (t *rsFlatTable[K, V]) lookupSlot(key K, hashFn func(K) uint64) int {
+	if len(t.slots) == 0 {
+		return -1
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := hashFn(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			return -1
+		}
+		if s.key == key {
+			return int(pos)
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *rsFlatTable[K, V]) get(key K, hashFn func(K) uint64) (V, bool) {
+	if pos := t.lookupSlot(key, hashFn); pos >= 0 {
+		return t.slots[pos].val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *rsFlatTable[K, V]) getOrZero(key K, hashFn func(K) uint64) V {
+	v, _ := t.get(key, hashFn)
+	return v
+}
+
+func (t *rsFlatTable[K, V]) has(key K, hashFn func(K) uint64) bool {
+	return t.lookupSlot(key, hashFn) >= 0
+}
+
+func (t *rsFlatTable[K, V]) set(key K, val V, hashFn func(K) uint64) {
+	if len(t.slots) == 0 {
+		t.slots = make([]rsFlatSlot[K, V], 16)
+	} else if (t.n+1)*2 > len(t.slots) {
+		t.grow(len(t.slots)*2, hashFn)
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := hashFn(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			s.key = key
+			s.val = val
+			s.used = true
+			t.n++
+			return
+		}
+		if s.key == key {
+			s.val = val
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *rsFlatTable[K, V]) delete(key K, hashFn func(K) uint64) bool {
+	if t.n == 0 || len(t.slots) == 0 {
+		return false
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := hashFn(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			return false
+		}
+		if s.key == key {
+			break
+		}
+		pos = (pos + 1) & mask
+	}
+	t.n--
+	i := pos
+	j := i
+	for {
+		j = (j + 1) & mask
+		if !t.slots[j].used {
+			break
+		}
+		k := hashFn(t.slots[j].key) & mask
+		if i <= j {
+			if i < k && k <= j {
+				continue
+			}
+		} else {
+			if i < k || k <= j {
+				continue
+			}
+		}
+		t.slots[i] = t.slots[j]
+		i = j
+	}
+	var zero rsFlatSlot[K, V]
+	t.slots[i] = zero
+	return true
+}
 
 // scanSystemSnapshot verifies the hidden image in one ordered pass. Counts
 // in the returned state have been checked against the rows. Only an opening
@@ -66,7 +273,7 @@ func scanSystemSnapshot(
 			statePresent = true
 			sessions.init(&state)
 			transactions.init(&state)
-			pins.records = make(map[executionpin.PinID]*scannedExecutionPin, int(state.ActiveExecutionPinCount))
+			pins.records.initCap(int(state.ActiveExecutionPinCount))
 			return nil
 
 		case len(key) == 18 && bytes.Equal(key[:2], sessionFencePrefix[:]):
@@ -141,7 +348,7 @@ func scanSystemSnapshot(
 			if resultErr != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
 				return errors.Join(resultErr, keyErr, fmt.Errorf("%w: route-gate result", ErrStateCorrupt))
 			}
-			summary, known := sessions.headers[record.SessionDigest]
+			summary, known := sessions.headers.get(record.SessionDigest, rsSHA256Hash)
 			if !known || !summary.bindingSeen || summary.bindingClass != summary.authorityClass {
 				return fmt.Errorf("%w: unbound route-gate result", ErrStateCorrupt)
 			}
@@ -263,7 +470,7 @@ func scanSystemSnapshot(
 		}
 	}
 	if !statePresent {
-		if len(sessions.headers) != 0 || sessions.slots != 0 || sessions.bindings != 0 || routeGateHeadPresent ||
+		if sessions.headers.len() != 0 || sessions.slots != 0 || sessions.bindings != 0 || routeGateHeadPresent ||
 			len(routeGateRecords) != 0 || routeGateResultCount != 0 {
 			return State{}, false, nil, fmt.Errorf("%w: rows without state", ErrStateCorrupt)
 		}
@@ -274,7 +481,7 @@ func scanSystemSnapshot(
 		return State{}, false, gate, nil
 	}
 
-	if err := sessions.checkCounts(&state, pins.records); err != nil {
+	if err := sessions.checkCounts(&state, &pins.records); err != nil {
 		return State{}, false, nil, err
 	}
 	if routeGateResultCount > sessions.bindings*uint64(retryWindow) {

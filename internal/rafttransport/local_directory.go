@@ -54,13 +54,10 @@ func (registry *StaticRegistry) BindLocalPeerContext(ctx context.Context, intent
 		return ErrPeerConflict
 	}
 	next := current.clone()
-	if next.physical == nil {
-		next.physical = make(map[NodeID]PhysicalPeer)
-	}
-	next.physical[registry.local] = intent.Peer
+	next.physical.set(registry.local, intent.Peer, nodeIDKeyHash)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	merged := registry.mergedPhysical(current)
-	merged[registry.local] = intent.Peer
+	merged.set(registry.local, intent.Peer, nodeIDKeyHash)
 	next.peerDigest = physicalPeerDigest(merged)
 	registry.publishDynamic(next)
 	return nil

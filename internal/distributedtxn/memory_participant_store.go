@@ -32,7 +32,7 @@ type memoryGroupStore struct {
 	scanIndex    []scanEntry
 	scanKeyArena []byte
 	scanID       uint64
-	txnIntents   map[uint64][]stagedIntentRef
+	txnIntents   u64Table[[]stagedIntentRef]
 	refsPool     [][]stagedIntentRef
 	absentReadTS hlc.Timestamp
 	locks        atomic.Pointer[memRowLockTable]
@@ -89,19 +89,17 @@ func (g *memoryGroupStore) cloneValueLocked(src []byte) []byte {
 // MemoryParticipantStore is a thread-safe multi-group MVCC ParticipantStore
 // built on internal/hlc.VersionChain.
 type MemoryParticipantStore struct {
-	groupsSnap atomic.Pointer[map[uint64]*memoryGroupStore]
+	groupsSnap atomic.Pointer[u64Table[*memoryGroupStore]]
 	_          cpu.CacheLinePad
 	mu         sync.Mutex
-	groups     map[uint64]*memoryGroupStore
+	groups     u64Table[*memoryGroupStore]
 }
 
 // NewMemoryParticipantStore constructs a new MemoryParticipantStore.
 func NewMemoryParticipantStore() *MemoryParticipantStore {
-	snap := make(map[uint64]*memoryGroupStore)
-	s := &MemoryParticipantStore{
-		groups: make(map[uint64]*memoryGroupStore),
-	}
-	s.groupsSnap.Store(&snap)
+	snap := &u64Table[*memoryGroupStore]{}
+	s := &MemoryParticipantStore{}
+	s.groupsSnap.Store(snap)
 	return s
 }
 
@@ -110,7 +108,7 @@ func (s *MemoryParticipantStore) getGroup(groupID uint64) *memoryGroupStore {
 	if m == nil {
 		return nil
 	}
-	return (*m)[groupID]
+	return m.getOrZero(groupID)
 }
 
 func (s *MemoryParticipantStore) getOrCreateGroup(groupID uint64) *memoryGroupStore {
@@ -119,18 +117,14 @@ func (s *MemoryParticipantStore) getOrCreateGroup(groupID uint64) *memoryGroupSt
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if g := s.groups[groupID]; g != nil {
+	if g := s.groups.getOrZero(groupID); g != nil {
 		return g
 	}
 	g := &memoryGroupStore{
-		keys:       bytemap.NewTable[*mvccKeyState](0),
-		txnIntents: make(map[uint64][]stagedIntentRef),
+		keys: bytemap.NewTable[*mvccKeyState](0),
 	}
-	s.groups[groupID] = g
-	cp := make(map[uint64]*memoryGroupStore, len(s.groups))
-	for k, v := range s.groups {
-		cp[k] = v
-	}
+	s.groups.set(groupID, g)
+	cp := s.groups.clone()
 	s.groupsSnap.Store(&cp)
 	return g
 }
@@ -242,8 +236,10 @@ func (s *MemoryParticipantStore) PendingIntentCount(groupID uint64) int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	total := 0
-	for _, refs := range g.txnIntents {
-		total += len(refs)
+	for i := range g.txnIntents.slots {
+		if g.txnIntents.slots[i].used {
+			total += len(g.txnIntents.slots[i].val)
+		}
 	}
 	return total
 }
@@ -414,7 +410,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 	}
 
 	// Phase 2: Stage intents atomically on this group.
-	refs := g.txnIntents[txnID]
+	refs := g.txnIntents.getOrZero(txnID)
 	if len(refs) == 0 {
 		refs = g.acquireRefsLocked(len(intents))
 	}
@@ -436,7 +432,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 			if len(refs) == 0 {
 				g.releaseRefsLocked(refs)
 			} else {
-				g.txnIntents[txnID] = refs
+				g.txnIntents.set(txnID, refs)
 			}
 			return ErrInvalidState
 		}
@@ -456,7 +452,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 			refs = append(refs, stagedIntentRef{key: g.cloneValueLocked(intents[i].Key), ts: commitTS})
 		}
 	}
-	g.txnIntents[txnID] = refs
+	g.txnIntents.set(txnID, refs)
 	return nil
 }
 
@@ -526,7 +522,7 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 	defer g.mu.Unlock()
 	releaseLT = g.locks.Load()
 
-	refs, ok := g.txnIntents[txnID]
+	refs, ok := g.txnIntents.get(txnID)
 	if !ok {
 		return nil
 	}
@@ -553,7 +549,7 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 			ks.activeIntentTS = hlc.Timestamp{}
 		}
 	}
-	delete(g.txnIntents, txnID)
+	g.txnIntents.delete(txnID)
 	g.releaseRefsLocked(refs)
 	return nil
 }

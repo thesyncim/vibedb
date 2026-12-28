@@ -49,7 +49,7 @@ func TestCommitWaiterShardInlineAndOverflow(t *testing.T) {
 	for range 1000 {
 		sh := &coord.commitShards[base&(activeTxnShards-1)]
 		sh.mu.Lock()
-		installed := sh.first.done != nil && sh.entries[collided] != nil && sh.entries[collided].done != nil
+		installed := sh.first.done != nil && sh.entries.getOrZero(collided) != nil && sh.entries.getOrZero(collided).done != nil
 		sh.mu.Unlock()
 		if installed {
 			break

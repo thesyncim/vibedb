@@ -888,10 +888,7 @@ func (view *authorityView) authorizedCommittedConfReplay(
 	case pb.ConfChangeAddNode:
 		return member == grant.TargetMember && targetRole == MemberVoter
 	case pb.ConfChangeRemoveNode:
-		sourcePresent := view.roleOf(grant.SourceMember) != MemberEnrolled
-		if !sourcePresent {
-			_, sourcePresent = view.roles[grant.SourceMember]
-		}
+		sourcePresent := view.roles.has(grant.SourceMember)
 		return member == grant.SourceMember && targetRole == MemberVoter && !sourcePresent
 	default:
 		return false

@@ -26,13 +26,13 @@ func (view *authorityView) retiredOutboundSource(message *pb.Message) bool {
 		view.grant.SourceMember == 0 || message.GetFrom() != view.grant.SourceMember {
 		return false
 	}
-	if _, stillMember := view.roles[message.GetFrom()]; stillMember {
+	if view.roles.has(message.GetFrom()) {
 		return false
 	}
 	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
 		return false
 	}
-	to := view.roles[message.GetTo()]
+	to := view.roles.roleOf(message.GetTo())
 	switch message.GetType() {
 	case pb.MsgApp, pb.MsgHeartbeat:
 		return to == MemberVoter || to == MemberLearner
@@ -54,13 +54,13 @@ func (view *authorityView) retiredOutboundDestination(message *pb.Message) bool 
 		view.grant.SourceMember == 0 || message.GetTo() != view.grant.SourceMember {
 		return false
 	}
-	if _, stillMember := view.roles[message.GetTo()]; stillMember {
+	if view.roles.has(message.GetTo()) {
 		return false
 	}
 	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
 		return false
 	}
-	from := view.roles[message.GetFrom()]
+	from := view.roles.roleOf(message.GetFrom())
 	switch message.GetType() {
 	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgVote, pb.MsgVoteResp,
 		pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow:

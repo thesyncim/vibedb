@@ -263,7 +263,7 @@ func (c *membershipRecoveryCluster) settle(t *testing.T) {
 				// Removed members are excluded even while a surviving voter is
 				// still catching up to the removal. That refusal is expected.
 				view, _ := receiver.registry.currentAuthority(c.group)
-				if view.roles[from] == MemberEnrolled {
+				if view.roles.roleOf(from) == MemberEnrolled {
 					continue
 				}
 				// A voter that missed promotion may refuse that candidate's

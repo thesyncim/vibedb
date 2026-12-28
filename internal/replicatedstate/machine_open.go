@@ -383,7 +383,12 @@ func OpenBundle(
 	m.preparedHolds.reset(openedTransactions.prepared)
 	m.retiredTransactions.reset(openedTransactions.retired)
 	m.publication = m.publicationFromState(state)
-	m.transactionIntents = openedTransactions.intents
+	if openedTransactions.intents.len() > 0 {
+		intents := openedTransactions.intents
+		m.transactionIntents = &intents
+	} else {
+		m.transactionIntents = nil
+	}
 	m.transactionIntentKeys = openedTransactions.intentKeys
 	activeActivation := openedTransactions.activation
 	activationRow := activeActivation != nil

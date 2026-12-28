@@ -51,7 +51,7 @@ const (
 type memRowLockShard struct {
 	mu          sync.Mutex
 	slots       *bytemap.Table[*memRowLockSlot]
-	ownerKeys   map[uint64]*bytemap.OrderedSlab // pointer-free key slabs per txn
+	ownerKeys   u64Table[*bytemap.OrderedSlab] // pointer-free key slabs per txn
 	slotPool    []*memRowLockSlot
 	slabPool    []*bytemap.OrderedSlab
 	scratchSlab *bytemap.OrderedSlab
@@ -94,7 +94,7 @@ func (sh *memRowLockShard) releaseSlabLocked(slab *bytemap.OrderedSlab) {
 }
 
 func (sh *memRowLockShard) appendOwnerKeyLocked(txnID uint64, key []byte) {
-	slab := sh.ownerKeys[txnID]
+	slab := sh.ownerKeys.getOrZero(txnID)
 	if slab == nil {
 		if n := len(sh.slabPool); n > 0 {
 			slab = sh.slabPool[n-1]
@@ -104,7 +104,7 @@ func (sh *memRowLockShard) appendOwnerKeyLocked(txnID uint64, key []byte) {
 		} else {
 			slab = bytemap.NewOrderedSlab(2, max(len(key), 32))
 		}
-		sh.ownerKeys[txnID] = slab
+		sh.ownerKeys.set(txnID, slab)
 	}
 	slab.Append(key)
 }
@@ -117,16 +117,13 @@ type memRowLockTable struct {
 	// waitMu guards wait-for edges for deadlock detection (rare contended path).
 	// Lock order: ascending shard.mu, then waitMu.
 	waitMu    sync.Mutex
-	waitingOn map[uint64][]uint64
+	waitingOn u64Table[[]uint64]
 }
 
 func newMemRowLockTable() *memRowLockTable {
-	t := &memRowLockTable{
-		waitingOn: make(map[uint64][]uint64),
-	}
+	t := &memRowLockTable{}
 	for i := range t.shards {
 		t.shards[i].slots = bytemap.NewTable[*memRowLockSlot](0)
-		t.shards[i].ownerKeys = make(map[uint64]*bytemap.OrderedSlab)
 	}
 	return t
 }
@@ -139,19 +136,19 @@ func memOwnerOlder(tsA hlc.Timestamp, idA uint64, tsB hlc.Timestamp, idB uint64)
 }
 
 func (sh *memRowLockShard) removeOwnerKeyLocked(txnID uint64, key []byte) {
-	slab := sh.ownerKeys[txnID]
+	slab := sh.ownerKeys.getOrZero(txnID)
 	if slab == nil {
 		return
 	}
 	n := slab.Len()
 	if n == 0 {
-		delete(sh.ownerKeys, txnID)
+		sh.ownerKeys.delete(txnID)
 		sh.releaseSlabLocked(slab)
 		return
 	}
 	if n == 1 {
 		if bytes.Equal(slab.Get(0), key) {
-			delete(sh.ownerKeys, txnID)
+			sh.ownerKeys.delete(txnID)
 			sh.releaseSlabLocked(slab)
 		}
 		return
@@ -177,13 +174,13 @@ func (sh *memRowLockShard) removeOwnerKeyLocked(txnID uint64, key []byte) {
 			dst.Append(slab.Get(i))
 		}
 	}
-	sh.ownerKeys[txnID] = dst
+	sh.ownerKeys.set(txnID, dst)
 	slab.Reset()
 	sh.scratchSlab = slab
 }
 
 func (sh *memRowLockShard) addOwnerKeyLocked(txnID uint64, key []byte) {
-	slab := sh.ownerKeys[txnID]
+	slab := sh.ownerKeys.getOrZero(txnID)
 	if slab != nil {
 		for i := range slab.Len() {
 			if bytes.Equal(slab.Get(i), key) {
@@ -250,7 +247,7 @@ func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bo
 	}
 	var visitedBuf [16]uint64
 	visitedLen := 0
-	var visitedMap map[uint64]struct{}
+	var visitedTable u64Table[struct{}]
 	var stackBuf [16]uint64
 	stack := stackBuf[:1]
 	stack[0] = blocker
@@ -260,11 +257,11 @@ func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bo
 		if cur == waiter {
 			return true
 		}
-		if visitedMap != nil {
-			if _, seen := visitedMap[cur]; seen {
+		if visitedTable.len() > 0 {
+			if visitedTable.has(cur) {
 				continue
 			}
-			visitedMap[cur] = struct{}{}
+			visitedTable.set(cur, struct{}{})
 		} else {
 			seen := false
 			for i := range visitedLen {
@@ -280,14 +277,14 @@ func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bo
 				visitedBuf[visitedLen] = cur
 				visitedLen++
 			} else {
-				visitedMap = make(map[uint64]struct{}, 32)
+				visitedTable.initCap(32)
 				for i := range visitedLen {
-					visitedMap[visitedBuf[i]] = struct{}{}
+					visitedTable.set(visitedBuf[i], struct{}{})
 				}
-				visitedMap[cur] = struct{}{}
+				visitedTable.set(cur, struct{}{})
 			}
 		}
-		for _, next := range t.waitingOn[cur] {
+		for _, next := range t.waitingOn.getOrZero(cur) {
 			stack = append(stack, next)
 		}
 	}
@@ -323,7 +320,7 @@ func (t *memRowLockTable) txnHasAnyLock(txnID uint64) bool {
 	for i := range t.shards {
 		sh := &t.shards[i]
 		sh.mu.Lock()
-		slab := sh.ownerKeys[txnID]
+		slab := sh.ownerKeys.getOrZero(txnID)
 		has := slab != nil && slab.Len() > 0
 		sh.mu.Unlock()
 		if has {
@@ -433,14 +430,14 @@ func (t *memRowLockTable) releaseAll(txnID uint64) {
 }
 
 func (t *memRowLockTable) releaseShardAllLocked(sh *memRowLockShard, txnID uint64) {
-	slab := sh.ownerKeys[txnID]
+	slab := sh.ownerKeys.getOrZero(txnID)
 	if slab == nil || slab.Len() == 0 {
 		return
 	}
 	for i := range slab.Len() {
 		t.removeHolderLocked(sh, txnID, slab.Get(i))
 	}
-	delete(sh.ownerKeys, txnID)
+	sh.ownerKeys.delete(txnID)
 	sh.releaseSlabLocked(slab)
 }
 
@@ -461,7 +458,7 @@ func (s *MemoryParticipantStore) RenewRowLocks(_ context.Context, groupID uint64
 	for i := range lt.shards {
 		sh := &lt.shards[i]
 		sh.mu.Lock()
-		slab := sh.ownerKeys[txnID]
+		slab := sh.ownerKeys.getOrZero(txnID)
 		if slab == nil || slab.Len() == 0 {
 			sh.mu.Unlock()
 			continue
@@ -477,7 +474,7 @@ func (s *MemoryParticipantStore) RenewRowLocks(_ context.Context, groupID uint64
 			}
 			before := slab.Len()
 			slot := lt.liveSlotLocked(sh, k, now)
-			slab = sh.ownerKeys[txnID]
+			slab = sh.ownerKeys.getOrZero(txnID)
 			if slab == nil {
 				break
 			}

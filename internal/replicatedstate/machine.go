@@ -113,7 +113,7 @@ type machineCatalog struct {
 }
 
 type machineTransactions struct {
-	transactionIntents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	transactionIntents    *rsFlatTable[transactionIntentIdentity, reopenedTransactionIntentOwner]
 	transactionIntentKeys []byte
 	// preparedHolds holds the prepare timestamps that keep the closed
 	// timestamp below them; see closed_timestamp.go.

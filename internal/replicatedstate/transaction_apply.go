@@ -92,9 +92,9 @@ func (m *Machine) planTransactionCommand(
 	entryClock hlc.Timestamp,
 	scratch *commandPlanScratch,
 	intents *intentWorkspace,
-	batchExcluded ...map[[transactionControlStorageKeyBytes]byte]struct{},
+	batchExcluded ...*retiredExclusionSet,
 ) (transactionCommandPlan, error) {
-	var excluded map[[transactionControlStorageKeyBytes]byte]struct{}
+	var excluded *retiredExclusionSet
 	if len(batchExcluded) != 0 {
 		excluded = batchExcluded[0]
 	}
@@ -450,7 +450,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 	commandDigest replication.Digest,
 	systemSnapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
-	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
+	batchExcluded *retiredExclusionSet,
 ) (transactionCommandPlan, error) {
 	if replication.ID128(control.Target.CoordinatorGroup) != command.GroupID ||
 		replication.ID128(control.Target.CoordinatorShardIncarnation) != command.ShardIncarnation ||

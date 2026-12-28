@@ -157,7 +157,7 @@ func (s *mutationScan) finishPaged(scratch *transactionScanScratch) error {
 func (t *transactionImageScanner) observeMutation(key, value []byte) error {
 	view, openErr := OpenTransactionRelationPayload(value)
 	want, n, keyErr := view.RowKey()
-	summary := t.controls[scannedTransactionKey{role: distributedtxn.ReplicatedRoleTarget, id: view.ID}]
+	summary := t.controls.getOrZero(scannedTransactionKey{role: distributedtxn.ReplicatedRoleTarget, id: view.ID}, rsScannedTxnKeyHash)
 	if openErr != nil || keyErr != nil || !bytes.Equal(key, want[:n]) || summary == nil ||
 		view.Paged && (!summary.control.Paged || view.Page < summary.control.PagesReleased ||
 			view.Page >= summary.control.PagesStaged) {
@@ -196,16 +196,13 @@ func (t *transactionImageScanner) observePackedRow(summary *scannedTransactionCo
 	if err := s.writeRow(view, t.scratch); err != nil {
 		return err
 	}
-	if summary.mutationKeys == nil {
-		summary.mutationKeys = make(map[transactionIntentIdentity]scannedMutationKey)
-	}
 	mutations := view.Batch.Mutations()
 	for mutations.Next() {
 		mutation := mutations.Mutation()
 		mutationIdentity := transactionIntentIdentity{
 			relation: view.Relation, digest: sha256.Sum256(mutation.Key),
 		}
-		if prior, exists := summary.mutationKeys[mutationIdentity]; exists {
+		if prior, exists := summary.mutationKeys.get(mutationIdentity, rsIntentIDHash); exists {
 			if !prior.matches(t.intentKeys, mutation.Key) {
 				return fmt.Errorf("%w: mutation key hash collision", ErrTransactionStateCorrupt)
 			}
@@ -216,9 +213,9 @@ func (t *transactionImageScanner) observePackedRow(summary *scannedTransactionCo
 		}
 		offset := len(t.intentKeys)
 		t.intentKeys = append(t.intentKeys, mutation.Key...)
-		summary.mutationKeys[mutationIdentity] = scannedMutationKey{
+		summary.mutationKeys.set(mutationIdentity, scannedMutationKey{
 			keyOffset: uint32(offset), keyBytes: uint32(len(mutation.Key)),
-		}
+		}, rsIntentIDHash)
 	}
 	return nil
 }
@@ -257,14 +254,15 @@ func (t *transactionImageScanner) observePagedRow(summary *scannedTransactionCon
 	scan.lastRelation = view.Relation
 	// Repeats of one key within a relation batch fold into one intent.
 	// Pages are key-disjoint, which the stage enforces as a no vote.
-	distinct := make(map[[sha256.Size]byte]struct{}, view.Count)
+	var distinct rsFlatTable[[sha256.Size]byte, struct{}]
+	distinct.initCap(int(view.Count))
 	mutations := view.Batch.Mutations()
 	for mutations.Next() {
 		digest := sha256.Sum256(mutations.Mutation().Key)
-		if _, repeat := distinct[digest]; repeat {
+		if distinct.has(digest, rsSHA256Hash) {
 			continue
 		}
-		distinct[digest] = struct{}{}
+		distinct.set(digest, struct{}{}, rsSHA256Hash)
 		scan.keys.add(view.Relation, digest)
 	}
 	return nil
@@ -273,9 +271,9 @@ func (t *transactionImageScanner) observePagedRow(summary *scannedTransactionCon
 func (t *transactionImageScanner) observeIntent(key, value []byte) error {
 	view, openErr := OpenTransactionIntent(value)
 	want, keyErr := view.StorageKey()
-	summary := t.controls[scannedTransactionKey{
+	summary := t.controls.getOrZero(scannedTransactionKey{
 		role: distributedtxn.ReplicatedRoleTarget, id: view.ID,
-	}]
+	}, rsScannedTxnKeyHash)
 	if openErr != nil || keyErr != nil || !bytes.Equal(key, want[:]) || summary == nil {
 		return errors.Join(openErr, keyErr, ErrTransactionStateCorrupt)
 	}
@@ -284,18 +282,18 @@ func (t *transactionImageScanner) observeIntent(key, value []byte) error {
 		t.pagedIntentRows++
 	} else {
 		identity := transactionIntentIdentity{relation: view.Relation, digest: view.KeyHash}
-		mutationKey, found := summary.mutationKeys[identity]
+		mutationKey, found := summary.mutationKeys.get(identity, rsIntentIDHash)
 		if !found || mutationKey.intentSeen || !mutationKey.matches(t.intentKeys, view.RawKey) {
 			return ErrTransactionStateCorrupt
 		}
-		if _, collision := t.intents[identity]; collision {
+		if t.intents.has(identity, rsIntentIDHash) {
 			return fmt.Errorf("%w: duplicate intent ownership", ErrTransactionStateCorrupt)
 		}
-		t.intents[identity] = reopenedTransactionIntentOwner{
+		t.intents.set(identity, reopenedTransactionIntentOwner{
 			id: view.ID, keyOffset: mutationKey.keyOffset, keyBytes: mutationKey.keyBytes,
-		}
+		}, rsIntentIDHash)
 		mutationKey.intentSeen = true
-		summary.mutationKeys[identity] = mutationKey
+		summary.mutationKeys.set(identity, mutationKey, rsIntentIDHash)
 	}
 	summary.intentRows++
 	summary.residentIntent += uint64(len(key) + len(value))

@@ -24,12 +24,12 @@ type sessionFence struct {
 
 type sessionFenceLookup struct {
 	snapshot pointSnapshot
-	fences   map[[18]byte]sessionFence
+	fences   *rsFlatTable[[18]byte, sessionFence]
 }
 
 func (l sessionFenceLookup) get(state State, routing, generation uint64) (sessionFence, error) {
 	if l.fences != nil {
-		f, ok := l.fences[sessionFenceKey(routing, generation)]
+		f, ok := l.fences.get(sessionFenceKey(routing, generation), rsFenceKeyHash)
 		if !ok || !validHistoricalSessionFence(state, f) {
 			return sessionFence{}, ErrSessionCorrupt
 		}

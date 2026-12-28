@@ -109,9 +109,9 @@ func (registry *StaticRegistry) PeerDirectory() []PhysicalPeer {
 		return nil
 	}
 	merged := registry.mergedPhysical(registry.dynamic.Load())
-	peers := make([]PhysicalPeer, 0, len(merged))
-	for _, peer := range merged {
-		peers = append(peers, peer)
+	peers := make([]PhysicalPeer, 0, merged.len())
+	for i := range merged.entries {
+		peers = append(peers, merged.entries[i].val)
 	}
 	slices.SortFunc(peers, func(left, right PhysicalPeer) int {
 		return slices.Compare(left.NodeID[:], right.NodeID[:])
@@ -183,19 +183,21 @@ func (registry *StaticRegistry) peerInUse(node NodeID) bool {
 		if !ok {
 			return false
 		}
-		if _, active := view.roles[key.memberID]; active {
+		if view.roles.has(key.memberID) {
 			return true
 		}
 		return view.grant.SourceMember == key.memberID || view.grant.TargetMember == key.memberID
 	}
-	for key, record := range registry.nodes {
-		if inUse(key, record) {
+	for i := range registry.nodes.entries {
+		e := registry.nodes.entries[i]
+		if inUse(e.key, e.val) {
 			return true
 		}
 	}
 	if current != nil {
-		for key, record := range current.nodes {
-			if inUse(key, record) {
+		for i := range current.nodes.entries {
+			e := current.nodes.entries[i]
+			if inUse(e.key, e.val) {
 				return true
 			}
 		}
@@ -216,14 +218,16 @@ func (registry *StaticRegistry) peerReplicates(node NodeID) bool {
 		view, ok := registry.currentAuthority(key.group)
 		return ok && view.replicationRole(key.memberID) != MemberEnrolled
 	}
-	for key, record := range registry.nodes {
-		if active(key, record) {
+	for i := range registry.nodes.entries {
+		e := registry.nodes.entries[i]
+		if active(e.key, e.val) {
 			return true
 		}
 	}
 	if current != nil {
-		for key, record := range current.nodes {
-			if active(key, record) {
+		for i := range current.nodes.entries {
+			e := current.nodes.entries[i]
+			if active(e.key, e.val) {
 				return true
 			}
 		}
@@ -276,7 +280,7 @@ func (registry *StaticRegistry) RetirePhysicalPeer(
 	next := current.clone()
 	retired := peer
 	retired.State = PeerRetired
-	next.physical[proof.NodeID] = retired
+	next.physical.set(proof.NodeID, retired, nodeIDKeyHash)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	if len(commit) > 1 {
 		return ErrPeerConflict
@@ -327,9 +331,9 @@ func (registry *StaticRegistry) ForgetRetiredPeer(proof PeerRetirementProof) err
 		return ErrPeerInUse
 	}
 	next := current.clone()
-	delete(next.physical, proof.NodeID)
-	if _, immutable := registry.physical[proof.NodeID]; immutable {
-		next.purgedPhysical[proof.NodeID] = struct{}{}
+	next.physical.delete(proof.NodeID, nodeIDKeyHash)
+	if registry.physical.has(proof.NodeID, nodeIDKeyHash) {
+		next.purgedPhysical.set(proof.NodeID, struct{}{}, nodeIDKeyHash)
 	}
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	next.peerDigest = physicalPeerDigest(registry.mergedPhysical(next))
@@ -366,7 +370,7 @@ func (registry *StaticRegistry) CompleteRosterHandoff(
 		proof.DirectoryRevision != registry.currentDirectoryRevision(current) {
 		return ErrPeerConflict
 	}
-	if current.legacyDigests[proof.Group] != proof.LegacyDigest {
+	if current.legacyDigests.getOrZero(proof.Group, groupKeyHash) != proof.LegacyDigest {
 		return ErrEnrollmentConflict
 	}
 	currentDigest, ok := registry.rosterDigest(proof.Group)
@@ -377,7 +381,7 @@ func (registry *StaticRegistry) CompleteRosterHandoff(
 		return ErrEnrollmentConflict
 	}
 	next := current.clone()
-	delete(next.legacyDigests, proof.Group)
+	next.legacyDigests.delete(proof.Group, groupKeyHash)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	registry.publishDynamic(next)
 	return nil
@@ -428,33 +432,33 @@ func (registry *StaticRegistry) RetireMember(
 	if proof.Node == registry.local {
 		return ErrLocalMember
 	}
-	if _, active := view.roles[proof.MemberID]; active ||
+	if view.roles.has(proof.MemberID) ||
 		view.grant.SourceMember == proof.MemberID || view.grant.TargetMember == proof.MemberID ||
 		(view.promotion != nil && view.promotion.TargetMember == proof.MemberID) {
 		return ErrPeerInUse
 	}
-	if _, handoffPending := current.legacyDigests[proof.Group]; handoffPending {
+	if current.legacyDigests.has(proof.Group, groupKeyHash) {
 		return ErrEnrollmentConflict
 	}
 
 	next := current.clone()
-	if _, already := next.retiredMembers[key]; already {
+	if next.retiredMembers.has(key, memberKeyHash) {
 		if len(commit) == 1 && commit[0] != nil {
 			return commit[0]()
 		}
 		return nil
 	}
-	if _, immutable := registry.nodes[key]; immutable {
+	if registry.nodes.has(key, memberKeyHash) {
 		// A certified bootstrap member has an override in next.nodes, but
 		// still occupies its original static slot. Hide the immutable mapping
 		// as well as discarding that override so it cannot reappear.
-		delete(next.nodes, key)
-		delete(next.members, nodeKey{group: proof.Group, node: proof.Node})
-		next.retiredMembers[key] = struct{}{}
+		next.nodes.delete(key, memberKeyHash)
+		next.members.delete(nodeKey{group: proof.Group, node: proof.Node}, nodeKeyHash)
+		next.retiredMembers.set(key, struct{}{}, memberKeyHash)
 		next.retiredCount++
-	} else if _, dynamic := next.nodes[key]; dynamic {
-		delete(next.nodes, key)
-		delete(next.members, nodeKey{group: proof.Group, node: proof.Node})
+	} else if next.nodes.has(key, memberKeyHash) {
+		next.nodes.delete(key, memberKeyHash)
+		next.members.delete(nodeKey{group: proof.Group, node: proof.Node}, nodeKeyHash)
 		if next.memberCount <= 0 {
 			return ErrEnrollmentConflict
 		}
@@ -466,14 +470,8 @@ func (registry *StaticRegistry) RetireMember(
 	if len(activeMembers) == 0 {
 		return ErrLocalMember
 	}
-	if next.digests == nil {
-		next.digests = make(map[raftmember.GroupKey][sha256.Size]byte)
-	}
-	next.digests[proof.Group] = rosterDigest(activeMembers)
-	if next.legacyDigests == nil {
-		next.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte)
-	}
-	next.legacyDigests[proof.Group] = currentDigest
+	next.digests.set(proof.Group, rosterDigest(activeMembers), groupKeyHash)
+	next.legacyDigests.set(proof.Group, currentDigest, groupKeyHash)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	if len(commit) == 1 && commit[0] != nil {
 		if err := commit[0](); err != nil {

@@ -208,7 +208,7 @@ func TestInteractiveRowLockWaiters(t *testing.T) {
 		}()
 		synctest.Wait()
 		table := store.getGroup(1).locks.Load()
-		if !slices.Equal(table.waitingOn[3], []uint64{2}) || !slices.Equal(table.waitingOn[4], []uint64{1, 2}) {
+		if !slices.Equal(table.waitingOn.getOrZero(3), []uint64{2}) || !slices.Equal(table.waitingOn.getOrZero(4), []uint64{1, 2}) {
 			t.Fatalf("unexpected blockers %v", table.waitingOn)
 		}
 		cancel()
@@ -221,7 +221,7 @@ func TestInteractiveRowLockWaiters(t *testing.T) {
 		if err := <-locked; err != nil {
 			t.Fatal(err)
 		}
-		if len(table.waitingOn) != 0 || store.PendingIntentCount(1) != 0 {
+		if table.waitingOn.len() != 0 || store.PendingIntentCount(1) != 0 {
 			t.Fatal("canceled write left a wait edge or intent")
 		}
 		for _, id := range []uint64{1, 3} {

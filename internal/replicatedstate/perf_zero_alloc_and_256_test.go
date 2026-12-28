@@ -34,10 +34,9 @@ func TestNormalEntryHasherZeroAllocParity(t *testing.T) {
 
 func TestNormalBatchWorkspaceTransactionScratchReleaseAndCap(t *testing.T) {
 	ws := new(normalBatchWorkspace)
-	ws.excluded = make(map[[transactionControlStorageKeyBytes]byte]struct{}, 8)
 	var key [transactionControlStorageKeyBytes]byte
 	key[0] = transactionControlPrefix
-	ws.excluded[key] = struct{}{}
+	ws.excluded.add(key)
 	ws.controlArena = append(ws.controlArena, key[:]...)
 	ws.controlUpdates = append(ws.controlUpdates, transactionRowMutation{
 		key:   ws.controlArena[:transactionControlStorageKeyBytes],
@@ -48,8 +47,8 @@ func TestNormalBatchWorkspaceTransactionScratchReleaseAndCap(t *testing.T) {
 
 	// Warm bounded scratch must be cleared (no live entries/pointers) and retained.
 	ws.release()
-	if ws.excluded == nil || len(ws.excluded) != 0 {
-		t.Fatalf("warm excluded map not cleared/retained: nil=%v len=%d", ws.excluded == nil, len(ws.excluded))
+	if ws.excluded.len() != 0 || cap(ws.excluded.keys) == 0 {
+		t.Fatalf("warm excluded set not cleared/retained: len=%d cap=%d", ws.excluded.len(), cap(ws.excluded.keys))
 	}
 	if len(ws.controlUpdates) != 0 || cap(ws.controlUpdates) == 0 {
 		t.Fatalf("warm controlUpdates not reset/retained: len=%d cap=%d", len(ws.controlUpdates), cap(ws.controlUpdates))
@@ -74,14 +73,14 @@ func TestNormalBatchWorkspaceTransactionScratchReleaseAndCap(t *testing.T) {
 		k[0] = transactionControlPrefix
 		k[1] = byte(i)
 		k[2] = byte(i >> 8)
-		ws.excluded[k] = struct{}{}
+		ws.excluded.add(k)
 	}
 	ws.controlUpdates = make([]transactionRowMutation, 1, maxNormalBatchRetainedOverlayEntries+1)
 	ws.controlArena = make([]byte, 1, maxNormalBatchRetainedBufferBytes+1)
 	ws.release()
-	if ws.excluded != nil || ws.controlUpdates != nil || ws.controlArena != nil {
+	if ws.excluded.keys != nil || ws.controlUpdates != nil || ws.controlArena != nil {
 		t.Fatalf("oversized transaction workspace scratch retained: excl=%v updates=%d arena=%d",
-			ws.excluded != nil, cap(ws.controlUpdates), cap(ws.controlArena))
+			ws.excluded.keys != nil, cap(ws.controlUpdates), cap(ws.controlArena))
 	}
 }
 
@@ -170,9 +169,7 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 				m.cachedConfBytes = appendConfStateDeterministic(m.cachedConfBytes[:0], m.state.ConfState)
 				m.cachedConfState = m.state.ConfState
 			}
-			if batch.excluded == nil {
-				batch.excluded = make(map[[transactionControlStorageKeyBytes]byte]struct{}, 16)
-			}
+			batch.excluded.reset(maxNormalBatchRetainedOverlayEntries)
 			working := m.state
 			for idx := range nextEntries {
 				entry := nextEntries[idx]
@@ -191,7 +188,7 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 				txPlan, err := m.planTransactionCommand(
 					cmd, entry.Meta.Index, working,
 					pointSnapshot{overlay: &batch.system}, planningSnapshots,
-					entryCommitClock(working.CommitClock, entry.Meta), &batch.plan, nil, batch.excluded,
+					entryCommitClock(working.CommitClock, entry.Meta), &batch.plan, nil, &batch.excluded,
 				)
 				if err != nil {
 					t.Fatal(err)

@@ -114,7 +114,7 @@ type txnWorkspace struct {
 	spareSpill *wsSpill
 	arena      []byte
 	groups     []txnGroupState
-	groupIndex map[uint64]int
+	groupIndex u64Table[int]
 	writeLog   spillVec[writeLogEntry]
 	readLog    spillVec[readLogEntry]
 	lockLog    []lockLogEntry
@@ -155,7 +155,7 @@ func (ws *txnWorkspace) reset() {
 	// Retain a modest fanout only when each group has little scratch.
 	// A wide transaction must not pin hundreds of full key indexes.
 	if cap(ws.groups) > 384 {
-		ws.groupIndex = nil
+		ws.groupIndex = u64Table[int]{}
 		ws.groups = nil
 	} else {
 		if len(ws.groups) > 32 {
@@ -166,7 +166,7 @@ func (ws *txnWorkspace) reset() {
 				}
 			}
 		}
-		clear(ws.groupIndex)
+		ws.groupIndex.reset()
 		ws.groups = ws.groups[:0]
 	}
 	ws.timed = memlife.ReuseBytes(ws.timed, 64<<10)
@@ -189,8 +189,8 @@ func (t *InteractiveTxn) overKeyLimitLocked() bool {
 }
 
 func (ws *txnWorkspace) findGroup(groupID uint64) int {
-	if ws.groupIndex != nil {
-		if i, ok := ws.groupIndex[groupID]; ok {
+	if len(ws.groupIndex.slots) > 0 {
+		if i, ok := ws.groupIndex.get(groupID); ok {
 			return i
 		}
 		return -1
@@ -218,12 +218,12 @@ func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
 	} else {
 		ws.groups = append(ws.groups, txnGroupState{groupID: groupID})
 	}
-	if ws.groupIndex != nil {
-		ws.groupIndex[groupID] = idx
+	if len(ws.groupIndex.slots) > 0 {
+		ws.groupIndex.set(groupID, idx)
 	} else if idx == txnGroupLinearThreshold {
-		ws.groupIndex = make(map[uint64]int, len(ws.groups))
+		ws.groupIndex.initCap(len(ws.groups))
 		for i := range ws.groups {
-			ws.groupIndex[ws.groups[i].groupID] = i
+			ws.groupIndex.set(ws.groups[i].groupID, i)
 		}
 	}
 	return idx

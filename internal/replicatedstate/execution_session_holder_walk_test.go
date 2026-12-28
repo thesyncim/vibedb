@@ -290,7 +290,9 @@ func TestReopenRefusesHeldSessionsAndPinRecordsThatDisagree(t *testing.T) {
 		return &scannedExecutionPin{record: executionpin.Record{PinID: executionpin.PinID{id},
 			HolderSession: executionpin.Digest(holder), HolderEpoch: epoch}}
 	}
-	sessions := map[[sha256.Size]byte]scannedSession{heldDigest: held, lapsingDigest: lapsing}
+	var sessions rsFlatTable[[sha256.Size]byte, scannedSession]
+	sessions.set(heldDigest, held, rsSHA256Hash)
+	sessions.set(lapsingDigest, lapsing, rsSHA256Hash)
 	for name, tc := range map[string]struct {
 		pins map[executionpin.PinID]*scannedExecutionPin
 		ok   bool
@@ -308,7 +310,11 @@ func TestReopenRefusesHeldSessionsAndPinRecordsThatDisagree(t *testing.T) {
 			{1}: pin(1, heldDigest, 7), {2}: pin(2, heldDigest, 7),
 		}, false},
 	} {
-		err := checkExecutionPinHolders(sessions, tc.pins)
+		var pinTable rsFlatTable[executionpin.PinID, *scannedExecutionPin]
+		for k, v := range tc.pins {
+			pinTable.set(k, v, rsPinIDHash)
+		}
+		err := checkExecutionPinHolders(&sessions, &pinTable)
 		if (err == nil) != tc.ok || (err != nil && !errors.Is(err, ErrExecutionPinStateCorrupt)) {
 			t.Fatalf("%s: %v", name, err)
 		}

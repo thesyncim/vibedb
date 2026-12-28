@@ -93,7 +93,8 @@ type OrdinaryTransport struct {
 	// immutable COW snapshot published in dirSnap without acquiring mu.
 	// byNode stays nil while len(peers) <= transportLinearPeerCap.
 	peers    []*ordinaryPeer
-	byNode   map[NodeID]*ordinaryPeer
+	byNode   []peerHashSlot
+	byMask   uint64
 	dirSnap  atomic.Pointer[peerDirectorySnap]
 	workerWG sync.WaitGroup
 
@@ -182,9 +183,12 @@ func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain i
 		options.MaxReconnectDelay < 0 || options.MaxReconnectDelay > AbsoluteMaxReconnectDelay {
 		return ErrInvalidTransport
 	}
-	var seen map[NodeID]struct{}
+	var seen []NodeID
+	var seenMask uint64
 	if peers > transportLinearPeerCap {
-		seen = make(map[NodeID]struct{}, peers)
+		capSlots := nextPow2(peers * 2)
+		seen = make([]NodeID, capSlots)
+		seenMask = uint64(capSlots - 1)
 	}
 	local := options.Registry.LocalNode()
 	for i, node := range options.Peers {
@@ -195,10 +199,14 @@ func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain i
 			return ErrInvalidTransport
 		}
 		if seen != nil {
-			if _, duplicate := seen[node]; duplicate {
-				return ErrInvalidTransport
+			pos := nodeIDHash(node) & seenMask
+			for seen[pos] != (NodeID{}) {
+				if seen[pos] == node {
+					return ErrInvalidTransport
+				}
+				pos = (pos + 1) & seenMask
 			}
-			seen[node] = struct{}{}
+			seen[pos] = node
 		} else {
 			for j := range i {
 				if options.Peers[j] == node {

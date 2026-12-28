@@ -41,7 +41,7 @@ type scannedTransactionControl struct {
 	manifest         *scannedManifestCreation
 
 	mutationRows uint64
-	mutationKeys map[transactionIntentIdentity]scannedMutationKey
+	mutationKeys rsFlatTable[transactionIntentIdentity, scannedMutationKey]
 
 	// A paged target is verified in memory bounded by one page: its
 	// relation rows and intents each fold into an order-independent multiset
@@ -63,7 +63,7 @@ type scannedManifestCreation struct {
 }
 
 type scannedTransactions struct {
-	intents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	intents    rsFlatTable[transactionIntentIdentity, reopenedTransactionIntentOwner]
 	intentKeys []byte
 	activation *SplitCaptureActivation
 	// prepared lists the prepare timestamp of every prepared target.
@@ -75,9 +75,9 @@ type scannedTransactions struct {
 // Only active controls retain child-row summaries. The ordered scan needs
 // one reusable decode workspace and one digest stream of each kind.
 type transactionImageScanner struct {
-	controls   map[scannedTransactionKey]*scannedTransactionControl
+	controls   rsFlatTable[scannedTransactionKey, *scannedTransactionControl]
 	retired    []retiredTransactionEntry
-	intents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	intents    rsFlatTable[transactionIntentIdentity, reopenedTransactionIntentOwner]
 	intentKeys []byte
 
 	controlCount    uint64
@@ -102,8 +102,8 @@ type transactionScanScratch struct {
 }
 
 func (t *transactionImageScanner) init(state *State) {
-	t.controls = make(map[scannedTransactionKey]*scannedTransactionControl, int(state.ActiveTransactionCount))
-	t.intents = make(map[transactionIntentIdentity]reopenedTransactionIntentOwner, int(state.TransactionIntentRows))
+	t.controls.initCap(int(state.ActiveTransactionCount))
+	t.intents.initCap(int(state.TransactionIntentRows))
 	t.intentKeys = make([]byte, 0, min(int(state.TransactionResidentBytes), 1<<20))
 }
 
@@ -125,13 +125,13 @@ func (t *transactionImageScanner) observeControl(state *State, key, value []byte
 	t.controlCount++
 	if transactionControlActive(control) {
 		identity := scannedTransactionKey{role: view.Role, id: view.ID}
-		if _, duplicate := t.controls[identity]; duplicate {
+		if t.controls.has(identity, rsScannedTxnKeyHash) {
 			return fmt.Errorf("%w: duplicate active transaction control", ErrTransactionStateCorrupt)
 		}
-		t.controls[identity] = &scannedTransactionControl{
+		t.controls.set(identity, &scannedTransactionControl{
 			control:         control,
 			residentControl: uint64(len(key) + len(value)),
-		}
+		}, rsScannedTxnKeyHash)
 	} else if uint64(len(key)+len(value)) != control.ResidentControlBytes {
 		return fmt.Errorf("%w: terminal transaction control bytes", ErrTransactionStateCorrupt)
 	} else {
@@ -147,9 +147,9 @@ func (t *transactionImageScanner) observeControl(state *State, key, value []byte
 func (t *transactionImageScanner) observePayload(key, value []byte) error {
 	view, openErr := OpenTransactionCoordinatorPayload(value)
 	want, keyErr := view.StorageKey()
-	summary := t.controls[scannedTransactionKey{
+	summary := t.controls.getOrZero(scannedTransactionKey{
 		role: distributedtxn.ReplicatedRoleCoordinator, id: view.ID,
-	}]
+	}, rsScannedTxnKeyHash)
 	if openErr != nil || keyErr != nil || !bytes.Equal(key, want[:]) || summary == nil ||
 		summary.residentPayload != 0 || view.Kind != summary.control.PayloadKind {
 		return errors.Join(openErr, keyErr, ErrTransactionStateCorrupt)
@@ -187,9 +187,9 @@ func (t *transactionImageScanner) observeManifestPage(key, value []byte) error {
 	t.pages.prepare()
 	view, openErr := OpenTransactionManifestPageInto(value, t.pages.targets, t.pages.identities)
 	want, keyErr := view.StorageKey()
-	summary := t.controls[scannedTransactionKey{
+	summary := t.controls.getOrZero(scannedTransactionKey{
 		role: distributedtxn.ReplicatedRoleCoordinator, id: view.ID,
-	}]
+	}, rsScannedTxnKeyHash)
 	if openErr != nil || keyErr != nil || !bytes.Equal(key, want[:]) || summary == nil ||
 		summary.control.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator ||
 		summary.manifest == nil ||
@@ -257,18 +257,22 @@ func (t *transactionImageScanner) authenticateCreation(summary *scannedTransacti
 
 func (t *transactionImageScanner) checkCounts(state *State) error {
 	if t.controlCount != state.TransactionControlCount ||
-		uint64(len(t.controls)) != state.ActiveTransactionCount ||
+		uint64(t.controls.len()) != state.ActiveTransactionCount ||
 		t.payloadRows != state.TransactionPayloadRows ||
 		t.intentRows != state.TransactionIntentRows ||
 		t.residentBytes != state.TransactionResidentBytes ||
-		uint64(len(t.intents))+t.pagedIntentRows != state.TransactionIntentRows {
+		uint64(t.intents.len())+t.pagedIntentRows != state.TransactionIntentRows {
 		return fmt.Errorf("%w: transaction image accounting", ErrTransactionStateCorrupt)
 	}
 	return nil
 }
 
 func (t *transactionImageScanner) checkControls() error {
-	for _, summary := range t.controls {
+	for i := range t.controls.slots {
+		if !t.controls.slots[i].used {
+			continue
+		}
+		summary := t.controls.slots[i].val
 		control := &summary.control
 		if summary.residentControl != control.ResidentControlBytes ||
 			summary.residentPayload != control.ResidentPayloadBytes ||
@@ -294,11 +298,15 @@ func (t *transactionImageScanner) checkControls() error {
 			continue
 		}
 		if summary.mutationRows != control.PayloadCount ||
-			uint64(len(summary.mutationKeys)) != summary.intentRows ||
+			uint64(summary.mutationKeys.len()) != summary.intentRows ||
 			summary.intentRows == 0 {
 			return fmt.Errorf("%w: participant child row counts", ErrTransactionStateCorrupt)
 		}
-		for _, mutationKey := range summary.mutationKeys {
+		for j := range summary.mutationKeys.slots {
+			if !summary.mutationKeys.slots[j].used {
+				continue
+			}
+			mutationKey := summary.mutationKeys.slots[j].val
 			if !mutationKey.intentSeen {
 				return fmt.Errorf("%w: participant mutation lacks intent", ErrTransactionStateCorrupt)
 			}
@@ -347,8 +355,12 @@ func (summary *scannedTransactionControl) checkCoordinator() error {
 func (t *transactionImageScanner) publish(result *scannedTransactions) {
 	result.intents = t.intents
 	result.intentKeys = t.intentKeys
-	prepared := make([]hlc.Timestamp, 0, max(len(t.controls), 16))
-	for _, summary := range t.controls {
+	prepared := make([]hlc.Timestamp, 0, max(t.controls.len(), 16))
+	for i := range t.controls.slots {
+		if !t.controls.slots[i].used {
+			continue
+		}
+		summary := t.controls.slots[i].val
 		if targetHoldsClosure(summary.control) {
 			prepared = append(prepared, summary.control.PrepareTimestamp)
 		}

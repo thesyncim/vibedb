@@ -34,16 +34,161 @@ func retiredTransactionLess(left, right retiredTransactionEntry) bool {
 	return bytes.Compare(left.key[:], right.key[:]) < 0
 }
 
+// retiredExclusionSet tracks retired transaction control keys already claimed
+// within a single normal batch apply without allocating a Go map.
+type retiredExclusionSet struct {
+	keys [][transactionControlStorageKeyBytes]byte
+}
+
+func (s *retiredExclusionSet) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.keys)
+}
+
+func (s *retiredExclusionSet) has(key [transactionControlStorageKeyBytes]byte) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.keys {
+		if s.keys[i] == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *retiredExclusionSet) add(key [transactionControlStorageKeyBytes]byte) {
+	if s == nil || s.has(key) {
+		return
+	}
+	s.keys = append(s.keys, key)
+}
+
+func (s *retiredExclusionSet) reset(maxCap int) {
+	if cap(s.keys) > maxCap {
+		s.keys = nil
+		return
+	}
+	s.keys = s.keys[:0]
+}
+
+// retiredKeyIndex is a compact pointer-free open-addressed uint32 index into
+// retiredTransactionHeap.entries (0 = empty, pos+1 = live heap position).
+// Storing only 4-byte indices avoids duplicating 18-byte keys in the hash table.
+type retiredKeyIndex struct {
+	slots []uint32
+}
+
+func (idx *retiredKeyIndex) grow(entries []retiredTransactionEntry, newCap int) {
+	slots := make([]uint32, newCap)
+	mask := uint64(newCap - 1)
+	for i := range entries {
+		pos := rsTxControlKeyHash(entries[i].key) & mask
+		for slots[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = uint32(i + 1)
+	}
+	idx.slots = slots
+}
+
+func (idx *retiredKeyIndex) findSlot(entries []retiredTransactionEntry, key [transactionControlStorageKeyBytes]byte) (uint64, int, bool) {
+	if idx == nil || len(idx.slots) == 0 {
+		return 0, -1, false
+	}
+	mask := uint64(len(idx.slots) - 1)
+	pos := rsTxControlKeyHash(key) & mask
+	for {
+		slot := idx.slots[pos]
+		if slot == 0 {
+			return pos, -1, false
+		}
+		at := int(slot - 1)
+		if entries[at].key == key {
+			return pos, at, true
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (idx *retiredKeyIndex) insert(entries []retiredTransactionEntry, key [transactionControlStorageKeyBytes]byte, at int) {
+	if len(idx.slots) == 0 {
+		idx.grow(entries, 32)
+		return
+	}
+	if len(entries)*4 > len(idx.slots)*3 {
+		idx.grow(entries, len(idx.slots)*2)
+		return
+	}
+	mask := uint64(len(idx.slots) - 1)
+	pos := rsTxControlKeyHash(key) & mask
+	for idx.slots[pos] != 0 {
+		pos = (pos + 1) & mask
+	}
+	idx.slots[pos] = uint32(at + 1)
+}
+
+func (idx *retiredKeyIndex) remove(entries []retiredTransactionEntry, key [transactionControlStorageKeyBytes]byte) {
+	pos, _, ok := idx.findSlot(entries, key)
+	if !ok {
+		return
+	}
+	mask := uint64(len(idx.slots) - 1)
+	i := pos
+	j := i
+	for {
+		j = (j + 1) & mask
+		slot := idx.slots[j]
+		if slot == 0 {
+			break
+		}
+		k := rsTxControlKeyHash(entries[slot-1].key) & mask
+		if i <= j {
+			if i < k && k <= j {
+				continue
+			}
+		} else {
+			if i < k || k <= j {
+				continue
+			}
+		}
+		idx.slots[i] = slot
+		i = j
+	}
+	idx.slots[i] = 0
+}
+
 type retiredTransactionHeap struct {
 	entries []retiredTransactionEntry
-	index   map[[transactionControlStorageKeyBytes]byte]int
+	index   *retiredKeyIndex
 }
 
 func (h *retiredTransactionHeap) swap(i, j int) {
+	if i == j {
+		return
+	}
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
-	if h.index != nil {
-		h.index[h.entries[i].key] = i
-		h.index[h.entries[j].key] = j
+	if h.index != nil && len(h.index.slots) > 0 {
+		// Temporarily swap slot pointers matching the already-swapped keys.
+		ki, kj := h.entries[i].key, h.entries[j].key
+		mask := uint64(len(h.index.slots) - 1)
+		var pi, pj uint64
+		for p := rsTxControlKeyHash(ki) & mask; ; p = (p + 1) & mask {
+			if h.index.slots[p] == uint32(j+1) {
+				pi = p
+				break
+			}
+		}
+		for p := rsTxControlKeyHash(kj) & mask; ; p = (p + 1) & mask {
+			if h.index.slots[p] == uint32(i+1) {
+				pj = p
+				break
+			}
+		}
+		h.index.slots[pi] = uint32(i + 1)
+		h.index.slots[pj] = uint32(j + 1)
 	}
 }
 
@@ -80,11 +225,11 @@ func (h *retiredTransactionHeap) down(i0, n int) bool {
 
 func (h *retiredTransactionHeap) pushEntry(entry retiredTransactionEntry) {
 	if h.index == nil {
-		h.index = make(map[[transactionControlStorageKeyBytes]byte]int)
+		h.index = new(retiredKeyIndex)
 	}
 	pos := len(h.entries)
-	h.index[entry.key] = pos
 	h.entries = append(h.entries, entry)
+	h.index.insert(h.entries, entry.key, pos)
 	h.up(pos)
 }
 
@@ -93,10 +238,10 @@ func (h *retiredTransactionHeap) popEntry() retiredTransactionEntry {
 	h.swap(0, n)
 	h.down(0, n)
 	entry := h.entries[n]
-	h.entries = h.entries[:n]
 	if h.index != nil {
-		delete(h.index, entry.key)
+		h.index.remove(h.entries, entry.key)
 	}
+	h.entries = h.entries[:n]
 	return entry
 }
 
@@ -115,10 +260,10 @@ func (h *retiredTransactionHeap) removeAt(pos int) {
 		}
 	}
 	entry := h.entries[n]
-	h.entries = h.entries[:n]
 	if h.index != nil {
-		delete(h.index, entry.key)
+		h.index.remove(h.entries, entry.key)
 	}
+	h.entries = h.entries[:n]
 }
 
 // retiredTransactionControls tracks terminal/retired TransactionControl rows
@@ -144,17 +289,15 @@ func (r *retiredTransactionControls) reset(entries []retiredTransactionEntry) {
 		}
 		return bytes.Compare(a.key[:], b.key[:])
 	})
-	idx := make(map[[transactionControlStorageKeyBytes]byte]int, len(cloned))
-	for i := range cloned {
-		idx[cloned[i].key] = i
-	}
+	idx := new(retiredKeyIndex)
+	idx.grow(cloned, rsNextPow2(len(cloned)*2))
 	r.h.entries = cloned
 	r.h.index = idx
 }
 
 func (r *retiredTransactionControls) upsert(entry retiredTransactionEntry) {
 	if r.h.index != nil {
-		if pos, exists := r.h.index[entry.key]; exists {
+		if _, pos, exists := r.h.index.findSlot(r.h.entries, entry.key); exists {
 			r.h.entries[pos] = entry
 			r.h.fixAt(pos)
 			return
@@ -167,7 +310,7 @@ func (r *retiredTransactionControls) remove(key [transactionControlStorageKeyByt
 	if r.h.index == nil {
 		return
 	}
-	pos, exists := r.h.index[key]
+	_, pos, exists := r.h.index.findSlot(r.h.entries, key)
 	if !exists {
 		return
 	}
@@ -184,7 +327,7 @@ func (r *retiredTransactionControls) selectEligible(
 	ceiling uint64,
 	neededSlots uint64,
 	excludeA, excludeB [transactionControlStorageKeyBytes]byte,
-	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
+	batchExcluded *retiredExclusionSet,
 	maxCount int,
 	dst []retiredTransactionEntry,
 ) []retiredTransactionEntry {
@@ -199,7 +342,7 @@ func (r *retiredTransactionControls) selectEligible(
 	popped := poppedBuf[:0]
 	// Cap inspections to keep planning strictly bounded even when a few oldest
 	// entries are excluded by the current command or batch.
-	maxInspect := maxCount + len(batchExcluded) + 2
+	maxInspect := maxCount + batchExcluded.len() + 2
 	for inspected := 0; inspected < maxInspect && len(r.h.entries) > 0 && len(selected) < maxCount; inspected++ {
 		entry := r.h.entries[0]
 		windowEligible := applied > retentionWindow && entry.lastApplied < applied-retentionWindow
@@ -212,10 +355,8 @@ func (r *retiredTransactionControls) selectEligible(
 		if entry.key == excludeA || entry.key == excludeB {
 			continue
 		}
-		if batchExcluded != nil {
-			if _, skip := batchExcluded[entry.key]; skip {
-				continue
-			}
+		if batchExcluded.has(entry.key) {
+			continue
 		}
 		selected = append(selected, entry)
 	}
@@ -259,7 +400,7 @@ func (m *Machine) selectRetiredTransactionReclaimCandidates(
 	state State,
 	neededSlots uint64,
 	excludeA, excludeB [transactionControlStorageKeyBytes]byte,
-	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
+	batchExcluded *retiredExclusionSet,
 	maxCount int,
 	dst []retiredTransactionEntry,
 ) []retiredTransactionEntry {
@@ -284,7 +425,7 @@ func (m *Machine) attachRetiredTransactionReclaim(
 	neededSlots uint64,
 	excludeA, excludeB [transactionControlStorageKeyBytes]byte,
 	systemSnapshot pointSnapshot,
-	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
+	batchExcluded *retiredExclusionSet,
 ) error {
 	if plan == nil || plan.command.refusal != nil || plan.command.conflict ||
 		plan.command.exactDuplicate || plan.command.resultCode == ResultStaleFence {
@@ -316,9 +457,7 @@ func (m *Machine) attachRetiredTransactionReclaim(
 		if view.BeginWall < math.MaxInt64 {
 			plan.delta.reclaimFloor = max(plan.delta.reclaimFloor, view.BeginWall+1)
 		}
-		if batchExcluded != nil {
-			batchExcluded[entry.key] = struct{}{}
-		}
+		batchExcluded.add(entry.key)
 	}
 	return nil
 }

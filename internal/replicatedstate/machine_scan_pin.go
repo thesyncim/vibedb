@@ -25,39 +25,47 @@ type scannedExecutionPin struct {
 // so a held session without that record would poison the machine when a
 // retry looks the slot up.
 func checkExecutionPinHolders(
-	sessions map[[sha256.Size]byte]scannedSession,
-	pins map[executionpin.PinID]*scannedExecutionPin,
+	sessions *rsFlatTable[[sha256.Size]byte, scannedSession],
+	pins *rsFlatTable[executionpin.PinID, *scannedExecutionPin],
 ) error {
 	held := func(summary scannedSession) bool {
 		return summary.authorityClass == replication.CommandAuthorityExecutionSession &&
 			summary.leaseDeadline == executionSessionHeldDeadline
 	}
-	var named map[[sha256.Size]byte]struct{}
-	for _, pin := range pins {
+	var named rsFlatTable[[sha256.Size]byte, struct{}]
+	for i := range pins.slots {
+		if !pins.slots[i].used {
+			continue
+		}
+		pin := pins.slots[i].val
 		holder := [sha256.Size]byte(pin.record.HolderSession)
 		if holder == ([sha256.Size]byte{}) {
 			continue
 		}
-		summary, ok := sessions[holder]
+		summary, ok := sessions.get(holder, rsSHA256Hash)
 		if !ok || summary.epoch != pin.record.HolderEpoch {
 			continue
 		}
 		if !held(summary) {
 			return fmt.Errorf("%w: pin record names a session that holds no pin", ErrExecutionPinStateCorrupt)
 		}
-		if named == nil {
-			named = make(map[[sha256.Size]byte]struct{}, len(pins))
+		if named.len() == 0 {
+			named.initCap(pins.len())
 		}
-		if _, duplicate := named[holder]; duplicate {
+		if named.has(holder, rsSHA256Hash) {
 			return fmt.Errorf("%w: two pin records name one holder session", ErrExecutionPinStateCorrupt)
 		}
-		named[holder] = struct{}{}
+		named.set(holder, struct{}{}, rsSHA256Hash)
 	}
-	for digest, summary := range sessions {
+	for i := range sessions.slots {
+		if !sessions.slots[i].used {
+			continue
+		}
+		digest, summary := sessions.slots[i].key, sessions.slots[i].val
 		if !held(summary) {
 			continue
 		}
-		if _, ok := named[digest]; !ok {
+		if !named.has(digest, rsSHA256Hash) {
 			return fmt.Errorf("%w: held execution session without its pin record", ErrExecutionPinStateCorrupt)
 		}
 	}
@@ -65,7 +73,7 @@ func checkExecutionPinHolders(
 }
 
 type executionPinImageScanner struct {
-	records       map[executionpin.PinID]*scannedExecutionPin
+	records       rsFlatTable[executionpin.PinID, *scannedExecutionPin]
 	active        uint64
 	residentBytes uint64
 }
@@ -78,17 +86,17 @@ func (p *executionPinImageScanner) observeRecord(state *State, key, value []byte
 	if openErr != nil || !bytes.Equal(key, want[:]) || record.Status != executionpin.StatusActive ||
 		record.LastApplied > state.Applied || record.AcquireApplied > state.Applied ||
 		record.LeaseApplied > state.Applied || record.TerminalApplied > state.Applied ||
-		uint64(len(p.records)) >= state.ExecutionPinRecordCount {
+		uint64(p.records.len()) >= state.ExecutionPinRecordCount {
 		return errors.Join(openErr, ErrExecutionPinStateCorrupt)
 	}
 
 	p.residentBytes += uint64(len(key) + len(value))
-	if _, duplicate := p.records[record.PinID]; duplicate {
+	if p.records.has(record.PinID, rsPinIDHash) {
 		return ErrExecutionPinStateCorrupt
 	}
-	p.records[record.PinID] = &scannedExecutionPin{
+	p.records.set(record.PinID, &scannedExecutionPin{
 		record: record, digest: sha256.Sum256(value),
-	}
+	}, rsPinIDHash)
 	return nil
 }
 
@@ -98,7 +106,7 @@ func (p *executionPinImageScanner) observeActive(key, value []byte) error {
 	}
 	var pin executionpin.PinID
 	copy(pin[:], key[executionPinActiveStorageKeyBytes-len(pin):])
-	summary := p.records[pin]
+	summary := p.records.getOrZero(pin, rsPinIDHash)
 	if summary == nil || summary.activeSeen {
 		return ErrExecutionPinStateCorrupt
 	}
@@ -113,13 +121,17 @@ func (p *executionPinImageScanner) observeActive(key, value []byte) error {
 }
 
 func (p *executionPinImageScanner) finish(state *State) error {
-	if uint64(len(p.records)) != state.ExecutionPinRecordCount ||
+	if uint64(p.records.len()) != state.ExecutionPinRecordCount ||
 		p.active != state.ActiveExecutionPinCount ||
 		p.residentBytes != state.ExecutionPinResidentBytes ||
-		uint64(len(p.records)) != state.ActiveExecutionPinCount {
+		uint64(p.records.len()) != state.ActiveExecutionPinCount {
 		return fmt.Errorf("%w: execution-pin image accounting", ErrExecutionPinStateCorrupt)
 	}
-	for _, summary := range p.records {
+	for i := range p.records.slots {
+		if !p.records.slots[i].used {
+			continue
+		}
+		summary := p.records.slots[i].val
 		if !summary.activeSeen {
 			return fmt.Errorf("%w: missing active-scope row", ErrExecutionPinStateCorrupt)
 		}

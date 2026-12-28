@@ -172,7 +172,7 @@ func TestWideDirectoryReuse(t *testing.T) {
 			t.Fatal("stale directory")
 		}
 		a.reset()
-		if cap(a.groups) > 384 || len(a.groupIndex) != 0 {
+		if cap(a.groups) > 384 || a.groupIndex.len() != 0 {
 			t.Fatal("retained wide directory")
 		}
 		a, b = b, a

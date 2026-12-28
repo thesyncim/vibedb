@@ -67,7 +67,7 @@ func TestJournalManifestLargePageIndexesFailClosed(t *testing.T) {
 				t.Fatalf("replayManifestSegment index %#x = %v", index, err)
 			}
 
-			j.manifests[id].segments = append(j.manifests[id].segments, pages[0])
+			j.manifests.getOrZero(id).segments = append(j.manifests.getOrZero(id).segments, pages[0])
 			if _, err := j.ManifestPage(id, index, targets, identities); !errors.Is(err, ErrJournalNotFound) {
 				t.Fatalf("ManifestPage index %#x = %v", index, err)
 			}
@@ -120,8 +120,8 @@ func TestJournalRetiredManifestReclaimsPagesAcrossReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if j.manifestBytes != 0 || j.manifests[id] != nil {
-		t.Fatalf("retired pages retained: bytes=%d manifest=%v", j.manifestBytes, j.manifests[id] != nil)
+	if j.manifestBytes != 0 || j.manifests.getOrZero(id) != nil {
+		t.Fatalf("retired pages retained: bytes=%d manifest=%v", j.manifestBytes, j.manifests.getOrZero(id) != nil)
 	}
 	if status, ok := j.CoordinatorStatus(id); !ok || status != retired {
 		t.Fatalf("retired tombstone = %+v,%v", status, ok)
@@ -138,8 +138,8 @@ func TestJournalRetiredManifestReclaimsPagesAcrossReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.Close()
-	if j.manifestBytes != 0 || j.manifests[id] != nil {
-		t.Fatalf("replay retained retired pages: bytes=%d manifest=%v", j.manifestBytes, j.manifests[id] != nil)
+	if j.manifestBytes != 0 || j.manifests.getOrZero(id) != nil {
+		t.Fatalf("replay retained retired pages: bytes=%d manifest=%v", j.manifestBytes, j.manifests.getOrZero(id) != nil)
 	}
 	if status, ok := j.CoordinatorStatus(id); !ok || status != retired {
 		t.Fatalf("replayed tombstone = %+v,%v", status, ok)
@@ -165,7 +165,7 @@ func TestJournalByteAdmissionsAreFiniteAndNonMutating(t *testing.T) {
 	if _, err := j.StageManifestSegment(id, pages[0], targets, identities); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("active manifest admission = %v", err)
 	}
-	if len(j.manifests[id].segments) != 0 || j.manifestBytes != MaxActiveManifestBytes {
+	if len(j.manifests.getOrZero(id).segments) != 0 || j.manifestBytes != MaxActiveManifestBytes {
 		t.Fatal("failed manifest admission mutated resident accounting")
 	}
 
@@ -229,7 +229,7 @@ func TestJournalControlReserveCompletesCleanupAtAdmissionEdge(t *testing.T) {
 	}
 	if retired.Revision != 3 ||
 		j.retainedBytes != MaxRetainedJournalBytes ||
-		j.controlReserve != 0 || j.manifestBytes != 0 || j.manifests[id] != nil {
+		j.controlReserve != 0 || j.manifestBytes != 0 || j.manifests.getOrZero(id) != nil {
 		t.Fatalf("retired edge accounting = %+v usage=%+v", retired, j.Usage())
 	}
 }

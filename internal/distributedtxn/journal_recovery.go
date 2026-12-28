@@ -278,7 +278,7 @@ func (j *Journal) replayCompactedCoordinator(
 	state CoordinatorState,
 	raw []byte,
 ) error {
-	if id.IsZero() || revision != 3 || state != CoordinatorRetired || j.coordinators[id] != nil {
+	if id.IsZero() || revision != 3 || state != CoordinatorRetired || j.coordinators.getOrZero(id) != nil {
 		return ErrCorrupt
 	}
 	if len(raw) == compactedCoordinatorTombstoneBytes && equal4(raw[:4], compactedCoordinatorTombstoneMagic) {
@@ -288,14 +288,14 @@ func (j *Journal) replayCompactedCoordinator(
 		}
 		var stageDigest Digest
 		copy(stageDigest[:], raw[5:37])
-		j.coordinators[id] = &journalRecord{
+		j.coordinators.set(id, &journalRecord{
 			status: Status{
 				Role: RoleCoordinator, ID: id, Revision: revision, CoordinatorState: state,
 			},
 			stageDigest:   stageDigest,
 			stageDigested: true,
 			hasManifest:   flags == 1,
-		}
+		})
 		return nil
 	}
 	if len(raw) >= 4 && equal4(raw[:4], coordinatorMagic) {
@@ -305,9 +305,9 @@ func (j *Journal) replayCompactedCoordinator(
 			record.State != CoordinatorStaging {
 			return ErrCorrupt
 		}
-		j.coordinators[id] = &journalRecord{status: Status{
+		j.coordinators.set(id, &journalRecord{status: Status{
 			Role: RoleCoordinator, ID: id, Revision: revision, CoordinatorState: state,
-		}, stage: bytes.Clone(raw)}
+		}, stage: bytes.Clone(raw)})
 		return nil
 	}
 	record, err := OpenManifestCoordinator(raw)
@@ -315,9 +315,9 @@ func (j *Journal) replayCompactedCoordinator(
 		record.State != CoordinatorStaging {
 		return ErrCorrupt
 	}
-	j.coordinators[id] = &journalRecord{status: Status{
+	j.coordinators.set(id, &journalRecord{status: Status{
 		Role: RoleCoordinator, ID: id, Revision: revision, CoordinatorState: state,
-	}, stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true}
+	}, stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true})
 	return nil
 }
 
@@ -328,7 +328,7 @@ func (j *Journal) replayCompactedTarget(
 	state TargetState,
 	raw []byte,
 ) error {
-	if id.IsZero() || j.targets[id] != nil ||
+	if id.IsZero() || j.targets.getOrZero(id) != nil ||
 		(state != TargetAborted && state != TargetReleased) {
 		return ErrCorrupt
 	}
@@ -336,9 +336,9 @@ func (j *Journal) replayCompactedTarget(
 		if state != TargetAborted || revision != 2 {
 			return ErrCorrupt
 		}
-		j.targets[id] = &journalRecord{status: Status{
+		j.targets.set(id, &journalRecord{status: Status{
 			Role: RoleTarget, ID: id, Revision: revision, TargetState: state,
-		}}
+		}})
 		return nil
 	}
 	if len(raw) == compactedTargetTombstoneBytes && equal4(raw[:4], compactedTargetTombstoneMagic) {
@@ -349,14 +349,14 @@ func (j *Journal) replayCompactedTarget(
 		var stageDigest, mutationDigest Digest
 		copy(stageDigest[:], raw[4:36])
 		copy(mutationDigest[:], raw[36:68])
-		j.targets[id] = &journalRecord{
+		j.targets.set(id, &journalRecord{
 			status: Status{
 				Role: RoleTarget, ID: id, Revision: revision,
 				TargetState: state, MutationDigest: mutationDigest,
 			},
 			stageDigest:   stageDigest,
 			stageDigested: true,
-		}
+		})
 		return nil
 	}
 	var scopes [MaxIntentScopes]IntentScope
@@ -367,21 +367,21 @@ func (j *Journal) replayCompactedTarget(
 		(state == TargetReleased && (revision < 3 || revision > 4)) {
 		return ErrCorrupt
 	}
-	j.targets[id] = &journalRecord{status: Status{
+	j.targets.set(id, &journalRecord{status: Status{
 		Role: RoleTarget, ID: id, Revision: revision,
 		TargetState: state, MutationDigest: record.MutationDigest,
 	}, stage: bytes.Clone(raw), bucketBits: record.BucketBits,
-		scopes: append([]IntentScope(nil), record.IntentScopes...)}
+		scopes: append([]IntentScope(nil), record.IntentScopes...)})
 	return nil
 }
 
 func (j *Journal) replayTargetFence(id ID) error {
-	if id.IsZero() || j.targets[id] != nil {
+	if id.IsZero() || j.targets.getOrZero(id) != nil {
 		return ErrCorrupt
 	}
-	j.targets[id] = &journalRecord{status: Status{
+	j.targets.set(id, &journalRecord{status: Status{
 		Role: RoleTarget, ID: id, Revision: 2, TargetState: TargetAborted,
-	}}
+	}})
 	return nil
 }
 
@@ -389,18 +389,19 @@ func (j *Journal) replayCoordinatorStage(raw []byte, record CoordinatorRecord) e
 	if record.State != CoordinatorStaging {
 		return ErrCorrupt
 	}
-	if prior := j.coordinators[record.ID]; prior != nil {
+	if prior := j.coordinators.getOrZero(record.ID); prior != nil {
 		if !bytes.Equal(prior.stage, raw) {
 			return ErrJournalConflict
 		}
 		return nil
 	}
-	j.coordinators[record.ID] = &journalRecord{
+	rec := &journalRecord{
 		status: Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw),
 	}
-	j.coordinators[record.ID].renewRecoveryLocked(journalNow())
+	rec.renewRecoveryLocked(journalNow())
+	j.coordinators.set(record.ID, rec)
 	return nil
 }
 
@@ -408,15 +409,15 @@ func (j *Journal) replayManifestSegment(id ID, raw []byte, page ManifestPage) er
 	if id.IsZero() {
 		return ErrCorrupt
 	}
-	coordinator := j.coordinators[id]
+	coordinator := j.coordinators.getOrZero(id)
 	if coordinator == nil || !coordinator.hasManifest ||
 		coordinator.status.CoordinatorState != CoordinatorStaging {
 		return ErrCorrupt
 	}
-	manifest := j.manifests[id]
+	manifest := j.manifests.getOrZero(id)
 	if manifest == nil {
 		manifest = &journalManifest{}
-		j.manifests[id] = manifest
+		j.manifests.set(id, manifest)
 	}
 	index := uint64(page.Segment.Index)
 	segmentCount := uint64(len(manifest.segments))
@@ -463,20 +464,21 @@ func (j *Journal) replayManifestCoordinatorStage(
 	if record.State != CoordinatorStaging {
 		return ErrCorrupt
 	}
-	if prior := j.coordinators[record.ID]; prior != nil {
+	if prior := j.coordinators.getOrZero(record.ID); prior != nil {
 		if !prior.hasManifest || !bytes.Equal(prior.stage, raw) {
 			return ErrJournalConflict
 		}
 		return nil
 	}
-	j.coordinators[record.ID] = &journalRecord{
+	rec := &journalRecord{
 		status: Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true,
 	}
-	j.coordinators[record.ID].renewRecoveryLocked(journalNow())
-	if j.manifests[record.ID] == nil {
-		j.manifests[record.ID] = &journalManifest{}
+	rec.renewRecoveryLocked(journalNow())
+	j.coordinators.set(record.ID, rec)
+	if j.manifests.getOrZero(record.ID) == nil {
+		j.manifests.set(record.ID, &journalManifest{})
 	}
 	return nil
 }
@@ -487,7 +489,7 @@ func (j *Journal) replayManifestCoordinatorSeal(
 	next CoordinatorState,
 	descriptor ManifestDescriptor,
 ) error {
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil || !record.hasManifest || record.manifest != descriptor ||
 		revision != record.status.Revision+1 ||
 		(next != CoordinatorCommitted && next != CoordinatorAborted) ||
@@ -503,7 +505,7 @@ func (j *Journal) replayManifestCoordinatorSeal(
 }
 
 func (j *Journal) manifestDescriptor(id ID) ManifestDescriptor {
-	manifest := j.manifests[id]
+	manifest := j.manifests.getOrZero(id)
 	if manifest == nil || manifest.targetCount == 0 || len(manifest.segments) == 0 ||
 		uint64(len(manifest.segments)) > uint64(^uint32(0)) {
 		return ManifestDescriptor{}
@@ -521,24 +523,24 @@ func (j *Journal) replayTargetStage(raw []byte, record TargetRecord) error {
 	if record.State != TargetStaged {
 		return ErrCorrupt
 	}
-	if prior := j.targets[record.ID]; prior != nil {
+	if prior := j.targets.getOrZero(record.ID); prior != nil {
 		if !bytes.Equal(prior.stage, raw) {
 			return ErrJournalConflict
 		}
 		return nil
 	}
-	j.targets[record.ID] = &journalRecord{
+	j.targets.set(record.ID, &journalRecord{
 		status: Status{Role: RoleTarget, ID: record.ID, Revision: record.Revision,
 			TargetState: record.State, MutationDigest: record.MutationDigest},
 		stage: bytes.Clone(raw), bucketBits: record.BucketBits,
 		scopes: append([]IntentScope(nil), record.IntentScopes...),
-	}
+	})
 	j.addBarrierLocked(record.ID, record.BucketBits, record.IntentScopes)
 	return nil
 }
 
 func (j *Journal) replayCoordinatorTransition(id ID, revision uint64, next CoordinatorState) error {
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil || revision != record.status.Revision+1 ||
 		!record.status.CoordinatorState.CanTransitionTo(next) {
 		return ErrCorrupt
@@ -552,7 +554,7 @@ func (j *Journal) replayCoordinatorTransition(id ID, revision uint64, next Coord
 }
 
 func (j *Journal) releaseManifestLocked(id ID) {
-	manifest := j.manifests[id]
+	manifest := j.manifests.getOrZero(id)
 	if manifest == nil {
 		return
 	}
@@ -564,11 +566,11 @@ func (j *Journal) releaseManifestLocked(id ID) {
 		j.manifestBytes = MaxActiveManifestBytes + 1
 	}
 	clear(manifest.segments)
-	delete(j.manifests, id)
+	j.manifests.delete(id)
 }
 
 func (j *Journal) replayTargetTransition(id ID, revision uint64, next TargetState) error {
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil || revision != record.status.Revision+1 ||
 		!record.status.TargetState.CanTransitionTo(next) {
 		return ErrCorrupt

@@ -452,7 +452,7 @@ func assertTransactionManifestSnapshotAndReopen(t testing.TB, fixture machineFix
 		t.Fatalf("reopen manifest: %v", err)
 	}
 	if reopened.state.Applied != fixture.machine.state.Applied ||
-		uint64(len(reopened.transactionIntents)) != fixture.machine.state.TransactionIntentRows {
+		uint64(reopened.transactionIntents.len()) != fixture.machine.state.TransactionIntentRows {
 		t.Fatal("reopen lost applied index or transaction intents")
 	}
 }

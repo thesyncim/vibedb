@@ -63,7 +63,11 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 		total += bytes
 		return true
 	}
-	for _, record := range j.coordinators {
+	for i := range j.coordinators.slots {
+		if !j.coordinators.slots[i].used {
+			continue
+		}
+		record := j.coordinators.slots[i].val
 		if record == nil {
 			return total, false
 		}
@@ -77,7 +81,7 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 			return total, false
 		}
 		if record.hasManifest {
-			manifest := j.manifests[record.status.ID]
+			manifest := j.manifests.getOrZero(record.status.ID)
 			if manifest == nil {
 				return total, false
 			}
@@ -98,7 +102,11 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 			}
 		}
 	}
-	for _, record := range j.targets {
+	for i := range j.targets.slots {
+		if !j.targets.slots[i].used {
+			continue
+		}
+		record := j.targets.slots[i].val
 		if record == nil {
 			return total, false
 		}
@@ -123,7 +131,11 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 			}
 		}
 	}
-	for _, record := range j.decisions {
+	for i := range j.decisions.slots {
+		if !j.decisions.slots[i].used {
+			continue
+		}
+		record := j.decisions.slots[i].val
 		if record == nil || len(record.raw) == 0 || !add(len(record.raw)) {
 			return total, false
 		}
@@ -256,7 +268,11 @@ func (j *Journal) Compact() error {
 }
 
 func (j *Journal) pruneCompactedTombstonesLocked() {
-	for _, record := range j.coordinators {
+	for i := range j.coordinators.slots {
+		if !j.coordinators.slots[i].used {
+			continue
+		}
+		record := j.coordinators.slots[i].val
 		if record == nil || record.status.CoordinatorState != CoordinatorRetired {
 			continue
 		}
@@ -267,7 +283,11 @@ func (j *Journal) pruneCompactedTombstonesLocked() {
 		record.stage = nil
 		record.manifest = ManifestDescriptor{}
 	}
-	for _, record := range j.targets {
+	for i := range j.targets.slots {
+		if !j.targets.slots[i].used {
+			continue
+		}
+		record := j.targets.slots[i].val
 		if record == nil ||
 			(record.status.TargetState != TargetAborted && record.status.TargetState != TargetReleased) {
 			continue
@@ -283,14 +303,18 @@ func (j *Journal) pruneCompactedTombstonesLocked() {
 }
 
 func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
-	coordinatorIDs := make([]ID, 0, len(j.coordinators))
-	for id := range j.coordinators {
-		coordinatorIDs = append(coordinatorIDs, id)
+	coordinatorIDs := make([]ID, 0, j.coordinators.len())
+	for i := range j.coordinators.slots {
+		if j.coordinators.slots[i].used {
+			coordinatorIDs = append(coordinatorIDs, j.coordinators.slots[i].key)
+		}
 	}
 	slices.SortFunc(coordinatorIDs, compareJournalID)
-	targetIDs := make([]ID, 0, len(j.targets))
-	for id := range j.targets {
-		targetIDs = append(targetIDs, id)
+	targetIDs := make([]ID, 0, j.targets.len())
+	for i := range j.targets.slots {
+		if j.targets.slots[i].used {
+			targetIDs = append(targetIDs, j.targets.slots[i].key)
+		}
 	}
 	slices.SortFunc(targetIDs, compareJournalID)
 
@@ -315,7 +339,7 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 	}
 
 	for _, id := range coordinatorIDs {
-		record := j.coordinators[id]
+		record := j.coordinators.getOrZero(id)
 		if record == nil {
 			return 0, ErrCorrupt
 		}
@@ -347,7 +371,7 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 			return 0, err
 		}
 		if record.hasManifest {
-			manifest := j.manifests[id]
+			manifest := j.manifests.getOrZero(id)
 			if manifest == nil {
 				return 0, ErrCorrupt
 			}
@@ -381,7 +405,7 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 	}
 
 	for _, id := range targetIDs {
-		record := j.targets[id]
+		record := j.targets.getOrZero(id)
 		if record == nil {
 			return 0, ErrCorrupt
 		}
@@ -417,14 +441,16 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 			}
 		}
 	}
-	if len(j.decisions) > 0 {
-		decisionIDs := make([]uint64, 0, len(j.decisions))
-		for txnID := range j.decisions {
-			decisionIDs = append(decisionIDs, txnID)
+	if j.decisions.len() > 0 {
+		decisionIDs := make([]uint64, 0, j.decisions.len())
+		for i := range j.decisions.slots {
+			if j.decisions.slots[i].used {
+				decisionIDs = append(decisionIDs, j.decisions.slots[i].key)
+			}
 		}
 		slices.Sort(decisionIDs)
 		for _, txnID := range decisionIDs {
-			record := j.decisions[txnID]
+			record := j.decisions.getOrZero(txnID)
 			if record == nil || len(record.raw) == 0 {
 				return 0, ErrCorrupt
 			}

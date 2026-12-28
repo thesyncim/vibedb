@@ -12,7 +12,7 @@ func (registry *StaticRegistry) staticAuthority(group raftmember.GroupKey) *auth
 	if registry == nil {
 		return nil
 	}
-	return registry.authorities[group]
+	return registry.authorities.getOrZero(group, groupKeyHash)
 }
 
 func (registry *StaticRegistry) dynamicAuthority(group raftmember.GroupKey) *authoritySlot {
@@ -23,7 +23,7 @@ func (registry *StaticRegistry) dynamicAuthority(group raftmember.GroupKey) *aut
 	if view == nil {
 		return nil
 	}
-	return view.authorities[group]
+	return view.authorities.getOrZero(group, groupKeyHash)
 }
 
 func (registry *StaticRegistry) authoritySlot(group raftmember.GroupKey) *authoritySlot {
@@ -160,49 +160,49 @@ func (current *authorityView) grantFitsCommittedCut(grant membershipgrant.Grant)
 		exactCompletedGrantCut(current.roles, grant)
 }
 
-func exactInitialGrantCut(roles map[uint64]MemberRole, grant membershipgrant.Grant) bool {
-	if len(roles) != len(grant.InitialVoters) || roles[grant.TargetMember] != MemberEnrolled {
+func exactInitialGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
+	if len(roles) != len(grant.InitialVoters) || roles.roleOf(grant.TargetMember) != MemberEnrolled {
 		return false
 	}
 	for _, voter := range grant.InitialVoters {
-		if roles[voter] != MemberVoter {
+		if roles.roleOf(voter) != MemberVoter {
 			return false
 		}
 	}
 	return true
 }
 
-func exactLearnerGrantCut(roles map[uint64]MemberRole, grant membershipgrant.Grant) bool {
+func exactLearnerGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
 	return exactProgressedGrantCut(roles, grant, MemberLearner)
 }
 
-func exactPromotedGrantCut(roles map[uint64]MemberRole, grant membershipgrant.Grant) bool {
+func exactPromotedGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
 	return exactProgressedGrantCut(roles, grant, MemberVoter)
 }
 
 func exactProgressedGrantCut(
-	roles map[uint64]MemberRole,
+	roles memberRoleList,
 	grant membershipgrant.Grant,
 	targetRole MemberRole,
 ) bool {
-	if len(roles) != len(grant.InitialVoters)+1 || roles[grant.TargetMember] != targetRole {
+	if len(roles) != len(grant.InitialVoters)+1 || roles.roleOf(grant.TargetMember) != targetRole {
 		return false
 	}
 	for _, voter := range grant.InitialVoters {
-		if roles[voter] != MemberVoter {
+		if roles.roleOf(voter) != MemberVoter {
 			return false
 		}
 	}
 	return true
 }
 
-func exactCompletedGrantCut(roles map[uint64]MemberRole, grant membershipgrant.Grant) bool {
-	if len(roles) != len(grant.InitialVoters) || roles[grant.SourceMember] != MemberEnrolled ||
-		roles[grant.TargetMember] != MemberVoter {
+func exactCompletedGrantCut(roles memberRoleList, grant membershipgrant.Grant) bool {
+	if len(roles) != len(grant.InitialVoters) || roles.roleOf(grant.SourceMember) != MemberEnrolled ||
+		roles.roleOf(grant.TargetMember) != MemberVoter {
 		return false
 	}
 	for _, voter := range grant.InitialVoters {
-		if voter != grant.SourceMember && roles[voter] != MemberVoter {
+		if voter != grant.SourceMember && roles.roleOf(voter) != MemberVoter {
 			return false
 		}
 	}
@@ -317,7 +317,7 @@ func (registry *StaticRegistry) publishCommittedAuthority(
 	if replay == nil {
 		replay = current.replay
 	}
-	slot.view.Store(&authorityView{version: version, roles: roles, roleList: buildRoleList(roles), grant: current.grant,
+	slot.view.Store(&authorityView{version: version, roles: roles, grant: current.grant,
 		revokedGrant: current.revokedGrant, replay: replay})
 	return nil
 }
@@ -341,7 +341,7 @@ func sameConfigurationReplay(left, right raftmember.CommittedConfigurationReplay
 	return left == right
 }
 
-func confMatchesRoles(conf *pb.ConfState, roles map[uint64]MemberRole) bool {
+func confMatchesRoles(conf *pb.ConfState, roles memberRoleList) bool {
 	if conf == nil || len(conf.GetVotersOutgoing()) != 0 ||
 		len(conf.GetLearnersNext()) != 0 || conf.GetAutoLeave() ||
 		len(conf.GetVoters())+len(conf.GetLearners()) != len(roles) {
@@ -349,14 +349,14 @@ func confMatchesRoles(conf *pb.ConfState, roles map[uint64]MemberRole) bool {
 	}
 	var previous uint64
 	for index, member := range conf.GetVoters() {
-		if (index != 0 && member <= previous) || roles[member] != MemberVoter {
+		if (index != 0 && member <= previous) || roles.roleOf(member) != MemberVoter {
 			return false
 		}
 		previous = member
 	}
 	previous = 0
 	for index, member := range conf.GetLearners() {
-		if (index != 0 && member <= previous) || roles[member] != MemberLearner {
+		if (index != 0 && member <= previous) || roles.roleOf(member) != MemberLearner {
 			return false
 		}
 		previous = member
@@ -384,7 +384,7 @@ func (registry *StaticRegistry) PublishDurablePromotion(
 		current := slot.view.Load()
 		if current.grant.TargetMember != proof.TargetMember ||
 			current.grant.Digest() != proof.AuthorizationDigest ||
-			current.roles[proof.TargetMember] != MemberLearner ||
+			current.roles.roleOf(proof.TargetMember) != MemberLearner ||
 			proof.Version <= current.version {
 			return ErrReplicaSet
 		}
@@ -435,11 +435,11 @@ func (registry *StaticRegistry) ClearDurablePromotion(group raftmember.GroupKey)
 func (registry *StaticRegistry) rolesFromConf(
 	group raftmember.GroupKey,
 	conf *pb.ConfState,
-) (map[uint64]MemberRole, error) {
+) (memberRoleList, error) {
 	if len(conf.GetVotersOutgoing()) != 0 || len(conf.GetLearnersNext()) != 0 || conf.GetAutoLeave() {
 		return nil, ErrReplicaSet
 	}
-	roles := make(map[uint64]MemberRole, len(conf.GetVoters())+len(conf.GetLearners()))
+	roles := make(memberRoleList, 0, len(conf.GetVoters())+len(conf.GetLearners()))
 	for _, member := range conf.GetVoters() {
 		node, err := registry.Node(group, member)
 		if err != nil {
@@ -448,28 +448,28 @@ func (registry *StaticRegistry) rolesFromConf(
 		if !registry.IsPeerEnrolled(node) {
 			return nil, ErrPeerRetired
 		}
-		roles[member] = MemberVoter
+		roles = roles.set(member, MemberVoter)
 	}
 	for _, member := range conf.GetLearners() {
 		node, err := registry.Node(group, member)
-		if err != nil || roles[member] != MemberEnrolled {
+		if err != nil || roles.roleOf(member) != MemberEnrolled {
 			return nil, ErrReplicaSet
 		}
 		if !registry.IsPeerEnrolled(node) {
 			return nil, ErrPeerRetired
 		}
-		roles[member] = MemberLearner
+		roles = roles.set(member, MemberLearner)
 	}
 	return roles, nil
 }
 
-func (current *authorityView) validAdjacentRoles(next map[uint64]MemberRole) bool {
+func (current *authorityView) validAdjacentRoles(next memberRoleList) bool {
 	grant := current.grant
 	if grant == (membershipgrant.Grant{}) {
 		return false
 	}
-	sourceCurrent, sourceNext := current.roles[grant.SourceMember], next[grant.SourceMember]
-	targetCurrent, targetNext := current.roles[grant.TargetMember], next[grant.TargetMember]
+	sourceCurrent, sourceNext := current.roles.roleOf(grant.SourceMember), next.roleOf(grant.SourceMember)
+	targetCurrent, targetNext := current.roles.roleOf(grant.TargetMember), next.roleOf(grant.TargetMember)
 	if sourceCurrent != MemberVoter {
 		return false
 	}
@@ -488,14 +488,16 @@ func (current *authorityView) validAdjacentRoles(next map[uint64]MemberRole) boo
 	}
 }
 
-func onlyRoleChange(current, next map[uint64]MemberRole, member uint64) bool {
-	for id, role := range current {
-		if id != member && next[id] != role {
+func onlyRoleChange(current, next memberRoleList, member uint64) bool {
+	for i := range current {
+		id, role := current[i].memberID, current[i].role
+		if id != member && next.roleOf(id) != role {
 			return false
 		}
 	}
-	for id, role := range next {
-		if id != member && current[id] != role {
+	for i := range next {
+		id, role := next[i].memberID, next[i].role
+		if id != member && current.roleOf(id) != role {
 			return false
 		}
 	}
