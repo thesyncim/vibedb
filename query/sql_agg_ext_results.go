@@ -265,8 +265,14 @@ func (ext *statementExtAgg) evalHaving(e *sqlast.Expr, row []Cell, args []any) b
 		}
 		return false
 	}
-	colIdx, ok := ext.havingColMap[e]
-	if !ok || colIdx < 0 || colIdx >= len(row) {
+	colIdx := -1
+	for i := range ext.havingCols {
+		if ext.havingCols[i].expr == e {
+			colIdx = ext.havingCols[i].col
+			break
+		}
+	}
+	if colIdx < 0 || colIdx >= len(row) {
 		return false
 	}
 	left := row[colIdx]

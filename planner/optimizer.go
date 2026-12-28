@@ -74,12 +74,28 @@ type Plan struct {
 	inlineDistKeys     [2]ColumnID
 }
 
-func newPlan(group GroupID, exprID ExprID, expr Expression, children []*Plan, provided PhysicalProperties, cost Cost) *Plan {
-	p := &Plan{
-		Group: group,
-		Expr:  exprID,
-		Cost:  cost,
+func (o *Optimizer) allocPlan() *Plan {
+	if o.planSlabIdx >= len(o.planSlab) {
+		sz := o.planSlabSize
+		if sz == 0 {
+			sz = 4
+		} else if sz < 64 {
+			sz *= 2
+		}
+		o.planSlab = make([]Plan, sz)
+		o.planSlabSize = sz
+		o.planSlabIdx = 0
 	}
+	p := &o.planSlab[o.planSlabIdx]
+	o.planSlabIdx++
+	return p
+}
+
+func (o *Optimizer) newPlan(group GroupID, exprID ExprID, expr Expression, children []*Plan, provided PhysicalProperties, cost Cost) *Plan {
+	p := o.allocPlan()
+	p.Group = group
+	p.Expr = exprID
+	p.Cost = cost
 	if len(children) <= len(p.inlineChildren) {
 		copy(p.inlineChildren[:], children)
 		p.Children = p.inlineChildren[:len(children)]
@@ -167,20 +183,30 @@ type Optimizer struct {
 	Model     Model
 	Objective Objective
 
-	cacheSlots    []cacheSlot
-	cacheGen      uint32
-	cacheCount    int
-	cacheEntries  []bestEntry
-	active        map[bestKey]uint32
-	activeInMap   bool
-	activeEntries []activeEntry
-	childScratch  []*Plan
-	plans         uint32
-	ctx           context.Context
-	stats         OptimizerStatistics
-	depth         uint32
-	composer      CostComposer
-	satisfier     PropertySatisfier
+	cacheSlots      []cacheSlot
+	cacheGen        uint32
+	cacheCount      int
+	cacheEntries    []bestEntry
+	cacheKeyArena   []ColumnID
+	cacheOrdArena   []OrderingColumn
+	activeSlots     []activeSlot
+	activeGen       uint32
+	activeCount     int
+	activeInTable   bool
+	activeEntries   []activeEntry
+	childAltScratch []childAltScratch
+	enfScratch      enforcerScratch
+	planSlab        []Plan
+	planSlabIdx     int
+	planSlabSize    int
+	childScratch    []*Plan
+	plans           uint32
+	ctx             context.Context
+	stats           OptimizerStatistics
+	depth           uint32
+	composer        CostComposer
+	satisfier       PropertySatisfier
+	dpm             *DistributedPlanModel
 	// exploredMemo makes rule exploration a one-time transition while allowing
 	// this optimizer to search the sealed memo for multiple root requirements.
 	exploredMemo  *Memo
@@ -230,6 +256,12 @@ type bestEntry struct {
 	plan        *Plan
 	prunedBound float64
 	next        uint32
+}
+
+type activeSlot struct {
+	key  bestKey
+	head uint32
+	gen  uint32
 }
 
 type activeEntry struct {
@@ -296,16 +328,25 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	}
 	clear(o.cacheEntries)
 	o.cacheEntries = o.cacheEntries[:0]
-	if len(o.active) != 0 {
-		clear(o.active)
+	o.cacheKeyArena = o.cacheKeyArena[:0]
+	o.cacheOrdArena = o.cacheOrdArena[:0]
+	o.activeGen++
+	if o.activeGen == 0 {
+		clear(o.activeSlots)
+		o.activeGen = 1
 	}
-	o.activeInMap = false
+	o.activeCount = 0
+	o.activeInTable = false
 	clear(o.activeEntries)
 	o.activeEntries = o.activeEntries[:0]
+	o.planSlab = nil
+	o.planSlabIdx = 0
+	o.planSlabSize = 0
 	clear(o.childScratch)
 	o.childScratch = o.childScratch[:0]
 	o.composer, _ = o.Model.(CostComposer)
 	o.satisfier, _ = o.Model.(PropertySatisfier)
+	o.dpm, _ = o.Model.(*DistributedPlanModel)
 	o.depth = 0
 	plan, err := o.optimizeGroup(root, required, math.Inf(1))
 	if err != nil {
@@ -396,54 +437,115 @@ func (o *Optimizer) growCache(size int) {
 	o.cacheSlots = next
 }
 
+func (o *Optimizer) lookupActive(key bestKey) (uint32, bool) {
+	if len(o.activeSlots) == 0 {
+		return noPropertyEntry, false
+	}
+	mask := uint64(len(o.activeSlots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := o.activeSlots[pos]
+		if slot.gen != o.activeGen {
+			return noPropertyEntry, false
+		}
+		if slot.key == key {
+			return slot.head, true
+		}
+	}
+}
+
+func (o *Optimizer) setActiveHead(key bestKey, head uint32) {
+	if len(o.activeSlots) == 0 {
+		o.growActiveTable(activeStackThreshold * 2)
+	} else if (o.activeCount+1)*10 > len(o.activeSlots)*7 {
+		o.growActiveTable(len(o.activeSlots) * 2)
+	}
+	mask := uint64(len(o.activeSlots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := &o.activeSlots[pos]
+		if slot.gen != o.activeGen {
+			*slot = activeSlot{key: key, head: head, gen: o.activeGen}
+			o.activeCount++
+			return
+		}
+		if slot.key == key {
+			slot.head = head
+			return
+		}
+	}
+}
+
+func (o *Optimizer) growActiveTable(size int) {
+	old := o.activeSlots
+	next := make([]activeSlot, size)
+	gen := o.activeGen
+	if gen == 0 {
+		gen = 1
+		o.activeGen = 1
+	}
+	mask := uint64(size - 1)
+	for _, slot := range old {
+		if slot.gen != gen {
+			continue
+		}
+		pos := slot.key.hash & mask
+		for next[pos].gen == gen {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = slot
+	}
+	o.activeSlots = next
+}
+
 func (o *Optimizer) pushActive(key bestKey, required PhysicalProperties) uint32 {
 	activeIndex := uint32(len(o.activeEntries))
-	if !o.activeInMap && len(o.activeEntries) < activeStackThreshold {
+	if !o.activeInTable && len(o.activeEntries) < activeStackThreshold {
 		o.activeEntries = append(o.activeEntries, activeEntry{
 			key: key, required: required, next: noPropertyEntry,
 		})
 		return activeIndex
 	}
-	if !o.activeInMap {
-		if o.active == nil {
-			o.active = make(map[bestKey]uint32, activeStackThreshold*2)
+	if !o.activeInTable {
+		o.activeGen++
+		if o.activeGen == 0 {
+			clear(o.activeSlots)
+			o.activeGen = 1
+		}
+		o.activeCount = 0
+		if len(o.activeSlots) < activeStackThreshold*2 {
+			o.growActiveTable(activeStackThreshold * 2)
 		}
 		for i := range o.activeEntries {
 			e := &o.activeEntries[i]
-			if head, exists := o.active[e.key]; exists {
+			if head, exists := o.lookupActive(e.key); exists {
 				e.next = head
 			} else {
 				e.next = noPropertyEntry
 			}
-			o.active[e.key] = uint32(i)
+			o.setActiveHead(e.key, uint32(i))
 		}
-		o.activeInMap = true
+		o.activeInTable = true
 	}
 	activeNext := noPropertyEntry
-	if head, exists := o.active[key]; exists {
+	if head, exists := o.lookupActive(key); exists {
 		activeNext = head
 	}
 	o.activeEntries = append(o.activeEntries, activeEntry{
 		key: key, required: required, next: activeNext,
 	})
-	o.active[key] = activeIndex
+	o.setActiveHead(key, activeIndex)
 	return activeIndex
 }
 
 func (o *Optimizer) popActive(activeIndex uint32, key bestKey) {
-	if o.activeInMap {
+	if o.activeInTable {
 		entry := o.activeEntries[activeIndex]
-		if entry.next == noPropertyEntry {
-			delete(o.active, key)
-		} else {
-			o.active[key] = entry.next
-		}
-		if len(o.active) == 0 {
-			o.activeInMap = false
-		}
+		o.setActiveHead(key, entry.next)
 	}
 	o.activeEntries[activeIndex] = activeEntry{}
 	o.activeEntries = o.activeEntries[:activeIndex]
+	if o.activeInTable && len(o.activeEntries) == 0 {
+		o.activeInTable = false
+	}
 }
 
 func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties, upperBound float64) (*Plan, error) {
@@ -477,7 +579,7 @@ func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties
 		}
 		index = entry.next
 	}
-	if !o.activeInMap {
+	if !o.activeInTable {
 		for i := range o.activeEntries {
 			active := &o.activeEntries[i]
 			if active.key.hash == key.hash && active.key.group == key.group && active.required.Equal(required) {
@@ -485,13 +587,10 @@ func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties
 			}
 		}
 	} else {
-		for index, exists := o.active[key]; exists; {
+		for index, exists := o.lookupActive(key); exists && index != noPropertyEntry; {
 			active := &o.activeEntries[index]
 			if active.required.Equal(required) {
 				return nil, fmt.Errorf("%w: cyclic dependency at group %d requiring %s", ErrInvalidMemo, group, required.String())
-			}
-			if active.next == noPropertyEntry {
-				break
 			}
 			index = active.next
 		}
@@ -526,7 +625,17 @@ func (o *Optimizer) searchGroup(group GroupID, required PhysicalProperties, uppe
 		if !o.Model.IsPhysical(record.expr) {
 			continue
 		}
-		alternatives, err := o.Model.ChildPropertyAlternatives(o.Memo, group, id, record.expr, required)
+		var alternatives [][]PhysicalProperties
+		var err error
+		if o.dpm != nil {
+			d := int(o.depth)
+			for len(o.childAltScratch) <= d {
+				o.childAltScratch = append(o.childAltScratch, childAltScratch{})
+			}
+			alternatives, err = o.dpm.childPropertyAlternativesInto(o.Memo, group, id, record.expr, required, &o.childAltScratch[d])
+		} else {
+			alternatives, err = o.Model.ChildPropertyAlternatives(o.Memo, group, id, record.expr, required)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("planner: child properties for %s: %w", record.expr.Op, err)
 		}
@@ -676,9 +785,24 @@ func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, p
 	if exists {
 		next = head
 	}
+	reqCopy := required
+	if len(required.Distribution.Keys) > 0 {
+		base := len(o.cacheKeyArena)
+		o.cacheKeyArena = append(o.cacheKeyArena, required.Distribution.Keys...)
+		reqCopy.Distribution.Keys = o.cacheKeyArena[base : base+len(required.Distribution.Keys) : base+len(required.Distribution.Keys)]
+	} else {
+		reqCopy.Distribution.Keys = nil
+	}
+	if len(required.Ordering) > 0 {
+		base := len(o.cacheOrdArena)
+		o.cacheOrdArena = append(o.cacheOrdArena, required.Ordering...)
+		reqCopy.Ordering = o.cacheOrdArena[base : base+len(required.Ordering) : base+len(required.Ordering)]
+	} else {
+		reqCopy.Ordering = nil
+	}
 	index := uint32(len(o.cacheEntries))
 	o.cacheEntries = append(o.cacheEntries, bestEntry{
-		required: clonePhysicalProperties(required), plan: plan, prunedBound: prunedBound, next: next,
+		required: reqCopy, plan: plan, prunedBound: prunedBound, next: next,
 	})
 	o.setCacheHead(key, index)
 	o.stats.PropertyCacheEntries++
@@ -750,7 +874,7 @@ func (o *Optimizer) buildCandidate(
 		if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
 			return nil, false, err
 		}
-		base := newPlan(group, id, expr, children, provided, cost)
+		base := o.newPlan(group, id, expr, children, provided, cost)
 		return base, false, nil
 	}
 
@@ -768,7 +892,12 @@ func (o *Optimizer) buildCandidate(
 		return nil, false, nil
 	}
 
-	chains, err := o.Model.Enforcers(o.Memo, group, provided, required)
+	var chains []EnforcerChain
+	if o.dpm != nil {
+		chains, err = o.dpm.enforcersInto(o.Memo, group, provided, required, &o.enfScratch)
+	} else {
+		chains, err = o.Model.Enforcers(o.Memo, group, provided, required)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("planner: enforcers for group %d: %w", group, err)
 	}
@@ -833,7 +962,7 @@ func (o *Optimizer) buildCandidate(
 			if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
 				return nil, false, err
 			}
-			base = newPlan(group, id, expr, children, provided, cost)
+			base = o.newPlan(group, id, expr, children, provided, cost)
 		}
 		candidate := base
 		stepCost := cost
@@ -847,7 +976,7 @@ func (o *Optimizer) buildCandidate(
 			var groupOne [1]GroupID
 			groupOne[0] = group
 			enforcerExpr := Expression{Op: step.Op, Private: step.Private, Children: groupOne[:]}
-			candidate = newPlan(group, NoExpr, enforcerExpr, childOne[:], step.Provided, stepCost)
+			candidate = o.newPlan(group, NoExpr, enforcerExpr, childOne[:], step.Provided, stepCost)
 		}
 		if betterPlan(candidate, chainBest, o.Objective) {
 			chainBest = candidate

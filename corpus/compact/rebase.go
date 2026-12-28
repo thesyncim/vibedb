@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 type rebaseConfig struct {
@@ -92,14 +93,14 @@ func RebaseDelta(seg *delta.Segment, remap *OrdinalRemap, opts ...RebaseOption) 
 	// listed holds the target base ordinals translated from the segment's own
 	// ordinal shadows; shadowed adds the base documents it shadows by
 	// ExternalID.
-	listed := make(map[uint32]struct{})
-	shadowed := make(map[uint32]struct{})
+	var listed corpusio.U32Set
+	var shadowed corpusio.U32Set
 	noteExternalID := func(extID uint64) {
 		if cfg.targetBase == nil {
 			return
 		}
 		if ord, ok := cfg.targetBase.LookupExternalID(extID); ok {
-			shadowed[ord] = struct{}{}
+			shadowed.Add(ord)
 		}
 	}
 
@@ -110,8 +111,8 @@ func RebaseDelta(seg *delta.Segment, remap *OrdinalRemap, opts ...RebaseOption) 
 		case !ok:
 			stepErr = fmt.Errorf("%w: shadowed ordinal %d was not live at compaction time", ErrRebaseConflict, ord)
 		case inBase:
-			listed[mapped] = struct{}{}
-			shadowed[mapped] = struct{}{}
+			listed.Add(mapped)
+			shadowed.Add(mapped)
 		default:
 			// The document lives in a delta segment on the target side, where
 			// only its ExternalID can address it. A replacement in this same
@@ -156,10 +157,7 @@ func RebaseDelta(seg *delta.Segment, remap *OrdinalRemap, opts ...RebaseOption) 
 
 	if cfg.targetBase == nil {
 		// Without the target base only the translated ordinals are known.
-		ords := make([]uint32, 0, len(listed))
-		for ord := range listed {
-			ords = append(ords, ord)
-		}
+		ords := listed.AppendTo(make([]uint32, 0, listed.Len()))
 		slices.Sort(ords)
 		for _, ord := range ords {
 			if err := b.ShadowBaseOrdinal(ord); err != nil {
@@ -169,20 +167,30 @@ func RebaseDelta(seg *delta.Segment, remap *OrdinalRemap, opts ...RebaseOption) 
 		return b.BuildBytes()
 	}
 	if cfg.targetStack != nil {
-		for ord := range shadowed {
-			if _, own := listed[ord]; own {
-				continue
+		var toDelete []uint32
+		var metaErr error
+		shadowed.Range(func(ord uint32) bool {
+			if listed.Has(ord) {
+				return true
 			}
 			extID, _, err := cfg.targetBase.DocMeta(ord)
 			if err != nil {
-				return nil, delta.DeltaSummary{}, err
+				metaErr = err
+				return false
 			}
 			if baseShadowed(cfg.targetStack, ord, extID) {
-				delete(shadowed, ord)
+				toDelete = append(toDelete, ord)
 			}
+			return true
+		})
+		if metaErr != nil {
+			return nil, delta.DeltaSummary{}, metaErr
+		}
+		for _, ord := range toDelete {
+			shadowed.Delete(ord)
 		}
 	}
-	if err := recordShadows(b, cfg.targetBase, shadowed); err != nil {
+	if err := recordShadows(b, cfg.targetBase, &shadowed); err != nil {
 		return nil, delta.DeltaSummary{}, err
 	}
 	return b.BuildBytes()

@@ -347,7 +347,7 @@ func (m *Manager) snapshotLiveArtifacts() liveArtifactIndex {
 	defer m.mu.RUnlock()
 	var idx liveArtifactIndex
 	var foldBuf [128]byte
-	for gen, slot := range m.gens {
+	m.gens.Range(func(gen uint64, slot *genSlot) bool {
 		for _, ref := range slot.manifest.allFileRefs() {
 			var metaIdx uint32
 			if existingIdx, exists := idx.byPath.GetString(ref.path); !exists {
@@ -373,14 +373,15 @@ func (m *Manager) snapshotLiveArtifacts() liveArtifactIndex {
 				idx.byFold.Put(foldedBytes, metaIdx)
 			}
 		}
-	}
+		return true
+	})
 	return idx
 }
 
 func (m *Manager) installPublished(cand *GenerationManifest, pathInfos *pathInfoSet) {
 	slot := newGenSlot(cand, pathInfos)
 	m.mu.Lock()
-	m.gens[cand.Gen] = slot
+	m.gens.Put(cand.Gen, slot)
 	m.currentGen = cand.Gen
 	m.latestGen.Store(cand.Gen)
 	for _, p := range slot.paths {

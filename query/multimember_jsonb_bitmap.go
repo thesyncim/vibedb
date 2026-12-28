@@ -147,6 +147,67 @@ func lookupMMBitmap(tbl *bytemap.Table[*bitmap.Bitmap], key []byte) *bitmap.Bitm
 func (idx *MultiMemberIndex) NumEntities() int { return int(idx.numEntities) }
 
 // BuildMultiMemberIndex builds a MultiMemberIndex from entity rows and
+type mmU64Map struct {
+	keys    []uint64
+	vals    []uint32
+	hasZero bool
+	zeroVal uint32
+	mask    uint64
+}
+
+func newMMU64Map(hint int) mmU64Map {
+	sz := 16
+	need := (hint*10)/7 + 1
+	for sz < need {
+		sz <<= 1
+	}
+	return mmU64Map{
+		keys: make([]uint64, sz),
+		vals: make([]uint32, sz),
+		mask: uint64(sz - 1),
+	}
+}
+
+func mmHashU64(k uint64) uint64 {
+	k ^= k >> 30
+	k *= 0xbf58476d1ce4e5b9
+	k ^= k >> 27
+	k *= 0x94d049bb133111eb
+	k ^= k >> 31
+	return k
+}
+
+func (m *mmU64Map) put(k uint64, v uint32) {
+	if k == 0 {
+		m.hasZero = true
+		m.zeroVal = v
+		return
+	}
+	for pos := mmHashU64(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k || cur == 0 {
+			m.keys[pos] = k
+			m.vals[pos] = v
+			return
+		}
+	}
+}
+
+func (m *mmU64Map) get(k uint64) (uint32, bool) {
+	if k == 0 {
+		return m.zeroVal, m.hasZero
+	}
+	for pos := mmHashU64(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k {
+			return m.vals[pos], true
+		}
+		if cur == 0 {
+			return 0, false
+		}
+	}
+}
+
 // membership links. Duplicate (entity_id, account_id) links are deduplicated.
 func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink) (*MultiMemberIndex, error) {
 	n := len(entities)
@@ -158,7 +219,7 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 		attrsOff:    make([]uint32, n+1),
 	}
 
-	entityToDoc := make(map[uint64]uint32, n)
+	entityToDoc := newMMU64Map(n)
 	var tenantRaw bytemap.Table[[]uint32]
 	var kindRaw bytemap.Table[[]uint32]
 	var keyExistsRaw bytemap.Table[[]uint32]
@@ -172,7 +233,7 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 		e := &entities[i]
 		docID := uint32(i)
 		idx.entityIDs[i] = e.EntityID
-		entityToDoc[e.EntityID] = docID
+		entityToDoc.put(e.EntityID, docID)
 		if !e.TimestampNull {
 			idx.tsValues[i] = e.Timestamp
 			idx.tsValid[i>>6] |= 1 << (uint(i) & 63)
@@ -240,7 +301,7 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 
 	var memberRaw bytemap.Table[[]uint32]
 	for i := range links {
-		docID, ok := entityToDoc[links[i].EntityID]
+		docID, ok := entityToDoc.get(links[i].EntityID)
 		if !ok {
 			continue
 		}

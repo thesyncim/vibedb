@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/graph"
 	"github.com/thesyncim/vibedb/internal/colbert"
 	"github.com/thesyncim/vibedb/internal/hnsw"
@@ -32,7 +33,7 @@ type Builder struct {
 	colbertTokens uint64
 	text          *tin.Index
 	rangeIdx      *rangeidx.RangeIndex
-	seen          map[uint64]struct{}
+	seen          corpusio.U64Set
 	graph         graph.Reader
 	closers       []io.Closer
 	onRelease     []func() error
@@ -145,7 +146,7 @@ func NewBuilder(opts BuildOptions) (*Builder, error) {
 		}
 	}
 
-	b.seen = make(map[uint64]struct{}, initCap)
+	b.seen.Reserve(initCap)
 	return b, nil
 }
 
@@ -173,7 +174,7 @@ func (b *Builder) Add(doc Document) error {
 	if b == nil || b.built {
 		return ErrBuilderSealed
 	}
-	if _, dup := b.seen[doc.ID]; dup {
+	if b.seen.Has(doc.ID) {
 		return fmt.Errorf("%w: docID %d", ErrDuplicateDocument, doc.ID)
 	}
 	if err := b.validateDoc(doc); err != nil {
@@ -227,7 +228,7 @@ func (b *Builder) Add(doc Document) error {
 			Upper: doc.DateRange.Upper,
 		})
 	}
-	b.seen[doc.ID] = struct{}{}
+	b.seen.Add(doc.ID)
 	return nil
 }
 
@@ -321,7 +322,7 @@ func (b *Builder) Delete(docID uint64) error {
 	if b.rangeIdx != nil {
 		b.rangeIdx.Delete(docID)
 	}
-	delete(b.seen, docID)
+	b.seen.Delete(docID)
 	return nil
 }
 
@@ -471,7 +472,7 @@ func (b *Builder) clearRefs() {
 	b.colbert = nil
 	b.text = nil
 	b.rangeIdx = nil
-	b.seen = nil
+	b.seen = corpusio.U64Set{}
 	b.graph = nil
 	b.closers = nil
 	b.onRelease = nil

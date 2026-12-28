@@ -172,7 +172,7 @@ func (m *Manager) PinLatest() (*PinnedGeneration, error) {
 		m.mu.RUnlock()
 		return nil, ErrNoGeneration
 	}
-	slot := m.gens[m.currentGen]
+	slot, _ := m.gens.Get(m.currentGen)
 	if slot == nil {
 		m.mu.RUnlock()
 		return nil, ErrNoGeneration
@@ -200,7 +200,7 @@ func (m *Manager) Pin(gen uint64) (*PinnedGeneration, error) {
 		m.mu.RUnlock()
 		return nil, ErrClosed
 	}
-	slot := m.gens[gen]
+	slot, _ := m.gens.Get(gen)
 	if slot == nil {
 		m.mu.RUnlock()
 		return nil, fmt.Errorf("%w: generation %d", ErrGenerationNotFound, gen)

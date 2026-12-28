@@ -409,6 +409,73 @@ func (dict *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
 	}
 }
 
+type disjU32Map struct {
+	keys    []uint32
+	vals    []uint32
+	hasZero bool
+	zeroVal uint32
+	mask    uint32
+}
+
+func newDisjU32Map(hint int) disjU32Map {
+	sz := 16
+	need := (hint*10)/7 + 1
+	for sz < need {
+		sz <<= 1
+	}
+	return disjU32Map{
+		keys: make([]uint32, sz),
+		vals: make([]uint32, sz),
+		mask: uint32(sz - 1),
+	}
+}
+
+func disjHashU32(k uint32) uint32 {
+	k ^= k >> 16
+	k *= 0x7feb352d
+	k ^= k >> 15
+	k *= 0x846ca68b
+	k ^= k >> 16
+	return k
+}
+
+func (m *disjU32Map) putUnique(k, v uint32) bool {
+	if k == 0 {
+		if m.hasZero {
+			return false
+		}
+		m.hasZero = true
+		m.zeroVal = v
+		return true
+	}
+	for pos := disjHashU32(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k {
+			return false
+		}
+		if cur == 0 {
+			m.keys[pos] = k
+			m.vals[pos] = v
+			return true
+		}
+	}
+}
+
+func (m *disjU32Map) get(k uint32) (uint32, bool) {
+	if k == 0 {
+		return m.zeroVal, m.hasZero
+	}
+	for pos := disjHashU32(k) & m.mask; ; pos = (pos + 1) & m.mask {
+		cur := m.keys[pos]
+		if cur == k {
+			return m.vals[pos], true
+		}
+		if cur == 0 {
+			return 0, false
+		}
+	}
+}
+
 // BuildDisjunctiveORTopKIndex constructs an immutable, pointer-free
 // DisjunctiveORTopKIndex over entities, profiles, and memberships using cfg for
 // PostgreSQL-compatible lexeme normalization (via internal/pgfts).
@@ -460,16 +527,15 @@ func BuildDisjunctiveORTopKIndex(
 	if hasResidual {
 		residuals = make([]uint64, nEnt)
 	}
-	entityIDToRank := make(map[uint32]uint32, nEnt)
+	entityIDToRank := newDisjU32Map(nEnt)
 	var termDict recencyTermDict
 	var tsv pgfts.TSVector
 
 	for rank, orig := range order {
 		e := entities[orig]
-		if _, dup := entityIDToRank[e.EntityID]; dup {
+		if !entityIDToRank.putUnique(e.EntityID, uint32(rank)) {
 			return nil, ErrDisjunctiveInvalidInput
 		}
-		entityIDToRank[e.EntityID] = uint32(rank)
 		entityIDs[rank] = e.EntityID
 		tenantIDs[rank] = e.TenantID
 		rankedKeys[rank] = sortKeys[orig]
@@ -492,12 +558,11 @@ func BuildDisjunctiveORTopKIndex(
 	titleIdx := termDict.buildIndex(nil)
 	termDict.reset()
 
-	accountToProf := make(map[uint32]uint32, nProf)
+	accountToProf := newDisjU32Map(nProf)
 	for pi, p := range profiles {
-		if _, dup := accountToProf[p.AccountID]; dup {
+		if !accountToProf.putUnique(p.AccountID, uint32(pi)) {
 			return nil, ErrDisjunctiveInvalidInput
 		}
-		accountToProf[p.AccountID] = uint32(pi)
 		if len(p.Name) > 0 {
 			pgfts.ToTSVectorInto(&tsv, cfg, p.Name)
 			for i := range tsv.Entries {
@@ -511,8 +576,8 @@ func BuildDisjunctiveORTopKIndex(
 	// Build reverse membership CSR: profileIdx -> entityRanks sorted ascending (newest first).
 	counts := make([]uint32, nProf)
 	for _, m := range memberships {
-		pi, okP := accountToProf[m.AccountID]
-		_, okE := entityIDToRank[m.EntityID]
+		pi, okP := accountToProf.get(m.AccountID)
+		_, okE := entityIDToRank.get(m.EntityID)
 		if okP && okE {
 			counts[pi]++
 		}
@@ -528,8 +593,8 @@ func BuildDisjunctiveORTopKIndex(
 	writePos := counts
 	copy(writePos, profileMemberOffs[:nProf])
 	for _, m := range memberships {
-		pi, okP := accountToProf[m.AccountID]
-		rank, okE := entityIDToRank[m.EntityID]
+		pi, okP := accountToProf.get(m.AccountID)
+		rank, okE := entityIDToRank.get(m.EntityID)
 		if okP && okE {
 			pos := writePos[pi]
 			profileMembers[pos] = rank

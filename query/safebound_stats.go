@@ -215,14 +215,19 @@ func BuildSafeBoundFromInt64Keys(keys []int64) SafeBoundColStats {
 	if len(keys) == 0 {
 		return SafeBoundColStats{}
 	}
-	counts := make(map[int64]uint64, min(len(keys), 64))
-	for _, k := range keys {
-		counts[k]++
+	sorted := slices.Clone(keys)
+	slices.Sort(sorted)
+	degrees := make([]uint64, 0, min(len(sorted), 64))
+	run := uint64(1)
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i] == sorted[i-1] {
+			run++
+		} else {
+			degrees = append(degrees, run)
+			run = 1
+		}
 	}
-	degrees := make([]uint64, 0, len(counts))
-	for _, c := range counts {
-		degrees = append(degrees, c)
-	}
+	degrees = append(degrees, run)
 	return BuildSafeBoundFromDegrees(degrees)
 }
 

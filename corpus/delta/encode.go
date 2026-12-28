@@ -22,8 +22,8 @@ func uvarintLen(x uint64) uint64 {
 
 func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, DeltaSummary, error) {
 	// Plan Section 1: Shadow Bitmap.
-	nBase := len(b.shadowBaseSet)
-	nExt := len(b.tombstoneExtSet)
+	nBase := b.shadowBaseSet.Len()
+	nExt := b.tombstoneExtSet.Len()
 	var (
 		sec1Len        uint64
 		sec1BaseWord   uint32
@@ -34,10 +34,7 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, DeltaSummary, error)
 	)
 	if nBase > 0 || nExt > 0 {
 		if nBase > 0 {
-			baseOrds = make([]uint32, 0, nBase)
-			for ord := range b.shadowBaseSet {
-				baseOrds = append(baseOrds, ord)
-			}
+			baseOrds = b.shadowBaseSet.AppendTo(make([]uint32, 0, nBase))
 			slices.Sort(baseOrds)
 			minW := baseOrds[0] >> 6
 			maxW := baseOrds[len(baseOrds)-1] >> 6
@@ -48,10 +45,7 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, DeltaSummary, error)
 			}
 		}
 		if nExt > 0 {
-			extIDs = make([]uint64, 0, nExt)
-			for id := range b.tombstoneExtSet {
-				extIDs = append(extIDs, id)
-			}
+			extIDs = b.tombstoneExtSet.AppendTo(make([]uint64, 0, nExt))
 			slices.Sort(extIDs)
 		}
 		ordBytes, ok := corpusio.CheckedMulAdd64(0, uint64(nBase), 4)

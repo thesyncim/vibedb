@@ -138,12 +138,18 @@ func mergeView(s, view *sqlast.SelectStmt) bool {
 	}
 
 	if !whole {
-		renamed := make(map[*sqlast.PathExpr]struct{})
+		var renamedBuf [16]*sqlast.PathExpr
+		renamed := renamedBuf[:0]
 		sqlast.AnyPath(s, func(column int, path *sqlast.PathExpr) bool {
-			if _, done := renamed[path]; done || len(path.Segments) == 0 {
+			if len(path.Segments) == 0 {
 				return false
 			}
-			renamed[path] = struct{}{}
+			for _, seen := range renamed {
+				if seen == path {
+					return false
+				}
+			}
+			renamed = append(renamed, path)
 			name := path.Segments[0].Key
 			source := viewColumn(view, name).Path.Segments[0]
 			if source.Key != name {

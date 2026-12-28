@@ -193,12 +193,37 @@ var (
 	staticBroadcastBoth      = [][]PhysicalProperties{{staticAnyProp, staticReplicatedProp}, {staticReplicatedProp, staticAnyProp}}
 )
 
+type childAltScratch struct {
+	outer [2][]PhysicalProperties
+	hash  [2]PhysicalProperties
+	keys  [4]ColumnID
+	ords  [4]OrderingColumn
+}
+
+type enforcerScratch struct {
+	outer [2]EnforcerChain
+	s1    [1]Enforcer
+	s2    [2]Enforcer
+}
+
 func (m *DistributedPlanModel) ChildPropertyAlternatives(
+	memo *Memo,
+	group GroupID,
+	id ExprID,
+	expr Expression,
+	required PhysicalProperties,
+) ([][]PhysicalProperties, error) {
+	var scratch childAltScratch
+	return m.childPropertyAlternativesInto(memo, group, id, expr, required, &scratch)
+}
+
+func (m *DistributedPlanModel) childPropertyAlternativesInto(
 	memo *Memo,
 	_ GroupID,
 	_ ExprID,
 	expr Expression,
 	required PhysicalProperties,
+	scratch *childAltScratch,
 ) ([][]PhysicalProperties, error) {
 	switch expr.Op {
 	case OpTableScan, OpIndexScan, OpRemoteQuery, OpEmpty, OpValues:
@@ -255,13 +280,13 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		return m.hashJoinPropertyAlternatives(memo, expr, meta, shards, true), nil
+		return m.hashJoinPropertyAlternativesInto(memo, expr, meta, shards, true, scratch), nil
 
 	case OpShuffleJoin:
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		return m.hashJoinPropertyAlternatives(memo, expr, meta, shards, false), nil
+		return m.hashJoinPropertyAlternativesInto(memo, expr, meta, shards, false, scratch), nil
 
 	case OpMergeJoin:
 		if len(expr.Children) != 2 || meta == nil {
@@ -274,33 +299,24 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 			return nil, nil
 		}
 		if n <= 2 {
-			var pack struct {
-				outer [1][]PhysicalProperties
-				pair  [2]PhysicalProperties
-				ords  [4]OrderingColumn
-			}
 			for i := range n {
-				pack.ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
-				pack.ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
+				scratch.ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
+				scratch.ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
 			}
-			pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: pack.ords[:n:n]}
-			pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: pack.ords[n : n*2 : n*2]}
-			pack.outer[0] = pack.pair[:]
-			return pack.outer[:], nil
+			scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: scratch.ords[:n:n]}
+			scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: scratch.ords[n : n*2 : n*2]}
+			scratch.outer[0] = scratch.hash[:]
+			return scratch.outer[:1], nil
 		}
 		ords := make([]OrderingColumn, n*2)
 		for i := range n {
 			ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
 			ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
 		}
-		var pack struct {
-			outer [1][]PhysicalProperties
-			pair  [2]PhysicalProperties
-		}
-		pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[:n:n]}
-		pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[n:]}
-		pack.outer[0] = pack.pair[:]
-		return pack.outer[:], nil
+		scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[:n:n]}
+		scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[n:]}
+		scratch.outer[0] = scratch.hash[:]
+		return scratch.outer[:1], nil
 
 	case OpIndexNestedLoopJoin:
 		if len(expr.Children) != 2 || meta == nil {
@@ -683,6 +699,17 @@ func (m *DistributedPlanModel) Enforcers(
 	provided PhysicalProperties,
 	required PhysicalProperties,
 ) ([]EnforcerChain, error) {
+	var scratch enforcerScratch
+	return m.enforcersInto(memo, group, provided, required, &scratch)
+}
+
+func (m *DistributedPlanModel) enforcersInto(
+	memo *Memo,
+	group GroupID,
+	provided PhysicalProperties,
+	required PhysicalProperties,
+	scratch *enforcerScratch,
+) ([]EnforcerChain, error) {
 	cfg := m.Config
 	logical, ok := memo.logicalOK(group)
 	if !ok {
@@ -722,9 +749,9 @@ func (m *DistributedPlanModel) Enforcers(
 					},
 				}
 				if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
-					return singleEnforcerChain(broadcast), nil
+					return singleEnforcerChainInto(scratch, broadcast), nil
 				}
-				return pairEnforcerChain(broadcast, m.makeSortEnforcer(rows, width, required)), nil
+				return pairEnforcerChainInto(scratch, broadcast, m.makeSortEnforcer(rows, width, required)), nil
 			}
 			return nil, nil
 
@@ -742,9 +769,9 @@ func (m *DistributedPlanModel) Enforcers(
 				},
 			}
 			if len(required.Ordering) == 0 {
-				return singleEnforcerChain(repart), nil
+				return singleEnforcerChainInto(scratch, repart), nil
 			}
-			return pairEnforcerChain(repart, m.makeSortEnforcer(rows, width, required)), nil
+			return pairEnforcerChainInto(scratch, repart, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionSingleton:
 			netCost := totalBytes * cfg.NetworkByteCost
@@ -759,7 +786,7 @@ func (m *DistributedPlanModel) Enforcers(
 				},
 			}
 			if len(required.Ordering) == 0 {
-				return singleEnforcerChain(gather), nil
+				return singleEnforcerChainInto(scratch, gather), nil
 			}
 			sortEnf := m.makeSortEnforcer(rows, width, required)
 			orderOnlyProv := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: provided.Ordering}
@@ -775,9 +802,9 @@ func (m *DistributedPlanModel) Enforcers(
 						Memory:  width * shards * 16,
 					},
 				}
-				return pairAlternativeEnforcerChains(mergeGather, gather, sortEnf), nil
+				return pairAlternativeEnforcerChainsInto(scratch, mergeGather, gather, sortEnf), nil
 			}
-			return pairEnforcerChain(gather, sortEnf), nil
+			return pairEnforcerChainInto(scratch, gather, sortEnf), nil
 		}
 		return nil, nil
 	}
@@ -788,17 +815,18 @@ func (m *DistributedPlanModel) Enforcers(
 			Distribution: provided.Distribution,
 			Ordering:     required.Ordering,
 		}
-		return singleEnforcerChain(m.makeSortEnforcer(rows, width, target)), nil
+		return singleEnforcerChainInto(scratch, m.makeSortEnforcer(rows, width, target)), nil
 	}
 	return nil, nil
 }
 
-func (m *DistributedPlanModel) hashJoinPropertyAlternatives(
+func (m *DistributedPlanModel) hashJoinPropertyAlternativesInto(
 	memo *Memo,
 	expr Expression,
 	meta *RelNode,
 	shards uint32,
 	includeSingleton bool,
+	scratch *childAltScratch,
 ) [][]PhysicalProperties {
 	var lBuf, rBuf [4]ColumnID
 	lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
@@ -807,72 +835,50 @@ func (m *DistributedPlanModel) hashJoinPropertyAlternatives(
 		return nil
 	}
 	if n <= 2 {
-		var pack struct {
-			outer [2][]PhysicalProperties
-			hash  [2]PhysicalProperties
-			keys  [4]ColumnID
-		}
-		copy(pack.keys[:n], lKeys)
-		copy(pack.keys[n:n*2], rKeys)
-		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
-		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
-		pack.outer[0] = pack.hash[:]
+		copy(scratch.keys[:n], lKeys)
+		copy(scratch.keys[n:n*2], rKeys)
+		scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: scratch.keys[:n:n], Partitions: shards}}
+		scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: scratch.keys[n : n*2 : n*2], Partitions: shards}}
+		scratch.outer[0] = scratch.hash[:]
 		if includeSingleton {
-			pack.outer[1] = staticSingletonTwoAlt[0]
-			return pack.outer[:]
+			scratch.outer[1] = staticSingletonTwoAlt[0]
+			return scratch.outer[:]
 		}
-		return pack.outer[:1]
+		return scratch.outer[:1]
 	}
 	combined := make([]ColumnID, n*2)
 	copy(combined[:n], lKeys)
 	copy(combined[n:], rKeys)
-	var pack struct {
-		outer [2][]PhysicalProperties
-		hash  [2]PhysicalProperties
-	}
-	pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
-	pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
-	pack.outer[0] = pack.hash[:]
+	scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
+	scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
+	scratch.outer[0] = scratch.hash[:]
 	if includeSingleton {
-		pack.outer[1] = staticSingletonTwoAlt[0]
-		return pack.outer[:]
+		scratch.outer[1] = staticSingletonTwoAlt[0]
+		return scratch.outer[:]
 	}
-	return pack.outer[:1]
+	return scratch.outer[:1]
 }
 
-func singleEnforcerChain(e Enforcer) []EnforcerChain {
-	var pack struct {
-		outer [1]EnforcerChain
-		step  [1]Enforcer
-	}
-	pack.step[0] = e
-	pack.outer[0] = pack.step[:]
-	return pack.outer[:]
+func singleEnforcerChainInto(scratch *enforcerScratch, e Enforcer) []EnforcerChain {
+	scratch.s1[0] = e
+	scratch.outer[0] = scratch.s1[:]
+	return scratch.outer[:1]
 }
 
-func pairEnforcerChain(a, b Enforcer) []EnforcerChain {
-	var pack struct {
-		outer [1]EnforcerChain
-		steps [2]Enforcer
-	}
-	pack.steps[0] = a
-	pack.steps[1] = b
-	pack.outer[0] = pack.steps[:]
-	return pack.outer[:]
+func pairEnforcerChainInto(scratch *enforcerScratch, a, b Enforcer) []EnforcerChain {
+	scratch.s2[0] = a
+	scratch.s2[1] = b
+	scratch.outer[0] = scratch.s2[:]
+	return scratch.outer[:1]
 }
 
-func pairAlternativeEnforcerChains(single, pairA, pairB Enforcer) []EnforcerChain {
-	var pack struct {
-		outer [2]EnforcerChain
-		s1    [1]Enforcer
-		s2    [2]Enforcer
-	}
-	pack.s1[0] = single
-	pack.s2[0] = pairA
-	pack.s2[1] = pairB
-	pack.outer[0] = pack.s1[:]
-	pack.outer[1] = pack.s2[:]
-	return pack.outer[:]
+func pairAlternativeEnforcerChainsInto(scratch *enforcerScratch, single, pairA, pairB Enforcer) []EnforcerChain {
+	scratch.s1[0] = single
+	scratch.s2[0] = pairA
+	scratch.s2[1] = pairB
+	scratch.outer[0] = scratch.s1[:]
+	scratch.outer[1] = scratch.s2[:]
+	return scratch.outer[:2]
 }
 
 func (m *DistributedPlanModel) makeSortEnforcer(rows, width float64, target PhysicalProperties) Enforcer {

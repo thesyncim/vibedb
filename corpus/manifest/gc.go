@@ -111,25 +111,26 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		minKeepGen = m.currentGen - effectiveKeep + 1
 	}
 
-	allGens := make([]uint64, 0, len(m.gens))
-	for gen := range m.gens {
+	allGens := make([]uint64, 0, m.gens.Len())
+	m.gens.Range(func(gen uint64, _ *genSlot) bool {
 		allGens = append(allGens, gen)
-	}
+		return true
+	})
 	slices.Sort(allGens)
 
 	for _, gen := range allGens {
-		slot := m.gens[gen]
+		slot, _ := m.gens.Get(gen)
 		if gen >= minKeepGen || gen == m.currentGen {
 			retained = append(retained, gen)
 			continue
 		}
-		if ext.pinned[gen] > 0 {
+		if p, _ := ext.pinned.Get(gen); p > 0 {
 			skippedPinned = append(skippedPinned, gen)
 			retained = append(retained, gen)
 			continue
 		}
 		if slot.tryReap() {
-			delete(m.gens, gen)
+			m.gens.Delete(gen)
 			reaped = append(reaped, slot)
 		} else {
 			skippedPinned = append(skippedPinned, gen)
@@ -137,7 +138,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		}
 	}
 
-	for _, slot := range m.gens {
+	m.gens.Range(func(_ uint64, slot *genSlot) bool {
 		for i, p := range slot.paths {
 			if livePaths.AddString(p) {
 				if i < len(slot.pathInfos) && slot.pathInfos[i] != nil {
@@ -145,7 +146,8 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 				}
 			}
 		}
-	}
+		return true
+	})
 	if m.pendingGCPaths.Len() > 0 {
 		pendingRetry = make([]string, 0, m.pendingGCPaths.Len())
 		m.pendingGCPaths.Iterate(func(p []byte) bool {
@@ -230,7 +232,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		m.mu.Lock()
 		for _, slot := range failedSlots {
 			gen := slot.manifest.Gen
-			m.gens[gen] = newGenSlotFrom(slot)
+			m.gens.Put(gen, newGenSlotFrom(slot))
 			retained = append(retained, gen)
 		}
 		m.mu.Unlock()

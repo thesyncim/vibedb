@@ -65,6 +65,11 @@ type extAggState struct {
 	hasBool  bool
 }
 
+type havingColEntry struct {
+	expr *sqlast.Expr
+	col  int
+}
+
 type statementExtAgg struct {
 	input        *Statement
 	grouped      bool
@@ -73,7 +78,7 @@ type statementExtAgg struct {
 	visibleCount int
 	names        []string
 	having       *sqlast.Expr
-	havingColMap map[*sqlast.Expr]int
+	havingCols   []havingColEntry
 	orderBy      []extAggOrderSpec
 	limit        *sqlast.Operand
 	offset       *sqlast.Operand
@@ -461,7 +466,7 @@ func prepareExtendedAggregateStatement(
 
 	// 2b. Collect any hidden aggregate or group-key dependencies from HAVING.
 	if ext.having != nil {
-		ext.havingColMap = make(map[*sqlast.Expr]int)
+		ext.havingCols = ext.havingCols[:0]
 		var collectHaving func(e *sqlast.Expr)
 		collectHaving = func(e *sqlast.Expr) {
 			if e == nil {
@@ -476,7 +481,7 @@ func prepareExtendedAggregateStatement(
 			}
 			if e.Column >= 0 && e.Column < len(ext.specs) &&
 				(!e.AggDistinct || ext.specs[e.Column].distinct) {
-				ext.havingColMap[e] = e.Column
+				ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: e.Column})
 				return
 			}
 			if e.Agg != sqlast.AggNone {
@@ -497,7 +502,7 @@ func prepareExtendedAggregateStatement(
 					filterCol: -1,
 					hidden:    true,
 				})
-				ext.havingColMap[e] = idx
+				ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx})
 				return
 			}
 			if e.Path != nil {
@@ -513,7 +518,7 @@ func prepareExtendedAggregateStatement(
 							filterCol:   -1,
 							hidden:      true,
 						})
-						ext.havingColMap[e] = idx
+						ext.havingCols = append(ext.havingCols, havingColEntry{expr: e, col: idx})
 						return
 					}
 				}

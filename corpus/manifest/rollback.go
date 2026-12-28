@@ -39,7 +39,7 @@ func (m *Manager) PlanRollback(targetGen uint64) (*GenerationManifest, error) {
 		return nil, fmt.Errorf("%w: target generation %d must be earlier than current generation %d",
 			ErrInvalidRollback, targetGen, cur)
 	}
-	slot := m.gens[targetGen]
+	slot, _ := m.gens.Get(targetGen)
 	if slot == nil {
 		return nil, fmt.Errorf("%w: rollback target generation %d", ErrGenerationNotFound, targetGen)
 	}
@@ -62,7 +62,7 @@ func (m *Manager) checkRollbackTarget(cand *GenerationManifest) error {
 		return nil
 	}
 	m.mu.RLock()
-	slot := m.gens[rb.RollbackOf]
+	slot, _ := m.gens.Get(rb.RollbackOf)
 	m.mu.RUnlock()
 	if slot == nil {
 		return fmt.Errorf("%w: %w: target generation %d is not retained",

@@ -103,21 +103,21 @@ func TestMemoFlatIndexAndOptimizerCacheActiveZeroAllocs(t *testing.T) {
 		t.Fatalf("pushActive/popActive allocs/run = %v, want 0", allocs)
 	}
 
-	// Verify activeStack -> active map overflow transition past depth 16 and unwind.
+	// Verify activeStack -> activeTable overflow transition past depth 16 and unwind.
 	var keys [24]bestKey
 	var indices [24]uint32
 	for i := range keys {
 		keys[i] = bestKey{group: GroupID(i + 1), hash: uint64(i + 100)}
 		indices[i] = opt.pushActive(keys[i], req)
 	}
-	if !opt.activeInMap || len(opt.active) != 24 {
-		t.Fatalf("expected activeInMap=true len=24, got %v %d", opt.activeInMap, len(opt.active))
+	if !opt.activeInTable || len(opt.activeEntries) != 24 {
+		t.Fatalf("expected activeInTable=true entries=24, got %v %d", opt.activeInTable, len(opt.activeEntries))
 	}
 	for i := len(keys) - 1; i >= 0; i-- {
 		opt.popActive(indices[i], keys[i])
 	}
-	if opt.activeInMap || len(opt.active) != 0 || len(opt.activeEntries) != 0 {
-		t.Fatalf("expected clean unwind, got inMap=%v mapLen=%d stackLen=%d", opt.activeInMap, len(opt.active), len(opt.activeEntries))
+	if opt.activeInTable || len(opt.activeEntries) != 0 {
+		t.Fatalf("expected clean unwind, got inTable=%v stackLen=%d", opt.activeInTable, len(opt.activeEntries))
 	}
 
 	// Sanity check cache generation wraparound reset.

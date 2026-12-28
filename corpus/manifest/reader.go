@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
@@ -490,7 +491,7 @@ func (p *ReaderPin) Release() error {
 // owning the pin registry lock exclusively.
 type externalPins struct {
 	registry     *os.File
-	pinned       map[uint64]int
+	pinned       corpusio.U64Table[int]
 	staleRemoved int
 }
 
@@ -508,7 +509,7 @@ func (e *externalPins) release() {
 // still locked by a live reader per generation, and removes pin files whose
 // owner is gone. The caller must call release once artifact removal is done.
 func (m *Manager) lockExternalPins() (*externalPins, error) {
-	ext := &externalPins{pinned: make(map[uint64]int)}
+	ext := &externalPins{}
 	if !crossProcessPinsSupported {
 		return ext, nil
 	}
@@ -548,7 +549,8 @@ func (m *Manager) lockExternalPins() (*externalPins, error) {
 			return nil, fmt.Errorf("manifest: probe pin file %q: %w", rel, lockErr)
 		}
 		if !owned {
-			ext.pinned[gen]++
+			n, _ := ext.pinned.Get(gen)
+			ext.pinned.Put(gen, n+1)
 			_ = f.Close()
 			continue
 		}

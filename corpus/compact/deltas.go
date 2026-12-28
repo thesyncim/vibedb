@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
@@ -73,7 +74,7 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 		return nil, err
 	}
 	baseCount := v.Base.DocCount()
-	ids := identityChecker{fn: opts.Identity, seen: make(map[uint64][]byte)}
+	ids := identityChecker{fn: opts.Identity}
 
 	var (
 		live     []Doc
@@ -113,7 +114,7 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 			}
 			if ids.fn != nil {
 				// The base document this ID supersedes must share its identity.
-				if _, checked := ids.seen[doc.ExternalID]; !checked {
+				if _, checked := ids.seen.Get(doc.ExternalID); !checked {
 					if ord, ok := v.Base.LookupExternalID(doc.ExternalID); ok {
 						baseDoc, err := v.Base.Doc(ord)
 						if err != nil {
@@ -168,15 +169,15 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 	}
 
 	// shadowed collects every base ordinal the stack shadows, through any handle.
-	shadowed := make(map[uint32]struct{})
+	var shadowed corpusio.U32Set
 	v.Stack.ForEachShadowedBaseOrdinal(func(ord uint32) bool {
-		shadowed[ord] = struct{}{}
+		shadowed.Add(ord)
 		return true
 	})
 	var buildErr error
 	v.Stack.ForEachTombstonedExternalID(func(extID uint64) bool {
 		if ord, ok := v.Base.LookupExternalID(extID); ok {
-			shadowed[ord] = struct{}{}
+			shadowed.Add(ord)
 		}
 		buildErr = b.TombstoneExternalID(extID)
 		return buildErr == nil
@@ -186,13 +187,13 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 	}
 	for i := range live {
 		if ord, ok := v.Base.LookupExternalID(live[i].ExternalID); ok {
-			shadowed[ord] = struct{}{}
+			shadowed.Add(ord)
 		}
 		if err := b.AddDoc(docInput(&live[i], live[i].Ordinal)); err != nil {
 			return nil, fmt.Errorf("compact: add external ID 0x%016x to the merged segment: %w", live[i].ExternalID, err)
 		}
 	}
-	if err := recordShadows(b, v.Base, shadowed); err != nil {
+	if err := recordShadows(b, v.Base, &shadowed); err != nil {
 		return nil, err
 	}
 	segment, summary, err := b.BuildBytes()
@@ -224,11 +225,8 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 
 // recordShadows lists every shadowed base ordinal in the segment and records,
 // for every term, how many of those base documents contain it.
-func recordShadows(b *delta.Builder, base BaseReader, shadowed map[uint32]struct{}) error {
-	ords := make([]uint32, 0, len(shadowed))
-	for ord := range shadowed {
-		ords = append(ords, ord)
-	}
+func recordShadows(b *delta.Builder, base BaseReader, shadowed *corpusio.U32Set) error {
+	ords := shadowed.AppendTo(make([]uint32, 0, shadowed.Len()))
 	slices.Sort(ords)
 	var df bytemap.Table[uint32]
 	for _, ord := range ords {
