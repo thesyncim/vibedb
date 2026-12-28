@@ -11,11 +11,9 @@ type inMemIntStripe struct {
 	maxVal       int64
 	sumVal       int64
 	nonNullCount uint16
-	bitWidth     uint8 // 0..64
+	bitWidth     uint8 // 0, 8, 16, 32, 64
 	allValid     bool
-	// Bit-packed FOR-delta words (empty when bitWidth == 0).
 	// For fast branchless unpack, bitWidth == 8/16/32/64 use aligned word reads.
-	packed   []uint64
 	vals8    []uint8
 	vals16   []uint16
 	vals32   []uint32
@@ -40,24 +38,13 @@ func (st *inMemIntStripe) get(row int) (int64, bool) {
 		return st.base + int64(st.vals16[row]), true
 	case 32:
 		return st.base + int64(st.vals32[row]), true
-	case 64:
-		return st.base + int64(st.vals64[row]), true
 	default:
-		w := uint64(st.bitWidth)
-		bitPos := uint64(row) * w
-		wordIdx := bitPos >> 6
-		bitOff := bitPos & 63
-		mask := (uint64(1) << w) - 1
-		v := st.packed[wordIdx] >> bitOff
-		if bitOff+w > 64 {
-			v |= st.packed[wordIdx+1] << (64 - bitOff)
-		}
-		return st.base + int64(v&mask), true
+		return st.base + int64(st.vals64[row]), true
 	}
 }
 
 func (st *inMemIntStripe) byteSize() int {
-	n := len(st.packed)*8 + len(st.vals8) + len(st.vals16)*2 + len(st.vals32)*4 + len(st.vals64)*8
+	n := len(st.vals8) + len(st.vals16)*2 + len(st.vals32)*4 + len(st.vals64)*8
 	if !st.allValid {
 		n += inMemBitWords * 8
 	}
@@ -120,6 +107,15 @@ func (s *inMemStripe) isLive(row int) bool {
 	return inMemValid(s.allLiv, &s.live, row)
 }
 
+func packInMemDelta[U uint8 | uint16 | uint32 | uint64](vals []int64, minV int64) []U {
+	out := make([]U, len(vals))
+	base := uint64(minV)
+	for r, v := range vals {
+		out[r] = U(uint64(v) - base)
+	}
+	return out
+}
+
 func encodeInMemIntStripe(vals []int64, valid [inMemBitWords]uint64, n int) inMemIntStripe {
 	var (
 		minV, maxV int64
@@ -155,8 +151,7 @@ func encodeInMemIntStripe(vals []int64, valid [inMemBitWords]uint64, n int) inMe
 	if nonNull == 0 {
 		return st
 	}
-	span := uint64(maxV) - uint64(minV)
-	bw := bits.Len64(span)
+	bw := bits.Len64(uint64(maxV) - uint64(minV))
 	// Promote irregular widths slightly to aligned 8/16/32/64-bit lanes for
 	// branchless >1B rows/s/core vectorized scan throughput when delta is tiny.
 	switch {
@@ -164,32 +159,16 @@ func encodeInMemIntStripe(vals []int64, valid [inMemBitWords]uint64, n int) inMe
 		st.bitWidth = 0
 	case bw <= 8:
 		st.bitWidth = 8
-		out := make([]uint8, n)
-		for r := range n {
-			out[r] = uint8(uint64(vals[r]) - uint64(minV))
-		}
-		st.vals8 = out
+		st.vals8 = packInMemDelta[uint8](vals, minV)
 	case bw <= 16:
 		st.bitWidth = 16
-		out := make([]uint16, n)
-		for r := range n {
-			out[r] = uint16(uint64(vals[r]) - uint64(minV))
-		}
-		st.vals16 = out
+		st.vals16 = packInMemDelta[uint16](vals, minV)
 	case bw <= 32:
 		st.bitWidth = 32
-		out := make([]uint32, n)
-		for r := range n {
-			out[r] = uint32(uint64(vals[r]) - uint64(minV))
-		}
-		st.vals32 = out
+		st.vals32 = packInMemDelta[uint32](vals, minV)
 	default:
 		st.bitWidth = 64
-		out := make([]uint64, n)
-		for r := range n {
-			out[r] = uint64(vals[r]) - uint64(minV)
-		}
-		st.vals64 = out
+		st.vals64 = packInMemDelta[uint64](vals, minV)
 	}
 	return st
 }

@@ -6,7 +6,6 @@ import (
 	"math"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/keyhash"
@@ -114,28 +113,14 @@ func storeDocumentTemplateEqual(a, b vibejson.Index) bool {
 	return true
 }
 
-// storeRowLayoutBuf holds transient per-row layout plans. Buffers of at least
-// storeSlabMinBytes are backed by bounded memlife off-heap slabs or mmap
-// regions and released deterministically via release.
+// storeRowLayoutBuf holds transient per-row layout plans backed by storeSlabBuf.
 type storeRowLayoutBuf struct {
-	heap []storeOwnedRowLayout
-	slab memlife.SlabLease
-	n    int
+	storeSlabBuf[storeOwnedRowLayout]
 }
 
 func newStoreRowLayoutBuf(count int) storeRowLayoutBuf {
-	if count <= 0 {
-		return storeRowLayoutBuf{}
-	}
-	if count <= math.MaxInt/4 && count*4 >= storeSlabMinBytes {
-		if slab := acquireStoreSlab(count * 4); slab.Bytes() != nil {
-			return storeRowLayoutBuf{slab: slab, n: count}
-		}
-	}
-	return storeRowLayoutBuf{heap: make([]storeOwnedRowLayout, count), n: count}
+	return storeRowLayoutBuf{newStoreSlabBuf[storeOwnedRowLayout](count, 4, true)}
 }
-
-func (b storeRowLayoutBuf) len() int { return b.n }
 
 func (b storeRowLayoutBuf) get(i int) storeOwnedRowLayout {
 	if buf := b.slab.Bytes(); buf != nil {
@@ -150,12 +135,6 @@ func (b storeRowLayoutBuf) set(i int, v storeOwnedRowLayout) {
 		return
 	}
 	b.heap[i] = v
-}
-
-func (b *storeRowLayoutBuf) release() {
-	b.slab.Release()
-	b.heap = nil
-	b.n = 0
 }
 
 func newStoreDocumentTemplate(index vibejson.Index) DocumentTemplate {
@@ -185,17 +164,16 @@ func newStoreDocumentTemplate(index vibejson.Index) DocumentTemplate {
 // intervening rows; the asserted saving is an exact multiple of eight.
 func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]DocumentTemplate, storeRowLayoutBuf, int, error) {
 	layouts := newStoreRowLayoutBuf(count)
-	// Pointer-free open-addressed bucket heads (candidateID + 1; 0 = empty),
-	// chained through candidate.next. Replaces map[uint64][]uint16 and avoids
-	// per-bucket slice heap allocations.
+	// Open-addressed candidate buckets (candidateID+1; 0 = empty) chained via next.
 	buckets := make([]uint16, 128)
 	candidates := make([]storeDocumentTemplateCandidate, 0, 64)
 	templates := make([]DocumentTemplate, 0, 16)
-	var recent [4]uint16
-	for i := range recent {
-		recent[i] = storeDocumentCandidateNone
-	}
+	recent := [4]uint16{storeDocumentCandidateNone, storeDocumentCandidateNone, storeDocumentCandidateNone, storeDocumentCandidateNone}
 	recentNext := 0
+	remember := func(id uint16) {
+		recent[recentNext] = id
+		recentNext = (recentNext + 1) & (len(recent) - 1)
+	}
 	row := 0
 	var total uint64
 	valid := true
@@ -234,8 +212,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 				rowTplKind, rowTplWidth, rowTplSpans = storeDocumentTemplateMetrics(index)
 				layouts.set(row, storeMakeOwnedRowLayout(rowTplKind, candidate.template, true))
 				matched = true
-				recent[recentNext] = candidateID
-				recentNext = (recentNext + 1) & (len(recent) - 1)
+				remember(candidateID)
 				return true
 			}
 			for _, candidateID := range recent {
@@ -274,15 +251,13 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 						mask := uint64(len(newBuckets) - 1)
 						for ci := range candidates {
 							ns := int(candidates[ci].hash & mask)
+							candidates[ci].next = storeDocumentCandidateNone
 							if prev := newBuckets[ns]; prev != 0 {
 								candidates[ci].next = prev - 1
-							} else {
-								candidates[ci].next = storeDocumentCandidateNone
 							}
 							newBuckets[ns] = uint16(ci) + 1
 						}
-						buckets = newBuckets
-						slot = int(hash & mask)
+						buckets, slot = newBuckets, int(hash&mask)
 					}
 					candidateID := uint16(len(candidates))
 					next := storeDocumentCandidateNone
@@ -294,8 +269,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 						saving: classicEnd - templateEnd, next: next,
 					})
 					buckets[slot] = candidateID + 1
-					recent[recentNext] = candidateID
-					recentNext = (recentNext + 1) & (len(recent) - 1)
+					remember(candidateID)
 					total = classicEnd
 				}
 			}
@@ -330,22 +304,6 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]Document
 	return templates, layouts, int(total), nil
 }
 
-func storeOwnedTemplateDocumentEnd(start uint64, index vibejson.Index, kind uint8, width uint64, count int) (uint64, bool) {
-	if uint64(len(index.Src)) > uint64(math.MaxInt)-start {
-		return 0, false
-	}
-	end := (start + uint64(len(index.Src)) + 1) &^ 1
-	if width != 0 && uint64(count) > uint64(math.MaxInt)/width {
-		return 0, false
-	}
-	nbytes := uint64(count) * width
-	if end > uint64(math.MaxInt) || nbytes > uint64(math.MaxInt)-end {
-		return 0, false
-	}
-	end = persistAlign8(end + nbytes)
-	return end, end <= uint64(math.MaxInt)
-}
-
 func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef, narrowKind uint8, narrowWidth uint64, template bool) (uint64, bool) {
 	if uint64(len(index.Src)) > uint64(math.MaxInt)-start {
 		return 0, false
@@ -361,19 +319,30 @@ func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef,
 	case ref.Rec != nil:
 		kind = persistDocWide
 	}
-	end = storeMappedTapeOffset(end, kind)
+	return storeOwnedPayloadEnd(end, kind, width, count, template)
+}
+
+func storeOwnedPayloadEnd(srcEnd uint64, kind uint8, width uint64, count int, alignEnd bool) (uint64, bool) {
+	end := storeMappedTapeOffset(srcEnd, kind)
 	if width != 0 && uint64(count) > uint64(math.MaxInt)/width {
 		return 0, false
 	}
-	bytes := uint64(count) * width
-	if end > uint64(math.MaxInt) || bytes > uint64(math.MaxInt)-end {
+	nbytes := uint64(count) * width
+	if end > uint64(math.MaxInt) || nbytes > uint64(math.MaxInt)-end {
 		return 0, false
 	}
-	end += bytes
-	if template {
+	end += nbytes
+	if alignEnd {
 		end = persistAlign8(end)
 	}
 	return end, end <= uint64(math.MaxInt)
+}
+
+func storeOwnedTemplateDocumentEnd(start uint64, index vibejson.Index, kind uint8, width uint64, count int) (uint64, bool) {
+	if uint64(len(index.Src)) > uint64(math.MaxInt)-start {
+		return 0, false
+	}
+	return storeOwnedPayloadEnd(start+uint64(len(index.Src)), kind, width, count, true)
 }
 
 // ownedNarrowStorage selects a scalar-tape width for one flat shape row.

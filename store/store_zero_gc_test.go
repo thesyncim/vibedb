@@ -78,7 +78,7 @@ func TestStoreCoverageHashPagesAndDelete(t *testing.T) {
 			t.Fatalf("mark(%d) failed set semantics", id)
 		}
 	}
-	if len(cov.slots) == 0 {
+	if len(cov.ids.slots) == 0 {
 		t.Fatal("expected coverage slots to be allocated past linear limit")
 	}
 	for _, id := range ids {
@@ -101,9 +101,9 @@ func TestStoreCoverageHashPagesAndDelete(t *testing.T) {
 			t.Fatalf("unmark surviving %d failed", ids[i])
 		}
 	}
-	if cov.pageIDs != nil || cov.pages != nil || cov.slots != nil {
+	if cov.ids.ids != nil || cov.pages != nil || cov.ids.slots != nil {
 		t.Fatalf("empty coverage retained pageIDs=%d pages=%d slots=%d",
-			len(cov.pageIDs), len(cov.pages), len(cov.slots))
+			len(cov.ids.ids), len(cov.pages), len(cov.ids.slots))
 	}
 }
 

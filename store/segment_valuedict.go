@@ -6,81 +6,11 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Corpus-wide value dictionary: the Segment storage lever behind Segment.ValueDict.
-//
-// Real corpora repeat their values as hard as they repeat their keys: a
-// ticketing feed names the same handful of venues, seat categories, and area
-// sub-objects across every performance; a social feed repeats the same language
-// tags, source strings, and boilerplate across every post. Shape-deduplicated
-// tapes (segment_shape.go) stop paying for the repeated *keys* by moving them
-// into a compiled shape; the value dictionary stops paying for the repeated
-// *values*. A general-purpose compressor removes this byte-wise and pays
-// whole-value decompression on every read. The dictionary removes it
-// structurally, once, without surrendering random access: it interns each
-// distinct value span into the segment-wide ValueInterner arena (value_dict.go) and
-// records, per document, a compact reference in place of each repeated
-// occurrence, from which a compacting store drops the repeated source bytes
-// while every value still resolves to a stable arena view in O(1) — no
-// decompression.
-//
-//	doc i: [ ... "PLEYEL_PLEYEL" ... {"areaId":205705999,"blockIds":[]} ... ]
-//	doc j: [ ... "PLEYEL_PLEYEL" ... {"areaId":205705999,"blockIds":[]} ... ]
-//	dictionary: id7 -> "PLEYEL_PLEYEL"   id9 -> {"areaId":205705999,"blockIds":[]}
-//	doc i splices: (off,id7) (off,id9)   doc j splices: (off,id7) (off,id9)
-//
-// A space lever, and it composes. The dictionary indexes each document's
-// classic tape at ingest and never changes its semantics: a document still
-// reads through its Index exactly as before, the dictionary being the parallel
-// structure a compacting store drops the repeated bytes into. That keeps it
-// orthogonal to shape tapes — the shape removes key redundancy and the
-// dictionary removes value redundancy over the same documents. When both modes
-// are on, a shape-taped document's classic tape is synthesized transiently for
-// the ingest walk (never cached, so the shape tape keeps its at-rest space
-// win), so the two levers stack rather than trade.
-//
-// What is interned. A value span is any complete value the tape carries — a
-// scalar or a whole container subtree — identified by its raw bytes. Interning
-// by raw bytes keeps the value exact: a spliced value reads back byte-identical,
-// number spellings included, and a container subtree reinstates verbatim. This
-// is the KeyInterner discipline (intern.go) applied to value content, with one
-// deliberate difference documented at ValueInterner: values intern by their raw
-// span, verbatim, because RawValue.Bytes, NumberText, and every round trip
-// return the original bytes and a number's spelling ("1e3" versus "1000") is
-// significant. The lever that closes the real-corpus gap is the container span:
-// one reference replaces a recurring sub-object's bytes and its whole entry
-// subtree, where a scalar reference would replace only bytes comparable in size
-// to the reference itself. The walk is therefore greedy and top-down — a
-// repeated span is taken whole, its members never separately considered — and
-// gates on a length floor so a span too short to out-save its reference stays
-// inline.
-//
-// Sighting economics. Interning a value seen once costs a dictionary entry with
-// no saving, so — as the shape cache gates compilation behind a repeat sighting
-// — a span is interned only on its second appearance. The first occurrence stays
-// inline; every later one is a reference. A corpus whose values never recur
-// therefore pays only a hash-set probe per candidate, never a dictionary entry
-// it cannot amortize.
-//
-// Read contract. A dictionary-backed value resolves — through Segment.DocValue
-// for a node handle, Segment.AppendPointer for a batch column, or the RawValue a
-// splice yields — to a view over the interned span in the shared arena, in O(1),
-// with no decompression. The invariant that makes a dictionary read identical to
-// a source read is ValueInterner's: Value(id) is byte-identical to the span
-// interned for id, and stays so for the segment's lifetime because the arena never
-// moves an interned span. A resolved node carries the source entry's info word
-// verbatim (kind and flags), so every scalar accessor — a pure function of the
-// bytes and that word — returns exactly what the source-backed node would; the
-// bounded-exhaustive differential (segment_valuedict_test.go) checks this against
-// classic reads across the whole small-scope domain. A resolved node is a
-// whole-value materialization handle, not a navigable subtree: a container's
-// members are not entries in the arena, so structural navigation stays on the
-// source tape the node came from, which the dictionary never alters.
-//
-// Everything here is safe Go: the interning walk, the splice records, and the
-// arena reads use ordinary slice indexing and the same tape accessors that read
-// padding-free document slices, whose word kernels anchor every load inside the
-// value's own bytes (number_digits.go), so an interned span needs no trailing
-// padding.
+// Corpus-wide value dictionary (Segment.ValueDict) interns repeated raw value
+// spans on their second sighting into a ValueInterner arena and records sorted
+// per-document splice entries so reads resolve repeated spans in O(1) without
+// mutating the classic tape. It composes with ShapeTapes and keeps verbatim raw
+// bytes (quotes and number spellings included) so resolved reads are exact.
 
 // valueDictMinSpan is the default length floor for interning. It is a
 // live-memory brake set well above the point where interning starts to pay at
@@ -229,6 +159,19 @@ func (s *Segment) valueDictAppend(i int, ref ShapeTapeRef) {
 	vd.refs = append(vd.refs, vref)
 }
 
+func (vd *segmentValueDict) recordSpan(base *byte, start, end, floor uint32) bool {
+	if end-start < floor {
+		return false
+	}
+	span := byteview.SliceRange(base, start, end)
+	if vd.seen.addOrSeen(postFNV(span)) {
+		id := vd.values.Intern(span)
+		vd.splices = append(vd.splices, valueSplice{start: start, id: id})
+		return true
+	}
+	return false
+}
+
 // valueDictScanShape walks a proven flat shape-taped document's member values
 // in source order directly from its narrow slab or wide value entries, avoiding
 // synthShapeTape allocation and backward key scanning.
@@ -248,36 +191,16 @@ func (s *Segment) valueDictScanShape(vd *segmentValueDict, row int, ref ShapeTap
 		floor = valueDictMinSpan
 	}
 	base := &src[0]
-	if ref.Narrow {
-		for m := range fields {
+	for m := range fields {
+		var start, end uint32
+		if ref.Narrow {
 			nv := s.NarrowAt(row, ref, m)
-			start, end := nv.Span&0xFFFF, nv.Span>>16
-			if end-start < floor {
-				continue
-			}
-			span := byteview.SliceRange(base, start, end)
-			h := valueDictHash(span)
-			if vd.seen.addOrSeen(h) {
-				id := vd.values.Intern(span)
-				vd.splices = append(vd.splices, valueSplice{start: start, id: id})
-				continue
-			}
+			start, end = nv.Span&0xFFFF, nv.Span>>16
+		} else {
+			e := &idx.Entries[m]
+			start, end = e.Start, e.End
 		}
-	} else {
-		entries := idx.Entries
-		for m := range fields {
-			e := &entries[m]
-			if e.End-e.Start < floor {
-				continue
-			}
-			span := byteview.SliceRange(base, e.Start, e.End)
-			h := valueDictHash(span)
-			if vd.seen.addOrSeen(h) {
-				id := vd.values.Intern(span)
-				vd.splices = append(vd.splices, valueSplice{start: e.Start, id: id})
-				continue
-			}
-		}
+		vd.recordSpan(base, start, end, floor)
 	}
 	return valueDictRef{off: off, n: uint32(len(vd.splices)) - off}
 }
@@ -304,43 +227,16 @@ func (s *Segment) valueDictScan(vd *segmentValueDict, idx vibejson.Index) valueD
 		floor = valueDictMinSpan
 	}
 	base := &src[0]
-	end := int(ent[0].Next)
-	if end > len(ent) {
-		end = len(ent)
-	}
+	end := min(int(ent[0].Next), len(ent))
 	for i := 1; i < end; {
 		e := &ent[i]
-		if e.Flags()&document.TapeFlagKey != 0 {
-			i++
+		if e.Flags()&document.TapeFlagKey == 0 && vd.recordSpan(base, e.Start, e.End, floor) {
+			i += int(e.Next)
 			continue
-		}
-		if e.End-e.Start >= floor {
-			span := byteview.SliceRange(base, e.Start, e.End)
-			h := valueDictHash(span)
-			if vd.seen.addOrSeen(h) {
-				id := vd.values.Intern(span)
-				vd.splices = append(vd.splices, valueSplice{start: e.Start, id: id})
-				i += int(e.Next)
-				continue
-			}
 		}
 		i++
 	}
 	return valueDictRef{off: off, n: uint32(len(vd.splices)) - off}
-}
-
-// valueDictHash is the 64-bit sighting hash: it gates the second-sighting
-// interning decision only, so it never needs to be collision-resistant — a
-// collision merely admits an unrelated singleton to interning, where the
-// interner's own byte-verified Intern keeps it a distinct, correct entry. A
-// 64-bit fold makes even that waste vanishingly rare. FNV-1a over the raw span.
-func valueDictHash(b []byte) uint64 {
-	h := uint64(1469598103934665603)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
 }
 
 // valueSpliceAt returns the dictionary id for the value at source offset start

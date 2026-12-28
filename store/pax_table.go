@@ -125,19 +125,12 @@ type PAXTable struct {
 	snapCache atomic.Pointer[PAXSnapshot]
 }
 
+// Compact kind conversions between InMemColKind, paxblock.ColKind, and colview.ColKind.
 func inMemKindToPAX(k InMemColKind) (paxblock.ColKind, bool) {
-	switch k {
-	case InMemColInt64:
-		return paxblock.ColInt64, true
-	case InMemColFloat64:
-		return paxblock.ColFloat64, true
-	case InMemColBool:
-		return paxblock.ColBool, true
-	case InMemColDictString:
-		return paxblock.ColBytes, true
-	default:
-		return 0, false
+	if k >= InMemColInt64 && k <= InMemColDictString {
+		return [...]paxblock.ColKind{paxblock.ColInt64, paxblock.ColFloat64, paxblock.ColBool, paxblock.ColBytes}[k-InMemColInt64], true
 	}
+	return 0, false
 }
 
 func paxKindToInMem(k paxblock.ColKind) InMemColKind {
@@ -156,18 +149,7 @@ func paxKindToInMem(k paxblock.ColKind) InMemColKind {
 }
 
 func paxKindToColView(k paxblock.ColKind) colview.ColKind {
-	switch k {
-	case paxblock.ColInt64:
-		return colview.ColInt64
-	case paxblock.ColFloat64:
-		return colview.ColFloat64
-	case paxblock.ColBool:
-		return colview.ColBool
-	case paxblock.ColBytes:
-		return colview.ColDictText
-	default:
-		return colview.ColInvalid
-	}
+	return inMemColKindToView(paxKindToInMem(k))
 }
 
 // NewPAXTable validates schema and allocates a live PAXTable with an empty hot
@@ -358,28 +340,21 @@ func (t *PAXTable) InsertRow(cells []PAXCell) error {
 	for c, cs := range t.schema {
 		cell := cells[c]
 		if cell.Null {
-			if err := t.hot.SetNull(c, row); err != nil {
-				return err
+			err = t.hot.SetNull(c, row)
+		} else {
+			switch cs.Kind {
+			case paxblock.ColInt64:
+				err = t.hot.SetInt64(c, row, cell.I64)
+			case paxblock.ColFloat64:
+				err = t.hot.SetFloat64(c, row, cell.F64)
+			case paxblock.ColBool:
+				err = t.hot.SetBool(c, row, cell.Bool)
+			case paxblock.ColBytes:
+				err = t.hot.SetBytes(c, row, cell.Bytes)
 			}
-			continue
 		}
-		switch cs.Kind {
-		case paxblock.ColInt64:
-			if err := t.hot.SetInt64(c, row, cell.I64); err != nil {
-				return err
-			}
-		case paxblock.ColFloat64:
-			if err := t.hot.SetFloat64(c, row, cell.F64); err != nil {
-				return err
-			}
-		case paxblock.ColBool:
-			if err := t.hot.SetBool(c, row, cell.Bool); err != nil {
-				return err
-			}
-		case paxblock.ColBytes:
-			if err := t.hot.SetBytes(c, row, cell.Bytes); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 	}
 

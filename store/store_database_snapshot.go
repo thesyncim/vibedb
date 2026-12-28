@@ -79,28 +79,9 @@ func (d *Database) Snapshot() DatabaseSnapshot {
 	}
 
 	var collBuf [defaultHeapMaxTxnTables]*Table
-	var collections []*Table
-	if len(dir.ordered) <= len(collBuf) {
-		collections = collBuf[:0]
-	} else {
-		collections = make([]*Table, 0, len(dir.ordered))
-	}
-	for _, entry := range dir.ordered {
-		collections = append(collections, entry.table)
-	}
+	collections := collectDirTables(&collBuf, dir)
 
-	// Every writer lock is held simultaneously, so no table is between
-	// deciding its next state and publishing it while any state is read.
-	// Unlocking is deferred in reverse so an unexpected panic in the capture
-	// cannot leave the database wedged.
-	for _, collection := range collections {
-		collection.mu.Lock()
-	}
-	defer func() {
-		for i := len(collections) - 1; i >= 0; i-- {
-			collections[i].mu.Unlock()
-		}
-	}()
+	defer lockTables(collections)()
 
 	entries := make([]databaseSnapshotEntry, 0, len(collections))
 	for _, collection := range collections {

@@ -212,39 +212,13 @@ func (m *storeMappedDocs) release() {
 }
 
 func (m *storeMappedDocs) refAt(index uint64) storeMappedDocRef {
-	if m.compactRefs != nil {
-		r := m.compactRefs[index]
-		shapeID, entryCount := storeMappedNoShape, uint32(r.meta)
-		switch {
-		case storeOwnedDocIsTemplate(r.kind):
-			shapeID = uint32(r.meta)
-			if int(shapeID) < len(m.templates) {
-				entryCount = uint32(len(m.templates[shapeID].Index.Entries))
-			}
-		case r.kind != persistDocClassic:
-			shapeID = uint32(r.meta)
-			if int(shapeID) < len(m.shapes) {
-				entryCount = uint32(len(m.shapes[shapeID].Fields))
-			}
-		}
-		return storeMappedDocRef{
-			sourceOff: r.sourceOff, srcLen: r.srcLen, entryCount: entryCount,
-			shapeID: shapeID,
-			kind:    r.kind, enriched: r.flags&1 != 0,
-		}
-	}
-	if m.ownedRefs == nil {
-		return m.refs[index]
-	}
-	r := m.ownedRefs[index]
-	shapeID := uint32(r.shapeID)
-	if r.shapeID == storeOwnedNoShape {
-		shapeID = storeMappedNoShape
+	srcOff, srcLen, count, start, end, shapeID, kind, enriched := m.docRef(index)
+	if m.compactRefs != nil && storeOwnedDocIsTemplate(kind) && int(shapeID) < len(m.templates) {
+		count = uint32(len(m.templates[shapeID].Index.Entries))
 	}
 	return storeMappedDocRef{
-		sourceOff: r.sourceOff, srcLen: r.srcLen, entryCount: r.entryCount,
-		start: uint32(r.start), end: uint32(r.end), shapeID: shapeID,
-		kind: r.kind, enriched: r.flags&1 != 0,
+		sourceOff: srcOff, srcLen: srcLen, entryCount: count,
+		start: start, end: end, shapeID: shapeID, kind: kind, enriched: enriched,
 	}
 }
 
@@ -283,48 +257,68 @@ func (m *storeMappedDocs) setRef(index uint64, r storeMappedDocRef) {
 	}
 }
 
+func externalBlockBytes(b *storemem.Block) uint64 {
+	if b == nil || !b.OutsideHeap() {
+		return 0
+	}
+	return uint64(b.Len())
+}
+
 func (m *storeMappedDocs) externalBytes() uint64 {
 	if m == nil {
 		return 0
 	}
-	var bytes uint64
-	if m.block != nil && m.block.OutsideHeap() {
-		bytes += uint64(m.block.Len())
-	}
-	if m.sourceBlock != nil && m.sourceBlock.OutsideHeap() {
-		bytes += uint64(m.sourceBlock.Len())
-	}
-	return bytes
+	return externalBlockBytes(m.block) + externalBlockBytes(m.sourceBlock)
 }
 
 // DocAt returns a read-only vibejson.Index over row i, decoding a mapped or
 // template-encoded document on demand and returning an owned heap row directly.
 // The returned Index borrows this segment's backing bytes and is valid only
 // while this generation is reachable.
-func (s *Segment) DocAt(i int) vibejson.Index {
-	if s.mappedDocs == nil {
-		return s.docs[i]
+func (m *storeMappedDocs) rowHeader(index uint64) (srcOff uint64, srcLen uint32, kind uint8) {
+	if m.compactRefs != nil {
+		r := &m.compactRefs[index]
+		return r.sourceOff, r.srcLen, r.kind
 	}
-	ref := s.mappedBase + uint64(i)
-	var srcOff uint64
-	var srcLen, count uint32
-	var kind uint8
-	if s.mappedDocs.compactRefs != nil {
-		r := &s.mappedDocs.compactRefs[ref]
+	if m.ownedRefs != nil {
+		r := &m.ownedRefs[index]
+		return r.sourceOff, r.srcLen, r.kind
+	}
+	r := &m.refs[index]
+	return r.sourceOff, r.srcLen, r.kind
+}
+
+func (m *storeMappedDocs) docRef(index uint64) (srcOff uint64, srcLen, count, start, end, shapeID uint32, kind uint8, enriched bool) {
+	if m.compactRefs != nil {
+		r := &m.compactRefs[index]
+		shapeID, enriched = uint32(r.meta), r.flags&1 != 0
 		srcOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
 		switch {
 		case kind == persistDocClassic:
 			count = uint32(r.meta)
-		case !storeOwnedDocIsTemplate(kind) && int(r.meta) < len(s.mappedShapes):
-			count = uint32(len(s.mappedShapes[r.meta].Fields))
+			shapeID = storeMappedNoShape
+		case !storeOwnedDocIsTemplate(kind) && int(r.meta) < len(m.shapes):
+			count = uint32(len(m.shapes[r.meta].Fields))
 		}
-	} else if s.mappedDocs.ownedRefs != nil {
-		r := &s.mappedDocs.ownedRefs[ref]
-		srcOff, srcLen, count, kind = r.sourceOff, r.srcLen, r.entryCount, r.kind
-	} else {
-		r := &s.mappedDocs.refs[ref]
-		srcOff, srcLen, count, kind = r.sourceOff, r.srcLen, r.entryCount, r.kind
+		return
 	}
+	if m.ownedRefs != nil {
+		r := &m.ownedRefs[index]
+		shapeID = uint32(r.shapeID)
+		if r.shapeID == storeOwnedNoShape {
+			shapeID = storeMappedNoShape
+		}
+		return r.sourceOff, r.srcLen, r.entryCount, uint32(r.start), uint32(r.end), shapeID, r.kind, r.flags&1 != 0
+	}
+	r := &m.refs[index]
+	return r.sourceOff, r.srcLen, r.entryCount, r.start, r.end, r.shapeID, r.kind, r.enriched
+}
+
+func (s *Segment) DocAt(i int) vibejson.Index {
+	if s.mappedDocs == nil {
+		return s.docs[i]
+	}
+	srcOff, srcLen, count, _, _, _, kind, _ := s.mappedDocs.docRef(s.mappedBase + uint64(i))
 	srcEnd := srcOff + uint64(srcLen)
 	entriesOff := storeMappedTapeOffset(srcEnd, kind)
 	src := s.source[srcOff:srcEnd:srcEnd]

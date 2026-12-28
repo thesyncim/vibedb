@@ -122,7 +122,7 @@ func (node *storeChunkBranch) set(level uint8, id uint32, chunk *Chunk) *storeCh
 	return &out
 }
 
-func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
+func (v *storeChunkVector) growForAppend() uint32 {
 	id := v.Count
 	capacity := uint64(16) << (uint(v.depth) * 4)
 	if uint64(v.Count) == capacity {
@@ -136,6 +136,11 @@ func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
 		}
 	}
 	v.Count++
+	return id
+}
+
+func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
+	id := v.growForAppend()
 	if v.depth == 0 {
 		v.rootLeaf = v.rootLeaf.set(id, chunk)
 		return v, id
@@ -148,19 +153,7 @@ func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
 // missing radix nodes and mutates existing ones in place; after Build publishes
 // the vector, ordinary table updates use the persistent append/set methods.
 func (v *storeChunkVector) appendTransient(chunk *Chunk) uint32 {
-	id := v.Count
-	capacity := uint64(16) << (uint(v.depth) * 4)
-	if uint64(v.Count) == capacity {
-		if v.depth == 0 {
-			v.root = &storeChunkBranch{leaves: [16]*storeChunkLeaf{v.rootLeaf}}
-			v.rootLeaf = nil
-			v.depth = 1
-		} else {
-			v.root = &storeChunkBranch{children: [16]*storeChunkBranch{v.root}}
-			v.depth++
-		}
-	}
-	v.Count++
+	id := v.growForAppend()
 	if v.depth == 0 {
 		if v.rootLeaf == nil {
 			v.rootLeaf = &storeChunkLeaf{}

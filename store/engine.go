@@ -276,32 +276,39 @@ func (s *storeIDSet) setSlotPos(id uint32, pos int) {
 	}
 }
 
-func (s *storeIDSet) add(id uint32) {
+func (s storeIDSet) find(id uint32) int {
 	if len(s.slots) == 0 {
-		for _, existing := range s.ids {
+		for pos, existing := range s.ids {
 			if existing == id {
-				return
+				return pos
 			}
 		}
+		return -1
+	}
+	mask := uint64(len(s.slots) - 1)
+	for slot := storeIDHash(id) & mask; ; slot = (slot + 1) & mask {
+		v := s.slots[slot]
+		if v == 0 {
+			return -1
+		}
+		if uint32(v>>32) == id {
+			return int(uint32(v)) - 1
+		}
+	}
+}
+
+func (s *storeIDSet) add(id uint32) {
+	if s.find(id) >= 0 {
+		return
+	}
+	if len(s.slots) == 0 {
 		if len(s.ids) < storeIDSetLinearLimit {
 			s.ids = append(s.ids, id)
 			return
 		}
 		s.growSlots(storeIDSetMinSlots)
-	} else {
-		mask := uint64(len(s.slots) - 1)
-		for slot := storeIDHash(id) & mask; ; slot = (slot + 1) & mask {
-			v := s.slots[slot]
-			if v == 0 {
-				break
-			}
-			if uint32(v>>32) == id {
-				return
-			}
-		}
-		if (len(s.ids)+1)*4 > len(s.slots)*3 {
-			s.growSlots(len(s.slots) * 2)
-		}
+	} else if (len(s.ids)+1)*4 > len(s.slots)*3 {
+		s.growSlots(len(s.slots) * 2)
 	}
 	pos := len(s.ids)
 	s.ids = append(s.ids, id)
@@ -412,6 +419,18 @@ func (c *Table) initLocked() (*State, error) {
 // snapshots that never see a partial edit, and deletes that leave no tombstone.
 // Loading a corpus through a loop of Put pays that factor on every row; use
 // [Builder], which does not rebuild at all.
+func (c *Table) publishChunkLocked(next *State, id uint32, old, chunk *Chunk, changed uint64) {
+	c.noteChunkPostingsLocked(id, old, chunk)
+	catalogChanged, secondaryChanged := c.noteIndexesForChunkLocked(id, old, chunk, changed)
+	if catalogChanged {
+		next.Indexes = c.indexInfosLocked()
+	}
+	if secondaryChanged {
+		next.secondary = c.indexSnapshotsLocked()
+	}
+	c.state.Store(next)
+}
+
 func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -463,15 +482,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	} else {
 		next.Chunks = state.Chunks.set(loc.Chunk, chunk)
 	}
-	c.noteChunkPostingsLocked(loc.Chunk, old, chunk)
-	catalogChanged, secondaryChanged := c.noteIndexesForChunkLocked(loc.Chunk, old, chunk, bit)
-	if catalogChanged {
-		next.Indexes = c.indexInfosLocked()
-	}
-	if secondaryChanged {
-		next.secondary = c.indexSnapshotsLocked()
-	}
-	c.state.Store(&next)
+	c.publishChunkLocked(&next, loc.Chunk, old, chunk, bit)
 	return !found, nil
 }
 
@@ -504,18 +515,8 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 	if nextChunk == nil {
 		next.ChunkCount--
 	}
-	c.noteChunkPostingsLocked(loc.Chunk, old, nextChunk)
 	c.free.add(loc.Chunk)
-	catalogChanged, secondaryChanged := c.noteIndexesForChunkLocked(
-		loc.Chunk, old, nextChunk, bit,
-	)
-	if catalogChanged {
-		next.Indexes = c.indexInfosLocked()
-	}
-	if secondaryChanged {
-		next.secondary = c.indexSnapshotsLocked()
-	}
-	c.state.Store(&next)
+	c.publishChunkLocked(&next, loc.Chunk, old, nextChunk, bit)
 	return true, nil
 }
 
@@ -644,32 +645,36 @@ func (s Snapshot) Generation() uint64 {
 	return s.state.Generation
 }
 
-// GetRaw returns key's exact JSON bytes as a read-only borrowed RawValue.
-func (s Snapshot) GetRaw(key []byte) (vibejson.RawValue, bool) {
+func (s Snapshot) resolveKey(key []byte) (*Chunk, int, bool) {
 	if s.state == nil {
-		return vibejson.RawValue{}, false
+		return nil, 0, false
 	}
 	hash := maphash.Bytes(s.state.seed, key)
-	// An untouched mapped directory has no heap overlay. Replacements keep a
-	// base key at its stable slot and deletes clear the live bit; inserting any
-	// non-base location creates the overlay. This dominant reopen/read path can
-	// therefore avoid the general overlay router and a duplicate chunk walk.
 	if s.state.baseKeys != nil && s.state.keys == nil {
 		loc, ok := s.state.baseKeys.lookup(hash, key)
 		if !ok {
-			return vibejson.RawValue{}, false
+			return nil, 0, false
 		}
 		chunk := s.state.Chunks.Get(loc.Chunk)
 		if chunk == nil || chunk.Live&(uint64(1)<<loc.Slot) == 0 {
-			return vibejson.RawValue{}, false
+			return nil, 0, false
 		}
-		return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
+		return chunk, int(chunk.Ord[loc.Slot]), true
 	}
 	chunk, loc, ok := s.state.lookupKeyChunk(hash, key)
 	if !ok {
+		return nil, 0, false
+	}
+	return chunk, int(chunk.Ord[loc.Slot]), true
+}
+
+// GetRaw returns key's exact JSON bytes as a read-only borrowed RawValue.
+func (s Snapshot) GetRaw(key []byte) (vibejson.RawValue, bool) {
+	chunk, ord, ok := s.resolveKey(key)
+	if !ok {
 		return vibejson.RawValue{}, false
 	}
-	return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
+	return vibejson.RawValue{Src: chunk.Docs.RawAt(ord)}, true
 }
 
 // Get returns key's navigable Index. Shape-taped chunks may take their widening
@@ -677,26 +682,11 @@ func (s Snapshot) GetRaw(key []byte) (vibejson.RawValue, bool) {
 // exactly like Segment.Doc; GetRaw is the lock- and allocation-free path when
 // exact JSON bytes are sufficient.
 func (s Snapshot) Get(key []byte) (vibejson.Index, bool) {
-	if s.state == nil {
-		return vibejson.Index{}, false
-	}
-	hash := maphash.Bytes(s.state.seed, key)
-	if s.state.baseKeys != nil && s.state.keys == nil {
-		loc, ok := s.state.baseKeys.lookup(hash, key)
-		if !ok {
-			return vibejson.Index{}, false
-		}
-		chunk := s.state.Chunks.Get(loc.Chunk)
-		if chunk == nil || chunk.Live&(uint64(1)<<loc.Slot) == 0 {
-			return vibejson.Index{}, false
-		}
-		return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
-	}
-	chunk, loc, ok := s.state.lookupKeyChunk(hash, key)
+	chunk, ord, ok := s.resolveKey(key)
 	if !ok {
 		return vibejson.Index{}, false
 	}
-	return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
+	return chunk.Docs.Doc(ord), true
 }
 
 // Range visits live keys in stable chunk/slot order until fn returns false.

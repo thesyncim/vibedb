@@ -338,32 +338,23 @@ func (c *ShapeCache) resolveFingerprint(v vibejson.Node, count int, fp uint64) (
 func (c *ShapeCache) fingerprint(v vibejson.Node, count int) uint64 {
 	h1 := shapeSeed ^ uint64(count)*keyHashMul
 	h2 := shapeMul2 ^ uint64(count)*keyHashSeed
-	m := 0
-	if v.Entry.KeysHashed() {
-		for ; m+1 < count; m += 2 {
-			ke1 := entryAt(v.Entry, uintptr(2*m)+1)
-			ke2 := entryAt(v.Entry, uintptr(2*m)+3)
-			h1 = (h1 ^ (uint64(ke1.Next) | uint64(ke1.End-ke1.Start)<<32)) * keyHashMul
-			h2 = (h2 ^ (uint64(ke2.Next) | uint64(ke2.End-ke2.Start)<<32)) * keyHashMul
+	hashed := v.Entry.KeysHashed()
+	keyHash := func(ke *vibejson.IndexEntry) uint32 {
+		if hashed {
+			return ke.Next
 		}
-		if m < count {
-			ke := entryAt(v.Entry, uintptr(2*m)+1)
-			h1 = (h1 ^ (uint64(ke.Next) | uint64(ke.End-ke.Start)<<32)) * keyHashMul
-		}
-		return shapeFinish(h1 ^ h2*shapeMul2)
+		return hashKeyContent(byteview.SliceRange(v.Src, ke.Start+1, ke.End-1))
 	}
+	m := 0
 	for ; m+1 < count; m += 2 {
 		ke1 := entryAt(v.Entry, uintptr(2*m)+1)
 		ke2 := entryAt(v.Entry, uintptr(2*m)+3)
-		hash1 := hashKeyContent(byteview.SliceRange(v.Src, ke1.Start+1, ke1.End-1))
-		hash2 := hashKeyContent(byteview.SliceRange(v.Src, ke2.Start+1, ke2.End-1))
-		h1 = (h1 ^ (uint64(hash1) | uint64(ke1.End-ke1.Start)<<32)) * keyHashMul
-		h2 = (h2 ^ (uint64(hash2) | uint64(ke2.End-ke2.Start)<<32)) * keyHashMul
+		h1 = (h1 ^ (uint64(keyHash(ke1)) | uint64(ke1.End-ke1.Start)<<32)) * keyHashMul
+		h2 = (h2 ^ (uint64(keyHash(ke2)) | uint64(ke2.End-ke2.Start)<<32)) * keyHashMul
 	}
 	if m < count {
 		ke := entryAt(v.Entry, uintptr(2*m)+1)
-		hash := hashKeyContent(byteview.SliceRange(v.Src, ke.Start+1, ke.End-1))
-		h1 = (h1 ^ (uint64(hash) | uint64(ke.End-ke.Start)<<32)) * keyHashMul
+		h1 = (h1 ^ (uint64(keyHash(ke)) | uint64(ke.End-ke.Start)<<32)) * keyHashMul
 	}
 	return shapeFinish(h1 ^ h2*shapeMul2)
 }
@@ -437,41 +428,30 @@ func (c *ShapeCache) compile(v vibejson.Node, count int, fp uint64) *ShapeRecord
 	return rec
 }
 
-// allocFields carves n zeroed contiguous fields from the field arena. Chunk
-// elements are claimed exactly once and chunks are never extended beyond
-// their capacity, so earlier shapes' field slices stay put and stay theirs.
-func (c *ShapeCache) allocFields(n int) []shapeField {
-	if len(c.fieldChunk)+n > cap(c.fieldChunk) {
-		size := shapeFieldChunk
-		if c.arenaMinFields > 0 {
-			size = c.arenaMinFields
+func allocShapeArena[T any](chunk *[]T, n, defaultCap, minOverride int) []T {
+	if len(*chunk)+n > cap(*chunk) {
+		size := defaultCap
+		if minOverride > 0 {
+			size = minOverride
 		}
 		if size < n {
 			size = n
 		}
-		c.fieldChunk = make([]shapeField, 0, size)
+		*chunk = make([]T, 0, size)
 	}
-	start := len(c.fieldChunk)
-	c.fieldChunk = c.fieldChunk[:start+n]
-	return c.fieldChunk[start : start+n : start+n]
+	start := len(*chunk)
+	*chunk = (*chunk)[:start+n]
+	return (*chunk)[start : start+n : start+n]
 }
 
-// allocSlots carves n zeroed contiguous table slots from the slot arena,
-// under the field arena's claiming rules.
+// allocFields carves n zeroed contiguous fields from the field arena.
+func (c *ShapeCache) allocFields(n int) []shapeField {
+	return allocShapeArena(&c.fieldChunk, n, shapeFieldChunk, c.arenaMinFields)
+}
+
+// allocSlots carves n zeroed contiguous table slots from the slot arena.
 func (c *ShapeCache) allocSlots(n int) []uint32 {
-	if len(c.slotChunk)+n > cap(c.slotChunk) {
-		size := shapeSlotChunk
-		if c.arenaMinSlots > 0 {
-			size = c.arenaMinSlots
-		}
-		if size < n {
-			size = n
-		}
-		c.slotChunk = make([]uint32, 0, size)
-	}
-	start := len(c.slotChunk)
-	c.slotChunk = c.slotChunk[:start+n]
-	return c.slotChunk[start : start+n : start+n]
+	return allocShapeArena(&c.slotChunk, n, shapeSlotChunk, c.arenaMinSlots)
 }
 
 // internBytes copies b into the arena and returns a string view of the copy.

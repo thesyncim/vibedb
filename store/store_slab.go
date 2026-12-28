@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
@@ -56,4 +57,42 @@ func acquireStoreSlab(minBytes int) memlife.SlabLease {
 		}
 	}
 	return memlife.SlabLease{}
+}
+
+// storeSlabBuf holds a transient fixed-stride array backed by a bounded off-heap
+// slab when its byte size reaches storeSlabMinBytes, falling back to a Go slice.
+type storeSlabBuf[T any] struct {
+	heap   []T
+	slab   memlife.SlabLease
+	n      int
+	stride int
+}
+
+func newStoreSlabBuf[T any](n, stride int, fill bool) storeSlabBuf[T] {
+	if n <= 0 {
+		return storeSlabBuf[T]{stride: stride}
+	}
+	if n <= math.MaxInt/stride && n*stride >= storeSlabMinBytes {
+		if slab := acquireStoreSlab(n * stride); slab.Bytes() != nil {
+			out := storeSlabBuf[T]{slab: slab, stride: stride}
+			if fill {
+				out.n = n
+			}
+			return out
+		}
+	}
+	var heap []T
+	if fill {
+		heap = make([]T, n)
+		return storeSlabBuf[T]{heap: heap, n: n, stride: stride}
+	}
+	return storeSlabBuf[T]{heap: make([]T, 0, n), stride: stride}
+}
+
+func (b storeSlabBuf[T]) len() int { return b.n }
+
+func (b *storeSlabBuf[T]) release() {
+	b.slab.Release()
+	b.heap = nil
+	b.n = 0
 }

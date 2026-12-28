@@ -184,7 +184,7 @@ func TestStoreCoverageSparsePages(t *testing.T) {
 			t.Fatalf("unmark(%d) did not have set semantics", id)
 		}
 	}
-	if coverage.pageIDs != nil || coverage.pages != nil || coverage.slots != nil {
+	if coverage.ids.ids != nil || coverage.pages != nil || coverage.ids.slots != nil {
 		t.Fatalf("empty coverage retained %d pages", len(coverage.pages))
 	}
 }

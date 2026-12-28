@@ -239,29 +239,35 @@ func (s *Segment) appendSingleWithScratch(src []byte, schema *Schema, scratch *[
 	return s.commitDoc(index, ref), nil
 }
 
-func (s *Segment) buildSingleDocWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (vibejson.Index, ShapeTapeRef, error) {
-	buf := *scratch
+func buildIndexIntoScratch(src []byte, opts document.IndexOptions, schema *Schema, buf []vibejson.IndexEntry, used int) (vibejson.Index, []vibejson.IndexEntry, error) {
 	if cap(buf) == 0 {
 		buf = make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
 	}
-	index, err := vibejson.BuildIndexOptions(src, buf[:0], s.Options)
+	index, err := vibejson.BuildIndexOptions(src, buf[used:], opts)
 	if errors.Is(err, document.ErrIndexFull) {
-		need := len(src) + 2
+		need := used + len(src) + 2
 		if cap(buf) < need {
-			buf = make([]vibejson.IndexEntry, 0, need)
+			grown := make([]vibejson.IndexEntry, used, max(need, cap(buf)*2))
+			if used > 0 {
+				copy(grown, buf[:used])
+			}
+			buf = grown
 		}
-		index, err = vibejson.BuildIndexOptions(src, buf[:0], s.Options)
+		index, err = vibejson.BuildIndexOptions(src, buf[used:], opts)
 	}
+	if err == nil && schema != nil {
+		err = schema.ValidateIndex(index)
+	}
+	return index, buf, err
+}
+
+func (s *Segment) buildSingleDocWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (vibejson.Index, ShapeTapeRef, error) {
+	index, buf, err := buildIndexIntoScratch(src, s.Options, schema, (*scratch)[:0], 0)
 	if cap(buf) <= singleAppendTapeMaxCap {
 		*scratch = buf[:0]
 	}
 	if err != nil {
 		return vibejson.Index{}, ShapeTapeRef{}, err
-	}
-	if schema != nil {
-		if err := schema.ValidateIndex(index); err != nil {
-			return vibejson.Index{}, ShapeTapeRef{}, err
-		}
 	}
 	index, ref := s.shapeTapeCompact(index)
 	// Keep entryChunk available for carried-over template tapes. Never
@@ -296,13 +302,7 @@ func (s *Segment) buildDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTap
 			}
 		}
 		n := len(index.Entries)
-		if n > 0 &&
-			unsafe.SliceData(index.Entries) != unsafe.SliceData(free) {
-			// Both builders write into the storage they are handed; the
-			// commit below extends the chunk over exactly those entries. If
-			// the invariant ever broke, extending would expose garbage, so
-			// fail closed: the document keeps the storage it was built in and
-			// the chunk stays unchanged.
+		if n > 0 && unsafe.SliceData(index.Entries) != unsafe.SliceData(free) {
 			return index, ShapeTapeRef{}, nil
 		}
 		index.Entries = index.Entries[:n:n]
@@ -313,19 +313,10 @@ func (s *Segment) buildDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTap
 	if !errors.Is(err, document.ErrIndexFull) {
 		return vibejson.Index{}, ShapeTapeRef{}, err
 	}
-	// One entry is recorded per value or key, and each spans at least one
-	// distinct source byte, so len(src)+2 entries always suffice.
-	if cap(s.scratch) < len(src)+2 {
-		s.scratch = make([]vibejson.IndexEntry, 0, len(src)+2)
-	}
-	index, err = vibejson.BuildIndexOptions(src, s.scratch[:0], s.Options)
+	index, buf, err := buildIndexIntoScratch(src, s.Options, schema, s.scratch[:0], 0)
+	s.scratch = buf[:0]
 	if err != nil {
 		return vibejson.Index{}, ShapeTapeRef{}, err
-	}
-	if schema != nil {
-		if err := schema.ValidateIndex(index); err != nil {
-			return vibejson.Index{}, ShapeTapeRef{}, err
-		}
 	}
 	index, ref := s.shapeTapeCompact(index)
 	n := len(index.Entries)
@@ -333,10 +324,7 @@ func (s *Segment) buildDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTap
 		return vibejson.Index{Src: src}, ref, nil
 	}
 	s.retireEntryChunk(s.entryChunk)
-	chunk := s.takeEntryChunk(
-		n, cap(s.entryChunk),
-		s.entryChunkMinimum(), segmentMaxEntryChunk,
-	)[:n]
+	chunk := s.takeEntryChunk(n, cap(s.entryChunk), s.entryChunkMinimum(), segmentMaxEntryChunk)[:n]
 	copy(chunk, index.Entries)
 	s.entryChunk = chunk
 	return vibejson.Index{Src: src, Entries: chunk[:n:n]}, ref, nil

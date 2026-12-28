@@ -9,56 +9,10 @@ import (
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
-// The inverted posting layer: existence and containment made sublinear.
-//
-// A full columnar scan answers "which documents have key K" or "which
-// documents contain value V under path P" in one pass over every document —
-// linear, and wasteful when the predicate is selective (a handful of the
-// corpus matches). This layer builds, opt-in at ingest behind Segment.Postings,
-// two inverted structures that turn those questions into a hash probe plus a
-// visit of only the candidates, so a selective WHERE (ADR 0003) prunes instead
-// of scans.
-//
-//	existence   key K --interner--> id --keyShapes--> shapes with K
-//	                                     --shapeDocs--> their document ordinals
-//	                                     + a scan of the non-conforming remainder
-//	containment (path P, value V) --hash--> bucket --value--> candidate ordinals
-//	                                                          --Contains--> verified
-//
-// Key existence reuses shape deduplication (segment_shape.go). A shape-taped
-// document's top-level keys are exactly its proven shape's fields — the shape
-// was byte-verified against the document at ingest — so "shape S contains key
-// K" is decided once per shape, and every document stored under S inherits the
-// answer without a per-document look. Inverting the interner's key id to the
-// shapes carrying it, and each shape to its document list, resolves existence
-// by unioning those lists. Documents whose layout was not proven to a shape —
-// the non-conforming remainder, everything stored classic — cannot borrow a
-// shape's answer, so they are listed and scanned exactly, which stays cheap
-// when the remainder is a small fraction (the shape-clustered corpus the whole
-// layer targets). With ShapeTapes off no document is shape-proven and the
-// remainder is the whole segment, so existence stays correct but unaccelerated;
-// the two flags are designed to be enabled together.
-//
-// Value containment is the inverted-index analogue. Every scalar a
-// document carries under a top-level key — the key's own value, or a scalar
-// element of a top-level array value — is bucketed by (path hash, canonical
-// value hash). A query field @> needle hashes (path, needle) the same way,
-// gathers the bucket, and verifies each candidate with Node.Contains, the
-// landed containment evaluator (contains.go). The hash is canonical, not
-// literal: numbers bucket by their float64 value and strings by decoded
-// content, so 1.0 and 1 share a bucket and an escaped spelling matches its
-// decoded twin — whatever Node.Contains judges equal must never miss the
-// bucket, or a true match would be lost. Collisions only widen the candidate
-// set; the verifier removes the false positives, so WhereContains returns the
-// exact answer, equal to a full scan.
-//
-// The posting lists are ordinal slices, never handed out by reference —
-// WhereExists and WhereContains return freshly allocated results — so, unlike
-// the interner and shape arenas whose interior views are borrowed and must
-// never move, these may grow and relocate freely. The key spellings and shape
-// records they route through do live in the never-moving interner and shape
-// arenas. Everything here is safe Go: slice indexing and map probes bounded by
-// the ingest invariant that every indexed ordinal is a live document.
+// Inverted posting layer (Segment.Postings): key existence routes through
+// interned keys to shape document lists plus a classic remainder scan; value
+// containment buckets top-level scalars (and top-level array scalar elements)
+// by canonical (pathHash, valueHash) and verifies candidates with Node.Contains.
 
 // docPostings holds a Segment's inverted structures. It is built incrementally
 // at ingest (indexPostings) and read by WhereExists and WhereContains. The zero
@@ -580,37 +534,39 @@ const (
 // strings by decoded content (so an escape spelling matches its decoded twin).
 // This is the no-false-negative property the candidate filter rests on;
 // coarser collisions are allowed because verification follows.
-func postValueHash(v vibejson.Node) (uint64, bool) {
-	switch v.Kind() {
+func postNonStringScalarHash(kind document.Kind, boolVal func() (bool, bool), floatVal func() (float64, bool)) (uint64, bool) {
+	switch kind {
 	case document.Null:
 		return postScalarBucket(postTagNull, 0), true
 	case document.Bool:
-		b, _ := v.Bool()
+		b, _ := boolVal()
 		tag := postTagFalse
 		if b {
 			tag = postTagTrue
 		}
 		return postScalarBucket(tag, 0), true
 	case document.Number:
-		f, ok := v.Float64()
+		f, ok := floatVal()
 		if !ok {
-			// A magnitude beyond float64: bucket every such number together.
 			return postScalarBucket(postTagNumberWide, 0), true
 		}
 		if f == 0 {
-			// Fold negative zero onto positive zero; JSON admits the -0
-			// spelling and jsonb equates it with 0.
 			f = 0
 		}
 		return postScalarBucket(postTagNumber, math.Float64bits(f)), true
-	case document.String:
+	default:
+		return 0, false
+	}
+}
+
+func postValueHash(v vibejson.Node) (uint64, bool) {
+	if v.Kind() == document.String {
 		if content, clean := v.StringBytes(); clean {
 			return postScalarBucket(postTagString, postFNV(content)), true
 		}
 		return postScalarBucket(postTagString, postDecodedStringFNV(v.Raw().Bytes())), true
-	default:
-		return 0, false
 	}
+	return postNonStringScalarHash(v.Kind(), v.Bool, v.Float64)
 }
 
 // The bucket hashes fold their inputs with the FNV-1a constants the value

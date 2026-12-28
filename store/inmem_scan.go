@@ -87,6 +87,31 @@ func (snap *InMemSnapshot) FilterSumInt64(filterCol int, lo, hi int64, sumCol in
 	return count, sum
 }
 
+func filterSumRange[F, S uint8 | uint16 | uint32](fv []F, sv []S, n int, loRel, hiRel, maxRel uint64, sBase, count, sum int64) (int64, int64) {
+	if loRel > maxRel || loRel > hiRel {
+		return count, sum
+	}
+	if hiRel > maxRel {
+		hiRel = maxRel
+	}
+	loU := F(loRel)
+	spanU := F(hiRel - loRel)
+	fv = fv[:n]
+	sv = sv[:n]
+	_ = fv[n-1]
+	_ = sv[n-1]
+	var c, dsum int64
+	for i := range n {
+		var m int64
+		if fv[i]-loU <= spanU {
+			m = 1
+		}
+		c += m
+		dsum += int64(sv[i]) & -m
+	}
+	return count + c, sum + dsum + c*sBase
+}
+
 func (st *inMemIntStripe) filterSumAligned(sc *inMemIntStripe, n int, lo, hi, count, sum int64) (int64, int64) {
 	if n <= 0 {
 		return count, sum
@@ -105,18 +130,18 @@ func (st *inMemIntStripe) filterSumAligned(sc *inMemIntStripe, n int, lo, hi, co
 	}
 	// Fast branchless unsigned-range path: (v - loU) <= spanU cuts 2 compares to 1.
 	if st.bitWidth == 8 {
-		if loRel > 255 || loRel > hiRel {
-			return count, sum
-		}
-		if hiRel > 255 {
-			hiRel = 255
-		}
-		loU := uint8(loRel)
-		spanU := uint8(hiRel - loRel)
-		fv := st.vals8[:n]
-		_ = fv[n-1]
 		if sc.bitWidth == 16 {
+			if loRel > 255 || loRel > hiRel {
+				return count, sum
+			}
+			if hiRel > 255 {
+				hiRel = 255
+			}
+			loU := uint8(loRel)
+			spanU := uint8(hiRel - loRel)
+			fv := st.vals8[:n]
 			sv := sc.vals16[:n]
+			_ = fv[n-1]
 			_ = sv[n-1]
 			var c0, c1, s0, s1 int64
 			i := 0
@@ -151,81 +176,17 @@ func (st *inMemIntStripe) filterSumAligned(sc *inMemIntStripe, n int, lo, hi, co
 			return count + c, sum + s0 + s1 + c*sBase
 		}
 		if sc.bitWidth == 8 {
-			sv := sc.vals8[:n]
-			_ = sv[n-1]
-			var c, dsum int64
-			for i := range n {
-				var m int64
-				if fv[i]-loU <= spanU {
-					m = 1
-				}
-				c += m
-				dsum += int64(sv[i]) & -m
-			}
-			return count + c, sum + dsum + c*sBase
+			return filterSumRange(st.vals8, sc.vals8, n, loRel, hiRel, 255, sBase, count, sum)
 		}
 		if sc.bitWidth == 32 {
-			sv := sc.vals32[:n]
-			_ = sv[n-1]
-			var c, dsum int64
-			for i := range n {
-				var m int64
-				if fv[i]-loU <= spanU {
-					m = 1
-				}
-				c += m
-				dsum += int64(sv[i]) & -m
-			}
-			return count + c, sum + dsum + c*sBase
+			return filterSumRange(st.vals8, sc.vals32, n, loRel, hiRel, 255, sBase, count, sum)
 		}
 	}
 	if st.bitWidth == 16 && sc.bitWidth == 16 {
-		if loRel > 65535 || loRel > hiRel {
-			return count, sum
-		}
-		if hiRel > 65535 {
-			hiRel = 65535
-		}
-		loU := uint16(loRel)
-		spanU := uint16(hiRel - loRel)
-		fv := st.vals16[:n]
-		sv := sc.vals16[:n]
-		_ = fv[n-1]
-		_ = sv[n-1]
-		var c, dsum int64
-		for i := range n {
-			var m int64
-			if fv[i]-loU <= spanU {
-				m = 1
-			}
-			c += m
-			dsum += int64(sv[i]) & -m
-		}
-		return count + c, sum + dsum + c*sBase
+		return filterSumRange(st.vals16, sc.vals16, n, loRel, hiRel, 65535, sBase, count, sum)
 	}
 	if st.bitWidth == 32 && sc.bitWidth == 32 {
-		if loRel > math.MaxUint32 || loRel > hiRel {
-			return count, sum
-		}
-		if hiRel > math.MaxUint32 {
-			hiRel = math.MaxUint32
-		}
-		loU := uint32(loRel)
-		spanU := uint32(hiRel - loRel)
-		fv := st.vals32[:n]
-		sv := sc.vals32[:n]
-		_ = fv[n-1]
-		_ = sv[n-1]
-		var c, dsum int64
-		for i := range n {
-			var m int64
-			if fv[i]-loU <= spanU {
-				m = 1
-			}
-			c += m
-			dsum += int64(sv[i]) & -m
-		}
-		return count + c, sum + dsum + c*sBase
+		return filterSumRange(st.vals32, sc.vals32, n, loRel, hiRel, math.MaxUint32, sBase, count, sum)
 	}
 	for r := range n {
 		fv, _ := st.get(r)
@@ -236,6 +197,13 @@ func (st *inMemIntStripe) filterSumAligned(sc *inMemIntStripe, n int, lo, hi, co
 		}
 	}
 	return count, sum
+}
+
+func groupByDictSum16[C uint8 | uint16](codes []C, vals []uint16, base int64, dstCounts, dstSums []int64) {
+	for r, c := range codes {
+		dstCounts[c]++
+		dstSums[c] += base + int64(vals[r])
+	}
 }
 
 // GroupByDictSumInt64 accumulates per-dictionary-code COUNT and SUM(sumCol)
@@ -264,25 +232,11 @@ func (snap *InMemSnapshot) GroupByDictSumInt64(dictCol, sumCol int, dstCounts, d
 			return false
 		}
 		n := int(st.rows)
-		if st.allLiv && dc.allValid && sc.allValid && sc.bitWidth == 16 && dc.codes8 != nil {
-			codes := dc.codes8[:n]
-			vals := sc.vals16[:n]
-			base := sc.base
-			for r := range n {
-				c := codes[r]
-				dstCounts[c]++
-				dstSums[c] += base + int64(vals[r])
-			}
-			continue
-		}
 		if st.allLiv && dc.allValid && sc.allValid && sc.bitWidth == 16 {
-			codes := dc.codes[:n]
-			vals := sc.vals16[:n]
-			base := sc.base
-			for r := range n {
-				c := codes[r]
-				dstCounts[c]++
-				dstSums[c] += base + int64(vals[r])
+			if dc.codes8 != nil {
+				groupByDictSum16(dc.codes8[:n], sc.vals16[:n], sc.base, dstCounts, dstSums)
+			} else {
+				groupByDictSum16(dc.codes[:n], sc.vals16[:n], sc.base, dstCounts, dstSums)
 			}
 			continue
 		}

@@ -74,15 +74,14 @@ func (root *storeIndexPostingNode) updatePair(
 		}
 		return &out
 	}
-	if oldLeaf == nil {
-		root = root.delete(shift, oldHash)
-	} else {
-		root = root.insert(shift, oldLeaf)
+	return root.applyAt(shift, oldHash, oldLeaf).applyAt(shift, nextHash, nextLeaf)
+}
+
+func (root *storeIndexPostingNode) applyAt(shift uint, hash uint64, leaf *storeIndexPostingLeaf) *storeIndexPostingNode {
+	if leaf == nil {
+		return root.delete(shift, hash)
 	}
-	if nextLeaf == nil {
-		return root.delete(shift, nextHash)
-	}
-	return root.insert(shift, nextLeaf)
+	return root.insert(shift, leaf)
 }
 
 func (slot storeIndexPostingSlot) apply(nextShift uint, hash uint64, leaf *storeIndexPostingLeaf) storeIndexPostingSlot {
