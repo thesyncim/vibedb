@@ -1397,10 +1397,9 @@ func TestCompactPrimaryScanDecoderDictionaryPlanBounds(t *testing.T) {
 			// after width are 8-byte aligned (106 B payload + 6 B pad = 112 B min).
 			{"stream view", unsafe.Sizeof(compactStreamView{}), 112},
 			{"stream plan", unsafe.Sizeof(compactPrimaryScanStream{}), 4},
-			// 38,864 base + 1,032 B (#1292 dict *TableDict on streamView[128]+key)
-			// + 15,952 B (#1413 pooled streamFast[128], holeOps[128], extras[16],
-			// shapeMaxRow/shapeRows, and key arithmetic metadata).
-			{"scan decoder", size, 55_848},
+			{"scan decoder", size, 55_840},
+			{"fixed hole", unsafe.Sizeof(scanSkeletonHole{}), 56},
+			{"fast scan", unsafe.Sizeof(CompactPrimaryScanFast{}), 127_624},
 		} {
 			if pin.got != pin.want {
 				t.Fatalf("64-bit %s bytes=%d, want %d", pin.name, pin.got, pin.want)

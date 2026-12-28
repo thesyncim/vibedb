@@ -201,8 +201,8 @@ func TestHybridWriteTransactionPublishesCOWAndCanonicalPatchTogether(t *testing.
 		QueueSlots: 4, MaxPagesPerBatch: 5, GroupLimit: 4,
 	})
 	fixture := newCommitterMaterializationFixture(t, uint32(pageSize), 2, 1)
-	tx, err := BeginHybridWriteTransaction(
-		committer, nil, 2, len(fixture.patches),
+	tx, err := committer.BeginHybridWriteTransaction(
+		nil, 2, len(fixture.patches),
 		WriteTransactionOptions{
 			StoreID: testStoreID, Generation: 2,
 			PageSize:      uint32(pageSize),
@@ -307,8 +307,8 @@ func TestHybridWriteTransactionFailedPublishCannotConsumeCapacity(t *testing.T) 
 		{Offset: layout.DataStart + uint64(pageSize), Length: uint64(pageSize), RetiredGeneration: 1},
 	}
 	initialReusable := slices.Clone(reusable)
-	tx, err := BeginHybridWriteTransaction(
-		committer, nil, 2, 1,
+	tx, err := committer.BeginHybridWriteTransaction(
+		nil, 2, 1,
 		WriteTransactionOptions{
 			StoreID: testStoreID, Generation: 2,
 			PageSize:      pageSize,

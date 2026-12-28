@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-	"unsafe"
 )
 
 func buildCompactPrimaryTestStripeView(t testing.TB, records []CommonPrimaryLeafRecord, generation uint64) ([]byte, CompactPrimaryStripeView) {
@@ -47,10 +46,6 @@ func buildCompactPrimaryTestStripeView(t testing.TB, records []CommonPrimaryLeaf
 }
 
 func TestCompactPrimaryScanSkeletonHelpersParity(t *testing.T) {
-	if got := unsafe.Sizeof(CompactPrimaryScanDecoder{}); got != 55_848 {
-		t.Fatalf("sizeof(CompactPrimaryScanDecoder) = %d, want 55848", got)
-	}
-
 	t.Run("compact_date12_exact_slice", func(t *testing.T) {
 		var exact [12]byte
 		var want []byte
@@ -581,5 +576,78 @@ func TestCompactPrimaryScanFastNonContiguousAlphabetRejected(t *testing.T) {
 	}
 	if got := contiguousAlphabetBase(nil); got != 0 {
 		t.Fatalf("empty alphabet got alphaBase=%d, want 0", got)
+	}
+}
+
+// BenchmarkCompactPrimaryScanDrain covers both compiled shapes and the
+// extended stream decoder with the same corpus as the row parity tests.
+func BenchmarkCompactPrimaryScanDrain(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		rows int
+		high bool
+	}{
+		{"low4096", 4096, false},
+		{"low256", 256, false},
+		{"high256", 256, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, view, _ := compactPrimaryTestPage(b, tc.rows, tc.high)
+			var dec CompactPrimaryScanDecoder
+			var fast CompactPrimaryScanFast
+			buf := make([]byte, 0, 4096)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var next int
+				var ok bool
+				var err error
+				buf, next, ok, err = fast.drainLeaf(&dec, buf, &view, 0, 0, tc.rows, func(k, v []byte) error {
+					return nil
+				})
+				if !ok || err != nil || next != tc.rows {
+					b.Fatalf("drain stopped at %d, handled=%v err=%v", next, ok, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactPrimaryScanDrainResume(t *testing.T) {
+	_, view, _ := compactPrimaryTestPage(t, 4096, false)
+	var dec CompactPrimaryScanDecoder
+	var fast CompactPrimaryScanFast
+	dec.prepare(&view, 0)
+	fast.prepare(&dec, &view, 0)
+	if !fast.canDrainShape10(&view, dec.keyWidth) || dec.keyStep != 1 {
+		t.Fatal("expected a compiled multi-shape leaf with sequential keys")
+	}
+	// Offset the key range to put decimal carries inside four-row groups.
+	dec.keyBase = 3
+	stop := errors.New("stop")
+	buf := make([]byte, 0, 4096)
+	var wantValue []byte
+	row := 0
+	for _, cut := range []int{5, 6, 7, 8, 63, 64, 65, 98, 101, 1002, 4095, 4096} {
+		var next int
+		var handled bool
+		var err error
+		buf, next, handled, err = fast.drainLeaf(&dec, buf, &view, 0, row, view.rows, func(k, v []byte) error {
+			want := fmt.Sprintf("%s%08d%s", dec.keyPrefix, row+3, dec.keySuffix)
+			var ok bool
+			wantValue, ok = view.AppendValue(wantValue[:0], row)
+			if !ok || string(k) != want || !bytes.Equal(v, wantValue) || cap(k) != len(k) || cap(v) != len(v) {
+				t.Fatalf("row %d got key %q, want %q, value match=%v, caps=%d/%d", row, k, want, bytes.Equal(v, wantValue), cap(k), cap(v))
+			}
+			row++
+			if row == cut && row < view.rows {
+				return stop
+			}
+			return nil
+		})
+		if !handled || next != cut || dec.keyState.next != cut || dec.lastRow != cut-1 || dec.keyState.value != int64(cut+2) ||
+			(cut < view.rows && err != stop) || (cut == view.rows && err != nil) {
+			t.Fatalf("cut %d next=%d handled=%v last=%d key state=%+v err=%v", cut, next, handled, dec.lastRow, dec.keyState, err)
+		}
 	}
 }

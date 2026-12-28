@@ -1,20 +1,22 @@
 package storeio
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
-var vccUnpackPool = sync.Pool{
-	New: func() any {
-		b := make([]int64, 0, CompactPrimaryStripeMaxRows)
-		return &b
-	},
-}
+var vccUnpackPool = memlife.NewPool(func() *[]int64 {
+	buf := make([]int64, 0, CompactPrimaryStripeMaxRows)
+	return &buf
+}, func(buf *[]int64) bool {
+	*buf = memlife.ReuseCap(*buf, CompactPrimaryStripeMaxRows)
+	return *buf != nil
+})
 
 // RawStreamKind identifies a validated, self-delimiting compact column stream
 // extracted directly from a VCS1 primary leaf for zero-transcode wire
@@ -115,6 +117,12 @@ func OpenRawColumnStream(kind RawStreamKind, subKind uint8, rows int, raw []byte
 // dst with zero heap allocations. Rejects unknown kinds, row-count mismatches,
 // trailing bytes, width/overflow violations, and corrupt structural columns.
 func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uint8, rows int, raw []byte) error {
+	if dst == nil {
+		return ErrRawStreamInvalid
+	}
+	if dst.kind != RawStreamNone {
+		dst.Clear()
+	}
 	if rows < 0 || len(raw) == 0 {
 		return ErrRawStreamInvalid
 	}
@@ -122,27 +130,11 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 	if err != nil || v.encoded != len(raw) || v.count != rows {
 		return ErrRawStreamInvalid
 	}
+	return dst.admit(kind, subKind, v)
+}
+
+func (dst *RawStreamView) admit(kind RawStreamKind, subKind uint8, v compactStreamView) error {
 	switch kind {
-	case RawStreamFOR:
-		if v.kind != compactStreamFOR || subKind != 0 || v.width >= 64 || len(v.data) < 8 {
-			return ErrRawStreamInvalid
-		}
-		base := int64(binary.LittleEndian.Uint64(v.data))
-		if base > 0 && uint64(1)<<v.width-1 > uint64(1<<63-1)-uint64(base) {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamDelta:
-		if v.kind != compactStreamDelta || subKind != 0 {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamDeltaPack:
-		if v.kind != compactStreamDeltaPack || subKind != 0 {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamDictionary:
-		if v.kind != compactStreamDictionary || subKind != 0 || v.dictCount <= 0 {
-			return ErrRawStreamInvalid
-		}
 	case RawStreamStructural:
 		if v.kind != compactStreamStructural {
 			return ErrRawStreamInvalid
@@ -150,19 +142,8 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 		if err := dst.st.open(v.data, true); err != nil {
 			return ErrRawStreamInvalid
 		}
-		if dst.st.rows != rows || dst.st.kind == StructuralRaw || uint8(dst.st.kind) != subKind {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamPrefixInt:
-		if v.kind != compactStreamPrefixInt || subKind != 0 || !v.isBarePrefixInt() {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamRankAffine:
-		if v.kind != compactStreamRankAffine || subKind != 0 || !v.rankAffineIsNumber() || len(v.data) != 18 {
-			return ErrRawStreamInvalid
-		}
-	case RawStreamAlphabet:
-		if v.kind != compactStreamAlphabet || subKind != 0 {
+		if dst.st.rows != v.count || dst.st.kind == StructuralRaw || uint8(dst.st.kind) != subKind {
+			dst.st.resetMetadata()
 			return ErrRawStreamInvalid
 		}
 	case RawStreamCrossDelta:
@@ -174,11 +155,14 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 			return ErrRawStreamInvalid
 		}
 	default:
-		return ErrRawStreamInvalid
+		actual, sub, ok := v.classifyRaw()
+		if !ok || actual != kind || sub != subKind {
+			return ErrRawStreamInvalid
+		}
 	}
 	dst.kind = kind
 	dst.subKind = subKind
-	dst.rows = rows
+	dst.rows = v.count
 	dst.view = v
 	return nil
 }
@@ -189,17 +173,9 @@ func (r *RawStreamView) Clear() {
 	r.subKind = 0
 	r.rows = 0
 	r.view = compactStreamView{}
-	r.st.raw = nil
-	r.st.rawOff = rawOffsetIndex{}
-	r.st.rawData = nil
-	r.st.tsSuffix = nil
-	r.st.tsData = nil
-	r.st.uuidCaseBits = nil
-	r.st.uuidData = nil
-	r.st.ipData = nil
-	r.st.fsst.offsets = rawOffsetIndex{}
-	r.st.fsst.data = nil
-	r.st.alp = ALPView{}
+	if r.st.raw != nil {
+		r.st.resetMetadata()
+	}
 }
 
 // DecodeInts unpacks every int64 value of a FOR, Delta, or DeltaPack stream
@@ -477,19 +453,19 @@ func DecodeCrossDeltaIntsInto(dst []int64, r *RawStreamView, refVals []int64) ([
 	if n == 0 {
 		return dst, isDate, nil
 	}
-	if !decodeCrossDeltaIntsPooled(dst, r.view, refVals[:n], n) {
+	if !r.view.decodeCrossDeltaIntsPooled(dst, refVals[:n]) {
 		return nil, false, ErrRawStreamInvalid
 	}
 	return dst, isDate, nil
 }
 
-func decodeCrossDeltaIntsPooled(dst []int64, view compactStreamView, refVals []int64, n int) bool {
-	buf := vccUnpackPool.Get().(*[]int64)
-	if cap(*buf) < n {
-		*buf = make([]int64, n)
-	} else {
-		*buf = (*buf)[:n]
+func (view *compactStreamView) decodeCrossDeltaIntsPooled(dst, refVals []int64) bool {
+	n := len(dst)
+	if n > CompactPrimaryStripeMaxRows {
+		return view.decodeCrossDeltaBatchInto(dst, refVals, make([]int64, n))
 	}
+	buf := vccUnpackPool.Get()
+	*buf = (*buf)[:n]
 	ok := view.decodeCrossDeltaBatchInto(dst, refVals, *buf)
 	vccUnpackPool.Put(buf)
 	return ok
@@ -584,6 +560,9 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 	view *CompactPrimaryStripeView,
 	f *UnifiedProjectionFilter,
 ) (int, []RawColumnStream, bool) {
+	// The previous borrowed page can be released even if this extraction
+	// stops before opening any columns or returns a shorter projection.
+	w.streams = memlife.ResetSlice(w.streams, columnbatch.MaxBatchCols)
 	if view == nil || f == nil || view.shapeCount != 1 || len(view.overflow) != 0 || view.hasUnion || view.rows <= 0 {
 		return 0, nil, false
 	}
@@ -591,7 +570,7 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 	if !ok || entry.rows != view.rows {
 		return 0, nil, false
 	}
-	if w.filter != f || !bytesEqual(w.paths.ends, entry.template.ends) || !bytesEqual(w.paths.static, entry.template.static) {
+	if w.filter != f || !bytes.Equal(w.paths.ends, entry.template.ends) || !bytes.Equal(w.paths.static, entry.template.static) {
 		w.filter = f
 		w.paths.ends = append(w.paths.ends[:0], entry.template.ends...)
 		w.paths.static = append(w.paths.static[:0], entry.template.static...)
@@ -644,44 +623,47 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 		slice := entry.streamRaw[s : s+n : s+n]
 		st, ok := admittedCompactStream(slice)
 		if !ok {
+			clear(w.streams[:i])
 			return 0, nil, false
 		}
-		if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-			if len(st.data) < vccCrossFDHdrBytes {
-				return 0, nil, false
-			}
-			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-			if refHole >= p.hole || refHole >= vccMaxRefHoles {
-				return 0, nil, false
-			}
-			refCol := holeToCol[refHole]
-			if refCol < 0 || refCol >= 255 || refCol == i {
-				return 0, nil, false
-			}
-			kind := RawStreamCrossDelta
-			if st.kind == compactStreamCrossFD {
-				kind = RawStreamCrossFD
-			}
-			w.streams[i] = RawColumnStream{
-				Kind:    kind,
-				SubKind: uint8(refCol),
-				Rows:    view.rows,
-				Raw:     slice,
-			}
-			continue
-		}
-		kind, subKind, ok := st.classifyRaw()
+		w.streams[i], ok = st.rawColumn(slice, p.hole, i, &holeToCol)
 		if !ok {
+			clear(w.streams[:i])
 			return 0, nil, false
-		}
-		w.streams[i] = RawColumnStream{
-			Kind:    kind,
-			SubKind: subKind,
-			Rows:    view.rows,
-			Raw:     slice,
 		}
 	}
-	return view.rows, w.streams, true
+	return view.rows, w.streams[:len(w.streams):len(w.streams)], true
+}
+
+// rawColumn maps an earlier reference hole to its projected column index.
+// Unsupported streams and references outside this projection force fallback.
+func (v *compactStreamView) rawColumn(raw []byte, hole, col int, holeToCol *[vccMaxRefHoles]int) (RawColumnStream, bool) {
+	var kind RawStreamKind
+	var subKind uint8
+	if v.kind == compactStreamCrossDelta || v.kind == compactStreamCrossFD {
+		if len(v.data) < vccCrossFDHdrBytes {
+			return RawColumnStream{}, false
+		}
+		refHole := int(binary.LittleEndian.Uint16(v.data))
+		if refHole >= hole || refHole >= len(holeToCol) {
+			return RawColumnStream{}, false
+		}
+		ref := holeToCol[refHole]
+		if ref < 0 || ref >= 255 || ref == col {
+			return RawColumnStream{}, false
+		}
+		kind, subKind = RawStreamCrossDelta, uint8(ref)
+		if v.kind == compactStreamCrossFD {
+			kind = RawStreamCrossFD
+		}
+	} else {
+		var ok bool
+		kind, subKind, ok = v.classifyRaw()
+		if !ok {
+			return RawColumnStream{}, false
+		}
+	}
+	return RawColumnStream{Kind: kind, SubKind: subKind, Rows: v.count, Raw: raw}, true
 }
 
 // ExtractRawColumnStreamsByHoles extracts raw validated streams for explicit
@@ -699,6 +681,10 @@ func ExtractRawColumnStreamsByHoles(
 	if !ok || entry.rows <= 0 {
 		return dst[:0], false
 	}
+	return entry.extractRawColumns(holes, dst, view.shapeCount == 1)
+}
+
+func (entry *compactPrimaryShapeView) extractRawColumns(holes []int, dst []RawColumnStream, singleShape bool) ([]RawColumnStream, bool) {
 	maxHole := 0
 	for _, h := range holes {
 		if h < 0 || h >= entry.template.holes {
@@ -722,6 +708,7 @@ func ExtractRawColumnStreamsByHoles(
 	for h := 0; h <= maxHole; h++ {
 		st, ok := admittedCompactStream(raw)
 		if !ok || st.count != entry.rows {
+			clear(dst)
 			return dst[:0], false
 		}
 		slice := raw[:st.encoded:st.encoded]
@@ -729,59 +716,15 @@ func ExtractRawColumnStreamsByHoles(
 			if want != h {
 				continue
 			}
-			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-				if len(st.data) < vccCrossFDHdrBytes {
-					return dst[:0], false
-				}
-				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-				if refHole >= h || refHole >= vccMaxRefHoles {
-					return dst[:0], false
-				}
-				refCol := holeToCol[refHole]
-				if refCol < 0 || refCol >= 255 || refCol == i {
-					return dst[:0], false
-				}
-				kind := RawStreamCrossDelta
-				if st.kind == compactStreamCrossFD {
-					kind = RawStreamCrossFD
-				}
-				dst[i] = RawColumnStream{
-					Kind:    kind,
-					SubKind: uint8(refCol),
-					Rows:    entry.rows,
-					Raw:     slice,
-				}
-				continue
-			}
-			kind, subKind, ok := st.classifyRaw()
-			if !ok {
+			dst[i], ok = st.rawColumn(slice, h, i, &holeToCol)
+			if !ok || dst[i].Kind == RawStreamRankAffine && !singleShape {
+				clear(dst)
 				return dst[:0], false
-			}
-			if kind == RawStreamRankAffine && view.shapeCount != 1 {
-				return dst[:0], false
-			}
-			dst[i] = RawColumnStream{
-				Kind:    kind,
-				SubKind: subKind,
-				Rows:    entry.rows,
-				Raw:     slice,
 			}
 		}
 		raw = raw[st.encoded:]
 	}
 	return dst, true
-}
-
-func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // UUIDBytes returns row's raw 16-byte UUID directly without ASCII formatting.

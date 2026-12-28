@@ -5,9 +5,9 @@ import (
 	"errors"
 	"hash/crc32"
 	"math"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -74,23 +74,25 @@ type RANSScratch struct {
 
 const ransPoolMaxScratch = 1 << 20
 
-var ransScratchPool = sync.Pool{
-	New: func() any { return new(RANSScratch) },
+var ransScratchPool = memlife.NewPool(nil, (*RANSScratch).resetForPool)
+
+func (sc *RANSScratch) resetForPool() bool {
+	sc.revStream = memlife.ReuseCap(sc.revStream, ransPoolMaxScratch)
+	sc.work = memlife.ReuseBytes(sc.work, ransPoolMaxScratch)
+	sc.trial = memlife.ReuseBytes(sc.trial, ransPoolMaxScratch)
+	sc.cand = memlife.ReuseBytes(sc.cand, ransPoolMaxScratch)
+	return true
 }
 
 func (sc *RANSScratch) acquire() (*RANSScratch, bool) {
 	if sc != nil {
 		return sc, false
 	}
-	return ransScratchPool.Get().(*RANSScratch), true
+	return ransScratchPool.Get(), true
 }
 
 func (sc *RANSScratch) release(pooled bool) {
 	if !pooled {
-		return
-	}
-	if cap(sc.revStream) > ransPoolMaxScratch || cap(sc.work) > ransPoolMaxScratch ||
-		cap(sc.trial) > ransPoolMaxScratch || cap(sc.cand) > ransPoolMaxScratch {
 		return
 	}
 	ransScratchPool.Put(sc)

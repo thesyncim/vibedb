@@ -1,8 +1,9 @@
 package storeio
 
 import (
-	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -33,7 +34,10 @@ type pageCachePinSlot struct {
 // caches never hand out shard indices already cached on active Ps.
 var (
 	pageCacheShardIDs  [pageCacheShards]uint8
-	pageCacheShardPool sync.Pool
+	pageCacheShardPool = memlife.NewPool(func() *uint8 {
+		idx := pageCacheNextShard.Add(1) & (pageCacheShards - 1)
+		return &pageCacheShardIDs[idx]
+	}, nil)
 	pageCacheNextShard atomic.Uint32
 )
 
@@ -69,12 +73,7 @@ func (c *PageCache) acquirePinSlotSlow(target uint32) uint8 {
 }
 
 func (c *PageCache) acquirePinSlotPooled(target uint32) uint8 {
-	var slotIdx uint8
-	if p := pageCacheShardPool.Get(); p != nil {
-		slotIdx = *p.(*uint8)
-	} else {
-		slotIdx = uint8(pageCacheNextShard.Add(1) & (pageCacheShards - 1))
-	}
+	slotIdx := *pageCacheShardPool.Get()
 	if c.pinSlots[slotIdx].frame.CompareAndSwap(0, target) {
 		return slotIdx + 1
 	}

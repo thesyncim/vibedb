@@ -17,7 +17,7 @@ import (
 //   - TBI1 (numeric BSI1 bit-sliced indexes)
 //   - TDI1 (order-preserving VBD1 string dictionary BSI indexes)
 //   - TVC1 (VCC1 cross-column delta & FD dictionary folding)
-//   - VCS1 (table/column cardinality, histogram, MCV, and correlation stats)
+//   - VST1 (table/column cardinality, histogram, MCV, and correlation stats)
 //
 // Layout (little-endian):
 //
@@ -28,7 +28,7 @@ import (
 //	  primaryRoot.Length(u32) | primaryRoot.Kind(u8) | pad(3B) |
 //	  fileEnd(u64) | rowCount(u64)
 //	Section table (40 B = 5 * {offset u32, length u32}):
-//	  [0] VZM1, [1] TBI1, [2] TDI1, [3] TVC1, [4] VCS1
+//	  [0] VZM1, [1] TBI1, [2] TDI1, [3] TVC1, [4] VST1
 //	Payloads: contiguous sections matching table exactly (no gaps, no trailing bytes).
 //	Trailer: 4-byte Castagnoli CRC32C over header + table + payloads.
 const (
@@ -65,7 +65,7 @@ type VSB1Sections struct {
 	TBI1 []byte
 	TDI1 []byte
 	TVC1 []byte
-	VCS1 []byte
+	VCS1 []byte // VST1 statistics block
 }
 
 // VSB1View is a zero-copy validated view directly over VSB1 file/mmap bytes.
@@ -76,8 +76,8 @@ type VSB1View struct {
 	Verified bool
 }
 
-// OpenVCS1Stats validates and opens the embedded VCS1 stats section, if present.
-// Returns (false, nil) when the bundle carries no VCS1 section.
+// OpenVCS1Stats validates and opens the embedded VST1 stats section, if present.
+// Returns (false, nil) when the bundle carries no VST1 section.
 func (v *VSB1View) OpenVCS1Stats(dst *VCS1StatsView) (bool, error) {
 	if v == nil || !v.Verified || len(v.Sections.VCS1) == 0 {
 		return false, nil

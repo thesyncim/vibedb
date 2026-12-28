@@ -150,3 +150,38 @@ func TestCompactPrimaryScanFastSingleEntryDictNoPanic(t *testing.T) {
 		t.Fatalf("emitted %q, want %q", got, want)
 	}
 }
+
+func TestCompactPrimaryScanFastClearBorrowedAcrossShapes(t *testing.T) {
+	// Two streams per shape use the entire dense stream table. A sparse
+	// shape*16 slot index would overflow an eight-bit high-water mark.
+	var d CompactPrimaryScanDecoder
+	var f CompactPrimaryScanFast
+	v := CompactPrimaryStripeView{shapeCount: compactPrimaryScanShapes}
+	d.supported = true
+	d.dictionary[1], d.dictionary[2] = 1, 2
+	copy(d.fragments[:], "ab")
+	for i := range d.shapes {
+		d.shapes[i] = compactPrimaryScanShape{first: uint16(2 * i), holes: 2}
+	}
+	var data [compactPrimaryScanStreams]byte
+	for j := range d.streamView {
+		data[j] = byte(j)
+		d.streamView[j] = compactStreamView{kind: compactStreamDictionary, width: 1, data: data[j : j+1 : j+1]}
+		d.streamPlan[j].dictionaryCount = 2
+	}
+	f.prepare(&d, &v, 0)
+	if f.opsUsed != compactPrimaryScanStreams || f.extOpsUsed != compactPrimaryScanStreams {
+		t.Fatalf("fixed and extended high-water marks = %d, %d", f.opsUsed, f.extOpsUsed)
+	}
+	for i := range d.streamView {
+		if !bytes.Equal(f.fixedOps[i].data, data[i:i+1]) || !bytes.Equal(f.extOps[i].data, data[i:i+1]) {
+			t.Fatalf("stream %d resolved to the wrong descriptor", i)
+		}
+	}
+	f.ClearBorrowed()
+	for i := range f.fixedOps {
+		if f.fixedOps[i].data != nil || f.extOps[i].data != nil {
+			t.Fatalf("stream %d retained borrowed data", i)
+		}
+	}
+}

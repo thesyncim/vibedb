@@ -12,7 +12,6 @@ type scanSkeletonHole struct {
 	base   int64
 	step   int64
 	data   []byte
-	pad    uint8
 }
 
 const (
@@ -153,20 +152,18 @@ type scanCompiledPlan struct {
 
 // CompactPrimaryScanFast holds pre-rendered fixed-offset template skeletons,
 // packed dictionary offset+length tables, and extended hole descriptors
-// (prefixInt and alphabet) outside CompactPrimaryScanDecoder so the pinned
-// CompactPrimaryScanDecoder footprint stays unchanged (55,848 B). Callers pool
-// it alongside CompactPrimaryScanDecoder and invoke ClearBorrowed before
-// returning it.
+// (prefixInt and alphabet) outside CompactPrimaryScanDecoder. Callers pool
+// them together and invoke ClearBorrowed on both before returning them.
 type CompactPrimaryScanFast struct {
-	bucket          BucketID
 	generation      uint64
-	prepared        bool
-	keyArith        bool
 	maxRowBytes     int
 	fixedMask       uint64
 	extMask         uint64
 	extDynMask      uint64
+	bucket          BucketID
 	extCompiledMask uint16
+	prepared        bool
+	keyArith        bool
 	shapesUsed      uint8
 	compiledUsed    uint8
 	opsUsed         uint8
@@ -174,20 +171,20 @@ type CompactPrimaryScanFast struct {
 	extSeqUsed      uint8
 	skelLen         [scanSkeletonMaxShapes]uint16
 	skelOff         [scanSkeletonMaxShapes]uint16
-	fixedHoles      [scanSkeletonMaxShapes]uint8
-	extHoles        [scanSkeletonMaxShapes]uint8
 	extRefNeed      [scanSkeletonMaxShapes]uint16
-	shapeSeen       [compactPrimaryScanShapes]uint8
-	dictOL          [compactPrimaryScanDictionaryBounds]uint32
-	refInt          [vccMaxRefHoles]int64
-	refDict         [vccMaxRefHoles]uint32
-	skelBuf         [scanSkeletonBytes + 128]byte
-	bitsBuf         [scanBitsBytes + 8]byte
-	bitsUsed        int
-	fixedOps        [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanSkeletonHole
-	extOps          [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanExtHole
-	extState        [compactPrimaryScanStreams]scanExtStreamState
-	extCompiled     [scanCompiledMaxShapes]scanCompiledPlan
+	// Shapes share the decoder's dense stream indices. The high-water
+	// marks cover at most compactPrimaryScanStreams entries, even if a
+	// leaf has many shapes with just one hole each.
+	fixedOps    [compactPrimaryScanStreams]scanSkeletonHole
+	extOps      [compactPrimaryScanStreams]scanExtHole
+	extCompiled [scanCompiledMaxShapes]scanCompiledPlan
+	extState    [compactPrimaryScanStreams]scanExtStreamState
+	dictOL      [compactPrimaryScanDictionaryBounds]uint32
+	refInt      [vccMaxRefHoles]int64
+	refDict     [vccMaxRefHoles]uint32
+	bitsUsed    int
+	skelBuf     [scanSkeletonBytes + 128]byte
+	bitsBuf     [scanBitsBytes + 8]byte
 }
 
 // ClearBorrowed drops all borrowed slice views into a leaf page lease and
@@ -223,8 +220,6 @@ func (f *CompactPrimaryScanFast) ClearBorrowed() {
 	if f.shapesUsed != 0 {
 		clear(f.skelLen[:f.shapesUsed])
 		clear(f.skelOff[:f.shapesUsed])
-		clear(f.fixedHoles[:f.shapesUsed])
-		clear(f.extHoles[:f.shapesUsed])
 		clear(f.extRefNeed[:f.shapesUsed])
 		f.shapesUsed = 0
 	}
@@ -283,7 +278,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 		if holes > scanSkeletonMaxHoles || s >= 64 {
 			continue
 		}
-		opsBase := s * scanSkeletonMaxHoles
+		opsBase := int(meta.first)
 		if opsBase+holes > len(f.fixedOps) {
 			continue
 		}
@@ -396,7 +391,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						pos += copy(f.skelBuf[pos:], pfx)
 						hOps[h] = scanSkeletonHole{
 							off: uint16(pos - baseOff), width: width, kind: scanHoleRankAffine,
-							base: eOps[h].base, step: eOps[h].step, pad: 1,
+							base: eOps[h].base, step: eOps[h].step,
 						}
 						pos += 8
 						pos += copy(f.skelBuf[pos:], sfx)
@@ -478,7 +473,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 							pos += copy(f.skelBuf[pos:], pfx)
 							hOps[h] = scanSkeletonHole{
 								off: uint16(pos - baseOff), width: width, kind: scanExtPrefixIntLinear,
-								base: eOps[h].base, step: eOps[h].step, pad: 1,
+								base: eOps[h].base, step: eOps[h].step,
 							}
 							pos += 8
 							pos += copy(f.skelBuf[pos:], sfx)
@@ -615,7 +610,6 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					maxRow = estMax
 				}
 				copy(f.extOps[opsBase:opsBase+holes], eOps[:holes])
-				f.extHoles[s] = uint8(holes)
 				f.extRefNeed[s] = refNeed
 				if hasDyn {
 					f.extDynMask |= 1 << uint(s)
@@ -631,7 +625,6 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					pos += copy(f.skelBuf[pos:], tail)
 					f.skelOff[s] = uint16(baseOff)
 					f.skelLen[s] = uint16(pos - baseOff)
-					f.fixedHoles[s] = uint8(holes)
 					copy(f.fixedOps[opsBase:opsBase+holes], hOps[:holes])
 					if n := opsBase + holes; n > int(f.opsUsed) {
 						f.opsUsed = uint8(n)
@@ -701,7 +694,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 				pos += copy(f.skelBuf[pos:], op.prefix)
 				hOps[h] = scanSkeletonHole{
 					off: uint16(pos - baseOff), width: op.width, kind: scanHoleRankAffine,
-					base: op.base, step: op.step, pad: 1,
+					base: op.base, step: op.step,
 				}
 				pos += 8
 				pos += copy(f.skelBuf[pos:], op.suffix)
@@ -722,7 +715,6 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 				pos += copy(f.skelBuf[pos:], tail)
 				f.skelOff[s] = uint16(baseOff)
 				f.skelLen[s] = uint16(pos - baseOff)
-				f.fixedHoles[s] = uint8(holes)
 				copy(f.fixedOps[opsBase:opsBase+holes], hOps[:holes])
 				if n := opsBase + holes; n > int(f.opsUsed) {
 					f.opsUsed = uint8(n)

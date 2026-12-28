@@ -310,8 +310,7 @@ func (t *WriteTransaction) SetPublicationDescriptor(descriptor []byte) error {
 // exclusion implicit: the Store integration must hold its snapshot publication
 // gate across its final active-reader proof, cache replacement, and
 // PublishInline, and must restore every replacement if publication fails.
-func BeginHybridWriteTransaction(
-	committer *Committer,
+func (committer *Committer) BeginHybridWriteTransaction(
 	cache *PageCache,
 	maxPages, patchWriteCount int,
 	options WriteTransactionOptions,

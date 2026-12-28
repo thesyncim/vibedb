@@ -63,6 +63,9 @@ func buildTestVCS1Table(t testing.TB) ([]byte, VCS1StatsView) {
 
 func TestVCS1RoundTripAndAccuracy(t *testing.T) {
 	raw, view := buildTestVCS1Table(t)
+	if got := string(raw[:4]); got != "VST1" {
+		t.Fatalf("stats magic = %q, want VST1", got)
+	}
 	if view.RowCount != 10_000 || view.Generation != 7 || view.ColCount != 4 || view.CorrCount != 1 {
 		t.Fatalf("unexpected header: %+v", view)
 	}
@@ -136,7 +139,7 @@ func TestVCS1RoundTripAndAccuracy(t *testing.T) {
 		t.Fatalf("unexpected empty view: %+v", ev)
 	}
 
-	// Ensure embedding VCS1 inside VSB1's dedicated VCS1 section works seamlessly.
+	// VSB1 carries VST1 in its statistics section.
 	bundle, err := AppendVSB1Into(nil, VSB1Identity{Generation: 7, RowCount: 10_000}, VSB1Sections{VCS1: raw})
 	if err != nil {
 		t.Fatalf("AppendVSB1Into: %v", err)
@@ -202,6 +205,11 @@ func TestVCS1FailClosedCorruption(t *testing.T) {
 		crc := PageChecksum(b[:len(b)-vcs1CRCLen])
 		binary.LittleEndian.PutUint32(b[len(b)-vcs1CRCLen:], crc)
 		return b
+	}
+	copy(scratch, raw)
+	copy(scratch[:4], compactPrimaryMagic)
+	if err := OpenVCS1Into(resign(scratch), &view); err != ErrVCS1Corrupt {
+		t.Fatalf("stats with primary stripe magic: %v", err)
 	}
 	copy(scratch, raw)
 	scratch[5] = 1 // flags != 0
@@ -284,7 +292,7 @@ func TestVCS1WarmZeroAllocs(t *testing.T) {
 func FuzzVCS1Stats(f *testing.F) {
 	raw, _ := buildTestVCS1Table(f)
 	f.Add(raw)
-	f.Add([]byte("VCS1"))
+	f.Add([]byte("VST1"))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var view VCS1StatsView
