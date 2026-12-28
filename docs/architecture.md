@@ -109,12 +109,12 @@ before publishing the change.
    [checkpoint](durability.md) folds journaled changes back into the
    primary file.
 
-The durable store guarantees
-[logical failure atomicity](../store/durable/store_file_batch.go): a
-rejected batch leaves row contents unchanged, although a preparatory
-split can still publish a new page layout and advance the generation
-number. Consequently, a generation increment alone does not prove that
-a write committed.
+The durable store provides
+[logical failure-atomic publication](../store/durable/store_file_batch.go):
+a rejected batch leaves row contents unchanged, although a preparatory
+split can still publish a content-equivalent topology generation, so
+`Generation` may advance even when a batch fails. Consequently, a
+generation increment alone does not prove that a write committed.
 
 After a sync failure or lost reply,
 [resolve the outcome](durability.md#operator-rules) before retrying;

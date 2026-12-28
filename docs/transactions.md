@@ -476,8 +476,9 @@ and `durable.Database.Update`, and the
 [capability matrix](capabilities.md) lists supported index and
 durability combinations.
 
-`Table.Update` publishes rows and exact indexes atomically, though a
-preparatory split can publish a different page layout without altering
-row contents—so `Generation` can advance even when a batch fails.
+`Table.Update` provides logical failure-atomic publication for rows and
+exact indexes, though a preparatory split can publish a
+content-equivalent topology generation without altering row contents—so
+`Generation` may advance even when a batch fails.
 
 [SQL isolation tests](../sql/driver/isolation_test.go) · [Storage crash tests](../store/durable/store_database_txn_crash_test.go) · [Gateway sessions](../gateway/sql_session.go)
