@@ -115,9 +115,6 @@ ORDER BY c.id
 4	0
 
 # 7. Correlated scalar subquery in WHERE (orders strictly above customer average)
-# Known VibeDB planner gap: "a correlated aggregate projection changes empty-input
-# cardinality and needs an APPLY plan".
-skipif vibedb
 query II rowsort
 SELECT o.id, o.amount
 FROM sq_orders o
@@ -176,8 +173,6 @@ WHERE id IN (
 alice
 
 # 12. Scalar subquery in CASE
-# Known VibeDB gap: "a SELECT subquery cannot stand alone as a condition; use EXISTS (SELECT ...)".
-skipif vibedb
 query IT
 SELECT
     c.id,

@@ -256,6 +256,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "pg_table_is_visible", true
 		case equalFoldASCII(s, "pi"):
 			return "pi", true
+		case equalFoldASCII(s, "position"):
+			return "position", true
 		case equalFoldASCII(s, "pow"):
 			return "pow", true
 		case equalFoldASCII(s, "power"):
@@ -508,6 +510,31 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 	// Nested calls share a stack of pointers. Copy each finished argument
 	// list into the parser arena before restoring the parent frame.
 	state := p.scalarState()
+	if name == "position" {
+		if p.tok.kind == tokRParen {
+			return nil, p.errHere("POSITION requires arguments: POSITION(substring IN string)")
+		}
+		sub, err := p.parseScalarExpression(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword(kwIn, "IN in POSITION"); err != nil {
+			return nil, err
+		}
+		haystack, err := p.parseScalarExpression(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+			return nil, err
+		}
+		node := p.newScalar(ScalarFunc, head.pos)
+		node.Value = Operand{Kind: OperandString, Text: "strpos", Pos: head.pos}
+		node.Whens = state.whenRuns.allocDirty(2)
+		node.Whens[0] = ScalarWhen{Result: haystack, Pos: haystack.Pos}
+		node.Whens[1] = ScalarWhen{Result: sub, Pos: sub.Pos}
+		return node, nil
+	}
 	start := len(state.arguments)
 	defer func() {
 		clear(state.arguments[start:])
@@ -547,6 +574,38 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 					return nil, err
 				}
 				state.arguments = append(state.arguments, arg)
+			}
+			// Support SQL-standard SUBSTRING(str FROM start [FOR length]) and
+			// SUBSTRING(str FOR length) syntax.
+			if name == "substring" && len(state.arguments) == start+1 {
+				if p.acceptKeyword(kwFrom) {
+					startExpr, err := p.parseScalarExpression(ctx)
+					if err != nil {
+						return nil, err
+					}
+					state.arguments = append(state.arguments, startExpr)
+					if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR") {
+						p.advance()
+						forExpr, err := p.parseScalarExpression(ctx)
+						if err != nil {
+							return nil, err
+						}
+						state.arguments = append(state.arguments, forExpr)
+					}
+					break
+				}
+				if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR") {
+					p.advance()
+					one := p.newScalar(ScalarLiteral, p.tok.pos)
+					one.Value = Operand{Kind: OperandNumber, Text: "1", Pos: p.tok.pos}
+					state.arguments = append(state.arguments, one)
+					forExpr, err := p.parseScalarExpression(ctx)
+					if err != nil {
+						return nil, err
+					}
+					state.arguments = append(state.arguments, forExpr)
+					break
+				}
 			}
 			if p.tok.kind != tokComma {
 				break
