@@ -28,7 +28,6 @@ type HexPackFrame struct {
 	digitsTable string
 	dashMask    uint64 // bit i == 1 means decoded position i is '-'
 	rowCount    uint32
-	offsOff     uint32
 	dataOff     uint32
 	dataLen     uint32
 	fixedLen    uint16 // full decoded byte length when fixed-length
@@ -39,17 +38,14 @@ type HexPackFrame struct {
 // RowCount returns the number of encoded rows.
 func (h *HexPackFrame) RowCount() int { return int(h.rowCount) }
 
-func hexCharVal(b byte, upper bool) (byte, bool) {
-	if b >= '0' && b <= '9' {
-		return b - '0', true
+func countHexLen(fixedLen int, hasDash bool, dashMask uint64) int {
+	hexLen := 0
+	for i := range fixedLen {
+		if !hasDash || i >= 64 || (dashMask&(uint64(1)<<uint(i))) == 0 {
+			hexLen++
+		}
 	}
-	if !upper && b >= 'a' && b <= 'f' {
-		return b - 'a' + 10, true
-	}
-	if upper && b >= 'A' && b <= 'F' {
-		return b - 'A' + 10, true
-	}
-	return 0, false
+	return hexLen
 }
 
 // TryEncodeHexPackInto attempts exact 4-bit nibble packing for rows consisting
@@ -69,14 +65,10 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 		return dst[:0], false
 	}
 
-	// Detect case (lowercase vs uppercase) from the first hex letter seen.
-	upper := false
-	caseDecided := false
+	upper, caseDecided := false, false
 	fixedLen := len(rows[0])
-	allFixed := true
-	hasDash := false
+	allFixed, hasDash := true, false
 	var dashMask uint64
-
 	for ri, r := range rows {
 		if len(r) != fixedLen {
 			allFixed = false
@@ -93,13 +85,14 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 			}
 		}
 		for i, b := range r {
+			isDash := hasDash && allFixed && i < 64 && (dashMask&(uint64(1)<<uint(i))) != 0
 			if b == '-' {
-				if !allFixed || !hasDash || i >= 64 || (dashMask&(uint64(1)<<uint(i))) == 0 {
+				if !isDash {
 					return dst[:0], false
 				}
 				continue
 			}
-			if hasDash && allFixed && i < 64 && (dashMask&(uint64(1)<<uint(i))) != 0 {
+			if isDash {
 				return dst[:0], false
 			}
 			if b >= '0' && b <= '9' {
@@ -107,13 +100,11 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 			}
 			if !caseDecided {
 				if b >= 'a' && b <= 'f' {
-					upper = false
 					caseDecided = true
 					continue
 				}
 				if b >= 'A' && b <= 'F' {
-					upper = true
-					caseDecided = true
+					upper, caseDecided = true, true
 					continue
 				}
 				return dst[:0], false
@@ -134,28 +125,17 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 	if hasDash {
 		flags |= hxpFlagHasDash
 	}
-	var totalNibbles uint64
-	hexLen := 0
+	var totalNibbles, offsBytes uint64
 	if allFixed && fixedLen <= 65535 {
 		flags |= hxpFlagFixedLen
-		for i := range fixedLen {
-			if !hasDash || i >= 64 || (dashMask&(uint64(1)<<uint(i))) == 0 {
-				hexLen++
-			}
-		}
-		totalNibbles = uint64(n) * uint64(hexLen)
+		totalNibbles = uint64(n) * uint64(countHexLen(fixedLen, hasDash, dashMask))
 	} else {
+		offsBytes = (uint64(n) + 1) * 4
 		for _, r := range rows {
 			totalNibbles += uint64(len(r))
 		}
 	}
-
-	offsBytes := uint64(0)
-	if flags&hxpFlagFixedLen == 0 {
-		offsBytes = (uint64(n) + 1) * 4
-	}
-	dataBytes := (totalNibbles + 1) / 2
-	bodyLen := offsBytes + dataBytes
+	bodyLen := offsBytes + (totalNibbles+1)/2
 	total := uint64(hxpHdrLen) + bodyLen + uint64(frameCRCLen)
 	if total >= uint64(rawBytes) {
 		return dst[:0], false
@@ -164,38 +144,27 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 	out := growBytes(dst, int(total))
 	body := out[hxpHdrLen : hxpHdrLen+int(bodyLen)]
 	clear(body)
-
+	data := body[int(offsBytes):]
 	var wp uint64
-	if flags&hxpFlagFixedLen == 0 {
-		for i, r := range rows {
+	for i, r := range rows {
+		if offsBytes > 0 {
 			binary.LittleEndian.PutUint32(body[i*4:], uint32(wp))
-			for _, b := range r {
-				nib, _ := hexCharVal(b, upper)
-				if wp&1 == 0 {
-					body[int(offsBytes)+int(wp>>1)] |= nib << 4
-				} else {
-					body[int(offsBytes)+int(wp>>1)] |= nib
-				}
-				wp++
-			}
 		}
+		for j, b := range r {
+			if hasDash && j < 64 && (dashMask&(uint64(1)<<uint(j))) != 0 {
+				continue
+			}
+			nib, _ := hexCharVal(b, upper)
+			if wp&1 == 0 {
+				data[int(wp>>1)] |= nib << 4
+			} else {
+				data[int(wp>>1)] |= nib
+			}
+			wp++
+		}
+	}
+	if offsBytes > 0 {
 		binary.LittleEndian.PutUint32(body[n*4:], uint32(wp))
-	} else {
-		data := body[int(offsBytes):]
-		for _, r := range rows {
-			for i, b := range r {
-				if hasDash && i < 64 && (dashMask&(uint64(1)<<uint(i))) != 0 {
-					continue
-				}
-				nib, _ := hexCharVal(b, upper)
-				if wp&1 == 0 {
-					data[int(wp>>1)] |= nib << 4
-				} else {
-					data[int(wp>>1)] |= nib
-				}
-				wp++
-			}
-		}
 	}
 
 	copy(out[0:4], HexPackMagic)
@@ -236,31 +205,20 @@ func (dst *HexPackFrame) Open(data []byte) error {
 	if !ok {
 		return ErrHexPackCorrupt
 	}
-	*dst = HexPackFrame{
-		body:        body,
-		flags:       flags,
-		rowCount:    rowCount,
-		fixedLen:    fixedLen,
-		dashMask:    dashMask,
-		digitsTable: "0123456789abcdef",
-	}
+	digits := hexDigitsLower
 	if flags&hxpFlagUpper != 0 {
-		dst.digitsTable = "0123456789ABCDEF"
+		digits = hexDigitsUpper
+	}
+	*dst = HexPackFrame{
+		body: body, flags: flags, rowCount: rowCount,
+		fixedLen: fixedLen, dashMask: dashMask, digitsTable: digits,
 	}
 	if flags&hxpFlagFixedLen != 0 {
-		hexLen := 0
-		hasDash := flags&hxpFlagHasDash != 0
-		for i := range int(fixedLen) {
-			if !hasDash || i >= 64 || (dashMask&(uint64(1)<<uint(i))) == 0 {
-				hexLen++
-			}
-		}
+		hexLen := countHexLen(int(fixedLen), flags&hxpFlagHasDash != 0, dashMask)
 		dst.hexLen = uint16(hexLen)
-		need := (uint64(rowCount)*uint64(hexLen) + 1) / 2
-		if need != uint64(bodyLen) {
+		if (uint64(rowCount)*uint64(hexLen)+1)/2 != uint64(bodyLen) {
 			return ErrHexPackCorrupt
 		}
-		dst.dataOff = 0
 		dst.dataLen = bodyLen
 		return nil
 	}
@@ -268,7 +226,6 @@ func (dst *HexPackFrame) Open(data []byte) error {
 	if offsBytes > uint64(bodyLen) {
 		return ErrHexPackCorrupt
 	}
-	dst.offsOff = 0
 	dst.dataOff = uint32(offsBytes)
 	dst.dataLen = bodyLen - uint32(offsBytes)
 	lastNib := binary.LittleEndian.Uint32(body[int(rowCount)*4:])
@@ -283,25 +240,19 @@ func (h *HexPackFrame) DecodeAtInto(dst []byte, row int) ([]byte, error) {
 	if row < 0 || uint32(row) >= h.rowCount {
 		return dst[:0], ErrHexPackCorrupt
 	}
-	out := dst[:0]
 	data := h.body[h.dataOff : h.dataOff+h.dataLen]
 	digits := h.digitsTable
 	if h.flags&hxpFlagFixedLen != 0 {
 		start := uint64(row) * uint64(h.hexLen)
 		hasDash := h.flags&hxpFlagHasDash != 0
 		need := int(h.fixedLen)
-		if cap(out) < need {
-			out = make([]byte, need)
-		} else {
-			out = out[:need]
-		}
+		out := resizeScratch(dst[:0], need)
 		if !hasDash && start&1 == 0 {
 			byteStart := int(start >> 1)
 			pairs := need >> 1
 			for p := range pairs {
 				b := data[byteStart+p]
-				out[p*2] = digits[b>>4]
-				out[p*2+1] = digits[b&0x0f]
+				out[p*2], out[p*2+1] = digits[b>>4], digits[b&0x0f]
 			}
 			if need&1 != 0 {
 				out[need-1] = digits[data[byteStart+pairs]>>4]
@@ -324,25 +275,10 @@ func (h *HexPackFrame) DecodeAtInto(dst []byte, row int) ([]byte, error) {
 		}
 		return out, nil
 	}
-	lo := binary.LittleEndian.Uint32(h.body[int(h.offsOff)+row*4:])
-	hi := binary.LittleEndian.Uint32(h.body[int(h.offsOff)+(row+1)*4:])
+	lo := binary.LittleEndian.Uint32(h.body[row*4:])
+	hi := binary.LittleEndian.Uint32(h.body[(row+1)*4:])
 	if hi < lo || (uint64(hi)+1)/2 > uint64(h.dataLen) {
-		return out, ErrHexPackCorrupt
+		return dst[:0], ErrHexPackCorrupt
 	}
-	need := int(hi - lo)
-	if cap(out) < need {
-		out = make([]byte, need)
-	} else {
-		out = out[:need]
-	}
-	for i := range need {
-		nib := lo + uint32(i)
-		b := data[int(nib>>1)]
-		if nib&1 == 0 {
-			out[i] = digits[b>>4]
-		} else {
-			out[i] = digits[b&0x0f]
-		}
-	}
-	return out, nil
+	return appendDecodedHex(dst[:0], data, int(lo), int(hi-lo), digits), nil
 }

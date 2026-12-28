@@ -4,21 +4,21 @@ package pginput
 
 import (
 	"encoding/binary"
-	"simd/archsimd"
-	"unsafe"
-
 	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibejson/x/byteview"
+	"simd/archsimd"
 )
 
 func allBits01(s string) bool              { return allBits01NEON(s) }
 func allHexASCII(s string) bool            { return allHexASCIINEON(s) }
 func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialNEON(s) }
 
-func strPtr16(s string, i int) *[16]uint8 {
-	return (*[16]uint8)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), i))
+func loadU8x16(b []byte, i int) archsimd.Uint8x16 {
+	return archsimd.LoadUint8x16Array((*[16]uint8)(b[i:]))
 }
 
 func allBits01NEON(s string) bool {
+	b := byteview.Bytes(s)
 	n := len(s)
 	if n < 16 {
 		return allBits01Scalar(s)
@@ -27,10 +27,10 @@ func allBits01NEON(s string) bool {
 	vZero := archsimd.BroadcastUint8x16('0')
 	i := 0
 	for n-i >= 64 {
-		d0 := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Xor(vZero)
-		d1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16)).And(vMask).Xor(vZero)
-		d2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32)).And(vMask).Xor(vZero)
-		d3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48)).And(vMask).Xor(vZero)
+		d0 := loadU8x16(b, i).And(vMask).Xor(vZero)
+		d1 := loadU8x16(b, i+16).And(vMask).Xor(vZero)
+		d2 := loadU8x16(b, i+32).And(vMask).Xor(vZero)
+		d3 := loadU8x16(b, i+48).And(vMask).Xor(vZero)
 		w := d0.Or(d1).Or(d2).Or(d3).ReshapeToUint64s()
 		if w.GetElem(0)|w.GetElem(1) != 0 {
 			return false
@@ -38,7 +38,7 @@ func allBits01NEON(s string) bool {
 		i += 64
 	}
 	for n-i >= 16 {
-		d := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Xor(vZero).ReshapeToUint64s()
+		d := loadU8x16(b, i).And(vMask).Xor(vZero).ReshapeToUint64s()
 		if d.GetElem(0)|d.GetElem(1) != 0 {
 			return false
 		}
@@ -48,6 +48,7 @@ func allBits01NEON(s string) bool {
 }
 
 func allHexASCIINEON(s string) bool {
+	b := byteview.Bytes(s)
 	n := len(s)
 	if n < 16 {
 		return allHexASCIIScalar(s)
@@ -59,10 +60,10 @@ func allHexASCIINEON(s string) bool {
 	vSix := archsimd.BroadcastUint8x16(6)
 	i := 0
 	for n-i >= 64 {
-		v0 := archsimd.LoadUint8x16Array(strPtr16(s, i))
-		v1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16))
-		v2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32))
-		v3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48))
+		v0 := loadU8x16(b, i)
+		v1 := loadU8x16(b, i+16)
+		v2 := loadU8x16(b, i+32)
+		v3 := loadU8x16(b, i+48)
 		m0 := v0.Sub(vZero).Less(vTen).Or(v0.Or(vCase).Sub(vA).Less(vSix))
 		m1 := v1.Sub(vZero).Less(vTen).Or(v1.Or(vCase).Sub(vA).Less(vSix))
 		m2 := v2.Sub(vZero).Less(vTen).Or(v2.Or(vCase).Sub(vA).Less(vSix))
@@ -73,7 +74,7 @@ func allHexASCIINEON(s string) bool {
 		i += 64
 	}
 	for n-i >= 16 {
-		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		v := loadU8x16(b, i)
 		m := v.Sub(vZero).Less(vTen).Or(v.Or(vCase).Sub(vA).Less(vSix))
 		if m.ToInt8x16().ToBits().ReduceMin() != 0xff {
 			return false
@@ -86,6 +87,7 @@ func allHexASCIINEON(s string) bool {
 // Keep the vector loads on the string. Converting to []byte for a SIMD
 // array load copies the whole input, even when the slice does not escape.
 func findQuoteOrSlash(s string) int {
+	b := byteview.Bytes(s)
 	n := len(s)
 	if n < 16 {
 		return textscan.FindEitherScalar([]byte(s), '"', '\\')
@@ -94,10 +96,10 @@ func findQuoteOrSlash(s string) int {
 	vSlash := archsimd.BroadcastUint8x16('\\')
 	i := 0
 	for n-i >= 64 {
-		v0 := archsimd.LoadUint8x16Array(strPtr16(s, i))
-		v1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16))
-		v2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32))
-		v3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48))
+		v0 := loadU8x16(b, i)
+		v1 := loadU8x16(b, i+16)
+		v2 := loadU8x16(b, i+32)
+		v3 := loadU8x16(b, i+48)
 		m0 := v0.Equal(vQuote).Or(v0.Equal(vSlash))
 		m1 := v1.Equal(vQuote).Or(v1.Equal(vSlash))
 		m2 := v2.Equal(vQuote).Or(v2.Equal(vSlash))
@@ -118,7 +120,7 @@ func findQuoteOrSlash(s string) int {
 		i += 64
 	}
 	for n-i >= 16 {
-		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		v := loadU8x16(b, i)
 		m := v.Equal(vQuote).Or(v.Equal(vSlash))
 		if p := textscan.MaskFirstByte(m); p >= 0 {
 			return i + p
@@ -132,6 +134,7 @@ func findQuoteOrSlash(s string) int {
 }
 
 func findJSONBOutsideSpecialNEON(s string) int {
+	b := byteview.Bytes(s)
 	n := len(s)
 	if n < 16 {
 		return findJSONBOutsideSpecialScalar(s)
@@ -142,10 +145,10 @@ func findJSONBOutsideSpecialNEON(s string) int {
 	vTen := archsimd.BroadcastUint8x16(10)
 	i := 0
 	for n-i >= 64 {
-		v0 := archsimd.LoadUint8x16Array(strPtr16(s, i))
-		v1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16))
-		v2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32))
-		v3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48))
+		v0 := loadU8x16(b, i)
+		v1 := loadU8x16(b, i+16)
+		v2 := loadU8x16(b, i+32)
+		v3 := loadU8x16(b, i+48)
 		m0 := v0.Equal(vQuote).Or(v0.Equal(vDash)).Or(v0.Sub(vZero).Less(vTen))
 		m1 := v1.Equal(vQuote).Or(v1.Equal(vDash)).Or(v1.Sub(vZero).Less(vTen))
 		m2 := v2.Equal(vQuote).Or(v2.Equal(vDash)).Or(v2.Sub(vZero).Less(vTen))
@@ -166,7 +169,7 @@ func findJSONBOutsideSpecialNEON(s string) int {
 		i += 64
 	}
 	for n-i >= 16 {
-		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		v := loadU8x16(b, i)
 		m := v.Equal(vQuote).Or(v.Equal(vDash)).Or(v.Sub(vZero).Less(vTen))
 		if p := textscan.MaskFirstByte(m); p >= 0 {
 			return i + p
@@ -180,6 +183,7 @@ func findJSONBOutsideSpecialNEON(s string) int {
 }
 
 func foldHex(out []byte, s string) bool {
+	b := byteview.Bytes(s)
 	zero, ten := archsimd.BroadcastUint8x16('0'), archsimd.BroadcastUint8x16(10)
 	a, six := archsimd.BroadcastUint8x16('a'), archsimd.BroadcastUint8x16(6)
 	bit := archsimd.BroadcastUint8x16(0x20)
@@ -187,16 +191,16 @@ func foldHex(out []byte, s string) bool {
 	// Combine four validity masks before crossing back to scalar code.
 	for len(s)-i >= 64 {
 		block := out[i : i+64 : i+64]
-		v0 := archsimd.LoadUint8x16Array(strPtr16(s, i+0))
+		v0 := loadU8x16(b, i+0)
 		f0 := v0.Or(bit)
 		m0 := v0.Sub(zero).Less(ten).Or(f0.Sub(a).Less(six))
-		v1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16))
+		v1 := loadU8x16(b, i+16)
 		f1 := v1.Or(bit)
 		m1 := v1.Sub(zero).Less(ten).Or(f1.Sub(a).Less(six))
-		v2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32))
+		v2 := loadU8x16(b, i+32)
 		f2 := v2.Or(bit)
 		m2 := v2.Sub(zero).Less(ten).Or(f2.Sub(a).Less(six))
-		v3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48))
+		v3 := loadU8x16(b, i+48)
 		f3 := v3.Or(bit)
 		m3 := v3.Sub(zero).Less(ten).Or(f3.Sub(a).Less(six))
 		if m0.And(m1).And(m2.And(m3)).ToInt8x16().ToBits().ReduceMin() != 255 {
@@ -209,7 +213,7 @@ func foldHex(out []byte, s string) bool {
 		i += 64
 	}
 	for len(s)-i >= 16 {
-		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		v := loadU8x16(b, i)
 		folded := v.Or(bit)
 		if v.Sub(zero).Less(ten).Or(folded.Sub(a).Less(six)).ToInt8x16().ToBits().ReduceMin() != 255 {
 			return false
@@ -223,12 +227,13 @@ func foldHex(out []byte, s string) bool {
 // Only the prefix before a backslash is committed. The escape decoder
 // overwrites speculative digits in the remaining output space.
 func expandHex(out []byte, s string) (int, int) {
-	table := archsimd.LoadUint8x16Array(strPtr16(lowerHex, 0))
+	b := byteview.Bytes(s)
+	table := archsimd.LoadUint8x16Array((*[16]uint8)(byteview.Bytes(lowerHex)))
 	mask := archsimd.BroadcastUint8x16(15)
 	slash := archsimd.BroadcastUint8x16('\\')
 	i, j := 0, 0
 	for len(s)-i >= 16 && len(out)-j >= 32 {
-		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		v := loadU8x16(b, i)
 		hi := table.LookupOrZero(v.ShiftAllRight(4))
 		lo := table.LookupOrZero(v.And(mask))
 		hi.InterleaveLo(lo).Store(out[j:])

@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"slices"
 )
 
 const (
@@ -126,7 +125,6 @@ func isDelim(b byte) bool {
 	return false
 }
 
-func isDigit(b byte) bool    { return b >= '0' && b <= '9' }
 func isLowerHex(b byte) bool { return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
 
 func tokenizeRow(row []byte, dst []rawTok) ([]rawTok, bool) {
@@ -186,7 +184,7 @@ func isCanonicalUint64(b []byte) bool {
 		return false
 	}
 	for _, c := range b {
-		if !isDigit(c) {
+		if c < '0' || c > '9' {
 			return false
 		}
 	}
@@ -279,81 +277,54 @@ func (sc *ShredEncodeScratch) reset(n int) {
 	}
 	sc.sigNext = sc.sigNext[:0]
 	sc.sigHash = sc.sigHash[:0]
-	if cap(sc.rowTID) < n {
-		sc.rowTID = make([]uint32, n)
-	} else {
-		sc.rowTID = sc.rowTID[:n]
-	}
-	if cap(sc.rowLocal) < n {
-		sc.rowLocal = make([]uint32, n)
-	} else {
-		sc.rowLocal = sc.rowLocal[:n]
-	}
+	sc.rowTID = resizeScratch(sc.rowTID, n)
+	sc.rowLocal = resizeScratch(sc.rowLocal, n)
 	sc.fbRows = sc.fbRows[:0]
 	sc.body = sc.body[:0]
 }
 
 func (sc *ShredEncodeScratch) insertSig(tid int, sig uint64) {
 	if tid*2 >= len(sc.sigHead) {
-		newCap := len(sc.sigHead) * 2
-		if cap(sc.sigHead) < newCap {
-			sc.sigHead = make([]int32, newCap)
-		} else {
-			sc.sigHead = sc.sigHead[:newCap]
-		}
+		sc.sigHead = resizeScratch(sc.sigHead, len(sc.sigHead)*2)
 		for i := range sc.sigHead {
 			sc.sigHead[i] = -1
 		}
-		mask := uint64(newCap - 1)
+		mask := uint64(len(sc.sigHead) - 1)
 		for i := range tid {
 			b := sc.sigHash[i] & mask
-			sc.sigNext[i] = sc.sigHead[b]
-			sc.sigHead[b] = int32(i)
+			sc.sigNext[i], sc.sigHead[b] = sc.sigHead[b], int32(i)
 		}
 	}
 	sc.sigHash = append(sc.sigHash, sig)
 	sc.sigNext = append(sc.sigNext, -1)
 	b := sig & (uint64(len(sc.sigHead)) - 1)
-	sc.sigNext[tid] = sc.sigHead[b]
-	sc.sigHead[b] = int32(tid)
+	sc.sigNext[tid], sc.sigHead[b] = sc.sigHead[b], int32(tid)
 }
 
 func (sc *ShredEncodeScratch) allocTemplate(segCount int) *buildTemplate {
-	idx := len(sc.templates)
-	if idx < cap(sc.templates) {
+	if idx := len(sc.templates); idx < cap(sc.templates) {
 		sc.templates = sc.templates[:idx+1]
 	} else {
 		sc.templates = append(sc.templates, buildTemplate{})
 	}
-	bt := &sc.templates[idx]
+	bt := &sc.templates[len(sc.templates)-1]
 	bt.rows = 0
-	if cap(bt.segs) < segCount {
-		bt.segs = make([]shredSegDesc, segCount)
-	} else {
-		bt.segs = bt.segs[:segCount]
-	}
-	// Reset var column slices in place to retain backing capacities across calls.
+	bt.segs = resizeScratch(bt.segs, segCount)
 	for i := range bt.vars {
-		bt.vars[i].ints = bt.vars[i].ints[:0]
-		bt.vars[i].hexBytes = bt.vars[i].hexBytes[:0]
-		bt.vars[i].rawBytes = bt.vars[i].rawBytes[:0]
+		bt.vars[i].ints, bt.vars[i].hexBytes, bt.vars[i].rawBytes = bt.vars[i].ints[:0], bt.vars[i].hexBytes[:0], bt.vars[i].rawBytes[:0]
 	}
 	bt.vars = bt.vars[:0]
 	return bt
 }
 
 func (sc *ShredEncodeScratch) pushVar(bt *buildTemplate, kind uint8) {
-	idx := len(bt.vars)
-	if idx < cap(bt.vars) {
+	if idx := len(bt.vars); idx < cap(bt.vars) {
 		bt.vars = bt.vars[:idx+1]
 	} else {
 		bt.vars = append(bt.vars, buildVarCol{})
 	}
-	vc := &bt.vars[idx]
-	vc.kind = kind
-	vc.ints = vc.ints[:0]
-	vc.hexBytes = vc.hexBytes[:0]
-	vc.rawBytes = vc.rawBytes[:0]
+	vc := &bt.vars[len(bt.vars)-1]
+	vc.kind, vc.ints, vc.hexBytes, vc.rawBytes = kind, vc.ints[:0], vc.hexBytes[:0], vc.rawBytes[:0]
 }
 
 // MarshalShredInto encodes rows into a GSH1 frame appended to dst[:0], choosing
@@ -383,21 +354,10 @@ func MarshalShredWithScratchInto(dst []byte, rows [][]byte, sc *ShredEncodeScrat
 
 func encodeRawFrameInto(dst []byte, rows [][]byte) []byte {
 	n := len(rows)
-	dataLen := 0
-	for _, r := range rows {
-		dataLen += len(r)
-	}
-	bodyLen := (n+1)*4 + dataLen
-	total := shredHdrLen + bodyLen + frameCRCLen
-	out := growBytes(dst, total)
-	body := out[shredHdrLen : shredHdrLen+bodyLen]
-	off := 0
-	for i, r := range rows {
-		binary.LittleEndian.PutUint32(body[i*4:], uint32(off))
-		copy(body[(n+1)*4+off:], r)
-		off += len(r)
-	}
-	binary.LittleEndian.PutUint32(body[n*4:], uint32(off))
+	raw := encodeRawBytesInto(nil, rows)
+	bodyLen := len(raw)
+	out := growBytes(dst, shredHdrLen+bodyLen+frameCRCLen)
+	copy(out[shredHdrLen:], raw)
 	writeShredHeaderAndCRCs(out, shredModeRaw, 0, uint32(n), 0, 0, uint32(bodyLen))
 	return out
 }
@@ -501,46 +461,28 @@ func (sc *ShredEncodeScratch) encodeCandidate(rows [][]byte) []byte {
 	}
 	fbCode := uint32(len(templates))
 
-	// Serialize body into reusable buffer.
-	body := sc.body[:0]
-	body = append(body, localBits)
-	// Template descriptors.
-	tplCount := len(templates)
-	segCountTotal := 0
-	varCountTotal := 0
+	tplCount, segCountTotal, varCountTotal := len(templates), 0, 0
 	for i := range templates {
-		segCountTotal += len(templates[i].segs)
-		varCountTotal += len(templates[i].vars)
+		segCountTotal, varCountTotal = segCountTotal+len(templates[i].segs), varCountTotal+len(templates[i].vars)
 	}
-	body = appendU32LE(body, uint32(len(litArena)))
+	body := appendU32LE(append(sc.body[:0], localBits), uint32(len(litArena)))
 	body = append(body, litArena...)
 	body = appendU32LE(body, uint32(segCountTotal))
 	for ti := range templates {
 		for _, sd := range templates[ti].segs {
-			body = append(body, sd.kind, 0)
-			body = appendU16LE(body, sd.varIdx)
-			body = appendU32LE(body, sd.litOff)
-			body = appendU32LE(body, sd.litLen)
+			body = appendU32LE(appendU32LE(appendU16LE(append(body, sd.kind, 0), sd.varIdx), sd.litOff), sd.litLen)
 		}
 	}
-	// Template metadata table (20 B each).
-	sOff, vOff := uint32(0), uint32(0)
+	var sOff, vOff uint32
 	for ti := range templates {
 		bt := &templates[ti]
-		body = appendU32LE(body, sOff)
-		body = appendU16LE(body, uint16(len(bt.segs)))
-		body = appendU16LE(body, uint16(len(bt.vars)))
-		body = appendU32LE(body, bt.rows)
-		body = appendU32LE(body, vOff)
-		sOff += uint32(len(bt.segs))
-		vOff += uint32(len(bt.vars))
+		body = appendU32LE(appendU32LE(appendU16LE(appendU16LE(appendU32LE(body, sOff), uint16(len(bt.segs))), uint16(len(bt.vars))), bt.rows), vOff)
+		sOff, vOff = sOff+uint32(len(bt.segs)), vOff+uint32(len(bt.vars))
 	}
-	// Reserve variable metadata table (28 B each), filled once payloads appended.
+	// Serialize directory & variable metadata compactly.
 	varMetaPos := len(body)
 	body = growBytes(body, varMetaPos+varCountTotal*28)
-	body = body[:varMetaPos+varCountTotal*28]
-	// Pack row template IDs and local indices.
-	sc.tidPacked = slices.Grow(sc.tidPacked[:0], n)[:n]
+	sc.tidPacked = resizeScratch(sc.tidPacked, n)
 	for i, tid := range rowTID {
 		if tid == shredFallbackTID {
 			sc.tidPacked[i] = uint64(fbCode)
@@ -550,7 +492,7 @@ func (sc *ShredEncodeScratch) encodeCandidate(rows [][]byte) []byte {
 	}
 	body = appendPackedU64(body, sc.tidPacked, tidBits)
 	if localBits > 0 {
-		sc.locPacked = slices.Grow(sc.locPacked[:0], n)[:n]
+		sc.locPacked = resizeScratch(sc.locPacked, n)
 		for i, loc := range rowLocal {
 			sc.locPacked[i] = uint64(loc)
 		}
@@ -573,106 +515,8 @@ func (sc *ShredEncodeScratch) encodeCandidate(rows [][]byte) []byte {
 	for ti := range templates {
 		bt := &templates[ti]
 		for vi := range bt.vars {
-			vc := &bt.vars[vi]
 			var vm shredVarMeta
-			vm.kind = vc.kind
-			switch vc.kind {
-			case segVarInt:
-				vm.count = uint32(len(vc.ints))
-				if vm.count > 0 {
-					mn, mx := vc.ints[0], vc.ints[0]
-					for _, v := range vc.ints[1:] {
-						if v < mn {
-							mn = v
-						}
-						if v > mx {
-							mx = v
-						}
-					}
-					vm.minVal = mn
-					vm.bitWidth = uint8(bits.Len64(mx - mn))
-					vm.dataOff = uint32(len(body))
-					sc.deltas = slices.Grow(sc.deltas[:0], len(vc.ints))[:len(vc.ints)]
-					for i, v := range vc.ints {
-						sc.deltas[i] = v - mn
-					}
-					body = appendPackedU64(body, sc.deltas, vm.bitWidth)
-					vm.dataLen = uint32(len(body)) - vm.dataOff
-				}
-			case segVarHex:
-				vm.count = uint32(len(vc.hexBytes))
-				if vm.count > 0 {
-					same := true
-					l0 := len(vc.hexBytes[0])
-					for _, hb := range vc.hexBytes[1:] {
-						if len(hb) != l0 {
-							same = false
-							break
-						}
-					}
-					if same && l0 > 0 && l0 <= 65535 {
-						vm.fixedLen = uint16(l0)
-					} else {
-						vm.auxOff = uint32(len(body))
-						var o uint32
-						for _, hb := range vc.hexBytes {
-							body = appendU32LE(body, o)
-							o += uint32((len(hb) + 1) / 2)
-						}
-						body = appendU32LE(body, o)
-						vm.auxLen = uint32(len(body)) - vm.auxOff
-					}
-					vm.dataOff = uint32(len(body))
-					if vm.fixedLen > 0 {
-						for _, hb := range vc.hexBytes {
-							body = appendPackedHex(body, hb)
-						}
-					} else {
-						// Pack variable-length hex strings into one contiguous nibble stream
-						// indexed by exact character offsets stored in auxOff (O(1), zero pad).
-						var nibblePos uint64
-						pos := vm.auxOff
-						start := len(body)
-						for _, hb := range vc.hexBytes {
-							binary.LittleEndian.PutUint32(body[pos:], uint32(nibblePos))
-							pos += 4
-							nibblePos += uint64(len(hb))
-						}
-						binary.LittleEndian.PutUint32(body[pos:], uint32(nibblePos))
-						nb := int((nibblePos + 1) / 2)
-						body = growBytes(body, start+nb)
-						clear(body[start : start+nb])
-						var wp uint64
-						for _, hb := range vc.hexBytes {
-							for _, ch := range hb {
-								nib := hexNibble(ch)
-								if wp&1 == 0 {
-									body[start+int(wp>>1)] |= nib << 4
-								} else {
-									body[start+int(wp>>1)] |= nib
-								}
-								wp++
-							}
-						}
-					}
-					vm.dataLen = uint32(len(body)) - vm.dataOff
-				}
-			default:
-				vm.count = uint32(len(vc.rawBytes))
-				vm.auxOff = uint32(len(body))
-				var o uint32
-				for _, rb := range vc.rawBytes {
-					body = appendU32LE(body, o)
-					o += uint32(len(rb))
-				}
-				body = appendU32LE(body, o)
-				vm.auxLen = uint32(len(body)) - vm.auxOff
-				vm.dataOff = uint32(len(body))
-				for _, rb := range vc.rawBytes {
-					body = append(body, rb...)
-				}
-				vm.dataLen = uint32(len(body)) - vm.dataOff
-			}
+			body, vm = sc.encodeVarPayload(body, &bt.vars[vi])
 			p := varMetaPos + vIdx*28
 			body[p], body[p+1] = vm.kind, vm.bitWidth
 			binary.LittleEndian.PutUint16(body[p+2:], vm.fixedLen)
@@ -693,6 +537,85 @@ func (sc *ShredEncodeScratch) encodeCandidate(rows [][]byte) []byte {
 	return out
 }
 
+func (sc *ShredEncodeScratch) encodeVarPayload(body []byte, vc *buildVarCol) ([]byte, shredVarMeta) {
+	vm := shredVarMeta{kind: vc.kind}
+	switch vc.kind {
+	case segVarInt:
+		vm.count = uint32(len(vc.ints))
+		if vm.count == 0 {
+			return body, vm
+		}
+		mn, mx := vc.ints[0], vc.ints[0]
+		for _, v := range vc.ints[1:] {
+			mn, mx = min(mn, v), max(mx, v)
+		}
+		vm.minVal, vm.bitWidth, vm.dataOff = mn, uint8(bits.Len64(mx-mn)), uint32(len(body))
+		sc.deltas = resizeScratch(sc.deltas, len(vc.ints))
+		for i, v := range vc.ints {
+			sc.deltas[i] = v - mn
+		}
+		body = appendPackedU64(body, sc.deltas, vm.bitWidth)
+		vm.dataLen = uint32(len(body)) - vm.dataOff
+	case segVarHex:
+		vm.count = uint32(len(vc.hexBytes))
+		if vm.count == 0 {
+			return body, vm
+		}
+		same, l0 := true, len(vc.hexBytes[0])
+		for _, hb := range vc.hexBytes[1:] {
+			if len(hb) != l0 {
+				same = false
+				break
+			}
+		}
+		if same && l0 > 0 && l0 <= 65535 {
+			vm.fixedLen, vm.dataOff = uint16(l0), uint32(len(body))
+			for _, hb := range vc.hexBytes {
+				body = appendPackedHex(body, hb)
+			}
+		} else {
+			vm.auxOff = uint32(len(body))
+			var nibblePos uint64
+			for _, hb := range vc.hexBytes {
+				body = appendU32LE(body, uint32(nibblePos))
+				nibblePos += uint64(len(hb))
+			}
+			body = appendU32LE(body, uint32(nibblePos))
+			vm.auxLen, vm.dataOff = uint32(len(body))-vm.auxOff, uint32(len(body))
+			start, nb := len(body), int((nibblePos+1)/2)
+			body = growBytes(body, start+nb)
+			clear(body[start : start+nb])
+			var wp uint64
+			for _, hb := range vc.hexBytes {
+				for _, ch := range hb {
+					nib := hexNibble(ch)
+					if wp&1 == 0 {
+						body[start+int(wp>>1)] |= nib << 4
+					} else {
+						body[start+int(wp>>1)] |= nib
+					}
+					wp++
+				}
+			}
+		}
+		vm.dataLen = uint32(len(body)) - vm.dataOff
+	default:
+		vm.count, vm.auxOff = uint32(len(vc.rawBytes)), uint32(len(body))
+		var o uint32
+		for _, rb := range vc.rawBytes {
+			body = appendU32LE(body, o)
+			o += uint32(len(rb))
+		}
+		body = appendU32LE(body, o)
+		vm.auxLen, vm.dataOff = uint32(len(body))-vm.auxOff, uint32(len(body))
+		for _, rb := range vc.rawBytes {
+			body = append(body, rb...)
+		}
+		vm.dataLen = uint32(len(body)) - vm.dataOff
+	}
+	return body, vm
+}
+
 func (bt *buildTemplate) match(litArena, row []byte, toks []rawTok) bool {
 	if len(bt.segs) != len(toks) {
 		return false
@@ -701,10 +624,8 @@ func (bt *buildTemplate) match(litArena, row []byte, toks []rawTok) bool {
 		if sd.kind != toks[i].kind {
 			return false
 		}
-		if sd.kind == segLit {
-			if !bytes.Equal(litArena[sd.litOff:sd.litOff+sd.litLen], row[toks[i].off:toks[i].end]) {
-				return false
-			}
+		if sd.kind == segLit && !bytes.Equal(litArena[sd.litOff:sd.litOff+sd.litLen], row[toks[i].off:toks[i].end]) {
+			return false
 		}
 	}
 	return true

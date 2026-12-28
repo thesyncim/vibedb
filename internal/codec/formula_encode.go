@@ -67,15 +67,11 @@ func EncodeFormulaInto(dst []byte, cols []FormulaColumn, sc *FormulaScratch) ([]
 		off := uint32(len(sc.bodyBuf))
 		sc.bodyBuf = append(sc.bodyBuf, payload...)
 		de := sc.bodyBuf[c*frlDirLen : (c+1)*frlDirLen]
-		de[0] = byte(cols[c].Kind)
-		de[1] = byte(op)
-		de[2] = colA
-		de[3] = colB
+		de[0], de[1], de[2], de[3] = byte(cols[c].Kind), byte(op), colA, colB
 		binary.LittleEndian.PutUint32(de[4:8], off)
 		binary.LittleEndian.PutUint32(de[8:12], uint32(len(payload)))
 		binary.LittleEndian.PutUint64(de[12:20], uint64(paramA))
 		binary.LittleEndian.PutUint32(de[20:24], uint32(paramB))
-
 		ma, mb := -1, -1
 		if colA != frlNoCol {
 			ma = int(colA)
@@ -83,15 +79,7 @@ func EncodeFormulaInto(dst []byte, cols []FormulaColumn, sc *FormulaScratch) ([]
 		if colB != frlNoCol {
 			mb = int(colB)
 		}
-		metas[c] = FormulaColMeta{
-			Kind:   cols[c].Kind,
-			Op:     op,
-			ColA:   ma,
-			ColB:   mb,
-			Bytes:  len(payload),
-			ParamA: paramA,
-			ParamB: paramB,
-		}
+		metas[c] = FormulaColMeta{Kind: cols[c].Kind, Op: op, ColA: ma, ColB: mb, Bytes: len(payload), ParamA: paramA, ParamB: paramB}
 	}
 
 	bodyLen := len(sc.bodyBuf)
@@ -115,11 +103,7 @@ func (sc *FormulaScratch) encodeIntCol(cols []FormulaColumn, colIdx, rows int) (
 		return OpIntRaw, frlNoCol, frlNoCol, 0, 0, nil
 	}
 	// Baseline: raw LE int64.
-	rawLen := rows * 8
-	sc.rawBuf = slices.Grow(sc.rawBuf[:0], rawLen)[:rawLen]
-	for i, v := range vals {
-		binary.LittleEndian.PutUint64(sc.rawBuf[i*8:], uint64(v))
-	}
+	sc.rawBuf = putInt64sLE(sc.rawBuf, vals)
 	bestOp := OpIntRaw
 	bestA, bestB := frlNoCol, frlNoCol
 	var bestPA, bestPB int64
@@ -134,15 +118,7 @@ func (sc *FormulaScratch) encodeIntCol(cols []FormulaColumn, colIdx, rows int) (
 	}
 
 	// Trial standalone OpIntFOR bitpacking (O(1) point decode!).
-	minV, maxV := vals[0], vals[0]
-	for _, v := range vals[1:] {
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
-	}
+	minV, maxV := minMaxInt64(vals)
 	span := uint64(maxV) - uint64(minV)
 	if span < (1 << 56) {
 		bw := bits.Len64(span)
@@ -167,7 +143,6 @@ func (sc *FormulaScratch) encodeIntCol(cols []FormulaColumn, colIdx, rows int) (
 			}
 		}
 		if exactSamp {
-			// Verify full column exactness first for 0-byte residual!
 			allExact := true
 			for i := sampN; i < rows; i++ {
 				if vals[i] != pred(i) {
@@ -176,20 +151,15 @@ func (sc *FormulaScratch) encodeIntCol(cols []FormulaColumn, colIdx, rows int) (
 				}
 			}
 			if allExact {
-				bestOp = op
-				bestA, bestB = a, b
-				bestPA, bestPB = pA, pB
+				bestOp, bestA, bestB, bestPA, bestPB = op, a, b, pA, pB
 				sc.bestBuf = sc.bestBuf[:0]
 				return
 			}
 		}
 		// Encode ZigZag-varint residuals + VRA1.
 		sc.resBuf = sc.resBuf[:0]
-		var tmp [binary.MaxVarintLen64]byte
 		for i := range rows {
-			d := vals[i] - pred(i)
-			n := binary.PutUvarint(tmp[:], zigzagEncode64(d))
-			sc.resBuf = append(sc.resBuf, tmp[:n]...)
+			sc.resBuf = binary.AppendUvarint(sc.resBuf, zigzagEncode64(vals[i]-pred(i)))
 			if len(sc.resBuf) >= len(sc.bestBuf)*2 && len(sc.bestBuf) > 0 {
 				return
 			}
@@ -328,16 +298,7 @@ func (sc *FormulaScratch) encodeStrCol(cols []FormulaColumn, colIdx, rows int) (
 			isFixed = false
 		}
 	}
-	sc.rawBuf = slices.Grow(sc.rawBuf[:0], offBytes+dataLen)[:offBytes+dataLen]
-	cur := uint32(0)
-	pos := offBytes
-	for i, b := range vals {
-		binary.LittleEndian.PutUint32(sc.rawBuf[i*4:], cur)
-		copy(sc.rawBuf[pos:], b)
-		cur += uint32(len(b))
-		pos += len(b)
-	}
-	binary.LittleEndian.PutUint32(sc.rawBuf[rows*4:], cur)
+	sc.rawBuf = encodeRawBytesInto(sc.rawBuf, vals)
 	bestOp := OpStrRaw
 	bestA, bestB := frlNoCol, frlNoCol
 	var bestPA int64
@@ -402,9 +363,9 @@ func (sc *FormulaScratch) encodeStrCol(cols []FormulaColumn, colIdx, rows int) (
 }
 
 func (sc *FormulaScratch) tryEncodeStrDict(vals [][]byte, rows, limit int) bool {
-	// Keep row indexes instead of copying keys. Slots hold code+1 (zero
-	// means empty), and first[code] preserves first-occurrence wire order.
-	// At most half the slots are occupied, even at the dictionary limit.
+	sc.rawBuf, sc.trialBuf = sc.rawBuf, sc.trialBuf
+	// Open-addressing dictionary uses row indices instead of copying keys.
+	// Slots hold code+1 (zero = empty); first[code] preserves wire order.
 	maxEntries := min(rows, frlMaxDictStr)
 	slotCount := 1 << bits.Len(uint(2*maxEntries-1))
 	size := slotCount + maxEntries + rows
@@ -437,29 +398,23 @@ func (sc *FormulaScratch) tryEncodeStrDict(vals [][]byte, rows, limit int) bool 
 	}
 	dictCount := len(first)
 	bw := bits.Len(uint(dictCount - 1))
-	offsLen := (dictCount + 1) * 4
-	packedLen := (rows*bw + 7) >> 3
+	offsLen, packedLen := (dictCount+1)*4, (rows*bw+7)>>3
 	total := 8 + offsLen + dictBytes + packedLen
 	if total >= limit {
 		return false
 	}
 	dst := slices.Grow(sc.trialBuf[:0], total)[:total]
 	binary.LittleEndian.PutUint32(dst[0:4], uint32(dictCount))
-	dst[4] = uint8(bw)
-	dst[5], dst[6], dst[7] = 0, 0, 0
-	pos := 8
-	dataOff := pos + offsLen
-	cur := uint32(0)
+	dst[4], dst[5], dst[6], dst[7] = uint8(bw), 0, 0, 0
+	pos, dataOff, cur := 8, 8+offsLen, uint32(0)
 	for _, row := range first {
 		e := vals[row]
 		binary.LittleEndian.PutUint32(dst[pos:pos+4], cur)
 		copy(dst[dataOff+int(cur):], e)
-		cur += uint32(len(e))
-		pos += 4
+		cur, pos = cur+uint32(len(e)), pos+4
 	}
 	binary.LittleEndian.PutUint32(dst[pos:pos+4], cur)
-	packedStart := dataOff + int(cur)
-	_ = frlPackBits(dst[packedStart:packedStart], codes, 0, bw)
+	_ = frlPackBits(dst[dataOff+int(cur):dataOff+int(cur)], codes, 0, bw)
 	sc.trialBuf = dst
 	return true
 }

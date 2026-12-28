@@ -14,10 +14,7 @@ func (sc *TreeEncodeScratch) encodeBestInt64(vals []int64, prev []TreeColumn) (T
 	n := len(vals)
 	bestStrat := StratRaw
 	var bestP0, bestP1 uint16
-	raw := growBytes(sc.rawBuf, n*8)
-	for i, v := range vals {
-		binary.LittleEndian.PutUint64(raw[i*8:], uint64(v))
-	}
+	raw := putInt64sLE(sc.rawBuf, vals)
 	sc.rawBuf = raw
 	best := growBytes(sc.bestBuf, len(raw))
 	copy(best, raw)
@@ -46,9 +43,10 @@ func (sc *TreeEncodeScratch) encodeBestInt64(vals []int64, prev []TreeColumn) (T
 		sc.deltas = deltas
 		consider(StratDeltaFORRANS, 0, 0, sc.encodeFORBytes(deltas, true))
 	}
-	// 4. Dictionary + VRA1 (low NDV).
-	if dictCand, ok := sc.encodeInt64DictRANS(vals); ok {
-		consider(StratDictRANS, 0, 0, dictCand)
+	if n > 0 && len(vals) > 0 {
+		if dc, ok := sc.encodeInt64DictRANS(vals); ok {
+			consider(StratDictRANS, 0, 0, dc)
+		}
 	}
 	// 5. Lossless inter-column predictors against earlier int64 columns.
 	res := resizeScratch(sc.res, n)
@@ -58,59 +56,44 @@ func (sc *TreeEncodeScratch) encodeBestInt64(vals []int64, prev []TreeColumn) (T
 			continue
 		}
 		px := prev[pi].Ints
-		// Diff: y - x (only try when range shrinks clearly on sample).
 		if sampleSpanSmaller(vals, px) {
 			for i := range n {
 				res[i] = vals[i] - px[i]
 			}
 			consider(StratDiffPred, uint16(pi), 0, sc.encodeFORBytes(res, true))
 		}
-		// Rounded ratio: y - (x*num + round)/den (exact for tax/discount/scaled derivations).
 		if num, den, rnd, ok := detectExactRatio(vals, px); ok {
 			for i := range n {
 				res[i] = vals[i] - (px[i]*num+rnd)/den
 			}
-			var hdr [24]byte
-			binary.LittleEndian.PutUint64(hdr[0:8], uint64(num))
-			binary.LittleEndian.PutUint64(hdr[8:16], uint64(den))
-			binary.LittleEndian.PutUint64(hdr[16:24], uint64(rnd))
-			enc := sc.encodeFORBytes(res, true)
-			pay := append(sc.ratioPay[:0], hdr[:]...)
-			pay = append(pay, enc...)
+			pay := append(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(sc.ratioPay[:0], uint64(num)), uint64(den)), uint64(rnd)), sc.encodeFORBytes(res, true)...)
 			sc.ratioPay = pay
 			consider(StratRatioPred, uint16(pi), 0, pay)
 		}
 	}
-	// Pairwise sum: y - (x1 + x2) (e.g., total = price + tax -> 0 B/row!).
-	if n > 0 {
-		for a := 0; a < len(prev); a++ {
-			if prev[a].Kind != TreeInt64 {
+	for a := 0; n > 0 && a < len(prev); a++ {
+		if prev[a].Kind != TreeInt64 {
+			continue
+		}
+		for b := a + 1; b < len(prev); b++ {
+			if prev[b].Kind != TreeInt64 {
 				continue
 			}
-			for b := a + 1; b < len(prev); b++ {
-				if prev[b].Kind != TreeInt64 {
-					continue
+			pa, pb := prev[a].Ints, prev[b].Ints
+			okSample := true
+			for i := range min(n, 32) {
+				if vals[i] != pa[i]+pb[i] {
+					okSample = false
+					break
 				}
-				pa, pb := prev[a].Ints, prev[b].Ints
-				if vals[0] != pa[0]+pb[0] {
-					continue
-				}
-				okSample := true
-				lim := min(n, 32)
-				for i := 1; i < lim; i++ {
-					if vals[i] != pa[i]+pb[i] {
-						okSample = false
-						break
-					}
-				}
-				if !okSample {
-					continue
-				}
-				for i := range n {
-					res[i] = vals[i] - (pa[i] + pb[i])
-				}
-				consider(StratSumPred, uint16(a), uint16(b), sc.encodeFORBytes(res, true))
 			}
+			if !okSample {
+				continue
+			}
+			for i := range n {
+				res[i] = vals[i] - (pa[i] + pb[i])
+			}
+			consider(StratSumPred, uint16(a), uint16(b), sc.encodeFORBytes(res, true))
 		}
 	}
 	sc.bestBuf = best
@@ -125,19 +108,9 @@ func sampleSpanSmaller(y, x []int64) bool {
 	yMn, yMx := y[0], y[0]
 	dMn, dMx := y[0]-x[0], y[0]-x[0]
 	for i := 1; i < lim; i++ {
-		if y[i] < yMn {
-			yMn = y[i]
-		}
-		if y[i] > yMx {
-			yMx = y[i]
-		}
+		yMn, yMx = min(yMn, y[i]), max(yMx, y[i])
 		d := y[i] - x[i]
-		if d < dMn {
-			dMn = d
-		}
-		if d > dMx {
-			dMx = d
-		}
+		dMn, dMx = min(dMn, d), max(dMx, d)
 	}
 	return uint64(dMx-dMn) < uint64(yMx-yMn)
 }
@@ -184,15 +157,7 @@ func (sc *TreeEncodeScratch) encodeFORBytes(vals []int64, useRANS bool) []byte {
 		clear(out[:])
 		return out[:]
 	}
-	mn, mx := vals[0], vals[0]
-	for _, v := range vals[1:] {
-		if v < mn {
-			mn = v
-		}
-		if v > mx {
-			mx = v
-		}
-	}
+	mn, mx := minMaxInt64(vals)
 	span := uint64(mx) - uint64(mn)
 	wb := uint8((bits.Len64(span) + 7) / 8)
 	binary.LittleEndian.PutUint64(out[0:8], uint64(mn))
@@ -200,61 +165,21 @@ func (sc *TreeEncodeScratch) encodeFORBytes(vals []int64, useRANS bool) []byte {
 	if wb == 0 {
 		return out[:]
 	}
-	// For tight bit-widths (<= 16), also compare packed bits vs byte-aligned VRA1.
 	bw := uint8(bits.Len64(span))
 	raw := growBytes(sc.forRaw, n*int(wb))
-	for i, v := range vals {
-		d := uint64(v) - uint64(mn)
-		off := i * int(wb)
-		for b := range int(wb) {
-			raw[off+b] = byte(d >> (uint(b) * 8))
-		}
-	}
+	putUintDeltasWidth(raw, vals, mn, int(wb))
 	sc.forRaw = raw
-	if !useRANS {
-		// Store bit-packed deltas when smaller than byte-aligned.
-		bpLen := int(packedByteLen(uint64(n), bw))
-		if bpLen < len(raw) {
-			deltas := sc.forDeltas
-			if cap(deltas) < n {
-				deltas = make([]uint64, n)
-			} else {
-				deltas = deltas[:n]
+	if useRANS {
+		if comp, _, err := storeio.EncodeRANSInto(sc.forComp[:0], raw, &sc.rans); err == nil {
+			sc.forComp = comp
+			if len(comp) < len(raw) {
+				sc.forBuf = append(append(sc.forBuf[:0], out[:]...), comp...)
+				return sc.forBuf
 			}
-			for i, v := range vals {
-				deltas[i] = uint64(v) - uint64(mn)
-			}
-			sc.forDeltas = deltas
-			buf := growBytes(sc.forBuf, 9)[:9]
-			copy(buf, out[:])
-			buf[8] = bw | 0x80
-			buf = appendPackedU64(buf, deltas, bw)
-			sc.forBuf = buf
-			return buf
-		}
-		buf := append(sc.forBuf[:0], out[:]...)
-		buf = append(buf, raw...)
-		sc.forBuf = buf
-		return buf
-	}
-	comp, _, err := storeio.EncodeRANSInto(sc.forComp[:0], raw, &sc.rans)
-	if err == nil {
-		sc.forComp = comp
-		if len(comp) < len(raw) {
-			buf := append(sc.forBuf[:0], out[:]...)
-			buf = append(buf, comp...)
-			sc.forBuf = buf
-			return buf
 		}
 	}
-	// Fall back to bit-packing inside FOR payload if rANS did not shrink.
 	if int(packedByteLen(uint64(n), bw)) < len(raw) {
-		deltas := sc.forDeltas
-		if cap(deltas) < n {
-			deltas = make([]uint64, n)
-		} else {
-			deltas = deltas[:n]
-		}
+		deltas := resizeScratch(sc.forDeltas, n)
 		for i, v := range vals {
 			deltas[i] = uint64(v) - uint64(mn)
 		}
@@ -262,25 +187,17 @@ func (sc *TreeEncodeScratch) encodeFORBytes(vals []int64, useRANS bool) []byte {
 		buf := growBytes(sc.forBuf, 9)[:9]
 		copy(buf, out[:])
 		buf[8] = bw | 0x80
-		buf = appendPackedU64(buf, deltas, bw)
-		sc.forBuf = buf
-		return buf
+		sc.forBuf = appendPackedU64(buf, deltas, bw)
+		return sc.forBuf
 	}
-	buf := append(sc.forBuf[:0], out[:]...)
-	buf = append(buf, raw...)
-	sc.forBuf = buf
-	return buf
+	sc.forBuf = append(append(sc.forBuf[:0], out[:]...), raw...)
+	return sc.forBuf
 }
 
 func (sc *TreeEncodeScratch) encodeInt64DictRANS(vals []int64) ([]byte, bool) {
 	sc.intDict.reset(64)
 	dict := sc.intDictArr[:0]
-	codes := sc.intCodes
-	if cap(codes) < len(vals) {
-		codes = make([]uint16, len(vals))
-	} else {
-		codes = codes[:len(vals)]
-	}
+	codes := resizeScratch(sc.intCodes, len(vals))
 	for i, v := range vals {
 		c, isNew := sc.intDict.getOrInsert(v, uint32(len(dict)))
 		if isNew {
@@ -372,11 +289,7 @@ func (sc *TreeEncodeScratch) encodeBestFloat64(vals []float64) (TreeStrategy, []
 			scaled[i] = sv
 		}
 		if exact {
-			var sh [8]byte
-			binary.LittleEndian.PutUint64(sh[:], math.Float64bits(scale))
-			enc := sc.encodeFORBytes(scaled, true)
-			pay := append(sc.fltPay[:0], sh[:]...)
-			pay = append(pay, enc...)
+			pay := append(binary.LittleEndian.AppendUint64(sc.fltPay[:0], math.Float64bits(scale)), sc.encodeFORBytes(scaled, true)...)
 			sc.fltPay = pay
 			consider(StratScaledInt, pay)
 			break
@@ -395,7 +308,7 @@ func (sc *TreeEncodeScratch) encodeBestFloat64(vals []float64) (TreeStrategy, []
 // --- Bytes MDL Tree ---------------------------------------------------------
 
 func (sc *TreeEncodeScratch) encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32) (TreeStrategy, uint16, []byte, uint32) {
-	rawBody := encodeRawBytesPayloadInto(sc.rawBuf, rows)
+	rawBody := encodeRawBytesInto(sc.rawBuf, rows)
 	sc.rawBuf = rawBody
 	bestStrat := StratRaw
 	var bestP0 uint16
@@ -470,13 +383,7 @@ func (sc *TreeEncodeScratch) encodeBestBytes(rows [][]byte, ci, nRows int, prevC
 				continue
 			}
 			sc.condColBuf = cf
-			// Pack dict entries + model frame + Cond frame wrapped in VRA1.
-			pack := sc.condPack[:0]
-			pack = appendU32LE(pack, uint32(len(dictHdr)))
-			pack = appendU32LE(pack, uint32(len(mf)))
-			pack = append(pack, dictHdr...)
-			pack = append(pack, mf...)
-			pack = append(pack, cf...)
+			pack := append(append(append(appendU32LE(appendU32LE(sc.condPack[:0], uint32(len(dictHdr))), uint32(len(mf))), dictHdr...), mf...), cf...)
 			sc.condPack = pack
 			if cr, _, err := storeio.EncodeRANSInto(sc.condComp[:0], pack, &sc.rans); err == nil {
 				sc.condComp = cr
@@ -486,23 +393,6 @@ func (sc *TreeEncodeScratch) encodeBestBytes(rows [][]byte, ci, nRows int, prevC
 	}
 	sc.bestBuf = best
 	return bestStrat, bestP0, best, myCard
-}
-
-func encodeRawBytesPayloadInto(dst []byte, rows [][]byte) []byte {
-	n := len(rows)
-	dataLen := 0
-	for _, r := range rows {
-		dataLen += len(r)
-	}
-	out := growBytes(dst, (n+1)*4+dataLen)
-	off := 0
-	for i, r := range rows {
-		binary.LittleEndian.PutUint32(out[i*4:], uint32(off))
-		copy(out[(n+1)*4+off:], r)
-		off += len(r)
-	}
-	binary.LittleEndian.PutUint32(out[n*4:], uint32(off))
-	return out
 }
 
 func (sc *TreeEncodeScratch) encodeBytesDictRANS(rows [][]byte, ci, nRows int) ([]byte, []uint32, uint32, bool) {
