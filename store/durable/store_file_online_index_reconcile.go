@@ -195,16 +195,12 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 	}
 	b.nextRank = 0
 	if len(b.buckets) != router.Len() {
-		present := make(map[storeio.BucketID]struct{}, router.Len())
-		for rank := 0; rank < router.Len(); rank++ {
-			route, ok := router.RouteAtRank(rank)
-			if !ok {
-				return false, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			present[route.Bucket] = struct{}{}
+		present, ok := sortedRouterBuckets(router)
+		if !ok {
+			return false, storeio.ErrSegmentedTabletRouterCorrupt
 		}
 		for bucketID := range b.buckets {
-			if _, ok := present[bucketID]; !ok {
+			if !bucketIDSliceContains(present, bucketID) {
 				delete(b.buckets, bucketID)
 			}
 		}

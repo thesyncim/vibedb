@@ -4,11 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
+
+type onlineIndexBucketCount struct {
+	bucket storeio.BucketID
+	rows   int
+}
+
+func appendOnlineIndexOption(
+	base, tin []store.IndexDefinition,
+	next store.IndexDefinition,
+) []store.IndexDefinition {
+	if len(next.Paths) > 0 {
+		paths := make([]string, len(next.Paths))
+		copy(paths, next.Paths)
+		next.Paths = paths
+	}
+	out := make([]store.IndexDefinition, 0, len(base)+1+len(tin))
+	out = append(out, base...)
+	out = append(out, next)
+	out = append(out, tin...)
+	return out
+}
 
 // ErrIndexBuildInProgress reports a second online index declaration against a
 // table that is already reconciling and publishing another one.
@@ -30,7 +50,7 @@ type onlineIndexBuild struct {
 	// one row, with the rows each bucket held. The closing step decides from
 	// the moved buckets alone whether the duplicate is still current.
 	uniqueDuplicate     string
-	uniqueDuplicateRows map[storeio.BucketID]int
+	uniqueDuplicateRows []onlineIndexBucketCount
 	scratch             onlineIndexScratch
 }
 
@@ -163,17 +183,14 @@ func (c *Table) createIndexOwned(
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
 	candidateOptions := c.options.Options
-	candidateOptions.Indexes = append(
-		slices.Clone(c.options.Indexes), store.IndexDefinition{
-			Name: definition.Name, Paths: slices.Clone(definition.Paths),
-			Unique: definition.Unique,
-		},
-	)
 	// Re-normalization rebuilds the canonical catalog from Indexes alone,
 	// so declared tin definitions ride along here or the published catalog
 	// would silently drop them.
-	candidateOptions.Indexes = append(
-		candidateOptions.Indexes, slices.Clone(c.options.tinIndexes)...,
+	candidateOptions.Indexes = appendOnlineIndexOption(
+		c.options.Indexes, c.options.tinIndexes, store.IndexDefinition{
+			Name: definition.Name, Paths: definition.Paths,
+			Unique: definition.Unique,
+		},
 	)
 	candidate, err := candidateOptions.normalized()
 	if err != nil {
@@ -464,14 +481,11 @@ func (c *Table) createTinIndexContext(
 	// normalizer splits the tin family back out and rejects any name the
 	// early checks above could not see.
 	candidateOptions := c.options.Options
-	candidateOptions.Indexes = append(
-		slices.Clone(c.options.Indexes), store.IndexDefinition{
-			Name: definition.Name, Paths: slices.Clone(definition.Paths),
+	candidateOptions.Indexes = appendOnlineIndexOption(
+		c.options.Indexes, c.options.tinIndexes, store.IndexDefinition{
+			Name: definition.Name, Paths: definition.Paths,
 			Kind: store.IndexTin,
 		},
-	)
-	candidateOptions.Indexes = append(
-		candidateOptions.Indexes, slices.Clone(c.options.tinIndexes)...,
 	)
 	candidate, err := candidateOptions.normalized()
 	if err != nil {

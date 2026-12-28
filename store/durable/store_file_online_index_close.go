@@ -3,11 +3,30 @@ package durable
 import (
 	"bytes"
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
+
+func sortedRouterBuckets(router *storeio.ResidentPrimaryRouter) ([]storeio.BucketID, bool) {
+	present := make([]storeio.BucketID, 0, router.Len())
+	for rank := 0; rank < router.Len(); rank++ {
+		route, ok := router.RouteAtRank(rank)
+		if !ok {
+			return nil, false
+		}
+		present = append(present, route.Bucket)
+	}
+	slices.Sort(present)
+	return present, true
+}
+
+func bucketIDSliceContains(sorted []storeio.BucketID, id storeio.BucketID) bool {
+	_, ok := slices.BinarySearch(sorted, id)
+	return ok
+}
 
 // The online index build closes under the writer in time proportional to what
 // changed since its base was prepared, never to the table or index size, so it
@@ -108,13 +127,9 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 		return changes, nil
 	}
 	b.order = nil
-	present := make(map[storeio.BucketID]struct{}, router.Len())
-	for rank := 0; rank < router.Len(); rank++ {
-		route, _ := router.RouteAtRank(rank)
-		present[route.Bucket] = struct{}{}
-	}
+	present, _ := sortedRouterBuckets(router)
 	for bucketID, previous := range b.buckets {
-		if _, ok := present[bucketID]; ok {
+		if bucketIDSliceContains(present, bucketID) {
 			continue
 		}
 		delete(b.buckets, bucketID)
@@ -135,10 +150,11 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	if len(changes) == 0 {
 		return nil
 	}
-	changed := make(map[storeio.BucketID]struct{}, len(changes))
+	changed := make([]storeio.BucketID, len(changes))
 	for i := range changes {
-		changed[changes[i].bucket] = struct{}{}
+		changed[i] = changes[i].bucket
 	}
+	slices.Sort(changed)
 	type onlineUniqueTermDelta struct {
 		rows   int
 		holder storeio.BucketID
@@ -168,7 +184,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		}
 		count := d.rows
 		if owner, ok := b.owners.get(term); ok {
-			if _, moved := changed[owner]; !moved {
+			if !bucketIDSliceContains(changed, owner) {
 				count++
 			}
 		}
@@ -511,11 +527,13 @@ func (e *onlineIndexDeltaEmitter) fold(
 
 func (b *onlineIndexBuild) recordDuplicate(term string) {
 	b.uniqueDuplicate = term
-	b.uniqueDuplicateRows = make(map[storeio.BucketID]int)
+	b.uniqueDuplicateRows = b.uniqueDuplicateRows[:0]
 	for bucketID := range b.buckets {
 		bucket := b.buckets[bucketID]
 		if rows := bucket.termRows(term); rows != 0 {
-			b.uniqueDuplicateRows[bucketID] = rows
+			b.uniqueDuplicateRows = append(b.uniqueDuplicateRows, onlineIndexBucketCount{
+				bucket: bucketID, rows: rows,
+			})
 		}
 	}
 }
@@ -527,16 +545,16 @@ func (b *onlineIndexBuild) duplicateCurrent(
 	changes []onlineIndexBucketChange,
 ) bool {
 	rows := 0
-	for bucketID, count := range b.uniqueDuplicateRows {
+	for _, holder := range b.uniqueDuplicateRows {
 		moved := false
 		for i := range changes {
-			if changes[i].bucket == bucketID {
+			if changes[i].bucket == holder.bucket {
 				moved = true
 				break
 			}
 		}
 		if !moved {
-			rows += count
+			rows += holder.rows
 		}
 	}
 	for i := range changes {

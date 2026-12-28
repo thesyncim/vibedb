@@ -73,9 +73,17 @@ func (c *Table) resetStructuralExactLocked() {
 		w.recycle(c.structuralExactOld)
 		w.recycle(c.structuralExactReencoded)
 	}
-	c.structuralExactReencoded = nil
+	if len(c.structuralExactReencoded) <= 64 {
+		clear(c.structuralExactReencoded)
+	} else {
+		c.structuralExactReencoded = nil
+	}
 	c.structuralExactRemoved = c.structuralExactRemoved[:0]
-	c.structuralExactOld = nil
+	if len(c.structuralExactOld) <= 64 {
+		clear(c.structuralExactOld)
+	} else {
+		c.structuralExactOld = nil
+	}
 	c.structuralExactOldReady = false
 }
 
@@ -358,16 +366,19 @@ func (c *Table) prepareStructuralExactLocked(
 			nil,
 		)
 	}
-	affected := make(map[storeio.BucketID]bool, len(c.structuralExactReencoded)+len(c.structuralExactRemoved))
+	affected := make([]storeio.BucketID, 0, len(c.structuralExactReencoded)+len(c.structuralExactRemoved))
 	for bucket := range c.structuralExactReencoded {
-		affected[bucket] = true
+		affected = append(affected, bucket)
 	}
-	for _, bucket := range c.structuralExactRemoved {
-		affected[bucket] = true
-	}
+	affected = append(affected, c.structuralExactRemoved...)
+	slices.Sort(affected)
+	affected = slices.Compact(affected)
 	return c.prepareFoldedPrimaryExact(
 		^uint64(0), generation,
-		func(b storeio.BucketID) bool { return affected[b] },
+		func(b storeio.BucketID) bool {
+			_, ok := slices.BinarySearch(affected, b)
+			return ok
+		},
 		nil,
 		c.structuralExactReencoded,
 		nil,
@@ -398,9 +409,83 @@ func (s lowExactSink) Allocate(kind storeio.PageKind, length uint32, logicalID u
 // bytes are already canonical; this only wraps dirty leaves in packs.
 // Fresh page refs are recorded on the staged leaves, so the epoch installed
 // at publish carries the durable identity of every leaf.
+type pageRefSeenSlot struct {
+	ref   storeio.PageRef
+	epoch uint32
+}
+
+type pageRefSeenSet struct {
+	slots []pageRefSeenSlot
+	epoch uint32
+	count int
+}
+
+func hashPageRef(ref storeio.PageRef) uint64 {
+	h := ref.Offset ^ (ref.LogicalID * 0x9e3779b97f4a7c15) ^ (ref.Generation * 0xbf58476d1ce4e5b9)
+	h ^= uint64(ref.Length)<<16 | uint64(ref.Kind)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func (s *pageRefSeenSet) reset() {
+	s.count = 0
+	s.epoch++
+	if s.epoch == 0 {
+		clear(s.slots)
+		s.epoch = 1
+	}
+}
+
+func (s *pageRefSeenSet) grow(nextCap int) {
+	old := s.slots
+	oldEpoch := s.epoch
+	slots := make([]pageRefSeenSlot, nextCap)
+	mask := uint64(nextCap - 1)
+	for i := range old {
+		if old[i].epoch != oldEpoch {
+			continue
+		}
+		for pos := hashPageRef(old[i].ref) & mask; ; pos = (pos + 1) & mask {
+			if slots[pos].epoch != oldEpoch {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	s.slots = slots
+}
+
+// add inserts ref and reports whether ref was already present.
+func (s *pageRefSeenSet) add(ref storeio.PageRef) bool {
+	if len(s.slots) == 0 {
+		s.epoch = 1
+		s.slots = make([]pageRefSeenSlot, 32)
+	}
+	mask := uint64(len(s.slots) - 1)
+	for pos := hashPageRef(ref) & mask; ; pos = (pos + 1) & mask {
+		slot := &s.slots[pos]
+		if slot.epoch != s.epoch {
+			if (s.count+1)*2 > len(s.slots) {
+				s.grow(len(s.slots) * 2)
+				return s.add(ref)
+			}
+			*slot = pageRefSeenSlot{ref: ref, epoch: s.epoch}
+			s.count++
+			return false
+		}
+		if slot.ref == ref {
+			return true
+		}
+	}
+}
+
 type exactStageScratch struct {
 	live   map[storeio.PageRef]int
-	seen   map[storeio.PageRef]struct{}
+	seen   pageRefSeenSet
 	staged []primaryExactStagedLeaf
 }
 
@@ -412,14 +497,13 @@ func getExactStageScratch() *exactStageScratch {
 	}
 	return &exactStageScratch{
 		live:   make(map[storeio.PageRef]int),
-		seen:   make(map[storeio.PageRef]struct{}),
 		staged: make([]primaryExactStagedLeaf, 0, 96),
 	}
 }
 
 func (ws *exactStageScratch) release() {
 	clear(ws.live)
-	clear(ws.seen)
+	ws.seen.reset()
 	clear(ws.staged)
 	ws.staged = ws.staged[:0]
 	exactStageScratchPool.Put(ws)
@@ -454,7 +538,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 			if indexID < len(exact) {
 				retainExactPacks(exact[indexID].leaves, ws.live)
 			}
-			clear(ws.seen)
+			ws.seen.reset()
 			for at := range old[indexID].leaves {
 				ref := old[indexID].leaves[at].ref
 				if ref == (storeio.PageRef{}) {
@@ -463,10 +547,9 @@ func (c *Table) stagePrimaryExactPagesLocked(
 				if _, kept := ws.live[ref]; kept {
 					continue
 				}
-				if _, retired := ws.seen[ref]; retired {
+				if ws.seen.add(ref) {
 					continue
 				}
-				ws.seen[ref] = struct{}{}
 				if err := c.appendPrimaryRetirement(state, ref); err != nil {
 					return storeio.PageRef{}, err
 				}

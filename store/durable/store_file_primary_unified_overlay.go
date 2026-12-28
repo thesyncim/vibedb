@@ -1,13 +1,17 @@
 package durable
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )
+
+var overlayArenaMmap = memlife.NewMmapBackend()
 
 const (
 	// The record/hash window is deliberately wider than the distinct-bucket
@@ -142,6 +146,9 @@ var (
 	_ [int(unsafe.Sizeof(primaryUnifiedOverlayRecord{})) - primaryUnifiedOverlayRecordBytes]byte
 	_ [6 - int(unsafe.Sizeof(storeio.CommonPrimaryUnifiedScalarPatch{}))]byte
 	_ [int(unsafe.Sizeof(storeio.CommonPrimaryUnifiedScalarPatch{})) - 6]byte
+	_ [int(unsafe.Sizeof(primaryUnifiedOverlayBucket{})) % 8]byte
+	_ [int(unsafe.Sizeof(primaryUnifiedOverlayDirectSlot{})) % 8]byte
+	_ [int(unsafe.Sizeof(primaryUnifiedOverlayScalarSlot{})) % 8]byte
 )
 
 // primaryUnifiedOverlayBucket is one open-addressed directory entry. head is
@@ -206,8 +213,9 @@ type primaryUnifiedOverlay struct {
 	backingOnce  sync.Once
 	closed       atomic.Bool
 	// Only tables have a close barrier for epochs, leases and writers.
-	tableOwned bool
-	block      *storemem.Block
+	tableOwned  bool
+	block       *storemem.Block
+	arenaRegion *memlife.Region
 	// bucketCount belongs to the writer, but an atomic keeps the directory's
 	// reset/publication protocol explicit alongside count and used.
 	bucketCount atomic.Uint32
@@ -496,26 +504,39 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		if o.closed.Load() {
 			return
 		}
-		// A single demand-paged mapping keeps the same admission limits and
-		// touches only the record and byte prefixes the table actually uses.
-		// Keep standalone overlays and a failed optional mapping on the heap.
+		// Demand-paged anonymous mappings keep metadata (records, heads,
+		// buckets, bucketsUsed, directSlots, scalarSlots) in storemem.Block
+		// (TagStoreMem) and the byte arena in memlife.MmapBackend
+		// (TagStorageSlab), eliminating Go heap arena retention during live
+		// write churn. Keep standalone overlays and a failed optional mapping
+		// on the heap.
 		const headsAt = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
 		const bucketsAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
 		const usedAt = bucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
-		const arenaAt = usedAt + primaryUnifiedOverlayBucketTable/8
-		if o.tableOwned && o.backingBytes <= int(^uint(0)>>1)-arenaAt {
-			if block, err := storemem.Allocate(arenaAt + o.backingBytes); err == nil {
-				data := block.Bytes()
-				o.block = block
-				o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
-				o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
-				o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
-				o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[usedAt])), primaryUnifiedOverlayBucketTable/64)
-				o.arena = data[arenaAt:]
-				o.directSlots = make([]primaryUnifiedOverlayDirectSlot, primaryUnifiedOverlayDirectSlots)
-				o.scalarSlots = make([]primaryUnifiedOverlayScalarSlot, primaryUnifiedOverlayScalarSlots)
-				o.directoryReady.Store(true)
-				return
+		const directAt = usedAt + primaryUnifiedOverlayBucketTable/8
+		const scalarAt = directAt + primaryUnifiedOverlayDirectSlots*int(unsafe.Sizeof(primaryUnifiedOverlayDirectSlot{}))
+		const metaBytes = scalarAt + primaryUnifiedOverlayScalarSlots*int(unsafe.Sizeof(primaryUnifiedOverlayScalarSlot{}))
+		if o.tableOwned {
+			if block, err := storemem.Allocate(metaBytes); err == nil {
+				arenaReg, arenaErr := overlayArenaMmap.Alloc(o.backingBytes, memlife.TagStorageSlab)
+				if arenaErr == nil {
+					if arenaBytes, bytesErr := arenaReg.Bytes(); bytesErr == nil {
+						data := block.Bytes()
+						o.block = block
+						o.arenaRegion = arenaReg
+						o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
+						o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
+						o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
+						o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[usedAt])), primaryUnifiedOverlayBucketTable/64)
+						o.directSlots = unsafe.Slice((*primaryUnifiedOverlayDirectSlot)(unsafe.Pointer(&data[directAt])), primaryUnifiedOverlayDirectSlots)
+						o.scalarSlots = unsafe.Slice((*primaryUnifiedOverlayScalarSlot)(unsafe.Pointer(&data[scalarAt])), primaryUnifiedOverlayScalarSlots)
+						o.arena = arenaBytes[:o.backingBytes:cap(arenaBytes)]
+						o.directoryReady.Store(true)
+						return
+					}
+					_ = arenaReg.Close()
+				}
+				_ = block.Close()
 			}
 		}
 		o.records = make([]primaryUnifiedOverlayRecord, primaryUnifiedOverlayRecords)
@@ -545,18 +566,34 @@ func (o *primaryUnifiedOverlay) releaseBacking() error {
 	o.closed.Store(true)
 	o.backingOnce.Do(func() {})
 	o.directoryReady.Store(false)
-	if o.block != nil {
-		if err := o.block.Close(); err != nil {
-			// Retain o.block and views so callers can retry Close/releaseBacking
-			// without leaking the mapping.
-			return err
+	var arenaErr, blockErr error
+	if o.arenaRegion != nil {
+		if arenaErr = o.arenaRegion.Close(); arenaErr == nil {
+			o.arenaRegion = nil
+			o.arena = nil
 		}
-		o.block = nil
+	} else {
+		o.arena = nil
 	}
-	o.buckets, o.bucketsUsed = nil, nil
-	o.records, o.heads, o.arena = nil, nil, nil
-	o.directSlots = nil
-	o.scalarSlots = nil
+	if o.block != nil {
+		if blockErr = o.block.Close(); blockErr == nil {
+			o.block = nil
+			o.buckets, o.bucketsUsed = nil, nil
+			o.records, o.heads = nil, nil
+			o.directSlots = nil
+			o.scalarSlots = nil
+		}
+	} else {
+		o.buckets, o.bucketsUsed = nil, nil
+		o.records, o.heads = nil, nil
+		o.directSlots = nil
+		o.scalarSlots = nil
+	}
+	if arenaErr != nil || blockErr != nil {
+		// Retain any failed mapping and its views so callers can retry
+		// Close/releaseBacking without leaking the mapping.
+		return errors.Join(arenaErr, blockErr)
+	}
 	o.prepareBatchRecords = nil
 	o.prepareBatchBuckets = nil
 	o.prepareBatchHashes = nil
