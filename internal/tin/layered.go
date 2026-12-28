@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -72,7 +73,7 @@ type Layered struct {
 type dfMemo struct {
 	snap atomic.Pointer[dfMemoSnap]
 	mu   sync.RWMutex
-	m    map[uint64]dfEntry
+	m    u64Map[dfEntry]
 }
 
 // dfMemoSnap is an immutable pointer-free open-addressed hash table over cached
@@ -106,11 +107,17 @@ func (s *dfMemoSnap) lookup(term uint64) (uint32, bool) {
 	}
 }
 
-func buildDFMemoSnap(m map[uint64]dfEntry) *dfMemoSnap {
+func buildDFMemoSnap(m *u64Map[dfEntry]) *dfMemoSnap {
 	exact := 0
-	for _, e := range m {
-		if !e.stale {
-			exact++
+	for gi := range m.groups {
+		gr := &m.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			if !gr.vals[slot].stale {
+				exact++
+			}
 		}
 	}
 	if exact == 0 {
@@ -122,15 +129,23 @@ func buildDFMemoSnap(m map[uint64]dfEntry) *dfMemoSnap {
 	}
 	slots := make([]dfMemoSlot, size)
 	mask := uint64(size - 1)
-	for term, e := range m {
-		if e.stale {
-			continue
+	for gi := range m.groups {
+		gr := &m.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			e := gr.vals[slot]
+			if e.stale {
+				continue
+			}
+			term := gr.keys[slot]
+			idx := (term * 0x9e3779b97f4a7c15) >> 32
+			for slots[idx&mask].used != 0 {
+				idx++
+			}
+			slots[idx&mask] = dfMemoSlot{key: term, dead: e.dead, used: 1}
 		}
-		idx := (term * 0x9e3779b97f4a7c15) >> 32
-		for slots[idx&mask].used != 0 {
-			idx++
-		}
-		slots[idx&mask] = dfMemoSlot{key: term, dead: e.dead, used: 1}
 	}
 	return &dfMemoSnap{slots: slots, mask: mask}
 }
@@ -154,11 +169,18 @@ func (l *Layered) Derive(dead *Tombstones) *Layered {
 		c.delta = l.delta.Clone()
 	}
 	l.memo.mu.RLock()
-	if len(l.memo.m) > 0 {
-		c.memo.m = make(map[uint64]dfEntry, len(l.memo.m))
-		for t, e := range l.memo.m {
-			if !e.stale {
-				c.memo.m[t] = dfEntry{dead: e.dead, stale: true}
+	if l.memo.m.Len() > 0 {
+		c.memo.m.Reserve(l.memo.m.Len())
+		for gi := range l.memo.m.groups {
+			gr := &l.memo.m.groups[gi]
+			occ := u64MatchOccupied(gr.ctrl)
+			for occ != 0 {
+				slot := bits.TrailingZeros64(occ) >> 3
+				occ &= occ - 1
+				e := gr.vals[slot]
+				if !e.stale {
+					c.memo.m.Set(gr.keys[slot], dfEntry{dead: e.dead, stale: true})
+				}
 			}
 		}
 	}
@@ -228,9 +250,15 @@ func (l *Layered) ForEachLiveDocID(fn func(DocID) bool) {
 		}
 	}
 	if l.delta != nil && l.delta.nDocs > 0 {
-		for id := range l.delta.docs {
-			if !fn(id) {
-				return
+		for gi := range l.delta.docs.groups {
+			gr := &l.delta.docs.groups[gi]
+			occ := u64MatchOccupied(gr.ctrl)
+			for occ != 0 {
+				slot := bits.TrailingZeros64(occ) >> 3
+				occ &= occ - 1
+				if !fn(DocID(gr.keys[slot])) {
+					return
+				}
 			}
 		}
 	}
@@ -365,7 +393,7 @@ func (l *Layered) deadHits(term uint64, entry streamTermEntry, rs *SealedReadScr
 		return int(dead), nil
 	}
 	l.memo.mu.RLock()
-	e, ok := l.memo.m[term]
+	e, ok := l.memo.m.Get(term)
 	l.memo.mu.RUnlock()
 	if ok && !e.stale {
 		return int(e.dead), nil
@@ -383,11 +411,8 @@ func (l *Layered) deadHits(term uint64, entry streamTermEntry, rs *SealedReadScr
 		return 0, err
 	}
 	l.memo.mu.Lock()
-	if l.memo.m == nil {
-		l.memo.m = make(map[uint64]dfEntry)
-	}
-	l.memo.m[term] = dfEntry{dead: uint32(hits)}
-	l.memo.snap.Store(buildDFMemoSnap(l.memo.m))
+	l.memo.m.Set(term, dfEntry{dead: uint32(hits)})
+	l.memo.snap.Store(buildDFMemoSnap(&l.memo.m))
 	l.memo.mu.Unlock()
 	return hits, nil
 }
@@ -474,7 +499,7 @@ func (l *Layered) countDeadIn(entry streamTermEntry, ords []DocID, rs *SealedRea
 // document.
 func (l *Layered) docLen(id DocID) (uint32, bool) {
 	if l.delta != nil {
-		if m, ok := l.delta.docs[id]; ok {
+		if m, ok := l.delta.docs.Get(uint64(id)); ok {
 			return m.length, true
 		}
 	}

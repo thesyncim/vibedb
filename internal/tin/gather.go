@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"slices"
 	"sync"
 )
 
@@ -52,10 +53,48 @@ func ScoreGathered(shards []Shard, q Query, topK int, out []Scored) []Scored {
 // document frequency. Segments searched under one view produce the same
 // scores the single index over their union would, so the merge is exact
 // where ScoreGathered's per-segment idfs are only Lucene-approximate.
+type segTermDF struct {
+	term uint64
+	df   int
+}
+
 type SegGlobals struct {
-	nDocs int
-	avg   float64
-	df    map[uint64]int
+	nDocs  int
+	avg    float64
+	nTerms int
+	inline [8]segTermDF
+	df     []segTermDF
+}
+
+func (g *SegGlobals) dfOf(term uint64) int {
+	entries := g.inline[:g.nTerms]
+	if g.df != nil {
+		entries = g.df
+	}
+	if len(entries) <= 16 {
+		for _, e := range entries {
+			if e.term == term {
+				return e.df
+			}
+			if e.term > term {
+				return 0
+			}
+		}
+		return 0
+	}
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if entries[m].term < term {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < len(entries) && entries[lo].term == term {
+		return entries[lo].df
+	}
+	return 0
 }
 
 // gatherSegGlobals sums corpus statistics over shards: documents, tokens,
@@ -64,7 +103,32 @@ type SegGlobals struct {
 func gatherSegGlobals(shards []Shard, terms []uint64) SegGlobals {
 	var g SegGlobals
 	var tokens uint64
-	g.df = make(map[uint64]int, len(terms))
+	var entries []segTermDF
+	if len(terms) <= len(g.inline) {
+		entries = g.inline[:0]
+	} else {
+		entries = make([]segTermDF, 0, len(terms))
+	}
+	for _, t := range terms {
+		entries = append(entries, segTermDF{term: t})
+	}
+	slices.SortFunc(entries, func(a, b segTermDF) int {
+		if a.term < b.term {
+			return -1
+		}
+		if a.term > b.term {
+			return 1
+		}
+		return 0
+	})
+	w := 0
+	for i := range entries {
+		if w == 0 || entries[i].term != entries[w-1].term {
+			entries[w] = entries[i]
+			w++
+		}
+	}
+	entries = entries[:w]
 	for i := range shards {
 		ix := shards[i].Ix
 		if ix == nil {
@@ -73,12 +137,18 @@ func gatherSegGlobals(shards []Shard, terms []uint64) SegGlobals {
 		ix.mu.RLock()
 		g.nDocs += ix.nDocs
 		tokens += ix.tokens
-		for _, t := range terms {
-			if p := ix.postingsOf(t); p != nil {
-				g.df[t] += p.docCount()
+		for j := range entries {
+			if p := ix.postingsOf(entries[j].term); p != nil {
+				entries[j].df += p.docCount()
 			}
 		}
 		ix.mu.RUnlock()
+	}
+	if len(terms) <= len(g.inline) {
+		g.nTerms = len(entries)
+	} else {
+		g.df = entries
+		g.nTerms = len(entries)
 	}
 	if g.nDocs > 0 {
 		g.avg = float64(tokens) / float64(g.nDocs)
@@ -105,14 +175,14 @@ func (ix *Index) ScorePinned(q Query, topK int, out []Scored, gs *SegGlobals) ([
 		// absent everywhere: df 0, and the nil list below contributes
 		// nothing.
 		return ix.scoreSingleTopKCore(sc, ix.postingsOf(q.Term), gs.nDocs, gs.avg,
-			gs.df[q.Term], q.boostOf(), topK, out)
+			gs.dfOf(q.Term), q.boostOf(), topK, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
 		return ix.scoreAndTopKCore(sc, kids, q.boostOf(), topK, out, gs.nDocs,
-			gs.avg, func(term uint64) int { return gs.df[term] })
+			gs.avg, gs.dfOf)
 	}
 	return out, false
 }
@@ -142,14 +212,14 @@ func (ix *Index) ScorePinnedFull(q Query, out []Scored, gs *SegGlobals) ([]Score
 		}
 		// topK covers the shard's whole list, so the heap never fills and
 		// no sealed block is ever skipped: the run is the full ranking.
-		return ix.scoreSingleTopKCore(sc, p, gs.nDocs, gs.avg, gs.df[q.Term], q.boostOf(), n, out)
+		return ix.scoreSingleTopKCore(sc, p, gs.nDocs, gs.avg, gs.dfOf(q.Term), q.boostOf(), n, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
 		return ix.scoreAndFull(sc, kids, q.boostOf(), out, gs.nDocs, gs.avg,
-			func(term uint64) int { return gs.df[term] })
+			gs.dfOf)
 	}
 	return out, false
 }

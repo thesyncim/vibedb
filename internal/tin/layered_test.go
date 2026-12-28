@@ -250,13 +250,13 @@ func checkLayeredStats(t *testing.T, label string, ix *Index, l *Layered) {
 		terms[h] = true
 	}
 	if l.delta != nil {
-		for h := range l.delta.dict {
+		l.delta.dict.ForEach(func(h uint64, _ spellSpan) {
 			terms[h] = true
-		}
+		})
 	}
-	for h := range ix.dict {
+	ix.dict.ForEach(func(h uint64, _ spellSpan) {
 		terms[h] = true
-	}
+	})
 	var rs SealedReadScratch
 	for h := range terms {
 		got, err := l.liveDF(h, &rs)
@@ -390,9 +390,9 @@ func checkLayeredStream(t *testing.T, label string, lf *layeredFields) {
 			remapped[rank[id]] = text
 		}
 		ix := freshIndex(remapped)
-		if sr.Docs() != uint64(ix.nDocs) || sr.Tokens() != ix.tokens || len(sr.dict.Hashes) != len(ix.dict) {
+		if sr.Docs() != uint64(ix.nDocs) || sr.Tokens() != ix.tokens || len(sr.dict.Hashes) != ix.dict.Len() {
 			t.Fatalf("%s field%d: merged stream docs=%d tokens=%d dict=%d, fresh %d %d %d", label, f,
-				sr.Docs(), sr.Tokens(), len(sr.dict.Hashes), ix.nDocs, ix.tokens, len(ix.dict))
+				sr.Docs(), sr.Tokens(), len(sr.dict.Hashes), ix.nDocs, ix.tokens, ix.dict.Len())
 		}
 		for _, input := range sourceQueries {
 			qi, errI := ix.ParseTINQL(input)
@@ -559,7 +559,7 @@ func TestLayeredMemoInheritance(t *testing.T) {
 		l := child.layers[0]
 		if step > 0 {
 			l.memo.mu.RLock()
-			e, ok := l.memo.m[apple]
+			e, ok := l.memo.m.Get(apple)
 			l.memo.mu.RUnlock()
 			if !ok || !e.stale {
 				t.Fatalf("step %d: apple memo entry %+v ok=%v, want an inherited stale entry", step, e, ok)
@@ -573,7 +573,7 @@ func TestLayeredMemoInheritance(t *testing.T) {
 			t.Fatalf("step %d: df %d, want %d", step, got, want)
 		}
 		l.memo.mu.RLock()
-		e := l.memo.m[apple]
+		e, _ := l.memo.m.Get(apple)
 		l.memo.mu.RUnlock()
 		if e.stale {
 			t.Fatalf("step %d: memo entry still stale after a lookup", step)
@@ -838,11 +838,11 @@ func TestLayeredDeriveCopiesDeltaAndMemo(t *testing.T) {
 		}
 	}
 	exact := 0
-	for _, e := range parent.memo.m {
+	parent.memo.m.ForEach(func(_ uint64, e dfEntry) {
 		if !e.stale {
 			exact++
 		}
-	}
+	})
 	if exact == 0 {
 		t.Fatal("setup: the parent resolved no df memo entry")
 	}
@@ -851,27 +851,28 @@ func TestLayeredDeriveCopiesDeltaAndMemo(t *testing.T) {
 	if child.delta == parent.delta || child.base != parent.base {
 		t.Fatal("the child must copy the delta and share the base")
 	}
-	for h, idx := range parent.delta.postIdx {
-		cidx, ok := child.delta.postIdx[h]
+	parent.delta.postIdx.ForEach(func(h uint64, idx uint32) {
+		cidx, ok := child.delta.postIdx.Get(h)
 		if !ok {
 			t.Fatal("the child's posting directory lost a term")
 		}
 		if p := parent.delta.postHdrs[idx].sealed; p == nil || child.delta.postHdrs[cidx].sealed != p {
 			t.Fatal("a sealed posting list was copied rather than shared")
 		}
+	})
+	if child.memo.m.Len() != exact {
+		t.Fatalf("child memo holds %d entries, want the parent's %d exact ones", child.memo.m.Len(), exact)
 	}
-	if len(child.memo.m) != exact {
-		t.Fatalf("child memo holds %d entries, want the parent's %d exact ones", len(child.memo.m), exact)
-	}
-	for term, e := range child.memo.m {
-		if !e.stale || parent.memo.m[term].dead != e.dead {
+	child.memo.m.ForEach(func(term uint64, e dfEntry) {
+		pe, _ := parent.memo.m.Get(term)
+		if !e.stale || pe.dead != e.dead {
 			t.Fatalf("child memo entry %x = %+v, want the parent's count marked stale", term, e)
 		}
-	}
-	parentDocs, parentLen := parent.DeltaDocs(), len(parent.delta.dict)
+	})
+	parentDocs, parentLen := parent.DeltaDocs(), parent.delta.dict.Len()
 	child.Add(DocID(5000), "zzyzx quokka apple")
 	child.Freeze()
-	if parent.DeltaDocs() != parentDocs || len(parent.delta.dict) != parentLen {
+	if parent.DeltaDocs() != parentDocs || parent.delta.dict.Len() != parentLen {
 		t.Fatal("a write to the child's delta reached the parent")
 	}
 }

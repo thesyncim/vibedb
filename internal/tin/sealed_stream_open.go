@@ -9,16 +9,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
-func verifyStreamFileCRC(r io.ReaderAt, size int64) error {
+func verifyStreamFileCRC(r io.ReaderAt, size int64, buf []byte) error {
 	payloadLen := size - streamCRCSize
-	var wantBuf [streamCRCSize]byte
-	if _, err := r.ReadAt(wantBuf[:], payloadLen); err != nil {
+	if err := readAtFull(r, buf[:streamCRCSize], payloadLen); err != nil {
 		return fmt.Errorf("tin stream: read crc: %w", err)
 	}
-	wantCRC := binary.LittleEndian.Uint32(wantBuf[:])
-
-	bufLease, buf := acquireTinStreamBuf()
-	defer bufLease.release()
+	wantCRC := binary.LittleEndian.Uint32(buf[:streamCRCSize])
 
 	var gotCRC uint32
 	var off int64
@@ -183,15 +179,17 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 	if r == nil || size < streamFooterSize {
 		return nil, fmt.Errorf("tin stream: truncated file")
 	}
+	bufLease, secBuf := acquireTinStreamBuf()
+	defer bufLease.release()
 	if !opts.SkipFileCRC {
-		if err := verifyStreamFileCRC(r, size); err != nil {
+		if err := verifyStreamFileCRC(r, size, secBuf); err != nil {
 			return nil, err
 		}
 	}
 	footerOff := uint64(size - streamFooterSize)
 
-	var ft [streamFooterSize]byte
-	if err := readAtFull(r, ft[:], int64(footerOff)); err != nil {
+	ft := secBuf[:streamFooterSize]
+	if err := readAtFull(r, ft, int64(footerOff)); err != nil {
 		return nil, fmt.Errorf("tin stream: read footer: %w", err)
 	}
 	if string(ft[0:4]) != streamMagic {
@@ -231,6 +229,18 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		return nil, fmt.Errorf("tin stream: truncated dict")
 	}
 
+	// Peek nDict (4 bytes at dictOff) so lenVals and dictOffsets share one
+	// contiguous []uint32 backing slab (saves one heap allocation per open).
+	// Wait until sec.u32() validates the same value when reading the dict section.
+	if err := readAtFull(r, ft[:4], int64(dictOff)); err != nil {
+		return nil, fmt.Errorf("tin stream: read dict header: %w", err)
+	}
+	peekDict := binary.LittleEndian.Uint32(ft[:4])
+	peekDictNeed := 4 + uint64(peekDict)*8 + (uint64(peekDict)+1)*4
+	if peekDictNeed > dictSize {
+		return nil, fmt.Errorf("tin stream: corrupt dict header")
+	}
+
 	sr := &SealedReader{
 		r:            r,
 		size:         size,
@@ -243,8 +253,6 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		termMeta:     make([]streamTermMeta, nTerms),
 	}
 
-	bufLease, secBuf := acquireTinStreamBuf()
-	defer bufLease.release()
 	sec := streamSectionReader{
 		r:   r,
 		off: int64(dirOff),
@@ -314,6 +322,7 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 	if err != nil {
 		return nil, fmt.Errorf("tin stream: read doc lengths: %w", err)
 	}
+	var dictOffsets []uint32
 	if mode == 0 {
 		if docLenSize != 13+uint64(dlCount)*4 {
 			return nil, fmt.Errorf("tin stream: truncated contiguous doc lengths")
@@ -326,7 +335,10 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		if dlCount > 0 && sr.lenBase > math.MaxUint64-uint64(dlCount-1) {
 			return nil, fmt.Errorf("tin stream: contiguous doc-length base overflows uint64")
 		}
-		lenVals := make([]uint32, dlCount)
+		nOff := uint64(peekDict) + 1
+		u32Slab := make([]uint32, uint64(dlCount)+nOff)
+		lenVals := u32Slab[:dlCount:dlCount]
+		dictOffsets = u32Slab[dlCount : uint64(dlCount)+nOff : uint64(dlCount)+nOff]
 		for i := uint32(0); i < dlCount; {
 			if sec.fill-sec.pos < 4 {
 				if err := sec.refill(4); err != nil {
@@ -351,7 +363,10 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		}
 		sr.lenContig = false
 		lenIDs := make([]uint64, dlCount)
-		lenVals := make([]uint32, dlCount)
+		nOff := uint64(peekDict) + 1
+		u32Slab := make([]uint32, uint64(dlCount)+nOff)
+		lenVals := u32Slab[:dlCount:dlCount]
+		dictOffsets = u32Slab[dlCount : uint64(dlCount)+nOff : uint64(dlCount)+nOff]
 		for i := uint32(0); i < dlCount; {
 			if sec.fill-sec.pos < 8 {
 				if err := sec.refill(8); err != nil {
@@ -447,10 +462,10 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 	if err != nil {
 		return nil, fmt.Errorf("tin stream: read dict: %w", err)
 	}
-	need := 4 + uint64(nDict)*8 + (uint64(nDict)+1)*4
-	if need > dictSize {
-		return nil, fmt.Errorf("tin stream: corrupt dict header")
+	if nDict != peekDict {
+		return nil, fmt.Errorf("tin stream: dict header changed during read")
 	}
+	need := peekDictNeed
 	if nDict == nTerms {
 		shared := true
 		for i := uint32(0); i < nDict; {
@@ -516,7 +531,6 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		sr.dict.Hashes = dictHashes
 	}
 	nOff := uint64(nDict) + 1
-	dictOffsets := make([]uint32, nOff)
 	for i := uint64(0); i < nOff; {
 		if sec.fill-sec.pos < 4 {
 			if err := sec.refill(4); err != nil {

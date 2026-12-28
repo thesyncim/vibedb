@@ -218,7 +218,7 @@ type SealedReadScratch struct {
 	// and position lanes.
 	posCaches  []streamPosTermCache
 	phHashes   []uint64
-	phIndex    map[uint64]int32
+	phIndex    u64Map[int32]
 	phAlt      []int32
 	phAltOff   []int32
 	phCands    []DocID

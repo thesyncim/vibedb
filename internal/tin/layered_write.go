@@ -5,10 +5,60 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
+
+const (
+	maxPooledWriteDocs  = 1 << 18
+	maxPooledWriteTerms = 1 << 18
+	maxPooledWriteSpans = 1 << 17
+	maxPooledWriteBytes = 1 << 20
+)
+
+type layeredWriteScratch struct {
+	deltaIDs   []DocID
+	docIDs     []DocID
+	docLens    []uint32
+	breaks     []DocID
+	deltaTerms []uint64
+	entries    []streamTermEntry
+	dictHashes []uint64
+	rawPayBuf  []byte
+	bSpans     []spanHit
+	dSpans     []spanHit
+	ids        []DocID
+	off        []uint32
+	pos        []uint32
+	enc        streamTermEncoder
+}
+
+var layeredWriteScratchPool = memlife.NewPool(nil, func(s *layeredWriteScratch) bool {
+	s.deltaIDs = memlife.ReuseCap(s.deltaIDs, maxPooledWriteDocs)
+	s.docIDs = memlife.ReuseCap(s.docIDs, maxPooledWriteDocs)
+	s.docLens = memlife.ReuseCap(s.docLens, maxPooledWriteDocs)
+	s.breaks = memlife.ReuseCap(s.breaks, maxPooledWriteDocs)
+	s.deltaTerms = memlife.ReuseCap(s.deltaTerms, maxPooledWriteTerms)
+	s.entries = memlife.ReuseCap(s.entries, maxPooledWriteTerms)
+	s.dictHashes = memlife.ReuseCap(s.dictHashes, maxPooledWriteTerms)
+	s.rawPayBuf = memlife.ReuseCap(s.rawPayBuf, tinSlabMinBytes)
+	s.bSpans = memlife.ReuseCap(s.bSpans, maxPooledWriteSpans)
+	s.dSpans = memlife.ReuseCap(s.dSpans, maxPooledWriteSpans)
+	s.ids = memlife.ReuseCap(s.ids, maxPooledWriteSpans)
+	s.off = memlife.ReuseCap(s.off, maxPooledWriteSpans)
+	s.pos = memlife.ReuseCap(s.pos, maxPooledWriteSpans)
+	s.enc.packedIDs = memlife.ReuseCap(s.enc.packedIDs, maxPooledWriteSpans)
+	s.enc.packedCnts = memlife.ReuseCap(s.enc.packedCnts, maxPooledWriteSpans)
+	s.enc.packedBases = memlife.ReuseCap(s.enc.packedBases, maxPooledWriteSpans)
+	s.enc.packedPos = memlife.ReuseCap(s.enc.packedPos, maxPooledWriteSpans)
+	s.enc.gapsBuf = memlife.ReuseCap(s.enc.gapsBuf, maxPooledWriteSpans)
+	s.enc.hdrs = memlife.ReuseCap(s.enc.hdrs, 4096)
+	s.enc.payload = memlife.ReuseCap(s.enc.payload, maxPooledWriteBytes)
+	return true
+})
 
 // WriteLayeredStream writes l's live view — base minus dead, plus delta —
 // as one "tinF" stream to w without materializing either layer: terms merge
@@ -44,22 +94,40 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 	dead := l.liveDead()
 	delta := l.delta
 
+	lws := layeredWriteScratchPool.Get()
+	defer layeredWriteScratchPool.Put(lws)
+
 	// Live length table, merged ascending by old DocID, then remapped.
 	// While walking base documents we also collect sorted break points — every
 	// dead base DocID and every live base DocID whose (remap(id) - id) shift
 	// differs from the preceding live base DocID — so base-only blocks can
 	// prove zero dead hits and constant shift in O(log B) without decoding.
-	var deltaIDs []DocID
+	deltaIDs := lws.deltaIDs[:0]
 	if delta != nil {
-		deltaIDs = make([]DocID, 0, len(delta.docs))
-		for id := range delta.docs {
-			deltaIDs = append(deltaIDs, id)
+		if cap(deltaIDs) < delta.docs.Len() {
+			deltaIDs = make([]DocID, 0, delta.docs.Len())
+		}
+		for gi := range delta.docs.groups {
+			gr := &delta.docs.groups[gi]
+			occ := u64MatchOccupied(gr.ctrl)
+			for occ != 0 {
+				slot := bits.TrailingZeros64(occ) >> 3
+				occ &= occ - 1
+				deltaIDs = append(deltaIDs, DocID(gr.keys[slot]))
+			}
 		}
 		slices.Sort(deltaIDs)
 	}
+	lws.deltaIDs = deltaIDs
 	nLive, _ := l.corpus()
-	docIDs := make([]DocID, 0, nLive)
-	docLens := make([]uint32, 0, nLive)
+	docIDs := lws.docIDs[:0]
+	if cap(docIDs) < nLive {
+		docIDs = make([]DocID, 0, nLive)
+	}
+	docLens := lws.docLens[:0]
+	if cap(docLens) < nLive {
+		docLens = make([]uint32, 0, nLive)
+	}
 	var tokens uint64
 	minDocLen := uint32(math.MaxUint32)
 	emitDoc := func(id DocID, length uint32) (DocID, error) {
@@ -73,7 +141,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		minDocLen = min(minDocLen, length)
 		return nid, nil
 	}
-	var breaks []DocID
+	breaks := lws.breaks[:0]
 	var prevLiveShift uint64
 	havePrevLive := false
 	var maxBaseDoc DocID
@@ -84,7 +152,8 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 	for i, length := range base.lenVals {
 		id := base.docAt(i)
 		for di < len(deltaIDs) && deltaIDs[di] < id {
-			if _, err := emitDoc(deltaIDs[di], delta.docs[deltaIDs[di]].length); err != nil {
+			meta, _ := delta.docs.Get(uint64(deltaIDs[di]))
+			if _, err := emitDoc(deltaIDs[di], meta.length); err != nil {
 				return 0, err
 			}
 			di++
@@ -108,10 +177,14 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		}
 	}
 	for ; di < len(deltaIDs); di++ {
-		if _, err := emitDoc(deltaIDs[di], delta.docs[deltaIDs[di]].length); err != nil {
+		meta, _ := delta.docs.Get(uint64(deltaIDs[di]))
+		if _, err := emitDoc(deltaIDs[di], meta.length); err != nil {
 			return 0, err
 		}
 	}
+	lws.docIDs = docIDs
+	lws.docLens = docLens
+	lws.breaks = breaks
 	if minDocLen == math.MaxUint32 {
 		minDocLen = 0
 	}
@@ -132,7 +205,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 			inBase := u >= baseLenBase && u-baseLenBase < uint64(len(baseLenVals))
 			if !inBase || dead.Has(nid) {
 				if delta != nil {
-					if m, ok := delta.docs[nid]; ok {
+					if m, ok := delta.docs.Get(u); ok {
 						return m.length
 					}
 				}
@@ -182,31 +255,55 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 	}
 
 	// Terms in hash order: the base directory and the delta's posted terms.
-	var deltaTerms []uint64
+	deltaTerms := lws.deltaTerms[:0]
 	if delta != nil {
-		deltaTerms = make([]uint64, 0, len(delta.postIdx))
-		for h, idx := range delta.postIdx {
-			if delta.postHdrs[idx].docCount() > 0 {
-				deltaTerms = append(deltaTerms, h)
+		if cap(deltaTerms) < delta.postIdx.Len() {
+			deltaTerms = make([]uint64, 0, delta.postIdx.Len())
+		}
+		for gi := range delta.postIdx.groups {
+			gr := &delta.postIdx.groups[gi]
+			occ := u64MatchOccupied(gr.ctrl)
+			for occ != 0 {
+				slot := bits.TrailingZeros64(occ) >> 3
+				occ &= occ - 1
+				if delta.postHdrs[gr.vals[slot]].docCount() > 0 {
+					deltaTerms = append(deltaTerms, gr.keys[slot])
+				}
 			}
 		}
 		slices.Sort(deltaTerms)
 	}
+	lws.deltaTerms = deltaTerms
 	rs := getSealedReadScratch()
 	defer rs.release(true)
 	src := sealedSource{sr: base, rs: rs, dead: dead}
 	swBufLease, swBuf := acquireTinStreamBuf()
 	defer swBufLease.release()
-	sw := &streamWriter{w: w, buf: swBuf[:0]}
-	enc := &streamTermEncoder{}
+	sw := streamWriter{w: w, buf: swBuf[:0]}
+	enc := &lws.enc
 	baseTermCount := len(base.termHashes)
-	entries := make([]streamTermEntry, 0, baseTermCount+len(deltaTerms))
+	needEntries := baseTermCount + len(deltaTerms)
+	entries := lws.entries[:0]
+	if cap(entries) < needEntries {
+		entries = make([]streamTermEntry, 0, needEntries)
+	}
 	var rawPayLease tinSlabLease
 	defer rawPayLease.release()
-	var rawPayBuf []byte
-	var bSpans, dSpans []spanHit
-	var ids []DocID
-	var off, pos []uint32
+	rawPayBuf := lws.rawPayBuf[:0]
+	bSpans := lws.bSpans[:0]
+	dSpans := lws.dSpans[:0]
+	ids := lws.ids[:0]
+	off := lws.off[:0]
+	pos := lws.pos[:0]
+	defer func() {
+		lws.entries = entries[:0]
+		lws.rawPayBuf = rawPayBuf[:0]
+		lws.bSpans = bSpans[:0]
+		lws.dSpans = dSpans[:0]
+		lws.ids = ids[:0]
+		lws.off = off[:0]
+		lws.pos = pos[:0]
+	}()
 	bi, ti := 0, 0
 	for bi < baseTermCount || ti < len(deltaTerms) {
 		var h uint64
@@ -250,7 +347,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 				if err := enc.encodeOpen(ids, off, pos, newLen); err != nil {
 					return sw.n, err
 				}
-				entries = append(entries, enc.writeTerm(sw, h, 1))
+				entries = append(entries, enc.writeTerm(&sw, h, 1))
 				if sw.err != nil {
 					return sw.n, sw.err
 				}
@@ -260,7 +357,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 			// Fast path 1 & 2: raw posting block passthrough for base-only terms
 			// with zero dead docs and constant ordinal shift across each block.
 			if entry, ok, err := base.tryRawCopyTerm(baseEntry, dead, remap, remapIsNil, breaks, maxBaseDoc,
-				rs, &rawPayBuf, &rawPayLease, sw,
+				rs, &rawPayBuf, &rawPayLease, &sw,
 			); err != nil {
 				return sw.n, err
 			} else if ok {
@@ -310,22 +407,28 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		if err := enc.encodeOpen(ids, off, pos, newLen); err != nil {
 			return sw.n, err
 		}
-		entries = append(entries, enc.writeTerm(sw, h, len(ids)))
+		entries = append(entries, enc.writeTerm(&sw, h, len(ids)))
 		if sw.err != nil {
 			return sw.n, sw.err
 		}
 	}
 
 	// The vocabulary is exactly the written terms, already hash ordered.
-	dictHashes := make([]uint64, len(entries))
+	dictHashes := lws.dictHashes[:0]
+	if cap(dictHashes) < len(entries) {
+		dictHashes = make([]uint64, len(entries))
+	} else {
+		dictHashes = dictHashes[:len(entries)]
+	}
 	for i, e := range entries {
 		dictHashes[i] = e.hash
 	}
+	lws.dictHashes = dictHashes
 	baseDictIdx := 0
 	var prevSpellHash uint64
 	spelling := func(h uint64) []byte {
 		if delta != nil {
-			if sp, ok := delta.dict[h]; ok {
+			if sp, ok := delta.dict.Get(h); ok {
 				return delta.spellArena[sp.off : sp.off+sp.length]
 			}
 		}
@@ -502,17 +605,17 @@ func (base *SealedReader) tryRawCopyTerm(
 	if allRangeClean {
 		need := int(totalPayBytes)
 		var pay []byte
-		if need >= tinSlabMinBytes && cap(*rawPayBuf) < need {
+		if need >= tinSlabMinBytes {
 			pay = growTinSlab(rawPayLease, need)
 		} else {
 			pay = extendN((*rawPayBuf)[:0], need)
+			*rawPayBuf = pay
 		}
 		if totalPayBytes > 0 {
 			if err := readAtFull(base.r, pay, int64(payBase)); err != nil {
 				return streamTermEntry{}, false, err
 			}
 		}
-		*rawPayBuf = pay
 		for b := range hdrs {
 			bl := &hdrs[b]
 			idCntBytes := (uint64(bl.idsWords) + uint64(bl.cntsWords)) * 4
@@ -584,17 +687,17 @@ func (base *SealedReader) tryRawCopyTerm(
 			posBytes := totalPayBytes - idCntBytes
 			need := int(posBytes)
 			var rawPos []byte
-			if need >= tinSlabMinBytes && cap(*rawPayBuf) < need {
+			if need >= tinSlabMinBytes {
 				rawPos = growTinSlab(rawPayLease, need)
 			} else {
 				rawPos = extendN((*rawPayBuf)[:0], need)
+				*rawPayBuf = rawPos
 			}
 			if posBytes > 0 {
 				if err := readAtFull(base.r, rawPos, int64(payBase+uint64(bl.payloadRelOff)+idCntBytes)); err != nil {
 					return streamTermEntry{}, false, err
 				}
 			}
-			*rawPayBuf = rawPos
 			termOff := uint64(sw.n)
 			sw.write(rs.hdrBytes)
 			if idCntBytes > 0 {

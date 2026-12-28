@@ -515,24 +515,42 @@ func (s *sealedSource) appendDocLens(_ *queryScratch, docs []DocID, dl []float64
 // lookups never search. The cache slice is sized before any cache is
 // addressed, so cache pointers stay valid for the whole phrase evaluation.
 func (sr *SealedReader) openPhraseCaches(rs *SealedReadScratch, ph []PhrasePos, stats *StreamStats) error {
-	if rs.phIndex == nil {
-		rs.phIndex = make(map[uint64]int32)
-	}
-	clear(rs.phIndex)
+	rs.phIndex.Reset()
 	hashes := rs.phHashes[:0]
 	alt := rs.phAlt[:0]
 	off := extendN(rs.phAltOff[:0], len(ph)+1)
+	useTable := false
 	for t, slot := range ph {
 		off[t] = int32(len(alt))
 		if slot.Any {
 			continue
 		}
 		for _, h := range slot.Alts {
-			ci, ok := rs.phIndex[h]
-			if !ok {
+			var ci int32
+			found := false
+			if useTable {
+				ci, found = rs.phIndex.Get(h)
+			} else {
+				for i, prev := range hashes {
+					if prev == h {
+						ci = int32(i)
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
 				ci = int32(len(hashes))
-				rs.phIndex[h] = ci
 				hashes = append(hashes, h)
+				if useTable {
+					rs.phIndex.Set(h, ci)
+				} else if len(hashes) > 8 {
+					rs.phIndex.Reserve(len(hashes) + 8)
+					for i, prev := range hashes {
+						rs.phIndex.Set(prev, int32(i))
+					}
+					useTable = true
+				}
 			}
 			alt = append(alt, ci)
 		}

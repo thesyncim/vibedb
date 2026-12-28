@@ -1,5 +1,7 @@
 package tin
 
+import "math/bits"
+
 import "slices"
 
 // phraseAnchor returns the first constrained slot with a posting list.
@@ -81,7 +83,7 @@ func (ix *Index) collectPhrase(sc *queryScratch, ph []PhrasePos, slop int, mode 
 	stage := sc.matchPosStage[:0]
 candidates:
 	for _, doc := range cands {
-		meta, ok := ix.docs[doc]
+		meta, ok := ix.docs.Get(uint64(doc))
 		if !ok {
 			continue
 		}
@@ -124,24 +126,39 @@ candidates:
 // With no anchor, every window of width n matches.
 func (ix *Index) phraseWindows(n uint32, mode phraseMode, out *phraseResult) {
 	if mode == phraseAllSpans {
-		for id, meta := range ix.docs {
-			for start := uint32(0); start+n <= meta.length && meta.length > 0; start++ {
-				out.spans = append(out.spans, spanHit{doc: id, start: start, end: start + n})
+		for gi := range ix.docs.groups {
+			gr := &ix.docs.groups[gi]
+			occ := u64MatchOccupied(gr.ctrl)
+			for occ != 0 {
+				slot := bits.TrailingZeros64(occ) >> 3
+				occ &= occ - 1
+				id := DocID(gr.keys[slot])
+				length := gr.vals[slot].length
+				for start := uint32(0); start+n <= length && length > 0; start++ {
+					out.spans = append(out.spans, spanHit{doc: id, start: start, end: start + n})
+				}
 			}
 		}
 		sortSpanHits(out.spans)
 		return
 	}
 	base := len(out.docs)
-	for id, meta := range ix.docs {
-		if n <= meta.length {
-			out.docs = append(out.docs, id)
+	for gi := range ix.docs.groups {
+		gr := &ix.docs.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			if n <= gr.vals[slot].length {
+				out.docs = append(out.docs, DocID(gr.keys[slot]))
+			}
 		}
 	}
 	sortDocIDs(out.docs[base:])
 	if mode == phraseFrequencies {
 		for _, id := range out.docs[base:] {
-			length := ix.docs[id].length
+			meta, _ := ix.docs.Get(uint64(id))
+			length := meta.length
 			out.tf = append(out.tf, float64(length-n+1))
 			out.dl = append(out.dl, float64(length))
 		}
@@ -259,7 +276,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 				}
 				continue
 			}
-			if _, ok := ix.docs[a]; ok && adjacentPair(pa.positions(i), pb.positions(j)) {
+			if ix.docs.Has(uint64(a)) && adjacentPair(pa.positions(i), pb.positions(j)) {
 				out = append(out, a)
 			}
 			i++
@@ -285,7 +302,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 			if drive != pa {
 				mine, other = other, mine
 			}
-			if _, ok := ix.docs[doc]; ok && adjacentPair(mine, other) {
+			if ix.docs.Has(uint64(doc)) && adjacentPair(mine, other) {
 				out = append(out, doc)
 			}
 		}
@@ -320,7 +337,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 			if drive != pa {
 				mine, other = other, mine
 			}
-			if _, ok := ix.docs[doc]; ok && adjacentPair(mine, other) {
+			if ix.docs.Has(uint64(doc)) && adjacentPair(mine, other) {
 				out = append(out, doc)
 			}
 		}
@@ -336,7 +353,7 @@ func (ix *Index) matchSelfPairDocs(sc *queryScratch, p *postings, out []DocID) [
 	if p.sealed == nil {
 		for i, doc := range p.ids {
 			pos := p.positions(i)
-			if _, ok := ix.docs[doc]; ok && adjacentPair(pos, pos) {
+			if ix.docs.Has(uint64(doc)) && adjacentPair(pos, pos) {
 				out = append(out, doc)
 			}
 		}
@@ -350,7 +367,7 @@ func (ix *Index) matchSelfPairDocs(sc *queryScratch, p *postings, out []DocID) [
 			ids, _, _ := ix.sealedBlock(sc, p.sealed, b)
 			doc := ids[k]
 			stage = ix.sealedRowAt(sc, p.sealed, b, int(k), stage[:0])
-			if _, ok := ix.docs[doc]; ok && adjacentPair(stage, stage) {
+			if ix.docs.Has(uint64(doc)) && adjacentPair(stage, stage) {
 				out = append(out, doc)
 			}
 		}

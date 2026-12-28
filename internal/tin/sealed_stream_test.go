@@ -44,24 +44,24 @@ func TestSealedStreamParityAndSkipping(t *testing.T) {
 	}
 
 	// Verify pointer-free CompactDict matches ix.dict completely.
-	if sr.Dict().Len() != len(ix.dict) {
-		t.Fatalf("dict len=%d, want %d", sr.Dict().Len(), len(ix.dict))
+	if sr.Dict().Len() != ix.dict.Len() {
+		t.Fatalf("dict len=%d, want %d", sr.Dict().Len(), ix.dict.Len())
 	}
-	for h, sp := range ix.dict {
+	ix.dict.ForEach(func(h uint64, sp spellSpan) {
 		wantSpell := string(ix.spellArena[sp.off : sp.off+sp.length])
 		if got := string(sr.Dict().Lookup(h)); got != wantSpell {
 			t.Fatalf("dict lookup %x: got %q, want %q", h, got, wantSpell)
 		}
-	}
+	})
 
 	// Verify RAM footprint is dramatically smaller than total posting bytes.
 	var sealedPostingBytes uint64
-	for _, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			sealedPostingBytes += p.sealed.sealedBytes()
 		}
-	}
+	})
 	t.Logf("stream file=%d B, SealedReader RAM=%d B, in-memory sealed postings=%d B",
 		sr.FileSize(), sr.RAMBytes(), sealedPostingBytes)
 
@@ -218,7 +218,7 @@ func TestEdgeCasesAndGallopIntersect(t *testing.T) {
 	spaceIx.Seal()
 	var sealedB uint64
 	var postingsCount uint64
-	for _, idx := range spaceIx.postIdx {
+	spaceIx.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &spaceIx.postHdrs[idx]
 		if p.sealed != nil {
 			sealedB += p.sealed.sealedBytes()
@@ -227,7 +227,7 @@ func TestEdgeCasesAndGallopIntersect(t *testing.T) {
 			sealedB += p.openBytes()
 			postingsCount += uint64(len(p.ids))
 		}
-	}
+	})
 	var streamBuf bytes.Buffer
 	if _, err := WriteSealedStream(spaceIx, &streamBuf); err != nil {
 		t.Fatal(err)

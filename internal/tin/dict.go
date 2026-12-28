@@ -24,13 +24,13 @@ import (
 // of n terms cost n*n/4 entry moves; orderVocabulary pays for the order once
 // per batch of new terms instead.
 func (ix *Index) learnLocked(hash uint64, spelling []byte) {
-	if _, ok := ix.dict[hash]; ok {
+	if ix.dict.Has(hash) {
 		return
 	}
 	off := uint32(len(ix.spellArena))
 	length := uint32(len(spelling))
 	ix.spellArena = append(ix.spellArena, spelling...)
-	ix.dict[hash] = spellSpan{off: off, length: length}
+	ix.dict.Set(hash, spellSpan{off: off, length: length})
 	ix.spellIdx = append(ix.spellIdx, spellEntry{off: off, length: length, hash: hash})
 	ix.spellTail++
 	if len(spelling) > ix.maxSpell {
@@ -146,7 +146,7 @@ type dictExpander interface {
 // outlive Remove, but a fresh index over the same documents would not know
 // a term no document holds, and fuzzy expansion anchors on this lookup.
 func (ix *Index) dictLookup(term uint64) (string, bool) {
-	sp, ok := ix.dict[term]
+	sp, ok := ix.dict.Get(term)
 	if !ok || !ix.posted(term) {
 		return "", false
 	}

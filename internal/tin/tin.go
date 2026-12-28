@@ -18,6 +18,7 @@ package tin
 
 import (
 	"cmp"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -50,10 +51,10 @@ const (
 type Index struct {
 	mu sync.RWMutex
 
-	docs         map[DocID]docMeta
+	docs         u64Map[docMeta]
 	docTerms     []uint64
 	deadDocTerms uint64
-	postIdx      map[uint64]uint32
+	postIdx      u64Map[uint32]
 	postHdrs     []postings
 	postFree     []uint32
 	idSlab       []DocID
@@ -78,7 +79,7 @@ type Index struct {
 	// orderVocabulary merges them in under the write lock, and every reader
 	// of spellIdx takes its lock through rlockVocab or rlockSorted, so
 	// readers only ever see the table fully ordered.
-	dict       map[uint64]spellSpan
+	dict       u64Map[spellSpan]
 	spellIdx   []spellEntry
 	spellTail  int
 	spellArena []byte
@@ -95,7 +96,8 @@ type Index struct {
 	// documents, so a zeroed removal slot is never observed. The docs
 	// map stays the source of truth for everything the arrays do not
 	// cover.
-	docLens map[uint32]*docLenChunk
+	docLens      u64Map[uint32]
+	docLenChunks []docLenChunk
 	// minDocLen is the shortest length ever noted. Removals can only
 	// leave it stale-low, which keeps block score upper bounds valid
 	// (conservative); clearing every document re-establishes it.
@@ -244,25 +246,31 @@ type docLenChunk struct {
 	arr  []uint32
 }
 
+func (ix *Index) docLenChunkOf(key uint32) *docLenChunk {
+	if idx, ok := ix.docLens.Get(uint64(key)); ok {
+		return &ix.docLenChunks[idx]
+	}
+	return nil
+}
+
 // noteDocLength tracks id's length in its chunk's dense array. Call with
-// the document not yet inserted so an empty docs map still establishes
+// the document not yet inserted so an empty docs table still establishes
 // the global minimum. A slot extending its chunk's run appends; a slot
-// landing inside overwrites (replace); anything else stays map-served,
+// landing inside overwrites (replace); anything else stays table-served,
 // so one sparse id never poisons its chunk's later contiguous runs.
 func (ix *Index) noteDocLength(id DocID, length uint32) {
-	if len(ix.docs) == 0 || length < ix.minDocLen {
+	if ix.docs.Len() == 0 || length < ix.minDocLen {
 		ix.minDocLen = length
 	}
 	key := uint32(uint64(id) >> 32)
 	slot := uint64(id) & 0xffffffff
-	c := ix.docLens[key]
-	if c == nil {
-		if ix.docLens == nil {
-			ix.docLens = make(map[uint32]*docLenChunk)
-		}
-		c = &docLenChunk{base: slot}
-		ix.docLens[key] = c
+	idx, ok := ix.docLens.Get(uint64(key))
+	if !ok {
+		idx = uint32(len(ix.docLenChunks))
+		ix.docLenChunks = append(ix.docLenChunks, docLenChunk{base: slot})
+		ix.docLens.Set(uint64(key), idx)
 	}
+	c := &ix.docLenChunks[idx]
 	if d := slot - c.base; d < uint64(len(c.arr)) {
 		c.arr[d] = length
 	} else if d == uint64(len(c.arr)) {
@@ -274,17 +282,18 @@ func (ix *Index) noteDocLength(id DocID, length uint32) {
 func (ix *Index) docLength(id DocID) uint32 {
 	key := uint32(uint64(id) >> 32)
 	slot := uint64(id) & 0xffffffff
-	if c := ix.docLens[key]; c != nil {
+	if c := ix.docLenChunkOf(key); c != nil {
 		if d := slot - c.base; d < uint64(len(c.arr)) {
 			return c.arr[d]
 		}
 	}
-	return ix.docs[id].length
+	meta, _ := ix.docs.Get(uint64(id))
+	return meta.length
 }
 
 // docLength returns id's length using per-query chunk memoization: one cached
-// array probe while scoring walks a chunk run, one map probe at each chunk
-// crossing, and the docs map for ids no dense run covers.
+// array probe while scoring walks a chunk run, one table probe at each chunk
+// crossing, and the docs table for ids no dense run covers.
 func (sc *queryScratch) docLength(ix *Index, id DocID) uint32 {
 	key := uint32(uint64(id) >> 32)
 	slot := uint64(id) & 0xffffffff
@@ -293,7 +302,7 @@ func (sc *queryScratch) docLength(ix *Index, id DocID) uint32 {
 			return sc.lenCacheArr[d]
 		}
 	}
-	if c := ix.docLens[key]; c != nil {
+	if c := ix.docLenChunkOf(key); c != nil {
 		sc.lenCacheOK = true
 		sc.lenCacheKey = key
 		sc.lenCacheArr = c.arr
@@ -302,7 +311,8 @@ func (sc *queryScratch) docLength(ix *Index, id DocID) uint32 {
 			return c.arr[d]
 		}
 	}
-	return ix.docs[id].length
+	meta, _ := ix.docs.Get(uint64(id))
+	return meta.length
 }
 
 // spellSpan locates one folded spelling inside Index.spellArena without a Go
@@ -350,14 +360,14 @@ type postings struct {
 }
 
 func (ix *Index) postingsOf(hash uint64) *postings {
-	if idx, ok := ix.postIdx[hash]; ok {
+	if idx, ok := ix.postIdx.Get(hash); ok {
 		return &ix.postHdrs[idx]
 	}
 	return nil
 }
 
 func (ix *Index) putPostingsLocked(hash uint64, p postings) *postings {
-	if idx, ok := ix.postIdx[hash]; ok {
+	if idx, ok := ix.postIdx.Get(hash); ok {
 		ix.postHdrs[idx] = p
 		return &ix.postHdrs[idx]
 	}
@@ -370,7 +380,7 @@ func (ix *Index) putPostingsLocked(hash uint64, p postings) *postings {
 		idx = uint32(len(ix.postHdrs))
 		ix.postHdrs = append(ix.postHdrs, p)
 	}
-	ix.postIdx[hash] = idx
+	ix.postIdx.Set(hash, idx)
 	return &ix.postHdrs[idx]
 }
 
@@ -402,11 +412,7 @@ func (ix *Index) allocOpenPostingsLocked(hash uint64) *postings {
 
 // NewIndex returns an empty Index.
 func NewIndex() *Index {
-	return &Index{
-		docs:    make(map[DocID]docMeta),
-		postIdx: make(map[uint64]uint32),
-		dict:    make(map[uint64]spellSpan),
-	}
+	return &Index{}
 }
 
 // Docs returns the number of indexed documents.
@@ -425,47 +431,51 @@ func (ix *Index) Clone() *Index {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 	cp := &Index{
-		docs:         make(map[DocID]docMeta, len(ix.docs)),
+		docs:         ix.docs.Clone(),
 		docTerms:     append([]uint64(nil), ix.docTerms...),
 		deadDocTerms: ix.deadDocTerms,
-		postIdx:      make(map[uint64]uint32, len(ix.postIdx)),
-		postHdrs:     make([]postings, 0, len(ix.postIdx)),
+		postIdx:      ix.postIdx.Clone(),
+		postHdrs:     make([]postings, len(ix.postHdrs)),
+		postFree:     slices.Clone(ix.postFree),
 		nDocs:        ix.nDocs,
 		tokens:       ix.tokens,
 		sorted:       ix.sorted,
-		dict:         make(map[uint64]spellSpan, len(ix.dict)),
+		dict:         ix.dict.Clone(),
 		spellIdx:     append([]spellEntry(nil), ix.spellIdx...),
 		spellArena:   append([]byte(nil), ix.spellArena...),
 		maxSpell:     ix.maxSpell,
 		minDocLen:    ix.minDocLen,
 		analyzer:     ix.analyzer,
 	}
-	for id, meta := range ix.docs {
-		cp.docs[id] = meta
-	}
-	for h, idx := range ix.postIdx {
-		p := &ix.postHdrs[idx]
-		if p.sealed != nil {
-			cp.putPostingsLocked(h, postings{sealed: p.sealed})
-			continue
+	for gi := range ix.postIdx.groups {
+		gr := &ix.postIdx.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			idx := gr.vals[slot]
+			p := &ix.postHdrs[idx]
+			if p.sealed != nil {
+				cp.postHdrs[idx] = postings{sealed: p.sealed}
+				continue
+			}
+			ids := make([]DocID, len(p.ids))
+			copy(ids, p.ids)
+			off := make([]uint32, len(p.off))
+			copy(off, p.off)
+			pos := make([]uint32, len(p.pos))
+			copy(pos, p.pos)
+			cp.postHdrs[idx] = postings{ids: ids, off: off, pos: pos}
 		}
-		ids := make([]DocID, len(p.ids))
-		copy(ids, p.ids)
-		off := make([]uint32, len(p.off))
-		copy(off, p.off)
-		pos := make([]uint32, len(p.pos))
-		copy(pos, p.pos)
-		cp.putPostingsLocked(h, postings{ids: ids, off: off, pos: pos})
 	}
-	for h, sp := range ix.dict {
-		cp.dict[h] = sp
-	}
-	if len(ix.docLens) > 0 {
-		cp.docLens = make(map[uint32]*docLenChunk, len(ix.docLens))
-		for k, c := range ix.docLens {
+	if len(ix.docLenChunks) > 0 {
+		cp.docLens = ix.docLens.Clone()
+		cp.docLenChunks = make([]docLenChunk, len(ix.docLenChunks))
+		for i := range ix.docLenChunks {
+			c := &ix.docLenChunks[i]
 			arr := make([]uint32, len(c.arr))
 			copy(arr, c.arr)
-			cp.docLens[k] = &docLenChunk{base: c.base, arr: arr}
+			cp.docLenChunks[i] = docLenChunk{base: c.base, arr: arr}
 		}
 	}
 	return cp
@@ -483,7 +493,7 @@ func (ix *Index) Add(id DocID, text string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 
-	if old, ok := ix.docs[id]; ok {
+	if old, ok := ix.docs.Get(uint64(id)); ok {
 		ix.removeLocked(id, old)
 	}
 
@@ -509,7 +519,7 @@ func (ix *Index) Add(id DocID, text string) {
 		scanStringRec(text, spell, emit)
 	}
 	ix.noteDocLength(id, length)
-	ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff}
+	ix.docs.Set(uint64(id), docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff})
 	ix.nDocs++
 	ix.tokens += uint64(length)
 	ix.sorted = false
@@ -528,7 +538,7 @@ func (ix *Index) AddBytes(id DocID, text []byte) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 
-	if old, ok := ix.docs[id]; ok {
+	if old, ok := ix.docs.Get(uint64(id)); ok {
 		ix.removeLocked(id, old)
 	}
 
@@ -554,7 +564,7 @@ func (ix *Index) AddBytes(id DocID, text []byte) {
 		scanBytesRec(text, spell, emit)
 	}
 	ix.noteDocLength(id, length)
-	ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff}
+	ix.docs.Set(uint64(id), docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff})
 	ix.nDocs++
 	ix.tokens += uint64(length)
 	ix.sorted = false
@@ -587,7 +597,7 @@ func (ix *Index) appendLocked(id DocID, hash uint64, pos uint32) {
 func (ix *Index) Remove(id DocID) bool {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	old, ok := ix.docs[id]
+	old, ok := ix.docs.Get(uint64(id))
 	if !ok {
 		return false
 	}
@@ -603,7 +613,7 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 	// pay it anyway.
 	ix.ensureSorted()
 	for _, hash := range ix.docTerms[old.termOff : old.termOff+old.termLen] {
-		idx, ok := ix.postIdx[hash]
+		idx, ok := ix.postIdx.Get(hash)
 		if !ok {
 			continue
 		}
@@ -632,12 +642,12 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 		p.off = append(p.off[:lo], p.off[lo+1:]...)
 		if len(p.ids) == 0 {
 			ix.postHdrs[idx] = postings{}
-			delete(ix.postIdx, hash)
+			ix.postIdx.Delete(hash)
 			ix.postFree = append(ix.postFree, idx)
 		}
 	}
-	delete(ix.docs, id)
-	if c := ix.docLens[uint32(uint64(id)>>32)]; c != nil {
+	ix.docs.Delete(uint64(id))
+	if c := ix.docLenChunkOf(uint32(uint64(id) >> 32)); c != nil {
 		if d := uint64(id)&0xffffffff - c.base; d < uint64(len(c.arr)) {
 			c.arr[d] = 0
 		}
@@ -645,7 +655,7 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 	ix.nDocs--
 	ix.tokens -= uint64(old.length)
 	ix.deadDocTerms += uint64(old.termLen)
-	if len(ix.docs) == 0 {
+	if ix.docs.Len() == 0 {
 		ix.docTerms = ix.docTerms[:0]
 		ix.deadDocTerms = 0
 	} else if len(ix.docTerms) > 4096 && ix.deadDocTerms > uint64(len(ix.docTerms))/2 {
@@ -659,16 +669,23 @@ func (ix *Index) compactDocTermsLocked() {
 		live = 0
 	}
 	next := make([]uint64, 0, live)
-	for id, meta := range ix.docs {
-		if meta.termLen == 0 {
-			meta.termOff = 0
-			ix.docs[id] = meta
-			continue
+	for gi := range ix.docs.groups {
+		gr := &ix.docs.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			meta := gr.vals[slot]
+			if meta.termLen == 0 {
+				meta.termOff = 0
+				gr.vals[slot] = meta
+				continue
+			}
+			off := uint32(len(next))
+			next = append(next, ix.docTerms[meta.termOff:meta.termOff+meta.termLen]...)
+			meta.termOff = off
+			gr.vals[slot] = meta
 		}
-		off := uint32(len(next))
-		next = append(next, ix.docTerms[meta.termOff:meta.termOff+meta.termLen]...)
-		meta.termOff = off
-		ix.docs[id] = meta
 	}
 	ix.docTerms = next
 	ix.deadDocTerms = 0
@@ -726,13 +743,19 @@ func (ix *Index) ensureSorted() {
 	}
 	scratch := getPostingSortScratch()
 	defer scratch.release()
-	for _, idx := range ix.postIdx {
-		p := &ix.postHdrs[idx]
-		// Sealed lists are sorted by construction; mutators unseal.
-		if p.sealed != nil || len(p.ids) < 2 {
-			continue
+	for gi := range ix.postIdx.groups {
+		gr := &ix.postIdx.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			p := &ix.postHdrs[gr.vals[slot]]
+			// Sealed lists are sorted by construction; mutators unseal.
+			if p.sealed != nil || len(p.ids) < 2 {
+				continue
+			}
+			p.sort(scratch)
 		}
-		p.sort(scratch)
 	}
 	ix.sorted = true
 }
@@ -746,17 +769,23 @@ func (ix *Index) Seal() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.ensureSorted()
-	for _, idx := range ix.postIdx {
-		p := &ix.postHdrs[idx]
-		if p.sealed != nil {
-			continue
-		}
-		// Adopt the packed form only when it shrinks: the block
-		// directory costs ~52 bytes, so rare-term lists stay open.
-		// Compression never regresses space, by construction.
-		if s := p.seal(ix); s != nil && s.sealedBytes() < p.openBytes() {
-			p.sealed = s
-			p.ids, p.off, p.pos = nil, nil, nil
+	for gi := range ix.postIdx.groups {
+		gr := &ix.postIdx.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			p := &ix.postHdrs[gr.vals[slot]]
+			if p.sealed != nil {
+				continue
+			}
+			// Adopt the packed form only when it shrinks: the block
+			// directory costs ~52 bytes, so rare-term lists stay open.
+			// Compression never regresses space, by construction.
+			if s := p.seal(ix); s != nil && s.sealedBytes() < p.openBytes() {
+				p.sealed = s
+				p.ids, p.off, p.pos = nil, nil, nil
+			}
 		}
 	}
 	// Release unused open-posting slab tails and oversized build scratch.
@@ -880,9 +909,15 @@ func (ix *Index) ForEachLiveDocID(fn func(DocID) bool) {
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	for id := range ix.docs {
-		if !fn(id) {
-			return
+	for gi := range ix.docs.groups {
+		gr := &ix.docs.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			if !fn(DocID(gr.keys[slot])) {
+				return
+			}
 		}
 	}
 }

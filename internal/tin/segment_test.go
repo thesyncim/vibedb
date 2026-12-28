@@ -127,8 +127,8 @@ func TestSegmentSparseShipAndQuery(t *testing.T) {
 		t.Fatalf("%d sealed lists, want at least 2", len(seg.Lists))
 	}
 	var terms []string
-	for term := range seg.Lists {
-		terms = append(terms, seg.Dict[term])
+	for _, entry := range seg.Lists {
+		terms = append(terms, string(seg.Dict.Lookup(entry.Term)))
 	}
 	slices.Sort(terms)
 	battery := []string{terms[0], terms[0] + " AND " + terms[1]}
@@ -151,12 +151,16 @@ func TestSegmentSparseShipAndQuery(t *testing.T) {
 	}
 	// Open lists never ship: a term left open matches on the sender
 	// and empty on the receiver, by contract.
-	for term, idx := range sender.postIdx {
+	done := false
+	sender.postIdx.ForEach(func(term uint64, idx uint32) {
+		if done {
+			return
+		}
 		p := &sender.postHdrs[idx]
 		if p.sealed != nil {
-			continue
+			return
 		}
-		spell := seg.Dict[term]
+		spell := string(seg.Dict.Lookup(term))
 		qs, err := sender.ParseTINQL(spell)
 		if err != nil {
 			t.Fatal(err)
@@ -166,13 +170,13 @@ func TestSegmentSparseShipAndQuery(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(sender.Match(qs, nil)) == 0 {
-			continue
+			return
 		}
 		if got := receiver.Match(qr, nil); len(got) != 0 {
 			t.Fatalf("open term %q matched %v on receiver", spell, got)
 		}
-		break
-	}
+		done = true
+	})
 }
 
 func TestSegmentRejects(t *testing.T) {
@@ -203,10 +207,10 @@ func TestSegmentRejects(t *testing.T) {
 	}
 	// Valid wire, impossible accounting: a list larger than the corpus.
 	bad := seg
-	for term, s := range seg.Lists {
-		cp := *s
+	for _, entry := range seg.Lists {
+		cp := *entry.Postings
 		cp.n = uint32(seg.NDocs + 1)
-		bad.Lists = map[uint64]*sealedPostings{term: &cp}
+		bad.Lists = []SegmentList{{Term: entry.Term, Postings: &cp}}
 		break
 	}
 	if _, err := OpenSegment(bad); err == nil {
@@ -225,13 +229,6 @@ func TestSegmentRejects(t *testing.T) {
 // strict prefix errors, bad modes/gaps/lengths rejected, wraparound
 // duplicates caught).
 func TestLensSection(t *testing.T) {
-	toMap := func(ids []DocID, lens []uint32) map[DocID]uint32 {
-		m := make(map[DocID]uint32, len(ids))
-		for i, id := range ids {
-			m[id] = lens[i]
-		}
-		return m
-	}
 	cases := []struct {
 		name string
 		ids  []DocID
@@ -244,17 +241,17 @@ func TestLensSection(t *testing.T) {
 		{"clustered", []DocID{9, 10, 11, 5000, 5001}, []uint32{100, 2, 30000, 4, 4}},
 	}
 	for _, c := range cases {
-		wire := appendLensSection(nil, c.ids, toMap(c.ids, c.lens))
+		wire := appendLensSection(nil, c.ids, c.lens)
 		r := &sealReader{b: wire}
 		n := int(r.u32())
 		if n != len(c.ids) {
 			t.Fatalf("%s: count %d, want %d", c.name, n, len(c.ids))
 		}
-		got, err := r.readLensSection(n)
+		gotIDs, gotLens, err := r.readLensSection(n)
 		if err != nil {
 			t.Fatalf("%s: decode: %v", c.name, err)
 		}
-		if !reflect.DeepEqual(got, toMap(c.ids, c.lens)) {
+		if !slices.Equal(gotIDs, c.ids) || !slices.Equal(gotLens, c.lens) {
 			t.Fatalf("%s: round trip changed lengths", c.name)
 		}
 		if len(r.b) != 0 {
@@ -266,27 +263,27 @@ func TestLensSection(t *testing.T) {
 			if r.err != nil {
 				continue
 			}
-			if _, err := r.readLensSection(n); err == nil {
+			if _, _, err := r.readLensSection(n); err == nil {
 				t.Fatalf("%s: prefix %d accepted", c.name, i)
 			}
 		}
 	}
 	// Bad mode byte (offset 4, after the count).
-	wire := appendLensSection(nil, []DocID{1, 2}, map[DocID]uint32{1: 1, 2: 2})
+	wire := appendLensSection(nil, []DocID{1, 2}, []uint32{1, 2})
 	bad := bytes.Clone(wire)
 	bad[4] = 2
 	r := &sealReader{b: bad}
 	_ = r.u32()
-	if _, err := r.readLensSection(2); err == nil {
+	if _, _, err := r.readLensSection(2); err == nil {
 		t.Fatal("bad mode accepted")
 	}
 	// Zero gap (gapped ids 10, 20: mode at 4, base at 5..13, gap at 13).
-	wire = appendLensSection(nil, []DocID{10, 20, 30}, map[DocID]uint32{10: 1, 20: 1, 30: 1})
+	wire = appendLensSection(nil, []DocID{10, 20, 30}, []uint32{1, 1, 1})
 	bad = bytes.Clone(wire)
 	bad[13] = 0
 	r = &sealReader{b: bad}
 	_ = r.u32()
-	if _, err := r.readLensSection(3); err == nil {
+	if _, _, err := r.readLensSection(3); err == nil {
 		t.Fatal("zero gap accepted")
 	}
 	// Wraparound duplicate: base 0, gaps 2^63, 2^63 wrap back to 0.
@@ -301,7 +298,7 @@ func TestLensSection(t *testing.T) {
 	wrap = binary.AppendUvarint(wrap, 1)
 	r = &sealReader{b: wrap}
 	_ = r.u32()
-	if _, err := r.readLensSection(3); err == nil {
+	if _, _, err := r.readLensSection(3); err == nil {
 		t.Fatal("wraparound duplicate accepted")
 	}
 }
@@ -309,8 +306,8 @@ func TestLensSection(t *testing.T) {
 func BenchmarkSegmentShip(b *testing.B) {
 	sender := segmentCorpus(b, 8192)
 	var sealedTotal uint64
-	for _, idx := range sender.postIdx {
-		p := &sender.postHdrs[idx]
+	for i := range sender.postHdrs {
+		p := &sender.postHdrs[i]
 		if p.sealed != nil {
 			sealedTotal += p.sealed.sealedBytes()
 		}

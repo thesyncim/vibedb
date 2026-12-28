@@ -3,6 +3,7 @@ package tin
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -94,7 +95,8 @@ func (m *MultiFieldIndex) ScoreTINQL(tinql string, topK int, fieldWeights map[st
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	combined := make(map[DocID]float64, topK*2)
+	var combined u64Map[float64]
+	combined.Reserve(topK * 2)
 	var scratch []Scored
 	for i, spec := range m.specs {
 		weight := spec.Weight
@@ -113,15 +115,26 @@ func (m *MultiFieldIndex) ScoreTINQL(tinql string, topK int, fieldWeights map[st
 		hits := m.indexes[i].Score(q, 0, scratch[:0])
 		scratch = hits[:0]
 		for _, h := range hits {
-			combined[h.Doc] += h.Score * weight
+			k := uint64(h.Doc)
+			if ptr := combined.GetPtr(k); ptr != nil {
+				*ptr += h.Score * weight
+			} else {
+				combined.Set(k, h.Score*weight)
+			}
 		}
 	}
-	if len(combined) == 0 {
+	if combined.Len() == 0 {
 		return nil, nil
 	}
-	out := make([]Scored, 0, len(combined))
-	for doc, score := range combined {
-		out = append(out, Scored{Doc: doc, Score: score})
+	out := make([]Scored, 0, combined.Len())
+	for gi := range combined.groups {
+		gr := &combined.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			out = append(out, Scored{Doc: DocID(gr.keys[slot]), Score: gr.vals[slot]})
+		}
 	}
 	return topKScored(out, topK), nil
 }

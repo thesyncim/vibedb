@@ -199,7 +199,7 @@ func TestVocabularyMergeKeepsEveryTerm(t *testing.T) {
 			t.Fatalf("%s: table %q, want %q", name, got, all)
 		}
 		for _, e := range ix.spellIdx {
-			if span := ix.dict[e.hash]; span.off != e.off || span.length != e.length {
+			if span, _ := ix.dict.Get(e.hash); span.off != e.off || span.length != e.length {
 				t.Fatalf("%s: table entry and dictionary disagree for %q",
 					name, ix.spellArena[e.off:e.off+e.length])
 			}

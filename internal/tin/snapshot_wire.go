@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"sort"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -63,7 +64,7 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 
-	out := make([]byte, 0, 256+len(ix.docs)*32+len(ix.postIdx)*64)
+	out := make([]byte, 0, 256+ix.docs.Len()*32+ix.postIdx.Len()*64)
 	out = append(out, snapshotWireMagic...)
 	out = append(out, snapshotWireVersion)
 	out = binary.LittleEndian.AppendUint32(out, uint32(ix.nDocs))
@@ -84,14 +85,20 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	}
 
 	// Documents in deterministic DocID order.
-	docIDs := make([]DocID, 0, len(ix.docs))
-	for id := range ix.docs {
-		docIDs = append(docIDs, id)
+	docIDs := make([]DocID, 0, ix.docs.Len())
+	for gi := range ix.docs.groups {
+		gr := &ix.docs.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			docIDs = append(docIDs, DocID(gr.keys[slot]))
+		}
 	}
 	sort.Slice(docIDs, func(i, j int) bool { return docIDs[i] < docIDs[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(docIDs)))
 	for _, id := range docIDs {
-		meta := ix.docs[id]
+		meta, _ := ix.docs.Get(uint64(id))
 		out = binary.LittleEndian.AppendUint64(out, uint64(id))
 		out = binary.LittleEndian.AppendUint32(out, meta.length)
 		out = binary.LittleEndian.AppendUint32(out, meta.termLen)
@@ -101,9 +108,15 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	}
 
 	// Postings in deterministic hash order.
-	hashes := make([]uint64, 0, len(ix.postIdx))
-	for h := range ix.postIdx {
-		hashes = append(hashes, h)
+	hashes := make([]uint64, 0, ix.postIdx.Len())
+	for gi := range ix.postIdx.groups {
+		gr := &ix.postIdx.groups[gi]
+		occ := u64MatchOccupied(gr.ctrl)
+		for occ != 0 {
+			slot := bits.TrailingZeros64(occ) >> 3
+			occ &= occ - 1
+			hashes = append(hashes, gr.keys[slot])
+		}
 	}
 	sort.Slice(hashes, func(i, j int) bool { return hashes[i] < hashes[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(hashes)))
@@ -170,7 +183,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		return nil, fmt.Errorf("tin snapshot wire: bad dict count %d", nDict)
 	}
 	ix := NewIndex()
-	ix.dict = make(map[uint64]spellSpan, nDict)
+	ix.dict.Reserve(nDict)
 	ix.spellIdx = make([]spellEntry, nDict)
 	ix.spellArena = make([]byte, 0, nDict*8)
 	prev := make([]byte, 0, 64)
@@ -203,7 +216,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		length := uint32(len(prev))
 		ix.spellArena = append(ix.spellArena, prev...)
 		h := fnv64aBytes(prev)
-		ix.dict[h] = spellSpan{off: off, length: length}
+		ix.dict.Set(h, spellSpan{off: off, length: length})
 		ix.spellIdx[i] = spellEntry{off: off, length: length, hash: h}
 		if len(prev) > ix.maxSpell {
 			ix.maxSpell = len(prev)
@@ -217,7 +230,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if docCount < 0 || docCount != nDocs || docCount > len(r.b)/16 {
 		return nil, fmt.Errorf("tin snapshot wire: bad doc count %d (header %d)", docCount, nDocs)
 	}
-	ix.docs = make(map[DocID]docMeta, docCount)
+	ix.docs.Reserve(docCount)
 	ix.docTerms = make([]uint64, 0, docCount*4)
 	for i := 0; i < docCount; i++ {
 		id := DocID(r.u64())
@@ -237,7 +250,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 			return nil, r.err
 		}
 		ix.noteDocLength(id, length)
-		ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(nTerms)}
+		ix.docs.Set(uint64(id), docMeta{length: length, termOff: termOff, termLen: uint32(nTerms)})
 	}
 	ix.nDocs = nDocs
 	ix.tokens = tokens
@@ -250,7 +263,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if nPost < 0 || nPost > len(r.b)/9 {
 		return nil, fmt.Errorf("tin snapshot wire: bad postings count %d", nPost)
 	}
-	ix.postIdx = make(map[uint64]uint32, nPost)
+	ix.postIdx.Reserve(nPost)
 	ix.postHdrs = make([]postings, 0, nPost)
 	var idArena []DocID
 	var offArena []uint32
