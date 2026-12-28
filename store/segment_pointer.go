@@ -20,42 +20,32 @@ var (
 	}
 )
 
-// AppendPointer resolves one compiled pointer against every document in the
-// segment, in ordinal order, appending one RawValue per document to dst: the
-// target's exact source bytes when present, the zero RawValue when absent. It
-// returns the extended slice. The zero RawValue is the library's standing
-// invalid value — no bytes, Kind Invalid — and a present target always has at
-// least one byte, so absence needs no side channel and dst[i] stays aligned
-// with document i. Appended values borrow the segment's arenas under the usual
-// RawValue lifetime rules.
-//
-// Each pointer token carries its content hash, precomputed once by
-// CompilePointer, so per-document resolution rehashes nothing on
-// key-hash-enriched objects (see document.IndexOptions.HashKeys).
-// Resolution semantics per document are exactly Index.PointerCompiled's: an
-// invalid array-index token for an array target stops the batch, returning
-// dst truncated to its original length and the token's error.
-//
-// A shape-taped document resolves the first token against its stored shape —
-// one memoized ordinal per shape, no key bytes touched — and descends any
-// remaining tokens from the value through the ordinary compiled-pointer
-// loop, so both storage forms share one resolution semantics.
-func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
+func (s *Segment) appendClassicPointers(dst []vibejson.RawValue, rows []int, n int, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
 	mark := len(dst)
-	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
-		docs := s.docs
-		for i := range docs {
-			node, ok, err := docs[i].PointerCompiled(pointer)
-			if err != nil {
-				return dst[:mark], err
-			}
-			if !ok {
-				dst = append(dst, vibejson.RawValue{})
-				continue
-			}
-			dst = append(dst, node.Raw())
+	docs := s.docs
+	for pos := range n {
+		i := pos
+		if rows != nil {
+			i = rows[pos]
 		}
-		return dst, nil
+		node, ok, err := docs[i].PointerCompiled(pointer)
+		if err != nil {
+			return dst[:mark], err
+		}
+		if !ok {
+			dst = append(dst, vibejson.RawValue{})
+			continue
+		}
+		dst = append(dst, node.Raw())
+	}
+	return dst, nil
+}
+
+// AppendPointer resolves pointer against every document in s, appending one
+// RawValue (or zero when absent) per ordinal. On error dst is truncated.
+func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
+		return s.appendClassicPointers(dst, nil, len(s.docs), pointer)
 	}
 	return s.appendCompactPointers(dst, nil, s.Len(), pointer)
 }
@@ -73,21 +63,8 @@ func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 // engines applying an inverted posting list before materializing projected or
 // aggregate columns: its work is O(len(rows)), not O(s.Len()).
 func (s *Segment) AppendPointerRows(dst []vibejson.RawValue, rows []int, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
-	mark := len(dst)
 	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
-		docs := s.docs
-		for _, i := range rows {
-			node, ok, err := docs[i].PointerCompiled(pointer)
-			if err != nil {
-				return dst[:mark], err
-			}
-			if !ok {
-				dst = append(dst, vibejson.RawValue{})
-				continue
-			}
-			dst = append(dst, node.Raw())
-		}
-		return dst, nil
+		return s.appendClassicPointers(dst, rows, len(rows), pointer)
 	}
 	return s.appendCompactPointers(dst, rows, len(rows), pointer)
 }

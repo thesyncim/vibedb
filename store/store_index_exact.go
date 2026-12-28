@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"math"
 	"math/bits"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibejson"
@@ -163,26 +163,7 @@ func storeIndexTupleHash(seed maphash.Seed, values []vibejson.RawValue) (uint64,
 }
 
 func storeIndexRawValueHash(seed maphash.Seed, v vibejson.RawValue) (uint64, bool) {
-	switch v.Kind() {
-	case document.Null:
-		return postScalarBucket(postTagNull, 0), true
-	case document.Bool:
-		value, _ := v.Bool()
-		tag := uint64(postTagFalse)
-		if value {
-			tag = postTagTrue
-		}
-		return postScalarBucket(tag, 0), true
-	case document.Number:
-		value, ok := v.Float64()
-		if !ok {
-			return postScalarBucket(postTagNumberWide, 0), true
-		}
-		if value == 0 {
-			value = 0
-		}
-		return postScalarBucket(postTagNumber, math.Float64bits(value)), true
-	case document.String:
+	if v.Kind() == document.String {
 		if content, clean := v.StringBytes(); clean {
 			return postScalarBucket(postTagString, maphash.Bytes(seed, content)), true
 		}
@@ -196,9 +177,8 @@ func storeIndexRawValueHash(seed maphash.Seed, v vibejson.RawValue) (uint64, boo
 			}
 			_ = h.WriteByte(b)
 		}
-	default:
-		return 0, false
 	}
+	return postNonStringScalarHash(v.Kind(), func() (bool, bool) { b, _ := v.Bool(); return b, true }, v.Float64)
 }
 
 func (c *Chunk) indexHash(slot int, exact *ExactIndex, out *[MaxIndexColumns]vibejson.RawValue) (uint64, bool) {
@@ -402,38 +382,40 @@ func (s Snapshot) exactIndex(name string) (storeIndexSnapshot, bool) {
 	if s.state == nil {
 		return storeIndexSnapshot{}, false
 	}
-	lo, hi := 0, len(s.state.secondary)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if s.state.secondary[mid].name < name {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == len(s.state.secondary) || s.state.secondary[lo].name != name {
+	i, ok := slices.BinarySearchFunc(s.state.secondary, name, func(idx storeIndexSnapshot, target string) int {
+		return strings.Compare(idx.name, target)
+	})
+	if !ok {
 		return storeIndexSnapshot{}, false
 	}
-	return s.state.secondary[lo], true
+	return s.state.secondary[i], true
 }
 
-func (s Snapshot) visitIndexMatches(name string, values []vibejson.Index, visit func(uint32, *Chunk, int)) error {
+func (s Snapshot) resolveIndexQuery(name string, values []vibejson.Index) (storeIndexSnapshot, uint64, [MaxIndexColumns]vibejson.RawValue, error) {
+	var want [MaxIndexColumns]vibejson.RawValue
 	index, ok := s.exactIndex(name)
 	if !ok {
-		return ErrIndexNotFound
+		return storeIndexSnapshot{}, 0, want, ErrIndexNotFound
 	}
 	if len(values) != int(index.exact.N) {
-		return ErrIndexArity
+		return storeIndexSnapshot{}, 0, want, ErrIndexArity
 	}
-	var want [MaxIndexColumns]vibejson.RawValue
 	for i := range values {
 		root := values[i].Root()
 		if _, scalar := postValueHash(root); !scalar {
-			return ErrIndexScalar
+			return storeIndexSnapshot{}, 0, want, ErrIndexScalar
 		}
 		want[i] = root.Raw()
 	}
 	hash, _ := storeIndexTupleHash(index.exact.seed, want[:index.exact.N])
+	return index, hash, want, nil
+}
+
+func (s Snapshot) visitIndexMatches(name string, values []vibejson.Index, visit func(uint32, *Chunk, int)) error {
+	index, hash, want, err := s.resolveIndexQuery(name, values)
+	if err != nil {
+		return err
+	}
 	if index.state != IndexReady {
 		s.state.Chunks.Each(func(chunkID uint32, chunk *Chunk) bool {
 			for live := chunk.Live; live != 0; live &= live - 1 {
@@ -472,22 +454,10 @@ func (s Snapshot) visitIndexMatches(name string, values []vibejson.Index, visit 
 // A building index falls back to AppendIndexMasks and therefore remains exact.
 // With sufficient dst capacity the operation allocates nothing.
 func (s Snapshot) AppendIndexCandidateMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
-	index, ok := s.exactIndex(name)
-	if !ok {
-		return dst, ErrIndexNotFound
+	index, hash, _, err := s.resolveIndexQuery(name, values)
+	if err != nil {
+		return dst, err
 	}
-	if len(values) != int(index.exact.N) {
-		return dst, ErrIndexArity
-	}
-	var want [MaxIndexColumns]vibejson.RawValue
-	for i := range values {
-		root := values[i].Root()
-		if _, scalar := postValueHash(root); !scalar {
-			return dst, ErrIndexScalar
-		}
-		want[i] = root.Raw()
-	}
-	hash, _ := storeIndexTupleHash(index.exact.seed, want[:index.exact.N])
 	if index.state != IndexReady {
 		return s.AppendIndexMasks(dst, name, values...)
 	}

@@ -169,11 +169,10 @@ func (out *storeIndexPostingNode) mergeBulkInto(
 			last++
 		}
 		slot := out.slots[i]
-		if last-first == 1 {
+		sub := groups[first:last]
+		if last-first == 1 && slot.child == nil {
 			g := groups[first]
-			if slot.child != nil {
-				slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift)
-			} else if slot.leaf == nil {
+			if slot.leaf == nil {
 				slot.leaf = g.postingLeaf(nodes, nil)
 			} else if slot.leaf.hash == g.hash {
 				slot.leaf = g.postingLeaf(nodes, slot.leaf)
@@ -182,12 +181,11 @@ func (out *storeIndexPostingNode) mergeBulkInto(
 				slot.leaf = nil
 			}
 		} else if slot.child != nil || slot.leaf == nil {
-			slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift)
+			slot.child = slot.child.mergeBulk(sub, nodes, nextShift)
 		} else {
-			existing := slot.leaf
 			seed := new(storeIndexPostingNode)
-			seed.slots[(existing.hash>>nextShift)&storeIndexTrieMask].leaf = existing
-			seed.mergeBulkInto(groups[first:last], nodes, nextShift)
+			seed.slots[(slot.leaf.hash>>nextShift)&storeIndexTrieMask].leaf = slot.leaf
+			seed.mergeBulkInto(sub, nodes, nextShift)
 			slot.child = seed
 			slot.leaf = nil
 		}

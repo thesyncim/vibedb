@@ -46,16 +46,13 @@ func newInMemSwissIndex(n int) inMemSwissIndex {
 	for int(numGroups)*inMemSwissGroupSize < wantSlots {
 		numGroups <<= 1
 	}
+	var emptyCtrl [inMemSwissGroupSize]byte
+	for i := range emptyCtrl {
+		emptyCtrl[i] = inMemSwissEmpty
+	}
 	groups := make([]inMemSwissGroup, numGroups)
 	for i := range groups {
-		groups[i] = inMemSwissGroup{
-			ctrl: [inMemSwissGroupSize]byte{
-				inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty,
-				inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty,
-				inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty,
-				inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty, inMemSwissEmpty,
-			},
-		}
+		groups[i].ctrl = emptyCtrl
 	}
 	return inMemSwissIndex{
 		groups:    groups,
@@ -73,6 +70,16 @@ func matchSWAR8(w uint64, tag byte) uint64 {
 	return (v - lo) &^ v & hi
 }
 
+func (idx *inMemSwissIndex) matchInHalf(word uint64, base int, h2 byte, match func(pos int) bool) (int, bool) {
+	for m := matchSWAR8(word, h2); m != 0; m &= m - 1 {
+		pos := base + (bits.TrailingZeros64(m) >> 3)
+		if match(pos) {
+			return pos, true
+		}
+	}
+	return -1, false
+}
+
 // insert is only called on a fresh index during Publish. Deleted snapshots
 // share their immutable slot arrays and never receive new rows.
 func (idx *inMemSwissIndex) insert(key int64, rowID uint32, pkKeys []int64) bool {
@@ -82,26 +89,19 @@ func (idx *inMemSwissIndex) insert(key int64, rowID uint32, pkKeys []int64) bool
 	h := inMemHashInt64(key)
 	h2 := byte(h & 0x7F)
 	g := (h >> 7) & idx.groupMask
+	dup := func(pos int) bool { return pkKeys[idx.slots[pos]] == key }
 	for {
 		ctrl := &idx.groups[g].ctrl
 		base := int(g) * inMemSwissGroupSize
 		lo := binary.LittleEndian.Uint64(ctrl[0:8])
 		hi := binary.LittleEndian.Uint64(ctrl[8:16])
-
-		// Check duplicates matching h2.
-		for m := matchSWAR8(lo, h2); m != 0; m &= m - 1 {
-			pos := base + (bits.TrailingZeros64(m) >> 3)
-			if pkKeys[idx.slots[pos]] == key {
-				return false
-			}
+		if _, found := idx.matchInHalf(lo, base, h2, dup); found {
+			return false
 		}
-		for m := matchSWAR8(hi, h2); m != 0; m &= m - 1 {
-			pos := base + 8 + (bits.TrailingZeros64(m) >> 3)
-			if pkKeys[idx.slots[pos]] == key {
-				return false
-			}
+		if _, found := idx.matchInHalf(hi, base+8, h2, dup); found {
+			return false
 		}
-		lane := 0
+		var lane int
 		if m := matchSWAR8(lo, inMemSwissEmpty); m != 0 {
 			lane = bits.TrailingZeros64(m) >> 3
 		} else if m := matchSWAR8(hi, inMemSwissEmpty); m != 0 {
@@ -125,26 +125,22 @@ func (idx *inMemSwissIndex) lookup(key int64, snap *InMemSnapshot, pkSlot int) (
 	h := inMemHashInt64(key)
 	h2 := byte(h & 0x7F)
 	g := (h >> 7) & idx.groupMask
+	eq := func(pos int) bool {
+		rowID := idx.slots[pos]
+		v, ok := snap.stripes[rowID>>inMemStripeShift].ints[pkSlot].get(int(rowID & inMemStripeMask))
+		return ok && v == key
+	}
 	for {
 		ctrl := &idx.groups[g].ctrl
 		base := int(g) * inMemSwissGroupSize
 		lo := binary.LittleEndian.Uint64(ctrl[0:8])
-		for m := matchSWAR8(lo, h2); m != 0; m &= m - 1 {
-			pos := base + (bits.TrailingZeros64(m) >> 3)
-			rowID := idx.slots[pos]
-			if v, ok := snap.stripes[rowID>>inMemStripeShift].ints[pkSlot].get(int(rowID & inMemStripeMask)); ok && v == key {
-				return rowID, pos
-			}
+		if pos, ok := idx.matchInHalf(lo, base, h2, eq); ok {
+			return idx.slots[pos], pos
 		}
 		hi := binary.LittleEndian.Uint64(ctrl[8:16])
-		for m := matchSWAR8(hi, h2); m != 0; m &= m - 1 {
-			pos := base + 8 + (bits.TrailingZeros64(m) >> 3)
-			rowID := idx.slots[pos]
-			if v, ok := snap.stripes[rowID>>inMemStripeShift].ints[pkSlot].get(int(rowID & inMemStripeMask)); ok && v == key {
-				return rowID, pos
-			}
+		if pos, ok := idx.matchInHalf(hi, base+8, h2, eq); ok {
+			return idx.slots[pos], pos
 		}
-		// Any empty slot terminates the probe sequence.
 		if matchSWAR8(lo, inMemSwissEmpty)|matchSWAR8(hi, inMemSwissEmpty) != 0 {
 			return 0, -1
 		}

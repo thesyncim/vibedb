@@ -140,28 +140,18 @@ func (snap *InMemSnapshot) hasCell(col int, row uint64, kind InMemColKind) bool 
 
 // GetInt64 decodes one int64 cell directly from its bit-packed FOR-delta stripe.
 func (snap *InMemSnapshot) GetInt64(col int, rowID uint32) (int64, bool) {
-	if !snap.hasCell(col, uint64(rowID), InMemColInt64) {
+	if snap == nil || uint64(rowID) >= snap.totalRows {
 		return 0, false
 	}
-	st := &snap.stripes[rowID>>inMemStripeShift]
-	row := int(rowID & inMemStripeMask)
-	if !st.isLive(row) {
-		return 0, false
-	}
-	return st.ints[snap.colSlot[col]].get(row)
+	return snap.Int64(col, int(rowID))
 }
 
 // GetDictBytes returns a zero-copy view of one dictionary-encoded string cell.
 func (snap *InMemSnapshot) GetDictBytes(col int, rowID uint32) ([]byte, bool) {
-	if !snap.hasCell(col, uint64(rowID), InMemColDictString) {
+	if snap == nil || uint64(rowID) >= snap.totalRows {
 		return nil, false
 	}
-	st := &snap.stripes[rowID>>inMemStripeShift]
-	row := int(rowID & inMemStripeMask)
-	if !st.isLive(row) {
-		return nil, false
-	}
-	return st.dicts[snap.colSlot[col]].getBytes(row)
+	return snap.DictBytes(col, int(rowID))
 }
 
 var _ colview.TableReader = (*InMemSnapshot)(nil)
@@ -211,32 +201,28 @@ func (snap *InMemSnapshot) ToPAXTable(blockRows int) (*PAXTable, error) {
 		for c, cs := range snap.schema.Cols {
 			switch cs.Kind {
 			case InMemColInt64:
-				v, ok := snap.Int64(c, r)
-				if !ok {
-					row[c] = PAXNull(paxblock.ColInt64)
-				} else {
+				if v, ok := snap.Int64(c, r); ok {
 					row[c] = PAXInt64(v)
+				} else {
+					row[c] = PAXNull(paxblock.ColInt64)
 				}
 			case InMemColFloat64:
-				v, ok := snap.Float64(c, r)
-				if !ok {
-					row[c] = PAXNull(paxblock.ColFloat64)
-				} else {
+				if v, ok := snap.Float64(c, r); ok {
 					row[c] = PAXFloat64(v)
+				} else {
+					row[c] = PAXNull(paxblock.ColFloat64)
 				}
 			case InMemColBool:
-				v, ok := snap.Bool(c, r)
-				if !ok {
-					row[c] = PAXNull(paxblock.ColBool)
-				} else {
+				if v, ok := snap.Bool(c, r); ok {
 					row[c] = PAXBool(v)
+				} else {
+					row[c] = PAXNull(paxblock.ColBool)
 				}
 			case InMemColDictString:
-				v, ok := snap.DictBytes(c, r)
-				if !ok {
-					row[c] = PAXNull(paxblock.ColBytes)
-				} else {
+				if v, ok := snap.DictBytes(c, r); ok {
 					row[c] = PAXBytes(v)
+				} else {
+					row[c] = PAXNull(paxblock.ColBytes)
 				}
 			}
 		}
@@ -313,14 +299,22 @@ func (snap *InMemSnapshot) IsNull(col, row int) bool {
 	}
 }
 
-// Int64 reads one live, non-NULL int64 cell from snap.
-func (snap *InMemSnapshot) Int64(col, row int) (int64, bool) {
-	if !snap.hasCell(col, uint64(row), InMemColInt64) {
-		return 0, false
+func (snap *InMemSnapshot) liveRow(col, row int, kind InMemColKind) (*inMemStripe, int, bool) {
+	if !snap.hasCell(col, uint64(row), kind) {
+		return nil, 0, false
 	}
 	st := &snap.stripes[uint64(row)>>inMemStripeShift]
 	r := row & inMemStripeMask
 	if !st.isLive(r) {
+		return nil, 0, false
+	}
+	return st, r, true
+}
+
+// Int64 reads one live, non-NULL int64 cell from snap.
+func (snap *InMemSnapshot) Int64(col, row int) (int64, bool) {
+	st, r, ok := snap.liveRow(col, row, InMemColInt64)
+	if !ok {
 		return 0, false
 	}
 	return st.ints[snap.colSlot[col]].get(r)
@@ -328,12 +322,8 @@ func (snap *InMemSnapshot) Int64(col, row int) (int64, bool) {
 
 // Float64 reads one live, non-NULL float64 cell from snap.
 func (snap *InMemSnapshot) Float64(col, row int) (float64, bool) {
-	if !snap.hasCell(col, uint64(row), InMemColFloat64) {
-		return 0, false
-	}
-	st := &snap.stripes[uint64(row)>>inMemStripeShift]
-	r := row & inMemStripeMask
-	if !st.isLive(r) {
+	st, r, ok := snap.liveRow(col, row, InMemColFloat64)
+	if !ok {
 		return 0, false
 	}
 	fc := &st.floats[snap.colSlot[col]]
@@ -345,31 +335,22 @@ func (snap *InMemSnapshot) Float64(col, row int) (float64, bool) {
 
 // Bool reads one live, non-NULL bool cell from snap.
 func (snap *InMemSnapshot) Bool(col, row int) (bool, bool) {
-	if !snap.hasCell(col, uint64(row), InMemColBool) {
-		return false, false
-	}
-	st := &snap.stripes[uint64(row)>>inMemStripeShift]
-	r := row & inMemStripeMask
-	if !st.isLive(r) {
+	st, r, ok := snap.liveRow(col, row, InMemColBool)
+	if !ok {
 		return false, false
 	}
 	bc := &st.bools[snap.colSlot[col]]
-	word := uint64(1) << uint(r&63)
 	if !inMemValid(bc.allValid, &bc.validity, r) {
 		return false, false
 	}
-	return bc.bits[r>>6]&word != 0, true
+	return bc.bits[r>>6]&(uint64(1)<<uint(r&63)) != 0, true
 }
 
 // DictBytes returns a zero-copy byte slice for one live, non-NULL dictionary
 // text cell from snap.
 func (snap *InMemSnapshot) DictBytes(col, row int) ([]byte, bool) {
-	if !snap.hasCell(col, uint64(row), InMemColDictString) {
-		return nil, false
-	}
-	st := &snap.stripes[uint64(row)>>inMemStripeShift]
-	r := row & inMemStripeMask
-	if !st.isLive(r) {
+	st, r, ok := snap.liveRow(col, row, InMemColDictString)
+	if !ok {
 		return nil, false
 	}
 	return st.dicts[snap.colSlot[col]].getBytes(r)

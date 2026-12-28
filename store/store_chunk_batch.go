@@ -1,11 +1,9 @@
 package store
 
 import (
-	"errors"
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/document"
 )
 
 // buildStoreChunkMulti applies a coalesced set of edits to one chunk.
@@ -38,24 +36,9 @@ func buildStoreChunkMulti(
 		if totalSrcBytes > 0 {
 			chunk.Docs.srcChunk = make([]byte, 0, totalSrcBytes)
 		}
-		for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
-			slot := bits.TrailingZeros64(bitsLeft)
-			var ord int
-			if replace&(uint64(1)<<uint(slot)) != 0 {
-				src := batch.value(batch.entries[stage.slotEntry[slot]])
-				var err error
-				ord, err = chunk.Docs.appendDoc(src, schema)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				ord = chunk.Docs.appendDocFrom(&old.Docs, int(old.Ord[slot]))
-			}
-			chunk.Ord[slot] = uint8(ord)
-		}
-		chunk.populateKeys(old, replace, nil, stage, batch)
-		chunk.Docs.sealIngest()
-		return chunk, nil
+		return finalizeMultiChunk(chunk, old, live, replace, stage, batch, func(slot int) (int, error) {
+			return chunk.Docs.appendDoc(batch.value(batch.entries[stage.slotEntry[slot]]), schema)
+		})
 	}
 
 	// Non-ShapeTapes fast path: copy all replaced payloads into one exact
@@ -81,22 +64,8 @@ func buildStoreChunkMulti(
 	for bitsLeft := replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		slot := bits.TrailingZeros64(bitsLeft)
 		src := srcSlab[srcStart[slot]:srcEnd[slot]:srcEnd[slot]]
-		free := buf[used:]
-		index, err := vibejson.BuildIndexOptions(src, free, options.IndexOptions)
-		if errors.Is(err, document.ErrIndexFull) {
-			need := used + len(src) + 2
-			if cap(buf) < need {
-				nextCap := max(need, cap(buf)*2)
-				grown := make([]vibejson.IndexEntry, used, nextCap)
-				copy(grown, buf[:used])
-				buf = grown
-			}
-			free = buf[used:]
-			index, err = vibejson.BuildIndexOptions(src, free, options.IndexOptions)
-		}
-		if err == nil && schema != nil {
-			err = schema.ValidateIndex(index)
-		}
+		index, nextBuf, err := buildIndexIntoScratch(src, options.IndexOptions, schema, buf, used)
+		buf = nextBuf
 		if err != nil {
 			if cap(buf) <= singleAppendTapeMaxCap {
 				*scratch = buf[:0]
@@ -142,19 +111,33 @@ func buildStoreChunkMulti(
 		*scratch = buf[:0]
 	}
 
+	return finalizeMultiChunk(chunk, old, live, replace, stage, batch, func(slot int) (int, error) {
+		src := srcSlab[srcStart[slot]:srcEnd[slot]:srcEnd[slot]]
+		entries := entrySlab[entryStart[slot]:entryEnd[slot]:entryEnd[slot]]
+		return chunk.Docs.commitDoc(vibejson.Index{Src: src, Entries: entries}, ShapeTapeRef{}), nil
+	})
+}
+
+func finalizeMultiChunk(
+	chunk *Chunk, old *Chunk, live, replace uint64,
+	stage *heapChunkStage, batch *WriteBatch,
+	writeReplaced func(slot int) (int, error),
+) (*Chunk, error) {
 	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		slot := bits.TrailingZeros64(bitsLeft)
 		var ord int
 		if replace&(uint64(1)<<uint(slot)) != 0 {
-			src := srcSlab[srcStart[slot]:srcEnd[slot]:srcEnd[slot]]
-			entries := entrySlab[entryStart[slot]:entryEnd[slot]:entryEnd[slot]]
-			ord = chunk.Docs.commitDoc(vibejson.Index{Src: src, Entries: entries}, ShapeTapeRef{})
+			var err error
+			ord, err = writeReplaced(slot)
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			ord = chunk.Docs.appendDocFrom(&old.Docs, int(old.Ord[slot]))
 		}
 		chunk.Ord[slot] = uint8(ord)
-		chunk.Count++
 	}
+	chunk.Count = uint8(bits.OnesCount64(live))
 	chunk.populateKeys(old, replace, nil, stage, batch)
 	chunk.Docs.sealIngest()
 	return chunk, nil

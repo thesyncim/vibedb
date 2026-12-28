@@ -5,7 +5,6 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/document"
 )
 
 func (s *Segment) initForChunk(
@@ -135,40 +134,7 @@ func (s *Segment) appendDocFrom(old *Segment, oldOrd int) int {
 // Resolve preserves the ordinary repeat-sighting economics, and the exact key
 // comparison preserves shapeTapeCompact's collision-proof trust boundary.
 func (s *Segment) copyShapeTape(index vibejson.Index) (vibejson.Index, ShapeTapeRef, bool) {
-	entries := index.Entries
-	if len(entries) == 0 {
-		return index, ShapeTapeRef{}, false
-	}
-	root := &entries[0]
-	count := int(root.Count())
-	if root.Kind() != document.Object || count == 0 {
-		return index, ShapeTapeRef{}, false
-	}
-	shape, ok := s.shapes.Resolve(nodeFromEntries(index.Src, entries))
-	if !ok || shape.rec.dupKeys {
-		return index, ShapeTapeRef{}, false
-	}
-	rec := shape.rec
-	if !shapeTapeConforms(index, rec) {
-		return index, ShapeTapeRef{}, false
-	}
-	ref := ShapeTapeRef{
-		Rec:      rec,
-		Start:    root.Start,
-		End:      root.End,
-		enriched: root.KeysHashed(),
-	}
-	if root.End <= ShapeNarrowMaxEnd && !s.wideValueTapes &&
-		uint64(len(s.narrow))+uint64(count) <= uint64(^uint32(0)) {
-		ref.Narrow = true
-		ref.off = s.appendNarrowShapeValues(entries, count)
-		return vibejson.Index{Src: index.Src}, ref, true
-	}
-	values := make([]vibejson.IndexEntry, count)
-	for m := range values {
-		values[m] = entries[2*m+2]
-	}
-	return vibejson.Index{Src: index.Src, Entries: values}, ref, true
+	return s.tryCompactShapeTape(index, true)
 }
 
 // populateKeys copies the live keys into one owned arena. Replacement

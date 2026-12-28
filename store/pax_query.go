@@ -104,49 +104,27 @@ func countNonNullBlock(blk *paxblock.Block, col int, q *paxblock.QueryScratch) (
 	kind := blk.Schema()[col].Kind
 	rows := blk.RowCount()
 	var cnt uint64
-	switch kind {
-	case paxblock.ColInt64:
-		for r := range rows {
-			_, isNull, err := blk.ReadCellI64(col, r, q)
-			if err != nil {
-				return 0, err
-			}
-			if !isNull {
-				cnt++
-			}
-		}
-	case paxblock.ColFloat64:
-		for r := range rows {
-			_, isNull, err := blk.ReadCellF64(col, r, q)
-			if err != nil {
-				return 0, err
-			}
-			if !isNull {
-				cnt++
-			}
-		}
-	case paxblock.ColBool:
-		for r := range rows {
-			_, isNull, err := blk.ReadCellBool(col, r, q)
-			if err != nil {
-				return 0, err
-			}
-			if !isNull {
-				cnt++
-			}
-		}
-	case paxblock.ColBytes:
-		var buf []byte
-		for r := range rows {
-			var isNull bool
-			var err error
+	var buf []byte
+	for r := range rows {
+		var isNull bool
+		var err error
+		switch kind {
+		case paxblock.ColInt64:
+			_, isNull, err = blk.ReadCellI64(col, r, q)
+		case paxblock.ColFloat64:
+			_, isNull, err = blk.ReadCellF64(col, r, q)
+		case paxblock.ColBool:
+			_, isNull, err = blk.ReadCellBool(col, r, q)
+		case paxblock.ColBytes:
 			buf, isNull, err = blk.ReadCellBytesInto(col, r, buf[:0], q)
-			if err != nil {
-				return 0, err
-			}
-			if !isNull {
-				cnt++
-			}
+		default:
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if !isNull {
+			cnt++
 		}
 	}
 	return cnt, nil

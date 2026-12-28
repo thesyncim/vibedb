@@ -1,6 +1,10 @@
 package store
 
-import "math/bits"
+import (
+	"math/bits"
+	"slices"
+	"strings"
+)
 
 // IndexStats describes the physical footprint of one declared exact
 // index in a Snapshot. The counts describe only the currently reachable
@@ -66,19 +70,13 @@ func (s Snapshot) indexInfo(name string) (IndexInfo, bool) {
 	if s.state == nil {
 		return IndexInfo{}, false
 	}
-	lo, hi := 0, len(s.state.Indexes)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if s.state.Indexes[mid].Name < name {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == len(s.state.Indexes) || s.state.Indexes[lo].Name != name {
+	i, ok := slices.BinarySearchFunc(s.state.Indexes, name, func(info IndexInfo, target string) int {
+		return strings.Compare(info.Name, target)
+	})
+	if !ok {
 		return IndexInfo{}, false
 	}
-	return s.state.Indexes[lo], true
+	return s.state.Indexes[i], true
 }
 
 // IndexStats returns statistics for the current Snapshot.

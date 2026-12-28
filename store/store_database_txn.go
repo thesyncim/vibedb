@@ -154,15 +154,10 @@ func (b *WriteBatch) close() {
 	b.active = false
 	if b.buf != nil {
 		buf := b.buf
-		b.buf = nil
 		buf.entries, buf.keys, buf.values, buf.posTable = b.entries, b.keys, b.values, b.posTable
 		writeBatchBufPool.Put(buf)
 	}
-	b.entries = nil
-	b.keys = nil
-	b.values = nil
-	b.posTable = nil
-	b.posActive = false
+	*b = WriteBatch{collection: b.collection, maxDocuments: b.maxDocuments, maxBytes: b.maxBytes, pooled: b.pooled}
 }
 
 // Len reports how many distinct keys the batch will mutate.
@@ -231,7 +226,7 @@ func (b *WriteBatch) posInsert(key []byte, index int) {
 	b.posTable[slot] = int32(index + 1)
 }
 
-func (b *WriteBatch) growPosTable(size int) {
+func (b *WriteBatch) allocPosTable(size int) {
 	if cap(b.posTable) >= size {
 		b.posTable = b.posTable[:size]
 		clear(b.posTable)
@@ -239,6 +234,10 @@ func (b *WriteBatch) growPosTable(size int) {
 		b.posTable = make([]int32, size)
 	}
 	b.posActive = true
+}
+
+func (b *WriteBatch) growPosTable(size int) {
+	b.allocPosTable(size)
 	for i := range b.entries {
 		b.posInsert(b.keyBytes(b.entries[i]), i)
 	}
@@ -274,21 +273,19 @@ func (b *WriteBatch) record(key []byte, src []byte, remove bool) error {
 	b.values = append(b.values, src...)
 	b.entries = append(b.entries, entry)
 	if len(b.entries) > 1 {
-		if len(b.entries) == 2 {
+		switch {
+		case len(b.entries) == 2:
 			b.posSeed = maphash.MakeSeed()
 			if len(b.posTable) < defaultHeapBatchPositionSlots {
-				if cap(b.posTable) >= defaultHeapBatchPositionSlots {
-					b.posTable = b.posTable[:defaultHeapBatchPositionSlots]
-				} else {
-					b.posTable = make([]int32, defaultHeapBatchPositionSlots)
-				}
+				b.allocPosTable(defaultHeapBatchPositionSlots)
+			} else {
+				b.posActive = true
 			}
-			b.posActive = true
 			b.posInsert(b.keyBytes(b.entries[0]), 0)
 			b.posInsert(b.keyBytes(b.entries[1]), 1)
-		} else if len(b.entries)*2 > len(b.posTable) {
+		case len(b.entries)*2 > len(b.posTable):
 			b.growPosTable(len(b.posTable) * 2)
-		} else {
+		default:
 			b.posInsert(b.keyBytes(entry), len(b.entries)-1)
 		}
 	}
@@ -332,27 +329,16 @@ func (b *DatabaseBatch) Table(name string) (*WriteBatch, error) {
 	if b == nil {
 		return nil, ErrTxnTable
 	}
-	if len(b.batches) <= 4 {
-		for i := range b.batches {
-			if b.batches[i].collection != nil && b.batches[i].collection.name == name {
-				return &b.batches[i], nil
-			}
+	i, found := slices.BinarySearchFunc(b.batches, name, func(wb WriteBatch, target string) int {
+		if wb.collection == nil {
+			return -1
 		}
+		return strings.Compare(wb.collection.name, target)
+	})
+	if !found {
 		return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
 	}
-	lo, hi := 0, len(b.batches)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if b.batches[mid].collection.name < name {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(b.batches) && b.batches[lo].collection.name == name {
-		return &b.batches[lo], nil
-	}
-	return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
+	return &b.batches[i], nil
 }
 
 // UpdateTables stages per-table entry sets via fn, then holds every
@@ -397,7 +383,11 @@ func UpdateTables(targets []*Table, fn func(*DatabaseBatch) error) error {
 		}
 	}
 	batch := DatabaseBatch{batches: batches}
-	defer closeHeapWriteBatches(batches)
+	defer func() {
+		for i := range batches {
+			batches[i].close()
+		}
+	}()
 
 	if err := fn(&batch); err != nil {
 		return err
@@ -417,11 +407,7 @@ func UpdateTables(targets []*Table, fn func(*DatabaseBatch) error) error {
 	for i := range batches {
 		batches[i].collection.mu.Lock()
 	}
-	defer func() {
-		for i := len(batches) - 1; i >= 0; i-- {
-			batches[i].collection.mu.Unlock()
-		}
-	}()
+	defer unlockBatches(batches)
 
 	var plannedBuf [defaultHeapMaxTxnTables]heapTxnPublish
 	planned := plannedBuf[:0]
@@ -464,49 +450,55 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 		var batch DatabaseBatch
 		return fn(&batch)
 	}
-	var targets []*Table
-	if len(dir.ordered) <= len(targetsBuf) {
-		targets = targetsBuf[:0]
+	return UpdateTables(collectDirTables(&targetsBuf, dir), fn)
+}
+
+func collectDirTables(buf *[defaultHeapMaxTxnTables]*Table, dir *databaseTableDir) []*Table {
+	var tables []*Table
+	if len(dir.ordered) <= len(buf) {
+		tables = buf[:0]
 	} else {
-		targets = make([]*Table, 0, len(dir.ordered))
+		tables = make([]*Table, 0, len(dir.ordered))
 	}
 	for _, entry := range dir.ordered {
-		targets = append(targets, entry.table)
+		tables = append(tables, entry.table)
 	}
-	return UpdateTables(targets, fn)
+	return tables
+}
+
+func validateTxnTable(t *Table) error {
+	if t == nil {
+		return fmt.Errorf("%w: nil table", ErrTxnTable)
+	}
+	if t.name == "" {
+		return fmt.Errorf("%w: unnamed table", ErrTxnTable)
+	}
+	return nil
 }
 
 func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
-	// A lone target is already ordered, distinct, and needs no
-	// copied slice, sort, or dedup set: the per-commit scaffolding below
-	// exists for the multi-table case only.
 	if len(targets) == 1 {
-		only := targets[0]
-		if only == nil {
-			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
+		if err := validateTxnTable(targets[0]); err != nil {
+			return nil, err
 		}
-		if only.name == "" {
-			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
-		}
-		return append(dst[:0], only), nil
+		return append(dst[:0], targets[0]), nil
 	}
 	ordered := append(dst[:0], targets...)
 	if len(ordered) == 2 {
-		a, b := ordered[0], ordered[1]
-		if a == nil || b == nil {
-			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
+		if err := validateTxnTable(ordered[0]); err != nil {
+			return nil, err
 		}
-		if a.name == "" || b.name == "" {
-			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
+		if err := validateTxnTable(ordered[1]); err != nil {
+			return nil, err
 		}
-		if a.name == b.name {
-			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, a.name)
+		if ordered[0].name == ordered[1].name {
+			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, ordered[0].name)
 		}
-		if a.name > b.name {
-			ordered[0], ordered[1] = b, a
+		if ordered[0].name > ordered[1].name {
+			ordered[0], ordered[1] = ordered[1], ordered[0]
 		}
 		return ordered, nil
 	}
@@ -523,11 +515,8 @@ func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 		return strings.Compare(a.name, b.name)
 	})
 	for i, collection := range ordered {
-		if collection == nil {
-			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
-		}
-		if collection.name == "" {
-			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
+		if err := validateTxnTable(collection); err != nil {
+			return nil, err
 		}
 		if i > 0 && ordered[i-1].name == collection.name {
 			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, collection.name)
@@ -536,9 +525,20 @@ func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 	return ordered, nil
 }
 
-func closeHeapWriteBatches(batches []WriteBatch) {
-	for i := range batches {
-		batches[i].close()
+func lockTables(tables []*Table) func() {
+	for _, t := range tables {
+		t.mu.Lock()
+	}
+	return func() {
+		for i := len(tables) - 1; i >= 0; i-- {
+			tables[i].mu.Unlock()
+		}
+	}
+}
+
+func unlockBatches(batches []WriteBatch) {
+	for i := len(batches) - 1; i >= 0; i-- {
+		batches[i].collection.mu.Unlock()
 	}
 }
 
@@ -774,18 +774,17 @@ func (c *Table) publishWriteBatchLocked(pub *heapTxnPublish) {
 	}
 	c.free = pub.free
 	catalogChanged, secondaryChanged := false, false
-	for i := 0; i < int(pub.inlineCount); i++ {
-		edit := pub.inlineEdits[i]
+	apply := func(edit heapChunkEdit) {
 		c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
 		cat, sec := c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
 		catalogChanged = catalogChanged || cat
 		secondaryChanged = secondaryChanged || sec
 	}
+	for i := range int(pub.inlineCount) {
+		apply(pub.inlineEdits[i])
+	}
 	for _, edit := range pub.extraEdits {
-		c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
-		cat, sec := c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
-		catalogChanged = catalogChanged || cat
-		secondaryChanged = secondaryChanged || sec
+		apply(edit)
 	}
 	if catalogChanged {
 		pub.next.Indexes = c.indexInfosLocked()
@@ -796,24 +795,6 @@ func (c *Table) publishWriteBatchLocked(pub *heapTxnPublish) {
 	c.state.Store(pub.next)
 }
 
-func cloneStoreIDSet(s storeIDSet) storeIDSet {
-	if len(s.ids) == 0 {
-		return storeIDSet{}
-	}
-	out := storeIDSet{
-		ids: slices.Clone(s.ids),
-	}
-	if len(s.slots) != 0 {
-		out.slots = slices.Clone(s.slots)
-	}
-	return out
-}
-
-// cowStoreIDSet defers cloning the free-chunk-ID set until the first update.
-// Overwrite-only batches never add or remove chunk IDs, so they publish with
-// zero ID bookkeeping garbage; insert/delete batches pay exactly one clone,
-// as before. Reads before the first update serve the shared source, which is
-// stable because planning holds the table writer lock throughout.
 type cowStoreIDSet struct {
 	src   *storeIDSet
 	set   storeIDSet
@@ -827,6 +808,13 @@ func (w *cowStoreIDSet) ids() []uint32 {
 	return w.src.ids
 }
 
+func cloneStoreIDSet(s storeIDSet) storeIDSet {
+	if len(s.ids) == 0 {
+		return storeIDSet{}
+	}
+	return storeIDSet{ids: slices.Clone(s.ids), slots: slices.Clone(s.slots)}
+}
+
 func (w *cowStoreIDSet) edit() *storeIDSet {
 	if !w.owned {
 		w.set = cloneStoreIDSet(*w.src)
@@ -835,17 +823,8 @@ func (w *cowStoreIDSet) edit() *storeIDSet {
 	return &w.set
 }
 
-func (w *cowStoreIDSet) add(id uint32) {
-	w.edit().add(id)
-}
-
-func (w *cowStoreIDSet) remove(id uint32) {
-	w.edit().remove(id)
-}
-
-// result returns the set to publish: the owned clone after any update, or
-// the untouched source (shared, never mutated) when the batch left free
-// space allocation alone.
+func (w *cowStoreIDSet) add(id uint32)    { w.edit().add(id) }
+func (w *cowStoreIDSet) remove(id uint32) { w.edit().remove(id) }
 func (w *cowStoreIDSet) result() storeIDSet {
 	if w.owned {
 		return w.set

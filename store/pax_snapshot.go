@@ -182,41 +182,36 @@ func (s *PAXSnapshot) ColName(col int) string {
 	return s.schema[col].Name
 }
 
-// IsNull reports whether (col, row) is NULL or out of bounds.
-func (s *PAXSnapshot) IsNull(col, row int) bool {
+func (s *PAXSnapshot) isNullWith(col, row int, q *paxblock.QueryScratch, buf []byte) (bool, []byte) {
 	if s == nil || col < 0 || col >= len(s.schema) {
-		return true
+		return true, buf
 	}
 	blk, local, ok := s.resolve(row)
 	if !ok {
-		return true
+		return true, buf
 	}
 	if !blk.IsSealed() {
-		return paxHotNull(blk, col, local)
+		return paxHotNull(blk, col, local), buf
 	}
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
 	switch s.schema[col].Kind {
 	case paxblock.ColInt64:
 		_, isNull, err := blk.ReadCellI64(col, local, q)
-		return err != nil || isNull
+		return err != nil || isNull, buf
 	case paxblock.ColFloat64:
 		_, isNull, err := blk.ReadCellF64(col, local, q)
-		return err != nil || isNull
+		return err != nil || isNull, buf
 	case paxblock.ColBool:
 		_, isNull, err := blk.ReadCellBool(col, local, q)
-		return err != nil || isNull
+		return err != nil || isNull, buf
 	case paxblock.ColBytes:
-		var buf [64]byte
-		_, isNull, err := blk.ReadCellBytesInto(col, local, buf[:0], q)
-		return err != nil || isNull
+		next, isNull, err := blk.ReadCellBytesInto(col, local, buf[:0], q)
+		return err != nil || isNull, next
 	default:
-		return true
+		return true, buf
 	}
 }
 
-// Int64 reads one non-NULL int64 cell from s.
-func (s *PAXSnapshot) Int64(col, row int) (int64, bool) {
+func (s *PAXSnapshot) int64With(col, row int, q *paxblock.QueryScratch) (int64, bool) {
 	if !s.hasKind(col, paxblock.ColInt64) {
 		return 0, false
 	}
@@ -224,8 +219,6 @@ func (s *PAXSnapshot) Int64(col, row int) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
 	v, isNull, err := blk.ReadCellI64(col, local, q)
 	if err != nil || isNull {
 		return 0, false
@@ -233,8 +226,7 @@ func (s *PAXSnapshot) Int64(col, row int) (int64, bool) {
 	return v, true
 }
 
-// Float64 reads one non-NULL float64 cell from s.
-func (s *PAXSnapshot) Float64(col, row int) (float64, bool) {
+func (s *PAXSnapshot) float64With(col, row int, q *paxblock.QueryScratch) (float64, bool) {
 	if !s.hasKind(col, paxblock.ColFloat64) {
 		return 0, false
 	}
@@ -242,8 +234,6 @@ func (s *PAXSnapshot) Float64(col, row int) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
 	v, isNull, err := blk.ReadCellF64(col, local, q)
 	if err != nil || isNull {
 		return 0, false
@@ -251,8 +241,7 @@ func (s *PAXSnapshot) Float64(col, row int) (float64, bool) {
 	return v, true
 }
 
-// Bool reads one non-NULL bool cell from s.
-func (s *PAXSnapshot) Bool(col, row int) (bool, bool) {
+func (s *PAXSnapshot) boolWith(col, row int, q *paxblock.QueryScratch) (bool, bool) {
 	if !s.hasKind(col, paxblock.ColBool) {
 		return false, false
 	}
@@ -260,8 +249,6 @@ func (s *PAXSnapshot) Bool(col, row int) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
 	v, isNull, err := blk.ReadCellBool(col, local, q)
 	if err != nil || isNull {
 		return false, false
@@ -269,9 +256,7 @@ func (s *PAXSnapshot) Bool(col, row int) (bool, bool) {
 	return v, true
 }
 
-// DictBytes reads one non-NULL byte/text cell from s. Returns a freshly copied
-// slice safe for concurrent callers; use NewCursor for zero-alloc warm reads.
-func (s *PAXSnapshot) DictBytes(col, row int) ([]byte, bool) {
+func (s *PAXSnapshot) bytesWith(col, row int, dst []byte, q *paxblock.QueryScratch) ([]byte, bool) {
 	if !s.hasKind(col, paxblock.ColBytes) {
 		return nil, false
 	}
@@ -279,13 +264,49 @@ func (s *PAXSnapshot) DictBytes(col, row int) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	q := s.borrowScratch()
-	defer s.returnScratch(q)
-	v, isNull, err := blk.ReadCellBytesInto(col, local, nil, q)
+	v, isNull, err := blk.ReadCellBytesInto(col, local, dst, q)
 	if err != nil || isNull {
 		return nil, false
 	}
 	return v, true
+}
+
+// IsNull reports whether (col, row) is NULL or out of bounds.
+func (s *PAXSnapshot) IsNull(col, row int) bool {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	var buf [64]byte
+	isNull, _ := s.isNullWith(col, row, q, buf[:0])
+	return isNull
+}
+
+// Int64 reads one non-NULL int64 cell from s.
+func (s *PAXSnapshot) Int64(col, row int) (int64, bool) {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	return s.int64With(col, row, q)
+}
+
+// Float64 reads one non-NULL float64 cell from s.
+func (s *PAXSnapshot) Float64(col, row int) (float64, bool) {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	return s.float64With(col, row, q)
+}
+
+// Bool reads one non-NULL bool cell from s.
+func (s *PAXSnapshot) Bool(col, row int) (bool, bool) {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	return s.boolWith(col, row, q)
+}
+
+// DictBytes reads one non-NULL byte/text cell from s. Returns a freshly copied
+// slice safe for concurrent callers; use NewCursor for zero-alloc warm reads.
+func (s *PAXSnapshot) DictBytes(col, row int) ([]byte, bool) {
+	q := s.borrowScratch()
+	defer s.returnScratch(q)
+	return s.bytesWith(col, row, nil, q)
 }
 
 // PAXSnapshotCursor is a single-goroutine colview.TableReader holding reusable
@@ -307,104 +328,33 @@ func (c *PAXSnapshotCursor) ColName(col int) string       { return c.snap.ColNam
 
 // IsNull reports whether (col, row) is NULL or out of bounds.
 func (c *PAXSnapshotCursor) IsNull(col, row int) bool {
-	s := c.snap
-	if s == nil || col < 0 || col >= len(s.schema) {
-		return true
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return true
-	}
-	if !blk.IsSealed() {
-		return paxHotNull(blk, col, local)
-	}
-	switch s.schema[col].Kind {
-	case paxblock.ColInt64:
-		_, isNull, err := blk.ReadCellI64(col, local, &c.qs)
-		return err != nil || isNull
-	case paxblock.ColFloat64:
-		_, isNull, err := blk.ReadCellF64(col, local, &c.qs)
-		return err != nil || isNull
-	case paxblock.ColBool:
-		_, isNull, err := blk.ReadCellBool(col, local, &c.qs)
-		return err != nil || isNull
-	case paxblock.ColBytes:
-		var isNull bool
-		var err error
-		c.byteBuf, isNull, err = blk.ReadCellBytesInto(col, local, c.byteBuf[:0], &c.qs)
-		return err != nil || isNull
-	default:
-		return true
-	}
+	var isNull bool
+	isNull, c.byteBuf = c.snap.isNullWith(col, row, &c.qs, c.byteBuf[:0])
+	return isNull
 }
 
 // Int64 reads one non-NULL int64 cell without allocating.
 func (c *PAXSnapshotCursor) Int64(col, row int) (int64, bool) {
-	s := c.snap
-	if !s.hasKind(col, paxblock.ColInt64) {
-		return 0, false
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return 0, false
-	}
-	v, isNull, err := blk.ReadCellI64(col, local, &c.qs)
-	if err != nil || isNull {
-		return 0, false
-	}
-	return v, true
+	return c.snap.int64With(col, row, &c.qs)
 }
 
 // Float64 reads one non-NULL float64 cell without allocating.
 func (c *PAXSnapshotCursor) Float64(col, row int) (float64, bool) {
-	s := c.snap
-	if !s.hasKind(col, paxblock.ColFloat64) {
-		return 0, false
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return 0, false
-	}
-	v, isNull, err := blk.ReadCellF64(col, local, &c.qs)
-	if err != nil || isNull {
-		return 0, false
-	}
-	return v, true
+	return c.snap.float64With(col, row, &c.qs)
 }
 
 // Bool reads one non-NULL bool cell without allocating.
 func (c *PAXSnapshotCursor) Bool(col, row int) (bool, bool) {
-	s := c.snap
-	if !s.hasKind(col, paxblock.ColBool) {
-		return false, false
-	}
-	blk, local, ok := s.resolve(row)
-	if !ok {
-		return false, false
-	}
-	v, isNull, err := blk.ReadCellBool(col, local, &c.qs)
-	if err != nil || isNull {
-		return false, false
-	}
-	return v, true
+	return c.snap.boolWith(col, row, &c.qs)
 }
 
 // DictBytes reads one non-NULL byte/text cell into c's reusable buffer with
 // zero heap allocations once warmed.
 func (c *PAXSnapshotCursor) DictBytes(col, row int) ([]byte, bool) {
-	s := c.snap
-	if !s.hasKind(col, paxblock.ColBytes) {
-		return nil, false
-	}
-	blk, local, ok := s.resolve(row)
+	v, ok := c.snap.bytesWith(col, row, c.byteBuf[:0], &c.qs)
 	if !ok {
 		return nil, false
 	}
-	var isNull bool
-	var err error
-	c.byteBuf, isNull, err = blk.ReadCellBytesInto(col, local, c.byteBuf[:0], &c.qs)
-	if err != nil || isNull {
-		return nil, false
-	}
-	return c.byteBuf, true
+	c.byteBuf = v
+	return v, true
 }

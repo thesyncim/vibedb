@@ -75,42 +75,41 @@ func (s *State) lookupCompiledFallback(key CompiledKey) (*Chunk, Location, bool)
 	return chunk, loc, true
 }
 
-// GetRawKey returns key's exact JSON bytes through a compiled table lookup.
-// The returned value has the same borrowing and lifetime contract as GetRaw.
-func (s Snapshot) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
+func (s Snapshot) resolveCompiledKey(key CompiledKey) (*Chunk, int, bool) {
 	state := s.state
 	if state != nil && key.located && key.seed == state.seed {
 		loc := key.loc
 		chunk := state.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
 			(key.generation == state.Generation || bytes.Equal(chunk.KeyBytes(int(loc.Slot)), key.key)) {
-			return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
+			return chunk, int(chunk.Ord[loc.Slot]), true
 		}
 	}
 	chunk, loc, ok := state.lookupCompiledFallback(key)
 	if !ok {
+		return nil, 0, false
+	}
+	return chunk, int(chunk.Ord[loc.Slot]), true
+}
+
+// GetRawKey returns key's exact JSON bytes through a compiled table lookup.
+// The returned value has the same borrowing and lifetime contract as GetRaw.
+func (s Snapshot) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
+	chunk, ord, ok := s.resolveCompiledKey(key)
+	if !ok {
 		return vibejson.RawValue{}, false
 	}
-	return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
+	return vibejson.RawValue{Src: chunk.Docs.RawAt(ord)}, true
 }
 
 // GetKey returns key's navigable Index through a compiled table lookup. Shape-
 // tape widening has the same one-time allocation behavior as Get.
 func (s Snapshot) GetKey(key CompiledKey) (vibejson.Index, bool) {
-	state := s.state
-	if state != nil && key.located && key.seed == state.seed {
-		loc := key.loc
-		chunk := state.Chunks.Get(loc.Chunk)
-		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
-			(key.generation == state.Generation || bytes.Equal(chunk.KeyBytes(int(loc.Slot)), key.key)) {
-			return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
-		}
-	}
-	chunk, loc, ok := state.lookupCompiledFallback(key)
+	chunk, ord, ok := s.resolveCompiledKey(key)
 	if !ok {
 		return vibejson.Index{}, false
 	}
-	return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
+	return chunk.Docs.Doc(ord), true
 }
 
 // GetRawKey is the current-snapshot convenience form of Snapshot.GetRawKey.

@@ -121,11 +121,9 @@ func (c *Table) deleteIndexLocked(name string) (*storeIndexBuild, bool) {
 	b := c.indexes[idx]
 	last := len(c.indexes) - 1
 	if int(idx) != last {
-		moved := c.indexes[last]
-		movedName := c.indexNames[last]
-		c.indexes[idx] = moved
-		c.indexNames[idx] = movedName
-		c.indexByName.PutString(movedName, idx)
+		c.indexes[idx] = c.indexes[last]
+		c.indexNames[idx] = c.indexNames[last]
+		c.indexByName.PutString(c.indexNames[idx], idx)
 	}
 	c.indexes[last] = nil
 	c.indexes = c.indexes[:last]
@@ -167,22 +165,16 @@ func (c *Table) nextExactIndexVisitLocked() uint32 {
 // later write dual-maintains the definition before publication. Until Ready,
 // probes use an exact scan fallback.
 func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
-	if def.Kind == IndexTin {
-		if def.Unique {
-			return IndexInfo{}, fmt.Errorf(
-				"%w: in-memory tables do not enforce unique indexes",
-				ErrIndexDefinition,
-			)
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.createTinIndexLocked(def)
-	}
 	if def.Unique {
 		return IndexInfo{}, fmt.Errorf(
 			"%w: in-memory tables do not enforce unique indexes",
 			ErrIndexDefinition,
 		)
+	}
+	if def.Kind == IndexTin {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.createTinIndexLocked(def)
 	}
 	exact, err := CompileExactIndex(def)
 	if err != nil {
@@ -298,28 +290,21 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		changed = true
 	}
 	if b.base == nil && b.info.CoveredChunks == b.info.TotalChunks {
-		var (
-			base *storePackedIndex
-			err  error
-		)
+		var base *storePackedIndex
+		var err error
 		if bulkRoot == nil && len(bulk.groups) != 0 {
 			base, err = bulk.packIndex()
-			if err != nil {
-				// Keep the complete heap root and Building state retryable. A later
-				// BackfillIndex call can retry only the fold without rescanning rows.
-				b.root = bulk.applyTo(nil)
-				return b.logicalInfo(name), err
-			}
 		} else {
 			if len(bulk.groups) != 0 {
 				b.root = bulk.applyTo(bulkRoot)
 			}
 			base, err = b.root.packIndex()
-			if err != nil {
-				// Keep the complete heap root and Building state retryable. A later
-				// BackfillIndex call can retry only the fold without rescanning rows.
-				return b.logicalInfo(name), err
+		}
+		if err != nil {
+			if bulkRoot == nil && len(bulk.groups) != 0 {
+				b.root = bulk.applyTo(nil)
 			}
+			return b.logicalInfo(name), err
 		}
 		b.base = base
 		b.root = nil

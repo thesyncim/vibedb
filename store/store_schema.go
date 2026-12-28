@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -104,19 +105,13 @@ func (e *SchemaViolationError) Error() string {
 		return ErrSchemaViolation.Error()
 	}
 	if e.Missing {
-		return fmt.Sprintf(
-			"%v: required path %q is absent",
-			ErrSchemaViolation, e.Path,
-		)
+		return ErrSchemaViolation.Error() + ": required path " + strconv.Quote(e.Path) + " is absent"
 	}
 	path := e.Path
 	if path == "" {
 		path = "<root>"
 	}
-	return fmt.Sprintf(
-		"%v: path %q has type %s, expected %s",
-		ErrSchemaViolation, path, e.Actual, e.Expected,
-	)
+	return ErrSchemaViolation.Error() + ": path " + strconv.Quote(path) + " has type " + e.Actual.String() + ", expected " + e.Expected.String()
 }
 
 // Unwrap lets errors.Is classify every constraint failure uniformly.
@@ -352,53 +347,40 @@ func schemaAcceptsNode(types SchemaType, node vibejson.Node) bool {
 	return schemaAcceptsKind(types, kind)
 }
 
+var schemaKindBits = [...]SchemaType{
+	document.Null:   SchemaNull,
+	document.Bool:   SchemaBool,
+	document.Number: SchemaNumber,
+	document.String: SchemaString,
+	document.Array:  SchemaArray,
+	document.Object: SchemaObject,
+}
+
 func schemaAcceptsKind(types SchemaType, kind document.Kind) bool {
-	var want SchemaType
-	switch kind {
-	case document.Null:
-		want = SchemaNull
-	case document.Bool:
-		want = SchemaBool
-	case document.Number:
-		want = SchemaNumber
-	case document.String:
-		want = SchemaString
-	case document.Array:
-		want = SchemaArray
-	case document.Object:
-		want = SchemaObject
-	default:
+	if int(kind) >= len(schemaKindBits) {
 		return false
 	}
-	return types&want != 0
+	return types&schemaKindBits[kind] != 0
 }
 
 func (s *Schema) identityHash() uint64 {
 	hash := uint64(14695981039346656037)
-	appendByte := func(value byte) {
-		hash = (hash ^ uint64(value)) * 1099511628211
-	}
-	appendUint32 := func(value uint32) {
-		appendByte(byte(value))
-		appendByte(byte(value >> 8))
-		appendByte(byte(value >> 16))
-		appendByte(byte(value >> 24))
-	}
-	appendByte(0x53)
-	appendByte(byte(s.root))
-	appendByte(byte(s.root >> 8))
-	appendUint32(uint32(len(s.fields)))
+	addByte := func(v byte) { hash = (hash ^ uint64(v)) * 1099511628211 }
+	addU16 := func(v uint16) { addByte(byte(v)); addByte(byte(v >> 8)) }
+	addU32 := func(v uint32) { addU16(uint16(v)); addU16(uint16(v >> 16)) }
+	addByte(0x53)
+	addU16(uint16(s.root))
+	addU32(uint32(len(s.fields)))
 	for _, field := range s.fields {
-		appendUint32(uint32(len(field.path)))
+		addU32(uint32(len(field.path)))
 		for i := range field.path {
-			appendByte(field.path[i])
+			addByte(field.path[i])
 		}
-		appendByte(byte(field.types))
-		appendByte(byte(field.types >> 8))
+		addU16(uint16(field.types))
 		if field.required {
-			appendByte(1)
+			addByte(1)
 		} else {
-			appendByte(0)
+			addByte(0)
 		}
 	}
 	if hash == 0 {
@@ -408,25 +390,26 @@ func (s *Schema) identityHash() uint64 {
 	return hash
 }
 
+var schemaTypeNames = [...]struct {
+	bit  SchemaType
+	name string
+}{
+	{SchemaNull, "null"},
+	{SchemaBool, "bool"},
+	{SchemaNumber, "number"},
+	{SchemaInteger, "integer"},
+	{SchemaString, "string"},
+	{SchemaArray, "array"},
+	{SchemaObject, "object"},
+}
+
 // String returns a stable human-readable union.
 func (t SchemaType) String() string {
 	if t == SchemaAny {
 		return "any"
 	}
-	names := [...]struct {
-		bit  SchemaType
-		name string
-	}{
-		{SchemaNull, "null"},
-		{SchemaBool, "bool"},
-		{SchemaNumber, "number"},
-		{SchemaInteger, "integer"},
-		{SchemaString, "string"},
-		{SchemaArray, "array"},
-		{SchemaObject, "object"},
-	}
 	var builder strings.Builder
-	for _, item := range names {
+	for _, item := range schemaTypeNames {
 		if t&item.bit == 0 {
 			continue
 		}

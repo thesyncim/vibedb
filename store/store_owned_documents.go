@@ -74,29 +74,7 @@ func (b *Builder) compactDocuments(state *State) error {
 				kind = rowLayouts.get(rowIndex).kind()
 				shapeID = templateID
 				rootStart, rootEnd = index.Entries[0].Start, index.Entries[0].End
-				position = int(storeMappedTapeOffset(uint64(position), kind))
-				template := &templates[templateID]
-				width := int(storeOwnedTemplateSpanWidth(kind))
-				for ordinal := range index.Entries {
-					spanIndex := template.spanIndex[ordinal]
-					if spanIndex == ^uint16(0) {
-						continue
-					}
-					entry := &index.Entries[ordinal]
-					off := position + int(spanIndex)*width
-					switch kind {
-					case storeOwnedDocTemplate8:
-						data[off], data[off+1] = byte(entry.Start), byte(entry.End)
-					case storeOwnedDocTemplateLength8:
-						binary.LittleEndian.PutUint16(data[off:off+2], uint16(entry.Start))
-						data[off+2] = byte(entry.End - entry.Start)
-					default:
-						binary.LittleEndian.PutUint32(data[off:off+storeOwnedTemplateSpanLen],
-							entry.Start|entry.End<<16)
-					}
-				}
-				position += int(template.spanCount) * width
-				position = int(persistAlign8(uint64(position)))
+				position = writeTemplateRow(data, position, kind, &templates[templateID], index.Entries)
 			case ref.Rec == nil:
 				position = int(storeMappedTapeOffset(uint64(position), kind))
 				copyStoreOwnedEntries(data[position:], index.Entries)
@@ -109,34 +87,12 @@ func (b *Builder) compactDocuments(state *State) error {
 					return false
 				}
 				shapeID = id
-				position = int(storeMappedTapeOffset(uint64(position), kind))
-				width := int(narrowWidth)
-				for ordinal := 0; ordinal < count; ordinal++ {
-					value := docs.NarrowAt(i, ref, ordinal)
-					if value.Info&document.InfoCountMask != 0 || value.Info>>document.InfoKindShift > uint32(^uint8(0)) {
-						valid = false
-						return false
-					}
-					off := position + ordinal*width
-					switch kind {
-					case storeOwnedDocNarrow8:
-						data[off], data[off+1] = byte(value.Span), byte(value.Span>>16)
-						data[off+2] = byte(value.Info >> document.InfoKindShift)
-					case storeOwnedDocNarrow9:
-						start, end := value.Span&0xffff, value.Span>>16
-						packed := start | (end-start)<<9 | (value.Info>>document.InfoKindShift)<<17
-						data[off], data[off+1], data[off+2] = byte(packed), byte(packed>>8), byte(packed>>16)
-					case storeOwnedDocNarrowLength8:
-						start, end := value.Span&0xffff, value.Span>>16
-						binary.LittleEndian.PutUint16(data[off:off+2], uint16(start))
-						data[off+2] = byte(end - start)
-						data[off+3] = byte(value.Info >> document.InfoKindShift)
-					default:
-						binary.LittleEndian.PutUint32(data[off:off+4], value.Span)
-						data[off+4] = byte(value.Info >> document.InfoKindShift)
-					}
+				nextPos, ok := writeNarrowRow(data, position, kind, int(narrowWidth), count, docs, i, ref)
+				if !ok {
+					valid = false
+					return false
 				}
-				position += count * width
+				position = nextPos
 				narrow += count
 			default:
 				kind = persistDocWide
@@ -261,6 +217,56 @@ func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {
 		return 0, ErrCheckpointTooLarge
 	}
 	return int(total), nil
+}
+
+func writeTemplateRow(data []byte, position int, kind uint8, template *DocumentTemplate, entries []vibejson.IndexEntry) int {
+	position = int(storeMappedTapeOffset(uint64(position), kind))
+	width := int(storeOwnedTemplateSpanWidth(kind))
+	for ordinal := range entries {
+		spanIndex := template.spanIndex[ordinal]
+		if spanIndex == ^uint16(0) {
+			continue
+		}
+		entry := &entries[ordinal]
+		off := position + int(spanIndex)*width
+		switch kind {
+		case storeOwnedDocTemplate8:
+			data[off], data[off+1] = byte(entry.Start), byte(entry.End)
+		case storeOwnedDocTemplateLength8:
+			binary.LittleEndian.PutUint16(data[off:off+2], uint16(entry.Start))
+			data[off+2] = byte(entry.End - entry.Start)
+		default:
+			binary.LittleEndian.PutUint32(data[off:off+storeOwnedTemplateSpanLen], entry.Start|entry.End<<16)
+		}
+	}
+	return int(persistAlign8(uint64(position + int(template.spanCount)*width)))
+}
+
+func writeNarrowRow(data []byte, position int, kind uint8, width, count int, docs *Segment, i int, ref ShapeTapeRef) (int, bool) {
+	position = int(storeMappedTapeOffset(uint64(position), kind))
+	for ordinal := range count {
+		value := docs.NarrowAt(i, ref, ordinal)
+		if value.Info&document.InfoCountMask != 0 || value.Info>>document.InfoKindShift > uint32(^uint8(0)) {
+			return 0, false
+		}
+		off := position + ordinal*width
+		info := byte(value.Info >> document.InfoKindShift)
+		start, end := value.Span&0xffff, value.Span>>16
+		switch kind {
+		case storeOwnedDocNarrow8:
+			data[off], data[off+1], data[off+2] = byte(start), byte(end), info
+		case storeOwnedDocNarrow9:
+			packed := start | (end-start)<<9 | uint32(info)<<17
+			data[off], data[off+1], data[off+2] = byte(packed), byte(packed>>8), byte(packed>>16)
+		case storeOwnedDocNarrowLength8:
+			binary.LittleEndian.PutUint16(data[off:off+2], uint16(start))
+			data[off+2], data[off+3] = byte(end-start), info
+		default:
+			binary.LittleEndian.PutUint32(data[off:off+4], value.Span)
+			data[off+4] = info
+		}
+	}
+	return position + count*width, true
 }
 
 func copyStoreOwnedEntries(dst []byte, entries []vibejson.IndexEntry) {

@@ -6,70 +6,10 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Fused corpus extraction: the engine scan loop — for every document in a
-// batch, extract field F — as one primitive over a [Segment] and a
-// [ShapeCache]. The per-document composition
-//
-//	shape, _ := cache.Resolve(root) // fold + table probe, every document
-//	ref, _ := shape.Field(name)     // memoized by the engine
-//	v, _ := ref.In(root)            // verify + fixed-offset read
-//
-// re-pays the fingerprint fold, the cache probe, and the call boundaries on
-// every document, even though real corpora arrive shape-clustered: runs of
-// consecutive documents share one layout. The fused loop hoists everything
-// loop-invariant into a two-slot inline cache — the compiled query, the last
-// resolved shape and the one it displaced, the field's position in each —
-// and extracts each run-extending document by a verified positional read
-// that needs no shape resolution at all: byte-verify the key at the hinted
-// position, then prove no later member can claim the spelling. Only a
-// document rejecting both hints resolves through the cache, and only a
-// document no compiled shape matches falls back to the exact per-document
-// lookup, so heterogeneous batches degrade to the lookup ladder they would
-// have used anyway.
-//
-// The positional read is exact, not probabilistic. Node.Get's answer is the
-// last member whose key decodes to the query, so a hint hit is proven by two
-// facts alone: the key at the hinted position byte-matches the compiled raw
-// spelling, and no member after it can decode to the same spelling — on an
-// enriched tape no later stored hash equals the query hash, on a plain tape
-// no later raw span has the matching length, with escaped spellings treated
-// as claimants either way. Earlier members never matter: even if the
-// spelling recurs before the hint, the hinted member wins Get's
-// last-duplicate rule. A document of a different layout that happens to pass
-// both checks therefore still returns exactly Get's answer, which is why the
-// hint needs no fingerprint routing and carries no residual collision
-// deviation.
+// Fused single-field corpus extraction over a Segment and ShapeCache using a
+// two-slot inline shape hint cache verified by key bytes and suffix scan.
+// Shape-taped and templated documents bypass routing via proven ordinals.
 
-// AppendField resolves name against every document in s, in ordinal order,
-// appending one RawValue per document to dst: the value of the last root
-// member named name — the member Node.Get resolves — when the root is an
-// object containing it, and the zero RawValue otherwise, the
-// [Segment.AppendPointer] absence convention, so appended values stay aligned
-// with document ordinals. It returns the extended slice. Appended values
-// borrow the set's arenas under the usual RawValue lifetime rules, and the
-// call allocates nothing beyond dst's growth.
-//
-// Extraction semantics per document are exactly root.Get(name)'s: names
-// match by decoded spelling, the last duplicate wins, and non-object roots
-// have no members. The shape machinery only accelerates that contract. A
-// document extending the current run of one flat layout takes the verified
-// positional read; a document whose layout rejects the hint re-resolves
-// through c under [ShapeCache.Resolve]'s sighting rules; and every document
-// the fast paths cannot prove — an unresolved layout, a non-flat or
-// non-object root, a possible later duplicate of name, or a shape that does
-// not contain name at all — takes the exact per-document lookup, so no
-// routing accident can misread a field or turn a present member absent.
-// Shapes that lack name skip resolution for their whole run and take the
-// exact lookup directly.
-//
-// A shape-taped document (Segment.ShapeTapes) skips the routing machinery
-// entirely: its shape was byte-proven at ingest, so extraction is one
-// memoized ordinal lookup and one value-array index — no header proof, no
-// key verification, no suffix scan — and absence in the shape is absence in
-// the document, exactly.
-//
-// AppendField grows c and follows its concurrency rule: one cache per
-// worker.
 func (s *Segment) templateRawValue(i int, template *DocumentTemplate, ord int) vibejson.RawValue {
 	src, span := s.templateRowSpanRaw(i, template, ord)
 	raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
@@ -95,59 +35,11 @@ func (s *Segment) shapeTapeRawValue(i int, r ShapeTapeRef, doc vibejson.Index, o
 	return raw
 }
 
+// AppendField resolves name against every document in s, appending the value
+// of the last root member named name (matching Node.Get) or the zero RawValue
+// when absent. Appended values borrow s's arenas; one ShapeCache per worker.
 func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name string) []vibejson.RawValue {
-	fs := newFieldScan(name)
-	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
-		docs := s.docs
-		for i := range docs {
-			root := docs[i].Root()
-			if root.Entry == nil {
-				dst = append(dst, vibejson.RawValue{})
-				continue
-			}
-			if value := fs.next(c, root); value != nil {
-				dst = append(dst, vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)})
-				continue
-			}
-			dst = appendFieldGet(dst, root, fs.key)
-		}
-		return dst
-	}
-	var th shapeTapeHint
-	var templateHint storeTemplateFieldHint
-	n := s.Len()
-	for i := 0; i < n; i++ {
-		if template, templateOK := s.TemplateAt(i); templateOK {
-			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				dst = append(dst, s.templateRawValue(i, template, ord))
-			} else {
-				dst = append(dst, vibejson.RawValue{})
-			}
-			continue
-		}
-		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
-			doc := s.DocAt(i)
-			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
-				// Both widths are one array index; the narrow read unpacks
-				// its two 16-bit offsets from half the memory traffic.
-				dst = append(dst, s.shapeTapeRawValue(i, r, doc, int(ord)))
-			} else {
-				dst = append(dst, vibejson.RawValue{})
-			}
-			continue
-		}
-		root := s.DocAt(i).Root()
-		if root.Entry == nil {
-			dst = append(dst, vibejson.RawValue{})
-			continue
-		}
-		if value := fs.next(c, root); value != nil {
-			dst = append(dst, vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)})
-			continue
-		}
-		dst = appendFieldGet(dst, root, fs.key)
-	}
-	return dst
+	return c.appendField(dst, s, nil, s.Len(), name)
 }
 
 // AppendFieldRows is the sparse-gather form of [ShapeCache.AppendField]. It
@@ -167,10 +59,18 @@ func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name strin
 // AppendFieldRows grows c and follows its concurrency rule: one cache per
 // worker.
 func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows []int, name string) []vibejson.RawValue {
+	return c.appendField(dst, s, rows, len(rows), name)
+}
+
+func (c *ShapeCache) appendField(dst []vibejson.RawValue, s *Segment, rows []int, n int, name string) []vibejson.RawValue {
 	fs := newFieldScan(name)
 	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
 		docs := s.docs
-		for _, i := range rows {
+		for pos := range n {
+			i := pos
+			if rows != nil {
+				i = rows[pos]
+			}
 			root := docs[i].Root()
 			if root.Entry == nil {
 				dst = append(dst, vibejson.RawValue{})
@@ -186,12 +86,12 @@ func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows [
 	}
 	var th shapeTapeHint
 	var templateHint storeTemplateFieldHint
-	for _, i := range rows {
-		// Templated documents carry no classic tape entries, so they must be
-		// resolved through their template exactly as AppendField does. Falling
-		// through to the tape path instead reports every field of every
-		// templated document absent — silently, because "absent" is a valid
-		// answer — which is a dropped row for any predicate that reads it.
+	hasDict := s.ValueDict
+	for pos := range n {
+		i := pos
+		if rows != nil {
+			i = rows[pos]
+		}
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
 				dst = append(dst, s.templateRawValue(i, template, ord))
@@ -217,12 +117,12 @@ func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows [
 		var raw vibejson.RawValue
 		if value := fs.next(c, root); value != nil {
 			raw = vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)}
-			if s.ValueDict {
+			if hasDict {
 				raw = s.valueRaw(i, value.Start, raw)
 			}
 		} else if value, ok := root.GetCompiled(fs.key); ok {
 			raw = value.Raw()
-			if s.ValueDict {
+			if hasDict {
 				raw = s.valueRaw(i, value.Entry.Start, raw)
 			}
 		}
@@ -270,45 +170,41 @@ func newFieldScan(name string) fieldScan {
 // every root non-flat, or many layouts alternating with the field's
 // position — hunts under shapeHuntSkip's backoff and degrades to the exact
 // lookup plus a vanishing resolution tax.
+func (fs *fieldScan) verifyHint(root vibejson.Node, h *fieldHint, resetStreak bool) (*vibejson.IndexEntry, bool) {
+	ke := entryAt(root.Entry, uintptr(2*h.ord)+1)
+	if !bytesEqualString(byteview.SliceRange(root.Src, ke.Start+1, ke.End-1), h.raw) {
+		return nil, false
+	}
+	if resetStreak {
+		fs.streak, fs.backoff, fs.skip = 0, 0, 0
+	}
+	if tapeSuffixClaimsKey(root.Src, root.Entry, h.ord, h.count, fs.key.Key, fs.key.Hash, fs.rawLen) {
+		return nil, true
+	}
+	return entryAt(ke, 1), true
+}
+
+// next routes root via the two-slot inline hint cache; nil requires exact
+// per-document GetCompiled fallback.
 func (fs *fieldScan) next(c *ShapeCache, root vibejson.Node) *vibejson.IndexEntry {
 	e := root.Entry
-	if fs.h0.rec != nil && e.Info&(document.InfoCountMask|document.InfoKindMask) == fs.h0.info && e.Next == fs.h0.next {
-		// The header words prove a flat object of the hinted shape's exact
-		// width, bounding every entry offset the hint read touches inside
-		// the document's 2*count+1 entry span — In's argument verbatim.
+	hdrInfo := e.Info & (document.InfoCountMask | document.InfoKindMask)
+	h0Match := fs.h0.rec != nil && hdrInfo == fs.h0.info && e.Next == fs.h0.next
+	if h0Match {
 		if !fs.h0.has {
-			// The run's shape lacks the field. Absence cannot be verified
-			// positionally, so the exact lookup answers; it re-proves
-			// absence per document, never trusting the hint for it.
 			return nil
 		}
-		ke := entryAt(e, uintptr(2*fs.h0.ord)+1)
-		if bytesEqualString(byteview.SliceRange(root.Src, ke.Start+1, ke.End-1), fs.h0.raw) {
-			fs.streak, fs.backoff, fs.skip = 0, 0, 0
-			if tapeSuffixClaimsKey(root.Src, e, fs.h0.ord, fs.h0.count, fs.key.Key, fs.key.Hash, fs.rawLen) {
-				// Only the last-duplicate rule is in doubt: the exact
-				// lookup answers, but the run and its hint stand.
-				return nil
-			}
-			return entryAt(ke, 1)
+		if val, ok := fs.verifyHint(root, &fs.h0, true); ok {
+			return val
 		}
-		// The hinted position rejected: the layout changed under an
-		// unchanged header. Try the displaced shape, then re-resolve.
 	}
-	if fs.h1.rec != nil && e.Info&(document.InfoCountMask|document.InfoKindMask) == fs.h1.info && e.Next == fs.h1.next {
+	if fs.h1.rec != nil && hdrInfo == fs.h1.info && e.Next == fs.h1.next {
 		if fs.h1.has {
-			ke := entryAt(e, uintptr(2*fs.h1.ord)+1)
-			if bytesEqualString(byteview.SliceRange(root.Src, ke.Start+1, ke.End-1), fs.h1.raw) {
+			if val, ok := fs.verifyHint(root, &fs.h1, true); ok {
 				fs.h0, fs.h1 = fs.h1, fs.h0
-				fs.streak, fs.backoff, fs.skip = 0, 0, 0
-				if tapeSuffixClaimsKey(root.Src, e, fs.h0.ord, fs.h0.count, fs.key.Key, fs.key.Hash, fs.rawLen) {
-					return nil
-				}
-				return entryAt(ke, 1)
+				return val
 			}
-		} else if fs.h0.rec == nil || e.Info&(document.InfoCountMask|document.InfoKindMask) != fs.h0.info || e.Next != fs.h0.next {
-			// The displaced shape lacks the field; promote its sticky
-			// absent run unless h0 already claimed this header.
+		} else if !h0Match {
 			fs.h0, fs.h1 = fs.h1, fs.h0
 			return nil
 		}
@@ -325,26 +221,14 @@ func (fs *fieldScan) next(c *ShapeCache, root vibejson.Node) *vibejson.IndexEntr
 	if shape, ok := c.Resolve(root); ok {
 		rec := shape.rec
 		fs.h1 = fs.h0
-		fs.h0 = fieldHint{
-			rec:   rec,
-			info:  rec.info,
-			next:  rec.next,
-			count: len(rec.Fields),
-		}
+		fs.h0 = fieldHint{rec: rec, info: rec.info, next: rec.next, count: len(rec.Fields)}
 		var ref FieldRef
 		ref, fs.h0.has = shape.Field(fs.key.Key)
 		if fs.h0.has {
 			fs.h0.ord = int(ref.ord)
 			fs.h0.raw = rec.Fields[ref.ord].raw
-			ke := entryAt(e, uintptr(2*fs.h0.ord)+1)
-			if bytesEqualString(byteview.SliceRange(root.Src, ke.Start+1, ke.End-1), fs.h0.raw) {
-				if tapeSuffixClaimsKey(root.Src, e, fs.h0.ord, fs.h0.count, fs.key.Key, fs.key.Hash, fs.rawLen) {
-					return nil
-				}
-				return entryAt(ke, 1)
-			}
-			// Unreachable short of an engineered fingerprint collision:
-			// the shape was resolved from this very document.
+			val, _ := fs.verifyHint(root, &fs.h0, false)
+			return val
 		}
 	}
 	return nil
@@ -517,6 +401,15 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 		templateOrds []int32
 		templateBuf  [shapeColumnStackFields]int32
 	)
+	allocOrds := func(cur []int32, buf *[shapeColumnStackFields]int32) []int32 {
+		if cur != nil {
+			return cur
+		}
+		if len(names) <= shapeColumnStackFields {
+			return buf[:len(names)]
+		}
+		return make([]int32, len(names))
+	}
 	pureClassic := s.mappedDocs == nil && len(s.tapeRefs) == 0
 	n := s.Len()
 	for i := 0; i < n; i++ {
@@ -524,13 +417,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 			if template, templateOK := s.TemplateAt(i); templateOK {
 				if template != templateRec {
 					templateRec = template
-					if templateOrds == nil {
-						if len(names) <= shapeColumnStackFields {
-							templateOrds = templateBuf[:len(names)]
-						} else {
-							templateOrds = make([]int32, len(names))
-						}
-					}
+					templateOrds = allocOrds(templateOrds, &templateBuf)
 					for j := range keys {
 						var hint storeTemplateFieldHint
 						templateOrds[j] = int32(hint.lookup(templateRec, keys[j]))
@@ -549,13 +436,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 				doc := s.DocAt(i)
 				if r.Rec != tapeRec {
 					tapeRec = r.Rec
-					if tapeOrds == nil {
-						if len(names) <= shapeColumnStackFields {
-							tapeOrds = tapeOrdsBuf[:len(names)]
-						} else {
-							tapeOrds = make([]int32, len(names))
-						}
-					}
+					tapeOrds = allocOrds(tapeOrds, &tapeOrdsBuf)
 					for j := range keys {
 						tapeOrds[j] = -1
 						if o, ok := tapeRec.fieldOrd(keys[j].Key, keys[j].Hash); ok {

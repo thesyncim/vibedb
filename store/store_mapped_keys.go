@@ -236,14 +236,7 @@ func (m *storeMappedKeys) externalBytes() uint64 {
 	if m == nil {
 		return 0
 	}
-	var bytes uint64
-	if m.block != nil && m.block.OutsideHeap() {
-		bytes += uint64(m.block.Len())
-	}
-	if m.sourceBlock != nil && m.sourceBlock.OutsideHeap() {
-		bytes += uint64(m.sourceBlock.Len())
-	}
-	return bytes
+	return externalBlockBytes(m.block) + externalBlockBytes(m.sourceBlock)
 }
 
 func (m *storeMappedKeys) keyBytes(ref uint64) []byte {
@@ -399,68 +392,36 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 	}
 }
 
+func (m *storeMappedKeys) refLocation(ref uint64) Location {
+	if m.dense != nil {
+		return Location{Chunk: uint32(ref >> m.denseShift), Slot: uint8(ref & uint64((1<<m.denseShift)-1))}
+	}
+	if m.wideLocs != nil {
+		return m.wideLocs[ref]
+	}
+	var packed uint32
+	if m.refs != nil {
+		packed = m.refs[ref].loc
+	} else {
+		packed = m.compact[ref].loc
+	}
+	return Location{Chunk: packed >> storeMappedLocationSlotBits, Slot: uint8(packed & (1<<storeMappedLocationSlotBits - 1))}
+}
+
 func (m *storeMappedKeys) lookup(hash uint64, key []byte) (Location, bool) {
 	if m == nil || m.count == 0 {
 		return Location{}, false
 	}
-	// Fast monomorphic path for Builder's dense 8-byte ref layout with 32-bit
-	// table slots (the default for all bulk-built tables under 4 GiB).
-	if m.dense != nil && m.slots32 != nil {
-		return m.lookupDense32(hash, key)
-	}
-	// OpenStore's common layout has explicit 16-byte refs, packed locations,
-	// and 32-bit table ordinals. Keep that established read path monomorphic;
-	// the compact Builder layouts enter the equally exact flexible path.
-	if m.flexible {
-		return m.lookupFlexible(hash, key)
-	}
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
 	controls := m.controls
 	slots32 := m.slots32
-	refs := m.refs
 	source := m.source
 	mask := m.mask
 	keyLen := uint32(len(key))
-	for {
-		word := binary.LittleEndian.Uint64(controls[index : index+storeMappedKeyGroup])
-		matches := storeMappedKeyMatches(word, fingerprint)
-		for matches != 0 {
-			lane := uint(bits.TrailingZeros64(matches)) >> 3
-			if byte(word>>(lane*8)) == fingerprint {
-				slot := (index + uint64(lane)) & mask
-				ref := uint64(slots32[slot]) - 1
-				r := refs[ref]
-				if keyLen == r.length && bytes.Equal(source[r.off:r.off+uint64(r.length)], key) {
-					loc := Location{
-						Chunk: r.loc >> storeMappedLocationSlotBits,
-						Slot:  uint8(r.loc & (1<<storeMappedLocationSlotBits - 1)),
-					}
-					runtime.KeepAlive(m)
-					return loc, true
-				}
-			}
-			matches &= matches - 1
-		}
-		if storeMappedKeyHasEmpty(word) {
-			runtime.KeepAlive(m)
-			return Location{}, false
-		}
-		index = (index + storeMappedKeyGroup) & mask
-	}
-}
-
-func (m *storeMappedKeys) lookupDense32(hash uint64, key []byte) (Location, bool) {
-	fingerprint := storeMappedKeyFingerprint(hash)
-	index := hash & m.mask
-	controls := m.controls
-	slots32 := m.slots32
 	dense := m.dense
-	source := m.source
-	mask := m.mask
-	denseShift := m.denseShift
-	slotMask := uint64((1 << denseShift) - 1)
-	keyLen := uint32(len(key))
+	refs := m.refs
+	flex := m.flexible
 	for {
 		word := binary.LittleEndian.Uint64(controls[index : index+storeMappedKeyGroup])
 		matches := storeMappedKeyMatches(word, fingerprint)
@@ -468,15 +429,31 @@ func (m *storeMappedKeys) lookupDense32(hash uint64, key []byte) (Location, bool
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
 			if byte(word>>(lane*8)) == fingerprint {
 				slot := (index + uint64(lane)) & mask
-				ref := uint64(slots32[slot]) - 1
-				r := dense[ref]
-				if keyLen == r.length {
+				var ref uint64
+				if slots32 != nil {
+					ref = uint64(slots32[slot]) - 1
+				} else {
+					ref = m.slots64[slot] - 1
+				}
+				if !flex {
+					r := refs[ref]
+					if keyLen == r.length && bytes.Equal(source[r.off:r.off+uint64(r.length)], key) {
+						loc := Location{Chunk: r.loc >> storeMappedLocationSlotBits, Slot: uint8(r.loc & (1<<storeMappedLocationSlotBits - 1))}
+						runtime.KeepAlive(m)
+						return loc, true
+					}
+				} else if dense != nil && slots32 != nil {
+					r := dense[ref]
 					off := uint64(r.off)
-					if bytes.Equal(source[off:off+uint64(r.length)], key) {
-						loc := Location{
-							Chunk: uint32(ref >> denseShift),
-							Slot:  uint8(ref & slotMask),
-						}
+					if keyLen == r.length && bytes.Equal(source[off:off+uint64(r.length)], key) {
+						loc := Location{Chunk: uint32(ref >> m.denseShift), Slot: uint8(ref & uint64((1<<m.denseShift)-1))}
+						runtime.KeepAlive(m)
+						return loc, true
+					}
+				} else {
+					off, length := m.keySpan(ref)
+					if keyLen == length && bytes.Equal(source[off:off+uint64(length)], key) {
+						loc := m.refLocation(ref)
 						runtime.KeepAlive(m)
 						return loc, true
 					}
@@ -489,61 +466,6 @@ func (m *storeMappedKeys) lookupDense32(hash uint64, key []byte) (Location, bool
 			return Location{}, false
 		}
 		index = (index + storeMappedKeyGroup) & mask
-	}
-}
-
-// lookupFlexible serves ordinal-derived, compact, wide-location, and 64-bit
-// slot layouts. Layout selection is exact metadata routing; every candidate
-// still receives a full key-byte comparison before its location is returned.
-func (m *storeMappedKeys) lookupFlexible(hash uint64, key []byte) (Location, bool) {
-	fingerprint := storeMappedKeyFingerprint(hash)
-	index := hash & m.mask
-	for {
-		word := binary.LittleEndian.Uint64(m.controls[index : index+storeMappedKeyGroup])
-		matches := storeMappedKeyMatches(word, fingerprint)
-		for matches != 0 {
-			lane := uint(bits.TrailingZeros64(matches)) >> 3
-			if byte(word>>(lane*8)) == fingerprint {
-				slot := (index + uint64(lane)) & m.mask
-				ref := m.slotRef(slot) - 1
-				var off uint64
-				var length uint32
-				var loc Location
-				switch {
-				case m.refs != nil:
-					r := m.refs[ref]
-					off, length = r.off, r.length
-					if m.wideLocs != nil {
-						loc = m.wideLocs[ref]
-					} else {
-						loc = Location{Chunk: r.loc >> storeMappedLocationSlotBits, Slot: uint8(r.loc & (1<<storeMappedLocationSlotBits - 1))}
-					}
-				case m.dense != nil:
-					r := m.dense[ref]
-					off, length = uint64(r.off), r.length
-					loc = Location{Chunk: uint32(ref >> m.denseShift), Slot: uint8(ref & uint64((1<<m.denseShift)-1))}
-				default:
-					r := m.compact[ref]
-					off, length = uint64(r.off), r.length
-					if m.wideLocs != nil {
-						loc = m.wideLocs[ref]
-					} else {
-						loc = Location{Chunk: r.loc >> storeMappedLocationSlotBits, Slot: uint8(r.loc & (1<<storeMappedLocationSlotBits - 1))}
-					}
-				}
-				end := off + uint64(length)
-				if uint32(len(key)) == length && bytes.Equal(m.source[off:end], key) {
-					runtime.KeepAlive(m)
-					return loc, true
-				}
-			}
-			matches &= matches - 1
-		}
-		if storeMappedKeyHasEmpty(word) {
-			runtime.KeepAlive(m)
-			return Location{}, false
-		}
-		index = (index + storeMappedKeyGroup) & m.mask
 	}
 }
 

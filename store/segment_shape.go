@@ -7,94 +7,13 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-// Shape-deduplicated tapes: the Segment storage mode behind Segment.ShapeTapes.
-//
-// A shape-clustered corpus stores the same ordered key sequence millions of
-// times, and the classic tape stores it again per document: a flat object of
-// N members costs 2N+1 entries, and N of them are key entries whose spelling
-// the ShapeCache has already compiled once for the whole cluster. This mode
-// stops paying for them. A conforming document — a flat root object whose
-// key sequence byte-matches a compiled shape — keeps only its N value
-// entries, in shape ordinal order, plus one compact header naming the shape
-// and the root's source span:
-//
-//	classic  [ obj | key0 | val0 | key1 | val1 | ... ]   (2N+1) x 16 B
-//	dedup    [ val0 | val1 | ... ]                        N x 16 B
-//	         + shapeTapeRef{shape, root span}             one per document
-//
-// The keys live once, in the shape record; the per-document tape becomes a
-// dense value array. That is both the space win (the tape roughly halves on
-// object-heavy corpora) and the speed win: extracting a field from a
-// conforming document is one shape-pointer compare and one array index — no
-// header proof, no key verification, no suffix scan, and no source-byte
-// touch, which on corpora larger than cache is the difference between
-// streaming one tape line per document and faulting scattered source lines.
-//
-// Scope, stated plainly because the win above reads as more general than it
-// is: conformance requires a *flat* root, and the gate is the identity
-// root.next == 2*count+1. A root holding any nested object or array fails it,
-// and one nested member is enough. On a corpus whose documents carry so much
-// as a single sub-object this mode engages for zero documents, however
-// shape-clustered that corpus otherwise is — the benchmark corpus under
-// bench/competitive is exactly such a case, and none of its 100,000 documents
-// conform. DocumentTemplate is the mechanism that covers nested shapes,
-// because it matches a whole layout rather than requiring flatness, and it is
-// what carries that corpus. Neither mechanism subsumes the other: this one is
-// cheaper where it applies, and it applies to flat-root documents only. Do not
-// quote a tape-footprint figure from a flat-root corpus as though it described
-// nested data.
-//
-// Dual widths: the value array itself comes in two entry widths, chosen per
-// document at ingest. The flatness identity the conformance gate already
-// proves (root.next == 2*count+1) forces every member value to exactly one
-// entry, so a dedup value entry never carries structure: its next is
-// provably 1 (the root's span identity holds only if every member subtree is
-// one entry, and a one-entry value's next is its subtree size) and its count
-// bits are zero (scalars and empty containers alike). Position is ordinal.
-// What remains is the span and the kind/flag bits, and for a document whose
-// root ends within the first 64 KiB of its source those pack into eight
-// bytes — shapeNarrowValue, half the classic width. Documents with a wider
-// root span keep 16-byte value entries; the width is recorded per document
-// in its header ref, and both widths reconstitute the identical classic
-// entry on widening, so the choice is invisible to every read. Narrow
-// arrays live in one segment-wide slab (Segment.narrow) rather than the pinned
-// entry arena: no caller ever holds a pointer into them — hot paths copy
-// eight bytes out, cold paths widen — so the slab may relocate as it grows.
-//
-// The trust boundary shifts, deliberately, from read time to ingest time.
-// The classic shape paths never trust the fingerprint for reads: every
-// positional read re-verifies key bytes because a fingerprint collision must
-// never misread a field. Dropping key entries makes read-time verification
-// impossible, so the proof moves to the single place the key bytes are still
-// on hand: shapeTapeCompact byte-compares every key of the freshly built
-// tape against the shape's compiled raw spellings before any key entry is
-// dropped. A document is stored in dedup form only after that exact match,
-// so the stored shape reference is proven, not fingerprint-routed, and read
-// paths may index the value array with no residual collision deviation.
-// Whatever fails the proof — a first-sighted layout under the cache's
-// sighting economics, a non-flat or non-object root, an empty object, a
-// fingerprint collision, or a shape with duplicate decoded names (dropping
-// keys would erase which member a spelling names; see shapeRecord.dupKeys) —
-// is stored classic, unchanged.
-//
-// Doc(i) keeps its one spelling and full contract in this mode: it always
-// returns a fully functional classic Index. For a shape-taped document the
-// classic tape no longer exists, so the first access synthesizes it — the
-// header from the ref, each key's span recovered by a backward scan from its
-// value (exact because ingest proved the spelling), each value copied
-// verbatim, enrichment re-applied if the original build had it — and caches
-// it for the segment's lifetime, so handles stay stable and repeat access is an
-// ordinary map hit. The synthesized tape is entry-for-entry identical to
-// what classic mode would have stored, which the differential tests pin.
-// The costs are documented at Doc: a first access allocates the classic
-// tape, and a caller that widens every document has re-bought the storage
-// this mode dropped. Engines that want the space win extract through the
-// fused batch primitives, which run natively on the value arrays.
-//
-// Everything here is safe Go: the compaction, the conformance proof, the
-// widening scan, and the batch reads use ordinary slice indexing, bounded by
-// the ingest invariant that a dedup document's entry count equals its
-// shape's field count.
+// Shape-deduplicated tapes (Segment.ShapeTapes) store flat conforming root
+// objects as value-only arrays plus a proven ShapeTapeRef header. Keys live
+// once in the compiled ShapeRecord after exact byte verification at ingest
+// (shapeTapeConforms); non-flat, empty, or duplicate-key roots stay classic.
+// Documents ending within ShapeNarrowMaxEnd pack 8-byte ShapeNarrowValues
+// into Segment.narrow; wider roots keep 16-byte value entries. Doc(i) widens
+// and caches the classic tape on demand.
 
 // A ShapeTapeRef is the per-document header of a shape-deduplicated tape:
 // the proven shape, the root object's source span, the entry width with the
@@ -147,30 +66,7 @@ func (n ShapeNarrowValue) widen() vibejson.IndexEntry {
 // single bounds test covers both.
 func (s *Segment) ShapeTapeRefAt(i int) ShapeTapeRef {
 	if s.mappedDocs != nil {
-		index := s.mappedBase + uint64(i)
-		var shapeID uint32
-		var start, end uint32
-		var kind uint8
-		var enriched bool
-		if s.mappedDocs.compactRefs != nil {
-			r := &s.mappedDocs.compactRefs[index]
-			shapeID = uint32(r.meta)
-			kind, enriched = r.kind, r.flags&1 != 0
-			if kind == persistDocClassic {
-				shapeID = storeMappedNoShape
-			}
-		} else if s.mappedDocs.ownedRefs != nil {
-			r := &s.mappedDocs.ownedRefs[index]
-			shapeID, start, end = uint32(r.shapeID), uint32(r.start), uint32(r.end)
-			kind, enriched = r.kind, r.flags&1 != 0
-			if r.shapeID == storeOwnedNoShape {
-				shapeID = storeMappedNoShape
-			}
-		} else {
-			r := &s.mappedDocs.refs[index]
-			shapeID, start, end = r.shapeID, r.start, r.end
-			kind, enriched = r.kind, r.enriched
-		}
+		_, _, _, start, end, shapeID, kind, enriched := s.mappedDocs.docRef(s.mappedBase + uint64(i))
 		if shapeID == storeMappedNoShape || storeOwnedDocIsTemplate(kind) {
 			runtime.KeepAlive(s.mappedDocs)
 			return ShapeTapeRef{}
@@ -278,61 +174,67 @@ func (s *Segment) appendNarrowShapeValues(entries []vibejson.IndexEntry, count i
 // member over source bytes the build just wrote, and the in-place value
 // moves copy from strictly later entries (2m+2 > m), so the compaction needs
 // no scratch.
-func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeTapeRef) {
-	if !s.ShapeTapes {
-		return index, ShapeTapeRef{}
-	}
+// tryCompactShapeTape converts a flat-object classic tape into a shape-taped
+// representation. When copyValues is false it compacts value entries in place
+// (clearing Entries to nil on narrow tapes); when true it leaves the input
+// tape unmodified for copy-on-write chunk reuse.
+func (s *Segment) tryCompactShapeTape(index vibejson.Index, copyValues bool) (vibejson.Index, ShapeTapeRef, bool) {
 	entries := index.Entries
+	if len(entries) == 0 {
+		return index, ShapeTapeRef{}, false
+	}
 	root := &entries[0]
 	count := int(root.Count())
 	if root.Kind() != document.Object || count == 0 {
-		return index, ShapeTapeRef{}
+		return index, ShapeTapeRef{}, false
 	}
-	// Raw scratch Segments carry no cache until their first conforming
-	// document; table chunks arrive with one from initForChunk.
-	shape, ok := s.ensureShapeCache().Resolve(nodeFromEntries(index.Src, entries))
-	if !ok {
-		// Non-flat, too wide, or a layout the sighting gate has not yet
-		// compiled; the second same-layout document promotes it.
-		return index, ShapeTapeRef{}
+	cache := s.shapes
+	if !copyValues {
+		cache = s.ensureShapeCache()
 	}
-	rec := shape.rec
-	if rec.dupKeys {
-		return index, ShapeTapeRef{}
-	}
-	if !shapeTapeConforms(index, rec) {
-		// A fingerprint collision routed a foreign layout here; the proof
-		// fails closed to classic storage.
-		return index, ShapeTapeRef{}
+	shape, ok := cache.Resolve(nodeFromEntries(index.Src, entries))
+	if !ok || shape.rec.dupKeys || !shapeTapeConforms(index, shape.rec) {
+		return index, ShapeTapeRef{}, false
 	}
 	ref := ShapeTapeRef{
-		Rec:      rec,
+		Rec:      shape.rec,
 		Start:    root.Start,
 		End:      root.End,
 		enriched: root.KeysHashed(),
 	}
 	if root.End <= ShapeNarrowMaxEnd && !s.wideValueTapes &&
 		uint64(len(s.narrow))+uint64(count) <= uint64(^uint32(0)) {
-		// Narrow width: every member offset is bounded by root.end, so the
-		// spans pack into 16 bits each. The entries move to the narrow slab
-		// and the document keeps no entry-arena storage at all. The slab
-		// bound keeps ref.off exact; a segment past four billion narrow entries
-		// falls back to the wide form rather than overflowing it.
 		ref.Narrow = true
 		ref.off = s.appendNarrowShapeValues(entries, count)
-		// No stored entry is needed at the narrow width. A nil slice also
-		// releases the temporary classic entry arena when a table carries this
-		// document into a later immutable chunk version; a zero-capacity slice
-		// could otherwise keep that whole build buffer live through its data
-		// pointer.
+		if copyValues {
+			return vibejson.Index{Src: index.Src}, ref, true
+		}
 		index.Entries = nil
-		return index, ref
+		return index, ref, true
+	}
+	if copyValues {
+		values := make([]vibejson.IndexEntry, count)
+		for m := range values {
+			values[m] = entries[2*m+2]
+		}
+		return vibejson.Index{Src: index.Src, Entries: values}, ref, true
 	}
 	for m := range count {
 		entries[m] = entries[2*m+2]
 	}
 	index.Entries = entries[:count:count]
-	return index, ref
+	return index, ref, true
+}
+
+func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeTapeRef) {
+	if !s.ShapeTapes {
+		return index, ShapeTapeRef{}
+	}
+	out, ref, ok := s.tryCompactShapeTape(index, false)
+	if !ok {
+		return index, ShapeTapeRef{}
+	}
+	return out, ref
 }
 
 // widenShapeTape materializes document i's classic Index from its
@@ -340,22 +242,11 @@ func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeT
 // lifetime so repeated Doc calls return stable handles. The lock makes Doc
 // safe for concurrent readers once appending stops, matching the classic
 // contract; classic documents never take it.
-const (
-	segmentWidenedLinearLimit = 8
-	segmentWidenedMinSlots    = 32
-)
-
-type segmentWidenedEntry struct {
-	entries []vibejson.IndexEntry
-	doc     int
-}
-
 // segmentWidenedCache memoizes widened classic tapes by document ordinal
-// without Go maps. Slots store 1-based indexes into items (0 = empty) and are
-// allocated only once more than segmentWidenedLinearLimit entries are cached.
+// without Go maps, pairing a storeIDSet with a parallel slice of entries.
 type segmentWidenedCache struct {
-	items []segmentWidenedEntry
-	slots []uint32
+	storeIDSet
+	items [][]vibejson.IndexEntry
 }
 
 func (c *segmentWidenedCache) len() int {
@@ -371,6 +262,7 @@ func (c *segmentWidenedCache) reset() {
 	}
 	clear(c.items)
 	c.items = c.items[:0]
+	c.ids = c.ids[:0]
 	clear(c.slots)
 }
 
@@ -378,75 +270,21 @@ func (c *segmentWidenedCache) get(doc int) ([]vibejson.IndexEntry, bool) {
 	if c == nil {
 		return nil, false
 	}
-	if len(c.slots) == 0 {
-		for i := range c.items {
-			if c.items[i].doc == doc {
-				return c.items[i].entries, true
-			}
-		}
+	idx := c.find(uint32(doc))
+	if idx < 0 {
 		return nil, false
 	}
-	mask := uint64(len(c.slots) - 1)
-	for slot := (uint64(doc) * storeIDHashMul) & mask; ; slot = (slot + 1) & mask {
-		ref := c.slots[slot]
-		if ref == 0 {
-			return nil, false
-		}
-		item := &c.items[ref-1]
-		if item.doc == doc {
-			return item.entries, true
-		}
-	}
-}
-
-func (c *segmentWidenedCache) growSlots(capacity int) {
-	slots := make([]uint32, capacity)
-	mask := uint64(capacity - 1)
-	for i := range c.items {
-		slot := (uint64(c.items[i].doc) * storeIDHashMul) & mask
-		for slots[slot] != 0 {
-			slot = (slot + 1) & mask
-		}
-		slots[slot] = uint32(i + 1)
-	}
-	c.slots = slots
+	return c.items[idx], true
 }
 
 func (c *segmentWidenedCache) put(doc int, entries []vibejson.IndexEntry) {
-	if len(c.slots) == 0 {
-		for i := range c.items {
-			if c.items[i].doc == doc {
-				c.items[i].entries = entries
-				return
-			}
-		}
-		c.items = append(c.items, segmentWidenedEntry{entries: entries, doc: doc})
-		if len(c.items) > segmentWidenedLinearLimit {
-			c.growSlots(segmentWidenedMinSlots)
-		}
+	id := uint32(doc)
+	if idx := c.find(id); idx >= 0 {
+		c.items[idx] = entries
 		return
 	}
-	mask := uint64(len(c.slots) - 1)
-	for slot := (uint64(doc) * storeIDHashMul) & mask; ; slot = (slot + 1) & mask {
-		ref := c.slots[slot]
-		if ref == 0 {
-			break
-		}
-		if c.items[ref-1].doc == doc {
-			c.items[ref-1].entries = entries
-			return
-		}
-	}
-	c.items = append(c.items, segmentWidenedEntry{entries: entries, doc: doc})
-	if len(c.items)*4 > len(c.slots)*3 {
-		c.growSlots(len(c.slots) * 2)
-		return
-	}
-	slot := (uint64(doc) * storeIDHashMul) & mask
-	for c.slots[slot] != 0 {
-		slot = (slot + 1) & mask
-	}
-	c.slots[slot] = uint32(len(c.items))
+	c.add(id)
+	c.items = append(c.items, entries)
 }
 
 func (s *Segment) widenShapeTape(i int, r ShapeTapeRef) vibejson.Index {
