@@ -8,6 +8,15 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// A compressed scan can skip row evaluation only when it resolved every
+// predicate on this block.
+func (p *plan) columnarResidual(hasUnhandled bool, residual []CompressedPredicate) *compiledPredicate {
+	if hasUnhandled || len(residual) != 0 {
+		return p.where
+	}
+	return nil
+}
+
 func (p *plan) runMultiColumnarSingleRowAgg(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -18,37 +27,28 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	stats ExecStats,
 ) (bool, error) {
 	if p.hasLimit && p.limit == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
-		finishMultiColumnarStats(e, sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
+		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
 		return true, nil
 	}
 
 	// O(len(snaps)) metadata fast path for unfiltered COUNT(*).
 	if p.where == nil && p.allColumnarCountStar() {
 		r := &e.Result
-		if err := prepareResult(r, p, 1); err != nil {
+		if err := r.prepare(p, 1); err != nil {
 			return true, err
 		}
 		cnt := int64(stats.RowsTotal)
 		for i := range p.columns {
 			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
 		}
-		r.RowCount = 1
-		finishMultiColumnarStats(e, sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, 0, 0, 0)
+		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, 0, 0, 0)
 		return true, nil
 	}
 
-	numCols := len(p.columns)
-	if cap(sc.aggs) < numCols {
-		sc.aggs = make([]columnarAggState, numCols)
-	} else {
-		sc.aggs = sc.aggs[:numCols]
-	}
-	for i, col := range p.columns {
-		sc.aggs[i].reset(col.agg)
-	}
+	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
 	workers := stats.Workers
 	if workers < 1 || len(snaps) == 0 {
@@ -59,14 +59,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
 	for w := 0; w < workers; w++ {
-		if cap(ws[w].aggs) < numCols {
-			ws[w].aggs = make([]columnarAggState, numCols)
-		} else {
-			ws[w].aggs = ws[w].aggs[:numCols]
-		}
-		for i, col := range p.columns {
-			ws[w].aggs[i].reset(col.agg)
-		}
+		ws[w].aggs = p.resetColumnarAggs(ws[w].aggs)
 		ws[w].rowsScanned = 0
 		ws[w].batches = 0
 		ws[w].peakRows = 0
@@ -76,7 +69,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
 		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 			// Zero-decompression COUNT(*) fast path: 0 columns decoded!
@@ -94,28 +87,14 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				return nil
 			}
 			dst := ww.cSc.ensureDecodeBatch()
-			needEval := p.where != nil && (hasUnhandled || len(residual) > 0)
+			where := p.columnarResidual(hasUnhandled, residual)
 			var err error
 			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-					if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				func(b *columnbatch.Batch, sel16 []uint16) error {
+					if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 						return aerr
 					}
-					if needEval {
-						var ok bool
-						sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &ww.pred)
-						if !ok {
-							return errColumnarNeedFallback
-						}
-						filtered = true
-						if len(sel16) == 0 {
-							return nil
-						}
-					}
-					if !accumulateColumnarAggColumns(p.columns, b, sc.valToBatch, sc.numToBatch, ww.aggs, sel16, filtered) {
-						return errColumnarNeedFallback
-					}
-					return nil
+					return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 				})
 			return err
 		})
@@ -134,25 +113,16 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			peakRows = ws[w].peakRows
 		}
 		for ci := range p.columns {
-			if !mergeColumnarAggState(&sc.aggs[ci], &ws[w].aggs[ci]) {
+			if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
 				return false, nil
 			}
 		}
 	}
 
-	r := &e.Result
-	if err := prepareResult(r, p, 1); err != nil {
+	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
-	for i := range p.columns {
-		cell, err := finalizeColumnarAggCell(&sc.aggs[i], &e.Workspace, r)
-		if err != nil {
-			return true, err
-		}
-		r.Columns[i].Cells[0] = cell
-	}
-	r.RowCount = 1
-	finishMultiColumnarStats(e, sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
 }
 
@@ -186,29 +156,18 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	cs, scanErr := scanWideSnapshotsParallel(snaps, workers, preds, cScs,
 		func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 			dst := ww.cSc.ensureDecodeBatch()
-			needEval := p.where != nil && (hasUnhandled || len(residual) > 0)
+			where := p.columnarResidual(hasUnhandled, residual)
 			var err error
 			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, ww.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-					if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				func(b *columnbatch.Batch, sel16 []uint16) error {
+					if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 						return aerr
 					}
-					if needEval {
-						var ok bool
-						sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &ww.pred)
-						if !ok {
-							return errColumnarNeedFallback
-						}
-						filtered = true
-						if len(sel16) == 0 {
-							return nil
-						}
-					}
-					return p.processColumnarGroupBatchPreFiltered(sc, b, &ww.groups, sel16, filtered, &ww.hashes, &ww.aggOps)
+					return p.processColumnarGroupBatch(sc, b, &ww.groups, where, &ww.pred, sel16, &ww.hashes, &ww.aggOps)
 				})
 			return err
 		})
@@ -232,89 +191,8 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	if !handled || err != nil {
 		return handled, err
 	}
-	finishMultiColumnarStats(e, sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
-}
-
-func (p *plan) processColumnarGroupBatchPreFiltered(
-	sc *fileColumnarScratch,
-	b *columnbatch.Batch,
-	groups *columnarGroupTable,
-	sel []uint16,
-	filtered bool,
-	hashes *[]uint64,
-	aggOps *[]columnarAggOp,
-) error {
-	active := b.Rows
-	if filtered {
-		active = len(sel)
-	}
-	if active == 0 {
-		return nil
-	}
-	ops, opsOK := buildColumnarAggOps(*aggOps, p.columns, sc.valToBatch, sc.numToBatch, b)
-	*aggOps = ops
-	if !opsOK {
-		return errColumnarNeedFallback
-	}
-	if len(p.groupCols) == 1 {
-		gSlot := sc.valToBatch[p.groupCols[0]]
-		if gSlot >= 0 {
-			gCol := &b.Cols[gSlot]
-			if (gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal) && !gCol.HasNulls() {
-				i64 := gCol.I64
-				colType := gCol.Type
-				scale := gCol.Scale
-				for idx := 0; idx < active; idx++ {
-					row := idx
-					if filtered {
-						row = int(sel[idx])
-					}
-					gIdx := groups.findOrInsertInt64(i64[row], colType, scale, p.columns)
-					aggs := groups.aggs[groups.entries[gIdx].aggStart:]
-					if !applyColumnarAggOps(aggs, ops, b, row) {
-						return errColumnarNeedFallback
-					}
-				}
-				return nil
-			}
-		}
-	}
-	h := *hashes
-	if cap(h) < active {
-		h = make([]uint64, active)
-	} else {
-		h = h[:active]
-	}
-	clear(h)
-	for _, vc := range p.groupCols {
-		slot := sc.valToBatch[vc]
-		if slot < 0 {
-			continue
-		}
-		col := &b.Cols[slot]
-		if col.Type == columnbatch.TypeDynamic {
-			return errColumnarNeedFallback
-		}
-		if filtered {
-			h = columnbatch.HashColumn64(col, sel, h)
-		} else {
-			h = columnbatch.HashColumn64(col, nil, h)
-		}
-	}
-	*hashes = h
-	for idx := 0; idx < active; idx++ {
-		row := idx
-		if filtered {
-			row = int(sel[idx])
-		}
-		gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
-		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
-		if !applyColumnarAggOps(aggs, ops, b, row) {
-			return errColumnarNeedFallback
-		}
-	}
-	return nil
 }
 
 func (p *plan) runMultiColumnarTopN(
@@ -331,10 +209,10 @@ func (p *plan) runMultiColumnarTopN(
 	if unbounded {
 		k = maxUnboundedOrderRows
 	} else if k == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
-		finishMultiColumnarStats(e, sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
+		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
 		return true, nil
 	}
 	for _, pc := range p.columns {
@@ -378,17 +256,16 @@ func (p *plan) runMultiColumnarTopN(
 		ws[w].peakRows = 0
 	}
 
-	needEval := p.where != nil && hasUnhandled
 	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
 		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 			dst := ww.cSc.ensureDecodeBatch()
-			evalNow := needEval || len(residual) > 0
-			processBatch := func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-				if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+			where := p.columnarResidual(hasUnhandled, residual)
+			processBatch := func(b *columnbatch.Batch, sel16 []uint16) error {
+				if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 					return aerr
 				}
 				for _, os := range orderSlots {
@@ -401,24 +278,13 @@ func (p *plan) runMultiColumnarTopN(
 						return errColumnarNeedFallback
 					}
 				}
-				if evalNow {
-					var ok bool
-					sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &ww.pred)
-					if !ok {
-						return errColumnarNeedFallback
-					}
-					filtered = true
-					if len(sel16) == 0 {
-						return nil
-					}
-				}
-				active := b.Rows
-				if filtered {
-					active = len(sel16)
+				sel16, active, err := where.filterColumnar(b, sc.valToBatch, sel16, &ww.pred)
+				if err != nil || active == 0 {
+					return err
 				}
 				for idx := 0; idx < active; idx++ {
 					row := idx
-					if filtered {
+					if sel16 != nil {
 						row = int(sel16[idx])
 					}
 					if unbounded {
@@ -432,11 +298,11 @@ func (p *plan) runMultiColumnarTopN(
 				}
 				return nil
 			}
-			if hasSel && len(sel) <= sparseDecodeThreshold && !evalNow {
+			if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
 				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, projCols, &ww.cSc.opScratch); derr != nil {
 					return derr
 				}
-				return processBatch(dst, nil, false)
+				return processBatch(dst, nil)
 			}
 			var err error
 			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf, processBatch)
@@ -490,18 +356,18 @@ func (p *plan) runMultiColumnarTopN(
 	})
 
 	r := &e.Result
-	if err := prepareResult(r, p, outRows); err != nil {
+	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
 	numProj := len(p.columns)
 	for rowOut := 0; rowOut < outRows; rowOut++ {
 		slot := sc.groupOrder[rowOut]
 		for ci := 0; ci < numProj; ci++ {
-			r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(&h.projVals[slot*numProj+ci], h.arena, r)
+			r.Columns[ci].Cells[rowOut] = h.projVals[slot*numProj+ci].cell(h.arena, r)
 		}
 	}
 	r.RowCount = outRows
-	finishMultiColumnarStats(e, sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, workers, len(projCols), totalBatches, peakRows)
 	return true, nil
 }
 
@@ -515,19 +381,15 @@ func (p *plan) runMultiColumnarProjection(
 	stats ExecStats,
 ) (bool, error) {
 	r := &e.Result
-	if err := prepareResult(r, p, 0); err != nil {
+	if err := r.prepare(p, 0); err != nil {
 		return true, err
 	}
-	for i := range r.Columns {
-		r.Columns[i].Cells = r.Columns[i].Cells[:0]
-	}
-	r.RowCount = 0
 
 	limit := -1
 	if p.hasLimit {
 		limit = p.limit
 		if limit == 0 {
-			finishMultiColumnarStats(e, sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
+			e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
 			return true, nil
 		}
 	}
@@ -538,74 +400,18 @@ func (p *plan) runMultiColumnarProjection(
 	cScs := sc.ensureCompressedWorkers(1)
 	cs, scanErr := scanWideSnapshotsParallel(snaps, 1, preds, cScs,
 		func(_ int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 			dst := cScs[0].ensureDecodeBatch()
-			needEval := p.where != nil && (hasUnhandled || len(residual) > 0)
-			processBatch := func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-				if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+			where := p.columnarResidual(hasUnhandled, residual)
+			processBatch := func(b *columnbatch.Batch, sel16 []uint16) error {
+				if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 					return aerr
 				}
-				if needEval {
-					var ok bool
-					sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &sc.pred)
-					if !ok {
-						return errColumnarNeedFallback
-					}
-					filtered = true
-					if len(sel16) == 0 {
-						return nil
-					}
-				}
-				addCount := b.Rows
-				if filtered {
-					addCount = len(sel16)
-				}
-				if limit >= 0 && r.RowCount+addCount > limit {
-					addCount = limit - r.RowCount
-				}
-				if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
-					return err
-				}
-				for _, pc := range p.columns {
-					if pc.value < 0 {
-						return errColumnarNeedFallback
-					}
-					slot := sc.valToBatch[pc.value]
-					if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
-						return errColumnarNeedFallback
-					}
-				}
-				for ci, pc := range p.columns {
-					slot := sc.valToBatch[pc.value]
-					dstCells := r.Columns[ci].Cells
-					if slot < 0 {
-						for k := 0; k < addCount; k++ {
-							dstCells = append(dstCells, nullCell())
-						}
-						r.Columns[ci].Cells = dstCells
-						continue
-					}
-					col := &b.Cols[slot]
-					if filtered {
-						for k := 0; k < addCount; k++ {
-							dstCells = append(dstCells, columnarCellAt(col, int(sel16[k]), r))
-						}
-					} else {
-						for k := 0; k < addCount; k++ {
-							dstCells = append(dstCells, columnarCellAt(col, k, r))
-						}
-					}
-					r.Columns[ci].Cells = dstCells
-				}
-				r.RowCount += addCount
-				if limit >= 0 && r.RowCount >= limit {
-					return errStopColumnarScan
-				}
-				return nil
+				return p.appendColumnarBatch(r, b, sc, where, sel16, limit)
 			}
-			if hasSel && len(sel) <= sparseDecodeThreshold && !needEval {
+			if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
 				useSel := sel
 				if limit >= 0 && r.RowCount+len(useSel) > limit {
 					useSel = useSel[:limit-r.RowCount]
@@ -613,7 +419,7 @@ func (p *plan) runMultiColumnarProjection(
 				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, useSel, projCols, &cScs[0].opScratch); derr != nil {
 					return derr
 				}
-				return processBatch(dst, nil, false)
+				return processBatch(dst, nil)
 			}
 			var err error
 			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, sc.sel16Buf, processBatch)
@@ -626,7 +432,7 @@ func (p *plan) runMultiColumnarProjection(
 		return true, scanErr
 	}
 	stats.ProjectedRows = uint64(r.RowCount)
-	finishMultiColumnarStats(e, sc, stats, cs, 1, len(projCols), batches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, 1, len(projCols), batches, peakRows)
 	return true, nil
 }
 
@@ -660,7 +466,7 @@ func (p *plan) runMultiColumnarFallback(
 	cScs := sc.ensureCompressedWorkers(1)
 	cs, scanErr := scanWideSnapshotsParallel(snaps, 1, preds, cScs,
 		func(_ int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, _ []CompressedPredicate) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 			dst := cScs[0].ensureDecodeBatch()
@@ -670,12 +476,12 @@ func (p *plan) runMultiColumnarFallback(
 			}
 			var err error
 			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), cols, sel, hasSel, sc.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
+				func(b *columnbatch.Batch, sel16 []uint16) error {
 					batches++
 					if b.Rows > peakRows {
 						peakRows = b.Rows
 					}
-					if !filtered {
+					if sel16 == nil {
 						for row := 0; row < b.Rows; row++ {
 							sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, row)
 							if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
@@ -700,6 +506,6 @@ func (p *plan) runMultiColumnarFallback(
 	if err := p.runInto(&e.Result, &sc.fallbackSeg, &e.Workspace, e.Options.Workers); err != nil {
 		return err
 	}
-	finishMultiColumnarStats(e, sc, stats, cs, 1, len(allCols), batches, peakRows)
+	e.finishMultiColumnarStats(sc, stats, cs, 1, len(allCols), batches, peakRows)
 	return nil
 }

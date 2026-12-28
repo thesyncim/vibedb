@@ -100,7 +100,7 @@ type inljFused2WayInnerPKState struct {
 	probes   uint64
 }
 
-func appendQuotedSimple(arena *byteSlabArena, s string) []byte {
+func (arena *byteSlabArena) appendQuotedSimple(s string) []byte {
 	dst := arena.alloc(len(s) + 2)
 	dst[0] = '"'
 	copy(dst[1:], s)
@@ -139,7 +139,7 @@ func (s *inljFused2WayInnerPKState) OnIndexProjectedBatch(sc *storeio.MaskProjec
 
 	for ri := 0; ri < nRows; ri++ {
 		if s.cancel != nil {
-			if err := cancellationCheckpoint(s.cancel, ri); err != nil {
+			if err := s.cancel.checkpoint(ri); err != nil {
 				return err
 			}
 		}
@@ -416,7 +416,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 		return Cursor{}, false, nil
 	}
 	st.indexesBuf = bProber.AppendJoinIndexes(st.indexesBuf[:0])
-	matchB, matchedB := matchStageJoinIndex(stage0, st.indexesBuf, st.operandFilters[bOpIdx].eqs)
+	matchB, matchedB := stage0.matchJoinIndex(st.indexesBuf, st.operandFilters[bOpIdx].eqs)
 	if !matchedB || !matchB.index.Primary || !matchB.fullMatch {
 		return Cursor{}, false, nil
 	}
@@ -468,11 +468,11 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	plan.limit = limitVal
 
 	var ok bool
-	plan.aFastPredCount, ok = compileFastLocalExprs(j, st.operandFilters[aOpIdx].exprs, args, &plan.aFastPreds)
+	plan.aFastPredCount, ok = j.compileFastLocalExprs(st.operandFilters[aOpIdx].exprs, args, &plan.aFastPreds)
 	if !ok {
 		return Cursor{}, false, nil
 	}
-	plan.bFastPredCount, ok = compileFastLocalExprs(j, st.operandFilters[bOpIdx].exprs, args, &plan.bFastPreds)
+	plan.bFastPredCount, ok = j.compileFastLocalExprs(st.operandFilters[bOpIdx].exprs, args, &plan.bFastPreds)
 	if !ok {
 		return Cursor{}, false, nil
 	}
@@ -670,7 +670,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 					ln := int(av.IntVal & ((1 << 24) - 1))
 					fs.bKeys[keyBase+c] = JoinKeyValue{Kind: TypeString, String: byteview.String(fs.aText[off : off+ln])}
 				default:
-					clearExecBorrowedViews(e)
+					e.clearBorrowedViews()
 					return Cursor{}, false, nil
 				}
 			}
@@ -678,11 +678,11 @@ func (s *Statement) tryRunFused2WayInnerPK(
 
 		projected, pErr := bBatch.ProbePrimaryProjectedMany(fs.bKeys, plan.bProjKeys, fs.bVals, fs.bFound)
 		if pErr != nil {
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 			return Cursor{}, false, pErr
 		}
 		if !projected {
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 			return Cursor{}, false, nil
 		}
 		fs.probes += uint64(batchN)
@@ -713,7 +713,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 						keepB = false
 					}
 				default:
-					clearExecBorrowedViews(e)
+					e.clearBorrowedViews()
 					return Cursor{}, false, nil
 				}
 				if !keepB {
@@ -741,7 +741,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 						}
 					case TypeString:
 						if isSimpleJSONText([]byte(kv.String)) {
-							raw := appendQuotedSimple(&e.Result.fileData, kv.String)
+							raw := e.Result.fileData.appendQuotedSimple(kv.String)
 							cell = Cell{kind: TypeString, raw: raw, text: byteview.String(raw[1 : len(raw)-1])}
 						} else {
 							raw := e.Result.fileData.appendJSONString(kv.String)
@@ -764,7 +764,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 						off := int(av.IntVal >> 24)
 						ln := int(av.IntVal & ((1 << 24) - 1))
 						txt := byteview.String(fs.aText[off : off+ln])
-						raw := appendQuotedSimple(&e.Result.fileData, txt)
+						raw := e.Result.fileData.appendQuotedSimple(txt)
 						cell = Cell{kind: TypeString, raw: raw, text: byteview.String(raw[1 : len(raw)-1])}
 					default:
 						cell = Cell{kind: TypeNull, raw: nullBytes}
@@ -784,14 +784,14 @@ func (s *Statement) tryRunFused2WayInnerPK(
 							}
 						case TypeString:
 							if !isSimpleJSONText(bv.Text) {
-								clearExecBorrowedViews(e)
+								e.clearBorrowedViews()
 								return Cursor{}, false, nil
 							}
 							txt := byteview.String(bv.Text)
-							raw := appendQuotedSimple(&e.Result.fileData, txt)
+							raw := e.Result.fileData.appendQuotedSimple(txt)
 							cell = Cell{kind: TypeString, raw: raw, text: byteview.String(raw[1 : len(raw)-1])}
 						default:
-							clearExecBorrowedViews(e)
+							e.clearBorrowedViews()
 							return Cursor{}, false, nil
 						}
 					}

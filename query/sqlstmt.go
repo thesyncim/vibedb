@@ -691,7 +691,7 @@ func prepareTreeInCorrelationContext(
 		return nil, err
 	}
 	s.prepareMode = false
-	s.hasDirectPoint = compileDirectPointProgram(s, &s.directPoint)
+	s.hasDirectPoint = s.compileDirectPointProgram(&s.directPoint)
 	return s, nil
 }
 

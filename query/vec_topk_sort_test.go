@@ -165,7 +165,7 @@ func TestVecTopKSpoolAndParallelParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := windowPlan{order: keys}
-	shape, err := measureWindowExecution(&spool, &plan, nil)
+	shape, err := spool.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

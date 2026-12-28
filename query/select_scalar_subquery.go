@@ -203,7 +203,7 @@ func (r *statementScalar) evalScalarSubqueryNode(
 			return sub.cached, nil
 		}
 		sub.cachedArena = sub.cachedArena[:0]
-		val, err := runScalarSubquerySingle(sub, &r.subqueries.ctx, result, row, &sub.cachedArena)
+		val, err := sub.runSingle(&r.subqueries.ctx, result, row, &sub.cachedArena)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -211,11 +211,10 @@ func (r *statementScalar) evalScalarSubqueryNode(
 		sub.cachedValid = true
 		return val, nil
 	}
-	return runScalarSubquerySingle(sub, &r.subqueries.ctx, result, row, arena)
+	return sub.runSingle(&r.subqueries.ctx, result, row, arena)
 }
 
-func runScalarSubquerySingle(
-	sub *statementScalarSubquery,
+func (sub *statementScalarSubquery) runSingle(
 	ctx *scalarSubqueryExecContext,
 	result *Result,
 	row int,
@@ -261,7 +260,7 @@ func runScalarSubquerySingle(
 		&sub.exec, nestedSource, sub.args, ctx.frame, "scalar subquery result",
 	)
 	if err != nil {
-		clearExecBorrowedViews(&sub.exec)
+		sub.exec.clearBorrowedViews()
 		sub.stmt.releaseRelations(ctx.frame)
 		return statementScalarValue{}, err
 	}
@@ -269,17 +268,17 @@ func runScalarSubquerySingle(
 	cancel := ctx.options.Cancel
 	hasFirst, err := cursor.NextWithCancel(cancel)
 	if err != nil {
-		clearExecBorrowedViews(&sub.exec)
+		sub.exec.clearBorrowedViews()
 		sub.stmt.releaseRelations(ctx.frame)
 		return statementScalarValue{}, err
 	}
 	if sub.exists {
-		clearExecBorrowedViews(&sub.exec)
+		sub.exec.clearBorrowedViews()
 		sub.stmt.releaseRelations(ctx.frame)
 		return statementScalarValue{value: scalar{kind: kindBool, bval: hasFirst}}, nil
 	}
 	if !hasFirst {
-		clearExecBorrowedViews(&sub.exec)
+		sub.exec.clearBorrowedViews()
 		sub.stmt.releaseRelations(ctx.frame)
 		return statementScalarValue{value: scalar{kind: kindNull}}, nil
 	}
@@ -287,7 +286,7 @@ func runScalarSubquerySingle(
 	val := copyScalarSubqueryCell(cursor.Cell(0), arena)
 
 	hasSecond, err := cursor.NextWithCancel(cancel)
-	clearExecBorrowedViews(&sub.exec)
+	sub.exec.clearBorrowedViews()
 	sub.stmt.releaseRelations(ctx.frame)
 	if err != nil {
 		return statementScalarValue{}, err
@@ -402,7 +401,7 @@ func (r *statementScalar) releaseSubqueryRelations(frame *statementFrame) {
 		return
 	}
 	for i := range r.subqueries.entries {
-		clearExecBorrowedViews(&r.subqueries.entries[i].exec)
+		r.subqueries.entries[i].exec.clearBorrowedViews()
 		r.subqueries.entries[i].stmt.releaseRelations(frame)
 		r.subqueries.entries[i].cachedValid = false
 	}
@@ -413,7 +412,7 @@ func (r *statementScalar) discardSubqueryRelations() {
 		return
 	}
 	for i := range r.subqueries.entries {
-		clearExecBorrowedViews(&r.subqueries.entries[i].exec)
+		r.subqueries.entries[i].exec.clearBorrowedViews()
 		r.subqueries.entries[i].stmt.discardRelations()
 		r.subqueries.entries[i].cachedValid = false
 	}

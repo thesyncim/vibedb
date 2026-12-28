@@ -96,10 +96,8 @@ type fileSmallScan struct {
 	maskAggBatchFn   func(sc *storeio.MaskProjectScratch) error
 	maskGroupBatchFn func(sc *storeio.MaskProjectScratch) error
 	maskGroup        *maskGroupAggState
-	maskAgg          maskSingleRowAggPlan
-	maskAggCounts    [8]int
-	maskAggSums      [8]int64
-	maskAggNumN      [8]int
+	maskAgg          maskAggPlan
+	maskTotals       maskAggTotals
 	maskProjCovered  [store.MaxIndexColumns]string
 	maskProjCoveredN int
 	maskProjMode     uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
@@ -176,7 +174,7 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 		s.work.eval.bindCorrelations(nil)
 		s.work.cancel = nil
 	}()
-	if err := prepareResult(&e.Result, p, 0); err != nil {
+	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
 	}
 	s.span = span
@@ -212,7 +210,7 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 	}
 	s.stats.Workers = 1
 	if err == nil {
-		err = s.work.checkCanceled()
+		err = s.work.cancel.err()
 	}
 	return true, err
 }
@@ -223,7 +221,7 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 // fallback covers complex paths and uncommon JSON roots.
 func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 	if !e.pointMatchesBound {
-		if err := rejectTinMatch(p, "a validated raw source"); err != nil {
+		if err := p.rejectTinMatch("a validated raw source"); err != nil {
 			return err
 		}
 	}
@@ -269,7 +267,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 		s.work.eval.bindCorrelations(nil)
 		s.work.cancel = nil
 	}()
-	if err := prepareResult(&e.Result, p, 0); err != nil {
+	if err := e.Result.prepare(p, 0); err != nil {
 		return err
 	}
 	tableaccess.AppendBorrowed(s.batch.docs, nil, raw)
@@ -294,20 +292,20 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 			s.batch.advance()
 			err = appendErr
 			if err == nil {
-				err = s.work.checkCanceled()
+				err = s.work.cancel.err()
 			}
 			return err
 		}
 	}
 	err = s.flush()
 	if err == nil {
-		err = s.work.checkCanceled()
+		err = s.work.cancel.err()
 	}
 	return err
 }
 
 func (s *fileSmallScan) appendRow(key, value []byte) error {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return err
 	}
 	if !s.span.kept(key) {
@@ -374,7 +372,7 @@ func (s *fileSmallScan) flush() error {
 	if s.ordered {
 		result := &s.e.Result
 		for i, row := range part.rows {
-			if err := cancellationCheckpoint(s.work.cancel, i); err != nil {
+			if err := s.work.cancel.checkpoint(i); err != nil {
 				return err
 			}
 			payload, ok := fileResultPayloadBytes(row)
@@ -432,7 +430,7 @@ func (p *plan) appendFileRawOrderedResult(
 		return 0, true, false, err
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return retained, true, false, err
 		}
 		rowPayload := int64(0)
@@ -516,7 +514,7 @@ func (p *plan) appendFileRawCoveredResult(
 	*cells = rowCells
 	defer clear(rowCells)
 	for row := range batch.docs.Len() {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return retained, true, false, err
 		}
 		rowPayload := int64(0)
@@ -660,7 +658,7 @@ func (p *plan) extractFileRawColumns(
 		w.raws[col] = raws
 	}
 	for row := range rows {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return nil, true, err
 		}
 		if !rawTopLevelScalars(batch.docs.Doc(row), p.valuePaths, w.raws, row) {
@@ -697,12 +695,12 @@ func (p *plan) makeFileRowsPartial(
 				return part
 			}
 		} else {
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				part.err = err
 				return part
 			}
 			slices.SortStableFunc(selected, func(a, b int) int { return p.compareRows(ctx, a, b) })
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				part.err = err
 				return part
 			}
@@ -734,7 +732,7 @@ func (p *plan) makeFileRowsPartial(
 	prev := slot.rows
 	rows := prev[:len(part.rows)]
 	for at, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			part.err = err
 			return part
 		}
@@ -755,7 +753,7 @@ func (p *plan) makeFileRowsPartial(
 				used += scalarBytes(r.values[col])
 			}
 		} else {
-			r.values, used, arenaErr = ownScalars(arena, ctx, row, p.columns, order, nil)
+			r.values, used, arenaErr = arena.ownScalars(ctx, row, p.columns, order, nil)
 		}
 		if arenaErr != nil {
 			part.err = arenaErr
@@ -862,7 +860,7 @@ func (p *plan) runFileSmallAgg(
 	}()
 	if p.hasLimit && p.limit == 0 && p.singleRow {
 		s.stats.Workers = 1
-		return true, prepareResult(&e.Result, p, 0)
+		return true, e.Result.prepare(p, 0)
 	}
 	var err error
 	if span != nil && masks != nil {
@@ -906,7 +904,7 @@ func (p *plan) runFileSmallAgg(
 		}
 		s.rawAllDst = allDst
 		for row := range rows {
-			if err := cancellationCheckpoint(s.work.cancel, row); err != nil {
+			if err := s.work.cancel.checkpoint(row); err != nil {
 				return true, err
 			}
 			if !rawTopLevelScalars(s.batch.docs.Doc(row), allPaths, allDst, row) {
@@ -963,7 +961,7 @@ func (p *plan) runFileSmallAgg(
 				return true, err
 			}
 			s.stats.Workers = 1
-			return true, s.work.checkCanceled()
+			return true, s.work.cancel.err()
 		}
 	}
 	s.stats.Workers = 1
@@ -972,13 +970,13 @@ func (p *plan) runFileSmallAgg(
 		if err != nil {
 			return true, err
 		}
-		return true, s.work.checkCanceled()
+		return true, s.work.cancel.err()
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace); err != nil {
 		return true, err
 	}
-	return true, s.work.checkCanceled()
+	return true, s.work.cancel.err()
 }

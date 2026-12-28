@@ -41,11 +41,10 @@ type statementRecursiveDefinition struct {
 	runtime   RecursiveCTERuntime
 }
 
-// installStatementRecursiveDefinition is the hook a future WITH RECURSIVE
+// installRecursiveDefinition is the hook a future WITH RECURSIVE
 // lowerer calls after it has prepared the owning Statement and separately
 // prepared both physical terms. It does not parse or mutate SQL AST metadata.
-func installStatementRecursiveDefinition(
-	owner *Statement,
+func (owner *Statement) installRecursiveDefinition(
 	definition *statementCTE,
 	descriptor *RecursiveCTEDescriptor,
 	baseTable string,
@@ -98,8 +97,8 @@ func installStatementRecursiveDefinition(
 		)
 	}
 	params := owner.NumParams()
-	if !recursiveStatementRangeFits(anchor, params) ||
-		!recursiveStatementRangeFits(recursive, params) ||
+	if !anchor.rangeFits(params) ||
+		!recursive.rangeFits(params) ||
 		recursiveStatementRangesOverlap(anchor, recursive) {
 		return nil, fmt.Errorf(
 			"query: recursive definition %q has invalid or overlapping term placeholder ranges inside %d owning parameters: %w",
@@ -140,7 +139,7 @@ func installStatementRecursiveDefinition(
 	return prepared, nil
 }
 
-func recursiveStatementRangeFits(term *RecursiveCTEStatementTerm, bound int) bool {
+func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
 	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 ||
 		term.paramBase > bound {
 		return false
@@ -185,7 +184,7 @@ func (d *statementRecursiveDefinition) materializeInto(
 		return 0, &RecursiveCTEReentryError{Name: d.descriptor.name}
 	}
 	defer d.active.Store(false)
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		destination.reset()
 		return 0, err
 	}
@@ -259,9 +258,7 @@ func (d *statementRecursiveDefinition) materializeInto(
 		return 0, err
 	}
 	defer frame.intermediate.release(liveExecutionBytes)
-	return materializeRecursiveDefinitionResult(
-		destination, result.relation, frame, parent.Options.Cancel, resource,
-	)
+	return destination.materializeRecursiveDefinitionResult(result.relation, frame, parent.Options.Cancel, resource)
 }
 
 func rebaseRecursiveDefinitionBudgetError(
@@ -292,8 +289,7 @@ func rebaseRecursiveDefinitionBudgetError(
 // ordinary CTE spool. Full ownership is required even for shared definitions:
 // reference-local evaluation may immediately reuse the same runtime, and no
 // reference may borrow bytes that the next evaluation can overwrite.
-func materializeRecursiveDefinitionResult(
-	destination *relationSpool,
+func (destination *relationSpool) materializeRecursiveDefinitionResult(
 	source *relationSpool,
 	frame *statementFrame,
 	cancel *CancelFlag,
@@ -317,7 +313,7 @@ func materializeRecursiveDefinitionResult(
 			}
 		}
 		for row := 0; row < rows; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
 			bytes, err := relationCellOwnedBytesCancelable(
@@ -347,7 +343,7 @@ func materializeRecursiveDefinitionResult(
 			charge = 0
 		}
 	}()
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 	if err = destination.begin(rows, columns, payload); err != nil {
@@ -355,7 +351,7 @@ func materializeRecursiveDefinitionResult(
 	}
 	for column := 0; column < columns; column++ {
 		for row := 0; row < rows; row++ {
-			if err = cancellationCheckpoint(cancel, row); err != nil {
+			if err = cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
 			destination.columns[column].cells[row], err = destination.ownCell(
@@ -369,24 +365,15 @@ func materializeRecursiveDefinitionResult(
 	if destination.dataBytes() != destination.plannedData {
 		return 0, destination.sizingError(0)
 	}
-	return charge, cancellationError(cancel)
+	return charge, cancel.err()
 }
 
-func (d *statementRecursiveDefinition) releaseExecution(frame *statementFrame) {
+func (d *statementRecursiveDefinition) releaseExecution() {
 	if d == nil {
 		return
 	}
 	// materializeInto tears down the feature-owned frame before publication
 	// returns. Keep the catalog hook idempotent for failed/legacy executions.
-	d.runtime.releaseExecution(&d.execution)
-	d.execution.args = nil
-	clear(d.arguments)
-}
-
-func (d *statementRecursiveDefinition) discardExecution() {
-	if d == nil {
-		return
-	}
 	d.runtime.releaseExecution(&d.execution)
 	d.execution.args = nil
 	clear(d.arguments)

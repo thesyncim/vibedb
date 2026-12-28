@@ -735,7 +735,7 @@ func TestCancelFlagBoundChannelLifetime(t *testing.T) {
 	for range 8 {
 		workers.Go(func() {
 			<-done
-			if !flag.Canceled() || !errors.Is(cancellationCheckpoint(&flag, 256), ErrCanceled) {
+			if !flag.Canceled() || !errors.Is(flag.checkpoint(256), ErrCanceled) {
 				t.Error("worker missed channel cancellation")
 			}
 		})

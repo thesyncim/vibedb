@@ -106,7 +106,7 @@ func FuzzWindowKernelAgainstReference(f *testing.F) {
 		}
 		frame.intermediate.release(charge)
 		want := referenceWindowIntegerRows(t, &input, &plan)
-		if got := setTestRows(&executor.result); !equalSetTestRows(got, want) {
+		if got := executor.result.testRows(); !equalSetTestRows(got, want) {
 			t.Fatalf("rows=%v\ngot=%v\nwant=%v", decoded, got, want)
 		}
 	})

@@ -17,11 +17,11 @@ func prepareRecursiveEchoDescriptor(
 	materialization RecursiveCTEMaterialization,
 ) *RecursiveCTEDescriptor {
 	tb.Helper()
-	anchor, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	anchor, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		tb.Fatal(err)
 	}
-	recursive, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	recursive, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -46,11 +46,11 @@ func beginRecursiveCTEFrame(tb testing.TB, options ExecOptions) *statementFrame 
 }
 
 func TestRecursiveCTEDescriptorClonesNamesAndChecksArity(t *testing.T) {
-	anchor, err := PrepareRecursiveCTETerm(Select(Path("/0"), Path("/1")))
+	anchor, err := Select(Path("/0"), Path("/1")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
-	recursive, err := PrepareRecursiveCTETerm(Select(Path("/0"), Path("/1")))
+	recursive, err := Select(Path("/0"), Path("/1")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestRecursiveCTEDescriptorClonesNamesAndChecksArity(t *testing.T) {
 		t.Fatalf("stable duplicate aliases = %q, want [node node]", got)
 	}
 
-	one, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	one, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestRecursiveCTEUnionDistinctExactIdentityAndOwnedSnapshot(t *testing.T) {
 	frame := beginRecursiveCTEFrame(t, ExecOptions{IntermediateBytes: -1})
 	var runtime RecursiveCTERuntime
 	result, err := runtime.execute(
-		descriptor, fromRelationSpool(&input), frame,
+		descriptor, input.source(), frame,
 		ExecOptions{IntermediateBytes: -1},
 	)
 	if err != nil {
@@ -162,14 +162,14 @@ func TestRecursiveCTEUnionDistinctExactIdentityAndOwnedSnapshot(t *testing.T) {
 }
 
 func TestRecursiveCTEUnionAllEmptyAndDuplicateOrder(t *testing.T) {
-	anchor, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	anchor, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stop, err := PrepareRecursiveCTECallbackTerm(
 		[]string{"/0"},
 		func(exec *Exec, _ RecursiveCTETermInput) error {
-			return prepareRecursiveCTETestResult(exec, []string{"/0"}, 0)
+			return exec.prepareRecursiveCTETestResult([]string{"/0"}, 0)
 		},
 	)
 	if err != nil {
@@ -207,7 +207,7 @@ func TestRecursiveCTEUnionAllEmptyAndDuplicateOrder(t *testing.T) {
 			frame := beginRecursiveCTEFrame(t, options)
 			var runtime RecursiveCTERuntime
 			result, err := runtime.execute(
-				descriptor, fromRelationSpool(&input), frame, options,
+				descriptor, input.source(), frame, options,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -235,11 +235,11 @@ func TestRecursiveCTESharedAndReferenceLocalSemantics(t *testing.T) {
 	shared := prepareRecursiveEchoDescriptor(t, RecursiveUnionDistinct, RecursiveCTEShared)
 	sharedFrame := beginRecursiveCTEFrame(t, options)
 	var sharedRuntime RecursiveCTERuntime
-	first, err := sharedRuntime.execute(shared, fromRelationSpool(&input), sharedFrame, options)
+	first, err := sharedRuntime.execute(shared, input.source(), sharedFrame, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := sharedRuntime.execute(shared, fromRelationSpool(&input), sharedFrame, options)
+	second, err := sharedRuntime.execute(shared, input.source(), sharedFrame, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestRecursiveCTESharedAndReferenceLocalSemantics(t *testing.T) {
 			first.Evaluation(), second.Evaluation(), first.relation, second.relation)
 	}
 	otherFrame := beginRecursiveCTEFrame(t, options)
-	if _, err := sharedRuntime.execute(shared, fromRelationSpool(&input), otherFrame, options); !errors.Is(err, ErrRecursiveCTEConfig) {
+	if _, err := sharedRuntime.execute(shared, input.source(), otherFrame, options); !errors.Is(err, ErrRecursiveCTEConfig) {
 		t.Fatalf("cross-frame shared error = %v, want config error", err)
 	}
 	if first.Rows() != 2 {
@@ -260,11 +260,11 @@ func TestRecursiveCTESharedAndReferenceLocalSemantics(t *testing.T) {
 	local := prepareRecursiveEchoDescriptor(t, RecursiveUnionDistinct, RecursiveCTEReferenceLocal)
 	localFrame := beginRecursiveCTEFrame(t, options)
 	var localRuntime RecursiveCTERuntime
-	one, err := localRuntime.execute(local, fromRelationSpool(&input), localFrame, options)
+	one, err := localRuntime.execute(local, input.source(), localFrame, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	two, err := localRuntime.execute(local, fromRelationSpool(&input), localFrame, options)
+	two, err := localRuntime.execute(local, input.source(), localFrame, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestRecursiveCTEGraphClosureUsesBaseAndDeltaAtOneSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	anchor, err := PrepareRecursiveCTETerm(Select(Path("node")))
+	anchor, err := Select(Path("node")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestRecursiveCTEBudgetsCancellationNoPartialPublication(t *testing.T) {
 	limitedOptions := ExecOptions{IntermediateBytes: limit}
 	limitedFrame := beginRecursiveCTEFrame(t, limitedOptions)
 	result, err := runtime.execute(
-		descriptor, fromRelationSpool(&input), limitedFrame, limitedOptions,
+		descriptor, input.source(), limitedFrame, limitedOptions,
 	)
 	var intermediate *RecursiveCTEIntermediateError
 	if !errors.As(err, &intermediate) || !errors.Is(err, ErrIntermediateBudget) ||
@@ -468,7 +468,7 @@ func TestRecursiveCTEBudgetsCancellationNoPartialPublication(t *testing.T) {
 	cancelOptions := ExecOptions{IntermediateBytes: -1, Cancel: &cancel}
 	cancelFrame := beginRecursiveCTEFrame(t, cancelOptions)
 	if _, err := runtime.execute(
-		descriptor, fromRelationSpool(&input), cancelFrame, cancelOptions,
+		descriptor, input.source(), cancelFrame, cancelOptions,
 	); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("pre-canceled execution error = %v, want ErrCanceled", err)
 	}
@@ -478,7 +478,7 @@ func TestRecursiveCTEBudgetsCancellationNoPartialPublication(t *testing.T) {
 	}
 	cancel.Reset()
 	result, err = runtime.execute(
-		descriptor, fromRelationSpool(&input), cancelFrame, cancelOptions,
+		descriptor, input.source(), cancelFrame, cancelOptions,
 	)
 	if err != nil || result.Rows() != 2 {
 		t.Fatalf("reuse after cancellation = %d rows, %v", result.Rows(), err)
@@ -492,7 +492,7 @@ func TestRecursiveCTEBudgetsCancellationNoPartialPublication(t *testing.T) {
 	}
 	outerFrame := beginRecursiveCTEFrame(t, outerOptions)
 	result, err = runtime.execute(
-		descriptor, fromRelationSpool(&input), outerFrame, outerOptions,
+		descriptor, input.source(), outerFrame, outerOptions,
 	)
 	if err != nil || result.Rows() != 2 {
 		t.Fatalf("outer result limits constrained CTE = %d rows, %v", result.Rows(), err)
@@ -539,7 +539,7 @@ func TestRecursiveCTEReentryIsTypedAndReusable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recursive, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	recursive, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,7 @@ func TestRecursiveCTEReentryIsTypedAndReusable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = runtime.execute(descriptor, fromRelationSpool(&input), frame, options)
+	_, err = runtime.execute(descriptor, input.source(), frame, options)
 	var reentry *RecursiveCTEReentryError
 	if !errors.As(err, &reentry) || !errors.Is(err, ErrRecursiveCTEReentry) ||
 		!errors.Is(err, ErrRecursiveInUse) || reentry.Name != "cycle" {
@@ -565,7 +565,7 @@ func TestRecursiveCTEReentryIsTypedAndReusable(t *testing.T) {
 		t, RecursiveUnionDistinct, RecursiveCTEReferenceLocal,
 	)
 	result, err := runtime.execute(
-		recovery, fromRelationSpool(&input), frame, options,
+		recovery, input.source(), frame, options,
 	)
 	if err != nil || result.Rows() != 1 {
 		t.Fatalf("runtime reuse after reentry = %d rows, %v", result.Rows(), err)
@@ -579,13 +579,13 @@ func TestRecursiveCTEExecutionArityFailureIsAtomic(t *testing.T) {
 	bad, err := PrepareRecursiveCTECallbackTerm(
 		[]string{"node"},
 		func(exec *Exec, _ RecursiveCTETermInput) error {
-			return prepareRecursiveCTETestResult(exec, []string{"a", "b"}, 1)
+			return exec.prepareRecursiveCTETestResult([]string{"a", "b"}, 1)
 		},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recursive, err := PrepareRecursiveCTETerm(Select(Path("/0")))
+	recursive, err := Select(Path("/0")).PrepareRecursiveCTETerm()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +599,7 @@ func TestRecursiveCTEExecutionArityFailureIsAtomic(t *testing.T) {
 	frame := beginRecursiveCTEFrame(t, ExecOptions{IntermediateBytes: -1})
 	var runtime RecursiveCTERuntime
 	_, err = runtime.execute(
-		descriptor, fromRelationSpool(&input), frame,
+		descriptor, input.source(), frame,
 		ExecOptions{IntermediateBytes: -1},
 	)
 	var arity *RecursiveCTEArityError
@@ -624,7 +624,7 @@ func TestRecursiveCTEReleaseDropsHighWaterAndIsIdempotent(t *testing.T) {
 	frame := beginRecursiveCTEFrame(t, options)
 	var runtime RecursiveCTERuntime
 	if _, err := runtime.execute(
-		descriptor, fromRelationSpool(&input), frame, options,
+		descriptor, input.source(), frame, options,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -648,8 +648,7 @@ func TestRecursiveCTEReleaseDropsHighWaterAndIsIdempotent(t *testing.T) {
 	}
 }
 
-func prepareRecursiveCTETestResult(
-	exec *Exec,
+func (exec *Exec) prepareRecursiveCTETestResult(
 	names []string,
 	rows int,
 ) error {
@@ -698,7 +697,7 @@ func TestRecursiveCTEIndependentRuntimesRaceSafe(t *testing.T) {
 					return
 				}
 				result, err := runtime.execute(
-					descriptor, fromRelationSpool(&input), &frame, options,
+					descriptor, input.source(), &frame, options,
 				)
 				if err != nil || result.Rows() != 3 {
 					errorsByWorker <- fmt.Errorf("rows=%d: %w", result.Rows(), err)

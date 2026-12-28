@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func regexpCount(cr *compiledPGRegexp, src string, cancel *CancelFlag) (int64, error) {
+func (cr *compiledPGRegexp) count(src string, cancel *CancelFlag) (int64, error) {
 	re := cr.re
 	if !cr.hasLeftAnchor {
 		if prefix, complete := re.LiteralPrefix(); complete {
@@ -24,7 +24,7 @@ func regexpCount(cr *compiledPGRegexp, src string, cancel *CancelFlag) (int64, e
 		prevMatchEnd := -1
 		iter := 0
 		for pos <= len(src) {
-			if err := cancellationCheckpoint(cancel, iter); err != nil {
+			if err := cancel.checkpoint(iter); err != nil {
 				return 0, err
 			}
 			iter++
@@ -156,7 +156,7 @@ func appendRegexpReplace(
 				return src, nil
 			}
 			need := saturatedBytes(saturatedBytes(int64(loc[0]), int64(len(repl))), int64(len(src)-loc[1]))
-			if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, int(need))
@@ -172,7 +172,7 @@ func appendRegexpReplace(
 		}
 		expanded := regexpExpandLen(re, repl, loc)
 		need := saturatedBytes(saturatedBytes(int64(loc[0]), expanded), int64(len(src)-loc[1]))
-		if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 			return "", err
 		}
 		growScalarArena(arena, int(need))
@@ -204,7 +204,7 @@ func appendRegexpReplace(
 		iter := 0
 		for {
 			if iter > 0 {
-				if err := cancellationCheckpoint(cancel, iter); err != nil {
+				if err := cancel.checkpoint(iter); err != nil {
 					return "", err
 				}
 				if searchPos > len(src) {
@@ -236,7 +236,7 @@ func appendRegexpReplace(
 					replLen = regexpExpandLen(re, repl, loc)
 				}
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, saturatedBytes(unmatched, replLen), resource); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(unmatched, replLen), resource); err != nil {
 				return "", err
 			}
 			*arena = append(*arena, src[lastMatchEnd:a0]...)
@@ -257,7 +257,7 @@ func appendRegexpReplace(
 				searchPos = a1
 			}
 		}
-		if err := reserveScalarArena(intermediate, charge, arena, int64(len(src)-lastMatchEnd), resource); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, int64(len(src)-lastMatchEnd), resource); err != nil {
 			return "", err
 		}
 		*arena = append(*arena, src[lastMatchEnd:]...)
@@ -290,7 +290,7 @@ func appendRegexpReplace(
 	var total int64
 	lastEnd := 0
 	for i, loc := range locs {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return "", err
 		}
 		total = saturatedBytes(total, int64(loc[0]-lastEnd))
@@ -302,7 +302,7 @@ func appendRegexpReplace(
 		lastEnd = loc[1]
 	}
 	total = saturatedBytes(total, int64(len(src)-lastEnd))
-	if err := reserveScalarArena(intermediate, charge, arena, total, resource); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, total, resource); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, int(total))

@@ -14,7 +14,7 @@ func (e *Exec) ResetReadForReuse(maxBytes int64) {
 	result.ResetForReuse(maxBytes)
 	small := e.file.small
 	if small != nil {
-		bytes := smallReadReuseBytes(small)
+		bytes := small.readReuseBytes()
 		if bytes < 0 || bytes > maxBytes-result.ReuseCapacityBytes() {
 			small = nil
 		}
@@ -39,7 +39,7 @@ func (e *Exec) ResetReadForReuse(maxBytes int64) {
 		e.file.small = nil
 	}
 	columns := e.columns
-	columns.resetForReuse(maxBytes - result.ReuseCapacityBytes() - smallReadReuseBytes(small))
+	columns.resetForReuse(maxBytes - result.ReuseCapacityBytes() - small.readReuseBytes())
 	e.Release()
 	*e = Exec{Result: result, columns: columns}
 	e.file.small = small
@@ -51,7 +51,7 @@ func (e *Exec) ReadReuseCapacityBytes() int64 {
 	if e == nil {
 		return 0
 	}
-	return readReuseAdd(readReuseAdd(e.Result.ReuseCapacityBytes(), smallReadReuseBytes(e.file.small)), e.columns.bytes())
+	return readReuseAdd(readReuseAdd(e.Result.ReuseCapacityBytes(), e.file.small.readReuseBytes()), e.columns.bytes())
 }
 
 func scrubReadReuseColumns[T any](columns [][]T) [][]T {
@@ -62,7 +62,7 @@ func scrubReadReuseColumns[T any](columns [][]T) [][]T {
 	return columns[:0]
 }
 
-func smallReadReuseBytes(s *fileSmallScan) int64 {
+func (s *fileSmallScan) readReuseBytes() int64 {
 	if s == nil {
 		return 0
 	}
@@ -92,7 +92,7 @@ func readReuseColumnBytes[T any](columns [][]T) int64 {
 // cursor. Unlike Release this retains the workspace for the same query.
 func (e *Exec) ClearBorrowedViews() {
 	if e != nil {
-		clearExecBorrowedViews(e)
+		e.clearBorrowedViews()
 		e.Result.borrowed = resultBorrow{}
 		e.Workspace.resetMarkBindings()
 	}

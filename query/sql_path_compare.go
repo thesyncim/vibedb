@@ -103,14 +103,14 @@ func (p *plan) validateSQLPathDomains(
 		return nil
 	}
 	for row := lo; row < hi; row++ {
-		if err := cancellationCheckpoint(cancel, row-lo); err != nil {
+		if err := cancel.checkpoint(row - lo); err != nil {
 			return err
 		}
 		if err := p.where.validateSQLPathDomains(cols, correlations, row); err != nil {
 			return err
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (p *compiledPredicate) validateSQLPathDomains(

@@ -60,15 +60,11 @@ func (p *plan) columnScan(c *fileColumns) *tableaccess.Pushdown {
 	c.raw = resize(c.raw, len(c.wanted))
 	clear(c.raw)
 	for i, at := range c.values {
-		if predicateNeedsRaw(p.where, i) {
+		if p.where.needsRaw(i) {
 			c.raw[at] = true
 		}
 	}
-	same := c.scan != nil && len(c.paths) == len(c.wanted)
-	for i := 0; same && i < len(c.paths); i++ {
-		same = c.paths[i] == c.wanted[i]
-	}
-	if same {
+	if c.scan != nil && slices.Equal(c.paths, c.wanted) {
 		return c.scan
 	}
 	scan, err := tableaccess.NewColumnScan(c.wanted)
@@ -84,10 +80,8 @@ func (c *fileColumns) column(path *compiledPath) int {
 	if path.join != joinPathOuter || pointer == "" || pointer == "/" {
 		return -1
 	}
-	for i := range c.wanted {
-		if c.wanted[i] == pointer {
-			return i
-		}
+	if i := slices.Index(c.wanted, pointer); i >= 0 {
+		return i
 	}
 	c.wanted = append(c.wanted, pointer)
 	return len(c.wanted) - 1
@@ -155,14 +149,8 @@ func (c *columnValues) extract(
 			return err
 		}
 	}
-	if skipped && p.where != nil && p.where.isColumnBatchShape() &&
-		!p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
-		for col := range ctx.values {
-			d := ctx.denseColsSlice()
-			if col < len(d) && d[col].valid && len(ctx.values[col]) == 0 && p.where.referencesCol(col) {
-				ctx.values[col] = d[col].materializeScalars(ctx.values[col])
-			}
-		}
+	if skipped {
+		ctx.restoreFilterScalars(p.where, nil)
 	}
 	for i, at := range plan.nums {
 		b, n := &blocks[at], &ctx.nums[i]
@@ -177,7 +165,7 @@ func (c *columnValues) extract(
 			return err
 		}
 	}
-	return w.checkCanceled()
+	return w.cancel.err()
 }
 
 // spreadInts gives every row its integer, 0 for a row without one, and the
@@ -245,8 +233,8 @@ func intScalars(dst []scalar, rows int, b *storeio.ColumnBlock) []scalar {
 	return dst
 }
 
-// predicateNeedsRaw reports whether pred reads cell.raw of value column col.
-func predicateNeedsRaw(pred *compiledPredicate, col int) bool {
+// needsRaw reports whether pred reads cell.raw of value column col.
+func (pred *compiledPredicate) needsRaw(col int) bool {
 	if pred == nil {
 		return false
 	}
@@ -257,7 +245,7 @@ func predicateNeedsRaw(pred *compiledPredicate, col int) bool {
 		}
 	}
 	for _, kid := range pred.kids {
-		if predicateNeedsRaw(kid, col) {
+		if kid.needsRaw(col) {
 			return true
 		}
 	}
@@ -440,7 +428,7 @@ type cancelContext struct{ flag *CancelFlag }
 func (c *cancelContext) Deadline() (time.Time, bool) { return time.Time{}, false }
 func (c *cancelContext) Done() <-chan struct{}       { return nil }
 func (c *cancelContext) Value(any) any               { return nil }
-func (c *cancelContext) Err() error                  { return cancellationError(c.flag) }
+func (c *cancelContext) Err() error                  { return c.flag.err() }
 
 var _ context.Context = (*cancelContext)(nil)
 

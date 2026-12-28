@@ -486,7 +486,7 @@ func (e *SetTreeExecutor) runPlan(
 	}
 
 	for nodeIndex, node := range plan.Nodes {
-		if err = cancellationError(e.options.cancel); err != nil {
+		if err = e.options.cancel.err(); err != nil {
 			return SetTreeResult{}, err
 		}
 		if node.Kind == SetTreeLeafNode {
@@ -504,7 +504,7 @@ func (e *SetTreeExecutor) runPlan(
 			return SetTreeResult{}, err
 		}
 	}
-	if err = cancellationError(e.options.cancel); err != nil {
+	if err = e.options.cancel.err(); err != nil {
 		return SetTreeResult{}, err
 	}
 	e.rootSlot = e.nodeSlots[plan.Root]
@@ -704,8 +704,7 @@ func (e *SetTreeExecutor) executeLeaf(
 	if err != nil {
 		return err
 	}
-	charge, err := materializeSetTreeLeaf(
-		&e.slots[slot].leaf, source, rows, columns, frame,
+	charge, err := e.slots[slot].leaf.materializeSetTreeLeaf(source, rows, columns, frame,
 		e.options.cancel, "set-expression leaf",
 	)
 	if err != nil {
@@ -836,8 +835,7 @@ func (e *SetTreeExecutor) admitRows(node, rows int) error {
 	return nil
 }
 
-func materializeSetTreeLeaf(
-	dst *relationSpool,
+func (dst *relationSpool) materializeSetTreeLeaf(
 	source SetTreeSource,
 	rows, columns int,
 	frame *statementFrame,
@@ -847,7 +845,7 @@ func materializeSetTreeLeaf(
 	dst.reset()
 	payload := int64(0)
 	for row := 0; row < rows; row++ {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return 0, err
 		}
 		for column := 0; column < columns; column++ {
@@ -888,7 +886,7 @@ func materializeSetTreeLeaf(
 		return 0, err
 	}
 	for row := 0; row < rows; row++ {
-		if err = cancellationCheckpoint(cancel, row); err != nil {
+		if err = cancel.checkpoint(row); err != nil {
 			return 0, err
 		}
 		for column := 0; column < columns; column++ {
@@ -905,7 +903,7 @@ func materializeSetTreeLeaf(
 			ErrSetTreeSource,
 		)
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 	reserved = false

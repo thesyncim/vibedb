@@ -122,7 +122,7 @@ func TestLane30IRadixSort11BitConstantAndFull64Parity(t *testing.T) {
 		partition: []int{0},
 		order:     []windowOrderKey{{column: 1, descending: false, nulls: windowNullsFirst}},
 	}
-	shape, err := measureWindowExecution(&spool, &plan, nil)
+	shape, err := spool.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

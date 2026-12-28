@@ -80,7 +80,7 @@ func (e *Exec) tinFileScratch() *fileTinScratch {
 }
 
 func (t *fileTinScratch) appendFetchedRow(loc store.Location, _, value []byte) error {
-	if err := t.work.checkCanceled(); err != nil {
+	if err := t.work.cancel.err(); err != nil {
 		return err
 	}
 	if t.maxBytes > 0 && t.batchBytes+int64(len(value)) > t.maxBytes {
@@ -247,13 +247,13 @@ func (p *plan) tryRunFileTinTopK(
 	if !build.Ready() || router == nil {
 		return false, nil
 	}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 
 	// LIMIT 0 needs zero disk reads and zero scoring.
 	if spec.limit == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
 		e.Result.tinScores = e.Result.tinScores[:0]
@@ -297,7 +297,7 @@ func (p *plan) tryRunFileTinTopK(
 		maxBatchBytes = 16 << 20
 	}
 
-	if err := prepareResult(&e.Result, p, 0); err != nil {
+	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
 	}
 	e.Result.tinScores = e.Result.tinScores[:0]
@@ -450,7 +450,7 @@ func (p *plan) runFileTinTopKResidual(
 	var batches uint64
 
 	for {
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			e.Result.abortResult()
 			return true, err
 		}
@@ -568,7 +568,7 @@ func (p *plan) emitFileTinRawBatch(
 	}
 	start := 0
 	for row, end := range t.ends {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return true, err
 		}
 		if !rawTopLevelScalarsSkip(t.data[start:end], p.valuePaths, skipVal, w.raws, row) {
@@ -594,7 +594,7 @@ func (p *plan) emitFileTinRawBatch(
 			need += esc
 		}
 		w.text = w.text[:0]
-		if err := classifyRawColsSkip(ctx, p, p.filterCols, skipVal, &w.text, need, w); err != nil {
+		if err := ctx.classifyRawColsSkip(p, p.filterCols, skipVal, &w.text, need, w); err != nil {
 			return true, err
 		}
 	}
@@ -631,11 +631,11 @@ func (p *plan) emitFileTinRawBatch(
 		if emitted >= maxRows {
 			break
 		}
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return true, err
 		}
 		if evalResidual {
-			if !evalResidualPred(&w.eval, p.where, matchSlot, -1, ctx.values, fr.idx) {
+			if !w.eval.evalResidualPred(p.where, matchSlot, -1, ctx.values, fr.idx) {
 				if err := w.eval.firstError(); err != nil {
 					return true, err
 				}
@@ -702,7 +702,7 @@ func (p *plan) emitFileTinSegmentBatch(
 ) error {
 	t.docs.Reset()
 	for i, fr := range t.fetched {
-		if err := cancellationCheckpoint(t.work.cancel, i); err != nil {
+		if err := t.work.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		start := 0
@@ -728,11 +728,11 @@ func (p *plan) emitFileTinSegmentBatch(
 		if emitted >= maxRows {
 			break
 		}
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return err
 		}
 		if evalResidual {
-			if !evalResidualPred(&w.eval, p.where, matchSlot, -1, ctx.values, row) {
+			if !w.eval.evalResidualPred(p.where, matchSlot, -1, ctx.values, row) {
 				if err := w.eval.firstError(); err != nil {
 					return err
 				}
@@ -785,7 +785,7 @@ func (p *plan) emitFileTinSegmentBatch(
 // for skipMatchSlot (already proven by TinBuild.Score) and any top-level
 // predInBound/predSQLInBound for skipJoinSlot (evaluated directly by
 // runFileTinJoined) as true.
-func evalResidualPred(s *evalScratch, pd *compiledPredicate, skipMatchSlot, skipJoinSlot int, cols [][]scalar, row int) bool {
+func (s *evalScratch) evalResidualPred(pd *compiledPredicate, skipMatchSlot, skipJoinSlot int, cols [][]scalar, row int) bool {
 	if pd == nil {
 		return true
 	}
@@ -797,7 +797,7 @@ func evalResidualPred(s *evalScratch, pd *compiledPredicate, skipMatchSlot, skip
 	}
 	if pd.kind == predAnd {
 		for _, kid := range pd.kids {
-			if !evalResidualPred(s, kid, skipMatchSlot, skipJoinSlot, cols, row) {
+			if !s.evalResidualPred(kid, skipMatchSlot, skipJoinSlot, cols, row) {
 				return false
 			}
 		}
@@ -806,8 +806,7 @@ func evalResidualPred(s *evalScratch, pd *compiledPredicate, skipMatchSlot, skip
 	return pd.eval(cols, row, s)
 }
 
-func classifyRawColsSkip(
-	ctx *execCtx,
+func (ctx *execCtx) classifyRawColsSkip(
 	p *plan,
 	cols []int,
 	skipVal int,

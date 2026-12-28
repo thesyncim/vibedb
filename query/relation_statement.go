@@ -191,7 +191,7 @@ func (s *Statement) markInsertDocumentRelation(
 
 func (s *Statement) prepareDerived(argBase int) error {
 	if len(s.tree.From) == 1 && s.tree.From[0].Kind == sqlast.RelationFunction {
-		fn, err := prepareTableFunction(s, nil, &s.tree.From[0])
+		fn, err := s.prepareTableFunction(nil, &s.tree.From[0])
 		if err != nil {
 			return err
 		}
@@ -504,7 +504,7 @@ func (s *Statement) runDerived(
 		if err := d.fn.fill(s, nil, args, frame, parent.Options.Cancel, "FROM function relation"); err != nil {
 			return Source{}, err
 		}
-		return fromRelationSpool(&d.fn.elems), nil
+		return d.fn.elems.source(), nil
 	}
 	// The previous successful result was invalidated by runIntoFrame before
 	// this reset, so no surviving cursor can still borrow the old relation.
@@ -549,9 +549,9 @@ func (s *Statement) runDerived(
 	d.activeBytes = charge
 	// The spool owns every cell now. The child result and any child relation it
 	// borrowed may be invalidated before the outer plan starts.
-	clearExecBorrowedViews(&d.exec)
+	d.exec.clearBorrowedViews()
 	d.stmt.releaseDerived(frame)
-	return fromRelationSpool(&d.spool), nil
+	return d.spool.source(), nil
 }
 
 func (s *Statement) releaseDerived(frame *statementFrame) {
@@ -563,7 +563,7 @@ func (s *Statement) releaseDerived(frame *statementFrame) {
 		d.fn.release(frame)
 		return
 	}
-	clearExecBorrowedViews(&d.exec)
+	d.exec.clearBorrowedViews()
 	d.stmt.releaseDerived(frame)
 	d.spool.reset()
 	frame.intermediate.release(d.activeBytes)
@@ -583,7 +583,7 @@ func (s *Statement) discardDerived() {
 		d.fn.discard()
 		return
 	}
-	clearExecBorrowedViews(&d.exec)
+	d.exec.clearBorrowedViews()
 	d.stmt.discardDerived()
 	d.spool.reset()
 	d.activeBytes = 0

@@ -58,7 +58,7 @@ func acquireLateMatScratch() *lateMatScratchPair {
 	return new(lateMatScratchPair)
 }
 
-func releaseLateMatScratch(sp *lateMatScratchPair) {
+func (sp *lateMatScratchPair) release() {
 	if sp == nil {
 		return
 	}
@@ -111,7 +111,7 @@ func releaseLateMatGroupByScratch(gb *durable.DurableGroupByScratch) {
 
 // topLevelKey copies the raw JSON object member name for a single-segment
 // unescaped RFC 6901 pointer (e.g. "/tenant" -> "tenant") into sp's inline buffer.
-func topLevelKey(cp *compiledPath, sp *lateMatScratchPair) ([]byte, bool) {
+func (cp *compiledPath) topLevelKey(sp *lateMatScratchPair) ([]byte, bool) {
 	if cp == nil || cp.join != joinPathOuter {
 		return nil, false
 	}
@@ -140,7 +140,7 @@ func isUnescapedJSONString(s string) bool {
 // storeio.LeafPredicate slices inside sp. It is strictly fail-closed and
 // preserves exact SQL 3-valued NULL semantics (e.g. != adds IS NOT NULL;
 // NOT (cmp) declines rather than matching NULL rows).
-func compileLateMatWhere(p *plan, pred *compiledPredicate, sp *lateMatScratchPair) (nPreds, nOrPreds int, ok bool) {
+func (p *plan) compileLateMatWhere(pred *compiledPredicate, sp *lateMatScratchPair) (nPreds, nOrPreds int, ok bool) {
 	if pred == nil {
 		return 0, 0, true
 	}
@@ -151,13 +151,13 @@ func compileLateMatWhere(p *plan, pred *compiledPredicate, sp *lateMatScratchPai
 					return 0, 0, false
 				}
 				for _, okid := range kid.kids {
-					if !appendLateMatLeafPred(p, okid, sp.orPreds[:], &nOrPreds, sp) {
+					if !p.appendLateMatLeafPred(okid, sp.orPreds[:], &nOrPreds, sp) {
 						return 0, 0, false
 					}
 				}
 				continue
 			}
-			if !appendLateMatLeafPred(p, kid, sp.preds[:], &nPreds, sp) {
+			if !p.appendLateMatLeafPred(kid, sp.preds[:], &nPreds, sp) {
 				return 0, 0, false
 			}
 		}
@@ -165,19 +165,19 @@ func compileLateMatWhere(p *plan, pred *compiledPredicate, sp *lateMatScratchPai
 	}
 	if pred.kind == predOr {
 		for _, okid := range pred.kids {
-			if !appendLateMatLeafPred(p, okid, sp.orPreds[:], &nOrPreds, sp) {
+			if !p.appendLateMatLeafPred(okid, sp.orPreds[:], &nOrPreds, sp) {
 				return 0, 0, false
 			}
 		}
 		return 0, nOrPreds, true
 	}
-	if !appendLateMatLeafPred(p, pred, sp.preds[:], &nPreds, sp) {
+	if !p.appendLateMatLeafPred(pred, sp.preds[:], &nPreds, sp) {
 		return 0, 0, false
 	}
 	return nPreds, 0, true
 }
 
-func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafPredicate, n *int, sp *lateMatScratchPair) bool {
+func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.LeafPredicate, n *int, sp *lateMatScratchPair) bool {
 	if pred == nil {
 		return false
 	}
@@ -194,7 +194,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 		if pred.col < 0 || pred.col >= len(p.valuePaths) {
 			return false
 		}
-		key, ok := topLevelKey(&p.valuePaths[pred.col], sp)
+		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
 		if !ok {
 			return false
 		}
@@ -207,7 +207,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 		inner := pred.kids[0]
 		// Only NOT (col IS NULL) is unconditionally safe under SQL 3-valued NULL logic.
 		if inner.kind == predIsNull && inner.col >= 0 && inner.col < len(p.valuePaths) {
-			key, ok := topLevelKey(&p.valuePaths[inner.col], sp)
+			key, ok := p.valuePaths[inner.col].topLevelKey(sp)
 			if !ok {
 				return false
 			}
@@ -219,7 +219,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 		if pred.col < 0 || pred.col >= len(p.valuePaths) {
 			return false
 		}
-		key, ok := topLevelKey(&p.valuePaths[pred.col], sp)
+		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
 		if !ok {
 			return false
 		}
@@ -275,7 +275,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 		if pred.insensitive || pred.col < 0 || pred.col >= len(p.valuePaths) {
 			return false
 		}
-		key, ok := topLevelKey(&p.valuePaths[pred.col], sp)
+		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
 		if !ok {
 			return false
 		}
@@ -311,7 +311,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 		if pred.col < 0 || pred.col >= len(p.valuePaths) || len(pred.lits) == 0 || len(pred.lits) > len(sp.inStrs) {
 			return false
 		}
-		key, ok := topLevelKey(&p.valuePaths[pred.col], sp)
+		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
 		if !ok {
 			return false
 		}
@@ -333,7 +333,7 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 	}
 }
 
-func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int, sp *lateMatScratchPair) (n int, ok bool) {
+func (p *plan) compileLateMatAggColumns(dst []storeio.LeafAggSpec, groupSlot int, sp *lateMatScratchPair) (n int, ok bool) {
 	if p == nil || p.requiresSQLDomainScan() || len(p.joins) != 0 || len(p.marks) != 0 ||
 		p.runtimeSQLPaths || len(p.groupPostOrder) != 0 || p.groupPostHasLimit || p.groupPostOffset > 0 {
 		return 0, false
@@ -355,7 +355,7 @@ func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int,
 				if col.value >= len(p.valuePaths) {
 					return 0, false
 				}
-				key, ok := topLevelKey(&p.valuePaths[col.value], sp)
+				key, ok := p.valuePaths[col.value].topLevelKey(sp)
 				if !ok {
 					return 0, false
 				}
@@ -366,7 +366,7 @@ func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int,
 			if n >= len(dst) || col.num < 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
 				return 0, false
 			}
-			key, ok := topLevelKey(&p.numPaths[col.num], sp)
+			key, ok := p.numPaths[col.num].topLevelKey(sp)
 			if !ok {
 				return 0, false
 			}
@@ -376,7 +376,7 @@ func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int,
 			if n >= len(dst) || col.num < 0 || col.value >= 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
 				return 0, false
 			}
-			key, ok := topLevelKey(&p.numPaths[col.num], sp)
+			key, ok := p.numPaths[col.num].topLevelKey(sp)
 			if !ok {
 				return 0, false
 			}
@@ -386,7 +386,7 @@ func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int,
 			if n >= len(dst) || col.num < 0 || col.value >= 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
 				return 0, false
 			}
-			key, ok := topLevelKey(&p.numPaths[col.num], sp)
+			key, ok := p.numPaths[col.num].topLevelKey(sp)
 			if !ok {
 				return 0, false
 			}
@@ -409,13 +409,13 @@ func (p *plan) tryRunLateMatAgg(pool *filePool, m *fileMerge) bool {
 		return false
 	}
 	sp := acquireLateMatScratch()
-	defer releaseLateMatScratch(sp)
+	defer sp.release()
 
-	nPreds, nOrPreds, ok := compileLateMatWhere(p, p.where, sp)
+	nPreds, nOrPreds, ok := p.compileLateMatWhere(p.where, sp)
 	if !ok {
 		return false
 	}
-	nSpecs, ok := compileLateMatAggColumns(p, sp.specs[:], -1, sp)
+	nSpecs, ok := p.compileLateMatAggColumns(sp.specs[:], -1, sp)
 	if !ok || nSpecs != len(p.columns) {
 		return false
 	}
@@ -491,9 +491,9 @@ func (p *plan) tryRunLateMatGroupBy(
 		return Result{}, ExecStats{}, false, nil
 	}
 	sp := acquireLateMatScratch()
-	defer releaseLateMatScratch(sp)
+	defer sp.release()
 
-	grpKey, ok := topLevelKey(&p.valuePaths[groupColIdx], sp)
+	grpKey, ok := p.valuePaths[groupColIdx].topLevelKey(sp)
 	if !ok {
 		return Result{}, ExecStats{}, false, nil
 	}
@@ -503,11 +503,11 @@ func (p *plan) tryRunLateMatGroupBy(
 		}
 	}
 
-	nPreds, nOrPreds, ok := compileLateMatWhere(p, p.where, sp)
+	nPreds, nOrPreds, ok := p.compileLateMatWhere(p.where, sp)
 	if !ok {
 		return Result{}, ExecStats{}, false, nil
 	}
-	nSpecs, ok := compileLateMatAggColumns(p, sp.specs[:storeio.MaxLateMatGroupAggs], groupColIdx, sp)
+	nSpecs, ok := p.compileLateMatAggColumns(sp.specs[:storeio.MaxLateMatGroupAggs], groupColIdx, sp)
 	if !ok {
 		return Result{}, ExecStats{}, false, nil
 	}
@@ -521,7 +521,7 @@ func (p *plan) tryRunLateMatGroupBy(
 	if err != nil || !res.Handled {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 
@@ -585,7 +585,7 @@ func (p *plan) tryRunLateMatGroupBy(
 			return Result{}, ExecStats{}, true, err
 		}
 	}
-	if err := prepareResult(&e.Result, p, outRows); err != nil {
+	if err := e.Result.prepare(p, outRows); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	// Copy string group keys into Result-owned backing slice so borrowed

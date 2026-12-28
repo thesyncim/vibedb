@@ -506,7 +506,7 @@ func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []a
 	default:
 		return Predicate{}, fmt.Errorf("%w: ANY/ALL right-hand side must be an array parameter or literal", ErrParameterType)
 	}
-	vals, hasNull, isNull, err := parseArrayParamValues(&s.c, rawArg)
+	vals, hasNull, isNull, err := s.c.parseArrayParamValues(rawArg)
 	if err != nil {
 		return Predicate{}, err
 	}

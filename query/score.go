@@ -91,7 +91,7 @@ func (r *statementScalar) evalScore(result *Result, row int, node *statementScal
 // program names the slot; it never holds the values, so the prepared
 // statement stays shareable and re-executions rebind against their own
 // snapshot generation.
-func bindScorePlan(s *Statement, p *plan) error {
+func (s *Statement) bindScorePlan(p *plan) error {
 	r := s.scalarStatement()
 	if r == nil {
 		return nil
@@ -121,8 +121,8 @@ func bindScorePlan(s *Statement, p *plan) error {
 			"SCORE() with GROUP BY or aggregates is not supported yet; score the rows before reducing them")
 	}
 	var inv scoreMatchInventory
-	inventoryTopMatches(p.where, &inv)
-	inventoryInnerMatches(p, &inv)
+	p.where.inventoryTopMatches(&inv)
+	p.inventoryInnerMatches(&inv)
 	switch total := inv.top + inv.inner; {
 	case total == 0:
 		// A single top-level WHERE ==> whose RHS folded to NULL (e.g.
@@ -204,7 +204,7 @@ func bindScorePlan(s *Statement, p *plan) error {
 	// survivors directly (see tin_topk.go / tin_file_topk.go). The spec is
 	// shape-only, so cached lowerings stay valid; any decline keeps the
 	// ordinary scan.
-	p.tinTopK = decideTinTopK(s, p, r, match, scoreDepOnly)
+	p.tinTopK = s.decideTinTopK(p, r, match, scoreDepOnly)
 	r.tinTopKPlan = nil
 	if p.tinTopK.set {
 		r.tinTopKPlan = p
@@ -221,7 +221,7 @@ type scoreMatchInventory struct {
 	inner int
 }
 
-func inventoryTopMatches(pd *compiledPredicate, inv *scoreMatchInventory) {
+func (pd *compiledPredicate) inventoryTopMatches(inv *scoreMatchInventory) {
 	if pd == nil {
 		return
 	}
@@ -232,31 +232,31 @@ func inventoryTopMatches(pd *compiledPredicate, inv *scoreMatchInventory) {
 		inv.top++
 	}
 	for _, kid := range pd.kids {
-		inventoryTopMatches(kid, inv)
+		kid.inventoryTopMatches(inv)
 	}
 }
 
-func inventoryInnerMatches(pl *plan, inv *scoreMatchInventory) {
+func (pl *plan) inventoryInnerMatches(inv *scoreMatchInventory) {
 	if pl == nil {
 		return
 	}
 	for i := range pl.joins {
 		inner := pl.joins[i].inner
 		if inner != nil {
-			inv.inner += countScoreMatches(inner.where)
-			inventoryInnerMatches(inner, inv)
+			inv.inner += inner.where.countScoreMatches()
+			inner.inventoryInnerMatches(inv)
 		}
 	}
 	for i := range pl.marks {
 		inner := pl.marks[i].inner
 		if inner != nil {
-			inv.inner += countScoreMatches(inner.where)
-			inventoryInnerMatches(inner, inv)
+			inv.inner += inner.where.countScoreMatches()
+			inner.inventoryInnerMatches(inv)
 		}
 	}
 }
 
-func countScoreMatches(pd *compiledPredicate) int {
+func (pd *compiledPredicate) countScoreMatches() int {
 	if pd == nil {
 		return 0
 	}
@@ -265,7 +265,7 @@ func countScoreMatches(pd *compiledPredicate) int {
 		n++
 	}
 	for _, kid := range pd.kids {
-		n += countScoreMatches(kid)
+		n += kid.countScoreMatches()
 	}
 	return n
 }

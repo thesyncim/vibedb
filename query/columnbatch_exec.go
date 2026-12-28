@@ -222,10 +222,10 @@ func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *Canc
 	dst.hasNulls = false
 	dst.denseInt = true
 	if n == 0 {
-		return dst, cancellationError(cancel)
+		return dst, cancel.err()
 	}
 	for start := 0; start < n; {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			dst.reset()
 			return dst, err
 		}
@@ -249,7 +249,7 @@ func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *Canc
 		}
 		start = end
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		dst.reset()
 		return dst, err
 	}
@@ -269,7 +269,7 @@ func numericRawsFallback(dst numColumn, raws []vibejson.RawValue, split int, can
 		}
 	}
 	for start := split; start < len(raws); {
-		if err := cancellationCheckpoint(cancel, start); err != nil {
+		if err := cancel.checkpoint(start); err != nil {
 			dst.reset()
 			return dst, err
 		}
@@ -289,7 +289,7 @@ func numericRawsFallback(dst numColumn, raws []vibejson.RawValue, split int, can
 		}
 		start = end
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		dst.reset()
 		return dst, err
 	}
@@ -349,24 +349,25 @@ func (p *compiledPredicate) isColumnBatchShape() bool {
 	}
 }
 
-func (p *compiledPredicate) referencesCol(col int) bool {
-	if p == nil {
-		return false
+// restoreFilterScalars fills in a skipped integer column if another
+// conjunct forced scalar evaluation. A nil cols covers the entire file batch.
+func (ctx *execCtx) restoreFilterScalars(where *compiledPredicate, cols []int) {
+	dense := ctx.denseColsSlice()
+	if !where.isColumnBatchShape() || where.canColumnBatchFilter(dense, 0) {
+		return
 	}
-	switch p.kind {
-	case predCmp, predIsNull:
-		return p.col == col
-	case predNot:
-		return len(p.kids) == 1 && p.kids[0].referencesCol(col)
-	case predAnd:
-		for i := range p.kids {
-			if p.kids[i].referencesCol(col) {
-				return true
-			}
+	n := len(cols)
+	if cols == nil {
+		n = len(ctx.values)
+	}
+	for i := range n {
+		col := i
+		if cols != nil {
+			col = cols[i]
 		}
-		return false
-	default:
-		return false
+		if col < len(dense) && dense[col].valid && len(ctx.values[col]) == 0 && where.readsColumn(col) {
+			ctx.values[col] = dense[col].materializeScalars(ctx.values[col])
+		}
 	}
 }
 
@@ -420,7 +421,7 @@ func (p *plan) columnBatchValueColMode(c int) (populateDense, skipScalar bool) {
 	if p == nil || p.requiresSQLDomainScan() || len(p.joins) != 0 || len(p.marks) != 0 {
 		return false, false
 	}
-	inFilter := p.where != nil && p.where.isColumnBatchShape() && p.where.referencesCol(c)
+	inFilter := p.where.isColumnBatchShape() && p.where.readsColumn(c)
 	inCount := false
 	if p.singleRow {
 		for _, col := range p.columns {
@@ -469,12 +470,12 @@ func classifyDenseIntColumn(
 	dst.reset()
 	dst.valid = true
 	if n == 0 {
-		return dst, true, cancellationError(cancel)
+		return dst, true, cancel.err()
 	}
 	dst.i64 = resize(dst.i64, n)
 	dst.rows = n
 	for start := 0; start < n; {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			dst.reset()
 			return dst, false, err
 		}
@@ -503,7 +504,7 @@ func classifyDenseIntColumn(
 		}
 		start = end
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		dst.reset()
 		return dst, false, err
 	}
@@ -618,7 +619,7 @@ func (p *compiledPredicate) countSpanColumnBatch(
 	}
 	total := 0
 	for chunkLo := lo; chunkLo < hi; chunkLo += columnbatch.MaxBatchRows {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return 0, true, err
 		}
 		chunkHi := min(chunkLo+columnbatch.MaxBatchRows, hi)
@@ -626,7 +627,7 @@ func (p *compiledPredicate) countSpanColumnBatch(
 		cb.sel = sel
 		total += len(sel)
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, true, err
 	}
 	return total, true, nil
@@ -673,9 +674,9 @@ func (p *plan) isFilteredCountStar() bool {
 
 func (p *plan) emitCountStarResult(dst *Result, count int) error {
 	if p.hasLimit && p.limit == 0 {
-		return prepareResult(dst, p, 0)
+		return dst.prepare(p, 0)
 	}
-	if err := prepareResult(dst, p, 1); err != nil {
+	if err := dst.prepare(p, 1); err != nil {
 		return err
 	}
 	cell := Cell{kind: TypeNumber, flag: cellInteger, word: uint64(count)}

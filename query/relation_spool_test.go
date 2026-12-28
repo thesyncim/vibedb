@@ -224,7 +224,7 @@ func TestRelationSpoolExecutionMatchesSegmentOracle(t *testing.T) {
 		Where(Cmp("/0", Gt, 1)).
 		OrderBy("/0", Desc)
 	var relationExec, segmentExec Exec
-	if err := plan.RunInto(&relationExec, fromRelationSpool(&spool)); err != nil {
+	if err := plan.RunInto(&relationExec, spool.source()); err != nil {
 		t.Fatalf("relation execution: %v", err)
 	}
 	if err := plan.RunInto(&segmentExec, FromSegment(segment)); err != nil {
@@ -257,7 +257,7 @@ func TestRelationSpoolExecutionErrorsClearBorrowsAndExecReuses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var exec Exec
 			exec.Options.ResultBytes = 1
-			err := test.plan.RunInto(&exec, fromRelationSpool(&spool))
+			err := test.plan.RunInto(&exec, spool.source())
 			var budgetErr *ResultBudgetError
 			if !errors.As(err, &budgetErr) {
 				t.Fatalf("RunInto error = %v, want result budget", err)
@@ -268,7 +268,7 @@ func TestRelationSpoolExecutionErrorsClearBorrowsAndExecReuses(t *testing.T) {
 			}
 
 			exec.Options.ResultBytes = -1
-			if err := test.plan.RunInto(&exec, fromRelationSpool(&spool)); err != nil {
+			if err := test.plan.RunInto(&exec, spool.source()); err != nil {
 				t.Fatalf("Exec reuse: %v", err)
 			}
 			if exec.Result.RowCount == 0 {
@@ -1064,7 +1064,7 @@ func TestRelationSpoolMultiSlabExecutionMatchesSegmentOracle(t *testing.T) {
 		GroupBy("/1/tag").
 		OrderBy("/1/tag", Asc)
 	var relExec, segExec Exec
-	if err := plan.RunInto(&relExec, fromRelationSpool(&spool)); err != nil {
+	if err := plan.RunInto(&relExec, spool.source()); err != nil {
 		t.Fatalf("relation execution: %v", err)
 	}
 	if err := plan.RunInto(&segExec, FromSegment(segment)); err != nil {
@@ -1095,7 +1095,7 @@ func TestRelationSpoolWindowGrowMultiSlabAndExactBudget(t *testing.T) {
 			{kind: windowLag, column: 1, offset: 1},
 		},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,7 @@ import (
 )
 
 func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if len(p.order) != 0 {
@@ -43,7 +43,7 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 			slices.SortStableFunc(selected, func(a, b int) int {
 				return p.compareRows(ctx, a, b)
 			})
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return err
 			}
 		}
@@ -51,11 +51,11 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 	if p.hasLimit && len(selected) > p.limit {
 		selected = selected[:p.limit]
 	}
-	if err := prepareResult(dst, p, len(selected)); err != nil {
+	if err := dst.prepare(p, len(selected)); err != nil {
 		return err
 	}
 	for r, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, r); err != nil {
+		if err := w.cancel.checkpoint(r); err != nil {
 			return err
 		}
 		for c, col := range p.columns {
@@ -69,7 +69,7 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 			dst.Columns[c].Cells[r] = cell
 		}
 	}
-	return w.checkCanceled()
+	return w.cancel.err()
 }
 
 func (p *plan) compareRows(ctx *execCtx, a, b int) int {
@@ -100,7 +100,7 @@ func (p *plan) runAggregateMode(dst *Result, ctx *execCtx, selected []int, dense
 	if p.hasLimit && p.limit == 0 {
 		rows = 0
 	}
-	if err := prepareResult(dst, p, rows); err != nil {
+	if err := dst.prepare(p, rows); err != nil {
 		return err
 	}
 	if rows != 0 {
@@ -116,7 +116,7 @@ func (w *Workspace) groupedScratch() *groupedScratch {
 	return w.grouped
 }
 
-func clearGroupedTail(gs *groupedScratch, usedScalars, prevScalars, usedAccs, prevAccs int) {
+func (gs *groupedScratch) clearTail(usedScalars, prevScalars, usedAccs, prevAccs int) {
 	if usedScalars < prevScalars {
 		clear(gs.scalars[usedScalars:prevScalars])
 	}
@@ -273,7 +273,7 @@ func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregat
 
 func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, groupScalars []scalar, w *Workspace) error {
 	for c, col := range p.columns {
-		if err := cancellationCheckpoint(w.cancel, c); err != nil {
+		if err := w.cancel.checkpoint(c); err != nil {
 			return err
 		}
 		var cell Cell
@@ -313,7 +313,7 @@ func (w *Workspace) countCell(n int) Cell {
 	return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(n)}
 }
 
-func prepareResult(dst *Result, p *plan, rows int) error {
+func (dst *Result) prepare(p *plan, rows int) error {
 	if err := dst.admitResultShape(len(p.columns), rows); err != nil {
 		return err
 	}

@@ -23,10 +23,10 @@ func TestColumnarDecimalAvgGroundTruth(t *testing.T) {
 
 	var sumSt columnarAggState
 	sumSt.reset(aggSum)
-	if !accumulateColumnarBatchAgg(&sumSt, &col, nil, false) {
+	if !sumSt.accumulateBatch(&col, nil) {
 		t.Fatalf("accumulateColumnarBatchAgg(SUM) unexpectedly declined")
 	}
-	sumCell, err := finalizeColumnarAggCell(&sumSt, &w, &r)
+	sumCell, err := sumSt.finalizeCell(&w, &r)
 	if err != nil {
 		t.Fatalf("finalizeColumnarAggCell(SUM): %v", err)
 	}
@@ -36,10 +36,10 @@ func TestColumnarDecimalAvgGroundTruth(t *testing.T) {
 
 	var avgSt columnarAggState
 	avgSt.reset(aggAvg)
-	if !accumulateColumnarBatchAgg(&avgSt, &col, nil, false) {
+	if !avgSt.accumulateBatch(&col, nil) {
 		t.Fatalf("accumulateColumnarBatchAgg(AVG) unexpectedly declined")
 	}
-	avgCell, err := finalizeColumnarAggCell(&avgSt, &w, &r)
+	avgCell, err := avgSt.finalizeCell(&w, &r)
 	if err != nil {
 		t.Fatalf("finalizeColumnarAggCell(AVG): %v", err)
 	}
@@ -83,7 +83,7 @@ func TestColumnarFloat64MinMaxNaNAndOverflow(t *testing.T) {
 			var stMin, stMax columnarAggState
 			stMin.reset(aggMin)
 			stMax.reset(aggMax)
-			if !accumulateColumnarBatchAgg(&stMin, &col, nil, false) || !accumulateColumnarBatchAgg(&stMax, &col, nil, false) {
+			if !stMin.accumulateBatch(&col, nil) || !stMax.accumulateBatch(&col, nil) {
 				t.Fatalf("accumulateColumnarBatchAgg declined")
 			}
 			assertFloatEqualPG(t, "batch MIN", stMin.minF64, tc.wantMin)
@@ -111,7 +111,7 @@ func TestColumnarFloat64MinMaxNaNAndOverflow(t *testing.T) {
 			jMin.reset(aggMin)
 			jMax.reset(aggMax)
 			for r := range len(tc.vals) {
-				if !accumulateJoinRowAgg(&jMin, JoinOutputMin, &col, r) || !accumulateJoinRowAgg(&jMax, JoinOutputMax, &col, r) {
+				if !jMin.accumulateJoinRow(JoinOutputMin, &col, r) || !jMax.accumulateJoinRow(JoinOutputMax, &col, r) {
 					t.Fatalf("accumulateJoinRowAgg declined")
 				}
 			}
@@ -124,14 +124,14 @@ func TestColumnarFloat64MinMaxNaNAndOverflow(t *testing.T) {
 	a := columnarAggState{kind: aggMin, colType: columnbatch.TypeFloat64, hasExtreme: true, count: 1, minF64: 1.0, maxF64: 1.0}
 	b := columnarAggState{kind: aggMin, colType: columnbatch.TypeFloat64, hasExtreme: true, count: 1, minF64: nan1, maxF64: nan1}
 	aCopy, bCopy := a, b
-	if !mergeColumnarAggState(&aCopy, &bCopy) {
+	if !aCopy.merge(&bCopy) {
 		t.Fatalf("mergeColumnarAggState(finite, NaN) declined")
 	}
 	assertFloatEqualPG(t, "merge(finite, NaN).min", aCopy.minF64, 1.0)
 	assertFloatEqualPG(t, "merge(finite, NaN).max", aCopy.maxF64, nan1)
 
 	aCopy, bCopy = a, b
-	if !mergeColumnarAggState(&bCopy, &aCopy) {
+	if !bCopy.merge(&aCopy) {
 		t.Fatalf("mergeColumnarAggState(NaN, finite) declined")
 	}
 	assertFloatEqualPG(t, "merge(NaN, finite).min", bCopy.minF64, 1.0)
@@ -161,12 +161,12 @@ func TestColumnarFloat64MinMaxNaNAndOverflow(t *testing.T) {
 	}
 	var sumBatch columnarAggState
 	sumBatch.reset(aggSum)
-	if accumulateColumnarBatchAgg(&sumBatch, &ovfCol, nil, false) {
+	if sumBatch.accumulateBatch(&ovfCol, nil) {
 		t.Fatalf("accumulateColumnarBatchAgg(SumFloat64 overflow) must decline")
 	}
 	sd := columnarAggState{kind: aggSum, colType: columnbatch.TypeFloat64, count: 1, sumF64: 1e308}
 	ss := columnarAggState{kind: aggSum, colType: columnbatch.TypeFloat64, count: 1, sumF64: 1e308}
-	if mergeColumnarAggState(&sd, &ss) {
+	if sd.merge(&ss) {
 		t.Fatalf("mergeColumnarAggState(SumFloat64 overflow) must decline")
 	}
 	ovfBatch := &columnbatch.Batch{Rows: 2, Cols: []columnbatch.Column{ovfCol}}
@@ -180,10 +180,10 @@ func TestColumnarFloat64MinMaxNaNAndOverflow(t *testing.T) {
 	}
 	var jSum columnarAggState
 	jSum.reset(aggSum)
-	if !accumulateJoinRowAgg(&jSum, JoinOutputSum, &ovfCol, 0) {
+	if !jSum.accumulateJoinRow(JoinOutputSum, &ovfCol, 0) {
 		t.Fatalf("accumulateJoinRowAgg row 0 unexpectedly declined")
 	}
-	if accumulateJoinRowAgg(&jSum, JoinOutputSum, &ovfCol, 1) {
+	if jSum.accumulateJoinRow(JoinOutputSum, &ovfCol, 1) {
 		t.Fatalf("accumulateJoinRowAgg row 1 (float8 overflow) must decline")
 	}
 }

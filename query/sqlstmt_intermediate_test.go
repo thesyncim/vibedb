@@ -27,7 +27,7 @@ func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows := consumeIntermediateCursor(&probeCursor); rows != 3 {
+	if rows := probeCursor.countRows(); rows != 3 {
 		t.Fatalf("probe rows = %d, want 3", rows)
 	}
 	spools := probe.nested.frame.intermediate.used
@@ -91,7 +91,7 @@ func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
 	cursor, charged, err := rejected.RunIntermediateInto(
 		&rejectedExec, FromDatabase(catalog, rejected.Table()), nil,
 	)
-	if err != nil || charged != retained || consumeIntermediateCursor(&cursor) != 3 {
+	if err != nil || charged != retained || cursor.countRows() != 3 {
 		t.Fatalf("exact boundary = charge %d, rows %d, error %v",
 			charged, cursor.Row()+1, err)
 	}
@@ -147,7 +147,7 @@ func TestStatementRunIntermediateIntoPreservesStricterResultLimits(t *testing.T)
 				&exactExec, FromDatabase(catalog, exact.Table()), nil,
 			)
 			if err != nil || exactRetained != retainedRequired ||
-				consumeIntermediateCursor(&exactCursor) != 3 {
+				exactCursor.countRows() != 3 {
 				t.Fatalf("exact result/intermediate boundary = %d/%d, error %v",
 					exactRetained, retainedRequired, err)
 			}
@@ -306,7 +306,7 @@ func TestStatementRunIntermediateIntoRetainsEveryRootPipeline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if rows := consumeIntermediateCursor(&cursor); rows == 0 {
+			if rows := cursor.countRows(); rows == 0 {
 				t.Fatal("pipeline returned no rows")
 			}
 			spools := statement.nested.frame.intermediate.used
@@ -366,7 +366,7 @@ func TestStatementRunIntermediateIntoCancellationIsAtomicAndReusable(t *testing.
 		&exec, FromDatabase(catalog, statement.Table()), nil,
 	)
 	if err != nil || retained != wantRetained ||
-		consumeIntermediateCursor(&cursor) != 3 {
+		cursor.countRows() != 3 {
 		t.Fatalf("recovery = retained %d/%d, row %d, error %v",
 			retained, wantRetained, cursor.Row(), err)
 	}
@@ -454,7 +454,7 @@ func BenchmarkStatementRootIntermediateAdmission(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		consumeIntermediateCursor(&cursor)
+		cursor.countRows()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
@@ -462,7 +462,7 @@ func BenchmarkStatementRootIntermediateAdmission(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			sqlSink += consumeIntermediateCursor(&cursor)
+			sqlSink += cursor.countRows()
 		}
 	})
 
@@ -471,7 +471,7 @@ func BenchmarkStatementRootIntermediateAdmission(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		consumeIntermediateCursor(&cursor)
+		cursor.countRows()
 		b.ReportAllocs()
 		b.ResetTimer()
 		var retained int64
@@ -480,15 +480,7 @@ func BenchmarkStatementRootIntermediateAdmission(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			sqlSink += consumeIntermediateCursor(&cursor) + int(retained&1)
+			sqlSink += cursor.countRows() + int(retained&1)
 		}
 	})
-}
-
-func consumeIntermediateCursor(cursor *Cursor) int {
-	rows := 0
-	for cursor.Next() {
-		rows++
-	}
-	return rows
 }

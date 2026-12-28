@@ -400,7 +400,7 @@ func TestOperatorsBudgetAndNodeMemoryEnforcement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("extAgg RunIntermediateInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 100 {
+		if n := cur.countRows(); n != 100 {
 			t.Fatalf("extAgg RunIntermediateInto rows = %d, want 100", n)
 		}
 		if retained <= 0 {
@@ -454,7 +454,7 @@ func TestOperatorsBudgetAndNodeMemoryEnforcement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("distinctOn RunIntermediateInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 100 {
+		if n := cur.countRows(); n != 100 {
 			t.Fatalf("distinctOn RunIntermediateInto rows = %d, want 100", n)
 		}
 		if retained <= 0 {
@@ -498,7 +498,7 @@ func TestOperatorsBudgetAndNodeMemoryEnforcement(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunInto: %v", err)
 			}
-			if got := countCursorRows(&cur); got != tc.wantRows {
+			if got := cur.countRows(); got != tc.wantRows {
 				t.Fatalf("rows = %d, want %d", got, tc.wantRows)
 			}
 		})
@@ -566,7 +566,7 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("extAgg spike: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 10 {
+	if n := cur.countRows(); n != 10 {
 		t.Fatalf("extAgg spike rows = %d, want 10", n)
 	}
 	// Working slabs exceeding 256 KiB (states, finalCells, keyArena, etc.) must be dropped already.
@@ -581,7 +581,7 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("extAgg tiny after spike: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 1 {
+	if n := cur.countRows(); n != 1 {
 		t.Fatalf("extAgg tiny rows = %d, want 1", n)
 	}
 	if int64(cap(extStmt.extAgg.valArena)) > maxRetainedOperatorSlabBytes {
@@ -598,7 +598,7 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("distinctOn spike: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 10 {
+	if n := cur.countRows(); n != 10 {
 		t.Fatalf("distinctOn spike rows = %d, want 10", n)
 	}
 	if int64(cap(distStmt.distinctOn.seen.keyArena)) > maxRetainedOperatorSlabBytes {
@@ -608,7 +608,7 @@ func TestOversizedRetainedSlabsDroppedOnReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("distinctOn tiny after spike: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 1 {
+	if n := cur.countRows(); n != 1 {
 		t.Fatalf("distinctOn tiny rows = %d, want 1", n)
 	}
 }
@@ -756,7 +756,7 @@ func TestZeroAllocOperatorsRegressionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if countCursorRows(&cur) != 1 {
+			if cur.countRows() != 1 {
 				t.Fatal("expected 1 row")
 			}
 		})
@@ -829,7 +829,7 @@ func TestZeroAllocOperatorsRegressionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if countCursorRows(&cur) != 10 {
+			if cur.countRows() != 10 {
 				t.Fatal("expected 10 rows")
 			}
 		})
@@ -850,7 +850,7 @@ func TestZeroAllocOperatorsRegressionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if countCursorRows(&cur) != 10 {
+			if cur.countRows() != 10 {
 				t.Fatal("expected 10 rows")
 			}
 		})
@@ -879,7 +879,7 @@ func TestZeroAllocOperatorsRegressionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if countCursorRows(&cur) != 1024 {
+			if cur.countRows() != 1024 {
 				t.Fatal("expected 1024 joined pairs")
 			}
 		})
@@ -904,7 +904,7 @@ func BenchmarkParallelSIMDFilterCount100k(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if countCursorRows(&cur) != 1 {
+			if cur.countRows() != 1 {
 				b.Fatal("expected 1 row")
 			}
 			b.ReportAllocs()
@@ -914,7 +914,7 @@ func BenchmarkParallelSIMDFilterCount100k(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					b.Fatal("expected 1 row")
 				}
 			}

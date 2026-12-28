@@ -129,7 +129,7 @@ func TestExhaustivePostingsDifferential(t *testing.T) {
 				if err != nil {
 					t.Fatalf("pred %d over %v: full-scan Run: %v", pi, jsonStrings(docs), err)
 				}
-				ref := referenceRun(t, q, decoded)
+				ref := q.referenceRun(decoded, nil)
 				if diff := compareResults(want, ref); diff != "" {
 					t.Fatalf("pred %d over %v: full scan disagrees with reference: %s", pi, jsonStrings(docs), diff)
 				}

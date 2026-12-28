@@ -54,7 +54,7 @@ func FuzzSetKernelAgainstReference(f *testing.F) {
 			}
 			frame.intermediate.release(charge)
 			want := rowsForSetRefs(referenceSetRows(op, &left, &right), &left, &right)
-			if got := setTestRows(&executor.result); !equalSetTestRows(got, want) {
+			if got := executor.result.testRows(); !equalSetTestRows(got, want) {
 				t.Fatalf("op %d\nleft=%v\nright=%v\ngot=%v\nwant=%v",
 					op, leftRowsData, rightRowsData, got, want)
 			}

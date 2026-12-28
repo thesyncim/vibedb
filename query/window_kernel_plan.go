@@ -33,8 +33,7 @@ type windowExecutionShape struct {
 // The returned charge remains in frame until the caller finishes consuming
 // result and releases it, matching relationSpool.materialize and setExecutor.
 // errWindowAlias is rejected before reset so an aliased input is preserved.
-func measureWindowExecution(
-	input *relationSpool,
+func (input *relationSpool) measureWindowExecution(
 	plan *windowPlan,
 	cancel *CancelFlag,
 ) (windowExecutionShape, error) {
@@ -54,7 +53,7 @@ func measureWindowExecution(
 	}
 	columns := len(input.columns)
 	for at, column := range plan.partition {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return windowExecutionShape{}, err
 		}
 		if column < 0 || column >= columns {
@@ -64,7 +63,7 @@ func measureWindowExecution(
 		}
 	}
 	for at, key := range plan.order {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return windowExecutionShape{}, err
 		}
 		if key.column < 0 || key.column >= columns || key.nulls > windowNullsLast {
@@ -81,7 +80,7 @@ func measureWindowExecution(
 	needsNumberBuffers := false
 	sawNumber := false
 	for at, function := range plan.functions {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return windowExecutionShape{}, err
 		}
 		if function.kind > windowNthValue || function.offset < 0 ||
@@ -108,7 +107,7 @@ func measureWindowExecution(
 			}
 			if function.hasFilter {
 				for row := range input.columns[function.filterColumn].cells {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return windowExecutionShape{}, err
 					}
 					kind := input.kindAt(function.filterColumn, row)
@@ -174,7 +173,7 @@ func measureWindowExecution(
 			if function.kind != windowMin && function.kind != windowMax {
 				needsExact = true
 				for row := range input.columns[function.column].cells {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return windowExecutionShape{}, err
 					}
 					if input.kindAt(function.column, row) != kindNumber {
@@ -237,7 +236,7 @@ func measureWindowExecution(
 		needsNumberBuffers = true
 		orderCol := plan.order[0].column
 		for row := range input.columns[orderCol].cells {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return windowExecutionShape{}, err
 			}
 			kind := input.kindAt(orderCol, row)
@@ -267,7 +266,7 @@ func measureWindowExecution(
 		}
 	}
 
-	if windowPlanEligibleForRadix(plan) {
+	if plan.eligibleForRadix() {
 		shape.needsRadixPart = len(plan.partition) == 1
 		shape.needsRadixOrd = len(plan.order) == 1
 	}
@@ -360,7 +359,7 @@ func measureWindowExecution(
 		return windowExecutionShape{}, errWindowSize
 	}
 	shape.workCharge = work
-	return shape, cancellationError(cancel)
+	return shape, cancel.err()
 }
 
 func validateWindowFrame(frame windowRowsFrame, orderKeyCount ...int) error {

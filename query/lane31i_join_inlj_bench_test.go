@@ -157,7 +157,7 @@ func TestLane31ILateralPK4WayNullAndDeleteParity(t *testing.T) {
 		}
 	}
 	var sc LateralPKScratch
-	got := ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, 0, &sc)
+	got := tbl.ExecuteInner(1, outer, true, 0, &sc)
 	var want []LateralPKOutputRow
 	var wHits, wMiss, wNull, wDel uint64
 	for i, o := range outer {

@@ -26,8 +26,7 @@ const (
 // domain; ordinary schemaless CASE expressions keep unspecified metadata.
 // pgwire can then run boolin once while binding, leaving row execution as a
 // native boolean comparison with no conversion or allocation in the hot path.
-func inferTypedCaseParameterTypes(
-	s *Statement,
+func (s *Statement) inferTypedCaseParameterTypes(
 	expr *sqlast.ScalarExpr,
 	program *statementScalarCase,
 ) error {
@@ -37,15 +36,11 @@ func inferTypedCaseParameterTypes(
 	if program.simple && typedSimpleCaseComparison(expr) {
 		paramType := caseDomainParameterType(program.simpleDom)
 		if paramType != ParameterTypeUnspecified {
-			if err := mergeDirectCaseComparisonParameterType(
-				s, expr.Left, paramType, true,
-			); err != nil {
+			if err := s.mergeDirectCaseComparisonParameterType(expr.Left, paramType, true); err != nil {
 				return err
 			}
 			for i := range expr.Whens {
-				if err := mergeDirectCaseComparisonParameterType(
-					s, expr.Whens[i].Match, paramType, false,
-				); err != nil {
+				if err := s.mergeDirectCaseComparisonParameterType(expr.Whens[i].Match, paramType, false); err != nil {
 					return err
 				}
 			}
@@ -59,17 +54,14 @@ func inferTypedCaseParameterTypes(
 		return nil
 	}
 	for i := range expr.Whens {
-		if err := mergeDirectCaseParameterType(
-			s, expr.Whens[i].Result, paramType,
-		); err != nil {
+		if err := s.mergeDirectCaseParameterType(expr.Whens[i].Result, paramType); err != nil {
 			return err
 		}
 	}
-	return mergeDirectCaseParameterType(s, expr.Else, paramType)
+	return s.mergeDirectCaseParameterType(expr.Else, paramType)
 }
 
-func mergeDirectCaseComparisonParameterType(
-	s *Statement,
+func (s *Statement) mergeDirectCaseComparisonParameterType(
 	expr *sqlast.ScalarExpr,
 	paramType ParameterType,
 	parameterOnLeft bool,
@@ -87,11 +79,10 @@ func mergeDirectCaseComparisonParameterType(
 		}
 		return sqlast.NewUndefinedOperatorError(s.text, expr.Value.Pos, left, right)
 	}
-	return mergeDirectCaseParameterType(s, expr, paramType)
+	return s.mergeDirectCaseParameterType(expr, paramType)
 }
 
-func mergeDirectCaseParameterType(
-	s *Statement,
+func (s *Statement) mergeDirectCaseParameterType(
 	expr *sqlast.ScalarExpr,
 	paramType ParameterType,
 ) error {
@@ -177,18 +168,18 @@ func scalarExpressionHasTypedResult(expr *sqlast.ScalarExpr) bool {
 // select_common_type. Ordinary schemaless CASE keeps its established explicit
 // 0A000 refusal; this preflight activates only when a result descends from the
 // type 'string' grammar production.
-func validateTypedCaseResultDomains(s *Statement, expr *sqlast.ScalarExpr) error {
+func (s *Statement) validateTypedCaseResultDomains(expr *sqlast.ScalarExpr) error {
 	if s == nil || expr == nil || expr.Kind != sqlast.ScalarCase ||
 		!typedCaseResults(expr) {
 		return nil
 	}
 	candidate := caseDomainNull
 	if expr.Else != nil {
-		candidate = scalarASTCaseDomain(s, expr.Else)
+		candidate = s.scalarASTCaseDomain(expr.Else)
 	}
 	for i := range expr.Whens {
 		result := expr.Whens[i].Result
-		domain := scalarASTCaseDomain(s, result)
+		domain := s.scalarASTCaseDomain(result)
 		merged, ok := unifyCaseDomain(candidate, domain)
 		if !ok {
 			return &ScalarTypeError{
@@ -201,7 +192,7 @@ func validateTypedCaseResultDomains(s *Statement, expr *sqlast.ScalarExpr) error
 	return nil
 }
 
-func scalarASTCaseDomain(s *Statement, expr *sqlast.ScalarExpr) scalarCaseDomain {
+func (s *Statement) scalarASTCaseDomain(expr *sqlast.ScalarExpr) scalarCaseDomain {
 	if expr == nil || expr.Kind == sqlast.ScalarNull {
 		return caseDomainNull
 	}
@@ -243,7 +234,7 @@ func scalarASTCaseDomain(s *Statement, expr *sqlast.ScalarExpr) scalarCaseDomain
 			return caseDomainBoolean
 		}
 		if expr.Op.Conditional() {
-			domain, _ := unifyCaseDomain(scalarASTCaseDomain(s, expr.Left), scalarASTCaseDomain(s, expr.Right))
+			domain, _ := unifyCaseDomain(s.scalarASTCaseDomain(expr.Left), s.scalarASTCaseDomain(expr.Right))
 			return domain
 		}
 		if expr.Op == sqlast.ScalarConcat {
@@ -264,10 +255,10 @@ func scalarASTCaseDomain(s *Statement, expr *sqlast.ScalarExpr) scalarCaseDomain
 	case sqlast.ScalarCase:
 		candidate := caseDomainNull
 		if expr.Else != nil {
-			candidate = scalarASTCaseDomain(s, expr.Else)
+			candidate = s.scalarASTCaseDomain(expr.Else)
 		}
 		for i := range expr.Whens {
-			result := scalarASTCaseDomain(s, expr.Whens[i].Result)
+			result := s.scalarASTCaseDomain(expr.Whens[i].Result)
 			merged, ok := unifyCaseDomain(candidate, result)
 			if !ok {
 				return caseDomainDynamic

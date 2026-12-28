@@ -66,7 +66,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 	d.inExec.Options = e.Options
 	d.inExec.Options.ResultRows = -1
 	d.inExec.Options.ResultBytes = -1
-	defer clearExecBorrowedViews(&d.inExec)
+	defer d.inExec.clearBorrowedViews()
 	// The merge owns global ordering. Sorting each input page would
 	// consume workspace proportional to its input and repeat the sort.
 	d.inExec.deferDistinctOrder = d.pageOrder != nil

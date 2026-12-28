@@ -47,7 +47,7 @@ func (e *windowExecutor) walkExtreme(
 	lo, hi := 0, 0
 	group := 0
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		selection, err := e.resolveWindowFrameSelection(
@@ -58,11 +58,11 @@ func (e *windowExecutor) walkExtreme(
 		}
 		wantLo, wantHi := selection.lo, selection.hi
 		for hi < wantHi {
-			if err := cancellationCheckpoint(cancel, hi); err != nil {
+			if err := cancel.checkpoint(hi); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+hi]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				for len(e.deque) > head {
 					lastPosition := e.deque[len(e.deque)-1]
 					last := input.scalarAt(function.column, e.order[partitionStart+lastPosition])
@@ -83,7 +83,7 @@ func (e *windowExecutor) walkExtreme(
 			hi++
 		}
 		for lo < wantLo {
-			if err := cancellationCheckpoint(cancel, lo); err != nil {
+			if err := cancel.checkpoint(lo); err != nil {
 				return err
 			}
 			if head < len(e.deque) && e.deque[head] == lo {
@@ -105,7 +105,7 @@ func (e *windowExecutor) walkExtreme(
 			return err
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func windowRowsFrameDequeCap(frame windowRowsFrame, rows int) int {
@@ -180,7 +180,7 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 	// Confirm every non-null cell in this partition is an inline int64 before
 	// writing output or charging payload bytes.
 	for i := partitionStart; i < partitionEnd; i++ {
-		if err := cancellationCheckpoint(cancel, i-partitionStart); err != nil {
+		if err := cancel.checkpoint(i - partitionStart); err != nil {
 			return false, err
 		}
 		vc := cells[orderSlice[i]]
@@ -206,7 +206,7 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 	var stackBuf [24]byte
 
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return true, err
 		}
 		var wantLo, wantHi int
@@ -225,7 +225,7 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 
 		if isMax {
 			for hi < wantHi {
-				if err := cancellationCheckpoint(cancel, hi); err != nil {
+				if err := cancel.checkpoint(hi); err != nil {
 					return true, err
 				}
 				vc := cells[orderSlice[partitionStart+hi]]
@@ -242,7 +242,7 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 			}
 		} else {
 			for hi < wantHi {
-				if err := cancellationCheckpoint(cancel, hi); err != nil {
+				if err := cancel.checkpoint(hi); err != nil {
 					return true, err
 				}
 				vc := cells[orderSlice[partitionStart+hi]]
@@ -296,7 +296,7 @@ func (e *windowExecutor) tryWalkInt64Extreme(
 		sc.ival = src.ival
 		dstCol[outRow] = sc
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func (e *windowExecutor) walkExcludedExtreme(
@@ -314,7 +314,7 @@ func (e *windowExecutor) walkExcludedExtreme(
 	}
 	tree := e.extrema[:entries]
 	for at := range tree {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return err
 		}
 		tree[at] = -1
@@ -322,12 +322,12 @@ func (e *windowExecutor) walkExcludedExtreme(
 	leaves := entries / 2
 	for position := 0; position < rows; position++ {
 		row := e.order[partitionStart+position]
-		if _, include := windowAggregateValue(input, function, row); include {
+		if _, include := input.windowAggregateValue(function, row); include {
 			tree[leaves+position] = position
 		}
 	}
 	for node := leaves - 1; node > 0; node-- {
-		if err := cancellationCheckpoint(cancel, node); err != nil {
+		if err := cancel.checkpoint(node); err != nil {
 			return err
 		}
 		tree[node] = e.chooseWindowExtreme(
@@ -337,7 +337,7 @@ func (e *windowExecutor) walkExcludedExtreme(
 
 	group := 0
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		selection, err := e.resolveWindowFrameSelection(
@@ -355,7 +355,7 @@ func (e *windowExecutor) walkExcludedExtreme(
 		}
 		if selection.keep >= selection.skipLo && selection.keep < selection.skipHi {
 			row := e.order[partitionStart+selection.keep]
-			if _, include := windowAggregateValue(input, function, row); include {
+			if _, include := input.windowAggregateValue(function, row); include {
 				best = e.chooseWindowExtreme(
 					input, function, partitionStart, best, selection.keep,
 				)
@@ -378,7 +378,7 @@ func (e *windowExecutor) walkExcludedExtreme(
 			return err
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) queryWindowExtreme(
@@ -392,7 +392,7 @@ func (e *windowExecutor) queryWindowExtreme(
 	best := -1
 	left, right := leaves+lo, leaves+hi
 	for left < right {
-		if err := cancellationCheckpoint(cancel, left); err != nil {
+		if err := cancel.checkpoint(left); err != nil {
 			return -1, err
 		}
 		if left&1 != 0 {
@@ -406,7 +406,7 @@ func (e *windowExecutor) queryWindowExtreme(
 		left /= 2
 		right /= 2
 	}
-	return best, cancellationError(cancel)
+	return best, cancel.err()
 }
 
 func (e *windowExecutor) chooseWindowExtreme(

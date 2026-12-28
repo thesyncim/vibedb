@@ -49,9 +49,7 @@ func (ext *statementExtAgg) finalizeCell(sp *extAggColumnSpec, st *extAggState) 
 	if sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg {
 		var cell Cell
 		var err error
-		ext.valArena, cell, err = numericAggregateCell(
-			&ext.numeric, &st.num, sp.agg == sqlast.AggAvg, ext.valArena, &ext.numLease, &ext.numBudget,
-		)
+		ext.valArena, cell, err = ext.numeric.aggregateCell(&st.num, sp.agg == sqlast.AggAvg, ext.valArena, &ext.numLease, &ext.numBudget)
 		return cell, err
 	}
 	return ext.finalizeState(sp, st), nil

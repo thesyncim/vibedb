@@ -35,7 +35,7 @@ func (m *inljMaskBatchState) OnIndexProjectedBatch(sc *storeio.MaskProjectScratc
 	fastPreds := m.fastPreds[:m.fastPredCount]
 	for ri := 0; ri < nRows; ri++ {
 		if m.cancel != nil {
-			if err := cancellationCheckpoint(m.cancel, ri); err != nil {
+			if err := m.cancel.checkpoint(ri); err != nil {
 				return err
 			}
 		}
@@ -69,7 +69,7 @@ func (m *inljMaskBatchState) OnIndexProjectedBatch(sc *storeio.MaskProjectScratc
 		}
 		doc := appendMaskProjectedJSON(st.projDocBuf[:0], projKeys, nCols, sc, ri)
 		st.projDocBuf = doc
-		if err := reserveSpoolBytes(m.frame, "joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
+		if err := m.frame.reserveSpoolBytes("joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
 			return err
 		}
 		slabID, off, owned, err := op.spool.appendOwnedBytesGrowSpan(doc, m.cancel, m.frame, "joined indexed operand spool", &m.charge)
@@ -110,7 +110,7 @@ func (m *inljMaskBatchState) OnIndexProjectedRaw(doc []byte) error {
 			return nil
 		}
 	}
-	if err := reserveSpoolBytes(m.frame, "joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
+	if err := m.frame.reserveSpoolBytes("joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
 		return err
 	}
 	slabID, off, owned, err := op.spool.appendOwnedBytesGrowSpan(doc, m.cancel, m.frame, "joined indexed operand spool", &m.charge)
@@ -444,7 +444,7 @@ func (j *statementRelationJoin) runWithINLJ(
 
 	j.final = left
 	j.publishStats(left)
-	return fromRelationSpool(left), nil
+	return left.source(), nil
 }
 
 // materializeOperandSmart materializes one join operand, pushing safe local
@@ -504,7 +504,7 @@ func (j *statementRelationJoin) filterScannedOperand(index int, exprs []*sqlast.
 	n := 0
 next:
 	for i := range input.rows {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		for _, expr := range exprs {
@@ -544,7 +544,7 @@ func (j *statementRelationJoin) materializeOperandWithProvider(
 			op.bound = nil
 			op.spool.reset()
 			op.active = 0
-			if err := cancellationError(parent.Options.Cancel); err != nil {
+			if err := parent.Options.Cancel.err(); err != nil {
 				return err
 			}
 			nestedSource, err := provider.TableSource(op.ref.Name)
@@ -583,7 +583,7 @@ func (j *statementRelationJoin) materializeOperandWithProvider(
 				"joined operand spool",
 			)
 			frame.intermediate.release(resultBytes)
-			clearExecBorrowedViews(&op.exec)
+			op.exec.clearBorrowedViews()
 			if err != nil {
 				return err
 			}
@@ -609,7 +609,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 	op.spool.reset()
 	op.active = 0
 	cancel := parent.Options.Cancel
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
 
@@ -792,7 +792,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 
 	emitted := 0
 	for i := 0; i < count; i++ {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			op.spool.reset()
 			frame.intermediate.release(charge)
 			return err
@@ -824,7 +824,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 				continue
 			}
 		}
-		if err := reserveSpoolBytes(frame, "joined indexed operand spool", &charge, rowCellBytes); err != nil {
+		if err := frame.reserveSpoolBytes("joined indexed operand spool", &charge, rowCellBytes); err != nil {
 			op.spool.reset()
 			frame.intermediate.release(charge)
 			return err

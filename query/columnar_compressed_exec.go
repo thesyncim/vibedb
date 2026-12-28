@@ -70,7 +70,7 @@ func (e *Exec) ColumnarCompressedStats() CompressedExecStats {
 	return e.file.columnar.compressedStats
 }
 
-func addCompressedStats(dst *CompressedExecStats, src CompressedExecStats) {
+func (dst *CompressedExecStats) add(src CompressedExecStats) {
 	dst.BlocksTotal += src.BlocksTotal
 	dst.BlocksSkippedMinMax += src.BlocksSkippedMinMax
 	dst.BlocksSkippedVTT1 += src.BlocksSkippedVTT1
@@ -407,7 +407,7 @@ func scanWideSnapshotsParallel(
 		sc := workerScratches[0]
 		for _, snap := range snaps {
 			st, err := runOne(0, sc, snap)
-			addCompressedStats(&totalStats, st)
+			totalStats.add(st)
 			if err != nil {
 				return totalStats, err
 			}
@@ -434,7 +434,7 @@ func scanWideSnapshotsParallel(
 			sc := workerScratches[workerIdx]
 			for i := workerIdx; i < len(snaps); i += workers {
 				st, err := runOne(workerIdx, sc, snaps[i])
-				addCompressedStats(&perWorkerStats[workerIdx], st)
+				perWorkerStats[workerIdx].add(st)
 				if err != nil {
 					perWorkerErr[workerIdx] = err
 					return
@@ -445,7 +445,7 @@ func scanWideSnapshotsParallel(
 	wg.Wait()
 	var firstErr error
 	for w := 0; w < workers; w++ {
-		addCompressedStats(&totalStats, perWorkerStats[w])
+		totalStats.add(perWorkerStats[w])
 		if firstErr == nil && perWorkerErr[w] != nil {
 			firstErr = perWorkerErr[w]
 		}
@@ -607,7 +607,7 @@ func decodeSelectedWideChunks(
 	sel []uint32,
 	hasSel bool,
 	sel16Buf []uint16,
-	fn func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error,
+	fn func(b *columnbatch.Batch, sel16 []uint16) error,
 ) ([]uint16, error) {
 	if !hasSel {
 		for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
@@ -615,7 +615,7 @@ func decodeSelectedWideChunks(
 			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, projCols); err != nil {
 				return sel16Buf, err
 			}
-			if err := fn(dst, nil, false); err != nil {
+			if err := fn(dst, nil); err != nil {
 				return sel16Buf, err
 			}
 		}
@@ -637,7 +637,7 @@ func decodeSelectedWideChunks(
 		if len(sel16Buf) == 0 {
 			continue
 		}
-		if err := fn(dst, sel16Buf, true); err != nil {
+		if err := fn(dst, sel16Buf); err != nil {
 			return sel16Buf, err
 		}
 	}
@@ -658,7 +658,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	e.Workspace.clearColumnarGroupOrdered()
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	n, err := normalizeFileOptions(e.Options)
@@ -756,7 +756,7 @@ func (p *plan) canRunColumnarUnboundedOrder() bool {
 			return false
 		}
 	}
-	if p.where != nil && !canColumnarPredicate(p.where) {
+	if p.where != nil && !p.where.canEvalColumnar() {
 		return false
 	}
 	return true
@@ -814,7 +814,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	return p.runMultiColumnarFallback(e, snaps, colNames, preds, hasUnhandled, sc, stats)
 }
 
-func finishMultiColumnarStats(e *Exec, sc *fileColumnarScratch, stats ExecStats, cs CompressedExecStats, workers int, projCols int, batches uint64, peakRows int) {
+func (e *Exec) finishMultiColumnarStats(sc *fileColumnarScratch, stats ExecStats, cs CompressedExecStats, workers int, projCols int, batches uint64, peakRows int) {
 	sc.compressedStats = cs
 	stats.Workers = workers
 	stats.RowsTotal = cs.RowsTotal

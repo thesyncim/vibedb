@@ -112,12 +112,11 @@ func (ht *oocJoinHT) probe(key, probeVal int64, emit func(k, buildVal, probeVal 
 	return hits
 }
 
-// OOCHashJoin executes an exact inner equi-join over buildStream and probeStream.
+// HashJoin executes an exact inner equi-join over buildStream and probeStream.
 // When buildStream fits inside budget it executes zero-spill in RAM; otherwise
 // it performs Grace/radix partitioning with recursive skew sub-partitioning
 // and a bounded-RAM block-nested-loop fallback for extreme single-key skew.
-func OOCHashJoin(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) HashJoin(
 	buildStream func(yield func(OOCRowKV) bool) error,
 	probeStream func(yield func(OOCRowKV) bool) error,
 	emit func(key, buildVal, probeVal int64),
@@ -363,15 +362,14 @@ spilledProbe:
 			}
 			continue
 		}
-		if err := oocJoinPartition(store, bf, pf, 1, emit, &st, &jsc); err != nil {
+		if err := store.joinPartition(bf, pf, 1, emit, &st, &jsc); err != nil {
 			return st, err
 		}
 	}
 	return st, nil
 }
 
-func oocJoinPartition(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) joinPartition(
 	bf, pf *OOCSpillFile,
 	level int,
 	emit func(key, buildVal, probeVal int64),
@@ -445,8 +443,8 @@ func oocJoinPartition(
 	}
 
 	// Detect extreme single-key skew or max radix depth -> bounded-RAM BNL join!
-	if level >= oocMaxRadixDepth || oocIsSingleKeyFile(bf, jsc) {
-		return oocBlockNestedLoopJoin(store, bf, pf, emit, st, jsc)
+	if level >= oocMaxRadixDepth || bf.isSingleKey(jsc) {
+		return store.blockNestedLoopJoin(bf, pf, emit, st, jsc)
 	}
 
 	// Recursive radix sub-partitioning with independent hash seed at `level`.
@@ -457,7 +455,7 @@ func oocJoinPartition(
 		partReserve = budget.Limit() / 2
 	}
 	if !budget.Reserve(partReserve) {
-		return oocBlockNestedLoopJoin(store, bf, pf, emit, st, jsc)
+		return store.blockNestedLoopJoin(bf, pf, emit, st, jsc)
 	}
 	subB := make([]oocKVPartBuf, fanout)
 	subP := make([]oocKVPartBuf, fanout)
@@ -575,14 +573,14 @@ func oocJoinPartition(
 			}
 			continue
 		}
-		if err := oocJoinPartition(store, sbf, spf, level+1, emit, st, jsc); err != nil {
+		if err := store.joinPartition(sbf, spf, level+1, emit, st, jsc); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func oocIsSingleKeyFile(bf *OOCSpillFile, jsc *oocJoinScratch) bool {
+func (bf *OOCSpillFile) isSingleKey(jsc *oocJoinScratch) bool {
 	if err := bf.resetReader(&jsc.rd); err != nil {
 		return false
 	}
@@ -610,8 +608,7 @@ func oocIsSingleKeyFile(bf *OOCSpillFile, jsc *oocJoinScratch) bool {
 	}
 }
 
-func oocBlockNestedLoopJoin(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) blockNestedLoopJoin(
 	bf, pf *OOCSpillFile,
 	emit func(key, buildVal, probeVal int64),
 	st *OOCExecStats,

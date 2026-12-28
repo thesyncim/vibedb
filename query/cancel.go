@@ -107,11 +107,9 @@ func (f *CancelFlag) Reset() {
 	}
 }
 
-// cancellationError is the single nil-cheap probe every execution path uses.
-// Keep it small enough to inline: the overwhelmingly common default is one
-// pointer comparison and no atomic operation.
-func cancellationError(flag *CancelFlag) error {
-	if flag.Canceled() {
+// err inlines to a nil check when cancellation is disabled.
+func (f *CancelFlag) err() error {
+	if f.Canceled() {
 		return ErrCanceled
 	}
 	return nil
@@ -119,11 +117,10 @@ func cancellationError(flag *CancelFlag) error {
 
 const cancellationCheckMask = 255
 
-// cancellationCheckpoint amortizes an armed atomic load across a bounded
-// number of loop iterations. Callers still check once before entering a long
-// operation and once after it returns.
-func cancellationCheckpoint(flag *CancelFlag, at int) error {
-	if flag != nil && at&cancellationCheckMask == 0 && flag.Canceled() {
+// checkpoint probes cancellation every 256 iterations. Callers also
+// check once before a long operation and once after it returns.
+func (f *CancelFlag) checkpoint(at int) error {
+	if f != nil && at&cancellationCheckMask == 0 && f.Canceled() {
 		return ErrCanceled
 	}
 	return nil

@@ -81,14 +81,14 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	if e == nil {
 		return Cursor{}, fmt.Errorf("query: RunInto requires a non-nil Exec")
 	}
-	if restore, pinned := pinExecClock(e); pinned {
+	if restore, pinned := e.pinClock(); pinned {
 		defer func() { e.Options.Clock = restore }()
 	}
 	e.bindNodeMemory()
 	// An invalid statement-wide option is still an execution attempt. Match
 	// Query.RunInto's destination contract by invalidating the prior result and
 	// stats before validating anything that can fail.
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Result.borrow(src)
 	e.Stats = ExecStats{}
 	if s.columnTree != nil {
@@ -154,12 +154,12 @@ func (s *Statement) RunIntermediateInto(
 			"query: RunIntermediateInto requires a non-nil Exec",
 		)
 	}
-	if restore, pinned := pinExecClock(e); pinned {
+	if restore, pinned := e.pinClock(); pinned {
 		defer func() { e.Options.Clock = restore }()
 	}
 	e.bindNodeMemory()
 	// Match RunInto's failed-attempt contract before validating either budget.
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Result.borrow(src)
 	e.Stats = ExecStats{}
 	limit, err := normalizeIntermediateBytes(e.Options)
@@ -216,7 +216,7 @@ func (s *Statement) RunIntermediateInto(
 		// Every branch normally releases its own live relation state. The root
 		// cleanup is intentionally idempotent and closes that invariant at the
 		// API boundary for bind, cancellation, and future execution branches.
-		clearExecBorrowedViews(e)
+		e.clearBorrowedViews()
 		s.releaseRelations(frame)
 		return Cursor{}, 0, err
 	}
@@ -316,7 +316,7 @@ func (s *Statement) runIntoFrameMode(
 	// child execution. Query.RunInto performs the same reset later, but a
 	// subquery error happens before that call and must not leave a prior success
 	// looking like the failed execution's output.
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.bindNodeMemory()
 	// Nested relation materialization runs before the final Query scan. Publish
 	// the tuple now so a nested LATERAL can borrow its containing child's slots;
@@ -456,7 +456,7 @@ func (s *Statement) runIntoFrameMode(
 		e.Options = options
 		if err != nil {
 			used := frame.intermediate.used
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 			s.releaseRelations(frame)
 			var resultErr *ResultBudgetError
 			if errors.As(err, &resultErr) && resultErr.ByteLimit == remaining {
@@ -485,7 +485,7 @@ func (s *Statement) runIntoFrameMode(
 		// its spool before a later result-budget or cancellation error. Sever
 		// every parent view before resetting the statement-owned spool.
 		used := frame.intermediate.used
-		clearExecBorrowedViews(e)
+		e.clearBorrowedViews()
 		s.releaseRelations(frame)
 		var resultErr *ResultBudgetError
 		if intermediateResource != "" && errors.As(runErr, &resultErr) &&
@@ -627,9 +627,7 @@ func (s *Statement) runSubqueries(
 		clear(sub.values)
 		sub.values = sub.values[:0]
 
-		rows, known, payload, hasNull, err := measureSubqueryValues(
-			&cursor, sub.use, parent.Options.Cancel,
-		)
+		rows, known, payload, hasNull, err := cursor.measureSubqueryValues(sub.use, parent.Options.Cancel)
 		if err != nil {
 			return err
 		}
@@ -653,9 +651,7 @@ func (s *Statement) runSubqueries(
 			}
 			sub.values = reserve(sub.values, known)
 			cursor = sub.stmt.cursor(&sub.exec.Result)
-			if err := materializeSubqueryValues(
-				sub, &cursor, parent.Options.Cancel,
-			); err != nil {
+			if err := sub.materializeValues(&cursor, parent.Options.Cancel); err != nil {
 				return err
 			}
 		} else {
@@ -669,14 +665,13 @@ func (s *Statement) runSubqueries(
 	return nil
 }
 
-func measureSubqueryValues(
-	cursor *Cursor,
+func (cursor *Cursor) measureSubqueryValues(
 	use subqueryUse,
 	cancel *CancelFlag,
 ) (rows, known int, payload int64, hasNull bool, err error) {
 	for {
 		var next bool
-		next, err = cursor.nextWithCancel(cancel)
+		next, err = cursor.NextWithCancel(cancel)
 		if err != nil || !next {
 			return
 		}
@@ -711,14 +706,13 @@ func measureSubqueryValues(
 	}
 }
 
-func materializeSubqueryValues(
-	sub *statementSubquery,
+func (sub *statementSubquery) materializeValues(
 	cursor *Cursor,
 	cancel *CancelFlag,
 ) error {
 	slot := 0
 	for {
-		next, err := cursor.nextWithCancel(cancel)
+		next, err := cursor.NextWithCancel(cancel)
 		if err != nil {
 			return err
 		}
@@ -728,7 +722,7 @@ func materializeSubqueryValues(
 		if cursor.Cell(0).Kind() == TypeNull {
 			continue
 		}
-		value, known, err := scalarFromCell(&sub.slots[slot], cursor.Cell(0))
+		value, known, err := sub.slots[slot].fromCell(cursor.Cell(0))
 		if err != nil {
 			return err
 		}
@@ -744,7 +738,7 @@ func (s *Statement) releaseSubqueryResult(
 	sub *statementSubquery,
 	frame *statementFrame,
 ) {
-	clearExecBorrowedViews(&sub.exec)
+	sub.exec.clearBorrowedViews()
 	sub.stmt.releaseRelations(frame)
 	frame.intermediate.release(sub.resultBytes)
 	sub.resultBytes = 0
@@ -771,7 +765,7 @@ func (s *Statement) releaseSubqueries(frame *statementFrame) {
 	}
 }
 
-func clearExecBorrowedViews(e *Exec) {
+func (e *Exec) clearBorrowedViews() {
 	e.Result.abortResult()
 	e.Workspace.clearBorrowedViews()
 	e.Workspace.resetJoinBindings()
@@ -780,7 +774,7 @@ func clearExecBorrowedViews(e *Exec) {
 	}
 }
 
-func scalarFromCell(slot *subqueryScalar, cell Cell) (any, bool, error) {
+func (slot *subqueryScalar) fromCell(cell Cell) (any, bool, error) {
 	switch cell.Kind() {
 	case TypeNull:
 		return nil, false, nil

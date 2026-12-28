@@ -36,7 +36,7 @@ func takePageGroups() *pageGroups {
 	}
 	return g
 }
-func putPageGroups(g *pageGroups) { retainGroup(&groupWorkspaces, g, int64(g.retainedBytes())) }
+func (g *pageGroups) release() { retainGroup(&groupWorkspaces, g, int64(g.retainedBytes())) }
 
 func decodedBytes(g fileGroup, buf []byte) int64 {
 	return int64(cap(buf)) + int64(cap(g.scalars))*int64(unsafe.Sizeof(scalar{})) + int64(cap(g.accs))*int64(unsafe.Sizeof(aggAcc{}))

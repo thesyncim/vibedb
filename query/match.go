@@ -67,7 +67,7 @@ func bindTinSegments(snapshot store.Snapshot, path string) ([]*tin.Index, bool) 
 // A non-string, null, or absent cell matches nothing, the same rule evalCmp
 // applies; an unbound slot (a source that never binds) is false rather than
 // a panic, and every such source rejects ==> plans before reaching here.
-func evalMatch(s *evalScratch, p *compiledPredicate, cols [][]scalar, row int) bool {
+func (s *evalScratch) evalMatch(p *compiledPredicate, cols [][]scalar, row int) bool {
 	if p.slot < 0 || p.slot >= len(s.matchQueries) {
 		return false
 	}
@@ -96,7 +96,7 @@ func (s *evalScratch) bindMatches(queries []tin.Query) {
 // deterministic walk, returning the slot count. It runs at the end of
 // compilePlan so recompilation renumbers from scratch; the compile case
 // leaves slot at -1 so a node this pass never visits can never alias slot 0.
-func assignMatchSlots(p *plan) int {
+func (p *plan) assignMatchSlots() int {
 	n := 0
 	var walkPred func(pd *compiledPredicate)
 	walkPred = func(pd *compiledPredicate) {
@@ -167,19 +167,19 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 	w.matchTinBuilds = w.matchTinBuilds[:0]
 	w.matchTinRouter = nil
 	queries := w.matchQueries
-	if err := bindPlanMatches(p, snapshot, catalog, queries, w.matchIndexes, w.matchShards, w.matchPatterns); err != nil {
+	if err := p.bindMatchTree(snapshot, catalog, queries, w.matchIndexes, w.matchShards, w.matchPatterns); err != nil {
 		return err
 	}
 	w.eval.bindMatches(queries)
 	return nil
 }
 
-// bindPlanMatches binds one plan level against its own table snapshot,
+// bindMatchTree binds one plan level against its own table snapshot,
 // recursing into join and mark inner plans with theirs. indexes parallels
 // queries: the generation-pinned build each slot parsed against, retained
 // for index-pruned candidate masks.
-func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
-	if err := bindPredMatches(p.where, p, snapshot, queries, indexes, shards, patterns); err != nil {
+func (p *plan) bindMatchTree(snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
+	if err := p.where.bindMatches(p, snapshot, queries, indexes, shards, patterns); err != nil {
 		return err
 	}
 	for i := range p.joins {
@@ -190,7 +190,7 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 				p.joins[i].collection,
 			)
 		}
-		if err := bindPlanMatches(p.joins[i].inner, inner, catalog, queries, indexes, shards, patterns); err != nil {
+		if err := p.joins[i].inner.bindMatchTree(inner, catalog, queries, indexes, shards, patterns); err != nil {
 			return err
 		}
 	}
@@ -202,18 +202,18 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 				p.marks[i].collection,
 			)
 		}
-		if err := bindPlanMatches(p.marks[i].inner, inner, catalog, queries, indexes, shards, patterns); err != nil {
+		if err := p.marks[i].inner.bindMatchTree(inner, catalog, queries, indexes, shards, patterns); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// bindPredMatches resolves every ==> node under pd: the canonical index path
+// bindMatches resolves every ==> node under pd: the canonical index path
 // against the owning plan's table, then one ParseTINQL against that
 // snapshot's index. A missing tin index and an invalid query are both
 // statement errors naming the path.
-func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
+func (pd *compiledPredicate) bindMatches(owner *plan, snapshot store.Snapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
 	if pd == nil {
 		return nil
 	}
@@ -284,7 +284,7 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 		}
 	}
 	for _, kid := range pd.kids {
-		if err := bindPredMatches(kid, owner, snapshot, queries, indexes, shards, patterns); err != nil {
+		if err := kid.bindMatches(owner, snapshot, queries, indexes, shards, patterns); err != nil {
 			return err
 		}
 	}
@@ -294,7 +294,7 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 // rejectTinMatch guards execution paths with no index catalog to bind
 // against: segments, raw sources, overlays, and durable snapshots. ==> over
 // those is a clear statement error, never a silent non-match.
-func rejectTinMatch(p *plan, source string) error {
+func (p *plan) rejectTinMatch(source string) error {
 	if p.matchCount == 0 {
 		return nil
 	}

@@ -392,7 +392,7 @@ func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool 
 		}
 		return evalArrayQuant(idx.Root(), p.lit, p.op, p.insensitive)
 	case predMatch:
-		return evalMatch(s, p, cols, row)
+		return s.evalMatch(p, cols, row)
 	case predInBound:
 		return s.binds[p.slot].matches(cols[p.col][row], &s.probes[p.slot])
 	case predSQLInBound:

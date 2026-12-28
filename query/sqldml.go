@@ -343,7 +343,7 @@ func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameter
 			}
 			source.planColumns(tree.Insert.Source)
 			d.source = source
-			if err := validateInsertSelectShape(d.source, tree.Insert); err != nil {
+			if err := d.source.validateInsertSelectShape(tree.Insert); err != nil {
 				d.source.Release()
 				d.source = nil
 				return nil, err
@@ -431,7 +431,7 @@ func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameter
 	return d, nil
 }
 
-func validateInsertSelectShape(source *Statement, insert *sqlast.InsertStmt) error {
+func (source *Statement) validateInsertSelectShape(insert *sqlast.InsertStmt) error {
 	columns := source.Columns()
 	pos := insert.SourcePos
 	if len(insert.Columns) > 0 {

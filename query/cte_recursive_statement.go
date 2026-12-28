@@ -78,10 +78,9 @@ type RecursiveCTEStatementTerm struct {
 	coerceArena []byte
 }
 
-// PrepareRecursiveCTEStatementTerm validates and snapshots one Statement term.
+// PrepareRecursiveCTETerm validates and snapshots one Statement term.
 // It does not parse SQL and does not imply WITH RECURSIVE grammar support.
-func PrepareRecursiveCTEStatementTerm(
-	statement *Statement,
+func (statement *Statement) PrepareRecursiveCTETerm(
 	options RecursiveCTEStatementTermOptions,
 ) (*RecursiveCTEStatementTerm, error) {
 	if statement == nil || len(statement.Columns()) == 0 || options.ParamBase < 0 {
@@ -261,7 +260,7 @@ func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
 			ErrRecursiveCTEStatement,
 		)
 	}
-	if err := cancellationError(exec.Options.Cancel); err != nil {
+	if err := exec.Options.Cancel.err(); err != nil {
 		return err
 	}
 	if t.target == nil && input.Delta.Valid() {
@@ -307,7 +306,7 @@ func (t *RecursiveCTEStatementTerm) RunRecursiveCTETerm(
 		}
 		t.binding = statementRecursiveBinding{}
 		if err != nil {
-			clearExecBorrowedViews(exec)
+			exec.clearBorrowedViews()
 		}
 	}()
 	cursor, err := t.statement.runIntoFrame(
@@ -338,7 +337,7 @@ func (t *RecursiveCTEStatementTerm) coerceResult(
 		}
 		coercion := t.coercions[column]
 		for row := range result.Columns[column].Cells {
-			if err := cancellationCheckpoint(cancel, visited); err != nil {
+			if err := cancel.checkpoint(visited); err != nil {
 				return err
 			}
 			visited++
@@ -351,7 +350,7 @@ func (t *RecursiveCTEStatementTerm) coerceResult(
 			result.Columns[column].Cells[row] = cell
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (t *RecursiveCTEStatementTerm) coerceCell(
@@ -427,7 +426,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	payload := int64(0)
 	copyBytes := int64(0)
 	for {
-		next, nextErr := cursor.nextWithCancel(cancel)
+		next, nextErr := cursor.NextWithCancel(cancel)
 		if nextErr != nil {
 			return nextErr
 		}
@@ -439,7 +438,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 		}
 		rows++
 		for column := 0; column < columns; column++ {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return err
 			}
 			cell := cursor.Cell(column)
@@ -470,7 +469,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	write := 0
 	cursor = t.statement.cursor(&exec.Result)
 	for {
-		next, nextErr := cursor.nextWithCancel(cancel)
+		next, nextErr := cursor.NextWithCancel(cancel)
 		if nextErr != nil {
 			return nextErr
 		}
@@ -478,7 +477,7 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 			break
 		}
 		for column := 0; column < columns; column++ {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return err
 			}
 			cell := cursor.Cell(column)
@@ -511,11 +510,11 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	exec.Result.resultBytesUsed = required
 	exec.Result.fileData = *data
 	t.current = destination
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func ownRecursiveStatementCell(cell Cell, data *byteSlabArena) Cell {
-	return ownResultCellIntoSlab(data, cell)
+	return data.ownResultCell(cell)
 }
 
 // Release drops adapter-owned result arenas and schema copies. It does not
@@ -587,7 +586,7 @@ func (b *statementRecursiveBinding) materializeInto(
 			charge = 0
 		}
 	}()
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 	if err = destination.begin(rows, columns, 0); err != nil {
@@ -596,19 +595,9 @@ func (b *statementRecursiveBinding) materializeInto(
 	for column := 0; column < columns; column++ {
 		destination.columns[column].owner = source.colOwner(column)
 		copy(destination.columns[column].cells, source.columns[column].cells[:rows])
-		if err = cancellationCheckpoint(cancel, column); err != nil {
+		if err = cancel.checkpoint(column); err != nil {
 			return 0, err
 		}
 	}
-	return charge, cancellationError(cancel)
-}
-
-func saturatedIntAdd(left, right int) int {
-	if right > 0 && left > math.MaxInt-right {
-		return math.MaxInt
-	}
-	if right < 0 && left < math.MinInt-right {
-		return math.MinInt
-	}
-	return left + right
+	return charge, cancel.err()
 }

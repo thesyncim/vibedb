@@ -187,7 +187,7 @@ func (o *OrderedPages) collect(p *plan, ctx *execCtx, selected []int) error {
 	firstDir := p.order[0].dir
 	firstVal := p.order[0].value
 	for i, row := range selected {
-		if err := cancellationCheckpoint(o.manager.cancel, i); err != nil {
+		if err := o.manager.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		start := len(o.data)
@@ -441,7 +441,7 @@ func trimSingleIntDesc(
 	cutClass := cut.keyClass()
 	for i := k; i < n; i++ {
 		if cancel != nil && i&4095 == 0 {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return nil, true, err
 			}
 		}
@@ -467,7 +467,7 @@ func trimSingleIntDesc(
 		siftDownOrderedDesc(heap[:end], 0, nullsFirst)
 	}
 	if cancel != nil {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return nil, true, err
 		}
 	}
@@ -860,7 +860,7 @@ func (o *OrderedPages) next(e *Exec, n, extra int) (Cursor, bool, error) {
 	if e == nil || e != o.exec || n <= 0 || n+extra < n {
 		return Cursor{}, false, errors.New("query: invalid ordered page reader")
 	}
-	if err := cancellationError(o.manager.cancel); err != nil {
+	if err := o.manager.cancel.err(); err != nil {
 		return Cursor{}, false, err
 	}
 	if o.p == nil {
@@ -971,7 +971,7 @@ func (o *OrderedPages) Close() error { return o.ResetForReuse(0) }
 // survive a successful reset. On cleanup failure, retry Close.
 func (o *OrderedPages) ResetForReuse(maxBytes int64) error {
 	if o.merge != nil {
-		closeRowHeap(o.merge)
+		o.merge.close()
 		o.merge = nil
 	}
 	_, err := o.manager.cleanup()

@@ -9,14 +9,14 @@ import (
 func TestLateMatScratchLeaseWarmZeroAllocAndCap(t *testing.T) {
 	// Warm each bounded scratchlease.Pool slot once.
 	sp := acquireLateMatScratch()
-	releaseLateMatScratch(sp)
+	sp.release()
 	agg := acquireLateMatAggScratch()
 	releaseLateMatAggScratch(agg)
 	gb := acquireLateMatGroupByScratch()
 	releaseLateMatGroupByScratch(gb)
 
 	if a := alloctest.PerRun(200, func() {
-		releaseLateMatScratch(acquireLateMatScratch())
+		acquireLateMatScratch().release()
 	}); a != 0 {
 		t.Fatalf("lateMatScratchPool warm allocs = %.2f, want 0", a)
 	}

@@ -135,7 +135,7 @@ func NewSOTACBOScratch() *SOTACBOScratch {
 	}
 }
 
-func findPredBitmap(tbl *BSITableIndex, p CBOPredicate) *storeio.RoaringView {
+func (tbl *BSITableIndex) findPredBitmap(p CBOPredicate) *storeio.RoaringView {
 	if tbl == nil || len(tbl.Bitmaps) == 0 {
 		return nil
 	}
@@ -155,7 +155,7 @@ func findPredBitmap(tbl *BSITableIndex, p CBOPredicate) *storeio.RoaringView {
 	return nil
 }
 
-func findColBinding(tbl *BSITableIndex, colID uint32) int {
+func (tbl *BSITableIndex) findColBinding(colID uint32) int {
 	if tbl == nil {
 		return -1
 	}
@@ -194,7 +194,7 @@ func int64FromOrderKey(k uint64, kind storeio.VCS1Kind) int64 {
 	return int64(k ^ (uint64(1) << 63))
 }
 
-func canEvalColPred(cb *BSIColumnBinding, p CBOPredicate, predStr string) bool {
+func (cb *BSIColumnBinding) canEval(p CBOPredicate, predStr string) bool {
 	if cb == nil {
 		return false
 	}
@@ -219,8 +219,7 @@ func canEvalColPred(cb *BSIColumnBinding, p CBOPredicate, predStr string) bool {
 // bitmaps (PopCount(AND(...))). Returns (est, true) only when ALL predicates
 // were evaluated exactly; otherwise returns (est, false) (fail-closed).
 // Allocates 0 B/op, 0 allocs/op warm.
-func EstimateExactCardinality(
-	tbl *BSITableIndex,
+func (tbl *BSITableIndex) EstimateExactCardinality(
 	stats *storeio.VCS1StatsView,
 	preds []CBOPredicate,
 	predStrings []string,
@@ -249,13 +248,13 @@ func EstimateExactCardinality(
 		if i < len(predStrings) {
 			pStr = predStrings[i]
 		}
-		if bm := findPredBitmap(tbl, p); bm != nil {
+		if bm := tbl.findPredBitmap(p); bm != nil {
 			sc.bmPtrs[bmCount] = bm
 			bmCount++
 			continue
 		}
-		ci := findColBinding(tbl, p.ColID)
-		if ci < 0 || !canEvalColPred(&tbl.Columns[ci], p, pStr) {
+		ci := tbl.findColBinding(p.ColID)
+		if ci < 0 || !tbl.Columns[ci].canEval(p, pStr) {
 			return est, false
 		}
 		sc.colIdx[colCount] = (i << 16) | ci
@@ -283,7 +282,7 @@ func EstimateExactCardinality(
 
 	// Fast path 0: pure RoaringView intersection without 32 KB stack zeroing or CRC32C.
 	if bmCount > 0 && colCount == 0 {
-		sortBitmapOrder(sc, bmCount)
+		sc.sortBitmapOrder(bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
 		if first.Count() == 0 {
 			exact = 0
@@ -299,8 +298,8 @@ func EstimateExactCardinality(
 
 	// Fast path 0b: pure live BSI1 conjunction evaluated chunk-by-chunk directly
 	// on L1-resident [1024]uint64 words — zero VRP1 encoding, zero CRC32C!
-	if allLiveBSIWords(tbl, preds, colCount, sc.colIdx[:colCount]) {
-		if cnt, ok := evalLiveBSIWordPopCount(tbl, preds, bmCount, &sc.bmPtrs, colCount, sc.colIdx[:colCount], totalRows, sc); ok {
+	if tbl.allLiveBSIWords(preds, colCount, sc.colIdx[:colCount]) {
+		if cnt, ok := tbl.evalLiveBSIWordPopCount(preds, bmCount, &sc.bmPtrs, colCount, sc.colIdx[:colCount], totalRows, sc); ok {
 			return finalizeBSICardEstimate(stats, preds, totalRows, cnt), true
 		}
 	}
@@ -308,7 +307,7 @@ func EstimateExactCardinality(
 	// Fast path 1: intersect pre-indexed RoaringView bitmaps smallest-first.
 	// Fast path 0 already handled bmCount > 0 && colCount == 0, so colCount > 0 here.
 	if bmCount > 0 {
-		sortBitmapOrder(sc, bmCount)
+		sc.sortBitmapOrder(bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
 		if first.Count() == 0 {
 			exact = 0
@@ -453,7 +452,7 @@ func EstimateExactCardinality(
 	return finalizeBSICardEstimate(stats, preds, totalRows, exact), true
 }
 
-func sortBitmapOrder(sc *SOTACBOScratch, bmCount int) {
+func (sc *SOTACBOScratch) sortBitmapOrder(bmCount int) {
 	for i := range bmCount {
 		sc.bmOrder[i] = i
 	}
@@ -765,7 +764,7 @@ func OptimizeJoinOrderSOTA(
 
 	// Step 2: GROUP BY A, B -> GROUP BY A algebraic reduction.
 	if fd != nil && len(groupByKeys) > 0 {
-		out.GroupBy = RewriteGroupBy(fd, groupByTableID, groupByKeys, sc)
+		out.GroupBy = fd.RewriteGroupBy(groupByTableID, groupByKeys, sc)
 	}
 
 	n := len(workIn.Relations)
@@ -796,7 +795,7 @@ func OptimizeJoinOrderSOTA(
 		if origI < len(predStrings) {
 			pStrs = predStrings[origI]
 		}
-		est, ok := EstimateExactCardinality(tbl, r.Stats, r.Preds, pStrs, sc)
+		est, ok := tbl.EstimateExactCardinality(r.Stats, r.Preds, pStrs, sc)
 		if !ok {
 			continue
 		}

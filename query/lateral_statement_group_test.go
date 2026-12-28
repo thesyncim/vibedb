@@ -434,7 +434,7 @@ func TestLateralMultiplyDecimalMatchesRepeatedExactAccumulation(t *testing.T) {
 			}
 			number.n = count
 			direct.dscale = scalarDisplayScale(value)
-			if err := lateralMultiplyDecimal(&number.sum, count, &direct.lease, &directBudget); err != nil {
+			if err := number.sum.multiplyLateralCount(count, &direct.lease, &directBudget); err != nil {
 				t.Fatal(err)
 			}
 			for i := 0; i < count; i++ {

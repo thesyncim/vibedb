@@ -94,7 +94,7 @@ type spillQuotaWriter struct {
 }
 
 func (w *spillQuotaWriter) Write(src []byte) (int, error) {
-	if err := cancellationError(w.cancel); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return 0, err
 	}
 	if w.limit >= 0 && int64(len(src)) > w.remaining {
@@ -145,7 +145,7 @@ func (s *spillManager) runWriter(f *os.File, size int) *bufio.Writer {
 }
 
 func (s *spillManager) create(pattern string) (*os.File, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return nil, err
 	}
 	f, err := os.CreateTemp(s.dir, pattern)
@@ -166,7 +166,7 @@ func (s *spillManager) unlink(path string) error {
 }
 
 func (s *spillManager) finish(f *os.File) (spillRun, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
 	}
@@ -178,7 +178,7 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 	if err != nil {
 		return spillRun{}, err
 	}
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	run := spillRun{path: f.Name(), size: info.Size()}
@@ -264,11 +264,11 @@ func (s *spillManager) cleanup() (*bytemap.Set, error) {
 }
 
 func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	slices.SortStableFunc(rows, p.compareFileRows)
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	f, err := s.create("vibejson-query-rows-*")
@@ -282,7 +282,7 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 	}
 	buf := make([]byte, 4, 4096)
 	for i := range rows {
-		if err := cancellationCheckpoint(s.cancel, i); err != nil {
+		if err := s.cancel.checkpoint(i); err != nil {
 			_ = f.Close()
 			return spillRun{}, err
 		}
@@ -306,7 +306,7 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 // abandoning the execution on a failure. Sorting a copy instead would cost one
 // allocation per spill for a frontier the caller is about to drop anyway.
 func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	if b := s.batch[s.phase]; b != nil && b.heap.order != nil {
@@ -314,7 +314,7 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	} else {
 		slices.SortFunc(groups, func(a, b fileGroup) int { return strings.Compare(a.key, b.key) })
 	}
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	if b := s.batch[s.phase]; b != nil && b.used < maxSpillFanIn {
@@ -332,7 +332,7 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	buf := make([]byte, 4, 4096)
 	var numScratch []byte
 	for i := range groups {
-		if err := cancellationCheckpoint(s.cancel, i); err != nil {
+		if err := s.cancel.checkpoint(i); err != nil {
 			_ = f.Close()
 			return spillRun{}, err
 		}

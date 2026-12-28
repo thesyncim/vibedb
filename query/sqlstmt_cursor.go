@@ -47,7 +47,7 @@ func NewTextCursor(header, text string) Cursor {
 
 // Next advances to the next surviving row, reporting false at the end.
 func (c *Cursor) Next() bool {
-	next, _ := c.nextWithCancel(nil)
+	next, _ := c.NextWithCancel(nil)
 	return next
 }
 
@@ -57,17 +57,11 @@ func (c *Cursor) Next() bool {
 // latency is bounded even when the query yields no visible rows. A nil flag is
 // the same allocation-free path as Next.
 func (c *Cursor) NextWithCancel(cancel *CancelFlag) (bool, error) {
-	return c.nextWithCancel(cancel)
-}
-
-// nextWithCancel is the shared implementation for public cursor consumers and
-// internal relation materializers.
-func (c *Cursor) nextWithCancel(cancel *CancelFlag) (bool, error) {
 	if c.res == nil || c.left == 0 {
 		c.cur = -1
 		return false, nil
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return false, err
 	}
 	// Without HAVING each physical row survives. Skip the entire offset
@@ -92,7 +86,7 @@ func (c *Cursor) nextWithCancel(cancel *CancelFlag) (bool, error) {
 	for c.row < c.res.RowCount {
 		row := c.row
 		c.row++
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return false, err
 		}
 		if !c.st.having.keep(c.res, row) {

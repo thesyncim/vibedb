@@ -154,9 +154,9 @@ func (p *plan) runGroupedMode(
 	prevAccs := len(gs.accs)
 
 	if rowCount == 0 {
-		clearGroupedTail(gs, 0, prevScalars, 0, prevAccs)
+		gs.clearTail(0, prevScalars, 0, prevAccs)
 		w.groups = w.groups[:0]
-		return prepareResult(dst, p, 0)
+		return dst.prepare(p, 0)
 	}
 
 	if cap(gs.scalars) == 0 {
@@ -175,7 +175,7 @@ func (p *plan) runGroupedMode(
 		groupCount, err = p.groupGeneralFrom(ctx, selected, dense, rowCount, 0, 0, gs, scalarStride, accStride, w)
 	}
 	if err != nil {
-		clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+		gs.clearTail(groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
 		w.groups = resize(w.groups, groupCount)
 		return err
 	}
@@ -184,7 +184,7 @@ func (p *plan) runGroupedMode(
 	// and those scalars carry raw bytes and strings borrowed from that run's
 	// documents. Clearing the tail releases those references while preserving
 	// the warmed flat slabs.
-	clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+	gs.clearTail(groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
 	w.groups = resize(w.groups, groupCount)
 	w.groupOrder = resize(w.groupOrder[:0], groupCount)
 	for i := range w.groupOrder {
@@ -206,7 +206,7 @@ func (p *plan) runGroupedMode(
 				return topErr
 			}
 		} else {
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return err
 			}
 			slices.SortStableFunc(w.groupOrder, func(a, b int) int {
@@ -215,7 +215,7 @@ func (p *plan) runGroupedMode(
 					gs.scalars[b*scalarStride:(b+1)*scalarStride],
 				)
 			})
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return err
 			}
 		}
@@ -223,11 +223,11 @@ func (p *plan) runGroupedMode(
 	if p.hasLimit && len(w.groupOrder) > p.limit {
 		w.groupOrder = w.groupOrder[:p.limit]
 	}
-	if err := prepareResult(dst, p, len(w.groupOrder)); err != nil {
+	if err := dst.prepare(p, len(w.groupOrder)); err != nil {
 		return err
 	}
 	for row, id := range w.groupOrder {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return err
 		}
 		accs := gs.accs[id*accStride : (id+1)*accStride]
@@ -250,7 +250,7 @@ func (p *plan) seedInternerFromGroups(
 ) error {
 	budget := w.activeHeapWorkBudget()
 	for gid := 0; gid < groupCount; gid++ {
-		if err := cancellationCheckpoint(w.cancel, gid); err != nil {
+		if err := w.cancel.checkpoint(gid); err != nil {
 			return err
 		}
 		scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
@@ -309,7 +309,7 @@ func (p *plan) groupSingleColumn(
 	// Consume leading NULLs before dispatching to the specialized non-null lane.
 	start := 0
 	for start < rowCount {
-		if err := cancellationCheckpoint(cancel, start); err != nil {
+		if err := cancel.checkpoint(start); err != nil {
 			return groupCount, err
 		}
 		row := start
@@ -380,7 +380,7 @@ func (p *plan) groupSingleInt64(
 
 	for at := start; at < rowCount; at++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return groupCount, err
 			}
 		}
@@ -476,7 +476,7 @@ func (p *plan) groupSingleString(
 
 	for at := start; at < rowCount; at++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return groupCount, err
 			}
 		}
@@ -590,7 +590,7 @@ func (p *plan) groupMultiInt64OrGeneral(
 	var vals [4]int64
 	for at := 0; at < rowCount; at++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return groupCount, err
 			}
 		}
@@ -697,7 +697,7 @@ func (p *plan) groupGeneralFrom(
 	aggBudget := &w.aggregateBudget
 	for at := start; at < rowCount; at++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return groupCount, err
 			}
 		}

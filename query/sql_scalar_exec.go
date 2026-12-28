@@ -79,7 +79,7 @@ func (r *statementScalar) execute(
 	// heap over dense/sparse/general groups).
 	if r.ordered != nil &&
 		exec.Workspace.consumeColumnarGroupOrdered(r.ordered.columnarGroupOrderPlan) {
-		if err := cancellationError(options.Cancel); err != nil {
+		if err := options.Cancel.err(); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
@@ -148,7 +148,7 @@ func (r *statementScalar) execute(
 			if s.hasLimit && len(sel) >= s.limit {
 				break
 			}
-			if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+			if err := options.Cancel.checkpoint(row); err != nil {
 				exec.Workspace.selected = sel
 				result.abortResult()
 				return Cursor{}, err
@@ -179,7 +179,7 @@ func (r *statementScalar) execute(
 		exec.Workspace.selected = sel
 		rows = len(sel)
 	} else {
-		if err := cancellationError(options.Cancel); err != nil {
+		if err := options.Cancel.err(); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
@@ -243,7 +243,7 @@ func (r *statementScalar) execute(
 		if hasPredicate {
 			row = sel[outRow]
 		}
-		if err := cancellationCheckpoint(options.Cancel, outRow); err != nil {
+		if err := options.Cancel.checkpoint(outRow); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
@@ -333,7 +333,7 @@ func (r *statementScalar) executeOrdered(
 		saturatedProduct(int64(len(ordered.order)), scalarValueEntryBytes),
 	)
 	for row := 0; row < inputRows; row++ {
-		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+		if err := options.Cancel.checkpoint(row); err != nil {
 			return Cursor{}, err
 		}
 		r.resetEvalArena()
@@ -409,7 +409,7 @@ func (r *statementScalar) executeOrdered(
 		})
 	}
 
-	if err := cancellationCheckpoint(options.Cancel, len(ordered.rows)); err != nil {
+	if err := options.Cancel.checkpoint(len(ordered.rows)); err != nil {
 		return Cursor{}, err
 	}
 	if len(ordered.order) != 0 && !ranked {
@@ -446,7 +446,7 @@ func (r *statementScalar) executeOrdered(
 			frame.intermediate.release(sortScratchBytes)
 		}
 	}
-	if err := cancellationCheckpoint(options.Cancel, len(ordered.rows)+1); err != nil {
+	if err := options.Cancel.checkpoint(len(ordered.rows) + 1); err != nil {
 		return Cursor{}, err
 	}
 
@@ -498,7 +498,7 @@ func (r *statementScalar) executeOrdered(
 
 	r.resultArena.reset()
 	for outRow := range selected {
-		if err := cancellationCheckpoint(options.Cancel, outRow); err != nil {
+		if err := options.Cancel.checkpoint(outRow); err != nil {
 			return Cursor{}, err
 		}
 		r.resetEvalArena()
@@ -537,7 +537,7 @@ func (r *statementScalar) executeOrdered(
 	for column := range r.outputs {
 		cells := resize(result.Columns[column].Cells, rows)
 		for row := 0; row < rows; row++ {
-			if err := cancellationCheckpoint(options.Cancel, operations); err != nil {
+			if err := options.Cancel.checkpoint(operations); err != nil {
 				return Cursor{}, err
 			}
 			operations++
@@ -546,13 +546,13 @@ func (r *statementScalar) executeOrdered(
 		result.Columns[column].Cells = cells
 		result.Columns[column].Header = s.names[column]
 	}
-	if err := cancellationError(options.Cancel); err != nil {
+	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	for column := len(r.outputs); column < len(result.Columns); column++ {
 		cells := result.Columns[column].Cells
 		for row := range cells {
-			if err := cancellationCheckpoint(options.Cancel, operations); err != nil {
+			if err := options.Cancel.checkpoint(operations); err != nil {
 				return Cursor{}, err
 			}
 			operations++
@@ -560,7 +560,7 @@ func (r *statementScalar) executeOrdered(
 		}
 		result.Columns[column] = ResultColumn{Cells: cells[:0]}
 	}
-	if err := cancellationError(options.Cancel); err != nil {
+	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	result.Columns = result.Columns[:len(r.outputs)]
@@ -575,7 +575,7 @@ func (r *statementScalar) publishEmptyOrdered(
 	intermediateResource string,
 	frame *statementFrame,
 ) (Cursor, error) {
-	if err := cancellationError(options.Cancel); err != nil {
+	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	rowLimit, byteLimit, err := normalizeResultBudget(options)
@@ -604,7 +604,7 @@ func (r *statementScalar) publishEmptyOrdered(
 	for column := range result.Columns {
 		cells := result.Columns[column].Cells
 		for row := range cells {
-			if err := cancellationCheckpoint(options.Cancel, operations); err != nil {
+			if err := options.Cancel.checkpoint(operations); err != nil {
 				return Cursor{}, err
 			}
 			operations++
@@ -615,7 +615,7 @@ func (r *statementScalar) publishEmptyOrdered(
 			result.Columns[column].Header = s.names[column]
 		}
 	}
-	if err := cancellationError(options.Cancel); err != nil {
+	if err := options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	result.Columns = result.Columns[:len(r.outputs)]
@@ -644,7 +644,7 @@ func (o *statementScalarOrdered) compare(left, right statementScalarOrderRow) in
 func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 	rows := len(o.rows)
 	if rows < 2 {
-		return cancellationCheckpoint(cancel, 0)
+		return cancel.checkpoint(0)
 	}
 	o.scratch = resize(o.scratch, rows)
 	source, target := o.rows, o.scratch
@@ -655,7 +655,7 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 			high := min(low+2*width, rows)
 			left, right, write := low, middle, low
 			for left < middle && right < high {
-				if err := cancellationCheckpoint(cancel, operations); err != nil {
+				if err := cancel.checkpoint(operations); err != nil {
 					return err
 				}
 				operations++
@@ -669,7 +669,7 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 				write++
 			}
 			for left < middle {
-				if err := cancellationCheckpoint(cancel, operations); err != nil {
+				if err := cancel.checkpoint(operations); err != nil {
 					return err
 				}
 				operations++
@@ -677,7 +677,7 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 				left, write = left+1, write+1
 			}
 			for right < high {
-				if err := cancellationCheckpoint(cancel, operations); err != nil {
+				if err := cancel.checkpoint(operations); err != nil {
 					return err
 				}
 				operations++
@@ -694,7 +694,7 @@ func (o *statementScalarOrdered) sort(cancel *CancelFlag) error {
 	}
 	if len(source) != 0 && &source[0] != &o.rows[0] {
 		for i := range source {
-			if err := cancellationCheckpoint(cancel, operations+i); err != nil {
+			if err := cancel.checkpoint(operations + i); err != nil {
 				return err
 			}
 			o.rows[i] = source[i]
@@ -720,7 +720,7 @@ func (o *statementScalarOrdered) orderLess(a, b scalarOrderEntry) bool {
 func (o *statementScalarOrdered) topK(cancel *CancelFlag, k int) error {
 	h := o.heap[:0]
 	for i, row := range o.rows {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		e := scalarOrderEntry{row: row, seq: i}
@@ -744,7 +744,7 @@ func (o *statementScalarOrdered) topK(cancel *CancelFlag, k int) error {
 	}
 	o.heap = h
 	for end := len(h) - 1; end > 0; end-- {
-		if err := cancellationCheckpoint(cancel, end); err != nil {
+		if err := cancel.checkpoint(end); err != nil {
 			return err
 		}
 		h[0], h[end] = h[end], h[0]

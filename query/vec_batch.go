@@ -293,8 +293,8 @@ func (c *VecStringCol) IsValid(i int) bool {
 	return i >= 0 && i < c.Len && (c.Valid[i>>6]&(uint64(1)<<uint(i&63))) != 0
 }
 
-// VecAddInt64 computes dst = a + b with NULL propagation.
-func VecAddInt64(dst, a, b *VecInt64Col) {
+// Add computes dst = a + b with NULL propagation.
+func (dst *VecInt64Col) Add(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecAddInt64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -303,8 +303,8 @@ func VecAddInt64(dst, a, b *VecInt64Col) {
 	}
 }
 
-// VecSubInt64 computes dst = a - b with NULL propagation.
-func VecSubInt64(dst, a, b *VecInt64Col) {
+// Sub computes dst = a - b with NULL propagation.
+func (dst *VecInt64Col) Sub(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecSubInt64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -313,8 +313,8 @@ func VecSubInt64(dst, a, b *VecInt64Col) {
 	}
 }
 
-// VecMulInt64 computes dst = a * b with NULL propagation.
-func VecMulInt64(dst, a, b *VecInt64Col) {
+// Mul computes dst = a * b with NULL propagation.
+func (dst *VecInt64Col) Mul(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecMulInt64Scalar(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -323,9 +323,9 @@ func VecMulInt64(dst, a, b *VecInt64Col) {
 	}
 }
 
-// VecDivInt64 computes dst = a / b with NULL propagation and div-by-zero /
+// Div computes dst = a / b with NULL propagation and div-by-zero /
 // MinInt64/-1 safety (clears validity bit instead of panicking).
-func VecDivInt64(dst, a, b *VecInt64Col) {
+func (dst *VecInt64Col) Div(a, b *VecInt64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	for w := 0; w < VecMaskWords; w++ {
@@ -342,8 +342,8 @@ func VecDivInt64(dst, a, b *VecInt64Col) {
 	}
 }
 
-// VecAddFloat64 computes dst = a + b with NULL propagation.
-func VecAddFloat64(dst, a, b *VecFloat64Col) {
+// Add computes dst = a + b with NULL propagation.
+func (dst *VecFloat64Col) Add(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecAddFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -352,8 +352,8 @@ func VecAddFloat64(dst, a, b *VecFloat64Col) {
 	}
 }
 
-// VecSubFloat64 computes dst = a - b with NULL propagation.
-func VecSubFloat64(dst, a, b *VecFloat64Col) {
+// Sub computes dst = a - b with NULL propagation.
+func (dst *VecFloat64Col) Sub(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecSubFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -362,8 +362,8 @@ func VecSubFloat64(dst, a, b *VecFloat64Col) {
 	}
 }
 
-// VecMulFloat64 computes dst = a * b with NULL propagation.
-func VecMulFloat64(dst, a, b *VecFloat64Col) {
+// Mul computes dst = a * b with NULL propagation.
+func (dst *VecFloat64Col) Mul(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecMulFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -372,8 +372,8 @@ func VecMulFloat64(dst, a, b *VecFloat64Col) {
 	}
 }
 
-// VecDivFloat64 computes dst = a / b with NULL propagation.
-func VecDivFloat64(dst, a, b *VecFloat64Col) {
+// Div computes dst = a / b with NULL propagation.
+func (dst *VecFloat64Col) Div(a, b *VecFloat64Col) {
 	n := min(a.Len, b.Len)
 	dst.Len = n
 	vecDivFloat64Impl(dst.Vals[:n], a.Vals[:n], b.Vals[:n])
@@ -382,8 +382,8 @@ func VecDivFloat64(dst, a, b *VecFloat64Col) {
 	}
 }
 
-// VecFilterInt64 writes a validity-masked selection bitmask for col <op> thresh.
-func VecFilterInt64(col *VecInt64Col, op VecCmpOp, thresh int64, out *VecSelection) {
+// Filter writes a validity-masked selection bitmask for col <op> thresh.
+func (col *VecInt64Col) Filter(op VecCmpOp, thresh int64, out *VecSelection) {
 	n := col.Len
 	if n == 0 {
 		out.Clear()
@@ -424,8 +424,8 @@ func VecFilterInt64(col *VecInt64Col, op VecCmpOp, thresh int64, out *VecSelecti
 	out.Count = -1
 }
 
-// VecFilterFloat64 writes a validity-masked selection bitmask for col <op> thresh.
-func VecFilterFloat64(col *VecFloat64Col, op VecCmpOp, thresh float64, out *VecSelection) {
+// Filter writes a validity-masked selection bitmask for col <op> thresh.
+func (col *VecFloat64Col) Filter(op VecCmpOp, thresh float64, out *VecSelection) {
 	n := col.Len
 	if n == 0 {
 		out.Clear()
@@ -473,8 +473,8 @@ func VecFilterFloat64(col *VecFloat64Col, op VecCmpOp, thresh float64, out *VecS
 	out.Count = -1
 }
 
-// VecFilterStringEq writes a validity-masked selection bitmask where col[i] == target.
-func VecFilterStringEq(col *VecStringCol, target []byte, out *VecSelection) {
+// FilterEq writes a validity-masked selection bitmask where col[i] == target.
+func (col *VecStringCol) FilterEq(target []byte, out *VecSelection) {
 	out.Clear()
 	n := col.Len
 	for i := 0; i < n; i++ {
@@ -486,8 +486,8 @@ func VecFilterStringEq(col *VecStringCol, target []byte, out *VecSelection) {
 	out.Count = -1
 }
 
-// VecSumInt64 sums non-null selected rows (or all non-null rows when sel == nil).
-func VecSumInt64(col *VecInt64Col, sel *VecSelection) (int64, int) {
+// Sum sums non-null selected rows (or all non-null rows when sel == nil).
+func (col *VecInt64Col) Sum(sel *VecSelection) (int64, int) {
 	n := col.Len
 	if n == 0 {
 		return 0, 0
@@ -542,8 +542,8 @@ func VecSumInt64(col *VecInt64Col, sel *VecSelection) (int64, int) {
 	return sum, cnt
 }
 
-// VecSumFloat64 sums non-null selected rows (or all non-null rows when sel == nil).
-func VecSumFloat64(col *VecFloat64Col, sel *VecSelection) (float64, int) {
+// Sum sums non-null selected rows (or all non-null rows when sel == nil).
+func (col *VecFloat64Col) Sum(sel *VecSelection) (float64, int) {
 	n := col.Len
 	if n == 0 {
 		return 0, 0

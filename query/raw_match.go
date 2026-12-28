@@ -430,7 +430,7 @@ func rawEqualsScalar(raw vibejson.RawValue, lit scalar, text *[]byte) bool {
 		return ok && filterterm.CompareValidatedJSONNumbers(value, lit.num) == 0
 	case kindString:
 		if value, ok := raw.StringBytes(); ok {
-			return equalBytesString(value, lit.sval)
+			return rawEqualString(value, lit.sval)
 		}
 		bytes := raw.Bytes()
 		if len(bytes) == 0 || bytes[0] != '"' {
@@ -441,21 +441,8 @@ func rawEqualsScalar(raw vibejson.RawValue, lit scalar, text *[]byte) bool {
 			return false
 		}
 		*text = decoded
-		return equalBytesString(decoded, lit.sval)
+		return rawEqualString(decoded, lit.sval)
 	default:
 		return false
 	}
-}
-
-func equalBytesString(value []byte, want string) bool {
-	if len(value) != len(want) {
-		return false
-	}
-	wantBytes := byteview.Bytes(want)
-	for i, b := range value {
-		if b != wantBytes[i] {
-			return false
-		}
-	}
-	return true
 }

@@ -311,8 +311,8 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 			Limit:              20,
 		},
 	}
-	InstallLiveComplexBinding(&eFast, b)
-	fastRows, err := ExecuteLiveSemiJoinTopK(&eFast)
+	eFast.InstallLiveComplexBinding(b)
+	fastRows, err := eFast.ExecuteLiveSemiJoinTopK()
 	if err != nil {
 		t.Fatalf("ExecuteLiveSemiJoinTopK: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 			t.Fatalf("p2 row %d id mismatch: fast=%d generic=%d", i, fastRows[i].EntityID, wantIDs[i])
 		}
 	}
-	infoP2, ok := LiveComplexExplain(&eFast)
+	infoP2, ok := eFast.LiveComplexExplain()
 	if !ok || infoP2.FastPath != LiveComplexFastPathSemiJoinTopK || infoP2.Engine != ExplainEngineLateMat {
 		t.Fatalf("unexpected p2 EXPLAIN info: ok=%v info=%+v", ok, infoP2)
 	}
@@ -334,7 +334,7 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 	}
 
 	// Verify live plan.runSnapshotInto hook intercepts when opted in and returns identical rows.
-	EnableLiveComplexSnapshotHook(&eFast, true)
+	eFast.EnableLiveComplexSnapshotHook(true)
 	curHook, err := stmtBase.RunInto(&eFast, src, nil)
 	if err != nil {
 		t.Fatalf("hooked p2 RunInto: %v", err)
@@ -398,7 +398,7 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 	b.LateralOuter = outer
 	b.LateralEnabled = true
 
-	_, gotLeft, ok := ExecuteLiveLateralPK(&eFast)
+	_, gotLeft, ok := eFast.ExecuteLiveLateralPK()
 	if !ok {
 		t.Fatal("ExecuteLiveLateralPK LEFT returned ok=false")
 	}
@@ -406,7 +406,7 @@ func TestLiveComplexParityAndExplainAndSnapshotHook(t *testing.T) {
 	if !slices.Equal(gotLeft, wantLeft) {
 		t.Fatalf("LEFT LATERAL parity mismatch:\n  got =%+v\n  want=%+v", gotLeft[:min(5, len(gotLeft))], wantLeft[:min(5, len(wantLeft))])
 	}
-	infoP3, ok := LiveComplexExplain(&eFast)
+	infoP3, ok := eFast.LiveComplexExplain()
 	if !ok || infoP3.FastPath != LiveComplexFastPathLateralPKLeft || infoP3.Engine != ExplainEngineDirectPoint {
 		t.Fatalf("unexpected p3 EXPLAIN info: ok=%v info=%+v", ok, infoP3)
 	}
@@ -437,7 +437,7 @@ func TestLiveComplexDispatchZeroAllocs(t *testing.T) {
 		outer[i] = LateralPKOuterRow{EntityID: int64((i*7)%2000 + 1), OuterTag: int64(i)}
 	}
 	var e Exec
-	InstallLiveComplexBinding(&e, &LiveComplexBinding{
+	e.InstallLiveComplexBinding(&LiveComplexBinding{
 		Entities:    entities,
 		Memberships: memIdx,
 		AccountID:   42,
@@ -457,19 +457,19 @@ func TestLiveComplexDispatchZeroAllocs(t *testing.T) {
 		LateralEnabled: true,
 	})
 	// Warm all paths.
-	_, _ = ExecuteLiveSemiJoinTopK(&e)
-	_, _, _ = ExecuteLiveLateralPK(&e)
+	_, _ = e.ExecuteLiveSemiJoinTopK()
+	_, _, _ = e.ExecuteLiveLateralPK()
 	var expBuf [256]byte
-	info, _ := LiveComplexExplain(&e)
+	info, _ := e.LiveComplexExplain()
 
 	allocsP2 := alloctest.PerRun(200, func() {
-		_, _ = ExecuteLiveSemiJoinTopK(&e)
+		_, _ = e.ExecuteLiveSemiJoinTopK()
 	})
 	if allocsP2 != 0 {
 		t.Fatalf("expected 0 allocs/run warm on ExecuteLiveSemiJoinTopK, got %.2f", allocsP2)
 	}
 	allocsP3 := alloctest.PerRun(200, func() {
-		_, _, _ = ExecuteLiveLateralPK(&e)
+		_, _, _ = e.ExecuteLiveLateralPK()
 	})
 	if allocsP3 != 0 {
 		t.Fatalf("expected 0 allocs/run warm on ExecuteLiveLateralPK, got %.2f", allocsP3)
@@ -575,8 +575,8 @@ func BenchmarkLiveComplexSQLDispatch(b *testing.B) {
 
 	b.Run("p2_live_hook_q2", func(b *testing.B) {
 		var e Exec
-		InstallLiveComplexBinding(&e, bind)
-		EnableLiveComplexSnapshotHook(&e, true)
+		e.InstallLiveComplexBinding(bind)
+		e.EnableLiveComplexSnapshotHook(true)
 		cur, err := stmt.RunInto(&e, src, nil)
 		if err != nil {
 			b.Fatal(err)
@@ -597,12 +597,12 @@ func BenchmarkLiveComplexSQLDispatch(b *testing.B) {
 
 	b.Run("p2_direct_q2_kernel", func(b *testing.B) {
 		var e Exec
-		InstallLiveComplexBinding(&e, bind)
-		_, _ = ExecuteLiveSemiJoinTopK(&e)
+		e.InstallLiveComplexBinding(bind)
+		_, _ = e.ExecuteLiveSemiJoinTopK()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			_, _ = ExecuteLiveSemiJoinTopK(&e)
+			_, _ = e.ExecuteLiveSemiJoinTopK()
 		}
 	})
 
@@ -631,12 +631,12 @@ func BenchmarkLiveComplexSQLDispatch(b *testing.B) {
 
 	b.Run("p3_left_live_q3_kernel", func(b *testing.B) {
 		var e Exec
-		InstallLiveComplexBinding(&e, bind)
-		_, _, _ = ExecuteLiveLateralPK(&e)
+		e.InstallLiveComplexBinding(bind)
+		_, _, _ = e.ExecuteLiveLateralPK()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			_, _, _ = ExecuteLiveLateralPK(&e)
+			_, _, _ = e.ExecuteLiveLateralPK()
 		}
 	})
 }

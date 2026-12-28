@@ -251,9 +251,9 @@ func (s *ExplainEngineStats) AppendSummary(dst []byte) []byte {
 	return dst
 }
 
-// resolveExplainEngine returns the explicit engine recorded on EngineStats, or
+// resolveEngine returns the explicit engine recorded on EngineStats, or
 // derives the truthful engine name from ExecStats and ActualAccessPath.
-func resolveExplainEngine(analysis *ExplainAnalysis) ExplainEngine {
+func (analysis *ExplainAnalysis) resolveEngine() ExplainEngine {
 	if analysis == nil {
 		return ExplainEngineUnknown
 	}
@@ -276,7 +276,7 @@ func resolveExplainEngine(analysis *ExplainAnalysis) ExplainEngine {
 
 // predictExplainEngine predicts the logical engine label for plain EXPLAIN
 // from immutable plan and catalog metadata without executing the query.
-func predictExplainEngine(sourcePlan *plan, options ExplainOptions) ExplainEngine {
+func (sourcePlan *plan) predictExplainEngine(options ExplainOptions) ExplainEngine {
 	if options.PrimaryPoint {
 		return ExplainEngineDirectPoint
 	}
@@ -304,7 +304,7 @@ func FormatExplainBuffersText(analysis ExplainAnalysis) string {
 		es = *analysis.EngineStats
 	}
 	if es.Engine == ExplainEngineUnknown {
-		es.Engine = resolveExplainEngine(&analysis)
+		es.Engine = analysis.resolveEngine()
 	}
 	if es.ZonemapSkippedLeaves == 0 && analysis.Stats.DataSkippedStripes > 0 {
 		es.ZonemapSkippedLeaves = analysis.Stats.DataSkippedStripes

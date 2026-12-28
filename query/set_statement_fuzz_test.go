@@ -301,8 +301,7 @@ func decodeSetStatementFuzzScenario(data []byte) (*setStatementFuzzScenario, err
 
 type setStatementFuzzRow []byte
 
-func setStatementFuzzSelection(
-	runner *setStatementFuzzRunner,
+func (runner *setStatementFuzzRunner) selection(
 	arg any,
 ) []setStatementFuzzRow {
 	start, rows, err := runner.selected([]any{arg})
@@ -316,17 +315,14 @@ func setStatementFuzzSelection(
 	return selected
 }
 
-func setStatementFuzzOracle(
-	scenario *setStatementFuzzScenario,
+func (scenario *setStatementFuzzScenario) oracle(
 	args []any,
 ) []setStatementFuzzRow {
 	results := make([][]setStatementFuzzRow, len(scenario.plan.Nodes))
 	for index, node := range scenario.plan.Nodes {
 		if node.Kind == SetTreeLeafNode {
 			leaf := scenario.desc.leaves[node.Source]
-			results[index] = setStatementFuzzSelection(
-				scenario.runners[node.Source], args[leaf.paramBase],
-			)
+			results[index] = scenario.runners[node.Source].selection(args[leaf.paramBase])
 			continue
 		}
 		results[index] = setStatementFuzzBinary(
@@ -536,7 +532,7 @@ func runSetStatementFuzzSuccess(
 	}
 	assertSetStatementFuzzResult(
 		t, &parent.Result, scenario.desc.Columns(),
-		setStatementFuzzOracle(scenario, scenario.args),
+		scenario.oracle(scenario.args),
 	)
 }
 

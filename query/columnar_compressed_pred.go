@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func mergeCompressedSel(sc *CompressedExecScratch, matched []uint32, hasSel bool) bool {
+func (sc *CompressedExecScratch) mergeSelection(matched []uint32, hasSel bool) bool {
 	sc.predSel = matched
 	if !hasSel {
 		sc.sel = append(sc.sel[:0], matched...)
@@ -250,7 +250,7 @@ func evalCompressedPreds(
 			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
 				// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
-				hasSel = mergeCompressedSel(sc, matched, hasSel)
+				hasSel = sc.mergeSelection(matched, hasSel)
 				residual = append(residual, *p)
 				if len(sc.sel) == 0 {
 					sc.residual = residual
@@ -289,7 +289,7 @@ func evalCompressedPreds(
 				)
 			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
-				hasSel = mergeCompressedSel(sc, matched, hasSel)
+				hasSel = sc.mergeSelection(matched, hasSel)
 				residual = append(residual, *p)
 				if len(sc.sel) == 0 {
 					sc.residual = residual
@@ -327,7 +327,7 @@ func evalCompressedPreds(
 			residual = append(residual, *p)
 			continue
 		}
-		hasSel = mergeCompressedSel(sc, matched, hasSel)
+		hasSel = sc.mergeSelection(matched, hasSel)
 		if len(sc.sel) == 0 {
 			sc.residual = residual
 			return sc.sel, true, residual, nil
@@ -454,7 +454,7 @@ func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []Compress
 // from a compiled query plan into CompressedPredicate descriptors for WSK1/VTT1
 // block skip pruning and Lane 1 zero-decompression stripe operators.
 // hasUnhandled is true whenever any part of where still requires exact row-level
-// evaluation via evalColumnarPredicate after compressed pre-filtering.
+// evaluation via compiledPredicate.evalColumnar after compressed pre-filtering.
 // alwaysFalse is true when conjunctive bounds are provably contradictory.
 func extractCompressedPredicates(
 	dst []CompressedPredicate,

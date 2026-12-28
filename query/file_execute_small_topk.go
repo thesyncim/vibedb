@@ -380,7 +380,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	// sound keyset OR upper/lower bounds from candidates_mask.go).
 	var idxSpan store.IndexRange
 	if bestPrefixLen < int(indexes[bestIdxPos].ColumnCount) {
-		if sp, ok := findRangeBoundsNoAlloc(p.where, indexes[bestIdxPos].Columns[bestPrefixLen], p.valuePaths, &e.Workspace); ok {
+		if sp, ok := p.where.findRangeBoundsNoAlloc(indexes[bestIdxPos].Columns[bestPrefixLen], p.valuePaths, &e.Workspace); ok {
 			idxSpan = sp
 		}
 	}
@@ -406,7 +406,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		clear(isConst)
 		clear(constVals)
 		for i, vp := range p.valuePaths {
-			needRaw := predicateNeedsRaw(p.where, i)
+			needRaw := p.where.needsRaw(i)
 			valRaw[i] = needRaw
 			// Columns proven equal to a constant by the matched exact index
 			// prefix do not need to be decoded from each compact primary leaf.
@@ -455,7 +455,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 			orderKeyCols[ki] = -1
 			for j := range p.order {
 				if indexes[bestIdxPos].Columns[bestPrefixLen+j] == "/"+kname &&
-					topKPathHasStringCmp(p.where, p.valuePaths, "/"+kname) {
+					p.where.topKPathHasStringCmp(p.valuePaths, "/"+kname) {
 					orderKeyCols[ki] = j
 					break
 				}
@@ -492,7 +492,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	s.topKOutText = s.topKOutText[:0]
 	directResult := p.limit > 0 && p.limit <= 1024
 	if directResult {
-		if err := prepareResult(&e.Result, p, p.limit); err != nil {
+		if err := e.Result.prepare(p, p.limit); err != nil {
 			return Result{}, ExecStats{}, true, err
 		}
 	}
@@ -624,7 +624,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	}
 	if !res.Supported {
 		if directResult {
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 		}
 		return Result{}, ExecStats{}, false, nil
 	}
@@ -639,7 +639,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		}
 		e.Result.RowCount = outRows
 	} else {
-		if err := prepareResult(&e.Result, p, outRows); err != nil {
+		if err := e.Result.prepare(p, outRows); err != nil {
 			return Result{}, ExecStats{}, true, err
 		}
 		// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
@@ -677,11 +677,11 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	stats.CandidateChunks = res.PrimaryBuckets
 	stats.Batches = 1
 	stats.PeakBatchRows = 1
-	return e.Result, stats, true, s.work.checkCanceled()
+	return e.Result, stats, true, s.work.cancel.err()
 }
 
 func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.CompactPointValue) (bool, error) {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return false, err
 	}
 	if s.span != nil && !s.span.kept(key) {
@@ -755,7 +755,7 @@ func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.Compac
 	return true, nil
 }
 
-func topKPathHasStringCmp(pred *compiledPredicate, paths []compiledPath, indexPath string) bool {
+func (pred *compiledPredicate) topKPathHasStringCmp(paths []compiledPath, indexPath string) bool {
 	if pred == nil {
 		return false
 	}
@@ -765,7 +765,7 @@ func topKPathHasStringCmp(pred *compiledPredicate, paths []compiledPath, indexPa
 			paths[pred.col].indexPath() == indexPath
 	case predAnd, predOr:
 		for _, k := range pred.kids {
-			if topKPathHasStringCmp(k, paths, indexPath) {
+			if k.topKPathHasStringCmp(paths, indexPath) {
 				return true
 			}
 		}
@@ -812,8 +812,7 @@ func (rb *rangeBoundVal) mergeUpper(cand *compiledPredicate, val scalar, inc boo
 	}
 }
 
-func collectRangeBoundsVal(
-	p *compiledPredicate,
+func (p *compiledPredicate) collectRangeBoundsVal(
 	path string,
 	paths []compiledPath,
 	w *Workspace,
@@ -830,7 +829,7 @@ func collectRangeBoundsVal(
 	switch p.kind {
 	case predAnd:
 		for _, kid := range p.kids {
-			krb, ok := collectRangeBoundsVal(kid, path, paths, w, allowEq, depth+1)
+			krb, ok := kid.collectRangeBoundsVal(path, paths, w, allowEq, depth+1)
 			if !ok {
 				return rangeBoundVal{}, false
 			}
@@ -845,7 +844,7 @@ func collectRangeBoundsVal(
 	case predOr:
 		if len(p.kids) < 2 {
 			if len(p.kids) == 1 {
-				return collectRangeBoundsVal(p.kids[0], path, paths, w, allowEq, depth+1)
+				return p.kids[0].collectRangeBoundsVal(path, paths, w, allowEq, depth+1)
 			}
 			return rb, true
 		}
@@ -856,7 +855,7 @@ func collectRangeBoundsVal(
 			hasLo, hasHi     = true, true
 		)
 		for _, kid := range p.kids {
-			krb, ok := collectRangeBoundsVal(kid, path, paths, w, true, depth+1)
+			krb, ok := kid.collectRangeBoundsVal(path, paths, w, true, depth+1)
 			if !ok {
 				return rangeBoundVal{}, false
 			}
@@ -929,13 +928,12 @@ func collectRangeBoundsVal(
 	}
 }
 
-func findRangeBoundsNoAlloc(
-	p *compiledPredicate,
+func (p *compiledPredicate) findRangeBoundsNoAlloc(
 	path string,
 	paths []compiledPath,
 	w *Workspace,
 ) (store.IndexRange, bool) {
-	rb, ok := collectRangeBoundsVal(p, path, paths, w, false, 0)
+	rb, ok := p.collectRangeBoundsVal(path, paths, w, false, 0)
 	if !ok {
 		return p.findRangeBounds(path, paths, w)
 	}
@@ -1227,7 +1225,7 @@ func (s *fileSmallScan) evalOrderedTopKRow(p *plan, vals []storeio.CompactPointV
 }
 
 func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (bool, error) {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return false, err
 	}
 	if s.span != nil && !s.span.kept(key) {

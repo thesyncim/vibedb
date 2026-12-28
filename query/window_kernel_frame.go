@@ -114,14 +114,14 @@ func (e *windowExecutor) buildWindowNonNull(
 ) error {
 	e.nonNull = e.nonNull[:0]
 	for position := 0; position < end-start; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		if input.kindAt(column, e.order[start+position]) != kindNull {
 			e.nonNull = append(e.nonNull, position)
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func windowLowerBound(positions []int, target int) int {
@@ -276,7 +276,7 @@ func (e *windowExecutor) resolveWindowFrameSelection(
 		selection.skipLo, selection.skipHi = hi, hi
 		selection.keep = -1
 	}
-	return selection, cancellationError(cancel)
+	return selection, cancel.err()
 }
 
 func advanceWindowGroup(groups []int, position int, group *int) {
@@ -307,7 +307,7 @@ func (e *windowExecutor) resolveWindowRange(
 	if hi < lo {
 		hi = lo
 	}
-	return lo, hi, cancellationError(cancel)
+	return lo, hi, cancel.err()
 }
 
 func (e *windowExecutor) resolveWindowRangeBound(
@@ -350,7 +350,7 @@ func (e *windowExecutor) resolveWindowRangeBound(
 	}
 	lo, hi := 0, rows
 	for lo < hi {
-		if err := cancellationCheckpoint(cancel, lo); err != nil {
+		if err := cancel.checkpoint(lo); err != nil {
 			return 0, err
 		}
 		middle := lo + (hi-lo)/2
@@ -370,7 +370,7 @@ func (e *windowExecutor) resolveWindowRangeBound(
 			hi = middle
 		}
 	}
-	return lo, cancellationError(cancel)
+	return lo, cancel.err()
 }
 
 func (e *windowExecutor) windowRangeTarget(
@@ -507,7 +507,7 @@ func (e *windowExecutor) setWideWindowRangeTarget(
 		var ok bool
 		shift, ok = boundedBigShift(&s.tmp, e.aggregateBudget.limit)
 		if !ok {
-			return budgetError(&e.aggregateBudget, math.MaxInt64)
+			return e.aggregateBudget.budgetError(math.MaxInt64)
 		}
 	}
 	predicted := saturatedBytes(int64(max(currentDigits, offsetDigits)), shift)
@@ -539,13 +539,13 @@ func (e *windowExecutor) setWideWindowRangeTarget(
 	if s.coeff.Sign() == 0 {
 		s.scale.SetInt64(0)
 		s.digits = 1
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	if predicted > int64(math.MaxInt) {
 		return errWindowSize
 	}
 	s.digits = int(predicted)
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) compareWideWindowRangeTarget(
@@ -589,7 +589,7 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 		var ok bool
 		shift, ok = boundedBigShift(&c.tmp, e.aggregateBudget.limit)
 		if !ok {
-			return 0, budgetError(&e.aggregateBudget, math.MaxInt64)
+			return 0, e.aggregateBudget.budgetError(math.MaxInt64)
 		}
 	}
 	predicted := saturatedBytes(int64(max(digits, e.rangeTarget.digits)), shift)
@@ -624,7 +624,7 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 	if key.descending {
 		result = -result
 	}
-	return result, cancellationError(cancel)
+	return result, cancel.err()
 }
 
 func setWindowBigDecimal(
@@ -636,11 +636,11 @@ func setWindowBigDecimal(
 	coefficient.SetInt64(0)
 	scale.SetInt64(0)
 	if value.Zero {
-		return 1, cancellationError(cancel)
+		return 1, cancel.err()
 	}
 	digits := len(value.IntDigits) + len(value.FracDigits)
 	for at := 0; at < digits; at++ {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
 		digit, _ := filterterm.SignificantDigit(value, at)
@@ -655,7 +655,7 @@ func setWindowBigDecimal(
 		scale.SetInt64(value.Weight.Compact)
 	} else {
 		for at, count := 0, filterterm.WeightLen(&value.Weight); at < count; at++ {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return 0, err
 			}
 			scale.Mul(scale, aggregateBigTen)
@@ -668,7 +668,7 @@ func setWindowBigDecimal(
 	}
 	scratch.SetInt64(int64(digits - 1))
 	scale.Sub(scale, scratch)
-	return digits, cancellationError(cancel)
+	return digits, cancel.err()
 }
 
 func multiplyWindowPow10(
@@ -681,7 +681,7 @@ func multiplyWindowPow10(
 	const chunk = int64(1_000_000_000_000_000_000)
 	scratch.SetInt64(chunk)
 	for at := int64(0); shift >= chunkDigits; at++ {
-		if err := cancellationCheckpoint(cancel, int(at)); err != nil {
+		if err := cancel.checkpoint(int(at)); err != nil {
 			return err
 		}
 		value.Mul(value, scratch)
@@ -695,7 +695,7 @@ func multiplyWindowPow10(
 		scratch.SetInt64(power)
 		value.Mul(value, scratch)
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func resolveWindowFrameAt(
@@ -780,7 +780,7 @@ func (e *windowExecutor) buildWindowGroups(
 	e.groups = e.groups[:0]
 	e.groups = append(e.groups, 0)
 	for position := start + 1; position < end; position++ {
-		if err := cancellationCheckpoint(cancel, position-start); err != nil {
+		if err := cancel.checkpoint(position - start); err != nil {
 			return err
 		}
 		peer, err := windowPeers(
@@ -794,7 +794,7 @@ func (e *windowExecutor) buildWindowGroups(
 		}
 	}
 	e.groups = append(e.groups, end-start)
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func resolveWindowStart(bound windowFrameBound, position, rows int) int {

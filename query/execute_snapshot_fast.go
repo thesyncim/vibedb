@@ -19,14 +19,14 @@ import (
 // are float64 and therefore deliberately ineligible for SQL's exact-decimal
 // SUM/AVG/MIN/MAX semantics.
 func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	if p.where != nil || p.grouped || !p.singleRow {
 		return false, nil
 	}
 	if p.hasLimit && p.limit == 0 {
-		return true, prepareResult(dst, p, 0)
+		return true, dst.prepare(p, 0)
 	}
 	for _, col := range p.columns {
 		if col.agg != aggCount || col.value >= 0 {
@@ -44,7 +44,7 @@ func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, 
 	if p.hasLimit && p.limit == 0 {
 		rows = 0
 	}
-	if err := prepareResult(dst, p, rows); err != nil {
+	if err := dst.prepare(p, rows); err != nil {
 		return true, err
 	}
 	if rows != 0 {
@@ -56,7 +56,7 @@ func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, 
 }
 
 func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot store.Snapshot, w *Workspace, tableStats planner.TableStatistic) (bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	if p.where == nil || p.grouped || !p.singleRow {
@@ -76,7 +76,7 @@ func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot stor
 	}
 	count := 0
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return true, err
 		}
 		count += bits.OnesCount64(mask.Bits)
@@ -90,7 +90,7 @@ func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot stor
 	if p.hasLimit && p.limit == 0 {
 		rows = 0
 	}
-	if err := prepareResult(dst, p, rows); err != nil {
+	if err := dst.prepare(p, rows); err != nil {
 		return true, err
 	}
 	if rows != 0 {
@@ -106,7 +106,7 @@ func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot stor
 // routed field extractor; comparing its raw cells directly avoids the second
 // full-row classification pass and the predicate evaluator.
 func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	path, lit, ok := p.scalarCountPath()
@@ -114,7 +114,7 @@ func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot
 		return false, nil
 	}
 	if p.hasLimit && p.limit == 0 {
-		return true, prepareResult(dst, p, 0)
+		return true, dst.prepare(p, 0)
 	}
 	if err := w.activeHeapWorkBudget().admitRows(
 		p, snapshot.Len(), heapWorkSnapshot, 1,
@@ -125,13 +125,13 @@ func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot
 	w.raws[0] = snapshot.AppendField(
 		w.raws[0][:0], path.name, &w.ctx.cache,
 	)
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	w.text = w.text[:0]
 	count := 0
 	for row, raw := range w.raws[0] {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return true, err
 		}
 		if rawEqualsScalar(raw, lit, &w.text) {
@@ -143,7 +143,7 @@ func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot
 	for i := range w.accs {
 		w.accs[i].count = count
 	}
-	if err := prepareResult(dst, p, 1); err != nil {
+	if err := dst.prepare(p, 1); err != nil {
 		return true, err
 	}
 	if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
@@ -157,7 +157,7 @@ func (p *plan) runDirectSnapshotScalarCount(dst *Result, snapshot store.Snapshot
 // posting bound; an available posting remains the cheaper path and preserves
 // the existing sparse execution strategy.
 func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, w *Workspace) (bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	path, lit, ok := p.scalarCountPath()
@@ -165,7 +165,7 @@ func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, 
 		return false, nil
 	}
 	if p.hasLimit && p.limit == 0 {
-		return true, prepareResult(dst, p, 0)
+		return true, dst.prepare(p, 0)
 	}
 	if err := w.activeHeapWorkBudget().admitRows(
 		p, segment.Len(), heapWorkSegment, 1,
@@ -174,13 +174,13 @@ func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, 
 	}
 	w.raws = resize(w.raws, 1)
 	w.raws[0] = w.ctx.cache.AppendField(w.raws[0][:0], segment, path.name)
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	w.text = w.text[:0]
 	count := 0
 	for row, raw := range w.raws[0] {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return true, err
 		}
 		if rawEqualsScalar(raw, lit, &w.text) {
@@ -192,7 +192,7 @@ func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, 
 	for i := range w.accs {
 		w.accs[i].count = count
 	}
-	if err := prepareResult(dst, p, 1); err != nil {
+	if err := dst.prepare(p, 1); err != nil {
 		return true, err
 	}
 	if err := p.fillAggregateCells(dst, 0, w.accs, nil, w); err != nil {
@@ -205,7 +205,7 @@ func (p *plan) runDirectSegmentScalarCount(dst *Result, segment *store.Segment, 
 // one borrowed field gather and one pointer-free dense-ID table. Missing and
 // null form one group. Other value kinds decline to the generic executor.
 func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	if p.where != nil || !p.grouped || len(p.groupCols) != 1 || len(p.columns) != 2 {
@@ -245,7 +245,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 	// query over the same documents in a Segment succeeds.
 	w.raws = resize(w.raws, 1)
 	raws := snapshot.AppendField(w.raws[0][:0], path.name, &w.ctx.cache)
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 	w.raws[0] = raws
@@ -256,8 +256,8 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 	prevAccs := len(gs.accs)
 	groupCount := 0
 	for at, raw := range raws {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
-			clearGroupedTail(gs, groupCount, prevScalars, groupCount*accStride, prevAccs)
+		if err := w.cancel.checkpoint(at); err != nil {
+			gs.clearTail(groupCount, prevScalars, groupCount*accStride, prevAccs)
 			w.groups = w.groups[:groupCount]
 			return true, err
 		}
@@ -270,7 +270,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 			value = scalar{kind: kindNull, raw: raw.Bytes()}
 			hash = 0x9e3779b9
 		} else {
-			clearGroupedTail(gs, 0, max(prevScalars, groupCount), 0, max(prevAccs, groupCount*accStride))
+			gs.clearTail(0, max(prevScalars, groupCount), 0, max(prevAccs, groupCount*accStride))
 			w.groups = w.groups[:0]
 			return false, nil
 		}
@@ -288,7 +288,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 		gs.accs[id*accStride+countColumn].count++
 	}
 
-	clearGroupedTail(gs, groupCount, prevScalars, groupCount*accStride, prevAccs)
+	gs.clearTail(groupCount, prevScalars, groupCount*accStride, prevAccs)
 	w.groups = w.groups[:groupCount]
 	w.groupOrder = resize(w.groupOrder[:0], groupCount)
 	for i := range w.groupOrder {
@@ -307,13 +307,13 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 				return true, topErr
 			}
 		} else {
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return true, err
 			}
 			slices.SortStableFunc(w.groupOrder, func(a, b int) int {
 				return p.compareGroups(gs.scalars[a:a+1], gs.scalars[b:b+1])
 			})
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return true, err
 			}
 		}
@@ -321,11 +321,11 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 	if p.hasLimit && len(w.groupOrder) > p.limit {
 		w.groupOrder = w.groupOrder[:p.limit]
 	}
-	if err := prepareResult(dst, p, len(w.groupOrder)); err != nil {
+	if err := dst.prepare(p, len(w.groupOrder)); err != nil {
 		return true, err
 	}
 	for row, id := range w.groupOrder {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return true, err
 		}
 		accs := gs.accs[id*accStride : (id+1)*accStride]

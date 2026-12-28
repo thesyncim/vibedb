@@ -42,7 +42,7 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 		innerEqs = st.stagePlans[stageIdx].leftOnEqs
 	}
 
-	match, matched := matchStageJoinIndex(stage, st.indexesBuf, innerEqs)
+	match, matched := stage.matchJoinIndex(st.indexesBuf, innerEqs)
 	if !matched {
 		return false, 0, 0, 0, nil
 	}
@@ -191,7 +191,7 @@ func (j *statementRelationJoin) runStageINLJ(
 	frame *statementFrame,
 ) (charge int64, pairs int, probes uint64, err error) {
 	cancel := options.Cancel
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, 0, 0, err
 	}
 	pairLimit, err := normalizeJoinPairBytes(options)
@@ -257,7 +257,7 @@ func (j *statementRelationJoin) runStageINLJ(
 	if constNull {
 		if isLeft {
 			for lrow := 0; lrow < left.rows; lrow++ {
-				if err := cancellationCheckpoint(cancel, lrow); err != nil {
+				if err := cancel.checkpoint(lrow); err != nil {
 					out.reset()
 					frame.intermediate.release(charge)
 					return 0, 0, 0, err
@@ -384,7 +384,7 @@ func (j *statementRelationJoin) runStageINLJ(
 
 	for lrow := 0; lrow < left.rows; lrow++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, lrow); err != nil {
+			if err := cancel.checkpoint(lrow); err != nil {
 				out.reset()
 				frame.intermediate.release(charge)
 				return 0, 0, probes, err
@@ -395,7 +395,7 @@ func (j *statementRelationJoin) runStageINLJ(
 		j.probeText = j.probeText[:0]
 		allKnown := true
 		for k := range stage.keys {
-			val, keyErr := relationJoinPathScalar(left, lrow, stage.keys[k].left, &j.probeText)
+			val, keyErr := left.joinPathScalar(lrow, stage.keys[k].left, &j.probeText)
 			if keyErr != nil {
 				out.reset()
 				frame.intermediate.release(charge)
@@ -617,7 +617,7 @@ func (j *statementRelationJoin) runStageINLJ(
 
 	out.rows = pairs
 	out.plannedData = out.dataLen
-	return charge, pairs, probes, cancellationError(cancel)
+	return charge, pairs, probes, cancel.err()
 }
 
 func (j *statementRelationJoin) emitStageINLJPair(
@@ -640,7 +640,7 @@ func (j *statementRelationJoin) emitStageINLJPair(
 	if pairErr != nil {
 		return pairs, pairErr
 	}
-	if err := reserveSpoolBytes(frame, "index nested-loop join relation", charge, rowCellBytes); err != nil {
+	if err := frame.reserveSpoolBytes("index nested-loop join relation", charge, rowCellBytes); err != nil {
 		return pairs, err
 	}
 	var rightCell spoolCell
@@ -729,7 +729,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 	}
 	st := j.ensureINLJ()
 	st.indexesBuf = prober.AppendJoinIndexes(st.indexesBuf[:0])
-	match, matched := matchRightStageLeftIndex(stage, st.indexesBuf)
+	match, matched := stage.matchLeftIndex(st.indexesBuf)
 	if !matched {
 		return false, 0, 0, 0, nil
 	}
@@ -743,7 +743,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 	}
 
 	cancel := parent.Options.Cancel
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return true, 0, 0, 0, err
 	}
 	pairLimit, err := normalizeJoinPairBytes(parent.Options)
@@ -782,7 +782,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 
 	for rrow := 0; rrow < right.rows; rrow++ {
 		if cancel != nil {
-			if err := cancellationCheckpoint(cancel, rrow); err != nil {
+			if err := cancel.checkpoint(rrow); err != nil {
 				out.reset()
 				frame.intermediate.release(charge)
 				return true, 0, 0, probes, err
@@ -791,7 +791,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 		j.probeText = j.probeText[:0]
 		allKnown := true
 		for k := range stage.keys {
-			val, keyErr := relationJoinPathScalar(right, rrow, stage.keys[k].right, &j.probeText)
+			val, keyErr := right.joinPathScalar(rrow, stage.keys[k].right, &j.probeText)
 			if keyErr != nil {
 				out.reset()
 				frame.intermediate.release(charge)
@@ -918,7 +918,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 	}
 	out.rows = pairs
 	out.plannedData = out.dataLen
-	return true, charge, pairs, probes, cancellationError(cancel)
+	return true, charge, pairs, probes, cancel.err()
 }
 
 func (j *statementRelationJoin) emitRightStage0INLJPair(
@@ -941,7 +941,7 @@ func (j *statementRelationJoin) emitRightStage0INLJPair(
 	if pairErr != nil {
 		return pairs, pairErr
 	}
-	if err := reserveSpoolBytes(frame, "index nested-loop right join relation", charge, rowCellBytes); err != nil {
+	if err := frame.reserveSpoolBytes("index nested-loop right join relation", charge, rowCellBytes); err != nil {
 		return pairs, err
 	}
 	var leftCell spoolCell

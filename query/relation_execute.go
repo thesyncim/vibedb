@@ -18,11 +18,11 @@ func (p *plan) runRelationInto(
 	spool *relationSpool,
 	w *Workspace,
 ) (err error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
-		return prepareResult(dst, p, 0)
+		return dst.prepare(p, 0)
 	}
 	if spool.pairs.kept {
 		// A join's rows count towards JoinPairBytes, column by column as they
@@ -120,7 +120,7 @@ func (ctx *execCtx) extractRelationValues(
 		metas = make([]relationColMeta, len(cols))
 	}
 	for at, column := range cols {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		ctx.invalidateDenseCol(column)
@@ -173,9 +173,7 @@ func (ctx *execCtx) extractRelationValues(
 			grpDstBuf[g] = resize(w.raws[col][:0], spool.rows)
 			metas[grpIdxBuf[g]].grouped = true
 		}
-		if err := extractRelationFlatGroup(
-			spool, m.ordinal, grpKeyBuf[:gLen], grpDstBuf[:gLen], metas, grpIdxBuf[:gLen], w.cancel,
-		); err != nil {
+		if err := spool.extractFlatGroup(m.ordinal, grpKeyBuf[:gLen], grpDstBuf[:gLen], metas, grpIdxBuf[:gLen], w.cancel); err != nil {
 			return err
 		}
 		for g := range gLen {
@@ -186,7 +184,7 @@ func (ctx *execCtx) extractRelationValues(
 	textNeed := 0
 	for i := range metas {
 		m := &metas[i]
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		column := m.col
@@ -230,7 +228,7 @@ func (ctx *execCtx) extractRelationValues(
 	}
 	for i := range metas {
 		m := &metas[i]
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		if m.root {
@@ -240,14 +238,14 @@ func (ctx *execCtx) extractRelationValues(
 		raws := w.raws[column]
 		values := resize(ctx.values[column], len(raws))
 		for row, raw := range raws {
-			if err := cancellationCheckpoint(w.cancel, row); err != nil {
+			if err := w.cancel.checkpoint(row); err != nil {
 				return err
 			}
 			values[row] = classifyRawInto(raw, text)
 		}
 		ctx.values[column] = values
 	}
-	return w.checkCanceled()
+	return w.cancel.err()
 }
 
 func (ctx *execCtx) extractRelationNums(
@@ -257,7 +255,7 @@ func (ctx *execCtx) extractRelationNums(
 ) error {
 	ctx.nums = resize(ctx.nums, len(p.numPaths))
 	for column, path := range p.numPaths {
-		if err := cancellationCheckpoint(w.cancel, column); err != nil {
+		if err := w.cancel.checkpoint(column); err != nil {
 			return err
 		}
 		ordinal, root, suffix, err := relationPath(path, spool)
@@ -288,7 +286,7 @@ func (ctx *execCtx) extractRelationNums(
 			return err
 		}
 	}
-	return w.checkCanceled()
+	return w.cancel.err()
 }
 
 func relationPath(
@@ -328,13 +326,12 @@ type relationGroupCacheEntry struct {
 	valid bool
 }
 
-// extractRelationFlatGroup extracts gLen single-token object fields from the
+// extractFlatGroup extracts gLen single-token object fields from the
 // same relation ordinal in one JSON pass per unique row, with a stack-allocated
 // 64-entry direct-mapped cache when join indirection (rows != nil) repeats
 // dimension/build row indices. Falls back cleanly to vibejson GetRawTrusted on
 // escaped keys, non-object values, or unexpected syntax.
-func extractRelationFlatGroup(
-	spool *relationSpool,
+func (spool *relationSpool) extractFlatGroup(
 	ordinal int,
 	keys []string,
 	dsts [][]vibejson.RawValue,
@@ -349,7 +346,7 @@ func extractRelationFlatGroup(
 	useCache := rows != nil
 	for row := range spool.rows {
 		if cancel != nil && row&1023 == 0 {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 		}
@@ -419,7 +416,7 @@ func extractRelationFlatGroup(
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func appendRelationPathColumn(
@@ -440,7 +437,7 @@ func appendRelationPathColumn(
 	useCache := rows != nil
 	for row := range dst {
 		if cancel != nil && row&1023 == 0 {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return dst[:row], err
 			}
 		}
@@ -499,7 +496,7 @@ func appendRelationPathColumn(
 			cache[at&255] = relationRawCacheEntry{at: at, val: resolved, valid: true}
 		}
 	}
-	return dst, cancellationError(cancel)
+	return dst, cancel.err()
 }
 
 func skipFlatWS(raw []byte, i int) int {

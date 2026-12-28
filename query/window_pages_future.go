@@ -76,7 +76,7 @@ func (f *futureWindow) advance(a *WindowPages, e *Exec, partition bool, np int) 
 	}
 	first := &a.state[f.cols[0]]
 	for first.through-a.row < first.ahead && uint64(f.at) < a.sorted.ordinal {
-		if err := cancellationCheckpoint(e.Options.Cancel, f.at); err != nil {
+		if err := e.Options.Cancel.checkpoint(f.at); err != nil {
 			return err
 		}
 		vals, err := f.peek(&a.sorted)

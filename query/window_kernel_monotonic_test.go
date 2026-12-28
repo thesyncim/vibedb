@@ -278,7 +278,7 @@ func BenchmarkWindowKernelWalkExtremeDirect(b *testing.B) {
 		order:     []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}},
 		functions: []windowFunctionSpec{spec},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func BenchmarkWindowKernelWalkExtremeDirect(b *testing.B) {
 				}
 				for hi < sel.hi {
 					row := exec.order[hi]
-					if val, inc := windowAggregateValue(&input, spec, row); inc {
+					if val, inc := input.windowAggregateValue(spec, row); inc {
 						for len(exec.deque) > head {
 							last := input.scalarAt(spec.column, exec.order[exec.deque[len(exec.deque)-1]])
 							if compareWindowExtreme(spec.order, last, val) < 0 {
@@ -461,7 +461,7 @@ func TestWindowKernelRadixSortZeroAllocsWarm(t *testing.T) {
 			end:   windowFrameBound{kind: windowCurrentRow},
 		}}},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +494,7 @@ func BenchmarkWindowKernelSortRowsDirect(b *testing.B) {
 			end:   windowFrameBound{kind: windowCurrentRow},
 		}}},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		b.Fatal(err)
 	}

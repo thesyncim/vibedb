@@ -45,7 +45,7 @@ func TestCompressedLikeExhaustiveParity(t *testing.T) {
 	nulls[14] = 1
 
 	var col CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&col, rows, nulls); err != nil {
+	if err := col.Encode(rows, nulls); err != nil {
 		t.Fatal(err)
 	}
 	idx, err := BuildCompressedLikeBlockIndex(&col)
@@ -86,7 +86,7 @@ func TestCompressedLikeExhaustiveParity(t *testing.T) {
 	var decBuf []byte
 	for _, insensitive := range []bool{false, true} {
 		for _, pat := range patterns {
-			compiled, err := CompileFSSTLike(&col, pat, insensitive)
+			compiled, err := col.CompileLike(pat, insensitive)
 			if err != nil {
 				t.Fatalf("compile(%q, %v): %v", pat, insensitive, err)
 			}
@@ -129,7 +129,7 @@ func TestCompressedLikeExhaustiveParity(t *testing.T) {
 
 func TestCompressedLikeFailClosedValidation(t *testing.T) {
 	var col CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&col, [][]byte{[]byte("hello world"), []byte("goodbye world")}, nil); err != nil {
+	if err := col.Encode([][]byte{[]byte("hello world"), []byte("goodbye world")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Truncated escape byte at end of row.
@@ -139,7 +139,7 @@ func TestCompressedLikeFailClosedValidation(t *testing.T) {
 	if _, err := BuildCompressedLikeBlockIndex(&bad); err == nil {
 		t.Fatal("expected error for truncated escape in block index build")
 	}
-	comp, err := CompileFSSTLike(&bad, "%nomatch%", false)
+	comp, err := bad.CompileLike("%nomatch%", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func makeCompressedLikeDataset(rows int) ([][]byte, *CDEFSSTColumn, *CompressedL
 		data[i] = []byte(fmt.Sprintf("tenant=%03d region=us-east-1 entity=session-%06d status=OK-HEARTBEAT payload=processed-bytes-%d", i%100, i, (i*37)%1000))
 	}
 	var col CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&col, data, nil); err != nil {
+	if err := col.Encode(data, nil); err != nil {
 		panic(err)
 	}
 	idx, err := BuildCompressedLikeBlockIndex(&col)
@@ -191,7 +191,7 @@ func makeCompressedLikeDataset(rows int) ([][]byte, *CDEFSSTColumn, *CompressedL
 
 func TestCompressedLikeBlockSkipAndZeroAlloc(t *testing.T) {
 	_, col, idx := makeCompressedLikeDataset(16384)
-	comp, err := CompileFSSTLike(col, "%CRITICAL-FAULT-Z9%", false)
+	comp, err := col.CompileLike("%CRITICAL-FAULT-Z9%", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestCompressedLikeBlockSkipAndZeroAlloc(t *testing.T) {
 		{"%timeout-after-30s", false},
 		{"tenant=042%CRITICAL-FAULT-Z9%30s", false},
 	} {
-		c, err := CompileFSSTLike(col, tc.pat, tc.ilike)
+		c, err := col.CompileLike(tc.pat, tc.ilike)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -296,10 +296,10 @@ func BenchmarkCompressedLikeVsDecompress(b *testing.B) {
 	const prefixPat = "tenant=042 region=eu-west-1%"
 	const suffixPat = "%timeout-after-30s"
 
-	compContains, _ := CompileFSSTLike(col, containsPat, false)
-	compContainsI, _ := CompileFSSTLike(col, "%critical-fault-z9%", true)
-	compPrefix, _ := CompileFSSTLike(col, prefixPat, false)
-	compSuffix, _ := CompileFSSTLike(col, suffixPat, false)
+	compContains, _ := col.CompileLike(containsPat, false)
+	compContainsI, _ := col.CompileLike("%critical-fault-z9%", true)
+	compPrefix, _ := col.CompileLike(prefixPat, false)
+	compSuffix, _ := col.CompileLike(suffixPat, false)
 
 	b.Run("DecompressAndMatch_Contains", func(b *testing.B) {
 		b.ReportAllocs()

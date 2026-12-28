@@ -287,9 +287,9 @@ func (j *statementRelationJoin) joinExprPath(
 	}
 	if path.MergedUsing == 0 && prepared.source == stage.index {
 		prepared.column -= j.sources[stage.index].offset
-		return relationJoinPathScalar(right, rrow, prepared, text)
+		return right.joinPathScalar(rrow, prepared, text)
 	}
-	return relationJoinPathScalar(left, lrow, prepared, text)
+	return left.joinPathScalar(lrow, prepared, text)
 }
 
 func (j *statementRelationJoin) joinOperand(
@@ -455,7 +455,7 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 	}
 	for i := range j.operands {
 		op := &j.operands[i]
-		clearExecBorrowedViews(&op.exec)
+		op.exec.clearBorrowedViews()
 		if op.stmt != nil {
 			op.stmt.releaseRelations(frame)
 		}
@@ -491,7 +491,7 @@ func (j *statementRelationJoin) discardExecution() {
 	}
 	for i := range j.operands {
 		op := &j.operands[i]
-		clearExecBorrowedViews(&op.exec)
+		op.exec.clearBorrowedViews()
 		if op.stmt != nil {
 			op.stmt.discardRelations()
 		}
@@ -528,7 +528,7 @@ func (j *statementRelationJoin) release() {
 		if op.stmt != nil {
 			op.stmt.Release()
 		}
-		releaseJoinExecFrom(&op.exec)
+		op.exec.releaseJoinBuffers()
 		op.spool.release()
 		if op.lateral != nil {
 			op.lateral.release()

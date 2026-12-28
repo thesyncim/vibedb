@@ -32,8 +32,7 @@ type lateralProjection struct {
 	order   ExtremeOrder // MIN/MAX ordering of the argument type
 }
 
-func prepareStatementLateral(
-	owner *Statement,
+func (owner *Statement) prepareLateral(
 	join *statementRelationJoin,
 	ref *sqlast.TableRef,
 	index int,
@@ -920,7 +919,7 @@ func (c *lateralClone) cloneExpr(expr *sqlast.Expr) (*sqlast.Expr, error) {
 	}
 	clone.Path = expr.RightPath
 	clone.RightPath = nil
-	clone.Op = lateralReverseComparison(expr.Op)
+	clone.Op = reverseSQLCmpOp(expr.Op)
 	clone.Value = sqlast.Operand{Pos: expr.Value.Pos}
 	c.mark(leftRef, leftBinding, false)
 	node := &clone
@@ -935,21 +934,6 @@ func (c *lateralClone) cloneExpr(expr *sqlast.Expr) (*sqlast.Expr, error) {
 		},
 	})
 	return node, nil
-}
-
-func lateralReverseComparison(op sqlast.CmpOp) sqlast.CmpOp {
-	switch op {
-	case sqlast.OpLt:
-		return sqlast.OpGt
-	case sqlast.OpLe:
-		return sqlast.OpGe
-	case sqlast.OpGt:
-		return sqlast.OpLt
-	case sqlast.OpGe:
-		return sqlast.OpLe
-	default:
-		return op
-	}
 }
 
 func (c *lateralClone) finish() error {

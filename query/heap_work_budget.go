@@ -185,7 +185,7 @@ func (b *heapWorkBudget) admitPlanner(
 	if b.plannerPlanned {
 		return nil
 	}
-	required := heapPlannerFixedBytes(p, rows, source, postings, maskCount)
+	required := p.heapPlannerFixedBytes(rows, source, postings, maskCount)
 	if err := b.admit("heap candidate-planner workspace", required); err != nil {
 		return err
 	}
@@ -207,7 +207,7 @@ func (b *heapWorkBudget) admitRows(
 	if !b.active {
 		return nil
 	}
-	required := heapRowFixedBytes(p, rows, source, workers)
+	required := p.heapRowFixedBytes(rows, source, workers)
 	if b.rowsPlanned && required <= b.rowBytes {
 		return nil
 	}
@@ -232,8 +232,8 @@ func (b *heapWorkBudget) admitGroups(p *plan, rows int) error {
 	if !b.active || rows <= b.groupRows {
 		return nil
 	}
-	required := heapGroupFixedBytes(p, rows)
-	prior := heapGroupFixedBytes(p, b.groupRows)
+	required := p.heapGroupFixedBytes(rows)
+	prior := p.heapGroupFixedBytes(b.groupRows)
 	additional := required
 	if required != math.MaxInt64 && prior <= required {
 		additional = required - prior
@@ -347,7 +347,7 @@ func (b *heapWorkBudget) admitJoinCandidates(
 	postings bool,
 	maskCount int,
 ) error {
-	required := heapPlannerFixedBytes(p, rows, source, postings, maskCount)
+	required := p.heapPlannerFixedBytes(rows, source, postings, maskCount)
 	if p.where == nil && source == heapWorkSnapshot {
 		required = saturatedProduct(
 			saturatedProduct(
@@ -366,7 +366,7 @@ func (b *heapWorkBudget) admitJoinBatch(
 	source heapWorkSource,
 	keys bool,
 ) error {
-	required := heapRowFixedBytes(p, rows, source, 1)
+	required := p.heapRowFixedBytes(rows, source, 1)
 	if keys {
 		required = saturatedBytes(
 			required,
@@ -400,8 +400,7 @@ func (b *heapWorkBudget) resetJoinBloom(filter *joinBloom, keys int) error {
 // number of rows actually scanned. Every append/resize-backed row slice is
 // charged at twice its logical width, which covers this package's geometric
 // growth policy (capacity is always less than twice the requested length).
-func heapRowFixedBytes(
-	p *plan,
+func (p *plan) heapRowFixedBytes(
 	rows int,
 	source heapWorkSource,
 	workers int,
@@ -459,8 +458,7 @@ func heapRowFixedBytes(
 // heapPlannerFixedBytes covers the independent append buffer each candidate
 // leaf and merge may retain. Snapshot masks scale with the live universe's
 // word count, not with the number of candidate rows they ultimately name.
-func heapPlannerFixedBytes(
-	p *plan,
+func (p *plan) heapPlannerFixedBytes(
 	rows int,
 	source heapWorkSource,
 	postings bool,
@@ -472,7 +470,7 @@ func heapPlannerFixedBytes(
 	if p.where == nil {
 		return 0
 	}
-	buffers := heapPredicateBufferUpperBound(p.where)
+	buffers := p.where.heapBufferUpperBound()
 	const capacityFactor = int64(2)
 	headers := saturatedProduct(
 		saturatedProduct(
@@ -518,7 +516,7 @@ func heapPlannerFixedBytes(
 // accumulator slices, and either interner directory. resize starts a fresh
 // nested slice with at least eight elements, so that real retained capacity is
 // charged rather than merely its usually-one-element logical length.
-func heapGroupFixedBytes(p *plan, rows int) int64 {
+func (p *plan) heapGroupFixedBytes(rows int) int64 {
 	if rows <= 0 {
 		return 0
 	}
@@ -542,7 +540,7 @@ func heapGroupFixedBytes(p *plan, rows int) int64 {
 	return saturatedProduct(int64(rows), perGroup)
 }
 
-func heapPredicateBufferUpperBound(p *compiledPredicate) int64 {
+func (p *compiledPredicate) heapBufferUpperBound() int64 {
 	if p == nil {
 		return 0
 	}
@@ -555,7 +553,7 @@ func heapPredicateBufferUpperBound(p *compiledPredicate) int64 {
 		total = 4
 	}
 	for _, child := range p.kids {
-		total = saturatedBytes(total, heapPredicateBufferUpperBound(child))
+		total = saturatedBytes(total, child.heapBufferUpperBound())
 	}
 	return total
 }

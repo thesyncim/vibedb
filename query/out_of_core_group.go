@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-// OOCAggRow is the exact output row of OOCGroupBy.
+// OOCAggRow is the exact output row of OOCSpillStore.GroupBy.
 type OOCAggRow struct {
 	Key   int64
 	Count int64
@@ -166,12 +166,11 @@ func (g *oocGroupByScratch) takeSlots(sz int) []oocAggSlot {
 	return g.slots
 }
 
-// OOCGroupBy computes exact COUNT/SUM/MIN/MAX grouped by Key strictly within
+// GroupBy computes exact COUNT/SUM/MIN/MAX grouped by Key strictly within
 // store.Budget(). Uses a zero-spill in-RAM hash table fast path when distinct
 // keys fit; spills partial aggregates into radix partitions with recursive
 // skew sub-partitioning otherwise.
-func OOCGroupBy(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) GroupBy(
 	stream func(yield func(OOCRowKV) bool) error,
 	emit func(OOCAggRow),
 ) (st OOCExecStats, err error) {
@@ -314,15 +313,14 @@ func OOCGroupBy(
 		if f == nil {
 			continue
 		}
-		if err := oocGroupByPartition(store, f, 1, emit, &st, &gsc); err != nil {
+		if err := store.groupByPartition(f, 1, emit, &st, &gsc); err != nil {
 			return st, err
 		}
 	}
 	return st, nil
 }
 
-func oocGroupByPartition(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) groupByPartition(
 	f *OOCSpillFile,
 	level int,
 	emit func(OOCAggRow),
@@ -455,7 +453,7 @@ func oocGroupByPartition(
 		if sf == nil {
 			continue
 		}
-		if err := oocGroupByPartition(store, sf, level+1, emit, st, gsc); err != nil {
+		if err := store.groupByPartition(sf, level+1, emit, st, gsc); err != nil {
 			return err
 		}
 	}

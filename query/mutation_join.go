@@ -63,20 +63,20 @@ func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *Can
 	op.bound, op.active = nil, 0
 	spool := &op.spool
 	spool.reset()
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
-	if err := reserveSpoolBytes(frame, resource, &op.active, relationSpoolRetainedBytes(0, 1, 0)); err != nil {
+	if err := frame.reserveSpoolBytes(resource, &op.active, relationSpoolRetainedBytes(0, 1, 0)); err != nil {
 		return err
 	}
 	if err := spool.beginGrow(0, 1); err != nil {
 		return err
 	}
 	visit := func(key, doc []byte) error {
-		if err := cancellationCheckpoint(cancel, spool.rows); err != nil {
+		if err := cancel.checkpoint(spool.rows); err != nil {
 			return err
 		}
-		if err := reserveSpoolBytes(frame, resource, &op.active, int64(unsafe.Sizeof(spoolCell{}))); err != nil {
+		if err := frame.reserveSpoolBytes(resource, &op.active, int64(unsafe.Sizeof(spoolCell{}))); err != nil {
 			return err
 		}
 		rawSlab, rawOff, raw, err := spool.appendOwnedBytesGrowSpan(doc, cancel, frame, resource, &op.active)

@@ -85,7 +85,7 @@ func recursiveRowRetainedBytes(columns int, payload int64) int64 {
 func measureRecursiveRow(row []Cell, cancel *CancelFlag) (int64, error) {
 	payload := int64(0)
 	for column := range row {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
 		}
 		if row[column].kind < TypeNull || row[column].kind > TypeJSON {
@@ -103,7 +103,7 @@ func measureRecursiveRow(row []Cell, cancel *CancelFlag) (int64, error) {
 			return 0, ErrRecursiveSize
 		}
 	}
-	return payload, cancellationError(cancel)
+	return payload, cancel.err()
 }
 
 func (s *recursiveSpool) appendMeasuredRow(
@@ -114,12 +114,12 @@ func (s *recursiveSpool) appendMeasuredRow(
 	if s == nil || len(row) != s.columns || payload < 0 || payload > int64(math.MaxInt) {
 		return ErrRecursiveSize
 	}
-	cellCount, ok := checkedRecursiveAdd(len(s.cells), s.columns)
+	cellCount, ok := checkedSizeAdd(len(s.cells), s.columns)
 	if !ok || len(s.data) > math.MaxInt-int(payload) {
 		return ErrRecursiveSize
 	}
 	dataNeed := len(s.data) + int(payload)
-	rowCount, ok := checkedRecursiveAdd(s.rows, 1)
+	rowCount, ok := checkedSizeAdd(s.rows, 1)
 	if !ok {
 		return ErrRecursiveSize
 	}
@@ -128,7 +128,7 @@ func (s *recursiveSpool) appendMeasuredRow(
 	}
 	cellStart, dataStart := len(s.cells), len(s.data)
 	for column := range row {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			s.cells = s.cells[:cellStart]
 			s.data = s.data[:dataStart]
 			return err
@@ -151,7 +151,7 @@ func (s *recursiveSpool) appendMeasuredRow(
 	}
 	s.ends = append(s.ends, len(s.data))
 	s.rows++
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (s *recursiveSpool) reserve(cells, data, rows int) error {
@@ -206,7 +206,7 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 		cellFlags: cell.flag,
 	}
 	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
-		return stored, cancellationError(cancel)
+		return stored, cancel.err()
 	}
 
 	raw := cell.raw
@@ -228,12 +228,12 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 				s.data = append(s.data, text...)
 			}
 		}
-		return stored, cancellationError(cancel)
+		return stored, cancel.err()
 	}
 
 	switch cell.kind {
 	case TypeNull, TypeBool, TypeJSON:
-		return stored, cancellationError(cancel)
+		return stored, cancel.err()
 	case TypeNumber:
 		stored.rawOffset = len(s.data)
 		stored.storeFlags |= recursiveCellHasRaw
@@ -242,7 +242,7 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 		if cell.flag&cellInteger == 0 {
 			stored.cellFlags |= cellNumberRaw
 		}
-		return stored, cancellationError(cancel)
+		return stored, cancel.err()
 	case TypeString:
 		text, _ := cell.Text()
 		stored.rawOffset = len(s.data)
@@ -260,7 +260,7 @@ func (s *recursiveSpool) appendCell(cell Cell, cancel *CancelFlag) (recursiveCel
 			stored.storeFlags |= recursiveCellHasText
 			s.data = append(s.data, text...)
 		}
-		return stored, cancellationError(cancel)
+		return stored, cancel.err()
 	default:
 		return recursiveCell{}, ErrRecursiveConfig
 	}
@@ -275,7 +275,7 @@ func appendRecursiveJSONString(
 	escaped := false
 	const hex = "0123456789abcdef"
 	for i := 0; i < len(text); i++ {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return dst, escaped, err
 		}
 		switch b := text[i]; b {
@@ -306,7 +306,7 @@ func appendRecursiveJSONString(
 			}
 		}
 	}
-	return append(dst, '"'), escaped, cancellationError(cancel)
+	return append(dst, '"'), escaped, cancel.err()
 }
 
 func (s *recursiveSpool) rollbackLastRow() {
@@ -326,20 +326,20 @@ func (s *recursiveSpool) rollbackLastRow() {
 func (s *recursiveSpool) appendSpool(src *recursiveSpool, cancel *CancelFlag) error {
 	if s == nil || src == nil || s.columns != src.columns || src.rows == 0 {
 		if src != nil && src.rows == 0 {
-			return cancellationError(cancel)
+			return cancel.err()
 		}
 		return ErrRecursiveConfig
 	}
 	addCells := len(src.cells)
-	cellNeed, ok := checkedRecursiveAdd(len(s.cells), addCells)
+	cellNeed, ok := checkedSizeAdd(len(s.cells), addCells)
 	if !ok {
 		return ErrRecursiveSize
 	}
-	dataNeed, ok := checkedRecursiveAdd(len(s.data), len(src.data))
+	dataNeed, ok := checkedSizeAdd(len(s.data), len(src.data))
 	if !ok {
 		return ErrRecursiveSize
 	}
-	rowNeed, ok := checkedRecursiveAdd(s.rows, src.rows)
+	rowNeed, ok := checkedSizeAdd(s.rows, src.rows)
 	if !ok {
 		return ErrRecursiveSize
 	}
@@ -350,7 +350,7 @@ func (s *recursiveSpool) appendSpool(src *recursiveSpool, cancel *CancelFlag) er
 	const copyChunk = 32 << 10
 	remaining := src.data
 	for len(remaining) != 0 {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			s.cells = s.cells[:cellStart]
 			s.data = s.data[:dataStart]
 			s.ends = s.ends[:endStart]
@@ -362,7 +362,7 @@ func (s *recursiveSpool) appendSpool(src *recursiveSpool, cancel *CancelFlag) er
 		remaining = remaining[n:]
 	}
 	for index, source := range src.cells {
-		if err := cancellationCheckpoint(cancel, index); err != nil {
+		if err := cancel.checkpoint(index); err != nil {
 			s.cells = s.cells[:cellStart]
 			s.data = s.data[:dataStart]
 			s.ends = s.ends[:endStart]
@@ -379,7 +379,7 @@ func (s *recursiveSpool) appendSpool(src *recursiveSpool, cancel *CancelFlag) er
 		s.cells = append(s.cells, cell)
 	}
 	for row, end := range src.ends {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			s.cells = s.cells[:cellStart]
 			s.data = s.data[:dataStart]
 			s.ends = s.ends[:endStart]
@@ -389,7 +389,7 @@ func (s *recursiveSpool) appendSpool(src *recursiveSpool, cancel *CancelFlag) er
 		s.ends = append(s.ends, dataStart+end)
 	}
 	s.rows = rowNeed
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (s *recursiveSpool) stored(row, column int) recursiveCell {
@@ -536,7 +536,7 @@ func recursiveIdentityRetainedBytes(slots, entries int) int64 {
 }
 
 func (i *recursiveIdentity) retainedBytesForInsert() (int64, error) {
-	entries, ok := checkedRecursiveAdd(len(i.entries), 1)
+	entries, ok := checkedSizeAdd(len(i.entries), 1)
 	if !ok || uint64(entries) >= uint64(math.MaxUint32) {
 		return 0, ErrRecursiveSize
 	}
@@ -599,11 +599,11 @@ func (i *recursiveIdentity) find(
 	cancel *CancelFlag,
 ) (*recursiveIdentityEntry, bool, error) {
 	if len(i.slots) == 0 {
-		return nil, false, cancellationError(cancel)
+		return nil, false, cancel.err()
 	}
 	mask := uint64(len(i.slots) - 1)
 	for slot, probes := hash&mask, 0; probes < len(i.slots); probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			return nil, false, err
 		}
 		stored := i.slots[slot]
@@ -637,14 +637,14 @@ func (i *recursiveIdentity) insert(
 	working bool,
 	cancel *CancelFlag,
 ) error {
-	entries, ok := checkedRecursiveAdd(len(i.entries), 1)
+	entries, ok := checkedSizeAdd(len(i.entries), 1)
 	if !ok {
 		return ErrRecursiveSize
 	}
 	if err := i.ensureTable(entries); err != nil {
 		return err
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
 	var reserveErr error
@@ -658,7 +658,7 @@ func (i *recursiveIdentity) insert(
 	})
 	mask := uint64(len(i.slots) - 1)
 	for slot, probes := hash&mask, 0; probes < len(i.slots); probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			i.entries = i.entries[:entry]
 			return err
 		}
@@ -691,14 +691,14 @@ func recursiveRowsEqual(
 	cancel *CancelFlag,
 ) (bool, error) {
 	for column := 0; column < columns; column++ {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return false, err
 		}
 		if compareScalar(left.scalar(leftRow, column), right.scalar(rightRow, column)) != 0 {
 			return false, nil
 		}
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func hashRecursiveRow(
@@ -709,7 +709,7 @@ func hashRecursiveRow(
 ) (uint64, error) {
 	hash := uint64(0x243f6a8885a308d3) ^ uint64(columns)
 	for column := 0; column < columns; column++ {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
 		}
 		value := relation.scalar(row, column)
@@ -725,12 +725,5 @@ func hashRecursiveRow(
 	hash *= 0xbf58476d1ce4e5b9
 	hash ^= hash >> 27
 	hash *= 0x94d049bb133111eb
-	return hash ^ (hash >> 31), cancellationError(cancel)
-}
-
-func checkedRecursiveAdd(left, right int) (int, bool) {
-	if left < 0 || right < 0 || left > math.MaxInt-right {
-		return 0, false
-	}
-	return left + right, true
+	return hash ^ (hash >> 31), cancel.err()
 }

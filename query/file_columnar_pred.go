@@ -9,18 +9,26 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func evalColumnarPredicate(
-	pred *compiledPredicate,
-	b *columnbatch.Batch,
-	valToBatch []int,
-	selIn []uint16,
-	sc *columnarPredScratch,
-) ([]uint16, bool) {
-	return evalColumnarPredicateDepth(pred, b, valToBatch, selIn, sc, 0)
+// filterColumnar applies any residual predicate to the scan's selection.
+// A nil input selects the whole batch. Check active before using the result:
+// a predicate that matches nothing can also return a nil slice.
+func (pred *compiledPredicate) filterColumnar(
+	b *columnbatch.Batch, valToBatch []int, sel []uint16, sc *columnarPredScratch,
+) (rows []uint16, active int, err error) {
+	if pred == nil {
+		if sel == nil {
+			return nil, b.Rows, nil
+		}
+		return sel, len(sel), nil
+	}
+	rows, ok := pred.evalColumnar(b, valToBatch, sel, sc, 0)
+	if !ok {
+		return nil, 0, errColumnarNeedFallback
+	}
+	return rows, len(rows), nil
 }
 
-func evalColumnarPredicateDepth(
-	pred *compiledPredicate,
+func (pred *compiledPredicate) evalColumnar(
 	b *columnbatch.Batch,
 	valToBatch []int,
 	selIn []uint16,
@@ -59,18 +67,9 @@ func evalColumnarPredicateDepth(
 			sc.selA = out
 			return sc.selA, true
 		case columnbatch.TypeFloat64:
-			if pred.lit.kind != kindNumber {
+			f, ok := pred.lit.float64OfNumber()
+			if !ok {
 				return nil, false
-			}
-			var f float64
-			if pred.lit.isInt {
-				f = float64(pred.lit.ival)
-			} else {
-				var ok bool
-				f, ok = pred.lit.float64OfNumber()
-				if !ok {
-					return nil, false
-				}
 			}
 			sc.selA = columnbatch.FilterFloat64(cbOp, col, f, selIn, sc.selA)
 			return sc.selA, true
@@ -167,7 +166,7 @@ func evalColumnarPredicateDepth(
 	case predAnd:
 		cur := selIn
 		for _, kid := range pred.kids {
-			next, ok := evalColumnarPredicateDepth(kid, b, valToBatch, cur, sc, orDepth)
+			next, ok := kid.evalColumnar(b, valToBatch, cur, sc, orDepth)
 			if !ok {
 				return nil, false
 			}
@@ -196,7 +195,7 @@ func evalColumnarPredicateDepth(
 		}
 		sc.orAccum[orDepth] = sc.orAccum[orDepth][:0]
 		for _, kid := range pred.kids {
-			branch, ok := evalColumnarPredicateDepth(kid, b, valToBatch, baseIn, sc, orDepth+1)
+			branch, ok := kid.evalColumnar(b, valToBatch, baseIn, sc, orDepth+1)
 			if !ok {
 				return nil, false
 			}

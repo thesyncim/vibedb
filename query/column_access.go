@@ -26,7 +26,7 @@ const (
 // exclusiveTextEqConst returns the constant expression when slot is a colText
 // column that is read solely by OpEq/OpNe comparisons against that constant
 // inside s.filter.preds (and never carried downstream).
-func exclusiveTextEqConst(s *colSource, slot int) *colExpr {
+func (s *colSource) exclusiveTextEqConst(slot int) *colExpr {
 	if s.block == nil || s.block.slots[slot].typ.kind != colText {
 		return nil
 	}
@@ -37,7 +37,7 @@ func exclusiveTextEqConst(s *colSource, slot int) *colExpr {
 	}
 	for _, semi := range s.filter.semis {
 		for _, e := range semi.outer.exprs {
-			if exprUsesSlot(e, slot) {
+			if e.usesSlot(slot) {
 				return nil
 			}
 		}
@@ -76,7 +76,7 @@ func exclusiveTextEqConst(s *colSource, slot int) *colExpr {
 	return match
 }
 
-func exprUsesSlot(e *colExpr, slot int) bool {
+func (e *colExpr) usesSlot(slot int) bool {
 	if e == nil {
 		return false
 	}
@@ -84,7 +84,7 @@ func exprUsesSlot(e *colExpr, slot int) bool {
 		return true
 	}
 	for _, kid := range e.kids {
-		if exprUsesSlot(kid, slot) {
+		if kid.usesSlot(slot) {
 			return true
 		}
 	}

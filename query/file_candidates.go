@@ -21,7 +21,7 @@ func (p *plan) fileCandidateMasks(snapshot *durable.Snapshot, index *durable.Ind
 }
 
 func (p *plan) fileCandidateMasksWithStats(snapshot *durable.Snapshot, index *durable.IndexSession, w *Workspace, stats planner.TableStatistic) ([]store.Mask, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, err
 	}
 	index.Reset(snapshot)
@@ -33,7 +33,7 @@ func (p *plan) fileCandidateMasksWithStats(snapshot *durable.Snapshot, index *du
 		p, index, sourceCaps{ranges: index, prefixRanges: index, stats: stats}, w, false,
 	)
 	if err == nil {
-		err = w.checkCanceled()
+		err = w.cancel.err()
 	}
 	return masks, err
 }
@@ -62,7 +62,7 @@ func (p *plan) fileCandidateMasksBoundedWithStats(
 	growOnDecline bool,
 	stats planner.TableStatistic,
 ) ([]store.Mask, int64, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, err
 	}
 	if p.where == nil || p.requiresSQLDomainScan() {
@@ -74,7 +74,7 @@ func (p *plan) fileCandidateMasksBoundedWithStats(
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, err
 	}
 	workspaceBytes := bound.CandidateWorkspaceBytes
@@ -109,7 +109,7 @@ func (p *plan) fileExactCandidateMasksBoundedWithStats(
 	memoryBytes int64,
 	stats planner.TableStatistic,
 ) ([]store.Mask, uint64, uint64, int, bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, 0, 0, true, err
 	}
 	if p.requiresSQLDomainScan() {
@@ -125,14 +125,14 @@ func (p *plan) fileExactCandidateMasksBoundedWithStats(
 	if err != nil {
 		return nil, 0, 0, 0, false, err
 	}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, 0, 0, true, err
 	}
 	if memoryBytes < 0 || bound.CatalogBytes > memoryBytes {
 		return nil, 0, 0, 0, false, nil
 	}
 	w.storeIndexes = snapshot.AppendIndexes(w.storeIndexes[:0])
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, 0, 0, true, err
 	}
 	if !p.where.canAnswerExactly(p.valuePaths, w.storeIndexes, w) {
@@ -159,7 +159,7 @@ func (p *plan) fileExactCandidateMasksLoadedWithStats(
 	w *Workspace,
 	stats planner.TableStatistic,
 ) ([]store.Mask, uint64, uint64, int, bool, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, 0, 0, 0, true, err
 	}
 	// This lane consumes masks as final answers, and durable has no live-mask
@@ -172,7 +172,7 @@ func (p *plan) fileExactCandidateMasksLoadedWithStats(
 	if err != nil {
 		return nil, rechecks, certificates, postingPages, true, err
 	}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, rechecks, certificates, postingPages, true, err
 	}
 	if !bounded || !exact {
@@ -192,7 +192,7 @@ func (p *plan) fileIndexPlanMemoryBytes(
 	bound durable.IndexProbeMemoryBound,
 	workspaceBytes int64,
 ) int64 {
-	buffers := heapPredicateBufferUpperBound(p.where)
+	buffers := p.where.heapBufferUpperBound()
 	if buffers <= 0 {
 		return 0
 	}

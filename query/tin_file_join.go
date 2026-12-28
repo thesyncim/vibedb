@@ -219,7 +219,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 		}
 	}
 
-	if runtimeSQLJoinComparison(j) && j.innerPath == joinPrimaryKey {
+	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
 		in.sqlInnerKinds |= 1 << uint(kindString-1)
 	}
 
@@ -245,7 +245,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 	}()
 
 	var masks []store.Mask
-	if j.inner.where != nil && !runtimeSQLJoinComparison(j) {
+	if j.inner.where != nil && !j.runtimeSQLJoinComparison() {
 		var err error
 		masks, _, err = j.inner.fileCandidateMasksBounded(
 			innerSnap, &in.indexSession, &in.scanWork, memoryBytes/4, false,
@@ -260,7 +260,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 	in.curTyped = innerSnap.TypedTupleSchema()
 	in.curNeedKeys = j.innerPath == joinPrimaryKey
 	in.curBaseCols = len(j.inner.valuePaths)
-	in.curObserveDom = runtimeSQLJoinComparison(j) && j.innerPath != joinPrimaryKey
+	in.curObserveDom = j.runtimeSQLJoinComparison() && j.innerPath != joinPrimaryKey
 	defer func() {
 		in.curJoin = nil
 		in.curWork = nil
@@ -291,7 +291,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 }
 
 func (in *fileTinJoinInner) appendInnerRow(key, value []byte) error {
-	if err := in.curWork.checkCanceled(); err != nil {
+	if err := in.curWork.cancel.err(); err != nil {
 		return err
 	}
 	var err error
@@ -331,7 +331,7 @@ func (in *fileTinJoinInner) drainInnerBatch() error {
 		}
 	}
 	for row := 0; row < rows; row++ {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return err
 		}
 		if j.inner.where != nil {
@@ -505,7 +505,7 @@ func (in *fileTinJoinInner) checkSQLOuterDomain(
 
 // findDrivingMatchSlot returns the first predMatch slot in pd (and its value
 // column) on the driving WHERE, or (-1, -1) if none exists.
-func findDrivingMatchSlot(pd *compiledPredicate) (slot, col int) {
+func (pd *compiledPredicate) findDrivingMatchSlot() (slot, col int) {
 	if pd == nil {
 		return -1, -1
 	}
@@ -513,7 +513,7 @@ func findDrivingMatchSlot(pd *compiledPredicate) (slot, col int) {
 		return pd.slot, pd.col
 	}
 	for _, kid := range pd.kids {
-		if s, c := findDrivingMatchSlot(kid); s >= 0 {
+		if s, c := kid.findDrivingMatchSlot(); s >= 0 {
 			return s, c
 		}
 	}
@@ -532,7 +532,7 @@ func (p *plan) runFileTinJoined(
 	stats ExecStats,
 ) error {
 	w := &e.Workspace
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if len(p.joins) != 1 || p.fanOutJoin != 0 {
@@ -554,7 +554,7 @@ func (p *plan) runFileTinJoined(
 	}
 
 	if p.tinTopK.set && p.tinTopK.forJoin && p.tinTopK.limit == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return err
 		}
 		e.Result.tinScores = e.Result.tinScores[:0]
@@ -573,7 +573,7 @@ func (p *plan) runFileTinJoined(
 		return err
 	}
 
-	if err := prepareResult(&e.Result, p, 0); err != nil {
+	if err := e.Result.prepare(p, 0); err != nil {
 		return err
 	}
 	e.Result.tinScores = e.Result.tinScores[:0]
@@ -626,7 +626,7 @@ func (p *plan) runFileTinJoined(
 		}
 		// Declined (e.g. < 4 rows in outer table or slots unavailable): reset
 		// partial output and run the exact full outer scan below.
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return err
 		}
 		e.Result.tinScores = e.Result.tinScores[:0]
@@ -696,7 +696,7 @@ func (p *plan) tryRunFileTinJoinedTopK(
 	var batches uint64
 
 	for {
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return true, err
 		}
 		hits, err := build.Score(q, batchK, w.tinScratch(build), w.matchScored[:0])
@@ -769,7 +769,7 @@ func (p *plan) runFileTinJoinedFull(
 	stats ExecStats,
 ) error {
 	w := &e.Workspace
-	matchSlot, matchCol := findDrivingMatchSlot(p.where)
+	matchSlot, matchCol := p.where.findDrivingMatchSlot()
 	var build *durable.TinBuild
 	var q tin.Query
 	haveBuild := false
@@ -797,7 +797,7 @@ func (p *plan) runFileTinJoinedFull(
 	usedPruned := false
 	if haveBuild && w.matchTinRouter != nil && snapshot.Len() >= 4 &&
 		p.matchCount == 1 && !p.requiresSQLDomainScan() {
-		foundMatch, hasResidual := classifyTinWhere(p.where, findPredMatchNode(p.where, matchSlot), true)
+		foundMatch, hasResidual := p.where.classifyTinWhere(p.where.findMatchNode(matchSlot), true)
 		if foundMatch {
 			hits, err := build.Score(q, 0, w.tinScratch(build), w.matchScored[:0])
 			if err != nil {
@@ -852,7 +852,7 @@ func (p *plan) runFileTinJoinedFull(
 			if rows == 0 {
 				return nil
 			}
-			ctx, err := extractOuterJoinBatch(p, j, &t.work, &in.outerDocs, in.outerData, in.outerEnds, -1)
+			ctx, err := p.extractOuterJoinBatch(j, &t.work, &in.outerDocs, in.outerData, in.outerEnds, -1)
 			if err != nil {
 				return err
 			}
@@ -861,11 +861,11 @@ func (p *plan) runFileTinJoinedFull(
 					stopLimit = true
 					break
 				}
-				if err := cancellationCheckpoint(w.cancel, row); err != nil {
+				if err := w.cancel.checkpoint(row); err != nil {
 					return err
 				}
 				if p.where != nil {
-					if !evalResidualPred(&t.work.eval, p.where, -1, j.slot, ctx.values, row) {
+					if !t.work.eval.evalResidualPred(p.where, -1, j.slot, ctx.values, row) {
 						if err := t.work.eval.firstError(); err != nil {
 							return err
 						}
@@ -901,7 +901,7 @@ func (p *plan) runFileTinJoinedFull(
 			if stopLimit {
 				return errFileExecutionStopped
 			}
-			if err := w.checkCanceled(); err != nil {
+			if err := w.cancel.err(); err != nil {
 				return err
 			}
 			var err error
@@ -931,12 +931,12 @@ func (p *plan) runFileTinJoinedFull(
 
 	// Apply plan-level ORDER BY + LIMIT if present (non-scalar queries).
 	if len(p.order) > 0 && e.Result.RowCount > 0 {
-		if err := sortFileTinJoinedResult(&e.Result, p, in, w.cancel); err != nil {
+		if err := e.Result.sortFileTinJoined(p, in, w.cancel); err != nil {
 			return err
 		}
 	}
 	if p.hasLimit && e.Result.RowCount > p.limit {
-		truncateResultRows(&e.Result, p.limit)
+		e.Result.truncateRows(p.limit)
 	}
 
 	e.Result.tinScoresActive = haveBuild
@@ -949,7 +949,7 @@ func (p *plan) runFileTinJoinedFull(
 	return nil
 }
 
-func findPredMatchNode(pd *compiledPredicate, slot int) *compiledPredicate {
+func (pd *compiledPredicate) findMatchNode(slot int) *compiledPredicate {
 	if pd == nil {
 		return nil
 	}
@@ -957,7 +957,7 @@ func findPredMatchNode(pd *compiledPredicate, slot int) *compiledPredicate {
 		return pd
 	}
 	for _, kid := range pd.kids {
-		if found := findPredMatchNode(kid, slot); found != nil {
+		if found := kid.findMatchNode(slot); found != nil {
 			return found
 		}
 	}
@@ -977,7 +977,7 @@ func (p *plan) emitFileTinJoinedBatch(
 	if len(t.fetched) == 0 || result.RowCount >= pairCap {
 		return nil
 	}
-	ctx, err := extractOuterJoinBatch(p, j, &t.work, &t.docs, t.data, t.ends, skipVal)
+	ctx, err := p.extractOuterJoinBatch(j, &t.work, &t.docs, t.data, t.ends, skipVal)
 	if err != nil {
 		return err
 	}
@@ -985,11 +985,11 @@ func (p *plan) emitFileTinJoinedBatch(
 		if result.RowCount >= pairCap {
 			break
 		}
-		if err := cancellationCheckpoint(t.work.cancel, at); err != nil {
+		if err := t.work.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		if evalResidual {
-			if !evalResidualPred(&t.work.eval, p.where, matchSlot, j.slot, ctx.values, fr.idx) {
+			if !t.work.eval.evalResidualPred(p.where, matchSlot, j.slot, ctx.values, fr.idx) {
 				if err := t.work.eval.firstError(); err != nil {
 					return err
 				}
@@ -1127,8 +1127,7 @@ func (p *plan) emitOneJoinedPair(
 // extractOuterJoinBatch extracts all outer valuePaths (skipping inner paths
 // and optional skipVal) for a batch of raw outer documents, using the
 // top-level raw scanner fast path with automatic store.Segment fallback.
-func extractOuterJoinBatch(
-	p *plan,
+func (p *plan) extractOuterJoinBatch(
 	j *planJoin,
 	w *Workspace,
 	docs *store.Segment,
@@ -1329,7 +1328,7 @@ func rawTopLevelScalarsJoinSkip(
 	}
 }
 
-func sortFileTinJoinedResult(result *Result, p *plan, in *fileTinJoinInner, cancel *CancelFlag) error {
+func (result *Result) sortFileTinJoined(p *plan, in *fileTinJoinInner, cancel *CancelFlag) error {
 	rows := result.RowCount
 	nKeys := len(p.order)
 	in.orderPerm = resize(in.orderPerm, rows)
@@ -1345,7 +1344,7 @@ func sortFileTinJoinedResult(result *Result, p *plan, in *fileTinJoinInner, canc
 		}
 		return 0
 	})
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
 	in.reorderScratch = resize(in.reorderScratch, rows)
@@ -1367,7 +1366,7 @@ func sortFileTinJoinedResult(result *Result, p *plan, in *fileTinJoinInner, canc
 	return nil
 }
 
-func truncateResultRows(result *Result, limit int) {
+func (result *Result) truncateRows(limit int) {
 	if limit >= result.RowCount {
 		return
 	}

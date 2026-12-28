@@ -7,14 +7,14 @@ func (e *windowExecutor) sortRows(
 	cancel *CancelFlag,
 ) error {
 	for row := range e.order {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		e.order[row] = row
 	}
 	rows := len(e.order)
 	if rows < 2 || len(plan.partition) == 0 && len(plan.order) == 0 {
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	if handled, err := e.tryRadixSortRows(input, plan, cancel); handled || err != nil {
 		return err
@@ -34,7 +34,7 @@ func (e *windowExecutor) sortRows(
 		}
 	}
 	if ordered {
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	src, dst := e.order, e.sortScratch
 	inOrder := true
@@ -44,7 +44,7 @@ func (e *windowExecutor) sortRows(
 			right := middle + min(width, rows-middle)
 			i, j := left, middle
 			for out := left; out < right; out++ {
-				if err := cancellationCheckpoint(cancel, out); err != nil {
+				if err := cancel.checkpoint(out); err != nil {
 					return err
 				}
 				takeLeft := j == right
@@ -80,13 +80,13 @@ func (e *windowExecutor) sortRows(
 	}
 	if len(src) != 0 && !inOrder {
 		for row := range src {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			e.order[row] = src[row]
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func compareWindowRows(
@@ -96,7 +96,7 @@ func compareWindowRows(
 	cancel *CancelFlag,
 ) (int, error) {
 	for at, column := range plan.partition {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
 		col := input.columns[column].cells
@@ -108,7 +108,7 @@ func compareWindowRows(
 		}
 	}
 	for at, key := range plan.order {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
 		col := input.columns[key.column].cells
@@ -119,7 +119,7 @@ func compareWindowRows(
 			return comparison, nil
 		}
 	}
-	return 0, cancellationError(cancel)
+	return 0, cancel.err()
 }
 
 func compareWindowOrderCells(owner *relationSpool, left, right spoolCell, key windowOrderKey) int {
@@ -168,7 +168,7 @@ func windowPartitionEqual(
 	cancel *CancelFlag,
 ) (bool, error) {
 	for at, column := range columns {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return false, err
 		}
 		col := input.columns[column].cells
@@ -177,7 +177,7 @@ func windowPartitionEqual(
 			return false, nil
 		}
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func windowPeers(
@@ -187,7 +187,7 @@ func windowPeers(
 	cancel *CancelFlag,
 ) (bool, error) {
 	for at, key := range keys {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return false, err
 		}
 		col := input.columns[key.column].cells
@@ -196,5 +196,5 @@ func windowPeers(
 			return false, nil
 		}
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }

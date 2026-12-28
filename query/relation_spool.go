@@ -240,10 +240,10 @@ func (s *relationSpool) materialize(
 	columnHeaders := saturatedProduct(
 		int64(columns), int64(unsafe.Sizeof(spoolColumn{})),
 	)
-	if err := reserveSpoolBytes(frame, resource, &charge, columnHeaders); err != nil {
+	if err := frame.reserveSpoolBytes(resource, &charge, columnHeaders); err != nil {
 		return s.abortMaterialize(wasEmpty, frame, charge, err)
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return s.abortMaterialize(wasEmpty, frame, charge, err)
 	}
 	// Acquire pooled backing buffers only after initial header admission
@@ -322,7 +322,7 @@ func (s *relationSpool) materialize(
 
 	rows := 0
 	for {
-		next, err := cursor.nextWithCancel(cancel)
+		next, err := cursor.NextWithCancel(cancel)
 		if err != nil {
 			return s.abortMaterialize(wasEmpty, frame, charge, err)
 		}
@@ -337,11 +337,11 @@ func (s *relationSpool) materialize(
 				fmt.Errorf("query: relation spool row count overflows int"),
 			)
 		}
-		if err := reserveSpoolBytes(frame, resource, &charge, rowCellBytes); err != nil {
+		if err := frame.reserveSpoolBytes(resource, &charge, rowCellBytes); err != nil {
 			return s.abortMaterialize(wasEmpty, frame, charge, err)
 		}
 		for column := 0; column < columns; column++ {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return s.abortMaterialize(wasEmpty, frame, charge, err)
 			}
 			owned, err := s.ownCellGrow(
@@ -371,8 +371,7 @@ func (s *relationSpool) abortMaterialize(
 	return 0, err
 }
 
-func reserveSpoolBytes(
-	frame *statementFrame,
+func (frame *statementFrame) reserveSpoolBytes(
 	resource string,
 	charge *int64,
 	additional int64,
@@ -402,8 +401,7 @@ func reserveSpoolBytes(
 	return nil
 }
 
-func reserveSpoolPayload(
-	frame *statementFrame,
+func (frame *statementFrame) reserveSpoolPayload(
 	resource string,
 	charge *int64,
 	currentLen, additional int,
@@ -411,7 +409,7 @@ func reserveSpoolPayload(
 	if additional < 0 || int64(currentLen) > int64(math.MaxInt)-int64(additional) {
 		return fmt.Errorf("query: relation spool payload exceeds address space")
 	}
-	return reserveSpoolBytes(frame, resource, charge, int64(additional))
+	return frame.reserveSpoolBytes(resource, charge, int64(additional))
 }
 
 func relationCellOwnedBytes(cell Cell) int {
@@ -429,7 +427,7 @@ func relationCellOwnedBytesCancelable(
 	if cell.raw == nil {
 		switch cell.kind {
 		case TypeNumber:
-			return encodedCellJSONBytes(cell), cancellationError(cancel)
+			return encodedCellJSONBytes(cell), cancel.err()
 		case TypeString:
 			encoded, escaped, err := relationEncodedStringBytesCancelable(
 				cell.text, cancel,
@@ -448,7 +446,7 @@ func relationCellOwnedBytesCancelable(
 			}
 			return encoded, nil
 		}
-		return 0, cancellationError(cancel)
+		return 0, cancel.err()
 	}
 	bytes := len(cell.raw)
 	if cell.kind == TypeString {
@@ -463,7 +461,7 @@ func relationCellOwnedBytesCancelable(
 			bytes += len(cell.text)
 		}
 	}
-	return bytes, cancellationError(cancel)
+	return bytes, cancel.err()
 }
 
 func relationJSONStringEscapedCancelable(
@@ -474,14 +472,14 @@ func relationJSONStringEscapedCancelable(
 		return bytes.IndexByte(raw, '\\') >= 0, nil
 	}
 	for i, b := range raw {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return false, err
 		}
 		if b == '\\' {
 			return true, nil
 		}
 	}
-	return false, cancellationError(cancel)
+	return false, cancel.err()
 }
 
 // relationEncodedStringBytesCancelable returns the exact minimal JSON encoding
@@ -493,7 +491,7 @@ func relationEncodedStringBytesCancelable(
 ) (bytes int, escaped bool, err error) {
 	bytes = 2 // quotes
 	for i := 0; i < len(text); i++ {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return 0, false, err
 		}
 		additional := 1
@@ -512,7 +510,7 @@ func relationEncodedStringBytesCancelable(
 		}
 		bytes += additional
 	}
-	return bytes, escaped, cancellationError(cancel)
+	return bytes, escaped, cancel.err()
 }
 
 func relationSpoolRetainedBytes(rows, columns int, payload int64) int64 {
@@ -527,7 +525,7 @@ func relationSpoolRetainedBytes(rows, columns int, payload int64) int64 {
 	return saturatedBytes(saturatedBytes(columnHeaders, cellBytes), payload)
 }
 
-func frameRemaining(frame *statementFrame) int64 {
+func (frame *statementFrame) remaining() int64 {
 	if frame == nil || frame.intermediate.limit < 0 {
 		return -1
 	}
@@ -556,7 +554,7 @@ func (s *relationSpool) reserveInitialSlab(hint int) {
 }
 
 func (s *relationSpool) allocGrowSpan(need int, frame *statementFrame) (slabID, off uint32, dst []byte) {
-	return s.allocGrowHintSpan(need, 0, frameRemaining(frame))
+	return s.allocGrowHintSpan(need, 0, frame.remaining())
 }
 
 func (s *relationSpool) allocGrowHintSpan(need, initialHint int, maxBudgetExtra int64) (slabID, off uint32, dst []byte) {
@@ -762,7 +760,7 @@ func (s *relationSpool) ownCellGrow(
 		rawLen = uint32(len(raw))
 	} else if cell.kind == TypeNumber {
 		need := encodedCellJSONBytes(cell)
-		if err := reserveSpoolPayload(frame, resource, charge, s.dataLen, need); err != nil {
+		if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, need); err != nil {
 			return spoolCell{}, err
 		}
 		var dst []byte
@@ -843,7 +841,7 @@ func copyBytesCancelable(dst, src []byte, cancel *CancelFlag) error {
 	}
 	const chunk = 32 << 10
 	for len(src) != 0 {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return err
 		}
 		n := min(len(src), chunk)
@@ -851,31 +849,13 @@ func copyBytesCancelable(dst, src []byte, cancel *CancelFlag) error {
 		dst = dst[n:]
 		src = src[n:]
 	}
-	return cancellationError(cancel)
-}
-
-func copyStringCancelable(dst []byte, src string, cancel *CancelFlag) error {
-	if cancel == nil {
-		copy(dst, src)
-		return nil
-	}
-	const chunk = 32 << 10
-	for len(src) != 0 {
-		if err := cancellationError(cancel); err != nil {
-			return err
-		}
-		n := min(len(src), chunk)
-		copy(dst[:n], src[:n])
-		dst = dst[n:]
-		src = src[n:]
-	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelFlag) error {
 	dst[0] = '"'
 	if !escaped {
-		if err := copyStringCancelable(dst[1:1+len(text)], text, cancel); err != nil {
+		if err := copyBytesCancelable(dst[1:1+len(text)], byteview.Bytes(text), cancel); err != nil {
 			return err
 		}
 		dst[1+len(text)] = '"'
@@ -885,7 +865,7 @@ func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelF
 	pos := 1
 	runStart := 0
 	for i := 0; i < len(text); i++ {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		b := text[i]
@@ -935,7 +915,7 @@ func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelF
 		pos += copy(dst[pos:], text[runStart:])
 	}
 	dst[pos] = '"'
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (s *relationSpool) appendOwnedBytesGrow(
@@ -956,11 +936,11 @@ func (s *relationSpool) appendOwnedBytesGrowSpan(
 	resource string,
 	charge *int64,
 ) (slabID, off uint32, dst []byte, err error) {
-	if err = reserveSpoolPayload(frame, resource, charge, s.dataLen, len(src)); err != nil {
+	if err = frame.reserveSpoolPayload(resource, charge, s.dataLen, len(src)); err != nil {
 		return spoolSlabNone, 0, nil, err
 	}
 	if len(src) == 0 {
-		return spoolSlabNone, 0, nil, cancellationError(cancel)
+		return spoolSlabNone, 0, nil, cancel.err()
 	}
 	slabID, off, dst = s.allocGrowSpan(len(src), frame)
 	if cancel == nil {
@@ -1046,7 +1026,7 @@ func (s *relationSpool) appendJSONStringGrowSpan(
 			(frame == nil || frame.intermediate.limit < 0 || int64(worst) <= frame.intermediate.remaining()) {
 			start := len(slab)
 			written, esc := encodeJSONStringSinglePass(slab[start:start+worst], text)
-			if err := reserveSpoolPayload(frame, resource, charge, s.dataLen, written); err != nil {
+			if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, written); err != nil {
 				return spoolSlabNone, 0, nil, false, err
 			}
 			end := start + written
@@ -1062,7 +1042,7 @@ func (s *relationSpool) appendJSONStringGrowSpan(
 	if encoded == math.MaxInt {
 		return spoolSlabNone, 0, nil, false, fmt.Errorf("query: relation spool payload exceeds address space")
 	}
-	if err := reserveSpoolPayload(frame, resource, charge, s.dataLen, encoded); err != nil {
+	if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, encoded); err != nil {
 		return spoolSlabNone, 0, nil, false, err
 	}
 	slabID, off, dst := s.allocGrowSpan(encoded, frame)

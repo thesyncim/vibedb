@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -38,121 +39,141 @@ type maskAggPred struct {
 	bval bool
 }
 
-type maskSingleRowAggPlan struct {
+const maskAggMaxCols = 8
+
+// The grouped path adds key slots and IN sets without reserving them for
+// single-row aggregates.
+type maskAggPlan struct {
 	predCount int
 	preds     [8]maskAggPred
 	colCount  int
-	aggKind   [8]aggKind
-	aggCol    [8]int // projected column index for SUM/COUNT(col); -1 for COUNT(*)
-	isIntSum  [8]bool
+	aggKind   [maskAggMaxCols]aggKind
+	aggCol    [maskAggMaxCols]int // projected column, group key slot, or -1 for COUNT(*)
 }
 
-func compileMaskSingleRowAgg(
-	p *plan,
-	valMap []int,
-	numMap []int,
-	coveredEq []string,
-) (maskSingleRowAggPlan, bool) {
-	var out maskSingleRowAggPlan
-	if !p.singleRow || p.grouped || len(p.order) != 0 ||
-		p.hasLimit || len(p.columns) == 0 || len(p.columns) > len(out.aggKind) {
+func (p *plan) compileMaskSingleRowAgg(valMap, numMap []int, coveredEq []string) (maskAggPlan, bool) {
+	var out maskAggPlan
+	if !p.singleRow || p.grouped || len(p.order) != 0 || p.hasLimit ||
+		!out.compileColumns(p.columns, nil, valMap, numMap) {
 		return out, false
 	}
-	for c, col := range p.columns {
-		switch col.agg {
-		case aggCount:
-			if col.value >= 0 {
-				if col.value >= len(valMap) {
-					return out, false
-				}
-				out.aggCol[c] = valMap[col.value]
-			} else {
-				out.aggCol[c] = -1
-			}
-			out.aggKind[c] = aggCount
-		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(numMap) {
-				return out, false
-			}
-			out.aggKind[c] = aggSum
-			out.aggCol[c] = numMap[col.num]
-			out.isIntSum[c] = true
-		default:
-			return out, false
-		}
-	}
-	out.colCount = len(p.columns)
-	if p.where != nil {
-		if !appendMaskAggPreds(&out, p.where, p.valuePaths, valMap, coveredEq) {
-			return out, false
-		}
-	}
-	return out, true
+	ok := out.appendPredicates(p.where, p.valuePaths, valMap, coveredEq, nil)
+	return out, ok
 }
 
-func appendMaskAggPreds(out *maskSingleRowAggPlan, node *compiledPredicate, valuePaths []compiledPath, valMap []int, coveredEq []string) bool {
+func (out *maskAggPlan) compileColumns(cols []planColumn, groupCols, valMap, numMap []int) bool {
+	if len(cols) == 0 || len(cols) > len(out.aggKind) {
+		return false
+	}
+	for c, col := range cols {
+		switch col.agg {
+		case aggNone:
+			slot := slices.Index(groupCols, col.value)
+			if slot < 0 {
+				return false
+			}
+			out.aggCol[c] = slot
+		case aggCount:
+			out.aggCol[c] = -1
+			if col.value >= 0 {
+				if col.value >= len(valMap) {
+					return false
+				}
+				out.aggCol[c] = valMap[col.value]
+			}
+		case aggSum:
+			if col.argType.IsFloat() || col.num < 0 || col.num >= len(numMap) {
+				return false
+			}
+			out.aggCol[c] = numMap[col.num]
+		default:
+			return false
+		}
+		out.aggKind[c] = col.agg
+	}
+	out.colCount = len(cols)
+	return true
+}
+
+func (out *maskAggPlan) appendPredicates(
+	node *compiledPredicate, valuePaths []compiledPath, valMap []int, coveredEq []string, in *maskGroupInSets,
+) bool {
 	if node == nil {
 		return true
 	}
-	switch node.kind {
-	case predAnd:
+	if node.kind == predAnd {
 		for _, kid := range node.kids {
-			if !appendMaskAggPreds(out, kid, valuePaths, valMap, coveredEq) {
+			if !out.appendPredicates(kid, valuePaths, valMap, coveredEq, in) {
 				return false
 			}
 		}
 		return true
+	}
+	kind := maskAggPredIsNull
+	if node.kind == predNot {
+		if len(node.kids) != 1 || node.kids[0] == nil || node.kids[0].kind != predIsNull {
+			return false
+		}
+		node = node.kids[0]
+		kind = maskAggPredIsNotNull
+	}
+	if node.col < 0 || node.col >= len(valMap) {
+		return false
+	}
+	col := valMap[node.col]
+	if node.kind == predIn {
+		return in != nil && in.add(col, node.lits)
+	}
+	if node.kind == predCmp && node.op == Eq && isSafeCoveredLiteral(node.lit) &&
+		slices.Contains(coveredEq, valuePaths[node.col].indexPath()) {
+		return true
+	}
+	if out.predCount >= len(out.preds) {
+		return false
+	}
+	pred := &out.preds[out.predCount]
+	switch node.kind {
+	case predIsNull:
+		*pred = maskAggPred{col: col, kind: kind}
 	case predCmp:
-		if node.col < 0 || node.col >= len(valMap) {
-			return false
-		}
-		if node.op == Eq && isSafeCoveredLiteral(node.lit) &&
-			isCoveredEqCol(valuePaths[node.col].indexPath(), coveredEq) {
-			return true
-		}
-		if out.predCount >= len(out.preds) {
-			return false
-		}
-		col := valMap[node.col]
 		switch node.lit.kind {
 		case kindNumber:
 			if !node.lit.isInt {
 				return false
 			}
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredInt, op: node.op, ival: node.lit.ival}
+			*pred = maskAggPred{col: col, kind: maskAggPredInt, op: node.op, ival: node.lit.ival}
 		case kindString:
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredStr, op: node.op, sval: node.lit.sval}
+			*pred = maskAggPred{col: col, kind: maskAggPredStr, op: node.op, sval: node.lit.sval}
 		case kindBool:
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredBool, op: node.op, bval: node.lit.bval}
+			*pred = maskAggPred{col: col, kind: maskAggPredBool, op: node.op, bval: node.lit.bval}
 		default:
 			return false
 		}
-		out.predCount++
-		return true
-	case predIsNull:
-		if out.predCount >= len(out.preds) || node.col < 0 || node.col >= len(valMap) {
-			return false
-		}
-		out.preds[out.predCount] = maskAggPred{col: valMap[node.col], kind: maskAggPredIsNull}
-		out.predCount++
-		return true
-	case predNot:
-		if len(node.kids) == 1 && node.kids[0] != nil && node.kids[0].kind == predIsNull {
-			k := node.kids[0]
-			if out.predCount >= len(out.preds) || k.col < 0 || k.col >= len(valMap) {
-				return false
-			}
-			out.preds[out.predCount] = maskAggPred{col: valMap[k.col], kind: maskAggPredIsNotNull}
-			out.predCount++
-			return true
-		}
-		return false
 	default:
 		return false
 	}
+	out.predCount++
+	return true
 }
 
-func evalMaskAggPred(pred *maskAggPred, cv storeio.CompactPointValue) (match bool, ok bool) {
+// counts holds the COUNT result or the number of inputs to SUM for each
+// output slot. A zero count distinguishes a NULL sum from a sum of zero.
+type maskAggTotals struct {
+	counts [maskAggMaxCols]int
+	sums   [maskAggMaxCols]int64
+}
+
+func (t *maskAggTotals) addInt(c int, v int64) bool {
+	sum, ok := checkedAddInt64(t.sums[c], v)
+	if !ok {
+		return false
+	}
+	t.sums[c] = sum
+	t.counts[c]++
+	return true
+}
+
+func (pred *maskAggPred) eval(cv storeio.CompactPointValue) (match bool, ok bool) {
 	switch pred.kind {
 	case maskAggPredInt:
 		if cv.Kind != storeio.CompactPointInt64 {
@@ -229,7 +250,7 @@ func evalMaskAggPred(pred *maskAggPred, cv storeio.CompactPointValue) (match boo
 }
 
 func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) error {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return err
 	}
 	nRows := sc.RowCount()
@@ -245,7 +266,7 @@ func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) 
 		}
 		matched := true
 		for pi := range agg.predCount {
-			m, ok := evalMaskAggPred(&agg.preds[pi], sc.Col(agg.preds[pi].col, ri))
+			m, ok := agg.preds[pi].eval(sc.Col(agg.preds[pi].col, ri))
 			if !ok {
 				s.maskFellBack = true
 				return errFileSmallDeclined
@@ -262,11 +283,11 @@ func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) 
 			if agg.aggKind[c] == aggCount {
 				colIdx := agg.aggCol[c]
 				if colIdx < 0 {
-					s.maskAggCounts[c]++
+					s.maskTotals.counts[c]++
 				} else {
 					k := sc.Col(colIdx, ri).Kind
 					if k != storeio.CompactPointNull && k != storeio.CompactPointMissing {
-						s.maskAggCounts[c]++
+						s.maskTotals.counts[c]++
 					}
 				}
 				continue
@@ -276,33 +297,15 @@ func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) 
 				cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
 				continue
 			}
-			if cv.Kind != storeio.CompactPointInt64 {
+			if cv.Kind != storeio.CompactPointInt64 || !s.maskTotals.addInt(c, cv.IntVal) {
 				s.maskFellBack = true
 				return errFileSmallDeclined
-			}
-			if s.maskAggNumN[c] == 0 {
-				s.maskAggSums[c] = cv.IntVal
-				s.maskAggNumN[c] = 1
-			} else {
-				sum, ok := checkedAddInt64(s.maskAggSums[c], cv.IntVal)
-				if !ok {
-					s.maskFellBack = true
-					return errFileSmallDeclined
-				}
-				s.maskAggSums[c] = sum
-				s.maskAggNumN[c]++
 			}
 		}
 	}
 	return nil
 }
 
-// tryRunFileMasksProjected executes a bounded single-table masked query by
-// decoding ONLY referenced column streams directly from each
-// CompactPrimaryStripeView without reconstructing untouched columns or
-// re-parsing JSON documents. Falls back cleanly (before publishing any result)
-// when any selected leaf has overlay records, overflow rows, union shapes,
-// escaped strings/keys, or duplicate top-level keys.
 func readVRT1CompactPointValue(vrt *durable.TypedTupleSchema, raw []byte, colIdx int) (storeio.CompactPointValue, bool) {
 	if colIdx < 0 {
 		return storeio.CompactPointValue{Kind: storeio.CompactPointMissing}, true
@@ -344,6 +347,12 @@ func readVRT1CompactPointValue(vrt *durable.TypedTupleSchema, raw []byte, colIdx
 	}
 }
 
+// tryRunFileMasksProjected executes a bounded single-table masked query by
+// decoding ONLY referenced column streams directly from each
+// CompactPrimaryStripeView without reconstructing untouched columns or
+// re-parsing JSON documents. Falls back cleanly (before publishing any result)
+// when any selected leaf has overlay records, overflow rows, union shapes,
+// escaped strings/keys, or duplicate top-level keys.
 func (p *plan) tryRunFileMasksProjected(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -384,21 +393,14 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskRawFn = s.onMaskProjectedRaw
 	}
 	coveredEq := e.Workspace.storeCoveredEqCols
-	coveredSame := s.maskProjCoveredN == len(coveredEq)
-	if coveredSame {
-		for i := range coveredEq {
-			if s.maskProjCovered[i] != coveredEq[i] {
-				coveredSame = false
-				break
-			}
-		}
-	}
+	coveredSame := len(coveredEq) == s.maskProjCoveredN && len(coveredEq) <= len(s.maskProjCovered) &&
+		slices.Equal(s.maskProjCovered[:len(coveredEq)], coveredEq)
 	// Decide whether a column can be omitted because an exact index prefix already proved col = const.
 	isSkippedPredOnlyCol := func(vpIdx int) bool {
 		if !p.singleRow && !p.grouped {
 			return false
 		}
-		if len(coveredEq) == 0 || !isCoveredEqCol(p.valuePaths[vpIdx].indexPath(), coveredEq) {
+		if len(coveredEq) == 0 || !slices.Contains(coveredEq, p.valuePaths[vpIdx].indexPath()) {
 			return false
 		}
 		// Never skip a column referenced by SELECT, GROUP BY, or ORDER BY.
@@ -413,7 +415,7 @@ func (p *plan) tryRunFileMasksProjected(
 			}
 		}
 		// Verify p.where references vpIdx only in top-level AND equality conjuncts with safe literals.
-		return predOnlySafeEqOnCol(p.where, vpIdx)
+		return p.where.onlySafeEqOnCol(vpIdx)
 	}
 	if s.maskProjPlan != p || !coveredSame || s.maskProjMode != 1 {
 		keys := s.maskProjKeys[:0]
@@ -426,31 +428,19 @@ func (p *plan) tryRunFileMasksProjected(
 				continue
 			}
 			name := vp.name
-			found := -1
-			for j := range keys {
-				if keys[j] == name {
-					found = j
-					break
-				}
-			}
+			found := slices.Index(keys, name)
 			if found < 0 {
 				found = len(keys)
 				keys = append(keys, name)
 			}
 			valMap[i] = found
-			valRaw[i] = predicateNeedsRaw(p.where, i)
+			valRaw[i] = p.where.needsRaw(i)
 		}
 		numMap := resize(s.maskNumColMap, len(p.numPaths))
 		numRaw := resize(s.maskNumNeedsRaw, len(p.numPaths))
 		for i, np := range p.numPaths {
 			name := np.name
-			found := -1
-			for j := range keys {
-				if keys[j] == name {
-					found = j
-					break
-				}
-			}
+			found := slices.Index(keys, name)
 			if found < 0 {
 				found = len(keys)
 				keys = append(keys, name)
@@ -543,11 +533,10 @@ func (p *plan) tryRunFileMasksProjected(
 	}
 	withKeys := span != nil && span.keep.filter != nil
 	var err error
-	if fusedAgg, aggOK := compileMaskSingleRowAgg(p, s.maskValColMap, s.maskNumColMap, coveredEq); aggOK {
+	if fusedAgg, aggOK := p.compileMaskSingleRowAgg(s.maskValColMap, s.maskNumColMap, coveredEq); aggOK {
 		s.maskAgg = fusedAgg
-		clear(s.maskAggCounts[:fusedAgg.colCount])
-		clear(s.maskAggSums[:fusedAgg.colCount])
-		clear(s.maskAggNumN[:fusedAgg.colCount])
+		clear(s.maskTotals.counts[:fusedAgg.colCount])
+		clear(s.maskTotals.sums[:fusedAgg.colCount])
 		if vrtSchema != nil {
 			var vrtCols [64]int
 			for i, name := range s.maskProjKeys {
@@ -558,7 +547,7 @@ func (p *plan) tryRunFileMasksProjected(
 			e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(
 				masks, lower, upper, e.file.overflow[:0], lowerExclusive,
 				func(key, value []byte) error {
-					if err := s.work.checkCanceled(); err != nil {
+					if err := s.work.cancel.err(); err != nil {
 						return err
 					}
 					if filterKeys && !s.span.kept(key) {
@@ -575,7 +564,7 @@ func (p *plan) tryRunFileMasksProjected(
 							s.maskFellBack = true
 							return errFileSmallDeclined
 						}
-						m, mok := evalMaskAggPred(&agg.preds[pi], cv)
+						m, mok := agg.preds[pi].eval(cv)
 						if !mok {
 							s.maskFellBack = true
 							return errFileSmallDeclined
@@ -588,7 +577,7 @@ func (p *plan) tryRunFileMasksProjected(
 						if agg.aggKind[c] == aggCount {
 							colIdx := agg.aggCol[c]
 							if colIdx < 0 {
-								s.maskAggCounts[c]++
+								s.maskTotals.counts[c]++
 							} else {
 								cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[colIdx])
 								if !ok {
@@ -596,7 +585,7 @@ func (p *plan) tryRunFileMasksProjected(
 									return errFileSmallDeclined
 								}
 								if cv.Kind != storeio.CompactPointNull && cv.Kind != storeio.CompactPointMissing {
-									s.maskAggCounts[c]++
+									s.maskTotals.counts[c]++
 								}
 							}
 							continue
@@ -610,21 +599,9 @@ func (p *plan) tryRunFileMasksProjected(
 							cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
 							continue
 						}
-						if cv.Kind != storeio.CompactPointInt64 {
+						if cv.Kind != storeio.CompactPointInt64 || !s.maskTotals.addInt(c, cv.IntVal) {
 							s.maskFellBack = true
 							return errFileSmallDeclined
-						}
-						if s.maskAggNumN[c] == 0 {
-							s.maskAggSums[c] = cv.IntVal
-							s.maskAggNumN[c] = 1
-						} else {
-							sum, aok := checkedAddInt64(s.maskAggSums[c], cv.IntVal)
-							if !aok {
-								s.maskFellBack = true
-								return errFileSmallDeclined
-							}
-							s.maskAggSums[c] = sum
-							s.maskAggNumN[c]++
 						}
 					}
 					return nil
@@ -650,26 +627,26 @@ func (p *plan) tryRunFileMasksProjected(
 		s.stats.Batches = 1
 		for c := range fusedAgg.colCount {
 			if fusedAgg.aggKind[c] == aggCount {
-				slot.accs[c].count = s.maskAggCounts[c]
-			} else if s.maskAggNumN[c] > 0 {
+				slot.accs[c].count = s.maskTotals.counts[c]
+			} else if s.maskTotals.counts[c] > 0 {
 				slot.accs[c].flags = aggFlagInlineSum
-				slot.accs[c].smallCoeff = s.maskAggSums[c]
+				slot.accs[c].smallCoeff = s.maskTotals.sums[c]
 				slot.accs[c].smallScale = 0
-				slot.accs[c].numN = s.maskAggNumN[c]
+				slot.accs[c].numN = s.maskTotals.counts[c]
 			}
 		}
-		if err := prepareResult(&e.Result, p, 1); err != nil {
+		if err := e.Result.prepare(p, 1); err != nil {
 			return true, err
 		}
 		if err := p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace); err != nil {
 			return true, err
 		}
-		return true, s.work.checkCanceled()
+		return true, s.work.cancel.err()
 	}
 	if vrtSchema != nil {
 		return false, nil
 	}
-	if fusedGrp, grpOK := compileMaskGroupAgg(p, s.maskValColMap, s.maskNumColMap, coveredEq); grpOK {
+	if fusedGrp, grpOK := p.compileMaskGroupAgg(s.maskValColMap, s.maskNumColMap, coveredEq); grpOK {
 		if s.maskGroup == nil {
 			s.maskGroup = &maskGroupAggState{}
 		}
@@ -693,7 +670,7 @@ func (p *plan) tryRunFileMasksProjected(
 		if err := p.fillMaskGroupResult(&e.Result, s.maskGroup, e.Options.Cancel); err != nil {
 			return true, err
 		}
-		return true, s.work.checkCanceled()
+		return true, s.work.cancel.err()
 	}
 	// If any valuePath was skipped as covered-eq and neither fused path accepted
 	// the plan, decline cleanly rather than reading valMap[i] == -1.
@@ -727,12 +704,12 @@ func (p *plan) tryRunFileMasksProjected(
 			e.Result, err = p.fileGroupResultInto(e.Result, nil, &e.Workspace)
 			return true, err
 		case p.singleRow:
-			if err := prepareResult(&e.Result, p, 1); err != nil {
+			if err := e.Result.prepare(p, 1); err != nil {
 				return true, err
 			}
 			return true, p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace)
 		default:
-			return true, prepareResult(&e.Result, p, 0)
+			return true, e.Result.prepare(p, 0)
 		}
 	}
 
@@ -777,7 +754,7 @@ func (p *plan) tryRunFileMasksProjected(
 	case p.grouped:
 		e.Result, err = p.fileGroupResultInto(e.Result, part.groups, &e.Workspace)
 	case p.singleRow:
-		if err = prepareResult(&e.Result, p, 1); err == nil {
+		if err = e.Result.prepare(p, 1); err == nil {
 			err = p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace)
 		}
 	default:
@@ -786,7 +763,7 @@ func (p *plan) tryRunFileMasksProjected(
 	if err != nil {
 		return true, err
 	}
-	return true, s.work.checkCanceled()
+	return true, s.work.cancel.err()
 }
 
 func (s *fileSmallScan) onMaskProjectedRaw(_, _ []byte) error {
@@ -795,7 +772,7 @@ func (s *fileSmallScan) onMaskProjectedRaw(_, _ []byte) error {
 }
 
 func (s *fileSmallScan) onMaskProjectedBatch(sc *storeio.MaskProjectScratch) error {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return err
 	}
 	nRows := sc.RowCount()

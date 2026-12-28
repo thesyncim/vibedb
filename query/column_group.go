@@ -341,7 +341,7 @@ func (a *colAgg) fold(g *colGrouping, gid int32, x, count int64, text colString)
 		if a.typ.kind == colText {
 			c := bytes.Compare(text.text, a.best[gid].text)
 			if first || c != 0 && c < 0 == (a.kind == sqlast.AggMin) {
-				a.best[gid] = colCopyString(&g.arena, text)
+				a.best[gid] = g.arena.copyColString(text)
 			}
 		} else if first || x < a.acc[gid] == (a.kind == sqlast.AggMin) {
 			a.acc[gid] = x

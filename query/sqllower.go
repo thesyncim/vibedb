@@ -70,10 +70,10 @@ func (s *Statement) lower(args []any) error {
 			// SCORE() resolves after ==> slots are numbered: it needs the
 			// finished plan. A re-lowered statement reuses its persisted
 			// scalar deps and performs no duplicate surgery.
-			err = bindScorePlan(s, p)
+			err = s.bindScorePlan(p)
 		}
 		if err == nil {
-			bindColumnarGroupPostOrder(s, p)
+			s.bindColumnarGroupPostOrder(p)
 			s.q.built = c.outcome(p, nil)
 			s.cached = s.canCacheLowering()
 			s.lowerErr = nil

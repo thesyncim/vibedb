@@ -83,8 +83,7 @@ func (t *extKeyTable) release() {
 	t.keyArena = nil
 }
 
-func reserveExtIntermediate(
-	budget *intermediateBudget,
+func (budget *intermediateBudget) reserveExt(
 	charged *int64,
 	resource string,
 	bytes int64,
@@ -123,7 +122,7 @@ func (t *extKeyTable) ensureTableReady(
 			}
 			need = saturatedProduct(16, extKeySlotBytes)
 		}
-		if err := reserveExtIntermediate(budget, charged, resource, need); err != nil {
+		if err := budget.reserveExt(charged, resource, need); err != nil {
 			return err
 		}
 		t.tableCharged = true
@@ -143,7 +142,7 @@ func (t *extKeyTable) grow(
 	}
 	nextBytes := saturatedProduct(int64(newCap), extKeySlotBytes)
 	if delta := nextBytes - prevCharged; delta > 0 {
-		if err := reserveExtIntermediate(budget, charged, resource, delta); err != nil {
+		if err := budget.reserveExt(charged, resource, delta); err != nil {
 			return err
 		}
 	}
@@ -185,7 +184,7 @@ func (t *extKeyTable) reserveInsertBytes(
 	}
 	const perEntryFixed = uint64Bytes + 2*uint32Bytes
 	need := saturatedBytes(perEntryFixed, int64(keyBytes))
-	return reserveExtIntermediate(budget, charged, resource, need)
+	return budget.reserveExt(charged, resource, need)
 }
 
 func (t *extKeyTable) findOrInsert(

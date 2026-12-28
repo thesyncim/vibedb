@@ -857,7 +857,7 @@ func (r *statementScalar) tryExecuteBatchCustomFuncs(
 	r.resultArena.reset()
 
 	for outIdx, p := range plans {
-		if err := cancellationError(options.Cancel); err != nil {
+		if err := options.Cancel.err(); err != nil {
 			return true, err
 		}
 		dstOff := outIdx * rows

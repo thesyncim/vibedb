@@ -24,7 +24,7 @@ import (
 // A missing tin index and an invalid query are both statement errors naming
 // the path, exactly like the heap path.
 
-// bindFilePredMatches resolves every ==> node under pd through resolve,
+// bindFileMatches resolves every ==> node under pd through resolve,
 // which returns the owning durable snapshot's generation-pinned tin build.
 // Parsing runs against the build's index — wildcard and fuzzy expansions
 // pin to the dictionary being scanned — and the build itself stays on the
@@ -32,8 +32,7 @@ import (
 // nodes are never touched, so a nil inner snapshot (a cataloged table
 // with no backing file) only errors when its plan actually declares full
 // text.
-func bindFilePredMatches(
-	pd *compiledPredicate,
+func (pd *compiledPredicate) bindFileMatches(
 	owner *plan,
 	snapshot *durable.Snapshot,
 	queries []tin.Query,
@@ -99,27 +98,26 @@ func bindFilePredMatches(
 	}
 recurse:
 	for _, kid := range pd.kids {
-		if err := bindFilePredMatches(kid, owner, snapshot, queries, builds, cache); err != nil {
+		if err := kid.bindFileMatches(owner, snapshot, queries, builds, cache); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// bindFilePlanMatches binds one plan level against its own durable snapshot,
+// bindFileMatchTree binds one plan level against its own durable snapshot,
 // recursing into join and mark inner plans with theirs. Inner snapshots come
 // from the database cut, the same source the join and mark binders pin.
 // builds parallels queries: the generation-pinned build each slot parsed
 // against, retained for index-pruned candidate masks.
-func bindFilePlanMatches(
-	p *plan,
+func (p *plan) bindFileMatchTree(
 	snapshot *durable.Snapshot,
 	catalog durable.DatabaseSnapshot,
 	queries []tin.Query,
 	builds []*durable.TinBuild,
 	cache []fileTinParseCacheEntry,
 ) error {
-	if err := bindFilePredMatches(p.where, p, snapshot, queries, builds, cache); err != nil {
+	if err := p.where.bindFileMatches(p, snapshot, queries, builds, cache); err != nil {
 		return err
 	}
 	for i := range p.joins {
@@ -130,9 +128,7 @@ func bindFilePlanMatches(
 				p.joins[i].collection,
 			)
 		}
-		if err := bindFilePlanMatches(
-			p.joins[i].inner, inner, catalog, queries, builds, cache,
-		); err != nil {
+		if err := p.joins[i].inner.bindFileMatchTree(inner, catalog, queries, builds, cache); err != nil {
 			return err
 		}
 	}
@@ -144,9 +140,7 @@ func bindFilePlanMatches(
 				p.marks[i].collection,
 			)
 		}
-		if err := bindFilePlanMatches(
-			p.marks[i].inner, inner, catalog, queries, builds, cache,
-		); err != nil {
+		if err := p.marks[i].inner.bindFileMatchTree(inner, catalog, queries, builds, cache); err != nil {
 			return err
 		}
 	}
@@ -231,7 +225,7 @@ func (p *plan) bindFileMatchesCached(
 		cache = tinScratch.parseCache[:p.matchCount]
 	}
 	queries := w.matchQueries
-	if err := bindFilePlanMatches(p, snapshot, catalog, queries, w.matchTinBuilds, cache); err != nil {
+	if err := p.bindFileMatchTree(snapshot, catalog, queries, w.matchTinBuilds, cache); err != nil {
 		return err
 	}
 	w.eval.bindMatches(queries)
@@ -267,14 +261,14 @@ func (p *plan) bindFileOverlayMatches(
 	w.matchShards = w.matchShards[:0]
 	w.matchPatterns = w.matchPatterns[:0]
 	for i := range p.joins {
-		if planHasMatch(p.joins[i].inner) {
+		if p.joins[i].inner.hasMatch() {
 			return fmt.Errorf(
 				"query: ==> full-text match is not supported over join inner plans on the overlay path",
 			)
 		}
 	}
 	for i := range p.marks {
-		if planHasMatch(p.marks[i].inner) {
+		if p.marks[i].inner.hasMatch() {
 			return fmt.Errorf(
 				"query: ==> full-text match is not supported over correlated subqueries on the overlay path",
 			)
@@ -303,17 +297,14 @@ func (p *plan) bindFileOverlayMatches(
 	if hasPending {
 		stagedByPath = buildStagedOverlayTinIndexes(p.where, p, overlay)
 	}
-	if err := bindFilePredMatchesWithOverlay(
-		p.where, p, fileTinResolver(snapshot), &stagedByPath, queries, w.matchTinBuilds,
-	); err != nil {
+	if err := p.where.bindFileMatchesWithOverlay(p, fileTinResolver(snapshot), &stagedByPath, queries, w.matchTinBuilds); err != nil {
 		return err
 	}
 	w.eval.bindMatches(queries)
 	return nil
 }
 
-func bindFilePredMatchesWithOverlay(
-	pd *compiledPredicate,
+func (pd *compiledPredicate) bindFileMatchesWithOverlay(
 	owner *plan,
 	resolve func(path string) (*durable.TinBuild, error),
 	stagedByPath *stagedOverlayTinSet,
@@ -357,7 +348,7 @@ func bindFilePredMatchesWithOverlay(
 		builds[pd.slot] = build
 	}
 	for _, kid := range pd.kids {
-		if err := bindFilePredMatchesWithOverlay(kid, owner, resolve, stagedByPath, queries, builds); err != nil {
+		if err := kid.bindFileMatchesWithOverlay(owner, resolve, stagedByPath, queries, builds); err != nil {
 			return err
 		}
 	}
@@ -493,8 +484,8 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 	return out
 }
 
-// planHasMatch reports whether any ==> node sits under pl.
-func planHasMatch(pl *plan) bool {
+// hasMatch reports whether any ==> node sits under pl.
+func (pl *plan) hasMatch() bool {
 	if pl == nil {
 		return false
 	}
@@ -517,12 +508,12 @@ func planHasMatch(pl *plan) bool {
 		return true
 	}
 	for i := range pl.joins {
-		if planHasMatch(pl.joins[i].inner) {
+		if pl.joins[i].inner.hasMatch() {
 			return true
 		}
 	}
 	for i := range pl.marks {
-		if planHasMatch(pl.marks[i].inner) {
+		if pl.marks[i].inner.hasMatch() {
 			return true
 		}
 	}

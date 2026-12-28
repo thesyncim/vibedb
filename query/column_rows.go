@@ -236,7 +236,7 @@ func (f *colFetch) takeRow(raw []byte) error {
 		if document, err = ParseJSONCellInto(raw, &f.text); err == nil {
 			document = f.result.ownFileCell(document)
 		}
-	} else if f.single, err = colBlocksOf(&f.run.tape, raw, f.late.pointers, f.single); err == nil {
+	} else if f.single, err = f.run.tape.colBlocksOf(raw, f.late.pointers, f.single); err == nil {
 		err = f.decode(f.single, 1)
 	}
 	if err != nil {

@@ -38,11 +38,11 @@ const (
 // false result leaves the statement unchanged, so callers can fall back to
 // ordinary statement teardown without losing a prepared plan.
 func (s *Statement) ResetReadBindingsForReuse() (retainedBytes int64, ok bool) {
-	if !readReuseStatementShape(s) {
+	if !s.reusableShape(false) {
 		return 0, false
 	}
-	retainedBytes, ok = readReuseStatementBytes(s)
-	if !ok || !readReuseRebasePathMetadata(s) {
+	retainedBytes, ok = s.readReuseBytes()
+	if !ok || !s.rebaseReadReusePaths() {
 		return 0, false
 	}
 
@@ -87,13 +87,9 @@ func (s *Statement) ResetReadBindingsForReuse() (retainedBytes int64, ok bool) {
 	return retainedBytes, true
 }
 
-func readReuseStatementShape(s *Statement) bool {
-	return reusableShape(s, false)
-}
-
 // The parser represents a mutation filter as SELECT COUNT(*) WHERE ... .
 // It borrows compiler storage only. Ordinary reads must still project paths.
-func reusableShape(s *Statement, mutationFilter bool) bool {
+func (s *Statement) reusableShape(mutationFilter bool) bool {
 	if s == nil || s.tree == nil || s.prepareMode || s.nested != nil ||
 		s.correlation != nil || s.c.oneShot || s.parameterTypeHints != nil ||
 		s.preserveDocumentUnknown || s.paramBase != 0 ||
@@ -154,7 +150,7 @@ func reusableShape(s *Statement, mutationFilter bool) bool {
 // strings still point into the old one. The current buffer contains every
 // rendered spelling, so rebase those strings before reporting its capacity as
 // the sole owned text arena. Aliases borrow the separately accounted AST.
-func readReuseRebasePathMetadata(s *Statement) bool {
+func (s *Statement) rebaseReadReusePaths() bool {
 	if s.outputs != len(s.tree.Columns) || len(s.names) != s.outputs {
 		return false
 	}
@@ -252,7 +248,7 @@ func readReusePredicate(expr *sqlast.Expr, params, depth int) (int, bool) {
 	}
 }
 
-func readReuseStatementBytes(s *Statement) (int64, bool) {
+func (s *Statement) readReuseBytes() (int64, bool) {
 	total := int64(unsafe.Sizeof(*s))
 	add := func(n int64) bool {
 		if n < 0 || total > maxReadReuseInt64-n {
@@ -277,13 +273,13 @@ func readReuseStatementBytes(s *Statement) (int64, bool) {
 	return total, true
 }
 
-// readReuseCompilerBytes accounts only the compiler storage the direct-read
+// readReuseBytes accounts only the compiler storage the direct-read
 // reset is willing to retain. The compiler value is embedded in Statement and
 // is included here so the bounded compiler decision charges the full object;
 // ResetReadBindingsForReuse subtracts that embedded value before adding the
 // dynamic storage to the Statement count. The plan/result objects are separate
 // allocations and are charged explicitly.
-func readReuseCompilerBytes(c *compiler) (int64, bool) {
+func (c *compiler) readReuseBytes() (int64, bool) {
 	if c == nil || c.oneShot {
 		return 0, false
 	}
@@ -406,10 +402,10 @@ func (r *ReadScratch) Take(s *Statement) bool {
 }
 
 func (r *ReadScratch) take(s *Statement, mutationFilter bool) bool {
-	if r == nil || !reusableShape(s, mutationFilter) || s.distinctOn != nil || s.extAgg != nil {
+	if r == nil || !s.reusableShape(mutationFilter) || s.distinctOn != nil || s.extAgg != nil {
 		return false
 	}
-	if n, ok := readReuseStatementBytes(s); !ok || n > 64<<10 || cap(s.args) > readReuseMaxParams {
+	if n, ok := s.readReuseBytes(); !ok || n > 64<<10 || cap(s.args) > readReuseMaxParams {
 		return false
 	}
 	s.c.resetReadReuse()

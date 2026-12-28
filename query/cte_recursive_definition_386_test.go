@@ -28,9 +28,7 @@ func TestRecursiveCTEDefinitionRejectsTermRangeOverflow386(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = installStatementRecursiveDefinition(
-		owner, owner.cteCatalog().defs[0], descriptor, "seeds",
-	)
+	_, err = owner.installRecursiveDefinition(owner.cteCatalog().defs[0], descriptor, "seeds")
 	if !errors.Is(err, errStatementRecursiveDefinition) {
 		t.Fatalf("386 term range overflow error = %v", err)
 	}

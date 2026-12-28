@@ -66,7 +66,7 @@ func appendFilterTerms(dst []filterterm.Term, p *plan, pred *compiledPredicate) 
 			}
 			pred = pred.kids[0]
 		}
-		field, ok := filterField(p, pred.col)
+		field, ok := p.filterField(pred.col)
 		if !ok {
 			return dst, false
 		}
@@ -75,7 +75,7 @@ func appendFilterTerms(dst []filterterm.Term, p *plan, pred *compiledPredicate) 
 		if pred.insensitive || pred.boundPath != "" || pred.op > Ge {
 			return dst, false
 		}
-		field, ok := filterField(p, pred.col)
+		field, ok := p.filterField(pred.col)
 		if !ok {
 			return dst, false
 		}
@@ -105,7 +105,7 @@ func appendFilterTerms(dst []filterterm.Term, p *plan, pred *compiledPredicate) 
 }
 
 // filterField names a driving-table column that is one top-level field.
-func filterField(p *plan, col int) (string, bool) {
+func (p *plan) filterField(col int) (string, bool) {
 	if col < 0 || col >= len(p.valuePaths) {
 		return "", false
 	}

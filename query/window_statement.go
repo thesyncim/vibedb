@@ -210,7 +210,7 @@ func (s *Statement) prepareWindow(
 	}
 	w.input = input
 
-	starts, err := windowInputStarts(input, &w.inputTree)
+	starts, err := input.windowInputStarts(&w.inputTree)
 	if err != nil {
 		return err
 	}
@@ -672,8 +672,7 @@ func (w *statementWindow) windowLocation(expr *sqlast.WindowExpr) (int, int) {
 	return -1, -1
 }
 
-func windowInputStarts(
-	input *Statement,
+func (input *Statement) windowInputStarts(
 	tree *sqlast.SelectStmt,
 ) ([]int, error) {
 	starts := make([]int, len(tree.Columns)+1)
@@ -1010,7 +1009,7 @@ func (w *statementWindow) run(
 	bindPlan bool,
 ) (Cursor, error) {
 	w.releaseExecution(frame)
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	// Bind before any stage runs. Window plans retain their prepared metadata,
@@ -1049,7 +1048,7 @@ func (w *statementWindow) run(
 		"window input spool",
 	)
 	frame.intermediate.release(resultBytes)
-	clearExecBorrowedViews(&w.inputExec)
+	w.inputExec.clearBorrowedViews()
 	w.input.releaseRelations(frame)
 	if materializeErr != nil {
 		w.releaseExecution(frame)
@@ -1087,8 +1086,8 @@ func (w *statementWindow) run(
 		parent.Options.ResultBytes = remaining
 	}
 	inputStats := w.inputExec.Stats
-	if err := owner.q.runInto(parent, fromRelationSpool(&w.view), nil, nil); err != nil {
-		clearExecBorrowedViews(parent)
+	if err := owner.q.runInto(parent, w.view.source(), nil, nil); err != nil {
+		parent.clearBorrowedViews()
 		w.releaseExecution(frame)
 		var resultErr *ResultBudgetError
 		if intermediateResource != "" && errors.As(err, &resultErr) &&
@@ -1136,7 +1135,7 @@ func (s *statementWindowStage) validateRangeOrder(
 		}
 	}
 	for row := range input.columns[column].cells {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		kind := input.kindAt(column, row)
@@ -1149,7 +1148,7 @@ func (s *statementWindowStage) validateRangeOrder(
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (w *statementWindow) bindView() {
@@ -1172,7 +1171,7 @@ func (w *statementWindow) releaseExecution(frame *statementFrame) {
 	if w == nil {
 		return
 	}
-	clearExecBorrowedViews(&w.inputExec)
+	w.inputExec.clearBorrowedViews()
 	if w.input != nil {
 		w.input.releaseRelations(frame)
 	}
@@ -1194,7 +1193,7 @@ func (w *statementWindow) discardExecution() {
 	if w == nil {
 		return
 	}
-	clearExecBorrowedViews(&w.inputExec)
+	w.inputExec.clearBorrowedViews()
 	if w.input != nil {
 		w.input.discardRelations()
 	}

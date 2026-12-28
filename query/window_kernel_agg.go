@@ -35,8 +35,7 @@ func windowDistinctCapacity(entries int) (int, error) {
 	return int(groups * swissGroupWidth), nil
 }
 
-func windowAggregateValue(
-	input *relationSpool,
+func (input *relationSpool) windowAggregateValue(
 	function windowFunctionSpec,
 	row int,
 ) (scalar, bool) {
@@ -85,7 +84,7 @@ func windowAggregateValue(
 
 func (e *windowExecutor) resetWindowDistinct(cancel *CancelFlag) error {
 	for at := range e.distinctEntries {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return err
 		}
 		slot := int(e.distinctEntries[at].slot)
@@ -96,7 +95,7 @@ func (e *windowExecutor) resetWindowDistinct(cancel *CancelFlag) error {
 		e.distinctSlots[slot] = 0
 	}
 	e.distinctEntries = e.distinctEntries[:0]
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) findWindowDistinct(
@@ -115,7 +114,7 @@ func (e *windowExecutor) findWindowDistinct(
 	numGroups := int(e.distinctGroupMask + 1)
 	step := uint64(1)
 	for probes := 0; probes < numGroups; probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			return nil, false, err
 		}
 		base := int(g * swissGroupWidth)
@@ -244,7 +243,7 @@ func (e *windowExecutor) walkDistinct(
 	rows := partitionEnd - partitionStart
 	lo, hi, group := 0, 0, 0
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		selection, err := e.resolveWindowFrameSelection(
@@ -254,11 +253,11 @@ func (e *windowExecutor) walkDistinct(
 			return err
 		}
 		for hi < selection.hi {
-			if err := cancellationCheckpoint(cancel, hi); err != nil {
+			if err := cancel.checkpoint(hi); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+hi]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
 					return err
 				}
@@ -266,11 +265,11 @@ func (e *windowExecutor) walkDistinct(
 			hi++
 		}
 		for lo < selection.lo {
-			if err := cancellationCheckpoint(cancel, lo); err != nil {
+			if err := cancel.checkpoint(lo); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+lo]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
 					return err
 				}
@@ -278,14 +277,14 @@ func (e *windowExecutor) walkDistinct(
 			lo++
 		}
 		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return err
 			}
 			if !selection.excluded(at) {
 				continue
 			}
 			row := e.order[partitionStart+at]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
 					return err
 				}
@@ -302,21 +301,21 @@ func (e *windowExecutor) walkDistinct(
 			return err
 		}
 		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return err
 			}
 			if !selection.excluded(at) {
 				continue
 			}
 			row := e.order[partitionStart+at]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) walkCount(
@@ -337,11 +336,11 @@ func (e *windowExecutor) walkCount(
 		counts = e.sortScratch[:rows]
 		count := 0
 		for position := range counts {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+position]
-			if _, include := windowAggregateValue(input, function, row); include {
+			if _, include := input.windowAggregateValue(function, row); include {
 				count++ // At most rows, which already fits in int.
 			}
 			counts[position] = count
@@ -349,7 +348,7 @@ func (e *windowExecutor) walkCount(
 	}
 	group := 0
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		selection, err := e.resolveWindowFrameSelection(
@@ -372,7 +371,7 @@ func (e *windowExecutor) walkCount(
 			return err
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 // windowPrefixCount counts eligible rows in the half-open interval [lo, hi).
@@ -401,7 +400,7 @@ func (e *windowExecutor) walkExact(
 	lo, hi := 0, 0
 	group := 0
 	for position := 0; position < rows; position++ {
-		if err := cancellationCheckpoint(cancel, position); err != nil {
+		if err := cancel.checkpoint(position); err != nil {
 			return err
 		}
 		selection, err := e.resolveWindowFrameSelection(
@@ -412,11 +411,11 @@ func (e *windowExecutor) walkExact(
 		}
 		wantLo, wantHi := selection.lo, selection.hi
 		for hi < wantHi {
-			if err := cancellationCheckpoint(cancel, hi); err != nil {
+			if err := cancel.checkpoint(hi); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+hi]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.addWindowNumber(value); err != nil {
 					return err
 				}
@@ -425,11 +424,11 @@ func (e *windowExecutor) walkExact(
 			hi++
 		}
 		for lo < wantLo {
-			if err := cancellationCheckpoint(cancel, lo); err != nil {
+			if err := cancel.checkpoint(lo); err != nil {
 				return err
 			}
 			row := e.order[partitionStart+lo]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.subtractWindowNumber(value); err != nil {
 					return err
 				}
@@ -441,14 +440,14 @@ func (e *windowExecutor) walkExact(
 			lo++
 		}
 		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return err
 			}
 			if !selection.excluded(at) {
 				continue
 			}
 			row := e.order[partitionStart+at]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.subtractWindowNumber(value); err != nil {
 					return err
 				}
@@ -466,14 +465,14 @@ func (e *windowExecutor) walkExact(
 			return err
 		}
 		for at := selection.skipLo; at < selection.skipHi; at++ {
-			if err := cancellationCheckpoint(cancel, at); err != nil {
+			if err := cancel.checkpoint(at); err != nil {
 				return err
 			}
 			if !selection.excluded(at) {
 				continue
 			}
 			row := e.order[partitionStart+at]
-			if value, include := windowAggregateValue(input, function, row); include {
+			if value, include := input.windowAggregateValue(function, row); include {
 				if err := e.addWindowNumber(value); err != nil {
 					return err
 				}
@@ -481,7 +480,7 @@ func (e *windowExecutor) walkExact(
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) addWindowNumber(value scalar) error {

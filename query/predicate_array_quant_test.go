@@ -128,7 +128,7 @@ func BenchmarkParseArrayParamValuesBytes(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			c.resetReadReuse()
-			vals, hasNull, isNull, err := parseArrayParamValues(&c, jsonInput)
+			vals, hasNull, isNull, err := c.parseArrayParamValues(jsonInput)
 			if err != nil || isNull || !hasNull || len(vals) != 6 {
 				b.Fatalf("unexpected result: len=%d hasNull=%v isNull=%v err=%v", len(vals), hasNull, isNull, err)
 			}
@@ -138,7 +138,7 @@ func BenchmarkParseArrayParamValuesBytes(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			c.resetReadReuse()
-			vals, hasNull, isNull, err := parseArrayParamValues(&c, pgInput)
+			vals, hasNull, isNull, err := c.parseArrayParamValues(pgInput)
 			if err != nil || isNull || !hasNull || len(vals) != 6 {
 				b.Fatalf("unexpected result: len=%d hasNull=%v isNull=%v err=%v", len(vals), hasNull, isNull, err)
 			}
@@ -149,7 +149,7 @@ func BenchmarkParseArrayParamValuesBytes(b *testing.B) {
 func TestParseArrayParamValuesBufferOverwrite(t *testing.T) {
 	// With nil compiler, returned string/Number values must survive input mutation.
 	jbuf := []byte(`["alpha","esc\nval",1.25]`)
-	jvals, _, _, err := parseArrayParamValues(nil, jbuf)
+	jvals, _, _, err := (*compiler)(nil).parseArrayParamValues(jbuf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestParseArrayParamValuesBufferOverwrite(t *testing.T) {
 	}
 
 	pbuf := []byte(`{"quoted\"x",plain,2.50,null}`)
-	pvals, hasNull, _, err := parseArrayParamValues(nil, pbuf)
+	pvals, hasNull, _, err := (*compiler)(nil).parseArrayParamValues(pbuf)
 	if err != nil || !hasNull {
 		t.Fatalf("PG parse failed: hasNull=%v err=%v", hasNull, err)
 	}
@@ -175,7 +175,7 @@ func TestParseArrayParamValuesBufferOverwrite(t *testing.T) {
 	// With non-nil compiler, interned values live in compiler arena and survive input mutation.
 	var c compiler
 	jbuf2 := []byte(`["alpha","esc\nval",1.25]`)
-	jvals2, _, _, err := parseArrayParamValues(&c, jbuf2)
+	jvals2, _, _, err := c.parseArrayParamValues(jbuf2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestParseArrayParamValuesBufferOverwrite(t *testing.T) {
 	}
 
 	pbuf2 := []byte(`{"quoted\"x",plain,2.50,null}`)
-	pvals2, hasNull2, _, err := parseArrayParamValues(&c, pbuf2)
+	pvals2, hasNull2, _, err := c.parseArrayParamValues(pbuf2)
 	if err != nil || !hasNull2 {
 		t.Fatalf("PG parse with compiler failed: hasNull=%v err=%v", hasNull2, err)
 	}

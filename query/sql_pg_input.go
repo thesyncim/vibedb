@@ -22,7 +22,7 @@ const pgSpace = " \t\r\n\v\f"
 // pgInputIsValid uses a closed built-in type list. An unavailable type is an
 // error, distinct from a supported input function rejecting a value.
 func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return false, err
 	}
 	target = strings.Trim(target, pgSpace)
@@ -55,7 +55,7 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	}
 	var check func() error
 	if cancel != nil {
-		check = func() error { return cancellationError(cancel) }
+		check = func() error { return cancel.err() }
 	}
 	switch target {
 	case "bool", "boolean":
@@ -163,7 +163,7 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 func validInt2Vector(text string, cancel *CancelFlag) (bool, error) {
 	for i := 0; i < len(text); {
 		for i < len(text) && strings.IndexByte(pgSpace, text[i]) >= 0 {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return false, err
 			}
 			i++
@@ -181,7 +181,7 @@ func validInt2Vector(text string, cancel *CancelFlag) (bool, error) {
 		start := i
 		n := 0
 		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return false, err
 			}
 			n = n*10 + int(text[i]-'0')

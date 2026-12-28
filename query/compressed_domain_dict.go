@@ -76,9 +76,9 @@ func (d *CDEDictColumn) Validate() error {
 	return nil
 }
 
-// EncodeCDEDictColumnInto encodes rows into a flat pointer-free dictionary
+// Encode encodes rows into a flat pointer-free dictionary
 // column. If nulls is non-empty, nulls[i]!=0 encodes CDEDictNullCode.
-func EncodeCDEDictColumnInto(dst *CDEDictColumn, rows [][]byte, nulls []uint8) error {
+func (dst *CDEDictColumn) Encode(rows [][]byte, nulls []uint8) error {
 	if len(nulls) != 0 && len(nulls) != len(rows) {
 		return ErrCDEInvalidInput
 	}
@@ -898,7 +898,7 @@ func (s *CDEDictJoinScratch) prepare(left, right *CDEDictColumn) error {
 
 // JoinCount returns the exact inner-equijoin row count between left and right
 // without hashing or touching strings per row. SQL NULL != NULL.
-func CDEDictJoinCount(left, right *CDEDictColumn, scratch *CDEDictJoinScratch) (uint64, error) {
+func (left *CDEDictColumn) JoinCount(right *CDEDictColumn, scratch *CDEDictJoinScratch) (uint64, error) {
 	if left == nil || right == nil || scratch == nil {
 		return 0, ErrCDEInvalidInput
 	}

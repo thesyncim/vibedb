@@ -384,7 +384,7 @@ func (c *compiler) compilePlan(q *Query) (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.matchCount = assignMatchSlots(p)
+	p.matchCount = p.assignMatchSlots()
 	return p, nil
 }
 

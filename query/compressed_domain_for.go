@@ -17,8 +17,8 @@ type CDEFORColumn struct {
 	Nulls    []uint64 // optional bitset; NULL rows store offset 0
 }
 
-// EncodeCDEFORColumnInto encodes vals into a bitpacked FOR column (0 allocs warm).
-func EncodeCDEFORColumnInto(dst *CDEFORColumn, vals []int64, nulls []uint8) error {
+// Encode encodes vals into a bitpacked FOR column (0 allocs warm).
+func (dst *CDEFORColumn) Encode(vals []int64, nulls []uint8) error {
 	if len(nulls) != 0 && len(nulls) != len(vals) {
 		return ErrCDEInvalidInput
 	}
@@ -375,8 +375,8 @@ type CDEFORDeltaColumn struct {
 	Packed   []byte
 }
 
-// EncodeCDEFORDeltaColumnInto encodes non-null vals into a FOR-delta column.
-func EncodeCDEFORDeltaColumnInto(dst *CDEFORDeltaColumn, vals []int64) error {
+// Encode encodes non-null vals into a FOR-delta column.
+func (dst *CDEFORDeltaColumn) Encode(vals []int64) error {
 	dst.RowCount = len(vals)
 	dst.Packed = dst.Packed[:0]
 	dst.Base = 0

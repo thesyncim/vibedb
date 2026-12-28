@@ -118,7 +118,7 @@ func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) e
 	w := &e.Workspace
 	w.clearBorrowedViews()
 	w.cancel = e.Options.Cancel
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return nil, err
 	}
 	w.resetJoinBindings()
@@ -172,14 +172,14 @@ func (f *Filter) Add(key, doc []byte) error {
 	if f.err != nil {
 		return f.err
 	}
-	if err := f.e.Workspace.checkCanceled(); err != nil {
+	if err := f.e.Workspace.cancel.err(); err != nil {
 		return f.fail(err)
 	}
 	if f.plan == nil {
 		if err := f.visit(key, doc); err != nil {
 			return f.fail(err)
 		}
-		if err := f.e.Workspace.checkCanceled(); err != nil {
+		if err := f.e.Workspace.cancel.err(); err != nil {
 			return f.fail(err)
 		}
 		return nil
@@ -199,7 +199,7 @@ func (f *Filter) Done() error {
 	if f.err != nil {
 		return f.err
 	}
-	if err := f.e.Workspace.checkCanceled(); err != nil {
+	if err := f.e.Workspace.cancel.err(); err != nil {
 		return f.fail(err)
 	}
 	if f.plan == nil {
@@ -253,7 +253,7 @@ func (f *Filter) flush() error {
 	docs.Reset()
 	start := 0
 	for row, end := range f.ends {
-		if err := cancellationCheckpoint(f.e.Workspace.cancel, row); err != nil {
+		if err := f.e.Workspace.cancel.checkpoint(row); err != nil {
 			return f.fail(err)
 		}
 		if _, err := docs.Append(f.buf[start:end]); err != nil {
@@ -284,13 +284,13 @@ func (f *Filter) flush() error {
 		return f.fail(err)
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return f.fail(err)
 		}
 		if err := f.visit(f.row(row)); err != nil {
 			return f.fail(err)
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return f.fail(err)
 		}
 	}

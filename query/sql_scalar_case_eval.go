@@ -37,7 +37,7 @@ func (r *statementScalar) evalCase(
 	}
 	arms := r.caseArms[program.armStart : program.armStart+program.armCount]
 	for i := range arms {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return statementScalarValue{}, err
 		}
 		arm := &arms[i]
@@ -121,7 +121,7 @@ func (r *statementScalar) evalCasePredicate(
 	case sqlast.ExprAnd:
 		out := triTrue
 		for i, kid := range node.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := r.evalCasePredicate(result, row, kid, arena, budget,
@@ -140,7 +140,7 @@ func (r *statementScalar) evalCasePredicate(
 	case sqlast.ExprOr:
 		out := triFalse
 		for i, kid := range node.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := r.evalCasePredicate(result, row, kid, arena, budget,
@@ -331,7 +331,7 @@ func (r *statementScalar) evalCasePredicate(
 				tapes := getScalarJSONTapes()
 				needle, err := buildPooledJSONIndex(&tapes.needle, needleRaw)
 				if err != nil {
-					putScalarJSONTapes(tapes)
+					tapes.release()
 					return triFalse, fmt.Errorf("query: Contains literal: %w", err)
 				}
 				haystack, err := buildPooledJSONIndex(&tapes.haystack, raw)
@@ -340,7 +340,7 @@ func (r *statementScalar) evalCasePredicate(
 				} else {
 					value = boolTri(haystack.Root().Contains(needle.Root()))
 				}
-				putScalarJSONTapes(tapes)
+				tapes.release()
 			}
 		}
 	case sqlast.ExprArrayQuant:
@@ -369,7 +369,7 @@ func (r *statementScalar) evalCasePredicate(
 					} else {
 						value = evalArrayQuantTri(idx.Root(), left.value, Op(node.op), node.insensitive)
 					}
-					putScalarJSONTapes(tapes)
+					tapes.release()
 				}
 			}
 		}
@@ -426,7 +426,7 @@ func (r *statementScalar) evalCasePredicate(
 				} else {
 					value = boolTri(evalJSONKeyExists(idx.Root(), keys, node.insensitive))
 				}
-				putScalarJSONTapes(tapes)
+				tapes.release()
 			}
 		}
 	case sqlast.ExprScalarTruth:
@@ -567,7 +567,7 @@ func getScalarJSONTapes() *scalarJSONTapes {
 	return scalarJSONTapePool.Get().(*scalarJSONTapes)
 }
 
-func putScalarJSONTapes(t *scalarJSONTapes) {
+func (t *scalarJSONTapes) release() {
 	if cap(t.haystack) > 4096 {
 		t.haystack = nil
 	}

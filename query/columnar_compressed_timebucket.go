@@ -235,7 +235,7 @@ func matchTimeBucketExpr(expr *sqlast.ScalarExpr) (colName string, width int64, 
 	return "", 0, false, false
 }
 
-func hashTBGroupKey(k *tbGroupKey, arena []byte, isBytes bool) uint64 {
+func (k *tbGroupKey) computeHash(arena []byte, isBytes bool) uint64 {
 	var h uint64
 	if k.bucketNull {
 		h = 0x9e3779b97f4a7c15
@@ -601,7 +601,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 					return errColumnarNeedFallback
 				}
 				wSc := cScs[wIdx]
-				if err := e.Workspace.checkCanceled(); err != nil {
+				if err := e.Workspace.cancel.err(); err != nil {
 					return err
 				}
 				handled, err := columnbatch.AggregateEncodedTimeBucketDict(
@@ -641,7 +641,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 							mk.groupI64 = res.GroupI64[rk.GroupCode]
 						}
 					}
-					mk.hash = hashTBGroupKey(&mk, wms.arena, isGroupBytes)
+					mk.hash = mk.computeHash(wms.arena, isGroupBytes)
 					gi, inserted := wms.findOrInsert(mk, isGroupBytes, nAggs)
 					dstAggs := wms.aggs[gi*nAggs : (gi+1)*nAggs]
 					srcAggs := res.Aggs[ki*nAggs : (ki+1)*nAggs]
@@ -695,7 +695,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 					mk.groupLen = wk.groupLen
 					ms.arena = append(ms.arena, b...)
 				}
-				mk.hash = hashTBGroupKey(&mk, ms.arena, isGroupBytes)
+				mk.hash = mk.computeHash(ms.arena, isGroupBytes)
 				gi, inserted := ms.findOrInsert(mk, isGroupBytes, nAggs)
 				dstAggs := ms.aggs[gi*nAggs : (gi+1)*nAggs]
 				srcAggs := wms.aggs[ki*nAggs : (ki+1)*nAggs]
@@ -944,7 +944,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 			projCount++
 		}
 	}
-	finishMultiColumnarStats(e, sc, ExecStats{Workers: usedWorkers, RowsTotal: totalRows}, cs, usedWorkers, projCount, 0, 0)
+	e.finishMultiColumnarStats(sc, ExecStats{Workers: usedWorkers, RowsTotal: totalRows}, cs, usedWorkers, projCount, 0, 0)
 	cur, err := NewResultCursor(out)
 	retained := int64(0)
 	if rootIntermediate {

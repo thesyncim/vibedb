@@ -211,10 +211,10 @@ func (e *windowExecutor) execute(
 	resultWasEmpty := cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
 	e.result.reset()
 	e.resetTransient()
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, err
 	}
-	shape, err := measureWindowExecution(input, plan, cancel)
+	shape, err := input.measureWindowExecution(plan, cancel)
 	if err != nil {
 		return 0, err
 	}
@@ -282,7 +282,7 @@ func (e *windowExecutor) execute(
 	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
 		return 0, errWindowSize
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 
@@ -442,7 +442,7 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 			fillSwissCtrlEmpty(e.distinctCtrl)
 		} else {
 			for i := 0; i < ctrlLen; i += 4096 {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					return err
 				}
 				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])
@@ -482,7 +482,7 @@ func (e *windowExecutor) walk(
 ) error {
 	e.aggregateBudget.begin(shape.aggregateBytes)
 	for column, function := range plan.functions {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return err
 		}
 		for start := 0; start < len(e.order); {
@@ -507,7 +507,7 @@ func (e *windowExecutor) walk(
 			start = end
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (e *windowExecutor) walkPartition(
@@ -536,7 +536,7 @@ func (e *windowExecutor) walkPartition(
 	switch function.kind {
 	case windowRowNumber:
 		for position := 0; position < count; position++ {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			row := e.order[start+position]
@@ -549,7 +549,7 @@ func (e *windowExecutor) walkPartition(
 		lastRatioRank := -1
 		var lastRatioCell Cell
 		for position := 0; position < count; position++ {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			if position != 0 {
@@ -602,7 +602,7 @@ func (e *windowExecutor) walkPartition(
 				return err
 			}
 			for position := groupStart; position < groupEnd; position++ {
-				if err := cancellationCheckpoint(cancel, position); err != nil {
+				if err := cancel.checkpoint(position); err != nil {
 					return err
 				}
 				if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
@@ -613,7 +613,7 @@ func (e *windowExecutor) walkPartition(
 		}
 	case windowNTile:
 		for position := 0; position < count; position++ {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			tile, err := windowTile(position, count, function.buckets)
@@ -628,7 +628,7 @@ func (e *windowExecutor) walkPartition(
 		}
 	case windowLag, windowLead:
 		for position := 0; position < count; position++ {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			lead := function.kind == windowLead
@@ -667,7 +667,7 @@ func (e *windowExecutor) walkPartition(
 	case windowFirstValue, windowLastValue, windowNthValue:
 		group := 0
 		for position := 0; position < count; position++ {
-			if err := cancellationCheckpoint(cancel, position); err != nil {
+			if err := cancel.checkpoint(position); err != nil {
 				return err
 			}
 			selection, err := e.resolveWindowFrameSelection(
@@ -688,7 +688,7 @@ func (e *windowExecutor) walkPartition(
 	default:
 		return errWindowPlan
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func windowFunctionUsesFrame(kind windowFunctionKind) bool {

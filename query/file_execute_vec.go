@@ -309,7 +309,7 @@ func (p *plan) tryRunFileVecTopK(
 	if st.declined {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 
@@ -324,7 +324,7 @@ func (p *plan) tryRunFileVecTopK(
 			fileVecTopKSiftDown(heap, 0, end, desc)
 		}
 	}
-	if err := prepareResult(&e.Result, p, m); err != nil {
+	if err := e.Result.prepare(p, m); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	vals := st.vals
@@ -497,7 +497,7 @@ func (p *plan) tryRunFileVecVMSum(
 	if st.declined {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	totalSum := st.vm.AccSum(0)
@@ -516,7 +516,7 @@ func (p *plan) tryRunFileVecVMSum(
 			}
 		}
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
@@ -648,7 +648,7 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 		(n.memoryBytes > 0 && int64(st.groups.BytesUsed()) > n.memoryBytes) {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 
@@ -676,7 +676,7 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 			return Result{}, ExecStats{}, true, err
 		}
 	}
-	if err := prepareResult(&e.Result, p, outRows); err != nil {
+	if err := e.Result.prepare(p, outRows); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	for colIdx, col := range p.columns {

@@ -818,17 +818,17 @@ func (r *statementSetSQL) consumePreparedSetResult(
 	if err := r.bindTail(runtime.args); err != nil {
 		return err
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
 	stats := runtime.parent.Stats
 	if err := r.tailQuery.runInto(
-		runtime.parent, fromRelationSpool(result.relation), nil, nil,
+		runtime.parent, result.relation.source(), nil, nil,
 	); err != nil {
 		return err
 	}
-	mergeSetStatementStats(&runtime.parent.Stats, stats)
-	return cancellationError(cancel)
+	runtime.parent.Stats.mergeSetStatement(stats)
+	return cancel.err()
 }
 
 func (r *statementSetSQL) Columns() []string {
