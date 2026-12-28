@@ -2,41 +2,23 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Schema rollouts
 
-For application DDL or an online index build, use the
-[SQL endpoint](../api/pgwire.md#cluster-schema-changes). It prepares,
-activates and drains a schema change for you.
+For routine application DDL or online index builds, use the [SQL endpoint](../api/pgwire.md#cluster-schema-changes), which prepares, activates, and drains schema changes automatically.
 
-Use this runbook only to install one catalog successor that was sealed
-outside SQL, with `vibedb-gateway schema-rollout`. The command is
-experimental. It publishes one exact successor and stops there: it does
-not drain the previous generation, and it is not a lifecycle for repeated
-rollouts.
+This runbook applies only when installing a single catalog successor sealed outside SQL using the experimental `vibedb-gateway schema-rollout` command. It publishes one exact successor and stops there; it neither drains the previous generation nor manages repeated rollouts.
 
-**The command cannot be paused or cancelled once started.** It runs
-straight from preparation through the point of no return. Check the plan
-before you run it. After a failure the only way on is to
-[run the same command again](#recover-an-interrupted-rollout). Keep every
-bundle and the original plan.
+**Once started, a rollout cannot be paused or cancelled.** Execution runs straight from preparation past the point of no return, so validate the plan carefully beforehand. After any failure, the only recovery path is to [rerun the exact same command](#recover-an-interrupted-rollout); preserve every bundle and the original plan until completion.
 
 ## Prerequisites
 
-- One build across all participants.
-- A complete, authenticated `vibedb-gateway serve` configuration: the
-  replicated catalog and its session, TLS certificate, key and roots, the
-  authorization policy and a replica-control manifest. `schema-rollout` is
-  `serve` with one extra step, and it opens the gateway runtime before it
-  reads the plan.
-- The `schema` permission for the gateway's identity on every shard.
-- One SQL catalog bundle per replica, at most 64 MiB each.
-- A target catalog built from the catalog that is live when the rollout
-  starts. If the live catalog has moved on, the rollout is refused as a
-  conflict.
+- Run a single build across every participant.
+- Provide a complete, authenticated `vibedb-gateway serve` configuration containing the replicated catalog and its session, TLS certificate, key, and CA roots, the authorization policy, and a replica-control manifest. Because `schema-rollout` wraps `serve` with one additional step, it opens the full gateway runtime before reading the plan.
+- Grant the `schema` capability to the gateway's identity on every shard.
+- Supply one SQL catalog bundle per replica, each at most 64 MiB.
+- Build the target catalog directly from the catalog that is live when the rollout begins; if the live catalog has already advanced, the rollout is refused with a conflict.
 
 ## 1. Write the plan
 
-The plan is a canonical `vibejson` file of at most 4 MiB. It is compared
-byte for byte with its canonical form, so generate it with a tool. Do not
-edit it by hand.
+The rollout plan is a canonical `vibejson` file of at most 4 MiB. Because it is compared byte-for-byte against its canonical encoding, generate it programmatically rather than editing it by hand.
 
 | Key | Value |
 | --- | --- |
@@ -66,23 +48,15 @@ Success prints one line on standard output and the process exits:
 schema rollout complete: catalog-generation=<n> operation-revision=<n> elapsed=<duration>
 ```
 
-The command prints nothing while it works, and there is no status command
-for a rollout. What it does, in order:
+No progress output is printed while the command runs, and there is no status subcommand for rollouts. Execution proceeds through five ordered phases:
 
-1. Validates the base and target catalogs and prepares every replica's
-   bundle off the serving path.
-2. Folds the three replica receipts of each changed group and records the
-   catalog operation as planned.
-3. Advances the operation to running. **This is the point of no return.**
-   If this step fails before it takes effect, the command cancels the
-   planned operation itself so that it does not block later DDL.
-4. Authorizes each replica, commits the RF3 transition and activates the
-   new generation locally.
-5. Publishes the target catalog and reports success.
+1. Validate the base and target catalogs and prepare every replica's bundle off the serving path.
+2. Aggregate the three replica receipts for each modified group and record the catalog operation as planned.
+3. Advance the operation to running. **This is the point of no return**; if this step fails before taking effect, the command cancels the planned operation so it does not block subsequent DDL.
+4. Authorize each replica, commit the RF3 transition, and activate the new generation locally.
+5. Publish the target catalog and report completion.
 
-The replicas are then active on the new generation. The previous
-generation's artifacts stay on each shard and count against the
-[limits](#limits) below.
+Once complete, replicas serve the new generation while the previous generation's artifacts remain on each shard and continue counting toward the [limits](#limits) below.
 
 ## If the command fails
 
@@ -98,18 +72,9 @@ generation's artifacts stay on each shard and count against the
 
 ## Recover an interrupted rollout
 
-Rerun the exact same command with the byte-identical plan, operation ID,
-catalog session identity and durable journals. An operation with the same
-ID and target resumes where it stopped, and every replica step is safe to
-repeat. A different target under the same ID, or an ID whose operation
-was cancelled, is refused as a conflict.
+Rerun the exact same command with the byte-identical plan, operation ID, catalog session identity, and durable journals. Reusing the same ID and target resumes execution from the last completed step because every replica operation is idempotent; supplying a different target under that ID, or reusing an ID whose operation was cancelled, is refused as a conflict. Any replica that crashed after the RF3 commit finishes local publication automatically on restart.
 
-A replica that crashed after the RF3 commit finishes its local publication
-when it starts.
-
-Never delete a shard's `schema-rollout-journal` file or
-`schema-rollout-artifacts/` directory, or any `.schema-*` file beside a
-catalog.
+Never delete a shard's `schema-rollout-journal` file, its `schema-rollout-artifacts/` directory, or any `.schema-*` file alongside a catalog.
 
 ## Limits
 

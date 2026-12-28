@@ -2,14 +2,9 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Backup and restore
 
-Use this page to take a cluster backup, retire an old one, restore a backup
-into a new cluster, or replay one group from the Raft log archive.
+This runbook covers creating and retiring cluster backups, restoring a backup into a fresh RF3 cluster, and replaying individual groups from the Raft log archive.
 
-A cluster backup is **consistent by default**: every group exports its
-state at one shared timestamp. An order and its payment can live in
-different groups, and a backup taken while their transaction commits
-restores both or neither. The [backup protocol](../design/backup-restore.md)
-explains why.
+Cluster backups are **consistent by default**: every group exports its state at a single shared timestamp, so a cross-group transaction (such as an order and its payment written in different groups while the backup runs) is restored either completely or not at all. See the [backup protocol](../design/backup-restore.md) for the underlying guarantee.
 
 | Goal | Use | Check |
 | --- | --- | --- |
@@ -17,19 +12,13 @@ explains why.
 | Save each group independently | `cluster backup create --allow-partial-transactions` | `create` prints `consistent=false` and `list` shows it for that backup. With `--json`, `create` and `status` leave the `consistent` key out. A transaction spanning groups can appear in only some of the restored groups. |
 | Replay archived entries for one group | [Archive restore](#raft-log-archiving-and-wal-export) | Inspect the final group index and any gaps. |
 
-Restore into fresh identities with the build that wrote the backup. Restore
-compares the wire and disk format identities before it reads an artifact.
+Always restore into fresh cluster identities using the same build that produced the backup; restore validates the wire and disk format identities before reading any artifact.
 
 ## Configure live backup
 
-The gateway that takes backups needs a replicated catalog, mutual TLS, a
-replica-control manifest and an absolute repository path on its own host.
-The [development launcher](local-cluster.md) creates `<root>/backups` on
-node 1.
+A gateway serving live backups requires a replicated catalog, mutual TLS, a replica-control manifest, and an absolute repository path on its local host. The [development launcher](local-cluster.md) automatically provisions `<root>/backups` on node 1.
 
-Append these options to your `vibedb-gateway serve` command. The four
-limits shown are the defaults: 16 backups, 4,096 artifacts, 64 GiB per
-artifact and 256 GiB in total.
+Append the options below to your `vibedb-gateway serve` invocation. The four numeric bounds shown are the defaults: 16 backups, 4,096 artifacts, 64 GiB per artifact, and 256 GiB total repository size.
 
 ```sh
 -replica-control-manifest /etc/vibedb/replica-control.vibejson \
@@ -42,12 +31,9 @@ artifact and 256 GiB in total.
 
 ## Start and inspect a backup
 
-You need an operator profile whose identity holds the `backup` capability
-in the [authorization policy](../design/security.md). Set `profile` to its
-path.
+Backups require an operator profile whose identity holds the `backup` capability in the [authorization policy](../design/security.md). Set `profile` to that profile's path.
 
-1. Generate a backup ID once and save it. It is 64 lowercase hexadecimal
-   digits and names this backup on every retry.
+1. Generate and save a backup ID once. This 64-character lowercase hexadecimal string identifies the backup across all retries.
 
    ```sh
    id=$(openssl rand -hex 32)
@@ -65,15 +51,9 @@ path.
    backup_id=<64 hex> backup_stage=<n> backup_proof=<64 hex> consistent=true snapshot_timestamp=<unix nanoseconds>
    ```
 
-   `backup_proof` is the digest of the published certificate. Record it
-   with the ID. The CLI rejects a create reply with the wrong ID,
-   an incomplete export, a missing proof or a different snapshot mode
-   or timestamp. This check also applies to JSON output.
+   `backup_proof` is the digest of the published certificate; record it alongside the ID. The CLI rejects any `create` response (in text or JSON mode) with a mismatched ID, incomplete export, missing proof, or altered snapshot mode or timestamp.
 
-3. If the connection dropped, ask for the outcome before you retry. A
-   retry with the same ID, mode and timestamp on the same repository
-   can finish a published backup even if the gateway crashed before it
-   recorded the certificate in the catalog and a shard has since split.
+3. If the connection drops, query the backup's status before retrying. Retrying with the same ID, mode, and timestamp against the same repository can finish publishing a backup even if the gateway crashed after writing artifacts but before recording the certificate in the catalog, and even if a shard has split in the meantime.
 
    ```sh
    vibedb cluster backup status --profile "$profile" --backup-id "$id"
@@ -94,34 +74,13 @@ path.
 Add `--json` to any of these commands to print the gateway's reply line
 unchanged.
 
-The gateway chooses the shared time: the highest commit clock among the
-groups. Groups keep accepting writes while each one exports its latest
-snapshot [rewound to that time](../design/as-of-reads.md#backup-at-a-timestamp).
-A transaction still prepared at that time, or committed after it, is absent
-from every group. Each leader reads its data twice, so budget two scans of
-the logical data.
-A shard process streams at most `max_source_concurrent` groups at once
-(the prepare commands write 2). Further groups on that node wait for a
-slot, so a node leading many groups lengthens the backup instead of
-failing it; set `--timeout` accordingly.
+The gateway selects the highest commit clock across all groups as the shared snapshot time. Groups continue serving writes while each exports its latest snapshot [rewound to that time](../design/as-of-reads.md#backup-at-a-timestamp), excluding any transaction still prepared at or committed after it. Because each leader reads its data twice, budget two full scans of the logical dataset. A shard process streams at most `max_source_concurrent` groups simultaneously (prepare commands write `2`); additional groups on the same node wait for a slot rather than failing, so a node leading many groups increases total runtime and may require a larger `--timeout`.
 
-`--snapshot-timestamp <unix nanoseconds>`, with an optional
-`--snapshot-logical <tick>`, names the time yourself. Prefer the default.
-A group can rewind only as far as its before-image history reaches. The
-gateway probes every group first, which starts that history where it was
-not running, and checks the time you named against each group's history
-floor before exporting anything. A time below a floor is refused with
-`consistent snapshot history unavailable: snapshot timestamp T is below
-group N's retained history floor F; the earliest timestamp every group
-retains is E`. The gateway does not move a time you named: pick one at or
-above `E` and not ahead of the cluster's clock.
+You can supply `--snapshot-timestamp <unix nanoseconds>` (and optionally `--snapshot-logical <tick>`) explicitly, though the default is preferred. Each group can rewind only as far as its retained before-image history allows. Before exporting any data, the gateway probes every group (which initializes history tracking where it was not already active) and checks the requested timestamp against each group's history floor. If the timestamp precedes any group's floor, the request fails with `consistent snapshot history unavailable: snapshot timestamp T is below group N's retained history floor F; the earliest timestamp every group retains is E`. The gateway never adjusts an explicit timestamp automatically, so choose a value at or above `E` and not ahead of the cluster clock.
 
 ### If the backup is refused
 
-A failed command prints `cluster backup create: <reason>` on standard error
-and exits with status 1. A refusal during collection is one line and
-starts with the cause; context such as the group or the number of
-attempts follows in parentheses.
+When a backup fails, the command prints `cluster backup create: <reason>` to standard error and exits with status `1`. Refusals during collection appear on a single line beginning with the cause, followed in parentheses by context such as the group ID or attempt count.
 
 | Reason contains | Cause | Recovery |
 | --- | --- | --- |
@@ -134,20 +93,13 @@ attempts follows in parentheses.
 | `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. | [Release](#list-and-release-backups) a backup you no longer need. |
 | `vibedb-gateway: backup operator unavailable` | The gateway has no backup repository, or it rejected the request. | Check the `-backup-repository` options and the profile's capability. |
 
-When the gateway chose the time, the first two reasons end with
-`(4 timestamps refused)`.
+When the gateway selects the timestamp automatically, the first two refusal messages end with `(4 timestamps refused)`. Do not switch to `--allow-partial-transactions` to work around a refusal; the gateway never falls back to independent per-group cuts on its own.
 
-Do not switch to `--allow-partial-transactions` to get past a refusal. The
-gateway never falls back to independent cuts on its own.
-
-Publication ends with the certificate. Draft files without one cannot
-authorize a restore. Never delete repository files by hand.
+A backup is published only once its certificate is written; draft files without a certificate cannot authorize a restore. Never delete files from the repository directory by hand.
 
 ### Backup over the gateway protocol
 
-A client with a `backup`-capable identity can send the same requests as
-canonical newline-delimited JSON over the gateway's mutual-TLS listener.
-Fields must appear in this order, and a request is at most 256 bytes.
+Any client with a `backup`-capable identity can submit the same operations as canonical newline-delimited JSON over the gateway's mutual-TLS listener. Fields must appear in the exact order shown below, and each request is limited to 256 bytes.
 
 ```json
 {"op":"backup","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
@@ -156,18 +108,13 @@ Fields must appear in this order, and a request is at most 256 bytes.
 {"op":"backup_status","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
 ```
 
-The first two lines take a consistent cut. The third is the per-group
-opt-out. `"allow_partial_transactions":true` is its only accepted spelling,
-and it cannot be combined with a timestamp. Reuse the same `backup_id` on
-every retry.
+The first two lines request a consistent snapshot cut, whereas the third opts into independent per-group exports. `"allow_partial_transactions":true` is the only accepted spelling and cannot be combined with an explicit timestamp. Always reuse the original `backup_id` on retries.
 
 ## List and release backups
 
-When the repository reaches a `-backup-max-*` limit, new backups fail with
-`clusterbackup: repository bound`. Release one to make room.
+Once the repository reaches a `-backup-max-*` bound, new backups fail with `clusterbackup: repository bound` until an existing backup is released.
 
-**Release deletes that recovery point.** Keep a verified alternative, and
-copy the ID from the `list` output instead of typing it.
+**Releasing a backup permanently deletes that recovery point.** Confirm that a verified alternative exists before proceeding, and copy the ID directly from `list` output rather than transcribing it manually.
 
 1. List the backups and choose the one to retire by its proof.
 
@@ -209,18 +156,11 @@ plus `snapshot_timestamp` and `snapshot_logical` for a consistent backup.
 `backup_release` answers `"backup_released":true` and the released
 `backup_proof`.
 
-Releasing a backup that a restore is reading is safe. An artifact the
-restore already opened keeps its bytes, because release unlinks names and
-never truncates a file. Restore activation reads only its own verified
-staging copy. A restore that has not opened an artifact yet fails with
-`clusterbackup: backup not found`. The
-[design page](../design/backup-restore.md#backup-certificate-last-cut-vector)
-covers what a crash during release leaves behind.
+Releasing a backup while a restore is actively reading it is safe: artifacts already opened by the restore keep their bytes because release unlinks directory entries without truncating files, and restore activation reads only its own verified staging copy. A restore that has not yet opened a needed artifact fails with `clusterbackup: backup not found`. See the [design page](../design/backup-restore.md#backup-certificate-last-cut-vector) for what remains on disk if a crash interrupts release.
 
 ### Work on a repository while the gateway is stopped
 
-The same operations run against the repository directory. They need the
-repository's writer lock, which a running gateway holds.
+The offline subcommands operate directly on the repository directory and acquire the repository's writer lock, which a running gateway holds continuously.
 
 ```sh
 vibedb-gateway backup-repository list -repository /var/lib/vibedb/backups
@@ -229,28 +169,15 @@ vibedb-gateway backup-repository release -repository /var/lib/vibedb/backups \
   -backup-id 0101010101010101010101010101010101010101010101010101010101010101
 ```
 
-Each prints one JSON reply line. `verify` checks the consistency
-certificate of every backup, or of the one named by `-backup-id`, and
-reports `consistent` from that check. Pass the gateway's `-backup-max-*`
-values as `-max-backups`, `-max-artifacts`, `-max-artifact-bytes` and
-`-max-disk-bytes` when they differ from the defaults.
+Each subcommand emits a single JSON line. `verify` validates the consistency certificate for every backup (or for the single backup specified by `-backup-id`) and derives `consistent` from that check. Pass the gateway's `-backup-max-*` settings via `-max-backups`, `-max-artifacts`, `-max-artifact-bytes`, and `-max-disk-bytes` whenever they differ from the defaults.
 
 ## Restore into fresh identities
 
-**Isolate the target.** Restore creates an independent cluster and leaves
-the source running and writable. Decide how you will stop writes to the
-source before you point clients at the target.
+**Isolate the target cluster.** Restore creates an independent cluster while leaving the source running and writable, so decide how you will halt writes to the source before redirecting clients to the target.
 
-No single command restores a cluster. The steps below follow the
-[external-process restore test](../../cmd/vibedb-shard/restore_rf3_process_test.go),
-which builds roots with the code behind `restore-group` and runs the
-shipped `restore-activate`. `vibedb-operator` is the tool of the
-[Kubernetes test lane](kubernetes.md). Its `adopt-restore` runs
-`vibedb-shard adopt-restored-rf3`, so `vibedb-shard` must be on `PATH`.
+No single CLI command performs an end-to-end cluster restore. The sequence below follows the [external-process restore test](../../cmd/vibedb-shard/restore_rf3_process_test.go), constructing replica roots with the logic behind `restore-group` and completing cutover with `restore-activate`. `vibedb-operator` (used by the [Kubernetes test lane](kubernetes.md)) delegates `adopt-restore` to `vibedb-shard adopt-restored-rf3`, so `vibedb-shard` must be available on `PATH`.
 
-Prepare the sealed operation and the schema set with
-[`internal/clusterrestore`](../../internal/clusterrestore/). Before staging
-any data, check the identities:
+Prepare the sealed operation and schema set with [`internal/clusterrestore`](../../internal/clusterrestore/). Before staging any data, verify that every target identity is fresh:
 
 - Change the cluster ID or its incarnation. Admission rejects a target
   that matches the source in both.
@@ -297,14 +224,7 @@ any data, check the identities:
    {"operation":"<64 hex>","groups":3,"catalog_witness":"<64 hex>"}
    ```
 
-Activation first checks every global index in the sealed catalog against
-the base rows of all certified artifacts. Budget one extra read of every
-artifact, and a second if the audit has to identify keys. It then writes
-an activation witness to the target catalog, confirms it with a separate
-`ReadIndex` read, and installs a serving grant on every node. A grant
-lives in process memory, so a restarted replica waits for it again before
-it serves. If activation is interrupted, rerun it with the byte-identical
-manifest and journals.
+Activation begins by auditing every global index in the sealed catalog against the base rows across all certified artifacts (budget one full extra read of every artifact, plus a second pass if the audit needs to enumerate offending keys). It then writes an activation witness to the target catalog, confirms that witness with a separate `ReadIndex` read, and installs an in-memory serving grant on every node. Because grants reside only in process memory, a restarted replica waits for a grant again before serving traffic. If activation is interrupted, rerun it with the byte-identical manifest and journals.
 
 A failed activation prints `restore activation failed: <reason>` and exits
 with status 1.
@@ -317,15 +237,9 @@ with status 1.
 
 ## Raft log archiving and WAL export
 
-`serve-node` and `serve-rf3` archive every committed Raft log entry of every
-group the node hosts when `-pitr-archive-dir` or `-pitr-s3-bucket` is set.
-`internal/pitr` writes SHA-256-chained `VPIT` segments to a local filesystem
-(`store_file.go`) or an S3-compatible bucket signed with SigV4 (`store_s3.go`).
-Legacy `vibedb-shard serve` has no Raft log. With either flag it exits
-with status 2 and `pitr: archiving is not supported by vibedb-shard serve`.
+When `-pitr-archive-dir` or `-pitr-s3-bucket` is configured, `serve-node` and `serve-rf3` archive every committed Raft log entry across all hosted groups as SHA-256-chained `VPIT` segments via `internal/pitr`, writing either to a local filesystem (`store_file.go`) or to an S3-compatible bucket signed with SigV4 (`store_s3.go`). Legacy `vibedb-shard serve` maintains no Raft log and exits with status `2` and `pitr: archiving is not supported by vibedb-shard serve` if either flag is passed.
 
-The archive replays one group at a time. It cannot activate a replacement
-cluster, and it cannot supply data from before the archive started.
+Archive replay operates on one group at a time; it cannot activate a replacement cluster or recover data written before archiving began.
 
 1. Check the archive. Set `archive` to the directory or `s3://` location.
 
@@ -354,13 +268,9 @@ cluster, and it cannot supply data from before the archive started.
    group=<group> applied_count=<n> final_index=<n> final_lsn=<n> final_time=<RFC 3339> restored_keys=<n> db=<path> manifest=<path>
    ```
 
-   To stop at a time instead, pass `--until-time` with an RFC 3339
-   timestamp. Archive time is when the node observed the committed entry.
-   It can lag the commit, especially after an outage.
+   To stop at a wall-clock timestamp instead, pass `--until-time` with an RFC 3339 value. Note that archive timestamps record when the node observed the entry as committed and can lag the actual commit time, particularly after an outage.
 
-3. Read `restore_manifest.vibejson` in the output directory. Check
-   `final_index`, `applied_count` and `stopped_before_gap`, then check the
-   restored data before you use it.
+3. Inspect `restore_manifest.vibejson` in the output directory, checking `final_index`, `applied_count`, and `stopped_before_gap`, and validate the restored data before putting it into use.
 
 | Reason | Cause |
 | --- | --- |
@@ -372,9 +282,7 @@ Add `--json` to either command for one JSON document.
 
 ### Export or prune the archive
 
-`export` copies a verified slice of the archive to a directory: the base
-artifacts under `base/`, the records as `wal_export.vpit` and an
-`export_manifest.vibejson`. Name exactly one target.
+`export` copies a verified slice of the archive to an output directory containing the base artifacts under `base/`, the log records in `wal_export.vpit`, and an `export_manifest.vibejson`. Specify exactly one target flag.
 
 ```sh
 vibedb cluster pitr export --archive "$archive" --latest --out "$out"
@@ -388,10 +296,7 @@ exported_through_lsn=<n> exported_through_time=<RFC 3339> records=<n> base_id=<i
 note: this is an export of archived Raft log entries; it is not a database and cannot be restored into one
 ```
 
-`prune` deletes what is not needed to recover to the cutoff or later:
-older base backups, artifacts no retained backup references, and segments
-at or before the oldest retained base. **It cannot be undone.** Run
-`status` first and keep its output.
+`prune` deletes everything not required to recover to the cutoff or later: older base backups, unreferenced artifacts, and segments at or before the oldest retained base. **Pruning cannot be undone.** Run `status` first and archive its output before running `prune`.
 
 ```sh
 vibedb cluster pitr prune --archive "$archive" --before "$lsn"
@@ -408,10 +313,7 @@ cutoff_lsn=<n> deleted_backups=<n> deleted_blobs=<n> deleted_segments=<n> retain
 | `cluster pitr export: pitr: recovery target out of range: no base backups in archive` | The archive holds no base backup to export from. An empty directory answers this way. |
 | `cluster pitr prune: invalid --before "yesterday" (expected RFC3339 timestamp or uint64 LSN)` | The cutoff is neither a timestamp nor a number. |
 
-The messages and the `prune` line are from runs against an empty archive
-directory, where `prune --before 1` printed `cutoff_lsn=1` and four
-zeros. The `export` success lines are the command's format strings; no
-export of a populated archive was run for this page.
+The error messages and `prune` output above come from runs against an empty archive directory (where `prune --before 1` printed `cutoff_lsn=1` and four zeros), while the `export` success lines reflect the command's format strings rather than an export of a populated archive.
 
 ### How the archive behaves
 

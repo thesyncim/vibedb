@@ -2,20 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Verification
 
-Use `vibedb-verify` when a store file fails to open, when you want proof
-that a copy is sound, or when a healthy file has grown far beyond its data.
+Use `vibedb-verify` when a store file fails to open, when you need to confirm a backup copy is sound, or when a healthy store has accumulated excess churn space.
 
-**Preserve the original first.** Stop the writer, [copy the complete
-database](embedded-backup.md) and build `vibedb-verify` from the revision
-that wrote it. `verify` opens its input read-only and takes no writer lock,
-so it cannot tell that a writer is still changing the file. For a live RF3
-replica, follow [node recovery](node-failure.md) instead.
+**Preserve the original before running any tool.** Stop the writer, [copy the complete database](embedded-backup.md), and build `vibedb-verify` from the revision that wrote the data. Because `verify` opens files read-only without acquiring a writer lock, it cannot detect concurrent modifications by a running writer. For live RF3 replicas, follow [node recovery](node-failure.md) instead.
 
-1. Run `verify` on the closed copy. Record the summary, findings and exit code.
-2. If the primary is damaged, use `salvage` for partial recovery. If a
-   healthy file occupies too much space, use `repack`.
-3. Verify the destination and compare it with application records before
-   replacing anything. A structurally valid file may still lack rows.
+1. Run `verify` against the closed copy and record the summary, findings, and exit status.
+2. If the primary graph is damaged, use `salvage` for partial recovery; if a healthy file has grown disproportionately large, use `repack`.
+3. Verify the output file and reconcile it against application records before replacing anything, because a structurally valid store can still be missing rows.
 
 ## Operations
 
@@ -74,21 +67,13 @@ salvage leaves_scanned=2 buckets=1 documents=2 overflow_skipped=0 duplicate_skip
 | 1 | `error open="<path>": ...`, `error verify=...`, `error create="<dst>": ... file exists`, `error repack=...` or `error salvage=...` on standard error | The command could not read its input or write its output. There is no `result` line. |
 | 2 | The usage text | The arguments are wrong. |
 
-`findings=` counts the findings listed. The file `summary` line and each
-directory `member` line also print `unlisted=<n>`, the per-posting index
-findings past the listing cap (see [Exact-index check](#exact-index-check)).
+`findings=` reports the number of printed findings, while `unlisted=<n>` on the file `summary` line and each directory `member` line counts per-posting index findings beyond the listing cap (see [Exact-index check](#exact-index-check)).
 
-`documents=` is the number of rows the selected root holds. Compare it with
-the count you expect. A file that lost its newest root falls back to an
-older generation with fewer rows. If its recovery journal had already moved
-past that root, `verify` reports `journal_ahead` (see
-[Important caveats](#important-caveats)); otherwise the file verifies
-cleanly at the older generation.
+Compare `documents=` (the row count under the selected root) against your expected count. A store that loses its newest root falls back to an older generation with fewer rows: if its recovery journal has already advanced past that older root, `verify` reports `journal_ahead` (see [Important caveats](#important-caveats)); otherwise the file verifies cleanly at the older generation.
 
 ## Row count
 
-When every primary page opens, file `verify` compares the rows it walked with
-the document count the root records. `Len` and full scans read that count.
+Whenever every primary page opens, file-mode `verify` compares the count of walked rows against the document count recorded in the root (which `Len` and full scans return).
 
 | Finding kind | Meaning |
 | --- | --- |
@@ -101,19 +86,14 @@ path for such files; `verify` reports them.
 
 ## Space accounting
 
-Every byte below the selected root's file end must have one owner.
-The verifier walks reachable pages and overflow chains, then replays
-the free set, including fenced extents. It also accounts for the fixed
-prefix, free-log pages and any compaction still named by the root.
+Every byte below the selected root's file end must have exactly one owner. The verifier walks all reachable pages and overflow chains, replays the free set (including fenced extents), and accounts for the fixed prefix, free-log pages, and any in-progress compaction referenced by the root:
 
 | Compaction state | Space still owned besides manifest slots |
 | --- | --- |
 | Building the target | All reserved staging extents |
 | Target installed or abandoned through a list | Retirement list and all entries awaiting retirement |
 
-The verifier uses the same durable root boundaries as reopen when counting
-staging reservations and retirement batches. It checks the full allocation
-of every page and free extent.
+The verifier applies the same durable root boundaries used on reopen when tallying staging reservations and retirement batches, checking the full allocation of every page and free extent:
 
 | Finding kind | Meaning |
 | --- | --- |
@@ -122,23 +102,11 @@ of every page and free extent.
 | `migration` | The compaction manifest, its staging chain, or its retirement list named by the root does not authenticate. |
 | `overflow` | An overflow page fails to open or does not match the reference that reached it. |
 
-At most 16 `leak` and 16 `overlap` ranges are listed per walk. A final
-finding of the same kind gives the number of ranges and bytes in all.
-
-These tables and the one below cover the kinds an operator meets most. The
-verifier has more, one per page type, such as `superblock`, `root`,
-`primary-leaf`, `tin-sidecar` and `skip-summary`. Each names the structure
-that failed to open or authenticate, and the `detail` text says why.
+Up to 16 `leak` and 16 `overlap` ranges are printed per walk, followed by a summary finding reporting the total count and byte size across all ranges. The tables here cover the findings operators encounter most frequently; the verifier also emits per-page-type findings such as `superblock`, `root`, `primary-leaf`, `tin-sidecar`, and `skip-summary`, each identifying the structure that failed to open or authenticate and explaining why in `detail`.
 
 ## Exact-index check
 
-For a store with exact indexes, file `verify` also compares every physical
-index with the primary rows at the selected root. For each row it computes
-the term with the same code the writer uses (reading overflow values in
-full). It then checks that the index has a posting for exactly that term at
-the row's posting slot, and no other postings. The comparison uses logical
-postings (term, bucket, slot), not encoded leaf bytes. Two files with
-different leaf cuts but the same postings verify the same.
+When verifying a store with exact indexes, file-mode `verify` also cross-checks every physical index against the primary rows at the selected root. For each row, it recomputes the term using the writer's encoding logic (reading overflow values in full) and asserts that the index contains a posting for that exact term at the row's posting slot, with no extraneous postings. Because the comparison checks logical postings `(term, bucket, slot)` rather than raw leaf bytes, two files with different leaf splits but identical postings verify identically.
 
 | Finding kind | Meaning |
 | --- | --- |
@@ -149,13 +117,7 @@ different leaf cuts but the same postings verify the same.
 | `index-findings-truncated` | One index has more per-posting findings than the 32 listed; the detail gives how many more, and `unlisted=` sums them over all indexes. |
 | `index-digest-mismatch` | A bucket's postings disagree with its rows, but no single posting could be named. |
 
-The line `index check="checked" row_terms=<n> postings=<n>`, printed
-before the summary, reports that the check ran and how many it compared. On
-a clean file the two counts are equal. A store with no exact index prints
-no such line. Otherwise the value is `skipped: <reason>`, for example
-`skipped: primary graph findings` when the rows themselves could not be
-read. In directory mode the same value is the `index_check=` field of each
-`member` line.
+When exact indexes are present, `index check="checked" row_terms=<n> postings=<n>` appears before the summary and reports how many entries were compared (equal counts on a clean file); stores without exact indexes omit this line. If the check could not run, the value reads `skipped: <reason>` (for example `skipped: primary graph findings` when the primary rows were unreadable). Directory mode reports the same value in each `member` line's `index_check=` field.
 
 Limits:
 
@@ -212,8 +174,7 @@ Limits:
 
 ### Resume an online compaction
 
-Call `CompactOnline` explicitly. Only one compaction runs at a time.
-Continuous writes can cause retryable conflicts or starve the operation.
+`CompactOnline` is invoked explicitly and runs single-flight; continuous foreground writes can introduce retryable conflicts or starve completion.
 
 | Outcome | What to do |
 | --- | --- |
@@ -222,12 +183,7 @@ Continuous writes can cause retryable conflicts or starve the operation.
 | Installation committed before interruption | Call again to finish retiring the old generation. Ordinary writes between calls are safe because retirement never reads freed space. |
 | Installation never became durable | Recovery abandons staging in one root when it fits, otherwise in batches through a retirement list. |
 
-Compaction writes the retirement list before installing the target.
-Every later root records a durable installation. Retirement advances in
-batches that fit `MaxRetiredExtents`. Each manifest step refers to a
-durable root on every durability path. The crash tests cover interrupted
-device commits and manifest writes that were lost, torn or persisted
-despite an error.
+Compaction writes the retirement list before installing the target so that every subsequent root records a durable installation. Retirement progresses in batches bounded by `MaxRetiredExtents`, with each manifest step referencing a durable root along every durability path. Crash tests cover interrupted device commits as well as manifest writes that were lost, torn, or persisted despite returning an error.
 
 ## Source map
 

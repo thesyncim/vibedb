@@ -2,15 +2,11 @@
 
 [Documentation](../README.md) / [Operations](README.md) · [Design](../design/README.md)
 
-A client can reach SQL even when a write cannot commit. After a lost
-reply, [resolve the original outcome](troubleshooting.md#resolve-an-uncertain-write)
-before changing the request. After a node failure,
-[count reachable voters](node-failure.md) for each affected group.
+SQL reachability does not imply that a cluster can commit writes. After a lost reply, [resolve the original outcome](troubleshooting.md#resolve-an-uncertain-write) before issuing a new or modified request; after a node failure, [count reachable voters](node-failure.md) separately for each affected group.
 
 ## Ownership chain
 
-For a failed or stalled statement, trace one affected key to the first
-stage that failed.
+When a statement fails or stalls, trace one affected key through the stages below to locate the first link that broke.
 
 | Stage | Required condition |
 | --- | --- |
@@ -29,38 +25,19 @@ flowchart LR
     R --> M[(Replicated state)]
 ```
 
-A `serve-node` process hosts multiple independent Raft groups. Static
-`vibedb-shard serve` endpoints lack the RF3 quorum and retry protocol.
-Preserve each node's identity, catalog and journals. Membership changes
-require a grant committed through the catalog.
+A single `serve-node` process hosts multiple independent Raft groups, whereas static `vibedb-shard serve` endpoints omit the RF3 quorum and retry protocol. Keep each node's identity, catalog, and journals intact; membership changes are permitted only through a grant committed in the catalog.
 
 ## RF3 quorum and replica replacement
 
-Two of three voters must be reachable to elect a leader and commit.
-With two reachable voters, the group cannot tolerate another failure.
-With fewer than two, restore quorum or restore a backup. **Never force
-membership.** See the [quorum table](node-failure.md#quorum-impact)
-for recovery actions by voter count.
+Each three-voter group requires two reachable voters to elect a leader and commit writes. Operating with two voters leaves no tolerance for a second failure, and dropping below two stops commits and linearizable reads until quorum is restored or a backup is restored. **Never force membership.** See the [quorum table](node-failure.md#quorum-impact) for recovery actions by reachable voter count.
 
-With read authority enabled, an outstanding voter promise can delay an
-election by up to 500 ms on fresh clusters or five seconds on
-[policy 1 clusters](../design/reads-and-time.md). Restarts preserve
-the recorded policy.
+When read authority is enabled, an outstanding voter promise can delay an election by up to 500 ms on fresh clusters or up to five seconds on [policy 1 clusters](../design/reads-and-time.md). Restarts preserve whichever policy was recorded at cluster creation.
 
-Every group enables pre-vote and quorum checks. A partitioned voter
-cannot force an election. A leader that loses its majority steps down.
-Followers reject writes with a “not leader” response. They never forward
-proposals. See [consensus configuration](../design/replication.md#consensus-configuration)
-for tick, election and buffer settings.
+Every group enables pre-vote and quorum checks, which prevent a partitioned voter from forcing an election and cause a leader that loses its majority to step down. Followers reject writes with a "not leader" response and never forward proposals on a client's behalf. See [consensus configuration](../design/replication.md#consensus-configuration) for tick, election, and buffer settings.
 
 ### Replacement sequence
 
-Membership changes one step at a time without joint consensus.
-Promotion temporarily increases the voter count to four. Verify that
-the final roster contains three voters.
-
-The gateway log identifies the current step. The [scaling guide](scaling.md)
-describes the log entry and the conditions that block each step.
+Membership changes proceed one step at a time without joint consensus. Promoting a learner temporarily raises the voter count to four, so confirm after completion that the final roster returns to three voters. The gateway log records each step as it executes, and the [scaling guide](scaling.md) describes those log entries along with the conditions that can block progression.
 
 | Phase | Gateway steps in order |
 | --- | --- |
@@ -88,32 +65,25 @@ describes the log entry and the conditions that block each step.
 | SQL `follower` | Linearizable follower read |
 | SQL `stale` | Bounded staleness |
 
-A default multi-group query can combine different points in time.
-Interactive multi-shard transactions coordinate a global MVCC `ReadCut`
-using a hybrid logical clock. Active intents can prevent a read.
-See [read policies](../design/reads-and-time.md).
+By default, a multi-group query can observe different timestamps across groups. Interactive multi-shard transactions instead coordinate a global MVCC `ReadCut` using a hybrid logical clock, though active intents can block reads until resolved. See [read policies](../design/reads-and-time.md) for the exact semantics of each mode.
 
 ## Failure recovery
 
 | Condition | Action |
 | --- | --- |
-| Lost leadership or stale fence | Refresh the catalog and route. Retry under the same identity. |
-| Transport backpressure | Reduce load. Raft retransmits dropped ordinary packets. |
-| Apply failure | Stop the runtime. Restart it to reconcile the log with applied state. |
-| Torn-slot WAL quarantine | Keep the replica out of service. Replace it. |
+| Lost leadership or stale fence | Refresh the catalog and route, then retry under the same identity. |
+| Transport backpressure | Reduce offered load; Raft retransmits dropped ordinary packets. |
+| Apply failure | Stop the runtime and restart it to reconcile the log with applied state. |
+| Torn-slot WAL quarantine | Keep the replica out of service and replace it. |
 | Route-seed durability failure | Quiesce and restart the frontend. |
 
 ## Before a change
 
-- Check [ledger capacity](capacity-planning.md#request-ledger-budget)
-  before increasing concurrency. Online transfers require
-  [explicit controller enrollment](../design/exactly-once-writes.md#moving-a-request-ledger-range).
-- Check [split coverage](hot-shard-splits.md) for each index on the table.
-- Review the [version window](upgrades.md) and certificate rotation procedure
-  before replacing a process. The operator owns the external CA lifecycle.
+- Check [ledger capacity](capacity-planning.md#request-ledger-budget) before raising concurrency; online transfers require [explicit controller enrollment](../design/exactly-once-writes.md#moving-a-request-ledger-range).
+- Check [split coverage](hot-shard-splits.md) for every index defined on the table.
+- Review the [version window](upgrades.md) and certificate rotation procedure before replacing a process. The operator owns the external CA lifecycle.
 
-The [distributed feature ledger](../distributed-feature-state.md) lists
-the evidence for each workflow.
+See the [distributed feature ledger](../distributed-feature-state.md) for the test evidence behind each workflow.
 
 ## Source map
 

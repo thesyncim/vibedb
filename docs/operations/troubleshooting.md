@@ -2,9 +2,7 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Troubleshooting
 
-Before restarting, save the first error, node identity, build, operation ID
-and logs. Preserve the data directories. Start with the last thing the
-client could confirm.
+Before restarting any process, record the first error message, node identity, build revision, operation ID, and relevant logs, and leave the existing data directories intact. Begin diagnosis from the last operation the client confirmed:
 
 | Observation | Next check |
 | --- | --- |
@@ -13,9 +11,7 @@ client could confirm.
 | Write sent, no reply | [Resolve the outcome](#resolve-an-uncertain-write) before issuing another write |
 | Topology command returned, process still draining | [Read the blockers](scaling.md#read-blockers) before stopping anything |
 
-For a first pass over a running cluster, point the doctor at each node's
-metrics listener. It checks endpoint health, quorum, leader balance,
-version skew, query errors, memory, backups and certificate expiry:
+For an initial sweep of a running cluster, run `vibedb cluster doctor` against each node's metrics listener to inspect endpoint health, quorum, leader balance, version skew, query errors, memory, backups, and certificate expiry:
 
 ```sh
 vibedb cluster doctor --endpoints http://127.0.0.1:9461,http://127.0.0.1:9462,http://127.0.0.1:9463
@@ -39,13 +35,7 @@ VibeDB Cluster Doctor — CRIT (targets=3 ok=17 warn=0 crit=3)
        detail: metric:gateway/leaf not_after=2027-01-18T19:01:48Z
 ```
 
-This excerpt is from a new local cluster on a disk that was 92.5% full.
-Its certificates last 30 days; the doctor warns about a certificate only
-in the last third of its lifetime (or within `--tls-warn-days`, if
-sooner). Each `WARN` or `CRIT` line carries a `detail`
-and a `fix`. The exit status is 0 when every check is `OK`, 1 when the
-worst is `WARN` and 2 when any is `CRIT`. A usage error also exits with 2,
-so read the first line before you script on the status.
+This excerpt comes from a new local cluster whose volume was 92.5% full. Certificates remain valid for 30 days, and `cluster doctor` warns only during the final third of a certificate's lifetime (or within `--tls-warn-days`, if shorter). Every `WARN` or `CRIT` entry includes both a `detail` line and a `fix` line. The command exits with status `0` when every check is `OK`, `1` when the worst is `WARN`, and `2` when any check is `CRIT`. Usage errors also exit with `2`, so check the first output line before branching on the exit code in scripts.
 
 ## Common failures
 
@@ -75,22 +65,11 @@ so read the first line before you script on the status.
 
 ### Ledger pressure
 
-A capacity refusal requests recovery on that range. Check
-`vibedb_txn_recovery_attempts_total{trigger="capacity_demand"}` before
-retrying. Recovery can settle abandoned sealed requests and planning
-requests whose leases expired.
-
-If pressure persists, check `vibedb_txn_recovery_stuck` and
-`vibedb_txn_recovery_open_requests`. Each open request reserves its
-head, plan and largest wave command until it reaches a terminal state.
-Compare the [budget](capacity-planning.md#request-ledger-budget)
-with the largest writes running together.
+A ledger-capacity refusal triggers recovery on that range, so inspect `vibedb_txn_recovery_attempts_total{trigger="capacity_demand"}` before retrying; recovery can settle abandoned sealed requests as well as planning requests whose leases have expired. If pressure remains high, check `vibedb_txn_recovery_stuck` and `vibedb_txn_recovery_open_requests`. Because each open request holds its head, plan, and largest wave command until reaching a terminal state, compare the [ledger budget](capacity-planning.md#request-ledger-budget) against the largest writes executing concurrently.
 
 ## Resolve an uncertain write
 
-A timeout can arrive after commit. For example, retrying an increment
-can charge a customer twice. Preserve the original request and distinguish
-a definite refusal from a lost reply.
+A timeout can occur after a write has already committed, so blindly retrying a non-idempotent operation (such as an increment) can apply it twice. Preserve the original request and distinguish a definite pre-admission refusal from a lost reply:
 
 | Interface | Recovery |
 | --- | --- |
@@ -101,9 +80,7 @@ a definite refusal from a lost reply.
 | Schema rollout | Resume using the byte-identical plan and catalog session. |
 | Scaling | Inspect status. Reuse the original `--request-id` on resubmission. |
 
-See the [gateway journal rules](../design/exactly-once-writes.md#postgresql-autocommit-writes)
-for the difference between a refusal before admission and an uncertain
-SQL result.
+See the [gateway journal rules](../design/exactly-once-writes.md#postgresql-autocommit-writes) for how pre-admission refusals differ from uncertain SQL outcomes.
 
 ## Collect diagnostics
 
@@ -112,12 +89,7 @@ git rev-parse HEAD && git status --short && go version && go env GOOS GOARCH GOE
 kill -USR1 "${serve_node_pid:?}"   # writes <node-dir>/rf3-diagnostics.json
 ```
 
-Strip private keys, certificates, and credential manifests before sharing
-reports. Use the recovery procedure matching the failed layer:
-[embedded backup](embedded-backup.md), [verification](verification.md),
-[node failure](node-failure.md), [RF3 restore](backup-restore.md#restore-into-fresh-identities),
-[schema rollouts](schema-rollouts.md#recover-an-interrupted-rollout), or
-[scaling](scaling.md#retry-and-exit-rules).
+Remove private keys, certificates, and credential manifests before sharing diagnostic bundles, then follow the recovery guide matching the affected layer: [embedded backup](embedded-backup.md), [verification](verification.md), [node failure](node-failure.md), [RF3 restore](backup-restore.md#restore-into-fresh-identities), [schema rollouts](schema-rollouts.md#recover-an-interrupted-rollout), or [scaling](scaling.md#retry-and-exit-rules).
 
 ## Source map
 

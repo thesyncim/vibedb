@@ -2,28 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Capacity planning
 
-Use this page before you size nodes or raise a budget, and again when a
-node starts refusing work.
+Consult this guide when sizing cluster nodes, tuning admission budgets, or diagnosing why a node has begun rejecting work. Always size for the single busiest node during a replica move or live backup, because cluster-wide averages conceal the host that will hit a limit first.
 
-Plan for the node that serves the most traffic during a move or a backup.
-A cluster average can hide the machine that will refuse the next request.
-
-1. Record each node's hot tables, groups, concurrent queries and connections.
-2. Run the expected peak workload. Record latency, process RSS, free disk,
-   open descriptors and refusals per node.
-3. Repeat during a backup and during a replica transfer. Compare the worst
-   sample for each resource with the [limits](../reference/limits.md).
-4. Repeat at the intended concurrency after changing a budget. A larger
-   allowance per statement can leave fewer statements able to run together.
+1. Inventory each node's hot tables, Raft groups, concurrent queries, and client connections.
+2. Run the expected peak workload and capture per-node latency, process RSS, free disk space, open file descriptors, and admission refusals.
+3. Repeat the measurement during both a backup and a replica transfer, comparing the worst sample for each resource against the [configured limits](../reference/limits.md).
+4. Re-measure at the target concurrency after changing any budget, since raising the allowance per statement reduces how many statements can execute concurrently.
 
 ## Admission watermarks (`ResourceGuard`)
 
-The gateway, `serve-node` and `serve-rf3` check listener caps against
-`RLIMIT_NOFILE` at startup. They refuse new work above `-max-memory-bytes`
-(default 90% of a finite cgroup limit) or below `-min-free-disk-bytes` on
-`-disk-watermark-path`. The disk threshold only affects admission.
-
-A finite memory bound produces a plan in the startup log.
+At startup, the gateway, `serve-node`, and `serve-rf3` validate listener caps against `RLIMIT_NOFILE`. They refuse new work when memory exceeds `-max-memory-bytes` (defaulting to 90% of any finite cgroup limit) or when free space on `-disk-watermark-path` drops below `-min-free-disk-bytes`; the disk threshold governs admission only. A finite memory bound logs a detailed plan at startup dividing that bound across the shares below:
 
 | Share | What happens under pressure |
 | --- | --- |
@@ -32,22 +20,11 @@ A finite memory bound produces a plan in the startup log.
 | Raft, 15% | Each open group holds 512 KiB, which always succeeds so that a restart can reopen every group. Proposals reserve while Raft buffers them, and a full share refuses the proposal. |
 | Connections, 10% | Each PostgreSQL session holds 256 KiB plus its retained statements and portals. A full share refuses a new session with SQLSTATE `53200`. |
 
-The remaining 10% is headroom and is never charged.
-[Where memory goes](../reference/limits.md#where-memory-goes) has the
-full table.
+The remaining 10% is reserved as uncharged headroom; see [Where memory goes](../reference/limits.md#where-memory-goes) for the complete breakdown.
 
-Budget **64 MiB per hot SQL table** with the default primary overlay.
-For example, 20 hot tables can use 1,280 MiB of cache capacity alone.
-RF3 system and capture caches can shrink to about 17 MiB each. Tables
-opened earlier keep their grants, so restart order can affect which of
-those caches shrink.
+Budget **64 MiB per hot SQL table** under the default primary overlay; 20 hot tables alone can claim 1,280 MiB of cache capacity. When the page-cache share runs short, RF3 system and capture caches can shrink to roughly 17 MiB each; because tables opened earlier retain their grants, restart order influences which caches are trimmed.
 
-Compare `vibedb_memory_page_cache_grants_over_share_bytes` with RSS.
-The metric measures granted capacity above the share. Physical pages
-become resident as the cache fills. Inspect the startup log for the
-limiting bound and [metrics](observability.md) for refusals and cancelled
-queries. See [process memory](../reference/limits.md#process-memory-and-file-descriptors)
-for sampling and the Go soft limit.
+Compare `vibedb_memory_page_cache_grants_over_share_bytes` against actual RSS: that metric reports granted arena capacity above the share, whereas physical pages become resident only as the cache fills. Check the startup log for the limiting bound and [Prometheus metrics](observability.md) for refusals and cancelled queries. See [process memory](../reference/limits.md#process-memory-and-file-descriptors) for how sampling and the Go soft memory limit interact.
 
 ## Key per-node bounds
 
@@ -66,9 +43,7 @@ for sampling and the Go soft limit.
 
 ## Request-ledger budget
 
-Subtract the cleanup reserve from total ledger capacity. Divide the
-remainder by the reservation for one representative write and round down.
-This estimates how many writes of that size can remain open together.
+To estimate how many writes of a given size can remain open concurrently, subtract the cleanup reserve from total ledger capacity, divide by the bytes held for one representative write, and round down.
 
 | Two-target gateway test | Bytes |
 | --- | ---: |
@@ -77,26 +52,13 @@ This estimates how many writes of that size can remain open together.
 | Head, open-request record and fixed rows | 8,767 |
 | Total held from Create to Terminal | 11,325 |
 
-The development budget leaves 56 MiB after the cleanup reserve. That fits
-5,184 such requests, as checked by
-`TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic`. Real waves
-include one target's mutations, intent scopes and up to 15 manifest segments.
-Use the request's largest command rather than charging the full 16 MiB ceiling.
+After subtracting the cleanup reserve, the development budget leaves 56 MiB, which fits 5,184 such requests as verified by `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic`. Real waves carry one target's mutations, intent scopes, and up to 15 manifest segments, so size using the request's largest wave command rather than assuming the full 16 MiB ceiling.
 
-Repeat the calculation for your largest concurrent writes. A full ledger
-returns SQLSTATE `53000` and increments
-`vibedb_durable_request_stalls_total{reason="ledger_capacity"}`.
-Check [recovery](observability.md#transaction-recovery) for unfinished
-requests before raising [the budget](../design/exactly-once-writes.md#ledger-byte-accounting).
+Repeat this calculation for the largest writes your workload runs concurrently. When the ledger fills, admission returns SQLSTATE `53000` and increments `vibedb_durable_request_stalls_total{reason="ledger_capacity"}`. Check [transaction recovery](observability.md#transaction-recovery) for stuck or unfinished requests before raising [the budget](../design/exactly-once-writes.md#ledger-byte-accounting).
 
 ## Primary leaf fill
 
-Leaf fill sets how many leaves, file bytes, and split checkpoints a
-table's rows cost. Time-ordered keys fill each compact leaf to its cap: a
-batch whose new keys all sort after a full leaf's last row splits it at a
-prefix that fills the leaf to within 1%. Other batches split a full leaf into equal-weight
-ranges that then refill, so a random-key table's leaves run between
-about half full and full ([format](../format.md#page-envelope-and-table-graph)).
+Leaf fill directly governs how many leaves, bytes on disk, and split checkpoints a table requires. Time-ordered keys pack each compact leaf close to its cap: a batch whose new keys all sort after a full leaf's last row splits at a prefix that leaves the page within 1% of full. Other insert patterns split a full leaf into equal-weight ranges that subsequently refill, so random-key tables typically operate between half full and full ([format](../format.md#page-envelope-and-table-graph)).
 
 `TestRandomKeyBatchIngestReport` in `store/durable` measures this. With 1,000
 operations that each write three fresh 40-byte keys and one fixed key (3,001
