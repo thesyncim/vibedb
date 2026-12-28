@@ -38,10 +38,10 @@ const (
 
 // paramDecodeReserve computes an allocation-free upper bound on the bytes
 // Bind may append into portal.decodeStore across every scalar parameter.
-// Reserving the aggregate bound up front lets portalCharge reject amplifying
+// Reserving the aggregate bound up front lets charge reject amplifying
 // inputs before conversion allocates and prevents decodeStore growth from
 // reallocating out from under earlier byteview.String views.
-func paramDecodeReserve(m *frontendMessage, stmt *prepared) int {
+func (m *frontendMessage) paramDecodeReserve(stmt *prepared) int {
 	total := 0
 	for i, raw := range m.params {
 		if raw == nil || stmt.paramKind(i) == sqldriver.ParamDocument {

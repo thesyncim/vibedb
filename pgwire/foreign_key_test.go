@@ -23,7 +23,7 @@ func TestForeignKeyProtocolSQLSTATEAndCascade(t *testing.T) {
 	expectError(t, c.query(`INSERT INTO fk_orders (id, user_id, user_code) VALUES (101, 999, 'U1')`), sqlstateForeignKeyViolation)
 
 	// Extended protocol violation -> SQLSTATE 23503.
-	expectError(t, extendedSQL(c, `INSERT INTO fk_orders (id, user_id, user_code) VALUES (102, 888, 'U1')`, nil), sqlstateForeignKeyViolation)
+	expectError(t, c.extendedSQL(`INSERT INTO fk_orders (id, user_id, user_code) VALUES (102, 888, 'U1')`, nil), sqlstateForeignKeyViolation)
 
 	// ON UPDATE CASCADE over wire protocol.
 	requireWireOK(t, c.query(`UPDATE fk_users SET code = 'U1-NEW' WHERE id = 1`))

@@ -12,31 +12,35 @@ type CatalogFilter struct {
 	UpperJSON string   // canonical JSON scalar for Lt / Lte / Between
 }
 
+// scalarRange is the intersection of the lower and upper bounds on a column.
+// Predicates can carry raw JSON, while catalog and join filters arrive here
+// already canonicalized. compareScalarJSON handles both representations.
+type scalarRange struct {
+	loVal, hiVal string
+	hasLo, hasHi bool
+	loInc, hiInc bool
+}
+
 type catalogColFilterState struct {
-	path          string
+	path       string
+	eqSingle   string
+	eqVals     []string // non-nil only for multi-value IN/intersected domains
+	neqSingle  string
+	neqVals    []string // extra NEQ values beyond neqSingle
+	likeSingle string
+	likePats   []string // extra LIKE patterns beyond likeSingle
+	scalarRange
+	unboundNeq    int
+	unboundLike   int
+	otherCount    int
+	rangeOther    int
 	hasEq         bool
-	eqSingle      string
-	eqVals        []string // non-nil only for multi-value IN/intersected domains
 	hasUnboundEq  bool
-	hasLo         bool
-	loVal         string
-	loInc         bool
-	hasHi         bool
-	hiVal         string
-	hiInc         bool
 	hasIsNull     bool
 	hasIsNotNull  bool
 	hasStrict     bool
 	hasNeqSingle  bool
-	neqSingle     string
-	neqVals       []string // extra NEQ values beyond neqSingle
-	unboundNeq    int
 	hasLikeSingle bool
-	likeSingle    string
-	likePats      []string // extra LIKE patterns beyond likeSingle
-	unboundLike   int
-	otherCount    int
-	rangeOther    int
 }
 
 func (st *catalogColFilterState) excludedByNeq(v string) bool {
@@ -60,11 +64,7 @@ func (st *catalogColFilterState) matchesAllLikes(v string) bool {
 		return true
 	}
 	matchOne := func(pat string) bool {
-		rawPat := pat
-		if dp, okP := decodeCanonicalJSONString(pat); okP {
-			rawPat = dp
-		}
-		return sqlLikeMatch(decoded, rawPat)
+		return sqlLikeMatch(decoded, rawLikePattern(pat))
 	}
 	if !matchOne(st.likeSingle) {
 		return false
@@ -214,7 +214,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				if c == "null" {
 					return ExactEstimate(0)
 				}
-				tightenColUpper(st, c, f.Op == JoinFilterLte)
+				st.tightenUpper(c, f.Op == JoinFilterLte)
 			} else {
 				st.rangeOther++
 			}
@@ -224,7 +224,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				if c == "null" {
 					return ExactEstimate(0)
 				}
-				tightenColLower(st, c, f.Op == JoinFilterGte)
+				st.tightenLower(c, f.Op == JoinFilterGte)
 			} else {
 				st.rangeOther++
 			}
@@ -236,8 +236,8 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				if cLo == "null" || cHi == "null" {
 					return ExactEstimate(0)
 				}
-				tightenColLower(st, cLo, true)
-				tightenColUpper(st, cHi, true)
+				st.tightenLower(cLo, true)
+				st.tightenUpper(cHi, true)
 			} else {
 				st.rangeOther++
 			}
@@ -308,24 +308,19 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		if st.hasIsNull && (st.hasIsNotNull || st.hasStrict) {
 			return ExactEstimate(0)
 		}
-		if st.hasLo && st.hasHi {
-			if cmp, err := CompareCanonicalScalarJSON(st.loVal, st.hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!st.loInc || !st.hiInc)) {
-					return ExactEstimate(0)
-				}
-				if cmp == 0 && st.loInc && st.hiInc {
-					if !applySingleEq(st, st.loVal) {
-						return ExactEstimate(0)
-					}
-					st.hasLo, st.hasHi = false, false
-				}
+		if empty, point := st.canonicalBounds(); empty {
+			return ExactEstimate(0)
+		} else if point {
+			if !applySingleEq(st, st.loVal) {
+				return ExactEstimate(0)
 			}
+			st.hasLo, st.hasHi = false, false
 		}
 		if st.hasEq {
 			var qVals []string
 			if len(st.eqVals) == 0 {
 				v := st.eqSingle
-				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) ||
+				if !st.contains(v) ||
 					st.excludedByNeq(v) || !st.matchesAllLikes(v) {
 					return ExactEstimate(0)
 				}
@@ -334,7 +329,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
 				filtered := st.eqVals[:0]
 				for _, v := range st.eqVals {
-					if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) ||
+					if !st.contains(v) ||
 						st.excludedByNeq(v) || !st.matchesAllLikes(v) {
 						continue
 					}
@@ -411,7 +406,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			}
 		}
 		if st.hasLo || st.hasHi {
-			factors = append(factors, estimateHistogramRange(col, hasCol, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc))
+			factors = append(factors, st.estimate(col, hasCol))
 		}
 		for range st.rangeOther {
 			factors = append(factors, Estimate{Value: 0.33, Lower: 0, Upper: 1, Confidence: 0})
@@ -421,11 +416,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				if hasCol {
 					factors = append(factors, col.LikeSelectivityEstimate(pat))
 				} else {
-					rawPat := pat
-					if dp, ok := decodeCanonicalJSONString(pat); ok {
-						rawPat = dp
-					}
-					kind, _, litRunes := classifyLikePattern(rawPat)
+					kind, _, litRunes := classifyLikePattern(rawLikePattern(pat))
 					factors = append(factors, unknownLikeSelectivity(kind, litRunes))
 				}
 			}
@@ -525,50 +516,66 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 	return result.Normalize(result.Value)
 }
 
-func scalarSatisfiesRange(val string, hasLo bool, loVal string, loInc bool, hasHi bool, hiVal string, hiInc bool) bool {
-	if hasLo {
-		if cmp, err := compareScalarJSON(val, loVal); err == nil {
-			if cmp < 0 || (cmp == 0 && !loInc) {
-				return false
-			}
+func (r *scalarRange) contains(val string) bool {
+	if r.hasLo {
+		if cmp, err := compareScalarJSON(val, r.loVal); err == nil && (cmp < 0 || cmp == 0 && !r.loInc) {
+			return false
 		}
 	}
-	if hasHi {
-		if cmp, err := compareScalarJSON(val, hiVal); err == nil {
-			if cmp > 0 || (cmp == 0 && !hiInc) {
-				return false
-			}
+	if r.hasHi {
+		if cmp, err := compareScalarJSON(val, r.hiVal); err == nil && (cmp > 0 || cmp == 0 && !r.hiInc) {
+			return false
 		}
 	}
 	return true
 }
 
-func tightenColLower(st *catalogColFilterState, val string, inc bool) {
-	if !st.hasLo {
-		st.hasLo, st.loVal, st.loInc = true, val, inc
-		return
+func (r *scalarRange) tightenLower(val string, inc bool) {
+	if r.hasLo {
+		if cmp, err := compareScalarJSON(val, r.loVal); err != nil || cmp < 0 || cmp == 0 && inc {
+			return
+		}
 	}
-	cmp, err := CompareCanonicalScalarJSON(val, st.loVal)
-	if err != nil {
-		return
+	r.hasLo, r.loVal, r.loInc = true, val, inc
+}
+
+func (r *scalarRange) tightenUpper(val string, inc bool) {
+	if r.hasHi {
+		if cmp, err := compareScalarJSON(val, r.hiVal); err != nil || cmp > 0 || cmp == 0 && inc {
+			return
+		}
 	}
-	if cmp > 0 || (cmp == 0 && !inc) {
-		st.loVal, st.loInc = val, inc
+	r.hasHi, r.hiVal, r.hiInc = true, val, inc
+}
+
+func (r *scalarRange) addComparison(p *Pred) {
+	switch p.Kind {
+	case PredLt, PredLte:
+		r.tightenUpper(p.ValueJSON, p.Kind == PredLte)
+	case PredGt, PredGte:
+		r.tightenLower(p.ValueJSON, p.Kind == PredGte)
 	}
 }
 
-func tightenColUpper(st *catalogColFilterState, val string, inc bool) {
-	if !st.hasHi {
-		st.hasHi, st.hiVal, st.hiInc = true, val, inc
-		return
+// empty also recognizes contradictory bounds written as noncanonical JSON.
+func (r *scalarRange) empty() bool {
+	if !r.hasLo || !r.hasHi {
+		return false
 	}
-	cmp, err := CompareCanonicalScalarJSON(val, st.hiVal)
+	cmp, err := compareScalarJSON(r.loVal, r.hiVal)
+	return err == nil && (cmp > 0 || cmp == 0 && (!r.loInc || !r.hiInc))
+}
+
+// Only canonical endpoints can be used as a single statistics lookup key.
+func (r *scalarRange) canonicalBounds() (empty, point bool) {
+	if !r.hasLo || !r.hasHi {
+		return false, false
+	}
+	cmp, err := CompareCanonicalScalarJSON(r.loVal, r.hiVal)
 	if err != nil {
-		return
+		return false, false
 	}
-	if cmp < 0 || (cmp == 0 && !inc) {
-		st.hiVal, st.hiInc = val, inc
-	}
+	return cmp > 0 || cmp == 0 && (!r.loInc || !r.hiInc), cmp == 0 && r.loInc && r.hiInc
 }
 
 type histBucketInfo struct {
@@ -634,54 +641,38 @@ func findHistogramBucket(s ColumnStatistic, canonicalVal string) (histBucketInfo
 	return info, true
 }
 
-func estimateHistogramRange(
-	col ColumnStatistic,
-	hasCol bool,
-	hasLo bool, loVal string, loInc bool,
-	hasHi bool, hiVal string, hiInc bool,
-) Estimate {
-	if (hasLo && isNullScalarJSON(loVal)) || (hasHi && isNullScalarJSON(hiVal)) {
+func (r *scalarRange) estimate(col ColumnStatistic, hasCol bool) Estimate {
+	if (r.hasLo && isNullScalarJSON(r.loVal)) || (r.hasHi && isNullScalarJSON(r.hiVal)) {
 		return ExactEstimate(0)
 	}
+	if empty, point := r.canonicalBounds(); empty {
+		return ExactEstimate(0)
+	} else if point && hasCol {
+		return col.EqualitySelectivityEstimate(r.loVal)
+	}
 	if !hasCol || col.HistogramCount() == 0 {
-		if hasLo && hasHi {
-			if cmp, err := CompareCanonicalScalarJSON(loVal, hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!loInc || !hiInc)) {
-					return ExactEstimate(0)
-				}
-				if cmp == 0 && loInc && hiInc && hasCol {
-					return col.EqualitySelectivityEstimate(loVal)
-				}
-			}
+		if r.hasLo && r.hasHi {
 			return Estimate{Value: 0.25, Lower: 0, Upper: 1, Confidence: 0}
 		}
 		return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
 	}
 	nonNull := max(0, 1-col.NullFraction())
 	switch {
-	case hasLo && hasHi:
-		if cmp, err := CompareCanonicalScalarJSON(loVal, hiVal); err == nil {
-			if cmp > 0 || (cmp == 0 && (!loInc || !hiInc)) {
-				return ExactEstimate(0)
-			}
-			if cmp == 0 && loInc && hiInc {
-				return col.EqualitySelectivityEstimate(loVal)
-			}
-		}
-		hiEst := col.LessThanSelectivityEstimate(hiVal, hiInc)
-		loEst := col.LessThanSelectivityEstimate(loVal, !loInc)
+	case r.hasLo && r.hasHi:
+		hiEst := col.LessThanSelectivityEstimate(r.hiVal, r.hiInc)
+		loEst := col.LessThanSelectivityEstimate(r.loVal, !r.loInc)
 		diff := hiEst.Value - loEst.Value
 		if diff <= 0 {
 			// Intra-bucket range: both bounds land in the same histogram bucket
 			// so midpoint subtraction cancels to 0. Estimate within-bucket mass
 			// via linear interpolation (when bucket lower+upper bounds exist)
 			// or fractional bucket mass, floored at one distinct value's share.
-			if bInfo, ok := findHistogramBucket(col, hiVal); ok && bInfo.bucketMass > 0 {
+			if bInfo, ok := findHistogramBucket(col, r.hiVal); ok && bInfo.bucketMass > 0 {
 				unit := min(bInfo.bucketMass, bInfo.bucketMass/max(1.0, bInfo.bucketDistinct))
 				val := clampSelectivity(bInfo.bucketMass*0.25, unit, bInfo.bucketMass)
 				if bInfo.hasPrevUpper && bInfo.hasCurUpper {
-					if loFrac, okLo := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, loVal); okLo {
-						if hiFrac, okHi := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, hiVal); okHi {
+					if loFrac, okLo := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, r.loVal); okLo {
+						if hiFrac, okHi := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, r.hiVal); okHi {
 							span := max(0.0, hiFrac-loFrac)
 							val = clampSelectivity(bInfo.bucketMass*span, unit, bInfo.bucketMass)
 						}
@@ -702,10 +693,10 @@ func estimateHistogramRange(
 			Value: val, Lower: lo, Upper: hi,
 			Confidence: min(hiEst.Confidence, loEst.Confidence),
 		}.Normalize(val)
-	case hasHi:
-		return col.LessThanSelectivityEstimate(hiVal, hiInc)
+	case r.hasHi:
+		return col.LessThanSelectivityEstimate(r.hiVal, r.hiInc)
 	default:
-		ltEst := col.LessThanSelectivityEstimate(loVal, !loInc)
+		ltEst := col.LessThanSelectivityEstimate(r.loVal, !r.loInc)
 		val := clampSelectivity(nonNull-ltEst.Value, 0, nonNull)
 		lo := clampSelectivity(nonNull-ltEst.Upper, 0, val)
 		hi := clampSelectivity(nonNull-ltEst.Lower, val, nonNull)

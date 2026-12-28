@@ -549,6 +549,20 @@ type ResultColumn struct {
 	Pos int
 }
 
+// isStar includes qualified wildcards but excludes COUNT(*).
+func (col *ResultColumn) isStar() bool {
+	return col.Agg == AggNone && col.Path != nil && len(col.Path.Segments) == 0
+}
+
+func (s *SelectStmt) hasStar() bool {
+	for i := range s.Columns {
+		if s.Columns[i].isStar() {
+			return true
+		}
+	}
+	return false
+}
+
 // WindowFunctionKind names a supported SQL window function.
 type WindowFunctionKind uint8
 

@@ -52,7 +52,7 @@ func TestCreatePropertyGraphExampleAST(t *testing.T) {
 		` edge[links as owns where (and (cmp = 0:src_kind s"person") (cmp = 0:dst_kind s"account")) sql="src_kind = 'person' AND dst_kind = 'account'"` +
 		` source key(src_id) -> people(id) destination key(dst_id) -> account(id) validfrom since label holds noprops]` +
 		` with max_hops="8" directed="on"`
-	if got := dumpCreatePropertyGraph(stmt.CreatePropertyGraph, false); got != want {
+	if got := stmt.CreatePropertyGraph.dump(false); got != want {
 		t.Fatalf("AST\n got %s\nwant %s", got, want)
 	}
 
@@ -201,9 +201,9 @@ func TestPropertyGraphDDLGrammarShapes(t *testing.T) {
 			var got string
 			switch stmt.Kind {
 			case KindCreatePropertyGraph:
-				got = dumpCreatePropertyGraph(stmt.CreatePropertyGraph, false)
+				got = stmt.CreatePropertyGraph.dump(false)
 			case KindDropPropertyGraph:
-				got = dumpDropPropertyGraph(stmt.DropPropertyGraph, false)
+				got = stmt.DropPropertyGraph.dump(false)
 			default:
 				t.Fatalf("kind = %v", stmt.Kind)
 			}
@@ -233,14 +233,14 @@ func TestPropertyGraphDDLRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseStatement(%q) = %v", src, err)
 		}
-		rendered := formatCreatePropertyGraph(first.CreatePropertyGraph)
+		rendered := first.CreatePropertyGraph.formatSQL()
 		second, err := ParseStatement(rendered)
 		if err != nil {
 			t.Fatalf("reparse of %q = %v", rendered, err)
 		}
 		checkAnyStatement(t, second)
-		if a, b := dumpCreatePropertyGraph(first.CreatePropertyGraph, false),
-			dumpCreatePropertyGraph(second.CreatePropertyGraph, false); a != b {
+		if a, b := first.CreatePropertyGraph.dump(false),
+			second.CreatePropertyGraph.dump(false); a != b {
 			t.Fatalf("round trip of %q through %q\nfirst  %s\nsecond %s", src, rendered, a, b)
 		}
 	}
@@ -330,7 +330,7 @@ func TestPropertyGraphDDLRejections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := ParseStatement(tc.src)
 			if err == nil {
-				t.Fatalf("ParseStatement(%q) accepted %s", tc.src, dumpAny(stmt))
+				t.Fatalf("ParseStatement(%q) accepted %s", tc.src, stmt.dump())
 			}
 			var parseErr *ParseError
 			if !errors.As(err, &parseErr) {
@@ -402,7 +402,7 @@ func TestPropertyGraphParserReuse(t *testing.T) {
 	if err := p.ParseStatement(&stmt, first); err != nil {
 		t.Fatal(err)
 	}
-	want := dumpAny(&stmt)
+	want := stmt.dump()
 	for _, src := range []string{
 		`CREATE PROPERTY GRAPH h VERTEX TABLES (p) EDGE TABLES (e SOURCE KEY (a) REFERENCES p DESTINATION KEY (b) REFERENCES p)`,
 		`UPDATE people AS q SET n = 1 WHERE q.id = ?`,
@@ -416,7 +416,7 @@ func TestPropertyGraphParserReuse(t *testing.T) {
 	if err := p.ParseStatement(&stmt, first); err != nil {
 		t.Fatal(err)
 	}
-	if got := dumpAny(&stmt); got != want {
+	if got := stmt.dump(); got != want {
 		t.Fatalf("reparse after reuse\n got %s\nwant %s", got, want)
 	}
 	// A rejected statement leaves nothing behind for the next parse.

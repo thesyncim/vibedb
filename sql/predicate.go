@@ -404,7 +404,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				if tailErr != nil {
 					return nil, tailErr
 				}
-				markDistinct(node, path)
+				node.markDistinct(path)
 				return node, nil
 			}
 		case aggHeadOnly:
@@ -426,9 +426,9 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 
 // markDistinct makes every condition that a leaf over an aggregate of path
 // lowered to read its distinct values.
-func markDistinct(e *Expr, path *PathExpr) {
+func (e *Expr) markDistinct(path *PathExpr) {
 	for _, kid := range e.Kids {
-		markDistinct(kid, path)
+		kid.markDistinct(path)
 	}
 	if left := e.ScalarLeft; left != nil {
 		if left.Kind == ScalarBinary {
@@ -508,7 +508,7 @@ func (p *Parser) parseScalarCondition(
 		return nil, err
 	}
 	if p.atBooleanTruthTerminator() || predicateTruthTerminator(p.tok) {
-		if value, typed := directTypedConstantOperand(left); typed && value.Kind == OperandBool {
+		if value, typed := left.directTypedConstantOperand(); typed && value.Kind == OperandBool {
 			node := p.exprs.one()
 			*node = Expr{
 				Kind: ExprConstant, Column: -1, Value: value, Pos: pos,
@@ -586,10 +586,10 @@ func (p *Parser) parseScalarCondition(
 		Kind: ExprScalarCompare, Op: op, Column: -1,
 		ScalarLeft: left, ScalarRight: right, Pos: pos,
 	}
-	if lowerConstantPathComparison(node) {
+	if node.lowerConstantPathComparison() {
 		return node, nil
 	}
-	lowerTextPathEquality(node)
+	node.lowerTextPathEquality()
 	return node, nil
 }
 
@@ -717,7 +717,7 @@ func (p *Parser) parseLeafTail(
 			if err != nil {
 				return nil, err
 			}
-			if folded, ok := directTypedConstantOperand(right); ok {
+			if folded, ok := right.directTypedConstantOperand(); ok {
 				e := p.exprs.one()
 				*e = Expr{
 					Kind: ExprCompare, Op: op, Agg: agg, Column: -1,

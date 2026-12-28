@@ -7,38 +7,12 @@ import (
 	"testing"
 )
 
-func buildTestBindBody(portal, stmt string, paramFormats []int16, params [][]byte, resultFormats []int16) []byte {
-	var body []byte
-	body = append(body, portal...)
-	body = append(body, 0)
-	body = append(body, stmt...)
-	body = append(body, 0)
-	body = binary.BigEndian.AppendUint16(body, uint16(len(paramFormats)))
-	for _, pf := range paramFormats {
-		body = binary.BigEndian.AppendUint16(body, uint16(pf))
-	}
-	body = binary.BigEndian.AppendUint16(body, uint16(len(params)))
-	for _, p := range params {
-		if p == nil {
-			body = binary.BigEndian.AppendUint32(body, 0xffffffff)
-		} else {
-			body = binary.BigEndian.AppendUint32(body, uint32(len(p)))
-			body = append(body, p...)
-		}
-	}
-	body = binary.BigEndian.AppendUint16(body, uint16(len(resultFormats)))
-	for _, rf := range resultFormats {
-		body = binary.BigEndian.AppendUint16(body, uint16(rf))
-	}
-	return body
-}
-
 func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 	i64 := func(v int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(v)) }
 	i32 := func(v int32) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
 	i16 := func(v int16) []byte { return binary.BigEndian.AppendUint16(nil, uint16(v)) }
 
-	body := buildTestBindBody("p1", "s1", []int16{0, 1, 1, 1, 0}, [][]byte{
+	body := bindMsg("p1", "s1", []int16{0, 1, 1, 1, 0}, [][]byte{
 		[]byte("123456789012345678"),
 		i64(math.MinInt64),
 		i32(-42),
@@ -97,7 +71,7 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 	}
 
 	// Single shared param format applies to all parameters.
-	shared := buildTestBindBody("", "s2", []int16{1}, [][]byte{i64(7), i64(9)}, nil)
+	shared := bindMsg("", "s2", []int16{1}, [][]byte{i64(7), i64(9)}, nil)
 	if !parseBindZeroCopy(shared, &view) {
 		t.Fatal("expected shared param format Bind to parse")
 	}
@@ -114,12 +88,12 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 		{"missing_portal_nul", []byte("abc")},
 		{"missing_stmt_nul", []byte("p\x00stmt")},
 		{"truncated_pfmt_count", []byte("\x00\x00\x00")},
-		{"invalid_pfmt_code", buildTestBindBody("", "s", []int16{2}, [][]byte{[]byte("1")}, nil)},
-		{"mismatched_pfmt_count", buildTestBindBody("", "s", []int16{0, 1}, [][]byte{[]byte("1")}, nil)},
-		{"too_many_params", buildTestBindBody("", "s", nil, make([][]byte, pgMaxBindParamSpans+1), nil)},
+		{"invalid_pfmt_code", bindMsg("", "s", []int16{2}, [][]byte{[]byte("1")}, nil)},
+		{"mismatched_pfmt_count", bindMsg("", "s", []int16{0, 1}, [][]byte{[]byte("1")}, nil)},
+		{"too_many_params", bindMsg("", "s", nil, make([][]byte, pgMaxBindParamSpans+1), nil)},
 		{"trailing_byte", append(append([]byte(nil), body...), 0xaa)},
 		{"truncated_body", body[:len(body)-1]},
-		{"invalid_rfmt_code", buildTestBindBody("", "s", nil, nil, []int16{3})},
+		{"invalid_rfmt_code", bindMsg("", "s", nil, nil, []int16{3})},
 		{"negative_param_len", func() []byte {
 			var b []byte
 			b = append(b, 0, 0, 0, 0, 0, 1)
@@ -161,61 +135,46 @@ func TestParseBindZeroCopyParityAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestWireFrameTemplateParityAndZeroAllocs(t *testing.T) {
-	cols := []column{
+func TestPreparedResponseParityAndZeroAllocs(t *testing.T) {
+	stmt := prepared{cols: []column{
 		{name: "id", tableOID: 100, attrNum: 1, typ: columnType{oid: oidInt8, size: 8}},
 		{name: "label", tableOID: 100, attrNum: 2, typ: columnType{oid: oidText, size: -1}},
-	}
-	tpl, err := compileWireFrameTemplate(cols, []int16{0, 1}, "SELECT")
-	if err != nil {
-		t.Fatalf("compileWireFrameTemplate: %v", err)
-	}
-	if _, err := compileWireFrameTemplate(cols, nil, ""); err == nil {
-		t.Fatal("expected error for empty tag")
-	}
-	if _, err := compileWireFrameTemplate(cols, nil, "BAD\x00TAG"); err == nil {
-		t.Fatal("expected error for NUL tag")
-	}
-
-	wantRD, err := encodeRowDescriptionFrame(nil, cols, []int16{0, 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wantHead []byte
-	wantHead = append(wantHead, fusedBindCompleteBytes[:]...)
-	wantHead = append(wantHead, wantRD...)
-	gotHead := tpl.appendBindCompleteAndRowDesc(nil)
-	if !bytes.Equal(gotHead, wantHead) {
-		t.Fatalf("BindComplete+RowDescription mismatch:\n got=%x\nwant=%x", gotHead, wantHead)
+	}}
+	formats := []int16{formatText, formatBinary}
+	buf := make([]byte, 0, 256)
+	encode := func(rows int64, status byte) []byte {
+		frame, err := stmt.rowDescription(formats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := append(buf[:0], pipelineBindComplete[:]...)
+		out = append(out, frame...)
+		out = appendFusedCommandCompleteSelect(out, rows)
+		return appendReadyForQuery(out, status)
 	}
 
+	w := newWriter(nil, cap(buf))
 	for _, rows := range []int64{0, 1, 64, 100000} {
 		for _, status := range []byte{statusIdle, statusInTx, statusFailedT} {
-			got := tpl.appendCommandCompleteAndReady(nil, rows, status)
-			var want []byte
-			want = appendFusedCommandCompleteSelect(want, rows)
-			want = append(want, msgReadyForQuery, 0, 0, 0, 5, status)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("rows=%d status=%c mismatch:\n got=%x\nwant=%x", rows, status, got, want)
+			w.out = w.out[:0]
+			w.bindComplete()
+			if err := w.rowDescription(stmt.cols, formats); err != nil {
+				t.Fatal(err)
+			}
+			w.commandCompleteSelect(int(rows))
+			w.readyForQuery(status)
+			if got := encode(rows, status); !bytes.Equal(got, w.out) {
+				t.Fatalf("rows=%d status=%c mismatch:\n got=%x\nwant=%x", rows, status, got, w.out)
 			}
 		}
 	}
-
-	buf := make([]byte, 0, 256)
-	allocs := testing.AllocsPerRun(500, func() {
-		out := tpl.appendBindCompleteAndRowDesc(buf[:0])
-		out = tpl.appendCommandCompleteAndReady(out, 1, statusIdle)
-		if len(out) == 0 {
-			t.Fatal("empty output")
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("pgWireFrameTemplate allocated %.2f allocs/run, want 0", allocs)
+	if n := testing.AllocsPerRun(500, func() { encode(1, statusIdle) }); n != 0 {
+		t.Fatalf("prepared response allocated %.2f times", n)
 	}
 }
 
 func BenchmarkParseBindZeroCopy(b *testing.B) {
-	body := buildTestBindBody("", "pt_sel", nil, [][]byte{[]byte("12345678")}, nil)
+	body := bindMsg("", "pt_sel", nil, [][]byte{[]byte("12345678")}, nil)
 	b.Run("zero_copy", func(b *testing.B) {
 		var view pgBindView
 		b.ReportAllocs()
@@ -235,7 +194,7 @@ func BenchmarkParseBindZeroCopy(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			if err := decodeFrontend(&msg, msgBind, body); err != nil {
+			if err := msg.decode(msgBind, body); err != nil {
 				b.Fatal(err)
 			}
 			v, ok := parseFusedInt64Param(msg.params[0], formatText, 0)

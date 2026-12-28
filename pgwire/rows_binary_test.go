@@ -469,11 +469,11 @@ func TestNativeScalarBinaryEncodingZeroAllocs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWriter(io.Discard, 1<<20)
-			if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
+			if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
 				t.Fatalf("warm row: %v", err)
 			}
 			if allocs := testing.AllocsPerRun(100, func() {
-				if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
+				if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
 					panic(err)
 				}
 			}); allocs != 0 {
@@ -531,7 +531,7 @@ func BenchmarkDataRowBinaryEncoding(b *testing.B) {
 					for c := range cols {
 						cells[c] = cursor.Cell(c)
 					}
-					if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
+					if err := w.writeDataRow(cells, cols, tc.formats); err != nil {
 						b.Fatal(err)
 					}
 				}

@@ -48,7 +48,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		p.Equiv = NewEquivClasses()
 		sel := 1.0
 		if len(n.PushedFilters) > 0 {
-			sel = estimatePredListSelectivity(n, n.PushedFilters, p.Equiv, &p.NotNullCols)
+			sel = n.estimateConjunctSelectivity(n.PushedFilters, p.Equiv, &p.NotNullCols)
 			if p.Equiv.Contradictory() || sel == 0 {
 				rows = 0
 			} else {
@@ -73,7 +73,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		}
 		var conjBuf [16]*Pred
 		conjuncts := AppendConjuncts(conjBuf[:0], n.Predicate)
-		sel := estimatePredListSelectivity(n.Children[0], conjuncts, p.Equiv, &p.NotNullCols)
+		sel := n.Children[0].estimateConjunctSelectivity(conjuncts, p.Equiv, &p.NotNullCols)
 		if p.Equiv.Contradictory() || sel == 0 || (n.Predicate != nil && n.Predicate.Kind == PredFalse) {
 			p.Rows = ExactEstimate(0)
 		} else {
@@ -239,7 +239,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 				p.NotNullCols = lp.NotNullCols.Union(rp.NotNullCols)
 				p.Equiv.Merge(lp.Equiv)
 				p.Equiv.Merge(rp.Equiv)
-				extractEquivalencesFromPred(n.Predicate, p.Equiv, &p.NotNullCols)
+				n.Predicate.extractEquivalences(p.Equiv, &p.NotNullCols)
 			case JoinLeft:
 				p.NotNullCols = lp.NotNullCols.Clone()
 				p.Equiv.Merge(lp.Equiv)
@@ -251,7 +251,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			}
 			// Unique key propagation through joins:
 			// If right join key is unique on right, left's unique keys remain unique!
-			leftJoinCols, rightJoinCols := extractJoinKeyCols(n.Predicate, lCols, rCols)
+			leftJoinCols, rightJoinCols := n.Predicate.joinKeySets(lCols, rCols)
 			rightKeyUnique := rp.HasUniqueKey(rightJoinCols)
 			leftKeyUnique := lp.HasUniqueKey(leftJoinCols)
 			if rightKeyUnique && (jt == JoinInner || jt == JoinLeft) {
@@ -406,7 +406,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 	return p
 }
 
-func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
+func (p *Pred) extractEquivalences(eq *EquivClasses, notNull *ColSet) {
 	if p == nil {
 		return
 	}
@@ -439,7 +439,7 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 	}
 }
 
-func extractJoinKeyCols(p *Pred, lCols, rCols ColSet) (ColSet, ColSet) {
+func (p *Pred) joinKeySets(lCols, rCols ColSet) (ColSet, ColSet) {
 	var leftKeys, rightKeys ColSet
 	if p == nil {
 		return leftKeys, rightKeys

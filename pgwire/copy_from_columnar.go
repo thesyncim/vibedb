@@ -92,7 +92,7 @@ func acquireCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions
 	}, nil
 }
 
-func releaseCopyColumnarStage(pooled *pooledCopyColumnar) {
+func (pooled *pooledCopyColumnar) release() {
 	if pooled == nil || pooled.stage == nil {
 		return
 	}
@@ -154,7 +154,7 @@ func (s *session) executeCopyFromStdinColumnar(
 		tx.rollback(ctx)
 		return asPGError(err)
 	}
-	defer releaseCopyColumnarStage(pooled)
+	defer pooled.release()
 	stage := pooled.stage
 	bulkCols := pooled.bulkCols
 	lastJobReport := time.Now()

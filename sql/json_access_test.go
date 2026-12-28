@@ -14,7 +14,7 @@ func TestJSONAccessCompiledPathsAndEquality(t *testing.T) {
 			t.Fatalf("%s: %v", source, err)
 		}
 		if stmt.Where.Kind != ExprCompare || stmt.Where.Path.Spec() != "city" || stmt.Where.Path.Source != 0 {
-			t.Fatalf("not the native path predicate: %s", dumpStmt(stmt))
+			t.Fatalf("not the native path predicate: %s", stmt.dump())
 		}
 	}
 	stmt, err := Parse(`SELECT d."$doc"->'address'->>'city', "$doc"->'items'->>'name' FROM documents d`)
@@ -24,7 +24,7 @@ func TestJSONAccessCompiledPathsAndEquality(t *testing.T) {
 	for i, want := range []string{"address.city", "items.name"} {
 		s := stmt.Columns[i].Scalar
 		if s.Kind != ScalarCast || s.Cast != ScalarCastText || s.Left.Path.Spec() != want || s.Left.Path.Source != 0 {
-			t.Fatalf("column %d: %s", i, dumpStmt(stmt))
+			t.Fatalf("column %d: %s", i, stmt.dump())
 		}
 	}
 	for _, literal := range []string{"92", "-1", "true", "false", "{}", "[]"} {

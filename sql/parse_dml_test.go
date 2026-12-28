@@ -175,7 +175,7 @@ func TestDMLGrammarShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseStatement(%q) = %v", tc.src, err)
 			}
-			if got := dumpAny(stmt); got != tc.want {
+			if got := stmt.dump(); got != tc.want {
 				t.Errorf("ParseStatement(%q)\n got %s\nwant %s", tc.src, got, tc.want)
 			}
 		})
@@ -260,7 +260,7 @@ func TestDDLGrammarShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseStatement(%q) = %v", tc.src, err)
 			}
-			if got := dumpAny(stmt); got != tc.want {
+			if got := stmt.dump(); got != tc.want {
 				t.Errorf("ParseStatement(%q)\n got %s\nwant %s", tc.src, got, tc.want)
 			}
 		})

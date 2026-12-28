@@ -578,7 +578,7 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 
 	for protocol, messages := range map[string][]backendMessage{
 		"simple":   c.query(`DROP VIEW docs`),
-		"extended": extendedSQL(c, `DROP VIEW docs`, nil),
+		"extended": c.extendedSQL(`DROP VIEW docs`, nil),
 	} {
 		t.Run("supported/drop_view_missing/"+protocol, func(t *testing.T) {
 			expectError(t, messages, sqlstateUndefinedTable)
@@ -586,7 +586,7 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 	}
 	for protocol, messages := range map[string][]backendMessage{
 		"simple":   c.query(`DROP MATERIALIZED VIEW docs`),
-		"extended": extendedSQL(c, `DROP MATERIALIZED VIEW docs`, nil),
+		"extended": c.extendedSQL(`DROP MATERIALIZED VIEW docs`, nil),
 	} {
 		t.Run("supported/drop_materialized_view_missing/"+protocol, func(t *testing.T) {
 			expectError(t, messages, sqlstateUndefinedTable)
@@ -605,14 +605,14 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 
 	for protocol, messages := range map[string][]backendMessage{
 		"simple":   c.query(`DROP PROCEDURE public.p(integer, text)`),
-		"extended": extendedSQL(c, `DROP PROCEDURE public.p(integer, text)`, nil),
+		"extended": c.extendedSQL(`DROP PROCEDURE public.p(integer, text)`, nil),
 	} {
 		t.Run("supported/drop_procedure_missing/"+protocol, func(t *testing.T) { expectError(t, messages, sqlstateUndefinedFunction) })
 	}
 
 	for protocol, messages := range map[string][]backendMessage{
 		"simple":   c.query(`DROP TRIGGER trg ON docs`),
-		"extended": extendedSQL(c, `DROP TRIGGER trg ON docs`, nil),
+		"extended": c.extendedSQL(`DROP TRIGGER trg ON docs`, nil),
 	} {
 		t.Run("supported/drop_trigger_missing/"+protocol, func(t *testing.T) { expectError(t, messages, sqlstateUndefinedTable) })
 	}

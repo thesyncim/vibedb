@@ -8,7 +8,7 @@ import (
 // result. In particular getColumns expects pg_attribute fields, not the final
 // JDBC COLUMN_NAME/DATA_TYPE layout. Keep the captured wire contract exact.
 func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer, args []any) (*fixedResult, error) {
-	cols := discoveryResultColumns(shape)
+	cols := shape.resultCols
 	var rows [][]*string
 	var buildErr error
 	var totalBytes int64

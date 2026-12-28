@@ -172,18 +172,18 @@ func (p *Parser) parseUpdateValue(assignment *UpdateAssignment) error {
 	if err := p.validateUpdateScalarExpression(expr); err != nil {
 		return err
 	}
-	setUpdateValue(assignment, expr)
+	assignment.setValue(expr)
 	return nil
 }
 
-func setUpdateValue(assignment *UpdateAssignment, expr *ScalarExpr) {
+func (assignment *UpdateAssignment) setValue(expr *ScalarExpr) {
 	switch expr.Kind {
 	case ScalarLiteral:
 		assignment.Value = expr.Value
 	case ScalarNull:
 		assignment.Value = Operand{Kind: OperandNull, Pos: expr.Pos}
 	default:
-		if value, ok := directTypedConstantOperand(expr); ok {
+		if value, ok := expr.directTypedConstantOperand(); ok {
 			assignment.Value = value
 		} else {
 			assignment.Value = Operand{Kind: OperandExpression, Pos: expr.Pos}

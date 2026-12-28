@@ -288,16 +288,16 @@ func decimalSpelling(text string) (string, bool) {
 // params has one entry per placeholder: a declared type, or SQLTypeUnknown,
 // which receives the type the first typed use infers. The caller coerces a
 // string bound to an inferred slot with [CoerceUnknown] at execution.
-func CoerceUnknownLiterals(tree *Statement, params []SQLType, now time.Time) error {
-	if tree == nil {
+func (s *Statement) CoerceUnknownLiterals(params []SQLType, now time.Time) error {
+	if s == nil {
 		return nil
 	}
 	b := literalBinder{params: params, now: now}
-	switch tree.Kind {
+	switch s.Kind {
 	case KindSelect:
-		b.selectStmt(tree.Select, 0)
+		b.selectStmt(s.Select, 0)
 	case KindInsert:
-		if ins := tree.Insert; ins != nil {
+		if ins := s.Insert; ins != nil {
 			for i := range ins.Rows {
 				for _, e := range ins.Rows[i].Exprs {
 					b.scalar(e, 0)
@@ -313,7 +313,7 @@ func CoerceUnknownLiterals(tree *Statement, params []SQLType, now time.Time) err
 			b.selectStmt(ins.Returning, 0)
 		}
 	case KindUpdate:
-		if u := tree.Update; u != nil {
+		if u := s.Update; u != nil {
 			for i := range u.Assignments {
 				b.scalar(u.Assignments[i].Expr, 0)
 			}
@@ -321,12 +321,12 @@ func CoerceUnknownLiterals(tree *Statement, params []SQLType, now time.Time) err
 			b.selectStmt(u.Returning, 0)
 		}
 	case KindDelete:
-		if d := tree.Delete; d != nil {
+		if d := s.Delete; d != nil {
 			b.selectStmt(d.Filter, 0)
 			b.selectStmt(d.Returning, 0)
 		}
 	}
-	tree.ClockBound = tree.ClockBound || b.clockBound
+	s.ClockBound = s.ClockBound || b.clockBound
 	return b.err
 }
 
@@ -424,7 +424,7 @@ func (b *literalBinder) predicate(owner *SelectStmt, e *Expr, base int) {
 		if e.Op < OpEq || e.Op > OpGe {
 			break
 		}
-		left := leafType(owner, e)
+		left := owner.leafType(e)
 		switch {
 		case e.RightPath != nil:
 			b.comparablePaths(left, e.Op.String(), e.RightPath.Type)
@@ -434,7 +434,7 @@ func (b *literalBinder) predicate(owner *SelectStmt, e *Expr, base int) {
 			b.compareOperand(left, e.Op.String(), &e.Value, base)
 		}
 	case ExprIn, ExprBetween:
-		left := leafType(owner, e)
+		left := owner.leafType(e)
 		if e.ScalarLeft != nil {
 			left = b.scalarType(e.ScalarLeft, base)
 		}
@@ -466,7 +466,7 @@ func (b *literalBinder) predicate(owner *SelectStmt, e *Expr, base int) {
 
 // leafType is the static type of a path-led leaf's left side, which in
 // HAVING is a reduction or a SELECT-list column.
-func leafType(owner *SelectStmt, e *Expr) SQLType {
+func (s *SelectStmt) leafType(e *Expr) SQLType {
 	arg := SQLTypeUnknown
 	if e.Path != nil {
 		arg = e.Path.Type
@@ -474,8 +474,8 @@ func leafType(owner *SelectStmt, e *Expr) SQLType {
 	if e.Agg != AggNone {
 		return AggregateType(e.Agg, arg)
 	}
-	if e.Path == nil && owner != nil && e.Kind == ExprCompare && e.Column >= 0 && e.Column < len(owner.Columns) {
-		return ResultColumnType(&owner.Columns[e.Column])
+	if e.Path == nil && s != nil && e.Kind == ExprCompare && e.Column >= 0 && e.Column < len(s.Columns) {
+		return s.Columns[e.Column].SQLType()
 	}
 	return arg
 }
@@ -512,10 +512,10 @@ func (b *literalBinder) columnType(q *SelectStmt, base int) (t SQLType, literal 
 	if len(q.Columns) != 1 {
 		return SQLTypeUnknown, false
 	}
-	if e := q.Columns[0].Scalar; isUnknownLiteral(e) {
+	if e := q.Columns[0].Scalar; e.isUnknownLiteral() {
 		return b.operandType(&e.Value, base), true
 	}
-	return ResultColumnType(&q.Columns[0]), false
+	return q.Columns[0].SQLType(), false
 }
 
 // setColumnType resolves the only column of a set operation. It reports
@@ -645,7 +645,7 @@ func (b *literalBinder) arms(e *ScalarExpr, op ScalarOp, t SQLType, base int) {
 func (b *literalBinder) compareScalars(l *ScalarExpr, op string, r *ScalarExpr, base int) {
 	left, right := b.scalarType(l, base), b.scalarType(r, base)
 	switch {
-	case isNullLiteral(l) || isNullLiteral(r) || b.refused(left, op, right):
+	case l.isNullLiteral() || r.isNullLiteral() || b.refused(left, op, right):
 	case left == SQLTypeUnknown:
 		b.literal(l, right, base)
 	case right == SQLTypeUnknown:
@@ -900,7 +900,7 @@ func (b *literalBinder) refused(left SQLType, op string, right SQLType) bool {
 	return false
 }
 
-func isNullLiteral(e *ScalarExpr) bool {
+func (e *ScalarExpr) isNullLiteral() bool {
 	return e != nil && e.Kind == ScalarLiteral && e.Value.Kind == OperandNull
 }
 

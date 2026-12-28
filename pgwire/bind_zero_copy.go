@@ -2,23 +2,13 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"errors"
 	"math"
-	"strconv"
-	"strings"
 )
 
 // pgMaxBindParamSpans caps the fixed inline parameter span table used by the
 // zero-copy Bind fast path. Frames declaring more parameters return ok=false so
 // callers fall back to the general decoder with zero loss of compatibility.
 const pgMaxBindParamSpans = 16
-
-var (
-	errInvalidWireTag = errors.New("pgwire: invalid command tag for wire frame template")
-	fusedReadyIdle    = [6]byte{msgReadyForQuery, 0, 0, 0, 5, statusIdle}
-	fusedReadyInTx    = [6]byte{msgReadyForQuery, 0, 0, 0, 5, statusInTx}
-	fusedReadyFailed  = [6]byte{msgReadyForQuery, 0, 0, 0, 5, statusFailedT}
-)
 
 // pgParamSpan records one Bind parameter's byte range inside the raw frontend
 // message body. It holds no pointers so the span array is GC-noscan.
@@ -290,90 +280,4 @@ func parseFusedInt64Param(raw []byte, format int16, declaredOID int32) (int64, b
 		return -int64(u), true
 	}
 	return int64(u), true
-}
-
-// pgWireFrameTemplate stores pre-encoded Parse-time PGv3 framing byte templates
-// for one prepared statement shape: BindComplete, RowDescription, contiguous
-// BindComplete+RowDescription, CommandComplete prefix/0/1 templates, and
-// ReadyForQuery trailers.
-//
-// Instances are immutable after compileWireFrameTemplate returns and safe for
-// concurrent reads.
-type pgWireFrameTemplate struct {
-	bindComplete    [5]byte
-	rowDesc         []byte
-	bindPlusRowDesc []byte
-	cmdPrefix       []byte
-	cmdRows0        []byte
-	cmdRows1        []byte
-}
-
-func compileWireFrameTemplate(cols []column, formats []int16, cmdTag string) (pgWireFrameTemplate, error) {
-	if cmdTag == "" || strings.IndexByte(cmdTag, 0) >= 0 || len(cmdTag)+32 > math.MaxInt32 {
-		return pgWireFrameTemplate{}, errInvalidWireTag
-	}
-	rowDesc, err := encodeRowDescriptionFrame(nil, cols, formats)
-	if err != nil {
-		return pgWireFrameTemplate{}, err
-	}
-	tpl := pgWireFrameTemplate{
-		bindComplete: [5]byte{msgBindComplete, 0, 0, 0, 4},
-		rowDesc:      rowDesc,
-	}
-	tpl.bindPlusRowDesc = make([]byte, 0, len(tpl.bindComplete)+len(rowDesc))
-	tpl.bindPlusRowDesc = append(tpl.bindPlusRowDesc, tpl.bindComplete[:]...)
-	tpl.bindPlusRowDesc = append(tpl.bindPlusRowDesc, rowDesc...)
-
-	prefix := make([]byte, 0, 5+len(cmdTag)+1)
-	prefix = append(prefix, msgCommandComplete, 0, 0, 0, 0)
-	prefix = append(prefix, cmdTag...)
-	prefix = append(prefix, ' ')
-	tpl.cmdPrefix = prefix
-
-	tpl.cmdRows0 = tpl.buildCommandComplete(0)
-	tpl.cmdRows1 = tpl.buildCommandComplete(1)
-	return tpl, nil
-}
-
-func (t *pgWireFrameTemplate) buildCommandComplete(rows int64) []byte {
-	out := make([]byte, 0, len(t.cmdPrefix)+21)
-	out = append(out, t.cmdPrefix...)
-	out = strconv.AppendInt(out, rows, 10)
-	out = append(out, 0)
-	binary.BigEndian.PutUint32(out[1:5], uint32(len(out)-1))
-	return out
-}
-
-func (t *pgWireFrameTemplate) appendBindCompleteAndRowDesc(dst []byte) []byte {
-	return append(dst, t.bindPlusRowDesc...)
-}
-
-func (t *pgWireFrameTemplate) appendCommandComplete(dst []byte, rows int64) []byte {
-	switch rows {
-	case 0:
-		return append(dst, t.cmdRows0...)
-	case 1:
-		return append(dst, t.cmdRows1...)
-	default:
-		start := len(dst)
-		dst = append(dst, t.cmdPrefix...)
-		dst = strconv.AppendInt(dst, rows, 10)
-		dst = append(dst, 0)
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst
-	}
-}
-
-func (t *pgWireFrameTemplate) appendCommandCompleteAndReady(dst []byte, rows int64, txStatus byte) []byte {
-	dst = t.appendCommandComplete(dst, rows)
-	switch txStatus {
-	case statusIdle:
-		return append(dst, fusedReadyIdle[:]...)
-	case statusInTx:
-		return append(dst, fusedReadyInTx[:]...)
-	case statusFailedT:
-		return append(dst, fusedReadyFailed[:]...)
-	default:
-		return append(dst, msgReadyForQuery, 0, 0, 0, 5, txStatus)
-	}
 }

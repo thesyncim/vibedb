@@ -109,7 +109,7 @@ func (n *JoinTreeNode) appendLeaves(dst []int) []int {
 	return n.Right.appendLeaves(dst)
 }
 
-func isReorderedTree(root *JoinTreeNode) bool {
+func (root *JoinTreeNode) isReordered() bool {
 	expected := 0
 	reordered := false
 	var walk func(n *JoinTreeNode)
@@ -321,7 +321,7 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	return est
 }
 
-func cloneJoinTreeOwned(root *JoinTreeNode) *JoinTreeNode {
+func (root *JoinTreeNode) cloneOwned() *JoinTreeNode {
 	if root == nil {
 		return nil
 	}

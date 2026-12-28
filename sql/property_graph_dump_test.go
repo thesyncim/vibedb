@@ -9,12 +9,12 @@ import (
 // The property graph renderers the tests assert against, and the invariants an
 // accepted property graph statement promises.
 //
-// dumpCreatePropertyGraph follows dump_test.go's rule: every field, so a case
+// The graph dump includes every field so a case
 // about one clause still fails if another regresses. Positions are included
 // on request, because a reparse of the same text must reproduce them while a
-// round trip through formatCreatePropertyGraph cannot.
+// round trip through formatSQL cannot.
 //
-// formatCreatePropertyGraph renders canonical SQL from the AST alone. Parsing
+// formatSQL renders canonical SQL from the AST alone. Parsing
 // that SQL and comparing position-free dumps is the round trip: a field the
 // renderer cannot reproduce from the AST is a field the AST lost.
 
@@ -41,7 +41,7 @@ func (d *graphDumper) names(names []string, positions []int) {
 	d.b.WriteByte(')')
 }
 
-func dumpCreatePropertyGraph(s *CreatePropertyGraphStmt, positions bool) string {
+func (s *CreatePropertyGraphStmt) dump(positions bool) string {
 	d := &graphDumper{positions: positions}
 	d.b.WriteString("create property graph ")
 	d.b.WriteString(s.Name)
@@ -169,7 +169,7 @@ func (d *graphDumper) labels(labels []PropertyGraphLabel) {
 	}
 }
 
-func dumpDropPropertyGraph(s *DropPropertyGraphStmt, positions bool) string {
+func (s *DropPropertyGraphStmt) dump(positions bool) string {
 	d := &graphDumper{positions: positions}
 	d.b.WriteString("drop property graph ")
 	if s.IfExists {
@@ -201,10 +201,8 @@ func formatGraphNames(b *strings.Builder, names []string) {
 	b.WriteByte(')')
 }
 
-// formatCreatePropertyGraph renders s as canonical SQL: every identifier
-// quoted, VERTEX/EDGE spellings, DEFAULT LABEL for the default label, and the
-// element filter from its retained source text.
-func formatCreatePropertyGraph(s *CreatePropertyGraphStmt) string {
+// formatSQL quotes identifiers and preserves the original filter text.
+func (s *CreatePropertyGraphStmt) formatSQL() string {
 	var b strings.Builder
 	b.WriteString("CREATE PROPERTY GRAPH ")
 	if s.IfNotExists {

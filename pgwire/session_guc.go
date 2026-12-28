@@ -80,12 +80,6 @@ func (s *session) setParamRaw(name, value string) {
 	s.params.Put(byteview.Bytes(name), byteview.Bytes(value))
 }
 
-func (s *session) deleteParamRaw(name string) {
-	if s.params != nil {
-		s.params.Delete(byteview.Bytes(name))
-	}
-}
-
 func (s *session) hasParam(name string) bool {
 	return s.params != nil && s.params.Has(byteview.Bytes(name))
 }

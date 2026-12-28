@@ -13,12 +13,12 @@ func (p *Parser) validate() error {
 		return err
 	}
 	grouped := len(p.out.GroupBy) > 0 || len(p.out.GroupByScalarExprs()) > 0
-	_, hasAggregate := predicateScalarDependencyKinds(p.out.Having)
+	_, hasAggregate := p.out.Having.dependencyKinds()
 	for i := range p.out.OrderBy {
 		if hasAggregate {
 			break
 		}
-		_, hasAggregate = scalarDependencyKinds(p.out.OrderBy[i].Scalar)
+		_, hasAggregate = p.out.OrderBy[i].Scalar.dependencyKinds()
 	}
 	firstProjection := -1
 	for i := range p.out.Columns {
@@ -28,7 +28,7 @@ func (p *Parser) validate() error {
 		}
 		hasPath, aggregate := column.Agg == AggNone, column.Agg != AggNone
 		if column.Scalar != nil {
-			hasPath, aggregate = scalarDependencyKinds(column.Scalar)
+			hasPath, aggregate = column.Scalar.dependencyKinds()
 		}
 		if hasPath && firstProjection < 0 {
 			firstProjection = i
@@ -39,7 +39,7 @@ func (p *Parser) validate() error {
 		for i := range p.out.Columns {
 			column := &p.out.Columns[i]
 			if column.Scalar != nil {
-				if path := firstUngroupedScalarPath(p, column.Scalar); path != nil {
+				if path := p.firstUngroupedScalarPath(column.Scalar); path != nil {
 					return p.errfAt(path.Pos,
 						"scalar expression reads path %q, which is not a GROUP BY key",
 						path.Spec())
@@ -108,11 +108,11 @@ func (p *Parser) validateLocking(grouped, hasAggregate bool) error {
 	return nil
 }
 
-func scalarDependencyKinds(expr *ScalarExpr) (path, aggregate bool) {
-	if expr == nil {
+func (e *ScalarExpr) dependencyKinds() (path, aggregate bool) {
+	if e == nil {
 		return false, false
 	}
-	switch expr.Kind {
+	switch e.Kind {
 	case ScalarPath:
 		path = true
 	case ScalarAggregate:
@@ -120,37 +120,37 @@ func scalarDependencyKinds(expr *ScalarExpr) (path, aggregate bool) {
 		// pre-grouped input rows, not post-GROUP BY output columns.
 		return false, true
 	}
-	lp, la := scalarDependencyKinds(expr.Left)
-	rp, ra := scalarDependencyKinds(expr.Right)
-	ep, ea := scalarDependencyKinds(expr.Else)
+	lp, la := e.Left.dependencyKinds()
+	rp, ra := e.Right.dependencyKinds()
+	ep, ea := e.Else.dependencyKinds()
 	path, aggregate = path || lp || rp || ep, aggregate || la || ra || ea
-	for i := range expr.Whens {
-		arm := &expr.Whens[i]
-		mp, ma := scalarDependencyKinds(arm.Match)
-		vp, va := scalarDependencyKinds(arm.Result)
-		pp, pa := predicateScalarDependencyKinds(arm.Predicate)
+	for i := range e.Whens {
+		arm := &e.Whens[i]
+		mp, ma := arm.Match.dependencyKinds()
+		vp, va := arm.Result.dependencyKinds()
+		pp, pa := arm.Predicate.dependencyKinds()
 		path = path || mp || vp || pp
 		aggregate = aggregate || ma || va || pa
 	}
 	return path, aggregate
 }
 
-func predicateScalarDependencyKinds(expr *Expr) (path, aggregate bool) {
-	if expr == nil {
+func (e *Expr) dependencyKinds() (path, aggregate bool) {
+	if e == nil {
 		return false, false
 	}
-	lp, la := scalarDependencyKinds(expr.ScalarLeft)
-	rp, ra := scalarDependencyKinds(expr.ScalarRight)
-	path = lp || rp || expr.RightPath != nil || (expr.Path != nil && expr.Agg == AggNone)
-	aggregate = la || ra || expr.Agg != AggNone
-	for _, kid := range expr.Kids {
-		p, a := predicateScalarDependencyKinds(kid)
+	lp, la := e.ScalarLeft.dependencyKinds()
+	rp, ra := e.ScalarRight.dependencyKinds()
+	path = lp || rp || e.RightPath != nil || (e.Path != nil && e.Agg == AggNone)
+	aggregate = la || ra || e.Agg != AggNone
+	for _, kid := range e.Kids {
+		p, a := kid.dependencyKinds()
 		path, aggregate = path || p, aggregate || a
 	}
 	return path, aggregate
 }
 
-func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
+func (p *Parser) firstUngroupedScalarPath(expr *ScalarExpr) *PathExpr {
 	if expr == nil || p.isGroupScalar(expr) {
 		return nil
 	}
@@ -176,31 +176,31 @@ func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
 	if expr.Kind == ScalarPath && !p.isGroupKey(expr.Path) {
 		return expr.Path
 	}
-	if path := firstUngroupedScalarPath(p, expr.Left); path != nil {
+	if path := p.firstUngroupedScalarPath(expr.Left); path != nil {
 		return path
 	}
-	if path := firstUngroupedScalarPath(p, expr.Right); path != nil {
+	if path := p.firstUngroupedScalarPath(expr.Right); path != nil {
 		return path
 	}
-	if path := firstUngroupedScalarPath(p, expr.Else); path != nil {
+	if path := p.firstUngroupedScalarPath(expr.Else); path != nil {
 		return path
 	}
 	for i := range expr.Whens {
 		arm := &expr.Whens[i]
-		if path := firstUngroupedScalarPath(p, arm.Match); path != nil {
+		if path := p.firstUngroupedScalarPath(arm.Match); path != nil {
 			return path
 		}
-		if path := firstUngroupedScalarPath(p, arm.Result); path != nil {
+		if path := p.firstUngroupedScalarPath(arm.Result); path != nil {
 			return path
 		}
-		if path := firstUngroupedPredicatePath(p, arm.Predicate); path != nil {
+		if path := p.firstUngroupedPredicatePath(arm.Predicate); path != nil {
 			return path
 		}
 	}
 	return nil
 }
 
-func firstUngroupedPredicatePath(p *Parser, expr *Expr) *PathExpr {
+func (p *Parser) firstUngroupedPredicatePath(expr *Expr) *PathExpr {
 	if expr == nil {
 		return nil
 	}
@@ -210,14 +210,14 @@ func firstUngroupedPredicatePath(p *Parser, expr *Expr) *PathExpr {
 	if expr.RightPath != nil && !p.isGroupKey(expr.RightPath) {
 		return expr.RightPath
 	}
-	if path := firstUngroupedScalarPath(p, expr.ScalarLeft); path != nil {
+	if path := p.firstUngroupedScalarPath(expr.ScalarLeft); path != nil {
 		return path
 	}
-	if path := firstUngroupedScalarPath(p, expr.ScalarRight); path != nil {
+	if path := p.firstUngroupedScalarPath(expr.ScalarRight); path != nil {
 		return path
 	}
 	for _, kid := range expr.Kids {
-		if path := firstUngroupedPredicatePath(p, kid); path != nil {
+		if path := p.firstUngroupedPredicatePath(kid); path != nil {
 			return path
 		}
 	}
@@ -295,7 +295,7 @@ func (p *Parser) validateWindowScalar(
 	if sc == nil || (!grouped && !hasAggregate) {
 		return nil
 	}
-	if path := firstUngroupedScalarPath(p, sc); path != nil {
+	if path := p.firstUngroupedScalarPath(sc); path != nil {
 		return p.validateWindowPath(path, clause, grouped, hasAggregate)
 	}
 	return nil
@@ -469,7 +469,7 @@ func (p *Parser) validateOrder(grouped, hasAggregate bool) error {
 				continue
 			}
 			if term.Scalar != nil {
-				if path := firstUngroupedScalarPath(p, term.Scalar); path != nil {
+				if path := p.firstUngroupedScalarPath(term.Scalar); path != nil {
 					return p.errfAt(path.Pos,
 						"ORDER BY expression reads path %q, which is not a GROUP BY key", path.Spec())
 				}
@@ -486,7 +486,7 @@ func (p *Parser) validateOrder(grouped, hasAggregate bool) error {
 	if hasAggregate {
 		for i := range p.out.OrderBy {
 			if scalar := p.out.OrderBy[i].Scalar; scalar != nil {
-				if hasPath, _ := scalarDependencyKinds(scalar); !hasPath {
+				if hasPath, _ := scalar.dependencyKinds(); !hasPath {
 					continue
 				}
 			}
@@ -564,7 +564,7 @@ func (p *Parser) bindHaving(e *Expr) error {
 
 func (p *Parser) checkHavingScalars(e *Expr) error {
 	for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
-		if path := firstUngroupedScalarPath(p, sc); path != nil {
+		if path := p.firstUngroupedScalarPath(sc); path != nil {
 			return p.errfAt(path.Pos,
 				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
 				path.Spec())
@@ -738,7 +738,7 @@ func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
 				column.AggFilter != nil || column.AggSeparator != "" || len(column.AggOrder) != 0 {
 				continue
 			}
-			if sameOptionalSpec(column.Path, term.Scalar.Path) {
+			if sameSpec(column.Path, term.Scalar.Path) {
 				return true
 			}
 		}

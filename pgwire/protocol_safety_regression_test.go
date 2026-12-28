@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"net"
 	"testing"
 	"time"
 
@@ -173,34 +172,6 @@ func TestPipelineBatchMaxMessageBytesMatchesBodyBound(t *testing.T) {
 	}
 }
 
-func TestSOTAWirePipelineRejectsMalformedTerminateWithoutHanging(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- servePGv3PipelineLoop(c2, SOTAWireConfig{
-			PipelineExec: &mockPipelineExecutor{},
-			ReadTimeout:  500 * time.Millisecond,
-		})
-	}()
-
-	// Malformed Terminate: length=5 with one trailing byte.
-	malformed := []byte{msgTerminate, 0, 0, 0, 5, 0}
-	if _, err := c1.Write(malformed); err != nil {
-		t.Fatalf("write malformed terminate: %v", err)
-	}
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, ErrPipelineProtocol) {
-			t.Fatalf("got err=%v, want ErrPipelineProtocol", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("malformed Terminate hung waiting for Sync")
-	}
-}
-
 func TestFlushFusedReadBurstEndsCancelableOnPipelineWait(t *testing.T) {
 	_, srv := setupVRS1DirectDB(t, 16)
 	s, conn := newFusedTestSession(t, srv, true)
@@ -216,7 +187,7 @@ func TestFlushFusedReadBurstEndsCancelableOnPipelineWait(t *testing.T) {
 
 	s.statementTimeout = 5 * time.Second
 	s.beginCancelable()
-	s.w.out = append(s.w.out, fusedReadyIdle[:]...)
+	s.w.out = append(s.w.out, frameReadyIdle[:]...)
 
 	handled, err := s.flushFusedReadBurst(0, false)
 	if !handled || err != nil {
@@ -233,7 +204,7 @@ func TestFlushFusedReadBurstEndsCancelableOnPipelineWait(t *testing.T) {
 	// Also verify notifyPending path ends cancelable.
 	s.notifyPending.Store(true)
 	s.beginCancelable()
-	s.w.out = append(s.w.out, fusedReadyIdle[:]...)
+	s.w.out = append(s.w.out, frameReadyIdle[:]...)
 	handled, err = s.flushFusedReadBurst(0, false)
 	if !handled || err != nil {
 		t.Fatalf("flushFusedReadBurst notify = (%v, %v), want (true, nil)", handled, err)

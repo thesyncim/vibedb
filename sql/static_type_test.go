@@ -59,7 +59,7 @@ func TestBindColumnTypesPropagatesThroughDerivedTablesAndCTEs(t *testing.T) {
 	})
 	want := []SQLType{SQLTypeInt4, SQLTypeInt4, SQLTypeNumeric}
 	for i, col := range stmt.Select.Columns {
-		if got := ResultColumnType(&col); got != want[i] {
+		if got := col.SQLType(); got != want[i] {
 			t.Errorf("column %d type = %v, want %v", i, got, want[i])
 		}
 	}

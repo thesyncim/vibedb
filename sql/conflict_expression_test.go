@@ -32,7 +32,7 @@ func TestConflictExpressionsRetainExplicitCurrentAndExcludedNamespaces(t *testin
 		first.Right.Left.Path.Source != 1 || first.Right.Left.Path.Spec() != "delta" ||
 		first.Right.Right == nil || first.Right.Right.Value.Kind != OperandParam ||
 		first.Right.Right.Value.Ordinal != 1 {
-		t.Fatalf("first conflict expression = %s", dumpAny(statement))
+		t.Fatalf("first conflict expression = %s", statement.dump())
 	}
 	second := assignments[1].Expr
 	if second.Kind != ScalarCase || len(second.Whens) != 1 ||
@@ -40,7 +40,7 @@ func TestConflictExpressionsRetainExplicitCurrentAndExcludedNamespaces(t *testin
 		second.Whens[0].Predicate.Path == nil ||
 		second.Whens[0].Predicate.Path.Source != 1 ||
 		second.Whens[0].Predicate.Path.Spec() != "active" {
-		t.Fatalf("CASE conflict expression = %s", dumpAny(statement))
+		t.Fatalf("CASE conflict expression = %s", statement.dump())
 	}
 }
 
@@ -112,7 +112,7 @@ func TestConflictExpressionNamespacesStayBoundAcrossParserReuse(t *testing.T) {
 	assignment := statement.Insert.OnConflictUpdate.Assignments[0]
 	if assignment.Expr == nil || assignment.Expr.Left.Path.Source != 0 ||
 		assignment.Expr.Right.Path.Source != 1 {
-		t.Fatalf("reused parser expression = %s", dumpAny(&statement))
+		t.Fatalf("reused parser expression = %s", statement.dump())
 	}
 }
 
@@ -127,6 +127,6 @@ func TestConflictWhereRetainsNamespacesAndParameterOrder(t *testing.T) {
 	}
 	first, second := guard.Kids[0], guard.Kids[1]
 	if first.Path.Source != 0 || first.RightPath.Source != 1 || second.Value.Kind != OperandParam || second.Value.Ordinal != 2 {
-		t.Fatalf("guard=%s", dumpAny(statement))
+		t.Fatalf("guard=%s", statement.dump())
 	}
 }

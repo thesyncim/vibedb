@@ -563,7 +563,7 @@ func (c *rowDescCatalog) arrayAggOrigin(sel *sqlast.SelectStmt, sources []source
 		return colOrigin{}
 	}
 	element := column{typ: typeJSON}
-	applyColOrigin(&element, c.resolvePathOrigin(sel, sources, field.Path), false, true)
+	element.applyOrigin(c.resolvePathOrigin(sel, sources, field.Path), false, true)
 	array, ok := arrayOf(element.typ)
 	return colOrigin{virtualType: array, hasVirtualType: ok}
 }

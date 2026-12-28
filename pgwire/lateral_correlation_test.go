@@ -46,11 +46,11 @@ func TestPGWireInheritedLateralSimpleExtendedSchemaAndReuse(t *testing.T) {
 	}
 	assert(c.query(query("TRUE")), [][]string{{`"a1"`, `"i1"`}})
 	extended := query("$1")
-	assert(extendedSQL(c, extended, [][]byte{[]byte("false")}), [][]string{
+	assert(c.extendedSQL(extended, [][]byte{[]byte("false")}), [][]string{
 		{`"a1"`, `"i2"`}, {`"a2"`, `"i3"`},
 	})
 	// A second bind proves no inherited slot survives the prior portal.
-	assert(extendedSQL(c, extended, [][]byte{[]byte("true")}), [][]string{
+	assert(c.extendedSQL(extended, [][]byte{[]byte("true")}), [][]string{
 		{`"a1"`, `"i1"`},
 	})
 }

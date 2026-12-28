@@ -315,16 +315,10 @@ func (s *session) negotiate(body []byte) error {
 	return s.flush()
 }
 
-// startupParameter applies one startup-packet parameter.
-//
-// The four protocol-level names are handled here; everything else goes through
-// the same policy as a SET, and a refusal is fatal because a client that could
-// not have its connection configured the way it asked has not connected. That
-// is PostgreSQL's own behaviour for an unrecognized parameter at startup, and
-// it is the behaviour this package's refuse-rather-than-ignore rule implies:
-// accepting a startup parameter and ignoring it is the same mistake as
-// accepting a SET and ignoring it, made once per connection instead of once per
-// statement.
+const wireModeParam = "_vibedb_wire"
+
+// startupParameter handles protocol parameters directly and applies the SET
+// policy to runtime parameters. A refusal during startup is fatal.
 func (s *session) startupParameter(name, value string) error {
 	if !utf8.ValidString(name) || !utf8.ValidString(value) {
 		return fatal(sqlstateCharacterNotInRepertoire,
@@ -350,16 +344,12 @@ func (s *session) startupParameter(name, value string) error {
 		}
 		return fatal(sqlstateFeatureNotSupported,
 			"this server does not implement the replication protocol")
-	case "client_encoding", "datestyle", "intervalstyle", "timezone",
-		"application_name", "extra_float_digits", "standard_conforming_strings",
-		"bytea_output", "search_path":
-		// Fall through to the shared policy below.
-	case SOTAWireParam:
-		if supportedStartupWireMode(value) {
+	case wireModeParam:
+		if value == "" || value == "pgv3" {
 			return nil
 		}
 		return fatal(sqlstateFeatureNotSupported,
-			fmt.Sprintf("unsupported _vibedb_wire mode %q, expected %q", value, SOTAWirePGv3))
+			fmt.Sprintf("unsupported %s mode %q, expected \"pgv3\"", wireModeParam, value))
 	}
 	setting, refusal := resolveSettable(name)
 	if refusal != nil {

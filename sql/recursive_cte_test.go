@@ -279,7 +279,7 @@ func FuzzRecursiveCTEParser(f *testing.F) {
 				(recursive.Operation != SetUnionAll && recursive.Operation != SetUnionDistinct) {
 				t.Fatalf("invalid recursive metadata: %+v", definition)
 			}
-			scan := scanRecursiveCTESelf(recursive.Term)
+			scan := recursive.Term.recursiveCTEReferences(CTEReferenceSelf)
 			if scan.count != 0 {
 				t.Fatalf("published recursive term retained unresolved self metadata")
 			}

@@ -2,11 +2,11 @@ package planner
 
 import "slices"
 
-// FoldPredicate simplifies boolean constants, double negations, De Morgan's
+// Fold simplifies boolean constants, double negations, De Morgan's
 // laws, comparison inversions, duplicate conjuncts/disjuncts, common-factor OR
 // extraction, and same-column bound tightening while strictly preserving
 // SQL 3-valued (TRUE/FALSE/UNKNOWN) logic even under enclosing NOT.
-func FoldPredicate(p *Pred) *Pred {
+func (p *Pred) Fold() *Pred {
 	if p == nil {
 		return nil
 	}
@@ -15,7 +15,7 @@ func FoldPredicate(p *Pred) *Pred {
 		if len(p.Kids) != 1 {
 			return p
 		}
-		inner := FoldPredicate(p.Kids[0])
+		inner := p.Kids[0].Fold()
 		if inner == nil {
 			return p
 		}
@@ -65,14 +65,14 @@ func FoldPredicate(p *Pred) *Pred {
 			for i, k := range inner.Kids {
 				kids[i] = NotPred(k)
 			}
-			return FoldPredicate(&Pred{Kind: PredOr, Kids: kids})
+			return (&Pred{Kind: PredOr, Kids: kids}).Fold()
 		case PredOr:
 			// De Morgan: NOT (a OR b) == (NOT a) AND (NOT b) (exact in 3-valued Kleene logic).
 			kids := make([]*Pred, len(inner.Kids))
 			for i, k := range inner.Kids {
 				kids[i] = NotPred(k)
 			}
-			return FoldPredicate(&Pred{Kind: PredAnd, Kids: kids})
+			return (&Pred{Kind: PredAnd, Kids: kids}).Fold()
 		}
 		return NotPred(inner)
 
@@ -81,7 +81,7 @@ func FoldPredicate(p *Pred) *Pred {
 		kept := keptBuf[:0]
 		changed := false
 		for _, kid := range p.Kids {
-			f := FoldPredicate(kid)
+			f := kid.Fold()
 			if f != kid {
 				changed = true
 			}
@@ -132,7 +132,7 @@ func FoldPredicate(p *Pred) *Pred {
 		var keptBuf [16]*Pred
 		kept := keptBuf[:0]
 		for _, kid := range p.Kids {
-			f := FoldPredicate(kid)
+			f := kid.Fold()
 			if f == nil || f.Kind == PredFalse {
 				continue
 			}
@@ -175,18 +175,18 @@ func FoldPredicate(p *Pred) *Pred {
 	}
 }
 
-// FoldPredicateForFilter simplifies p in a top-level filter context (WHERE,
+// FoldForFilter simplifies p in a top-level filter context (WHERE,
 // HAVING, or JOIN ON) where SQL UNKNOWN rejects rows identically to FALSE.
-// It applies all 3-valued simplifications from FoldPredicate plus positive
+// It applies all 3-valued simplifications from Fold plus positive
 // NULL-comparison folding and same-column contradiction / subsumption detection.
-func FoldPredicateForFilter(p *Pred) *Pred {
+func (p *Pred) FoldForFilter() *Pred {
 	if p == nil {
 		return nil
 	}
-	return foldPositiveFilter(FoldPredicate(p))
+	return p.Fold().foldPositiveFilter()
 }
 
-func foldPositiveFilter(p *Pred) *Pred {
+func (p *Pred) foldPositiveFilter() *Pred {
 	if p == nil {
 		return nil
 	}
@@ -212,7 +212,7 @@ func foldPositiveFilter(p *Pred) *Pred {
 		var kidsBuf [16]*Pred
 		kids := kidsBuf[:0]
 		for _, k := range p.Kids {
-			fk := foldPositiveFilter(k)
+			fk := k.foldPositiveFilter()
 			if fk == nil || fk.Kind == PredFalse {
 				continue
 			}
@@ -231,12 +231,12 @@ func foldPositiveFilter(p *Pred) *Pred {
 		}
 		out := make([]*Pred, len(kids))
 		copy(out, kids)
-		return FoldPredicate(&Pred{Kind: PredOr, Kids: out})
+		return (&Pred{Kind: PredOr, Kids: out}).Fold()
 	case PredAnd:
 		var kidsBuf [16]*Pred
 		kids := kidsBuf[:0]
 		for _, k := range p.Kids {
-			fk := foldPositiveFilter(k)
+			fk := k.foldPositiveFilter()
 			if fk == nil || fk.Kind == PredTrue {
 				continue
 			}
@@ -589,13 +589,13 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 			if absorbed {
 				commonCopy := make([]*Pred, len(common))
 				copy(commonCopy, common)
-				return FoldPredicate(&Pred{Kind: PredAnd, Kids: commonCopy})
+				return (&Pred{Kind: PredAnd, Kids: commonCopy}).Fold()
 			}
-			orPart := FoldPredicate(&Pred{Kind: PredOr, Kids: remBranches})
+			orPart := (&Pred{Kind: PredOr, Kids: remBranches}).Fold()
 			all := make([]*Pred, len(common)+1)
 			copy(all, common)
 			all[len(common)] = orPart
-			return FoldPredicate(&Pred{Kind: PredAnd, Kids: all})
+			return (&Pred{Kind: PredAnd, Kids: all}).Fold()
 		}
 	}
 
@@ -605,6 +605,42 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 	outKids := make([]*Pred, len(kids))
 	copy(outKids, kids)
 	return &Pred{Kind: PredOr, Kids: outKids}
+}
+
+// filterDomain tracks the values a single column can still take in an AND.
+type filterDomain struct {
+	singleVal string
+	vals      []string
+	neqVals   []string
+	likePats  []string
+	scalarRange
+	col          ColumnID
+	hasIsNull    bool
+	hasStrict    bool
+	hasFiniteSet bool
+	hasSingle    bool
+	emitted      bool
+}
+
+func (d *filterDomain) allows(v string) bool {
+	if !d.contains(v) {
+		return false
+	}
+	for _, excluded := range d.neqVals {
+		if equalCanonicalScalars(v, excluded) {
+			return false
+		}
+	}
+	if len(d.likePats) > 0 {
+		if decoded, ok := decodeCanonicalJSONString(v); ok {
+			for _, pattern := range d.likePats {
+				if !sqlLikeMatch(decoded, rawLikePattern(pattern)) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // simplifyAndPositiveFilter detects same-column contradictions (returning
@@ -618,32 +654,13 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 		return kids[0]
 	}
 
-	type colState struct {
-		col          ColumnID
-		hasIsNull    bool
-		hasStrict    bool
-		hasFiniteSet bool
-		hasSingle    bool
-		singleVal    string
-		vals         []string
-		hasLo        bool
-		loVal        string
-		loInc        bool
-		hasHi        bool
-		hiVal        string
-		hiInc        bool
-		neqVals      []string
-		likePats     []string
-		finiteIdx    int
-	}
-	var statesBuf [8]colState
+	var statesBuf [8]filterDomain
 	states := statesBuf[:0]
-	var conjIdx int
-	for i, k := range kids {
-		var st *colState
+	for _, k := range kids {
+		var st *filterDomain
 		switch k.Kind {
 		case PredIsNull, PredEq, PredIn, PredNeq, PredLt, PredLte, PredGt, PredGte, PredLike:
-			conjIdx = -1
+			conjIdx := -1
 			for j := range states {
 				if states[j].col == k.Col {
 					conjIdx = j
@@ -652,7 +669,7 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			}
 			if conjIdx < 0 {
 				conjIdx = len(states)
-				states = append(states, colState{col: k.Col, finiteIdx: -1})
+				states = append(states, filterDomain{col: k.Col})
 			}
 			st = &states[conjIdx]
 		}
@@ -673,7 +690,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				st.hasFiniteSet = true
 				st.hasSingle = true
 				st.singleVal = k.ValueJSON
-				st.finiteIdx = i
 			} else if st.hasSingle {
 				if !equalCanonicalScalars(st.singleVal, k.ValueJSON) {
 					return FalsePred()
@@ -695,7 +711,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			if !st.hasFiniteSet {
 				st.hasFiniteSet = true
 				st.vals = nonNull
-				st.finiteIdx = i
 			} else if st.hasSingle {
 				var eqOne [1]string
 				eqOne[0] = st.singleVal
@@ -710,7 +725,7 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 					return FalsePred()
 				}
 			}
-		case PredGt, PredGte:
+		case PredGt, PredGte, PredLt, PredLte:
 			st.hasStrict = true
 			if k.ValueJSON == "" {
 				continue
@@ -718,30 +733,7 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			if isNullScalarJSON(k.ValueJSON) {
 				return FalsePred()
 			}
-			inc := k.Kind == PredGte
-			if !st.hasLo {
-				st.hasLo, st.loVal, st.loInc = true, k.ValueJSON, inc
-			} else if cmp, err := compareScalarJSON(k.ValueJSON, st.loVal); err == nil {
-				if cmp > 0 || (cmp == 0 && !inc) {
-					st.loVal, st.loInc = k.ValueJSON, inc
-				}
-			}
-		case PredLt, PredLte:
-			st.hasStrict = true
-			if k.ValueJSON == "" {
-				continue
-			}
-			if isNullScalarJSON(k.ValueJSON) {
-				return FalsePred()
-			}
-			inc := k.Kind == PredLte
-			if !st.hasHi {
-				st.hasHi, st.hiVal, st.hiInc = true, k.ValueJSON, inc
-			} else if cmp, err := compareScalarJSON(k.ValueJSON, st.hiVal); err == nil {
-				if cmp < 0 || (cmp == 0 && !inc) {
-					st.hiVal, st.hiInc = k.ValueJSON, inc
-				}
-			}
+			st.addComparison(k)
 		case PredNeq:
 			st.hasStrict = true
 			if k.ValueJSON != "" {
@@ -771,7 +763,7 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			}
 			if li < 0 {
 				li = len(states)
-				states = append(states, colState{col: k.Col, finiteIdx: -1})
+				states = append(states, filterDomain{col: k.Col})
 			}
 			states[li].hasStrict = true
 			if ri < 0 {
@@ -779,7 +771,7 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 					ri = li
 				} else {
 					ri = len(states)
-					states = append(states, colState{col: k.RightCol, finiteIdx: -1})
+					states = append(states, filterDomain{col: k.RightCol})
 				}
 			}
 			states[ri].hasStrict = true
@@ -792,101 +784,41 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 		if st.hasIsNull && st.hasStrict {
 			return FalsePred()
 		}
-		if st.hasLo && st.hasHi {
-			if cmp, err := compareScalarJSON(st.loVal, st.hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!st.loInc || !st.hiInc)) {
-					return FalsePred()
-				}
-			}
+		if st.empty() {
+			return FalsePred()
 		}
-		if st.hasFiniteSet {
-			if st.hasSingle {
-				v := st.singleVal
-				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) {
-					return FalsePred()
-				}
-				for _, nv := range st.neqVals {
-					if equalCanonicalScalars(v, nv) {
-						return FalsePred()
-					}
-				}
-				if len(st.likePats) > 0 {
-					if decoded, ok := decodeCanonicalJSONString(v); ok {
-						for _, pat := range st.likePats {
-							rawPat := pat
-							if dp, okP := decodeCanonicalJSONString(pat); okP {
-								rawPat = dp
-							}
-							if !sqlLikeMatch(decoded, rawPat) {
-								return FalsePred()
-							}
-						}
-					}
-				}
-				continue
-			}
-			filtered := st.vals[:0]
-			for _, v := range st.vals {
-				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) {
-					continue
-				}
-				excluded := false
-				for _, nv := range st.neqVals {
-					if equalCanonicalScalars(v, nv) {
-						excluded = true
-						break
-					}
-				}
-				if excluded {
-					continue
-				}
-				if len(st.likePats) > 0 {
-					if decoded, ok := decodeCanonicalJSONString(v); ok {
-						likeOK := true
-						for _, pat := range st.likePats {
-							rawPat := pat
-							if dp, okP := decodeCanonicalJSONString(pat); okP {
-								rawPat = dp
-							}
-							if !sqlLikeMatch(decoded, rawPat) {
-								likeOK = false
-								break
-							}
-						}
-						if !likeOK {
-							continue
-						}
-					}
-				}
-				filtered = append(filtered, v)
-			}
-			st.vals = filtered
-			if len(st.vals) == 0 {
+		if !st.hasFiniteSet {
+			continue
+		}
+		if st.hasSingle {
+			if !st.allows(st.singleVal) {
 				return FalsePred()
 			}
+			continue
+		}
+		filtered := st.vals[:0]
+		for _, v := range st.vals {
+			if st.allows(v) {
+				filtered = append(filtered, v)
+			}
+		}
+		st.vals = filtered
+		if len(st.vals) == 0 {
+			return FalsePred()
 		}
 	}
 
 	// Build final deduplicated, subsumption-pruned conjunct list.
 	var outBuf [16]*Pred
 	out := outBuf[:0]
-	var emittedBuf [8]bool
-	var emittedFinite []bool
-	if len(states) <= len(emittedBuf) {
-		emittedFinite = emittedBuf[:len(states)]
-	} else {
-		emittedFinite = make([]bool, len(states))
-	}
 	for _, k := range kids {
-		var st *colState
-		stIdx := -1
+		var st *filterDomain
 		if k.Kind == PredEq || k.Kind == PredIn || k.Kind == PredLt || k.Kind == PredLte ||
 			k.Kind == PredGt || k.Kind == PredGte || k.Kind == PredNeq || k.Kind == PredLike ||
 			k.Kind == PredIsNotNull || k.Kind == PredIsNull {
 			for si := range states {
 				if states[si].col == k.Col {
 					st = &states[si]
-					stIdx = si
 					break
 				}
 			}
@@ -901,8 +833,8 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			if st.hasFiniteSet {
 				switch k.Kind {
 				case PredEq, PredIn:
-					if !emittedFinite[stIdx] {
-						emittedFinite[stIdx] = true
+					if !st.emitted {
+						st.emitted = true
 						var p *Pred
 						if st.hasSingle {
 							p = ColEqConst(st.col, st.singleVal)

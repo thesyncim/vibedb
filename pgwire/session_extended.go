@@ -465,7 +465,7 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 			return s.backendError(err, p.stmt.sql)
 		}
 		if s.takeCancel() {
-			cancelPortal(p)
+			p.cancel()
 			return s.queryCanceledError()
 		}
 	case portalActiveRuntime:
@@ -506,7 +506,7 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 		} else {
 			w.out = w.out[:base]
 		}
-		cancelPortal(p)
+		p.cancel()
 		return err
 	}
 	want := math.MaxInt
@@ -536,7 +536,7 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 				_ = w.flush()
 				base = len(w.out)
 				if w.err != nil {
-					cancelPortal(p)
+					p.cancel()
 					return w.err
 				}
 				continue
@@ -555,7 +555,7 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 			}
 			send(at < n)
 			if w.err != nil {
-				cancelPortal(p)
+				p.cancel()
 				return w.err
 			}
 		}
@@ -727,7 +727,7 @@ func (s *session) discardAll() {
 	}
 }
 
-func cancelPortal(p *portal) {
+func (p *portal) cancel() {
 	p.release()
 	p.state = portalExhausted
 }

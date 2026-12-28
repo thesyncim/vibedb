@@ -23,7 +23,7 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 	return dst, err
 }
 
-func writeDataRow(w *writer, cells []query.Cell, cols []column, formats []int16) (err error) {
+func (w *writer) writeDataRow(cells []query.Cell, cols []column, formats []int16) (err error) {
 	if w.err != nil {
 		return w.err
 	}

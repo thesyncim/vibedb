@@ -322,18 +322,6 @@ func AppendConjuncts(dst []*Pred, p *Pred) []*Pred {
 	return dst
 }
 
-// SplitConjuncts decomposes nested AND predicates into a flat slice of
-// conjuncts. A nil or PredTrue predicate returns nil.
-func SplitConjuncts(p *Pred) []*Pred {
-	if p == nil || p.Kind == PredTrue {
-		return nil
-	}
-	if p.Kind != PredAnd {
-		return []*Pred{p}
-	}
-	return AppendConjuncts(make([]*Pred, 0, len(p.Kids)), p)
-}
-
 // CombineConjuncts builds a canonical conjunction from preds, deduplicating
 // identical conjuncts and folding TRUE / FALSE constants.
 func CombineConjuncts(preds []*Pred) *Pred {
@@ -349,7 +337,7 @@ func CombineConjuncts(preds []*Pred) *Pred {
 			return FalsePred()
 		}
 		if p.Kind != PredAnd {
-			return FoldPredicate(p)
+			return p.Fold()
 		}
 	}
 	var rawBuf [16]*Pred
@@ -358,7 +346,7 @@ func CombineConjuncts(preds []*Pred) *Pred {
 	for _, raw := range preds {
 		flat := AppendConjuncts(rawBuf[:0], raw)
 		for _, p := range flat {
-			p = FoldPredicate(p)
+			p = p.Fold()
 			if p == nil || p.Kind == PredTrue {
 				continue
 			}

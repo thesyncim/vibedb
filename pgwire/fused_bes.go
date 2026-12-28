@@ -24,15 +24,13 @@ var (
 		msgExecute, 0, 0, 0, 9, 0, 0, 0, 0, 0,
 		msgSync, 0, 0, 0, 4,
 	}
-	fusedParseCompleteBytes = [5]byte{msgParseComplete, 0, 0, 0, 4}
-	fusedBindCompleteBytes  = [5]byte{msgBindComplete, 0, 0, 0, 4}
-	fusedSelect1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
-	fusedSelect0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
-	fusedUpdate1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '1', 0}
-	fusedUpdate0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
-	fusedDelete1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
-	fusedDelete0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
-	fusedInsert1Bytes       = [16]byte{msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0}
+	fusedSelect1Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
+	fusedSelect0Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
+	fusedUpdate1Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '1', 0}
+	fusedUpdate0Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
+	fusedDelete1Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
+	fusedDelete0Bytes = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
+	fusedInsert1Bytes = [16]byte{msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0}
 )
 
 type fusedBESFlusher struct {
@@ -260,7 +258,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		return dst, false
 	}
 
-	out, ok := s.appendDirectRows(append(dst, fusedBindCompleteBytes[:]...), stmt, params, nParams, resultFormats, describe)
+	out, ok := s.appendDirectRows(append(dst, pipelineBindComplete[:]...), stmt, params, nParams, resultFormats, describe)
 	if !ok {
 		return dst, false
 	}
@@ -338,7 +336,7 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 	}
 }
 
-func decodeFusedInsertArg(view *pgBindView, body []byte, i int, declaredOID int32, out *sqldriver.DirectInsertArg) bool {
+func (view *pgBindView) decodeFusedInsertArg(body []byte, i int, declaredOID int32, out *sqldriver.DirectInsertArg) bool {
 	if i < 0 || i >= int(view.paramCount) {
 		return false
 	}
@@ -480,7 +478,7 @@ func (s *session) execFusedReadBurst(
 		frameStart := len(w.out)
 		// Pre-place BindComplete (and RowDescription when Describe(P) was sent)
 		// right before DataRows so every frame stays contiguous in w.out.
-		dst := append(w.out, fusedBindCompleteBytes[:]...)
+		dst := append(w.out, pipelineBindComplete[:]...)
 		if len(desc) != 0 {
 			dst = append(dst, desc...)
 		}
@@ -519,7 +517,7 @@ func (s *session) execFusedReadBurst(
 		}
 
 		w.out = appendFusedCommandCompleteSelect(w.out, rows)
-		w.out = append(w.out, fusedReadyIdle[:]...)
+		w.out = append(w.out, frameReadyIdle[:]...)
 		consumed += frameUsed
 		if stats != nil {
 			statStmts[executed] = stmt

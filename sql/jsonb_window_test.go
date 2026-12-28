@@ -148,7 +148,7 @@ func TestWindowScalarExpressionsAndJSONBKeysParse(t *testing.T) {
 	if lag == nil || lag.Kind != WindowLag || lag.ArgumentScalar == nil || lag.Argument != nil {
 		t.Fatalf("lag window = %+v", lag)
 	}
-	dump := dumpStmt(stmt)
+	dump := stmt.dump()
 	if !strings.Contains(dump, "row_number()") || !strings.Contains(dump, "sum(") || !strings.Contains(dump, "lag(") {
 		t.Fatalf("unexpected dump: %s", dump)
 	}

@@ -103,14 +103,14 @@ func (m *frontendMessage) releaseBodyViews() {
 	m.query = ""
 }
 
-// decodeFrontend fills m from one message body.
+// decode fills m from one message body.
 //
 // It validates shape and nothing else: that the fields are present, that the
 // counts are possible, that a format code is one of the two that exist, and
 // that the body was consumed exactly. Whether the named portal exists, whether
 // the parameter count matches the statement, and whether the SQL is anything
 // this engine can run are all decisions for layers that know about sessions.
-func decodeFrontend(m *frontendMessage, tag byte, body []byte) error {
+func (m *frontendMessage) decode(tag byte, body []byte) error {
 	m.reset()
 	m.tag = tag
 	f := fields{b: body}
@@ -131,7 +131,7 @@ func decodeFrontend(m *frontendMessage, tag byte, body []byte) error {
 		m.portal = f.nameView()
 		m.name = f.nameView()
 		var err error
-		if m.paramFormats, err = decodeFormats(&f, m.paramFormats); err != nil {
+		if m.paramFormats, err = f.decodeFormats(m.paramFormats); err != nil {
 			return err
 		}
 		// A parameter is an int32 length followed by that many bytes, so four
@@ -148,7 +148,7 @@ func decodeFrontend(m *frontendMessage, tag byte, body []byte) error {
 			}
 			m.params = append(m.params, f.slice(int(size)))
 		}
-		if m.resultFormats, err = decodeFormats(&f, m.resultFormats); err != nil {
+		if m.resultFormats, err = f.decodeFormats(m.resultFormats); err != nil {
 			return err
 		}
 
@@ -196,7 +196,7 @@ func decodeFrontend(m *frontendMessage, tag byte, body []byte) error {
 // invalid one is a malformed message, not a request this server is declining:
 // there are exactly two format codes in the protocol and a third value has no
 // meaning to reject on policy grounds.
-func decodeFormats(f *fields, dst []int16) ([]int16, error) {
+func (f *fields) decodeFormats(dst []int16) ([]int16, error) {
 	n := f.count(2)
 	dst = dst[:0]
 	for range n {

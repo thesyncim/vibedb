@@ -17,7 +17,7 @@ const (
 
 type evalRow map[ColumnID]string // canonical JSON scalar per column ("null" for SQL NULL)
 
-func evalPred3Val(p *Pred, row evalRow) triVal {
+func (p *Pred) eval3Val(row evalRow) triVal {
 	if p == nil || p.Kind == PredTrue {
 		return triTrue
 	}
@@ -28,7 +28,7 @@ func evalPred3Val(p *Pred, row evalRow) triVal {
 		if len(p.Kids) != 1 {
 			return triUnknown
 		}
-		switch evalPred3Val(p.Kids[0], row) {
+		switch p.Kids[0].eval3Val(row) {
 		case triTrue:
 			return triFalse
 		case triFalse:
@@ -39,7 +39,7 @@ func evalPred3Val(p *Pred, row evalRow) triVal {
 	case PredAnd:
 		res := triTrue
 		for _, k := range p.Kids {
-			v := evalPred3Val(k, row)
+			v := k.eval3Val(row)
 			if v == triFalse {
 				return triFalse
 			}
@@ -51,7 +51,7 @@ func evalPred3Val(p *Pred, row evalRow) triVal {
 	case PredOr:
 		res := triFalse
 		for _, k := range p.Kids {
-			v := evalPred3Val(k, row)
+			v := k.eval3Val(row)
 			if v == triTrue {
 				return triTrue
 			}
@@ -167,7 +167,7 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 		{1: "15", 2: "4"},
 	}
 
-	// Strictly 3-valued exact cases: FoldPredicate MUST preserve exact triVal (T/F/U)!
+	// Strictly 3-valued exact cases: Fold MUST preserve exact triVal (T/F/U)!
 	threeValCases := []struct {
 		name string
 		pred *Pred
@@ -190,12 +190,12 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 
 	for _, tc := range threeValCases {
 		t.Run("3val/"+tc.name, func(t *testing.T) {
-			folded := FoldPredicate(tc.pred)
+			folded := tc.pred.Fold()
 			for i, r := range rows {
-				want := evalPred3Val(tc.pred, r)
-				got := evalPred3Val(folded, r)
+				want := tc.pred.eval3Val(r)
+				got := folded.eval3Val(r)
 				if want != got {
-					t.Fatalf("row %d (%v): FoldPredicate changed 3-valued result from %v to %v (folded=%+v)",
+					t.Fatalf("row %d (%v): Fold changed 3-valued result from %v to %v (folded=%+v)",
 						i, r, want, got, folded)
 				}
 			}
@@ -203,21 +203,21 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 	}
 
 	// Verify NOT(x = 1 AND x = 2) specifically stays UNKNOWN on NULL (did NOT fold to TRUE!).
-	notContra := FoldPredicate(NotPred(AndPred(ColEqConst(1, "1"), ColEqConst(1, "2"))))
-	if evalPred3Val(notContra, evalRow{1: "null"}) != triUnknown {
-		t.Fatalf("NOT (x = 1 AND x = 2) on x=NULL must be UNKNOWN, got %v", evalPred3Val(notContra, evalRow{1: "null"}))
+	notContra := NotPred(AndPred(ColEqConst(1, "1"), ColEqConst(1, "2"))).Fold()
+	if notContra.eval3Val(evalRow{1: "null"}) != triUnknown {
+		t.Fatalf("NOT (x = 1 AND x = 2) on x=NULL must be UNKNOWN, got %v", notContra.eval3Val(evalRow{1: "null"}))
 	}
 	// Verify NOT(x IN (1, NULL)) stays UNKNOWN on x=2 (did NOT strip NULL inside NOT!).
-	notInNull := FoldPredicate(NotPred(ColInConsts(1, "1", "null")))
-	if evalPred3Val(notInNull, evalRow{1: "2"}) != triUnknown {
-		t.Fatalf("NOT (x IN (1, NULL)) on x=2 must be UNKNOWN, got %v", evalPred3Val(notInNull, evalRow{1: "2"}))
+	notInNull := NotPred(ColInConsts(1, "1", "null")).Fold()
+	if notInNull.eval3Val(evalRow{1: "2"}) != triUnknown {
+		t.Fatalf("NOT (x IN (1, NULL)) on x=2 must be UNKNOWN, got %v", notInNull.eval3Val(evalRow{1: "2"}))
 	}
 
 	// Verify common-factor extraction actually extracts c1 = 1 AND c2 IN (2, 3).
-	factored := FoldPredicate(OrPred(
+	factored := OrPred(
 		AndPred(ColEqConst(1, "1"), ColEqConst(2, "2")),
 		AndPred(ColEqConst(1, "1"), ColEqConst(2, "3")),
-	))
+	).Fold()
 	if factored.Kind != PredAnd || len(factored.Kids) != 2 {
 		t.Fatalf("expected factored AND with 2 kids, got %+v", factored)
 	}
@@ -230,6 +230,8 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 	}{
 		{"impossible-range", AndPred(ColCmpConst(PredGt, 1, "10"), ColCmpConst(PredLt, 1, "5")), true},
 		{"exclusive-same-bound", AndPred(ColCmpConst(PredGte, 1, "5"), ColCmpConst(PredLt, 1, "5")), true},
+		{"strict-lower-wins", AndPred(ColCmpConst(PredGt, 1, "5"), ColCmpConst(PredGte, 1, "5"), ColCmpConst(PredLte, 1, "5")), true},
+		{"strict-upper-wins", AndPred(ColCmpConst(PredLte, 1, "5"), ColCmpConst(PredLt, 1, "5"), ColCmpConst(PredGte, 1, "5")), true},
 		{"eq-and-neq-same", AndPred(ColEqConst(1, "5"), ColCmpConst(PredNeq, 1, "5")), true},
 		{"eq-outside-range", AndPred(ColEqConst(1, "2"), ColCmpConst(PredGt, 1, "5")), true},
 		{"is-null-and-eq", AndPred(ColIsNull(1), ColEqConst(1, "5")), true},
@@ -241,18 +243,45 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 
 	for _, tc := range filterCases {
 		t.Run("filter/"+tc.name, func(t *testing.T) {
-			folded := FoldPredicateForFilter(tc.pred)
+			folded := tc.pred.FoldForFilter()
 			if tc.wantFalse && folded.Kind != PredFalse {
 				t.Fatalf("expected PredFalse, got %+v", folded)
 			}
 			for i, r := range rows {
-				want := evalPred3Val(tc.pred, r) == triTrue
-				got := evalPred3Val(folded, r) == triTrue
+				want := tc.pred.eval3Val(r) == triTrue
+				got := folded.eval3Val(r) == triTrue
 				if want != got {
-					t.Fatalf("row %d (%v): FoldPredicateForFilter changed WHERE truth from %v to %v", i, r, want, got)
+					t.Fatalf("row %d (%v): FoldForFilter changed WHERE truth from %v to %v", i, r, want, got)
 				}
 			}
 		})
+	}
+}
+
+func TestFoldForFilterAcrossManyColumns(t *testing.T) {
+	// More than eight columns forces the filter state to grow beyond its inline buffer.
+	var predicates []*Pred
+	row := evalRow{}
+	for col := ColumnID(1); col <= 12; col++ {
+		predicates = append(predicates,
+			ColInConsts(col, `"apple"`, `"apricot"`, `"banana"`),
+			ColLikeConst(col, "a%"),
+			ColCmpConst(PredNeq, col, `"apple"`),
+		)
+		row[col] = `"apricot"`
+	}
+	folded := AndPred(predicates...).FoldForFilter()
+	if folded.Kind != PredAnd || len(folded.Kids) != len(row) || folded.eval3Val(row) != triTrue {
+		t.Fatalf("want one matching predicate per column, got %+v", folded)
+	}
+	for col := range row {
+		for _, excluded := range []string{`"apple"`, `"banana"`, "null"} {
+			row[col] = excluded
+			if folded.eval3Val(row) == triTrue {
+				t.Fatalf("column %d accepted %s", col, excluded)
+			}
+		}
+		row[col] = `"apricot"`
 	}
 }
 
@@ -323,6 +352,16 @@ func TestSelectivityEstimationComprehensive(t *testing.T) {
 	}{
 		{"is-null-and-eq", []CatalogFilter{{Path: "/status", Op: JoinFilterIsNull}, {Path: "/status", Op: JoinFilterEq, Values: []string{`"open"`}}}},
 		{"is-null-and-is-not-null", []CatalogFilter{{Path: "/status", Op: JoinFilterIsNull}, {Path: "/status", Op: JoinFilterIsNotNull}}},
+		{"strict-lower-wins", []CatalogFilter{
+			{Path: "/amount", Op: JoinFilterGt, LowerJSON: "5"},
+			{Path: "/amount", Op: JoinFilterGte, LowerJSON: "5"},
+			{Path: "/amount", Op: JoinFilterLte, UpperJSON: "5"},
+		}},
+		{"strict-upper-wins", []CatalogFilter{
+			{Path: "/amount", Op: JoinFilterLte, UpperJSON: "5"},
+			{Path: "/amount", Op: JoinFilterLt, UpperJSON: "5"},
+			{Path: "/amount", Op: JoinFilterGte, LowerJSON: "5"},
+		}},
 		{"eq-and-neq-same", []CatalogFilter{{Path: "/status", Op: JoinFilterEq, Values: []string{`"open"`}}, {Path: "/status", Op: JoinFilterNeq, Values: []string{`"open"`}}}},
 		{"eq-outside-range", []CatalogFilter{{Path: "/amount", Op: JoinFilterEq, Values: []string{"50"}}, {Path: "/amount", Op: JoinFilterGt, LowerJSON: "100"}}},
 		{"in-excluded-by-range", []CatalogFilter{{Path: "/amount", Op: JoinFilterIn, Values: []string{"10", "20"}}, {Path: "/amount", Op: JoinFilterGt, LowerJSON: "50"}}},
@@ -347,7 +386,7 @@ func TestSelectivityEstimationComprehensive(t *testing.T) {
 		t.Fatalf("subsumed selectivity = %v, want exact eqOnly %v", subsumed, eqOnly)
 	}
 
-	// 3. RelNode estimatePredListSelectivity: OR, NOT, skewed NEQ, NotNullCols IS NULL, paired ranges.
+	// 3. RelNode estimateConjunctSelectivity: OR, NOT, skewed NEQ, NotNullCols IS NULL, paired ranges.
 	scan := &RelNode{
 		Op: OpLogicalScan, Table: "events", Columns: []ColumnID{1, 2, 3},
 		ColNames:    map[ColumnID]string{1: "code", 2: "status", 3: "amount"},
@@ -700,11 +739,11 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		}
 		memo1 := NewMemo(Limits{})
 		cat1 := NewRelMemoCatalog()
-		root1, err := LowerToMemo(scanUnindexed, memo1, cat1)
+		root1, err := scanUnindexed.LowerToMemo(memo1, cat1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		opt1 := &Optimizer{Memo: memo1, Rules: StandardCascadesRules(cat1), Model: NewDistributedPlanModel(cat1, DefaultCostConfig()), Objective: DefaultObjective()}
+		opt1 := &Optimizer{Memo: memo1, Rules: cat1.StandardCascadesRules(), Model: NewDistributedPlanModel(cat1, DefaultCostConfig()), Objective: DefaultObjective()}
 		p1, err := opt1.Optimize(context.Background(), root1, PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}})
 		if err != nil {
 			t.Fatal(err)
@@ -718,11 +757,11 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		scanIndexed.PushedFilters = []*Pred{ColEqConst(1, "42")}
 		memo2 := NewMemo(Limits{})
 		cat2 := NewRelMemoCatalog()
-		root2, err := LowerToMemo(scanIndexed, memo2, cat2)
+		root2, err := scanIndexed.LowerToMemo(memo2, cat2)
 		if err != nil {
 			t.Fatal(err)
 		}
-		opt2 := &Optimizer{Memo: memo2, Rules: StandardCascadesRules(cat2), Model: NewDistributedPlanModel(cat2, DefaultCostConfig()), Objective: DefaultObjective()}
+		opt2 := &Optimizer{Memo: memo2, Rules: cat2.StandardCascadesRules(), Model: NewDistributedPlanModel(cat2, DefaultCostConfig()), Objective: DefaultObjective()}
 		p2, err := opt2.Optimize(context.Background(), root2, PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}})
 		if err != nil {
 			t.Fatal(err)
@@ -746,11 +785,11 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		}
 		memo3 := NewMemo(Limits{})
 		cat3 := NewRelMemoCatalog()
-		root3, err := LowerToMemo(proj, memo3, cat3)
+		root3, err := proj.LowerToMemo(memo3, cat3)
 		if err != nil {
 			t.Fatal(err)
 		}
-		opt3 := &Optimizer{Memo: memo3, Rules: StandardCascadesRules(cat3), Model: NewDistributedPlanModel(cat3, DefaultCostConfig()), Objective: DefaultObjective()}
+		opt3 := &Optimizer{Memo: memo3, Rules: cat3.StandardCascadesRules(), Model: NewDistributedPlanModel(cat3, DefaultCostConfig()), Objective: DefaultObjective()}
 		p3, err := opt3.Optimize(context.Background(), root3, PhysicalProperties{
 			Distribution: Distribution{Kind: DistributionSingleton},
 			Ordering:     []OrderingColumn{{Column: 10, Direction: Ascending, NullsFirst: true}},
@@ -758,7 +797,7 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if planContainsOp(p3, OpSort) {
+		if p3.containsOp(OpSort) {
 			t.Fatalf("pass-through OpProject failed to preserve Ordering; inserted redundant OpSort:\n%s", p3)
 		}
 	})

@@ -37,8 +37,8 @@ func TestLateralCrossBindsStablePrecedingSourcesAndPlaceholders(t *testing.T) {
 		t.Fatalf("LATERAL positions = keyword %d, relation %d", ref.Lateral.Pos, ref.Pos)
 	}
 	if got := ref.Lateral.Bindings; len(got) != 2 || cap(got) != len(got) ||
-		got[0].Depth != 1 || got[0].Source != 0 || lateralBindingSpec(&got[0]) != "id" ||
-		got[1].Depth != 1 || got[1].Source != 1 || lateralBindingSpec(&got[1]) != "id" {
+		got[0].Depth != 1 || got[0].Source != 0 || got[0].spec() != "id" ||
+		got[1].Depth != 1 || got[1].Source != 1 || got[1].spec() != "id" {
 		t.Fatalf("LATERAL bindings = %+v", got)
 	}
 	if got := len(ref.Lateral.References); got != 5 {
@@ -50,23 +50,23 @@ func TestLateralCrossBindsStablePrecedingSourcesAndPlaceholders(t *testing.T) {
 		t.Fatalf("placeholder ranges = child %d+%d, outer ordinal %d",
 			query.ParamBase, query.Params, stmt.Where.Value.Ordinal)
 	}
-	if _, ok := lateralReferenceBinding(ref.Lateral, query.Columns[0].Path); ok ||
+	if _, ok := ref.Lateral.referenceBinding(query.Columns[0].Path); ok ||
 		query.Columns[0].Path.Source != 0 ||
-		!hasLateralReference(ref.Lateral, query.Columns[1].Path, 0) ||
-		!hasLateralReference(ref.Lateral, query.Columns[2].Path, 1) {
+		!ref.Lateral.hasReference(query.Columns[1].Path, 0) ||
+		!ref.Lateral.hasReference(query.Columns[2].Path, 1) {
 		t.Fatalf("projection bindings = %+v", query.Columns)
 	}
 	where := query.Where
 	if where == nil || where.Kind != ExprAnd || len(where.Kids) != 3 ||
 		where.Kids[0].RightPath == nil ||
-		!hasLateralReference(ref.Lateral, where.Kids[0].RightPath, 0) ||
+		!ref.Lateral.hasReference(where.Kids[0].RightPath, 0) ||
 		where.Kids[1].RightPath == nil ||
-		!hasLateralReference(ref.Lateral, where.Kids[1].RightPath, 1) ||
-		!hasLateralReference(ref.Lateral, where.Kids[2].Path, 0) ||
+		!ref.Lateral.hasReference(where.Kids[1].RightPath, 1) ||
+		!ref.Lateral.hasReference(where.Kids[2].Path, 0) ||
 		where.Kids[2].Value.Kind != OperandParam {
 		t.Fatalf("correlated WHERE = %+v", where)
 	}
-	dump := dumpStmt(stmt)
+	dump := stmt.dump()
 	for _, fragment := range []string{
 		"lateral[1=depth1/source0:id,2=depth1/source1:id;refs=1@0:id,2@1:id",
 		"path(0:id) as account_id",
@@ -168,7 +168,7 @@ func TestLateralNestedPositionsAndCTEShadowing(t *testing.T) {
 	if shadowRef.Lateral == nil || !shadowRef.Lateral.Decorrelated ||
 		len(shadowRef.Lateral.Bindings) != 0 || len(shadowRef.Lateral.References) != 0 ||
 		shadowRef.Query.From[0].Kind != RelationCTE ||
-		hasAnyLateralReference(shadowRef.Lateral, shadowRef.Query.Columns[0].Path) {
+		shadowRef.Lateral.hasAnyReference(shadowRef.Query.Columns[0].Path) {
 		t.Fatalf("local CTE did not shadow outer range variable: %+v", shadowRef)
 	}
 
@@ -201,7 +201,7 @@ func TestNestedLateralScopeDepthPropagatesTransitiveDependency(t *testing.T) {
 	outer := &stmt.From[1]
 	if outer.Lateral == nil || outer.Lateral.Decorrelated || len(outer.Lateral.Bindings) != 1 ||
 		outer.Lateral.Bindings[0].Depth != 1 || outer.Lateral.Bindings[0].Source != 0 ||
-		lateralBindingSpec(&outer.Lateral.Bindings[0]) != "id" ||
+		outer.Lateral.Bindings[0].spec() != "id" ||
 		len(outer.Lateral.References) != 0 {
 		t.Fatalf("outer transitive dependency = %+v", outer)
 	}
@@ -213,8 +213,8 @@ func TestNestedLateralScopeDepthPropagatesTransitiveDependency(t *testing.T) {
 	}
 	where := inner.Query.Where
 	if where == nil || len(where.Kids) != 2 ||
-		!hasLateralReference(inner.Lateral, where.Kids[0].RightPath, 0) ||
-		!hasLateralReference(inner.Lateral, where.Kids[1].RightPath, 1) {
+		!inner.Lateral.hasReference(where.Kids[0].RightPath, 0) ||
+		!inner.Lateral.hasReference(where.Kids[1].RightPath, 1) {
 		t.Fatalf("nested correlated predicate = %+v", where)
 	}
 }
@@ -230,14 +230,14 @@ func TestNestedLateralBindingsRemainInLexicalFirstReferenceOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindings := stmt.From[1].Lateral.Bindings
-	if len(bindings) != 2 || lateralBindingSpec(&bindings[0]) != "z" ||
-		lateralBindingSpec(&bindings[1]) != "id" || bindings[0].Pos >= bindings[1].Pos {
+	if len(bindings) != 2 || bindings[0].spec() != "z" ||
+		bindings[1].spec() != "id" || bindings[0].Pos >= bindings[1].Pos {
 		t.Fatalf("lexical outer binding order = %+v", bindings)
 	}
 	inner := stmt.From[1].Query.From[1].Lateral
 	wherePath := stmt.From[1].Query.From[1].Query.Where.RightPath
-	if inner == nil || !hasLateralReference(inner, wherePath, 0) ||
-		lateralBindingSpec(&inner.Bindings[0]) != "id" {
+	if inner == nil || !inner.hasReference(wherePath, 0) ||
+		inner.Bindings[0].spec() != "id" {
 		t.Fatalf("inner reference remap = spec %+v, path %+v", inner, wherePath)
 	}
 }
@@ -335,7 +335,7 @@ func TestLateralParserReuseIsDeterministicAndArenaOwned(t *testing.T) {
 				t.Fatalf("binding %d segment run = len/cap %d/%d", i, len(segments), cap(segments))
 			}
 		}
-		dump := dumpStmt(&statement)
+		dump := statement.dump()
 		if attempt == 0 {
 			first = dump
 		} else if dump != first {
@@ -389,31 +389,19 @@ func BenchmarkLateralParse(b *testing.B) {
 	}
 }
 
-func lateralBindingSpec(binding *LateralBinding) string {
+func (binding *CorrelationBinding) spec() string {
 	if binding == nil {
 		return ""
 	}
 	return (&PathExpr{Segments: binding.Segments}).Spec()
 }
 
-func lateralReferenceBinding(spec *LateralSpec, path *PathExpr) (int, bool) {
-	if spec == nil || path == nil {
-		return 0, false
-	}
-	for i := range spec.References {
-		if spec.References[i].Path == path {
-			return spec.References[i].Binding, true
-		}
-	}
-	return 0, false
-}
-
-func hasLateralReference(spec *LateralSpec, path *PathExpr, binding int) bool {
-	got, ok := lateralReferenceBinding(spec, path)
+func (spec *CorrelationSpec) hasReference(path *PathExpr, binding int) bool {
+	got, ok := spec.referenceBinding(path)
 	return ok && got == binding
 }
 
-func hasAnyLateralReference(spec *LateralSpec, path *PathExpr) bool {
-	_, ok := lateralReferenceBinding(spec, path)
+func (spec *CorrelationSpec) hasAnyReference(path *PathExpr) bool {
+	_, ok := spec.referenceBinding(path)
 	return ok
 }

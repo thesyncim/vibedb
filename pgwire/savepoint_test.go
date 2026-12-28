@@ -122,16 +122,16 @@ func TestSavepointPgxStyleNestedBeginFlow(t *testing.T) {
 
 	// pgx implements database/sql nested Begin as SAVEPOINT / RELEASE /
 	// ROLLBACK TO over the extended protocol.
-	assertReadyStatus(t, extendedSQL(c, `BEGIN`, nil), statusInTx)
-	assertReadyStatus(t, extendedSQL(c, `SAVEPOINT sp_1`, nil), statusInTx)
-	requireWireOK(t, extendedSQL(c,
+	assertReadyStatus(t, c.extendedSQL(`BEGIN`, nil), statusInTx)
+	assertReadyStatus(t, c.extendedSQL(`SAVEPOINT sp_1`, nil), statusInTx)
+	requireWireOK(t, c.extendedSQL(
 		`INSERT INTO docs (id, name) VALUES ('outer', 'o')`, nil))
-	assertReadyStatus(t, extendedSQL(c, `SAVEPOINT sp_2`, nil), statusInTx)
-	requireWireOK(t, extendedSQL(c,
+	assertReadyStatus(t, c.extendedSQL(`SAVEPOINT sp_2`, nil), statusInTx)
+	requireWireOK(t, c.extendedSQL(
 		`INSERT INTO docs (id, name) VALUES ('inner', 'i')`, nil))
-	assertReadyStatus(t, extendedSQL(c, `ROLLBACK TO sp_2`, nil), statusInTx)
-	assertReadyStatus(t, extendedSQL(c, `RELEASE sp_1`, nil), statusInTx)
-	assertReadyStatus(t, extendedSQL(c, `COMMIT`, nil), statusIdle)
+	assertReadyStatus(t, c.extendedSQL(`ROLLBACK TO sp_2`, nil), statusInTx)
+	assertReadyStatus(t, c.extendedSQL(`RELEASE sp_1`, nil), statusInTx)
+	assertReadyStatus(t, c.extendedSQL(`COMMIT`, nil), statusIdle)
 
 	if got := jsonStringColumn(t, requireSelect(t, c,
 		`SELECT id FROM docs ORDER BY id`)); !stringSlicesEqual(got, []string{"outer"}) {

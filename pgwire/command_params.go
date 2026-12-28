@@ -421,7 +421,7 @@ type setTransaction struct {
 // SESSION CHARACTERISTICS AS TRANSACTION with BEGIN's grammar, so SET admits
 // exactly the modes BEGIN admits. SET TRANSACTION SNAPSHOT names a snapshot
 // export this server does not have.
-func parseSetTransactionModes(s *scanner, session bool) (setCommand, error) {
+func (s *scanner) parseSetTransactionModes(session bool) (setCommand, error) {
 	if eqUpperASCII(s.peekWord(), "SNAPSHOT") {
 		return setCommand{}, newError(sqlstateFeatureNotSupported,
 			"SET TRANSACTION SNAPSHOT is not supported: there are no exported snapshots")
@@ -431,7 +431,7 @@ func parseSetTransactionModes(s *scanner, session bool) (setCommand, error) {
 	if session {
 		statement = "SET SESSION CHARACTERISTICS"
 	}
-	isolation, access, err := parseTransactionModes(s, &cmd.mode, statement)
+	isolation, access, err := s.parseTransactionModes(&cmd.mode, statement)
 	if err != nil {
 		return setCommand{}, err
 	}
@@ -542,7 +542,7 @@ func parseSetCancelable(
 				return setCommand{}, newError(sqlstateSyntaxError,
 					"SET SESSION CHARACTERISTICS must be followed by AS TRANSACTION")
 			}
-			return parseSetTransactionModes(&s, true)
+			return s.parseSetTransactionModes(true)
 		}
 		if eqUpperASCII(s.peekWord(), "AUTHORIZATION") {
 			return setCommand{}, newError(sqlstateFeatureNotSupported,
@@ -563,7 +563,7 @@ func parseSetCancelable(
 	if eqUpperASCII(name, "TRANSACTION") {
 		// SET LOCAL TRANSACTION is SET TRANSACTION: its modes are
 		// transaction-scoped either way.
-		return parseSetTransactionModes(&s, false)
+		return s.parseSetTransactionModes(false)
 	}
 	// SET SCHEMA 'name' is search_path, and SET XML OPTION is xmloption.
 	if eqUpperASCII(name, "SCHEMA") {

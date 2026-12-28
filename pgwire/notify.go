@@ -834,7 +834,7 @@ func validateNotifyPayload(payload string) error {
 // parseChannelIdent parses one PostgreSQL channel identifier: unquoted
 // identifiers fold ASCII uppercase to lowercase, while double-quoted
 // identifiers preserve case and unescape doubled "".
-func parseChannelIdent(s *scanner) (string, error) {
+func (s *scanner) parseChannelIdent() (string, error) {
 	s.skip()
 	if s.cancelErr != nil {
 		return "", s.cancelErr
@@ -911,7 +911,7 @@ func parseListenCancelable(src string, check func() error) (cmd *notifyCommand, 
 	if !strings.EqualFold(s.word(), "LISTEN") {
 		return nil, newError(sqlstateSyntaxError, "expected LISTEN")
 	}
-	ch, err := parseChannelIdent(&s)
+	ch, err := s.parseChannelIdent()
 	if err != nil {
 		return nil, err
 	}
@@ -941,7 +941,7 @@ func parseUnlistenCancelable(src string, check func() error) (cmd *notifyCommand
 		}
 		return &notifyCommand{all: true}, nil
 	}
-	ch, err := parseChannelIdent(&s)
+	ch, err := s.parseChannelIdent()
 	if err != nil {
 		return nil, err
 	}
@@ -965,7 +965,7 @@ func parseNotifyCancelable(src string, check func() error) (cmd *notifyCommand, 
 	if !strings.EqualFold(s.word(), "NOTIFY") {
 		return nil, newError(sqlstateSyntaxError, "expected NOTIFY")
 	}
-	ch, err := parseChannelIdent(&s)
+	ch, err := s.parseChannelIdent()
 	if err != nil {
 		return nil, err
 	}
@@ -1021,14 +1021,14 @@ func parsePGNotifySelectCancelable(
 		return nil, 0, false, nil
 	}
 	nextPositional := 0
-	arg1, sawDollar1, sawQ1, err := parsePGNotifyArg(&s, &nextPositional)
+	arg1, sawDollar1, sawQ1, err := s.parsePGNotifyArg(&nextPositional)
 	if err != nil {
 		return nil, 0, true, err
 	}
 	if !s.symbol(',') {
 		return nil, 0, true, newError(sqlstateSyntaxError, "pg_notify requires two arguments: (channel, payload)")
 	}
-	arg2, sawDollar2, sawQ2, err := parsePGNotifyArg(&s, &nextPositional)
+	arg2, sawDollar2, sawQ2, err := s.parsePGNotifyArg(&nextPositional)
 	if err != nil {
 		return nil, 0, true, err
 	}
@@ -1039,7 +1039,7 @@ func parsePGNotifySelectCancelable(
 		return nil, 0, true, errMixedPlaceholders
 	}
 	alias := "pg_notify"
-	if a, ok := parseAlias(&s); ok {
+	if a, ok := s.parseAlias(); ok {
 		alias = a
 	}
 	if !s.atEnd() {
@@ -1059,7 +1059,7 @@ func parsePGNotifySelectCancelable(
 	}, highest, true, nil
 }
 
-func parsePGNotifyArg(s *scanner, nextPositional *int) (pgNotifyArg, bool, bool, error) {
+func (s *scanner) parsePGNotifyArg(nextPositional *int) (pgNotifyArg, bool, bool, error) {
 	s.skip()
 	if s.cancelErr != nil {
 		return pgNotifyArg{}, false, false, s.cancelErr
@@ -1107,7 +1107,7 @@ func parsePGNotifyArg(s *scanner, nextPositional *int) (pgNotifyArg, bool, bool,
 		}
 		arg = pgNotifyArg{isNull: true}
 	}
-	if err := skipOptionalPGNotifyCast(s); err != nil {
+	if err := s.skipOptionalPGNotifyCast(); err != nil {
 		return pgNotifyArg{}, false, false, err
 	}
 	return arg, sawDollar, sawQ, nil
@@ -1115,7 +1115,7 @@ func parsePGNotifyArg(s *scanner, nextPositional *int) (pgNotifyArg, bool, bool,
 
 // skipOptionalPGNotifyCast accepts optional PostgreSQL string type casts
 // such as ::text, ::varchar, ::character varying, ::bpchar, or ::name.
-func skipOptionalPGNotifyCast(s *scanner) error {
+func (s *scanner) skipOptionalPGNotifyCast() error {
 	s.skip()
 	if s.cancelErr != nil {
 		return s.cancelErr

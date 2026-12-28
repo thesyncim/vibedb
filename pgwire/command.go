@@ -334,7 +334,7 @@ func parseTransactionCommandCancelable(
 			eqUpperASCII(next, "TRANSACTION") {
 			s.word()
 		}
-		if _, _, err := parseTransactionModes(&s, &mode, "BEGIN"); err != nil {
+		if _, _, err := s.parseTransactionModes(&mode, "BEGIN"); err != nil {
 			return transactionMode{}, err
 		}
 		return mode, nil
@@ -362,7 +362,7 @@ func parseTransactionCommandCancelable(
 // only those. The accepted modes are exactly BEGIN's: every statement that
 // sets a transaction mode admits the same set. As in PostgreSQL's grammar the
 // commas are optional and a mode named again replaces the earlier one.
-func parseTransactionModes(s *scanner, mode *transactionMode, statement string) (seenIsolation, seenAccess bool, err error) {
+func (s *scanner) parseTransactionModes(mode *transactionMode, statement string) (seenIsolation, seenAccess bool, err error) {
 	afterComma := false
 	for {
 		next := s.peekWord()

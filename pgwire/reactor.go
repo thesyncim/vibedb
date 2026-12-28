@@ -538,11 +538,11 @@ func (sh *reactorShard) expireIdle() {
 	}
 }
 
-func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
+func (s *session) drainInlineFrames(data, out []byte) ([]byte, int) {
 	pos := 0
-	if sess.binaryMode {
+	if s.binaryMode {
 		for pos < len(data) {
-			nextOut, used, ok := sess.tryBinaryExecInline(data[pos:], out)
+			nextOut, used, ok := s.tryBinaryExecInline(data[pos:], out)
 			if !ok {
 				break
 			}
@@ -554,11 +554,11 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 	for pos+5 <= len(data) && (data[pos] == msgBind || data[pos] == msgQuery || data[pos] == msgParse) {
 		start, answered := pos, len(out)
 		if data[pos] == msgParse {
-			parse := sess.parseAgain(data[pos:])
+			parse := s.parseAgain(data[pos:])
 			if pos += parse; parse == 0 || pos+5 > len(data) || data[pos] != msgBind {
 				return out, start
 			}
-			out = append(out, fusedParseCompleteBytes[:]...)
+			out = append(out, frameParseComplete[:]...)
 		}
 		msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
 		if msgLen < 4 {
@@ -574,7 +574,7 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 			if end < 0 || bytes.IndexByte(text, 0) != end {
 				return out[:answered], start
 			}
-			nextOut, ok := sess.appendShaped(byteview.String(text[:end]), out)
+			nextOut, ok := s.appendShaped(byteview.String(text[:end]), out)
 			if !ok {
 				return out[:answered], start
 			}
@@ -585,7 +585,7 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 		if tail == 0 {
 			return out[:answered], start
 		}
-		nextOut, ok := sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out, describe)
+		nextOut, ok := s.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out, describe)
 		if !ok {
 			return out[:answered], start
 		}
@@ -861,7 +861,7 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 
 	// Fast inline path: drain single or back-to-back pipelined requests
 	// straight into sh.txBuf (supports both VDB1 native binary and PGv3).
-	out, pos := drainInlineFrames(rc.sess, data, sh.ensureTxBuf())
+	out, pos := rc.sess.drainInlineFrames(data, sh.ensureTxBuf())
 	defer sh.saveTxBuf(out)
 
 	if len(out) > 0 {
@@ -907,9 +907,9 @@ const (
 	reactorStickySlack = 15 * time.Millisecond
 )
 
-func tryStickyReadInline(rc *reactorConn, sess *session, data []byte) (toReactor, alive, hit bool) {
+func (rc *reactorConn) tryStickyReadInline(sess *session, data []byte) (toReactor, alive, hit bool) {
 	var txBuf [reactorStickyProbeCap]byte
-	out, pos := drainInlineFrames(sess, data, txBuf[:0])
+	out, pos := sess.drainInlineFrames(data, txBuf[:0])
 	if len(out) == 0 {
 		return false, true, false
 	}
@@ -1080,7 +1080,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			probedRead := false
 			if probeInline && !didDML && (rc.txRing == nil || rc.txRing.IsEmpty()) {
 				probedRead = true
-				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
+				toReactor, alive, hit := rc.tryStickyReadInline(sess, data)
 				if hit {
 					return toReactor, alive, false
 				}
@@ -1103,7 +1103,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			// persistent reactor instead of bouncing through rxRing/dispatch
 			// for up to reactorStickyRecheck turns.
 			if !probedRead && (rc.txRing == nil || rc.txRing.IsEmpty()) {
-				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
+				toReactor, alive, hit := rc.tryStickyReadInline(sess, data)
 				if hit {
 					return toReactor, alive, false
 				}

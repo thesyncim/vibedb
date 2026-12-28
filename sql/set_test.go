@@ -2,6 +2,7 @@ package sql
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,7 +37,7 @@ func TestSetExpressionPrecedenceAssociativityAndAuthoredGroups(t *testing.T) {
 	if union.Right.Kind != SetBinaryExpr || union.Right.Operation != SetIntersectAll {
 		t.Fatalf("UNION right = %+v, want tighter INTERSECT ALL", union.Right)
 	}
-	if got, want := setLeafTables(root), []string{"one", "two", "three", "four", "five"}; !equalStrings(got, want) {
+	if got, want := root.leafTables(), []string{"one", "two", "three", "four", "five"}; !slices.Equal(got, want) {
 		t.Fatalf("leaf order = %v, want %v", got, want)
 	}
 
@@ -48,7 +49,7 @@ func TestSetExpressionPrecedenceAssociativityAndAuthoredGroups(t *testing.T) {
 		root.Left.Kind != SetGroupExpr || root.Right.Kind != SetGroupExpr ||
 		root.Left.Child.Operation != SetUnionAll ||
 		root.Right.Child.Operation != SetExceptAll {
-		t.Fatalf("authored groups or operation shape lost: %s", dumpStmt(grouped))
+		t.Fatalf("authored groups or operation shape lost: %s", grouped.dump())
 	}
 	if root.First != root.Left.Child.Left.Select || grouped.Set.First != root.First {
 		t.Fatal("parentheses changed syntactic first-operand identity")
@@ -224,9 +225,9 @@ func TestSetExpressionNestedPositionsCTEVisibilityAndParamBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subquery := findSubquery(statement.Where)
+	subquery := statement.Where.firstSubquery()
 	if subquery == nil || subquery.Set == nil {
-		t.Fatalf("nested set subquery missing: %s", dumpStmt(statement))
+		t.Fatalf("nested set subquery missing: %s", statement.dump())
 	}
 	if subquery.ParamBase != 1 || subquery.Params != 1 ||
 		subquery.Set.Root.Left.ParamBase != 0 || subquery.Set.Root.Right.ParamBase != 0 {
@@ -242,11 +243,11 @@ func TestSetExpressionNestedPositionsCTEVisibilityAndParamBase(t *testing.T) {
 	cte := parseSetForTest(t,
 		`WITH visible AS (SELECT id FROM base) SELECT id FROM visible `+
 			`UNION ALL SELECT id FROM visible`)
-	leaves := setLeaves(cte.Set.Root)
+	leaves := cte.Set.Root.leaves()
 	if len(leaves) != 2 || leaves[0].Select.From[0].Kind != RelationCTE ||
 		leaves[1].Select.From[0].Kind != RelationCTE ||
 		leaves[0].Select.From[0].Query != leaves[1].Select.From[0].Query {
-		t.Fatalf("root WITH scope did not bind every set leaf: %s", dumpStmt(cte))
+		t.Fatalf("root WITH scope did not bind every set leaf: %s", cte.dump())
 	}
 }
 
@@ -349,13 +350,13 @@ func TestSetExpressionValuesAndTableOperandsPreserveShapeParamsAndMetadata(t *te
 		root.Left.Kind != SetGroupExpr || root.Left.Child.Kind != SetValuesExpr ||
 		root.Right.Kind != SetBinaryExpr || root.Right.Operation != SetIntersectDistinct ||
 		root.Right.Left.Kind != SetTableExpr || root.Right.Right.Kind != SetValuesExpr {
-		t.Fatalf("VALUES/TABLE tree shape = %s", dumpStmt(statement))
+		t.Fatalf("VALUES/TABLE tree shape = %s", statement.dump())
 	}
 	if statement.Params != 4 || root.Left.ParamBase != 0 || root.Left.Params != 2 ||
 		root.Right.Left.ParamBase != 2 || root.Right.Left.Params != 0 ||
 		root.Right.Right.ParamBase != 2 || root.Right.Right.Params != 1 ||
 		statement.Set.Tail.ParamBase != 3 || statement.Set.Tail.Params != 1 {
-		t.Fatalf("VALUES/TABLE parameter ranges = %s", dumpStmt(statement))
+		t.Fatalf("VALUES/TABLE parameter ranges = %s", statement.dump())
 	}
 	values := root.Left.Child.Values
 	if values == nil || len(values.Rows) != 2 || len(values.Rows[0].Values) != 2 ||
@@ -400,7 +401,7 @@ func TestSetExpressionParserReuseClearsColdSidecar(t *testing.T) {
 	}
 	if statement.Set == nil || statement.Set.Root.Left.Kind != SetValuesExpr ||
 		statement.Set.Root.Right.Kind != SetTableExpr || statement.Params != 1 {
-		t.Fatalf("VALUES/TABLE reuse parse = %s", dumpStmt(&statement))
+		t.Fatalf("VALUES/TABLE reuse parse = %s", statement.dump())
 	}
 	if err := parser.Parse(&statement, `SELECT name FROM ordinary WHERE id = ?`); err != nil {
 		t.Fatal(err)
@@ -423,7 +424,7 @@ func TestSetExpressionParserReuseClearsColdSidecar(t *testing.T) {
 	}
 	if statement.Set == nil || statement.Set.Root.Kind != SetTableExpr ||
 		statement.Params != 0 || statement.Set.Root.Values != nil {
-		t.Fatalf("TABLE parse retained stale VALUES state: %s", dumpStmt(&statement))
+		t.Fatalf("TABLE parse retained stale VALUES state: %s", statement.dump())
 	}
 
 	var ordinaryParser Parser
@@ -443,8 +444,8 @@ func TestSetExpressionArenaReuseRetainsExactTreeWithoutGrowth(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	firstDump := dumpStmt(&statement)
-	firstLeaf := setLeaves(statement.Set.Root)[0]
+	firstDump := statement.dump()
+	firstLeaf := statement.Set.Root.leaves()[0]
 	firstOutput := &statement.Set.Outputs[0]
 	firstTail := statement.Set.Tail
 
@@ -454,10 +455,10 @@ func TestSetExpressionArenaReuseRetainsExactTreeWithoutGrowth(t *testing.T) {
 	if err := parser.Parse(&statement, benchSetExpression); err != nil {
 		t.Fatal(err)
 	}
-	if got := dumpStmt(&statement); got != firstDump {
+	if got := statement.dump(); got != firstDump {
 		t.Fatalf("arena reuse changed set AST:\nfirst  %s\nsecond %s", firstDump, got)
 	}
-	if setLeaves(statement.Set.Root)[0] != firstLeaf ||
+	if statement.Set.Root.leaves()[0] != firstLeaf ||
 		&statement.Set.Outputs[0] != firstOutput || statement.Set.Tail != firstTail {
 		t.Fatal("set parse did not refill its retained node/output/tail arenas")
 	}
@@ -512,7 +513,7 @@ func assertSetParseErrorAt(
 	return parseError
 }
 
-func setLeaves(root *SetExpr) []*SetExpr {
+func (root *SetExpr) leaves() []*SetExpr {
 	leaves := make([]*SetExpr, 0, 4)
 	var walk func(*SetExpr)
 	walk = func(expression *SetExpr) {
@@ -530,40 +531,13 @@ func setLeaves(root *SetExpr) []*SetExpr {
 	return leaves
 }
 
-func setLeafTables(root *SetExpr) []string {
-	leaves := setLeaves(root)
+func (root *SetExpr) leafTables() []string {
+	leaves := root.leaves()
 	names := make([]string, len(leaves))
 	for i := range leaves {
 		names[i] = leaves[i].Select.From[0].Name
 	}
 	return names
-}
-
-func equalStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func findSubquery(expression *Expr) *SelectStmt {
-	if expression == nil {
-		return nil
-	}
-	if expression.Subquery != nil {
-		return expression.Subquery
-	}
-	for _, child := range expression.Kids {
-		if subquery := findSubquery(child); subquery != nil {
-			return subquery
-		}
-	}
-	return nil
 }
 
 // statementTextForPositions exists only to keep the first output-name test's

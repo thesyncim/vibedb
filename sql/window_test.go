@@ -45,7 +45,7 @@ func TestWindowParseASTDumpAndParserReuse(t *testing.T) {
 			t.Fatalf("ORDER BY alias AST = %+v", statement.OrderBy)
 		}
 		want := "row_number() over(partition 0:team order 0:score:desc:nulls-last) as rn"
-		if dump := dumpStmt(&statement); !strings.Contains(dump, want) ||
+		if dump := statement.dump(); !strings.Contains(dump, want) ||
 			!strings.Contains(dump, "lag(0:value,?0,null) over(order 0:seq:asc:nulls-first) as previous") ||
 			!strings.Contains(dump, "rows n2-preceding to current-row") ||
 			!strings.Contains(dump, "order output(0):desc") {
@@ -111,7 +111,7 @@ func TestWindowAdvancedFunctionsAndGroups(t *testing.T) {
 	if nth := statement.Columns[5].Window; !nth.HasNth || nth.Nth.Text != "2" {
 		t.Fatalf("NTH_VALUE AST = %+v", nth)
 	}
-	dump := dumpStmt(statement)
+	dump := statement.dump()
 	for _, fragment := range []string{
 		"ntile(?0) over(partition 0:team order 0:score:asc)",
 		"percent_rank() over(order 0:score:asc)",
@@ -162,7 +162,7 @@ func TestWindowRangeExclusionAndNamedInheritance(t *testing.T) {
 		len(ordered.Spec.PartitionBy) != 1 || len(ordered.Spec.OrderBy) != 1 {
 		t.Fatalf("ordered definition = %+v", ordered)
 	}
-	dump := dumpStmt(statement)
+	dump := statement.dump()
 	for _, fragment := range []string{
 		"range n2.5-preceding to current-row exclude group",
 		"range ?0-preceding to n1.2500-following exclude ties",

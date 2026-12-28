@@ -1,6 +1,9 @@
 package sql
 
-import "strconv"
+import (
+	"slices"
+	"strconv"
+)
 
 // --- FROM and JOIN ---------------------------------------------------------
 
@@ -366,7 +369,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		ref.Alias = alias
 	}
 	// As in PostgreSQL, a name with its schema never means a WITH name.
-	if definition := p.lookupCTE(ref.Name); definition != nil && !qualified {
+	if definition := p.activeCTEs.lookup(ref.Name); definition != nil && !qualified {
 		ref.Kind = RelationCTE
 		ref.Query = definition.Query
 	}
@@ -944,7 +947,7 @@ func (p *Parser) finishCorrelationCapture(
 			binding := 0
 			for j := range run {
 				if run[j].Depth == old.Depth && run[j].Source == old.Source &&
-					sameSegments(run[j].Segments, old.Segments) {
+					slices.Equal(run[j].Segments, old.Segments) {
 					binding = j
 					break
 				}

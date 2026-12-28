@@ -196,7 +196,7 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 	if stmt.runtime.Kind() == sqlast.KindInsert {
 		for arg := range stmt.directArgs() {
 			p := stmt.directParam(arg)
-			if !decodeFusedInsertArg(view, body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
+			if !view.decodeFusedInsertArg(body, p, stmt.parameterOID(p), &f.insRows[i].Args[arg]) {
 				return false
 			}
 		}
@@ -253,9 +253,9 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 			return w.err
 		}
 		if run.parsed {
-			w.out = append(w.out, fusedParseCompleteBytes[:]...)
+			w.out = append(w.out, frameParseComplete[:]...)
 		}
-		w.out = append(w.out, fusedBindCompleteBytes[:]...)
+		w.out = append(w.out, pipelineBindComplete[:]...)
 		if run.describe {
 			w.out = append(w.out, fusedNoData[:]...)
 		}

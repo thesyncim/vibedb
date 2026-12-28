@@ -148,7 +148,7 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	cat.enrichSelect(cols, sel, dmlTable, allowOID, applyTyped)
 }
 
-func applyColOrigin(col *column, origin colOrigin, allowOID, applyTyped bool) {
+func (col *column) applyOrigin(origin colOrigin, allowOID, applyTyped bool) {
 	if allowOID && origin.tableOID != 0 {
 		col.tableOID = origin.tableOID
 		col.attrNum = origin.attrNum
@@ -189,10 +189,10 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 		for i := range sel.Columns {
 			p, ok := directFieldPath(&sel.Columns[i])
 			if !ok {
-				applyColOrigin(&cols[i], c.arrayAggOrigin(sel, sources, &sel.Columns[i]), false, applyTyped)
+				cols[i].applyOrigin(c.arrayAggOrigin(sel, sources, &sel.Columns[i]), false, applyTyped)
 				continue
 			}
-			applyColOrigin(&cols[i], c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
+			cols[i].applyOrigin(c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
 		}
 		return
 	}
@@ -221,11 +221,11 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 				if len(p.Segments) == 0 {
 					if src := sourceForPath(sel, sources, p); src != nil &&
 						(src.kind == sourceRelTable || src.kind == sourceRelView) {
-						applyColOrigin(&cols[i], colOrigin{tableOID: src.oid, attrNum: 0}, allowOID, false)
+						cols[i].applyOrigin(colOrigin{tableOID: src.oid, attrNum: 0}, allowOID, false)
 					}
 					continue
 				}
-				applyColOrigin(&cols[i], c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
+				cols[i].applyOrigin(c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
 			}
 			return
 		}
@@ -301,7 +301,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 	}
 	if aligned && len(expanded) == len(cols) {
 		for i := range cols {
-			applyColOrigin(&cols[i], expanded[i], allowOID, applyTyped)
+			cols[i].applyOrigin(expanded[i], allowOID, applyTyped)
 		}
 		return
 	}
@@ -340,7 +340,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			}
 		}
 		if found == 1 {
-			applyColOrigin(&cols[i], matched, allowOID, applyTyped)
+			cols[i].applyOrigin(matched, allowOID, applyTyped)
 		}
 	}
 }
@@ -382,7 +382,7 @@ func (c *rowDescCatalog) enrichMergeReturning(cols []column, sel *sqlast.SelectS
 		}
 		if len(p.Segments) == 0 {
 			if hasTarget {
-				applyColOrigin(&cols[i], colOrigin{tableOID: targetOID, attrNum: 0}, allowOID, false)
+				cols[i].applyOrigin(colOrigin{tableOID: targetOID, attrNum: 0}, allowOID, false)
 			}
 			continue
 		}
@@ -413,7 +413,7 @@ func (c *rowDescCatalog) enrichMergeReturning(cols []column, sel *sqlast.SelectS
 		}
 		ptr := appendColumnPointer(ptrBuf[:0], colName)
 		if entry, ok := c.lookupTableColumnBytes(tblIdx, ptr); ok {
-			applyColOrigin(&cols[i], colOrigin{
+			cols[i].applyOrigin(colOrigin{
 				tableOID:   tblOID,
 				attrNum:    entry.attrNum,
 				colInfo:    entry.colInfo,

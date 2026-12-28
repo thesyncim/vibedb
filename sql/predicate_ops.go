@@ -343,7 +343,7 @@ func (p *Parser) parseBetweenBound(ctx scalarExprContext) (Operand, *ScalarExpr,
 	if err != nil {
 		return Operand{}, nil, err
 	}
-	if v, ok := directTypedConstantOperand(x); ok {
+	if v, ok := x.directTypedConstantOperand(); ok {
 		return v, nil, nil
 	}
 	return Operand{}, x, nil

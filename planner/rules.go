@@ -317,19 +317,19 @@ func (m *Memo) exploreRules(ctx context.Context, ordered []Rule) error {
 
 // StandardCascadesRules returns a complete set of Cascades Exploration and
 // Implementation rules for Memo-based distributed query optimization.
-func StandardCascadesRules(catalog *RelMemoCatalog) []Rule {
+func (c *RelMemoCatalog) StandardCascadesRules() []Rule {
 	return []Rule{
 		// Exploration: Inner join commutativity (A ⋈ B => B ⋈ A).
-		joinCommutativityRule{catalog: catalog},
+		joinCommutativityRule{catalog: c},
 		// Exploration: Inner join right-associativity ((A ⋈ B) ⋈ C => A ⋈ (B ⋈ C)).
-		joinAssociativityRule{catalog: catalog},
+		joinAssociativityRule{catalog: c},
 		// Implementation rules with priority/promise ordering.
-		implScanRule{catalog: catalog},
+		implScanRule{catalog: c},
 		implFilterRule{},
 		implProjectRule{},
-		implJoinRule{catalog: catalog},
+		implJoinRule{catalog: c},
 		implSemiAntiJoinRule{},
-		implAggregateRule{catalog: catalog},
+		implAggregateRule{catalog: c},
 		implSortTopKLimitRule{},
 		implUnionEmptyRule{},
 	}
@@ -427,7 +427,7 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 
 		// Estimate realistic B ⋈ C cardinality without collapsing disconnected cross products.
 		bRows := bLog.Rows.Normalize(1000).Value
-		bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
+		bJoinCols, cJoinCols := p2.joinKeySets(bCols, cCols)
 		var bcRows float64
 		if bRows <= 0 || cRows <= 0 {
 			bcRows = 0
@@ -451,7 +451,7 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 		bcEquiv := NewEquivClasses()
 		bcEquiv.Merge(bLog.Equiv)
 		bcEquiv.Merge(cLog.Equiv)
-		extractEquivalencesFromPred(p2, bcEquiv, &bcNotNull)
+		p2.extractEquivalences(bcEquiv, &bcNotNull)
 		if bcEquiv.Contradictory() {
 			bcRows = 0
 		}

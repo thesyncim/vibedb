@@ -173,7 +173,7 @@ func TestEncryptionNegotiationCannotRestartInsideTLS(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			serverTLS, clientTLS := testTLSConfigs(t)
 			c := dialTLS(t, newTestServer(t, Options{TLSConfig: serverTLS}), clientTLS)
-			sendEncryptionRequest(c, code, nil)
+			c.sendEncryptionRequest(code, nil)
 			expectStartupProtocolViolation(t, c)
 		})
 	}

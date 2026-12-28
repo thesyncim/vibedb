@@ -845,25 +845,25 @@ func equalFoldASCII(left, right string) bool {
 	return true
 }
 
-func shiftScalarPositions(expr *ScalarExpr, delta int) {
-	if expr == nil {
+func (e *ScalarExpr) shiftPositions(delta int) {
+	if e == nil {
 		return
 	}
-	expr.Pos += delta
-	shiftPathPosition(expr.Path, delta)
-	if expr.Kind == ScalarLiteral {
-		expr.Value.Pos += delta
+	e.Pos += delta
+	e.Path.shiftPosition(delta)
+	if e.Kind == ScalarLiteral {
+		e.Value.Pos += delta
 	}
-	if expr.Kind == ScalarCast {
-		expr.TargetPos += delta
+	if e.Kind == ScalarCast {
+		e.TargetPos += delta
 	}
-	shiftScalarPositions(expr.Left, delta)
-	shiftScalarPositions(expr.Right, delta)
-	shiftScalarPositions(expr.Else, delta)
-	for i := range expr.Whens {
-		expr.Whens[i].Pos += delta
-		shiftExprPositions(expr.Whens[i].Predicate, delta)
-		shiftScalarPositions(expr.Whens[i].Match, delta)
-		shiftScalarPositions(expr.Whens[i].Result, delta)
+	e.Left.shiftPositions(delta)
+	e.Right.shiftPositions(delta)
+	e.Else.shiftPositions(delta)
+	for i := range e.Whens {
+		e.Whens[i].Pos += delta
+		e.Whens[i].Predicate.shiftPositions(delta)
+		e.Whens[i].Match.shiftPositions(delta)
+		e.Whens[i].Result.shiftPositions(delta)
 	}
 }

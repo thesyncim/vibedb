@@ -45,7 +45,7 @@ func TestUpdateAssignmentsRetainSimultaneousScalarExpressions(t *testing.T) {
 	if statement.Params() != 2 || statement.Update.Params != 2 {
 		t.Fatalf("parameter count = statement %d, update %d", statement.Params(), statement.Update.Params)
 	}
-	if got, want := dumpAny(statement), `update metrics set "n"=(+ path(0:n) (* ?0 n2)), "s"=(|| path(0:s) s"!"), "a"=path(0:b), "b"=path(0:a) where (cmp = 0:id ?1) params=2`; got != want {
+	if got, want := statement.dump(), `update metrics set "n"=(+ path(0:n) (* ?0 n2)), "s"=(|| path(0:s) s"!"), "a"=path(0:b), "b"=path(0:a) where (cmp = 0:id ?1) params=2`; got != want {
 		t.Fatalf("dump\n got %s\nwant %s", got, want)
 	}
 }

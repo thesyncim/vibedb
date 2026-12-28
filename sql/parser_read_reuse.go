@@ -25,7 +25,7 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 // SessionReadRetainedBytes includes scalar expression storage (e.g. SCORE())
 // for single-session reuse. Replicated reads keep the stricter shape above.
 func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
-	if p == nil || !readReuseParserShape(p) {
+	if p == nil || !p.canReuseForRead() {
 		return 0, false
 	}
 
@@ -110,11 +110,11 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	return int64(total), true
 }
 
-// readReuseParserShape is intentionally conservative. The bounded native-read
+// canReuseForRead is intentionally conservative. The bounded native-read
 // lane only needs the ordinary SELECT parser state; rejecting an optional state
 // avoids claiming ownership for nested parser arenas, correlation links,
 // window/set state, or a cancellation closure that can retain a context.
-func readReuseParserShape(p *Parser) bool {
+func (p *Parser) canReuseForRead() bool {
 	return p.cancel == nil &&
 		p.lx.cancel == nil &&
 		p.lx.cancelErr == nil &&

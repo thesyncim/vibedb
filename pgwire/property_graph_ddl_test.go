@@ -73,7 +73,7 @@ func TestSQLCatalogRefusesPropertyGraphDDL(t *testing.T) {
 	simple := c.query(unsupportedSQL)
 	check("simple", simple)
 	assertReadyStatus(t, simple, statusIdle)
-	extended := extendedSQL(c, unsupportedSQL, nil)
+	extended := c.extendedSQL(unsupportedSQL, nil)
 	check("extended", extended)
 	assertReadyStatus(t, extended, statusIdle)
 

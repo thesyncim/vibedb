@@ -15,7 +15,7 @@ import (
 // The target drives the whole untrusted path, not just the field decoder: the
 // same [reader] a session uses frames the input, so a corpus entry exercises
 // the length validation, the buffer sizing, and the per-message decode in the
-// order and with the state a real connection would. Feeding [decodeFrontend]
+// order and with the state a real connection would. Feeding [frontendMessage.decode]
 // alone would leave the framing — where every peer-chosen length lives —
 // untested.
 //
@@ -76,7 +76,7 @@ func FuzzFrontendMessage(f *testing.F) {
 				}
 				break
 			}
-			if err := decodeFrontend(&m, tag, body); err != nil {
+			if err := m.decode(tag, body); err != nil {
 				// A decode failure is a legitimate outcome and is where most
 				// inputs land. What matters is that it is an error and not a
 				// panic, and that the loop can continue: the framing was valid,

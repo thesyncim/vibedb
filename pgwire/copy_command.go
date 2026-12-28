@@ -107,7 +107,7 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 		}
 		return nil, newError(sqlstateSyntaxError, "unterminated '(' in COPY query")
 	} else {
-		tbl, err := parseCopyIdent(&s)
+		tbl, err := s.parseCopyIdent()
 		if err != nil {
 			return nil, err
 		}
@@ -121,7 +121,7 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 				return nil, newError(sqlstateCopyInvalidSchema,
 					fmt.Sprintf("schema %q does not exist", tbl))
 			}
-			tbl, err = parseCopyIdent(&s)
+			tbl, err = s.parseCopyIdent()
 			if err != nil {
 				return nil, err
 			}
@@ -131,7 +131,7 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 		if s.pos < len(s.src) && s.src[s.pos] == '(' {
 			s.pos++
 			for {
-				col, err := parseCopyIdent(&s)
+				col, err := s.parseCopyIdent()
 				if err != nil {
 					return nil, err
 				}
@@ -205,7 +205,7 @@ afterTarget:
 					s.pos++
 					break
 				}
-				if err := parseCopyOption(&s, cmd, &delimiterSet, &nullSet, &escapeSet); err != nil {
+				if err := s.parseCopyOption(cmd, &delimiterSet, &nullSet, &escapeSet); err != nil {
 					return nil, err
 				}
 				s.skip()
@@ -225,7 +225,7 @@ afterTarget:
 				if s.pos >= len(s.src) || s.src[s.pos] == ';' {
 					break
 				}
-				if err := parseCopyOption(&s, cmd, &delimiterSet, &nullSet, &escapeSet); err != nil {
+				if err := s.parseCopyOption(cmd, &delimiterSet, &nullSet, &escapeSet); err != nil {
 					return nil, err
 				}
 			}
@@ -290,7 +290,7 @@ afterTarget:
 	return cmd, nil
 }
 
-func parseCopyIdent(s *scanner) (string, error) {
+func (s *scanner) parseCopyIdent() (string, error) {
 	s.skip()
 	if s.pos >= len(s.src) {
 		return "", newError(sqlstateSyntaxError, "unexpected end of COPY statement")
@@ -321,7 +321,7 @@ func parseCopyIdent(s *scanner) (string, error) {
 	return strings.ToLower(w), nil
 }
 
-func parseCopyStringLit(s *scanner) (string, error) {
+func (s *scanner) parseCopyStringLit() (string, error) {
 	s.skip()
 	if s.pos >= len(s.src) {
 		return "", newError(sqlstateSyntaxError, "expected string literal in COPY option")
@@ -373,7 +373,7 @@ func parseCopyStringLit(s *scanner) (string, error) {
 	return "", newError(sqlstateSyntaxError, "unterminated string literal in COPY option")
 }
 
-func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escapeSet *bool) error {
+func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escapeSet *bool) error {
 	opt := strings.ToUpper(s.word())
 	switch opt {
 	case "FORMAT":
@@ -396,7 +396,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		if strings.EqualFold(s.peekWord(), "AS") {
 			_ = s.word()
 		}
-		val, err := parseCopyStringLit(s)
+		val, err := s.parseCopyStringLit()
 		if err != nil {
 			return err
 		}
@@ -409,7 +409,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		if strings.EqualFold(s.peekWord(), "AS") {
 			_ = s.word()
 		}
-		val, err := parseCopyStringLit(s)
+		val, err := s.parseCopyStringLit()
 		if err != nil {
 			return err
 		}
@@ -419,7 +419,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		if strings.EqualFold(s.peekWord(), "AS") {
 			_ = s.word()
 		}
-		val, err := parseCopyStringLit(s)
+		val, err := s.parseCopyStringLit()
 		if err != nil {
 			return err
 		}
@@ -431,7 +431,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		if strings.EqualFold(s.peekWord(), "AS") {
 			_ = s.word()
 		}
-		val, err := parseCopyStringLit(s)
+		val, err := s.parseCopyStringLit()
 		if err != nil {
 			return err
 		}
@@ -441,13 +441,13 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		cmd.escape = val[0]
 		*escapeSet = true
 	case "FORCE_NULL":
-		cols, err := parseCopyColumnList(s)
+		cols, err := s.parseCopyColumnList()
 		if err != nil {
 			return err
 		}
 		cmd.forceNull = append(cmd.forceNull, cols...)
 	case "FORCE_NOT_NULL":
-		cols, err := parseCopyColumnList(s)
+		cols, err := s.parseCopyColumnList()
 		if err != nil {
 			return err
 		}
@@ -459,7 +459,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 				return newError(sqlstateSyntaxError, "expected NULL after FORCE NOT in COPY")
 			}
 			for {
-				col, err := parseCopyIdent(s)
+				col, err := s.parseCopyIdent()
 				if err != nil {
 					return err
 				}
@@ -487,7 +487,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 			cmd.header = true
 		}
 	case "ENCODING":
-		_, err := parseCopyStringLit(s)
+		_, err := s.parseCopyStringLit()
 		if err != nil {
 			return err
 		}
@@ -497,7 +497,7 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 	return nil
 }
 
-func parseCopyColumnList(s *scanner) ([]string, error) {
+func (s *scanner) parseCopyColumnList() ([]string, error) {
 	s.skip()
 	if s.pos < len(s.src) && s.src[s.pos] == '*' {
 		s.pos++
@@ -509,7 +509,7 @@ func parseCopyColumnList(s *scanner) ([]string, error) {
 	s.pos++
 	var cols []string
 	for {
-		col, err := parseCopyIdent(s)
+		col, err := s.parseCopyIdent()
 		if err != nil {
 			return nil, err
 		}

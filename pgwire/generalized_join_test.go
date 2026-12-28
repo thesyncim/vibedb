@@ -50,7 +50,7 @@ func TestGeneralizedJoinSimpleExtendedAndDuplicateRowDescription(t *testing.T) {
 		LEFT JOIN payments AS p
 			ON o.id = p.order_id AND p.state = 'settled'
 		ORDER BY o.id`
-	msgs := extendedSQL(c, statement, [][]byte{[]byte("10"), []byte("30")})
+	msgs := c.extendedSQL(statement, [][]byte{[]byte("10"), []byte("30")})
 	rows := rowsOf(t, msgs)
 	if len(rows) != 3 ||
 		string(rows[0][0]) != `"Ada"` || string(rows[0][1]) != `"o1"` || string(rows[0][2]) != `"settled"` ||
@@ -204,7 +204,7 @@ func TestGeneralizedJoinIntermediateLimitNoPartialRowsAndRecovery(t *testing.T) 
 			ON u._pgwire_key = o.user_id`
 	for _, msgs := range [][]backendMessage{
 		c.query(statement),
-		extendedSQL(c, statement, nil),
+		c.extendedSQL(statement, nil),
 	} {
 		expectError(t, msgs, sqlstateProgramLimitExceeded)
 		if has(msgs, msgDataRow) {

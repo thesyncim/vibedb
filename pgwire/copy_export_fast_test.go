@@ -42,7 +42,7 @@ func TestCopyExportFastParity(t *testing.T) {
 
 	var fastDst, slowDst, scratch1, scratch2 []byte
 	for _, cc := range cmds {
-		safe := computeCopyExportSafeOptions(&cc.cmd)
+		safe := cc.cmd.exportSafeOptions()
 		for _, tc := range cells {
 			fastDst, scratch1 = appendCopyCellExportFast(fastDst[:0], scratch1[:0], tc.cell, tc.kind, &cc.cmd, safe)
 			slowDst, scratch2 = appendCopyCellTyped(slowDst[:0], scratch2[:0], tc.cell, tc.kind, &cc.cmd)
@@ -63,9 +63,9 @@ func TestCopyExportFastParity(t *testing.T) {
 
 func TestCopyExportFastZeroAllocsWarm(t *testing.T) {
 	cmdText := copyCommand{format: copyFormatText, delimiter: '\t', nullStr: `\N`}
-	safeText := computeCopyExportSafeOptions(&cmdText)
+	safeText := cmdText.exportSafeOptions()
 	cmdCSV := copyCommand{format: copyFormatCSV, delimiter: ',', quote: '"', escape: '"', nullStr: ""}
-	safeCSV := computeCopyExportSafeOptions(&cmdCSV)
+	safeCSV := cmdCSV.exportSafeOptions()
 
 	intCell := query.Int64Cell(123456789)
 	boolCell := query.BoolCell(true)
