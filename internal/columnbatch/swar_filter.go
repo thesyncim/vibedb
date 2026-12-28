@@ -155,9 +155,9 @@ func emitMask64U32(out []uint32, pos int, base uint32, mm uint64) int {
 	return pos
 }
 
-func swarFilterAllNonNull(ci *stripeColInfo, rows int, dst []uint32) []uint32 {
+func (ci *stripeColInfo) swarFilterAllNonNull(rows int, dst []uint32) []uint32 {
 	if ci != nil {
-		return emitAllNonNull(ci, dst)
+		return ci.emitAllNonNull(dst)
 	}
 	out, pos := prepareU32Dst(dst, rows)
 	for i := 0; i < rows; i++ {
@@ -171,8 +171,7 @@ func swarFilterAllNonNull(ci *stripeColInfo, rows int, dst []uint32) []uint32 {
 // If maxValid < (1<<bw)-1, every code is fail-closed validated <= maxValid.
 // Caller must pass len(packed) == packedByteLen(rows, bw) and lo <= hi.
 // Returns handled=false for bw outside {0, 1, 2, 4, 8}.
-func swarFilterPacked(
-	ci *stripeColInfo,
+func (ci *stripeColInfo) swarFilterPacked(
 	packed []byte,
 	rows, bw int,
 	lo, hi, maxValid uint32,
@@ -197,7 +196,7 @@ func swarFilterPacked(
 	switch bw {
 	case 0:
 		if lo == 0 {
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 		return dst, true, nil
 
@@ -253,7 +252,7 @@ func swarFilterPacked(
 
 	case 2:
 		if lo == 0 && hi == 3 && !checkOOB {
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 		if len(packed) < packedByteLen(rows, 2) {
 			return dst, true, ErrCorruptStream
@@ -326,7 +325,7 @@ func swarFilterPacked(
 
 	case 4:
 		if lo == 0 && hi == 15 && !checkOOB {
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 		if len(packed) < packedByteLen(rows, 4) {
 			return dst, true, ErrCorruptStream
@@ -397,7 +396,7 @@ func swarFilterPacked(
 
 	case 8:
 		if lo == 0 && hi == 255 && !checkOOB {
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 		if len(packed) < rows {
 			return dst, true, ErrCorruptStream
@@ -476,8 +475,7 @@ func swarFilterPacked(
 // codes of width bw in {0, 1, 2, 4, 8} without unpacking to []uint32.
 // Every code is fail-closed validated <= maxValid.
 // Returns handled=false for bw outside {0, 1, 2, 4, 8}.
-func swarFilterPackedBitset(
-	ci *stripeColInfo,
+func (ci *stripeColInfo) swarFilterPackedBitset(
 	packed []byte,
 	rows, bw int,
 	matchBits []uint64,
@@ -497,7 +495,7 @@ func swarFilterPackedBitset(
 	switch bw {
 	case 0:
 		if matchBits[0]&1 != 0 {
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 		return dst, true, nil
 
@@ -525,7 +523,7 @@ func swarFilterPackedBitset(
 				}
 			}
 			if m0&1 != 0 {
-				return swarFilterAllNonNull(ci, rows, dst), true, nil
+				return ci.swarFilterAllNonNull(rows, dst), true, nil
 			}
 			return dst, true, nil
 		}
@@ -533,11 +531,11 @@ func swarFilterPackedBitset(
 		case 0:
 			return dst, true, nil
 		case 1:
-			return swarFilterPacked(ci, packed, rows, 1, 0, 0, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 1, 0, 0, maxValid, dst)
 		case 2:
-			return swarFilterPacked(ci, packed, rows, 1, 1, 1, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 1, 1, 1, maxValid, dst)
 		default:
-			return swarFilterAllNonNull(ci, rows, dst), true, nil
+			return ci.swarFilterAllNonNull(rows, dst), true, nil
 		}
 
 	case 2:
@@ -551,28 +549,28 @@ func swarFilterPackedBitset(
 		// Fast dispatch for contiguous ranges.
 		switch m0 {
 		case 1:
-			return swarFilterPacked(ci, packed, rows, 2, 0, 0, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 0, 0, maxValid, dst)
 		case 2:
-			return swarFilterPacked(ci, packed, rows, 2, 1, 1, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 1, 1, maxValid, dst)
 		case 4:
-			return swarFilterPacked(ci, packed, rows, 2, 2, 2, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 2, 2, maxValid, dst)
 		case 8:
-			return swarFilterPacked(ci, packed, rows, 2, 3, 3, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 3, 3, maxValid, dst)
 		case 3:
-			return swarFilterPacked(ci, packed, rows, 2, 0, 1, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 0, 1, maxValid, dst)
 		case 6:
-			return swarFilterPacked(ci, packed, rows, 2, 1, 2, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 1, 2, maxValid, dst)
 		case 12:
-			return swarFilterPacked(ci, packed, rows, 2, 2, 3, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 2, 3, maxValid, dst)
 		case 7:
-			return swarFilterPacked(ci, packed, rows, 2, 0, 2, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 0, 2, maxValid, dst)
 		case 14:
-			return swarFilterPacked(ci, packed, rows, 2, 1, 3, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 1, 3, maxValid, dst)
 		case 15:
 			if !checkOOB {
-				return swarFilterAllNonNull(ci, rows, dst), true, nil
+				return ci.swarFilterAllNonNull(rows, dst), true, nil
 			}
-			return swarFilterPacked(ci, packed, rows, 2, 0, 3, maxValid, dst)
+			return ci.swarFilterPacked(packed, rows, 2, 0, 3, maxValid, dst)
 		}
 		// Exact branchless SWAR predicates for all remaining non-contiguous 2-bit masks:
 		// 5={0,2}, 9={0,3}, 10={1,3}, 11={0,1,3}, 13={0,2,3}.
@@ -763,8 +761,7 @@ func swarFilterPackedBitset(
 // filterCodesBitsetU32 appends row indices in [rowLo, rowHi) where
 // ((matchBits[c>>6] >> (c&63)) & 1) != 0 with 8-wide unrolled branchless
 // bitset lookup and fail-closed c < dictCount validation.
-func filterCodesBitsetU32(
-	ci *stripeColInfo,
+func (ci *stripeColInfo) filterCodesBitsetU32(
 	codes []uint32,
 	rowLo, rowHi int,
 	dictCount int,

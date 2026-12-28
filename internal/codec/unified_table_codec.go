@@ -3,8 +3,6 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
-	"hash/crc32"
 	"math"
 )
 
@@ -29,9 +27,7 @@ const (
 	UnifiedTableMagic   = "UCT1"
 	UnifiedTableVersion = uint8(1)
 
-	uctHeaderLen  = 20
-	uctTrailerLen = 4
-	uctMinFrame   = uctHeaderLen + uctTrailerLen
+	uctHeaderLen = 20
 )
 
 // UnifiedBackend identifies which backend encoded a UCT1 body.
@@ -61,8 +57,6 @@ var (
 	ErrUnifiedTableCorrupt = errors.New("codec: corrupt UCT1 unified table frame")
 	// ErrUnifiedTableInput indicates invalid encoder dimensions or column specs.
 	ErrUnifiedTableInput = errors.New("codec: invalid UCT1 unified table input")
-
-	uctCRCTable = crc32c.Table
 )
 
 // UnifiedColumn describes one dense or nullable column passed to EncodeUnifiedTableInto.
@@ -116,7 +110,7 @@ type UnifiedTableScratch struct {
 	rawBuf     []byte
 }
 
-func unifiedColLen(c *UnifiedColumn) int {
+func (c *UnifiedColumn) len() int {
 	switch c.Kind {
 	case UnifiedInt64:
 		return len(c.Ints)
@@ -136,7 +130,7 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 	if nCols == 0 || nCols > xcrMaxCols {
 		return dst[:0], UnifiedTableStats{}, ErrUnifiedTableInput
 	}
-	rows := unifiedColLen(&cols[0])
+	rows := cols[0].len()
 	if rows < 0 || uint64(rows) > math.MaxUint32 {
 		return dst[:0], UnifiedTableStats{}, ErrUnifiedTableInput
 	}
@@ -145,7 +139,7 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 	hasFloats := false
 	for i := range nCols {
 		c := &cols[i]
-		if unifiedColLen(c) != rows {
+		if c.len() != rows {
 			return dst[:0], UnifiedTableStats{}, ErrUnifiedTableInput
 		}
 		if c.Kind == UnifiedFloat64 {
@@ -233,7 +227,7 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 	if uint64(len(bestBody)) > math.MaxUint32 {
 		return dst[:0], UnifiedTableStats{}, ErrUnifiedTableInput
 	}
-	total := uctHeaderLen + len(bestBody) + uctTrailerLen
+	total := uctHeaderLen + len(bestBody) + frameCRCLen
 	out := growBytes(dst, total)
 	copy(out[0:4], UnifiedTableMagic)
 	out[4] = UnifiedTableVersion
@@ -241,9 +235,8 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 	out[6], out[7] = 0, 0
 	binary.LittleEndian.PutUint32(out[8:12], uint32(rows))
 	binary.LittleEndian.PutUint32(out[12:16], uint32(len(bestBody)))
-	binary.LittleEndian.PutUint32(out[16:20], crc32.Checksum(out[0:16], uctCRCTable))
-	copy(out[uctHeaderLen:uctHeaderLen+len(bestBody)], bestBody)
-	binary.LittleEndian.PutUint32(out[uctHeaderLen+len(bestBody):], crc32.Checksum(bestBody, uctCRCTable))
+	copy(out[uctHeaderLen:], bestBody)
+	putFrameCRCs(out, uctHeaderLen)
 
 	st.Backend = bestBackend
 	st.EncBytes = total
@@ -307,27 +300,13 @@ func growBytesLen(dst []byte, add int) []byte {
 // dual Castagnoli CRC32C, and backend frame integrity) and decodes all columns
 // into caller-owned dst with 0 B/op, 0 allocs/op once dst and sc are warmed.
 func DecodeUnifiedTableInto(dst *UnifiedDecoded, frame []byte, sc *UnifiedTableScratch) error {
-	if dst == nil || len(frame) < uctMinFrame {
-		return ErrUnifiedTableCorrupt
-	}
-	if string(frame[0:4]) != UnifiedTableMagic || frame[4] != UnifiedTableVersion {
-		return ErrUnifiedTableCorrupt
-	}
-	if frame[6] != 0 || frame[7] != 0 {
-		return ErrUnifiedTableCorrupt
-	}
-	if crc32.Checksum(frame[0:16], uctCRCTable) != binary.LittleEndian.Uint32(frame[16:20]) {
+	if dst == nil || !validFrameHeader(frame, UnifiedTableMagic, UnifiedTableVersion, uctHeaderLen) || frame[6] != 0 || frame[7] != 0 {
 		return ErrUnifiedTableCorrupt
 	}
 	backend := UnifiedBackend(frame[5])
 	rowsU := binary.LittleEndian.Uint32(frame[8:12])
-	bodyLenU := binary.LittleEndian.Uint32(frame[12:16])
-	if uint64(uctHeaderLen)+uint64(bodyLenU)+uint64(uctTrailerLen) != uint64(len(frame)) {
-		return ErrUnifiedTableCorrupt
-	}
-	bodyLen := int(bodyLenU)
-	body := frame[uctHeaderLen : uctHeaderLen+bodyLen]
-	if crc32.Checksum(body, uctCRCTable) != binary.LittleEndian.Uint32(frame[uctHeaderLen+bodyLen:]) {
+	body, ok := checkedFrameBody(frame, uctHeaderLen, binary.LittleEndian.Uint32(frame[12:16]))
+	if !ok {
 		return ErrUnifiedTableCorrupt
 	}
 	if sc == nil {
@@ -337,14 +316,14 @@ func DecodeUnifiedTableInto(dst *UnifiedDecoded, frame []byte, sc *UnifiedTableS
 
 	switch backend {
 	case UnifiedBackendCTR1:
-		if err := OpenTreeInto(&sc.treeFrame, body); err != nil {
+		if err := sc.treeFrame.Open(body); err != nil {
 			return err
 		}
 		if sc.treeFrame.RowCount() != rows {
 			return ErrUnifiedTableCorrupt
 		}
 		nCols := sc.treeFrame.ColCount()
-		prepareUnifiedDecoded(dst, backend, rows, nCols)
+		dst.prepare(backend, rows, nCols)
 		for ci := range nCols {
 			dst.HasNulls[ci] = false
 			dst.NullsData[ci] = dst.NullsData[ci][:0]
@@ -384,7 +363,7 @@ func DecodeUnifiedTableInto(dst *UnifiedDecoded, frame []byte, sc *UnifiedTableS
 			return ErrUnifiedTableCorrupt
 		}
 		nCols := dst.xcrOut.Cols
-		prepareUnifiedDecoded(dst, backend, rows, nCols)
+		dst.prepare(backend, rows, nCols)
 		for ci := range nCols {
 			dst.HasNulls[ci] = dst.xcrOut.HasNulls[ci]
 			dst.NullsData[ci] = dst.xcrOut.NullsData[ci]
@@ -402,14 +381,14 @@ func DecodeUnifiedTableInto(dst *UnifiedDecoded, frame []byte, sc *UnifiedTableS
 		return nil
 
 	case UnifiedBackendRaw:
-		return decodeUnifiedRawBody(dst, body, rows)
+		return dst.decodeRawBody(body, rows)
 
 	default:
 		return ErrUnifiedTableCorrupt
 	}
 }
 
-func decodeUnifiedRawBody(dst *UnifiedDecoded, body []byte, rows int) error {
+func (dst *UnifiedDecoded) decodeRawBody(body []byte, rows int) error {
 	if len(body) < 2 {
 		return ErrUnifiedTableCorrupt
 	}
@@ -417,7 +396,7 @@ func decodeUnifiedRawBody(dst *UnifiedDecoded, body []byte, rows int) error {
 	if nCols == 0 || nCols > xcrMaxCols {
 		return ErrUnifiedTableCorrupt
 	}
-	prepareUnifiedDecoded(dst, UnifiedBackendRaw, rows, nCols)
+	dst.prepare(UnifiedBackendRaw, rows, nCols)
 	nullBytes := (rows + 7) >> 3
 	pos := 2
 	for ci := range nCols {
@@ -448,7 +427,7 @@ func decodeUnifiedRawBody(dst *UnifiedDecoded, body []byte, rows int) error {
 			if uint64(pos)+need > uint64(len(body)) {
 				return ErrUnifiedTableCorrupt
 			}
-			out := growInt64(dst.IntsData[ci], rows)
+			out := resizeScratch(dst.IntsData[ci], rows)
 			for r := range rows {
 				out[r] = int64(binary.LittleEndian.Uint64(body[pos+r*8:]))
 			}
@@ -459,7 +438,7 @@ func decodeUnifiedRawBody(dst *UnifiedDecoded, body []byte, rows int) error {
 			if uint64(pos)+need > uint64(len(body)) {
 				return ErrUnifiedTableCorrupt
 			}
-			out := growFloat64(dst.FltData[ci], rows)
+			out := resizeScratch(dst.FltData[ci], rows)
 			for r := range rows {
 				out[r] = math.Float64frombits(binary.LittleEndian.Uint64(body[pos+r*8:]))
 			}
@@ -507,7 +486,7 @@ func decodeUnifiedRawBody(dst *UnifiedDecoded, body []byte, rows int) error {
 	return nil
 }
 
-func prepareUnifiedDecoded(dst *UnifiedDecoded, backend UnifiedBackend, rows, nCols int) {
+func (dst *UnifiedDecoded) prepare(backend UnifiedBackend, rows, nCols int) {
 	dst.Backend = backend
 	dst.Rows = rows
 	dst.Cols = nCols

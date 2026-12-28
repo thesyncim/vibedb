@@ -129,80 +129,26 @@ func (ci *stripeColInfo) nullWord(blockIdx, blockRows int) uint64 {
 	return word
 }
 
-// validateStripeHeader verifies VCSB header magic, version, flags, bounds, and CRC32C.
-func validateStripeHeader(src []byte) (numCols, rows int, err error) {
-	if len(src) < stripeHeaderSize {
-		return 0, 0, ErrCorruptStream
-	}
-	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
-		return 0, 0, ErrBadMagic
-	}
-	if src[4] != StripeVersion {
-		return 0, 0, ErrBadVersion
-	}
-	if src[5] != 0 {
-		return 0, 0, ErrBadFlags
-	}
-	colsU16 := binary.LittleEndian.Uint16(src[6:8])
-	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
-	wantCRC := binary.LittleEndian.Uint32(src[12:16])
-	if int(colsU16) > MaxBatchCols || rowsU32 > MaxWideStripeRows {
-		return 0, 0, ErrBoundsExceeded
-	}
-	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
-		return 0, 0, ErrBadCRC
-	}
-	return int(colsU16), int(rowsU32), nil
-}
-
 // parseStripeColEntry parses and validates one column frame starting at pos.
 func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) {
-	var ci stripeColInfo
-	if pos+2 > len(src) {
-		return ci, 0, ErrCorruptStream
+	sp, next, err := parseStripeColSpan(src, pos)
+	if err != nil {
+		return stripeColInfo{}, 0, err
 	}
-	nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-	pos += 2
-	if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
-		return ci, 0, ErrCorruptStream
-	}
-	pos += nameLen
-	colType := ColType(src[pos])
-	enc := Encoding(src[pos+1])
-	colFlags := src[pos+2]
-	scale := int8(src[pos+3])
-	payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
-	pos += 8
-	if !colType.Valid() {
-		return ci, 0, ErrInvalidColumn
-	}
-	if !enc.valid() {
-		return ci, 0, ErrInvalidEncoding
-	}
-	if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
-		return ci, 0, ErrBadFlags
-	}
-	if uint64(payloadLenU32) > uint64(len(src)-pos) {
-		return ci, 0, ErrCorruptStream
-	}
-	payload := src[pos : pos+int(payloadLenU32)]
-	pos += int(payloadLenU32)
-
-	ci = stripeColInfo{
+	payload := src[sp.payloadStart:sp.payloadEnd]
+	ci := stripeColInfo{
 		rows:     rows,
-		colType:  colType,
-		enc:      enc,
-		colFlags: colFlags,
-		scale:    scale,
+		colType:  sp.colType,
+		enc:      sp.enc,
+		colFlags: sp.colFlags,
+		scale:    sp.scale,
+		data:     payload,
 	}
 	if rows > 0 {
-		switch colFlags {
-		case colFlagAllValid:
-			ci.data = payload
+		switch sp.colFlags {
 		case colFlagAllNull:
 			ci.hasNulls = true
 			ci.allNull = true
-			ci.data = payload
 		case 0:
 			nb := NullWords(rows) * 8
 			if len(payload) < nb {
@@ -212,10 +158,8 @@ func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) 
 			ci.nullData = payload[:nb]
 			ci.data = payload[nb:]
 		}
-	} else {
-		ci.data = payload
 	}
-	return ci, pos, nil
+	return ci, next, nil
 }
 
 // locateStripeCol validates the VCSB header, CRC32C, and column framing, returning
@@ -225,7 +169,7 @@ func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
 	if colIdx < 0 {
 		return out, ErrBoundsExceeded
 	}
-	numCols, rows, err := validateStripeHeader(src)
+	numCols, rows, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return out, err
 	}
@@ -250,7 +194,7 @@ func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
 }
 
 func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error {
-	numCols, rows, err := validateStripeHeader(src)
+	numCols, rows, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
@@ -278,29 +222,6 @@ func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error
 	return nil
 }
 
-// parseStripeColSpans populates spans for numCols columns from an already-validated stripe.
-func parseStripeColSpans(src []byte, numCols int, spans []stripeColSpan) {
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-		nameStart := pos + 2
-		nameEnd := nameStart + nameLen
-		colType := ColType(src[nameEnd])
-		enc := Encoding(src[nameEnd+1])
-		colFlags := src[nameEnd+2]
-		scale := int8(src[nameEnd+3])
-		payloadLen := int(binary.LittleEndian.Uint32(src[nameEnd+4 : nameEnd+8]))
-		payloadStart := nameEnd + 8
-		payloadEnd := payloadStart + payloadLen
-		spans[i] = stripeColSpan{
-			nameStart: nameStart, nameEnd: nameEnd,
-			colType: colType, enc: enc, colFlags: colFlags, scale: scale,
-			payloadStart: payloadStart, payloadEnd: payloadEnd,
-		}
-		pos = payloadEnd
-	}
-}
-
 // VerifiedStripe caches validated VCSB header and column metadata after ONE
 // CRC32C check so multi-predicate evaluation validates each immutable stripe
 // exactly once instead of once per predicate.
@@ -315,7 +236,7 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 	if dst == nil {
 		return ErrInvalidBatch
 	}
-	numCols, rows, err := validateStripeHeader(src)
+	numCols, rows, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
@@ -353,7 +274,7 @@ func (vs *VerifiedStripe) FilterInt64Range(colIdx int, lo, hi int64, hasLo, hasH
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	return filterEncodedInt64RangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+	return vs.cols[colIdx].filterInt64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // FilterFloat64Range evaluates lo <= col <= hi without re-computing CRC32C.
@@ -362,7 +283,7 @@ func (vs *VerifiedStripe) FilterFloat64Range(colIdx int, lo, hi float64, hasLo, 
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	return filterEncodedFloat64RangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+	return vs.cols[colIdx].filterFloat64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // FilterDictEq evaluates col == needle without re-computing CRC32C.
@@ -371,7 +292,7 @@ func (vs *VerifiedStripe) FilterDictEq(colIdx int, needle []byte, dst []uint32, 
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	return filterEncodedDictEqCol(vs.cols[colIdx], needle, dst, sc)
+	return vs.cols[colIdx].filterDictEq(needle, dst, sc)
 }
 
 // FilterDictRange evaluates lo <= col <= hi without re-computing CRC32C.
@@ -380,7 +301,7 @@ func (vs *VerifiedStripe) FilterDictRange(colIdx int, lo, hi []byte, hasLo, hasH
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	return filterEncodedDictRangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+	return vs.cols[colIdx].filterDictRange(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // MatchTextEq evaluates exact text equality without re-computing CRC32C.
@@ -389,17 +310,7 @@ func (vs *VerifiedStripe) MatchTextEq(colIdx int, needle []byte, dst []uint32, s
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	ci := vs.cols[colIdx]
-	if ci.colType != TypeBytes {
-		return dst, false, nil
-	}
-	if ci.rows == 0 || ci.allNull || ci.enc == EncAllNull {
-		return dst, true, nil
-	}
-	if sc == nil {
-		sc = &CompressedOpScratch{}
-	}
-	return matchBytesPayloadEq(&ci, ci.enc, ci.data, ci.rows, needle, dst, sc)
+	return vs.cols[colIdx].matchTextEq(needle, dst, sc)
 }
 
 // MatchTextLikeRange evaluates SQL LIKE / ILIKE over [rowLo, rowHi) without re-computing CRC32C.
@@ -411,23 +322,7 @@ func (vs *VerifiedStripe) MatchTextLikeRange(colIdx int, pattern string, caseIns
 	if colIdx < 0 || colIdx >= len(vs.cols) {
 		return dst, false, ErrBoundsExceeded
 	}
-	ci := vs.cols[colIdx]
-	if ci.colType != TypeBytes {
-		return dst, false, nil
-	}
-	if rowLo < 0 {
-		rowLo = 0
-	}
-	if rowHi > ci.rows {
-		rowHi = ci.rows
-	}
-	if ci.rows == 0 || rowLo >= rowHi || ci.allNull || ci.enc == EncAllNull {
-		return dst, true, nil
-	}
-	if sc == nil {
-		sc = &CompressedOpScratch{}
-	}
-	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+	return vs.cols[colIdx].matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 }
 
 // StripeColEncodings validates the VCSB stripe header and CRC32C once and fills
@@ -439,7 +334,7 @@ func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 	if len(dst) < len(colIdxs) {
 		return ErrBoundsExceeded
 	}
-	numCols, rows, err := validateStripeHeader(src)
+	numCols, rows, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
@@ -476,7 +371,7 @@ func emitValidMaskBits(valid uint64, base uint32, dst []uint32) []uint32 {
 	return dst
 }
 
-func emitNonNullRange(ci *stripeColInfo, start, end int, dst []uint32) []uint32 {
+func (ci *stripeColInfo) emitNonNullRange(start, end int, dst []uint32) []uint32 {
 	if start >= end || (ci != nil && ci.allNull) {
 		return dst
 	}
@@ -506,7 +401,7 @@ func emitNonNullRange(ci *stripeColInfo, start, end int, dst []uint32) []uint32 
 	return dst
 }
 
-func nonNullInRange(ci *stripeColInfo, start, end int) uint64 {
+func (ci *stripeColInfo) nonNullInRange(start, end int) uint64 {
 	if start >= end || (ci != nil && ci.allNull) {
 		return 0
 	}
@@ -533,9 +428,9 @@ func nonNullInRange(ci *stripeColInfo, start, end int) uint64 {
 	return uint64(end-start) - nulls
 }
 
-func emitAllNonNull(ci *stripeColInfo, dst []uint32) []uint32 {
+func (ci *stripeColInfo) emitAllNonNull(dst []uint32) []uint32 {
 	if ci == nil || ci.allNull || ci.rows == 0 {
 		return dst
 	}
-	return emitNonNullRange(ci, 0, ci.rows, dst)
+	return ci.emitNonNullRange(0, ci.rows, dst)
 }

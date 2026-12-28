@@ -12,7 +12,37 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
+
+func TestALPFrameChecksumsAndDeclaredLength(t *testing.T) {
+	for _, n := range []int{0, 1, 32, 128, 513} {
+		end := afmHdrLen + 8*n
+		frame := make([]byte, end+4)
+		for i := afmHdrLen; i < end; i++ {
+			frame[i] = byte(i*37 + 1)
+		}
+		writeAFMHdr(frame, afmModeRaw, 0, 0, uint32(n), 0, uint32(8*n))
+		if binary.LittleEndian.Uint32(frame[20:]) != crc32c.Checksum(frame[:20]) ||
+			binary.LittleEndian.Uint32(frame[end:]) != crc32c.Checksum(frame[afmHdrLen:end]) {
+			t.Fatalf("incorrect CRC32C for %d values", n)
+		}
+		if _, err := OpenALPFrame(frame); err != nil {
+			t.Fatalf("opening %d values failed with %v", n, err)
+		}
+		for _, short := range []int{0, afmHdrLen - 1, len(frame) - 1} {
+			if _, err := OpenALPFrame(frame[:short]); err != ErrALPCorrupt {
+				t.Fatalf("truncation to %d bytes returned %v", short, err)
+			}
+		}
+		// Keep the header checksum valid so the decoder has to check the length.
+		binary.LittleEndian.PutUint32(frame[16:], math.MaxUint32)
+		binary.LittleEndian.PutUint32(frame[20:], crc32c.Checksum(frame[:20]))
+		if _, err := OpenALPFrame(frame); err != ErrALPCorrupt {
+			t.Fatalf("oversized body length returned %v", err)
+		}
+	}
+}
 
 func TestALPNoUnsafeNoGoroutines(t *testing.T) {
 	data, err := os.ReadFile("alp_markov.go")
@@ -102,7 +132,7 @@ func TestALPRoundtripBitExactAndFailClosed(t *testing.T) {
 
 	for name, vals := range datasets {
 		framed := MarshalALPInto(nil, vals)
-		maxAllowed := len(vals)*8 + afmHdrLen + afmCRCLen
+		maxAllowed := len(vals)*8 + afmHdrLen + frameCRCLen
 		if len(framed) > maxAllowed {
 			t.Fatalf("%s: MDL expansion framed=%d > maxAllowed=%d", name, len(framed), maxAllowed)
 		}
@@ -203,7 +233,7 @@ func TestALPZeroAllocsWarm(t *testing.T) {
 func TestALPFailClosedMalformedALPBody(t *testing.T) {
 	makeFrame := func(subMode, flags, forWidth uint8, count uint32, data []byte) []byte {
 		bodyLen := 15 + len(data)
-		out := make([]byte, afmHdrLen+bodyLen+afmCRCLen)
+		out := make([]byte, afmHdrLen+bodyLen+frameCRCLen)
 		body := out[afmHdrLen : afmHdrLen+bodyLen]
 		body[0] = subMode
 		body[1] = flags
@@ -232,7 +262,7 @@ func TestALPFailClosedMalformedALPBody(t *testing.T) {
 			t.Fatalf("%s: OpenALPFrame accepted malformed AFM1 frame", tc.name)
 		}
 		var af ALPFrame
-		if err := openALPFrameValue(&af, tc.frame); err == nil {
+		if err := af.open(tc.frame); err == nil {
 			t.Fatalf("%s: openALPFrameValue accepted malformed AFM1 frame", tc.name)
 		}
 	}

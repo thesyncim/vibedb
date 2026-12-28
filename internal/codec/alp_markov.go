@@ -3,7 +3,6 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
@@ -19,7 +18,6 @@ const (
 	ALPVersion uint8 = 1
 
 	afmHdrLen = 24
-	afmCRCLen = 4
 
 	afmModeRaw           uint8 = 0
 	afmModeConst         uint8 = 1
@@ -135,20 +133,13 @@ var alpEncodePool = sync.Pool{
 	New: func() any { return &alpEncodeScratch{} },
 }
 
-func growU64(s []uint64, n int) []uint64 {
-	if cap(s) < n {
-		return make([]uint64, n)
-	}
-	return s[:n]
-}
-
 // MarshalALPInto encodes vals into a bit-exact, Castagnoli CRC32C-protected
 // AFM1 frame appended to dst[:0]. Strict MDL selection guarantees the output
 // never exceeds raw (8*len(vals) + 28 bytes).
 func MarshalALPInto(dst []byte, vals []float64) []byte {
 	n := len(vals)
 	if n == 0 {
-		out := growBytes(dst, afmHdrLen+afmCRCLen)
+		out := growBytes(dst, afmHdrLen+frameCRCLen)
 		writeAFMHdr(out, afmModeRaw, 0, 0, 0, 0, 0)
 		return out
 	}
@@ -163,7 +154,7 @@ func MarshalALPInto(dst []byte, vals []float64) []byte {
 		}
 	}
 	if allConst {
-		out := growBytes(dst, afmHdrLen+8+afmCRCLen)
+		out := growBytes(dst, afmHdrLen+8+frameCRCLen)
 		binary.LittleEndian.PutUint64(out[afmHdrLen:], b0)
 		writeAFMHdr(out, afmModeConst, 0, 0, uint32(n), 0, 8)
 		return out
@@ -222,7 +213,7 @@ func marshalALPWithScratchInto(dst []byte, vals []float64, sc *alpEncodeScratch)
 	}
 	sc.bestBody = bestBody
 
-	out := growBytes(dst, afmHdrLen+len(bestBody)+afmCRCLen)
+	out := growBytes(dst, afmHdrLen+len(bestBody)+frameCRCLen)
 	copy(out[afmHdrLen:], bestBody)
 	writeAFMHdr(out, bestMode, bestExp, bestFac, uint32(n), bestPatches, uint32(len(bestBody)))
 	return out
@@ -282,8 +273,8 @@ func tryEncodeALP(vals []float64, sc *alpEncodeScratch) ([]byte, uint8, uint8, u
 	haveBest := false
 	var bestExp, bestFac uint8
 	var bestPatches uint32
-	encs := growInt64(sc.encs, n)
-	deltas := growInt64(sc.deltas, n)
+	encs := resizeScratch(sc.encs, n)
+	deltas := resizeScratch(sc.deltas, n)
 	sc.encs = encs
 	sc.deltas = deltas
 	patchIdx := sc.patchIdx[:0]
@@ -397,7 +388,7 @@ func encodeALPIntStream(src []int64, subMode uint8, sc *alpEncodeScratch) []byte
 	bpLen := int(packedByteLen(uint64(n), bw))
 	bestFlags := uint8(0x01)
 	bestWidth := bw
-	deltasU := growU64(sc.deltasU, n)
+	deltasU := resizeScratch(sc.deltasU, n)
 	for i, v := range src {
 		deltasU[i] = uint64(v) - uint64(mn)
 	}
@@ -444,27 +435,23 @@ func writeAFMHdr(out []byte, mode, exp, fac uint8, count, patches, bodyLen uint3
 	binary.LittleEndian.PutUint32(out[8:12], count)
 	binary.LittleEndian.PutUint32(out[12:16], patches)
 	binary.LittleEndian.PutUint32(out[16:20], bodyLen)
-	binary.LittleEndian.PutUint32(out[20:24], crc32.Checksum(out[:20], shredCRCTable))
-	binary.LittleEndian.PutUint32(out[afmHdrLen+int(bodyLen):], crc32.Checksum(out[afmHdrLen:afmHdrLen+int(bodyLen)], shredCRCTable))
+	putFrameCRCs(out, afmHdrLen)
 }
 
 // OpenALPFrame strictly validates an AFM1 frame (magic, version, header/body
 // Castagnoli CRC32C, bounds) and returns an immutable read view.
 func OpenALPFrame(data []byte) (*ALPFrame, error) {
 	f := &ALPFrame{}
-	if err := openALPFrameValue(f, data); err != nil {
+	if err := f.open(data); err != nil {
 		return nil, err
 	}
 	return f, nil
 }
 
-// openALPFrameValue validates an AFM1 frame into a caller-provided ALPFrame
+// open validates an AFM1 frame into a caller-provided ALPFrame
 // value so CTR1 -> AFM1 warm decoding performs zero heap allocations.
-func openALPFrameValue(f *ALPFrame, data []byte) error {
-	if f == nil || len(data) < afmHdrLen+afmCRCLen || string(data[:4]) != ALPMagic || data[4] != ALPVersion {
-		return ErrALPCorrupt
-	}
-	if crc32.Checksum(data[:20], shredCRCTable) != binary.LittleEndian.Uint32(data[20:24]) {
+func (f *ALPFrame) open(data []byte) error {
+	if f == nil || !validFrameHeader(data, ALPMagic, ALPVersion, afmHdrLen) {
 		return ErrALPCorrupt
 	}
 	mode, exp, fac := data[5], data[6], data[7]
@@ -474,11 +461,8 @@ func openALPFrameValue(f *ALPFrame, data []byte) error {
 	if mode > afmModeALP || exp > alpMaxExp || fac > exp || patchCount > count {
 		return ErrALPCorrupt
 	}
-	if uint64(afmHdrLen)+uint64(bodyLen)+uint64(afmCRCLen) != uint64(len(data)) {
-		return ErrALPCorrupt
-	}
-	body := data[afmHdrLen : afmHdrLen+int(bodyLen)]
-	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[afmHdrLen+int(bodyLen):]) {
+	body, ok := checkedFrameBody(data, afmHdrLen, bodyLen)
+	if !ok {
 		return ErrALPCorrupt
 	}
 	*f = ALPFrame{body: body, mode: mode, exp: exp, fac: fac, count: count, patchCount: patchCount}
@@ -536,7 +520,7 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 		sc = &ALPDecodeScratch{}
 	}
 	n := int(f.count)
-	out := growFloat64(dst, n)
+	out := resizeScratch(dst, n)
 	if n == 0 {
 		return out, nil
 	}

@@ -41,13 +41,13 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		return ErrBounds
 	}
 	p := &cp.vp.Program
-	if err := CheckBounds(p, in); err != nil {
+	if err := p.CheckBounds(in); err != nil {
 		return err
 	}
 	if p.Sink == SinkTopKF64 {
-		return evalTopKF64Fast(p, in, res)
+		return p.evalTopKF64Fast(in, res)
 	}
-	if evalFallbackFastNoNull(p, in, res) {
+	if p.evalFallbackFastNoNull(in, res) {
 		return nil
 	}
 	return EvalInterpreted(p, in, res)

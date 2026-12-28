@@ -84,10 +84,7 @@ func EmitAMD64Packed(pl packedPlan) ([]byte, error) {
 		a.storeDisp32(x64RDI, rCnt, offPOutCnt)
 		a.patchRel32(earlyRet, len(a.b))
 		a.emit(0xC3)
-		if err := VerifyAMD64PackedCode(a.b); err != nil {
-			return nil, err
-		}
-		return a.b, nil
+		return a.finalize(VerifyAMD64PackedCode, "")
 	}
 
 	useAVX2 := pl.sink == SinkCount && (pl.kind == packedEq || pl.kind == packedRange)
@@ -254,10 +251,7 @@ func EmitAMD64Packed(pl packedPlan) ([]byte, error) {
 	}
 	a.emit(0xC3)
 
-	if err := VerifyAMD64PackedCode(a.b); err != nil {
-		return nil, err
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64PackedCode, "")
 }
 
 // VerifyAMD64PackedCode statically validates packed AVX2 code streams before W^X mapping.

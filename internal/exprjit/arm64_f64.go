@@ -66,7 +66,7 @@ func (a *a64Asm) neonFcmge2D(vd, vn, vm uint32) {
 // EmitARM64F64 compiles any verified int64 + float64 + OpBitsetLookup program
 // using ARM64 scalar FP (D0..D2) and spill slots in args.Spill with exact
 // IEEE-754 (NaN, -0.0, ±Inf, subnormals) and SQL 3VL NULL semantics.
-func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitARM64F64() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
@@ -753,7 +753,7 @@ func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 
 // EligibleForARM64F64NEON reports whether vp can execute on the 2-wide float64
 // NEON fast path (V0..V7 only, zero spills).
-func EligibleForARM64F64NEON(vp *VerifiedProgram) bool {
+func (vp *VerifiedProgram) EligibleForARM64F64NEON() bool {
 	if vp == nil {
 		return false
 	}
@@ -785,8 +785,8 @@ func EligibleForARM64F64NEON(vp *VerifiedProgram) bool {
 // EmitARM64F64NEON compiles an eligible NOT-NULL float64 program to a 4-row
 // unrolled (2 x 2-wide) ARM64 NEON loop (V0..V7 only, zero spills) with a
 // scalar tail for trailing 0..3 rows.
-func EmitARM64F64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
-	if !EligibleForARM64F64NEON(vp) {
+func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
+	if !vp.EligibleForARM64F64NEON() {
 		return nil, nil, ErrUnsupported
 	}
 	p := &vp.Program

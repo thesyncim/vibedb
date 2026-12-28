@@ -71,7 +71,7 @@ type dictLikeView struct {
 	constI64   int64
 }
 
-func parseDictLikeMeta(ci *stripeColInfo, offsBuf []uint32) (dictLikeView, []uint32, bool, error) {
+func (ci *stripeColInfo) parseDictLikeMeta(offsBuf []uint32) (dictLikeView, []uint32, bool, error) {
 	var dv dictLikeView
 	dv.enc = ci.enc
 	dv.colType = ci.colType
@@ -222,12 +222,12 @@ func BuildEncodedDictCodeMap(
 		sc = &CompressedOpScratch{}
 	}
 
-	bv, bOffs, okB, err := parseDictLikeMeta(&bci, sc.dictOffs)
+	bv, bOffs, okB, err := bci.parseDictLikeMeta(sc.dictOffs)
 	sc.dictOffs = bOffs
 	if err != nil || !okB {
 		return okB, err
 	}
-	pv, pOffs, okP, err := parseDictLikeMeta(&pci, sc.dictOffsB)
+	pv, pOffs, okP, err := pci.parseDictLikeMeta(sc.dictOffsB)
 	sc.dictOffsB = pOffs
 	if err != nil || !okP {
 		return okP, err
@@ -319,7 +319,7 @@ type JoinPair struct {
 
 // buildDictJoinCSR constructs a CSR posting list of non-null build row indices
 // keyed by dictionary code inside sc.{joinCounts,joinOffsets,joinCursor,joinRows}.
-func buildDictJoinCSR(bci *stripeColInfo, bv *dictLikeView, sc *CompressedOpScratch) error {
+func (bci *stripeColInfo) buildDictJoinCSR(bv *dictLikeView, sc *CompressedOpScratch) error {
 	bCount := bv.dictCount
 	sc.joinCounts = growScratch(sc.joinCounts, bCount)
 	clear(sc.joinCounts)
@@ -329,7 +329,7 @@ func buildDictJoinCSR(bci *stripeColInfo, bv *dictLikeView, sc *CompressedOpScra
 	var bCodes []uint32
 	switch bv.enc {
 	case EncConst:
-		sc.joinCounts[0] = uint32(nonNullInRange(bci, 0, bci.rows))
+		sc.joinCounts[0] = uint32(bci.nonNullInRange(0, bci.rows))
 	case EncRLE:
 		row := 0
 		off := 0
@@ -340,7 +340,7 @@ func buildDictJoinCSR(bci *stripeColInfo, bv *dictLikeView, sc *CompressedOpScra
 			if runLen == 0 || row+runLen > bci.rows || bc >= uint32(bCount) {
 				return ErrCorruptStream
 			}
-			sc.joinCounts[bc] += uint32(nonNullInRange(bci, row, row+runLen))
+			sc.joinCounts[bc] += uint32(bci.nonNullInRange(row, row+runLen))
 			row += runLen
 		}
 		if row != bci.rows {
@@ -392,7 +392,7 @@ func buildDictJoinCSR(bci *stripeColInfo, bv *dictLikeView, sc *CompressedOpScra
 
 	switch bv.enc {
 	case EncConst:
-		sc.joinRows = emitAllNonNull(bci, sc.joinRows[:0])
+		sc.joinRows = bci.emitAllNonNull(sc.joinRows[:0])
 		sc.joinCursor[0] = uint32(len(sc.joinRows))
 	case EncRLE:
 		row := 0
@@ -452,7 +452,7 @@ func buildDictJoinCSR(bci *stripeColInfo, bv *dictLikeView, sc *CompressedOpScra
 	return nil
 }
 
-func emitSemiAntiPairsRange(pci *stripeColInfo, start, end int, dst []JoinPair) []JoinPair {
+func (pci *stripeColInfo) emitSemiAntiPairsRange(start, end int, dst []JoinPair) []JoinPair {
 	if start >= end || pci.allNull {
 		return dst
 	}
@@ -484,8 +484,7 @@ func emitSemiAntiPairsRange(pci *stripeColInfo, start, end int, dst []JoinPair) 
 
 // joinSemiAntiDictBW8 probes 8-bit packed dictionary codes directly against
 // probeMatched without unpacking codes or issuing per-row null reads.
-func joinSemiAntiDictBW8(
-	pci *stripeColInfo,
+func (pci *stripeColInfo) joinSemiAntiDictBW8(
 	packed []byte,
 	dictCount int,
 	probeMatched []uint64,
@@ -589,7 +588,7 @@ func JoinEncodedDictStripes(
 		return dst, true, nil
 	}
 
-	pv, pOffs, okP, err := parseDictLikeMeta(&pci, sc.dictOffsB)
+	pv, pOffs, okP, err := pci.parseDictLikeMeta(sc.dictOffsB)
 	sc.dictOffsB = pOffs
 	if err != nil || !okP {
 		return dst, okP, err
@@ -610,7 +609,7 @@ func JoinEncodedDictStripes(
 		case EncConst:
 			matched := (codeMap.ProbeMatched[0] & 1) != 0
 			if matched == wantMatch {
-				dst = emitSemiAntiPairsRange(&pci, 0, pci.rows, dst)
+				dst = pci.emitSemiAntiPairsRange(0, pci.rows, dst)
 			}
 			return dst, true, nil
 		case EncRLE:
@@ -625,7 +624,7 @@ func JoinEncodedDictStripes(
 				}
 				matched := (codeMap.ProbeMatched[pc>>6]>>(pc&63))&1 != 0
 				if matched == wantMatch {
-					dst = emitSemiAntiPairsRange(&pci, row, row+runLen, dst)
+					dst = pci.emitSemiAntiPairsRange(row, row+runLen, dst)
 				}
 				row += runLen
 			}
@@ -636,7 +635,7 @@ func JoinEncodedDictStripes(
 		default: // EncDict
 			pBW, pPacked := pv.dictPacked()
 			if pBW == 8 {
-				dst, err = joinSemiAntiDictBW8(&pci, pPacked, pv.dictCount, codeMap.ProbeMatched, wantMatch, dst)
+				dst, err = pci.joinSemiAntiDictBW8(pPacked, pv.dictCount, codeMap.ProbeMatched, wantMatch, dst)
 				return dst, true, err
 			}
 			pCodes := sc.ensureU32b(pci.rows)
@@ -689,7 +688,7 @@ func JoinEncodedDictStripes(
 	if bci.rows == 0 || bci.allNull || codeMap.MatchedCount == 0 {
 		return dst, true, nil
 	}
-	bv, bOffs, okB, err := parseDictLikeMeta(&bci, sc.dictOffs)
+	bv, bOffs, okB, err := bci.parseDictLikeMeta(sc.dictOffs)
 	sc.dictOffs = bOffs
 	if err != nil || !okB {
 		return dst, okB, err
@@ -698,7 +697,7 @@ func JoinEncodedDictStripes(
 		return dst, false, ErrInvalidBatch
 	}
 
-	if err := buildDictJoinCSR(&bci, &bv, sc); err != nil {
+	if err := bci.buildDictJoinCSR(&bv, sc); err != nil {
 		return dst, false, err
 	}
 
@@ -814,12 +813,12 @@ func ProbeEncodedDictSelected(
 	if bci.colType != pci.colType || bci.rows == 0 || pci.rows == 0 || bci.allNull || pci.allNull {
 		return dst, true, nil
 	}
-	bv, bOffs, bOK, err := parseDictLikeMeta(&bci, sc.dictOffs)
+	bv, bOffs, bOK, err := bci.parseDictLikeMeta(sc.dictOffs)
 	sc.dictOffs = bOffs
 	if err != nil {
 		return dst, false, err
 	}
-	pv, pOffs, pOK, err := parseDictLikeMeta(&pci, sc.dictOffsB)
+	pv, pOffs, pOK, err := pci.parseDictLikeMeta(sc.dictOffsB)
 	sc.dictOffsB = pOffs
 	if err != nil {
 		return dst, false, err
@@ -831,7 +830,7 @@ func ProbeEncodedDictSelected(
 		return dst, false, nil
 	}
 
-	if err := buildDictJoinCSR(&bci, &bv, sc); err != nil {
+	if err := bci.buildDictJoinCSR(&bv, sc); err != nil {
 		return dst, false, err
 	}
 
@@ -1017,7 +1016,7 @@ func joinSmallDimToEncodedFact(
 	if pci.rows == 0 || pci.allNull || pci.enc == EncAllNull {
 		return dst, true, nil
 	}
-	pv, pOffs, pOK, err := parseDictLikeMeta(&pci, sc.dictOffs)
+	pv, pOffs, pOK, err := pci.parseDictLikeMeta(sc.dictOffs)
 	sc.dictOffs = pOffs
 	if err != nil {
 		return dst, false, err
@@ -1237,11 +1236,11 @@ func FilterEncodedDictEq(
 	if err != nil {
 		return dst, false, err
 	}
-	return filterEncodedDictEqCol(ci, needle, dst, sc)
+	return ci.filterDictEq(needle, dst, sc)
 }
 
-func filterEncodedDictEqCol(
-	ci stripeColInfo, needle []byte, dst []uint32, sc *CompressedOpScratch,
+func (ci *stripeColInfo) filterDictEq(
+	needle []byte, dst []uint32, sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
@@ -1257,7 +1256,7 @@ func filterEncodedDictEqCol(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return matchBytesEqSimple(&ci, ci.enc, ci.data, ci.rows, needle, dst, sc)
+	return ci.matchBytesEqSimple(needle, dst, sc)
 }
 
 // FilterEncodedDictRange finds all non-null rows with lo <= val <= hi (respecting hasLo/hasHi)
@@ -1270,11 +1269,11 @@ func FilterEncodedDictRange(
 	if err != nil {
 		return dst, false, err
 	}
-	return filterEncodedDictRangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+	return ci.filterDictRange(lo, hi, hasLo, hasHi, dst, sc)
 }
 
-func filterEncodedDictRangeCol(
-	ci stripeColInfo, lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch,
+func (ci *stripeColInfo) filterDictRange(
+	lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
@@ -1286,7 +1285,7 @@ func filterEncodedDictRangeCol(
 		return dst, true, nil
 	}
 	if !hasLo && !hasHi {
-		return emitAllNonNull(&ci, dst), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1302,7 +1301,7 @@ func filterEncodedDictRangeCol(
 		}
 		val := ci.data[4:]
 		if (!hasLo || bytes.Compare(val, lo) >= 0) && (!hasHi || bytes.Compare(val, hi) <= 0) {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		return dst, true, nil
 
@@ -1326,7 +1325,7 @@ func filterEncodedDictRangeCol(
 			return dst, true, nil
 		}
 		if matchCount == dc {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		row := 0
 		off := 0
@@ -1338,7 +1337,7 @@ func filterEncodedDictRangeCol(
 				return dst, false, ErrCorruptStream
 			}
 			if (sc.matchBits[code>>6]>>(code&63))&1 != 0 {
-				dst = emitNonNullRange(&ci, row, row+runLen, dst)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -1365,16 +1364,16 @@ func filterEncodedDictRangeCol(
 			return dst, true, nil
 		}
 		if codeLo == 0 && codeHi == v.dictCount-1 {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		loU := uint32(codeLo)
 		hiU := uint32(codeHi)
-		if swarDst, handled, err := swarFilterPacked(&ci, v.packed, ci.rows, v.bw, loU, hiU, uint32(v.dictCount-1), dst); handled {
+		if swarDst, handled, err := ci.swarFilterPacked(v.packed, ci.rows, v.bw, loU, hiU, uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
 		codes := sc.ensureU32(ci.rows)
 		unpackUint32(codes, v.packed, v.bw)
-		dst, err = filterCodesRangeU32(&ci, codes, ci.rows, v.dictCount, loU, hiU, dst)
+		dst, err = ci.filterCodesRangeU32(codes, ci.rows, v.dictCount, loU, hiU, dst)
 		return dst, true, err
 
 	default:
@@ -1410,5 +1409,5 @@ func FilterEncodedDictLike(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return matchBytesLikeRangeSimple(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, 0, ci.rows, dst, sc)
+	return ci.matchBytesLikeRangeSimple(pattern, caseInsensitive, 0, ci.rows, dst, sc)
 }

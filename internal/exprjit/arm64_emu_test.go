@@ -677,15 +677,15 @@ func TestARM64EmulatorSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wScalar, _, err := EmitARM64(vp)
+	wScalar, _, err := vp.EmitARM64()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wNoNull, _, err := EmitARM64NoNull(vp)
+	wNoNull, _, err := vp.EmitARM64NoNull()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wNeon, _, err := EmitARM64NEON(vp)
+	wNeon, _, err := vp.EmitARM64NEON()
 	if err != nil {
 		t.Fatal(err)
 	}

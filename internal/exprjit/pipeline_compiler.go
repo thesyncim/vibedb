@@ -271,13 +271,13 @@ func (cp *CompiledPipeline) evalStage(in *EvalInput, res *EvalResult) error {
 		return cp.compiled.Eval(in, res)
 	}
 	p := &cp.vp.Program
-	if err := CheckBounds(p, in); err != nil {
+	if err := p.CheckBounds(in); err != nil {
 		return err
 	}
 	if p.Sink == SinkTopKF64 {
-		return evalTopKF64Fast(p, in, res)
+		return p.evalTopKF64Fast(in, res)
 	}
-	if evalFallbackFastNoNull(p, in, res) {
+	if p.evalFallbackFastNoNull(in, res) {
 		return nil
 	}
 	return EvalInterpreted(p, in, res)

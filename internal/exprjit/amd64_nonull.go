@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"fmt"
 	"math"
 )
 
@@ -12,7 +11,7 @@ import (
 // {RAX, RCX, RDX, RSI, RDI, R8..R11}.
 //
 // Forbidden (never read or written): RBX, RSP, RBP, R12, R13, R14(g), R15(zero).
-func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
+func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
@@ -664,8 +663,5 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 	a.patchRel32(earlyRet, len(a.b))
 	a.emit(0xC3) // RET
 
-	if err := VerifyAMD64Code(a.b); err != nil {
-		return nil, fmt.Errorf("%w: %v", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64Code, "amd64-nonull")
 }

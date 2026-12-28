@@ -1,7 +1,5 @@
 package exprjit
 
-import "fmt"
-
 const vexPPF2 uint8 = 3
 
 // VEX3 FP helpers (strictly XMM0..XMM7 / YMM0..YMM7).
@@ -98,7 +96,7 @@ func x64F64CmpPred(op Op) uint8 {
 
 // EmitAMD64F64 compiles any verified int64 + float64 + OpBitsetLookup program
 // using scalar VEX3 FP (XMM0..XMM1) and mandatory VZEROUPPER before RET.
-func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
+func (vp *VerifiedProgram) EmitAMD64F64() ([]byte, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
@@ -825,15 +823,12 @@ func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
 	a.vzeroupper()
 	a.emit(0xC3)
 
-	if err := VerifyAMD64Code(a.b); err != nil {
-		return nil, fmt.Errorf("%w (amd64-f64, bytes=%d)", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64Code, "amd64-f64")
 }
 
 // EligibleForAMD64F64AVX2 reports whether vp can execute on the 4-wide float64
 // AVX2 fast path (YMM0..YMM7 only, zero spills).
-func EligibleForAMD64F64AVX2(vp *VerifiedProgram) bool {
+func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
 	if vp == nil {
 		return false
 	}
@@ -858,8 +853,8 @@ func EligibleForAMD64F64AVX2(vp *VerifiedProgram) bool {
 // EmitAMD64F64AVX2 compiles an eligible NOT-NULL float64 program to 4-wide
 // AVX2 (YMM0..YMM4 = nodes, YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt) with
 // a 1-row scalar tail and mandatory VZEROUPPER before RET.
-func EmitAMD64F64AVX2(vp *VerifiedProgram) ([]byte, error) {
-	if !EligibleForAMD64F64AVX2(vp) {
+func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
+	if !vp.EligibleForAMD64F64AVX2() {
 		return nil, ErrUnsupported
 	}
 	p := &vp.Program
@@ -1054,8 +1049,5 @@ func EmitAMD64F64AVX2(vp *VerifiedProgram) ([]byte, error) {
 	a.vzeroupper()
 	a.emit(0xC3)
 
-	if err := VerifyAMD64Code(a.b); err != nil {
-		return nil, fmt.Errorf("%w (amd64-f64-avx2, bytes=%d)", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64Code, "amd64-f64-avx2")
 }

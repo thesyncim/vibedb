@@ -92,7 +92,7 @@ func makeMixedRows(n int) [][]byte {
 func verifyRoundtrip(t *testing.T, name string, rows [][]byte) *ShredFrame {
 	t.Helper()
 	framed := MarshalShredInto(nil, rows)
-	var rawSize uint64 = shredHdrLen + shredCRCLen + uint64(len(rows)+1)*4
+	var rawSize uint64 = shredHdrLen + frameCRCLen + uint64(len(rows)+1)*4
 	for _, r := range rows {
 		rawSize += uint64(len(r))
 	}
@@ -195,16 +195,16 @@ func TestShredZeroAllocsWarm(t *testing.T) {
 	}
 }
 
-func TestOpenShredFrameIntoZeroAllocs(t *testing.T) {
+func TestShredFrameOpenZeroAllocs(t *testing.T) {
 	rows := makeAPIPathRows(256)
 	framed := MarshalShredInto(nil, rows)
 	var sf ShredFrame
 	var buf []byte
-	if err := OpenShredFrameInto(&sf, framed); err != nil {
-		t.Fatalf("OpenShredFrameInto: %v", err)
+	if err := sf.Open(framed); err != nil {
+		t.Fatalf("ShredFrame.Open: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(50, func() {
-		if err := OpenShredFrameInto(&sf, framed); err != nil {
+		if err := sf.Open(framed); err != nil {
 			t.Fatal(err)
 		}
 		var err error
@@ -213,7 +213,7 @@ func TestOpenShredFrameIntoZeroAllocs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("OpenShredFrameInto+DecodeAtInto warm allocs=%.2f, want 0.00", allocs)
+		t.Fatalf("ShredFrame.Open+DecodeAtInto warm allocs=%.2f, want 0.00", allocs)
 	}
 	if openAllocs := testing.AllocsPerRun(50, func() {
 		of, err := OpenShredFrame(framed)

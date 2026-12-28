@@ -3,7 +3,6 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 )
 
 const (
@@ -13,7 +12,6 @@ const (
 	HexPackVersion uint8 = 1
 
 	hxpHdrLen = 28
-	hxpCRCLen = 4
 
 	hxpFlagUpper    uint8 = 1 << 0
 	hxpFlagFixedLen uint8 = 1 << 1
@@ -158,7 +156,7 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 	}
 	dataBytes := (totalNibbles + 1) / 2
 	bodyLen := offsBytes + dataBytes
-	total := uint64(hxpHdrLen) + bodyLen + uint64(hxpCRCLen)
+	total := uint64(hxpHdrLen) + bodyLen + uint64(frameCRCLen)
 	if total >= uint64(rawBytes) {
 		return dst[:0], false
 	}
@@ -206,8 +204,7 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 	binary.LittleEndian.PutUint32(out[8:12], uint32(n))
 	binary.LittleEndian.PutUint64(out[12:20], dashMask)
 	binary.LittleEndian.PutUint32(out[20:24], uint32(bodyLen))
-	binary.LittleEndian.PutUint32(out[24:28], crc32.Checksum(out[:24], shredCRCTable))
-	binary.LittleEndian.PutUint32(out[hxpHdrLen+int(bodyLen):], crc32.Checksum(body, shredCRCTable))
+	putFrameCRCs(out, hxpHdrLen)
 	return out, true
 }
 
@@ -215,22 +212,16 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 // Castagnoli CRC32C, bounds) and returns an immutable read view.
 func OpenHexPack(data []byte) (*HexPackFrame, error) {
 	h := &HexPackFrame{}
-	if err := OpenHexPackInto(h, data); err != nil {
+	if err := h.Open(data); err != nil {
 		return nil, err
 	}
 	return h, nil
 }
 
-// OpenHexPackInto strictly validates an HXP1 frame and populates dst with zero
+// Open strictly validates an HXP1 frame and populates dst with zero
 // heap allocations.
-func OpenHexPackInto(dst *HexPackFrame, data []byte) error {
-	if dst == nil || len(data) < hxpHdrLen+hxpCRCLen {
-		return ErrHexPackCorrupt
-	}
-	if string(data[:4]) != HexPackMagic || data[4] != HexPackVersion {
-		return ErrHexPackCorrupt
-	}
-	if crc32.Checksum(data[:24], shredCRCTable) != binary.LittleEndian.Uint32(data[24:28]) {
+func (dst *HexPackFrame) Open(data []byte) error {
+	if dst == nil || !validFrameHeader(data, HexPackMagic, HexPackVersion, hxpHdrLen) {
 		return ErrHexPackCorrupt
 	}
 	flags := data[5]
@@ -241,11 +232,8 @@ func OpenHexPackInto(dst *HexPackFrame, data []byte) error {
 	rowCount := binary.LittleEndian.Uint32(data[8:12])
 	dashMask := binary.LittleEndian.Uint64(data[12:20])
 	bodyLen := binary.LittleEndian.Uint32(data[20:24])
-	if uint64(hxpHdrLen)+uint64(bodyLen)+uint64(hxpCRCLen) != uint64(len(data)) {
-		return ErrHexPackCorrupt
-	}
-	body := data[hxpHdrLen : hxpHdrLen+int(bodyLen)]
-	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[hxpHdrLen+int(bodyLen):]) {
+	body, ok := checkedFrameBody(data, hxpHdrLen, bodyLen)
+	if !ok {
 		return ErrHexPackCorrupt
 	}
 	*dst = HexPackFrame{

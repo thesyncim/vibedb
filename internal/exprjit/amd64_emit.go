@@ -47,6 +47,16 @@ func modrm(mod, reg, rm uint8) byte {
 	return (mod << 6) | ((reg & 7) << 3) | (rm & 7)
 }
 
+func (a *x64Asm) finalize(verify func([]byte) error, label string) ([]byte, error) {
+	if err := verify(a.b); err != nil {
+		if label == "" {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w (%s, bytes=%d)", err, label, len(a.b))
+	}
+	return a.b, nil
+}
+
 func (a *x64Asm) emit(xs ...byte)  { a.b = append(a.b, xs...) }
 func (a *x64Asm) emitU32(v uint32) { a.b = binary.LittleEndian.AppendUint32(a.b, v) }
 func (a *x64Asm) emitU64(v uint64) { a.b = binary.LittleEndian.AppendUint64(a.b, v) }
@@ -187,7 +197,7 @@ func (a *x64Asm) patchRel32(dispPos, target int) {
 // EmitAMD64 compiles a statically verified Program into verified AMD64 machine code.
 // Uses spill slots inside args.Spill for node values and R10/R11 for 3VL null masks
 // so every verified DAG up to MaxOps=128 executes cleanly within caller-saved regs.
-func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
+func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
@@ -795,8 +805,5 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 	a.patchRel32(earlyRet, len(a.b))
 	a.emit(0xC3) // RET
 
-	if err := VerifyAMD64Code(a.b); err != nil {
-		return nil, fmt.Errorf("%w: %v", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64Code, "amd64")
 }

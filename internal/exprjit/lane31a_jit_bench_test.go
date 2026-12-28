@@ -51,7 +51,7 @@ func TestLane31AARM64NEONExpandedOps(t *testing.T) {
 		if !EligibleForARM64NEON(vp) {
 			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
 		}
-		words, _, err := EmitARM64NEON(vp)
+		words, _, err := vp.EmitARM64NEON()
 		if err != nil {
 			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
 		}
@@ -116,10 +116,10 @@ func TestLane31AARM64F64NEONExpandedOps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", tc.name, err)
 		}
-		if !EligibleForARM64F64NEON(vp) {
+		if !vp.EligibleForARM64F64NEON() {
 			t.Fatalf("%s expected EligibleForARM64F64NEON", tc.name)
 		}
-		words, _, err := EmitARM64F64NEON(vp)
+		words, _, err := vp.EmitARM64F64NEON()
 		if err != nil {
 			t.Fatalf("%s EmitARM64F64NEON: %v", tc.name, err)
 		}
@@ -244,7 +244,7 @@ func TestLane31AFusedConjunctsAndNoNullProjectBitmask(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", tc.name, err)
 		}
-		if _, _, err := EmitARM64NoNull(vp); err != nil {
+		if _, _, err := vp.EmitARM64NoNull(); err != nil {
 			t.Fatalf("%s EmitARM64NoNull: %v", tc.name, err)
 		}
 		cp, err := cache.Compile(tc.p)
@@ -329,7 +329,7 @@ func TestLane31AOptimizeRangeAndStrengthReduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pDivOpt, status := PartialEval(vpDiv, []ColRange{{Min: 0, Max: 1000, HasNulls: true}})
+	pDivOpt, status := vpDiv.PartialEval([]ColRange{{Min: 0, Max: 1000, HasNulls: true}})
 	if status != BlockAllMatch {
 		t.Fatalf("expected BlockAllMatch, got %v", status)
 	}
@@ -344,7 +344,7 @@ func TestLane31AOptimizeRangeAndStrengthReduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pModOpt, _ := PartialEval(vpMod, []ColRange{{Min: 0, Max: 1000, HasNulls: false}})
+	pModOpt, _ := vpMod.PartialEval([]ColRange{{Min: 0, Max: 1000, HasNulls: false}})
 	if pModOpt.Nodes[pModOpt.ValueNode].Op != OpBitAnd {
 		t.Fatalf("expected OpBitAnd, got %v", pModOpt.Nodes[pModOpt.ValueNode].Op)
 	}
@@ -358,7 +358,7 @@ func TestLane31AOptimizeRangeAndStrengthReduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, stImp := PartialEval(vpImp, []ColRange{{Min: 0, Max: 1000, HasNulls: true}})
+	_, stImp := vpImp.PartialEval([]ColRange{{Min: 0, Max: 1000, HasNulls: true}})
 	if stImp != BlockSkip {
 		t.Fatalf("expected BlockSkip for x > 100 AND x < 50, got %v", stImp)
 	}

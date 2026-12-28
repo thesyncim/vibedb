@@ -196,18 +196,18 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 			t.Fatalf("iter %d VerifyIR: %v", iter, err)
 		}
 		// Ensure both ARM64 (nullable + NOT-NULL + NEON) and AMD64 emitters + verifiers accept every valid program.
-		if _, _, err := EmitARM64(vp); err != nil {
+		if _, _, err := vp.EmitARM64(); err != nil {
 			t.Fatalf("iter %d EmitARM64: %v", iter, err)
 		}
-		if _, _, err := EmitARM64NoNull(vp); err != nil {
+		if _, _, err := vp.EmitARM64NoNull(); err != nil {
 			t.Fatalf("iter %d EmitARM64NoNull: %v", iter, err)
 		}
 		if EligibleForARM64NEON(vp) {
-			if _, _, err := EmitARM64NEON(vp); err != nil {
+			if _, _, err := vp.EmitARM64NEON(); err != nil {
 				t.Fatalf("iter %d EmitARM64NEON: %v", iter, err)
 			}
 		}
-		if _, err := EmitAMD64(vp); err != nil {
+		if _, err := vp.EmitAMD64(); err != nil {
 			t.Fatalf("iter %d EmitAMD64: %v", iter, err)
 		}
 
@@ -862,7 +862,7 @@ func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
 		if !EligibleForARM64NEON(vp) {
 			t.Fatalf("%s should be NEON-eligible", tc.name)
 		}
-		if _, _, err := EmitARM64NEON(vp); err != nil {
+		if _, _, err := vp.EmitARM64NEON(); err != nil {
 			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
 		}
 		cp, err := cache.Compile(tc.p)

@@ -14,7 +14,8 @@ const (
 	fsstDFAMatch     = uint8(255) // pattern matched within/at end of symbol
 )
 
-func matchFSSTEq(ci *stripeColInfo, data []byte, rows int, needle []byte, dst []uint32) ([]uint32, bool, error) {
+func (ci *stripeColInfo) matchFSSTEq(needle []byte, dst []uint32) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
 	v, err := parseFSSTMeta(data, rows)
 	if err != nil {
 		return dst, false, err
@@ -22,7 +23,7 @@ func matchFSSTEq(ci *stripeColInfo, data []byte, rows int, needle []byte, dst []
 	// Direct byte-cursor state machine over FSST code stream:
 	// exits immediately on first mismatched symbol without decompressing rows!
 	for i := 0; i < rows; i++ {
-		if ci != nil && ci.isNull(i) {
+		if ci.isNull(i) {
 			continue
 		}
 		codes := v.rowCodes(i)
@@ -59,7 +60,8 @@ func matchFSSTEq(ci *stripeColInfo, data []byte, rows int, needle []byte, dst []
 	return dst, true, nil
 }
 
-func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+func (ci *stripeColInfo) matchFSSTLikeRange(pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
 	v, err := parseFSSTMeta(data, rows)
 	if err != nil {
 		return dst, false, err
@@ -93,13 +95,13 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 			rowStart := max(b<<6, rowLo)
 			rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
 			for i := rowStart; i < rowEnd; i++ {
-				if ci != nil && ci.isNull(i) {
+				if ci.isNull(i) {
 					continue
 				}
 				if symNonASCII {
 					return dst, false, nil
 				}
-				if fsstRowHasPrefix(&v, i, litBytes, caseInsensitive) {
+				if v.rowHasPrefix(i, litBytes, caseInsensitive) {
 					dst = append(dst, uint32(i))
 				}
 			}
@@ -110,15 +112,15 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 	// Fast path 2: pure substring pattern "%lit%" (no '_', inner '%', or '\').
 	if lit, ok := asPureSubstringPattern(pattern); ok {
 		if len(lit) == 0 {
-			return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+			return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 		}
 		litBytes := byteview.Bytes(lit)
-		lps := buildKMPLPS(sc, litBytes, caseInsensitive)
+		lps := sc.buildKMPLPS(litBytes, caseInsensitive)
 
 		// Compressed-domain symbol DFA: 1 table lookup per FSST code instead of per-byte KMP.
 		// Use only when enough rows amortize table construction.
 		if rows >= 64 && len(litBytes) <= fsstDFAMaxPatLen && v.symCount <= int(fsstEscape) {
-			dfa := buildFSSTSubstringDFA(sc, &v, litBytes, lps, caseInsensitive)
+			dfa := sc.buildFSSTSubstringDFA(&v, litBytes, lps, caseInsensitive)
 			row0 := dfa[:256]
 			for b := blkLo; b <= blkHi; b++ {
 				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
@@ -138,7 +140,7 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 					nextOff := binary.LittleEndian.Uint32(v.offsets[(i+1)*4 : (i+1)*4+4])
 					codes := v.stream[prevOff:nextOff]
 					prevOff = nextOff
-					if ci != nil && ci.isNull(i) {
+					if ci.isNull(i) {
 						continue
 					}
 					if caseInsensitive && fsstCodesHaveNonASCIIEscape(codes) {
@@ -209,13 +211,13 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 			rowStart := max(b<<6, rowLo)
 			rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
 			for i := rowStart; i < rowEnd; i++ {
-				if ci != nil && ci.isNull(i) {
+				if ci.isNull(i) {
 					continue
 				}
-				if caseInsensitive && fsstRowHasNonASCIIEscape(&v, i) {
+				if caseInsensitive && v.rowHasNonASCIIEscape(i) {
 					return dst, false, nil
 				}
-				if fsstRowContainsKMPBitset(&v, i, litBytes, lps, &symInstantMatch, &symHasPatByte, &symStartState, caseInsensitive) {
+				if v.rowContainsKMPBitset(i, litBytes, lps, &symInstantMatch, &symHasPatByte, &symStartState, caseInsensitive) {
 					dst = append(dst, uint32(i))
 				}
 			}
@@ -236,7 +238,7 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 		rowStart := max(b<<6, rowLo)
 		rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
 		for i := rowStart; i < rowEnd; i++ {
-			if ci != nil && ci.isNull(i) {
+			if ci.isNull(i) {
 				continue
 			}
 			rowBuf, err := v.decodeRowInto(sc.tmpBytes[:0], i)
@@ -258,7 +260,7 @@ func matchFSSTLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string
 	return dst, true, nil
 }
 
-func buildKMPLPS(sc *CompressedOpScratch, pat []byte, caseInsensitive bool) []int {
+func (sc *CompressedOpScratch) buildKMPLPS(pat []byte, caseInsensitive bool) []int {
 	m := len(pat)
 	sc.kmpLPS = growScratch(sc.kmpLPS, m)
 	lps := sc.kmpLPS
@@ -283,7 +285,7 @@ func buildKMPLPS(sc *CompressedOpScratch, pat []byte, caseInsensitive bool) []in
 // (state << 8) | fsstCode so each compressed FSST symbol advances in O(1).
 // Valid states are [0, len(pat)) (<= 63); sentinel values >= 253 mark
 // fsstEscape, invalid symbol codes, and match.
-func buildFSSTSubstringDFA(sc *CompressedOpScratch, v *fsstView, pat []byte, lps []int, caseInsensitive bool) []uint8 {
+func (sc *CompressedOpScratch) buildFSSTSubstringDFA(v *fsstView, pat []byte, lps []int, caseInsensitive bool) []uint8 {
 	m := len(pat)
 	tableSize := m << 8
 	sc.fsstDFA = growScratch(sc.fsstDFA, tableSize)
@@ -433,7 +435,7 @@ func buildFSSTSubstringDFA(sc *CompressedOpScratch, v *fsstView, pat []byte, lps
 	return dfa
 }
 
-func fsstRowHasNonASCIIEscape(v *fsstView, row int) bool {
+func (v *fsstView) rowHasNonASCIIEscape(row int) bool {
 	return fsstCodesHaveNonASCIIEscape(v.rowCodes(row))
 }
 
@@ -495,7 +497,7 @@ func fsstCodesContainDFA(codes, dfa, row0, pat []byte, lps []int, caseInsensitiv
 	return false
 }
 
-func fsstRowHasPrefix(v *fsstView, row int, prefix []byte, caseInsensitive bool) bool {
+func (v *fsstView) rowHasPrefix(row int, prefix []byte, caseInsensitive bool) bool {
 	if len(prefix) == 0 {
 		return true
 	}
@@ -534,8 +536,7 @@ func fsstRowHasPrefix(v *fsstView, row int, prefix []byte, caseInsensitive bool)
 	return m == len(prefix)
 }
 
-func fsstRowContainsKMPBitset(
-	v *fsstView,
+func (v *fsstView) rowContainsKMPBitset(
 	row int,
 	pat []byte,
 	lps []int,

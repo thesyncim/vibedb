@@ -22,6 +22,10 @@ func MatchEncodedTextEq(
 	if err != nil {
 		return dst, false, err
 	}
+	return ci.matchTextEq(needle, dst, sc)
+}
+
+func (ci *stripeColInfo) matchTextEq(needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
@@ -31,11 +35,12 @@ func MatchEncodedTextEq(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return matchBytesPayloadEq(&ci, ci.enc, ci.data, ci.rows, needle, dst, sc)
+	return ci.matchBytesPayloadEq(needle, dst, sc)
 }
 
-func matchBytesEqSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	switch enc {
+func (ci *stripeColInfo) matchBytesEqSimple(needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
+	switch ci.enc {
 	case EncConst:
 		if len(data) < 4 {
 			return dst, false, ErrCorruptStream
@@ -45,7 +50,7 @@ func matchBytesEqSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, 
 			return dst, false, ErrCorruptStream
 		}
 		if bytes.Equal(data[4:], needle) {
-			return emitNonNullRange(ci, 0, rows, dst), true, nil
+			return ci.emitNonNullRange(0, rows, dst), true, nil
 		}
 		return dst, true, nil
 
@@ -76,7 +81,7 @@ func matchBytesEqSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, 
 				return dst, false, ErrCorruptStream
 			}
 			if code == tU {
-				dst = emitNonNullRange(ci, row, row+runLen, dst)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -96,12 +101,12 @@ func matchBytesEqSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, 
 			return dst, true, nil
 		}
 		target := uint32(idx)
-		if swarDst, handled, err := swarFilterPacked(ci, v.packed, rows, v.bw, target, target, uint32(v.dictCount-1), dst); handled {
+		if swarDst, handled, err := ci.swarFilterPacked(v.packed, rows, v.bw, target, target, uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
 		codes := sc.ensureU32(rows)
 		unpackUint32(codes, v.packed, v.bw)
-		dst, err = filterCodesRangeU32(ci, codes, rows, v.dictCount, target, target, dst)
+		dst, err = ci.filterCodesRangeU32(codes, rows, v.dictCount, target, target, dst)
 		return dst, true, err
 
 	default:
@@ -109,22 +114,23 @@ func matchBytesEqSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, 
 	}
 }
 
-func matchBytesPayloadEq(ci *stripeColInfo, enc Encoding, data []byte, rows int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	switch enc {
+func (ci *stripeColInfo) matchBytesPayloadEq(needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	switch ci.enc {
 	case EncConst, EncRLE, EncDict:
-		return matchBytesEqSimple(ci, enc, data, rows, needle, dst, sc)
+		return ci.matchBytesEqSimple(needle, dst, sc)
 
 	case EncFSST:
-		return matchFSSTEq(ci, data, rows, needle, dst)
+		return ci.matchFSSTEq(needle, dst)
 	case EncTemplate:
-		return matchTemplateEq(ci, data, rows, needle, dst, sc)
+		return ci.matchTemplateEq(needle, dst, sc)
 	default:
 		return dst, false, nil
 	}
 }
 
-func matchTemplateEq(ci *stripeColInfo, data []byte, rows int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	v, err := parseTemplateMeta(data, rows, nonNullInRange(ci, 0, rows))
+func (ci *stripeColInfo) matchTemplateEq(needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
+	v, err := parseTemplateMeta(data, rows, ci.nonNullInRange(0, rows))
 	if err != nil {
 		return dst, false, err
 	}
@@ -176,7 +182,7 @@ func matchTemplateEq(ci *stripeColInfo, data []byte, rows int, needle []byte, ds
 	ids := sc.ensureU32(rows)
 	unpackUint32(ids, v.idsPacked, v.idBW)
 	for row, id := range ids {
-		if ci != nil && ci.isNull(row) {
+		if ci.isNull(row) {
 			continue
 		}
 		if id > uint32(v.numTemplates) {
@@ -207,7 +213,8 @@ func intersectTemplateSlot(matches []bool, slot tplSlotMeta, want []byte, sc *Co
 			return nil
 		}
 	} else {
-		idxs, ok, err := matchBytesPayloadEq(nil, slot.enc, slot.data, rows, want, sc.u32b[:0], sc)
+		values := stripeColInfo{enc: slot.enc, data: slot.data, rows: rows}
+		idxs, ok, err := values.matchBytesPayloadEq(want, sc.u32b[:0], sc)
 		sc.u32b = idxs
 		if err != nil {
 			return err
@@ -228,7 +235,7 @@ func intersectTemplateSlot(matches []bool, slot tplSlotMeta, want []byte, sc *Co
 	col := &sc.wideCol
 	col.Reset()
 	col.Type, col.Rows = slot.colType, rows
-	if err := decodeColumn(&sc.wideBatch, col, slot.enc, colFlagAllValid, rows, slot.data); err != nil {
+	if err := sc.wideBatch.decodeColumn(col, slot.enc, colFlagAllValid, rows, slot.data); err != nil {
 		return err
 	}
 	if slot.colType == TypeInt64 {
@@ -279,31 +286,31 @@ func MatchEncodedTextLikeRange(
 	if err != nil {
 		return dst, false, err
 	}
+	return ci.matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+}
+
+func (ci *stripeColInfo) matchTextLikeRange(pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
-	if rowLo < 0 {
-		rowLo = 0
-	}
-	if rowHi > ci.rows {
-		rowHi = ci.rows
-	}
+	rowLo = max(rowLo, 0)
+	rowHi = min(rowHi, ci.rows)
 	if ci.rows == 0 || rowLo >= rowHi || ci.allNull || ci.enc == EncAllNull {
 		return dst, true, nil
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+	return ci.matchBytesPayloadLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 }
 
-func tplCanSkipByLit(td *tplDef, litBytes []byte, pattern string, caseInsensitive bool, sc *CompressedOpScratch) (foundStatic, canSkip bool) {
+func (td *tplDef) canSkipByLit(litBytes []byte, pattern string, caseInsensitive bool, sc *CompressedOpScratch) (foundStatic, canSkip bool) {
 	for p := 0; p <= td.numSlots; p++ {
 		if bytesContainsFold(td.parts[p], litBytes, caseInsensitive) {
 			return true, false
 		}
 	}
-	if !tplLitContainedInSingleSlot(td, litBytes, caseInsensitive) {
+	if !td.litContainedInSingleSlot(litBytes, caseInsensitive) {
 		return false, false
 	}
 	for s := 0; s < td.numSlots; s++ {
@@ -321,8 +328,9 @@ func tplCanSkipByLit(td *tplDef, litBytes []byte, pattern string, caseInsensitiv
 	return false, true
 }
 
-func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	switch enc {
+func (ci *stripeColInfo) matchBytesLikeRangeSimple(pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
+	switch ci.enc {
 	case EncConst:
 		if len(data) < 4 {
 			return dst, false, ErrCorruptStream
@@ -336,7 +344,7 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 			return dst, false, nil
 		}
 		if matchLikeBytes(val, pattern, caseInsensitive) {
-			return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+			return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 		}
 		return dst, true, nil
 
@@ -363,7 +371,7 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 			return dst, true, nil
 		}
 		if matchCount == dc {
-			return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+			return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 		}
 		row := 0
 		off := 0
@@ -378,7 +386,7 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 			if runEnd > rowLo && row < rowHi && (sc.matchBits[code>>6]>>(code&63))&1 != 0 {
 				lo := max(row, rowLo)
 				hi := min(runEnd, rowHi)
-				dst = emitNonNullRange(ci, lo, hi, dst)
+				dst = ci.emitNonNullRange(lo, hi, dst)
 			}
 			row = runEnd
 		}
@@ -398,7 +406,7 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 		if isPureSub {
 			subLitBytes = byteview.Bytes(subLit)
 			if len(subLitBytes) == 0 {
-				return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+				return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 			}
 		}
 		words := NullWords(v.dictCount)
@@ -435,22 +443,22 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 			return dst, true, nil
 		}
 		if matchCount == v.dictCount {
-			return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+			return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 		}
 		if rowLo == 0 && rowHi == rows {
 			maxValid := uint32(v.dictCount - 1)
 			if matchCount == maxMatch-minMatch+1 {
-				if swarDst, handled, err := swarFilterPacked(ci, v.packed, rows, v.bw, uint32(minMatch), uint32(maxMatch), maxValid, dst); handled {
+				if swarDst, handled, err := ci.swarFilterPacked(v.packed, rows, v.bw, uint32(minMatch), uint32(maxMatch), maxValid, dst); handled {
 					return swarDst, true, err
 				}
 			}
-			if swarDst, handled, err := swarFilterPackedBitset(ci, v.packed, rows, v.bw, sc.matchBits[:words], maxValid, dst); handled {
+			if swarDst, handled, err := ci.swarFilterPackedBitset(v.packed, rows, v.bw, sc.matchBits[:words], maxValid, dst); handled {
 				return swarDst, true, err
 			}
 		}
 		if (rowHi-rowLo)*4 <= rows {
 			for i := rowLo; i < rowHi; i++ {
-				if ci != nil && ci.isNull(i) {
+				if ci.isNull(i) {
 					continue
 				}
 				c := uint32(unpackBitWidthAt(v.packed, i, v.bw))
@@ -465,7 +473,7 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 		}
 		codes := sc.ensureU32(rows)
 		unpackUint32(codes, v.packed, v.bw)
-		dst, err = filterCodesBitsetU32(ci, codes, rowLo, rowHi, v.dictCount, sc.matchBits[:words], dst)
+		dst, err = ci.filterCodesBitsetU32(codes, rowLo, rowHi, v.dictCount, sc.matchBits[:words], dst)
 		return dst, true, err
 
 	default:
@@ -473,31 +481,23 @@ func matchBytesLikeRangeSimple(ci *stripeColInfo, enc Encoding, data []byte, row
 	}
 }
 
-func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	if rowLo < 0 {
-		rowLo = 0
-	}
-	if rowHi > rows {
-		rowHi = rows
-	}
-	if rowLo >= rowHi {
-		return dst, true, nil
-	}
-	switch enc {
+func (ci *stripeColInfo) matchBytesPayloadLikeRange(pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	switch ci.enc {
 	case EncConst, EncRLE, EncDict:
-		return matchBytesLikeRangeSimple(ci, enc, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+		return ci.matchBytesLikeRangeSimple(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 
 	case EncFSST:
-		return matchFSSTLikeRange(ci, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+		return ci.matchFSSTLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 	case EncTemplate:
-		return matchTemplateLikeRange(ci, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+		return ci.matchTemplateLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 	default:
 		return dst, false, nil
 	}
 }
 
-func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	v, err := parseTemplateMeta(data, rows, nonNullInRange(ci, 0, rows))
+func (ci *stripeColInfo) matchTemplateLikeRange(pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	data, rows := ci.data, ci.rows
+	v, err := parseTemplateMeta(data, rows, ci.nonNullInRange(0, rows))
 	if err != nil {
 		return dst, false, err
 	}
@@ -516,7 +516,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 				tplState[t] = tplHitAll
 				continue
 			}
-			foundStatic, canSkip := tplCanSkipByLit(td, litBytes, pattern, caseInsensitive, sc)
+			foundStatic, canSkip := td.canSkipByLit(litBytes, pattern, caseInsensitive, sc)
 			if foundStatic {
 				tplState[t] = tplHitAll
 				continue
@@ -527,7 +527,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 			}
 		} else if longLit, hasLongLit := longestUnescapedLiteralRun(pattern); hasLongLit {
 			// Necessary-condition pruning for general LIKE patterns containing '_'.
-			if _, canSkip := tplCanSkipByLit(td, byteview.Bytes(longLit), pattern, caseInsensitive, sc); canSkip {
+			if _, canSkip := td.canSkipByLit(byteview.Bytes(longLit), pattern, caseInsensitive, sc); canSkip {
 				tplState[t] = tplSkip
 				continue
 			}
@@ -563,7 +563,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 	}
 	// Fast path: every template statically hits and no residual rows -> skip unpacking ids!
 	if allHit {
-		return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+		return ci.emitNonNullRange(rowLo, rowHi, dst), true, nil
 	}
 
 	// A dictionary filter on the residual rows uses the start of sc.u32.
@@ -576,7 +576,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 
 	if !needDecode {
 		for i := rowLo; i < rowHi; i++ {
-			if ci != nil && ci.isNull(i) {
+			if ci.isNull(i) {
 				continue
 			}
 			id := int(ids[i])
@@ -591,7 +591,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 	var tplCount [tplMaxTemplates]int
 	resStart, resCount := 0, 0
 	for i := 0; i < rowLo; i++ {
-		if ci != nil && ci.isNull(i) {
+		if ci.isNull(i) {
 			continue
 		}
 		id := int(ids[i])
@@ -602,7 +602,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 		}
 	}
 	for i := rowLo; i < rowHi; i++ {
-		if ci != nil && ci.isNull(i) {
+		if ci.isNull(i) {
 			continue
 		}
 		id := int(ids[i])
@@ -652,7 +652,8 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 			resHit = sc.tplMatches
 			clear(resHit)
 		}
-		subDst, ok, err := matchBytesPayloadLikeRange(nil, v.resEnc, v.resData, v.residualRows, pattern, caseInsensitive, resStart, resStart+resCount, sc.u32b[:0], sc)
+		residual := stripeColInfo{enc: v.resEnc, data: v.resData, rows: v.residualRows}
+		subDst, ok, err := residual.matchBytesPayloadLikeRange(pattern, caseInsensitive, resStart, resStart+resCount, sc.u32b[:0], sc)
 		sc.u32b = subDst
 		if err != nil {
 			return dst, false, err
@@ -666,7 +667,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 			rc.Reset()
 			rc.Type = TypeBytes
 			rc.Rows = v.residualRows
-			if err := decodeColumn(&sc.wideBatch, rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
+			if err := sc.wideBatch.decodeColumn(rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
 				return dst, false, err
 			}
 			for k := 0; k < resCount; k++ {
@@ -686,7 +687,7 @@ func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern st
 	resCur := 0
 	var numBuf [24]byte
 	for i := rowLo; i < rowHi; i++ {
-		if ci != nil && ci.isNull(i) {
+		if ci.isNull(i) {
 			continue
 		}
 		id := int(ids[i])
@@ -856,11 +857,11 @@ func asPureSubstringPattern(p string) (string, bool) {
 	return p[1 : len(p)-1], true
 }
 
-// tplLitContainedInSingleSlot reports whether a pure substring literal lit
+// litContainedInSingleSlot reports whether a pure substring literal lit
 // (already proven not to occur inside any static part of td) cannot possibly
 // cross any static-part boundary, guaranteeing any match lies strictly inside
 // a single variable slot.
-func tplLitContainedInSingleSlot(td *tplDef, lit []byte, caseInsensitive bool) bool {
+func (td *tplDef) litContainedInSingleSlot(lit []byte, caseInsensitive bool) bool {
 	if len(lit) == 0 {
 		return false
 	}

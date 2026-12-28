@@ -703,15 +703,9 @@ func (v *dictInt64View) valueAt(d int) int64 {
 	return int64(binary.LittleEndian.Uint64(v.values[d*8 : d*8+8]))
 }
 
-func decodeDictBytesColumn(batch *Batch, col *Column, rows int, data []byte) error {
-	var offsetsBuf []uint32
-	if batch != nil {
-		offsetsBuf = batch.auxU32
-	}
-	v, newOffs, err := parseDictBytesMeta(data, rows, offsetsBuf)
-	if batch != nil {
-		batch.auxU32 = newOffs
-	}
+func (batch *Batch) decodeDictBytesColumn(col *Column, rows int, data []byte) error {
+	v, offsets, err := parseDictBytesMeta(data, rows, batch.auxU32)
+	batch.auxU32 = offsets
 	if err != nil {
 		col.DictRefs = col.DictRefs[:0]
 		col.DictCodes = col.DictCodes[:0]
@@ -754,17 +748,12 @@ func decodeDictBytesColumn(batch *Batch, col *Column, rows int, data []byte) err
 	return nil
 }
 
-func decodeDictInt64Column(batch *Batch, col *Column, rows int, data []byte) error {
+func (batch *Batch) decodeDictInt64Column(col *Column, rows int, data []byte) error {
 	v, err := parseDictInt64Meta(data, rows)
 	if err != nil {
 		return err
 	}
-	var codes []uint32
-	if batch != nil {
-		codes = batch.resizeDictIndices(rows)
-	} else {
-		codes = make([]uint32, rows)
-	}
+	codes := batch.resizeDictIndices(rows)
 	unpackUint32(codes, v.packed, v.bw)
 	if uint32(1)<<uint(v.bw) > uint32(v.dictCount) {
 		if maxUint32Slice(codes) >= uint32(v.dictCount) {
@@ -779,15 +768,9 @@ func decodeDictInt64Column(batch *Batch, col *Column, rows int, data []byte) err
 	return nil
 }
 
-func decodeDictBytesRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) error {
-	var offsetsBuf []uint32
-	if batch != nil {
-		offsetsBuf = batch.auxU32
-	}
-	v, newOffs, err := parseDictBytesMeta(data, rows, offsetsBuf)
-	if batch != nil {
-		batch.auxU32 = newOffs
-	}
+func (batch *Batch) decodeDictBytesRow(col *Column, rows, rowIdx int, data []byte) error {
+	v, offsets, err := parseDictBytesMeta(data, rows, batch.auxU32)
+	batch.auxU32 = offsets
 	if err != nil {
 		return err
 	}
@@ -806,7 +789,7 @@ func decodeDictBytesRow(batch *Batch, col *Column, rows, rowIdx int, data []byte
 	return nil
 }
 
-func decodeDictInt64Row(col *Column, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeDictInt64Row(rows, rowIdx int, data []byte) error {
 	v, err := parseDictInt64Meta(data, rows)
 	if err != nil {
 		return err
