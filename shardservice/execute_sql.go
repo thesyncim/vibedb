@@ -3,7 +3,6 @@ package shardservice
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"strings"
 
@@ -83,7 +82,7 @@ func (c *shardConn) execute(
 	if req.ExecutionMode == ExecutionReadOnly && prep.Kind() != sqlast.KindSelect {
 		return write(NewErrorResponse(
 			ErrorReadOnly,
-			fmt.Sprintf("shardservice: %s is not permitted by a read-only request", prep.Kind()),
+			"shardservice: "+prep.Kind().String()+" is not permitted by a read-only request",
 		))
 	}
 

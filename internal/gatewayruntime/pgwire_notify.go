@@ -45,15 +45,13 @@ func (t *gatewayControlNotifyTransport) PeerIDs() []string {
 	if t.controlDirectory != nil {
 		live := controlDirectoryGatewayEndpoints(t.controlDirectory)
 		if len(live) > 0 {
-			seen := make(map[rafttransport.NodeID]struct{}, len(live))
 			for _, ep := range live {
 				if ep.Member.Node == (rafttransport.NodeID{}) || ep.Member.Node == t.localNode {
 					continue
 				}
-				if _, dup := seen[ep.Member.Node]; dup {
+				if slices.Contains(nodes, ep.Member.Node) {
 					continue
 				}
-				seen[ep.Member.Node] = struct{}{}
 				nodes = append(nodes, ep.Member.Node)
 			}
 			slices.SortFunc(nodes, compareNodeIDs)

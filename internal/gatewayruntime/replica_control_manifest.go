@@ -352,9 +352,9 @@ func (manifest gatewayReplicaControlManifest) ValidateCatalog(snapshot *gateway.
 	if snapshot == nil || len(manifest.Shards) == 0 {
 		return errGatewayReplicaControlManifest
 	}
-	addresses := make(map[rafttransport.NodeID]string, len(manifest.Shards))
+	addresses := newNodeIDTable[string](len(manifest.Shards))
 	for _, endpoint := range manifest.Shards {
-		addresses[endpoint.Node] = endpoint.ControlAddress
+		addresses.put(endpoint.Node, endpoint.ControlAddress)
 	}
 	descriptors := snapshot.ReplicatedShardDescriptors()
 	if len(descriptors) == 0 {
@@ -385,34 +385,34 @@ func bindGatewayReplicaControlManifestToDirectory(
 	if snapshot == nil || len(manifest.Shards) == 0 || len(manifest.Shards) != len(manifest.SplitSnapshots) {
 		return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 	}
-	byNode := make(map[rafttransport.NodeID]gateway.NodeRecord, len(nodes))
+	byNode := newNodeIDTable[gateway.NodeRecord](len(nodes))
 	for _, node := range nodes {
 		if !node.Valid() {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		if prior, found := byNode[node.NodeID]; found && prior != node {
+		if prior, found := byNode.get(node.NodeID); found && prior != node {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		byNode[node.NodeID] = node
+		byNode.put(node.NodeID, node)
 	}
-	known := make(map[rafttransport.NodeID]struct{}, len(manifest.Shards))
+	known := newNodeIDTable[struct{}](len(manifest.Shards))
 	for _, shard := range manifest.Shards {
 		if shard.Node == (rafttransport.NodeID{}) || !validGatewayReplicaAddress(shard.ControlAddress) {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		if _, duplicate := known[shard.Node]; duplicate {
+		if _, duplicate := known.get(shard.Node); duplicate {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		known[shard.Node] = struct{}{}
+		known.put(shard.Node, struct{}{})
 	}
 	bound := manifest
 	bound.Shards = slices.Clone(manifest.Shards)
 	bound.SplitSnapshots = slices.Clone(manifest.SplitSnapshots)
 	for _, descriptor := range snapshot.ReplicatedShardDescriptors() {
 		for _, replica := range descriptor.Replicas {
-			node, hasNode := byNode[replica.Node]
+			node, hasNode := byNode.get(replica.Node)
 			controlAddress, addressErr := snapshot.Address(replica.ControlEndpoint)
-			if _, enrolled := known[replica.Node]; enrolled {
+			if _, enrolled := known.get(replica.Node); enrolled {
 				if hasNode && (node.Incarnation != replica.NodeIncarnation ||
 					addressErr != nil || node.ControlAddress != controlAddress) {
 					return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
@@ -434,7 +434,7 @@ func bindGatewayReplicaControlManifestToDirectory(
 				ControlAddress: node.ControlAddress,
 			})
 			bound.SplitSnapshots = append(bound.SplitSnapshots, node.SnapshotAddress)
-			known[node.NodeID] = struct{}{}
+			known.put(node.NodeID, struct{}{})
 		}
 	}
 	slices.SortStableFunc(bound.Shards, func(left, right gateway.ReplicatedEndpoint) int {
@@ -444,18 +444,18 @@ func bindGatewayReplicaControlManifestToDirectory(
 	// sort.  Rebuild from the appended endpoint map instead of sorting the two
 	// slices independently, which could silently bind a target to another
 	// node's listener.
-	snapshotByNode := make(map[rafttransport.NodeID]string, len(bound.Shards))
+	snapshotByNode := newNodeIDTable[string](len(bound.Shards))
 	for index, shard := range manifest.Shards {
-		snapshotByNode[shard.Node] = manifest.SplitSnapshots[index]
+		snapshotByNode.put(shard.Node, manifest.SplitSnapshots[index])
 	}
 	for _, node := range nodes {
-		if _, found := snapshotByNode[node.NodeID]; !found && node.SnapshotAddress != "" {
-			snapshotByNode[node.NodeID] = node.SnapshotAddress
+		if _, found := snapshotByNode.get(node.NodeID); !found && node.SnapshotAddress != "" {
+			snapshotByNode.put(node.NodeID, node.SnapshotAddress)
 		}
 	}
 	bound.SplitSnapshots = make([]string, len(bound.Shards))
 	for index, shard := range bound.Shards {
-		address, found := snapshotByNode[shard.Node]
+		address, found := snapshotByNode.get(shard.Node)
 		if !found || !validGatewayReplicaAddress(address) {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
@@ -469,10 +469,10 @@ func bindGatewayReplicaControlManifestToDirectory(
 
 func validateGatewayReplicaCatalogEndpoint(
 	snapshot *gateway.Snapshot,
-	addresses map[rafttransport.NodeID]string,
+	addresses nodeIDTable[string],
 	replica gateway.ReplicatedReplicaDescriptor,
 ) error {
-	want, found := addresses[replica.Node]
+	want, found := addresses.get(replica.Node)
 	actual, err := snapshot.Address(replica.ControlEndpoint)
 	if err != nil || !found || want != actual {
 		return errors.Join(err, errGatewayReplicaControlManifest)

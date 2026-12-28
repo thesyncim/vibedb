@@ -28,7 +28,7 @@ type gatewayBackupLeaderResolver struct {
 	observer  gatewayReplicaObservationClient
 	read      rafttransport.DeadlineFunc
 	write     rafttransport.DeadlineFunc
-	routes    map[raftmember.GroupKey]gatewayBackupRoute
+	routes    groupKeyTable[gatewayBackupRoute]
 }
 
 func newGatewayBackupLeaderResolver(operation [sha256.Size]byte, opener *gatewayShardControlOpener,
@@ -39,13 +39,13 @@ func newGatewayBackupLeaderResolver(operation [sha256.Size]byte, opener *gateway
 		len(routes) == 0 || len(routes) > clusterbackup.AbsoluteMaxGroupCuts {
 		return nil, errGatewayBackupRemote
 	}
-	directory := make(map[raftmember.GroupKey]gatewayBackupRoute, len(routes))
+	directory := newGroupKeyTable[gatewayBackupRoute](len(routes))
 	for _, route := range routes {
 		if route.Group == (raftmember.GroupKey{}) || route.Command.ReplicaSetVersion == 0 ||
 			len(route.Replicas) != gateway.ServingReplicaCount {
 			return nil, errGatewayBackupRemote
 		}
-		if _, duplicate := directory[route.Group]; duplicate {
+		if _, duplicate := directory.get(route.Group); duplicate {
 			return nil, errGatewayBackupRemote
 		}
 		owned := append([]gateway.ReplicatedEndpoint(nil), route.Replicas...)
@@ -54,8 +54,8 @@ func newGatewayBackupLeaderResolver(operation [sha256.Size]byte, opener *gateway
 				return nil, errGatewayBackupRemote
 			}
 		}
-		directory[route.Group] = gatewayBackupRoute{group: route.Group,
-			replicaSetVersion: route.Command.ReplicaSetVersion, replicas: owned}
+		directory.put(route.Group, gatewayBackupRoute{group: route.Group,
+			replicaSetVersion: route.Command.ReplicaSetVersion, replicas: owned})
 	}
 	return &gatewayBackupLeaderResolver{operation: operation, opener: opener, observer: observer,
 		read: read, write: write, routes: directory}, nil
@@ -67,7 +67,7 @@ func (resolver *gatewayBackupLeaderResolver) resolveLeaderClient(
 	if resolver == nil || ctx == nil {
 		return 0, clusterbackup.LiveClient{}, errGatewayBackupRemote
 	}
-	route, found := resolver.routes[group]
+	route, found := resolver.routes.get(group)
 	if !found {
 		return 0, clusterbackup.LiveClient{}, errGatewayBackupRemote
 	}

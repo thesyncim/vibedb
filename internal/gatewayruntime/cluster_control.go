@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/autosplit"
@@ -230,8 +231,8 @@ func sharedFailureDomainAdvisory(nodes []gateway.NodeRecord, joining gateway.Nod
 		return clustercontrol.Advisory{}, false
 	}
 	return clustercontrol.Advisory{Code: "shared_failure_domain",
-		Detail: fmt.Sprintf("failure domain %q is shared with %d existing storage node(s); groups already served in that domain keep their replica there and are not moved to this node",
-			joining.FailureDomain, shared)}, true
+		Detail: "failure domain " + strconv.Quote(joining.FailureDomain) + " is shared with " +
+			strconv.Itoa(shared) + " existing storage node(s); groups already served in that domain keep their replica there and are not moved to this node"}, true
 }
 
 // Capacity and receive limits are refreshed from authenticated readiness;

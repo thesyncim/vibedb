@@ -332,20 +332,25 @@ func (server *ReplicatedServer) BindLocalGatewayPeerTLS(
 	}
 	storageTLS.mu.Lock()
 	defer storageTLS.mu.Unlock()
-	_, allowed := storageTLS.allow[principal.Node]
+	allowed := allowlistContains(storageTLS.allow, principal.Node)
 	if !allowed || storageTLS.generation != storageGeneration ||
 		server.state.Load() == replicatedServerClosed || !server.local.CompareAndSwap(old, binding) {
 		cancel()
 		return ErrReplicatedAuthentication
 	}
 	if old != nil {
-		delete(storageTLS.localBindings, old)
+		for i := range storageTLS.localBindings {
+			if storageTLS.localBindings[i] == old {
+				last := len(storageTLS.localBindings) - 1
+				storageTLS.localBindings[i] = storageTLS.localBindings[last]
+				storageTLS.localBindings[last] = nil
+				storageTLS.localBindings = storageTLS.localBindings[:last]
+				break
+			}
+		}
 		old.cancel()
 	}
-	if storageTLS.localBindings == nil {
-		storageTLS.localBindings = make(map[*replicatedLocalBinding]struct{})
-	}
-	storageTLS.localBindings[binding] = struct{}{}
+	storageTLS.localBindings = append(storageTLS.localBindings, binding)
 	return nil
 }
 

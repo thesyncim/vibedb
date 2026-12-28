@@ -443,7 +443,7 @@ func (runtime *Runtime) initLiveObservability() error {
 	cfg := runtime.config.Observability
 	if strings.TrimSpace(cfg.NodeName) == "" {
 		if runtime.config.InternalAuthority.Node != ([16]byte{}) {
-			cfg.NodeName = fmt.Sprintf("%x", runtime.config.InternalAuthority.Node)
+			cfg.NodeName = hexBytesString(runtime.config.InternalAuthority.Node[:])
 		} else {
 			cfg.NodeName = "gateway-local"
 		}
@@ -551,7 +551,7 @@ func RegisterOTELFlags(fs *flag.FlagSet, defaultServiceName string) *OTELFlagBin
 		fs:                 fs,
 		defaultServiceName: defaultServiceName,
 		endpoint:           fs.String("otel-endpoint", "", "optional OTLP/HTTP traces URL (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT; empty uses 0-alloc noop tracer)"),
-		serviceName:        fs.String("otel-service-name", "", fmt.Sprintf("optional OpenTelemetry service.name resource attribute (defaults to OTEL_SERVICE_NAME or %s)", defaultServiceName)),
+		serviceName:        fs.String("otel-service-name", "", "optional OpenTelemetry service.name resource attribute (defaults to OTEL_SERVICE_NAME or "+defaultServiceName+")"),
 		sampleRatio:        fs.Float64("otel-sample-ratio", 1.0, "OpenTelemetry root trace sampling ratio in [0, 1] when OTLP tracing is enabled"),
 	}
 }

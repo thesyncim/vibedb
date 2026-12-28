@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -58,17 +59,59 @@ type ReplicatedMuxStats struct {
 }
 
 type clientRouteEntry struct {
+	key    replicatedRouteKey
 	handle uint32
 	active bool
 }
 
+type clientRouteActiveSlot struct {
+	key    replicatedRouteKey
+	handle uint32
+}
+
+type clientRouteSnap struct {
+	slots []clientRouteActiveSlot
+	mask  uint64
+	count int
+}
+
+func hashRouteKey64(key replicatedRouteKey) uint64 {
+	h := hashGroupKey64(key.fence.Group) ^
+		(key.fence.MemberID * 0x9e3779b97f4a7c15) ^
+		(key.fence.Term * 0xbf58476d1ce4e5b9) ^
+		(key.authority.Generation * 0x94d049bb133111eb) ^
+		(uint64(key.capability) * 0x517cc1b727220a95)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func (s *clientRouteSnap) get(key replicatedRouteKey) uint32 {
+	if s == nil || len(s.slots) == 0 {
+		return 0
+	}
+	idx := hashRouteKey64(key) & s.mask
+	for {
+		slot := &s.slots[idx]
+		if slot.handle == 0 {
+			return 0
+		}
+		if slot.key == key {
+			return slot.handle
+		}
+		idx = (idx + 1) & s.mask
+	}
+}
+
 type clientRouteTable struct {
-	activeSnap atomic.Pointer[map[replicatedRouteKey]uint32]
+	activeSnap atomic.Pointer[clientRouteSnap]
 	mu         sync.Mutex
 	capacity   int
 	nextHandle uint32
-	byKey      map[replicatedRouteKey]clientRouteEntry
-	order      []replicatedRouteKey
+	entries    []clientRouteEntry
 }
 
 func newClientRouteTable(capacity int) *clientRouteTable {
@@ -78,33 +121,56 @@ func newClientRouteTable(capacity int) *clientRouteTable {
 	if capacity > MaxReplicatedMuxRouteHandles {
 		capacity = MaxReplicatedMuxRouteHandles
 	}
-	t := &clientRouteTable{
+	return &clientRouteTable{
 		capacity:   capacity,
 		nextHandle: 1,
-		byKey:      make(map[replicatedRouteKey]clientRouteEntry, min(capacity, 64)),
-		order:      make([]replicatedRouteKey, 0, min(capacity, 64)),
+		entries:    make([]clientRouteEntry, 0, min(capacity, 64)),
 	}
-	empty := make(map[replicatedRouteKey]uint32)
-	t.activeSnap.Store(&empty)
-	return t
+}
+
+func (t *clientRouteTable) findEntryLocked(key replicatedRouteKey) int {
+	for i := range t.entries {
+		if t.entries[i].key == key {
+			return i
+		}
+	}
+	return -1
 }
 
 func (t *clientRouteTable) publishActiveLocked() {
-	cp := make(map[replicatedRouteKey]uint32, len(t.byKey))
-	for k, v := range t.byKey {
-		if v.active {
-			cp[k] = v.handle
+	count := 0
+	for i := range t.entries {
+		if t.entries[i].active {
+			count++
 		}
 	}
-	t.activeSnap.Store(&cp)
+	if count == 0 {
+		t.activeSnap.Store(nil)
+		return
+	}
+	need := count * 2
+	if need < 8 {
+		need = 8
+	}
+	capPow2 := 1 << bits.Len(uint(need-1))
+	slots := make([]clientRouteActiveSlot, capPow2)
+	mask := uint64(capPow2 - 1)
+	for i := range t.entries {
+		e := &t.entries[i]
+		if !e.active {
+			continue
+		}
+		idx := hashRouteKey64(e.key) & mask
+		for slots[idx].handle != 0 {
+			idx = (idx + 1) & mask
+		}
+		slots[idx] = clientRouteActiveSlot{key: e.key, handle: e.handle}
+	}
+	t.activeSnap.Store(&clientRouteSnap{slots: slots, mask: mask, count: count})
 }
 
 func (t *clientRouteTable) lookupActive(key replicatedRouteKey) uint32 {
-	m := t.activeSnap.Load()
-	if m == nil {
-		return 0
-	}
-	return (*m)[key]
+	return t.activeSnap.Load().get(key)
 }
 
 // resolve returns either an active compact handle (useHandle != 0) or a newly
@@ -116,28 +182,26 @@ func (t *clientRouteTable) resolve(key replicatedRouteKey) (useHandle uint32, re
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if entry, ok := t.byKey[key]; ok {
-		if entry.active {
-			return entry.handle, 0
+	if idx := t.findEntryLocked(key); idx >= 0 {
+		if t.entries[idx].active {
+			return t.entries[idx].handle, 0
 		}
 		// Registration already in flight on another stream.
 		return 0, 0
 	}
 	evicted := false
-	for len(t.byKey) >= t.capacity && len(t.order) > 0 {
-		oldest := t.order[0]
-		copy(t.order, t.order[1:])
-		t.order = t.order[:len(t.order)-1]
-		delete(t.byKey, oldest)
-		evicted = true
+	for len(t.entries) >= t.capacity && len(t.entries) > 0 {
+		evicted = evicted || t.entries[0].active
+		copy(t.entries, t.entries[1:])
+		t.entries[len(t.entries)-1] = clientRouteEntry{}
+		t.entries = t.entries[:len(t.entries)-1]
 	}
 	h := t.nextHandle
 	t.nextHandle++
 	if t.nextHandle == 0 {
 		t.nextHandle = 1
 	}
-	t.byKey[key] = clientRouteEntry{handle: h, active: false}
-	t.order = append(t.order, key)
+	t.entries = append(t.entries, clientRouteEntry{key: key, handle: h, active: false})
 	if evicted {
 		t.publishActiveLocked()
 	}
@@ -149,9 +213,8 @@ func (t *clientRouteTable) activate(key replicatedRouteKey, handle uint32) {
 		return
 	}
 	t.mu.Lock()
-	if entry, ok := t.byKey[key]; ok && entry.handle == handle && !entry.active {
-		entry.active = true
-		t.byKey[key] = entry
+	if idx := t.findEntryLocked(key); idx >= 0 && t.entries[idx].handle == handle && !t.entries[idx].active {
+		t.entries[idx].active = true
 		t.publishActiveLocked()
 	}
 	t.mu.Unlock()
@@ -162,16 +225,11 @@ func (t *clientRouteTable) evict(key replicatedRouteKey, handle uint32) {
 		return
 	}
 	t.mu.Lock()
-	if entry, ok := t.byKey[key]; ok && entry.handle == handle {
-		wasActive := entry.active
-		delete(t.byKey, key)
-		for i, k := range t.order {
-			if k == key {
-				copy(t.order[i:], t.order[i+1:])
-				t.order = t.order[:len(t.order)-1]
-				break
-			}
-		}
+	if idx := t.findEntryLocked(key); idx >= 0 && t.entries[idx].handle == handle {
+		wasActive := t.entries[idx].active
+		copy(t.entries[idx:], t.entries[idx+1:])
+		t.entries[len(t.entries)-1] = clientRouteEntry{}
+		t.entries = t.entries[:len(t.entries)-1]
 		if wasActive {
 			t.publishActiveLocked()
 		}
@@ -181,18 +239,18 @@ func (t *clientRouteTable) evict(key replicatedRouteKey, handle uint32) {
 
 func (t *clientRouteTable) clearAll() {
 	t.mu.Lock()
-	clear(t.byKey)
-	t.order = t.order[:0]
+	clear(t.entries)
+	t.entries = t.entries[:0]
 	t.publishActiveLocked()
 	t.mu.Unlock()
 }
 
 func (t *clientRouteTable) activeCount() int {
-	m := t.activeSnap.Load()
-	if m == nil {
+	s := t.activeSnap.Load()
+	if s == nil {
 		return 0
 	}
-	return len(*m)
+	return s.count
 }
 
 const (

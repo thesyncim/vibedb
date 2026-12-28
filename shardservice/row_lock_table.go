@@ -2,6 +2,7 @@ package shardservice
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"sync"
@@ -93,10 +94,174 @@ func (l *rowLockOwnerLease) updateOnGrant(ts uint64, expiresNs int64) {
 	l.expiresAt.Store(expiresNs)
 }
 
+const (
+	ownerSlotEmpty uint8 = iota
+	ownerSlotOccupied
+	ownerSlotDeleted
+)
+
+type ownerTableSlot[V any] struct {
+	key   RowLockOwnerID
+	val   V
+	state uint8
+}
+
+// ownerTable is a zero-unsafe open-addressed hash table keyed by fixed-size
+// RowLockOwnerID ([16]byte). Keys contain zero Go pointers.
+type ownerTable[V any] struct {
+	slots      []ownerTableSlot[V]
+	len        int
+	tombstones int
+}
+
+func hashOwnerID64(id RowLockOwnerID) uint64 {
+	h := binary.LittleEndian.Uint64(id[0:8]) ^ (binary.LittleEndian.Uint64(id[8:16]) * 0x9e3779b97f4a7c15)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func (t *ownerTable[V]) size() int { return t.len }
+
+func (t *ownerTable[V]) get(key RowLockOwnerID) (V, bool) {
+	var zero V
+	n := len(t.slots)
+	if n == 0 {
+		return zero, false
+	}
+	mask := uint64(n - 1)
+	idx := hashOwnerID64(key) & mask
+	for {
+		s := &t.slots[idx]
+		if s.state == ownerSlotEmpty {
+			return zero, false
+		}
+		if s.state == ownerSlotOccupied && s.key == key {
+			return s.val, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerTable[V]) getOrZero(key RowLockOwnerID) V {
+	v, _ := t.get(key)
+	return v
+}
+
+func (t *ownerTable[V]) grow(newCap int) {
+	if newCap < 8 {
+		newCap = 8
+	}
+	// Round up to power of two.
+	if newCap&(newCap-1) != 0 {
+		newCap = 1 << bits.Len(uint(newCap-1))
+	}
+	old := t.slots
+	t.slots = make([]ownerTableSlot[V], newCap)
+	mask := uint64(newCap - 1)
+	t.len = 0
+	t.tombstones = 0
+	for i := range old {
+		if old[i].state != ownerSlotOccupied {
+			continue
+		}
+		idx := hashOwnerID64(old[i].key) & mask
+		for t.slots[idx].state == ownerSlotOccupied {
+			idx = (idx + 1) & mask
+		}
+		t.slots[idx] = old[i]
+		t.len++
+	}
+}
+
+func (t *ownerTable[V]) put(key RowLockOwnerID, val V) {
+	if len(t.slots) == 0 {
+		t.grow(8)
+	} else if (t.len+t.tombstones+1)*4 >= len(t.slots)*3 {
+		if t.len*2 < len(t.slots) {
+			t.grow(len(t.slots))
+		} else {
+			t.grow(len(t.slots) * 2)
+		}
+	}
+	mask := uint64(len(t.slots) - 1)
+	idx := hashOwnerID64(key) & mask
+	firstTomb := -1
+	for {
+		s := &t.slots[idx]
+		if s.state == ownerSlotEmpty {
+			target := int(idx)
+			if firstTomb >= 0 {
+				target = firstTomb
+				t.tombstones--
+			}
+			t.slots[target] = ownerTableSlot[V]{key: key, val: val, state: ownerSlotOccupied}
+			t.len++
+			return
+		}
+		if s.state == ownerSlotOccupied && s.key == key {
+			s.val = val
+			return
+		}
+		if s.state == ownerSlotDeleted && firstTomb < 0 {
+			firstTomb = int(idx)
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerTable[V]) delete(key RowLockOwnerID) bool {
+	n := len(t.slots)
+	if n == 0 || t.len == 0 {
+		return false
+	}
+	mask := uint64(n - 1)
+	idx := hashOwnerID64(key) & mask
+	for {
+		s := &t.slots[idx]
+		if s.state == ownerSlotEmpty {
+			return false
+		}
+		if s.state == ownerSlotOccupied && s.key == key {
+			var zero V
+			s.key = RowLockOwnerID{}
+			s.val = zero
+			s.state = ownerSlotDeleted
+			t.len--
+			t.tombstones++
+			if t.len == 0 {
+				clear(t.slots)
+				t.tombstones = 0
+			}
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerTable[V]) clear() {
+	if len(t.slots) > 0 {
+		clear(t.slots)
+	}
+	t.len = 0
+	t.tombstones = 0
+}
+
+func (t *ownerTable[V]) forEach(fn func(key RowLockOwnerID, val V)) {
+	for i := range t.slots {
+		if t.slots[i].state == ownerSlotOccupied {
+			fn(t.slots[i].key, t.slots[i].val)
+		}
+	}
+}
+
 type rowLockOwnerShard struct {
 	_      cpu.CacheLinePad
 	mu     sync.RWMutex
-	leases map[RowLockOwnerID]*rowLockOwnerLease
+	leases ownerTable[*rowLockOwnerLease]
 	_      cpu.CacheLinePad
 }
 
@@ -251,7 +416,7 @@ func (sh *rowLockShard) releaseSlotLocked(idx uint32) {
 }
 
 func (sh *rowLockShard) deleteOwnerEntryLocked(owner RowLockOwnerID, entry *shardOwnerEntry) {
-	delete(sh.ownerLocks, owner)
+	sh.ownerLocks.delete(owner)
 	entry.lease.shardMask.And(^(uint32(1) << sh.idx))
 	if entry == &entry.lease.firstEntry {
 		clear(entry.locks)
@@ -270,7 +435,7 @@ type rowLockShard struct {
 	// Dense array indexed by RelationID [1..MaxRelationID] backed by
 	// pointer-free bytemap.Table[uint32] slot handles (0 GC pointers).
 	byRel      [replication.MaxRelationID + 1]*bytemap.Table[uint32]
-	ownerLocks map[RowLockOwnerID]*shardOwnerEntry
+	ownerLocks ownerTable[*shardOwnerEntry]
 	slots      []rowLockSlot
 	freeSlots  []uint32
 	_          cpu.CacheLinePad
@@ -289,21 +454,15 @@ type groupLockTable struct {
 	shards      [rowLockShards]rowLockShard
 	ownerShards [rowLockShards]rowLockOwnerShard
 	waitMu      sync.Mutex
-	waitingOn   map[RowLockOwnerID][]RowLockOwnerID
+	waitingOn   ownerTable[[]RowLockOwnerID]
 }
 
 func newGroupLockTable(term uint64) *groupLockTable {
-	gt := &groupLockTable{
-		waitingOn: make(map[RowLockOwnerID][]RowLockOwnerID),
-	}
+	gt := &groupLockTable{}
 	gt.term.Store(term)
 	for i := range gt.shards {
 		gt.shards[i].idx = uint32(i)
 		gt.shards[i].term = term
-		gt.shards[i].ownerLocks = make(map[RowLockOwnerID]*shardOwnerEntry)
-	}
-	for i := range gt.ownerShards {
-		gt.ownerShards[i].leases = make(map[RowLockOwnerID]*rowLockOwnerLease)
 	}
 	return gt
 }
@@ -325,7 +484,7 @@ func (gt *groupLockTable) unlockShards(mask uint16) {
 func (gt *groupLockTable) lookupOwnerLease(owner RowLockOwnerID) *rowLockOwnerLease {
 	osh := &gt.ownerShards[hashRowLockOwner(owner)]
 	osh.mu.RLock()
-	l := osh.leases[owner]
+	l := osh.leases.getOrZero(owner)
 	osh.mu.RUnlock()
 	return l
 }
@@ -333,19 +492,19 @@ func (gt *groupLockTable) lookupOwnerLease(owner RowLockOwnerID) *rowLockOwnerLe
 func (gt *groupLockTable) getOrCreateOwnerLease(owner RowLockOwnerID, ts, tag uint64, expiresNs int64) *rowLockOwnerLease {
 	osh := &gt.ownerShards[hashRowLockOwner(owner)]
 	osh.mu.RLock()
-	l := osh.leases[owner]
+	l := osh.leases.getOrZero(owner)
 	osh.mu.RUnlock()
 	if l != nil && l.state.Load() >= 0 {
 		return l
 	}
 	osh.mu.Lock()
-	l = osh.leases[owner]
+	l = osh.leases.getOrZero(owner)
 	if l == nil {
 		l = &rowLockOwnerLease{id: owner, tag: tag}
 		l.ts.Store(ts)
 		l.expiresAt.Store(expiresNs)
 		l.firstShard.Store(-1)
-		osh.leases[owner] = l
+		osh.leases.put(owner, l)
 	}
 	osh.mu.Unlock()
 	return l
@@ -358,7 +517,7 @@ func (gt *groupLockTable) tryRetireOwnerLease(l *rowLockOwnerLease) {
 	osh := &gt.ownerShards[hashRowLockOwner(l.id)]
 	osh.mu.Lock()
 	if l.state.CompareAndSwap(0, -1) {
-		delete(osh.leases, l.id)
+		osh.leases.delete(l.id)
 	}
 	osh.mu.Unlock()
 }
@@ -384,9 +543,13 @@ func (m *RowLockManager) sweepExpiredInShardLocked(
 	retired []*rowLockOwnerLease,
 ) (int, []*rowLockOwnerLease) {
 	reaped := 0
-	for id, entry := range sh.ownerLocks {
-		if nowNs >= entry.lease.expiresAt.Load() {
-			retired = m.releaseOwnerInShardLocked(gt, sh, id, retired)
+	for i := range sh.ownerLocks.slots {
+		s := &sh.ownerLocks.slots[i]
+		if s.state != ownerSlotOccupied {
+			continue
+		}
+		if nowNs >= s.val.lease.expiresAt.Load() {
+			retired = m.releaseOwnerInShardLocked(gt, sh, s.key, retired)
 			reaped++
 		}
 	}
@@ -470,7 +633,7 @@ func (m *RowLockManager) releaseOwnerInShardLocked(
 	owner RowLockOwnerID,
 	retired []*rowLockOwnerLease,
 ) []*rowLockOwnerLease {
-	entry := sh.ownerLocks[owner]
+	entry := sh.ownerLocks.getOrZero(owner)
 	if entry == nil {
 		return retired
 	}
@@ -525,7 +688,7 @@ func (m *RowLockManager) releaseOwnerKeysInShardsLocked(
 			continue
 		}
 		sh := &gt.shards[hashRowLockKey(k.Relation, k.Key)]
-		entry := sh.ownerLocks[owner]
+		entry := sh.ownerLocks.getOrZero(owner)
 		if entry == nil {
 			continue
 		}
@@ -565,7 +728,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 	key []byte,
 	strength RowLockStrength,
 ) {
-	entry := sh.ownerLocks[lease.id]
+	entry := sh.ownerLocks.getOrZero(lease.id)
 	if entry == nil {
 		if lease.firstShard.CompareAndSwap(-1, int32(sh.idx)) {
 			entry = &lease.firstEntry
@@ -574,7 +737,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 		}
 		entry.lease = lease
 		entry.locks = entry.inlineLock[:0]
-		sh.ownerLocks[lease.id] = entry
+		sh.ownerLocks.put(lease.id, entry)
 		lease.shardMask.Or(uint32(1) << sh.idx)
 	}
 	relMap := sh.byRel[rel]

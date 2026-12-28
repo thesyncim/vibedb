@@ -163,13 +163,20 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 	if p.record.Version != 1 || p.record.Authority != authority || len(p.record.Lanes) != postgresDirectLanes {
 		return nil, errInvalidDurableRequestAdapter
 	}
-	seen := make(map[replication.ID128]bool, postgresDirectLanes)
+	var seen [postgresDirectLanes]replication.ID128
 	for i := range p.record.Lanes {
 		lane := &p.record.Lanes[i]
-		if lane.Installation == (replication.ID128{}) || seen[lane.Installation] || lane.ReservedThrough%postgresDirectReservation != 0 || lane.ReservedThrough >= math.MaxUint64-postgresDirectReservation {
+		dup := false
+		for j := 0; j < i; j++ {
+			if seen[j] == lane.Installation {
+				dup = true
+				break
+			}
+		}
+		if lane.Installation == (replication.ID128{}) || dup || lane.ReservedThrough%postgresDirectReservation != 0 || lane.ReservedThrough >= math.MaxUint64-postgresDirectReservation {
 			return nil, errInvalidDurableRequestAdapter
 		}
-		seen[lane.Installation] = true
+		seen[i] = lane.Installation
 		var seed [32]byte
 		if _, err = rand.Read(seed[:]); err != nil {
 			return nil, err

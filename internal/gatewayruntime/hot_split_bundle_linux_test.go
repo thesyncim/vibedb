@@ -128,7 +128,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			retained := sources[source.Group]
+			retained, _ := sources.get(source.Group)
 			plan, err := splitcontroller.NewPlan(catalog, split, partitioner, []splitcontroller.ChildTarget{target}, splitcontroller.PlanSourceSchema{
 				SQL: retained.SQL, Placement: retained.Placement, LocalIndexes: retained.LocalIndexes})
 			if err != nil || plan.OperationID() != operation {

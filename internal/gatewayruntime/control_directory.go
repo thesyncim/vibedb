@@ -61,10 +61,10 @@ func readGatewayControlDirectoryCut(
 	// Collapse those physical identities to the newest incarnation for the
 	// current cut; the control directory keeps each exact historical endpoint
 	// separately for immutable drain fences.
-	latest := make(map[rafttransport.NodeID]int, len(nodes))
+	latest := newNodeIDTable[int](len(nodes))
 	for i := range nodes {
 		node := &nodes[i]
-		if j, found := latest[node.NodeID]; found {
+		if j, found := latest.get(node.NodeID); found {
 			if nodes[j].Incarnation > node.Incarnation {
 				continue
 			}
@@ -72,16 +72,16 @@ func readGatewayControlDirectoryCut(
 				return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
 			}
 		}
-		latest[node.NodeID] = i
+		latest.put(node.NodeID, i)
 	}
 	// The reader retains ownership of its records, including historical rows.
 	cut := gateway.ReplicatedControlDirectorySnapshot{
-		Revision: revision, Nodes: make([]gateway.NodeRecord, 0, len(latest)),
+		Revision: revision, Nodes: make([]gateway.NodeRecord, 0, latest.len),
 	}
-	for _, i := range latest {
+	latest.forEach(func(_ rafttransport.NodeID, i int) {
 		cut.Nodes = append(cut.Nodes, nodes[i])
 		cut.CatalogGeneration = max(cut.CatalogGeneration, nodes[i].CatalogGeneration)
-	}
+	})
 	slices.SortFunc(cut.Nodes, compareNodeRecords)
 	if !cut.Valid() {
 		return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
@@ -391,15 +391,17 @@ func mergeGatewayShardControlEndpoints(
 	directory []gateway.ReplicatedEndpoint,
 ) []gateway.ReplicatedEndpoint {
 	result := slices.Clone(manifest)
-	seen := make(map[[24]byte]struct{}, len(result)+len(directory))
-	for _, endpoint := range result {
-		seen[shardEndpointIncarnationKey(endpoint)] = struct{}{}
-	}
 	for _, endpoint := range directory {
 		key := shardEndpointIncarnationKey(endpoint)
-		if _, found := seen[key]; !found {
+		dup := false
+		for i := range result {
+			if shardEndpointIncarnationKey(result[i]) == key {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			result = append(result, endpoint)
-			seen[key] = struct{}{}
 		}
 	}
 	return result
@@ -410,14 +412,16 @@ func mergeGatewayControlEndpoints(
 	directory []gatewayControlEndpoint,
 ) []gatewayControlEndpoint {
 	result := slices.Clone(manifest)
-	seen := make(map[gateway.ClusterCatalogDrainMember]struct{}, len(result)+len(directory))
-	for _, endpoint := range result {
-		seen[endpoint.Member] = struct{}{}
-	}
 	for _, endpoint := range directory {
-		if _, found := seen[endpoint.Member]; !found {
+		dup := false
+		for i := range result {
+			if result[i].Member == endpoint.Member {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			result = append(result, endpoint)
-			seen[endpoint.Member] = struct{}{}
 		}
 	}
 	return result
@@ -694,45 +698,36 @@ func (runtime *Runtime) applyLiveControlDirectoryProjection(
 	// Copy-on-write snapshot publication keeps hot authorization reads wait-free
 	// and eliminates races on inner incarnation maps.
 	runtime.controlRosterMu.Lock()
-	prev := runtime.controlRoster.Load()
-	nodes := make(map[rafttransport.NodeID]map[uint64]struct{}, len(currentGateways))
-	if prev != nil {
-		for k, v := range prev.nodes {
-			nodes[k] = v
-		}
-	}
-	var cloned map[rafttransport.NodeID]bool
+	entries := runtime.controlRoster.Load().entries()
+	changed := false
 	for _, endpoint := range currentGateways {
 		node := endpoint.Member.Node
 		inc := endpoint.Member.Incarnation
-		incarnations := nodes[node]
-		if incarnations != nil {
-			if _, exists := incarnations[inc]; exists {
-				continue
+		idx := -1
+		for i := range entries {
+			if entries[i].node == node {
+				idx = i
+				break
 			}
-			if !cloned[node] {
-				dup := make(map[uint64]struct{}, len(incarnations)+1)
-				for k := range incarnations {
-					dup[k] = struct{}{}
-				}
-				incarnations = dup
-				nodes[node] = dup
-				if cloned == nil {
-					cloned = make(map[rafttransport.NodeID]bool)
-				}
-				cloned[node] = true
+		}
+		if idx >= 0 {
+			next, added := entries[idx].incarnations.add(inc)
+			if added {
+				entries[idx].incarnations = next
+				changed = true
 			}
 		} else {
-			incarnations = make(map[uint64]struct{}, 1)
-			nodes[node] = incarnations
-			if cloned == nil {
-				cloned = make(map[rafttransport.NodeID]bool)
-			}
-			cloned[node] = true
+			entries = append(entries, controlRosterEntry{
+				node:         node,
+				incarnations: controlRosterIncarnations{single: inc},
+				occupied:     true,
+			})
+			changed = true
 		}
-		incarnations[inc] = struct{}{}
 	}
-	runtime.controlRoster.Store(&controlRosterSnapshot{nodes: nodes})
+	if changed || runtime.controlRoster.Load() == nil {
+		runtime.controlRoster.Store(buildControlRosterSnapshot(entries))
+	}
 	runtime.controlRosterMu.Unlock()
 	return nil
 }

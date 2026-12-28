@@ -177,7 +177,7 @@ func TestPreparationSnapshotAddressUsesAuthenticatedDirectoryBinding(t *testing.
 	if !record.Valid() {
 		t.Fatal("dynamic directory record fixture is invalid")
 	}
-	if got, err := preparationSnapshotAddress(nil, replica, record); err != nil || got != record.SnapshotAddress {
+	if got, err := preparationSnapshotAddress(nodeIDTable[scalingSnapshotBinding]{}, replica, record); err != nil || got != record.SnapshotAddress {
 		t.Fatalf("authenticated dynamic snapshot endpoint got=%q err=%v", got, err)
 	}
 	if got, err := certifiedPreparationMember(replica, record, record.SnapshotAddress, false); err != nil ||
@@ -188,24 +188,22 @@ func TestPreparationSnapshotAddressUsesAuthenticatedDirectoryBinding(t *testing.
 
 	missing := record
 	missing.SnapshotAddress = ""
-	if got, err := preparationSnapshotAddress(nil, replica, missing); err == nil || got != "" {
+	if got, err := preparationSnapshotAddress(nodeIDTable[scalingSnapshotBinding]{}, replica, missing); err == nil || got != "" {
 		t.Fatalf("missing dynamic snapshot endpoint accepted: got=%q err=%v", got, err)
 	}
 	foreign := record
 	foreign.NodeID = rafttransport.NodeID{5}
-	if got, err := preparationSnapshotAddress(nil, replica, foreign); err == nil || got != "" {
+	if got, err := preparationSnapshotAddress(nodeIDTable[scalingSnapshotBinding]{}, replica, foreign); err == nil || got != "" {
 		t.Fatalf("foreign dynamic directory identity accepted: got=%q err=%v", got, err)
 	}
 
-	static := map[rafttransport.NodeID]scalingSnapshotBinding{
-		record.NodeID: {controlAddress: record.ControlAddress, snapshotAddress: "127.0.0.1:7504"},
-	}
+	var static nodeIDTable[scalingSnapshotBinding]
+	static.put(record.NodeID, scalingSnapshotBinding{controlAddress: record.ControlAddress, snapshotAddress: "127.0.0.1:7504"})
 	if got, err := preparationSnapshotAddress(static, replica, missing); err != nil || got != "127.0.0.1:7504" {
 		t.Fatalf("valid static fallback got=%q err=%v", got, err)
 	}
-	foreignStatic := map[rafttransport.NodeID]scalingSnapshotBinding{
-		record.NodeID: {controlAddress: "127.0.0.1:7599", snapshotAddress: "127.0.0.1:7504"},
-	}
+	var foreignStatic nodeIDTable[scalingSnapshotBinding]
+	foreignStatic.put(record.NodeID, scalingSnapshotBinding{controlAddress: "127.0.0.1:7599", snapshotAddress: "127.0.0.1:7504"})
 	if got, err := preparationSnapshotAddress(foreignStatic, replica, missing); err == nil || got != "" {
 		t.Fatalf("foreign static control binding accepted: got=%q err=%v", got, err)
 	}
@@ -242,7 +240,7 @@ func TestSourcePreparationBindsGroupAliasesToPhysicalDirectory(t *testing.T) {
 	readNode := func(replica gateway.ReplicatedEndpoint) (gateway.NodeRecord, error) {
 		return records[replica.Node], nil
 	}
-	voters, err := certifySourcePreparation(intent, membership.Serving, nil, readNode)
+	voters, err := certifySourcePreparation(intent, membership.Serving, nodeIDTable[scalingSnapshotBinding]{}, readNode)
 	if err != nil {
 		t.Fatalf("source preparation with group aliases failed: %v", err)
 	}
@@ -259,7 +257,7 @@ func TestSourcePreparationBindsGroupAliasesToPhysicalDirectory(t *testing.T) {
 	foreign := records[membership.Serving.Replicas[1].Node]
 	foreign.DataAddress = "127.0.0.1:7999"
 	records[membership.Serving.Replicas[1].Node] = foreign
-	if _, err = certifySourcePreparation(intent, membership.Serving, nil, readNode); err == nil {
+	if _, err = certifySourcePreparation(intent, membership.Serving, nodeIDTable[scalingSnapshotBinding]{}, readNode); err == nil {
 		t.Fatal("source preparation accepted a physical address substitution")
 	}
 }

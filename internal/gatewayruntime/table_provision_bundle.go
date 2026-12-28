@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -71,16 +70,16 @@ func openGatewayProvisionedSplitSource(raw []byte) (gatewaySplitSource, error) {
 		return gatewaySplitSource{}, errGatewayHotSplitSourceRegistration
 	}
 	endpoints := make([]gateway.ReplicatedEndpoint, len(encoded.Replicas))
-	seen := make(map[rafttransport.NodeID]struct{}, len(encoded.Replicas))
 	for index, replica := range encoded.Replicas {
 		node, parseErr := parseGatewayReplicaNode(replica.Node)
 		if parseErr != nil {
 			return gatewaySplitSource{}, errGatewayHotSplitSourceRegistration
 		}
-		if _, duplicate := seen[node]; duplicate {
-			return gatewaySplitSource{}, errGatewayHotSplitSourceRegistration
+		for j := 0; j < index; j++ {
+			if endpoints[j].Node == node {
+				return gatewaySplitSource{}, errGatewayHotSplitSourceRegistration
+			}
 		}
-		seen[node] = struct{}{}
 		endpoints[index] = gateway.ReplicatedEndpoint{Node: node}
 	}
 	slices.SortFunc(endpoints, func(left, right gateway.ReplicatedEndpoint) int {

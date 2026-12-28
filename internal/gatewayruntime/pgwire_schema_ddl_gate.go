@@ -33,19 +33,19 @@ func (r *gatewaySchemaDDLRuntime) drainProof(ctx context.Context, result gateway
 		authorizationDigest == ([32]byte{}) || len(gates) == 0 || len(plans) == 0 {
 		return schemainstall.DrainProof{}, gateway.ErrSchemaRollout
 	}
-	targets := make(map[raftmember.GroupKey]schemainstall.Request, len(gates))
+	targets := newGroupKeyTable[schemainstall.Request](len(gates))
 	for _, plan := range plans {
 		request := plan.Request
 		if request.Operation != result.Authorization.Operation {
 			return schemainstall.DrainProof{}, gateway.ErrSchemaRolloutConflict
 		}
-		if prior, found := targets[request.Group]; found &&
+		if prior, found := targets.get(request.Group); found &&
 			(prior.AllocationGeneration != request.AllocationGeneration ||
 				prior.ToSchemaGeneration != request.ToSchemaGeneration ||
 				prior.ToRelationManifestDigest != request.ToRelationManifestDigest) {
 			return schemainstall.DrainProof{}, gateway.ErrSchemaRolloutConflict
 		}
-		targets[request.Group] = request
+		targets.put(request.Group, request)
 	}
 	ordered := slices.Clone(gates)
 	latest, err := r.authority.Read(ctx)
@@ -57,7 +57,7 @@ func (r *gatewaySchemaDDLRuntime) drainProof(ctx context.Context, result gateway
 		route, found := latest.ResolveReplicatedRoute(
 			ordered[index].route.Distribution, ordered[index].route.Shard, replicas[:0],
 		)
-		target, expected := targets[route.Group]
+		target, expected := targets.get(route.Group)
 		if !found || !expected || route.Group != ordered[index].route.Group ||
 			route.AllocationGeneration != uint64(target.AllocationGeneration) ||
 			route.Command.SchemaGeneration != target.ToSchemaGeneration ||
@@ -464,10 +464,10 @@ func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) err
 	if err != nil {
 		return err
 	}
-	drops := make(map[[32]byte]struct{})
+	var drops [][32]byte
 	for _, profile := range current.ReplicatedTableProfiles() {
 		if operation, dropErr := gatewayTableDropOperation(current, profile.Table); dropErr == nil {
-			drops[operation] = struct{}{}
+			drops = append(drops, operation)
 		}
 	}
 	var releaseErr error
@@ -477,7 +477,7 @@ func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) err
 			continue
 		}
 		operation := [32]byte(raw)
-		if _, drop := drops[operation]; drop {
+		if slices.Contains(drops, operation) {
 			continue
 		}
 		if _, readErr := r.authority.ReadOperation(ctx, operation); !errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {

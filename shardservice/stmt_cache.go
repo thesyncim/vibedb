@@ -62,7 +62,21 @@ type cachedStmt struct {
 	columns []Column
 }
 
+type shardStmtEntry struct {
+	key  shardStmtKey
+	stmt *cachedStmt
+}
+
 func noopStmtRelease() {}
+
+func (c *shardConn) findStmtIndex(key shardStmtKey) int {
+	for i := range c.stmtEntries {
+		if c.stmtEntries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
 
 // prepareCached returns a prepared statement for one request, reusing the
 // connection's cached preparation when the SQL text, parameter types, and
@@ -95,13 +109,14 @@ func (c *shardConn) prepareCached(
 		key, cacheable = shardStmtCacheKey(sqlText, parameterTypes, partialAggregate, sigScratch[:0])
 	}
 	if cacheable {
-		if entry, hit := c.stmtCache[key]; hit {
+		if idx := c.findStmtIndex(key); idx >= 0 {
+			entry := c.stmtEntries[idx].stmt
 			if entry.prep.LayoutCurrent() {
 				return entry.prep, entry.columns, noopStmtRelease, nil
 			}
 			// A generation boundary retired this entry. Drop it before a
 			// fresh preparation replaces the slot below.
-			c.evictStmt(key)
+			c.evictStmtAt(idx)
 		}
 	}
 	prep, err := prepareShardSQL(ctx, c.sess, sqlText, parameterTypes, partialAggregate)
@@ -133,32 +148,31 @@ func (c *shardConn) storeStmt(key shardStmtKey, prep *sqldriver.Prepared) *cache
 	if prep.ReturnsRows() {
 		entry.columns = responseColumns(prep)
 	}
-	if c.stmtCache == nil {
-		c.stmtCache = make(map[shardStmtKey]*cachedStmt, shardStmtCacheMax)
-	}
-	if _, exists := c.stmtCache[owned]; !exists {
-		for len(c.stmtOrder) >= shardStmtCacheMax {
-			c.evictStmt(c.stmtOrder[0])
+	if idx := c.findStmtIndex(owned); idx >= 0 {
+		if old := c.stmtEntries[idx].stmt; old.prep != prep {
+			_ = old.prep.Close()
 		}
-		c.stmtOrder = append(c.stmtOrder, owned)
-	} else if old := c.stmtCache[owned]; old.prep != prep {
-		_ = old.prep.Close()
+		c.stmtEntries[idx].stmt = entry
+		return entry
 	}
-	c.stmtCache[owned] = entry
+	if len(c.stmtEntries) >= shardStmtCacheMax {
+		c.evictStmtAt(0)
+	}
+	c.stmtEntries = append(c.stmtEntries, shardStmtEntry{key: owned, stmt: entry})
 	return entry
 }
 
 func (c *shardConn) evictStmt(key shardStmtKey) {
-	entry, ok := c.stmtCache[key]
-	if !ok {
-		return
+	if idx := c.findStmtIndex(key); idx >= 0 {
+		c.evictStmtAt(idx)
 	}
-	delete(c.stmtCache, key)
+}
+
+func (c *shardConn) evictStmtAt(idx int) {
+	entry := c.stmtEntries[idx].stmt
 	_ = entry.prep.Close()
-	for index, queued := range c.stmtOrder {
-		if queued == key {
-			c.stmtOrder = append(c.stmtOrder[:index], c.stmtOrder[index+1:]...)
-			break
-		}
-	}
+	copy(c.stmtEntries[idx:], c.stmtEntries[idx+1:])
+	last := len(c.stmtEntries) - 1
+	c.stmtEntries[last] = shardStmtEntry{}
+	c.stmtEntries = c.stmtEntries[:last]
 }

@@ -23,16 +23,40 @@ type gatewayControlEndpoint struct {
 	Address string
 }
 
+type gatewayControlMemberAddress struct {
+	member  gateway.ClusterCatalogDrainMember
+	address string
+}
+
 type gatewayClusterControlOpener struct {
 	mu        sync.RWMutex
 	tls       *rafttransport.PeerTLS
 	deadline  rafttransport.DeadlineFunc
 	dial      func(context.Context, string) (net.Conn, error)
-	addresses map[rafttransport.NodeID]string
-	members   map[gateway.ClusterCatalogDrainMember]string
-	current   map[rafttransport.NodeID]uint64
+	addresses nodeIDTable[string]
+	members   []gatewayControlMemberAddress
+	current   nodeIDTable[uint64]
 	revision  uint64
 	slots     chan struct{}
+}
+
+func (opener *gatewayClusterControlOpener) findMemberLocked(member gateway.ClusterCatalogDrainMember) (string, bool) {
+	for i := range opener.members {
+		if opener.members[i].member == member {
+			return opener.members[i].address, true
+		}
+	}
+	return "", false
+}
+
+func (opener *gatewayClusterControlOpener) setMemberLocked(member gateway.ClusterCatalogDrainMember, address string) {
+	for i := range opener.members {
+		if opener.members[i].member == member {
+			opener.members[i].address = address
+			return
+		}
+	}
+	opener.members = append(opener.members, gatewayControlMemberAddress{member: member, address: address})
 }
 
 func newGatewayClusterControlOpener(
@@ -46,20 +70,30 @@ func newGatewayClusterControlOpener(
 		maxConnections <= 0 || maxConnections > gateway.AbsoluteMaxCatalogDrainConcurrency {
 		return nil, errGatewayReplicaControl
 	}
-	addresses := make(map[rafttransport.NodeID]string, len(endpoints))
-	members := make(map[gateway.ClusterCatalogDrainMember]string, len(endpoints))
-	current := make(map[rafttransport.NodeID]uint64, len(endpoints))
+	addresses := newNodeIDTable[string](len(endpoints))
+	members := make([]gatewayControlMemberAddress, 0, len(endpoints))
+	current := newNodeIDTable[uint64](len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint.Member.Node == (rafttransport.NodeID{}) || endpoint.Member.Incarnation == 0 ||
 			endpoint.Address == "" {
 			return nil, errGatewayReplicaControl
 		}
-		if prior, found := addresses[endpoint.Member.Node]; found && prior != endpoint.Address {
+		if prior, found := addresses.get(endpoint.Member.Node); found && prior != endpoint.Address {
 			return nil, errGatewayReplicaControl
 		}
-		addresses[endpoint.Member.Node] = endpoint.Address
-		members[endpoint.Member] = endpoint.Address
-		current[endpoint.Member.Node] = endpoint.Member.Incarnation
+		addresses.put(endpoint.Member.Node, endpoint.Address)
+		updated := false
+		for i := range members {
+			if members[i].member == endpoint.Member {
+				members[i].address = endpoint.Address
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			members = append(members, gatewayControlMemberAddress{member: endpoint.Member, address: endpoint.Address})
+		}
+		current.put(endpoint.Member.Node, endpoint.Member.Incarnation)
 	}
 	return &gatewayClusterControlOpener{tls: tls.WithLocalGatewayControlConnections(), deadline: deadline, dial: dial,
 		addresses: addresses, members: members, current: current, revision: 1,
@@ -85,7 +119,7 @@ func (opener *gatewayClusterControlOpener) Update(
 		if endpoint.Member.Node == (rafttransport.NodeID{}) || endpoint.Member.Incarnation == 0 || endpoint.Address == "" {
 			return errGatewayReplicaControl
 		}
-		prior, found := opener.members[endpoint.Member]
+		prior, found := opener.findMemberLocked(endpoint.Member)
 		if (found && prior != endpoint.Address) || (!found && revision == opener.revision) {
 			return errGatewayReplicaControl
 		}
@@ -94,10 +128,10 @@ func (opener *gatewayClusterControlOpener) Update(
 		return nil
 	}
 	for _, endpoint := range endpoints {
-		opener.members[endpoint.Member] = endpoint.Address
-		if current, found := opener.current[endpoint.Member.Node]; !found || endpoint.Member.Incarnation >= current {
-			opener.addresses[endpoint.Member.Node] = endpoint.Address
-			opener.current[endpoint.Member.Node] = endpoint.Member.Incarnation
+		opener.setMemberLocked(endpoint.Member, endpoint.Address)
+		if current, found := opener.current.get(endpoint.Member.Node); !found || endpoint.Member.Incarnation >= current {
+			opener.addresses.put(endpoint.Member.Node, endpoint.Address)
+			opener.current.put(endpoint.Member.Node, endpoint.Member.Incarnation)
 		}
 	}
 	opener.revision = revision
@@ -118,13 +152,13 @@ func (opener *gatewayClusterControlOpener) peerNodes(exclude rafttransport.NodeI
 		return nil
 	}
 	opener.mu.RLock()
-	nodes := make([]rafttransport.NodeID, 0, len(opener.addresses))
-	for node := range opener.addresses {
+	nodes := make([]rafttransport.NodeID, 0, opener.addresses.len)
+	opener.addresses.forEach(func(node rafttransport.NodeID, _ string) {
 		if node == (rafttransport.NodeID{}) || node == exclude {
-			continue
+			return
 		}
 		nodes = append(nodes, node)
-	}
+	})
 	opener.mu.RUnlock()
 	slices.SortFunc(nodes, compareNodeIDs)
 	return nodes
@@ -166,7 +200,7 @@ func (opener *gatewayClusterControlOpener) OpenGatewayControl(
 		return nil, errGatewayReplicaControl
 	}
 	opener.mu.RLock()
-	address, found := opener.addresses[node]
+	address, found := opener.addresses.get(node)
 	opener.mu.RUnlock()
 	if !found {
 		return nil, errGatewayReplicaControl
@@ -184,7 +218,7 @@ func (opener *gatewayClusterControlOpener) OpenGatewayControlMember(
 		return nil, errGatewayReplicaControl
 	}
 	opener.mu.RLock()
-	address, found := opener.members[member]
+	address, found := opener.findMemberLocked(member)
 	opener.mu.RUnlock()
 	if !found {
 		return nil, errGatewayReplicaControl

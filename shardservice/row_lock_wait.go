@@ -34,10 +34,10 @@ func (gt *groupLockTable) setWaitingOn(waiter RowLockOwnerID, blockers []RowLock
 	}
 	gt.waitMu.Lock()
 	if len(blockers) == 0 {
-		delete(gt.waitingOn, waiter)
+		gt.waitingOn.delete(waiter)
 	} else {
-		edges := append(gt.waitingOn[waiter][:0], blockers...)
-		gt.waitingOn[waiter] = edges
+		edges := append(gt.waitingOn.getOrZero(waiter)[:0], blockers...)
+		gt.waitingOn.put(waiter, edges)
 	}
 	gt.waitMu.Unlock()
 }
@@ -47,7 +47,7 @@ func (gt *groupLockTable) clearWaitingOn(waiter RowLockOwnerID) {
 		return
 	}
 	gt.waitMu.Lock()
-	delete(gt.waitingOn, waiter)
+	gt.waitingOn.delete(waiter)
 	gt.waitMu.Unlock()
 }
 
@@ -60,24 +60,25 @@ func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOw
 	}
 	gt.waitMu.Lock()
 	defer gt.waitMu.Unlock()
-	if len(gt.waitingOn) == 0 {
+	if gt.waitingOn.size() == 0 {
 		return false
 	}
 	var stackBuf [32]RowLockOwnerID
 	stack := stackBuf[:0]
 	var visitedBuf [32]RowLockOwnerID
 	visited := visitedBuf[:0]
-	var visitedOverflow map[RowLockOwnerID]struct{}
+	var visitedOverflow ownerTable[struct{}]
+	overflowActive := false
 
 	push := func(id RowLockOwnerID) {
 		if id == (RowLockOwnerID{}) || id == waiter {
 			return
 		}
-		if visitedOverflow != nil {
-			if _, ok := visitedOverflow[id]; ok {
+		if overflowActive {
+			if _, ok := visitedOverflow.get(id); ok {
 				return
 			}
-			visitedOverflow[id] = struct{}{}
+			visitedOverflow.put(id, struct{}{})
 		} else {
 			for i := range visited {
 				if visited[i] == id {
@@ -87,11 +88,12 @@ func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOw
 			if len(visited) < len(visitedBuf) {
 				visited = append(visited, id)
 			} else {
-				visitedOverflow = make(map[RowLockOwnerID]struct{}, 64)
+				overflowActive = true
+				visitedOverflow.grow(64)
 				for i := range visited {
-					visitedOverflow[visited[i]] = struct{}{}
+					visitedOverflow.put(visited[i], struct{}{})
 				}
-				visitedOverflow[id] = struct{}{}
+				visitedOverflow.put(id, struct{}{})
 			}
 		}
 		stack = append(stack, id)
@@ -106,7 +108,7 @@ func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOw
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		for _, next := range gt.waitingOn[cur] {
+		for _, next := range gt.waitingOn.getOrZero(cur) {
 			if next == waiter {
 				return true
 			}

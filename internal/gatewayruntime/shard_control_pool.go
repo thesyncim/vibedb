@@ -106,37 +106,56 @@ func (opener *gatewayShardControlOpener) Close() error {
 	return closePeerConnections(toClose)
 }
 
+func (opener *gatewayShardControlOpener) findPoolBucketLocked(key gatewayShardControlPoolKey) int {
+	for i := range opener.pool {
+		if opener.pool[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (opener *gatewayShardControlOpener) deletePoolBucketAtLocked(idx int) {
+	last := len(opener.pool) - 1
+	opener.pool[idx] = opener.pool[last]
+	opener.pool[last] = gatewayShardControlPoolBucket{}
+	opener.pool = opener.pool[:last]
+}
+
 func (opener *gatewayShardControlOpener) drainAllIdleLocked() []rafttransport.PeerConnection {
 	if opener.idleCount == 0 || len(opener.pool) == 0 {
-		opener.pool = nil
+		clear(opener.pool)
+		opener.pool = opener.pool[:0]
 		opener.idleCount = 0
 		return nil
 	}
 	toClose := make([]rafttransport.PeerConnection, 0, opener.idleCount)
-	for key, entries := range opener.pool {
-		for _, entry := range entries {
+	for i := range opener.pool {
+		for _, entry := range opener.pool[i].entries {
 			if entry.conn != nil {
 				toClose = append(toClose, entry.conn)
 			}
 		}
-		delete(opener.pool, key)
 	}
+	clear(opener.pool)
+	opener.pool = opener.pool[:0]
 	opener.idleCount = 0
 	return toClose
 }
 
 func (opener *gatewayShardControlOpener) evictKeyLocked(key gatewayShardControlPoolKey, dst []rafttransport.PeerConnection) []rafttransport.PeerConnection {
-	entries := opener.pool[key]
-	if len(entries) == 0 {
+	idx := opener.findPoolBucketLocked(key)
+	if idx < 0 {
 		return dst
 	}
+	entries := opener.pool[idx].entries
 	for _, entry := range entries {
 		if entry.conn != nil {
 			dst = append(dst, entry.conn)
 		}
 	}
 	opener.idleCount -= len(entries)
-	delete(opener.pool, key)
+	opener.deletePoolBucketAtLocked(idx)
 	return dst
 }
 
@@ -151,7 +170,12 @@ func (opener *gatewayShardControlOpener) popIdle(
 		opener.mu.Unlock()
 		return gatewayIdleShardControlConn{}, false, true
 	}
-	entries := opener.pool[key]
+	idx := opener.findPoolBucketLocked(key)
+	if idx < 0 {
+		opener.mu.Unlock()
+		return gatewayIdleShardControlConn{}, false, false
+	}
+	entries := opener.pool[idx].entries
 	for len(entries) > 0 {
 		last := len(entries) - 1
 		entry := entries[last]
@@ -167,15 +191,16 @@ func (opener *gatewayShardControlOpener) popIdle(
 		}
 		if len(entries) == 0 {
 			opener.emptyBucket = entries
-			delete(opener.pool, key)
+			opener.deletePoolBucketAtLocked(idx)
 		} else {
-			opener.pool[key] = entries
+			opener.pool[idx].entries = entries
 		}
 		opener.mu.Unlock()
 		closePeerConnections(toClose)
 		return entry, true, false
 	}
-	delete(opener.pool, key)
+	opener.emptyBucket = entries
+	opener.deletePoolBucketAtLocked(idx)
 	opener.mu.Unlock()
 	closePeerConnections(toClose)
 	return gatewayIdleShardControlConn{}, false, false
@@ -202,11 +227,12 @@ func (opener *gatewayShardControlOpener) putIdle(
 		_ = conn.Close()
 		return
 	}
-	if opener.pool == nil {
-		opener.pool = make(map[gatewayShardControlPoolKey][]gatewayIdleShardControlConn)
-	}
 	// Sweep expired or stale-generation entries from this bucket before inserting.
-	entries := opener.pool[key]
+	idx := opener.findPoolBucketLocked(key)
+	var entries []gatewayIdleShardControlConn
+	if idx >= 0 {
+		entries = opener.pool[idx].entries
+	}
 	kept := entries[:0]
 	for _, entry := range entries {
 		if entry.conn == nil {
@@ -230,30 +256,31 @@ func (opener *gatewayShardControlOpener) putIdle(
 	maxTotal := cap(opener.slots)
 	if opener.idleCount >= maxTotal {
 		// Evict one oldest idle connection from another bucket to stay bounded.
-		var oldestKey gatewayShardControlPoolKey
+		oldestIdx := -1
 		var oldestTime time.Time
-		foundOldest := false
-		for k, bucket := range opener.pool {
-			if k == key || len(bucket) == 0 {
+		for i := range opener.pool {
+			if i == idx || len(opener.pool[i].entries) == 0 {
 				continue
 			}
-			if !foundOldest || bucket[0].idleSince.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = bucket[0].idleSince
-				foundOldest = true
+			if oldestIdx < 0 || opener.pool[i].entries[0].idleSince.Before(oldestTime) {
+				oldestIdx = i
+				oldestTime = opener.pool[i].entries[0].idleSince
 			}
 		}
-		if foundOldest {
-			bucket := opener.pool[oldestKey]
+		if oldestIdx >= 0 {
+			bucket := opener.pool[oldestIdx].entries
 			toClose = append(toClose, bucket[0].conn)
 			copy(bucket, bucket[1:])
 			bucket[len(bucket)-1] = gatewayIdleShardControlConn{}
 			bucket = bucket[:len(bucket)-1]
 			opener.idleCount--
 			if len(bucket) == 0 {
-				delete(opener.pool, oldestKey)
+				opener.deletePoolBucketAtLocked(oldestIdx)
+				if idx == len(opener.pool) {
+					idx = oldestIdx
+				}
 			} else {
-				opener.pool[oldestKey] = bucket
+				opener.pool[oldestIdx].entries = bucket
 			}
 		} else if len(kept) > 0 {
 			toClose = append(toClose, kept[0].conn)
@@ -277,7 +304,11 @@ func (opener *gatewayShardControlOpener) putIdle(
 		tlsGen:    tlsGen,
 		idleSince: now,
 	})
-	opener.pool[key] = kept
+	if idx >= 0 {
+		opener.pool[idx].entries = kept
+	} else {
+		opener.pool = append(opener.pool, gatewayShardControlPoolBucket{key: key, entries: kept})
+	}
 	opener.idleCount++
 	opener.mu.Unlock()
 	closePeerConnections(toClose)

@@ -175,13 +175,13 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCutOnce(
 		cutDigest := replication.Digest(sourceCut.Digest())
 		if runtime.frontendDrainAckedCut != cutDigest || runtime.frontendDrainAckedReceivers == nil {
 			runtime.frontendDrainAckedCut = cutDigest
-			runtime.frontendDrainAckedReceivers = make(map[frontendDrainAckedReceiver]struct{}, len(receivers))
+			runtime.frontendDrainAckedReceivers = make([]frontendDrainAckedReceiver, 0, len(receivers))
 		}
 		for _, receiver := range receivers {
 			ackedKey := frontendDrainAckedReceiver{node: receiver.node.NodeID,
 				incarnation: receiver.node.Incarnation, revision: receiver.node.Revision,
 				serviceKey: receiver.node.ServiceKeyDigest}
-			if _, done := runtime.frontendDrainAckedReceivers[ackedKey]; done {
+			if slices.Contains(runtime.frontendDrainAckedReceivers, ackedKey) {
 				acked++
 				continue
 			}
@@ -213,7 +213,7 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCutOnce(
 				return fmt.Errorf("prepared-ack receiver %s incarnation %d: %w", nodeIDHex(receiver.node.NodeID),
 					receiver.node.Incarnation, err)
 			}
-			runtime.frontendDrainAckedReceivers[ackedKey] = struct{}{}
+			runtime.frontendDrainAckedReceivers = append(runtime.frontendDrainAckedReceivers, ackedKey)
 			acked++
 		}
 		if acked == 0 {

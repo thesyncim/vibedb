@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -650,7 +650,7 @@ func execRequest(ctx context.Context, exec *gateway.Executor, req serveRequest) 
 		return &serveResponse{Error: errDurableExecBatchUnavailable.Error()}
 	case "exec", "", "query":
 	default:
-		return &serveResponse{Error: fmt.Sprintf("unknown operation %q", req.Op)}
+		return &serveResponse{Error: "unknown operation " + strconv.Quote(req.Op)}
 	}
 	q, err := buildQuery(req)
 	if err != nil {

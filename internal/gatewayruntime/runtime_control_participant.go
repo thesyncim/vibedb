@@ -35,15 +35,25 @@ func (runtime *Runtime) openCatalogDrainService(manifest gatewayReplicaControlMa
 		)
 	}
 	nodes := make([]rafttransport.NodeID, len(gateways))
-	roster := make(map[rafttransport.NodeID]map[uint64]struct{}, len(gateways))
+	roster := make([]controlRosterEntry, 0, len(gateways))
 	for index, endpoint := range gateways {
 		nodes[index] = endpoint.Member.Node
-		incarnations := roster[endpoint.Member.Node]
-		if incarnations == nil {
-			incarnations = make(map[uint64]struct{})
-			roster[endpoint.Member.Node] = incarnations
+		idx := -1
+		for i := range roster {
+			if roster[i].node == endpoint.Member.Node {
+				idx = i
+				break
+			}
 		}
-		incarnations[endpoint.Member.Incarnation] = struct{}{}
+		if idx < 0 {
+			roster = append(roster, controlRosterEntry{
+				node:         endpoint.Member.Node,
+				incarnations: controlRosterIncarnations{single: endpoint.Member.Incarnation},
+				occupied:     true,
+			})
+		} else if next, added := roster[idx].incarnations.add(endpoint.Member.Incarnation); added {
+			roster[idx].incarnations = next
+		}
 	}
 	if runtime.serviceDirectory != nil {
 		if cut, found := runtime.serviceDirectory.Cut(); found {
@@ -108,7 +118,7 @@ func (runtime *Runtime) openCatalogDrainService(manifest gatewayReplicaControlMa
 				for index := 0; index < envelope.Fence.MemberCount(); index++ {
 					member, memberFound := envelope.Fence.Member(index)
 					if memberFound && member.Node == identity.Node {
-						if _, incarnationFound := incarnations[member.Incarnation]; incarnationFound {
+						if incarnations.has(member.Incarnation) {
 							return true
 						}
 					}

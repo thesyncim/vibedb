@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -236,7 +235,8 @@ func (w *postgresTableWriters) resolveWriteTable(q gateway.Query) (string, error
 }
 
 func postgresTableJournalName(table string) string {
-	return fmt.Sprintf("%x.journal", sha256.Sum256([]byte(table)))
+	sum := sha256.Sum256([]byte(table))
+	return hexBytesString(sum[:]) + ".journal"
 }
 
 func openPostgresTableWriters(path string, authority serviceauthz.Authority, service postgresDurableService) (*postgresTableWriters, error) {

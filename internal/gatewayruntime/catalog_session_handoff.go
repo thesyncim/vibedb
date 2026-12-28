@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -97,7 +96,17 @@ func catalogSessionJournalPath(base string, generation uint64) string {
 	if generation == 1 {
 		return base
 	}
-	return fmt.Sprintf("%s.catalog-session-%020d", base, generation)
+	var num [20]byte
+	s := strconv.AppendUint(num[:0], generation, 10)
+	const prefix = ".catalog-session-"
+	out := make([]byte, 0, len(base)+len(prefix)+20)
+	out = append(out, base...)
+	out = append(out, prefix...)
+	for i := len(s); i < 20; i++ {
+		out = append(out, '0')
+	}
+	out = append(out, s...)
+	return string(out)
 }
 
 func catalogSessionHandoffPathsValid(handoff catalogSessionHandoff, base string) bool {

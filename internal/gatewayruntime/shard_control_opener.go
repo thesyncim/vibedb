@@ -15,6 +15,16 @@ import (
 // the fixed replica-control grammars. The endpoint directory is detached at
 // construction and the semaphore is held until the authenticated stream is
 // closed, so stalled peers cannot evade the configured connection bound.
+type gatewayShardControlPoolBucket struct {
+	key     gatewayShardControlPoolKey
+	entries []gatewayIdleShardControlConn
+}
+
+type gatewayReplicaControlMemberAddress struct {
+	identity gatewayReplicaControlIdentity
+	address  string
+}
+
 type gatewayShardControlOpener struct {
 	emptyBucket        []gatewayIdleShardControlConn // one cleared bucket reused across single-stream checks
 	mu                 sync.RWMutex
@@ -22,12 +32,12 @@ type gatewayShardControlOpener struct {
 	tlsGeneration      uint64
 	deadline           rafttransport.DeadlineFunc
 	dial               func(context.Context, string) (net.Conn, error)
-	addresses          map[rafttransport.NodeID]string
-	members            map[gatewayReplicaControlIdentity]string
-	current            map[rafttransport.NodeID]uint64
+	addresses          nodeIDTable[string]
+	members            []gatewayReplicaControlMemberAddress
+	current            nodeIDTable[uint64]
 	revision           uint64
 	slots              chan struct{}
-	pool               map[gatewayShardControlPoolKey][]gatewayIdleShardControlConn
+	pool               []gatewayShardControlPoolBucket
 	idleCount          int
 	maxIdlePerEndpoint int
 	idleTimeout        time.Duration
@@ -36,6 +46,25 @@ type gatewayShardControlOpener struct {
 	closeCtx           context.Context
 	closeCancel        context.CancelFunc
 	handshakes         atomic.Uint64
+}
+
+func (opener *gatewayShardControlOpener) findMemberLocked(id gatewayReplicaControlIdentity) (string, bool) {
+	for i := range opener.members {
+		if opener.members[i].identity == id {
+			return opener.members[i].address, true
+		}
+	}
+	return "", false
+}
+
+func (opener *gatewayShardControlOpener) setMemberLocked(id gatewayReplicaControlIdentity, address string) {
+	for i := range opener.members {
+		if opener.members[i].identity == id {
+			opener.members[i].address = address
+			return
+		}
+	}
+	opener.members = append(opener.members, gatewayReplicaControlMemberAddress{identity: id, address: address})
 }
 
 type gatewayReplicaControlIdentity struct {
@@ -54,26 +83,35 @@ func newGatewayShardControlOpener(
 		maxConnections > 4096 || len(endpoints) == 0 {
 		return nil, errGatewayReplicaControl
 	}
-	addresses := make(map[rafttransport.NodeID]string, len(endpoints))
-	members := make(map[gatewayReplicaControlIdentity]string, len(endpoints))
-	current := make(map[rafttransport.NodeID]uint64, len(endpoints))
+	addresses := newNodeIDTable[string](len(endpoints))
+	members := make([]gatewayReplicaControlMemberAddress, 0, len(endpoints))
+	current := newNodeIDTable[uint64](len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint.Node == (rafttransport.NodeID{}) || endpoint.ControlAddress == "" {
 			return nil, errGatewayReplicaControl
 		}
-		if prior, found := addresses[endpoint.Node]; found && prior != endpoint.ControlAddress {
+		if prior, found := addresses.get(endpoint.Node); found && prior != endpoint.ControlAddress {
 			return nil, errGatewayReplicaControl
 		}
-		addresses[endpoint.Node] = endpoint.ControlAddress
+		addresses.put(endpoint.Node, endpoint.ControlAddress)
 		if endpoint.NodeIncarnation == 0 {
 			continue
 		}
 		identity := gatewayReplicaControlIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		if prior, found := members[identity]; found && prior != endpoint.ControlAddress {
-			return nil, errGatewayReplicaControl
+		foundMember := false
+		for i := range members {
+			if members[i].identity == identity {
+				if members[i].address != endpoint.ControlAddress {
+					return nil, errGatewayReplicaControl
+				}
+				foundMember = true
+				break
+			}
 		}
-		members[identity] = endpoint.ControlAddress
-		current[endpoint.Node] = endpoint.NodeIncarnation
+		if !foundMember {
+			members = append(members, gatewayReplicaControlMemberAddress{identity: identity, address: endpoint.ControlAddress})
+		}
+		current.put(endpoint.Node, endpoint.NodeIncarnation)
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &gatewayShardControlOpener{
@@ -86,7 +124,6 @@ func newGatewayShardControlOpener(
 		current:            current,
 		revision:           1,
 		slots:              make(chan struct{}, maxConnections),
-		pool:               make(map[gatewayShardControlPoolKey][]gatewayIdleShardControlConn),
 		maxIdlePerEndpoint: min(defaultShardControlMaxIdlePerEndpoint, maxConnections),
 		idleTimeout:        defaultShardControlIdleTimeout,
 		now:                time.Now,
@@ -115,14 +152,14 @@ func (opener *gatewayShardControlOpener) Update(
 	if revision == opener.revision {
 		for _, endpoint := range endpoints {
 			if endpoint.NodeIncarnation == 0 {
-				if address, found := opener.addresses[endpoint.Node]; !found || address != endpoint.ControlAddress {
+				if address, found := opener.addresses.get(endpoint.Node); !found || address != endpoint.ControlAddress {
 					opener.mu.Unlock()
 					return errGatewayReplicaControl
 				}
 				continue
 			}
 			identity := gatewayReplicaControlIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-			if address, found := opener.members[identity]; !found || address != endpoint.ControlAddress {
+			if address, found := opener.findMemberLocked(identity); !found || address != endpoint.ControlAddress {
 				opener.mu.Unlock()
 				return errGatewayReplicaControl
 			}
@@ -137,14 +174,14 @@ func (opener *gatewayShardControlOpener) Update(
 			return errGatewayReplicaControl
 		}
 		if endpoint.NodeIncarnation == 0 {
-			if address, found := opener.addresses[endpoint.Node]; found && address != endpoint.ControlAddress {
+			if address, found := opener.addresses.get(endpoint.Node); found && address != endpoint.ControlAddress {
 				opener.mu.Unlock()
 				return errGatewayReplicaControl
 			}
 			continue
 		}
 		identity := gatewayReplicaControlIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		if prior, found := opener.members[identity]; found && prior != endpoint.ControlAddress {
+		if prior, found := opener.findMemberLocked(identity); found && prior != endpoint.ControlAddress {
 			opener.mu.Unlock()
 			return errGatewayReplicaControl
 		}
@@ -154,19 +191,19 @@ func (opener *gatewayShardControlOpener) Update(
 			continue
 		}
 		identity := gatewayReplicaControlIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		opener.members[identity] = endpoint.ControlAddress
-		if current, found := opener.current[endpoint.Node]; !found || endpoint.NodeIncarnation >= current {
+		opener.setMemberLocked(identity, endpoint.ControlAddress)
+		if current, found := opener.current.get(endpoint.Node); !found || endpoint.NodeIncarnation >= current {
 			// The exact identity map above is authoritative. The node map is a
 			// fallback for older control clients and follows the newest
 			// incarnation monotonically.
-			if oldAddress := opener.addresses[endpoint.Node]; oldAddress != "" && oldAddress != endpoint.ControlAddress {
+			if oldAddress, _ := opener.addresses.get(endpoint.Node); oldAddress != "" && oldAddress != endpoint.ControlAddress {
 				toClose = opener.evictKeyLocked(gatewayShardControlPoolKey{
 					node:    endpoint.Node,
 					address: oldAddress,
 				}, toClose)
 			}
-			opener.addresses[endpoint.Node] = endpoint.ControlAddress
-			opener.current[endpoint.Node] = endpoint.NodeIncarnation
+			opener.addresses.put(endpoint.Node, endpoint.ControlAddress)
+			opener.current.put(endpoint.Node, endpoint.NodeIncarnation)
 		}
 	}
 	opener.revision = revision
@@ -192,7 +229,7 @@ func (opener *gatewayShardControlOpener) OpenShardControl(
 	}
 	opener.mu.RLock()
 	closed := opener.closed
-	address, found := opener.addresses[node]
+	address, found := opener.addresses.get(node)
 	opener.mu.RUnlock()
 	if closed {
 		return nil, net.ErrClosed
@@ -215,9 +252,9 @@ func (opener *gatewayShardControlOpener) openControlEndpointUntil(ctx context.Co
 	}
 	opener.mu.RLock()
 	closed := opener.closed
-	address, found := opener.members[gatewayReplicaControlIdentity{
+	address, found := opener.findMemberLocked(gatewayReplicaControlIdentity{
 		node: endpoint.Node, incarnation: endpoint.NodeIncarnation,
-	}]
+	})
 	opener.mu.RUnlock()
 	if closed {
 		return nil, net.ErrClosed

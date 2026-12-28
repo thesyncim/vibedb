@@ -150,7 +150,7 @@ func (factory *gatewayHotSplitFactory) resolveSource(
 	if err != nil {
 		return gatewaySplitSource{}, err
 	}
-	source, found := validated[leaf.Group]
+	source, found := validated.get(leaf.Group)
 	if !found {
 		return gatewaySplitSource{}, errGatewayHotSplitSourceUnregistered
 	}

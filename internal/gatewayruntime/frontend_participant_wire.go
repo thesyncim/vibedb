@@ -358,7 +358,7 @@ func (runtime *Runtime) scanRemoteGatewayParticipant(
 	}
 	addressOf := func(member gateway.ClusterCatalogDrainMember) (string, bool) {
 		runtime.clusterControlOpener.mu.RLock()
-		address, found := runtime.clusterControlOpener.members[member]
+		address, found := runtime.clusterControlOpener.findMemberLocked(member)
 		runtime.clusterControlOpener.mu.RUnlock()
 		return address, found
 	}
@@ -379,7 +379,7 @@ func (runtime *Runtime) prepareRemoteFrontendDrain(
 	}
 	addressOf := func(member gateway.ClusterCatalogDrainMember) (string, bool) {
 		runtime.clusterControlOpener.mu.RLock()
-		address, found := runtime.clusterControlOpener.members[member]
+		address, found := runtime.clusterControlOpener.findMemberLocked(member)
 		runtime.clusterControlOpener.mu.RUnlock()
 		return address, found
 	}

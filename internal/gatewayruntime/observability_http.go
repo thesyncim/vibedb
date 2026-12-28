@@ -132,7 +132,7 @@ func RegisterDebugObservabilityRoutes(mux *http.ServeMux, cfg DebugObservability
 		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 			parsed, parseErr := strconv.Atoi(rawLimit)
 			if parseErr != nil || parsed < 0 || parsed > maxStatStatementsLimit {
-				writeObservabilityJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid limit %q (expected 0..%d)", rawLimit, maxStatStatementsLimit))
+				writeObservabilityJSONError(w, http.StatusBadRequest, "invalid limit "+strconv.Quote(rawLimit)+" (expected 0.."+strconv.Itoa(maxStatStatementsLimit)+")")
 				return
 			}
 			limit = parsed
@@ -204,7 +204,7 @@ func RegisterDebugObservabilityRoutes(mux *http.ServeMux, cfg DebugObservability
 		if rawMinAge := strings.TrimSpace(q.Get("min_age_ms")); rawMinAge != "" {
 			parsed, err := strconv.ParseInt(rawMinAge, 10, 64)
 			if err != nil || parsed < 0 {
-				writeObservabilityJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid min_age_ms %q", rawMinAge))
+				writeObservabilityJSONError(w, http.StatusBadRequest, "invalid min_age_ms "+strconv.Quote(rawMinAge))
 				return
 			}
 			minAgeMs = parsed

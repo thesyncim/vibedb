@@ -3,6 +3,7 @@ package shardservice
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"slices"
@@ -46,29 +47,85 @@ var (
 	ErrRowLockInvalid = errors.New("shardservice: invalid row lock request")
 )
 
+type groupLockEntry struct {
+	key   raftmember.GroupKey
+	table *groupLockTable
+}
+
+type groupLockMap struct {
+	entries []groupLockEntry
+	mask    uint64
+}
+
+func hashGroupKey64(k raftmember.GroupKey) uint64 {
+	h := binary.LittleEndian.Uint64(k.GroupID[0:8]) ^
+		(binary.LittleEndian.Uint64(k.GroupID[8:16]) * 0x9e3779b97f4a7c15) ^
+		binary.LittleEndian.Uint64(k.ShardIncarnation[0:8]) ^
+		(k.TopologyRecoveryEpoch * 0xbf58476d1ce4e5b9)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func buildGroupLockMap(items []groupLockEntry) *groupLockMap {
+	if len(items) == 0 {
+		return nil
+	}
+	need := len(items) * 2
+	if need < 8 {
+		need = 8
+	}
+	capPow2 := 1 << bits.Len(uint(need-1))
+	entries := make([]groupLockEntry, capPow2)
+	mask := uint64(capPow2 - 1)
+	for _, item := range items {
+		idx := hashGroupKey64(item.key) & mask
+		for entries[idx].table != nil {
+			idx = (idx + 1) & mask
+		}
+		entries[idx] = item
+	}
+	return &groupLockMap{entries: entries, mask: mask}
+}
+
+func (m *groupLockMap) get(group raftmember.GroupKey) *groupLockTable {
+	if m == nil || len(m.entries) == 0 {
+		return nil
+	}
+	idx := hashGroupKey64(group) & m.mask
+	for {
+		e := &m.entries[idx]
+		if e.table == nil {
+			return nil
+		}
+		if e.key == group {
+			return e.table
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
 // RowLockManager manages in-memory, Raft-term-fenced pessimistic row locks on
 // one ReplicatedServer shard process.
 //
-// Group lookups use a wait-free RCU snapshot (atomic.Pointer), and each group's
-// lock table is partitioned across 16 cache-line-padded shards. When no row locks
-// are active, GateWrite performs a single atomic load and allocates zero bytes
-// (0 B/op, 0 allocs/op).
+// Group lookups use a wait-free RCU snapshot (atomic.Pointer) over a flat
+// open-addressed table, and each group's lock table is partitioned across 16
+// cache-line-padded shards. When no row locks are active, GateWrite performs a
+// single atomic load and allocates zero bytes (0 B/op, 0 allocs/op).
 type RowLockManager struct {
 	totalActive atomic.Int64
 	groupsMu    sync.Mutex
-	groups      map[raftmember.GroupKey]*groupLockTable
-	groupsSnap  atomic.Pointer[map[raftmember.GroupKey]*groupLockTable]
+	groups      []groupLockEntry
+	groupsSnap  atomic.Pointer[groupLockMap]
 	nowFn       atomic.Pointer[func() time.Time]
 }
 
 // NewRowLockManager creates a new shard-leader RowLockManager.
 func NewRowLockManager() *RowLockManager {
-	m := &RowLockManager{
-		groups: make(map[raftmember.GroupKey]*groupLockTable),
-	}
-	snap := make(map[raftmember.GroupKey]*groupLockTable)
-	m.groupsSnap.Store(&snap)
-	return m
+	return &RowLockManager{}
 }
 
 // SetClock overrides the clock used for lease expiry (intended for tests).
@@ -100,11 +157,7 @@ func (m *RowLockManager) ActiveCount() int64 {
 }
 
 func (m *RowLockManager) getGroup(group raftmember.GroupKey) *groupLockTable {
-	snap := m.groupsSnap.Load()
-	if snap == nil {
-		return nil
-	}
-	return (*snap)[group]
+	return m.groupsSnap.Load().get(group)
 }
 
 func (m *RowLockManager) getOrCreateGroup(group raftmember.GroupKey, term uint64) *groupLockTable {
@@ -113,16 +166,14 @@ func (m *RowLockManager) getOrCreateGroup(group raftmember.GroupKey, term uint64
 	}
 	m.groupsMu.Lock()
 	defer m.groupsMu.Unlock()
-	if gt := m.groups[group]; gt != nil {
-		return gt
+	for i := range m.groups {
+		if m.groups[i].key == group {
+			return m.groups[i].table
+		}
 	}
 	gt := newGroupLockTable(term)
-	m.groups[group] = gt
-	next := make(map[raftmember.GroupKey]*groupLockTable, len(m.groups))
-	for k, v := range m.groups {
-		next[k] = v
-	}
-	m.groupsSnap.Store(&next)
+	m.groups = append(m.groups, groupLockEntry{key: group, table: gt})
+	m.groupsSnap.Store(buildGroupLockMap(m.groups))
 	return gt
 }
 
@@ -141,7 +192,7 @@ func (m *RowLockManager) DropGroup(group raftmember.GroupKey) {
 	retired := m.dropAllShardsLocked(gt, gt.term.Load()+1, nil)
 	gt.unlockShards(allShards)
 	gt.waitMu.Lock()
-	clear(gt.waitingOn)
+	gt.waitingOn.clear()
 	gt.waitMu.Unlock()
 	gt.retireOwnerLeases(retired)
 }
@@ -170,7 +221,7 @@ func (m *RowLockManager) advanceGroupTerm(gt *groupLockTable, newTerm uint64) {
 	gt.unlockShards(allShards)
 	if changed {
 		gt.waitMu.Lock()
-		clear(gt.waitingOn)
+		gt.waitingOn.clear()
 		gt.waitMu.Unlock()
 		gt.retireOwnerLeases(retired)
 	}
@@ -191,13 +242,18 @@ func (m *RowLockManager) dropAllShardsLocked(gt *groupLockTable, nextTerm uint64
 		clear(sh.slots)
 		sh.slots = sh.slots[:0]
 		sh.freeSlots = sh.freeSlots[:0]
-		for owner, entry := range sh.ownerLocks {
+		for i := range sh.ownerLocks.slots {
+			s := &sh.ownerLocks.slots[i]
+			if s.state != ownerSlotOccupied {
+				continue
+			}
+			entry := s.val
 			if n := len(entry.locks); n > 0 {
 				if entry.lease.state.Add(-int64(n)) == 0 {
 					retired = append(retired, entry.lease)
 				}
 			}
-			sh.deleteOwnerEntryLocked(owner, entry)
+			sh.deleteOwnerEntryLocked(s.key, entry)
 		}
 		if prev := sh.active.Swap(0); prev != 0 {
 			gt.activeCount.Add(-prev)
@@ -223,14 +279,15 @@ func (m *RowLockManager) ReapExpired(now time.Time) int {
 		now = m.now()
 	}
 	snap := m.groupsSnap.Load()
-	if snap == nil || len(*snap) == 0 {
+	if snap == nil || len(snap.entries) == 0 {
 		return 0
 	}
 	nowNs := timeToUnixNano(now)
 	reaped := 0
 	var retiredBuf [8]*rowLockOwnerLease
-	for _, gt := range *snap {
-		if gt.activeCount.Load() == 0 {
+	for _, entry := range snap.entries {
+		gt := entry.table
+		if gt == nil || gt.activeCount.Load() == 0 {
 			continue
 		}
 		for i := range gt.shards {
