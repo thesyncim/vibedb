@@ -148,8 +148,8 @@ func firstNonEmptyEnv(keys ...string) string {
 }
 
 func parseEnvBool(key string) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
-	return v == "1" || v == "true" || v == "yes"
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 }
 
 // BackupSummary describes a verified base or incremental backup in an archive.

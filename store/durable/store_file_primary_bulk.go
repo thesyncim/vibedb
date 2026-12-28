@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -128,7 +129,9 @@ func createFromBorrowedRecords(
 	maxKey := min(normalized.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes)
 	maxDoc := normalized.MaxDocumentBytes
 	maxInline := normalized.InlineValueBytes
-	records := make([]storeio.PrimaryGraphRecord, count)
+	pooledRecords := acquireFileStoreBulkRecords(count)
+	defer releaseFileStoreBulkRecords(pooledRecords)
+	records := *pooledRecords
 	if byteRecordsIn != nil {
 		for i := range byteRecordsIn {
 			key := byteRecordsIn[i].Key
@@ -142,9 +145,7 @@ func createFromBorrowedRecords(
 			if len(value) > maxInline {
 				return 0, ErrPrimaryCutoverUnsupported
 			}
-			records[i] = storeio.PrimaryGraphRecord{
-				Key: byteview.String(key), Value: byteview.String(value),
-			}
+			records[i] = storeio.BorrowPrimaryGraphRecord(key, value)
 		}
 	} else {
 		for i := range recordsIn {
@@ -237,18 +238,23 @@ func CreateFromPrimary(
 	}
 
 	var (
-		source  *store.State
-		records []storeio.PrimaryGraphRecord
+		source        *store.State
+		pooledRecords *[]storeio.PrimaryGraphRecord
+		records       []storeio.PrimaryGraphRecord
 	)
 	err = collection.WithBulkSnapshot(func(snapshot *store.State) error {
 		source = snapshot
 		var collectErr error
-		records, collectErr = collectFileStoreBulkRecords(snapshot, normalized)
+		pooledRecords, collectErr = collectFileStoreBulkRecords(snapshot, normalized)
 		if collectErr != nil {
 			return collectErr
 		}
+		records = *pooledRecords
 		return sortPrimaryBulkRecords(records)
 	})
+	if pooledRecords != nil {
+		defer releaseFileStoreBulkRecords(pooledRecords)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -578,6 +584,23 @@ func createFromPrimaryGraphRecords(
 // the arena compact without moving earlier rewritten records or reserving each
 // document's configured maximum. The pinned encoder preserves number spellings
 // and otherwise only preserves or shrinks source bytes.
+const maxCanonicalEntryPoolCap = 4096
+
+var canonicalBulkEntryPool = memlife.NewPool[[]vibejson.IndexEntry](
+	func() *[]vibejson.IndexEntry {
+		entries := make([]vibejson.IndexEntry, 0, 128)
+		return &entries
+	},
+	func(entries *[]vibejson.IndexEntry) bool {
+		if cap(*entries) > maxCanonicalEntryPoolCap {
+			*entries = nil
+			return false
+		}
+		*entries = memlife.ReuseCap(*entries, maxCanonicalEntryPoolCap)
+		return true
+	},
+)
+
 func canonicalizePrimaryBulkRecords(
 	records []storeio.PrimaryGraphRecord,
 	indexOptions document.IndexOptions,
@@ -585,7 +608,12 @@ func canonicalizePrimaryBulkRecords(
 ) error {
 	var arena []byte
 	var ws storeio.CanonicalWorkspace
-	entryStore := make([]vibejson.IndexEntry, 0, 128)
+	pooledEntries := canonicalBulkEntryPool.Get()
+	entryStore := (*pooledEntries)[:0]
+	defer func() {
+		*pooledEntries = entryStore
+		canonicalBulkEntryPool.Put(pooledEntries)
+	}()
 	for at := range records {
 		raw := byteview.Bytes(records[at].Value)
 		if len(raw) == 0 || len(raw) > maxDocumentBytes {

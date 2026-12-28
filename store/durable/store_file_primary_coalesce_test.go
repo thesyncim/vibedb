@@ -28,7 +28,7 @@ func openCoalesceTestTable(t testing.TB, name string, seedCount int, valSize int
 			buf[j] = alphabet[rng.IntN(len(alphabet))]
 		}
 		doc := fmt.Appendf(nil, `{"id":%d,"payload":"%s"}`, i, buf)
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			t.Fatal(err)
 		}
 		live[key] = doc

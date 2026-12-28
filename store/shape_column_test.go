@@ -504,7 +504,7 @@ func TestAppendFieldRowsResolvesTemplatedDocuments(t *testing.T) {
 	const rows = 32
 	for i := range rows {
 		doc := fmt.Appendf(nil, `{"id":%d,"name":"user-%04d"}`, i, i)
-		if err := builder.Append(fmt.Sprintf("k%04d", i), doc); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%04d", i)), doc); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
 	}
@@ -552,7 +552,7 @@ func TestAppendFieldTypedAndFieldsResolveTemplatedDocuments(t *testing.T) {
 	const rows = 32
 	for i := range rows {
 		doc := fmt.Appendf(nil, `{"id":%d,"active":%t,"name":"user-%04d"}`, i, i%2 == 0, i)
-		if err := builder.Append(fmt.Sprintf("k%04d", i), doc); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%04d", i)), doc); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
 	}

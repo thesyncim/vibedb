@@ -85,7 +85,8 @@ func parsePGDSN(dsn string) (pgDSN, error) {
 			continue
 		}
 		v = strings.Trim(v, `"'`)
-		switch strings.ToLower(k) {
+		var keyBuf [32]byte
+		switch string(appendLowerASCII(keyBuf[:0], k)) {
 		case "host", "hostaddr":
 			host = v
 		case "port":

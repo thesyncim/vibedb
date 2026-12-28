@@ -18,7 +18,7 @@ func TestFileProjectionBorrowsLargeDictionaryReview(t *testing.T) {
 	text := strings.Repeat("dictionary value ", 512)
 	for row := range 4 {
 		key := fmt.Sprintf("%05d", row)
-		if err := builder.Append(key, fmt.Appendf(nil, `{"id":%q,"text":%q}`, key, text)); err != nil {
+		if err := builder.Append([]byte(key), fmt.Appendf(nil, `{"id":%q,"text":%q}`, key, text)); err != nil {
 			t.Fatal(err)
 		}
 	}

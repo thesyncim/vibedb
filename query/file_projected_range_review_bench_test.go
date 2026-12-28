@@ -26,7 +26,7 @@ func BenchmarkProjectedRangeReview(b *testing.B) {
 				fmt.Sprintf("group-%02d-%s", (row+field)%37, strings.Repeat(string(rune('a'+field)), 80)))
 		}
 		doc = append(doc, '}')
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			b.Fatal(err)
 		}
 	}

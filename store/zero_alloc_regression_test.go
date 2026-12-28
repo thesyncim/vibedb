@@ -124,7 +124,7 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 			for i := range count {
 				doc := fmt.Appendf(nil, `{"id":%d,"tag":"t%d","score":%d.5,"active":%t,"meta":{"k":"v%d"}}`,
 					i, i%8, i, i%2 == 0, i%4)
-				if err := b.Append(fmt.Sprintf("k%04d", i), doc); err != nil {
+				if err := b.Append([]byte(fmt.Sprintf("k%04d", i)), doc); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -309,7 +309,7 @@ func BenchmarkStoreMappedKeyLookup(b *testing.B) {
 	for i := range count {
 		keys[i] = fmt.Sprintf("user:%06d", i)
 		keyBytes[i] = []byte(keys[i])
-		if err := builder.Append(keys[i], fmt.Appendf(nil, `{"id":%d,"score":%d,"active":true}`, i, i*3)); err != nil {
+		if err := builder.Append(keyBytes[i], fmt.Appendf(nil, `{"id":%d,"score":%d,"active":true}`, i, i*3)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -340,7 +340,7 @@ func BenchmarkStoreTemplateFieldScan(b *testing.B) {
 	}
 	for i := range count {
 		doc := fmt.Appendf(nil, `{"id":%d,"name":"u%04d","score":%d.25,"meta":{"region":"us-%d"}}`, i, i, i, i%8)
-		if err := builder.Append(fmt.Sprintf("k:%06d", i), doc); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k:%06d", i)), doc); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -396,7 +396,7 @@ func BenchmarkStorePackedIndexLookup(b *testing.B) {
 	}
 	for i := range count {
 		doc := fmt.Appendf(nil, `{"id":%d,"bucket":"b%04d"}`, i, i)
-		if err := builder.Append(fmt.Sprintf("k:%06d", i), doc); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k:%06d", i)), doc); err != nil {
 			b.Fatal(err)
 		}
 	}

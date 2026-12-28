@@ -81,7 +81,7 @@ func TestStoreBuilderPageArenaAllocation(t *testing.T) {
 	}
 	rows := pages * MaxChunkDocuments
 	for i := range rows {
-		if err := builder.Append(fmt.Sprintf("doc:%08d", i), storeBulkDoc(i)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("doc:%08d", i)), storeBulkDoc(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -133,10 +133,10 @@ func TestStoreBuilderPageArenaAllocation(t *testing.T) {
 // page's dozen allocations into three, and no per-row allocation exists at all.
 func TestStoreBuilderBulkLoadAllocation(t *testing.T) {
 	const rows = 64 * MaxChunkDocuments
-	keys := make([]string, rows)
+	keys := make([][]byte, rows)
 	bodies := make([][]byte, rows)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("doc:%08d", i)
+		keys[i] = fmt.Appendf(nil, "doc:%08d", i)
 		bodies[i] = storeBulkDoc(i)
 	}
 	var collection *Table
@@ -328,7 +328,7 @@ func TestStoreBuilderPageReservationRoundTrips(t *testing.T) {
 				default:
 					body = storeBulkDoc(i)
 				}
-				if err := builder.Append(key, body); err != nil {
+				if err := builder.Append([]byte(key), body); err != nil {
 					t.Fatal(err)
 				}
 				want[key] = string(body)

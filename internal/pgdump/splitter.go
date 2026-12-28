@@ -485,7 +485,7 @@ func parseCopyFromStdinHeader(raw string) (CopyHeader, bool, error) {
 		if w == "" {
 			return "", fmt.Errorf("pgdump: expected identifier in COPY header near %q", raw[i:])
 		}
-		return strings.ToLower(w), nil
+		return lowerASCIIIfNeeded(w), nil
 	}
 
 	kw := readWord()

@@ -4,6 +4,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Snapshot posting probes expose the online index without exposing mutable
@@ -87,7 +88,7 @@ func (s Snapshot) appendWhereKeys(dst []string, kind storeProbeKind, path string
 			slots[chunk.Ord[slot]] = uint8(slot)
 		}
 		for _, row := range rows {
-			dst = append(dst, chunk.Key(int(slots[row])))
+			dst = append(dst, byteview.String(chunk.KeyBytes(int(slots[row]))))
 		}
 		return true
 	})

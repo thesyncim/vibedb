@@ -28,7 +28,7 @@ func buildIndexedPrimaryFile(
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		if err := builder.Append(key, docs[key]); err != nil {
+		if err := builder.Append([]byte(key), docs[key]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -284,7 +284,7 @@ func TestSyncPrimaryIndexedJournalReplayAfterCrashWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"country":"c00","v":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"country":"c00","v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()
@@ -560,7 +560,7 @@ func TestFilePrimaryIndexedCommitCrashBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"country":"c00","i":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"country":"c00","i":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()

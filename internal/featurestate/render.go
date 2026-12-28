@@ -7,39 +7,74 @@ import (
 	"io/fs"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Keep the short reader guidance separate from the full evidence contracts.
-var guidance = map[string]string{
-	"Static shard routing and scatter reads":          "The command lacks a process-kill or scaling benchmark.",
-	"Authenticated and authorized service transport":  "Rotation and unauthorized forwarding have separate fault tests.",
-	"Coherent multi-shard reads":                      "The fault tests cover selected queries. General SQL remains unverified.",
-	"Snapshot reads at one timestamp across groups":   "An ordinary read_batch can see different times across groups.",
-	"Bounded distributed metrics":                     "Group queries require GroupProvider. Commit counts omit quorum latency.",
-	"Distributed clock model and skew resilience":     "The tests cover selected clock jumps and restarts.",
-	"Byte-bounded distributed transactions":           "Static gateways cannot submit general multi-shard exec_batch requests.",
-	"Fused multi-shard RF3 transaction orchestration": "The workload omits computed updates and total network traffic.",
-	"RF3 transaction recovery reads":                  "Byte counts cover client requests, responses and snapshot payloads.",
-	"Durable RF3 request ledger":                      "Tests include lost recovery replies and concurrent retries.",
-	"Global exact index routing and maintenance":      "Computed updates still need external fault tests.",
-	"Atomic multi-relation replicated apply":          "The process test replaces entire documents.",
-	"RF3 proposal serving and exact retry":            "Live reload and 64-group scaling remain untested across processes.",
-	"Development cluster and Kubernetes test tooling": "The Kubernetes tests omit gateway failover and cloud volumes.",
-	"Automatic Raft WAL retention":                    "Crash testing covers one three-voter configuration.",
-	"Bounded online storage compaction":               "RF3 compaction under load lacks a required test.",
-	"Live RF3 backup export":                          "Backup during leader loss still needs a required process test.",
-	"Fresh-identity RF3 restore activation":           "Cross-build schema migration remains unsupported.",
-	"Raft linearizable and follower point reads":      "External tests do not measure follower staleness latency.",
-	"RF3 follower SQL reads and closed timestamps":    "The tests do not measure staleness or follower offload.",
-	"Learner promotion, removal, and leader transfer": "Failure recovery can keep the newly elected leader.",
-	"Online snapshot artifact transfer":               "CI requires three runs without skips.",
-	"Automatic split and replica-move execution":      "Range-scan routing still needs verification.",
-	"Replicated catalog and distributed DDL":          "Mixed-version upgrades and DDL rollback lack fault tests.",
-	"Hot-shard detection and rebalancing":             "Network counts omit traffic outside client and snapshot payloads.",
-	"Shared node log persistence":                     "Restart tests exclude torn WAL writes.",
-	"Seamless physical-node scale-out and scale-in":   "The benchmark covers one cluster layout.",
-	"Frontend drain on node retirement":               "A client that stays connected can hold up retirement.",
-	"Node migration budget and pressure feedback":     "The default rates need tuning for the target device.",
+func featureGuidance(name string) string {
+	switch name {
+	case "Static shard routing and scatter reads":
+		return "The command lacks a process-kill or scaling benchmark."
+	case "Authenticated and authorized service transport":
+		return "Rotation and unauthorized forwarding have separate fault tests."
+	case "Coherent multi-shard reads":
+		return "The fault tests cover selected queries. General SQL remains unverified."
+	case "Snapshot reads at one timestamp across groups":
+		return "An ordinary read_batch can see different times across groups."
+	case "Bounded distributed metrics":
+		return "Group queries require GroupProvider. Commit counts omit quorum latency."
+	case "Distributed clock model and skew resilience":
+		return "The tests cover selected clock jumps and restarts."
+	case "Byte-bounded distributed transactions":
+		return "Static gateways cannot submit general multi-shard exec_batch requests."
+	case "Fused multi-shard RF3 transaction orchestration":
+		return "The workload omits computed updates and total network traffic."
+	case "RF3 transaction recovery reads":
+		return "Byte counts cover client requests, responses and snapshot payloads."
+	case "Durable RF3 request ledger":
+		return "Tests include lost recovery replies and concurrent retries."
+	case "Global exact index routing and maintenance":
+		return "Computed updates still need external fault tests."
+	case "Atomic multi-relation replicated apply":
+		return "The process test replaces entire documents."
+	case "RF3 proposal serving and exact retry":
+		return "Live reload and 64-group scaling remain untested across processes."
+	case "Development cluster and Kubernetes test tooling":
+		return "The Kubernetes tests omit gateway failover and cloud volumes."
+	case "Automatic Raft WAL retention":
+		return "Crash testing covers one three-voter configuration."
+	case "Bounded online storage compaction":
+		return "RF3 compaction under load lacks a required test."
+	case "Live RF3 backup export":
+		return "Backup during leader loss still needs a required process test."
+	case "Fresh-identity RF3 restore activation":
+		return "Cross-build schema migration remains unsupported."
+	case "Raft linearizable and follower point reads":
+		return "External tests do not measure follower staleness latency."
+	case "RF3 follower SQL reads and closed timestamps":
+		return "The tests do not measure staleness or follower offload."
+	case "Learner promotion, removal, and leader transfer":
+		return "Failure recovery can keep the newly elected leader."
+	case "Online snapshot artifact transfer":
+		return "CI requires three runs without skips."
+	case "Automatic split and replica-move execution":
+		return "Range-scan routing still needs verification."
+	case "Replicated catalog and distributed DDL":
+		return "Mixed-version upgrades and DDL rollback lack fault tests."
+	case "Hot-shard detection and rebalancing":
+		return "Network counts omit traffic outside client and snapshot payloads."
+	case "Shared node log persistence":
+		return "Restart tests exclude torn WAL writes."
+	case "Seamless physical-node scale-out and scale-in":
+		return "The benchmark covers one cluster layout."
+	case "Frontend drain on node retirement":
+		return "A client that stays connected can hold up retirement."
+	case "Node migration budget and pressure feedback":
+		return "The default rates need tuning for the target device."
+	default:
+		return ""
+	}
 }
 
 type manifestLocation struct {
@@ -50,12 +85,12 @@ type manifestLocation struct {
 //go:embed manifest_*.go
 var manifestSources embed.FS
 
-func manifestSourceIndex() map[string]manifestLocation {
+func manifestSourceIndex() *bytemap.Table[manifestLocation] {
 	entries, err := fs.ReadDir(manifestSources, ".")
 	if err != nil {
 		panic("read embedded manifest sources: " + err.Error())
 	}
-	index := make(map[string]manifestLocation, len(Distributed))
+	index := bytemap.NewTable[manifestLocation](len(Distributed))
 	for _, entry := range entries {
 		data, err := fs.ReadFile(manifestSources, entry.Name())
 		if err != nil {
@@ -70,11 +105,11 @@ func manifestSourceIndex() map[string]manifestLocation {
 			if err != nil {
 				continue
 			}
-			if prev, exists := index[name]; exists {
+			if prev, exists := index.GetString(name); exists {
 				panic(fmt.Sprintf("duplicate feature declaration %q in %s:%d and %s:%d",
 					name, prev.file, prev.line, entry.Name(), i+1))
 			}
-			index[name] = manifestLocation{file: entry.Name(), line: i + 1}
+			index.PutString(name, manifestLocation{file: entry.Name(), line: i + 1})
 		}
 	}
 	return index
@@ -100,8 +135,9 @@ against your deployment before relying on the feature.
 `)
 	locations := manifestSourceIndex()
 	for _, f := range Distributed {
-		loc, found := locations[f.Name]
-		if !found || guidance[f.Name] == "" {
+		loc, found := locations.GetString(f.Name)
+		summary := featureGuidance(f.Name)
+		if !found || summary == "" {
 			panic("missing feature summary or declaration for " + f.Name)
 		}
 		id := strings.NewReplacer(",", "", " ", "-").Replace(strings.ToLower(f.Name))
@@ -112,7 +148,7 @@ against your deployment before relying on the feature.
 				break
 			}
 		}
-		fmt.Fprintf(&out, "| <a id=%q></a>[%s](../internal/featurestate/%s#L%d) | %s | %s | %s | %s |\n", id, f.Name, loc.file, loc.line, f.Shipped.Status.label(), f.Qualification.Status.label(), guidance[f.Name], evidence)
+		fmt.Fprintf(&out, "| <a id=%q></a>[%s](../internal/featurestate/%s#L%d) | %s | %s | %s | %s |\n", id, f.Name, loc.file, loc.line, f.Shipped.Status.label(), f.Qualification.Status.label(), summary, evidence)
 	}
 	out.WriteString(`
 ## Evidence index

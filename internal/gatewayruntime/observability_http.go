@@ -342,12 +342,8 @@ func WriteObservabilityPrometheusMetrics(buf *bytes.Buffer, reg *statstatements.
 }
 
 func parseBoolQuery(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
+	raw = strings.TrimSpace(raw)
+	return raw == "1" || strings.EqualFold(raw, "true") || strings.EqualFold(raw, "yes")
 }
 
 func writeObservabilityJSON(w http.ResponseWriter, r *http.Request, code int, payload any) {

@@ -109,7 +109,7 @@ func TestOnlineIndexColumnsMatchDocuments(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i := range rows {
-				if err := builder.Append(fmt.Sprintf("key-%06d", i), fmt.Appendf(nil, tc.format, i*7%rows)); err != nil {
+				if err := builder.Append([]byte(fmt.Sprintf("key-%06d", i)), fmt.Appendf(nil, tc.format, i*7%rows)); err != nil {
 					t.Fatal(err)
 				}
 			}

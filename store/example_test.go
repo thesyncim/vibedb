@@ -23,8 +23,8 @@ func ExampleTable() {
 
 func ExampleBuilder() {
 	builder, _ := store.NewBuilder(store.Options{ShapeTapes: true})
-	_ = builder.Append("user:1", []byte(`{"profile":{"country":"PT"}}`))
-	_ = builder.Append("user:2", []byte(`{"profile":{"country":"US"}}`))
+	_ = builder.Append([]byte("user:1"), []byte(`{"profile":{"country":"PT"}}`))
+	_ = builder.Append([]byte("user:2"), []byte(`{"profile":{"country":"US"}}`))
 	s, _ := builder.Build()
 
 	snapshot, _ := s.Snapshot()

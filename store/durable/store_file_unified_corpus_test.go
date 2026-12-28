@@ -68,7 +68,7 @@ func unifiedPrimarySource(
 		t.Fatal(err)
 	}
 	for i := range keys {
-		if err := builder.Append(keys[i], docs[i]); err != nil {
+		if err := builder.Append([]byte(keys[i]), docs[i]); err != nil {
 			t.Fatal(err)
 		}
 	}

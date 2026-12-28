@@ -13,7 +13,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // --- Query Pruning & Multi-Partition Execution ------------------------------
@@ -963,7 +962,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 		err := p.tbl.rangeSnapshotRaw(p.snap, p.maxKey, func(_, doc []byte) error {
 			d.seq++
 			key := strconv.AppendUint(keyBuf[:0], d.seq, 10)
-			return d.builder.Append(byteview.String(key), doc)
+			return d.builder.Append(key, doc)
 		})
 		if err != nil {
 			return nil, err

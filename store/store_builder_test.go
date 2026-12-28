@@ -27,7 +27,7 @@ func TestStoreBuilderEquivalentAndMutable(t *testing.T) {
 				key := fmt.Sprintf("key-%03d", i)
 				doc := fmt.Sprintf(`{"id":%d,"profile":{"geo":{"country":"c%d"}},"active":%t}`, i, i%9, i%2 == 0)
 				input := []byte(doc)
-				if err := builder.Append(key, input); err != nil {
+				if err := builder.Append([]byte(key), input); err != nil {
 					t.Fatal(err)
 				}
 				clear(input)
@@ -73,7 +73,7 @@ func buildNestedTemplateTable(t *testing.T) *Table {
 	}
 	for i := range storeBuilderTemplateRows {
 		doc := fmt.Sprintf(`{"id":%d,"profile":{"geo":{"country":"c%d"}},"active":%t}`, i, i%4, i&1 == 0)
-		if err := builder.Append(fmt.Sprintf("k%02d", i), []byte(doc)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%02d", i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -192,7 +192,7 @@ func TestStoreBuilderCompactsKeyDirectory(t *testing.T) {
 		{"alpha", `1`},
 		{"a-key-longer-than-the-first-arena-growth", `2`},
 	} {
-		if err := builder.Append(row.key, []byte(row.json)); err != nil {
+		if err := builder.Append([]byte(row.key), []byte(row.json)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -244,7 +244,7 @@ func TestStoreBuilderCompactsNonPowerOfTwoKeyDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for row := range 7 {
-		if err := builder.Append(fmt.Sprintf("key-%d", row), []byte(fmt.Sprintf(`{"n":%d}`, row))); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("key-%d", row)), []byte(fmt.Sprintf(`{"n":%d}`, row))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -270,7 +270,7 @@ func TestStoreBuilderKeyTableCollisionAndAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"alpha", "beta", "gamma"} {
-		if err := builder.Append(key, []byte(`0`)); err != nil {
+		if err := builder.Append([]byte(key), []byte(`0`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -284,11 +284,11 @@ func TestStoreBuilderKeyTableCollisionAndAllocs(t *testing.T) {
 		builder.keyTable.insert(collision, row)
 	}
 	for _, key := range []string{"alpha", "beta", "gamma"} {
-		if !builder.keyTable.contains(builder, collision, key) {
+		if !builder.keyTable.contains(builder, collision, []byte(key)) {
 			t.Fatalf("collision chain missed %q", key)
 		}
 	}
-	if builder.keyTable.contains(builder, collision, "delta") {
+	if builder.keyTable.contains(builder, collision, []byte("delta")) {
 		t.Fatal("collision chain accepted a different key")
 	}
 
@@ -298,7 +298,7 @@ func TestStoreBuilderKeyTableCollisionAndAllocs(t *testing.T) {
 			builder.keyTable.insert(collision, row)
 		}
 		for _, key := range []string{"alpha", "beta", "gamma"} {
-			if !builder.keyTable.contains(builder, collision, key) {
+			if !builder.keyTable.contains(builder, collision, []byte(key)) {
 				panic("key table lookup invariant")
 			}
 		}
@@ -314,7 +314,7 @@ func TestStoreBuilderSharesImmutableShapesAcrossChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 8 {
-		if err := builder.Append(string(rune('a'+i)), []byte(`{"a":1,"b":"x"}`)); err != nil {
+		if err := builder.Append([]byte(string(rune('a'+i))), []byte(`{"a":1,"b":"x"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -353,7 +353,7 @@ func TestStoreBuilderReservesOneBoundedSourceArena(t *testing.T) {
 	}
 	document := []byte(`{"a":"0123456789abcdef","b":123456789}`)
 	for i := range rows {
-		if err := builder.Append(string(rune(i+1)), document); err != nil {
+		if err := builder.Append([]byte(string(rune(i+1))), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -371,7 +371,7 @@ func TestStoreBuilderErrorsAndEmptyStore(t *testing.T) {
 		t.Fatal("invalid chunk bound accepted")
 	}
 	var nilBuilder *Builder
-	if !errors.Is(nilBuilder.Append("k", []byte(`null`)), ErrBuilderClosed) {
+	if !errors.Is(nilBuilder.Append([]byte("k"), []byte(`null`)), ErrBuilderClosed) {
 		t.Fatal("nil Append error")
 	}
 	if _, err := nilBuilder.Build(); !errors.Is(err, ErrBuilderClosed) {
@@ -382,16 +382,16 @@ func TestStoreBuilderErrorsAndEmptyStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("bad", []byte(`{"broken"`)); err == nil {
+	if err := builder.Append([]byte("bad"), []byte(`{"broken"`)); err == nil {
 		t.Fatal("invalid JSON accepted")
 	}
 	if builder.Len() != 0 {
 		t.Fatalf("invalid append changed Len to %d", builder.Len())
 	}
-	if err := builder.Append("bad", []byte(`{"valid":true}`)); err != nil {
+	if err := builder.Append([]byte("bad"), []byte(`{"valid":true}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("bad", []byte(`{"duplicate":true}`)); !errors.Is(err, ErrDuplicateKey) {
+	if err := builder.Append([]byte("bad"), []byte(`{"duplicate":true}`)); !errors.Is(err, ErrDuplicateKey) {
 		t.Fatalf("duplicate error = %v", err)
 	}
 	if builder.Len() != 1 {
@@ -401,7 +401,7 @@ func TestStoreBuilderErrorsAndEmptyStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("later", []byte(`null`)); !errors.Is(err, ErrBuilderClosed) {
+	if err := builder.Append([]byte("later"), []byte(`null`)); !errors.Is(err, ErrBuilderClosed) {
 		t.Fatalf("Append after Build error = %v", err)
 	}
 	if _, err := builder.Build(); !errors.Is(err, ErrBuilderClosed) {

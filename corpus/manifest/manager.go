@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -270,8 +269,9 @@ func (m *Manager) recover() error {
 	var foundGens []uint64
 	for _, entry := range entries {
 		name := entry.Name()
-		upper := strings.ToUpper(name)
-		if !strings.HasPrefix(upper, ManifestPrefix) || !strings.HasSuffix(upper, ".JSON") {
+		if len(name) < len(ManifestPrefix)+len(".JSON") ||
+			!eqFoldASCII(name[:len(ManifestPrefix)], ManifestPrefix) ||
+			!eqFoldASCII(name[len(name)-len(".JSON"):], ".JSON") {
 			continue
 		}
 		gen, ok := ParseManifestFilename(name)

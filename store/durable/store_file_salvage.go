@@ -239,7 +239,7 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 		return report, err
 	}
 	for _, r := range records {
-		if err := builder.Append(string(r.key), r.value); err != nil {
+		if err := builder.Append(r.key, r.value); err != nil {
 			if errors.Is(err, store.ErrDuplicateKey) {
 				report.DuplicateSkipped++
 				continue

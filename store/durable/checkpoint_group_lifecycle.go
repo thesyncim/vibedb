@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -600,9 +599,8 @@ func (l *TxnLog) validateCheckpointGroupDirectoryMembership(
 			}
 			continue
 		}
-		lower := strings.ToLower(name)
-		if strings.HasSuffix(lower, tablename.PrimarySuffix) ||
-			strings.HasSuffix(lower, tablename.JournalSuffix) {
+		if hasSuffixFoldASCII(name, tablename.PrimarySuffix) ||
+			hasSuffixFoldASCII(name, tablename.JournalSuffix) {
 			return fmt.Errorf(
 				"%w: unowned table entry %q outside fixed checkpoint membership",
 				ErrTxnTable, name,

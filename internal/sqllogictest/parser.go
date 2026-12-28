@@ -158,7 +158,7 @@ func Parse(name string, r io.Reader) (*Script, error) {
 			if pendingCondLine == 0 {
 				pendingCondLine = lineNum
 			}
-			pendingSkipIf = append(pendingSkipIf, strings.ToLower(fields[1]))
+			pendingSkipIf = append(pendingSkipIf, lowerASCIIIfNeeded(fields[1]))
 			continue
 
 		case "onlyif":
@@ -168,7 +168,7 @@ func Parse(name string, r io.Reader) (*Script, error) {
 			if pendingCondLine == 0 {
 				pendingCondLine = lineNum
 			}
-			pendingOnlyIf = append(pendingOnlyIf, strings.ToLower(fields[1]))
+			pendingOnlyIf = append(pendingOnlyIf, lowerASCIIIfNeeded(fields[1]))
 			continue
 
 		case "halt":
@@ -369,7 +369,7 @@ func parseQuery(name string, lineNum int, fields []string, lr *lineReader) (Reco
 				return Record{}, fmt.Errorf("%s:%d: invalid hash value count %q", name, lineNum, m[1])
 			}
 			rec.ExpectedHashCount = cnt
-			rec.ExpectedHash = strings.ToLower(m[2])
+			rec.ExpectedHash = lowerASCIIIfNeeded(m[2])
 			return rec, nil
 		}
 	}
@@ -380,6 +380,29 @@ func parseQuery(name string, lineNum int, fields []string, lr *lineReader) (Reco
 	}
 	rec.ExpectedValues = values
 	return rec, nil
+}
+
+func lowerASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			var buf [64]byte
+			out := buf[:0]
+			if len(s) > len(buf) {
+				out = make([]byte, 0, len(s))
+			}
+			out = append(out, s[:i]...)
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				out = append(out, ch)
+			}
+			return string(out)
+		}
+	}
+	return s
 }
 
 // expandExpectedLines parses literal expected result lines into a flat slice of

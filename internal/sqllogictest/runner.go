@@ -117,9 +117,18 @@ func NewRunner(opts Options) *Runner {
 		dialects.AddString("vibedb")
 		dialects.AddString("postgresql")
 	} else {
+		var buf [32]byte
 		for _, d := range opts.Dialects {
-			if norm := strings.ToLower(strings.TrimSpace(d)); norm != "" {
-				dialects.AddString(norm)
+			if d = strings.TrimSpace(d); d != "" {
+				n := buf[:0]
+				for i := range len(d) {
+					c := d[i]
+					if c >= 'A' && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					n = append(n, c)
+				}
+				dialects.Add(n)
 			}
 		}
 	}
@@ -968,10 +977,11 @@ func formatBoolValue(val any) (string, error) {
 }
 
 func parseBoolString(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "true", "t", "1":
+	raw = strings.TrimSpace(raw)
+	switch {
+	case strings.EqualFold(raw, "true"), strings.EqualFold(raw, "t"), raw == "1":
 		return "true", nil
-	case "false", "f", "0":
+	case strings.EqualFold(raw, "false"), strings.EqualFold(raw, "f"), raw == "0":
 		return "false", nil
 	default:
 		return "", fmt.Errorf("cannot format %q as bool (B)", raw)
@@ -991,6 +1001,18 @@ const (
 // statements (excluding ROLLBACK TO [SAVEPOINT]) so database/sql routes them
 // through conn.BeginTx / tx.Commit / tx.Rollback while keeping SAVEPOINTs on
 // the active transaction.
+func nextASCIIField(s string) (field, rest string) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	start := i
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+		i++
+	}
+	return s[start:i], s[i:]
+}
+
 func classifyTxControl(sql string) txControlKind {
 	s := stripSQLComments(sql)
 	s = strings.TrimSpace(s)
@@ -998,25 +1020,30 @@ func classifyTxControl(sql string) txControlKind {
 	if s == "" {
 		return txControlNone
 	}
-	fields := strings.Fields(strings.ToUpper(s))
-	if len(fields) == 0 {
+	f0, rest := nextASCIIField(s)
+	if f0 == "" {
 		return txControlNone
 	}
-	switch fields[0] {
-	case "BEGIN":
-		if len(fields) == 1 || (len(fields) == 2 && (fields[1] == "TRANSACTION" || fields[1] == "WORK")) {
+	f1, rest := nextASCIIField(rest)
+	f2, _ := nextASCIIField(rest)
+	if f2 != "" {
+		return txControlNone
+	}
+	switch {
+	case strings.EqualFold(f0, "BEGIN"):
+		if f1 == "" || strings.EqualFold(f1, "TRANSACTION") || strings.EqualFold(f1, "WORK") {
 			return txControlBegin
 		}
-	case "START":
-		if len(fields) == 2 && fields[1] == "TRANSACTION" {
+	case strings.EqualFold(f0, "START"):
+		if strings.EqualFold(f1, "TRANSACTION") {
 			return txControlBegin
 		}
-	case "COMMIT", "END":
-		if len(fields) == 1 || (len(fields) == 2 && (fields[1] == "TRANSACTION" || fields[1] == "WORK")) {
+	case strings.EqualFold(f0, "COMMIT"), strings.EqualFold(f0, "END"):
+		if f1 == "" || strings.EqualFold(f1, "TRANSACTION") || strings.EqualFold(f1, "WORK") {
 			return txControlCommit
 		}
-	case "ROLLBACK":
-		if len(fields) == 1 || (len(fields) == 2 && (fields[1] == "TRANSACTION" || fields[1] == "WORK")) {
+	case strings.EqualFold(f0, "ROLLBACK"):
+		if f1 == "" || strings.EqualFold(f1, "TRANSACTION") || strings.EqualFold(f1, "WORK") {
 			return txControlRollback
 		}
 	}

@@ -79,7 +79,7 @@ func seedPrimaryTable(t testing.TB) *store.Table {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"v":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()

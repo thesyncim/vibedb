@@ -583,7 +583,7 @@ func joinRows(options query.ExecOptions, dependencies []physicalDependency, driv
 			lastIdx = idx
 			lastTable = table
 		}
-		return builders[idx].Append(byteview.String(key), document)
+		return builders[idx].Append(key, document)
 	}); err != nil {
 		return query.Source{}, err
 	}

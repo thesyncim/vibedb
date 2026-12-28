@@ -103,7 +103,7 @@ func TestStoreBuilderTemplatesComposeWithValueDictionary(t *testing.T) {
 		t.Fatal(err)
 	}
 	for row := range rows {
-		if err := builder.Append(fmt.Sprintf("k%d", row), []byte(doc)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%d", row)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -179,7 +179,7 @@ func TestStorePutRetainsMappedDocumentOwner(t *testing.T) {
 	for row := range 4 {
 		key := fmt.Sprintf("k%d", row)
 		docs[key] = fmt.Sprintf(`{"n":%d,"pad":"%032d"}`, row, row)
-		if err := builder.Append(key, []byte(docs[key])); err != nil {
+		if err := builder.Append([]byte(key), []byte(docs[key])); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -225,7 +225,7 @@ func buildOwnedLayoutTable(t *testing.T, doc string, rows int) *Table {
 		t.Fatal(err)
 	}
 	for row := range rows {
-		if err := builder.Append(fmt.Sprintf("k%d", row), []byte(doc)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%d", row)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

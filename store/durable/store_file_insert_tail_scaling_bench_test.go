@@ -29,7 +29,7 @@ func openInsertScalingBulkFixture(tb testing.TB, rows int) (*Table, string, Opti
 		document = fmt.Appendf(document[:0], `{"id":%d,"value":"`, row)
 		document = appendBatch64VariedPayload(document, uint64(row))
 		document = append(document, `"}`...)
-		if err := builder.Append(string(key), document); err != nil {
+		if err := builder.Append(key, document); err != nil {
 			tb.Fatal(err)
 		}
 	}

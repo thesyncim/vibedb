@@ -86,7 +86,7 @@ func TestCreateFromRecordsMatchesPrimaryTableBytes(t *testing.T) {
 			i, i&1 == 0, i,
 		)
 		records = append(records, PrimaryBulkRecord{Key: key, Value: value})
-		if err := builder.Append(key, value); err != nil {
+		if err := builder.Append([]byte(key), value); err != nil {
 			t.Fatal(err)
 		}
 	}

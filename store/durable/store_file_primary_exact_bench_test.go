@@ -146,7 +146,7 @@ func primaryExactBenchStore(
 		b.Fatalf("resident builder: %v", err)
 	}
 	for i := range docs {
-		if err := builder.Append(string(docs[i].key), docs[i].original); err != nil {
+		if err := builder.Append(docs[i].key, docs[i].original); err != nil {
 			b.Fatalf("append %s: %v", docs[i].key, err)
 		}
 	}

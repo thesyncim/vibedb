@@ -21,7 +21,7 @@ func onlineIndexCrashSeed(t *testing.T) *store.Table {
 	}
 	for row := range 200 {
 		if err := builder.Append(
-			fmt.Sprintf("k%04d", row),
+			[]byte(fmt.Sprintf("k%04d", row)),
 			fmt.Appendf(nil, `{"group":"g%02d","row":%d}`, row%10, row),
 		); err != nil {
 			t.Fatal(err)
@@ -217,7 +217,7 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 		} else {
 			raw = fmt.Appendf(nil, `{"row":%d,"unique":%d}`, row, row)
 		}
-		if err := builder.Append(fmt.Sprintf("k%04d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%04d", row)), raw); err != nil {
 			t.Fatal(err)
 		}
 	}

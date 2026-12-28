@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // BlockStart and BlockEnd delimit the machine-generated file list in UNSAFE.md.
@@ -58,7 +60,7 @@ func CollectUnsafeFiles(root string) ([]string, error) {
 			case ".git", "vendor", "testdata":
 				return filepath.SkipDir
 			}
-			if path != root && nested[path] {
+			if path != root && nested.HasString(path) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -92,8 +94,8 @@ func CollectUnsafeFiles(root string) ([]string, error) {
 // nestedModuleDirs returns the set of directories under root, other than root
 // itself, that declare their own go.mod. The root module ends at each such
 // boundary.
-func nestedModuleDirs(root string) (map[string]bool, error) {
-	dirs := map[string]bool{}
+func nestedModuleDirs(root string) (*bytemap.Set, error) {
+	var dirs bytemap.Set
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -106,12 +108,12 @@ func nestedModuleDirs(root string) (map[string]bool, error) {
 		}
 		if entry.Name() == "go.mod" {
 			if dir := filepath.Dir(path); dir != root {
-				dirs[dir] = true
+				dirs.AddString(dir)
 			}
 		}
 		return nil
 	})
-	return dirs, err
+	return &dirs, err
 }
 
 // RenderBlock returns the exact body that must appear between BlockStart and

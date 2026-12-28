@@ -60,7 +60,7 @@ func openBenchReadTableWithOptions(
 		tb.Fatal(err)
 	}
 	for i := range count {
-		if err := builder.Append(benchReadKey(i), benchReadDocument(i)); err != nil {
+		if err := builder.Append([]byte(benchReadKey(i)), benchReadDocument(i)); err != nil {
 			tb.Fatal(err)
 		}
 	}

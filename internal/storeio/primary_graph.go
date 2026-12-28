@@ -132,17 +132,43 @@ func planPrimaryGraph(
 	}
 	// Row-count sizing is a lower bound for anchor pages. Qualify the exact
 	// compressed fence layout before reserving the build transaction.
+	var routerStack [64]SegmentedTabletRouterLeaf
+	var routerHeap []SegmentedTabletRouterLeaf
+	var fenceStack [512]byte
+	fenceBuf := fenceStack[:0]
 	for first := 0; first < len(leaves); first += TabletLocalIdentityLocalCount {
 		last := min(first+TabletLocalIdentityLocalCount, len(leaves))
-		routerLeaves := make([]SegmentedTabletRouterLeaf, last-first)
+		n := last - first
+		var routerLeaves []SegmentedTabletRouterLeaf
+		if n <= len(routerStack) {
+			routerLeaves = routerStack[:n]
+		} else {
+			if cap(routerHeap) < n {
+				routerHeap = make([]SegmentedTabletRouterLeaf, n)
+			}
+			routerLeaves = routerHeap[:n]
+		}
+		fenceNeed := 0
+		for rank := 1; rank < n; rank++ {
+			fenceNeed += len(records[leaves[first+rank].first].Key)
+		}
+		if cap(fenceBuf) < fenceNeed {
+			fenceBuf = make([]byte, fenceNeed)
+		} else {
+			fenceBuf = fenceBuf[:fenceNeed]
+		}
+		fenceOff := 0
 		for rank := range routerLeaves {
 			routerLeaves[rank].LocalID = uint16(rank)
 			if rank == 0 {
+				routerLeaves[rank].Fence = nil
 				continue
 			}
 			left := records[leaves[first+rank-1].last-1].Key
 			right := records[leaves[first+rank].first].Key
-			fence, err := ShortestPrimaryFence(make([]byte, len(right)), []byte(left), []byte(right))
+			dst := fenceBuf[fenceOff : fenceOff+len(right)]
+			fenceOff += len(right)
+			fence, err := ShortestPrimaryFence(dst, []byte(left), []byte(right))
 			if err != nil {
 				return PrimaryGraphPlan{}, err
 			}
@@ -499,7 +525,7 @@ func planCompactPrimaryLeavesSummarized(
 		maxExtent < int(physicalPageQuantum) || maxExtent > CommonPrimaryLeafMaxExtentBytes {
 		return nil, fmt.Errorf("%w: compact primary plan geometry", ErrInvalidWrite)
 	}
-	var plans []primaryLeafPlan
+	plans := make([]primaryLeafPlan, 0, max((len(records)+maxRows-1)/maxRows, 1))
 	builder := acquireUnifiedPrimaryLeafBuilder()
 	defer releaseUnifiedPrimaryLeafBuilder(builder)
 	if err := builder.SetCompactPrimarySummaries(summaries); err != nil {

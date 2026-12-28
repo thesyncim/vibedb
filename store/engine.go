@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Options fixes the representation of chunks created by a table. The
@@ -276,13 +275,6 @@ func (c *Chunk) KeyBytes(slot int) []byte {
 		return c.keyBytes[span.off : span.off+span.len]
 	}
 	return c.mappedKeys.keyBytesAt(c.mappedBase, c.Ord[slot])
-}
-
-// Key returns the document key stored at the given physical slot. The result
-// is borrowed: it aliases the chunk's owned key arena or the underlying mapped
-// source and stays valid only while this chunk generation is reachable.
-func (c *Chunk) Key(slot int) string {
-	return byteview.String(c.KeyBytes(slot))
 }
 
 func (c *Table) initLocked() (*State, error) {

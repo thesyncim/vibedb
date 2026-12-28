@@ -595,7 +595,7 @@ func matchSimpleTSQuery(term *sqlast.Expr, paramBase int) (col, lexeme string, c
 	}
 	switch arg.Value.Kind {
 	case sqlast.OperandString:
-		tok := strings.TrimSpace(strings.ToLower(arg.Value.Text))
+		tok := lowerASCIIOwned(strings.TrimSpace(arg.Value.Text))
 		if tok == "" || strings.ContainsAny(tok, "&|!<>()*:' ") {
 			return "", "", -1, -1, false
 		}

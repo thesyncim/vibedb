@@ -290,7 +290,7 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (stats
 					}
 				}
 			}
-			isInsert := hasLeadingKeywordFold(sqlBytes, "INSERT") && !strings.Contains(strings.ToUpper(sqlText), "RETURNING")
+			isInsert := hasLeadingKeywordFold(sqlBytes, "INSERT") && !containsFoldASCII(sqlText, "RETURNING")
 			// Under WithContinueOnError each INSERT commits on its own, so a
 			// failing row cannot take the rest of a shared batch with it.
 			if isInsert && !inUserTx && !cfg.ContinueOnError {
@@ -498,15 +498,15 @@ func isSkippableDumpError(sqlText string, err error) bool {
 	if errors.As(err, &pgErr) && pgErr.Code == "0A000" {
 		return true
 	}
-	upper := strings.ToUpper(strings.TrimSpace(sqlText))
-	if strings.HasPrefix(upper, "CREATE POLICY") ||
-		strings.HasPrefix(upper, "ALTER POLICY") ||
-		strings.HasPrefix(upper, "DROP POLICY") ||
-		strings.HasPrefix(upper, "CREATE RULE") ||
-		strings.HasPrefix(upper, "GRANT ") ||
-		strings.HasPrefix(upper, "REVOKE ") ||
-		strings.HasPrefix(upper, "ALTER DEFAULT PRIVILEGES") ||
-		strings.HasPrefix(upper, "SECURITY LABEL") {
+	trimmed := strings.TrimSpace(sqlText)
+	if hasPrefixFoldASCII(trimmed, "CREATE POLICY") ||
+		hasPrefixFoldASCII(trimmed, "ALTER POLICY") ||
+		hasPrefixFoldASCII(trimmed, "DROP POLICY") ||
+		hasPrefixFoldASCII(trimmed, "CREATE RULE") ||
+		hasPrefixFoldASCII(trimmed, "GRANT ") ||
+		hasPrefixFoldASCII(trimmed, "REVOKE ") ||
+		hasPrefixFoldASCII(trimmed, "ALTER DEFAULT PRIVILEGES") ||
+		hasPrefixFoldASCII(trimmed, "SECURITY LABEL") {
 		return true
 	}
 	return false
@@ -530,6 +530,39 @@ func appendLowerKey(dst []byte, s string) []byte {
 		dst = append(dst, textscan.Lower(c))
 	}
 	return dst
+}
+
+func appendLowerASCII(dst []byte, s string) []byte {
+	dst = dst[:0]
+	for i := range len(s) {
+		dst = append(dst, textscan.Lower(s[i]))
+	}
+	return dst
+}
+
+func hasPrefixFoldASCII(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := range len(prefix) {
+		if textscan.Lower(s[i]) != textscan.Lower(prefix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldASCII(s, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	first := textscan.Lower(needle[0])
+	for i := 0; i <= len(s)-len(needle); i++ {
+		if textscan.Lower(s[i]) == first && hasPrefixFoldASCII(s[i:], needle) {
+			return true
+		}
+	}
+	return false
 }
 
 type columnInfoIndex struct {
@@ -650,7 +683,7 @@ func resolveCopyTableColumns(
 		byName.put(colName, sqldriver.ColumnInfo{
 			Path:    "/" + colName,
 			Types:   inferJSONTypeFromInfoSchema(dataType),
-			SQLType: strings.ToUpper(dataType),
+			SQLType: upperASCIIIfNeeded(dataType),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -663,8 +696,64 @@ func resolveCopyTableColumns(
 	return cols, lookupColumnInfos(cols, &byName), nil
 }
 
+func lowerASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			var buf [64]byte
+			out := buf[:0]
+			if len(s) > len(buf) {
+				out = make([]byte, 0, len(s))
+			}
+			out = append(out, s[:i]...)
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= utf8.RuneSelf {
+					return strings.ToLower(s)
+				}
+				out = append(out, textscan.Lower(ch))
+			}
+			return string(out)
+		}
+	}
+	return s
+}
+
+func upperASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return strings.ToUpper(s)
+		}
+		if c >= 'a' && c <= 'z' {
+			var buf [64]byte
+			out := buf[:0]
+			if len(s) > len(buf) {
+				out = make([]byte, 0, len(s))
+			}
+			out = append(out, s[:i]...)
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= utf8.RuneSelf {
+					return strings.ToUpper(s)
+				}
+				if ch >= 'a' && ch <= 'z' {
+					ch -= 'a' - 'A'
+				}
+				out = append(out, ch)
+			}
+			return string(out)
+		}
+	}
+	return s
+}
+
 func inferJSONTypeFromInfoSchema(dataType string) sqlast.JSONType {
-	switch strings.ToLower(strings.TrimSpace(dataType)) {
+	var buf [32]byte
+	switch string(appendLowerKey(buf[:0], strings.TrimSpace(dataType))) {
 	case "integer", "bigint", "smallint", "int2", "int4", "int8":
 		return sqlast.TypeInteger | sqlast.TypeNull
 	case "numeric", "decimal", "real", "double precision", "float4", "float8":

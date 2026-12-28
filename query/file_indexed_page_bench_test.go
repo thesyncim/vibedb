@@ -24,7 +24,7 @@ func BenchmarkFileIndexedPage(b *testing.B) {
 	for i := range count {
 		key := fmt.Sprintf("user-%09d", i)
 		doc := fmt.Appendf(nil, `{"id":%q,"score":%d,"active":%t,"name":"Person %d","note":"A realistic document with some padding for indexed page queries and point reads."}`, key, i, i%3 == 0, i)
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			b.Fatal(err)
 		}
 	}

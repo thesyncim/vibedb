@@ -86,11 +86,12 @@ func newHeapWriter(rows int) (w heapWriter, err error) {
 }
 
 func (w heapWriter) add(key string, doc []byte) error {
-	if w.bulk != nil {
-		return w.bulk.Append(key, doc)
-	}
 	var keyBuf [256]byte
-	_, err := w.small.Put(append(keyBuf[:0], key...), doc)
+	keyBytes := append(keyBuf[:0], key...)
+	if w.bulk != nil {
+		return w.bulk.Append(keyBytes, doc)
+	}
+	_, err := w.small.Put(keyBytes, doc)
 	return err
 }
 

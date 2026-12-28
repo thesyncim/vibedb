@@ -264,7 +264,7 @@ func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 	} else {
 		i := strings.LastIndexAny(t, " \t\n\r") + 1
 		prefix = t[:i]
-		c.Name = strings.ToLower(t[i:])
+		c.Name = lowerASCIIOwned(t[i:])
 		if c.Name == "" {
 			return bad()
 		}

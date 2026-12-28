@@ -41,7 +41,7 @@ func TestProjectedRangeReviewDifferential(t *testing.T) {
 		key := fmt.Sprintf("%04d", row)
 		raw := fmt.Appendf(nil, `{"id":%q,%s`, key, fields[row%len(fields)])
 		raw = append(raw, '}')
-		if err := builder.Append(key, raw); err != nil {
+		if err := builder.Append([]byte(key), raw); err != nil {
 			t.Fatal(err)
 		}
 	}

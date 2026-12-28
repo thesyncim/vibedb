@@ -32,7 +32,7 @@ func replaySafetyCrashImage(
 	for i := 0; i < seedDocs; i++ {
 		key := fmt.Sprintf("seed-%06d", i)
 		val := fmt.Sprintf(`{"v":%d}`, i)
-		if err := builder.Append(key, []byte(val)); err != nil {
+		if err := builder.Append([]byte(key), []byte(val)); err != nil {
 			t.Fatal(err)
 		}
 		want[key] = val
