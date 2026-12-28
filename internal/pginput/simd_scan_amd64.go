@@ -3,6 +3,7 @@
 package pginput
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"simd/archsimd"
 	"unsafe"
@@ -125,4 +126,60 @@ func findJSONBOutsideSpecialAVX2(s string) int {
 	}
 	archsimd.ClearAVXUpperBits()
 	return -1
+}
+
+func foldHex(out []byte, s string) bool {
+	if !archsimd.X86.AVX2() {
+		return foldHexScalar(out, s)
+	}
+	zero, ten := archsimd.BroadcastUint8x32('0'), archsimd.BroadcastUint8x32(10)
+	a, six := archsimd.BroadcastUint8x32('a'), archsimd.BroadcastUint8x32(6)
+	bit := archsimd.BroadcastUint8x32(0x20)
+	i := 0
+	for len(s)-i >= 32 {
+		v := archsimd.LoadUint8x32Array(strPtr32(s, i))
+		folded := v.Or(bit)
+		if v.Sub(zero).Less(ten).Or(folded.Sub(a).Less(six)).ToBits() != 0xffffffff {
+			archsimd.ClearAVXUpperBits()
+			return false
+		}
+		folded.Store(out[i:])
+		i += 32
+	}
+	archsimd.ClearAVXUpperBits()
+	return foldHexScalar(out[i:], s[i:])
+}
+
+func expandHex(out []byte, s string) (int, int) {
+	if !archsimd.X86.AVX2() {
+		return 0, 0
+	}
+	table := archsimd.LoadUint8x32Array(strPtr32(lowerHex+lowerHex, 0))
+	mask := archsimd.BroadcastUint8x32(15)
+	slash := archsimd.BroadcastUint8x16('\\')
+	i, j := 0, 0
+	for len(s)-i >= 16 && len(out)-j >= 32 {
+		v := archsimd.LoadUint8x16Array((*[16]byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), i)))
+		// Widen each byte into a pair of lookup indices, high nibble first.
+		w := v.ExtendToUint16()
+		indices := w.ShiftAllRight(4).Or(w.ShiftAllLeft(8)).ReshapeToUint8s().And(mask)
+		table.PermuteOrZeroGrouped(indices.AsInt8x32()).Store(out[j:])
+		if m := v.Equal(slash).ToBits(); m != 0 {
+			p := bits.TrailingZeros16(uint16(m))
+			i += p
+			j += 2 * p
+			v, n := byteaEscape(s[i:])
+			if n == 0 {
+				break
+			}
+			binary.LittleEndian.PutUint16(out[j:], hexPairU16[v])
+			i += n
+			j += 2
+			continue
+		}
+		j += 32
+		i += 16
+	}
+	archsimd.ClearAVXUpperBits()
+	return i, j
 }

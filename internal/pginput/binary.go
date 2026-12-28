@@ -143,49 +143,7 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 				dst = slices.Grow(dst, len(body))
 			}
 			out := dst[pos : pos+len(body)]
-			i := 0
-			ok := true
-			for len(body)-i >= 32 {
-				w0 := loadU64LE(body, i)
-				w1 := loadU64LE(body, i+8)
-				w2 := loadU64LE(body, i+16)
-				w3 := loadU64LE(body, i+24)
-				m := swarHexValidMask(w0) & swarHexValidMask(w1) & swarHexValidMask(w2) & swarHexValidMask(w3)
-				if m&swarHighs != swarHighs {
-					ok = false
-					break
-				}
-				// For valid ASCII hex, bit 5 is already set on '0'..'9' and
-				// setting it folds 'A'..'F' to 'a'..'f'.
-				const fold = 0x2020202020202020
-				ow := out[i : i+32 : i+32]
-				binary.LittleEndian.PutUint64(ow[0:8], w0|fold)
-				binary.LittleEndian.PutUint64(ow[8:16], w1|fold)
-				binary.LittleEndian.PutUint64(ow[16:24], w2|fold)
-				binary.LittleEndian.PutUint64(ow[24:32], w3|fold)
-				i += 32
-			}
-			if ok {
-				for len(body)-i >= 8 {
-					w := loadU64LE(body, i)
-					if swarHexValidMask(w)&swarHighs != swarHighs {
-						ok = false
-						break
-					}
-					binary.LittleEndian.PutUint64(out[i:], w|0x2020202020202020)
-					i += 8
-				}
-			}
-			if ok {
-				for ; i < len(body); i++ {
-					if textscan.HexDigit(body[i]) > 15 {
-						ok = false
-						break
-					}
-					out[i] = body[i] | 0x20
-				}
-			}
-			if ok {
+			if foldHex(out, body) {
 				return dst[:pos+len(body)], nil
 			}
 			dst = dst[:pos]
@@ -231,19 +189,22 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 			dst = slices.Grow(out[:pos], grow)
 			out = dst[:cap(dst)]
 		}
+		if len(s)-i >= 16 && len(out)-pos >= 32 {
+			consumed, written := expandHex(out[pos:], s[i:])
+			pos += written
+			i += consumed
+			if i == len(s) || len(out)-pos < 2 {
+				continue
+			}
+		}
 		b := s[i]
 		if b == '\\' {
-			switch {
-			case i+1 < len(s) && s[i+1] == '\\':
-				b = '\\'
-				i += 2
-			case i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '3' &&
-				s[i+2] >= '0' && s[i+2] <= '7' && s[i+3] >= '0' && s[i+3] <= '7':
-				b = (s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0')
-				i += 4
-			default:
+			v, n := byteaEscape(s[i:])
+			if n == 0 {
 				return out[:pos], ErrByteaSyntax
 			}
+			b = v
+			i += n
 		} else {
 			i++
 		}
@@ -251,4 +212,56 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 		pos += 2
 	}
 	return out[:pos], nil
+}
+
+func foldHexScalar(out []byte, body string) bool {
+	i := 0
+	for len(body)-i >= 32 {
+		w0 := loadU64LE(body, i)
+		w1 := loadU64LE(body, i+8)
+		w2 := loadU64LE(body, i+16)
+		w3 := loadU64LE(body, i+24)
+		m := swarHexValidMask(w0) & swarHexValidMask(w1) & swarHexValidMask(w2) & swarHexValidMask(w3)
+		if m&swarHighs != swarHighs {
+			return false
+		}
+		// For valid ASCII hex, bit 5 is already set on '0'..'9' and
+		// setting it folds 'A'..'F' to 'a'..'f'.
+		const fold = 0x2020202020202020
+		ow := out[i : i+32 : i+32]
+		binary.LittleEndian.PutUint64(ow[0:8], w0|fold)
+		binary.LittleEndian.PutUint64(ow[8:16], w1|fold)
+		binary.LittleEndian.PutUint64(ow[16:24], w2|fold)
+		binary.LittleEndian.PutUint64(ow[24:32], w3|fold)
+		i += 32
+	}
+	for len(body)-i >= 8 {
+		w := loadU64LE(body, i)
+		if swarHexValidMask(w)&swarHighs != swarHighs {
+			return false
+		}
+		binary.LittleEndian.PutUint64(out[i:], w|0x2020202020202020)
+		i += 8
+	}
+	for ; i < len(body); i++ {
+		if textscan.HexDigit(body[i]) > 15 {
+			return false
+		}
+		out[i] = body[i] | 0x20
+	}
+	return true
+}
+
+// byteaEscape consumes a doubled backslash or a three-digit octal escape.
+func byteaEscape(s string) (byte, int) {
+	if len(s) >= 2 && s[1] == '\\' {
+		return '\\', 2
+	}
+	if len(s) >= 4 {
+		a, b, c := s[1]-'0', s[2]-'0', s[3]-'0'
+		if a < 4 && b|c < 8 {
+			return a<<6 | b<<3 | c, 4
+		}
+	}
+	return 0, 0
 }
