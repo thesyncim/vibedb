@@ -5,7 +5,7 @@ import "context"
 // AccumulatePageRank distributes one iteration into a cleared vector. The
 // caller pins the reader or overlay across all iterations. Both vectors
 // have one element per live graph node.
-func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, f EdgeFilter, rank, next []float64) (float64, error) {
+func (base *Reader) AccumulatePageRank(ctx context.Context, delta *DeltaOverlay, f EdgeFilter, rank, next []float64) (float64, error) {
 	var dangling float64
 	filtered := !f.IsZero()
 	if delta == nil && base != nil && len(base.outOffsets) > 0 {
@@ -218,7 +218,7 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 			continue
 		}
 		u := uint32(i)
-		row := newOutCursor(base, delta, u)
+		row := base.outCursor(delta, u)
 		var degree uint64
 		if filtered {
 			for j := range row.len() {
@@ -230,7 +230,7 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 				}
 			}
 		} else {
-			degree = liveOutDegreeUnpinned(base, delta, u)
+			degree = base.liveOutDegreeUnpinned(delta, u)
 		}
 		if degree == 0 {
 			dangling += mass

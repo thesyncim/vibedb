@@ -56,7 +56,7 @@ func NewDeltaBuilder(base *Reader, generation uint64) (*DeltaBuilder, error) {
 		base.Unpin()
 		return nil, err
 	}
-	return newDeltaBuilderFromPinnedBase(base, base.BaseContentSHA256(), generation), nil
+	return base.newDeltaBuilderPinned(base.BaseContentSHA256(), generation), nil
 }
 
 // NewDeltaBuilderWithExpectedBase pins base, verifies its full content SHA-256
@@ -73,10 +73,10 @@ func NewDeltaBuilderWithExpectedBase(base *Reader, expectedBaseSHA256 [32]byte, 
 		base.Unpin()
 		return nil, ErrBaseMismatch
 	}
-	return newDeltaBuilderFromPinnedBase(base, expectedBaseSHA256, generation), nil
+	return base.newDeltaBuilderPinned(expectedBaseSHA256, generation), nil
 }
 
-func newDeltaBuilderFromPinnedBase(base *Reader, sha [32]byte, generation uint64) *DeltaBuilder {
+func (base *Reader) newDeltaBuilderPinned(sha [32]byte, generation uint64) *DeltaBuilder {
 	return &DeltaBuilder{
 		base:          base,
 		baseSHA256:    sha,
@@ -98,14 +98,14 @@ func newDeltaBuilderFromPinnedBase(base *Reader, sha [32]byte, generation uint64
 	}
 }
 
-// DeriveDeltaBuilder starts a new DeltaBuilder derived copy-on-write from an
+// DeriveBuilder starts a new DeltaBuilder derived copy-on-write from an
 // immutable parent DeltaOverlay, retaining an independent base pin via
 // RetainPinned so chained derivations work cleanly even after base.Close().
 //
 // Unchanged 4096-bit tombstone chunks are shared with parent without copying;
 // overlay metadata maps and delta bitsets are cloned (bounded O(delta + N/64)
 // allocations, outside the hot-path 0 B/op contract).
-func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder, error) {
+func (parent *DeltaOverlay) DeriveBuilder(generation uint64) (*DeltaBuilder, error) {
 	if !parent.Pin() {
 		return nil, ErrClosed
 	}
@@ -317,7 +317,7 @@ func (b *DeltaBuilder) AddNode(meta NodeMeta) (uint32, error) {
 // At Build time, every overlay-added node's parent chain (explicit
 // SetAddedNodeBaseAncestor taking precedence over TreeLink.Parent) is resolved
 // uniformly regardless of whether unrelated nodes have explicit attachments.
-// DeriveDeltaBuilder preserves all explicit attachments across copy-on-write
+// DeriveBuilder preserves all explicit attachments across copy-on-write
 // generations. Because DeltaOverlay has no standalone binary wire format,
 // callers compacting a DeltaOverlay into a fresh Builder should reconstruct
 // pre-order TreeLink hierarchies using NodeMeta(id).Tree.Parent for base nodes

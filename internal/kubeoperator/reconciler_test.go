@@ -214,7 +214,7 @@ func TestReconcilerInitialClusterConvergenceAndFinalizer(t *testing.T) {
 
 	// Verify finalizer & status.
 	cl := api.getCluster("vibedb", "alpha")
-	if !hasFinalizer(cl, FinalizerName) {
+	if !cl.hasFinalizer(FinalizerName) {
 		t.Fatalf("expected finalizer %q attached, got %v", FinalizerName, cl.Metadata.Finalizers)
 	}
 	if cl.Status.Phase != PhaseRunning {

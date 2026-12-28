@@ -215,7 +215,7 @@ func (r *VGraphReader) PushPPRInto(
 		defer scratch.clearHubLookup()
 	}
 	scratch.resBuf = r.inner.PushPPRInto(
-		scratch.seedBuf, toVGraphPushPPRConfig(cfg, scratch), &scratch.inner, scratch.resBuf[:0],
+		scratch.seedBuf, scratch.config(cfg), &scratch.inner, scratch.resBuf[:0],
 	)
 	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
@@ -238,7 +238,7 @@ func toVGraphPPRConfig(cfg PPRConfig) vgraph.PPRConfig {
 	}
 }
 
-func toVGraphPushPPRConfig(cfg PushPPRConfig, scratch *PushPPRScratch) vgraph.PushPPRConfig {
+func (scratch *PushPPRScratch) config(cfg PushPPRConfig) vgraph.PushPPRConfig {
 	var ht *vgraph.HubVectorTable
 	if cfg.HubTable != nil {
 		ht = cfg.HubTable.inner

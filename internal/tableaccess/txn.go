@@ -140,7 +140,7 @@ func (l *writeLog) rollback(mark int) {
 		v := &l.versions[i]
 		ws := v.table
 		if ws == nil {
-			ws = &l.txn.entries[v.tableIdx].writes
+			ws = &l.txn.tables[v.tableIdx].view.writes
 		}
 		key := ws.order.Get(int(v.orderIdx))
 		if v.prior >= 0 {
@@ -162,9 +162,8 @@ type LocalTable struct {
 }
 
 type localTxnTable struct {
-	name   string
-	view   *overlayReader
-	writes WriteSet
+	LocalTable
+	view *overlayReader
 }
 
 // LocalTxn is a transaction over local tables: writes are staged in memory,
@@ -172,51 +171,49 @@ type localTxnTable struct {
 // Atomicity across tables is the owner's job (the SQL driver's transaction
 // log); within one table it is the backend's.
 type LocalTxn struct {
-	tables   map[string]LocalTable
-	idx      bytemap.Table[uint32] // lazy: table name -> index into entries
-	entries  []localTxnTable
+	idx      bytemap.Table[uint32] // name -> slot in tables
+	tables   []localTxnTable
+	order    []uint32 // slots in first-touch order
 	log      writeLog
 	readOnly bool
 	done     bool
 }
 
-// NewLocalTxn opens a transaction over tables.
+// NewLocalTxn snapshots the table bindings. Each table gets its overlay and
+// write set on first use, independently of the input map's iteration order.
 func NewLocalTxn(tables map[string]LocalTable, readOnly bool) *LocalTxn {
-	t := &LocalTxn{tables: tables, readOnly: readOnly}
+	t := &LocalTxn{readOnly: readOnly, tables: make([]localTxnTable, 0, len(tables))}
 	t.log.txn = t
+	t.idx.Reserve(len(tables))
+	for name, table := range tables {
+		t.idx.PutString(name, uint32(len(t.tables)))
+		t.tables = append(t.tables, localTxnTable{LocalTable: table})
+	}
 	return t
 }
 
-func (t *LocalTxn) ensureTable(table string) (uint32, error) {
-	if idx, ok := t.idx.GetString(table); ok {
-		return idx, nil
-	}
-	lt, ok := t.tables[table]
+func (t *LocalTxn) ensureTable(table string) (*overlayReader, error) {
+	idx, ok := t.idx.GetString(table)
 	if !ok {
-		return 0, ErrUnknownTable
+		return nil, ErrUnknownTable
 	}
-	if t.log.txn == nil {
-		t.log.txn = t
+	e := &t.tables[idx]
+	if e.view == nil {
+		e.view = &overlayReader{base: e.Reader, writes: WriteSet{log: &t.log, tableIdx: idx}}
+		t.order = append(t.order, idx)
 	}
-	idx := uint32(len(t.entries))
-	t.entries = append(t.entries, localTxnTable{
-		name:   table,
-		writes: WriteSet{log: &t.log, tableIdx: idx},
-	})
-	t.entries[idx].view = &overlayReader{base: lt.Reader, txn: t, tableIdx: idx}
-	t.idx.PutString(table, idx)
-	return idx, nil
+	return e.view, nil
 }
 
 func (t *LocalTxn) Reader(table string) (Reader, error) {
 	if t.done {
 		return nil, ErrTxnDone
 	}
-	idx, err := t.ensureTable(table)
+	view, err := t.ensureTable(table)
 	if err != nil {
 		return nil, err
 	}
-	return t.entries[idx].view, nil
+	return view, nil
 }
 
 func (t *LocalTxn) Writer(table string) (Writer, error) {
@@ -226,11 +223,11 @@ func (t *LocalTxn) Writer(table string) (Writer, error) {
 	if t.readOnly {
 		return nil, ErrReadOnly
 	}
-	idx, err := t.ensureTable(table)
+	view, err := t.ensureTable(table)
 	if err != nil {
 		return nil, err
 	}
-	return &localWriter{txn: t, view: t.entries[idx].view, tableIdx: idx}, nil
+	return &localWriter{txn: t, view: view}, nil
 }
 
 // Commit publishes every table's writes in the order the tables were first
@@ -240,12 +237,12 @@ func (t *LocalTxn) Commit(ctx context.Context) error {
 		return ErrTxnDone
 	}
 	t.done = true
-	for i := range t.entries {
-		e := &t.entries[i]
-		if e.writes.Len() == 0 {
+	for _, idx := range t.order {
+		e := &t.tables[idx]
+		if e.view.writes.Len() == 0 {
 			continue
 		}
-		if err := t.tables[e.name].Publisher.Publish(ctx, &e.writes); err != nil {
+		if err := e.Publisher.Publish(ctx, &e.view.writes); err != nil {
 			return err
 		}
 	}
@@ -284,13 +281,10 @@ func (t *LocalTxn) RollbackTo(_ context.Context, mark Mark) error {
 func (t *LocalTxn) Release(context.Context, Mark) error { return nil }
 
 type localWriter struct {
-	txn      *LocalTxn
-	view     Reader
-	tableIdx uint32
-	claims   Claims
+	txn    *LocalTxn
+	view   *overlayReader
+	claims Claims
 }
-
-func (w *localWriter) ws() *WriteSet { return &w.txn.entries[w.tableIdx].writes }
 
 func (w *localWriter) Apply(ctx context.Context, c *Changes) (int, error) {
 	if w.txn.done {
@@ -299,7 +293,7 @@ func (w *localWriter) Apply(ctx context.Context, c *Changes) (int, error) {
 	if err := w.claims.Read(ctx, w.view, c); err != nil {
 		return 0, err
 	}
-	ws := w.ws()
+	ws := &w.view.writes
 	for i := range c.Len() {
 		if !w.claims.Take(c, i) {
 			return i, ErrKeyExists
@@ -320,7 +314,7 @@ func (w *localWriter) Touched(_ context.Context, since Mark, keys [][]byte, touc
 	if w.txn.done {
 		return ErrTxnDone
 	}
-	ws := w.ws()
+	ws := &w.view.writes
 	for i, key := range keys {
 		at, ok := ws.latest.Get(key)
 		touched[i] = ok && uint64(at) >= since.At
@@ -332,21 +326,15 @@ func (w *localWriter) Touched(_ context.Context, since Mark, keys [][]byte, touc
 // With no writes it forwards every call, so an untouched table costs one
 // extra indirect call per batch.
 type overlayReader struct {
-	base     Reader
-	txn      *LocalTxn
-	tableIdx uint32
-
-	one   [1][]byte
-	found [1]bool
-	merge mergeState
+	base   Reader
+	writes WriteSet
+	merge  mergeState
 }
-
-func (r *overlayReader) ws() *WriteSet { return &r.txn.entries[r.tableIdx].writes }
 
 func (r *overlayReader) Ordered() bool { return r.base.Ordered() }
 
 func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
-	ws := r.ws()
+	ws := &r.writes
 	if ws.Len() == 0 {
 		return r.base.Get(ctx, keys, dst, found)
 	}
@@ -399,7 +387,7 @@ type mergeState struct {
 }
 
 func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
-	ws := r.ws()
+	ws := &r.writes
 	if ws.Len() == 0 {
 		return r.base.Scan(ctx, span, push, batchRows, sink)
 	}
@@ -450,7 +438,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 }
 
 func (r *overlayReader) mergeBatch(b *RowBatch) error {
-	ws := r.ws()
+	ws := &r.writes
 	m := &r.merge
 	for i := 0; i < b.Len(); i++ {
 		key := b.Key(i)

@@ -364,7 +364,7 @@ func TestBP128DeltaLaterBlockTopKRegression(t *testing.T) {
 	}
 }
 
-func assertBMWStrictlyConservative(t *testing.T, label string, idx *BP128Index, bmw *BP128BMWIndex) {
+func (bmw *BP128BMWIndex) assertConservative(t *testing.T, label string, idx *BP128Index) {
 	t.Helper()
 	if idx.NumTerms() == 0 || len(idx.blockMeta) == 0 {
 		return
@@ -474,7 +474,7 @@ func TestBP128DeltaReuseBMWStrictlyConservativeAndParity(t *testing.T) {
 
 		base, bmw = MergeBP128DeltaReuse(base, delta, bmw, &msc)
 		delta.Reset(base.NumDocs())
-		assertBMWStrictlyConservative(t, fmt.Sprintf("wave=%d", wave), base, bmw)
+		bmw.assertConservative(t, fmt.Sprintf("wave=%d", wave), base)
 	}
 
 	// Build ground-truth reference index over live docs.
@@ -572,7 +572,7 @@ func TestBP128DeltaReuseDeadBaseBlockBoundaries(t *testing.T) {
 	liveDocs[id] = "span fresh"
 
 	base, bmw = MergeBP128DeltaReuse(base, delta, bmw, &msc)
-	assertBMWStrictlyConservative(t, "boundaries", base, bmw)
+	bmw.assertConservative(t, "boundaries", base)
 
 	var sc BP128Scratch
 	for _, tc := range []struct {
@@ -642,7 +642,7 @@ func TestBP128DeltaFullBlockWithDeletedDeltaDoc(t *testing.T) {
 		if reuse {
 			var bmw *BP128BMWIndex
 			merged, bmw = MergeBP128DeltaReuse(base, delta, BuildBP128BMW(base), &BP128MergeScratch{})
-			assertBMWStrictlyConservative(t, "full block", merged, bmw)
+			bmw.assertConservative(t, "full block", merged)
 		} else {
 			merged = base.MergeDelta(delta)
 		}

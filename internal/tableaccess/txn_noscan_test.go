@@ -133,9 +133,21 @@ func BenchmarkWriteSetStageOverwriteRollback(b *testing.B) {
 	}
 }
 
-func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
+type recordingPublisher struct {
+	Publisher
+	name  string
+	order *[]string
+}
+
+func (p recordingPublisher) Publish(ctx context.Context, ws *WriteSet) error {
+	*p.order = append(*p.order, p.name)
+	return p.Publisher.Publish(ctx, ws)
+}
+
+func TestLocalTxnMultiTableOrderAndRollback(t *testing.T) {
 	const numTables = 16
 	tables := make(map[string]LocalTable, numTables)
+	var published []string
 	readerFns := make([]func() Reader, numTables)
 	closers := make([]func(), 0, numTables)
 	names := make([]string, numTables)
@@ -145,7 +157,7 @@ func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
 		reader, publisher, closeFn := openHeap(t, nil)
 		readerFns[i] = reader
 		closers = append(closers, closeFn)
-		tables[name] = LocalTable{Reader: reader(), Publisher: publisher}
+		tables[name] = LocalTable{Reader: reader(), Publisher: recordingPublisher{publisher, name, &published}}
 	}
 	defer func() {
 		for _, c := range closers {
@@ -155,15 +167,19 @@ func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
 
 	ctx := context.Background()
 	txn := NewLocalTxn(tables, false)
+	clear(tables)
 
-	// Hold readers and writers across many table openings so txn.entries reallocates repeatedly.
+	// Touch readers in the opposite order to the writes.
 	readers := make([]Reader, numTables)
 	writers := make([]Writer, numTables)
-	for i, name := range names {
+	for i, name := range slices.Backward(names) {
 		var err error
 		if readers[i], err = txn.Reader(name); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for i, name := range names {
+		var err error
 		if writers[i], err = txn.Writer(name); err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +200,7 @@ func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Earlier Reader handles must observe writes made after subsequent tables forced slice growth.
+	// Earlier Reader handles must observe writes made after the first-touch list grows.
 	for i := range numTables {
 		got := scanAll(t, readers[i], Span{}, 0)
 		want := []string{
@@ -207,6 +223,10 @@ func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
 	}
 	if err := txn.Commit(ctx); err != nil {
 		t.Fatal(err)
+	}
+	slices.Reverse(published)
+	if !slices.Equal(published, names) {
+		t.Fatalf("reversed publication order = %v, want %v", published, names)
 	}
 	for i, name := range names {
 		got := scanAll(t, readerFns[i](), Span{}, 0)

@@ -53,12 +53,12 @@ func (s *oraclePathScratch) next(n uint32) uint32 {
 // oracleAdj returns u's stored adjacency in one orientation; sealed slices are
 // returned raw (needFilter reports whether the caller must filter).
 func (s *oraclePathScratch) adj(base *Reader, delta *DeltaOverlay, u uint32, out bool, filter EdgeFilter) ([]CSREdge, bool) {
-	edges, nf := oracleAdj(base, delta, u, out, filter, &s.edges)
+	edges, nf := base.oracleAdj(delta, u, out, filter, &s.edges)
 	s.scanned += uint64(len(edges))
 	return edges, nf
 }
 
-func oracleAdj(base *Reader, delta *DeltaOverlay, u uint32, out bool, filter EdgeFilter, buf *[]CSREdge) ([]CSREdge, bool) {
+func (base *Reader) oracleAdj(delta *DeltaOverlay, u uint32, out bool, filter EdgeFilter, buf *[]CSREdge) ([]CSREdge, bool) {
 	if delta != nil {
 		if out {
 			*buf = delta.outEdgesIntoUnpinned(u, filter, (*buf)[:0])
@@ -73,14 +73,13 @@ func oracleAdj(base *Reader, delta *DeltaOverlay, u uint32, out bool, filter Edg
 	return base.RawInEdges(u), !filter.IsZero()
 }
 
-func oracleShortestPath(
+func (s *oraclePathScratch) shortestPath(
 	base *Reader,
 	delta *DeltaOverlay,
 	src, dst uint32,
 	dir Direction,
 	filter EdgeFilter,
 	weight func(CSREdge) uint64,
-	s *oraclePathScratch,
 	path []uint32,
 ) ([]uint32, uint64, bool) {
 	if delta != nil {
@@ -95,7 +94,7 @@ func oracleShortestPath(
 		}
 		defer base.Unpin()
 	}
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 || src >= n || dst >= n {
 		return path, 0, false
 	}
@@ -221,20 +220,13 @@ func oracleReconstruct(parent []uint32, src, dst uint32, path []uint32) []uint32
 // bruteForceShortestPath enumerates every simple path and applies the
 // documented rule literally: minimum (weight, hops), then the lexicographically
 // smallest node sequence read from dst back to src.
-func bruteForceShortestPath(
-	base *Reader,
-	delta *DeltaOverlay,
+func (delta *DeltaOverlay) bruteForceShortestPath(
 	src, dst uint32,
 	dir Direction,
 	filter EdgeFilter,
 	weight func(CSREdge) uint64,
 ) ([]uint32, uint64, bool) {
-	var n uint32
-	if delta != nil {
-		n = delta.NodeCount()
-	} else {
-		n = base.NodeCount()
-	}
+	n := delta.NodeCount()
 	if src >= n || dst >= n {
 		return nil, 0, false
 	}
@@ -260,18 +252,10 @@ func bruteForceShortestPath(
 			}
 		}
 		if dir&DirOut != 0 {
-			if delta != nil {
-				add(delta.OutEdgesInto(u, filter, nil))
-			} else {
-				add(base.OutEdgesInto(u, filter, nil))
-			}
+			add(delta.OutEdgesInto(u, filter, nil))
 		}
 		if dir&DirIn != 0 {
-			if delta != nil {
-				add(delta.InEdgesInto(u, filter, nil))
-			} else {
-				add(base.InEdgesInto(u, filter, nil))
-			}
+			add(delta.InEdgesInto(u, filter, nil))
 		}
 	}
 	var (
@@ -494,7 +478,7 @@ func TestShortestPathIntoMatchesUnidirectionalOracle(t *testing.T) {
 						} else {
 							got, gotCost, gotOK = g.base.ShortestPathInto(src, dst, dir, filter, w.fn, &sp, nil)
 						}
-						want, wantCost, wantOK = oracleShortestPath(g.base, g.delta, src, dst, dir, filter, w.fn, &os, nil)
+						want, wantCost, wantOK = os.shortestPath(g.base, g.delta, src, dst, dir, filter, w.fn, nil)
 						if gotOK != wantOK || gotCost != wantCost || !slices.Equal(got, want) {
 							t.Fatalf("seed=%d n=%d m=%d %s q=%d %d->%d dir=%d filter=%+v weight=%s: got (%v, %d, %v), oracle (%v, %d, %v)",
 								seed, sz.n, sz.m, g.name, q, src, dst, dir, filter, w.name, got, gotCost, gotOK, want, wantCost, wantOK)
@@ -518,7 +502,7 @@ func TestShortestPathIntoTieBreakRuleBruteForce(t *testing.T) {
 				for _, dir := range algoDirs {
 					for _, w := range algoWeights {
 						got, gotCost, gotOK := ov.ShortestPathInto(src, dst, dir, EdgeFilter{}, w.fn, &sp, nil)
-						want, wantCost, wantOK := bruteForceShortestPath(nil, ov, src, dst, dir, EdgeFilter{}, w.fn)
+						want, wantCost, wantOK := ov.bruteForceShortestPath(src, dst, dir, EdgeFilter{}, w.fn)
 						if gotOK != wantOK || gotCost != wantCost || !slices.Equal(got, want) {
 							t.Fatalf("seed=%d %d->%d dir=%d weight=%s: got (%v, %d, %v), brute force (%v, %d, %v)",
 								seed, src, dst, dir, w.name, got, gotCost, gotOK, want, wantCost, wantOK)
@@ -551,7 +535,7 @@ func TestShortestPathIntoEdgeCases(t *testing.T) {
 	// Results are appended after an existing prefix.
 	var os oraclePathScratch
 	for dst := range r.NodeCount() {
-		want, wc, wok := oracleShortestPath(r, nil, 0, dst, DirBoth, EdgeFilter{}, nil, &os, prefix)
+		want, wc, wok := os.shortestPath(r, nil, 0, dst, DirBoth, EdgeFilter{}, nil, prefix)
 		got, gc, gok := r.ShortestPathInto(0, dst, DirBoth, EdgeFilter{}, nil, &sp, prefix)
 		if gok != wok || gc != wc || !slices.Equal(got, want) {
 			t.Fatalf("prefixed 0->%d: got (%v, %d, %v), want (%v, %d, %v)", dst, got, gc, gok, want, wc, wok)
@@ -587,7 +571,7 @@ func TestShortestPathScratchEpochWraparoundAcrossSizes(t *testing.T) {
 		t.Helper()
 		for _, w := range algoWeights {
 			for dst := range r.NodeCount() {
-				want, wc, wok := oracleShortestPath(r, nil, 0, dst, DirOut, EdgeFilter{}, w.fn, &os, nil)
+				want, wc, wok := os.shortestPath(r, nil, 0, dst, DirOut, EdgeFilter{}, w.fn, nil)
 				got, gc, gok := r.ShortestPathInto(0, dst, DirOut, EdgeFilter{}, w.fn, &sp, nil)
 				if gok != wok || gc != wc || !slices.Equal(got, want) {
 					t.Fatalf("epoch=%d 0->%d weight=%s: got (%v, %d, %v), want (%v, %d, %v)", sp.epoch, dst, w.name, got, gc, gok, want, wc, wok)
@@ -607,8 +591,8 @@ func TestShortestPathScratchEpochWraparoundAcrossSizes(t *testing.T) {
 
 // oracleTarjan is the classic recursive Tarjan over the same logical edge
 // order, so its output must match the iterative implementation exactly.
-func oracleTarjan(base *Reader, delta *DeltaOverlay, filter EdgeFilter) ([]uint32, []uint32) {
-	n := graphNodeCountForTest(base, delta)
+func (base *Reader) oracleTarjan(delta *DeltaOverlay, filter EdgeFilter) ([]uint32, []uint32) {
+	n := base.nodeCountForTest(delta)
 	index := make([]uint32, n)
 	low := make([]uint32, n)
 	onStack := make([]bool, n)
@@ -621,7 +605,7 @@ func oracleTarjan(base *Reader, delta *DeltaOverlay, filter EdgeFilter) ([]uint3
 		next++
 		stack = append(stack, u)
 		onStack[u] = true
-		for _, e := range logicalOutEdges(base, delta, u, filter) {
+		for _, e := range base.logicalOutEdges(delta, u, filter) {
 			v := e.Target
 			if v >= n {
 				continue
@@ -658,12 +642,12 @@ func oracleTarjan(base *Reader, delta *DeltaOverlay, filter EdgeFilter) ([]uint3
 
 // oracleKosaraju returns the SCC partition canonicalised (members ascending,
 // components ordered by smallest member).
-func oracleKosaraju(base *Reader, delta *DeltaOverlay, filter EdgeFilter) [][]uint32 {
-	n := graphNodeCountForTest(base, delta)
+func (base *Reader) oracleKosaraju(delta *DeltaOverlay, filter EdgeFilter) [][]uint32 {
+	n := base.nodeCountForTest(delta)
 	fwd := make([][]uint32, n)
 	rev := make([][]uint32, n)
 	for u := range n {
-		for _, e := range logicalOutEdges(base, delta, u, filter) {
+		for _, e := range base.logicalOutEdges(delta, u, filter) {
 			if e.Target < n {
 				fwd[u] = append(fwd[u], e.Target)
 				rev[e.Target] = append(rev[e.Target], u)
@@ -711,11 +695,11 @@ func oracleKosaraju(base *Reader, delta *DeltaOverlay, filter EdgeFilter) [][]ui
 	return canonicalComponents(comps)
 }
 
-func oracleWCC(base *Reader, delta *DeltaOverlay, filter EdgeFilter) ([]uint32, []uint32) {
-	n := graphNodeCountForTest(base, delta)
+func (base *Reader) oracleWCC(delta *DeltaOverlay, filter EdgeFilter) ([]uint32, []uint32) {
+	n := base.nodeCountForTest(delta)
 	adj := make([][]uint32, n)
 	for u := range n {
-		for _, e := range logicalOutEdges(base, delta, u, filter) {
+		for _, e := range base.logicalOutEdges(delta, u, filter) {
 			if e.Target < n {
 				adj[u] = append(adj[u], e.Target)
 				adj[e.Target] = append(adj[e.Target], u)
@@ -763,14 +747,14 @@ func splitComponents(members, offsets []uint32) [][]uint32 {
 	return out
 }
 
-func graphNodeCountForTest(base *Reader, delta *DeltaOverlay) uint32 {
+func (base *Reader) nodeCountForTest(delta *DeltaOverlay) uint32 {
 	if delta != nil {
 		return delta.NodeCount()
 	}
 	return base.NodeCount()
 }
 
-func logicalOutEdges(base *Reader, delta *DeltaOverlay, u uint32, filter EdgeFilter) []CSREdge {
+func (base *Reader) logicalOutEdges(delta *DeltaOverlay, u uint32, filter EdgeFilter) []CSREdge {
 	if delta != nil {
 		return delta.OutEdgesInto(u, filter, nil)
 	}
@@ -799,22 +783,22 @@ func TestComponentsIntoMatchOracles(t *testing.T) {
 					} else {
 						members, offsets = g.base.StronglyConnectedComponentsInto(filter, &cs, members[:0], offsets[:0])
 					}
-					wantM, wantO := oracleTarjan(g.base, g.delta, filter)
+					wantM, wantO := g.base.oracleTarjan(g.delta, filter)
 					if !slices.Equal(members, wantM) || !slices.Equal(offsets, wantO) {
 						t.Fatalf("%s: SCC got (%v, %v), recursive Tarjan (%v, %v)", ctx, members, offsets, wantM, wantO)
 					}
 					gotCanon := canonicalComponents(splitComponents(members, offsets))
-					if want := oracleKosaraju(g.base, g.delta, filter); !slices.EqualFunc(gotCanon, want, slices.Equal) {
+					if want := g.base.oracleKosaraju(g.delta, filter); !slices.EqualFunc(gotCanon, want, slices.Equal) {
 						t.Fatalf("%s: SCC partition %v, Kosaraju %v", ctx, gotCanon, want)
 					}
-					assertReverseTopological(t, ctx, g.base, g.delta, filter, members, offsets)
+					g.base.assertReverseTopological(t, ctx, g.delta, filter, members, offsets)
 
 					if g.delta != nil {
 						members, offsets = g.delta.WeaklyConnectedComponentsInto(filter, &cs, members[:0], offsets[:0])
 					} else {
 						members, offsets = g.base.WeaklyConnectedComponentsInto(filter, &cs, members[:0], offsets[:0])
 					}
-					wantM, wantO = oracleWCC(g.base, g.delta, filter)
+					wantM, wantO = g.base.oracleWCC(g.delta, filter)
 					if !slices.Equal(members, wantM) || !slices.Equal(offsets, wantO) {
 						t.Fatalf("%s: WCC got (%v, %v), BFS oracle (%v, %v)", ctx, members, offsets, wantM, wantO)
 					}
@@ -826,9 +810,9 @@ func TestComponentsIntoMatchOracles(t *testing.T) {
 
 // assertReverseTopological checks that every cross-component edge points from
 // a later-emitted component to an earlier-emitted one.
-func assertReverseTopological(t *testing.T, ctx string, base *Reader, delta *DeltaOverlay, filter EdgeFilter, members, offsets []uint32) {
+func (base *Reader) assertReverseTopological(t *testing.T, ctx string, delta *DeltaOverlay, filter EdgeFilter, members, offsets []uint32) {
 	t.Helper()
-	n := graphNodeCountForTest(base, delta)
+	n := base.nodeCountForTest(delta)
 	pos := make([]int, n)
 	for c := 0; c+1 < len(offsets); c++ {
 		for _, v := range members[offsets[c]:offsets[c+1]] {
@@ -836,7 +820,7 @@ func assertReverseTopological(t *testing.T, ctx string, base *Reader, delta *Del
 		}
 	}
 	for u := range n {
-		for _, e := range logicalOutEdges(base, delta, u, filter) {
+		for _, e := range base.logicalOutEdges(delta, u, filter) {
 			if e.Target < n && pos[u] < pos[e.Target] {
 				t.Fatalf("%s: edge %d->%d goes from component %d to later component %d", ctx, u, e.Target, pos[u], pos[e.Target])
 			}

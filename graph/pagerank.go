@@ -105,7 +105,7 @@ func (d *DistributedTraversal) pageRank(ctx context.Context, cfg PageRankConfig,
 	for range cfg.MaxIterations {
 		var dangling float64
 		if reader != nil {
-			dangling, err = vgraph.AccumulatePageRank(ctx, reader, delta, toVGraphEdgeFilter(cfg.Filter), rank, next)
+			dangling, err = reader.AccumulatePageRank(ctx, delta, toVGraphEdgeFilter(cfg.Filter), rank, next)
 		} else {
 			dangling, err = r.accumulatePageRank(rank, next)
 		}

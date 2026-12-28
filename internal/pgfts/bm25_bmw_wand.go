@@ -86,19 +86,21 @@ func BuildBP128BMW(idx *BP128Index) *BP128BMWIndex {
 	if idx == nil {
 		return nil
 	}
-	numTerms := len(idx.termDF)
-	numBlocks := len(idx.blockMeta)
-	blockMaxQ := make([]uint8, numBlocks)
-	termMaxSc := make([]float64, numTerms)
-	if numTerms == 0 || numBlocks == 0 || idx.numDocs == 0 {
-		return &BP128BMWIndex{
-			idx:       idx,
-			blockMaxQ: blockMaxQ,
-			termMaxSc: termMaxSc,
-			avgDrift:  1.0,
-		}
+	m := &BP128BMWIndex{
+		idx:       idx,
+		blockMaxQ: make([]uint8, len(idx.blockMeta)),
+		termMaxSc: make([]float64, len(idx.termDF)),
+		avgDrift:  1.0,
 	}
+	if len(m.termMaxSc) > 0 && len(m.blockMaxQ) > 0 && idx.numDocs > 0 {
+		m.buildBounds()
+	}
+	return m
+}
 
+func (m *BP128BMWIndex) buildBounds() {
+	idx := m.idx
+	numTerms := len(idx.termDF)
 	var docs [bp128BlockDocs]uint32
 	var tfs [bp128BlockDocs]uint32
 	var blkTrueMax []float64
@@ -158,18 +160,11 @@ func BuildBP128BMW(idx *BP128Index) *BP128BMWIndex {
 		}
 		// Strictly conservative ceiling: Nextafter guarantees dequantized 255 >= termTrueMax.
 		termMax := math.Nextafter(termTrueMax, math.Inf(1))
-		termMaxSc[ti] = termMax
+		m.termMaxSc[ti] = termMax
 		invScale := 255.0 / termMax
 		for bi := bs; bi < be; bi++ {
-			blockMaxQ[bi] = quantizeBlockMax(blkTrueMax[bi-bs], termMax, invScale)
+			m.blockMaxQ[bi] = quantizeBlockMax(blkTrueMax[bi-bs], termMax, invScale)
 		}
-	}
-
-	return &BP128BMWIndex{
-		idx:       idx,
-		blockMaxQ: blockMaxQ,
-		termMaxSc: termMaxSc,
-		avgDrift:  1.0,
 	}
 }
 

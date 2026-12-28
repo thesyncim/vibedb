@@ -2,6 +2,7 @@ package pgfts
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"slices"
 )
@@ -214,11 +215,11 @@ func (v *TSVector) finalize() {
 	}
 }
 
-func lexGroupLess(a, b *lexGroup, rawArena []byte) bool {
+func (a *lexGroup) compare(b *lexGroup, rawArena []byte) int {
 	if a.key != b.key {
-		return a.key < b.key
+		return cmp.Compare(a.key, b.key)
 	}
-	return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length]) < 0
+	return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length])
 }
 
 func sortLexGroupIndices(order []uint32, groups []lexGroup, rawArena []byte) {
@@ -227,7 +228,7 @@ func sortLexGroupIndices(order []uint32, groups []lexGroup, rawArena []byte) {
 			cur := order[i]
 			cg := &groups[cur]
 			j := i - 1
-			for j >= 0 && lexGroupLess(cg, &groups[order[j]], rawArena) {
+			for j >= 0 && cg.compare(&groups[order[j]], rawArena) < 0 {
 				order[j+1] = order[j]
 				j--
 			}
@@ -236,13 +237,6 @@ func sortLexGroupIndices(order []uint32, groups []lexGroup, rawArena []byte) {
 		return
 	}
 	slices.SortFunc(order, func(ai, bi uint32) int {
-		a, b := &groups[ai], &groups[bi]
-		if a.key != b.key {
-			if a.key < b.key {
-				return -1
-			}
-			return 1
-		}
-		return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length])
+		return groups[ai].compare(&groups[bi], rawArena)
 	})
 }

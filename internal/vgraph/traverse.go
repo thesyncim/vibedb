@@ -123,7 +123,7 @@ func (r *Reader) SubtreeUnionIntersectInto(
 		return dst
 	}
 	defer r.Unpin()
-	return subtreeUnionIntersectInto(r, nil, anchor, subtreeRoot, filter, scratch, dst)
+	return r.subtreeUnionIntersectInto(nil, anchor, subtreeRoot, filter, scratch, dst)
 }
 
 // TraverseTypedInto performs a deterministic bounded-hop BFS starting from
@@ -146,7 +146,7 @@ func (r *Reader) TraverseTypedInto(
 	return TraversePinnedInto(r, nil, seeds, maxHops, dir, filter, scratch, dst)
 }
 
-func graphNodeCount(base *Reader, delta *DeltaOverlay) uint32 {
+func (base *Reader) nodeCount(delta *DeltaOverlay) uint32 {
 	if delta != nil {
 		return delta.totalNodeCount
 	}
@@ -156,7 +156,7 @@ func graphNodeCount(base *Reader, delta *DeltaOverlay) uint32 {
 	return 0
 }
 
-func graphTreeLinkUnpinned(base *Reader, delta *DeltaOverlay, id uint32) (TreeLink, bool) {
+func (base *Reader) treeLinkUnpinned(delta *DeltaOverlay, id uint32) (TreeLink, bool) {
 	if delta != nil {
 		return delta.nodeTreeLinkUnpinned(id)
 	}
@@ -166,7 +166,7 @@ func graphTreeLinkUnpinned(base *Reader, delta *DeltaOverlay, id uint32) (TreeLi
 	return base.treeLinks[id], true
 }
 
-func nodeInSubtree(delta *DeltaOverlay, lo, hi, u uint32) bool {
+func (delta *DeltaOverlay) nodeInSubtree(lo, hi, u uint32) bool {
 	if u >= lo && u <= hi {
 		return true
 	}
@@ -202,19 +202,18 @@ func nodeInSubtree(delta *DeltaOverlay, lo, hi, u uint32) bool {
 	return false
 }
 
-func subtreeUnionIntersectInto(
-	base *Reader,
+func (base *Reader) subtreeUnionIntersectInto(
 	delta *DeltaOverlay,
 	anchor, subtreeRoot uint32,
 	filter EdgeFilter,
 	scratch *IntersectScratch,
 	dst []uint32,
 ) []uint32 {
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 || anchor >= n || subtreeRoot >= n {
 		return dst
 	}
-	tr, ok := graphTreeLinkUnpinned(base, delta, subtreeRoot)
+	tr, ok := base.treeLinkUnpinned(delta, subtreeRoot)
 	if !ok {
 		return dst
 	}
@@ -244,7 +243,7 @@ func subtreeUnionIntersectInto(
 			return
 		}
 		seen[u] = epoch
-		if nodeInSubtree(delta, lo, hi, u) {
+		if delta.nodeInSubtree(lo, hi, u) {
 			emitted[u] = epoch
 			dst = append(dst, u)
 		} else if !directOnly {
@@ -397,7 +396,7 @@ func subtreeUnionIntersectInto(
 					scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
 					for i := range scratch.edgeBuf {
 						t := scratch.edgeBuf[i].Target
-						if nodeInSubtree(delta, lo, hi, t) {
+						if delta.nodeInSubtree(lo, hi, t) {
 							emitted[u] = epoch
 							dst = append(dst, u)
 							break
@@ -430,7 +429,7 @@ func TraversePinnedInto[T ~uint32](
 	if delta != nil {
 		base = delta.base
 	}
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 || maxHops < 0 || len(seeds) == 0 {
 		return dst
 	}

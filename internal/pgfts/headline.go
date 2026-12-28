@@ -189,7 +189,7 @@ func HeadlineAppend(dst []byte, cfg Config, doc string, q *TSQuery, opts Headlin
 
 	// Scan doc into word tokens preserving exact UTF-8 byte offsets.
 	var wordsBuf [64]hlWord
-	words := scanHeadlineWords(cfg, doc, q, qLeaves[:nLeaves], wordsBuf[:0])
+	words := q.scanHeadlineWords(cfg, doc, qLeaves[:nLeaves], wordsBuf[:0])
 	if len(words) == 0 {
 		return append(dst, doc...)
 	}
@@ -265,7 +265,7 @@ func (q *TSQuery) collectHeadlineLeaves(idx int32, dst []int32, n int) (int, boo
 	}
 }
 
-func scanHeadlineWords(cfg Config, doc string, q *TSQuery, leafNodes []int32, words []hlWord) []hlWord {
+func (q *TSQuery) scanHeadlineWords(cfg Config, doc string, leafNodes []int32, words []hlWord) []hlWord {
 	var foldedBuf [128]byte
 	var pToksBuf [8]tin.PortToken
 	var pArenaBuf [128]byte

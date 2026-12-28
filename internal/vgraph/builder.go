@@ -804,14 +804,14 @@ func (b *Builder) buildImage() ([]byte, error) {
 			s.CRC32C, s.XXH64 = sectionChecksums(secBytes)
 		}
 		payBuf := buf[HeaderSize : HeaderSize+PayloadHeaderSize]
-		encodePayloadHeader(payBuf, &payHdr)
+		payHdr.encode(payBuf)
 		payHdr.PayloadHeaderCRC32C = crc32.Checksum(payBuf[:payloadHeaderCRC32COff], crc32cTable)
 		binary.LittleEndian.PutUint32(payBuf[payloadHeaderCRC32COff:PayloadHeaderSize], payHdr.PayloadHeaderCRC32C)
 	}
 
 	// Encode header with zero BaseContentSHA256 & HeaderCRC32C, compute full SHA-256
 	// covering header + [HeaderSize, FileSize), then finalize HeaderCRC32C.
-	encodeHeader(buf[:HeaderSize], &hdr)
+	hdr.encode(buf[:HeaderSize])
 	hdr.BaseContentSHA256 = computeBaseContentSHA256(buf)
 	copy(buf[headerBaseSHAOff:headerBaseSHAEnd], hdr.BaseContentSHA256[:])
 	hdr.HeaderCRC32C = crc32.Checksum(buf[:headerCRC32COff], crc32cTable)

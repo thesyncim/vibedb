@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -28,12 +29,7 @@ type shardMemberIndex struct {
 	entries []shardMemberEntry
 }
 
-func (idx *shardMemberIndex) reset(members []ShardMemberHealth) {
-	idx.byPod.Reset()
-	idx.entries = idx.entries[:0]
-	if len(members) == 0 {
-		return
-	}
+func (idx *shardMemberIndex) build(members []ShardMemberHealth) {
 	idx.byPod.Reserve(len(members))
 	if cap(idx.entries) < len(members) {
 		idx.entries = make([]shardMemberEntry, 0, len(members))
@@ -82,28 +78,28 @@ func (idx *shardMemberIndex) isLeader(podName string) bool {
 	return ok && idx.entries[slot].flags&shardMemberFlagLeader != 0
 }
 
-func (r *Reconciler) acquireMemberIndex(members []ShardMemberHealth) *shardMemberIndex {
+const (
+	maxPooledMembers  = 1024
+	maxPooledPodBytes = 64 << 10
+)
+
+var memberIndexPool = memlife.NewPool(nil, (*shardMemberIndex).release)
+
+func acquireMemberIndex(members []ShardMemberHealth) *shardMemberIndex {
 	if len(members) == 0 {
 		return nil
 	}
-	var idx *shardMemberIndex
-	if v := r.memberIndexPool.Get(); v != nil {
-		idx = v.(*shardMemberIndex)
-	} else {
-		idx = &shardMemberIndex{}
-	}
-	idx.reset(members)
+	idx := memberIndexPool.Get()
+	idx.build(members)
 	return idx
 }
 
-func (r *Reconciler) releaseMemberIndex(idx *shardMemberIndex) {
-	if idx == nil {
-		return
-	}
+func (idx *shardMemberIndex) release() bool {
+	// Check the copied names before Reset truncates the byte arena.
+	keep := cap(idx.entries) <= maxPooledMembers && idx.byPod.ArenaBytes() <= maxPooledPodBytes
+	idx.entries = memlife.ResetSlice(idx.entries, maxPooledMembers)
 	idx.byPod.Reset()
-	clear(idx.entries)
-	idx.entries = idx.entries[:0]
-	r.memberIndexPool.Put(idx)
+	return keep
 }
 
 func (r *Reconciler) markRolloutWait(key NamespacedName, now time.Time) time.Time {
@@ -157,7 +153,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	// Gate 1: Never roll any pod when Raft quorum is unhealthy.
 	if desired.VerifyQuorumBeforeRoll() && !quorumHealthy {
 		status.Phase = PhaseDegraded
-		setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+		status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
 			"WaitingForQuorum", "rolling upgrade paused: Raft quorum is unhealthy",
 			"QuorumUnhealthy", "rolling upgrade paused until Raft quorum recovers", now)
 		if err := r.updateStatus(ctx, cluster, *status); err != nil {
@@ -206,12 +202,12 @@ func (r *Reconciler) reconcileRollingUpgrade(
 		waitSince := r.markRolloutWait(key, now)
 		if now.Sub(waitSince) >= desired.ReadinessTimeout() {
 			status.Phase = PhaseDegraded
-			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
 				"UpgradeReadinessTimeout", fmt.Sprintf("rolling upgrade timed out after %s: %s", desired.ReadinessTimeout(), waitingReason),
 				"UpgradeReadinessTimeout", waitingReason, now)
 		} else {
 			status.Phase = PhaseUpgrading
-			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
 				"WaitingForPodCatchUp", waitingReason,
 				"Upgrading", waitingReason, now)
 		}
@@ -228,7 +224,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 		if r.UpgradeControl != nil {
 			if status.ReadyGateways < desired.Spec.Gateways.Replicas || plan.gateways > 0 {
 				status.Phase = PhaseUpgrading
-				setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+				status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
 					"WaitingForGateways", fmt.Sprintf("waiting for gateway pods to finish rolling to %s (%d/%d ready, %d outdated)", desired.Spec.Image, status.ReadyGateways, desired.Spec.Gateways.Replicas, plan.gateways),
 					"Upgrading", "waiting for all gateway pods to roll before finalizing active version", now)
 				if err := r.updateStatus(ctx, cluster, *status); err != nil {
@@ -240,7 +236,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 				finalState, finErr := r.UpgradeControl.Finalize(ctx, desired, targetVer)
 				if finErr != nil {
 					status.Phase = PhaseDegraded
-					setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
 						"UpgradeFinalizeFailed", finErr.Error(), "UpgradeFinalizeFailed", finErr.Error(), now)
 					_ = r.updateStatus(ctx, cluster, *status)
 					return ReconcileResult{}, false, finErr
@@ -260,7 +256,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 		upState, prepErr := r.UpgradeControl.EnsureRolling(ctx, desired, targetVer)
 		if prepErr != nil {
 			status.Phase = PhaseDegraded
-			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
 				"UpgradePrepareFailed", prepErr.Error(), "UpgradePrepareFailed", prepErr.Error(), now)
 			_ = r.updateStatus(ctx, cluster, *status)
 			return ReconcileResult{}, false, prepErr
@@ -275,7 +271,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	if plan.leader && r.Admin != nil {
 		if drainErr := r.Admin.TransferLeadershipAndDrain(ctx, desired, victim, desired.DrainTimeout()); drainErr != nil {
 			status.Phase = PhaseDegraded
-			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+			status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse,
 				"LeaderDrainFailed", drainErr.Error(), "LeaderDrainFailed", drainErr.Error(), now)
 			_ = r.updateStatus(ctx, cluster, *status)
 			return ReconcileResult{}, false, drainErr
@@ -289,7 +285,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	r.setRolloutWait(key, now)
 
 	status.Phase = PhaseUpgrading
-	setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+	status.setUpgradeConditions(cluster.Metadata.Generation, ConditionTrue,
 		"RollingPod", fmt.Sprintf("rolling shard pod %s to %s (%d remaining)", victim, desired.Spec.Image, plan.shards-1),
 		"Upgrading", fmt.Sprintf("rolling shard pod %s", victim), now)
 	if err := r.updateStatus(ctx, cluster, *status); err != nil {
@@ -335,8 +331,7 @@ func countReadyPods(pods []Pod) int32 {
 	return count
 }
 
-func setUpgradeConditions(
-	status *VibeDBClusterStatus,
+func (status *VibeDBClusterStatus) setUpgradeConditions(
 	generation int64,
 	upgradingStatus ConditionStatus,
 	upgradingReason, upgradingMessage string,
@@ -359,7 +354,7 @@ func setUpgradeConditions(
 	}, now)
 }
 
-func podContainerImage(pod *Pod, name string) string {
+func (pod *Pod) containerImage(name string) string {
 	for i := range pod.Spec.Containers {
 		if pod.Spec.Containers[i].Name == name {
 			return pod.Spec.Containers[i].Image
@@ -371,8 +366,8 @@ func podContainerImage(pod *Pod, name string) string {
 	return ""
 }
 
-func podOutdated(pod *Pod, container, image, tlsHash string) bool {
-	return podContainerImage(pod, container) != image ||
+func (pod *Pod) outdated(container, image, tlsHash string) bool {
+	return pod.containerImage(container) != image ||
 		tlsHash != "" && pod.Metadata.Annotations[AnnotationTLSHash] != tlsHash
 }
 
@@ -385,11 +380,11 @@ type rolloutPlan struct {
 
 // Select a single replacement without copying or sorting pod objects. Roll
 // followers first, then leaders, highest ordinal and then highest name first.
-func planRollout(shards, gateways []Pod, image, tlsHash, leaderName string, members *shardMemberIndex) rolloutPlan {
+func (members *shardMemberIndex) planRollout(shards, gateways []Pod, image, tlsHash, leaderName string) rolloutPlan {
 	var plan rolloutPlan
 	var bestOrdinal int
 	for i := range shards {
-		if !podOutdated(&shards[i], "shard", image, tlsHash) {
+		if !shards[i].outdated("shard", image, tlsHash) {
 			continue
 		}
 		name := shards[i].Metadata.Name
@@ -403,7 +398,7 @@ func planRollout(shards, gateways []Pod, image, tlsHash, leaderName string, memb
 		plan.shards++
 	}
 	for i := range gateways {
-		if podOutdated(&gateways[i], "gateway", image, tlsHash) {
+		if gateways[i].outdated("gateway", image, tlsHash) {
 			plan.gateways++
 		}
 	}
@@ -423,7 +418,7 @@ func extractOrdinal(podName string) int {
 }
 
 // Only ready pods missing from the membership snapshot need a join RPC.
-func appendJoinCandidates(dst []string, pods []Pod, members *shardMemberIndex) []string {
+func (members *shardMemberIndex) appendJoinCandidates(dst []string, pods []Pod) []string {
 	start := len(dst)
 	for i := range pods {
 		name := pods[i].Metadata.Name

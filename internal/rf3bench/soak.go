@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -193,6 +192,7 @@ func (cfg SoakConfig) ExpectedTotalBalance() int64 {
 // while allowing rf3cluster and bench/rf3chaos to plug in the full VibeDB RF3 stack.
 type SoakCluster interface {
 	RangeCount() int
+	// TableRangeCounts returns a caller-owned snapshot for the report.
 	TableRangeCounts() map[string]int
 	RangeIDs() []string
 	NodeCount() int
@@ -270,7 +270,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 		StartedAt:       started.UTC(),
 		Config:          r.config,
 		InitialRanges:   r.cluster.RangeCount(),
-		InitialByTable:  cloneRangeMap(r.cluster.TableRangeCounts()),
+		InitialByTable:  r.cluster.TableRangeCounts(),
 		GoVersion:       runtime.Version(),
 		GOOS:            runtime.GOOS,
 		GOARCH:          runtime.GOARCH,
@@ -342,7 +342,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	}
 	warmupTimer.Stop()
 
-	baselineSample := captureResourceSample(started, tracker, r.cluster, true)
+	baselineSample := tracker.captureResourceSample(started, r.cluster, true)
 	reportMu.Lock()
 	report.BaselineResource = baselineSample
 	report.ResourceSamples = append(report.ResourceSamples, baselineSample)
@@ -363,7 +363,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 			case now := <-ticker.C:
 				curOps := tracker.totalOps()
 				dt := now.Sub(prevTime).Seconds()
-				sample := captureResourceSample(started, tracker, r.cluster, false)
+				sample := tracker.captureResourceSample(started, r.cluster, false)
 				if dt > 0 && curOps >= prevOps {
 					sample.WindowTPS = float64(curOps-prevOps) / dt
 				}
@@ -458,12 +458,12 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 
 	// 8. Finalize stats, capture post-quiesce GC resource & disk footprint sample,
 	// and run heap/goroutine leak + disk space-amplification watchdogs.
-	finalSample := captureResourceSample(started, tracker, r.cluster, true)
+	finalSample := tracker.captureResourceSample(started, r.cluster, true)
 	reportMu.Lock()
 	report.FinalResource = finalSample
 	report.ResourceSamples = append(report.ResourceSamples, finalSample)
 	report.FinalRanges = r.cluster.RangeCount()
-	report.FinalByTable = cloneRangeMap(r.cluster.TableRangeCounts())
+	report.FinalByTable = r.cluster.TableRangeCounts()
 	report.FinishedAt = time.Now().UTC()
 	report.ElapsedMS = time.Since(started).Milliseconds()
 	tracker.populateReport(report, time.Since(started))
@@ -526,13 +526,6 @@ func newDeterministicRNG(seed, stream uint64) *rand.Rand {
 		s1 = 1
 	}
 	return rand.New(rand.NewPCG(s1, s2))
-}
-
-func cloneRangeMap(src map[string]int) map[string]int {
-	if len(src) == 0 {
-		return nil
-	}
-	return maps.Clone(src)
 }
 
 // hasInvariantFailure reports an observed snapshot that violated an invariant.

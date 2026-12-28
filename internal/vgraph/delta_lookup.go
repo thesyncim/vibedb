@@ -176,7 +176,7 @@ func (d *DeltaOverlay) SubtreeContains(ancestor, node uint32) bool {
 	ok := false
 	if ancestor < d.totalNodeCount && node < d.totalNodeCount {
 		if tr, found := d.nodeTreeLinkUnpinned(ancestor); found {
-			ok = nodeInSubtree(d, ancestor, tr.SubtreeEnd, node)
+			ok = d.nodeInSubtree(ancestor, tr.SubtreeEnd, node)
 		}
 	}
 	d.Unpin()

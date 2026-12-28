@@ -498,8 +498,8 @@ func TestDeltaOverlayAddedNodeBaseAncestorSubtreeUnionIntersect(t *testing.T) {
 		t.Fatalf("dangling overlay ancestor chain err = %v, want ErrInvalidTree", err)
 	}
 
-	// Verify chained DeriveDeltaBuilder preserves nested attachments and allows clearing.
-	db2, err := DeriveDeltaBuilder(delta, 3)
+	// Verify chained DeriveBuilder preserves nested attachments and allows clearing.
+	db2, err := delta.DeriveBuilder(3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,7 +726,7 @@ func TestPushPPRMassConservationClosedFormDanglingTypeWeightsAndParity(t *testin
 // powerIterPPR computes exact float64 power-iteration PPR on a Reader over
 // outgoing edges with closed-form absorbing dangling nodes (implicit self-loop
 // P(u,u)=1 when active weight == 0) matching PushPPRInto exactly.
-func powerIterPPR(r *Reader, seed uint32, alpha float64, typeWeights *[256]uint32, iters int, topK int) ([]uint32, []float64) {
+func (r *Reader) powerIterPPR(seed uint32, alpha float64, typeWeights *[256]uint32, iters int, topK int) ([]uint32, []float64) {
 	n := int(r.header.NodeCount)
 	cur := make([]float64, n)
 	next := make([]float64, n)
@@ -1047,8 +1047,8 @@ func TestPushPPRHeavyTailHubRecall50AndLivelockGuards(t *testing.T) {
 	sc.Prepare(8192)
 
 	// Exact power-iteration ground truth at alpha = 0.2 for hub seed (deg = 5,500) and regular seed.
-	wantHubNodes, wantHubScores := powerIterPPR(r, hubSeed, 0.2, nil, 80, 64)
-	wantRegNodes, _ := powerIterPPR(r, regularSeed, 0.2, nil, 80, 50)
+	wantHubNodes, wantHubScores := r.powerIterPPR(hubSeed, 0.2, nil, 80, 64)
+	wantRegNodes, _ := r.powerIterPPR(regularSeed, 0.2, nil, 80, 50)
 
 	// (a) Direct PushPPRInto seeding the deg=5,500 hub node (no hub table):
 	//     Verify Recall@50 >= 0.95 vs exact power iteration and exact mass conservation!
@@ -1257,7 +1257,7 @@ func TestPushPPRPowerIterationOverlap(t *testing.T) {
 	if st := sc.LastStats(); st.MassP+st.MassR+st.Lost != PPRScale {
 		t.Fatalf("mass not conserved: %+v", st)
 	}
-	want, _ := powerIterPPR(r, seed, 0.15, nil, 60, 20)
+	want, _ := r.powerIterPPR(seed, 0.15, nil, 60, 20)
 	overlap := topKOverlap(got, want, 20)
 	if overlap < 0.95 {
 		t.Fatalf("unweighted top-20 overlap = %.3f < 0.95 (got=%v want=%v)", overlap, got, want)
@@ -1273,7 +1273,7 @@ func TestPushPPRPowerIterationOverlap(t *testing.T) {
 	if st := sc.LastStats(); st.MassP+st.MassR+st.Lost != PPRScale {
 		t.Fatalf("weighted mass not conserved: %+v", st)
 	}
-	wantW, _ := powerIterPPR(r, seed, 0.15, &weights, 60, 20)
+	wantW, _ := r.powerIterPPR(seed, 0.15, &weights, 60, 20)
 	overlapW := topKOverlap(gotW, wantW, 20)
 	if overlapW < 0.95 {
 		t.Fatalf("weighted top-20 overlap = %.3f < 0.95 (got=%v want=%v)", overlapW, gotW, wantW)
@@ -2123,7 +2123,7 @@ func TestDeltaOverlaySubtreeScanVsProbeLivenessParity(t *testing.T) {
 	defer ov1.Close()
 
 	// Child overlay (scan path): derive from ov1 and remove u -> X.
-	db2, err := DeriveDeltaBuilder(ov1, 3)
+	db2, err := ov1.DeriveBuilder(3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2143,7 +2143,7 @@ func TestDeltaOverlaySubtreeScanVsProbeLivenessParity(t *testing.T) {
 
 	// Child overlay (probe path): derive from ov2Scan with a no-op AmendNode on rootR
 	// to force hasDeltaInRange(0,5)==true -> path B (candidate probing).
-	db3, err := DeriveDeltaBuilder(ov2Scan, 4)
+	db3, err := ov2Scan.DeriveBuilder(4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2832,7 +2832,7 @@ func TestDeriveDeltaRemoveInheritedEdgeConcurrentParentReaderRace(t *testing.T) 
 		}()
 	}
 
-	db2, err := DeriveDeltaBuilder(parent, 3)
+	db2, err := parent.DeriveBuilder(3)
 	if err != nil {
 		close(stop)
 		wg.Wait()

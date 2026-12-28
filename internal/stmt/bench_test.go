@@ -47,7 +47,6 @@ func (e *benchFKEngine) MissingParent(*ForeignKey, []byte) error   { return errR
 func (e *benchFKEngine) StillReferenced(*ForeignKey, []byte) error { return errRule }
 
 type benchCascadeTable struct {
-	keyBuf   [16]byte
 	onFollow func()
 }
 

@@ -13,6 +13,10 @@ func SetWeightInto(dst *TSVector, src *TSVector, w Weight) *TSVector {
 		dst.Reset()
 		return dst
 	}
+	return dst.setWeight(src, w)
+}
+
+func (dst *TSVector) setWeight(src *TSVector, w Weight) *TSVector {
 	if dst == src {
 		for i, p := range dst.Positions {
 			dst.Positions[i] = MakePosEntry(p.Pos(), w)
@@ -39,6 +43,10 @@ func StripInto(dst *TSVector, src *TSVector) *TSVector {
 		dst.Reset()
 		return dst
 	}
+	return dst.strip(src)
+}
+
+func (dst *TSVector) strip(src *TSVector) *TSVector {
 	if dst == src {
 		dst.Positions = dst.Positions[:0]
 		for i := range dst.Entries {
@@ -101,6 +109,10 @@ func ConcatInto(dst *TSVector, a, b *TSVector) *TSVector {
 		return dst.copyFrom(a)
 	}
 
+	return dst.concat(a, b)
+}
+
+func (dst *TSVector) concat(a, b *TSVector) *TSVector {
 	alias := dst == a || dst == b
 	var outEntries []LexemeEntry
 	var outPositions []PosEntry

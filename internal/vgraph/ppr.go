@@ -189,12 +189,12 @@ func (r *Reader) PPRInto(
 		return dst
 	}
 	defer r.Unpin()
-	return pprInto(r, nil, seeds, cfg, scratch, dst)
+	return r.pprInto(nil, seeds, cfg, scratch, dst)
 }
 
 // liveOutDegreeUnpinned returns the exact live unfiltered outgoing degree of v
 // across base + delta in O(1) time with zero allocations.
-func liveOutDegreeUnpinned(base *Reader, delta *DeltaOverlay, v uint32) uint64 {
+func (base *Reader) liveOutDegreeUnpinned(delta *DeltaOverlay, v uint32) uint64 {
 	if delta == nil || !delta.nodeHasDelta(v) {
 		if base != nil && v < base.header.NodeCount && len(base.outOffsets) > 0 {
 			return base.outOffsets[v+1] - base.outOffsets[v]
@@ -204,15 +204,14 @@ func liveOutDegreeUnpinned(base *Reader, delta *DeltaOverlay, v uint32) uint64 {
 	return delta.liveOutDeg.get(v)
 }
 
-func pprInto(
-	base *Reader,
+func (base *Reader) pprInto(
 	delta *DeltaOverlay,
 	seeds []uint32,
 	cfg PPRConfig,
 	scratch *PPRScratch,
 	dst []PPRScore,
 ) []PPRScore {
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 || len(seeds) == 0 {
 		scratch.ResetStats()
 		return dst
@@ -295,7 +294,7 @@ func pprInto(
 			return
 		}
 		if unfilteredOut {
-			vDeg := liveOutDegreeUnpinned(base, delta, v)
+			vDeg := base.liveOutDegreeUnpinned(delta, v)
 			if vDeg == 0 || (vDeg <= maxDegNoOverflow && rv >= vDeg*eps) {
 				enqueue(v)
 			}

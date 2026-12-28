@@ -70,7 +70,7 @@ func (r *Reader) StronglyConnectedComponentsInto(
 		return members, append(offsets, 0)
 	}
 	defer r.Unpin()
-	return stronglyConnectedComponentsInto(r, nil, filter, scratch, members, offsets)
+	return r.stronglyConnectedComponentsInto(nil, filter, scratch, members, offsets)
 }
 
 // WeaklyConnectedComponentsInto partitions every node into weakly connected
@@ -95,7 +95,7 @@ func (r *Reader) WeaklyConnectedComponentsInto(
 		return members, append(offsets, 0)
 	}
 	defer r.Unpin()
-	return weaklyConnectedComponentsInto(r, nil, filter, scratch, members, offsets)
+	return r.weaklyConnectedComponentsInto(nil, filter, scratch, members, offsets)
 }
 
 // outCursor walks one node's live outgoing edges in logical order: sealed
@@ -108,7 +108,7 @@ type outCursor struct {
 	added     []CSREdge
 }
 
-func newOutCursor(base *Reader, delta *DeltaOverlay, u uint32) outCursor {
+func (base *Reader) outCursor(delta *DeltaOverlay, u uint32) outCursor {
 	if delta != nil && delta.nodeHasDelta(u) {
 		var c outCursor
 		b := delta.base
@@ -144,8 +144,7 @@ func (c *outCursor) at(i uint64) *CSREdge {
 	return &c.base[i]
 }
 
-func stronglyConnectedComponentsInto(
-	base *Reader,
+func (base *Reader) stronglyConnectedComponentsInto(
 	delta *DeltaOverlay,
 	filter EdgeFilter,
 	scratch *ComponentScratch,
@@ -153,7 +152,7 @@ func stronglyConnectedComponentsInto(
 ) ([]uint32, []uint32) {
 	m0 := len(members)
 	offsets = append(offsets, 0)
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 {
 		return members, offsets
 	}
@@ -345,7 +344,7 @@ func stronglyConnectedComponentsInto(
 			cur := frames[top].cursor
 			lowU := low[u]
 			pushed := false
-			oc := newOutCursor(base, delta, u)
+			oc := base.outCursor(delta, u)
 			total := oc.len()
 			for cur < total {
 				ed := oc.at(cur)
@@ -408,8 +407,7 @@ func stronglyConnectedComponentsInto(
 	return members, offsets
 }
 
-func weaklyConnectedComponentsInto(
-	base *Reader,
+func (base *Reader) weaklyConnectedComponentsInto(
 	delta *DeltaOverlay,
 	filter EdgeFilter,
 	scratch *ComponentScratch,
@@ -417,7 +415,7 @@ func weaklyConnectedComponentsInto(
 ) ([]uint32, []uint32) {
 	m0 := len(members)
 	offsets = append(offsets, 0)
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if n == 0 {
 		return members, offsets
 	}
@@ -532,7 +530,7 @@ func weaklyConnectedComponentsInto(
 	} else {
 		for u := range n {
 			ru := find(u)
-			oc := newOutCursor(base, delta, u)
+			oc := base.outCursor(delta, u)
 			total := oc.len()
 			for i := uint64(0); i < total; i++ {
 				ed := oc.at(i)

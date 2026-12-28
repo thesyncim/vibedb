@@ -195,10 +195,7 @@ func TestUpsert(t *testing.T) {
 }
 
 // stillTable answers without storing, so only the statement's own work counts.
-type stillTable struct {
-	uniqueTable
-	old []byte
-}
+type stillTable struct{ uniqueTable }
 
 func (t *stillTable) Holders(_ context.Context, _ string, _, docs [][]byte, dst *tableaccess.RowBatch, found []bool) error {
 	for i, doc := range docs {

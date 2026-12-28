@@ -226,7 +226,7 @@ func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, err
 	if inIdx < 0 {
 		return false, fmt.Errorf("%w: missing mirror overlay in-edge for src=%d target=%d", ErrCorrupt, src, e.Target)
 	}
-	// Non-aliasing removal (belt-and-suspenders on top of DeriveDeltaBuilder's deep copy).
+	// Non-aliasing removal (belt-and-suspenders on top of DeriveBuilder's deep copy).
 	if len(out) == 1 {
 		delete(b.addedOut, src)
 		delete(b.addedOutPayloads, src)

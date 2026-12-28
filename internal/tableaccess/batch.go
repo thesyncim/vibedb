@@ -121,7 +121,7 @@ func (b *RowBatch) tail() int {
 // appendBorrowed adds a row the batch does not own. The caller guarantees
 // key and doc stay valid and unchanged until the batch is Reset.
 func (b *RowBatch) appendBorrowed(key, doc []byte) {
-	b.views = append(b.views, key, doc)
+	b.views = append(b.views, key[:len(key):len(key)], doc[:len(doc):len(doc)])
 }
 
 // AppendBorrowed adds a row the batch does not own, for backends outside
