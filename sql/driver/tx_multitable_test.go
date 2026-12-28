@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -69,28 +70,42 @@ func TestMultiTableTransactionCommitRollbackAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	conflict, err := db.Begin()
+	conflict, err := db.BeginTx(t.Context(), &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conflict.Exec(
-		`UPDATE a SET "$doc" = ? WHERE id = ?`,
-		`{"id":"1","v":"loser"}`, "1",
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conflict.Exec(
-		`UPDATE b SET "$doc" = ? WHERE id = ?`,
-		`{"id":"1","v":"loser-b"}`, "1",
-	); err != nil {
-		t.Fatal(err)
+	defer conflict.Rollback()
+	// Run conflict's UPDATE on a separate goroutine: standalone DML holds a
+	// blocking row lock until blocker commits, then fails with
+	// ErrTransactionConflict under REPEATABLE READ.
+	conflictErrCh := make(chan error, 1)
+	go func() {
+		_, uerr := conflict.Exec(
+			`UPDATE a SET "$doc" = ? WHERE id = ?`,
+			`{"id":"1","v":"loser"}`, "1",
+		)
+		conflictErrCh <- uerr
+	}()
+	select {
+	case uerr := <-conflictErrCh:
+		t.Fatalf("conflict UPDATE a returned before blocker commit: %v", uerr)
+	case <-time.After(20 * time.Millisecond):
 	}
 	if err := blocker.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	err = conflict.Commit()
+	err = <-conflictErrCh
+	if err == nil {
+		if _, err = conflict.Exec(
+			`UPDATE b SET "$doc" = ? WHERE id = ?`,
+			`{"id":"1","v":"loser-b"}`, "1",
+		); err != nil {
+			t.Fatal(err)
+		}
+		err = conflict.Commit()
+	}
 	if !errors.Is(err, ErrTransactionConflict) {
-		t.Fatalf("conflict commit = %v, want ErrTransactionConflict", err)
+		t.Fatalf("conflict = %v, want ErrTransactionConflict", err)
 	}
 	assertTableField(t, db, "a", "1", "v", "blocked")
 	assertTableField(t, db, "b", "1", "v", "b")

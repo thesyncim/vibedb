@@ -381,15 +381,15 @@ func TestDriverINLJTransactionMVCCSnapshotAndReadYourWrites(t *testing.T) {
 			t.Fatalf("tx.Exec(%q): %v", sqlText, err)
 		}
 	}
-	txExec(`UPDATE profiles SET handle = 'tx1_updated' WHERE id = 2`)
-	txExec(`DELETE FROM profiles WHERE id = 3`)
+	txExec(`UPDATE profiles SET handle = 'tx1_updated' WHERE id = 4`)
+	txExec(`DELETE FROM profiles WHERE id = 5`)
 	txExec(`INSERT INTO profiles (id, handle, tier) VALUES (500, 'tx1_new', 'tier_2')`)
 	txExec(`INSERT INTO accounts (id, code, owner_id) VALUES (500, 'A500', 500)`)
 
-	if got := queryPair(tx, pkJoinSQL, "A2"); !slices.Equal(got, []string{"A2|tx1_updated"}) {
+	if got := queryPair(tx, pkJoinSQL, "A4"); !slices.Equal(got, []string{"A4|tx1_updated"}) {
 		t.Fatalf("RYW UPDATE failed on tx PK INLJ: %v", got)
 	}
-	if got := queryPair(tx, pkJoinSQL, "A3"); !slices.Equal(got, []string{"A3|MISSING"}) {
+	if got := queryPair(tx, pkJoinSQL, "A5"); !slices.Equal(got, []string{"A5|MISSING"}) {
 		t.Fatalf("RYW DELETE failed on tx PK INLJ: %v", got)
 	}
 	if got := queryPair(tx, pkJoinSQL, "A500"); !slices.Equal(got, []string{"A500|tx1_new"}) {

@@ -14,6 +14,7 @@ func packSigns(src []float32, dst []byte) {
 		v := archsimd.LoadFloat32x8Array((*[8]float32)(src[i : i+8]))
 		dst[i/8] = v.GreaterEqual(zero).ToBits()
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func tokenRange(src []float32) (float32, float32, bool) {
@@ -31,11 +32,13 @@ func tokenRange(src []float32) (float32, float32, bool) {
 		lo, hi = lo.Min(v), hi.Max(v)
 	}
 	if valid.ToBits() != 255 {
+		archsimd.ClearAVXUpperBits()
 		return 0, 0, false
 	}
 	var lanes [16]float32
 	lo.StoreArray((*[8]float32)(lanes[:8]))
 	hi.StoreArray((*[8]float32)(lanes[8:]))
+	archsimd.ClearAVXUpperBits()
 	l, h, ok := extendRange(lanes[:], src[0], src[0])
 	if !ok {
 		return 0, 0, false
