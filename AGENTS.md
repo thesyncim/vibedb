@@ -18,6 +18,25 @@ command.
 - Keep `staticcheck -checks=U1000,SA4*` clean. Do not leave unused functions,
   dead branches, redundant wrappers, or test-only helpers in production files.
 
+## Owned dependency repositories (`github.com/thesyncim/*`)
+
+- **Fix and improve upstream in the dependency repo, never work around it in VibeDB:**
+  When a bug, missing primitive, allocation, SIMD opportunity, or API gap lives
+  in a companion `github.com/thesyncim/*` dependency (`vibejson`, `vibemem`,
+  `vibekit`, `vibetin`, `vibegraph`, `vibedb-wasm`, or any future extracted
+  module), implement, test, document, and release the improvement directly in
+  that dependency repository first, then bump `go.mod` in VibeDB.
+- **No local forks, vendored copies, or wrapper shims:** Do not copy-paste
+  helpers out of an owned dependency repo back into `internal/*`, and do not
+  layer workaround adapters in VibeDB to compensate for a missing method or
+  suboptimal signature in an owned dependency.
+- **SOTA repo standard for every standalone repo:** Every companion
+  `github.com/thesyncim/*` repository must ship with a source-verified
+  `README.md` (with measured benchmarks), `docs/` (`README.md`,
+  `architecture.md`, `api.md`, `testing.md`), runnable `Example*` doc tests,
+  `-race` + `GOEXPERIMENT=simd` + fuzz/sanitizer tests, and green GitHub
+  Actions CI before tagging and bumping in VibeDB.
+
 ## Zero-allocation design and memory lifecycle
 
 - **Zero-alloc by design:** Hot paths accept caller-owned buffers and scratch
