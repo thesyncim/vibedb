@@ -439,11 +439,15 @@ func (owner *Owner) applyNodeWakes() {
 		entries, counted = counter.QuiescenceEntries(), true
 	}
 	if counted {
-		for node := range led {
+		kept := led[:0]
+		for i := range led {
+			node := led[i]
 			if scanned, ok := owner.scannedLed.Get(node[:]); ok && scanned == entries {
-				delete(led, node)
+				continue
 			}
+			kept = append(kept, node)
 		}
+		led = kept
 	}
 	if len(led) != 0 || len(member) != 0 {
 		if host, ok := owner.host.(quiescentWakeHost); ok {
@@ -452,7 +456,8 @@ func (owner *Owner) applyNodeWakes() {
 			all.WakeAll()
 		}
 		if counted {
-			for node := range led {
+			for i := range led {
+				node := led[i]
 				owner.scannedLed.Put(node[:], entries)
 			}
 		}

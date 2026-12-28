@@ -73,10 +73,11 @@ func (owner *Owner) parkFollowerRead(
 	delivery.minimumApplied = minimumApplied
 	delivery.generation = member.generation
 	delivery.serving = serving
-	if owner.parkedReads == nil {
-		owner.parkedReads = make(map[raftmember.GroupKey][]*readDelivery)
+	if idx := owner.findParkedReads(group); idx >= 0 {
+		owner.parkedReads[idx].waiters = append(owner.parkedReads[idx].waiters, delivery)
+	} else {
+		owner.parkedReads = append(owner.parkedReads, parkedReadGroup{group: group, waiters: []*readDelivery{delivery}})
 	}
-	owner.parkedReads[group] = append(owner.parkedReads[group], delivery)
 	owner.parkedReadItems.Add(1)
 }
 
@@ -85,7 +86,11 @@ func (owner *Owner) parkFollowerRead(
 // Kept entries are compacted in place, so steady-state settlement performs
 // no allocation.
 func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
-	waiters := owner.parkedReads[group]
+	idx := owner.findParkedReads(group)
+	if idx < 0 {
+		return
+	}
+	waiters := owner.parkedReads[idx].waiters
 	if len(waiters) == 0 {
 		return
 	}
@@ -120,7 +125,7 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 		}
 	}
 	clear(waiters[len(kept):])
-	owner.parkedReads[group] = kept
+	owner.parkedReads[idx].waiters = kept
 }
 
 func (owner *Owner) parkedReadOutcome(
@@ -165,19 +170,23 @@ func (owner *Owner) parkedReadOutcome(
 
 // sweepParkedReads re-evaluates every group with parked reads.
 func (owner *Owner) sweepParkedReads() {
-	for group := range owner.parkedReads {
-		owner.settleParkedReads(group)
+	for i := range owner.parkedReads {
+		owner.settleParkedReads(owner.parkedReads[i].group)
 	}
 }
 
 // failParkedReads settles every live parked read of group with err and
 // forgets the group's list. It is used at serving-fence edges and on stop.
 func (owner *Owner) failParkedReads(group raftmember.GroupKey, err error) {
-	waiters, found := owner.parkedReads[group]
-	if !found {
+	idx := owner.findParkedReads(group)
+	if idx < 0 {
 		return
 	}
-	delete(owner.parkedReads, group)
+	waiters := owner.parkedReads[idx].waiters
+	last := len(owner.parkedReads) - 1
+	owner.parkedReads[idx] = owner.parkedReads[last]
+	owner.parkedReads[last] = parkedReadGroup{}
+	owner.parkedReads = owner.parkedReads[:last]
 	owner.parkedReadItems.Add(-int64(len(waiters)))
 	reply := ownerReply{err: err}
 	for _, delivery := range waiters {

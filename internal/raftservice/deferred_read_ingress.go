@@ -2,6 +2,7 @@ package raftservice
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
@@ -14,16 +15,15 @@ import (
 //
 // Capacity is covered by MaxIngressItems; a retained request does not return
 // its ingress charge until it is admitted, refused, or settled at shutdown.
-// The scratch map contains only groups represented in this bounded queue.
+// The scratch slice contains only groups represented in this bounded queue.
 type deferredReadIngress struct {
 	requests []deferredReadRequest
-	blocked  map[raftmember.GroupKey]struct{}
+	blocked  []raftmember.GroupKey
 }
 
 func newDeferredReadIngress(capacity int) deferredReadIngress {
 	return deferredReadIngress{
 		requests: make([]deferredReadRequest, 0, capacity),
-		blocked:  make(map[raftmember.GroupKey]struct{}),
 	}
 }
 
@@ -54,18 +54,18 @@ func (queue *deferredReadIngress) retain(request ownerRequest) {
 // or a logical pulse. At most one refused read per group reaches Host during
 // this pass. A busy group cannot prevent another group's barrier admission.
 func (queue *deferredReadIngress) retry(handle func(ownerRequest) error) (bool, error) {
-	clear(queue.blocked)
+	queue.blocked = queue.blocked[:0]
 	original := queue.requests
 	queue.requests = original[:0]
 	progressed := false
 	for index, request := range original {
-		if _, blocked := queue.blocked[request.group]; blocked {
+		if slices.Contains(queue.blocked, request.group) {
 			queue.requests = append(queue.requests, request)
 			continue
 		}
 		err := handle(request.ingress())
 		if errors.Is(err, errOwnerReadDeferred) {
-			queue.blocked[request.group] = struct{}{}
+			queue.blocked = append(queue.blocked, request.group)
 			queue.requests = append(queue.requests, request)
 			continue
 		}

@@ -17,14 +17,46 @@ type LeaderWatch struct {
 	snap   atomic.Pointer[leaderWatchSnapshot]
 	mu     sync.Mutex
 	notify func()
-	seen   map[raftmember.GroupKey]leaderSeen
+	seen   []leaderWatchEntry
 }
 
 type leaderSeen struct{ leader, term uint64 }
 
+type leaderWatchEntry struct {
+	group raftmember.GroupKey
+	seen  leaderSeen
+}
+
 type leaderWatchSnapshot struct {
 	notify func()
-	seen   map[raftmember.GroupKey]leaderSeen
+	seen   []leaderWatchEntry
+}
+
+func (s *leaderWatchSnapshot) lookup(group raftmember.GroupKey) leaderSeen {
+	for i := range s.seen {
+		if s.seen[i].group == group {
+			return s.seen[i].seen
+		}
+	}
+	return leaderSeen{}
+}
+
+func findLeaderWatchEntry(entries []leaderWatchEntry, group raftmember.GroupKey) int {
+	for i := range entries {
+		if entries[i].group == group {
+			return i
+		}
+	}
+	return -1
+}
+
+func cloneLeaderWatchEntries(entries []leaderWatchEntry) []leaderWatchEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	next := make([]leaderWatchEntry, len(entries))
+	copy(next, entries)
+	return next
 }
 
 // Arm starts reporting to notify, which must not block. The first leader seen
@@ -32,15 +64,11 @@ type leaderWatchSnapshot struct {
 func (w *LeaderWatch) Arm(notify func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.armed.Load() || w.seen == nil {
-		w.seen = make(map[raftmember.GroupKey]leaderSeen)
+	if !w.armed.Load() {
+		w.seen = w.seen[:0]
 	}
 	w.notify = notify
-	next := make(map[raftmember.GroupKey]leaderSeen, len(w.seen))
-	for k, v := range w.seen {
-		next[k] = v
-	}
-	w.snap.Store(&leaderWatchSnapshot{notify: notify, seen: next})
+	w.snap.Store(&leaderWatchSnapshot{notify: notify, seen: cloneLeaderWatchEntries(w.seen)})
 	w.armed.Store(true)
 }
 
@@ -59,21 +87,25 @@ func (w *LeaderWatch) observe(status raftmember.RuntimeStatus, group raftmember.
 		return
 	}
 	now := leaderSeen{status.LeaderID, status.Term}
-	if snap := w.snap.Load(); snap == nil || snap.notify == nil || snap.seen[group] == now {
+	if snap := w.snap.Load(); snap == nil || snap.notify == nil || snap.lookup(group) == now {
 		return
 	}
 	w.mu.Lock()
 	notify := w.notify
-	if notify == nil || w.seen[group] == now {
+	if notify == nil {
 		w.mu.Unlock()
 		return
 	}
-	w.seen[group] = now
-	next := make(map[raftmember.GroupKey]leaderSeen, len(w.seen))
-	for k, v := range w.seen {
-		next[k] = v
+	if idx := findLeaderWatchEntry(w.seen, group); idx >= 0 {
+		if w.seen[idx].seen == now {
+			w.mu.Unlock()
+			return
+		}
+		w.seen[idx].seen = now
+	} else {
+		w.seen = append(w.seen, leaderWatchEntry{group: group, seen: now})
 	}
-	w.snap.Store(&leaderWatchSnapshot{notify: notify, seen: next})
+	w.snap.Store(&leaderWatchSnapshot{notify: notify, seen: cloneLeaderWatchEntries(w.seen)})
 	w.mu.Unlock()
 	notify()
 }

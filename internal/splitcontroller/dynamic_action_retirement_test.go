@@ -77,13 +77,13 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 		// The exact target value is irrelevant to retirement's operation-wide scan.
 		target: ShardActionTarget{},
 	}
-	grants.grants[grantKey] = ShardActionGrant{Operation: operation, PlanDigest: admission.PlanDigest}
+	grants.grants = upsertGrantEntry(grants.grants, grantKey, ShardActionGrant{Operation: operation, PlanDigest: admission.PlanDigest})
 	routes, err := NewDynamicShardActionRoutes(1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	routeKey := admittedPlanRouteKey{operation: operation, digest: admission.PlanDigest}
-	routes.plans[routeKey] = admittedPlanRoutes{}
+	routes.plans = append(routes.plans, admittedPlanRouteEntry{key: routeKey})
 	authority := &splitOperationTerminalAuthorityStub{
 		operation: operation, digest: admission.PlanDigest,
 		proof: sha256.Sum256([]byte("replicated catalog terminal proof")), terminal: true,
@@ -129,8 +129,8 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 		t.Fatalf("terminal certifications=%d", authority.calls)
 	}
 	// Terminal cleanup returns both bounded indexes to full capacity.
-	grants.grants[grantKey] = ShardActionGrant{}
-	routes.plans[routeKey] = admittedPlanRoutes{}
+	grants.grants = upsertGrantEntry(grants.grants, grantKey, ShardActionGrant{})
+	routes.plans = append(routes.plans, admittedPlanRouteEntry{key: routeKey})
 	if len(grants.grants) != grants.limit || len(routes.plans) != routes.limit {
 		t.Fatal("retired index capacity was not reusable")
 	}
@@ -147,7 +147,7 @@ func TestTerminalSplitOperationRetirementRequiresExternalTerminalProof(t *testin
 		operation: operation, digest: digest,
 		target: ShardActionTarget{},
 	}
-	grants.grants[key] = ShardActionGrant{Operation: operation, PlanDigest: digest}
+	grants.grants = upsertGrantEntry(grants.grants, key, ShardActionGrant{Operation: operation, PlanDigest: digest})
 	authority := &splitOperationTerminalAuthorityStub{
 		operation: operation, digest: digest,
 		proof: sha256.Sum256([]byte("not authoritative yet")), terminal: false,

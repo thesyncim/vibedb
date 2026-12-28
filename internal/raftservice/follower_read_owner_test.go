@@ -162,7 +162,7 @@ func TestAppliedFloorFollowerReadParksUntilFloorIsApplied(t *testing.T) {
 		t.Fatalf("settled reply=%+v ready=%t pins=%d", reply, ready, fixture.generation.pinCount())
 	}
 	reply.read.generation.release()
-	if owner.ParkedFollowerReads() != 0 || len(owner.parkedReads[fixture.group]) != 0 {
+	if owner.ParkedFollowerReads() != 0 || len(owner.parkedReadsFor(fixture.group)) != 0 {
 		t.Fatalf("settled read stayed parked: %d", owner.ParkedFollowerReads())
 	}
 

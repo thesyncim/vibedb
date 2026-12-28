@@ -23,6 +23,115 @@ type nodeIdentity struct {
 	incarnation uint64
 }
 
+type nodeIdentityEntry struct {
+	key   nodeIdentity
+	index int
+}
+
+type nodeLookup struct {
+	nodes []gateway.NodeRecord
+	stack [16]nodeIdentityEntry
+	count int
+	extra []nodeIdentityEntry
+}
+
+func (n *nodeLookup) lookup(node rafttransport.NodeID, incarnation uint64) (int, bool) {
+	key := nodeIdentity{node: node, incarnation: incarnation}
+	if n.extra != nil {
+		lo, hi := 0, len(n.extra)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			c := bytes.Compare(n.extra[mid].key.node[:], node[:])
+			if c < 0 || (c == 0 && n.extra[mid].key.incarnation < incarnation) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(n.extra) && n.extra[lo].key == key {
+			return n.extra[lo].index, true
+		}
+		return 0, false
+	}
+	for i := 0; i < n.count; i++ {
+		if n.stack[i].key == key {
+			return n.stack[i].index, true
+		}
+	}
+	return 0, false
+}
+
+func (n *nodeLookup) hasNode(node rafttransport.NodeID) bool {
+	if n.extra != nil {
+		lo, hi := 0, len(n.extra)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(n.extra[mid].key.node[:], node[:]) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo < len(n.extra) && n.extra[lo].key.node == node
+	}
+	for i := 0; i < n.count; i++ {
+		if n.stack[i].key.node == node {
+			return true
+		}
+	}
+	return false
+}
+
+func hashDemandKey(group raftmember.GroupKey, ordinal uint8) uint64 {
+	var h uint64 = 14695981039346656037
+	const prime = 1099511628211
+	for _, b := range group.GroupID {
+		h ^= uint64(b)
+		h *= prime
+	}
+	for _, b := range group.ShardIncarnation {
+		h ^= uint64(b)
+		h *= prime
+	}
+	h ^= group.TopologyRecoveryEpoch
+	h *= prime
+	h ^= uint64(ordinal)
+	h *= prime
+	return h ^ (h >> 33)
+}
+
+type demandTable struct {
+	stack [128]int32 // index+1 into demands, 0 = empty
+	slots []int32
+}
+
+func (t *demandTable) activeSlots() []int32 {
+	if t.slots != nil {
+		return t.slots
+	}
+	return t.stack[:]
+}
+
+func (t *demandTable) lookup(demands []ReplicaDemand, group raftmember.GroupKey, ordinal uint8) (ReplicaDemand, bool) {
+	if len(demands) == 0 {
+		return ReplicaDemand{}, false
+	}
+	slots := t.activeSlots()
+	mask := uint64(len(slots) - 1)
+	slot := hashDemandKey(group, ordinal) & mask
+	for {
+		entry := slots[slot]
+		if entry == 0 {
+			return ReplicaDemand{}, false
+		}
+		d := demands[entry-1]
+		if d.Group == group && d.ReplicaOrdinal == ordinal {
+			return d, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 func validatePlacementInput(input PlacementInput) error {
 	if input.Snapshot == nil || !input.Request.Valid() || len(input.Nodes) == 0 ||
 		len(input.Nodes) > gateway.MaxScalingNodes || len(input.Demands) > MaxPlacementCandidates ||
@@ -48,22 +157,54 @@ func validatePlacementInput(input PlacementInput) error {
 	return nil
 }
 
-func prepareNodes(input []gateway.NodeRecord) ([]gateway.NodeRecord, map[nodeIdentity]int, map[rafttransport.NodeID]struct{}, []int, error) {
-	nodes := slices.Clone(input)
-	byIdentity := make(map[nodeIdentity]int, len(nodes))
-	nodeIDs := make(map[rafttransport.NodeID]struct{}, len(nodes))
-	order := make([]int, len(nodes))
+func prepareNodes(input []gateway.NodeRecord) ([]gateway.NodeRecord, nodeLookup, []int, error) {
+	nodes := input
+	var lookup nodeLookup
+	lookup.nodes = nodes
+	var order []int
+	if len(nodes) <= len(lookup.stack) {
+		var orderStack [16]int
+		order = orderStack[:len(nodes)]
+	} else {
+		order = make([]int, len(nodes))
+	}
+	if len(nodes) > len(lookup.stack) {
+		lookup.extra = make([]nodeIdentityEntry, len(nodes))
+	}
 	for index := range nodes {
 		if !nodes[index].Valid() {
-			return nil, nil, nil, nil, fmt.Errorf("%w: node %d is invalid", ErrInvalidPlacementInput, index)
+			return nil, nodeLookup{}, nil, fmt.Errorf("%w: node %d is invalid", ErrInvalidPlacementInput, index)
 		}
 		key := nodeIdentity{node: nodes[index].NodeID, incarnation: nodes[index].Incarnation}
-		if _, duplicate := byIdentity[key]; duplicate {
-			return nil, nil, nil, nil, fmt.Errorf("%w: duplicate node identity", ErrInvalidPlacementInput)
+		if lookup.extra != nil {
+			lookup.extra[index] = nodeIdentityEntry{key: key, index: index}
+		} else {
+			for prior := 0; prior < lookup.count; prior++ {
+				if lookup.stack[prior].key == key {
+					return nil, nodeLookup{}, nil, fmt.Errorf("%w: duplicate node identity", ErrInvalidPlacementInput)
+				}
+			}
+			lookup.stack[lookup.count] = nodeIdentityEntry{key: key, index: index}
+			lookup.count++
 		}
-		byIdentity[key] = index
-		nodeIDs[nodes[index].NodeID] = struct{}{}
 		order[index] = index
+	}
+	if lookup.extra != nil {
+		slices.SortFunc(lookup.extra, func(a, b nodeIdentityEntry) int {
+			if c := bytes.Compare(a.key.node[:], b.key.node[:]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.key.incarnation, b.key.incarnation)
+		})
+		for i := 1; i < len(lookup.extra); i++ {
+			if lookup.extra[i].key == lookup.extra[i-1].key {
+				return nil, nodeLookup{}, nil, fmt.Errorf("%w: duplicate node identity", ErrInvalidPlacementInput)
+			}
+		}
+		for i := range lookup.extra {
+			order[i] = lookup.extra[i].index
+		}
+		return nodes, lookup, order, nil
 	}
 	slices.SortFunc(order, func(left, right int) int {
 		if result := bytes.Compare(nodes[left].NodeID[:], nodes[right].NodeID[:]); result != 0 {
@@ -71,34 +212,55 @@ func prepareNodes(input []gateway.NodeRecord) ([]gateway.NodeRecord, map[nodeIde
 		}
 		return cmp.Compare(nodes[left].Incarnation, nodes[right].Incarnation)
 	})
-	return nodes, byIdentity, nodeIDs, order, nil
+	return nodes, lookup, order, nil
 }
 
-func prepareDemands(input []ReplicaDemand, generation uint64) (map[demandKey]ReplicaDemand, error) {
+func prepareDemands(input []ReplicaDemand, generation uint64) (demandTable, error) {
+	var table demandTable
 	if len(input) == 0 {
-		return nil, nil
+		return table, nil
 	}
-	result := make(map[demandKey]ReplicaDemand, len(input))
-	for _, demand := range input {
+	need := len(input) * 2
+	if need > len(table.stack) {
+		capSize := 256
+		for capSize < need {
+			capSize <<= 1
+		}
+		table.slots = make([]int32, capSize)
+	}
+	slots := table.activeSlots()
+	mask := uint64(len(slots) - 1)
+	for i, demand := range input {
 		if !validGroup(demand.Group) || demand.ReplicaOrdinal >= gateway.ServingReplicaCount ||
 			demand.CatalogGeneration != generation || demand.KnownEmpty &&
 			(!zeroCapacityVector(demand.Demand) || demand.MigrationBytes != 0) {
-			return nil, fmt.Errorf("%w: invalid replica demand key", ErrInvalidPlacementInput)
+			return demandTable{}, fmt.Errorf("%w: invalid replica demand key", ErrInvalidPlacementInput)
 		}
 		if !demand.KnownEmpty && (demand.Demand[autosplit.ResourceLiveBytes] == 0 || demand.MigrationBytes == 0) {
-			return nil, fmt.Errorf("%w: replica demand lacks measured storage or migration bytes", ErrInvalidPlacementInput)
+			return demandTable{}, fmt.Errorf("%w: replica demand lacks measured storage or migration bytes", ErrInvalidPlacementInput)
 		}
-		key := demandKey{group: demand.Group, ordinal: demand.ReplicaOrdinal}
-		if _, duplicate := result[key]; duplicate {
-			return nil, fmt.Errorf("%w: duplicate replica demand", ErrInvalidPlacementInput)
+		slot := hashDemandKey(demand.Group, demand.ReplicaOrdinal) & mask
+		for {
+			entry := slots[slot]
+			if entry == 0 {
+				slots[slot] = int32(i + 1)
+				break
+			}
+			existing := input[entry-1]
+			if existing.Group == demand.Group && existing.ReplicaOrdinal == demand.ReplicaOrdinal {
+				return demandTable{}, fmt.Errorf("%w: duplicate replica demand", ErrInvalidPlacementInput)
+			}
+			slot = (slot + 1) & mask
 		}
-		result[key] = demand
 	}
-	return result, nil
+	return table, nil
 }
 
-func prepareIntents(input []gateway.GroupEnrollmentIntent) (map[raftmember.GroupKey]gateway.GroupEnrollmentIntent, error) {
-	result := make(map[raftmember.GroupKey]gateway.GroupEnrollmentIntent, len(input))
+func prepareIntents(input []gateway.GroupEnrollmentIntent) ([]gateway.GroupEnrollmentIntent, error) {
+	if len(input) == 0 {
+		return nil, nil
+	}
+	active := make([]gateway.GroupEnrollmentIntent, 0, len(input))
 	for _, intent := range input {
 		if !intent.Valid() {
 			return nil, fmt.Errorf("%w: invalid enrollment intent", ErrInvalidPlacementInput)
@@ -109,12 +271,32 @@ func prepareIntents(input []gateway.GroupEnrollmentIntent) (map[raftmember.Group
 		if intent.State == gateway.EnrollmentComplete || intent.State == gateway.EnrollmentCancelled {
 			continue
 		}
-		if _, duplicate := result[intent.Group]; duplicate {
+		active = append(active, intent)
+	}
+	if len(active) <= 1 {
+		return active, nil
+	}
+	slices.SortStableFunc(active, func(left, right gateway.GroupEnrollmentIntent) int {
+		if order := compareGroups(left.Group, right.Group); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(left.ReplicaOrdinal, right.ReplicaOrdinal); order != 0 {
+			return order
+		}
+		if order := bytes.Compare(left.Target.Node[:], right.Target.Node[:]); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(left.Target.NodeIncarnation, right.Target.NodeIncarnation); order != 0 {
+			return order
+		}
+		return bytes.Compare(left.IntentID[:], right.IntentID[:])
+	})
+	for i := 1; i < len(active); i++ {
+		if active[i].Group == active[i-1].Group {
 			return nil, fmt.Errorf("%w: duplicate in-flight group", ErrInvalidPlacementInput)
 		}
-		result[intent.Group] = intent
 	}
-	return result, nil
+	return active, nil
 }
 
 func inFlightMatchesSnapshot(intent gateway.GroupEnrollmentIntent, snapshot *gateway.Snapshot) bool {
@@ -256,16 +438,15 @@ func snapshotGeneration(snapshot *gateway.Snapshot) uint64 {
 func prepareDrain(
 	drain gateway.NodeReference,
 	nodes []gateway.NodeRecord,
-	byIdentity map[nodeIdentity]int,
-	nodeIDs map[rafttransport.NodeID]struct{},
+	byIdentity nodeLookup,
 	generation uint64,
 	plan *PlacementPlan,
 ) bool {
-	index, found := byIdentity[nodeIdentity{node: drain.NodeID, incarnation: drain.Incarnation}]
+	index, found := byIdentity.lookup(drain.NodeID, drain.Incarnation)
 	if !found {
 		code := BlockerMissingNode
 		detail := "requested drain node is absent from the directory"
-		if _, hasNode := nodeIDs[drain.NodeID]; hasNode {
+		if byIdentity.hasNode(drain.NodeID) {
 			code = BlockerStaleIncarnation
 			detail = "requested drain incarnation differs from the directory"
 		}

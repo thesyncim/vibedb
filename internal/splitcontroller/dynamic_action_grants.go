@@ -3,7 +3,6 @@ package splitcontroller
 import (
 	"context"
 	"errors"
-	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -11,14 +10,74 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
+type shardActionGrantEntry struct {
+	key   shardActionGrantKey
+	grant ShardActionGrant
+}
+
+func findShardActionGrant(entries []shardActionGrantEntry, key shardActionGrantKey) (int, bool) {
+	if len(entries) <= 16 {
+		for i := range entries {
+			if entries[i].key == key {
+				return i, true
+			}
+		}
+		return 0, false
+	}
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := compareShardActionGrantKey(entries[mid].key, key)
+		if c < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].key == key {
+		return lo, true
+	}
+	return 0, false
+}
+
+func cloneGrantEntries(src []shardActionGrantEntry) []shardActionGrantEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]shardActionGrantEntry, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func upsertGrantEntry(entries []shardActionGrantEntry, key shardActionGrantKey, grant ShardActionGrant) []shardActionGrantEntry {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := compareShardActionGrantKey(entries[mid].key, key)
+		if c < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].key == key {
+		entries[lo].grant = grant
+		return entries
+	}
+	entries = append(entries, shardActionGrantEntry{})
+	copy(entries[lo+1:], entries[lo:])
+	entries[lo] = shardActionGrantEntry{key: key, grant: grant}
+	return entries
+}
+
 // DynamicShardActionGrants is the bounded serving index populated only after
 // PlanAdmissionInstaller has durably settled an operation. It contains no
 // historical entries loaded by directory scan; gateway replay repopulates it
 // after restart before actions become reachable.
 type DynamicShardActionGrants struct {
 	mu     sync.Mutex
-	grants map[shardActionGrantKey]ShardActionGrant
-	snap   atomic.Pointer[map[shardActionGrantKey]ShardActionGrant]
+	grants []shardActionGrantEntry
+	snap   atomic.Pointer[[]shardActionGrantEntry]
 	limit  int
 }
 
@@ -26,9 +85,9 @@ func NewDynamicShardActionGrants(limit int) (*DynamicShardActionGrants, error) {
 	if limit <= 0 || limit > AbsoluteMaxShardActionGrants {
 		return nil, ErrRemoteExecution
 	}
-	g := make(map[shardActionGrantKey]ShardActionGrant, min(limit, 64))
-	out := &DynamicShardActionGrants{grants: g, limit: limit}
-	out.snap.Store(&g)
+	var empty []shardActionGrantEntry
+	out := &DynamicShardActionGrants{grants: make([]shardActionGrantEntry, 0, min(limit, 64)), limit: limit}
+	out.snap.Store(&empty)
 	return out, nil
 }
 
@@ -56,7 +115,7 @@ func (grants *DynamicShardActionGrants) Install(input []ShardActionGrant) error 
 	defer grants.mu.Unlock()
 	fresh := 0
 	for _, key := range keys {
-		if _, found := grants.grants[key]; !found {
+		if _, found := findShardActionGrant(grants.grants, key); !found {
 			fresh++
 		}
 	}
@@ -64,9 +123,9 @@ func (grants *DynamicShardActionGrants) Install(input []ShardActionGrant) error 
 		return ErrRemoteExecution
 	}
 	for index, key := range keys {
-		grants.grants[key] = input[index]
+		grants.grants = upsertGrantEntry(grants.grants, key, input[index])
 	}
-	next := maps.Clone(grants.grants)
+	next := cloneGrantEntries(grants.grants)
 	grants.snap.Store(&next)
 	return nil
 }
@@ -86,21 +145,22 @@ func (grants *DynamicShardActionGrants) rebindCatalog(
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
 	found := false
-	for key, grant := range grants.grants {
-		if key.operation != operation || key.digest != digest {
+	for i := range grants.grants {
+		if grants.grants[i].key.operation != operation || grants.grants[i].key.digest != digest {
 			continue
 		}
+		grant := grants.grants[i].grant
 		grant.Admission, grant.Catalog = admission, catalog
 		if !validShardActionGrant(grant) {
 			return ErrRemoteExecution
 		}
-		grants.grants[key] = grant
+		grants.grants[i].grant = grant
 		found = true
 	}
 	if !found {
 		return ErrRemoteExecution
 	}
-	next := maps.Clone(grants.grants)
+	next := cloneGrantEntries(grants.grants)
 	grants.snap.Store(&next)
 	return nil
 }
@@ -116,32 +176,34 @@ func (grants *DynamicShardActionGrants) resolve(
 		return ShardActionGrant{}, false
 	}
 	table := *snapPtr
-	grant, found := table[shardActionGrantKey{operation, digest, target}]
-	if !found {
-		// A source's exact seal is already part of its admitted plan. Reuse
-		// that one executor/lease only for post-seal actions, without creating
-		// a duplicate lifecycle owner or accepting arbitrary later epochs.
-		for key, candidate := range table {
-			if key.operation != operation || key.digest != digest || candidate.Plan == nil ||
-				candidate.Actions&sourceSplitActionMask() == 0 {
-				continue
-			}
-			source := candidate.Target
-			if target.Member == 0 {
-				continue
-			}
-			sealed := source
-			sealed.Authority.OwnershipEpoch = uint64(candidate.Plan.children[candidate.Plan.retained].OwnershipEpoch)
-			sealed.Authority.RoutingVersion = uint64(candidate.Plan.targetManifest.Version())
-			sealed.Authority.RouteGeneration = candidate.Plan.planTargetRouteGeneration()
-			if sealed == target {
-				grant, found = candidate, true
-				grant.Target, grant.Actions = target, candidate.Actions&sourceSealedActionMask()
-				break
-			}
+	if idx, found := findShardActionGrant(table, shardActionGrantKey{operation, digest, target}); found {
+		return table[idx].grant, true
+	}
+	// A source's exact seal is already part of its admitted plan. Reuse
+	// that one executor/lease only for post-seal actions, without creating
+	// a duplicate lifecycle owner or accepting arbitrary later epochs.
+	for i := range table {
+		key := table[i].key
+		candidate := table[i].grant
+		if key.operation != operation || key.digest != digest || candidate.Plan == nil ||
+			candidate.Actions&sourceSplitActionMask() == 0 {
+			continue
+		}
+		source := candidate.Target
+		if target.Member == 0 {
+			continue
+		}
+		sealed := source
+		sealed.Authority.OwnershipEpoch = uint64(candidate.Plan.children[candidate.Plan.retained].OwnershipEpoch)
+		sealed.Authority.RoutingVersion = uint64(candidate.Plan.targetManifest.Version())
+		sealed.Authority.RouteGeneration = candidate.Plan.planTargetRouteGeneration()
+		if sealed == target {
+			grant := candidate
+			grant.Target, grant.Actions = target, candidate.Actions&sourceSealedActionMask()
+			return grant, true
 		}
 	}
-	return grant, found
+	return ShardActionGrant{}, false
 }
 
 func sourceSealedActionMask() uint16 {
@@ -156,15 +218,19 @@ func (grants *DynamicShardActionGrants) retire(operation OperationID, digest [32
 		return
 	}
 	grants.mu.Lock()
+	kept := grants.grants[:0]
 	deleted := false
-	for key := range grants.grants {
-		if key.operation == operation && key.digest == digest {
-			delete(grants.grants, key)
+	for i := range grants.grants {
+		if grants.grants[i].key.operation == operation && grants.grants[i].key.digest == digest {
 			deleted = true
+			continue
 		}
+		kept = append(kept, grants.grants[i])
 	}
 	if deleted {
-		next := maps.Clone(grants.grants)
+		clear(grants.grants[len(kept):])
+		grants.grants = kept
+		next := cloneGrantEntries(grants.grants)
 		grants.snap.Store(&next)
 	}
 	grants.mu.Unlock()

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -60,6 +59,29 @@ type shardControlHintKey struct {
 	command    [7]uint64
 }
 
+type shardControlHintEntry struct {
+	key    shardControlHintKey
+	member uint64
+}
+
+func findShardControlHint(entries []shardControlHintEntry, key shardControlHintKey) (int, bool) {
+	for i := range entries {
+		if entries[i].key == key {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func cloneShardControlHints(src []shardControlHintEntry) []shardControlHintEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]shardControlHintEntry, len(src))
+	copy(dst, src)
+	return dst
+}
+
 // RoutedShardControl is the production multi-group ShardControlRouter. It
 // validates the complete catalog fence before I/O, scopes warm leader hints to
 // an exact group generation, and retries only the byte-identical journaled
@@ -71,9 +93,8 @@ type RoutedShardControl struct {
 	timeout  time.Duration
 
 	hintsMu   sync.Mutex
-	hints     map[shardControlHintKey]uint64
-	hintsSnap atomic.Pointer[map[shardControlHintKey]uint64]
-	order     []shardControlHintKey
+	hints     []shardControlHintEntry
+	hintsSnap atomic.Pointer[[]shardControlHintEntry]
 	limit     int
 	next      int
 }
@@ -95,8 +116,8 @@ func NewRoutedShardControl(options ShardControlRouterOptions) (*RoutedShardContr
 	}
 	return &RoutedShardControl{
 		resolver: options.Resolver, client: options.Client, attempts: attempts,
-		timeout: options.AttemptTimeout, hints: make(map[shardControlHintKey]uint64),
-		order: make([]shardControlHintKey, 0, min(hints, 64)), limit: hints,
+		timeout: options.AttemptTimeout, hints: make([]shardControlHintEntry, 0, min(hints, 64)),
+		limit: hints,
 	}, nil
 }
 
@@ -226,7 +247,8 @@ func (router *RoutedShardControl) hintedReplica(
 	key shardControlHintKey, replicas []gateway.ReplicatedEndpoint,
 ) int {
 	if snapPtr := router.hintsSnap.Load(); snapPtr != nil {
-		if member, ok := (*snapPtr)[key]; ok {
+		if idx, ok := findShardControlHint(*snapPtr, key); ok {
+			member := (*snapPtr)[idx].member
 			for index := range replicas {
 				if replicas[index].Member == member {
 					return index
@@ -240,30 +262,27 @@ func (router *RoutedShardControl) hintedReplica(
 func (router *RoutedShardControl) rememberLeader(key shardControlHintKey, member uint64) {
 	router.hintsMu.Lock()
 	defer router.hintsMu.Unlock()
-	if existing, exists := router.hints[key]; exists {
-		if existing == member {
+	if idx, exists := findShardControlHint(router.hints, key); exists {
+		if router.hints[idx].member == member {
 			return
 		}
-		router.hints[key] = member
-		next := maps.Clone(router.hints)
+		router.hints[idx].member = member
+		next := cloneShardControlHints(router.hints)
 		router.hintsSnap.Store(&next)
 		return
 	}
 	if len(router.hints) < router.limit {
-		router.order = append(router.order, key)
-		router.hints[key] = member
-		next := maps.Clone(router.hints)
+		router.hints = append(router.hints, shardControlHintEntry{key: key, member: member})
+		next := cloneShardControlHints(router.hints)
 		router.hintsSnap.Store(&next)
 		return
 	}
-	delete(router.hints, router.order[router.next])
-	router.order[router.next] = key
-	router.hints[key] = member
+	router.hints[router.next] = shardControlHintEntry{key: key, member: member}
 	router.next++
 	if router.next == router.limit {
 		router.next = 0
 	}
-	next := maps.Clone(router.hints)
+	next := cloneShardControlHints(router.hints)
 	router.hintsSnap.Store(&next)
 }
 

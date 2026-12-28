@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -80,8 +81,18 @@ func AppendReconcileTrigger(
 }
 
 type splitOpBackoff struct {
+	id       [32]byte
 	nextPass uint64
 	failures uint8
+}
+
+func findSplitOpBackoff(entries []splitOpBackoff, id [32]byte) int {
+	for i := range entries {
+		if entries[i].id == id {
+			return i
+		}
+	}
+	return -1
 }
 
 // ControllerService is the gateway-local replicated split controller. Catalog
@@ -100,7 +111,7 @@ type ControllerService struct {
 	backoffBasePasses uint32
 	backoffMaxPasses  uint32
 	passCounter       uint64
-	opBackoff         map[[32]byte]splitOpBackoff
+	opBackoff         []splitOpBackoff
 	budget            *migrationbudget.ConcurrencyBudget
 }
 
@@ -120,6 +131,7 @@ func (service *ControllerService) SetFailureBackoff(basePasses, maxPasses uint32
 	service.backoffMaxPasses = maxPasses
 	if basePasses == 0 {
 		clear(service.opBackoff)
+		service.opBackoff = service.opBackoff[:0]
 	}
 	service.guardMu.Unlock()
 }
@@ -146,15 +158,14 @@ func (service *ControllerService) beginDirectPass(activeIDs [][32]byte) (passNum
 	service.passCounter++
 	passNum = service.passCounter
 	if len(service.opBackoff) > 0 {
-		active := make(map[[32]byte]struct{}, len(activeIDs))
-		for _, id := range activeIDs {
-			active[id] = struct{}{}
-		}
-		for id := range service.opBackoff {
-			if _, stillPresent := active[id]; !stillPresent {
-				delete(service.opBackoff, id)
+		kept := service.opBackoff[:0]
+		for i := range service.opBackoff {
+			if slices.Contains(activeIDs, service.opBackoff[i].id) {
+				kept = append(kept, service.opBackoff[i])
 			}
 		}
+		clear(service.opBackoff[len(kept):])
+		service.opBackoff = kept
 	}
 	return passNum, true, budget
 }
@@ -162,8 +173,8 @@ func (service *ControllerService) beginDirectPass(activeIDs [][32]byte) (passNum
 func (service *ControllerService) isBackedOff(id [32]byte, passNum uint64) bool {
 	service.guardMu.Lock()
 	defer service.guardMu.Unlock()
-	st, exists := service.opBackoff[id]
-	return exists && passNum < st.nextPass
+	idx := findSplitOpBackoff(service.opBackoff, id)
+	return idx >= 0 && passNum < service.opBackoff[idx].nextPass
 }
 
 func (service *ControllerService) recordOpOutcome(id [32]byte, passNum uint64, err error) {
@@ -173,13 +184,21 @@ func (service *ControllerService) recordOpOutcome(id [32]byte, passNum uint64, e
 		return
 	}
 	if err == nil {
-		delete(service.opBackoff, id)
+		if idx := findSplitOpBackoff(service.opBackoff, id); idx >= 0 {
+			last := len(service.opBackoff) - 1
+			service.opBackoff[idx] = service.opBackoff[last]
+			service.opBackoff[last] = splitOpBackoff{}
+			service.opBackoff = service.opBackoff[:last]
+		}
 		return
 	}
-	if service.opBackoff == nil {
-		service.opBackoff = make(map[[32]byte]splitOpBackoff)
+	idx := findSplitOpBackoff(service.opBackoff, id)
+	var st splitOpBackoff
+	if idx >= 0 {
+		st = service.opBackoff[idx]
+	} else {
+		st.id = id
 	}
-	st := service.opBackoff[id]
 	if st.failures < 16 {
 		st.failures++
 	}
@@ -196,7 +215,11 @@ func (service *ControllerService) recordOpOutcome(id [32]byte, passNum uint64, e
 		delay = ceiling
 	}
 	st.nextPass = passNum + delay
-	service.opBackoff[id] = st
+	if idx >= 0 {
+		service.opBackoff[idx] = st
+	} else {
+		service.opBackoff = append(service.opBackoff, st)
+	}
 }
 
 // ExecuteReplicatedOperation reconstructs and advances one operation directly

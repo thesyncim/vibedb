@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -58,14 +59,35 @@ type RuntimeStoreRegistry struct {
 	manifest   [sha256.Size]byte
 	maxActive  int
 	authority  RuntimeTerminalAuthority
-	active     map[OperationID]*runtimeRegistryEntry
-	collecting map[OperationID]struct{}
+	active     []runtimeRegistryEntry
+	collecting []OperationID
 	closed     bool
 }
 
 type runtimeRegistryEntry struct {
+	operation  OperationID
 	store      *DurableRuntimeStore
 	references uint32
+}
+
+func findRuntimeRegistryEntry(entries []runtimeRegistryEntry, operation OperationID) int {
+	for i := range entries {
+		if entries[i].operation == operation {
+			return i
+		}
+	}
+	return -1
+}
+
+func removeCollectingOp(ops []OperationID, operation OperationID) []OperationID {
+	idx := slices.Index(ops, operation)
+	if idx < 0 {
+		return ops
+	}
+	last := len(ops) - 1
+	ops[idx] = ops[last]
+	ops[last] = OperationID{}
+	return ops[:last]
 }
 
 // RuntimeStoreLease is one reference to a shared operation store. Release is
@@ -118,8 +140,7 @@ func OpenRuntimeStoreRegistry(
 	return &RuntimeStoreRegistry{
 		root: root, rootPath: runtimeRoot, lockFile: lockFile, manifest: manifestDigest,
 		maxActive: maxActive, authority: authority,
-		active:     make(map[OperationID]*runtimeRegistryEntry, maxActive),
-		collecting: make(map[OperationID]struct{}),
+		active: make([]runtimeRegistryEntry, 0, min(maxActive, 64)),
 	}, nil
 }
 
@@ -241,7 +262,7 @@ func (r *RuntimeStoreRegistry) Acquire(operation OperationID) (*RuntimeStoreLeas
 	if r.closed {
 		return nil, ErrRuntimeStore
 	}
-	if _, busy := r.collecting[operation]; busy {
+	if slices.Contains(r.collecting, operation) {
 		return nil, ErrRuntimeRegistryInUse
 	}
 	terminal, err := runtimeTerminalExists(r.root, operation, r.manifest)
@@ -251,7 +272,8 @@ func (r *RuntimeStoreRegistry) Acquire(operation OperationID) (*RuntimeStoreLeas
 	if terminal {
 		return nil, ErrRuntimeTerminal
 	}
-	if entry := r.active[operation]; entry != nil {
+	if idx := findRuntimeRegistryEntry(r.active, operation); idx >= 0 {
+		entry := &r.active[idx]
 		if entry.references == ^uint32(0) {
 			return nil, ErrRuntimeStore
 		}
@@ -265,7 +287,7 @@ func (r *RuntimeStoreRegistry) Acquire(operation OperationID) (*RuntimeStoreLeas
 	if err != nil {
 		return nil, err
 	}
-	r.active[operation] = &runtimeRegistryEntry{store: store, references: 1}
+	r.active = append(r.active, runtimeRegistryEntry{operation: operation, store: store, references: 1})
 	return r.newLease(operation, store), nil
 }
 
@@ -351,16 +373,20 @@ func (l *RuntimeStoreLease) Release() error {
 func (r *RuntimeStoreRegistry) release(operation OperationID, store *DurableRuntimeStore) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entry := r.active[operation]
-	if entry == nil || entry.store != store || entry.references == 0 {
+	idx := findRuntimeRegistryEntry(r.active, operation)
+	if idx < 0 || r.active[idx].store != store || r.active[idx].references == 0 {
 		return ErrRuntimeStore
 	}
-	entry.references--
-	if entry.references != 0 {
+	r.active[idx].references--
+	if r.active[idx].references != 0 {
 		return nil
 	}
-	delete(r.active, operation)
-	return entry.store.Close()
+	toClose := r.active[idx].store
+	last := len(r.active) - 1
+	r.active[idx] = r.active[last]
+	r.active[last] = runtimeRegistryEntry{}
+	r.active = r.active[:last]
+	return toClose.Close()
 }
 
 // CollectTerminal installs a durable terminal witness before reclaiming an
@@ -379,19 +405,19 @@ func (r *RuntimeStoreRegistry) CollectTerminal(
 		r.mu.Unlock()
 		return false, ErrRuntimeStore
 	}
-	if r.active[operation] != nil {
+	if findRuntimeRegistryEntry(r.active, operation) >= 0 {
 		r.mu.Unlock()
 		return false, ErrRuntimeRegistryInUse
 	}
-	if _, exists := r.collecting[operation]; exists {
+	if slices.Contains(r.collecting, operation) {
 		r.mu.Unlock()
 		return false, ErrRuntimeRegistryInUse
 	}
-	r.collecting[operation] = struct{}{}
+	r.collecting = append(r.collecting, operation)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		delete(r.collecting, operation)
+		r.collecting = removeCollectingOp(r.collecting, operation)
 		r.mu.Unlock()
 	}()
 
@@ -432,19 +458,19 @@ func (r *RuntimeStoreRegistry) CollectCertifiedTerminal(
 		return false, ErrRuntimeStore
 	}
 	r.mu.Lock()
-	if r.closed || r.active[operation] != nil {
+	if r.closed || findRuntimeRegistryEntry(r.active, operation) >= 0 {
 		r.mu.Unlock()
 		return false, ErrRuntimeRegistryInUse
 	}
-	if _, busy := r.collecting[operation]; busy {
+	if slices.Contains(r.collecting, operation) {
 		r.mu.Unlock()
 		return false, ErrRuntimeRegistryInUse
 	}
-	r.collecting[operation] = struct{}{}
+	r.collecting = append(r.collecting, operation)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		delete(r.collecting, operation)
+		r.collecting = removeCollectingOp(r.collecting, operation)
 		r.mu.Unlock()
 	}()
 	terminal, err := runtimeTerminalExists(r.root, operation, r.manifest)

@@ -512,8 +512,8 @@ func (owner *Owner) stop(cause error) error {
 			delete(owner.inflightBarrier, group)
 		}
 	}
-	for group := range owner.parkedReads {
-		owner.failParkedReads(group, closedErr.err)
+	for len(owner.parkedReads) > 0 {
+		owner.failParkedReads(owner.parkedReads[len(owner.parkedReads)-1].group, closedErr.err)
 	}
 	for {
 		select {

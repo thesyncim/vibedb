@@ -174,12 +174,8 @@ func TestNodeWakeMatchSelectsExactGroups(t *testing.T) {
 	}
 	conf := &pb.ConfState{Voters: []uint64{1, 2}}
 	conf3 := &pb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}
-	only := func(nodes ...rafttransport.NodeID) map[rafttransport.NodeID]struct{} {
-		set := make(map[rafttransport.NodeID]struct{}, len(nodes))
-		for _, node := range nodes {
-			set[node] = struct{}{}
-		}
-		return set
+	only := func(nodes ...rafttransport.NodeID) []rafttransport.NodeID {
+		return nodes
 	}
 	led := nodeWakeMatch(resolver, only(a), nil)
 	if !led(group(1), 1, conf) || led(group(2), 1, conf) || led(group(3), 1, conf3) {

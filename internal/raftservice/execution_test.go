@@ -333,7 +333,8 @@ func TestExecutionOwnersInstallAndRemoveDynamicGroupAtomically(t *testing.T) {
 	if err = owners.installGroup(dynamicGroup, func(install func(func()) error) error {
 		return transportRegistry.InstallGroup(executionTestRoster(dynamicIdentity.Group, local), func(publish func()) error {
 			return install(func() {
-				initialPointSlot = owners.byGroup.Load().values[dynamicIdentity.Group].point
+				route, _ := owners.byGroup.Load().lookup(dynamicIdentity.Group)
+				initialPointSlot = route.point
 				installedGeneration = owners.owners[lane].members[dynamicIdentity.Group].generation
 				if initialPointSlot != nil {
 					member := owners.owners[lane].members[dynamicIdentity.Group]
@@ -416,7 +417,8 @@ func TestExecutionOwnersInstallAndRemoveDynamicGroupAtomically(t *testing.T) {
 	if err = owners.installGroup(replacementGroup, func(install func(func()) error) error {
 		return transportRegistry.InstallGroup(executionTestRoster(replacementIdentity.Group, local), func(publish func()) error {
 			return install(func() {
-				replacementPointSlot = owners.byGroup.Load().values[replacementIdentity.Group].point
+				route, _ := owners.byGroup.Load().lookup(replacementIdentity.Group)
+				replacementPointSlot = route.point
 				publish()
 			})
 		})

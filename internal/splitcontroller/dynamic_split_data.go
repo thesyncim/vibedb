@@ -3,8 +3,6 @@ package splitcontroller
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -15,15 +13,39 @@ import (
 )
 
 type dynamicSplitDataEntry struct {
-	history      ReceiptHistory
-	plan         *Plan
-	planDigest   [32]byte
-	source       *LocalSourceActions
-	sourceLease  *RuntimeStoreLease
-	children     [autosplit.MaxSplitChildren]TailStreamApplyTarget
-	childLeases  [autosplit.MaxSplitChildren]*RuntimeStoreLease
-	childCleanup [autosplit.MaxSplitChildren]func() error
-	sourceNodes  []rafttransport.NodeID
+	history         ReceiptHistory
+	plan            *Plan
+	planDigest      [32]byte
+	source          *LocalSourceActions
+	sourceLease     *RuntimeStoreLease
+	children        [autosplit.MaxSplitChildren]TailStreamApplyTarget
+	childLeases     [autosplit.MaxSplitChildren]*RuntimeStoreLease
+	childCleanup    [autosplit.MaxSplitChildren]func() error
+	sourceNodes     [8]rafttransport.NodeID
+	sourceNodeCount uint8
+}
+
+type dynamicSplitDataSlot struct {
+	operation OperationID
+	entry     *dynamicSplitDataEntry
+}
+
+func findDynamicSplitData(slots []dynamicSplitDataSlot, operation OperationID) int {
+	for i := range slots {
+		if slots[i].operation == operation {
+			return i
+		}
+	}
+	return -1
+}
+
+func cloneDynamicSplitDataSlots(src []dynamicSplitDataSlot) []dynamicSplitDataSlot {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]dynamicSplitDataSlot, len(src))
+	copy(dst, src)
+	return dst
 }
 
 // DynamicSplitData is the bounded data-plane registry populated by durable
@@ -31,8 +53,8 @@ type dynamicSplitDataEntry struct {
 // only for exact live operations; terminal cleanup removes the whole entry.
 type DynamicSplitData struct {
 	mu      sync.Mutex
-	entries map[OperationID]*dynamicSplitDataEntry
-	snap    atomic.Pointer[map[OperationID]*dynamicSplitDataEntry]
+	entries []dynamicSplitDataSlot
+	snap    atomic.Pointer[[]dynamicSplitDataSlot]
 	limit   int
 }
 
@@ -40,9 +62,9 @@ func NewDynamicSplitData(limit int) (*DynamicSplitData, error) {
 	if limit <= 0 || limit > AbsoluteMaxShardActionGrants {
 		return nil, ErrRemoteExecution
 	}
-	entries := make(map[OperationID]*dynamicSplitDataEntry, min(limit, 64))
-	registry := &DynamicSplitData{entries: entries, limit: limit}
-	registry.snap.Store(&entries)
+	var empty []dynamicSplitDataSlot
+	registry := &DynamicSplitData{entries: make([]dynamicSplitDataSlot, 0, min(limit, 64)), limit: limit}
+	registry.snap.Store(&empty)
 	return registry, nil
 }
 
@@ -56,7 +78,7 @@ func (registry *DynamicSplitData) InstallSource(
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	entry, err := registry.entryCloneLocked(plan, digest)
+	entry, idx, err := registry.entryCloneLocked(plan, digest)
 	if err != nil {
 		return err
 	}
@@ -64,9 +86,14 @@ func (registry *DynamicSplitData) InstallSource(
 		return ErrRemoteExecution
 	}
 	entry.source, entry.sourceLease, entry.history = actions, lease, history
-	entry.sourceNodes = slices.Clone(sourceNodes)
-	registry.entries[plan.OperationID()] = entry
-	next := maps.Clone(registry.entries)
+	entry.sourceNodeCount = uint8(len(sourceNodes))
+	copy(entry.sourceNodes[:], sourceNodes)
+	if idx >= 0 {
+		registry.entries[idx].entry = entry
+	} else {
+		registry.entries = append(registry.entries, dynamicSplitDataSlot{operation: plan.OperationID(), entry: entry})
+	}
+	next := cloneDynamicSplitDataSlots(registry.entries)
 	registry.snap.Store(&next)
 	return nil
 }
@@ -87,7 +114,7 @@ func (registry *DynamicSplitData) InstallChildTargetWithCleanup(
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	entry, err := registry.entryCloneLocked(plan, digest)
+	entry, idx, err := registry.entryCloneLocked(plan, digest)
 	if err != nil {
 		return err
 	}
@@ -99,32 +126,36 @@ func (registry *DynamicSplitData) InstallChildTargetWithCleanup(
 		return ErrRemoteExecution
 	}
 	entry.children[child], entry.childLeases[child], entry.childCleanup[child] = actions, lease, cleanup
-	registry.entries[plan.OperationID()] = entry
-	next := maps.Clone(registry.entries)
+	if idx >= 0 {
+		registry.entries[idx].entry = entry
+	} else {
+		registry.entries = append(registry.entries, dynamicSplitDataSlot{operation: plan.OperationID(), entry: entry})
+	}
+	next := cloneDynamicSplitDataSlots(registry.entries)
 	registry.snap.Store(&next)
 	return nil
 }
 
-func (registry *DynamicSplitData) entryCloneLocked(plan *Plan, digest [32]byte) (*dynamicSplitDataEntry, error) {
-	if existing := registry.entries[plan.OperationID()]; existing != nil {
+func (registry *DynamicSplitData) entryCloneLocked(plan *Plan, digest [32]byte) (*dynamicSplitDataEntry, int, error) {
+	if idx := findDynamicSplitData(registry.entries, plan.OperationID()); idx >= 0 {
+		existing := registry.entries[idx].entry
 		if existing.plan != plan || existing.planDigest != digest {
-			return nil, ErrRemoteExecution
+			return nil, -1, ErrRemoteExecution
 		}
 		clone := *existing
-		if existing.sourceNodes != nil {
-			clone.sourceNodes = slices.Clone(existing.sourceNodes)
-		}
-		return &clone, nil
+		return &clone, idx, nil
 	}
 	if len(registry.entries) == registry.limit {
-		return nil, ErrRuntimeRegistryCapacity
+		return nil, -1, ErrRuntimeRegistryCapacity
 	}
-	return &dynamicSplitDataEntry{plan: plan, planDigest: digest}, nil
+	return &dynamicSplitDataEntry{plan: plan, planDigest: digest}, -1, nil
 }
 
 func (registry *DynamicSplitData) loadEntry(operation OperationID) *dynamicSplitDataEntry {
 	if snapPtr := registry.snap.Load(); snapPtr != nil {
-		return (*snapPtr)[operation]
+		if idx := findDynamicSplitData(*snapPtr, operation); idx >= 0 {
+			return (*snapPtr)[idx].entry
+		}
 	}
 	return nil
 }
@@ -215,8 +246,8 @@ func (registry *DynamicSplitData) AuthorizeTail(
 	if !ok || peer.TrustDomain != trustDomainFromChildTarget(target) {
 		return false
 	}
-	for _, node := range entry.sourceNodes {
-		if node == peer.Node {
+	for i := uint8(0); i < entry.sourceNodeCount; i++ {
+		if entry.sourceNodes[i] == peer.Node {
 			return true
 		}
 	}
@@ -255,11 +286,16 @@ func (registry *DynamicSplitData) retire(operation OperationID, digest [32]byte)
 	}
 	var cleanup [autosplit.MaxSplitChildren]func() error
 	registry.mu.Lock()
-	if entry := registry.entries[operation]; entry != nil && entry.planDigest == digest {
-		cleanup = entry.childCleanup
-		delete(registry.entries, operation)
-		next := maps.Clone(registry.entries)
-		registry.snap.Store(&next)
+	if idx := findDynamicSplitData(registry.entries, operation); idx >= 0 {
+		if entry := registry.entries[idx].entry; entry != nil && entry.planDigest == digest {
+			cleanup = entry.childCleanup
+			last := len(registry.entries) - 1
+			registry.entries[idx] = registry.entries[last]
+			registry.entries[last] = dynamicSplitDataSlot{}
+			registry.entries = registry.entries[:last]
+			next := cloneDynamicSplitDataSlots(registry.entries)
+			registry.snap.Store(&next)
+		}
 	}
 	registry.mu.Unlock()
 	var result error
@@ -286,15 +322,17 @@ func (registry *DynamicSplitData) Close() error {
 	}
 	var cleanup []func() error
 	registry.mu.Lock()
-	for operation, entry := range registry.entries {
+	for i := range registry.entries {
+		entry := registry.entries[i].entry
 		for _, closeChild := range entry.childCleanup {
 			if closeChild != nil {
 				cleanup = append(cleanup, closeChild)
 			}
 		}
-		delete(registry.entries, operation)
 	}
-	empty := map[OperationID]*dynamicSplitDataEntry{}
+	clear(registry.entries)
+	registry.entries = registry.entries[:0]
+	var empty []dynamicSplitDataSlot
 	registry.snap.Store(&empty)
 	registry.mu.Unlock()
 	var result error

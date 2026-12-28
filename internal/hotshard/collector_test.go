@@ -15,8 +15,11 @@ import (
 )
 
 func TestCollectorTableAliasesShareOnePhysicalNodeCapacity(t *testing.T) {
-	collector := &Collector{endpointNodes: map[distribution.EndpointID]rafttransport.NodeID{
-		"data-1": {1}, "employees-1": {1}, "orders-1": {1}, "foreign-1": {2},
+	collector := &Collector{endpointNodes: []endpointNodeEntry{
+		{endpoint: "data-1", node: rafttransport.NodeID{1}},
+		{endpoint: "employees-1", node: rafttransport.NodeID{1}},
+		{endpoint: "foreign-1", node: rafttransport.NodeID{2}},
+		{endpoint: "orders-1", node: rafttransport.NodeID{1}},
 	}}
 	nodes := []topologyscheduler.NodeCapacity{{Endpoint: "data-1"}}
 	for _, endpoint := range []distribution.EndpointID{"data-1", "employees-1", "orders-1"} {
@@ -42,7 +45,7 @@ func TestCollectorTableAliasesShareOnePhysicalNodeCapacity(t *testing.T) {
 // native endpoint, and a split child is published under the native one. Both
 // must charge the replica's single enrolled node.
 func TestCollectorResolvesDataAndNativeReplicaEndpointsToOneNode(t *testing.T) {
-	collector := &Collector{endpointNodes: map[distribution.EndpointID]rafttransport.NodeID{}}
+	collector := &Collector{}
 	for _, replica := range []gateway.ReplicatedReplicaDescriptor{
 		{Node: rafttransport.NodeID{1}, Endpoint: "catalog-1", NativeEndpoint: "catalog-1-native"},
 		{Node: rafttransport.NodeID{1}, Endpoint: "data-1", NativeEndpoint: "data-1-native"},
@@ -86,9 +89,9 @@ func TestCollectorNativePointPreservesExactBucketLocality(t *testing.T) {
 			t.Fatal(err)
 		}
 		collector := &Collector{provider: pulseCapacity{}, sequence: 1, catalogGeneration: 10,
-			policy:   autosplit.Policy{TriggerPressurePPM: 1, MaxChildPressurePPM: 900_000, CelebritySharePPM: 1},
-			entries:  []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}},
-			bySource: map[autosplit.SourceIdentity]int{source: 0}}
+			policy:  autosplit.Policy{TriggerPressurePPM: 1, MaxChildPressurePPM: 900_000, CelebritySharePPM: 1},
+			entries: []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}}}
+		collector.rebuildSourceIndex()
 		observation := gateway.PressureObservation{Source: source,
 			AccessScopes: []distributedtxn.IntentScope{{Start: 17, End: 18}}}
 		if kind == 1 {
@@ -164,9 +167,9 @@ func TestCollectorIntakesExactGatewayBucketsAndPublishesReplicatedView(t *testin
 		t.Fatal(err)
 	}
 	collector := &Collector{provider: pulseCapacity{}, sequence: 1, catalogGeneration: 10,
-		policy:   autosplit.Policy{TriggerPressurePPM: 1, MaxChildPressurePPM: 900_000, CelebritySharePPM: 1},
-		entries:  []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}},
-		bySource: map[autosplit.SourceIdentity]int{source: 0}}
+		policy:  autosplit.Policy{TriggerPressurePPM: 1, MaxChildPressurePPM: 900_000, CelebritySharePPM: 1},
+		entries: []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}}}
+	collector.rebuildSourceIndex()
 	for range 16 {
 		collector.ObservePressure(gateway.PressureObservation{Source: source, Write: true,
 			AccessScopes: []distributedtxn.IntentScope{{Start: 17, End: 18}}})
@@ -192,8 +195,8 @@ func TestCollectorRejectsNodeGenerationBeforeRotatingWindow(t *testing.T) {
 	_, source, nodes := hotCatalog(t)
 	recorder, _ := autosplit.NewRecorder(source, 1, 1)
 	collector := &Collector{provider: pulseCapacity{}, sequence: 1, catalogGeneration: 10,
-		entries:  []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}},
-		bySource: map[autosplit.SourceIdentity]int{source: 0}}
+		entries: []collectorEntry{{group: hotGroup(1), source: source, leader: "source", recorder: recorder}}}
+	collector.rebuildSourceIndex()
 	nodes[0].CatalogGeneration++
 	if _, err := collector.Publish(context.Background(), &pressurePublisher{}, nodes); !errors.Is(err, ErrInvalidPressureCut) {
 		t.Fatalf("stale nodes=%v", err)

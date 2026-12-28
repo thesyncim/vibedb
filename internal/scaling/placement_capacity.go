@@ -7,7 +7,32 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
+
+type nodeResidentCount struct {
+	node  rafttransport.NodeID
+	count uint32
+}
+
+func addResident(residents []nodeResidentCount, node rafttransport.NodeID) []nodeResidentCount {
+	for i := range residents {
+		if residents[i].node == node {
+			residents[i].count++
+			return residents
+		}
+	}
+	return append(residents, nodeResidentCount{node: node, count: 1})
+}
+
+func residentCount(residents []nodeResidentCount, node rafttransport.NodeID) uint32 {
+	for i := range residents {
+		if residents[i].node == node {
+			return residents[i].count
+		}
+	}
+	return 0
+}
 
 type placementNodeBudget struct {
 	reserved      autosplit.CapacityVector
@@ -23,9 +48,67 @@ type placementState struct {
 	budgets          []placementNodeBudget
 	totalMigration   uint64
 	plannedMigration uint64
-	groups           map[raftmember.GroupKey]struct{}
-	groupTargets     map[groupNodeKey]struct{}
+	groupStack       [16]raftmember.GroupKey
+	groupCount       int
+	groupsExtra      []raftmember.GroupKey
+	gtStack          [16]groupNodeKey
+	gtCount          int
+	gtExtra          []groupNodeKey
 	invalidTargets   []PlacementBlocker
+}
+
+func (state *placementState) hasGroup(group raftmember.GroupKey) bool {
+	for i := 0; i < state.groupCount; i++ {
+		if state.groupStack[i] == group {
+			return true
+		}
+	}
+	for i := range state.groupsExtra {
+		if state.groupsExtra[i] == group {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *placementState) addGroup(group raftmember.GroupKey) {
+	if state.hasGroup(group) {
+		return
+	}
+	if state.groupCount < len(state.groupStack) {
+		state.groupStack[state.groupCount] = group
+		state.groupCount++
+		return
+	}
+	state.groupsExtra = append(state.groupsExtra, group)
+}
+
+func (state *placementState) hasGroupTarget(group raftmember.GroupKey, node int) bool {
+	key := groupNodeKey{group: group, node: node}
+	for i := 0; i < state.gtCount; i++ {
+		if state.gtStack[i] == key {
+			return true
+		}
+	}
+	for i := range state.gtExtra {
+		if state.gtExtra[i] == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *placementState) addGroupTarget(group raftmember.GroupKey, node int) {
+	if state.hasGroupTarget(group, node) {
+		return
+	}
+	key := groupNodeKey{group: group, node: node}
+	if state.gtCount < len(state.gtStack) {
+		state.gtStack[state.gtCount] = key
+		state.gtCount++
+		return
+	}
+	state.gtExtra = append(state.gtExtra, key)
 }
 
 type groupNodeKey struct {
