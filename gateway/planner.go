@@ -8,11 +8,11 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -437,11 +437,17 @@ type planBindScratch struct {
 	globalIndex     sqldriver.ConstraintBindScratch
 }
 
-var planBindScratchPool = sync.Pool{
-	New: func() any {
-		return &planBindScratch{}
-	},
+func (s *planBindScratch) resetForPool() bool {
+	s.constraints.Reset()
+	s.statConstraints.Reset()
+	s.globalIndex.Reset()
+	if s.indexedWrite != nil {
+		s.indexedWrite.resetWrite()
+	}
+	return true
 }
+
+var planBindScratchPool = memlife.NewPool(nil, (*planBindScratch).resetForPool)
 
 func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 	return p.bindIntoWithScratch(args, dst, nil)
@@ -971,23 +977,8 @@ func distributedResultHeader(column *sqlast.ResultColumn) string {
 	if column.Path != nil {
 		spec = column.Path.AppendSpec(specBuf[:0])
 	}
-	var name string
-	switch column.Agg {
-	case sqlast.AggCount:
-		name = "count"
-	case sqlast.AggSum:
-		name = "sum"
-	case sqlast.AggAvg:
-		name = "avg"
-	case sqlast.AggMin:
-		name = "min"
-	case sqlast.AggMax:
-		name = "max"
-	default:
-		name = strings.ToLower(column.Agg.String())
-	}
 	var outBuf [80]byte
-	out := append(outBuf[:0], name...)
+	out := appendLowerIdent(outBuf[:0], column.Agg.String())
 	out = append(out, '(')
 	out = append(out, spec...)
 	out = append(out, ')')

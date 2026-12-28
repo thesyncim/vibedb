@@ -58,8 +58,8 @@ func (s *DistributedTxSession) runMerge(
 	if err != nil {
 		return stats, err
 	}
-	defer releaseRowKey(keys)
-	writer, err := newClusterTable(s, snap, table)
+	defer rowKeyEncoders.Put(keys)
+	writer, err := s.newClusterTable(snap, table)
 	if err != nil {
 		return stats, err
 	}

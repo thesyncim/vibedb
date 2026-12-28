@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -50,7 +50,14 @@ type pkPointScratch struct {
 	paths [distribution.KeyspaceWidth][]byte
 }
 
-var pkPointScratchPool = sync.Pool{New: func() any { return &pkPointScratch{} }}
+// clearPooled removes all references from a fixed-size shell on every return.
+func clearPooled[T any](v *T) bool {
+	var zero T
+	*v = zero
+	return true
+}
+
+var pkPointScratchPool = memlife.NewPool(nil, clearPooled[pkPointScratch])
 
 // plan is the routed result for one pinned generation: the physical route kind,
 // the calls to dispatch, and the scatter classification for admission and
@@ -84,26 +91,14 @@ type plan struct {
 	planning      queryplanner.OptimizerStatistics
 }
 
-var planPool = sync.Pool{New: func() any { return &plan{} }}
+var planPool = memlife.NewPool(nil, clearPooled[plan])
 
 func (pl *plan) release() {
 	if pl == nil {
 		return
 	}
 	releaseShardCalls(pl.calls)
-	*pl = plan{}
 	planPool.Put(pl)
-}
-
-// routerPool hands each routing call its own distribution.Router. The Router
-// reuses internal scratch buffers and is not concurrent-safe; a pool keeps one
-// per active goroutine and reuses it across operations.
-type routerPool struct {
-	pool sync.Pool
-}
-
-func newRouterPool() *routerPool {
-	return &routerPool{pool: sync.Pool{New: func() any { return distribution.NewRouter() }}}
 }
 
 // shardRequestPool recycles the ~1KB request descriptor shells built once
@@ -113,30 +108,17 @@ func newRouterPool() *routerPool {
 // request strictly synchronously, and the bound query path releases every
 // routed shell after its dispatch joins; requests built for any other flow
 // are simply collected. A missed release only loses the saving.
-var shardRequestPool = sync.Pool{New: func() any { return &shardservice.ShardRequest{} }}
+var shardRequestPool = memlife.NewPool(nil, clearPooled[shardservice.ShardRequest])
 
 // releaseShardCalls recycles one routed plan's request shells after their
 // dispatch has joined. Calls must be the slice value owned by that plan.
 func releaseShardCalls(calls []shardCall) {
 	for i := range calls {
-		if req := calls[i].req; req != nil {
-			*req = shardservice.ShardRequest{}
-			shardRequestPool.Put(req)
-		}
-		if scratch := calls[i].pkScratch; scratch != nil {
-			calls[i].pkScratch = nil
-			// Scrub like the shells above so pooled memory retains no
-			// caller key bytes.
-			clear(scratch.key[:])
-			scratch.keys[0] = nil
-			pkPointScratchPool.Put(scratch)
-		}
+		shardRequestPool.Put(calls[i].req)
+		pkPointScratchPool.Put(calls[i].pkScratch)
+		calls[i] = shardCall{}
 	}
 }
-
-func (rp *routerPool) get() *distribution.Router { return rp.pool.Get().(*distribution.Router) }
-
-func (rp *routerPool) put(r *distribution.Router) { rp.pool.Put(r) }
 
 // route resolves q's bound key against the pinned snapshot under the profile's
 // admission policy and returns the concrete per-shard calls. It looks up the
@@ -166,9 +148,9 @@ func (e *Executor) routeContextCached(
 	}
 	mapper := distribution.NewNativeMapperWithBucketBits(bound.spec.Arity, bound.spec.EffectiveBucketBits())
 
-	r := e.routers.get()
+	r := e.routers.Get()
 	route, err := r.Route(bound.constraints, mapper, bound.manifest, p.Policy)
-	e.routers.put(r)
+	e.routers.Put(r)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +158,7 @@ func (e *Executor) routeContextCached(
 		return nil, err
 	}
 
-	pl := planPool.Get().(*plan)
+	pl := planPool.Get()
 	var calls []shardCall
 	if len(route.Targets) == 1 {
 		calls = pl.inlineCall[:1]
@@ -187,7 +169,6 @@ func (e *Executor) routeContextCached(
 	defer func() {
 		if ownedCalls {
 			releaseShardCalls(calls)
-			*pl = plan{}
 			planPool.Put(pl)
 		}
 	}()
@@ -252,7 +233,7 @@ func (e *Executor) routeContextCached(
 		}
 		// Borrow the descriptor shell; every field below is assigned, so
 		// no stale pooled value can survive construction.
-		req := shardRequestPool.Get().(*shardservice.ShardRequest)
+		req := shardRequestPool.Get()
 		*req = shardservice.ShardRequest{
 			SQL:                  shardSQL,
 			Params:               shardParams,
@@ -409,7 +390,7 @@ func (snap *Snapshot) populateReplicatedPrimaryKeyRead(
 	// into it. Encoding into a stack temporary would escape through the
 	// non-inlined scalar encoder, so the pooled buffer is what makes the
 	// escaping key bytes allocation-free on the point-read path.
-	scratch := pkPointScratchPool.Get().(*pkPointScratch)
+	scratch := pkPointScratchPool.Get()
 	key, ok := appendReplicatedSQLTupleKey(scratch.key[:0], tuple.slice())
 	if !ok || len(key) == 0 || len(key) > int(profile.MaxKeyBytes) {
 		pkPointScratchPool.Put(scratch)

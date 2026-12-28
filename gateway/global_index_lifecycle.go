@@ -90,10 +90,7 @@ func BuildGlobalIndexLifecycleTransition(
 // index descriptor and its hidden relation placement/profile. This is used to
 // roll back a failed online unique index build (for example on SQLSTATE 23505)
 // without leaving a dangling index in the catalog.
-func BuildGlobalIndexAbortTransition(
-	current *Snapshot,
-	table, index string,
-) (*Snapshot, error) {
+func (current *Snapshot) BuildGlobalIndexAbortTransition(table, index string) (*Snapshot, error) {
 	if current == nil || current.Generation() == math.MaxUint64 || table == "" || index == "" {
 		return nil, &CatalogError{Reason: "invalid global index abort transition request"}
 	}
@@ -224,7 +221,7 @@ func ExecuteOnlineUniqueIndexLifecycle(
 	if backfillErr != nil {
 		latest := holder.Current()
 		if latest != nil {
-			if aborted, abortErr := BuildGlobalIndexAbortTransition(latest, table, index); abortErr == nil && aborted != latest {
+			if aborted, abortErr := latest.BuildGlobalIndexAbortTransition(table, index); abortErr == nil && aborted != latest {
 				if pubErr := publish(context.WithoutCancel(ctx), latest.Generation(), aborted); pubErr != nil {
 					return errors.Join(backfillErr, pubErr)
 				}

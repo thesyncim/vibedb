@@ -691,7 +691,7 @@ func replicatedSchemaColumnsMatch(declared, actual []sqldriver.ColumnInfo) bool 
 		if da != db {
 			// SERIAL columns carry a shard-local nextval(...) default in tableMeta
 			// while the portable declaration renders SERIAL without explicit DEFAULT.
-			if !(da == "" && strings.HasPrefix(strings.ToLower(db), "nextval(")) {
+			if !(da == "" && len(db) >= len("nextval(") && eqFoldASCII(db[:len("nextval(")], "nextval(")) {
 				return false
 			}
 		}
@@ -700,11 +700,7 @@ func replicatedSchemaColumnsMatch(declared, actual []sqldriver.ColumnInfo) bool 
 }
 
 func integerSQLType(name string) bool {
-	switch strings.ToUpper(name) {
-	case "SMALLINT", "INTEGER", "BIGINT":
-		return true
-	}
-	return false
+	return eqFoldASCII(name, "SMALLINT") || eqFoldASCII(name, "INTEGER") || eqFoldASCII(name, "BIGINT")
 }
 
 func replicatedSchemaChecksMatch(declared, actual []string) bool {

@@ -33,7 +33,7 @@ func splitReceiptPathFixture(t testing.TB, depth byte) (ReplicatedRoute, replica
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameReplicatedSplitOrigin(d.SplitOrigin, reopened.replicatedShards[0].splitOrigin) {
+	if !d.SplitOrigin.equal(reopened.replicatedShards[0].splitOrigin) {
 		t.Fatal("lost proof after reopening")
 	}
 	return old, reopened.replicatedShards[0]
@@ -69,7 +69,7 @@ func TestSplitReceiptPath(t *testing.T) {
 	}
 	p := o.persist()
 	p.Receipts = p.Receipts[:len(p.Receipts)-1]
-	if openReplicatedSplitOrigin(p).receipts.valid() {
+	if p.open().receipts.valid() {
 		t.Fatal("truncated path")
 	}
 	var s Snapshot

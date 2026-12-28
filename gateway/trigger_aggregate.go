@@ -2,27 +2,19 @@ package gateway
 
 import (
 	"context"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Nesting, ON CONFLICT and cascading mutations each have independent
 // transition streams. Only statements declaring an aggregate borrow state.
-var transitionAggregatesPool sync.Pool
-
-func borrowTransitionAggregates() *driver.TransitionAggregates {
-	a, _ := transitionAggregatesPool.Get().(*driver.TransitionAggregates)
-	if a == nil {
-		return new(driver.TransitionAggregates)
-	}
-	return a
-}
-func releaseTransitionAggregates(a *driver.TransitionAggregates) {
+var transitionAggregatesPool = memlife.NewPool(nil, func(a *driver.TransitionAggregates) bool {
 	a.Reset()
-	transitionAggregatesPool.Put(a)
-}
+	return true
+})
+
 func (s *DistributedTxSession) observeAfterTriggerImages(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc, old []byte, event sqlast.TriggerEvent, aggregate *driver.TransitionAggregates) error {
 	if aggregate != nil {
 		if err := aggregate.Observe(c, event, doc, old); err != nil {

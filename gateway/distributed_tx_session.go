@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -578,7 +578,7 @@ func (s *DistributedTxSession) ExplainAnalyzePrepared(
 
 // A point read owns its MVCC image. Run the full predicate and projection
 // directly on that image, without rebuilding a one-row indexed table.
-var pointReadExecs sync.Pool
+var pointReadExecs memlife.Pool[query.Exec]
 
 func releaseDistributedRead(exec *query.Exec, point bool) {
 	if point {
@@ -590,10 +590,7 @@ func releaseDistributedRead(exec *query.Exec, point bool) {
 }
 
 func runPointRead(compiled *query.Statement, doc []byte, args []any, opts query.ExecOptions) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
-	e, _ := pointReadExecs.Get().(*query.Exec)
-	if e == nil {
-		e = new(query.Exec)
-	}
+	e := pointReadExecs.Get()
 	e.Options = opts
 	var raw query.ValidatedRawSource
 	raw.Bind(doc)

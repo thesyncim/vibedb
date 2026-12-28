@@ -56,7 +56,7 @@ func TestBucketSetScopesAreExactRuns(t *testing.T) {
 // TestTxnReadLogSpillsPastItsBound fills a read log past the spill bound and
 // checks every observation, the locked set and a borrowed clone survive.
 func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
-	log := acquireTxnReadLog()
+	log := txnReadLogPool.Get()
 	log.scratchDir = t.TempDir()
 	n := txnReadLogSpillEntries + 1000
 	for i := 0; i < n; i++ {

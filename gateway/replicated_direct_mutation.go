@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -89,14 +89,17 @@ type directMutationPoolWorkspace struct {
 	encode        directMutationEncodeWorkspace
 }
 
-var directMutationWorkspacePool = sync.Pool{
-	New: func() any {
-		return &directMutationPoolWorkspace{
-			cmdBuf:        make([]byte, 0, 1024),
-			completionBuf: make([]byte, 0, 256),
-		}
-	},
+func (ws *directMutationPoolWorkspace) resetForPool() bool {
+	// The columnar encoder keeps private views of mutation keys and values.
+	ws.encode.compactEnc = replication.CompactBatchEncoder{}
+	ws.cmdBuf = memlife.ReuseBytes(ws.cmdBuf, directMutationMaxPoolCommandBytes)
+	ws.completionBuf = memlife.ReuseBytes(ws.completionBuf, directMutationMaxPoolCommandBytes)
+	return true
 }
+
+var directMutationWorkspacePool = memlife.NewPool(func() *directMutationPoolWorkspace {
+	return &directMutationPoolWorkspace{cmdBuf: make([]byte, 0, 1024), completionBuf: make([]byte, 0, 256)}
+}, (*directMutationPoolWorkspace).resetForPool)
 
 // DirectMutate applies and deduplicates one complete single-group mutation in
 // one consensus entry. It deliberately has no request-ledger, execution-pin,
@@ -125,23 +128,10 @@ func (executor *ReplicatedExecutor) directMutate(
 	request ReplicatedDirectMutation,
 	priorUnknown bool,
 ) (ReplicatedDirectMutationResult, error) {
-	ws := directMutationWorkspacePool.Get().(*directMutationPoolWorkspace)
+	ws := directMutationWorkspacePool.Get()
 	command, control, err := appendReplicatedDirectMutationCommandPrepared(ws.cmdBuf[:0], &ws.encode, request)
 	ws.cmdBuf = command
-	ws.completionBuf = ws.completionBuf[:0]
-	defer func() {
-		if cap(ws.cmdBuf) > directMutationMaxPoolCommandBytes {
-			ws.cmdBuf = nil
-		} else {
-			ws.cmdBuf = ws.cmdBuf[:0]
-		}
-		if cap(ws.completionBuf) > directMutationMaxPoolCommandBytes {
-			ws.completionBuf = nil
-		} else {
-			ws.completionBuf = ws.completionBuf[:0]
-		}
-		directMutationWorkspacePool.Put(ws)
-	}()
+	defer directMutationWorkspacePool.Put(ws)
 	if err != nil {
 		return ReplicatedDirectMutationResult{}, err
 	}
@@ -225,7 +215,7 @@ func appendReplicatedDirectMutationCommand(
 	dst []byte,
 	request ReplicatedDirectMutation,
 ) ([]byte, distributedtxn.ReplicatedCommand, error) {
-	ws := directMutationWorkspacePool.Get().(*directMutationPoolWorkspace)
+	ws := directMutationWorkspacePool.Get()
 	out, control, err := appendReplicatedDirectMutationCommandPrepared(dst, &ws.encode, request)
 	directMutationWorkspacePool.Put(ws)
 	return out, control, err
@@ -383,7 +373,7 @@ func directMutationFingerprint(
 	if len(control) <= directMutationFingerprintStackBytes-directMutationFingerprintHeaderBytes {
 		return directMutationFingerprintStack(key, request, control)
 	}
-	ws := requestDigestStreamPool.Get().(*requestDigestStreamWorkspace)
+	ws := requestDigestStreamPool.Get()
 	h := ws.hasher
 	h.Reset()
 	at := copy(ws.buf[:], directMutationFingerprintDomain)

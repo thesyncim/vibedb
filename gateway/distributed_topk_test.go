@@ -311,3 +311,36 @@ func BenchmarkDistributedTopK16ShardsLimit20(b *testing.B) {
 		}
 	})
 }
+
+func TestDistributedTopKScratchDoesNotOverwriteBorrowedShard(t *testing.T) {
+	order := []OrderKey{{Column: 0}}
+	shards := makeTopKTestShards(2, 8, 41, false, false)
+	for _, shard := range shards {
+		sortShardLocally(shard, order)
+	}
+	var out colwire.Rows
+	var sc DistributedTopKScratch
+	if _, err := MergeDistributedTopKInto(&out, shards[:1], order, 1, 4, true, &sc); err != nil {
+		t.Fatal(err)
+	}
+	if col := out.Column(0); cap(col) != len(col) {
+		t.Fatal("single-shard window exposes adjacent rows")
+	}
+	before := mustInt(shards[0].Rows.Column(0)[1])
+	if _, err := MergeDistributedTopKInto(&out, shards, order, 0, 4, true, &sc); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustInt(shards[0].Rows.Column(0)[1]); got != before {
+		t.Fatalf("reused input as scratch: got %d, want %d", got, before)
+	}
+	first := mustInt(out.Column(0)[0])
+	sc.resetForPool()
+	if got := mustInt(out.Column(0)[0]); got != first {
+		t.Fatalf("pool return cleared a live result: got %d, want %d", got, first)
+	}
+	for _, col := range sc.outCols[:cap(sc.outCols)] {
+		if col != nil {
+			t.Fatal("pooled scratch kept a materialized column")
+		}
+	}
+}

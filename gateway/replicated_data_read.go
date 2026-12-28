@@ -206,8 +206,7 @@ type ReplicatedDataReaderOptions struct {
 	MaxScatterConcurrency int
 }
 
-func NewReplicatedDataReader(
-	catalog *CatalogHolder,
+func (catalog *CatalogHolder) NewReplicatedDataReader(
 	executor *ReplicatedExecutor,
 ) (*ReplicatedDataReader, error) {
 	return NewReplicatedDataReaderWithOptions(ReplicatedDataReaderOptions{

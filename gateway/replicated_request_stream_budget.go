@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -90,9 +91,9 @@ type durableRequestStreamWaiter struct {
 
 var durableRequestStreams = durableRequestStreamBudget{free: durableRequestStreamBudgetBytes}
 
-var durableRequestStreamWaiters = sync.Pool{New: func() any {
+var durableRequestStreamWaiters = memlife.NewPool(func() *durableRequestStreamWaiter {
 	return &durableRequestStreamWaiter{ready: make(chan struct{}, 1)}
-}}
+}, nil)
 
 // durableRequestBudgetRefusal is the error of a reservation that ended
 // unreserved: a caller's cancellation stays a cancellation; an expired
@@ -119,7 +120,7 @@ func acquireDurableRequestStreamBytes(ctx context.Context, need int64) (durableR
 		budget.mu.Unlock()
 		return durableRequestStreamGrant{}, durableRequestBudgetRefusal(ctx)
 	}
-	waiter := durableRequestStreamWaiters.Get().(*durableRequestStreamWaiter)
+	waiter := durableRequestStreamWaiters.Get()
 	waiter.need, waiter.granted, waiter.next = need, false, nil
 	if budget.tail == nil {
 		budget.head = waiter

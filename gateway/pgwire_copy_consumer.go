@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/textscan"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -39,12 +40,19 @@ func (s *postgresSession) BeginCopyColumnar(
 	}
 	for i := range colInfos {
 		info := colInfos[i]
-		sqlType := strings.ToLower(strings.TrimSpace(info.SQLType))
+		sqlType := strings.TrimSpace(info.SQLType)
 		if sqlType != "" {
 			if idx := strings.IndexByte(sqlType, '('); idx >= 0 {
 				sqlType = strings.TrimSpace(sqlType[:idx])
 			}
-			switch sqlType {
+			var lower [len("character varying")]byte
+			if len(sqlType) > len(lower) {
+				return nil, false, nil
+			}
+			for j := range len(sqlType) {
+				lower[j] = textscan.Lower(sqlType[j])
+			}
+			switch string(lower[:len(sqlType)]) {
 			case "smallint", "int2", "integer", "int", "int4", "bigint", "int8",
 				"real", "float4", "double precision", "float8",
 				"boolean", "bool",

@@ -113,9 +113,7 @@ func TestDurableSQLMutationPressureCountsFusedAdmissionOnceAcrossRestartedRetry(
 	if err = topology.Publish(*current); err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		topology, new(typedServiceLedger), typedServiceRunnerStop{}, new(typedServicePinStop),
-	)
+	service, err := topology.newService(new(typedServiceLedger), typedServiceRunnerStop{}, new(typedServicePinStop))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -57,21 +57,20 @@ func TestVZT1RoundTripAndPushdownBitmasks(t *testing.T) {
 		wantSelected = append(wantSelected, uint32(i))
 	}
 
-	bloom := bytes.Repeat([]byte{0x5a, 0xa5, 0x3c, 0xc3}, 16) // 64 bytes = 2 blocks
+	bloom := testVZT1Bloom(t)
 	bwv1Bytes, err := storeio.EncodeBWV1Int64(nil, i64Vals)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	spec := VZT1ChunkSpec{
-		RowCount:    rows,
-		ChunkSeq:    3,
-		Flags:       VZT1FlagFinalChunk,
-		SelMask:     selMask,
-		Bloom:       bloom,
-		BloomK:      7,
-		BloomBlocks: 2,
-		BWV1:        bwv1Bytes,
+		RowCount: rows,
+		ChunkSeq: 3,
+		Flags:    VZT1FlagFinalChunk,
+		SelMask:  selMask,
+		Bloom:    bloom,
+
+		BWV1: bwv1Bytes,
 		Cols: []VZT1ColumnInput{
 			{Encoding: VZT1EncRawI64, SubKind: 1, Flags: VZT1ColFlagHasNullMask, NullMask: nullMask, Data: rawI64},
 			{Encoding: VZT1EncRawBytes, Data: rawStr},
@@ -102,8 +101,12 @@ func TestVZT1RoundTripAndPushdownBitmasks(t *testing.T) {
 	if !view.IsFinalChunk() || view.ShouldSkipChunk() || view.IsCWPTPayload() {
 		t.Fatalf("unexpected flags: %#x", view.Flags)
 	}
-	if view.BloomK != 7 || view.BloomBlocks != 2 || !bytes.Equal(view.Bloom, bloom) {
-		t.Fatalf("bloom mismatch: k=%d blocks=%d len=%d", view.BloomK, view.BloomBlocks, len(view.Bloom))
+	if !bytes.Equal(view.Bloom, bloom) || cap(view.Bloom) != len(bloom) {
+		t.Fatalf("DBLM1 mismatch, len=%d cap=%d", len(view.Bloom), cap(view.Bloom))
+	}
+	var filter DistBloomFilter
+	if err := DecodeDistBloomInto(view.Bloom, &filter); err != nil || filter.Seed() != 19 || !filter.ProbeInt64(42) {
+		t.Fatalf("embedded filter did not round trip: %v", err)
 	}
 
 	var gotSelected []uint32
@@ -281,7 +284,7 @@ func TestVZT1CWPTBridgeParity(t *testing.T) {
 	for i := 0; i < n; i += 2 {
 		selMask[i>>3] |= 1 << uint(i&7)
 	}
-	vztFrame, err := EncodeCWPTAsVZT1Into(nil, cwptFrame, len(names), uint32(n), 0, selMask, nil, 0, 0, nil, true)
+	vztFrame, err := EncodeCWPTAsVZT1Into(nil, cwptFrame, len(names), uint32(n), 0, selMask, nil, nil, true)
 	if err != nil {
 		t.Fatalf("EncodeCWPTAsVZT1Into: %v", err)
 	}
@@ -397,13 +400,12 @@ func TestVZT1ZeroAllocWarm(t *testing.T) {
 	for i := 0; i < rows; i += 4 {
 		selMask[i>>3] |= 1 << uint(i&7)
 	}
-	bloom := make([]byte, 64)
+	bloom := testVZT1Bloom(t)
 	spec := VZT1ChunkSpec{
-		RowCount:    rows,
-		SelMask:     selMask,
-		Bloom:       bloom,
-		BloomK:      4,
-		BloomBlocks: 2,
+		RowCount: rows,
+		SelMask:  selMask,
+		Bloom:    bloom,
+
 		Cols: []VZT1ColumnInput{
 			{Encoding: VZT1EncRawI64, Data: i64},
 			{Encoding: VZT1EncRawBytes, Data: rawStr},
@@ -584,4 +586,63 @@ func BenchmarkVZT1TunnelVsRowMaterialize(b *testing.B) {
 		b.SetBytes(int64(len(rowBuf)))
 		report(b, len(rowBuf))
 	})
+}
+
+func testVZT1Bloom(t *testing.T) []byte {
+	t.Helper()
+	filter := NewDistBloomFilter(32, 19)
+	filter.InsertInt64(42)
+	wire, err := filter.EncodeInto(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func TestVZT1BloomValidation(t *testing.T) {
+	wire := testVZT1Bloom(t)
+	frame, err := EncodeVZT1Into(nil, &VZT1ChunkSpec{Bloom: wire})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(frame[vzt1HeaderLen:len(frame)-vzt1TrailerLen], wire) {
+		t.Fatal("embedded frame differs from standalone DBLM1")
+	}
+	for _, offset := range []int{0, 5, 6, 8, 12, 16, 20, distBloomHeaderBytes} {
+		bad := bytes.Clone(frame)
+		bad[vzt1HeaderLen+offset] ^= 0x80
+		end := len(bad) - vzt1TrailerLen
+		binary.LittleEndian.PutUint32(bad[end:], crc32.Checksum(bad[:end], vzt1CRC32CTable))
+		var view VZT1FrameView
+		if _, err := DecodeVZT1ViewInto(bad, VZT1Limits{}, &view); !errors.Is(err, ErrVZT1BadPushdown) {
+			t.Fatalf("corrupt DBLM1 byte %d with valid outer CRC: %v", offset, err)
+		}
+		if _, err := EncodeVZT1Into(nil, &VZT1ChunkSpec{Bloom: bad[vzt1HeaderLen:end]}); !errors.Is(err, ErrVZT1BadPushdown) {
+			t.Fatalf("encoded corrupt DBLM1 byte %d: %v", offset, err)
+		}
+	}
+	for _, bad := range [][]byte{wire[:5], wire[:len(wire)-1], append(bytes.Clone(wire), 0)} {
+		if _, err := EncodeVZT1Into(nil, &VZT1ChunkSpec{Bloom: bad}); !errors.Is(err, ErrVZT1BadPushdown) {
+			t.Fatalf("accepted DBLM1 length %d: %v", len(bad), err)
+		}
+	}
+	filter := NewDistBloomFilter(32, 1)
+	for _, full := range []bool{false, true} {
+		if full {
+			filter.MarkFull()
+		}
+		header, err := filter.EncodeInto(nil)
+		if err != nil || len(header) != distBloomHeaderBytes || len(header) != filter.WireSize() {
+			t.Fatalf("header-only filter: %d bytes, %v", len(header), err)
+		}
+		spec := VZT1ChunkSpec{Bloom: header, Cols: []VZT1ColumnInput{{Encoding: VZT1EncRawI64}}}
+		buf, err := EncodeVZT1Into(nil, &spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var view VZT1FrameView
+		if _, err := DecodeVZT1ViewInto(buf, VZT1Limits{}, &view); err != nil || !bytes.Equal(view.Bloom, header) {
+			t.Fatalf("header-only filter full=%v: %v", full, err)
+		}
+	}
 }

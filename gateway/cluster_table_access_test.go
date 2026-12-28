@@ -105,7 +105,7 @@ func (h *clusterAccessHarness) begin(t testing.TB, ws *DistributedTxWorkspace) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	table, err := newClusterTable(s, h.snap, "items")
+	table, err := s.newClusterTable(h.snap, "items")
 	if err != nil {
 		t.Fatal(err)
 	}

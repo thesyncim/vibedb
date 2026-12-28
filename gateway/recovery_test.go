@@ -312,7 +312,7 @@ func newManifestRecoveryFixture(
 		t.Fatal(err)
 	}
 	profile := DefaultProfiles()[ClassAdmin].withDefaults()
-	routes, err := buildRecoveryRouteIndex(snapshot, profile)
+	routes, err := snapshot.buildRecoveryRouteIndex(profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +623,7 @@ func TestRecoveryManifestWalk4097UsesBoundedPagedArena(t *testing.T) {
 	script := newManifestRecoveryScript(fixture, distributedtxn.CoordinatorCommitted)
 	executor := script.executor()
 	profile := executor.profileFor(ClassAdmin)
-	routes, err := buildRecoveryRouteIndex(fixture.snapshot, profile)
+	routes, err := fixture.snapshot.buildRecoveryRouteIndex(profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -882,7 +882,7 @@ func TestRecoveryManifestRouteIndexFencesCatalogCoordinates(t *testing.T) {
 		t, 4097, distributedtxn.CoordinatorCommitted, 3,
 	)
 	profile := DefaultProfiles()[ClassAdmin].withDefaults()
-	routes, err := buildRecoveryRouteIndex(fixture.snapshot, profile)
+	routes, err := fixture.snapshot.buildRecoveryRouteIndex(profile)
 	if err != nil {
 		t.Fatal(err)
 	}

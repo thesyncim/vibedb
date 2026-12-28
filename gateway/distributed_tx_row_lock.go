@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/textscan"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -126,13 +128,13 @@ func sqlLockModeToStrength(mode sqlast.RowLockMode) distributedtxn.RowLockStreng
 func appendLowerIdent(dst []byte, s string) []byte {
 	for i := range len(s) {
 		c := s[i]
-		if c >= 0x80 {
-			return append(dst[:0], strings.ToLower(s)...)
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				dst = utf8.AppendRune(dst, unicode.ToLower(r))
+			}
+			return dst
 		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst = append(dst, c)
+		dst = append(dst, textscan.Lower(c))
 	}
 	return dst
 }

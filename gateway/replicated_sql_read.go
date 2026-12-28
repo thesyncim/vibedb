@@ -3,8 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -146,44 +146,18 @@ type sqlBatchReadWorkspace struct {
 	bindScratch planBindScratch
 }
 
-func (ws *sqlBatchReadWorkspace) reset() {
+func (ws *sqlBatchReadWorkspace) resetForPool() bool {
 	ws.bound = BoundPlan{}
-	clear(ws.points)
-	if cap(ws.points) > 1024 {
-		ws.points = nil
-	} else {
-		ws.points = ws.points[:0]
-	}
-	if cap(ws.keyArena) > 64<<10 {
-		ws.keyArena = nil
-	} else {
-		ws.keyArena = ws.keyArena[:0]
-	}
-	clear(ws.argsBuf)
-	if cap(ws.argsBuf) > 256 {
-		ws.argsBuf = nil
-	} else {
-		ws.argsBuf = ws.argsBuf[:0]
-	}
-	clear(ws.numArgsBuf)
-	if cap(ws.numArgsBuf) > 256 {
-		ws.numArgsBuf = nil
-	} else {
-		ws.numArgsBuf = ws.numArgsBuf[:0]
-	}
-	clear(ws.strArgsBuf)
-	if cap(ws.strArgsBuf) > 256 {
-		ws.strArgsBuf = nil
-	} else {
-		ws.strArgsBuf = ws.strArgsBuf[:0]
-	}
+	ws.bindScratch.resetForPool()
+	ws.points = memlife.ResetSlice(ws.points, 1024)
+	ws.keyArena = memlife.ReuseBytes(ws.keyArena, 64<<10)
+	ws.argsBuf = memlife.ResetSlice(ws.argsBuf[:cap(ws.argsBuf)], 256)
+	ws.numArgsBuf = memlife.ResetSlice(ws.numArgsBuf[:cap(ws.numArgsBuf)], 256)
+	ws.strArgsBuf = memlife.ResetSlice(ws.strArgsBuf[:cap(ws.strArgsBuf)], 256)
+	return true
 }
 
-var sqlBatchReadWorkspacePool = sync.Pool{
-	New: func() any {
-		return &sqlBatchReadWorkspace{}
-	},
-}
+var sqlBatchReadWorkspacePool = memlife.NewPool(nil, (*sqlBatchReadWorkspace).resetForPool)
 
 func (reader *ReplicatedDataReader) readSQLBatchPinned(
 	ctx context.Context,
@@ -195,11 +169,8 @@ func (reader *ReplicatedDataReader) readSQLBatchPinned(
 	}
 	defer lease.release()
 
-	ws := sqlBatchReadWorkspacePool.Get().(*sqlBatchReadWorkspace)
-	defer func() {
-		ws.reset()
-		sqlBatchReadWorkspacePool.Put(ws)
-	}()
+	ws := sqlBatchReadWorkspacePool.Get()
+	defer sqlBatchReadWorkspacePool.Put(ws)
 	points, err := lowerReplicatedSQLBatchReadInto(ctx, lease.snapshot, request.Queries, ws)
 	if err != nil {
 		return ReplicatedTableScatterReadResult{}, lease.generation, err

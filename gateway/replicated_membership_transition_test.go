@@ -176,7 +176,7 @@ func membershipTransitionSQLFixture(
 	}
 	ledger := new(typedServiceLedger)
 	pins := new(typedServicePinStop)
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestDurableSQLPlanningFailurePreservesReplayError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestDurableSQLMembershipProgressRetainsTerminalReplayAuthority(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,10 +3,10 @@ package gateway
 import (
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -17,14 +17,32 @@ type mergeScratch struct {
 	cols   [][][]queryengine.Cell
 }
 
-var mergeScratchPool = sync.Pool{New: func() any { return new(mergeScratch) }}
+func resetMergeColumns(cols [][][]queryengine.Cell) [][][]queryengine.Cell {
+	cols = memlife.ReuseCap(cols, maxPooledMergeShards)
+	all := cols[:cap(cols)]
+	for i := range all {
+		all[i] = memlife.ResetSlice(all[i][:cap(all[i])], maxPooledMergeColumns)
+	}
+	return cols
+}
+
+var mergeScratchPool = memlife.NewPool(nil, func(sc *mergeScratch) bool {
+	// ExchangeMerger.Reset keeps its private key slices, which borrow rows.
+	sc.merger = queryengine.ExchangeMerger{}
+	sc.cols = resetMergeColumns(sc.cols)
+	return true
+})
 
 type sortScratch struct {
 	sort queryengine.ExchangeSortScratch
 	cols [][]queryengine.Cell
 }
 
-var sortScratchPool = sync.Pool{New: func() any { return new(sortScratch) }}
+var sortScratchPool = memlife.NewPool(nil, func(sc *sortScratch) bool {
+	sc.sort = queryengine.ExchangeSortScratch{}
+	sc.cols = memlife.ResetSlice(sc.cols, maxPooledMergeColumns)
+	return true
+})
 
 // The shard-result merge: a single-shard route streams through unchanged; a
 // multi-shard route without an ORDER BY concatenates the shard row sets under
@@ -114,11 +132,10 @@ func finalizeGroupedRowsWindow(
 		return colwire.Rows{}, fmt.Errorf("%w: grouped sort state %d bytes exceeds %d-byte cap",
 			ErrMergeAggregate, state, maxBytes)
 	}
-	sc := sortScratchPool.Get().(*sortScratch)
+	sc := sortScratchPool.Get()
 	sc.cols = rowCols(&rows, rows.Columns(), sc.cols)
 	pos := queryengine.ExchangeTopKPositions(sc.cols, rows.Len(), to, order, &sc.sort)
 	selected := rows.Select(pos[from:])
-	clear(sc.cols)
 	sortScratchPool.Put(sc)
 	return selected, nil
 }
@@ -367,14 +384,8 @@ func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, from, to
 	if nonEmpty == 1 {
 		return results[onlyRun].Rows.Slice(from, to)
 	}
-	sc := mergeScratchPool.Get().(*mergeScratch)
-	defer func() {
-		sc.merger.Reset(nil, 0)
-		for i := range sc.cols {
-			clear(sc.cols[i])
-		}
-		mergeScratchPool.Put(sc)
-	}()
+	sc := mergeScratchPool.Get()
+	defer mergeScratchPool.Put(sc)
 	sc.merger.Reset(order, len(results))
 	if cap(sc.cols) < len(results) {
 		sc.cols = make([][][]queryengine.Cell, len(results))

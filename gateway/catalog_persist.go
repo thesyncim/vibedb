@@ -517,7 +517,7 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 	if snapshot.extensions, err = newCatalogExtensions(pc.Extensions); err != nil {
 		return nil, err
 	}
-	if snapshot.rbac, err = newCatalogRBACRef(pc.RBAC); err != nil {
+	if snapshot.rbac, err = pc.RBAC.newRef(); err != nil {
 		return nil, err
 	}
 	if snapshot.propertyGraphs, err = newCatalogPropertyGraphs(pc.PropertyGraphs); err != nil {

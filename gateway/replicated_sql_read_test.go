@@ -105,7 +105,7 @@ func TestReplicatedSQLReadDeclaredDocumentProjection(t *testing.T) {
 				t.Fatalf("point %d got %+v want %+v", i, point, want)
 			}
 		}
-		ws.reset()
+		ws.resetForPool()
 	}
 	for _, text := range []string{
 		"SELECT * FROM accounts WHERE id = ?",
@@ -121,7 +121,7 @@ func TestReplicatedSQLReadDeclaredDocumentProjection(t *testing.T) {
 		if points, err := lowerReplicatedSQLBatchReadInto(ctx, snap, request.Queries, &ws); !errors.Is(err, ErrReplicatedSQLReadUnsupported) || points != nil {
 			t.Fatalf("%s points=%v err=%v", text, points, err)
 		}
-		ws.reset()
+		ws.resetForPool()
 	}
 }
 

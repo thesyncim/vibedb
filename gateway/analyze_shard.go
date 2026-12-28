@@ -262,7 +262,7 @@ func (e *Executor) execAnalyzeShardSQL(
 	bucketBits, scopes := wholeShardAccessScope(manifest, target, spec.EffectiveBucketBits())
 	deadline := max(profile.PerShardDeadline, 15*time.Second)
 
-	req := shardRequestPool.Get().(*shardservice.ShardRequest)
+	req := shardRequestPool.Get()
 	*req = shardservice.ShardRequest{
 		SQL:                  sqlText,
 		Distribution:         placement.Distribution,
@@ -285,7 +285,6 @@ func (e *Executor) execAnalyzeShardSQL(
 	sctx, cancel := tightenTimeout(ctx, deadline)
 	resp, err := e.client.Do(sctx, addr, req)
 	cancel()
-	*req = shardservice.ShardRequest{}
 	shardRequestPool.Put(req)
 	if err != nil {
 		return nil, err

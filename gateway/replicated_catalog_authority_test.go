@@ -81,7 +81,7 @@ func TestReplicatedCatalogAttestedRouteSeedReceiptStagesAndPromotes(t *testing.T
 	if !found {
 		t.Fatal("promoted route seed is missing")
 	}
-	equal, compareErr := equalCatalogSnapshots(active, current)
+	equal, compareErr := active.equalCatalog(current)
 	if compareErr != nil || !equal {
 		t.Fatalf("promoted route seed mismatch equal=%v err=%v", equal, compareErr)
 	}
@@ -202,7 +202,7 @@ func TestReplicatedCatalogRouteSeedPersistsCertifiedReplicaReplacement(t *testin
 		t.Fatal(err)
 	}
 	active, found := state.Active()
-	equal, compareErr := equalCatalogSnapshots(active, next)
+	equal, compareErr := active.equalCatalog(next)
 	if !found || compareErr != nil || !equal {
 		t.Fatalf("certified route seed active=%v found=%v equal=%v err=%v",
 			active, found, equal, compareErr)
@@ -253,7 +253,7 @@ func TestReplicatedCatalogRouteSeedStagesNearMaximumCertifiedHead(t *testing.T) 
 		t.Fatal(err)
 	}
 	active, found := mustLoadReplicatedCatalogRouteSeedActive(t, path)
-	equal, compareErr := equalCatalogSnapshots(active, large)
+	equal, compareErr := active.equalCatalog(large)
 	if !found || compareErr != nil || !equal {
 		t.Fatalf("near-bound active found=%v equal=%v err=%v", found, equal, compareErr)
 	}
@@ -318,7 +318,7 @@ func TestReplicatedCatalogRouteSeedTrackerPersistsSameRouteBeforeHolderPublish(t
 		t.Fatalf("publish=%v terminal=%v pending=%v load=%v", err, control.TerminalError(), pending, loadErr)
 	}
 	active, found := mustLoadReplicatedCatalogRouteSeedActive(t, path)
-	equal, compareErr := equalCatalogSnapshots(active, next)
+	equal, compareErr := active.equalCatalog(next)
 	if !found || compareErr != nil || !equal {
 		t.Fatalf("active found=%v equal=%v err=%v", found, equal, compareErr)
 	}
@@ -393,7 +393,7 @@ func TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff(t *testing
 	}
 	active, activeFound := state.Active()
 	_, pendingFound := state.Pending()
-	activeEqual, activeErr := equalCatalogSnapshots(active, next)
+	activeEqual, activeErr := active.equalCatalog(next)
 	if !activeFound || pendingFound || activeErr != nil || !activeEqual {
 		t.Fatalf("completed handoff active=%v pending=%v equal=%v error=%v",
 			activeFound, pendingFound, activeEqual, activeErr)
@@ -522,7 +522,7 @@ func TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff(t *testing
 	client.state.Fence.Term++
 	client.mu.Unlock()
 	active, activeFound = mustLoadReplicatedCatalogRouteSeedActive(t, path)
-	activeEqual, activeErr = equalCatalogSnapshots(active, secondNext)
+	activeEqual, activeErr = active.equalCatalog(secondNext)
 	if !activeFound || activeErr != nil || !activeEqual ||
 		authority.holder.Current().Generation() != secondNext.Generation() {
 		t.Fatalf("second handoff active=%v found=%v equal=%v err=%v holder=%d",
@@ -2337,7 +2337,7 @@ func TestReplicatedCatalogAppliedPublicationConvergesWithConcurrentReader(t *tes
 				if installed != "same" && !errors.Is(err, ErrCatalogGenerationMismatch) {
 					t.Fatalf("different holder snapshot was accepted: %v", err)
 				}
-				equal, compareErr := equalCatalogSnapshots(authority.holder.Current(), observed)
+				equal, compareErr := authority.holder.Current().equalCatalog(observed)
 				if compareErr != nil || !equal {
 					t.Fatalf("publisher replaced the concurrently installed holder: %v", compareErr)
 				}

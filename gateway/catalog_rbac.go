@@ -56,7 +56,7 @@ type catalogRBACRef struct {
 // the snapshot was assembled from parts and inherits its predecessor's.
 var noCatalogRBAC = &catalogRBACRef{}
 
-func newCatalogRBACRef(p *persistedCatalogRBAC) (*catalogRBACRef, error) {
+func (p *persistedCatalogRBAC) newRef() (*catalogRBACRef, error) {
 	if p == nil {
 		return noCatalogRBAC, nil
 	}

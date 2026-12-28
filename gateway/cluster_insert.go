@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
-	"sync"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/rowkey"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
@@ -19,6 +18,7 @@ import (
 // maxPooledInsertBytes bounds each buffer an idle clusterInsert keeps. A
 // larger statement allocates its own and gives them up.
 const maxPooledInsertBytes = 1 << 20
+const indexEntryBytes = int(unsafe.Sizeof(vibejson.IndexEntry{}))
 
 // clusterInsert is one INSERT, with or without ON CONFLICT. It prepares every
 // row first, as PostgreSQL reads a value as its column's type before it stores
@@ -26,7 +26,7 @@ const maxPooledInsertBytes = 1 << 20
 // copies keys and documents as it stages them. AFTER actions still read the
 // documents, and each nested statement borrows its own clusterInsert.
 type clusterInsert struct {
-	keys  *rowkey.Encoder
+	keys  *pooledRowKey
 	batch int // rows to a batch
 	// refused is the error of the first row that broke NOT NULL or CHECK.
 	// The rows before it still look for duplicate keys, which come first.
@@ -49,28 +49,27 @@ type clusterInsert struct {
 	after   [1]stmt.After
 }
 
-var clusterInserts = sync.Pool{New: func() any { return &clusterInsert{table: allocClusterTable()} }}
+var clusterInserts = memlife.NewPool(func() *clusterInsert { return &clusterInsert{table: allocClusterTable()} }, nil)
 
 func (w *clusterInsert) release() {
 	if w.keys != nil {
-		releaseRowKey(w.keys)
+		rowKeyEncoders.Put(w.keys)
 	}
 	w.keys, w.refused = nil, nil
-	clear(w.docs)
-	w.docs, w.ends, w.doc, w.key = w.docs[:0], w.ends[:0], w.doc[:0], w.key[:0]
+	w.docs = memlife.ResetSlice(w.docs, maxPooledInsertBytes/24)
+	w.ends = memlife.ReuseCap(w.ends, maxPooledInsertBytes/8)
+	w.doc = memlife.ReuseBytes(w.doc, maxPooledInsertBytes)
+	w.key = memlife.ReuseBytes(w.key, maxPooledInsertBytes)
 	w.flat.Reset()
 	w.table.release(maxPooledInsertBytes)
 	w.upsert.Release(maxPooledInsertBytes)
-	clear(w.txn.tables)
-	w.txn = clusterTxn{tables: w.txn.tables[:0], names: w.txn.names[:0]}
+	w.txn = clusterTxn{
+		tables: memlife.ResetSlice(w.txn.tables, 128),
+		names:  memlife.ResetSlice(w.txn.names, 128),
+	}
 	w.update, w.effects, w.after[0] = clusterConflictUpdate{}, insertEffects{}, nil
-	if cap(w.tape)*int(unsafe.Sizeof(vibejson.IndexEntry{})) > maxPooledInsertBytes {
-		w.tape = nil
-	}
-	if cap(w.doc) <= maxPooledInsertBytes && cap(w.key) <= maxPooledInsertBytes &&
-		24*cap(w.docs) <= maxPooledInsertBytes {
-		clusterInserts.Put(w)
-	}
+	w.tape = memlife.ReuseCap(w.tape, maxPooledInsertBytes/indexEntryBytes)
+	clusterInserts.Put(w)
 }
 
 // prepareValues runs every row of VALUES through its rules. A document that

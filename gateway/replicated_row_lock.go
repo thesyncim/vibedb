@@ -4,20 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
-var replicatedRowLockBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, 256)
-		return &buf
-	},
-}
+var replicatedRowLockBufPool = memlife.NewBytePool(256, 64<<10)
 
 // RowLock executes a shard-leader Op-18 ReplicatedRowLock RPC (Acquire, Release,
 // Renew, or Verify) with automatic leader discovery and failover retry.
@@ -35,27 +30,16 @@ func (executor *ReplicatedExecutor) RowLock(
 	}
 	route.membershipStable = true
 
-	var payloadBuf []byte
-	if bufPtr, ok := replicatedRowLockBufPool.Get().(*[]byte); ok {
-		payloadBuf = (*bufPtr)[:0]
-		defer func() {
-			if cap(payloadBuf) <= 64<<10 {
-				*bufPtr = payloadBuf[:0]
-				replicatedRowLockBufPool.Put(bufPtr)
-			}
-		}()
-	}
-	payload, err := shardservice.AppendReplicatedRowLockRequest(payloadBuf, lockReq)
+	bufPtr := replicatedRowLockBufPool.Get(0)
+	defer replicatedRowLockBufPool.Put(bufPtr)
+	payload, err := shardservice.AppendReplicatedRowLockRequest(*bufPtr, lockReq)
 	if err != nil {
 		return shardservice.ReplicatedRowLockResultValue{}, shardservice.ReplicatedMemberState{}, err
 	}
-	payloadBuf = payload
+	*bufPtr = payload
 
-	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-	defer func() {
-		*req = shardservice.ReplicatedRequest{}
-		replicatedRequestPool.Put(req)
-	}()
+	req := replicatedRequestPool.Get()
+	defer replicatedRequestPool.Put(req)
 
 	isBlockingAcquire := lockReq.Action == shardservice.RowLockActionAcquire &&
 		lockReq.WaitMode == shardservice.RowLockWaitBlock
@@ -222,21 +206,19 @@ func (executor *ReplicatedExecutor) doReplicatedWithTimeout(
 	forwarded := request
 	var pooledCopy *shardservice.ReplicatedRequest
 	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
-		pooledCopy = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		pooledCopy = replicatedRequestPool.Get()
 		*pooledCopy = *request
 		pooledCopy.Authority = authority
 		forwarded = pooledCopy
 	}
 	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
 		if pooledCopy != nil {
-			*pooledCopy = shardservice.ReplicatedRequest{}
 			replicatedRequestPool.Put(pooledCopy)
 		}
 		return nil, err
 	}
 	response, err := executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
 	if pooledCopy != nil {
-		*pooledCopy = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(pooledCopy)
 	}
 	if err == nil && response != nil && response.HasState &&

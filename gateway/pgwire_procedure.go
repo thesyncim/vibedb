@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -134,11 +134,18 @@ type callOutput struct {
 	closeRows func() error
 }
 
-var callOutputs sync.Pool
+var callOutputs memlife.Pool[callOutput]
+
+func acquireCallOutput() *callOutput {
+	o := callOutputs.Get()
+	if o.closeRows == nil {
+		o.closeRows = o.release
+	}
+	return o
+}
 
 func (o *callOutput) release() error {
-	o.exec.Options = query.ExecOptions{}
-	o.exec.Result.ResetForReuse(64 << 10)
+	o.exec.ResetReadForReuse(64 << 10)
 	callOutputs.Put(o)
 	return nil
 }
@@ -153,11 +160,7 @@ func (p *postgresCall) QueryInto(ctx context.Context, args []any, rows *pgwire.B
 	if !p.ReturnsRows() {
 		return errors.New("gateway: CALL returns no rows")
 	}
-	o, _ := callOutputs.Get().(*callOutput)
-	if o == nil {
-		o = new(callOutput)
-		o.closeRows = o.release
-	}
+	o := acquireCallOutput()
 	s := p.host.postgresSession
 	o.exec.Options = query.ExecOptions{Clock: s.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions()}
 	if _, err := p.execute(ctx, args, &o.exec); err != nil {

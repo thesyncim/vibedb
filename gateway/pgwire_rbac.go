@@ -57,7 +57,7 @@ func newClusterRBACManager(store driver.RBACStore) *clusterRBACManager {
 // newCatalogRBACManager follows the role catalog the replicated catalog
 // head publishes. The catalog group is the single authority: there is no
 // local copy to drift from it.
-func newCatalogRBACManager(b *PostgreSQLBackend) *clusterRBACManager {
+func (b *PostgreSQLBackend) newCatalogRBACManager() *clusterRBACManager {
 	m := &clusterRBACManager{
 		catalog: b,
 		now:     func() time.Time { return time.Now().UTC() },
@@ -73,7 +73,7 @@ func (b *PostgreSQLBackend) rbacManager() *clusterRBACManager {
 	}
 	b.rbacOnce.Do(func() {
 		if b.extensionCatalog != nil && b.Executor != nil && b.Executor.catalog != nil {
-			b.rbac = newCatalogRBACManager(b)
+			b.rbac = b.newCatalogRBACManager()
 			return
 		}
 		b.rbac = newClusterRBACManager(b.RBACStore)

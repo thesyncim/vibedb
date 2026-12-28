@@ -135,7 +135,7 @@ func benchmarkGatewayTransition(b *testing.B, binding, body string) {
 		}
 		var state *driver.TransitionAggregates
 		if aggregate {
-			state = borrowTransitionAggregates()
+			state = transitionAggregatesPool.Get()
 		}
 		for i, doc := range docs {
 			var old []byte
@@ -150,7 +150,7 @@ func benchmarkGatewayTransition(b *testing.B, binding, body string) {
 			b.Fatal(err)
 		}
 		if state != nil {
-			releaseTransitionAggregates(state)
+			transitionAggregatesPool.Put(state)
 		}
 		if session.IsClean() {
 			b.Fatal("no audit staged")

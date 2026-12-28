@@ -134,7 +134,7 @@ func (s *ReplicatedShardParticipantStore) RecordLockedPreimage(groupID uint64, t
 	}
 	reads := g.txnReads[txnID]
 	if reads == nil {
-		reads = acquireTxnReadLog()
+		reads = txnReadLogPool.Get()
 		reads.scratchDir = g.scratchDir
 		g.txnReads[txnID] = reads
 		if len(g.txnReads) > g.txnReadsHighWater {

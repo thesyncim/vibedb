@@ -838,7 +838,7 @@ func TestTxDDLClusterMultiTableAtomicAdditionBatch(t *testing.T) {
 	add1 := makeAddition("dist_batch_a", "batch_tbl_a", 0x41)
 	add2 := makeAddition("dist_batch_b", "batch_tbl_b", 0x42)
 
-	next, err := BuildReplicatedTableAdditionBatch(current, []*Snapshot{add1, add2})
+	next, err := current.BuildReplicatedTableAdditionBatch([]*Snapshot{add1, add2})
 	if err != nil {
 		t.Fatalf("BuildReplicatedTableAdditionBatch: %v", err)
 	}

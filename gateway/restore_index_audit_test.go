@@ -82,7 +82,7 @@ func (image restoreAuditImage) clone() restoreAuditImage {
 
 func auditRestoreImage(t *testing.T, snapshot *Snapshot, image restoreAuditImage, globals map[string]bool) error {
 	t.Helper()
-	audit, err := newRestoreIndexAuditor(snapshot, image.groups)
+	audit, err := snapshot.newRestoreIndexAuditor(image.groups)
 	if err != nil {
 		return err
 	}

@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"context"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -153,7 +153,7 @@ func (e *distributedTriggerEmitter) FireStatement(ctx context.Context, c *driver
 		return err
 	}
 	if !after && c.HasTransitionAggregates(event) {
-		e.frames[slot] = borrowTransitionAggregates()
+		e.frames[slot] = transitionAggregatesPool.Get()
 	}
 	return nil
 }
@@ -163,20 +163,14 @@ func (e *distributedTriggerEmitter) FireRow(ctx context.Context, c *driver.Clust
 	return e.session.observeAfterTriggerImages(ctx, e.snap, c, doc, old, event, e.frames[slot])
 }
 
-var distributedTriggerEmitters sync.Pool
-
-func newDistributedTriggerEmitter() *distributedTriggerEmitter {
-	e := new(distributedTriggerEmitter)
-	e.emit = func(insert *sqlast.Statement, text string, args []any) error {
-		return e.session.emitTriggerInsert(e.ctx, e.snap, insert, text, args)
-	}
-	return e
-}
+var distributedTriggerEmitters memlife.Pool[distributedTriggerEmitter]
 
 func (s *DistributedTxSession) borrowTriggerEmitter(ctx context.Context, snap *Snapshot) *distributedTriggerEmitter {
-	e, _ := distributedTriggerEmitters.Get().(*distributedTriggerEmitter)
-	if e == nil {
-		e = newDistributedTriggerEmitter()
+	e := distributedTriggerEmitters.Get()
+	if e.emit == nil {
+		e.emit = func(insert *sqlast.Statement, text string, args []any) error {
+			return e.session.emitTriggerInsert(e.ctx, e.snap, insert, text, args)
+		}
 	}
 	e.session, e.ctx, e.snap = s, ctx, snap
 	return e
@@ -185,7 +179,7 @@ func (s *DistributedTxSession) borrowTriggerEmitter(ctx context.Context, snap *S
 func (e *distributedTriggerEmitter) release() {
 	for i, frame := range e.frames {
 		if frame != nil {
-			releaseTransitionAggregates(frame)
+			transitionAggregatesPool.Put(frame)
 			e.frames[i] = nil
 		}
 	}

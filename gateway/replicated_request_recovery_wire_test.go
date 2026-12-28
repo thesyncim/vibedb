@@ -114,7 +114,7 @@ func TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin(t *testing.T) {
 	ledger := newRecoveryTypedLedger(16)
 	topology := durableFaultTopology(t, targets)
 	pins := new(replayPinRecorder)
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

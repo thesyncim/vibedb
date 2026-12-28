@@ -190,7 +190,7 @@ func newRouteStepFixture(t *testing.T, pins DurableRequestExecutionPinAuthority)
 		t.Fatalf("ledger directory generation %d, catalog %d", topology.Current().Generation, before.Generation())
 	}
 	ledger := new(typedServiceLedger)
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

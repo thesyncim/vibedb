@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"strconv"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
 
@@ -94,7 +94,7 @@ var (
 )
 
 // newClusterTable opens table in session's transaction.
-func newClusterTable(session *DistributedTxSession, snap *Snapshot, table string) (*clusterTable, error) {
+func (session *DistributedTxSession) newClusterTable(snap *Snapshot, table string) (*clusterTable, error) {
 	indexes, err := snap.compileTableGlobalIndexes(table)
 	if err != nil {
 		return nil, err
@@ -135,33 +135,46 @@ func (t *clusterTable) reset(session *DistributedTxSession, snap *Snapshot, tabl
 // release drops t's transaction, catalog and rows, and any buffer grown past
 // maxBytes, so a pooled table holds only small scratch.
 func (t *clusterTable) release(maxBytes int) {
-	t.txn, t.manifest = nil, nil
+	t.txn, t.manifest, t.getCtx, t.scanCtx = nil, nil, nil, nil
+	t.distribution = ""
+	t.prefix = memlife.ReuseBytes(t.prefix, maxBytes)
+	t.routeKey = memlife.ReuseBytes(t.routeKey, maxBytes)
+	t.scanPrefix = memlife.ReuseBytes(t.scanPrefix, maxBytes)
+	t.rowEnds = memlife.ReuseCap(t.rowEnds, maxBytes/8)
+	t.slots = memlife.ReuseCap(t.slots, maxBytes/8)
+	t.active, t.unread, t.nextPut = 0, 0, 0
 	if len(t.indexes) != 0 {
 		t.indexScratch = GlobalIndexWorkspace{}
 	}
 	t.session, t.name, t.indexes = nil, "", nil
 	t.claims.Release(maxBytes)
 	t.releaseProbe(maxBytes)
-	clear(t.routed)
-	clear(t.shards)
-	t.routed, t.shards = t.routed[:0], t.shards[:0]
-	if cap(t.rowArena) > maxBytes {
-		t.rowArena = nil
+	t.routed = memlife.ResetSlice(t.routed, 1024)
+	t.shards = memlife.ResetSlice(t.shards[:cap(t.shards)], 1024)
+	t.rowArena = memlife.ReuseBytes(t.rowArena, maxBytes)
+	if cap(t.groups) > 256 {
+		t.groups = nil
 	}
 	for i := range t.groups {
 		g := &t.groups[i]
-		if len(g.keys) == 0 {
-			continue
-		}
-		clear(g.keys)
-		g.idx, g.keys = g.idx[:0], g.keys[:0]
+		g.keys = memlife.ResetSlice(g.keys[:cap(g.keys)], maxBytes/24)
+		g.idx = memlife.ReuseCap(g.idx, maxBytes/8)
 		g.docs, g.found, g.err = nil, nil, nil
-		if cap(g.keys)*24 > maxBytes {
-			*g = clusterGetGroup{}
-			continue
-		}
 		g.scratch.Clear()
+		g.scratch.Reset()
 	}
+	if cap(t.shardScans) > 256 {
+		t.shardScans = nil
+	}
+	t.liveScans = memlife.ReuseCap(t.liveScans, 256)
+	if t.scan.batch.Cap() > maxBytes {
+		t.scan.batch = tableaccess.RowBatch{}
+	}
+}
+
+func (t *clusterTable) resetForPool() bool {
+	t.release(maxPooledInsertBytes)
+	return true
 }
 
 // tableShards returns every shard of the table, in manifest order.
@@ -364,6 +377,7 @@ func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, push *ta
 	defer func() {
 		t.scanCtx, t.scan.push = nil, nil
 		for i := range scans {
+			scans[i].cursor.Reset()
 			scans[i].release()
 		}
 	}()
@@ -432,6 +446,8 @@ type clusterShardScan struct {
 func (sc *clusterShardScan) release() {
 	sc.keys, sc.docs, sc.found = nil, nil, nil
 	sc.scratch.Clear()
+	sc.scratch.Reset()
+	sc.err = nil
 }
 
 // fetchShard reads live shard slot i's next non-empty page, or marks it done.
@@ -482,7 +498,8 @@ func (s *DistributedTxSession) scanTable(
 	push *tableaccess.Pushdown,
 	fn func(group uint64, shard int, b *tableaccess.RowBatch) error,
 ) error {
-	t := scanTablePool.Get().(*clusterTable)
+	t := scanTablePool.Get()
+	defer scanTablePool.Put(t)
 	shards, err := snap.tableShardsInto(table, t.shards[:0])
 	if err != nil {
 		return err
@@ -492,19 +509,12 @@ func (s *DistributedTxSession) scanTable(
 	err = t.Scan(ctx, tableaccess.Span{}, push, 0, func(b *tableaccess.RowBatch) error {
 		return fn(t.shards[t.scanShard].groupID, t.scanShard, b)
 	})
-	// Scan has dropped every borrowed row, and a scan fn started took its own
-	// table, so only capacity is kept.
-	t.txn = nil
-	clear(t.shards)
-	scanTablePool.Put(t)
 	return err
 }
 
 // scanTablePool holds scanTable's page buffers between statements: a scan
 // holds a page per shard, which is too much to grow anew for each one.
-var scanTablePool = sync.Pool{New: func() any {
-	return allocClusterTable()
-}}
+var scanTablePool = memlife.NewPool(allocClusterTable, (*clusterTable).resetForPool)
 
 func stopped(err error) error {
 	if err == tableaccess.ErrStop {
@@ -829,7 +839,7 @@ func (x *clusterTxn) open(table string) (*clusterTable, error) {
 			return x.tables[i], nil
 		}
 	}
-	t, err := newClusterTable(x.session, x.snap, table)
+	t, err := x.session.newClusterTable(x.snap, table)
 	if err != nil {
 		return nil, err
 	}

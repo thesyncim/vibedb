@@ -46,7 +46,7 @@ func tableRetirementFixture(t *testing.T) (*Snapshot, replicatedTableRetirement)
 
 func TestReplicatedTableRetirementIsExactBoundedCatalogTransition(t *testing.T) {
 	current, retirement := tableRetirementFixture(t)
-	target, err := buildReplicatedTableRetirementTarget(current, retirement)
+	target, err := current.buildTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestReplicatedTableRetirementIsExactBoundedCatalogTransition(t *testing.T) 
 	if err != nil || opened.tableRetirement == nil || *opened.tableRetirement != retirement {
 		t.Fatalf("open retirement=%+v err=%v", opened, err)
 	}
-	cleanup, err := buildReplicatedTableRetirementCleanupTarget(opened)
+	cleanup, err := opened.buildTableRetirementCleanupTarget()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestReplicatedTableRetirementIsExactBoundedCatalogTransition(t *testing.T) 
 
 func TestReplicatedTableRetirementRejectsUncertifiedOrDivergentRemoval(t *testing.T) {
 	current, retirement := tableRetirementFixture(t)
-	target, err := buildReplicatedTableRetirementTarget(current, retirement)
+	target, err := current.buildTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestReplicatedTableRetirementRejectsUncertifiedOrDivergentRemoval(t *testin
 	if _, err := current.advanceCatalogState(target); !errors.Is(err, ErrInvalidCatalog) {
 		t.Fatalf("uncertified removal err=%v", err)
 	}
-	target, err = buildReplicatedTableRetirementTarget(current, retirement)
+	target, err = current.buildTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestReplicatedTableRetirementRejectsUncertifiedOrDivergentRemoval(t *testin
 
 func TestReplicatedTableRetirementBlocksUnrelatedCatalogChangeUntilCleanup(t *testing.T) {
 	current, retirement := tableRetirementFixture(t)
-	retired, err := buildReplicatedTableRetirementTarget(current, retirement)
+	retired, err := current.buildTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestReplicatedTableRetirementBlocksUnrelatedCatalogChangeUntilCleanup(t *te
 
 func TestReplicatedTableRetirementTreatsStaleProvisionRegistrationAsRetired(t *testing.T) {
 	current, retirement := tableRetirementFixture(t)
-	retired, err := buildReplicatedTableRetirementTarget(current, retirement)
+	retired, err := current.buildTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}

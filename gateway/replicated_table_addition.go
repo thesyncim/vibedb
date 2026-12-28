@@ -172,7 +172,7 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 // generation cut (current.generation + 1). All additions are validated together
 // so multi-table transactional CREATE TABLE commits publish atomically with zero
 // partial visibility.
-func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot) (*Snapshot, error) {
+func (current *Snapshot) BuildReplicatedTableAdditionBatch(additions []*Snapshot) (*Snapshot, error) {
 	if current == nil || len(additions) == 0 || current.generation == math.MaxUint64 {
 		return nil, &CatalogError{Reason: "table addition batch requires a live catalog and at least one provisioned RF3 table"}
 	}
@@ -495,7 +495,7 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 	if expectedCatalogGen != 0 && current.generation != expectedCatalogGen {
 		return fmt.Errorf("%w: catalog generation advanced from %d to %d", driver.ErrTransactionConflict, expectedCatalogGen, current.generation)
 	}
-	next, err := BuildReplicatedTableAdditionBatch(current, additions)
+	next, err := current.BuildReplicatedTableAdditionBatch(additions)
 	if err != nil {
 		// Normal multi-table registration rejects existing distributions.
 		// A promotion may resume only a fully published batch.

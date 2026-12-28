@@ -2,11 +2,11 @@ package gateway
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -293,11 +293,7 @@ func doRemoteReplicatedCall(
 	return doRemoteReplicatedCallMeasured(ctx, client, endpoint, call, nil)
 }
 
-var replicatedRequestPool = sync.Pool{
-	New: func() any {
-		return &shardservice.ReplicatedRequest{}
-	},
-}
+var replicatedRequestPool = memlife.NewPool(nil, clearPooled[shardservice.ReplicatedRequest])
 
 func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundTripper, endpoint ReplicatedEndpoint, call *shardservice.ReplicatedCall, stats *ReplicatedNodeClient) (*shardservice.ReplicatedReply, error) {
 	if client == nil || ctx == nil || call == nil {
@@ -319,9 +315,8 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 			return nil, err
 		}
 	} else if isAuthClient {
-		request = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		request = replicatedRequestPool.Get()
 		if err := semanticCallToWireIntoBuf(call, request, nil); err != nil {
-			*request = shardservice.ReplicatedRequest{}
 			replicatedRequestPool.Put(request)
 			return nil, err
 		}
@@ -350,7 +345,6 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 	if hasStmtCtx {
 		*request = shardservice.ReplicatedRequest{}
 	} else if isAuthClient {
-		*request = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(request)
 	}
 	if err != nil {

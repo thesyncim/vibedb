@@ -224,7 +224,7 @@ func (tracker *replicatedCatalogRouteSeedTracker) observe(
 		if tracker.active == receipt.snapshot {
 			return nil
 		}
-		equal, err := equalCatalogSnapshots(tracker.active, receipt.snapshot)
+		equal, err := tracker.active.equalCatalog(receipt.snapshot)
 		if err != nil || !equal {
 			return tracker.terminateLocked(errors.Join(err, ErrReplicatedCatalogConflict))
 		}
@@ -254,7 +254,7 @@ func (tracker *replicatedCatalogRouteSeedTracker) observe(
 	if !found {
 		return tracker.terminateLocked(ErrReplicatedCatalogConflict)
 	}
-	equal, compareErr := equalCatalogSnapshots(pending, receipt.snapshot)
+	equal, compareErr := pending.equalCatalog(receipt.snapshot)
 	if compareErr != nil || !equal {
 		return tracker.terminateLocked(errors.Join(compareErr, ErrReplicatedCatalogConflict))
 	}
@@ -332,7 +332,7 @@ func (tracker *replicatedCatalogRouteSeedTracker) promotePending(
 	if !found || pending == nil {
 		return tracker.terminateLocked(ErrReplicatedCatalogConflict)
 	}
-	equal, err := equalCatalogSnapshots(pending, receipt.snapshot)
+	equal, err := pending.equalCatalog(receipt.snapshot)
 	if err != nil || !equal {
 		return tracker.terminateLocked(errors.Join(err, ErrReplicatedCatalogConflict))
 	}
@@ -490,9 +490,7 @@ func (authority *ReplicatedCatalogAuthority) observeCatalogReceiptLocked(
 		nextSession.retryHome != authority.session.retryHome {
 		return errors.Join(err, ErrNativeSession)
 	}
-	bootstrapEqual, bootstrapErr := equalCatalogSnapshots(
-		nextSession.catalogBootstrap, receipt.snapshot,
-	)
+	bootstrapEqual, bootstrapErr := nextSession.catalogBootstrap.equalCatalog(receipt.snapshot)
 	if bootstrapErr != nil || !bootstrapEqual {
 		return errors.Join(bootstrapErr, ErrNativeSession)
 	}
@@ -698,7 +696,7 @@ func LoadReplicatedCatalogRouteSeed(path string) (ReplicatedCatalogRouteSeedStat
 	if active.Generation() == state.pendingExpected {
 		return state, nil
 	}
-	equal, compareErr := equalCatalogSnapshots(active, pending)
+	equal, compareErr := active.equalCatalog(pending)
 	if compareErr != nil || !equal || active.Generation() != pending.Generation() {
 		return ReplicatedCatalogRouteSeedState{}, errors.Join(compareErr, ErrReplicatedCatalogConflict)
 	}
@@ -749,7 +747,7 @@ func (authority *ReplicatedCatalogAuthority) StageReplicatedCatalogRouteSeedAfte
 		if !found || current.Generation() != expectedGeneration {
 			return ErrCatalogGenerationMismatch
 		}
-		equal, compareErr := equalCatalogSnapshots(current, certified)
+		equal, compareErr := current.equalCatalog(certified)
 		if compareErr != nil || !equal {
 			return errors.Join(compareErr, ErrReplicatedCatalogConflict)
 		}
@@ -911,7 +909,7 @@ func stageReplicatedCatalogRouteSeedAfter(
 			os.SameFile(currentEntry, lockInfo)) || os.SameFile(pendingEntry, lockInfo) {
 			return ErrReplicatedCatalogConflict
 		}
-		equal, compareErr := equalCatalogSnapshots(pending, next)
+		equal, compareErr := pending.equalCatalog(next)
 		if compareErr == nil && equal && bytes.Equal(pendingRaw, candidateRaw) {
 			return nil
 		}
@@ -932,7 +930,7 @@ func stageReplicatedCatalogRouteSeedAfter(
 		case next.Generation() < current.Generation():
 			return ErrStaleGeneration
 		case next.Generation() == current.Generation():
-			equal, compareErr := equalCatalogSnapshots(current, next)
+			equal, compareErr := current.equalCatalog(next)
 			if compareErr != nil || !equal {
 				return errors.Join(compareErr, ErrReplicatedCatalogConflict)
 			}
@@ -1015,7 +1013,7 @@ func promoteReplicatedCatalogRouteSeed(
 		return ErrReplicatedCatalogConflict
 	}
 	if currentErr == nil && current.Generation() != expectedGeneration {
-		equal, compareErr := equalCatalogSnapshots(current, pending)
+		equal, compareErr := current.equalCatalog(pending)
 		if compareErr != nil || !equal || current.Generation() != pending.Generation() {
 			return errors.Join(compareErr, ErrReplicatedCatalogConflict)
 		}
@@ -1209,7 +1207,7 @@ func appendDurableCatalogSnapshot(dst []byte, snapshot *Snapshot) ([]byte, error
 	return dst, nil
 }
 
-func equalCatalogSnapshots(left, right *Snapshot) (bool, error) {
+func (left *Snapshot) equalCatalog(right *Snapshot) (bool, error) {
 	leftRaw, leftErr := AppendSnapshotDocument(nil, left)
 	rightRaw, rightErr := AppendSnapshotDocument(nil, right)
 	if leftErr != nil || rightErr != nil {

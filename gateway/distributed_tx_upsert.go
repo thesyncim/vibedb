@@ -5,7 +5,6 @@ import (
 	"context"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -21,7 +20,7 @@ type clusterConflictUpdate struct {
 	maxDocBytes int
 	constraints *driver.ClusterTableConstraints
 	env         driver.ExprEnv
-	keys        *rowkey.Encoder
+	keys        *pooledRowKey
 }
 
 func (u *clusterConflictUpdate) Update(_ context.Context, dst, old, excluded []byte) ([]byte, int, bool, error) {

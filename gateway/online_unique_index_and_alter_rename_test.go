@@ -528,7 +528,7 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 	}
 
 	// Stage 3a: Clean abort transition on IndexBuilding removes descriptor + placement + profile.
-	abortedSnap, err := BuildGlobalIndexAbortTransition(stage1Snap, "messages", "uq_email")
+	abortedSnap, err := stage1Snap.BuildGlobalIndexAbortTransition("messages", "uq_email")
 	if err != nil {
 		t.Fatalf("BuildGlobalIndexAbortTransition: %v", err)
 	}

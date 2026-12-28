@@ -47,15 +47,13 @@ func TestDurableSQLGatewaySharedTypedLedgerRecoversLostTerminalAndAck(t *testing
 		faultAck: true, faultGC: true,
 	}
 	targets := durableFaultTargets(t)
-	serviceA, err := newDurableRequestService(
-		durableFaultTopology(t, targets), shared,
+	serviceA, err := durableFaultTopology(t, targets).newService(shared,
 		typedServiceRunnerStop{}, new(typedServicePinStop),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serviceB, err := newDurableRequestService(
-		durableFaultTopology(t, targets), shared,
+	serviceB, err := durableFaultTopology(t, targets).newService(shared,
 		typedServiceRunnerStop{}, new(typedServicePinStop),
 	)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -301,7 +302,10 @@ const maxClientFreeLists = 64
 // clientCancelChanPool caches unclosed cancellation-wait channels across
 // healthy RPCs. A channel is returned only when context.AfterFunc's stop
 // reports true, guaranteeing the callback will never run or close it.
-var clientCancelChanPool = sync.Pool{New: func() any { return make(chan struct{}) }}
+var clientCancelChanPool = memlife.NewPool(func() *chan struct{} {
+	ch := make(chan struct{})
+	return &ch
+}, nil)
 
 // NewClient returns a client with the default bounded connection pool. A nil
 // dial selects TCP, so a production caller passes nil and a test may pass a
@@ -682,10 +686,10 @@ func roundTrip(ctx context.Context, conn net.Conn, req *shardservice.ShardReques
 	// round-trip pays nothing after it returns. A context that can never be
 	// done needs no trip arm at all.
 	if ctx.Done() != nil {
-		callbackDone := clientCancelChanPool.Get().(chan struct{})
+		callbackDone := clientCancelChanPool.Get()
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(tripped)
-			close(callbackDone)
+			close(*callbackDone)
 		})
 		defer func() {
 			// If the callback won the race with the fast path, wait until it has
@@ -695,7 +699,7 @@ func roundTrip(ctx context.Context, conn net.Conn, req *shardservice.ShardReques
 				clientCancelChanPool.Put(callbackDone)
 				return
 			}
-			<-callbackDone
+			<-*callbackDone
 		}()
 	}
 
@@ -751,17 +755,17 @@ func roundTripBatches(
 
 	// Same uncancellable-context fast path as RoundTrip above.
 	if ctx.Done() != nil {
-		callbackDone := clientCancelChanPool.Get().(chan struct{})
+		callbackDone := clientCancelChanPool.Get()
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(tripped)
-			close(callbackDone)
+			close(*callbackDone)
 		})
 		defer func() {
 			if stop() {
 				clientCancelChanPool.Put(callbackDone)
 				return
 			}
-			<-callbackDone
+			<-*callbackDone
 		}()
 	}
 

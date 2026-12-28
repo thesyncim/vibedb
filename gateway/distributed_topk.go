@@ -3,9 +3,9 @@ package gateway
 import (
 	"math"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -121,27 +121,26 @@ type DistributedTopKScratch struct {
 	shardCols [][][]queryengine.Cell
 	outCols   [][]queryengine.Cell
 	order     []OrderKey
-	keyCol0   []queryengine.Cell
 	// Fast-path flag when len(order) == 1 (resolved once per merge).
 	singleKey  bool
 	singleCol  int
 	singleDesc bool
 }
 
-var distributedTopKPool = sync.Pool{
-	New: func() any { return new(DistributedTopKScratch) },
-}
+const (
+	maxPooledMergeShards  = 1024
+	maxPooledMergeColumns = 256
+	maxPooledMergeRows    = 64 << 10
+)
 
-func acquireDistributedTopKScratch() *DistributedTopKScratch {
-	return distributedTopKPool.Get().(*DistributedTopKScratch)
-}
+var distributedTopKPool = memlife.NewPool(nil, (*DistributedTopKScratch).resetForPool)
 
-func (sc *DistributedTopKScratch) returnToPool() {
-	if sc == nil {
-		return
-	}
+func (sc *DistributedTopKScratch) resetForPool() bool {
+	// The returned rows own all materialized cells. Keep only the outer
+	// column slots so a later merge cannot overwrite a live result.
+	sc.outCols = memlife.ResetSlice(sc.outCols[:cap(sc.outCols)], maxPooledMergeColumns)
 	sc.Release()
-	distributedTopKPool.Put(sc)
+	return true
 }
 
 // Release drops borrowed references to shard cell slices while keeping backing
@@ -150,15 +149,11 @@ func (sc *DistributedTopKScratch) Release() {
 	if sc == nil {
 		return
 	}
-	for i := range sc.shardCols {
-		clear(sc.shardCols[i])
-		sc.shardCols[i] = sc.shardCols[i][:0]
-	}
-	sc.shardCols = sc.shardCols[:0]
-	sc.keyCol0 = nil
-	sc.losers = sc.losers[:0]
-	sc.runs = sc.runs[:0]
-	sc.picks = sc.picks[:0]
+	sc.shardCols = resetMergeColumns(sc.shardCols)
+	sc.losers = memlife.ReuseCap(sc.losers, 2*maxPooledMergeShards)
+	sc.runs = memlife.ReuseCap(sc.runs, maxPooledMergeShards)
+	sc.headVals = memlife.ReuseCap(sc.headVals, maxPooledMergeShards)
+	sc.picks = memlife.ReuseCap(sc.picks, maxPooledMergeRows)
 	sc.order = nil
 }
 
@@ -259,8 +254,8 @@ func MergeDistributedTopKInto(
 	}
 
 	if sc == nil {
-		sc = acquireDistributedTopKScratch()
-		defer sc.returnToPool()
+		sc = distributedTopKPool.Get()
+		defer distributedTopKPool.Put(sc)
 	}
 
 	k := len(results)
@@ -281,13 +276,14 @@ func MergeDistributedTopKInto(
 	}
 
 	want := to - from
+	if dst.Len() != want || dst.Columns() != ncols {
+		*dst = colwire.Rows{}
+	}
 	// Single non-empty shard fast path: direct window slice copy (no tree).
 	if nonEmpty == 1 {
 		srcCols := sc.shardCols[onlyRun]
-		sc.outCols = slices.Grow(sc.outCols[:0], ncols)[:ncols]
 		for c := range ncols {
-			sc.outCols[c] = srcCols[c][from:to]
-			dst.SetColumn(c, sc.outCols[c])
+			dst.SetColumn(c, srcCols[c][from:to:to])
 		}
 		return columns, nil
 	}
@@ -467,7 +463,7 @@ materialize:
 			col[i] = sc.shardCols[pk.shard][c][pk.row]
 		}
 		sc.outCols[c] = col
-		dst.SetColumn(c, col)
+		dst.SetColumn(c, col[:len(col):len(col)])
 	}
 	return columns, nil
 }

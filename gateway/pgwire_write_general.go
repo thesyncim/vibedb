@@ -20,7 +20,7 @@ func extractInsertSelectSource(text string, insert *sqlast.InsertStmt) (string, 
 		end = insert.OnConflictPos
 	}
 	if insert.Returning != nil {
-		if retIdx := findTopLevelKeyword(strings.ToUpper(text[insert.SourcePos:end]), "RETURNING"); retIdx >= 0 {
+		if retIdx := findTopLevelKeyword(text[insert.SourcePos:end], "RETURNING"); retIdx >= 0 {
 			end = insert.SourcePos + retIdx
 		}
 	}
@@ -109,15 +109,15 @@ func pointerToSQLPath(pointer string) (string, error) {
 	return b.String(), nil
 }
 
-func findTopLevelKeyword(upper, kw string) int {
+func findTopLevelKeyword(text, kw string) int {
 	depth := 0
 	inSingle := false
 	inDouble := false
-	for i := 0; i < len(upper); i++ {
-		c := upper[i]
+	for i := 0; i < len(text); i++ {
+		c := text[i]
 		if inSingle {
 			if c == '\'' {
-				if i+1 < len(upper) && upper[i+1] == '\'' {
+				if i+1 < len(text) && text[i+1] == '\'' {
 					i++
 				} else {
 					inSingle = false
@@ -127,7 +127,7 @@ func findTopLevelKeyword(upper, kw string) int {
 		}
 		if inDouble {
 			if c == '"' {
-				if i+1 < len(upper) && upper[i+1] == '"' {
+				if i+1 < len(text) && text[i+1] == '"' {
 					i++
 				} else {
 					inDouble = false
@@ -137,20 +137,20 @@ func findTopLevelKeyword(upper, kw string) int {
 		}
 		switch c {
 		case '-':
-			if i+1 < len(upper) && upper[i+1] == '-' {
+			if i+1 < len(text) && text[i+1] == '-' {
 				i += 2
-				for i < len(upper) && upper[i] != '\n' {
+				for i < len(text) && text[i] != '\n' {
 					i++
 				}
 				continue
 			}
 		case '/':
-			if i+1 < len(upper) && upper[i+1] == '*' {
+			if i+1 < len(text) && text[i+1] == '*' {
 				i += 2
-				for i+1 < len(upper) && !(upper[i] == '*' && upper[i+1] == '/') {
+				for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
 					i++
 				}
-				if i+1 < len(upper) {
+				if i+1 < len(text) {
 					i++
 				}
 				continue
@@ -166,9 +166,9 @@ func findTopLevelKeyword(upper, kw string) int {
 				depth--
 			}
 		default:
-			if depth == 0 && i+len(kw) <= len(upper) && upper[i:i+len(kw)] == kw {
-				beforeOK := i == 0 || !isIdentByte(upper[i-1])
-				afterOK := i+len(kw) == len(upper) || !isIdentByte(upper[i+len(kw)])
+			if depth == 0 && i+len(kw) <= len(text) && eqFoldASCII(text[i:i+len(kw)], kw) {
+				beforeOK := i == 0 || !isIdentByte(text[i-1])
+				afterOK := i+len(kw) == len(text) || !isIdentByte(text[i+len(kw)])
 				if beforeOK && afterOK {
 					return i
 				}

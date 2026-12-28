@@ -54,7 +54,7 @@ func TestLedgerHandoffAdmission(t *testing.T) {
 			return tr.next, nil
 		}
 		ledger := &handoffLedger{ambiguous: ambiguous}
-		svc, err := newDurableRequestService(holder, ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
+		svc, err := holder.newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -154,8 +154,8 @@ func (r *DistExplainReport) FormatInto(dst []byte) []byte {
 	return dst
 }
 
-// distSortBefore reports whether a strictly precedes b under (desc, Key ASC, NULLS LAST).
-func distSortBefore(a, b *DistRow, desc bool) bool {
+// sortBefore reports whether a strictly precedes b under (desc, Key ASC, NULLS LAST).
+func (a *DistRow) sortBefore(b *DistRow, desc bool) bool {
 	if a.NullSort != b.NullSort {
 		return !a.NullSort
 	}
@@ -169,10 +169,10 @@ func distSortBefore(a, b *DistRow, desc bool) bool {
 }
 
 func distCompareRows(a, b DistRow, desc bool) int {
-	if distSortBefore(&a, &b, desc) {
+	if a.sortBefore(&b, desc) {
 		return -1
 	}
-	if distSortBefore(&b, &a, desc) {
+	if b.sortBefore(&a, desc) {
 		return 1
 	}
 	return 0
@@ -216,14 +216,8 @@ func mergeDistributedTopKOwned(
 	offset, limit int,
 	hasLimit bool,
 ) ([]shardservice.Column, colwire.Rows, error) {
-	sc := acquireDistributedTopKScratch()
 	var out colwire.Rows
-	cols, err := MergeDistributedTopKInto(&out, results, order, offset, limit, hasLimit, sc)
-	// Detach materialized output slices from pooled scratch so Result.Rows owns
-	// them safely under concurrent execution while all tree state stays pooled.
-	clear(sc.outCols)
-	sc.outCols = sc.outCols[:0]
-	sc.returnToPool()
+	cols, err := MergeDistributedTopKInto(&out, results, order, offset, limit, hasLimit, nil)
 	return cols, out, err
 }
 
@@ -473,7 +467,7 @@ func (m *DistTopKMerge) slotWins(a, b int, desc bool) bool {
 	if ea {
 		return a < b
 	}
-	return distSortBefore(&m.curRow[a], &m.curRow[b], desc)
+	return m.curRow[a].sortBefore(&m.curRow[b], desc)
 }
 
 func (m *DistTopKMerge) buildLoserTree(k int, desc bool) {

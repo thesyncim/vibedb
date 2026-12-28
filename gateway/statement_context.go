@@ -2,31 +2,17 @@ package gateway
 
 import (
 	"context"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
 var noopCancel context.CancelFunc = func() {}
-
-// sameContext compares two context.Context values without panicking when
-// either dynamic type is non-comparable (e.g. a struct containing a slice).
-func sameContext(a, b context.Context) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	ta := reflect.TypeOf(a)
-	tb := reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
-		return false
-	}
-	return a == b
-}
 
 // statementContextOf returns the statement context that owns ctx when ctx is
 // a statement context or one of its pushed attempt contexts.
@@ -112,7 +98,7 @@ type statementContext struct {
 	stopParent     func() bool
 
 	parent        context.Context
-	watchedParent context.Context
+	watchedDone   <-chan struct{}
 	authCtx       context.Context
 	authAuthority serviceauthz.Authority
 	hasAttempt    bool
@@ -211,21 +197,24 @@ func (c *statementContext) arm(
 	} else if cancelFlag != nil && cancelFlag.Canceled() {
 		c.cancelLocked(context.Canceled)
 	}
-	needWatch := !c.canceled && parent.Done() != nil
+	done := parent.Done()
+	needWatch := !c.canceled && done != nil
 	c.mu.Unlock()
 
 	if needWatch {
-		if !sameContext(c.watchedParent, parent) {
+		// Wrappers may be non-comparable or share cancellation. The callback
+		// checks the current parent for the cause, so only Done identifies the watch.
+		if c.watchedDone != done {
 			if c.stopParent != nil {
 				c.stopParent()
 			}
-			c.watchedParent = parent
+			c.watchedDone = done
 			c.stopParent = context.AfterFunc(parent, c.cancelParentFn)
 		}
-	} else if c.stopParent != nil && parent.Done() == nil {
+	} else if c.stopParent != nil && done == nil {
 		c.stopParent()
 		c.stopParent = nil
-		c.watchedParent = nil
+		c.watchedDone = nil
 	}
 	return c, nil
 }
@@ -250,7 +239,11 @@ func (c *statementContext) disarm() *statementContext {
 	c.hasDeadline = false
 	c.deadline = time.Time{}
 	c.parent = nil
-	if ws := c.ws; ws != nil {
+	if ws := c.ws; ws != nil && !rpcBusy {
+		ws.bindScratch.resetForPool()
+		ws.argsBuf = memlife.ResetSlice(ws.argsBuf, 1024)
+		ws.numArgsBuf = memlife.ResetSlice(ws.numArgsBuf, 1024)
+		ws.strArgsBuf = memlife.ResetSlice(ws.strArgsBuf, 1024)
 		if cap(ws.rpcPayload) > 64<<10 {
 			ws.rpcPayload = nil
 		}
@@ -273,7 +266,7 @@ func (c *statementContext) retire(rpcBusy bool) *statementContext {
 	if c.stopParent != nil {
 		c.stopParent()
 		c.stopParent = nil
-		c.watchedParent = nil
+		c.watchedDone = nil
 	}
 	c.mu.Lock()
 	next := &statementContext{
@@ -298,7 +291,7 @@ func (c *statementContext) close() {
 	if c.stopParent != nil {
 		c.stopParent()
 		c.stopParent = nil
-		c.watchedParent = nil
+		c.watchedDone = nil
 	}
 	c.mu.Lock()
 	for level, a := range c.attempts {
@@ -413,7 +406,7 @@ func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.D
 	}
 	a := c.attempts[level]
 	if a == nil {
-		a = newStatementAttemptContext(c, level)
+		a = c.newAttempt(level)
 		c.attempts[level] = a
 	}
 	a.pushed = true
@@ -431,7 +424,7 @@ func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.D
 	return a, a.popFn
 }
 
-func newStatementAttemptContext(stmt *statementContext, level int) *statementAttemptContext {
+func (stmt *statementContext) newAttempt(level int) *statementAttemptContext {
 	a := &statementAttemptContext{
 		stmt:  stmt,
 		level: level,

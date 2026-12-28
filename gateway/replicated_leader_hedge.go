@@ -184,10 +184,10 @@ func (executor *ReplicatedExecutor) getLeaderWatch() *leaderWatch {
 			}
 		}
 	}
-	if watch, ok := executor.leaderWatches.Get().(*leaderWatch); ok {
+	watch := executor.leaderWatches.Get()
+	if watch.timer != nil {
 		return watch
 	}
-	watch := &leaderWatch{}
 	watch.timer = time.AfterFunc(time.Hour, watch.fire)
 	watch.timer.Stop()
 	return watch

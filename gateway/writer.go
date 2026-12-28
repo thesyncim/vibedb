@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -174,7 +174,7 @@ func (b *BoundWritePlan) resetWrite() {
 		return
 	}
 	w := &r.route
-	if cap(r.keys) > 1024 || cap(r.scalars) > 4096 || cap(r.mutations) > 1024 || cap(r.arena) > 256<<10 ||
+	if cap(r.keys) > 1024 || cap(r.docs) > 1024 || cap(r.scalars) > 4096 || cap(r.mutations) > 1024 || cap(r.arena) > 256<<10 ||
 		cap(w.entries) > 4096 || cap(w.decoded)+cap(w.keyTuple)+cap(w.locatorTuple)+cap(w.primaryKey)+cap(w.entryKey)+cap(w.locatorValue) > 64<<10 {
 		return
 	}
@@ -192,7 +192,7 @@ func (b *BoundWritePlan) requiresIndexTransaction() bool {
 	return b != nil && (len(b.primaryPath) != 0 || len(b.globalIndexes) != 0)
 }
 
-var writePlans = sync.Pool{New: func() any { return new(BoundWritePlan) }}
+var writePlans memlife.Pool[BoundWritePlan]
 
 // Release returns a BindWrite result for reuse. Call it at most once, after
 // all consumers of the plan and its borrowed slices have finished. Caller-owned
@@ -214,7 +214,7 @@ func (b *BoundWritePlan) Release() {
 // predicate and, for a whole-document UPDATE, proves the replacement document
 // cannot move the row to another shard.
 func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
-	bound := writePlans.Get().(*BoundWritePlan)
+	bound := writePlans.Get()
 	if err := p.bindWriteIntoWithScratch(args, bound, nil); err != nil {
 		bound.Release()
 		return nil, err
@@ -887,12 +887,13 @@ func sameWriteTarget(a, b distribution.Target) bool {
 // flat row reads each shard-key ordinal from the bound operand of its named
 // top-level column. A missing, null, or non-scalar shard-key value is a routing
 // error: the row cannot be proven single-shard.
-var writeIndexEntriesPool = sync.Pool{
-	New: func() any {
-		s := make([]vibejson.IndexEntry, 0, 64)
-		return &s
-	},
-}
+var writeIndexEntriesPool = memlife.NewPool(func() *[]vibejson.IndexEntry {
+	s := make([]vibejson.IndexEntry, 0, 64)
+	return &s
+}, func(entries *[]vibejson.IndexEntry) bool {
+	*entries = memlife.ReuseCap(*entries, 4096)
+	return true
+})
 
 // errInsertKeyExpression reports a key value the planner cannot route by: only
 // the statement's transaction evaluates expressions.
@@ -928,13 +929,11 @@ func (p *PreparedPlan) bindInsertRowKeys(
 	var indexEntries []vibejson.IndexEntry
 	var entriesPtr *[]vibejson.IndexEntry
 	if len(ins.Columns) == 0 {
-		entriesPtr = writeIndexEntriesPool.Get().(*[]vibejson.IndexEntry)
+		entriesPtr = writeIndexEntriesPool.Get()
 		indexEntries = (*entriesPtr)[:0]
 		defer func() {
-			if cap(indexEntries) <= 4096 {
-				*entriesPtr = indexEntries[:0]
-				writeIndexEntriesPool.Put(entriesPtr)
-			}
+			*entriesPtr = indexEntries
+			writeIndexEntriesPool.Put(entriesPtr)
 		}()
 		if len(ins.Rows) > 1 {
 			if reuse != nil {

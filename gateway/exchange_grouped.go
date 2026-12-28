@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -30,7 +31,10 @@ type groupedExchangeLimits struct {
 
 const exchangeJSONOID int32 = 114
 
-var exchangeDecoders = sync.Pool{New: func() any { return new(colwire.Decoder) }}
+var exchangeDecoders = memlife.NewPool(nil, func(d *colwire.Decoder) bool {
+	d.Detach()
+	return true
+})
 
 func makeGroupedExchangeLimits(profile Profile, partitions int, columns int) (groupedExchangeLimits, error) {
 	if partitions < 2 || partitions > int(exchange.MaxProducers) || columns <= 0 ||
@@ -295,12 +299,9 @@ func consumeReducedPartition(
 	totals *exchangeResultTotals,
 	rows *colwire.Rows,
 ) error {
-	decoder := exchangeDecoders.Get().(*colwire.Decoder)
-	defer func() {
-		// The cells of every block may borrow the decoder's text.
-		decoder.Detach()
-		exchangeDecoders.Put(decoder)
-	}()
+	decoder := exchangeDecoders.Get()
+	// Returned cells may borrow decoder text. The pool detaches it on return.
+	defer exchangeDecoders.Put(decoder)
 	var block colwire.Rows
 	var vztReader VZT1StreamReader
 	var vztView VZT1FrameView
@@ -630,8 +631,7 @@ func encodeGroupedRowsVZT1Into(
 	if opts != nil {
 		spec.SelMask = opts.SelMask
 		spec.Bloom = opts.Bloom
-		spec.BloomK = opts.BloomK
-		spec.BloomBlocks = opts.BloomBlocks
+
 		spec.BWV1 = opts.BWV1
 		if !opts.Final {
 			spec.Flags &^= VZT1FlagFinalChunk

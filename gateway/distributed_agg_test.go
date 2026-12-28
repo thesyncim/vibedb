@@ -546,7 +546,7 @@ func TestDistributedPartialAggVZT1ParityAndPushdown(t *testing.T) {
 		}
 		xcbBatches[s] = xb
 
-		// Attach DBL1 bloom & BWV1 pushdown metadata on shard 0 to verify end-to-end preservation.
+		// Attach DBLM1 Bloom & BWV1 pushdown metadata on shard 0 to verify end-to-end preservation.
 		var opts *VZT1PushdownOpts
 		if s == 0 && pRows.Len() > 0 {
 			keys := make([]int64, sc.numGroups)
@@ -556,11 +556,10 @@ func TestDistributedPartialAggVZT1ParityAndPushdown(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts = &VZT1PushdownOpts{
-				Bloom:       bytes.Repeat([]byte{0xAA, 0x55}, 16),
-				BloomK:      4,
-				BloomBlocks: 1,
-				BWV1:        bwv1,
-				Final:       true,
+				Bloom: testVZT1Bloom(t),
+
+				BWV1:  bwv1,
+				Final: true,
 			}
 		}
 		vb, used, err := ShardPartialAggregateVZT1Into(encBufs[s], &shards[s], spec, uint16(s), &sc, opts)

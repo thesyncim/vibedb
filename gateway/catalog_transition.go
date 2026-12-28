@@ -44,9 +44,7 @@ func BuildManifestTransitions(
 	if current == nil {
 		return nil, &CatalogError{Reason: "manifest transition requires current and next snapshots"}
 	}
-	return buildManifestTransitions(
-		current, nextManifests, nextGeneration, current.replicatedDescriptors(),
-	)
+	return current.buildManifestTransitions(nextManifests, nextGeneration, current.replicatedDescriptors())
 }
 
 // BuildManifestTransitionsWithReplicatedMetadata is the cold publication
@@ -60,7 +58,7 @@ func BuildManifestTransitionsWithReplicatedMetadata(
 	nextGeneration uint64,
 	replicated []ReplicatedShardDescriptor,
 ) (*Snapshot, error) {
-	return buildManifestTransitions(current, nextManifests, nextGeneration, replicated)
+	return current.buildManifestTransitions(nextManifests, nextGeneration, replicated)
 }
 
 // BuildReplicaReplacementTransition constructs the sole catalog cut accepted
@@ -140,8 +138,7 @@ func BuildReplicaReplacementTransition(
 	return state.advanceCatalogStateReplicaReplacement(next, grant)
 }
 
-func buildManifestTransitions(
-	current *Snapshot,
+func (current *Snapshot) buildManifestTransitions(
 	nextManifests []*distribution.Manifest,
 	nextGeneration uint64,
 	replicated []ReplicatedShardDescriptor,
@@ -318,8 +315,7 @@ func (s *Snapshot) indexMetadataForOrdinal(ordinal uint32) IndexMetadata {
 
 const plannerIndexDefinitionMask = plannerIndexFlagsMask | plannerIndexPathCountMask | plannerIndexLocatorCountMask
 
-func samePlannerIndexLogicalIdentityWithRename(
-	aSnapshot *Snapshot,
+func (aSnapshot *Snapshot) sameIndexIdentityWithRename(
 	a plannerIndex,
 	bSnapshot *Snapshot,
 	b plannerIndex,
@@ -331,8 +327,8 @@ func samePlannerIndexLogicalIdentityWithRename(
 	return sameTable && aSnapshot.indexName(a.name) == bSnapshot.indexName(b.name)
 }
 
-func samePlannerIndexDefinitionWithRename(
-	aSnapshot *Snapshot, aOrdinal uint32,
+func (aSnapshot *Snapshot) sameIndexDefinitionWithRename(
+	aOrdinal uint32,
 	a plannerIndex,
 	bSnapshot *Snapshot, bOrdinal uint32,
 	b plannerIndex,
@@ -346,7 +342,7 @@ func samePlannerIndexDefinitionWithRename(
 		(a.flags()&IndexGlobal == 0 && renameOld != "" && aRel == renameOld && bRel == renameNew)
 	if a.properties()&plannerIndexDefinitionMask !=
 		b.properties()&plannerIndexDefinitionMask ||
-		!samePlannerIndexLogicalIdentityWithRename(aSnapshot, a, bSnapshot, b, renameOld, renameNew) ||
+		!aSnapshot.sameIndexIdentityWithRename(a, bSnapshot, b, renameOld, renameNew) ||
 		!sameRel {
 		return false
 	}
@@ -576,8 +572,7 @@ func (current *Snapshot) advanceIndexIDHighWater(next *Snapshot) (uint64, error)
 		}
 		switch {
 		case active && nextEntry.incarnation == oldEntry.incarnation:
-			if !samePlannerIndexDefinitionWithRename(
-				current, uint32(current.indexLineage[currentOrdinal]), oldEntry,
+			if !current.sameIndexDefinitionWithRename(uint32(current.indexLineage[currentOrdinal]), oldEntry,
 				next, uint32(nextRef), nextEntry,
 				renameOld, renameNew,
 			) ||
@@ -587,7 +582,7 @@ func (current *Snapshot) advanceIndexIDHighWater(next *Snapshot) (uint64, error)
 					nextEntry.indexID)}
 			}
 		case active && nextEntry.incarnation > oldEntry.incarnation:
-			if !samePlannerIndexLogicalIdentityWithRename(current, oldEntry, next, nextEntry, renameOld, renameNew) {
+			if !current.sameIndexIdentityWithRename(oldEntry, next, nextEntry, renameOld, renameNew) {
 				return 0, &CatalogError{Reason: fmt.Sprintf(
 					"index %d replacement changed logical identity", nextEntry.indexID)}
 			}

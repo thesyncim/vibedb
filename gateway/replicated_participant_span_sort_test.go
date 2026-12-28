@@ -160,7 +160,7 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	g := &replicatedParticipantGroup{}
 
 	const n = 120_000
-	reads := acquireTxnReadLog()
+	reads := txnReadLogPool.Get()
 	reads.scratchDir = s.scratchDir
 	defer reads.release()
 	rows := make(map[string][]byte, n)
@@ -238,7 +238,7 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	catIdx.profileIndex.PutString(table, 0)
 	s.catalogIndex.Store(catIdx)
 	g := &replicatedParticipantGroup{}
-	reads := acquireTxnReadLog()
+	reads := txnReadLogPool.Get()
 	reads.scratchDir = s.scratchDir
 	defer reads.release()
 	rows := map[string][]byte{}

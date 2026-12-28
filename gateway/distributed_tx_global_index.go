@@ -306,28 +306,10 @@ func (t *clusterTable) rowKeyAt(slot int) []byte {
 // borrowReadTable borrows a clusterTable from scanTablePool for a single
 // parallel batch of point reads.
 func (s *DistributedTxSession) borrowReadTable() *clusterTable {
-	t := scanTablePool.Get().(*clusterTable)
+	t := scanTablePool.Get()
 	t.txn = s.txn
 	t.beginRead()
 	return t
-}
-
-func (t *clusterTable) releaseRead() {
-	t.txn = nil
-	t.prefix = t.prefix[:0]
-	t.name = ""
-	for i := range t.groups {
-		g := &t.groups[i]
-		if len(g.keys) == 0 {
-			continue
-		}
-		clear(g.keys)
-		g.idx, g.keys = g.idx[:0], g.keys[:0]
-		g.docs, g.found, g.err = nil, nil, nil
-	}
-	t.active, t.unread = 0, 0
-	t.rowArena, t.rowEnds, t.slots = t.rowArena[:0], t.rowEnds[:0], t.slots[:0]
-	scanTablePool.Put(t)
 }
 
 // wantGlobalIndexEntry appends table's encoded global index key directly into
@@ -355,7 +337,7 @@ func (s *DistributedTxSession) stageGlobalIndexDeletesBatch(
 	}
 	t := s.borrowReadTable()
 	t.name = table
-	defer t.releaseRead()
+	defer scanTablePool.Put(t)
 	groups := make([]uint64, 0, len(rows)*len(programs))
 	for r := range rows {
 		for i := range programs {
@@ -401,7 +383,7 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 	}
 	t := s.borrowReadTable()
 	t.name = table
-	defer t.releaseRead()
+	defer scanTablePool.Put(t)
 
 	var ws GlobalIndexWorkspace
 	var movedBuf [4]int

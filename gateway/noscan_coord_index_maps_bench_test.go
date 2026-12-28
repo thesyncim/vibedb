@@ -63,14 +63,14 @@ func BenchmarkReferencedKeysInitAndLookup(b *testing.B) {
 	b.Run("Init64", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			rk, err := newReferencedKeys(fk, tuples)
+			rk, err := fk.newReferencedKeys(tuples)
 			if err != nil || rk == nil {
 				b.Fatalf("rk=%v err=%v", rk, err)
 			}
 		}
 	})
 	b.Run("Lookup64", func(b *testing.B) {
-		rk, err := newReferencedKeys(fk, tuples)
+		rk, err := fk.newReferencedKeys(tuples)
 		if err != nil {
 			b.Fatal(err)
 		}

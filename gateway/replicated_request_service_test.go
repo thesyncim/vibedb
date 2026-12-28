@@ -80,9 +80,7 @@ func TestDurableRequestBeginFusesCreateWithoutPreflightRead(t *testing.T) {
 	targets := durableFaultTargets(t)
 	request := durableFaultRequest(t, targets)
 	ledger := new(typedServiceLedger)
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, new(typedServicePinStop),
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +148,7 @@ func TestDurableRequestServiceResumesOnlyProvenExactRetryProgress(t *testing.T) 
 			request := durableFaultRequest(t, targets)
 			ledger := new(typedServiceLedger)
 			pins := &typedServiceAdvancePins{ledger: ledger, corrupt: corrupt}
-			service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+			service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -174,7 +172,7 @@ func TestDurableRequestServiceReplayReservesExecutionMemory(t *testing.T) {
 	request := durableFaultRequest(t, targets)
 	ledger := new(typedServiceLedger)
 	pins := new(typedServicePinStop)
-	service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +237,7 @@ func TestDurableRequestServiceWaitsOutALeaderlessGroup(t *testing.T) {
 			targets := durableFaultTargets(t)
 			request := durableFaultRequest(t, targets)
 			pins := &typedServiceLeaderlessPins{leaderless: tc.leaderless}
-			service, err := newDurableRequestService(durableFaultTopology(t, targets), new(typedServiceLedger), typedServiceRunnerStop{}, pins)
+			service, err := durableFaultTopology(t, targets).newService(new(typedServiceLedger), typedServiceRunnerStop{}, pins)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -283,9 +281,7 @@ func TestDurableRequestServiceAdmitsSealsAndReopensBeforePin(t *testing.T) {
 	request := durableFaultRequest(t, targets)
 	ledger := new(typedServiceLedger)
 	pins := new(typedServicePinStop)
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins,
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,9 +330,7 @@ func TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, new(typedServicePinStop),
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +384,7 @@ func TestDurableRequestServiceExistingAckResumesGCAndRetiresLocalPinJournal(t *t
 		t.Fatal(err)
 	}
 	pins := new(typedServiceAckRetirer)
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
+	service, err := topology.newService(ledger, typedServiceRunnerStop{}, pins)
 	if err != nil {
 		t.Fatal(err)
 	}

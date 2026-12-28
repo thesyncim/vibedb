@@ -16,12 +16,10 @@ func (e *DurableSQLRequestExecutor) directCommitReceipt(ctx context.Context, req
 	if e.localCommit == nil || ctx.Err() != nil {
 		return ReplicatedDirectMutationResult{}, false
 	}
-	ws := directMutationWorkspacePool.Get().(*directMutationPoolWorkspace)
+	ws := directMutationWorkspacePool.Get()
 	defer directMutationWorkspacePool.Put(ws)
 	cmd, control, err := appendReplicatedDirectMutationCommandPrepared(ws.cmdBuf[:0], &ws.encode, request)
-	if cap(cmd) <= directMutationMaxPoolCommandBytes {
-		ws.cmdBuf = cmd[:0]
-	}
+	ws.cmdBuf = cmd
 	if err != nil {
 		return ReplicatedDirectMutationResult{}, false
 	}

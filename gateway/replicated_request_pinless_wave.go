@@ -64,7 +64,7 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	var batch *proposalBatch
 	last := len(wave.prior)
 	if last > 0 {
-		batch = proposalBatches.Get().(*proposalBatch)
+		batch = proposalBatches.Get()
 		defer batch.release()
 		for i := range wave.prior {
 			item := &wave.prior[i]

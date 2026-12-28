@@ -135,9 +135,7 @@ func TestDurableRequestCreateSettlementNamesItsResultCode(t *testing.T) {
 			targets := durableFaultTargets(t)
 			request := durableFaultRequest(t, targets)
 			ledger := &stallCreateLedger{typedServiceLedger: new(typedServiceLedger), code: test.code}
-			service, err := newDurableRequestService(
-				durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, new(typedServicePinStop),
-			)
+			service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,9 +161,7 @@ func TestDurableRequestCreateCapacityRefusalIsDefiniteAndRetryable(t *testing.T)
 	targets := durableFaultTargets(t)
 	request := durableFaultRequest(t, targets)
 	ledger := &stallCreateLedger{typedServiceLedger: new(typedServiceLedger), code: replicatedstate.ResultRequestLedgerCapacity}
-	service, err := newDurableRequestService(
-		durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, new(typedServicePinStop),
-	)
+	service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, new(typedServicePinStop))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +211,7 @@ func TestDurableRequestDriveStallsKeepReReadAndCountOnce(t *testing.T) {
 				request := durableFaultRequest(t, targets)
 				ledger := new(typedServiceLedger)
 				pins := &stallPins{ledger: ledger, stall: reason.Sentinel(), advance: advance}
-				service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+				service, err := durableFaultTopology(t, targets).newService(ledger, typedServiceRunnerStop{}, pins)
 				if err != nil {
 					t.Fatal(err)
 				}

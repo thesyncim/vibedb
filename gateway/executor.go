@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -128,7 +129,7 @@ type Executor struct {
 	profiles           map[OperationClass]Profile
 	refresh            RefreshFunc
 	maxRetry           int
-	routers            *routerPool
+	routers            memlife.Pool[distribution.Router]
 	metrics            Metrics
 	internalAuthority  serviceauthz.Authority
 	pressure           PressureObserver
@@ -168,12 +169,16 @@ func NewExecutor(client ShardTransport, catalog *CatalogHolder, opts Options) *E
 		maxRetry = 0
 	}
 	exec := &Executor{
-		client:             client,
-		catalog:            catalog,
-		profiles:           profiles,
-		refresh:            opts.Refresh,
-		maxRetry:           maxRetry,
-		routers:            newRouterPool(),
+		client:   client,
+		catalog:  catalog,
+		profiles: profiles,
+		refresh:  opts.Refresh,
+		maxRetry: maxRetry,
+		routers: memlife.NewPool(distribution.NewRouter, func(r *distribution.Router) bool {
+			// The router has private domains that can borrow query scalars.
+			*r = *distribution.NewRouter()
+			return true
+		}),
 		internalAuthority:  opts.InternalAuthority,
 		pressure:           opts.Pressure,
 		resourceGuard:      opts.ResourceGuard,
@@ -422,7 +427,7 @@ func (e *Executor) queryWithProfileValidation(
 		var numBuf [8]query.Number
 		var strBuf [8]string
 		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
-		pooledScratch := planBindScratchPool.Get().(*planBindScratch)
+		pooledScratch := planBindScratchPool.Get()
 		defer planBindScratchPool.Put(pooledScratch)
 		bindScratch = pooledScratch
 	}
@@ -750,18 +755,13 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 		var numBuf [8]query.Number
 		var strBuf [8]string
 		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
-		pooledScratch := planBindScratchPool.Get().(*planBindScratch)
+		pooledScratch := planBindScratchPool.Get()
 		defer planBindScratchPool.Put(pooledScratch)
 		bindScratch = pooledScratch
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if bindScratch.indexedWrite != nil {
-			bindScratch.indexedWrite.resetWrite()
-		}
-	}()
 	var leases catalogLeaseSet
 	defer leases.release()
 
@@ -1018,10 +1018,10 @@ func (e *Executor) insertTargets(bound *BoundWritePlan, mapper *distribution.Nat
 // route. A scatter, unknown, or multi-shard route reports ok=false so the caller
 // refuses it before any dispatch.
 func (e *Executor) targetedWriteRoute(bound *BoundWritePlan, mapper *distribution.NativeMapper) (distribution.Route, bool) {
-	r := e.routers.get()
+	r := e.routers.Get()
 	route, err := r.Route(bound.constraints, mapper, bound.manifest,
 		distribution.NewRoutePolicy(distribution.AdmissionTargetedOnly, distribution.RouteLimits{}))
-	e.routers.put(r)
+	e.routers.Put(r)
 	if err != nil {
 		return distribution.Route{}, false
 	}
