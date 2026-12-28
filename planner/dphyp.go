@@ -264,7 +264,7 @@ func (s *dphypSolver) solve(binaryAdj []RelMask) (JoinTreePlan, joinNodeRef, boo
 		}
 		si := SingletonRel(i)
 		s.emitCsg(si, binaryAdj)
-		s.enumerateCsgRec(si, PrefixMask(i), binaryAdj)
+		s.enumerateSubRec(si, si, PrefixMask(i), binaryAdj, true)
 	}
 	if s.exceeded {
 		return JoinTreePlan{}, 0, false
@@ -312,11 +312,11 @@ func (s *dphypSolver) neighborhood(sub, forbidden RelMask, binaryAdj []RelMask) 
 	return nbh
 }
 
-func (s *dphypSolver) enumerateCsgRec(s1, x RelMask, binaryAdj []RelMask) {
+func (s *dphypSolver) enumerateSubRec(s1, cur, x RelMask, binaryAdj []RelMask, isCsg bool) {
 	if s.exceeded {
 		return
 	}
-	nbh := s.neighborhood(s1, x, binaryAdj)
+	nbh := s.neighborhood(cur, x, binaryAdj)
 	if nbh.Empty() {
 		return
 	}
@@ -328,9 +328,13 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask, binaryAdj []RelMask) {
 			s.exceeded = true
 			return
 		}
-		next := s1.Union(sub)
+		next := cur.Union(sub)
 		if s.getDP(next) != 0 {
-			s.emitCsg(next, binaryAdj)
+			if isCsg {
+				s.emitCsg(next, binaryAdj)
+			} else {
+				s.tryEmitCsgCmp(s1, next)
+			}
 			if s.exceeded {
 				return
 			}
@@ -338,7 +342,7 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask, binaryAdj []RelMask) {
 	}
 	nextForbidden := x.Union(nbh)
 	for sub := (RelMask(0) - nbh) & nbh; sub != 0; sub = (sub - nbh) & nbh {
-		s.enumerateCsgRec(s1.Union(sub), nextForbidden, binaryAdj)
+		s.enumerateSubRec(s1, cur.Union(sub), nextForbidden, binaryAdj, isCsg)
 		if s.exceeded {
 			return
 		}
@@ -367,38 +371,7 @@ func (s *dphypSolver) emitCsg(s1 RelMask, binaryAdj []RelMask) {
 				return
 			}
 		}
-		s.enumerateCmpRec(s1, s2, x.Union(nbh.Intersect(PrefixMask(vj))), binaryAdj)
-		if s.exceeded {
-			return
-		}
-	}
-}
-
-func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask, binaryAdj []RelMask) {
-	if s.exceeded {
-		return
-	}
-	nbh := s.neighborhood(s2, x, binaryAdj)
-	if nbh.Empty() {
-		return
-	}
-	for sub := (RelMask(0) - nbh) & nbh; sub != 0; sub = (sub - nbh) & nbh {
-		s.probes++
-		if s.probes > s.maxProbes {
-			s.exceeded = true
-			return
-		}
-		nextS2 := s2.Union(sub)
-		if s.getDP(nextS2) != 0 {
-			s.tryEmitCsgCmp(s1, nextS2)
-			if s.exceeded {
-				return
-			}
-		}
-	}
-	nextForbidden := x.Union(nbh)
-	for sub := (RelMask(0) - nbh) & nbh; sub != 0; sub = (sub - nbh) & nbh {
-		s.enumerateCmpRec(s1, s2.Union(sub), nextForbidden, binaryAdj)
+		s.enumerateSubRec(s1, s2, x.Union(nbh.Intersect(PrefixMask(vj))), binaryAdj, false)
 		if s.exceeded {
 			return
 		}

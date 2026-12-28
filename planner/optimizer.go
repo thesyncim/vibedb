@@ -1,7 +1,10 @@
 package planner
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -90,35 +93,32 @@ func (o *Optimizer) allocPlan() *Plan {
 	return p
 }
 
+func copyInlineOrClone[T any](inline, src []T, emptyNil bool) []T {
+	if len(src) == 0 && emptyNil {
+		return nil
+	}
+	if len(src) <= len(inline) {
+		copy(inline, src)
+		return inline[:len(src)]
+	}
+	return slices.Clone(src)
+}
+
 func (o *Optimizer) newPlan(group GroupID, exprID ExprID, expr Expression, children []*Plan, provided PhysicalProperties, cost Cost) *Plan {
 	p := o.allocPlan()
 	p.Group = group
 	p.Expr = exprID
 	p.Cost = cost
-	if len(children) <= len(p.inlineChildren) {
-		copy(p.inlineChildren[:], children)
-		p.Children = p.inlineChildren[:len(children)]
-	} else {
-		p.Children = slices.Clone(children)
+	p.Children = copyInlineOrClone(p.inlineChildren[:], children, false)
+	p.Expression = Expression{
+		Op:       expr.Op,
+		Private:  expr.Private,
+		Children: copyInlineOrClone(p.inlineExprChildren[:], expr.Children, true),
 	}
-	p.Expression = Expression{Op: expr.Op, Private: expr.Private}
-	if len(expr.Children) <= len(p.inlineExprChildren) {
-		copy(p.inlineExprChildren[:], expr.Children)
-		if len(expr.Children) > 0 {
-			p.Expression.Children = p.inlineExprChildren[:len(expr.Children)]
-		}
-	} else {
-		p.Expression.Children = slices.Clone(expr.Children)
-	}
-	p.Provided.Distribution.Kind = provided.Distribution.Kind
-	p.Provided.Distribution.Partitions = provided.Distribution.Partitions
-	if len(provided.Distribution.Keys) <= len(p.inlineDistKeys) {
-		copy(p.inlineDistKeys[:], provided.Distribution.Keys)
-		if len(provided.Distribution.Keys) > 0 {
-			p.Provided.Distribution.Keys = p.inlineDistKeys[:len(provided.Distribution.Keys)]
-		}
-	} else {
-		p.Provided.Distribution.Keys = slices.Clone(provided.Distribution.Keys)
+	p.Provided.Distribution = Distribution{
+		Kind:       provided.Distribution.Kind,
+		Partitions: provided.Distribution.Partitions,
+		Keys:       copyInlineOrClone(p.inlineDistKeys[:], provided.Distribution.Keys, true),
 	}
 	if len(provided.Ordering) > 0 {
 		p.Provided.Ordering = slices.Clone(provided.Ordering)
@@ -133,9 +133,11 @@ type planDigest struct {
 }
 
 func (p *Plan) formatFingerprint() string {
+	var raw [16]byte
+	binary.BigEndian.PutUint64(raw[:8], p.fingerprint.high)
+	binary.BigEndian.PutUint64(raw[8:], p.fingerprint.low)
 	var text [32]byte
-	encodeHex64(text[:16], p.fingerprint.high)
-	encodeHex64(text[16:], p.fingerprint.low)
+	hex.Encode(text[:], raw[:])
 	return string(text[:])
 }
 
@@ -182,15 +184,11 @@ type Optimizer struct {
 	Model     Model
 	Objective Objective
 
-	cacheSlots      []cacheSlot
-	cacheGen        uint32
-	cacheCount      int
+	cache           bestKeyTable
 	cacheEntries    []bestEntry
 	cacheKeyArena   []ColumnID
 	cacheOrdArena   []OrderingColumn
-	activeSlots     []activeSlot
-	activeGen       uint32
-	activeCount     int
+	active          bestKeyTable
 	activeInTable   bool
 	activeEntries   []activeEntry
 	childAltScratch []childAltScratch
@@ -238,16 +236,89 @@ func (o *Optimizer) Statistics() OptimizerStatistics {
 	return o.stats
 }
 
-type cacheSlot struct {
-	hash  uint64
+type bestKey struct {
 	group GroupID
+	hash  uint64
+}
+
+type bestKeySlot struct {
+	key   bestKey
 	index uint32
 	gen   uint32
 }
 
-type bestKey struct {
-	group GroupID
-	hash  uint64
+type bestKeyTable struct {
+	slots []bestKeySlot
+	gen   uint32
+	count int
+}
+
+func (t *bestKeyTable) reset() {
+	t.gen++
+	if t.gen == 0 {
+		clear(t.slots)
+		t.gen = 1
+	}
+	t.count = 0
+}
+
+func (t *bestKeyTable) lookup(key bestKey) (uint32, bool) {
+	if len(t.slots) == 0 {
+		return noPropertyEntry, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := t.slots[pos]
+		if slot.gen != t.gen {
+			return noPropertyEntry, false
+		}
+		if slot.key == key {
+			return slot.index, true
+		}
+	}
+}
+
+func (t *bestKeyTable) set(key bestKey, index uint32) {
+	if len(t.slots) == 0 {
+		t.grow(activeStackThreshold * 2)
+	} else if (t.count+1)*10 > len(t.slots)*7 {
+		t.grow(len(t.slots) * 2)
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := &t.slots[pos]
+		if slot.gen != t.gen {
+			*slot = bestKeySlot{key: key, index: index, gen: t.gen}
+			t.count++
+			return
+		}
+		if slot.key == key {
+			slot.index = index
+			return
+		}
+	}
+}
+
+func (t *bestKeyTable) grow(size int) {
+	old := t.slots
+	next := make([]bestKeySlot, size)
+	gen := t.gen
+	if gen == 0 {
+		gen = 1
+		t.gen = 1
+	}
+	mask := uint64(size - 1)
+	for _, slot := range old {
+		if slot.gen != gen {
+			continue
+		}
+		pos := slot.key.hash & mask
+		for next[pos].gen == gen {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = slot
+	}
+	t.slots = next
 }
 
 type bestEntry struct {
@@ -255,12 +326,6 @@ type bestEntry struct {
 	plan        *Plan
 	prunedBound float64
 	next        uint32
-}
-
-type activeSlot struct {
-	key  bestKey
-	head uint32
-	gen  uint32
 }
 
 type activeEntry struct {
@@ -316,25 +381,15 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	if !o.Objective.valid() {
 		return nil, ErrInvalidObjective
 	}
-	o.cacheGen++
-	if o.cacheGen == 0 {
-		clear(o.cacheSlots)
-		o.cacheGen = 1
-	}
-	o.cacheCount = 0
-	if len(o.cacheSlots) == 0 {
-		o.growCache(max(32, nextIndexPow2(o.Memo.GroupCount()*2)))
+	o.cache.reset()
+	if len(o.cache.slots) == 0 {
+		o.cache.grow(max(32, nextIndexPow2(o.Memo.GroupCount()*2)))
 	}
 	clear(o.cacheEntries)
 	o.cacheEntries = o.cacheEntries[:0]
 	o.cacheKeyArena = o.cacheKeyArena[:0]
 	o.cacheOrdArena = o.cacheOrdArena[:0]
-	o.activeGen++
-	if o.activeGen == 0 {
-		clear(o.activeSlots)
-		o.activeGen = 1
-	}
-	o.activeCount = 0
+	o.active.reset()
 	o.activeInTable = false
 	clear(o.activeEntries)
 	o.activeEntries = o.activeEntries[:0]
@@ -377,124 +432,6 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 	return plan, err
 }
 
-func (o *Optimizer) lookupCache(key bestKey) (uint32, bool) {
-	if len(o.cacheSlots) == 0 {
-		return noPropertyEntry, false
-	}
-	mask := uint64(len(o.cacheSlots) - 1)
-	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
-		slot := o.cacheSlots[pos]
-		if slot.gen != o.cacheGen {
-			return noPropertyEntry, false
-		}
-		if slot.hash == key.hash && slot.group == key.group {
-			return slot.index, true
-		}
-	}
-}
-
-func (o *Optimizer) setCacheHead(key bestKey, index uint32) {
-	if len(o.cacheSlots) == 0 {
-		o.growCache(32)
-	} else if (o.cacheCount+1)*10 > len(o.cacheSlots)*7 {
-		o.growCache(len(o.cacheSlots) * 2)
-	}
-	mask := uint64(len(o.cacheSlots) - 1)
-	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
-		slot := &o.cacheSlots[pos]
-		if slot.gen != o.cacheGen {
-			*slot = cacheSlot{hash: key.hash, group: key.group, index: index, gen: o.cacheGen}
-			o.cacheCount++
-			return
-		}
-		if slot.hash == key.hash && slot.group == key.group {
-			slot.index = index
-			return
-		}
-	}
-}
-
-func (o *Optimizer) growCache(size int) {
-	old := o.cacheSlots
-	next := make([]cacheSlot, size)
-	gen := o.cacheGen
-	if gen == 0 {
-		gen = 1
-		o.cacheGen = 1
-	}
-	mask := uint64(size - 1)
-	for _, slot := range old {
-		if slot.gen != gen {
-			continue
-		}
-		pos := slot.hash & mask
-		for next[pos].gen == gen {
-			pos = (pos + 1) & mask
-		}
-		next[pos] = slot
-	}
-	o.cacheSlots = next
-}
-
-func (o *Optimizer) lookupActive(key bestKey) (uint32, bool) {
-	if len(o.activeSlots) == 0 {
-		return noPropertyEntry, false
-	}
-	mask := uint64(len(o.activeSlots) - 1)
-	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
-		slot := o.activeSlots[pos]
-		if slot.gen != o.activeGen {
-			return noPropertyEntry, false
-		}
-		if slot.key == key {
-			return slot.head, true
-		}
-	}
-}
-
-func (o *Optimizer) setActiveHead(key bestKey, head uint32) {
-	if len(o.activeSlots) == 0 {
-		o.growActiveTable(activeStackThreshold * 2)
-	} else if (o.activeCount+1)*10 > len(o.activeSlots)*7 {
-		o.growActiveTable(len(o.activeSlots) * 2)
-	}
-	mask := uint64(len(o.activeSlots) - 1)
-	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
-		slot := &o.activeSlots[pos]
-		if slot.gen != o.activeGen {
-			*slot = activeSlot{key: key, head: head, gen: o.activeGen}
-			o.activeCount++
-			return
-		}
-		if slot.key == key {
-			slot.head = head
-			return
-		}
-	}
-}
-
-func (o *Optimizer) growActiveTable(size int) {
-	old := o.activeSlots
-	next := make([]activeSlot, size)
-	gen := o.activeGen
-	if gen == 0 {
-		gen = 1
-		o.activeGen = 1
-	}
-	mask := uint64(size - 1)
-	for _, slot := range old {
-		if slot.gen != gen {
-			continue
-		}
-		pos := slot.key.hash & mask
-		for next[pos].gen == gen {
-			pos = (pos + 1) & mask
-		}
-		next[pos] = slot
-	}
-	o.activeSlots = next
-}
-
 func (o *Optimizer) pushActive(key bestKey, required PhysicalProperties) uint32 {
 	activeIndex := uint32(len(o.activeEntries))
 	if !o.activeInTable && len(o.activeEntries) < activeStackThreshold {
@@ -504,41 +441,35 @@ func (o *Optimizer) pushActive(key bestKey, required PhysicalProperties) uint32 
 		return activeIndex
 	}
 	if !o.activeInTable {
-		o.activeGen++
-		if o.activeGen == 0 {
-			clear(o.activeSlots)
-			o.activeGen = 1
-		}
-		o.activeCount = 0
-		if len(o.activeSlots) < activeStackThreshold*2 {
-			o.growActiveTable(activeStackThreshold * 2)
+		o.active.reset()
+		if len(o.active.slots) < activeStackThreshold*2 {
+			o.active.grow(activeStackThreshold * 2)
 		}
 		for i := range o.activeEntries {
 			e := &o.activeEntries[i]
-			if head, exists := o.lookupActive(e.key); exists {
+			if head, exists := o.active.lookup(e.key); exists {
 				e.next = head
 			} else {
 				e.next = noPropertyEntry
 			}
-			o.setActiveHead(e.key, uint32(i))
+			o.active.set(e.key, uint32(i))
 		}
 		o.activeInTable = true
 	}
 	activeNext := noPropertyEntry
-	if head, exists := o.lookupActive(key); exists {
+	if head, exists := o.active.lookup(key); exists {
 		activeNext = head
 	}
 	o.activeEntries = append(o.activeEntries, activeEntry{
 		key: key, required: required, next: activeNext,
 	})
-	o.setActiveHead(key, activeIndex)
+	o.active.set(key, activeIndex)
 	return activeIndex
 }
 
 func (o *Optimizer) popActive(activeIndex uint32, key bestKey) {
 	if o.activeInTable {
-		entry := o.activeEntries[activeIndex]
-		o.setActiveHead(key, entry.next)
+		o.active.set(key, o.activeEntries[activeIndex].next)
 	}
 	o.activeEntries[activeIndex] = activeEntry{}
 	o.activeEntries = o.activeEntries[:activeIndex]
@@ -552,7 +483,7 @@ func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties
 		return nil, err
 	}
 	key := bestKey{group: group, hash: required.hash(o.Memo.indexSalt)}
-	for index, exists := o.lookupCache(key); exists; {
+	for index, exists := o.cache.lookup(key); exists; {
 		entry := &o.cacheEntries[index]
 		if entry.required.Equal(required) {
 			if entry.plan != nil {
@@ -586,7 +517,7 @@ func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties
 			}
 		}
 	} else {
-		for index, exists := o.lookupActive(key); exists && index != noPropertyEntry; {
+		for index, exists := o.active.lookup(key); exists && index != noPropertyEntry; {
 			active := &o.activeEntries[index]
 			if active.required.Equal(required) {
 				return nil, fmt.Errorf("%w: cyclic dependency at group %d requiring %s", ErrInvalidMemo, group, required.String())
@@ -609,6 +540,17 @@ func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties
 	best, err := o.searchGroup(group, required, upperBound, key)
 	o.popActive(activeIndex, key)
 	return best, err
+}
+
+func (o *Optimizer) nextBudgetStep(counter *uint32, limit uint32, label string) error {
+	if *counter >= limit {
+		return fmt.Errorf("%w: %s reached %d", ErrSearchBudget, label, limit)
+	}
+	*counter++
+	if *counter&63 == 0 {
+		return o.ctx.Err()
+	}
+	return nil
 }
 
 func (o *Optimizer) searchGroup(group GroupID, required PhysicalProperties, upperBound float64, key bestKey) (*Plan, error) {
@@ -639,14 +581,8 @@ func (o *Optimizer) searchGroup(group GroupID, required PhysicalProperties, uppe
 			return nil, fmt.Errorf("planner: child properties for %s: %w", record.expr.Op, err)
 		}
 		for _, childRequired := range alternatives {
-			if o.plans >= o.Memo.limits.MaxPlans {
-				return nil, fmt.Errorf("%w: physical alternatives reached %d", ErrSearchBudget, o.Memo.limits.MaxPlans)
-			}
-			o.plans++
-			if o.plans&63 == 0 {
-				if err := o.ctx.Err(); err != nil {
-					return nil, err
-				}
+			if err := o.nextBudgetStep(&o.plans, o.Memo.limits.MaxPlans, "physical alternatives"); err != nil {
+				return nil, err
 			}
 			if len(childRequired) != len(record.expr.Children) {
 				return nil, fmt.Errorf("%w: %s has %d children but model returned %d requirements",
@@ -763,7 +699,7 @@ func (o *Optimizer) nonMemoryScore(cost Cost) float64 {
 }
 
 func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, plan *Plan, prunedBound float64) {
-	head, exists := o.lookupCache(key)
+	head, exists := o.cache.lookup(key)
 	for index := head; exists; {
 		entry := &o.cacheEntries[index]
 		if entry.required.Equal(required) {
@@ -803,7 +739,7 @@ func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, p
 	o.cacheEntries = append(o.cacheEntries, bestEntry{
 		required: reqCopy, plan: plan, prunedBound: prunedBound, next: next,
 	})
-	o.setCacheHead(key, index)
+	o.cache.set(key, index)
 	o.stats.PropertyCacheEntries++
 }
 
@@ -857,38 +793,16 @@ func (o *Optimizer) buildCandidate(
 
 	// Check feasibility, branch-and-bound pruning, and dominance BEFORE
 	// allocating &Plan{}, cloning Expression/Children/Provided, or computing
-	// the plan fingerprint.
+	// the plan fingerprint. Enforcers compose monotonically via Cost.Plus, so
+	// rejecting an infeasible/dominated base also rules out all enforcer chains.
+	if pruned, reject := o.rejectCandidate(cost, best, localBound, boundLimit, canPrune); reject {
+		return nil, pruned, nil
+	}
 	if o.satisfiesProperties(group, provided, required) {
-		if !o.Objective.feasible(cost) {
-			o.stats.MemoryRejected++
-			return nil, false, nil
-		}
-		if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(cost) > boundLimit {
-			o.stats.PrunedBranches++
-			return nil, true, nil
-		}
-		if best != nil && costStrictlyWorse(cost, best.Cost, o.Objective) {
-			return nil, false, nil
-		}
 		if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
 			return nil, false, err
 		}
-		base := o.newPlan(group, id, expr, children, provided, cost)
-		return base, false, nil
-	}
-
-	// Enforcers compose monotonically via Cost.Plus; if base already exceeds
-	// MaxMemory, localBound, or best, no enforcer chain can win.
-	if !o.Objective.feasible(cost) {
-		o.stats.MemoryRejected++
-		return nil, false, nil
-	}
-	if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(cost) > boundLimit {
-		o.stats.PrunedBranches++
-		return nil, true, nil
-	}
-	if best != nil && costStrictlyWorse(cost, best.Cost, o.Objective) {
-		return nil, false, nil
+		return o.newPlan(group, id, expr, children, provided, cost), false, nil
 	}
 
 	var chains []EnforcerChain
@@ -909,26 +823,14 @@ func (o *Optimizer) buildCandidate(
 	effectiveBest := best
 	pruned := false
 	for _, chain := range chains {
-		if o.stats.EnforcerPlans >= o.Memo.limits.MaxPlans {
-			return nil, false, fmt.Errorf("%w: enforcer alternatives reached %d", ErrSearchBudget, o.Memo.limits.MaxPlans)
-		}
-		o.stats.EnforcerPlans++
-		if o.stats.EnforcerPlans&63 == 0 {
-			if err := o.ctx.Err(); err != nil {
-				return nil, false, err
-			}
+		if err := o.nextBudgetStep(&o.stats.EnforcerPlans, o.Memo.limits.MaxPlans, "enforcer alternatives"); err != nil {
+			return nil, false, err
 		}
 		composedCost := cost
 		finalProvided := provided
 		for _, step := range chain {
-			if o.stats.EnforcerSteps >= o.Memo.limits.MaxEnforcerSteps {
-				return nil, false, fmt.Errorf("%w: enforcer steps reached %d", ErrSearchBudget, o.Memo.limits.MaxEnforcerSteps)
-			}
-			o.stats.EnforcerSteps++
-			if o.stats.EnforcerSteps&63 == 0 {
-				if err := o.ctx.Err(); err != nil {
-					return nil, false, err
-				}
+			if err := o.nextBudgetStep(&o.stats.EnforcerSteps, o.Memo.limits.MaxEnforcerSteps, "enforcer steps"); err != nil {
+				return nil, false, err
 			}
 			if step.Op == OpInvalid || !step.Cost.valid() {
 				return nil, false, fmt.Errorf("%w: invalid enforcer for group %d", ErrInvalidCost, group)
@@ -942,19 +844,11 @@ func (o *Optimizer) buildCandidate(
 			}
 			finalProvided = step.Provided
 		}
-		if !o.Objective.feasible(composedCost) {
-			o.stats.MemoryRejected++
-			continue
-		}
 		if !o.satisfiesProperties(group, finalProvided, required) {
 			continue
 		}
-		if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(composedCost) > boundLimit {
-			pruned = true
-			o.stats.PrunedBranches++
-			continue
-		}
-		if effectiveBest != nil && costStrictlyWorse(composedCost, effectiveBest.Cost, o.Objective) {
+		if stepPruned, reject := o.rejectCandidate(composedCost, effectiveBest, localBound, boundLimit, canPrune); reject {
+			pruned = pruned || stepPruned
 			continue
 		}
 		if base == nil {
@@ -994,24 +888,31 @@ func (o *Optimizer) buildCandidate(
 	return chainBest, pruned, nil
 }
 
+func (o *Optimizer) rejectCandidate(cost Cost, best *Plan, localBound, boundLimit float64, canPrune bool) (pruned, reject bool) {
+	if !o.Objective.feasible(cost) {
+		o.stats.MemoryRejected++
+		return false, true
+	}
+	if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(cost) > boundLimit {
+		o.stats.PrunedBranches++
+		return true, true
+	}
+	return false, best != nil && compareCost(cost, best.Cost, o.Objective) > 0
+}
+
+func compareCost(a, b Cost, objective Objective) int {
+	return cmp.Or(
+		cmp.Compare(objective.scoreNormalized(a), objective.scoreNormalized(b)),
+		cmp.Compare(a.Network, b.Network),
+		cmp.Compare(a.IO, b.IO),
+		cmp.Compare(a.CPU, b.CPU),
+		cmp.Compare(a.Startup, b.Startup),
+		cmp.Compare(a.Memory, b.Memory),
+	)
+}
+
 func costStrictlyWorse(candidate, current Cost, objective Objective) bool {
-	a, b := objective.scoreNormalized(candidate), objective.scoreNormalized(current)
-	if a != b {
-		return a > b
-	}
-	if candidate.Network != current.Network {
-		return candidate.Network > current.Network
-	}
-	if candidate.IO != current.IO {
-		return candidate.IO > current.IO
-	}
-	if candidate.CPU != current.CPU {
-		return candidate.CPU > current.CPU
-	}
-	if candidate.Startup != current.Startup {
-		return candidate.Startup > current.Startup
-	}
-	return candidate.Memory > current.Memory
+	return compareCost(candidate, current, objective) > 0
 }
 
 func betterPlan(candidate, current *Plan, objective Objective) bool {
@@ -1021,32 +922,14 @@ func betterPlan(candidate, current *Plan, objective Objective) bool {
 	if current == nil {
 		return true
 	}
-	a, b := objective.Score(candidate.Cost), objective.Score(current.Cost)
-	if a != b {
-		return a < b
+	if c := compareCost(candidate.Cost, current.Cost, objective.withDefaults()); c != 0 {
+		return c < 0
 	}
-	// Stable dimension comparisons avoid a platform-dependent winner if two
-	// weighted sums round to the same float.
-	if candidate.Cost.Network != current.Cost.Network {
-		return candidate.Cost.Network < current.Cost.Network
-	}
-	if candidate.Cost.IO != current.Cost.IO {
-		return candidate.Cost.IO < current.Cost.IO
-	}
-	if candidate.Cost.CPU != current.Cost.CPU {
-		return candidate.Cost.CPU < current.Cost.CPU
-	}
-	if candidate.Cost.Startup != current.Cost.Startup {
-		return candidate.Cost.Startup < current.Cost.Startup
-	}
-	if candidate.Cost.Memory != current.Cost.Memory {
-		return candidate.Cost.Memory < current.Cost.Memory
-	}
-	if candidate.fingerprint.high != current.fingerprint.high {
-		return candidate.fingerprint.high < current.fingerprint.high
-	}
-	if candidate.fingerprint.low != current.fingerprint.low {
-		return candidate.fingerprint.low < current.fingerprint.low
+	if c := cmp.Or(
+		cmp.Compare(candidate.fingerprint.high, current.fingerprint.high),
+		cmp.Compare(candidate.fingerprint.low, current.fingerprint.low),
+	); c != 0 {
+		return c < 0
 	}
 	// The digest only accelerates the common path. Exact structure remains the
 	// authority, so even a constructed 128-bit collision cannot make the winner
@@ -1139,74 +1022,28 @@ func (d *planDigest) add(value uint64) {
 	}
 }
 
-func encodeHex64(dst []byte, value uint64) {
-	const digits = "0123456789abcdef"
-	for i := 15; i >= 0; i-- {
-		dst[i] = digits[value&0xf]
-		value >>= 4
-	}
-}
-
 func comparePlanStructure(a, b *Plan) int {
-	if result := compareUint64(uint64(a.Expression.Op), uint64(b.Expression.Op)); result != 0 {
-		return result
-	}
-	if result := compareUint64(uint64(a.Expression.Private), uint64(b.Expression.Private)); result != 0 {
-		return result
-	}
-	if result := compareUint64(uint64(a.Provided.Distribution.Kind), uint64(b.Provided.Distribution.Kind)); result != 0 {
-		return result
-	}
-	if result := compareUint64(uint64(a.Provided.Distribution.Partitions), uint64(b.Provided.Distribution.Partitions)); result != 0 {
-		return result
-	}
-	if result := compareColumnRun(a.Provided.Distribution.Keys, b.Provided.Distribution.Keys); result != 0 {
-		return result
-	}
-	if result := compareOrderingRun(a.Provided.Ordering, b.Provided.Ordering); result != 0 {
-		return result
-	}
-	if result := compareUint64(uint64(len(a.Children)), uint64(len(b.Children))); result != 0 {
+	if result := cmp.Or(
+		cmp.Compare(a.Expression.Op, b.Expression.Op),
+		cmp.Compare(a.Expression.Private, b.Expression.Private),
+		cmp.Compare(a.Provided.Distribution.Kind, b.Provided.Distribution.Kind),
+		cmp.Compare(a.Provided.Distribution.Partitions, b.Provided.Distribution.Partitions),
+		slices.Compare(a.Provided.Distribution.Keys, b.Provided.Distribution.Keys),
+		slices.CompareFunc(a.Provided.Ordering, b.Provided.Ordering, func(x, y OrderingColumn) int {
+			return cmp.Or(
+				cmp.Compare(x.Column, y.Column),
+				cmp.Compare(x.Direction, y.Direction),
+				cmp.Compare(boolByte(x.NullsFirst), boolByte(y.NullsFirst)),
+			)
+		}),
+		cmp.Compare(len(a.Children), len(b.Children)),
+	); result != 0 {
 		return result
 	}
 	for i := range a.Children {
 		if result := comparePlanStructure(a.Children[i], b.Children[i]); result != 0 {
 			return result
 		}
-	}
-	return 0
-}
-
-func compareColumnRun(a, b []ColumnID) int {
-	for i := 0; i < min(len(a), len(b)); i++ {
-		if result := compareUint64(uint64(a[i]), uint64(b[i])); result != 0 {
-			return result
-		}
-	}
-	return compareUint64(uint64(len(a)), uint64(len(b)))
-}
-
-func compareOrderingRun(a, b []OrderingColumn) int {
-	for i := 0; i < min(len(a), len(b)); i++ {
-		if result := compareUint64(uint64(a[i].Column), uint64(b[i].Column)); result != 0 {
-			return result
-		}
-		if result := compareUint64(uint64(a[i].Direction), uint64(b[i].Direction)); result != 0 {
-			return result
-		}
-		if result := compareUint64(uint64(boolByte(a[i].NullsFirst)), uint64(boolByte(b[i].NullsFirst))); result != 0 {
-			return result
-		}
-	}
-	return compareUint64(uint64(len(a)), uint64(len(b)))
-}
-
-func compareUint64(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
 	}
 	return 0
 }

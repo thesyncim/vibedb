@@ -80,21 +80,21 @@ func TestMemoFlatIndexAndOptimizerCacheActiveZeroAllocs(t *testing.T) {
 			t.Fatalf("Add %d: added=%v err=%v", i, added, err)
 		}
 	}
-	// Verify warm lookupCache/setCacheHead and pushActive/popActive do 0 allocs.
+	// Verify warm cache.lookup/set and pushActive/popActive do 0 allocs.
 	var opt Optimizer
 	opt.Memo = memo
-	opt.cacheGen = 1
-	opt.growCache(64)
+	opt.cache.gen = 1
+	opt.cache.grow(64)
 	key := bestKey{group: root, hash: 0xdeadbeef}
-	opt.setCacheHead(key, 7)
+	opt.cache.set(key, 7)
 	req := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}}
 	if allocs := testing.AllocsPerRun(500, func() {
-		idx, ok := opt.lookupCache(key)
+		idx, ok := opt.cache.lookup(key)
 		if !ok || idx != 7 {
-			panic("lookupCache miss")
+			panic("cache.lookup miss")
 		}
 	}); allocs != 0 {
-		t.Fatalf("lookupCache allocs/run = %v, want 0", allocs)
+		t.Fatalf("cache.lookup allocs/run = %v, want 0", allocs)
 	}
 	if allocs := testing.AllocsPerRun(500, func() {
 		idx := opt.pushActive(key, req)
@@ -121,7 +121,7 @@ func TestMemoFlatIndexAndOptimizerCacheActiveZeroAllocs(t *testing.T) {
 	}
 
 	// Sanity check cache generation wraparound reset.
-	opt.cacheGen = ^uint32(0)
+	opt.cache.gen = ^uint32(0)
 	opt.Memo = NewMemo(Limits{})
 	g, _ := opt.Memo.NewGroup(LogicalProperties{Rows: ExactEstimate(1)})
 	_, _, _ = opt.Memo.Add(g, Expression{Op: OpTableScan, Private: 1})
@@ -130,9 +130,9 @@ func TestMemoFlatIndexAndOptimizerCacheActiveZeroAllocs(t *testing.T) {
 	}}
 	plan, err := opt.Optimize(context.Background(), g, req)
 	if err != nil || plan == nil || !bytes.Equal([]byte(plan.Fingerprint()), []byte(plan.Fingerprint())) {
-		t.Fatalf("Optimize after cacheGen wrap: plan=%v err=%v", plan, err)
+		t.Fatalf("Optimize after cache.gen wrap: plan=%v err=%v", plan, err)
 	}
-	if opt.cacheGen != 1 {
-		t.Fatalf("expected cacheGen wrapped to 1, got %d", opt.cacheGen)
+	if opt.cache.gen != 1 {
+		t.Fatalf("expected cache.gen wrapped to 1, got %d", opt.cache.gen)
 	}
 }

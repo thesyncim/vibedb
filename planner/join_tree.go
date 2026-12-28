@@ -22,26 +22,20 @@ const (
 )
 
 func (s JoinStrategy) String() string {
-	switch s {
-	case JoinStrategyHashLocal:
-		return "hash-local"
-	case JoinStrategyColocated:
-		return "colocated-hash"
-	case JoinStrategyBroadcastLeft:
-		return "broadcast-left"
-	case JoinStrategyBroadcastRight:
-		return "broadcast-right"
-	case JoinStrategyShuffle:
-		return "shuffle-hash"
-	case JoinStrategyIndexNestedLoop:
-		return "index-nested-loop"
-	case JoinStrategyNestedLoop:
-		return "nested-loop"
-	case JoinStrategyMerge:
-		return "merge-join"
-	default:
-		return "unknown"
+	names := [...]string{
+		JoinStrategyHashLocal:       "hash-local",
+		JoinStrategyColocated:       "colocated-hash",
+		JoinStrategyBroadcastLeft:   "broadcast-left",
+		JoinStrategyBroadcastRight:  "broadcast-right",
+		JoinStrategyShuffle:         "shuffle-hash",
+		JoinStrategyIndexNestedLoop: "index-nested-loop",
+		JoinStrategyNestedLoop:      "nested-loop",
+		JoinStrategyMerge:           "merge-join",
 	}
+	if int(s) < len(names) && names[s] != "" {
+		return names[s]
+	}
+	return "unknown"
 }
 
 // JoinTreeNode is one node in the physical bushy join tree produced by DPhyp
@@ -445,6 +439,17 @@ func (a *joinNodeArena) copyStrings(vals []string) []string {
 	return dst
 }
 
+func copySubSlice[T any](buf []T, pos *int, src []T) []T {
+	if len(src) == 0 {
+		return nil
+	}
+	end := *pos + len(src)
+	copy(buf[*pos:end], src)
+	out := buf[*pos:end:end]
+	*pos = end
+	return out
+}
+
 func (a *joinNodeArena) materializeTree(root joinNodeRef) *JoinTreeNode {
 	if root == 0 {
 		return nil
@@ -488,24 +493,9 @@ func (a *joinNodeArena) materializeTree(root joinNodeRef) *JoinTreeNode {
 		if n.IsLeaf {
 			return dst
 		}
-		if len(n.Edges) > 0 {
-			end := ei + len(n.Edges)
-			copy(edges[ei:end], n.Edges)
-			dst.Edges = edges[ei:end:end]
-			ei = end
-		}
-		if len(n.OutputDistCols) > 0 {
-			end := ci + len(n.OutputDistCols)
-			copy(cols[ci:end], n.OutputDistCols)
-			dst.OutputDistCols = cols[ci:end:end]
-			ci = end
-		}
-		if len(n.OutputOrdering) > 0 {
-			end := ci + len(n.OutputOrdering)
-			copy(cols[ci:end], n.OutputOrdering)
-			dst.OutputOrdering = cols[ci:end:end]
-			ci = end
-		}
+		dst.Edges = copySubSlice(edges, &ei, n.Edges)
+		dst.OutputDistCols = copySubSlice(cols, &ci, n.OutputDistCols)
+		dst.OutputOrdering = copySubSlice(cols, &ci, n.OutputOrdering)
 		lk := a.links[ref-1]
 		dst.Left = clone(lk.left)
 		dst.Right = clone(lk.right)

@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -134,22 +135,11 @@ type analyzedSampleRow struct {
 }
 
 func compareSampleRow(a, b analyzedSampleRow) int {
-	if a.priority < b.priority {
-		return -1
-	}
-	if a.priority > b.priority {
-		return 1
-	}
-	if c := strings.Compare(a.partition, b.partition); c != 0 {
-		return c
-	}
-	if a.ordinal < b.ordinal {
-		return -1
-	}
-	if a.ordinal > b.ordinal {
-		return 1
-	}
-	return 0
+	return cmp.Or(
+		cmp.Compare(a.priority, b.priority),
+		strings.Compare(a.partition, b.partition),
+		cmp.Compare(a.ordinal, b.ordinal),
+	)
 }
 
 // PartitionAnalysis is an immutable synopsis for one disjoint shard at a pinned
@@ -395,11 +385,7 @@ func MergePartitionStatistics(ctx context.Context, partitions ...*PartitionAnaly
 			values []string
 			count  int
 		}
-		type countSlot struct {
-			hash uint64
-			idx  int32 // 1-based index into freqs; 0 = empty
-		}
-		counts := make([]countSlot, max(64, nextIndexPow2(len(a.sample)*2+1)))
+		counts := make(map[string]int, len(a.sample))
 		var freqs []frequency
 		var keyBuf []byte
 		for _, row := range a.sample {
@@ -410,45 +396,17 @@ func MergePartitionStatistics(ctx context.Context, partitions ...*PartitionAnaly
 				}
 				keyBuf = append(keyBuf, row.values[ordinal]...)
 			}
-			h := xxhash.Sum64(keyBuf)
-			if (len(freqs)+1)*10 > len(counts)*7 {
-				old := counts
-				next := make([]countSlot, len(old)*2)
-				m := uint64(len(next) - 1)
-				for _, sl := range old {
-					if sl.idx == 0 {
-						continue
-					}
-					pos := sl.hash & m
-					for next[pos].idx != 0 {
-						pos = (pos + 1) & m
-					}
-					next[pos] = sl
-				}
-				counts = next
+			if idx, ok := counts[string(keyBuf)]; ok {
+				freqs[idx].count++
+				continue
 			}
-			m := uint64(len(counts) - 1)
-			found := false
-			for pos := h & m; ; pos = (pos + 1) & m {
-				sl := &counts[pos]
-				if sl.idx == 0 {
-					values := make([]string, len(paths))
-					for i, ordinal := range a.ordinals[gi] {
-						values[i] = row.values[ordinal]
-					}
-					key := string(keyBuf)
-					sl.hash = h
-					sl.idx = int32(len(freqs) + 1)
-					freqs = append(freqs, frequency{key: key, values: values, count: 1})
-					break
-				}
-				if sl.hash == h && freqs[sl.idx-1].key == string(keyBuf) {
-					freqs[sl.idx-1].count++
-					found = true
-					break
-				}
+			values := make([]string, len(paths))
+			for i, ordinal := range a.ordinals[gi] {
+				values[i] = row.values[ordinal]
 			}
-			_ = found
+			key := string(keyBuf)
+			counts[key] = len(freqs)
+			freqs = append(freqs, frequency{key: key, values: values, count: 1})
 		}
 		slices.SortFunc(freqs, func(a, b frequency) int {
 			if a.count != b.count {

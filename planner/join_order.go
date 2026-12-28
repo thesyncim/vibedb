@@ -3,6 +3,7 @@ package planner
 import (
 	"math"
 	"math/bits"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -68,15 +69,7 @@ func (t JoinTableStats) Column(name string) (JoinColumnStats, bool) {
 		return JoinColumnStats{}, false
 	}
 	// Columns are typically sorted by name, but fall back cleanly if not.
-	lo, hi := 0, len(t.Columns)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if t.Columns[mid].Name < name {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	lo := sort.Search(len(t.Columns), func(i int) bool { return t.Columns[i].Name >= name })
 	if lo < len(t.Columns) && t.Columns[lo].Name == name {
 		return t.Columns[lo], true
 	}
@@ -247,14 +240,11 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	var otherSelsBuf [4]float64
 	sels := otherSelsBuf[:0]
 
-	findOrAddGroup := func(col string) *relColFilterGroup {
-		for i := range groups {
-			if groups[i].col == col {
-				return &groups[i]
-			}
+	canonNonNull := func(raw string) (string, bool) {
+		if isNullScalarJSON(raw) {
+			return "", false
 		}
-		groups = append(groups, relColFilterGroup{col: col})
-		return &groups[len(groups)-1]
+		return canonicalScalarOrRaw(raw), true
 	}
 
 	for _, f := range rel.Filters {
@@ -266,7 +256,11 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			sels = append(sels, sel)
 			continue
 		}
-		g := findOrAddGroup(f.Column)
+		var g *relColFilterGroup
+		groups, g = findOrAddCol(groups,
+			func(x *relColFilterGroup) bool { return x.col == f.Column },
+			func() relColFilterGroup { return relColFilterGroup{col: f.Column} },
+		)
 		switch f.Op {
 		case JoinFilterIsNull:
 			g.hasIsNull = true
@@ -274,22 +268,12 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			g.hasIsNotNull = true
 		case JoinFilterEq:
 			g.hasStrict = true
-			val := f.LowerJSON
-			if val == "" {
-				val = f.UpperJSON
-			}
-			if val != "" {
-				if isNullScalarJSON(val) {
+			if val := firstNonEmpty(f.LowerJSON, f.UpperJSON); val != "" {
+				c, ok := canonNonNull(val)
+				if !ok || (g.eqKnown && !equalCanonicalScalars(g.eqVal, c)) {
 					return 0
 				}
-				if c, err := CanonicalScalarJSON(val); err == nil {
-					val = c
-				}
-				if g.eqKnown && !equalCanonicalScalars(g.eqVal, val) {
-					return 0
-				}
-				g.eqKnown = true
-				g.eqVal = val
+				g.eqKnown, g.eqVal = true, c
 			}
 			g.hasEq = true
 		case JoinFilterIn:
@@ -303,41 +287,34 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			g.hasIn = true
 		case JoinFilterLt, JoinFilterLte:
 			g.hasStrict = true
-			if f.UpperJSON != "" {
-				if isNullScalarJSON(f.UpperJSON) {
-					return 0
-				}
-				if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
-					g.tightenUpper(c, f.Op == JoinFilterLte)
-				} else {
-					g.extraFilters = append(g.extraFilters, f)
-				}
+			if f.UpperJSON == "" {
+				g.extraFilters = append(g.extraFilters, f)
+			} else if isNullScalarJSON(f.UpperJSON) {
+				return 0
+			} else if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
+				g.tightenUpper(c, f.Op == JoinFilterLte)
 			} else {
 				g.extraFilters = append(g.extraFilters, f)
 			}
 		case JoinFilterGt, JoinFilterGte:
 			g.hasStrict = true
-			if f.LowerJSON != "" {
-				if isNullScalarJSON(f.LowerJSON) {
-					return 0
-				}
-				if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
-					g.tightenLower(c, f.Op == JoinFilterGte)
-				} else {
-					g.extraFilters = append(g.extraFilters, f)
-				}
+			if f.LowerJSON == "" {
+				g.extraFilters = append(g.extraFilters, f)
+			} else if isNullScalarJSON(f.LowerJSON) {
+				return 0
+			} else if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
+				g.tightenLower(c, f.Op == JoinFilterGte)
 			} else {
 				g.extraFilters = append(g.extraFilters, f)
 			}
 		case JoinFilterBetween:
 			g.hasStrict = true
-			if f.LowerJSON != "" && f.UpperJSON != "" {
-				if isNullScalarJSON(f.LowerJSON) || isNullScalarJSON(f.UpperJSON) {
-					return 0
-				}
-				cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
-				cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
-				if errLo == nil && errHi == nil {
+			if f.LowerJSON == "" || f.UpperJSON == "" {
+				g.extraFilters = append(g.extraFilters, f)
+			} else if isNullScalarJSON(f.LowerJSON) || isNullScalarJSON(f.UpperJSON) {
+				return 0
+			} else if cLo, errLo := CanonicalScalarJSON(f.LowerJSON); errLo == nil {
+				if cHi, errHi := CanonicalScalarJSON(f.UpperJSON); errHi == nil {
 					g.tightenLower(cLo, true)
 					g.tightenUpper(cHi, true)
 				} else {
@@ -348,20 +325,13 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			}
 		case JoinFilterNeq:
 			g.hasStrict = true
-			val := f.LowerJSON
-			if val == "" {
-				val = f.UpperJSON
-			}
-			if val != "" {
-				if isNullScalarJSON(val) {
+			if val := firstNonEmpty(f.LowerJSON, f.UpperJSON); val != "" {
+				c, ok := canonNonNull(val)
+				if !ok {
 					return 0
 				}
-				if c, err := CanonicalScalarJSON(val); err == nil {
-					val = c
-				}
 				if !g.neqKnown {
-					g.neqKnown = true
-					g.neqVal = val
+					g.neqKnown, g.neqVal = true, c
 				}
 			}
 			g.neqCount++
@@ -376,6 +346,15 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		}
 	}
 
+	emit := func(h JoinFilterHint) bool {
+		sel, contradictory := estimateSingleFilterSelectivity(rel, h, base)
+		if contradictory {
+			return false
+		}
+		sels = append(sels, sel)
+		return true
+	}
+
 	for i := range groups {
 		g := &groups[i]
 		// Contradiction: IS NULL combined with IS NOT NULL or any strict predicate.
@@ -383,8 +362,7 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			return 0
 		}
 		if g.hasIsNull {
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIsNull}, base)
-			sels = append(sels, sel)
+			emit(JoinFilterHint{Column: g.col, Op: JoinFilterIsNull})
 			continue
 		}
 		if empty, point := g.canonicalBounds(); empty {
@@ -401,49 +379,38 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		}
 
 		// Emit at most one dominant selectivity per column (no double-counting subsumed bounds).
+		var hint JoinFilterHint
 		switch {
 		case g.hasEq:
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterEq, LowerJSON: g.eqVal}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: JoinFilterEq, LowerJSON: g.eqVal}
 		case g.hasIn:
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIn, InCount: g.inCount}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: JoinFilterIn, InCount: g.inCount}
 		case g.hasLo && g.hasHi:
-			sel, contradictory := estimateSingleFilterSelectivity(rel, JoinFilterHint{
-				Column: g.col, Op: JoinFilterBetween, LowerJSON: g.loVal, UpperJSON: g.hiVal,
-			}, base)
-			if contradictory {
-				return 0
-			}
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: JoinFilterBetween, LowerJSON: g.loVal, UpperJSON: g.hiVal}
 		case g.hasLo:
 			op := JoinFilterGt
 			if g.loInc {
 				op = JoinFilterGte
 			}
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: op, LowerJSON: g.loVal}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: op, LowerJSON: g.loVal}
 		case g.hasHi:
 			op := JoinFilterLt
 			if g.hiInc {
 				op = JoinFilterLte
 			}
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: op, UpperJSON: g.hiVal}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: op, UpperJSON: g.hiVal}
 		case g.neqCount > 0:
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterNeq, LowerJSON: g.neqVal}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: JoinFilterNeq, LowerJSON: g.neqVal}
 		case g.hasIsNotNull && len(g.extraFilters) == 0:
-			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIsNotNull}, base)
-			sels = append(sels, sel)
+			hint = JoinFilterHint{Column: g.col, Op: JoinFilterIsNotNull}
 		}
-
+		if hint.Column != "" && !emit(hint) {
+			return 0
+		}
 		for _, ef := range g.extraFilters {
-			sel, contradictory := estimateSingleFilterSelectivity(rel, ef, base)
-			if contradictory {
+			if !emit(ef) {
 				return 0
 			}
-			sels = append(sels, sel)
 		}
 	}
 
@@ -451,14 +418,7 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	if sel <= 0 {
 		return 0
 	}
-	est := base * sel
-	if est < 1.0 {
-		est = 1.0
-	}
-	if est > base {
-		est = base
-	}
-	return est
+	return clampSelectivity(base*sel, 1.0, base)
 }
 
 func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, baseRows float64) (float64, bool) {
@@ -513,23 +473,21 @@ func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, ba
 			return clampSelectivity(k*nonNullFrac/float64(cs.DistinctEstimate), minFloor, nonNullFrac), false
 		}
 		return clampSelectivity(0.1*k, 0.01, 0.9), false
-	case JoinFilterLt, JoinFilterLte:
-		if f.UpperJSON != "" && isNullScalarJSON(f.UpperJSON) {
+	case JoinFilterLt, JoinFilterLte, JoinFilterGt, JoinFilterGte:
+		isUpper := f.Op == JoinFilterLt || f.Op == JoinFilterLte
+		bound := f.LowerJSON
+		if isUpper {
+			bound = f.UpperJSON
+		}
+		if bound != "" && isNullScalarJSON(bound) {
 			return 0, true
 		}
-		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && f.UpperJSON != "" {
-			if frac, ok := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.UpperJSON); ok {
+		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && bound != "" {
+			if frac, ok := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, bound); ok {
+				if !isUpper {
+					frac = 1.0 - frac
+				}
 				return clampSelectivity(nonNullFrac*frac, minFloor, nonNullFrac), false
-			}
-		}
-		return 0.33, false
-	case JoinFilterGt, JoinFilterGte:
-		if f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON) {
-			return 0, true
-		}
-		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && f.LowerJSON != "" {
-			if frac, ok := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.LowerJSON); ok {
-				return clampSelectivity(nonNullFrac*(1.0-frac), minFloor, nonNullFrac), false
 			}
 		}
 		return 0.33, false
@@ -689,6 +647,18 @@ func stringToOrderFloat(s string) float64 {
 // intermediate (with leftRows rows) and a right relation (with rightRows rows)
 // across the given equijoin edges, using HLL NDV and null fractions when
 // available.
+func hllJoinSideStats(stats JoinTableStats, hasStats bool, colName string, rows float64) (ndv, nf float64) {
+	if col, ok := stats.Column(colName); ok && col.DistinctEstimate > 0 {
+		ndv, nf = float64(col.DistinctEstimate), col.NullFraction()
+	} else {
+		ndv = max(1.0, rows)
+	}
+	if hasStats && stats.RowCount > 0 && ndv > rows {
+		ndv = max(1.0, rows)
+	}
+	return ndv, nf
+}
+
 func EstimateJoinCardinality(
 	leftRows, rightRows float64,
 	relations []JoinRelationInput,
@@ -702,49 +672,15 @@ func EstimateJoinCardinality(
 	}
 	var edgeSelsBuf [8]float64
 	edgeSels := edgeSelsBuf[:0]
-	for i := range edges {
-		e := edges[i]
-		lRel := relations[e.Left]
-		rRel := relations[e.Right]
-		lCol, hasL := lRel.Stats.Column(e.LeftCol)
-		rCol, hasR := rRel.Stats.Column(e.RightCol)
-
-		var ndvL, ndvR float64
-		var nfL, nfR float64
-		if hasL && lCol.DistinctEstimate > 0 {
-			ndvL = float64(lCol.DistinctEstimate)
-			nfL = lCol.NullFraction()
-		} else {
-			ndvL = math.Max(1.0, leftRows)
-		}
-		if hasR && rCol.DistinctEstimate > 0 {
-			ndvR = float64(rCol.DistinctEstimate)
-			nfR = rCol.NullFraction()
-		} else {
-			ndvR = math.Max(1.0, rightRows)
-		}
-
-		// Scale base NDV down if local filters reduced the relation below its base NDV.
-		if lRel.HasStats && lRel.Stats.RowCount > 0 && ndvL > leftRows {
-			ndvL = math.Max(1.0, leftRows)
-		}
-		if rRel.HasStats && rRel.Stats.RowCount > 0 && ndvR > rightRows {
-			ndvR = math.Max(1.0, rightRows)
-		}
-
-		denom := math.Max(ndvL, ndvR)
-		if denom < 1.0 {
-			denom = 1.0
-		}
-		edgeSel := (1.0 - nfL) * (1.0 - nfR) / denom
-		edgeSels = append(edgeSels, clampSelectivity(edgeSel, 1.0/math.Max(leftRows*rightRows, 1.0), 1.0))
+	for _, e := range edges {
+		lRel, rRel := relations[e.Left], relations[e.Right]
+		ndvL, nfL := hllJoinSideStats(lRel.Stats, lRel.HasStats, e.LeftCol, leftRows)
+		ndvR, nfR := hllJoinSideStats(rRel.Stats, rRel.HasStats, e.RightCol, rightRows)
+		edgeSel := (1.0 - nfL) * (1.0 - nfR) / max(1.0, max(ndvL, ndvR))
+		edgeSels = append(edgeSels, clampSelectivity(edgeSel, 1.0/max(leftRows*rightRows, 1.0), 1.0))
 	}
 	sel := CombineSelectivitiesBackoff(edgeSels)
-	est := leftRows * rightRows * sel
-	if est < 1.0 {
-		est = 1.0
-	}
-	return est
+	return max(1.0, leftRows*rightRows*sel)
 }
 
 // PlanInnerJoinOrder computes a cost-based left-deep join order and per-stage
@@ -883,16 +819,10 @@ func planInnerJoinOrderDP(input JoinOrderInput, relRows []float64) JoinOrderPlan
 			}
 			rRows := relRows[next]
 			outRows := EstimateJoinCardinality(cur.rows, rRows, input.Relations, stepEdges)
-			buildRight := rRows <= cur.rows
-			smallSide, largeSide := cur.rows, rRows
-			if buildRight {
-				smallSide, largeSide = rRows, cur.rows
-			}
-			crossPenalty := 0.0
+			buildRight, stepCost := hashStepCost(cur.rows, rRows, outRows)
 			if len(stepEdges) == 0 {
-				crossPenalty = 1e6
+				stepCost += 1e6
 			}
-			stepCost := joinBuildWeight*smallSide + joinProbeWeight*largeSide + joinOutputWeight*outRows + crossPenalty
 			totalCost := cur.cost + stepCost
 
 			nextMask := mask | int(bit)
@@ -975,12 +905,7 @@ func planInnerJoinOrderGreedy(input JoinOrderInput, relRows []float64) JoinOrder
 			}
 			rRows := relRows[cand]
 			outRows := EstimateJoinCardinality(curRows, rRows, input.Relations, stepEdges)
-			br := rRows <= curRows
-			smallSide, largeSide := curRows, rRows
-			if br {
-				smallSide, largeSide = rRows, curRows
-			}
-			cost := joinBuildWeight*smallSide + joinProbeWeight*largeSide + joinOutputWeight*outRows
+			br, cost := hashStepCost(curRows, rRows, outRows)
 			if bestIdx < 0 || (connected && !bestConnected) ||
 				cost < bestCost*(1.0-joinCostTieEpsilon) {
 				bestIdx = cand
@@ -1004,6 +929,15 @@ func planInnerJoinOrderGreedy(input JoinOrderInput, relRows []float64) JoinOrder
 		EstimatedCost: totalCost,
 		Reordered:     isReordered(order),
 	}
+}
+
+func hashStepCost(curRows, rRows, outRows float64) (buildRight bool, cost float64) {
+	buildRight = rRows <= curRows
+	smallSide, largeSide := curRows, rRows
+	if buildRight {
+		smallSide, largeSide = rRows, curRows
+	}
+	return buildRight, joinBuildWeight*smallSide + joinProbeWeight*largeSide + joinOutputWeight*outRows
 }
 
 func isReordered(order []int) bool {

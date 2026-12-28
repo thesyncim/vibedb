@@ -258,37 +258,17 @@ func AppendCanonicalStatisticNumber(dst, value []byte) ([]byte, error) {
 			}
 		}
 	}
-	if fastExp {
-		expTotal := expInt + adjustment
-		if negative {
-			dst = append(dst, '-')
-		}
-		dst = append(dst, value[first])
-		if significantDigits > 1 {
-			dst = append(dst, '.')
-			for index := first + 1; index <= last; index++ {
-				if value[index] != '.' {
-					dst = append(dst, value[index])
-				}
+	var exponent big.Int
+	if !fastExp {
+		if exponentAt < len(value) {
+			if _, ok := exponent.SetString(byteview.String(expBytes), 10); !ok {
+				return dst, errors.New("number has an invalid exponent")
 			}
 		}
-		if expTotal != 0 {
-			dst = append(dst, 'e')
-			dst = strconv.AppendInt(dst, expTotal, 10)
-		}
-		return dst, nil
+		var adjustmentInteger big.Int
+		adjustmentInteger.SetInt64(adjustment)
+		exponent.Add(&exponent, &adjustmentInteger)
 	}
-
-	var exponent big.Int
-	if exponentAt < len(value) {
-		if _, ok := exponent.SetString(byteview.String(expBytes), 10); !ok {
-			return dst, errors.New("number has an invalid exponent")
-		}
-	}
-	var adjustmentInteger big.Int
-	adjustmentInteger.SetInt64(adjustment)
-	exponent.Add(&exponent, &adjustmentInteger)
-
 	if negative {
 		dst = append(dst, '-')
 	}
@@ -301,7 +281,12 @@ func AppendCanonicalStatisticNumber(dst, value []byte) ([]byte, error) {
 			}
 		}
 	}
-	if exponent.Sign() != 0 {
+	if fastExp {
+		if expTotal := expInt + adjustment; expTotal != 0 {
+			dst = append(dst, 'e')
+			dst = strconv.AppendInt(dst, expTotal, 10)
+		}
+	} else if exponent.Sign() != 0 {
 		dst = append(dst, 'e')
 		dst = exponent.Append(dst, 10)
 	}

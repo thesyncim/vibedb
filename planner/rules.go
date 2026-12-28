@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -131,19 +132,11 @@ func (m *Memo) Explore(ctx context.Context, rules []Rule) error {
 		}
 	}
 	slices.SortStableFunc(ordered, func(a, b Rule) int {
-		if a.Phase() != b.Phase() {
-			return int(a.Phase()) - int(b.Phase())
-		}
-		if a.Priority() != b.Priority() {
-			return b.Priority() - a.Priority()
-		}
-		if a.Name() < b.Name() {
-			return -1
-		}
-		if a.Name() > b.Name() {
-			return 1
-		}
-		return 0
+		return cmp.Or(
+			cmp.Compare(a.Phase(), b.Phase()),
+			cmp.Compare(b.Priority(), a.Priority()),
+			cmp.Compare(a.Name(), b.Name()),
+		)
 	})
 	startGroups, startExpressions := len(m.groups), len(m.expressions)
 	startPayload, startRuleApps := m.payloadBytes, m.ruleApps
@@ -325,13 +318,13 @@ func (c *RelMemoCatalog) StandardCascadesRules() []Rule {
 		joinAssociativityRule{catalog: c},
 		// Implementation rules with priority/promise ordering.
 		implScanRule{catalog: c},
-		implFilterRule{},
-		implProjectRule{},
+		implMapRule{name: "impl-filter", priority: 90, arity: -1, ops: []implOpPair{{OpLogicalFilter, OpFilter}}},
+		implMapRule{name: "impl-project", priority: 90, arity: -1, ops: []implOpPair{{OpLogicalProject, OpProject}}},
 		implJoinRule{catalog: c},
-		implSemiAntiJoinRule{},
+		implMapRule{name: "impl-semi-anti-join", priority: 80, arity: 2, ops: []implOpPair{{OpLogicalSemiJoin, OpSemiHashJoin}, {OpLogicalAntiJoin, OpAntiHashJoin}}},
 		implAggregateRule{catalog: c},
-		implSortTopKLimitRule{},
-		implUnionEmptyRule{},
+		implMapRule{name: "impl-sort-topk-limit", priority: 85, arity: -1, ops: []implOpPair{{OpLogicalSort, OpSort}, {OpLogicalTopN, OpTopK}, {OpLogicalLimit, OpLimit}}},
+		implMapRule{name: "impl-union-empty", priority: 95, arity: -1, ops: []implOpPair{{OpLogicalUnionAll, OpUnionAll}, {OpLogicalEmpty, OpEmpty}, {OpLogicalValues, OpValues}}},
 	}
 }
 
@@ -428,19 +421,11 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 		// Estimate realistic B ⋈ C cardinality without collapsing disconnected cross products.
 		bRows := bLog.Rows.Normalize(1000).Value
 		bJoinCols, cJoinCols := p2.joinKeySets(bCols, cCols)
+		cKeyUnique, bKeyUnique := cLog.HasUniqueKey(cJoinCols), bLog.HasUniqueKey(bJoinCols)
 		var bcRows float64
-		if bRows <= 0 || cRows <= 0 {
-			bcRows = 0
-		} else {
-			switch {
-			case cLog.HasUniqueKey(cJoinCols) && !bJoinCols.Empty():
-				bcRows = bRows
-			case bLog.HasUniqueKey(bJoinCols) && !cJoinCols.Empty():
-				bcRows = cRows
-			case !bJoinCols.Empty() && !cJoinCols.Empty():
-				bcRows = max(1, (bRows*cRows)/max(1, max(bRows, cRows)))
-			default:
-				bcRows = bRows * cRows
+		if bRows > 0 && cRows > 0 {
+			bcRows = estimateJoinBaseRows(bRows, cRows, bKeyUnique, cKeyUnique, bJoinCols, cJoinCols)
+			if bJoinCols.Empty() || cJoinCols.Empty() {
 				if p2 != nil && p2.Kind != PredTrue {
 					bcRows = max(1, bcRows*0.33)
 				}
@@ -455,17 +440,7 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 		if bcEquiv.Contradictory() {
 			bcRows = 0
 		}
-		var bcUnique [][]ColumnID
-		if cLog.HasUniqueKey(cJoinCols) {
-			bcUnique = append(bcUnique, cloneUniqueKeys(bLog.UniqueKeys)...)
-		}
-		if bLog.HasUniqueKey(bJoinCols) {
-			bcUnique = append(bcUnique, cloneUniqueKeys(cLog.UniqueKeys)...)
-		}
-		if len(bcUnique) == 0 && len(bLog.UniqueKeys) > 0 && len(cLog.UniqueKeys) > 0 {
-			combined := append(slices.Clone(bLog.UniqueKeys[0]), cLog.UniqueKeys[0]...)
-			bcUnique = append(bcUnique, combined)
-		}
+		bcUnique := propagateJoinUniqueKeys(bLog, cLog, JoinInner, bKeyUnique, cKeyUnique)
 
 		bcLogical := LogicalProperties{
 			Rows:        ExactEstimate(bcRows),
@@ -531,32 +506,38 @@ func (r implScanRule) Apply(call *RuleCall) error {
 	return nil
 }
 
-type implFilterRule struct{}
-
-func (implFilterRule) Name() string     { return "impl-filter" }
-func (implFilterRule) Phase() RulePhase { return ImplementPhase }
-func (implFilterRule) Priority() int    { return 90 }
-func (implFilterRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
-	return expr.Op == OpLogicalFilter
+type implOpPair struct {
+	from, to Operator
 }
-func (implFilterRule) Apply(call *RuleCall) error {
+
+type implMapRule struct {
+	name     string
+	priority int
+	arity    int // -1 accepts any child count
+	ops      []implOpPair
+}
+
+func (r implMapRule) Name() string     { return r.name }
+func (r implMapRule) Phase() RulePhase { return ImplementPhase }
+func (r implMapRule) Priority() int    { return r.priority }
+func (r implMapRule) mapOp(op Operator) (Operator, bool) {
+	for _, p := range r.ops {
+		if p.from == op {
+			return p.to, true
+		}
+	}
+	return OpInvalid, false
+}
+func (r implMapRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	if r.arity >= 0 && len(expr.Children) != r.arity {
+		return false
+	}
+	_, ok := r.mapOp(expr.Op)
+	return ok
+}
+func (r implMapRule) Apply(call *RuleCall) error {
 	expr := call.Expr()
-	expr.Op = OpFilter
-	_, _, err := call.Yield(expr)
-	return err
-}
-
-type implProjectRule struct{}
-
-func (implProjectRule) Name() string     { return "impl-project" }
-func (implProjectRule) Phase() RulePhase { return ImplementPhase }
-func (implProjectRule) Priority() int    { return 90 }
-func (implProjectRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
-	return expr.Op == OpLogicalProject
-}
-func (implProjectRule) Apply(call *RuleCall) error {
-	expr := call.Expr()
-	expr.Op = OpProject
+	expr.Op, _ = r.mapOp(expr.Op)
 	_, _, err := call.Yield(expr)
 	return err
 }
@@ -579,25 +560,6 @@ func (r implJoinRule) Apply(call *RuleCall) error {
 		}
 	}
 	return nil
-}
-
-type implSemiAntiJoinRule struct{}
-
-func (implSemiAntiJoinRule) Name() string     { return "impl-semi-anti-join" }
-func (implSemiAntiJoinRule) Phase() RulePhase { return ImplementPhase }
-func (implSemiAntiJoinRule) Priority() int    { return 80 }
-func (implSemiAntiJoinRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
-	return (expr.Op == OpLogicalSemiJoin || expr.Op == OpLogicalAntiJoin) && len(expr.Children) == 2
-}
-func (implSemiAntiJoinRule) Apply(call *RuleCall) error {
-	expr := call.Expr()
-	if expr.Op == OpLogicalSemiJoin {
-		expr.Op = OpSemiHashJoin
-	} else {
-		expr.Op = OpAntiHashJoin
-	}
-	_, _, err := call.Yield(expr)
-	return err
 }
 
 type implAggregateRule struct{ catalog *RelMemoCatalog }
@@ -631,49 +593,5 @@ func (r implAggregateRule) Apply(call *RuleCall) error {
 		return err
 	}
 	_, _, err := call.Yield(Expression{Op: OpFinalAggregate, Private: expr.Private, Children: expr.Children})
-	return err
-}
-
-type implSortTopKLimitRule struct{}
-
-func (implSortTopKLimitRule) Name() string     { return "impl-sort-topk-limit" }
-func (implSortTopKLimitRule) Phase() RulePhase { return ImplementPhase }
-func (implSortTopKLimitRule) Priority() int    { return 85 }
-func (implSortTopKLimitRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
-	return expr.Op == OpLogicalSort || expr.Op == OpLogicalTopN || expr.Op == OpLogicalLimit
-}
-func (implSortTopKLimitRule) Apply(call *RuleCall) error {
-	expr := call.Expr()
-	switch expr.Op {
-	case OpLogicalSort:
-		expr.Op = OpSort
-	case OpLogicalTopN:
-		expr.Op = OpTopK
-	case OpLogicalLimit:
-		expr.Op = OpLimit
-	}
-	_, _, err := call.Yield(expr)
-	return err
-}
-
-type implUnionEmptyRule struct{}
-
-func (implUnionEmptyRule) Name() string     { return "impl-union-empty" }
-func (implUnionEmptyRule) Phase() RulePhase { return ImplementPhase }
-func (implUnionEmptyRule) Priority() int    { return 95 }
-func (implUnionEmptyRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
-	return expr.Op == OpLogicalUnionAll || expr.Op == OpLogicalEmpty || expr.Op == OpLogicalValues
-}
-func (implUnionEmptyRule) Apply(call *RuleCall) error {
-	expr := call.Expr()
-	switch expr.Op {
-	case OpLogicalUnionAll:
-		expr.Op = OpUnionAll
-	case OpLogicalEmpty:
-		expr.Op = OpEmpty
-	case OpLogicalValues:
-		expr.Op = OpValues
-	}
-	_, _, err := call.Yield(expr)
 	return err
 }

@@ -136,17 +136,9 @@ func (s *SignedScratch) configure(nodes int) bool {
 	return !s.FixedCapacity || (nodes <= s.Capacity() && nodes <= cap(s.nodeBuf))
 }
 
-// SignedComponentsInto runs Davis clusterability decomposition over the induced
-// subgraph on nodes in r with zero allocations when scratch is pre-sized or reused.
-func (r *VGraphReader) SignedComponentsInto(
-	nodes []NodeID,
-	posEdgeMask, negEdgeMask uint64,
-	asOf Day,
-	scratch *SignedScratch,
-) (SignedResult, error) {
-	if r == nil || r.inner == nil {
-		return SignedResult{}, vgraph.ErrClosed
-	}
+func runSignedComponents[R interface {
+	SignedComponentsInto([]uint32, uint64, uint64, int32, *vgraph.SignedScratch) (vgraph.SignedResult, error)
+}](inner R, nodes []NodeID, posEdgeMask, negEdgeMask uint64, asOf Day, scratch *SignedScratch) (SignedResult, error) {
 	if scratch == nil {
 		scratch = &SignedScratch{}
 	}
@@ -154,13 +146,22 @@ func (r *VGraphReader) SignedComponentsInto(
 		return SignedResult{}, ErrScratchTooSmall
 	}
 	scratch.nodeBuf = copyNodeIDsToUint32(scratch.nodeBuf, nodes)
-	raw, err := r.inner.SignedComponentsInto(
+	raw, err := inner.SignedComponentsInto(
 		scratch.nodeBuf, posEdgeMask, negEdgeMask, int32(asOf), &scratch.inner,
 	)
 	if err != nil {
 		return SignedResult{}, err
 	}
 	return scratch.copyResult(raw)
+}
+
+// SignedComponentsInto runs Davis clusterability decomposition over the induced
+// subgraph on nodes in r with zero allocations when scratch is pre-sized or reused.
+func (r *VGraphReader) SignedComponentsInto(nodes []NodeID, posEdgeMask, negEdgeMask uint64, asOf Day, scratch *SignedScratch) (SignedResult, error) {
+	if r == nil || r.inner == nil {
+		return SignedResult{}, vgraph.ErrClosed
+	}
+	return runSignedComponents(r.inner, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
 }
 
 func (scratch *SignedScratch) copyResult(raw vgraph.SignedResult) (SignedResult, error) {

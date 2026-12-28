@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 )
@@ -346,22 +347,13 @@ func (e *EquivClasses) canonicalize() {
 	slices.SortFunc(e.classes, func(a, b EquivClass) int {
 		fa, oka := a.Members.First()
 		fb, okb := b.Members.First()
-		if !oka && !okb {
-			return strings.Compare(a.ConstantJSON, b.ConstantJSON)
-		}
-		if !oka {
-			return -1
-		}
-		if !okb {
+		if oka != okb {
+			if !oka {
+				return -1
+			}
 			return 1
 		}
-		if fa < fb {
-			return -1
-		}
-		if fa > fb {
-			return 1
-		}
-		return strings.Compare(a.ConstantJSON, b.ConstantJSON)
+		return cmp.Or(cmp.Compare(fa, fb), strings.Compare(a.ConstantJSON, b.ConstantJSON))
 	})
 }
 

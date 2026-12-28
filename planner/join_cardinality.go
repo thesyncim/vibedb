@@ -115,39 +115,12 @@ func estimateJoinCardinalityAdvancedSets(
 		}
 
 		// Fallback to JoinTableStats HLL NDV + null fraction + containment.
-		lCol, hasL := lSpec.Stats.Column(lColName)
-		rCol, hasR := rSpec.Stats.Column(rColName)
-		var ndvL, ndvR, nfL, nfR float64
-		if hasL && lCol.DistinctEstimate > 0 {
-			ndvL = float64(lCol.DistinctEstimate)
-			nfL = lCol.NullFraction()
-		} else {
-			ndvL = max(1.0, leftRows)
-		}
-		if hasR && rCol.DistinctEstimate > 0 {
-			ndvR = float64(rCol.DistinctEstimate)
-			nfR = rCol.NullFraction()
-		} else {
-			ndvR = max(1.0, rightRows)
-		}
-		if nfL > maxLeftNullFrac {
-			maxLeftNullFrac = nfL
-		}
-		if nfR > maxRightNullFrac {
-			maxRightNullFrac = nfR
-		}
-		if lSpec.HasStats && lSpec.Stats.RowCount > 0 && ndvL > leftRows {
-			ndvL = max(1.0, leftRows)
-		}
-		if rSpec.HasStats && rSpec.Stats.RowCount > 0 && ndvR > rightRows {
-			ndvR = max(1.0, rightRows)
-		}
-		semiR := min(1.0, ndvR/max(1.0, ndvL)) * (1.0 - nfL)
-		if semiR < minSemiRatio {
-			minSemiRatio = semiR
-		}
-		denom := max(1.0, max(ndvL, ndvR))
-		sel := (1.0 - nfL) * (1.0 - nfR) / denom
+		ndvL, nfL := hllJoinSideStats(lSpec.Stats, lSpec.HasStats, lColName, leftRows)
+		ndvR, nfR := hllJoinSideStats(rSpec.Stats, rSpec.HasStats, rColName, rightRows)
+		maxLeftNullFrac = max(maxLeftNullFrac, nfL)
+		maxRightNullFrac = max(maxRightNullFrac, nfR)
+		minSemiRatio = min(minSemiRatio, min(1.0, ndvR/max(1.0, ndvL))*(1.0-nfL))
+		sel := (1.0 - nfL) * (1.0 - nfR) / max(1.0, max(ndvL, ndvR))
 		edgeSels = append(edgeSels, clampSelectivity(sel, 1.0/max(leftRows*rightRows, 1.0), 1.0))
 	}
 

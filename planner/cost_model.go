@@ -66,62 +66,33 @@ func DefaultCostConfig() CostConfig {
 	}
 }
 
+func defaultPos(v, def float64) float64 {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
 func (c CostConfig) withDefaults() CostConfig {
 	d := DefaultCostConfig()
-	if c.SeqScanRowCPU <= 0 {
-		c.SeqScanRowCPU = d.SeqScanRowCPU
-	}
-	if c.IndexProbeCPU <= 0 {
-		c.IndexProbeCPU = d.IndexProbeCPU
-	}
-	if c.FilterEvalCPU <= 0 {
-		c.FilterEvalCPU = d.FilterEvalCPU
-	}
-	if c.ProjectRowCPU <= 0 {
-		c.ProjectRowCPU = d.ProjectRowCPU
-	}
-	if c.HashBuildRowCPU <= 0 {
-		c.HashBuildRowCPU = d.HashBuildRowCPU
-	}
-	if c.HashProbeRowCPU <= 0 {
-		c.HashProbeRowCPU = d.HashProbeRowCPU
-	}
-	if c.MergeJoinRowCPU <= 0 {
-		c.MergeJoinRowCPU = d.MergeJoinRowCPU
-	}
-	if c.SortCompareCPU <= 0 {
-		c.SortCompareCPU = d.SortCompareCPU
-	}
-	if c.AggRowCPU <= 0 {
-		c.AggRowCPU = d.AggRowCPU
-	}
-	if c.PageBytes <= 0 {
-		c.PageBytes = d.PageBytes
-	}
-	if c.SeqPageIO <= 0 {
-		c.SeqPageIO = d.SeqPageIO
-	}
-	if c.RandomPageIO <= 0 {
-		c.RandomPageIO = d.RandomPageIO
-	}
-	if c.NetworkByteCost <= 0 {
-		c.NetworkByteCost = d.NetworkByteCost
-	}
-	if c.NetworkRPCRoundTrip <= 0 {
-		c.NetworkRPCRoundTrip = d.NetworkRPCRoundTrip
-	}
-	if c.BroadcastFanoutPenalty <= 0 {
-		c.BroadcastFanoutPenalty = d.BroadcastFanoutPenalty
-	}
-	if c.WorkMemBytes <= 0 {
-		c.WorkMemBytes = d.WorkMemBytes
-	}
-	if c.SpillIOMultiplier <= 0 {
-		c.SpillIOMultiplier = d.SpillIOMultiplier
-	}
-	if c.MaxBroadcastBytes <= 0 {
-		c.MaxBroadcastBytes = d.MaxBroadcastBytes
-	}
+	c.SeqScanRowCPU = defaultPos(c.SeqScanRowCPU, d.SeqScanRowCPU)
+	c.IndexProbeCPU = defaultPos(c.IndexProbeCPU, d.IndexProbeCPU)
+	c.FilterEvalCPU = defaultPos(c.FilterEvalCPU, d.FilterEvalCPU)
+	c.ProjectRowCPU = defaultPos(c.ProjectRowCPU, d.ProjectRowCPU)
+	c.HashBuildRowCPU = defaultPos(c.HashBuildRowCPU, d.HashBuildRowCPU)
+	c.HashProbeRowCPU = defaultPos(c.HashProbeRowCPU, d.HashProbeRowCPU)
+	c.MergeJoinRowCPU = defaultPos(c.MergeJoinRowCPU, d.MergeJoinRowCPU)
+	c.SortCompareCPU = defaultPos(c.SortCompareCPU, d.SortCompareCPU)
+	c.AggRowCPU = defaultPos(c.AggRowCPU, d.AggRowCPU)
+	c.PageBytes = defaultPos(c.PageBytes, d.PageBytes)
+	c.SeqPageIO = defaultPos(c.SeqPageIO, d.SeqPageIO)
+	c.RandomPageIO = defaultPos(c.RandomPageIO, d.RandomPageIO)
+	c.NetworkByteCost = defaultPos(c.NetworkByteCost, d.NetworkByteCost)
+	c.NetworkRPCRoundTrip = defaultPos(c.NetworkRPCRoundTrip, d.NetworkRPCRoundTrip)
+	c.BroadcastFanoutPenalty = defaultPos(c.BroadcastFanoutPenalty, d.BroadcastFanoutPenalty)
+	c.WorkMemBytes = defaultPos(c.WorkMemBytes, d.WorkMemBytes)
+	c.SpillIOMultiplier = defaultPos(c.SpillIOMultiplier, d.SpillIOMultiplier)
+	c.MaxBroadcastBytes = defaultPos(c.MaxBroadcastBytes, d.MaxBroadcastBytes)
 	if c.DefaultShards == 0 {
 		c.DefaultShards = d.DefaultShards
 	}
@@ -298,23 +269,18 @@ func (m *DistributedPlanModel) childPropertyAlternativesInto(
 		if n == 0 || n != len(rKeys) {
 			return nil, nil
 		}
-		if n <= 2 {
-			for i := range n {
-				scratch.ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
-				scratch.ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
-			}
-			scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: scratch.ords[:n:n]}
-			scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: scratch.ords[n : n*2 : n*2]}
-			scratch.outer[0] = scratch.hash[:]
-			return scratch.outer[:1], nil
+		ords := scratch.ords[:0]
+		if n*2 <= len(scratch.ords) {
+			ords = scratch.ords[:n*2]
+		} else {
+			ords = make([]OrderingColumn, n*2)
 		}
-		ords := make([]OrderingColumn, n*2)
 		for i := range n {
 			ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
 			ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
 		}
 		scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[:n:n]}
-		scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[n:]}
+		scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[n : n*2 : n*2]}
 		scratch.outer[0] = scratch.hash[:]
 		return scratch.outer[:1], nil
 
@@ -359,7 +325,7 @@ func (m *DistributedPlanModel) Provided(
 	switch expr.Op {
 	case OpEmpty, OpValues:
 		return singleton, nil
-	case OpTableScan, OpRemoteQuery:
+	case OpTableScan, OpRemoteQuery, OpIndexScan:
 		dist := Distribution{Kind: DistributionSingleton, Partitions: 1}
 		var ord []OrderingColumn
 		if meta != nil {
@@ -367,21 +333,12 @@ func (m *DistributedPlanModel) Provided(
 				dist = meta.Distribution
 			}
 			ord = meta.Ordering
-		}
-		return PhysicalProperties{Distribution: dist, Ordering: ord}, nil
-	case OpIndexScan:
-		dist := Distribution{Kind: DistributionSingleton, Partitions: 1}
-		var ord []OrderingColumn
-		if meta != nil {
-			if meta.Distribution.Kind != DistributionAny {
-				dist = meta.Distribution
-			}
-			if idx, ok := meta.selectBestScanIndex(); ok {
-				ord = idx.Ordering
-			} else if len(meta.Indexes) > 0 {
-				ord = meta.Indexes[0].Ordering
-			} else {
-				ord = meta.Ordering
+			if expr.Op == OpIndexScan {
+				if idx, ok := meta.selectBestScanIndex(); ok {
+					ord = idx.Ordering
+				} else if len(meta.Indexes) > 0 {
+					ord = meta.Indexes[0].Ordering
+				}
 			}
 		}
 		return PhysicalProperties{Distribution: dist, Ordering: ord}, nil
@@ -391,68 +348,23 @@ func (m *DistributedPlanModel) Provided(
 		}
 		return singleton, nil
 	case OpProject:
-		if len(children) == 1 {
-			prov := children[0].Provided
-			if meta == nil || len(meta.Projections) == 0 {
-				return PhysicalProperties{Distribution: prov.Distribution}, nil
-			}
-			// Preserve pass-through ordering and hash/range distribution keys across projection.
-			var outOrd []OrderingColumn
-			if len(prov.Ordering) > 0 {
-				prefix := 0
-				identity := true
-				for _, term := range prov.Ordering {
-					mappedCol, ok := mapPassThroughCol(meta.Projections, term.Column)
-					if !ok {
-						break
-					}
-					if mappedCol != term.Column {
-						identity = false
-					}
-					prefix++
-				}
-				if prefix > 0 {
-					if identity {
-						outOrd = prov.Ordering[:prefix:prefix]
-					} else {
-						outOrd = make([]OrderingColumn, prefix)
-						for i := range prefix {
-							term := prov.Ordering[i]
-							term.Column, _ = mapPassThroughCol(meta.Projections, term.Column)
-							outOrd[i] = term
-						}
-					}
-				}
-			}
-			outDist := prov.Distribution
-			if len(outDist.Keys) > 0 {
-				allMapped := true
-				identity := true
-				for _, k := range outDist.Keys {
-					mk, ok := mapPassThroughCol(meta.Projections, k)
-					if !ok {
-						allMapped = false
-						break
-					}
-					if mk != k {
-						identity = false
-					}
-				}
-				if allMapped {
-					if !identity {
-						mappedKeys := make([]ColumnID, len(outDist.Keys))
-						for i, k := range outDist.Keys {
-							mappedKeys[i], _ = mapPassThroughCol(meta.Projections, k)
-						}
-						outDist.Keys = mappedKeys
-					}
-				} else {
-					outDist = Distribution{Kind: DistributionRandom, Partitions: outDist.Partitions}
-				}
-			}
-			return PhysicalProperties{Distribution: outDist, Ordering: outOrd}, nil
+		if len(children) != 1 {
+			return singleton, nil
 		}
-		return singleton, nil
+		prov := children[0].Provided
+		if meta == nil || len(meta.Projections) == 0 {
+			return PhysicalProperties{Distribution: prov.Distribution}, nil
+		}
+		outOrd := remapProjectOrdering(meta.Projections, prov.Ordering)
+		outDist := prov.Distribution
+		if len(outDist.Keys) > 0 {
+			if mapped, ok := remapProjectKeys(meta.Projections, outDist.Keys); ok {
+				outDist.Keys = mapped
+			} else {
+				outDist = Distribution{Kind: DistributionRandom, Partitions: outDist.Partitions}
+			}
+		}
+		return PhysicalProperties{Distribution: outDist, Ordering: outOrd}, nil
 	case OpSort, OpTopK:
 		var ord []OrderingColumn
 		if meta != nil {
@@ -481,7 +393,7 @@ func (m *DistributedPlanModel) Provided(
 			return PhysicalProperties{Distribution: children[1].Provided.Distribution}, nil
 		}
 		return singleton, nil
-	case OpMergeJoin:
+	case OpMergeJoin, OpIndexNestedLoopJoin:
 		if len(children) == 2 {
 			return PhysicalProperties{
 				Distribution: children[0].Provided.Distribution,
@@ -490,14 +402,6 @@ func (m *DistributedPlanModel) Provided(
 		}
 		return singleton, nil
 	case OpHashJoin, OpNestedLoopJoin, OpSemiHashJoin, OpAntiHashJoin:
-		return singleton, nil
-	case OpIndexNestedLoopJoin:
-		if len(children) == 2 {
-			return PhysicalProperties{
-				Distribution: children[0].Provided.Distribution,
-				Ordering:     children[0].Provided.Ordering,
-			}, nil
-		}
 		return singleton, nil
 	case OpUnionAll:
 		if len(children) > 0 {
@@ -726,65 +630,38 @@ func (m *DistributedPlanModel) enforcersInto(
 	// Case 1: Distribution mismatch.
 	distOK := distributionSatisfiesEquiv(provided.Distribution, required.Distribution, logical.Equiv)
 	if !distOK {
+		netEnf := func(op Operator, prov PhysicalProperties, cpu, net, mem float64) Enforcer {
+			return Enforcer{Op: op, Provided: prov, Cost: Cost{Startup: cfg.NetworkRPCRoundTrip, CPU: cpu, Network: net, Memory: mem}}
+		}
+		netCost := totalBytes * cfg.NetworkByteCost
 		switch required.Distribution.Kind {
 		case DistributionReplicated:
-			if totalBytes <= cfg.MaxBroadcastBytes {
-				fanout := max(1, shards-1)
-				if provided.Distribution.Kind == DistributionSingleton {
-					fanout = float64(cfg.DefaultShards)
-				}
-				netCost := totalBytes * fanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
-				var broadcastOrd []OrderingColumn
-				if provided.Distribution.Kind == DistributionSingleton {
-					broadcastOrd = provided.Ordering
-				}
-				broadcast := Enforcer{
-					Op:       OpBroadcast,
-					Provided: PhysicalProperties{Distribution: required.Distribution, Ordering: broadcastOrd},
-					Cost: Cost{
-						Startup: cfg.NetworkRPCRoundTrip,
-						CPU:     rows * 0.2,
-						Network: netCost,
-						Memory:  totalBytes,
-					},
-				}
-				if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
-					return singleEnforcerChainInto(scratch, broadcast), nil
-				}
-				return pairEnforcerChainInto(scratch, broadcast, m.makeSortEnforcer(rows, width, required)), nil
+			if totalBytes > cfg.MaxBroadcastBytes {
+				return nil, nil
 			}
-			return nil, nil
+			fanout := max(1, shards-1)
+			var broadcastOrd []OrderingColumn
+			if provided.Distribution.Kind == DistributionSingleton {
+				fanout = float64(cfg.DefaultShards)
+				broadcastOrd = provided.Ordering
+			}
+			broadcast := netEnf(OpBroadcast, PhysicalProperties{Distribution: required.Distribution, Ordering: broadcastOrd},
+				rows*0.2, netCost*fanout*cfg.BroadcastFanoutPenalty, totalBytes)
+			if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
+				return singleEnforcerChainInto(scratch, broadcast), nil
+			}
+			return pairEnforcerChainInto(scratch, broadcast, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionHash, DistributionRange:
-			targetShards := float64(max(1, required.Distribution.Partitions))
-			netCost := totalBytes * cfg.NetworkByteCost
-			repart := Enforcer{
-				Op:       OpRepartition,
-				Provided: PhysicalProperties{Distribution: required.Distribution},
-				Cost: Cost{
-					Startup: cfg.NetworkRPCRoundTrip,
-					CPU:     rows * 0.5,
-					Network: netCost,
-					Memory:  width * targetShards * 64,
-				},
-			}
+			repart := netEnf(OpRepartition, PhysicalProperties{Distribution: required.Distribution},
+				rows*0.5, netCost, width*float64(max(1, required.Distribution.Partitions))*64)
 			if len(required.Ordering) == 0 {
 				return singleEnforcerChainInto(scratch, repart), nil
 			}
 			return pairEnforcerChainInto(scratch, repart, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionSingleton:
-			netCost := totalBytes * cfg.NetworkByteCost
-			gather := Enforcer{
-				Op:       OpGather,
-				Provided: PhysicalProperties{Distribution: required.Distribution},
-				Cost: Cost{
-					Startup: cfg.NetworkRPCRoundTrip,
-					CPU:     rows * 0.2,
-					Network: netCost,
-					Memory:  width * shards,
-				},
-			}
+			gather := netEnf(OpGather, PhysicalProperties{Distribution: required.Distribution}, rows*0.2, netCost, width*shards)
 			if len(required.Ordering) == 0 {
 				return singleEnforcerChainInto(scratch, gather), nil
 			}
@@ -792,16 +669,7 @@ func (m *DistributedPlanModel) enforcersInto(
 			orderOnlyProv := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: provided.Ordering}
 			orderOnlyReq := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: required.Ordering}
 			if orderOnlyProv.SatisfiesWithLogical(orderOnlyReq, logical) {
-				mergeGather := Enforcer{
-					Op:       OpMergeGather,
-					Provided: required,
-					Cost: Cost{
-						Startup: cfg.NetworkRPCRoundTrip,
-						CPU:     rows * math.Log2(max(2, shards)) * cfg.SortCompareCPU,
-						Network: netCost,
-						Memory:  width * shards * 16,
-					},
-				}
+				mergeGather := netEnf(OpMergeGather, required, rows*math.Log2(max(2, shards))*cfg.SortCompareCPU, netCost, width*shards*16)
 				return pairAlternativeEnforcerChainsInto(scratch, mergeGather, gather, sortEnf), nil
 			}
 			return pairEnforcerChainInto(scratch, gather, sortEnf), nil
@@ -834,23 +702,16 @@ func (m *DistributedPlanModel) hashJoinPropertyAlternativesInto(
 	if n == 0 || n != len(rKeys) {
 		return nil
 	}
-	if n <= 2 {
-		copy(scratch.keys[:n], lKeys)
-		copy(scratch.keys[n:n*2], rKeys)
-		scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: scratch.keys[:n:n], Partitions: shards}}
-		scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: scratch.keys[n : n*2 : n*2], Partitions: shards}}
-		scratch.outer[0] = scratch.hash[:]
-		if includeSingleton {
-			scratch.outer[1] = staticSingletonTwoAlt[0]
-			return scratch.outer[:]
-		}
-		return scratch.outer[:1]
+	combined := scratch.keys[:0]
+	if n*2 <= len(scratch.keys) {
+		combined = scratch.keys[:n*2]
+	} else {
+		combined = make([]ColumnID, n*2)
 	}
-	combined := make([]ColumnID, n*2)
 	copy(combined[:n], lKeys)
 	copy(combined[n:], rKeys)
 	scratch.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
-	scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
+	scratch.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n : n*2 : n*2], Partitions: shards}}
 	scratch.outer[0] = scratch.hash[:]
 	if includeSingleton {
 		scratch.outer[1] = staticSingletonTwoAlt[0]
@@ -958,23 +819,45 @@ func (m *DistributedPlanModel) groupHasIndexForKeys(memo *Memo, group GroupID, k
 	return false
 }
 
+func (n *RelNode) scanFilterCols(requireSelectiveLike bool) ColSet {
+	var filterCols ColSet
+	for i := range n.PushedFilters {
+		f := &n.PushedFilters[i]
+		switch f.Kind {
+		case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte:
+			filterCols.Add(f.Col)
+		case PredLike:
+			if !requireSelectiveLike {
+				filterCols.Add(f.Col)
+			} else if f.ValueJSON != "" {
+				if kind, _, _ := classifyLikePattern(rawLikePattern(f.ValueJSON)); kind == likePatternExact || kind == likePatternPrefix {
+					filterCols.Add(f.Col)
+				}
+			}
+		}
+	}
+	return filterCols
+}
+
+func (n *RelNode) firstMatchingIndex(filterCols ColSet) (RelIndex, bool) {
+	if filterCols.Empty() {
+		return RelIndex{}, false
+	}
+	for _, idx := range n.Indexes {
+		if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
+			return idx, true
+		}
+	}
+	return RelIndex{}, false
+}
+
 func (n *RelNode) selectBestScanIndex() (RelIndex, bool) {
 	if n == nil || len(n.Indexes) == 0 {
 		return RelIndex{}, false
 	}
 	if len(n.PushedFilters) > 0 {
-		var filterCols ColSet
-		for i := range n.PushedFilters {
-			f := &n.PushedFilters[i]
-			switch f.Kind {
-			case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte, PredLike:
-				filterCols.Add(f.Col)
-			}
-		}
-		for _, idx := range n.Indexes {
-			if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
-				return idx, true
-			}
+		if idx, ok := n.firstMatchingIndex(n.scanFilterCols(false)); ok {
+			return idx, true
 		}
 	}
 	for _, idx := range n.Indexes {
@@ -989,30 +872,52 @@ func (n *RelNode) scanFiltersMatchAnyIndex() bool {
 	if n == nil || len(n.Indexes) == 0 || len(n.PushedFilters) == 0 {
 		return false
 	}
-	var filterCols ColSet
-	for i := range n.PushedFilters {
-		f := &n.PushedFilters[i]
-		switch f.Kind {
-		case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte:
-			filterCols.Add(f.Col)
-		case PredLike:
-			if f.ValueJSON != "" {
-				kind, _, _ := classifyLikePattern(rawLikePattern(f.ValueJSON))
-				if kind == likePatternExact || kind == likePatternPrefix {
-					filterCols.Add(f.Col)
-				}
-			}
+	_, ok := n.firstMatchingIndex(n.scanFilterCols(true))
+	return ok
+}
+
+func remapProjectOrdering(projs []ProjectItem, ord []OrderingColumn) []OrderingColumn {
+	prefix, identity := 0, true
+	for _, term := range ord {
+		mapped, ok := mapPassThroughCol(projs, term.Column)
+		if !ok {
+			break
 		}
+		identity = identity && mapped == term.Column
+		prefix++
 	}
-	if filterCols.Empty() {
-		return false
+	if prefix == 0 {
+		return nil
 	}
-	for _, idx := range n.Indexes {
-		if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
-			return true
+	if identity {
+		return ord[:prefix:prefix]
+	}
+	out := make([]OrderingColumn, prefix)
+	for i := range prefix {
+		term := ord[i]
+		term.Column, _ = mapPassThroughCol(projs, term.Column)
+		out[i] = term
+	}
+	return out
+}
+
+func remapProjectKeys(projs []ProjectItem, keys []ColumnID) ([]ColumnID, bool) {
+	identity := true
+	for _, k := range keys {
+		mk, ok := mapPassThroughCol(projs, k)
+		if !ok {
+			return nil, false
 		}
+		identity = identity && mk == k
 	}
-	return false
+	if identity {
+		return keys, true
+	}
+	out := make([]ColumnID, len(keys))
+	for i, k := range keys {
+		out[i], _ = mapPassThroughCol(projs, k)
+	}
+	return out, true
 }
 
 func mapPassThroughCol(projs []ProjectItem, inputCol ColumnID) (ColumnID, bool) {
@@ -1024,21 +929,22 @@ func mapPassThroughCol(projs []ProjectItem, inputCol ColumnID) (ColumnID, bool) 
 	return 0, false
 }
 
-func (m *Memo) childRows(children []*Plan, idx int, fallback float64) float64 {
+func (m *Memo) childLogical(children []*Plan, idx int) (LogicalProperties, bool) {
 	if idx >= len(children) || children[idx] == nil {
-		return fallback
+		return LogicalProperties{}, false
 	}
-	if l, ok := m.logicalOK(children[idx].Group); ok {
+	return m.logicalOK(children[idx].Group)
+}
+
+func (m *Memo) childRows(children []*Plan, idx int, fallback float64) float64 {
+	if l, ok := m.childLogical(children, idx); ok {
 		return l.Rows.Normalize(fallback).Value
 	}
 	return fallback
 }
 
 func (m *Memo) childWidth(children []*Plan, idx int, fallback float64) float64 {
-	if idx >= len(children) || children[idx] == nil {
-		return fallback
-	}
-	if l, ok := m.logicalOK(children[idx].Group); ok {
+	if l, ok := m.childLogical(children, idx); ok {
 		return max(8, l.RowBytes.Normalize(fallback).Value)
 	}
 	return fallback

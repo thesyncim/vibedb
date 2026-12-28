@@ -95,130 +95,70 @@ const (
 
 // IsLogical reports whether o is a built-in logical operator.
 func (o Operator) IsLogical() bool {
-	switch o {
-	case OpLogicalScan, OpLogicalFilter, OpLogicalProject, OpLogicalJoin,
-		OpLogicalAggregate, OpLogicalSort, OpLogicalLimit, OpLogicalRemoteQuery,
-		OpLogicalUnion, OpLogicalUnionAll, OpLogicalSemiJoin, OpLogicalAntiJoin,
-		OpLogicalMarkJoin, OpLogicalApply, OpLogicalTopN, OpLogicalValues,
-		OpLogicalEmpty, OpLogicalDistinct:
-		return true
-	default:
-		return false
-	}
+	return (o >= OpLogicalScan && o <= OpLogicalRemoteQuery) ||
+		(o >= OpLogicalUnion && o <= OpLogicalDistinct)
 }
 
 // IsBuiltInPhysical reports whether o is a built-in physical operator.
 func (o Operator) IsBuiltInPhysical() bool {
-	switch o {
-	case OpTableScan, OpIndexScan, OpFilter, OpProject, OpHashJoin, OpMergeJoin,
-		OpNestedLoopJoin, OpPartialAggregate, OpFinalAggregate, OpSort, OpTopK,
-		OpRemoteQuery, OpGather, OpMergeGather, OpRepartition, OpBroadcast,
-		OpIndexNestedLoopJoin, OpBroadcastJoin, OpShuffleJoin, OpColocatedJoin,
-		OpUnionAll, OpSemiHashJoin, OpAntiHashJoin, OpLimit,
-		OpSinglePhaseAggregate, OpExchange, OpEmpty, OpValues:
-		return true
-	default:
-		return false
-	}
+	return (o >= OpTableScan && o <= OpBroadcast) ||
+		(o >= OpIndexNestedLoopJoin && o <= OpValues)
+}
+
+var operatorNames = [...]string{
+	OpLogicalScan:          "logical-scan",
+	OpLogicalFilter:        "logical-filter",
+	OpLogicalProject:       "logical-project",
+	OpLogicalJoin:          "logical-join",
+	OpLogicalAggregate:     "logical-aggregate",
+	OpLogicalSort:          "logical-sort",
+	OpLogicalLimit:         "logical-limit",
+	OpLogicalRemoteQuery:   "logical-remote-query",
+	OpTableScan:            "table-scan",
+	OpIndexScan:            "index-scan",
+	OpFilter:               "filter",
+	OpProject:              "project",
+	OpHashJoin:             "hash-join",
+	OpMergeJoin:            "merge-join",
+	OpNestedLoopJoin:       "nested-loop-join",
+	OpPartialAggregate:     "partial-aggregate",
+	OpFinalAggregate:       "final-aggregate",
+	OpSort:                 "sort",
+	OpTopK:                 "top-k",
+	OpRemoteQuery:          "remote-query",
+	OpGather:               "gather",
+	OpMergeGather:          "merge-gather",
+	OpRepartition:          "repartition",
+	OpBroadcast:            "broadcast",
+	OpLogicalUnion:         "logical-union",
+	OpLogicalUnionAll:      "logical-union-all",
+	OpLogicalSemiJoin:      "logical-semi-join",
+	OpLogicalAntiJoin:      "logical-anti-join",
+	OpLogicalMarkJoin:      "logical-mark-join",
+	OpLogicalApply:         "logical-apply",
+	OpLogicalTopN:          "logical-top-n",
+	OpLogicalValues:        "logical-values",
+	OpLogicalEmpty:         "logical-empty",
+	OpLogicalDistinct:      "logical-distinct",
+	OpIndexNestedLoopJoin:  "index-nested-loop-join",
+	OpBroadcastJoin:        "broadcast-join",
+	OpShuffleJoin:          "shuffle-join",
+	OpColocatedJoin:        "colocated-join",
+	OpUnionAll:             "union-all",
+	OpSemiHashJoin:         "semi-hash-join",
+	OpAntiHashJoin:         "anti-hash-join",
+	OpLimit:                "limit",
+	OpSinglePhaseAggregate: "single-phase-aggregate",
+	OpExchange:             "exchange",
+	OpEmpty:                "empty",
+	OpValues:               "values",
 }
 
 func (o Operator) String() string {
-	switch o {
-	case OpLogicalScan:
-		return "logical-scan"
-	case OpLogicalFilter:
-		return "logical-filter"
-	case OpLogicalProject:
-		return "logical-project"
-	case OpLogicalJoin:
-		return "logical-join"
-	case OpLogicalAggregate:
-		return "logical-aggregate"
-	case OpLogicalSort:
-		return "logical-sort"
-	case OpLogicalLimit:
-		return "logical-limit"
-	case OpLogicalRemoteQuery:
-		return "logical-remote-query"
-	case OpTableScan:
-		return "table-scan"
-	case OpIndexScan:
-		return "index-scan"
-	case OpFilter:
-		return "filter"
-	case OpProject:
-		return "project"
-	case OpHashJoin:
-		return "hash-join"
-	case OpMergeJoin:
-		return "merge-join"
-	case OpNestedLoopJoin:
-		return "nested-loop-join"
-	case OpPartialAggregate:
-		return "partial-aggregate"
-	case OpFinalAggregate:
-		return "final-aggregate"
-	case OpSort:
-		return "sort"
-	case OpTopK:
-		return "top-k"
-	case OpRemoteQuery:
-		return "remote-query"
-	case OpGather:
-		return "gather"
-	case OpMergeGather:
-		return "merge-gather"
-	case OpRepartition:
-		return "repartition"
-	case OpBroadcast:
-		return "broadcast"
-	case OpLogicalUnion:
-		return "logical-union"
-	case OpLogicalUnionAll:
-		return "logical-union-all"
-	case OpLogicalSemiJoin:
-		return "logical-semi-join"
-	case OpLogicalAntiJoin:
-		return "logical-anti-join"
-	case OpLogicalMarkJoin:
-		return "logical-mark-join"
-	case OpLogicalApply:
-		return "logical-apply"
-	case OpLogicalTopN:
-		return "logical-top-n"
-	case OpLogicalValues:
-		return "logical-values"
-	case OpLogicalEmpty:
-		return "logical-empty"
-	case OpLogicalDistinct:
-		return "logical-distinct"
-	case OpIndexNestedLoopJoin:
-		return "index-nested-loop-join"
-	case OpBroadcastJoin:
-		return "broadcast-join"
-	case OpShuffleJoin:
-		return "shuffle-join"
-	case OpColocatedJoin:
-		return "colocated-join"
-	case OpUnionAll:
-		return "union-all"
-	case OpSemiHashJoin:
-		return "semi-hash-join"
-	case OpAntiHashJoin:
-		return "anti-hash-join"
-	case OpLimit:
-		return "limit"
-	case OpSinglePhaseAggregate:
-		return "single-phase-aggregate"
-	case OpExchange:
-		return "exchange"
-	case OpEmpty:
-		return "empty"
-	case OpValues:
-		return "values"
-	default:
-		return "operator(" + strconv.FormatUint(uint64(o), 10) + ")"
+	if int(o) < len(operatorNames) && operatorNames[o] != "" {
+		return operatorNames[o]
 	}
+	return "operator(" + strconv.FormatUint(uint64(o), 10) + ")"
 }
 
 // Expression is one memo alternative. Children name equivalence groups rather
@@ -372,34 +312,10 @@ func (p LogicalProperties) EffectiveOutputCols() ColSet {
 // EffectiveFDs returns the complete functional dependency set combining FDs,
 // UniqueKeys, and Equiv.
 func (p LogicalProperties) EffectiveFDs() FDSet {
-	out := p.FDs.Clone()
-	allCols := p.EffectiveOutputCols()
-	extraCap := len(p.UniqueKeys)
-	if p.Equiv != nil {
-		for i := range p.Equiv.classes {
-			if n := p.Equiv.classes[i].Members.Len(); n > 1 {
-				extraCap += (n - 1) * 2
-			}
-		}
-	}
-	if extraCap > 0 && cap(out.Deps)-len(out.Deps) < extraCap {
-		grown := make([]FunctionalDep, len(out.Deps), len(out.Deps)+extraCap)
-		copy(grown, out.Deps)
-		out.Deps = grown
-	}
-	for _, key := range p.UniqueKeys {
-		if len(key) == 0 {
-			continue
-		}
-		ks := NewColSet(key...)
-		if ks.SubsetOf(p.NotNullCols) {
-			out.AddStrictKey(ks, allCols)
-		} else {
-			out.AddLaxKey(ks, allCols)
-		}
-	}
-	out.AddFromEquivClasses(p.Equiv)
-	return out
+	out := p
+	out.FDs = p.FDs.Clone()
+	out.populateEffectiveFDs()
+	return out.FDs
 }
 
 // populateEffectiveFDs augments p.FDs in place with p.UniqueKeys and p.Equiv.
@@ -498,22 +414,11 @@ const (
 )
 
 func (k DistributionKind) String() string {
-	switch k {
-	case DistributionAny:
-		return "any"
-	case DistributionSingleton:
-		return "singleton"
-	case DistributionRandom:
-		return "random"
-	case DistributionHash:
-		return "hash"
-	case DistributionRange:
-		return "range"
-	case DistributionReplicated:
-		return "replicated"
-	default:
-		return "invalid"
+	names := [...]string{"any", "singleton", "random", "hash", "range", "replicated"}
+	if int(k) < len(names) {
+		return names[k]
 	}
+	return "invalid"
 }
 
 // Distribution is a physical partitioning property. Partitions zero means the
@@ -593,12 +498,6 @@ func (p PhysicalProperties) validateProvided() error {
 		return fmt.Errorf("%w: a physical expression must provide a concrete distribution", ErrInvalidPhysicalProperties)
 	}
 	return nil
-}
-
-func clonePhysicalProperties(p PhysicalProperties) PhysicalProperties {
-	p.Distribution.Keys = slices.Clone(p.Distribution.Keys)
-	p.Ordering = slices.Clone(p.Ordering)
-	return p
 }
 
 // Equal reports exact physical-property identity.
@@ -723,16 +622,7 @@ func (d Distribution) CoversGroupKeys(groupKeys []ColumnID, equiv *EquivClasses)
 }
 
 func distributionSatisfies(provided, required Distribution) bool {
-	if required.Kind == DistributionAny {
-		return true
-	}
-	if provided.Kind != required.Kind {
-		return false
-	}
-	if required.Partitions != 0 && provided.Partitions != required.Partitions {
-		return false
-	}
-	return slices.Equal(provided.Keys, required.Keys)
+	return distributionSatisfiesEquiv(provided, required, nil)
 }
 
 func distributionSatisfiesEquiv(provided, required Distribution, equiv *EquivClasses) bool {

@@ -286,6 +286,89 @@ func (r *VGraphReader) ColdRecord(id NodeID) ([]byte, bool) {
 	return r.inner.ColdRecord(uint32(id))
 }
 
+func appendBaseDocSpans(dst []DocSpanRange, base *vgraph.Reader, id uint32) []DocSpanRange {
+	tr, ok := base.NodeTreeLinkUnpinned(id)
+	if ok && tr.DocSpanCount > 0 {
+		src := DocSpanSourceImplicit
+		if base.HasDocSpanTable() {
+			src = DocSpanSourceBaseTable
+		}
+		dst = append(dst, DocSpanRange{Start: tr.DocSpanStart, Count: tr.DocSpanCount, Source: src})
+	}
+	return dst
+}
+
+func appendFilteredVGraphEdges(dst []Edge, raw []vgraph.CSREdge, filter EdgeFilter, noFilter bool) []Edge {
+	for i := range raw {
+		e := fromVGraphEdge(raw[i])
+		if noFilter || filter.Matches(e) {
+			dst = append(dst, e)
+		}
+	}
+	return dst
+}
+
+func appendFilteredVGraphHypers(dst []HyperTuple, raw []vgraph.HyperTuple, filter HyperFilter, noFilter bool) []HyperTuple {
+	for i := range raw {
+		h := fromVGraphHyper(raw[i])
+		if noFilter || filter.Matches(h) {
+			dst = append(dst, h)
+		}
+	}
+	return dst
+}
+
+func appendVGraphEdgesInto(base *vgraph.Reader, delta *vgraph.DeltaOverlay, id NodeID, filter EdgeFilter, incoming bool, dst []Edge) []Edge {
+	uid := uint32(id)
+	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
+	var raw []vgraph.CSREdge
+	if incoming {
+		raw = base.RawInEdges(uid)
+	} else {
+		raw = base.RawOutEdges(uid)
+	}
+	if delta == nil || !delta.NodeHasDelta(uid) {
+		return appendFilteredVGraphEdges(dst, raw, filter, noFilter)
+	}
+	var start, end uint64
+	var ok bool
+	if incoming {
+		start, end, ok = base.InEdgeRangeUnpinned(uid)
+	} else {
+		start, end, ok = base.OutEdgeRangeUnpinned(uid)
+	}
+	if ok && start < end {
+		for idx := uint64(0); idx < end-start; idx++ {
+			pos := start + idx
+			if incoming {
+				if delta.InTombstoned(pos) {
+					continue
+				}
+			} else if delta.OutTombstoned(pos) {
+				continue
+			}
+			e := fromVGraphEdge(raw[idx])
+			if noFilter || filter.Matches(e) {
+				dst = append(dst, e)
+			}
+		}
+	}
+	if incoming {
+		return appendFilteredVGraphEdges(dst, delta.AddedInEdges(uid), filter, noFilter)
+	}
+	return appendFilteredVGraphEdges(dst, delta.AddedOutEdges(uid), filter, noFilter)
+}
+
+func appendVGraphHypersInto(base *vgraph.Reader, delta *vgraph.DeltaOverlay, contextID NodeID, filter HyperFilter, dst []HyperTuple) []HyperTuple {
+	uid := uint32(contextID)
+	noFilter := !filter.HasType && !filter.HasRole && !filter.HasMaxFromDay
+	dst = appendFilteredVGraphHypers(dst, base.RawHypers(uid), filter, noFilter)
+	if delta != nil && delta.NodeHasDelta(uid) {
+		dst = appendFilteredVGraphHypers(dst, delta.AddedHypers(uid), filter, noFilter)
+	}
+	return dst
+}
+
 // DocSpansInto appends node id's document-ordinal span ranges (with explicit
 // DocSpanSource) to dst with zero allocations under a single outer pin.
 func (r *VGraphReader) DocSpansInto(id NodeID, dst []DocSpanRange) []DocSpanRange {
@@ -293,15 +376,7 @@ func (r *VGraphReader) DocSpansInto(id NodeID, dst []DocSpanRange) []DocSpanRang
 		return dst
 	}
 	defer r.inner.Unpin()
-	tr, ok := r.inner.NodeTreeLinkUnpinned(uint32(id))
-	if ok && tr.DocSpanCount > 0 {
-		src := DocSpanSourceImplicit
-		if r.inner.HasDocSpanTable() {
-			src = DocSpanSourceBaseTable
-		}
-		dst = append(dst, DocSpanRange{Start: tr.DocSpanStart, Count: tr.DocSpanCount, Source: src})
-	}
-	return dst
+	return appendBaseDocSpans(dst, r.inner, uint32(id))
 }
 
 // DocOrdsInto expands node id's owned dense document ordinals into dst with zero allocations.
@@ -318,24 +393,7 @@ func (r *VGraphReader) OutEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []
 		return dst
 	}
 	defer r.inner.Unpin()
-	raw := r.inner.RawOutEdges(uint32(id))
-	if len(raw) == 0 {
-		return dst
-	}
-	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
-	if noFilter {
-		for i := range raw {
-			dst = append(dst, fromVGraphEdge(raw[i]))
-		}
-		return dst
-	}
-	for i := range raw {
-		e := fromVGraphEdge(raw[i])
-		if filter.Matches(e) {
-			dst = append(dst, e)
-		}
-	}
-	return dst
+	return appendVGraphEdgesInto(r.inner, nil, id, filter, false, dst)
 }
 
 // InEdgesInto implements View with zero allocations under a lock-free mapping pin.
@@ -344,24 +402,7 @@ func (r *VGraphReader) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []E
 		return dst
 	}
 	defer r.inner.Unpin()
-	raw := r.inner.RawInEdges(uint32(id))
-	if len(raw) == 0 {
-		return dst
-	}
-	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
-	if noFilter {
-		for i := range raw {
-			dst = append(dst, fromVGraphEdge(raw[i]))
-		}
-		return dst
-	}
-	for i := range raw {
-		e := fromVGraphEdge(raw[i])
-		if filter.Matches(e) {
-			dst = append(dst, e)
-		}
-	}
-	return dst
+	return appendVGraphEdgesInto(r.inner, nil, id, filter, true, dst)
 }
 
 // OutEdgeRange returns the CSR edge index range [start, end) of outgoing edges
@@ -508,30 +549,13 @@ func (r *VGraphReader) Span(spanID SpanID) (Span, bool) {
 	return fromVGraphSpan(sp), true
 }
 
-// HyperByContextInto implements View with zero allocations under a lock-free mapping pin.
+// HyperByContextInto implements View with zero allocations under a lock-free pin.
 func (r *VGraphReader) HyperByContextInto(contextID NodeID, filter HyperFilter, dst []HyperTuple) []HyperTuple {
 	if r == nil || r.inner == nil || !r.inner.Pin() {
 		return dst
 	}
 	defer r.inner.Unpin()
-	raw := r.inner.RawHypers(uint32(contextID))
-	if len(raw) == 0 {
-		return dst
-	}
-	noFilter := !filter.HasType && !filter.HasRole && !filter.HasMaxFromDay
-	if noFilter {
-		for i := range raw {
-			dst = append(dst, fromVGraphHyper(raw[i]))
-		}
-		return dst
-	}
-	for i := range raw {
-		h := fromVGraphHyper(raw[i])
-		if filter.Matches(h) {
-			dst = append(dst, h)
-		}
-	}
-	return dst
+	return appendVGraphHypersInto(r.inner, nil, contextID, filter, dst)
 }
 
 // Closed reports whether Close has already been initiated on r.

@@ -319,6 +319,16 @@ func (m *Memo) addNewGroupExpr(group GroupID, expr Expression, internHash uint32
 	return id, nil
 }
 
+func (m *Memo) linkExpression(owner *memoGroup, id ExprID) {
+	if owner.firstExpression == NoExpr {
+		owner.firstExpression = id
+	} else {
+		m.expressions[owner.lastExpression].next = id
+	}
+	owner.lastExpression = id
+	owner.expressionCount++
+}
+
 // Add inserts an expression equivalent to group. added is false for an exact
 // duplicate already in that group.
 func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err error) {
@@ -361,13 +371,7 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 	id = ExprID(len(m.expressions))
 	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
 	owner := &m.groups[group]
-	if owner.firstExpression == NoExpr {
-		owner.firstExpression = id
-	} else {
-		m.expressions[owner.lastExpression].next = id
-	}
-	owner.lastExpression = id
-	owner.expressionCount++
+	m.linkExpression(owner, id)
 	m.addIndexEntry(gh32, id)
 	internHash := foldIndexHash(internExpressionHash(m.indexSalt, expr, owner.logical))
 	m.addIndexEntry(internHash, id)
@@ -413,13 +417,7 @@ func (m *Memo) rollbackExploration(groups, expressions int, payload uint64, rule
 		record.appliedRules = 0
 		record.appliedExtra = nil
 		owner := &m.groups[record.group]
-		if owner.firstExpression == NoExpr {
-			owner.firstExpression = id
-		} else {
-			m.expressions[owner.lastExpression].next = id
-		}
-		owner.lastExpression = id
-		owner.expressionCount++
+		m.linkExpression(owner, id)
 		groupHash := foldIndexHash(groupExpressionHash(m.indexSalt, record.group, record.expr))
 		m.addIndexEntry(groupHash, id)
 		internHash := foldIndexHash(internExpressionHash(m.indexSalt, record.expr, owner.logical))
@@ -481,49 +479,28 @@ func nextIndexPow2(n int) int {
 
 func groupPayloadBytes(logical LogicalProperties) (uint64, bool) {
 	total := plannerMemoGroupBytes
-	var ok bool
-	if total, ok = addMemoRun(total, len(logical.Columns), plannerColumnIDBytes); !ok {
-		return 0, false
+	ok := true
+	add := func(count int, size uintptr) {
+		if ok && count > 0 {
+			total, ok = addMemoRun(total, count, size)
+		}
 	}
-	if total, ok = addMemoRun(total, len(logical.UniqueKeys), plannerColumnIDSliceBytes); !ok {
-		return 0, false
-	}
+	add(len(logical.Columns), plannerColumnIDBytes)
+	add(len(logical.UniqueKeys), plannerColumnIDSliceBytes)
 	for _, key := range logical.UniqueKeys {
-		if total, ok = addMemoRun(total, len(key), plannerColumnIDBytes); !ok {
-			return 0, false
-		}
+		add(len(key), plannerColumnIDBytes)
 	}
-	if len(logical.OutputCols.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.OutputCols.extra), 8); !ok {
-			return 0, false
-		}
+	add(len(logical.OutputCols.extra), 8)
+	add(len(logical.NotNullCols.extra), 8)
+	add(len(logical.OuterRefs.extra), 8)
+	add(len(logical.FDs.Deps), plannerFunctionalDepBytes)
+	if logical.Equiv != nil {
+		add(len(logical.Equiv.classes), plannerEquivClassBytes)
 	}
-	if len(logical.NotNullCols.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.NotNullCols.extra), 8); !ok {
-			return 0, false
-		}
+	if logical.Stats != nil {
+		add(len(logical.Stats.Columns), plannerColumnGroupStatBytes)
 	}
-	if len(logical.OuterRefs.extra) > 0 {
-		if total, ok = addMemoRun(total, len(logical.OuterRefs.extra), 8); !ok {
-			return 0, false
-		}
-	}
-	if len(logical.FDs.Deps) > 0 {
-		if total, ok = addMemoRun(total, len(logical.FDs.Deps), plannerFunctionalDepBytes); !ok {
-			return 0, false
-		}
-	}
-	if logical.Equiv != nil && len(logical.Equiv.classes) > 0 {
-		if total, ok = addMemoRun(total, len(logical.Equiv.classes), plannerEquivClassBytes); !ok {
-			return 0, false
-		}
-	}
-	if logical.Stats != nil && len(logical.Stats.Columns) > 0 {
-		if total, ok = addMemoRun(total, len(logical.Stats.Columns), plannerColumnGroupStatBytes); !ok {
-			return 0, false
-		}
-	}
-	return total, true
+	return total, ok
 }
 
 func expressionPayloadBytes(expr Expression) (uint64, bool) {

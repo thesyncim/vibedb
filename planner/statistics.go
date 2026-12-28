@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -182,6 +183,12 @@ type StatisticsCatalog struct {
 	groupArena  string
 }
 
+func replaceSlice[T any](dst, src []T) []T {
+	dst = slices.Grow(dst[:0], len(src))[:len(src)]
+	copy(dst, src)
+	return dst
+}
+
 // NewStatisticsCatalog validates and compacts one generation. A nil descriptor
 // slice returns a usable empty catalog.
 func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*StatisticsCatalog, error) {
@@ -225,56 +232,15 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 	catalog.histogram = make([]compactHistogramBucket, 0, int(histogramCount))
 	catalog.partitions = make([]compactPartitionStatistic, 0, int(partitionCount))
 	arena := make([]byte, 0, int(stringBytes))
-	type internSlot struct {
-		hash uint64
-		ref  statisticStringRef
-		used bool
-	}
-	internEst := max(64, nextIndexPow2((len(ordered)+int(columnCount)+int(commonCount)+int(histogramCount)+int(partitionCount))*2+1))
-	internSlots := make([]internSlot, internEst)
-	internCount := 0
-	hashString := func(s string) uint64 {
-		var h uint64 = 14695981039346656037
-		for i := range len(s) {
-			h ^= uint64(s[i])
-			h *= 1099511628211
-		}
-		return h ^ (h >> 32)
-	}
+	internMap := make(map[string]statisticStringRef, len(ordered)+int(columnCount)+int(commonCount)+int(histogramCount)+int(partitionCount))
 	intern := func(value string) statisticStringRef {
-		h := hashString(value)
-		m := uint64(len(internSlots) - 1)
-		for pos := h & m; ; pos = (pos + 1) & m {
-			sl := &internSlots[pos]
-			if !sl.used {
-				ref := statisticStringRef{offset: uint32(len(arena)), length: uint32(len(value))}
-				arena = append(arena, value...)
-				sl.hash = h
-				sl.ref = ref
-				sl.used = true
-				internCount++
-				if (internCount+1)*10 > len(internSlots)*7 {
-					old := internSlots
-					next := make([]internSlot, len(old)*2)
-					nm := uint64(len(next) - 1)
-					for _, os := range old {
-						if !os.used {
-							continue
-						}
-						np := os.hash & nm
-						for next[np].used {
-							np = (np + 1) & nm
-						}
-						next[np] = os
-					}
-					internSlots = next
-				}
-				return ref
-			}
-			if sl.hash == h && int(sl.ref.length) == len(value) && string(arena[sl.ref.offset:sl.ref.offset+sl.ref.length]) == value {
-				return sl.ref
-			}
+		if ref, ok := internMap[value]; ok {
+			return ref
 		}
+		ref := statisticStringRef{offset: uint32(len(arena)), length: uint32(len(value))}
+		arena = append(arena, value...)
+		internMap[value] = ref
+		return ref
 	}
 
 	var (
@@ -303,24 +269,14 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 			columnBase: uint32(len(catalog.columns)), columnCount: uint32(len(table.Columns)),
 		}
 		if nCols := len(table.Columns); nCols > 0 {
-			if cap(colBuf) < nCols {
-				colBuf = make([]ColumnStatistics, nCols)
-			} else {
-				colBuf = colBuf[:nCols]
-			}
-			copy(colBuf, table.Columns)
+			colBuf = replaceSlice(colBuf, table.Columns)
 			slices.SortFunc(colBuf, func(a, b ColumnStatistics) int {
 				return strings.Compare(a.Path, b.Path)
 			})
 			for j := range colBuf {
 				column := &colBuf[j]
 				if nMC := len(column.MostCommon); nMC > 0 {
-					if cap(mcBuf) < nMC {
-						mcBuf = make([]ValueFrequency, nMC)
-					} else {
-						mcBuf = mcBuf[:nMC]
-					}
-					copy(mcBuf, column.MostCommon)
+					mcBuf = replaceSlice(mcBuf, column.MostCommon)
 					for valueIndex := range mcBuf {
 						canonical, err := CanonicalScalarJSON(mcBuf[valueIndex].Value)
 						if err != nil {
@@ -336,12 +292,7 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 					column.MostCommon = nil
 				}
 				if nHist := len(column.Histogram); nHist > 0 {
-					if cap(histBuf) < nHist {
-						histBuf = make([]HistogramBucket, nHist)
-					} else {
-						histBuf = histBuf[:nHist]
-					}
-					copy(histBuf, column.Histogram)
+					histBuf = replaceSlice(histBuf, column.Histogram)
 					for bucketIndex := range histBuf {
 						canonical, err := CanonicalScalarJSON(histBuf[bucketIndex].Upper)
 						if err != nil {
@@ -378,12 +329,7 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 			}
 		}
 		if nParts := len(table.Partitions); nParts > 0 {
-			if cap(partBuf) < nParts {
-				partBuf = make([]PartitionStatistics, nParts)
-			} else {
-				partBuf = partBuf[:nParts]
-			}
-			copy(partBuf, table.Partitions)
+			partBuf = replaceSlice(partBuf, table.Partitions)
 			slices.SortFunc(partBuf, func(a, b PartitionStatistics) int {
 				return strings.Compare(a.Partition, b.Partition)
 			})
@@ -596,61 +542,57 @@ func (c *StatisticsCatalog) Table(name string) (TableStatistic, bool) {
 	if c == nil {
 		return TableStatistic{}, false
 	}
-	lo, hi := 0, len(c.tables)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if c.string(c.tables[mid].name) < name {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	lo := sort.Search(len(c.tables), func(i int) bool { return c.string(c.tables[i].name) >= name })
 	if lo == len(c.tables) || c.string(c.tables[lo].name) != name {
 		return TableStatistic{}, false
 	}
 	return TableStatistic{catalog: c, index: uint32(lo)}, true
 }
 
-func (s TableStatistic) Name() string {
+func (s TableStatistic) tableEntry() (compactTableStatistic, bool) {
 	if s.catalog == nil || int(s.index) >= len(s.catalog.tables) {
+		return compactTableStatistic{}, false
+	}
+	return s.catalog.tables[s.index], true
+}
+
+func (s TableStatistic) Name() string {
+	t, ok := s.tableEntry()
+	if !ok {
 		return ""
 	}
-	return s.catalog.string(s.catalog.tables[s.index].name)
+	return s.catalog.string(t.name)
 }
 
 func (s TableStatistic) Rows() Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.tables) {
+	t, ok := s.tableEntry()
+	if !ok {
 		return Estimate{}
 	}
-	return s.catalog.tables[s.index].rows.public()
+	return t.rows.public()
 }
 
 func (s TableStatistic) RowBytes() Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.tables) {
+	t, ok := s.tableEntry()
+	if !ok {
 		return Estimate{}
 	}
-	return s.catalog.tables[s.index].rowBytes.public()
+	return t.rowBytes.public()
 }
 
 // PartitionRows returns the immutable row estimate for one physical partition.
 // The composite table/partition binary search allocates nothing.
 func (s TableStatistic) PartitionRows(partition string) (Estimate, bool) {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.tables) {
+	t, ok := s.tableEntry()
+	if !ok {
 		return Estimate{}, false
 	}
-	tableName := s.catalog.string(s.catalog.tables[s.index].name)
-	lo, hi := 0, len(s.catalog.partitions)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		entry := s.catalog.partitions[mid]
-		entryTable := s.catalog.string(entry.table)
-		if entryTable < tableName ||
-			(entryTable == tableName && s.catalog.string(entry.partition) < partition) {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	tableName := s.catalog.string(t.name)
+	lo := sort.Search(len(s.catalog.partitions), func(i int) bool {
+		e := s.catalog.partitions[i]
+		et := s.catalog.string(e.table)
+		return et > tableName || (et == tableName && s.catalog.string(e.partition) >= partition)
+	})
 	if lo == len(s.catalog.partitions) {
 		return Estimate{}, false
 	}
@@ -662,24 +604,17 @@ func (s TableStatistic) PartitionRows(partition string) (Estimate, bool) {
 }
 
 func (s TableStatistic) Column(path string) (ColumnStatistic, bool) {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.tables) {
+	table, ok := s.tableEntry()
+	if !ok {
 		return ColumnStatistic{}, false
 	}
-	table := s.catalog.tables[s.index]
-	lo, hi := uint32(0), table.columnCount
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		entry := s.catalog.columns[table.columnBase+mid]
-		if s.catalog.string(entry.path) < path {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == table.columnCount {
+	lo := sort.Search(int(table.columnCount), func(i int) bool {
+		return s.catalog.string(s.catalog.columns[table.columnBase+uint32(i)].path) >= path
+	})
+	if lo == int(table.columnCount) {
 		return ColumnStatistic{}, false
 	}
-	index := table.columnBase + lo
+	index := table.columnBase + uint32(lo)
 	if s.catalog.string(s.catalog.columns[index].path) != path {
 		return ColumnStatistic{}, false
 	}
@@ -691,32 +626,43 @@ type ColumnStatistic struct {
 	index   uint32
 }
 
-func (s ColumnStatistic) Path() string {
+func (s ColumnStatistic) colEntry() (compactColumnStatistic, bool) {
 	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return compactColumnStatistic{}, false
+	}
+	return s.catalog.columns[s.index], true
+}
+
+func (s ColumnStatistic) Path() string {
+	e, ok := s.colEntry()
+	if !ok {
 		return ""
 	}
-	return s.catalog.string(s.catalog.columns[s.index].path)
+	return s.catalog.string(e.path)
 }
 
 func (s ColumnStatistic) Distinct() Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return Estimate{}
 	}
-	return s.catalog.columns[s.index].distinct.public()
+	return e.distinct.public()
 }
 
 func (s ColumnStatistic) NullFraction() float64 {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return 0
 	}
-	return float64(s.catalog.columns[s.index].nullFraction)
+	return float64(e.nullFraction)
 }
 
 func (s ColumnStatistic) AvgValueBytes() float64 {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return 0
 	}
-	return float64(s.catalog.columns[s.index].avgValueBytes)
+	return float64(e.avgValueBytes)
 }
 
 // EqualitySelectivity estimates path = canonicalScalar. It uses a heavy hitter
@@ -726,83 +672,55 @@ func (s ColumnStatistic) EqualitySelectivity(canonicalScalar string) float64 {
 	return s.EqualitySelectivityEstimate(canonicalScalar).Value
 }
 
+func (s ColumnStatistic) findCommon(entry compactColumnStatistic, cmp func(string) int) uint32 {
+	if entry.commonCount <= 8 {
+		for i := uint32(0); i < entry.commonCount; i++ {
+			if cmp(s.catalog.string(s.catalog.common[entry.commonBase+i].value)) == 0 {
+				return i
+			}
+		}
+		return entry.commonCount
+	}
+	lo := sort.Search(int(entry.commonCount), func(i int) bool {
+		return cmp(s.catalog.string(s.catalog.common[entry.commonBase+uint32(i)].value)) >= 0
+	})
+	if lo < int(entry.commonCount) && cmp(s.catalog.string(s.catalog.common[entry.commonBase+uint32(lo)].value)) == 0 {
+		return uint32(lo)
+	}
+	return entry.commonCount
+}
+
 // EqualitySelectivityEstimate returns a risk-aware selectivity interval. Tail
 // bounds use the NDV interval inversely: a smaller possible NDV means a larger
 // possible equality result. canonicalScalar must be the output of
 // [CanonicalScalarJSON]; keeping canonicalization off this hot lookup preserves
 // its zero-allocation contract.
 func (s ColumnStatistic) EqualitySelectivityEstimate(canonicalScalar string) Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
-		return unknownEqualitySelectivity()
+	entry, ok := s.colEntry()
+	if !ok {
+		return unknownEstimate(0.1)
 	}
-	entry := s.catalog.columns[s.index]
-	commonIndex := entry.commonCount
-	if entry.commonCount <= 8 {
-		for i := uint32(0); i < entry.commonCount; i++ {
-			value := s.catalog.common[entry.commonBase+i]
-			if s.catalog.string(value.value) == canonicalScalar {
-				commonIndex = i
-				break
-			}
-		}
-	} else {
-		lo, hi := uint32(0), entry.commonCount
-		for lo < hi {
-			mid := lo + (hi-lo)/2
-			value := s.catalog.common[entry.commonBase+mid]
-			if s.catalog.string(value.value) < canonicalScalar {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < entry.commonCount &&
-			s.catalog.string(s.catalog.common[entry.commonBase+lo].value) == canonicalScalar {
-			commonIndex = lo
-		}
-	}
-	return s.equalitySelectivityAt(entry, commonIndex)
+	idx := s.findCommon(entry, func(v string) int { return strings.Compare(v, canonicalScalar) })
+	return s.equalitySelectivityAt(entry, idx)
 }
 
 // EqualitySelectivityEstimateBytes is the scratch-buffer form of
 // [ColumnStatistic.EqualitySelectivityEstimate]. canonicalScalar must contain
 // one canonical JSON scalar and is borrowed only for this call.
 func (s ColumnStatistic) EqualitySelectivityEstimateBytes(canonicalScalar []byte) Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
-		return unknownEqualitySelectivity()
+	entry, ok := s.colEntry()
+	if !ok {
+		return unknownEstimate(0.1)
 	}
-	entry := s.catalog.columns[s.index]
-	commonIndex := entry.commonCount
-	if entry.commonCount <= 8 {
-		for i := uint32(0); i < entry.commonCount; i++ {
-			value := s.catalog.common[entry.commonBase+i]
-			if bytes.Equal([]byte(s.catalog.string(value.value)), canonicalScalar) {
-				commonIndex = i
-				break
-			}
-		}
-	} else {
-		lo, hi := uint32(0), entry.commonCount
-		for lo < hi {
-			mid := lo + (hi-lo)/2
-			value := s.catalog.common[entry.commonBase+mid]
-			if bytes.Compare([]byte(s.catalog.string(value.value)), canonicalScalar) < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < entry.commonCount &&
-			bytes.Equal([]byte(s.catalog.string(s.catalog.common[entry.commonBase+lo].value)), canonicalScalar) {
-			commonIndex = lo
-		}
-	}
-	return s.equalitySelectivityAt(entry, commonIndex)
+	idx := s.findCommon(entry, func(v string) int { return bytes.Compare([]byte(v), canonicalScalar) })
+	return s.equalitySelectivityAt(entry, idx)
 }
 
-func unknownEqualitySelectivity() Estimate {
-	return Estimate{Value: 0.1, Lower: 0, Upper: 1, Confidence: 0}
+func unknownEstimate(v float64) Estimate {
+	return Estimate{Value: v, Lower: 0, Upper: 1, Confidence: 0}
 }
+
+func unknownEqualitySelectivity() Estimate { return unknownEstimate(0.1) }
 
 func (s ColumnStatistic) equalitySelectivityAt(entry compactColumnStatistic, commonIndex uint32) Estimate {
 	if commonIndex < entry.commonCount {
@@ -829,30 +747,34 @@ func (s ColumnStatistic) equalitySelectivityAt(entry compactColumnStatistic, com
 	}.Normalize(0.1)
 }
 
-// LessThanSelectivityEstimate estimates path < upper (or <= upper when
-// inclusive) from cumulative equi-depth buckets. The returned interval spans
-// the containing bucket because no within-bucket distribution is invented.
-func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, inclusive bool) Estimate {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
-		return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
-	}
-	entry := s.catalog.columns[s.index]
-	if entry.histCount == 0 {
-		return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
-	}
+func (s ColumnStatistic) histSearch(entry compactColumnStatistic, canonicalVal string) (uint32, bool) {
 	lo, hi := uint32(0), entry.histCount
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		bucket := s.catalog.histogram[entry.histBase+mid]
-		comparison, err := CompareCanonicalScalarJSON(s.catalog.string(bucket.upper), canonicalUpper)
+		cmp, err := CompareCanonicalScalarJSON(s.catalog.string(s.catalog.histogram[entry.histBase+mid].upper), canonicalVal)
 		if err != nil {
-			return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
+			return 0, false
 		}
-		if comparison < 0 {
+		if cmp < 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
+	}
+	return lo, true
+}
+
+// LessThanSelectivityEstimate estimates path < upper (or <= upper when
+// inclusive) from cumulative equi-depth buckets. The returned interval spans
+// the containing bucket because no within-bucket distribution is invented.
+func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, inclusive bool) Estimate {
+	entry, ok := s.colEntry()
+	if !ok || entry.histCount == 0 {
+		return unknownEstimate(1.0 / 3)
+	}
+	lo, ok := s.histSearch(entry, canonicalUpper)
+	if !ok {
+		return unknownEstimate(1.0 / 3)
 	}
 	previous := 0.0
 	if lo != 0 {
@@ -862,7 +784,7 @@ func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, incl
 		bucket := s.catalog.histogram[entry.histBase+lo]
 		comparison, err := CompareCanonicalScalarJSON(s.catalog.string(bucket.upper), canonicalUpper)
 		if err != nil {
-			return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
+			return unknownEstimate(1.0 / 3)
 		}
 		value := (previous + bucket.frequency) / 2
 		if comparison == 0 && inclusive {
@@ -882,19 +804,17 @@ func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, incl
 
 // MostCommonCount returns the number of heavy hitters published for this column.
 func (s ColumnStatistic) MostCommonCount() int {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return 0
 	}
-	return int(s.catalog.columns[s.index].commonCount)
+	return int(e.commonCount)
 }
 
 // MostCommonAt returns the i-th heavy hitter value and frequency without allocating.
 func (s ColumnStatistic) MostCommonAt(i int) (value string, frequency float64, ok bool) {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
-		return "", 0, false
-	}
-	entry := s.catalog.columns[s.index]
-	if i < 0 || uint32(i) >= entry.commonCount {
+	entry, valid := s.colEntry()
+	if !valid || i < 0 || uint32(i) >= entry.commonCount {
 		return "", 0, false
 	}
 	vf := s.catalog.common[entry.commonBase+uint32(i)]
@@ -903,27 +823,26 @@ func (s ColumnStatistic) MostCommonAt(i int) (value string, frequency float64, o
 
 // MostCommonTotal returns the summed frequency of all published heavy hitters.
 func (s ColumnStatistic) MostCommonTotal() float64 {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return 0
 	}
-	return s.catalog.columns[s.index].commonTotal
+	return e.commonTotal
 }
 
 // HistogramCount returns the number of equi-depth histogram buckets for this column.
 func (s ColumnStatistic) HistogramCount() int {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+	e, ok := s.colEntry()
+	if !ok {
 		return 0
 	}
-	return int(s.catalog.columns[s.index].histCount)
+	return int(e.histCount)
 }
 
 // HistogramAt returns the i-th cumulative histogram bucket without allocating.
 func (s ColumnStatistic) HistogramAt(i int) (upper string, frequency, distinct float64, ok bool) {
-	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
-		return "", 0, 0, false
-	}
-	entry := s.catalog.columns[s.index]
-	if i < 0 || uint32(i) >= entry.histCount {
+	entry, valid := s.colEntry()
+	if !valid || i < 0 || uint32(i) >= entry.histCount {
 		return "", 0, 0, false
 	}
 	bucket := s.catalog.histogram[entry.histBase+uint32(i)]
