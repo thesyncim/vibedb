@@ -55,6 +55,13 @@ func (dst *Batch) prepareDecode(rows, cols int) {
 	} else {
 		dst.Cols = dst.Cols[:cols]
 	}
+	if !dst.decodedNames {
+		tail := dst.Cols[:cap(dst.Cols)]
+		for i := range tail {
+			tail[i].Name = ""
+		}
+		dst.decodedNames = true
+	}
 }
 
 func (col *Column) setStripeMetadata(src []byte, sp *stripeColSpan) {

@@ -631,8 +631,9 @@ type Batch struct {
 
 	// Sel is an optional selection vector of active row indices in [0, Rows).
 	// When HasSel is false, all rows [0, Rows) are active.
-	Sel    []uint16
-	HasSel bool
+	Sel          []uint16
+	HasSel       bool
+	decodedNames bool // true when all Cols[:cap].Name entries are decoder-owned copies
 
 	// Reusable codec scratch buffers to achieve 0 B/op, 0 allocs/op on warm decode.
 	scratch     []byte
@@ -659,7 +660,7 @@ const batchPoolMaxBytes = 4 << 20
 var batchPool = memlife.NewPool(nil, (*Batch).resetForPool)
 
 func (b *Batch) resetForPool() bool {
-	b.ResetWorkspace(batchPoolMaxBytes, false)
+	b.ResetWorkspace(batchPoolMaxBytes, b.decodedNames)
 	return true
 }
 
@@ -689,6 +690,9 @@ func (b *Batch) Reset() {
 // an exclusively owned codec batch independently of its compressed size.
 // Only a dedicated decoder may retain its own copied schema names.
 func (b *Batch) ResetWorkspace(maxBytes int, decoded bool) {
+	if !decoded {
+		b.decodedNames = false
+	}
 	if cap(b.Cols) > 64 {
 		*b = Batch{}
 		return
@@ -721,6 +725,7 @@ func (b *Batch) ResetWorkspace(maxBytes int, decoded bool) {
 func (b *Batch) ResetSchema(specs ...ColSpec) {
 	b.Rows = 0
 	b.ClearSel()
+	b.decodedNames = false
 	n := len(specs)
 	if cap(b.Cols) >= n {
 		b.Cols = b.Cols[:n]
