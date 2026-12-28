@@ -502,13 +502,7 @@ func (g *CheckpointGroup) Owns(members []NamedTable) bool {
 	if g == nil {
 		return false
 	}
-	var ordered []checkpointGroupMember
-	var err error
-	if g.walBacked && g.opts.WALBackedAdoptExisting {
-		ordered, err = checkpointGroupMembersForWALBackedAdopt(members)
-	} else {
-		ordered, err = checkpointGroupMembersForMode(members, g.walBacked)
-	}
+	ordered, err := g.opts.orderedMembers(members)
 	if err != nil || len(ordered) != len(g.members) {
 		return false
 	}
@@ -633,7 +627,7 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 		if err := log.validateTablesLocked(g.namedMembers); err != nil {
 			return err
 		}
-		return validateCheckpointGroupDirectoryMembership(log, g.members)
+		return log.validateCheckpointGroupDirectoryMembership(g.members)
 	}
 	if g == nil || log == nil || g.log != log || log.checkpointGroup != g ||
 		g.file == nil || g.fileInfo == nil || log.marker == nil {
@@ -674,7 +668,7 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 	if err := log.validateTablesLocked(g.namedMembers); err != nil {
 		return err
 	}
-	return validateCheckpointGroupDirectoryMembership(log, g.members)
+	return log.validateCheckpointGroupDirectoryMembership(g.members)
 }
 
 // AppliedIndex is the current reader-visible group cut.
@@ -805,19 +799,11 @@ func (g *CheckpointGroup) Close() error {
 		return err
 	}
 	g.log.commitMu.Lock()
-	order := make([]*Table, len(g.members))
-	for i := range g.members {
-		order[i] = g.members[i].collection
-	}
-	sortTableSnapshotOrder(order)
-	for _, collection := range order {
-		collection.writer.Lock()
-	}
+	order := checkpointMembershipLockOrder(g.members)
+	lockCheckpointMembershipTables(order)
 	for _, member := range g.members {
 		if member.collection.checkpointGroup.Load() != g {
-			for i := len(order) - 1; i >= 0; i-- {
-				order[i].writer.Unlock()
-			}
+			unlockCheckpointMembershipTables(order)
 			g.log.commitMu.Unlock()
 			return ErrCheckpointGroupOwned
 		}
@@ -826,9 +812,7 @@ func (g *CheckpointGroup) Close() error {
 		member.collection.checkpointGroupRetired.Store(true)
 		member.collection.checkpointGroup.Store(nil)
 	}
-	for i := len(order) - 1; i >= 0; i-- {
-		order[i].writer.Unlock()
-	}
+	unlockCheckpointMembershipTables(order)
 	g.log.checkpointGroupRetired = true
 	g.log.checkpointGroup = nil
 	g.log.commitMu.Unlock()

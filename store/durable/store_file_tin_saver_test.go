@@ -130,7 +130,7 @@ func freshTinSearchKeys(t *testing.T, c *Table, query string) []string {
 		t.Fatal(err)
 	}
 	defer snap.Close()
-	paths, err := compileSnapshotTinPaths(snap)
+	paths, err := snap.compileTinPaths()
 	if err != nil {
 		t.Fatal(err)
 	}

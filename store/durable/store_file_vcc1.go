@@ -64,7 +64,7 @@ func (idx *TableVCC1Index) MatchesSnapshot(s *Snapshot) bool {
 	if idx == nil || s == nil || s.collection == nil || s.state == nil {
 		return false
 	}
-	return idx.Identity == snapshotIdentityOf(s)
+	return idx.Identity == s.identity()
 }
 
 // Bytes returns total compressed VCC1 bytes across all supported pairs.
@@ -159,7 +159,7 @@ func BuildTableVCC1(
 	var vccSc storeio.VCC1Scratch
 	var dictSc storeio.DictBSIScratch
 	idx := &TableVCC1Index{
-		Identity: snapshotIdentityOf(s),
+		Identity: s.identity(),
 		RowCount: s.Len(),
 		Deltas:   make([]TableVCCDeltaEntry, len(deltaPairs)),
 		FDs:      make([]TableVCCFDEntry, len(fdPairs)),
@@ -168,11 +168,11 @@ func BuildTableVCC1(
 	for i, pair := range deltaPairs {
 		entry := &idx.Deltas[i]
 		entry.ColA, entry.ColB = pair[0], pair[1]
-		colA, validA, okA, err := readVCCIntCol(s, pair[0], scratch)
+		colA, validA, okA, err := s.readVCCIntCol(pair[0], scratch)
 		if err != nil {
 			return nil, err
 		}
-		colB, validB, okB, err := readVCCIntCol(s, pair[1], scratch)
+		colB, validB, okB, err := s.readVCCIntCol(pair[1], scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -207,11 +207,11 @@ func BuildTableVCC1(
 	for i, pair := range fdPairs {
 		entry := &idx.FDs[i]
 		entry.ColA, entry.ColB = pair[0], pair[1]
-		valsA, validA, okA, err := readVCCStringCol(s, pair[0], maxCard, scratch)
+		valsA, validA, okA, err := s.readVCCStringCol(pair[0], maxCard, scratch)
 		if err != nil {
 			return nil, err
 		}
-		valsB, validB, okB, err := readVCCStringCol(s, pair[1], maxCard, scratch)
+		valsB, validB, okB, err := s.readVCCStringCol(pair[1], maxCard, scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -262,7 +262,7 @@ func BuildTableVCC1(
 	return idx, nil
 }
 
-func readVCCIntCol(s *Snapshot, path string, sc *ColumnBlockScratch) (vals []int64, valid []bool, supported bool, err error) {
+func (s *Snapshot) readVCCIntCol(path string, sc *ColumnBlockScratch) (vals []int64, valid []bool, supported bool, err error) {
 	f, err := NewProjectionFilter([]string{path})
 	if err != nil {
 		return nil, nil, false, err
@@ -346,7 +346,7 @@ func readVCCIntCol(s *Snapshot, path string, sc *ColumnBlockScratch) (vals []int
 	return vals, valid, true, nil
 }
 
-func readVCCStringCol(s *Snapshot, path string, maxCard int, sc *ColumnBlockScratch) (vals [][]byte, valid []bool, supported bool, err error) {
+func (s *Snapshot) readVCCStringCol(path string, maxCard int, sc *ColumnBlockScratch) (vals [][]byte, valid []bool, supported bool, err error) {
 	f, err := NewProjectionFilter([]string{path})
 	if err != nil {
 		return nil, nil, false, err

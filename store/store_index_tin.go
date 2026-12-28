@@ -99,11 +99,11 @@ func (c *Table) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
 	}
 	c.putTinDefLocked(tdef)
 	c.publishIndexStateLocked(state)
-	return tinIndexInfo(tdef), nil
+	return tdef.indexInfo(), nil
 }
 
-// tinIndexInfo reports a tin definition in catalog form.
-func tinIndexInfo(tdef tinDefinition) IndexInfo {
+// indexInfo reports a tin definition in catalog form.
+func (tdef tinDefinition) indexInfo() IndexInfo {
 	info := IndexInfo{Name: tdef.name, Kind: IndexTin, State: IndexReady, ColumnCount: 1}
 	info.Columns[0] = tdef.path
 	return info
@@ -537,7 +537,7 @@ func buildTinIndexIncremental(
 				sameRawSlice(prevChunk.Docs.RawAt(int(prevChunk.Ord[slot])), nextChunk.Docs.RawAt(int(nextChunk.Ord[slot]))) {
 				continue
 			}
-			text, nextScratch, ok := tinSlotBytes(nextChunk, slot, tdef.pointer, scratch)
+			text, nextScratch, ok := nextChunk.tinSlotBytes(slot, tdef.pointer, scratch)
 			if ok {
 				scratch = nextScratch
 				ix.AddBytes(TinDocID(id, slot), text)
@@ -593,7 +593,7 @@ func addChunkToIndex(ix *tin.Index, id uint32, chunk *Chunk, pointer vibejson.Co
 	}
 	for i := range n {
 		slot := int(slots[i])
-		text, next, ok := tinSlotBytes(chunk, slot, pointer, scratch)
+		text, next, ok := chunk.tinSlotBytes(slot, pointer, scratch)
 		if !ok {
 			continue
 		}
@@ -609,13 +609,13 @@ func addChunkToIndex(ix *tin.Index, id uint32, chunk *Chunk, pointer vibejson.Co
 // The returned text is valid only until the next tinSlotBytes call reuses
 // the same scratch; AddBytes consumes it synchronously. Malformed content
 // and non-strings report ok == false, exactly like the string lane did.
-func tinSlotBytes(chunk *Chunk, slot int, pointer vibejson.CompiledPointer, scratch []byte) (text, next []byte, ok bool) {
-	if chunk == nil || chunk.Live&(uint64(1)<<uint(slot)) == 0 {
+func (c *Chunk) tinSlotBytes(slot int, pointer vibejson.CompiledPointer, scratch []byte) (text, next []byte, ok bool) {
+	if c == nil || c.Live&(uint64(1)<<uint(slot)) == 0 {
 		return nil, scratch, false
 	}
-	row := [1]int{int(chunk.Ord[slot])}
+	row := [1]int{int(c.Ord[slot])}
 	var one [1]vibejson.RawValue
-	values, err := chunk.Docs.AppendPointerRows(one[:0], row[:], pointer)
+	values, err := c.Docs.AppendPointerRows(one[:0], row[:], pointer)
 	if err != nil || len(values) != 1 {
 		return nil, scratch, false
 	}

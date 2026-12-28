@@ -112,7 +112,7 @@ func OpenTablesWithTransactions(
 	defer releaseNamespace()
 	// Request identity is now frozen against the pinned directory. Only after
 	// that non-mutating proof may marker recovery remove/fence a mint residue.
-	recovery, err := loadDatabaseTxnRecoveryFromLog(log, requests)
+	recovery, err := log.loadDatabaseTxnRecovery(requests)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -161,14 +161,10 @@ func OpenTablesWithTransactions(
 		}
 		seenStores[collection.storeID] = i
 	}
-	if err := preflightAndReplayDatabaseTxnRecovery(
-		recovery, collections, requests,
-	); err != nil {
+	if err := recovery.preflightAndReplay(collections, requests); err != nil {
 		return abort(collections, err)
 	}
-	if err := reconcileDatabaseTxnAfterOpens(
-		recovery, collections,
-	); err != nil {
+	if err := recovery.reconcileAfterOpens(collections); err != nil {
 		return abort(collections, err)
 	}
 	log = recovery.log
@@ -227,12 +223,11 @@ func validateTransactionTableRequests(
 	return nil
 }
 
-// preflightAndReplayDatabaseTxnRecovery separates catalog recovery into a
+// preflightAndReplay separates catalog recovery into a
 // read-only validation phase and a mutating replay phase. No member journal is
 // applied or recycled until every table and every marker target has
 // been validated against the complete opened catalog.
-func preflightAndReplayDatabaseTxnRecovery(
-	recovery *databaseTxnRecovery,
+func (recovery *databaseTxnRecovery) preflightAndReplay(
 	collections []*Table, requests []TransactionTableOpen,
 ) error {
 	if recovery == nil {
@@ -330,37 +325,35 @@ func loadDatabaseTxnRecovery(
 	if err != nil {
 		return nil, err
 	}
-	return loadDatabaseTxnRecoveryFromLog(log, nil)
+	return log.loadDatabaseTxnRecovery(nil)
 }
 
-func loadDatabaseTxnRecoveryFromLog(
-	log *TxnLog, requests []TransactionTableOpen,
-) (*databaseTxnRecovery, error) {
-	recovery := &databaseTxnRecovery{dir: log.dir, log: log}
+func (l *TxnLog) loadDatabaseTxnRecovery(requests []TransactionTableOpen) (*databaseTxnRecovery, error) {
+	recovery := &databaseTxnRecovery{dir: l.dir, log: l}
 
-	info, statErr := log.root.Lstat(txnMarkerFilename)
+	info, statErr := l.root.Lstat(txnMarkerFilename)
 	if statErr != nil {
 		if !os.IsNotExist(statErr) {
-			_ = log.Close()
+			_ = l.Close()
 			return nil, statErr
 		}
-		holds, holdErr := directoryHoldsAnyConditional(log.root)
+		holds, holdErr := directoryHoldsAnyConditional(l.root)
 		if holdErr == nil && !holds {
 			holds, holdErr = requestsHoldAnyConditional(requests)
 		}
 		if holdErr != nil {
-			_ = log.Close()
+			_ = l.Close()
 			return nil, holdErr
 		}
 		if holds {
-			_ = log.Close()
+			_ = l.Close()
 			return nil, ErrTransactionLogMissing
 		}
 		recovery.absent = true
 		return recovery, nil
 	}
 	if !info.Mode().IsRegular() {
-		_ = log.Close()
+		_ = l.Close()
 		return nil, fmt.Errorf(
 			"%w: %q is not a regular non-symlink file",
 			ErrUnsupportedDatabaseLayout, txnMarkerFilename,
@@ -368,23 +361,23 @@ func loadDatabaseTxnRecoveryFromLog(
 	}
 
 	marker, decisions, err := storeio.OpenTxnMarkerAt(
-		log.root, txnMarkerFilename,
+		l.root, txnMarkerFilename,
 		storeio.TxnMarkerOptions{
-			Capacity: log.opts.Capacity, SealedCapacity: log.opts.SealedCapacity, PortableCapacity: log.opts.PortableCapacity,
+			Capacity: l.opts.Capacity, SealedCapacity: l.opts.SealedCapacity, PortableCapacity: l.opts.PortableCapacity,
 		},
 	)
 	if err != nil {
 		if errors.Is(err, storeio.ErrTxnMarkerNoValidHeader) {
-			holds, holdErr := directoryHoldsAnyConditional(log.root)
+			holds, holdErr := directoryHoldsAnyConditional(l.root)
 			if holdErr == nil && !holds {
 				holds, holdErr = requestsHoldAnyConditional(requests)
 			}
 			if holdErr != nil {
-				_ = log.Close()
+				_ = l.Close()
 				return nil, holdErr
 			}
 			if holds {
-				_ = log.Close()
+				_ = l.Close()
 				return nil, fmt.Errorf(
 					"%w: %w",
 					ErrTransactionLogMissing, storeio.ErrTxnMarkerNoValidHeader,
@@ -392,10 +385,10 @@ func loadDatabaseTxnRecoveryFromLog(
 			}
 			// L2 creation residue: no journal references the file; remove and
 			// reopen as absent so the next commit can create a fresh marker.
-			current, identityErr := log.root.Lstat(txnMarkerFilename)
+			current, identityErr := l.root.Lstat(txnMarkerFilename)
 			if identityErr != nil || !current.Mode().IsRegular() ||
 				!os.SameFile(info, current) {
-				_ = log.Close()
+				_ = l.Close()
 				if identityErr != nil {
 					return nil, identityErr
 				}
@@ -404,43 +397,41 @@ func loadDatabaseTxnRecoveryFromLog(
 					storeio.ErrTxnMarkerCorrupt,
 				)
 			}
-			if rmErr := log.root.Remove(txnMarkerFilename); rmErr != nil &&
+			if rmErr := l.root.Remove(txnMarkerFilename); rmErr != nil &&
 				!errors.Is(rmErr, os.ErrNotExist) {
-				_ = log.Close()
+				_ = l.Close()
 				return nil, rmErr
 			}
-			if syncErr := syncTxnLogDirectory(log.root); syncErr != nil {
-				_ = log.Close()
+			if syncErr := syncTxnLogDirectory(l.root); syncErr != nil {
+				_ = l.Close()
 				return nil, syncErr
 			}
 			recovery.absent = true
 			return recovery, nil
 		}
-		_ = log.Close()
+		_ = l.Close()
 		return nil, err
 	}
 
-	log.marker = marker
+	l.marker = marker
 	if decisions.MaxTxnID() == ^uint64(0) {
 		_ = marker.Close()
-		log.marker = nil
-		_ = log.Close()
+		l.marker = nil
+		_ = l.Close()
 		return nil, fmt.Errorf("%w: transaction id space exhausted", ErrTxnTooLarge)
 	}
-	log.nextTxnID = decisions.MaxTxnID() + 1
+	l.nextTxnID = decisions.MaxTxnID() + 1
 	if decisions.MaxTxnID() != 0 {
-		log.undischarged = 1
+		l.undischarged = 1
 	}
 	recovery.decisions = decisions
 	return recovery, nil
 }
 
-// reconcileDatabaseTxnAfterOpens validates target presence, clears
+// reconcileAfterOpens validates target presence, clears
 // discharge accounting, and applies L4 log-removal when legal. tables is
 // every successfully opened catalog member.
-func reconcileDatabaseTxnAfterOpens(
-	recovery *databaseTxnRecovery, collections []*Table,
-) error {
+func (recovery *databaseTxnRecovery) reconcileAfterOpens(collections []*Table) error {
 	if recovery == nil {
 		return nil
 	}
@@ -537,7 +528,7 @@ func validateTxnDecisionTables(
 		}
 		entry := participant{table: c}
 		c.writer.Lock()
-		err := visitConditionalPrepares(c, func(id conditionalPrepareIdentity) {
+		err := c.visitConditionalPrepares(func(id conditionalPrepareIdentity) {
 			if id.markerID != markerID || id.epoch != epoch {
 				return
 			}
@@ -615,11 +606,9 @@ type conditionalPrepareIdentity struct {
 	generation uint64
 }
 
-func collectionConditionalPrepares(
-	c *Table,
-) (map[conditionalPrepareIdentity]struct{}, error) {
+func (c *Table) conditionalPrepares() (map[conditionalPrepareIdentity]struct{}, error) {
 	var prepares map[conditionalPrepareIdentity]struct{}
-	err := visitConditionalPrepares(c, func(id conditionalPrepareIdentity) {
+	err := c.visitConditionalPrepares(func(id conditionalPrepareIdentity) {
 		if prepares == nil {
 			prepares = make(map[conditionalPrepareIdentity]struct{})
 		}
@@ -631,7 +620,7 @@ func collectionConditionalPrepares(
 	return prepares, nil
 }
 
-func visitConditionalPrepares(c *Table, visit func(conditionalPrepareIdentity)) error {
+func (c *Table) visitConditionalPrepares(visit func(conditionalPrepareIdentity)) error {
 	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
 		return nil
 	}
@@ -667,7 +656,7 @@ func txnDecisionsNameStore(
 // target-retired record when the drop barrier requires it. The caller
 // holds the catalog write lock; the table is still open.
 func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
-	log := lookupDatabaseTxnLog(d)
+	log := d.lookupTxnLog()
 	if log == nil {
 		return nil
 	}
@@ -683,7 +672,7 @@ func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
 		return nil
 	}
 	header := log.marker.Header()
-	decisions, err := rescanTxnLogMarker(log)
+	decisions, err := log.rescanMarker()
 	if err != nil {
 		return err
 	}
@@ -731,10 +720,10 @@ func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
 	return nil
 }
 
-// rescanTxnLogMarker closes and reopens the decision log under commitMu so
+// rescanMarker closes and reopens the decision log under commitMu so
 // DropTable observes decisions appended since open. The caller holds
 // commitMu; catalog exclusion prevents concurrent commit.
-func rescanTxnLogMarker(l *TxnLog) (*storeio.TxnDecisions, error) {
+func (l *TxnLog) rescanMarker() (*storeio.TxnDecisions, error) {
 	if l == nil || l.marker == nil {
 		return nil, nil
 	}

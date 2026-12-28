@@ -139,14 +139,14 @@ func TestPrimaryOverlayLookupPendingHidesFoldedRecords(t *testing.T) {
 	}
 
 	publish(1, 245, 130, "a", "va", 245)
-	if got, disp, slot := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayValue || string(got) != "va" || slot != 245 {
+	if got, disp, slot, _ := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayValue || string(got) != "va" || slot != 245 {
 		t.Fatalf("before fold: lookupPending = (%q, %d, %d), want (va, value, 245)", got, disp, slot)
 	}
 
 	// Non-recycling global fold at gen=130 clears the bucket directory while
 	// retaining gen=130 in o.heads for historical readers at gen=130.
 	overlay.markFolded(130, false)
-	if got, disp, slot := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayMissing {
+	if got, disp, slot, _ := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("after markFolded(130, false): lookupPending resurrected folded record (%q, %d, %d)", got, disp, slot)
 	}
 	if got, disp, slot := overlay.lookup(1, 245, []byte("a"), 130); disp != primaryUnifiedOverlayValue || string(got) != "va" || slot != 245 {
@@ -163,14 +163,14 @@ func TestPrimaryOverlayLookupPendingHidesFoldedRecords(t *testing.T) {
 	publish(1, 10, 131, "b1", "v1", 10)
 	publish(2, 11, 131, "b2", "v2", 11)
 	overlay.markBucketFolded(1, 131)
-	if _, disp, _ := overlay.lookupPending(1, 10, []byte("b1")); disp != primaryUnifiedOverlayMissing {
+	if _, disp, _, _ := overlay.lookupPending(1, 10, []byte("b1")); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("after markBucketFolded(1, 131): bucket 1 still visible disp=%d", disp)
 	}
-	if got, disp, slot := overlay.lookupPending(2, 11, []byte("b2")); disp != primaryUnifiedOverlayValue || string(got) != "v2" || slot != 11 {
+	if got, disp, slot, _ := overlay.lookupPending(2, 11, []byte("b2")); disp != primaryUnifiedOverlayValue || string(got) != "v2" || slot != 11 {
 		t.Fatalf("after markBucketFolded(1, 131): bucket 2 lookupPending = (%q, %d, %d), want (v2, value, 11)", got, disp, slot)
 	}
 	if allocs := alloctest.PerRun(50, func() {
-		_, _, _ = overlay.lookupPending(2, 11, []byte("b2"))
+		_, _, _, _ = overlay.lookupPending(2, 11, []byte("b2"))
 	}); allocs != 0 {
 		t.Fatalf("lookupPending allocs/run = %.2f, want 0", allocs)
 	}

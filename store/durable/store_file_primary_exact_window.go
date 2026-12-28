@@ -582,12 +582,10 @@ func (e *primaryExactEpoch) recordAt(recIdx uint32, atGen uint64) *primaryExactT
 	return nil
 }
 
-func primaryExactEntryVisible(
-	epoch *primaryExactEpoch, entry *primaryExactTermEntry, atGen uint64,
-) bool {
+func (e *primaryExactEpoch) entryVisible(entry *primaryExactTermEntry, atGen uint64) bool {
 	for id := entry.newest.Load(); id != primaryExactNilIdx; {
-		posting := epoch.postings.at(id)
-		if epoch.recordAt(posting.head.Load(), atGen) != nil {
+		posting := e.postings.at(id)
+		if e.recordAt(posting.head.Load(), atGen) != nil {
 			return true
 		}
 		id = posting.next
@@ -753,7 +751,7 @@ func (e *primaryExactEpoch) termTouched(
 	entryIdx uint32, atGen uint64, pending *primaryExactPrepared,
 ) bool {
 	for id := e.termEntries.at(entryIdx).newest.Load(); id != primaryExactNilIdx; id = e.postings.at(id).next {
-		if e.recordAt(pendingPostingHead(e, pending, id), atGen) != nil {
+		if e.recordAt(e.pendingPostingHead(pending, id), atGen) != nil {
 			return true
 		}
 	}

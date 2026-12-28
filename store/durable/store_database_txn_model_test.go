@@ -133,7 +133,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 
 	ensureMintedMarker := func() *storeio.TxnMarker {
 		t.Helper()
-		log := lookupDatabaseTxnLog(db)
+		log := db.lookupTxnLog()
 		if log != nil && log.marker != nil {
 			return log.marker
 		}
@@ -147,7 +147,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 		}
 		model["a"]["_mint"] = `{"k":1}`
 		model["b"]["_mint"] = `{"k":1}`
-		log = lookupDatabaseTxnLog(db)
+		log = db.lookupTxnLog()
 		if log == nil || log.marker == nil {
 			t.Fatal("expected minted txn marker")
 		}

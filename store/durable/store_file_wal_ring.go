@@ -111,7 +111,7 @@ var (
 	walRingCount atomic.Int32
 )
 
-func getWALRing(c *Table) *walRing {
+func (c *Table) getOrCreateWALRing() *walRing {
 	if v, ok := walRings.Load(c); ok {
 		return v.(*walRing)
 	}
@@ -291,7 +291,7 @@ func (c *Table) SubmitTypedInsert(
 		_, putErr := c.PutWithTypedColumns(key, doc, typedCols)
 		return putErr == nil || c.Generation() != before, putErr
 	}
-	ring := getWALRing(c)
+	ring := c.getOrCreateWALRing()
 	// Fast uncontended single-writer check: avoid waiting when idle or once the
 	// post-wave burst hold has expired.
 	if st := ring.leaderState.Load(); st == 0 {
@@ -395,7 +395,7 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		}
 	}
 
-	ring := getWALRing(c)
+	ring := c.getOrCreateWALRing()
 	// Fast uncontended 1-client path: avoid sync.Pool and channel round-trip
 	// when idle or once the post-wave burst hold has expired.
 	tryDirectBatch := func() bool {

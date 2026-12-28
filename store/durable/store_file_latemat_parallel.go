@@ -105,7 +105,7 @@ func mergeLeafAggAcc(dst, src *storeio.LeafAggAcc, op storeio.LeafAggOp) bool {
 	}
 }
 
-func resolveLateMatWorkers(s *Snapshot, requested int) int {
+func (s *Snapshot) resolveLateMatWorkers(requested int) int {
 	if requested == 1 {
 		return 1
 	}
@@ -186,7 +186,7 @@ var (
 // planLateMatMorsels partitions the snapshot's immutable primary leaf graph
 // into disjoint half-open fence intervals [lo, hi) using SkipLeaves (anchor
 // fences only, zero leaf payload reads).
-func planLateMatMorsels(s *Snapshot, leafBounds storeio.CommonPrimaryLeafBounds, fs *lateMatFenceScratch) ([][]byte, error) {
+func (s *Snapshot) planLateMatMorsels(leafBounds storeio.CommonPrimaryLeafBounds, fs *lateMatFenceScratch) ([][]byte, error) {
 	var cur storeio.PrimaryGraphCursor
 	root := &s.state.root
 	if err := storeio.InitPrimaryGraphCursor(
@@ -249,7 +249,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	workers := resolveLateMatWorkers(s, maxWorkers)
+	workers := s.resolveLateMatWorkers(maxWorkers)
 	if workers <= 1 {
 		return s.executeLateMatAggSerial(query, specs, acc, sc)
 	}
@@ -273,7 +273,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	}
 	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
 	defer lateMatFencePool.Put(fs)
-	fences, err := planLateMatMorsels(s, leafBounds, fs)
+	fences, err := s.planLateMatMorsels(leafBounds, fs)
 	if err != nil {
 		return DurableLateMatResult{Handled: false}, err
 	}
@@ -442,7 +442,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
-	workers := resolveLateMatWorkers(s, maxWorkers)
+	workers := s.resolveLateMatWorkers(maxWorkers)
 	if workers <= 1 {
 		return s.executeLateMatGroupBySerial(query, group, specs, gs)
 	}
@@ -466,7 +466,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	}
 	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
 	defer lateMatFencePool.Put(fs)
-	fences, err := planLateMatMorsels(s, leafBounds, fs)
+	fences, err := s.planLateMatMorsels(leafBounds, fs)
 	if err != nil {
 		return nil, DurableLateMatResult{Handled: false}, err
 	}

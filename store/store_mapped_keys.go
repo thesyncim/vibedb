@@ -551,29 +551,24 @@ func (m *storeMappedKeys) keyAt(base uint64, ordinal uint8) string {
 	return m.key(base + uint64(ordinal))
 }
 
-func storeStateKeyLookup(state *State, hash uint64, key string) (Location, bool) {
-	_, loc, ok := storeStateKeyLookupChunk(state, hash, key)
-	return loc, ok
-}
-
-// storeStateKeyLookupChunk returns the already-resolved chunk with the stable
+// lookupKeyChunk returns the already-resolved chunk with the stable
 // location. Hot callers therefore walk the persistent chunk vector once. The
 // mapped base's table already performed exact-key comparison; only a page that
 // has since been rebuilt needs a second comparison against its current slot.
-func storeStateKeyLookupChunk(state *State, hash uint64, key string) (*Chunk, Location, bool) {
-	if state == nil {
+func (s *State) lookupKeyChunk(hash uint64, key string) (*Chunk, Location, bool) {
+	if s == nil {
 		return nil, Location{}, false
 	}
-	if loc, ok := storekey.Lookup(state.keys, hash, key); ok {
-		chunk := state.Chunks.Get(loc.Chunk)
+	if loc, ok := storekey.Lookup(s.keys, hash, key); ok {
+		chunk := s.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 {
 			return chunk, loc, true
 		}
 	}
-	if loc, ok := state.baseKeys.lookup(hash, key); ok {
-		chunk := state.Chunks.Get(loc.Chunk)
+	if loc, ok := s.baseKeys.lookup(hash, key); ok {
+		chunk := s.Chunks.Get(loc.Chunk)
 		if chunk != nil && chunk.Live&(uint64(1)<<loc.Slot) != 0 &&
-			(chunk.mappedKeys == state.baseKeys || chunk.Key(int(loc.Slot)) == key) {
+			(chunk.mappedKeys == s.baseKeys || chunk.Key(int(loc.Slot)) == key) {
 			return chunk, loc, true
 		}
 	}

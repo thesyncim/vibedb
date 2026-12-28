@@ -56,7 +56,7 @@ func (idx *TableDictBSIIndex) MatchesSnapshot(s *Snapshot) bool {
 	if idx == nil || s == nil || s.collection == nil || s.state == nil {
 		return false
 	}
-	return idx.Identity == snapshotIdentityOf(s)
+	return idx.Identity == s.identity()
 }
 
 // Column returns the validated DictBSIView for name, or (nil, false) if absent/unsupported.
@@ -380,7 +380,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 	var dictSc storeio.DictBSIScratch
 	var colVals [][]byte
 	idx := &TableDictBSIIndex{
-		Identity: snapshotIdentityOf(s),
+		Identity: s.identity(),
 		RowCount: totalRows,
 		Cols:     make([]TableDictBSIColumn, len(cols)),
 	}

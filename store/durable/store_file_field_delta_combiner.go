@@ -105,14 +105,14 @@ var (
 	fieldDeltaCombinerCount atomic.Int32
 )
 
-func lookupFieldDeltaCombiner(c *Table) *fieldDeltaCombiner {
+func (c *Table) lookupFieldDeltaCombiner() *fieldDeltaCombiner {
 	if v, ok := fieldDeltaCombiners.Load(c); ok {
 		return v.(*fieldDeltaCombiner)
 	}
 	return nil
 }
 
-func getOrCreateFieldDeltaCombiner(c *Table) *fieldDeltaCombiner {
+func (c *Table) getOrCreateFieldDeltaCombiner() *fieldDeltaCombiner {
 	if v, ok := fieldDeltaCombiners.Load(c); ok {
 		return v.(*fieldDeltaCombiner)
 	}
@@ -252,7 +252,7 @@ func (c *Table) submitFieldDeltaGroup(
 	req.batchWaiter = nil
 	req.promoted = false
 
-	fc := getOrCreateFieldDeltaCombiner(c)
+	fc := c.getOrCreateFieldDeltaCombiner()
 	fc.mu.Lock()
 	if !fc.running {
 		fc.running = true
@@ -307,7 +307,7 @@ func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int
 	bw.reqs = reqs
 	bw.rem.Store(int32(len(reqs)))
 
-	fc := getOrCreateFieldDeltaCombiner(c)
+	fc := c.getOrCreateFieldDeltaCombiner()
 	fc.mu.Lock()
 	if !fc.running {
 		fc.running = true

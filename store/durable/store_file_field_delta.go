@@ -74,7 +74,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 	if len(ops) > groupCommitMaxBatch {
 		c.writer.Lock()
 		defer c.writer.Unlock()
-		fc := getOrCreateFieldDeltaCombiner(c)
+		fc := c.getOrCreateFieldDeltaCombiner()
 		c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
 		for i := range ops {
 			if ops[i].Err != nil {
@@ -106,7 +106,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 	if needsDirect {
 		c.writer.Lock()
 		defer c.writer.Unlock()
-		fc := getOrCreateFieldDeltaCombiner(c)
+		fc := c.getOrCreateFieldDeltaCombiner()
 		c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
 		for i := range ops {
 			if ops[i].Err != nil {
@@ -126,7 +126,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		return op.Err
 	}
 	// Fast uncontended 1-client path: skip sync.Pool and channel round-trip.
-	fc := getOrCreateFieldDeltaCombiner(c)
+	fc := c.getOrCreateFieldDeltaCombiner()
 	if st := fc.leaderState.Load(); st == 0 && fc.queueLen.Load() == 0 {
 		if c.writer.TryLock() {
 			c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
@@ -190,7 +190,7 @@ func (c *Table) UpdateJSONIntFieldDirect(
 				defer c.writer.Unlock()
 				return c.updateJSONIntFieldDirectLocked(key, fieldKey, op, operand)
 			}
-		} else if comb := lookupFieldDeltaCombiner(c); comb == nil || !comb.shouldQueue(c) {
+		} else if comb := c.lookupFieldDeltaCombiner(); comb == nil || !comb.shouldQueue(c) {
 			if c.writer.TryLock() {
 				defer c.writer.Unlock()
 				return c.updateJSONIntFieldDirectLocked(key, fieldKey, op, operand)
@@ -256,7 +256,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		overlayFastHit bool
 	)
 	if vrtSchema != nil {
-		current, disposition, overlaySlot, prevWide := overlay.lookupPendingWithWide(
+		current, disposition, overlaySlot, prevWide := overlay.lookupPending(
 			route.Bucket, route.Hash, key,
 		)
 		switch disposition {
@@ -301,7 +301,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 				return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 		}
-		current, disposition, overlaySlot, prevWide := overlay.lookupPendingWithWide(
+		current, disposition, overlaySlot, prevWide := overlay.lookupPending(
 			route.Bucket, route.Hash, key,
 		)
 		previousWide = prevWide
@@ -643,7 +643,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 				overlayFastHit bool
 			)
 			if vrtSchema != nil {
-				current, disposition, overlaySlot, _ := overlay.lookupPendingWithWide(
+				current, disposition, overlaySlot, _ := overlay.lookupPending(
 					route.Bucket, route.Hash, reqKey,
 				)
 				switch disposition {
@@ -691,7 +691,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 						continue
 					}
 				}
-				current, disposition, overlaySlot, _ := overlay.lookupPendingWithWide(
+				current, disposition, overlaySlot, _ := overlay.lookupPending(
 					route.Bucket, route.Hash, reqKey,
 				)
 				stableSlot = baseSlot

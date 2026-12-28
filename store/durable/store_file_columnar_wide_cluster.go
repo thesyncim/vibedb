@@ -73,7 +73,7 @@ func acquireBytesRankScratch() *bytesRankScratch {
 	return s
 }
 
-func releaseBytesRankScratch(s *bytesRankScratch) {
+func (s *bytesRankScratch) release() {
 	if s == nil {
 		return
 	}
@@ -93,7 +93,7 @@ func encodeBytesColRanks(col *columnbatch.Column, rows, maxCard int) ([]uint32, 
 		return nil, 0, false
 	}
 	s := acquireBytesRankScratch()
-	defer releaseBytesRankScratch(s)
+	defer s.release()
 	rawIDs := make([]uint32, rows)
 	for r := 0; r < rows; r++ {
 		if col.IsNull(r) {

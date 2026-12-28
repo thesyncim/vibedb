@@ -20,7 +20,7 @@ func TestCheckpointMembershipCertificateCanonicalRoundTrip(t *testing.T) {
 		witness.Target == ([sha256.Size]byte{}) {
 		t.Fatalf("invalid witness: %+v", witness)
 	}
-	record, err := openCheckpointMembershipCertificate(group.log)
+	record, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,12 +82,12 @@ func TestCheckpointMembershipReopenFallsBackFromTornNewestSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := openCheckpointMembershipCertificate(group.log)
+	base, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
 	base.authorization = sha256.Sum256([]byte("second"))
-	second, err := writeCheckpointMembershipCertificate(group.log, base)
+	second, err := group.log.writeCheckpointMembershipCertificate(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestCheckpointMembershipReopenFallsBackFromTornNewestSlot(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := openCheckpointMembershipCertificate(group.log)
+	recovered, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,12 +302,12 @@ func TestCheckpointMembershipRejectsAuthenticatedNoncanonicalNewest(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := openCheckpointMembershipCertificate(group.log)
+	base, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
 	base.authorization = sha256.Sum256([]byte("second"))
-	second, err := writeCheckpointMembershipCertificate(group.log, base)
+	second, err := group.log.writeCheckpointMembershipCertificate(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestCheckpointMembershipRejectsAuthenticatedNoncanonicalNewest(t *testing.T
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openCheckpointMembershipCertificate(group.log); !errors.Is(err, ErrCheckpointMembershipTransition) {
+	if _, err := group.log.openCheckpointMembershipCertificate(); !errors.Is(err, ErrCheckpointMembershipTransition) {
 		t.Fatalf("authenticated noncanonical newest = %v", err)
 	}
 	_ = first
@@ -397,11 +397,11 @@ func TestCheckpointMembershipCertificateGrowsPastOneSlot(t *testing.T) {
 		return info.Size()
 	}
 	write := func(c checkpointMembershipCertificate) CheckpointMembershipWitness {
-		witness, err := writeCheckpointMembershipCertificate(log, c)
+		witness, err := log.writeCheckpointMembershipCertificate(c)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := openCheckpointMembershipCertificate(log)
+		got, err := log.openCheckpointMembershipCertificate()
 		if err != nil || got.sequence != witness.Sequence || got.target != c.target || len(got.members) != len(c.members) {
 			t.Fatalf("read back %d members at %d: %v", len(got.members), got.sequence, err)
 		}

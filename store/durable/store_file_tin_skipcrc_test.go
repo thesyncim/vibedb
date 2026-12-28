@@ -39,7 +39,7 @@ func TestDurableTinColdReopenDetectsCorruptPostingByteFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	storeID := snap.state.root.StoreID
-	paths, err := compileSnapshotTinPaths(snap)
+	paths, err := snap.compileTinPaths()
 	if err != nil {
 		_ = snap.Close()
 		t.Fatal(err)

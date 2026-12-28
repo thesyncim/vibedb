@@ -265,7 +265,7 @@ func (s *Snapshot) RangeBoundsKeysBuffer(
 	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
 	bundle := acquireCompactPrimaryScanBundle()
 	err = cursor.VisitInlineKeys(&bundle.decoder, fn)
-	releaseCompactPrimaryScanBundle(bundle)
+	bundle.release()
 	s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
 	cursor.Close()
 	return err
@@ -322,6 +322,29 @@ func (s *Snapshot) rangePrimaryGraph(
 	return err
 }
 
+// A full scan can use the captured router's immutable leaf order instead of
+// pinning tablet and anchor pages alongside every leaf. Only the handles can
+// change during a scan. A newer handle must be resolved at the pinned root.
+type snapshotLeafSource struct{ snapshot *Snapshot }
+
+func (src snapshotLeafSource) PrimaryLeaf(rank int) (storeio.PageLease, storeio.BucketID, error) {
+	s := src.snapshot
+	router := s.primaryRouter
+	if rank >= router.Len() {
+		return storeio.PageLease{}, 0, nil
+	}
+	route, ok := router.RouteAtRank(rank)
+	if !ok {
+		return storeio.PageLease{}, 0, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	if route.Ref.Generation > s.state.root.Generation {
+		lease, err := s.collection.acquireRootedLeaf(s.state, router, route)
+		return lease, route.Bucket, err
+	}
+	lease, err := router.AcquireLeaf(s.collection.cache, route)
+	return lease, route.Bucket, err
+}
+
 func (s *Snapshot) rangePrimaryGraphBuffer(
 	lower, upper, prefix, scratch []byte,
 	fn func(key, value []byte) error,
@@ -350,7 +373,10 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 		cursor storeio.PrimaryGraphCursor
 		err    error
 	)
-	if len(prefix) != 0 {
+	if len(lower) == 0 && len(upper) == 0 && len(prefix) == 0 &&
+		s.primaryRouter.Len() != 0 && s.primaryRouter.Generation() == state.root.Generation {
+		err = storeio.InitPrimaryGraphCursorOver(&cursor, snapshotLeafSource{s}, 0, state.root.StoreID, nil)
+	} else if len(prefix) != 0 {
 		err = storeio.InitPrimaryGraphPrefixCursor(
 			&cursor, s.collection.cache, state.root.PrimaryRoot,
 			catalogBounds, leafBounds, prefix,
@@ -407,7 +433,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 			break
 		}
 	}
-	releaseCompactPrimaryScanBundle(bundle)
+	bundle.release()
 	s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
 	cursor.Close()
 	return scratch, scanErr

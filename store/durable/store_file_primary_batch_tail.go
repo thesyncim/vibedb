@@ -150,7 +150,7 @@ func primaryTailSplitPlanningScratchCharge(
 	return charge, true
 }
 
-func primaryTailLineageMetadataCharge(lineage *primaryTailSplitLineage) (uint64, bool) {
+func (lineage *primaryTailSplitLineage) metadataCharge() (uint64, bool) {
 	if lineage == nil {
 		return 0, true
 	}
@@ -240,7 +240,7 @@ func (c *Table) primaryTailSplitAdmissionCharge(
 	lineage *primaryTailSplitLineage, routerUpperBound uint64,
 ) (uint64, bool) {
 	var charge uint64
-	metadata, ok := primaryTailLineageMetadataCharge(lineage)
+	metadata, ok := lineage.metadataCharge()
 	if !ok {
 		return 0, false
 	}
@@ -252,9 +252,7 @@ func (c *Table) primaryTailSplitAdmissionCharge(
 	// decides. Charge both slices during that interval, even where immutable
 	// local-floor payloads are shared between them.
 	if c.primaryTailSplit != nil {
-		currentMetadata, metadataOK := primaryTailLineageMetadataCharge(
-			c.primaryTailSplit,
-		)
+		currentMetadata, metadataOK := c.primaryTailSplit.metadataCharge()
 		if !metadataOK {
 			return 0, false
 		}
@@ -516,7 +514,7 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	}
 	lineage.leaves[last].volatile = leaf.nextLeaf
 	lineage.source.volatileRef = storeio.PageRef{}
-	metadata, ok := primaryTailLineageMetadataCharge(lineage)
+	metadata, ok := lineage.metadataCharge()
 	if !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
@@ -1047,7 +1045,7 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		routerWorstCaseBytes: routerWorstCase,
 		peakRouterBytes:      routerWorstCase,
 	}
-	metadata, ok := primaryTailLineageMetadataCharge(lineage)
+	metadata, ok := lineage.metadataCharge()
 	if !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}

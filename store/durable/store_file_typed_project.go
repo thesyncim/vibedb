@@ -23,7 +23,7 @@ func projectStoredRow(row []byte, typed *TypedTupleSchema, keys []string, dst []
 func (s *TypedTupleSchema) ProjectRow(
 	row []byte, keys []string, dst []PointFieldValue, stride int, text *[]byte,
 ) bool {
-	if validateTypedTupleHeader(s, row) != nil {
+	if s.validateHeader(row) != nil {
 		return false
 	}
 	fixed := row[s.fixedStart:s.varOffStart]

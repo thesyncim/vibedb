@@ -33,7 +33,7 @@ type liveSnapshotCut struct {
 var liveSnapshotCutPool = sync.Pool{New: func() any { return new(liveSnapshotCut) }}
 
 func (cut *liveSnapshotCut) release() {
-	releasePrimaryCurrentScanOverlayCapture(cut.captured)
+	cut.captured.release()
 	*cut = liveSnapshotCut{}
 	liveSnapshotCutPool.Put(cut)
 }
@@ -121,7 +121,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot, held bool) (bool, error) {
 		return false, publicReaderLeaseError(err)
 	}
 	cut := liveSnapshotCutPool.Get().(*liveSnapshotCut)
-	cut.captured, err = capturePrimaryCurrentScanOverlay(cut.captured, overlay)
+	cut.captured, err = overlay.captureForScan(cut.captured)
 	if err != nil {
 		lease.Release()
 		cut.release()
@@ -174,13 +174,20 @@ func (cut *liveSnapshotCut) splitLeaf(bucket storeio.BucketID) (storeio.PageRef,
 // router's keys and buckets never change, but a fold since moved the leaf's
 // page, and then the old one is among the splits or under the root.
 func (cut *liveSnapshotCut) acquireLeaf(route storeio.ResidentPrimaryRoute) (storeio.PageLease, error) {
-	c, root := cut.table, &cut.state.root
+	c := cut.table
 	if route.Ref.Generation <= cut.leaves {
 		return cut.router.AcquireLeaf(c.cache, route)
 	}
 	if ref, ok := cut.splitLeaf(route.Bucket); ok {
 		return c.cache.Acquire(ref)
 	}
+	return c.acquireRootedLeaf(&cut.state, cut.router, route)
+}
+
+// acquireRootedLeaf follows the immutable floor back to the snapshot's root
+// when a later publication has replaced a resident leaf handle.
+func (c *Table) acquireRootedLeaf(state *fileStoreState, router *storeio.ResidentPrimaryRouter, route storeio.ResidentPrimaryRoute) (storeio.PageLease, error) {
+	root := &state.root
 	var cursor storeio.PrimaryGraphCursor
 	defer cursor.Close()
 	if err := storeio.InitPrimaryGraphCursorFrom(
@@ -188,10 +195,10 @@ func (cut *liveSnapshotCut) acquireLeaf(route storeio.ResidentPrimaryRoute) (sto
 		storeio.GlobalTabletCatalogBounds{
 			StoreID:                root.StoreID,
 			SelectedRootGeneration: root.PrimaryRoot.Generation,
-			FileEnd:                cut.state.fileEnd,
+			FileEnd:                state.fileEnd,
 			NextLogicalID:          root.NextLogicalID,
 		},
-		c.primaryLeafBounds(&cut.state), cut.router.Floor(route),
+		c.primaryLeafBounds(state), router.Floor(route),
 	); err != nil {
 		return storeio.PageLease{}, err
 	}

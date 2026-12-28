@@ -429,7 +429,7 @@ func BuildLeafZoneIndex(
 							continue
 						}
 						seenDict[w] |= bit
-						addZoneJSONScalar(st, b.Entries[code])
+						st.addJSONScalar(b.Entries[code])
 						if st.conservative {
 							break
 						}
@@ -452,7 +452,7 @@ func BuildLeafZoneIndex(
 							continue
 						}
 						seenDictBig[w] |= bit
-						addZoneJSONScalar(st, b.Entries[code])
+						st.addJSONScalar(b.Entries[code])
 						if st.conservative {
 							break
 						}
@@ -488,7 +488,7 @@ func BuildLeafZoneIndex(
 				}
 			case storeio.ColumnBlockJSON:
 				for _, sp := range b.Spans[:b.Count] {
-					addZoneJSONScalar(st, b.Data[sp.Start:sp.End])
+					st.addJSONScalar(b.Data[sp.Start:sp.End])
 					if st.conservative {
 						break
 					}
@@ -517,7 +517,7 @@ func BuildLeafZoneIndex(
 				st.hasNull = true
 				continue
 			}
-			addZoneJSONScalar(st, val.Bytes())
+			st.addJSONScalar(val.Bytes())
 		}
 		return nil
 	}
@@ -548,37 +548,37 @@ func hasAnyBitSet(bits []uint64, nRows int) bool {
 	return false
 }
 
-func addZoneJSONScalar(st *zoneColState, raw []byte) {
+func (c *zoneColState) addJSONScalar(raw []byte) {
 	if len(raw) == 0 {
-		st.markConservative()
+		c.markConservative()
 		return
 	}
 	if len(raw) == 4 && string(raw) == "null" {
-		st.builder.AddNull()
-		st.hasNull = true
+		c.builder.AddNull()
+		c.hasNull = true
 		return
 	}
-	switch st.kind {
+	switch c.kind {
 	case storeio.LeafZoneInt:
 		v, ok := parseZoneInt64(raw)
 		if !ok {
-			st.markConservative()
+			c.markConservative()
 			return
 		}
-		st.builder.AddInt(v)
+		c.builder.AddInt(v)
 	case storeio.LeafZoneBytes:
 		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-			st.markConservative()
+			c.markConservative()
 			return
 		}
 		inner := raw[1 : len(raw)-1]
 		if bytes.IndexByte(inner, '\\') >= 0 {
-			st.markConservative()
+			c.markConservative()
 			return
 		}
-		st.builder.AddBytes(inner)
+		c.builder.AddBytes(inner)
 	default:
-		st.markConservative()
+		c.markConservative()
 	}
 }
 

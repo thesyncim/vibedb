@@ -89,7 +89,7 @@ func (c *Table) enterPackedReadEpoch() (
 			return fileLogicalView{}, primaryRCUEpoch{}, false
 		}
 	}
-	view, valid := fileLogicalViewOfPacked(state, c.logicalCut.Load())
+	view, valid := state.logicalViewOfPacked(c.logicalCut.Load())
 	if !valid {
 		epoch.Exit()
 		return fileLogicalView{}, primaryRCUEpoch{}, false

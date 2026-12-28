@@ -155,7 +155,7 @@ func (c *Table) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, e
 		if err != nil {
 			return 0, 0, err
 		}
-		owned = append(owned, onlineMigrationManifestExtent(state))
+		owned = append(owned, state.onlineMigrationManifestExtent())
 		if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
 			return 0, 0, err
 		}
@@ -251,9 +251,9 @@ func (c *Table) onlineRetirementFits(n int) bool {
 		stats.Pending+uint64(n+foldReserve) <= stats.Capacity
 }
 
-func onlineMigrationManifestExtent(state *fileStoreState) storeio.FreeExtent {
+func (s *fileStoreState) onlineMigrationManifestExtent() storeio.FreeExtent {
 	return storeio.FreeExtent{
-		Offset: state.root.MigrationManifestOffset,
+		Offset: s.root.MigrationManifestOffset,
 		Length: uint64(2 * storeio.GenerationMigrationManifestBytes),
 	}
 }
@@ -342,7 +342,7 @@ func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []stor
 		return false, nil, false, err
 	}
 	if !onlineAbandonForceList || len(owned) == 0 {
-		direct := append(owned, onlineMigrationManifestExtent(state))
+		direct := append(owned, state.onlineMigrationManifestExtent())
 		room, err := c.drainForOnlineRetirementLocked(func() bool {
 			return c.onlineRetirementFits(len(direct))
 		})
@@ -585,7 +585,7 @@ func (c *Table) replayDurableFreeSet(state *fileStoreState) ([]storeio.FreeExten
 	limit := int(state.fileEnd/uint64(c.options.PageSize)) + 1
 	inline := c.inlineFree
 	extents, _, err := storeio.ReplayInlineFreeLog(
-		c.cache, &inline, fileStoreFreeLogBounds(state),
+		c.cache, &inline, state.freeLogBounds(),
 		make([]storeio.FreeExtent, 0, limit), limit, math.MaxInt32,
 	)
 	if err != nil {

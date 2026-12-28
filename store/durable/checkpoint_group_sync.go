@@ -411,7 +411,7 @@ func (g *CheckpointGroup) certifyLocked() error {
 	// also remains necessary when the certificate is current but a full caller
 	// still has an unfurled physical suffix to fold.
 	for _, member := range g.members {
-		if err := checkpointGroupMemberCheckpointRecycleTerminal(member.collection); err != nil {
+		if err := member.collection.checkCheckpointRecycle(); err != nil {
 			return err
 		}
 	}

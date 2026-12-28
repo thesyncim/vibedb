@@ -32,7 +32,7 @@ func getBucketDiffWorkspace() *bucketDiffWorkspace {
 	return new(bucketDiffWorkspace)
 }
 
-func putBucketDiffWorkspace(ws *bucketDiffWorkspace) {
+func (ws *bucketDiffWorkspace) release() {
 	ws.diffEntries = ws.diffEntries[:0]
 	ws.indexRanges = ws.indexRanges[:0]
 	ws.seenBase = ws.seenBase[:0]
@@ -263,10 +263,10 @@ func (d exactDiffCost) fitsDrainedExactWindow(epoch *primaryExactEpoch) bool {
 		d.termBytes <= epoch.termBytesCap()
 }
 
-// exactWindowRoom returns the current overlay window's remaining record,
+// windowRoom returns the current overlay window's remaining record,
 // entry, and byte room, saturated at zero.
-func exactWindowRoom(epoch *primaryExactEpoch) exactDiffCost {
-	if epoch == nil {
+func (e *primaryExactEpoch) windowRoom() exactDiffCost {
+	if e == nil {
 		return exactDiffCost{
 			termRecords: primaryExactOverlayTermRecordCap,
 			tileRecords: primaryExactOverlayTileRecordCap,
@@ -276,11 +276,11 @@ func exactWindowRoom(epoch *primaryExactEpoch) exactDiffCost {
 		}
 	}
 	room := exactDiffCost{
-		termRecords: epoch.termRecordCap() - max(epoch.termRecordN, epoch.postingN),
-		tileRecords: epoch.tileRecordCap() - epoch.tileRecordN,
-		terms:       epoch.termEntryCap() - epoch.termEntryN,
-		tiles:       epoch.tileEntryCap() - epoch.tileEntryN,
-		termBytes:   epoch.termBytesCap() - epoch.termBytesN,
+		termRecords: e.termRecordCap() - max(e.termRecordN, e.postingN),
+		tileRecords: e.tileRecordCap() - e.tileRecordN,
+		terms:       e.termEntryCap() - e.termEntryN,
+		tiles:       e.tileEntryCap() - e.tileEntryN,
+		termBytes:   e.termBytesCap() - e.termBytesN,
 	}
 	if room.termRecords < 0 {
 		room.termRecords = 0
@@ -331,7 +331,7 @@ func (c *Table) preparePrimaryExactBucketDiff(
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (ok, checkpoint bool, err error) {
 	ws := getBucketDiffWorkspace()
-	defer putBucketDiffWorkspace(ws)
+	defer ws.release()
 
 	baseLive, baseByIndex, err := c.derivePublishedContribution(
 		basePage, bucket, bounds, nil, &ws.baseWork,
@@ -491,7 +491,7 @@ func (c *Table) preparePrimaryExactBucketDiff(
 	ws.diffEntries = entries
 
 	checkpoint = cost.fitsDrainedExactWindow(epoch)
-	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
+	if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
 		return false, checkpoint, nil
 	}
 	for quadrant := uint32(0); quadrant < 4; quadrant++ {

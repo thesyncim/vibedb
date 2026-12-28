@@ -64,7 +64,7 @@ type Builder struct {
 	// entryHint is the exact structural-entry count the preceding full chunk
 	// committed, the tape-side counterpart of sourceHint. Without it a page
 	// starts its entry arena at arenaMinEntries — a policy sized for the
-	// one-document rebuild in prepareStoreSegment, not for a page that goes on
+	// one-document rebuild in prepareSegment, not for a page that goes on
 	// to take ChunkDocuments of them — and then reaches page size by geometric
 	// growth. That growth is not amortized here the way it is in an ordinary
 	// append-only arena: every superseded generation still backs the tapes of
@@ -166,9 +166,7 @@ func newStoreBuilderChunk(options Options, shapes []*ShapeRecord, sourceCapacity
 	chunk := &Chunk{
 		keySpans: make([]chunkKeySpan, options.ChunkDocuments),
 	}
-	initChunkSegment(
-		&chunk.Docs, options.stateOptions(), options.Postings,
-	)
+	chunk.Docs.initForChunk(options.stateOptions(), options.Postings)
 	if sourceCapacity > 0 {
 		chunk.Docs.srcChunk = make([]byte, 0, sourceCapacity)
 	}
@@ -261,7 +259,7 @@ func storeBuilderSourceHeadroom(size, chunkDocuments int) int {
 
 func (b *Builder) flush() {
 	if b.options.ShapeTapes {
-		compactStoreBuilderShapes(&b.current.Docs)
+		b.current.Docs.compactBuilderShapes()
 		if b.shapeSet == nil {
 			b.shapeSet = make(map[*ShapeRecord]struct{})
 		}
@@ -275,14 +273,14 @@ func (b *Builder) flush() {
 	}
 	// The page takes no further row: b.current is cleared below and every later
 	// edit rebuilds it by copy, so its ingest-only working state is released
-	// here. compactStoreBuilderShapes above already drops the entry arena on
+	// here. compactBuilderShapes above already drops the entry arena on
 	// the all-compact page; this covers the spill buffer and the value
 	// dictionary's sighting gate on every page, compact remainder or not.
 	b.current.Docs.sealIngest()
 	b.chunks.appendTransient(b.current)
 	if int(b.current.Count) == b.options.ChunkDocuments {
 		b.sourceHint = b.currentDocBytes
-		// Read after compactStoreBuilderShapes above, so a shape-compacted page
+		// Read after compactBuilderShapes above, so a shape-compacted page
 		// reports the entries it actually kept. A short page is not evidence:
 		// its arena was sized for ChunkDocuments rows and only Build can end
 		// one, so recording it would halve every following reservation.
@@ -292,7 +290,7 @@ func (b *Builder) flush() {
 	b.current = nil
 }
 
-// compactStoreBuilderShapes revisits the first sighting of every shape after
+// compactBuilderShapes revisits the first sighting of every shape after
 // its page-local repeat has compiled the immutable record. Ordinary Segment
 // append cannot rewrite an already returned Index, but an unpublished builder
 // owns every row and can safely drop those redundant classic key tapes before
@@ -300,32 +298,32 @@ func (b *Builder) flush() {
 // document bytes do not change. Key-existence postings also encode the
 // document's physical storage class, so a successful transition moves its
 // ordinal from the classic remainder to the compiled shape.
-func compactStoreBuilderShapes(docs *Segment) {
-	if docs == nil || docs.shapes == nil || len(docs.shapes.shapes) == 0 || len(docs.tapeRefs) == 0 {
+func (s *Segment) compactBuilderShapes() {
+	if s == nil || s.shapes == nil || len(s.shapes.shapes) == 0 || len(s.tapeRefs) == 0 {
 		return
 	}
 	allCompact := true
-	for i := range docs.docs {
-		if docs.ShapeTapeRefAt(i).Rec != nil {
+	for i := range s.docs {
+		if s.ShapeTapeRefAt(i).Rec != nil {
 			continue
 		}
-		index, ref, ok := copyStoreShapeTape(docs, docs.docs[i])
+		index, ref, ok := s.copyShapeTape(s.docs[i])
 		if !ok {
 			allCompact = false
 			continue
 		}
-		docs.docs[i] = index
-		docs.tapeRefs[i] = ref
-		if docs.postings != nil {
-			docs.postings.promoteShapeDoc(ref.Rec, int32(i))
+		s.docs[i] = index
+		s.tapeRefs[i] = ref
+		if s.postings != nil {
+			s.postings.promoteShapeDoc(ref.Rec, int32(i))
 		}
 	}
 	if allCompact {
-		docs.entryChunk = nil
-		if docs.pools != nil {
-			docs.pools.entry.drop()
+		s.entryChunk = nil
+		if s.pools != nil {
+			s.pools.entry.drop()
 		}
-		docs.scratch = nil
+		s.scratch = nil
 	}
 }
 
@@ -398,7 +396,7 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 		}
 	}
 	if err := steps.compactDocuments(b, state); err != nil {
-		releaseStoreBuilderBuild(state)
+		state.releaseBuilderStorage()
 		return nil, err
 	}
 	collection.state.Store(state)
@@ -414,21 +412,21 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 	return collection, nil
 }
 
-// releaseStoreBuilderBuild closes every external block that can become owned
+// releaseBuilderStorage closes every external block that can become owned
 // after key compaction but before the new table is published. A failed Build
 // is terminal once compactBaseKeys has rewritten the chunks, so no subsequent
 // builder operation can observe these released unpublished representations.
-func releaseStoreBuilderBuild(state *State) {
-	if state == nil {
+func (s *State) releaseBuilderStorage() {
+	if s == nil {
 		return
 	}
-	if state.mappedDocs != nil {
-		state.mappedDocs.release()
-		state.mappedDocs = nil
+	if s.mappedDocs != nil {
+		s.mappedDocs.release()
+		s.mappedDocs = nil
 	}
-	if state.baseKeys != nil {
-		state.baseKeys.release()
-		state.baseKeys = nil
+	if s.baseKeys != nil {
+		s.baseKeys.release()
+		s.baseKeys = nil
 	}
 }
 

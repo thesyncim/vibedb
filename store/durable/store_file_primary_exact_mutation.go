@@ -360,7 +360,7 @@ func (c *Table) emitPrimaryExactTermDelta(
 		entry = epoch.termEntries.at(entryIdx)
 		postingID = epoch.lookupPostingEntry(entry, entryIdx, tileID)
 		if postingID != primaryExactNilIdx {
-			if recIdx := pendingPostingHead(epoch, prepared, postingID); recIdx != primaryExactNilIdx {
+			if recIdx := epoch.pendingPostingHead(prepared, postingID); recIdx != primaryExactNilIdx {
 				record := epoch.termRecords.at(recIdx)
 				if record.gen >= rebase {
 					bits = record.bits
@@ -438,7 +438,7 @@ func (c *Table) preparePrimaryExactRebase(
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (ok bool, err error) {
 	ws := getBucketDiffWorkspace()
-	defer putBucketDiffWorkspace(ws)
+	defer ws.release()
 	bucketLive, byIndex, err := c.derivePublishedContribution(
 		leafImage, bucket, bounds, nil, &ws.finalWork,
 	)
@@ -626,7 +626,7 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 			tileLookedUp = true
 			tileEntryIdx = epoch.lookupTileEntry(tileID)
 			if tileEntryIdx != primaryExactNilIdx && mayHaveRebase {
-				rebase = epoch.rebaseFrom(pendingTileHead(epoch, prepared, tileEntryIdx), ^uint64(0))
+				rebase = epoch.rebaseFrom(epoch.pendingTileHead(prepared, tileEntryIdx), ^uint64(0))
 			}
 		}
 		return tileEntryIdx
@@ -738,7 +738,7 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 		entryIdx := ensureTile()
 		live := epoch.live.word(tileID)
 		if entryIdx != primaryExactNilIdx {
-			if recIdx := pendingTileHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx {
+			if recIdx := epoch.pendingTileHead(prepared, entryIdx); recIdx != primaryExactNilIdx {
 				live = epoch.tileRecords.at(recIdx).live
 			}
 		}

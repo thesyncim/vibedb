@@ -299,7 +299,7 @@ func (c *Table) stageMultiLeafLineageUpdateLocked(
 		stage.updatedRef = s.updated[0].ref
 	}
 
-	metadata, metaOK := primaryTailLineageMetadataCharge(lineage)
+	metadata, metaOK := lineage.metadataCharge()
 	if !metaOK {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
@@ -810,7 +810,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		routerWorstCaseBytes: routerWorstCase,
 		peakRouterBytes:      routerWorstCase,
 	}
-	metadata, metaOK := primaryTailLineageMetadataCharge(lineage)
+	metadata, metaOK := lineage.metadataCharge()
 	if !metaOK {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}

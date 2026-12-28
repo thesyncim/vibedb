@@ -93,7 +93,7 @@ func acquirePrimaryMutationRequestBorrowed(
 	return req
 }
 
-func releasePrimaryMutationRequest(req *primaryMutationRequest) {
+func (req *primaryMutationRequest) release() {
 	req.kind = 0
 	req.created = false
 	req.deleted = false
@@ -317,7 +317,7 @@ func (c *Table) submitPrimaryMutation(
 	}
 	if combiner.closed {
 		combiner.mu.Unlock()
-		releasePrimaryMutationRequest(request)
+		request.release()
 		return false, false, ErrClosed
 	}
 	if !combiner.running {
@@ -327,7 +327,7 @@ func (c *Table) submitPrimaryMutation(
 		combiner.mu.Unlock()
 		c.runGroupCommitLeader(request)
 		created, deleted, err = request.created, request.deleted, request.err
-		releasePrimaryMutationRequest(request)
+		request.release()
 		return created, deleted, err
 	}
 	combiner.push(request)
@@ -340,7 +340,7 @@ func (c *Table) submitPrimaryMutation(
 		c.runGroupCommitLeader(request)
 	}
 	created, deleted, err = request.created, request.deleted, request.err
-	releasePrimaryMutationRequest(request)
+	request.release()
 	return created, deleted, err
 }
 
@@ -401,7 +401,7 @@ func (c *Table) validatePrimaryMutationPayload(
 	// outside a group goes through.
 	if IsTypedTuple(request.value) {
 		if schema := c.TypedTupleSchema(); schema != nil {
-			return ValidateTypedTuple(schema, request.value)
+			return schema.ValidateTuple(request.value)
 		}
 	}
 	return vibejson.Validate(request.value)
@@ -439,7 +439,7 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 		}
 		_, found := leaf.FindKey(key)
 		if c.overlay() != nil {
-			_, disposition, _ := c.overlay().lookupPending(
+			_, disposition, _, _ := c.overlay().lookupPending(
 				route.Bucket, route.Hash, key,
 			)
 			switch disposition {

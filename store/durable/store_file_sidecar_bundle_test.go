@@ -132,7 +132,7 @@ func TestSidecarBundlePersistReopenAndFailClosed(t *testing.T) {
 	}
 	got := mv.AppendIDsInto(nil)
 	var cbSc ColumnBlockScratch
-	curVals, curValid, _, _ := readVCCStringCol(snap2, "/currency", 128, &cbSc)
+	curVals, curValid, _, _ := snap2.readVCCStringCol("/currency", 128, &cbSc)
 	var want []uint32
 	for i := range rows {
 		if curValid[i] && string(curVals[i]) == "EUR" {

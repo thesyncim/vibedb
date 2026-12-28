@@ -67,11 +67,11 @@ func (c *Table) rangeRawCurrentFrom(
 	var captured *primaryCurrentScanOverlayCapture
 	view, pin, rooted, captured, err := c.capturePrimaryCurrentScan(captured)
 	if err != nil {
-		releasePrimaryCurrentScanOverlayCapture(captured)
+		captured.release()
 		return scratch, err
 	}
 	if !rooted && (!c.deferredCanonicalLane() || c.primaryRouter.Load() == nil) {
-		releasePrimaryCurrentScanOverlayCapture(captured)
+		captured.release()
 		// Without a deferred canonical lane and router, Snapshot does not
 		// materialize and needs no group cut; keep its leased scan.
 		snapshot, snapshotErr := c.Snapshot()
@@ -98,18 +98,18 @@ func (c *Table) rangeRawCurrentFrom(
 		if errors.Is(err, ErrCheckpointGroupPressure) {
 			if group := c.checkpointGroup.Load(); group != nil {
 				if checkpointErr := group.Checkpoint(); checkpointErr != nil {
-					releasePrimaryCurrentScanOverlayCapture(captured)
+					captured.release()
 					return scratch, errors.Join(err, checkpointErr)
 				}
 				view, pin, captured, err = c.capturePrimaryCurrentScanMaterialized(captured)
 			}
 		}
 		if err != nil {
-			releasePrimaryCurrentScanOverlayCapture(captured)
+			captured.release()
 			return scratch, err
 		}
 	}
-	defer releasePrimaryCurrentScanOverlayCapture(captured)
+	defer captured.release()
 	defer pin.release()
 	return c.rangeRawCurrentAt(view, captured, nil, lower, scratch, fn)
 }
@@ -142,7 +142,7 @@ func acquirePrimaryCurrentScanOverlayCapture() *primaryCurrentScanOverlayCapture
 	return new(primaryCurrentScanOverlayCapture)
 }
 
-func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture) {
+func (d *primaryCurrentScanOverlayCapture) release() {
 	if d == nil {
 		return
 	}
@@ -163,21 +163,40 @@ func DrainPrimaryCurrentScanCaptureCache() {
 	}
 }
 
-func capturePrimaryCurrentScanOverlay(
-	d *primaryCurrentScanOverlayCapture,
-	overlay *primaryUnifiedOverlay,
-) (*primaryCurrentScanOverlayCapture, error) {
-	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
+// captureForScan copies the head of every leaf's chain of unfolded records. A fold
+// clears the heads of the leaves it folds and no others, so what a chain holds
+// is newer than its leaf even where the root is newer still: a split publishes
+// a root and leaves the other leaves' records waiting.
+func (o *primaryUnifiedOverlay) captureForScan(d *primaryCurrentScanOverlayCapture) (*primaryCurrentScanOverlayCapture, error) {
+	if o == nil || !o.directoryReady.Load() || o.bucketCount.Load() == 0 {
 		if d != nil {
 			d.clearDirty()
+			d.overlay = nil
 		}
 		return d, nil
 	}
 	if d == nil {
 		d = acquirePrimaryCurrentScanOverlayCapture()
 	}
-	if err := d.capture(overlay); err != nil {
-		return d, err
+	d.clearDirty()
+	d.overlay = o
+	for index := range o.usedBuckets {
+		head := o.buckets[index].head.Load()
+		if head == 0 {
+			continue
+		}
+		if head > uint32(len(o.records)) {
+			return d, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		// Head publication follows complete immutable record initialization.
+		// Derive the identity from that record rather than a separately loaded
+		// directory word, so a future publisher cannot produce a torn
+		// {stale bucket,new head} observation in this captured cut.
+		record := &o.records[head-1]
+		if record.generation == 0 {
+			return d, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		d.insert(storeio.BucketID(record.bucket), head)
 	}
 	return d, nil
 }
@@ -200,37 +219,6 @@ func (d *primaryCurrentScanOverlayCapture) clearDirty() {
 		d.dirtyMask[w] = 0
 	}
 	d.dirty = false
-}
-
-// capture copies the head of every leaf's chain of unfolded records. A fold
-// clears the heads of the leaves it folds and no others, so what a chain holds
-// is newer than its leaf even where the root is newer still: a split publishes
-// a root and leaves the other leaves' records waiting.
-func (d *primaryCurrentScanOverlayCapture) capture(overlay *primaryUnifiedOverlay) error {
-	d.clearDirty()
-	d.overlay = overlay
-	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
-		return nil
-	}
-	for index := range overlay.usedBuckets {
-		head := overlay.buckets[index].head.Load()
-		if head == 0 {
-			continue
-		}
-		if head > uint32(len(overlay.records)) {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		// Head publication follows complete immutable record initialization.
-		// Derive the identity from that record rather than a separately loaded
-		// directory word, so a future publisher cannot produce a torn
-		// {stale bucket,new head} observation in this captured cut.
-		record := &overlay.records[head-1]
-		if record.generation == 0 {
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		d.insert(storeio.BucketID(record.bucket), head)
-	}
-	return nil
 }
 
 // insert places a chain by the capture's own probe sequence. A leaf's place in
@@ -299,10 +287,7 @@ func (c *Table) capturePrimaryCurrentScan(
 			if !c.leavesOutsideRoot() &&
 				view.state.root.PrimaryRoot != (storeio.PageRef{}) {
 				var err error
-				captured, err = capturePrimaryCurrentScanOverlay(
-					captured,
-					c.overlay(),
-				)
+				captured, err = c.overlay().captureForScan(captured)
 				// A fold clears the heads it folds inside a reader fence that
 				// also publishes a new state. If neither shows up after the
 				// copy, no fold came between the view and the heads.
@@ -371,10 +356,7 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 				storeio.ErrSegmentedTabletRouterCorrupt
 		}
 		var err error
-		captured, err = capturePrimaryCurrentScanOverlay(
-			captured,
-			c.overlay(),
-		)
+		captured, err = c.overlay().captureForScan(captured)
 		if err != nil {
 			epoch.Exit()
 			return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, err
@@ -403,10 +385,7 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 			storeio.ErrSegmentedTabletRouterCorrupt
 	}
 	var err error
-	captured, err = capturePrimaryCurrentScanOverlay(
-		captured,
-		c.overlay(),
-	)
+	captured, err = c.overlay().captureForScan(captured)
 	if err != nil {
 		lease.Release()
 		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, err
@@ -427,7 +406,7 @@ func acquireCompactPrimaryScanBundle() *compactPrimaryScanBundle {
 	return compactPrimaryScanDecoderPool.Get().(*compactPrimaryScanBundle)
 }
 
-func releaseCompactPrimaryScanBundle(b *compactPrimaryScanBundle) {
+func (b *compactPrimaryScanBundle) release() {
 	b.fast.ClearBorrowed()
 	b.decoder.ClearBorrowed()
 	compactPrimaryScanDecoderPool.Put(b)
@@ -459,7 +438,7 @@ func (c *Table) rangeRawCurrentAt(
 	bounds := c.primaryLeafBounds(state)
 	var cursor storeio.PrimaryGraphCursor
 	bundle := acquireCompactPrimaryScanBundle()
-	defer releaseCompactPrimaryScanBundle(bundle)
+	defer bundle.release()
 	decoder := &bundle.decoder
 	fast := &bundle.fast
 	var err error

@@ -182,24 +182,20 @@ type ingestWorkspace struct {
 	keep       int // leaves of the source tablet kept after the splice
 	cur        int // index of the source leaf being merged
 	probeAt    int // pending rows before the next fit probe
-	// payload is the fit's encoding of the next leaf's payloadRows rows,
-	// valid until the builder is used again.
-	payload     []byte
-	payloadRows int
-	leaves      int // leaves written this step
-	delta       int64
-	prevMax     []byte // last key of the leaf before the next output leaf
-	nextFence   []byte // fence the next output leaf must carry, if set
-	firstOut    bool
-	limit       int // leaf limit per tablet (lowered when anchors overflow)
-	generation  uint64
-	state       *fileStoreState
-	tx          *storeio.WriteTransaction
-	ahead       ingestAhead
-	crew        *primaryFoldCrew // started by the first round of several leaves
-	changes     []storeio.CompactPrimaryChange
-	typedEnc    storeio.CompactPrimaryTypedIngestEncoder
-	typedWin    []storeio.TypedIngestColumn
+	leaves     int // leaves written this step
+	delta      int64
+	prevMax    []byte // last key of the leaf before the next output leaf
+	nextFence  []byte // fence the next output leaf must carry, if set
+	firstOut   bool
+	limit      int // leaf limit per tablet (lowered when anchors overflow)
+	generation uint64
+	state      *fileStoreState
+	tx         *storeio.WriteTransaction
+	ahead      ingestAhead
+	crew       *primaryFoldCrew // started by the first round of several leaves
+	changes    []storeio.CompactPrimaryChange
+	typedEnc   storeio.CompactPrimaryTypedIngestEncoder
+	typedWin   []storeio.TypedIngestColumn
 }
 
 // hasRoom reports whether a tablet of the given leaves takes another one.
@@ -235,6 +231,35 @@ func (c *Table) ingestSupportedLocked() error {
 	return nil
 }
 
+// Typed input can only populate a new, unindexed table. Check for indexes
+// before flushing and check emptiness against the resulting physical graph.
+func (c *Table) prepareIngestLocked(typed bool) error {
+	if err := c.ingestSupportedLocked(); err != nil {
+		return err
+	}
+	if err := c.PersistenceError(); err != nil {
+		return err
+	}
+	if typed && c.primaryExactActive() {
+		return ErrIngestUnsupported
+	}
+	if err := c.flushPendingForStructural(); err != nil {
+		return err
+	}
+	if typed && !c.IsEmpty() {
+		return ErrIngestUnsupported
+	}
+	return nil
+}
+
+// Even a failed run may have published a prefix covered by the caller's redo log.
+func (c *Table) finishIngestLocked(ws *ingestWorkspace, result *error) {
+	c.ingestDeferFlush = false
+	if c.redoOwned && ws.stats.Generations != 0 {
+		*result = errors.Join(*result, c.flushPublishedPhysicalLocked())
+	}
+}
+
 // IngestSorted applies src to the table bottom-up. See the comment at the top
 // of this file. On error the table holds a prefix of src, at a published
 // generation, and the caller must replay the run from its own redo position.
@@ -247,14 +272,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if err := c.ingestSupportedLocked(); err != nil {
-		return IngestStats{}, err
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return IngestStats{}, failure
-	}
-	// Start from a graph that holds every acknowledged mutation as real pages.
-	if err := c.flushPendingForStructural(); err != nil {
+	if err := c.prepareIngestLocked(false); err != nil {
 		return IngestStats{}, err
 	}
 	ws := getIngestWorkspace()
@@ -271,6 +289,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	}
 	if c.primaryExactActive() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+			ws.release()
 			return IngestStats{}, err
 		}
 	}
@@ -279,7 +298,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			ws.crew.finish()
 			ws.crew = nil
 		}
-		putIngestWorkspace(ws)
+		ws.release()
 		if c.primaryUnifiedBuilder != nil {
 			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
 			c.primaryUnifiedBuilder.SetBulkCanonical(false)
@@ -294,12 +313,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		return ws.stats, err
 	}
 	c.ingestDeferFlush = c.redoOwned
-	defer func() {
-		c.ingestDeferFlush = false
-		if c.redoOwned && ws.stats.Generations != 0 {
-			err = errors.Join(err, c.flushPublishedPhysicalLocked())
-		}
-	}()
+	defer c.finishIngestLocked(ws, &err)
 	flushed := false
 	for ws.headOK || ws.pendingSpans() != 0 {
 		ws.save()
@@ -416,7 +430,7 @@ func getIngestWorkspace() *ingestWorkspace {
 	return &ingestWorkspace{}
 }
 
-func putIngestWorkspace(ws *ingestWorkspace) {
+func (ws *ingestWorkspace) release() {
 	if ws == nil {
 		return
 	}
@@ -432,7 +446,6 @@ func putIngestWorkspace(ws *ingestWorkspace) {
 	ws.ahead.reset()
 	ws.state = nil
 	ws.tx = nil
-	ws.payload = nil
 	ws.nextFence = nil
 	ws.siblingFlr = nil
 	ws.headKey = nil
@@ -575,85 +588,35 @@ func (ws *ingestWorkspace) headBefore(upper []byte) bool {
 	return ws.headOK && (upper == nil || bytes.Compare(ws.headKey, upper) < 0)
 }
 
-// ingestStep publishes one structural generation over the tablet that routes
-// the next pending key.
-func (c *Table) ingestStep(ws *ingestWorkspace) error {
-	state := c.state.Load()
-	if state == nil {
-		return ErrClosed
-	}
-	first := ws.headKey
-	if ws.pendingSpans() != 0 {
-		s := ws.firstSpan()
-		first = ws.arena[s.keyStart:s.keyEnd]
-	}
+// acquireIngestPath leaves the path pinned on success. A retry resolves
+// the key again because the tablet layout may have changed.
+func (c *Table) acquireIngestPath(
+	ws *ingestWorkspace, path *filePrimaryMutationPath, state *fileStoreState, first []byte,
+) ([]structuralLeaf, int, error) {
 	route, err := c.currentPrimaryResidentRoute(state, first)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(&path, state, first, route); err != nil {
-		return err
+	if err := c.acquirePrimaryRoutingPath(path, state, first, route); err != nil {
+		return nil, 0, err
 	}
-	defer path.Release()
-	current, err := c.enumeratePathTabletLeaves(&path)
+	current, err := c.enumeratePathTabletLeaves(path)
 	if err != nil {
-		return err
+		path.Release()
+		return nil, 0, err
 	}
 	start := structuralIndexOfBucket(current, route.Bucket)
 	if start < 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
+		path.Release()
+		return nil, 0, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	router := c.primaryRouter.Load()
-	lastRoute, ok := router.ResolveBucketID(current[len(current)-1].bucket)
-	if !ok {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	tabletUpper, _ := router.UpperFence(lastRoute)
-	tabletID, _, _ := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
-	ws.state, ws.tabletID = state, tabletID
-	before := ws.stats
-	commitErr := c.commitPrimaryStructural(
-		state, &path, structuralIngest,
-		func(tx *storeio.WriteTransaction) (
-			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
-			*primaryLocalizedLeafSplit, error,
-		) {
-			ws.tx = tx
-			defer func() { ws.tx = nil }()
-			// Every bucket this step rewrites captures its old
-			// contribution; every other bucket it writes is new.
-			c.structuralExactOldReady = c.primaryExactActive()
-			if err := c.ingestStage(ws, path.directLeaf, current, start, tabletUpper); err != nil {
-				return nil, nil, nil, err
-			}
-			c.structuralCountDelta = ws.delta
-			var split *primaryLocalizedLeafSplit
-			if ws.siblingOn {
-				split = &primaryLocalizedLeafSplit{macro: &primaryMacroTabletSplit{
-					tabletID: ws.siblingID, floor: ws.siblingFlr, leaves: ws.sibling,
-				}}
-			}
-			return ws.final, ws.retired, split, nil
-		},
-	)
-	if commitErr != nil {
-		// The source rows a failed step consumed are gone from the source:
-		// the caller must replay from its redo position.
-		ws.stats = before
-		return commitErr
-	}
-	ws.stats.Generations++
-	return nil
+	ws.tabletID, _, _ = storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
+	ws.state = state
+	return current, start, nil
 }
 
-// ingestStage runs inside the step's write transaction. It walks the tablet
-// from leaf start, merges the source into it and builds the tablet's final
-// leaf list (and an optional new right sibling).
-func (c *Table) ingestStage(
-	ws *ingestWorkspace, direct bool, current []structuralLeaf, start int,
-	tabletUpper []byte,
-) error {
+func (ws *ingestWorkspace) beginStep(tx *storeio.WriteTransaction, current []structuralLeaf, start int) {
+	ws.tx = tx
 	ws.final, ws.sibling, ws.retired = ws.final[:0], ws.sibling[:0], ws.retired[:0]
 	ws.fences = ws.fences[:0]
 	if cap(ws.fences) < (ingestLeavesPerGeneration+8)*storeio.CommonPrimaryLeafMaxKeyBytes {
@@ -670,6 +633,84 @@ func (c *Table) ingestStage(
 	for i := 0; i < start; i++ {
 		ws.final = append(ws.final, current[i].routerLeaf())
 	}
+}
+
+func (c *Table) finishIngestStep(ws *ingestWorkspace, direct bool) (
+	[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef, *primaryLocalizedLeafSplit, error,
+) {
+	ws.final[0].Fence = nil
+	if direct && ws.siblingOn {
+		return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	c.structuralCountDelta = ws.delta
+	var split *primaryLocalizedLeafSplit
+	if ws.siblingOn {
+		split = &primaryLocalizedLeafSplit{macro: &primaryMacroTabletSplit{
+			tabletID: ws.siblingID, floor: ws.siblingFlr, leaves: ws.sibling,
+		}}
+	}
+	return ws.final, ws.retired, split, nil
+}
+
+// ingestStep publishes one structural generation over the tablet that routes
+// the next pending key.
+func (c *Table) ingestStep(ws *ingestWorkspace) error {
+	state := c.state.Load()
+	if state == nil {
+		return ErrClosed
+	}
+	first := ws.headKey
+	if ws.pendingSpans() != 0 {
+		s := ws.firstSpan()
+		first = ws.arena[s.keyStart:s.keyEnd]
+	}
+	var path filePrimaryMutationPath
+	current, start, err := c.acquireIngestPath(ws, &path, state, first)
+	if err != nil {
+		return err
+	}
+	defer path.Release()
+	router := c.primaryRouter.Load()
+	lastRoute, ok := router.ResolveBucketID(current[len(current)-1].bucket)
+	if !ok {
+		return storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	tabletUpper, _ := router.UpperFence(lastRoute)
+	before := ws.stats
+	commitErr := c.commitPrimaryStructural(
+		state, &path, structuralIngest,
+		func(tx *storeio.WriteTransaction) (
+			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
+			*primaryLocalizedLeafSplit, error,
+		) {
+			ws.beginStep(tx, current, start)
+			defer func() { ws.tx = nil }()
+			// Every bucket this step rewrites captures its old
+			// contribution; every other bucket it writes is new.
+			c.structuralExactOldReady = c.primaryExactActive()
+			if err := c.ingestStage(ws, current, start, tabletUpper); err != nil {
+				return nil, nil, nil, err
+			}
+			return c.finishIngestStep(ws, path.directLeaf)
+		},
+	)
+	if commitErr != nil {
+		// The source rows a failed step consumed are gone from the source:
+		// the caller must replay from its redo position.
+		ws.stats = before
+		return commitErr
+	}
+	ws.stats.Generations++
+	return nil
+}
+
+// ingestStage runs inside the step's write transaction. It walks the tablet
+// from leaf start, merges the source into it and builds the tablet's final
+// leaf list (and an optional new right sibling).
+func (c *Table) ingestStage(
+	ws *ingestWorkspace, current []structuralLeaf, start int,
+	tabletUpper []byte,
+) error {
 	j := start
 	for ; j < len(current); j++ {
 		upper := tabletUpper
@@ -714,17 +755,13 @@ func (c *Table) ingestStage(
 	if len(ws.final) == 0 {
 		// Every row of the tablet was deleted. A tablet keeps one leaf: an
 		// empty leaf under the first identity it held.
-		ref, err := c.ingestEncode(ws, current[0].bucket, nil)
+		ref, err := c.ingestEncode(ws, current[0].bucket, nil, nil)
 		if err != nil {
 			return err
 		}
 		ws.final = append(ws.final, storeio.SegmentedTabletRouterLeaf{
 			LocalID: current[0].localID, Ref: ref,
 		})
-	}
-	ws.final[0].Fence = nil
-	if direct && ws.siblingOn {
-		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
 	return nil
 }

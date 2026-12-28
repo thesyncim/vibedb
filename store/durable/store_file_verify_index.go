@@ -272,7 +272,7 @@ func (x *verifyIndexCheck) rowDocument(
 		return nil, fmt.Errorf("%w: binary row %d in a table without a binary layout",
 			storeio.ErrCommonPrimaryLeafCorrupt, rank)
 	}
-	if err := ValidateTypedTuple(x.typed, raw); err != nil {
+	if err := x.typed.ValidateTuple(raw); err != nil {
 		return nil, err
 	}
 	x.jsonScratch, err = AppendVRT1AsCanonicalJSON(x.jsonScratch[:0], x.typed, raw)

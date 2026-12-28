@@ -1446,8 +1446,8 @@ func (s *Snapshot) appendWaitingTerms(
 		if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
 			break
 		}
-		if !primaryExactResidentHasTerm(resident, s.collection.storeID, key) &&
-			primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
+		if !resident.hasTerm(s.collection.storeID, key) &&
+			epoch.entryVisible(entry, s.state.root.Generation) {
 			dst = append(dst, key)
 		}
 	}

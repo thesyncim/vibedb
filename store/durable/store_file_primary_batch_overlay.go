@@ -62,7 +62,7 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 		}
 		_, baseFound := stripe.FindKey(key)
 		lease.Release()
-		_, disposition, _ := overlay.lookupPending(
+		_, disposition, _, _ := overlay.lookupPending(
 			resident.Bucket, resident.Hash, key,
 		)
 		isNewInsert := disposition == primaryUnifiedOverlayMissing && !baseFound
@@ -259,7 +259,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			longest = max(longest, len(mutation.key))
 			widest = max(widest, len(mutation.key)+len(mutation.stored.Inline))
 			rank, baseFound := stripe.FindKey(mutation.key)
-			current, disposition, overlaySlot := overlay.lookupPending(
+			current, disposition, overlaySlot, _ := overlay.lookupPending(
 				leaf.resident.Bucket, mutation.resident.Hash, mutation.key,
 			)
 			if mutation.remove {
@@ -759,7 +759,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 					return stagedPrimaryBatch{}, false, nil
 				}
 			}
-			current, disposition, overlaySlot := overlay.lookupPending(
+			current, disposition, overlaySlot, _ := overlay.lookupPending(
 				leaf.resident.Bucket, hash, mutation.key,
 			)
 			oldLen := 0

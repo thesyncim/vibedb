@@ -29,7 +29,7 @@ func TestValidateTypedTupleNotNull(t *testing.T) {
 		t.Fatal(err)
 	}
 	if allocs := alloctest.PerRun(100, func() {
-		if err := ValidateTypedTuple(schema, valid); err != nil {
+		if err := schema.ValidateTuple(valid); err != nil {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {
@@ -42,7 +42,7 @@ func TestValidateTypedTupleNotNull(t *testing.T) {
 			t.Fatal(err)
 		}
 		vals[col].Null = false
-		err = ValidateTypedTuple(schema, row)
+		err = schema.ValidateTuple(row)
 		var violation *store.SchemaViolationError
 		if !errors.As(err, &violation) || !violation.NotNull() || violation.Path != "/"+specs[col].Name {
 			t.Fatalf("NULL in column %d = %v", col, err)

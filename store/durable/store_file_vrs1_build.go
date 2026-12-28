@@ -62,7 +62,7 @@ func getVRS1PKNullBuf(n int) *vrs1ByteBuf {
 	return &vrs1ByteBuf{b: make([]byte, n)}
 }
 
-func putVRS1PKNullBuf(p *vrs1ByteBuf) {
+func (p *vrs1ByteBuf) release() {
 	if p == nil || cap(p.b) > (vrs1PoolMaxRows+7)/8 {
 		return
 	}
@@ -76,7 +76,7 @@ func getVRS1BuildScratch() *vrs1BuildScratch {
 	return &vrs1BuildScratch{}
 }
 
-func putVRS1BuildScratch(sc *vrs1BuildScratch) {
+func (sc *vrs1BuildScratch) release() {
 	if sc == nil {
 		return
 	}
@@ -243,7 +243,7 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 					}
 				}
 			}
-			putVRS1PKNullBuf(nullBuf)
+			nullBuf.release()
 		} else if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount == 0 {
 			effectivePK = pkCol
 		}
@@ -251,7 +251,7 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 	return &TableVRS1Index{
 		Identity:   id,
 		RowCount:   rowCount,
-		SchemaHash: computeTypedSchemaHash(schema),
+		SchemaHash: schema.hash(),
 		PKCol:      effectivePK,
 		schema:     schema,
 		rawStripe:  rawStripe,
@@ -302,7 +302,7 @@ func BuildTableVRS1FromSnapshot(
 	}
 	ncols := len(schema.cols)
 	sc := getVRS1BuildScratch()
-	defer putVRS1BuildScratch(sc)
+	defer sc.release()
 	sc.prepare(ncols)
 	estNullBytes := (estRows + 7) / 8
 	if estNullBytes > 0 {
@@ -452,7 +452,7 @@ func BuildTableVRS1FromSnapshot(
 		unescBuf := sc.unescBuf[:0]
 		err := s.RangeRaw(func(rawKey, doc []byte) error {
 			if IsTypedTuple(doc) {
-				if err := validateTypedTupleHeader(schema, doc); err != nil {
+				if err := schema.validateHeader(doc); err != nil {
 					return err
 				}
 				bitmap := doc[typedTupleHeaderBytes:schema.fixedStart]
@@ -658,7 +658,7 @@ func BuildTableVRS1FromSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	built, err := finalizeTableVRS1Index(snapshotIdentityOf(s), schema, pkCol, rawStripe)
+	built, err := finalizeTableVRS1Index(s.identity(), schema, pkCol, rawStripe)
 	if err != nil {
 		return nil, err
 	}

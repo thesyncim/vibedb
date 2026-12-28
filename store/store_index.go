@@ -143,7 +143,7 @@ func (c *Table) equivalentExactIndexLocked(exact *ExactIndex) *storeIndexBuild {
 	return nil
 }
 
-func storeLogicalIndexInfo(name string, b *storeIndexBuild) IndexInfo {
+func (b *storeIndexBuild) logicalInfo(name string) IndexInfo {
 	info := b.info
 	info.Name = name
 	return info
@@ -206,7 +206,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 		c.exactAliases++
 		c.putIndexLocked(name, shared)
 		c.publishIndexStateLocked(state)
-		return storeLogicalIndexInfo(name, shared), nil
+		return shared.logicalInfo(name), nil
 	}
 	exact.seed = state.seed
 	b := &storeIndexBuild{exact: exact, refs: 1, info: IndexInfo{
@@ -220,7 +220,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	b.updateState()
 	c.putIndexLocked(name, b)
 	c.publishIndexStateLocked(state)
-	return storeLogicalIndexInfo(name, b), nil
+	return b.logicalInfo(name), nil
 }
 
 // BackfillIndex examines and rebuilds at most maxChunks chunks from the
@@ -237,7 +237,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		if state := c.state.Load(); state != nil {
 			if entry := c.tinCache[state]; entry != nil {
 				if cached, ok := entry.get(name); ok && cached.path == tdef.path && cached.index != nil {
-					return tinIndexInfo(tdef), nil
+					return tdef.indexInfo(), nil
 				}
 			}
 			ix, err := buildTinIndex(state, tdef)
@@ -247,7 +247,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			c.cacheTinIndexLocked(state, name, tdef.path, ix)
 			c.tinFullBuilds++
 		}
-		return tinIndexInfo(tdef), nil
+		return tdef.indexInfo(), nil
 	}
 	b := c.indexByNameLocked(name)
 	if b == nil {
@@ -255,7 +255,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 	}
 	state := c.state.Load()
 	if b.info.State == IndexReady || state == nil {
-		return storeLogicalIndexInfo(name, b), nil
+		return b.logicalInfo(name), nil
 	}
 	examined := 0
 	changed := false
@@ -276,7 +276,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			continue
 		}
 		var storage [MaxChunkDocuments]storeIndexHashMask
-		entries := storeIndexCollectChunk(storage[:0], b.exact, chunk)
+		entries := chunk.appendIndexMasks(storage[:0], b.exact)
 		if len(entries) != 0 {
 			if len(bulk.nodes) == 0 {
 				est := len(entries)
@@ -307,18 +307,18 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			if err != nil {
 				// Keep the complete heap root and Building state retryable. A later
 				// BackfillIndex call can retry only the fold without rescanning rows.
-				b.root = storeIndexApplyBulkMap(nil, &bulk)
-				return storeLogicalIndexInfo(name, b), err
+				b.root = bulk.applyTo(nil)
+				return b.logicalInfo(name), err
 			}
 		} else {
 			if len(bulk.groups) != 0 {
-				b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
+				b.root = bulk.applyTo(bulkRoot)
 			}
 			base, err = newStorePackedIndexFromRoot(b.root)
 			if err != nil {
 				// Keep the complete heap root and Building state retryable. A later
 				// BackfillIndex call can retry only the fold without rescanning rows.
-				return storeLogicalIndexInfo(name, b), err
+				return b.logicalInfo(name), err
 			}
 		}
 		b.base = base
@@ -326,13 +326,13 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		b.dirty = storeIndexMaskVector{}
 		changed = true
 	} else if len(bulk.groups) != 0 {
-		b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
+		b.root = bulk.applyTo(bulkRoot)
 	}
 	b.updateState()
 	if changed {
 		c.publishIndexStateLocked(state)
 	}
-	return storeLogicalIndexInfo(name, b), nil
+	return b.logicalInfo(name), nil
 }
 
 // DropIndex removes the logical definition from the next snapshot immediately.
@@ -443,17 +443,17 @@ func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed u
 			// delete, where marking dirty already shadows the base chunk).
 			b.dirty = b.dirty.update(id, 1, 0)
 			if oldLive && nextLive {
-				b.root = storeIndexSetChunk(b.root, b.exact, id, old, true)
+				b.root = b.root.setChunk(b.exact, id, old, true)
 			}
 		}
 		switch {
 		case !oldLive && nextLive:
 			b.info.TotalChunks++
-			b.root = storeIndexSetChunk(b.root, b.exact, id, next, true)
+			b.root = b.root.setChunk(b.exact, id, next, true)
 			b.mark(id)
 		case oldLive && !nextLive:
 			if covered && !newlyDirty {
-				b.root = storeIndexSetChunk(b.root, b.exact, id, old, false)
+				b.root = b.root.setChunk(b.exact, id, old, false)
 			}
 			b.info.TotalChunks--
 			b.unmark(id)
@@ -461,12 +461,12 @@ func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed u
 			if covered {
 				for slots := changed; slots != 0; slots &= slots - 1 {
 					slot := bits.TrailingZeros64(slots)
-					b.root = storeIndexUpdateSlot(b.root, b.exact, id, old, next, slot)
+					b.root = b.root.updateSlot(b.exact, id, old, next, slot)
 				}
 			} else {
 				// A mutation of an uncovered chunk indexes its complete next
 				// image, so the chunk can join coverage immediately.
-				b.root = storeIndexSetChunk(b.root, b.exact, id, next, true)
+				b.root = b.root.setChunk(b.exact, id, next, true)
 			}
 			b.mark(id)
 		}
@@ -505,10 +505,10 @@ func (c *Table) indexInfosLocked() []IndexInfo {
 	}
 	out := make([]IndexInfo, 0, len(c.indexes)+len(c.tinDefs))
 	for i, b := range c.indexes {
-		out = append(out, storeLogicalIndexInfo(c.indexNames[i], b))
+		out = append(out, b.logicalInfo(c.indexNames[i]))
 	}
 	for _, tdef := range c.tinDefs {
-		out = append(out, tinIndexInfo(tdef))
+		out = append(out, tdef.indexInfo())
 	}
 	slices.SortFunc(out, func(a, b IndexInfo) int {
 		return strings.Compare(a.Name, b.Name)

@@ -127,7 +127,7 @@ func openTablesWithCheckpointGroup(
 				ErrCheckpointGroupSequence,
 			)
 		}
-		return openTablesWithWALBackedCheckpointGroup(
+		return OpenTablesWithWALBackedCheckpointGroup(
 			dir, txnOptions, requests, names, options,
 		)
 	}
@@ -162,7 +162,7 @@ func openTablesWithCheckpointGroup(
 			releaseNamespace()
 		}
 	}()
-	certificateFile, certificate, err := openCheckpointGroupCertificate(log)
+	certificateFile, certificate, err := log.openCheckpointGroupCertificate(os.O_RDWR)
 	if errors.Is(err, os.ErrNotExist) {
 		if seedPendingMember == "" && !snapshotTarget {
 			if _, rvErr := log.root.Lstat(ExactRootVectorFilename); rvErr == nil {
@@ -177,9 +177,7 @@ func openTablesWithCheckpointGroup(
 				)
 			}
 		}
-		if cleanErr := validateMissingCheckpointGroupActivation(
-			log, requests, names, seedPendingMember, snapshotTarget,
-		); cleanErr != nil {
+		if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget); cleanErr != nil {
 			return nil, nil, nil, errors.Join(cleanErr, log.Close())
 		}
 		return nil, nil, nil, ErrCheckpointGroupMissing
@@ -192,7 +190,7 @@ func openTablesWithCheckpointGroup(
 			ErrCheckpointGroupSeedChanged, certificateFile.Close(), log.Close(),
 		)
 	}
-	recovery, err := loadDatabaseTxnRecoveryFromLog(log, requests)
+	recovery, err := log.loadDatabaseTxnRecovery(requests)
 	if err != nil {
 		if !checkpointGroupMarkerRepairable(err) {
 			return nil, nil, nil, errors.Join(err, certificateFile.Close())
@@ -309,30 +307,26 @@ func openTablesWithCheckpointGroup(
 	for i := range collections {
 		named[i] = NamedTable{Name: names[i], Table: collections[i]}
 	}
-	members, err := checkpointGroupMembers(named)
+	members, err := options.orderedMembers(named)
 	if err != nil {
 		return abort(collections, err)
 	}
 	// Prove the exact catalog-selected namespace before a transition-aware open
 	// can publish the target checkpoint certificate. A later namespace error
 	// must never turn a definitely unselected target into durable authority.
-	if err := validateCheckpointGroupDirectoryMembership(recovery.log, members); err != nil {
+	if err := recovery.log.validateCheckpointGroupDirectoryMembership(members); err != nil {
 		return abort(collections, fmt.Errorf("validate checkpoint directory membership: %w", err))
 	}
 	if err := validateCheckpointGroupCertificateMembers(certificate, members); err != nil {
 		if membershipAuthority == nil {
 			return abort(collections, fmt.Errorf("validate selected checkpoint certificate members: %w", err))
 		}
-		certificate, err = selectCheckpointMembershipForRecovery(
-			recovery.log, certificateFile, certificate, members, *membershipAuthority,
-		)
+		certificate, err = recovery.log.selectCheckpointMembershipForRecovery(certificateFile, certificate, members, *membershipAuthority)
 		if err != nil {
 			return abort(collections, err)
 		}
 	} else if membershipAuthority != nil {
-		if err := validateSelectedCheckpointMembership(
-			recovery.log, certificate, members, *membershipAuthority,
-		); err != nil {
+		if err := recovery.log.validateSelectedCheckpointMembership(certificate, members, *membershipAuthority); err != nil {
 			return abort(collections, err)
 		}
 	}
@@ -381,9 +375,7 @@ func openTablesWithCheckpointGroup(
 				return abort(collections, err)
 			}
 		}
-		if err := replayCheckpointGroupMembers(
-			recovery, collections, certificate,
-		); err != nil {
+		if err := recovery.replayCheckpointGroupMembers(collections, certificate); err != nil {
 			return abort(collections, err)
 		}
 	}
@@ -398,8 +390,7 @@ func openTablesWithCheckpointGroup(
 
 	markerRepaired := false
 	if markerRepair {
-		if err := replaceCheckpointGroupMarker(
-			recovery.log,
+		if err := recovery.log.replaceCheckpointGroupMarker(
 			storeio.TxnMarkerRecoveryAnchor{
 				MarkerID:     certificate.markerID,
 				Epoch:        certificate.markerEpoch + 1,
@@ -415,9 +406,7 @@ func openTablesWithCheckpointGroup(
 		certificate.txnBase = certificate.txnHighWater
 		markerRepaired = true
 	}
-	group, err := checkpointGroupFromCertificateLocked(
-		recovery.log, certificateFile, certificate, members, options,
-	)
+	group, err := recovery.log.checkpointGroupFromCertificateLocked(certificateFile, certificate, members, options)
 	if err == nil {
 		err = group.validateRecoveredMembersLocked(true)
 	}
@@ -478,8 +467,7 @@ func openTablesWithCheckpointGroup(
 // publishes empty fixed target files before creating format 0. Snapshot staging
 // may additionally contain standalone writes, but never transactions. Validate
 // that distinction before generic recovery can fold any journal records.
-func validateMissingCheckpointGroupActivation(
-	log *TxnLog,
+func (l *TxnLog) validateMissingCheckpointGroupActivation(
 	requests []TransactionTableOpen,
 	names []string,
 	seedPendingMember string,
@@ -505,7 +493,7 @@ func validateMissingCheckpointGroupActivation(
 	if seedPendingMember != "" && seedIndex < 0 {
 		return fmt.Errorf("%w: seed member is outside missing-certificate membership", ErrCheckpointGroupCorrupt)
 	}
-	recovery, err := loadDatabaseTxnRecoveryFromLog(log, requests)
+	recovery, err := l.loadDatabaseTxnRecovery(requests)
 	if err != nil {
 		return fmt.Errorf("%w: missing certificate has recovery state: %w", ErrCheckpointGroupCorrupt, err)
 	}
@@ -593,16 +581,15 @@ func checkpointGroupMarkerRepairable(err error) bool {
 		errors.Is(err, storeio.ErrTxnMarkerRecord)
 }
 
-func replaceCheckpointGroupMarker(
-	log *TxnLog,
+func (l *TxnLog) replaceCheckpointGroupMarker(
 	anchor storeio.TxnMarkerRecoveryAnchor,
 ) error {
-	if log == nil || log.root == nil {
+	if l == nil || l.root == nil {
 		return ErrCheckpointGroupCorrupt
 	}
-	log.commitMu.Lock()
-	defer log.commitMu.Unlock()
-	holds, err := directoryHoldsAnyConditional(log.root)
+	l.commitMu.Lock()
+	defer l.commitMu.Unlock()
+	holds, err := directoryHoldsAnyConditional(l.root)
 	if err != nil {
 		return err
 	}
@@ -612,14 +599,14 @@ func replaceCheckpointGroupMarker(
 			ErrCheckpointGroupCorrupt,
 		)
 	}
-	if log.marker != nil {
-		if err := log.marker.Close(); err != nil {
-			log.marker = nil
+	if l.marker != nil {
+		if err := l.marker.Close(); err != nil {
+			l.marker = nil
 			return err
 		}
-		log.marker = nil
+		l.marker = nil
 	}
-	info, err := log.root.Lstat(txnMarkerFilename)
+	info, err := l.root.Lstat(txnMarkerFilename)
 	if err == nil {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf(
@@ -627,40 +614,39 @@ func replaceCheckpointGroupMarker(
 				ErrCheckpointGroupCorrupt,
 			)
 		}
-		if err := log.root.Remove(txnMarkerFilename); err != nil {
+		if err := l.root.Remove(txnMarkerFilename); err != nil {
 			return err
 		}
-		if err := syncTxnLogDirectory(log.root); err != nil {
+		if err := syncTxnLogDirectory(l.root); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	marker, err := storeio.CreateTxnMarkerAtRecoveryAnchor(
-		log.root, txnMarkerFilename,
+		l.root, txnMarkerFilename,
 		storeio.TxnMarkerOptions{
-			Capacity: log.opts.Capacity, SealedCapacity: log.opts.SealedCapacity, PortableCapacity: log.opts.PortableCapacity,
+			Capacity: l.opts.Capacity, SealedCapacity: l.opts.SealedCapacity, PortableCapacity: l.opts.PortableCapacity,
 		},
 		anchor,
 	)
 	if err != nil {
 		return err
 	}
-	log.marker = marker
+	l.marker = marker
 	if anchor.BaseSequence == math.MaxUint64 {
-		log.nextTxnID = math.MaxUint64
+		l.nextTxnID = math.MaxUint64
 	} else {
-		log.nextTxnID = anchor.BaseSequence + 1
+		l.nextTxnID = anchor.BaseSequence + 1
 	}
-	log.undischarged = 0
+	l.undischarged = 0
 	if databaseTxnAfterMintHook != nil {
-		databaseTxnAfterMintHook(log)
+		databaseTxnAfterMintHook(l)
 	}
 	return nil
 }
 
-func replayCheckpointGroupMembers(
-	recovery *databaseTxnRecovery,
+func (recovery *databaseTxnRecovery) replayCheckpointGroupMembers(
 	collections []*Table,
 	certificate checkpointGroupCertificate,
 ) error {
@@ -669,7 +655,7 @@ func replayCheckpointGroupMembers(
 	}
 	epoch := certificate.markerEpoch
 	for _, collection := range collections {
-		if err := validateCheckpointGroupJournalRecords(collection, certificate); err != nil {
+		if err := collection.validateCheckpointGroupJournalRecords(certificate); err != nil {
 			return err
 		}
 		resolver := checkpointCertificateResolver(
@@ -679,9 +665,7 @@ func replayCheckpointGroupMembers(
 		if err := collection.preflightRecoveryJournalCertifiedPrefix(resolver, epoch); err != nil {
 			return err
 		}
-		if err := preflightCheckpointGroupRecoveryGenerationBudget(
-			collection, resolver,
-		); err != nil {
+		if err := collection.preflightCheckpointGenerationBudget(resolver); err != nil {
 			return err
 		}
 	}
@@ -699,24 +683,21 @@ func replayCheckpointGroupMembers(
 	return nil
 }
 
-func preflightCheckpointGroupRecoveryGenerationBudget(
-	collection *Table,
-	resolve recoveryJournalDecisionResolver,
-) error {
-	if collection == nil || collection.journal == nil {
+func (c *Table) preflightCheckpointGenerationBudget(resolve recoveryJournalDecisionResolver) error {
+	if c == nil || c.journal == nil {
 		return ErrCheckpointGroupCorrupt
 	}
-	if collection.journal.Cursor() == 0 {
+	if c.journal.Cursor() == 0 {
 		return nil
 	}
-	generation := collection.Generation()
+	generation := c.Generation()
 	if generation > fileLogicalCutGenerationMask {
 		return ErrCheckpointGroupSequence
 	}
 	remaining := fileLogicalCutGenerationMask - generation
 	used := uint64(0)
-	return collection.journal.Replay(
-		collection.journal.BaseGeneration(),
+	return c.journal.Replay(
+		c.journal.BaseGeneration(),
 		func(record storeio.RecoveryRecord) error {
 			if record.Kind != storeio.RecoveryRecordKindConditionalBatch {
 				return fmt.Errorf(
@@ -746,7 +727,7 @@ func preflightCheckpointGroupRecoveryGenerationBudget(
 			if !ok {
 				return ErrCheckpointGroupSequence
 			}
-			if collection.atomicRecoveryBatchFitsUpdate(record) {
+			if c.atomicRecoveryBatchFitsUpdate(record) {
 				batch, ok := primaryBatchStageAttemptBudget(len(record.Entries))
 				if !ok || uint64(batch) > math.MaxUint64-required {
 					return ErrCheckpointGroupSequence
@@ -779,16 +760,15 @@ func checkpointGroupSequentialRecoveryGenerationBudget(
 // Once format 0 owns an initially empty fixed member, all later mutations use
 // kind-4 conditional batches; accepting an unconditional record would allow
 // data outside the authenticated certificate to enter replay.
-func validateCheckpointGroupJournalRecords(
-	collection *Table,
+func (c *Table) validateCheckpointGroupJournalRecords(
 	certificate checkpointGroupCertificate,
 ) error {
-	if collection == nil || collection.journal == nil || collection.journal.Cursor() == 0 {
+	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
 		return nil
 	}
 	lastTxn := certificate.txnBase
-	return collection.journal.Replay(
-		collection.journal.BaseGeneration(),
+	return c.journal.Replay(
+		c.journal.BaseGeneration(),
 		func(record storeio.RecoveryRecord) error {
 			if record.Kind != storeio.RecoveryRecordKindConditionalBatch {
 				return fmt.Errorf(
@@ -822,7 +802,7 @@ func validateCheckpointCommittedTargets(
 	)
 	for _, collection := range collections {
 		byStore[collection.storeID] = collection
-		prepares, err := collectionConditionalPrepares(collection)
+		prepares, err := collection.conditionalPrepares()
 		if err != nil {
 			return err
 		}

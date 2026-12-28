@@ -531,22 +531,18 @@ func validateCheckpointGroupCertificateMembers(
 	return nil
 }
 
-func openCheckpointGroupCertificate(log *TxnLog) (*os.File, checkpointGroupCertificate, error) {
-	return openCheckpointGroupCertificateFlags(log, os.O_RDWR)
-}
-
-func openCheckpointGroupCertificateFlags(log *TxnLog, flags int) (*os.File, checkpointGroupCertificate, error) {
-	if log == nil || log.root == nil {
+func (l *TxnLog) openCheckpointGroupCertificate(flags int) (*os.File, checkpointGroupCertificate, error) {
+	if l == nil || l.root == nil {
 		return nil, checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
 	}
-	info, err := log.root.Lstat(checkpointGroupFilename)
+	info, err := l.root.Lstat(checkpointGroupFilename)
 	if err != nil {
 		return nil, checkpointGroupCertificate{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() != checkpointGroupFileBytes {
 		return nil, checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
 	}
-	file, err := log.root.OpenFile(checkpointGroupFilename, flags, 0)
+	file, err := l.root.OpenFile(checkpointGroupFilename, flags, 0)
 	if err != nil {
 		return nil, checkpointGroupCertificate{}, err
 	}
@@ -603,7 +599,7 @@ func openCheckpointGroupCertificateFlags(log *TxnLog, flags int) (*os.File, chec
 	if len(valid) > 1 {
 		previous := valid[len(valid)-2].certificate
 		if !validCheckpointGroupCertificateSuccessor(previous, selected) &&
-			!validCheckpointMembershipCertificateSuccessor(log, previous, selected) {
+			!l.validCheckpointMembershipSuccessor(previous, selected) {
 			_ = file.Close()
 			return nil, checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
 		}
@@ -727,8 +723,8 @@ func validCheckpointGroupCertificateSuccessor(
 	return true
 }
 
-func createCheckpointGroupCertificate(
-	log *TxnLog, certificate checkpointGroupCertificate,
+func (l *TxnLog) createCheckpointGroupCertificate(
+	certificate checkpointGroupCertificate,
 ) (*os.File, bool, error) {
 	var encoded [checkpointGroupSlotBytes]byte
 	if err := encodeCheckpointGroupCertificateInto(&encoded, nil, certificate); err != nil {
@@ -739,12 +735,12 @@ func createCheckpointGroupCertificate(
 		return nil, false, err
 	}
 	temporary := fmt.Sprintf(".%s.%x.tmp", checkpointGroupFilename, nonce)
-	file, err := log.root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := l.root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, false, err
 	}
 	cleanup := func(cause error) (*os.File, bool, error) {
-		return nil, false, errors.Join(cause, file.Close(), log.root.Remove(temporary))
+		return nil, false, errors.Join(cause, file.Close(), l.root.Remove(temporary))
 	}
 	if err := file.Truncate(checkpointGroupFileBytes); err != nil {
 		return cleanup(err)
@@ -756,13 +752,13 @@ func createCheckpointGroupCertificate(
 		return cleanup(err)
 	}
 	if err := file.Close(); err != nil {
-		_ = log.root.Remove(temporary)
+		_ = l.root.Remove(temporary)
 		return nil, false, err
 	}
-	if err := log.root.Rename(temporary, checkpointGroupFilename); err != nil {
-		_, statErr := log.root.Lstat(checkpointGroupFilename)
+	if err := l.root.Rename(temporary, checkpointGroupFilename); err != nil {
+		_, statErr := l.root.Lstat(checkpointGroupFilename)
 		mayBePublished := statErr == nil || !errors.Is(statErr, os.ErrNotExist)
-		removeErr := log.root.Remove(temporary)
+		removeErr := l.root.Remove(temporary)
 		if errors.Is(removeErr, os.ErrNotExist) {
 			removeErr = nil
 		}
@@ -773,9 +769,9 @@ func createCheckpointGroupCertificate(
 			return nil, true, journalCommitOutcomeUnknown(err)
 		}
 	}
-	if err := syncTxnLogDirectory(log.root); err != nil {
+	if err := syncTxnLogDirectory(l.root); err != nil {
 		return nil, true, journalCommitOutcomeUnknown(err)
 	}
-	opened, _, err := openCheckpointGroupCertificate(log)
+	opened, _, err := l.openCheckpointGroupCertificate(os.O_RDWR)
 	return opened, true, err
 }

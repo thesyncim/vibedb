@@ -618,7 +618,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 // a differential over the exact bytes written.
 func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 	// Seventeen entries — a root plus eight key/value pairs — exceed the
-	// sixteen-entry first entry arena initChunkSegment gives a table chunk, so
+	// sixteen-entry first entry arena initForChunk gives a table chunk, so
 	// each document is guaranteed to take buildDoc's spill path rather than
 	// building in the arena tail. The repeated eighteen-byte string span clears
 	// the dictionary's length floor and recurs, so the sighting gate is
@@ -714,7 +714,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 		})
 	}
 
-	// A Builder page shares initChunkSegment but parses every one of its
+	// A Builder page shares initForChunk but parses every one of its
 	// rows, so it keeps the arena growth policy and seals at flush instead —
 	// the point past which the page takes no further row. Its documents are
 	// compacted into pointer-free owned blocks by Build, so only the ingest

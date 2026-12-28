@@ -62,8 +62,8 @@ func (s Snapshot) IndexStats(name string) (IndexStats, error) {
 		stats.ExternalBytes = index.base.externalBytes()
 		stats.EstimatedBytes += stats.PackedBytes
 	}
-	storeIndexAccumulatePostingStats(index.root, &stats)
-	storeIndexAccumulateMaskStats(index.dirty, &stats)
+	index.root.accumulateStats(&stats)
+	index.dirty.accumulateStats(&stats)
 	return stats, nil
 }
 
@@ -92,7 +92,7 @@ func (c *Table) IndexStats(name string) (IndexStats, error) {
 	return snap10.IndexStats(name)
 }
 
-func storeIndexAccumulatePostingStats(node *storeIndexPostingNode, stats *IndexStats) {
+func (node *storeIndexPostingNode) accumulateStats(stats *IndexStats) {
 	if node == nil {
 		return
 	}
@@ -101,7 +101,7 @@ func storeIndexAccumulatePostingStats(node *storeIndexPostingNode, stats *IndexS
 	for i := range node.slots {
 		slot := node.slots[i]
 		if slot.child != nil {
-			storeIndexAccumulatePostingStats(slot.child, stats)
+			slot.child.accumulateStats(stats)
 		}
 		if slot.leaf == nil {
 			continue
@@ -113,20 +113,20 @@ func storeIndexAccumulatePostingStats(node *storeIndexPostingNode, stats *IndexS
 			stats.CandidateRows += uint64(bits.OnesCount64(mask))
 			return true
 		})
-		storeIndexAccumulateMaskStats(slot.leaf.masks.wide, stats)
+		slot.leaf.masks.wide.accumulateStats(stats)
 	}
 }
 
-// storeIndexAccumulateMaskStats counts both radix shapes. BitmapNodes stays
+// accumulateStats counts both radix shapes. BitmapNodes stays
 // one count over leaves and branches alike — it measures the persistent radix
 // overhead, which the split changed the size of, not the arity of — while
 // EstimatedBytes charges each shape its own size so the figure tracks the
 // halved leaf.
-func storeIndexAccumulateMaskStats(v storeIndexMaskVector, stats *IndexStats) {
-	storeIndexAccumulateMaskBranchStats(v.root, v.depth, stats)
+func (v storeIndexMaskVector) accumulateStats(stats *IndexStats) {
+	v.root.accumulateStats(v.depth, stats)
 }
 
-func storeIndexAccumulateMaskLeafStats(leaf *storeIndexMaskLeaf, stats *IndexStats) {
+func (leaf *storeIndexMaskLeaf) accumulateStats(stats *IndexStats) {
 	if leaf == nil {
 		return
 	}
@@ -134,7 +134,7 @@ func storeIndexAccumulateMaskLeafStats(leaf *storeIndexMaskLeaf, stats *IndexSta
 	stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexMaskLeaf]().Size())
 }
 
-func storeIndexAccumulateMaskBranchStats(node *storeIndexMaskBranch, level uint8, stats *IndexStats) {
+func (node *storeIndexMaskBranch) accumulateStats(level uint8, stats *IndexStats) {
 	if node == nil {
 		return
 	}
@@ -142,11 +142,11 @@ func storeIndexAccumulateMaskBranchStats(node *storeIndexMaskBranch, level uint8
 	stats.EstimatedBytes += uint64(reflect.TypeFor[storeIndexMaskBranch]().Size())
 	if level == 1 {
 		for _, leaf := range node.leaves {
-			storeIndexAccumulateMaskLeafStats(leaf, stats)
+			leaf.accumulateStats(stats)
 		}
 		return
 	}
 	for _, child := range node.children {
-		storeIndexAccumulateMaskBranchStats(child, level-1, stats)
+		child.accumulateStats(level-1, stats)
 	}
 }

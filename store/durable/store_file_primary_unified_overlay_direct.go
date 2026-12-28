@@ -40,7 +40,6 @@ func (o *primaryUnifiedOverlay) probeDirectSlot(
 	bucket32 uint32,
 	hash uint64,
 	key []byte,
-	checkMaxGen bool,
 	maxGen uint64,
 ) (
 	value []byte,
@@ -71,7 +70,7 @@ func (o *primaryUnifiedOverlay) probeDirectSlot(
 	if ds.seq.Load() != seq1 ||
 		uint32(meta) != bucket32 ||
 		uint16(meta>>32) != uint16(len(key)) ||
-		(checkMaxGen && dsGen > maxGen) ||
+		dsGen > maxGen ||
 		o.folds.Load() != dsFolds {
 		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, 0, 0, false
 	}
@@ -125,68 +124,19 @@ func (o *primaryUnifiedOverlay) lookupChainWithMetaHead(
 	}
 	foldsBefore := o.folds.Load()
 	globalFolded := o.folded.Load()
-	globalStale := globalFolded
-	stale := globalStale
-	if generation <= stale {
-		globalStale = o.staleBoundaryBefore(generation)
-		stale = globalStale
+	record, value := o.visibleRecord(head, bucket, hash, key, generation, globalFolded)
+	if record == nil {
+		return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
 	}
-	var bucketFolded uint64
-	hasBF := o.hasBucketFold.Load()
-	if hasBF {
-		if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
-			stale = bStale
-		}
-		bucketFolded = o.bucketFoldedGen(bucket)
+	canStamp := record == &o.records[head-1] &&
+		record.generation > globalFolded &&
+		record.generation > o.bucketFoldedGen(bucket) &&
+		o.folds.Load() == foldsBefore &&
+		o.heads[hash&(primaryUnifiedOverlayTable-1)].Load() == head
+	if record.kind == primaryUnifiedOverlayDelete {
+		return nil, primaryUnifiedOverlayDeleted, record.slot, record.generation, record.keyOffset, 0, foldsBefore, canStamp
 	}
-	records := o.records
-	arena := o.arena
-	arenaLen := uint64(len(arena))
-	bucket32 := uint32(bucket)
-	keyLen := uint16(len(key))
-	cur := head
-	for cur != 0 {
-		if int(cur) > len(records) {
-			return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
-		}
-		record := &records[cur-1]
-		if record.generation <= globalStale {
-			break
-		}
-		if record.generation <= stale {
-			cur = record.previous
-			continue
-		}
-		if record.hash == hash &&
-			record.bucket == bucket32 &&
-			record.keyLen == keyLen &&
-			record.generation <= generation &&
-			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
-			bytes.Equal(
-				arena[record.keyOffset:record.keyOffset+uint32(record.keyLen)],
-				key,
-			) {
-			end := uint64(record.valueOff) + uint64(record.valueLen)
-			if end > arenaLen {
-				return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
-			}
-			canStamp := cur == head &&
-				record.generation > globalFolded &&
-				(!hasBF || record.generation > bucketFolded) &&
-				o.folds.Load() == foldsBefore &&
-				o.heads[hash&(primaryUnifiedOverlayTable-1)].Load() == head
-			if record.kind == primaryUnifiedOverlayDelete {
-				return nil, primaryUnifiedOverlayDeleted, record.slot, record.generation, record.keyOffset, 0, foldsBefore, canStamp
-			}
-			if record.kind != primaryUnifiedOverlayPut {
-				return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
-			}
-			return arena[record.valueOff:uint32(end):uint32(end)],
-				primaryUnifiedOverlayValue, record.slot, record.generation, record.keyOffset, record.valueOff, foldsBefore, canStamp
-		}
-		cur = record.previous
-	}
-	return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+	return value, primaryUnifiedOverlayValue, record.slot, record.generation, record.keyOffset, record.valueOff, foldsBefore, canStamp
 }
 
 func matchPackedScalarName(words [5]uint64, off int, want string) bool {

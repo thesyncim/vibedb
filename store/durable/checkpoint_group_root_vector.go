@@ -465,14 +465,8 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 	// excludes a concurrent group update; member writers protect inlineFree and
 	// durableState while this exact image is copied.
 	g.log.commitMu.Lock()
-	order := make([]*Table, len(g.members))
-	for i := range g.members {
-		order[i] = g.members[i].collection
-	}
-	sortTableSnapshotOrder(order)
-	for _, collection := range order {
-		collection.writer.Lock()
-	}
+	order := checkpointMembershipLockOrder(g.members)
+	lockCheckpointMembershipTables(order)
 	for _, collection := range order {
 		collection.snapshotGate.Lock()
 	}
@@ -480,13 +474,11 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 		for index := len(order) - 1; index >= 0; index-- {
 			order[index].snapshotGate.Unlock()
 		}
-		for index := len(order) - 1; index >= 0; index-- {
-			order[index].writer.Unlock()
-		}
+		unlockCheckpointMembershipTables(order)
 		g.log.commitMu.Unlock()
 	}
 	for i, member := range g.members {
-		image, err := exactRootImageLocked(member.collection)
+		image, err := member.collection.exactRootImageLocked()
 		if err != nil {
 			unlockCapture()
 			return ExactRootVectorCapture{}, err
@@ -563,23 +555,23 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 	return ExactRootVectorCapture{Vector: selected, Floors: floors, Changed: changed}, nil
 }
 
-func exactRootImageLocked(collection *Table) (storeio.InlineSuperblock, error) {
-	if collection == nil {
+func (c *Table) exactRootImageLocked() (storeio.InlineSuperblock, error) {
+	if c == nil {
 		return storeio.InlineSuperblock{}, ErrCheckpointGroupCorrupt
 	}
-	state := collection.durableState.Load()
+	state := c.durableState.Load()
 	if state == nil || state.root.Generation == 0 {
 		return storeio.InlineSuperblock{}, fmt.Errorf(
 			"%w: member has no durable root", ErrCheckpointGroupCorrupt,
 		)
 	}
 	return storeio.InlineSuperblock{
-		StoreID:    collection.storeID,
+		StoreID:    c.storeID,
 		Generation: state.root.Generation,
 		FileEnd:    state.fileEnd,
 		PageSize:   state.root.PageSize,
 		State:      state.root,
-		FreeDelta:  collection.inlineFree,
+		FreeDelta:  c.inlineFree,
 	}, nil
 }
 

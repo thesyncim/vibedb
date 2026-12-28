@@ -102,7 +102,7 @@ func (c *Table) ProjectPointFields(
 			handled     bool
 		)
 		if v, d, _, _, rg, ko, vo, idx1, sf, hit := overlay.probeDirectSlot(
-			uint32(route.Bucket), route.Hash, keyBytes, true, generation,
+			uint32(route.Bucket), route.Hash, keyBytes, generation,
 		); hit {
 			if whereVal, found, ok := overlay.lookupScalarDeltaFastWithHead(
 				idx1, route.Bucket, route.Hash, keyBytes, generation, whereKey, projKeys, dst, sc,

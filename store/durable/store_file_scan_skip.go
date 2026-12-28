@@ -58,7 +58,7 @@ func (s *Snapshot) RangeDataSkippingRawBuffer(
 	)
 	if !filter.alwaysFalse {
 		scanBundle = acquireCompactPrimaryScanBundle()
-		defer releaseCompactPrimaryScanBundle(scanBundle)
+		defer scanBundle.release()
 		decoder = &scanBundle.decoder
 	}
 	for {
