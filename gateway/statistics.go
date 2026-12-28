@@ -31,7 +31,7 @@ type TableStatistic = queryplanner.TableStatistic
 // gateway statistics and storeio.VCS1StatsView.
 var ErrInvalidVCS1Bridge = errors.New("gateway: invalid VCS1 statistics bridge input")
 
-// vcs1BridgeWire constants mirror internal/storeio/vcs1_stats.go layout.
+// vcs1BridgeWire constants mirror internal/storeio/vcs1_stats.go VST1 layout.
 const (
 	vcs1BridgeHdrLen    = 32
 	vcs1BridgeDirLen    = 16
@@ -321,7 +321,7 @@ func EncodeVCS1FromTableStatisticsInto(
 	dst = slices.Grow(dst, total)[:start+total]
 
 	hdr := dst[start : start+vcs1BridgeHdrLen]
-	hdr[0], hdr[1], hdr[2], hdr[3] = 'V', 'C', 'S', '1'
+	hdr[0], hdr[1], hdr[2], hdr[3] = 'V', 'S', 'T', '1'
 	hdr[4] = vcs1BridgeVer
 	hdr[5] = 0
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(entries)))

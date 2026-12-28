@@ -1,9 +1,6 @@
 package driver
 
-import (
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/storeio"
-)
+import "github.com/thesyncim/vibedb/internal/memlife"
 
 // Keep small working sets warm. The direct group arrays are fixed at
 // vrs1DirectGroupCap. Projection storage varies with both width and row count.
@@ -18,8 +15,8 @@ func (r *vrs1Rows) resetForPool() bool {
 	r.plan = vrs1QueryPlan{}
 	r.aggErr = nil
 	r.clearBorrowed()
-	// The stripe decoder's private ALP and structural views borrow index data.
-	r.scratch = storeio.VRT1StripeScratch{}
+	// Clear borrowed ALP, structural, and input views while retaining owned decoder scratch.
+	r.scratch.ClearBorrowed()
 	r.inStr = memlife.ResetSlice(r.inStr[:cap(r.inStr)], 1024)
 	if max(cap(r.cols), cap(r.workCols), cap(r.workMap), cap(r.aggWorkIdx)) > maxPooledVRS1Cols ||
 		max(cap(r.lateMask), cap(r.lateInts), cap(r.lateTxts), cap(r.lateBufs), cap(r.lateNuls)) > maxPooledVRS1Cols ||
@@ -28,7 +25,10 @@ func (r *vrs1Rows) resetForPool() bool {
 		cap(r.groupSlots) > maxPooledVRS1Rows*2 {
 		return false
 	}
-	budget := maxPooledVRS1Bytes - cap(r.groupTextArena)
+	budget := maxPooledVRS1Bytes - cap(r.groupTextArena) - r.scratch.RetainedBytes()
+	if budget < 0 {
+		return false
+	}
 	for _, cols := range [][]vrs1ColBuf{r.cols, r.workCols} {
 		for _, c := range cols[:cap(cols)] {
 			budget -= cap(c.nulls) + cap(c.bools) + cap(c.tBytes) + 24*cap(c.tSpans) + 8*(cap(c.ints)+cap(c.floats))

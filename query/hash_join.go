@@ -125,7 +125,7 @@ var hashJoinDisabled bool
 var hashJoinPool = memlife.NewPool(nil, (*hashJoin).resetForPool)
 
 func (h *hashJoin) resetForPool() bool {
-	if h.file != nil || h.large || h.dropBatch || cap(h.arena) > hashJoinRetainBytes {
+	if h.file != nil || h.dropBatch || cap(h.arena) > hashJoinRetainBytes {
 		return false
 	}
 	h.batches[0].Reset()

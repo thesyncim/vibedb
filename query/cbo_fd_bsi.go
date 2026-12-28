@@ -14,7 +14,7 @@ const (
 	sotaMaxBMSlots       = 16
 	sotaSyntheticColID   = uint32(0xFFFFFFFE)
 
-	// VCS1 wire layout constants (mirrors internal/storeio/vcs1_stats.go).
+	// VST1 wire layout constants (mirrors internal/storeio/vcs1_stats.go).
 	sotaVCS1HdrLen    = 32
 	sotaVCS1DirLen    = 16
 	sotaVCS1ColHdrLen = 48
@@ -631,7 +631,7 @@ func buildExactVCS1StatsInto(
 
 	buf := dst[:totalLen]
 	clear(buf)
-	buf[0], buf[1], buf[2], buf[3] = 'V', 'C', 'S', '1'
+	buf[0], buf[1], buf[2], buf[3] = 'V', 'S', 'T', '1'
 	buf[4] = 1
 	binary.LittleEndian.PutUint16(buf[6:8], uint16(totalCols))
 	binary.LittleEndian.PutUint64(buf[8:16], totalRows)
