@@ -1,14 +1,106 @@
 package durable
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
 )
+
+type storeIDIndexSlot struct {
+	id   [16]byte
+	idx  int
+	used bool
+}
+
+type storeIDIndexTable struct {
+	slots []storeIDIndexSlot
+	count int
+}
+
+func hashStoreID(id [16]byte) uint64 {
+	h := binary.LittleEndian.Uint64(id[:8]) ^ (binary.LittleEndian.Uint64(id[8:]) * 0x9e3779b97f4a7c15)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func (t *storeIDIndexTable) init(entries int) {
+	if entries <= 0 {
+		return
+	}
+	size := 16
+	for size < entries*2 {
+		size <<= 1
+	}
+	t.slots = make([]storeIDIndexSlot, size)
+}
+
+func (t *storeIDIndexTable) grow(nextCap int) {
+	old := t.slots
+	slots := make([]storeIDIndexSlot, nextCap)
+	mask := uint64(nextCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		for pos := hashStoreID(old[i].id) & mask; ; pos = (pos + 1) & mask {
+			if !slots[pos].used {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	t.slots = slots
+}
+
+func (t *storeIDIndexTable) get(id [16]byte) (int, bool) {
+	if t.count == 0 {
+		return 0, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := hashStoreID(id) & mask; ; pos = (pos + 1) & mask {
+		s := t.slots[pos]
+		if !s.used {
+			return 0, false
+		}
+		if s.id == id {
+			return s.idx, true
+		}
+	}
+}
+
+func (t *storeIDIndexTable) set(id [16]byte, idx int) {
+	if len(t.slots) == 0 {
+		t.grow(16)
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := hashStoreID(id) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if !s.used {
+			if (t.count+1)*2 > len(t.slots) {
+				t.grow(len(t.slots) * 2)
+				t.set(id, idx)
+				return
+			}
+			*s = storeIDIndexSlot{id: id, idx: idx, used: true}
+			t.count++
+			return
+		}
+		if s.id == id {
+			s.idx = idx
+			return
+		}
+	}
+}
 
 var (
 	// ErrTransactionTableMissing reports that a durable decision names a
@@ -135,7 +227,8 @@ func OpenTablesWithTransactions(
 	}
 
 	collections := make([]*Table, len(requests))
-	seenStores := make(map[[16]byte]int, len(requests))
+	var seenStores storeIDIndexTable
+	seenStores.init(len(requests))
 	for i := range requests {
 		cfg := collectionOpenConfig{
 			deferJournalReplay:           true,
@@ -153,13 +246,13 @@ func OpenTablesWithTransactions(
 			return abort(collections[:i], openErr)
 		}
 		collections[i] = collection
-		if previous, duplicate := seenStores[collection.storeID]; duplicate {
+		if previous, duplicate := seenStores.get(collection.storeID); duplicate {
 			return abort(collections[:i+1], fmt.Errorf(
 				"%w: requests %d and %d have duplicate StoreID %x",
 				ErrTxnTable, previous, i, collection.storeID,
 			))
 		}
-		seenStores[collection.storeID] = i
+		seenStores.set(collection.storeID, i)
 	}
 	if err := recovery.preflightAndReplay(collections, requests); err != nil {
 		return abort(collections, err)
@@ -176,7 +269,6 @@ func validateTransactionTableRequests(
 	directory os.FileInfo, requests []TransactionTableOpen,
 ) error {
 	infos := make([]os.FileInfo, len(requests))
-	seenPointers := make(map[*os.File]struct{}, len(requests))
 	for i := range requests {
 		file := requests[i].File
 		if file == nil {
@@ -184,12 +276,13 @@ func validateTransactionTableRequests(
 				"%w: nil table file at request %d", ErrTxnTable, i,
 			)
 		}
-		if _, duplicate := seenPointers[file]; duplicate {
-			return fmt.Errorf(
-				"%w: duplicate table file at request %d", ErrTxnTable, i,
-			)
+		for previous := 0; previous < i; previous++ {
+			if requests[previous].File == file {
+				return fmt.Errorf(
+					"%w: duplicate table file at request %d", ErrTxnTable, i,
+				)
+			}
 		}
-		seenPointers[file] = struct{}{}
 		info, statErr := file.Stat()
 		if statErr != nil {
 			return statErr
@@ -518,9 +611,11 @@ func validateTxnDecisionTables(
 		table    *Table
 		first    prepare
 		hasFirst bool
-		more     map[prepare]struct{}
+		more     []prepare
 	}
-	byStore := make(map[[16]byte]participant, len(collections))
+	participants := make([]participant, 0, len(collections))
+	var byStore storeIDIndexTable
+	byStore.init(len(collections))
 	markerID, epoch := decisions.MarkerID(), decisions.Epoch()
 	for _, c := range collections {
 		if c == nil {
@@ -537,16 +632,17 @@ func validateTxnDecisionTables(
 				entry.first, entry.hasFirst = key, true
 				return
 			}
-			if entry.more == nil {
-				entry.more = make(map[prepare]struct{})
+			if entry.first == key || slices.Contains(entry.more, key) {
+				return
 			}
-			entry.more[key] = struct{}{}
+			entry.more = append(entry.more, key)
 		})
 		c.writer.Unlock()
 		if err != nil {
 			return txnRecoveryProof{}, err
 		}
-		byStore[c.storeID] = entry
+		byStore.set(c.storeID, len(participants))
+		participants = append(participants, entry)
 		proof.holds = proof.holds || entry.hasFirst
 	}
 	var validationErr error
@@ -556,8 +652,7 @@ func validateTxnDecisionTables(
 			if decisions.Retired(p.StoreID) {
 				continue
 			}
-			entry, exists := byStore[p.StoreID]
-			c := entry.table
+			pIdx, exists := byStore.get(p.StoreID)
 			if !exists {
 				validationErr = fmt.Errorf(
 					"%w: store %x",
@@ -565,6 +660,8 @@ func validateTxnDecisionTables(
 				)
 				return false
 			}
+			entry := &participants[pIdx]
+			c := entry.table
 			if c.journalID != p.JournalID {
 				validationErr = fmt.Errorf(
 					"%w: journal identity mismatch for store %x",
@@ -585,7 +682,7 @@ func validateTxnDecisionTables(
 			if entry.hasFirst && entry.first == key {
 				continue
 			}
-			if _, exists := entry.more[key]; !exists {
+			if !slices.Contains(entry.more, key) {
 				validationErr = fmt.Errorf(
 					"%w: store %x journal %x has neither a recycled base covering generation %d nor exact transaction %d prepare at that generation",
 					ErrTransactionTableMissing, p.StoreID, p.JournalID,

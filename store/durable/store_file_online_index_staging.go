@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -81,7 +80,8 @@ func (c *Table) encodeOnlineIndexPacks(indexID uint32, leaves []primaryExactLeaf
 	workers := cores.Count()
 	encoders := make([]struct {
 		storeio.PrimaryExactPackEncoder
-		wire []byte
+		wire  []byte
+		chunk []byte
 	}, workers)
 	err := eachInParallel(workers, len(packs), func(worker, i int) (err error) {
 		encoder, pack := &encoders[worker], &packs[i]
@@ -104,7 +104,12 @@ func (c *Table) encodeOnlineIndexPacks(indexID uint32, leaves []primaryExactLeaf
 		if pack.extent, ok = primaryExactPackExtent(len(encoder.wire), pageSize, maxPageSize); !ok {
 			return fmt.Errorf("%w: exact pack extent", storeio.ErrPrimaryExactIndexCorrupt)
 		}
-		pack.wire = bytes.Clone(encoder.wire)
+		if cap(encoder.chunk)-len(encoder.chunk) < len(encoder.wire) {
+			encoder.chunk = make([]byte, 0, max(onlineIndexStagingBatchBytes, len(encoder.wire)))
+		}
+		start := len(encoder.chunk)
+		encoder.chunk = append(encoder.chunk, encoder.wire...)
+		pack.wire = encoder.chunk[start:len(encoder.chunk):len(encoder.chunk)]
 		return nil
 	})
 	total := uint64(0)

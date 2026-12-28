@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"slices"
 	"strconv"
 	"sync"
 
@@ -149,12 +148,179 @@ type VRS1DeltaOverlay struct {
 	Texts  [][][]byte
 	nulls  [][]bool
 
-	baseDead []uint64 // bit per base row, nil when all count
-	rowDead  []uint64 // bit per overlay row, nil when all count
-	deadRows int
+	baseDead       []uint64 // bit per base row, nil when all count
+	rowDead        []uint64 // bit per overlay row, nil when all count
+	deadRows       int
+	baseDeadShared bool
+	rowDeadShared  bool
 
 	// Epoch changes when overlay rows are renumbered.
 	Epoch uint32
+}
+
+func copyVRS1Slice[T any](src []T) []T {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]T, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func (d *VRS1DeltaOverlay) unshareBaseDead(words int) {
+	if !d.baseDeadShared {
+		if len(d.baseDead) < words {
+			next := make([]uint64, words)
+			copy(next, d.baseDead)
+			d.baseDead = next
+		}
+		return
+	}
+	size := max(len(d.baseDead), words)
+	next := make([]uint64, size)
+	copy(next, d.baseDead)
+	d.baseDead = next
+	d.baseDeadShared = false
+}
+
+func (d *VRS1DeltaOverlay) unshareRowDead(words int) {
+	if !d.rowDeadShared {
+		for len(d.rowDead) < words {
+			d.rowDead = append(d.rowDead, 0)
+		}
+		return
+	}
+	size := max(len(d.rowDead), words)
+	next := make([]uint64, size)
+	copy(next, d.rowDead)
+	d.rowDead = next
+	d.rowDeadShared = false
+}
+
+const (
+	vrs1SlotEmpty uint8 = iota
+	vrs1SlotUsed
+	vrs1SlotTomb
+)
+
+type vrs1PKRowSlot struct {
+	key   int64
+	row   int32
+	state uint8
+}
+
+// vrs1PKRowTable is a pointer-free open-addressed int64 -> int32 table.
+type vrs1PKRowTable struct {
+	slots []vrs1PKRowSlot
+	count int
+	tombs int
+}
+
+func mixI64(k int64) uint64 {
+	x := uint64(k)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func (t *vrs1PKRowTable) clear() {
+	clear(t.slots)
+	t.count = 0
+	t.tombs = 0
+}
+
+func (t *vrs1PKRowTable) grow(nextCap int) {
+	old := t.slots
+	slots := make([]vrs1PKRowSlot, nextCap)
+	mask := uint64(nextCap - 1)
+	for _, s := range old {
+		if s.state != vrs1SlotUsed {
+			continue
+		}
+		for pos := mixI64(s.key) & mask; ; pos = (pos + 1) & mask {
+			if slots[pos].state == vrs1SlotEmpty {
+				slots[pos] = s
+				break
+			}
+		}
+	}
+	t.slots = slots
+	t.tombs = 0
+}
+
+func (t *vrs1PKRowTable) get(key int64) (int32, bool) {
+	if t.count == 0 {
+		return 0, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := mixI64(key) & mask; ; pos = (pos + 1) & mask {
+		s := t.slots[pos]
+		if s.state == vrs1SlotEmpty {
+			return 0, false
+		}
+		if s.state == vrs1SlotUsed && s.key == key {
+			return s.row, true
+		}
+	}
+}
+
+func (t *vrs1PKRowTable) set(key int64, row int32) {
+	if len(t.slots) == 0 {
+		t.grow(32)
+	} else if (t.count+t.tombs+1)*2 > len(t.slots) {
+		nextCap := len(t.slots)
+		if t.count*2 >= len(t.slots)/2 {
+			nextCap *= 2
+		}
+		t.grow(nextCap)
+	}
+	mask := uint64(len(t.slots) - 1)
+	firstTomb := -1
+	for pos := mixI64(key) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if s.state == vrs1SlotEmpty {
+			if firstTomb >= 0 {
+				t.slots[firstTomb] = vrs1PKRowSlot{key: key, row: row, state: vrs1SlotUsed}
+				t.tombs--
+			} else {
+				*s = vrs1PKRowSlot{key: key, row: row, state: vrs1SlotUsed}
+			}
+			t.count++
+			return
+		}
+		if s.state == vrs1SlotTomb {
+			if firstTomb < 0 {
+				firstTomb = int(pos)
+			}
+			continue
+		}
+		if s.key == key {
+			s.row = row
+			return
+		}
+	}
+}
+
+func (t *vrs1PKRowTable) delete(key int64) {
+	if t.count == 0 {
+		return
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := mixI64(key) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if s.state == vrs1SlotEmpty {
+			return
+		}
+		if s.state == vrs1SlotUsed && s.key == key {
+			*s = vrs1PKRowSlot{state: vrs1SlotTomb}
+			t.count--
+			t.tombs++
+			return
+		}
+	}
 }
 
 // AppendDead writes one bit per base row and then per overlay row, set where
@@ -204,7 +370,7 @@ type vrs1DeltaBuilder struct {
 	mu      sync.Mutex
 	log     *rowChangeLog
 	waiting [][]rowChange // taken from the log, not yet visible or not yet applied
-	rowOf   map[int64]int32
+	rowOf   vrs1PKRowTable
 	text    []byte
 	entries [32]vibejson.IndexEntry
 }
@@ -286,9 +452,6 @@ func (b *vrs1DeltaBuilder) update(c *Table, idx *TableVRS1Index) (*VRS1DeltaOver
 // apply extends previous by the waiting changes up to generation.
 func (b *vrs1DeltaBuilder) apply(idx *TableVRS1Index, previous *VRS1DeltaOverlay, generation uint64) (*VRS1DeltaOverlay, bool) {
 	d := idx.newDeltaOverlay(previous)
-	if b.rowOf == nil {
-		b.rowOf = make(map[int64]int32)
-	}
 	for len(b.waiting) > 0 {
 		chunk := b.waiting[0]
 		applied := 0
@@ -318,28 +481,59 @@ func (b *vrs1DeltaBuilder) apply(idx *TableVRS1Index, previous *VRS1DeltaOverlay
 
 // newDeltaOverlay returns a private overlay that starts as previous.
 func (idx *TableVRS1Index) newDeltaOverlay(previous *VRS1DeltaOverlay) *VRS1DeltaOverlay {
+	var hasInt, hasFloat, hasBool, hasText bool
+	for _, c := range idx.schema.cols {
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			hasInt = true
+		case TypedColFloat64:
+			hasFloat = true
+		case TypedColBool:
+			hasBool = true
+		case TypedColText:
+			hasText = true
+		}
+	}
 	if previous != nil {
 		d := *previous
-		d.Ints = slices.Clone(d.Ints)
-		d.Floats = slices.Clone(d.Floats)
-		d.Bools = slices.Clone(d.Bools)
-		d.Texts = slices.Clone(d.Texts)
-		d.nulls = slices.Clone(d.nulls)
-		d.baseDead = slices.Clone(d.baseDead)
-		d.rowDead = slices.Clone(d.rowDead)
+		if hasInt {
+			d.Ints = copyVRS1Slice(d.Ints)
+		}
+		if hasFloat {
+			d.Floats = copyVRS1Slice(d.Floats)
+		}
+		if hasBool {
+			d.Bools = copyVRS1Slice(d.Bools)
+		}
+		if hasText {
+			d.Texts = copyVRS1Slice(d.Texts)
+		}
+		d.nulls = copyVRS1Slice(d.nulls)
+		// Share dead bitmaps copy-on-write so insert-only updates copy neither.
+		d.baseDeadShared = d.baseDead != nil
+		d.rowDeadShared = d.rowDead != nil
 		return &d
 	}
 	columns := len(idx.schema.cols)
-	return &VRS1DeltaOverlay{
+	d := &VRS1DeltaOverlay{
 		BaseIdentity:      idx.Identity,
 		EffectiveRowCount: idx.RowCount,
 		PKCol:             idx.PKCol,
-		Ints:              make([][]int64, columns),
-		Floats:            make([][]float64, columns),
-		Bools:             make([][]bool, columns),
-		Texts:             make([][][]byte, columns),
 		nulls:             make([][]bool, columns),
 	}
+	if hasInt {
+		d.Ints = make([][]int64, columns)
+	}
+	if hasFloat {
+		d.Floats = make([][]float64, columns)
+	}
+	if hasBool {
+		d.Bools = make([][]bool, columns)
+	}
+	if hasText {
+		d.Texts = make([][][]byte, columns)
+	}
+	return d
 }
 
 func (b *vrs1DeltaBuilder) applyChange(idx *TableVRS1Index, d *VRS1DeltaOverlay, change *rowChange) bool {
@@ -348,20 +542,16 @@ func (b *vrs1DeltaBuilder) applyChange(idx *TableVRS1Index, d *VRS1DeltaOverlay,
 		return false
 	}
 	existed := false
-	if old, found := b.rowOf[pk]; found {
-		for len(d.rowDead) <= int(old)>>6 {
-			d.rowDead = append(d.rowDead, 0)
-		}
+	if old, found := b.rowOf.get(pk); found {
+		d.unshareRowDead((int(old) >> 6) + 1)
 		d.rowDead[old>>6] |= 1 << (uint(old) & 63)
 		d.deadRows++
-		delete(b.rowOf, pk)
+		b.rowOf.delete(pk)
 		existed = true
 	} else if row, found, err := idx.LookupInt64Key(pk); err != nil {
 		return false
 	} else if found && !d.BaseDead(row) {
-		if d.baseDead == nil {
-			d.baseDead = make([]uint64, (idx.RowCount+63)>>6)
-		}
+		d.unshareBaseDead((idx.RowCount + 63) >> 6)
 		d.baseDead[row>>6] |= 1 << (uint(row) & 63)
 		d.DeadBase = append(d.DeadBase, int32(row))
 		existed = true
@@ -376,7 +566,7 @@ func (b *vrs1DeltaBuilder) applyChange(idx *TableVRS1Index, d *VRS1DeltaOverlay,
 	if !b.appendRow(idx.schema, d, change.value) || d.PKVals[d.RowCount-1] != pk {
 		return false
 	}
-	b.rowOf[pk] = int32(d.RowCount - 1)
+	b.rowOf.set(pk, int32(d.RowCount-1))
 	d.EffectiveRowCount++
 	return true
 }
@@ -553,11 +743,11 @@ func (b *vrs1DeltaBuilder) dropDeadRows(idx *TableVRS1Index, d *VRS1DeltaOverlay
 			}
 		}
 	}
-	next.RowCount, next.deadRows, next.rowDead = live, 0, nil
+	next.RowCount, next.deadRows, next.rowDead, next.rowDeadShared = live, 0, nil, false
 	next.Epoch++
-	clear(b.rowOf)
+	b.rowOf.clear()
 	for r, pk := range next.PKVals {
-		b.rowOf[pk] = int32(r)
+		b.rowOf.set(pk, int32(r))
 	}
 	return &next
 }

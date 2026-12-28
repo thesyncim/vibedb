@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -561,6 +564,10 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 	)
 	o.tableOwned = true
 	o.ensureBacking()
+	if o.arenaRegion != nil && memlife.LiveBytes(memlife.TagStorageSlab) <= before.Tags[memlife.TagStorageSlab].LiveBytes {
+		t.Fatalf("TagStorageSlab did not increase after ensureBacking: before=%d after=%d",
+			before.Tags[memlife.TagStorageSlab].LiveBytes, memlife.LiveBytes(memlife.TagStorageSlab))
+	}
 	if err := o.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -568,8 +575,9 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 		t.Fatalf("second Close: %v", err)
 	}
 	o.ensureBacking()
-	if o.block != nil || o.directoryReady.Load() {
-		t.Fatalf("ensureBacking after Close resurrected overlay: block=%v ready=%v", o.block, o.directoryReady.Load())
+	if o.block != nil || o.arenaRegion != nil || o.directoryReady.Load() {
+		t.Fatalf("ensureBacking after Close resurrected overlay: block=%v arenaRegion=%v ready=%v",
+			o.block, o.arenaRegion, o.directoryReady.Load())
 	}
 
 	// 2. Lazy unallocated overlay: Close before ensureBacking must never allocate later.
@@ -581,7 +589,7 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 		t.Fatalf("lazy Close: %v", err)
 	}
 	lazy.ensureBacking()
-	if lazy.block != nil || lazy.records != nil || lazy.directoryReady.Load() {
+	if lazy.block != nil || lazy.arenaRegion != nil || lazy.records != nil || lazy.directoryReady.Load() {
 		t.Fatalf("lazy ensureBacking after Close allocated backing")
 	}
 
@@ -607,7 +615,7 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 		if err := co.Close(); err != nil {
 			t.Fatalf("final Close: %v", err)
 		}
-		if co.block != nil || co.directoryReady.Load() {
+		if co.block != nil || co.arenaRegion != nil || co.directoryReady.Load() {
 			t.Fatalf("concurrent overlay still holds backing after final Close")
 		}
 	}
@@ -619,11 +627,79 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 	if err := heap.Close(); err != nil {
 		t.Fatalf("heap Close: %v", err)
 	}
-	if heap.records != nil || heap.heads != nil || heap.buckets != nil || heap.arena != nil || heap.directoryReady.Load() {
+	if heap.records != nil || heap.heads != nil || heap.buckets != nil || heap.arena != nil ||
+		heap.directSlots != nil || heap.scalarSlots != nil || heap.directoryReady.Load() {
 		t.Fatalf("heap Close left backing slices attached")
 	}
 
-	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem)
+	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem, memlife.TagStorageSlab)
+}
+
+func TestPrimaryUnifiedOverlayArenaOffHeapChurn(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[primaryUnifiedOverlayDirectSlot](),
+		reflect.TypeFor[primaryUnifiedOverlayScalarSlot](),
+	} {
+		if at := offHeapPointer(typ); at != "" {
+			t.Fatalf("%v holds a Go pointer: %s", typ, at)
+		}
+	}
+	if !ownProcess(t) {
+		return
+	}
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	f, err := os.Create(filepath.Join(t.TempDir(), "overlay-offheap.vjc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	tbl, err := Create(f, Options{
+		ResidentBytes: 64 << 20,
+		Backend:       BackendPortable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var keyBuf [32]byte
+	for round := range 4 {
+		for i := range 256 {
+			k := fmt.Appendf(keyBuf[:0], "k/%06d", i)
+			doc := fmt.Appendf(nil, `{"id":%d,"round":%d}`, i, round)
+			if _, err := tbl.Put(k, doc); err != nil {
+				_ = tbl.Close()
+				t.Fatalf("round %d put %d: %v", round, i, err)
+			}
+		}
+		if err := tbl.Flush(); err != nil {
+			_ = tbl.Close()
+			t.Fatalf("round %d flush: %v", round, err)
+		}
+		if round == 0 {
+			o := tbl.overlay()
+			if o == nil || o.arenaRegion == nil {
+				_ = tbl.Close()
+				t.Fatal("expected table overlay arenaRegion backed by memlife.TagStorageSlab")
+			}
+			if got := memlife.LiveBytes(memlife.TagStorageSlab); got < uint64(o.backingBytes)+before.Tags[memlife.TagStorageSlab].LiveBytes {
+				_ = tbl.Close()
+				t.Fatalf("TagStorageSlab live=%d below backingBytes=%d + before=%d",
+					got, o.backingBytes, before.Tags[memlife.TagStorageSlab].LiveBytes)
+			}
+		}
+	}
+	slabBeforeClose := memlife.LiveBytes(memlife.TagStorageSlab)
+	if slabBeforeClose <= before.Tags[memlife.TagStorageSlab].LiveBytes {
+		_ = tbl.Close()
+		t.Fatalf("expected active TagStorageSlab bytes before Close")
+	}
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("tbl.Close: %v", err)
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem, memlife.TagStorageSlab)
 }
 
 func TestPrimaryUnifiedOverlayOversizedKeyLookupFailsClosed(t *testing.T) {

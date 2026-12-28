@@ -57,11 +57,277 @@ type verifyIndexBucketDigest struct {
 	index verifyIndexDigest
 }
 
+type verifyBucketRouteSlot struct {
+	key  storeio.BucketID
+	used bool
+	val  storeio.SegmentedTabletRouterRoute
+}
+
+type verifyBucketRouteTable struct {
+	slots []verifyBucketRouteSlot
+	count int
+}
+
+func (t *verifyBucketRouteTable) grow(nextCap int) {
+	old := t.slots
+	slots := make([]verifyBucketRouteSlot, nextCap)
+	mask := uint32(nextCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		for pos := mixU32(uint32(old[i].key)) & mask; ; pos = (pos + 1) & mask {
+			if !slots[pos].used {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	t.slots = slots
+}
+
+func (t *verifyBucketRouteTable) set(key storeio.BucketID, val storeio.SegmentedTabletRouterRoute) {
+	if len(t.slots) == 0 {
+		t.grow(64)
+	}
+	mask := uint32(len(t.slots) - 1)
+	for pos := mixU32(uint32(key)) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if !s.used {
+			if (t.count+1)*2 > len(t.slots) {
+				t.grow(len(t.slots) * 2)
+				t.set(key, val)
+				return
+			}
+			*s = verifyBucketRouteSlot{key: key, used: true, val: val}
+			t.count++
+			return
+		}
+		if s.key == key {
+			s.val = val
+			return
+		}
+	}
+}
+
+func (t *verifyBucketRouteTable) get(key storeio.BucketID) (storeio.SegmentedTabletRouterRoute, bool) {
+	if t.count == 0 {
+		return storeio.SegmentedTabletRouterRoute{}, false
+	}
+	mask := uint32(len(t.slots) - 1)
+	for pos := mixU32(uint32(key)) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if !s.used {
+			return storeio.SegmentedTabletRouterRoute{}, false
+		}
+		if s.key == key {
+			return s.val, true
+		}
+	}
+}
+
+type verifyBucketIDSlot struct {
+	key  storeio.BucketID
+	used bool
+}
+
+type verifyBucketIDSet struct {
+	slots []verifyBucketIDSlot
+	count int
+}
+
+func (s *verifyBucketIDSet) grow(nextCap int) {
+	old := s.slots
+	slots := make([]verifyBucketIDSlot, nextCap)
+	mask := uint32(nextCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		for pos := mixU32(uint32(old[i].key)) & mask; ; pos = (pos + 1) & mask {
+			if !slots[pos].used {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	s.slots = slots
+}
+
+func (s *verifyBucketIDSet) add(key storeio.BucketID) {
+	if len(s.slots) == 0 {
+		s.grow(16)
+	}
+	mask := uint32(len(s.slots) - 1)
+	for pos := mixU32(uint32(key)) & mask; ; pos = (pos + 1) & mask {
+		slot := &s.slots[pos]
+		if !slot.used {
+			if (s.count+1)*2 > len(s.slots) {
+				s.grow(len(s.slots) * 2)
+				s.add(key)
+				return
+			}
+			*slot = verifyBucketIDSlot{key: key, used: true}
+			s.count++
+			return
+		}
+		if slot.key == key {
+			return
+		}
+	}
+}
+
+func (s *verifyBucketIDSet) has(key storeio.BucketID) bool {
+	if s.count == 0 {
+		return false
+	}
+	mask := uint32(len(s.slots) - 1)
+	for pos := mixU32(uint32(key)) & mask; ; pos = (pos + 1) & mask {
+		slot := s.slots[pos]
+		if !slot.used {
+			return false
+		}
+		if slot.key == key {
+			return true
+		}
+	}
+}
+
+type verifyBucketDigestSlot struct {
+	key  storeio.BucketID
+	used bool
+	val  verifyIndexBucketDigest
+}
+
+type verifyBucketDigestTable struct {
+	slots []verifyBucketDigestSlot
+	count int
+}
+
+func (t *verifyBucketDigestTable) grow(nextCap int) {
+	old := t.slots
+	slots := make([]verifyBucketDigestSlot, nextCap)
+	mask := uint32(nextCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		for pos := mixU32(uint32(old[i].key)) & mask; ; pos = (pos + 1) & mask {
+			if !slots[pos].used {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	t.slots = slots
+}
+
+func (t *verifyBucketDigestTable) getOrInsert(key storeio.BucketID) *verifyIndexBucketDigest {
+	if len(t.slots) == 0 {
+		t.grow(64)
+	}
+	mask := uint32(len(t.slots) - 1)
+	for pos := mixU32(uint32(key)) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if !s.used {
+			if (t.count+1)*2 > len(t.slots) {
+				t.grow(len(t.slots) * 2)
+				return t.getOrInsert(key)
+			}
+			s.key = key
+			s.used = true
+			t.count++
+			return &s.val
+		}
+		if s.key == key {
+			return &s.val
+		}
+	}
+}
+
+type verifyU64IndexSlot struct {
+	key  uint64
+	idx  uint32
+	used bool
+}
+
+type verifyU64IndexTable struct {
+	slots []verifyU64IndexSlot
+	count int
+}
+
+func mixU64(k uint64) uint64 {
+	k ^= k >> 30
+	k *= 0xbf58476d1ce4e5b9
+	k ^= k >> 27
+	k *= 0x94d049bb133111eb
+	k ^= k >> 31
+	return k
+}
+
+func (t *verifyU64IndexTable) grow(nextCap int) {
+	old := t.slots
+	slots := make([]verifyU64IndexSlot, nextCap)
+	mask := uint64(nextCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		for pos := mixU64(old[i].key) & mask; ; pos = (pos + 1) & mask {
+			if !slots[pos].used {
+				slots[pos] = old[i]
+				break
+			}
+		}
+	}
+	t.slots = slots
+}
+
+func (t *verifyU64IndexTable) set(key uint64, idx uint32) {
+	if len(t.slots) == 0 {
+		t.grow(64)
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := mixU64(key) & mask; ; pos = (pos + 1) & mask {
+		s := &t.slots[pos]
+		if !s.used {
+			if (t.count+1)*2 > len(t.slots) {
+				t.grow(len(t.slots) * 2)
+				t.set(key, idx)
+				return
+			}
+			*s = verifyU64IndexSlot{key: key, idx: idx, used: true}
+			t.count++
+			return
+		}
+		if s.key == key {
+			s.idx = idx
+			return
+		}
+	}
+}
+
+func (t *verifyU64IndexTable) get(key uint64) (uint32, bool) {
+	if t.count == 0 {
+		return 0, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for pos := mixU64(key) & mask; ; pos = (pos + 1) & mask {
+		s := t.slots[pos]
+		if !s.used {
+			return 0, false
+		}
+		if s.key == key {
+			return s.idx, true
+		}
+	}
+}
+
 // verifyIndexState is the per-physical-index accumulator of one Verify run.
 type verifyIndexState struct {
 	name    string
 	unique  bool
-	buckets map[storeio.BucketID]*verifyIndexBucketDigest
+	buckets verifyBucketDigestTable
 	// broken is set when the structural walk of this index reported a finding;
 	// its postings are then incomplete and the cross-check is skipped.
 	broken bool
@@ -84,10 +350,10 @@ type verifyIndexCheck struct {
 	// live is the posting live map derived from the walked rows exactly as
 	// derivePrimaryLiveFromRouter derives it at Open: tile -> chunk-0 bits.
 	live   u32MaskTable
-	routes map[storeio.BucketID]storeio.SegmentedTabletRouterRoute
+	routes verifyBucketRouteTable
 	// unverifiable buckets had a row whose term could not be derived; their
 	// digests are not compared.
-	unverifiable map[storeio.BucketID]struct{}
+	unverifiable verifyBucketIDSet
 	// disabled stops the cross-check (the row side is incomplete); skipped
 	// says why.
 	disabled bool
@@ -147,8 +413,6 @@ func (w *verifyWalker) newIndexCheck() *verifyIndexCheck {
 	check := &verifyIndexCheck{
 		indexes:          compiled,
 		state:            make([]verifyIndexState, len(compiled)),
-		routes:           make(map[storeio.BucketID]storeio.SegmentedTabletRouterRoute),
-		unverifiable:     make(map[storeio.BucketID]struct{}),
 		maxDocumentBytes: uint64(w.root.MaxDocumentBytes),
 		seed0:            maphash.MakeSeed(),
 		seed1:            maphash.MakeSeed(),
@@ -167,7 +431,6 @@ func (w *verifyWalker) newIndexCheck() *verifyIndexCheck {
 	}
 	for id := range check.state {
 		check.state[id].name = fmt.Sprintf("%d (%s)", id, strings.Join(names[id], ","))
-		check.state[id].buckets = make(map[storeio.BucketID]*verifyIndexBucketDigest)
 	}
 	return check
 }
@@ -180,12 +443,7 @@ func (x *verifyIndexCheck) hash(term []byte, tile uint32, chunk uint8, bit uint8
 }
 
 func (x *verifyIndexCheck) bucketDigest(id int, bucket storeio.BucketID) *verifyIndexBucketDigest {
-	d := x.state[id].buckets[bucket]
-	if d == nil {
-		d = &verifyIndexBucketDigest{}
-		x.state[id].buckets[bucket] = d
-	}
-	return d
+	return x.state[id].buckets.getOrInsert(bucket)
 }
 
 // postingFinding emits one per-posting finding for index id under its cap.
@@ -310,7 +568,7 @@ func (x *verifyIndexCheck) observeLeaf(
 		x.disabled, x.skipped = true, "leaf above the posting slot limit"
 		return
 	}
-	x.routes[route.Bucket] = route
+	x.routes.set(route.Bucket, route)
 	var bucketLive [4]uint64
 	for rank := 0; rank < stripe.Len(); rank++ {
 		slot, ok := stripe.PostingSlot(rank)
@@ -368,7 +626,7 @@ func (x *verifyIndexCheck) unverifiableRow(
 	w.fail("index-row-term", route.Ref.Offset, route.Ref.LogicalID,
 		"row %q of bucket %d: cannot derive its index terms: %v",
 		key, route.Bucket, err)
-	x.unverifiable[route.Bucket] = struct{}{}
+	x.unverifiable.add(route.Bucket)
 }
 
 // liveLookup is the admission lookup OpenIndexTermLeaf checks postings against
@@ -505,7 +763,7 @@ func (x *verifyIndexCheck) uniqueDuplicate(
 func (x *verifyIndexCheck) rowKeyAt(w *verifyWalker, position uint64) string {
 	tile := uint32(position >> 6)
 	slot := uint8(tile&3)<<6 | uint8(position&63)
-	route, ok := x.routes[storeio.BucketID(tile>>2)]
+	route, ok := x.routes.get(storeio.BucketID(tile >> 2))
 	if !ok {
 		return fmt.Sprintf("<bucket %d slot %d>", tile>>2, slot)
 	}
@@ -538,21 +796,31 @@ func (x *verifyIndexCheck) openRoute(
 
 // verifyIndexExpectedRow is one row of a divergent bucket in the naming pass.
 type verifyIndexExpectedRow struct {
-	key     string
-	term    string
-	present bool
-	matched bool
+	position uint64
+	key      string
+	term     string
+	present  bool
+	matched  bool
 }
 
 type verifyIndexNamingPass struct {
-	selected map[storeio.BucketID]struct{}
-	expected map[uint64]*verifyIndexExpectedRow
+	selected     []storeio.BucketID // sorted
+	expectedRows []verifyIndexExpectedRow
+	expectedIdx  verifyU64IndexTable
 	// probe records, for a unique index, every live posting position of a
 	// term some selected row carries, to find the duplicate a missing posting
 	// let through.
 	probe      *bytemap.Table[uint32]
 	probeLists [][]uint64
 	named      int
+}
+
+func (p *verifyIndexNamingPass) expectedRow(position uint64) *verifyIndexExpectedRow {
+	idx, ok := p.expectedIdx.get(position)
+	if !ok {
+		return nil
+	}
+	return &p.expectedRows[idx]
 }
 
 func (p *verifyIndexNamingPass) observePosting(
@@ -568,10 +836,10 @@ func (p *verifyIndexNamingPass) observePosting(
 			p.probeLists[slot] = append(p.probeLists[slot], position)
 		}
 	}
-	if _, ok := p.selected[storeio.BucketID(tile>>2)]; !ok {
+	if _, ok := slices.BinarySearch(p.selected, storeio.BucketID(tile>>2)); !ok {
 		return
 	}
-	row := p.expected[position]
+	row := p.expectedRow(position)
 	if row == nil {
 		return
 	}
@@ -603,12 +871,13 @@ func (x *verifyIndexCheck) finish(w *verifyWalker) {
 			continue
 		}
 		var divergent []storeio.BucketID
-		for bucket, d := range state.buckets {
-			if _, skip := x.unverifiable[bucket]; skip {
+		for i := range state.buckets.slots {
+			slot := &state.buckets.slots[i]
+			if !slot.used || x.unverifiable.has(slot.key) {
 				continue
 			}
-			if d.rows != d.index {
-				divergent = append(divergent, bucket)
+			if slot.val.rows != slot.val.index {
+				divergent = append(divergent, slot.key)
 			}
 		}
 		slices.Sort(divergent)
@@ -633,16 +902,14 @@ func (x *verifyIndexCheck) nameDivergent(
 ) {
 	state := &x.state[id]
 	pass := &verifyIndexNamingPass{
-		selected: make(map[storeio.BucketID]struct{}, len(divergent)),
-		expected: make(map[uint64]*verifyIndexExpectedRow),
+		selected: divergent,
 	}
 	if state.unique {
 		pass.probe = bytemap.NewTable[uint32](0)
 	}
 	exact := x.indexes[id]
 	for _, bucket := range divergent {
-		pass.selected[bucket] = struct{}{}
-		route := x.routes[bucket]
+		route, _ := x.routes.get(bucket)
 		stripe, ok := x.openRoute(w, route)
 		if !ok {
 			continue
@@ -653,7 +920,9 @@ func (x *verifyIndexCheck) nameDivergent(
 				continue
 			}
 			key, _ := stripe.AppendKey(nil, rank)
-			row := &verifyIndexExpectedRow{key: string(key)}
+			tile := uint32(bucket)<<2 | uint32(slot>>6)
+			position := uint64(tile)<<6 | uint64(slot&63)
+			row := verifyIndexExpectedRow{position: position, key: string(key)}
 			raw, err := x.rowDocument(w, &stripe, rank)
 			if err == nil {
 				term, present, termErr := appendPrimaryExactDocumentTerm(
@@ -669,8 +938,12 @@ func (x *verifyIndexCheck) nameDivergent(
 					}
 				}
 			}
-			tile := uint32(bucket)<<2 | uint32(slot>>6)
-			pass.expected[uint64(tile)<<6|uint64(slot&63)] = row
+			if idx, exists := pass.expectedIdx.get(position); exists {
+				pass.expectedRows[idx] = row
+			} else {
+				pass.expectedIdx.set(position, uint32(len(pass.expectedRows)))
+				pass.expectedRows = append(pass.expectedRows, row)
+			}
 		}
 	}
 	if state.leafCount != 0 {
@@ -681,13 +954,13 @@ func (x *verifyIndexCheck) nameDivergent(
 		w.quiet = false
 		x.pass = nil
 	}
-	positions := make([]uint64, 0, len(pass.expected))
-	for position := range pass.expected {
-		positions = append(positions, position)
+	positions := make([]uint64, len(pass.expectedRows))
+	for i := range pass.expectedRows {
+		positions[i] = pass.expectedRows[i].position
 	}
 	slices.Sort(positions)
 	for _, position := range positions {
-		row := pass.expected[position]
+		row := pass.expectedRow(position)
 		if !row.present || row.matched {
 			continue
 		}
@@ -709,7 +982,7 @@ func (x *verifyIndexCheck) nameDivergent(
 			if other == position {
 				continue
 			}
-			if peer := pass.expected[other]; peer != nil &&
+			if peer := pass.expectedRow(other); peer != nil &&
 				(!peer.present || peer.term != row.term) {
 				continue // a stale posting, already named
 			}
@@ -723,7 +996,7 @@ func (x *verifyIndexCheck) nameDivergent(
 		// Two selected rows sharing a unique term while both lack postings.
 		seen := bytemap.NewTable[uint64](0)
 		for _, position := range positions {
-			row := pass.expected[position]
+			row := pass.expectedRow(position)
 			if !row.present || row.matched {
 				continue
 			}
@@ -735,7 +1008,7 @@ func (x *verifyIndexCheck) nameDivergent(
 			}
 			if firstPos, ok := seen.GetString(row.term); ok {
 				x.postingFinding(w, id, "index-unique-duplicate",
-					"term %q is carried by rows %q and %q", row.term, pass.expected[firstPos].key, row.key)
+					"term %q is carried by rows %q and %q", row.term, pass.expectedRow(firstPos).key, row.key)
 				continue
 			}
 			seen.PutString(row.term, position)
