@@ -54,23 +54,45 @@ func main() {
 		Auth:                pgwire.Trust(),
 		Database:            "bench",
 		DefaultTypedResults: true,
+		UseIOUringReactor:   true,
+		PinReactorCores:     true,
 	})
 	if err != nil {
 		_ = db.Close()
 		fmt.Fprintf(os.Stderr, "vibesrv: pgwire.NewServer: %v\n", err)
 		os.Exit(1)
 	}
-	ln, err := net.Listen("tcp", *addr)
+	var tcpLns []net.Listener
+	if _, port, splitErr := net.SplitHostPort(*addr); splitErr == nil && port != "0" {
+		if shards := srv.ReactorShardCount(); shards > 0 {
+			tcpLns, err = pgwire.ListenReusePort("tcp", *addr, shards)
+			if err != nil {
+				tcpLns = nil
+			}
+		}
+	}
+	if len(tcpLns) == 0 {
+		var ln net.Listener
+		ln, err = net.Listen("tcp", *addr)
+		if err == nil {
+			tcpLns = []net.Listener{ln}
+		}
+	}
 	if err != nil {
 		_ = srv.Close()
 		_ = db.Close()
 		fmt.Fprintf(os.Stderr, "vibesrv: listen: %v\n", err)
 		os.Exit(1)
 	}
+	closeTCPLns := func() {
+		for _, ln := range tcpLns {
+			_ = ln.Close()
+		}
+	}
 	var unixLn net.Listener
 	if *unixSock != "" {
 		if err := os.MkdirAll(filepath.Dir(*unixSock), 0o700); err != nil {
-			_ = ln.Close()
+			closeTCPLns()
 			_ = srv.Close()
 			_ = db.Close()
 			fmt.Fprintf(os.Stderr, "vibesrv: unix sock dir: %v\n", err)
@@ -79,7 +101,7 @@ func main() {
 		_ = os.Remove(*unixSock)
 		unixLn, err = net.Listen("unix", *unixSock)
 		if err != nil {
-			_ = ln.Close()
+			closeTCPLns()
 			_ = srv.Close()
 			_ = db.Close()
 			fmt.Fprintf(os.Stderr, "vibesrv: unix listen: %v\n", err)
@@ -105,7 +127,7 @@ func main() {
 	go func() {
 		<-sigCh
 		_ = srv.Close()
-		_ = ln.Close()
+		closeTCPLns()
 		if unixLn != nil {
 			_ = unixLn.Close()
 		}
@@ -118,7 +140,11 @@ func main() {
 			_ = srv.Serve(unixLn)
 		}()
 	}
-	_ = srv.Serve(ln)
+	if len(tcpLns) > 1 {
+		_ = srv.ServeListeners(tcpLns)
+	} else {
+		_ = srv.Serve(tcpLns[0])
+	}
 	wg.Wait()
 	_ = db.Close()
 }

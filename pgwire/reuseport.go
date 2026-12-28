@@ -6,24 +6,51 @@ import (
 	"sync"
 )
 
-// ListenAndServeReusePort binds one listener per reactor shard (or GOMAXPROCS
-// when reactors are unavailable) via ListenReusePort, accepts on each listener
-// on its own goroutine, and hands admitted connections to the matching reactor
-// shard with affinity.
-//
-// It integrates with BeginDrain and Close identically to Serve, closing all
-// listeners and returning ErrServerDraining or ErrServerClosed accordingly.
-func (s *Server) ListenAndServeReusePort(network, addr string) error {
-	shards := 0
-	if s.reactors != nil {
-		shards = s.reactors.shardCount()
+// ReactorShardCount returns the number of active reactor shards owned by s,
+// or 0 when reactors are disabled or unavailable.
+func (s *Server) ReactorShardCount() int {
+	if s == nil || s.reactors == nil {
+		return 0
 	}
+	return s.reactors.shardCount()
+}
+
+// ListenAndServeReusePort binds one listener per reactor shard (or GOMAXPROCS
+// when reactors are unavailable) via ListenReusePort and serves them via
+// ServeListeners.
+func (s *Server) ListenAndServeReusePort(network, addr string) error {
+	shards := s.ReactorShardCount()
 	if shards <= 0 {
 		shards = max(runtime.GOMAXPROCS(0), 1)
 	}
 	lns, err := ListenReusePort(network, addr, shards)
 	if err != nil {
 		return err
+	}
+	return s.ServeListeners(lns)
+}
+
+// ServeListeners accepts connections on each listener in lns on its own
+// goroutine. When multiple listeners are supplied (such as from
+// ListenReusePort), admitted connections are handed to the matching reactor
+// shard with affinity; a single listener uses round-robin handoff.
+//
+// It takes ownership of all listeners and integrates with BeginDrain and Close
+// identically to Serve, closing all listeners and returning ErrServerDraining
+// or ErrServerClosed accordingly.
+func (s *Server) ServeListeners(lns []net.Listener) error {
+	if len(lns) == 0 {
+		return errNilListener
+	}
+	for _, ln := range lns {
+		if ln == nil {
+			for _, open := range lns {
+				if open != nil {
+					_ = open.Close()
+				}
+			}
+			return errNilListener
+		}
 	}
 	for i, ln := range lns {
 		if !s.addListener(ln) {
@@ -57,9 +84,14 @@ func (s *Server) ListenAndServeReusePort(network, addr string) error {
 			}
 		})
 	}
+	useAffinity := len(lns) > 1
 	wg.Add(len(lns))
 	for i, ln := range lns {
-		go func(shardIdx int, listener net.Listener) {
+		shardIdx := -1
+		if useAffinity {
+			shardIdx = i
+		}
+		go func(shard int, listener net.Listener) {
 			defer wg.Done()
 			defer s.removeListener(listener)
 			for {
@@ -80,9 +112,9 @@ func (s *Server) ListenAndServeReusePort(network, addr string) error {
 					_ = conn.Close()
 					continue
 				}
-				go s.serveAdmittedConnectionShard(conn, shardIdx)
+				go s.serveAdmittedConnectionShard(conn, shard)
 			}
-		}(i, ln)
+		}(shardIdx, ln)
 	}
 	wg.Wait()
 	switch s.lifecycleState() {
