@@ -432,6 +432,19 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		return shimColumn{name: "current_schema", value: cellVal("public"), typ: typeText}, true
 	case eqUpperASCII(word, "PG_BACKEND_PID"):
 		return shimColumn{name: "pg_backend_pid", value: cellVal(strconv.Itoa(int(fn.pid))), typ: typeInt8}, true
+	case eqUpperASCII(word, "PG_NOTIFICATION_QUEUE_USAGE"):
+		srv := fn.server
+		return shimColumn{
+			name: "pg_notification_queue_usage",
+			typ:  typeFloat8,
+			eval: func() catalogCell {
+				var usage float64
+				if srv != nil && srv.notifyHub != nil {
+					usage = srv.notifyHub.queueUsage()
+				}
+				return cellVal(strconv.FormatFloat(usage, 'g', -1, 64))
+			},
+		}, true
 	case eqUpperASCII(word, "PG_STAT_STATEMENTS_RESET"):
 		srv := fn.server
 		return shimColumn{

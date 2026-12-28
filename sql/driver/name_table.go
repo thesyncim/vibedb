@@ -45,10 +45,15 @@ func (t *nameTable[V]) slot(name string) int {
 		if i, ok := t.index.GetString(name); ok {
 			return int(i)
 		}
-		return -1
+	} else {
+		for i := range t.entries {
+			if t.entries[i].name == name {
+				return i
+			}
+		}
 	}
 	for i := range t.entries {
-		if t.entries[i].name == name {
+		if eqFoldASCII(t.entries[i].name, name) {
 			return i
 		}
 	}
@@ -97,7 +102,7 @@ func (t *nameTable[V]) remove(name string) {
 	}
 	last := len(t.entries) - 1
 	if t.index != nil {
-		t.index.DeleteString(name)
+		t.index.DeleteString(t.entries[i].name)
 		if i != last {
 			t.index.PutString(t.entries[last].name, uint32(i))
 		}

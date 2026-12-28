@@ -242,6 +242,22 @@ func (p *Parser) parseGroupingElement() (sets []groupingSet, isExt bool, err err
 		if err := p.expect(tokRParen, "')' after grouping element"); err != nil {
 			return nil, true, err
 		}
+		if len(keys) == 1 && scalarContinues(p.tok) {
+			left := keys[0].scalar
+			if left == nil && keys[0].path != nil {
+				left = p.scalarFromColumn(ResultColumn{Path: keys[0].path, Pos: pos})
+			}
+			if left != nil {
+				expr, err := p.continueScalarExpression(left, scalarSelect)
+				if err != nil {
+					return nil, false, err
+				}
+				if _, hasAgg := expr.dependencyKinds(); hasAgg {
+					return nil, false, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+				}
+				return []groupingSet{{keys: []groupingKey{{scalar: expr}}}}, false, nil
+			}
+		}
 		return []groupingSet{{keys: keys}}, true, nil
 	}
 	k, err := p.parseSingleGroupKey()

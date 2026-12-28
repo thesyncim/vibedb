@@ -372,6 +372,38 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 	// argument's path, which points inside SUM(...) rather than at the SUM the
 	// author has to change.
 	leafPos := p.tok.pos
+	if p.tok.kind == tokIdent && (equalFoldASCII(p.tok.text, "booleq") || equalFoldASCII(p.tok.text, "boolne")) {
+		peek := p.lx
+		if peek.next().kind == tokLParen {
+			cmpOp := OpEq
+			if equalFoldASCII(p.tok.text, "boolne") {
+				cmpOp = OpNe
+			}
+			p.advance() // booleq/boolne
+			p.advance() // '('
+			scalarCtx := scalarContextForPredicate(ctx)
+			left, err := p.parseScalarExpression(scalarCtx)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokComma, "',' in "+string(cmpOp)); err != nil {
+				return nil, err
+			}
+			right, err := p.parseScalarExpression(scalarCtx)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+				return nil, err
+			}
+			e := p.exprs.one()
+			*e = Expr{
+				Kind: ExprScalarCompare, Op: cmpOp, Column: -1,
+				ScalarLeft: left, ScalarRight: right, Pos: leafPos,
+			}
+			return e, nil
+		}
+	}
 	agg := AggNone
 	var path *PathExpr
 	// SCORE() enters scalar parsing only with its parentheses: a bare score
@@ -699,6 +731,18 @@ func (p *Parser) parseLeafTail(
 	}
 	pathComparison := ctx == ctxWhere || ctx == ctxJoin || p.inCaseTruth() ||
 		p.correlation != nil && p.correlation.capture != nil
+	if ctx == ctxHaving {
+		saveTok, saveLx := p.tok, p.lx
+		if _, _, state := p.tryAggregate(); state == aggCall {
+			p.tok, p.lx = saveTok, saveLx
+			right, err := p.parseScalarExpression(scalarHaving)
+			if err != nil {
+				return nil, err
+			}
+			return p.compareLeafScalarRight(scalarHaving, agg, path, op, pos, operatorPos, right, false)
+		}
+		p.tok, p.lx = saveTok, saveLx
+	}
 	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		scalarCtx := scalarContextForPredicate(ctx)
 		right, err := p.parseBuiltinScalarFunc(fnName, scalarCtx)

@@ -680,6 +680,7 @@ func (p *Parser) parseStatement() error {
 		}
 		p.out.Where = where
 	}
+	groupPendingStart := len(p.pending)
 	if err := p.parseGroupBy(); err != nil {
 		return err
 	}
@@ -715,8 +716,25 @@ func (p *Parser) parseStatement() error {
 	if err := p.parseWindowClause(); err != nil {
 		return err
 	}
+	orderPendingStart := len(p.pending)
 	if err := p.parseOrderBy(true); err != nil {
 		return err
+	}
+	orderPendingEnd := len(p.pending)
+	if orderPendingEnd > orderPendingStart && orderPendingStart > groupPendingStart {
+		// Resolve ORDER BY paths before GROUP BY and HAVING, matching
+		// PostgreSQL analyze.c so an ambiguous column appearing in both
+		// clauses reports the ORDER BY source position.
+		reversePending := func(s []pendingPath) {
+			for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+				s[i], s[j] = s[j], s[i]
+			}
+		}
+		seg := p.pending[groupPendingStart:orderPendingEnd]
+		orderLen := orderPendingEnd - orderPendingStart
+		reversePending(seg)
+		reversePending(seg[:orderLen])
+		reversePending(seg[orderLen:])
 	}
 	if err := p.parseLimitOffset(); err != nil {
 		return err

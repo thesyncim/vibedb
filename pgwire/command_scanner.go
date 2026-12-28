@@ -37,6 +37,33 @@ func indexByteCancelable(src string, needle byte, check func() error) (int, erro
 	return -1, nil
 }
 
+func skipBlockCommentCancelable(src string, start int, check func() error) (int, bool, error) {
+	depth := 1
+	i := start + 2
+	next := 0
+	for i+1 < len(src) {
+		if err := cancellationAt(check, i, &next); err != nil {
+			return 0, false, err
+		}
+		c := src[i]
+		if c == '/' && src[i+1] == '*' {
+			depth++
+			i += 2
+			continue
+		}
+		if c == '*' && src[i+1] == '/' {
+			depth--
+			i += 2
+			if depth == 0 {
+				return i, true, nil
+			}
+			continue
+		}
+		i++
+	}
+	return len(src), false, nil
+}
+
 func indexStringCancelable(src, needle string, check func() error) (int, error) {
 	if check == nil {
 		return strings.Index(src, needle), nil
@@ -173,16 +200,14 @@ func (s *scanner) skip() {
 				s.pos += i + 1
 			}
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			i, err := indexStringCancelable(s.src[s.pos+2:], "*/", s.check)
+			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return
 			}
-			if i < 0 {
-				s.pos = len(s.src)
+			s.pos = end
+			if !ok {
 				s.malformed = true
-			} else {
-				s.pos += i + 4
 			}
 		default:
 			return
@@ -357,17 +382,15 @@ func (s *scanner) rest() (string, bool) {
 				s.pos += i + 1
 			}
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
-			i, err := indexStringCancelable(s.src[s.pos+2:], "*/", s.check)
+			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return "", false
 			}
-			if i < 0 {
-				s.pos = len(s.src)
+			s.pos = end
+			if !ok {
 				s.malformed = true
 				return "", false
-			} else {
-				s.pos += i + 4
 			}
 		case c == ';':
 			s.pos++
@@ -511,15 +534,11 @@ func (s *statementIterator) next() (string, bool, error) {
 				}
 			case '/':
 				if i+1 < len(s.src) && s.src[i+1] == '*' {
-					n, err := indexStringCancelable(s.src[i+2:], "*/", s.check)
+					end, _, err := skipBlockCommentCancelable(s.src, i, s.check)
 					if err != nil {
 						return "", false, err
 					}
-					if n < 0 {
-						i = len(s.src)
-					} else {
-						i += n + 4
-					}
+					i = end
 				} else {
 					i++
 				}
@@ -709,15 +728,11 @@ func rewriteNumberedParameters(
 			i++
 		case '/':
 			if i+1 < len(src) && src[i+1] == '*' {
-				n, err := indexStringCancelable(src[i+2:], "*/", check)
+				end, _, err := skipBlockCommentCancelable(src, i, check)
 				if err != nil {
 					return "", nil, 0, err
 				}
-				if n < 0 {
-					i = len(src)
-				} else {
-					i += n + 4
-				}
+				i = end
 				continue
 			}
 			i++

@@ -44,6 +44,10 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 	}
 	t := col.SQLType
 	switch len(t) {
+	case 3:
+		if eqFoldASCIIUpper(t, "OID") {
+			return typeInt8, true
+		}
 	case 4:
 		switch {
 		case eqFoldASCIIUpper(t, "DATE"):
@@ -84,6 +88,9 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 	}
 	if sqldriver.ColumnSQLType(col) == sqlast.SQLTypeNumeric {
 		return typeNumeric, true // NUMERIC(p,s)
+	}
+	if len(t) >= 9 && eqFoldASCIIUpper(t[:7], "BPCHAR(") && t[len(t)-1] == ')' {
+		return typeBPChar, true
 	}
 	return nativeColumnTypeForJSONType(col.Types)
 }
@@ -550,6 +557,10 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	}
 	t := col.SQLType
 	switch len(t) {
+	case 3:
+		if eqFoldASCIIUpper(t, "OID") {
+			return oidInt8
+		}
 	case 4:
 		switch {
 		case eqFoldASCIIUpper(t, "JSON"):

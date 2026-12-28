@@ -1,5 +1,9 @@
 package sql
 
+import (
+	"github.com/thesyncim/vibedb/internal/textscan"
+)
+
 // builtinScalarFuncName recognizes standard PostgreSQL scalar function names
 // with zero allocations. A match is only parsed as a function call when
 // immediately followed by '(', so bare field names like "length", "left",
@@ -546,6 +550,14 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 				return nil, p.errHere("a scalar function accepts at most 1024 arguments")
 			}
 			// Support PostgreSQL EXTRACT(field FROM expr) syntax.
+			if name == "md5" && len(state.arguments) == start {
+				if arg, ok, err := p.tryParseMD5ByteaArg(); err != nil {
+					return nil, err
+				} else if ok {
+					state.arguments = append(state.arguments, arg)
+					break
+				}
+			}
 			if name == "extract" && len(state.arguments) == start && p.tok.kind == tokIdent {
 				fieldTok := p.tok
 				p.advance()
@@ -649,6 +661,117 @@ func (p *Parser) parseSQLValueFuncPrecision(name string, head token) (*ScalarExp
 	node.Whens = p.scalarState().whenRuns.allocDirty(1)
 	node.Whens[0] = ScalarWhen{Result: lit, Pos: lit.Pos}
 	return node, nil
+}
+
+// tryParseMD5ByteaArg accepts md5('<literal>'::bytea) and
+// md5(CAST('<literal>' AS bytea)) by decoding the PostgreSQL bytea literal
+// directly to raw bytes for md5(). All other ::bytea casts remain rejected
+// outside md5() until full bytea expression typing is wired through query/.
+func (p *Parser) tryParseMD5ByteaArg() (*ScalarExpr, bool, error) {
+	if p.tok.kind != tokString {
+		return nil, false, nil
+	}
+	saveTok, saveLx := p.tok, p.lx
+	lit := p.tok
+	peek := p.lx
+	t1 := peek.next()
+	if t1.kind != tokDoubleColon {
+		return nil, false, nil
+	}
+	t2 := peek.next()
+	if t2.kind == tokIdent && equalFoldASCII(t2.text, "pg_catalog") {
+		if peek.next().kind != tokDot {
+			return nil, false, nil
+		}
+		t2 = peek.next()
+	}
+	if t2.kind != tokIdent || !equalFoldASCII(t2.text, "bytea") {
+		return nil, false, nil
+	}
+	t3 := peek.next()
+	if t3.kind != tokRParen {
+		p.tok, p.lx = saveTok, saveLx
+		return nil, false, nil
+	}
+	raw := p.internToken(lit)
+	decoded, ok := decodePGByteaLiteral(raw)
+	if !ok {
+		return nil, false, newInvalidTextRepresentationError(
+			p.lx.src, lit.pos, "bytea",
+			"invalid input syntax for type bytea",
+		)
+	}
+	// Advance past literal, ::, [pg_catalog.], bytea.
+	p.advance() // literal
+	p.advance() // ::
+	if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog") {
+		p.advance()
+		p.advance()
+	}
+	p.advance() // bytea
+	node := p.newScalar(ScalarLiteral, lit.pos)
+	node.Value = Operand{Kind: OperandString, Text: decoded, Pos: lit.pos}
+	return node, true, nil
+}
+
+// decodePGByteaLiteral decodes PostgreSQL hex (\x...) or escape-format bytea
+// literal text to raw bytes, matching PG byteain semantics.
+func decodePGByteaLiteral(s string) (string, bool) {
+	if len(s) >= 2 && s[0] == '\\' && s[1] == 'x' {
+		src := s[2:]
+		buf := make([]byte, 0, len(src)/2)
+		for i := 0; i < len(src); {
+			c := src[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				i++
+				continue
+			}
+			hi := textscan.HexDigit(c)
+			if hi > 15 || i+1 >= len(src) {
+				return "", false
+			}
+			lo := textscan.HexDigit(src[i+1])
+			if lo > 15 {
+				return "", false
+			}
+			buf = append(buf, (hi<<4)|lo)
+			i += 2
+		}
+		return string(buf), true
+	}
+	var buf []byte
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			if buf != nil {
+				buf = append(buf, s[i])
+			}
+			i++
+			continue
+		}
+		if buf == nil {
+			buf = make([]byte, i, len(s))
+			copy(buf, s[:i])
+		}
+		i++
+		if i >= len(s) {
+			return "", false
+		}
+		if s[i] == '\\' {
+			buf = append(buf, '\\')
+			i++
+			continue
+		}
+		if len(s)-i < 3 || s[i]-'0' > 3 || s[i+1]-'0' > 7 || s[i+2]-'0' > 7 {
+			return "", false
+		}
+		b := (s[i]-'0')<<6 | (s[i+1]-'0')<<3 | (s[i+2] - '0')
+		buf = append(buf, b)
+		i += 3
+	}
+	if buf == nil {
+		return s, true
+	}
+	return string(buf), true
 }
 
 func isDecimalDigits(s string) bool {

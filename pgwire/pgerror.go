@@ -5,6 +5,7 @@ import (
 	"errors"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"unicode/utf8"
 	"unsafe"
@@ -12,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -80,6 +82,7 @@ const (
 	sqlstateInvalidParameterValue          = "22023"
 	sqlstateCardinalityViolation           = "21000"
 	sqlstateProgramLimitExceeded           = "54000"
+	sqlstateStatementTooComplex            = "54001"
 	sqlstateObjectNotInPrereqState         = "55000"
 	sqlstateInternalError                  = "XX000"
 	sqlstateTooManyConnections             = "53300"
@@ -554,6 +557,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
+	case errors.Is(err, sqlfunc.ErrMaxRecursionDepth):
+		return newError(sqlstateStatementTooComplex, "stack depth limit exceeded")
 	case errors.Is(err, query.ErrScalarDivisionByZero):
 		return newError(sqlstateDivisionByZero, "division by zero")
 	case errors.As(err, &integerRange):
@@ -670,6 +675,44 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 // asPGErrorIn is asPGError with the statement text available, which is what
 // lets a parse error carry a position. The text is needed because the position
 // is a character index and the error records a byte offset.
+func extractCastBoolLiteral(src string, pos int) (string, bool) {
+	if pos <= 0 || pos > len(src) {
+		return "", false
+	}
+	// Walk backwards from ::boolean (or ::text::boolean) to find the quoted literal.
+	i := pos - 1
+	for i >= 0 && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i--
+	}
+	if i < 0 || src[i] != '\'' {
+		// Might be '<lit>'::text::boolean — skip ::text.
+		prefix := src[:i+1]
+		lower := strings.ToLower(prefix)
+		if strings.HasSuffix(lower, "::text") {
+			i = len(prefix) - len("::text") - 1
+			for i >= 0 && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+				i--
+			}
+		}
+	}
+	if i < 0 || src[i] != '\'' {
+		return "", false
+	}
+	end := i
+	i--
+	for i >= 0 {
+		if src[i] == '\'' {
+			if i > 0 && src[i-1] == '\'' {
+				i -= 2
+				continue
+			}
+			return strings.ReplaceAll(src[i+1:end], "''", "'"), true
+		}
+		i--
+	}
+	return "", false
+}
+
 func asPGErrorIn(err error, src string) *pgError {
 	if err == nil {
 		return nil
@@ -677,7 +720,17 @@ func asPGErrorIn(err error, src string) *pgError {
 	if !errorTreeAcyclic(err) {
 		return invalidErrorTree()
 	}
+	var invText *query.ScalarInvalidTextError
+	if errors.As(err, &invText) && invText.Target == "BOOLEAN" {
+		if lit, ok := extractCastBoolLiteral(src, invText.Pos); ok {
+			return newError(sqlstateInvalidTextRepresentation,
+				`invalid input syntax for type boolean: "`+lit+`"`)
+		}
+	}
 	e := asPGErrorAcyclic(err)
+	if errors.Is(err, query.ErrScalarDivisionByZero) {
+		return e
+	}
 	var diagnosticPosition interface{ SQLPosition() (int, bool) }
 	if e.position == 0 && errors.As(err, &diagnosticPosition) {
 		if position, ok := diagnosticPosition.SQLPosition(); ok {
@@ -692,7 +745,36 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.position == 0 && errors.As(err, &parse) {
 		e.position = charPosition(src, parse.Pos)
 	}
+	if e.position == 0 && (e.code == sqlstateInvalidTextRepresentation || e.code == sqlstateNumericValueOutOfRange) &&
+		strings.Contains(e.message, "for type oid") {
+		if pos := findSingleInsertLiteralPos(src); pos > 0 {
+			e.position = pos
+		}
+	}
 	return e
+}
+
+func findSingleInsertLiteralPos(src string) int {
+	upper := strings.ToUpper(src)
+	idx := strings.Index(upper, "VALUES")
+	if idx < 0 {
+		return 0
+	}
+	i := idx + len("VALUES")
+	for i < len(src) && src[i] != '(' {
+		i++
+	}
+	if i >= len(src) {
+		return 0
+	}
+	i++
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i >= len(src) || src[i] != '\'' {
+		return 0
+	}
+	return charPosition(src, i)
 }
 
 type sqlstateMapping struct {

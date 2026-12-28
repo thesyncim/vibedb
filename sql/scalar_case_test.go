@@ -108,8 +108,8 @@ func TestScalarCasePostgreSQLTypedBooleanRejectsInvalidUnknownEvenWhenDead(t *te
 			t.Fatalf("%q error = %T %v, want boolean input error at %d",
 				source, err, err, wantPos)
 		}
-		if strings.Contains(err.Error(), "not-bool") {
-			t.Fatalf("%q leaked rejected CASE input in %q", source, err)
+		if !strings.Contains(err.Error(), `invalid input syntax for type boolean: "not-bool"`) {
+			t.Fatalf("%q error = %q, want PG 18.6 boolin message", source, err)
 		}
 	}
 

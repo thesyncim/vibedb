@@ -49,8 +49,12 @@ func TestScalarSQLStateMappingAndUTF8Position(t *testing.T) {
 	}
 	for _, test := range tests {
 		got := asPGErrorIn(test.err, "éé+")
-		if got.code != test.code || got.position != 3 {
-			t.Fatalf("%T => code=%s position=%d, want %s/3", test.err, got.code, got.position, test.code)
+		wantPos := 3
+		if test.code == sqlstateDivisionByZero {
+			wantPos = 0 // PostgreSQL emits no source position for division by zero.
+		}
+		if got.code != test.code || got.position != wantPos {
+			t.Fatalf("%T => code=%s position=%d, want %s/%d", test.err, got.code, got.position, test.code, wantPos)
 		}
 	}
 }
@@ -88,8 +92,8 @@ func TestScalarSimpleExtendedRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 		t.Fatalf("type-error position = %q, want 12", fields['P'])
 	}
 	fields = expectError(t, c.query(`SELECT id / 0 FROM users`), sqlstateDivisionByZero)
-	if fields['P'] != "11" {
-		t.Fatalf("division position = %q, want 11", fields['P'])
+	if fields['P'] != "" {
+		t.Fatalf("division position = %q, want empty", fields['P'])
 	}
 
 	messages = c.query(`SELECT id + 1 FROM users WHERE id = 1`)

@@ -196,12 +196,18 @@ func TestRowDescriptionTableOIDAndAttrNumSimpleAndTyped(t *testing.T) {
 			assertRowDescOrigin(t, desc, 2, "order_id", ordersOID, attrs["orders"]["id"])
 			assertRowDescOrigin(t, desc, 3, "total", ordersOID, attrs["orders"]["total"])
 
-			// Mixed whole-row wildcard + qualified column across JOIN.
+			// Mixed wildcard + qualified column across JOIN expands declared columns per PostgreSQL.
 			mixMsgs := c.query(`SELECT u.*, o.total FROM users u JOIN orders o ON u.id = o.user_id`)
 			requireWireOK(t, mixMsgs)
 			mixDesc := decodeRowDescription(t, find(t, mixMsgs, msgRowDescription).body)
-			assertRowDescOrigin(t, mixDesc, 0, "*", usersOID, 0)
-			assertRowDescOrigin(t, mixDesc, 1, "total", ordersOID, attrs["orders"]["total"])
+			if len(mixDesc) != 5 {
+				t.Fatalf("mixed JOIN columns = %+v, want 5", mixDesc)
+			}
+			assertRowDescOrigin(t, mixDesc, 0, "id", usersOID, attrs["users"]["id"])
+			assertRowDescOrigin(t, mixDesc, 1, "name", usersOID, attrs["users"]["name"])
+			assertRowDescOrigin(t, mixDesc, 2, "age", usersOID, attrs["users"]["age"])
+			assertRowDescOrigin(t, mixDesc, 3, "email", usersOID, attrs["users"]["email"])
+			assertRowDescOrigin(t, mixDesc, 4, "o.total", ordersOID, attrs["orders"]["total"])
 		})
 
 		t.Run(label+"/computed_expressions_stay_zero", func(t *testing.T) {

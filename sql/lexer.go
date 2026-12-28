@@ -375,25 +375,29 @@ func (lx *lexer) lexEscapeString() token {
 func (lx *lexer) skipBlockComment() (token, bool) {
 	start := lx.pos
 	lx.pos += 2
-	if lx.cancel == nil {
-		if j := strings.Index(lx.src[lx.pos:], "*/"); j >= 0 {
-			lx.pos += j + 2
-			return token{}, true
-		}
-		lx.pos = len(lx.src)
-		return errorToken(start, "unterminated block comment"), false
-	}
-	for lx.pos+1 < len(lx.src) {
-		if lx.cancelAtByte() {
+	depth := 1
+	src := lx.src
+	for lx.pos+1 < len(src) {
+		if lx.cancel != nil && lx.cancelAtByte() {
 			return lx.canceledToken(), false
 		}
-		if lx.src[lx.pos] == '*' && lx.src[lx.pos+1] == '/' {
+		c := src[lx.pos]
+		if c == '/' && src[lx.pos+1] == '*' {
+			depth++
 			lx.pos += 2
-			return token{}, true
+			continue
+		}
+		if c == '*' && src[lx.pos+1] == '/' {
+			depth--
+			lx.pos += 2
+			if depth == 0 {
+				return token{}, true
+			}
+			continue
 		}
 		lx.pos++
 	}
-	lx.pos = len(lx.src)
+	lx.pos = len(src)
 	return errorToken(start, "unterminated block comment"), false
 }
 

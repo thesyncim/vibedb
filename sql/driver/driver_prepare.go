@@ -242,6 +242,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		return nil, err
 	}
 	if tree.Kind.IsQuery() {
+		foldDegenerateConstHaving(tree.Select)
 		err = c.prepareQueryStmt(ctx, src, tree, s, queryParameterTypes, reusable)
 	} else {
 		err = c.prepareMutationStmt(ctx, src, tree, s, queryParameterTypes, reusable)

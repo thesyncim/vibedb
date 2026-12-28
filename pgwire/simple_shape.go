@@ -84,6 +84,7 @@ func (p *simpleShape) scan(text string) bool {
 	// A number that is an item of ORDER BY or GROUP BY is a column of the
 	// output. by is one more than how deep in parentheses such a list is.
 	depth, by, item := 0, 0, false
+	lastWord := ""
 	for i := 0; i < len(text); {
 		c := text[i]
 		switch {
@@ -108,6 +109,11 @@ func (p *simpleShape) scan(text string) bool {
 		case c == '\'':
 			// A letter before it makes it an escape, bit or Unicode string.
 			if i > 0 && shapeWordByte(text[i-1]) {
+				return false
+			}
+			// A typed-string constant (e.g. bool 't', date '2026-01-01') cannot
+			// be rewritten to a positional parameter (`bool $1`).
+			if shapeWordByte(before) && isShapeTypedStringHead(lastWord) {
 				return false
 			}
 			end := i + 1
@@ -170,6 +176,7 @@ func (p *simpleShape) scan(text string) bool {
 			start := i
 			for i++; i < len(text) && shapeWordByte(text[i]); i++ {
 			}
+			lastWord = text[start:i]
 			if i == start+2 && text[start]|0x20 == 'b' && text[start+1]|0x20 == 'y' {
 				before, by, item = 'y', depth+1, true
 				continue
@@ -221,6 +228,35 @@ func startsShape(text string) bool {
 		if len(text) > len(word) && !shapeWordByte(text[len(word)]) && strings.EqualFold(text[:len(word)], word) {
 			return true
 		}
+	}
+	return false
+}
+
+func isShapeTypedStringHead(w string) bool {
+	switch len(w) {
+	case 3:
+		return strings.EqualFold(w, "int")
+	case 4:
+		return strings.EqualFold(w, "bool") || strings.EqualFold(w, "text") ||
+			strings.EqualFold(w, "date") || strings.EqualFold(w, "time") ||
+			strings.EqualFold(w, "char") || strings.EqualFold(w, "int2") ||
+			strings.EqualFold(w, "int4") || strings.EqualFold(w, "int8") ||
+			strings.EqualFold(w, "json")
+	case 5:
+		return strings.EqualFold(w, "jsonb")
+	case 6:
+		return strings.EqualFold(w, "bigint") || strings.EqualFold(w, "timetz") ||
+			strings.EqualFold(w, "bpchar")
+	case 7:
+		return strings.EqualFold(w, "boolean") || strings.EqualFold(w, "integer") ||
+			strings.EqualFold(w, "numeric") || strings.EqualFold(w, "decimal") ||
+			strings.EqualFold(w, "varchar")
+	case 8:
+		return strings.EqualFold(w, "smallint") || strings.EqualFold(w, "interval")
+	case 9:
+		return strings.EqualFold(w, "timestamp") || strings.EqualFold(w, "character")
+	case 11:
+		return strings.EqualFold(w, "timestamptz")
 	}
 	return false
 }

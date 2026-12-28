@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -32,8 +31,8 @@ func TestPostgreSQLTypedCaseCommonTypeWireMetadataErrorsAndRecovery(t *testing.T
 		if fields['P'] == "" {
 			t.Fatalf("%q omitted typed CASE input position", source)
 		}
-		if strings.Contains(fields['M'], "not-bool") {
-			t.Fatalf("%q leaked typed CASE input in %q", source, fields['M'])
+		if fields['M'] != `invalid input syntax for type boolean: "not-bool"` {
+			t.Fatalf("%q message = %q, want PG 18.6 boolin error", source, fields['M'])
 		}
 	}
 
@@ -59,7 +58,7 @@ func TestPostgreSQLTypedSimpleCaseSelectorCoercesUnknownWhenOnWire(t *testing.T)
 
 	source := `SELECT CASE BOOL 't' WHEN BOOL 't' THEN 1 WHEN 'not-bool' THEN 2 ELSE 0 END FROM users`
 	fields := expectError(t, c.query(source), sqlstateInvalidTextRepresentation)
-	if fields['P'] == "" || strings.Contains(fields['M'], "not-bool") {
+	if fields['P'] == "" || fields['M'] != `invalid input syntax for type boolean: "not-bool"` {
 		t.Fatalf("typed simple CASE error fields = %#v", fields)
 	}
 }

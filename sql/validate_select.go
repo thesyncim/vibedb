@@ -56,8 +56,10 @@ func (p *Parser) validate() error {
 			}
 		}
 	} else if hasAggregate && firstProjection >= 0 {
-		return p.errAt(p.out.Columns[firstProjection].Pos,
-			"a plain path cannot be selected alongside an aggregate without GROUP BY: the aggregate collapses every row into one, and the path has no single value there")
+		col := &p.out.Columns[firstProjection]
+		return p.errfAt(col.Pos,
+			"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+			p.ungroupedColumnName(col.Path))
 	}
 	if err := p.validateWindows(grouped, hasAggregate); err != nil {
 		return err
@@ -481,8 +483,8 @@ func (p *Parser) validateOrder(grouped, hasAggregate bool) error {
 			}
 			if !p.isGroupKey(term.Path) {
 				return p.errfAt(term.Pos,
-					"ORDER BY %q is not a GROUP BY key: grouped rows are ordered by their key",
-					term.Path.Spec())
+					"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+					p.ungroupedColumnName(term.Path))
 			}
 		}
 		return nil
@@ -508,15 +510,72 @@ func (p *Parser) validateOrder(grouped, hasAggregate bool) error {
 	return nil
 }
 
+func (p *Parser) ungroupedColumnName(path *PathExpr) string {
+	if path == nil {
+		return ""
+	}
+	spec := path.Spec()
+	if path.Source >= 0 && path.Source < len(p.out.From) {
+		rel := p.out.From[path.Source].Alias
+		if rel == "" {
+			rel = p.out.From[path.Source].Name
+		}
+		if rel != "" {
+			return rel + "." + spec
+		}
+	}
+	return spec
+}
+
 func (p *Parser) validateHaving(grouped, hasAggregate bool) error {
 	if p.out.Having == nil {
 		return nil
 	}
 	if !grouped && !hasAggregate {
-		return p.errAt(p.out.Having.Pos,
-			"HAVING requires GROUP BY or an aggregate: without one there are no groups to filter, and a per-row condition belongs in WHERE")
+		return p.bindHavingNoGroup(p.out.Having)
 	}
 	return p.bindHaving(p.out.Having)
+}
+
+func (p *Parser) bindHavingNoGroup(e *Expr) error {
+	if e.Subquery != nil || e.Kind == ExprExists {
+		return p.errAt(e.Pos, "subqueries are not supported in HAVING; put the uncorrelated condition in WHERE")
+	}
+	switch e.Kind {
+	case ExprAnd, ExprOr, ExprNot:
+		for _, kid := range e.Kids {
+			if err := p.bindHavingNoGroup(kid); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ExprScalarCompare, ExprScalarIsNull, ExprScalarTruth:
+		for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
+			if path := p.firstUngroupedScalarPath(sc); path != nil {
+				return p.errfAt(path.Pos,
+					"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+					p.ungroupedColumnName(path))
+			}
+		}
+		return nil
+	case ExprLike:
+		if e.ScalarLeft != nil || e.ScalarRight != nil {
+			for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
+				if path := p.firstUngroupedScalarPath(sc); path != nil {
+					return p.errfAt(path.Pos,
+						"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+						p.ungroupedColumnName(path))
+				}
+			}
+			return nil
+		}
+	}
+	if e.Path != nil {
+		return p.errfAt(e.Pos,
+			"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+			p.ungroupedColumnName(e.Path))
+	}
+	return nil
 }
 
 // bindHaving resolves a HAVING leaf to its selected output when available.

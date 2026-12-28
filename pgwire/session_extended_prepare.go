@@ -366,6 +366,12 @@ func (s *session) prepare(
 			p.tag = "SELECT 1"
 			return p, nil
 		}
+		if fixed, ok, err := parsePGInputErrorInfoCancelable(text, s.cancelCheck); err != nil {
+			return nil, s.backendError(err, text)
+		} else if ok {
+			p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
+			return p, nil
+		}
 		shim := shimFunctions{
 			session:     s,
 			database:    s.database,

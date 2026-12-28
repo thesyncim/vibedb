@@ -1,10 +1,14 @@
 package pgwire
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
+	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -23,6 +27,19 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		}
 		if handled, err := s.executeCopyToStdoutDirect(cmd); handled || err != nil {
 			return err
+		}
+		if lister, ok := s.sql.(interface {
+			Views(context.Context) ([]sqldriver.ViewInfo, error)
+		}); ok {
+			if views, vErr := lister.Views(ctx); vErr == nil {
+				for i := range views {
+					if strings.EqualFold(views[i].Name, cmd.table) {
+						return newError(sqlstateWrongObjectType,
+							fmt.Sprintf("cannot copy from view %q", cmd.table)).
+							withHint("Try the COPY (SELECT ...) TO variant.")
+					}
+				}
+			}
 		}
 	}
 	var selectSQL string
@@ -46,6 +63,14 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	defer rows.Close()
 
 	colNames := stmt.Columns()
+	var forceQuoteFlags []bool
+	if len(cmd.forceQuote) > 0 {
+		var fqErr error
+		forceQuoteFlags, fqErr = resolveCopyForceFlags(colNames, cmd.forceQuote)
+		if fqErr != nil {
+			return fqErr
+		}
+	}
 	var stackKinds [32]copyBinaryKind
 	var colKinds []copyBinaryKind
 	if len(colNames) <= len(stackKinds) {
@@ -144,7 +169,11 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 				if i > 0 {
 					buf = append(buf, delim)
 				}
-				buf, cellScratch = appendCopyCellExportFast(buf, cellScratch, rows.Cell(i), colKinds[i], cmd, safe)
+				if len(forceQuoteFlags) > 0 && forceQuoteFlags[i] {
+					buf, cellScratch = appendCopyCellForceQuote(buf, cellScratch, rows.Cell(i), colKinds[i], cmd)
+				} else {
+					buf, cellScratch = appendCopyCellExportFast(buf, cellScratch, rows.Cell(i), colKinds[i], cmd, safe)
+				}
 			}
 			buf = append(buf, '\n')
 			count++
@@ -233,4 +262,52 @@ func appendCopyCellTyped(dst, cellScratch []byte, cell query.Cell, kind copyBina
 		return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), cellScratch
 	}
 	return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), cellScratch
+}
+
+func appendCopyCellForceQuote(dst, cellScratch []byte, cell query.Cell, kind copyBinaryKind, cmd *copyCommand) ([]byte, []byte) {
+	if cell.IsNull() {
+		return append(dst, cmd.nullStr...), cellScratch
+	}
+	var val []byte
+	switch cell.Type() {
+	case query.TypeString:
+		val, _ = cell.TextBytes()
+		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
+			if formatted, ok := appendTimestampText(cellScratch[:0], val, kind == copyBinTimestamptz); ok {
+				cellScratch = formatted
+				val = cellScratch
+			}
+		}
+	case query.TypeBool:
+		if b, _ := cell.Bool(); b {
+			val = copyTrueBytes
+		} else {
+			val = copyFalseBytes
+		}
+	case query.TypeNumber:
+		if iv, ok := cell.Int64(); ok {
+			cellScratch = appendInt64Fast(cellScratch[:0], iv)
+			val = cellScratch
+			break
+		}
+		fallthrough
+	default:
+		if raw := cell.Payload(); raw != nil {
+			val = raw
+		} else {
+			cellScratch = cell.AppendJSON(cellScratch[:0])
+			val = cellScratch
+		}
+	}
+	dst = append(dst, cmd.quote)
+	for _, b := range val {
+		if b == cmd.quote {
+			dst = append(dst, cmd.escape, cmd.quote)
+		} else if cmd.escape != cmd.quote && b == cmd.escape {
+			dst = append(dst, cmd.escape, cmd.escape)
+		} else {
+			dst = append(dst, b)
+		}
+	}
+	return append(dst, cmd.quote), cellScratch
 }
