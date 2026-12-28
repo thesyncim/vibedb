@@ -66,6 +66,7 @@ type recordEncodeWorkspace struct {
 	aad        []byte
 	crypto     objectCryptoWorkspace
 	tagContext [recordTagContextBytes]byte
+	nonce      [12]byte
 }
 
 // readyDigestWorkspace hashes the canonical Ready encoding without first
@@ -230,11 +231,13 @@ func marshalRecordInto(
 	binary.LittleEndian.PutUint64(result[40:48], incarnation)
 	binary.LittleEndian.PutUint64(result[48:56], readyID)
 	copy(result[56:88], previous[:])
-	var nonce [12]byte
+	var nonce *[12]byte
 	if workspace == nil {
-		nonce = deriveObjectNonce(header.nonceKey, "wal-record", sequence, objectTag)
+		localNonce := deriveObjectNonce(header.nonceKey, "wal-record", sequence, objectTag)
+		nonce = &localNonce
 	} else {
-		nonce = workspace.crypto.deriveObjectNonce("wal-record", sequence, objectTag)
+		workspace.nonce = workspace.crypto.deriveObjectNonce("wal-record", sequence, objectTag)
+		nonce = &workspace.nonce
 	}
 	copy(result[88:100], nonce[:])
 	copy(result[100:132], objectTag[:])
@@ -258,7 +261,7 @@ func marshalRecordInto(
 	}
 	sealRecordChecksum(result)
 	digest := sha256.Sum256(result)
-	return result, digest, nonce, nil
+	return result, digest, *nonce, nil
 }
 
 func inspectRecordPrefix(prefix []byte, header headerState, options normalizedOptions) (recordEnvelope, error) {

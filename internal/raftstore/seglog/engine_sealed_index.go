@@ -270,20 +270,19 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 	if dataBytes > sealedMaxSegmentBytes {
 		return nil, 0, ErrBounds
 	}
-	touched := make(map[uint64]struct{})
+	var groups []uint64
 	lastGroup := uint64(0)
 	for i := range e.log.events {
 		gid := e.log.events[i].GroupID
 		if gid != engineWaveGroup && gid != lastGroup {
-			touched[gid] = struct{}{}
+			groups = append(groups, gid)
 			lastGroup = gid
 		}
 	}
-	groups := make([]uint64, 0, len(touched))
-	for groupID := range touched {
-		groups = append(groups, groupID)
+	if len(groups) > 1 {
+		slices.Sort(groups)
+		groups = slices.Compact(groups)
 	}
-	slices.Sort(groups)
 	runs := make([]sealedGroupRun, 0, len(groups))
 	blocks := make([]pendingRouteBlock, 0)
 	var routesScratch []routeEntry

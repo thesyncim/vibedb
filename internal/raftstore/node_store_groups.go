@@ -556,10 +556,13 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, err
 	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, tombstone)
 	s.descriptorOrder = slices.Delete(s.descriptorOrder, position, position+1)
-	if s.retiredLogKeys == nil {
-		s.retiredLogKeys = make(map[uint64]struct{})
+	if pos, found := slices.BinarySearch(s.retiredLogKeys, existing.LogKey); !found {
+		next := make([]uint64, len(s.retiredLogKeys)+1)
+		copy(next, s.retiredLogKeys[:pos])
+		next[pos] = existing.LogKey
+		copy(next[pos+1:], s.retiredLogKeys[pos:])
+		s.retiredLogKeys = next
 	}
-	s.retiredLogKeys[existing.LogKey] = struct{}{}
 	s.nextLogKey++
 	delete(s.commitHints, existing.LogKey)
 	s.publishStateSnapshotLocked()
@@ -587,8 +590,10 @@ func (s *NodeStore) isActiveLogKeyLocked(logKey uint64) bool {
 	if isRetiredGroupDescriptor(d) {
 		return false
 	}
-	if _, retired := s.retiredLogKeys[logKey]; retired {
-		return false
+	if len(s.retiredLogKeys) != 0 {
+		if _, retired := slices.BinarySearch(s.retiredLogKeys, logKey); retired {
+			return false
+		}
 	}
 	position, found := slices.BinarySearchFunc(s.descriptorOrder, d.GroupID, func(index uint32, target [16]byte) int {
 		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])

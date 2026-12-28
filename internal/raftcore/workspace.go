@@ -54,6 +54,28 @@ type entryInlineSlab struct {
 	data [64]byte
 }
 
+type entryBatchSlab4 struct {
+	ptrs  [4]*pb.Entry
+	slabs [4]entrySlab
+}
+
+type entryBatchSlab8 struct {
+	ptrs  [8]*pb.Entry
+	slabs [8]entrySlab
+}
+
+type storageAppendSlab struct {
+	append msgSlab
+	resp   msgSlab
+	resps  [2]*pb.Message
+}
+
+type storageApplySlab struct {
+	apply msgSlab
+	resp  msgSlab
+	resps [1]*pb.Message
+}
+
 type hardStateSlab struct {
 	hs     pb.HardState
 	term   uint64
@@ -99,6 +121,65 @@ func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 		}
 	}
 	return &s.entry
+}
+
+func cloneEntriesDirect(es []*pb.Entry, term, firstIndex uint64) ([]*pb.Entry, bool) {
+	totalData := 0
+	for _, src := range es {
+		if src == nil || len(src.ProtoReflect().GetUnknown()) != 0 {
+			return nil, false
+		}
+		totalData += len(src.Data)
+	}
+	var dataArena []byte
+	if totalData > 0 {
+		dataArena = make([]byte, totalData)
+	}
+	n := len(es)
+	var (
+		cloned []*pb.Entry
+		slabs  []entrySlab
+	)
+	switch {
+	case n <= 4:
+		var batch entryBatchSlab4
+		cloned = batch.ptrs[:n:n]
+		slabs = batch.slabs[:n]
+	case n <= 8:
+		var batch entryBatchSlab8
+		cloned = batch.ptrs[:n:n]
+		slabs = batch.slabs[:n]
+	default:
+		cloned = make([]*pb.Entry, n)
+		slabs = make([]entrySlab, n)
+	}
+	off := 0
+	for i, src := range es {
+		s := &slabs[i]
+		if src.Data != nil {
+			if len(src.Data) == 0 {
+				s.entry.Data = []byte{}
+			} else {
+				m := copy(dataArena[off:off+len(src.Data)], src.Data)
+				s.entry.Data = dataArena[off : off+m : off+m]
+				off += m
+			}
+		}
+		s.term = term
+		s.index = firstIndex + uint64(i)
+		s.entry.Term = &s.term
+		s.entry.Index = &s.index
+		if src.Type != nil {
+			if *src.Type == pb.EntryNormal {
+				s.entry.Type = &ptrEntryNormal
+			} else {
+				s.typ = *src.Type
+				s.entry.Type = &s.typ
+			}
+		}
+		cloned[i] = &s.entry
+	}
+	return cloned, true
 }
 
 // Tracing can retain messages beyond Ready. With no logger installed the

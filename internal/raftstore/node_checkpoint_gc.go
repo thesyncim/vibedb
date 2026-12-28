@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 type groupCheckpointKey struct {
@@ -159,8 +160,10 @@ func (s *NodeStore) reclaimCheckpointsOnce() error {
 		if isRetiredGroupDescriptor(d) {
 			continue
 		}
-		if _, retired := s.retiredLogKeys[d.LogKey]; retired {
-			continue
+		if len(s.retiredLogKeys) != 0 {
+			if _, retired := slices.BinarySearch(s.retiredLogKeys, d.LogKey); retired {
+				continue
+			}
 		}
 		if meta, ok := s.engine.Metadata(d.LogKey); ok && meta.Checkpoint.ID != ([16]byte{}) {
 			protected[groupCheckpointKey{group: d.LogKey, id: meta.Checkpoint.ID}] = struct{}{}

@@ -128,12 +128,51 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 	if count == 0 {
 		return []*pb.Entry{}, true, nil
 	}
-	var payloadArena []byte
-	if totalPayload > 0 {
+	var (
+		payloadArena []byte
+		slabs        []entrySlab
+		result       []*pb.Entry
+	)
+	switch {
+	case count == 1:
+		if totalPayload > 0 && totalPayload <= 64 {
+			var batch struct {
+				ptrs  [1]*pb.Entry
+				slabs [1]entrySlab
+				data  [64]byte
+			}
+			result = batch.ptrs[:1:1]
+			slabs = batch.slabs[:1]
+			payloadArena = batch.data[:totalPayload]
+		} else {
+			var batch struct {
+				ptrs  [1]*pb.Entry
+				slabs [1]entrySlab
+			}
+			result = batch.ptrs[:1:1]
+			slabs = batch.slabs[:1]
+		}
+	case count <= 4:
+		var batch struct {
+			ptrs  [4]*pb.Entry
+			slabs [4]entrySlab
+		}
+		result = batch.ptrs[:count:count]
+		slabs = batch.slabs[:count]
+	case count <= 8:
+		var batch struct {
+			ptrs  [8]*pb.Entry
+			slabs [8]entrySlab
+		}
+		result = batch.ptrs[:count:count]
+		slabs = batch.slabs[:count]
+	default:
+		slabs = make([]entrySlab, count)
+		result = make([]*pb.Entry, count)
+	}
+	if payloadArena == nil && totalPayload > 0 {
 		payloadArena = make([]byte, totalPayload)
 	}
-	slabs := make([]entrySlab, count)
-	result := make([]*pb.Entry, count)
 	off := 0
 	for i := 0; i < count; i++ {
 		cached := cut.terms[(lo+uint64(i))%nodeRecentTerms]

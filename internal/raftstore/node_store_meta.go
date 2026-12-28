@@ -219,7 +219,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 	// Every replica keeps its immutable log. The latest authenticated
 	// descriptor for each group is the only current lookup target.
 	order = order[:0]
-	var retiredLogKeys map[uint64]struct{}
+	var retiredLogKeys []uint64
 	for index, descriptor := range descriptors {
 		if isRetiredGroupDescriptor(descriptor) {
 			retiredKey := retiredDescriptorLogKey(descriptor)
@@ -230,10 +230,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 				return ErrCorrupt
 			}
 			order = slices.Delete(order, position, position+1)
-			if retiredLogKeys == nil {
-				retiredLogKeys = make(map[uint64]struct{})
-			}
-			retiredLogKeys[retiredKey] = struct{}{}
+			retiredLogKeys = append(retiredLogKeys, retiredKey)
 			continue
 		}
 		position, found := slices.BinarySearchFunc(order, descriptor.GroupID, func(i uint32, group [16]byte) int {
@@ -256,6 +253,10 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 			copy(order[position+1:], order[position:len(order)-1])
 		}
 		order[position] = uint32(index)
+	}
+	if len(retiredLogKeys) > 1 {
+		slices.Sort(retiredLogKeys)
+		retiredLogKeys = slices.Compact(retiredLogKeys)
 	}
 	s.descriptors, s.descriptorOrder, s.retiredLogKeys, s.nextLogKey = descriptors, order, retiredLogKeys, uint64(len(descriptors))+1
 	s.publishStateSnapshotLocked()

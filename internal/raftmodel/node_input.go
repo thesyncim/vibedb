@@ -334,25 +334,84 @@ func (n *Node) ProposeBatch(commands [][]byte) error {
 	}
 	// The batch is appended all-or-none at consecutive indexes, so each
 	// entry is stamped over the projection its predecessor leaves.
-	entries := make([]*pb.Entry, len(commands))
+	const maxProposeBatchBufCap = 64 << 10
+	useScratch := n.raw.RaftState() == raft.StateLeader
+	var (
+		entries   []*pb.Entry
+		entryVals []pb.Entry
+		framedBuf []byte
+	)
+	if useScratch {
+		if cap(n.proposeBatchEnts) < len(commands) {
+			n.proposeBatchEnts = make([]pb.Entry, len(commands))
+		} else {
+			n.proposeBatchEnts = n.proposeBatchEnts[:len(commands)]
+		}
+		if cap(n.proposeBatchPtrs) < len(commands) {
+			n.proposeBatchPtrs = make([]*pb.Entry, len(commands))
+		} else {
+			n.proposeBatchPtrs = n.proposeBatchPtrs[:len(commands)]
+		}
+		entryVals = n.proposeBatchEnts
+		entries = n.proposeBatchPtrs
+		needBuf := int(bound)
+		if cap(n.proposeBatchBuf) < needBuf {
+			n.proposeBatchBuf = make([]byte, 0, needBuf)
+		}
+		framedBuf = n.proposeBatchBuf[:0]
+	} else {
+		entryVals = make([]pb.Entry, len(commands))
+		entries = make([]*pb.Entry, len(commands))
+	}
 	saved := n.stamps
 	framedTotal := int64(0)
 	for index, data := range commands {
 		if len(data) == 0 {
 			n.stampPrepare()
-			entries[index] = &pb.Entry{Data: append([]byte(nil), data...)}
+			entryVals[index] = pb.Entry{}
+			entries[index] = &entryVals[index]
 			n.stamps.appended(hlc.Timestamp{}, false)
 			continue
 		}
 		stamp, encoded := n.stampNext()
-		framed := AppendEntryData(make([]byte, 0, EntryStampSize(encoded)+len(data)), encoded, data)
-		entries[index] = &pb.Entry{Data: framed}
-		framedTotal += int64(len(entries[index].Data))
+		var framed []byte
+		if useScratch {
+			start := len(framedBuf)
+			framedBuf = AppendEntryData(framedBuf, encoded, data)
+			end := len(framedBuf)
+			framed = framedBuf[start:end:end]
+		} else {
+			framed = AppendEntryData(make([]byte, 0, EntryStampSize(encoded)+len(data)), encoded, data)
+		}
+		entryVals[index] = pb.Entry{Data: framed}
+		entries[index] = &entryVals[index]
+		framedTotal += int64(len(framed))
 		n.stamps.appended(stamp, true)
 	}
-	err := n.raw.Step(&pb.Message{
-		Type: pb.MsgProp.Enum(), From: new(n.id), Entries: entries,
-	})
+	var err error
+	if useScratch {
+		n.proposeBatchBuf = framedBuf
+		n.proposeBatchMsgType = pb.MsgProp
+		n.proposeBatchFrom = n.id
+		n.proposeBatchMsg = pb.Message{
+			Type: &n.proposeBatchMsgType, From: &n.proposeBatchFrom, Entries: entries,
+		}
+		err = n.raw.Step(&n.proposeBatchMsg)
+		n.proposeBatchMsg = pb.Message{}
+		clear(entryVals)
+		clear(entries)
+		n.proposeBatchEnts = entryVals[:0]
+		n.proposeBatchPtrs = entries[:0]
+		if cap(n.proposeBatchBuf) > maxProposeBatchBufCap {
+			n.proposeBatchBuf = nil
+		} else {
+			n.proposeBatchBuf = n.proposeBatchBuf[:0]
+		}
+	} else {
+		err = n.raw.Step(&pb.Message{
+			Type: pb.MsgProp.Enum(), From: new(n.id), Entries: entries,
+		})
+	}
 	n.observeCommitAdvancement()
 	if err == nil {
 		n.recordProtocolInput(len(entries), framedTotal)

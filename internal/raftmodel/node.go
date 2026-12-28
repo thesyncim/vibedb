@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	core "github.com/thesyncim/vibedb/internal/raftcore"
 	"go.etcd.io/raft/v3"
+	pb "go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
 
@@ -84,6 +85,14 @@ type Node struct {
 	// proposeBuf frames small leader proposals without allocating a throwaway
 	// slice before raftcore copies the bytes into its log entry.
 	proposeBuf [MaxEntryStampBytes + 64]byte
+	// proposeBatch workspace reuses framing storage and entry/message shells on
+	// leader ProposeBatch calls; raftcore clones every entry before returning.
+	proposeBatchBuf     []byte
+	proposeBatchEnts    []pb.Entry
+	proposeBatchPtrs    []*pb.Entry
+	proposeBatchMsg     pb.Message
+	proposeBatchMsgType pb.MessageType
+	proposeBatchFrom    uint64
 }
 
 type snapshotBaseProbe struct {

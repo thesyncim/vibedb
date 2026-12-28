@@ -227,17 +227,21 @@ func (e *Engine) rebuild() error {
 			if scanErr != nil || closeErr != nil || records != want.Records {
 				return errors.Join(ErrCorrupt, scanErr, closeErr)
 			}
-			seen := make(map[uint64]struct{})
-			build := &segmentBuildArena{groups: make([]segmentGroupBuild, 0, len(events)), lastSequence: e.sequence}
+			var seen []uint64
+			lastGroup := uint64(0)
 			for i := range events {
 				groupID := events[i].GroupID
-				if groupID == engineWaveGroup {
-					continue
+				if groupID != engineWaveGroup && groupID != lastGroup {
+					seen = append(seen, groupID)
+					lastGroup = groupID
 				}
-				if _, ok := seen[groupID]; ok {
-					continue
-				}
-				seen[groupID] = struct{}{}
+			}
+			if len(seen) > 1 {
+				slices.Sort(seen)
+				seen = slices.Compact(seen)
+			}
+			build := &segmentBuildArena{groups: make([]segmentGroupBuild, 0, len(seen)), lastSequence: e.sequence}
+			for _, groupID := range seen {
 				if group := e.groups[groupID]; group != nil {
 					build.groups = append(build.groups, segmentGroupBuild{GroupID: groupID, Final: groupSealSummary(group)})
 				}
