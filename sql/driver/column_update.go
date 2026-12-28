@@ -587,7 +587,7 @@ func (scratch *columnUpdateScratch) applyAssignments(
 			missing++
 			continue
 		}
-		if len(replacementAt.slots) > 0 {
+		if len(materialized) > inlineAssignLimit {
 			replacementAt.set(materialized[i].lastMember, i)
 		}
 	}
@@ -607,7 +607,7 @@ func (scratch *columnUpdateScratch) applyAssignments(
 			break
 		}
 		valueBytes := value.Bytes()
-		if len(replacementAt.slots) > 0 {
+		if replacementAt.len() > 0 {
 			if assignment, replace := replacementAt.get(member); replace {
 				valueBytes = materialized[assignment].value
 			}
@@ -668,7 +668,7 @@ func (scratch *columnUpdateScratch) applyAssignments(
 		}
 		updated = key.AppendJSON(updated)
 		updated = append(updated, ':')
-		if len(replacementAt.slots) > 0 {
+		if replacementAt.len() > 0 {
 			if assignment, replace := replacementAt.get(member); replace {
 				updated = append(updated, materialized[assignment].value...)
 			} else {

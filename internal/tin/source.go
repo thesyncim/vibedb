@@ -1,7 +1,5 @@
 package tin
 
-import "math/bits"
-
 // Evaluation sources. The generic evaluators — matchInto and pushMatch for
 // documents, evalIntoWithScratch for spans, scoreIntoWithScratch for BM25,
 // refreshScoreStats for transient-scoring statistics — walk the query tree
@@ -90,30 +88,18 @@ func (ix *Index) appendTermSpans(_ *queryScratch, term uint64, out []spanHit) []
 
 func (ix *Index) appendAllDocs(out []DocID) []DocID {
 	base := len(out)
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			out = append(out, DocID(gr.keys[slot]))
-		}
-	}
+	ix.docs.ForEach(func(k uint64, _ docMeta) {
+		out = append(out, DocID(k))
+	})
 	// Table order is hash-ordered; every run contract wants ascending documents.
 	sortDocIDs(out[base:])
 	return out
 }
 
 func (ix *Index) appendAllSpans(out []spanHit) []spanHit {
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			out = append(out, spanHit{doc: DocID(gr.keys[slot]), start: 0, end: gr.vals[slot].length})
-		}
-	}
+	ix.docs.ForEach(func(k uint64, meta docMeta) {
+		out = append(out, spanHit{doc: DocID(k), start: 0, end: meta.length})
+	})
 	sortSpanHits(out)
 	return out
 }

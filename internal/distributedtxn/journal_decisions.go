@@ -289,28 +289,23 @@ func (j *Journal) listDecisionsFiltered(ctx context.Context, onlyUnresolved bool
 			return nil, nil
 		}
 		raws = make([][]byte, 0, j.unresolvedDecisions.len())
-		for i := range j.unresolvedDecisions.slots {
-			if !j.unresolvedDecisions.slots[i].used {
-				continue
-			}
-			rec := j.decisions.getOrZero(j.unresolvedDecisions.slots[i].key)
+		j.unresolvedDecisions.forEach(func(id uint64, _ struct{}) bool {
+			rec := j.decisions.getOrZero(id)
 			if rec == nil || rec.resolved {
-				continue
+				return true
 			}
 			raws = append(raws, rec.raw)
-		}
+			return true
+		})
 	} else {
 		raws = make([][]byte, 0, j.decisions.len())
-		for i := range j.decisions.slots {
-			if !j.decisions.slots[i].used {
-				continue
-			}
-			rec := j.decisions.slots[i].val
+		j.decisions.forEach(func(_ uint64, rec *journalDecisionRecord) bool {
 			if rec == nil {
-				continue
+				return true
 			}
 			raws = append(raws, rec.raw)
-		}
+			return true
+		})
 	}
 	j.mu.RUnlock()
 

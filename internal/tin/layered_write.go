@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -107,15 +106,9 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		if cap(deltaIDs) < delta.docs.Len() {
 			deltaIDs = make([]DocID, 0, delta.docs.Len())
 		}
-		for gi := range delta.docs.groups {
-			gr := &delta.docs.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				deltaIDs = append(deltaIDs, DocID(gr.keys[slot]))
-			}
-		}
+		delta.docs.ForEach(func(k uint64, _ docMeta) {
+			deltaIDs = append(deltaIDs, DocID(k))
+		})
 		slices.Sort(deltaIDs)
 	}
 	lws.deltaIDs = deltaIDs
@@ -260,17 +253,11 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		if cap(deltaTerms) < delta.postIdx.Len() {
 			deltaTerms = make([]uint64, 0, delta.postIdx.Len())
 		}
-		for gi := range delta.postIdx.groups {
-			gr := &delta.postIdx.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				if delta.postHdrs[gr.vals[slot]].docCount() > 0 {
-					deltaTerms = append(deltaTerms, gr.keys[slot])
-				}
+		delta.postIdx.ForEach(func(k uint64, idx uint32) {
+			if delta.postHdrs[idx].docCount() > 0 {
+				deltaTerms = append(deltaTerms, k)
 			}
-		}
+		})
 		slices.Sort(deltaTerms)
 	}
 	lws.deltaTerms = deltaTerms

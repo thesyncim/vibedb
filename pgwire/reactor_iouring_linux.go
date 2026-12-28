@@ -635,8 +635,7 @@ func (u *ioUringPoller) close() error {
 	u.unregisterThreadLocal()
 	clear(u.activePoll)
 	clear(u.activeArm)
-	clear(u.extra.slots)
-	u.extra.count = 0
+	u.extra.reset()
 	u.pendingCancels = nil
 	u.pendingArms = nil
 	u.wakeArmed = false

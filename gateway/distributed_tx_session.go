@@ -12,6 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/flatmap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -602,45 +603,6 @@ func runPointRead(compiled *query.Statement, doc []byte, args []any, opts query.
 	return cur, e, distributedTxQueryStats{shardsFanned: 1, pointLookup: true}, nil
 }
 
-type uint64SmallSet struct {
-	inline   [8]uint64
-	n        int
-	overflow []uint64
-}
-
-func (s *uint64SmallSet) add(v uint64) bool {
-	if s.overflow != nil {
-		for _, x := range s.overflow {
-			if x == v {
-				return false
-			}
-		}
-		s.overflow = append(s.overflow, v)
-		return true
-	}
-	for i := 0; i < s.n; i++ {
-		if s.inline[i] == v {
-			return false
-		}
-	}
-	if s.n < len(s.inline) {
-		s.inline[s.n] = v
-		s.n++
-		return true
-	}
-	s.overflow = make([]uint64, len(s.inline)+1, len(s.inline)*2)
-	copy(s.overflow, s.inline[:])
-	s.overflow[len(s.inline)] = v
-	return true
-}
-
-func (s *uint64SmallSet) len() int {
-	if s.overflow != nil {
-		return len(s.overflow)
-	}
-	return s.n
-}
-
 func (s *DistributedTxSession) queryPreparedIntoExec(
 	ctx context.Context,
 	compiled *query.Statement,
@@ -666,7 +628,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	}
 	var tablesBuf [4]string
 	tables := collectSelectPhysicalTablesInto(tree, tablesBuf[:0])
-	var touchedGroups uint64SmallSet
+	var touchedGroups flatmap.SmallSet[uint64]
 	// Ranking depends on the entire transaction-visible corpus, even
 	// when a residual predicate selects a single primary key.
 	fullText := tree != nil && selectUsesFullText(tree)
@@ -678,7 +640,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 		}
 		for _, sh := range shards {
-			touchedGroups.add(sh.groupID)
+			touchedGroups.Add(sh.groupID)
 		}
 		tbl, buildErr := s.loadSearchCorpusTable(ctx, table, shards, execOpts)
 		if buildErr != nil {
@@ -704,7 +666,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			exec.Release()
 			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
-		return cursor, exec, distributedTxQueryStats{shardsFanned: touchedGroups.len()}, nil
+		return cursor, exec, distributedTxQueryStats{shardsFanned: touchedGroups.Len()}, nil
 	}
 
 	var db store.Database
@@ -725,7 +687,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
-				touchedGroups.add(groupID)
+				touchedGroups.Add(groupID)
 				pointLookup = true
 				var keyBuf [replication.MaxMutationKeyBytes + 128]byte
 				key, _, keyErr := appendTableDistributedKey(keyBuf[:0], table, orderedKey)
@@ -754,7 +716,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 			}
 			for _, sh := range shards {
-				touchedGroups.add(sh.groupID)
+				touchedGroups.Add(sh.groupID)
 			}
 			if fullText {
 				err = s.loadSearchCorpus(ctx, table, shards, col, execOpts)
@@ -801,7 +763,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
 	return cursor, exec, distributedTxQueryStats{
-		shardsFanned: touchedGroups.len(),
+		shardsFanned: touchedGroups.Len(),
 		pointLookup:  pointLookup,
 	}, nil
 }

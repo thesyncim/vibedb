@@ -1,6 +1,10 @@
 package driver
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/flatmap"
+)
 
 func driverMix64(x uint64) uint64 {
 	x ^= x >> 30
@@ -17,161 +21,31 @@ func driverNextPow2(n int) int {
 	return 1 << bits.Len(uint(n-1))
 }
 
-// uint64Set is a pointer-free open-addressed hash set of uint64 values.
+// uint64Set is a pointer-free open-addressed hash set of uint64 values backed by flatmap.Set.
 type uint64Set struct {
-	slots   []uint64
-	count   int
-	hasZero bool
+	set flatmap.Set[uint64]
 }
 
 func newUint64Set(hint int) uint64Set {
 	var s uint64Set
-	if hint > 0 {
-		s.slots = make([]uint64, driverNextPow2(hint*2))
-	}
+	s.set.Reserve(hint)
 	return s
 }
 
-func (s *uint64Set) len() int {
-	if s.hasZero {
-		return s.count + 1
-	}
-	return s.count
-}
-
-func (s *uint64Set) reset() {
-	if len(s.slots) > 0 {
-		clear(s.slots)
-	}
-	s.count = 0
-	s.hasZero = false
-}
-
-func (s *uint64Set) reserve(hint int) {
-	need := driverNextPow2(hint * 2)
-	if len(s.slots) >= need {
-		return
-	}
-	old := s.slots
-	s.slots = make([]uint64, need)
-	s.count = 0
-	for _, k := range old {
-		if k != 0 {
-			s.addNonZeroNoGrow(k)
-		}
-	}
-}
-
-func (s *uint64Set) addNonZeroNoGrow(k uint64) bool {
-	mask := len(s.slots) - 1
-	idx := int(driverMix64(k)) & mask
-	for {
-		cur := s.slots[idx]
-		if cur == 0 {
-			s.slots[idx] = k
-			s.count++
-			return true
-		}
-		if cur == k {
-			return false
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (s *uint64Set) add(k uint64) bool {
-	if k == 0 {
-		if s.hasZero {
-			return false
-		}
-		s.hasZero = true
-		return true
-	}
-	if len(s.slots) == 0 || (s.count+1)*4 >= len(s.slots)*3 {
-		newCap := 8
-		if len(s.slots) > 0 {
-			newCap = len(s.slots) * 2
-		}
-		old := s.slots
-		s.slots = make([]uint64, newCap)
-		s.count = 0
-		for _, ok := range old {
-			if ok != 0 {
-				s.addNonZeroNoGrow(ok)
-			}
-		}
-	}
-	return s.addNonZeroNoGrow(k)
-}
-
-func (s *uint64Set) has(k uint64) bool {
-	if k == 0 {
-		return s.hasZero
-	}
-	if s.count == 0 {
-		return false
-	}
-	mask := len(s.slots) - 1
-	idx := int(driverMix64(k)) & mask
-	for {
-		cur := s.slots[idx]
-		if cur == 0 {
-			return false
-		}
-		if cur == k {
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (s *uint64Set) delete(k uint64) bool {
-	if k == 0 {
-		if !s.hasZero {
-			return false
-		}
-		s.hasZero = false
-		return true
-	}
-	if s.count == 0 {
-		return false
-	}
-	mask := len(s.slots) - 1
-	idx := int(driverMix64(k)) & mask
-	for {
-		cur := s.slots[idx]
-		if cur == 0 {
-			return false
-		}
-		if cur == k {
-			s.count--
-			hole := idx
-			next := (hole + 1) & mask
-			for s.slots[next] != 0 {
-				home := int(driverMix64(s.slots[next])) & mask
-				if (next-hole)&mask <= (next-home)&mask {
-					s.slots[hole] = s.slots[next]
-					hole = next
-				}
-				next = (next + 1) & mask
-			}
-			s.slots[hole] = 0
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
-}
+func (s *uint64Set) len() int             { return s.set.Len() }
+func (s *uint64Set) reset()               { s.set.Reset() }
+func (s *uint64Set) reserve(hint int)     { s.set.Reserve(hint) }
+func (s *uint64Set) add(k uint64) bool    { return s.set.Add(k) }
+func (s *uint64Set) has(k uint64) bool    { return s.set.Has(k) }
+func (s *uint64Set) delete(k uint64) bool { return s.set.Delete(k) }
 
 func (s *uint64Set) single() uint64 {
-	if s.hasZero {
-		return 0
-	}
-	for _, k := range s.slots {
-		if k != 0 {
-			return k
-		}
-	}
-	return 0
+	var out uint64
+	s.set.Range(func(k uint64) bool {
+		out = k
+		return false
+	})
+	return out
 }
 
 type pairUint64Slot struct {
@@ -181,6 +55,7 @@ type pairUint64Slot struct {
 }
 
 // pairUint64Set is a pointer-free open-addressed hash set of [2]uint64 pairs.
+// Kept specialized because flatmap.Set only supports single scalar IntKey types.
 type pairUint64Set struct {
 	slots []pairUint64Slot
 	count int
@@ -244,158 +119,47 @@ func (s *pairUint64Set) add(a, b uint64) bool {
 	return s.addNoGrow(a, b)
 }
 
-type intIntSlot struct {
-	key  int
-	val  int
-	used bool
-}
-
-// intIntMap is a pointer-free open-addressed hash table mapping int -> int.
+// intIntMap is a pointer-free open-addressed hash table mapping int -> int backed by flatmap.Table.
 type intIntMap struct {
-	slots []intIntSlot
-	count int
+	tbl flatmap.Table[int, int]
 }
 
 func newIntIntMap(hint int) intIntMap {
 	var m intIntMap
-	if hint > 0 {
-		m.slots = make([]intIntSlot, driverNextPow2(hint*2))
-	}
+	m.tbl.Reserve(hint)
 	return m
 }
 
-func (m *intIntMap) len() int { return m.count }
+func (m *intIntMap) len() int { return m.tbl.Len() }
 
 func (m *intIntMap) get(key int) (int, bool) {
-	if m == nil || m.count == 0 {
+	if m == nil {
 		return 0, false
 	}
-	mask := len(m.slots) - 1
-	idx := int(driverMix64(uint64(key))) & mask
-	for {
-		s := &m.slots[idx]
-		if !s.used {
-			return 0, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (m *intIntMap) setNoGrow(key, val int) bool {
-	mask := len(m.slots) - 1
-	idx := int(driverMix64(uint64(key))) & mask
-	for {
-		s := &m.slots[idx]
-		if !s.used {
-			s.key = key
-			s.val = val
-			s.used = true
-			m.count++
-			return true
-		}
-		if s.key == key {
-			s.val = val
-			return false
-		}
-		idx = (idx + 1) & mask
-	}
+	return m.tbl.Get(key)
 }
 
 func (m *intIntMap) set(key, val int) bool {
-	if len(m.slots) == 0 || (m.count+1)*4 >= len(m.slots)*3 {
-		newCap := 8
-		if len(m.slots) > 0 {
-			newCap = len(m.slots) * 2
-		}
-		old := m.slots
-		m.slots = make([]intIntSlot, newCap)
-		m.count = 0
-		for i := range old {
-			if old[i].used {
-				m.setNoGrow(old[i].key, old[i].val)
-			}
-		}
-	}
-	return m.setNoGrow(key, val)
+	_, replaced := m.tbl.Put(key, val)
+	return !replaced
 }
 
-type uint64MapSlot[V any] struct {
-	key  uint64
-	val  V
-	used bool
-}
-
-// uint64Map is a compact open-addressed hash table keyed by uint64.
+// uint64Map is a compact open-addressed hash table keyed by uint64 backed by flatmap.Table.
 type uint64Map[V any] struct {
-	slots []uint64MapSlot[V]
-	count int
+	tbl flatmap.Table[uint64, V]
 }
 
 func newUint64Map[V any](hint int) uint64Map[V] {
 	var m uint64Map[V]
-	if hint > 0 {
-		m.slots = make([]uint64MapSlot[V], driverNextPow2(hint*2))
-	}
+	m.tbl.Reserve(hint)
 	return m
 }
 
-func (m *uint64Map[V]) get(key uint64) (V, bool) {
-	if m.count == 0 {
-		var zero V
-		return zero, false
-	}
-	mask := len(m.slots) - 1
-	idx := int(driverMix64(key)) & mask
-	for {
-		s := &m.slots[idx]
-		if !s.used {
-			var zero V
-			return zero, false
-		}
-		if s.key == key {
-			return s.val, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (m *uint64Map[V]) setNoGrow(key uint64, val V) bool {
-	mask := len(m.slots) - 1
-	idx := int(driverMix64(key)) & mask
-	for {
-		s := &m.slots[idx]
-		if !s.used {
-			s.key = key
-			s.val = val
-			s.used = true
-			m.count++
-			return true
-		}
-		if s.key == key {
-			s.val = val
-			return false
-		}
-		idx = (idx + 1) & mask
-	}
-}
+func (m *uint64Map[V]) get(key uint64) (V, bool) { return m.tbl.Get(key) }
 
 func (m *uint64Map[V]) set(key uint64, val V) bool {
-	if len(m.slots) == 0 || (m.count+1)*4 >= len(m.slots)*3 {
-		newCap := 8
-		if len(m.slots) > 0 {
-			newCap = len(m.slots) * 2
-		}
-		old := m.slots
-		m.slots = make([]uint64MapSlot[V], newCap)
-		m.count = 0
-		for i := range old {
-			if old[i].used {
-				m.setNoGrow(old[i].key, old[i].val)
-			}
-		}
-	}
-	return m.setNoGrow(key, val)
+	_, replaced := m.tbl.Put(key, val)
+	return !replaced
 }
+
+func (m *uint64Map[V]) forEach(fn func(uint64, V) bool) { m.tbl.Range(fn) }

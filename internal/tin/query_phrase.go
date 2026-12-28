@@ -1,7 +1,5 @@
 package tin
 
-import "math/bits"
-
 import "slices"
 
 // phraseAnchor returns the first constrained slot with a posting list.
@@ -126,34 +124,22 @@ candidates:
 // With no anchor, every window of width n matches.
 func (ix *Index) phraseWindows(n uint32, mode phraseMode, out *phraseResult) {
 	if mode == phraseAllSpans {
-		for gi := range ix.docs.groups {
-			gr := &ix.docs.groups[gi]
-			occ := u64MatchOccupied(gr.ctrl)
-			for occ != 0 {
-				slot := bits.TrailingZeros64(occ) >> 3
-				occ &= occ - 1
-				id := DocID(gr.keys[slot])
-				length := gr.vals[slot].length
-				for start := uint32(0); start+n <= length && length > 0; start++ {
-					out.spans = append(out.spans, spanHit{doc: id, start: start, end: start + n})
-				}
+		ix.docs.ForEach(func(k uint64, meta docMeta) {
+			id := DocID(k)
+			length := meta.length
+			for start := uint32(0); start+n <= length && length > 0; start++ {
+				out.spans = append(out.spans, spanHit{doc: id, start: start, end: start + n})
 			}
-		}
+		})
 		sortSpanHits(out.spans)
 		return
 	}
 	base := len(out.docs)
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			if n <= gr.vals[slot].length {
-				out.docs = append(out.docs, DocID(gr.keys[slot]))
-			}
+	ix.docs.ForEach(func(k uint64, meta docMeta) {
+		if n <= meta.length {
+			out.docs = append(out.docs, DocID(k))
 		}
-	}
+	})
 	sortDocIDs(out.docs[base:])
 	if mode == phraseFrequencies {
 		for _, id := range out.docs[base:] {

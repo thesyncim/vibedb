@@ -69,11 +69,10 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	collections := newUint64Map[*durable.Table](len(catalog.ReplicatedShardStore.Relations))
 	var files []*os.File
 	defer func() {
-		for i := range collections.slots {
-			if collections.slots[i].used {
-				resultErr = errors.Join(resultErr, collections.slots[i].val.Close())
-			}
-		}
+		collections.forEach(func(_ uint64, tbl *durable.Table) bool {
+			resultErr = errors.Join(resultErr, tbl.Close())
+			return true
+		})
 		for _, f := range files {
 			resultErr = errors.Join(resultErr, f.Close())
 		}

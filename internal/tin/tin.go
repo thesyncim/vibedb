@@ -18,7 +18,6 @@ package tin
 
 import (
 	"cmp"
-	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -447,27 +446,20 @@ func (ix *Index) Clone() *Index {
 		minDocLen:    ix.minDocLen,
 		analyzer:     ix.analyzer,
 	}
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			idx := gr.vals[slot]
-			p := &ix.postHdrs[idx]
-			if p.sealed != nil {
-				cp.postHdrs[idx] = postings{sealed: p.sealed}
-				continue
-			}
-			ids := make([]DocID, len(p.ids))
-			copy(ids, p.ids)
-			off := make([]uint32, len(p.off))
-			copy(off, p.off)
-			pos := make([]uint32, len(p.pos))
-			copy(pos, p.pos)
-			cp.postHdrs[idx] = postings{ids: ids, off: off, pos: pos}
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
+		p := &ix.postHdrs[idx]
+		if p.sealed != nil {
+			cp.postHdrs[idx] = postings{sealed: p.sealed}
+			return
 		}
-	}
+		ids := make([]DocID, len(p.ids))
+		copy(ids, p.ids)
+		off := make([]uint32, len(p.off))
+		copy(off, p.off)
+		pos := make([]uint32, len(p.pos))
+		copy(pos, p.pos)
+		cp.postHdrs[idx] = postings{ids: ids, off: off, pos: pos}
+	})
 	if len(ix.docLenChunks) > 0 {
 		cp.docLens = ix.docLens.Clone()
 		cp.docLenChunks = make([]docLenChunk, len(ix.docLenChunks))
@@ -669,24 +661,17 @@ func (ix *Index) compactDocTermsLocked() {
 		live = 0
 	}
 	next := make([]uint64, 0, live)
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			meta := gr.vals[slot]
-			if meta.termLen == 0 {
-				meta.termOff = 0
-				gr.vals[slot] = meta
-				continue
-			}
-			off := uint32(len(next))
-			next = append(next, ix.docTerms[meta.termOff:meta.termOff+meta.termLen]...)
-			meta.termOff = off
-			gr.vals[slot] = meta
+	ix.docs.ForEach(func(k uint64, meta docMeta) {
+		if meta.termLen == 0 {
+			meta.termOff = 0
+			ix.docs.Set(k, meta)
+			return
 		}
-	}
+		off := uint32(len(next))
+		next = append(next, ix.docTerms[meta.termOff:meta.termOff+meta.termLen]...)
+		meta.termOff = off
+		ix.docs.Set(k, meta)
+	})
 	ix.docTerms = next
 	ix.deadDocTerms = 0
 }
@@ -743,20 +728,14 @@ func (ix *Index) ensureSorted() {
 	}
 	scratch := getPostingSortScratch()
 	defer scratch.release()
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			p := &ix.postHdrs[gr.vals[slot]]
-			// Sealed lists are sorted by construction; mutators unseal.
-			if p.sealed != nil || len(p.ids) < 2 {
-				continue
-			}
-			p.sort(scratch)
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
+		p := &ix.postHdrs[idx]
+		// Sealed lists are sorted by construction; mutators unseal.
+		if p.sealed != nil || len(p.ids) < 2 {
+			return
 		}
-	}
+		p.sort(scratch)
+	})
 	ix.sorted = true
 }
 
@@ -769,25 +748,19 @@ func (ix *Index) Seal() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.ensureSorted()
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			p := &ix.postHdrs[gr.vals[slot]]
-			if p.sealed != nil {
-				continue
-			}
-			// Adopt the packed form only when it shrinks: the block
-			// directory costs ~52 bytes, so rare-term lists stay open.
-			// Compression never regresses space, by construction.
-			if s := p.seal(ix); s != nil && s.sealedBytes() < p.openBytes() {
-				p.sealed = s
-				p.ids, p.off, p.pos = nil, nil, nil
-			}
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
+		p := &ix.postHdrs[idx]
+		if p.sealed != nil {
+			return
 		}
-	}
+		// Adopt the packed form only when it shrinks: the block
+		// directory costs ~52 bytes, so rare-term lists stay open.
+		// Compression never regresses space, by construction.
+		if s := p.seal(ix); s != nil && s.sealedBytes() < p.openBytes() {
+			p.sealed = s
+			p.ids, p.off, p.pos = nil, nil, nil
+		}
+	})
 	// Release unused open-posting slab tails and oversized build scratch.
 	ix.idSlab, ix.offSlab, ix.posSlab = nil, nil, nil
 	ix.openSlabLen = 0
@@ -909,15 +882,7 @@ func (ix *Index) ForEachLiveDocID(fn func(DocID) bool) {
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			if !fn(DocID(gr.keys[slot])) {
-				return
-			}
-		}
-	}
+	ix.docs.Range(func(k uint64, _ docMeta) bool {
+		return fn(DocID(k))
+	})
 }

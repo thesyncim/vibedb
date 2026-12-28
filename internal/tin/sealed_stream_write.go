@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -87,17 +86,11 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 
 	// Collect sorted posting hashes.
 	termHashes := make([]uint64, 0, ix.postIdx.Len())
-	for gi := range ix.postIdx.groups {
-		gr := &ix.postIdx.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			if ix.postHdrs[gr.vals[slot]].docCount() > 0 {
-				termHashes = append(termHashes, gr.keys[slot])
-			}
+	ix.postIdx.ForEach(func(k uint64, idx uint32) {
+		if ix.postHdrs[idx].docCount() > 0 {
+			termHashes = append(termHashes, k)
 		}
-	}
+	})
 	slices.Sort(termHashes)
 	if uint64(len(termHashes)) > math.MaxUint32 {
 		return 0, fmt.Errorf("tin stream: %d terms exceed the directory", len(termHashes))
@@ -226,15 +219,9 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	}
 
 	docIDs := make([]DocID, 0, ix.docs.Len())
-	for gi := range ix.docs.groups {
-		gr := &ix.docs.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			docIDs = append(docIDs, DocID(gr.keys[slot]))
-		}
-	}
+	ix.docs.ForEach(func(k uint64, _ docMeta) {
+		docIDs = append(docIDs, DocID(k))
+	})
 	slices.Sort(docIDs)
 	docLens := make([]uint32, len(docIDs))
 	for i, id := range docIDs {
@@ -244,18 +231,11 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	// Only posted spellings: Remove keeps a removed term's spelling, but
 	// a fresh index over the same documents would not hold it.
 	dictHashes := make([]uint64, 0, ix.dict.Len())
-	for gi := range ix.dict.groups {
-		gr := &ix.dict.groups[gi]
-		occ := u64MatchOccupied(gr.ctrl)
-		for occ != 0 {
-			slot := bits.TrailingZeros64(occ) >> 3
-			occ &= occ - 1
-			h := gr.keys[slot]
-			if ix.posted(h) {
-				dictHashes = append(dictHashes, h)
-			}
+	ix.dict.ForEach(func(h uint64, _ spellSpan) {
+		if ix.posted(h) {
+			dictHashes = append(dictHashes, h)
 		}
-	}
+	})
 	slices.Sort(dictHashes)
 	return sw.writeTail(w, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
 		sp, _ := ix.dict.Get(h)
