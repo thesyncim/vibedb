@@ -274,7 +274,39 @@ func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 func (d *database) replicatedApplyPath(*replicatedApplyMeta) string   { return "" }
 func (d *database) replicatedCapturePath(*replicatedApplyMeta) string { return "" }
 func (d *database) replicatedRelationPath(string) string              { return "" }
-func (d *database) distributedTransactionStatePath() string           { return "" }
+type distributedTxnSeam interface {
+	DistributedTransactionMember() string
+	DistributedTransactionStatePath(DriverHost) string
+	DistributedTransactionStateOptions() durable.Options
+	ValidateDistributedTransactionStateTable(*durable.Table) error
+	ValidateReplicatedUserTableName(string) error
+}
+
+func currentDistributedTxnSeam() distributedTxnSeam {
+	if seam := currentClusterSeam(); seam != nil {
+		if ds, ok := seam.(distributedTxnSeam); ok {
+			return ds
+		}
+	}
+	return nil
+}
+
+func distributedTransactionMemberName() string {
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		return ds.DistributedTransactionMember()
+	}
+	return distributedTransactionMember
+}
+
+func (d *database) distributedTransactionStatePath() string {
+	if d == nil {
+		return ""
+	}
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		return ds.DistributedTransactionStatePath(databaseHost{d: d})
+	}
+	return ""
+}
 func (t *tx) checkDistributedTargetLocked() error                     { return nil }
 
 func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (*rows, error) {
@@ -304,7 +336,12 @@ func (d *database) validateReplicatedCatalog() error {
 func (*replicatedApplyMeta) validate(*ReplicatedShardStoreIdentity) error {
 	return errNoReplBuild
 }
-func validateReplicatedUserTableName(string) error { return errNoReplBuild }
+func validateReplicatedUserTableName(name string) error {
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		return ds.ValidateReplicatedUserTableName(name)
+	}
+	return errNoReplBuild
+}
 func (*replicatedApplyMeta) matchesOptions(ReplicatedShardStoreIdentity, ReplicatedOpenOptions) bool {
 	return false
 }
@@ -312,13 +349,23 @@ func randomShardStoreIdentity(ShardStoreBinding) (ShardStoreIdentity, error) {
 	return ShardStoreIdentity{}, errNoReplBuild
 }
 func addReplicatedSchemaStageProtection(string, *protectedStoragePaths) error { return nil }
-func distributedTransactionStateOptions() durable.Options                     { return durable.Options{} }
+func distributedTransactionStateOptions() durable.Options {
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		return ds.DistributedTransactionStateOptions()
+	}
+	return durable.Options{}
+}
 func replicatedApplyDurableOptions(struct{}) durable.Options                  { return durable.Options{} }
 func replicatedCaptureDurableOptions(struct{}) durable.Options                { return durable.Options{} }
 func readReplicatedRelationDirectory(string) ([]replicatedAddedRelation, error) {
 	return nil, errNoReplBuild
 }
-func validateDistributedTransactionStateTable(*durable.Table) error { return errNoReplBuild }
+func validateDistributedTransactionStateTable(collection *durable.Table) error {
+	if ds := currentDistributedTxnSeam(); ds != nil {
+		return ds.ValidateDistributedTransactionStateTable(collection)
+	}
+	return errNoReplBuild
+}
 func validateReplicatedApplyTable(*durable.Table, struct{}, replicatedStoreSidecars) error {
 	return errNoReplBuild
 }

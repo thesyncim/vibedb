@@ -43,34 +43,9 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 65 non-test Go files that import `unsafe`:
+The root module contains 40 non-test Go files that import `unsafe`:
 
 ```text
-autosplit/recorder.go
-clusterdriver/replicated_point_read_session.go
-gateway/catalog.go
-gateway/cluster_insert.go
-gateway/executor.go
-gateway/index_metadata.go
-gateway/live_graph.go
-gateway/live_graph_lanes.go
-gateway/pgwire_write.go
-gateway/replicated_request_ledger_stream_reader.go
-gateway/replicated_table.go
-internal/colwire/decode.go
-internal/distributedtxn/replicated_codec.go
-internal/exchange/registry.go
-internal/gatewayruntime/serve_request_wire.go
-internal/raftservice/owner.go
-internal/raftstore/namespace_proof_darwin.go
-internal/raftstore/namespace_proof_linux.go
-internal/raftstore/preallocate_windows.go
-internal/raftstore/ready_write_linux.go
-internal/rafttransport/frame.go
-internal/replicatedstate/apply_batch.go
-internal/replicatedstate/codec_overlap.go
-internal/replicatedstate/mutation_canonical.go
-internal/replication/types.go
 pgwire/extended.go
 pgwire/pgerror.go
 pkg/storeio/column_block_text.go

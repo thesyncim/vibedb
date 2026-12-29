@@ -4,7 +4,7 @@
 
 An `AS OF SYSTEM TIME` query reconstructs the committed state at a single
 hybrid logical timestamp `T` across every shard it reads. The
-[gateway](../../gateway/as_of.go) resolves the clause once and forwards that
+[gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/as_of.go) resolves the clause once and forwards that
 exact timestamp to all participating shards, each of which must answer at `T`
 or refuse the request:
 
@@ -19,7 +19,7 @@ complete.
 
 History collection starts lazily on a group's first historical read, so an
 initial query against a cold group can fail. The
-[shard executor](../../shardservice/replicated_query_execute.go) admits only
+[shard executor](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_query_execute.go) admits only
 read-only queries and rejects requests that carry a transaction, an exchange,
 a repartition, a document scan, or a global index lookup.
 
@@ -81,7 +81,7 @@ exactly repeatable result must pass an absolute timestamp.
 ### Executing the query
 
 The shard opens the query through `NewAsOfReadSession`
-([replicated_read_session.go](../../clusterdriver/replicated_read_session.go)).
+([replicated_read_session.go](https://github.com/thesyncim/vibedb-cluster/blob/main/clusterdriver/replicated_read_session.go)).
 The session pins the latest published cut, then overlays the before-images
 above `T` for every relation the query is admitted to read, as if they were
 private uncommitted writes. Planning, index selection, and execution then run
@@ -90,7 +90,7 @@ undo records of all those relations together.
 
 Bounded-staleness reads (`ReadStale` without `AS OF`) reuse the same window
 opportunistically: when it is already armed and covers the requested cut, the
-[follower read](../../internal/raftservice/follower_read.go) is served exactly
+[follower read](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/follower_read.go) is served exactly
 at that cut, and otherwise from the latest applied state, which satisfies the
 staleness bound. Those reads never arm the window.
 
@@ -114,7 +114,7 @@ and a cut that is not yet closed maps to `ErrorReadCutNotClosed`. The undo
 bound surfaces as the standard read-buffer-bound refusal.
 
 Each replica maintains its own window and closes timestamps at its own applied
-index, so the [gateway](../../gateway/replicated_query.go) tries other replicas
+index, so the [gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_query.go) tries other replicas
 before it reports a refusal:
 
 ```mermaid
@@ -228,7 +228,7 @@ durable backup.
 
 ## Backup at a timestamp
 
-The [backup reader](../../cmd/vibedb-shard/rf3_backup_consistent.go) exports a
+The [backup reader](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_backup_consistent.go) exports a
 group at the coordinator's cut `T` in the following order:
 
 1. Arm the window, so that writes committing above `T` from here on can be
@@ -243,7 +243,7 @@ group at the coordinator's cut `T` in the following order:
    it directly. Otherwise pin an as-of cut at the same or a later applied index
    and rewind the snapshot through it.
 
-The [artifact writer](../../internal/replicatedstate/as_of_artifact.go) merges
+The [artifact writer](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/as_of_artifact.go) merges
 each relation's rows in key order with the earliest before-image strictly
 above the cut. For the version history above, an export at `T = 15` emits
 `Ada` even though the row was later renamed and deleted.
@@ -269,20 +269,20 @@ for the commands.
 
 | Concern | Source | Tests |
 | --- | --- | --- |
-| Clause parsing and timestamp bounds | [as_of.go](../../gateway/as_of.go), [profile.go](../../gateway/profile.go) | [as_of_test.go](../../gateway/as_of_test.go) |
-| Replica selection and retry | [replicated_query.go](../../gateway/replicated_query.go) | [as_of_test.go](../../gateway/as_of_test.go) |
-| SQL session over a rewound cut | [replicated_read_session.go](../../clusterdriver/replicated_read_session.go), [replicated_query_execute.go](../../shardservice/replicated_query_execute.go) | [replicated_as_of_test.go](../../shardservice/replicated_as_of_test.go) |
-| Window, pool, floor, bounds, staging | [before_images.go](../../internal/replicatedstate/before_images.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
-| As-of cut and point lookup | [as_of_read.go](../../internal/replicatedstate/as_of_read.go), [data_read.go](../../internal/replicatedstate/data_read.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
-| Closed timestamp | [closed_timestamp.go](../../internal/replicatedstate/closed_timestamp.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |
-| Rewound backup artifact | [as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go) | [as_of_artifact_test.go](../../internal/replicatedstate/as_of_artifact_test.go), [as_of_artifact_alloc_test.go](../../internal/replicatedstate/as_of_artifact_alloc_test.go) |
-| Apply hooks | [apply.go](../../internal/replicatedstate/apply.go), [apply_batch.go](../../internal/replicatedstate/apply_batch.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |
-| Refusals on the wire | [replicated_query.go](../../shardservice/replicated_query.go) | [replicated_as_of_test.go](../../shardservice/replicated_as_of_test.go) |
+| Clause parsing and timestamp bounds | [as_of.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/as_of.go), [profile.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/profile.go) | [as_of_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/as_of_test.go) |
+| Replica selection and retry | [replicated_query.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_query.go) | [as_of_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/as_of_test.go) |
+| SQL session over a rewound cut | [replicated_read_session.go](https://github.com/thesyncim/vibedb-cluster/blob/main/clusterdriver/replicated_read_session.go), [replicated_query_execute.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_query_execute.go) | [replicated_as_of_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_as_of_test.go) |
+| Window, pool, floor, bounds, staging | [before_images.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/before_images.go) | [before_images_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/before_images_test.go) |
+| As-of cut and point lookup | [as_of_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/as_of_read.go), [data_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/data_read.go) | [before_images_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/before_images_test.go) |
+| Closed timestamp | [closed_timestamp.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp.go) | [closed_timestamp_history_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp_history_test.go) |
+| Rewound backup artifact | [as_of_artifact.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/as_of_artifact.go) | [as_of_artifact_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/as_of_artifact_test.go), [as_of_artifact_alloc_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/as_of_artifact_alloc_test.go) |
+| Apply hooks | [apply.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/apply.go), [apply_batch.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/apply_batch.go) | [closed_timestamp_history_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp_history_test.go) |
+| Refusals on the wire | [replicated_query.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_query.go) | [replicated_as_of_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_as_of_test.go) |
 
 `TestAsOfSystemTimePropagatesSingleReadCutAcrossMultiGroupJoin` verifies that a
 join over several groups sends every group the same cut. Each refusal and
 lifecycle transition has a dedicated test in
-[before_images_test.go](../../internal/replicatedstate/before_images_test.go):
+[before_images_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/before_images_test.go):
 
 | Test | What it verifies |
 | --- | --- |
@@ -295,7 +295,7 @@ lifecycle transition has a dedicated test in
 | `TestAsOfIdleGroupCannotStarveAnotherGroup` | An idle group's history does not pin the shared pool. |
 
 The history tests in
-[closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go)
+[closed_timestamp_history_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp_history_test.go)
 release a later transaction first and then execute reads at the closure and at
 random timestamps across reopens and eviction. `TestAsOfMutationsAreCaught`
 injects four faults (recording the entry clock for a release, dropping index

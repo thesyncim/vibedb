@@ -666,7 +666,7 @@ precedence over later ones.
 
 The gateway also supports ordered and limited updates and deletes over
 non-primary-key predicates. See the
-[RF3 tests](../../gateway/replicated_sql_dml_test.go) and
+[RF3 tests](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_dml_test.go) and
 [cluster transaction limits](../api/pgwire.md#writes-on-the-cluster-endpoint).
 
 ## SELECT, expressions, and predicates
@@ -1215,4 +1215,4 @@ default file catalog; RF3 enforces separate
 | Transactions, writes, and foreign keys | [Inserts](../../sql/driver/write_insert.go), [updates](../../sql/driver/write_update.go), [transactions](../../sql/driver/tx.go), [foreign keys](../../sql/driver/foreign_key.go) |
 | Partitions and columnar tables | [Partition metadata](../../sql/driver/partition.go), [partition DDL](../../sql/driver/partition_ddl.go), [pruning](../../sql/driver/partition_prune.go), [columnar layout](../../sql/driver/columnar.go) |
 | Materialized views, statistics, and roles | [Materialized views](../../sql/driver/matview.go), [statistics](../../sql/driver/analyze.go), [roles](../../sql/driver/rbac.go) |
-| Replicated RF3 operations | [Replicated writes](../../gateway/replicated_sql_dml.go), [distributed transactions](../../gateway/replicated_sql_transaction.go) |
+| Replicated RF3 operations | [Replicated writes](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_dml.go), [distributed transactions](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_transaction.go) |

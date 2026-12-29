@@ -923,10 +923,10 @@ of the directory cannot determine the transaction outcome.
 ## Raft WAL and replicated hidden state
 
 Two Raft log formats are current. The
-[node store](../internal/raftstore/node_store.go) shares one
-[segmented log](../internal/raftstore/seglog/) and descriptor catalog
+[node store](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go) shares one
+[segmented log](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog) and descriptor catalog
 among all the groups on a node. The
-[individual log](../internal/raftstore/header.go) serves a single group
+[individual log](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/header.go) serves a single group
 and uses preallocated, 4 KiB-aligned AES-256-GCM records with digest
 chaining and alternating current slots. The
 [durability chapter](formats/wal-and-durability.md) specifies both.
@@ -936,7 +936,7 @@ activates a new WAL base rather than sending `MsgSnap`.
 
 Because the replicated state machine stores private rows alongside
 user data and reopen rejects unknown rows, decode the
-[state document](../internal/replicatedstate/state_codec.go) before
+[state document](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/state_codec.go) before
 checking snapshot counts. Each owner allocates row keys inside one
 16-prefix [key block](https://github.com/thesyncim/vibekit/blob/v0.5.0/systemkey/prefix.go), and compile-time
 checks keep the blocks adjacent and disjoint:
@@ -955,14 +955,14 @@ checks keep the blocks adjacent and disjoint:
 ### Sessions and pins
 
 An execution pin keeps the schema available while a request runs. The
-[binding](../internal/executionpin/types.go) is 281 bytes: the first
+[binding](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/executionpin/types.go) is 281 bytes: the first
 89 bytes identify the request (scope, principal, request ID, tenant
 digest, big-endian issuer epoch and sequence, and issuer lane), and
 the remaining 192 bytes bind its digest, catalog generation, manifest
 and authority digests, target count, contract digest, and ledger home.
 
-An [execution command](../internal/executionpin/command.go) occupies
-493 bytes and the [stored record](../internal/executionpin/record.go)
+An [execution command](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/executionpin/command.go) occupies
+493 bytes and the [stored record](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/executionpin/record.go)
 681 bytes. A session-held lease stores the holder's 32-byte digest and
 little-endian epoch, whereas ledger acquisition zeroes both fields.
 Schema-pin release deletes the record and active index entry together,
@@ -981,7 +981,7 @@ are permanently retired.
 
 ### Route gates and snapshot totals
 
-A [route gate](../internal/routegate/) allows topology changes to
+A [route gate](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/routegate) allows topology changes to
 drain a group exclusively: operations 1, 2, and 3 begin, release, and
 compact the drain. A drain becomes active once transaction and pin
 counts reach zero, and gate commands cannot create pins.
@@ -1003,13 +1003,13 @@ system-table boundary and footer; bytes 440–448 of the resume cursor's
 
 ### Request ledger
 
-The [storage key](../internal/requestledger/storage_key.go) selects
+The [storage key](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/storage_key.go) selects
 the record decoder. The sizes below distinguish fixed records from
 headers followed by variable payloads:
 
 | Kind | Record | Size in bytes |
 | ---: | --- | --- |
-| 1 | [Head](../internal/requestledger/head_page.go) | 872 header |
+| 1 | [Head](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/head_page.go) | 872 header |
 | 2 | Plan page | 208 header |
 | 3 | Pending wave, without route-gate pin | 224 header |
 | 4 | Terminal | 560 header |
@@ -1020,7 +1020,7 @@ headers followed by variable payloads:
 | 9 | Prepared terminal | 528 header |
 | 10 | Schema-pin release | 448 header |
 
-The [open-request index](../internal/requestledger/open_request_index.go)
+The [open-request index](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/open_request_index.go)
 uses a 122-byte key (prefix `0x46`, 32-byte ledger home, canonical
 request key) and a one-byte constant value, adding 123 resident bytes
 on creation and removing them on completion or retirement. Scans emit
@@ -1031,7 +1031,7 @@ in big-endian order):
 key[89] digest[32] phase[1] revision[8] next_step[8] lease_expiry[8] pin_digest[32]
 ```
 
-Each [ledger command](../internal/requestledger/command.go) below
+Each [ledger command](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/command.go) below
 applies in a single log entry, conditional on the expected prior
 state:
 
@@ -1082,5 +1082,5 @@ session-based acquisition.
 
 - [Store codecs and format fixtures](../pkg/storeio/) define the byte layouts.
 - [Durable tables](../store/durable/) decide when to publish and recover them.
-- [Raft storage](../internal/raftstore/) preserves consensus state.
-- [Replicated state](../internal/replicatedstate/) validates private rows during recovery.
+- [Raft storage](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore) preserves consensus state.
+- [Replicated state](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate) validates private rows during recovery.

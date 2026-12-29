@@ -216,8 +216,8 @@ type ReadSessionHandle struct {
 func NewReadCutSession(
 	db DriverHost, options query.ExecOptions, relationCount int, reuse *ReadSessionHandle,
 ) (*ReadSessionHandle, error) {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok {
 		return nil, ErrDatabaseClosed
 	}
 	h := reuse
@@ -519,8 +519,8 @@ func PreparedStmtHost(p *Prepared) StmtHost {
 }
 
 func PreparedLayoutToken(p *Prepared, db DriverHost) (*LayoutToken, string, bool) {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil || p == nil || p.statement == nil || p.statement.query == nil ||
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok || p == nil || p.statement == nil || p.statement.query == nil ||
 		p.session == nil || p.session.conn == nil || p.session.conn.db != dh.d {
 		return nil, "", false
 	}
@@ -566,24 +566,24 @@ func PreparedReuseRetainedBytes(p *Prepared) (int64, bool) {
 
 // DriverHost helpers for replicated read sessions and graph probes.
 func DriverLayoutTokenPtr(db DriverHost) *LayoutToken {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok {
 		return nil
 	}
 	return dh.d.layoutEpoch.Load().identityToken()
 }
 
 func DriverRLockContext(ctx context.Context, db DriverHost) error {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok {
 		return ErrDatabaseClosed
 	}
 	return rlockContext(ctx, &dh.d.mu)
 }
 
 func DriverTableLayoutMatches(db DriverHost, name string, tbl TableHost, primaryKeys []string) (int, bool) {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok {
 		return 0, false
 	}
 	th, ok := tbl.(tableHost)
@@ -616,8 +616,8 @@ func DriverTableLayoutMatches(db DriverHost, name string, tbl TableHost, primary
 }
 
 func DriverCachedReplicatedStore(db DriverHost) *ReplicatedShardStoreIdentity {
-	dh, ok := db.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(db)
+	if !ok {
 		return nil
 	}
 	return dh.d.cachedReplicatedShardStore()

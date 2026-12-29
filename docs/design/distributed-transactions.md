@@ -238,7 +238,7 @@ active wave payload (roughly 1 MiB for small writes; replays use the sealed
 contract's bound). Up to 1,024 requests queue in FIFO order, returning `53200`
 before admission if the queue fills or a deadline expires (caller cancellation
 stays cancellation); see
-[reservation code](../../gateway/replicated_request_stream_budget.go). Each
+[reservation code](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_stream_budget.go). Each
 group also caps unpaged resident transaction state at 128 MiB, while manifests
 may span multiple pages.
 
@@ -246,14 +246,14 @@ The legacy `vibedb-shard serve` path journals its coordinator locally. A
 recoverer may abort a staged coordinator only after its `RecoveryLease`
 expires; every journaled owner step renews the lease, checking the lease
 writes nothing, and reopening a journal starts a full lease (see
-[the journal test](../../internal/distributedtxn/journal_test.go)). The
+[the journal test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal_test.go)). The
 gateway runs one recovery pass at startup before serving, and thereafter a
 writer whose stage or prepare hits an overlapping target (or a coherent reader
 whose read fence encounters one) triggers a pass inline. Because a pass
 settles only expired coordinators, conflicts trigger at most one pass per
 lease, and conflicts arriving during an active pass return without waiting;
 see `TestLegacyConflictRecoversExpiredCoordinatorInline` in
-[recovery_test.go](../../gateway/recovery_test.go).
+[recovery_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/recovery_test.go).
 
 ### Read spans and phantoms
 
@@ -322,7 +322,7 @@ index plus only the transaction's own prepare entries and coordinator begin in
 that group, so any other log entry—including an unrelated write, retry, or
 leader change—can trigger a serialization retry. Read-only and
 snapshot-isolation transactions skip these barriers. The
-[fence test](../../gateway/replicated_scan_fence_test.go) exercises a
+[fence test](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_scan_fence_test.go) exercises a
 concurrent insert into an empty scan and verifies cleanup after abort; RF3 now
 validates spans directly and uses range checks instead.
 
@@ -343,7 +343,7 @@ validates spans directly and uses range checks instead.
   order; groups with spans commit in one phase only via
   `SingleGroupSpanCommitter` and otherwise use two phases.
 
-[`read_span_test.go`](../../internal/distributedtxn/read_span_test.go) logs
+[`read_span_test.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/read_span_test.go) logs
 concurrent guarded inserts and verifies them with
 `histcheck.CheckSerializable`, checking for cycles—including predicate
 anti-dependencies—in the direct serialization graph.
@@ -440,30 +440,30 @@ buffers listed above do not yet spill to scratch files.
 
 | Claim | Test |
 | --- | --- |
-| A two-target transaction across two real RF3 groups completes while a leader is isolated. | `TestTwoRealRF3GroupsExecuteFusedTwoTargetTransactionAcrossLeaderIsolation` in [owner_rf3_multigroup_transaction_test.go](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
-| Both groups commit one transaction at one timestamp. | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` in [owner_rf3_commit_timestamp_test.go](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) |
-| A prepare that meets another transaction's intent votes no. | `TestTransactionFusedPrepareMeetingForeignIntentVotesNo` in [transaction_intent_conflict_test.go](../../internal/replicatedstate/transaction_intent_conflict_test.go) |
+| A two-target transaction across two real RF3 groups completes while a leader is isolated. | `TestTwoRealRF3GroupsExecuteFusedTwoTargetTransactionAcrossLeaderIsolation` in [owner_rf3_multigroup_transaction_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
+| Both groups commit one transaction at one timestamp. | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` in [owner_rf3_commit_timestamp_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner_rf3_commit_timestamp_test.go) |
+| A prepare that meets another transaction's intent votes no. | `TestTransactionFusedPrepareMeetingForeignIntentVotesNo` in [transaction_intent_conflict_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_intent_conflict_test.go) |
 | The read-only checks hold intents and change no row. | `TestTransactionCheckKindsHoldIntentsAndChangeNoRow` |
-| A read refused by an intent settles that intent's owner directly, and so does a stage. | `TestLiveRF3IntentConflictSettlesOwnerDirectly`, `TestLiveRF3StageConflictSettlesOwnerDirectly` in [distributed_tx_replicated_record_test.go](../../gateway/distributed_tx_replicated_record_test.go) |
+| A read refused by an intent settles that intent's owner directly, and so does a stage. | `TestLiveRF3IntentConflictSettlesOwnerDirectly`, `TestLiveRF3StageConflictSettlesOwnerDirectly` in [distributed_tx_replicated_record_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_tx_replicated_record_test.go) |
 | A lost gateway's record that no request meets is settled when another transaction resolves on the same anchor. | `TestLiveRF3AnchorTouchSettlesLostRecord` |
 | A stalled commit is push-aborted after its lease, and a commit survives the loss of its gateway. | `TestLiveRF3ReplicatedRecordPushAbortsStalledCommit`, `TestLiveRF3ReplicatedRecordCommitSurvivesGatewayLoss` |
 | A recovery pass that finds nothing to settle proposes nothing. | `TestLiveRF3ReplicatedRecordRecoveryIdleProposesNothing` |
-| An insert into a range another transaction scanned conflicts at commit, so the phantom write skew has no committed cycle. | `TestInteractivePhantomWriteSkewIsSerializable` and `TestInteractivePhantomWriteSkewConcurrentHistory` in [read_span_test.go](../../internal/distributedtxn/read_span_test.go) |
-| A scan fenced at its first page visits each row once and reads it as it was before the statement, while the statement rewrites, deletes and inserts rows between pages in the scanned group and in later ones. | `TestScanPrefixPageFenceHidesWritesStagedMidScan` and `TestScanPrefixPageFenceRollback` in [scan_fence_test.go](../../internal/distributedtxn/scan_fence_test.go) |
-| A cluster `UPDATE` or `DELETE` changes each row once across pages, and its read side does not grow with the table. | `TestDistributedTxStreamedUpdateDeleteTouchEachRowOnce` and `TestDistributedTxStreamedDMLReadSideMemory` in [distributed_tx_stream_dml_test.go](../../gateway/distributed_tx_stream_dml_test.go) |
-| On RF3, the phantom write skew has no committed cycle across two gateways, in one and in two phases. A transaction's own writes inside its scanned range, and another transaction's write elsewhere in the same group, do not fail it. | `TestLiveRF3PhantomWriteSkewIsSerializable` in [replicated_participant_phantom_test.go](../../gateway/replicated_participant_phantom_test.go) |
-| A range check fails on an insert, update, delete or pending intent in its range, exempts its owner's keys, and refuses a one-phase commit's writes with it. | `TestRangeCheckDecidesListedKeysValuesAndIntents` and `TestRangeCheckLongKeysPastTheInlineIntentBound` in [transaction_range_check_test.go](../../internal/replicatedstate/transaction_range_check_test.go) |
-| A creation below a group's reclaim floor is refused and writes nothing, and every kind of creation is covered. | `TestReclaimFloorCoversEveryCreation`, `TestReclaimFloorRefusesLatePrepareAfterReclaim` in [transaction_reclaim_floor_test.go](../../internal/replicatedstate/transaction_reclaim_floor_test.go) |
-| A staging transaction that a floor refuses raises its record's begin and reissues the stage, and its stages carry the record's begin, not their read timestamp. | `TestReclaimFloorLiveTransactionRaisesBegin`; `TestLiveRF3StagesCarryRaisedRecordBegin` in [replicated_txn_begin_test.go](../../gateway/replicated_txn_begin_test.go) |
-| A durable request whose coordinator begin a floor refused aborts from any interrupted wave, and its abort tail, manifest appends included, settles below the floor. | `TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave` in [replicated_request_floor_test.go](../../gateway/replicated_request_floor_test.go); `TestReclaimFloorSettlesRefusedRequestAbortTail`, `TestReclaimFloorSettlesRefusedRequestManifestAppend` in [transaction_reclaim_floor_abort_test.go](../../internal/replicatedstate/transaction_reclaim_floor_abort_test.go) |
-| A coordinator begin met by a drain is refused for good, on every replica and across a reopen, and transactions begun earlier still finish. | `TestCoordinatorBeginDuringDrainIsRefusedForGood`, `TestSchemaChangeAppliesAroundDrainedBegin`, `TestRefusedBeginKeepsOlderTransactions` in [transaction_coordinator_drain_test.go](../../internal/replicatedstate/transaction_coordinator_drain_test.go) |
-| A statement aborted at a floor is re-planned under a new identity, and any other abort is not. | `TestPostgreSQLCoordinatedWriteRetriesReclaimedAbort` in [pgwire_write_reclaimed_test.go](../../internal/gatewayruntime/pgwire_write_reclaimed_test.go) |
-| The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
+| An insert into a range another transaction scanned conflicts at commit, so the phantom write skew has no committed cycle. | `TestInteractivePhantomWriteSkewIsSerializable` and `TestInteractivePhantomWriteSkewConcurrentHistory` in [read_span_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/read_span_test.go) |
+| A scan fenced at its first page visits each row once and reads it as it was before the statement, while the statement rewrites, deletes and inserts rows between pages in the scanned group and in later ones. | `TestScanPrefixPageFenceHidesWritesStagedMidScan` and `TestScanPrefixPageFenceRollback` in [scan_fence_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/scan_fence_test.go) |
+| A cluster `UPDATE` or `DELETE` changes each row once across pages, and its read side does not grow with the table. | `TestDistributedTxStreamedUpdateDeleteTouchEachRowOnce` and `TestDistributedTxStreamedDMLReadSideMemory` in [distributed_tx_stream_dml_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_tx_stream_dml_test.go) |
+| On RF3, the phantom write skew has no committed cycle across two gateways, in one and in two phases. A transaction's own writes inside its scanned range, and another transaction's write elsewhere in the same group, do not fail it. | `TestLiveRF3PhantomWriteSkewIsSerializable` in [replicated_participant_phantom_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_participant_phantom_test.go) |
+| A range check fails on an insert, update, delete or pending intent in its range, exempts its owner's keys, and refuses a one-phase commit's writes with it. | `TestRangeCheckDecidesListedKeysValuesAndIntents` and `TestRangeCheckLongKeysPastTheInlineIntentBound` in [transaction_range_check_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_range_check_test.go) |
+| A creation below a group's reclaim floor is refused and writes nothing, and every kind of creation is covered. | `TestReclaimFloorCoversEveryCreation`, `TestReclaimFloorRefusesLatePrepareAfterReclaim` in [transaction_reclaim_floor_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_reclaim_floor_test.go) |
+| A staging transaction that a floor refuses raises its record's begin and reissues the stage, and its stages carry the record's begin, not their read timestamp. | `TestReclaimFloorLiveTransactionRaisesBegin`; `TestLiveRF3StagesCarryRaisedRecordBegin` in [replicated_txn_begin_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_txn_begin_test.go) |
+| A durable request whose coordinator begin a floor refused aborts from any interrupted wave, and its abort tail, manifest appends included, settles below the floor. | `TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave` in [replicated_request_floor_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_floor_test.go); `TestReclaimFloorSettlesRefusedRequestAbortTail`, `TestReclaimFloorSettlesRefusedRequestManifestAppend` in [transaction_reclaim_floor_abort_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_reclaim_floor_abort_test.go) |
+| A coordinator begin met by a drain is refused for good, on every replica and across a reopen, and transactions begun earlier still finish. | `TestCoordinatorBeginDuringDrainIsRefusedForGood`, `TestSchemaChangeAppliesAroundDrainedBegin`, `TestRefusedBeginKeepsOlderTransactions` in [transaction_coordinator_drain_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_coordinator_drain_test.go) |
+| A statement aborted at a floor is re-planned under a new identity, and any other abort is not. | `TestPostgreSQLCoordinatedWriteRetriesReclaimedAbort` in [pgwire_write_reclaimed_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/pgwire_write_reclaimed_test.go) |
+| The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal_test.go) |
 
 ## Source map
 
-- Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
-- Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../pkg/hlc/clock.go)
-- Interactive record & inline recovery: [gateway/replicated_txn_record.go](../../gateway/replicated_txn_record.go), [gateway/replicated_txn_recovery.go](../../gateway/replicated_txn_recovery.go), [gateway/replicated_decision_store.go](../../gateway/replicated_decision_store.go)
-- Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](../../gateway/replicated_request_recovery.go)
-- Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)
+- Codecs & apply: [internal/distributedtxn/replicated_codec.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_apply.go)
+- Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../pkg/hlc/clock.go)
+- Interactive record & inline recovery: [gateway/replicated_txn_record.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_txn_record.go), [gateway/replicated_txn_recovery.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_txn_recovery.go), [gateway/replicated_decision_store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_decision_store.go)
+- Runner & recovery: [gateway/replicated_request_transaction_runner.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery.go)
+- Process tests: `durable-rf3-multirelation.yml`, [`owner_rf3_multigroup_transaction_test.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner_rf3_multigroup_transaction_test.go)

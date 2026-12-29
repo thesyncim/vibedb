@@ -416,4 +416,4 @@ commands as shown above.
 
 See the [exception tests](../../sql/driver/procedure_exception_flow_test.go),
 [exported cursor tests](../../sql/driver/procedure_results_test.go), and
-[RF3 output tests](../../gateway/pgwire_procedure_output_test.go).
+[RF3 output tests](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/pgwire_procedure_output_test.go).

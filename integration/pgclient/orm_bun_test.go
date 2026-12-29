@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -206,12 +205,6 @@ func BenchmarkBunLookup(b *testing.B) {
 		_, dsn := serveCatalog(b, openCatalog(b, filepath.Join(b.TempDir(), "bun.vdb")))
 		benchmarkBunLookup(b, openBun(b, bunWirePool(dsn)))
 	})
-	if os.Getenv("VIBEDB_TEST_CLUSTER_PGX") == "1" {
-		b.Run("ClusterRF3", func(b *testing.B) {
-			dsn, _ := acquireSharedORMCluster(b)
-			benchmarkBunLookup(b, openBun(b, bunWirePool(dsn)))
-		})
-	}
 }
 
 func benchmarkBunLookup(b *testing.B, db *bun.DB) {

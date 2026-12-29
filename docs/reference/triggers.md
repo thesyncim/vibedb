@@ -419,4 +419,4 @@ that escapes the handler aborts the triggering statement.
 
 ## Source map
 
-- [cascade tests](../../sql/driver/foreign_key_trigger_test.go) · [RF3 audit writes](../../gateway/pgwire_trigger_action_test.go) · [RF3 transition tables](../../gateway/pgwire_transition_trigger_test.go)
+- [cascade tests](../../sql/driver/foreign_key_trigger_test.go) · [RF3 audit writes](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/pgwire_trigger_action_test.go) · [RF3 transition tables](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/pgwire_transition_trigger_test.go)

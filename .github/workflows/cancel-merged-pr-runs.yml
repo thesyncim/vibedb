@@ -21,15 +21,7 @@ jobs:
         group:
           - ci-pull_request
           - docs
-          - durable-rf3-external
-          - durable-rf3-multirelation
-          - fused-node-rf3
-          - node-memory
-          - restore-rf3-external
-          - seamless-scale-in-out
           - snapshot-promotion
-          - stale-read-rf3
-          - wal-retention-pull_request
     concurrency:
       group: ${{ matrix.group }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true

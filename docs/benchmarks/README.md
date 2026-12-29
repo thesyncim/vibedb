@@ -683,12 +683,12 @@ separately on APFS with
 
 - Run the [allocation gate](../../bench/gate/README.md) to compare a patch against its Git base.
 - Use the [competitive suite](../../bench/competitive/README.md) for cross-engine runs. Check [coverage](../../bench/competitive/COVERAGE.md) and [published results](../../bench/competitive/RESULTS.md) separately.
-- Exercise faults across real processes with [RF3 chaos](../../bench/rf3chaos/README.md).
+- Exercise faults across real processes with RF3 chaos.
 - Run the [LexSimplex workload](../../bench/lexsimplex/README.md) for temporal ranges, text indexes and joins over generated legal text, or against a PostgreSQL 16 database holding the same data.
 
 ## CI fixtures
 
-The optional primary-format job in [fused-node RF3](../../.github/workflows/fused-node-rf3.yml)
+The optional primary-format job in fused-node RF3
 uses a [checksum alignment control](format-research-2026-09-05/rank-affine/checksum-alignment-control/README.md)
 to test whether loop placement affects measurements.
 
@@ -794,7 +794,7 @@ delivery (end-to-end counters include those costs).
 
 #### Across three Linux guests
 
-Run the [clock fault matrix](../../.github/workflows/clock-fault-matrix.yml)
+Run the clock fault matrix
 and inspect the six `guest-graph` logs. Each job verifies 1,000 routes and
 costs—either repeating metro or alternating ferry and metro—with each guest
 hosting one voter per group and confirming that it leads one group before
@@ -1024,7 +1024,7 @@ GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^Benchmark
 
 ### Inherited receipt archives
 
-The [two-hop recovery test](../../cmd/vibedb-shard/rf3_receipt_history_test.go)
+The [two-hop recovery test](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_receipt_history_test.go)
 transfers data over loopback sockets across three separate inventory
 directories, closing each inventory before reopening the next and verifying
 the same receipt without a running source. Because the transport uses test
@@ -1050,7 +1050,7 @@ GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^Benchmark
 
 ### Searching receipt archives
 
-The [lookup benchmarks](../../cmd/vibedb-shard/rf3_receipt_lookup_test.go)
+The [lookup benchmarks](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_receipt_lookup_test.go)
 compare `70de7091e` against bounded per-file search caches using medians of
 three interleaved runs on an M4 Max (two Go processors, 30,000 warm local
 lookups or 5,000 loopback requests per run).
@@ -1075,7 +1075,7 @@ GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^Benchmark
 
 ### Retrying an archive publication
 
-The [rewrite benchmark](../../cmd/vibedb-shard/rf3_split_receipts_test.go)
+The [rewrite benchmark](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_split_receipts_test.go)
 starts with a published 896 KiB archive containing 16,384 records and compares
 `d41541cb6` with streaming comparison across medians of three interleaved
 30-replacement runs on the same Apple M4 Max (two Go processors).

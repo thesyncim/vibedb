@@ -84,5 +84,5 @@ The `source_transactions_active` barrier triggers recovery across all ledger ran
 
 ## Source map
 
-- [autosplit/tracker.go](../../autosplit/tracker.go) · [internal/hotshard/controller.go](../../internal/hotshard/controller.go) · [internal/hotshard/static_capacity.go](../../internal/hotshard/static_capacity.go)
-- [internal/topologyscheduler/admission.go](../../internal/topologyscheduler/admission.go) · [dev-hot-split.yml](../../.github/workflows/dev-hot-split.yml)
+- [autosplit/tracker.go](https://github.com/thesyncim/vibedb-cluster/blob/main/autosplit/tracker.go) · [internal/hotshard/controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/hotshard/controller.go) · [internal/hotshard/static_capacity.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/hotshard/static_capacity.go)
+- [internal/topologyscheduler/admission.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/topologyscheduler/admission.go) · dev-hot-split.yml

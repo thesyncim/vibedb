@@ -182,7 +182,7 @@ On a replicated catalog, each standalone SQL statement commits atomically, while
 | `INSERT ... VALUES` | `ON CONFLICT DO NOTHING`, `DO UPDATE` and `RETURNING` |
 | `INSERT ... SELECT` | `ON CONFLICT` as for `VALUES`. The gateway holds the selected rows in memory. |
 | `DO UPDATE` that changes the primary key | The row moves, across shards if needed. |
-| `UPDATE`, `DELETE`, `MERGE` | The gateway also maintains global indexes. [Mutation tests](../../gateway/replicated_sql_dml_test.go) cover ordering and limits. |
+| `UPDATE`, `DELETE`, `MERGE` | The gateway also maintains global indexes. [Mutation tests](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_dml_test.go) cover ordering and limits. |
 | Row locks | `NOWAIT` fails immediately. `SKIP LOCKED` omits locked rows. |
 | `COPY FROM STDIN` | One atomic autocommit import of any row count, within the transaction bounds below. |
 
@@ -232,7 +232,7 @@ Gateways poll the replicated job directory every five seconds, and each owner re
 | Canceled job or no resumable plan | Recovery frees queue entries and discards tracked private work. Failed cleanup stays visible for retry. A peer cannot reconnect a lost input stream. |
 | `unknown` after publication began | Check the catalog or backup status before resubmitting. |
 
-Before rolling out schema changes, test a representative insert covering defaults, checks, identity columns, and generated columns, and remember that unique index backfills fail if existing rows collide (see [composite constraints](../../gateway/cluster_multicolumn_unique_and_fk_test.go)). Wait for prepared transactions to settle before altering a table, as concurrent writes or rollouts can trigger `40001`. For transactional DDL, exercise savepoints, rollback, and commit on the same connection because the session holds the pending catalog.
+Before rolling out schema changes, test a representative insert covering defaults, checks, identity columns, and generated columns, and remember that unique index backfills fail if existing rows collide (see [composite constraints](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/cluster_multicolumn_unique_and_fk_test.go)). Wait for prepared transactions to settle before altering a table, as concurrent writes or rollouts can trigger `40001`. For transactional DDL, exercise savepoints, rollback, and commit on the same connection because the session holds the pending catalog.
 
 ### Read policies and error codes
 
@@ -322,5 +322,5 @@ Catalog introspection covers a subset of PostgreSQL tailored to captured queries
 | Connections and authentication | [Server options](../../pgwire/server.go), [session](../../pgwire/session.go), [SCRAM](../../pgwire/scram.go) |
 | Protocol and types | [Limits](../../pgwire/proto.go), [extended query](../../pgwire/extended.go), [rows](../../pgwire/rows.go), [errors](../../pgwire/pgerror.go) |
 | Session and catalog behavior | [Commands](../../pgwire/command.go), [discovery](../../pgwire/catalog_shim.go), [virtual tables](../../pgwire/catalog_virtual_tables.go) |
-| Cluster writes | [Gateway](../../gateway/pgwire_write_exec.go), [Go client tests](../../integration/pgclient/pgclient_test.go) |
+| Cluster writes | [Gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/pgwire_write_exec.go), [Go client tests](../../integration/pgclient/pgclient_test.go) |
 | Compatibility probes | [JDBC](../../integration/jdbc/README.md), [upstream regression suite](../../integration/pgcompat/README.md) |

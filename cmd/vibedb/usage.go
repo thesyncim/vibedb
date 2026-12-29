@@ -14,7 +14,7 @@ var errUsageReported = errors.New("usage error reported")
 // usageError is the one way a vibedb command reports a command-line mistake:
 // a line naming the command and what is wrong, then that command's usage, all
 // on w (stderr). It returns exit status 2. command is the subcommand path
-// without the program name, such as "cluster promote", and prefixes the
+// without the program name, such as "snapshot", and prefixes the
 // reason as every command's runtime errors are prefixed; "" means vibedb
 // itself.
 func usageError(w io.Writer, command, format string, args ...any) int {
@@ -30,17 +30,6 @@ func usageError(w io.Writer, command, format string, args ...any) int {
 // commandUsage prints the usage of command, or of every command when no
 // synopsis matches it.
 func commandUsage(w io.Writer, command string) {
-	for prefix := command; prefix != ""; {
-		if print := lookupCommandUsage(prefix); print != nil {
-			print(w)
-			return
-		}
-		i := strings.LastIndexByte(prefix, ' ')
-		if i < 0 {
-			break
-		}
-		prefix = prefix[:i]
-	}
 	printUsageLines(w, command)
 }
 

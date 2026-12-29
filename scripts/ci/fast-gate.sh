@@ -42,29 +42,11 @@ if [[ -n "${unformatted}" ]]; then
 	exit 1
 fi
 
-# 2. Buildgate and feature-state contracts.
-step "buildgate & featurestate tests"
-"${GO_BIN}" test -count=1 ./internal/buildgate/... ./internal/featurestate/...
+# 2. Buildgate contracts.
+step "buildgate tests"
+"${GO_BIN}" test -count=1 ./internal/buildgate/...
 
-# 3. Generated feature-state doc freshness (restore file on exit if it started clean).
-step "featurestate doc freshness"
-doc_was_clean=0
-if git diff --quiet -- docs/distributed-feature-state.md; then
-	doc_was_clean=1
-fi
-restore_doc() {
-	if ((doc_was_clean == 1)); then
-		git checkout -- docs/distributed-feature-state.md >/dev/null 2>&1 || true
-	fi
-}
-trap restore_doc EXIT
-"${GO_BIN}" generate ./internal/featurestate
-if ! git diff --exit-code -- docs/distributed-feature-state.md; then
-	echo "ERROR: docs/distributed-feature-state.md is out of date; run 'go generate ./internal/featurestate'." >&2
-	exit 1
-fi
-
-# 4. 4-target cross-compile check (no execution).
+# 3. 4-target cross-compile check (no execution).
 step "4-target cross-compile check"
 for target in linux/386 windows/386 windows/amd64 windows/arm64; do
 	os="${target%/*}"
@@ -73,11 +55,7 @@ for target in linux/386 windows/386 windows/amd64 windows/arm64; do
 	CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" "${GO_BIN}" test -run '^$' -exec=true ./...
 done
 
-# 5. Struct-density guard.
-step "struct-density guard"
-"${GO_BIN}" test -count=1 -run '^TestNormalBatchWorkspaceExplicitDensityAndWarmAllocations$' ./internal/replicatedstate
-
-# 6. Zero-alloc hot-path guards.
+# 4. Zero-alloc hot-path guards.
 step "zero-alloc hot-path guards"
 "${GO_BIN}" test -count=1 -run '^TestEmbeddedRecompileZeroAlloc$' .
 "${GO_BIN}" test -count=1 -run '^(TestLateMatToPGWireZeroAllocs|TestResultWireAllocations)$' ./pgwire

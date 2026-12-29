@@ -189,9 +189,9 @@ The generated certificates remain valid for 30 days from initial creation and ar
 
 ## Source map
 
-- [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) parses the options, prints the ready line and supervises the nodes.
-- [cmd/vibedb/cluster_dev_physical.go](../../cmd/vibedb/cluster_dev_physical.go) lays out the root and validates the listener addresses.
-- [cmd/vibedb/cluster_dev_ddl.go](../../cmd/vibedb/cluster_dev_ddl.go) provisions a table created through SQL.
-- [cmd/vibedb/cluster_dev_read_authority.go](../../cmd/vibedb/cluster_dev_read_authority.go) chooses and records the read-authority policy.
-- [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go) is the node process.
-- [internal/gatewayruntime/pgwire_ddl_process_test.go](../../internal/gatewayruntime/pgwire_ddl_process_test.go) starts this cluster from built binaries and runs DDL and writes through the SQL port.
+- cmd/vibedb/cluster_dev.go parses the options, prints the ready line and supervises the nodes.
+- cmd/vibedb/cluster_dev_physical.go lays out the root and validates the listener addresses.
+- cmd/vibedb/cluster_dev_ddl.go provisions a table created through SQL.
+- cmd/vibedb/cluster_dev_read_authority.go chooses and records the read-authority policy.
+- [cmd/vibedb-shard/serve_node.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/serve_node.go) is the node process.
+- [internal/gatewayruntime/pgwire_ddl_process_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/pgwire_ddl_process_test.go) starts this cluster from built binaries and runs DDL and writes through the SQL port.

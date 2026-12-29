@@ -1,19 +1,14 @@
 package pgclient_test
 
 import (
-	"bufio"
 	"context"
 	stdsql "database/sql"
 	"errors"
 	"fmt"
-	"net"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,8 +17,7 @@ import (
 type ormEndpointKind string
 
 const (
-	ormEndpointEmbedded   ormEndpointKind = "embedded"
-	ormEndpointClusterRF3 ormEndpointKind = "cluster-rf3"
+	ormEndpointEmbedded ormEndpointKind = "embedded"
 )
 
 type ormStatus string
@@ -132,16 +126,15 @@ func (s *ormScorecard) formatReport(ormFilter string) string {
 		title = fmt.Sprintf("ORM Compatibility Qualification Scorecard (%s)", ormFilter)
 	}
 	fmt.Fprintf(&b, "\n=== %s ===\n", title)
-	fmt.Fprintf(&b, "| %-10s | %-24s | %-38s | %-10s | %-11s |\n",
-		"ORM", "Category", "Capability", "Embedded", "Cluster-RF3")
-	fmt.Fprintf(&b, "|%s|%s|%s|%s|%s|\n",
+	fmt.Fprintf(&b, "| %-10s | %-24s | %-38s | %-10s |\n",
+		"ORM", "Category", "Capability", "Embedded")
+	fmt.Fprintf(&b, "|%s|%s|%s|%s|\n",
 		strings.Repeat("-", 12),
 		strings.Repeat("-", 26),
 		strings.Repeat("-", 40),
-		strings.Repeat("-", 12),
-		strings.Repeat("-", 13))
+		strings.Repeat("-", 12))
 
-	var embPass, embGap, clsPass, clsGap int
+	var embPass, embGap int
 	var gaps []ormCapabilityEntry
 	countStatus := func(m map[ormEndpointKind]ormCapabilityEntry, kind ormEndpointKind, pass, gap *int) string {
 		e, ok := m[kind]
@@ -160,13 +153,12 @@ func (s *ormScorecard) formatReport(ormFilter string) string {
 	for _, k := range order {
 		m := byKey[k]
 		embStatus := countStatus(m, ormEndpointEmbedded, &embPass, &embGap)
-		clsStatus := countStatus(m, ormEndpointClusterRF3, &clsPass, &clsGap)
-		fmt.Fprintf(&b, "| %-10s | %-24s | %-38s | %-10s | %-11s |\n",
-			k.orm, truncateCell(k.category, 24), truncateCell(k.capability, 38), embStatus, clsStatus)
+		fmt.Fprintf(&b, "| %-10s | %-24s | %-38s | %-10s |\n",
+			k.orm, truncateCell(k.category, 24), truncateCell(k.capability, 38), embStatus)
 	}
 
-	fmt.Fprintf(&b, "\nTotals: Embedded PASS=%d KNOWN-GAP=%d | Cluster-RF3 PASS=%d KNOWN-GAP=%d\n",
-		embPass, embGap, clsPass, clsGap)
+	fmt.Fprintf(&b, "\nTotals: Embedded PASS=%d KNOWN-GAP=%d\n",
+		embPass, embGap)
 
 	if len(gaps) > 0 {
 		fmt.Fprintf(&b, "\n--- Known Gaps Detail (%d) ---\n", len(gaps))
@@ -207,7 +199,6 @@ type ormEndpoint struct {
 	kind      ormEndpointKind
 	dsn       string
 	isCluster bool
-	log       *processLog
 }
 
 func (ep *ormEndpoint) connectPGX(t *testing.T, ctx context.Context) *pgx.Conn {
@@ -260,24 +251,6 @@ func runORMAgainstEndpoints(t *testing.T, suiteName string, fn func(t *testing.T
 		}
 		fn(t, ep)
 	})
-	t.Run("ClusterRF3", func(t *testing.T) {
-		if os.Getenv("VIBEDB_TEST_CLUSTER_PGX") != "1" {
-			t.Skip("set VIBEDB_TEST_CLUSTER_PGX=1 to run ORM qualification against live RF3 cluster")
-		}
-		dsn, log := acquireSharedORMCluster(t)
-		ep := &ormEndpoint{
-			kind:      ormEndpointClusterRF3,
-			dsn:       dsn,
-			isCluster: true,
-			log:       log,
-		}
-		t.Cleanup(func() {
-			if t.Failed() && log != nil {
-				t.Logf("shared RF3 cluster log:\n%s", log.String())
-			}
-		})
-		fn(t, ep)
-	})
 }
 
 func formatPGError(err error) string {
@@ -317,206 +290,4 @@ func scanAllRows(rows pgx.Rows, fn func(pgx.Rows) error) error {
 		}
 	}
 	return rows.Err()
-}
-
-// sharedORMClusterManager compiles the RF3 cluster binaries once and keeps one
-// live 3-node RF3 `vibedb cluster dev` instance running across all TestORM*
-// suites in a single `go test` invocation.
-type sharedORMClusterManager struct {
-	prefix    string
-	extraArgs []string
-	multi     bool
-	peers     []string
-	mu        sync.Mutex
-	started   bool
-	initErr   error
-	dsn       string
-	log       *processLog
-	root      string
-	cmd       *exec.Cmd
-}
-
-var sharedORMCluster = &sharedORMClusterManager{}
-
-func acquireSharedORMCluster(t testing.TB) (string, *processLog) {
-	t.Helper()
-	sharedORMCluster.mu.Lock()
-	defer sharedORMCluster.mu.Unlock()
-	if !sharedORMCluster.started {
-		sharedORMCluster.started = true
-		sharedORMCluster.initErr = sharedORMCluster.startLocked()
-	}
-	if sharedORMCluster.initErr != nil {
-		t.Fatalf("start shared RF3 ORM cluster: %v", sharedORMCluster.initErr)
-	}
-	return sharedORMCluster.dsn, sharedORMCluster.log
-}
-
-func (m *sharedORMClusterManager) startLocked() (retErr error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	// Keep the cluster root short for Unix domain sockets.
-	prefix := m.prefix
-	if prefix == "" {
-		prefix = "vdb-orm-"
-	}
-	root, err := os.MkdirTemp("/tmp", prefix)
-	if err != nil {
-		return err
-	}
-	m.root = root
-	defer func() {
-		if retErr != nil {
-			m.stopLocked()
-		}
-	}()
-	bin := filepath.Join(root, "bin")
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		return err
-	}
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		return err
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", filepath.Join(bin, command), "./cmd/"+command)
-		build.Dir = repository
-		if out, err := build.CombinedOutput(); err != nil {
-			return fmt.Errorf("build %s: %w\n%s", command, err, out)
-		}
-	}
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	listeners := []net.Listener{listener}
-	closeListeners := func() {
-		for _, l := range listeners {
-			_ = l.Close()
-		}
-		listeners = nil
-	}
-	defer closeListeners()
-
-	address := listener.Addr().String()
-	pgArgs := []string{"--pg-listen", address}
-	if m.multi {
-		addresses := []string{address}
-		for range 2 {
-			peer, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				return err
-			}
-			listeners = append(listeners, peer)
-			addresses = append(addresses, peer.Addr().String())
-			m.peers = append(m.peers, fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", peer.Addr().String()))
-		}
-		pgArgs = []string{"--pg-listens", strings.Join(addresses, ",")}
-	}
-	closeListeners()
-
-	clusterArgs := []string{"cluster", "dev", "--root", filepath.Join(root, "state")}
-	clusterArgs = append(clusterArgs, pgArgs...)
-	clusterArgs = append(clusterArgs, m.extraArgs...)
-	cluster := exec.Command(filepath.Join(bin, "vibedb"), clusterArgs...)
-	output, err := cluster.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cluster.Stderr = cluster.Stdout
-	if err := cluster.Start(); err != nil {
-		return err
-	}
-	m.cmd = cluster
-
-	log := &processLog{}
-	m.log = log
-	ready := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(output)
-		signalled := false
-		for scanner.Scan() {
-			line := scanner.Text()
-			log.add(line)
-			if !signalled && strings.Contains(line, "VibeDB development RF3 physical cluster ready:") {
-				signalled = true
-				close(ready)
-			}
-		}
-	}()
-
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		return fmt.Errorf("cluster did not become ready:\n%s", log.String())
-	}
-	m.dsn = fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", address)
-	return nil
-}
-
-func (m *sharedORMClusterManager) stop() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.stopLocked()
-}
-
-func (m *sharedORMClusterManager) stopLocked() {
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() { _ = m.cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			_ = m.cmd.Process.Kill()
-			<-done
-		}
-		m.cmd = nil
-	}
-	if m.root != "" {
-		_ = os.RemoveAll(m.root)
-		m.root = ""
-	}
-}
-
-func TestMain(m *testing.M) {
-	code := m.Run()
-	sharedORMCluster.stop()
-	os.Exit(code)
-}
-
-func TestSchemaJobsAcrossGateways(t *testing.T) {
-	if os.Getenv("VIBEDB_TEST_CLUSTER_PGX") != "1" {
-		t.Skip("requires live RF3")
-	}
-	m := sharedORMClusterManager{multi: true}
-	t.Cleanup(m.stop)
-	if err := m.startLocked(); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	open := func(dsn string) *pgx.Conn {
-		return (&ormEndpoint{kind: ormEndpointClusterRF3, dsn: dsn}).connectPGXTyped(t, ctx)
-	}
-	owner, writer, observer := open(m.dsn), open(m.peers[0]), open(m.peers[1])
-	if _, err := owner.Exec(ctx, "CREATE TABLE job_shared (id BIGINT PRIMARY KEY, score BIGINT)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := writer.Exec(ctx, "CREATE INDEX by_shared_score ON job_shared (score)"); err != nil {
-		t.Fatal(err)
-	}
-	var first string
-	for _, conn := range []*pgx.Conn{observer, owner, writer} {
-		var id, state string
-		if err := conn.QueryRow(ctx, "SELECT id, state FROM vibedb_jobs WHERE operation = 'CREATE INDEX'").Scan(&id, &state); err != nil {
-			t.Fatal(err)
-		}
-		if state != "succeeded" || id == "" || first != "" && id != first {
-			t.Fatalf("id=%s state=%s first=%s", id, state, first)
-		}
-		first = id
-	}
 }

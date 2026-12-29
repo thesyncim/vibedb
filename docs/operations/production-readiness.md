@@ -22,7 +22,7 @@ During each rehearsal, record the build revision, cluster topology, workload pro
 | Change schema or binaries | Gateway and operator tests | Rehearse [DDL](../api/pgwire.md#cluster-schema-changes) and [upgrades](upgrades.md) separately |
 | Deploy on Kubernetes | `ci.yml` Kind job | Check [placement and persistent storage](kubernetes.md) |
 
-See [CI scope](../qualification/README.md) and the [distributed test ledger](../distributed-feature-state.md) for the exact conditions of each suite; a workflow name alone does not reflect its latest run status.
+See [CI scope](../qualification/README.md) and the distributed test ledger for the exact conditions of each suite; a workflow name alone does not reflect its latest run status.
 
 ## Physical node topology
 
@@ -54,5 +54,5 @@ Before the first incident, follow the [monitoring guide](observability.md) to ve
 
 ## Source map
 
-- [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go) · [cmd/vibedb/cluster_dev_physical.go](../../cmd/vibedb/cluster_dev_physical.go) · [internal/serviceauthz/load.go](../../internal/serviceauthz/load.go)
-- [internal/pitr/pitr.go](../../internal/pitr/pitr.go) · [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go)
+- [cmd/vibedb-shard/serve_node.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/serve_node.go) · cmd/vibedb/cluster_dev_physical.go · [internal/serviceauthz/load.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/serviceauthz/load.go)
+- [internal/pitr/pitr.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/pitr.go) · [internal/distributedtxn/interactive.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive.go)

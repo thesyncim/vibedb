@@ -31,28 +31,12 @@ func TestValidateCompleteBundleAndFailClosedCuts(t *testing.T) {
 	for _, engine := range []string{"sqlite", "vibedb"} {
 		writeFixture(t, dir, "footprint-indexed-"+engine+".tsv", "git-commit vcs-modified engine durability exact-indexes disk-bytes allocated-bytes logical-bytes disk/logical allocated/logical maxrss\n"+revision+" false "+engine+" ordinary-sync 3 2 2 1 2 2 1\n")
 	}
-	for run := 1; run <= minimumRepetitions; run++ {
-		for _, workload := range []string{"mixed", "read", "write"} {
-			for _, clients := range []string{"1", "8", "32"} {
-				name := fmt.Sprintf("rf3/run-%02d/rf3-%s-clients-%s.tsv", run, workload, clients)
-				writeFixture(t, dir, name, rf3Fixture(revision, workload, clients))
-			}
-		}
-	}
-	writeFixture(t, dir, "rf3-chaos.tsv", chaosFixture(revision))
 	result, err := validate(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(result), "result\tpass\n") || !strings.Contains(string(result), "repetitions\t9\n") {
 		t.Fatalf("receipt:\n%s", result)
-	}
-
-	if err := os.Remove(filepath.Join(dir, "rf3", "run-09", "rf3-write-clients-32.tsv")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := validate(dir); err == nil {
-		t.Fatal("missing RF3 repetition was accepted")
 	}
 }
 
@@ -67,7 +51,7 @@ func TestValidateRejectsDirtyMetadata(t *testing.T) {
 func TestValidateQualificationProducesDigestReceiptAndRejectsMissingCut(t *testing.T) {
 	dir := t.TempDir()
 	revision := strings.Repeat("b", 40)
-	writeFixture(t, dir, "metadata.tsv", "meta\tcommand_schema\tvibedb.ci-evidence/1\nmeta\trevision\t"+revision+"\nmeta\tvcs_modified\tfalse\nmeta\tgo_version\tgo1.test\nmeta\tgoos\tlinux\nmeta\tgoarch\tamd64\nmeta\tkernel\ttest\nmeta\tfilesystem\text4\nmeta\tembedded_repetitions\t9\nmeta\trf3_repetitions\t3\nmeta\tchaos_repetitions\t3\nmeta\tcorpus_documents\t256\nmeta\tmeasured_operations\t512\n")
+	writeFixture(t, dir, "metadata.tsv", "meta\tcommand_schema\tvibedb.ci-evidence/1\nmeta\trevision\t"+revision+"\nmeta\tvcs_modified\tfalse\nmeta\tgo_version\tgo1.test\nmeta\tgoos\tlinux\nmeta\tgoarch\tamd64\nmeta\tkernel\ttest\nmeta\tfilesystem\text4\nmeta\tembedded_repetitions\t9\nmeta\tcorpus_documents\t256\nmeta\tmeasured_operations\t512\n")
 	for _, item := range []struct {
 		name, durability, exactIndexes string
 		engines                        []string
@@ -84,22 +68,13 @@ func TestValidateQualificationProducesDigestReceiptAndRejectsMissingCut(t *testi
 	for _, engine := range []string{"sqlite", "vibedb"} {
 		writeFixture(t, dir, "footprint-indexed-"+engine+".tsv", "git-commit vcs-modified engine durability exact-indexes disk-bytes allocated-bytes logical-bytes disk/logical allocated/logical maxrss\n"+revision+" false "+engine+" ordinary-sync 3 2 2 1 2 2 1\n")
 	}
-	for run := 1; run <= qualificationChaosRepetitions; run++ {
-		for _, workload := range []string{"mixed", "read", "write"} {
-			for _, clients := range []string{"1", "8", "32"} {
-				writeFixture(t, dir, fmt.Sprintf("rf3/run-%02d/rf3-%s-clients-%s.tsv", run, workload, clients), rf3Fixture(revision, workload, clients))
-			}
-		}
-	}
-	writeFixture(t, dir, "rf3-chaos.tsv", chaosFixture(revision))
 
 	receipt, err := validateQualification(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(receipt), "schema\tvibedb.ci-validation\t1\n") ||
-		!strings.Contains(string(receipt), "artifacts\t39\n") ||
-		!strings.Contains(string(receipt), "artifact\trf3-chaos.tsv\t") {
+		!strings.Contains(string(receipt), "artifacts\t11\n") {
 		t.Fatalf("receipt:\n%s", receipt)
 	}
 	if err := os.Remove(filepath.Join(dir, "footprint-pebble.tsv")); err != nil {
@@ -125,27 +100,6 @@ func mixedFixture(revision, durability, shape, exactIndexes string, fixtureEngin
 	return b.String()
 }
 
-func rf3Fixture(revision, workload, clients string) string {
-	logical := "counter\tworkload\tlogical_write_bytes\t0\t1\t1\n"
-	if workload == "read" {
-		logical = "counter\tworkload\tlogical_write_bytes\t0\t0\t0\n"
-	}
-	summaries := "summary\t" + workload + "\t1\t1\t1\t1\t1\t1\n"
-	if workload == "mixed" {
-		summaries = "summary\tread\t1\t1\t1\t1\t1\t1\nsummary\twrite\t1\t1\t1\t1\t1\t1\n"
-	}
-	return "schema\tvibedb.rf3.evidence\t1\nmeta\tdurability\tpower-safe\nmeta\treplicas\t3\nmeta\tvcs_modified\tfalse\nmeta\tvcs_revision\t" + revision + "\nconfig\tworkload\t" + workload + "\nconfig\tclients\t" + clients + "\nsummary_header\toperation\tsamples\tp50_ns\tp95_ns\tp99_ns\tp99.9_ns\tmax_ns\n" + summaries + "counter\tnetwork\tsent_bytes\t0\t1\t1\ncounter\tstorage\tdevice_bytes\t0\t1\t1\ncounter\tstorage\tfile_end\t0\t1\t1\n" + logical
-}
-
-func chaosFixture(revision string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "schema\tvibedb.rf3.chaos-evidence\t2\nmeta\tvcs_modified\tfalse\nmeta\tvcs_revision\t%s\nraw_header\tordinal\ttimed_out\texact_run\tqualification_exact\tpassed\twal_growth_bytes\twal_growth_bound_bytes\twaiter_rss_growth_bytes\twaiter_rss_growth_bound_bytes\n", revision)
-	for run := 1; run <= minimumRepetitions; run++ {
-		fmt.Fprintf(&b, "raw\t%d\tfalse\ttrue\ttrue\ttrue\t1\t2\t1\t2\n", run)
-	}
-	return b.String()
-}
-
 func TestValidateOutOfRAMRejectsUnparseableMetrics(t *testing.T) {
 	tbl := table{lines: [][]string{
 		{"engine", "goos", "durability", "document-shape", "logical-bytes", "physical-memory-bytes", "peak-rss-bytes", "max-rss-bytes", "physical-write-known", "physical-write-bytes", "apparent-bytes", "allocated-bytes"},
@@ -153,19 +107,6 @@ func TestValidateOutOfRAMRejectsUnparseableMetrics(t *testing.T) {
 	}}
 	if err := validateOutOfRAM(tbl, "vibedb"); err == nil {
 		t.Fatal("validateOutOfRAM accepted unparseable peak-rss-bytes")
-	}
-}
-
-func TestValidateChaosRejectsDuplicateMeta(t *testing.T) {
-	rev := strings.Repeat("a", 40)
-	tbl := table{lines: [][]string{
-		{"schema", "vibedb.rf3.chaos-evidence", "2"},
-		{"meta", "vcs_modified", "false"},
-		{"meta", "vcs_modified", "true"},
-		{"meta", "vcs_revision", rev},
-	}}
-	if err := validateChaosAtLeast(tbl, rev, 1); err == nil {
-		t.Fatal("validateChaosAtLeast accepted duplicate meta key")
 	}
 }
 

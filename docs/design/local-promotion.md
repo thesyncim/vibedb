@@ -78,9 +78,9 @@ history.
 
 | Claim | Test |
 | --- | --- |
-| A declaration that drops or changes a DEFAULT, a CHECK or a foreign-key action, or adds a rule, is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](../../clusterdriver/promotion_parity_test.go) |
-| A declaration without the source's CHECK fails and leaves no table manifest. The promoted cluster then enforces the CHECK, the foreign key, the DEFAULT and `ON DELETE CASCADE`. | `TestPromotionConstraints` in [promotion_constraints_test.go](../../cmd/vibedb/promotion_constraints_test.go) |
-| An offline promotion runs end to end. | `TestPromotion` in [promotion_test.go](../../cmd/vibedb/promotion_test.go) |
+| A declaration that drops or changes a DEFAULT, a CHECK or a foreign-key action, or adds a rule, is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/clusterdriver/promotion_parity_test.go) |
+| A declaration without the source's CHECK fails and leaves no table manifest. The promoted cluster then enforces the CHECK, the foreign key, the DEFAULT and `ON DELETE CASCADE`. | `TestPromotionConstraints` in promotion_constraints_test.go |
+| An offline promotion runs end to end. | `TestPromotion` in promotion_test.go |
 
 `TestPromotionConstraints` requires a built shard binary and `psql`, and skips
 when either is unavailable.

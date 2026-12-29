@@ -172,5 +172,5 @@ response warns that the new node's label is already in use.
 
 ## Source map
 
-- [cmd/vibedb/cluster_control.go](../../cmd/vibedb/cluster_control.go) · [cluster_scale_init.go](../../cmd/vibedb/cluster_scale_init.go) · [internal/clustercontrol/control.go](../../internal/clustercontrol/control.go)
-- [internal/gatewayruntime/cluster_control.go](../../internal/gatewayruntime/cluster_control.go) · [scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go)
+- cmd/vibedb/cluster_control.go · cluster_scale_init.go · [internal/clustercontrol/control.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clustercontrol/control.go)
+- [internal/gatewayruntime/cluster_control.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/cluster_control.go) · [scaling_controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/scaling_controller.go)

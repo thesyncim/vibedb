@@ -71,6 +71,6 @@ Whenever the set of files using `unsafe` changes,
 
 ## Source map
 
-- [Request ownership](../../internal/raftservice/owner.go)
-- [Gateway admission and execution](../../gateway/durable_sql_request_executor.go)
-- [Build compatibility tests](../../internal/buildgate/buildgate_test.go)
+- [Request ownership](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner.go)
+- [Gateway admission and execution](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/durable_sql_request_executor.go)
+- Build compatibility tests

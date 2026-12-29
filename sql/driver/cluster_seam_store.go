@@ -100,10 +100,21 @@ type DriverStoreOps interface {
 	SetReplicatedSnapshotRecovery(v bool)
 }
 
+func unwrapDatabaseHost(host DriverHost) (databaseHost, bool) {
+	switch v := host.(type) {
+	case databaseHost:
+		return v, v.d != nil
+	case driverStoreOps:
+		return v.databaseHost, v.d != nil
+	default:
+		return databaseHost{}, false
+	}
+}
+
 // AsDriverStoreOps returns the DriverStoreOps view of host when backed by *database.
 func AsDriverStoreOps(host DriverHost) (DriverStoreOps, bool) {
-	dh, ok := host.(databaseHost)
-	if !ok || dh.d == nil {
+	dh, ok := unwrapDatabaseHost(host)
+	if !ok {
 		return nil, false
 	}
 	return driverStoreOps{databaseHost: dh}, true

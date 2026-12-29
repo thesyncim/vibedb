@@ -294,13 +294,13 @@ returns `snapshot.ErrNotReady`, and close the cursor after release.
 
 | Claim | Test |
 | --- | --- |
-| A dropped ledger reply after registration or claim is reconciled on a fresh native connection. | `TestPromotionReconnectLedger` in [promotion_ledger_test.go](../../cmd/vibedb/promotion_ledger_test.go) |
-| A candidate seeds, catches up and claims without `--serve`. | `TestPromotionOnline` in [promotion_online_test.go](../../cmd/vibedb/promotion_online_test.go) |
+| A dropped ledger reply after registration or claim is reconciled on a fresh native connection. | `TestPromotionReconnectLedger` in promotion_ledger_test.go |
+| A candidate seeds, catches up and claims without `--serve`. | `TestPromotionOnline` in promotion_online_test.go |
 | A supervisor killed at each stage is replaced and the replacement resumes. | `TestPromotionOnlineExit` |
-| With `--serve`, writes continue on the source until the fence and the first cluster write is acknowledged. | `TestPromotionContinuous` in [promotion_continuous_test.go](../../cmd/vibedb/promotion_continuous_test.go) |
+| With `--serve`, writes continue on the source until the fence and the first cluster write is acknowledged. | `TestPromotionContinuous` in promotion_continuous_test.go |
 | A candidate restarted part way resumes. | `TestPromotionContinuousResume` |
-| A pending cut is replayed after its completion record was lost. | `TestPromotionRaftCheckpointReplay` in [promotion_checkpoint_test.go](../../cmd/vibedb/promotion_checkpoint_test.go) |
-| The replay window keeps its bounds and the last write per key. | `TestTailWindow` in [promotion_batch_test.go](../../internal/promotionbatch/promotion_batch_test.go) |
-| An occupied SQL port prevents readiness before cutover. | `TestPromotionOccupiedSQLPortPreventsReadiness` in [promotion_port_unix_test.go](../../internal/gatewayruntime/promotion_port_unix_test.go) |
+| A pending cut is replayed after its completion record was lost. | `TestPromotionRaftCheckpointReplay` in promotion_checkpoint_test.go |
+| The replay window keeps its bounds and the last write per key. | `TestTailWindow` in [promotion_batch_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/promotionbatch/promotion_batch_test.go) |
+| An occupied SQL port prevents readiness before cutover. | `TestPromotionOccupiedSQLPortPreventsReadiness` in [promotion_port_unix_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/promotion_port_unix_test.go) |
 
-See [online promotion](../../cmd/vibedb/promotion_online.go) for the supervisor.
+See online promotion for the supervisor.

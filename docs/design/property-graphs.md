@@ -69,7 +69,7 @@ until a different path query runs or the statement finishes.
 
 ### Replicated traversal
 
-The [gateway](../../gateway/live_graph.go) verifies read access to both tables
+The [gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph.go) verifies read access to both tables
 before traversing; edge changes must be committed before the next traversal,
 and replicated apply updates each edge row and its local source index in one
 step.
@@ -152,9 +152,9 @@ vertex costs another parallel round of edge reads at the confirmed indexes.
 | --- | --- |
 | Embedded distance, reachability and endpoint changes within a savepoint | `TestRailGraph` in [property_graph_test.go](../../property_graph_test.go) |
 | Invalid definitions fail. Dropping the edge table or index invalidates a prepared distance query. | `TestSessionGraphInvalidation` |
-| Distance over edges on two shards | `TestLiveRF3Graph` in [live_graph_test.go](../../gateway/live_graph_test.go) |
+| Distance over edges on two shards | `TestLiveRF3Graph` in [live_graph_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_test.go) |
 | Switching between cached filters in a three-group graph requires three group barriers and no edge reads. | `TestLiveRF3Route` |
-| Traversals use the adjacency index only after backfill. Results match fan-out. | `TestLiveRF3AdjacencyBackfillMatchesFanOut` in [live_graph_adjacency_ddl_test.go](../../gateway/live_graph_adjacency_ddl_test.go) |
+| Traversals use the adjacency index only after backfill. Results match fan-out. | `TestLiveRF3AdjacencyBackfillMatchesFanOut` in [live_graph_adjacency_ddl_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_adjacency_ddl_test.go) |
 
 ## Proposed storage and execution bounds
 
@@ -231,7 +231,7 @@ require routing changes and block-range checks before narrowing ordinals.
 
 Validate against the [endpoint tests](../../memory_fk_test.go),
 [prepared path tests](../../property_graph_test.go),
-[replicated probes](../../gateway/live_graph_test.go), and
+[replicated probes](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_test.go), and
 [SQL benchmarks](../benchmarks/README.md#sql-graph-distance-and-typed-inserts)
 by comparing ordinary covering indexes, packed leaves, and the
 [existing graph kernels](../api/corpus.md#work-with-graphs-larger-than-ram) on

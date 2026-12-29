@@ -47,7 +47,7 @@ go run ./examples/tour
 | Execution | [Architecture](architecture.md) · [Query execution](design/query-execution.md) · [Distributed plans](distributed-optimizer.md) |
 | Replication | [Raft groups](design/replication.md) · [Distributed transactions](design/distributed-transactions.md) · [Request identity and retries](design/exactly-once-writes.md) |
 | Storage | [Storage engines](store.md) · [Keys and JSON](document-model.md) · [Format 0](format.md) |
-| Test coverage | [Embedded write matrix](capabilities.md) · [Distributed feature ledger](distributed-feature-state.md) · [Qualification](qualification/README.md) |
+| Test coverage | [Embedded write matrix](capabilities.md) · Distributed feature ledger · [Qualification](qualification/README.md) |
 | Performance | [Measurement procedures](performance.md) · [Benchmarks](benchmarks/README.md) · [SIMD](simd.md) |
 
 ### Internals Manual

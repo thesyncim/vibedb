@@ -23,7 +23,7 @@ evaluate the statement on its own.
    join match is confined to one shard. If so, shards evaluate the
    statement and the gateway only concatenates or merges their output.
 3. **Choose a physical plan.** For a single-table statement, the
-   [gateway optimizer](../gateway/optimizer.go) compares a routed scan
+   [gateway optimizer](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/optimizer.go) compares a routed scan
    with a global index lookup, and local reducers with a central one.
 4. **Fall back to the coordinator.** A join, nested query, or set
    operation that no shard can evaluate alone runs in the shared SQL
@@ -108,7 +108,7 @@ alternative, returns `ErrNoPlan`.
 A join runs entirely on the shards when the statement equates every
 column of the joined table's distribution key with the corresponding
 column of a table already proven local. The
-[proof](../gateway/planner_validate.go) accepts inner and left joins
+[proof](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/planner_validate.go) accepts inner and left joins
 between tables that share a distribution and an affinity group; right,
 full, and cross joins need another path unless the whole statement
 routes to one shard. Defining related tables with a common distribution
@@ -121,7 +121,7 @@ Other joins execute at the gateway through one of two operators:
 
 | Path | Data movement | Memory |
 | --- | --- | --- |
-| [Coordinator](../gateway/coordinator_query.go) | Each shard applies the pushed-down single-table filters and returns only the referenced columns; the gateway joins the materialized rows. | Bounded by the profile's row and byte limits |
+| [Coordinator](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/coordinator_query.go) | Each shard applies the pushed-down single-table filters and returns only the referenced columns; the gateway joins the materialized rows. | Bounded by the profile's row and byte limits |
 | [Snapshot stream](reference/sql.md#hash-two-table-equi-joins) | The gateway pages through both inputs and joins them as they arrive, using a Grace hash join for a two-table equi-join. | Spills past half of `work_mem` |
 
 The coordinator orders inner joins after it has fetched the sources, so
@@ -183,7 +183,7 @@ The estimates combine these default weights from
 3. Check sort placement and memory usage, as sorts and hash tables may
    spill. A query with `LIMIT 10 OFFSET 1000` can force each shard to
    emit up to 1,010 candidates before the final merge.
-4. Check the [gateway plan cache](../gateway/plan_cache.go), whose
+4. Check the [gateway plan cache](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/plan_cache.go), whose
    reuse depends on catalog generation, statistics epoch, route kind,
    shard targets, memory budget, and predicate parameters. The cache
    holds 1,024 plans in 256 four-way buckets, and a hit requires every
@@ -193,7 +193,7 @@ The estimates combine these default weights from
 
 ### Cluster `ANALYZE`
 
-On a cluster, `ANALYZE` runs in the [gateway](../gateway/analyze.go),
+On a cluster, `ANALYZE` runs in the [gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/analyze.go),
 which queries at most eight shards at a time and merges their results:
 
 | Step | Behavior |
@@ -207,13 +207,13 @@ The gateway publishes the result as a new statistics epoch, which
 invalidates its cached physical plans. Persistence depends on the
 gateway's catalog:
 
-- With a [replicated catalog](../gateway/catalog_objects_backend.go),
+- With a [replicated catalog](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/catalog_objects_backend.go),
   each table's statistics are one catalog object. Other gateways adopt
   them with the next catalog refresh, and the most recent `ANALYZE` of
   a table replaces earlier results from any gateway. Statistics too
   large for one replicated catalog value return `54000`.
 - Without one, the gateway writes a
-  [local file](../gateway/statistics_store.go) named after its session
+  [local file](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/statistics_store.go) named after its session
   journal with the suffix `.stats`. The file begins with `VDBSTATS`,
   carries a SHA-256 checksum, and is replaced by writing, syncing, and
   renaming a temporary file and then syncing its directory.
@@ -256,7 +256,7 @@ go test -bench=. -benchmem ./planner/...
 | Join enumeration | [dphyp.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/dphyp.go), [join_hypergraph.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_hypergraph.go), [join_greedy.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_greedy.go), [join_order.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_order.go) |
 | Cost and cardinality | [cost_model.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/cost_model.go), [join_cost.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_cost.go), [join_cardinality.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_cardinality.go), [statistics.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/statistics.go), [statistics_groups.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/statistics_groups.go) |
 | Partition analysis | [analyze.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze.go), [analyze_documents.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze_documents.go), [analyze_wire.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze_wire.go) |
-| Gateway plan selection | [optimizer.go](../gateway/optimizer.go), [optimizer_access.go](../gateway/optimizer_access.go), [planner_validate.go](../gateway/planner_validate.go), [plan_cache.go](../gateway/plan_cache.go) |
-| Coordinator execution and estimates | [coordinator_query.go](../gateway/coordinator_query.go), [coordinator_plan.go](../gateway/coordinator_plan.go), [optimizer_coordinator.go](../gateway/optimizer_coordinator.go), [distributed_cbo.go](../gateway/distributed_cbo.go) |
-| Cluster statistics | [analyze.go](../gateway/analyze.go), [analyze_shard.go](../gateway/analyze_shard.go), [analyze_merge.go](../gateway/analyze_merge.go), [catalog_objects_backend.go](../gateway/catalog_objects_backend.go), [statistics_store.go](../gateway/statistics_store.go) |
-| Distributed merge and join filters | [distributedagg](../internal/distributedagg/), [exchange](../internal/exchange/), [join_bloom.go](../query/join_bloom.go) |
+| Gateway plan selection | [optimizer.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/optimizer.go), [optimizer_access.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/optimizer_access.go), [planner_validate.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/planner_validate.go), [plan_cache.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/plan_cache.go) |
+| Coordinator execution and estimates | [coordinator_query.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/coordinator_query.go), [coordinator_plan.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/coordinator_plan.go), [optimizer_coordinator.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/optimizer_coordinator.go), [distributed_cbo.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_cbo.go) |
+| Cluster statistics | [analyze.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/analyze.go), [analyze_shard.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/analyze_shard.go), [analyze_merge.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/analyze_merge.go), [catalog_objects_backend.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/catalog_objects_backend.go), [statistics_store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/statistics_store.go) |
+| Distributed merge and join filters | [distributedagg](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedagg), [exchange](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange), [join_bloom.go](../query/join_bloom.go) |

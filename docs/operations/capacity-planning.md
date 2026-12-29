@@ -107,7 +107,7 @@ under foreground pressure backoff, down to 12.5% rate). See
 
 ## Source map
 
-- Listener defaults: [cmd/vibedb-shard/serve_rf3.go](../../cmd/vibedb-shard/serve_rf3.go)
-- Group and WAL bounds: [cmd/vibedb-shard/rf3_manifest.go](../../cmd/vibedb-shard/rf3_manifest.go), [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go)
-- Memory and disk admission: `github.com/thesyncim/vibekit/resourceguard`, [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
-- Migration budget: [internal/migrationbudget/budget.go](../../internal/migrationbudget/budget.go)
+- Listener defaults: [cmd/vibedb-shard/serve_rf3.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/serve_rf3.go)
+- Group and WAL bounds: [cmd/vibedb-shard/rf3_manifest.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_manifest.go), [internal/raftstore/node_store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go)
+- Memory and disk admission: `github.com/thesyncim/vibekit/resourceguard`, [cmd/vibedb-shard/rf3_resource_guard.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_resource_guard.go)
+- Migration budget: [internal/migrationbudget/budget.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/migrationbudget/budget.go)

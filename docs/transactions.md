@@ -191,7 +191,7 @@ transaction differently:
   conflict at commit only if both write the row. Embedded row locks
   therefore coordinate locking readers with one another, not readers
   with writers.
-- On a cluster, the [shard leader](../shardservice/row_lock_write.go)
+- On a cluster, the [shard leader](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_write.go)
   delays the write until every other owner has released the row. Any
   held strength blocks a write, including `KEY SHARE`, and a write that
   outlasts the request timeout returns `55P03`.
@@ -216,7 +216,7 @@ lock the same rows in opposite orders with blocking locks wait until a
 caller's context is cancelled, so acquire locks in a fixed key order
 and pass a context with a deadline.
 
-On a cluster, the [lock wait path](../shardservice/row_lock_wait.go)
+On a cluster, the [lock wait path](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_wait.go)
 applies two checks before a request blocks, and either one ends the
 requester with `40P01`:
 
@@ -243,7 +243,7 @@ releases the lock on a row that no longer qualifies.
 | Session | Read committed | Repeatable read and serializable |
 | --- | --- | --- |
 | [Embedded](../sql/driver/row_lock_query.go) | Refreshes the statement snapshot while holding the locks and evaluates again; the statement fails after 64 attempts | `40001` if a selected row changed |
-| [Cluster](../gateway/distributed_tx_row_lock.go) | Reads the latest version of each locked key, advances the transaction's read cut, and evaluates again | `40001` if a selected row changed |
+| [Cluster](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_tx_row_lock.go) | Reads the latest version of each locked key, advances the transaction's read cut, and evaluates again | `40001` if a selected row changed |
 
 With `LIMIT`, a cluster statement locks further candidates to replace
 rejected rows for at most eight rounds, so it can return fewer rows
@@ -251,7 +251,7 @@ than the limit when many candidates change at once. Plain `UPDATE` and
 `DELETE` statements do not re-evaluate; a concurrent change surfaces as
 `40001` at commit.
 
-[Matrix tests](../shardservice/row_lock_strength_test.go) · [Deadlock tests](../shardservice/row_lock_manager_test.go) · [Snapshot race tests](../sql/driver/row_lock_toctou_test.go) · [PostgreSQL comparison](../integration/pgcompat/isolation/locking_test.go)
+[Matrix tests](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_strength_test.go) · [Deadlock tests](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_manager_test.go) · [Snapshot race tests](../sql/driver/row_lock_toctou_test.go) · [PostgreSQL comparison](../integration/pgcompat/isolation/locking_test.go)
 
 ## Commit order
 
@@ -269,7 +269,7 @@ observes a row that a crash could still discard.
 
 A file catalog follows the
 [conditional prepare protocol](durability.md#cross-table-commit). On a
-cluster, [`InteractiveTxn.Commit`](../internal/distributedtxn/interactive_commit.go)
+cluster, [`InteractiveTxn.Commit`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_commit.go)
 returns immediately for a transaction without writes and otherwise
 takes a commit timestamp above both the read cut and every conflicting
 timestamp it has observed. A transaction whose writes all belong to one
@@ -601,7 +601,7 @@ indexes group IDs past the first 16 and retains per-group metadata).
 Operators can
 [set admission limits](reference/limits.md#limits-you-can-set). The
 decision record lists every participant group and must fit in one
-control command; its [codec](../internal/distributedtxn/interactive_mvcc.go)
+control command; its [codec](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go)
 accepts at most 4,096 participants.
 
 Groups stage large write sets as
@@ -620,10 +620,10 @@ commits each chunk independently.
 
 | Resource | Behavior |
 | --- | --- |
-| [Gateway workspace](../internal/distributedtxn/workspace_spill.go) | Keeps up to 32,768 entries per structure and 16 MiB of keys and values on the heap; each structure spills independently to a shared scratch file. |
+| [Gateway workspace](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/workspace_spill.go) | Keeps up to 32,768 entries per structure and 16 MiB of keys and values on the heap; each structure spills independently to a shared scratch file. |
 | Savepoints | Retains undo records for staged reads and writes only while a savepoint exists. |
-| [Participant](../gateway/replicated_participant_stream.go) | Streams large groups from a separate file; each group caches up to 65,536 written or locked key states and evicts older entries. Reads and scans add no cached key state. |
-| [Idle buffers](../internal/distributedtxn/workspace_reuse.go) | On 64-bit systems, one idle set of large write buffers can retain up to 4.25 MiB per process, and one shared directory can retain up to 1,536 group slots with at most one write buffer per slot. |
+| [Participant](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_participant_stream.go) | Streams large groups from a separate file; each group caches up to 65,536 written or locked key states and evicts older entries. Reads and scans add no cached key state. |
+| [Idle buffers](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/workspace_reuse.go) | On 64-bit systems, one idle set of large write buffers can retain up to 4.25 MiB per process, and one shared directory can retain up to 1,536 group slots with at most one write buffer per slot. |
 
 Each concurrent writer can use its own workspace; completion closes
 the scratch file and releases its disk space, while a full scratch
@@ -635,7 +635,7 @@ history from before a streamed commit must restart.
 #### Idle timeout
 
 The gateway's
-[default idle timeout](../internal/gatewayruntime/runtime_lifecycle.go)
+[default idle timeout](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/runtime_lifecycle.go)
 is five minutes, with no total lifetime cap. Only time without an
 in-flight operation counts toward expiry: statements, reads, scans,
 lock calls, and commits reset the idle interval on completion, and
@@ -643,7 +643,7 @@ queries stay active until the caller releases the cursor (row-lock
 renewal alone does not reset the interval).
 
 The coordinator
-[enforces expiry inline](../internal/distributedtxn/interactive_active.go),
+[enforces expiry inline](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_active.go),
 aborting an expired transaction and releasing its locks and staged
 intents on the first operation that detects it:
 
@@ -658,7 +658,7 @@ Other gateways resolve abandoned work via the
 
 #### Row-lock leases
 
-A [row lock](../internal/distributedtxn/row_lock.go) acquired by
+A [row lock](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/row_lock.go) acquired by
 `SELECT ... FOR UPDATE` or `FOR SHARE` carries a lease equal to 1.25
 times the idle timeout (or a 30-second base interval, still with the
 extra quarter, when idle expiry is disabled). Renewal is checked on
@@ -681,7 +681,7 @@ transaction can outlive its locks.
 
 #### MVCC history
 
-The gateway's [participant store](../gateway/replicated_participant_store.go)
+The gateway's [participant store](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_participant_store.go)
 caches recent versions of the keys it has read or written in each
 group. A commit prunes cached history for the keys it wrote. Every 1,024th
 operation on a group refreshes the cutoff from the oldest active read
@@ -713,4 +713,4 @@ exact indexes, though a preparatory split can publish a
 content-equivalent topology generation without altering row contents—so
 `Generation` may advance even when a batch fails.
 
-[SQL isolation tests](../sql/driver/isolation_test.go) · [Storage crash tests](../store/durable/store_database_txn_crash_test.go) · [Gateway sessions](../gateway/sql_session.go)
+[SQL isolation tests](../sql/driver/isolation_test.go) · [Storage crash tests](../store/durable/store_database_txn_crash_test.go) · [Gateway sessions](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/sql_session.go)

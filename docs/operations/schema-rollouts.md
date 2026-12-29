@@ -91,12 +91,12 @@ Never delete a shard's `schema-rollout-journal` file, its `schema-rollout-artifa
 
 | Claim | Test |
 | --- | --- |
-| A rollout interrupted after the running state was published completes on restart. | `TestSchemaRolloutRestartCompletesPublishedRunningCut` in [schema_rollout_test.go](../../gateway/schema_rollout_test.go) |
+| A rollout interrupted after the running state was published completes on restart. | `TestSchemaRolloutRestartCompletesPublishedRunningCut` in [schema_rollout_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/schema_rollout_test.go) |
 | Cancelling is safe only before the running state. | `TestSchemaRolloutAbortIsSafeOnlyBeforeActivationBoundary` |
-| A plan that is not canonical is refused. | `TestGatewaySchemaRolloutManifestRequiresCanonicalVibeJSON` in [schema_rollout_admin_test.go](../../internal/gatewayruntime/schema_rollout_admin_test.go) |
+| A plan that is not canonical is refused. | `TestGatewaySchemaRolloutManifestRequiresCanonicalVibeJSON` in [schema_rollout_admin_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/schema_rollout_admin_test.go) |
 
 ## Source map
 
-- [gateway/schema_rollout.go](../../gateway/schema_rollout.go) · [schema_rollout_controller.go](../../gateway/schema_rollout_controller.go)
-- [internal/gatewayruntime/schema_rollout_admin.go](../../internal/gatewayruntime/schema_rollout_admin.go) reads the plan and prints the result.
-- [internal/schemainstall/installer.go](../../internal/schemainstall/installer.go) · [cmd/vibedb-shard/schema_install_rf3.go](../../cmd/vibedb-shard/schema_install_rf3.go)
+- [gateway/schema_rollout.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/schema_rollout.go) · [schema_rollout_controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/schema_rollout_controller.go)
+- [internal/gatewayruntime/schema_rollout_admin.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/schema_rollout_admin.go) reads the plan and prints the result.
+- [internal/schemainstall/installer.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/schemainstall/installer.go) · [cmd/vibedb-shard/schema_install_rf3.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/schema_install_rf3.go)

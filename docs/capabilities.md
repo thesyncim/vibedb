@@ -18,7 +18,7 @@ first write.
 | Embedded PostgreSQL endpoint | Use `BEGIN` and `COMMIT` across messages. One simple-query message can also carry an implicit transaction. | [PostgreSQL wire protocol](#pgwire) |
 
 The matrix covers embedded deployments. For a replicated deployment, see
-the [distributed feature ledger](distributed-feature-state.md). For read
+the distributed feature ledger. For read
 behavior, see [query execution](design/query-execution.md) and
 [search](api/search.md).
 

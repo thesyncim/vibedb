@@ -82,7 +82,7 @@ Until quorum returns, `vibedb cluster nodes` and `status` also fail because both
 
 ## Verify restart behavior locally
 
-On macOS or Linux, run the [three-process test](../../internal/raftservice/process_rf3_test.go) on a filesystem supporting strict allocation (on other filesystems both this test and the partition test below skip, so check the output for `--- SKIP` before treating a run as a pass):
+On macOS or Linux, run the [three-process test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/process_rf3_test.go) on a filesystem supporting strict allocation (on other filesystems both this test and the partition test below skip, so check the output for `--- SKIP` before treating a run as a pass):
 
 ```sh
 GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3NaturalFailoverAndQuorumRecovery$' -count=1 -v
@@ -99,7 +99,7 @@ GOEXPERIMENT=simd go test ./internal/raftstore -run '^TestWALProcessCrash$' -cou
 
 `TestRF3PeerPartition` severs incoming and outgoing Raft connections on the leader while leaving client access open, verifying that the majority elects a new leader, applies a conditional write, and forces the isolated former leader to reject read barriers before catching up once connectivity returns. It then isolates the replacement leader in the same manner so each run covers two failovers (all over loopback on one host).
 
-The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml) executes the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs (nightly, on pull requests touching covered code, and on manual dispatch). Each guest runs its own kernel, ext4 filesystem, and network interface on a shared physical runner, while bridge rules drop traffic between the leader and both peers without interrupting coordinator access; the job asserts both packet counters and records all three boot IDs.
+The CI guest partition job executes the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs (nightly, on pull requests touching covered code, and on manual dispatch). Each guest runs its own kernel, ext4 filesystem, and network interface on a shared physical runner, while bridge rules drop traffic between the leader and both peers without interrupting coordinator access; the job asserts both packet counters and records all three boot IDs.
 
 The matrix runs once with `ReadIndex` and once with a one-second authority grant backed by Linux's suspend-aware clock. Under read authority, look for `validated authority read` before isolation and after each of the two failovers: the test requires the leader's authority-read counter to advance, the returned index to cover the last acknowledged write, and the isolated former leader to refuse the read. Because this one-second test grant differs from both deployed [grant durations](../design/reads-and-time.md), compare election times only across runs sharing the same policy.
 
@@ -109,5 +109,5 @@ Six `guest-graph` jobs measure [repeated routes, filter changes and fresh search
 
 ## Source map
 
-- [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) · [internal/membershipgrant/grant.go](../../internal/membershipgrant/grant.go) · [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go)
-- CI gates: [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml), [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml)
+- cmd/vibedb/cluster_dev.go · [internal/membershipgrant/grant.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/membershipgrant/grant.go) · [internal/gatewayruntime/scaling_controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/scaling_controller.go)
+- CI gates: `durable-rf3-external.yml`, `durable-rf3-multirelation.yml`

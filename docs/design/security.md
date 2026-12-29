@@ -154,12 +154,12 @@ statements.
 
 | Claim | Test |
 | --- | --- |
-| A principal holding only `backup` is denied every serving, delegation, membership and topology capability. | `TestBackupCapabilityCannotAcquireServingOrTopologyAuthority` in [policy_test.go](../../internal/serviceauthz/policy_test.go) |
-| After a role or view change returns, another gateway refuses the old grant, login, membership and view. | `TestRevokedAuthorizationOnAnotherGateway`, `TestChangedLoginOnAnotherGateway` and `TestPreparedStatementFollowsAuthorizationAndViews` in [authorization_freshness_test.go](../../gateway/authorization_freshness_test.go) |
+| A principal holding only `backup` is denied every serving, delegation, membership and topology capability. | `TestBackupCapabilityCannotAcquireServingOrTopologyAuthority` in [policy_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/serviceauthz/policy_test.go) |
+| After a role or view change returns, another gateway refuses the old grant, login, membership and view. | `TestRevokedAuthorizationOnAnotherGateway`, `TestChangedLoginOnAnotherGateway` and `TestPreparedStatementFollowsAuthorizationAndViews` in [authorization_freshness_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/authorization_freshness_test.go) |
 | A gateway that cannot reach the catalog refuses statements that depend on a role. | `TestAuthorizationFailsClosedWithoutCatalog` in the same file |
 | `restore_activate` is independent of the other capabilities. | `TestRestoreActivationCapabilityIsIndependent` |
-| The loader accepts a policy written in the fixed order, including `backup` and `restore_activate` on their own. | `TestLoadVibeJSONBoundsAndCanonicalPolicy` in [load_test.go](../../internal/serviceauthz/load_test.go) |
-| `policy show`, `grant` and `revoke` on the cases the test covers. It does not cover the ordering defect above. | `TestClusterPolicyShowGrantRevoke` in [cluster_pki_policy_test.go](../../cmd/vibedb/cluster_pki_policy_test.go) |
+| The loader accepts a policy written in the fixed order, including `backup` and `restore_activate` on their own. | `TestLoadVibeJSONBoundsAndCanonicalPolicy` in [load_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/serviceauthz/load_test.go) |
+| `policy show`, `grant` and `revoke` on the cases the test covers. It does not cover the ordering defect above. | `TestClusterPolicyShowGrantRevoke` in cluster_pki_policy_test.go |
 
 ## Limitations
 
@@ -178,6 +178,6 @@ statements.
 
 ## Source map
 
-- Identity, TLS & authorizer: [internal/rafttransport/identity.go](../../internal/rafttransport/identity.go), [internal/servicetls/server.go](../../internal/servicetls/server.go)
-- Policies & delegation: [internal/serviceauthz/policy.go](../../internal/serviceauthz/policy.go), [shardservice/replicated_dispatch.go](../../shardservice/replicated_dispatch.go)
-- WAL encryption: [internal/raftstore/codec.go](../../internal/raftstore/codec.go)
+- Identity, TLS & authorizer: [internal/rafttransport/identity.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/identity.go), [internal/servicetls/server.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/servicetls/server.go)
+- Policies & delegation: [internal/serviceauthz/policy.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/serviceauthz/policy.go), [shardservice/replicated_dispatch.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_dispatch.go)
+- WAL encryption: [internal/raftstore/codec.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/codec.go)

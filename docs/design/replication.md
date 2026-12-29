@@ -18,7 +18,7 @@ Operational recovery from voter loss is documented in
 
 ## Consensus configuration
 
-The [configuration](../../internal/raftmodel/config.go) expresses timing in
+The [configuration](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmodel/config.go) expresses timing in
 logical ticks so simulations can reproduce elections without waiting on wall
 time:
 
@@ -216,13 +216,13 @@ still charging every in-flight frame to its queue limit.
 
 | Claim | Test |
 | --- | --- |
-| Three or two reachable voters commit, and one or none fail closed, for every cut of a three-voter group. | `TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit` in [owner_rf3_multigroup_transaction_test.go](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
-| Three real hosts go quiet, stop heartbeats and wake at once on new work. | `TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately` in [quiescence_test.go](../../internal/multiraft/quiescence_test.go) |
+| Three or two reachable voters commit, and one or none fail closed, for every cut of a three-voter group. | `TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit` in [owner_rf3_multigroup_transaction_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
+| Three real hosts go quiet, stop heartbeats and wake at once on new work. | `TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately` in [quiescence_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/multiraft/quiescence_test.go) |
 | A quiet group still fails over and recovers from a partition. | `TestThreeRealHostsFailoverAndPartitionRecoveryFromQuiescentState` |
 | A follower woken by a pre-vote elects only after its lease. | `TestThreeRealHostsQuiescentFollowerWokenByPreVoteElectsAfterItsLease` |
 | Conditions that make sleeping unsafe keep a group awake. | `TestHostIdleQuiescenceBlockedByUnsafeConditions` |
-| A quiescence marker that does not match is rejected. | `TestQuiescenceMarkerFrameRejectsMismatches` in [quiescence_frame_test.go](../../internal/rafttransport/quiescence_frame_test.go) |
-| A killed writer loses no synced record, and every earlier writer is rejected. | `TestWALProcessCrash` in [process_crash_test.go](../../internal/raftstore/process_crash_test.go) |
+| A quiescence marker that does not match is rejected. | `TestQuiescenceMarkerFrameRejectsMismatches` in [quiescence_frame_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/quiescence_frame_test.go) |
+| A killed writer loses no synced record, and every earlier writer is rejected. | `TestWALProcessCrash` in [process_crash_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/process_crash_test.go) |
 
 ## Limitations
 
@@ -234,8 +234,8 @@ still charging every in-flight frame to its queue limit.
 
 ## Source map
 
-- Config & runtime: [internal/raftmodel/config.go](../../internal/raftmodel/config.go), [internal/raftmember/runtime.go](../../internal/raftmember/runtime.go)
-- Lanes & service: [internal/multiraft/lanes.go](../../internal/multiraft/lanes.go), [internal/raftservice/owner.go](../../internal/raftservice/owner.go)
-- Persistence: [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go), [internal/raftstore/seglog/engine.go](../../internal/raftstore/seglog/engine.go), [internal/raftstore/store.go](../../internal/raftstore/store.go)
-- Transport & membership: [internal/rafttransport/transport.go](../../internal/rafttransport/transport.go), [internal/membershipgrant/grant.go](../../internal/membershipgrant/grant.go)
-- Idle quiescence & node liveness: [internal/multiraft/quiescence.go](../../internal/multiraft/quiescence.go), [internal/raftservice/peer_liveness.go](../../internal/raftservice/peer_liveness.go), [internal/rafttransport/frame.go](../../internal/rafttransport/frame.go)
+- Config & runtime: [internal/raftmodel/config.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmodel/config.go), [internal/raftmember/runtime.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmember/runtime.go)
+- Lanes & service: [internal/multiraft/lanes.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/multiraft/lanes.go), [internal/raftservice/owner.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner.go)
+- Persistence: [internal/raftstore/node_store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go), [internal/raftstore/seglog/engine.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/engine.go), [internal/raftstore/store.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/store.go)
+- Transport & membership: [internal/rafttransport/transport.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/transport.go), [internal/membershipgrant/grant.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/membershipgrant/grant.go)
+- Idle quiescence & node liveness: [internal/multiraft/quiescence.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/multiraft/quiescence.go), [internal/raftservice/peer_liveness.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/peer_liveness.go), [internal/rafttransport/frame.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/frame.go)

@@ -79,5 +79,5 @@ Allow at least `shard_bytes / effective_rate` for data transfer alone: at 16 MiB
 
 ## Source map
 
-- [internal/migrationbudget/budget.go](../../internal/migrationbudget/budget.go) · [pressure.go](../../internal/migrationbudget/pressure.go)
-- [cmd/vibedb-shard/rf3_migration.go](../../cmd/vibedb-shard/rf3_migration.go) · [internal/snapshottransfer/budget_io.go](../../internal/snapshottransfer/budget_io.go)
+- [internal/migrationbudget/budget.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/migrationbudget/budget.go) · [pressure.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/migrationbudget/pressure.go)
+- [cmd/vibedb-shard/rf3_migration.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_migration.go) · [internal/snapshottransfer/budget_io.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/budget_io.go)

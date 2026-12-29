@@ -94,7 +94,7 @@ set, it must preserve the original distribution, shard, group, allocation,
 range, lineage, forwarding rule, schema, and relation manifest, while policy,
 protection, ownership, and routing versions may advance monotonically but never
 regress. See `validDurableRequestHomeRouteRefresh` in the
-[ledger implementation](../../gateway/replicated_request_ledger.go).
+[ledger implementation](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger.go).
 
 ## Schema generations
 
@@ -113,11 +113,11 @@ so queries never mix incompatible versions:
 
 | Claim | Test |
 | --- | --- |
-| A changed fence on a point read is a definite refusal, not an unknown outcome. | `TestReplicatedPointReadTreatsChangedStaleFenceAsDefinite` in [replicated_native_test.go](../../gateway/replicated_native_test.go) |
+| A changed fence on a point read is a definite refusal, not an unknown outcome. | `TestReplicatedPointReadTreatsChangedStaleFenceAsDefinite` in [replicated_native_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_native_test.go) |
 | The same holds for a write through the executor. | `TestReplicatedExecutorTreatsChangedStaleFenceAsDefinite` |
-| A route seed refuses an unattested, foreign, stale or divergent catalog cut. | `TestReplicatedCatalogRouteSeedRejectsUnattestedForeignStaleAndDivergentCuts` in [replicated_catalog_authority_test.go](../../gateway/replicated_catalog_authority_test.go) |
+| A route seed refuses an unattested, foreign, stale or divergent catalog cut. | `TestReplicatedCatalogRouteSeedRejectsUnattestedForeignStaleAndDivergentCuts` in [replicated_catalog_authority_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_catalog_authority_test.go) |
 | The seed survives a certified replacement of a catalog replica. | `TestReplicatedCatalogRouteSeedPersistsCertifiedReplicaReplacement` |
-| A controller lease is acquired, renewed, taken over and fenced against its previous holder. | `TestElectorAcquireRenewFailoverAndFencing` in [lease_test.go](../../internal/controllerlease/lease_test.go) |
+| A controller lease is acquired, renewed, taken over and fenced against its previous holder. | `TestElectorAcquireRenewFailoverAndFencing` in [lease_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/controllerlease/lease_test.go) |
 
 ## Limitations
 
@@ -129,6 +129,6 @@ so queries never mix incompatible versions:
 
 ## Source map
 
-- Catalog & refresh: [gateway/catalog.go](../../gateway/catalog.go), [replicated_catalog_authority.go](../../gateway/replicated_catalog_authority.go), [replicated_catalog_route_seed.go](../../gateway/replicated_catalog_route_seed.go)
-- Routes, fences & local dispatch: [gateway/replicated_native.go](../../gateway/replicated_native.go), [internal/raftservice/owner.go](../../internal/raftservice/owner.go), [shardservice/replicated_dispatch.go](../../shardservice/replicated_dispatch.go)
-- Forwarding, schema & controller lease: [gateway/replicated_request_ledger.go](../../gateway/replicated_request_ledger.go), [internal/schemainstall/types.go](../../internal/schemainstall/types.go), [internal/controllerlease/](../../internal/controllerlease/)
+- Catalog & refresh: [gateway/catalog.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/catalog.go), [replicated_catalog_authority.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_catalog_authority.go), [replicated_catalog_route_seed.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_catalog_route_seed.go)
+- Routes, fences & local dispatch: [gateway/replicated_native.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_native.go), [internal/raftservice/owner.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner.go), [shardservice/replicated_dispatch.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_dispatch.go)
+- Forwarding, schema & controller lease: [gateway/replicated_request_ledger.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger.go), [internal/schemainstall/types.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/schemainstall/types.go), [internal/controllerlease/](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/controllerlease)

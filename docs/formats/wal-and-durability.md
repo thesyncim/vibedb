@@ -481,15 +481,15 @@ reserved bytes.
 ## 2.7 Node-wide segmented Raft log (`seglog`) and checkpoints
 
 Authoritative sources:
-[`internal/raftstore/seglog/format.go`](../../internal/raftstore/seglog/format.go),
-[`internal/raftstore/seglog/metadata.go`](../../internal/raftstore/seglog/metadata.go),
-[`internal/raftstore/seglog/catalog_checkpoint.go`](../../internal/raftstore/seglog/catalog_checkpoint.go),
-[`internal/raftstore/seglog/sealed_index.go`](../../internal/raftstore/seglog/sealed_index.go),
-[`internal/raftstore/seglog/reserve.go`](../../internal/raftstore/seglog/reserve.go),
-[`internal/raftstore/seglog/engine_append.go`](../../internal/raftstore/seglog/engine_append.go),
-[`internal/raftstore/seglog/engine_recovery.go`](../../internal/raftstore/seglog/engine_recovery.go),
-[`internal/raftstore/node_store.go`](../../internal/raftstore/node_store.go),
-[`internal/raftstore/node_store_checkpoint.go`](../../internal/raftstore/node_store_checkpoint.go).
+[`internal/raftstore/seglog/format.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/format.go),
+[`internal/raftstore/seglog/metadata.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/metadata.go),
+[`internal/raftstore/seglog/catalog_checkpoint.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/catalog_checkpoint.go),
+[`internal/raftstore/seglog/sealed_index.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/sealed_index.go),
+[`internal/raftstore/seglog/reserve.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/reserve.go),
+[`internal/raftstore/seglog/engine_append.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/engine_append.go),
+[`internal/raftstore/seglog/engine_recovery.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/engine_recovery.go),
+[`internal/raftstore/node_store.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go),
+[`internal/raftstore/node_store_checkpoint.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store_checkpoint.go).
 
 All Raft groups on a node share one authenticated segmented log under `log/`,
 with per-group snapshot checkpoints under `checkpoints/` and node metadata in
@@ -601,11 +601,11 @@ proves no valid wave frame with `seq > e.sequence` appears later within
 ## 2.8 Replicated-state snapshots (`VDBRSM`, `VDBSNAP`, `UCT1`) and `snapshot` WAL
 
 Authoritative sources:
-[`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go),
-[`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go),
-[`internal/replicatedstate/snapshot_artifact_writer.go`](../../internal/replicatedstate/snapshot_artifact_writer.go),
-[`internal/replicatedstate/snapshot_artifact_reader.go`](../../internal/replicatedstate/snapshot_artifact_reader.go),
-[`internal/replicatedstate/snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go),
+[`internal/replicatedstate/state_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/state_codec.go),
+[`internal/replicatedstate/snapshot_artifact.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact.go),
+[`internal/replicatedstate/snapshot_artifact_writer.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact_writer.go),
+[`internal/replicatedstate/snapshot_artifact_reader.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact_reader.go),
+[`internal/replicatedstate/snapshot_uct1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_uct1.go),
 [`snapshot/wal.go`](../../snapshot/wal.go).
 
 ### Replicated state envelope (`VDBRSM\x00\x00`)
@@ -650,11 +650,11 @@ and entry count (`u16 LE`). Maximum frame size is
 
 Authoritative sources:
 [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go),
-[`internal/clusterbackup/certificate.go`](../../internal/clusterbackup/certificate.go),
-[`internal/clusterbackup/chunks.go`](../../internal/clusterbackup/chunks.go),
-[`internal/clusterbackup/consistent.go`](../../internal/clusterbackup/consistent.go),
-[`internal/clusterbackup/staging_root.go`](../../internal/clusterbackup/staging_root.go),
-[`internal/pitr/codec.go`](../../internal/pitr/codec.go).
+[`internal/clusterbackup/certificate.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/certificate.go),
+[`internal/clusterbackup/chunks.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/chunks.go),
+[`internal/clusterbackup/consistent.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/consistent.go),
+[`internal/clusterbackup/staging_root.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/staging_root.go),
+[`internal/pitr/codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/codec.go).
 
 ### Streaming backup (`BKI1`, little-endian)
 
@@ -780,11 +780,11 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 | Durable WAL ring & group commit | [`store/durable/store_file_wal_ring.go`](../../store/durable/store_file_wal_ring.go), [`store/durable/store_file_group_commit.go`](../../store/durable/store_file_group_commit.go), [`store/durable/store_file_journal_recycle.go`](../../store/durable/store_file_journal_recycle.go), [`store/durable/store_file_recovery_floor.go`](../../store/durable/store_file_recovery_floor.go) | `walRing`, `syncDurationEWMA`, `groupCommitMaxBatch`, `recycleRecoveryJournalLocked`, `effectiveRecoveryFloor` |
 | Decision log (`VTXNMRK\x00`/`VTMR`) | [`internal/storeio/txn_marker.go`](../../pkg/storeio/txn_marker.go), [`internal/storeio/txn_marker_framing.go`](../../pkg/storeio/txn_marker_framing.go) | `TxnMarker`, `TxnTableRef`, `EncodeTxnMarkerHeader`, `DecodeTxnMarkerHeader`, `decodeTxnMarkerInto` |
 | Undo capsule (`SJMTRL00`) | `internal/storeio/materialization_journal.go` (deleted; slots reserved in [`mutable_file_layout.go`](../../pkg/storeio/mutable_file_layout.go)) | Retired; `MaterializationJournalSize` |
-| Raft `seglog` | [`internal/raftstore/seglog/format.go`](../../internal/raftstore/seglog/format.go), [`metadata.go`](../../internal/raftstore/seglog/metadata.go), [`catalog_checkpoint.go`](../../internal/raftstore/seglog/catalog_checkpoint.go), [`sealed_index.go`](../../internal/raftstore/seglog/sealed_index.go), [`reserve.go`](../../internal/raftstore/seglog/reserve.go), [`engine_append.go`](../../internal/raftstore/seglog/engine_append.go), [`engine_recovery.go`](../../internal/raftstore/seglog/engine_recovery.go) | `Engine.PersistWave`, `marshalSegmentHeaderInto`, `marshalSegmentFooterInto`, `marshalMetadataSlot`, `marshalCatalogRecord`, `marshalSealedIndexHeader`, `verifyPhysicalReserve`, `isTornActiveTail` |
-| Node store & checkpoints | [`internal/raftstore/node_store.go`](../../internal/raftstore/node_store.go), [`node_store_checkpoint.go`](../../internal/raftstore/node_store_checkpoint.go), [`node_sequencer.go`](../../internal/raftstore/node_sequencer.go), [`ready_sync_darwin.go`](../../internal/raftstore/ready_sync_darwin.go), [`ready_sync_linux.go`](../../internal/raftstore/ready_sync_linux.go) | `NodeStore`, `Submission`, `publishCheckpointPinnedKey`, `syncReadyRecord` |
-| Replicated snapshots & `UCT1` | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_artifact_writer.go`](../../internal/replicatedstate/snapshot_artifact_writer.go), [`snapshot_artifact_reader.go`](../../internal/replicatedstate/snapshot_artifact_reader.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) | `WriteSnapshotArtifact`, `EncodeSnapshotChunkUCT1`, `DecodeSnapshotChunkUCT1Into` |
+| Raft `seglog` | [`internal/raftstore/seglog/format.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/format.go), [`metadata.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/metadata.go), [`catalog_checkpoint.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/catalog_checkpoint.go), [`sealed_index.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/sealed_index.go), [`reserve.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/reserve.go), [`engine_append.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/engine_append.go), [`engine_recovery.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/seglog/engine_recovery.go) | `Engine.PersistWave`, `marshalSegmentHeaderInto`, `marshalSegmentFooterInto`, `marshalMetadataSlot`, `marshalCatalogRecord`, `marshalSealedIndexHeader`, `verifyPhysicalReserve`, `isTornActiveTail` |
+| Node store & checkpoints | [`internal/raftstore/node_store.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go), [`node_store_checkpoint.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store_checkpoint.go), [`node_sequencer.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_sequencer.go), [`ready_sync_darwin.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/ready_sync_darwin.go), [`ready_sync_linux.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/ready_sync_linux.go) | `NodeStore`, `Submission`, `publishCheckpointPinnedKey`, `syncReadyRecord` |
+| Replicated snapshots & `UCT1` | [`internal/replicatedstate/state_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/state_codec.go), [`snapshot_artifact.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact.go), [`snapshot_artifact_writer.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact_writer.go), [`snapshot_artifact_reader.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact_reader.go), [`snapshot_uct1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_uct1.go) | `WriteSnapshotArtifact`, `EncodeSnapshotChunkUCT1`, `DecodeSnapshotChunkUCT1Into` |
 | Snapshot WAL | [`snapshot/wal.go`](../../snapshot/wal.go) | `Position`, `ParsePosition`, `validWALTarget` |
 | Streaming backup (`BKI1`) | [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go) | `Codec`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto` |
-| Cluster backup | [`internal/clusterbackup/certificate.go`](../../internal/clusterbackup/certificate.go), [`chunks.go`](../../internal/clusterbackup/chunks.go), [`consistent.go`](../../internal/clusterbackup/consistent.go), [`staging_root.go`](../../internal/clusterbackup/staging_root.go) | `Certificate`, `ChunkRecipe`, `ConsistentCertificate`, `RestoreStagingPermit` |
-| PITR archive (`VPIT`) | [`internal/pitr/codec.go`](../../internal/pitr/codec.go) | `SegmentEncoder`, `SegmentDecoder`, `WALRecord` |
+| Cluster backup | [`internal/clusterbackup/certificate.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/certificate.go), [`chunks.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/chunks.go), [`consistent.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/consistent.go), [`staging_root.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/staging_root.go) | `Certificate`, `ChunkRecipe`, `ConsistentCertificate`, `RestoreStagingPermit` |
+| PITR archive (`VPIT`) | [`internal/pitr/codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/codec.go) | `SegmentEncoder`, `SegmentDecoder`, `WALRecord` |
 | Corpus formats | [`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go), [`corpus/lexstats/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/lexstats/format.go), [`corpus/recfile/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/recfile/format.go), [`corpus/manifest/schema.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/manifest/schema.go) | `Header`, `GenerationManifest`, `ArtifactRef`, `DeltaRef`, `SidecarRef` |

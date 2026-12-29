@@ -52,6 +52,6 @@ For stored procedures that export multiple cursors, see [reading multiple result
 ## Moving between interfaces
 
 - **Buffer lifetime.** Native cursors borrow memory from the session, so callers must copy strings and byte slices before advancing or closing the cursor. Likewise, copy low-level `query` results before the next execution reuses their buffers.
-- **Statement support.** Embedded and replicated deployments support different write forms; compare [embedded capabilities](../capabilities.md) with [distributed feature state](../distributed-feature-state.md), and [test the SQL workload](../compatibility/sql-workload.md) through the target driver.
+- **Statement support.** Embedded and replicated deployments support different write forms; compare [embedded capabilities](../capabilities.md) with distributed feature state, and [test the SQL workload](../compatibility/sql-workload.md) through the target driver.
 - **Missing values.** SQL `NULL` matches both absent fields and explicit JSON `null`. Use `IS MISSING` in SQL or `query.Exists` in the query builder when presence must be distinguished from a stored `null`; see the [data model](../data-model.md).
 - **Retries.** A write can commit on the server before a client loses the reply. Review the [protocol semantics](../reference/protocols.md) and [retry rules](../design/exactly-once-writes.md) before enabling automatic retries.
