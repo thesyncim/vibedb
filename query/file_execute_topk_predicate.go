@@ -354,43 +354,10 @@ func (s *fileSmallScan) evalTopKNode(idx int, vals []storeio.CompactPointValue) 
 		return k == storeio.CompactPointMissing || k == storeio.CompactPointNull
 	case topKPredCmpInt:
 		cv := vals[nd.colIdx]
-		if cv.Kind != storeio.CompactPointInt64 {
-			return false
-		}
-		switch nd.cmpOp {
-		case Eq:
-			return cv.IntVal == nd.ival
-		case Ne:
-			return cv.IntVal != nd.ival
-		case Lt:
-			return cv.IntVal < nd.ival
-		case Le:
-			return cv.IntVal <= nd.ival
-		case Gt:
-			return cv.IntVal > nd.ival
-		case Ge:
-			return cv.IntVal >= nd.ival
-		}
+		return cv.Kind == storeio.CompactPointInt64 && fastColumnSumMatches(nd.cmpOp, cv.IntVal, nd.ival)
 	case topKPredCmpStr:
 		cv := vals[nd.colIdx]
-		if cv.Kind != storeio.CompactPointString {
-			return false
-		}
-		c := cmp.Compare(byteview.String(cv.Text), nd.sval)
-		switch nd.cmpOp {
-		case Eq:
-			return c == 0
-		case Ne:
-			return c != 0
-		case Lt:
-			return c < 0
-		case Le:
-			return c <= 0
-		case Gt:
-			return c > 0
-		case Ge:
-			return c >= 0
-		}
+		return cv.Kind == storeio.CompactPointString && fastColumnSumMatches(nd.cmpOp, int64(cmp.Compare(byteview.String(cv.Text), nd.sval)), 0)
 	case topKPredCmpBool:
 		cv := vals[nd.colIdx]
 		if cv.Kind != storeio.CompactPointBool {

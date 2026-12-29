@@ -75,23 +75,25 @@ func stageAggregateResults(
 	outer.Extensions = nil
 	groupKeys := tree.GroupByScalarExprs()
 
-	var (
-		staged []*sqlast.ScalarExpr
-		paths  []*sqlast.PathExpr
-		mapped []*sqlast.PathExpr
-	)
-	column := func(name string, pos int) *sqlast.PathExpr {
-		return &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: pos}
+	var staged []*sqlast.ScalarExpr
+	pm := stagePathMapper{cols: &groups.Columns, prefix: "__group"}
+	stagePath := func(path *sqlast.PathExpr) *sqlast.PathExpr {
+		prev := len(pm.mapped)
+		out := pm.mapPath(path)
+		if len(pm.mapped) > prev {
+			staged = append(staged, nil)
+		}
+		return out
 	}
 	// stage outputs one grouped value, a bare aggregate or a grouping
 	// expression, once however often the statement reads it.
 	stage := func(expr *sqlast.ScalarExpr) *sqlast.PathExpr {
 		for i, prior := range staged {
 			if prior != nil && sqlast.SameScalarExpr(expr, prior) {
-				return mapped[i]
+				return pm.mapped[i]
 			}
 		}
-		name := "__group" + strconv.Itoa(len(mapped))
+		name := "__group" + strconv.Itoa(len(pm.mapped))
 		col := sqlast.ResultColumn{Scalar: expr, Alias: name, Pos: expr.Pos}
 		if expr.Kind == sqlast.ScalarAggregate && expr.Left == nil {
 			col.Scalar = nil
@@ -102,25 +104,8 @@ func stageAggregateResults(
 			col.AggOrder = decodeScalarAggOrderWhens(expr.Whens)
 		}
 		groups.Columns = append(groups.Columns, col)
-		out := column(name, expr.Pos)
-		out.Type = sqlast.ScalarType(expr)
-		staged, paths, mapped = append(staged, expr), append(paths, nil), append(mapped, out)
-		return out
-	}
-	stagePath := func(path *sqlast.PathExpr) *sqlast.PathExpr {
-		if path == nil {
-			return nil
-		}
-		for i, prior := range paths {
-			if prior != nil && sameWindowPath(path, prior) {
-				return mapped[i]
-			}
-		}
-		name := "__group" + strconv.Itoa(len(mapped))
-		groups.Columns = append(groups.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
-		out := column(name, path.Pos)
-		out.Type = path.Type
-		staged, paths, mapped = append(staged, nil), append(paths, path), append(mapped, out)
+		out := stageColumnPath(name, expr.Pos, sqlast.ScalarType(expr))
+		staged, pm.paths, pm.mapped = append(staged, expr), append(pm.paths, nil), append(pm.mapped, out)
 		return out
 	}
 
@@ -193,7 +178,7 @@ func stageAggregateResults(
 		case authored.Agg != sqlast.AggNone:
 			// A whole-column aggregate is already in the grouped stage's
 			// form; it moves there unchanged.
-			name := "__group" + strconv.Itoa(len(mapped))
+			name := "__group" + strconv.Itoa(len(pm.mapped))
 			moved := *authored
 			moved.Alias = name
 			groups.Columns = append(groups.Columns, moved)
@@ -201,14 +186,13 @@ func stageAggregateResults(
 				Kind: sqlast.ScalarAggregate, Agg: authored.Agg, Path: authored.Path,
 				TypedConstant: authored.AggDistinct, Pos: authored.Pos,
 			}
-			col.Path = column(name, authored.Pos)
-			col.Path.Type = sqlast.ScalarType(call)
+			col.Path = stageColumnPath(name, authored.Pos, sqlast.ScalarType(call))
 			if authored.AggFilter != nil || authored.AggSeparator != "" || len(authored.AggOrder) != 0 {
 				// The call does not spell the column's whole aggregate, so
 				// no other reference may share it.
 				call = nil
 			}
-			staged, paths, mapped = append(staged, call), append(paths, nil), append(mapped, col.Path)
+			staged, pm.paths, pm.mapped = append(staged, call), append(pm.paths, nil), append(pm.mapped, col.Path)
 		case authored.Scalar != nil:
 			if col.Scalar, err = scalar(authored.Scalar); err != nil {
 				return nil, err
@@ -223,26 +207,15 @@ func stageAggregateResults(
 			return nil, err
 		}
 	}
-	for i := range outer.OrderBy {
-		order := &outer.OrderBy[i]
-		if order.Output != 0 {
-			continue
-		}
-		order.Path = stagePath(order.Path)
-		var err error
-		if order.Scalar, err = scalar(order.Scalar); err != nil {
-			return nil, err
-		}
+	if err := rewriteOrderTerms(outer.OrderBy, stagePath, scalar); err != nil {
+		return nil, err
 	}
 	if tree.Extensions != nil && len(tree.Extensions.DistinctOn) != 0 {
-		ext := sqlast.SelectExtensions{DistinctOn: make([]*sqlast.ScalarExpr, len(tree.Extensions.DistinctOn))}
-		for i, key := range tree.Extensions.DistinctOn {
-			var err error
-			if ext.DistinctOn[i], err = scalar(key); err != nil {
-				return nil, err
-			}
+		distinctOn, err := rewriteScalarSlice(tree.Extensions.DistinctOn, scalar)
+		if err != nil {
+			return nil, err
 		}
-		outer.Extensions = &ext
+		outer.Extensions = &sqlast.SelectExtensions{DistinctOn: distinctOn}
 	}
 	return &outer, nil
 }

@@ -52,6 +52,23 @@ func checkedSubInt64(a, b int64) (int64, bool) {
 	return diff, true
 }
 
+func parseCompactDecimal(raw []byte) (d filterterm.Decimal, digitCount int, coeff, scale int64, ok bool) {
+	d = filterterm.ParseDecimal(raw)
+	digitCount = len(d.IntDigits) + len(d.FracDigits)
+	ok = d.Zero || digitCount <= 18 && !d.Weight.Wide
+	if ok && !d.Zero {
+		for i := range digitCount {
+			digit, _ := filterterm.SignificantDigit(&d, i)
+			coeff = coeff*10 + int64(digit-'0')
+		}
+		if d.Neg {
+			coeff = -coeff
+		}
+		scale, ok = checkedAddInt64(d.Weight.Compact, -int64(digitCount-1))
+	}
+	return d, digitCount, coeff, scale, ok
+}
+
 func (s *decimalSum) add(value scalar, lease *aggregateLease, budget *aggregateBudget) error {
 	if value.isInt && len(value.num) == 0 {
 		return s.addCompact(value.ival, 0, intDigits64(value.ival), lease, budget)
@@ -89,23 +106,7 @@ func (s *decimalSum) add(value scalar, lease *aggregateLease, budget *aggregateB
 		}
 	}
 
-	d := filterterm.ParseDecimal(value.num)
-	digitCount := len(d.IntDigits) + len(d.FracDigits)
-	termSmall := d.Zero || digitCount <= 18 && !d.Weight.Wide
-	var termCoeff int64
-	var termScale int64
-	if termSmall && !d.Zero {
-		for i := 0; i < digitCount; i++ {
-			digit, _ := filterterm.SignificantDigit(&d, i)
-			termCoeff = termCoeff*10 + int64(digit-'0')
-		}
-		if d.Neg {
-			termCoeff = -termCoeff
-		}
-		var ok bool
-		termScale, ok = checkedAddInt64(d.Weight.Compact, -int64(digitCount-1))
-		termSmall = ok
-	}
+	d, digitCount, termCoeff, termScale, termSmall := parseCompactDecimal(value.num)
 	if termSmall && (!s.set || !s.big) {
 		if !s.set {
 			s.set = true

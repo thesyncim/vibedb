@@ -68,6 +68,13 @@ func (e *Exec) finishBSIEngine(sc *fileBSIScratch, defaultEngine ExplainEngine, 
 	e.Stats = stats
 }
 
+func (p *plan) bsiIntCol(b *FileBSIBundle, col planColumn, rejectFloat bool) (*storeio.BSIView, bool) {
+	if (rejectFloat && col.argType.IsFloat()) || col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
+		return nil, false
+	}
+	return b.Int.Column(p.numPaths[col.num].indexPath())
+}
+
 func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
 	if p.hasLimit && p.limit == 0 {
 		e.Stats = stats
@@ -91,33 +98,23 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 				return false, nil // COUNT(col) needs non-null mask; decline cleanly
 			}
 			needCount = true
-		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
+		case aggSum, aggMin, aggMax:
+			iv, ok := p.bsiIntCol(b, col, col.agg == aggSum)
 			if !ok {
 				return false, nil
 			}
-			if sumView != nil && sumView != iv {
-				return false, nil
-			}
-			sumView = iv
-			costTarget = iv
-			colViews[c] = iv
-		case aggMin, aggMax:
-			if col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
-			if !ok {
-				return false, nil
-			}
-			if costTarget == nil {
-				costTarget = iv
+			if col.agg == aggSum {
+				if sumView != nil && sumView != iv {
+					return false, nil
+				}
+				sumView, costTarget = iv, iv
+			} else {
+				if costTarget == nil {
+					costTarget = iv
+				}
+				needMinMax = true
 			}
 			colViews[c] = iv
-			needMinMax = true
 		default:
 			return false, nil
 		}
@@ -260,14 +257,8 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 				return false, nil
 			}
 		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
-			if !ok {
-				return false, nil
-			}
-			if aggView != nil && aggView != iv {
+			iv, ok := p.bsiIntCol(b, col, true)
+			if !ok || (aggView != nil && aggView != iv) {
 				return false, nil
 			}
 			aggView = iv

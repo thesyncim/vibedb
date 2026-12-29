@@ -56,27 +56,27 @@ func nextGroupTableCap(hint int) int {
 	return n
 }
 
-func (gs *groupedScratch) resetIntTable(hint int) {
+func resetGroupSlots[S any](gs *groupedScratch, slots *[]S, gen *uint32, hint int) {
 	gs.ensureSeed()
-	if len(gs.intSlots) == 0 {
-		gs.intSlots = make([]heapIntGroupSlot, nextGroupTableCap(hint))
-		gs.intGen = 1
+	if len(*slots) == 0 {
+		*slots = make([]S, nextGroupTableCap(hint))
+		*gen = 1
 		return
 	}
-	gs.intGen++
-	if gs.intGen == 0 {
-		clear(gs.intSlots)
-		gs.intGen = 1
+	*gen++
+	if *gen == 0 {
+		clear(*slots)
+		*gen = 1
 	}
 }
 
+func (gs *groupedScratch) resetIntTable(hint int) {
+	resetGroupSlots(gs, &gs.intSlots, &gs.intGen, hint)
+}
+
 func (gs *groupedScratch) growIntTable() {
-	newCap := len(gs.intSlots) * 2
-	if newCap < 64 {
-		newCap = 64
-	}
-	oldSlots := gs.intSlots
-	oldGen := gs.intGen
+	newCap := max(len(gs.intSlots)*2, 64)
+	oldSlots, oldGen := gs.intSlots, gs.intGen
 	newSlots := make([]heapIntGroupSlot, newCap)
 	const newGen = uint32(1)
 	mask := uint64(newCap - 1)
@@ -91,31 +91,16 @@ func (gs *groupedScratch) growIntTable() {
 		}
 		newSlots[pos] = heapIntGroupSlot{key: s.key, gid: s.gid, gen: newGen}
 	}
-	gs.intSlots = newSlots
-	gs.intGen = newGen
+	gs.intSlots, gs.intGen = newSlots, newGen
 }
 
 func (gs *groupedScratch) resetHashTable(hint int) {
-	gs.ensureSeed()
-	if len(gs.hashSlots) == 0 {
-		gs.hashSlots = make([]heapHashGroupSlot, nextGroupTableCap(hint))
-		gs.hashGen = 1
-		return
-	}
-	gs.hashGen++
-	if gs.hashGen == 0 {
-		clear(gs.hashSlots)
-		gs.hashGen = 1
-	}
+	resetGroupSlots(gs, &gs.hashSlots, &gs.hashGen, hint)
 }
 
 func (gs *groupedScratch) growHashTable() {
-	newCap := len(gs.hashSlots) * 2
-	if newCap < 64 {
-		newCap = 64
-	}
-	oldSlots := gs.hashSlots
-	oldGen := gs.hashGen
+	newCap := max(len(gs.hashSlots)*2, 64)
+	oldSlots, oldGen := gs.hashSlots, gs.hashGen
 	newSlots := make([]heapHashGroupSlot, newCap)
 	const newGen = uint32(1)
 	mask := uint64(newCap - 1)
@@ -129,8 +114,7 @@ func (gs *groupedScratch) growHashTable() {
 		}
 		newSlots[pos] = heapHashGroupSlot{hash: s.hash, gid: s.gid, gen: newGen}
 	}
-	gs.hashSlots = newSlots
-	gs.hashGen = newGen
+	gs.hashSlots, gs.hashGen = newSlots, newGen
 }
 
 func (p *plan) runGroupedMode(
@@ -239,6 +223,31 @@ func (p *plan) runGroupedMode(
 	return nil
 }
 
+func (p *plan) groupScalarsKeyBytes(scalars []scalar, upper bool) int64 {
+	var total int64
+	for i := range scalars {
+		if sem := p.groupOrder(i); sem != semanticDefault {
+			total = saturatedBytes(total, semanticGroupKeyBytes(sem, scalars[i]))
+		} else if upper {
+			total = saturatedBytes(total, scalarGroupKeyUpperBound(scalars[i]))
+		} else {
+			total = saturatedBytes(total, scalarGroupKeyBytes(scalars[i]))
+		}
+	}
+	return total
+}
+
+func (p *plan) appendGroupScalarsKey(kb []byte, scalars []scalar) []byte {
+	for i := range scalars {
+		if sem := p.groupOrder(i); sem != semanticDefault {
+			kb = appendSemanticGroupKey(kb, sem, scalars[i])
+		} else {
+			kb = appendGroupKey(kb, scalars[i])
+		}
+	}
+	return kb
+}
+
 // seedInternerFromGroups registers groups [0, groupCount) collected by a
 // specialized fast lane into w.interner so heterogeneous columns can bail out
 // seamlessly to the general canonical-key path without duplicating groups.
@@ -254,48 +263,16 @@ func (p *plan) seedInternerFromGroups(
 			return err
 		}
 		scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
-		var upper int64
-		for i := range scalars {
-			if p.groupOrder(i) != semanticDefault {
-				upper = saturatedBytes(upper, semanticGroupKeyBytes(p.groupOrder(i), scalars[i]))
-			} else {
-				upper = saturatedBytes(upper, scalarGroupKeyUpperBound(scalars[i]))
-			}
-		}
-		if budget.canAdmitGroupKeyScratch(upper) {
-			kb := w.groupKey[:0]
-			for i := range scalars {
-				if sem := p.groupOrder(i); sem != semanticDefault {
-					kb = appendSemanticGroupKey(kb, sem, scalars[i])
-				} else {
-					kb = appendGroupKey(kb, scalars[i])
-				}
-			}
-			w.groupKey = kb
-			if err := budget.admitGroupKeyScratch(int64(len(kb))); err != nil {
+		if budget.canAdmitGroupKeyScratch(p.groupScalarsKeyBytes(scalars, true)) {
+			w.groupKey = p.appendGroupScalarsKey(w.groupKey[:0], scalars)
+			if err := budget.admitGroupKeyScratch(int64(len(w.groupKey))); err != nil {
 				return err
 			}
 		} else {
-			var exact int64
-			for i := range scalars {
-				if sem := p.groupOrder(i); sem != semanticDefault {
-					exact = saturatedBytes(exact, semanticGroupKeyBytes(sem, scalars[i]))
-				} else {
-					exact = saturatedBytes(exact, scalarGroupKeyBytes(scalars[i]))
-				}
-			}
-			if err := budget.admitGroupKeyScratch(exact); err != nil {
+			if err := budget.admitGroupKeyScratch(p.groupScalarsKeyBytes(scalars, false)); err != nil {
 				return err
 			}
-			kb := w.groupKey[:0]
-			for i := range scalars {
-				if sem := p.groupOrder(i); sem != semanticDefault {
-					kb = appendSemanticGroupKey(kb, sem, scalars[i])
-				} else {
-					kb = appendGroupKey(kb, scalars[i])
-				}
-			}
-			w.groupKey = kb
+			w.groupKey = p.appendGroupScalarsKey(w.groupKey[:0], scalars)
 		}
 		if admitKeys {
 			if err := budget.admitGroupKey(len(w.groupKey)); err != nil {

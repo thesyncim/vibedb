@@ -396,13 +396,28 @@ func (d *spillDecoder) readScalar() (scalar, error) {
 	}
 }
 
+func (d *spillDecoder) readNonNegInt(label string) (int, error) {
+	v, err := d.readVarint()
+	if err != nil {
+		return 0, err
+	}
+	if v < 0 || int64(int(v)) != v {
+		return 0, fmt.Errorf("%w: negative %s", ErrSpillCorrupt, label)
+	}
+	return int(v), nil
+}
+
+func (d *spillDecoder) expectCount(got, want uint64, label string) error {
+	if got != want {
+		return fmt.Errorf("%w: %s has %d entries, want %d", ErrSpillCorrupt, label, got, want)
+	}
+	return nil
+}
+
 func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, error) {
-	count, err := d.readVarint()
+	count, err := d.readNonNegInt("aggregate count")
 	if err != nil {
 		return aggAcc{}, err
-	}
-	if count < 0 || int64(int(count)) != count {
-		return aggAcc{}, fmt.Errorf("%w: negative aggregate count", ErrSpillCorrupt)
 	}
 	dscale, err := d.readUvarint()
 	if err != nil {
@@ -411,7 +426,7 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 	if dscale > math.MaxInt32 {
 		return aggAcc{}, fmt.Errorf("%w: aggregate display scale out of range", ErrSpillCorrupt)
 	}
-	out := aggAcc{count: int(count), dscale: int32(dscale)}
+	out := aggAcc{count: count, dscale: int32(dscale)}
 	mode, err := d.readByte()
 	if err != nil {
 		return aggAcc{}, err
@@ -419,84 +434,49 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 	switch mode {
 	case spillAggModeNone:
 		return out, nil
-	case spillAggModeInline:
-		if kind != aggSum && kind != aggAvg {
-			return aggAcc{}, fmt.Errorf("%w: inline numeric aggregate invalid for kind %d", ErrSpillCorrupt, kind)
+	case spillAggModeInline, spillAggModeFloat8, spillAggModeInlineExtreme:
+		var valid bool
+		var flags uint8
+		var reserve, readScale bool
+		switch mode {
+		case spillAggModeInline:
+			valid, flags, reserve, readScale = kind == aggSum || kind == aggAvg, aggFlagInlineSum, true, true
+		case spillAggModeFloat8:
+			valid, flags = kind == aggSum || kind == aggAvg, aggFlagFloat8
+		case spillAggModeInlineExtreme:
+			valid, flags, reserve = kind == aggMin || kind == aggMax, aggFlagInlineExtreme, true
 		}
-		numN, err := d.readVarint()
+		if !valid {
+			return aggAcc{}, fmt.Errorf("%w: aggregate mode %d invalid for kind %d", ErrSpillCorrupt, mode, kind)
+		}
+		numN, err := d.readNonNegInt("numeric aggregate count")
 		if err != nil {
 			return aggAcc{}, err
 		}
-		if numN < 0 || int64(int(numN)) != numN {
-			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
-		}
-		smallCoeff, err := d.readVarint()
+		coeff, err := d.readVarint()
 		if err != nil {
 			return aggAcc{}, err
 		}
-		smallScale, err := d.readVarint()
-		if err != nil {
-			return aggAcc{}, err
+		var scale int64
+		if readScale {
+			if scale, err = d.readVarint(); err != nil {
+				return aggAcc{}, err
+			}
 		}
-		if err := out.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
-			return aggAcc{}, err
+		if reserve {
+			if err := out.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
+				return aggAcc{}, err
+			}
 		}
-		out.numN = int(numN)
-		out.smallCoeff = smallCoeff
-		out.smallScale = smallScale
-		out.flags = aggFlagInlineSum
-		return out, nil
-	case spillAggModeFloat8:
-		if kind != aggSum && kind != aggAvg {
-			return aggAcc{}, fmt.Errorf("%w: float8 aggregate invalid for kind %d", ErrSpillCorrupt, kind)
-		}
-		numN, err := d.readVarint()
-		if err != nil {
-			return aggAcc{}, err
-		}
-		if numN < 0 || int64(int(numN)) != numN {
-			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
-		}
-		bits, err := d.readVarint()
-		if err != nil {
-			return aggAcc{}, err
-		}
-		out.numN = int(numN)
-		out.smallCoeff = bits
-		out.flags = aggFlagFloat8
-		return out, nil
-	case spillAggModeInlineExtreme:
-		if kind != aggMin && kind != aggMax {
-			return aggAcc{}, fmt.Errorf("%w: inline extreme aggregate invalid for kind %d", ErrSpillCorrupt, kind)
-		}
-		numN, err := d.readVarint()
-		if err != nil {
-			return aggAcc{}, err
-		}
-		if numN < 0 || int64(int(numN)) != numN {
-			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
-		}
-		extremeVal, err := d.readVarint()
-		if err != nil {
-			return aggAcc{}, err
-		}
-		if err := out.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
-			return aggAcc{}, err
-		}
-		out.numN = int(numN)
-		out.smallCoeff = extremeVal
-		out.flags = aggFlagInlineExtreme
+		out.numN, out.smallCoeff, out.smallScale, out.flags = numN, coeff, scale, flags
 		return out, nil
 	case spillAggModeNumber:
 		if kind != aggSum && kind != aggAvg && kind != aggMin && kind != aggMax {
 			return aggAcc{}, fmt.Errorf("%w: numeric aggregate invalid for kind %d", ErrSpillCorrupt, kind)
 		}
-		numN, err := d.readVarint()
+		numN, err := d.readNonNegInt("numeric aggregate count")
 		if err != nil {
 			return aggAcc{}, err
-		}
-		if numN < 0 || int64(int(numN)) != numN {
-			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
 		}
 		nf, err := d.readByte()
 		if err != nil {
@@ -517,21 +497,17 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		}
 		if sumSet {
 			if sumBig {
-				coeffBytes, err = d.readBytes()
-				if err != nil {
+				if coeffBytes, err = d.readBytes(); err != nil {
 					return aggAcc{}, err
 				}
-				scaleBytes, err = d.readBytes()
-				if err != nil {
+				if scaleBytes, err = d.readBytes(); err != nil {
 					return aggAcc{}, err
 				}
 			} else {
-				smallCoeff, err = d.readVarint()
-				if err != nil {
+				if smallCoeff, err = d.readVarint(); err != nil {
 					return aggAcc{}, err
 				}
-				smallScale, err = d.readVarint()
-				if err != nil {
+				if smallScale, err = d.readVarint(); err != nil {
 					return aggAcc{}, err
 				}
 			}
@@ -551,7 +527,7 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 			return aggAcc{}, err
 		}
 		out.flags = aggFlagOverflow
-		out.num = &numberAcc{n: int(numN)}
+		out.num = &numberAcc{n: numN}
 		if kind == aggMin || kind == aggMax {
 			// The decoded extreme borrows the spill frame; the state owns a copy.
 			out.num.copyExtreme(extreme)
@@ -597,17 +573,12 @@ func decodeSpillRowInto(frame []byte, scalars []scalar, wantCols, wantOrder int)
 	if err != nil {
 		return fileRow{}, err
 	}
-	if nVals != uint64(wantCols) {
-		return fileRow{}, fmt.Errorf(
-			"%w: row shape has %d values, want %d",
-			ErrSpillCorrupt, nVals, wantCols,
-		)
+	if err := d.expectCount(nVals, uint64(wantCols), "row values"); err != nil {
+		return fileRow{}, err
 	}
-	values := scalars[:wantCols]
-	order := scalars[wantCols:]
+	values, order := scalars[:wantCols], scalars[wantCols:]
 	for i := range values {
-		values[i], err = d.readScalar()
-		if err != nil {
+		if values[i], err = d.readScalar(); err != nil {
 			return fileRow{}, err
 		}
 	}
@@ -615,15 +586,11 @@ func decodeSpillRowInto(frame []byte, scalars []scalar, wantCols, wantOrder int)
 	if err != nil {
 		return fileRow{}, err
 	}
-	if nOrder != uint64(wantOrder) {
-		return fileRow{}, fmt.Errorf(
-			"%w: row shape is %d values/%d order keys, want %d/%d",
-			ErrSpillCorrupt, nVals, nOrder, wantCols, wantOrder,
-		)
+	if err := d.expectCount(nOrder, uint64(wantOrder), "row order keys"); err != nil {
+		return fileRow{}, err
 	}
 	for i := range order {
-		order[i], err = d.readScalar()
-		if err != nil {
+		if order[i], err = d.readScalar(); err != nil {
 			return fileRow{}, err
 		}
 	}
@@ -655,19 +622,15 @@ func decodeSpillGroupInto(frame []byte, budget *aggregateBudget, columns []planC
 	if err != nil {
 		return fileGroup{}, err
 	}
-	if nScalars != uint64(wantScalars) {
-		return fileGroup{}, fmt.Errorf(
-			"%w: group shape has %d scalars, want %d",
-			ErrSpillCorrupt, nScalars, wantScalars,
-		)
+	if err := d.expectCount(nScalars, uint64(wantScalars), "group scalars"); err != nil {
+		return fileGroup{}, err
 	}
 	scalars := dst.scalars
 	if len(scalars) != wantScalars {
 		scalars = make([]scalar, wantScalars)
 	}
 	for i := range scalars {
-		scalars[i], err = d.readScalar()
-		if err != nil {
+		if scalars[i], err = d.readScalar(); err != nil {
 			return fileGroup{}, err
 		}
 	}
@@ -675,19 +638,15 @@ func decodeSpillGroupInto(frame []byte, budget *aggregateBudget, columns []planC
 	if err != nil {
 		return fileGroup{}, err
 	}
-	if nAccs != uint64(len(columns)) {
-		return fileGroup{}, fmt.Errorf(
-			"%w: group shape is %d scalars/%d accumulators, want %d/%d",
-			ErrSpillCorrupt, nScalars, nAccs, wantScalars, len(columns),
-		)
+	if err := d.expectCount(nAccs, uint64(len(columns)), "group accumulators"); err != nil {
+		return fileGroup{}, err
 	}
 	accs := dst.accs
 	if len(accs) != len(columns) {
 		accs = make([]aggAcc, len(columns))
 	}
 	for i := range accs {
-		accs[i], err = d.readAgg(columns[i].agg, budget)
-		if err != nil {
+		if accs[i], err = d.readAgg(columns[i].agg, budget); err != nil {
 			return fileGroup{}, err
 		}
 	}

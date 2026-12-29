@@ -177,6 +177,13 @@ func (p *plan) compileLateMatWhere(pred *compiledPredicate, sp *lateMatScratchPa
 	return nPreds, 0, true
 }
 
+func (p *plan) lateMatValueKey(col int, sp *lateMatScratchPair) ([]byte, bool) {
+	if col < 0 || col >= len(p.valuePaths) {
+		return nil, false
+	}
+	return p.valuePaths[col].topLevelKey(sp)
+}
+
 func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.LeafPredicate, n *int, sp *lateMatScratchPair) bool {
 	if pred == nil {
 		return false
@@ -191,35 +198,19 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 	}
 	switch pred.kind {
 	case predIsNull:
-		if pred.col < 0 || pred.col >= len(p.valuePaths) {
-			return false
-		}
-		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
-		if !ok {
-			return false
-		}
-		return push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull})
+		key, ok := p.lateMatValueKey(pred.col, sp)
+		return ok && push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull})
 
 	case predNot:
-		if len(pred.kids) != 1 {
+		if len(pred.kids) != 1 || pred.kids[0].kind != predIsNull {
 			return false
 		}
-		inner := pred.kids[0]
 		// Only NOT (col IS NULL) is unconditionally safe under SQL 3-valued NULL logic.
-		if inner.kind == predIsNull && inner.col >= 0 && inner.col < len(p.valuePaths) {
-			key, ok := p.valuePaths[inner.col].topLevelKey(sp)
-			if !ok {
-				return false
-			}
-			return push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull})
-		}
-		return false
+		key, ok := p.lateMatValueKey(pred.kids[0].col, sp)
+		return ok && push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull})
 
 	case predCmp:
-		if pred.col < 0 || pred.col >= len(p.valuePaths) {
-			return false
-		}
-		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
+		key, ok := p.lateMatValueKey(pred.col, sp)
 		if !ok {
 			return false
 		}
@@ -272,10 +263,10 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 		}
 
 	case predLike:
-		if pred.insensitive || pred.col < 0 || pred.col >= len(p.valuePaths) {
+		if pred.insensitive {
 			return false
 		}
-		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
+		key, ok := p.lateMatValueKey(pred.col, sp)
 		if !ok {
 			return false
 		}
@@ -284,34 +275,24 @@ func (p *plan) appendLateMatLeafPred(pred *compiledPredicate, dst []storeio.Leaf
 		if strings.IndexByte(pat, '\\') >= 0 || strings.IndexByte(pat, '_') >= 0 {
 			return false
 		}
+		op := storeio.LeafPredEqString
 		if idx := strings.IndexByte(pat, '%'); idx >= 0 {
 			if idx != len(pat)-1 {
 				return false
 			}
-			prefix := pat[:idx]
-			if !isUnescapedJSONString(prefix) {
-				return false
-			}
-			pb, ok := sp.copyBytes(prefix)
-			if !ok {
-				return false
-			}
-			return push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredPrefixString, Str: pb})
+			pat, op = pat[:idx], storeio.LeafPredPrefixString
 		}
 		if !isUnescapedJSONString(pat) {
 			return false
 		}
 		pb, ok := sp.copyBytes(pat)
-		if !ok {
-			return false
-		}
-		return push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: pb})
+		return ok && push(storeio.LeafPredicate{Key: key, Op: op, Str: pb})
 
 	case predIn:
-		if pred.col < 0 || pred.col >= len(p.valuePaths) || len(pred.lits) == 0 || len(pred.lits) > len(sp.inStrs) {
+		if len(pred.lits) == 0 || len(pred.lits) > len(sp.inStrs) {
 			return false
 		}
-		key, ok := p.valuePaths[pred.col].topLevelKey(sp)
+		key, ok := p.lateMatValueKey(pred.col, sp)
 		if !ok {
 			return false
 		}
@@ -352,45 +333,31 @@ func (p *plan) compileLateMatAggColumns(dst []storeio.LeafAggSpec, groupSlot int
 			if col.value < 0 {
 				dst[n] = storeio.LeafAggSpec{Op: storeio.LeafAggCountStar}
 			} else {
-				if col.value >= len(p.valuePaths) {
-					return 0, false
-				}
-				key, ok := p.valuePaths[col.value].topLevelKey(sp)
+				key, ok := p.lateMatValueKey(col.value, sp)
 				if !ok {
 					return 0, false
 				}
 				dst[n] = storeio.LeafAggSpec{Op: storeio.LeafAggCount, Key: key}
 			}
 			n++
-		case aggSum:
+		case aggSum, aggMin, aggMax:
 			if n >= len(dst) || col.num < 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
 				return 0, false
 			}
-			key, ok := p.numPaths[col.num].topLevelKey(sp)
-			if !ok {
-				return 0, false
-			}
-			dst[n] = storeio.LeafAggSpec{Op: storeio.LeafAggSumInt, Key: key}
-			n++
-		case aggMin:
-			if n >= len(dst) || col.num < 0 || col.value >= 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
+			if col.agg != aggSum && col.value >= 0 {
 				return 0, false
 			}
 			key, ok := p.numPaths[col.num].topLevelKey(sp)
 			if !ok {
 				return 0, false
 			}
-			dst[n] = storeio.LeafAggSpec{Op: storeio.LeafAggMinInt, Key: key}
-			n++
-		case aggMax:
-			if n >= len(dst) || col.num < 0 || col.value >= 0 || col.num >= len(p.numPaths) || col.argType.IsFloat() {
-				return 0, false
+			op := storeio.LeafAggSumInt
+			if col.agg == aggMin {
+				op = storeio.LeafAggMinInt
+			} else if col.agg == aggMax {
+				op = storeio.LeafAggMaxInt
 			}
-			key, ok := p.numPaths[col.num].topLevelKey(sp)
-			if !ok {
-				return 0, false
-			}
-			dst[n] = storeio.LeafAggSpec{Op: storeio.LeafAggMaxInt, Key: key}
+			dst[n] = storeio.LeafAggSpec{Op: op, Key: key}
 			n++
 		default:
 			return 0, false

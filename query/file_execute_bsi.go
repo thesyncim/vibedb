@@ -422,45 +422,39 @@ func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView,
 		return nil, false, nil
 	}
 	var cur *storeio.RoaringView
-	var err error
 	useA := true
-	step := func(fn func(dst []byte) ([]byte, error)) (*storeio.RoaringView, error) {
+	step := func(fn func(dst []byte) ([]byte, error)) (*storeio.RoaringView, bool, error) {
+		var buf *[]byte
+		var view *storeio.RoaringView
 		if useA {
-			sc.maskBuf, err = fn(sc.maskBuf[:0])
-			if err != nil {
-				return nil, err
-			}
-			if err := storeio.OpenVRP1Into(sc.maskBuf, &sc.maskView); err != nil {
-				return nil, err
-			}
-			useA = false
-			return &sc.maskView, nil
+			buf, view = &sc.maskBuf, &sc.maskView
+		} else {
+			buf, view = &sc.maskBuf2, &sc.maskView2
 		}
-		sc.maskBuf2, err = fn(sc.maskBuf2[:0])
-		if err != nil {
-			return nil, err
-		}
-		if err := storeio.OpenVRP1Into(sc.maskBuf2, &sc.maskView2); err != nil {
-			return nil, err
-		}
-		useA = true
-		return &sc.maskView2, nil
-	}
-	for i := range sc.fdPreds {
-		fp := &sc.fdPreds[i]
-		cur, err = step(func(dst []byte) ([]byte, error) {
-			return b.VCC.FilterFDEqInto(dst, fp.colA, fp.colB, fp.val, cur, &sc.vcc)
-		})
-		if err != nil {
+		var err error
+		if *buf, err = fn((*buf)[:0]); err != nil {
 			return nil, false, err
 		}
-		if cur.Count() == 0 {
-			return cur, true, nil
+		if err := storeio.OpenVRP1Into(*buf, view); err != nil {
+			return nil, false, err
+		}
+		useA = !useA
+		return view, view.Count() == 0, nil
+	}
+	var done bool
+	var err error
+	for i := range sc.fdPreds {
+		fp := &sc.fdPreds[i]
+		cur, done, err = step(func(dst []byte) ([]byte, error) {
+			return b.VCC.FilterFDEqInto(dst, fp.colA, fp.colB, fp.val, cur, &sc.vcc)
+		})
+		if err != nil || done {
+			return cur, done, err
 		}
 	}
 	for i := range sc.dictPreds {
 		dp := &sc.dictPreds[i]
-		cur, err = step(func(dst []byte) ([]byte, error) {
+		cur, done, err = step(func(dst []byte) ([]byte, error) {
 			switch dp.Op {
 			case storeio.DictOpEq:
 				return dp.View.EqStringInto(dst, dp.Val, cur, &sc.dict)
@@ -472,11 +466,8 @@ func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView,
 				return dst, nil
 			}
 		})
-		if err != nil {
-			return nil, false, err
-		}
-		if cur.Count() == 0 {
-			return cur, true, nil
+		if err != nil || done {
+			return cur, done, err
 		}
 	}
 	for i := range sc.intPreds {
@@ -484,17 +475,14 @@ func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView,
 		if ip.Lo > ip.Hi {
 			return nil, true, nil // empty result
 		}
-		cur, err = step(func(dst []byte) ([]byte, error) {
+		cur, done, err = step(func(dst []byte) ([]byte, error) {
 			if ip.Lo == ip.Hi {
 				return ip.View.EqInto(dst, ip.Lo, cur, &sc.dict.BSI)
 			}
 			return ip.View.BetweenInto(dst, ip.Lo, ip.Hi, true, true, cur, &sc.dict.BSI)
 		})
-		if err != nil {
-			return nil, false, err
-		}
-		if cur.Count() == 0 {
-			return cur, true, nil
+		if err != nil || done {
+			return cur, done, err
 		}
 	}
 	return cur, true, nil

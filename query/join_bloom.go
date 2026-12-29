@@ -276,21 +276,19 @@ func joinBloomTest4(blocks []joinBloomBlock, mask uint32, h0, h1, h2, h3 uint64)
 }
 
 func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
-	hits := 0
-	n := len(hashes)
-	i := 0
+	hits, n, i := 0, len(hashes), 0
 	for ; i+4 <= n; i += 4 {
-		ok0, ok1, ok2, ok3 := joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
-		admitted[i], admitted[i+1], admitted[i+2], admitted[i+3] = ok0, ok1, ok2, ok3
-		for _, ok := range [4]bool{ok0, ok1, ok2, ok3} {
+		oks := [4]bool{}
+		oks[0], oks[1], oks[2], oks[3] = joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
+		for j, ok := range oks {
+			admitted[i+j] = ok
 			if ok {
 				hits++
 			}
 		}
 	}
 	for ; i < n; i++ {
-		hash := hashes[i]
-		ok := blocks[uint32(hash>>32)&mask].test(uint32(hash))
+		ok := blocks[uint32(hashes[i]>>32)&mask].test(uint32(hashes[i]))
 		admitted[i] = ok
 		if ok {
 			hits++
@@ -300,12 +298,11 @@ func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uin
 }
 
 func joinBloomTestSelectBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, dst []uint32) int {
-	hits := 0
-	n := len(hashes)
-	i := 0
+	hits, n, i := 0, len(hashes), 0
 	for ; i+4 <= n; i += 4 {
-		ok0, ok1, ok2, ok3 := joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
-		for j, ok := range [4]bool{ok0, ok1, ok2, ok3} {
+		oks := [4]bool{}
+		oks[0], oks[1], oks[2], oks[3] = joinBloomTest4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3])
+		for j, ok := range oks {
 			if ok {
 				dst[hits] = uint32(i + j)
 				hits++
@@ -313,8 +310,7 @@ func joinBloomTestSelectBatchScalar(blocks []joinBloomBlock, mask uint32, hashes
 		}
 	}
 	for ; i < n; i++ {
-		hash := hashes[i]
-		if blocks[uint32(hash>>32)&mask].test(uint32(hash)) {
+		if blocks[uint32(hashes[i]>>32)&mask].test(uint32(hashes[i])) {
 			dst[hits] = uint32(i)
 			hits++
 		}

@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -563,15 +564,9 @@ func sameWindowExpr(left, right *sqlast.Expr) bool {
 		len(left.List) != len(right.List) || len(left.Kids) != len(right.Kids) {
 		return false
 	}
-	for i := range left.List {
-		if !sameWindowOperand(left.List[i], right.List[i]) {
-			return false
-		}
-	}
-	for i := range left.Kids {
-		if !sameWindowExpr(left.Kids[i], right.Kids[i]) {
-			return false
-		}
+	if !slices.EqualFunc(left.List, right.List, sameWindowOperand) ||
+		!slices.EqualFunc(left.Kids, right.Kids, sameWindowExpr) {
+		return false
 	}
 	return true
 }

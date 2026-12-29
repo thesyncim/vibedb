@@ -17,21 +17,25 @@ type rowCursor struct {
 	p    *plan
 }
 
-func (p *plan) openRowCursor(run spillRun) (*rowCursor, error) {
-	f, err := os.Open(run.path)
+func openSpillRunFile(path string, magic [4]byte) (*os.File, spillFrameReader, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, spillFrameReader{}, err
 	}
-	fr, err := openSpillFrameReader(f, spillRowsMagic)
+	fr, err := openSpillFrameReader(f, magic)
 	if err != nil {
 		_ = f.Close()
+		return nil, spillFrameReader{}, err
+	}
+	return f, fr, nil
+}
+
+func (p *plan) openRowCursor(run spillRun) (*rowCursor, error) {
+	f, fr, err := openSpillRunFile(run.path, spillRowsMagic)
+	if err != nil {
 		return nil, err
 	}
-	c := &rowCursor{
-		file: f,
-		fr:   fr,
-		p:    p,
-	}
+	c := &rowCursor{file: f, fr: fr, p: p}
 	if err := c.next(); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -148,13 +152,8 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 		return spillRun{}, err
 	}
 	defer h.close()
-	f, err := s.create("vibejson-query-rowmerge-*")
+	f, w, err := s.createRunWriter("vibejson-query-rowmerge-*", 64<<10, spillRowsMagic)
 	if err != nil {
-		return spillRun{}, err
-	}
-	w := s.runWriter(f, 64<<10)
-	if _, err := w.Write(spillRowsMagic[:]); err != nil {
-		_ = f.Close()
 		return spillRun{}, err
 	}
 	at := 0
@@ -267,13 +266,8 @@ func openGroupCursor(
 	if run.section != nil {
 		return run.section.open(budget, columns, groupScalars)
 	}
-	f, err := os.Open(run.path)
+	f, fr, err := openSpillRunFile(run.path, spillGroupsMagic)
 	if err != nil {
-		return nil, err
-	}
-	fr, err := openSpillFrameReader(f, spillGroupsMagic)
-	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	c := &groupCursor{
@@ -425,13 +419,8 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
-	f, err := s.create("vibejson-query-groupmerge-*")
+	f, w, err := s.createRunWriter("vibejson-query-groupmerge-*", 16<<10, spillGroupsMagic)
 	if err != nil {
-		return spillRun{}, err
-	}
-	w := s.runWriter(f, 16<<10)
-	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
-		_ = f.Close()
 		return spillRun{}, err
 	}
 	buf := make([]byte, 4, 4096)

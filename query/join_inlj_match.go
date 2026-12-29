@@ -8,6 +8,57 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+func walkASTExprPaths(
+	e *sqlast.Expr,
+	visitPath func(*sqlast.PathExpr) bool,
+	checkSubquery bool,
+) bool {
+	if e == nil {
+		return true
+	}
+	if checkSubquery && e.Subquery != nil {
+		return false
+	}
+	if !visitPath(e.Path) || !visitPath(e.RightPath) ||
+		!walkASTScalarPaths(e.ScalarLeft, visitPath, checkSubquery) ||
+		!walkASTScalarPaths(e.ScalarRight, visitPath, checkSubquery) {
+		return false
+	}
+	for _, k := range e.Kids {
+		if !walkASTExprPaths(k, visitPath, checkSubquery) {
+			return false
+		}
+	}
+	return true
+}
+
+func walkASTScalarPaths(
+	sc *sqlast.ScalarExpr,
+	visitPath func(*sqlast.PathExpr) bool,
+	checkSubquery bool,
+) bool {
+	if sc == nil {
+		return true
+	}
+	if checkSubquery && sc.Subquery() != nil {
+		return false
+	}
+	if !visitPath(sc.Path) ||
+		!walkASTScalarPaths(sc.Left, visitPath, checkSubquery) ||
+		!walkASTScalarPaths(sc.Right, visitPath, checkSubquery) ||
+		!walkASTScalarPaths(sc.Else, visitPath, checkSubquery) {
+		return false
+	}
+	for i := range sc.Whens {
+		if !walkASTScalarPaths(sc.Whens[i].Match, visitPath, checkSubquery) ||
+			!walkASTScalarPaths(sc.Whens[i].Result, visitPath, checkSubquery) ||
+			!walkASTExprPaths(sc.Whens[i].Predicate, visitPath, checkSubquery) {
+			return false
+		}
+	}
+	return true
+}
+
 // walkSelectASTPaths visits every PathExpr referenced in tree's SELECT, WHERE,
 // HAVING, GROUP BY, and ORDER BY clauses.
 func walkSelectASTPaths(
@@ -16,52 +67,16 @@ func walkSelectASTPaths(
 	checkCol func(*sqlast.ResultColumn) bool,
 	checkSubquery bool,
 ) bool {
-	var walkScalar func(sc *sqlast.ScalarExpr) bool
-	var walkExpr func(e *sqlast.Expr) bool
-	walkScalar = func(sc *sqlast.ScalarExpr) bool {
-		if sc == nil {
-			return true
-		}
-		if checkSubquery && sc.Subquery() != nil {
-			return false
-		}
-		if !visitPath(sc.Path) || !walkScalar(sc.Left) || !walkScalar(sc.Right) || !walkScalar(sc.Else) {
-			return false
-		}
-		for i := range sc.Whens {
-			if !walkScalar(sc.Whens[i].Match) || !walkScalar(sc.Whens[i].Result) || !walkExpr(sc.Whens[i].Predicate) {
-				return false
-			}
-		}
-		return true
-	}
-	walkExpr = func(e *sqlast.Expr) bool {
-		if e == nil {
-			return true
-		}
-		if checkSubquery && e.Subquery != nil {
-			return false
-		}
-		if !visitPath(e.Path) || !visitPath(e.RightPath) || !walkScalar(e.ScalarLeft) || !walkScalar(e.ScalarRight) {
-			return false
-		}
-		for _, k := range e.Kids {
-			if !walkExpr(k) {
-				return false
-			}
-		}
-		return true
-	}
 	for i := range tree.Columns {
 		col := &tree.Columns[i]
 		if checkCol != nil && !checkCol(col) {
 			return false
 		}
-		if !visitPath(col.Path) || !walkScalar(col.Scalar) {
+		if !visitPath(col.Path) || !walkASTScalarPaths(col.Scalar, visitPath, checkSubquery) {
 			return false
 		}
 	}
-	if !walkExpr(tree.Where) || !walkExpr(tree.Having) {
+	if !walkASTExprPaths(tree.Where, visitPath, checkSubquery) || !walkASTExprPaths(tree.Having, visitPath, checkSubquery) {
 		return false
 	}
 	for _, g := range tree.GroupBy {
@@ -70,7 +85,7 @@ func walkSelectASTPaths(
 		}
 	}
 	for i := range tree.OrderBy {
-		if !visitPath(tree.OrderBy[i].Path) || !walkScalar(tree.OrderBy[i].Scalar) {
+		if !visitPath(tree.OrderBy[i].Path) || !walkASTScalarPaths(tree.OrderBy[i].Scalar, visitPath, checkSubquery) {
 			return false
 		}
 	}
@@ -125,36 +140,6 @@ func appendOperandProjectedKeys(
 	if !walkSelectASTPaths(tree, addKey, checkCol, true) {
 		return nil, false
 	}
-	var walkOnExpr func(e *sqlast.Expr) bool
-	var walkOnScalar func(sc *sqlast.ScalarExpr) bool
-	walkOnScalar = func(sc *sqlast.ScalarExpr) bool {
-		if sc == nil {
-			return true
-		}
-		if sc.Subquery() != nil || !addKey(sc.Path) || !walkOnScalar(sc.Left) || !walkOnScalar(sc.Right) || !walkOnScalar(sc.Else) {
-			return false
-		}
-		for i := range sc.Whens {
-			if !walkOnScalar(sc.Whens[i].Match) || !walkOnScalar(sc.Whens[i].Result) || !walkOnExpr(sc.Whens[i].Predicate) {
-				return false
-			}
-		}
-		return true
-	}
-	walkOnExpr = func(e *sqlast.Expr) bool {
-		if e == nil {
-			return true
-		}
-		if e.Subquery != nil || !addKey(e.Path) || !addKey(e.RightPath) || !walkOnScalar(e.ScalarLeft) || !walkOnScalar(e.ScalarRight) {
-			return false
-		}
-		for _, k := range e.Kids {
-			if !walkOnExpr(k) {
-				return false
-			}
-		}
-		return true
-	}
 	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
 	for s := range j.stages {
 		st := &j.stages[s]
@@ -166,7 +151,7 @@ func appendOperandProjectedKeys(
 		}
 		if s == stageIdx {
 			// Skip only stageIdx's exact PK equality keys; residual ON expressions still need their fields.
-			if st.ref.On != nil && st.ref.On.Residual && !walkOnExpr(st.ref.On.Expr) {
+			if st.ref.On != nil && st.ref.On.Residual && !walkASTExprPaths(st.ref.On.Expr, addKey, true) {
 				return nil, false
 			}
 			continue
@@ -177,7 +162,7 @@ func appendOperandProjectedKeys(
 					return nil, false
 				}
 			}
-			if !walkOnExpr(st.ref.On.Expr) {
+			if !walkASTExprPaths(st.ref.On.Expr, addKey, true) {
 				return nil, false
 			}
 		}
