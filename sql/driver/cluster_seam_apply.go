@@ -472,6 +472,10 @@ func (s *Session) TxTableCount() int {
 	return s.conn.tx.tables.len()
 }
 
+func TxTableHasActiveReadCut(state *TxTableCore) bool {
+	return state != nil && state.readCut != nil
+}
+
 func (s *Session) TxTableReadCut(name string) any {
 	if s == nil || s.conn == nil || s.conn.tx == nil {
 		return nil
@@ -524,7 +528,7 @@ func PreparedLayoutToken(p *Prepared, db DriverHost) (*LayoutToken, string, bool
 		p.session == nil || p.session.conn == nil || p.session.conn.db != dh.d {
 		return nil, "", false
 	}
-	var tok *LayoutToken
+	tok := dh.d.layoutEpoch.Load().identityToken()
 	if p.session.conn.tx != nil {
 		tok = p.session.conn.tx.layoutEpoch.identityToken()
 	}

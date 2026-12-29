@@ -87,6 +87,7 @@ type DriverStoreOps interface {
 	SetReplicatedCaptureFile(f *os.File)
 	ReplicatedCaptureTable() *durable.Table
 	SetReplicatedCaptureTable(t *durable.Table)
+	ReplicatedRelations() []ReplicatedOpenRelation
 	DistributedTxnFile() *os.File
 	SetDistributedTxnFile(f *os.File)
 	DistributedTxnTable() *durable.Table
@@ -271,6 +272,9 @@ func (h driverStoreOps) ReplicatedCaptureTable() *durable.Table {
 }
 func (h driverStoreOps) SetReplicatedCaptureTable(t *durable.Table) {
 	h.d.setReplicatedCaptureTable(t)
+}
+func (h driverStoreOps) ReplicatedRelations() []ReplicatedOpenRelation {
+	return append([]ReplicatedOpenRelation(nil), h.d.getReplicatedRelations()...)
 }
 func (h driverStoreOps) DistributedTxnFile() *os.File     { return h.d.getDistributedTxnFile() }
 func (h driverStoreOps) SetDistributedTxnFile(f *os.File) { h.d.setDistributedTxnFile(f) }

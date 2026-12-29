@@ -975,7 +975,7 @@ type databaseClusterState struct {
 	replicatedCaptureFile        *os.File
 	replicatedCaptureTable       *durable.Table
 	replicatedRelationDirectory  []replicatedAddedRelation
-	replicatedRelations          []replicatedOpenRelation
+	replicatedRelations          []ReplicatedOpenRelation
 	replicatedApplyClaim         *ReplicatedApply
 	replicatedChildStageClaim    *ReplicatedChildStage
 	replicatedSnapshotStageClaim *ReplicatedSnapshotStage
@@ -1258,14 +1258,14 @@ func (d *database) setReplicatedRelationDirectory(dir []replicatedAddedRelation)
 	setDBClusterSlice(d, func(cs *databaseClusterState) *[]replicatedAddedRelation { return &cs.replicatedRelationDirectory }, dir)
 }
 
-func (d *database) getReplicatedRelations() []replicatedOpenRelation {
-	return getDBClusterField(d, func(cs *databaseClusterState) *[]replicatedOpenRelation { return &cs.replicatedRelations })
+func (d *database) getReplicatedRelations() []ReplicatedOpenRelation {
+	return getDBClusterField(d, func(cs *databaseClusterState) *[]ReplicatedOpenRelation { return &cs.replicatedRelations })
 }
-func (d *database) setReplicatedRelations(rels []replicatedOpenRelation) {
-	setDBClusterSlice(d, func(cs *databaseClusterState) *[]replicatedOpenRelation { return &cs.replicatedRelations }, rels)
+func (d *database) setReplicatedRelations(rels []ReplicatedOpenRelation) {
+	setDBClusterSlice(d, func(cs *databaseClusterState) *[]ReplicatedOpenRelation { return &cs.replicatedRelations }, rels)
 }
 
-func (d *database) appendReplicatedRelation(rel replicatedOpenRelation) {
+func (d *database) appendReplicatedRelation(rel ReplicatedOpenRelation) {
 	if d == nil {
 		return
 	}

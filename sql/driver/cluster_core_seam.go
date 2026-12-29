@@ -187,10 +187,11 @@ type replicatedAddedRelation struct {
 	Storage string
 }
 
-type replicatedOpenRelation struct {
-	entry replicatedAddedRelation
-	file  interface{ Close() error }
-	table *durable.Table
+type ReplicatedOpenRelation struct {
+	Name    string
+	Storage string
+	File    interface{ Close() error }
+	Table   *durable.Table
 }
 
 type ReplicatedApply struct{}
