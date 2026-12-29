@@ -9,7 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/internal/hybrid"
 	"github.com/thesyncim/vibedb/internal/rangeidx"
 	"github.com/thesyncim/vibedb/internal/storeio"

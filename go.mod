@@ -7,6 +7,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.28
 	github.com/thesyncim/vibecodec v0.2.1
 	github.com/thesyncim/vibedb-ext v0.1.0
+	github.com/thesyncim/vibegraph v0.2.0
 	github.com/thesyncim/vibejson v0.11.1
 	github.com/thesyncim/vibekit v0.2.0
 	github.com/thesyncim/vibemem v0.1.2

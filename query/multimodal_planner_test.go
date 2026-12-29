@@ -15,7 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hybrid"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/vgraph"
+	vgraph "github.com/thesyncim/vibegraph"
 )
 
 type mmFixture struct {

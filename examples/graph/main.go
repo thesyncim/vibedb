@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 func main() {

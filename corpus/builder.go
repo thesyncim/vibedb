@@ -7,7 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/internal/colbert"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/hybrid"

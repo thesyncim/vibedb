@@ -12,6 +12,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.28 // indirect
 	github.com/thesyncim/vibecodec v0.2.1 // indirect
 	github.com/thesyncim/vibedb-ext v0.1.0 // indirect
+	github.com/thesyncim/vibegraph v0.2.0 // indirect
 	github.com/thesyncim/vibekit v0.2.0 // indirect
 	github.com/thesyncim/vibemem v0.1.2 // indirect
 	go.etcd.io/raft/v3 v3.7.0 // indirect

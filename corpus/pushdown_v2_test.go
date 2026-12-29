@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 type panicNilCloser struct{}

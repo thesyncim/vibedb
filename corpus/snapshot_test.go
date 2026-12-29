@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 type orderCloser struct {

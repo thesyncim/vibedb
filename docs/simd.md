@@ -164,8 +164,8 @@ handles the final one to three edges. There is no minimum row length:
 a row of four edges already uses one vector step. Filtered rows, rows
 that return edge details, and other architectures stay scalar. Compare
 builds with `TestExpansionTails` and `BenchmarkShardExpand` in
-[the graph package](../graph/targets_test.go); the
-[analysis benchmarks](../graph/analysis_bench_test.go) also cover
+[the graph package](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_test.go); the
+[analysis benchmarks](https://github.com/thesyncim/vibegraph/blob/main/graph/analysis_bench_test.go) also cover
 loopback TCP and file-backed scratch.
 
 ## Testing and verification
@@ -209,6 +209,6 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](../internal/tin/fold_wide.go), [batch scores](../internal/tin/bm25_wide.go) and [scalar scores](../internal/tin/bm25.go) |
-| Graph traversal | [Target extraction](../graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
+| Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
 | Vectors | [HNSW distances](../internal/hnsw/distance_arm64.go), [MaxSim](../internal/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
 | Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

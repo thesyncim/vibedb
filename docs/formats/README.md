@@ -146,8 +146,8 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch | LE; trailing 4 B CRC32C | Live | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) |
 | `SBF1` | `0x31464253` | SafeBound join cardinality upper-bound stats | LE; CRC32C validated | Live | [`query/safebound_stats.go`](../../query/safebound_stats.go) |
 | `VDBSTAT1` | `56 44 42 53 54 41 54 31` | Persisted `ANALYZE` statistics blob | LE; checksummed | Live | [`planner/analyze_wire.go`](../../planner/analyze_wire.go) |
-| `VGRAPH01` | `56 47 52 41 50 48 30 31` | Property graph persistent format | LE; checksummed | Live | [`internal/vgraph/format.go`](../../internal/vgraph/format.go) |
-| `BFS1` | `0x31534642` | Graph traversal stream frame | LE; checksummed | Live | [`graph/traversal_stream.go`](../../graph/traversal_stream.go) |
+| `VGRAPH01` | `56 47 52 41 50 48 30 31` | Property graph persistent format | LE; checksummed | Live | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go) |
+| `BFS1` | `0x31534642` | Graph traversal stream frame | LE; checksummed | Live | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) |
 | `VRNG0001` / `VRNGEND1` | ASCII 8 B | Range index persistent header/footer | LE; checksummed | Live | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) |
 | `VTRGM001` / `VTRGMEND` | ASCII 8 B | Trigram index persistent header/footer | LE; checksummed | Live | [`internal/trgm/persist.go`](../../internal/trgm/persist.go) |
 | `VSPV0001` / `VSPVEND!` / `VSPV002\x00` | ASCII 8 B | Sparse vector index persistence | LE; checksummed | Live | [`internal/sparsevec/persist.go`](../../internal/sparsevec/persist.go), [`sealed_v2.go`](../../internal/sparsevec/sealed_v2.go) |

@@ -3,7 +3,7 @@ package pgwire
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/query"
 )
 
