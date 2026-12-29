@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

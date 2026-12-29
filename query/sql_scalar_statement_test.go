@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 	"github.com/thesyncim/vibedb/store"
 )
 

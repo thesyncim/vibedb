@@ -5,7 +5,7 @@ import (
 	"math/big"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 )
 
 // windowFrameSelection is one contiguous frame with at most one contiguous

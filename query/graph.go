@@ -5,17 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/graphfn"
 	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
 // ErrUnknownGraph reports that a graph name is absent from the bound catalog.
-var ErrUnknownGraph = errors.New("unknown graph")
+var ErrUnknownGraph = graphfn.ErrUnknownGraph
 
-// ReferencesGraph reports whether a scalar query names a graph matched by
-// the caller. Names are checked as literals when the program is compiled.
-// Resolve them again at execution because session bindings can change.
+// ReferencesGraph reports whether a scalar query names a graph matched by the caller.
 func (s *Statement) ReferencesGraph(match func(string) bool) bool {
 	r := s.scalarStatement()
 	if r == nil || r.extState == nil {
@@ -46,21 +44,15 @@ func (s *Statement) ReferencesGraph(match func(string) bool) bool {
 	return false
 }
 
-// GraphReader is implemented by graph.DistanceReader. Providers must be safe
-// for concurrent reads and keep the same generation for the entire query.
-type GraphReader interface {
-	NodeCount() uint32
-	Distance(context.Context, uint32, uint32) (uint32, bool, error)
-}
+// GraphReader is implemented by graph.DistanceReader.
+type GraphReader = graphfn.Reader
 
-// GraphCatalog resolves a literal name within the current session. A returned
-// reader must stay pinned until this statement finishes.
+// GraphCatalog resolves a literal name within the current session.
 type GraphCatalog interface {
 	LookupGraph(context.Context, string) (GraphReader, error)
 }
 
 // NamedGraph grants access to one immutable graph by name and as the default.
-// Use it with BindGraph or GraphForSession on the serving side.
 type NamedGraph struct {
 	Name string
 	GraphReader
@@ -78,6 +70,36 @@ type GraphBinding struct {
 	Reader  GraphReader
 	Catalog GraphCatalog
 	Context context.Context
+}
+
+type liveRouteAdapter struct {
+	live interface {
+		GraphReader
+		RouteEdge(int) int64
+		Route(context.Context, graphwalk.Route) ([]uint32, int64, bool, error)
+	}
+}
+
+func (a liveRouteAdapter) NodeCount() uint32 { return a.live.NodeCount() }
+func (a liveRouteAdapter) Distance(ctx context.Context, s, d uint32) (uint32, bool, error) {
+	return a.live.Distance(ctx, s, d)
+}
+func (a liveRouteAdapter) RouteEdge(i int) int64 { return a.live.RouteEdge(i) }
+func (a liveRouteAdapter) Route(ctx context.Context, q graphfn.Route) ([]uint32, int64, bool, error) {
+	return a.live.Route(ctx, graphwalk.Route{
+		Src: q.Src, Dst: q.Dst, Edges: q.Edges,
+		Weight: q.Weight, Filter: q.Filter, Value: q.Value,
+	})
+}
+
+func mapGraphErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, graphfn.ErrGraphType) {
+		return fmt.Errorf("%w: %v", ErrScalarType, err)
+	}
+	return err
 }
 
 func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
@@ -99,44 +121,25 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 	if g == nil || g.Context == nil {
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
 	}
-	reader := g.Reader
-	if len(args) == want+1 {
-		graphName, err := requireStringArg(name, r.values[args[0]])
+	binding := &graphfn.Binding{Reader: g.Reader, Catalog: g.Catalog, Context: g.Context}
+	var graphName string
+	named := len(args) == want+1
+	if named {
+		var err error
+		graphName, err = requireStringArg(name, r.values[args[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
 		args = args[1:]
-		reader = nil
-		if g.Catalog != nil {
-			reader, err = g.Catalog.LookupGraph(g.Context, graphName)
-		}
-		if err == nil && reader == nil {
-			if catalog, ok := g.Reader.(GraphCatalog); ok {
-				reader, err = catalog.LookupGraph(g.Context, graphName)
-			}
-		}
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if reader == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %w %q", ErrScalarType, ErrUnknownGraph, graphName)
-		}
 	}
-	if reader == nil {
-		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
+	reader, err := binding.Resolve(name, graphName, named)
+	if err != nil {
+		return statementScalarValue{}, mapGraphErr(err)
 	}
 	if want == 0 {
-		var count uint32
-		if live, ok := reader.(interface {
-			NodeCountContext(context.Context) (uint32, error)
-		}); ok {
-			var err error
-			count, err = live.NodeCountContext(g.Context)
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		} else {
-			count = reader.NodeCount()
+		count, err := graphfn.NodeCount(g.Context, reader)
+		if err != nil {
+			return statementScalarValue{}, err
 		}
 		v := arenaIntScalar(arena, int64(count))
 		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
@@ -158,13 +161,14 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 	}
 	if route {
 		live, ok := reader.(interface {
+			GraphReader
 			RouteEdge(int) int64
 			Route(context.Context, graphwalk.Route) ([]uint32, int64, bool, error)
 		})
 		if !ok {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires a live table graph", ErrScalarType, name)
 		}
-		q := graphwalk.Route{Edges: r.extState.graphEdges, Src: ids[0], Dst: ids[1]}
+		q := graphfn.Route{Edges: r.extState.graphEdges, Src: ids[0], Dst: ids[1]}
 		opts := args[2:]
 		if len(opts)%2 != 0 {
 			q.Weight = r.nodes[opts[0]].operand.Text
@@ -182,9 +186,13 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 			}
 			q.Value = value
 		}
-		path, cost, found, err := live.Route(g.Context, q)
+		start := len(*arena)
+		out, cost, found, err := graphfn.AppendRouteJSON(
+			g.Context, liveRouteAdapter{live: live}, name, q, *arena,
+			func(need int64) error { return intermediate.reserveScalarArena(charge, arena, need, "graph path") },
+		)
 		if err != nil {
-			return statementScalarValue{}, err
+			return statementScalarValue{}, mapGraphErr(err)
 		}
 		if !found {
 			return nullScalarValue(), nil
@@ -193,31 +201,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 			v := arenaIntScalar(arena, cost)
 			return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
 		}
-		width := int64(11)
-		if name == "graph_edges" {
-			width = 21
-		}
-		if err := intermediate.reserveScalarArena(charge, arena, width*int64(len(path))+1, "graph path"); err != nil {
-			return statementScalarValue{}, err
-		}
-		start := len(*arena)
-		*arena = append(*arena, '[')
-		if name == "graph_edges" {
-			for i := 1; i < len(path); i++ {
-				if i > 1 {
-					*arena = append(*arena, ',')
-				}
-				*arena = strconv.AppendInt(*arena, live.RouteEdge(i), 10)
-			}
-		} else {
-			for i, id := range path {
-				if i > 0 {
-					*arena = append(*arena, ',')
-				}
-				*arena = strconv.AppendUint(*arena, uint64(id), 10)
-			}
-		}
-		*arena = append(*arena, ']')
+		*arena = out
 		return arenaJSONValue(arena, start), nil
 	}
 	d, ok, err := reader.Distance(g.Context, ids[0], ids[1])

@@ -3,7 +3,7 @@ package query
 import (
 	"strconv"
 
-	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb-ext/filterterm"
 )
 
 // FilterTerms binds args and reports the statement's WHERE as a conjunction

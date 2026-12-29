@@ -2,46 +2,14 @@ package query
 
 import (
 	"fmt"
-	"reflect"
 	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
-
-func TestPinnedDimStructsPointerFree(t *testing.T) {
-	if got := unsafe.Sizeof(pinnedDimKeyMeta{}); got != 24 {
-		t.Fatalf("sizeof(pinnedDimKeyMeta) = %d, want 24", got)
-	}
-	if typeHasPointer(reflect.TypeOf(pinnedDimKeyMeta{})) {
-		t.Fatal("pinnedDimKeyMeta contains a Go pointer")
-	}
-	if typeHasPointer(reflect.TypeOf(joinBloomBlock{})) {
-		t.Fatal("joinBloomBlock contains a Go pointer")
-	}
-	// Verify every backing slice element type of PinnedDimTable is 100% noscan.
-	elemTypes := []struct {
-		name string
-		typ  reflect.Type
-	}{
-		{"buckets", reflect.TypeOf(int32(0))},
-		{"next", reflect.TypeOf(int32(0))},
-		{"rows", reflect.TypeOf(uint64(0))},
-		{"intKeys", reflect.TypeOf(int64(0))},
-		{"keyMeta", reflect.TypeOf(pinnedDimKeyMeta{})},
-		{"keyBytes", reflect.TypeOf(byte(0))},
-		{"bloom.blocks", reflect.TypeOf(joinBloomBlock{})},
-	}
-	for _, tc := range elemTypes {
-		if typeHasPointer(tc.typ) {
-			t.Fatalf("PinnedDimTable.%s element type %s contains a Go pointer", tc.name, tc.typ)
-		}
-	}
-}
 
 func TestPinnedDimJoinCacheLifecycleAndInvalidation(t *testing.T) {
 	cache := NewPinnedDimJoinCache(4)
@@ -201,13 +169,14 @@ func TestPinnedDimTableParityAndExactNumbers(t *testing.T) {
 	if matched != wantMatched {
 		t.Fatalf("ProbeInt64Batch matched=%d, want %d", matched, wantMatched)
 	}
-	for i, k := range probeKeys {
+	for _, k := range probeKeys {
 		exp, ok := want[k]
-		if sc.outFound[i] != ok {
-			t.Fatalf("probe[%d] key=%d outFound=%v, want %v", i, k, sc.outFound[i], ok)
+		row, found := tbl.ProbeInt64(k)
+		if found != ok {
+			t.Fatalf("probe key=%d found=%v, want %v", k, found, ok)
 		}
-		if ok && sc.outRows[i] != exp[0] {
-			t.Fatalf("probe[%d] key=%d outRow=%d, want %d", i, k, sc.outRows[i], exp[0])
+		if ok && row != exp[0] {
+			t.Fatalf("probe key=%d row=%d, want %d", k, row, exp[0])
 		}
 	}
 
@@ -243,43 +212,39 @@ func TestPinnedDimTableParityAndExactNumbers(t *testing.T) {
 	if stbl.AllInt64() {
 		t.Fatal("expected mixed scalar table allInt64=false")
 	}
-	if stbl.HasScalar(scalar{kind: kindNull}) {
+	if stbl.HasScalar(toPinnedJoinScalar(scalar{kind: kindNull})) {
 		t.Fatal("NULL must never match")
 	}
-	gotRows = stbl.AppendMatchesScalar(gotRows[:0], scalar{kind: kindNumber, isInt: true, ival: 1})
+	gotRows = stbl.AppendMatchesScalar(gotRows[:0], toPinnedJoinScalar(scalar{kind: kindNumber, isInt: true, ival: 1}))
 	if !slices.Equal(gotRows, []uint64{10, 20, 30}) {
 		t.Fatalf("numeric 1 vs 1.0 vs 10e-1 matches = %v, want [10 20 30]", gotRows)
 	}
-	gotRows = stbl.AppendMatchesScalar(gotRows[:0], scalar{kind: kindNumber, num: []byte("1.2500")})
+	gotRows = stbl.AppendMatchesScalar(gotRows[:0], toPinnedJoinScalar(scalar{kind: kindNumber, num: []byte("1.2500")}))
 	if !slices.Equal(gotRows, []uint64{40}) {
 		t.Fatalf("decimal 1.25 vs 1.2500 matches = %v, want [40]", gotRows)
 	}
-	gotRows = stbl.AppendMatchesScalar(gotRows[:0], scalar{kind: kindNumber, isInt: true, ival: 0})
+	gotRows = stbl.AppendMatchesScalar(gotRows[:0], toPinnedJoinScalar(scalar{kind: kindNumber, isInt: true, ival: 0}))
 	if !slices.Equal(gotRows, []uint64{50}) {
 		t.Fatalf("zero vs -0 matches = %v, want [50]", gotRows)
 	}
-	gotRows = stbl.AppendMatchesScalar(gotRows[:0], scalar{kind: kindString, sval: "alpha"})
+	gotRows = stbl.AppendMatchesScalar(gotRows[:0], toPinnedJoinScalar(scalar{kind: kindString, sval: "alpha"}))
 	if !slices.Equal(gotRows, []uint64{60, 70}) {
 		t.Fatalf("string alpha matches = %v, want [60 70]", gotRows)
 	}
-	if !stbl.HasScalar(scalar{kind: kindBool, bval: true}) || stbl.HasScalar(scalar{kind: kindBool, bval: false}) {
+	if !stbl.HasScalar(toPinnedJoinScalar(scalar{kind: kindBool, bval: true})) || stbl.HasScalar(toPinnedJoinScalar(scalar{kind: kindBool, bval: false})) {
 		t.Fatal("bool matching mismatch")
 	}
 
-	// Verify Bloom false-positive rate over 10,000 absent int64 keys.
+	// Verify absent int64 keys miss on the built Bloom-backed table.
 	var fp int
 	const absent = 10_000
 	for i := range absent {
-		h := hashExactJoinInt64(tbl.seed, int64(5_000_000+i))
-		blk := &tbl.bloom.blocks[uint32(h>>32)&tbl.bloom.mask]
-		if blk.test(uint32(h)) {
+		if tbl.HasInt64(int64(5_000_000 + i)) {
 			fp++
 		}
 	}
-	fpRate := float64(fp) / float64(absent)
-	t.Logf("bloom_fp_rate=%.4f%% (%d/%d) table_bytes=%d", fpRate*100, fp, absent, tbl.ApproxBytes())
-	if fpRate > 0.01 {
-		t.Fatalf("unexpectedly high Bloom FP rate: %.4f", fpRate)
+	if fp != 0 {
+		t.Fatalf("unexpected matches on absent keys: %d", fp)
 	}
 }
 

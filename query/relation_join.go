@@ -45,6 +45,7 @@ type statementRelationJoin struct {
 	swissGroupMask uint64
 	buildIntOnly   bool
 	pinnedBuild    *PinnedDimTable
+	pinnedMatches  []uint64
 	matched        []uint32
 	keepPairs      bool // the stage leaves its result as pairs, see joinedPairs
 	pairLeft       []int32
