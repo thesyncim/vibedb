@@ -25,6 +25,204 @@ func (s *stmt) vrs1QueryEligible() bool {
 	return s.tree != nil && s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil
 }
 
+func (s *stmt) checkVRS1CallPreconditions(ctx context.Context, c *conn, args []any) ([]any, error) {
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		clear(args)
+		return nil, err
+	}
+	args, err := s.completeArgs(args)
+	if err != nil {
+		clear(args)
+		return nil, err
+	}
+	if err := c.usable(ctx); err != nil {
+		clear(args)
+		return nil, err
+	}
+	if c.open {
+		clear(args)
+		return nil, errCursorOpen()
+	}
+	if err := s.checkRBAC(); err != nil {
+		clear(args)
+		return nil, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		clear(args)
+		return nil, err
+	}
+	return args, nil
+}
+
+func (s *stmt) openEmptyVRS1Rows(c *conn, idx *durable.TableVRS1Index, plan vrs1QueryPlan, args []any) sqldriver.Rows {
+	clear(args)
+	r := vrs1RowsPool.Get()
+	r.reset(c, s, idx, plan, 0, 0)
+	c.open = true
+	return r
+}
+
+func (vc *stmtVRS1Cache) attachCachedColsToRows(idx *durable.TableVRS1Index, r *vrs1Rows) {
+	if vc.ensureFactCache(idx) == nil {
+		r.cachedCols = vc.projCols
+		if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
+			r.cachedCells = cc
+		}
+	}
+}
+
+func vrs1ResolveLimitArg(plan vrs1QueryPlan, args []any) (limit int64, isNull, ok bool) {
+	if !plan.hasLimit {
+		return -1, false, true
+	}
+	if vrs1OperandIsNull(plan.limitOp, args) {
+		return 0, true, true
+	}
+	limit, ok = extractVRS1Int64Operand(plan.limitOp, args)
+	return limit, false, ok && limit >= 0
+}
+
+func (s *stmt) execVRS1Shape(
+	c *conn,
+	vc *stmtVRS1Cache,
+	idx *durable.TableVRS1Index,
+	delta *durable.VRS1DeltaOverlay,
+	plan vrs1QueryPlan,
+	args []any,
+) (sqldriver.Rows, bool, error) {
+	switch plan.shape {
+	case vrs1ShapePointPK:
+		if vrs1OperandIsNull(plan.pkOp1, args) {
+			return s.openEmptyVRS1Rows(c, idx, plan, args), true, nil
+		}
+		pkVal, ok := extractVRS1Int64Operand(plan.pkOp1, args)
+		if !ok || idx.PKCol < 0 || delta != nil {
+			// When delta != nil, the table finds one row by key faster than scanning changes.
+			return nil, false, nil
+		}
+		row, found, err := vc.lookupPK(idx, pkVal, vc.ensureFactCache(idx) == nil)
+		if err != nil {
+			return nil, false, nil
+		}
+		if !found {
+			return s.openEmptyVRS1Rows(c, idx, plan, args), true, nil
+		}
+		clear(args)
+		r := vrs1RowsPool.Get()
+		r.reset(c, s, idx, plan, row, row+1)
+		vc.attachCachedColsToRows(idx, r)
+		if err := r.preparePoint(idx); err != nil {
+			r.releaseToPool()
+			return nil, false, nil
+		}
+		c.open = true
+		return r, true, nil
+
+	case vrs1ShapeRangePK:
+		if vrs1OperandIsNull(plan.pkOp1, args) || vrs1OperandIsNull(plan.pkOp2, args) {
+			return s.openEmptyVRS1Rows(c, idx, plan, args), true, nil
+		}
+		loVal, ok1 := extractVRS1Int64Operand(plan.pkOp1, args)
+		hiVal, ok2 := extractVRS1Int64Operand(plan.pkOp2, args)
+		if !ok1 || !ok2 || idx.PKCol < 0 {
+			return nil, false, nil
+		}
+		lo, hi, err := vc.lookupPKRange(idx, loVal, hiVal, delta == nil && vc.ensureFactCache(idx) == nil)
+		if err != nil {
+			return nil, false, nil
+		}
+		clear(args)
+		r := vrs1RowsPool.Get()
+		if delta != nil {
+			r.reset(c, s, idx, plan, 0, 0)
+			if err := r.prepareRangeDelta(idx, delta, lo, hi, loVal, hiVal, plan.hasOrder && plan.orderDesc); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+			c.open = true
+			return r, true, nil
+		}
+		r.reset(c, s, idx, plan, lo, hi)
+		r.reverseSeq = plan.hasOrder && plan.orderDesc
+		if lo < hi {
+			vc.attachCachedColsToRows(idx, r)
+			if err := r.prepareColumns(idx); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+		}
+		c.open = true
+		return r, true, nil
+
+	case vrs1ShapeScan:
+		limit, isNull, ok := vrs1ResolveLimitArg(plan, args)
+		if isNull {
+			return s.openEmptyVRS1Rows(c, idx, plan, args), true, nil
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		clear(args)
+		r := vrs1RowsPool.Get()
+		if delta != nil {
+			r.reset(c, s, idx, plan, 0, 0)
+			if err := r.prepareScanDelta(idx, delta, plan.hasLimit, limit); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+			c.open = true
+			return r, true, nil
+		}
+		end := idx.RowCount
+		if plan.hasLimit && limit < int64(end) {
+			end = int(limit)
+		}
+		r.reset(c, s, idx, plan, 0, end)
+		if end > 0 {
+			vc.attachCachedColsToRows(idx, r)
+			if err := r.prepareColumns(idx); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+		}
+		c.open = true
+		return r, true, nil
+
+	case vrs1ShapeFilterScan, vrs1ShapeOrderLimit, vrs1ShapeAgg:
+		limit, isNull, ok := vrs1ResolveLimitArg(plan, args)
+		if isNull {
+			return s.openEmptyVRS1Rows(c, idx, plan, args), true, nil
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		r := vrs1RowsPool.Get()
+		r.reset(c, s, idx, plan, 0, 0)
+		var stackPreds [vrs1MaxInlinePreds]vrs1BoundPred
+		var predsBuf []vrs1BoundPred
+		if len(plan.preds) <= len(stackPreds) {
+			predsBuf = stackPreds[:0]
+		} else {
+			predsBuf = make([]vrs1BoundPred, 0, len(plan.preds))
+		}
+		preds, alwaysNone, ok := vrs1BindPredicates(plan.preds, args, predsBuf, r)
+		if !ok {
+			r.releaseToPool()
+			return nil, false, nil
+		}
+		if err := r.execExtended(vc, idx, delta, plan, preds, alwaysNone, limit); err != nil {
+			r.releaseToPool()
+			return nil, false, nil
+		}
+		clear(args)
+		c.open = true
+		return r, true, nil
+
+	default:
+		return nil, false, nil
+	}
+}
+
 func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
 	if !s.vrs1QueryEligible() ||
 		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
@@ -94,14 +292,12 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	} else {
 		if t == nil {
 			c.db.mu.RLock()
-			curEpoch := c.db.layoutEpoch.Load()
 			t = c.db.tables.get(tableName)
 			if t == nil || t.collection == nil || t.meta != meta {
 				c.db.mu.RUnlock()
 				return nil, false, nil
 			}
 			c.db.mu.RUnlock()
-			_ = curEpoch
 		}
 		compiledSchema, compiledPK, colNames, ok := meta.compileVRS1Schema()
 		if !ok {
@@ -125,30 +321,8 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		schema, pkCol, plan = compiledSchema, compiledPK, matchedPlan
 	}
 
-	// Enforce identical validation & RBAC contract as queryRowsCandidates.
-	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	args, err := s.completeArgs(args)
+	args, err := s.checkVRS1CallPreconditions(ctx, c, args)
 	if err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if err := c.usable(ctx); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if c.open {
-		clear(args)
-		return nil, true, errCursorOpen()
-	}
-	if err := s.checkRBAC(); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		clear(args)
 		return nil, true, err
 	}
 
@@ -177,208 +351,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		return nil, false, nil
 	}
 
-	switch plan.shape {
-	case vrs1ShapeCountAll:
-		clear(args)
-		r := vrs1RowsPool.Get()
-		r.reset(c, s, idx, plan, 0, 1)
-		if delta != nil {
-			r.countVal = int64(delta.EffectiveRowCount)
-		} else {
-			r.countVal = int64(idx.RowCount)
-		}
-		c.open = true
-		return r, true, nil
-
-	case vrs1ShapePointPK:
-		pkVal, ok := extractVRS1Int64Operand(plan.pkOp1, args)
-		if vrs1OperandIsNull(plan.pkOp1, args) {
-			clear(args)
-			r := vrs1RowsPool.Get()
-			r.reset(c, s, idx, plan, 0, 0)
-			c.open = true
-			return r, true, nil
-		}
-		if !ok || idx.PKCol < 0 {
-			return nil, false, nil
-		}
-		if delta != nil {
-			// The table itself finds one row by key in less time than it takes
-			// to look through the changes.
-			return nil, false, nil
-		}
-		var row int
-		var found bool
-		if vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
-			row, found = vc.lookupDensePK(pkVal)
-		} else {
-			var err error
-			row, found, err = idx.LookupInt64Key(pkVal)
-			if err != nil {
-				return nil, false, nil
-			}
-		}
-		clear(args)
-		r := vrs1RowsPool.Get()
-		if !found {
-			r.reset(c, s, idx, plan, 0, 0)
-			c.open = true
-			return r, true, nil
-		}
-		r.reset(c, s, idx, plan, row, row+1)
-		if vc.ensureFactCache(idx) == nil {
-			r.cachedCols = vc.projCols
-			if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
-				r.cachedCells = cc
-			}
-		}
-		if err := r.preparePoint(idx); err != nil {
-			r.releaseToPool()
-			return nil, false, nil
-		}
-		c.open = true
-		return r, true, nil
-
-	case vrs1ShapeRangePK:
-		if vrs1OperandIsNull(plan.pkOp1, args) || vrs1OperandIsNull(plan.pkOp2, args) {
-			clear(args)
-			r := vrs1RowsPool.Get()
-			r.reset(c, s, idx, plan, 0, 0)
-			c.open = true
-			return r, true, nil
-		}
-		loVal, ok1 := extractVRS1Int64Operand(plan.pkOp1, args)
-		hiVal, ok2 := extractVRS1Int64Operand(plan.pkOp2, args)
-		if !ok1 || !ok2 || idx.PKCol < 0 {
-			return nil, false, nil
-		}
-		var lo, hi int
-		if delta == nil && vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
-			lo, hi = vc.lookupDensePKRange(loVal, hiVal)
-		} else {
-			var err error
-			lo, hi, err = idx.LookupInt64Range(loVal, hiVal)
-			if err != nil {
-				return nil, false, nil
-			}
-		}
-		clear(args)
-		r := vrs1RowsPool.Get()
-		if delta != nil {
-			r.reset(c, s, idx, plan, 0, 0)
-			if err := r.prepareRangeDelta(idx, delta, lo, hi, loVal, hiVal, plan.hasOrder && plan.orderDesc); err != nil {
-				r.releaseToPool()
-				return nil, false, nil
-			}
-			c.open = true
-			return r, true, nil
-		}
-		r.reset(c, s, idx, plan, lo, hi)
-		r.reverseSeq = plan.hasOrder && plan.orderDesc
-		if lo < hi {
-			if vc.ensureFactCache(idx) == nil {
-				r.cachedCols = vc.projCols
-				if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
-					r.cachedCells = cc
-				}
-			}
-			if err := r.prepareColumns(idx); err != nil {
-				r.releaseToPool()
-				return nil, false, nil
-			}
-		}
-		c.open = true
-		return r, true, nil
-
-	case vrs1ShapeScan:
-		var limit int64
-		if plan.hasLimit {
-			if vrs1OperandIsNull(plan.limitOp, args) {
-				clear(args)
-				r := vrs1RowsPool.Get()
-				r.reset(c, s, idx, plan, 0, 0)
-				c.open = true
-				return r, true, nil
-			}
-			var ok bool
-			limit, ok = extractVRS1Int64Operand(plan.limitOp, args)
-			if !ok || limit < 0 {
-				return nil, false, nil
-			}
-		}
-		clear(args)
-		if delta != nil {
-			r := vrs1RowsPool.Get()
-			r.reset(c, s, idx, plan, 0, 0)
-			if err := r.prepareScanDelta(idx, delta, plan.hasLimit, limit); err != nil {
-				r.releaseToPool()
-				return nil, false, nil
-			}
-			c.open = true
-			return r, true, nil
-		}
-		end := idx.RowCount
-		if plan.hasLimit && limit < int64(end) {
-			end = int(limit)
-		}
-		r := vrs1RowsPool.Get()
-		r.reset(c, s, idx, plan, 0, end)
-		if end > 0 {
-			if vc.ensureFactCache(idx) == nil {
-				r.cachedCols = vc.projCols
-				if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
-					r.cachedCells = cc
-				}
-			}
-			if err := r.prepareColumns(idx); err != nil {
-				r.releaseToPool()
-				return nil, false, nil
-			}
-		}
-		c.open = true
-		return r, true, nil
-
-	case vrs1ShapeFilterScan, vrs1ShapeOrderLimit, vrs1ShapeAgg:
-		var limit int64 = -1
-		if plan.hasLimit {
-			if vrs1OperandIsNull(plan.limitOp, args) {
-				clear(args)
-				r := vrs1RowsPool.Get()
-				r.reset(c, s, idx, plan, 0, 0)
-				c.open = true
-				return r, true, nil
-			}
-			var ok bool
-			limit, ok = extractVRS1Int64Operand(plan.limitOp, args)
-			if !ok || limit < 0 {
-				return nil, false, nil
-			}
-		}
-		r := vrs1RowsPool.Get()
-		r.reset(c, s, idx, plan, 0, 0)
-		var stackPreds [vrs1MaxInlinePreds]vrs1BoundPred
-		var predsBuf []vrs1BoundPred
-		if len(plan.preds) <= len(stackPreds) {
-			predsBuf = stackPreds[:0]
-		} else {
-			predsBuf = make([]vrs1BoundPred, 0, len(plan.preds))
-		}
-		preds, alwaysNone, ok := vrs1BindPredicates(plan.preds, args, predsBuf, r)
-		if !ok {
-			r.releaseToPool()
-			return nil, false, nil
-		}
-		if err := r.execExtended(vc, idx, delta, plan, preds, alwaysNone, limit); err != nil {
-			r.releaseToPool()
-			return nil, false, nil
-		}
-		clear(args)
-		c.open = true
-		return r, true, nil
-
-	default:
-		return nil, false, nil
-	}
+	return s.execVRS1Shape(c, vc, idx, delta, plan, args)
 }
 
 func errCursorOpen() error {
@@ -451,8 +424,7 @@ type vrs1Rows struct {
 	groupAggs      []vrs1AggAcc // flat [g*numAggOutputs + a]
 	groupOrder     []int
 	aggWorkIdx     []int
-	aggGroupCol    int // index in workCols holding GROUP BY key column
-	aggErr         error
+	aggGroupCol    int    // index in workCols holding GROUP BY key column
 	boolGroupIdx   [2]int // direct slots for bool GROUP BY
 	// Generation-stamped direct lookup table for int64 GROUP BY keys in [0, vrs1DirectGroupCap).
 	// Resets in O(1) by incrementing groupDirectGen.
@@ -530,7 +502,6 @@ func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs
 	r.useRowList = false
 	r.reverseSeq = false
 	r.lateMat = false
-	r.aggErr = nil
 	r.rowList = r.rowList[:0]
 	r.groupOrder = r.groupOrder[:0]
 	r.clearBorrowed()
@@ -557,22 +528,7 @@ func (r *vrs1Rows) loadWorkCol(idx *durable.TableVRS1Index, col int, kind durabl
 	} else {
 		r.workCols = r.workCols[:slot+1]
 	}
-	cb := &r.workCols[slot]
-	cb.kind = kind
-	var err error
-	switch kind {
-	case durable.TypedColInt64, durable.TypedColTimestamp:
-		cb.ints, cb.nulls, err = idx.ProjectInt64ColumnInto(cb.ints[:0], cb.nulls[:0], col)
-	case durable.TypedColFloat64:
-		cb.floats, cb.nulls, err = idx.ProjectFloat64ColumnInto(cb.floats[:0], cb.nulls[:0], col, &r.scratch)
-	case durable.TypedColBool:
-		cb.bools, cb.nulls, err = idx.ProjectBoolColumnInto(cb.bools[:0], cb.nulls[:0], col)
-	case durable.TypedColText:
-		cb.tBytes, cb.tSpans, cb.nulls, err = idx.ProjectTextColumnInto(cb.tBytes[:0], cb.tSpans[:0], cb.nulls[:0], col, &r.scratch)
-	default:
-		return -1, durable.ErrTableVRS1Schema
-	}
-	if err != nil {
+	if err := projectVRS1ColInto(&r.workCols[slot], idx, col, kind, &r.scratch, true); err != nil {
 		return -1, err
 	}
 	return slot, nil

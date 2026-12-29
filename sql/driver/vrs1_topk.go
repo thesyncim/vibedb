@@ -123,47 +123,28 @@ func vrs1TopKNoNull[T cmp.Ordered](heap *[]vrs1TopKItem[T], rowList *[]int, vals
 	for row := lo; row < lo+k; row++ {
 		h = append(h, vrs1TopKItem[T]{val: vals[row], row: row})
 	}
-	if desc {
-		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDown(h, i, true)
-		}
-		thresh := h[0].val
-		for row := lo + k; row < hi; row++ {
-			v := vals[row]
-			if v <= thresh {
-				continue
-			}
-			h[0] = vrs1TopKItem[T]{val: v, row: row}
-			vrs1SiftDown(h, 0, true)
-			thresh = h[0].val
-		}
-		slices.SortFunc(h, func(a, b vrs1TopKItem[T]) int {
-			if c := cmp.Compare(b.val, a.val); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.row, b.row)
-		})
-	} else {
-		for i := k/2 - 1; i >= 0; i-- {
-			vrs1SiftDown(h, i, false)
-		}
-		thresh := h[0].val
-		for row := lo + k; row < hi; row++ {
-			v := vals[row]
-			if v >= thresh {
-				continue
-			}
-			h[0] = vrs1TopKItem[T]{val: v, row: row}
-			vrs1SiftDown(h, 0, false)
-			thresh = h[0].val
-		}
-		slices.SortFunc(h, func(a, b vrs1TopKItem[T]) int {
-			if c := cmp.Compare(a.val, b.val); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.row, b.row)
-		})
+	for i := k/2 - 1; i >= 0; i-- {
+		vrs1SiftDown(h, i, desc)
 	}
+	thresh := h[0].val
+	for row := lo + k; row < hi; row++ {
+		v := vals[row]
+		if (desc && v <= thresh) || (!desc && v >= thresh) {
+			continue
+		}
+		h[0] = vrs1TopKItem[T]{val: v, row: row}
+		vrs1SiftDown(h, 0, desc)
+		thresh = h[0].val
+	}
+	slices.SortFunc(h, func(a, b vrs1TopKItem[T]) int {
+		if c := cmp.Compare(a.val, b.val); c != 0 {
+			if desc {
+				return -c
+			}
+			return c
+		}
+		return cmp.Compare(a.row, b.row)
+	})
 	*heap = h
 	rows := (*rowList)[:0]
 	if cap(rows) < k {
@@ -178,6 +159,13 @@ func vrs1TopKNoNull[T cmp.Ordered](heap *[]vrs1TopKItem[T], rowList *[]int, vals
 	return rows
 }
 
+func vrs1TopKBetter[T cmp.Ordered](a, b vrs1TopKItem[T], minHeap bool) bool {
+	if minHeap {
+		return a.val < b.val || (a.val == b.val && a.row > b.row)
+	}
+	return a.val > b.val || (a.val == b.val && a.row > b.row)
+}
+
 func vrs1SiftDown[T cmp.Ordered](h []vrs1TopKItem[T], i int, minHeap bool) {
 	n := len(h)
 	for {
@@ -186,14 +174,10 @@ func vrs1SiftDown[T cmp.Ordered](h []vrs1TopKItem[T], i int, minHeap bool) {
 			return
 		}
 		m := l
-		if r := l + 1; r < n {
-			if (minHeap && (h[r].val < h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row))) ||
-				(!minHeap && (h[r].val > h[l].val || (h[r].val == h[l].val && h[r].row > h[l].row))) {
-				m = r
-			}
+		if r := l + 1; r < n && vrs1TopKBetter(h[r], h[l], minHeap) {
+			m = r
 		}
-		if (minHeap && (h[i].val < h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row))) ||
-			(!minHeap && (h[i].val > h[m].val || (h[i].val == h[m].val && h[i].row > h[m].row))) {
+		if vrs1TopKBetter(h[i], h[m], minHeap) {
 			return
 		}
 		h[i], h[m] = h[m], h[i]
@@ -214,10 +198,7 @@ func vrs1CompareOrderEntry(a, b vrs1OrderEntry, cb *vrs1ColBuf, desc, nullsFirst
 		if a.isNull == b.isNull {
 			return cmp.Compare(a.row, b.row)
 		}
-		if a.isNull == nullsFirst {
-			return -1
-		}
-		return 1
+		return cmpNulls(a.isNull, b.isNull, nullsFirst)
 	}
 	var c int
 	switch cb.kind {
@@ -226,13 +207,7 @@ func vrs1CompareOrderEntry(a, b vrs1OrderEntry, cb *vrs1ColBuf, desc, nullsFirst
 	case durable.TypedColFloat64:
 		c = cmp.Compare(cb.floats[a.row], cb.floats[b.row])
 	case durable.TypedColBool:
-		if cb.bools[a.row] != cb.bools[b.row] {
-			if !cb.bools[a.row] {
-				c = -1
-			} else {
-				c = 1
-			}
-		}
+		c = cmpBool(cb.bools[a.row], cb.bools[b.row])
 	case durable.TypedColText:
 		c = bytes.Compare(cb.tSpans[a.row], cb.tSpans[b.row])
 	}
@@ -349,22 +324,7 @@ func (r *vrs1Rows) prepareSelectedOutput(idx *durable.TableVRS1Index, plan vrs1Q
 			r.lateBufs[i], r.lateInts[i], r.lateTxts[i], r.lateNuls[i] = buf, offs, spans, nuls
 			continue
 		}
-		cb := &r.cols[i]
-		cb.kind = kind
-		var err error
-		switch kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			cb.ints, cb.nulls, err = idx.ProjectInt64ColumnInto(cb.ints[:0], cb.nulls[:0], col)
-		case durable.TypedColFloat64:
-			cb.floats, cb.nulls, err = idx.ProjectFloat64ColumnInto(cb.floats[:0], cb.nulls[:0], col, &r.scratch)
-		case durable.TypedColBool:
-			cb.bools, cb.nulls, err = idx.ProjectBoolColumnInto(cb.bools[:0], cb.nulls[:0], col)
-		case durable.TypedColText:
-			cb.tBytes, cb.tSpans, cb.nulls, err = idx.ProjectTextColumnInto(cb.tBytes[:0], cb.tSpans[:0], cb.nulls[:0], col, &r.scratch)
-		default:
-			return durable.ErrTableVRS1Schema
-		}
-		if err != nil {
+		if err := projectVRS1ColInto(&r.cols[i], idx, col, kind, &r.scratch, true); err != nil {
 			return err
 		}
 	}

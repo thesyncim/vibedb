@@ -21,52 +21,17 @@ var vrs1WireBuildPool = memlife.NewPool[vrs1WireBuildBuf](nil, nil)
 func bindVRS1SimplePreds(preds []vrs1Pred, args []any, dst []vrs1BoundPred) (out []vrs1BoundPred, alwaysNone bool, ok bool) {
 	out = dst[:0]
 	for i := range preds {
-		pr := &preds[i]
+		pr := preds[i]
 		if pr.kind != durable.TypedColInt64 && pr.kind != durable.TypedColTimestamp && pr.kind != durable.TypedColFloat64 {
 			return nil, false, false
 		}
-		bp := vrs1BoundPred{
-			col:      pr.col,
-			kind:     pr.kind,
-			exprKind: pr.exprKind,
-			op:       pr.op,
-			negated:  pr.negated,
-		}
-		switch pr.exprKind {
-		case sqlast.ExprIsNull:
-			out = append(out, bp)
-		case sqlast.ExprCompare:
-			if vrs1OperandIsNull(pr.val1, args) {
-				return out, true, true
-			}
-			var vOK bool
-			if pr.kind == durable.TypedColFloat64 {
-				bp.f1, vOK = extractVRS1Float64Operand(pr.val1, args)
-			} else {
-				bp.i1, vOK = extractVRS1Int64Operand(pr.val1, args)
-			}
-			if !vOK {
-				return nil, false, false
-			}
-			out = append(out, bp)
-		case sqlast.ExprBetween:
-			if vrs1OperandIsNull(pr.val1, args) || vrs1OperandIsNull(pr.val2, args) {
-				return out, true, true
-			}
-			var ok1, ok2 bool
-			if pr.kind == durable.TypedColFloat64 {
-				bp.f1, ok1 = extractVRS1Float64Operand(pr.val1, args)
-				bp.f2, ok2 = extractVRS1Float64Operand(pr.val2, args)
-			} else {
-				bp.i1, ok1 = extractVRS1Int64Operand(pr.val1, args)
-				bp.i2, ok2 = extractVRS1Int64Operand(pr.val2, args)
-			}
-			if !ok1 || !ok2 {
-				return nil, false, false
-			}
-			out = append(out, bp)
-		default:
+		bp, pok, none := bindVRS1Pred(pr, args, nil, nil, nil, nil, false)
+		if !pok {
 			return nil, false, false
+		}
+		out = append(out, bp)
+		if none {
+			return out, true, true
 		}
 	}
 	return out, false, true
@@ -176,19 +141,12 @@ func (p *Prepared) tryWriteDirectPGv3Pipeline(
 		}
 	}
 	addWireSlot := func(tCol int, kind durable.TypedColumnKind) (int, bool) {
-		for sIdx := range slotCount {
-			if colSlotMap[sIdx] == tCol {
-				return sIdx, true
-			}
-		}
-		if slotCount >= exprjit.MaxCols {
+		sIdx, sOK := vrs1AddColSlot(tCol, &colSlotMap, &slotCount)
+		if !sOK {
 			return 0, false
 		}
-		sIdx := slotCount
-		colSlotMap[sIdx] = tCol
 		slotKinds[sIdx] = kind
-		slotCount++
-		return sIdx, true
+		return int(sIdx), true
 	}
 	for i := range width {
 		sIdx, sOK := addWireSlot(plan.projCols[i], plan.colKinds[i])

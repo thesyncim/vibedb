@@ -64,13 +64,11 @@ type vrs1QueryPlan struct {
 	hasLimit        bool
 	limitOp         sqlast.Operand
 
-	hasGroupBy   bool
-	groupCol     int
-	groupKind    durable.TypedColumnKind
-	groupIsTime  bool
-	aggOutputs   []vrs1AggOutput
-	aggNeedCols  []int // deduplicated VRS1 column ordinals needed by agg/group
-	aggNeedKinds []durable.TypedColumnKind
+	hasGroupBy  bool
+	groupCol    int
+	groupKind   durable.TypedColumnKind
+	groupIsTime bool
+	aggOutputs  []vrs1AggOutput
 }
 
 func vrs1FindColumn(colNames []string, path *sqlast.PathExpr) (int, bool) {
@@ -163,18 +161,6 @@ func vrs1CompilePredicates(where *sqlast.Expr, meta *tableMeta, schema *durable.
 	return []vrs1Pred{p}, true
 }
 
-func vrs1AddUniqueCol(cols *[]int, kinds *[]durable.TypedColumnKind, col int, kind durable.TypedColumnKind) int {
-	for i, c := range *cols {
-		if c == col {
-			return i
-		}
-	}
-	idx := len(*cols)
-	*cols = append(*cols, col)
-	*kinds = append(*kinds, kind)
-	return idx
-}
-
 func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol int, colNames []string) (vrs1QueryPlan, bool) {
 	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil {
 		return vrs1QueryPlan{}, false
@@ -244,13 +230,7 @@ func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol 
 		plan.colKinds = make([]durable.TypedColumnKind, len(colNames))
 		for i := range colNames {
 			plan.projCols[i] = i
-			kind, err := schema.ColumnKind(i)
-			if err != nil {
-				return vrs1QueryPlan{}, false
-			}
-			plan.colKinds[i] = kind
 		}
-		plan.outHeaders = s.query.Columns()
 	} else {
 		plan.projCols = make([]int, len(sel.Columns))
 		plan.colKinds = make([]durable.TypedColumnKind, len(sel.Columns))
@@ -259,15 +239,17 @@ func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol 
 			if !found {
 				return vrs1QueryPlan{}, false
 			}
-			kind, err := schema.ColumnKind(col)
-			if err != nil {
-				return vrs1QueryPlan{}, false
-			}
 			plan.projCols[i] = col
-			plan.colKinds[i] = kind
 		}
-		plan.outHeaders = s.query.Columns()
 	}
+	for i, col := range plan.projCols {
+		kind, err := schema.ColumnKind(col)
+		if err != nil {
+			return vrs1QueryPlan{}, false
+		}
+		plan.colKinds[i] = kind
+	}
+	plan.outHeaders = s.query.Columns()
 	if len(plan.outHeaders) != len(plan.projCols) {
 		return vrs1QueryPlan{}, false
 	}
@@ -326,6 +308,114 @@ func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol 
 	return plan, true
 }
 
+func vrs1CompileAggSelectItem(
+	rc sqlast.ResultColumn,
+	metas [vrs1JoinMaxTables]*tableMeta,
+	schemas [vrs1JoinMaxTables]*durable.TypedTupleSchema,
+	colNames [vrs1JoinMaxTables][]string,
+	numTables int,
+	hasGroupBy bool,
+	groupTbl, groupCol int,
+	groupKind durable.TypedColumnKind,
+	groupIsTime bool,
+) (out vrs1JoinAggOutput, ok bool) {
+	if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
+		return out, false
+	}
+	if rc.Agg == sqlast.AggNone {
+		if !hasGroupBy || rc.Path == nil {
+			return out, false
+		}
+		if numTables > 1 && rc.Path.Source != groupTbl {
+			return out, false
+		}
+		col, found := vrs1FindColumn(colNames[groupTbl], rc.Path)
+		if !found || col != groupCol {
+			return out, false
+		}
+		return vrs1JoinAggOutput{agg: sqlast.AggNone, tbl: groupTbl, col: col, colKind: groupKind}, true
+	}
+	if rc.Agg == sqlast.AggCount && rc.Path == nil {
+		return vrs1JoinAggOutput{agg: sqlast.AggCount, tbl: -1, col: -1}, true
+	}
+	if rc.Path == nil {
+		return out, false
+	}
+	tbl := 0
+	if numTables > 1 {
+		if rc.Path.Source < 0 || rc.Path.Source >= numTables {
+			return out, false
+		}
+		tbl = rc.Path.Source
+	}
+	col, found := vrs1FindColumn(colNames[tbl], rc.Path)
+	if !found {
+		return out, false
+	}
+	kind, err := schemas[tbl].ColumnKind(col)
+	if err != nil {
+		return out, false
+	}
+	switch rc.Agg {
+	case sqlast.AggCount:
+	case sqlast.AggSum, sqlast.AggAvg:
+		if kind != durable.TypedColInt64 && kind != durable.TypedColFloat64 {
+			return out, false
+		}
+	case sqlast.AggMin, sqlast.AggMax:
+		if metas[tbl].vrs1ColumnIsTemporal(col) {
+			return out, false
+		}
+	default:
+		return out, false
+	}
+	_ = groupIsTime
+	return vrs1JoinAggOutput{agg: rc.Agg, tbl: tbl, col: col, colKind: kind}, true
+}
+
+func vrs1ResolveAggOrder(
+	term sqlast.OrderTerm,
+	hasGroupBy bool,
+	groupTbl, groupCol int,
+	groupIsTime bool,
+	colNames []string,
+	nOutputs int,
+	aggAt func(int) sqlast.AggKind,
+) (ord int, desc, nullsFirst, ok bool) {
+	if !hasGroupBy || term.Scalar != nil {
+		return -1, false, false, false
+	}
+	ord = -1
+	if term.Output > 0 {
+		if term.Output > nOutputs {
+			return -1, false, false, false
+		}
+		ord = term.Output - 1
+	} else {
+		if term.Path == nil || (groupTbl > 0 && term.Path.Source != groupTbl) {
+			return -1, false, false, false
+		}
+		col, found := vrs1FindColumn(colNames, term.Path)
+		if !found || col != groupCol {
+			return -1, false, false, false
+		}
+		for i := range nOutputs {
+			if aggAt(i) == sqlast.AggNone {
+				ord = i
+				break
+			}
+		}
+		if ord < 0 {
+			return -1, false, false, false
+		}
+	}
+	if aggAt(ord) == sqlast.AggNone && groupIsTime {
+		return -1, false, false, false
+	}
+	nullsFirst = (term.Desc && term.Nulls != sqlast.WindowNullsLast) || (!term.Desc && term.Nulls == sqlast.WindowNullsFirst)
+	return ord, term.Desc, nullsFirst, true
+}
+
 func (s *stmt) matchVRS1AggPlan(
 	t *table,
 	schema *durable.TypedTupleSchema,
@@ -346,68 +436,21 @@ func (s *stmt) matchVRS1AggPlan(
 		plan.groupCol = gc
 		plan.groupKind = gk
 		plan.groupIsTime = t.meta.vrs1ColumnIsTemporal(gc)
-		vrs1AddUniqueCol(&plan.aggNeedCols, &plan.aggNeedKinds, gc, gk)
 	}
+
+	var metas [vrs1JoinMaxTables]*tableMeta
+	var schemas [vrs1JoinMaxTables]*durable.TypedTupleSchema
+	var names [vrs1JoinMaxTables][]string
+	metas[0], schemas[0], names[0] = t.meta, schema, colNames
 
 	plan.aggOutputs = make([]vrs1AggOutput, len(sel.Columns))
 	for i, rc := range sel.Columns {
-		if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
+		ao, ok := vrs1CompileAggSelectItem(rc, metas, schemas, names, 1, plan.hasGroupBy, 0, plan.groupCol, plan.groupKind, plan.groupIsTime)
+		if !ok {
 			return vrs1QueryPlan{}, false
 		}
-		if rc.Agg == sqlast.AggNone {
-			if !plan.hasGroupBy {
-				return vrs1QueryPlan{}, false
-			}
-			col, found := vrs1FindColumn(colNames, rc.Path)
-			if !found || col != plan.groupCol {
-				return vrs1QueryPlan{}, false
-			}
-			plan.aggOutputs[i] = vrs1AggOutput{
-				agg: sqlast.AggNone, col: col, colKind: plan.groupKind, isTime: plan.groupIsTime,
-			}
-			continue
-		}
-		switch rc.Agg {
-		case sqlast.AggCount:
-			if rc.Path == nil {
-				plan.aggOutputs[i] = vrs1AggOutput{agg: sqlast.AggCount, col: -1}
-				continue
-			}
-			col, found := vrs1FindColumn(colNames, rc.Path)
-			if !found {
-				return vrs1QueryPlan{}, false
-			}
-			kind, err := schema.ColumnKind(col)
-			if err != nil {
-				return vrs1QueryPlan{}, false
-			}
-			vrs1AddUniqueCol(&plan.aggNeedCols, &plan.aggNeedKinds, col, kind)
-			plan.aggOutputs[i] = vrs1AggOutput{agg: sqlast.AggCount, col: col, colKind: kind}
-		case sqlast.AggSum, sqlast.AggAvg:
-			col, found := vrs1FindColumn(colNames, rc.Path)
-			if !found {
-				return vrs1QueryPlan{}, false
-			}
-			kind, err := schema.ColumnKind(col)
-			if err != nil || (kind != durable.TypedColInt64 && kind != durable.TypedColFloat64) {
-				return vrs1QueryPlan{}, false
-			}
-			vrs1AddUniqueCol(&plan.aggNeedCols, &plan.aggNeedKinds, col, kind)
-			plan.aggOutputs[i] = vrs1AggOutput{agg: rc.Agg, col: col, colKind: kind}
-		case sqlast.AggMin, sqlast.AggMax:
-			col, found := vrs1FindColumn(colNames, rc.Path)
-			if !found || t.meta.vrs1ColumnIsTemporal(col) {
-				return vrs1QueryPlan{}, false
-			}
-			kind, err := schema.ColumnKind(col)
-			if err != nil {
-				return vrs1QueryPlan{}, false
-			}
-			vrs1AddUniqueCol(&plan.aggNeedCols, &plan.aggNeedKinds, col, kind)
-			plan.aggOutputs[i] = vrs1AggOutput{agg: rc.Agg, col: col, colKind: kind}
-		default:
-			return vrs1QueryPlan{}, false
-		}
+		isTime := ao.agg == sqlast.AggNone && plan.groupIsTime
+		plan.aggOutputs[i] = vrs1AggOutput{agg: ao.agg, col: ao.col, colKind: ao.colKind, isTime: isTime}
 	}
 
 	plan.outHeaders = s.query.Columns()
@@ -416,41 +459,17 @@ func (s *stmt) matchVRS1AggPlan(
 	}
 
 	if len(sel.OrderBy) == 1 {
-		if !plan.hasGroupBy {
-			return vrs1QueryPlan{}, false
-		}
-		term := sel.OrderBy[0]
-		if term.Scalar != nil {
-			return vrs1QueryPlan{}, false
-		}
-		ord := -1
-		if term.Output > 0 {
-			if term.Output > len(plan.aggOutputs) {
-				return vrs1QueryPlan{}, false
-			}
-			ord = term.Output - 1
-		} else {
-			col, found := vrs1FindColumn(colNames, term.Path)
-			if !found || col != plan.groupCol {
-				return vrs1QueryPlan{}, false
-			}
-			for i, out := range plan.aggOutputs {
-				if out.agg == sqlast.AggNone {
-					ord = i
-					break
-				}
-			}
-			if ord < 0 {
-				return vrs1QueryPlan{}, false
-			}
-		}
-		if plan.aggOutputs[ord].isTime {
+		ord, desc, nullsFirst, ok := vrs1ResolveAggOrder(
+			sel.OrderBy[0], plan.hasGroupBy, 0, plan.groupCol, plan.groupIsTime,
+			colNames, len(plan.aggOutputs), func(i int) sqlast.AggKind { return plan.aggOutputs[i].agg },
+		)
+		if !ok {
 			return vrs1QueryPlan{}, false
 		}
 		plan.hasOrder = true
 		plan.orderOutputOrd = ord
-		plan.orderDesc = term.Desc
-		plan.orderNullsFirst = (term.Desc && term.Nulls != sqlast.WindowNullsLast) || (!term.Desc && term.Nulls == sqlast.WindowNullsFirst)
+		plan.orderDesc = desc
+		plan.orderNullsFirst = nullsFirst
 	}
 
 	plan.shape = vrs1ShapeAgg
@@ -593,125 +612,12 @@ func vrs1BindPredicates(preds []vrs1Pred, args []any, dst []vrs1BoundPred, scrat
 	dst = dst[:0]
 	alwaysNone := false
 	for _, p := range preds {
-		bp := vrs1BoundPred{
-			col: p.col, kind: p.kind, exprKind: p.exprKind, op: p.op, negated: p.negated,
-		}
-		switch p.exprKind {
-		case sqlast.ExprIsNull:
-			// no value operands
-		case sqlast.ExprCompare:
-			if vrs1OperandIsNull(p.val1, args) {
-				bp.alwaysNone = true
-				alwaysNone = true
-				dst = append(dst, bp)
-				continue
-			}
-			var ok bool
-			switch p.kind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				bp.i1, ok = extractVRS1Int64Operand(p.val1, args)
-			case durable.TypedColFloat64:
-				bp.f1, ok = extractVRS1Float64Operand(p.val1, args)
-			case durable.TypedColBool:
-				bp.b1, ok = extractVRS1BoolOperand(p.val1, args)
-			case durable.TypedColText:
-				bp.s1, ok = extractVRS1TextOperand(p.val1, args)
-			}
-			if !ok {
-				return nil, false, false
-			}
-		case sqlast.ExprBetween:
-			if vrs1OperandIsNull(p.val1, args) || vrs1OperandIsNull(p.val2, args) {
-				bp.alwaysNone = true
-				alwaysNone = true
-				dst = append(dst, bp)
-				continue
-			}
-			var ok1, ok2 bool
-			switch p.kind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				bp.i1, ok1 = extractVRS1Int64Operand(p.val1, args)
-				bp.i2, ok2 = extractVRS1Int64Operand(p.val2, args)
-			case durable.TypedColFloat64:
-				bp.f1, ok1 = extractVRS1Float64Operand(p.val1, args)
-				bp.f2, ok2 = extractVRS1Float64Operand(p.val2, args)
-			case durable.TypedColText:
-				bp.s1, ok1 = extractVRS1TextOperand(p.val1, args)
-				bp.s2, ok2 = extractVRS1TextOperand(p.val2, args)
-			}
-			if !ok1 || !ok2 {
-				return nil, false, false
-			}
-		case sqlast.ExprIn:
-			hasNull := false
-			switch p.kind {
-			case durable.TypedColInt64, durable.TypedColTimestamp:
-				list := scratch.inI64[:0]
-				for _, op := range p.list {
-					if vrs1OperandIsNull(op, args) {
-						hasNull = true
-						continue
-					}
-					v, ok := extractVRS1Int64Operand(op, args)
-					if !ok {
-						return nil, false, false
-					}
-					list = append(list, v)
-				}
-				scratch.inI64 = list
-				bp.iList = list
-			case durable.TypedColFloat64:
-				list := scratch.inF64[:0]
-				for _, op := range p.list {
-					if vrs1OperandIsNull(op, args) {
-						hasNull = true
-						continue
-					}
-					v, ok := extractVRS1Float64Operand(op, args)
-					if !ok {
-						return nil, false, false
-					}
-					list = append(list, v)
-				}
-				scratch.inF64 = list
-				bp.fList = list
-			case durable.TypedColBool:
-				list := scratch.inBol[:0]
-				for _, op := range p.list {
-					if vrs1OperandIsNull(op, args) {
-						hasNull = true
-						continue
-					}
-					v, ok := extractVRS1BoolOperand(op, args)
-					if !ok {
-						return nil, false, false
-					}
-					list = append(list, v)
-				}
-				scratch.inBol = list
-				bp.bList = list
-			case durable.TypedColText:
-				list := scratch.inStr[:0]
-				for _, op := range p.list {
-					if vrs1OperandIsNull(op, args) {
-						hasNull = true
-						continue
-					}
-					v, ok := extractVRS1TextOperand(op, args)
-					if !ok {
-						return nil, false, false
-					}
-					list = append(list, v)
-				}
-				scratch.inStr = list
-				bp.sList = list
-			}
-			if p.negated && hasNull {
-				bp.alwaysNone = true
-				alwaysNone = true
-			}
-		default:
+		bp, ok, none := bindVRS1Pred(p, args, &scratch.inI64, &scratch.inF64, &scratch.inBol, &scratch.inStr, true)
+		if !ok {
 			return nil, false, false
+		}
+		if none {
+			alwaysNone = true
 		}
 		dst = append(dst, bp)
 	}
@@ -787,18 +693,7 @@ func (bp *vrs1BoundPred) evalColValue(cb *vrs1ColBuf, row int, guardNaN bool) bo
 }
 
 func (r *vrs1Rows) evalPredAt(bp *vrs1BoundPred, row int) bool {
-	cb := &r.workCols[bp.bufIdx]
-	isNull := cb.isNull(row)
-	if bp.exprKind == sqlast.ExprIsNull {
-		if bp.negated {
-			return !isNull
-		}
-		return isNull
-	}
-	if isNull {
-		return false
-	}
-	return bp.evalColValue(cb, row, true)
+	return bp.evalColPredWithNaN(&r.workCols[bp.bufIdx], row, true)
 }
 
 func (r *vrs1Rows) rowMatches(preds []vrs1BoundPred, row int) bool {
@@ -824,6 +719,7 @@ func narrowPKRange(idx *durable.TableVRS1Index, preds []vrs1BoundPred) (lo, hi i
 		if bp.col != idx.PKCol || bp.negated {
 			continue
 		}
+		var rlo, rhi int
 		switch bp.exprKind {
 		case sqlast.ExprCompare:
 			switch bp.op {
@@ -836,70 +732,52 @@ func narrowPKRange(idx *durable.TableVRS1Index, preds []vrs1BoundPred) (lo, hi i
 				if !found {
 					return 0, 0, nil
 				}
-				if row > lo {
-					lo = row
+				rlo, rhi = row, row+1
+			case sqlast.OpGe, sqlast.OpGt:
+				minVal := bp.i1
+				if bp.op == sqlast.OpGt {
+					if minVal == math.MaxInt64 {
+						bp.skip = true
+						return 0, 0, nil
+					}
+					minVal++
 				}
-				if row+1 < hi {
-					hi = row + 1
-				}
-			case sqlast.OpGe:
-				rlo, _, lerr := idx.LookupInt64Range(bp.i1, math.MaxInt64)
+				var lerr error
+				rlo, _, lerr = idx.LookupInt64Range(minVal, math.MaxInt64)
 				if lerr != nil {
 					return 0, 0, lerr
 				}
-				bp.skip = true
-				if rlo > lo {
-					lo = rlo
+				bp.skip, rhi = true, hi
+			case sqlast.OpLe, sqlast.OpLt:
+				maxVal := bp.i1
+				if bp.op == sqlast.OpLt {
+					if maxVal == math.MinInt64 {
+						bp.skip = true
+						return 0, 0, nil
+					}
+					maxVal--
 				}
-			case sqlast.OpGt:
-				if bp.i1 == math.MaxInt64 {
-					bp.skip = true
-					return 0, 0, nil
-				}
-				rlo, _, lerr := idx.LookupInt64Range(bp.i1+1, math.MaxInt64)
+				var lerr error
+				_, rhi, lerr = idx.LookupInt64Range(math.MinInt64, maxVal)
 				if lerr != nil {
 					return 0, 0, lerr
 				}
-				bp.skip = true
-				if rlo > lo {
-					lo = rlo
-				}
-			case sqlast.OpLe:
-				_, rhi, lerr := idx.LookupInt64Range(math.MinInt64, bp.i1)
-				if lerr != nil {
-					return 0, 0, lerr
-				}
-				bp.skip = true
-				if rhi < hi {
-					hi = rhi
-				}
-			case sqlast.OpLt:
-				if bp.i1 == math.MinInt64 {
-					bp.skip = true
-					return 0, 0, nil
-				}
-				_, rhi, lerr := idx.LookupInt64Range(math.MinInt64, bp.i1-1)
-				if lerr != nil {
-					return 0, 0, lerr
-				}
-				bp.skip = true
-				if rhi < hi {
-					hi = rhi
-				}
+				bp.skip, rlo = true, lo
+			default:
+				continue
 			}
 		case sqlast.ExprBetween:
-			rlo, rhi, lerr := idx.LookupInt64Range(bp.i1, bp.i2)
+			var lerr error
+			rlo, rhi, lerr = idx.LookupInt64Range(bp.i1, bp.i2)
 			if lerr != nil {
 				return 0, 0, lerr
 			}
 			bp.skip = true
-			if rlo > lo {
-				lo = rlo
-			}
-			if rhi < hi {
-				hi = rhi
-			}
+		default:
+			continue
 		}
+		lo = max(lo, rlo)
+		hi = min(hi, rhi)
 		if lo >= hi {
 			return 0, 0, nil
 		}

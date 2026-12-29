@@ -258,6 +258,13 @@ func (r *vrs1Rows) prepareTaggedRowOutput(
 	return nil
 }
 
+func vrs1TaggedVal[T any](row, baseCount int, base, delta []T) T {
+	if row >= baseCount {
+		return delta[row-baseCount]
+	}
+	return base[row]
+}
+
 func vrs1CompareTaggedOrder(
 	a, b, baseCount int,
 	orderCB *vrs1ColBuf,
@@ -276,57 +283,25 @@ func vrs1CompareTaggedOrder(
 	var c int
 	switch orderCB.kind {
 	case durable.TypedColInt64, durable.TypedColTimestamp:
-		va, vb := orderCB.ints[0], orderCB.ints[0]
-		if a >= baseCount {
-			va = delta.Ints[orderCol][a-baseCount]
-		} else {
-			va = orderCB.ints[a]
-		}
-		if b >= baseCount {
-			vb = delta.Ints[orderCol][b-baseCount]
-		} else {
-			vb = orderCB.ints[b]
-		}
-		c = cmp.Compare(va, vb)
+		c = cmp.Compare(
+			vrs1TaggedVal(a, baseCount, orderCB.ints, delta.Ints[orderCol]),
+			vrs1TaggedVal(b, baseCount, orderCB.ints, delta.Ints[orderCol]),
+		)
 	case durable.TypedColFloat64:
-		var va, vb float64
-		if a >= baseCount {
-			va = delta.Floats[orderCol][a-baseCount]
-		} else {
-			va = orderCB.floats[a]
-		}
-		if b >= baseCount {
-			vb = delta.Floats[orderCol][b-baseCount]
-		} else {
-			vb = orderCB.floats[b]
-		}
-		c = cmp.Compare(va, vb)
+		c = cmp.Compare(
+			vrs1TaggedVal(a, baseCount, orderCB.floats, delta.Floats[orderCol]),
+			vrs1TaggedVal(b, baseCount, orderCB.floats, delta.Floats[orderCol]),
+		)
 	case durable.TypedColBool:
-		var va, vb bool
-		if a >= baseCount {
-			va = delta.Bools[orderCol][a-baseCount]
-		} else {
-			va = orderCB.bools[a]
-		}
-		if b >= baseCount {
-			vb = delta.Bools[orderCol][b-baseCount]
-		} else {
-			vb = orderCB.bools[b]
-		}
-		c = cmpBool(va, vb)
+		c = cmpBool(
+			vrs1TaggedVal(a, baseCount, orderCB.bools, delta.Bools[orderCol]),
+			vrs1TaggedVal(b, baseCount, orderCB.bools, delta.Bools[orderCol]),
+		)
 	case durable.TypedColText:
-		var va, vb []byte
-		if a >= baseCount {
-			va = delta.Texts[orderCol][a-baseCount]
-		} else {
-			va = orderCB.tSpans[a]
-		}
-		if b >= baseCount {
-			vb = delta.Texts[orderCol][b-baseCount]
-		} else {
-			vb = orderCB.tSpans[b]
-		}
-		c = bytes.Compare(va, vb)
+		c = bytes.Compare(
+			vrs1TaggedVal(a, baseCount, orderCB.tSpans, delta.Texts[orderCol]),
+			vrs1TaggedVal(b, baseCount, orderCB.tSpans, delta.Texts[orderCol]),
+		)
 	}
 	if c != 0 {
 		if desc {
@@ -366,12 +341,9 @@ func (r *vrs1Rows) foldDeltaAggRows(
 				case durable.TypedColInt64, durable.TypedColTimestamp:
 					key.i64 = delta.Ints[plan.groupCol][dr]
 				case durable.TypedColFloat64:
-					v := delta.Floats[plan.groupCol][dr]
-					if math.IsNaN(v) {
+					v, ok := vrs1CanonicalFloat64(delta.Floats[plan.groupCol][dr])
+					if !ok {
 						return durable.ErrTableVRS1Schema
-					}
-					if v == 0 {
-						v = 0
 					}
 					key.f64 = v
 				case durable.TypedColBool:

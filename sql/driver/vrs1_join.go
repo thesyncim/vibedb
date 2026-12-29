@@ -37,7 +37,6 @@ type vrs1JoinAggOutput struct {
 	tbl     int            // table index; -1 for COUNT(*)
 	col     int            // column ordinal; -1 for COUNT(*)
 	colKind durable.TypedColumnKind
-	isTime  bool
 }
 
 type vrs1JoinPlan struct {
@@ -155,36 +154,29 @@ func (s *stmt) matchVRS1JoinQuery(
 
 	// WHERE predicates (conjunctive AND across any joined table).
 	if sel.Where != nil {
-		addJoinPred := func(e *sqlast.Expr) bool {
+		var kids []*sqlast.Expr
+		if sel.Where.Kind == sqlast.ExprAnd {
+			if len(sel.Where.Kids) == 0 || len(sel.Where.Kids) > 32 {
+				return vrs1JoinPlan{}, false
+			}
+			kids = sel.Where.Kids
+		} else {
+			kids = []*sqlast.Expr{sel.Where}
+		}
+		plan.preds = make([]vrs1JoinPred, 0, len(kids))
+		for _, e := range kids {
 			if e == nil || e.Path == nil || e.Path.Source < 0 || e.Path.Source >= numTables {
-				return false
+				return vrs1JoinPlan{}, false
 			}
 			tblIdx := e.Path.Source
 			compiled, ok := vrs1CompileOnePred(e, metas[tblIdx], schemas[tblIdx], colNames[tblIdx])
 			if !ok {
-				return false
+				return vrs1JoinPlan{}, false
 			}
 			if tblIdx > 0 && vrs1PredHasParam(compiled) {
 				plan.hasDimParam = true
 			}
 			plan.preds = append(plan.preds, vrs1JoinPred{tbl: tblIdx, pred: compiled})
-			return true
-		}
-		if sel.Where.Kind == sqlast.ExprAnd {
-			if len(sel.Where.Kids) == 0 || len(sel.Where.Kids) > 32 {
-				return vrs1JoinPlan{}, false
-			}
-			plan.preds = make([]vrs1JoinPred, 0, len(sel.Where.Kids))
-			for _, e := range sel.Where.Kids {
-				if !addJoinPred(e) {
-					return vrs1JoinPlan{}, false
-				}
-			}
-		} else {
-			plan.preds = make([]vrs1JoinPred, 0, 1)
-			if !addJoinPred(sel.Where) {
-				return vrs1JoinPlan{}, false
-			}
 		}
 	}
 
@@ -219,83 +211,17 @@ func (s *stmt) matchVRS1JoinQuery(
 	allAggsOnFact := true
 	plan.aggOutputs = make([]vrs1JoinAggOutput, len(sel.Columns))
 	for i, rc := range sel.Columns {
-		if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
+		ao, ok := vrs1CompileAggSelectItem(rc, metas, schemas, colNames, numTables, plan.hasGroupBy, plan.groupTbl, plan.groupCol, plan.groupKind, plan.groupIsTime)
+		if !ok {
 			return vrs1JoinPlan{}, false
 		}
-		if rc.Agg == sqlast.AggNone {
-			if !plan.hasGroupBy || rc.Path == nil || rc.Path.Source != plan.groupTbl {
-				return vrs1JoinPlan{}, false
+		if ao.agg != sqlast.AggNone {
+			hasAgg = true
+			if ao.tbl > 0 {
+				allAggsOnFact = false
 			}
-			col, found := vrs1FindColumn(colNames[plan.groupTbl], rc.Path)
-			if !found || col != plan.groupCol {
-				return vrs1JoinPlan{}, false
-			}
-			plan.aggOutputs[i] = vrs1JoinAggOutput{
-				agg:     sqlast.AggNone,
-				tbl:     plan.groupTbl,
-				col:     col,
-				colKind: plan.groupKind,
-				isTime:  plan.groupIsTime,
-			}
-			continue
 		}
-		hasAgg = true
-		switch rc.Agg {
-		case sqlast.AggCount:
-			if rc.Path == nil {
-				plan.aggOutputs[i] = vrs1JoinAggOutput{agg: sqlast.AggCount, tbl: -1, col: -1}
-				continue
-			}
-			if rc.Path.Source < 0 || rc.Path.Source >= numTables {
-				return vrs1JoinPlan{}, false
-			}
-			col, found := vrs1FindColumn(colNames[rc.Path.Source], rc.Path)
-			if !found {
-				return vrs1JoinPlan{}, false
-			}
-			kind, err := schemas[rc.Path.Source].ColumnKind(col)
-			if err != nil {
-				return vrs1JoinPlan{}, false
-			}
-			if rc.Path.Source != 0 {
-				allAggsOnFact = false
-			}
-			plan.aggOutputs[i] = vrs1JoinAggOutput{agg: sqlast.AggCount, tbl: rc.Path.Source, col: col, colKind: kind}
-		case sqlast.AggSum, sqlast.AggAvg:
-			if rc.Path == nil || rc.Path.Source < 0 || rc.Path.Source >= numTables {
-				return vrs1JoinPlan{}, false
-			}
-			col, found := vrs1FindColumn(colNames[rc.Path.Source], rc.Path)
-			if !found {
-				return vrs1JoinPlan{}, false
-			}
-			kind, err := schemas[rc.Path.Source].ColumnKind(col)
-			if err != nil || (kind != durable.TypedColInt64 && kind != durable.TypedColFloat64) {
-				return vrs1JoinPlan{}, false
-			}
-			if rc.Path.Source != 0 {
-				allAggsOnFact = false
-			}
-			plan.aggOutputs[i] = vrs1JoinAggOutput{agg: rc.Agg, tbl: rc.Path.Source, col: col, colKind: kind}
-		case sqlast.AggMin, sqlast.AggMax:
-			if rc.Path == nil || rc.Path.Source < 0 || rc.Path.Source >= numTables {
-				return vrs1JoinPlan{}, false
-			}
-			col, found := vrs1FindColumn(colNames[rc.Path.Source], rc.Path)
-			if !found || metas[rc.Path.Source].vrs1ColumnIsTemporal(col) {
-				return vrs1JoinPlan{}, false
-			}
-			kind, err := schemas[rc.Path.Source].ColumnKind(col)
-			if err != nil {
-				return vrs1JoinPlan{}, false
-			}
-			if rc.Path.Source != 0 {
-				allAggsOnFact = false
-			}
-			plan.aggOutputs[i] = vrs1JoinAggOutput{agg: rc.Agg, tbl: rc.Path.Source, col: col, colKind: kind}
-		default:
-			return vrs1JoinPlan{}, false
-		}
+		plan.aggOutputs[i] = ao
 	}
 	if !hasAgg {
 		return vrs1JoinPlan{}, false
@@ -308,44 +234,17 @@ func (s *stmt) matchVRS1JoinQuery(
 
 	// ORDER BY.
 	if len(sel.OrderBy) == 1 {
-		if !plan.hasGroupBy {
-			return vrs1JoinPlan{}, false
-		}
-		term := sel.OrderBy[0]
-		if term.Scalar != nil {
-			return vrs1JoinPlan{}, false
-		}
-		ord := -1
-		if term.Output > 0 {
-			if term.Output > len(plan.aggOutputs) {
-				return vrs1JoinPlan{}, false
-			}
-			ord = term.Output - 1
-		} else {
-			if term.Path == nil || term.Path.Source != plan.groupTbl {
-				return vrs1JoinPlan{}, false
-			}
-			col, found := vrs1FindColumn(colNames[plan.groupTbl], term.Path)
-			if !found || col != plan.groupCol {
-				return vrs1JoinPlan{}, false
-			}
-			for i, ao := range plan.aggOutputs {
-				if ao.agg == sqlast.AggNone {
-					ord = i
-					break
-				}
-			}
-			if ord < 0 {
-				return vrs1JoinPlan{}, false
-			}
-		}
-		if plan.aggOutputs[ord].agg == sqlast.AggNone && plan.groupIsTime {
+		ord, desc, nullsFirst, ok := vrs1ResolveAggOrder(
+			sel.OrderBy[0], plan.hasGroupBy, plan.groupTbl, plan.groupCol, plan.groupIsTime,
+			colNames[plan.groupTbl], len(plan.aggOutputs), func(i int) sqlast.AggKind { return plan.aggOutputs[i].agg },
+		)
+		if !ok {
 			return vrs1JoinPlan{}, false
 		}
 		plan.hasOrder = true
 		plan.orderOutputOrd = ord
-		plan.orderDesc = term.Desc
-		plan.orderNullsFirst = (term.Desc && term.Nulls != sqlast.WindowNullsLast) || (!term.Desc && term.Nulls == sqlast.WindowNullsFirst)
+		plan.orderDesc = desc
+		plan.orderNullsFirst = nullsFirst
 	}
 
 	// Check snowflake collapse eligibility:
@@ -464,30 +363,8 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		s.vrs1JoinCache = jc
 	}
 
-	// Identical validation & RBAC contract as queryRows.
-	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	args, err := s.completeArgs(args)
+	args, err := s.checkVRS1CallPreconditions(ctx, c, args)
 	if err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if err := c.usable(ctx); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if c.open {
-		clear(args)
-		return nil, true, errCursorOpen()
-	}
-	if err := s.checkRBAC(); err != nil {
-		clear(args)
-		return nil, true, err
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		clear(args)
 		return nil, true, err
 	}
 

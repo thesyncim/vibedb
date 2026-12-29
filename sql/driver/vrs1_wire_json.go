@@ -179,6 +179,26 @@ func parseExactInt64JSON(b []byte) (int64, bool) {
 	return int64(u), true
 }
 
+func appendVRT1Typed[T any](
+	dst []byte,
+	schema *durable.TypedTupleSchema,
+	raw []byte,
+	ord int,
+	oid int32,
+	fmtCode int16,
+	read func(*durable.TypedTupleSchema, []byte, int) (T, bool, error),
+	encode func([]byte, T, int32, int16) ([]byte, bool),
+) ([]byte, bool) {
+	v, isNull, err := read(schema, raw, ord)
+	if err != nil {
+		return dst, false
+	}
+	if isNull {
+		return pgv3enc.AppendNull(dst), true
+	}
+	return encode(dst, v, oid, fmtCode)
+}
+
 func (vc *stmtVRS1Cache) appendVRT1ColDirectPGv3(
 	dst []byte,
 	raw []byte,
@@ -189,41 +209,13 @@ func (vc *stmtVRS1Cache) appendVRT1ColDirectPGv3(
 ) ([]byte, bool) {
 	switch kind {
 	case durable.TypedColInt64, durable.TypedColTimestamp:
-		v, isNull, err := durable.ReadTypedInt64(vc.schema, raw, ord)
-		if err != nil {
-			return dst, false
-		}
-		if isNull {
-			return pgv3enc.AppendNull(dst), true
-		}
-		return appendPGDirectInt64(dst, v, oid, fmtCode)
+		return appendVRT1Typed(dst, vc.schema, raw, ord, oid, fmtCode, durable.ReadTypedInt64, appendPGDirectInt64)
 	case durable.TypedColFloat64:
-		v, isNull, err := durable.ReadTypedFloat64(vc.schema, raw, ord)
-		if err != nil {
-			return dst, false
-		}
-		if isNull {
-			return pgv3enc.AppendNull(dst), true
-		}
-		return appendPGDirectFloat64(dst, v, oid, fmtCode)
+		return appendVRT1Typed(dst, vc.schema, raw, ord, oid, fmtCode, durable.ReadTypedFloat64, appendPGDirectFloat64)
 	case durable.TypedColBool:
-		v, isNull, err := durable.ReadTypedBool(vc.schema, raw, ord)
-		if err != nil {
-			return dst, false
-		}
-		if isNull {
-			return pgv3enc.AppendNull(dst), true
-		}
-		return appendPGDirectBool(dst, v, oid, fmtCode)
+		return appendVRT1Typed(dst, vc.schema, raw, ord, oid, fmtCode, durable.ReadTypedBool, appendPGDirectBool)
 	case durable.TypedColText:
-		v, isNull, err := durable.ReadTypedText(vc.schema, raw, ord)
-		if err != nil {
-			return dst, false
-		}
-		if isNull {
-			return pgv3enc.AppendNull(dst), true
-		}
-		return appendPGDirectText(dst, v, oid, fmtCode)
+		return appendVRT1Typed(dst, vc.schema, raw, ord, oid, fmtCode, durable.ReadTypedText, appendPGDirectText)
 	case durable.TypedColUUID:
 		ub, isNull, err := durable.ReadTypedUUID(vc.schema, raw, ord)
 		if err != nil {
