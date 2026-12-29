@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"

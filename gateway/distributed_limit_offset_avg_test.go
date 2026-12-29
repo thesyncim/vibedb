@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

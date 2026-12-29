@@ -230,7 +230,7 @@ a resource budget.
 | Component | Implementation and tests |
 | --- | --- |
 | Sessions | [Local driver](../sql/driver/runtime.go) · [Gateway](../gateway/sql_session.go) |
-| Query execution | [Operators](../query/) · [Distributed planner](../planner/) · [Query tests](design/query-execution.md#tests-that-pin-this-design) |
+| Query execution | [Operators](../query/) · [Distributed planner](https://github.com/thesyncim/vibedb-ext/tree/v0.6.0/planner) · [Query tests](design/query-execution.md#tests-that-pin-this-design) |
 | Physical node | [Startup](../cmd/vibedb-shard/serve_node.go) · [Gateway wiring](../internal/gatewayruntime/) · [Process test](../internal/gatewayruntime/pgwire_ddl_process_test.go) |
 | Replicated writes | [Raft membership](../internal/raftmember/) · [Execution lanes](../internal/multiraft/) · [Node log](../internal/raftstore/) · [Durable tables](../store/durable/) · [Memory reference model](../store/) |
 | Binary formats | [Format 0](format.md) · [Leaves](formats/storage-leaves.md) · [WAL](formats/wal-and-durability.md) · [Indexes](formats/indexes.md) · [Wire protocols](formats/wire-protocols.md) · [Replication](formats/distributed-and-replication.md) |

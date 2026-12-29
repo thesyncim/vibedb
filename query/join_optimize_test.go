@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )

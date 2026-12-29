@@ -5,8 +5,8 @@ import (
 	"sync"
 	"testing"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
 func TestExecutorPlanCacheConcurrentLockFreeReadsAndEviction(t *testing.T) {

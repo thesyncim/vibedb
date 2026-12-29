@@ -1,6 +1,6 @@
 package query
 
-import "github.com/thesyncim/vibedb/planner"
+import "github.com/thesyncim/vibedb-ext/planner"
 
 const DefaultLEOCapacity = planner.DefaultLEOCapacity
 

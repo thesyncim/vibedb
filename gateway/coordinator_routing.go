@@ -3,8 +3,8 @@ package gateway
 import (
 	"strconv"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"

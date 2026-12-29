@@ -6,8 +6,8 @@ import (
 	"math"
 	"slices"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	bootstrap "github.com/thesyncim/vibedb/sql"
 )
 

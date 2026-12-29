@@ -3,8 +3,8 @@ package query
 import (
 	"strconv"
 
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

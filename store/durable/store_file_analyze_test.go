@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 )
 
 func TestDurableSnapshotAnalyze(t *testing.T) {

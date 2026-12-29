@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	queryplanner "github.com/thesyncim/vibedb/planner"
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 

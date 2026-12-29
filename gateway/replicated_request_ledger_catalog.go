@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"slices"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
 // persistedDurableRequestLedgerTopology is part of the canonical catalog

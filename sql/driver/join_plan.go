@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"

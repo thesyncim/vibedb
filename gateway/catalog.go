@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/manifestwire"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	vibejson "github.com/thesyncim/vibejson"
 )
 

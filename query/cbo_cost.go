@@ -3,8 +3,8 @@ package query
 import (
 	"math"
 
+	"github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/planner"
 )
 
 // CBOPredOp identifies a single column predicate shape for selectivity costing.

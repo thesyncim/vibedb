@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 )
 
 // Analyze scans this pinned durable snapshot with bounded statistics state.

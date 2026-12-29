@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb-ext/planner"
 	vibejson "github.com/thesyncim/vibejson"
 )
 

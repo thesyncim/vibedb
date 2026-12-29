@@ -84,7 +84,7 @@ groups, rules out the repartitioned form.
 
 ### Search limits
 
-The [memo](../planner/memo.go) bounds every dimension of the search:
+The [memo](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/memo.go) bounds every dimension of the search:
 
 | Resource | Default |
 | --- | ---: |
@@ -158,7 +158,7 @@ a side whose unmatched rows the join must preserve, and is capped at 16
 MiB of build input.
 
 The estimates combine these default weights from
-[`CostConfig`](../planner/cost_model.go):
+[`CostConfig`](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/cost_model.go):
 
 | Component | Default |
 | --- | ---: |
@@ -240,8 +240,10 @@ before consuming a decoded record.
 ## Verification
 
 ```sh
+# In github.com/thesyncim/vibedb-ext:
 go test -race ./planner/...
 go test -race ./gateway -run 'TestExecutorPlanCache|TestReviewSharedPlan|TestDistributed|TestDistributionKey|TestStatisticsBinding|TestE2ELocalGroups|TestHashReducer|TestGlobalIndexSelection|TestCoordinator|TestSnapshotStatistics'
+# In github.com/thesyncim/vibedb-ext:
 go test -bench=. -benchmem ./planner/...
 ```
 
@@ -249,11 +251,11 @@ go test -bench=. -benchmem ./planner/...
 
 | Area | Source |
 | --- | --- |
-| Memo, properties, and search | [types.go](../planner/types.go), [memo.go](../planner/memo.go), [optimizer.go](../planner/optimizer.go), [colset.go](../planner/colset.go), [fd.go](../planner/fd.go) |
-| Logical IR and rules | [ir.go](../planner/ir.go), [rules.go](../planner/rules.go) |
-| Join enumeration | [dphyp.go](../planner/dphyp.go), [join_hypergraph.go](../planner/join_hypergraph.go), [join_greedy.go](../planner/join_greedy.go), [join_order.go](../planner/join_order.go) |
-| Cost and cardinality | [cost_model.go](../planner/cost_model.go), [join_cost.go](../planner/join_cost.go), [join_cardinality.go](../planner/join_cardinality.go), [statistics.go](../planner/statistics.go), [statistics_groups.go](../planner/statistics_groups.go) |
-| Partition analysis | [analyze.go](../planner/analyze.go), [analyze_documents.go](../planner/analyze_documents.go), [analyze_wire.go](../planner/analyze_wire.go) |
+| Memo, properties, and search | [types.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/types.go), [memo.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/memo.go), [optimizer.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/optimizer.go), [colset.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/colset.go), [fd.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/fd.go) |
+| Logical IR and rules | [ir.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/ir.go), [rules.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/rules.go) |
+| Join enumeration | [dphyp.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/dphyp.go), [join_hypergraph.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_hypergraph.go), [join_greedy.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_greedy.go), [join_order.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_order.go) |
+| Cost and cardinality | [cost_model.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/cost_model.go), [join_cost.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_cost.go), [join_cardinality.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/join_cardinality.go), [statistics.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/statistics.go), [statistics_groups.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/statistics_groups.go) |
+| Partition analysis | [analyze.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze.go), [analyze_documents.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze_documents.go), [analyze_wire.go](https://github.com/thesyncim/vibedb-ext/blob/v0.6.0/planner/analyze_wire.go) |
 | Gateway plan selection | [optimizer.go](../gateway/optimizer.go), [optimizer_access.go](../gateway/optimizer_access.go), [planner_validate.go](../gateway/planner_validate.go), [plan_cache.go](../gateway/plan_cache.go) |
 | Coordinator execution and estimates | [coordinator_query.go](../gateway/coordinator_query.go), [coordinator_plan.go](../gateway/coordinator_plan.go), [optimizer_coordinator.go](../gateway/optimizer_coordinator.go), [distributed_cbo.go](../gateway/distributed_cbo.go) |
 | Cluster statistics | [analyze.go](../gateway/analyze.go), [analyze_shard.go](../gateway/analyze_shard.go), [analyze_merge.go](../gateway/analyze_merge.go), [catalog_objects_backend.go](../gateway/catalog_objects_backend.go), [statistics_store.go](../gateway/statistics_store.go) |

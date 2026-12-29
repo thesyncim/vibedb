@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	queryplanner "github.com/thesyncim/vibedb-ext/planner"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
