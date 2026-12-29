@@ -1,9 +1,6 @@
 package query
 
 import (
-	"cmp"
-	"slices"
-
 	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
@@ -39,7 +36,8 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 	sc := j.workers[worker]
 	w := &sc.join
 	w.matched = w.matched[:0]
-	w.matchedDim = w.matchedDim[:0]
+	offHeap := acquireJoinScratchShard(worker)
+	defer releaseJoinScratch(offHeap)
 	countOnly := j.countOnly && len(residual) == 0
 	for i := range j.coord.dimBlocks {
 		db := &j.coord.dimBlocks[i]
@@ -88,18 +86,12 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 			continue
 		}
 		w.matched = append(w.matched, pairs...)
-		start := len(w.matchedDim)
-		w.matchedDim = resize(w.matchedDim, start+len(pairs))
-		tail := w.matchedDim[start:]
-		dimIdx := uint32(i)
-		for k := range tail {
-			tail[k] = dimIdx
-		}
+		offHeap.appendDimIndex(len(pairs), uint32(i))
 	}
 	if len(w.matched) == 0 {
 		return nil
 	}
-	return j.consume(sc, stripe, rows, residual)
+	return j.consume(sc, offHeap, stripe, rows, residual)
 }
 
 // probeSmall builds the allowed plain keys once and probes the encoded fact
@@ -147,29 +139,6 @@ func (j *compressedJoin) probeSmall(sc *CompressedExecScratch, db *joinDimBlock,
 	return columnbatch.JoinSmallDimInt64ToEncodedFact(stripe, j.spec.FactCol, w.dimKeysI64, w.dimBuildRows, sel, hasSel, sc.joinPairs, &sc.opScratch)
 }
 
-// Sort only when matches from separate dimension blocks revisit earlier rows.
-func (w *joinExecScratch) sortMatches() {
-	matched := w.matched
-	if slices.IsSortedFunc(matched, func(a, b columnbatch.JoinPair) int { return cmp.Compare(a.ProbeRow, b.ProbeRow) }) {
-		return
-	}
-	w.sortIdx = resize(w.sortIdx, len(matched))
-	for i := range w.sortIdx {
-		w.sortIdx[i] = i
-	}
-	slices.SortFunc(w.sortIdx, func(a, b int) int {
-		return cmp.Compare(matched[a].ProbeRow, matched[b].ProbeRow)
-	})
-	w.sortMatched = resize(w.sortMatched, len(matched))
-	w.sortDim = resize(w.sortDim, len(matched))
-	for i, orig := range w.sortIdx {
-		w.sortMatched[i] = matched[orig]
-		w.sortDim[i] = w.matchedDim[orig]
-	}
-	copy(matched, w.sortMatched)
-	copy(w.matchedDim, w.sortDim)
-}
-
 // factDecoder follows ordered matches, decoding either a sparse selection or
 // one chunk at a time. Consecutive pairs may refer to the same probe row.
 type factDecoder struct {
@@ -215,14 +184,14 @@ func (f *factDecoder) row(probe uint32) (int, error) {
 	return int(probe) - start, nil
 }
 
-func (j *compressedJoin) consume(sc *CompressedExecScratch, stripe []byte, rows int, residual []CompressedPredicate) error {
+func (j *compressedJoin) consume(sc *CompressedExecScratch, offHeap *joinOffHeapScratch, stripe []byte, rows int, residual []CompressedPredicate) error {
 	w := &sc.join
 	f := factDecoder{sc: sc, stripe: stripe, cols: j.factOutCols, rows: rows, chunkStart: -1}
 	if len(residual) > 0 {
 		f.cols = j.coord.factCols
 	}
 	if len(f.cols) > 0 {
-		w.sortMatches()
+		offHeap.sortMatches(w.matched)
 		if len(residual) == 0 && len(w.matched) <= rows/4 {
 			if err := f.decodeSparse(); err != nil {
 				return err
@@ -244,7 +213,7 @@ func (j *compressedJoin) consume(sc *CompressedExecScratch, stripe []byte, rows 
 			}
 			w.pairs++
 		}
-		db := &j.coord.dimBlocks[w.matchedDim[i]]
+		db := &j.coord.dimBlocks[offHeap.dimIndexAt(i)]
 		row := joinInputRow{join: j, fact: &f, factRow: local, buildRow: int(pair.BuildRow), block: db}
 		if !row.emit(w) {
 			return errColumnarNeedFallback
