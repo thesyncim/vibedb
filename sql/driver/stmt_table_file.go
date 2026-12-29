@@ -230,9 +230,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 		before := t.collection.LatestGeneration()
 		_, err = t.deleteKeysAtomic(a.removed)
 		if collectionMutationPublished(t.collection, before, err) {
-			t.conflicts.recordKeys(a.removed)
-			d.hnswOnDeleteKeysLocked(a.name, t, a.removed)
-			d.sidecarsOnDeleteKeysLocked(a.name, t, a.removed)
+			d.onDeleteKeysLocked(a.name, t, a.removed)
 		}
 		return err
 	}

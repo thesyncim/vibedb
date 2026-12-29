@@ -141,6 +141,27 @@ func (s *stmt) bindPointRead(ctx context.Context, args []any, t *table, candidat
 	}
 	return err
 }
+func (c *conn) bindFileRange(bounds primaryRangeBinding, span *primaryRangeProgram) {
+	c.fileRange.Bind(bounds.lower, bounds.upper, bounds.lowerExclusive)
+	c.fileRange.BindPrimaryOrder(span.path)
+	if span.coversPredicate {
+		c.fileRange.BindPrimaryPredicate(span.path)
+	}
+}
+
+func (s *stmt) runJoinIndexCursor(args []any, src query.Source, joinIdxSrc query.IndexedJoinSource, rows uint64) (query.Cursor, error) {
+	prevWorkers := s.conn.exec.Options.Workers
+	if w := driverDynamicWorkers(prevWorkers, rows, false); w != prevWorkers {
+		s.conn.exec.Options.Workers = w
+	}
+	s.conn.exec.Options.JoinIndexSource = joinIdxSrc
+	cursor, err := s.query.RunInto(&s.conn.exec, src, args)
+	s.conn.exec.Options.JoinIndexSource = nil
+	s.conn.exec.Options.Workers = prevWorkers
+	s.conn.unbindJoinIndexSource()
+	return cursor, err
+}
+
 func (s *stmt) bindRangeRead(args []any, t *table, span *primaryRangeProgram, r *tableRead) error {
 	limits, err := t.mutationLimits()
 	if err != nil {
@@ -162,13 +183,7 @@ func (s *stmt) bindRangeRead(args []any, t *table, span *primaryRangeProgram, r 
 	if err != nil {
 		return err
 	}
-	s.conn.fileRange.Bind(
-		bounds.lower, bounds.upper, bounds.lowerExclusive,
-	)
-	s.conn.fileRange.BindPrimaryOrder(span.path)
-	if span.coversPredicate {
-		s.conn.fileRange.BindPrimaryPredicate(span.path)
-	}
+	s.conn.bindFileRange(bounds, span)
 	r.source = query.FromFileRange(r.snapshot, &s.conn.fileRange)
 	return nil
 }
@@ -297,29 +312,10 @@ func (s *stmt) queryCatalogRowsLocked(ctx context.Context, args []any) (*rows, e
 
 func (s *stmt) runDurableCatalogCursor(args []any, catalog *durable.DatabaseSnapshot) (query.Cursor, error) {
 	joinIdxSrc := s.conn.bindDurableJoinIndexSource(catalog)
-	catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
-	prevWorkers := s.conn.exec.Options.Workers
-	if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
-		s.conn.exec.Options.Workers = w
-	}
-	s.conn.exec.Options.JoinIndexSource = joinIdxSrc
-	cursor, runErr := s.query.RunInto(
-		&s.conn.exec,
-		query.FromFileDatabase(*catalog, s.query.Table()),
-		args,
-	)
-	s.conn.exec.Options.JoinIndexSource = nil
-	s.conn.exec.Options.Workers = prevWorkers
-	s.conn.unbindJoinIndexSource()
+	cursor, runErr := s.runJoinIndexCursor(args, query.FromFileDatabase(*catalog, s.query.Table()), joinIdxSrc, maxCatalogDependencyRows(catalog, s.dependencies))
 	closeErr := catalog.Close()
-	if runErr != nil {
-		if closeErr != nil {
-			return query.Cursor{}, errors.Join(runErr, closeErr)
-		}
-		return query.Cursor{}, runErr
-	}
-	if closeErr != nil {
-		return query.Cursor{}, closeErr
+	if runErr != nil || closeErr != nil {
+		return query.Cursor{}, errors.Join(runErr, closeErr)
 	}
 	return cursor, nil
 }

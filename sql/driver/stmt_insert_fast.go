@@ -96,16 +96,20 @@ type simpleInsertCache struct {
 	typedCols  [simpleInsertMaxCols]durable.ExactTypedColumn
 }
 
-func (e *simpleInsertTemplate) matchesCols(spec *simpleInsertSpec) bool {
-	if e.nCols != spec.nCols || e.table != spec.table {
+func simpleColsMatch(table string, nCols int, cols *[simpleInsertMaxCols]string, spec *simpleInsertSpec) bool {
+	if nCols != spec.nCols || table != spec.table {
 		return false
 	}
 	for c := range spec.nCols {
-		if e.cols[c] != spec.cols[c] {
+		if cols[c] != spec.cols[c] {
 			return false
 		}
 	}
 	return true
+}
+
+func (e *simpleInsertTemplate) matchesCols(spec *simpleInsertSpec) bool {
+	return simpleColsMatch(e.table, e.nCols, &e.cols, spec)
 }
 
 func (sc *simpleInsertCache) lookup(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) *stmt {
@@ -184,56 +188,46 @@ func parseSimpleToTSVectorGenExpr(expr string) (pgfts.Config, string, bool) {
 	if i, ok = matchASCIIKeyword(expr, i, "to_tsvector"); !ok {
 		return 0, "", false
 	}
-	i = skipASCIIWhitespace(expr, i)
-	if i >= len(expr) || expr[i] != '(' {
+	skipByte := func(b byte) bool {
+		i = skipASCIIWhitespace(expr, i)
+		if i >= len(expr) || expr[i] != b {
+			return false
+		}
+		i++
+		return true
+	}
+	if !skipByte('(') || !skipByte('\'') {
 		return 0, "", false
 	}
-	i = skipASCIIWhitespace(expr, i+1)
-	if i >= len(expr) || expr[i] != '\'' {
-		return 0, "", false
-	}
-	i++
 	cfgStart := i
 	for i < len(expr) && expr[i] != '\'' {
 		i++
 	}
-	if i >= len(expr) || expr[i] != '\'' {
+	if i >= len(expr) {
 		return 0, "", false
 	}
 	cfg, err := pgfts.ParseConfig(expr[cfgStart:i])
 	if err != nil {
 		return 0, "", false
 	}
-	i = skipASCIIWhitespace(expr, i+1)
-	if i >= len(expr) || expr[i] != ',' {
+	i++
+	if !skipByte(',') {
 		return 0, "", false
 	}
-	i = skipASCIIWhitespace(expr, i+1)
+	i = skipASCIIWhitespace(expr, i)
 	srcCol, next, ok := scanSimpleIdent(expr, i)
 	if !ok {
 		return 0, "", false
 	}
-	i = skipASCIIWhitespace(expr, next)
-	if i >= len(expr) || expr[i] != ')' {
-		return 0, "", false
-	}
-	i = skipASCIIWhitespace(expr, i+1)
-	if i != len(expr) {
+	i = next
+	if !skipByte(')') || skipASCIIWhitespace(expr, i) != len(expr) {
 		return 0, "", false
 	}
 	return cfg, srcCol, true
 }
 
 func directPlanMatchesCols(p *simpleInsertDirectPlan, spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) bool {
-	if p.meta != meta || p.epoch != epoch || p.nCols != spec.nCols || p.table != spec.table {
-		return false
-	}
-	for c := range spec.nCols {
-		if p.cols[c] != spec.cols[c] {
-			return false
-		}
-	}
-	return true
+	return p.meta == meta && p.epoch == epoch && simpleColsMatch(p.table, p.nCols, &p.cols, spec)
 }
 
 func (sc *simpleInsertCache) matchDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (*simpleInsertDirectPlan, bool) {
@@ -267,33 +261,28 @@ func (sc *simpleInsertCache) matchOrCompileDirectPlan(
 	return &sc.directPlan, true
 }
 
+func appendQuotedField(dst []byte, name string) []byte {
+	return append(append(append(dst, '"'), name...), '"', ':')
+}
+
 func appendSimpleInsertJSONDoc(dst []byte, spec *simpleInsertSpec, plan *simpleInsertDirectPlan, tsvFmt []byte) []byte {
 	dst = append(dst, '{')
 	for si := range spec.nCols {
 		if si > 0 {
 			dst = append(dst, ',')
 		}
-		dst = append(dst, '"')
-		dst = append(dst, spec.cols[si]...)
-		dst = append(dst, '"', ':')
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
+		dst = appendQuotedField(dst, spec.cols[si])
+		if lit := &spec.values[si]; lit.kind == simpleInsertLitInt {
 			dst = strconv.AppendInt(dst, lit.i64, 10)
 		} else {
-			dst = append(dst, '"')
-			dst = append(dst, lit.text...)
-			dst = append(dst, '"')
+			dst = append(append(append(dst, '"'), lit.text...), '"')
 		}
 	}
 	if plan.hasGen {
 		if spec.nCols > 0 {
 			dst = append(dst, ',')
 		}
-		dst = append(dst, '"')
-		dst = append(dst, plan.genColName...)
-		dst = append(dst, '"', ':', '"')
-		dst = append(dst, tsvFmt...)
-		dst = append(dst, '"')
+		dst = append(append(append(appendQuotedField(dst, plan.genColName), '"'), tsvFmt...), '"')
 	}
 	return append(dst, '}')
 }

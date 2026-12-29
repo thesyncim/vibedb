@@ -325,6 +325,19 @@ func patchJSONObjectSinglePass(
 	return out, true
 }
 
+func (d *database) onDeleteKeysLocked(name string, t *table, keys []string) {
+	t.conflicts.recordKeys(keys)
+	d.hnswOnDeleteKeysLocked(name, t, keys)
+	d.sidecarsOnDeleteKeysLocked(name, t, keys)
+}
+
+func (d *database) onDeleteSingleKeyLocked(name string, t *table, key []byte) {
+	var ks [1]string
+	ks[0] = byteview.String(key)
+	d.hnswOnDeleteKeysLocked(name, t, ks[:])
+	d.sidecarsOnDeleteKeysLocked(name, t, ks[:])
+}
+
 // tryExecCompositePKDeleteLocked executes a single-row composite-PK DELETE
 // directly via stack-encoded key lookup without snapshots, range scans, or the
 // full dml.Write/fileAccess pipeline.
@@ -370,10 +383,7 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	if err != nil {
 		if collectionMutationPublished(t.collection, before, err) {
 			t.conflicts.recordKeyBytes(key)
-			var ks [1]string
-			ks[0] = byteview.String(key)
-			d.hnswOnDeleteKeysLocked(name, t, ks[:])
-			d.sidecarsOnDeleteKeysLocked(name, t, ks[:])
+			d.onDeleteSingleKeyLocked(name, t, key)
 		}
 		return nil, true, err
 	}
@@ -383,11 +393,22 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	if !t.conflicts.recordWriteNoActiveAtomic() {
 		t.conflicts.recordKeyBytes(key)
 	}
-	var ks [1]string
-	ks[0] = byteview.String(key)
-	d.hnswOnDeleteKeysLocked(name, t, ks[:])
-	d.sidecarsOnDeleteKeysLocked(name, t, ks[:])
+	d.onDeleteSingleKeyLocked(name, t, key)
 	return affectedResult(1), true, nil
+}
+
+func encodeDirectBool(dst []byte, b bool, colKind simpleMultiColKind) ([]byte, int64, bool, bool) {
+	if colKind != smColBool && colKind != smColUntyped {
+		return dst, 0, false, false
+	}
+	return appendJSONBool(dst, b), 0, false, true
+}
+
+func encodeDirectNull(dst []byte, colReq bool) ([]byte, int64, bool, bool) {
+	if colReq {
+		return dst, 0, false, false
+	}
+	return append(dst, "null"...), 0, false, true
 }
 
 // encodeDirectUpdateScalar encodes one simple UPDATE assignment operand into
@@ -404,39 +425,15 @@ func encodeDirectUpdateScalar(
 ) (out []byte, intVal int64, isInt bool, ok bool) {
 	switch op.Kind {
 	case sqlast.OperandNull:
-		if colReq {
-			return dst, 0, false, false
-		}
-		return append(dst, "null"...), 0, false, true
+		return encodeDirectNull(dst, colReq)
 	case sqlast.OperandBool:
-		if colKind != smColBool && colKind != smColUntyped {
-			return dst, 0, false, false
-		}
-		if op.Bool {
-			return append(dst, "true"...), 0, false, true
-		}
-		return append(dst, "false"...), 0, false, true
+		return encodeDirectBool(dst, op.Bool, colKind)
 	case sqlast.OperandNumber:
 		if !validJSONNumber(op.Text) {
 			return dst, 0, false, false
 		}
 		if v, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
-			switch colKind {
-			case smColInt:
-				if spare := 64 - colBits; v<<spare>>spare != v {
-					return dst, 0, false, false
-				}
-				return append(dst, op.Text...), v, true, true
-			case smColFloat:
-				if !isPlainFloatInt(v) {
-					return dst, 0, false, false
-				}
-				return append(dst, op.Text...), 0, false, true
-			case smColUntyped:
-				return append(dst, op.Text...), v, true, true
-			default:
-				return dst, 0, false, false
-			}
+			return encodeDirectUpdateInt64(dst, v, colKind, colBits)
 		}
 		if colKind != smColFloat && colKind != smColUntyped {
 			return dst, 0, false, false
@@ -447,42 +444,16 @@ func encodeDirectUpdateScalar(
 		}
 		return append(dst, op.Text...), 0, false, true
 	case sqlast.OperandString:
-		if colKind != smColText && colKind != smColUntyped {
-			return dst, 0, false, false
-		}
-		if colLimit < math.MaxInt {
-			if len(op.Text) > colLimit && utf8.RuneCountInString(op.Text) > colLimit {
-				return dst, 0, false, false
-			}
-		}
-		if !utf8.ValidString(op.Text) {
-			return dst, 0, false, false
-		}
-		if plainInsertText(op.Text) {
-			dst = append(dst, '"')
-			dst = append(dst, op.Text...)
-			dst = append(dst, '"')
-			return dst, 0, false, true
-		}
-		return appendJSONString(dst, op.Text), 0, false, true
+		return encodeDirectUpdateText(dst, op.Text, colKind, colLimit, appendJSONString)
 	case sqlast.OperandParam:
 		if op.Ordinal < 0 || op.Ordinal >= len(args) {
 			return dst, 0, false, false
 		}
 		switch v := args[op.Ordinal].(type) {
 		case nil:
-			if colReq {
-				return dst, 0, false, false
-			}
-			return append(dst, "null"...), 0, false, true
+			return encodeDirectNull(dst, colReq)
 		case bool:
-			if colKind != smColBool && colKind != smColUntyped {
-				return dst, 0, false, false
-			}
-			if v {
-				return append(dst, "true"...), 0, false, true
-			}
-			return append(dst, "false"...), 0, false, true
+			return encodeDirectBool(dst, v, colKind)
 		case int:
 			return encodeDirectUpdateInt64(dst, int64(v), colKind, colBits)
 		case int8:
@@ -707,9 +678,7 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		}
 		if !indexed {
 			var fieldKeyBuf [128]byte
-			fk := append(fieldKeyBuf[:0], '"')
-			fk = append(fk, singleIntCol...)
-			fk = append(fk, '"', ':')
+			fk := appendQuotedField(fieldKeyBuf[:0], singleIntCol)
 			h, updated, derr := t.collection.UpdateJSONIntFieldDirect(
 				key, fk, durable.FieldDeltaSetInt64.Within(singleIntBits), singleIntVal,
 			)

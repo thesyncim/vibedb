@@ -59,11 +59,8 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 					if fillErr != nil {
 						return nil, true, fillErr
 					}
-					if err := contextCheckpoint(ctx); err != nil {
-						return nil, true, err
-					}
-					c.open = true
-					return c.resetRows(s, cur, nil), true, nil
+					r, err := s.openRowsChecked(ctx, cur)
+					return r, true, err
 				}
 			}
 			// Re-acquire RLock for fallback path only when direct projection declined.
@@ -99,11 +96,8 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if runErr != nil {
 		return nil, true, runErr
 	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, true, err
-	}
-	c.open = true
-	return c.resetRows(s, cur, nil), true, nil
+	r, err := s.openRowsChecked(ctx, cur)
+	return r, true, err
 }
 
 // pointTableSource copies only the primary-key candidates into a

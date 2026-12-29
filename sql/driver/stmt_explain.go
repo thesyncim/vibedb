@@ -130,6 +130,12 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 		return options, contextCheckpoint(ctx)
 	}
 	options.IndexCatalogKnown = true
+	setColumnar := func(t *table) {
+		if t.isColumnar() {
+			options.ColumnarStorage = true
+			options.ColumnarSchema = t.columnarSchema
+		}
+	}
 	if s.conn.tx != nil {
 		state, ok := s.conn.tx.tables.find(collection)
 		if !ok {
@@ -141,10 +147,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 		}
 		options.PrimaryPoint = s.pointCandidate && s.pointPath == state.rowKeyPath()
 		options.PrimaryRange = !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state)
-		if state.incarnation.isColumnar() {
-			options.ColumnarStorage = true
-			options.ColumnarSchema = state.incarnation.columnarSchema
-		}
+		setColumnar(state.incarnation)
 		return options, contextCheckpoint(ctx)
 	}
 	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
@@ -157,10 +160,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 	}
 	options.PrimaryPoint = s.pointCandidate && s.pointPath == t.rowKeyPath()
 	options.PrimaryRange = !t.isColumnar() && s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey
-	if t.isColumnar() {
-		options.ColumnarStorage = true
-		options.ColumnarSchema = t.columnarSchema
-	}
+	setColumnar(t)
 	if t.collection == nil {
 		s.conn.db.mu.RUnlock()
 		return options, contextCheckpoint(ctx)

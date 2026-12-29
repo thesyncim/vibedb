@@ -120,11 +120,7 @@ func (s *stmt) transactionReadSource(ctx context.Context, args []any, state *txT
 		case !eligible:
 			source, err = s.conn.tx.querySource(s.query.Table())
 		default:
-			s.conn.fileRange.Bind(bounds.lower, bounds.upper, bounds.lowerExclusive)
-			s.conn.fileRange.BindPrimaryOrder(s.primaryRange.path)
-			if s.primaryRange.coversPredicate {
-				s.conn.fileRange.BindPrimaryPredicate(s.primaryRange.path)
-			}
+			s.conn.bindFileRange(bounds, s.primaryRange)
 			if state.readCut != nil && !state.readCut.FullOwnership() {
 				// A replica owning part of the placement seeks the same
 				// span and drops the keys it does not own.
@@ -162,16 +158,7 @@ func (s *stmt) queryTransactionCatalog(ctx context.Context, args []any, open pag
 	}
 	if s.txDirectJoinEligible() {
 		txJoinSrc := s.conn.bindTransactionJoinIndexSource(s.conn.tx, s.dependencies)
-		txJoinRows := s.conn.tx.maxDependencyRows(s.dependencies)
-		prevWorkers := s.conn.exec.Options.Workers
-		if w := driverDynamicWorkers(prevWorkers, txJoinRows, false); w != prevWorkers {
-			s.conn.exec.Options.Workers = w
-		}
-		s.conn.exec.Options.JoinIndexSource = txJoinSrc
-		cursor, err := s.query.RunInto(&s.conn.exec, query.Source{}, args)
-		s.conn.exec.Options.JoinIndexSource = nil
-		s.conn.exec.Options.Workers = prevWorkers
-		s.conn.unbindJoinIndexSource()
+		cursor, err := s.runJoinIndexCursor(args, query.Source{}, txJoinSrc, s.conn.tx.maxDependencyRows(s.dependencies))
 		if err != nil {
 			return nil, err
 		}

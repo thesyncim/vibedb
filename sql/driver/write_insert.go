@@ -168,21 +168,13 @@ func (c *conn) resetInsertSeeds() {
 }
 
 func (c *conn) resetInsertKeyRaw() {
-	if cap(c.insertKeyRaw) > maxRetainedFlatInsertBuf {
-		c.insertKeyRaw = nil
-	} else {
-		c.insertKeyRaw = c.insertKeyRaw[:0]
-	}
+	c.insertKeyRaw = memlife.ReuseBytes(c.insertKeyRaw, maxRetainedFlatInsertBuf)
 }
 
 func (c *conn) resetInsertScratch() {
 	c.resetInsertSeeds()
 	c.resetInsertKeyRaw()
-	if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
-		c.flatInsertBuf = nil
-	} else {
-		c.flatInsertBuf = c.flatInsertBuf[:0]
-	}
+	c.flatInsertBuf = memlife.ReuseBytes(c.flatInsertBuf, maxRetainedFlatInsertBuf)
 }
 
 type flatInsertDocument struct {
@@ -343,6 +335,13 @@ func (p *insertExprPlan) prepare(insert *sqlast.InsertStmt, ordinals []uint32, m
 // directly into dst without boxing into any. Returns ok=false for unusual,
 // pointer, raw, or invalid inputs so the caller falls back to
 // operandValueWithValidation + appendScalarJSON with identical error priority.
+func appendJSONBool(dst []byte, v bool) []byte {
+	if v {
+		return append(dst, "true"...)
+	}
+	return append(dst, "false"...)
+}
+
 func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, isJSON bool) ([]byte, bool) {
 	switch op.Kind {
 	case sqlast.OperandNumber:
@@ -356,10 +355,7 @@ func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, i
 		}
 		return appendJSONString(dst, op.Text), true
 	case sqlast.OperandBool:
-		if op.Bool {
-			return append(dst, "true"...), true
-		}
-		return append(dst, "false"...), true
+		return appendJSONBool(dst, op.Bool), true
 	case sqlast.OperandNull:
 		return append(dst, "null"...), true
 	case sqlast.OperandParam:
@@ -370,10 +366,7 @@ func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, i
 		case nil:
 			return append(dst, "null"...), true
 		case bool:
-			if v {
-				return append(dst, "true"...), true
-			}
-			return append(dst, "false"...), true
+			return appendJSONBool(dst, v), true
 		case int:
 			return strconv.AppendInt(dst, int64(v), 10), true
 		case int8:
@@ -733,10 +726,9 @@ func flatScalarEncodedCapacityWithRaw(value any, limit uint64, rawValidated bool
 	case nil:
 		encoded = 4
 	case bool:
+		encoded = 5
 		if value {
 			encoded = 4
-		} else {
-			encoded = 5
 		}
 	case int:
 		encoded = flatIntBytes(int64(value))
@@ -779,10 +771,9 @@ func flatScalarEncodedCapacityWithRaw(value any, limit uint64, rawValidated bool
 			encoded = uint64(len(raw))
 		}
 	case *bool:
+		encoded = 5
 		if *value {
 			encoded = 4
-		} else {
-			encoded = 5
 		}
 	case *int64:
 		encoded = flatIntBytes(*value)

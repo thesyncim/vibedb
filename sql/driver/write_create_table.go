@@ -62,6 +62,16 @@ func compileTablePrimaryKeyPaths(
 	return pointers, primaries, pointers[0], primaries[0], nil
 }
 
+func pathPtrStrings(paths []*sqlast.PathExpr) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p != nil {
+			out = append(out, string(p.AppendPointer(nil)))
+		}
+	}
+	return out
+}
+
 func buildCreateTableUniqueIndexes(
 	tableName string,
 	ct *sqlast.CreateTableStmt,
@@ -114,13 +124,7 @@ func buildCreateTableUniqueIndexes(
 		}
 	}
 	for _, uq := range ct.UniqueConstraints {
-		paths := make([]string, 0, len(uq))
-		for _, p := range uq {
-			if p != nil {
-				paths = append(paths, string(p.AppendPointer(nil)))
-			}
-		}
-		addUnique(paths)
+		addUnique(pathPtrStrings(uq))
 	}
 	return uniqueIndexes
 }
@@ -252,7 +256,8 @@ func (d *database) createTableLockedContextJob(
 	statement *query.DMLStatement,
 	jobID uint64,
 ) (sqldriver.Result, error) {
-	if ct := statement.Tree().CreateTable; ct != nil && ct.PartitionOf != nil {
+	ct := statement.Tree().CreateTable
+	if ct != nil && ct.PartitionOf != nil {
 		return d.createPartitionChildLockedContextJob(ctx, statement, jobID)
 	}
 	definition, err := statement.LowerTable()
@@ -286,7 +291,7 @@ func (d *database) createTableLockedContextJob(
 	if len(definition.PrimaryKey) > maxPrimaryKeyColumns {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}
-	pointers, primaries, pointer, primary, err := resolveCreateTablePrimaryKeys(definition, statement.Tree().CreateTable)
+	pointers, primaries, pointer, primary, err := resolveCreateTablePrimaryKeys(definition, ct)
 	if err != nil {
 		return nil, err
 	}
@@ -297,18 +302,19 @@ func (d *database) createTableLockedContextJob(
 	if err != nil {
 		return nil, err
 	}
-	uniqueIndexes := buildCreateTableUniqueIndexes(definition.Name, statement.Tree().CreateTable, pointers, true)
+	uniqueIndexes := buildCreateTableUniqueIndexes(definition.Name, ct, pointers, true)
 	var primaryKeysMeta []string
 	var tablePrimaries []vibejson.CompiledPointer
 	if len(pointers) > 1 {
 		primaryKeysMeta = pointers
 		tablePrimaries = primaries
 	}
-	schemaMetaVal := schemaMetaForCreate(definition.Schema, statement.Tree().CreateTable)
+	schemaMetaVal := schemaMetaForCreate(definition.Schema, ct)
 	var checkSQLs []string
 	var checkNames []string
 	var createdSequences *nameTable[*sequenceMeta]
-	if ct := statement.Tree().CreateTable; ct != nil {
+	columnar := false
+	if ct != nil {
 		var funcResolver func(string) bool
 		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
 			funcResolver = d.wasmFuncs.HasFunc
@@ -327,6 +333,9 @@ func (d *database) createTableLockedContextJob(
 		if err != nil {
 			return nil, err
 		}
+		if columnar, err = parseTableAccessMethod(ct.AccessMethod, false); err != nil {
+			return nil, err
+		}
 	}
 	if !hasNonEmptyString(checkNames) {
 		checkNames = nil
@@ -336,15 +345,8 @@ func (d *database) createTableLockedContextJob(
 			return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
 		}
 	}
-	columnar := false
-	if ct := statement.Tree().CreateTable; ct != nil {
-		var amErr error
-		if columnar, amErr = parseTableAccessMethod(ct.AccessMethod, false); amErr != nil {
-			return nil, amErr
-		}
-	}
 	var partMeta *tablePartitionMeta
-	if ct := statement.Tree().CreateTable; ct != nil && (ct.PartitionBy != nil || len(ct.StorageOptions) > 0) {
+	if ct != nil && (ct.PartitionBy != nil || len(ct.StorageOptions) > 0) {
 		retNS, intNS, clusterBy, skipCols, optErr := parsePartitionOptions(ct.StorageOptions)
 		if optErr != nil {
 			return nil, optErr
@@ -398,24 +400,12 @@ func (d *database) createTableLockedContextJob(
 	if err := meta.validateRules(); err != nil {
 		return nil, err
 	}
-	if ct := statement.Tree().CreateTable; ct != nil {
-		fkDefs := collectCreateTableForeignKeys(ct)
-		if len(fkDefs) > 0 {
+	if ct != nil {
+		if fkDefs := collectCreateTableForeignKeys(ct); len(fkDefs) > 0 {
 			if d.catalog.hasShardStore() || d.catalog.hasReplicatedShardStore() {
 				fks := make([]foreignKeyMeta, 0, len(fkDefs))
 				for _, fk := range fkDefs {
-					cols := make([]string, 0, len(fk.Columns))
-					for _, p := range fk.Columns {
-						if p != nil {
-							cols = append(cols, string(p.AppendPointer(nil)))
-						}
-					}
-					refCols := make([]string, 0, len(fk.RefColumns))
-					for _, p := range fk.RefColumns {
-						if p != nil {
-							refCols = append(refCols, string(p.AppendPointer(nil)))
-						}
-					}
+					cols, refCols := pathPtrStrings(fk.Columns), pathPtrStrings(fk.RefColumns)
 					name := fk.Name
 					if name == "" {
 						name = allocateForeignKeyName(definition.Name, cols, fks)
@@ -477,7 +467,7 @@ func (d *database) createTableLockedContextJob(
 	for seqName, seqMeta := range createdSequences.all {
 		d.installSequence(seqName, *seqMeta)
 	}
-	if ct := statement.Tree().CreateTable; ct != nil && len(ct.Excludes) > 0 {
+	if ct != nil && len(ct.Excludes) > 0 {
 		if err := d.registerTableExcludeConstraintsLocked(definition.Name, d.tables.get(definition.Name), ct.Excludes); err != nil {
 			return nil, err
 		}
