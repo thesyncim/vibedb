@@ -444,12 +444,13 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 		n++
 	}
 	members := slices.Grow(local[:0], n)
+	distMember := distributedTransactionMemberName()
 	if t.distributedTarget != nil {
 		distTable := t.conn.db.getDistributedTxnTable()
 		if distTable == nil {
 			return errors.New("vibedb: distributed transaction state table is not open")
 		}
-		members = append(members, durable.NamedTable{Name: distributedTransactionMember, Table: distTable, BatchDocumentsHint: 1})
+		members = append(members, durable.NamedTable{Name: distMember, Table: distTable, BatchDocumentsHint: 1})
 	}
 	for i := range dirty {
 		d := &dirty[i]
@@ -461,7 +462,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	err := durable.ApplyTableWrites(
 		t.conn.db.txnLog, members, t.conn.db.txnLimits,
 		func(name string) ([]byte, []byte, bool, bool) {
-			if target := t.distributedTarget; target != nil && name == distributedTransactionMember {
+			if target := t.distributedTarget; target != nil && name == distMember {
 				if wi == 0 {
 					wi++
 					return target.id[:], target.document, false, true

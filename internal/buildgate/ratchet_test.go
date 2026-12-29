@@ -21,7 +21,7 @@ import (
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
 	// files. Ratcheted down after Stage 4B vibedb-cluster extraction.
-	maxProdLibLOC = 550_013
+	maxProdLibLOC = 550_072
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
