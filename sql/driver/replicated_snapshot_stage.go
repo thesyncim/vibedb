@@ -524,9 +524,7 @@ func (s *ReplicatedSnapshotStage) Activate(
 		Images:   seedImages,
 	}
 	if core.checkpointGroup == nil {
-		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(
-			core.txnLog, members, seed, durable.CheckpointGroupOptions{},
-		)
+		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(core.txnLog, members, seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
 		if err != nil || !core.checkpointGroup.Owns(members) {
 			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
 		}

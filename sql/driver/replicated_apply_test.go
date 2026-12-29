@@ -243,10 +243,13 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 		t.Fatal("replicated apply checkpoint group has unexpected membership")
 	}
 	bootstrapStats := group.Stats()
+	if !group.IsWALBacked() {
+		t.Fatal("replicated apply checkpoint group is not WAL-backed")
+	}
 	if bootstrapStats.Updates != 1 ||
-		bootstrapStats.BarrierSyncs != uint64(len(members)+1) ||
-		bootstrapStats.JournalSyncs != uint64(len(members)) ||
-		bootstrapStats.PhysicalCheckpoints != uint64(len(members)) ||
+		bootstrapStats.BarrierSyncs != 1 ||
+		bootstrapStats.JournalSyncs != 0 ||
+		bootstrapStats.PhysicalCheckpoints != 1 ||
 		bootstrapStats.CertificateSyncs != 1 || bootstrapStats.MarkerSyncs != 0 {
 		t.Fatalf("bootstrap certification sync stats = %+v", bootstrapStats)
 	}

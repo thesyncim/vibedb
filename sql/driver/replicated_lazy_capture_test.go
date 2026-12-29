@@ -109,8 +109,8 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 			if capCol != nil || capFile != nil {
 				t.Fatalf("fresh shard eagerly created capture handle: col=%p file=%p", capCol, capFile)
 			}
-			if isWALBacked != walBacked {
-				t.Fatalf("checkpointGroup.IsWALBacked() = %v, want %v", isWALBacked, walBacked)
+			if !isWALBacked {
+				t.Fatalf("checkpointGroup.IsWALBacked() = %v, want true", isWALBacked)
 			}
 			if _, err := os.Stat(capturePath); !os.IsNotExist(err) {
 				t.Fatalf("fresh shard eagerly created %s: %v", capturePath, err)

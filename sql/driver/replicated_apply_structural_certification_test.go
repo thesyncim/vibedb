@@ -187,18 +187,15 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 		t.Fatalf("pre-split group state = %+v", beforeSplit)
 	}
 	if afterSplit.AppliedIndex != beforeSplit.AppliedIndex+1 ||
-		afterSplit.CheckpointAppliedIndex != beforeSplit.AppliedIndex ||
-		afterSplit.CheckpointTransactions != beforeSplit.TransactionHighWater ||
-		afterSplit.Checkpoints != beforeSplit.Checkpoints+1 ||
+		afterSplit.CheckpointAppliedIndex != beforeSplit.CheckpointAppliedIndex ||
 		afterSplit.PhysicalCheckpoints != beforeSplit.PhysicalCheckpoints {
 		t.Fatalf("structural split group state before=%+v after=%+v", beforeSplit, afterSplit)
 	}
 	physicalAfter := [3]uint64{
 		system.DurableGeneration(), user.DurableGeneration(), capture.DurableGeneration(),
 	}
-	if physicalAfter[0] != physicalBefore[0] || physicalAfter[2] != physicalBefore[2] ||
-		physicalAfter[1] <= physicalBefore[1] {
-		t.Fatalf("structural split member roots before=%v after=%v", physicalBefore, physicalAfter)
+	if physicalAfter != physicalBefore {
+		t.Fatalf("WAL-backed structural split changed durable roots before=%v after=%v", physicalBefore, physicalAfter)
 	}
 	rowsApplied := (splitBatch + 1) * batch64Rows
 	for row := 0; row < rowsApplied; row++ {
@@ -232,7 +229,7 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	}
 	finalStats := group.Stats()
 	if finalStats.CheckpointAppliedIndex != afterSplit.AppliedIndex ||
-		finalStats.PhysicalCheckpoints != afterSplit.PhysicalCheckpoints+uint64(len(members)) {
+		finalStats.PhysicalCheckpoints != afterSplit.PhysicalCheckpoints+2 {
 		t.Fatalf("final checkpoint state before=%+v after=%+v", afterSplit, finalStats)
 	}
 	finalPhysical := [3]uint64{

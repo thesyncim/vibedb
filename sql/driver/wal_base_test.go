@@ -256,13 +256,13 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 		t.Fatalf("capture activated snapshot base: before=%+v after=%+v", beforeState, afterState)
 	}
 
-	// The bootstrap state was certified when the machine initialized, so the
-	// capture finds the group at its visible cut: it checkpoints and folds
-	// nothing and only writes the retention seal into both certificate slots.
+	// The bootstrap state was already certified in checkpoint.roots when the
+	// machine initialized, so WAL-backed retention sealing performs no extra
+	// checkpoints, folds, or certificate syncs.
 	afterStats := group.Stats()
 	if beforeStats.CheckpointAppliedIndex != 1 ||
 		afterStats.CheckpointAppliedIndex != 1 ||
-		afterStats.CertificateSyncs-beforeStats.CertificateSyncs != 2 ||
+		afterStats.CertificateSyncs != beforeStats.CertificateSyncs ||
 		afterStats.Checkpoints != beforeStats.Checkpoints ||
 		afterStats.BarrierSyncs != beforeStats.BarrierSyncs ||
 		afterStats.PhysicalCheckpoints != beforeStats.PhysicalCheckpoints {

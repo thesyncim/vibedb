@@ -290,18 +290,7 @@ func (d *Database) openReplicatedApplyMachine(
 		return nil, identity, err
 	}
 	if core.checkpointGroup == nil {
-		cgOpts := durable.CheckpointGroupOptions{
-			CheckpointEvery:       replicatedCheckpointEvery,
-			BufferedJournalWrites: true,
-			OverlaySlotGeometry:   true,
-		}
-		if options.WALBacked {
-			cgOpts = durable.CheckpointGroupOptions{
-				WALBacked:              true,
-				WALBackedAdoptExisting: true,
-				OverlaySlotGeometry:    true,
-			}
-		}
+		cgOpts := durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true, OverlaySlotGeometry: true}
 		if bootstrapRows != 0 {
 			cgOpts.BootstrapTable = t.collection
 		}

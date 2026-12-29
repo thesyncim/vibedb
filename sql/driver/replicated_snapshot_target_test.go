@@ -313,7 +313,7 @@ func TestReplicatedSnapshotTargetRejectsInitializedStore(t *testing.T) {
 	if err = database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	checkpointPath := filepath.Join(path+".tables", "checkpoint.vgc")
+	checkpointPath := filepath.Join(path+".tables", durable.ExactRootVectorFilename)
 	checkpoint, err := os.ReadFile(checkpointPath)
 	if err != nil {
 		t.Fatal(err)

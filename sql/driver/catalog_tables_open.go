@@ -308,11 +308,7 @@ func (d *database) openCatalogTableBatchLocked(
 			)
 		}
 	}
-	replicatedCheckpointOpts := durable.CheckpointGroupOptions{
-		CheckpointEvery:       replicatedCheckpointEvery,
-		BufferedJournalWrites: true,
-		OverlaySlotGeometry:   true,
-	}
+	replicatedCheckpointOpts := durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true, OverlaySlotGeometry: true}
 	var (
 		collections     []*durable.Table
 		txnLog          *durable.TxnLog
@@ -325,7 +321,7 @@ func (d *database) openCatalogTableBatchLocked(
 			durable.OpenTablesWithCheckpointMembershipTransition(
 				d.dataDir, txnOptions, requests, groupNames,
 				d.getSchemaMembership(), d.getSchemaCheckpointAuthority(),
-				durable.CheckpointGroupOptions{},
+				durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true},
 			)
 	case d.isReplicatedSnapshotRecovery():
 		collections, txnLog, checkpointGroup, err =

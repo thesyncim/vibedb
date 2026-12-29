@@ -171,7 +171,7 @@ func openTablesWithCheckpointGroup(
 				)
 			}
 		}
-		if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget); cleanErr != nil {
+		if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget, false); cleanErr != nil {
 			return nil, nil, nil, errors.Join(cleanErr, log.Close())
 		}
 		return nil, nil, nil, ErrCheckpointGroupMissing
@@ -530,6 +530,7 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 	names []string,
 	seedPendingMember string,
 	snapshotTarget bool,
+	walBacked bool,
 ) error {
 	if len(requests) != len(names) {
 		return fmt.Errorf("%w: missing-certificate membership", ErrCheckpointGroupCorrupt)
@@ -594,14 +595,21 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 			)
 		}
 		collections = append(collections, collection)
-		if collection.journal == nil || !snapshotTarget &&
-			((seedPendingMember == "" || i == seedIndex) && collection.Len() != 0 || collection.journal.Cursor() != 0) {
+		if !walBacked && collection.journal == nil {
+			return errors.Join(
+				fmt.Errorf("%w: missing certificate beside live member journal %d", ErrCheckpointGroupCorrupt, i),
+				cleanup(collections),
+			)
+		}
+		if !snapshotTarget &&
+			((seedPendingMember == "" || i == seedIndex) && collection.Len() != 0 ||
+				(collection.journal != nil && collection.journal.Cursor() != 0)) {
 			return errors.Join(
 				fmt.Errorf("%w: missing certificate beside non-empty member %d", ErrCheckpointGroupCorrupt, i),
 				cleanup(collections),
 			)
 		}
-		if snapshotTarget {
+		if snapshotTarget && collection.journal != nil {
 			if _, found := collection.journal.LastConditional(); found {
 				return errors.Join(
 					fmt.Errorf("%w: snapshot member %d has transactional journal state", ErrCheckpointGroupCorrupt, i),

@@ -374,13 +374,13 @@ func TestReplicatedApplyRejectsForeignCaptureStore(t *testing.T) {
 	if err = os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Remove(durable.RecoveryJournalPath(target)); err != nil {
+	if err = os.Remove(durable.RecoveryJournalPath(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	if err = os.Rename(foreign, target); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Rename(durable.RecoveryJournalPath(foreign), durable.RecoveryJournalPath(target)); err != nil {
+	if err = os.Rename(durable.RecoveryJournalPath(foreign), durable.RecoveryJournalPath(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	if opened, openErr := OpenReplicatedShardStoreWithApply(path, base, identity); openErr == nil {

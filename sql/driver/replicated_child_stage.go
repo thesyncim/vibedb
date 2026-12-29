@@ -451,9 +451,7 @@ func (s *ReplicatedChildStage) activate(
 		Envelope: seedEnvelope, Images: seedImages,
 	}
 	if core.checkpointGroup == nil {
-		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(
-			core.txnLog, groupMembers, seed, durable.CheckpointGroupOptions{},
-		)
+		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(core.txnLog, groupMembers, seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
 		if err != nil {
 			return result, fmt.Errorf(
 				"vibedb: certify replicated child seed: %w", err,
