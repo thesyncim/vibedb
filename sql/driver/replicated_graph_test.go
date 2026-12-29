@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibegraph/graphprobe"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/graphprobe"
+	"github.com/thesyncim/vibegraph/graphprobe"
 	"github.com/thesyncim/vibegraph/graphwalk"
 )
 

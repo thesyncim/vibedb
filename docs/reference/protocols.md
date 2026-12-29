@@ -163,7 +163,7 @@ The reply contains a single `bytea` cell whose numeric fields are encoded
   fewer than eight records.
 - The resume key and a `u32` trailer follow the records, with the low 16
   bits encoding the key length and the high 16 bits counting completed
-  sources. See the [page decoder](../../internal/graphprobe/probe.go).
+  sources. See the [page decoder](https://github.com/thesyncim/vibegraph/blob/v0.4.0/graphprobe/probe.go).
 
 ## Placement tuple identity
 

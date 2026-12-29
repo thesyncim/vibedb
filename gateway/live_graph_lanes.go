@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
 // Small first pages share the statement's existing page allowance. A
