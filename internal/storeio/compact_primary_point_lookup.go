@@ -505,8 +505,12 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 			}
 		}
 	}
+	// When candLen != targetLen and one middle is a prefix of the other,
+	// comparing only middle codes assumes suffix < targetMid[i] (or suffix
+	// ends immediately after tying alphabet[0]). Otherwise fall back to FindKey.
+	suffixMayReorder := len(suffix) != 0 && (suffix[0] > alphabet[0] || (suffix[0] == alphabet[0] && len(suffix) > 1))
 	cmpAt := func(bitPos, candLen int) (int, bool) {
-		if candLen != targetLen && len(suffix) != 0 && suffix[0] > alphabet[0] {
+		if candLen != targetLen && suffixMayReorder {
 			return 0, false
 		}
 		if useWord && candLen == targetLen {
@@ -615,7 +619,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 			lengthBit += lengthWidth
 		}
 	gotLen:
-		if r > 0 && l != targetLen && len(suffix) != 0 && suffix[0] > alphabet[0] {
+		if r > 0 && l != targetLen && suffixMayReorder {
 			return 0, false, false
 		}
 		if r > 0 && l == targetLen {
