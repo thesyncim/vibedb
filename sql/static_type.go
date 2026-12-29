@@ -8,10 +8,6 @@ import "strconv"
 // runtime value: a NUMERIC column holding 20 is numeric, and 10/4 divides as
 // integers because both operands are int4, not because both values happen to
 // be whole.
-//
-// The zero value is SQLTypeUnknown: a schemaless JSON path, an untyped
-// parameter, or an expression whose operands are unknown. Unknown operands
-// keep the engine's exact-decimal semantics.
 type SQLType uint8
 
 const (

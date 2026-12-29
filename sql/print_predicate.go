@@ -97,16 +97,14 @@ func (p *printer) expr(e *Expr) {
 		}
 	case ExprRegex:
 		p.path(e.Path)
-		switch {
-		case e.Negated && e.Insensitive:
-			p.word("!~*")
-		case e.Negated:
-			p.word("!~")
-		case e.Insensitive:
-			p.word("~*")
-		default:
-			p.word("~")
+		idx := 0
+		if e.Insensitive {
+			idx |= 1
 		}
+		if e.Negated {
+			idx |= 2
+		}
+		p.word([...]string{"~", "~*", "!~", "!~*"}[idx])
 		p.operand(e.Value)
 	case ExprJSONExists:
 		p.path(e.Path)

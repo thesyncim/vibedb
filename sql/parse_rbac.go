@@ -59,31 +59,48 @@ func (p *Parser) parseRoleConnLimit() (int32, error) {
 	return int32(v), nil
 }
 
-type roleOptions struct {
-	hasSuperuser, superuser     bool
-	hasLogin, login             bool
-	hasCreateDB, createDB       bool
-	hasCreateRole, createRole   bool
-	hasInherit, inherit         bool
-	hasBypassRLS, bypassRLS     bool
-	hasReplication, replication bool
-	hasConnLimit                bool
-	connLimit                   int32
-	hasPassword, passwordNull   bool
-	password                    string
-	hasValidUntil, validNull    bool
-	validUntil                  string
-	inRoles                     []string
+const (
+	roleOptSuperuser = iota
+	roleOptLogin
+	roleOptCreateDB
+	roleOptCreateRole
+	roleOptInherit
+	roleOptBypassRLS
+	roleOptReplication
+	roleOptCount
+)
+
+var roleBoolOptionNames = [...]struct {
+	name string
+	slot uint8
+	val  bool
+}{
+	{"SUPERUSER", roleOptSuperuser, true},
+	{"NOSUPERUSER", roleOptSuperuser, false},
+	{"LOGIN", roleOptLogin, true},
+	{"NOLOGIN", roleOptLogin, false},
+	{"CREATEDB", roleOptCreateDB, true},
+	{"NOCREATEDB", roleOptCreateDB, false},
+	{"CREATEROLE", roleOptCreateRole, true},
+	{"NOCREATEROLE", roleOptCreateRole, false},
+	{"INHERIT", roleOptInherit, true},
+	{"NOINHERIT", roleOptInherit, false},
+	{"BYPASSRLS", roleOptBypassRLS, true},
+	{"NOBYPASSRLS", roleOptBypassRLS, false},
+	{"REPLICATION", roleOptReplication, true},
+	{"NOREPLICATION", roleOptReplication, false},
 }
 
-func (p *Parser) parseRoleBoolOpt(has, dst *bool, val bool, name string) error {
-	if *has {
-		return p.errfHere("conflicting or redundant %s option", name)
-	}
-	*has = true
-	*dst = val
-	p.advance()
-	return nil
+type roleOptions struct {
+	has                       [roleOptCount]bool
+	val                       [roleOptCount]bool
+	hasConnLimit              bool
+	connLimit                 int32
+	hasPassword, passwordNull bool
+	password                  string
+	hasValidUntil, validNull  bool
+	validUntil                string
+	inRoles                   []string
 }
 
 func (p *Parser) parseRoleOptions(opts *roleOptions, allowInRole bool, errMsg string) error {
@@ -94,36 +111,25 @@ func (p *Parser) parseRoleOptions(opts *roleOptions, allowInRole bool, errMsg st
 		}
 	}
 	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
+		if p.tok.kind == tokIdent {
+			matched := false
+			for _, spec := range roleBoolOptionNames {
+				if equalFoldASCII(p.tok.text, spec.name) {
+					if opts.has[spec.slot] {
+						return p.errfHere("conflicting or redundant %s option", spec.name)
+					}
+					opts.has[spec.slot], opts.val[spec.slot] = true, spec.val
+					p.advance()
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
 		var err error
 		switch {
-		case tokenTextEqual(p.tok, "SUPERUSER"):
-			err = p.parseRoleBoolOpt(&opts.hasSuperuser, &opts.superuser, true, "SUPERUSER")
-		case tokenTextEqual(p.tok, "NOSUPERUSER"):
-			err = p.parseRoleBoolOpt(&opts.hasSuperuser, &opts.superuser, false, "NOSUPERUSER")
-		case tokenTextEqual(p.tok, "LOGIN"):
-			err = p.parseRoleBoolOpt(&opts.hasLogin, &opts.login, true, "LOGIN")
-		case tokenTextEqual(p.tok, "NOLOGIN"):
-			err = p.parseRoleBoolOpt(&opts.hasLogin, &opts.login, false, "NOLOGIN")
-		case tokenTextEqual(p.tok, "CREATEDB"):
-			err = p.parseRoleBoolOpt(&opts.hasCreateDB, &opts.createDB, true, "CREATEDB")
-		case tokenTextEqual(p.tok, "NOCREATEDB"):
-			err = p.parseRoleBoolOpt(&opts.hasCreateDB, &opts.createDB, false, "NOCREATEDB")
-		case tokenTextEqual(p.tok, "CREATEROLE"):
-			err = p.parseRoleBoolOpt(&opts.hasCreateRole, &opts.createRole, true, "CREATEROLE")
-		case tokenTextEqual(p.tok, "NOCREATEROLE"):
-			err = p.parseRoleBoolOpt(&opts.hasCreateRole, &opts.createRole, false, "NOCREATEROLE")
-		case tokenTextEqual(p.tok, "INHERIT"):
-			err = p.parseRoleBoolOpt(&opts.hasInherit, &opts.inherit, true, "INHERIT")
-		case tokenTextEqual(p.tok, "NOINHERIT"):
-			err = p.parseRoleBoolOpt(&opts.hasInherit, &opts.inherit, false, "NOINHERIT")
-		case tokenTextEqual(p.tok, "BYPASSRLS"):
-			err = p.parseRoleBoolOpt(&opts.hasBypassRLS, &opts.bypassRLS, true, "BYPASSRLS")
-		case tokenTextEqual(p.tok, "NOBYPASSRLS"):
-			err = p.parseRoleBoolOpt(&opts.hasBypassRLS, &opts.bypassRLS, false, "NOBYPASSRLS")
-		case tokenTextEqual(p.tok, "REPLICATION"):
-			err = p.parseRoleBoolOpt(&opts.hasReplication, &opts.replication, true, "REPLICATION")
-		case tokenTextEqual(p.tok, "NOREPLICATION"):
-			err = p.parseRoleBoolOpt(&opts.hasReplication, &opts.replication, false, "NOREPLICATION")
 		case tokenTextEqual(p.tok, "CONNECTION"):
 			if opts.hasConnLimit {
 				return p.errHere("conflicting or redundant CONNECTION LIMIT option")
@@ -197,42 +203,31 @@ func (p *Parser) parseRoleValidUntil() (until string, isNull bool, err error) {
 }
 
 func (p *Parser) parseCreateRole(defaultLogin bool) error {
-	p.createRole = CreateRoleStmt{
-		Login:     defaultLogin,
-		Inherit:   true,
-		ConnLimit: -1,
-	}
+	p.createRole = CreateRoleStmt{Login: defaultLogin, Inherit: true, ConnLimit: -1}
 	p.advance() // ROLE or USER
 	exists, err := p.parseIfNotExists()
 	if err != nil {
 		return err
 	}
-	p.createRole.IfNotExists = exists
 	name, pos, err := p.parseRoleName("a role name", false)
 	if err != nil {
 		return err
 	}
-	p.createRole.Name, p.createRole.Pos = name, pos
-
-	opts := roleOptions{login: defaultLogin, inherit: true, connLimit: -1}
+	opts := roleOptions{connLimit: -1}
+	opts.val[roleOptLogin], opts.val[roleOptInherit] = defaultLogin, true
 	if err := p.parseRoleOptions(&opts, true, "unexpected option in CREATE ROLE"); err != nil {
 		return err
 	}
-	p.createRole.Superuser = opts.superuser
-	p.createRole.Login = opts.login
-	p.createRole.CreateDB = opts.createDB
-	p.createRole.CreateRole = opts.createRole
-	p.createRole.HasInherit = opts.hasInherit
-	p.createRole.Inherit = opts.inherit
-	p.createRole.BypassRLS = opts.bypassRLS
-	p.createRole.Replication = opts.replication
-	p.createRole.HasConnLimit = opts.hasConnLimit
-	p.createRole.ConnLimit = opts.connLimit
-	p.createRole.HasPassword = opts.hasPassword
-	p.createRole.Password = opts.password
-	p.createRole.PasswordNull = opts.passwordNull
-	p.createRole.HasValidUntil = opts.hasValidUntil && !opts.validNull
-	p.createRole.ValidUntil = opts.validUntil
+	p.createRole = CreateRoleStmt{
+		Name: name, Pos: pos, IfNotExists: exists,
+		Superuser: opts.val[roleOptSuperuser], Login: opts.val[roleOptLogin],
+		CreateDB: opts.val[roleOptCreateDB], CreateRole: opts.val[roleOptCreateRole],
+		HasInherit: opts.has[roleOptInherit], Inherit: opts.val[roleOptInherit],
+		BypassRLS: opts.val[roleOptBypassRLS], Replication: opts.val[roleOptReplication],
+		HasConnLimit: opts.hasConnLimit, ConnLimit: opts.connLimit,
+		HasPassword: opts.hasPassword, Password: opts.password, PasswordNull: opts.passwordNull,
+		HasValidUntil: opts.hasValidUntil && !opts.validNull, ValidUntil: opts.validUntil,
+	}
 	if len(opts.inRoles) > 0 {
 		p.createRole.InRoles = p.copyNames(opts.inRoles)
 	}
@@ -240,40 +235,28 @@ func (p *Parser) parseCreateRole(defaultLogin bool) error {
 }
 
 func (p *Parser) parseAlterRole() error {
-	p.alterRole = AlterRoleStmt{}
 	p.advance() // ROLE or USER
 	name, pos, err := p.parseRoleName("a role name", false)
 	if err != nil {
 		return err
 	}
-	p.alterRole.Name, p.alterRole.Pos = name, pos
-
 	var opts roleOptions
 	if err := p.parseRoleOptions(&opts, false, "unexpected option in ALTER ROLE"); err != nil {
 		return err
 	}
-	p.alterRole.HasSuperuser = opts.hasSuperuser
-	p.alterRole.Superuser = opts.superuser
-	p.alterRole.HasLogin = opts.hasLogin
-	p.alterRole.Login = opts.login
-	p.alterRole.HasCreateDB = opts.hasCreateDB
-	p.alterRole.CreateDB = opts.createDB
-	p.alterRole.HasCreateRole = opts.hasCreateRole
-	p.alterRole.CreateRole = opts.createRole
-	p.alterRole.HasInherit = opts.hasInherit
-	p.alterRole.Inherit = opts.inherit
-	p.alterRole.HasBypassRLS = opts.hasBypassRLS
-	p.alterRole.BypassRLS = opts.bypassRLS
-	p.alterRole.HasReplication = opts.hasReplication
-	p.alterRole.Replication = opts.replication
-	p.alterRole.HasConnLimit = opts.hasConnLimit
-	p.alterRole.ConnLimit = opts.connLimit
-	p.alterRole.HasPassword = opts.hasPassword
-	p.alterRole.Password = opts.password
-	p.alterRole.PasswordNull = opts.passwordNull
-	p.alterRole.HasValidUntil = opts.hasValidUntil
-	p.alterRole.ValidUntil = opts.validUntil
-	p.alterRole.ValidUntilNull = opts.validNull
+	p.alterRole = AlterRoleStmt{
+		Name: name, Pos: pos,
+		HasSuperuser: opts.has[roleOptSuperuser], Superuser: opts.val[roleOptSuperuser],
+		HasLogin: opts.has[roleOptLogin], Login: opts.val[roleOptLogin],
+		HasCreateDB: opts.has[roleOptCreateDB], CreateDB: opts.val[roleOptCreateDB],
+		HasCreateRole: opts.has[roleOptCreateRole], CreateRole: opts.val[roleOptCreateRole],
+		HasInherit: opts.has[roleOptInherit], Inherit: opts.val[roleOptInherit],
+		HasBypassRLS: opts.has[roleOptBypassRLS], BypassRLS: opts.val[roleOptBypassRLS],
+		HasReplication: opts.has[roleOptReplication], Replication: opts.val[roleOptReplication],
+		HasConnLimit: opts.hasConnLimit, ConnLimit: opts.connLimit,
+		HasPassword: opts.hasPassword, Password: opts.password, PasswordNull: opts.passwordNull,
+		HasValidUntil: opts.hasValidUntil, ValidUntil: opts.validUntil, ValidUntilNull: opts.validNull,
+	}
 	return p.expectEnd()
 }
 

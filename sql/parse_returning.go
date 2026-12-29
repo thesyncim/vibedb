@@ -83,8 +83,6 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int, update *Upd
 		return err
 	}
 	// PostgreSQL includes FROM/USING columns in an unqualified star.
-	// Preserve target-only star expansion. A joined star needs the full
-	// relation schema, including when there are no matches.
 	joined := false
 	if len(p.filterFrom) > 1 {
 		for i := range p.pending {

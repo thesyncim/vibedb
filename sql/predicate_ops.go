@@ -246,14 +246,33 @@ func (p *Parser) parseInExprListTail(
 	negated bool,
 	prefix []Operand,
 ) (*Expr, error) {
-	scalarCtx := scalarContextForPredicate(ctx)
-	var leftScalar *ScalarExpr
-	getLeftScalar := func() *ScalarExpr {
-		if leftScalar == nil {
-			leftScalar = p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
-		}
-		return leftScalar
+	return p.parseInItemLoop(scalarContextForPredicate(ctx), agg, path, nil, pos, operatorPos, negated, false, prefix)
+}
+
+func (p *Parser) parseScalarInTail(
+	scalarCtx scalarExprContext,
+	left *ScalarExpr,
+	pos int,
+	negated bool,
+) (*Expr, error) {
+	if err := p.expect(tokLParen, "'(' after IN"); err != nil {
+		return nil, err
 	}
+	if p.tok.kind == tokRParen {
+		return nil, p.errHere("IN () has no alternatives; an empty membership matches nothing, so the statement is a mistake rather than a filter")
+	}
+	return p.parseInItemLoop(scalarCtx, AggNone, nil, left, pos, 0, negated, true, nil)
+}
+
+func (p *Parser) parseInItemLoop(
+	scalarCtx scalarExprContext,
+	agg AggKind,
+	path *PathExpr,
+	leftScalar *ScalarExpr,
+	pos, operatorPos int,
+	negated, scalarOnly bool,
+	prefix []Operand,
+) (*Expr, error) {
 	base := len(p.kidStack)
 	count := 0
 	for _, op := range prefix {
@@ -270,35 +289,15 @@ func (p *Parser) parseInExprListTail(
 		}
 		cmp := p.exprs.one()
 		switch {
-		case item.Kind == ScalarPath && agg == AggNone:
-			*cmp = Expr{
-				Kind:      ExprCompare,
-				Op:        OpEq,
-				Column:    -1,
-				Path:      path,
-				RightPath: item.Path,
-				Value:     Operand{Pos: operatorPos},
-				Pos:       pos,
-			}
-		case item.Kind == ScalarLiteral:
-			*cmp = Expr{
-				Kind:   ExprCompare,
-				Op:     OpEq,
-				Agg:    agg,
-				Column: -1,
-				Path:   path,
-				Value:  item.Value,
-				Pos:    pos,
-			}
+		case !scalarOnly && item.Kind == ScalarPath && agg == AggNone:
+			*cmp = Expr{Kind: ExprCompare, Op: OpEq, Column: -1, Path: path, RightPath: item.Path, Value: Operand{Pos: operatorPos}, Pos: pos}
+		case !scalarOnly && item.Kind == ScalarLiteral:
+			*cmp = Expr{Kind: ExprCompare, Op: OpEq, Agg: agg, Column: -1, Path: path, Value: item.Value, Pos: pos}
 		default:
-			*cmp = Expr{
-				Kind:        ExprScalarCompare,
-				Op:          OpEq,
-				Column:      -1,
-				ScalarLeft:  getLeftScalar(),
-				ScalarRight: item,
-				Pos:         pos,
+			if leftScalar == nil {
+				leftScalar = p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
 			}
+			*cmp = Expr{Kind: ExprScalarCompare, Op: OpEq, Column: -1, ScalarLeft: leftScalar, ScalarRight: item, Pos: pos}
 		}
 		p.kidStack = append(p.kidStack, cmp)
 		count++
@@ -315,10 +314,8 @@ func (p *Parser) parseInExprListTail(
 		p.kidStack = p.kidStack[:base]
 		return nil, err
 	}
-	var out *Expr
-	if count == 1 {
-		out = p.kidStack[base]
-	} else {
+	out := p.kidStack[base]
+	if count > 1 {
 		out = p.newBoolean(ExprOr, base, pos)
 	}
 	p.kidStack = p.kidStack[:base]
@@ -389,53 +386,6 @@ func (p *Parser) parseBetweenTail(ctx scalarExprContext, agg AggKind, path *Path
 	return e, nil
 }
 
-func (p *Parser) parseScalarInTail(
-	scalarCtx scalarExprContext,
-	left *ScalarExpr,
-	pos int,
-	negated bool,
-) (*Expr, error) {
-	if err := p.expect(tokLParen, "'(' after IN"); err != nil {
-		return nil, err
-	}
-	if p.tok.kind == tokRParen {
-		return nil, p.errHere("IN () has no alternatives; an empty membership matches nothing, so the statement is a mistake rather than a filter")
-	}
-	base := len(p.kidStack)
-	count := 0
-	for {
-		item, err := p.parseScalarExpression(scalarCtx)
-		if err != nil {
-			p.kidStack = p.kidStack[:base]
-			return nil, err
-		}
-		cmp := p.exprs.one()
-		*cmp = Expr{Kind: ExprScalarCompare, Op: OpEq, Column: -1, ScalarLeft: left, ScalarRight: item, Pos: pos}
-		p.kidStack = append(p.kidStack, cmp)
-		count++
-		if count > maxClauseItems {
-			p.kidStack = p.kidStack[:base]
-			return nil, p.errfHere("an IN list may hold at most %d items", maxClauseItems)
-		}
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
-	}
-	if err := p.expect(tokRParen, "')' after IN list"); err != nil {
-		p.kidStack = p.kidStack[:base]
-		return nil, err
-	}
-	var out *Expr
-	if count == 1 {
-		out = p.kidStack[base]
-	} else {
-		out = p.newBoolean(ExprOr, base, pos)
-	}
-	p.kidStack = p.kidStack[:base]
-	return p.wrapNegated(out, pos, negated), nil
-}
-
 func (p *Parser) parseScalarBetweenTail(
 	scalarCtx scalarExprContext,
 	left *ScalarExpr,
@@ -480,10 +430,6 @@ func (p *Parser) wrapNegated(expr *Expr, pos int, negated bool) *Expr {
 }
 
 // parseContainsTail parses '@>' and its right-hand operand.
-// It accepts PostgreSQL single-quoted JSON literals ('{"a":1}' with optional
-// ::json/::jsonb cast), DATERANGE containment ('[2020-01-01,2021-01-01)'::daterange
-// and DATE '2018-06-15'), ARRAY[...] constant containment literals, '?'
-// placeholders, and the dialect's unquoted raw JSON literal form ({"a":1}).
 func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr, error) {
 	if agg != AggNone {
 		return nil, p.errHere("containment does not apply to an aggregate, whose result is a number")

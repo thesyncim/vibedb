@@ -2,33 +2,10 @@ package sql
 
 // The data-definition half of the abstract syntax tree: CREATE TABLE and
 // CREATE INDEX.
-//
-// # The type vocabulary is JSON's
-//
-// A column has a JSON type and, for a type PostgreSQL gives assignment rules,
-// the recorded SQL type (ColumnDef.SQLType). The JSON type is one of
-//
-//	NULL  BOOL  NUMBER  INTEGER  STRING  OBJECT  ARRAY
-//
-// INTEGER is the subset of NUMBER written without a fraction or an exponent. A
-// stored number is compared by exact decimal value (query/scalar.go), so
-// 9007199254740992 and 9007199254740993 stay distinct.
-//
-// The SQL type decides how a write assigns a value: the integer widths, the
-// date and time types, UUID, BYTEA, VECTOR(n), VARCHAR(n), CHAR(n), NUMERIC and
-// NUMERIC(p,s) convert and check it as PostgreSQL does. TEXT, VARCHAR without a
-// length and CLOB are plain STRING. Types with no mapping are refused by name:
-// BLOB, ENUM, RECORD, GEOMETRY, and the rest (see refusedTypeReason).
 
 // A JSONType is a set of JSON types one column may hold. The values are a bit
 // set so a column may accept several — which is how NULL is spelled: a column
 // that may be absent or null is its type OR'd with TypeNull.
-//
-// The bits are declared here rather than reused from the store's SchemaType
-// because a parser that depended on another package's constant values would be
-// depending on them numerically; the lowering maps them across explicitly, one
-// case per bit, so a renumbering on either side is a compile error rather than
-// a silently permuted schema.
 type JSONType uint16
 
 const (
@@ -115,30 +92,6 @@ var typeNames = [...]struct {
 }
 
 // A CreateTableStmt is one parsed CREATE TABLE.
-//
-// A table is a table. A CREATE TABLE with no column list makes a
-// table with no schema, which is the schemaless default and the shape most
-// documents want; a column list makes one whose stored documents are validated
-// against it on every write, by the schema the store already has.
-//
-// # PRIMARY KEY metadata and enforcement
-//
-// The declaration is parsed and validated in full. Lowering makes every key
-// path a required scalar schema field and returns the paths as metadata to the
-// storage adapter.
-//
-// This AST does not prescribe one physical encoding. The database/sql driver
-// owns that policy at its catalog boundary: it requires one path, derives a
-// canonical typed key from the document's value, and rejects a duplicate
-// INSERT. Other consumers may support the compound declaration the parser
-// carries, but must derive identity from those declared JSON values and choose
-// a stable encoding.
-//
-// This separation is deliberate: the parser reports the declaration and the
-// schema enforces its value domain; the adapter that maps a table onto storage
-// owns the physical-key codec.
-// TempTableOnCommit identifies the PostgreSQL ON COMMIT action for a
-// session-scoped temporary table.
 type TempTableOnCommit uint8
 
 const (
@@ -252,13 +205,6 @@ type TableOption struct {
 
 // A ColumnDef is one declared constraint: a path into the document and the JSON
 // types it may hold.
-//
-// It is a path rather than a name because documents nest, and the constraint
-// language should be able to say what the query language can say. "profile.tier
-// STRING" is a real constraint on a real document shape; refusing it would make
-// the schema describe only the top level of documents whose interesting parts
-// are never at the top level.
-// SerialKind identifies SMALLSERIAL, SERIAL, or BIGSERIAL shorthand column types.
 type SerialKind uint8
 
 const (
@@ -439,9 +385,6 @@ type AlterTableOp struct {
 }
 
 // An AlterTableStmt alters an existing table's schema or metadata.
-// Single-action top-level fields mirror Actions[0] so existing consumers
-// continue to work unchanged; multi-action ALTER TABLE statements populate
-// every sub-action in Actions in source order.
 type AlterTableStmt struct {
 	Action         AlterTableAction
 	Table          string
@@ -477,11 +420,6 @@ type IndexStorageParam struct {
 }
 
 // A CreateIndexStmt is one parsed CREATE [UNIQUE] INDEX.
-//
-// The indexed thing is a path, in the same path language everything else uses,
-// so an index on "profile.region" indexes what a WHERE on "profile.region"
-// reads. Several paths make a compound index, which the engine's exact index
-// already supports as an order-sensitive key.
 type CreateIndexStmt struct {
 	// Unique records UNIQUE. Its enforcement belongs to the catalog/storage
 	// adapter that creates the index; carrying it in the AST prevents a unique
@@ -541,4 +479,20 @@ func (s *CreateIndexStmt) CheckUnique(src string) error {
 		return newFeatureNotSupportedError(src, s.Pos, "access method "+s.Method+" does not support unique indexes")
 	}
 	return nil
+}
+
+// ClusterColumnSQLType is the SQL type a column has on a cluster table. A
+// cluster draws SERIAL and IDENTITY values from a 63-bit cluster ID
+// generator rather than a per-table sequence, so its auto-valued integer
+// columns are BIGINT whatever width they name (CockroachDB's
+// serial_normalization = rowid makes the same choice). Every other column
+// keeps its declared type.
+func ClusterColumnSQLType(col *ColumnDef) string {
+	if col.Serial != SerialNone {
+		return "BIGINT"
+	}
+	if col.Identity != IdentityNone && (col.SQLType == "SMALLINT" || col.SQLType == "INTEGER") {
+		return "BIGINT"
+	}
+	return col.SQLType
 }

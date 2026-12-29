@@ -531,77 +531,30 @@ func (p *Parser) validateHaving(grouped, hasAggregate bool) error {
 	if p.out.Having == nil {
 		return nil
 	}
-	if !grouped && !hasAggregate {
-		return p.bindHavingNoGroup(p.out.Having)
-	}
-	return p.bindHaving(p.out.Having)
+	return p.bindHavingMode(p.out.Having, grouped || hasAggregate)
 }
 
-func (p *Parser) bindHavingNoGroup(e *Expr) error {
+func (p *Parser) bindHavingMode(e *Expr, hasGroup bool) error {
 	if e.Subquery != nil || e.Kind == ExprExists {
 		return p.errAt(e.Pos, "subqueries are not supported in HAVING; put the uncorrelated condition in WHERE")
 	}
 	switch e.Kind {
 	case ExprAnd, ExprOr, ExprNot:
 		for _, kid := range e.Kids {
-			if err := p.bindHavingNoGroup(kid); err != nil {
+			if err := p.bindHavingMode(kid, hasGroup); err != nil {
 				return err
 			}
 		}
 		return nil
 	case ExprScalarCompare, ExprScalarIsNull, ExprScalarTruth:
-		for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
-			if path := p.firstUngroupedScalarPath(sc); path != nil {
-				return p.errfAt(path.Pos,
-					"column %q must appear in the GROUP BY clause or be used in an aggregate function",
-					p.ungroupedColumnName(path))
-			}
-		}
-		return nil
+		return p.checkHavingScalarsMode(e, hasGroup)
 	case ExprLike:
 		if e.ScalarLeft != nil || e.ScalarRight != nil {
-			for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
-				if path := p.firstUngroupedScalarPath(sc); path != nil {
-					return p.errfAt(path.Pos,
-						"column %q must appear in the GROUP BY clause or be used in an aggregate function",
-						p.ungroupedColumnName(path))
-				}
-			}
-			return nil
-		}
-	}
-	if e.Path != nil {
-		return p.errfAt(e.Pos,
-			"column %q must appear in the GROUP BY clause or be used in an aggregate function",
-			p.ungroupedColumnName(e.Path))
-	}
-	return nil
-}
-
-// bindHaving resolves a HAVING leaf to its selected output when available.
-// A missing aggregate or grouping key retains Column=-1 so the lowerer can
-// add that dependency to the same reduction without exposing another output.
-func (p *Parser) bindHaving(e *Expr) error {
-	if e.Subquery != nil || e.Kind == ExprExists {
-		return p.errAt(e.Pos, "subqueries are not supported in HAVING; put the uncorrelated condition in WHERE")
-	}
-	switch e.Kind {
-	case ExprAnd, ExprOr, ExprNot:
-		for _, kid := range e.Kids {
-			if err := p.bindHaving(kid); err != nil {
-				return err
-			}
-		}
-		return nil
-	case ExprScalarCompare, ExprScalarIsNull, ExprScalarTruth:
-		return p.checkHavingScalars(e)
-	case ExprLike:
-		if e.ScalarLeft != nil || e.ScalarRight != nil {
-			return p.checkHavingScalars(e)
+			return p.checkHavingScalarsMode(e, hasGroup)
 		}
 	case ExprArrayQuant:
-		if e.ScalarLeft != nil {
-			if err := p.checkHavingScalars(e); err != nil {
+		if hasGroup && e.ScalarLeft != nil {
+			if err := p.checkHavingScalarsMode(e, true); err != nil {
 				return err
 			}
 			if e.Path != nil && !p.isGroupKey(e.Path) {
@@ -611,6 +564,14 @@ func (p *Parser) bindHaving(e *Expr) error {
 			}
 			return nil
 		}
+	}
+	if !hasGroup {
+		if e.Path != nil {
+			return p.errfAt(e.Pos,
+				"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+				p.ungroupedColumnName(e.Path))
+		}
+		return nil
 	}
 	if e.Agg != AggNone {
 		e.Column = p.aggregateColumn(e.Agg, e.Path)
@@ -625,9 +586,14 @@ func (p *Parser) bindHaving(e *Expr) error {
 	return nil
 }
 
-func (p *Parser) checkHavingScalars(e *Expr) error {
+func (p *Parser) checkHavingScalarsMode(e *Expr, hasGroup bool) error {
 	for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
 		if path := p.firstUngroupedScalarPath(sc); path != nil {
+			if !hasGroup {
+				return p.errfAt(path.Pos,
+					"column %q must appear in the GROUP BY clause or be used in an aggregate function",
+					p.ungroupedColumnName(path))
+			}
 			return p.errfAt(path.Pos,
 				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
 				path.Spec())

@@ -52,33 +52,23 @@ func (p *Parser) hasWindowColumns() bool {
 	return false
 }
 
+var windowOnlyFuncs = [...]struct {
+	kw   keyword
+	kind WindowFunctionKind
+}{
+	{kwRowNumber, WindowRowNumber}, {kwRank, WindowRank}, {kwDenseRank, WindowDenseRank},
+	{kwNtile, WindowNTile}, {kwPercentRank, WindowPercentRank}, {kwCumeDist, WindowCumeDist},
+	{kwFirstValue, WindowFirstValue}, {kwLastValue, WindowLastValue}, {kwNthValue, WindowNthValue},
+	{kwLag, WindowLag}, {kwLead, WindowLead},
+}
+
 func windowOnlyFunctionOf(kw keyword) (WindowFunctionKind, bool) {
-	switch kw {
-	case kwRowNumber:
-		return WindowRowNumber, true
-	case kwRank:
-		return WindowRank, true
-	case kwDenseRank:
-		return WindowDenseRank, true
-	case kwNtile:
-		return WindowNTile, true
-	case kwPercentRank:
-		return WindowPercentRank, true
-	case kwCumeDist:
-		return WindowCumeDist, true
-	case kwFirstValue:
-		return WindowFirstValue, true
-	case kwLastValue:
-		return WindowLastValue, true
-	case kwNthValue:
-		return WindowNthValue, true
-	case kwLag:
-		return WindowLag, true
-	case kwLead:
-		return WindowLead, true
-	default:
-		return 0, false
+	for _, entry := range windowOnlyFuncs {
+		if entry.kw == kw {
+			return entry.kind, true
+		}
 	}
+	return 0, false
 }
 
 func windowAggregateKind(agg AggKind) WindowFunctionKind {
@@ -601,30 +591,7 @@ func (p *Parser) parseWindowFrame(unit WindowFrameUnit) (WindowFrame, error) {
 	frame := WindowFrame{Unit: unit, Pos: p.tok.pos, Explicit: true}
 	unitName := windowFrameUnitName(unit)
 	p.advance() // ROWS, GROUPS, or RANGE
-	if p.acceptKeyword(kwBetween) {
-		start, err := p.parseWindowFrameBound(unit)
-		if err != nil {
-			return frame, err
-		}
-		if start.Kind == WindowUnboundedFollowing {
-			return frame, p.errfAt(start.Pos, "a %s frame cannot start at UNBOUNDED FOLLOWING", unitName)
-		}
-		if err := p.expectKeyword(kwAnd, "AND between window frame bounds"); err != nil {
-			return frame, err
-		}
-		end, err := p.parseWindowFrameBound(unit)
-		if err != nil {
-			return frame, err
-		}
-		if end.Kind == WindowUnboundedPreceding {
-			return frame, p.errfAt(end.Pos, "a %s frame cannot end at UNBOUNDED PRECEDING", unitName)
-		}
-		frame.Start, frame.End = start, end
-		if err := p.parseWindowFrameExclusion(&frame); err != nil {
-			return frame, err
-		}
-		return frame, p.validateStaticWindowFrame(frame)
-	}
+	isBetween := p.acceptKeyword(kwBetween)
 	start, err := p.parseWindowFrameBound(unit)
 	if err != nil {
 		return frame, err
@@ -632,8 +599,19 @@ func (p *Parser) parseWindowFrame(unit WindowFrameUnit) (WindowFrame, error) {
 	if start.Kind == WindowUnboundedFollowing {
 		return frame, p.errfAt(start.Pos, "a %s frame cannot start at UNBOUNDED FOLLOWING", unitName)
 	}
-	frame.Start = start
-	frame.End = WindowFrameBound{Kind: WindowCurrentRow, Pos: start.Pos}
+	end := WindowFrameBound{Kind: WindowCurrentRow, Pos: start.Pos}
+	if isBetween {
+		if err := p.expectKeyword(kwAnd, "AND between window frame bounds"); err != nil {
+			return frame, err
+		}
+		if end, err = p.parseWindowFrameBound(unit); err != nil {
+			return frame, err
+		}
+		if end.Kind == WindowUnboundedPreceding {
+			return frame, p.errfAt(end.Pos, "a %s frame cannot end at UNBOUNDED PRECEDING", unitName)
+		}
+	}
+	frame.Start, frame.End = start, end
 	if err := p.parseWindowFrameExclusion(&frame); err != nil {
 		return frame, err
 	}
@@ -815,11 +793,7 @@ func (p *Parser) validateStaticWindowFrame(frame WindowFrame) error {
 	}
 	left, _ := strconv.ParseInt(frame.Start.Offset.Text, 10, 64)
 	right, _ := strconv.ParseInt(frame.End.Offset.Text, 10, 64)
-	if frame.Start.Kind == WindowPreceding {
-		if left < right {
-			return p.errfAt(frame.End.Pos, "a %s frame end cannot precede its start", unitName)
-		}
-	} else if left > right {
+	if (frame.Start.Kind == WindowPreceding && left < right) || (frame.Start.Kind != WindowPreceding && left > right) {
 		return p.errfAt(frame.End.Pos, "a %s frame end cannot precede its start", unitName)
 	}
 	return nil

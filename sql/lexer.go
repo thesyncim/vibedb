@@ -10,16 +10,8 @@ import (
 // root module has no third-party dependencies, and regexp would put a compiled
 // automaton plus a per-match allocation on a path whose contract is zero
 // steady-state allocation.
-//
-// Every path through next either consumes at least one byte or returns tokEOF
-// or tokError. That invariant is what makes the fuzz target's "never hangs"
-// property structural rather than empirical: no input can leave the scanner in
-// place, so the parser's token loops always terminate.
 
 // A lexer scans src left to right. pos is the offset of the next unlexed byte.
-// After next returns a token, pos sits exactly one byte past that token's last
-// byte — the invariant the '@>' needle scan depends on, since it reads raw JSON
-// straight out of the source starting from pos.
 type lexer struct {
 	src            string
 	pos            int
@@ -444,35 +436,22 @@ func (lx *lexer) lexQuoted(quote byte, kind tokenKind) token {
 	lx.pos++ // opening quote
 	body := lx.pos
 	escaped := false
-	if lx.cancel == nil {
-		for lx.pos < len(lx.src) {
+	for lx.pos < len(lx.src) {
+		if lx.cancel == nil {
 			j := strings.IndexByte(lx.src[lx.pos:], quote)
 			if j < 0 {
 				lx.pos = len(lx.src)
 				break
 			}
 			lx.pos += j
-			if lx.pos+1 < len(lx.src) && lx.src[lx.pos+1] == quote {
-				escaped = true
-				lx.pos += 2
+		} else {
+			if lx.cancelAtByte() {
+				return lx.canceledToken()
+			}
+			if lx.src[lx.pos] != quote {
+				lx.pos++
 				continue
 			}
-			text := lx.src[body:lx.pos]
-			lx.pos++ // closing quote
-			return token{kind: kind, text: text, pos: start, esc: escaped}
-		}
-		if quote == '\'' {
-			return errorToken(start, "unterminated string literal")
-		}
-		return errorToken(start, "unterminated quoted identifier")
-	}
-	for lx.pos < len(lx.src) {
-		if lx.cancelAtByte() {
-			return lx.canceledToken()
-		}
-		if lx.src[lx.pos] != quote {
-			lx.pos++
-			continue
 		}
 		if lx.pos+1 < len(lx.src) && lx.src[lx.pos+1] == quote {
 			escaped = true
@@ -491,12 +470,6 @@ func (lx *lexer) lexQuoted(quote byte, kind tokenKind) token {
 
 // lexNumber scans a numeric literal and holds it to JSON's number grammar
 // rather than SQL's looser one.
-//
-// The narrower grammar is the right one because the literal is destined for the
-// engine's exact-decimal literal space, which validates its spelling as JSON.
-// Accepting "007" or "1." here would produce a statement that parses and then
-// fails when it is lowered — exactly the split-brain rejection this package
-// exists to avoid.
 func (lx *lexer) lexNumber() token {
 	start := lx.pos
 	lx.accept('-')

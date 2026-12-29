@@ -25,12 +25,6 @@ var (
 // ESCAPE e` means exactly `x ~ similar_to_escape(p, e)`. hasEscape false means
 // no ESCAPE clause, which selects the default escape character, a backslash;
 // an empty escape disables escaping.
-//
-// The translation follows PostgreSQL's similar_escape_internal: % becomes .*,
-// _ becomes ., ( opens a non-capturing group, \ . ^ $ are taken literally,
-// bracket expressions pass through with their own rules, an escaped character
-// is literal, and escape-double-quote separators split the pattern into the
-// three parts SUBSTRING ... SIMILAR uses.
 func SimilarToRegex(pattern, escape string, hasEscape bool) (string, error) {
 	out, err := AppendSimilarToRegex(make([]byte, 0, len(pattern)+16), pattern, escape, hasEscape)
 	if err != nil {
@@ -115,10 +109,6 @@ func AppendSimilarToRegex(dst []byte, pattern, escape string, hasEscape bool) ([
 }
 
 // parseSimilarToPattern parses "TO pattern [ESCAPE escape]" after SIMILAR.
-// Both operands are general expressions, as in PostgreSQL. When both are
-// string constants the pattern is translated once here and literal is true;
-// otherwise the result is a similar_to_escape(pattern[, escape]) call that
-// translates each row's pattern at run time.
 func (p *Parser) parseSimilarToPattern(ctx scalarExprContext) (regex *ScalarExpr, literal bool, err error) {
 	if !tokenTextEqual(p.tok, "TO") {
 		return nil, false, p.errHere("expected TO after SIMILAR")

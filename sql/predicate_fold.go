@@ -15,10 +15,8 @@ import (
 func (p *Parser) compareWithScalarRight(
 	op CmpOp, agg AggKind, path *PathExpr, right *ScalarExpr, operatorPos, pos int,
 ) *Expr {
-	e := p.exprs.one()
 	if value, ok := right.directTypedConstantOperand(); ok {
-		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: value, Pos: pos}
-		return e
+		return p.newPathCompareExpr(op, agg, path, value, pos)
 	}
 	// 'x'::text is the string itself: a text-domain cast applied directly to
 	// a string literal converts nothing; for ordered/equality comparison
@@ -40,17 +38,9 @@ func (p *Parser) compareWithScalarRight(
 				}
 			}
 		}
-		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: val, Pos: pos}
-		return e
+		return p.newPathCompareExpr(op, agg, path, val, pos)
 	}
-	*e = Expr{
-		Kind: ExprScalarCompare, Op: op, Column: -1,
-		ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
-		ScalarRight: right,
-		Value:       Operand{Pos: operatorPos},
-		Pos:         pos,
-	}
-	return e
+	return p.newScalarCompareExpr(op, agg, path, right, operatorPos, pos)
 }
 
 // lowerConstantPathComparison keeps typed constants and reversed numeric
@@ -258,15 +248,6 @@ func rewriteLikeEscapeToBackslash(pattern, esc string) string {
 }
 
 // parseOperand parses a comparison right-hand side: a literal or a placeholder.
-//
-// NULL is rejected rather than accepted as a literal, and the reason is the
-// deepest semantic difference between this dialect and SQL. In SQL `x = NULL`
-// is UNKNOWN, never true, so writing it is always a mistake; in the engine a
-// null cell satisfies no comparison at all, so the same expression is always
-// false. Both readings make the expression useless, and both make IS NULL the
-// thing the author meant, so refusing it costs nothing and removes the one
-// spelling whose meaning would depend on which of the two semantics a reader
-// had in mind.
 func (p *Parser) parseOperand() (Operand, error) {
 	pos := p.tok.pos
 	if target, supported, known := scalarTypedStringHead(p.tok); known {
@@ -428,4 +409,28 @@ func appendJSONQuoted(dst []byte, s string) []byte {
 		dst = append(dst, s[start:]...)
 	}
 	return append(dst, '"')
+}
+
+// BooleanPredicateConstant recognizes an authored Boolean literal beneath NOT.
+func BooleanPredicateConstant(expression *Expr) (value bool, known bool) {
+	negated := false
+	for expression != nil {
+		negated = negated != expression.Negated
+		switch expression.Kind {
+		case ExprConstant:
+			if expression.Value.Kind != OperandBool {
+				return false, false
+			}
+			return expression.Value.Bool != negated, true
+		case ExprNot:
+			if len(expression.Kids) != 1 {
+				return false, false
+			}
+			negated = !negated
+			expression = expression.Kids[0]
+		default:
+			return false, false
+		}
+	}
+	return false, false
 }

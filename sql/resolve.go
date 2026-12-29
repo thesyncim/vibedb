@@ -7,25 +7,8 @@ import (
 
 // Path resolution and the semantic checks that keep an accepted statement
 // executable.
-//
-// Everything here runs after the whole statement has been read, for one
-// structural reason: the SELECT list is written before FROM, and a JOIN may
-// declare a range variable later still, so no path can be bound to a source at
-// the point it is parsed. Deferring all of them to one pass means a path in
-// SELECT is resolved by exactly the same rule as a path in HAVING, rather than
-// by whatever happened to be known when it was read.
 
 // ColumnResolver supplies declared table columns during statement parsing.
-// AppendTableColumns appends the flat declaration in ordinal order or leaves
-// dst unchanged for an unknown, schemaless or nested table. Implementations
-// must not retain parser buffers or consult the contents of individual rows.
-//
-// LookupColumn answers whether a relation binds names strictly and, if so,
-// whether it declares a top-level column. A relation whose declaration is
-// flat (every column a top-level field) is relational: a name it does not
-// declare is an undefined column, as in PostgreSQL. An unknown, schemaless or
-// nested-declaration relation is a JSON document relation and answers
-// [ColumnUnchecked], so any field name binds to it.
 type ColumnResolver interface {
 	AppendTableColumns(context.Context, []string, string) ([]string, error)
 	LookupColumn(ctx context.Context, table, column string) (ColumnDeclaration, error)
@@ -111,8 +94,6 @@ func (p *Parser) declaredPath(name string, pos int) *PathExpr {
 // Both * and alias.* expand on one declared table. A multi-table SELECT *
 // also expands when every FROM item is a declared table, coalescing JOIN ...
 // USING columns once ahead of the remaining columns in PostgreSQL order.
-// The explicit "$doc" path carries its own alias, so it remains one complete
-// document.
 func (p *Parser) canExpandDeclaredMultiStar(sel *SelectStmt) (bool, error) {
 	if p.binding.catalog == nil || sel == nil || len(sel.Columns) != 1 || len(sel.From) <= 1 || sel.Set != nil {
 		return false, nil
@@ -269,27 +250,6 @@ func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 }
 
 // resolvePaths binds every parsed path to a range variable.
-//
-// The rule is stated once here and in the package documentation, because it is
-// the one place this dialect makes a decision SQL does not have to: SQL knows
-// its tables' columns, so `u.address` is unambiguous, while a schemaless
-// document may itself contain a field called `u`. With no catalog, binding uses the
-// following rules:
-//
-//   - A leading identifier immediately followed by '.' is a range variable if
-//     the statement declares one by that name; the rest of the chain is then
-//     the path into that source's documents.
-//   - Otherwise the whole chain, leading identifier included, is a path into
-//     the statement's only source. A statement with more than one source has
-//     no "only source", so an unqualified path there is rejected rather than
-//     guessed at.
-//
-// The rule gives range variables priority over top-level fields of the same
-// name, which is the only choice that keeps `u.city` meaning what a join author
-// expects. The field a range variable shadows is still addressable, and by the
-// same rule: qualify it. In a source aliased `u`, the field `u` is `u.u`, and
-// its member `city` is `u.u.city`. Nothing becomes unreachable, so the priority
-// costs a longer spelling in a rare case rather than expressiveness.
 func (p *Parser) resolvePaths() error {
 	for i := range p.pending {
 		entry := &p.pending[i]
@@ -767,15 +727,6 @@ func (p *Parser) noteLateralForwardCandidate(path *PathExpr, alias string) {
 
 // usingColumnSource resolves the one unqualified column JOIN ... USING adds to
 // the joined row.
-//
-// SQL defines that column as COALESCE(left.key, right.key). MergedUsing records
-// the exact join-stage output carrying that value; Source remains the
-// accumulated-left binding for consumers that only need name resolution.
-// RIGHT and FULL therefore need no AST source rewrite, and repeated USING in a
-// chain can feed the prior synthetic merge into the next one.
-//
-// Only each exact, simple name in the USING list is merged. Qualified spellings
-// continue to address their relation's own key.
 func (p *Parser) usingColumnSource(path *PathExpr) (source, merged int, ok bool) {
 	if len(path.Segments) != 1 || path.Segments[0].IsIndex {
 		return 0, 0, false

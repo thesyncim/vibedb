@@ -3,14 +3,6 @@ package sql
 import "unicode/utf8"
 
 // maxExprDepth bounds predicate nesting.
-//
-// It exists for one reason: the predicate grammar is parsed by recursive
-// descent, so "((((((..." in the input is recursion in the parser, and an
-// unbounded input is an unbounded stack. A stack overflow is not a recoverable
-// Go panic — it kills the process — so a driver that parsed attacker-supplied
-// SQL without this bound would have a remote crash, and the package's fuzz
-// target would find it in seconds. Sixty-four is far past any hand-written
-// predicate and far short of the goroutine stack limit.
 const maxExprDepth = 64
 
 // maxSubqueryDepth bounds recursive child Parser calls. Predicate parentheses
@@ -19,8 +11,6 @@ const maxExprDepth = 64
 const maxSubqueryDepth = 32
 
 // maxSetExpressionDepth bounds authored parenthesized query expressions.
-// Unlike predicate parentheses, every level owns semantic scope and must be
-// retained as a group node, so this has its own recursion bound.
 const maxSetExpressionDepth = 64
 
 // maxParams bounds the placeholders in one statement, so a pathological input
@@ -30,15 +20,6 @@ const maxParams = 1 << 16
 
 // maxClauseItems bounds the entries in a comma-separated clause: the select
 // list, the range variables, the grouping keys, and the sort keys.
-//
-// The bound exists because the checks that follow parsing compare those lists
-// against each other — every projection against every grouping key, every sort
-// key against every projection — and those comparisons are quadratic. The
-// quadratic is the right implementation for a list of a handful of entries,
-// where a hash would cost more to build than it saves, but it means a
-// multi-megabyte select list would spend minutes in validation. One bound turns
-// that into a constant ceiling of about a million comparisons, and a thousand
-// entries in any one clause is already far past a statement anybody writes.
 const maxClauseItems = 1024
 
 // maxInsertRows bounds the number of row tuples in a single INSERT ... VALUES
@@ -55,25 +36,6 @@ const maxStatementBytes = 16 << 20
 
 // A Parser parses SQL statements with reusable storage. Its zero value is ready
 // to use. It is single-consumer and not safe for concurrent use.
-//
-// A statement parsed into dst borrows the Parser's storage and is valid only
-// until that Parser's next Parse. This is the same borrowed-lifetime rule
-// query's prepared-statement compiler, Result, and Workspace already carry,
-// for the same reason:
-// the storage that makes the steady state allocation-free is the storage the
-// previous answer is still pointing at. A caller that keeps several statements
-// alive at once gives each its own Parser, or uses the package-level [Parse],
-// which owns everything it returns.
-//
-// A parsed statement never points into the source text. Every identifier, key,
-// literal, and containment needle is copied into the Parser's own storage, so
-// the caller may reuse or free src as soon as Parse returns. The copy is also
-// what stops one three-byte field name from pinning a ten-kilobyte statement
-// for the life of a prepared plan.
-//
-// A first parse cannot be literally allocation-free — the tree has to come from
-// somewhere. The contract is zero steady-state allocation: after one warm-up
-// parse of comparable shape, every later parse refills the same chunks.
 type Parser struct {
 	lx    lexer
 	tok   token
@@ -209,13 +171,6 @@ func (p *Parser) correlationState() *correlationParserState {
 
 // A pendingPath is a path whose leading identifier has been read but not yet
 // decided to be a range variable or a field.
-//
-// The decision cannot be made where the path is parsed, because the SELECT list
-// precedes FROM and a JOIN may declare a range variable later still. Recording
-// the two facts resolution needs — whether the head was followed by a '.', and
-// whether the path ended in '*' — and settling every path in one pass at the
-// end is what keeps the rule uniform: a path in SELECT resolves by exactly the
-// same rule as a path in HAVING, rather than by whatever was known at the time.
 type pendingPath struct {
 	path     *PathExpr
 	eligible bool // the head identifier was immediately followed by '.'
@@ -250,8 +205,6 @@ func (p *Parser) Parse(dst *SelectStmt, src string) error {
 }
 
 // parseSelectText is Parse with the lexical context a nested SELECT inherits.
-// Keeping the context explicit prevents a child Parser retained for warm reuse
-// from leaking an old parent's CTE scope into a later parse.
 func (p *Parser) parseSelectText(
 	dst *SelectStmt,
 	src string,
@@ -294,9 +247,6 @@ func (p *Parser) parseSelectText(
 }
 
 // SetCancellationCheck installs an optional cooperative cancellation hook.
-// The parser calls check at bounded byte and token intervals and returns its
-// error unchanged. Passing nil restores the allocation-free ordinary path.
-// The hook remains installed across Parse calls and is cleared by Release.
 func (p *Parser) SetCancellationCheck(check func() error) {
 	if p != nil {
 		p.cancel = check
@@ -316,10 +266,6 @@ func (p *Parser) SetCancellationCheck(check func() error) {
 // than in adapters: identifiers and string literals are copied into the AST,
 // and a public parser must never manufacture an invalid Go string merely
 // because its caller did not come through pgwire or database/sql.
-//
-// utf8.ValidString is allocation-free and has a fast ASCII path. The second
-// walk happens only for rejected input, to put the ParseError on the first
-// malformed byte.
 func validateStatementText(src string, check func() error) error {
 	if check != nil {
 		if err := check(); err != nil {
@@ -777,9 +723,6 @@ func (p *Parser) parseStatement() error {
 
 // validateSourceIndependentColumns keeps a FROM-less SELECT deliberately
 // narrow: it is a one-row scalar relation, not an implicit document source.
-// Literals, parameters, and scalar expressions composed solely from them can
-// use the ordinary scalar runtime. Paths, wildcards, aggregates, and windows
-// need source or reduction semantics and remain positioned refusals.
 func (p *Parser) validateSourceIndependentColumns() error {
 	for i := range p.out.Columns {
 		column := &p.out.Columns[i]

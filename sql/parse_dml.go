@@ -1,20 +1,6 @@
 package sql
 
 // Parsing INSERT, UPDATE, and DELETE.
-//
-// The whole file rests on one structural choice, stated once here: an UPDATE's
-// or a DELETE's row selection is parsed into a real [SelectStmt], with a
-// synthetic COUNT(*) select list, the statement's table as its single
-// range variable, and the statement's WHERE as its filter. Nothing here parses
-// a predicate; parseExpr does, exactly as it does for SELECT, and resolvePaths
-// and validate then run over the result unchanged.
-//
-// The payoff is not code reuse — the predicate grammar is a few hundred lines
-// and duplicating it would have been cheap. It is that "DELETE removes exactly
-// the documents SELECT returns" stops being a property somebody has to test for
-// and becomes a property of the representation: there is one predicate parser,
-// one path resolver, and downstream one lowering, so the two cannot disagree
-// about a null, a missing path, or a NOT over either.
 
 // ParseStatement parses one statement of any supported kind into dst, reusing
 // p's storage. See [Parser] for the lifetime dst and everything reachable from
@@ -109,20 +95,54 @@ func WriteTarget(src string) (string, error) {
 }
 
 // KindOf reports which sort of statement src begins with, without parsing it.
-//
-// It lexes exactly one token and allocates nothing, which is what makes it
-// usable as a routing decision on a driver's prepare path: database/sql needs
-// to know whether a statement returns rows before it decides which of its own
-// two entry points to build. An unrecognized leading word answers KindSelect,
-// so a malformed statement is reported by the parser with a position rather
-// than by a classifier that has no message worth giving.
+func kindForObject(tok token, table []struct {
+	word string
+	kind Kind
+}) (Kind, bool) {
+	if tok.kind != tokIdent {
+		return KindSelect, false
+	}
+	for _, entry := range table {
+		if equalFoldASCII(tok.text, entry.word) {
+			return entry.kind, true
+		}
+	}
+	return KindSelect, false
+}
+
+var (
+	createKinds = []struct {
+		word string
+		kind Kind
+	}{
+		{"SEQUENCE", KindCreateSequence}, {"ROLE", KindCreateRole}, {"USER", KindCreateRole},
+		{"EXTENSION", KindCreateExtension}, {"TRIGGER", KindCreateTrigger},
+		{"FUNCTION", KindCreateFunction}, {"PROCEDURE", KindCreateProcedure},
+		{"PROPERTY", KindCreatePropertyGraph},
+	}
+	alterKinds = []struct {
+		word string
+		kind Kind
+	}{
+		{"SEQUENCE", KindAlterSequence}, {"ROLE", KindAlterRole}, {"USER", KindAlterRole},
+		{"FUNCTION", KindAlterOwner}, {"VIEW", KindAlterOwner}, {"MATERIALIZED", KindAlterOwner},
+	}
+	dropKinds = []struct {
+		word string
+		kind Kind
+	}{
+		{"INDEX", KindDropIndex}, {"SEQUENCE", KindDropSequence}, {"ROLE", KindDropRole},
+		{"USER", KindDropRole}, {"EXTENSION", KindDropExtension}, {"TRIGGER", KindDropTrigger},
+		{"FUNCTION", KindDropFunction}, {"PROCEDURE", KindDropProcedure},
+		{"PROPERTY", KindDropPropertyGraph},
+	}
+)
+
 func KindOf(src string) Kind {
 	lx := lexer{src: src}
 	switch tok := lx.next(); {
 	case tok.kind != tokIdent:
 		return KindSelect
-	case tokenTextEqual(tok, "CALL"):
-		return KindCall
 	case tok.kw == kwInsert:
 		return KindInsert
 	case tok.kw == kwUpdate:
@@ -131,89 +151,6 @@ func KindOf(src string) Kind {
 		return KindDelete
 	case tok.kw == kwDo:
 		return KindDo
-	case tokenTextEqual(tok, "MERGE"):
-		return KindMerge
-	case tok.kw == kwCreate:
-		if next := lx.next(); next.kind == tokIdent {
-			if tokenTextEqual(next, "SEQUENCE") {
-				return KindCreateSequence
-			}
-			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
-				return KindCreateRole
-			}
-			if tokenTextEqual(next, "EXTENSION") {
-				return KindCreateExtension
-			}
-			if tokenTextEqual(next, "TRIGGER") {
-				return KindCreateTrigger
-			}
-			if tokenTextEqual(next, "FUNCTION") {
-				return KindCreateFunction
-			} else if tokenTextEqual(next, "PROCEDURE") {
-				return KindCreateProcedure
-			}
-			if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "GLOBAL") {
-				next = lx.next()
-			}
-			if tokenTextEqual(next, "TEMP") || tokenTextEqual(next, "TEMPORARY") {
-				next = lx.next()
-			}
-			if tokenTextEqual(next, "PROPERTY") {
-				return KindCreatePropertyGraph
-			}
-			if next.kw == kwOr {
-				if rep := lx.next(); tokenTextEqual(rep, "REPLACE") {
-					if obj := lx.next(); tokenTextEqual(obj, "FUNCTION") {
-						return KindCreateFunction
-					} else if tokenTextEqual(obj, "PROCEDURE") {
-						return KindCreateProcedure
-					} else if tokenTextEqual(obj, "TRIGGER") {
-						return KindCreateTrigger
-					}
-				}
-			}
-		}
-		return KindCreateTable
-	case tokenTextEqual(tok, "ALTER"):
-		if next := lx.next(); next.kind == tokIdent {
-			if tokenTextEqual(next, "SEQUENCE") {
-				return KindAlterSequence
-			}
-			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
-				return KindAlterRole
-			}
-			if tokenTextEqual(next, "FUNCTION") || next.kw == kwView || next.kw == kwMaterialized {
-				return KindAlterOwner
-			}
-		}
-		return KindAlterTable
-	case tok.kw == kwDrop:
-		if next := lx.next(); next.kind == tokIdent {
-			if next.kw == kwIndex {
-				return KindDropIndex
-			}
-			if tokenTextEqual(next, "SEQUENCE") {
-				return KindDropSequence
-			}
-			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
-				return KindDropRole
-			}
-			if tokenTextEqual(next, "EXTENSION") {
-				return KindDropExtension
-			}
-			if tokenTextEqual(next, "TRIGGER") {
-				return KindDropTrigger
-			}
-			if tokenTextEqual(next, "FUNCTION") {
-				return KindDropFunction
-			} else if tokenTextEqual(next, "PROCEDURE") {
-				return KindDropProcedure
-			}
-			if tokenTextEqual(next, "PROPERTY") {
-				return KindDropPropertyGraph
-			}
-		}
-		return KindDropTable
 	case tok.kw == kwTruncate:
 		return KindTruncate
 	case tok.kw == kwSavepoint:
@@ -222,14 +159,39 @@ func KindOf(src string) Kind {
 		return KindReleaseSavepoint
 	case tok.kw == kwRollback:
 		return KindRollbackToSavepoint
-	case tokenTextEqual(tok, "REFRESH"):
-		return KindRefreshMaterializedView
 	case tok.kw == kwAnalyze || tokenTextEqual(tok, "ANALYSE"):
 		return KindAnalyze
-	case tokenTextEqual(tok, "GRANT"):
-		return KindGrant
-	case tokenTextEqual(tok, "REVOKE"):
-		return KindRevoke
+	case tok.kw == kwCreate:
+		next := lx.next()
+		if k, ok := kindForObject(next, createKinds); ok {
+			return k
+		}
+		if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "GLOBAL") {
+			next = lx.next()
+		}
+		if tokenTextEqual(next, "TEMP") || tokenTextEqual(next, "TEMPORARY") {
+			next = lx.next()
+		}
+		if tokenTextEqual(next, "PROPERTY") {
+			return KindCreatePropertyGraph
+		}
+		if next.kw == kwOr && tokenTextEqual(lx.next(), "REPLACE") {
+			obj := lx.next()
+			if k, ok := kindForObject(obj, createKinds[4:7]); ok {
+				return k
+			}
+		}
+		return KindCreateTable
+	case tok.kw == kwAlter:
+		if k, ok := kindForObject(lx.next(), alterKinds); ok {
+			return k
+		}
+		return KindAlterTable
+	case tok.kw == kwDrop:
+		if k, ok := kindForObject(lx.next(), dropKinds); ok {
+			return k
+		}
+		return KindDropTable
 	case tok.kw == kwSet:
 		next := lx.next()
 		if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "SESSION") {
@@ -239,6 +201,16 @@ func KindOf(src string) Kind {
 			return KindSetConfig
 		}
 		return KindSetRole
+	case tokenTextEqual(tok, "CALL"):
+		return KindCall
+	case tokenTextEqual(tok, "MERGE"):
+		return KindMerge
+	case tokenTextEqual(tok, "REFRESH"):
+		return KindRefreshMaterializedView
+	case tokenTextEqual(tok, "GRANT"):
+		return KindGrant
+	case tokenTextEqual(tok, "REVOKE"):
+		return KindRevoke
 	case tokenTextEqual(tok, "RESET"):
 		if next := lx.next(); next.kind == tokIdent && (isSupportedConfigNamespace(next.text) || isSupportedSessionGUC(next.text) || tokenTextEqual(next, "ALL")) {
 			return KindSetConfig
@@ -489,19 +461,6 @@ func (p *Parser) parseMutationTargetAlias(allowBare bool) (string, int, error) {
 
 // rejectAlias refuses a range variable after a single-table statement's
 // table.
-//
-// It is refused rather than accepted and ignored. `UPDATE users u SET ...`
-// reads as if u were usable to qualify paths, and a single-table statement
-// has nothing for a range variable to disambiguate, so accepting the alias
-// would only create a name whose only effect is to be silently unnecessary.
-//
-// A word that resolved to any keyword is not a candidate alias, reserved or
-// not. The clause keywords that can follow a table name here — RETURNING,
-// ON, PRIMARY — are deliberately unreserved so they stay usable as field names,
-// and treating one as an alias would answer "a table alias has nothing to
-// qualify" to an author who wrote no alias at all. It is also why this is a
-// separate step: CREATE TABLE ... AS has its own answer, and reaching this one
-// first would give it the wrong message.
 func (p *Parser) rejectAlias() error {
 	// kwScore counts as a nameable word here for the same reason it does in
 	// predicate comparison operands: a bare score is a field or alias name,
@@ -515,12 +474,6 @@ func (p *Parser) rejectAlias() error {
 // beginFilter prepares p.out as the SELECT this statement's row selection is
 // defined to be: one COUNT(*) column, the named table as the only range
 // variable, and, once parsed, the statement's own WHERE.
-//
-// The COUNT(*) is not decoration. The plan compiler requires at least one
-// output column, and COUNT(*) is the only column that reads no path at all, so
-// the filter plan extracts exactly the columns WHERE names and nothing else —
-// which is what makes the DML scan cost the predicate's cost rather than the
-// predicate's plus a projection nobody reads.
 func (p *Parser) beginFilter(name string, pos int) {
 	p.beginMutationFilter(name, "", pos)
 }
@@ -750,5 +703,58 @@ func (p *Parser) parseDMLJoinTables() error {
 			return nil
 		}
 		p.advance()
+	}
+}
+
+// DoStmt carries a quoted anonymous PL/pgSQL block. The driver compiles the
+// source during preparation. Anonymous blocks take no parameters.
+type DoStmt struct {
+	Source string
+	Pos    int
+}
+
+type unknownDoLanguage struct{ *ParseError }
+
+func (*unknownDoLanguage) SQLState() string { return "42704" }
+func (e *unknownDoLanguage) Unwrap() error  { return e.ParseError }
+
+func (p *Parser) parseDo(dst *Statement) error {
+	p.advance() // DO
+	var body, language bool
+	for {
+		switch {
+		case tokenTextEqual(p.tok, "LANGUAGE"):
+			if language {
+				return p.errHere("duplicate LANGUAGE clause in DO")
+			}
+			p.advance()
+			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent && p.tok.kind != tokString {
+				return p.errHere("expected language name after LANGUAGE")
+			}
+			// Only bare identifiers fold case.
+			languageIs := func(name string) bool { return p.tok.text == name || tokenTextEqual(p.tok, name) }
+			switch {
+			case languageIs("plpgsql"):
+			case languageIs("sql"), languageIs("c"), languageIs("internal"), languageIs("wasm"):
+				return p.featureNotSupportedHere("DO supports only LANGUAGE plpgsql")
+			default:
+				return &unknownDoLanguage{newParseError(p.lx.src, p.tok.pos, "unknown DO language "+p.tok.text)}
+			}
+			language = true
+			p.advance()
+		case p.tok.kind == tokString:
+			if body {
+				return p.errHere("duplicate code block in DO")
+			}
+			p.doStmt = DoStmt{Source: p.internToken(p.tok), Pos: p.tok.pos}
+			body = true
+			p.advance()
+		default:
+			if !body {
+				return p.errHere("DO requires a quoted code block")
+			}
+			dst.Kind, dst.Do = KindDo, &p.doStmt
+			return p.expectEnd()
+		}
 	}
 }

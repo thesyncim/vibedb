@@ -823,63 +823,78 @@ func (p *Parser) normalizeUpdateScalarError(err error) error {
 	return newFeatureNotSupportedError(p.lx.src, parse.Pos, parse.Msg)
 }
 
-// validateUpdateScalarExpression enforces the bounded per-row UPDATE stage
-// after parsing. Direct aggregate nodes are rejected while parsing; this walk
-// also catches predicate subqueries retained inside searched CASE expressions.
 func (p *Parser) validateUpdateScalarExpression(expr *ScalarExpr) error {
-	if expr == nil {
-		return nil
-	}
-	if expr.Kind == ScalarAggregate {
-		return newFeatureNotSupportedError(
-			p.lx.src, expr.Pos,
-			"an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row",
-		)
-	}
-	if err := p.validateUpdateScalarExpression(expr.Left); err != nil {
-		return err
-	}
-	if err := p.validateUpdateScalarExpression(expr.Right); err != nil {
-		return err
-	}
-	for i := range expr.Whens {
-		if err := p.validateUpdatePredicateExpression(expr.Whens[i].Predicate); err != nil {
-			return err
-		}
-		if err := p.validateUpdateScalarExpression(expr.Whens[i].Match); err != nil {
-			return err
-		}
-		if err := p.validateUpdateScalarExpression(expr.Whens[i].Result); err != nil {
-			return err
-		}
-	}
-	return p.validateUpdateScalarExpression(expr.Else)
+	return p.validateMutationScalar(expr, false)
 }
 
 func (p *Parser) validateUpdatePredicateExpression(expr *Expr) error {
+	return p.validateMutationPredicate(expr, false)
+}
+
+func (p *Parser) validateMutationScalar(expr *ScalarExpr, insertValues bool) error {
+	if expr == nil {
+		return nil
+	}
+	if insertValues {
+		switch expr.Kind {
+		case ScalarPath:
+			return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
+		case ScalarAggregate:
+			return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
+		case ScalarScore:
+			return p.errAt(expr.Pos, "SCORE() is not allowed in INSERT VALUES")
+		}
+	} else if expr.Kind == ScalarAggregate {
+		return newFeatureNotSupportedError(p.lx.src, expr.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
+	}
+	if err := p.validateMutationScalar(expr.Left, insertValues); err != nil {
+		return err
+	}
+	if err := p.validateMutationScalar(expr.Right, insertValues); err != nil {
+		return err
+	}
+	for i := range expr.Whens {
+		if err := p.validateMutationPredicate(expr.Whens[i].Predicate, insertValues); err != nil {
+			return err
+		}
+		if err := p.validateMutationScalar(expr.Whens[i].Match, insertValues); err != nil {
+			return err
+		}
+		if err := p.validateMutationScalar(expr.Whens[i].Result, insertValues); err != nil {
+			return err
+		}
+	}
+	return p.validateMutationScalar(expr.Else, insertValues)
+}
+
+func (p *Parser) validateMutationPredicate(expr *Expr, insertValues bool) error {
 	if expr == nil {
 		return nil
 	}
 	if expr.Subquery != nil {
-		return newFeatureNotSupportedError(
-			p.lx.src, expr.Pos,
-			"subqueries are not supported in UPDATE SET expressions; compute the value before the mutation",
-		)
+		msg := "subqueries are not supported in UPDATE SET expressions; compute the value before the mutation"
+		if insertValues {
+			msg = "subqueries are not supported in INSERT VALUES; compute the value before the mutation"
+		}
+		return newFeatureNotSupportedError(p.lx.src, expr.Pos, msg)
 	}
 	if expr.Agg != AggNone {
-		return newFeatureNotSupportedError(
-			p.lx.src, expr.Pos,
-			"an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row",
-		)
+		if insertValues {
+			return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
+		}
+		return newFeatureNotSupportedError(p.lx.src, expr.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
 	}
-	if err := p.validateUpdateScalarExpression(expr.ScalarLeft); err != nil {
+	if insertValues && (expr.Path != nil || expr.RightPath != nil) {
+		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
+	}
+	if err := p.validateMutationScalar(expr.ScalarLeft, insertValues); err != nil {
 		return err
 	}
-	if err := p.validateUpdateScalarExpression(expr.ScalarRight); err != nil {
+	if err := p.validateMutationScalar(expr.ScalarRight, insertValues); err != nil {
 		return err
 	}
 	for _, child := range expr.Kids {
-		if err := p.validateUpdatePredicateExpression(child); err != nil {
+		if err := p.validateMutationPredicate(child, insertValues); err != nil {
 			return err
 		}
 	}

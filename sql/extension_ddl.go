@@ -80,7 +80,6 @@ func (p *Parser) parseCreateExtension() error {
 			return p.errHere("expected extension option after WITH")
 		}
 	}
-
 	var hasSchema, hasVersion, hasCascade bool
 	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
 		switch {
@@ -89,57 +88,44 @@ func (p *Parser) parseCreateExtension() error {
 				return p.errHere("conflicting or redundant SCHEMA option in CREATE EXTENSION")
 			}
 			p.advance()
-			schema, _, err := p.parseExtensionName("a schema name")
-			if err != nil {
+			if p.createExt.Schema, _, err = p.parseExtensionName("a schema name"); err != nil {
 				return err
 			}
-			p.createExt.Schema = schema
 			hasSchema = true
-
 		case tokenTextEqual(p.tok, "VERSION"):
 			if hasVersion {
 				return p.errHere("conflicting or redundant VERSION option in CREATE EXTENSION")
 			}
 			p.advance()
-			version, err := p.parseExtensionVersionValue()
-			if err != nil {
+			if p.createExt.Version, err = p.parseExtensionVersionValue(); err != nil {
 				return err
 			}
-			p.createExt.Version = version
 			hasVersion = true
-
 		case tokenTextEqual(p.tok, "CASCADE"):
 			if hasCascade {
 				return p.errHere("conflicting or redundant CASCADE option in CREATE EXTENSION")
 			}
 			p.advance()
-			p.createExt.Cascade = true
-			hasCascade = true
-
+			p.createExt.Cascade, hasCascade = true, true
 		default:
 			return p.errHere("unexpected token in CREATE EXTENSION options")
 		}
 	}
-
 	return p.expectEnd()
 }
 
 func (p *Parser) parseDropExtension() error {
 	p.dropExt = DropExtensionStmt{}
 	p.advance() // EXTENSION
-
 	exists, err := p.parseIfExists()
 	if err != nil {
 		return err
 	}
-	p.dropExt.IfExists = exists
-
 	name, pos, err := p.parseExtensionName("an extension name")
 	if err != nil {
 		return err
 	}
-	p.dropExt.Name, p.dropExt.Pos = name, pos
-
+	p.dropExt.IfExists, p.dropExt.Name, p.dropExt.Pos = exists, name, pos
 	multiple := false
 	for p.tok.kind == tokComma {
 		multiple = true
@@ -148,15 +134,8 @@ func (p *Parser) parseDropExtension() error {
 			return err
 		}
 	}
-
 	behavior := p.acceptDropBehavior()
-	switch behavior {
-	case dropCascade:
-		p.dropExt.Cascade = true
-	case dropRestrict:
-		p.dropExt.Restrict = true
-	}
-
+	p.dropExt.Cascade, p.dropExt.Restrict = behavior == dropCascade, behavior == dropRestrict
 	if err := p.expectEnd(); err != nil {
 		return err
 	}

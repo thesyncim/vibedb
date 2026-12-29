@@ -1,9 +1,6 @@
 package sql
 
 // ScalarExprKind identifies one node in a computed SQL scalar expression.
-// The zero value is deliberately a path: existing AST construction that opts
-// into ScalarExpr must still provide a path, while ordinary statements keep a
-// nil scalar pointer and pay no scalar-specific work.
 type ScalarExprKind uint8
 
 const (

@@ -336,6 +336,15 @@ func (p *Parser) parseOptionalMergeAlias(stopKw keyword, what string) (string, e
 	return "", nil
 }
 
+func (p *Parser) parseMergeDoNothing() error {
+	p.advance()
+	if !tokenTextEqual(p.tok, "NOTHING") {
+		return p.errHere("expected NOTHING after DO in MERGE")
+	}
+	p.advance()
+	return nil
+}
+
 func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 	clause := MergeWhenClause{Pos: p.tok.pos}
 	p.advance() // WHEN
@@ -399,11 +408,9 @@ func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 			p.advance()
 			clause.Action = MergeActionDelete
 		case p.atKeyword(kwDo):
-			p.advance()
-			if !tokenTextEqual(p.tok, "NOTHING") {
-				return clause, p.errHere("expected NOTHING after DO in MERGE")
+			if err := p.parseMergeDoNothing(); err != nil {
+				return clause, err
 			}
-			p.advance()
 			clause.Action = MergeActionDoNothing
 		default:
 			return clause, p.errHere("expected UPDATE, DELETE, or DO NOTHING after WHEN MATCHED THEN")
@@ -481,11 +488,9 @@ func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 			return clause, p.errfHere("MERGE INSERT has %d columns but %d values", len(clause.Columns), len(clause.ValueSQLs))
 		}
 	case p.atKeyword(kwDo):
-		p.advance()
-		if !tokenTextEqual(p.tok, "NOTHING") {
-			return clause, p.errHere("expected NOTHING after DO in MERGE")
+		if err := p.parseMergeDoNothing(); err != nil {
+			return clause, err
 		}
-		p.advance()
 		clause.Action = MergeActionDoNothing
 	default:
 		return clause, p.errHere("expected INSERT or DO NOTHING after WHEN NOT MATCHED THEN")

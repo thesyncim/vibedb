@@ -6,53 +6,6 @@ import "strings"
 // GRAPH and DROP PROPERTY GRAPH statements, plus four extensions for element
 // tables whose rows are polymorphic, labelled per row, time-bounded, or tuned
 // by options. The extensions are marked below.
-//
-//	create-property-graph = "CREATE" "PROPERTY" "GRAPH" [ "IF" "NOT" "EXISTS" ] name
-//	                        vertex-tables [ edge-tables ] [ graph-options ] ;
-//	vertex-tables = ( "VERTEX" | "NODE" ) "TABLES" "(" vertex-table { "," vertex-table } ")" ;
-//	edge-tables   = ( "EDGE" | "RELATIONSHIP" ) "TABLES" "(" edge-table { "," edge-table } ")" ;
-//	vertex-table  = element-head [ labels ] ;
-//	edge-table    = element-head
-//	                "SOURCE" "KEY" column-list "REFERENCES" alias [ column-list ]
-//	                "DESTINATION" "KEY" column-list "REFERENCES" alias [ column-list ]
-//	                [ "VALID" "FROM" column ]                      -- extension
-//	                [ labels ] ;
-//	element-head  = table [ "AS" alias ]
-//	                [ "WHERE" predicate ]                          -- extension
-//	                [ "KEY" column-list ] ;
-//	labels        = properties | label { label }
-//	              | "LABEL" "COLUMN" column [ properties ] ;       -- extension
-//	label         = ( "LABEL" name | "DEFAULT" "LABEL" ) [ properties ] ;
-//	properties    = "PROPERTIES" "(" column [ "AS" name ] { "," column [ "AS" name ] } ")"
-//	              | "PROPERTIES" [ "ARE" ] "ALL" "COLUMNS" [ "EXCEPT" column-list ]
-//	              | "NO" "PROPERTIES" ;
-//	column-list   = "(" column { "," column } ")" ;
-//	graph-options = "WITH" "(" option { "," option } ")" ;         -- extension
-//
-//	drop-property-graph = "DROP" "PROPERTY" "GRAPH" [ "IF" "EXISTS" ] name
-//	                      [ "CASCADE" | "RESTRICT" ] ;
-//
-// graph-options is CREATE INDEX's WITH grammar, parsed by the same code into
-// the same [IndexStorageParam] values.
-//
-// The words this grammar introduces (PROPERTY, GRAPH, VERTEX, NODE, EDGE,
-// RELATIONSHIP, TABLES, SOURCE, DESTINATION, REFERENCES, LABEL, PROPERTIES,
-// ARE, COLUMNS, COLUMN, VALID) are matched by spelling at the one position each
-// can appear, and none is reserved: tables, columns, and JSON fields keep those
-// names everywhere else. LABEL COLUMN is the one place a spelling is ambiguous,
-// because a label may itself be named "column"; see atLabelColumn for the
-// rule, under which every statement the standard grammar accepts keeps its
-// standard reading.
-//
-// The parser checks what the statement alone determines: element table aliases
-// are unique across the graph, every SOURCE and DESTINATION names a vertex
-// table alias declared in the statement, an explicit referenced column list
-// matches its KEY's arity, no list is empty or repeats a column, an element
-// table's labels are distinct, LABEL COLUMN and a label-less properties clause
-// stand alone, and an element filter is a parameter-free, subquery-free row
-// predicate. Whether the named tables and columns exist, what a KEY or filter
-// means against them, and what the options mean are catalog questions the
-// parser does not answer.
 
 // CreatePropertyGraphStmt is one parsed CREATE PROPERTY GRAPH statement.
 type CreatePropertyGraphStmt struct {
@@ -476,11 +429,6 @@ func (p *Parser) parseGraphElementHead(element *PropertyGraphElementTable) error
 // ordinary predicate grammar and resolves its paths against the element table
 // alone, exactly as an UPDATE's WHERE resolves against its target. The current
 // token is WHERE.
-//
-// A filter decides which rows of one table are graph elements, so it is a row
-// predicate: a placeholder has no value to bind in a stored definition, and a
-// subquery would make membership depend on other tables. Both are refused as
-// unsupported rather than as syntax errors, because both are valid predicates.
 func (p *Parser) parseGraphElementFilter(element *PropertyGraphElementTable) error {
 	p.advance() // WHERE
 	start := p.tok.pos

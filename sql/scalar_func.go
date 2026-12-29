@@ -8,6 +8,57 @@ import (
 // with zero allocations. A match is only parsed as a function call when
 // immediately followed by '(', so bare field names like "length", "left",
 // "right", "trim", or "lower" remain ordinary JSON paths.
+var scalarFuncNames = [...]string{
+	"abs", "array_dims", "array_length", "array_lower", "array_ndims",
+	"array_to_string", "array_upper", "ascii", "btrim", "cardinality",
+	"ceil", "ceiling", "char_length", "character_length", "chr",
+	"citext_cmp", "citext_eq", "citext_hash", "citext_ne", "clock_timestamp",
+	"col_description", "colbert_maxsim", "concat", "concat_ws", "cosine_distance",
+	"crypt", "current_catalog", "current_database", "current_date", "current_role",
+	"current_schema", "current_schemas", "current_time", "current_timestamp", "current_user",
+	"currval", "date_trunc", "daterange", "daterange_contains_date", "daterange_contains_range",
+	"daterange_overlaps", "digest", "dmetaphone", "dmetaphone_alt", "exp",
+	"extract", "floor", "format_type", "gen_random_bytes", "gen_random_uuid",
+	"gen_salt", "graph_cost", "graph_distance", "graph_edges", "graph_node_count",
+	"graph_path", "graph_reachable", "hmac", "immutable_unaccent", "initcap",
+	"inner_product", "isempty", "json_array_length", "json_build_array", "json_build_object",
+	"json_extract_path", "json_extract_path_text", "json_set", "json_strip_nulls", "json_typeof",
+	"jsonb_array_length", "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text",
+	"jsonb_pretty", "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "l1_distance",
+	"l2_distance", "lastval", "left", "length", "levenshtein",
+	"levenshtein_less_equal", "ln", "localtime", "localtimestamp", "log",
+	"log10", "lower", "lower_inf", "lpad", "ltrim",
+	"md5", "mod", "nextval", "now", "obj_description",
+	"octet_length", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
+	"pg_input_is_valid", "pg_stat_statements_reset", "pg_table_is_visible", "phraseto_tsquery", "pi",
+	"plainto_tsquery", "position", "pow", "power", "regexp_count",
+	"regexp_like", "regexp_replace", "regexp_substr", "repeat", "replace",
+	"reverse", "right", "round", "rpad", "rrf_score",
+	"rtrim", "session_user", "set_config", "setval", "setweight",
+	"show_trgm", "sign", "similar_to_escape", "similarity", "soundex",
+	"split_part", "sqrt", "starts_with", "statement_timestamp", "string_to_array",
+	"strip", "strpos", "substr", "substring", "to_char",
+	"to_json", "to_jsonb", "to_timestamp", "to_tsquery", "to_tsvector",
+	"transaction_timestamp", "translate", "trim", "trunc", "ts_headline",
+	"ts_rank", "ts_rank_cd", "tsvector_to_array", "unaccent", "upper",
+	"upper_inf", "uuid_generate_v4", "uuid_generate_v5", "uuid_nil", "uuid_ns_dns",
+	"uuid_ns_oid", "uuid_ns_url", "uuid_ns_x500", "vector_dims", "vector_norm",
+	"version", "websearch_to_tsquery", "word_similarity",
+}
+
+var scalarFuncHash [512]uint8
+
+func init() {
+	for idx, name := range scalarFuncNames {
+		for i := foldHash(name) & 511; ; i = (i + 1) & 511 {
+			if scalarFuncHash[i] == 0 {
+				scalarFuncHash[i] = uint8(idx + 1)
+				break
+			}
+		}
+	}
+}
+
 func builtinScalarFuncName(tok token) (string, bool) {
 	// LEFT and RIGHT are keywords in PostgreSQL's grammar, so pg_dump always
 	// emits the functions as "left"(...) and "right"(...). A quoted name is
@@ -15,361 +66,20 @@ func builtinScalarFuncName(tok token) (string, bool) {
 	if tok.kind == tokQuotedIdent && (tok.text == "left" || tok.text == "right") {
 		return tok.text, true
 	}
-	if tok.kind != tokIdent || len(tok.text) < 2 || len(tok.text) > 25 {
+	if tok.kind != tokIdent || len(tok.text) < 2 || len(tok.text) > 24 {
 		return "", false
 	}
 	s := tok.text
-	switch s[0] | 0x20 {
-	case 'a':
-		switch {
-		case equalFoldASCII(s, "abs"):
-			return "abs", true
-		case equalFoldASCII(s, "array_dims"):
-			return "array_dims", true
-		case equalFoldASCII(s, "array_length"):
-			return "array_length", true
-		case equalFoldASCII(s, "array_lower"):
-			return "array_lower", true
-		case equalFoldASCII(s, "array_ndims"):
-			return "array_ndims", true
-		case equalFoldASCII(s, "array_to_string"):
-			return "array_to_string", true
-		case equalFoldASCII(s, "array_upper"):
-			return "array_upper", true
-		case equalFoldASCII(s, "ascii"):
-			return "ascii", true
+	for i := foldHash(s) & 511; ; i = (i + 1) & 511 {
+		idx := scalarFuncHash[i]
+		if idx == 0 {
+			return "", false
 		}
-	case 'b':
-		if equalFoldASCII(s, "btrim") {
-			return "btrim", true
-		}
-	case 'c':
-		switch {
-		case equalFoldASCII(s, "cardinality"):
-			return "cardinality", true
-		case equalFoldASCII(s, "ceil"):
-			return "ceil", true
-		case equalFoldASCII(s, "ceiling"):
-			return "ceiling", true
-		case equalFoldASCII(s, "char_length"):
-			return "char_length", true
-		case equalFoldASCII(s, "character_length"):
-			return "character_length", true
-		case equalFoldASCII(s, "chr"):
-			return "chr", true
-		case equalFoldASCII(s, "clock_timestamp"):
-			return "clock_timestamp", true
-		case equalFoldASCII(s, "col_description"):
-			return "col_description", true
-		case equalFoldASCII(s, "concat"):
-			return "concat", true
-		case equalFoldASCII(s, "concat_ws"):
-			return "concat_ws", true
-		case equalFoldASCII(s, "cosine_distance"):
-			return "cosine_distance", true
-		case equalFoldASCII(s, "current_catalog"):
-			return "current_catalog", true
-		case equalFoldASCII(s, "current_database"):
-			return "current_database", true
-		case equalFoldASCII(s, "current_date"):
-			return "current_date", true
-		case equalFoldASCII(s, "current_role"):
-			return "current_role", true
-		case equalFoldASCII(s, "current_schema"):
-			return "current_schema", true
-		case equalFoldASCII(s, "current_schemas"):
-			return "current_schemas", true
-		case equalFoldASCII(s, "current_time"):
-			return "current_time", true
-		case equalFoldASCII(s, "current_timestamp"):
-			return "current_timestamp", true
-		case equalFoldASCII(s, "current_user"):
-			return "current_user", true
-		case equalFoldASCII(s, "currval"):
-			return "currval", true
-		}
-	case 'd':
-		switch {
-		case equalFoldASCII(s, "date_trunc"):
-			return "date_trunc", true
-		case equalFoldASCII(s, "daterange"):
-			return "daterange", true
-		case equalFoldASCII(s, "daterange_contains_date"):
-			return "daterange_contains_date", true
-		case equalFoldASCII(s, "daterange_contains_range"):
-			return "daterange_contains_range", true
-		case equalFoldASCII(s, "daterange_overlaps"):
-			return "daterange_overlaps", true
-		case equalFoldASCII(s, "dmetaphone"):
-			return "dmetaphone", true
-		case equalFoldASCII(s, "dmetaphone_alt"):
-			return "dmetaphone_alt", true
-		}
-	case 'e':
-		switch {
-		case equalFoldASCII(s, "exp"):
-			return "exp", true
-		case equalFoldASCII(s, "extract"):
-			return "extract", true
-		}
-	case 'f':
-		switch {
-		case equalFoldASCII(s, "floor"):
-			return "floor", true
-		case equalFoldASCII(s, "format_type"):
-			return "format_type", true
-		}
-	case 'g':
-		if equalFoldASCII(s, "graph_edges") {
-			return "graph_edges", true
-		}
-		if equalFoldASCII(s, "graph_path") {
-			return "graph_path", true
-		}
-		if equalFoldASCII(s, "graph_cost") {
-			return "graph_cost", true
-		}
-		if equalFoldASCII(s, "graph_distance") {
-			return "graph_distance", true
-		}
-		if equalFoldASCII(s, "graph_node_count") {
-			return "graph_node_count", true
-		}
-		if equalFoldASCII(s, "graph_reachable") {
-			return "graph_reachable", true
-		}
-
-		if equalFoldASCII(s, "gen_random_uuid") {
-			return "gen_random_uuid", true
-		}
-	case 'i':
-		switch {
-		case equalFoldASCII(s, "initcap"):
-			return "initcap", true
-		case equalFoldASCII(s, "inner_product"):
-			return "inner_product", true
-		case equalFoldASCII(s, "isempty"):
-			return "isempty", true
-		}
-	case 'j':
-		switch {
-		case equalFoldASCII(s, "json_typeof"):
-			return "json_typeof", true
-		case equalFoldASCII(s, "jsonb_typeof"):
-			return "jsonb_typeof", true
-		case equalFoldASCII(s, "json_array_length"):
-			return "json_array_length", true
-		case equalFoldASCII(s, "jsonb_array_length"):
-			return "jsonb_array_length", true
-		case equalFoldASCII(s, "json_build_object"):
-			return "json_build_object", true
-		case equalFoldASCII(s, "jsonb_build_object"):
-			return "jsonb_build_object", true
-		case equalFoldASCII(s, "json_build_array"):
-			return "json_build_array", true
-		case equalFoldASCII(s, "jsonb_build_array"):
-			return "jsonb_build_array", true
-		case equalFoldASCII(s, "json_extract_path"):
-			return "json_extract_path", true
-		case equalFoldASCII(s, "jsonb_extract_path"):
-			return "jsonb_extract_path", true
-		case equalFoldASCII(s, "json_extract_path_text"):
-			return "json_extract_path_text", true
-		case equalFoldASCII(s, "jsonb_extract_path_text"):
-			return "jsonb_extract_path_text", true
-		case equalFoldASCII(s, "json_strip_nulls"):
-			return "json_strip_nulls", true
-		case equalFoldASCII(s, "jsonb_strip_nulls"):
-			return "jsonb_strip_nulls", true
-		case equalFoldASCII(s, "jsonb_pretty"):
-			return "jsonb_pretty", true
-		case equalFoldASCII(s, "jsonb_set"):
-			return "jsonb_set", true
-		case equalFoldASCII(s, "json_set"):
-			return "json_set", true
-		}
-	case 'l':
-		switch {
-		case equalFoldASCII(s, "l1_distance"):
-			return "l1_distance", true
-		case equalFoldASCII(s, "l2_distance"):
-			return "l2_distance", true
-		case equalFoldASCII(s, "lastval"):
-			return "lastval", true
-		case equalFoldASCII(s, "left"):
-			return "left", true
-		case equalFoldASCII(s, "length"):
-			return "length", true
-		case equalFoldASCII(s, "localtime"):
-			return "localtime", true
-		case equalFoldASCII(s, "localtimestamp"):
-			return "localtimestamp", true
-		case equalFoldASCII(s, "levenshtein"):
-			return "levenshtein", true
-		case equalFoldASCII(s, "levenshtein_less_equal"):
-			return "levenshtein_less_equal", true
-		case equalFoldASCII(s, "ln"):
-			return "ln", true
-		case equalFoldASCII(s, "log"):
-			return "log", true
-		case equalFoldASCII(s, "log10"):
-			return "log10", true
-		case equalFoldASCII(s, "lower"):
-			return "lower", true
-		case equalFoldASCII(s, "lower_inf"):
-			return "lower_inf", true
-		case equalFoldASCII(s, "lpad"):
-			return "lpad", true
-		case equalFoldASCII(s, "ltrim"):
-			return "ltrim", true
-		}
-	case 'm':
-		switch {
-		case equalFoldASCII(s, "md5"):
-			return "md5", true
-		case equalFoldASCII(s, "mod"):
-			return "mod", true
-		}
-	case 'n':
-		switch {
-		case equalFoldASCII(s, "nextval"):
-			return "nextval", true
-		case equalFoldASCII(s, "now"):
-			return "now", true
-		}
-	case 'o':
-		switch {
-		case equalFoldASCII(s, "obj_description"):
-			return "obj_description", true
-		case equalFoldASCII(s, "octet_length"):
-			return "octet_length", true
-		}
-	case 'p':
-		switch {
-		case equalFoldASCII(s, "pg_get_constraintdef"):
-			return "pg_get_constraintdef", true
-		case equalFoldASCII(s, "pg_get_expr"):
-			return "pg_get_expr", true
-		case equalFoldASCII(s, "pg_get_indexdef"):
-			return "pg_get_indexdef", true
-		case equalFoldASCII(s, "pg_get_serial_sequence"):
-			return "pg_get_serial_sequence", true
-		case equalFoldASCII(s, "pg_input_is_valid"):
-			return "pg_input_is_valid", true
-		case equalFoldASCII(s, "pg_table_is_visible"):
-			return "pg_table_is_visible", true
-		case equalFoldASCII(s, "pi"):
-			return "pi", true
-		case equalFoldASCII(s, "position"):
-			return "position", true
-		case equalFoldASCII(s, "pow"):
-			return "pow", true
-		case equalFoldASCII(s, "power"):
-			return "power", true
-		}
-	case 'r':
-		switch {
-		case equalFoldASCII(s, "regexp_count"):
-			return "regexp_count", true
-		case equalFoldASCII(s, "regexp_like"):
-			return "regexp_like", true
-		case equalFoldASCII(s, "regexp_replace"):
-			return "regexp_replace", true
-		case equalFoldASCII(s, "regexp_substr"):
-			return "regexp_substr", true
-		case equalFoldASCII(s, "repeat"):
-			return "repeat", true
-		case equalFoldASCII(s, "replace"):
-			return "replace", true
-		case equalFoldASCII(s, "reverse"):
-			return "reverse", true
-		case equalFoldASCII(s, "right"):
-			return "right", true
-		case equalFoldASCII(s, "round"):
-			return "round", true
-		case equalFoldASCII(s, "rpad"):
-			return "rpad", true
-		case equalFoldASCII(s, "rtrim"):
-			return "rtrim", true
-		}
-	case 's':
-		switch {
-		case equalFoldASCII(s, "similar_to_escape"):
-			return "similar_to_escape", true
-		case equalFoldASCII(s, "session_user"):
-			return "session_user", true
-		case equalFoldASCII(s, "set_config"):
-			return "set_config", true
-		case equalFoldASCII(s, "setval"):
-			return "setval", true
-		case equalFoldASCII(s, "show_trgm"):
-			return "show_trgm", true
-		case equalFoldASCII(s, "sign"):
-			return "sign", true
-		case equalFoldASCII(s, "similarity"):
-			return "similarity", true
-		case equalFoldASCII(s, "soundex"):
-			return "soundex", true
-		case equalFoldASCII(s, "split_part"):
-			return "split_part", true
-		case equalFoldASCII(s, "sqrt"):
-			return "sqrt", true
-		case equalFoldASCII(s, "starts_with"):
-			return "starts_with", true
-		case equalFoldASCII(s, "statement_timestamp"):
-			return "statement_timestamp", true
-		case equalFoldASCII(s, "string_to_array"):
-			return "string_to_array", true
-		case equalFoldASCII(s, "strpos"):
-			return "strpos", true
-		case equalFoldASCII(s, "substr"):
-			return "substr", true
-		case equalFoldASCII(s, "substring"):
-			return "substring", true
-		}
-	case 't':
-		switch {
-		case equalFoldASCII(s, "to_char"):
-			return "to_char", true
-		case equalFoldASCII(s, "to_json"):
-			return "to_json", true
-		case equalFoldASCII(s, "to_jsonb"):
-			return "to_jsonb", true
-		case equalFoldASCII(s, "to_timestamp"):
-			return "to_timestamp", true
-		case equalFoldASCII(s, "transaction_timestamp"):
-			return "transaction_timestamp", true
-		case equalFoldASCII(s, "translate"):
-			return "translate", true
-		case equalFoldASCII(s, "trim"):
-			return "trim", true
-		case equalFoldASCII(s, "trunc"):
-			return "trunc", true
-		}
-	case 'u':
-		switch {
-		case equalFoldASCII(s, "unaccent"):
-			return "unaccent", true
-		case equalFoldASCII(s, "upper"):
-			return "upper", true
-		case equalFoldASCII(s, "upper_inf"):
-			return "upper_inf", true
-		}
-	case 'v':
-		switch {
-		case equalFoldASCII(s, "vector_dims"):
-			return "vector_dims", true
-		case equalFoldASCII(s, "vector_norm"):
-			return "vector_norm", true
-		case equalFoldASCII(s, "version"):
-			return "version", true
-		}
-	case 'w':
-		if equalFoldASCII(s, "word_similarity") {
-			return "word_similarity", true
+		name := scalarFuncNames[idx-1]
+		if equalFoldASCII(s, name) {
+			return name, true
 		}
 	}
-	return extScalarFuncName(s)
 }
 
 // isNiladicBuiltinScalarFunc reports whether name is one of PostgreSQL's
@@ -388,9 +98,6 @@ func isNiladicBuiltinScalarFunc(name string) bool {
 }
 
 // sqlValueFuncParens classifies what may follow a SQL value function keyword.
-// CURRENT_TIME, CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take an
-// optional "(precision)" integer constant; the other keywords take no
-// parentheses at all, exactly as PostgreSQL's grammar has them.
 type sqlValueFuncParens uint8
 
 const (
@@ -784,4 +491,75 @@ func isDecimalDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// Keep the SQL spelling and default output label together. The printer and
+// wire protocol need both without allocating a name for every result column.
+type functionName struct {
+	sql   string
+	label string
+}
+
+var aggregateNames = [...]functionName{
+	AggCount:     {"COUNT", "count"},
+	AggSum:       {"SUM", "sum"},
+	AggAvg:       {"AVG", "avg"},
+	AggMin:       {"MIN", "min"},
+	AggMax:       {"MAX", "max"},
+	AggStringAgg: {"STRING_AGG", "string_agg"},
+	AggArrayAgg:  {"ARRAY_AGG", "array_agg"},
+	AggJsonAgg:   {"JSON_AGG", "json_agg"},
+	AggBoolAnd:   {"BOOL_AND", "bool_and"},
+	AggBoolOr:    {"BOOL_OR", "bool_or"},
+}
+
+// String answers the aggregate's SQL spelling, or "" for AggNone.
+func (k AggKind) String() string {
+	if int(k) >= len(aggregateNames) {
+		return ""
+	}
+	return aggregateNames[k].sql
+}
+
+// OutputName returns the default PostgreSQL result column name.
+func (k AggKind) OutputName() string {
+	if int(k) >= len(aggregateNames) {
+		return ""
+	}
+	return aggregateNames[k].label
+}
+
+var windowNames = [...]functionName{
+	WindowRowNumber:   {"ROW_NUMBER", "row_number"},
+	WindowRank:        {"RANK", "rank"},
+	WindowDenseRank:   {"DENSE_RANK", "dense_rank"},
+	WindowLag:         {"LAG", "lag"},
+	WindowLead:        {"LEAD", "lead"},
+	WindowCount:       {"COUNT", "count"},
+	WindowSum:         {"SUM", "sum"},
+	WindowAvg:         {"AVG", "avg"},
+	WindowMin:         {"MIN", "min"},
+	WindowMax:         {"MAX", "max"},
+	WindowNTile:       {"NTILE", "ntile"},
+	WindowPercentRank: {"PERCENT_RANK", "percent_rank"},
+	WindowCumeDist:    {"CUME_DIST", "cume_dist"},
+	WindowFirstValue:  {"FIRST_VALUE", "first_value"},
+	WindowLastValue:   {"LAST_VALUE", "last_value"},
+	WindowNthValue:    {"NTH_VALUE", "nth_value"},
+}
+
+// String answers the canonical SQL spelling of k.
+func (k WindowFunctionKind) String() string {
+	if int(k) >= len(windowNames) {
+		return ""
+	}
+	return windowNames[k].sql
+}
+
+// OutputName returns the default PostgreSQL result column name.
+func (k WindowFunctionKind) OutputName() string {
+	if int(k) >= len(windowNames) {
+		return ""
+	}
+	return windowNames[k].label
 }

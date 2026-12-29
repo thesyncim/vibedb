@@ -156,8 +156,6 @@ func (p *Parser) parsePathRegexTail(ctx exprContext, agg AggKind, path *PathExpr
 }
 
 // parsePathSimilarToTail lowers Path [NOT] SIMILAR TO pattern [ESCAPE e].
-// A constant pattern becomes a first-class ExprRegex node compiled once at
-// prepare time; any other pattern matches through similar_to_escape.
 func (p *Parser) parsePathSimilarToTail(scalarCtx scalarExprContext, agg AggKind, path *PathExpr, pos int, negated bool) (*Expr, error) {
 	if agg != AggNone {
 		return nil, p.errHere("SIMILAR TO does not apply to an aggregate result")
