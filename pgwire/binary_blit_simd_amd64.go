@@ -40,11 +40,7 @@ func blitSwapInt32LEToBE(dst, src []byte, count int) {
 		}
 		archsimd.ClearAVXUpperBits()
 	}
-	for ; i < count; i++ {
-		s := src[i*4 : i*4+4]
-		d := dst[i*4 : i*4+4]
-		binary.BigEndian.PutUint32(d, binary.LittleEndian.Uint32(s))
-	}
+	blitSwapInt32Tail(dst, src, i, count)
 }
 
 func blitSwapInt64LEToBE(dst, src []byte, count int) {
@@ -57,11 +53,7 @@ func blitSwapInt64LEToBE(dst, src []byte, count int) {
 		}
 		archsimd.ClearAVXUpperBits()
 	}
-	for ; i < count; i++ {
-		s := src[i*8 : i*8+8]
-		d := dst[i*8 : i*8+8]
-		binary.BigEndian.PutUint64(d, binary.LittleEndian.Uint64(s))
-	}
+	blitSwapInt64Tail(dst, src, i, count)
 }
 
 func blitFrameInt32LEToFields(dst, src []byte, count int) {
@@ -87,12 +79,7 @@ func blitFrameInt32LEToFields(dst, src []byte, count int) {
 		}
 		archsimd.ClearAVXUpperBits()
 	}
-	const scalarLenTag = uint64(4) << 32
-	for ; i < count; i++ {
-		s := src[i*4 : i*4+4]
-		d := dst[i*8 : i*8+8]
-		binary.BigEndian.PutUint64(d, scalarLenTag|uint64(binary.LittleEndian.Uint32(s)))
-	}
+	blitFrameInt32Tail(dst, src, i, count)
 }
 
 func blitFrameInt64LEToFields(dst, src []byte, count int) {
@@ -115,10 +102,5 @@ func blitFrameInt64LEToFields(dst, src []byte, count int) {
 		}
 		archsimd.ClearAVXUpperBits()
 	}
-	for ; i < count; i++ {
-		s := src[i*8 : i*8+8]
-		d := dst[i*12 : i*12+12]
-		binary.BigEndian.PutUint32(d[0:4], 8)
-		binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s))
-	}
+	blitFrameInt64Tail(dst, src, i, count)
 }

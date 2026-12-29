@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"bytes"
-	"encoding/binary"
 	"time"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -91,13 +90,7 @@ func (p *prepared) writesInOrder(n int) bool {
 // nothing done, if they need the executor.
 func (s *session) runWrites(stmt *prepared, k int) bool {
 	f := &s.fusedFlusher
-	var start time.Time
-	var stats *stmtStatsRegistry
-	if s.server != nil {
-		if stats = s.server.stmtStats; stats != nil {
-			start = time.Now()
-		}
-	}
+	stats, start := s.stmtStatsStart()
 	affected, errs := f.dmlAffected[:k], f.dmlErrs[:k]
 	ok := false
 	if stmt.runtime.Kind() == sqlast.KindInsert {
@@ -129,9 +122,7 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 // parse is the Parse message before that Bind, if any, which has been
 // answered from the unnamed statement; the others then need the same one.
 func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok bool) {
-	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
-		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
-		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+	if !s.fusedIdle(true, true) {
 		return run, false
 	}
 	tail, describe := fusedSelectTail(rest)
@@ -150,23 +141,19 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 		if !again {
 			break
 		}
-		if len(next) < 5 || next[0] != msgBind {
+		nextBody, nextRest, ok := sliceBindFrame(next)
+		if !ok {
 			break
 		}
-		size := int(binary.BigEndian.Uint32(next[1:5]))
-		if size < 4 || size >= len(next) {
+		if n, d := fusedSelectTail(nextRest); n == 0 || d != describe {
 			break
 		}
-		if n, d := fusedSelectTail(next[1+size:]); n == 0 || d != describe {
-			break
-		}
-		body := next[5 : 1+size]
-		if !parseBindZeroCopy(body, &view) || view.portalLen != 0 || int(view.paramCount) != stmt.wireParams ||
-			!bytes.Equal(view.stmtName(body), name) || !s.bindWrite(stmt, &view, body, run.n) {
+		if !parseBindZeroCopy(nextBody, &view) || view.portalLen != 0 || int(view.paramCount) != stmt.wireParams ||
+			!bytes.Equal(view.stmtName(nextBody), name) || !s.bindWrite(stmt, &view, nextBody, run.n) {
 			break
 		}
 		run.n++
-		run.used += len(parse) + 1 + size + tail
+		run.used += len(parse) + 5 + len(nextBody) + tail
 	}
 	s.beginCancelable()
 	defer s.endCancelable()
@@ -289,9 +276,7 @@ func (s *session) execSimpleFastInsert(
 	multi simpleMultiInsertFastExecutor, okMulti bool,
 	sql string,
 ) (rows int64, execStart time.Time, handled bool, err error) {
-	if s.server != nil && s.server.stmtStats != nil {
-		execStart = time.Now()
-	}
+	_, execStart = s.stmtStatsStart()
 	if okSingle {
 		rows, handled, err = fast.TryExecSimpleInsert(s.operationContext(), sql)
 	}
@@ -324,14 +309,10 @@ func (s *session) runShapedWriteInline(text string, end int) (int, bool, bool) {
 // avoiding the rxRing copy, bufio reader/writer round-trips, and
 // runOneReactorTurn bounce.
 func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive bool) {
-	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
-		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+	if !s.fusedIdle(true, true) || len(data) < 12 {
 		return 0, false, true
 	}
-	if len(data) < 12 {
-		return 0, false, true
-	}
-	size := int(binary.BigEndian.Uint32(data[1:5]))
+	size := int(uint32(data[1])<<24 | uint32(data[2])<<16 | uint32(data[3])<<8 | uint32(data[4]))
 	end := 1 + size
 	if size < 5 || end > len(data) {
 		return 0, false, true
@@ -360,26 +341,10 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 			if ok {
 				_ = s.takeCancel()
 				s.destroyUnnamed()
-				if err != nil {
-					if pg := s.writeDMLError(err, text, false); pg != nil {
-						s.endErr = pg
-						return end, true, false
-					}
-					s.writeReadyForQuery()
-					if ferr := s.flush(); ferr != nil {
-						s.endErr = ferr
-						return end, true, false
-					}
-					return end, true, true
-				}
-				if !execStart.IsZero() {
+				if err == nil && !execStart.IsZero() {
 					s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
 				}
-				w := s.w
-				w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
-				w.out = appendReadyForQuery(w.out, s.transactionStatus())
-				w.sent += int64(len(w.out))
-				if ferr := s.flush(); ferr != nil {
+				if ferr := s.finishDMLReply(sqlast.KindInsert, rows, err, text, false, true); ferr != nil {
 					s.endErr = ferr
 					return end, true, false
 				}
@@ -399,9 +364,6 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 	return s.runShapedWriteInline(byteview.String(raw[:last]), end)
 }
 
-// tryFusedWritesInline runs the writes at the start of data, which has come
-// from rc past the reader of the session. It must not run on the event loop,
-// since it waits for the disk.
 func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, alive bool) {
 	if s == nil || s.w == nil || s.w.buffered() != 0 || s.r == nil || s.r.buffered() != 0 {
 		return 0, false, true
@@ -417,36 +379,29 @@ func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, aliv
 		}
 		data = data[len(parse):]
 	}
-	if len(data) < 5+fusedExecuteSyncLen || data[0] != msgBind {
+	body, rest, ok := sliceBindFrame(data)
+	if !ok {
 		return 0, false, true
 	}
-	end := 1 + int(binary.BigEndian.Uint32(data[1:5]))
-	if end < 5 || end > len(data) {
-		return 0, false, true
-	}
-	run, ok := s.runFusedWrites(parse, data[5:end], data[end:])
+	run, ok := s.runFusedWrites(parse, body, rest)
 	if !ok {
 		return 0, false, true
 	}
 	s.endImplicitTransaction()
+	end := len(parse) + 5 + len(body) + run.used
 	if err := s.replyWrites(&run, false); err != nil {
 		s.endErr = err
-		return len(parse) + end + run.used, true, false
+		return end, true, false
 	}
-	return len(parse) + end + run.used, true, true
+	return end, true, true
 }
 
-// tryFusedWrites runs the writes at the start of what the session has read,
-// which begins with a Bind message of the given body.
 func (s *session) tryFusedWrites(body []byte) (bool, error) {
-	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
+	tail, ok := s.peekFusedTail()
+	if !ok {
 		return false, nil
 	}
-	peek, err := s.r.br.Peek(s.r.br.Buffered())
-	if err != nil || len(peek) < s.r.pending {
-		return false, nil
-	}
-	run, ok := s.runFusedWrites(nil, body, peek[s.r.pending:])
+	run, ok := s.runFusedWrites(nil, body, tail)
 	if !ok {
 		return false, nil
 	}
@@ -455,13 +410,8 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 	return true, s.replyWrites(&run, s.r.hasBufferedSyncOrFlush() && s.w.available() >= 256)
 }
 
-// tryShapedWrite answers the simple Query text if a plan of its shape writes
-// its row without preflight/implicit-tx overhead, supporting both direct
-// int64/insert fast paths and shaped string-param/composite-PK UPDATE/DELETE.
 func (s *session) tryShapedWrite(text string) (bool, error) {
-	if s.simpleCacheLen() == 0 || s.sql == nil || s.sql.State() != sqldriver.SessionIdle ||
-		s.rate != nil || len(s.directPending) != 0 || s.failed ||
-		s.notifyPending.Load() || len(text) == 0 {
+	if s.simpleCacheLen() == 0 || !s.fusedIdle(true, true) || len(text) == 0 {
 		return false, nil
 	}
 	lead := text[0] | 0x20
@@ -475,16 +425,22 @@ func (s *session) tryShapedWrite(text string) (bool, error) {
 	return s.execShapedWrite(stmt, text, false)
 }
 
-func (s *session) finishShapedWrite(stmt *prepared, kind sqlast.Kind, affected int64, err error) (bool, error) {
+func (s *session) finishDMLReply(kind sqlast.Kind, affected int64, err error, sql string, remapShape, resetOut bool) error {
 	if err != nil {
-		if pg := s.writeDMLError(err, stmt.sql, true); pg != nil {
-			return true, pg
+		if pg := s.writeDMLError(err, sql, remapShape); pg != nil {
+			return pg
 		}
+	} else if resetOut {
+		w := s.w
+		w.out = appendFusedCommandCompleteDML(w.out[:0], kind, affected)
+		w.out = appendReadyForQuery(w.out, s.transactionStatus())
+		w.sent += int64(len(w.out))
+		return s.flush()
 	} else {
 		s.appendDMLComplete(kind, affected)
 	}
 	s.writeReadyForQuery()
-	return true, s.flush()
+	return s.flush()
 }
 
 func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bool) (bool, error) {
@@ -528,15 +484,12 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 				}
 				err := f.dmlErrs[0]
 				f.dmlErrs[0] = nil
-				return s.finishShapedWrite(stmt, kind, f.dmlAffected[0], err)
+				return true, s.finishDMLReply(kind, f.dmlAffected[0], err, stmt.sql, true, false)
 			}
 		}
 	}
 	// Shaped INSERT/UPDATE/DELETE fallback for string parameters, composite PKs,
 	// >2 parameters, DELETE, expressions, or statements the direct batch path declined.
-	if kind != sqlast.KindInsert && kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
-		return false, nil
-	}
 	if s.takeCancel() {
 		return false, nil
 	}
@@ -555,17 +508,11 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 	if s.portals.namedLen() != 0 {
 		s.invalidateRuntimePortals(p)
 	}
-	var execStart time.Time
-	var stats *stmtStatsRegistry
-	if s.server != nil {
-		if stats = s.server.stmtStats; stats != nil {
-			execStart = time.Now()
-		}
-	}
+	stats, execStart := s.stmtStatsStart()
 	res, err := stmt.runtime.Exec(s.operationContext(), p.args)
 	_ = s.takeCancel()
 	if err == nil && stats != nil {
 		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), res.RowsAffected)
 	}
-	return s.finishShapedWrite(stmt, kind, res.RowsAffected, err)
+	return true, s.finishDMLReply(kind, res.RowsAffected, err, stmt.sql, true, false)
 }

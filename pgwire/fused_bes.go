@@ -104,15 +104,55 @@ func (s *session) replaceUnnamedPortal() {
 	}
 }
 
-func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
-	switch rows {
-	case 1:
-		return append(dst, fusedSelect1Bytes[:]...)
-	case 0:
-		return append(dst, fusedSelect0Bytes[:]...)
-	default:
-		return appendFusedCommandCompleteCount(dst, "SELECT ", rows)
+func (s *session) fusedIdle(checkRate, checkNotify bool) bool {
+	return s != nil && len(s.directPending) == 0 && !s.failed &&
+		!s.implicitExtended && !s.extendedStandalone && !s.extendedSessionChange &&
+		(!checkRate || s.rate == nil) && (!checkNotify || !s.notifyPending.Load()) &&
+		s.sql != nil && s.sql.State() == sqldriver.SessionIdle
+}
+
+func (s *session) peekFusedTail() ([]byte, bool) {
+	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
+		return nil, false
 	}
+	peek, err := s.r.br.Peek(s.r.br.Buffered())
+	if err != nil || len(peek) < s.r.pending {
+		return nil, false
+	}
+	return peek[s.r.pending:], true
+}
+
+func (s *session) stmtStatsStart() (*stmtStatsRegistry, time.Time) {
+	if s.server != nil && s.server.stmtStats != nil {
+		return s.server.stmtStats, time.Now()
+	}
+	return nil, time.Time{}
+}
+
+func sliceBindFrame(data []byte) (body, rest []byte, ok bool) {
+	if len(data) < 5+fusedExecuteSyncLen || data[0] != msgBind {
+		return nil, nil, false
+	}
+	end := 1 + int(binary.BigEndian.Uint32(data[1:5]))
+	if end < 5 || end > len(data) {
+		return nil, nil, false
+	}
+	return data[5:end], data[end:], true
+}
+
+func appendFusedCommandCompletePair(dst []byte, prefix string, one, zero []byte, count int64) []byte {
+	switch count {
+	case 1:
+		return append(dst, one...)
+	case 0:
+		return append(dst, zero...)
+	default:
+		return appendFusedCommandCompleteCount(dst, prefix, count)
+	}
+}
+
+func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
+	return appendFusedCommandCompletePair(dst, "SELECT ", fusedSelect1Bytes[:], fusedSelect0Bytes[:], rows)
 }
 
 // resolveFusedSelectStmt parses a raw Bind body, resolves its prepared SELECT
@@ -195,21 +235,14 @@ func (s *session) resolveFusedSelectStmt(
 // Returns handled=false with zero bytes emitted and reader state unchanged on
 // any malformed frame or ineligible first statement.
 func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
-	if len(s.directPending) != 0 || s.failed ||
-		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange {
+	if !s.fusedIdle(false, false) {
 		return false, nil
 	}
-	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+	tail, ok := s.peekFusedTail()
+	if !ok {
 		return false, nil
 	}
-	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
-		return false, nil
-	}
-	peek, err := s.r.br.Peek(s.r.br.Buffered())
-	if err != nil || len(peek) < s.r.pending+fusedExecuteSyncLen {
-		return false, nil
-	}
-	tailLen, describe := fusedSelectTail(peek[s.r.pending:])
+	tailLen, describe := fusedSelectTail(tail)
 	if tailLen == 0 {
 		return false, nil
 	}
@@ -218,7 +251,7 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	return s.execFusedReadBurst(peek[s.r.pending:], tailLen, describe, name, stmt, dw, params, nParams, resultFormats)
+	return s.execFusedReadBurst(tail, tailLen, describe, name, stmt, dw, params, nParams, resultFormats)
 }
 
 func inlineRejectFlush(_ []byte) error {
@@ -240,12 +273,7 @@ func (errInlineFlush) Error() string { return "pgwire: inline fused reply requir
 // malformed frame, missing statement, non-scalar/NULL param, or result set
 // requiring a streaming flush.
 func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe bool) ([]byte, bool) {
-	if s == nil || len(s.directPending) != 0 || s.failed ||
-		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
-		s.notifyPending.Load() {
-		return dst, false
-	}
-	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+	if !s.fusedIdle(false, true) {
 		return dst, false
 	}
 	var view pgBindView
@@ -276,11 +304,7 @@ func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, 
 	if s.takeCancel() {
 		return dst, false
 	}
-	var execStart time.Time
-	hasStats := s.server != nil && s.server.stmtStats != nil
-	if hasStats {
-		execStart = time.Now()
-	}
+	stats, execStart := s.stmtStatsStart()
 	out := dst
 	if describe {
 		description, err := stmt.rowDescription(formats)
@@ -296,7 +320,7 @@ func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, 
 	if !handled || err != nil {
 		return dst, false
 	}
-	if hasStats {
+	if stats != nil {
 		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
 	}
 	out = appendFusedCommandCompleteSelect(out, rows)
@@ -314,21 +338,9 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 		}
 		return appendFusedCommandCompleteCount(dst, "INSERT 0 ", affected)
 	case sqlast.KindUpdate:
-		switch affected {
-		case 1:
-			return append(dst, fusedUpdate1Bytes[:]...)
-		case 0:
-			return append(dst, fusedUpdate0Bytes[:]...)
-		}
-		return appendFusedCommandCompleteCount(dst, "UPDATE ", affected)
+		return appendFusedCommandCompletePair(dst, "UPDATE ", fusedUpdate1Bytes[:], fusedUpdate0Bytes[:], affected)
 	default:
-		switch affected {
-		case 1:
-			return append(dst, fusedDelete1Bytes[:]...)
-		case 0:
-			return append(dst, fusedDelete0Bytes[:]...)
-		}
-		return appendFusedCommandCompleteCount(dst, "DELETE ", affected)
+		return appendFusedCommandCompletePair(dst, "DELETE ", fusedDelete1Bytes[:], fusedDelete0Bytes[:], affected)
 	}
 }
 
@@ -406,15 +418,9 @@ func (s *session) execFusedReadBurst(
 		s.endCancelable()
 		return false, nil
 	}
-	var stats *stmtStatsRegistry
-	var burstStart time.Time
+	stats, burstStart := s.stmtStatsStart()
 	var statStmts [pipeReadMaxBatch]*prepared
 	var statRows [pipeReadMaxBatch]int64
-	if s.server != nil {
-		if stats = s.server.stmtStats; stats != nil {
-			burstStart = time.Now()
-		}
-	}
 
 	f := &s.fusedFlusher
 	if f.fn == nil {
@@ -436,27 +442,23 @@ func (s *session) execFusedReadBurst(
 			if executed >= pipeReadMaxBatch || s.queryCancel.Canceled() || s.notifyPending.Load() || w.available() < 256 {
 				break
 			}
-			next := tail[consumed:]
-			if len(next) < 5+fusedExecuteSyncLen || next[0] != msgBind {
+			nextBody, nextRest, ok := sliceBindFrame(tail[consumed:])
+			if !ok {
 				break
 			}
-			size := int(binary.BigEndian.Uint32(next[1:5]))
-			if size < 4 || 1+size > len(next) {
-				break
-			}
-			nextTail, nextDescribe := fusedSelectTail(next[1+size:])
+			nextTail, nextDescribe := fusedSelectTail(nextRest)
 			if nextTail == 0 {
 				break
 			}
 			nextName, nextStmt, nextDW, nextParams, nextNParams, nextFormats, ok := s.resolveFusedSelectStmt(
-				next[5:1+size], &view, name, stmt, dw,
+				nextBody, &view, name, stmt, dw,
 			)
 			if !ok {
 				break
 			}
 			name, stmt, dw = nextName, nextStmt, nextDW
 			params, nParams, resultFormats, describe = nextParams, nextNParams, nextFormats, nextDescribe
-			frameUsed = 1 + size + nextTail
+			frameUsed = 5 + len(nextBody) + nextTail
 		}
 
 		var desc []byte
