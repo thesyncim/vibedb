@@ -181,7 +181,11 @@ type Options struct {
 	// cleared before normalization; they never change a persisted profile.
 	OpenWriterLockContext  context.Context
 	OpenWriterLockDeadline time.Time
-	Table                  store.Options
+	// DisableAutoSidecar disables automatic .vsb1 sidecar loading, OLAP demand
+	// promotion, and background refreshes for this handle. It is runtime-only
+	// and never changes a persisted profile.
+	DisableAutoSidecar bool
+	Table              store.Options
 	// OpaqueValues stores primary values as uninterpreted, non-empty byte
 	// strings. It disables JSON parsing and canonicalization and therefore
 	// cannot be combined with schemas, exact or skip indexes, or the resident

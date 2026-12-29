@@ -420,35 +420,6 @@ func (p *printer) tableRef(ref *TableRef, index int) {
 	}
 }
 
-// allLiteralArrayArgs reports whether every arg prints as a literal ARRAY[...]
-// that unnestArgsAreLiteralArrays would lower to a VALUES derived table.
-func allLiteralArrayArgs(args []*ScalarExpr) bool {
-	if len(args) == 0 {
-		return false
-	}
-	for _, arg := range args {
-		if arg == nil || arg.Kind != ScalarFunc || arg.Value.Text != "jsonb_build_array" || arg.Value.Type != SQLTypeArray {
-			return false
-		}
-		for i := range arg.Whens {
-			elem := arg.Whens[i].Result
-			if elem == nil {
-				return false
-			}
-			switch elem.Kind {
-			case ScalarNull, ScalarLiteral:
-			case ScalarUnary:
-				if elem.Op != ScalarNegative || elem.Left == nil || elem.Left.Kind != ScalarLiteral {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // derivedValues prints a VALUES list with its column names. An empty list,
 // which unnest(ARRAY[]) produces, has no VALUES spelling.
 func (p *printer) derivedValues(ref *TableRef) {
