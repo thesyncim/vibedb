@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibeexpr/pginput"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/settings"
@@ -114,6 +115,32 @@ func (col *typedColumn) assignText(val *vibejson.RawValue, textBuf []byte) ([]by
 	}
 	cut, err := col.cutText(text)
 	return cut, err == nil && len(cut) != len(text), err
+}
+
+// assignName is PostgreSQL's assignment to NAME (OID 19): truncates to 63
+// bytes on a UTF-8 sequence boundary (NAMEDATALEN - 1).
+func (col *typedColumn) assignName(val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
+	src := val.Src
+	if len(src) != 0 && src[0] != '"' {
+		text, ok := appendScalarText(textBuf, src)
+		if !ok {
+			return nil, false, nil
+		}
+		return sqlast.TruncatePGNameBytes(text), true, nil
+	}
+	if len(src)-2 <= sqlast.PGNameMaxBytes {
+		return nil, false, nil
+	}
+	text, clean := val.StringBytes()
+	if !clean {
+		decoded, ok, err := val.AppendText(textBuf)
+		if err != nil || !ok {
+			return nil, false, col.syntaxError()
+		}
+		text = decoded
+	}
+	cut := sqlast.TruncatePGNameBytes(text)
+	return cut, len(cut) != len(text), nil
 }
 
 // appendScalarText appends the text PostgreSQL casts a number or a boolean to.

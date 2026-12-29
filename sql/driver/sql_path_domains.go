@@ -365,6 +365,8 @@ func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 		return sqlast.SQLTypeText
 	case typedBPChar:
 		return sqlast.SQLTypeBPChar
+	case typedName:
+		return sqlast.SQLTypeName
 	case typedNumeric:
 		return sqlast.SQLTypeNumeric
 	}

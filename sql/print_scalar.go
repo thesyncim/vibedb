@@ -201,7 +201,11 @@ func (p *printer) cast(e *ScalarExpr) {
 			p.raw("json")
 		}
 	case ScalarCastArray:
-		p.raw("text[]")
+		if e.CastHint == ScalarCastHintName {
+			p.raw("name[]")
+		} else {
+			p.raw("text[]")
+		}
 	case ScalarCastVector:
 		p.raw("vector")
 	}
@@ -232,6 +236,9 @@ func textTypeName(hint ScalarCastHint) string {
 	}
 	if hint == ScalarCastHintQChar {
 		return `"char"`
+	}
+	if hint == ScalarCastHintName {
+		return "name"
 	}
 	if s := [...]string{
 		ScalarCastHintInterval: "interval", ScalarCastHintTimestamp: "timestamp",

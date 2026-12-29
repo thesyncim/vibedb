@@ -108,6 +108,7 @@ type statementScalarNode struct {
 	isJSON            bool
 	isJSONB           bool
 	isQChar           bool
+	isName            bool
 	isInterval        bool
 	isTimestamp       bool
 	timestampKind     sqlast.TimestampTypeKind

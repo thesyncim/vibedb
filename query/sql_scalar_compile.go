@@ -163,6 +163,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 			isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
 			isQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
+			isName:        expr.CastHint == sqlast.ScalarCastHintName,
 			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 			timestampKind: castTSKind,
@@ -384,6 +385,8 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 			} else if expr.CastHint == sqlast.ScalarCastHintQChar {
 				var buf [4]byte
 				operand.Text = string(appendPGQChar(buf[:0], operand.Text))
+			} else if expr.CastHint == sqlast.ScalarCastHintName {
+				operand.Text = sqlast.TruncatePGName(operand.Text)
 			}
 			return operand, true, true, nil
 		case sqlast.OperandBool:

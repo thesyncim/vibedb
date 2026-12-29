@@ -272,6 +272,22 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		return arenaStringValue(arena, start), nil
 	}
 	if isPGCoreExtFallback(name) {
+		if name == "to_char" && len(argIdx) == 2 {
+			first := r.values[argIdx[0]]
+			second := r.values[argIdx[1]]
+			if first.isNull() || second.isNull() {
+				return nullScalarValue(), nil
+			}
+			if first.value.kind == kindNumber && second.value.kind == kindString {
+				start := len(*arena)
+				var err error
+				*arena, err = appendPGToCharNumber(*arena, first, second.value.sval)
+				if err != nil {
+					return statementScalarValue{}, err
+				}
+				return arenaStringValue(arena, start), nil
+			}
+		}
 		if def, ok := lookupCorePGExtFunc(name); ok {
 			argc := len(argIdx)
 			if argc < def.MinArgs || (def.MaxArgs >= 0 && argc > def.MaxArgs) {

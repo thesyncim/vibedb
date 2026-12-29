@@ -377,6 +377,17 @@ func (p *Parser) parseOrderDirection(tok *token, advance func()) (desc bool, nul
 	} else if tok.kind == tokIdent && tok.kw == kwDesc {
 		desc = true
 		advance()
+	} else if tok.kind == tokIdent && tok.kw == kwUsing {
+		advance()
+		switch tok.kind {
+		case tokLt:
+			advance()
+		case tokGt:
+			desc = true
+			advance()
+		default:
+			return false, 0, p.errfAt(tok.pos, "expected '<' or '>' after USING in ORDER BY")
+		}
 	}
 	if tok.kind == tokIdent && tok.kw == kwNulls {
 		advance()

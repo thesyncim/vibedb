@@ -86,6 +86,10 @@ func (r *statementScalar) evalCast(
 			s = trimRightASCIISpace(s)
 			return statementScalarValue{value: scalar{kind: kindString, sval: s}}, nil
 		}
+		if node.cast == sqlast.ScalarCastText && node.sqlType == sqlast.SQLTypeName && out.value.kind == kindString {
+			s := sqlast.TruncatePGName(out.value.sval)
+			return statementScalarValue{value: scalar{kind: kindString, sval: s}}, nil
+		}
 		if node.isTimestamp && out.value.kind == kindString {
 			var parsed time.Time
 			var ok bool
@@ -127,7 +131,19 @@ func (r *statementScalar) evalCast(
 	case sqlast.ScalarCastJSON:
 		return castScalarJSON(node.pos, left, node.isJSONB, arena, intermediate, intermediateCharge)
 	case sqlast.ScalarCastArray:
-		return castScalarArray(node.pos, left, arena, intermediate, intermediateCharge)
+		out, err := castScalarArray(node.pos, left, arena, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if node.isName && out.value.kind == kindContainer && len(out.value.raw) > 0 && out.value.raw[0] == '[' {
+			start := len(*arena)
+			if truncated, ok := truncateJSONStringArrayNames(*arena, out.value.raw); ok {
+				*arena = truncated
+				return arenaJSONValue(arena, start), nil
+			}
+			*arena = (*arena)[:start]
+		}
+		return out, nil
 	default:
 		return statementScalarValue{}, fmt.Errorf("query: invalid scalar CAST target %d", node.cast)
 	}

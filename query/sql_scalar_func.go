@@ -26,7 +26,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 	case "graph_edges", "graph_path", "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
 		"to_json", "to_jsonb", "json_extract_path", "jsonb_extract_path",
 		"json_strip_nulls", "jsonb_strip_nulls", "jsonb_set", "json_set", "string_to_array",
-		"current_schemas":
+		"current_schemas", "parse_ident":
 		return TypeAny
 	default:
 		if vt, ok := extScalarFuncValueType(name); ok {
@@ -250,6 +250,8 @@ func (r *statementScalar) evalFunc(
 		"array_dims", "array_length", "array_lower", "array_ndims", "array_upper", "cardinality",
 		"array_to_string", "string_to_array":
 		return r.evalMiscFunc(name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
+	case "parse_ident":
+		return r.evalParseIdent(argIdx, arena)
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}

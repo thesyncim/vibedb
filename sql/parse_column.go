@@ -39,6 +39,7 @@ var columnTypeSpecs = map[string]colTypeSpec{
 	"DATERANGE": {sqlType: "DATERANGE"}, "TSVECTOR": {sqlType: "TSVECTOR"}, "TSQUERY": {sqlType: "TSQUERY"},
 	"VECTOR": {sqlType: "VECTOR", flags: colTypeVector}, "SPARSEVEC": {sqlType: "SPARSEVEC", flags: colTypeSparseVec},
 	"VARCHAR": {modified: "VARCHAR"}, "BPCHAR": {modified: "BPCHAR"},
+	"NAME": {sqlType: "NAME"},
 	"CHAR": {sqlType: "BPCHAR(1)", modified: "BPCHAR"}, "NCHAR": {sqlType: "BPCHAR(1)", modified: "BPCHAR"},
 	"CHARACTER": {sqlType: "BPCHAR(1)", modified: "BPCHAR", flags: colTypeCharacter},
 }

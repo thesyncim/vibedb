@@ -132,6 +132,9 @@ const (
 	// ScalarCastHintQChar marks a cast to PostgreSQL's quoted 1-byte "char"
 	// type (pg_catalog."char", OID 18), which interprets \NNN octal escapes.
 	ScalarCastHintQChar
+	// ScalarCastHintName marks a cast or typed constant for PostgreSQL's
+	// internal NAME type (OID 19), which truncates to NAMEDATALEN-1 (63) bytes.
+	ScalarCastHintName
 	// ScalarCastHintJSONB marks a cast to JSONB (canonical sorted-key,
 	// whitespace-free JSON), distinct from text-preserving JSON.
 	ScalarCastHintJSONB
