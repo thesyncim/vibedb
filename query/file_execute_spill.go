@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb-ext/filespill"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -17,10 +18,33 @@ type spillRun struct {
 	size    int64
 }
 
+func (r spillRun) ext() filespill.Run { return filespill.Run{Path: r.path, Size: r.size} }
+
+func mapFilespillErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var be *filespill.BudgetError
+	if errors.As(err, &be) {
+		budgetErr := &SpillBudgetError{Bytes: be.Bytes, Limit: be.Limit}
+		if errors.Is(err, filespill.ErrCorrupt) {
+			return errors.Join(budgetErr, err)
+		}
+		return budgetErr
+	}
+	if errors.Is(err, filespill.ErrCanceled) {
+		return ErrCanceled
+	}
+	if errors.Is(err, filespill.ErrCorrupt) || errors.Is(err, filespill.ErrFrameTooLarge) {
+		return ErrSpillCorrupt
+	}
+	return err
+}
+
 type spillManager struct {
 	batch        [2]*groupBatch
 	phase        int
-	output       *spillOutput
+	fm           *filespill.Manager
 	dir          string
 	files        *bytemap.Set
 	columns      []planColumn
@@ -33,19 +57,13 @@ type spillManager struct {
 	// hook is the production fast path and calls os.Remove directly.
 	removeFile func(string) error
 	// runs and size tally what this execution spilled, and are folded into
-	// ExecStats when it ends. The manager counts into itself rather than
-	// through a pointer to the caller's ExecStats because that pointer was the
-	// last thing forcing a warm execution to allocate: an ExecStats is a
-	// quarter-kilobyte struct, and addressing the local one made escape
-	// analysis move it to the heap on every single call, spilling or not.
+	// ExecStats when it ends without addressing a caller's ExecStats struct.
 	runs uint64
 	size int64
 }
 
-// newSpillManager reuses files as its live-run set. An execution that never
-// spills — the overwhelming majority — must not pay for a map it never writes
-// to, so the set is created on the first create and handed back by cleanup for
-// the next execution to reuse.
+// newSpillManager reuses files as its live-run set. Non-spilling executions
+// avoid allocating filespill.Manager or touching the filesystem until first use.
 func newSpillManager(
 	dir string,
 	files *bytemap.Set,
@@ -55,114 +73,57 @@ func newSpillManager(
 	limit int64,
 	cancel *CancelFlag,
 ) spillManager {
-	manager := spillManager{
+	m := spillManager{
 		dir: dir, files: files, columns: columns, groupScalars: groupScalars,
 		budget: budget, limit: limit, cancel: cancel,
 	}
 	if files != nil && files.Len() > 0 {
-		var missing []string
-		files.Iterate(func(key []byte) bool {
-			path := string(key)
-			info, err := os.Stat(path)
-			switch {
-			case err == nil:
-				manager.live = saturatedBytes(manager.live, info.Size())
-			case errors.Is(err, os.ErrNotExist):
-				missing = append(missing, path)
-			default:
-				// An unstatable leftover still consumes unknown storage. Charge
-				// the whole quota so another run cannot be admitted on the
-				// assumption that it disappeared.
-				if limit >= 0 {
-					manager.live = limit
-				}
-			}
-			return true
+		m.ensureManager()
+	}
+	return m
+}
+
+func (s *spillManager) ensureManager() *filespill.Manager {
+	if s.fm == nil {
+		s.fm = filespill.NewManager(filespill.Options{
+			Dir:        s.dir,
+			Files:      s.files,
+			Limit:      s.limit,
+			RemoveFile: s.removeFile,
 		})
-		for _, path := range missing {
-			files.DeleteString(path)
-		}
+		s.syncFromManager()
 	}
-	return manager
+	return s.fm
 }
 
-type spillQuotaWriter struct {
-	dst       io.Writer
-	remaining int64
-	limit     int64
-	cancel    *CancelFlag
-}
-
-func (w *spillQuotaWriter) Write(src []byte) (int, error) {
-	if err := w.cancel.err(); err != nil {
-		return 0, err
+func (s *spillManager) syncFromManager() {
+	if s.fm == nil {
+		return
 	}
-	if w.limit >= 0 && int64(len(src)) > w.remaining {
-		return 0, &SpillBudgetError{
-			Bytes: saturatedBytes(w.limit, 1),
-			Limit: w.limit,
-		}
-	}
-	n, err := w.dst.Write(src)
-	if w.limit >= 0 {
-		w.remaining -= int64(n)
-	}
-	return n, err
-}
-
-// A manager writes one run at a time. Allocate the writer only on first
-// spill and reset its budget after each merge changes the live byte count.
-type spillOutput struct {
-	buf   *bufio.Writer
-	quota spillQuotaWriter
+	s.files = s.fm.Files()
+	s.live = s.fm.LiveBytes()
+	s.runs = s.fm.Runs()
+	s.size = s.fm.SpilledBytes()
 }
 
 func (s *spillManager) writer(file *os.File) io.Writer {
 	if s.limit < 0 && s.cancel == nil {
 		return file
 	}
-	if s.output == nil {
-		s.output = new(spillOutput)
-	}
-	s.output.quota = spillQuotaWriter{
-		dst: file, remaining: max(s.limit-s.live, 0), limit: s.limit,
-		cancel: s.cancel,
-	}
-	return &s.output.quota
+	return s.ensureManager().Writer(file)
 }
 
 func (s *spillManager) runWriter(f *os.File, size int) *bufio.Writer {
-	if s.output == nil {
-		s.output = new(spillOutput)
-	}
-	dst := s.writer(f)
-	if s.output.buf == nil {
-		s.output.buf = bufio.NewWriterSize(dst, size)
-	} else {
-		s.output.buf.Reset(dst)
-	}
-	return s.output.buf
+	return s.ensureManager().RunWriter(f, size)
 }
 
 func (s *spillManager) create(pattern string) (*os.File, error) {
 	if err := s.cancel.err(); err != nil {
 		return nil, err
 	}
-	f, err := os.CreateTemp(s.dir, pattern)
-	if err == nil {
-		if s.files == nil {
-			s.files = bytemap.NewSet(8)
-		}
-		s.files.AddString(f.Name())
-	}
-	return f, err
-}
-
-func (s *spillManager) unlink(path string) error {
-	if s.removeFile != nil {
-		return s.removeFile(path)
-	}
-	return os.Remove(path)
+	f, err := s.ensureManager().Create(pattern)
+	s.syncFromManager()
+	return f, mapFilespillErr(err)
 }
 
 func (s *spillManager) finish(f *os.File) (spillRun, error) {
@@ -170,40 +131,12 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 		_ = f.Close()
 		return spillRun{}, err
 	}
-	// A run is scratch that dies with the statement: it is never synced.
-	info, err := f.Stat()
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+	run, err := s.ensureManager().Finish(f)
+	s.syncFromManager()
 	if err != nil {
-		return spillRun{}, err
+		return spillRun{}, mapFilespillErr(err)
 	}
-	if err := s.cancel.err(); err != nil {
-		return spillRun{}, err
-	}
-	run := spillRun{path: f.Name(), size: info.Size()}
-	if s.limit >= 0 && (run.size > s.limit-s.live) {
-		budgetErr := &SpillBudgetError{
-			Bytes: saturatedBytes(s.live, run.size),
-			Limit: s.limit,
-		}
-		if removeErr := s.unlink(run.path); removeErr != nil &&
-			!errors.Is(removeErr, os.ErrNotExist) {
-			// The rejected run still occupies disk. Keep it tracked and charge
-			// its actual size so cleanup and the next execution cannot pretend
-			// the quota was reclaimed.
-			s.live = saturatedBytes(s.live, run.size)
-			return spillRun{}, errors.Join(budgetErr, removeErr)
-		}
-		if s.files != nil {
-			s.files.DeleteString(run.path)
-		}
-		return spillRun{}, budgetErr
-	}
-	s.runs++
-	s.size = saturatedBytes(s.size, run.size)
-	s.live = saturatedBytes(s.live, run.size)
-	return run, nil
+	return spillRun{path: run.Path, size: run.Size}, nil
 }
 
 func (s *spillManager) remove(run spillRun) error {
@@ -216,14 +149,16 @@ func (s *spillManager) remove(run spillRun) error {
 		}
 		return nil
 	}
-	if err := s.unlink(run.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if s.fm == nil && s.files == nil && s.removeFile != nil {
+		if err := s.removeFile(run.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		s.live = max(s.live-run.size, 0)
+		return nil
 	}
-	if s.files != nil {
-		s.files.DeleteString(run.path)
-	}
-	s.live = max(s.live-run.size, 0)
-	return nil
+	err := s.ensureManager().Remove(run.ext())
+	s.syncFromManager()
+	return err
 }
 
 // cleanup removes every run this execution left behind and returns the emptied
@@ -238,24 +173,17 @@ func (s *spillManager) cleanup() (*bytemap.Set, error) {
 			s.batch[phase] = nil
 		}
 	}
-	if s.files != nil && s.files.Len() > 0 {
-		var removed []string
-		s.files.Iterate(func(key []byte) bool {
-			path := string(key)
-			if err := s.unlink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				cleanupErr = errors.Join(cleanupErr, err)
-				return true
-			}
-			removed = append(removed, path)
-			return true
-		})
+	if s.fm == nil && (s.files == nil || s.files.Len() == 0) {
 		if cleanupErr == nil {
-			s.files.Reset()
-		} else {
-			for _, path := range removed {
-				s.files.DeleteString(path)
-			}
+			s.live = 0
 		}
+		return s.files, cleanupErr
+	}
+	files, err := s.ensureManager().Cleanup()
+	s.syncFromManager()
+	s.files = files
+	if err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	if cleanupErr == nil {
 		s.live = 0
@@ -264,16 +192,12 @@ func (s *spillManager) cleanup() (*bytemap.Set, error) {
 }
 
 func (s *spillManager) createRunWriter(prefix string, bufSize int, magic [4]byte) (*os.File, *bufio.Writer, error) {
-	f, err := s.create(prefix)
-	if err != nil {
+	if err := s.cancel.err(); err != nil {
 		return nil, nil, err
 	}
-	w := s.runWriter(f, bufSize)
-	if _, err := w.Write(magic[:]); err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return f, w, nil
+	f, w, err := s.ensureManager().CreateRunWriter(prefix, bufSize, magic)
+	s.syncFromManager()
+	return f, w, mapFilespillErr(err)
 }
 
 func (s *spillManager) writeSpillStream(prefix string, bufSize int, magic [4]byte, count int, encode func([]byte, int) []byte) (spillRun, error) {
@@ -314,11 +238,6 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 }
 
 // writeGroups sorts the group frontier by key and streams it to a run file.
-//
-// The sort is in place, which invalidates the caller's key-to-position index —
-// so every caller either clears that index immediately after a success or is
-// abandoning the execution on a failure. Sorting a copy instead would cost one
-// allocation per spill for a frontier the caller is about to drop anyway.
 func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
