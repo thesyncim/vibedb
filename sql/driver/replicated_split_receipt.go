@@ -2,19 +2,14 @@
 
 package driver
 
-import "github.com/thesyncim/vibedb/internal/replicatedstate"
+import (
+	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+)
 
 // SplitReceiptCut pins only positive direct-write evidence for a co-located
 // child. Applied entries already have a durable quorum; the witness file is
 // separately synced and does not require checkpointing the user tables.
 func (a *ReplicatedApply) SplitReceiptCut() (*replicatedstate.SplitReceiptCut, error) {
-	if a == nil || a.database == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return nil, err
-	}
-	return a.machine.SplitReceiptCut()
+	return replapply.SplitReceiptCut(a.replApplyHost())
 }

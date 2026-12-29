@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
@@ -17,7 +18,6 @@ import (
 
 // OpenReplicatedShardStoreWithApply opens an activated root only when both the
 // retained base SQL/WAL identity and the complete private apply identity match.
-// Both comparisons occur before namespace or transaction recovery.
 func OpenReplicatedShardStoreWithApply(
 	path string,
 	expected ReplicatedShardStoreIdentity,
@@ -71,11 +71,6 @@ func OpenReplicatedShardStoreWithApply(
 	return &Database{connector: &dbConnector{db: core}}, nil
 }
 
-// OpenReplicatedShardStoreWithApplyForSettlement recovers the crash window in
-// which activation's catalog publication became durable but the random hidden
-// storage identity did not reach its caller. The retained base identity and
-// complete intended options are checked before recovery; success returns the
-// full identity that must be durably retained for ordinary future opens.
 func openReplicatedShardStoreWithApplyMode(
 	path string,
 	expected ReplicatedShardStoreIdentity,
@@ -94,9 +89,7 @@ func openReplicatedShardStoreWithApplyMode(
 	}
 	if _, err := os.Stat(absolute); err != nil {
 		if os.IsNotExist(err) {
-			return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-				"%w: %s", ErrReplicatedApplyUninitialized, absolute,
-			)
+			return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
 		}
 		return nil, ReplicatedApplyIdentity{}, err
 	}
@@ -120,12 +113,6 @@ func OpenReplicatedShardStoreWithApplyForSettlement(
 	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedApplySettlement)
 }
 
-// OpenReplicatedShardStoreForChildStageResume recovers only the non-serving
-// split-child activation interval after the apply descriptor is durable. It is
-// the sole SQL open policy allowed to admit a missing checkpoint certificate
-// beside an exact clean staged user image. NewSession and ordinary apply stay
-// fenced until OpenReplicatedChildStage reclaims a sealed cursor and completes
-// or reuses the authenticated seed transition.
 func OpenReplicatedShardStoreForChildStageResume(
 	path string,
 	expected ReplicatedShardStoreIdentity,
@@ -135,11 +122,7 @@ func OpenReplicatedShardStoreForChildStageResume(
 }
 
 // OpenReplicatedApply creates or acquires the sole trusted apply claim over an
-// exactly bound root. First activation requires an empty user table and
-// publishes the hidden system target before its catalog descriptor. The
-// returned identity must be retained for exact restart. If catalog publication
-// is indeterminate, the identity is returned with the error and no claim; an
-// exact same-handle retry or the settlement open resolves the outcome.
+// exactly bound root.
 func (d *Database) OpenReplicatedApply(
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
@@ -168,8 +151,6 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 }
 
 // OpenPrivateLedgerSplitApply opens an exclusively owned, non-serving voter.
-// The machine is borrowed from the claim only until adoption into its Raft
-// runtime. A partially imported machine refuses every normal operation.
 func (d *Database) OpenPrivateLedgerSplitApply(
 	expected ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions, child replicatedstate.RequestLedgerRange,
@@ -204,9 +185,6 @@ func (d *Database) openReplicatedApplyMachine(
 		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
 	}
 
-	// Keep connector.mu through activation and claim publication. Connect takes
-	// the same lock, so no SQL session can slip between the refs==0 proof and
-	// the lifetime reference installed below.
 	d.connector.mu.Lock()
 	defer d.connector.mu.Unlock()
 	if d.connector.closed || d.connector.db == nil {
@@ -243,23 +221,16 @@ func (d *Database) openReplicatedApplyMachine(
 		SealedCapacity: true, PortableCapacity: true,
 	}
 	if core.txnLog == nil || core.txnLog.Options() != wantTxnOptions {
-		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-			"%w: transaction-marker profile", ErrReplicatedApplyMismatch,
-		)
+		return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: transaction-marker profile", ErrReplicatedApplyMismatch)
 	}
 	if core.checkpointGroup == nil {
 		if err := core.txnLog.EnsureMinted(); err != nil {
-			return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-				"vibedb: qualify replicated transaction marker: %w", err,
-			)
+			return nil, ReplicatedApplyIdentity{}, fmt.Errorf("vibedb: qualify replicated transaction marker: %w", err)
 		}
 	}
-
 	t := core.tables.get(expected.UserTable)
 	if t == nil || t.collection == nil {
-		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
-		)
+		return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: replicated user table is unavailable", ErrReplicatedApplyMismatch)
 	}
 	if bootstrapRows != 0 && (core.catalog.getReplicatedApply() != nil || expected.RelationCount != 1) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
@@ -281,31 +252,20 @@ func (d *Database) openReplicatedApplyMachine(
 		return nil, identity, err
 	}
 	if core.getReplicatedApplyTable() == nil {
-		return nil, identity, fmt.Errorf(
-			"%w: hidden table is not open", ErrReplicatedApplyMismatch,
-		)
+		return nil, identity, fmt.Errorf("%w: hidden table is not open", ErrReplicatedApplyMismatch)
 	}
 	groupMembers, err := replicatedApplyCheckpointMembers(expected, core)
 	if err != nil {
 		return nil, identity, err
 	}
 	if core.checkpointGroup == nil {
-		cgOpts := durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true, OverlaySlotGeometry: true}
-		if bootstrapRows != 0 {
-			cgOpts.BootstrapTable = t.collection
-		}
-		core.checkpointGroup, err = durable.NewCheckpointGroup(
-			core.txnLog, groupMembers, cgOpts,
-		)
+		cgOpts := replapply.BuildCheckpointGroupOptions(options.WALBacked, bootstrapRows, t.collection)
+		core.checkpointGroup, err = durable.NewCheckpointGroup(core.txnLog, groupMembers, cgOpts)
 		if err != nil {
-			return nil, identity, fmt.Errorf(
-				"vibedb: activate replicated checkpoint group: %w", err,
-			)
+			return nil, identity, fmt.Errorf("vibedb: activate replicated checkpoint group: %w", err)
 		}
 	} else if !core.checkpointGroup.Owns(groupMembers) {
-		return nil, identity, fmt.Errorf(
-			"%w: checkpoint-group membership", ErrReplicatedApplyMismatch,
-		)
+		return nil, identity, fmt.Errorf("%w: checkpoint-group membership", ErrReplicatedApplyMismatch)
 	}
 	claim := &ReplicatedApply{
 		owner: d.connector, database: core, table: t, identity: identity,
@@ -331,17 +291,12 @@ func (d *Database) openReplicatedApplyMachine(
 			Validation: replicatedstate.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
-		relations,
-		core.txnLog,
-		machineOptions,
+		relations, core.txnLog, machineOptions,
 	)
 	if err != nil {
 		return nil, identity, fmt.Errorf("vibedb: open replicated state machine: %w", err)
 	}
 	claim.machine = machine
-	// Recover the replica-local schema stream before publishing the claim.
-	// Unlike a serving mutation, installing a private artifact capture does
-	// not require all replicas to start from the same applied cut.
 	if err := claim.restoreSchemaCaptureLocked(); err != nil {
 		return nil, identity, fmt.Errorf("vibedb: recover schema capture: %w", err)
 	}
@@ -350,11 +305,6 @@ func (d *Database) openReplicatedApplyMachine(
 	return claim, identity, nil
 }
 
-// replicatedApplyLocalIndexes converts the cold SQL catalog into the native
-// exact-index manifest consumed by replicatedstate.Open. No name or pointer is
-// resolved while applying a command: Open canonicalizes these definitions,
-// authenticates them in the schema-generation contract, and binds them to the
-// already-open table handle.
 func (t *table) replicatedApplyLocalIndexes() []store.IndexDefinition {
 	if t == nil || t.meta == nil || t.meta.Columnar || len(t.meta.Indexes) == 0 {
 		return nil
@@ -366,8 +316,6 @@ func (t *table) replicatedApplyLocalIndexes() []store.IndexDefinition {
 			Paths:  append([]string(nil), t.meta.Indexes[i].Paths...),
 			Unique: t.meta.Indexes[i].Unique,
 		}
-		// A replicated USING tin declaration must stay tin when applied:
-		// an exact index over the same path answers a different question.
 		if t.meta.Indexes[i].Method == indexMethodTin {
 			result[i].Kind = store.IndexTin
 		}
@@ -393,9 +341,7 @@ func replicatedApplyRelations(
 		relation := base.Relations[ordinal]
 		table := database.tables.get(relation.Table)
 		if table == nil || table.collection == nil {
-			return nil, fmt.Errorf(
-				"%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table,
-			)
+			return nil, fmt.Errorf("%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table)
 		}
 		spec := &result[ordinal]
 		spec.Target.Table = table.collection
@@ -411,8 +357,6 @@ func replicatedApplyRelations(
 			return nil, ErrReplicatedApplyMismatch
 		}
 	}
-	// Added relations follow the base relations in the order their steps
-	// added them, which is the overlay's slot order.
 	relations := database.getReplicatedRelations()
 	for i := range relations {
 		slot := len(base.Relations) + i + 1
@@ -424,84 +368,36 @@ func replicatedApplyRelations(
 	return result, nil
 }
 
-// replicatedApplyCheckpointMembers returns the exact dense ownership set used
-// by apply, snapshot capture, receiver activation, and restart. Keeping this
-// construction in one place prevents a newly added relation from escaping the
-// checkpoint cut while still preserving the singleton member order.
 func replicatedApplyCheckpointMembers(
 	base ReplicatedShardStoreIdentity,
 	database *database,
 ) ([]durable.NamedTable, error) {
-	applyTable := database.getReplicatedApplyTable()
-	if database == nil || applyTable == nil ||
-		base.RelationCount == 0 ||
-		len(base.Relations) != int(base.RelationCount) {
+	if database == nil {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	relations := database.getReplicatedRelations()
-	captureTable := database.getReplicatedCaptureTable()
-	capacity := int(base.RelationCount) + 1 + len(relations)
-	if captureTable != nil {
-		capacity++
-	}
-	members := make([]durable.NamedTable, 0, capacity)
-	members = append(members, durable.NamedTable{
-		Name: replicatedstate.SystemTableName, Table: applyTable,
-	})
-	for ordinal := range base.Relations {
-		relation := base.Relations[ordinal]
-		table := database.tables.get(relation.Table)
-		if table == nil || table.collection == nil {
-			return nil, fmt.Errorf(
-				"%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table,
-			)
-		}
-		members = append(members, durable.NamedTable{
-			Name: relation.Table, Table: table.collection,
-		})
-	}
-	for i := range relations {
-		members = append(members, durable.NamedTable{
-			Name: relations[i].entry.Name, Table: relations[i].table,
-		})
-	}
-	if captureTable != nil {
-		members = append(members, durable.NamedTable{
-			Name:  replicatedstate.TransitionCaptureTableName,
-			Table: captureTable,
-		})
-	}
-	return members, nil
+	return replapply.ApplyCheckpointMembers(
+		toReplStoreIdentity(base),
+		database.getReplicatedApplyTable(),
+		database.getReplicatedCaptureTable(),
+		func(name string) *durable.Table {
+			t := database.tables.get(name)
+			if t == nil {
+				return nil
+			}
+			return t.collection
+		},
+		toReplOpenRelations(database.getReplicatedRelations()),
+		ErrReplicatedApplyMismatch,
+	)
 }
 
 func replicatedStateBindingAt(
 	identity ReplicatedShardStoreIdentity,
 	owned distribution.KeyRange,
 ) replicatedstate.Binding {
-	b := identity.Binding
-	return replicatedstate.Binding{
-		ClusterID:             replication.ID128(b.ClusterID),
-		ClusterIncarnation:    replication.ID128(b.ClusterIncarnation),
-		TopologyRecoveryEpoch: b.TopologyRecoveryEpoch,
-		Distribution:          b.Distribution, Shard: b.Shard,
-		AllocationGeneration:   b.AllocationGeneration,
-		ShardIncarnation:       replication.ID128(b.ShardIncarnation),
-		GroupID:                replication.ID128(b.GroupID),
-		ActivePolicyGeneration: b.Authority.ActivePolicyGeneration,
-		ProtectionEpoch:        b.Authority.ProtectionEpoch,
-		OwnershipEpoch:         b.Authority.OwnershipEpoch,
-		SchemaGeneration:       b.Authority.SchemaGeneration,
-		RoutingVersion:         b.Authority.RoutingVersion,
-		RouteGeneration:        b.Authority.RouteGeneration,
-		OwnedRange:             owned,
-	}
+	return replapply.StateBindingAt(toReplStoreIdentity(identity), owned)
 }
 
 func replicatedStateTableLimits(limits ReplicatedShardStoreLimits) replicatedstate.TableLimits {
-	return replicatedstate.TableLimits{
-		MaxKeyBytes:          limits.MaxKeyBytes,
-		MaxDocumentBytes:     limits.MaxDocumentBytes,
-		MaxDistinctMutations: limits.MaxBatchDocuments,
-		MaxBatchBytes:        limits.MaxBatchBytes,
-	}
+	return replapply.StateTableLimits(toReplLimits(limits))
 }

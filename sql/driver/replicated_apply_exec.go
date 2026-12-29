@@ -3,11 +3,11 @@
 package driver
 
 import (
-	"crypto/sha256"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
+	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -21,11 +21,6 @@ func (a *ReplicatedApply) observeMutationAttempt(
 	if a == nil || a.table == nil || keys.Len() == 0 {
 		return
 	}
-	// The core invokes this only while the wrapper still holds database.mu.
-	// A generation move proves publication; a sticky persistence failure makes
-	// the in-process outcome uncertain. A checkpoint-group decision failure can
-	// report the same uncertainty without changing either table signal, so
-	// its explicit outcome-unknown classification also advances conservatively.
 	if a.attemptState == replicatedAttemptIdle ||
 		(a.table.collection.Generation() == a.attemptGeneration &&
 			a.table.collection.PersistenceError() == nil &&
@@ -41,264 +36,83 @@ func (a *ReplicatedApply) observeMutationAttempt(
 	a.attemptKeys.keys = replicatedstate.AttemptedMutationKeys{}
 }
 
-// ApplyNormal implements raftmodel.StateMachine under the SQL publication
-// lock, pairing durable user/system mutation with conflict-clock publication.
-func (a *ReplicatedApply) ApplyNormal(
-	meta raftmodel.ApplyMeta,
-	data []byte,
-) (raftmodel.Publication, error) {
-	publication, _, err := a.applyNormal(meta, data, false)
+// ApplyNormal implements raftmodel.StateMachine under the SQL publication lock.
+func (a *ReplicatedApply) ApplyNormal(meta raftmodel.ApplyMeta, data []byte) (raftmodel.Publication, error) {
+	publication, _, err := replapply.ApplyNormal(a.replApplyHost(), meta, data, false)
 	return publication, err
 }
 
-// ApplyNormalWithCompletion carries the original durable result to the Raft
-// settlement lane without changing explicit post-apply lookup semantics.
-func (a *ReplicatedApply) ApplyNormalWithCompletion(
-	meta raftmodel.ApplyMeta, data []byte,
-) (raftmodel.Publication, []byte, error) {
-	return a.applyNormal(meta, data, true)
+// ApplyNormalWithCompletion carries the original durable result to the Raft settlement lane.
+func (a *ReplicatedApply) ApplyNormalWithCompletion(meta raftmodel.ApplyMeta, data []byte) (raftmodel.Publication, []byte, error) {
+	return replapply.ApplyNormal(a.replApplyHost(), meta, data, true)
 }
 
-func (a *ReplicatedApply) applyNormal(
-	meta raftmodel.ApplyMeta, data []byte, captureCompletion bool,
-) (raftmodel.Publication, []byte, error) {
-	if a == nil || a.database == nil {
-		return raftmodel.Publication{}, nil, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return raftmodel.Publication{}, nil, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return raftmodel.Publication{}, nil, err
-	}
-	a.attemptGeneration = a.table.collection.Generation()
-	a.attemptState = replicatedAttemptSingle
-	var publication raftmodel.Publication
-	var completion []byte
-	var err error
-	if captureCompletion {
-		publication, completion, err = a.machine.ApplyNormalWithCompletion(meta, data)
-	} else {
-		publication, err = a.machine.ApplyNormal(meta, data)
-	}
-	a.attemptState = replicatedAttemptIdle
-	a.attemptGeneration = 0
-	return publication, completion, err
-}
-
-// ApplyNormalBatch implements raftmodel.NormalBatchStateMachine under one SQL
-// publication lock. The underlying Machine publishes an exact prefix through
-// one checkpoint-group transaction and reports the union of its logically
-// attempted user keys to the conflict clock.
+// ApplyNormalBatch implements raftmodel.NormalBatchStateMachine under one SQL publication lock.
 func (a *ReplicatedApply) ApplyNormalBatch(
 	entries []raftmodel.NormalApply,
 	dataChainWitnesses [][32]byte,
 ) (int, raftmodel.Publication, error) {
-	return a.applyNormalBatch(entries, dataChainWitnesses, nil)
+	return replapply.ApplyNormalBatch(a.replApplyHost(), entries, dataChainWitnesses, nil)
 }
 
-// ApplyNormalBatchWithCompletions is ApplyNormalBatch with bounded original
-// result capture for the direct settlement lane.
+// ApplyNormalBatchWithCompletions is ApplyNormalBatch with bounded original result capture.
 func (a *ReplicatedApply) ApplyNormalBatchWithCompletions(
 	entries []raftmodel.NormalApply,
 	dataChainWitnesses [][32]byte,
 	completions *raftmodel.NormalApplyBatchCompletions,
 ) (int, raftmodel.Publication, error) {
-	if completions == nil {
-		return a.applyNormalBatch(entries, dataChainWitnesses, nil)
-	}
-	completions.Reset()
-	return a.applyNormalBatch(entries, dataChainWitnesses, completions)
-}
-
-func (a *ReplicatedApply) applyNormalBatch(
-	entries []raftmodel.NormalApply,
-	dataChainWitnesses [][32]byte,
-	completions *raftmodel.NormalApplyBatchCompletions,
-) (int, raftmodel.Publication, error) {
-	clear(dataChainWitnesses[:min(len(entries), len(dataChainWitnesses))])
-	if a == nil || a.database == nil {
-		return 0, raftmodel.Publication{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return 0, raftmodel.Publication{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return 0, raftmodel.Publication{}, err
-	}
-	a.attemptGeneration = a.table.collection.Generation()
-	a.attemptState = replicatedAttemptBatch
-	var (
-		applied     int
-		publication raftmodel.Publication
-		err         error
-	)
 	if completions != nil {
-		applied, publication, err = a.machine.ApplyNormalBatchWithCompletions(
-			entries, dataChainWitnesses, completions,
-		)
-		if err == nil && applied > 0 {
-			a.batchCompletionBatches++
-			captured := 0
-			complete := true
-			for index := 0; index < applied; index++ {
-				if len(entries[index].Data) == 0 {
-					continue
-				}
-				if _, ok := completions.Completion(index); ok {
-					captured++
-				} else {
-					complete = false
-				}
-			}
-			a.batchCompletionEntries += uint64(captured)
-			if complete {
-				a.batchCompletionComplete++
-			}
-		}
-	} else {
-		applied, publication, err = a.machine.ApplyNormalBatch(entries, dataChainWitnesses)
+		completions.Reset()
 	}
-	a.attemptState = replicatedAttemptIdle
-	a.attemptGeneration = 0
-	return applied, publication, err
+	return replapply.ApplyNormalBatch(a.replApplyHost(), entries, dataChainWitnesses, completions)
 }
 
 // BatchCompletionStats returns a detached fast-settlement counter cut.
 func (a *ReplicatedApply) BatchCompletionStats() ReplicatedApplyBatchCompletionStats {
-	if a == nil || a.database == nil {
-		return ReplicatedApplyBatchCompletionStats{}
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if a.checkLocked() != nil {
-		return ReplicatedApplyBatchCompletionStats{}
-	}
-	return ReplicatedApplyBatchCompletionStats{
-		Batches: a.batchCompletionBatches, Entries: a.batchCompletionEntries,
-		CompleteBatches: a.batchCompletionComplete,
-	}
+	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (ReplicatedApplyBatchCompletionStats, error) {
+		return ReplicatedApplyBatchCompletionStats{
+			Batches: a.batchCompletionBatches, Entries: a.batchCompletionEntries,
+			CompleteBatches: a.batchCompletionComplete,
+		}, nil
+	})
+	return v
 }
 
-// ApplyConfiguration implements raftmodel.StateMachine under the SQL
-// publication lock.
-func (a *ReplicatedApply) ApplyConfiguration(
-	meta raftmodel.ApplyMeta,
-	conf *pb.ConfState,
-) (raftmodel.Publication, error) {
-	if a == nil || a.database == nil {
-		return raftmodel.Publication{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return raftmodel.Publication{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
-		return raftmodel.Publication{}, err
-	}
-	return a.machine.ApplyConfiguration(meta, conf)
+// ApplyConfiguration implements raftmodel.StateMachine under the SQL publication lock.
+func (a *ReplicatedApply) ApplyConfiguration(meta raftmodel.ApplyMeta, conf *pb.ConfState) (raftmodel.Publication, error) {
+	return replapply.ApplyConfiguration(a.replApplyHost(), meta, conf)
 }
 
-// InstallSnapshot implements raftmodel.StateMachine. The underlying machine
-// initializes from its exact static bootstrap or binds an already-staged exact
-// candidate to a certified immutable Raft base.
-func (a *ReplicatedApply) InstallSnapshot(
-	snapshot *pb.Snapshot,
-) (raftmodel.Publication, error) {
-	if a == nil || a.database == nil {
-		return raftmodel.Publication{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return raftmodel.Publication{}, err
-	}
-	if a.walBaseState >= walBaseSelectActive {
-		return raftmodel.Publication{}, ErrReplicatedApplyBusy
-	}
-	pending := a.activationBasePending
-	if pending != ([sha256.Size]byte{}) {
-		certificate, err := replicatedstate.OpenSnapshotBase(snapshot)
-		if err != nil || certificate.Digest != pending {
-			return raftmodel.Publication{}, errors.Join(
-				ErrReplicatedApplyBasePending, err,
-			)
-		}
-	}
-	publication, err := a.machine.InstallSnapshot(snapshot)
-	if err == nil && pending != ([sha256.Size]byte{}) {
-		if a.database.checkpointGroup == nil {
-			return publication, ErrReplicatedApplyMismatch
-		}
-		if err = a.database.checkpointGroup.Checkpoint(); err != nil {
-			return publication, err
-		}
-		a.activationBasePending = [sha256.Size]byte{}
-		a.database.setReplicatedSeedPending(false)
-	}
-	return publication, err
+// InstallSnapshot implements raftmodel.StateMachine.
+func (a *ReplicatedApply) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication, error) {
+	return replapply.InstallSnapshot(a.replApplyHost(), snapshot)
 }
 
-// AdmitCommand delegates the bounded, non-reserving pre-proposal check. A nil
-// result does not grant serving or reserve session capacity.
+// AdmitCommand delegates the bounded, non-reserving pre-proposal check.
 func (a *ReplicatedApply) AdmitCommand(data []byte) error {
-	return a.AdmitCommandAt(data, hlc.Timestamp{})
+	return replapply.AdmitCommandAt(a.replApplyHost(), data, hlc.Timestamp{})
 }
 
-// AdmitCommandAt is AdmitCommand with the proposing leader's estimate of the
-// commit clock its entry will apply at (replicatedstate.Machine.AdmitCommandAt).
+// AdmitCommandAt is AdmitCommand with the proposing leader's commit clock estimate.
 func (a *ReplicatedApply) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
-	if a == nil || a.database == nil {
-		return ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkActiveLocked(); err != nil {
-		return err
-	}
-	err := a.machine.AdmitCommandAt(data, leaderClock)
-	if err == nil {
-		return nil
-	}
-	// Machine admission returns the exact first causal error even when that
-	// error poisons the durable apply boundary. Attach the constant-size health
-	// result so a Runtime can terminally classify the first failure rather than
-	// discovering ErrApplyPoisoned only on a later proposal.
-	if _, healthErr := a.machine.SessionCapacityState(); healthErr != nil {
-		return errors.Join(err, healthErr)
-	}
-	return err
+	return replapply.AdmitCommandAt(a.replApplyHost(), data, leaderClock)
 }
 
 // LookupCompletion returns an owned exact completion envelope.
-func (a *ReplicatedApply) LookupCompletion(
-	data []byte,
-) (replicatedstate.CompletionLookup, error) {
+func (a *ReplicatedApply) LookupCompletion(data []byte) (replicatedstate.CompletionLookup, error) {
 	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
 		return a.machine.LookupCompletion(data)
 	})
 }
 
 // LookupCompletionInto returns an exact completion in caller-owned storage.
-// The destination contract is defined by
-// [replicatedstate.Machine.LookupCompletionInto].
-func (a *ReplicatedApply) LookupCompletionInto(
-	data []byte,
-	dst []byte,
-) (replicatedstate.CompletionLookup, error) {
+func (a *ReplicatedApply) LookupCompletionInto(data []byte, dst []byte) (replicatedstate.CompletionLookup, error) {
 	return replicatedApplyRead(a, false, func() (replicatedstate.CompletionLookup, error) {
 		return a.machine.LookupCompletionInto(data, dst)
 	})
 }
 
-// BeginCompletionLookupBatch captures one exact completion snapshot and holds
-// the SQL publication fence until EndCompletionLookupBatch. Every lookup in
-// the batch observes the same activated ReplicatedApply owner and durable cut.
+// BeginCompletionLookupBatch captures one exact completion snapshot under the SQL read fence.
 func (a *ReplicatedApply) BeginCompletionLookupBatch(
 	workspace *CompletionLookupWorkspace,
 	expected raftmodel.Publication,
@@ -326,8 +140,7 @@ func (a *ReplicatedApply) BeginCompletionLookupBatch(
 	return nil
 }
 
-// LookupCompletionIntoWorkspace resolves one command through the exact cut
-// held by BeginCompletionLookupBatch into caller-owned result storage.
+// LookupCompletionIntoWorkspace resolves one command through the held batch cut.
 func (a *ReplicatedApply) LookupCompletionIntoWorkspace(
 	workspace *CompletionLookupWorkspace,
 	data []byte,
@@ -339,11 +152,8 @@ func (a *ReplicatedApply) LookupCompletionIntoWorkspace(
 	return a.machine.LookupCompletionIntoWorkspace(&workspace.machine, data, dst)
 }
 
-// EndCompletionLookupBatch releases the exact completion snapshot and SQL
-// publication fence. The workspace remains warm for a later batch.
-func (a *ReplicatedApply) EndCompletionLookupBatch(
-	workspace *CompletionLookupWorkspace,
-) error {
+// EndCompletionLookupBatch releases the exact completion snapshot and SQL read fence.
+func (a *ReplicatedApply) EndCompletionLookupBatch(workspace *CompletionLookupWorkspace) error {
 	if a == nil || a.database == nil || workspace == nil || workspace.owner != a {
 		return replicatedstate.ErrCompletionWorkspaceBusy
 	}
@@ -364,16 +174,7 @@ func (workspace *CompletionLookupWorkspace) Release() error {
 	return workspace.machine.Release()
 }
 
-// DirectCommitReceipt only exposes a positive, exact applied witness while
-// this SQL incarnation is still live.
+// DirectCommitReceipt only exposes a positive, exact applied witness while live.
 func (a *ReplicatedApply) DirectCommitReceipt(command replication.CommandView, manifest [32]byte) (int64, bool) {
-	if a == nil || a.database == nil {
-		return 0, false
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if a.checkLocked() != nil || a.checkActivationBaseLocked() != nil {
-		return 0, false
-	}
-	return a.machine.DirectCommitReceipt(command, manifest)
+	return replapply.DirectCommitReceipt(a.replApplyHost(), command, manifest)
 }
