@@ -210,47 +210,23 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 		if e != nil {
 			return e
 		}
-		batch := make([]seedDocument, 0, min(128, limits.MaxBatchDocuments))
-		size := 0
-		flush := func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			err := target.collection.Update(func(w *durable.WriteBatch) error {
-				for _, r := range batch {
-					if e := w.Put([]byte(r.key), r.document); e != nil {
-						return e
-					}
-				}
-				return nil
-			})
-			clear(batch)
-			batch = batch[:0]
-			size = 0
-			return err
-		}
+		batch := newRawSeedBatch(min(128, limits.MaxBatchDocuments), limits.MaxBatchBytes)
 		for _, doc := range t.rows.all {
-			key, e := target.documentKey(doc, limits.MaxKeyBytes)
+			key, e := target.appendDocumentKey(nil, doc, limits.MaxKeyBytes)
 			if e != nil {
 				return e
 			}
-			if len(batch) > 0 && size+len(doc)+len(key) > limits.MaxBatchBytes {
-				if e = flush(); e != nil {
-					return e
-				}
+			if e = batch.addContext(ctx, nil, target.collection, key, doc); e != nil {
+				return e
 			}
-			batch = append(batch, seedDocument{key: key, document: doc})
-			size += len(key) + len(doc)
-			if len(batch) == cap(batch) || size >= 256<<10 {
-				if e = flush(); e != nil {
+			if len(batch.keys) == cap(batch.keys) || batch.bytes >= 256<<10 {
+				if e = batch.flushContext(ctx, nil, target.collection); e != nil {
 					return e
 				}
 			}
 		}
-		if len(batch) != 0 {
-			if e = flush(); e != nil {
-				return e
-			}
+		if e = batch.flushContext(ctx, nil, target.collection); e != nil {
+			return e
 		}
 		if target.collection.Len() != uint64(t.rows.count) {
 			return fmt.Errorf("snapshot key mismatch for %q", name)

@@ -215,11 +215,8 @@ func (c *conn) execPermUpdateWithTempDep(
 		rowsToUpdate = append(rowsToUpdate, matchedRow{pkVal: pkScalar, newDoc: append([]byte(nil), newDoc...)})
 	}
 	if len(rowsToUpdate) == 0 {
-		if returning != nil && returned != nil {
-			c.pointDocs.Reset()
-			if err := c.runReturningFromPointDocs(returning, returned); err != nil {
-				return nil, err
-			}
+		if err := c.finishEmptyTempReturning(returning, returned); err != nil {
+			return nil, err
 		}
 		return result{affected: 0}, nil
 	}

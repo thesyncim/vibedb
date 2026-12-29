@@ -9,8 +9,82 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 )
+
+type rawSeedBatch struct {
+	keys  [][]byte
+	docs  [][]byte
+	bytes int
+	limit int
+}
+
+func newRawSeedBatch(capacity, maxBatchBytes int) rawSeedBatch {
+	return rawSeedBatch{
+		keys:  make([][]byte, 0, capacity),
+		docs:  make([][]byte, 0, capacity),
+		limit: maxBatchBytes,
+	}
+}
+
+func (b *rawSeedBatch) reset() {
+	clear(b.keys)
+	clear(b.docs)
+	b.keys = b.keys[:0]
+	b.docs = b.docs[:0]
+	b.bytes = 0
+}
+
+func (b *rawSeedBatch) flush(candidate *table, collection *durable.Table) error {
+	if len(b.keys) == 0 {
+		return nil
+	}
+	var err error
+	if candidate != nil && candidate.isColumnar() {
+		err = candidate.putColumnarDocsToStore(collection, b.keys, b.docs)
+	} else {
+		err = collection.Update(func(write *durable.WriteBatch) error {
+			for i := range b.keys {
+				if putErr := write.Put(b.keys[i], b.docs[i]); putErr != nil {
+					return putErr
+				}
+			}
+			return nil
+		})
+	}
+	b.reset()
+	return err
+}
+
+func (b *rawSeedBatch) flushContext(ctx context.Context, candidate *table, collection *durable.Table) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return b.flush(candidate, collection)
+}
+
+func (b *rawSeedBatch) add(candidate *table, collection *durable.Table, key, doc []byte) error {
+	return b.addContext(nil, candidate, collection, key, doc)
+}
+
+func (b *rawSeedBatch) addContext(ctx context.Context, candidate *table, collection *durable.Table, key, doc []byte) error {
+	size := len(key) + len(doc)
+	if size > b.limit {
+		return durable.ErrBatchTooLarge
+	}
+	if len(b.keys) == cap(b.keys) || b.bytes > b.limit-size {
+		if err := b.flushContext(ctx, candidate, collection); err != nil {
+			return err
+		}
+	}
+	b.keys = append(b.keys, key)
+	b.docs = append(b.docs, doc)
+	b.bytes += size
+	return nil
+}
 
 func (d *database) replaceTableStorageLockedContext(
 	ctx context.Context,
@@ -22,6 +96,26 @@ func (d *database) replaceTableStorageLockedContext(
 	return d.replaceTableStorageWithGeneratedLockedContext(
 		ctx, name, indexes, schema, copyDocuments, nil, nil, nil,
 	)
+}
+
+func (d *database) reattachTxnTableLocked(col *durable.Table) error {
+	err := d.txnLog.AdoptTable(col)
+	if err != nil {
+		d.retainTxnReattachLocked(col)
+	}
+	return err
+}
+
+func (d *database) fenceTableDirLocked(label string) error {
+	d.tableDirFencePending = true
+	if err := d.directorySync(d.dataDir); err != nil {
+		return fmt.Errorf(
+			"%w: fence %s: %w",
+			durable.ErrCommitOutcomeUnknown, label, err,
+		)
+	}
+	d.tableDirFencePending = false
+	return nil
 }
 
 // swapTableIncarnationLocked detaches old from the txnLog, adopts candidate,
@@ -54,10 +148,7 @@ func (d *database) swapTableIncarnationLocked(
 		}
 		detachedOld = true
 		if candidate.collection == nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
+			adoptErr := d.reattachTxnTableLocked(old.collection)
 			return errors.Join(
 				errors.New("vibedb: replacement table has no durable table"),
 				adoptErr,
@@ -65,10 +156,7 @@ func (d *database) swapTableIncarnationLocked(
 			)
 		}
 		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptTable(old.collection)
-			if adoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
+			adoptErr := d.reattachTxnTableLocked(old.collection)
 			return errors.Join(
 				fmt.Errorf("vibedb: attach %s %q to transaction log: %w", label, name, err),
 				adoptErr,
@@ -111,10 +199,7 @@ func (d *database) swapTableIncarnationLocked(
 		}
 		var oldAdoptErr error
 		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
-			if oldAdoptErr != nil {
-				d.retainTxnReattachLocked(old.collection)
-			}
+			oldAdoptErr = d.reattachTxnTableLocked(old.collection)
 		}
 		if candidateDetachErr != nil {
 			candPath := d.tablePathForMeta(candidate.meta)
@@ -266,31 +351,7 @@ func (d *database) buildReplacementStorageCoreLocked(
 		var snapshot *durable.Snapshot
 		snapshot, err = old.collection.Snapshot()
 		if err == nil {
-			batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
-			batchBytes := 0
-			flush := func() error {
-				if len(batch) == 0 {
-					return nil
-				}
-				if candidate.isColumnar() {
-					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
-						return putErr
-					}
-				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
-					for i := range batch {
-						if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
-							return putErr
-						}
-					}
-					return nil
-				}); updateErr != nil {
-					return updateErr
-				}
-				clear(batch)
-				batch = batch[:0]
-				batchBytes = 0
-				return nil
-			}
+			batch := newRawSeedBatch(collection.MaxBatchDocuments(), collection.MaxBatchBytes())
 			err = old.rangeSnapshotRaw(snapshot, collection.MaxKeyBytes(), func(key, document []byte) error {
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
@@ -300,22 +361,10 @@ func (d *database) buildReplacementStorageCoreLocked(
 					return rewriteErr
 				}
 				copied++
-				entryBytes := len(newKey) + len(docCopy)
-				if entryBytes > collection.MaxBatchBytes() {
-					return durable.ErrBatchTooLarge
-				}
-				if len(batch) == collection.MaxBatchDocuments() ||
-					batchBytes > collection.MaxBatchBytes()-entryBytes {
-					if flushErr := flush(); flushErr != nil {
-						return flushErr
-					}
-				}
-				batch = append(batch, seedDocument{key: newKey, document: docCopy})
-				batchBytes += entryBytes
-				return nil
+				return batch.add(candidate, collection, byteview.Bytes(newKey), docCopy)
 			})
 			if err == nil {
-				err = flush()
+				err = batch.flush(candidate, collection)
 			}
 			if closeErr := snapshot.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
@@ -441,25 +490,15 @@ func (d *database) publishTableStorageLocked(
 	if err := publishJournalSibling(tmpPath, path); err != nil {
 		return cleanup(err)
 	}
-	d.tableDirFencePending = true
-	if err := d.directorySync(d.dataDir); err != nil {
-		return cleanup(fmt.Errorf(
-			"%w: fence published SQL recovery journal: %w",
-			durable.ErrCommitOutcomeUnknown, err,
-		))
+	if err := d.fenceTableDirLocked("published SQL recovery journal"); err != nil {
+		return cleanup(err)
 	}
-	d.tableDirFencePending = false
 	if err := publishNewPath(tmpPath, path); err != nil {
 		return cleanup(err)
 	}
-	d.tableDirFencePending = true
-	if err := d.directorySync(d.dataDir); err != nil {
-		return cleanup(fmt.Errorf(
-			"%w: fence published SQL store: %w",
-			durable.ErrCommitOutcomeUnknown, err,
-		))
+	if err := d.fenceTableDirLocked("published SQL store"); err != nil {
+		return cleanup(err)
 	}
-	d.tableDirFencePending = false
 
 	finalFile, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -527,14 +566,8 @@ func (d *database) discardUnpublishedStorageLocked(
 		}
 	}
 	if removed {
-		d.tableDirFencePending = true
-		if err := d.directorySync(d.dataDir); err != nil {
-			result = errors.Join(result, fmt.Errorf(
-				"%w: fence unpublished SQL storage cleanup: %w",
-				durable.ErrCommitOutcomeUnknown, err,
-			))
-		} else {
-			d.tableDirFencePending = false
+		if err := d.fenceTableDirLocked("unpublished SQL storage cleanup"); err != nil {
+			result = errors.Join(result, err)
 		}
 	}
 	if removeFailed {

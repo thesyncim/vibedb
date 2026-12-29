@@ -250,25 +250,34 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 		return s.conn.execCreateTempIndex(ctx, s)
 	case sqlast.KindDropIndex:
 		return s.conn.execDropTempIndex(ctx, s.tree.DropIndex)
-	case sqlast.KindInsert:
-		if s.tempOp {
-			return s.conn.execInsertTemp(ctx, s, args, nil, nil)
-		}
-		return s.conn.execInsertPermFromTemp(ctx, s, args, nil, nil)
-	case sqlast.KindUpdate:
-		if s.tempOp {
-			return s.conn.execUpdateTemp(ctx, s, args, nil, nil)
-		}
-		return s.conn.execPermUpdateWithTempDep(ctx, s, args, nil, nil)
-	case sqlast.KindDelete:
-		if s.tempOp {
-			return s.conn.execDeleteTemp(ctx, s, args, nil, nil)
-		}
-		return s.conn.execPermDeleteWithTempDep(ctx, s, args, nil, nil)
+	case sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete:
+		return s.execTempMutation(ctx, args, nil, nil)
 	case sqlast.KindMerge:
 		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported temporary table statement %s", s.tree.Kind)
+	}
+}
+
+func (s *stmt) execTempMutation(ctx context.Context, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
+	switch s.tree.Kind {
+	case sqlast.KindInsert:
+		if s.tempOp {
+			return s.conn.execInsertTemp(ctx, s, args, returning, returned)
+		}
+		return s.conn.execInsertPermFromTemp(ctx, s, args, returning, returned)
+	case sqlast.KindUpdate:
+		if s.tempOp {
+			return s.conn.execUpdateTemp(ctx, s, args, returning, returned)
+		}
+		return s.conn.execPermUpdateWithTempDep(ctx, s, args, returning, returned)
+	case sqlast.KindDelete:
+		if s.tempOp {
+			return s.conn.execDeleteTemp(ctx, s, args, returning, returned)
+		}
+		return s.conn.execPermDeleteWithTempDep(ctx, s, args, returning, returned)
+	default:
+		return nil, fmt.Errorf("vibedb: unsupported temporary RETURNING statement %s", s.tree.Kind)
 	}
 }
 
@@ -305,30 +314,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open pagedReader) 
 			return nil, ErrReadOnlyTransaction
 		}
 		var cursor query.Cursor
-		var err error
-		switch s.tree.Kind {
-		case sqlast.KindInsert:
-			if s.tempOp {
-				_, err = s.conn.execInsertTemp(ctx, s, args, s.query, &cursor)
-			} else {
-				_, err = s.conn.execInsertPermFromTemp(ctx, s, args, s.query, &cursor)
-			}
-		case sqlast.KindUpdate:
-			if s.tempOp {
-				_, err = s.conn.execUpdateTemp(ctx, s, args, s.query, &cursor)
-			} else {
-				_, err = s.conn.execPermUpdateWithTempDep(ctx, s, args, s.query, &cursor)
-			}
-		case sqlast.KindDelete:
-			if s.tempOp {
-				_, err = s.conn.execDeleteTemp(ctx, s, args, s.query, &cursor)
-			} else {
-				_, err = s.conn.execPermDeleteWithTempDep(ctx, s, args, s.query, &cursor)
-			}
-		default:
-			return nil, fmt.Errorf("vibedb: unsupported temporary RETURNING statement %s", s.tree.Kind)
-		}
-		if err != nil {
+		if _, err := s.execTempMutation(ctx, args, s.query, &cursor); err != nil {
 			return nil, err
 		}
 		s.conn.open = true

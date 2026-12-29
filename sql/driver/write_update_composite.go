@@ -123,9 +123,7 @@ type singlePassJSONPatch struct {
 
 // skipFlatJSONValue advances past one RFC 8259 JSON value starting at doc[i].
 func skipFlatJSONValue(doc []byte, i int) (int, bool) {
-	for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\r' || doc[i] == '\n') {
-		i++
-	}
+	i = skipWS(doc, i)
 	if i >= len(doc) {
 		return 0, false
 	}
@@ -200,10 +198,7 @@ func patchJSONObjectSinglePass(
 	maxDocumentBytes int,
 ) (out []byte, ok bool) {
 	n := len(doc)
-	i := 0
-	for i < n && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\r' || doc[i] == '\n') {
-		i++
-	}
+	i := skipWS(doc, 0)
 	if i >= n || doc[i] != '{' {
 		return dst, false
 	}
@@ -226,9 +221,7 @@ func patchJSONObjectSinglePass(
 	wroteAny := false
 
 	for {
-		for i < n && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\r' || doc[i] == '\n') {
-			i++
-		}
+		i = skipWS(doc, i)
 		if i >= n {
 			return dst, false
 		}
@@ -259,17 +252,11 @@ func patchJSONObjectSinglePass(
 			return dst, false
 		}
 		keyName := byteview.String(doc[keyStart:keyEnd])
-		afterKey := keyEnd + 1
-		for afterKey < n && (doc[afterKey] == ' ' || doc[afterKey] == '\t' || doc[afterKey] == '\r' || doc[afterKey] == '\n') {
-			afterKey++
-		}
+		afterKey := skipWS(doc, keyEnd+1)
 		if afterKey >= n || doc[afterKey] != ':' {
 			return dst, false
 		}
-		valStart := afterKey + 1
-		for valStart < n && (doc[valStart] == ' ' || doc[valStart] == '\t' || doc[valStart] == '\r' || doc[valStart] == '\n') {
-			valStart++
-		}
+		valStart := skipWS(doc, afterKey+1)
 		valEnd, vok := skipFlatJSONValue(doc, valStart)
 		if !vok {
 			return dst, false
@@ -295,10 +282,7 @@ func patchJSONObjectSinglePass(
 			spanStart = valEnd
 		}
 
-		i = valEnd
-		for i < n && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\r' || doc[i] == '\n') {
-			i++
-		}
+		i = skipWS(doc, valEnd)
 		if i >= n {
 			return dst, false
 		}
@@ -317,10 +301,7 @@ func patchJSONObjectSinglePass(
 	}
 
 	// Ensure no trailing non-whitespace bytes.
-	for i < n && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\r' || doc[i] == '\n') {
-		i++
-	}
-	if i != n {
+	if skipWS(doc, i) != n {
 		return dst, false
 	}
 

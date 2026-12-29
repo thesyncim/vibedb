@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -409,13 +410,9 @@ func (c *conn) changeTableLocked(t *writeTurn, held **table) (sqldriver.Result, 
 	if target.meta.Partitioning != nil {
 		if target.meta.Partitioning.isParent() {
 			if statement.Kind() != query.DMLInsert {
-				return c.changePartitionedRowsLocked(ctx, statement, t.args, target, t.returning, t.cursor)
+				return nil, errors.New("vibedb: internal error: partitioned UPDATE/DELETE must execute through transactional routing")
 			}
-			var source *insertSelectPlan
-			if t.prepared != nil {
-				source = t.prepared.insertSource
-			}
-			return c.insertPartitionedLocked(ctx, statement, t.args, target, source, t.returning, t.cursor)
+			return nil, errors.New("vibedb: internal error: partitioned INSERT must execute through transactional routing")
 		}
 		if statement.Kind() == query.DMLInsert && target.meta.Partitioning.isChild() {
 			if err := c.validateChildPartitionInsertLocked(statement.Tree().Insert, t.args, target); err != nil {

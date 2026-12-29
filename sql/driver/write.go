@@ -483,18 +483,26 @@ func operandValueWithValidation(
 	return nil, errors.New("vibedb: flat INSERT values must be JSON scalars or placeholders")
 }
 
-func (t *table) documentKey(document []byte, maxKeyBytes int) (string, error) {
+func (t *table) appendDocumentKey(dst []byte, document []byte, maxKeyBytes int) ([]byte, error) {
 	if len(t.primaries) <= 1 {
-		return documentKey(document, t.meta.PrimaryKey, t.primary, maxKeyBytes)
+		out, _, err := appendDocumentKey(dst, document, t.meta.PrimaryKey, t.primary, maxKeyBytes)
+		return out, err
 	}
-	var scratch [128]byte
-	buf := scratch[:0]
 	for i, cp := range t.primaries {
 		var err error
-		buf, _, err = appendDocumentKey(buf, document, t.meta.PrimaryKeys[i], cp, maxKeyBytes-len(buf))
+		dst, _, err = appendDocumentKey(dst, document, t.meta.PrimaryKeys[i], cp, maxKeyBytes-len(dst))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
+	}
+	return dst, nil
+}
+
+func (t *table) documentKey(document []byte, maxKeyBytes int) (string, error) {
+	var scratch [128]byte
+	buf, err := t.appendDocumentKey(scratch[:0], document, maxKeyBytes)
+	if err != nil {
+		return "", err
 	}
 	return string(buf), nil
 }

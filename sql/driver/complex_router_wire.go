@@ -288,39 +288,35 @@ func asComplexNonNegInt(v any) (int, bool) {
 	}
 }
 
-func asComplexSimpleConfig(v any) bool {
+func extractComplexStringArg(v any) (string, bool) {
 	switch x := v.(type) {
 	case string:
-		return strings.EqualFold(x, "simple")
+		return x, true
 	case *string:
-		return x != nil && strings.EqualFold(*x, "simple")
+		if x == nil {
+			return "", false
+		}
+		return *x, true
 	case []byte:
-		return strings.EqualFold(byteview.String(x), "simple")
+		return byteview.String(x), true
 	case *[]byte:
-		return x != nil && strings.EqualFold(byteview.String(*x), "simple")
+		if x == nil {
+			return "", false
+		}
+		return byteview.String(*x), true
 	default:
-		return false
+		return "", false
 	}
 }
 
+func asComplexSimpleConfig(v any) bool {
+	s, ok := extractComplexStringArg(v)
+	return ok && strings.EqualFold(s, "simple")
+}
+
 func appendComplexTSQueryTerm(dst []byte, v any) ([]byte, bool) {
-	var raw string
-	switch x := v.(type) {
-	case string:
-		raw = x
-	case *string:
-		if x == nil {
-			return dst, false
-		}
-		raw = *x
-	case []byte:
-		raw = byteview.String(x)
-	case *[]byte:
-		if x == nil {
-			return dst, false
-		}
-		raw = byteview.String(*x)
-	default:
+	raw, ok := extractComplexStringArg(v)
+	if !ok {
 		return dst, false
 	}
 	start, end := 0, len(raw)
@@ -358,6 +354,27 @@ func bindComplexPairKey(dst []byte, scope, part []byte) ([]byte, bool) {
 	out = append(out, 0)
 	out = append(out, part...)
 	return out, true
+}
+
+func resolveComplexTSVKey(dst, scope []byte, args []any, cfgIdx, termIdx int, constTerm string) ([]byte, bool) {
+	if cfgIdx >= 0 && (cfgIdx >= len(args) || !asComplexSimpleConfig(args[cfgIdx])) {
+		return nil, false
+	}
+	if len(scope)+1 > cap(dst) {
+		return nil, false
+	}
+	out := append(dst[:0], scope...)
+	out = append(out, 0)
+	if termIdx >= 0 {
+		if termIdx >= len(args) {
+			return nil, false
+		}
+		return appendComplexTSQueryTerm(out, args[termIdx])
+	}
+	if len(constTerm) > cap(out)-len(out) {
+		return nil, false
+	}
+	return append(out, constTerm...), true
 }
 
 func (plan *complexRouterPlan) resolveArgs(args []any, ra *resolvedComplexArgs) bool {
@@ -442,59 +459,17 @@ func (plan *complexRouterPlan) resolveArgs(args []any, ra *resolvedComplexArgs) 
 	}
 
 	if plan.parentTSVCol != "" {
-		if plan.parentCfgParamIdx >= 0 {
-			if plan.parentCfgParamIdx >= len(args) || !asComplexSimpleConfig(args[plan.parentCfgParamIdx]) {
-				return false
-			}
-		}
-		if len(ra.scope)+1 > len(ra.parentBuf) {
+		pk, ok := resolveComplexTSVKey(ra.parentBuf[:0], ra.scope, args, plan.parentCfgParamIdx, plan.parentTermParamIdx, plan.parentTerm)
+		if !ok {
 			return false
-		}
-		pk := append(ra.parentBuf[:0], ra.scope...)
-		pk = append(pk, 0)
-		if plan.parentTermParamIdx >= 0 {
-			if plan.parentTermParamIdx >= len(args) {
-				return false
-			}
-			var ok bool
-			pk, ok = appendComplexTSQueryTerm(pk, args[plan.parentTermParamIdx])
-			if !ok {
-				return false
-			}
-		} else {
-			if len(plan.parentTerm) > cap(pk)-len(pk) {
-				return false
-			}
-			pk = append(pk, plan.parentTerm...)
 		}
 		ra.parentKey = pk
 	}
 
 	if plan.acctTSVCol != "" {
-		if plan.acctCfgParamIdx >= 0 {
-			if plan.acctCfgParamIdx >= len(args) || !asComplexSimpleConfig(args[plan.acctCfgParamIdx]) {
-				return false
-			}
-		}
-		if len(ra.scope)+1 > len(ra.acctBuf) {
+		ak, ok := resolveComplexTSVKey(ra.acctBuf[:0], ra.scope, args, plan.acctCfgParamIdx, plan.acctTermParamIdx, plan.acctTerm)
+		if !ok {
 			return false
-		}
-		ak := append(ra.acctBuf[:0], ra.scope...)
-		ak = append(ak, 0)
-		if plan.acctTermParamIdx >= 0 {
-			if plan.acctTermParamIdx >= len(args) {
-				return false
-			}
-			var ok bool
-			ak, ok = appendComplexTSQueryTerm(ak, args[plan.acctTermParamIdx])
-			if !ok {
-				return false
-			}
-		} else {
-			if len(plan.acctTerm) > cap(ak)-len(ak) {
-				return false
-			}
-			ak = append(ak, plan.acctTerm...)
 		}
 		ra.acctKey = ak
 	}

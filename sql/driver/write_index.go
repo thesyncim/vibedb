@@ -79,6 +79,72 @@ func (d *database) createIndexContext(
 ) (sqldriver.Result, error) {
 	return d.createIndexContextJob(ctx, statement, 0)
 }
+func (d *database) prepareCreateIndexLocked(
+	statement *query.DMLStatement,
+) (definition query.IndexDefinition, t *table, exists bool, err error) {
+	if d.catalog.hasReplicatedShardStore() {
+		return definition, nil, false, ErrDirectWriteFenced
+	}
+	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
+		return definition, nil, false, err
+	}
+	definition, err = statement.LowerIndex()
+	if err != nil {
+		return definition, nil, false, err
+	}
+	if err := validateIndexDefinition(definition); err != nil {
+		return definition, nil, false, err
+	}
+	t, ok := d.tables.find(definition.Table)
+	if !ok {
+		return definition, nil, false, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
+	}
+	if definition.Unique {
+		if err := d.clusterRoutingState().validateUniqueIndexLocality(
+			definition.Table, definition.Definition.Name,
+			definition.Definition.Paths,
+		); err != nil {
+			return definition, nil, false, err
+		}
+	}
+	for _, index := range t.meta.Indexes {
+		if index.Name == definition.Definition.Name {
+			if definition.IfNotExists {
+				return definition, t, true, nil
+			}
+			return definition, nil, false, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
+		}
+	}
+	return definition, t, false, nil
+}
+
+func mapCreateIndexErr(err error, definition query.IndexDefinition) error {
+	if errors.Is(err, store.ErrIndexExists) {
+		return fmt.Errorf("%w: %q", ErrIndexExists, definition.Definition.Name)
+	}
+	if errors.Is(err, durable.ErrIndexBuildInProgress) {
+		return fmt.Errorf("%w: table %q", ErrIndexBuildInProgress, definition.Table)
+	}
+	return err
+}
+
+func (d *database) publishIndexCatalogLocked(t *table, jobID uint64, label string) error {
+	t.schemaRev = d.nextTableSchemaRevLocked()
+	d.advanceLayoutEpochLocked()
+	published, persistErr := d.persistCatalogJobLocked(jobID)
+	if persistErr != nil {
+		d.catalogWritePending = !published
+		if published {
+			return persistErr
+		}
+		return fmt.Errorf(
+			"%w: durable %s committed before SQL catalog publication: %v",
+			durable.ErrCommitOutcomeUnknown, label, persistErr,
+		)
+	}
+	return nil
+}
+
 func (d *database) createIndexContextJob(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -91,49 +157,18 @@ func (d *database) createIndexContextJob(
 		d.mu.Unlock()
 		return nil, sqldriver.ErrBadConn
 	}
-	if d.catalog.hasReplicatedShardStore() {
-		d.mu.Unlock()
-		return nil, ErrDirectWriteFenced
-	}
 	if err := d.settleCatalogLocked(); err != nil {
 		d.mu.Unlock()
 		return nil, err
 	}
-	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
-		d.mu.Unlock()
-		return nil, err
-	}
-	definition, err := statement.LowerIndex()
+	definition, t, exists, err := d.prepareCreateIndexLocked(statement)
 	if err != nil {
 		d.mu.Unlock()
 		return nil, err
 	}
-	if err := validateIndexDefinition(definition); err != nil {
+	if exists {
 		d.mu.Unlock()
-		return nil, err
-	}
-	t, exists := d.tables.find(definition.Table)
-	if !exists {
-		d.mu.Unlock()
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
-	}
-	if definition.Unique {
-		if err := d.clusterRoutingState().validateUniqueIndexLocality(
-			definition.Table, definition.Definition.Name,
-			definition.Definition.Paths,
-		); err != nil {
-			d.mu.Unlock()
-			return nil, err
-		}
-	}
-	for _, index := range t.meta.Indexes {
-		if index.Name == definition.Definition.Name {
-			d.mu.Unlock()
-			if definition.IfNotExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
-		}
+		return result{}, nil
 	}
 	if t.isColumnar() {
 		defer d.mu.Unlock()
@@ -194,14 +229,8 @@ func (d *database) createIndexContextJob(
 	if errors.Is(err, store.ErrIndexExists) && definition.IfNotExists {
 		err = nil
 	}
-	if errors.Is(err, store.ErrIndexExists) {
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, definition.Definition.Name)
-	}
-	if errors.Is(err, durable.ErrIndexBuildInProgress) {
-		return nil, fmt.Errorf("%w: table %q", ErrIndexBuildInProgress, definition.Table)
-	}
 	if err != nil {
-		return nil, err
+		return nil, mapCreateIndexErr(err, definition)
 	}
 	if err := lockContext(ctx, &d.mu); err != nil {
 		if mErr := d.markPendingIndexMirrorLocked(definition.Table, t); mErr != nil {
@@ -219,25 +248,17 @@ func (d *database) createIndexContextJob(
 	// The durable index publication is already visible through snapshots of
 	// this exact table object, even if refreshing or persisting its SQL mirror
 	// fails below.
-	t.schemaRev = d.nextTableSchemaRevLocked()
-	d.advanceLayoutEpochLocked()
 	if _, syncErr := t.syncIndexMeta(); syncErr != nil {
+		t.schemaRev = d.nextTableSchemaRevLocked()
+		d.advanceLayoutEpochLocked()
 		d.catalogWritePending = true
 		return nil, fmt.Errorf(
 			"%w: durable index committed before SQL catalog refresh: %v",
 			durable.ErrCommitOutcomeUnknown, syncErr,
 		)
 	}
-	published, persistErr := d.persistCatalogJobLocked(jobID)
-	if persistErr != nil {
-		d.catalogWritePending = !published
-		if published {
-			return nil, persistErr
-		}
-		return nil, fmt.Errorf(
-			"%w: durable index committed before SQL catalog publication: %v",
-			durable.ErrCommitOutcomeUnknown, persistErr,
-		)
+	if err := d.publishIndexCatalogLocked(t, jobID, "index"); err != nil {
+		return nil, err
 	}
 	return result{}, nil
 }
@@ -290,16 +311,6 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 		if errors.Is(err, store.ErrIndexExists) && definition.IfNotExists {
 			return result{}, nil
 		}
-		if errors.Is(err, store.ErrIndexExists) {
-			return nil, fmt.Errorf(
-				"%w: %q", ErrIndexExists, definition.Definition.Name,
-			)
-		}
-		if errors.Is(err, durable.ErrIndexBuildInProgress) {
-			return nil, fmt.Errorf(
-				"%w: table %q", ErrIndexBuildInProgress, definition.Table,
-			)
-		}
 		if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 			// The durable page catalog is authoritative for the Unique bit. Mirror
 			// whatever is observable and retain a pending SQL-catalog repair.
@@ -308,7 +319,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 			d.advanceLayoutEpochLocked()
 			return nil, err
 		}
-		return nil, err
+		return nil, mapCreateIndexErr(err, definition)
 	}
 
 	// A nil durable result proves publication. Install the in-memory constraint
@@ -327,18 +338,8 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 			durable.ErrCommitOutcomeUnknown, syncErr,
 		)
 	}
-	t.schemaRev = d.nextTableSchemaRevLocked()
-	d.advanceLayoutEpochLocked()
-	published, persistErr := d.persistCatalogJobLocked(jobID)
-	if persistErr != nil {
-		d.catalogWritePending = !published
-		if published {
-			return nil, persistErr
-		}
-		return nil, fmt.Errorf(
-			"%w: durable unique index committed before SQL catalog publication: %v",
-			durable.ErrCommitOutcomeUnknown, persistErr,
-		)
+	if err := d.publishIndexCatalogLocked(t, jobID, "unique index"); err != nil {
+		return nil, err
 	}
 	return result{}, nil
 }
@@ -348,38 +349,12 @@ func (d *database) createIndexLockedContext(
 	statement *query.DMLStatement,
 	jobID uint64,
 ) (sqldriver.Result, error) {
-	if d.catalog.hasReplicatedShardStore() {
-		return nil, ErrDirectWriteFenced
-	}
-	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
-		return nil, err
-	}
-	definition, err := statement.LowerIndex()
+	definition, t, exists, err := d.prepareCreateIndexLocked(statement)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateIndexDefinition(definition); err != nil {
-		return nil, err
-	}
-	t, exists := d.tables.find(definition.Table)
-	if !exists {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
-	}
-	if definition.Unique {
-		if err := d.clusterRoutingState().validateUniqueIndexLocality(
-			definition.Table, definition.Definition.Name,
-			definition.Definition.Paths,
-		); err != nil {
-			return nil, err
-		}
-	}
-	for _, index := range t.meta.Indexes {
-		if index.Name == definition.Definition.Name {
-			if definition.IfNotExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
-		}
+	if exists {
+		return result{}, nil
 	}
 	if t.collection != nil && !t.isColumnar() {
 		return nil, errors.New(

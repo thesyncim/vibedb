@@ -67,16 +67,9 @@ func (d *database) createPartitionChildLockedContextJob(
 			return nil, err
 		}
 	}
-	columnar := parent.meta.Columnar
-	if ct.AccessMethod != "" {
-		switch ct.AccessMethod {
-		case "columnar":
-			columnar = true
-		case "row", "heap", "document":
-			columnar = false
-		default:
-			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
-		}
+	columnar, err := parseTableAccessMethod(ct.AccessMethod, parent.meta.Columnar)
+	if err != nil {
+		return nil, err
 	}
 	child, childMeta, err := d.buildChildTableLocked(childName, spec.Parent, parent, desc, spec.Default, columnar)
 	if err != nil {
@@ -94,19 +87,61 @@ func (d *database) createPartitionChildLockedContextJob(
 	}
 	d.catalog.Tables.set(childName, childMeta)
 	d.tables.set(childName, child)
-	if published, perr := d.persistCatalogJobLocked(jobID); perr != nil {
+	if err := d.commitPartitionCatalogLocked(jobID, func() {
+		pm.Children = oldChildren
+		pm.DefaultChild = oldDefault
+		d.catalog.Tables.remove(childName)
+		d.tables.remove(childName)
+	}); err != nil {
+		return nil, err
+	}
+	return result{}, nil
+}
+
+func parseTableAccessMethod(method string, defaultColumnar bool) (bool, error) {
+	switch method {
+	case "":
+		return defaultColumnar, nil
+	case "columnar":
+		return true, nil
+	case "row", "heap", "document":
+		return false, nil
+	default:
+		return false, fmt.Errorf("vibedb: unsupported table access method %q", method)
+	}
+}
+
+func (d *database) commitPartitionCatalogLocked(jobID uint64, restore func()) error {
+	published, err := d.persistCatalogJobLocked(jobID)
+	if err != nil {
 		if !published {
-			pm.Children = oldChildren
-			pm.DefaultChild = oldDefault
-			d.catalog.Tables.remove(childName)
-			d.tables.remove(childName)
+			restore()
 		} else {
 			d.advanceLayoutEpochLocked()
 		}
-		return nil, perr
+		return err
 	}
 	d.advanceLayoutEpochLocked()
-	return result{}, nil
+	return nil
+}
+
+func resolvePartitionChildDesc(
+	parentName, childName string,
+	pm *tablePartitionMeta,
+	spec *sqlast.PartitionOfSpec,
+) (desc childPartitionMeta, newChildren []childPartitionMeta, err error) {
+	if spec.Default {
+		if pm.DefaultChild != "" {
+			return desc, nil, fmt.Errorf("vibedb: partitioned table %q already has default partition %q", parentName, pm.DefaultChild)
+		}
+		return childPartitionMeta{Name: childName}, nil, nil
+	}
+	desc, err = buildChildPartitionMeta(childName, pm.KeyType, spec)
+	if err != nil {
+		return desc, nil, err
+	}
+	newChildren, _, err = insertChildSorted(pm.Children, desc)
+	return desc, newChildren, err
 }
 
 func (d *database) buildChildTableLocked(
@@ -227,20 +262,13 @@ func (d *database) ensureAutoPartitionChildrenLocked(
 		d.catalog.Tables.set(pc.name, pc.meta)
 		d.tables.set(pc.name, pc.tbl)
 	}
-	if published, err := d.persistCatalogLocked(); err != nil {
-		if !published {
-			pm.Children = oldChildren
-			for _, pc := range created {
-				d.catalog.Tables.remove(pc.name)
-				d.tables.remove(pc.name)
-			}
-		} else {
-			d.advanceLayoutEpochLocked()
+	return d.commitPartitionCatalogLocked(0, func() {
+		pm.Children = oldChildren
+		for _, pc := range created {
+			d.catalog.Tables.remove(pc.name)
+			d.tables.remove(pc.name)
 		}
-		return err
-	}
-	d.advanceLayoutEpochLocked()
-	return nil
+	})
 }
 
 func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
@@ -272,23 +300,9 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 	}
 	pm := parent.meta.Partitioning
 	spec := alt.PartitionBound
-	var desc childPartitionMeta
-	var newChildren []childPartitionMeta
-	var err error
-	if spec.Default {
-		if pm.DefaultChild != "" {
-			return fmt.Errorf("vibedb: partitioned table %q already has default partition %q", parentName, pm.DefaultChild)
-		}
-		desc = childPartitionMeta{Name: childName}
-	} else {
-		desc, err = buildChildPartitionMeta(childName, pm.KeyType, spec)
-		if err != nil {
-			return err
-		}
-		newChildren, _, err = insertChildSorted(pm.Children, desc)
-		if err != nil {
-			return err
-		}
+	desc, newChildren, err := resolvePartitionChildDesc(parentName, childName, pm, spec)
+	if err != nil {
+		return err
 	}
 	if err := validateAttachPartitionRowsLocked(ctx, parentName, childName, child, pm, desc, spec.Default); err != nil {
 		return err
@@ -313,18 +327,11 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 		newChildPart.Children = []childPartitionMeta{desc}
 	}
 	child.meta.Partitioning = newChildPart
-	if published, perr := d.persistCatalogLocked(); perr != nil {
-		if !published {
-			pm.Children = oldChildren
-			pm.DefaultChild = oldDefault
-			child.meta.Partitioning = oldChildPart
-		} else {
-			d.advanceLayoutEpochLocked()
-		}
-		return perr
-	}
-	d.advanceLayoutEpochLocked()
-	return nil
+	return d.commitPartitionCatalogLocked(0, func() {
+		pm.Children = oldChildren
+		pm.DefaultChild = oldDefault
+		child.meta.Partitioning = oldChildPart
+	})
 }
 
 func validateAttachColumnSchema(parentName, childName string, parentMeta, childMeta *tableMeta) error {
@@ -468,20 +475,43 @@ func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 		}
 		return err
 	}
-	if published, perr := d.persistCatalogLocked(); perr != nil {
-		if !published {
-			pm.Children = oldChildren
-			pm.DefaultChild = oldDefault
-			if child != nil && child.meta != nil {
-				child.meta.Partitioning = oldChildPart
-			}
-		} else {
-			d.advanceLayoutEpochLocked()
+	return d.commitPartitionCatalogLocked(0, func() {
+		pm.Children = oldChildren
+		pm.DefaultChild = oldDefault
+		if child != nil && child.meta != nil {
+			child.meta.Partitioning = oldChildPart
 		}
-		return perr
+	})
+}
+
+func (d *database) dropPartitionChildrenBatchedLocked(
+	ctx context.Context,
+	parentName string,
+	pm *tablePartitionMeta,
+	children []string,
+	errContext string,
+) (int64, error) {
+	var totalDropped int64
+	for len(children) > 0 {
+		avail := maxRetiredTables - len(d.retired)
+		if avail <= 0 {
+			if err := d.settleDroppedTablesLocked(); err != nil {
+				return totalDropped, err
+			}
+			avail = maxRetiredTables - len(d.retired)
+			if avail <= 0 {
+				return totalDropped, fmt.Errorf("%w: retirement queue full during %s", ErrTooManyRetiredTables, errContext)
+			}
+		}
+		batchSize := min(len(children), avail)
+		dropped, err := d.dropPartitionBatchLocked(ctx, parentName, pm, children[:batchSize])
+		totalDropped += dropped
+		if err != nil {
+			return totalDropped, err
+		}
+		children = children[batchSize:]
 	}
-	d.advanceLayoutEpochLocked()
-	return nil
+	return totalDropped, nil
 }
 
 // expirePartitionsLocked atomically detaches all child partitions whose upper
@@ -514,28 +544,7 @@ func (d *database) expirePartitionsLocked(ctx context.Context, alt *sqlast.Alter
 	if len(expired) == 0 {
 		return 0, nil
 	}
-	var totalDropped int64
-	for len(expired) > 0 {
-		avail := maxRetiredTables - len(d.retired)
-		if avail <= 0 {
-			if err := d.settleDroppedTablesLocked(); err != nil {
-				return totalDropped, err
-			}
-			avail = maxRetiredTables - len(d.retired)
-			if avail <= 0 {
-				return totalDropped, fmt.Errorf("%w: retirement queue full during EXPIRE PARTITIONS", ErrTooManyRetiredTables)
-			}
-		}
-		batchSize := min(len(expired), avail)
-		batch := expired[:batchSize]
-		expired = expired[batchSize:]
-		dropped, err := d.dropPartitionBatchLocked(ctx, parentName, pm, batch)
-		totalDropped += dropped
-		if err != nil {
-			return totalDropped, err
-		}
-	}
-	return totalDropped, nil
+	return d.dropPartitionChildrenBatchedLocked(ctx, parentName, pm, expired, "EXPIRE PARTITIONS")
 }
 
 func (d *database) dropPartitionBatchLocked(
@@ -578,8 +587,7 @@ func (d *database) dropPartitionBatchLocked(
 
 	reattachDetached := func(baseErr error) error {
 		for _, dt := range detached {
-			if aerr := d.txnLog.AdoptTable(dt); aerr != nil {
-				d.retainTxnReattachLocked(dt)
+			if aerr := d.reattachTxnTableLocked(dt); aerr != nil {
 				baseErr = errors.Join(baseErr, aerr)
 			}
 		}

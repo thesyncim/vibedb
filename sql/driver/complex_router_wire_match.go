@@ -329,13 +329,19 @@ func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan, pare
 	return true
 }
 
+func matchOrPair(orExpr *sqlast.Expr, kindA, kindB sqlast.ExprKind) (*sqlast.Expr, *sqlast.Expr, bool) {
+	if orExpr.Kids[0].Kind == kindA && orExpr.Kids[1].Kind == kindB {
+		return orExpr.Kids[0], orExpr.Kids[1], true
+	}
+	if orExpr.Kids[1].Kind == kindA && orExpr.Kids[0].Kind == kindB {
+		return orExpr.Kids[1], orExpr.Kids[0], true
+	}
+	return nil, nil, false
+}
+
 func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan, parentBase int) bool {
-	var boolSide, exSide *sqlast.Expr
-	if orExpr.Kids[0].Kind == sqlast.ExprCompare && orExpr.Kids[1].Kind == sqlast.ExprExists {
-		boolSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
-	} else if orExpr.Kids[1].Kind == sqlast.ExprCompare && orExpr.Kids[0].Kind == sqlast.ExprExists {
-		boolSide, exSide = orExpr.Kids[1], orExpr.Kids[0]
-	} else {
+	boolSide, exSide, ok := matchOrPair(orExpr, sqlast.ExprCompare, sqlast.ExprExists)
+	if !ok {
 		return false
 	}
 	if boolSide.Op != sqlast.OpEq || boolSide.Negated || boolSide.Value.Kind != sqlast.OperandBool || !boolSide.Value.Bool {
@@ -350,12 +356,8 @@ func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan, parentB
 }
 
 func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan, parentBase int) bool {
-	var tsvSide, exSide *sqlast.Expr
-	if orExpr.Kids[0].Kind == sqlast.ExprScalarTruth && orExpr.Kids[1].Kind == sqlast.ExprExists {
-		tsvSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
-	} else if orExpr.Kids[1].Kind == sqlast.ExprScalarTruth && orExpr.Kids[0].Kind == sqlast.ExprExists {
-		tsvSide, exSide = orExpr.Kids[1], orExpr.Kids[0]
-	} else {
+	tsvSide, exSide, ok := matchOrPair(orExpr, sqlast.ExprScalarTruth, sqlast.ExprExists)
+	if !ok {
 		return false
 	}
 	pCol, pTerm, pCfgOrd, pTermOrd, ok := matchSimpleTSQuery(tsvSide, parentBase)
