@@ -245,7 +245,6 @@ type Workspace struct {
 	// on first use so plans without them pay one pointer.
 	numeric        *sqlScalarDecimal
 	aggregateLease aggregateLease
-	liveComplex    *liveComplexScratch
 }
 
 func (w *Workspace) activeHeapWorkBudget() *heapWorkBudget {

@@ -241,13 +241,6 @@ func (s *Statement) runDirectInto(e *Exec, src Source, args []any) (Cursor, erro
 			s.params, len(args),
 		)
 	}
-	if s.complexRouter != nil {
-		if cur, handled, err := s.tryRunComplexFastPath(e, src, args); err != nil {
-			return Cursor{}, err
-		} else if handled {
-			return cur, nil
-		}
-	}
 	if src.kind == sourceValidatedRaw && s.hasDirectPoint {
 		if raw := (*ValidatedRawSource)(src.payload); raw != nil && len(raw.value) != 0 {
 			if cur, ok, err := s.tryRunDirectPointRaw(e, raw.value, args); ok {
@@ -341,13 +334,6 @@ func (s *Statement) runIntoFrameMode(
 		return Cursor{}, fmt.Errorf(
 			"query: statement has %d placeholder(s) and %d argument(s) were bound",
 			s.params, len(args))
-	}
-	if s.complexRouter != nil {
-		if cur, handled, err := s.tryRunComplexFastPath(e, src, args); err != nil {
-			return Cursor{}, err
-		} else if handled {
-			return cur, nil
-		}
 	}
 	if s.distinctOn != nil {
 		cur, _, err := s.runDistinctOnIntoFrame(e, src, args, frame, false, correlations, bindPlan)
@@ -880,4 +866,33 @@ func (s *Statement) cursor(res *Result) Cursor {
 		c.left = s.limit
 	}
 	return c
+}
+
+// prepareRouterResult ensures res has len(s.names) columns sized for rows cells.
+func (s *Statement) prepareRouterResult(res *Result, rows int) {
+	cols := len(s.names)
+	res.RowCount = rows
+	if cols == 0 {
+		return
+	}
+	if cap(res.Columns) < cols {
+		res.Columns = make([]ResultColumn, cols)
+	} else {
+		res.Columns = res.Columns[:cols]
+	}
+	for c := range cols {
+		rc := &res.Columns[c]
+		rc.Header = s.names[c]
+		if cap(rc.Cells) < rows {
+			rc.Cells = make([]Cell, rows)
+		} else {
+			rc.Cells = rc.Cells[:rows]
+		}
+	}
+}
+
+func routerIntCell(v uint64) Cell { return Cell{kind: TypeNumber, flag: cellInteger, word: v} }
+
+func (s *Statement) routerCursor(res *Result, rows int) Cursor {
+	return Cursor{st: s, res: res, skip: 0, cur: -1, left: rows}
 }

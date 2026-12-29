@@ -110,7 +110,6 @@ type Statement struct {
 	distinctOn     *statementDistinctOn
 	tablePlan      *tableBatchPlan
 	sotaPlan       *SOTAStatementPlan
-	complexRouter  *ComplexFastPathRouter
 	columns        *colPlan           // nil when the statement needs the row executor
 	columnTree     *sqlast.SelectStmt // what columns compile from, or nil
 	directPoint    directPointProgram

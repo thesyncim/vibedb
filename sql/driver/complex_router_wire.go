@@ -29,21 +29,6 @@ const (
 	complexKindSemiJoinFTSTopK
 )
 
-func (k complexRouterKind) explainKind() query.ComplexFastPathKind {
-	switch k {
-	case complexKindSemiJoin, complexKindSemiJoinFTSTopK:
-		return query.ComplexFastPathSemiJoinTopK
-	case complexKindMultiMember:
-		return query.ComplexFastPathMultiMemberBitmap
-	case complexKindDisjunctivePublic, complexKindCrossTableOR:
-		return query.ComplexFastPathDisjunctiveORTopK
-	case complexKindMaterializedCTELateral:
-		return query.ComplexFastPathLateralPKInner
-	default:
-		return query.ComplexFastPathNone
-	}
-}
-
 type complexKV struct {
 	key string
 	val string
@@ -556,13 +541,10 @@ func (p *complexRouterPlan) populateMemberKeys() {
 }
 
 type complexDBCache struct {
-	mu         sync.Mutex
-	snap       atomic.Pointer[complexSnapIndex]
-	sjFTS      atomic.Pointer[semiJoinFTSCache]
-	rowSlot    atomic.Pointer[complexRouterRows]
-	explainMu  sync.RWMutex
-	explainVal query.ComplexExplain
-	hasExplain bool
+	mu      sync.Mutex
+	snap    atomic.Pointer[complexSnapIndex]
+	sjFTS   atomic.Pointer[semiJoinFTSCache]
+	rowSlot atomic.Pointer[complexRouterRows]
 }
 
 var complexDBCaches sync.Map // *database -> *complexDBCache

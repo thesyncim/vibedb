@@ -324,8 +324,9 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// fileJoinSide a row decode buffer (24 bytes).
 		// 3704 before joinBuild's flat integer keys and entries (two slices,
 		// 48 bytes), which probes read without scanning scalars.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3752 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3752", got)
+		// 3744 after removing the dead liveComplex pointer (-8 B).
+		if got := unsafe.Sizeof(joinBinding{}); got != 3744 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3744", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -369,9 +370,9 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// replaces was never run.
 		// 1984 before joinBuild Bloom pushdown (#1485), lazy topKScratch
 		// (*vecTopKScratch, +4 B), and lazy liveComplex pointer (#1621, +4 B).
-		// Verified at 2024 via GOOS=linux GOARCH=386 compile-time check.
-		if got := unsafe.Sizeof(joinBinding{}); got != 2024 {
-			t.Fatalf("joinBinding size = %d, want unchanged 2024", got)
+		// 2020 after removing the dead liveComplex pointer (-4 B).
+		if got := unsafe.Sizeof(joinBinding{}); got != 2020 {
+			t.Fatalf("joinBinding size = %d, want unchanged 2020", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)
