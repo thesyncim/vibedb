@@ -7,10 +7,10 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
 func replReadErrors() replread.Errors {
