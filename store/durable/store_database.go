@@ -517,24 +517,21 @@ func validateDatabaseLayout(root *os.Root, items []fs.DirEntry) error {
 	return nil
 }
 
-// openCatalogPrimary opens one already-discovered table relative to the
-// directory descriptor held by root. Root confines every symlink traversal to
-// the database directory; the two Lstat checks additionally make symbolic
-// links and non-regular files invalid catalog entries rather than aliases for
-// another primary. Comparing both pathname observations with the opened
-// descriptor closes the replace-between-check-and-open race.
-func openCatalogPrimary(root *os.Root, base string) (*os.File, error) {
+// openRegularCatalogFile opens one already-discovered regular non-symlink entry
+// relative to root. The two Lstat checks compared against the opened descriptor
+// close the replace-between-check-and-open race.
+func openRegularCatalogFile(root *os.Root, base string, flag int, kind string) (*os.File, error) {
 	before, err := root.Lstat(base)
 	if err != nil {
 		return nil, err
 	}
 	if !before.Mode().IsRegular() {
 		return nil, fmt.Errorf(
-			"%w: canonical table %q is not a regular non-symlink file",
-			ErrUnsupportedDatabaseLayout, base,
+			"%w: %s %q is not a regular non-symlink file",
+			ErrUnsupportedDatabaseLayout, kind, base,
 		)
 	}
-	file, err := root.OpenFile(base, os.O_RDWR, 0)
+	file, err := root.OpenFile(base, flag, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -551,9 +548,13 @@ func openCatalogPrimary(root *os.Root, base string) (*os.File, error) {
 			return nil, pathErr
 		}
 		return nil, fmt.Errorf(
-			"%w: canonical table %q changed while it was opened",
-			ErrUnsupportedDatabaseLayout, base,
+			"%w: %s %q changed while opening",
+			ErrUnsupportedDatabaseLayout, kind, base,
 		)
 	}
 	return file, nil
+}
+
+func openCatalogPrimary(root *os.Root, base string) (*os.File, error) {
+	return openRegularCatalogFile(root, base, os.O_RDWR, "canonical table")
 }

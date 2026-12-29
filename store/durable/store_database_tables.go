@@ -377,13 +377,7 @@ func (e *databaseEntry) close() error {
 	return e.closeErr
 }
 
-// removeOrphanRecoveryJournals completes the only crash residue permitted by
-// primary-first Drop: a canonical journal whose encoded primary is absent. It
-// never scans table contents and never touches arbitrary *.rjournal
-// files. All removals share one parent-directory durability fence.
-func validateOrphanRecoveryJournals(
-	root *os.Root, items []os.DirEntry, decisions *storeio.TxnDecisions,
-) error {
+func visitOrphanRecoveryJournals(items []os.DirEntry, fn func(base string) error) error {
 	var present bytemap.Set
 	present.Reserve(len(items))
 	for _, item := range items {
@@ -394,10 +388,24 @@ func validateOrphanRecoveryJournals(
 		if _, canonical := tablename.DecodeJournal(base); !canonical {
 			continue
 		}
-		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
-		if present.HasString(primary) {
+		if present.HasString(strings.TrimSuffix(base, tablename.JournalSuffix)) {
 			continue
 		}
+		if err := fn(base); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeOrphanRecoveryJournals completes the only crash residue permitted by
+// primary-first Drop: a canonical journal whose encoded primary is absent. It
+// never scans table contents and never touches arbitrary *.rjournal
+// files. All removals share one parent-directory durability fence.
+func validateOrphanRecoveryJournals(
+	root *os.Root, items []os.DirEntry, decisions *storeio.TxnDecisions,
+) error {
+	return visitOrphanRecoveryJournals(items, func(base string) error {
 		file, err := root.OpenFile(base, os.O_RDONLY, 0)
 		if err != nil {
 			return err
@@ -427,31 +435,21 @@ func validateOrphanRecoveryJournals(
 				ErrTransactionTableMissing, base, header.StoreID,
 			)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func removeOrphanRecoveryJournals(dir string, items []os.DirEntry) error {
-	var present bytemap.Set
-	present.Reserve(len(items))
-	for _, item := range items {
-		present.AddString(item.Name())
-	}
 	var removedPath string
-	for _, item := range items {
-		base := item.Name()
-		if _, canonical := tablename.DecodeJournal(base); !canonical {
-			continue
-		}
-		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
-		if present.HasString(primary) {
-			continue
-		}
+	if err := visitOrphanRecoveryJournals(items, func(base string) error {
 		path := filepath.Join(dir, base)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("vibedb: remove orphan recovery journal %q: %w", base, err)
 		}
 		removedPath = path
+		return nil
+	}); err != nil {
+		return err
 	}
 	if removedPath != "" {
 		if err := syncRecoveryJournalParent(removedPath); err != nil {

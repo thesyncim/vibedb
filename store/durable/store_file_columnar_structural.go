@@ -214,25 +214,13 @@ func (c *Table) deleteColumnarTabletLocked(
 ) (int, error) {
 	w := acquireColumnarRewrite()
 	defer w.release()
-	current, err := c.enumerateRewriteLeaves(path, &w.router)
+	current, tabletID, generation, usedLocal, ranges, err := c.prepareColumnarTabletRewrite(state, path, w, delKeys)
 	if err != nil {
 		return 0, err
 	}
-	if len(current) == 0 {
-		return 0, storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	tabletID := path.tabletID()
-	generation := state.root.Generation + 1
-	if generation == 0 || generation >= uint64(1)<<48 {
-		return 0, storeio.ErrGenerationOrder
-	}
-
-	usedLocal := initColumnarUsedLocal(current)
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
 		return allocColumnarLocalID(tabletID, &usedLocal)
 	}
-
-	ranges := partitionColumnarKeysByFenceInto(w.rangesFor(len(current)), current, delKeys)
 
 	existingBatch, keptBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 

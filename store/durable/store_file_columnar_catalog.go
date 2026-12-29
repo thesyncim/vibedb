@@ -20,6 +20,17 @@ func (c *Table) walkPrimaryCatalogLeaves(
 	return c.walkPrimaryCatalogLeavesBounded(rootRef, catBounds, 0, false, 0, 0, visit)
 }
 
+func singlePrimaryLeafRoute(ref storeio.PageRef) (storeio.SegmentedTabletRouterRoute, error) {
+	bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+	if !ok {
+		return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	return storeio.SegmentedTabletRouterRoute{
+		Bucket: storeio.BucketID(bucketU),
+		Ref:    ref,
+	}, nil
+}
+
 func (c *Table) walkPrimaryCatalogLeavesBounded(
 	nodeRef storeio.PageRef,
 	catBounds storeio.GlobalTabletCatalogBounds,
@@ -36,14 +47,11 @@ func (c *Table) walkPrimaryCatalogLeavesBounded(
 		if depth != 0 {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
-		if !ok {
-			return storeio.ErrGlobalTabletCatalogCorrupt
+		route, err := singlePrimaryLeafRoute(nodeRef)
+		if err != nil {
+			return err
 		}
-		return visit(storeio.SegmentedTabletRouterRoute{
-			Bucket: storeio.BucketID(bucketU),
-			Ref:    nodeRef,
-		})
+		return visit(route)
 	}
 	if nodeRef.Kind != storeio.PagePrimaryCatalog {
 		return storeio.ErrGlobalTabletCatalogCorrupt
@@ -161,14 +169,7 @@ func (c *Table) routeKeyInPrimaryRoot(
 	key []byte,
 ) (storeio.SegmentedTabletRouterRoute, error) {
 	if rootRef.Kind == storeio.PagePrimaryLeaf {
-		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
-		if !ok {
-			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
-		}
-		return storeio.SegmentedTabletRouterRoute{
-			Bucket: storeio.BucketID(bucketU),
-			Ref:    rootRef,
-		}, nil
+		return singlePrimaryLeafRoute(rootRef)
 	}
 	if rootRef.Kind != storeio.PagePrimaryCatalog {
 		return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
@@ -293,16 +294,11 @@ func (c *Table) buildColumnarOnlineCompactionPrimary(
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		var lastKey []byte
-		if view.HasKeysOverflow() {
-			lastKey, ok = view.ExtLastKey()
-		} else {
-			lastKey, ok = view.AppendKey(lastKeyBuf[:0], view.Len()-1)
-		}
+		lastKey, ok := columnarLeafLastKey(&view, lastKeyBuf[:0])
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		if err := c.stageWideCompactionLeaf(&view, lease.Page(), firstKey, lastKey, colBuilder, sink, state); err != nil {
+		if err := c.stageWideCompactionLeaf(&view, lease.Page(), firstKey, lastKey, colBuilder); err != nil {
 			return err
 		}
 		docs += uint64(view.Len())

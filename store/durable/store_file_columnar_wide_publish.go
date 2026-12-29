@@ -73,6 +73,32 @@ func (c *Table) admitWideWriteLeaf(lease *storeio.PageLease, bucket storeio.Buck
 	return view, nil
 }
 
+func (w *wideWrite) stageRetainedLeafRef(
+	builder *storeio.ColumnarPrimaryGraphStreamBuilder,
+	ref storeio.PageRef,
+	bucket storeio.BucketID,
+	skipEmpty bool,
+) (uint64, error) {
+	lease, err := w.table.cache.Acquire(ref)
+	if err != nil {
+		return 0, err
+	}
+	wv, err := w.table.admitWideWriteLeaf(&lease, bucket)
+	if err != nil {
+		lease.Release()
+		return 0, err
+	}
+	rows := uint64(wv.Rows())
+	if skipEmpty && rows == 0 {
+		lease.Release()
+		return 0, nil
+	}
+	if err := w.stageRetainedLeaf(builder, &lease, &wv); err != nil {
+		return 0, err
+	}
+	return rows, nil
+}
+
 // stageRetainedLeaf releases the leaf lease before following either
 // overflow chain. Both chains must survive retirement of the old graph.
 func (w *wideWrite) stageRetainedLeaf(
@@ -200,21 +226,8 @@ func (c *Table) publishWideBlocksLocked(
 	if appendExisting && state.root.PrimaryRoot != (storeio.PageRef{}) {
 		catBounds := c.primaryCatalogBounds(state)
 		walkErr := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-			lease, err := c.cache.Acquire(route.Ref)
+			rows, err := write.stageRetainedLeafRef(colBuilder, route.Ref, route.Bucket, true)
 			if err != nil {
-				return err
-			}
-			wv, err := c.admitWideWriteLeaf(&lease, route.Bucket)
-			if err != nil {
-				lease.Release()
-				return err
-			}
-			if wv.Rows() == 0 {
-				lease.Release()
-				return nil
-			}
-			rows := uint64(wv.Rows())
-			if err := write.stageRetainedLeaf(colBuilder, &lease, &wv); err != nil {
 				return err
 			}
 			totalRows += rows
@@ -454,8 +467,6 @@ func (c *Table) stageWideCompactionLeaf(
 	page []byte,
 	firstKey, lastKey []byte,
 	colBuilder *storeio.ColumnarPrimaryGraphStreamBuilder,
-	sink storeio.PrimaryGraphBuildSink,
-	state *fileStoreState,
 ) error {
 	if !view.HasStripeOverflow() && !view.HasKeysOverflow() {
 		return colBuilder.StageRawLeaf(page, firstKey, lastKey, uint64(view.Len()))

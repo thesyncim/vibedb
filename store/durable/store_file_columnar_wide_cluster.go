@@ -154,18 +154,21 @@ func reorderFixedSlice[T any](src []T, order []int, nulls []uint64, allNonNull b
 	return out
 }
 
+func columnAllNonNull(col *columnbatch.Column) bool {
+	for _, w := range col.Nulls {
+		if w != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
 	rows := len(order)
 	nWords := columnbatch.NullWords(rows)
 	dst.Rows = rows
 	dst.Nulls = make([]uint64, nWords)
-	allNonNull := true
-	for _, w := range src.Nulls {
-		if w != 0 {
-			allNonNull = false
-			break
-		}
-	}
+	allNonNull := columnAllNonNull(src)
 	if !allNonNull {
 		for i, srcRow := range order {
 			if src.IsNull(srcRow) {
@@ -319,14 +322,7 @@ func clusterSortWideBlock(
 			var i64Vals []int64
 			if singleInt64 {
 				col := &wb.Cols[remColIdx]
-				allNonNull := true
-				for _, w := range col.Nulls {
-					if w != 0 {
-						allNonNull = false
-						break
-					}
-				}
-				if allNonNull {
+				if columnAllNonNull(col) {
 					i64Vals = col.I64
 				} else {
 					singleInt64 = false

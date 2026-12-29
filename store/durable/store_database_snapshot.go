@@ -530,25 +530,13 @@ func snapshotTablesInto(
 		return err
 	}
 
-	var (
-		hold snapshotCutHold
-		err  error
-	)
-	if ctx == nil {
-		hold, err = seizeSnapshotCut(dst.gateOrder)
-	} else {
-		hold, err = seizeSnapshotCutContext(ctx, dst.gateOrder)
-	}
+	hold, err := seizeSnapshotCutContext(ctx, dst.gateOrder)
 	if errors.Is(err, ErrCheckpointGroupPressure) {
 		if group := commonCheckpointGroup(dst.gateOrder); group != nil {
 			if checkpointErr := group.Checkpoint(); checkpointErr != nil {
 				return errors.Join(err, checkpointErr)
 			}
-			if ctx == nil {
-				hold, err = seizeSnapshotCut(dst.gateOrder)
-			} else {
-				hold, err = seizeSnapshotCutContext(ctx, dst.gateOrder)
-			}
+			hold, err = seizeSnapshotCutContext(ctx, dst.gateOrder)
 		}
 	}
 	if err != nil {

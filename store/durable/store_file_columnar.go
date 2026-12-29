@@ -36,6 +36,36 @@ func (c *Table) primaryCatalogBounds(state *fileStoreState) storeio.GlobalTablet
 	}
 }
 
+func columnarLeafLastKey(view *storeio.ColumnarPrimaryLeafView, dst []byte) ([]byte, bool) {
+	if view.HasKeysOverflow() {
+		return view.ExtLastKey()
+	}
+	return view.AppendKey(dst, view.Len()-1)
+}
+
+func checkColumnarLeafClass(
+	header storeio.PageHeader,
+	payload []byte,
+	storeID [16]byte,
+	bucket storeio.BucketID,
+) (empty bool, err error) {
+	switch storeio.PrimaryLeafClassPayload(payload) {
+	case storeio.CommonPrimaryLeafCompact:
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
+		if !ok {
+			return false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() == 0 {
+			return true, nil
+		}
+		return false, ErrColumnarLeafMismatch
+	case storeio.CommonPrimaryLeafColumnar:
+		return false, nil
+	default:
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+}
+
 // admitColumnarPrimaryLeaf validates and admits a cached primary leaf payload
 // for columnar operations. Empty compact ("VCS1") and empty columnar ("VCSB")
 // leaves both return empty == true with a nil error; non-empty compact leaves
@@ -46,25 +76,14 @@ func admitColumnarPrimaryLeaf(
 	storeID [16]byte,
 	bucket storeio.BucketID,
 ) (view storeio.ColumnarPrimaryLeafView, empty bool, err error) {
-	switch storeio.PrimaryLeafClassPayload(payload) {
-	case storeio.CommonPrimaryLeafCompact:
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-		if !ok {
-			return storeio.ColumnarPrimaryLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() == 0 {
-			return storeio.ColumnarPrimaryLeafView{}, true, nil
-		}
-		return storeio.ColumnarPrimaryLeafView{}, false, ErrColumnarLeafMismatch
-	case storeio.CommonPrimaryLeafColumnar:
-		v, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(header, payload, storeID, bucket)
-		if !ok {
-			return storeio.ColumnarPrimaryLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		return v, v.Len() == 0, nil
-	default:
+	if empty, err = checkColumnarLeafClass(header, payload, storeID, bucket); empty || err != nil {
+		return storeio.ColumnarPrimaryLeafView{}, empty, err
+	}
+	v, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(header, payload, storeID, bucket)
+	if !ok {
 		return storeio.ColumnarPrimaryLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	return v, v.Len() == 0, nil
 }
 
 func admitColumnarWideLeaf(
@@ -73,19 +92,8 @@ func admitColumnarWideLeaf(
 	storeID [16]byte,
 	bucket storeio.BucketID,
 ) (view storeio.ColumnarWideLeafView, empty bool, err error) {
-	cls := storeio.PrimaryLeafClassPayload(payload)
-	if cls == storeio.CommonPrimaryLeafCompact {
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-		if !ok {
-			return storeio.ColumnarWideLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() == 0 {
-			return storeio.ColumnarWideLeafView{}, true, nil
-		}
-		return storeio.ColumnarWideLeafView{}, false, ErrColumnarLeafMismatch
-	}
-	if cls != storeio.CommonPrimaryLeafColumnar {
-		return storeio.ColumnarWideLeafView{}, false, storeio.ErrCommonPrimaryLeafCorrupt
+	if empty, err = checkColumnarLeafClass(header, payload, storeID, bucket); empty || err != nil {
+		return storeio.ColumnarWideLeafView{}, empty, err
 	}
 	wv, ok := storeio.AdmittedCachedColumnarWideLeaf(header, payload, storeID, bucket)
 	if !ok {
@@ -421,31 +429,26 @@ func (c *Table) scanColumnarAtState(
 			if !ok {
 				return storeio.ErrSegmentedTabletRouterCorrupt
 			}
+			var (
+				emitted bool
+				err     error
+			)
 			if route.Ref.Generation <= state.root.Generation {
-				emitted, err := c.decodeColumnarResidentRoute(router, route, cols, dst, keys, fn)
-				if emitted {
-					sawColumnar = true
+				emitted, err = c.decodeColumnarResidentRoute(router, route, cols, dst, keys, fn)
+			} else {
+				// A concurrent writer updated this shared cell after our snapshot
+				// cut; resolve this rank's exact immutable leaf from state's root
+				// using the router's immutable floor key.
+				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+				if !floorOK {
+					return storeio.ErrSegmentedTabletRouterCorrupt
 				}
-				if err != nil {
-					if !sawColumnar && errors.Is(err, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
-						c.nonColumnarGen.Store(state.root.Generation)
-					}
-					return err
+				rootedRoute, rErr := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
+				if rErr != nil {
+					return rErr
 				}
-				continue
+				emitted, err = c.decodeColumnarLeafRoute(rootedRoute, cols, dst, keys, fn)
 			}
-			// A concurrent writer updated this shared cell after our snapshot
-			// cut; resolve this rank's exact immutable leaf from state's root
-			// using the router's immutable floor key.
-			_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
-			if !floorOK {
-				return storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
-			if err != nil {
-				return err
-			}
-			emitted, err := c.decodeColumnarLeafRoute(rootedRoute, cols, dst, keys, fn)
 			if emitted {
 				sawColumnar = true
 			}
@@ -754,15 +757,7 @@ func (c *Table) containsAnyColumnarKeyAtState(
 		}
 		if tailView.Len() > 0 {
 			var lastBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-			var (
-				lastKey []byte
-				kOK     bool
-			)
-			if tailView.HasKeysOverflow() {
-				lastKey, kOK = tailView.ExtLastKey()
-			} else {
-				lastKey, kOK = tailView.AppendKey(lastBuf[:0], tailView.Len()-1)
-			}
+			lastKey, kOK := columnarLeafLastKey(&tailView, lastBuf[:0])
 			if kOK && bytes.Compare(lastKey, minKey) < 0 {
 				tailLease.Release()
 				return nil, false, nil

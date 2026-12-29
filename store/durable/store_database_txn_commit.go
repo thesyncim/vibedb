@@ -19,8 +19,8 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 	if err := l.validateTablesLocked(members); err != nil {
 		return err
@@ -224,15 +224,8 @@ func (l *TxnLog) verifyMarkerDirectoryLocked() error {
 	if l == nil || l.marker == nil {
 		return fmt.Errorf("vibedb: transaction log marker is not open")
 	}
-	current, err := l.marker.EntryCurrent()
-	if err != nil {
-		return fmt.Errorf("vibedb: prove transaction log entry: %w", err)
-	}
-	if !current {
-		return fmt.Errorf(
-			"%w: transaction log entry changed while open",
-			storeio.ErrTxnMarkerCorrupt,
-		)
+	if err := l.verifyMarkerEntryCurrentLocked(); err != nil {
+		return err
 	}
 	return l.verifyRegisteredDirectoryLocked(func(collection *Table) (bool, error) {
 		return l.marker.MatchesFileDirectory(collection.file)
@@ -393,6 +386,13 @@ func (d *Database) txnShard() *databaseTxnShard {
 	return &databaseTxnRegistryShards[h&(databaseTxnRegistryShardCount-1)]
 }
 
+func appendTxnLogEntryLocked(s *databaseTxnShard, old []databaseTxnEntry, d *Database, l *TxnLog) {
+	next := make([]databaseTxnEntry, len(old)+1)
+	copy(next, old)
+	next[len(old)] = databaseTxnEntry{db: d, log: l}
+	s.snap.Store(&next)
+}
+
 func (d *Database) attachTxnLog(l *TxnLog) {
 	if d == nil || l == nil {
 		return
@@ -412,10 +412,7 @@ func (d *Database) attachTxnLog(l *TxnLog) {
 			return
 		}
 	}
-	next := make([]databaseTxnEntry, len(old)+1)
-	copy(next, old)
-	next[len(old)] = databaseTxnEntry{db: d, log: l}
-	s.snap.Store(&next)
+	appendTxnLogEntryLocked(s, old, d, l)
 }
 
 func (d *Database) lookupTxnLog() *TxnLog {
@@ -486,9 +483,6 @@ func (d *Database) ensureTxnLog() (*TxnLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	next := make([]databaseTxnEntry, len(old)+1)
-	copy(next, old)
-	next[len(old)] = databaseTxnEntry{db: d, log: l}
-	s.snap.Store(&next)
+	appendTxnLogEntryLocked(s, old, d, l)
 	return l, nil
 }

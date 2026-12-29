@@ -573,13 +573,7 @@ func (c *Table) finalizeReusable() {
 	}
 	clear(c.reusable[len(out):])
 	c.reusable = out
-	if !c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
-		// Construction sizes the maxima arena from cap(c.reusable), so this can
-		// only fail after an internal slice-capacity violation. Publication has
-		// already succeeded; leave an invalid index that makes the next writer
-		// fail closed rather than silently falling back to an inexact lookup.
-		c.freeExtentIndex = storeio.FreeExtentIndex{}
-	}
+	c.rebuildReusableIndexOrInvalidate()
 }
 
 func (c *Table) liveReusable() int {
