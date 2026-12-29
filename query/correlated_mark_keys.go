@@ -1,8 +1,6 @@
 package query
 
-import (
-	"math/bits"
-)
+import "math/bits"
 
 func markMix(hash, part uint64, index int) uint64 {
 	hash ^= bits.RotateLeft64(part+uint64(index)*0x517cc1b727220a95, (index*17+11)&63)
@@ -14,8 +12,7 @@ func (b *markBinding) hashInner(cols [][]scalar, row int, work *heapWorkBudget) 
 		b.keyKinds = resize(b.keyKinds, len(b.plan.innerKeys))
 		clear(b.keyKinds)
 	}
-	hash := uint64(0x9e3779b97f4a7c15)
-	known := true
+	hash, known := uint64(0x9e3779b97f4a7c15), true
 	for i, col := range b.plan.innerKeys {
 		value := cols[col][row]
 		if value.kind == kindNull {
@@ -36,17 +33,19 @@ func (b *markBinding) hashOuter(cols [][]scalar, row int, scratch *evalScratch) 
 	if scratch.err != nil {
 		return 0, false
 	}
-	hash := uint64(0x9e3779b97f4a7c15)
-	known := true
+	hash, known := uint64(0x9e3779b97f4a7c15), true
 	for i, col := range b.plan.outer {
 		value := cols[col][row]
 		if value.kind == kindNull {
 			known = false
 			continue
 		}
-		if err := b.validateKeyDomains(i, value); err != nil {
-			scratch.parkError(err)
-			return 0, false
+		if i < len(b.keyKinds) && i < len(b.plan.keyPositions) {
+			probeFirst := i < len(b.plan.keyOuterFirst) && b.plan.keyOuterFirst[i]
+			if err := validateMarkDomainMask(b.keyKinds[i], b.plan.keyPositions[i], value, Eq, probeFirst); err != nil {
+				scratch.parkError(err)
+				return 0, false
+			}
 		}
 		part, ok := scratch.hashMarkScalar(b.seed, value)
 		if !ok {
@@ -57,45 +56,20 @@ func (b *markBinding) hashOuter(cols [][]scalar, row int, scratch *evalScratch) 
 	return hash, known
 }
 
-func (b *markBinding) validateKeyDomains(index int, outer scalar) error {
-	if index < 0 || index >= len(b.keyKinds) || index >= len(b.plan.keyPositions) {
-		return nil
-	}
+func validateMarkDomainMask(mask uint8, pos int, probe scalar, op Op, probeFirst bool) error {
 	for kind := kindBool; kind <= kindContainer; kind++ {
-		if b.keyKinds[index]&(uint8(1)<<uint8(kind)) == 0 {
+		if mask&(uint8(1)<<uint8(kind)) == 0 {
 			continue
 		}
-		inner := scalar{kind: kind}
-		left, right := inner, outer
-		if index < len(b.plan.keyOuterFirst) && b.plan.keyOuterFirst[index] {
-			left, right = outer, inner
+		left, right := scalar{kind: kind}, probe
+		if probeFirst {
+			left, right = probe, scalar{kind: kind}
 		}
-		if _, err := compareSQLPathScalars(
-			b.plan.keyPositions[index], left, Eq, right,
-		); err != nil {
+		if _, err := compareSQLPathScalars(pos, left, op, right); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (b *markBinding) sameInnerKey(group *markGroup, cols [][]scalar, row int, work *heapWorkBudget) (bool, error) {
-	for i, col := range b.plan.innerKeys {
-		equal, err := b.equalBuildCell(b.keys[group.key+i], cols[col][row], work)
-		if err != nil || !equal {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-func (b *markBinding) sameOuterKey(group *markGroup, cols [][]scalar, row int, scratch *evalScratch) bool {
-	for i, col := range b.plan.outer {
-		if !scratch.equalMarkCell(b, b.keys[group.key+i], cols[col][row]) {
-			return false
-		}
-	}
-	return true
 }
 
 func (b *markBinding) findInnerGroup(hash uint64, cols [][]scalar, row int, work *heapWorkBudget) (int32, error) {
@@ -104,11 +78,22 @@ func (b *markBinding) findInnerGroup(hash uint64, cols [][]scalar, row int, work
 	}
 	for group := b.groupBuckets[uint32(hash)&b.groupMask]; group != markEmpty; group = b.groups[group].next {
 		g := &b.groups[group]
-		if g.hash == hash {
-			equal, err := b.sameInnerKey(g, cols, row, work)
-			if err != nil || equal {
-				return group, err
+		if g.hash != hash {
+			continue
+		}
+		equal := true
+		for i, col := range b.plan.innerKeys {
+			ok, err := b.equalBuildCell(b.keys[g.key+i], cols[col][row], work)
+			if err != nil {
+				return markEmpty, err
 			}
+			if !ok {
+				equal = false
+				break
+			}
+		}
+		if equal {
+			return group, nil
 		}
 	}
 	return markEmpty, nil
@@ -120,7 +105,17 @@ func (b *markBinding) findOuterGroup(hash uint64, cols [][]scalar, row int, scra
 	}
 	for group := b.groupBuckets[uint32(hash)&b.groupMask]; group != markEmpty; group = b.groups[group].next {
 		g := &b.groups[group]
-		if g.hash == hash && b.sameOuterKey(g, cols, row, scratch) {
+		if g.hash != hash {
+			continue
+		}
+		equal := true
+		for i, col := range b.plan.outer {
+			if !scratch.equalMarkCell(b, b.keys[g.key+i], cols[col][row]) {
+				equal = false
+				break
+			}
+		}
+		if equal {
 			return group
 		}
 	}

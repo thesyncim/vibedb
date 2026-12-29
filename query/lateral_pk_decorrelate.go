@@ -8,20 +8,18 @@ import (
 )
 
 // LateralPKTableInfo declares the primary-key and optional soft-delete metadata
-// required to prove that a correlated LATERAL subquery returns at most one row
-// per outer tuple.
+// required to prove a correlated LATERAL subquery returns at most one row.
 type LateralPKTableInfo struct {
 	TableName     string
-	TenantCol     string // e.g. "tenant_id"
-	PKCol         string // e.g. "id"
-	SoftDeleteCol string // optional, e.g. "deleted_at"
-	HasUniquePK   bool   // true iff (TenantCol, PKCol) is a verified UNIQUE/PRIMARY KEY
-	PKNullFree    bool   // true iff PKCol is NOT NULL
+	TenantCol     string
+	PKCol         string
+	SoftDeleteCol string
+	HasUniquePK   bool
+	PKNullFree    bool
 }
 
 // LateralPKDeclineReason explains why DetectLateralPKDecorrelationReason
-// declined to rewrite a statement. Every non-zero reason fails closed to the
-// general nested-loop LATERAL execution path.
+// declined to rewrite a statement.
 type LateralPKDeclineReason uint8
 
 const (
@@ -38,11 +36,8 @@ const (
 	LateralPKDeclineOuterCTE
 )
 
-// LateralPKDecorrelationPlan captures the verified rewrite metadata produced by
-// DetectLateralPKDecorrelation. When ElideRowNumber and ElideOrderBy are true,
-// the fused executor replaces ROW_NUMBER() materialization, nested-loop
-// LATERAL re-execution, and the final ORDER BY _row_order sort with a single
-// batched PK lookup in exact outer order.
+// LateralPKDecorrelationPlan captures verified rewrite metadata produced by
+// DetectLateralPKDecorrelation.
 type LateralPKDecorrelationPlan struct {
 	OuterAlias           string
 	InnerAlias           string
@@ -63,27 +58,14 @@ type LateralPKDecorrelationPlan struct {
 }
 
 // DetectLateralPKDecorrelation reports whether stmt matches the single-row
-// correlated PK lookup shape:
-//
-//	[WITH filtered AS [MATERIALIZED] (... ROW_NUMBER() OVER (...) AS _row_order ... LIMIT K)]
-//	SELECT ...
-//	FROM filtered
-//	JOIN LATERAL (
-//	    SELECT ... FROM entities
-//	    WHERE tenant_id = ? AND id = filtered.entity_id [AND deleted_at IS NULL]
-//	    LIMIT 1
-//	) AS e ON true
-//	[ORDER BY _row_order ASC]
-//
-// Any shape violation, missing PK proof, non-INNER join, extra predicate,
-// volatile expression, or unsupported ORDER BY fails closed with ok=false.
+// correlated PK lookup shape.
 func DetectLateralPKDecorrelation(stmt *sqlast.SelectStmt, info LateralPKTableInfo) (LateralPKDecorrelationPlan, bool) {
 	plan, reason := DetectLateralPKDecorrelationReason(stmt, info)
 	return plan, reason == LateralPKDeclineNone
 }
 
 // DetectLateralPKDecorrelationReason runs the same strict proof check as
-// DetectLateralPKDecorrelation and returns the specific decline reason on failure.
+// DetectLateralPKDecorrelation and returns the specific decline reason.
 func DetectLateralPKDecorrelationReason(stmt *sqlast.SelectStmt, info LateralPKTableInfo) (LateralPKDecorrelationPlan, LateralPKDeclineReason) {
 	var plan LateralPKDecorrelationPlan
 	if stmt == nil || info.TableName == "" || info.TenantCol == "" || info.PKCol == "" || !info.HasUniquePK {
@@ -95,58 +77,65 @@ func DetectLateralPKDecorrelationReason(stmt *sqlast.SelectStmt, info LateralPKT
 	if len(stmt.From) != 2 {
 		return plan, LateralPKDeclineJoinKind
 	}
-
-	outerRef := &stmt.From[0]
-	innerRef := &stmt.From[1]
+	outerRef, innerRef := &stmt.From[0], &stmt.From[1]
 	if innerRef.Join != sqlast.JoinInner {
 		return plan, LateralPKDeclineJoinKind
 	}
 	if innerRef.Kind != sqlast.RelationDerived || innerRef.Query == nil || innerRef.Lateral == nil {
 		return plan, LateralPKDeclineInnerShape
 	}
-	// Require ON true with no residual or extra join predicates.
 	if innerRef.On == nil || innerRef.On.Using || innerRef.On.Expr == nil ||
 		innerRef.On.Expr.Kind != sqlast.ExprConstant || !innerRef.On.Expr.Value.Bool {
 		return plan, LateralPKDeclineJoinCond
 	}
 
-	inner := innerRef.Query
+	projCols, reason := validateLateralPKInner(innerRef.Query, info)
+	if reason != LateralPKDeclineNone {
+		return plan, reason
+	}
+	if reason = parseLateralPKWhere(innerRef.Query.Where, innerRef.Lateral, info, &plan); reason != LateralPKDeclineNone {
+		return plan, reason
+	}
+	if reason = inspectLateralPKCTE(stmt, outerRef, &plan); reason != LateralPKDeclineNone {
+		return plan, reason
+	}
+	if reason = validateLateralPKOrderBy(stmt, &plan); reason != LateralPKDeclineNone {
+		return plan, reason
+	}
+	plan.OuterAlias, plan.InnerAlias = outerRef.Alias, innerRef.Alias
+	plan.InnerTableName, plan.SoftDeleteCol, plan.InnerProjectedCols = info.TableName, info.SoftDeleteCol, projCols
+	return plan, LateralPKDeclineNone
+}
+
+func validateLateralPKInner(inner *sqlast.SelectStmt, info LateralPKTableInfo) ([]string, LateralPKDeclineReason) {
 	if inner.Set != nil || inner.With != nil || inner.Distinct || inner.GroupBy != nil ||
 		inner.Having != nil || len(inner.OrderBy) > 0 || len(inner.Windows) > 0 ||
-		inner.Offset != nil || inner.LockMode != 0 {
-		return plan, LateralPKDeclineInnerShape
+		inner.Offset != nil || inner.LockMode != 0 ||
+		len(inner.From) != 1 || inner.From[0].Kind != sqlast.RelationTable ||
+		inner.From[0].Lateral != nil || inner.From[0].Name != info.TableName ||
+		len(inner.Columns) == 0 {
+		return nil, LateralPKDeclineInnerShape
 	}
-	if len(inner.From) != 1 || inner.From[0].Kind != sqlast.RelationTable ||
-		inner.From[0].Lateral != nil || inner.From[0].Name != info.TableName {
-		return plan, LateralPKDeclineInnerShape
-	}
-	// Must have exact literal LIMIT 1.
 	if inner.Limit == nil || inner.Limit.Kind != sqlast.OperandNumber {
-		return plan, LateralPKDeclineLimitNotOne
+		return nil, LateralPKDeclineLimitNotOne
 	}
-	limVal, err := strconv.ParseInt(inner.Limit.Text, 10, 64)
-	if err != nil || limVal != 1 {
-		return plan, LateralPKDeclineLimitNotOne
-	}
-
-	// Validate inner SELECT projections contain no aggregates, windows, or volatile functions.
-	if len(inner.Columns) == 0 {
-		return plan, LateralPKDeclineInnerShape
+	if limVal, err := strconv.ParseInt(inner.Limit.Text, 10, 64); err != nil || limVal != 1 {
+		return nil, LateralPKDeclineLimitNotOne
 	}
 	projCols := make([]string, 0, len(inner.Columns))
 	for i := range inner.Columns {
 		col := &inner.Columns[i]
 		if col.Agg != sqlast.AggNone || col.Window != nil {
-			return plan, LateralPKDeclineInnerShape
+			return nil, LateralPKDeclineInnerShape
 		}
 		if col.Scalar != nil {
 			if lateralScalarHasFunc(col.Scalar) {
-				return plan, LateralPKDeclineVolatileExpr
+				return nil, LateralPKDeclineVolatileExpr
 			}
 			continue
 		}
 		if col.Path == nil || col.Path.Source != 0 {
-			return plan, LateralPKDeclineInnerShape
+			return nil, LateralPKDeclineInnerShape
 		}
 		name := col.Alias
 		if name == "" {
@@ -158,159 +147,122 @@ func DetectLateralPKDecorrelationReason(stmt *sqlast.SelectStmt, info LateralPKT
 		}
 		projCols = append(projCols, name)
 	}
+	return projCols, LateralPKDeclineNone
+}
 
-	// Parse inner WHERE strictly as AND conjunction of:
-	//   tenant_id = <param | literal>
-	//   id = <correlated outer column>
-	//   [deleted_at IS NULL]
-	if inner.Where == nil {
-		return plan, LateralPKDeclineMissingPKPredicate
+func parseLateralPKWhere(where *sqlast.Expr, spec *sqlast.CorrelationSpec, info LateralPKTableInfo, plan *LateralPKDecorrelationPlan) LateralPKDeclineReason {
+	if where == nil {
+		return LateralPKDeclineMissingPKPredicate
 	}
-	var hasTenant, hasPK, hasSoftDel bool
-	var tenantIsParam bool
-	var tenantParamOrd int
-	var tenantLit, outerKeyCol string
-	terms := lateralFlattenAnd(inner.Where, nil)
-	for _, term := range terms {
+	var hasTenant, hasPK bool
+	for _, term := range lateralFlattenAnd(where, nil) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
 			if term.Op != sqlast.OpEq || term.Negated || term.Path == nil {
-				return plan, LateralPKDeclineUnsupportedPredicate
+				return LateralPKDeclineUnsupportedPredicate
 			}
 			colName, ok := lateralSimpleCol(term.Path)
 			if !ok {
-				return plan, LateralPKDeclineUnsupportedPredicate
+				return LateralPKDeclineUnsupportedPredicate
 			}
 			if colName == info.TenantCol {
 				if hasTenant || term.RightPath != nil || term.Subquery != nil {
-					return plan, LateralPKDeclineUnsupportedPredicate
+					return LateralPKDeclineUnsupportedPredicate
 				}
 				switch term.Value.Kind {
 				case sqlast.OperandParam:
-					tenantIsParam = true
-					tenantParamOrd = term.Value.Ordinal
+					plan.TenantIsParam, plan.TenantParamOrdinal = true, term.Value.Ordinal
 				case sqlast.OperandString, sqlast.OperandNumber:
-					tenantLit = term.Value.Text
+					plan.TenantLiteral = term.Value.Text
 				default:
-					return plan, LateralPKDeclineUnsupportedPredicate
+					return LateralPKDeclineUnsupportedPredicate
 				}
 				hasTenant = true
-				continue
-			}
-			if colName == info.PKCol {
+			} else if colName == info.PKCol {
 				if hasPK || term.RightPath == nil || term.Subquery != nil {
-					return plan, LateralPKDeclineUnsupportedPredicate
+					return LateralPKDeclineUnsupportedPredicate
 				}
-				// Verify RightPath is a correlated outer binding referencing From[0].
-				outerCol, bound := lateralLookupOuterBinding(innerRef.Lateral, term.RightPath)
-				if !bound {
-					return plan, LateralPKDeclineMissingPKPredicate
+				bIdx := correlationReferenceBinding(spec, term.RightPath)
+				if bIdx < 0 || bIdx >= len(spec.Bindings) {
+					return LateralPKDeclineMissingPKPredicate
 				}
-				outerKeyCol = outerCol
-				hasPK = true
-				continue
+				b := spec.Bindings[bIdx]
+				if b.Depth != 1 || b.Source != 0 || len(b.Segments) != 1 || b.Segments[0].IsIndex || b.Segments[0].Key == "" {
+					return LateralPKDeclineMissingPKPredicate
+				}
+				plan.OuterKeyCol, hasPK = b.Segments[0].Key, true
+			} else {
+				return LateralPKDeclineUnsupportedPredicate
 			}
-			return plan, LateralPKDeclineUnsupportedPredicate
-
 		case sqlast.ExprIsNull:
-			if term.Negated || info.SoftDeleteCol == "" || term.Path == nil {
-				return plan, LateralPKDeclineUnsupportedPredicate
-			}
 			colName, ok := lateralSimpleCol(term.Path)
-			if !ok || colName != info.SoftDeleteCol || hasSoftDel {
-				return plan, LateralPKDeclineUnsupportedPredicate
+			if term.Negated || info.SoftDeleteCol == "" || !ok || colName != info.SoftDeleteCol || plan.FilterSoftDelete {
+				return LateralPKDeclineUnsupportedPredicate
 			}
-			hasSoftDel = true
-
+			plan.FilterSoftDelete = true
 		default:
-			return plan, LateralPKDeclineUnsupportedPredicate
+			return LateralPKDeclineUnsupportedPredicate
 		}
 	}
 	if !hasTenant || !hasPK {
-		return plan, LateralPKDeclineMissingPKPredicate
+		return LateralPKDeclineMissingPKPredicate
 	}
+	return LateralPKDeclineNone
+}
 
-	// Inspect optional outer WITH CTE for redundant ROW_NUMBER() + LIMIT K.
-	var cteName, rowOrderCol string
-	var cteMat bool
-	var cteLimit int64
-	if stmt.With != nil {
-		if stmt.With.Recursive || len(stmt.With.CTEs) != 1 {
-			return plan, LateralPKDeclineOuterCTE
-		}
-		cte := &stmt.With.CTEs[0]
-		if outerRef.Name != cte.Name || cte.Query == nil {
-			return plan, LateralPKDeclineOuterCTE
-		}
-		cteName = cte.Name
-		cteMat = cte.Materialization == sqlast.CTEMaterialized
-		if cte.Query.Limit != nil && cte.Query.Limit.Kind == sqlast.OperandNumber {
-			if v, err := strconv.ParseInt(cte.Query.Limit.Text, 10, 64); err == nil && v >= 0 {
-				cteLimit = v
-			}
-		}
-		for i := range cte.Query.Columns {
-			c := &cte.Query.Columns[i]
-			if c.Window != nil && c.Window.Kind == sqlast.WindowRowNumber {
-				if c.Alias != "" {
-					rowOrderCol = c.Alias
-				} else {
-					rowOrderCol = "row_number"
-				}
-				break
-			}
+func inspectLateralPKCTE(stmt *sqlast.SelectStmt, outerRef *sqlast.TableRef, plan *LateralPKDecorrelationPlan) LateralPKDeclineReason {
+	if stmt.With == nil {
+		return LateralPKDeclineNone
+	}
+	if stmt.With.Recursive || len(stmt.With.CTEs) != 1 {
+		return LateralPKDeclineOuterCTE
+	}
+	cte := &stmt.With.CTEs[0]
+	if outerRef.Name != cte.Name || cte.Query == nil {
+		return LateralPKDeclineOuterCTE
+	}
+	plan.OuterCTEName = cte.Name
+	plan.OuterCTEMaterialized = cte.Materialization == sqlast.CTEMaterialized
+	if cte.Query.Limit != nil && cte.Query.Limit.Kind == sqlast.OperandNumber {
+		if v, err := strconv.ParseInt(cte.Query.Limit.Text, 10, 64); err == nil && v >= 0 {
+			plan.OuterCTELimit = v
 		}
 	}
+	for i := range cte.Query.Columns {
+		if c := &cte.Query.Columns[i]; c.Window != nil && c.Window.Kind == sqlast.WindowRowNumber {
+			plan.RowOrderCol = c.Alias
+			if plan.RowOrderCol == "" {
+				plan.RowOrderCol = "row_number"
+			}
+			break
+		}
+	}
+	return LateralPKDeclineNone
+}
 
-	// Verify outer ORDER BY (if present) only orders ascending by the CTE's _row_order column.
-	var elideRowNum, elideOrderBy bool
-	if len(stmt.OrderBy) > 0 {
-		if len(stmt.OrderBy) != 1 || stmt.OrderBy[0].Desc || stmt.OrderBy[0].Scalar != nil {
-			return plan, LateralPKDeclineOrderByMismatch
-		}
-		ordName := ""
-		if stmt.OrderBy[0].Path != nil {
-			if name, ok := lateralSimpleCol(stmt.OrderBy[0].Path); ok {
-				ordName = name
-			}
-		} else if stmt.OrderBy[0].Output >= 1 && stmt.OrderBy[0].Output <= len(stmt.Columns) {
-			oc := &stmt.Columns[stmt.OrderBy[0].Output-1]
-			if oc.Alias != "" {
-				ordName = oc.Alias
-			} else if oc.Path != nil {
-				ordName, _ = lateralSimpleCol(oc.Path)
-			}
-		}
-		if ordName == "" || (rowOrderCol != "" && ordName != rowOrderCol) {
-			return plan, LateralPKDeclineOrderByMismatch
-		}
-		if rowOrderCol == "" {
-			// Accept direct _row_order ordering even without a WITH clause.
-			return plan, LateralPKDeclineOrderByMismatch
-		}
-		elideOrderBy = true
-		elideRowNum = true
+func validateLateralPKOrderBy(stmt *sqlast.SelectStmt, plan *LateralPKDecorrelationPlan) LateralPKDeclineReason {
+	if len(stmt.OrderBy) == 0 {
+		return LateralPKDeclineNone
 	}
-
-	plan = LateralPKDecorrelationPlan{
-		OuterAlias:           outerRef.Alias,
-		InnerAlias:           innerRef.Alias,
-		InnerTableName:       info.TableName,
-		OuterKeyCol:          outerKeyCol,
-		TenantIsParam:        tenantIsParam,
-		TenantParamOrdinal:   tenantParamOrd,
-		TenantLiteral:        tenantLit,
-		FilterSoftDelete:     hasSoftDel,
-		SoftDeleteCol:        info.SoftDeleteCol,
-		OuterCTEName:         cteName,
-		OuterCTEMaterialized: cteMat,
-		OuterCTELimit:        cteLimit,
-		RowOrderCol:          rowOrderCol,
-		ElideRowNumber:       elideRowNum,
-		ElideOrderBy:         elideOrderBy,
-		InnerProjectedCols:   projCols,
+	if len(stmt.OrderBy) != 1 || stmt.OrderBy[0].Desc || stmt.OrderBy[0].Scalar != nil {
+		return LateralPKDeclineOrderByMismatch
 	}
-	return plan, LateralPKDeclineNone
+	ordName := ""
+	if stmt.OrderBy[0].Path != nil {
+		ordName, _ = lateralSimpleCol(stmt.OrderBy[0].Path)
+	} else if out := stmt.OrderBy[0].Output; out >= 1 && out <= len(stmt.Columns) {
+		oc := &stmt.Columns[out-1]
+		if oc.Alias != "" {
+			ordName = oc.Alias
+		} else if oc.Path != nil {
+			ordName, _ = lateralSimpleCol(oc.Path)
+		}
+	}
+	if ordName == "" || plan.RowOrderCol == "" || ordName != plan.RowOrderCol {
+		return LateralPKDeclineOrderByMismatch
+	}
+	plan.ElideOrderBy, plan.ElideRowNumber = true, true
+	return LateralPKDeclineNone
 }
 
 func lateralFlattenAnd(e *sqlast.Expr, dst []*sqlast.Expr) []*sqlast.Expr {
@@ -333,43 +285,15 @@ func lateralSimpleCol(p *sqlast.PathExpr) (string, bool) {
 	return p.Segments[0].Key, true
 }
 
-func lateralLookupOuterBinding(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, bool) {
-	if spec == nil || rp == nil {
-		return "", false
-	}
-	for _, ref := range spec.References {
-		if ref.Path == rp && ref.Binding >= 0 && ref.Binding < len(spec.Bindings) {
-			b := spec.Bindings[ref.Binding]
-			if b.Depth == 1 && b.Source == 0 && len(b.Segments) == 1 && !b.Segments[0].IsIndex && b.Segments[0].Key != "" {
-				return b.Segments[0].Key, true
-			}
-			return "", false
-		}
-	}
-	return "", false
-}
-
 func lateralScalarHasFunc(e *sqlast.ScalarExpr) bool {
-	if e == nil {
-		return false
-	}
-	if e.Kind == sqlast.ScalarFunc {
-		// Conservatively decline any function call unless provably immutable.
-		name := e.Value.Text
-		if !equalFoldASCII(name, "abs") && !equalFoldASCII(name, "lower") &&
-			!equalFoldASCII(name, "upper") && !equalFoldASCII(name, "coalesce") {
-			return true
+	return walkScalarExpr(e, func(n *sqlast.ScalarExpr) bool {
+		if n.Kind != sqlast.ScalarFunc {
+			return false
 		}
-	}
-	if lateralScalarHasFunc(e.Left) || lateralScalarHasFunc(e.Right) {
-		return true
-	}
-	for _, w := range e.Whens {
-		if lateralScalarHasFunc(w.Result) {
-			return true
-		}
-	}
-	return false
+		name := n.Value.Text
+		return !equalFoldASCII(name, "abs") && !equalFoldASCII(name, "lower") &&
+			!equalFoldASCII(name, "upper") && !equalFoldASCII(name, "coalesce")
+	}, nil)
 }
 
 // ============================================================================
@@ -409,13 +333,12 @@ type LateralPKOutputRow struct {
 	Score     int64
 }
 
-// LateralPKTable is a 100% pointer-free (noscan), zero-unsafe, 8-way SWAR
-// open-addressed primary-key index on (tenant_id, id) backed by flat SoA slices.
+// LateralPKTable is a pointer-free, zero-unsafe, 8-way SWAR open-addressed
+// primary-key index on (tenant_id, id).
 type LateralPKTable struct {
-	ctrls     []uint64 // len = numGroups (8 ctrl bytes/word, 0x80 == empty)
-	slots     []uint32 // len = numGroups * 8 (1-based row index, 0 == empty)
+	ctrls     []uint64
+	slots     []uint32
 	groupMask uint64
-
 	tenants   []uint64
 	ids       []int64
 	hasDelete []uint8
@@ -426,35 +349,25 @@ type LateralPKTable struct {
 // NewLateralPKTable builds a pointer-free (tenant_id, id) PK index over rows.
 func NewLateralPKTable(rows []LateralPKEntityRow) *LateralPKTable {
 	n := len(rows)
-	needSlots := (n*4 + 2) / 3 // <= 75% load
 	groups := 1
-	for groups*8 < needSlots {
+	for groups*8 < (n*4+2)/3 {
 		groups <<= 1
 	}
 	t := &LateralPKTable{
-		ctrls:     make([]uint64, groups),
-		slots:     make([]uint32, groups*8),
-		groupMask: uint64(groups - 1),
-		tenants:   make([]uint64, n),
-		ids:       make([]int64, n),
-		hasDelete: make([]uint8, n),
-		deletedAt: make([]int64, n),
-		scores:    make([]int64, n),
+		ctrls: make([]uint64, groups), slots: make([]uint32, groups*8), groupMask: uint64(groups - 1),
+		tenants: make([]uint64, n), ids: make([]int64, n),
+		hasDelete: make([]uint8, n), deletedAt: make([]int64, n), scores: make([]int64, n),
 	}
 	for i := range t.ctrls {
 		t.ctrls[i] = lateralPKCtrlEmpty
 	}
 	for i, r := range rows {
-		t.tenants[i] = r.TenantID
-		t.ids[i] = r.ID
+		t.tenants[i], t.ids[i], t.deletedAt[i], t.scores[i] = r.TenantID, r.ID, r.DeletedAt, r.Score
 		if r.HasDelete {
 			t.hasDelete[i] = 1
 		}
-		t.deletedAt[i] = r.DeletedAt
-		t.scores[i] = r.Score
 		h := lateralPKHash(r.TenantID, r.ID)
-		tag := uint8((h >> 32) & 0x7f)
-		g := h & t.groupMask
+		tag, g := uint8((h>>32)&0x7f), h&t.groupMask
 		for {
 			cw := t.ctrls[g]
 			if empty := cw & lateralPKCtrlEmpty; empty != 0 {
@@ -471,13 +384,11 @@ func NewLateralPKTable(rows []LateralPKEntityRow) *LateralPKTable {
 }
 
 func lateralPKHash(tenantID uint64, id int64) uint64 {
-	x := tenantID ^ (uint64(id) * lateralPKSeed)
-	hi, lo := bits.Mul64(x, lateralPKMul)
+	hi, lo := bits.Mul64(tenantID^(uint64(id)*lateralPKSeed), lateralPKMul)
 	return hi ^ lo
 }
 
 // Lookup probes (tenantID, id) using 8-way borrow-free SWAR control matching.
-// Returns (rowIdx, true) on hit, or (0, false) on miss. Zero unsafe, zero allocs.
 func (t *LateralPKTable) Lookup(tenantID uint64, id int64) (uint32, bool) {
 	if t == nil || len(t.ctrls) == 0 {
 		return 0, false
@@ -488,13 +399,8 @@ func (t *LateralPKTable) Lookup(tenantID uint64, id int64) (uint32, bool) {
 }
 
 func (t *LateralPKTable) probeFrom(tenantID uint64, id int64, h, g, cw uint64) (uint32, bool) {
-	tag := uint8((h >> 32) & 0x7f)
-	rep := lateralPKOnes * uint64(tag)
-	ctrls := t.ctrls
-	slots := t.slots
-	tenants := t.tenants
-	ids := t.ids
-	mask := t.groupMask
+	rep := lateralPKOnes * uint64((h>>32)&0x7f)
+	ctrls, slots, tenants, ids, mask := t.ctrls, t.slots, t.tenants, t.ids, t.groupMask
 	for {
 		x := cw ^ rep
 		match := ^(((x & lateralPKLows) + lateralPKLows) | x) & lateralPKCtrlEmpty
@@ -515,8 +421,7 @@ func (t *LateralPKTable) probeFrom(tenantID uint64, id int64, h, g, cw uint64) (
 	}
 }
 
-// LateralPKScratch holds caller-owned reusable buffers and execution counters
-// so LateralPKTable.ExecuteInner runs with 0 B/op, 0 allocs/op warm.
+// LateralPKScratch holds caller-owned reusable buffers and execution counters.
 type LateralPKScratch struct {
 	Out            []LateralPKOutputRow
 	Hits           uint64
@@ -525,28 +430,16 @@ type LateralPKScratch struct {
 	DeletedSkipped uint64
 }
 
-// ExecuteInner evaluates the decorrelated inner JOIN LATERAL
-// primary-key lookup in exact outer row order without ROW_NUMBER()
-// materialization or ORDER BY _row_order sorting.
-//
-// Missing and soft-deleted entities (when filterSoftDelete is true) are dropped
-// to match inner JOIN LATERAL semantics. Duplicate outer keys preserve their
-// exact outer order. Allocates 0 B/op, 0 allocs/op when sc.Out has capacity.
+// ExecuteInner evaluates the decorrelated inner JOIN LATERAL primary-key
+// lookup in exact outer row order with 0 B/op warm when sc.Out has capacity.
 func (table *LateralPKTable) ExecuteInner(
-	tenantID uint64,
-	outer []LateralPKOuterRow,
-	filterSoftDelete bool,
-	outerLimit int,
-	sc *LateralPKScratch,
+	tenantID uint64, outer []LateralPKOuterRow, filterSoftDelete bool, outerLimit int, sc *LateralPKScratch,
 ) []LateralPKOutputRow {
 	if sc == nil {
 		sc = &LateralPKScratch{}
 	}
 	sc.Out = sc.Out[:0]
-	sc.Hits = 0
-	sc.Misses = 0
-	sc.NullSkipped = 0
-	sc.DeletedSkipped = 0
+	sc.Hits, sc.Misses, sc.NullSkipped, sc.DeletedSkipped = 0, 0, 0, 0
 	if table == nil || len(table.ctrls) == 0 || len(outer) == 0 {
 		return sc.Out
 	}
@@ -554,12 +447,7 @@ func (table *LateralPKTable) ExecuteInner(
 	if outerLimit > 0 && outerLimit < n {
 		n = outerLimit
 	}
-	out := sc.Out
-	ctrls := table.ctrls
-	hasDelete := table.hasDelete
-	scores := table.scores
-	mask := table.groupMask
-
+	out, ctrls, hasDelete, scores, mask := sc.Out, table.ctrls, table.hasDelete, table.scores, table.groupMask
 	emit := func(outerIdx int, orow LateralPKOuterRow, idx uint32, ok bool) {
 		if !ok {
 			sc.Misses++
@@ -571,11 +459,7 @@ func (table *LateralPKTable) ExecuteInner(
 		}
 		sc.Hits++
 		out = append(out, LateralPKOutputRow{
-			OuterIdx:  uint32(outerIdx),
-			EntityIdx: idx,
-			OuterTag:  orow.OuterTag,
-			EntityID:  orow.EntityID,
-			Score:     scores[idx],
+			OuterIdx: uint32(outerIdx), EntityIdx: idx, OuterTag: orow.OuterTag, EntityID: orow.EntityID, Score: scores[idx],
 		})
 	}
 	probeOne := func(outerIdx int, orow LateralPKOuterRow) {
@@ -588,22 +472,16 @@ func (table *LateralPKTable) ExecuteInner(
 		idx, ok := table.probeFrom(tenantID, orow.EntityID, h, g, ctrls[g])
 		emit(outerIdx, orow, idx, ok)
 	}
-
 	i := 0
-	// 4-way batched SWAR probe overlaps independent ctrl-word cache misses
-	// while emitting matched output rows in exact outer order.
 	for ; i+4 <= n; i += 4 {
 		o0, o1, o2, o3 := outer[i], outer[i+1], outer[i+2], outer[i+3]
 		if !o0.IsNull && !o1.IsNull && !o2.IsNull && !o3.IsNull {
-			h0 := lateralPKHash(tenantID, o0.EntityID)
-			h1 := lateralPKHash(tenantID, o1.EntityID)
-			h2 := lateralPKHash(tenantID, o2.EntityID)
-			h3 := lateralPKHash(tenantID, o3.EntityID)
+			h0, h1 := lateralPKHash(tenantID, o0.EntityID), lateralPKHash(tenantID, o1.EntityID)
+			h2, h3 := lateralPKHash(tenantID, o2.EntityID), lateralPKHash(tenantID, o3.EntityID)
 			g0, g1, g2, g3 := h0&mask, h1&mask, h2&mask, h3&mask
-			cw0, cw1, cw2, cw3 := ctrls[g0], ctrls[g1], ctrls[g2], ctrls[g3]
 			hs := [4]uint64{h0, h1, h2, h3}
 			gs := [4]uint64{g0, g1, g2, g3}
-			cws := [4]uint64{cw0, cw1, cw2, cw3}
+			cws := [4]uint64{ctrls[g0], ctrls[g1], ctrls[g2], ctrls[g3]}
 			os := [4]LateralPKOuterRow{o0, o1, o2, o3}
 			for j := range 4 {
 				idx, ok := table.probeFrom(tenantID, os[j].EntityID, hs[j], gs[j], cws[j])

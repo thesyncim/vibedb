@@ -14,61 +14,44 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 		return group != markEmpty
 	case correlatedMarkNotExists:
 		return group == markEmpty
-	case correlatedMarkIn:
+	case correlatedMarkIn, correlatedMarkNotIn:
+		anti := b.plan.kind == correlatedMarkNotIn
 		if group == markEmpty {
-			return false
+			// Equality correlation leaves the child empty for NULL/missing outer
+			// keys; SQL NULL NOT IN (empty) is TRUE.
+			return anti
 		}
 		probe := cols[b.plan.probe][row]
 		if probe.kind == kindNull {
 			return false
 		}
-		if err := b.validateValueDomains(b.groups[group].valueKinds, probe, Eq); err != nil {
+		if err := validateMarkDomainMask(b.groups[group].valueKinds, b.plan.valuePos, probe, Eq, true); err != nil {
 			scratch.parkError(err)
 			return false
 		}
-		hash, ok := b.valueHashProbe(group, probe, scratch)
-		return ok && b.hasValueProbe(group, hash, probe, scratch)
-	case correlatedMarkNotIn:
-		if group == markEmpty {
-			// Equality correlation makes the child empty for every NULL/missing
-			// outer key. SQL NULL NOT IN (empty) is TRUE.
-			return true
-		}
-		probe := cols[b.plan.probe][row]
-		if probe.kind == kindNull {
+		if anti && b.groups[group].hasNull {
 			return false
 		}
-		if err := b.validateValueDomains(b.groups[group].valueKinds, probe, Eq); err != nil {
-			scratch.parkError(err)
+		vh, ok := b.valueHashProbe(group, probe, scratch)
+		if !ok {
 			return false
 		}
-		if b.groups[group].hasNull {
-			return false
-		}
-		hash, ok := b.valueHashProbe(group, probe, scratch)
-		return ok && !b.hasValueProbe(group, hash, probe, scratch)
+		found := b.hasValueProbe(group, vh, probe, scratch)
+		return found != anti
 	default: // correlatedMarkScalar
 		if group == markEmpty {
 			return false
 		}
 		g := &b.groups[group]
 		probe := cols[b.plan.probe][row]
-		// PostgreSQL resolves the comparison operator before executing the
-		// scalar-subquery cardinality check. In this runtime-typed surface that
-		// means every live projected domain must be compatible with a live probe
-		// before 21000 can win. NULL remains neutral, while compatible multi-row
-		// groups still report cardinality before NULL can short-circuit.
+		// Resolve the comparison operator before checking cardinality so live
+		// domain errors beat 21000 while NULL remains neutral.
 		if probe.kind != kindNull {
-			if err := b.validateValueDomains(
-				g.valueKinds, probe, b.plan.authoredOp,
-			); err != nil {
+			if err := validateMarkDomainMask(g.valueKinds, b.plan.valuePos, probe, b.plan.authoredOp, true); err != nil {
 				scratch.parkError(err)
 				return false
 			}
 		}
-		// Cardinality is a property of authored rows, not distinct projected
-		// values. It is checked before either operand can short-circuit on NULL,
-		// but only after this outer row actually addressed the group.
 		if g.rows > 1 {
 			scratch.parkError(correlatedMarkCardinalityError)
 			return false
@@ -77,26 +60,10 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 			return false
 		}
 		first := b.scalarOf(g.first)
-		if _, err := compareSQLPathScalars(
-			b.plan.valuePos, probe, b.plan.authoredOp, first,
-		); err != nil {
+		if _, err := compareSQLPathScalars(b.plan.valuePos, probe, b.plan.authoredOp, first); err != nil {
 			scratch.parkError(err)
 			return false
 		}
 		return evalCmp(probe, b.plan.op, first)
 	}
-}
-
-func (b *markBinding) validateValueDomains(kinds uint8, probe scalar, op Op) error {
-	for kind := kindBool; kind <= kindContainer; kind++ {
-		if kinds&(uint8(1)<<uint8(kind)) == 0 {
-			continue
-		}
-		if _, err := compareSQLPathScalars(
-			b.plan.valuePos, probe, op, scalar{kind: kind},
-		); err != nil {
-			return err
-		}
-	}
-	return nil
 }

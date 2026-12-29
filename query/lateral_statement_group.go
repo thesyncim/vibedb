@@ -7,10 +7,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-// lateralGroupPlan is cold lowering state. Correlated grouping keys are
-// invocation constants: removing them from the child grouping tuple is exact,
-// but only if the adapter preserves the original grouped-empty cardinality and
-// synthesizes every reduction that reads a captured value.
+// lateralGroupPlan is cold lowering state for correlated aggregate/group shapes.
 type lateralGroupPlan struct {
 	program     lateralGroupProgram
 	synthetic   bool
@@ -33,37 +30,24 @@ type lateralHavingNode struct {
 	negated bool
 	source  lateralHavingSource
 	agg     sqlast.AggKind
-	order   ExtremeOrder // MIN/MAX ordering of the argument type
+	order   ExtremeOrder
 	ordinal int
 	value   sqlast.Operand
 	list    []sqlast.Operand
 	kids    []lateralHavingNode
 }
 
-// lateralGroupProgram is the warm APPLY-side reduction adapter. It exists only
-// on a correlated aggregate/group shape; ordinary statements and ordinary
-// LATERAL projections never branch through it.
+// lateralGroupProgram is the warm APPLY-side reduction adapter.
 type lateralGroupProgram struct {
 	active       bool
 	suppressZero bool
 	countColumn  int
-
-	having *lateralHavingNode
-
-	// columnOutput maps an authored SELECT ordinal to the first physical APPLY
-	// output after relation-wildcard expansion. HAVING requires a scalar and
-	// therefore rejects an expansion wider than one.
+	having       *lateralHavingNode
 	columnOutput []int
 	columnWidth  []int
-
-	// exact is allocated at prepare only when SUM/AVG over a captured numeric
-	// value is present. One accumulator is enough: generated cells are consumed
-	// or copied before the next output is computed.
-	exact *Workspace
-	acc   aggAcc
-
-	// scratch is the reusable exact JSON spelling for a computed HAVING value.
-	scratch []byte
+	exact        *Workspace
+	acc          aggAcc
+	scratch      []byte
 }
 
 func lateralProjectionName(column *sqlast.ResultColumn) string {
@@ -80,18 +64,15 @@ func lateralProjectionName(column *sqlast.ResultColumn) string {
 	return aggName(column.Agg) + "(" + spec + ")"
 }
 
-func (c *lateralClone) cloneGroupBy(
-	groupBy []*sqlast.PathExpr,
-) ([]*sqlast.PathExpr, error) {
+func (c *lateralClone) cloneGroupBy(groupBy []*sqlast.PathExpr) ([]*sqlast.PathExpr, error) {
 	c.group.grouped = len(groupBy) != 0
 	if len(groupBy) == 0 {
 		return nil, nil
 	}
 	clone := make([]*sqlast.PathExpr, 0, len(groupBy))
 	for _, path := range groupBy {
-		reference, binding, outer := c.reference(path)
-		if outer {
-			c.mark(reference, binding, false)
+		if ref, binding, outer := c.reference(path); outer {
+			c.mark(ref, binding, false)
 			c.group.program.active = true
 			continue
 		}
@@ -101,10 +82,7 @@ func (c *lateralClone) cloneGroupBy(
 	return clone, nil
 }
 
-func (c *lateralClone) cloneHaving(
-	expr *sqlast.Expr,
-	columns *[]sqlast.ResultColumn,
-) (*sqlast.Expr, error) {
+func (c *lateralClone) cloneHaving(expr *sqlast.Expr, columns *[]sqlast.ResultColumn) (*sqlast.Expr, error) {
 	if expr == nil || (!c.group.program.active && !c.group.synthetic && !c.hasCapturedHavingAggregate(expr)) {
 		return expr, nil
 	}
@@ -118,20 +96,13 @@ func (c *lateralClone) cloneHaving(
 }
 
 func (c *lateralClone) hasCapturedHavingAggregate(expr *sqlast.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	if expr.Agg != sqlast.AggNone {
-		if _, _, outer := c.reference(expr.Path); outer {
-			return true
+	return walkExprTree(expr, nil, func(e *sqlast.Expr) bool {
+		if e.Agg == sqlast.AggNone {
+			return false
 		}
-	}
-	for _, kid := range expr.Kids {
-		if c.hasCapturedHavingAggregate(kid) {
-			return true
-		}
-	}
-	return false
+		_, _, outer := c.reference(e.Path)
+		return outer
+	})
 }
 
 func (c *lateralClone) validateGroupTail(query *sqlast.SelectStmt) error {
@@ -139,49 +110,36 @@ func (c *lateralClone) validateGroupTail(query *sqlast.SelectStmt) error {
 		return nil
 	}
 	if query.Distinct {
-		return sqlast.NewFeatureNotSupportedError(
-			c.text, query.Columns[0].Pos,
-			"DISTINCT after correlated LATERAL reduction needs a post-reduction distinct operator",
-		)
+		return sqlast.NewFeatureNotSupportedError(c.text, query.Columns[0].Pos,
+			"DISTINCT after correlated LATERAL reduction needs a post-reduction distinct operator")
 	}
 	for i := range query.Columns {
 		if query.Columns[i].Window != nil {
-			return sqlast.NewFeatureNotSupportedError(
-				c.text, query.Columns[i].Window.Pos,
-				"window evaluation after correlated LATERAL reduction needs a post-HAVING window plan",
-			)
+			return sqlast.NewFeatureNotSupportedError(c.text, query.Columns[i].Window.Pos,
+				"window evaluation after correlated LATERAL reduction needs a post-HAVING window plan")
 		}
 	}
 	if c.group.program.having == nil {
 		return nil
 	}
 	if query.Offset != nil {
-		return sqlast.NewFeatureNotSupportedError(
-			c.text, query.Offset.Pos,
-			"OFFSET after correlated LATERAL HAVING needs post-reduction tail execution",
-		)
+		return sqlast.NewFeatureNotSupportedError(c.text, query.Offset.Pos,
+			"OFFSET after correlated LATERAL HAVING needs post-reduction tail execution")
 	}
 	if query.Limit != nil {
-		return sqlast.NewFeatureNotSupportedError(
-			c.text, query.Limit.Pos,
-			"LIMIT after correlated LATERAL HAVING needs post-reduction tail execution",
-		)
+		return sqlast.NewFeatureNotSupportedError(c.text, query.Limit.Pos,
+			"LIMIT after correlated LATERAL HAVING needs post-reduction tail execution")
 	}
 	return nil
 }
 
-func (c *lateralClone) compileHaving(
-	expr *sqlast.Expr,
-	columns *[]sqlast.ResultColumn,
-) (*lateralHavingNode, error) {
+func (c *lateralClone) compileHaving(expr *sqlast.Expr, columns *[]sqlast.ResultColumn) (*lateralHavingNode, error) {
 	if expr == nil {
 		return nil, nil
 	}
 	if expr.Subquery != nil || expr.Kind == sqlast.ExprExists {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			c.text, expr.Pos,
-			"correlated LATERAL HAVING subqueries need an inherited correlation frame",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(c.text, expr.Pos,
+			"correlated LATERAL HAVING subqueries need an inherited correlation frame")
 	}
 	node := &lateralHavingNode{
 		kind: expr.Kind, op: expr.Op, negated: expr.Negated,
@@ -200,39 +158,31 @@ func (c *lateralClone) compileHaving(
 		return node, nil
 	case sqlast.ExprCompare, sqlast.ExprIn, sqlast.ExprBetween, sqlast.ExprIsNull:
 	case sqlast.ExprIsMissing, sqlast.ExprContains, sqlast.ExprLike, sqlast.ExprRegex:
-		return nil, sqlast.NewFeatureNotSupportedError(
-			c.text, expr.Pos,
-			"this HAVING operator cannot be evaluated after correlated LATERAL reduction without changing its semantics",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(c.text, expr.Pos,
+			"this HAVING operator cannot be evaluated after correlated LATERAL reduction without changing its semantics")
 	default:
-		return nil, sqlast.NewFeatureNotSupportedError(
-			c.text, expr.Pos,
-			"correlated LATERAL HAVING expression kind is not executable",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(c.text, expr.Pos,
+			"correlated LATERAL HAVING expression kind is not executable")
 	}
 	if expr.RightPath != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			c.text, expr.RightPath.Pos,
-			"correlated LATERAL HAVING path-to-path comparison needs an expression-valued reduction plan",
-		)
+		return nil, sqlast.NewFeatureNotSupportedError(c.text, expr.RightPath.Pos,
+			"correlated LATERAL HAVING path-to-path comparison needs an expression-valued reduction plan")
 	}
 	if expr.Path != nil {
-		reference, binding, outer := c.reference(expr.Path)
-		if outer {
-			c.mark(reference, binding, false)
+		if ref, binding, outer := c.reference(expr.Path); outer {
+			c.mark(ref, binding, false)
 		}
 	}
 	if expr.Column >= 0 {
 		if expr.Column >= len(c.projection) {
 			return nil, fmt.Errorf("query: invalid correlated LATERAL HAVING column")
 		}
-		node.source = lateralHavingAuthored
-		node.ordinal = expr.Column
+		node.source, node.ordinal = lateralHavingAuthored, expr.Column
 		return node, nil
 	}
 	if expr.Agg != sqlast.AggNone {
-		if reference, binding, outer := c.reference(expr.Path); outer {
-			c.mark(reference, binding, false)
+		if ref, binding, outer := c.reference(expr.Path); outer {
+			c.mark(ref, binding, false)
 			c.group.synthetic = true
 			node.source, node.ordinal, node.agg = lateralHavingAggregate, binding, expr.Agg
 			node.order = ExtremeOrderOf(expr.Path.Type)
@@ -240,8 +190,6 @@ func (c *lateralClone) compileHaving(
 				c.group.program.exact = new(Workspace)
 			}
 		} else {
-			// Keep local reductions in the child engine, including COUNT(*)
-			// with its nil path. This private output never enters APPLY's schema.
 			node.source, node.ordinal = lateralHavingChild, len(*columns)
 			*columns = append(*columns, sqlast.ResultColumn{Path: expr.Path, Agg: expr.Agg, Pos: expr.Pos})
 			c.hidden++
@@ -251,34 +199,23 @@ func (c *lateralClone) compileHaving(
 	if expr.Path == nil {
 		return nil, fmt.Errorf("query: correlated LATERAL HAVING leaf has no value")
 	}
-	if reference, binding, outer := c.reference(expr.Path); outer {
-		c.mark(reference, binding, false)
-		node.source = lateralHavingBinding
-		node.ordinal = binding
+	if ref, binding, outer := c.reference(expr.Path); outer {
+		c.mark(ref, binding, false)
+		node.source, node.ordinal = lateralHavingBinding, binding
 		return node, nil
 	}
-	// An unprojected local GROUP key remains legal SQL. Append it as a private
-	// child output; it is grouped already and has scalar width one.
-	node.source = lateralHavingChild
-	node.ordinal = len(*columns)
-	*columns = append(*columns, sqlast.ResultColumn{
-		Path: expr.Path, Pos: expr.Path.Pos,
-	})
+	node.source, node.ordinal = lateralHavingChild, len(*columns)
+	*columns = append(*columns, sqlast.ResultColumn{Path: expr.Path, Pos: expr.Path.Pos})
 	c.hidden++
 	return node, nil
 }
 
-func (c *lateralClone) finishColumns(
-	query *sqlast.SelectStmt,
-	columns *[]sqlast.ResultColumn,
-) error {
-	needCount := c.group.synthetic ||
-		(c.group.grouped && (c.group.localGroups == 0 || len(*columns) == 0))
+func (c *lateralClone) finishColumns(query *sqlast.SelectStmt, columns *[]sqlast.ResultColumn) error {
+	needCount := c.group.synthetic || (c.group.grouped && (c.group.localGroups == 0 || len(*columns) == 0))
 	if needCount {
 		count := -1
 		for i := range *columns {
-			column := &(*columns)[i]
-			if column.Agg == sqlast.AggCount && column.Path == nil {
+			if col := &(*columns)[i]; col.Agg == sqlast.AggCount && col.Path == nil {
 				count = i
 				break
 			}
@@ -289,9 +226,7 @@ func (c *lateralClone) finishColumns(
 				pos = query.Columns[0].Pos
 			}
 			count = len(*columns)
-			*columns = append(*columns, sqlast.ResultColumn{
-				Agg: sqlast.AggCount, Pos: pos,
-			})
+			*columns = append(*columns, sqlast.ResultColumn{Agg: sqlast.AggCount, Pos: pos})
 			c.hidden++
 		}
 		c.group.program.active = true
@@ -300,24 +235,19 @@ func (c *lateralClone) finishColumns(
 	}
 	if len(*columns) == 0 {
 		if query.Distinct {
-			return sqlast.NewFeatureNotSupportedError(
-				c.text, query.Columns[0].Pos,
-				"DISTINCT over only correlated LATERAL projections needs a cardinality-only distinct operator",
-			)
+			return sqlast.NewFeatureNotSupportedError(c.text, query.Columns[0].Pos,
+				"DISTINCT over only correlated LATERAL projections needs a cardinality-only distinct operator")
 		}
 		path := c.cardinalityPath(query.Where)
 		if path == nil {
 			path = &sqlast.PathExpr{Source: 0, Pos: query.Columns[0].Pos}
 		}
-		*columns = append(*columns, sqlast.ResultColumn{
-			Path: path, Pos: query.Columns[0].Pos,
-		})
+		*columns = append(*columns, sqlast.ResultColumn{Path: path, Pos: query.Columns[0].Pos})
 		c.hidden++
 	}
 	if c.group.synthetic && c.group.program.exact == nil {
 		for i := range c.projection {
-			switch c.projection[i].agg {
-			case sqlast.AggSum, sqlast.AggAvg:
+			if c.projection[i].agg == sqlast.AggSum || c.projection[i].agg == sqlast.AggAvg {
 				c.group.program.exact = new(Workspace)
 				return nil
 			}
@@ -381,22 +311,15 @@ func (g *lateralGroupProgram) count(cursor *Cursor) (int, error) {
 	return int(count), nil
 }
 
-func (l *statementLateral) keepRightRow(
-	join *statementRelationJoin,
-	cursor *Cursor,
-	cancel *CancelFlag,
-) (bool, error) {
+func (l *statementLateral) keepRightRow(join *statementRelationJoin, cursor *Cursor, cancel *CancelFlag) (bool, error) {
 	g := &l.group
 	if !g.active {
 		return true, nil
 	}
 	if g.suppressZero {
 		count, err := g.count(cursor)
-		if err != nil {
+		if err != nil || count == 0 {
 			return false, err
-		}
-		if count == 0 {
-			return false, nil
 		}
 	}
 	if g.having == nil {
@@ -407,10 +330,7 @@ func (l *statementLateral) keepRightRow(
 }
 
 func (l *statementLateral) evalHaving(
-	join *statementRelationJoin,
-	cursor *Cursor,
-	node *lateralHavingNode,
-	cancel *CancelFlag,
+	join *statementRelationJoin, cursor *Cursor, node *lateralHavingNode, cancel *CancelFlag,
 ) (tri, error) {
 	switch node.kind {
 	case sqlast.ExprAnd, sqlast.ExprOr:
@@ -435,37 +355,14 @@ func (l *statementLateral) evalHaving(
 		value, err := l.evalHaving(join, cursor, &node.kids[0], cancel)
 		return notTri(value), err
 	}
-	value, err := l.havingScalar(cursor, node, cancel)
+	cell, err := l.havingScalar(cursor, node, cancel)
 	if err != nil {
 		return triFalse, err
 	}
-	var out tri
-	switch node.kind {
-	case sqlast.ExprIsNull:
-		out = boolTri(value.kind == kindNull)
-	case sqlast.ExprCompare:
-		out, err = l.evalCompareLiteral(join, value, node.op, node.value)
-	case sqlast.ExprBetween:
-		out, err = l.evalBetween(join, value, node.list, "correlated LATERAL HAVING")
-	case sqlast.ExprIn:
-		out, err = l.evalIn(join, value, node.list, cancel)
-	default:
-		return triFalse, fmt.Errorf("query: unsupported correlated LATERAL HAVING kind %d", node.kind)
-	}
-	if err != nil {
-		return triFalse, err
-	}
-	if node.negated {
-		out = notTri(out)
-	}
-	return out, cancel.err()
+	return l.evalLateralCommonLeaf(join, node.kind, node.op, node.negated, cell, node.value, node.list, "correlated LATERAL HAVING", cancel)
 }
 
-func (l *statementLateral) havingScalar(
-	cursor *Cursor,
-	node *lateralHavingNode,
-	cancel *CancelFlag,
-) (scalar, error) {
+func (l *statementLateral) havingScalar(cursor *Cursor, node *lateralHavingNode, cancel *CancelFlag) (scalar, error) {
 	switch node.source {
 	case lateralHavingAggregate:
 		output := lateralOutput{local: -1, binding: node.ordinal, agg: node.agg, order: node.order}
@@ -485,8 +382,7 @@ func (l *statementLateral) havingScalar(
 		}
 		return l.group.cellScalar(cursor.Cell(node.ordinal)), nil
 	case lateralHavingAuthored:
-		if node.ordinal < 0 || node.ordinal >= len(l.group.columnOutput) ||
-			l.group.columnWidth[node.ordinal] != 1 {
+		if node.ordinal < 0 || node.ordinal >= len(l.group.columnOutput) || l.group.columnWidth[node.ordinal] != 1 {
 			return scalar{}, fmt.Errorf("query: correlated LATERAL HAVING requires one scalar output")
 		}
 		cell, err := l.outputCell(cursor, l.group.columnOutput[node.ordinal], cancel)
@@ -500,21 +396,13 @@ func (l *statementLateral) havingScalar(
 }
 
 func (g *lateralGroupProgram) cellScalar(cell Cell) scalar {
-	// Reuse the established HAVING conversion so exact computed decimals and
-	// container/null distinctions flow through the same comparator. Each leaf
-	// consumes its value before evaluating another leaf; retaining earlier
-	// spellings would grow this buffer on every row and every execution.
 	program := havingProgram{scratch: g.scratch[:0]}
 	value := program.cellScalar(cell)
 	g.scratch = program.scratch
 	return value
 }
 
-func (l *statementLateral) aggregateOutputCell(
-	cursor *Cursor,
-	output *lateralOutput,
-	cancel *CancelFlag,
-) (Cell, error) {
+func (l *statementLateral) aggregateOutputCell(cursor *Cursor, output *lateralOutput, cancel *CancelFlag) (Cell, error) {
 	count, err := l.group.count(cursor)
 	if err != nil {
 		return Cell{}, err
@@ -525,14 +413,11 @@ func (l *statementLateral) aggregateOutputCell(
 	value := l.slots[output.binding].value
 	switch output.agg {
 	case sqlast.AggCount:
-		// COUNT(expr) excludes both a missing binding and an explicit JSON
-		// null; present is intentionally broader for EXISTS/IS PRESENT.
 		if value.kind == kindNull {
 			count = 0
 		}
 		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(count)}, nil
 	case sqlast.AggMin, sqlast.AggMax:
-		// Every input is the same outer value, so it is its own extreme.
 		if count == 0 || !output.order.accepts(value.kind) {
 			return nullCell(), nil
 		}
@@ -550,12 +435,7 @@ func (l *statementLateral) aggregateOutputCell(
 	}
 }
 
-func (g *lateralGroupProgram) repeatNumber(
-	value scalar,
-	count int,
-	kind sqlast.AggKind,
-	cancel *CancelFlag,
-) (Cell, error) {
+func (g *lateralGroupProgram) repeatNumber(value scalar, count int, kind sqlast.AggKind, cancel *CancelFlag) (Cell, error) {
 	if err := cancel.err(); err != nil {
 		return Cell{}, err
 	}
@@ -587,11 +467,7 @@ func (g *lateralGroupProgram) repeatNumber(
 	return g.exact.exactSumCell(&g.acc)
 }
 
-func (sum *decimalSum) multiplyLateralCount(
-	count int,
-	lease *aggregateLease,
-	budget *aggregateBudget,
-) error {
+func (sum *decimalSum) multiplyLateralCount(count int, lease *aggregateLease, budget *aggregateBudget) error {
 	if count <= 1 || !sum.set {
 		return nil
 	}
@@ -602,8 +478,7 @@ func (sum *decimalSum) multiplyLateralCount(
 			return nil
 		}
 	}
-	digits := saturatedBytes(int64(max(sum.digits, 1)), 32)
-	digits = saturatedBytes(digits, 96)
+	digits := saturatedBytes(saturatedBytes(int64(max(sum.digits, 1)), 32), 96)
 	need := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(8, digits))
 	if err := lease.reserve(budget, need); err != nil {
 		return err
