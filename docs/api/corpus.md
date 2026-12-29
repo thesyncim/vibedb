@@ -205,7 +205,7 @@ Because `graph.NodeID` is a zero-based ordinal, always store the generation alon
 | --- | --- |
 | No edges | Without an attached graph, `Graph()` returns an empty reader. A zero `graph.EdgeFilter{}` includes every edge. Methods taking a type mask require `graph.AllEdgeTypesMask()` to include all types. |
 | Results change after another query | `Search` returns an owned slice. `SearchInto` reuses working memory. Copy its results before reuse and give each worker separate buffers. |
-| Incoming edges change order | Compacting an overlay can reorder them. Check the [algorithm contracts](../../graph/analyzer.go) before relying on tie order. |
+| Incoming edges change order | Compacting an overlay can reorder them. Check the [algorithm contracts](https://github.com/thesyncim/vibegraph/blob/main/graph/analyzer.go) before relying on tie order. |
 
 ## Traverse a graph split across machines
 
@@ -258,7 +258,7 @@ Assign each worker a zero-value `graph.AnalysisScratch` for shortest paths, dens
 | `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 8 |
 | `StronglyConnectedComponentsInto` | Components in reverse topological order | 24 |
 
-Shortest paths follow the [local tie-breaking rules](../../graph/analyzer.go), and weighted paths fetch edge metadata from each shard (requiring matching protocol versions on both ends). Set a positive `PPRConfig.TopK` to cap returned scores, and inspect `scratch.LastStats()` after `PPRInto` for push counts and residual mass; global `PageRank` returns its statistics directly.
+Shortest paths follow the [local tie-breaking rules](https://github.com/thesyncim/vibegraph/blob/main/graph/analyzer.go), and weighted paths fetch edge metadata from each shard (requiring matching protocol versions on both ends). Set a positive `PPRConfig.TopK` to cap returned scores, and inspect `scratch.LastStats()` after `PPRInto` for push counts and residual mass; global `PageRank` returns its statistics directly.
 
 Calling `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)` defaults to damping factor `0.85`, L1 tolerance `1e-10`, and a cap of 100 iterations. Each iteration distributes mass across matching outgoing edges (counting parallel edges individually), with teleportation and dangling-node mass distributed uniformly. Check `stats.Converged` and `stats.Delta` whenever the iteration cap is reached, and copy `scores` before reusing `scratch` or closing its workspace.
 
@@ -290,7 +290,7 @@ The operations below accept the same per-worker scratch types as the local analy
 
 Sparse PageRank scans high-degree rows in two passes to avoid buffering them in full, and both personalized variants reuse cached pages between degree counting and score distribution within the 64-page limit. Evicted pages are refetched as needed, and each new query starts from an empty cache.
 
-Walk storage grows with visited states, while signed decomposition retains the supplied nodes and matching negative edges; use a fixed capacity to reject oversized signed queries. See the [parity tests](../../graph/paged_test.go) and [direct and TCP benchmarks](../../graph/paged_bench_test.go).
+Walk storage grows with visited states, while signed decomposition retains the supplied nodes and matching negative edges; use a fixed capacity to reject oversized signed queries. See the [parity tests](https://github.com/thesyncim/vibegraph/blob/main/graph/paged_test.go) and [direct and TCP benchmarks](https://github.com/thesyncim/vibegraph/blob/main/graph/paged_bench_test.go).
 
 ### Work with graphs larger than RAM
 
@@ -330,7 +330,7 @@ Reserve `32*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker for `
 
 Workers dedicated solely to global PageRank can use `graph.NewPageRankWorkspace(dir, nodes)`, which reserves only `16*n` bytes on disk; pass `&work.Analysis` to `PageRank`. To retain only the highest-ranked entries after closing the mapping, call `graph.TopPageRankInto(ctx, scores, k, dst)` beforehand, which maintains a heap of at most `k` entries in the appended output sorted by descending score and ascending node ID on ties.
 
-See the [multi-shard tests](../../graph/distributed_test.go) and [TCP and mapped examples](../../graph/analysis_test.go).
+See the [multi-shard tests](https://github.com/thesyncim/vibegraph/blob/main/graph/distributed_test.go) and [TCP and mapped examples](https://github.com/thesyncim/vibegraph/blob/main/graph/analysis_test.go).
 
 ### Benchmark under a memory limit
 
@@ -340,11 +340,11 @@ With Linux Docker, cgroup v2, and roughly 1 GiB of disk-backed storage, run the 
 scripts/bench/run-graph-memory.sh
 ```
 
-The [fixture](../../graph/shard_file_bench_test.go) links each node to its next 1,024 neighbors, scans outgoing edges over TCP, and verifies weakly connected components. Inspect `memory.max`, `memory.swap.max`, `memory.peak` (which includes page cache), and `memory.events`.
+The [fixture](https://github.com/thesyncim/vibegraph/blob/main/graph/shard_file_bench_test.go) links each node to its next 1,024 neighbors, scans outgoing edges over TCP, and verifies weakly connected components. Inspect `memory.max`, `memory.swap.max`, `memory.peak` (which includes page cache), and `memory.events`.
 
 ### Benchmark shortest paths and global PageRank across processes
 
-The [cluster script](../../scripts/bench/run-graph-cluster.sh) assigns each of five containers its own 128 MiB memory limit on one host (requiring roughly 2 GiB of disk). Each run contacts all four shards and verifies the [known shortest path and two PageRank scores](../../graph/cluster_bench_test.go):
+The [cluster script](../../scripts/bench/run-graph-cluster.sh) assigns each of five containers its own 128 MiB memory limit on one host (requiring roughly 2 GiB of disk). Each run contacts all four shards and verifies the [known shortest path and two PageRank scores]`graph/cluster_bench_test.go`:
 
 ```sh
 scripts/bench/run-graph-cluster.sh
@@ -362,4 +362,4 @@ GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
 
 ## Check the implementation
 
-The [end-to-end test](../../corpus/facade_test.go) exercises corpus construction and generation swaps; see [snapshot lifetime](../../corpus/snapshot.go), [search methods](../../corpus/search.go), and [graph types](../../graph/graph.go). For mutable SQL tables, use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding). For a fixed generation exposed to SQL, [bind a distance reader](sql-graph.md#query-a-sealed-graph). Labels, multiple element tables, vertex filters, `VALID FROM`, and `WITH` options remain unsupported.
+The [end-to-end test](../../corpus/facade_test.go) exercises corpus construction and generation swaps; see [snapshot lifetime](../../corpus/snapshot.go), [search methods](../../corpus/search.go), and [graph types](https://github.com/thesyncim/vibegraph/blob/main/graph/graph.go). For mutable SQL tables, use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding). For a fixed generation exposed to SQL, [bind a distance reader](sql-graph.md#query-a-sealed-graph). Labels, multiple element tables, vertex filters, `VALID FROM`, and `WITH` options remain unsupported.

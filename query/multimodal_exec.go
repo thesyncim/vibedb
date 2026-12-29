@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hybrid"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/vgraph"
+	vgraph "github.com/thesyncim/vibegraph"
 )
 
 // MultiModalQuery configures one unified 4-modality execution request.

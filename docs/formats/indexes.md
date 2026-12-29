@@ -761,9 +761,9 @@ Authoritative source: [`internal/rangeidx/persist.go`](../../internal/rangeidx/p
 
 ### 3.6.1 `VGRAPH01` Bidirectional CSR Graph (v1 and v2)
 
-Authoritative sources: [`internal/vgraph/format.go`](../../internal/vgraph/format.go),
-[`internal/vgraph/reader.go`](../../internal/vgraph/reader.go),
-[`internal/vgraph/errors.go`](../../internal/vgraph/errors.go).
+Authoritative sources: [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go),
+[`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go),
+[`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go).
 
 `VGRAPH01` is a 64 KiB-aligned (`FileAlign = 65536`), 128-byte-array-aligned
 (`ArrayAlign = 128`) bidirectional CSR graph image split into two mmap advice
@@ -808,7 +808,7 @@ Special sentinels: `InvalidNodeID = MaxUint32`, `InvalidSpanID = MaxUint32`,
 
 ### 3.6.2 `BFS1` Distributed Graph Traversal Stream
 
-Authoritative source: [`graph/traversal_stream.go`](../../graph/traversal_stream.go).
+Authoritative source: [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go).
 
 `TraversalClient` speaks a lockstep little-endian framing protocol over a
 dedicated authenticated stream (`traversalMagic = 0x31534642`, ASCII `"BFS1"`):
@@ -976,8 +976,8 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `tin` FTS engine & wire | [`internal/tin/sealed_stream.go`](../../internal/tin/sealed_stream.go), [`internal/tin/sealed_stream_write.go`](../../internal/tin/sealed_stream_write.go), [`internal/tin/segment.go`](../../internal/tin/segment.go), [`internal/tin/snapshot_wire.go`](../../internal/tin/snapshot_wire.go), [`internal/tin/seal_wire.go`](../../internal/tin/seal_wire.go), [`internal/tin/distributed.go`](../../internal/tin/distributed.go) | `CompactDict`, `streamMagic`, `MarshalSegment`, `MarshalSnapshot`, `MarshalSealed`, `ShardStats` |
 | `VTRGM001` trigram sidecar | [`internal/trgm/persist.go`](../../internal/trgm/persist.go) | `vtrgmHeaderMagic`, `vtrgmFooterMagic`, `Open`, `Save` |
 | `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
-| `VGRAPH01` property graph | [`internal/vgraph/format.go`](../../internal/vgraph/format.go), [`internal/vgraph/reader.go`](../../internal/vgraph/reader.go), [`internal/vgraph/errors.go`](../../internal/vgraph/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
-| `BFS1` graph traversal stream | [`graph/traversal_stream.go`](../../graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
+| `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
+| `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
 | `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
 | `BSI1` bit-sliced index | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
 | `VBD1` string dict BSI | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |

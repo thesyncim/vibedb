@@ -4,7 +4,7 @@ package sqlgraph
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 

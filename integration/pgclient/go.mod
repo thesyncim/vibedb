@@ -21,6 +21,7 @@ require (
 	github.com/puzpuzpuz/xsync/v3 v3.5.1 // indirect
 	github.com/thesyncim/vibecodec v0.2.1 // indirect
 	github.com/thesyncim/vibedb-ext v0.1.0 // indirect
+	github.com/thesyncim/vibegraph v0.2.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
 	github.com/thesyncim/vibemem v0.1.2 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect

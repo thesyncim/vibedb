@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/corpus"
-	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibegraph/graph"
 )
 
 func TestDateConversionAndDayBoundaries(t *testing.T) {
