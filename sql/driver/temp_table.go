@@ -52,17 +52,10 @@ func (t *tempTable) cloneRows() *tempTable {
 		return nil
 	}
 	cp := &tempTable{
-		materialization: t.materialization,
-		incoming:        t.incoming,
-		name:            t.name,
-		meta:            t.meta.clone(),
-		schema:          t.schema,
-		primary:         t.primary,
-		primaries:       slices.Clone(t.primaries),
-		syntheticPK:     t.syntheticPK,
-		nextRowID:       t.nextRowID,
-		onCommit:        t.onCommit,
-		rows:            t.rows.clone(),
+		materialization: t.materialization, incoming: t.incoming, name: t.name,
+		meta: t.meta.clone(), schema: t.schema, primary: t.primary,
+		primaries: slices.Clone(t.primaries), syntheticPK: t.syntheticPK,
+		nextRowID: t.nextRowID, onCommit: t.onCommit, rows: t.rows.clone(),
 	}
 	if cp.rows.columns != nil && t.rows.columns.schema == t.meta.Schema {
 		cp.rows.columns.schema = cp.meta.Schema
@@ -203,12 +196,8 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 		}
 	}
 	return tempCatalogSnapshot{
-		valid:          true,
-		extensions:     tc.extensions,
-		views:          tc.views.snapshot(),
-		propertyGraphs: tc.propertyGraphs.snapshot(),
-		tables:         tables,
-		sequences:      tc.sequences.snapshot(),
+		valid: true, extensions: tc.extensions, views: tc.views.snapshot(),
+		propertyGraphs: tc.propertyGraphs.snapshot(), tables: tables, sequences: tc.sequences.snapshot(),
 	}
 }
 
@@ -295,38 +284,42 @@ func (tc *tempCatalog) savepoint(name string) error {
 	return nil
 }
 
-func (tc *tempCatalog) releaseSavepoint(name string) error {
+func (tc *tempCatalog) findSavepoint(name string) (int, error) {
 	if tc == nil || !tc.inTx {
-		return ErrNoTransaction
+		return -1, ErrNoTransaction
 	}
 	for i := len(tc.savepoints) - 1; i >= 0; i-- {
 		if tc.savepoints[i].name == name {
-			clear(tc.savepoints[i:])
-			tc.savepoints = tc.savepoints[:i]
-			return nil
+			return i, nil
 		}
 	}
-	return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	return -1, fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+}
+
+func (tc *tempCatalog) releaseSavepoint(name string) error {
+	i, err := tc.findSavepoint(name)
+	if err != nil {
+		return err
+	}
+	clear(tc.savepoints[i:])
+	tc.savepoints = tc.savepoints[:i]
+	return nil
 }
 
 func (tc *tempCatalog) rollbackToSavepoint(name string) error {
-	if tc == nil || !tc.inTx {
-		return ErrNoTransaction
+	i, err := tc.findSavepoint(name)
+	if err != nil {
+		return err
 	}
-	for i := len(tc.savepoints) - 1; i >= 0; i-- {
-		if tc.savepoints[i].name == name {
-			if tc.portals != nil {
-				tc.portals.RollbackTo(tc.savepoints[i].portalMark)
-			}
-			if snap := tc.savepoints[i].snap; snap.valid {
-				tc.restore(snap)
-			}
-			clear(tc.savepoints[i+1:])
-			tc.savepoints = tc.savepoints[:i+1]
-			return nil
-		}
+	if tc.portals != nil {
+		tc.portals.RollbackTo(tc.savepoints[i].portalMark)
 	}
-	return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	if snap := tc.savepoints[i].snap; snap.valid {
+		tc.restore(snap)
+	}
+	clear(tc.savepoints[i+1:])
+	tc.savepoints = tc.savepoints[:i+1]
+	return nil
 }
 
 func (tc *tempCatalog) commitTx() {

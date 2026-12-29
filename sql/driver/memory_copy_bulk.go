@@ -42,6 +42,10 @@ type memoryBulkCol struct {
 	schemaTyp store.SchemaType
 }
 
+func dupPKError(tableName string) error {
+	return fmt.Errorf("duplicate key value violates unique constraint %q", tableName+"_pkey")
+}
+
 // BeginMemoryCopyBulk prepares a direct column-major bulk COPY writer for an
 // in-memory database table (OpenMemory / NewMemorySession) or a session temp
 // table. Returns (nil, false, nil) when the table is missing or requires the
@@ -62,23 +66,19 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		return nil, false, nil
 	}
 	schema := tbl.meta.Schema
-	if len(schema.Fields) != len(cols) || len(cols) > 64 ||
-		store.SchemaType(schema.Root) != store.SchemaObject {
+	if len(schema.Fields) != len(cols) || len(cols) > 64 || store.SchemaType(schema.Root) != store.SchemaObject {
 		return nil, false, nil
 	}
 	m := &tbl.rows
 	if m.count != 0 && m.columns == nil {
 		return nil, false, nil
 	}
-
 	var input copyInputColumns
 	if !input.init(cols) {
 		return nil, false, nil
 	}
-
 	meta := make([]memoryBulkCol, 0, len(schema.Fields))
-	pkIdx := -1
-	maxDoc := 1
+	pkIdx, maxDoc := -1, 1
 	for i := range schema.Fields {
 		f := &schema.Fields[i]
 		fName, okPath := unescapeTopLevelPointerKey(f.Path)
@@ -98,27 +98,17 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 			pkIdx = len(meta)
 		}
 		meta = append(meta, memoryBulkCol{
-			inputIdx:  inIdx,
-			name:      fName,
-			isText:    isText,
-			isPK:      isPK,
-			isTextPK:  isText && isPK,
-			lo:        lo,
-			hi:        hi,
-			schemaTyp: store.SchemaType(f.Types) &^ store.SchemaNull,
+			inputIdx: inIdx, name: fName, isText: isText, isPK: isPK, isTextPK: isText && isPK,
+			lo: lo, hi: hi, schemaTyp: store.SchemaType(f.Types) &^ store.SchemaNull,
 		})
 	}
 	if pkIdx < 0 {
 		return nil, false, nil
 	}
-
 	// Sort strictly ascending by column name to match memoryColumns layout.
-	slices.SortFunc(meta, func(a, b memoryBulkCol) int {
-		return strings.Compare(a.name, b.name)
-	})
+	slices.SortFunc(meta, func(a, b memoryBulkCol) int { return strings.Compare(a.name, b.name) })
 	for i := range meta {
-		meta[i].prefix = columnFieldPrefix(i, meta[i].name)
-		meta[i].fieldIdx = i
+		meta[i].prefix, meta[i].fieldIdx = columnFieldPrefix(i, meta[i].name), i
 		maxDoc += len(meta[i].prefix)
 	}
 	if maxDoc > tempMutationLimits().MaxDocumentBytes {
@@ -127,26 +117,13 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 
 	d := m.columns
 	if d == nil {
-		if tc := s.conn.temps; tc.recycled != nil && tc.recycled.schema == schema {
-			d, tc.recycled = tc.recycled, nil
-		}
+		d = s.conn.temps.acquireColumns(schema)
 	}
 	if d == nil {
 		d = &memoryColumns{schema: schema, fields: make([]memoryField, len(meta)), primary: -1}
 		for i := range meta {
 			mc := &meta[i]
-			f := &d.fields[i]
-			f.name = mc.name
-			f.prefix = mc.prefix
-			f.lo, f.hi = mc.lo, mc.hi
-			if mc.isPK {
-				d.primary = i
-				if mc.isTextPK {
-					d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
-				}
-			} else if mc.isText {
-				f.text = &memoryDictionary{}
-			}
+			d.initField(i, mc.name, mc.prefix, mc.lo, mc.hi, mc.isText, mc.isPK)
 		}
 		if d.primary < 0 {
 			return nil, false, nil
@@ -162,13 +139,7 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 			}
 		}
 	}
-
-	return &MemoryCopyBulkWriter{
-		session:    s,
-		tbl:        tbl,
-		cols:       meta,
-		firstBatch: true,
-	}, true, nil
+	return &MemoryCopyBulkWriter{session: s, tbl: tbl, cols: meta, firstBatch: true}, true, nil
 }
 
 // readValidText reads the column's text in row, enforces VARCHAR(n), and validates UTF-8.
@@ -229,20 +200,12 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 		return w.unpackAndWriteBatch(cols, rows)
 	}
 
-	prevCount := m.count
-	prevFirst := m.first
-	prevGap := d.gap
-	var marks [64]dictionaryMark
-	for i := range d.fields {
-		if dict := d.fields[i].text; dict != nil {
-			marks[i] = dictionaryMark{uint16(len(dict.values)), uint32(len(dict.raw))}
-		}
-	}
+	prevCount, prevFirst, prevGap := m.count, m.first, d.gap
+	var marksBuf [64]dictionaryMark
+	marks := d.captureMarks(&marksBuf)
 	rewind := func() {
-		d.rewind(prevCount, marks[:len(d.fields)])
-		d.gap = prevGap
-		m.first = prevFirst
-		m.count = prevCount
+		d.rewind(prevCount, marks)
+		d.gap, m.first, m.count = prevGap, prevFirst, prevCount
 	}
 	committed := false
 	defer func() {
@@ -271,7 +234,7 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 				return fallback()
 			}
 			if !d.keys.insert(byteview.String(raw)) {
-				return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
+				return dupPKError(w.tbl.name)
 			}
 		} else {
 			id := pkBatch.Ints[r]
@@ -286,7 +249,7 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 			} else if !d.appendID(at, first, id) {
 				// Distinguish duplicate key from valid unsorted integer PK.
 				if d.idRow(first, at, id) >= 0 {
-					return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
+					return dupPKError(w.tbl.name)
 				}
 				return fallback()
 			}
@@ -385,7 +348,7 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			key, _ = orderedkey.AppendNumber(key, strconv.AppendInt(num[:0], v, 10), orderedkey.Ascending)
 		}
 		if _, existing := m.probe(byteview.String(key)); existing >= 0 {
-			return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
+			return dupPKError(w.tbl.name)
 		}
 		for i := range w.cols {
 			mc := &w.cols[i]

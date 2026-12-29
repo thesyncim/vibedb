@@ -12,13 +12,7 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-func (c *conn) execUpdateTemp(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execUpdateTemp(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -62,13 +56,7 @@ func (c *conn) execUpdateTemp(
 	return c.changeRowsMemory(ctx, s, tbl, args, returning, returned)
 }
 
-func (c *conn) matchTempFilterKeys(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	tbl *tempTable,
-	m *memoryChange,
-) ([]string, error) {
+func (c *conn) matchTempFilterKeys(ctx context.Context, statement *query.DMLStatement, args []any, tbl *tempTable, m *memoryChange) ([]string, error) {
 	limits := tempMutationLimits()
 	window, err := newMutationWindow(statement, args, tbl.meta.PrimaryKey, limits.MaxBatchDocuments)
 	if err != nil {
@@ -151,13 +139,7 @@ func (s *inlineSeenStrings) add(key string) bool {
 	return s.overflow.AddString(key)
 }
 
-func (c *conn) execPermUpdateWithTempDep(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execPermUpdateWithTempDep(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	tree := s.tree.Update
 	permTbl, pkPath, triggered, cur, err := c.runTempDepJoin(ctx, tree.Table, "UPDATE", tree.Filter, s.mutation.JoinFilter(), args, false)
 	if err != nil {
@@ -226,23 +208,19 @@ func (c *conn) execPermUpdateWithTempDep(
 		return nil, err
 	}
 	defer updStmt.Close()
-	c.pointDocs.Reset()
 	var uArgs [2]any
-	for i, r := range rowsToUpdate {
+	var retDocs [][]byte
+	for _, r := range rowsToUpdate {
 		uArgs[0], uArgs[1] = r.newDoc, r.pkVal
 		if _, err := c.execOptionalTxMutation(ctx, updStmt, uArgs[:]); err != nil {
 			return nil, err
 		}
 		if returning != nil {
-			if _, err := c.pointDocs.Append(joined.document(i, r.newDoc)); err != nil {
-				return nil, err
-			}
+			retDocs = append(retDocs, r.newDoc)
 		}
 	}
-	if returning != nil {
-		if err := c.runReturningFromPointDocs(returning, returned); err != nil {
-			return nil, err
-		}
+	if err := c.runReturningDocs(retDocs, &joined, returning, returned); err != nil {
+		return nil, err
 	}
 	return result{affected: int64(len(rowsToUpdate))}, nil
 }

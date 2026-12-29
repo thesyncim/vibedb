@@ -23,14 +23,7 @@ import (
 // This matches Prepared.WriteDirectPGv3's signature so direct_wire.go can
 // delegate in-memory/temp preparations with a minimal hook without altering
 // its contract.
-func (p *Prepared) WriteMemoryDirectPGv3(
-	ctx context.Context,
-	dst []byte,
-	colOIDs []int32,
-	formats []int16,
-	args []any,
-	flush func([]byte) error,
-) (written []byte, rows int64, handled bool, err error) {
+func (p *Prepared) WriteMemoryDirectPGv3(ctx context.Context, dst []byte, colOIDs []int32, formats []int16, args []any, flush func([]byte) error) (written []byte, rows int64, handled bool, err error) {
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil || p.statement.tree == nil || p.statement.tree.Select == nil {
 		return dst, 0, false, nil
@@ -198,9 +191,14 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 		if len(nodes) >= exprjit.MaxOps {
 			return -1, false
 		}
-		idx := int32(len(nodes))
 		nodes = append(nodes, n)
-		return idx, true
+		return int32(len(nodes) - 1), true
+	}
+	negateIf := func(idx int32, ok, negated bool) (int32, bool) {
+		if !ok || !negated {
+			return idx, ok
+		}
+		return push(exprjit.Unary(exprjit.OpNot, idx))
 	}
 	colNode := func(slot int) (int32, bool) {
 		if !d.isIntCol(slot) {
@@ -214,8 +212,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 		if numCols >= exprjit.MaxCols {
 			return -1, false
 		}
-		colMap[numCols] = slot
-		e.wireCols[numCols] = slot
+		colMap[numCols], e.wireCols[numCols] = slot, slot
 		idx, ok := push(exprjit.ColRef(uint8(numCols)))
 		if !ok {
 			return -1, false
@@ -231,12 +228,9 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 		switch ex.Kind {
 		case sqlast.ExprCompare:
 			lhs, ok := colNode(d.colSlot(ex.Path))
-			if !ok {
-				return -1, false
-			}
-			rhsVal, ok := columnInt(&ex.Value, args)
+			rhsVal, okV := columnInt(&ex.Value, args)
 			op, opOK := exprCompareOp(ex.Op)
-			if !ok || !opOK {
+			if !ok || !okV || !opOK {
 				return -1, false
 			}
 			rhs, ok := push(exprjit.ConstI64(rhsVal))
@@ -244,21 +238,15 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				return -1, false
 			}
 			idx, ok := push(exprjit.Binary(op, lhs, rhs))
-			if !ok || !ex.Negated {
-				return idx, ok
-			}
-			return push(exprjit.Unary(exprjit.OpNot, idx))
+			return negateIf(idx, ok, ex.Negated)
 		case sqlast.ExprBetween:
 			if len(ex.List) != 2 {
 				return -1, false
 			}
 			lhs, ok := colNode(d.colSlot(ex.Path))
-			if !ok {
-				return -1, false
-			}
 			loVal, ok1 := columnInt(&ex.List[0], args)
 			hiVal, ok2 := columnInt(&ex.List[1], args)
-			if !ok1 || !ok2 {
+			if !ok || !ok1 || !ok2 {
 				return -1, false
 			}
 			lo, ok1 := push(exprjit.ConstI64(loVal))
@@ -267,10 +255,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				return -1, false
 			}
 			idx, ok := push(exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
-			if !ok || !ex.Negated {
-				return idx, ok
-			}
-			return push(exprjit.Unary(exprjit.OpNot, idx))
+			return negateIf(idx, ok, ex.Negated)
 		case sqlast.ExprAnd, sqlast.ExprOr:
 			if len(ex.Kids) == 0 {
 				return -1, false
@@ -279,7 +264,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 			if ex.Kind == sqlast.ExprOr {
 				comb = exprjit.OpOr
 			}
-			var acc int32 = -1
+			acc := int32(-1)
 			for i := range ex.Kids {
 				sub, ok := lower(ex.Kids[i])
 				if !ok {
@@ -297,10 +282,7 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				return -1, false
 			}
 			sub, ok := lower(ex.Kids[0])
-			if !ok {
-				return -1, false
-			}
-			return push(exprjit.Unary(exprjit.OpNot, sub))
+			return negateIf(sub, ok, true)
 		default:
 			return -1, false
 		}
@@ -376,18 +358,28 @@ func appendPGDirectAgg(dst []byte, agg sqlast.AggKind, cnt uint64, sum, minV, ma
 	}
 }
 
-func (p *Prepared) writeMemoryDirectAgg(
-	ctx context.Context,
-	dst []byte,
-	baseLen int,
-	tbl *tempTable,
-	d *memoryColumns,
-	sel *sqlast.SelectStmt,
-	colOIDs []int32,
-	formats []int16,
-	args []any,
-	exec *MemoryFastExecutor,
-) ([]byte, int64, bool, error) {
+func maybeFlushPGDirect(dst []byte, baseLen, outRow int, anyFallible bool, flushedAny *bool, flush func([]byte) error) ([]byte, int64, bool, bool, error) {
+	if flush == nil || outRow == 0 || len(dst) < pgDirectFlushAt {
+		return dst, 0, false, false, nil
+	}
+	if anyFallible {
+		return dst[:baseLen], 0, false, true, nil
+	}
+	if err := flush(dst); err != nil {
+		return dst[:0], int64(outRow), true, true, err
+	}
+	*flushedAny = true
+	return dst[:0], 0, false, false, nil
+}
+
+func rollbackPGDirect(dst []byte, baseLen, start, outRow int, flushedAny bool) ([]byte, int64, bool, error) {
+	if !flushedAny {
+		return dst[:baseLen], 0, false, nil
+	}
+	return dst[:start], int64(outRow), false, nil
+}
+
+func (p *Prepared) writeMemoryDirectAgg(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, exec *MemoryFastExecutor) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
@@ -449,21 +441,18 @@ func (p *Prepared) writeMemoryDirectAgg(
 			}
 		}
 		if found < 0 {
-			if numCols >= exprjit.MaxCols || len(exec.optNodes) >= exprjit.MaxOps {
+			if numCols >= exprjit.MaxCols {
 				return dst[:baseLen], 0, false, nil
 			}
 			found = numCols
 			exec.wireCols[numCols] = valSlot
 			numCols++
-			valNode = len(exec.optNodes)
-			exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
-		} else {
-			valNode = len(exec.optNodes)
-			if valNode >= exprjit.MaxOps {
-				return dst[:baseLen], 0, false, nil
-			}
-			exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
 		}
+		valNode = len(exec.optNodes)
+		if valNode >= exprjit.MaxOps {
+			return dst[:baseLen], 0, false, nil
+		}
+		exec.optNodes = append(exec.optNodes, exprjit.ColRef(uint8(found)))
 	}
 
 	exec.wireProg = exprjit.Program{
@@ -497,19 +486,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
-func (p *Prepared) writeMemoryDirectGroupBy(
-	ctx context.Context,
-	dst []byte,
-	baseLen int,
-	tbl *tempTable,
-	d *memoryColumns,
-	sel *sqlast.SelectStmt,
-	colOIDs []int32,
-	formats []int16,
-	anyFallible bool,
-	exec *MemoryFastExecutor,
-	flush func([]byte) error,
-) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectGroupBy(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, anyFallible bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if sel.Where != nil {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -535,31 +512,23 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 	keyDict := d.fields[keySlot].text
 	flushedAny := false
 	for outRow := range len(groups) {
-		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
-			if anyFallible {
-				return dst[:baseLen], 0, false, nil
-			}
-			if err := flush(dst); err != nil {
-				return dst[:0], int64(outRow), true, err
-			}
-			dst = dst[:0]
-			flushedAny = true
+		var rows int64
+		var handled, stop bool
+		if dst, rows, handled, stop, err = maybeFlushPGDirect(dst, baseLen, outRow, anyFallible, &flushedAny, flush); stop {
+			return dst, rows, handled, err
 		}
 		g := &groups[outRow]
 		var start int
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i := range width {
-			oid := colOIDs[i]
-			fmtCode := pgDirectFormatFor(formats, i)
-			col := &sel.Columns[i]
+			oid, fmtCode, col := colOIDs[i], pgDirectFormatFor(formats, i), &sel.Columns[i]
 			var ok bool
 			if col.Agg == sqlast.AggNone {
 				if keyDict != nil {
-					code := uint64(g.Key)
-					if int(code) >= len(keyDict.values) {
+					if int(uint64(g.Key)) >= len(keyDict.values) {
 						return dst[:baseLen], 0, false, nil
 					}
-					s, _ := keyDict.values[code].Text()
+					s, _ := keyDict.values[uint64(g.Key)].Text()
 					dst, ok = appendPGDirectText(dst, byteview.Bytes(s), oid, fmtCode)
 				} else {
 					dst, ok = appendPGDirectInt64(dst, g.Key, oid, fmtCode)
@@ -568,14 +537,10 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 				dst, ok = appendPGDirectAgg(dst, col.Agg, uint64(g.Count), g.Sum, g.Min, g.Max, oid, fmtCode)
 			}
 			if !ok {
-				if !flushedAny {
-					return dst[:baseLen], 0, false, nil
-				}
-				return dst[:start], int64(outRow), false, nil
+				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
 			}
 		}
-		rowLen := len(dst) - start - 1
-		if rowLen > pgDirectMaxDataRowBytes {
+		if len(dst)-start-1 > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
 		dst = pgv3enc.FinishDataRow(dst, start)
@@ -583,17 +548,7 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 	return dst, int64(len(groups)), true, nil
 }
 
-func (p *Prepared) writeMemoryDirectPoint(
-	ctx context.Context,
-	dst []byte,
-	baseLen int,
-	tbl *tempTable,
-	d *memoryColumns,
-	sel *sqlast.SelectStmt,
-	colOIDs []int32,
-	formats []int16,
-	args []any,
-) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectPoint(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
@@ -604,43 +559,25 @@ func (p *Prepared) writeMemoryDirectPoint(
 	if row < 0 {
 		return dst, 0, true, nil
 	}
-	width := len(sel.Columns)
 	var slotsBuf [16]int
 	slots, ok := d.resolveDirectColSlots(sel.Columns, slotsBuf[:])
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
 	var keyBuf [maxPageKeyBytes]byte
-	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(len(sel.Columns)))
 	for i, s := range slots {
-		dst, ok = appendMemoryColumnPGv3(dst, d, tbl.rows.first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
-		if !ok {
+		if dst, ok = appendMemoryColumnPGv3(dst, d, tbl.rows.first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0]); !ok {
 			return dst[:baseLen], 0, false, nil
 		}
 	}
-	rowLen := len(dst) - start - 1
-	if rowLen > pgDirectMaxDataRowBytes {
+	if len(dst)-start-1 > pgDirectMaxDataRowBytes {
 		return dst[:baseLen], 0, false, nil
 	}
 	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
-func (p *Prepared) writeMemoryDirectScan(
-	ctx context.Context,
-	dst []byte,
-	baseLen int,
-	tbl *tempTable,
-	d *memoryColumns,
-	sel *sqlast.SelectStmt,
-	colOIDs []int32,
-	formats []int16,
-	args []any,
-	anyFallible bool,
-	limit int,
-	hasLimit bool,
-	exec *MemoryFastExecutor,
-	flush func([]byte) error,
-) ([]byte, int64, bool, error) {
+func (p *Prepared) writeMemoryDirectScan(ctx context.Context, dst []byte, baseLen int, tbl *tempTable, d *memoryColumns, sel *sqlast.SelectStmt, colOIDs []int32, formats []int16, args []any, anyFallible bool, limit int, hasLimit bool, exec *MemoryFastExecutor, flush func([]byte) error) ([]byte, int64, bool, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
@@ -650,7 +587,6 @@ func (p *Prepared) writeMemoryDirectScan(
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
-
 	var matched []uint32
 	total := tbl.rows.count
 	if sel.Where != nil {
@@ -661,20 +597,13 @@ func (p *Prepared) writeMemoryDirectScan(
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		exec.wireProg = exprjit.Program{
-			Nodes:      exec.optNodes,
-			NumCols:    numCols,
-			FilterNode: filtNode,
-			ValueNode:  -1,
-			Sink:       exprjit.SinkFilterIndices,
-		}
+		exec.wireProg = exprjit.Program{Nodes: exec.optNodes, NumCols: numCols, FilterNode: filtNode, ValueNode: -1, Sink: exprjit.SinkFilterIndices}
 		var nulls [exprjit.MaxCols][]uint64
 		idxs, cnt, err := exec.EvalFilterIndicesInto(tbl, exec.wireCols[:numCols], nulls, &exec.wireProg)
 		if err != nil {
 			return dst[:baseLen], 0, false, nil
 		}
-		matched = idxs
-		total = int(cnt)
+		matched, total = idxs, int(cnt)
 	}
 	if hasLimit && limit < total {
 		total = limit
@@ -682,17 +611,12 @@ func (p *Prepared) writeMemoryDirectScan(
 	if anyFallible && flush != nil {
 		infallible := true
 		for i, s := range slots {
+			f := &d.fields[s]
 			switch colOIDs[i] {
 			case pgDirectOIDInt2:
-				f := &d.fields[s]
-				if (s == d.primary && d.keys != nil) || f.text != nil || f.lo < math.MinInt16 || f.hi > math.MaxInt16 {
-					infallible = false
-				}
+				infallible = (s != d.primary || d.keys == nil) && f.text == nil && f.lo >= math.MinInt16 && f.hi <= math.MaxInt16
 			case pgDirectOIDInt4:
-				f := &d.fields[s]
-				if (s == d.primary && d.keys != nil) || f.text != nil || f.lo < math.MinInt32 || f.hi > math.MaxInt32 {
-					infallible = false
-				}
+				infallible = (s != d.primary || d.keys == nil) && f.text == nil && f.lo >= math.MinInt32 && f.hi <= math.MaxInt32
 			case pgDirectOIDJSON:
 				infallible = false
 			}
@@ -706,20 +630,15 @@ func (p *Prepared) writeMemoryDirectScan(
 			return dst[:baseLen], 0, false, nil
 		}
 	}
-
 	var keyBuf [maxPageKeyBytes]byte
 	first := tbl.rows.first
 	flushedAny := false
 	for outRow := range total {
-		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
-			if anyFallible {
-				return dst[:baseLen], 0, false, nil
-			}
-			if err := flush(dst); err != nil {
-				return dst[:0], int64(outRow), true, err
-			}
-			dst = dst[:0]
-			flushedAny = true
+		var rows int64
+		var handled, stop bool
+		var err error
+		if dst, rows, handled, stop, err = maybeFlushPGDirect(dst, baseLen, outRow, anyFallible, &flushedAny, flush); stop {
+			return dst, rows, handled, err
 		}
 		row := outRow
 		if matched != nil {
@@ -728,17 +647,11 @@ func (p *Prepared) writeMemoryDirectScan(
 		var start int
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i, s := range slots {
-			var ok bool
-			dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
-			if !ok {
-				if !flushedAny {
-					return dst[:baseLen], 0, false, nil
-				}
-				return dst[:start], int64(outRow), false, nil
+			if dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0]); !ok {
+				return rollbackPGDirect(dst, baseLen, start, outRow, flushedAny)
 			}
 		}
-		rowLen := len(dst) - start - 1
-		if rowLen > pgDirectMaxDataRowBytes {
+		if len(dst)-start-1 > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
 		dst = pgv3enc.FinishDataRow(dst, start)
@@ -746,15 +659,7 @@ func (p *Prepared) writeMemoryDirectScan(
 	return dst, int64(total), true, nil
 }
 
-func appendMemoryColumnPGv3(
-	dst []byte,
-	d *memoryColumns,
-	first int64,
-	slot, row int,
-	oid int32,
-	fmtCode int16,
-	keyBuf []byte,
-) ([]byte, bool) {
+func appendMemoryColumnPGv3(dst []byte, d *memoryColumns, first int64, slot, row int, oid int32, fmtCode int16, keyBuf []byte) ([]byte, bool) {
 	if slot == d.primary && d.keys != nil {
 		raw := d.keys.appendKey(keyBuf[:0], row)
 		return appendPGDirectText(dst, raw, oid, fmtCode)

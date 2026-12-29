@@ -153,14 +153,7 @@ func (c *conn) checkAlterTempDeps(bare string, tbl *tempTable, action sqlast.Alt
 	return c.temps.checkViewDependents(bare, false)
 }
 
-func (c *conn) alterTempAddColumn(
-	ctx context.Context,
-	next *tempTable,
-	bare string,
-	def query.AlterTableDefinition,
-	alt *sqlast.AlterTableStmt,
-	limits durable.Options,
-) (bool, error) {
+func (c *conn) alterTempAddColumn(ctx context.Context, next *tempTable, bare string, def query.AlterTableDefinition, alt *sqlast.AlterTableStmt, limits durable.Options) (bool, error) {
 	fields := next.meta.Schema.fields()
 	for _, f := range fields {
 		if f.Path == def.Field.Path {
@@ -180,17 +173,13 @@ func (c *conn) alterTempAddColumn(
 			return false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
 		}
 	}
-	prevMeta := next.meta.Schema
-	next.meta.Schema = schemaMetaFrom(schema)
-	next.meta.Schema.preserveFieldMetadata(prevMeta)
-	next.schema = schema
+	next.installCompiledSchema(schema, "", -1, schemaFieldMeta{})
 	added, err := newAddedColumn(&alt.Column, c.exprEnv())
 	if err != nil {
 		return false, err
 	}
 	if added.ownsSequence() {
-		sequence := c.temps.allocateOwnedSequenceName(bare, added.key, nil)
-		if err := added.newSequence(sequence, bare); err != nil {
+		if err := added.newSequence(c.temps.allocateOwnedSequenceName(bare, added.key, nil), bare); err != nil {
 			return false, err
 		}
 	}
@@ -216,12 +205,7 @@ func (c *conn) alterTempAddColumn(
 	return false, nil
 }
 
-func (c *conn) alterTempDropColumn(
-	next *tempTable,
-	bare string,
-	def query.AlterTableDefinition,
-	limits durable.Options,
-) (bool, error) {
+func (c *conn) alterTempDropColumn(next *tempTable, bare string, def query.AlterTableDefinition, limits durable.Options) (bool, error) {
 	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		return false, fmt.Errorf("%w: cannot drop PRIMARY KEY column %q", ErrInvalidTableDefinition, def.Field.Path)
 	}
@@ -247,19 +231,13 @@ func (c *conn) alterTempDropColumn(
 		return false, fmt.Errorf("vibedb: column %q does not exist", def.Field.Path)
 	}
 	var schema *store.Schema
-	var newMeta *schemaMeta
 	if len(fields) > 0 {
 		var err error
-		schema, err = store.CompileSchema(store.SchemaDefinition{Root: store.SchemaObject, Fields: fields})
-		if err != nil {
+		if schema, err = store.CompileSchema(store.SchemaDefinition{Root: store.SchemaObject, Fields: fields}); err != nil {
 			return false, err
 		}
-		newMeta = schemaMetaFrom(schema)
-		newMeta.preserveFieldMetadata(next.meta.Schema)
 	}
-	next.meta.Schema = newMeta
-	next.meta.invalidateCompiledConstraints()
-	next.schema = schema
+	next.installCompiledSchema(schema, "", -1, schemaFieldMeta{})
 	colName, ok := unescapeTopLevelPointerKey(def.Field.Path)
 	if !ok {
 		return false, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
@@ -277,12 +255,7 @@ func (c *conn) alterTempDropColumn(
 	return false, nil
 }
 
-func (c *conn) alterTempSetType(
-	next *tempTable,
-	def query.AlterTableDefinition,
-	alt *sqlast.AlterTableStmt,
-	limits durable.Options,
-) error {
+func (c *conn) alterTempSetType(next *tempTable, def query.AlterTableDefinition, alt *sqlast.AlterTableStmt, limits durable.Options) error {
 	if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 		newTypes := def.Field.Types
 		if !f.Required {
@@ -305,12 +278,7 @@ func (c *conn) alterTempSetType(
 	return c.revalidateTempTableRows(next, limits)
 }
 
-func (c *conn) alterTempRenameColumn(
-	next *tempTable,
-	bare string,
-	def query.AlterTableDefinition,
-	limits durable.Options,
-) error {
+func (c *conn) alterTempRenameColumn(next *tempTable, bare string, def query.AlterTableDefinition, limits durable.Options) error {
 	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", def.Field.Path)
 	}
@@ -360,13 +328,7 @@ func (c *conn) alterTempRenameTable(bare string, next *tempTable, rawNewName str
 	return nil
 }
 
-func (c *conn) alterTempAddConstraint(
-	ctx context.Context,
-	stmtText, bare string,
-	next *tempTable,
-	alt *sqlast.AlterTableStmt,
-	limits durable.Options,
-) error {
+func (c *conn) alterTempAddConstraint(ctx context.Context, stmtText, bare string, next *tempTable, alt *sqlast.AlterTableStmt, limits durable.Options) error {
 	if alt == nil {
 		return nil
 	}
@@ -439,6 +401,29 @@ func (meta *tableMeta) isTempPKPath(ptr string) bool {
 	return meta != nil && (meta.PrimaryKey == ptr || slices.Contains(meta.PrimaryKeys, ptr))
 }
 
+func (tbl *tempTable) installCompiledSchema(schema *store.Schema, renamedPath string, oldIdx int, old schemaFieldMeta) {
+	var newMeta *schemaMeta
+	if schema != nil {
+		newMeta = schemaMetaFrom(schema)
+		newMeta.preserveFieldMetadata(tbl.meta.Schema)
+		if renamedPath != "" && oldIdx >= 0 {
+			for i := range newMeta.Fields {
+				if newMeta.Fields[i].Path == renamedPath {
+					copied := old
+					copied.Path = renamedPath
+					copied.Types = newMeta.Fields[i].Types
+					copied.Required = newMeta.Fields[i].Required
+					newMeta.Fields[i] = copied
+					break
+				}
+			}
+		}
+	}
+	tbl.meta.Schema = newMeta
+	tbl.meta.invalidateCompiledConstraints()
+	tbl.schema = schema
+}
+
 func (tbl *tempTable) mutateColumnField(ptr string, mutate func(*store.SchemaField) error) error {
 	if tbl.meta == nil || tbl.meta.Schema == nil {
 		return fmt.Errorf("vibedb: column %q does not exist", ptr)
@@ -461,24 +446,12 @@ func (tbl *tempTable) mutateColumnField(ptr string, mutate func(*store.SchemaFie
 	if err != nil {
 		return err
 	}
-	newMeta := schemaMetaFrom(schema)
-	newMeta.preserveFieldMetadata(tbl.meta.Schema)
+	var old schemaFieldMeta
+	renamed := ""
 	if newPath := fields[foundIdx].Path; newPath != ptr {
-		old := tbl.meta.Schema.Fields[foundIdx]
-		for i := range newMeta.Fields {
-			if newMeta.Fields[i].Path == newPath {
-				copied := old
-				copied.Path = newPath
-				copied.Types = newMeta.Fields[i].Types
-				copied.Required = newMeta.Fields[i].Required
-				newMeta.Fields[i] = copied
-				break
-			}
-		}
+		old, renamed = tbl.meta.Schema.Fields[foundIdx], newPath
 	}
-	tbl.meta.Schema = newMeta
-	tbl.meta.invalidateCompiledConstraints()
-	tbl.schema = schema
+	tbl.installCompiledSchema(schema, renamed, foundIdx, old)
 	return nil
 }
 

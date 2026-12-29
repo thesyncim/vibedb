@@ -265,6 +265,34 @@ func (m *memoryRows) retire(r memoryRow) {
 	}
 }
 
+func (m *memoryRows) ensureSlotCapacity(key string) int {
+	if len(m.slots) == 0 {
+		m.rebuild(8)
+	} else if m.count+1 > len(m.slots)*3/4 {
+		m.rebuild(max(8, 2*len(m.slots)))
+	} else if len(m.order)+1 >= len(m.slots) {
+		// Keep every one-based position representable in the low bits.
+		m.rebuild(len(m.slots))
+	} else {
+		return -1
+	}
+	pos, _ := m.probe(key)
+	return pos
+}
+
+func (m *memoryRows) appendRow(key string, doc []byte, pos int) (string, []byte) {
+	r := m.store(key, doc)
+	if pos >= 0 {
+		mask := len(m.slots) - 1
+		hash := int(maphash.String(m.seed, key))
+		m.slots[pos] = hash&^mask | (len(m.order) + 1)
+	}
+	m.order = append(m.order, r)
+	m.count++
+	m.moveUnique(len(m.order)-1, nil, doc)
+	return m.key(r), m.value(r)
+}
+
 // insert is only used after ruling out a duplicate. Return the table's
 // owned key for foreign keys and RETURNING instead of the caller's scratch.
 func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
@@ -279,25 +307,14 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 			if m.count == 0 {
 				m.first = v
 			}
-			r := m.store(key, doc)
-			m.order = append(m.order, r)
-			m.count++
-			m.moveUnique(len(m.order)-1, nil, doc)
-			return m.key(r), m.value(r)
+			return m.appendRow(key, doc, -1)
 		}
-		m.rebuild(8)
-	} else if m.count+1 > len(m.slots)*3/4 {
-		m.rebuild(max(8, 2*len(m.slots)))
-	} else if len(m.order)+1 >= len(m.slots) {
-		// Keep every one-based position representable in the low bits.
-		m.rebuild(len(m.slots))
 	}
-	r := m.store(key, doc)
-	m.index(len(m.order), key)
-	m.order = append(m.order, r)
-	m.count++
-	m.moveUnique(len(m.order)-1, nil, doc)
-	return m.key(r), m.value(r)
+	pos := m.ensureSlotCapacity(key)
+	if pos < 0 {
+		m.index(len(m.order), key)
+	}
+	return m.appendRow(key, doc, pos)
 }
 
 // insertIfAbsent stores doc under key if key is absent, probing at most once.
@@ -319,26 +336,16 @@ func (m *memoryRows) insertIfAbsent(key string, doc []byte) (string, []byte, boo
 		}
 		m.rebuild(8)
 	}
-	if pos, i := m.probe(key); i >= 0 {
+	pos, i := m.probe(key)
+	if i >= 0 {
 		return "", nil, false
-	} else {
-		m.heap = nil
-		if m.count+1 > len(m.slots)*3/4 {
-			m.rebuild(max(8, 2*len(m.slots)))
-			pos, _ = m.probe(key)
-		} else if len(m.order)+1 >= len(m.slots) {
-			m.rebuild(len(m.slots))
-			pos, _ = m.probe(key)
-		}
-		r := m.store(key, doc)
-		mask := len(m.slots) - 1
-		hash := int(maphash.String(m.seed, key))
-		m.slots[pos] = hash&^mask | (len(m.order) + 1)
-		m.order = append(m.order, r)
-		m.count++
-		m.moveUnique(len(m.order)-1, nil, doc)
-		return m.key(r), m.value(r), true
 	}
+	m.heap = nil
+	if next := m.ensureSlotCapacity(key); next >= 0 {
+		pos = next
+	}
+	k, d := m.appendRow(key, doc, pos)
+	return k, d, true
 }
 
 func (m *memoryRows) put(key string, doc []byte) (string, []byte) {

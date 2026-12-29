@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibecodec/pipe"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
@@ -73,7 +74,7 @@ func refFilterAggRowByRow(tbl *tempTable, valCol, grpCol int, valNulls, grpNulls
 	d := tbl.rows.columns
 	first := tbl.rows.first
 	for i := range tbl.rows.count {
-		if isRowNull(valNulls, i) || isRowNull(grpNulls, i) {
+		if colview.IsNullBit(valNulls, i) || colview.IsNullBit(grpNulls, i) {
 			continue
 		}
 		v := d.integer(valCol, i, first)
@@ -102,7 +103,7 @@ func refGroupByMap(tbl *tempTable, keyCol, valCol int, keyNulls, valNulls []uint
 	d := tbl.rows.columns
 	first := tbl.rows.first
 	for i := range tbl.rows.count {
-		if isRowNull(keyNulls, i) || isRowNull(valNulls, i) {
+		if colview.IsNullBit(keyNulls, i) || colview.IsNullBit(valNulls, i) {
 			continue
 		}
 		k := d.integer(keyCol, i, first)

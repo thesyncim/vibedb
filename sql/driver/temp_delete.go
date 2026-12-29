@@ -12,13 +12,7 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-func (c *conn) execDeleteTemp(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execDeleteTemp(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -63,13 +57,20 @@ func (c *conn) execOptionalTxMutation(ctx context.Context, s *stmt, args []any) 
 	return c.execPreparedMutationContext(ctx, s, args)
 }
 
-func (c *conn) prepareTempDepMutation(
-	ctx context.Context,
-	tableName string,
-	stmtKind string,
-	jf *query.Statement,
-	deleteOnly bool,
-) (*table, string, bool, error) {
+func (c *conn) runReturningDocs(docs [][]byte, joined *joinedReturning, returning *query.Statement, returned *query.Cursor) error {
+	if returning == nil {
+		return nil
+	}
+	c.pointDocs.Reset()
+	for i, d := range docs {
+		if _, err := c.pointDocs.Append(joined.document(i, d)); err != nil {
+			return err
+		}
+	}
+	return c.runReturningFromPointDocs(returning, returned)
+}
+
+func (c *conn) prepareTempDepMutation(ctx context.Context, tableName, stmtKind string, jf *query.Statement, deleteOnly bool) (*table, string, bool, error) {
 	if c.db == nil {
 		return nil, "", false, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
@@ -100,14 +101,7 @@ func (c *conn) prepareTempDepMutation(
 	return permTbl, pkPath, triggered, nil
 }
 
-func (c *conn) runTempDepJoin(
-	ctx context.Context,
-	tableName, stmtKind string,
-	filter *sqlast.SelectStmt,
-	jf *query.Statement,
-	args []any,
-	deleteOnly bool,
-) (*table, string, bool, query.Cursor, error) {
+func (c *conn) runTempDepJoin(ctx context.Context, tableName, stmtKind string, filter *sqlast.SelectStmt, jf *query.Statement, args []any, deleteOnly bool) (*table, string, bool, query.Cursor, error) {
 	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tableName, stmtKind, jf, deleteOnly)
 	if err != nil || triggered {
 		return permTbl, pkPath, triggered, query.Cursor{}, err
@@ -125,13 +119,7 @@ func (c *conn) runTempDepJoin(
 	return permTbl, pkPath, false, cur, err
 }
 
-func (c *conn) nextTempDepMatch(
-	cur *query.Cursor,
-	permTbl *table,
-	pkPtr vibejson.CompiledPointer,
-	maxKeyBytes int,
-	seen *inlineSeenStrings,
-) (oldDoc []byte, pkVal any, keep bool, err error) {
+func (c *conn) nextTempDepMatch(cur *query.Cursor, permTbl *table, pkPtr vibejson.CompiledPointer, maxKeyBytes int, seen *inlineSeenStrings) (oldDoc []byte, pkVal any, keep bool, err error) {
 	oldDoc = cur.Cell(0).Payload()
 	key, err := permTbl.documentKey(oldDoc, maxKeyBytes)
 	if err != nil {
@@ -151,13 +139,7 @@ func (c *conn) nextTempDepMatch(
 	return oldDoc, pkVal, true, nil
 }
 
-func (c *conn) execPermDeleteWithTempDep(
-	ctx context.Context,
-	s *stmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
+func (c *conn) execPermDeleteWithTempDep(ctx context.Context, s *stmt, args []any, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
 	tree := s.tree.Delete
 	permTbl, pkPath, triggered, cur, err := c.runTempDepJoin(ctx, tree.Table, "DELETE", tree.Filter, s.mutation.JoinFilter(), args, true)
 	if err != nil {
@@ -221,16 +203,8 @@ func (c *conn) execPermDeleteWithTempDep(
 	if err != nil {
 		return nil, err
 	}
-	if returning != nil {
-		c.pointDocs.Reset()
-		for i, d := range retDocs {
-			if _, err := c.pointDocs.Append(joined.document(i, d)); err != nil {
-				return nil, err
-			}
-		}
-		if err := c.runReturningFromPointDocs(returning, returned); err != nil {
-			return nil, err
-		}
+	if err := c.runReturningDocs(retDocs, &joined, returning, returned); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

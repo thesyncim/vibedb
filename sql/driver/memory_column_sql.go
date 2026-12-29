@@ -50,6 +50,37 @@ func columnFieldPrefix(i int, name string) []byte {
 	return append(appendJSONString([]byte{sep}, name), ':')
 }
 
+func (tc *tempCatalog) acquireColumns(schema *schemaMeta) *memoryColumns {
+	if tc.recycled != nil && tc.recycled.schema == schema {
+		d := tc.recycled
+		tc.recycled = nil
+		return d
+	}
+	return nil
+}
+
+func (d *memoryColumns) initField(i int, name string, prefix []byte, lo, hi int64, isText, isPK bool) {
+	f := &d.fields[i]
+	f.name, f.prefix, f.lo, f.hi = name, prefix, lo, hi
+	if isPK {
+		d.primary = i
+		if isText {
+			d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
+		}
+	} else if isText {
+		f.text = &memoryDictionary{}
+	}
+}
+
+func (d *memoryColumns) captureMarks(marks *[64]dictionaryMark) []dictionaryMark {
+	for i := range d.fields {
+		if dict := d.fields[i].text; dict != nil {
+			marks[i] = dictionaryMark{uint16(len(dict.values)), uint32(len(dict.raw))}
+		}
+	}
+	return marks[:len(d.fields)]
+}
+
 func (t *tempTable) newColumns(insert *sqlast.InsertStmt, order []uint32) *memoryColumns {
 	schema := t.meta.Schema
 	if schema == nil || len(schema.Fields) != len(order) || len(order) == 0 || len(order) > 64 ||
@@ -79,19 +110,9 @@ func (t *tempTable) newColumns(insert *sqlast.InsertStmt, order []uint32) *memor
 			return nil
 		}
 		// Use the schema's name. The INSERT parser arena may be recycled.
-		f := &d.fields[i]
-		f.name = field.Path[1:]
-		f.prefix = columnFieldPrefix(i, name)
-		f.lo, f.hi = lo, hi
-		maxDoc += len(f.prefix) + extra
-		if isPK {
-			d.primary = i
-			if isText {
-				d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
-			}
-		} else if isText {
-			f.text = &memoryDictionary{}
-		}
+		prefix := columnFieldPrefix(i, name)
+		d.initField(i, field.Path[1:], prefix, lo, hi, isText, isPK)
+		maxDoc += len(prefix) + extra
 	}
 	if d.primary < 0 || maxDoc > tempMutationLimits().MaxDocumentBytes {
 		return nil
@@ -188,13 +209,11 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		return false, nil
 	}
 	d := m.columns
-	tc := s.conn.temps
-	if d == nil && tc.recycled != nil && tc.recycled.schema == t.meta.Schema {
-		d, tc.recycled = tc.recycled, nil
+	if d == nil {
+		d = s.conn.temps.acquireColumns(t.meta.Schema)
 	}
 	if d == nil {
-		d = t.newColumns(in, order)
-		if d == nil {
+		if d = t.newColumns(in, order); d == nil {
 			return false, nil
 		}
 	} else {
@@ -212,16 +231,12 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		return false, nil
 	}
 	first := m.first
-	var marks [64]dictionaryMark
-	for i := range d.fields {
-		if dict := d.fields[i].text; dict != nil {
-			marks[i] = dictionaryMark{uint16(len(dict.values)), uint32(len(dict.raw))}
-		}
-	}
+	var marksBuf [64]dictionaryMark
+	marks := d.captureMarks(&marksBuf)
 	committed := false
 	defer func() {
 		if !committed && m.columns != nil {
-			d.rewind(m.count, marks[:len(d.fields)])
+			d.rewind(m.count, marks)
 		}
 	}()
 	for i := range in.Rows {

@@ -109,11 +109,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	return result{}, nil
 }
 
-func compileTempPrimaryKeys(
-	name string,
-	ct *sqlast.CreateTableStmt,
-	schema *store.Schema,
-) (pointer string, primary vibejson.CompiledPointer, primaryKeysMeta []string, tablePrimaries []vibejson.CompiledPointer, err error) {
+func compileTempPrimaryKeys(name string, ct *sqlast.CreateTableStmt, schema *store.Schema) (pointer string, primary vibejson.CompiledPointer, primaryKeysMeta []string, tablePrimaries []vibejson.CompiledPointer, err error) {
 	if len(ct.PrimaryKey) > maxPrimaryKeyColumns {
 		return "", primary, nil, nil, fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}
@@ -125,27 +121,19 @@ func compileTempPrimaryKeys(
 		return "", primary, nil, nil, err
 	}
 	if len(pointers) > 1 {
-		primaryKeysMeta = pointers
-		tablePrimaries = primaries
+		primaryKeysMeta, tablePrimaries = pointers, primaries
 	}
 	return pointer, primary, primaryKeysMeta, tablePrimaries, nil
 }
 
-func (tc *tempCatalog) applyCreateColumnMeta(
-	tableName string,
-	ct *sqlast.CreateTableStmt,
-	schemaMetaVal *schemaMeta,
-) ([]namedMetaEntry[*localSequence], []string, []string, error) {
+func (tc *tempCatalog) applyCreateColumnMeta(tableName string, ct *sqlast.CreateTableStmt, schemaMetaVal *schemaMeta) ([]namedMetaEntry[*localSequence], []string, []string, error) {
 	var createdSeqIdx bytemap.Set
 	defer createdSeqIdx.Close()
 	var createdSeqs []namedMetaEntry[*localSequence]
 	checkSQLs, checkNames, err := collectCreateTableColumnMeta(tableName, ct, schemaMetaVal, false, func(colName string, state sequenceMeta) (string, error) {
 		seqName := tc.allocateOwnedSequenceName(tableName, colName, &createdSeqIdx)
 		createdSeqIdx.AddString(seqName)
-		createdSeqs = append(createdSeqs, namedMetaEntry[*localSequence]{
-			name: seqName,
-			val:  newLocalSequence(seqName, state),
-		})
+		createdSeqs = append(createdSeqs, namedMetaEntry[*localSequence]{name: seqName, val: newLocalSequence(seqName, state)})
 		return seqName, nil
 	})
 	if err != nil {
@@ -154,11 +142,7 @@ func (tc *tempCatalog) applyCreateColumnMeta(
 	return createdSeqs, checkSQLs, checkNames, nil
 }
 
-func (c *conn) execCreateTempTableAsSelect(
-	ctx context.Context,
-	ct *sqlast.CreateTableStmt,
-	args []any,
-) (sqldriver.Result, error) {
+func (c *conn) execCreateTempTableAsSelect(ctx context.Context, ct *sqlast.CreateTableStmt, args []any) (sqldriver.Result, error) {
 	if ct == nil || ct.AsQuerySQL == "" {
 		return nil, errors.New("vibedb: CREATE TEMP TABLE AS requires a SELECT query")
 	}
@@ -201,11 +185,7 @@ func (c *conn) execCreateTempTableAsSelect(
 	return result{affected: int64(len(collected))}, nil
 }
 
-func (c *conn) collectTempASSelectRows(
-	ctx context.Context,
-	querySQL string,
-	args []any,
-) ([]string, [][]sqldriver.Value, error) {
+func (c *conn) collectTempASSelectRows(ctx context.Context, querySQL string, args []any) ([]string, [][]sqldriver.Value, error) {
 	rawStmt, err := c.PrepareContext(ctx, querySQL)
 	if err != nil {
 		return nil, nil, err

@@ -169,9 +169,8 @@ func (u *uniqueDirectory) check(m *memoryRows, key string, document []byte, self
 	return nil
 }
 
-// add records document's values at row.
-func (u *uniqueDirectory) add(row int, document []byte) error {
-	if u.keep {
+func (u *uniqueDirectory) update(row int, document []byte, remove bool) error {
+	if !remove && u.keep {
 		u.keep = false
 		for x, hash := range u.hashes {
 			if hash != 0 {
@@ -186,27 +185,23 @@ func (u *uniqueDirectory) add(row int, document []byte) error {
 		if err != nil {
 			return err
 		}
-		if ok {
+		if !ok {
+			continue
+		}
+		if remove {
+			u.tables[x].drop(u.hash(tuple), row)
+		} else {
 			u.tables[x].add(u.hash(tuple), row)
 		}
 	}
 	return nil
 }
 
+// add records document's values at row.
+func (u *uniqueDirectory) add(row int, document []byte) error { return u.update(row, document, false) }
+
 // drop forgets document's values at row.
-func (u *uniqueDirectory) drop(row int, document []byte) error {
-	for x := range u.indexes {
-		tuple, ok, err := appendUniqueTupleKey(u.tuple[:0], document, u.indexes[x])
-		u.tuple = tuple
-		if err != nil {
-			return err
-		}
-		if ok {
-			u.tables[x].drop(u.hash(tuple), row)
-		}
-	}
-	return nil
-}
+func (u *uniqueDirectory) drop(row int, document []byte) error { return u.update(row, document, true) }
 
 func (t *uniqueSlots) add(hash uint32, row int) {
 	if t.count+1 > len(t.slots)*3/4 {
