@@ -366,7 +366,8 @@ func (s *CopyColumnarStage) rollbackPartialRow(row, colsWritten int) {
 type copyTextErrKind uint8
 
 const (
-	copyTextErrIntSyntax copyTextErrKind = iota
+	copyTextErrNone copyTextErrKind = iota
+	copyTextErrIntSyntax
 	copyTextErrIntRange
 	copyTextErrFloatSyntax
 	copyTextErrFloatRange
