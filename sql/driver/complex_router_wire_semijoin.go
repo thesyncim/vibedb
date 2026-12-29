@@ -350,7 +350,7 @@ func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) 
 	var p complexRouterPlan
 	if sel == nil || sel.Set != nil || sel.With != nil || sel.Distinct ||
 		sel.GroupBy != nil || sel.Having != nil || sel.LockMode != 0 ||
-		sel.Correlation != nil || len(sel.Windows) != 0 {
+		sel.FetchWithTies() || sel.Correlation != nil || len(sel.Windows) != 0 {
 		return p, false
 	}
 	if len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable || sel.Where == nil || sel.Limit == nil {

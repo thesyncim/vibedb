@@ -158,7 +158,7 @@ func (c *colCompiler) compile() bool {
 		return c.depth <= colNesting && c.set()
 	}
 	if len(t.From) == 0 || len(t.From) > 32 || t.LockMode != 0 ||
-		t.Distinct && !t.DistinctGrouped || c.depth > colNesting {
+		t.Distinct && !t.DistinctGrouped || t.FetchWithTies() || c.depth > colNesting {
 		return false
 	}
 	if x := t.Extensions; x != nil && (len(x.DistinctOn) != 0 || x.AsOf != nil || len(x.LockTables) != 0) {

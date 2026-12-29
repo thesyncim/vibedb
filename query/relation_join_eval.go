@@ -76,8 +76,9 @@ func (j *statementRelationJoin) evalJoinExpr(
 			if err != nil {
 				return triFalse, err
 			}
-			value, err = compareSQLPathScalars(
-				expr.Value.Pos, cell, Op(expr.Op), rightCell,
+			sem := mergeSemanticOrder(semanticOrderOf(expr.Path.Type), semanticOrderOf(expr.RightPath.Type))
+			value, err = compareSQLPathScalarsSemantic(
+				sem, expr.Value.Pos, cell, Op(expr.Op), rightCell,
 			)
 			if err != nil {
 				return triFalse, err
@@ -87,7 +88,15 @@ func (j *statementRelationJoin) evalJoinExpr(
 			if err != nil {
 				return triFalse, err
 			}
-			value = compareTri(cell, havingLit{value: lit, known: known}, Op(expr.Op))
+			if sem := semanticOrderOf(expr.Path.Type); sem != semanticDefault {
+				if !known || cell.kind == kindNull {
+					value = triUnknown
+				} else {
+					value = boolTri(acceptSign(compareSemantic(sem, cell, lit), Op(expr.Op)))
+				}
+			} else {
+				value = compareTri(cell, havingLit{value: lit, known: known}, Op(expr.Op))
+			}
 		}
 	case sqlast.ExprIsNull:
 		value = boolTri(cell.kind == kindNull)
@@ -122,7 +131,7 @@ func (j *statementRelationJoin) evalJoinExpr(
 				}
 				continue
 			}
-			if compareScalar(cell, lit) == 0 {
+			if compareSemantic(semanticOrderOf(expr.Path.Type), cell, lit) == 0 {
 				value = triTrue
 				break
 			}

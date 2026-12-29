@@ -282,7 +282,7 @@ func (p *printer) selectBody(s *SelectStmt) {
 		})
 	}
 	p.orderBy(s, ext.DistinctOn)
-	p.rowCounts(s.Limit, s.Offset)
+	p.rowCounts(s.Limit, s.Offset, ext.FetchWithTies)
 	p.locking(s, ext.LockTables)
 }
 
@@ -418,6 +418,35 @@ func (p *printer) tableRef(ref *TableRef, index int) {
 		p.word("AS")
 		p.ident(ref.Alias)
 	}
+}
+
+// allLiteralArrayArgs reports whether every arg prints as a literal ARRAY[...]
+// that unnestArgsAreLiteralArrays would lower to a VALUES derived table.
+func allLiteralArrayArgs(args []*ScalarExpr) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, arg := range args {
+		if arg == nil || arg.Kind != ScalarFunc || arg.Value.Text != "jsonb_build_array" || arg.Value.Type != SQLTypeArray {
+			return false
+		}
+		for i := range arg.Whens {
+			elem := arg.Whens[i].Result
+			if elem == nil {
+				return false
+			}
+			switch elem.Kind {
+			case ScalarNull, ScalarLiteral:
+			case ScalarUnary:
+				if elem.Op != ScalarNegative || elem.Left == nil || elem.Left.Kind != ScalarLiteral {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // derivedValues prints a VALUES list with its column names. An empty list,
@@ -680,7 +709,7 @@ func (p *printer) direction(desc bool, nulls WindowNullOrder) {
 	}
 }
 
-func (p *printer) rowCounts(limit, offset *Operand) {
+func (p *printer) rowCounts(limit, offset *Operand, withTies bool) {
 	offsetFirst := limit != nil && offset != nil && offset.Kind == OperandParam &&
 		limit.Kind == OperandParam && offset.Ordinal < limit.Ordinal
 	if offsetFirst {
@@ -688,8 +717,14 @@ func (p *printer) rowCounts(limit, offset *Operand) {
 		p.operand(*offset)
 	}
 	if limit != nil {
-		p.word("LIMIT")
-		p.operand(*limit)
+		if withTies {
+			p.word("FETCH FIRST")
+			p.operand(*limit)
+			p.word("ROWS WITH TIES")
+		} else {
+			p.word("LIMIT")
+			p.operand(*limit)
+		}
 	}
 	if offset != nil && !offsetFirst {
 		p.word("OFFSET")
@@ -783,7 +818,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 	if len(tail.OrderBy) == 0 && tail.Limit == nil && tail.Offset == nil {
 		p.word("LIMIT ALL")
 	}
-	p.rowCounts(tail.Limit, tail.Offset)
+	p.rowCounts(tail.Limit, tail.Offset, tail.FetchWithTies)
 }
 
 func (e *SetExpr) precedence() int {

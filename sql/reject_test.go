@@ -85,7 +85,6 @@ func TestRejectsSyntaxErrors(t *testing.T) {
 
 func TestRejectsNonPredicateExpressions(t *testing.T) {
 	runRejections(t, []rejection{
-		{"NULL is not an operand", `SELECT a FROM t WHERE b = NULL`, 26, "IS NULL"},
 		{"an empty membership", `SELECT a FROM t WHERE b IN ()`, 28, "no alternatives"},
 		{"IS wants a supported test", `SELECT a FROM t WHERE b IS 1`, 27, "NULL, MISSING, TRUE, or FALSE"},
 		{"NOT wants a leaf operator", `SELECT a FROM t WHERE b NOT 1`, 28, "IN, BETWEEN, LIKE, or ==>"},
@@ -105,7 +104,7 @@ func TestRejectsConstructsTheEngineCannotExecute(t *testing.T) {
 		{"UPDATE", `UPDATE t SET a = 1`, 0, "parsed by ParseStatement"},
 		{"DELETE", `DELETE FROM t`, 0, "parsed by ParseStatement"},
 		{"CREATE TABLE", `CREATE TABLE t (a STRING)`, 0, "parsed by ParseStatement"},
-		{"FETCH FIRST", `SELECT a FROM t FETCH FIRST 1 ROWS WITH TIES`, -1, "WITH TIES"},
+		{"FETCH WITH TIES without ORDER BY", `SELECT a FROM t FETCH FIRST 1 ROWS WITH TIES`, -1, "ORDER BY"},
 		{"COLLATE", `SELECT a FROM t ORDER BY a COLLATE "C"`, 27, "COLLATE"},
 		{"GROUP BY an aggregate", `SELECT SUM(a) FROM t GROUP BY SUM(a)`, 33, "computed per group"},
 	})

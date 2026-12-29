@@ -547,9 +547,18 @@ func (p *Parser) parseLimitOffset() error {
 				return p.errHere("LIMIT/FETCH is given twice")
 			}
 			seenLimit = true
-			op, err := p.parseFetch(&p.tok, p.advance, p.parseRowCount)
+			op, withTies, err := p.parseFetch(&p.tok, p.advance, p.parseRowCount)
 			if err != nil {
 				return err
+			}
+			if withTies {
+				if len(p.out.OrderBy) == 0 {
+					return p.errAt(op.Pos, "FETCH ... WITH TIES requires an ORDER BY clause")
+				}
+				if p.out.Extensions == nil {
+					p.out.Extensions = &SelectExtensions{}
+				}
+				p.out.Extensions.FetchWithTies = true
 			}
 			p.out.Limit = op
 		default:
@@ -561,10 +570,10 @@ func (p *Parser) parseLimitOffset() error {
 
 // parseFetch shares the FETCH grammar between ordinary SELECT and set
 // expressions. The active cursor owns parameter numbering and lexer state.
-func (p *Parser) parseFetch(tok *token, advance func(), count func(string) (*Operand, error)) (*Operand, error) {
+func (p *Parser) parseFetch(tok *token, advance func(), count func(string) (*Operand, error)) (*Operand, bool, error) {
 	advance()
 	if !tokenTextEqual(*tok, "FIRST") && !tokenTextEqual(*tok, "NEXT") {
-		return nil, p.errfAt(tok.pos, "expected FIRST or NEXT after FETCH")
+		return nil, false, p.errfAt(tok.pos, "expected FIRST or NEXT after FETCH")
 	}
 	advance()
 	var op *Operand
@@ -575,18 +584,28 @@ func (p *Parser) parseFetch(tok *token, advance func(), count func(string) (*Ope
 		var err error
 		op, err = count("FETCH")
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !tokenTextEqual(*tok, "ROW") && !tokenTextEqual(*tok, "ROWS") {
-			return nil, p.errfAt(tok.pos, "expected ROW or ROWS in FETCH clause")
+			return nil, false, p.errfAt(tok.pos, "expected ROW or ROWS in FETCH clause")
 		}
 	}
 	advance()
-	if !tokenTextEqual(*tok, "ONLY") {
-		return nil, p.errfAt(tok.pos, "expected ONLY after FETCH ... ROWS (WITH TIES is not supported)")
+	withTies := false
+	switch {
+	case tokenTextEqual(*tok, "ONLY"):
+		advance()
+	case tokenTextEqual(*tok, "WITH"):
+		advance()
+		if !tokenTextEqual(*tok, "TIES") {
+			return nil, false, p.errfAt(tok.pos, "expected TIES after WITH in FETCH clause")
+		}
+		withTies = true
+		advance()
+	default:
+		return nil, false, p.errfAt(tok.pos, "expected ONLY or WITH TIES after FETCH ... ROWS")
 	}
-	advance()
-	return op, nil
+	return op, withTies, nil
 }
 
 // parseRowCount parses a LIMIT or OFFSET count: a non-negative integer literal

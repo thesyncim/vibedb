@@ -63,7 +63,7 @@ func (p *Parser) parseUpdate() error {
 	p.upd.Filter = p.out
 	if p.acceptKeyword(kwReturning) {
 		p.saveFilter()
-		if err := p.parseMutationReturning(name, alias, pos, &p.upd); err != nil {
+		if err := p.parseMutationReturning(name, alias, pos, &p.upd, nil); err != nil {
 			return err
 		}
 		p.upd.Returning = &p.returning
@@ -231,7 +231,7 @@ func (p *Parser) parseDelete() error {
 	p.del.Limit = p.mutationLimit
 	if p.acceptKeyword(kwReturning) {
 		p.saveFilter()
-		if err := p.parseMutationReturning(name, alias, pos, nil); err != nil {
+		if err := p.parseMutationReturning(name, alias, pos, nil, &p.del); err != nil {
 			return err
 		}
 		p.del.Returning = &p.returning

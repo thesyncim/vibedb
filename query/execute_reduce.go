@@ -74,7 +74,7 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 
 func (p *plan) compareRows(ctx *execCtx, a, b int) int {
 	for _, o := range p.order {
-		c := compareOrderedScalar(ctx.values[o.value][a], ctx.values[o.value][b], o.dir)
+		c := compareOrderedScalarSemantic(o.sem, ctx.values[o.value][a], ctx.values[o.value][b], o.dir)
 		if c != 0 {
 			return c
 		}
@@ -133,7 +133,7 @@ func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Work
 
 func (p *plan) compareGroups(a, b []scalar) int {
 	for _, o := range p.order {
-		c := compareOrderedScalar(a[o.slot], b[o.slot], o.dir)
+		c := compareOrderedScalarSemantic(o.sem, a[o.slot], b[o.slot], o.dir)
 		if c != 0 {
 			return c
 		}
@@ -141,25 +141,62 @@ func (p *plan) compareGroups(a, b []scalar) int {
 	return 0
 }
 
+func (p *plan) groupOrder(i int) semanticOrder {
+	if i < len(p.groupOrders) {
+		return p.groupOrders[i]
+	}
+	return semanticDefault
+}
+
 func (p *plan) groupKey(dst []byte, ctx *execCtx, row int) []byte {
-	for _, gc := range p.groupCols {
-		dst = appendGroupKey(dst, ctx.values[gc][row])
+	if len(p.groupOrders) == 0 {
+		for _, gc := range p.groupCols {
+			dst = appendGroupKey(dst, ctx.values[gc][row])
+		}
+		return dst
+	}
+	for i, gc := range p.groupCols {
+		if sem := p.groupOrder(i); sem != semanticDefault {
+			dst = appendSemanticGroupKey(dst, sem, ctx.values[gc][row])
+		} else {
+			dst = appendGroupKey(dst, ctx.values[gc][row])
+		}
 	}
 	return dst
 }
 
 func (p *plan) groupKeyBytes(ctx *execCtx, row int) int64 {
 	var bytes int64
-	for _, gc := range p.groupCols {
-		bytes = saturatedBytes(bytes, scalarGroupKeyBytes(ctx.values[gc][row]))
+	if len(p.groupOrders) == 0 {
+		for _, gc := range p.groupCols {
+			bytes = saturatedBytes(bytes, scalarGroupKeyBytes(ctx.values[gc][row]))
+		}
+		return bytes
+	}
+	for i, gc := range p.groupCols {
+		if sem := p.groupOrder(i); sem != semanticDefault {
+			bytes = saturatedBytes(bytes, semanticGroupKeyBytes(sem, ctx.values[gc][row]))
+		} else {
+			bytes = saturatedBytes(bytes, scalarGroupKeyBytes(ctx.values[gc][row]))
+		}
 	}
 	return bytes
 }
 
 func (p *plan) groupKeyUpperBound(ctx *execCtx, row int) int64 {
 	var bytes int64
-	for _, gc := range p.groupCols {
-		bytes = saturatedBytes(bytes, scalarGroupKeyUpperBound(ctx.values[gc][row]))
+	if len(p.groupOrders) == 0 {
+		for _, gc := range p.groupCols {
+			bytes = saturatedBytes(bytes, scalarGroupKeyUpperBound(ctx.values[gc][row]))
+		}
+		return bytes
+	}
+	for i, gc := range p.groupCols {
+		if sem := p.groupOrder(i); sem != semanticDefault {
+			bytes = saturatedBytes(bytes, semanticGroupKeyBytes(sem, ctx.values[gc][row]))
+		} else {
+			bytes = saturatedBytes(bytes, scalarGroupKeyUpperBound(ctx.values[gc][row]))
+		}
 	}
 	return bytes
 }

@@ -596,7 +596,15 @@ func (d *DMLStatement) prepareDeleteUsingJoin(
 	parameterTypes []ParameterType,
 ) error {
 	proj := *del.Filter
-	proj.Columns = d.joinTarget(del.Key, del.Pos, nil)
+	var cols []sqlast.ResultColumn
+	if len(del.ReturningSources) != 0 {
+		cols = make([]sqlast.ResultColumn, len(del.ReturningSources))
+		for i := range del.ReturningSources {
+			path := &del.ReturningSources[i]
+			cols[i] = sqlast.ResultColumn{Path: path, Pos: path.Pos}
+		}
+	}
+	proj.Columns = d.joinTarget(del.Key, del.Pos, cols)
 	stmt, err := prepareTreeWithParameterTypes(src, &proj, parameterTypes)
 	if err != nil {
 		return err

@@ -142,10 +142,14 @@ func (c *conn) changedKeysLocked(ctx context.Context, statement *query.DMLStatem
 		if err != nil {
 			return nil, err
 		}
+		var retSources []sqlast.PathExpr
 		if tree.Update != nil {
 			w.rows.joined = &w.joined
+			retSources = tree.Update.ReturningSources
+		} else if tree.Delete != nil {
+			retSources = tree.Delete.ReturningSources
 		}
-		err = w.joined.read(ctx, &cursor, t, statement.JoinKey(), !join.RequiresCatalog(), tree.Update, limits.MaxKeyBytes, limits.MaxDocumentBytes)
+		err = w.joined.read(ctx, &cursor, t, statement.JoinKey(), !join.RequiresCatalog(), tree.Update, retSources, limits.MaxKeyBytes, limits.MaxDocumentBytes)
 		return w.joined.keys, err
 	}
 	if u := tree.Update; u != nil && filter != nil && u.Limit == nil && len(u.OrderBy) == 0 &&

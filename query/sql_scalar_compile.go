@@ -93,7 +93,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				if tsKind == sqlast.TimestampTypeNone {
 					tsKind = sqlast.TimestampTypeWithTZ
 				}
-			} else if r.nodes[left].isInterval && r.nodes[right].isInterval {
+			} else if (r.nodes[left].isInterval || r.nodes[left].sqlType == sqlast.SQLTypeInterval) && (r.nodes[right].isInterval || r.nodes[right].sqlType == sqlast.SQLTypeInterval) {
 				isInterval = true
 			}
 		case sqlast.ScalarAdd:
@@ -107,7 +107,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				if tsKind == sqlast.TimestampTypeNone {
 					tsKind = sqlast.TimestampTypeWithTZ
 				}
-			} else if r.nodes[left].isInterval && r.nodes[right].isInterval {
+			} else if (r.nodes[left].isInterval || r.nodes[left].sqlType == sqlast.SQLTypeInterval) && (r.nodes[right].isInterval || r.nodes[right].sqlType == sqlast.SQLTypeInterval) {
 				isInterval = true
 			}
 		case sqlast.ScalarMultiply:
@@ -247,6 +247,9 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if expr.Value.Text == "jsonb_build_array" && expr.Value.Type == sqlast.SQLTypeArray {
 			funcType = sqlast.SQLTypeArray
 			isJSONFunc = false
+		} else if expr.Value.Text == "jsonb_extract_path" || expr.Value.Text == "to_jsonb" ||
+			expr.Value.Text == "jsonb_build_object" || expr.Value.Text == "jsonb_build_array" {
+			funcType = sqlast.SQLTypeJSONB
 		} else if expr.Value.Text == "abs" {
 			// abs keeps its numeric argument's type (int2abs ... float8abs).
 			funcType = sqlast.ScalarType(expr)

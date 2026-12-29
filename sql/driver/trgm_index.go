@@ -498,7 +498,7 @@ type trgmQueryPlan struct {
 func (p *trgmQueryPlan) release() {}
 
 func compileTrgmQueryPlan(_ string, sel *sqlast.SelectStmt) *trgmQueryPlan {
-	if sel == nil || len(sel.From) != 1 {
+	if sel == nil || len(sel.From) != 1 || sel.FetchWithTies() {
 		return nil
 	}
 	tableName := sel.From[0].Name

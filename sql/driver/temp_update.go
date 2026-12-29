@@ -211,7 +211,7 @@ func (c *conn) execPermUpdateWithTempDep(
 		if patchErr != nil {
 			return nil, patchErr
 		}
-		joined.capture(&cur, tree)
+		joined.capture(&cur, 1+len(assignments), tree.ReturningSources)
 		rowsToUpdate = append(rowsToUpdate, matchedRow{pkVal: pkScalar, newDoc: append([]byte(nil), newDoc...)})
 	}
 	if len(rowsToUpdate) == 0 {

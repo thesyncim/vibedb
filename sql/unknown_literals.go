@@ -879,9 +879,8 @@ func (b *literalBinder) comparablePaths(left SQLType, op string, right SQLType) 
 }
 
 // refused reports whether the pass has failed, after recording a comparison
-// whose stored spellings do not order or equate as PostgreSQL's values do:
-// '1 day' equals '24:00:00', and a jsonb object equals one with its keys
-// reordered. json has no comparison operators at all.
+// PostgreSQL has no operator for. JSON has no comparison operators (42883).
+// INTERVAL, JSONB, and TIMETZ are compared semantically by the query engine.
 func (b *literalBinder) refused(left SQLType, op string, right SQLType) bool {
 	if b.err != nil {
 		return true
@@ -889,22 +888,8 @@ func (b *literalBinder) refused(left SQLType, op string, right SQLType) bool {
 	if left != SQLTypeUnknown && right != SQLTypeUnknown && comparisonFamily(left) != comparisonFamily(right) {
 		return false // no such operator, which comparable reports
 	}
-	for _, t := range [...]SQLType{left, right} {
-		why := ""
-		switch {
-		case t == SQLTypeJSON:
-			b.err = NewUnpositionedUndefinedComparisonOperatorError(left.String(), op, right.String())
-			return true
-		case t == SQLTypeJSONB:
-			why = "equal documents can be stored with different spellings; compare one field with ->> or test containment with @>"
-		case t == SQLTypeInterval:
-			why = "equal intervals such as '1 day' and '24:00:00' are stored with different spellings"
-		case t == SQLTypeTimeTZ && op != "=" && op != "<>":
-			why = "stored values do not sort by the instant they name"
-		default:
-			continue
-		}
-		b.err = NewFeatureNotSupportedError("", 0, "comparing "+t.String()+" values with "+op+" is not supported: "+why)
+	if left == SQLTypeJSON || right == SQLTypeJSON {
+		b.err = NewUnpositionedUndefinedComparisonOperatorError(left.String(), op, right.String())
 		return true
 	}
 	return false

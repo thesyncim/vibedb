@@ -564,8 +564,44 @@ func firstNestedPredicateSubqueryPos(expr *sqlast.Expr) (int, bool) {
 	if expr.Subquery != nil {
 		return expr.Pos, true
 	}
+	if pos, ok := firstNestedScalarSubqueryPos(expr.ScalarLeft); ok {
+		return pos, true
+	}
+	if pos, ok := firstNestedScalarSubqueryPos(expr.ScalarRight); ok {
+		return pos, true
+	}
 	for _, kid := range expr.Kids {
 		if pos, ok := firstNestedPredicateSubqueryPos(kid); ok {
+			return pos, true
+		}
+	}
+	return 0, false
+}
+
+func firstNestedScalarSubqueryPos(sc *sqlast.ScalarExpr) (int, bool) {
+	if sc == nil {
+		return 0, false
+	}
+	if sc.Kind == sqlast.ScalarSubquery {
+		return sc.Pos, true
+	}
+	if pos, ok := firstNestedScalarSubqueryPos(sc.Left); ok {
+		return pos, true
+	}
+	if pos, ok := firstNestedScalarSubqueryPos(sc.Right); ok {
+		return pos, true
+	}
+	if pos, ok := firstNestedScalarSubqueryPos(sc.Else); ok {
+		return pos, true
+	}
+	for i := range sc.Whens {
+		if pos, ok := firstNestedPredicateSubqueryPos(sc.Whens[i].Predicate); ok {
+			return pos, true
+		}
+		if pos, ok := firstNestedScalarSubqueryPos(sc.Whens[i].Match); ok {
+			return pos, true
+		}
+		if pos, ok := firstNestedScalarSubqueryPos(sc.Whens[i].Result); ok {
 			return pos, true
 		}
 	}
@@ -860,6 +896,7 @@ func (s *Statement) buildDecorrelatedExists(args []any) error {
 			s.localSpec(proved.inner),
 		)
 		join.anti = proved.anti
+		join.sem = mergeSemanticOrder(semanticOrderOf(proved.outer.Type), semanticOrderOf(proved.inner.Type))
 		join.origin = withJoinSQLDomain(
 			joinOriginDecorrelatedExists, proved.keys[0].domain,
 		)

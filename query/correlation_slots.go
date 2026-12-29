@@ -62,10 +62,12 @@ func (s *Statement) correlationCompareForm(
 		)
 	}
 	spec := s.spec(expr.Path)
+	p := compareBoundPath(
+		spec, Op(expr.Op), reference.slot, &reference.comparison,
+	)
+	p.sem = semanticOrderOf(expr.Path.Type)
 	return leafForm{
-		pred: compareBoundPath(
-			spec, Op(expr.Op), reference.slot, &reference.comparison,
-		),
+		pred: p,
 		guard: Predicate{
 			kind: predAnd,
 			kids: s.c.pair(

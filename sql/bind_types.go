@@ -185,6 +185,8 @@ func (b *typeBinder) statement(s *SelectStmt) {
 	for i := range s.From {
 		if on := s.From[i].On; on != nil {
 			b.predicate(s, on.Expr)
+			b.path(s, on.Left)
+			b.path(s, on.Right)
 			for _, key := range on.Keys {
 				b.path(s, key.Left)
 				b.path(s, key.Right)
@@ -910,7 +912,11 @@ func ScalarType(e *ScalarExpr) SQLType {
 	case ScalarBinary:
 		switch e.Op {
 		case ScalarAdd, ScalarSubtract, ScalarMultiply, ScalarDivide, ScalarModulo:
-			return ArithmeticType(ScalarType(e.Left), ScalarType(e.Right))
+			l, r := ScalarType(e.Left), ScalarType(e.Right)
+			if (e.Op == ScalarAdd || e.Op == ScalarSubtract) && l == SQLTypeInterval && r == SQLTypeInterval {
+				return SQLTypeInterval
+			}
+			return ArithmeticType(l, r)
 		case ScalarCoalesce, ScalarGreatest, ScalarLeast:
 			var arms armTypes
 			arms.add(e.Left)

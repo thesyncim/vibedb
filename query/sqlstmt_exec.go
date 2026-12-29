@@ -571,8 +571,10 @@ func (s *Statement) collectSubqueries(e *sqlast.Expr, argBase int) error {
 		if s.nested == nil {
 			s.nested = new(nestedStatements)
 		}
+		allowJSONB := e.Path != nil && e.Path.Type == sqlast.SQLTypeJSONB
 		s.nested.subqueries = append(s.nested.subqueries, statementSubquery{
 			tree: e.Subquery, stmt: stmt, use: use, preview: true, exists: true,
+			allowJSONB: allowJSONB,
 		})
 		return nil
 	}
@@ -631,7 +633,7 @@ func (s *Statement) runSubqueries(
 		clear(sub.values)
 		sub.values = sub.values[:0]
 
-		rows, known, payload, hasNull, err := cursor.measureSubqueryValues(sub.use, parent.Options.Cancel)
+		rows, known, payload, hasNull, err := cursor.measureSubqueryValues(sub.use, sub.allowJSONB, parent.Options.Cancel)
 		if err != nil {
 			return err
 		}
@@ -671,6 +673,7 @@ func (s *Statement) runSubqueries(
 
 func (cursor *Cursor) measureSubqueryValues(
 	use subqueryUse,
+	allowJSONB bool,
 	cancel *CancelFlag,
 ) (rows, known int, payload int64, hasNull bool, err error) {
 	for {
@@ -701,6 +704,11 @@ func (cursor *Cursor) measureSubqueryValues(
 			text, _ := cell.Text()
 			payload = saturatedBytes(payload, int64(len(text)))
 		default:
+			if allowJSONB && cell.Kind() == TypeJSON {
+				known++
+				payload = saturatedBytes(payload, int64(encodedCellJSONBytes(cell)))
+				continue
+			}
 			err = fmt.Errorf(
 				"query: a subquery predicate requires scalar values, got %v",
 				cell.Kind(),
@@ -726,7 +734,7 @@ func (sub *statementSubquery) materializeValues(
 		if cursor.Cell(0).Kind() == TypeNull {
 			continue
 		}
-		value, known, err := sub.slots[slot].fromCell(cursor.Cell(0))
+		value, known, err := sub.slots[slot].fromCellSemantic(cursor.Cell(0), sub.allowJSONB)
 		if err != nil {
 			return err
 		}
@@ -776,6 +784,15 @@ func (e *Exec) clearBorrowedViews() {
 	for i := range e.file.workers {
 		e.file.workers[i].clearBorrowedViews()
 	}
+}
+
+func (slot *subqueryScalar) fromCellSemantic(cell Cell, allowJSONB bool) (any, bool, error) {
+	if allowJSONB && cell.Kind() == TypeJSON {
+		slot.buf = cell.AppendJSON(slot.buf[:0])
+		slot.s = byteview.String(slot.buf)
+		return &slot.s, true, nil
+	}
+	return slot.fromCell(cell)
 }
 
 func (slot *subqueryScalar) fromCell(cell Cell) (any, bool, error) {

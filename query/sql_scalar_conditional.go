@@ -9,6 +9,7 @@ import (
 type statementScalarConditional struct {
 	left, right statementScalarRange
 	domain      scalarCaseDomain
+	sem         semanticOrder
 }
 
 func (r *statementScalar) compileConditional(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
@@ -27,14 +28,19 @@ func (r *statementScalar) compileConditional(s *Statement, expr *sqlast.ScalarEx
 	if err != nil {
 		return 0, err
 	}
+	sem := mergeSemanticOrder(r.nodeSemanticOrder(left.root), r.nodeSemanticOrder(right.root))
 	domain, ok := unifyCaseDomain(r.nodeDomain(left.root), r.nodeDomain(right.root))
 	if !ok {
-		return 0, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "conditional expression arguments must have a common type")
+		if sem == semanticJSONB && expr.Op != sqlast.ScalarCoalesce {
+			domain, ok = caseDomainJSON, true
+		} else {
+			return 0, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "conditional expression arguments must have a common type")
+		}
 	}
-	if domain == caseDomainJSON && expr.Op != sqlast.ScalarCoalesce {
+	if domain == caseDomainJSON && expr.Op != sqlast.ScalarCoalesce && sem != semanticJSONB {
 		return 0, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "conditional comparison requires scalar boolean, numeric, or text arguments")
 	}
-	r.conditionals[index] = statementScalarConditional{left: left, right: right, domain: domain}
+	r.conditionals[index] = statementScalarConditional{left: left, right: right, domain: domain, sem: sem}
 	r.nodes[root].skip = int32(len(r.nodes))
 	r.nodes[root].isJSON = domain == caseDomainJSON
 	if !expr.Op.NullSafeComparison() {
@@ -77,6 +83,9 @@ func (r *statementScalar) evalConditional(
 	}
 	left := r.values[program.left.root]
 	validate := func(value statementScalarValue, root int32) (statementScalarValue, error) {
+		if program.sem == semanticJSONB && node.op != sqlast.ScalarCoalesce {
+			return value, nil
+		}
 		actual := r.nodeDomain(root)
 		if actual == caseDomainDynamic {
 			actual = scalarValueDomain(value.value)
@@ -122,12 +131,14 @@ func (r *statementScalar) evalConditional(
 	if right.value.kind == kindNull {
 		return left, nil
 	}
-	if left.value.kind != right.value.kind ||
-		(left.value.kind != kindNumber && left.value.kind != kindString && left.value.kind != kindBool) {
-		return statementScalarValue{}, &ScalarTypeError{Pos: node.pos,
-			Operation: conditionalOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
+	if program.sem != semanticJSONB {
+		if left.value.kind != right.value.kind ||
+			(left.value.kind != kindNumber && left.value.kind != kindString && left.value.kind != kindBool) {
+			return statementScalarValue{}, &ScalarTypeError{Pos: node.pos,
+				Operation: conditionalOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
+		}
 	}
-	cmp := compareScalar(left.value, right.value)
+	cmp := compareSemantic(program.sem, left.value, right.value)
 	switch node.op {
 	case sqlast.ScalarDistinct, sqlast.ScalarNotDistinct:
 		return statementScalarValue{value: scalar{kind: kindBool, bval: (cmp == 0) == (node.op == sqlast.ScalarNotDistinct)}}, nil

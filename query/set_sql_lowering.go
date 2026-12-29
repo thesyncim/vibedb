@@ -773,7 +773,7 @@ func (r *statementSetSQL) bindTail(args []any) error {
 			path: r.ordinalSpec[ordinal], dir: direction,
 		})
 	}
-	if hasLimit {
+	if hasLimit && !r.tail.FetchWithTies {
 		bound := offset + limit
 		if bound < offset {
 			bound = math.MaxInt
@@ -787,9 +787,15 @@ func (r *statementSetSQL) bindTail(args []any) error {
 	}
 	r.tailQuery.built = c.outcome(p, nil)
 	r.offset, r.limit, r.hasLimit = offset, limit, hasLimit
-	r.runtime.cursor.offset = offset
-	r.runtime.cursor.limit = limit
-	r.runtime.cursor.hasLimit = hasLimit
+	if r.tail.FetchWithTies {
+		r.runtime.cursor.offset = 0
+		r.runtime.cursor.limit = 0
+		r.runtime.cursor.hasLimit = false
+	} else {
+		r.runtime.cursor.offset = offset
+		r.runtime.cursor.limit = limit
+		r.runtime.cursor.hasLimit = hasLimit
+	}
 	r.runtime.cursor.driverLimit = false
 	r.tailBound = true
 	return nil
@@ -827,8 +833,49 @@ func (r *statementSetSQL) consumePreparedSetResult(
 	); err != nil {
 		return err
 	}
+	if r.tail.FetchWithTies && r.hasLimit {
+		r.trimResultWithTies(&runtime.parent.Result)
+	}
 	runtime.parent.Stats.mergeSetStatement(stats)
 	return cancel.err()
+}
+
+func (r *statementSetSQL) trimResultWithTies(res *Result) {
+	first := min(r.offset, res.RowCount)
+	last := first + min(r.limit, res.RowCount-first)
+	if last > first && last < res.RowCount {
+		for last < res.RowCount && r.compareSetTailOrderRows(res, last-1, last) == 0 {
+			last++
+		}
+	}
+	rows := last - first
+	for col := range res.Columns {
+		if first == 0 {
+			res.Columns[col].Cells = res.Columns[col].Cells[:rows]
+		} else {
+			copy(res.Columns[col].Cells, res.Columns[col].Cells[first:last])
+			res.Columns[col].Cells = res.Columns[col].Cells[:rows]
+		}
+	}
+	res.RowCount = rows
+}
+
+func (r *statementSetSQL) compareSetTailOrderRows(res *Result, a, b int) int {
+	var scratchA, scratchB [64]byte
+	bufA, bufB := scratchA[:0], scratchB[:0]
+	for i := range r.tailQuery.orderBy {
+		spec := &r.tailQuery.orderBy[i]
+		col, err := strconv.Atoi(spec.path)
+		if err != nil || col < 0 || col >= len(res.Columns) {
+			continue
+		}
+		sa := scalarFromResultCell(res.Columns[col].Cells[a], &bufA)
+		sb := scalarFromResultCell(res.Columns[col].Cells[b], &bufB)
+		if cmp := compareOrderedScalar(sa, sb, spec.dir); cmp != 0 {
+			return cmp
+		}
+	}
+	return 0
 }
 
 func (r *statementSetSQL) Columns() []string {

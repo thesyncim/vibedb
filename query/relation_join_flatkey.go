@@ -320,12 +320,13 @@ func (j *statementRelationJoin) probeHashInto(
 			continue
 		}
 		if err := validateRelationJoinKeyDomains(
+			stage.keySemAt(i),
 			stage.keyPositions[i], stage.keyReversed[i],
 			j.keyKinds[i], value, probeRight,
 		); err != nil {
 			return 0, false, err
 		}
-		part := hashJoinValue(j.seed, value)
+		part := hashSemanticValue(j.seed, stage.keySemAt(i), value)
 		hash ^= bits.RotateLeft64(part+uint64(i)*0x517cc1b727220a95, (i*17+11)&63)
 		hash *= 0x9ddfea08eb382d69
 	}
@@ -358,9 +359,10 @@ func (j *statementRelationJoin) keysMatchCachedProbe(
 			}
 		}
 		pv := probeKeys[i]
+		sem := stage.keySemAt(i)
 		// Fast exact equality for matching primitive kinds (domains already
 		// validated during probeHashInto; kindContainer still falls through).
-		if bv.kind == pv.kind {
+		if sem == semanticDefault && bv.kind == pv.kind {
 			switch bv.kind {
 			case kindNumber:
 				if bv.isInt && pv.isInt {
@@ -390,8 +392,8 @@ func (j *statementRelationJoin) keysMatchCachedProbe(
 		if stage.keyReversed[i] {
 			leftValue, rightValue = rightValue, leftValue
 		}
-		value, err := compareSQLPathScalars(
-			stage.keyPositions[i], leftValue, Eq, rightValue,
+		value, err := compareSQLPathScalarsSemantic(
+			sem, stage.keyPositions[i], leftValue, Eq, rightValue,
 		)
 		if err != nil {
 			return false, err

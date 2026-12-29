@@ -170,7 +170,7 @@ func (p *pathProbe) fill(v reflect.Value, path string) {
 				// See TestReadsTargetFindsCorrelatedQueries.
 			case "JoinCond.Left", "JoinCond.Right", "JoinCond.Keys":
 				// They repeat parts of Expr.
-			case "UpdateStmt.ReturningSources", "InsertStmt.Columns":
+			case "UpdateStmt.ReturningSources", "DeleteStmt.ReturningSources", "InsertStmt.Columns":
 				// Columns of the joined sources, and columns that are written.
 			default:
 				if field.IsExported() {

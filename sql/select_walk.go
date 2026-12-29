@@ -603,7 +603,13 @@ func (w *blockWalk) statement(tree *Statement) bool {
 		return w.clause(s.Returning)
 	case tree.Delete != nil:
 		s := tree.Delete
-		return w.clause(s.Filter) || w.sortKeys(s.OrderBy) || w.clause(s.Returning)
+		if w.clause(s.Filter) || w.sortKeys(s.OrderBy) {
+			return true
+		}
+		if len(s.ReturningSources) != 0 {
+			w.path = inPostimage
+		}
+		return w.clause(s.Returning)
 	case tree.Merge != nil:
 		// MERGE binds its columns when it runs. Until then a path keeps the
 		// qualifier it was written with, and a query inside an expression does

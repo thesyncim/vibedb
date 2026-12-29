@@ -159,7 +159,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			)
 		}
 		stagedBytes += len(key) + len(patched)
-		joined.capture(&cursor, statement.Tree().Update)
+		joined.capture(&cursor, 1+len(assignments), statement.Tree().Update.ReturningSources)
 		keys = append(keys, key)
 		seeds = append(seeds, seedDocument{key: key, document: patched})
 	}
@@ -298,13 +298,13 @@ type joinedReturning struct {
 	scratch []byte
 }
 
-func (r *joinedReturning) capture(cur *query.Cursor, upd *sqlast.UpdateStmt) {
-	if r == nil || len(upd.ReturningSources) == 0 {
+func (r *joinedReturning) capture(cur *query.Cursor, offset int, sources []sqlast.PathExpr) {
+	if r == nil || len(sources) == 0 {
 		return
 	}
-	for i := range upd.ReturningSources {
+	for i := range sources {
 		r.values = append(r.values, ',')
-		r.values = cur.Cell(1 + len(upd.Assignments) + i).AppendJSON(r.values)
+		r.values = cur.Cell(offset + i).AppendJSON(r.values)
 	}
 	r.ends = append(r.ends, len(r.values))
 }

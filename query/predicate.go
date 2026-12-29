@@ -28,6 +28,7 @@ const (
 // zero Predicate is not a valid condition — build one with a constructor.
 type Predicate struct {
 	kind predKind
+	sem  semanticOrder
 	// slot occupies padding that already preceded path. Internal leaves use it
 	// for a late-binding slot or, before compilation, a positioned diagnostic;
 	// ordinary builder predicates keep both their size and their hot behavior.

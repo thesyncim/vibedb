@@ -536,6 +536,7 @@ func (p *Parser) lowerGroupingSets() error {
 		if base.Extensions != nil {
 			ext := *base.Extensions
 			ext.GroupByScalars = nil
+			ext.FetchWithTies = false
 			b.Extensions = &ext
 		}
 		p.assignBranchGroupBy(b, gset.keys)
@@ -919,8 +920,9 @@ func (p *Parser) buildGroupingSetTail(base *SelectStmt, outputs []SetOutputColum
 		return nil, nil
 	}
 	tail := &SetTail{
-		Limit:  base.Limit,
-		Offset: base.Offset,
+		Limit:         base.Limit,
+		Offset:        base.Offset,
+		FetchWithTies: base.FetchWithTies(),
 	}
 	if len(base.OrderBy) > 0 {
 		tail.Pos = base.OrderBy[0].Pos

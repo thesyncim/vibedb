@@ -28,11 +28,13 @@ func (r *statementScalar) evalCase(
 			return statementScalarValue{}, err
 		}
 		selector = r.values[program.selector.root]
-		if err := validateScalarCaseComparisonValue(
-			selector, program.selectorDom, program.simpleDom,
-			program.selectorPos,
-		); err != nil {
-			return statementScalarValue{}, err
+		if program.sem != semanticJSONB {
+			if err := validateScalarCaseComparisonValue(
+				selector, program.selectorDom, program.simpleDom,
+				program.selectorPos,
+			); err != nil {
+				return statementScalarValue{}, err
+			}
 		}
 	}
 	arms := r.caseArms[program.armStart : program.armStart+program.armCount]
@@ -48,7 +50,8 @@ func (r *statementScalar) evalCase(
 				return statementScalarValue{}, err
 			}
 			var err error
-			matched, err = scalarCaseEqual(
+			matched, err = scalarCaseEqualSemantic(
+				program.sem,
 				selector, program.selectorDom, r.values[arm.match.root],
 				arm.matchDom, program.simpleDom, arm.matchPos,
 			)
@@ -192,12 +195,14 @@ func (r *statementScalar) evalCasePredicate(
 					hasNull = true
 					continue
 				}
-				if err := scalarCaseComparable(
-					left, node.leftDom, right, r.nodeDomain(kid), node.pos,
-				); err != nil {
-					return triFalse, err
+				if node.sem != semanticJSONB {
+					if err := scalarCaseComparable(
+						left, node.leftDom, right, r.nodeDomain(kid), node.pos,
+					); err != nil {
+						return triFalse, err
+					}
 				}
-				if compareScalar(left.value, right.value) == 0 {
+				if compareSemantic(node.sem, left.value, right.value) == 0 {
 					matched = true
 					break
 				}
@@ -216,21 +221,25 @@ func (r *statementScalar) evalCasePredicate(
 		high := r.values[node.kids[1]]
 		ge := triUnknown
 		if left.value.kind != kindNull && low.value.kind != kindNull {
-			if err := scalarCaseComparable(
-				left, node.leftDom, low, r.nodeDomain(node.kids[0]), node.pos,
-			); err != nil {
-				return triFalse, err
+			if node.sem != semanticJSONB {
+				if err := scalarCaseComparable(
+					left, node.leftDom, low, r.nodeDomain(node.kids[0]), node.pos,
+				); err != nil {
+					return triFalse, err
+				}
 			}
-			ge = boolTri(compareScalar(left.value, low.value) >= 0)
+			ge = boolTri(compareSemantic(node.sem, left.value, low.value) >= 0)
 		}
 		le := triUnknown
 		if left.value.kind != kindNull && high.value.kind != kindNull {
-			if err := scalarCaseComparable(
-				left, node.leftDom, high, r.nodeDomain(node.kids[1]), node.pos,
-			); err != nil {
-				return triFalse, err
+			if node.sem != semanticJSONB {
+				if err := scalarCaseComparable(
+					left, node.leftDom, high, r.nodeDomain(node.kids[1]), node.pos,
+				); err != nil {
+					return triFalse, err
+				}
 			}
-			le = boolTri(compareScalar(left.value, high.value) <= 0)
+			le = boolTri(compareSemantic(node.sem, left.value, high.value) <= 0)
 		}
 		switch {
 		case ge == triFalse || le == triFalse:
@@ -418,18 +427,20 @@ func (r *statementScalar) evalCasePredicate(
 			value = triUnknown
 		} else if node.pathCompare {
 			var err error
-			value, err = compareSQLPathScalars(
-				node.pos, left.value, Op(node.op), right.value,
+			value, err = compareSQLPathScalarsSemantic(
+				node.sem, node.pos, left.value, Op(node.op), right.value,
 			)
 			if err != nil {
 				return triFalse, err
 			}
+		} else if node.sem == semanticJSONB {
+			value = boolTri(acceptSign(compareJSONBScalars(left.value, right.value), Op(node.op)))
 		} else if err := scalarCaseComparable(
 			left, node.leftDom, right, node.rightDom, node.pos,
 		); err != nil {
 			return triFalse, err
 		} else {
-			value = boolTri(acceptSign(compareScalarSQL(left.value, right.value), Op(node.op)))
+			value = boolTri(acceptSign(compareSemanticSQL(node.sem, left.value, right.value), Op(node.op)))
 		}
 	}
 	if node.negated {
@@ -446,8 +457,23 @@ func scalarCaseEqual(
 	expected scalarCaseDomain,
 	pos int,
 ) (bool, error) {
+	return scalarCaseEqualSemantic(semanticDefault, left, leftDomain, right, rightDomain, expected, pos)
+}
+
+func scalarCaseEqualSemantic(
+	sem semanticOrder,
+	left statementScalarValue,
+	leftDomain scalarCaseDomain,
+	right statementScalarValue,
+	rightDomain scalarCaseDomain,
+	expected scalarCaseDomain,
+	pos int,
+) (bool, error) {
 	if left.value.kind == kindNull || right.value.kind == kindNull {
 		return false, nil
+	}
+	if sem == semanticJSONB {
+		return compareJSONBScalars(left.value, right.value) == 0, nil
 	}
 	if err := validateScalarCaseComparisonValue(
 		right, rightDomain, expected, pos,
@@ -457,7 +483,7 @@ func scalarCaseEqual(
 	if err := scalarCaseComparable(left, leftDomain, right, rightDomain, pos); err != nil {
 		return false, err
 	}
-	return compareScalarSQL(left.value, right.value) == 0, nil
+	return compareSemanticSQL(sem, left.value, right.value) == 0, nil
 }
 
 func checkScalarCaseDomain(

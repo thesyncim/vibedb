@@ -103,10 +103,11 @@ type SetOrderTerm struct {
 
 // SetTail is ORDER BY/LIMIT/OFFSET scoped to one complete query expression.
 type SetTail struct {
-	OrderBy []SetOrderTerm
-	Limit   *Operand
-	Offset  *Operand
-	Pos     int
+	OrderBy       []SetOrderTerm
+	Limit         *Operand
+	Offset        *Operand
+	FetchWithTies bool
+	Pos           int
 
 	ParamBase int
 	Params    int

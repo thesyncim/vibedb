@@ -35,6 +35,9 @@ func (pred *compiledPredicate) evalColumnar(
 	sc *columnarPredScratch,
 	orDepth int,
 ) ([]uint16, bool) {
+	if pred.sem != semanticDefault {
+		return nil, false
+	}
 	switch pred.kind {
 	case predCmp:
 		slot := valToBatch[pred.col]

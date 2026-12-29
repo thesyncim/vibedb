@@ -74,6 +74,9 @@ func (p *Prepared) WriteMemoryDirectPGv3(
 	}
 
 	if sel.Limit != nil {
+		if sel.FetchWithTies() {
+			return dst[:baseLen], 0, false, nil
+		}
 		lim, ok := columnInt(sel.Limit, args)
 		if !ok || lim < 0 {
 			return dst[:baseLen], 0, false, nil

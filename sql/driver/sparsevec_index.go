@@ -594,7 +594,7 @@ func (p *sparseQueryPlan) release() {
 }
 
 func compileSparseQueryPlan(src string, sel *sqlast.SelectStmt) *sparseQueryPlan {
-	if sel == nil || len(sel.From) != 1 || sel.Limit == nil || len(sel.OrderBy) == 0 || sel.OrderBy[0].Desc ||
+	if sel == nil || len(sel.From) != 1 || sel.Limit == nil || sel.FetchWithTies() || len(sel.OrderBy) == 0 || sel.OrderBy[0].Desc ||
 		sel.OrderBy[0].Nulls == sqlast.WindowNullsFirst {
 		return nil
 	}

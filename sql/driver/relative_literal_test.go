@@ -171,3 +171,47 @@ func TestLiteralsIgnoreSessionSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAllowsImmutableDateKeywords(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"memory", ":memory:"},
+		{"file", t.TempDir() + "/immutable_dates.vdb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := stdsql.Open("vibedb", tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			if _, err := db.Exec(`CREATE TABLE spans (
+				id INTEGER PRIMARY KEY,
+				d DATE CHECK (d >= 'epoch' AND d < 'infinity' AND d > '-infinity'),
+				ts TIMESTAMPTZ CHECK (ts >= 'epoch' AND ts < 'infinity' AND ts > '-infinity')
+			)`); err != nil {
+				t.Fatalf("create table with immutable date keywords: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO spans VALUES (1, '1970-01-01', '1970-01-01 00:00:00+00')`); err != nil {
+				t.Fatalf("insert epoch row: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO spans VALUES (2, '2026-06-01', '2026-06-01 12:00:00+00')`); err != nil {
+				t.Fatalf("insert valid row: %v", err)
+			}
+			for _, bad := range []string{
+				`INSERT INTO spans VALUES (3, '1969-12-31', '2026-06-01 12:00:00+00')`,
+				`INSERT INTO spans VALUES (4, 'infinity', '2026-06-01 12:00:00+00')`,
+				`INSERT INTO spans VALUES (5, '-infinity', '2026-06-01 12:00:00+00')`,
+				`INSERT INTO spans VALUES (6, '2026-06-01', '1969-12-31 23:59:59+00')`,
+				`INSERT INTO spans VALUES (7, '2026-06-01', 'infinity')`,
+				`INSERT INTO spans VALUES (8, '2026-06-01', '-infinity')`,
+			} {
+				if _, err := db.Exec(bad); err == nil {
+					t.Fatalf("expected CHECK violation for %s", bad)
+				}
+			}
+		})
+	}
+}

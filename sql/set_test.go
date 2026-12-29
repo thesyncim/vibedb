@@ -559,6 +559,10 @@ func TestSetPaginationSyntax(t *testing.T) {
 		if st.Set.Tail.Limit.Text != "1" {
 			t.Fatal("missing implicit FETCH count")
 		}
+		st = parseSetForTest(t, source+"ORDER BY id FETCH FIRST 2 ROWS WITH TIES")
+		if st.Set.Tail.Limit == nil || st.Set.Tail.Limit.Text != "2" || !st.Set.Tail.FetchWithTies {
+			t.Fatalf("%s WITH TIES tail: %+v", op, st.Set.Tail)
+		}
 		st = parseSetForTest(t, source+"LIMIT ALL OFFSET 2 ROW")
 		if st.Set.Tail.Limit != nil || st.Set.Tail.Offset.Text != "2" {
 			t.Fatal("unexpected LIMIT ALL semantics")

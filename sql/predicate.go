@@ -831,7 +831,7 @@ func (p *Parser) parseLeafTail(
 		}
 		return nil, p.errHere("a comparison parenthesis must contain a SELECT subquery")
 	}
-	if p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.tok.kind == tokPlus || p.tok.kind == tokMinus {
+	if p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.tok.kind == tokPlus || p.tok.kind == tokMinus || p.atKeyword(kwNull) {
 		right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
 		if err != nil {
 			return nil, err
@@ -961,9 +961,16 @@ func (p *Parser) parseRowValueComparison(ctx exprContext, firstPath *PathExpr, p
 	var valBuf [8]Operand
 	vals := valBuf[:0]
 	for {
-		v, err := p.parseOperand()
-		if err != nil {
-			return nil, err
+		var v Operand
+		if p.atKeyword(kwNull) {
+			v = Operand{Kind: OperandNull, Pos: p.tok.pos}
+			p.advance()
+		} else {
+			var err error
+			v, err = p.parseOperand()
+			if err != nil {
+				return nil, err
+			}
 		}
 		vals = append(vals, v)
 		if p.tok.kind != tokComma {
@@ -978,6 +985,9 @@ func (p *Parser) parseRowValueComparison(ctx exprContext, firstPath *PathExpr, p
 		return nil, p.errfAt(pos, "row value comparison has %d columns on the left and %d on the right", len(paths), len(vals))
 	}
 	makeCmp := func(i int, cmp CmpOp) *Expr {
+		if vals[i].Kind == OperandNull {
+			return p.newScalarCompareExpr(cmp, AggNone, paths[i], p.newScalar(ScalarNull, vals[i].Pos), pos, pos)
+		}
 		e := p.exprs.one()
 		*e = Expr{Kind: ExprCompare, Op: cmp, Column: -1, Path: paths[i], Value: vals[i], Pos: pos}
 		return e

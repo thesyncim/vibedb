@@ -168,7 +168,7 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || sel.With != nil || sel.Set != nil ||
 		sel.Distinct || sel.DistinctGrouped || len(sel.GroupBy) != 0 || sel.Having != nil ||
-		len(sel.Windows) != 0 || sel.Offset != nil || sel.LockMode != 0 || sel.Correlation != nil ||
+		len(sel.Windows) != 0 || sel.Offset != nil || sel.FetchWithTies() || sel.LockMode != 0 || sel.Correlation != nil ||
 		!strings.HasPrefix(meta.PrimaryKey, "/") {
 		return
 	}

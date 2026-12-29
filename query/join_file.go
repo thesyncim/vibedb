@@ -364,6 +364,8 @@ func (j *planJoin) bindFile(
 	stats *ExecStats,
 ) error {
 	b.reset()
+	b.sem = j.sem
+	b.build.sem = j.sem
 	b.scan.cancel = cancel
 	if err := b.scan.cancel.err(); err != nil {
 		return err

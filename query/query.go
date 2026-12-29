@@ -101,6 +101,7 @@ type Query struct {
 	// leave it zero; a correlated child records only immutable slot cardinality.
 	correlationSlots int
 	groupBy          []string
+	groupOrders      []semanticOrder
 	orderBy          []orderSpec
 	limit            int
 	hasLimit         bool
@@ -128,6 +129,7 @@ type compileResult struct {
 type orderSpec struct {
 	path string
 	dir  Direction
+	sem  semanticOrder
 }
 
 // Select begins a query that projects and aggregates the given columns. The
@@ -231,7 +233,8 @@ type plan struct {
 	// layout do not grow. The flag keeps every physical optimizer from pruning
 	// a row that must report PostgreSQL's undefined-operator diagnostic.
 	runtimeSQLPaths bool
-	groupCols       []int // value-column indices of GROUP BY paths
+	groupCols       []int           // value-column indices of GROUP BY paths
+	groupOrders     []semanticOrder // optional per-group-key semantic orders; nil when all default
 
 	order []planOrder
 	limit int
@@ -272,6 +275,7 @@ type planOrder struct {
 	value int // scalar-column index
 	slot  int // grouped: position in groupCols; -1 when ordering per row
 	dir   Direction
+	sem   semanticOrder
 }
 
 // pathRegistry assigns each distinct value path one column index, so a path
@@ -416,6 +420,7 @@ func (c *compiler) buildPlan(q *Query, p *plan) error {
 	p.headers = reserve(c.headers[:0], len(q.columns))
 	p.columns = reserve(c.planCols[:0], len(q.columns))
 	p.groupCols = reserve(c.groupCols[:0], len(q.groupBy))
+	p.groupOrders = q.groupOrders
 	p.order = reserve(c.planOrder[:0], len(q.orderBy))
 	pathBudget := len(q.columns) + len(q.groupBy) + len(q.orderBy)
 	p.filterCols = reserve(c.filterCols[:0], pathBudget)
@@ -690,7 +695,7 @@ func (c *compiler) compileOrder(q *Query, p *plan, values *pathRegistry) error {
 		if err != nil {
 			return err
 		}
-		po := planOrder{value: idx, slot: -1, dir: o.dir}
+		po := planOrder{value: idx, slot: -1, dir: o.dir, sem: o.sem}
 		if p.grouped {
 			po.slot = groupSlotOf(p.groupCols, idx)
 		}

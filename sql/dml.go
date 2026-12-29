@@ -532,6 +532,9 @@ type DeleteStmt struct {
 	// Returning projects the documents removed by DELETE, in selected key
 	// order. It is nil when the statement reports only RowsAffected.
 	Returning *SelectStmt
+	// ReturningSources lists the distinct USING paths carried by the winning
+	// join row. When present, Returning reads [deletedRow, source1, ...].
+	ReturningSources []PathExpr
 	// Params is the number of '?' placeholders.
 	Params int
 	// Pos is the byte offset of the table name.

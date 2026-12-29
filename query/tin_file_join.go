@@ -215,6 +215,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 	memoryBytes int64,
 ) error {
 	in.reset()
+	in.build.sem = j.sem
 	in.numCols = len(j.innerCols)
 	in.innerColPos = resize(in.innerColPos, len(p.valuePaths))
 	for i := range in.innerColPos {
@@ -294,6 +295,7 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 			}
 		}
 	}
+	in.build.sem = j.sem
 	return in.build.index()
 }
 
@@ -479,7 +481,7 @@ func (in *fileTinJoinInner) checkSQLOuterDomain(
 	cell scalar,
 	j *planJoin,
 ) error {
-	if !strictSQLJoinOrigin(j.origin) || cell.kind == kindNull || in.sqlInnerKinds == 0 {
+	if !strictSQLJoinOrigin(j.origin) || j.sem == semanticJSONB || cell.kind == kindNull || in.sqlInnerKinds == 0 {
 		return nil
 	}
 	leftBit := uint8(1 << uint(cell.kind-1))

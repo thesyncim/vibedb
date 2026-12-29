@@ -106,7 +106,7 @@ func (p *plan) compileMaskGroupAgg(
 	coveredEq []string,
 ) (maskGroupAggPlan, bool) {
 	var out maskGroupAggPlan
-	if !p.grouped || p.singleRow ||
+	if !p.grouped || p.singleRow || len(p.groupOrders) != 0 ||
 		len(p.groupCols) == 0 || len(p.groupCols) > maskGroupMaxKeys {
 		return out, false
 	}

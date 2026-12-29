@@ -26,6 +26,7 @@ type statementScalarCaseArm struct {
 
 type statementScalarCase struct {
 	simple      bool
+	sem         semanticOrder
 	selector    statementScalarRange
 	selectorDom scalarCaseDomain
 	selectorPos int
@@ -66,6 +67,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		program.selectorDom = r.nodeDomain(program.selector.root)
 		program.selectorPos = expr.Left.Pos
+		program.sem = r.nodeSemanticOrder(program.selector.root)
 	}
 	simpleSelector, simpleSelectorStatic := staticScalarCaseValue(expr.Left)
 
@@ -100,6 +102,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 			match, matchStatic := staticScalarCaseValue(authored.Match)
 			reachable := !simpleTerminated
 			staticMatch := simpleSelectorStatic && matchStatic &&
+				program.sem == semanticDefault &&
 				simpleSelector.kind != kindNull && match.kind != kindNull &&
 				compareScalar(simpleSelector, match) == 0
 			if simpleSelectorStatic && matchStatic && !staticMatch {
@@ -119,10 +122,14 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 			arm.matchPos = authored.Match.Pos
 			merged, ok := unifyCaseDomain(simpleDomain, arm.matchDom)
 			if !ok {
-				return 0, sqlast.NewFeatureNotSupportedError(
-					s.text, authored.Match.Pos,
-					"simple CASE selector and WHEN value have irreconcilable static SQL types",
-				)
+				if program.sem == semanticJSONB {
+					merged, ok = caseDomainJSON, true
+				} else {
+					return 0, sqlast.NewFeatureNotSupportedError(
+						s.text, authored.Match.Pos,
+						"simple CASE selector and WHEN value have irreconcilable static SQL types",
+					)
+				}
 			}
 			simpleDomain = merged
 			if !reachable {
@@ -558,10 +565,11 @@ func (r *statementScalar) compilePredicateShared(
 			return true, err
 		}
 		node.left, node.right = left, right
+		node.sem = mergeSemanticOrder(r.nodeSemanticOrder(left), r.nodeSemanticOrder(right))
 		if inCase {
 			node.end = int32(len(r.nodes))
 			node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
-			if caseDomainsConflict(node.leftDom, node.rightDom) {
+			if node.sem != semanticJSONB && caseDomainsConflict(node.leftDom, node.rightDom) {
 				return true, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "searched CASE comparison has irreconcilable static SQL types")
 			}
 		}
@@ -661,8 +669,9 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			return 0, err
 		}
 		node.end = int32(len(r.nodes))
+		node.sem = mergeSemanticOrder(r.nodeSemanticOrder(node.left), r.nodeSemanticOrder(node.right))
 		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
-		if caseDomainsConflict(node.leftDom, node.rightDom) {
+		if node.sem != semanticJSONB && caseDomainsConflict(node.leftDom, node.rightDom) {
 			return 0, sqlast.NewFeatureNotSupportedError(
 				s.text, expr.Pos, "searched CASE comparison has irreconcilable static SQL types",
 			)
@@ -684,10 +693,11 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			return 0, err
 		}
 		node.left = left
+		node.sem = r.nodeSemanticOrder(left)
 		node.leftDom = r.nodeDomain(left)
 		for i := range expr.List {
 			item := r.compileCaseOperand(expr.List[i])
-			if caseDomainsConflict(node.leftDom, r.nodeDomain(item)) {
+			if node.sem != semanticJSONB && caseDomainsConflict(node.leftDom, r.nodeDomain(item)) {
 				return 0, sqlast.NewFeatureNotSupportedError(
 					s.text, expr.Pos, "IN comparison has irreconcilable static SQL types",
 				)
@@ -706,9 +716,10 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		low := r.compileCaseOperand(expr.List[0])
 		high := r.compileCaseOperand(expr.List[1])
 		node.left = left
+		node.sem = r.nodeSemanticOrder(left)
 		node.leftDom = r.nodeDomain(left)
-		if caseDomainsConflict(node.leftDom, r.nodeDomain(low)) ||
-			caseDomainsConflict(node.leftDom, r.nodeDomain(high)) {
+		if node.sem != semanticJSONB && (caseDomainsConflict(node.leftDom, r.nodeDomain(low)) ||
+			caseDomainsConflict(node.leftDom, r.nodeDomain(high))) {
 			return 0, sqlast.NewFeatureNotSupportedError(
 				s.text, expr.Pos, "BETWEEN comparison has irreconcilable static SQL types",
 			)

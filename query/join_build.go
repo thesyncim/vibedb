@@ -105,6 +105,8 @@ type joinBuild struct {
 	// (kindNumber && isInt), letting index/probe bypass compareScalar and
 	// hashJoinValue kind switches. Uses existing tail padding (0 bytes added).
 	allInt64 bool
+	// sem selects PostgreSQL semantic equality/hashing for INTERVAL, JSONB, TIMETZ.
+	sem semanticOrder
 	// packedLocs reports that every row's Chunk fits in 24 bits so
 	// int64Entries[i].buildLoc encodes the complete store.Location inline.
 	packedLocs bool
@@ -184,14 +186,14 @@ func (b *joinBuild) index() error {
 	fillSlice(b.buckets, relationJoinEmpty)
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
-	useBloom := !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
+	useBloom := b.sem == semanticDefault && !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
 	if useBloom {
 		b.bloomHashes = resize(b.bloomHashes, len(b.values))
 	} else {
 		b.bloom.disable()
 		b.bloomHashes = b.bloomHashes[:0]
 	}
-	if b.allInt64 {
+	if b.allInt64 && b.sem == semanticDefault {
 		n := len(b.values)
 		b.int64Keys = resize(b.int64Keys, n)
 		b.int64Entries = resize(b.int64Entries, n)
@@ -226,7 +228,7 @@ func (b *joinBuild) index() error {
 		b.int64Entries = b.int64Entries[:0]
 		b.packedLocs = false
 		for i := len(b.values) - 1; i >= 0; i-- {
-			h := hashJoinValue(b.seed, b.values[i])
+			h := hashSemanticValue(b.seed, b.sem, b.values[i])
 			if useBloom {
 				b.bloomHashes[i] = h
 			}
@@ -306,7 +308,7 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 		return dst, 0, false
 	}
 	found := 0
-	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
+	if b.allInt64 && b.sem == semanticDefault && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
 		entries := b.int64Entries
 		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; {
@@ -322,8 +324,14 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 		}
 		return dst, found, false
 	}
-	for i := b.buckets[uint32(hashJoinValue(b.seed, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		if matchJoinScalar(&b.values[i], cell) {
+	for i := b.buckets[uint32(hashSemanticValue(b.seed, b.sem, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
+		matched := false
+		if b.sem != semanticDefault {
+			matched = compareSemantic(b.sem, b.values[i], cell) == 0
+		} else {
+			matched = matchJoinScalar(&b.values[i], cell)
+		}
+		if matched {
 			if limit >= 0 && len(dst) >= limit {
 				return dst, found, true
 			}

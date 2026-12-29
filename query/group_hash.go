@@ -256,12 +256,20 @@ func (p *plan) seedInternerFromGroups(
 		scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
 		var upper int64
 		for i := range scalars {
-			upper = saturatedBytes(upper, scalarGroupKeyUpperBound(scalars[i]))
+			if p.groupOrder(i) != semanticDefault {
+				upper = saturatedBytes(upper, semanticGroupKeyBytes(p.groupOrder(i), scalars[i]))
+			} else {
+				upper = saturatedBytes(upper, scalarGroupKeyUpperBound(scalars[i]))
+			}
 		}
 		if budget.canAdmitGroupKeyScratch(upper) {
 			kb := w.groupKey[:0]
 			for i := range scalars {
-				kb = appendGroupKey(kb, scalars[i])
+				if sem := p.groupOrder(i); sem != semanticDefault {
+					kb = appendSemanticGroupKey(kb, sem, scalars[i])
+				} else {
+					kb = appendGroupKey(kb, scalars[i])
+				}
 			}
 			w.groupKey = kb
 			if err := budget.admitGroupKeyScratch(int64(len(kb))); err != nil {
@@ -270,14 +278,22 @@ func (p *plan) seedInternerFromGroups(
 		} else {
 			var exact int64
 			for i := range scalars {
-				exact = saturatedBytes(exact, scalarGroupKeyBytes(scalars[i]))
+				if sem := p.groupOrder(i); sem != semanticDefault {
+					exact = saturatedBytes(exact, semanticGroupKeyBytes(sem, scalars[i]))
+				} else {
+					exact = saturatedBytes(exact, scalarGroupKeyBytes(scalars[i]))
+				}
 			}
 			if err := budget.admitGroupKeyScratch(exact); err != nil {
 				return err
 			}
 			kb := w.groupKey[:0]
 			for i := range scalars {
-				kb = appendGroupKey(kb, scalars[i])
+				if sem := p.groupOrder(i); sem != semanticDefault {
+					kb = appendSemanticGroupKey(kb, sem, scalars[i])
+				} else {
+					kb = appendGroupKey(kb, scalars[i])
+				}
 			}
 			w.groupKey = kb
 		}
@@ -368,11 +384,13 @@ func (p *plan) groupSingleColumn(
 		firstRow = selected[start]
 	}
 	firstVal := col[firstRow]
-	if firstVal.kind == kindNumber && firstVal.isInt {
-		return p.groupSingleInt64(ctx, col, selected, dense, rowCount, start, groupCount, nullGID, gs, accStride, w)
-	}
-	if firstVal.kind == kindString {
-		return p.groupSingleString(ctx, col, selected, dense, rowCount, start, groupCount, nullGID, gs, accStride, w)
+	if len(p.groupOrders) == 0 {
+		if firstVal.kind == kindNumber && firstVal.isInt {
+			return p.groupSingleInt64(ctx, col, selected, dense, rowCount, start, groupCount, nullGID, gs, accStride, w)
+		}
+		if firstVal.kind == kindString {
+			return p.groupSingleString(ctx, col, selected, dense, rowCount, start, groupCount, nullGID, gs, accStride, w)
+		}
 	}
 	if groupCount > 0 {
 		if err := p.seedInternerFromGroups(gs, groupCount, 1, true, w); err != nil {
@@ -544,6 +562,9 @@ func (p *plan) groupMultiInt64OrGeneral(
 	scalarStride, accStride int,
 	w *Workspace,
 ) (int, error) {
+	if len(p.groupOrders) != 0 {
+		return p.groupGeneralFrom(ctx, selected, dense, rowCount, 0, 0, gs, scalarStride, accStride, w)
+	}
 	var cols [4][]scalar
 	for j := 0; j < scalarStride; j++ {
 		cols[j] = ctx.values[p.groupCols[j]]

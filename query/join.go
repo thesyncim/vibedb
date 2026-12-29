@@ -92,6 +92,7 @@ type Join struct {
 	// domain proof for SQL-created joins, preserving the pre-existing one-byte
 	// layout on 32-bit targets as well as native builds.
 	origin joinOrigin
+	sem    semanticOrder
 }
 
 type joinOrigin uint8
@@ -236,6 +237,7 @@ type planJoin struct {
 	// membership/lookup binding. The inner side is still evaluated once.
 	anti   bool
 	origin joinOrigin
+	sem    semanticOrder
 	// innerCols are the value-column indexes this clause's table fills,
 	// in the shared column space. They are extracted after the pairs exist,
 	// addressed by the joined row of each pair.
@@ -277,7 +279,7 @@ func (c *compiler) compileJoins(q *Query, p *plan, values *pathRegistry) ([]*com
 			}
 			node := c.nodes.one()
 			*node = compiledPredicate{
-				kind: kind, col: compiled.outerPath, op: Eq, slot: compiled.slot,
+				kind: kind, sem: compiled.sem, col: compiled.outerPath, op: Eq, slot: compiled.slot,
 			}
 			if kind == predSQLInBound || kind == predSQLAntiBound {
 				node.lit.ival = int64(bareJoinOrigin(compiled.origin))
@@ -455,6 +457,7 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 		left:       j.left,
 		anti:       j.anti,
 		origin:     j.origin,
+		sem:        j.sem,
 		inner:      ip,
 		outerPath:  outer,
 		innerPath:  innerPath,

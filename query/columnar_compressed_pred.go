@@ -543,6 +543,10 @@ func extractCompressedPredicates(
 		if n == nil || alwaysFalse {
 			return
 		}
+		if n.sem != semanticDefault {
+			hasUnhandled = true
+			return
+		}
 		switch n.kind {
 		case predAnd:
 			for _, kid := range n.kids {

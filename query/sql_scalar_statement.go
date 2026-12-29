@@ -130,6 +130,7 @@ type statementScalarDependencySpec struct {
 type statementScalarPredicate struct {
 	kind        sqlast.ExprKind
 	op          sqlast.CmpOp
+	sem         semanticOrder
 	left        int32
 	right       int32
 	kids        []int32
@@ -158,6 +159,7 @@ type statementScalarOrder struct {
 	root  int32
 	desc  bool
 	nulls sqlast.WindowNullOrder
+	sem   semanticOrder
 }
 
 type statementScalarOrderRow struct {
@@ -275,7 +277,7 @@ func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 		r.ordered.columnarGroupOrderPlan = nil
 	}
 	if s == nil || p == nil || !p.grouped || len(p.groupCols) == 0 || p.hasLimit ||
-		s.tree == nil || s.tree.Distinct ||
+		s.tree == nil || s.tree.Distinct || s.tree.FetchWithTies() ||
 		r == nil || r.ordered == nil ||
 		r.cardinality || r.groupedCardinality ||
 		r.predicateNodes != 0 || len(r.predRoots) != 0 || r.scoreSlot >= 0 ||
@@ -350,6 +352,9 @@ func selectHasScalar(tree *sqlast.SelectStmt) bool {
 func selectNeedsPostScalarOrder(tree *sqlast.SelectStmt) bool {
 	if tree == nil || selectHasWindows(tree) {
 		return false
+	}
+	if tree.FetchWithTies() {
+		return true
 	}
 	if exprHasScalar(tree.Having) {
 		return true
@@ -532,6 +537,7 @@ func (s *Statement) prepareScalar(preserveUnknownOutput bool) error {
 			}
 			runtime.ordered.order = append(runtime.ordered.order, statementScalarOrder{
 				start: start, end: end, root: root, desc: term.Desc, nulls: term.Nulls,
+				sem: runtime.nodeSemanticOrder(root),
 			})
 		}
 	}
