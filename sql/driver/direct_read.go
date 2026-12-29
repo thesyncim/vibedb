@@ -51,6 +51,8 @@ type directRead struct {
 	rows    int64
 	oids    []int32
 	formats []int16
+
+	col *directColumnarCache // non-nil for USING columnar (VCSB) tables
 }
 
 // directBound is one side of a range of keys.
@@ -82,26 +84,45 @@ func writeDirectInt64TextAt(buf []byte, pos int, v int64) int {
 	out := buf[pos:]
 	if uint64(v) < 10000 {
 		if v < 10 {
-			out[0], out[1], out[2], out[3], out[4] = 0, 0, 0, 1, byte('0'+v)
+			binary.BigEndian.PutUint32(out[0:4], 1)
+			out[4] = byte('0' + v)
 			return pos + 5
 		}
 		if v < 100 {
 			r := v * 2
-			out[0], out[1], out[2], out[3] = 0, 0, 0, 2
+			binary.BigEndian.PutUint32(out[0:4], 2)
 			out[4], out[5] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			return pos + 6
 		}
-		q := v / 100
-		r := (v - q*100) * 2
+		q := (uint32(v) * 5243) >> 19
+		r := (uint32(v) - q*100) * 2
 		if q < 10 {
-			out[0], out[1], out[2], out[3] = 0, 0, 0, 3
+			binary.BigEndian.PutUint32(out[0:4], 3)
 			out[4], out[5], out[6] = byte('0'+q), fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			return pos + 7
 		}
 		p := q * 2
-		out[0], out[1], out[2], out[3] = 0, 0, 0, 4
+		binary.BigEndian.PutUint32(out[0:4], 4)
 		out[4], out[5], out[6], out[7] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 		return pos + 8
+	}
+	if uint64(v) < 1_000_000 {
+		hi := (uint64(v) * 429497) >> 32
+		lo := uint32(uint64(v) - hi*10000)
+		q := (lo * 5243) >> 19
+		r := (lo - q*100) * 2
+		p := q * 2
+		if hi < 10 {
+			binary.BigEndian.PutUint32(out[0:4], 5)
+			out[4] = byte('0' + hi)
+			out[5], out[6], out[7], out[8] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+			return pos + 9
+		}
+		hp := hi * 2
+		binary.BigEndian.PutUint32(out[0:4], 6)
+		out[4], out[5] = fastconv.DigitPairs[hp], fastconv.DigitPairs[hp+1]
+		out[6], out[7], out[8], out[9] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+		return pos + 10
 	}
 	u, sign := uint64(v), 0
 	if v < 0 {
@@ -113,7 +134,7 @@ func writeDirectInt64TextAt(buf []byte, pos int, v int64) int {
 	}
 	n = max(n, 1) + sign
 	digits := out[4 : 4+n]
-	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(n)
+	binary.BigEndian.PutUint32(out[0:4], uint32(n))
 	if sign != 0 {
 		digits[0] = '-'
 	}
@@ -162,7 +183,11 @@ func (s *stmt) directRead() *directRead {
 
 func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 	meta, sel := t.meta, s.tree.Select
-	if t.collection == nil || meta == nil || meta.Schema == nil || meta.Columnar || meta.isMaterializedView() ||
+	if meta != nil && meta.Columnar {
+		d.planColumnar(s, t, prev)
+		return
+	}
+	if t.collection == nil || meta == nil || meta.Schema == nil || meta.isMaterializedView() ||
 		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 {
 		return
 	}
@@ -333,6 +358,12 @@ func directColumn(path *sqlast.PathExpr) (string, bool) {
 // append adds the row of the key, or those of the range, to dst as a DataRow. ok is false, and dst as
 // it was, when the executor must answer.
 func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
+	if d.col != nil {
+		if d.bounds != nil {
+			return d.appendColumnarRange(dst, oids, formats, params, paramCount)
+		}
+		return d.appendColumnarPoint(dst, oids, formats, params, paramCount)
+	}
 	if d.bounds != nil {
 		return d.appendRange(dst, oids, formats, params, paramCount)
 	}
@@ -453,17 +484,13 @@ func (d *directRead) integer(o sqlast.Operand, params [2]int64, paramCount int) 
 	return extractVRS1Int64OperandRaw(o, params, paramCount)
 }
 
-// appendRange is append for a range of keys.
-func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
-	if len(oids) != len(d.cols) {
-		return dst, 0, false
-	}
-	low, high, limit := int64(math.MinInt64), int64(math.MaxInt64), int64(-1)
-	empty := false
+// resolveBounds evaluates the planned PK range bounds and LIMIT.
+func (d *directRead) resolveBounds(params [2]int64, paramCount int) (low, high, limit int64, empty, ok bool) {
+	low, high, limit = math.MinInt64, math.MaxInt64, -1
 	for i := range d.bounds {
-		n, ok := d.integer(d.bounds[i].value, params, paramCount)
-		if !ok {
-			return dst, 0, false
+		n, valid := d.integer(d.bounds[i].value, params, paramCount)
+		if !valid {
+			return 0, 0, 0, false, false
 		}
 		switch d.bounds[i].op {
 		case sqlast.OpGt:
@@ -479,13 +506,26 @@ func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, para
 		case sqlast.OpLe:
 			high = min(high, n)
 		default:
-			return dst, 0, false
+			return 0, 0, 0, false, false
 		}
 	}
 	if d.limit != nil {
-		if limit, ok = d.integer(*d.limit, params, paramCount); !ok || limit < 0 {
-			return dst, 0, false
+		var valid bool
+		if limit, valid = d.integer(*d.limit, params, paramCount); !valid || limit < 0 {
+			return 0, 0, 0, false, false
 		}
+	}
+	return low, high, limit, empty, true
+}
+
+// appendRange is append for a range of keys.
+func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
+	if len(oids) != len(d.cols) {
+		return dst, 0, false
+	}
+	low, high, limit, empty, ok := d.resolveBounds(params, paramCount)
+	if !ok {
+		return dst, 0, false
 	}
 	if empty || low > high || limit == 0 {
 		return dst, 0, true

@@ -107,6 +107,7 @@ type CompressedExecScratch struct {
 	parArena    []byte
 	parOffs     []uint64
 	parRows     []int
+	topKCache   *columnarTopKCache
 }
 
 func (sc *CompressedExecScratch) ensureDecodeBatch() *columnbatch.Batch {
@@ -125,6 +126,7 @@ func (sc *CompressedExecScratch) Release() {
 		columnbatch.PutBatch(sc.decodeBatch)
 		sc.decodeBatch = nil
 	}
+	sc.topKCache = nil
 }
 
 func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (skip bool, viaVTT1 bool) {
