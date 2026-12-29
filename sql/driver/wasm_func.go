@@ -63,6 +63,47 @@ type WASMModule interface {
 	Close(ctx context.Context) error
 }
 
+// WASMOpSpec describes one operation declared in a self-describing VDBX
+// Extension ABI v1 WebAssembly module.
+type WASMOpSpec struct {
+	Name       string
+	Kind       string // "scalar", "aggregate", or "table"
+	Strict     bool
+	ParamTypes []string // canonical SQL types: BIGINT, DOUBLE, REAL, BOOLEAN, TEXT, BYTEA, JSONB, VECTOR
+	ResultType string   // canonical SQL return type (empty when the op has no result)
+}
+
+// WASMExtensionModule is optionally implemented by a WASMModule backed by a
+// self-describing VDBX Extension ABI v1 module. Existing classic/mock
+// WASMModule implementations do not need to implement this interface.
+type WASMExtensionModule interface {
+	WASMModule
+	HasExtensionOp(symbol string) bool
+	ExtensionOp(symbol string) (WASMOpSpec, bool)
+	NewOpRunner(ctx context.Context, symbol string, cfg WASMRuntimeConfig) (WASMOpRunner, error)
+}
+
+// WASMOpRunner executes one named operation from a self-describing VDBX
+// Extension ABI v1 module.
+type WASMOpRunner interface {
+	// Call invokes the operation on a single row of SQL arguments and appends
+	// its canonical ext.Kind payload into dst, returning (out, kind, isNull, err).
+	Call(ctx context.Context, args []ext.Arg, dst []byte) (out []byte, kind ext.Kind, isNull bool, err error)
+	Close()
+}
+
+// WASMOpBatchRunner is optionally implemented by a WASMOpRunner whose guest
+// operation supports zero-allocation vectorized columnar batch execution.
+type WASMOpBatchRunner interface {
+	WASMOpRunner
+	EvalI64(ctx context.Context, in, dst []int64) error
+	EvalF64(ctx context.Context, in, dst []float64) error
+	EvalF32(ctx context.Context, in, dst []float32) error
+	EvalI64Binary(ctx context.Context, a, b, dst []int64) error
+	EvalBytes(ctx context.Context, inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error)
+	EvalBytesToBool(ctx context.Context, inData []byte, inOffsets []uint32, dst []bool) error
+}
+
 // WASMBatchRunner executes VibeDB columnar batch ABI kernels.
 type WASMBatchRunner interface {
 	HasExport(symbol string) bool
@@ -301,6 +342,8 @@ var wasmScalarScratchPool = memlife.NewPool[wasmScalarScratch](func() *wasmScala
 type compiledWASMFunc struct {
 	meta       persistedWASMFunc
 	mod        WASMModule
+	op         WASMOpRunner
+	opBatch    WASMOpBatchRunner
 	scalar     WASMScalarRunner
 	runner     WASMBatchRunner
 	batchKind  string // "i64", "f64", "f32", "i64_binary", "bytes", "f32_dot", "f32_cosine", "f32_l2", or ""
@@ -331,7 +374,9 @@ func (f *compiledWASMFunc) Close() {
 	if f == nil {
 		return
 	}
-	if f.runner != nil {
+	if f.op != nil {
+		f.op.Close()
+	} else if f.runner != nil {
 		f.runner.Close()
 	} else if f.scalar != nil {
 		f.scalar.Close()
@@ -342,22 +387,37 @@ func (f *compiledWASMFunc) Close() {
 }
 
 func (f *compiledWASMFunc) EvalI64Batch(in []int64, dst []int64) error {
+	if f.opBatch != nil {
+		return f.opBatch.EvalI64(backgroundContext, in, dst)
+	}
 	return f.runner.EvalI64Batch(backgroundContext, in, dst)
 }
 
 func (f *compiledWASMFunc) EvalF64Batch(in []float64, dst []float64) error {
+	if f.opBatch != nil {
+		return f.opBatch.EvalF64(backgroundContext, in, dst)
+	}
 	return f.runner.EvalF64Batch(backgroundContext, in, dst)
 }
 
 func (f *compiledWASMFunc) EvalF32Batch(in []float32, dst []float32) error {
+	if f.opBatch != nil {
+		return f.opBatch.EvalF32(backgroundContext, in, dst)
+	}
 	return f.runner.EvalF32Batch(backgroundContext, in, dst)
 }
 
 func (f *compiledWASMFunc) EvalI64BinaryBatch(a, b, dst []int64) error {
+	if f.opBatch != nil {
+		return f.opBatch.EvalI64Binary(backgroundContext, a, b, dst)
+	}
 	return f.runner.EvalI64BinaryBatch(backgroundContext, a, b, dst)
 }
 
 func (f *compiledWASMFunc) EvalBytesBatch(inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
+	if f.opBatch != nil {
+		return f.opBatch.EvalBytes(backgroundContext, inData, inOffsets, dstData, dstOffsets)
+	}
 	return f.runner.EvalBytesBatch(backgroundContext, inData, inOffsets, dstData, dstOffsets)
 }
 
@@ -371,6 +431,70 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 				return dst, f.retExtKind, true, nil
 			}
 		}
+	}
+
+	// Self-describing VDBX Extension ABI v1 operation.
+	if f.op != nil {
+		if f.opBatch != nil && f.batchKind != "" && f.batchKind != "bytes" {
+			sc := wasmScalarScratchPool.Get()
+			defer wasmScalarScratchPool.Put(sc)
+
+			switch f.batchKind {
+			case "i64":
+				v, err := wasmArgToI64(args[0])
+				if err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				sc.i64InA[0] = v
+				if err := f.opBatch.EvalI64(backgroundContext, sc.i64InA[:], sc.i64Out[:]); err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
+
+			case "i64_binary":
+				a, err := wasmArgToI64(args[0])
+				if err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				b, err := wasmArgToI64(args[1])
+				if err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				sc.i64InA[0] = a
+				sc.i64InB[0] = b
+				if err := f.opBatch.EvalI64Binary(backgroundContext, sc.i64InA[:], sc.i64InB[:], sc.i64Out[:]); err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				return ext.AppendInt64(dst, sc.i64Out[0]), ext.KindInt64, false, nil
+
+			case "f64":
+				v, err := wasmArgToF64(args[0])
+				if err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				sc.f64In[0] = v
+				if err := f.opBatch.EvalF64(backgroundContext, sc.f64In[:], sc.f64Out[:]); err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				return ext.AppendFloat64(dst, sc.f64Out[0]), ext.KindFloat64, false, nil
+
+			case "f32":
+				v, err := wasmArgToF64(args[0])
+				if err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				sc.f32In[0] = float32(v)
+				if err := f.opBatch.EvalF32(backgroundContext, sc.f32In[:], sc.f32Out[:]); err != nil {
+					return dst, ext.KindNull, false, err
+				}
+				return ext.AppendFloat64(dst, float64(sc.f32Out[0])), ext.KindFloat64, false, nil
+			}
+		}
+		out, kind, isNull, err := f.op.Call(backgroundContext, args, dst)
+		if err != nil {
+			return dst, ext.KindNull, false, err
+		}
+		return out, kind, isNull, nil
 	}
 
 	// Batch-backed kernel executed in 1-element scalar mode (0 B/op, 0 allocs/op).
