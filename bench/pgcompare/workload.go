@@ -7,8 +7,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/thesyncim/vibedb/pgwire"
 )
 
 // Config controls dataset size and timed iteration counts for RunComparison.
@@ -696,7 +694,7 @@ func seedData(c *PGClient, cfg Config) error {
 }
 
 // RunVDB1Benchmarks benchmarks VibeDB's native VDB1 binary wire protocol
-// (pgwire.BinaryClient) over AF_UNIX across cfg.Conns parallel connections.
+// (BinaryClient) over AF_UNIX across cfg.Conns parallel connections.
 func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config) ([]Metric, error) {
 	if cfg.Conns <= 0 || cfg.ConcOps <= 0 {
 		return nil, nil
@@ -711,7 +709,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 		return nil, fmt.Errorf("%s vdb1: items=%d must be >= conns=%d", engine, cfg.Items, conns)
 	}
 
-	clients := make([]*pgwire.BinaryClient, conns)
+	clients := make([]*BinaryClient, conns)
 	selIDs := make([]uint32, conns)
 	updIDs := make([]uint32, conns)
 	insIDs := make([]uint32, conns)
@@ -724,7 +722,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 	}()
 	var warmDst [512]byte
 	for i := range conns {
-		c, err := pgwire.DialBinary(network, target, user, database)
+		c, err := DialBinary(network, target, user, database)
 		if err != nil {
 			return nil, fmt.Errorf("%s vdb1 dial worker %d: %w", engine, i, err)
 		}
@@ -750,7 +748,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 	}
 
 	workerOps, workerStart := splitWorkerOps(totalOps, conns)
-	runParallel := func(name string, fn func(w int, c *pgwire.BinaryClient, n, off int) error) (Metric, error) {
+	runParallel := func(name string, fn func(w int, c *BinaryClient, n, off int) error) (Metric, error) {
 		return runParallelBench(engine, name, conns, totalOps, workerOps, workerStart, func(w, n, off int) error {
 			return fn(w, clients[w], n, off)
 		})
@@ -760,7 +758,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 	chunkSize := cfg.Items / conns
 
 	selName := fmt.Sprintf("VDB1 (%dc, AF_UNIX): Concurrent Point SELECT (id=$1)", conns)
-	m, err := runParallel(selName, func(w int, c *pgwire.BinaryClient, n, off int) error {
+	m, err := runParallel(selName, func(w int, c *BinaryClient, n, off int) error {
 		dst := make([]byte, 0, 512)
 		sid := selIDs[w]
 		for i := range n {
@@ -778,7 +776,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 	metrics = append(metrics, m)
 
 	updName := fmt.Sprintf("VDB1 (%dc, AF_UNIX): Concurrent Durable UPDATE (autocommit)", conns)
-	m, err = runParallel(updName, func(w int, c *pgwire.BinaryClient, n, _ int) error {
+	m, err = runParallel(updName, func(w int, c *BinaryClient, n, _ int) error {
 		dst := make([]byte, 0, 64)
 		uid := updIDs[w]
 		for i := range n {
@@ -797,7 +795,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 
 	if cfg.Pipe > 0 {
 		selPipeName := fmt.Sprintf("VDB1 (%dc, pipe=%d): Pipelined Point SELECT (id=$1)", conns, cfg.Pipe)
-		m, err = runParallel(selPipeName, func(w int, c *pgwire.BinaryClient, n, off int) error {
+		m, err = runParallel(selPipeName, func(w int, c *BinaryClient, n, off int) error {
 			ids := make([]int64, 0, cfg.Pipe)
 			dst := make([]byte, 0, cfg.Pipe*256)
 			sid := selIDs[w]
@@ -825,7 +823,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 		metrics = append(metrics, m)
 
 		updPipeName := fmt.Sprintf("VDB1 (%dc, pipe=%d): Pipelined Durable UPDATE (autocommit)", conns, cfg.Pipe)
-		m, err = runParallel(updPipeName, func(w int, c *pgwire.BinaryClient, n, _ int) error {
+		m, err = runParallel(updPipeName, func(w int, c *BinaryClient, n, _ int) error {
 			ids := make([]int64, 0, cfg.Pipe)
 			dst := make([]byte, 0, cfg.Pipe*16)
 			uid := updIDs[w]
@@ -852,9 +850,9 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 		for i, d := range ftsDocs {
 			docBytes[i] = []byte(d)
 		}
-		m, err = runParallel(insPipeName, func(w int, c *pgwire.BinaryClient, n, off int) error {
-			rowBuf := make([][]pgwire.BinaryInsertArg, cfg.Pipe)
-			argBacking := make([]pgwire.BinaryInsertArg, cfg.Pipe*4)
+		m, err = runParallel(insPipeName, func(w int, c *BinaryClient, n, off int) error {
+			rowBuf := make([][]BinaryInsertArg, cfg.Pipe)
+			argBacking := make([]BinaryInsertArg, cfg.Pipe*4)
 			for i := range cfg.Pipe {
 				rowBuf[i] = argBacking[i*4 : (i+1)*4]
 			}
@@ -868,10 +866,10 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 					grp := int64((seq % cfg.Groups) + 1)
 					val := int64(seq * 7)
 					doc := docBytes[seq%len(docBytes)]
-					rowBuf[j][0] = pgwire.BinaryInsertArg{IntVal: id}
-					rowBuf[j][1] = pgwire.BinaryInsertArg{IntVal: grp}
-					rowBuf[j][2] = pgwire.BinaryInsertArg{IntVal: val}
-					rowBuf[j][3] = pgwire.BinaryInsertArg{TextVal: doc, IsText: true}
+					rowBuf[j][0] = BinaryInsertArg{IntVal: id}
+					rowBuf[j][1] = BinaryInsertArg{IntVal: grp}
+					rowBuf[j][2] = BinaryInsertArg{IntVal: val}
+					rowBuf[j][3] = BinaryInsertArg{TextVal: doc, IsText: true}
 				}
 				if _, err := c.ExecTypedInsertPipeline(iid, rowBuf[:batchLen]); err != nil {
 					return err

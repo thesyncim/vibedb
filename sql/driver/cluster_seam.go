@@ -219,41 +219,36 @@ func (h catalogHost) EnsureObjectMaps() {
 	h.c.ensureObjectMaps()
 }
 
-func (c *catalogFile) clusterExtensionRaw(key string) json.RawMessage {
+func (c *catalogFile) clusterExtSlot(key string) *json.RawMessage {
 	if c == nil {
 		return nil
 	}
 	switch key {
 	case clusterExtShardStore:
-		return c.shardStoreRaw
+		return &c.shardStoreRaw
 	case clusterExtShardStoreFence:
-		return c.shardStoreFenceRaw
+		return &c.shardStoreFenceRaw
 	case clusterExtReplicatedShardStore:
-		return c.replicatedShardStoreRaw
+		return &c.replicatedShardStoreRaw
 	case clusterExtReplicatedApply:
-		return c.replicatedApplyRaw
+		return &c.replicatedApplyRaw
 	case clusterExtReplicatedChildApply:
-		return c.replicatedChildApplyRaw
+		return &c.replicatedChildApplyRaw
 	default:
 		return nil
 	}
 }
 
-func (c *catalogFile) setClusterExtensionRaw(key string, raw json.RawMessage) {
-	if c == nil {
-		return
+func (c *catalogFile) clusterExtensionRaw(key string) json.RawMessage {
+	if slot := c.clusterExtSlot(key); slot != nil {
+		return *slot
 	}
-	switch key {
-	case clusterExtShardStore:
-		c.shardStoreRaw = raw
-	case clusterExtShardStoreFence:
-		c.shardStoreFenceRaw = raw
-	case clusterExtReplicatedShardStore:
-		c.replicatedShardStoreRaw = raw
-	case clusterExtReplicatedApply:
-		c.replicatedApplyRaw = raw
-	case clusterExtReplicatedChildApply:
-		c.replicatedChildApplyRaw = raw
+	return nil
+}
+
+func (c *catalogFile) setClusterExtensionRaw(key string, raw json.RawMessage) {
+	if slot := c.clusterExtSlot(key); slot != nil {
+		*slot = raw
 	}
 }
 
@@ -291,195 +286,116 @@ func (c *catalogFile) hasReplicatedChildApply() bool {
 // instead of silently treating the slot as absent.
 var malformedClusterExtSentinel = json.RawMessage(`{invalid}`)
 
+func decodeClusterExt[Wire, Out any](raw json.RawMessage, convert func(Wire) Out) (*Out, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded Wire
+	if err := vibejson.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	v := convert(decoded)
+	return &v, nil
+}
+
+func decodeClusterExtOrNil[Out any](fn func() (*Out, error)) *Out {
+	v, err := fn()
+	if err != nil {
+		return nil
+	}
+	return v
+}
+
+func encodeClusterExt[In, Wire any](c *catalogFile, slot *json.RawMessage, v *In, valid func(*In) bool, convert func(In) Wire) {
+	if c == nil {
+		return
+	}
+	if v == nil {
+		*slot = nil
+		return
+	}
+	if valid != nil && !valid(v) {
+		*slot = malformedClusterExtSentinel
+		return
+	}
+	encoded := convert(*v)
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		*slot = malformedClusterExtSentinel
+		return
+	}
+	*slot = raw
+}
+
 // Unexported catalogFile seam accessors backed exclusively by the five opaque
 // json.RawMessage extension slots on catalogFile.
 func (c *catalogFile) getShardStoreErr() (*ShardStoreIdentity, error) {
-	if c == nil || len(c.shardStoreRaw) == 0 {
+	if c == nil {
 		return nil, nil
 	}
-	var decoded shardStoreIdentityVibe
-	if err := vibejson.Unmarshal(c.shardStoreRaw, &decoded); err != nil {
-		return nil, err
-	}
-	v := ShardStoreIdentity(decoded)
-	return &v, nil
+	return decodeClusterExt(c.shardStoreRaw, func(d shardStoreIdentityVibe) ShardStoreIdentity { return ShardStoreIdentity(d) })
 }
-
 func (c *catalogFile) getShardStore() *ShardStoreIdentity {
-	v, err := c.getShardStoreErr()
-	if err != nil {
-		return nil
-	}
-	return v
+	return decodeClusterExtOrNil(c.getShardStoreErr)
 }
-
 func (c *catalogFile) setShardStore(v *ShardStoreIdentity) {
-	if c == nil {
-		return
-	}
-	if v == nil {
-		c.shardStoreRaw = nil
-		return
-	}
-	encoded := shardStoreIdentityVibe(*v)
-	raw, err := vibejson.Marshal(&encoded)
-	if err != nil {
-		c.shardStoreRaw = malformedClusterExtSentinel
-		return
-	}
-	c.shardStoreRaw = raw
+	encodeClusterExt(c, &c.shardStoreRaw, v, nil, func(s ShardStoreIdentity) shardStoreIdentityVibe { return shardStoreIdentityVibe(s) })
 }
 
 func (c *catalogFile) getShardStoreFenceErr() (*ShardStoreFence, error) {
-	if c == nil || len(c.shardStoreFenceRaw) == 0 {
+	if c == nil {
 		return nil, nil
 	}
-	var decoded shardStoreFenceVibe
-	if err := vibejson.Unmarshal(c.shardStoreFenceRaw, &decoded); err != nil {
-		return nil, err
-	}
-	v := ShardStoreFence(decoded)
-	return &v, nil
+	return decodeClusterExt(c.shardStoreFenceRaw, func(d shardStoreFenceVibe) ShardStoreFence { return ShardStoreFence(d) })
 }
-
 func (c *catalogFile) getShardStoreFence() *ShardStoreFence {
-	v, err := c.getShardStoreFenceErr()
-	if err != nil {
-		return nil
-	}
-	return v
+	return decodeClusterExtOrNil(c.getShardStoreFenceErr)
 }
-
 func (c *catalogFile) setShardStoreFence(v *ShardStoreFence) {
-	if c == nil {
-		return
-	}
-	if v == nil {
-		c.shardStoreFenceRaw = nil
-		return
-	}
-	encoded := shardStoreFenceVibe(*v)
-	raw, err := vibejson.Marshal(&encoded)
-	if err != nil {
-		c.shardStoreFenceRaw = malformedClusterExtSentinel
-		return
-	}
-	c.shardStoreFenceRaw = raw
+	encodeClusterExt(c, &c.shardStoreFenceRaw, v, nil, func(s ShardStoreFence) shardStoreFenceVibe { return shardStoreFenceVibe(s) })
 }
 
 func (c *catalogFile) getReplicatedShardStoreErr() (*ReplicatedShardStoreIdentity, error) {
-	if c == nil || len(c.replicatedShardStoreRaw) == 0 {
+	if c == nil {
 		return nil, nil
 	}
-	var decoded replicatedStoreIdentityVibe
-	if err := vibejson.Unmarshal(c.replicatedShardStoreRaw, &decoded); err != nil {
-		return nil, err
-	}
-	v := decoded.identity
-	return &v, nil
+	return decodeClusterExt(c.replicatedShardStoreRaw, func(d replicatedStoreIdentityVibe) ReplicatedShardStoreIdentity { return d.identity })
 }
-
 func (c *catalogFile) getReplicatedShardStore() *ReplicatedShardStoreIdentity {
-	v, err := c.getReplicatedShardStoreErr()
-	if err != nil {
-		return nil
-	}
-	return v
+	return decodeClusterExtOrNil(c.getReplicatedShardStoreErr)
 }
-
 func (c *catalogFile) setReplicatedShardStore(v *ReplicatedShardStoreIdentity) {
-	if c == nil {
-		return
-	}
-	if v == nil {
-		c.replicatedShardStoreRaw = nil
-		return
-	}
-	if int(v.RelationCount) != len(v.Relations) {
-		c.replicatedShardStoreRaw = malformedClusterExtSentinel
-		return
-	}
-	encoded := replicatedStoreIdentityVibe{identity: *v}
-	raw, err := vibejson.Marshal(&encoded)
-	if err != nil {
-		c.replicatedShardStoreRaw = malformedClusterExtSentinel
-		return
-	}
-	c.replicatedShardStoreRaw = raw
+	encodeClusterExt(c, &c.replicatedShardStoreRaw, v,
+		func(s *ReplicatedShardStoreIdentity) bool { return int(s.RelationCount) == len(s.Relations) },
+		func(s ReplicatedShardStoreIdentity) replicatedStoreIdentityVibe {
+			return replicatedStoreIdentityVibe{identity: s}
+		})
 }
 
 func (c *catalogFile) getReplicatedApplyErr() (*replicatedApplyMeta, error) {
-	if c == nil || len(c.replicatedApplyRaw) == 0 {
+	if c == nil {
 		return nil, nil
 	}
-	var decoded replicatedApplyMetaVibe
-	if err := vibejson.Unmarshal(c.replicatedApplyRaw, &decoded); err != nil {
-		return nil, err
-	}
-	v := decoded.meta
-	return &v, nil
+	return decodeClusterExt(c.replicatedApplyRaw, func(d replicatedApplyMetaVibe) replicatedApplyMeta { return d.meta })
 }
-
 func (c *catalogFile) getReplicatedApply() *replicatedApplyMeta {
-	v, err := c.getReplicatedApplyErr()
-	if err != nil {
-		return nil
-	}
-	return v
+	return decodeClusterExtOrNil(c.getReplicatedApplyErr)
 }
-
 func (c *catalogFile) setReplicatedApply(v *replicatedApplyMeta) {
-	if c == nil {
-		return
-	}
-	if v == nil {
-		c.replicatedApplyRaw = nil
-		return
-	}
-	encoded := replicatedApplyMetaVibe{meta: *v}
-	raw, err := vibejson.Marshal(&encoded)
-	if err != nil {
-		c.replicatedApplyRaw = malformedClusterExtSentinel
-		return
-	}
-	c.replicatedApplyRaw = raw
+	encodeClusterExt(c, &c.replicatedApplyRaw, v, nil, func(m replicatedApplyMeta) replicatedApplyMetaVibe { return replicatedApplyMetaVibe{meta: m} })
 }
 
 func (c *catalogFile) getReplicatedChildApplyErr() (*replicatedApplyMeta, error) {
-	if c == nil || len(c.replicatedChildApplyRaw) == 0 {
+	if c == nil {
 		return nil, nil
 	}
-	var decoded replicatedApplyMetaVibe
-	if err := vibejson.Unmarshal(c.replicatedChildApplyRaw, &decoded); err != nil {
-		return nil, err
-	}
-	v := decoded.meta
-	return &v, nil
+	return decodeClusterExt(c.replicatedChildApplyRaw, func(d replicatedApplyMetaVibe) replicatedApplyMeta { return d.meta })
 }
-
 func (c *catalogFile) getReplicatedChildApply() *replicatedApplyMeta {
-	v, err := c.getReplicatedChildApplyErr()
-	if err != nil {
-		return nil
-	}
-	return v
+	return decodeClusterExtOrNil(c.getReplicatedChildApplyErr)
 }
-
 func (c *catalogFile) setReplicatedChildApply(v *replicatedApplyMeta) {
-	if c == nil {
-		return
-	}
-	if v == nil {
-		c.replicatedChildApplyRaw = nil
-		return
-	}
-	encoded := replicatedApplyMetaVibe{meta: *v}
-	raw, err := vibejson.Marshal(&encoded)
-	if err != nil {
-		c.replicatedChildApplyRaw = malformedClusterExtSentinel
-		return
-	}
-	c.replicatedChildApplyRaw = raw
+	encodeClusterExt(c, &c.replicatedChildApplyRaw, v, nil, func(m replicatedApplyMeta) replicatedApplyMetaVibe { return replicatedApplyMetaVibe{meta: m} })
 }
 
 // databaseHost adapts *database to DriverHost.
@@ -696,157 +612,140 @@ func (d *database) clusterRoutingState() *clusterRouting {
 	return nil
 }
 
-func (d *database) setClusterRoutingState(routing *clusterRouting) {
+func getDBClusterField[T any](d *database, field func(*databaseClusterState) *T) T {
+	if cs := d.clusterStatePtr(); cs != nil {
+		return *field(cs)
+	}
+	var zero T
+	return zero
+}
+
+func setDBClusterField[T comparable](d *database, field func(*databaseClusterState) *T, v T) {
 	if d == nil {
 		return
 	}
-	if routing == nil {
+	var zero T
+	if v == zero {
 		if cs := d.clusterStatePtr(); cs != nil {
-			cs.routing = nil
+			*field(cs) = zero
 		}
 		return
 	}
-	d.ensureClusterState().routing = routing
+	*field(d.ensureClusterState()) = v
+}
+
+func setDBClusterSlice[T any](d *database, field func(*databaseClusterState) *[]T, v []T) {
+	if d == nil {
+		return
+	}
+	if len(v) == 0 {
+		if cs := d.clusterStatePtr(); cs != nil {
+			*field(cs) = nil
+		}
+		return
+	}
+	*field(d.ensureClusterState()) = v
+}
+
+func getConnClusterField[T any](c *conn, field func(*connClusterState) *T) T {
+	var zero T
+	if c == nil || c.db == nil {
+		return zero
+	}
+	cs := c.db.clusterStatePtr()
+	if cs == nil {
+		return zero
+	}
+	cs.connMu.RLock()
+	if st := cs.conns[c]; st != nil {
+		zero = *field(st)
+	}
+	cs.connMu.RUnlock()
+	return zero
+}
+
+func setConnClusterField[T comparable](c *conn, field func(*connClusterState) *T, v T) {
+	if c == nil || c.db == nil {
+		return
+	}
+	var zero T
+	if v == zero {
+		cs := c.db.clusterStatePtr()
+		if cs == nil {
+			return
+		}
+		cs.connMu.Lock()
+		if st := cs.conns[c]; st != nil {
+			*field(st) = zero
+		}
+		cs.connMu.Unlock()
+		return
+	}
+	cs := c.db.ensureClusterState()
+	cs.connMu.Lock()
+	if cs.conns == nil {
+		cs.conns = make(map[*conn]*connClusterState)
+	}
+	st := cs.conns[c]
+	if st == nil {
+		st = &connClusterState{}
+		cs.conns[c] = st
+	}
+	*field(st) = v
+	cs.connMu.Unlock()
+}
+
+func (d *database) setClusterRoutingState(routing *clusterRouting) {
+	setDBClusterField(d, func(cs *databaseClusterState) **clusterRouting { return &cs.routing }, routing)
 }
 
 func (d *database) getServingClaim() *ShardStoreServingClaim {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.servingClaim
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **ShardStoreServingClaim { return &cs.servingClaim })
 }
-
 func (d *database) setServingClaim(claim *ShardStoreServingClaim) {
-	if d == nil {
-		return
-	}
-	if claim == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.servingClaim = nil
-		}
-		return
-	}
-	d.ensureClusterState().servingClaim = claim
+	setDBClusterField(d, func(cs *databaseClusterState) **ShardStoreServingClaim { return &cs.servingClaim }, claim)
 }
 
 func (d *database) getReplicatedApplyFile() *os.File {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedApplyFile
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.replicatedApplyFile })
 }
-
 func (d *database) setReplicatedApplyFile(f *os.File) {
-	if d == nil {
-		return
-	}
-	if f == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedApplyFile = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedApplyFile = f
+	setDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.replicatedApplyFile }, f)
 }
 
 func (d *database) getReplicatedApplyTable() *durable.Table {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedApplyTable
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.replicatedApplyTable })
 }
-
 func (d *database) setReplicatedApplyTable(t *durable.Table) {
-	if d == nil {
-		return
-	}
-	if t == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedApplyTable = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedApplyTable = t
+	setDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.replicatedApplyTable }, t)
 }
 
 func (d *database) getReplicatedCaptureFile() *os.File {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedCaptureFile
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.replicatedCaptureFile })
 }
-
 func (d *database) setReplicatedCaptureFile(f *os.File) {
-	if d == nil {
-		return
-	}
-	if f == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedCaptureFile = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedCaptureFile = f
+	setDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.replicatedCaptureFile }, f)
 }
 
 func (d *database) getReplicatedCaptureTable() *durable.Table {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedCaptureTable
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.replicatedCaptureTable })
 }
-
 func (d *database) setReplicatedCaptureTable(t *durable.Table) {
-	if d == nil {
-		return
-	}
-	if t == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedCaptureTable = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedCaptureTable = t
+	setDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.replicatedCaptureTable }, t)
 }
 
 func (d *database) getReplicatedRelationDirectory() []replicatedAddedRelation {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedRelationDirectory
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) *[]replicatedAddedRelation { return &cs.replicatedRelationDirectory })
 }
-
 func (d *database) setReplicatedRelationDirectory(dir []replicatedAddedRelation) {
-	if d == nil {
-		return
-	}
-	if len(dir) == 0 {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedRelationDirectory = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedRelationDirectory = dir
+	setDBClusterSlice(d, func(cs *databaseClusterState) *[]replicatedAddedRelation { return &cs.replicatedRelationDirectory }, dir)
 }
 
 func (d *database) getReplicatedRelations() []replicatedOpenRelation {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedRelations
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) *[]replicatedOpenRelation { return &cs.replicatedRelations })
 }
-
 func (d *database) setReplicatedRelations(rels []replicatedOpenRelation) {
-	if d == nil {
-		return
-	}
-	if len(rels) == 0 {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedRelations = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedRelations = rels
+	setDBClusterSlice(d, func(cs *databaseClusterState) *[]replicatedOpenRelation { return &cs.replicatedRelations }, rels)
 }
 
 func (d *database) appendReplicatedRelation(rel replicatedOpenRelation) {
@@ -858,509 +757,150 @@ func (d *database) appendReplicatedRelation(rel replicatedOpenRelation) {
 }
 
 func (d *database) getReplicatedApplyClaim() *ReplicatedApply {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedApplyClaim
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedApply { return &cs.replicatedApplyClaim })
 }
-
 func (d *database) setReplicatedApplyClaim(claim *ReplicatedApply) {
-	if d == nil {
-		return
-	}
-	if claim == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedApplyClaim = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedApplyClaim = claim
+	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedApply { return &cs.replicatedApplyClaim }, claim)
 }
 
 func (d *database) getReplicatedChildStageClaim() *ReplicatedChildStage {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedChildStageClaim
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedChildStage { return &cs.replicatedChildStageClaim })
 }
-
 func (d *database) setReplicatedChildStageClaim(claim *ReplicatedChildStage) {
-	if d == nil {
-		return
-	}
-	if claim == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedChildStageClaim = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedChildStageClaim = claim
+	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedChildStage { return &cs.replicatedChildStageClaim }, claim)
 }
 
 func (d *database) getReplicatedSnapshotStageClaim() *ReplicatedSnapshotStage {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedSnapshotStageClaim
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedSnapshotStage { return &cs.replicatedSnapshotStageClaim })
 }
-
 func (d *database) setReplicatedSnapshotStageClaim(claim *ReplicatedSnapshotStage) {
-	if d == nil {
-		return
-	}
-	if claim == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedSnapshotStageClaim = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedSnapshotStageClaim = claim
+	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedSnapshotStage { return &cs.replicatedSnapshotStageClaim }, claim)
 }
 
 func (d *database) getReplicatedRestoreStageClaim() *ReplicatedRestoreStage {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedRestoreStageClaim
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **ReplicatedRestoreStage { return &cs.replicatedRestoreStageClaim })
 }
-
 func (d *database) setReplicatedRestoreStageClaim(claim *ReplicatedRestoreStage) {
-	if d == nil {
-		return
-	}
-	if claim == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedRestoreStageClaim = nil
-		}
-		return
-	}
-	d.ensureClusterState().replicatedRestoreStageClaim = claim
+	setDBClusterField(d, func(cs *databaseClusterState) **ReplicatedRestoreStage { return &cs.replicatedRestoreStageClaim }, claim)
 }
 
 func (d *database) isReplicatedSeedRecovery() bool {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedSeedRecovery
-	}
-	return false
+	return getDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSeedRecovery })
 }
-
 func (d *database) setReplicatedSeedRecovery(v bool) {
-	if d == nil {
-		return
-	}
-	if !v {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedSeedRecovery = false
-		}
-		return
-	}
-	d.ensureClusterState().replicatedSeedRecovery = true
+	setDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSeedRecovery }, v)
 }
 
 func (d *database) isReplicatedSeedPending() bool {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedSeedPending
-	}
-	return false
+	return getDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSeedPending })
 }
-
 func (d *database) setReplicatedSeedPending(v bool) {
-	if d == nil {
-		return
-	}
-	if !v {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedSeedPending = false
-		}
-		return
-	}
-	d.ensureClusterState().replicatedSeedPending = true
+	setDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSeedPending }, v)
 }
 
 func (d *database) isReplicatedSnapshotRecovery() bool {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.replicatedSnapshotRecovery
-	}
-	return false
+	return getDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSnapshotRecovery })
 }
-
 func (d *database) setReplicatedSnapshotRecovery(v bool) {
-	if d == nil {
-		return
-	}
-	if !v {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.replicatedSnapshotRecovery = false
-		}
-		return
-	}
-	d.ensureClusterState().replicatedSnapshotRecovery = true
+	setDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.replicatedSnapshotRecovery }, v)
 }
 
 func (d *database) getSchemaTransition() []byte {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaTransition
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) *[]byte { return &cs.schemaTransition })
 }
-
 func (d *database) setSchemaTransition(v []byte) {
-	if d == nil {
-		return
-	}
-	if len(v) == 0 {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaTransition = nil
-		}
-		return
-	}
-	d.ensureClusterState().schemaTransition = v
+	setDBClusterSlice(d, func(cs *databaseClusterState) *[]byte { return &cs.schemaTransition }, v)
 }
 
 func (d *database) getSchemaMembership() durable.CheckpointMembershipWitness {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaMembership
-	}
-	return durable.CheckpointMembershipWitness{}
+	return getDBClusterField(d, func(cs *databaseClusterState) *durable.CheckpointMembershipWitness { return &cs.schemaMembership })
 }
-
 func (d *database) setSchemaMembership(v durable.CheckpointMembershipWitness) {
-	if d == nil {
-		return
-	}
-	if v == (durable.CheckpointMembershipWitness{}) {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaMembership = durable.CheckpointMembershipWitness{}
-		}
-		return
-	}
-	d.ensureClusterState().schemaMembership = v
+	setDBClusterField(d, func(cs *databaseClusterState) *durable.CheckpointMembershipWitness { return &cs.schemaMembership }, v)
 }
 
 func (d *database) isSchemaMembershipSelected() bool {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaMembershipSelected
-	}
-	return false
+	return getDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.schemaMembershipSelected })
 }
-
 func (d *database) setSchemaMembershipSelected(v bool) {
-	if d == nil {
-		return
-	}
-	if !v {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaMembershipSelected = false
-		}
-		return
-	}
-	d.ensureClusterState().schemaMembershipSelected = true
+	setDBClusterField(d, func(cs *databaseClusterState) *bool { return &cs.schemaMembershipSelected }, v)
 }
 
 func (d *database) getSchemaCheckpointAuthority() [32]byte {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaCheckpointAuthority
-	}
-	return [32]byte{}
+	return getDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaCheckpointAuthority })
 }
-
 func (d *database) setSchemaCheckpointAuthority(v [32]byte) {
-	if d == nil {
-		return
-	}
-	if v == ([32]byte{}) {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaCheckpointAuthority = [32]byte{}
-		}
-		return
-	}
-	d.ensureClusterState().schemaCheckpointAuthority = v
+	setDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaCheckpointAuthority }, v)
 }
 
 func (d *database) getSchemaAuthorization() [32]byte {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaAuthorization
-	}
-	return [32]byte{}
+	return getDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaAuthorization })
 }
-
 func (d *database) setSchemaAuthorization(v [32]byte) {
-	if d == nil {
-		return
-	}
-	if v == ([32]byte{}) {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaAuthorization = [32]byte{}
-		}
-		return
-	}
-	d.ensureClusterState().schemaAuthorization = v
+	setDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaAuthorization }, v)
 }
 
 func (d *database) getSchemaCatalogCAS() [32]byte {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaCatalogCAS
-	}
-	return [32]byte{}
+	return getDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaCatalogCAS })
 }
-
 func (d *database) setSchemaCatalogCAS(v [32]byte) {
-	if d == nil {
-		return
-	}
-	if v == ([32]byte{}) {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaCatalogCAS = [32]byte{}
-		}
-		return
-	}
-	d.ensureClusterState().schemaCatalogCAS = v
+	setDBClusterField(d, func(cs *databaseClusterState) *[32]byte { return &cs.schemaCatalogCAS }, v)
 }
 
 func (d *database) getSchemaSourceRecovery() *driverSourceRecovery {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.schemaSourceRecovery
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **driverSourceRecovery { return &cs.schemaSourceRecovery })
 }
-
 func (d *database) setSchemaSourceRecovery(v *driverSourceRecovery) {
-	if d == nil {
-		return
-	}
-	if v == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.schemaSourceRecovery = nil
-		}
-		return
-	}
-	d.ensureClusterState().schemaSourceRecovery = v
+	setDBClusterField(d, func(cs *databaseClusterState) **driverSourceRecovery { return &cs.schemaSourceRecovery }, v)
 }
 
 func (d *database) getDistributedTxnFile() *os.File {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.distributedTxnFile
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.distributedTxnFile })
 }
-
 func (d *database) setDistributedTxnFile(f *os.File) {
-	if d == nil {
-		return
-	}
-	if f == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.distributedTxnFile = nil
-		}
-		return
-	}
-	d.ensureClusterState().distributedTxnFile = f
+	setDBClusterField(d, func(cs *databaseClusterState) **os.File { return &cs.distributedTxnFile }, f)
 }
 
 func (d *database) getDistributedTxnTable() *durable.Table {
-	if cs := d.clusterStatePtr(); cs != nil {
-		return cs.distributedTxnTable
-	}
-	return nil
+	return getDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.distributedTxnTable })
 }
-
 func (d *database) setDistributedTxnTable(t *durable.Table) {
-	if d == nil {
-		return
-	}
-	if t == nil {
-		if cs := d.clusterStatePtr(); cs != nil {
-			cs.distributedTxnTable = nil
-		}
-		return
-	}
-	d.ensureClusterState().distributedTxnTable = t
+	setDBClusterField(d, func(cs *databaseClusterState) **durable.Table { return &cs.distributedTxnTable }, t)
 }
 
 // Unexported dbConnector and conn seam accessors backed by database.clusterState.
 func (c *dbConnector) isExclusive() bool {
-	if c == nil || c.db == nil {
+	if c == nil {
 		return false
 	}
-	if cs := c.db.clusterStatePtr(); cs != nil {
-		return cs.exclusive
-	}
-	return false
+	return getDBClusterField(c.db, func(cs *databaseClusterState) *bool { return &cs.exclusive })
 }
-
 func (c *dbConnector) setExclusive(v bool) {
-	if c == nil || c.db == nil {
+	if c == nil {
 		return
 	}
-	if !v {
-		if cs := c.db.clusterStatePtr(); cs != nil {
-			cs.exclusive = false
-		}
-		return
-	}
-	c.db.ensureClusterState().exclusive = true
-}
-
-func (cs *databaseClusterState) connState(c *conn) *connClusterState {
-	cs.connMu.RLock()
-	st := cs.conns[c]
-	cs.connMu.RUnlock()
-	return st
-}
-
-func (cs *databaseClusterState) ensureConnState(c *conn) *connClusterState {
-	cs.connMu.Lock()
-	if cs.conns == nil {
-		cs.conns = make(map[*conn]*connClusterState)
-	}
-	st := cs.conns[c]
-	if st == nil {
-		st = &connClusterState{}
-		cs.conns[c] = st
-	}
-	cs.connMu.Unlock()
-	return st
+	setDBClusterField(c.db, func(cs *databaseClusterState) *bool { return &cs.exclusive }, v)
 }
 
 func (c *conn) isDirectWritesFenced() bool {
-	if c == nil || c.db == nil {
-		return false
-	}
-	cs := c.db.clusterStatePtr()
-	if cs == nil {
-		return false
-	}
-	cs.connMu.RLock()
-	st := cs.conns[c]
-	fenced := st != nil && st.directWritesFenced
-	cs.connMu.RUnlock()
-	return fenced
+	return getConnClusterField(c, func(st *connClusterState) *bool { return &st.directWritesFenced })
 }
-
 func (c *conn) setDirectWritesFenced(v bool) {
-	if c == nil || c.db == nil {
-		return
-	}
-	if !v {
-		cs := c.db.clusterStatePtr()
-		if cs == nil {
-			return
-		}
-		cs.connMu.Lock()
-		if st := cs.conns[c]; st != nil {
-			st.directWritesFenced = false
-		}
-		cs.connMu.Unlock()
-		return
-	}
-	cs := c.db.ensureClusterState()
-	cs.connMu.Lock()
-	if cs.conns == nil {
-		cs.conns = make(map[*conn]*connClusterState)
-	}
-	st := cs.conns[c]
-	if st == nil {
-		st = &connClusterState{}
-		cs.conns[c] = st
-	}
-	st.directWritesFenced = true
-	cs.connMu.Unlock()
+	setConnClusterField(c, func(st *connClusterState) *bool { return &st.directWritesFenced }, v)
 }
 
 func (c *conn) pointExecution() *replicatedPointExecution {
-	if c == nil || c.db == nil {
-		return nil
-	}
-	cs := c.db.clusterStatePtr()
-	if cs == nil {
-		return nil
-	}
-	cs.connMu.RLock()
-	st := cs.conns[c]
-	var exec *replicatedPointExecution
-	if st != nil {
-		exec = st.pointRead
-	}
-	cs.connMu.RUnlock()
-	return exec
+	return getConnClusterField(c, func(st *connClusterState) **replicatedPointExecution { return &st.pointRead })
 }
-
 func (c *conn) setPointExecution(exec *replicatedPointExecution) {
-	if c == nil || c.db == nil {
-		return
-	}
-	if exec == nil {
-		cs := c.db.clusterStatePtr()
-		if cs == nil {
-			return
-		}
-		cs.connMu.Lock()
-		if st := cs.conns[c]; st != nil {
-			st.pointRead = nil
-		}
-		cs.connMu.Unlock()
-		return
-	}
-	cs := c.db.ensureClusterState()
-	cs.connMu.Lock()
-	if cs.conns == nil {
-		cs.conns = make(map[*conn]*connClusterState)
-	}
-	st := cs.conns[c]
-	if st == nil {
-		st = &connClusterState{}
-		cs.conns[c] = st
-	}
-	st.pointRead = exec
-	cs.connMu.Unlock()
+	setConnClusterField(c, func(st *connClusterState) **replicatedPointExecution { return &st.pointRead }, exec)
 }
 
 func (c *conn) clusterRouterRaw() any {
-	if c == nil || c.db == nil {
-		return nil
-	}
-	cs := c.db.clusterStatePtr()
-	if cs == nil {
-		return nil
-	}
-	cs.connMu.RLock()
-	st := cs.conns[c]
-	var router any
-	if st != nil {
-		router = st.routing
-	}
-	cs.connMu.RUnlock()
-	return router
+	return getConnClusterField(c, func(st *connClusterState) *any { return &st.routing })
 }
-
 func (c *conn) setClusterRouter(router any) {
-	if c == nil || c.db == nil {
-		return
-	}
-	if router == nil {
-		cs := c.db.clusterStatePtr()
-		if cs == nil {
-			return
-		}
-		cs.connMu.Lock()
-		if st := cs.conns[c]; st != nil {
-			st.routing = nil
-		}
-		cs.connMu.Unlock()
-		return
-	}
-	cs := c.db.ensureClusterState()
-	cs.connMu.Lock()
-	if cs.conns == nil {
-		cs.conns = make(map[*conn]*connClusterState)
-	}
-	st := cs.conns[c]
-	if st == nil {
-		st = &connClusterState{}
-		cs.conns[c] = st
-	}
-	st.routing = router
-	cs.connMu.Unlock()
+	setConnClusterField(c, func(st *connClusterState) *any { return &st.routing }, router)
 }
 
 func (c *conn) resetClusterStateForReadReuse() {
