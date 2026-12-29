@@ -8,12 +8,113 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibecodec/vjw1"
 	"github.com/thesyncim/vibedb-ext/alloctest"
 )
+
+func encodeVJWBatchBody(
+	entries []RecoveryBatchEntry,
+	sectorSize uint32,
+	uncompressedPadded int,
+	rawScratch []byte,
+	compScratch []byte,
+) (payload []byte, outRaw []byte, outComp []byte, compressedPadded int, ok bool) {
+	if len(entries) < vjwBatchMinCompressEntries ||
+		uncompressedPadded <= int(sectorSize) ||
+		uncompressedPadded < vjwBatchMinCompressBytes {
+		return nil, rawScratch, compScratch, 0, false
+	}
+	if cap(rawScratch) < uncompressedPadded {
+		rawScratch = make([]byte, 0, uncompressedPadded)
+	}
+	raw := rawScratch[:0]
+	var prevKey []byte
+	var arenaLen uint64
+	for i := range entries {
+		e := entries[i]
+		if len(e.Key) == 0 || e.Kind > 255 {
+			return nil, raw, compScratch, 0, false
+		}
+		shared := 0
+		if i > 0 {
+			shared = vjw1.CommonPrefix(prevKey, e.Key)
+		}
+		suffix := e.Key[shared:]
+		if shared > 0 {
+			nextArena, addOK := checkedSizeAdd(arenaLen, uint64(len(e.Key)), RecoveryJournalMaxCapacityBytes)
+			if !addOK {
+				return nil, raw, compScratch, 0, false
+			}
+			arenaLen = nextArena
+		}
+		raw = append(raw, byte(e.Kind))
+		raw = vjw1.AppendVarint(raw, uint64(shared))
+		raw = vjw1.AppendVarint(raw, uint64(len(suffix)))
+		raw = vjw1.AppendVarint(raw, uint64(len(e.Value)))
+		raw = append(raw, suffix...)
+		raw = append(raw, e.Value...)
+		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
+			return nil, raw, compScratch, 0, false
+		}
+		prevKey = e.Key
+	}
+	rawLen := len(raw)
+	if rawLen == 0 || rawLen <= vjwBatchHeaderSize {
+		return nil, raw, compScratch, 0, false
+	}
+	bound := lz4.CompressBlockBound(rawLen)
+	if bound <= 0 {
+		return nil, raw, compScratch, 0, false
+	}
+	needComp := vjwBatchHeaderSize + bound
+	if cap(compScratch) < needComp {
+		compScratch = make([]byte, needComp)
+	}
+	comp := compScratch[:needComp]
+	var compressor lz4.Compressor
+	n, err := compressor.CompressBlock(raw, comp[vjwBatchHeaderSize:])
+	if err != nil || n <= 0 || n >= rawLen {
+		return nil, raw, compScratch, 0, false
+	}
+	bodyLen := vjwBatchHeaderSize + n
+	padded, padOK := checkedRecoveryPadRaw(
+		sectorSize,
+		uint64(RecoveryJournalRecordPrefixSize)+uint64(bodyLen)+uint64(RecoveryJournalRecordTrailerSize),
+	)
+	if !padOK || padded >= uncompressedPadded {
+		return nil, raw, compScratch, 0, false
+	}
+	binary.LittleEndian.PutUint32(comp[0:4], vjw1.BatchMagic)
+	binary.LittleEndian.PutUint32(comp[4:8], uint32(rawLen))
+	binary.LittleEndian.PutUint32(comp[8:12], uint32(arenaLen))
+	binary.LittleEndian.PutUint32(comp[12:16], 0)
+	return comp[:bodyLen], raw, compScratch, padded, true
+}
+
+func encodeRecoveryCompressedBatchRecord(
+	dst []byte,
+	sectorSize uint32,
+	wireKind uint16,
+	sequence uint64,
+	generation uint64,
+	entryCount uint32,
+	vjwBody []byte,
+	padded int,
+) (int, error) {
+	if len(dst) < padded {
+		return 0, ErrInvalidWrite
+	}
+	buf := dst[:padded]
+	writeRecoveryRecordPrefix(buf, wireKind, sequence, generation, entryCount, uint32(len(vjwBody)))
+	bodyEnd := RecoveryJournalRecordPrefixSize + len(vjwBody)
+	copy(buf[RecoveryJournalRecordPrefixSize:bodyEnd], vjwBody)
+	checksum := vjw1.Checksum(buf[:bodyEnd])
+	writeRecoveryRecordTrailer(buf, bodyEnd, generation, checksum)
+	return padded, nil
+}
 
 func makeStructuredJSONEntries(n int, delta bool) []RecoveryBatchEntry {
 	entries := make([]RecoveryBatchEntry, n)
@@ -68,7 +169,7 @@ func TestVJW1JournalRoundTripCompressionAndFallback(t *testing.T) {
 	t.Logf("atomic 128-row JSON batch: raw=%d B -> VJW1=%d B (%.2fx smaller)",
 		rawPadded, compPadded, float64(rawPadded)/float64(compPadded))
 
-	// Check raw wire kind on disk is RecoveryRecordKindCompressedBatch.
+	// Check raw wire kind on disk is recoveryRecordKindCompressedBatch.
 	hdr := make([]byte, 32)
 	f, err := os.Open(path)
 	if err != nil {
@@ -79,8 +180,8 @@ func TestVJW1JournalRoundTripCompressionAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	if gotKind := binary.LittleEndian.Uint16(hdr[4:6]); gotKind != RecoveryRecordKindCompressedBatch {
-		t.Fatalf("on-disk wire kind=%d want %d", gotKind, RecoveryRecordKindCompressedBatch)
+	if gotKind := binary.LittleEndian.Uint16(hdr[4:6]); gotKind != recoveryRecordKindCompressedBatch {
+		t.Fatalf("on-disk wire kind=%d want %d", gotKind, recoveryRecordKindCompressedBatch)
 	}
 
 	// Reopen and replay must surface logical RecoveryRecordKindBatch and exact bytes.
@@ -137,8 +238,8 @@ func TestVJW1JournalRoundTripCompressionAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = fD.Close()
-	if gotKind := binary.LittleEndian.Uint16(hdr[4:6]); gotKind != RecoveryRecordKindCompressedDeltaBatch {
-		t.Fatalf("delta on-disk wire kind=%d want %d", gotKind, RecoveryRecordKindCompressedDeltaBatch)
+	if gotKind := binary.LittleEndian.Uint16(hdr[4:6]); gotKind != recoveryRecordKindCompressedDeltaBatch {
+		t.Fatalf("delta on-disk wire kind=%d want %d", gotKind, recoveryRecordKindCompressedDeltaBatch)
 	}
 	var gotDelta []RecoveryBatchEntry
 	if err := rjD.Replay(0, func(rec RecoveryRecord) error {
@@ -302,7 +403,7 @@ func TestVJW1JournalFailClosedCorruptionAndTornTail(t *testing.T) {
 			binary.LittleEndian.PutUint32(b[24:28], 999999)
 		}},
 		{"delta_gen_lt_count", func(b []byte) {
-			binary.LittleEndian.PutUint16(b[4:6], RecoveryRecordKindCompressedDeltaBatch)
+			binary.LittleEndian.PutUint16(b[4:6], recoveryRecordKindCompressedDeltaBatch)
 			binary.LittleEndian.PutUint64(b[16:24], 1)
 		}},
 		{"corrupt_lz4_stream", func(b []byte) {
@@ -370,57 +471,6 @@ func TestVJW1JournalZeroAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("warm VJW1 Replay allocated %.2f allocs/run", allocs)
-	}
-}
-
-func TestVJWCompressorCacheSurvivesGCAndBoundsCap(t *testing.T) {
-	DrainVJWCompressorCache()
-	t.Cleanup(DrainVJWCompressorCache)
-
-	// Push more than vjwCompressorCacheCap instances; only the cap may be retained.
-	ptrs := make([]*lz4.Compressor, vjwCompressorCacheCap+3)
-	for i := range ptrs {
-		ptrs[i] = new(lz4.Compressor)
-		putVJWCompressor(ptrs[i])
-	}
-	retained := 0
-	for i := range vjwCompressorSlots {
-		if vjwCompressorSlots[i].Load() != nil {
-			retained++
-		}
-	}
-	if retained != vjwCompressorCacheCap {
-		t.Fatalf("retained %d compressors, want cap %d", retained, vjwCompressorCacheCap)
-	}
-
-	// Must survive multiple GC cycles even under low GOGC.
-	runtime.GC()
-	runtime.GC()
-	got := getVJWCompressor()
-	found := false
-	for i := range vjwCompressorCacheCap {
-		if got == ptrs[i] {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatal("cached compressor was dropped across GC")
-	}
-	putVJWCompressor(got)
-
-	if a := alloctest.PerRun(500, func() {
-		c := getVJWCompressor()
-		putVJWCompressor(c)
-	}); a != 0 {
-		t.Fatalf("warm get/put compressor allocs = %.2f, want 0", a)
-	}
-
-	DrainVJWCompressorCache()
-	for i := range vjwCompressorSlots {
-		if vjwCompressorSlots[i].Load() != nil {
-			t.Fatalf("slot %d still populated after DrainVJWCompressorCache", i)
-		}
 	}
 }
 
@@ -563,7 +613,7 @@ func TestVJW1DirectEncodeZeroAllocsAndBufferedOversizeOrdering(t *testing.T) {
 	var comp *lz4.Compressor
 	var compPadded int
 	raw, comp, compPadded, ok = encodeVJWBatchRecordInto(
-		dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+		dst, RecoveryJournalMinSectorSize, recoveryRecordKindCompressedBatch,
 		1, 2, entries, plan.padded, raw, comp,
 	)
 	if !ok || compPadded >= plan.padded {
@@ -578,7 +628,7 @@ func TestVJW1DirectEncodeZeroAllocsAndBufferedOversizeOrdering(t *testing.T) {
 	if allocs := alloctest.PerRun(50, func() {
 		var did bool
 		raw, comp, compPadded, did = encodeVJWBatchRecordInto(
-			dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+			dst, RecoveryJournalMinSectorSize, recoveryRecordKindCompressedBatch,
 			1, 2, entries, plan.padded, raw, comp,
 		)
 		if !did {
@@ -635,7 +685,7 @@ func FuzzVJW1JournalDecode(f *testing.F) {
 	if ok {
 		buf := make([]byte, compPadded)
 		if _, err := encodeRecoveryCompressedBatchRecord(
-			buf, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+			buf, RecoveryJournalMinSectorSize, recoveryRecordKindCompressedBatch,
 			1, 1, uint32(len(entries)), body, compPadded,
 		); err == nil {
 			f.Add(body)
@@ -654,7 +704,7 @@ func FuzzVJW1JournalDecode(f *testing.F) {
 		}
 		rec := make([]byte, padded)
 		binary.LittleEndian.PutUint32(rec[0:4], recoveryRecordMagic)
-		binary.LittleEndian.PutUint16(rec[4:6], RecoveryRecordKindCompressedBatch)
+		binary.LittleEndian.PutUint16(rec[4:6], recoveryRecordKindCompressedBatch)
 		binary.LittleEndian.PutUint64(rec[8:16], 1)
 		binary.LittleEndian.PutUint64(rec[16:24], 1)
 		binary.LittleEndian.PutUint32(rec[24:28], 8)
@@ -698,7 +748,7 @@ func BenchmarkVJW1Journal(b *testing.B) {
 			if !ok {
 				b.Fatal("expected compression")
 			}
-			if _, err := encodeRecoveryCompressedBatchRecord(dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch, 1, 1, uint32(len(entries)), body, compPadded); err != nil {
+			if _, err := encodeRecoveryCompressedBatchRecord(dst, RecoveryJournalMinSectorSize, recoveryRecordKindCompressedBatch, 1, 1, uint32(len(entries)), body, compPadded); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -715,7 +765,7 @@ func BenchmarkVJW1Journal(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			var ok bool
 			rawSc, comp, compPadded, ok = encodeVJWBatchRecordInto(
-				dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+				dst, RecoveryJournalMinSectorSize, recoveryRecordKindCompressedBatch,
 				1, 1, entries, rawPadded, rawSc, comp,
 			)
 			if !ok {

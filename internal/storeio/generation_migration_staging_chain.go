@@ -172,9 +172,6 @@ func (v GenerationMigrationStagingChainPageView) CumulativeExtentCount() uint64 
 func (v GenerationMigrationStagingChainPageView) CumulativeAllocatedBytes() uint64 {
 	return v.cumulativeAllocatedBytes
 }
-func (v GenerationMigrationStagingChainPageView) CumulativeUsedBytes() uint64 {
-	return v.cumulativeUsedBytes
-}
 func (v GenerationMigrationStagingChainPageView) Iterator() GenerationMigrationStagingExtentIterator {
 	return GenerationMigrationStagingExtentIterator{payload: v.payload, remaining: v.count, at: generationMigrationStagingChainHeaderBytes, pageSize: v.pageSize}
 }

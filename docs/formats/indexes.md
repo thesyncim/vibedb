@@ -76,11 +76,11 @@ sidecars.
 
 ### 3.1.2 Shared `SealedV2` 64 KiB-Aligned Container (`VHNSW002`, `VCOLB002`, `VSPV002`)
 
-`internal/storeio/sealed_mmap.go` provides a single read-only mmap container
-shared by `VHNSW002`, `VCOLB002`, and `VSPV002`. Every non-empty section and
-the header page are aligned to `SectionAlign = 65536` (64 KiB), matching 4 KiB
-Linux, 16 KiB Apple Silicon, 64 KiB Linux/ARM64 pages, and Windows 64 KiB
-`MapViewOfFile` granularity.
+`internal/storeio/sealed_mmap.go` (removed) previously provided a read-only
+mmap container shared by `VHNSW002`, `VCOLB002`, and `VSPV002`. Every non-empty
+section and the header page were aligned to `SectionAlign = 65536` (64 KiB),
+matching 4 KiB Linux, 16 KiB Apple Silicon, 64 KiB Linux/ARM64 pages, and
+Windows 64 KiB `MapViewOfFile` granularity.
 
 ```text
 +-------------------------------------------------------------------+
@@ -951,7 +951,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 
 | Subsystem | Source File | Key Symbols |
 | --- | --- | --- |
-| Shared `SealedV2` container | [`internal/storeio/sealed_mmap.go`](../../internal/storeio/sealed_mmap.go) | `SealedHeaderV2`, `SealedSectionDesc`, `SectionAlign`, `SealedContainerVersion`, `MmapRegion` |
+| Shared `SealedV2` container | `internal/storeio/sealed_mmap.go` (removed) | `SealedHeaderV2`, `SealedSectionDesc`, `SectionAlign`, `SealedContainerVersion`, `MmapRegion` |
 | Shared sidecar ID maps | [`sql/driver/sidecar_map.go`](../../sql/driver/sidecar_map.go), [`sql/driver/sidecar_vector_map.go`](../../sql/driver/sidecar_vector_map.go) | `sidecarMapHeaderSize`, `sidecarMapWriter`, `saveVectorMap`, `loadVectorMap` |
 | Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
 | Exact index epoch residency | [`store/durable/store_file_primary_exact.go`](../../store/durable/store_file_primary_exact.go), [`store/durable/store_file_index_bound.go`](../../store/durable/store_file_index_bound.go) | `primaryExactLeaf`, `primaryExactResident`, `primaryExactLeafAt`, `IndexProbeMemoryBound` |

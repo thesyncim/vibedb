@@ -9,6 +9,70 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+type PrimaryGraphStreamBuilder struct {
+	primaryTabletStream
+	planner *PrimaryGraphLeafWindowPlanner
+	placed  bool
+}
+
+func NewPrimaryGraphStreamBuilder(
+	sink PrimaryGraphBuildSink,
+	placed bool,
+	summaries []vibejson.CompiledPointer,
+) (*PrimaryGraphStreamBuilder, error) {
+	planner, err := NewPrimaryGraphLeafWindowPlanner(placed, summaries)
+	if err != nil {
+		return nil, err
+	}
+	st, err := newPrimaryTabletStream(sink)
+	if err != nil {
+		return nil, err
+	}
+	return &PrimaryGraphStreamBuilder{primaryTabletStream: st, planner: planner, placed: placed}, nil
+}
+
+// StageWindow synchronously consumes one ordered borrowed source window. A
+// non-nil placements slice receives posting-stable positions for exact-index
+// emission and must have exactly one entry per record.
+func (b *PrimaryGraphStreamBuilder) StageWindow(
+	records []PrimaryGraphRecord,
+	placements []PrimaryGraphPlacement,
+) error {
+	if b == nil || b.finished || len(records) == 0 ||
+		(placements != nil && len(placements) != len(records)) ||
+		(placements != nil && !b.placed) {
+		return fmt.Errorf("%w: primary stream window", ErrInvalidWrite)
+	}
+	for consumed := 0; consumed < len(records); {
+		maxRows := CompactPrimaryStripeMaxRows
+		if b.placed {
+			maxRows = CommonPrimaryLeafWideSlots
+		}
+		end := min(consumed+maxRows, len(records))
+		window := records[consumed:end]
+		if b.lastKeyLen != 0 &&
+			bytes.Compare(b.lastKey[:b.lastKeyLen], window[0].keyBytes()) >= 0 {
+			return fmt.Errorf("%w: primary stream order", ErrInvalidWrite)
+		}
+		var windowPlacements []PrimaryGraphPlacement
+		if placements != nil {
+			windowPlacements = placements[consumed:end]
+		}
+		emission, err := b.planner.Stage(
+			b.sink, b.tabletID, b.localID, window,
+			CommonPrimaryLeafMaxExtentBytes, windowPlacements,
+		)
+		if err != nil {
+			return err
+		}
+		if err := b.recordEmission(emission); err != nil {
+			return err
+		}
+		consumed += emission.Count
+	}
+	return nil
+}
+
 type incrementalPrimaryTestSink struct {
 	pages [][]byte
 	refs  []PageRef
@@ -488,7 +552,7 @@ func TestPrimaryValueLeafWindowPlannerStagesMixedOverflow(t *testing.T) {
 		{Slot: 1, Key: []byte("b"), Value: CommonPrimaryLeafValue{Overflow: overflow}},
 		{Slot: 2, Key: []byte("c"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"v":3}`)}},
 	}
-	planner, err := NewPrimaryValueLeafWindowPlanner(nil)
+	planner, err := NewPrimaryValueLeafWindowPlannerOptions(nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

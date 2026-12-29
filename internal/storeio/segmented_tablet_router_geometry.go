@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibecodec/vjw1"
 )
 
 // ValidateSegmentedTabletRouterLeafGeometry validates the identity-independent
@@ -117,7 +119,7 @@ type tabletFencePage struct {
 
 // add accounts for one more fence and reports whether the page holds it.
 func (p *tabletFencePage) add(fence []byte, mostRows int) bool {
-	shared := min(p.common, vjwCommonPrefix(p.first, fence))
+	shared := min(p.common, vjw1.CommonPrefix(p.first, fence))
 	rows, bytes := p.rows+1, p.bytes+1+len(fence)
 	if rows > mostRows || bytes-rows*shared > segmentedTabletRouterAnchorKeyCapacity-shared {
 		return false
@@ -188,7 +190,7 @@ func TabletFitsCuts(leaves []SegmentedTabletRouterLeaf, cut func(rank int) (leav
 	add := func(fence []byte, length, shared int) bool {
 		total++
 		if rows != 0 {
-			shared = min(shared, common, vjwCommonPrefix(first, fence))
+			shared = min(shared, common, vjw1.CommonPrefix(first, fence))
 			rows, bytes = rows+1, bytes+1+length
 			if rows <= SegmentedTabletRouterRowsPerPage &&
 				bytes-rows*shared <= segmentedTabletRouterAnchorKeyCapacity-shared {
@@ -212,7 +214,7 @@ func TabletFitsCuts(leaves []SegmentedTabletRouterLeaf, cut func(rank int) (leav
 		}
 		shared := 0
 		if rank+1 < len(leaves) {
-			shared = vjwCommonPrefix(fence, leaves[rank+1].Fence)
+			shared = vjw1.CommonPrefix(fence, leaves[rank+1].Fence)
 		}
 		for range more - 1 {
 			if !add(fence, max(longest, shared), shared) {

@@ -20,8 +20,3 @@ func mmapFileReadOnly(f *os.File, size int) ([]byte, mmapPlatformHandle, error) 
 }
 
 func munmapRegion([]byte, mmapPlatformHandle) error { return nil }
-func madviseRandomRegion([]byte) error              { return nil }
-func madviseSequentialRegion([]byte) error          { return nil }
-func prewarmRegion([]byte) error                    { return nil }
-func mlockRegion([]byte) error                      { return nil }
-func syncDirPlatform(string) error                  { return nil }

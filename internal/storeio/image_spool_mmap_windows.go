@@ -43,16 +43,3 @@ func munmapRegion(_ []byte, h mmapPlatformHandle) error {
 	}
 	return closeErr
 }
-
-func madviseRandomRegion([]byte) error     { return nil }
-func madviseSequentialRegion([]byte) error { return nil }
-func prewarmRegion([]byte) error           { return nil }
-
-func mlockRegion(b []byte) error {
-	if len(b) == 0 {
-		return nil
-	}
-	return windows.VirtualLock(uintptr(unsafe.Pointer(unsafe.SliceData(b))), uintptr(len(b)))
-}
-
-func syncDirPlatform(string) error { return nil }

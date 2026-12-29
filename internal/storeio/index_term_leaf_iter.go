@@ -145,19 +145,6 @@ func (m IndexTermLeafMatch) maskIteratorDirect() IndexTermLeafAggregateIterator 
 	}
 }
 
-func (m IndexTermLeafMatch) DirectBlock() (
-	IndexTermLeafDirectBlockView,
-	bool,
-) {
-	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
-		return m.leaf.directBlockAt(int(m.first))
-	}
-	position := int(m.leaf.postingAt) + int(m.first)
-	return openIndexTermLeafDirectBlock(
-		m.leaf.encoded, position, m.count,
-	)
-}
-
 func (it *IndexTermLeafDirectBlockIterator) Next() (
 	tileID uint32,
 	mask TermPostingMask,

@@ -164,7 +164,7 @@ func structuralCertificationUnindexedBoundaryRows(t testing.TB) int {
 			},
 		}
 	}
-	planner, err := storeio.NewPrimaryValueLeafWindowPlanner(nil)
+	planner, err := storeio.NewPrimaryValueLeafWindowPlannerOptions(nil, false)
 	if err != nil {
 		t.Fatalf("create compact boundary planner: %v", err)
 	}

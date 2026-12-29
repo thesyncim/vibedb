@@ -296,7 +296,14 @@ func BenchmarkIndexTermLeafOrderedIteration(b *testing.B) {
 						if !ok {
 							break
 						}
-						if block, direct := match.DirectBlock(); direct {
+						var block IndexTermLeafDirectBlockView
+						var direct bool
+						if match.leaf.flags != 0 || match.leaf.descriptorAt == 0 {
+							block, direct = match.leaf.directBlockAt(int(match.first))
+						} else {
+							block, direct = openIndexTermLeafDirectBlock(match.leaf.encoded, int(match.leaf.postingAt)+int(match.first), match.count)
+						}
+						if direct {
 							switch block.kind {
 							case indexTermLeafDirect1Contiguous:
 								_, encodedRows, _ := block.SingletonRows()
