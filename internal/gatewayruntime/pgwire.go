@@ -167,10 +167,7 @@ func preparePGServer(
 		UseIOUringReactor:               true,
 		PinReactorCores:                 runtime.GOMAXPROCS(0) >= 2,
 	}
-	if opts.TLSConfig != nil {
-		pgOpts.TLSConfig = opts.TLSConfig.Clone()
-		pgOpts.RequireTLS = true
-	}
+	configurePGTLS(&pgOpts, opts.TLSConfig)
 
 	if len(opts.Users) > 0 {
 		var userIndex bytemap.Table[uint32]

@@ -22,7 +22,7 @@ type DebugObservabilityConfig struct {
 	NodeName          string
 	Statements        *statstatements.Registry
 	Activity          statstatements.ActivityProvider
-	ClusterAggregator *statstatements.ClusterAggregator
+	ClusterAggregator *observabilityClusterAggregator
 	PeerGateways      []string
 	HTTPClient        *http.Client
 	PeerTimeout       time.Duration
@@ -104,17 +104,7 @@ func NewFullObservabilityHandler(base ObservabilitySource, debug DebugObservabil
 // RegisterDebugObservabilityRoutes mounts the /debug/v1/* observability routes
 // onto an existing http.ServeMux.
 func RegisterDebugObservabilityRoutes(mux *http.ServeMux, cfg DebugObservabilityConfig) {
-	agg := cfg.ClusterAggregator
-	if agg == nil {
-		agg = statstatements.NewClusterAggregator(statstatements.ClusterAggregatorConfig{
-			LocalNode:       cfg.NodeName,
-			LocalStatements: cfg.Statements,
-			LocalActivity:   cfg.Activity,
-			Peers:           cfg.PeerGateways,
-			HTTPClient:      cfg.HTTPClient,
-			PeerTimeout:     cfg.PeerTimeout,
-		})
-	}
+	agg := ensureClusterAggregator(cfg.ClusterAggregator, cfg)
 
 	mux.HandleFunc("/debug/v1/stat_statements", func(w http.ResponseWriter, r *http.Request) {
 		if !allowObservabilityMethod(w, r) {
