@@ -8,8 +8,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"

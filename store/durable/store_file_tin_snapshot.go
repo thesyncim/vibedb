@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"

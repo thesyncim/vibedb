@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // bp128MergeScratch pools all per-query coordinator buffers for exact

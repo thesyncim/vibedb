@@ -1,7 +1,7 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"

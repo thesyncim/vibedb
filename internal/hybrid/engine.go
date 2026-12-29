@@ -8,7 +8,7 @@ import (
 	"github.com/thesyncim/vibekit/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // FusionMode chooses how first-stage Dense, Sparse, BM25, and ExtraLists are merged.

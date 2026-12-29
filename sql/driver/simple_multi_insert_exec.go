@@ -10,7 +10,7 @@ import (
 
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/orderedkey"
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"

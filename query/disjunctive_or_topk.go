@@ -9,7 +9,7 @@ import (
 	"sort"
 
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // DisjunctiveORTopKIndex evaluates cross-table disjunctive Top-K queries of the

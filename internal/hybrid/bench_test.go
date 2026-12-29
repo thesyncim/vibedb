@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/colbert"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func BenchmarkFusion_3x100(b *testing.B) {

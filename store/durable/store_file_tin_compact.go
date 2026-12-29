@@ -13,7 +13,7 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Background compaction of layered tin builds.

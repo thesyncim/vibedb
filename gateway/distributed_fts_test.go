@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

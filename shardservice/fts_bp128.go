@@ -1,8 +1,8 @@
 package shardservice
 
 import (
-	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/pgfts"
+	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/query"
 )
 

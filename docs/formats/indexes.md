@@ -661,9 +661,9 @@ mutations, and validate `tableGen` on reopen.
 
 ### 3.5.1 `PGB1`, `BP128BMWIndex`, and `BP1S` Sidecar
 
-Authoritative sources: [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go),
-[`internal/pgfts/bm25_bmw_wand.go`](../../internal/pgfts/bm25_bmw_wand.go),
-[`internal/pgfts/config.go`](../../internal/pgfts/config.go),
+Authoritative sources: [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go),
+[`internal/pgfts/bm25_bmw_wand.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bmw_wand.go),
+[`internal/pgfts/config.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/config.go),
 [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go).
 
 Supports PostgreSQL regconfigs `simple`, `english` (127 stopwords), and
@@ -709,12 +709,12 @@ corruption. Sentinel: `ErrBP128SidecarCorrupt`.
 
 ### 3.5.2 `tin` Sealed Streaming and Wire Formats
 
-Authoritative sources: [`internal/tin/sealed_stream.go`](../../internal/tin/sealed_stream.go),
-[`internal/tin/sealed_stream_write.go`](../../internal/tin/sealed_stream_write.go),
-[`internal/tin/segment.go`](../../internal/tin/segment.go),
-[`internal/tin/snapshot_wire.go`](../../internal/tin/snapshot_wire.go),
-[`internal/tin/seal_wire.go`](../../internal/tin/seal_wire.go),
-[`internal/tin/distributed.go`](../../internal/tin/distributed.go).
+Authoritative sources: [`internal/tin/sealed_stream.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream.go),
+[`internal/tin/sealed_stream_write.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream_write.go),
+[`internal/tin/segment.go`](https://github.com/thesyncim/vibetin/blob/main/tin/segment.go),
+[`internal/tin/snapshot_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/snapshot_wire.go),
+[`internal/tin/seal_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/seal_wire.go),
+[`internal/tin/distributed.go`](https://github.com/thesyncim/vibetin/blob/main/tin/distributed.go).
 
 `tin` defines six magic-tagged formats:
 
@@ -729,7 +729,7 @@ Authoritative sources: [`internal/tin/sealed_stream.go`](../../internal/tin/seal
 
 ### 3.5.3 `VTRGM001` Durable Trigram Sidecar
 
-Authoritative source: [`internal/trgm/persist.go`](../../internal/trgm/persist.go).
+Authoritative source: [`internal/trgm/persist.go`](https://github.com/thesyncim/vibetin/blob/main/trgm/persist.go).
 
 - **Header (64 B, LE):** `magic="VTRGM001"[8]`, `ver=1: u32`, `flags: u32`
   (`1`=CaseSensitive, `2`=Unaccent, `4`=DocIDsSorted), `slotCount: u32`,
@@ -972,9 +972,9 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | ColBERT `VCOLB001` / `002` | [`internal/colbert/persist.go`](../../internal/colbert/persist.go), [`internal/colbert/sealed_v2.go`](../../internal/colbert/sealed_v2.go) | `Save`, `Open`, `Verify`, `VCOLB002Magic`, `vcolbV2Meta` |
 | SparseVec `VSPV0001` / `002` | [`internal/sparsevec/persist.go`](../../internal/sparsevec/persist.go), [`internal/sparsevec/sealed_v2.go`](../../internal/sparsevec/sealed_v2.go) | `Save`, `Open`, `Verify`, `VSPV002Magic`, `vspvV2Meta`, `vspvTermEntry` |
 | SQL driver vector persistence | [`sql/driver/hnsw_index.go`](../../sql/driver/hnsw_index.go), [`sql/driver/hnsw_persist.go`](../../sql/driver/hnsw_persist.go) | `hnswMapMagic`, `vvr1MapMagic`, `hnswFlushDirtyThreshold`, `saveVVR1MapFile`, `loadVVR1MapFile` |
-| `PGB1`, BMW, and `BP1S` | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go), [`internal/pgfts/bm25_bmw_wand.go`](../../internal/pgfts/bm25_bmw_wand.go), [`internal/pgfts/config.go`](../../internal/pgfts/config.go), [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | `BP128Index`, `UnmarshalBP128Index`, `BP128BMWIndex`, `BMWStats`, `BP128TableIndex`, `DecodeBP128TableIndex` |
-| `tin` FTS engine & wire | [`internal/tin/sealed_stream.go`](../../internal/tin/sealed_stream.go), [`internal/tin/sealed_stream_write.go`](../../internal/tin/sealed_stream_write.go), [`internal/tin/segment.go`](../../internal/tin/segment.go), [`internal/tin/snapshot_wire.go`](../../internal/tin/snapshot_wire.go), [`internal/tin/seal_wire.go`](../../internal/tin/seal_wire.go), [`internal/tin/distributed.go`](../../internal/tin/distributed.go) | `CompactDict`, `streamMagic`, `MarshalSegment`, `MarshalSnapshot`, `MarshalSealed`, `ShardStats` |
-| `VTRGM001` trigram sidecar | [`internal/trgm/persist.go`](../../internal/trgm/persist.go) | `vtrgmHeaderMagic`, `vtrgmFooterMagic`, `Open`, `Save` |
+| `PGB1`, BMW, and `BP1S` | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go), [`internal/pgfts/bm25_bmw_wand.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bmw_wand.go), [`internal/pgfts/config.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/config.go), [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | `BP128Index`, `UnmarshalBP128Index`, `BP128BMWIndex`, `BMWStats`, `BP128TableIndex`, `DecodeBP128TableIndex` |
+| `tin` FTS engine & wire | [`internal/tin/sealed_stream.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream.go), [`internal/tin/sealed_stream_write.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream_write.go), [`internal/tin/segment.go`](https://github.com/thesyncim/vibetin/blob/main/tin/segment.go), [`internal/tin/snapshot_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/snapshot_wire.go), [`internal/tin/seal_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/seal_wire.go), [`internal/tin/distributed.go`](https://github.com/thesyncim/vibetin/blob/main/tin/distributed.go) | `CompactDict`, `streamMagic`, `MarshalSegment`, `MarshalSnapshot`, `MarshalSealed`, `ShardStats` |
+| `VTRGM001` trigram sidecar | [`internal/trgm/persist.go`](https://github.com/thesyncim/vibetin/blob/main/trgm/persist.go) | `vtrgmHeaderMagic`, `vtrgmFooterMagic`, `Open`, `Save` |
 | `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |

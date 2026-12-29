@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 // naiveDisjunctiveCorpus is the reference recency-walk + correlated EXISTS

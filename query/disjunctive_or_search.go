@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func (idx *DisjunctiveORTopKIndex) isSortValid(rank uint32) bool {

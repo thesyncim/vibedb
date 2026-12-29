@@ -11,7 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/hybrid"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 func TestSaveDirWithOptionsPreconditionsNoDirtyDir(t *testing.T) {

@@ -42,6 +42,8 @@ github.com/thesyncim/vibekit v0.2.0 h1:H4ZMdETmAQvWQv9k+vTFyorgBP3tI73s2mfF48ao2
 github.com/thesyncim/vibekit v0.2.0/go.mod h1:xwtn0CmCtCZSGEnZ3Pevs5SgAfJDNr4qXVjIA86wO0U=
 github.com/thesyncim/vibemem v0.1.2 h1:dk2tgfMeGMV8CvmUfVaQso1U3M/7ZvtNOhjWCXW4w6g=
 github.com/thesyncim/vibemem v0.1.2/go.mod h1:ZmMIQKWYrw1+bdvdbiXJ3CFl/47oOk0G9qyapBWVYeM=
+github.com/thesyncim/vibetin v0.1.0 h1:ApgEs2Fi2tIBRCXK0peWXkx8LW6BeSN+0PnVQrLkbc8=
+github.com/thesyncim/vibetin v0.1.0/go.mod h1:MKFmujQ6Kn0kAxmVHzSTOD880JoY2fa9ipW6yEtjvfg=
 github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=
 github.com/zeebo/assert v1.3.0/go.mod h1:Pq9JiuJQpG8JLJdtkwrJESF0Foym2/D9XMU5ciN/wJ0=
 github.com/zeebo/xxh3 v1.0.2 h1:xZmwmqxHZA8AI603jOQ0tMqmBr9lPeFwGg6d+xy9DC0=
