@@ -113,7 +113,7 @@ func (s *generationMigrationExactLeafStream) appendPosting(tileID uint32, mask u
 	if liveMask == nil || mask == 0 || mask&^liveMask[0] != 0 || len(s.termPostings) == cap(s.termPostings) {
 		return ErrPrimaryExactIndexCorrupt
 	}
-	posting := IndexTermLeafPosting{Posting: TermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))}, Live: liveMask, Chunk0Bits: mask, Chunk0Only: true}
+	posting := IndexTermLeafPosting{Posting: IndexTermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))}, Live: liveMask, Chunk0Bits: mask, Chunk0Only: true}
 	if s.giant && len(s.termPostings) != 0 && IndexTermLeafStripe(s.termPostings[len(s.termPostings)-1].Posting.TileID) != IndexTermLeafStripe(tileID) {
 		if err := s.emitGiantStripe(); err != nil {
 			return err

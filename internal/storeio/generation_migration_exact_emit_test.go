@@ -34,7 +34,7 @@ func TestStreamGenerationMigrationExactLeavesMatchesCanonicalCutter(t *testing.T
 			if err := builder.Add(0, key, tileID, mask); err != nil {
 				t.Fatal(err)
 			}
-			postings = append(postings, IndexTermLeafPosting{Posting: TermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))}, Live: liveMask, Chunk0Bits: mask, Chunk0Only: true})
+			postings = append(postings, IndexTermLeafPosting{Posting: IndexTermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))}, Live: liveMask, Chunk0Bits: mask, Chunk0Only: true})
 		}
 		record, ok := OpenIndexTermKeyRecord(testStoreID, key)
 		if !ok {

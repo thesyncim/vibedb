@@ -291,7 +291,7 @@ func primaryExactIndexPageBound(
 			start := len(postingArena)
 			for _, pair := range pairs[termStarts[termID]:termEnds[termID]] {
 				postingArena = append(postingArena, storeio.IndexTermLeafPosting{
-					Posting:    storeio.TermPosting{TileID: uint32(pair), Rows: 1},
+					Posting:    storeio.IndexTermPosting{TileID: uint32(pair), Rows: 1},
 					Live:       &live,
 					Chunk0Bits: 1, Chunk0Only: true,
 				})

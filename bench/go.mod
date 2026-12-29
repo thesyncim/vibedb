@@ -19,7 +19,7 @@ require (
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
 	github.com/thesyncim/vibemem v0.3.0 // indirect
-	github.com/thesyncim/vibetin v0.1.0 // indirect
+	github.com/thesyncim/vibetin v0.3.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	go.etcd.io/raft/v3 v3.7.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect

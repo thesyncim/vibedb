@@ -178,7 +178,7 @@ without reading index pages or allocating.
 ### 3.2.2 `VJTL` Exact-Term Index Leaf
 
 Authoritative sources: [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go),
-[`internal/storeio/index_term_leaf_builder.go`](../../internal/storeio/index_term_leaf_builder.go).
+[`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go).
 
 `VJTL` encodes sorted canonical scalar tuples and their live-slot tile
 postings within a hard 16-bit offset ceiling (`IndexTermLeafMaxBytes = 65535`).
@@ -229,7 +229,7 @@ Restart-front coding resets every `IndexTermLeafRestartInterval = 8` terms.
 
 ### 3.2.3 `VJDS` Dense Single-Row Exact-Term Leaf
 
-Authoritative source: [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go).
+Authoritative source: [`vibetin/termleaf/dense.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go).
 
 When `>= 4` fixed-width terms each carry a single chunk-0 posting with
 identical common prefix and tail (`directBlock == indexTermLeafDirect1SameRow`),
@@ -956,8 +956,8 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | Exact index extraction plan | [`store/durable/exact_index_trie.go`](../../store/durable/exact_index_trie.go) | `ExactIndexPlan`, `ExactTypedColumn`, `MaxExactTrieCols`, `MaxExactTrieDepth` |
 | Exact index epoch residency | [`store/durable/store_file_primary_exact.go`](../../store/durable/store_file_primary_exact.go), [`store/durable/store_file_index_bound.go`](../../store/durable/store_file_index_bound.go) | `primaryExactLeaf`, `primaryExactResident`, `primaryExactLeafAt`, `IndexProbeMemoryBound` |
 | Adaptive in-RAM postings | `store/durable/exact_posting_hybrid.go` (removed) | `ExactPostingSet`, `ExactPostingScratch`, `postingKindArray`, `postingKindRun`, `postingKindBitset` |
-| `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go), [`internal/storeio/index_term_leaf_builder.go`](../../internal/storeio/index_term_leaf_builder.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `indexTermLeafChecksum` |
-| `VJDS` dense term leaf | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
+| `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go), [`vibetin/termleaf/leaf.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/leaf.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `termleaf.OpenWithCodec` |
+| `VJDS` dense term leaf | [`vibetin/termleaf/dense.go`](https://github.com/thesyncim/vibetin/blob/v0.3.0/termleaf/dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
 | `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
 | `VLI2` PGM index | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |

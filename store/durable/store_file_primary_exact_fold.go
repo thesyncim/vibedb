@@ -443,7 +443,7 @@ type foldBaseProbe struct {
 	it     storeio.IndexTermLeafAggregateIterator
 	leaf   int // leaf that it reads, -1 before the first
 	tile   uint32
-	mask   storeio.TermPostingMask
+	mask   storeio.IndexTermMask
 	loaded bool // tile and mask hold an unconsumed posting
 }
 

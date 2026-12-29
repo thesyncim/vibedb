@@ -175,119 +175,99 @@ func BenchmarkIndexTermLeafOrderedIteration(b *testing.B) {
 			b.Run("term-leaf/"+name, func(b *testing.B) {
 				b.ReportAllocs()
 				var rows uint64
-				if globalDirect &&
-					globalBlock.kind == indexTermLeafDirect1SameRow {
-					_, row, count, _ := globalBlock.SingletonRun()
-					maskSum := (uint64(1) << uint(row&63)) * uint64(count)
-					for b.Loop() {
-						rows += maskSum
-					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if globalDirect &&
-					globalBlock.kind == indexTermLeafDirect1Contiguous {
-					_, encodedRows, _ := globalBlock.SingletonRows()
-					for b.Loop() {
-						for position := 0; position < len(encodedRows); position += 2 {
-							row := binary.LittleEndian.Uint16(
-								encodedRows[position : position+2],
-							)
-							rows += uint64(1) << uint(row&63)
+				if globalDirect {
+					if _, row, count, ok := globalBlock.SingletonRun(); ok {
+						maskSum := (uint64(1) << uint(row&63)) * uint64(count)
+						for b.Loop() {
+							rows += maskSum
 						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if globalDirect &&
-					globalBlock.kind == indexTermLeafDirectN1Contiguous {
-					_, encodedMasks, _ := globalBlock.OneMasks()
-					for b.Loop() {
-						for position := 0; position < len(encodedMasks); position += 9 {
-							rows += binary.LittleEndian.Uint64(
-								encodedMasks[position+1 : position+9],
-							)
+					if _, encodedRows, ok := globalBlock.SingletonRows(); ok {
+						for b.Loop() {
+							for position := 0; position < len(encodedRows); position += 2 {
+								row := binary.LittleEndian.Uint16(encodedRows[position : position+2])
+								rows += uint64(1) << uint(row&63)
+							}
 						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if globalDirect &&
-					globalBlock.kind == indexTermLeafDirectN1SameChunk {
-					_, _, masks, _ := globalBlock.OneMaskWords()
-					for b.Loop() {
-						for _, mask := range masks {
-							rows += mask
+					if _, encodedMasks, ok := globalBlock.OneMasks(); ok {
+						for b.Loop() {
+							for position := 0; position < len(encodedMasks); position += 9 {
+								rows += binary.LittleEndian.Uint64(encodedMasks[position+1 : position+9])
+							}
 						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if globalDirect &&
-					globalBlock.kind == indexTermLeafDirectN1SameMask {
-					_, mask, count, _ := globalBlock.OneMaskRun()
-					maskSum := mask.Bits * uint64(count)
-					for b.Loop() {
-						rows += maskSum
-					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if onlyDirect &&
-					onlyBlock.kind == indexTermLeafDirect1SameRow {
-					_, row, count, _ := onlyBlock.SingletonRun()
-					maskSum := (uint64(1) << uint(row&63)) * uint64(count)
-					for b.Loop() {
-						rows += maskSum
-					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if onlyDirect &&
-					onlyBlock.kind == indexTermLeafDirect1Contiguous {
-					_, encodedRows, _ := onlyBlock.SingletonRows()
-					for b.Loop() {
-						for position := 0; position < len(encodedRows); position += 2 {
-							row := binary.LittleEndian.Uint16(
-								encodedRows[position : position+2],
-							)
-							rows += uint64(1) << uint(row&63)
+					if _, _, n, ok := globalBlock.OneMaskWordsCount(); ok {
+						maskBuf := make([]uint64, n)
+						_, _, masks, _ := globalBlock.OneMaskWordsInto(maskBuf)
+						for b.Loop() {
+							for _, mask := range masks {
+								rows += mask
+							}
 						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
-				}
-				if onlyDirect &&
-					onlyBlock.kind == indexTermLeafDirectN1Contiguous {
-					_, encodedMasks, _ := onlyBlock.OneMasks()
-					for b.Loop() {
-						for position := 0; position < len(encodedMasks); position += 9 {
-							rows += binary.LittleEndian.Uint64(
-								encodedMasks[position+1 : position+9],
-							)
+					if _, mask, count, ok := globalBlock.OneMaskRun(); ok {
+						maskSum := mask.Bits * uint64(count)
+						for b.Loop() {
+							rows += maskSum
 						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
 				}
-				if onlyDirect &&
-					onlyBlock.kind == indexTermLeafDirectN1SameMask {
-					_, mask, count, _ := onlyBlock.OneMaskRun()
-					maskSum := mask.Bits * uint64(count)
-					for b.Loop() {
-						rows += maskSum
+				if onlyDirect {
+					if _, row, count, ok := onlyBlock.SingletonRun(); ok {
+						maskSum := (uint64(1) << uint(row&63)) * uint64(count)
+						for b.Loop() {
+							rows += maskSum
+						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
 					}
-					b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
-					indexTermLeafBenchRows = rows
-					return
+					if _, encodedRows, ok := onlyBlock.SingletonRows(); ok {
+						for b.Loop() {
+							for position := 0; position < len(encodedRows); position += 2 {
+								row := binary.LittleEndian.Uint16(encodedRows[position : position+2])
+								rows += uint64(1) << uint(row&63)
+							}
+						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
+					}
+					if _, encodedMasks, ok := onlyBlock.OneMasks(); ok {
+						for b.Loop() {
+							for position := 0; position < len(encodedMasks); position += 9 {
+								rows += binary.LittleEndian.Uint64(encodedMasks[position+1 : position+9])
+							}
+						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
+					}
+					if _, mask, count, ok := onlyBlock.OneMaskRun(); ok {
+						maskSum := mask.Bits * uint64(count)
+						for b.Loop() {
+							rows += maskSum
+						}
+						b.ReportMetric(float64(view.EncodedBytes()), "reachable-B")
+						indexTermLeafBenchRows = rows
+						return
+					}
 				}
 				for b.Loop() {
 					terms := view.Ordered()
@@ -296,31 +276,17 @@ func BenchmarkIndexTermLeafOrderedIteration(b *testing.B) {
 						if !ok {
 							break
 						}
-						var block IndexTermLeafDirectBlockView
-						var direct bool
-						if match.leaf.flags != 0 || match.leaf.descriptorAt == 0 {
-							block, direct = match.leaf.directBlockAt(int(match.first))
-						} else {
-							block, direct = openIndexTermLeafDirectBlock(match.leaf.encoded, int(match.leaf.postingAt)+int(match.first), match.count)
-						}
-						if direct {
-							switch block.kind {
-							case indexTermLeafDirect1Contiguous:
-								_, encodedRows, _ := block.SingletonRows()
+						if block, direct := match.DirectBlock(); direct {
+							if _, encodedRows, ok := block.SingletonRows(); ok {
 								for position := 0; position < len(encodedRows); position += 2 {
-									row := binary.LittleEndian.Uint16(
-										encodedRows[position : position+2],
-									)
+									row := binary.LittleEndian.Uint16(encodedRows[position : position+2])
 									rows += uint64(1) << uint(row&63)
 								}
-							case indexTermLeafDirectN1Contiguous:
-								_, encodedMasks, _ := block.OneMasks()
+							} else if _, encodedMasks, ok := block.OneMasks(); ok {
 								for position := 0; position < len(encodedMasks); position += 9 {
-									rows += binary.LittleEndian.Uint64(
-										encodedMasks[position+1 : position+9],
-									)
+									rows += binary.LittleEndian.Uint64(encodedMasks[position+1 : position+9])
 								}
-							default:
+							} else {
 								masks := block.Iterator()
 								for {
 									_, mask, ok := masks.Next()

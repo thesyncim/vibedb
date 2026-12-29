@@ -26,7 +26,7 @@ require (
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibejson v0.11.1 // indirect
 	github.com/thesyncim/vibemem v0.3.0 // indirect
-	github.com/thesyncim/vibetin v0.1.0 // indirect
+	github.com/thesyncim/vibetin v0.3.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect

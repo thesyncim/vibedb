@@ -18,7 +18,7 @@ type primaryExactTermKeySpan struct {
 
 func primaryExactChunk0Posting(tileID uint32, mask uint64) storeio.IndexTermLeafPosting {
 	return storeio.IndexTermLeafPosting{
-		Posting:    storeio.TermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))},
+		Posting:    storeio.IndexTermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))},
 		Live:       &primaryExactChunk0LiveSentinel,
 		Chunk0Bits: mask,
 		Chunk0Only: true,

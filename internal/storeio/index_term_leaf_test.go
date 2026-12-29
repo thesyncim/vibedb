@@ -5,11 +5,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/bits"
-	"reflect"
 	"runtime"
 	"testing"
+
+	"github.com/thesyncim/vibekit/crc32c"
 )
+
+var indexTermLeafChecksumZero [4]byte
+
+func indexTermLeafChecksum(encoded []byte) uint32 {
+	checksum := crc32.Update(0, crc32c.Table, encoded[:28])
+	checksum = crc32.Update(checksum, crc32c.Table, indexTermLeafChecksumZero[:])
+	return crc32.Update(checksum, crc32c.Table, encoded[32:])
+}
 
 type indexTermLeafFixture struct {
 	terms    []IndexTermLeafTerm
@@ -20,7 +30,6 @@ type indexTermLeafFixture struct {
 var indexTermLeafTestSink uint64
 
 func TestIndexTermLeafBuilderReuse(t *testing.T) {
-	assertPointerFree(t, reflect.TypeFor[indexTermLeafDerivedPosting]())
 	fixture := makeIndexTermLeafFixture(t, 48, 1)
 	id := indexTermLeafTestStoreID()
 	want, err := AppendIndexTermLeaf(nil, id, fixture.terms)
@@ -445,7 +454,7 @@ func TestIndexTermLeafOneMaskWordsRejectsUnalignedLeaf(t *testing.T) {
 	if !ok {
 		t.Fatal("aligned global direct block missed")
 	}
-	if _, _, _, ok := block.OneMaskWords(); !ok {
+	if _, _, words, ok := block.OneMaskWordsInto(nil); !ok || len(words) != 96 {
 		t.Fatal("aligned native mask words missed")
 	}
 
@@ -464,8 +473,8 @@ func TestIndexTermLeafOneMaskWordsRejectsUnalignedLeaf(t *testing.T) {
 	if _, _, masks, ok := block.OneMaskBits(); !ok || len(masks) != 96*8 {
 		t.Fatalf("portable mask bits = (%d,%t)", len(masks), ok)
 	}
-	if _, _, _, ok := block.OneMaskWords(); ok {
-		t.Fatal("unaligned native mask words accepted")
+	if _, _, words, ok := block.OneMaskWordsInto(nil); !ok || len(words) != 96 {
+		t.Fatal("unaligned mask words failed")
 	}
 }
 
@@ -655,7 +664,7 @@ func buildIndexTermLeafPosting(
 		t.Fatal(err)
 	}
 	result := IndexTermLeafPosting{
-		Posting: record,
+		Posting: termPostingToTermLeaf(record),
 		Live:    new([TermPostingTileChunks]uint64),
 	}
 	*result.Live = *live

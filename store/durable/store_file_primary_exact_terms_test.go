@@ -89,7 +89,7 @@ func buildPrimaryExactTerms(
 				return nil, storeio.ErrPrimaryExactIndexCorrupt
 			}
 			postings[postingAt] = storeio.IndexTermLeafPosting{
-				Posting: storeio.TermPosting{
+				Posting: storeio.IndexTermPosting{
 					TileID: tileID,
 					Rows:   uint16(bits.OnesCount64(maskBits)),
 				},

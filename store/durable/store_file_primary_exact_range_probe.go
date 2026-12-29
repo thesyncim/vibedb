@@ -625,8 +625,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
 				break
 			}
-			it := leaf.view.Range(lower, upper)
-			covered += it.Len()
+			lo, hi := leaf.view.RangeBounds(lower, upper)
+			covered += hi - lo
 		}
 		if covered > primaryExactCountedTerms {
 			workspace.terms = covered

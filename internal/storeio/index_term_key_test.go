@@ -198,12 +198,12 @@ func TestIndexTermKeyValidationRejectsMalformed(t *testing.T) {
 	nonCanonicalNumber = append(nonCanonicalNumber, number[len(number)-2:]...)
 	cases := [][]byte{
 		nil,
-		{indexTermKeyVersion, indexTermKeyTerminator},
+		{byte(DevelopmentFormatVersion), 0},
 		append([]byte{2}, valid[1:]...),
 		append([]byte(nil), valid[:len(valid)-1]...),
 		append(append([]byte(nil), valid...), 1),
-		{indexTermKeyVersion, 0xff, indexTermKeyTerminator},
-		append(append([]byte{indexTermKeyVersion}, bytes.Repeat([]byte{0x10}, PageCatalogMaxIndexColumns+1)...), indexTermKeyTerminator),
+		{byte(DevelopmentFormatVersion), 0xff, 0},
+		append(append([]byte{byte(DevelopmentFormatVersion)}, bytes.Repeat([]byte{0x10}, PageCatalogMaxIndexColumns+1)...), 0),
 		nonCanonicalNumber,
 	}
 	for _, key := range cases {
