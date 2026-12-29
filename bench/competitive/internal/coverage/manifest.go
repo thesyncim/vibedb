@@ -421,11 +421,9 @@ func BenchmarkCoverageManifest() []CoverageLane {
 			Targets:  []CoverageTarget{qualifiedChurnTarget("bounded long-churn health qualification")},
 		},
 		{
-			Dimension: "stability", Case: "periodic crashes", Status: CoverageImplemented,
-			Boundary: "The external RF3 qualification runs bounded kill/response cuts, two asymmetric directional partition/restart/heal loops, four 64-caller result-waiter waves, rolling restarts, and hard WAL/RSS growth bounds. It emits exact canonical TSV counters and fails closed without Linux physical-allocation, /proc RSS, signal, proxy, or synced-result controls. This is bounded qualification, not a time-based soak or failover-latency claim.",
+			Dimension: "stability", Case: "periodic crashes", Status: CoverageDiagnostic,
+			Boundary: "The exhaustive commit crash sweep exercises durable single-node commit boundaries. The external RF3 durability qualification lives in the vibedb-cluster repository.",
 			Targets: []CoverageTarget{
-				commandTarget("bounded external RF3 durability qualification", "bench/rf3chaos",
-					"-output=/tmp/vibedb-rf3-chaos.tsv", "-runs=9", "-timeout=5m"),
 				testTarget("exhaustive commit crash sweep", "store/durable", "TestFileStoreExhaustiveCommitCrashSweep"),
 			},
 		},
