@@ -114,7 +114,12 @@ mkdir -p "$run_dir/results" "$run_dir/diffs"
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/vibedb-pgcompat.XXXXXX")"
 server_pid=""
+active_container=""
 cleanup() {
+  if [[ -n "$active_container" ]]; then
+    docker rm -f "$active_container" >/dev/null 2>&1 || true
+    active_container=""
+  fi
   if [[ -n "$server_pid" ]]; then
     kill -TERM "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
@@ -147,24 +152,62 @@ address="$(tr -d '\r\n' < "$ready_file")"
 host="${address%:*}"
 port="${address##*:}"
 
+run_bounded() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --signal=TERM --kill-after=5 "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --signal=TERM --kill-after=5 "$seconds" "$@"
+  else
+    perl -e '
+      use POSIX qw(:sys_wait_h);
+      my ($secs, @cmd) = @ARGV;
+      my $pid = fork();
+      die "fork: $!" unless defined $pid;
+      if ($pid == 0) {
+        setpgrp(0, 0);
+        exec @cmd or die "exec $cmd[0]: $!";
+      }
+      my $deadline = time() + $secs;
+      my $term_sent = 0;
+      my $kill_at = 0;
+      my $kill_sent = 0;
+      while (1) {
+        my $r = waitpid($pid, WNOHANG);
+        if ($r == $pid) {
+          if ($kill_sent) { exit 137; }
+          if ($term_sent) { exit 124; }
+          exit(($? & 127) ? (128 + ($? & 127)) : ($? >> 8));
+        }
+        last if $r == -1;
+        my $now = time();
+        if (!$term_sent && $now >= $deadline) {
+          kill "TERM", -$pid;
+          $term_sent = 1;
+          $kill_at = $now + 5;
+        } elsif ($term_sent && !$kill_sent && $now >= $kill_at) {
+          kill "KILL", -$pid;
+          $kill_sent = 1;
+        }
+        select(undef, undef, undef, 0.1);
+      }
+      exit 1;
+    ' "$seconds" "$@"
+  fi
+}
+
+use_docker=0
+psql_container_script='t="$1"; shift; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=5 "$t" psql "$@" 2>&1; fi; exec psql "$@" 2>&1'
 if [[ -n "${VIBEDB_PSQL_IMAGE:-}" ]]; then
+  use_docker=1
   docker pull "${VIBEDB_PSQL_IMAGE}" >/dev/null
   # Merge inside the container. Docker forwards separate stdout and stderr
   # streams asynchronously, which can reorder diagnostics and echoed SQL.
-  psql_command=(docker run --rm -i --pull=never --network host
-    --volume "${corpus_dir}:/postgres-source:ro"
-    -e LC_MESSAGES=C
-    -e PGCLIENTENCODING=UTF8
-    -e PGTZ=America/Los_Angeles
-    -e PGDATESTYLE='Postgres, MDY'
-    -e PGSSLMODE=disable
-    -e PGGSSENCMODE=disable
-    -e PGAPPNAME
-    -e PG_ABS_SRCDIR=/postgres-source/src/test/regress
-    -e PG_LIBDIR=
-    -e PG_DLSUFFIX=
-    "${VIBEDB_PSQL_IMAGE}" sh -c 'exec psql "$@" 2>&1' psql)
-  "${psql_command[@]}" --version > "$run_dir/psql-version.txt"
+  # Wrap psql with timeout inside the container and bound the Go docker CLI
+  # externally with TERM + kill-after (Go binaries ignore SIGALRM).
+  run_bounded 30 docker run --rm --pull=never --network host \
+    "${VIBEDB_PSQL_IMAGE}" sh -c 'exec psql "$@" 2>&1' psql --version > "$run_dir/psql-version.txt"
 else
   psql_bin="${PSQL:-psql}"
   if ! command -v "$psql_bin" >/dev/null 2>&1; then
@@ -174,18 +217,6 @@ else
   psql_command=("$psql_bin")
   "${psql_command[@]}" --version > "$run_dir/psql-version.txt"
 fi
-
-run_bounded() {
-  local seconds="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout --signal=ALRM "$seconds" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout --signal=ALRM "$seconds" "$@"
-  else
-    perl -e '$seconds = shift @ARGV; alarm $seconds; exec @ARGV' "$seconds" "$@"
-  fi
-}
 
 printf 'test\tstatus\texit\tactual_errors\texpected_errors\tunsupported_hints\n' > "$run_dir/results.tsv"
 printf '# PostgreSQL %s compatibility report\n\n' "$POSTGRES_TAG" > "$run_dir/report.md"
@@ -201,8 +232,10 @@ exact_count=0
 mismatch_count=0
 timeout_count=0
 client_failure_count=0
+test_index=0
 
 for test_name in "${tests[@]}"; do
+  ((test_index += 1))
   if [[ ! "$test_name" =~ ^[A-Za-z0-9_.-]+$ ]]; then
     printf 'unsafe test name: %s\n' "$test_name" >&2
     exit 2
@@ -217,27 +250,57 @@ for test_name in "${tests[@]}"; do
   fi
 
   set +e
-  run_bounded "$per_test_timeout" env \
-    LC_MESSAGES=C \
-    PGCLIENTENCODING=UTF8 \
-    PGTZ=America/Los_Angeles \
-    PGDATESTYLE='Postgres, MDY' \
-    PGSSLMODE=disable \
-    PGGSSENCMODE=disable \
-    PGAPPNAME="pg_regress/${test_name}" \
-    PG_ABS_SRCDIR="${corpus_dir}/src/test/regress" \
-    PG_LIBDIR='' \
-    PG_DLSUFFIX='' \
-    "${psql_command[@]}" \
-      -X -a -q \
-      -v HIDE_TABLEAM=on \
-      -v HIDE_TOAST_COMPRESSION=on \
-      --host "$host" \
-      --port "$port" \
-      --username regress \
-      --dbname regression \
-      < "$input_file" > "$actual_file" 2>&1
-  command_status=$?
+  if ((use_docker)); then
+    active_container="vibedb-pgcompat-psql-$$-${test_index}"
+    run_bounded "$((per_test_timeout + 10))" docker run --rm -i --name "$active_container" --pull=never --network host \
+      --volume "${corpus_dir}:/postgres-source:ro" \
+      -e LC_MESSAGES=C \
+      -e PGCLIENTENCODING=UTF8 \
+      -e PGTZ=America/Los_Angeles \
+      -e PGDATESTYLE='Postgres, MDY' \
+      -e PGSSLMODE=disable \
+      -e PGGSSENCMODE=disable \
+      -e PGAPPNAME="pg_regress/${test_name}" \
+      -e PG_ABS_SRCDIR=/postgres-source/src/test/regress \
+      -e PG_LIBDIR= \
+      -e PG_DLSUFFIX= \
+      "${VIBEDB_PSQL_IMAGE}" sh -c "$psql_container_script" psql "$per_test_timeout" \
+        -X -a -q \
+        -v HIDE_TABLEAM=on \
+        -v HIDE_TOAST_COMPRESSION=on \
+        --host "$host" \
+        --port "$port" \
+        --username regress \
+        --dbname regression \
+        < "$input_file" > "$actual_file" 2>&1
+    command_status=$?
+    if [[ "$command_status" -eq 124 || "$command_status" -eq 137 || "$command_status" -eq 142 ]]; then
+      docker rm -f "$active_container" >/dev/null 2>&1 || true
+    fi
+    active_container=""
+  else
+    run_bounded "$per_test_timeout" env \
+      LC_MESSAGES=C \
+      PGCLIENTENCODING=UTF8 \
+      PGTZ=America/Los_Angeles \
+      PGDATESTYLE='Postgres, MDY' \
+      PGSSLMODE=disable \
+      PGGSSENCMODE=disable \
+      PGAPPNAME="pg_regress/${test_name}" \
+      PG_ABS_SRCDIR="${corpus_dir}/src/test/regress" \
+      PG_LIBDIR='' \
+      PG_DLSUFFIX='' \
+      "${psql_command[@]}" \
+        -X -a -q \
+        -v HIDE_TABLEAM=on \
+        -v HIDE_TOAST_COMPRESSION=on \
+        --host "$host" \
+        --port "$port" \
+        --username regress \
+        --dbname regression \
+        < "$input_file" > "$actual_file" 2>&1
+    command_status=$?
+  fi
   set -e
 
   # pg_regress accepts canonical output plus numbered alternatives. Match the
@@ -273,7 +336,7 @@ for test_name in "${tests[@]}"; do
   expected_errors="$(grep -c '^ERROR:' "$expected_file" || true)"
   unsupported_hints="$(grep -Eic '^ERROR:.*(not supported|unsupported feature|not implemented)' "$actual_file" || true)"
   status='mismatch'
-  if [[ "$command_status" -eq 124 || "$command_status" -eq 142 ]]; then
+  if [[ "$command_status" -eq 124 || "$command_status" -eq 137 || "$command_status" -eq 142 ]]; then
     status='timeout'
     ((timeout_count += 1))
   elif [[ "$command_status" -ne 0 ]]; then
