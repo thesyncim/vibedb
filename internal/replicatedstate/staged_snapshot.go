@@ -116,9 +116,10 @@ func PrepareStagedSnapshotFromCertifiedImage(
 func prepareStagedCaptureSnapshot(
 	cutSnapshot *durable.DatabaseSnapshot,
 	capture TransitionCaptureTarget,
+	emptyDigest [sha256.Size]byte,
 ) (uint64, [sha256.Size]byte, error) {
 	if capture.Table == nil && capture.Name == "" {
-		return 0, snapshotArtifactEmptyCaptureImageDigest(), nil
+		return 0, emptyDigest, nil
 	}
 	captureSnapshot, ok := cutSnapshot.Table(capture.Name)
 	if !ok || captureSnapshot == nil || captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
@@ -216,7 +217,7 @@ func prepareStagedSnapshot(
 	if userGeneration == 0 {
 		return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 	}
-	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&cutSnapshot, captureTarget)
+	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&cutSnapshot, captureTarget, snapshotArtifactEmptyCaptureImageDigest())
 	if err != nil {
 		return nil, errors.Join(err, cutSnapshot.Close())
 	}

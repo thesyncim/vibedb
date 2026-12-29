@@ -142,9 +142,10 @@ func TestSelfCorrelatedCatalogAutocommitPreparedEmptyAndWrappers(t *testing.T) {
 	if !rows.Next() {
 		t.Fatal("window wrapper returned no row")
 	}
-	var document []byte
+	var id, parent string
+	var active bool
 	var ordinal int64
-	if err := rows.Scan(&document, &ordinal); err != nil {
+	if err := rows.Scan(&id, &parent, &active, &ordinal); err != nil {
 		t.Fatal(err)
 	}
 	if rows.Next() {
@@ -156,14 +157,9 @@ func TestSelfCorrelatedCatalogAutocommitPreparedEmptyAndWrappers(t *testing.T) {
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var windowDocument struct {
-		ID string `json:"id"`
-	}
-	decodeErr := json.Unmarshal(document, &windowDocument)
-	if decodeErr != nil ||
-		windowDocument.ID != "p" || ordinal != 1 {
-		t.Fatalf("window wrapper = document:%s id:%q ordinal:%d error:%v",
-			document, windowDocument.ID, ordinal, decodeErr)
+	if id != "p" || parent != "none" || !active || ordinal != 1 {
+		t.Fatalf("window wrapper = id:%q parent:%q active:%v ordinal:%d",
+			id, parent, active, ordinal)
 	}
 
 	setQuery := selfCorrelatedDriverLeaf + ` UNION ALL ` + selfCorrelatedDriverLeaf

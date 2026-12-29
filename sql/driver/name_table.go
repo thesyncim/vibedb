@@ -45,15 +45,10 @@ func (t *nameTable[V]) slot(name string) int {
 		if i, ok := t.index.GetString(name); ok {
 			return int(i)
 		}
-	} else {
-		for i := range t.entries {
-			if t.entries[i].name == name {
-				return i
-			}
-		}
+		return -1
 	}
 	for i := range t.entries {
-		if eqFoldASCII(t.entries[i].name, name) {
+		if t.entries[i].name == name {
 			return i
 		}
 	}

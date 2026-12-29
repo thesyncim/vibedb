@@ -12,7 +12,6 @@ grouping, and zero-decompression packed-column scans.
 | --- | --- | --- | --- |
 | `darwin/arm64`, `linux/arm64` | `arm64_*.go` | NEON 2×`int64`/2×`float64`, 16×`uint8`/8×`uint16`, `FSQRT`, `FCVTZS` | `mmap(RW)` → verify → `mprotect(RX)` + icache flush |
 | `linux/amd64`, `darwin/amd64` | `amd64_*.go` | AVX2 4×`int64`/4×`float64`, 32×`uint8`/16×`uint16` (`VZEROUPPER`), `VSQRTSD`, `VCVTTSD2SI` | `mmap(RW)` → verify → `mprotect(RX)` |
-| `linux/riscv64` | `riscv64_*.go` | RV64IM 4×-unrolled NOT-NULL + RV64D scalar (`FSQRT.D`, `FCVT.L.D`) | `mmap(RW)` → verify → `mprotect(RX)` + icache flush |
 | `windows/amd64`, `windows/arm64` | `exec_windows.go` | Same emitters as Unix | `VirtualAlloc(RW)` → `RtlMoveMemory` → `VirtualProtect(RX)` → `FlushInstructionCache` |
 | `ppc64le`, `s390x`, `loong64`, `wasm`, `386`, `arm`, `-tags nojit` | `exec_fallback.go` + `exec_fallback_fast.go` | 4×-unrolled pure Go NOT-NULL fast path + full 3VL `EvalInterpreted` | No executable memory |
 
@@ -29,7 +28,7 @@ grouping, and zero-decompression packed-column scans.
   `sinkMeta` directly so adding an opcode or sink cannot silently drift.
 - `TestAllBackendsCoverAllOpsAndSinks` fails CI if any `Op` or `SinkKind` lacks
   metadata or fails to compile and match `EvalInterpreted` across ARM64, AMD64,
-  RV64IM/D, and fallback.
+  and fallback.
 
 ### Value Types
 
@@ -51,7 +50,7 @@ grouping, and zero-decompression packed-column scans.
 | `Coalesce` / `F64Coalesce` | If `!null(A)` return `(A, false)`; else `(B, null(B))`. |
 | `NullIf(A, B)` | If `!null(A) && !null(B) && A == B` return `(0, true)`; else `(A, null(A))`. |
 | `IsDistinctFrom(A, B)` | If both NULL → `0`; if exactly one NULL → `1`; else `b2i(A != B)`. Always non-NULL. |
-| `F64ToI64Trunc(x)` | `NaN` → `0`, `x >= 2^63` → `MaxInt64`, `x <= -2^63` → `MinInt64`, else truncate toward zero. Matches ARM64 `FCVTZS` and guarded AMD64/RV64D bit-for-bit. |
+| `F64ToI64Trunc(x)` | `NaN` → `0`, `x >= 2^63` → `MaxInt64`, `x <= -2^63` → `MinInt64`, else truncate toward zero. Matches ARM64 `FCVTZS` and guarded AMD64 bit-for-bit. |
 
 ## 4. `batchArgs` ABI Layout (`batchArgsSize = 408` bytes)
 
@@ -102,10 +101,6 @@ protects caller slices across every native call).
   `XMM0..XMM7` / `YMM0..YMM7` only; mandatory `VZEROUPPER` before final `RET`
   whenever VEX/AVX2 is used. Windows trampoline (`call_amd64_windows.s`) saves
   `RDI`/`RSI` per MS x64 ABI before dispatching.
-- **RV64IM/D:** `A0 (X10)` = immutable `argsPtr`; `A1 (X11)` = `rowIdx`;
-  `A2 (X12)` = `rowCount`; `A3..A4` = null masks; `A5` = hoisted `Spill`;
-  `A6..A7`, `T0..T6` = scratch; `F0..F7` only. Never writes `X2/sp`, `X1/ra`,
-  `X8..X9`, `X18..X26`, or `X27` (Go `g` register).
 
 ## 6. Formal Verification & Security Pipeline
 
@@ -115,7 +110,7 @@ protects caller slices across every native call).
    reduction, CSE, DCE (preserving `sinkMeta.NeedsValue` roots), and zone-map
    partial evaluation (`BlockSkip`, `BlockAllMatch`, `BlockPartial`).
 3. **Static Machine-Code Verification (`VerifyARM64Code`, `VerifyAMD64Code`,
-   `VerifyRISCV64Code`, `Verify*HashCode`, `Verify*PackedCode`):**
+   `Verify*HashCode`, `Verify*PackedCode`):**
    - Exact opcode & register allowlists (no traps, syscalls, indirect calls,
      callee-saved writes, or embedded early `RET`).
    - Instruction-boundary CFG target check for every branch.
@@ -143,9 +138,8 @@ protects caller slices across every native call).
    `exec_windows.go`, `CheckBounds`, and `amd64_emu_test.go` `emuMem`).
 3. Implement exact semantics in `interp.go` (the differential oracle) and, if
    NOT-NULL fast-path eligible, in `exec_fallback_fast.go`.
-4. Add emission to the appropriate backends (`arm64_*.go`, `amd64_*.go`,
-   `riscv64_*.go`), updating the static verifiers and emulators for any new
-   hardware encoding.
+4. Add emission to the appropriate backends (`arm64_*.go`, `amd64_*.go`),
+   updating the static verifiers and emulators for any new hardware encoding.
 5. Add edge-case verification in `selfcheck.go` (if adding a sink) and
    `ops_projection_test.go`.
 6. Run `TestAllBackendsCoverAllOpsAndSinks`, `-race` differential tests,

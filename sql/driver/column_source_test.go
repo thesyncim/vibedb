@@ -80,11 +80,20 @@ func TestDeclaredJoinColumn(t *testing.T) {
 				}
 				rows.Close()
 			}
+			// Multi-table SELECT * expands declared columns in FROM order, matching PostgreSQL.
+			starRows, err := c.QueryContext(ctx, "SELECT * FROM tickets, fares")
+			if err != nil {
+				t.Fatalf("SELECT * FROM tickets, fares: %v", err)
+			}
+			starCols, err := starRows.Columns()
+			starRows.Close()
+			if err != nil || len(starCols) != 6 {
+				t.Fatalf("SELECT * FROM tickets, fares columns = %v, err = %v; want 6 columns", starCols, err)
+			}
 			for _, q := range []string{
 				"SELECT shared FROM tickets, fares",
 				"SELECT missing FROM tickets, fares",
 				"SELECT seat FROM tickets t, tickets u",
-				"SELECT * FROM tickets, fares",
 				"SELECT price FROM fares f, (SELECT seat FROM tickets) t",
 			} {
 				if rows, err := c.QueryContext(ctx, q); err == nil {
