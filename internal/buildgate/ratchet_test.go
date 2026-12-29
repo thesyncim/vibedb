@@ -20,13 +20,12 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down to match origin/main 407bbc6d7 plus the pgwire
-	// writer helper restoration fix for #2628.
-	maxProdLibLOC = 1_148_518
+	// files. Ratcheted down to exact origin/main a7325ffd9.
+	maxProdLibLOC = 1_130_337
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
-	maxUnsafeProdFiles = 75
+	maxUnsafeProdFiles = 70
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.
