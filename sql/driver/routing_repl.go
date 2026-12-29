@@ -3,7 +3,6 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -22,15 +21,15 @@ func CompileConstraintProgram(placementColumns []string, where *sqlast.Expr) *Co
 	return repldriver.CompileConstraintProgram(placementColumns, where)
 }
 
-func newClusterRouting(cfg distribution.ClusterConfig) (*clusterRouting, error) {
+func newClusterRouting(cfg repldriver.ClusterConfig) (*clusterRouting, error) {
 	return repldriver.NewClusterRouting(cfg)
 }
 
 func documentShardKey(
 	document []byte,
 	binding *placementBinding,
-	dst []distribution.Scalar,
+	dst []repldriver.Scalar,
 	textScratch []byte,
-) ([]distribution.Scalar, []byte, error) {
+) ([]repldriver.Scalar, []byte, error) {
 	return repldriver.DocumentShardKey(document, binding, dst, textScratch)
 }

@@ -8,7 +8,6 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -34,7 +33,7 @@ const (
 // artifact stage. A completed but non-matching transition fails closed.
 func (d *Database) ResumeReplicatedSnapshotActivation(
 	expected ReplicatedShardStoreIdentity,
-	manifest replicatedstate.SnapshotArtifactManifest,
+	manifest repldriver.SnapshotArtifactManifest,
 	staticBootstrap *pb.Snapshot,
 	applyOptions ReplicatedApplyOptions,
 ) (activation ReplicatedChildActivation, resumed bool, err error) {
@@ -95,11 +94,11 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err != nil {
 		return activation, false, err
 	}
-	snapshotBase, err := replicatedstate.BuildSnapshotBase(manifest, staticBootstrap)
+	snapshotBase, err := repldriver.BuildSnapshotBase(manifest, staticBootstrap)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	certificate, err := replicatedstate.OpenSnapshotBase(snapshotBase)
+	certificate, err := repldriver.OpenSnapshotBase(snapshotBase)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
@@ -109,10 +108,10 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	machine, err := replicatedstate.OpenBundle(
+	machine, err := repldriver.OpenBundle(
 		replicatedStateBindingAt(expected, applyOptions.Placement.Range), staticBootstrap,
-		replicatedstate.TableTarget{Table: core.getReplicatedApplyTable(),
-			Validation: replicatedstate.ValidationOpaqueBinary,
+		repldriver.TableTarget{Table: core.getReplicatedApplyTable(),
+			Validation: repldriver.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits)},
 		relations, core.txnLog, claim.servingMachineOptions(expected),
 	)
@@ -143,7 +142,7 @@ type ReplicatedSnapshotStage struct {
 	table    *table
 	base     ReplicatedShardStoreIdentity
 	identity ReplicatedApplyIdentity
-	expected replicatedstate.SnapshotArtifactManifest
+	expected repldriver.SnapshotArtifactManifest
 	core     *repldriver.SnapshotStage
 }
 
@@ -187,25 +186,25 @@ func (h replSnapshotStageHost) EnsureClaim() any {
 	return &ReplicatedApply{owner: s.owner, database: s.database, table: s.table,
 		identity: s.identity, exclusiveConnector: true}
 }
-func (h replSnapshotStageHost) OpenMachine(claimAny any, staticBootstrap *pb.Snapshot) (*replicatedstate.Machine, error) {
+func (h replSnapshotStageHost) OpenMachine(claimAny any, staticBootstrap *pb.Snapshot) (*repldriver.Machine, error) {
 	s := h.stage
 	claim := claimAny.(*ReplicatedApply)
 	relations, err := replicatedApplyRelations(s.base, s.identity, s.database, claim)
 	if err != nil {
 		return nil, err
 	}
-	return replicatedstate.OpenBundle(
+	return repldriver.OpenBundle(
 		replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
-		replicatedstate.TableTarget{
+		repldriver.TableTarget{
 			Table:      s.database.getReplicatedApplyTable(),
-			Validation: replicatedstate.ValidationOpaqueBinary,
+			Validation: repldriver.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
 		},
 		relations,
 		s.database.txnLog, claim.servingMachineOptions(s.base),
 	)
 }
-func (h replSnapshotStageHost) CommitActivation(claimAny any, machine *replicatedstate.Machine, activationBaseDigest [32]byte) {
+func (h replSnapshotStageHost) CommitActivation(claimAny any, machine *repldriver.Machine, activationBaseDigest [32]byte) {
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
@@ -227,10 +226,10 @@ func (h replSnapshotStageHost) Release() error {
 // remain fail-closed until Activate installs the exact immutable snapshot base.
 func (d *Database) OpenReplicatedSnapshotStage(
 	expected ReplicatedShardStoreIdentity,
-	manifest replicatedstate.SnapshotArtifactManifest,
+	manifest repldriver.SnapshotArtifactManifest,
 	persistedCursor []byte,
 	applyOptions ReplicatedApplyOptions,
-	stageOptions replicatedstate.SnapshotArtifactStageOptions,
+	stageOptions repldriver.SnapshotArtifactStageOptions,
 ) (*ReplicatedSnapshotStage, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -289,13 +288,13 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		}
 	}
 	if core.checkpointGroup != nil {
-		cursor, cursorErr := replicatedstate.OpenSnapshotArtifactCursor(persistedCursor)
+		cursor, cursorErr := repldriver.OpenSnapshotArtifactCursor(persistedCursor)
 		members, membersErr := replicatedApplyCheckpointMembers(expected, core)
 		offset := cursor.Offset()
 		owns := membersErr == nil && core.checkpointGroup.Owns(members)
-		footerOffset, footerBound := uint64(0), manifest.EncodedBytes >= replicatedstate.SnapshotArtifactFooterBytes
+		footerOffset, footerBound := uint64(0), manifest.EncodedBytes >= repldriver.SnapshotArtifactFooterBytes
 		if footerBound {
-			footerOffset = manifest.EncodedBytes - replicatedstate.SnapshotArtifactFooterBytes
+			footerOffset = manifest.EncodedBytes - repldriver.SnapshotArtifactFooterBytes
 		}
 		if !footerBound || cursorErr != nil || membersErr != nil || offset != footerOffset || !owns {
 			return nil, ReplicatedApplyIdentity{}, errors.Join(
@@ -323,10 +322,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
 	if capture := core.getReplicatedCaptureTable(); capture != nil {
-		stageOptions.Capture = replicatedstate.TableTarget{
+		stageOptions.Capture = repldriver.TableTarget{
 			Table:      capture,
-			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits: replicatedstate.TableLimits{
+			Validation: repldriver.ValidationOpaqueBinary,
+			Limits: repldriver.TableLimits{
 				MaxKeyBytes:          capture.MaxKeyBytes(),
 				MaxDocumentBytes:     capture.MaxDocumentBytes(),
 				MaxDistinctMutations: capture.MaxBatchDocuments(),
@@ -334,19 +333,19 @@ func (d *Database) OpenReplicatedSnapshotStage(
 			},
 		}
 	}
-	systemTarget := replicatedstate.TableTarget{
+	systemTarget := repldriver.TableTarget{
 		Table:      core.getReplicatedApplyTable(),
-		Validation: replicatedstate.ValidationOpaqueBinary,
+		Validation: repldriver.ValidationOpaqueBinary,
 		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
-	var stage *replicatedstate.SnapshotArtifactStage
+	var stage *repldriver.SnapshotArtifactStage
 	if expected.RelationCount == 1 {
 		stageOptions.LocalIndexes = relations[0].LocalIndexes
-		stage, err = replicatedstate.NewSnapshotArtifactStageWithOptions(
+		stage, err = repldriver.NewSnapshotArtifactStageWithOptions(
 			manifest, systemTarget, relations[0].Target, persistedCursor, stageOptions,
 		)
 	} else {
-		stage, err = replicatedstate.NewBundleSnapshotArtifactStageWithOptions(
+		stage, err = repldriver.NewBundleSnapshotArtifactStageWithOptions(
 			manifest, systemTarget, relations, persistedCursor, stageOptions,
 		)
 	}
@@ -383,10 +382,10 @@ func (s *ReplicatedSnapshotStage) Offset() uint64 {
 
 func (s *ReplicatedSnapshotStage) Receive(
 	r io.Reader,
-	persist replicatedstate.SnapshotCursorPersistence,
-) (replicatedstate.SnapshotArtifactManifest, error) {
+	persist repldriver.SnapshotCursorPersistence,
+) (repldriver.SnapshotArtifactManifest, error) {
 	if s == nil || s.core == nil {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedSnapshotStageClosed
+		return repldriver.SnapshotArtifactManifest{}, ErrReplicatedSnapshotStageClosed
 	}
 	return s.core.Receive(r, persist)
 }

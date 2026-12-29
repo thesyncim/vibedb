@@ -3,17 +3,16 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/repldriver"
 )
 
 type (
-	driverReadCut        = replicatedstate.DataReadCut
-	driverRelationID     = replication.RelationID
-	driverSourceRecovery = replicatedstate.SchemaSourceRecoveryProof
+	driverReadCut        = repldriver.DataReadCut
+	driverRelationID     = repldriver.RelationID
+	driverSourceRecovery = repldriver.SchemaSourceRecoveryProof
 )
 
 const (
-	driverSystemTableName            = replicatedstate.SystemTableName
-	driverTransitionCaptureTableName = replicatedstate.TransitionCaptureTableName
+	driverSystemTableName            = repldriver.SystemTableName
+	driverTransitionCaptureTableName = repldriver.TransitionCaptureTableName
 )

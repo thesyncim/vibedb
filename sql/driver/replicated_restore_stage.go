@@ -8,7 +8,6 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -72,7 +71,7 @@ func (h replRestoreStageHost) SetCheckpointGroup(group *durable.CheckpointGroup)
 }
 
 func (h replRestoreStageHost) PrepareActivation(_ repldriver.RestoreActivationSpec) (
-	any, []replicatedstate.RelationTable, []durable.NamedTable, replicatedstate.Options, error,
+	any, []repldriver.RelationTable, []durable.NamedTable, repldriver.Options, error,
 ) {
 	s := h.stage
 	claim := &ReplicatedApply{
@@ -81,21 +80,21 @@ func (h replRestoreStageHost) PrepareActivation(_ repldriver.RestoreActivationSp
 	}
 	relations, err := replicatedApplyRelations(s.base, s.identity, s.database, claim)
 	if err != nil {
-		return nil, nil, nil, replicatedstate.Options{}, err
+		return nil, nil, nil, repldriver.Options{}, err
 	}
 	members, err := replicatedApplyCheckpointMembers(s.base, s.database)
 	if err != nil {
-		return nil, nil, nil, replicatedstate.Options{}, err
+		return nil, nil, nil, repldriver.Options{}, err
 	}
 	return claim, relations, members, claim.servingMachineOptions(s.base), nil
 }
 
-func (h replRestoreStageHost) ValidateProjectionRow(validator replicatedstate.MutationValidator, key, value []byte) bool {
+func (h replRestoreStageHost) ValidateProjectionRow(validator repldriver.MutationValidator, key, value []byte) bool {
 	image, ok := validator.(*replicatedSQLMutationValidator)
-	return ok && image.ValidateImageRow(key, value) == replicatedstate.MutationValidationAccept
+	return ok && image.ValidateImageRow(key, value) == repldriver.MutationValidationAccept
 }
 
-func (h replRestoreStageHost) CommitActivation(claimAny any, machine *replicatedstate.Machine, activationBaseDigest [32]byte) {
+func (h replRestoreStageHost) CommitActivation(claimAny any, machine *repldriver.Machine, activationBaseDigest [32]byte) {
 	claim := claimAny.(*ReplicatedApply)
 	claim.machine = machine
 	claim.activationBasePending = activationBaseDigest
@@ -119,7 +118,7 @@ func (h replRestoreStageHost) Release() error {
 // cursor durably ordered after previously materialized relation chunks.
 func (d *Database) OpenReplicatedRestoreStage(
 	expected ReplicatedShardStoreIdentity,
-	source replicatedstate.SnapshotArtifactManifest,
+	source repldriver.SnapshotArtifactManifest,
 	persistedCursor []byte,
 	applyOptions ReplicatedApplyOptions,
 ) (*ReplicatedRestoreStage, ReplicatedApplyIdentity, error) {
@@ -130,8 +129,8 @@ func (d *Database) OpenReplicatedRestoreStage(
 // and installs only the caller's operation-bound, ordered singleton projection.
 // The caller must authenticate the projection before acquiring this owner.
 func (d *Database) OpenReplicatedRestoreProjection(expected ReplicatedShardStoreIdentity,
-	source replicatedstate.SnapshotArtifactManifest, persistedCursor []byte,
-	applyOptions ReplicatedApplyOptions, rows []replicatedstate.ProjectionRow,
+	source repldriver.SnapshotArtifactManifest, persistedCursor []byte,
+	applyOptions ReplicatedApplyOptions, rows []repldriver.ProjectionRow,
 ) (*ReplicatedRestoreStage, ReplicatedApplyIdentity, error) {
 	owned, err := repldriver.ValidateAndCloneProjectionRows(
 		int(expected.RelationCount), applyOptions.TxnLimits.MaxDocuments, int64(applyOptions.TxnLimits.MaxBytes), rows,
@@ -143,8 +142,8 @@ func (d *Database) OpenReplicatedRestoreProjection(expected ReplicatedShardStore
 }
 
 func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdentity,
-	source replicatedstate.SnapshotArtifactManifest, persistedCursor []byte,
-	applyOptions ReplicatedApplyOptions, projection []replicatedstate.ProjectionRow,
+	source repldriver.SnapshotArtifactManifest, persistedCursor []byte,
+	applyOptions ReplicatedApplyOptions, projection []repldriver.ProjectionRow,
 ) (*ReplicatedRestoreStage, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -194,10 +193,10 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if core.txnLog == nil || core.txnLog.Options() != expectedTxnLogOptions(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	var cursor *replicatedstate.SnapshotArtifactCursor
+	var cursor *repldriver.SnapshotArtifactCursor
 	var err error
 	if len(persistedCursor) != 0 {
-		cursor, err = replicatedstate.OpenSnapshotArtifactCursor(persistedCursor)
+		cursor, err = repldriver.OpenSnapshotArtifactCursor(persistedCursor)
 		if err != nil || !repldriver.RestorePrefixMatchesSource(cursor, source) {
 			return nil, ReplicatedApplyIdentity{}, errors.Join(ErrReplicatedRestoreStageProof, err)
 		}
@@ -239,7 +238,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if projection != nil {
 		validator := newReplicatedSQLMutationValidator(expected, table, identity.Placement)
 		for _, row := range projection {
-			if validator.ValidateImageRow(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
+			if validator.ValidateImageRow(row.Key, row.Value) != repldriver.MutationValidationAccept {
 				return nil, identity, ErrReplicatedRestoreStageProof
 			}
 		}
@@ -274,7 +273,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	return stage, identity, nil
 }
 
-func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, prefix replicatedstate.SnapshotArtifactManifest) bool {
+func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, prefix repldriver.SnapshotArtifactManifest) bool {
 	if core == nil {
 		return false
 	}
@@ -304,11 +303,11 @@ func (s *ReplicatedRestoreStage) Offset() uint64 {
 
 // Receive authenticates the source range at Offset, applies only user
 // relation rows, and persists a cursor after each fully durable chunk.
-func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist replicatedstate.SnapshotCursorPersistence) (
-	replicatedstate.SnapshotArtifactManifest, error,
+func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist repldriver.SnapshotCursorPersistence) (
+	repldriver.SnapshotArtifactManifest, error,
 ) {
 	if s == nil || s.core == nil {
-		return replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedRestoreStageClosed
+		return repldriver.SnapshotArtifactManifest{}, ErrReplicatedRestoreStageClosed
 	}
 	return s.core.Receive(r, persist)
 }
@@ -318,8 +317,8 @@ func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist replicatedstate.Sn
 // non-serving apply claim plus snapshot base.
 func (s *ReplicatedRestoreStage) Activate(
 	staticBootstrap *pb.Snapshot,
-	cut replicatedstate.StagedSnapshotCut,
-	artifactOptions replicatedstate.SnapshotArtifactOptions,
+	cut repldriver.StagedSnapshotCut,
+	artifactOptions repldriver.SnapshotArtifactOptions,
 ) (ReplicatedChildActivation, error) {
 	if s == nil || s.core == nil {
 		return ReplicatedChildActivation{}, ErrReplicatedRestoreStageClosed

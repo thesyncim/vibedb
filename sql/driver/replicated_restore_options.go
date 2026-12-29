@@ -3,9 +3,7 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/repldriver"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -32,7 +30,7 @@ func (h replSplitCaptureHost) CaptureTable() *durable.Table {
 	return h.apply.database.getReplicatedCaptureTable()
 }
 
-func (h replSplitCaptureHost) ValidateSplitRelations(partitioner *rangesplit.Partitioner, proofErr error) error {
+func (h replSplitCaptureHost) ValidateSplitRelations(partitioner *repldriver.Partitioner, proofErr error) error {
 	return validateReplicatedSplitRelations(h.apply.database.replicatedBundleIdentityLocked(h.base), partitioner, proofErr)
 }
 
@@ -40,14 +38,14 @@ func (h replSplitCaptureHost) EnsureCaptureTable() (*durable.Table, error) {
 	return h.apply.database.ensureReplicatedCaptureStorageLocked()
 }
 
-func (h replSplitCaptureHost) RelationStorage() replicatedstate.RelationStorage {
+func (h replSplitCaptureHost) RelationStorage() repldriver.RelationStorage {
 	return h.apply
 }
 
 // servingMachineOptions is the configuration every serving state machine of
 // this claim shares, however the claim was minted: opened from disk, activated
 // from a split child, installed from a snapshot, or restored.
-func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
+func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) repldriver.Options {
 	identity := a.identity
 	return repldriver.BuildServingMachineOptions(
 		replSplitCaptureHost{apply: a, base: base.Clone()},
