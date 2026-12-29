@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // CopyField represents one decoded field from a PostgreSQL COPY text row.

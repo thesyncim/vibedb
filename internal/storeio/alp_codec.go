@@ -9,7 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // ALP1 implements Adaptive Lossless Floating-Point and Exact Decimal Spelling

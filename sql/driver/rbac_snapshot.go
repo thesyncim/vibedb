@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"

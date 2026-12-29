@@ -5,7 +5,7 @@ import (
 	"hash/maphash"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

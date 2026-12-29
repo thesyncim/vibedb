@@ -2,7 +2,7 @@ package executionpin
 
 import (
 	"encoding/binary"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 )
 

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"

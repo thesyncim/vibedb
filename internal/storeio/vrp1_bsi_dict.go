@@ -7,7 +7,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // VBD1 is a zero-copy, fail-closed, Castagnoli CRC32C-checked Order-Preserving

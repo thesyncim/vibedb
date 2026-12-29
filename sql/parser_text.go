@@ -4,7 +4,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

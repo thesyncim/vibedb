@@ -9,7 +9,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // ArchiverOptions configures concurrency, bandwidth throttling, and transient

@@ -5,7 +5,7 @@ package driver
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
 

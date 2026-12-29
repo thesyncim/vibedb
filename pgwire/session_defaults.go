@@ -3,7 +3,7 @@ package pgwire
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson/x/byteview"
 )

@@ -4,7 +4,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // Interval is a PostgreSQL interval: months, days and microseconds kept

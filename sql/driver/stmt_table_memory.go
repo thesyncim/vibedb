@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibejson/x/byteview"
 )

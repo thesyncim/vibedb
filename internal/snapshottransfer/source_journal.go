@@ -7,7 +7,7 @@ import (
 	"errors"
 	"hash/crc32"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 const (

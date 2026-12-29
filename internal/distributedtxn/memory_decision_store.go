@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
-	"github.com/thesyncim/vibedb/internal/flatmap"
+	"github.com/thesyncim/vibekit/flatmap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 

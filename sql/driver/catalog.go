@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/resourceguard"

@@ -1,6 +1,6 @@
 package rangeidx
 
-import "github.com/thesyncim/vibedb/internal/flatmap"
+import "github.com/thesyncim/vibekit/flatmap"
 
 // u64U64Map is a pointer-free open-addressing map[uint64]uint64 backed by flatmap.Table.
 type u64U64Map struct {

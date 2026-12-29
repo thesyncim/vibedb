@@ -36,7 +36,7 @@ checksums.
   prefixed with `0x`.
 - **CRC32C** always refers to the Castagnoli polynomial (`crc32.Castagnoli`),
   computed through the shared table in
-  [`internal/crc32c`](../../internal/crc32c/crc32c.go) (`storeio.PageChecksum`).
+  [`vibekit/crc32c`](https://github.com/thesyncim/vibekit/blob/main/crc32c/crc32c.go) (`storeio.PageChecksum`).
 - **SHA-256** checksums in `internal/replicatedstate` are domain-separated:
   `SHA-256(domain || body)`.
 - **Fail-closed decoding:** every decoder rejects wrong magic bytes,
@@ -114,12 +114,12 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VJOURNAL` | `56 4a 4f 55 52 4e 41 4c` | Format 0 redo journal header | LE; checksummed | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VRED` | `0x44455256` | Format 0 redo record frame | LE; sector-padded CRC32C pair | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VJW1` | `0x31574a56` | Front-coded LZ4 batch body inside `VRED` | LE; enclosing `VRED` CRC32C pair | Live | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) |
-| `MVB1` | `0x3142564d` | Sparse visibility-delta MVCC bitset frame | LE; header + trailing CRC32C | Live (single-consumer) | [`internal/delta/mvcc_bitset.go`](../../internal/delta/mvcc_bitset.go), [`sql/driver/memory_fast_index.go`](../../sql/driver/memory_fast_index.go) |
+| `MVB1` | `0x3142564d` | Sparse visibility-delta MVCC bitset frame | LE; header + trailing CRC32C | Live (single-consumer) | [`vibekit/delta/mvcc_bitset.go`](https://github.com/thesyncim/vibekit/blob/main/delta/mvcc_bitset.go), [`sql/driver/memory_fast_index.go`](../../sql/driver/memory_fast_index.go) |
 | `VTXNMRK\x00` | `56 54 58 4e 4d 52 4b 00` | Cross-table transaction marker | LE; checksummed | Live | [`internal/storeio/txn_marker.go`](../../internal/storeio/txn_marker.go) |
 | `VSP1` | `0x31505356` | Format 0 split image archive | LE; SHA-256 | Live | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go) |
 | `VQS1` | `0x31535156` | Out-of-core query spill block | LE; header CRC32C + trailing full-block CRC32C | Live | [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) |
 | `STRROOT0` | `53 54 52 52 4f 4f 54 30` | Segmented tablet router root | LE; checksummed | Live | [`internal/storeio/segmented_tablet_router.go`](../../internal/storeio/segmented_tablet_router.go) |
-| `AMLAB000` / `AHLAB000` | ASCII 8 B | Tablet anchor map and handle | LE; checksummed | Live | [`internal/storeio/tablet_anchor_map.go`](../../internal/storeio/tablet_anchor_map.go), [`tablet_anchor_handle.go`](../../internal/storeio/tablet_anchor_handle.go) |
+| `AMLAB000` / `AHLAB000` | ASCII 8 B | Tablet anchor map and handle | LE; checksummed | Live | [`internal/storeio/tablet_anchor_map.go`](../../internal/storeio/tablet_anchor_map.go) |
 | `VIBERVC\x00` | `56 49 42 45 52 56 43 00` | Durable root vector record | LE; checksummed | Live | [`internal/storeio/root_vector.go`](../../internal/storeio/root_vector.go) |
 | `VIBECPG\x00` / `VIBECPM\x00` / `VIBECMI\x00` | ASCII 8 B | Checkpoint group, membership, and resize intent | LE; checksummed | Live | [`store/durable/checkpoint_group.go`](../../store/durable/checkpoint_group.go) |
 | `VDBCAT\x00\x02` | `56 44 42 43 41 54 00 02` | Durable catalog commit envelope | LE; checksummed | Live | [`sql/driver/catalog_envelope.go`](../../sql/driver/catalog_envelope.go) |
@@ -134,7 +134,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `EF01` | `0x31304645` | Succinct Elias-Fano monotone postings | LE; trailing 4 B CRC32C | Live | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) |
 | `BFF1` | `0x31464642` | 3-wise Binary Fuse filter (8-bit / 16-bit) | LE; trailing 4 B CRC32C | Live | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) |
 | `TRG1` | `0x31475254` | Roaring trigram substring `LIKE` index | LE; CRC32C validated | Live | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) |
-| `VBM1` | `0x314d4256` | Canonical 64K Array/Bitmap/Run container | LE; trailing 4 B CRC32C | Live | [`internal/bitmap/codec.go`](../../internal/bitmap/codec.go) |
+| `VBM1` | `0x314d4256` | Canonical 64K Array/Bitmap/Run container | LE; trailing 4 B CRC32C | Live | [`vibekit/bitmap/codec.go`](https://github.com/thesyncim/vibekit/blob/main/bitmap/codec.go) |
 | `VRP1` | `0x31505256` | Hybrid Roaring + Run + Elias-Fano postings | LE; trailing 4 B CRC32C | Live | [`internal/storeio/roaring_postings.go`](../../internal/storeio/roaring_postings.go) |
 | `BSI1` | `0x31495342` | Bit-sliced index over `VRP1` slices | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) |
 | `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) |

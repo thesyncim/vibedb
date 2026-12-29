@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/pageio"
 
 	"github.com/thesyncim/vibedb/internal/pgfts"

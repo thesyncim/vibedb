@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 // The orderedkey tuple a row is stored under is the placement mapper's

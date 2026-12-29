@@ -12,7 +12,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // BeginDataRow appends the 7-byte PGv3 DataRow ('D') message header with a

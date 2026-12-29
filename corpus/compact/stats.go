@@ -7,7 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // baseStats adapts a BaseReader to the exact base statistics and hooks that

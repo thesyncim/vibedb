@@ -3,7 +3,7 @@ package store
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type inMemIntStripe struct {

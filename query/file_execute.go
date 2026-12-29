@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/planner"

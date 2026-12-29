@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	driver "github.com/thesyncim/vibedb/sql/driver"

@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func makeFilterTestUnitVec(rng *rand.Rand, dim int) []float32 {

@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"

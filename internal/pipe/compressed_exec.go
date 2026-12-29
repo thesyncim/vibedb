@@ -6,7 +6,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // FDNullCode marks a NULL value in an FDMapping table or residual override.

@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	sqlast "github.com/thesyncim/vibedb/sql"

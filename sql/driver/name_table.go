@@ -3,7 +3,7 @@ package driver
 import (
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // nameTable keeps catalog and transaction entries dense. Small catalogs need

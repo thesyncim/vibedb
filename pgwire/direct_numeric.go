@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 	"github.com/thesyncim/vibedb/query"
 )
 

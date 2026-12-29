@@ -1,6 +1,6 @@
 package pginput
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 // decodeDateTime splits text into fields and assigns each the way
 // PostgreSQL's ParseDateTime/DecodeDateTime do for the date and time types.

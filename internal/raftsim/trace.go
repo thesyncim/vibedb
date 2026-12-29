@@ -3,7 +3,7 @@ package raftsim
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"hash/crc32"
 )
 

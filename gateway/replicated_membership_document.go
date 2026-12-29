@@ -8,7 +8,7 @@ import (
 	"sort"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	vibejson "github.com/thesyncim/vibejson"
 )

@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // TempPrefix marks temporary staging files created by Builder.WriteFile prior

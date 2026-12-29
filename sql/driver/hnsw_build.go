@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"

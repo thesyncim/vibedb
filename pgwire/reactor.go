@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/coremesh"
-	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibekit/cores"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"golang.org/x/sys/unix"

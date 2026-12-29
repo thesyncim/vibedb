@@ -5,7 +5,7 @@ import (
 	"errors"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/codec"
 	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/exprjit"

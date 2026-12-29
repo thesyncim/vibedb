@@ -2,7 +2,7 @@
 
 package pginput
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 func allBits01(s string) bool              { return allBits01Scalar(s) }
 func allHexASCII(s string) bool            { return allHexASCIIScalar(s) }

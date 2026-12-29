@@ -8,7 +8,7 @@ import (
 	"math/bits"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 const (

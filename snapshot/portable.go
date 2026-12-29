@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"

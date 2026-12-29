@@ -12,7 +12,7 @@ import (
 	"math"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/idxutil/indexfile"
 	"github.com/thesyncim/vibedb/internal/indexio"
 )

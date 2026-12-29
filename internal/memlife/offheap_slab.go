@@ -4,7 +4,7 @@ import (
 	"math"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibekit/bufpoison"
 )
 
 // SlabHandle identifies a live slot within an OffHeapSlab.

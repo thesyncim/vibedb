@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // Numeric checks a PostgreSQL numeric input without expanding its exponent.

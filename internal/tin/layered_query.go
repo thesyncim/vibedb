@@ -1,6 +1,6 @@
 package tin
 
-import "github.com/thesyncim/vibedb/internal/filterset"
+import "github.com/thesyncim/vibekit/filterset"
 
 // Match appends every live document matching q, ascending: the base
 // layer's live matches and the delta's, merged. Warm calls with a reused

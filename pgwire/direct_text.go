@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // timestampTextCache reuses the YYYY-MM-DD HH:MM:SS prefix for consecutive

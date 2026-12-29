@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/textscan"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

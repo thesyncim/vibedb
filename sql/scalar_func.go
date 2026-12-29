@@ -1,7 +1,7 @@
 package sql
 
 import (
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // builtinScalarFuncName recognizes standard PostgreSQL scalar function names

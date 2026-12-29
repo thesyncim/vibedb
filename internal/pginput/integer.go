@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 var (

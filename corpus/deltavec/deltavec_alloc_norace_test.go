@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func assertZeroAllocsExact(t *testing.T, name string, runs int, fn func()) {

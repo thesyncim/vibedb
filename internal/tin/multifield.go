@@ -5,7 +5,7 @@ import (
 	"math"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // FieldSpec configures one named text field inside a MultiFieldIndex.

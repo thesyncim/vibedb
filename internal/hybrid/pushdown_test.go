@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colbert"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/internal/storeio"

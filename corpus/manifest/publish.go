@@ -7,7 +7,7 @@ import (
 	"math"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type verifiedArtifactKey struct {

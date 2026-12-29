@@ -1,6 +1,6 @@
 package pgdump
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 func findTabOrSlash(b []byte) (int, bool) {
 	pos := textscan.FindEither(b, '\t', '\\')

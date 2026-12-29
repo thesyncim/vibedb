@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 type shardActionGrantEntry struct {

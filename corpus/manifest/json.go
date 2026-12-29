@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/textscan"
+	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // ParseManifestJSON strictly decodes a GenerationManifest from JSON, rejecting

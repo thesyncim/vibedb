@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 func makeFilterSparseVec(rng *rand.Rand, dim uint32, nnz int, allowNeg bool) SparseVec {

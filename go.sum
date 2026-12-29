@@ -14,6 +14,10 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/thesyncim/vibejson v0.11.1 h1:4OTWBxAhuIeGa07DjgPv3fX6Ee7tNBNVVMMi6/u9Yr4=
 github.com/thesyncim/vibejson v0.11.1/go.mod h1:G4TBr+6QraiYUM7Uk/yGu+G37rCM3lvqemndeNWQO6o=
+github.com/thesyncim/vibekit v0.2.0 h1:H4ZMdETmAQvWQv9k+vTFyorgBP3tI73s2mfF48ao2Do=
+github.com/thesyncim/vibekit v0.2.0/go.mod h1:xwtn0CmCtCZSGEnZ3Pevs5SgAfJDNr4qXVjIA86wO0U=
+github.com/thesyncim/vibemem v0.1.2 h1:dk2tgfMeGMV8CvmUfVaQso1U3M/7ZvtNOhjWCXW4w6g=
+github.com/thesyncim/vibemem v0.1.2/go.mod h1:ZmMIQKWYrw1+bdvdbiXJ3CFl/47oOk0G9qyapBWVYeM=
 go.etcd.io/raft/v3 v3.7.0 h1:BGzlwx07bLv8PW6OU5HObuz1y4hlPZUXA07pM1mPUh4=
 go.etcd.io/raft/v3 v3.7.0/go.mod h1:6gX6T2X907DjnjsFLODnTxba77stjs84W9gTTI0GUNA=
 golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=

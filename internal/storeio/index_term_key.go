@@ -3,7 +3,7 @@ package storeio
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibekit/orderedkey"
 )
 
 const (

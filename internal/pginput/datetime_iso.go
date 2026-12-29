@@ -1,6 +1,6 @@
 package pginput
 
-import "github.com/thesyncim/vibedb/internal/textscan"
+import "github.com/thesyncim/vibekit/textscan"
 
 func parse2Digits(s string) int {
 	_ = s[1]

@@ -9,7 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // OpenStack opens 0..N VDELTA01 delta segment files in ascending DeltaSeq

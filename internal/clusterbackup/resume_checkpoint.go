@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 func verifyChunkBlobFile(root *os.Root, chunkHash [sha256.Size]byte, expectedRawBytes, expectedStoredBytes uint32) (chunkMeta, error) {

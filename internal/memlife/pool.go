@@ -3,7 +3,7 @@ package memlife
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibekit/bufpoison"
 )
 
 // Pool is a typed, bounded, zero-allocation wrapper around sync.Pool.

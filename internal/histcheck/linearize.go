@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 )
 
 // Per-key linearizability of writes, leader reads and strong reads (each

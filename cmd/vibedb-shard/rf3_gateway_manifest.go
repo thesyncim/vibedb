@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
-	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibejson"
 )

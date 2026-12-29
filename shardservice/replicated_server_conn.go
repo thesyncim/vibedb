@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibekit/bufpoison"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"

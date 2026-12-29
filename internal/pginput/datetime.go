@@ -3,7 +3,7 @@ package pginput
 import (
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // Error is a PostgreSQL input-function failure carrying its SQLSTATE. Values

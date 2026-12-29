@@ -8,7 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus"
 	"github.com/thesyncim/vibedb/corpus/delta"
-	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibekit/filterset"
 )
 
 // resolveOrdinalFilter normalizes nil and typed-nil OrdinalFilter values
