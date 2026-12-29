@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -76,12 +77,7 @@ func markVCSBBadCol(router *storeio.ResidentPrimaryRouter, gen, rows uint64, bad
 		vcsbColCache.mu.Unlock()
 		return
 	}
-	vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{
-		router:  router,
-		gen:     gen,
-		rows:    rows,
-		badCols: mask,
-	}
+	vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{router: router, gen: gen, rows: rows, badCols: mask}
 	vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
 	vcsbColCache.mu.Unlock()
 }
@@ -226,21 +222,9 @@ func buildVCSBCachedCols(
 		}
 		return a, b, 0, 0, false
 	}
-	a = vcsbCachedCol{
-		physCol:  colA,
-		vals:     valsA,
-		nulls:    nullsA,
-		hasNulls: hasNullsA,
-		safeSum:  vcsbInt64SliceSafeSum(valsA),
-	}
+	a = vcsbCachedCol{physCol: colA, vals: valsA, nulls: nullsA, hasNulls: hasNullsA, safeSum: vcsbInt64SliceSafeSum(valsA)}
 	if needB {
-		b = vcsbCachedCol{
-			physCol:  colB,
-			vals:     valsB,
-			nulls:    nullsB,
-			hasNulls: hasNullsB,
-			safeSum:  vcsbInt64SliceSafeSum(valsB),
-		}
+		b = vcsbCachedCol{physCol: colB, vals: valsB, nulls: nullsB, hasNulls: hasNullsB, safeSum: vcsbInt64SliceSafeSum(valsB)}
 	} else {
 		b = a
 	}
@@ -249,19 +233,11 @@ func buildVCSBCachedCols(
 	vcsbColCache.mu.Lock()
 	targetIdx := findVCSBCacheEntryLocked(router, gen, rows)
 	if targetIdx < 0 {
-		cols := make([]vcsbCachedCol, 0, 2)
-		cols = append(cols, a)
+		cols := []vcsbCachedCol{a}
 		if needB {
 			cols = append(cols, b)
 		}
-		vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{
-			router:   router,
-			gen:      gen,
-			rows:     rows,
-			batches:  batches,
-			peakRows: peakRows,
-			cols:     cols,
-		}
+		vcsbColCache.entries[vcsbColCache.nextIdx] = &vcsbSnapCacheEntry{router: router, gen: gen, rows: rows, batches: batches, peakRows: peakRows, cols: cols}
 		vcsbColCache.nextIdx = (vcsbColCache.nextIdx + 1) % vcsbCacheSlots
 		vcsbColCache.mu.Unlock()
 		return a, b, batches, peakRows, true
@@ -298,7 +274,7 @@ type vcsbPipeKey struct {
 
 var (
 	vcsbJITCodeCache  = exprjit.NewCodeCache(exprjit.DefaultCodeCacheBytes)
-	vcsbPipeScratch   = sync.Pool{New: func() any { return exprjit.NewPipelineScratch(0, 0) }}
+	vcsbPipeScratch   = memlife.NewPool(func() *exprjit.PipelineScratch { return exprjit.NewPipelineScratch(0, 0) }, nil)
 	vcsbPipelineCache struct {
 		mu sync.RWMutex
 		m  map[vcsbPipeKey]*exprjit.CompiledPipeline
@@ -335,11 +311,8 @@ func acquireVCSBAggPipeline(key vcsbPipeKey) (*exprjit.CompiledPipeline, bool) {
 	if !ok {
 		return nil, false
 	}
-	nodes := make([]exprjit.Node, 0, 4)
-	nodes = append(nodes, exprjit.ColRef(0), exprjit.ConstI64(key.lit), exprjit.Binary(jOp, 0, 1))
-	numCols := 1
-	valueNode := -1
-	sink := exprjit.PipelineSinkCount
+	nodes := []exprjit.Node{exprjit.ColRef(0), exprjit.ConstI64(key.lit), exprjit.Binary(jOp, 0, 1)}
+	numCols, valueNode, sink := 1, -1, exprjit.PipelineSinkCount
 	if key.hasVal {
 		sink = exprjit.PipelineSinkSumI64
 		if key.valIsFilter {
@@ -350,14 +323,7 @@ func acquireVCSBAggPipeline(key vcsbPipeKey) (*exprjit.CompiledPipeline, bool) {
 			nodes = append(nodes, exprjit.ColRef(1))
 		}
 	}
-	spec := exprjit.PipelineSpec{
-		NumCols:    numCols,
-		Nodes:      nodes,
-		FilterNode: 2,
-		ValueNode:  valueNode,
-		GroupCol:   -1,
-		Sink:       sink,
-	}
+	spec := exprjit.PipelineSpec{NumCols: numCols, Nodes: nodes, FilterNode: 2, ValueNode: valueNode, GroupCol: -1, Sink: sink}
 	compiled, err := exprjit.CompilePipeline(vcsbJITCodeCache, spec)
 	if err != nil {
 		return nil, false
@@ -466,12 +432,7 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 		return false, nil
 	}
 	valIsFilter := spec.hasVal && vPhys == fPhys
-	key := vcsbPipeKey{
-		op:          spec.op,
-		lit:         spec.lit,
-		hasVal:      spec.hasVal,
-		valIsFilter: valIsFilter,
-	}
+	key := vcsbPipeKey{op: spec.op, lit: spec.lit, hasVal: spec.hasVal, valIsFilter: valIsFilter}
 	cp, ok := acquireVCSBAggPipeline(key)
 	if !ok {
 		return false, nil
@@ -487,7 +448,7 @@ func (p *plan) tryRunFileColumnarFilterAggJIT(
 			pCols.ColNulls[1] = vCol.nulls
 		}
 	}
-	ps := vcsbPipeScratch.Get().(*exprjit.PipelineScratch)
+	ps := vcsbPipeScratch.Get()
 	pRes, err := cp.ExecInto(ps, &pCols, nil, nil)
 	vcsbPipeScratch.Put(ps)
 	if err != nil {
