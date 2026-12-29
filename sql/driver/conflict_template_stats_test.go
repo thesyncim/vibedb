@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -61,17 +62,10 @@ func TestSota8ConflictTemplateInlineAndOverflow(t *testing.T) {
 	}
 
 	// Validate OperandJSON path directly (uses zero-alloc byteview.Bytes).
-	var codec conflictProgramCodec
-	codec.writing = true
-	good := sqlast.Operand{Kind: sqlast.OperandJSON, Text: `{"ok":true}`}
-	codec.operand(good, false)
-	if codec.err != nil {
-		t.Fatalf("valid OperandJSON failed: %v", codec.err)
+	if err := replstore.ValidateConflictOperandJSON(`{"ok":true}`); err != nil {
+		t.Fatalf("valid OperandJSON failed: %v", err)
 	}
-	var badCodec conflictProgramCodec
-	badCodec.writing = true
-	badCodec.operand(sqlast.Operand{Kind: sqlast.OperandJSON, Text: `{bad`}, false)
-	if badCodec.err == nil {
+	if err := replstore.ValidateConflictOperandJSON(`{bad`); err == nil {
 		t.Fatal("invalid OperandJSON unexpectedly accepted")
 	}
 }

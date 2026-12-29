@@ -3,6 +3,7 @@
 package driver
 
 import (
+	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -16,6 +17,6 @@ func (a *ReplicatedApply) ScanOpenRequestHeads(
 	minimumApplied uint64,
 ) (replicatedstate.OpenRequestScanResult, error) {
 	return replicatedApplyRead(a, false, func() (replicatedstate.OpenRequestScanResult, error) {
-		return a.machine.ScanOpenRequestHeads(rangeIdentity, after, limit, minimumApplied)
+		return replstore.ScanOpenRequestHeads(a.machine, rangeIdentity, after, limit, minimumApplied)
 	})
 }

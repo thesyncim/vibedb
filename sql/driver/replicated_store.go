@@ -7,24 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 )
 
 const (
 	// ReplicatedShardStoreFormat is the current write-once SQL catalog binding
 	// between a prepared local shard store and one replicated WAL/apply lineage.
-	ReplicatedShardStoreFormat uint16 = 0
+	ReplicatedShardStoreFormat uint16 = replstore.ReplicatedShardStoreFormat
 
-	replicatedMaxIdentityBytes     = 255
-	replicatedMaxKeyBytes          = 256
-	replicatedMaxDocumentBytes     = 4 << 20
-	replicatedMaxDistinctMutations = 256
-	replicatedMaxBatchBytes        = replication.MaxCommandBytes +
-		replicatedMaxDistinctMutations*replicatedMaxKeyBytes
+	replicatedMaxIdentityBytes     = replstore.MaxIdentityBytes
+	replicatedMaxKeyBytes          = replstore.MaxKeyBytes
+	replicatedMaxDocumentBytes     = replstore.MaxDocumentBytes
+	replicatedMaxDistinctMutations = replstore.MaxDistinctMutations
+	replicatedMaxBatchBytes        = replstore.MaxBatchBytes
 )
 
 var (
@@ -52,11 +50,7 @@ type ReplicatedAuthorityProfile struct {
 }
 
 // ReplicatedShardStoreBinding is an exact WAL, placement, recovery, and
-// authority lineage. Each prepared SQL root can bind to only one such tuple;
-// this record does not prevent another root from naming the same tuple, so
-// external orchestration and the retained full identity select the intended
-// root. StoreID is a WAL identity, semantically distinct from GroupID and the
-// SQL LogID carried by ReplicatedShardStoreIdentity.
+// authority lineage.
 type ReplicatedShardStoreBinding struct {
 	ClusterID             [16]byte
 	ClusterIncarnation    [16]byte
@@ -71,8 +65,7 @@ type ReplicatedShardStoreBinding struct {
 	Authority             ReplicatedAuthorityProfile
 }
 
-// ReplicatedShardStoreLimits is the exact durable admission profile frozen at
-// bind. MaxBatchDocuments is the replicated state's distinct-mutation bound.
+// ReplicatedShardStoreLimits is the exact durable admission profile frozen at bind.
 type ReplicatedShardStoreLimits struct {
 	MaxKeyBytes       int
 	MaxDocumentBytes  int
@@ -81,8 +74,7 @@ type ReplicatedShardStoreLimits struct {
 }
 
 // ReplicatedShardRelationKind freezes the meaning of one dense physical slot
-// in a catalog-owned replicated shard bundle. A bundle always has one JSON
-// base relation at slot one followed by global-index relations.
+// in a catalog-owned replicated shard bundle.
 type ReplicatedShardRelationKind uint8
 
 const (
@@ -91,8 +83,7 @@ const (
 )
 
 // ReplicatedRelationKeyEncoding freezes the byte grammar used by one relation
-// storage key. Global-index rows use the canonical placement tuple followed by
-// a locator tuple only when the index is non-unique.
+// storage key.
 type ReplicatedRelationKeyEncoding uint8
 
 const (
@@ -100,8 +91,7 @@ const (
 )
 
 // ReplicatedGlobalIndexRelation is the cold provisioning input for one global
-// exact-index image. Relation IDs must be dense from two; no table name or
-// index identity is carried by replicated mutation commands.
+// exact-index image.
 type ReplicatedGlobalIndexRelation struct {
 	Relation      uint16                        `json:"relation"`
 	Table         string                        `json:"table"`
@@ -117,8 +107,6 @@ type ReplicatedGlobalIndexRelation struct {
 }
 
 // ReplicatedShardRelationIdentity is one immutable, comparable manifest slot.
-// Storage and limits name the exact local durable image. Global fields are
-// zero for the base JSON relation and mandatory for a global-index relation.
 type ReplicatedShardRelationIdentity struct {
 	Relation         uint16
 	Kind             ReplicatedShardRelationKind
@@ -126,27 +114,22 @@ type ReplicatedShardRelationIdentity struct {
 	Storage          string
 	Limits           ReplicatedShardStoreLimits
 	LocalIndexDigest [sha256.Size]byte
-	// SchemaDigest commits declared field types and requiredness. Zero retains
-	// the original schema-free descriptor and on-disk encoding.
-	SchemaDigest  [sha256.Size]byte
-	Columnar      bool
-	IndexID       uint64
-	Incarnation   uint64
-	LocatorCount  uint8
-	Unique        bool
-	KeyEncoding   ReplicatedRelationKeyEncoding
-	KeyArity      uint8
-	TupleVersion  distribution.TupleVersion
-	MapperVersion distribution.MapperVersion
-	BucketBits    uint8
+	SchemaDigest     [sha256.Size]byte
+	Columnar         bool
+	IndexID          uint64
+	Incarnation      uint64
+	LocatorCount     uint8
+	Unique           bool
+	KeyEncoding      ReplicatedRelationKeyEncoding
+	KeyArity         uint8
+	TupleVersion     distribution.TupleVersion
+	MapperVersion    distribution.MapperVersion
+	BucketBits       uint8
 }
 
 // GlobalIndexStorageKeyPoint validates one stored global-index key against the
 // retained schema-generation contract and maps its index tuple to an ownership
-// point. For a non-unique index the appended locator tuple is validated too,
-// but only the leading index tuple participates in placement. The operation is
-// allocation-free and returns false for every non-global, stale-format, or
-// malformed key.
+// point.
 func (r ReplicatedShardRelationIdentity) GlobalIndexStorageKeyPoint(
 	key []byte,
 ) (distribution.KeyspacePoint, bool) {
@@ -163,79 +146,42 @@ func validReplicatedGlobalIndexPlacement(
 	mapper distribution.MapperVersion,
 	bucketBits uint8,
 ) bool {
-	return encoding == ReplicatedRelationKeyCanonicalTuple &&
-		arity >= 1 && arity <= distribution.KeyspaceWidth &&
-		tuple == distribution.CurrentTupleVersion &&
-		mapper == distribution.NativeMapperVersion &&
-		distribution.ValidVirtualBucketBits(bucketBits)
+	return replstore.ValidGlobalIndexPlacement(replstore.KeyEncoding(encoding), arity, tuple, mapper, bucketBits)
 }
 
-// ReplicatedShardStoreIdentity is the complete reopen identity. LogID is the
-// already-durable SQL shard-store identity: callers must retain it and supply
-// it to OpenReplicatedShardStore so a different SQL root bound to the same WAL
-// tuple is rejected. It cannot distinguish or revoke a byte-identical SQL-root
-// copy opened under that same WAL tuple; identity comparison alone likewise
-// cannot revoke a byte-identical copy of the WAL root.
+// ReplicatedShardStoreIdentity is the complete reopen identity.
 type ReplicatedShardStoreIdentity struct {
-	Format          uint16
-	Binding         ReplicatedShardStoreBinding
-	LogID           [16]byte
-	UserTable       string
-	UserStorage     string
-	UserPrimaryKeys []string
-	UserLimits      ReplicatedShardStoreLimits
-	Sidecars        ReplicatedShardStoreSidecarProfile
-
-	// Every store carries the same dense relation manifest. Relations is an
-	// exact-length, deeply owned cold slice: a singleton retains one descriptor,
-	// not the maximum 59-slot capacity in every copied routing/control record.
+	Format                   uint16
+	Binding                  ReplicatedShardStoreBinding
+	LogID                    [16]byte
+	UserTable                string
+	UserStorage              string
+	UserPrimaryKeys          []string
+	UserLimits               ReplicatedShardStoreLimits
+	Sidecars                 ReplicatedShardStoreSidecarProfile
 	RelationCount            uint16
 	RelationSchemaGeneration uint64
 	RelationManifestDigest   [sha256.Size]byte
 	Relations                []ReplicatedShardRelationIdentity
 }
 
-// Equal compares the complete logical identity, including every relation
-// descriptor. Slice backing storage and capacity are deliberately irrelevant.
+// Equal compares the complete logical identity, including every relation descriptor.
 func (i ReplicatedShardStoreIdentity) Equal(other ReplicatedShardStoreIdentity) bool {
-	return i.Format == other.Format && i.Binding == other.Binding && i.LogID == other.LogID &&
-		i.UserTable == other.UserTable && i.UserStorage == other.UserStorage &&
-		slices.Equal(i.UserPrimaryKeys, other.UserPrimaryKeys) && i.UserLimits == other.UserLimits &&
-		i.Sidecars == other.Sidecars && i.RelationCount == other.RelationCount &&
-		i.RelationSchemaGeneration == other.RelationSchemaGeneration &&
-		i.RelationManifestDigest == other.RelationManifestDigest &&
-		slices.Equal(i.Relations, other.Relations)
+	return toRSIdentity(i).Equal(toRSIdentity(other))
 }
 
 // IsZero reports whether no retained identity is present.
 func (i ReplicatedShardStoreIdentity) IsZero() bool {
-	return i.Equal(ReplicatedShardStoreIdentity{})
+	return toRSIdentity(i).IsZero()
 }
 
 // Clone returns an independently owned identity suitable for retention across
 // caller mutation or catalog publication.
 func (i ReplicatedShardStoreIdentity) Clone() ReplicatedShardStoreIdentity {
-	i.Binding = ownedReplicatedShardStoreBinding(i.Binding)
-	i.UserTable = strings.Clone(i.UserTable)
-	i.UserStorage = strings.Clone(i.UserStorage)
-	i.UserPrimaryKeys = cloneStringSlice(i.UserPrimaryKeys)
-	if len(i.Relations) == 0 {
-		i.Relations = nil
-		return i
-	}
-	relations := make([]ReplicatedShardRelationIdentity, len(i.Relations))
-	copy(relations, i.Relations)
-	for ordinal := range relations {
-		relations[ordinal].Table = strings.Clone(relations[ordinal].Table)
-		relations[ordinal].Storage = strings.Clone(relations[ordinal].Storage)
-	}
-	i.Relations = relations
-	return i
+	return fromRSIdentity(toRSIdentity(i).Clone())
 }
 
-// OpenReplicatedShardStore opens only the complete retained identity. The
-// comparison, including SQL LogID and explicit table profile, occurs before
-// namespace or transaction recovery.
+// OpenReplicatedShardStore opens only the complete retained identity.
 func OpenReplicatedShardStore(
 	path string,
 	expected ReplicatedShardStoreIdentity,
@@ -266,11 +212,7 @@ func OpenReplicatedShardStore(
 
 // OpenReplicatedShardStoreForSettlement recovers the narrow crash window in
 // which the catalog rename published but BindReplicatedShardStore's full return
-// value never reached its caller. Callers must have retained the preexisting
-// SQL LogID before bind, as well as the intended WAL binding and user table.
-// All three are compared before namespace or transaction recovery; a binding-
-// only recovery is intentionally unavailable. On success the returned full
-// identity becomes the exact input to future OpenReplicatedShardStore calls.
+// value never reached its caller.
 func OpenReplicatedShardStoreForSettlement(
 	path string,
 	expected ReplicatedShardStoreBinding,
@@ -319,7 +261,7 @@ func OpenReplicatedShardStoreForSettlement(
 }
 
 // ReplicatedShardStoreIdentity returns the complete immutable binding and
-// explicit table profile. Ordinary/local shard catalogs are unbound.
+// explicit table profile.
 func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity, error) {
 	if d == nil || d.connector == nil {
 		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
@@ -344,8 +286,7 @@ func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity,
 	return ownedReplicatedShardStoreIdentity(*core.catalog.getReplicatedShardStore()), nil
 }
 
-// RequireReplicatedShardStore compares the entire retained identity, including
-// SQL LogID and the explicit user table profile.
+// RequireReplicatedShardStore compares the entire retained identity.
 func (d *Database) RequireReplicatedShardStore(
 	expected ReplicatedShardStoreIdentity,
 ) (ReplicatedShardStoreIdentity, error) {
@@ -370,53 +311,16 @@ func replicatedIdentityForTable(
 	sidecars ReplicatedShardStoreSidecarProfile,
 	requireEmpty bool,
 ) (ReplicatedShardStoreIdentity, error) {
-	if t == nil || t.meta == nil || t.collection == nil ||
-		!t.replicatedSchemaMatches() || t.collection.HasSchema() != (t.schema != nil) ||
-		!t.replicatedCollectionIndexFamiliesMatch() ||
-		!t.collection.HasSynchronousDurability() || !t.collection.SupportsUpdate() ||
-		t.collection.SealedRecoveryJournalBytes() != sidecars.UserRecoveryJournalBytes ||
-		!t.meta.Materialized || t.meta.Storage == "" {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: table %q must be materialized, schema-matched, synchronously indexed, and exactly sealed",
-			ErrReplicatedShardStoreProfile, name,
-		)
+	var schemaDigest [sha256.Size]byte
+	if t != nil && t.meta != nil {
+		schemaDigest = t.meta.replicatedDigest()
 	}
-	if requireEmpty && t.collection.Len() != 0 {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: table %q must be empty at bind", ErrReplicatedShardStoreProfile, name,
-		)
+	id, err := replstore.IdentityForTableWithDigest(
+		replstoreValidationHost(),
+		toRSBinding(binding), logID, name, toRSTableValidationView(t), schemaDigest, toRSSidecars(sidecars), requireEmpty,
+	)
+	if err != nil {
+		return ReplicatedShardStoreIdentity{}, err
 	}
-	limits := ReplicatedShardStoreLimits{
-		MaxKeyBytes:       t.collection.MaxKeyBytes(),
-		MaxDocumentBytes:  t.collection.MaxDocumentBytes(),
-		MaxBatchDocuments: t.collection.MaxBatchDocuments(),
-		MaxBatchBytes:     t.collection.MaxBatchBytes(),
-	}
-	identity := ReplicatedShardStoreIdentity{
-		Format:                   ReplicatedShardStoreFormat,
-		Binding:                  binding,
-		LogID:                    logID,
-		UserTable:                strings.Clone(name),
-		UserStorage:              strings.Clone(t.meta.Storage),
-		UserPrimaryKeys:          cloneStringSlice(t.meta.primaryKeyPaths()),
-		UserLimits:               limits,
-		Sidecars:                 sidecars,
-		RelationCount:            1,
-		RelationSchemaGeneration: binding.Authority.SchemaGeneration,
-		Relations:                make([]ReplicatedShardRelationIdentity, 1),
-	}
-	identity.Relations[0] = ReplicatedShardRelationIdentity{
-		Relation: 1, Kind: ReplicatedShardRelationJSON,
-		Table: identity.UserTable, Storage: identity.UserStorage, Limits: identity.UserLimits,
-		LocalIndexDigest: replicatedLocalIndexDigest(t.meta.Indexes),
-		SchemaDigest:     t.meta.replicatedDigest(),
-		Columnar:         t.meta.Columnar,
-	}
-	identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
-	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
-		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
-			"%w: %v", ErrReplicatedShardStoreProfile, err,
-		)
-	}
-	return identity, nil
+	return fromRSIdentity(id), nil
 }

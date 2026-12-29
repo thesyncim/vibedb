@@ -324,11 +324,11 @@ func TestReplicatedConflictTemplateRebindAndConcurrentAudit(t *testing.T) {
 			t.Fatalf("value=%s code=%v", got, code)
 		}
 		if i == 0 {
-			prepared = v.conflict.statement
-		} else if prepared != v.conflict.statement {
+			prepared = v.conflict.Statement()
+		} else if prepared != v.conflict.Statement() {
 			t.Fatal("recompiled template")
 		}
-		for _, arg := range v.conflict.args {
+		for _, arg := range v.conflict.Args() {
 			if arg != nil {
 				t.Fatal("retained binding")
 			}
