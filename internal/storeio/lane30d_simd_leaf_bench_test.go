@@ -349,7 +349,12 @@ func TestLane30DALPCountRangeParity(t *testing.T) {
 			loU := uint64(r[0])
 			span := uint64(r[1]) - loU
 			got := alpCountRangeInt64SIMD(vals[:n], loU, span)
-			want := alpCountRangeInt64Scalar(vals[:n], loU, span)
+			want := 0
+			for _, x := range vals[:n] {
+				if uint64(x)-loU <= span {
+					want++
+				}
+			}
 			if got != want {
 				t.Fatalf("n=%d range=%v: got %d want %d", n, r, got, want)
 			}
