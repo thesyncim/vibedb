@@ -67,6 +67,25 @@ func OpenWideBlockSkipView(src []byte, expectCols int) (WideBlockSkipView, error
 	return WideBlockSkipView{raw: src, colCount: colCount}, nil
 }
 
+func readWideBytesMinMax(entry []byte, pos int) (minB, maxB []byte, next int, ok bool) {
+	if pos+2 > len(entry) {
+		return nil, nil, 0, false
+	}
+	minLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
+	pos += 2
+	if minLen > ColumnarWideSkipMaxBoundBytes || pos+minLen+2 > len(entry) {
+		return nil, nil, 0, false
+	}
+	minB = entry[pos : pos+minLen]
+	pos += minLen
+	maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
+	pos += 2
+	if maxLen > ColumnarWideSkipMaxBoundBytes || pos+maxLen > len(entry) {
+		return nil, nil, 0, false
+	}
+	return minB, entry[pos : pos+maxLen], pos + maxLen, true
+}
+
 func validateWideColSkipEntry(entry []byte) error {
 	if len(entry) < 2 {
 		return fmt.Errorf("short col entry")
@@ -117,23 +136,11 @@ func validateWideColSkipEntry(entry []byte) error {
 			}
 			pos += 2
 		case columnbatch.TypeBytes:
-			if pos+2 > len(entry) {
-				return fmt.Errorf("bytes min len truncated")
+			minB, maxB, next, ok := readWideBytesMinMax(entry, pos)
+			if !ok {
+				return fmt.Errorf("bytes min/max bounds")
 			}
-			minLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
-			pos += 2
-			if minLen > ColumnarWideSkipMaxBoundBytes || pos+minLen+2 > len(entry) {
-				return fmt.Errorf("bytes min bounds")
-			}
-			minB := entry[pos : pos+minLen]
-			pos += minLen
-			maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
-			pos += 2
-			if maxLen > ColumnarWideSkipMaxBoundBytes || pos+maxLen > len(entry) {
-				return fmt.Errorf("bytes max bounds")
-			}
-			maxB := entry[pos : pos+maxLen]
-			pos += maxLen
+			pos = next
 			if bytes.Compare(minB, maxB) > 0 {
 				return fmt.Errorf("bytes min > max")
 			}
@@ -216,27 +223,14 @@ func (s WideBlockSkipView) CanSkipInt64Range(col int, lo, hi int64, hasLo, hasHi
 	if hasLo && hasHi && lo > hi {
 		return true
 	}
-	e, ok := s.colSlice(col)
+	minV, maxV, _, allNull, ok := s.Int64Bounds(col)
 	if !ok {
 		return false
 	}
-	flags := e[1]
-	if flags&wideSkipAllNull != 0 {
+	if allNull {
 		return true
 	}
-	ct := columnbatch.ColType(e[0])
-	if (ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal) || flags&wideSkipHasMinMax == 0 || len(e) < 18 {
-		return false
-	}
-	minV := int64(binary.LittleEndian.Uint64(e[2:10]))
-	maxV := int64(binary.LittleEndian.Uint64(e[10:18]))
-	if hasLo && maxV < lo {
-		return true
-	}
-	if hasHi && minV > hi {
-		return true
-	}
-	return false
+	return (hasLo && maxV < lo) || (hasHi && minV > hi)
 }
 
 // CanSkipFloat64Range reports whether lo <= col <= hi is provably disjoint from
@@ -302,19 +296,11 @@ func (s WideBlockSkipView) bytesMinMax(col int) (minB, maxB []byte, maxTrunc boo
 	if columnbatch.ColType(e[0]) != columnbatch.TypeBytes || flags&wideSkipHasMinMax == 0 || len(e) < 4 {
 		return nil, nil, false, false, false
 	}
-	minLen := int(binary.LittleEndian.Uint16(e[2:4]))
-	pos := 4
-	if pos+minLen+2 > len(e) {
+	var valid bool
+	minB, maxB, _, valid = readWideBytesMinMax(e, 2)
+	if !valid {
 		return nil, nil, false, false, false
 	}
-	minB = e[pos : pos+minLen]
-	pos += minLen
-	maxLen := int(binary.LittleEndian.Uint16(e[pos : pos+2]))
-	pos += 2
-	if pos+maxLen > len(e) {
-		return nil, nil, false, false, false
-	}
-	maxB = e[pos : pos+maxLen]
 	return minB, maxB, flags&wideSkipMaxTruncated != 0, false, true
 }
 
@@ -368,16 +354,11 @@ func (s WideBlockSkipView) vttView(col int) (VSK1TokenTrigramView, bool, bool) {
 	}
 	pos := 2
 	if flags&wideSkipHasMinMax != 0 {
-		if pos+2 > len(e) {
+		var valid bool
+		_, _, pos, valid = readWideBytesMinMax(e, pos)
+		if !valid {
 			return VSK1TokenTrigramView{}, false, false
 		}
-		minLen := int(binary.LittleEndian.Uint16(e[pos : pos+2]))
-		pos += 2 + minLen
-		if pos+2 > len(e) {
-			return VSK1TokenTrigramView{}, false, false
-		}
-		maxLen := int(binary.LittleEndian.Uint16(e[pos : pos+2]))
-		pos += 2 + maxLen
 	}
 	if pos+4 > len(e) {
 		return VSK1TokenTrigramView{}, false, false
