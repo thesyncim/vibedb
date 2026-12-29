@@ -467,6 +467,23 @@ func (s *Statement) canFuseCTE() bool {
 	return ref != nil && ref.mode() == cteFused
 }
 
+func (d *statementCTE) needsFusedRelower() bool {
+	return d != nil && d.firstReference != nil &&
+		d.firstReference.owner != nil && d.firstReference.owner.canFuseCTE()
+}
+
+func (d *statementCTE) relowerFusedReference() error {
+	if d == nil || d.firstReference == nil || d.firstReference.owner == nil {
+		return nil
+	}
+	owner := d.firstReference.owner
+	previousPrepareMode := owner.prepareMode
+	owner.prepareMode = true
+	err := owner.lower(owner.args)
+	owner.prepareMode = previousPrepareMode
+	return err
+}
+
 // DrivingPredicate returns the predicate executed directly against the
 // physical source. Adapters use it only for immutable point-read selection. A
 // safely fused CTE exposes its defining predicate; every other statement keeps

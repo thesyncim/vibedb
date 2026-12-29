@@ -3,7 +3,7 @@ package olapbench
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibecodec/pipe"
 	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 )

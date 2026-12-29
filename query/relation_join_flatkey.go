@@ -182,6 +182,29 @@ func parseFastJSONInt64(raw []byte) (int64, bool) {
 	return v, true
 }
 
+const (
+	relationJoinHashInit uint64 = 0x9e3779b97f4a7c15
+	relationJoinHashMix  uint64 = 0x517cc1b727220a95
+	relationJoinHashMul  uint64 = 0x9ddfea08eb382d69
+)
+
+func mixRelationJoinHash(hash, part uint64, i int) uint64 {
+	hash ^= bits.RotateLeft64(part+uint64(i)*relationJoinHashMix, (i*17+11)&63)
+	return hash * relationJoinHashMul
+}
+
+func classifyInt64Scalar(raw vibejson.RawValue, text *[]byte) (key int64, isNull, ok bool, fallback scalar) {
+	*text = (*text)[:0]
+	s := classifyRawInto(raw, text)
+	if s.kind == kindNull {
+		return 0, true, false, s
+	}
+	if s.kind == kindNumber && s.isInt {
+		return s.ival, false, true, scalar{}
+	}
+	return 0, false, false, s
+}
+
 func (spool *relationSpool) joinPathInt64Fast(
 	row int,
 	path relationJoinPath,
@@ -207,17 +230,9 @@ func (spool *relationSpool) joinPathInt64Fast(
 		if len(resolved) == 4 && string(resolved) == "null" {
 			return 0, true, false, scalar{kind: kindNull}, nil
 		}
-		*text = (*text)[:0]
-		s := classifyRawInto(vibejson.RawValue{Src: resolved}, text)
-		if s.kind == kindNull {
-			return 0, true, false, s, nil
-		}
-		if s.kind == kindNumber && s.isInt {
-			return s.ival, false, true, scalar{}, nil
-		}
-		return 0, false, false, s, nil
+		k, null, isInt, fb := classifyInt64Scalar(vibejson.RawValue{Src: resolved}, text)
+		return k, null, isInt, fb, nil
 	}
-	*text = (*text)[:0]
 	rawResolved, found, err := path.suffix.GetRawTrusted(raw)
 	if err != nil {
 		return 0, false, false, scalar{}, err
@@ -225,14 +240,50 @@ func (spool *relationSpool) joinPathInt64Fast(
 	if !found {
 		return 0, true, false, scalar{kind: kindNull}, nil
 	}
-	s := classifyRawInto(rawResolved, text)
-	if s.kind == kindNull {
-		return 0, true, false, s, nil
+	k, null, isInt, fb := classifyInt64Scalar(rawResolved, text)
+	return k, null, isInt, fb, nil
+}
+
+// readRelationJoinInt64 reads row's single join-key value from spool, taking
+// the inline root-cell and flat-object int64 fast paths before falling back to
+// a general scalar.
+func readRelationJoinInt64(
+	spool *relationSpool,
+	path relationJoinPath,
+	row int,
+	useRoot bool,
+	col []spoolCell,
+	owner *relationSpool,
+	text *[]byte,
+) (key int64, isNull, keyOK bool, val scalar, err error) {
+	if useRoot {
+		c := col[row]
+		if c.flags&spoolFlagExternal == 0 {
+			k := c.kind()
+			if k == kindNull {
+				return 0, true, false, scalar{}, nil
+			}
+			if k == kindNumber && c.isInt() {
+				return c.ival, false, true, scalar{}, nil
+			}
+		}
+		val = owner.scalarOf(c)
+	} else if path.singleKeyOK {
+		return spool.joinPathInt64Fast(row, path, text)
+	} else {
+		*text = (*text)[:0]
+		val, err = spool.joinPathScalar(row, path, text)
+		if err != nil {
+			return 0, false, false, scalar{}, err
+		}
 	}
-	if s.kind == kindNumber && s.isInt {
-		return s.ival, false, true, scalar{}, nil
+	if val.kind == kindNull {
+		return 0, true, false, val, nil
 	}
-	return 0, false, false, s, nil
+	if val.kind == kindNumber && val.isInt {
+		return val.ival, false, true, val, nil
+	}
+	return 0, false, false, val, nil
 }
 
 func (spool *relationSpool) joinPathScalar(
@@ -295,7 +346,7 @@ func (j *statementRelationJoin) probeHashInto(
 	probeOut []scalar,
 ) (uint64, bool, error) {
 	j.probeText = j.probeText[:0]
-	hash := uint64(0x9e3779b97f4a7c15)
+	hash := relationJoinHashInit
 	known := true
 	for i := range stage.keys {
 		path := stage.keys[i].right
@@ -326,9 +377,7 @@ func (j *statementRelationJoin) probeHashInto(
 		); err != nil {
 			return 0, false, err
 		}
-		part := hashSemanticValue(j.seed, stage.keySemAt(i), value)
-		hash ^= bits.RotateLeft64(part+uint64(i)*0x517cc1b727220a95, (i*17+11)&63)
-		hash *= 0x9ddfea08eb382d69
+		hash = mixRelationJoinHash(hash, hashSemanticValue(j.seed, stage.keySemAt(i), value), i)
 	}
 	return hash, known, nil
 }
@@ -362,22 +411,9 @@ func (j *statementRelationJoin) keysMatchCachedProbe(
 		sem := stage.keySemAt(i)
 		// Fast exact equality for matching primitive kinds (domains already
 		// validated during probeHashInto; kindContainer still falls through).
-		if sem == semanticDefault && bv.kind == pv.kind {
-			switch bv.kind {
-			case kindNumber:
-				if bv.isInt && pv.isInt {
-					if bv.ival != pv.ival {
-						return false, nil
-					}
-					continue
-				}
-			case kindString:
-				if bv.sval != pv.sval {
-					return false, nil
-				}
-				continue
-			case kindBool:
-				if bv.bval != pv.bval {
+		if sem == semanticDefault {
+			if matched, decided := matchExactPrimitiveScalar(bv, pv); decided {
+				if !matched {
 					return false, nil
 				}
 				continue

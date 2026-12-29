@@ -194,8 +194,9 @@ func (s *EvalScratch) ReleaseFrame() {
 	clear(s.stack[:cap(s.stack)])
 	// A single wide expression must not pin its full capture matrix
 	// across unrelated calls on the pooled runner.
-	if cap(s.regex.caps) > 8192 {
+	if s.regexMaxCap > 16 {
 		s.regex = pikeScratch{}
+		s.regexMaxCap = 0
 	}
 	if cap(s.arena) > 64<<10 {
 		s.arena = nil

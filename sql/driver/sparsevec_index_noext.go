@@ -7,6 +7,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -18,11 +19,7 @@ type (
 	sparseFilterEval       struct{}
 )
 
-type sparseIndexMeta struct {
-	Table      string
-	Name       string
-	ColumnPath string
-}
+type sparseIndexMeta = indexcodec.SparseIndexMeta
 
 type sparseRegistry struct{}
 type sparseQueryPlan struct{}

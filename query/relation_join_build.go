@@ -240,58 +240,19 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 						return 0, err
 					}
 				}
-				if !useRoot && buildPath.singleKeyOK {
-					k, isNull, fastOK, fb, err := buildSpool.joinPathInt64Fast(row, buildPath, &j.rightText)
-					if err != nil {
-						return 0, err
-					}
-					if fastOK {
-						j.keyKinds[0] |= uint8(1) << kindNumber
-						j.buildI64[row] = k
-						j.next[row] = 0
-						continue
-					}
-					if isNull {
-						j.next[row] = relationJoinEmpty
-						continue
-					}
-					allInt = false
-					bailAt = row
-					_ = fb
-					break
+				k, isNull, keyOK, _, err := readRelationJoinInt64(
+					buildSpool, buildPath, row, useRoot, rootCol, rootOwner, &j.rightText,
+				)
+				if err != nil {
+					return 0, err
 				}
-				var val scalar
-				if useRoot {
-					c := rootCol[row]
-					if c.flags&spoolFlagExternal == 0 {
-						k := c.kind()
-						if k == kindNull {
-							j.next[row] = relationJoinEmpty
-							continue
-						}
-						if k == kindNumber && c.isInt() {
-							j.keyKinds[0] |= uint8(1) << kindNumber
-							j.buildI64[row] = c.ival
-							j.next[row] = 0
-							continue
-						}
-					}
-					val = rootOwner.scalarOf(c)
-				} else {
-					j.rightText = j.rightText[:0]
-					var err error
-					val, err = buildSpool.joinPathScalar(row, buildPath, &j.rightText)
-					if err != nil {
-						return 0, err
-					}
-				}
-				if val.kind == kindNull {
+				if isNull {
 					j.next[row] = relationJoinEmpty
 					continue
 				}
-				if val.kind == kindNumber && val.isInt {
+				if keyOK {
 					j.keyKinds[0] |= uint8(1) << kindNumber
-					j.buildI64[row] = val.ival
+					j.buildI64[row] = k
 					j.next[row] = 0
 					continue
 				}
@@ -332,40 +293,11 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 					j.swissSlots = j.swissSlots[:slotCount]
 				}
 				fillRelationJoinSwissEmpty(j.swissCtrl)
-				ctrl := j.swissCtrl
-				slots := j.swissSlots
-				buildI64 := j.buildI64
-				nextChain := j.next
-				intSeed := j.intSeed
-				groupMask := j.swissGroupMask
 				for row := buildRows - 1; row >= 0; row-- {
-					if nextChain[row] == relationJoinEmpty {
+					if j.next[row] == relationJoinEmpty {
 						continue
 					}
-					key := buildI64[row]
-					h := swissHashInt64(key, intSeed)
-					h2 := byte(h & 0x7f)
-					for g := (h >> 7) & groupMask; ; g = (g + 1) & groupMask {
-						base := g * swissGroupWidth
-						grp := (*[16]byte)(ctrl[base:])
-						for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
-							slot := base + uint64(bits.TrailingZeros16(match))
-							head := slots[slot]
-							if buildI64[head] == key {
-								nextChain[row] = head
-								slots[slot] = int32(row)
-								goto swissInserted
-							}
-						}
-						if empty := swissMatchEmpty(grp); empty != 0 {
-							slot := base + uint64(bits.TrailingZeros16(empty))
-							ctrl[slot] = h2
-							nextChain[row] = relationJoinEmpty
-							slots[slot] = int32(row)
-							goto swissInserted
-						}
-					}
-				swissInserted:
+					swissInsertInt64Row(j.swissCtrl, j.swissSlots, j.buildI64, j.next, j.swissGroupMask, j.intSeed, int32(row))
 				}
 				j.buildIntOnly = true
 				builtFastInt = true
@@ -409,6 +341,32 @@ func (j *statementRelationJoin) resetFullJoinMatched(kind sqlast.JoinKind, right
 	}
 }
 
+func swissInsertInt64Row(ctrl []byte, slots []int32, buildI64 []int64, nextChain []int32, groupMask, intSeed uint64, row int32) {
+	key := buildI64[row]
+	h := swissHashInt64(key, intSeed)
+	h2 := byte(h & 0x7f)
+	for g := (h >> 7) & groupMask; ; g = (g + 1) & groupMask {
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
+			slot := base + uint64(bits.TrailingZeros16(match))
+			head := slots[slot]
+			if buildI64[head] == key {
+				nextChain[row] = head
+				slots[slot] = row
+				return
+			}
+		}
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			slot := base + uint64(bits.TrailingZeros16(empty))
+			ctrl[slot] = h2
+			nextChain[row] = relationJoinEmpty
+			slots[slot] = row
+			return
+		}
+	}
+}
+
 func (j *statementRelationJoin) buildGeneralHashes(
 	stage *relationJoinStage,
 	left, right *relationSpool,
@@ -424,9 +382,7 @@ func (j *statementRelationJoin) buildGeneralHashes(
 			j.hashes[prev] = 0
 			continue
 		}
-		part := hashExactJoinInt64(j.seed, j.buildI64[prev])
-		h := uint64(0x9e3779b97f4a7c15) ^ bits.RotateLeft64(part, 11)
-		j.hashes[prev] = h * 0x9ddfea08eb382d69
+		j.hashes[prev] = mixRelationJoinHash(relationJoinHashInit, hashExactJoinInt64(j.seed, j.buildI64[prev]), 0)
 	}
 	for row := startRow; row < buildRows; row++ {
 		if err := cancel.checkpoint(row); err != nil {
@@ -503,6 +459,31 @@ func (j *statementRelationJoin) validateStageComparisonDomains(
 	return cancel.err()
 }
 
+func validateComparisonKindPairs(
+	sem semanticOrder,
+	pos int,
+	op Op,
+	leftKinds [4]scalarKind,
+	leftCount int,
+	rightKinds [4]scalarKind,
+	rightCount int,
+	skipSameNonContainer bool,
+) error {
+	for l := 0; l < leftCount; l++ {
+		lk := leftKinds[l]
+		for r := 0; r < rightCount; r++ {
+			rk := rightKinds[r]
+			if sem == semanticJSONB || (skipSameNonContainer && lk == rk && lk != kindContainer) {
+				continue
+			}
+			if _, err := compareSQLPathScalarsSemantic(sem, pos, scalar{kind: lk}, op, scalar{kind: rk}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (j *statementRelationJoin) validateSingleStageComparison(
 	stage *relationJoinStage,
 	comparison *relationJoinComparison,
@@ -521,24 +502,7 @@ func (j *statementRelationJoin) validateSingleStageComparison(
 	if err != nil {
 		return err
 	}
-	for l := 0; l < leftCount; l++ {
-		lk := leftKinds[l]
-		for r := 0; r < rightCount; r++ {
-			rk := rightKinds[r]
-			if comparison.sem == semanticJSONB || (lk == rk && lk != kindContainer) {
-				continue
-			}
-			if _, err := compareSQLPathScalarsSemantic(
-				comparison.sem,
-				comparison.pos,
-				scalar{kind: lk}, comparison.op,
-				scalar{kind: rk},
-			); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return validateComparisonKindPairs(comparison.sem, comparison.pos, comparison.op, leftKinds, leftCount, rightKinds, rightCount, true)
 }
 
 // validateLateralStageComparisonDomains is the APPLY counterpart of
@@ -578,20 +542,8 @@ func (j *statementRelationJoin) validateLateralStageComparisonDomains(
 			if err != nil {
 				return err
 			}
-			for l := 0; l < leftCount; l++ {
-				for r := 0; r < rightCount; r++ {
-					if comparison.sem == semanticJSONB {
-						continue
-					}
-					if _, err := compareSQLPathScalarsSemantic(
-						comparison.sem,
-						comparison.pos,
-						scalar{kind: leftKinds[l]}, comparison.op,
-						scalar{kind: rightKinds[r]},
-					); err != nil {
-						return err
-					}
-				}
+			if err := validateComparisonKindPairs(comparison.sem, comparison.pos, comparison.op, leftKinds, leftCount, rightKinds, rightCount, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -677,7 +629,7 @@ func (j *statementRelationJoin) hashStageRow(
 	fromRight bool,
 	build bool,
 ) (uint64, bool, error) {
-	hash := uint64(0x9e3779b97f4a7c15)
+	hash := relationJoinHashInit
 	known := true
 	for i := range stage.keys {
 		path := stage.keys[i].right
@@ -704,9 +656,7 @@ func (j *statementRelationJoin) hashStageRow(
 		); err != nil {
 			return 0, false, err
 		}
-		part := hashSemanticValue(j.seed, stage.keySemAt(i), value)
-		hash ^= bits.RotateLeft64(part+uint64(i)*0x517cc1b727220a95, (i*17+11)&63)
-		hash *= 0x9ddfea08eb382d69
+		hash = mixRelationJoinHash(hash, hashSemanticValue(j.seed, stage.keySemAt(i), value), i)
 	}
 	return hash, known, nil
 }

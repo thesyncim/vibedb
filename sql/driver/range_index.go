@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb-corpus/rangeidx"
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -21,24 +22,13 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-const rangeCatalogSidecarFilename = "range_indexes.json"
+const rangeCatalogSidecarFilename = indexcodec.RangeCatalogSidecarFilename
 
-var rangeMapMagic = [8]byte{'V', 'R', 'M', 'A', 'P', '0', '0', '1'}
+var rangeMapMagic = indexcodec.RangeMapMagic
 
-type rangeIndexMeta struct {
-	Kind             string   `json:"kind"` // "exclude" or "gist"
-	Table            string   `json:"table"`
-	Name             string   `json:"name"`
-	PartitionColumns []string `json:"partition_columns,omitempty"` // WITH = pointers
-	RangeColumn      string   `json:"range_column,omitempty"`      // WITH && or gist column pointer
-	WhereSQL         string   `json:"where_sql,omitempty"`
-	FileBase         string   `json:"file_base"`
-}
+type rangeIndexMeta = indexcodec.RangeIndexMeta
 
-type rangeCatalogFile struct {
-	Version int              `json:"version"`
-	Indexes []rangeIndexMeta `json:"indexes,omitempty"`
-}
+type rangeCatalogFile = indexcodec.RangeCatalogFile
 
 type rangeIndexEntry struct {
 	mu            sync.RWMutex

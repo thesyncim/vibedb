@@ -7,6 +7,8 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqldecimal"
+	"github.com/thesyncim/vibeexpr/sqljson"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -381,28 +383,7 @@ func castScalarArray(
 }
 
 func appendJSONEscapedByte(dst []byte, c byte) []byte {
-	switch c {
-	case '"':
-		return append(dst, '\\', '"')
-	case '\\':
-		return append(dst, '\\', '\\')
-	case '\b':
-		return append(dst, '\\', 'b')
-	case '\f':
-		return append(dst, '\\', 'f')
-	case '\n':
-		return append(dst, '\\', 'n')
-	case '\r':
-		return append(dst, '\\', 'r')
-	case '\t':
-		return append(dst, '\\', 't')
-	default:
-		if c < 0x20 {
-			const hex = "0123456789abcdef"
-			return append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0x0f])
-		}
-		return append(dst, c)
-	}
+	return sqljson.AppendEscapedByte(dst, c)
 }
 
 // evalScalarSubscript evaluates PostgreSQL 1-based array subscripting expr[idx]
@@ -465,14 +446,7 @@ func evalScalarSubscript(
 }
 
 func trimSQLSpace(text string) string {
-	start, end := 0, len(text)
-	for start < end && isASCIISpace(text[start]) {
-		start++
-	}
-	for end > start && isASCIISpace(text[end-1]) {
-		end--
-	}
-	return text[start:end]
+	return sqldecimal.TrimSQLSpace(text)
 }
 
 // appendSQLNumeric accepts the exact decimal grammar SQL users expect from a
@@ -481,70 +455,5 @@ func trimSQLSpace(text string) string {
 // only syntax JSON forbids: a leading plus, redundant integer leading zeroes,
 // and an empty fractional side in "1.". No value passes through float64.
 func appendSQLNumeric(dst []byte, text string) ([]byte, []byte, bool) {
-	text = trimSQLSpace(text)
-	if len(text) == 0 {
-		return dst, nil, false
-	}
-	i, negative := 0, false
-	if text[i] == '+' || text[i] == '-' {
-		negative = text[i] == '-'
-		i++
-	}
-	intStart := i
-	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-		i++
-	}
-	intEnd := i
-	fracStart, fracEnd := i, i
-	if i < len(text) && text[i] == '.' {
-		i++
-		fracStart = i
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			i++
-		}
-		fracEnd = i
-	}
-	if intStart == intEnd && fracStart == fracEnd {
-		return dst, nil, false
-	}
-	expStart, expEnd := i, i
-	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
-		expStart = i
-		i++
-		if i < len(text) && (text[i] == '+' || text[i] == '-') {
-			i++
-		}
-		digits := i
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			i++
-		}
-		if i == digits {
-			return dst, nil, false
-		}
-		expEnd = i
-	}
-	if i != len(text) {
-		return dst, nil, false
-	}
-
-	start := len(dst)
-	if negative {
-		dst = append(dst, '-')
-	}
-	for intEnd-intStart > 1 && text[intStart] == '0' {
-		intStart++
-	}
-	if intStart == intEnd {
-		dst = append(dst, '0')
-	} else {
-		dst = append(dst, text[intStart:intEnd]...)
-	}
-	if fracStart != fracEnd {
-		dst = append(dst, '.')
-		dst = append(dst, text[fracStart:fracEnd]...)
-	}
-	if expEnd != expStart {
-		dst = append(dst, text[expStart:expEnd]...)
-	}
-	return dst, dst[start:len(dst):len(dst)], true
+	return sqldecimal.AppendSQLNumeric(dst, text)
 }

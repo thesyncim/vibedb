@@ -1,6 +1,6 @@
 package paxblock
 
-import "github.com/thesyncim/vibedb/internal/codec"
+import "github.com/thesyncim/vibecodec/codec"
 
 // QueryScratch holds reusable decoding buffers so repeated queries against
 // sealed PAX1 blocks execute with 0 B/op, 0 allocs/op on warm calls.

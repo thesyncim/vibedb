@@ -282,9 +282,7 @@ func applyRecursiveSQLUnknownOutput(
 		switch expr.Value.Kind {
 		case sqlast.OperandString:
 			if target == OutputSQLBool {
-				if _, err := castScalarBoolean(position, statementScalarValue{
-					value: scalar{kind: kindString, sval: expr.Value.Text},
-				}); err != nil {
+				if err := validateUnknownStringBooleanCast(expr, target); err != nil {
 					return nil, err
 				}
 				needsRuntime = true
@@ -858,13 +856,7 @@ func recursiveSQLPhysicalSource(
 			}
 		}
 	}
-	if !walkExprSubqueries(tree.Where, depth, func(sub *sqlast.SelectStmt, d int) bool {
-		found, ok = recursiveSQLPhysicalSource(sub, self, d)
-		return !ok
-	}) {
-		return found, true
-	}
-	walkExprSubqueries(tree.Having, depth, func(sub *sqlast.SelectStmt, d int) bool {
+	walkSelectPredicateSubqueries(tree, depth, func(sub *sqlast.SelectStmt, d int) bool {
 		found, ok = recursiveSQLPhysicalSource(sub, self, d)
 		return !ok
 	})

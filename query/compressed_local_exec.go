@@ -3,7 +3,7 @@ package query
 import (
 	"bytes"
 
-	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibecodec/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibemem/memlife"
 )

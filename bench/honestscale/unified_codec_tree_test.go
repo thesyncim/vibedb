@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibecodec/codec"
 )
 
 func corpusToTreeCols(c *corpusTable) []codec.TreeColumn {

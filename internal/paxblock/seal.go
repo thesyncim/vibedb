@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibecodec/codec"
 	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibekit/crc32c"
 )

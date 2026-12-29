@@ -1,7 +1,7 @@
 package imageblock
 
 import (
-	"github.com/thesyncim/vibedb/internal/backupimage"
+	"github.com/thesyncim/vibecodec/backupimage"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 )
 

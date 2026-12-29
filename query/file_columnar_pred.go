@@ -236,11 +236,7 @@ func allRowsSel(rows int, selIn, dst []uint16) []uint16 {
 	if selIn != nil {
 		return append(dst[:0], selIn...)
 	}
-	if cap(dst) < rows {
-		dst = make([]uint16, rows)
-	} else {
-		dst = dst[:rows]
-	}
+	dst = resetSliceCap(dst, rows)
 	for i := 0; i < rows; i++ {
 		dst[i] = uint16(i)
 	}

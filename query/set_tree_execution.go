@@ -551,35 +551,25 @@ func (dst *relationSpool) materializeSetTreeLeaf(
 					row, column, cell.kind, ErrSetTreeSource,
 				)
 			}
-			bytes, err := relationCellOwnedBytesCancelable(cell, cancel)
-			if err != nil {
+			if err := addSpoolCellPayload(&payload, cell, cancel, ErrSetTreeSize); err != nil {
 				return 0, err
-			}
-			payload = saturatedBytes(payload, int64(bytes))
-			if payload == math.MaxInt64 {
-				return 0, ErrSetTreeSize
 			}
 		}
 	}
-	charge = relationSpoolRetainedBytes(rows, columns, payload)
-	if charge == math.MaxInt64 {
-		return 0, ErrSetTreeSize
-	}
-	if err := frame.intermediate.reserve(resource, charge); err != nil {
+	charge, err = beginBudgetedSpool(dst, frame, cancel, rows, columns, payload, resource, false, ErrSetTreeSize)
+	if err != nil {
 		return 0, err
 	}
 	reserved := true
 	defer func() {
-		if err != nil {
+		if err != nil && reserved {
+			abortSpoolReservation(dst, frame, charge)
+		} else if err != nil {
 			dst.reset()
-		}
-		if reserved {
+		} else if reserved {
 			frame.intermediate.release(charge)
 		}
 	}()
-	if err = dst.begin(rows, columns, payload); err != nil {
-		return 0, err
-	}
 	for row := 0; row < rows; row++ {
 		if err = cancel.checkpoint(row); err != nil {
 			return 0, err
@@ -626,20 +616,8 @@ func (e *SetTreeExecutor) releaseSlot(slot int, frame *statementFrame) {
 }
 
 func (e *SetTreeExecutor) resetRun(frame *statementFrame) {
-	for slot := range e.slots {
-		if e.slots[slot].active {
-			frame.intermediate.release(e.slots[slot].charge)
-		}
-		e.slots[slot].resetLogical()
-	}
-	if e.controlBytes != 0 {
-		frame.intermediate.release(e.controlBytes)
-	}
+	e.abortRun(frame)
 	e.free = e.free[:0]
-	e.totalRows = 0
-	e.controlBytes = 0
-	e.peakBytes = 0
-	e.rootSlot = -1
 }
 
 func (e *SetTreeExecutor) abortRun(frame *statementFrame) {

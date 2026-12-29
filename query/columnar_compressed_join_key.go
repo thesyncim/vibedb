@@ -78,18 +78,13 @@ func (st *columnarAggState) addI64(v int64) bool {
 }
 
 func (st *columnarAggState) updateExtremeI64(v int64) {
-	if !st.hasExtreme {
-		st.minI64, st.maxI64, st.hasExtreme = v, v, true
-	} else {
-		st.minI64 = min(st.minI64, v)
-		st.maxI64 = max(st.maxI64, v)
-	}
+	mergeExtremeI64(&st.hasExtreme, &st.minI64, &st.maxI64, v, v)
 	st.count++
 }
 
 func (st *columnarAggState) addF64(v float64) bool {
-	sum := st.sumF64 + v
-	if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
+	sum, ok := checkedAddFloat64(st.sumF64, v)
+	if !ok {
 		return false
 	}
 	st.sumF64 = sum
@@ -98,12 +93,7 @@ func (st *columnarAggState) addF64(v float64) bool {
 }
 
 func (st *columnarAggState) updateExtremeF64(v float64) {
-	if !st.hasExtreme {
-		st.minF64, st.maxF64, st.hasExtreme = v, v, true
-	} else {
-		st.minF64 = float64MinPG(st.minF64, v)
-		st.maxF64 = float64MaxPG(st.maxF64, v)
-	}
+	mergeExtremeF64(&st.hasExtreme, &st.minF64, &st.maxF64, v, v)
 	st.count++
 }
 
@@ -127,21 +117,10 @@ func joinKeyEqual(a, b columnarGroupKeyVal, arenaA, arenaB []byte) bool {
 	if a.typ != b.typ {
 		return false
 	}
-	switch a.typ {
-	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		return a.i64 == b.i64 && a.scale == b.scale
-	case columnbatch.TypeFloat64:
-		if math.IsNaN(a.f64) && math.IsNaN(b.f64) {
-			return true
-		}
-		return a.f64 == b.f64
-	case columnbatch.TypeBool:
-		return a.bval == b.bval
-	case columnbatch.TypeBytes:
+	if a.typ == columnbatch.TypeBytes {
 		return bytes.Equal(arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen])
-	default:
-		return false
 	}
+	return a.equalScalar(&b, true)
 }
 
 func canonicalJoinFloat64Bits(f float64) uint64 {
@@ -176,23 +155,15 @@ func hashJoinKeyVal(kv columnarGroupKeyVal, arena []byte) uint64 {
 }
 
 func compareResultCells(a, b Cell, desc bool) int {
+	dir := Asc
+	if desc {
+		dir = Desc
+	}
 	// SQL default ordering: NULLs sort LAST for ASC, FIRST for DESC.
 	aNull := a.kind == TypeNull
 	bNull := b.kind == TypeNull
 	if aNull || bNull {
-		if aNull == bNull {
-			return 0
-		}
-		if desc {
-			if aNull {
-				return -1
-			}
-			return 1
-		}
-		if aNull {
-			return 1
-		}
-		return -1
+		return compareOrderedNulls(aNull, bNull, dir)
 	}
 	c := 0
 	switch a.kind {
@@ -201,12 +172,7 @@ func compareResultCells(a, b Cell, desc bool) int {
 			aInt := a.flag&cellInteger != 0
 			bInt := b.flag&cellInteger != 0
 			if aInt && bInt {
-				ai, bi := int64(a.word), int64(b.word)
-				if ai < bi {
-					c = -1
-				} else if ai > bi {
-					c = 1
-				}
+				c = cmp.Compare(int64(a.word), int64(b.word))
 			} else {
 				af := math.Float64frombits(a.word)
 				if aInt {
@@ -216,33 +182,13 @@ func compareResultCells(a, b Cell, desc bool) int {
 				if bInt {
 					bf = float64(int64(b.word))
 				}
-				switch {
-				case af < bf:
-					c = -1
-				case af > bf:
-					c = 1
-				case math.IsNaN(af) && !math.IsNaN(bf):
-					c = 1
-				case !math.IsNaN(af) && math.IsNaN(bf):
-					c = -1
-				}
+				c = cmpFloat64PG(af, bf)
 			}
 		}
 	case TypeBool:
-		ab := a.flag&cellTrue != 0
-		bb := b.flag&cellTrue != 0
-		if ab != bb {
-			if !ab {
-				c = -1
-			} else {
-				c = 1
-			}
-		}
+		c = cmpBool(a.flag&cellTrue != 0, b.flag&cellTrue != 0)
 	case TypeString:
 		c = cmp.Compare(a.text, b.text)
 	}
-	if desc {
-		return -c
-	}
-	return c
+	return applyOrderDir(c, dir)
 }

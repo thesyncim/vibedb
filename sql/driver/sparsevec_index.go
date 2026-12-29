@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -23,28 +24,18 @@ import (
 	"github.com/thesyncim/vibevec/sparsevec"
 )
 
-const sparseCatalogSidecarFilename = "sparsevec_indexes.json"
+const sparseCatalogSidecarFilename = indexcodec.SparseCatalogSidecarFilename
 
-var sparseMapMagic = [8]byte{'V', 'S', 'M', 'A', 'P', '0', '0', '1'}
+var sparseMapMagic = indexcodec.SparseMapMagic
 
 type (
 	sparseSearchScratchPtr = *sparsevec.SearchScratch
 	sparseQueryVec         = sparsevec.SparseVec
 )
 
-type sparseIndexMeta struct {
-	Table        string `json:"table"`
-	Name         string `json:"name"`
-	ColumnPath   string `json:"column_path"`
-	Dim          uint32 `json:"dim"`
-	Quantization string `json:"quantization"` // "u16" or "u8"
-	FileBase     string `json:"file_base"`
-}
+type sparseIndexMeta = indexcodec.SparseIndexMeta
 
-type sparseCatalogFile struct {
-	Version int               `json:"version"`
-	Indexes []sparseIndexMeta `json:"indexes,omitempty"`
-}
+type sparseCatalogFile = indexcodec.SparseCatalogFile
 
 type sparseIndexEntry struct {
 	mu         sync.RWMutex
@@ -121,10 +112,7 @@ func (d *database) persistSparseCatalogLocked() error {
 }
 
 func parseSparseQuant(s string) sparsevec.Quantization {
-	if eqFoldASCII(strings.TrimSpace(s), "u8") {
-		return sparsevec.QuantU8
-	}
-	return sparsevec.QuantU16
+	return indexcodec.ParseSparseQuant(s)
 }
 
 func newSparseIndexEntry(dataDir string, meta sparseIndexMeta) (*sparseIndexEntry, error) {
@@ -132,14 +120,7 @@ func newSparseIndexEntry(dataDir string, meta sparseIndexMeta) (*sparseIndexEntr
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: invalid sparsevec column %q: %w", meta.ColumnPath, err)
 	}
-	dim := meta.Dim
-	if dim == 0 {
-		dim = sparsevec.DefaultBGEM3Dim
-	}
-	idx, err := sparsevec.NewIndex(sparsevec.Config{
-		Dim:          dim,
-		Quantization: parseSparseQuant(meta.Quantization),
-	})
+	idx, err := sparsevec.NewIndex(indexcodec.NewSparseIndexConfig(meta))
 	if err != nil {
 		return nil, err
 	}

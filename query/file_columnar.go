@@ -181,13 +181,7 @@ func (p *plan) runFileColumnarSourceInto(
 	snapshot *durable.Snapshot,
 	schema *ColumnarSchema,
 ) error {
-	e.Result.fileData.reset()
-	e.Stats = ExecStats{}
-	e.Workspace.clearColumnarGroupOrdered()
-	if err := e.Workspace.cancel.err(); err != nil {
-		return err
-	}
-	n, err := normalizeFileOptions(e.Options)
+	n, err := beginFileColumnarExec(e)
 	if err != nil {
 		return err
 	}
@@ -197,11 +191,7 @@ func (p *plan) runFileColumnarSourceInto(
 	stats := ExecStats{Workers: n.workers, RowsTotal: snapshot.Len()}
 	if snapshot.Len() == 0 {
 		// Empty snapshot: use the authoritative zero-row reducer.
-		e.Stats = ExecStats{Workers: 1, ColumnarScan: true}
-		return p.runSnapshotRows(
-			&e.Result, store.Snapshot{}, heapCatalog{},
-			&e.Workspace, 1,
-		)
+		return p.runEmptyColumnarResult(e, 0)
 	}
 	handled, err := p.tryRunFileColumnar(e, snapshot, schema, stats)
 	if handled {
@@ -248,23 +238,17 @@ func (p *plan) tryRunFileColumnar(
 		return false, nil
 	}
 	if needSchema {
-		nameErr := snapshot.ScanColumnarInto(nil, &sc.batch, func(b *columnbatch.Batch) error {
-			sc.cachedNames = sc.cachedNames[:0]
-			for i := range b.Cols {
-				sc.cachedNames = append(sc.cachedNames, b.Cols[i].Name)
-			}
-			return errColumnarProbeHit
-		})
+		names, hit, nameErr := sc.probeColumnarNames(snapshot)
 		if errors.Is(nameErr, durable.ErrColumnarLeafMismatch) {
 			return false, nil
 		}
-		if nameErr != nil && !errors.Is(nameErr, errColumnarProbeHit) {
+		if nameErr != nil {
 			return true, nameErr
 		}
-		if !errors.Is(nameErr, errColumnarProbeHit) {
+		if !hit {
 			return false, nil
 		}
-		colNames = sc.cachedNames
+		colNames = names
 	}
 
 	// Route wide VCSB blocks through the unified compressed-domain executor
@@ -389,23 +373,7 @@ func (p *plan) canRunColumnarFastPlan() bool {
 			return false
 		}
 	}
-	if p.runtimeSQLPaths {
-		return false
-	}
-	for i := range p.valuePaths {
-		if !p.valuePaths[i].topLevel {
-			return false
-		}
-	}
-	for i := range p.numPaths {
-		if !p.numPaths[i].topLevel {
-			return false
-		}
-	}
-	if p.where != nil && !p.where.canEvalColumnar() {
-		return false
-	}
-	return true
+	return p.canEvalColumnarPathsAndWhere()
 }
 
 func (pred *compiledPredicate) canEvalColumnar() bool {
@@ -444,17 +412,116 @@ func (pred *compiledPredicate) canEvalColumnar() bool {
 	}
 }
 
-func likePurePrefix(pattern string, insensitive bool) (string, bool) {
-	if insensitive || len(pattern) == 0 || pattern[len(pattern)-1] != '%' {
-		return "", false
+func columnarScanErr(err error) (bool, error) {
+	if errors.Is(err, errColumnarNeedFallback) {
+		return false, nil
 	}
-	prefix := pattern[:len(pattern)-1]
-	for i := 0; i < len(prefix); i++ {
-		if prefix[i] == '%' || prefix[i] == '_' || prefix[i] == '\\' {
-			return "", false
+	return true, err
+}
+
+func beginFileColumnarExec(e *Exec) (normalizedFileOptions, error) {
+	e.Result.fileData.reset()
+	e.Stats = ExecStats{}
+	e.Workspace.clearColumnarGroupOrdered()
+	if err := e.Workspace.cancel.err(); err != nil {
+		return normalizedFileOptions{}, err
+	}
+	return normalizeFileOptions(e.Options)
+}
+
+func (p *plan) runEmptyColumnarResult(e *Exec, rowsTotal uint64) error {
+	e.Stats = ExecStats{Workers: 1, RowsTotal: rowsTotal, ColumnarScan: true}
+	return p.runSnapshotRows(&e.Result, store.Snapshot{}, heapCatalog{}, &e.Workspace, 1)
+}
+
+func (s *fileColumnarScratch) probeColumnarNames(snap *durable.Snapshot) ([]string, bool, error) {
+	nameErr := snap.ScanColumnarInto(nil, &s.batch, func(b *columnbatch.Batch) error {
+		s.cachedNames = s.cachedNames[:0]
+		for i := range b.Cols {
+			s.cachedNames = append(s.cachedNames, b.Cols[i].Name)
+		}
+		return errColumnarProbeHit
+	})
+	if errors.Is(nameErr, errColumnarProbeHit) {
+		return s.cachedNames, true, nil
+	}
+	return nil, false, nameErr
+}
+
+func columnarScanWorkerCount(want int, rows uint64) int {
+	if want < 1 || rows < columnarParallelMinRows {
+		return 1
+	}
+	return want
+}
+
+func (p *plan) canEvalColumnarPathsAndWhere() bool {
+	if p.runtimeSQLPaths {
+		return false
+	}
+	for i := range p.valuePaths {
+		if !p.valuePaths[i].topLevel {
+			return false
 		}
 	}
-	return prefix, true
+	for i := range p.numPaths {
+		if !p.numPaths[i].topLevel {
+			return false
+		}
+	}
+	return p.where == nil || p.where.canEvalColumnar()
+}
+
+func resetSliceCap[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
+func resetColumnarWorkerStats(ws []fileColumnarWorker) {
+	for w := range ws {
+		ws[w].rowsScanned = 0
+		ws[w].batches = 0
+		ws[w].peakRows = 0
+	}
+}
+
+func sumColumnarWorkerStats(ws []fileColumnarWorker) (rowsScanned, batches uint64, peakRows int) {
+	for w := range ws {
+		rowsScanned += ws[w].rowsScanned
+		batches += ws[w].batches
+		if ws[w].peakRows > peakRows {
+			peakRows = ws[w].peakRows
+		}
+	}
+	return rowsScanned, batches, peakRows
+}
+
+func appendColumnarFallbackRows(seg *store.Segment, buf []byte, b *columnbatch.Batch, sel16 []uint16) ([]byte, error) {
+	if sel16 == nil {
+		for row := 0; row < b.Rows; row++ {
+			buf = appendColumnarRowJSON(buf[:0], b, row)
+			if _, err := seg.Append(buf); err != nil {
+				return buf, err
+			}
+		}
+		return buf, nil
+	}
+	for _, r := range sel16 {
+		buf = appendColumnarRowJSON(buf[:0], b, int(r))
+		if _, err := seg.Append(buf); err != nil {
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
+func likePurePrefix(pattern string, insensitive bool) (string, bool) {
+	if insensitive {
+		return "", false
+	}
+	return parseStrictLikePrefix(pattern)
 }
 
 func (p *plan) runFileColumnarFast(
@@ -532,13 +599,9 @@ func (p *plan) runFileColumnarFallback(
 		}
 		batches++
 		rowsScanned += uint64(b.Rows)
-		for row := 0; row < b.Rows; row++ {
-			sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, row)
-			if _, err := sc.fallbackSeg.Append(sc.rowJSON); err != nil {
-				return err
-			}
-		}
-		return nil
+		var err error
+		sc.rowJSON, err = appendColumnarFallbackRows(&sc.fallbackSeg, sc.rowJSON, b, nil)
+		return err
 	})
 	if scanErr != nil {
 		return scanErr

@@ -446,24 +446,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 	}
 
 	columns := len(r.names)
-	if cap(result.Columns) < columns {
-		result.Columns = make([]ResultColumn, columns)
-	} else {
-		for column := columns; column < len(result.Columns); column++ {
-			clear(result.Columns[column].Cells)
-			result.Columns[column] = ResultColumn{}
-		}
-		result.Columns = result.Columns[:columns]
-	}
-	for column := 0; column < columns; column++ {
-		cells := result.Columns[column].Cells
-		if r.rows < len(cells) {
-			clear(cells[r.rows:])
-		}
-		cells = resize(cells, r.rows)
-		result.Columns[column].Header = r.names[column]
-		result.Columns[column].Cells = cells
-	}
+	result.prepareNamedColumns(r.names, r.rows)
 	for row := 0; row < r.rows; row++ {
 		if err = exec.Options.Cancel.checkpoint(row); err != nil {
 			return Cursor{}, err

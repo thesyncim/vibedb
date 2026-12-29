@@ -182,45 +182,11 @@ func (j *statementRelationJoin) walkStage(
 					return pairs, err
 				}
 			}
-			var probeKey int64
-			keyOK, isNull := false, false
-			var val scalar
-			if useRoot {
-				c := probeCol[prow]
-				if c.flags&spoolFlagExternal == 0 {
-					switch c.kind() {
-					case kindNull:
-						isNull = true
-					case kindNumber:
-						if c.isInt() {
-							probeKey, keyOK = c.ival, true
-						} else {
-							val = probeOwner.scalarOf(c)
-						}
-					default:
-						val = probeOwner.scalarOf(c)
-					}
-				} else {
-					val = probeOwner.scalarOf(c)
-				}
-			} else if probePath.singleKeyOK {
-				var err error
-				probeKey, isNull, keyOK, val, err = probeSpool.joinPathInt64Fast(prow, probePath, textScratch)
-				if err != nil {
-					return pairs, err
-				}
-			} else {
-				*textScratch = (*textScratch)[:0]
-				var err error
-				val, err = probeSpool.joinPathScalar(prow, probePath, textScratch)
-				if err != nil {
-					return pairs, err
-				}
-				if val.kind == kindNull {
-					isNull = true
-				} else if val.kind == kindNumber && val.isInt {
-					probeKey, keyOK = val.ival, true
-				}
+			probeKey, isNull, keyOK, val, err := readRelationJoinInt64(
+				probeSpool, probePath, prow, useRoot, probeCol, probeOwner, textScratch,
+			)
+			if err != nil {
+				return pairs, err
 			}
 			found := false
 			if !isNull {
@@ -247,24 +213,7 @@ func (j *statementRelationJoin) walkStage(
 						}
 					}
 				} else if keyOK {
-					h := swissHashInt64(probeKey, j.intSeed)
-					h2 := byte(h & 0x7f)
-					head := int32(relationJoinEmpty)
-					for g := (h >> 7) & j.swissGroupMask; ; g = (g + 1) & j.swissGroupMask {
-						base := g * swissGroupWidth
-						grp := (*[16]byte)(j.swissCtrl[base:])
-						for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
-							cand := j.swissSlots[base+uint64(bits.TrailingZeros16(match))]
-							if j.buildI64[cand] == probeKey {
-								head = cand
-								goto foundSwiss
-							}
-						}
-						if swissMatchEmpty(grp) != 0 {
-							break
-						}
-					}
-				foundSwiss:
+					head := swissFindInt64Head(j.swissCtrl, j.swissSlots, j.buildI64, j.swissGroupMask, j.intSeed, probeKey)
 					for at := head; at != relationJoinEmpty; at = nextChain[at] {
 						if err := emitMatch(prow, int(at), &found); err != nil {
 							return pairs, err
@@ -353,6 +302,39 @@ func relationJoinNextPair(base int64, pairs int, limit int64) (int, error) {
 	return next, nil
 }
 
+func swissFindInt64Head(ctrl []byte, slots []int32, buildI64 []int64, groupMask, intSeed uint64, key int64) int32 {
+	h := swissHashInt64(key, intSeed)
+	h2 := byte(h & 0x7f)
+	for g := (h >> 7) & groupMask; ; g = (g + 1) & groupMask {
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
+			cand := slots[base+uint64(bits.TrailingZeros16(match))]
+			if buildI64[cand] == key {
+				return cand
+			}
+		}
+		if swissMatchEmpty(grp) != 0 {
+			return relationJoinEmpty
+		}
+	}
+}
+
+func copyRelationSpoolSide(out, src *relationSpool, dstRow, srcRow, count, outOffset int, remap []int) {
+	for col := 0; col < count; col++ {
+		dst := outOffset + col
+		if remap != nil {
+			dst = remap[col]
+		}
+		out.columns[dst].owner = src.colOwner(col)
+		if srcRow < 0 {
+			out.columns[dst].cells[dstRow] = spoolNullBytesCell()
+		} else {
+			out.columns[dst].cells[dstRow] = src.columns[col].cells[srcRow]
+		}
+	}
+}
+
 func (j *statementRelationJoin) writePair(
 	stage *relationJoinStage,
 	left, right, out *relationSpool,
@@ -361,27 +343,13 @@ func (j *statementRelationJoin) writePair(
 	if j.keepPairs {
 		return j.writeUsing(stage, left, right, out, row, lrow, rrow)
 	}
-	copySide := func(src *relationSpool, srcRow, count int, outOffset int, remap []int) {
-		for col := 0; col < count; col++ {
-			dst := outOffset + col
-			if remap != nil {
-				dst = remap[col]
-			}
-			out.columns[dst].owner = src.colOwner(col)
-			if srcRow < 0 {
-				out.columns[dst].cells[row] = spoolNullBytesCell()
-			} else {
-				out.columns[dst].cells[row] = src.columns[col].cells[srcRow]
-			}
-		}
-	}
 	if len(stage.leftOutOffsets) != 0 {
-		copySide(left, lrow, len(stage.leftOutOffsets), 0, stage.leftOutOffsets)
-		copySide(right, rrow, len(stage.rightOutOffsets), 0, stage.rightOutOffsets)
+		copyRelationSpoolSide(out, left, row, lrow, len(stage.leftOutOffsets), 0, stage.leftOutOffsets)
+		copyRelationSpoolSide(out, right, row, rrow, len(stage.rightOutOffsets), 0, stage.rightOutOffsets)
 		return nil
 	}
-	copySide(left, lrow, stage.leftColumns, 0, nil)
-	copySide(right, rrow, len(right.columns), stage.rightOffset, nil)
+	copyRelationSpoolSide(out, left, row, lrow, stage.leftColumns, 0, nil)
+	copyRelationSpoolSide(out, right, row, rrow, len(right.columns), stage.rightOffset, nil)
 	return j.writeUsing(stage, left, right, out, row, lrow, rrow)
 }
 

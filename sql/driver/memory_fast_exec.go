@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibecodec/pipe"
 	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 )

@@ -802,18 +802,18 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`alp_codec.go`](../../internal/storeio/alp_codec.go) (`ALPView`, `ALPMode`),
   [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
   [`structural_fsst.go`](../../internal/storeio/structural_fsst.go),
-  [`bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
-  [`rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
+  [`bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
+  [`rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
 - **Modern multi-column codec suite (`internal/codec/`):**
-  [`unified_table_codec.go`](../../internal/codec/unified_table_codec.go) (`UnifiedTableMagic`, `EncodeUnifiedTableInto`),
-  [`tree.go`](../../internal/codec/tree.go) (`TreeMagic`, `TreeFrame`, `TreeStrategy`),
-  [`fd_quotient_xcr1.go`](../../internal/codec/fd_quotient_xcr1.go) (`XCR1Magic`, `XCR1Mode`),
-  [`alp_markov.go`](../../internal/codec/alp_markov.go) (`ALPMagic`),
-  [`hex_pack.go`](../../internal/codec/hex_pack.go) (`HexPackMagic`),
-  [`shred.go`](../../internal/codec/shred.go) (`ShredMagic`),
-  [`formula_synth.go`](../../internal/codec/formula_synth.go) (`FormulaMagic`),
-  [`cond_mdl.go`](../../internal/codec/cond_mdl.go) (`OpenCondModel`),
-  [`cond.go`](../../internal/codec/cond.go) (`OpenCondColumn`).
+  [`unified_table_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/unified_table_codec.go) (`UnifiedTableMagic`, `EncodeUnifiedTableInto`),
+  [`tree.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/tree.go) (`TreeMagic`, `TreeFrame`, `TreeStrategy`),
+  [`fd_quotient_xcr1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/fd_quotient_xcr1.go) (`XCR1Magic`, `XCR1Mode`),
+  [`alp_markov.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/alp_markov.go) (`ALPMagic`),
+  [`hex_pack.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/hex_pack.go) (`HexPackMagic`),
+  [`shred.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/shred.go) (`ShredMagic`),
+  [`formula_synth.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/formula_synth.go) (`FormulaMagic`),
+  [`cond_mdl.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond_mdl.go) (`OpenCondModel`),
+  [`cond.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond.go) (`OpenCondColumn`).
 - **Sidecars, correlation, bitmaps, skip indexes:**
   [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
   [`zonemap_table.go`](../../internal/storeio/zonemap_table.go),

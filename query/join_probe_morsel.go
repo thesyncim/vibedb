@@ -60,20 +60,19 @@ func (b *joinBuild) probePairsMorsel(
 	return b.probePairsMorselYield(dst, keys, start, end, kind, useBloom, sc, nil)
 }
 
-func (b *joinBuild) finishPairsChunk(
+func (b *joinBuild) finishScalarPairsChunk(
 	dst []joinProbePair,
+	keys []scalar,
 	base, chunkLen int,
 	kind joinProbeKind,
 	admitted []uint32,
 	sc *joinProbeScratch,
-	localOf func(uint32) uint32,
-	appendMatch func(dst []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int),
 ) []joinProbePair {
 	if kind == joinProbeInner {
 		for _, ai := range admitted {
-			probeIdx := uint32(base) + localOf(ai)
+			probeIdx := uint32(base) + sc.nonNullIdx[ai]
 			var found int
-			dst, found = appendMatch(dst, probeIdx, ai)
+			dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
 			sc.stats.Probed++
 			sc.stats.Matched += uint64(found)
 		}
@@ -84,10 +83,10 @@ func (b *joinBuild) finishPairsChunk(
 		probeIdx := uint32(base + j)
 		if cursor < len(admitted) {
 			ai := admitted[cursor]
-			if localOf(ai) == uint32(j) {
+			if sc.nonNullIdx[ai] == uint32(j) {
 				cursor++
 				var found int
-				dst, found = appendMatch(dst, probeIdx, ai)
+				dst, found = b.appendMatchesPairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
 				sc.stats.Probed++
 				if found > 0 {
 					sc.stats.Matched += uint64(found)
@@ -121,12 +120,7 @@ func (b *joinBuild) probePairsMorselYield(
 		chunkLen := min(base+joinProbeChunkSize, end) - base
 		nn := b.prepareScalarChunk(keys, base, chunkLen, sc)
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, nn, sc, &pr)
-		dst = b.finishPairsChunk(dst, base, chunkLen, kind, admitted, sc,
-			func(ai uint32) uint32 { return sc.nonNullIdx[ai] },
-			func(out []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int) {
-				return b.appendMatchesPairHash(out, probeIdx, keys[probeIdx], sc.hashes[ai])
-			},
-		)
+		dst = b.finishScalarPairsChunk(dst, keys, base, chunkLen, kind, admitted, sc)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted
@@ -144,6 +138,38 @@ func (b *joinBuild) probeRowsMorsel(
 	sc *joinProbeScratch,
 ) []uint32 {
 	return b.probeRowsMorselYield(dst, keys, start, end, kind, useBloom, sc, nil)
+}
+
+func (b *joinBuild) finishScalarRowsChunk(
+	dst []uint32,
+	keys []scalar,
+	base, chunkLen int,
+	kind joinProbeKind,
+	admitted []uint32,
+	sc *joinProbeScratch,
+) []uint32 {
+	if kind == joinProbeSemi {
+		for _, idx := range admitted {
+			probeIdx := uint32(base) + sc.nonNullIdx[idx]
+			sc.stats.Probed++
+			if b.hasHash(keys[probeIdx], sc.hashes[idx]) {
+				dst = append(dst, probeIdx)
+				sc.stats.Matched++
+			}
+		}
+		return dst
+	}
+	var matched [4]uint64
+	for _, idx := range admitted {
+		localIdx := sc.nonNullIdx[idx]
+		probeIdx := uint32(base) + localIdx
+		sc.stats.Probed++
+		if b.hasHash(keys[probeIdx], sc.hashes[idx]) {
+			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
+			sc.stats.Matched++
+		}
+	}
+	return appendUnmatchedRows(dst, base, chunkLen, &matched)
 }
 
 // probeRowsMorselYield is like probeRowsMorsel and checks yield at each
@@ -167,46 +193,14 @@ func (b *joinBuild) probeRowsMorselYield(
 		chunkLen := min(base+joinProbeChunkSize, end) - base
 		nn := b.prepareScalarChunk(keys, base, chunkLen, sc)
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, nn, sc, &pr)
-		dst = b.finishRowsChunk(dst, base, chunkLen, kind, admitted, sc,
-			func(ai uint32) uint32 { return sc.nonNullIdx[ai] },
-			func(probeIdx uint32, idx uint32) bool { return b.hasHash(keys[probeIdx], sc.hashes[idx]) },
-		)
+		dst = b.finishScalarRowsChunk(dst, keys, base, chunkLen, kind, admitted, sc)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted
 	return dst
 }
 
-func (b *joinBuild) finishRowsChunk(
-	dst []uint32,
-	base, chunkLen int,
-	kind joinProbeKind,
-	admitted []uint32,
-	sc *joinProbeScratch,
-	localOf func(uint32) uint32,
-	has func(probeIdx, idx uint32) bool,
-) []uint32 {
-	if kind == joinProbeSemi {
-		for _, idx := range admitted {
-			probeIdx := uint32(base) + localOf(idx)
-			sc.stats.Probed++
-			if has(probeIdx, idx) {
-				dst = append(dst, probeIdx)
-				sc.stats.Matched++
-			}
-		}
-		return dst
-	}
-	var matched [4]uint64
-	for _, idx := range admitted {
-		localIdx := localOf(idx)
-		probeIdx := uint32(base) + localIdx
-		sc.stats.Probed++
-		if has(probeIdx, idx) {
-			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
-			sc.stats.Matched++
-		}
-	}
+func appendUnmatchedRows(dst []uint32, base, chunkLen int, matched *[4]uint64) []uint32 {
 	for j := range chunkLen {
 		if matched[j>>6]&(uint64(1)<<(j&63)) == 0 {
 			dst = append(dst, uint32(base+j))
@@ -238,15 +232,46 @@ func (b *joinBuild) probeInt64PairsMorsel(
 			dst = b.appendAllInt64Matches(dst, keys, base, admitted, sc)
 			continue
 		}
-		dst = b.finishPairsChunk(dst, base, chunkLen, kind, admitted, sc,
-			func(ai uint32) uint32 { return ai },
-			func(out []joinProbePair, probeIdx, ai uint32) ([]joinProbePair, int) {
-				return b.appendMatchesInt64PairHash(out, probeIdx, keys[probeIdx], sc.hashes[ai])
-			},
-		)
+		dst = b.finishInt64PairsChunk(dst, keys, base, chunkLen, kind, admitted, sc)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted
+	return dst
+}
+
+func (b *joinBuild) finishInt64PairsChunk(
+	dst []joinProbePair,
+	keys []int64,
+	base, chunkLen int,
+	kind joinProbeKind,
+	admitted []uint32,
+	sc *joinProbeScratch,
+) []joinProbePair {
+	if kind == joinProbeInner {
+		for _, ai := range admitted {
+			probeIdx := uint32(base) + ai
+			var found int
+			dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[ai])
+			sc.stats.Probed++
+			sc.stats.Matched += uint64(found)
+		}
+		return dst
+	}
+	cursor := 0
+	for j := range chunkLen {
+		probeIdx := uint32(base + j)
+		if cursor < len(admitted) && admitted[cursor] == uint32(j) {
+			cursor++
+			var found int
+			dst, found = b.appendMatchesInt64PairHash(dst, probeIdx, keys[probeIdx], sc.hashes[j])
+			sc.stats.Probed++
+			if found > 0 {
+				sc.stats.Matched += uint64(found)
+				continue
+			}
+		}
+		dst = append(dst, makeJoinProbeUnmatched(probeIdx))
+	}
 	return dst
 }
 
@@ -297,6 +322,57 @@ func (b *joinBuild) appendAllInt64Matches(
 	return dst
 }
 
+func (b *joinBuild) finishInt64RowsChunk(
+	dst []uint32,
+	keys []int64,
+	base, chunkLen int,
+	kind joinProbeKind,
+	admitted []uint32,
+	sc *joinProbeScratch,
+) []uint32 {
+	if kind == joinProbeSemi {
+		if b.allInt64 {
+			buckets := b.buckets
+			entries := b.int64Entries
+			mask := b.mask
+			for _, localIdx := range admitted {
+				probeIdx := uint32(base) + localIdx
+				want := keys[probeIdx]
+				sc.stats.Probed++
+				for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+					ent := entries[i]
+					if ent.key == want {
+						dst = append(dst, probeIdx)
+						sc.stats.Matched++
+						break
+					}
+					i = ent.next
+				}
+			}
+			return dst
+		}
+		for _, localIdx := range admitted {
+			probeIdx := uint32(base) + localIdx
+			sc.stats.Probed++
+			if b.hasInt64Hash(keys[probeIdx], sc.hashes[localIdx]) {
+				dst = append(dst, probeIdx)
+				sc.stats.Matched++
+			}
+		}
+		return dst
+	}
+	var matched [4]uint64
+	for _, localIdx := range admitted {
+		probeIdx := uint32(base) + localIdx
+		sc.stats.Probed++
+		if b.hasInt64Hash(keys[probeIdx], sc.hashes[localIdx]) {
+			matched[localIdx>>6] |= uint64(1) << (localIdx & 63)
+			sc.stats.Matched++
+		}
+	}
+	return appendUnmatchedRows(dst, base, chunkLen, &matched)
+}
+
 // probeInt64RowsMorsel evaluates [start, end) of typed int64 keys for SEMI or
 // ANTI join with zero scalar decoding overhead.
 func (b *joinBuild) probeInt64RowsMorsel(
@@ -316,23 +392,7 @@ func (b *joinBuild) probeInt64RowsMorsel(
 		chunkLen := hi - base
 		hashInt64Chunk(seed, keys[base:hi], sc.hashes[:chunkLen])
 		admitted := b.admitChunk(bloomOn, &bloomSkipLeft, chunkLen, sc, &pr)
-		dst = b.finishRowsChunk(dst, base, chunkLen, kind, admitted, sc,
-			func(localIdx uint32) uint32 { return localIdx },
-			func(probeIdx, localIdx uint32) bool {
-				if kind == joinProbeSemi && b.allInt64 {
-					want := keys[probeIdx]
-					for i := b.buckets[uint32(sc.hashes[localIdx])&b.mask]; i != joinBuildEmpty; {
-						ent := b.int64Entries[i]
-						if ent.key == want {
-							return true
-						}
-						i = ent.next
-					}
-					return false
-				}
-				return b.hasInt64Hash(keys[probeIdx], sc.hashes[localIdx])
-			},
-		)
+		dst = b.finishInt64RowsChunk(dst, keys, base, chunkLen, kind, admitted, sc)
 	}
 	sc.stats.Tested += pr.tested
 	sc.stats.Admitted += pr.admitted

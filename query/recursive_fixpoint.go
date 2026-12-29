@@ -82,6 +82,23 @@ type recursiveFixpointOptions struct {
 	cancel        *CancelFlag
 }
 
+func normalizeBudgetLimit[T ~int | ~int64](
+	domain, field string,
+	value, defaultValue T,
+	wrapErr error,
+) (T, error) {
+	if value == 0 {
+		return defaultValue, nil
+	}
+	if value < -1 {
+		return 0, fmt.Errorf(
+			"query: %s %s must be -1, zero, or positive, got %d: %w",
+			domain, field, value, wrapErr,
+		)
+	}
+	return value, nil
+}
+
 func normalizeRecursiveFixpointOptions(options RecursiveFixpointOptions) (recursiveFixpointOptions, error) {
 	if options.Columns <= 0 {
 		return recursiveFixpointOptions{}, fmt.Errorf(
@@ -95,32 +112,23 @@ func normalizeRecursiveFixpointOptions(options RecursiveFixpointOptions) (recurs
 			options.Union, ErrRecursiveConfig,
 		)
 	}
-	iterations := options.MaxIterations
-	if iterations == 0 {
-		iterations = DefaultRecursiveIterations
-	} else if iterations < -1 {
-		return recursiveFixpointOptions{}, fmt.Errorf(
-			"query: recursive MaxIterations must be -1, zero, or positive, got %d: %w",
-			iterations, ErrRecursiveConfig,
-		)
+	iterations, err := normalizeBudgetLimit(
+		"recursive", "MaxIterations", options.MaxIterations, DefaultRecursiveIterations, ErrRecursiveConfig,
+	)
+	if err != nil {
+		return recursiveFixpointOptions{}, err
 	}
-	rows := options.MaxRows
-	if rows == 0 {
-		rows = DefaultRecursiveRows
-	} else if rows < -1 {
-		return recursiveFixpointOptions{}, fmt.Errorf(
-			"query: recursive MaxRows must be -1, zero, or positive, got %d: %w",
-			rows, ErrRecursiveConfig,
-		)
+	rows, err := normalizeBudgetLimit(
+		"recursive", "MaxRows", options.MaxRows, DefaultRecursiveRows, ErrRecursiveConfig,
+	)
+	if err != nil {
+		return recursiveFixpointOptions{}, err
 	}
-	bytes := options.MaxBytes
-	if bytes == 0 {
-		bytes = DefaultRecursiveBytes
-	} else if bytes < -1 {
-		return recursiveFixpointOptions{}, fmt.Errorf(
-			"query: recursive MaxBytes must be -1, zero, or positive, got %d: %w",
-			bytes, ErrRecursiveConfig,
-		)
+	bytes, err := normalizeBudgetLimit(
+		"recursive", "MaxBytes", options.MaxBytes, DefaultRecursiveBytes, ErrRecursiveConfig,
+	)
+	if err != nil {
+		return recursiveFixpointOptions{}, err
 	}
 	if iterations < 0 && rows < 0 && bytes < 0 {
 		return recursiveFixpointOptions{}, fmt.Errorf(

@@ -3,7 +3,6 @@ package query
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync/atomic"
 )
@@ -88,18 +87,10 @@ func publishRecursiveDefinition(
 		params:    params, references: definition.references,
 		arguments: make([]any, params),
 	}
-	var fusionStatement *Statement
-	if definition.firstReference != nil {
-		fusionStatement = definition.firstReference.owner
-	}
-	needsRelower := fusionStatement != nil && fusionStatement.canFuseCTE()
+	needsRelower := definition.needsFusedRelower()
 	definition.recursiveDefinition = prepared
 	if needsRelower {
-		previousPrepareMode := fusionStatement.prepareMode
-		fusionStatement.prepareMode = true
-		err := fusionStatement.lower(fusionStatement.args)
-		fusionStatement.prepareMode = previousPrepareMode
-		if err != nil {
+		if err := definition.relowerFusedReference(); err != nil {
 			definition.recursiveDefinition = nil
 			return nil, err
 		}
@@ -339,27 +330,21 @@ func (destination *relationSpool) materializeRecursiveDefinitionResult(
 			if err := cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
-			bytes, err := relationCellOwnedBytesCancelable(
-				cellFromScalar(source.scalarAt(column, row)), cancel,
-			)
-			if err != nil {
+			if err := addSpoolCellPayload(
+				&payload, cellFromScalar(source.scalarAt(column, row)), cancel, ErrRecursiveSize,
+			); err != nil {
 				return 0, err
-			}
-			payload = saturatedBytes(payload, int64(bytes))
-			if payload == math.MaxInt64 {
-				return 0, ErrRecursiveSize
 			}
 		}
 	}
-	charge, err = beginRecursiveSpool(destination, frame, cancel, rows, columns, payload, resource, true)
+	charge, err = beginBudgetedSpool(destination, frame, cancel, rows, columns, payload, resource, true, ErrRecursiveSize)
 	if err != nil {
 		return 0, err
 	}
 	reserved := charge
 	defer func() {
 		if err != nil {
-			destination.reset()
-			frame.intermediate.release(reserved)
+			abortSpoolReservation(destination, frame, reserved)
 			charge = 0
 		}
 	}()

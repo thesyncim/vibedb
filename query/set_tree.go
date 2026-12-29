@@ -181,41 +181,29 @@ type setTreeOptions struct {
 }
 
 func normalizeSetTreeOptions(options SetTreeOptions) (setTreeOptions, error) {
-	rows := options.MaxRows
-	if rows == 0 {
-		rows = DefaultSetTreeRows
-	} else if rows < -1 {
-		return setTreeOptions{}, fmt.Errorf(
-			"query: set-expression MaxRows must be -1, zero, or positive, got %d: %w",
-			rows, ErrSetTreeConfig,
-		)
+	rows, err := normalizeBudgetLimit(
+		"set-expression", "MaxRows", options.MaxRows, DefaultSetTreeRows, ErrSetTreeConfig,
+	)
+	if err != nil {
+		return setTreeOptions{}, err
 	}
-	bytes := options.MaxBytes
-	if bytes == 0 {
-		bytes = DefaultSetTreeBytes
-	} else if bytes < -1 {
-		return setTreeOptions{}, fmt.Errorf(
-			"query: set-expression MaxBytes must be -1, zero, or positive, got %d: %w",
-			bytes, ErrSetTreeConfig,
-		)
+	bytes, err := normalizeBudgetLimit(
+		"set-expression", "MaxBytes", options.MaxBytes, DefaultSetTreeBytes, ErrSetTreeConfig,
+	)
+	if err != nil {
+		return setTreeOptions{}, err
 	}
-	depth := options.MaxDepth
-	if depth == 0 {
-		depth = DefaultSetTreeDepth
-	} else if depth < -1 {
-		return setTreeOptions{}, fmt.Errorf(
-			"query: set-expression MaxDepth must be -1, zero, or positive, got %d: %w",
-			depth, ErrSetTreeConfig,
-		)
+	depth, err := normalizeBudgetLimit(
+		"set-expression", "MaxDepth", options.MaxDepth, DefaultSetTreeDepth, ErrSetTreeConfig,
+	)
+	if err != nil {
+		return setTreeOptions{}, err
 	}
-	nodes := options.MaxNodes
-	if nodes == 0 {
-		nodes = DefaultSetTreeNodes
-	} else if nodes < -1 {
-		return setTreeOptions{}, fmt.Errorf(
-			"query: set-expression MaxNodes must be -1, zero, or positive, got %d: %w",
-			nodes, ErrSetTreeConfig,
-		)
+	nodes, err := normalizeBudgetLimit(
+		"set-expression", "MaxNodes", options.MaxNodes, DefaultSetTreeNodes, ErrSetTreeConfig,
+	)
+	if err != nil {
+		return setTreeOptions{}, err
 	}
 	if rows < 0 && bytes < 0 && depth < 0 && nodes < 0 {
 		return setTreeOptions{}, fmt.Errorf(
@@ -366,37 +354,17 @@ func (e *SetTreeExecutor) Release() {
 type SetTreeResult struct{ relation *relationSpool }
 
 // Rows returns root cardinality.
-func (r SetTreeResult) Rows() int {
-	if r.relation == nil {
-		return 0
-	}
-	return r.relation.rows
-}
+func (r SetTreeResult) Rows() int { return r.relation.rowCount() }
 
 // Columns returns root ordinal width.
-func (r SetTreeResult) Columns() int {
-	if r.relation == nil {
-		return 0
-	}
-	return len(r.relation.columns)
-}
+func (r SetTreeResult) Columns() int { return r.relation.columnCount() }
 
 // Cell returns a root cell or SQL NULL for an invalid ordinal.
-func (r SetTreeResult) Cell(row, column int) Cell {
-	if r.relation == nil || row < 0 || row >= r.relation.rows ||
-		column < 0 || column >= len(r.relation.columns) {
-		return nullCell()
-	}
-	return cellFromScalar(r.relation.scalarAt(column, row))
-}
+func (r SetTreeResult) Cell(row, column int) Cell { return r.relation.cellAtOrNull(row, column) }
 
 // Missing reports whether an output NULL retains the missing-path marker.
 func (r SetTreeResult) Missing(row, column int) bool {
-	if r.relation == nil || row < 0 || row >= r.relation.rows ||
-		column < 0 || column >= len(r.relation.columns) {
-		return false
-	}
-	return r.relation.isMissingAt(column, row)
+	return r.relation.missingAtOrFalse(row, column)
 }
 
 var _ SetTreeSource = SetTreeResult{}

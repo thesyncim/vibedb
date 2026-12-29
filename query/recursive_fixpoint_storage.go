@@ -94,13 +94,8 @@ func measureRecursiveRow(row []Cell, cancel *CancelFlag) (int64, error) {
 				column, row[column].kind, ErrRecursiveConfig,
 			)
 		}
-		bytes, err := relationCellOwnedBytesCancelable(row[column], cancel)
-		if err != nil {
+		if err := addSpoolCellPayload(&payload, row[column], cancel, ErrRecursiveSize); err != nil {
 			return 0, err
-		}
-		payload = saturatedBytes(payload, int64(bytes))
-		if payload == math.MaxInt64 {
-			return 0, ErrRecursiveSize
 		}
 	}
 	return payload, cancel.err()
@@ -650,13 +645,31 @@ func (left *recursiveSpool) rowsEqual(
 	return true, cancel.err()
 }
 
+func initRowHash(columns int) uint64 {
+	return uint64(0x243f6a8885a308d3) ^ uint64(columns)
+}
+
+func mixRowHash(hash uint64, column int, kind scalarKind, valueHash uint64) uint64 {
+	valueHash ^= uint64(kind) * 0xbf58476d1ce4e5b9
+	hash ^= valueHash + 0x9e3779b97f4a7c15 + uint64(column)
+	return bits.RotateLeft64(hash, 27)*0x94d049bb133111eb + 0x52dce729
+}
+
+func finishRowHash(hash uint64) uint64 {
+	hash ^= hash >> 30
+	hash *= 0xbf58476d1ce4e5b9
+	hash ^= hash >> 27
+	hash *= 0x94d049bb133111eb
+	return hash ^ (hash >> 31)
+}
+
 func hashRecursiveRow(
 	seed maphash.Seed,
 	relation *recursiveSpool,
 	row, columns int,
 	cancel *CancelFlag,
 ) (uint64, error) {
-	hash := uint64(0x243f6a8885a308d3) ^ uint64(columns)
+	hash := initRowHash(columns)
 	for column := 0; column < columns; column++ {
 		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
@@ -666,13 +679,7 @@ func hashRecursiveRow(
 		if value.kind != kindNull {
 			valueHash = hashJoinValue(seed, value)
 		}
-		valueHash ^= uint64(value.kind) * 0xbf58476d1ce4e5b9
-		hash ^= valueHash + 0x9e3779b97f4a7c15 + uint64(column)
-		hash = bits.RotateLeft64(hash, 27)*0x94d049bb133111eb + 0x52dce729
+		hash = mixRowHash(hash, column, value.kind, valueHash)
 	}
-	hash ^= hash >> 30
-	hash *= 0xbf58476d1ce4e5b9
-	hash ^= hash >> 27
-	hash *= 0x94d049bb133111eb
-	return hash ^ (hash >> 31), cancel.err()
+	return finishRowHash(hash), cancel.err()
 }

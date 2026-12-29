@@ -7,18 +7,13 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 
+	"github.com/thesyncim/vibedb-ext/indexcodec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-type rangeIndexMeta struct {
-	Kind        string
-	Table       string
-	Name        string
-	ColumnPath  string
-	RangeColumn string
-}
+type rangeIndexMeta = indexcodec.RangeIndexMeta
 
 type rangeIndexEntry struct{}
 type rangeRegistry struct{}

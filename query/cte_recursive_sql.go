@@ -381,13 +381,7 @@ func unsupportedRecursiveSQLTermReference(
 			}
 		}
 	}
-	if !walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
-		bad = unsupportedRecursiveSQLTermReference(sub, selfName, selfQuery, definitions, definitionIndex)
-		return bad == nil
-	}) {
-		return bad
-	}
-	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+	walkSelectPredicateSubqueries(tree, 0, func(sub *sqlast.SelectStmt, _ int) bool {
 		bad = unsupportedRecursiveSQLTermReference(sub, selfName, selfQuery, definitions, definitionIndex)
 		return bad == nil
 	})
@@ -447,11 +441,7 @@ func rewriteRecursiveSQLReferences(
 			rewriteRecursiveSQLReferences(ref.Query, from, to, journal)
 		}
 	}
-	walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
-		rewriteRecursiveSQLReferences(sub, from, to, journal)
-		return true
-	})
-	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+	walkSelectPredicateSubqueries(tree, 0, func(sub *sqlast.SelectStmt, _ int) bool {
 		rewriteRecursiveSQLReferences(sub, from, to, journal)
 		return true
 	})
@@ -494,13 +484,7 @@ func findNestedRecursiveSQLDefinition(
 			}
 		}
 	}
-	if !walkExprSubqueries(tree.Where, 0, func(sub *sqlast.SelectStmt, _ int) bool {
-		found = findNestedRecursiveSQLDefinition(sub, top)
-		return found == nil
-	}) {
-		return found
-	}
-	walkExprSubqueries(tree.Having, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+	walkSelectPredicateSubqueries(tree, 0, func(sub *sqlast.SelectStmt, _ int) bool {
 		found = findNestedRecursiveSQLDefinition(sub, top)
 		return found == nil
 	})
@@ -509,19 +493,39 @@ func findNestedRecursiveSQLDefinition(
 
 // walkSetSelects visits every SelectStmt in expr until fn returns false.
 func walkSetSelects(expr *sqlast.SetExpr, depth int, fn func(*sqlast.SelectStmt, int) bool) bool {
+	return walkSetSelectsWithTable(expr, false, depth, fn)
+}
+
+// walkSetSelectsWithTable visits every SelectStmt in expr, optionally including
+// SetTableExpr leaves, until fn returns false.
+func walkSetSelectsWithTable(expr *sqlast.SetExpr, includeTable bool, depth int, fn func(*sqlast.SelectStmt, int) bool) bool {
 	if expr == nil {
 		return true
 	}
 	switch expr.Kind {
 	case sqlast.SetSelectExpr:
 		return fn(expr.Select, depth+1)
+	case sqlast.SetTableExpr:
+		if !includeTable {
+			return true
+		}
+		return fn(expr.Select, depth+1)
 	case sqlast.SetBinaryExpr:
-		return walkSetSelects(expr.Left, depth+1, fn) && walkSetSelects(expr.Right, depth+1, fn)
+		return walkSetSelectsWithTable(expr.Left, includeTable, depth+1, fn) &&
+			walkSetSelectsWithTable(expr.Right, includeTable, depth+1, fn)
 	case sqlast.SetGroupExpr:
-		return walkSetSelects(expr.Child, depth+1, fn)
+		return walkSetSelectsWithTable(expr.Child, includeTable, depth+1, fn)
 	default:
 		return true
 	}
+}
+
+func walkSelectPredicateSubqueries(tree *sqlast.SelectStmt, depth int, fn func(*sqlast.SelectStmt, int) bool) bool {
+	if tree == nil {
+		return true
+	}
+	return walkExprSubqueries(tree.Where, depth, fn) &&
+		walkExprSubqueries(tree.Having, depth, fn)
 }
 
 // walkExprSubqueries visits every Subquery in expr until fn returns false.

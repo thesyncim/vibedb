@@ -1,43 +1,23 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/sqldatetime"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func equalFoldASCII(a, lower string) bool {
-	if len(a) != len(lower) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		c := a[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
-		}
-	}
-	return true
+	return sqldatetime.EqualFoldASCII(a, lower)
 }
 
 func appendISODate(dst []byte, t time.Time) []byte {
-	y, m, d := t.Date()
-	if y >= 0 && y <= 9999 {
-		return append(dst,
-			byte('0'+y/1000), byte('0'+(y/100)%10), byte('0'+(y/10)%10), byte('0'+y%10),
-			'-',
-			byte('0'+int(m)/10), byte('0'+int(m)%10),
-			'-',
-			byte('0'+d/10), byte('0'+d%10),
-		)
-	}
-	return t.AppendFormat(dst, "2006-01-02")
+	return sqldatetime.AppendISODate(dst, t)
 }
 
 func (r *statementScalar) evalDateTimeNonStrictFunc(
@@ -210,31 +190,7 @@ func appendCanonicalTimestampUTC(dst []byte, tm time.Time) []byte {
 // PostgreSQL's month-end clamping semantics (e.g. Jan 31 + 1 month = Feb 28
 // rather than Go's time.AddDate overflow to Mar 3).
 func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) time.Time {
-	if years != 0 || months != 0 {
-		y := ts.Year() + years
-		m := int(ts.Month()) - 1 + months
-		q := m / 12
-		r := m % 12
-		if r < 0 {
-			r += 12
-			q--
-		}
-		y += q
-		targetMonth := time.Month(r + 1)
-		lastDay := time.Date(y, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
-		d := ts.Day()
-		if d > lastDay {
-			d = lastDay
-		}
-		ts = time.Date(y, targetMonth, d, ts.Hour(), ts.Minute(), ts.Second(), ts.Nanosecond(), ts.Location())
-	}
-	if days != 0 {
-		ts = ts.AddDate(0, 0, days)
-	}
-	if dur != 0 {
-		ts = ts.Add(dur)
-	}
-	return ts
+	return sqldatetime.AddPGInterval(ts, years, months, days, dur)
 }
 
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
@@ -285,14 +241,7 @@ func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtra
 }
 
 func parseTimestampForArith(s string) (time.Time, bool, bool) {
-	s = trimRightSpaceFast(trimLeftSpaceFast(s))
-	if t, ok := sqlast.ParseTimestampWithTime(s); ok {
-		return t, true, true
-	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return t, false, true
-	}
-	return time.Time{}, false, false
+	return sqldatetime.ParseTimestampForArith(s)
 }
 
 // intervalRangeError reports component-wise interval overflow (SQLSTATE 22008).
@@ -366,40 +315,24 @@ func parsePGInterval(s string) (years, months, days int, dur time.Duration, ok b
 	return 0, int(iv.Months), int(iv.Days), time.Duration(iv.Micros) * time.Microsecond, true
 }
 
-const (
-	// postgresEpochUnixSeconds is 2000-01-01 00:00:00 UTC, the epoch
-	// PostgreSQL counts timestamps from.
-	postgresEpochUnixSeconds = 946684800
-	// minTimestampUnixMicros and endTimestampUnixMicros bound the timestamps
-	// the engine represents: 0001-01-01 00:00:00 UTC up to, and not
-	// including, 10000-01-01 00:00:00 UTC.
-	minTimestampUnixMicros = -62135596800 * 1_000_000
-	endTimestampUnixMicros = 253402300800 * 1_000_000
-)
-
 // timestampFromEpochSeconds converts seconds since 1970-01-01 00:00:00 UTC to
 // a UTC timestamp the way PostgreSQL's to_timestamp(double precision) does:
 // the value is shifted to the 2000-01-01 epoch and then rounded to the nearest
 // microsecond, ties to even. The shift comes first because it decides how the
 // floating-point product rounds.
 func timestampFromEpochSeconds(secs float64) (time.Time, error) {
-	// Bound the input before converting, so the product below cannot overflow
-	// int64. NaN fails both comparisons and is rejected here too.
-	if !(secs >= -62135596801 && secs <= 253402300801) {
-		return time.Time{}, fmt.Errorf("%w: timestamp out of range", ErrScalarNumericRange)
+	t, err := sqldatetime.TimestampFromEpochSeconds(secs)
+	if err != nil {
+		if errors.Is(err, sqldatetime.ErrNumericRange) {
+			return time.Time{}, fmt.Errorf("%w: timestamp out of range", ErrScalarNumericRange)
+		}
+		return time.Time{}, err
 	}
-	micros := int64(math.RoundToEven((secs-postgresEpochUnixSeconds)*1e6)) + postgresEpochUnixSeconds*1_000_000
-	if micros < minTimestampUnixMicros || micros >= endTimestampUnixMicros {
-		return time.Time{}, fmt.Errorf("%w: timestamp out of range", ErrScalarNumericRange)
-	}
-	return time.UnixMicro(micros).UTC(), nil
+	return t, nil
 }
 
 func parseFlexibleTimestamp(s string) (time.Time, error) {
-	if t, ok := sqlast.ParseTimestamp(s); ok {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
+	return sqldatetime.ParseFlexibleTimestamp(s)
 }
 
 // sqlValueFuncNow returns the transaction start for CURRENT_TIME,
@@ -436,31 +369,5 @@ func (r *statementScalar) sqlValueFuncNow(name string, argIdx []int32) (time.Tim
 // format: HH:MM:SS, then the fractional seconds with trailing zeros removed,
 // then "+00" for TIME WITH TIME ZONE in the UTC session zone.
 func appendPGTimeOfDay(dst []byte, t time.Time, withTZ bool) []byte {
-	t = t.UTC()
-	dst = appendTwoDigits(dst, t.Hour())
-	dst = append(dst, ':')
-	dst = appendTwoDigits(dst, t.Minute())
-	dst = append(dst, ':')
-	dst = appendTwoDigits(dst, t.Second())
-	if us := t.Nanosecond() / 1000; us != 0 {
-		var frac [6]byte
-		for i := 5; i >= 0; i-- {
-			frac[i] = byte('0' + us%10)
-			us /= 10
-		}
-		n := 6
-		for n > 0 && frac[n-1] == '0' {
-			n--
-		}
-		dst = append(dst, '.')
-		dst = append(dst, frac[:n]...)
-	}
-	if withTZ {
-		dst = append(dst, "+00"...)
-	}
-	return dst
-}
-
-func appendTwoDigits(dst []byte, v int) []byte {
-	return append(dst, byte('0'+v/10), byte('0'+v%10))
+	return sqldatetime.AppendPGTimeOfDay(dst, t, withTZ)
 }
