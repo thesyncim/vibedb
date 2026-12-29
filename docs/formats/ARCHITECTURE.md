@@ -77,7 +77,7 @@ not exist on `fbc9715d1`. Current live ownership is:
 | [`internal/buildgate`](../../internal/buildgate) | `VDBGATE` 104-byte compatibility preface |
 | [`internal/snapshottransfer`](../../internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
 | [`internal/splitartifact`](../../internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
-| [`internal/paxblock`](../../internal/paxblock) | `PAX1` sealed columnar block |
+| [`vibecodec/paxblock`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/paxblock.go) | `PAX1` sealed columnar block |
 | [`internal/exprjit`](https://github.com/thesyncim/vibeexpr) | `EJI1` portable verified IR wire frame |
 | [`internal/backupimage`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
 | [`vibekit/crc32c`](https://github.com/thesyncim/vibekit/tree/main/crc32c) | Shared Castagnoli CRC32C table and helpers |
@@ -89,7 +89,7 @@ not exist on `fbc9715d1`. Current live ownership is:
 All four historical 4-byte magic collisions are resolved (`4 -> 0`) on
 `origin/main` at `fbc9715d1`:
 
-1. **`VCS1` -> `VST1` (`0x31545356`)** for the optimizer stats block inside `VSB1` (`internal/storeio/vcs1_stats.go`, `vcs1_stats_builder.go`). `VCS1` now identifies only the compact primary leaf stripe (`internal/storeio/compact_primary_stripe.go`). Go exported symbols retain `VCS1*` names.
+1. **`VCS1` -> `VST1` (`0x31545356`)** for the optimizer stats block inside `VSB1` ([`vibecodec/vcs1`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats.go)). `VCS1` now identifies only the compact primary leaf stripe (`internal/storeio/compact_primary_stripe.go`). Go exported symbols retain `VCS1*` names.
 2. **`VTD1` -> `VTX1` (`0x31585456`)** for the interactive MVCC decision record (`internal/distributedtxn/interactive_mvcc.go`). `VTD1` now identifies only the shared immutable `TableDict` (`internal/storeio/table_dict.go`).
 3. **`VFD1` -> `VDF1` (`0x31464456`)** for the FD dictionary fold inside `TVC1` (`internal/storeio/vcc1_correlation.go`, `vcc1_funcdep.go`). `VFD1` now identifies only the shared-`TableDict` FSST string column (`internal/storeio/table_dict.go`). Go symbols retain `VFD1*` names.
 4. **`VSP1` -> `VQS1` (`0x31535156`)** for the out-of-core query spill block (`query/out_of_core_exec.go`). `VSP1` now identifies only the Format 0 split image archive (`internal/storeio/image_archive.go`).

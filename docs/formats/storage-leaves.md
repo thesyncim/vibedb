@@ -99,7 +99,7 @@ All historical 4-byte ASCII magic collisions in this layer have been resolved:
 
 | Former tag | Retained format | Renamed format (hex) |
 | --- | --- | --- |
-| `VCS1` | Compact primary document leaf inside `PagePrimaryLeaf` (`compact_primary_stripe.go`) | **`VST1`** (`0x31545356`) — column statistics block inside `VSB1` section 4 (`vcs1_stats.go`, `vcs1_stats_builder.go`; Go symbols retain `VCS1*`) |
+| `VCS1` | Compact primary document leaf inside `PagePrimaryLeaf` (`compact_primary_stripe.go`) | **`VST1`** (`0x31545356`) — column statistics block inside `VSB1` section 4 (`vcs1_stats.go`, `vibecodec/vcs1/vcs1_stats_builder.go`; Go symbols retain `VCS1*`) |
 | `VFD1` | Shared-`TableDict` FSST string column inside a `VCS1` leaf (`table_dict.go`) | **`VDF1`** (`0x31464456`) — FD dictionary fold inside `TVC1` (`vcc1_correlation.go`, `vcc1_funcdep.go`; Go symbols retain `VFD1*`) |
 | `VTD1` | Shared immutable `TableDict` (`table_dict.go`) | **`VTX1`** (`0x31585456`) — interactive MVCC decision record (`internal/distributedtxn/interactive_mvcc.go`) |
 | `VSP1` | Format 0 split image archive (`image_archive.go`) | **`VQS1`** (`0x31535156`) — out-of-core query spill block (`query/out_of_core_exec.go`) |
@@ -651,7 +651,7 @@ Durable section wrappers in `store/durable/`:
 - **`VBD1`** (`vrp1_bsi_dict.go`): `24` B header (`"VBD1"`, `ver=1`, `0`, `0`,
   `rows`, `card`, `dataLen`, `bsiLen`) + `offsets` + ascending strings + `BSI1`
   + `4` B CRC32C.
-- **`VST1` (stats)** (`vcs1_stats.go`, `vcs1_stats_builder.go`): `32` B header
+- **`VST1` (stats)** (`vcs1_stats.go`, `vibecodec/vcs1/vcs1_stats_builder.go`): `32` B header
   (`"VST1"`, `0x31545356` LE, `ver=1`, `flags=0`, `colCount <= 1024`,
   `rowCount: u64`, `corrCount <= 4096`, `rsv=0`, `payloadLen`,
   `generation: u64`) + `16` B col directory + `48` B col headers (optional
@@ -689,7 +689,7 @@ hot data arrays:
    Primary-key lookups use a pointer-free 16-slot SWAR SwissTable
    (`inMemSwissIndex`) storing only 4-byte `rowID`s and verifying exact keys
    against the FOR-delta PK stripe.
-3. **Hybrid hot/sealed `PAX1` blocks (`internal/paxblock/seal.go`, `store/pax_table.go`)**:
+3. **Hybrid hot/sealed `PAX1` blocks ([`vibecodec/paxblock/seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go), `store/pax_table.go`)**:
    Mutable hot rows ingest into typed column slices; `Block.Seal` synchronously
    (zero background goroutines) seals them into an immutable `PAX1` frame:
 
@@ -825,7 +825,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go),
   [`vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go),
   [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
-  [`vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go),
+  [`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go),
   [`vsk1_smart_skip_index.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_smart_skip_index.go),
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),
   [`store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go),
@@ -835,5 +835,5 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`store.go`](../../store/store.go),
   [`inmem_columnar.go`](../../store/inmem_columnar.go) (`InMemStripeSize`, `inMemSwissIndex`),
   [`pax_table.go`](../../store/pax_table.go) (`PAXTableSchema`),
-  [`seal.go`](../../internal/paxblock/seal.go) (`Block.Seal`, `SealStats`),
+  [`seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go) (`Block.Seal`, `SealStats`),
   [`block.go`](../../internal/storemem/block.go) (`Block`, `MappedBytes`).

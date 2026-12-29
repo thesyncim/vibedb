@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 )
 
 func makeTestPAXSchema(withNulls bool, blockRows int) PAXTableSchema {

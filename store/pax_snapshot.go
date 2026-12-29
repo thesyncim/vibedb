@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 )
 
 // Len returns the total row count in s.

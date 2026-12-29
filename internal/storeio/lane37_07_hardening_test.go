@@ -282,15 +282,15 @@ func TestTableDictErrorResetAndExtendFromDecoderOnly(t *testing.T) {
 	if _, ok := td.Template(0); ok {
 		t.Fatalf("expected dst reset after failed Decode")
 	}
-	// ExtendFrom on decoder-only TableDict keeps fsstEncs aligned.
+	// ExtendFrom on decoder-only TableDict keeps FSST entries aligned.
 	var b2 TableDictBuilder
 	decOnly, err := DecodeTableDict(raw, false)
 	if err != nil {
 		t.Fatalf("DecodeTableDict: %v", err)
 	}
 	b2.ExtendFrom(decOnly, 2)
-	if len(b2.fsstEncs) != len(b2.fsstEnds) {
-		t.Fatalf("fsstEncs len %d != fsstEnds len %d", len(b2.fsstEncs), len(b2.fsstEnds))
+	if got, want := b2.Build().FSSTCount(), decOnly.FSSTCount(); got != want {
+		t.Fatalf("FSSTCount = %d, want %d", got, want)
 	}
 }
 

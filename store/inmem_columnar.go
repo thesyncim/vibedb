@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -182,7 +182,7 @@ func (snap *InMemSnapshot) AsColView() colview.TableReader {
 }
 
 // ToPAXTable materializes live rows from snap into a self-morphing multi-block
-// PAXTable backed by internal/paxblock (synchronously sealing full blocks).
+// PAXTable backed by vibecodec/paxblock (synchronously sealing full blocks).
 func (snap *InMemSnapshot) ToPAXTable(blockRows int) (*PAXTable, error) {
 	if snap == nil {
 		return nil, ErrInMemInvalidSchema
