@@ -708,7 +708,7 @@ func hashSetRow(
 	row, columns int,
 	cancel *CancelFlag,
 ) (uint64, error) {
-	hash := uint64(0x243f6a8885a308d3) ^ uint64(columns)
+	hash := initRowHash(columns)
 	for column := 0; column < columns; column++ {
 		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
@@ -755,16 +755,9 @@ func hashSetRow(
 				valueHash = hashJoinValue(seed, value)
 			}
 		}
-		valueHash ^= uint64(kind) * 0xbf58476d1ce4e5b9
-		hash ^= valueHash + 0x9e3779b97f4a7c15 + uint64(column)
-		hash = bits.RotateLeft64(hash, 27)*0x94d049bb133111eb +
-			0x52dce729
+		hash = mixRowHash(hash, column, kind, valueHash)
 	}
-	hash ^= hash >> 30
-	hash *= 0xbf58476d1ce4e5b9
-	hash ^= hash >> 27
-	hash *= 0x94d049bb133111eb
-	return hash ^ (hash >> 31), cancel.err()
+	return finishRowHash(hash), cancel.err()
 }
 
 func measureSetOutputPayload(

@@ -136,19 +136,14 @@ func (statement *Statement) PrepareRecursiveCTETerm(
 	// Statement that owns that exact reference (which can be a nested CTE body,
 	// not necessarily the top-level borrowed Statement). Non-fused references
 	// already cross materializeInto and need no rebuild.
-	fusionStatement := term.target.firstReference.owner
-	needsRelower := fusionStatement != nil && fusionStatement.canFuseCTE()
+	needsRelower := term.target.needsFusedRelower()
 	term.target.recursiveOwner = term
 	if needsRelower {
-		previousPrepareMode := fusionStatement.prepareMode
-		fusionStatement.prepareMode = true
-		if err := fusionStatement.lower(fusionStatement.args); err != nil {
-			fusionStatement.prepareMode = previousPrepareMode
+		if err := term.target.relowerFusedReference(); err != nil {
 			term.target.recursiveOwner = nil
 			term.Release()
 			return nil, err
 		}
-		fusionStatement.prepareMode = previousPrepareMode
 	}
 	return term, nil
 }
@@ -322,44 +317,14 @@ func (t *RecursiveCTEStatementTerm) coerceResult(
 	result *Result,
 	cancel *CancelFlag,
 ) error {
-	if t == nil || result == nil || len(t.coercions) == 0 {
+	if t == nil {
 		return nil
 	}
-	t.coerceArena = t.coerceArena[:0]
-	visited := 0
-	for column := range result.Columns {
-		if column >= len(t.coercions) ||
-			t.coercions[column].target == OutputJSON {
-			continue
-		}
-		coercion := t.coercions[column]
-		for row := range result.Columns[column].Cells {
-			if err := cancel.checkpoint(visited); err != nil {
-				return err
-			}
-			visited++
-			cell, err := t.coerceCell(
-				result.Columns[column].Cells[row], coercion,
-			)
-			if err != nil {
-				return err
-			}
-			result.Columns[column].Cells[row] = cell
-		}
-	}
-	return cancel.err()
-}
-
-func (t *RecursiveCTEStatementTerm) coerceCell(
-	cell Cell,
-	coercion setStatementColumnCoercion,
-) (Cell, error) {
-	rightKind := TypeString
-	if coercion.target == OutputSQLBool {
-		rightKind = TypeBool
-	}
-	return coerceUnionCell(cell, coercion, &t.coerceArena,
-		"recursive UNION boolean coercion", "recursive UNION text coercion", rightKind, ErrRecursiveCTEStatement)
+	return coerceUnionResultColumns(
+		result, t.coercions, &t.coerceArena, cancel,
+		"recursive UNION boolean coercion", "recursive UNION text coercion",
+		ErrRecursiveCTEStatement, false,
+	)
 }
 
 func (t *RecursiveCTEStatementTerm) ownResult(
@@ -516,7 +481,7 @@ func (b *statementRecursiveBinding) materializeInto(
 	}
 	source := b.relation
 	rows, columns := source.rows, len(source.columns)
-	charge, err = beginRecursiveSpool(destination, frame, cancel, rows, columns, 0, resource, true)
+	charge, err = beginBudgetedSpool(destination, frame, cancel, rows, columns, 0, resource, true, ErrRecursiveSize)
 	if err != nil {
 		return 0, err
 	}
@@ -524,14 +489,12 @@ func (b *statementRecursiveBinding) materializeInto(
 		destination.columns[column].owner = source.colOwner(column)
 		copy(destination.columns[column].cells, source.columns[column].cells[:rows])
 		if err = cancel.checkpoint(column); err != nil {
-			destination.reset()
-			frame.intermediate.release(charge)
+			abortSpoolReservation(destination, frame, charge)
 			return 0, err
 		}
 	}
 	if err = cancel.err(); err != nil {
-		destination.reset()
-		frame.intermediate.release(charge)
+		abortSpoolReservation(destination, frame, charge)
 		return 0, err
 	}
 	return charge, nil

@@ -426,22 +426,12 @@ func selectDrivingTable(
 }
 
 func setDrivingTable(expr *sqlast.SetExpr, visited []*sqlast.SelectStmt) string {
-	if expr == nil {
-		return ""
-	}
-	switch expr.Kind {
-	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return selectDrivingTable(expr.Select, visited)
-	case sqlast.SetBinaryExpr:
-		if collection := setDrivingTable(expr.Left, visited); collection != "" {
-			return collection
-		}
-		return setDrivingTable(expr.Right, visited)
-	case sqlast.SetGroupExpr:
-		return setDrivingTable(expr.Child, visited)
-	default:
-		return ""
-	}
+	table := ""
+	walkSetSelectsWithTable(expr, true, 0, func(sel *sqlast.SelectStmt, _ int) bool {
+		table = selectDrivingTable(sel, visited)
+		return table == ""
+	})
+	return table
 }
 
 // selectCatalogScan follows executable query edges rather than every lexical
@@ -510,7 +500,12 @@ func selectHasReachablePhysical(
 	}
 	visited = append(visited, tree)
 	if tree.Set != nil {
-		return setHasReachablePhysical(tree.Set.Root, visited)
+		found := false
+		walkSetSelectsWithTable(tree.Set.Root, true, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+			found = selectHasReachablePhysical(sub, visited)
+			return !found
+		})
+		return found
 	}
 	for i := range tree.From {
 		ref := &tree.From[i]
@@ -523,79 +518,30 @@ func selectHasReachablePhysical(
 			}
 		}
 	}
-	return exprHasReachablePhysical(tree.Where, visited) ||
-		exprHasReachablePhysical(tree.Having, visited)
-}
-
-func setHasReachablePhysical(
-	expr *sqlast.SetExpr,
-	visited []*sqlast.SelectStmt,
-) bool {
-	if expr == nil {
-		return false
-	}
-	switch expr.Kind {
-	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return selectHasReachablePhysical(expr.Select, visited)
-	case sqlast.SetBinaryExpr:
-		return setHasReachablePhysical(expr.Left, visited) ||
-			setHasReachablePhysical(expr.Right, visited)
-	case sqlast.SetGroupExpr:
-		return setHasReachablePhysical(expr.Child, visited)
-	default:
-		return false
-	}
-}
-
-func exprHasReachablePhysical(
-	expr *sqlast.Expr,
-	visited []*sqlast.SelectStmt,
-) bool {
-	if expr == nil {
-		return false
-	}
-	if selectHasReachablePhysical(expr.Subquery, visited) {
-		return true
-	}
-	for _, child := range expr.Kids {
-		if exprHasReachablePhysical(child, visited) {
-			return true
-		}
-	}
-	return false
+	found := false
+	walkSelectPredicateSubqueries(tree, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		found = selectHasReachablePhysical(sub, visited)
+		return !found
+	})
+	return found
 }
 
 func (s *selectCatalogScan) setExpr(expr *sqlast.SetExpr) bool {
-	if expr == nil {
-		return false
-	}
-	switch expr.Kind {
-	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return s.selectStmt(expr.Select)
-	case sqlast.SetValuesExpr:
-		return false
-	case sqlast.SetBinaryExpr:
-		return s.setExpr(expr.Left) || s.setExpr(expr.Right)
-	case sqlast.SetGroupExpr:
-		return s.setExpr(expr.Child)
-	default:
-		return false
-	}
+	found := false
+	walkSetSelectsWithTable(expr, true, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		found = s.selectStmt(sub)
+		return !found
+	})
+	return found
 }
 
 func (s *selectCatalogScan) expr(expr *sqlast.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	if s.selectStmt(expr.Subquery) {
-		return true
-	}
-	for _, kid := range expr.Kids {
-		if s.expr(kid) {
-			return true
-		}
-	}
-	return false
+	found := false
+	walkExprSubqueries(expr, 0, func(sub *sqlast.SelectStmt, _ int) bool {
+		found = s.selectStmt(sub)
+		return !found
+	})
+	return found
 }
 
 func (s *selectCatalogScan) saw(tree *sqlast.SelectStmt) bool {

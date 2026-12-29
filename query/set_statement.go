@@ -532,43 +532,74 @@ func (r *setStatementRuntime) coerceSetStatementLeafResult(
 	coercions []setStatementColumnCoercion,
 	cancel *CancelFlag,
 ) error {
+	return coerceUnionResultColumns(
+		result, coercions, &r.coerceArena, cancel,
+		"set common type boolean", "set common type text",
+		errSetStatementConfig, true,
+	)
+}
+
+func coerceUnionResultColumns(
+	result *Result,
+	coercions []setStatementColumnCoercion,
+	arena *[]byte,
+	cancel *CancelFlag,
+	boolOp, textOp string,
+	invalidErr error,
+	recomputeBudget bool,
+) error {
 	if result == nil || len(coercions) == 0 {
 		return nil
 	}
-	r.coerceArena = r.coerceArena[:0]
+	*arena = (*arena)[:0]
 	payload := int64(0)
 	visited := 0
 	for column := range result.Columns {
-		cells := result.Columns[column].Cells
 		coercion := setStatementColumnCoercion{}
 		if column < len(coercions) {
 			coercion = coercions[column]
 		}
+		if !recomputeBudget && coercion.target == OutputJSON {
+			continue
+		}
+		rightKind := TypeAny
+		if !recomputeBudget {
+			rightKind = TypeString
+			if coercion.target == OutputSQLBool {
+				rightKind = TypeBool
+			}
+		}
+		cells := result.Columns[column].Cells
 		for row := range cells {
 			if err := cancel.checkpoint(visited); err != nil {
 				return err
 			}
 			visited++
 			if coercion.target != OutputJSON {
-				cell, err := r.coerceSetStatementCell(cells[row], coercion)
+				cell, err := coerceUnionCell(
+					cells[row], coercion, arena, boolOp, textOp, rightKind, invalidErr,
+				)
 				if err != nil {
 					return err
 				}
 				cells[row] = cell
 			}
-			payload = saturatedBytes(
-				payload, resultCellPayloadBytes(cells[row]),
-			)
+			if recomputeBudget {
+				payload = saturatedBytes(payload, resultCellPayloadBytes(cells[row]))
+			}
 		}
 	}
-	required, err := result.checkResultBudget(
-		len(result.Columns), result.RowCount, payload,
-	)
-	if err != nil {
-		return err
+	if recomputeBudget {
+		required, err := result.checkResultBudget(
+			len(result.Columns), result.RowCount, payload,
+		)
+		if err != nil {
+			return err
+		}
+		result.resultBytesUsed = required
+		return nil
 	}
-	result.resultBytesUsed = required
-	return nil
+	return cancel.err()
 }
 
 func coerceUnionCell(
@@ -629,12 +660,25 @@ func coerceUnionCell(
 	}
 }
 
-func (r *setStatementRuntime) coerceSetStatementCell(
-	cell Cell,
-	coercion setStatementColumnCoercion,
-) (Cell, error) {
-	return coerceUnionCell(cell, coercion, &r.coerceArena,
-		"set common type boolean", "set common type text", TypeAny, errSetStatementConfig)
+func (r *Result) prepareNamedColumns(names []string, rows int) {
+	columns := len(names)
+	if cap(r.Columns) < columns {
+		r.Columns = make([]ResultColumn, columns)
+	} else {
+		for column := columns; column < len(r.Columns); column++ {
+			clear(r.Columns[column].Cells)
+			r.Columns[column] = ResultColumn{}
+		}
+		r.Columns = r.Columns[:columns]
+	}
+	for column := 0; column < columns; column++ {
+		cells := r.Columns[column].Cells
+		if rows < len(cells) {
+			clear(cells[rows:])
+		}
+		r.Columns[column].Header = names[column]
+		r.Columns[column].Cells = resize(cells, rows)
+	}
 }
 
 func validateSetStatementLeafResult(
@@ -760,23 +804,7 @@ func (dst *Result) materializeSetStatement(
 		return err
 	}
 
-	if cap(dst.Columns) < columns {
-		dst.Columns = make([]ResultColumn, columns)
-	} else {
-		for column := columns; column < len(dst.Columns); column++ {
-			clear(dst.Columns[column].Cells)
-			dst.Columns[column] = ResultColumn{}
-		}
-		dst.Columns = dst.Columns[:columns]
-	}
-	for column := 0; column < columns; column++ {
-		cells := dst.Columns[column].Cells
-		if rows < len(cells) {
-			clear(cells[rows:])
-		}
-		dst.Columns[column].Header = names[column]
-		dst.Columns[column].Cells = resize(cells, rows)
-	}
+	dst.prepareNamedColumns(names, rows)
 	dst.fileData.resetExact(int(ownedPayload))
 	dst.resultBytesUsed = required
 	for row := 0; row < rows; row++ {
