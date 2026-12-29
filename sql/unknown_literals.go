@@ -841,7 +841,10 @@ func (b *literalBinder) funcType(e *ScalarExpr, base int) SQLType {
 	case "extract":
 		return SQLTypeNumeric
 	case "pi", "cosine_distance", "inner_product", "l1_distance", "l2_distance", "vector_norm",
-		"similarity", "word_similarity":
+		"similarity", "word_similarity",
+		"sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+		"sind", "cosd", "tand", "asind", "acosd", "atand", "atan2d",
+		"gamma", "lgamma", "erf", "erfc":
 		return SQLTypeFloat8
 	case "array_length", "array_lower", "array_ndims", "array_upper", "ascii", "cardinality",
 		"char_length", "character_length", "json_array_length", "jsonb_array_length", "length",

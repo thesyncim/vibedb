@@ -198,19 +198,36 @@ func (r *statementScalar) castScalarOID(node *statementScalarNode, left statemen
 }
 
 func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena *[]byte) (statementScalarValue, error) {
+	isFloat4 := node.sqlType == sqlast.SQLTypeFloat4
+	target := "DOUBLE PRECISION"
+	bits := 64
+	if isFloat4 {
+		target = "REAL"
+		bits = 32
+	}
 	var f float64
 	switch left.value.kind {
 	case kindNumber:
 		var ok bool
-		f, ok = scalarNumberToFloat64(left.value)
+		f, ok = scalarFloat64(left.value)
 		if !ok {
-			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: "FLOAT"}
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: target}
 		}
 	case kindString:
-		var err error
-		f, err = strconv.ParseFloat(strings.TrimSpace(left.value.sval), 64)
+		trimmed := strings.TrimSpace(left.value.sval)
+		ok, err := pginput.Float(trimmed, bits, nil)
 		if err != nil {
-			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: "FLOAT"}
+			return statementScalarValue{}, err
+		}
+		if !ok {
+			if _, ferr := strconv.ParseFloat(trimmed, bits); errors.Is(ferr, strconv.ErrRange) {
+				return statementScalarValue{}, &ScalarFloatRangeError{Pos: node.pos, Type: node.sqlType}
+			}
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: target}
+		}
+		f, err = strconv.ParseFloat(trimmed, 64)
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: target}
 		}
 	default:
 		return statementScalarValue{}, &ScalarTypeError{
@@ -218,7 +235,7 @@ func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena
 		}
 	}
 	start := len(*arena)
-	if node.sqlType == sqlast.SQLTypeFloat4 {
+	if isFloat4 {
 		*arena = pginput.AppendFloat4(*arena, float32(f))
 	} else {
 		*arena = pginput.AppendFloat8(*arena, f)
@@ -226,6 +243,18 @@ func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena
 	raw := (*arena)[start:len(*arena):len(*arena)]
 	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
 }
+
+// ScalarFloatRangeError reports an out-of-range real/double precision literal cast.
+type ScalarFloatRangeError struct {
+	Pos  int
+	Type sqlast.SQLType
+}
+
+func (e *ScalarFloatRangeError) Error() string {
+	return fmt.Sprintf("query: %s out of range at byte %d: %v", e.Type, e.Pos, ErrScalarNumericRange)
+}
+func (e *ScalarFloatRangeError) Unwrap() error { return ErrScalarNumericRange }
+func (e *ScalarFloatRangeError) Position() int { return e.Pos }
 
 func appendPGQChar(dst []byte, s string) []byte {
 	var b byte

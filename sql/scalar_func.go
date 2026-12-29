@@ -9,16 +9,17 @@ import (
 // immediately followed by '(', so bare field names like "length", "left",
 // "right", "trim", or "lower" remain ordinary JSON paths.
 var scalarFuncNames = [...]string{
-	"abs", "array_dims", "array_length", "array_lower", "array_ndims",
-	"array_to_string", "array_upper", "ascii", "btrim", "cardinality",
+	"abs", "acosd", "acosh", "array_dims", "array_length", "array_lower", "array_ndims",
+	"array_to_string", "array_upper", "ascii", "asind", "asinh", "atan2d", "atand", "atanh",
+	"btrim", "cardinality",
 	"ceil", "ceiling", "char_length", "character_length", "chr",
 	"citext_cmp", "citext_eq", "citext_hash", "citext_ne", "clock_timestamp",
-	"col_description", "colbert_maxsim", "concat", "concat_ws", "cosine_distance",
+	"col_description", "colbert_maxsim", "concat", "concat_ws", "cosd", "cosh", "cosine_distance",
 	"crypt", "current_catalog", "current_database", "current_date", "current_role",
 	"current_schema", "current_schemas", "current_setting", "current_time", "current_timestamp", "current_user",
 	"currval", "date_trunc", "daterange", "daterange_contains_date", "daterange_contains_range",
-	"daterange_overlaps", "digest", "dmetaphone", "dmetaphone_alt", "exp",
-	"extract", "floor", "format_type", "gen_random_bytes", "gen_random_uuid",
+	"daterange_overlaps", "digest", "dmetaphone", "dmetaphone_alt", "erf", "erfc", "exp",
+	"extract", "floor", "format_type", "gamma", "gen_random_bytes", "gen_random_uuid",
 	"gen_salt", "gcd", "graph_cost", "graph_distance", "graph_edges", "graph_node_count",
 	"graph_path", "graph_reachable", "hmac", "immutable_unaccent", "initcap",
 	"inner_product", "isempty", "json_array_length", "json_build_array", "json_build_object",
@@ -26,7 +27,7 @@ var scalarFuncNames = [...]string{
 	"jsonb_array_length", "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text",
 	"jsonb_pretty", "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "l1_distance",
 	"l2_distance", "lastval", "lcm", "left", "length", "levenshtein",
-	"levenshtein_less_equal", "ln", "localtime", "localtimestamp", "log",
+	"levenshtein_less_equal", "lgamma", "ln", "localtime", "localtimestamp", "log",
 	"log10", "lower", "lower_inf", "lpad", "ltrim",
 	"md5", "mod", "nextval", "now", "obj_description",
 	"octet_length", "parse_ident", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
@@ -35,9 +36,9 @@ var scalarFuncNames = [...]string{
 	"regexp_like", "regexp_replace", "regexp_substr", "repeat", "replace",
 	"reverse", "right", "round", "rpad", "rrf_score",
 	"rtrim", "session_user", "set_config", "setval", "setweight",
-	"show_trgm", "sign", "similar_to_escape", "similarity", "soundex",
+	"show_trgm", "sign", "similar_to_escape", "similarity", "sind", "sinh", "soundex",
 	"split_part", "sqrt", "starts_with", "statement_timestamp", "string_to_array",
-	"strip", "strpos", "substr", "substring", "to_char",
+	"strip", "strpos", "substr", "substring", "tand", "tanh", "to_char",
 	"to_json", "to_jsonb", "to_timestamp", "to_tsquery", "to_tsvector",
 	"transaction_timestamp", "translate", "trim", "trunc", "ts_headline",
 	"ts_rank", "ts_rank_cd", "tsvector_to_array", "unaccent", "upper",
@@ -245,6 +246,98 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		node.Whens[0] = ScalarWhen{Result: haystack, Pos: haystack.Pos}
 		node.Whens[1] = ScalarWhen{Result: sub, Pos: sub.Pos}
 		return node, nil
+	}
+	// Support SQL-standard TRIM([BOTH|LEADING|TRAILING] [chars] FROM str).
+	if name == "trim" && p.tok.kind != tokRParen {
+		trimName := "btrim"
+		hasDir := false
+		if p.tok.kind == tokIdent {
+			switch {
+			case equalFoldASCII(p.tok.text, "both"):
+				trimName, hasDir = "btrim", true
+				p.advance()
+			case equalFoldASCII(p.tok.text, "leading"):
+				trimName, hasDir = "ltrim", true
+				p.advance()
+			case equalFoldASCII(p.tok.text, "trailing"):
+				trimName, hasDir = "rtrim", true
+				p.advance()
+			}
+		}
+		if hasDir && p.acceptKeyword(kwFrom) {
+			strExpr, err := p.parseScalarExpression(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+				return nil, err
+			}
+			node := p.newScalar(ScalarFunc, head.pos)
+			node.Value = Operand{Kind: OperandString, Text: trimName, Pos: head.pos}
+			node.Whens = state.whenRuns.allocDirty(1)
+			node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
+			return node, nil
+		}
+		if !hasDir && p.acceptKeyword(kwFrom) {
+			strExpr, err := p.parseScalarExpression(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+				return nil, err
+			}
+			node := p.newScalar(ScalarFunc, head.pos)
+			node.Value = Operand{Kind: OperandString, Text: "btrim", Pos: head.pos}
+			node.Whens = state.whenRuns.allocDirty(1)
+			node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
+			return node, nil
+		}
+		if hasDir || p.tok.kind != tokComma {
+			first, err := p.parseScalarExpression(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if p.acceptKeyword(kwFrom) {
+				strExpr, err := p.parseScalarExpression(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+					return nil, err
+				}
+				node := p.newScalar(ScalarFunc, head.pos)
+				node.Value = Operand{Kind: OperandString, Text: trimName, Pos: head.pos}
+				node.Whens = state.whenRuns.allocDirty(2)
+				node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
+				node.Whens[1] = ScalarWhen{Result: first, Pos: first.Pos}
+				return node, nil
+			}
+			if !hasDir {
+				// Ordinary trim(str) or trim(str, chars) call.
+				args := [2]*ScalarExpr{first}
+				nargs := 1
+				if p.tok.kind == tokComma {
+					p.advance()
+					second, err := p.parseScalarExpression(ctx)
+					if err != nil {
+						return nil, err
+					}
+					args[1] = second
+					nargs = 2
+				}
+				if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+					return nil, err
+				}
+				node := p.newScalar(ScalarFunc, head.pos)
+				node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
+				node.Whens = state.whenRuns.allocDirty(nargs)
+				for i := range nargs {
+					node.Whens[i] = ScalarWhen{Result: args[i], Pos: args[i].Pos}
+				}
+				return node, nil
+			}
+			return nil, p.errHere("expected FROM in TRIM expression")
+		}
 	}
 	start := len(state.arguments)
 	defer func() {

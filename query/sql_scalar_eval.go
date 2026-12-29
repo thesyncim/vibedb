@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -256,6 +257,9 @@ func (r *statementScalar) evalBinaryNode(
 		v, err := node.evalIntegerBinary(left.value, right.value)
 		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, err
 	}
+	if node.sqlType.IsFloat() || isNonFiniteFloat(left.value) || isNonFiniteFloat(right.value) {
+		return evalFloatBinary(node, left.value, right.value, arena)
+	}
 	if left.value.isInt && right.value.isInt {
 		if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {
 			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: fast}}, nil
@@ -276,6 +280,69 @@ func (r *statementScalar) evalBinaryNode(
 		return statementScalarValue{}, err
 	}
 	return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+}
+
+func scalarFloat64(v scalar) (float64, bool) {
+	if v.kind != kindNumber {
+		return 0, false
+	}
+	if v.isInt {
+		return float64(v.ival), true
+	}
+	f, err := strconv.ParseFloat(byteview.String(v.num), 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func isNonFiniteFloat(v scalar) bool {
+	if v.kind != kindNumber || v.isInt || len(v.num) == 0 {
+		return false
+	}
+	c := v.num[0]
+	return c == 'N' || c == 'n' || c == 'I' || c == 'i' || (c == '-' && len(v.num) > 1 && (v.num[1] == 'I' || v.num[1] == 'i'))
+}
+
+func evalFloatBinary(node *statementScalarNode, left, right scalar, arena *[]byte) (statementScalarValue, error) {
+	a, okA := scalarFloat64(left)
+	b, okB := scalarFloat64(right)
+	if !okA || !okB {
+		return statementScalarValue{}, &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left), Right: valueTypeOfScalar(right)}
+	}
+	var res float64
+	switch node.op {
+	case sqlast.ScalarAdd:
+		res = a + b
+	case sqlast.ScalarSubtract:
+		res = a - b
+	case sqlast.ScalarMultiply:
+		res = a * b
+	case sqlast.ScalarDivide:
+		if b == 0 && !math.IsNaN(a) {
+			return statementScalarValue{}, &ScalarDivisionByZeroError{Pos: node.pos}
+		}
+		res = a / b
+	default:
+		return statementScalarValue{}, fmt.Errorf("query: invalid float operation %d", node.op)
+	}
+	if node.sqlType == sqlast.SQLTypeFloat4 {
+		r32 := float32(res)
+		if math.IsInf(float64(r32), 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+			return statementScalarValue{}, ErrFloat8Overflow
+		}
+		start := len(*arena)
+		*arena = pginput.AppendFloat4(*arena, r32)
+		raw := (*arena)[start:len(*arena):len(*arena)]
+		return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
+	}
+	if math.IsInf(res, 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+		return statementScalarValue{}, ErrFloat8Overflow
+	}
+	start := len(*arena)
+	*arena = pginput.AppendFloat8(*arena, res)
+	raw := (*arena)[start:len(*arena):len(*arena)]
+	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
 }
 
 func (r *statementScalar) validateResult(result *Result) error {
