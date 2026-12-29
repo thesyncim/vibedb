@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/query"
 )

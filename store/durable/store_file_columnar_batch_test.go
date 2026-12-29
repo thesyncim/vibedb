@@ -10,7 +10,7 @@ import (
 	"runtime/debug"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func columnarBatchTestCols() []columnbatch.ColSpec {

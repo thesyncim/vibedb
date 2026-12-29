@@ -790,9 +790,9 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 - **`VCSB` typed columnar leaves & `columnbatch`:**
   [`columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go) (`ColumnarPrimaryLeafBuilder`, `EncodeBestColumnarPrimaryLeaf`),
   [`store_file_columnar.go`](../../store/durable/store_file_columnar.go) (`ScanColumnarInto`, `ScanColumnarParallel`),
-  [`stripe_codec.go`](../../internal/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
-  [`stripe_codec_encode.go`](../../internal/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
-  [`batch.go`](../../internal/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
+  [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
+  [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
+  [`batch.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
 - **`VRS1` / `VRT1` / `TVR1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) (`VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
   [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`),

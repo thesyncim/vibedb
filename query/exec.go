@@ -5,7 +5,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )

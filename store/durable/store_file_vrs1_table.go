@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"

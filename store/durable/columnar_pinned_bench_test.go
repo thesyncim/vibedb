@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 // BenchmarkColumnarPinnedRewrite holds a snapshot across each block of 32

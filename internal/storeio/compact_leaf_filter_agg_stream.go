@@ -6,7 +6,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func (st *compactStreamView) prepareDictAggTable(sp *LeafAggSpec, nonNull *[256]bool, vals *[256]int64) bool {

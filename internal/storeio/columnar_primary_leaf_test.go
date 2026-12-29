@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func makeTestColumnarBatch(rows int) ([][]byte, *columnbatch.Batch) {

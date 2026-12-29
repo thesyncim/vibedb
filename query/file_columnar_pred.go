@@ -5,7 +5,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

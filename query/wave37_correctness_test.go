@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func TestColumnarDecimalAvgGroundTruth(t *testing.T) {

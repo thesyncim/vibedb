@@ -3,7 +3,7 @@ package query
 import (
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 // selectionShape reports whether selected is strictly ascending within

@@ -1,7 +1,7 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/paxblock"
 	"github.com/thesyncim/vibedb/store"
 )

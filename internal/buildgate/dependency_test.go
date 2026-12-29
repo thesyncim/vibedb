@@ -184,11 +184,12 @@ func TestEngineDependencyBoundaries(t *testing.T) {
 	adapters := []string{"database/sql", "go.etcd.io/raft", mod + "sql/driver", mod + "pgwire", mod + "gateway", mod + "internal/raftservice", mod + "internal/rafttransport"}
 	storage := append(adapters, mod+"query", mod+"sql", mod+"distribution", "net/http")
 	physical := append(storage, mod+"store", mod+"planner", "encoding/json")
+	// vibecodec/columnbatch lives in an external standalone module with zero
+	// VibeDB imports and is therefore enforced structurally outside this module.
 	for _, rule := range []struct {
 		root      string
 		forbidden []string
 	}{
-		{"internal/columnbatch", physical},
 		{"internal/storeio", physical},
 		{"store/durable", storage},
 		{"query", adapters},

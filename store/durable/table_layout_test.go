@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 )
 
 func TestTableLayoutCacheLineIsolation(t *testing.T) {

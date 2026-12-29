@@ -8,7 +8,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func makeWideTestBatch(rows int) ([][]byte, *columnbatch.WideBatch) {

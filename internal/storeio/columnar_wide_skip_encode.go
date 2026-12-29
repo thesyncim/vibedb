@@ -8,7 +8,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 var wideSkipCRCTable = crc32.MakeTable(crc32.Castagnoli)

@@ -3,7 +3,7 @@ package durable
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 

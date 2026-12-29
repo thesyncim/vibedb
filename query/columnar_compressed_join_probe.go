@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 func (j *compressedJoin) prepareWorkers(sc *fileColumnarScratch) {

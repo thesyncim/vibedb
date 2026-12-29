@@ -3,7 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 // columnBlockClass is the most specific kind that carries every row of v.

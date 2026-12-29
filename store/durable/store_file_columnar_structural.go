@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
