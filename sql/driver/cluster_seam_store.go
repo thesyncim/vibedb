@@ -43,6 +43,7 @@ type (
 	TxMutation             = txMutation
 	StagedTxMutation       = stagedTxMutation
 	TransactionTableLayout = transactionTableLayout
+	NameTable[V any]       = nameTable[V]
 	Uint64Map[V any]       = uint64Map[V]
 )
 
