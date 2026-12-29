@@ -35,7 +35,7 @@ capacity decisions.
 | Peak RSS | Maximum resident set size of the entire test process reported by `/usr/bin/time -l`, including the Go runtime and test fixture. |
 
 The three batch counters are collected by
-[`internal/benchalloc`](../../internal/benchalloc/measure.go). Each section
+`github.com/thesyncim/vibedb-ext/benchalloc`. Each section
 links to its reproduction command, which measures the current checkout on your
 hardware; compare matched before-and-after runs locally rather than expecting
 identical numbers.

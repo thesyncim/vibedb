@@ -4,7 +4,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func makeTopNWorkload(numRows, numGroups int, includeNulls bool, seed uint64) []TopNInputRow {

@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

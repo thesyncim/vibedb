@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 func TestSessionQueryIntoZeroAlloc(t *testing.T) {

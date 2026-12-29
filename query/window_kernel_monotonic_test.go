@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func naiveWindowExtreme(vals []int64, valid []bool, frame windowRowsFrame, isMax bool) (out []int64, outOK []bool) {

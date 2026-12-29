@@ -10,8 +10,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"

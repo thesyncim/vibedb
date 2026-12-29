@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"io"

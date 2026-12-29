@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func makeStructuredJSONEntries(n int, delta bool) []RecoveryBatchEntry {

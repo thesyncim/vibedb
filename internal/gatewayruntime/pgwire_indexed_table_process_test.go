@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
-	"github.com/thesyncim/vibedb/internal/loopbackport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/topologyscheduler"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

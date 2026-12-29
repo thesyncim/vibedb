@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestTxnMarkerSyncFailsAfterLostBuffer(t *testing.T) {

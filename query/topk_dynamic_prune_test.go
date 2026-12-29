@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func allOrderSpecs() []OrderSpec {

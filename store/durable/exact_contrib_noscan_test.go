@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestExactBucketIndexContributionZeroAllocs(t *testing.T) {

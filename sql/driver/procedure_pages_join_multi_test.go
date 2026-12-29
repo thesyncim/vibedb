@@ -5,7 +5,7 @@ import (
 	"maps"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 const cursorMixed = "SELECT a.n,b.n,c.n FROM cursor_input a FULL JOIN cursor_input b ON a.n=b.n AND a.n>=5 LEFT JOIN cursor_input c ON b.n=c.n AND b.n<10"

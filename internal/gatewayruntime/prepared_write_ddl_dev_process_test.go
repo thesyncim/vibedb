@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/loopbackport"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/routegate"

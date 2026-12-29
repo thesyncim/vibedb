@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/benchstats"
+	"github.com/thesyncim/vibedb-ext/benchstats"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/colwire/colwiretest"
 	"github.com/thesyncim/vibedb/internal/storeio"

@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb-ext/loopbackport"
 )
 
 // A CREATE TABLE whose provisioning fails must leave no durable half-state:

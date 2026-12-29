@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb-ext/alloctest"
+	"github.com/thesyncim/vibedb-ext/benchalloc"
 )
 
 func syncCutTable(t testing.TB) (*Table, Options, string) {

@@ -14,7 +14,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 // A hash join returns the rows of the whole-relation executor whether the
