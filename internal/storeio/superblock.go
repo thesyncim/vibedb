@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
-	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibekit/pagechecksum"
 	"io"
 	"os"
 )
@@ -34,14 +34,12 @@ var (
 	// referenced page or catalog. Recovery never silently selects an older root
 	// merely because caller memory is undersized.
 	ErrRecoveryBufferTooSmall = errors.New("vibedb: Store recovery buffer too small")
-
-	pageChecksumTable = crc32c.Table
 )
 
 // PageChecksum returns the deterministic CRC32C used by attached-Store pages.
 // SIMD builds may fold large pages with carry-less multiplication; all other
 // builds use Go's hardware-dispatched implementation.
-func PageChecksum(data []byte) uint32 { return pageChecksum(data) }
+func PageChecksum(data []byte) uint32 { return pagechecksum.Checksum(data) }
 
 // superblockOffset returns the initial slot selected by generation. A Committer
 // writing recoverable superblocks replaces it with the slot opposite the last

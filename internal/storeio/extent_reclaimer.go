@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibekit/holepunch"
 )
 
 // ExtentReclaimerOptions fixes retained copy-on-write metadata.
@@ -495,9 +497,7 @@ func (r *ExtentReclaimer) AppendPunchable(
 // rather than an array index. Removing or compacting the pending head therefore
 // cannot skip work, while re-retiring the same physical range at a newer
 // generation naturally places it after the cursor.
-type PunchableExtentCursor struct {
-	after FreeExtent
-}
+type PunchableExtentCursor = holepunch.Cursor
 
 // AppendPunchableAfter copies a bounded, non-circular window from the
 // generation-ordered punchable prefix. It starts strictly after cursor and
@@ -539,7 +539,7 @@ func (r *ExtentReclaimer) AppendPunchableAfter(
 	low, high := 0, eligible
 	for low < high {
 		middle := int(uint(low+high) >> 1)
-		if compareReclamationGeneration(pending[middle], cursor.after) <= 0 {
+		if compareReclamationGeneration(pending[middle], cursor.After) <= 0 {
 			low = middle + 1
 		} else {
 			high = middle
@@ -549,7 +549,7 @@ func (r *ExtentReclaimer) AppendPunchableAfter(
 	copied := min(eligible-at, limit, cap(dst)-len(dst))
 	if copied != 0 {
 		dst = append(dst, pending[at:at+copied]...)
-		cursor.after = pending[at+copied-1]
+		cursor.After = pending[at+copied-1]
 	}
 	done := at+copied == eligible
 	r.mu.Unlock()

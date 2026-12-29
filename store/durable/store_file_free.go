@@ -213,7 +213,7 @@ func (c *Table) refreshReusableFor(
 		}
 		clear(c.retirementAbsorbed)
 		c.retirementAbsorbed = c.retirementAbsorbed[:0]
-		c.holePunchAbsorbedCursor = 0
+		c.holePunchScheduler.ResetAbsorbedCursor()
 	}
 	durable := c.committer.DurableGeneration()
 	c.cache.MarkDurable(durable)

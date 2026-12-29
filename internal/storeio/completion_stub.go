@@ -2,9 +2,10 @@
 
 package storeio
 
-// Err reports a negative completion result. Non-Linux builds cannot receive a
-// real ring completion; the method exists so the internal selector compiles.
-func (c Completion) Err() error {
+// completionErr reports a negative completion result. Non-Linux builds cannot
+// receive a real ring completion; the helper exists so the internal selector
+// compiles.
+func completionErr(c Completion) error {
 	if c.Result >= 0 {
 		return nil
 	}

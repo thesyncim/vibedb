@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/holepunch"
 )
 
 func TestFileStoreHolePunchFragmentedSourceConvergesAndReretires(t *testing.T) {
@@ -49,13 +50,7 @@ func TestFileStoreHolePunchFragmentedSourceConvergesAndReretires(t *testing.T) {
 	syntheticState := *originalState
 	syntheticState.fileEnd = collection.reusable[len(collection.reusable)-1].Offset + pageSize
 	collection.durableState.Store(&syntheticState)
-	clear(collection.holePunchCompletions[:])
-	collection.holePunchCompletionVictim = 0
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-
+	collection.holePunchScheduler = holepunch.Scheduler{}
 	var calls []storeio.FreeExtent
 	fencedSelections := 0
 	collection.holePunchCandidateFenced = func() {
@@ -192,13 +187,7 @@ func TestFileStoreHolePunchCoalescedBudgetCursorAndReretirement(t *testing.T) {
 	last := collection.reusable[len(collection.reusable)-1]
 	syntheticState.fileEnd = last.Offset + last.Length
 	collection.durableState.Store(&syntheticState)
-	clear(collection.holePunchCompletions[:])
-	collection.holePunchCompletionVictim = 0
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-
+	collection.holePunchScheduler = holepunch.Scheduler{}
 	var calls []storeio.FreeExtent
 	fencedSelections := 0
 	collection.holePunchCandidateFenced = func() {
@@ -228,9 +217,9 @@ func TestFileStoreHolePunchCoalescedBudgetCursorAndReretirement(t *testing.T) {
 		t.Fatalf("first boundary calls = %d, want %d",
 			len(calls), fileStoreHolePunchSelectedCalls)
 	}
-	if collection.holePunchReusableCursor != 0 {
+	if collection.holePunchScheduler.ReusableCursor() != 0 {
 		t.Fatalf("partial window advanced cursor to %d",
-			collection.holePunchReusableCursor)
+			collection.holePunchScheduler.ReusableCursor())
 	}
 	for index, call := range calls {
 		wantOffset := collection.reusable[index*pagesPerRun].Offset
@@ -243,9 +232,9 @@ func TestFileStoreHolePunchCoalescedBudgetCursorAndReretirement(t *testing.T) {
 	for len(calls) < runCount {
 		punchBoundary()
 	}
-	if collection.holePunchReusableCursor != fileStoreHolePunchOffsetSweepDone {
+	if collection.holePunchScheduler.ReusableCursor() != fileStoreHolePunchOffsetSweepDone {
 		t.Fatalf("convergence calls=%d/%d cursor=%d",
-			len(calls), runCount, collection.holePunchReusableCursor)
+			len(calls), runCount, collection.holePunchScheduler.ReusableCursor())
 	}
 	converged := len(calls)
 	punchBoundary()
@@ -326,7 +315,7 @@ func TestFileStoreHolePunchPendingPrefixRefetchResumesExactly(t *testing.T) {
 	fetched, _, _ := reclaimer.AppendPunchableAfter(
 		window, 10, 10, cursor, cap(window),
 	)
-	kept, physicalRanges := fileStoreHolePunchCandidatePrefix(
+	kept, physicalRanges := holepunch.CandidatePrefix(
 		fetched, make([]bool, len(fetched)), fileStoreHolePunchCandidateRuns,
 	)
 	wantKept := fileStoreHolePunchCandidateRuns * pagesPerRun
@@ -365,24 +354,24 @@ func TestFileStoreHolePunchSchedulerOptionalFailuresDoNotPoison(t *testing.T) {
 		}
 		collection.punchFileStoreExtent(ranges[0])
 		collection.punchFileStoreExtent(ranges[0])
-		if calls != 1 || !collection.holePunchDisabled ||
-			collection.holePunchUnsupported.Load() != 1 ||
-			collection.holePunchErrors.Load() != 0 {
+		hp := collection.holePunchScheduler.Metrics()
+		if calls != 1 || !collection.holePunchScheduler.Disabled() ||
+			hp.Unsupported != 1 ||
+			hp.Errors != 0 {
 			t.Fatalf(
 				"unsupported state: calls=%d disabled=%v unsupported=%d errors=%d",
-				calls, collection.holePunchDisabled,
-				collection.holePunchUnsupported.Load(),
-				collection.holePunchErrors.Load(),
+				calls, collection.holePunchScheduler.Disabled(),
+				hp.Unsupported,
+				hp.Errors,
 			)
 		}
 	})
 
 	t.Run("transient error backs off and recovers", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
-		collection := &Table{
-			holePunchBaseBackoff: 100 * time.Millisecond,
-			holePunchNowFn:       func() time.Time { return now },
-		}
+		collection := &Table{}
+		collection.holePunchScheduler.SetBaseBackoff(100 * time.Millisecond)
+		collection.holePunchScheduler.SetNowFunc(func() time.Time { return now })
 		injected := errors.New("injected hole-punch failure")
 		calls := 0
 		collection.holePunch = func(*os.File, uint64, uint64) (bool, error) {
@@ -390,15 +379,16 @@ func TestFileStoreHolePunchSchedulerOptionalFailuresDoNotPoison(t *testing.T) {
 			return true, injected
 		}
 		collection.punchFileStoreExtent(ranges[0])
-		if calls != 1 || collection.holePunchDisabled ||
+		hp := collection.holePunchScheduler.Metrics()
+		if calls != 1 || collection.holePunchScheduler.Disabled() ||
 			!collection.holePunchInBackoff() ||
-			collection.holePunchErrors.Load() != 1 ||
-			collection.holePunchRanges.Load() != 0 {
+			hp.Errors != 1 ||
+			hp.Ranges != 0 {
 			t.Fatalf(
 				"error state: calls=%d disabled=%v inBackoff=%v errors=%d successes=%d",
-				calls, collection.holePunchDisabled, collection.holePunchInBackoff(),
-				collection.holePunchErrors.Load(),
-				collection.holePunchRanges.Load(),
+				calls, collection.holePunchScheduler.Disabled(), collection.holePunchInBackoff(),
+				hp.Errors,
+				hp.Ranges,
 			)
 		}
 		// While within backoff window, further attempts are skipped with no syscall.
@@ -407,19 +397,18 @@ func TestFileStoreHolePunchSchedulerOptionalFailuresDoNotPoison(t *testing.T) {
 			return true, nil
 		}
 		collection.punchFileStoreExtent(ranges[0])
-		if calls != 1 || collection.holePunchRanges.Load() != 0 {
+		if calls != 1 || collection.holePunchScheduler.Metrics().Ranges != 0 {
 			t.Fatalf("backoff skipped state: calls=%d successes=%d",
-				calls, collection.holePunchRanges.Load())
+				calls, collection.holePunchScheduler.Metrics().Ranges)
 		}
 		// Once backoff elapses, the next write-path call retries and recovers.
 		now = now.Add(150 * time.Millisecond)
 		collection.punchFileStoreExtent(ranges[0])
-		if calls != 2 || collection.holePunchRanges.Load() != 1 ||
-			collection.holePunchConsecutiveErrors != 0 ||
+		if calls != 2 || collection.holePunchScheduler.Metrics().Ranges != 1 ||
 			collection.holePunchInBackoff() {
-			t.Fatalf("recovered state: calls=%d successes=%d errs=%d inBackoff=%v",
-				calls, collection.holePunchRanges.Load(),
-				collection.holePunchConsecutiveErrors, collection.holePunchInBackoff())
+			t.Fatalf("recovered state: calls=%d successes=%d inBackoff=%v",
+				calls, collection.holePunchScheduler.Metrics().Ranges,
+				collection.holePunchInBackoff())
 		}
 	})
 }
@@ -471,8 +460,7 @@ func TestFileStorePinnedSnapshotNarrowsForegroundHolePunch(t *testing.T) {
 	// Forget prior successful syscalls so this pass must revisit the already-safe
 	// reusable set. The active snapshot must narrow only pending candidates; it
 	// must not veto the pass as a whole.
-	clear(collection.holePunchCompletions[:])
-	collection.holePunchCompletionVictim = 0
+	collection.holePunchScheduler.ClearCompletions()
 	punched = punched[:0]
 	if err := collection.Flush(); err != nil {
 		t.Fatalf("Flush with pinned snapshot: %v", err)
@@ -558,26 +546,26 @@ func TestFileStoreHolePunchFailureIsOptionalAtFlush(t *testing.T) {
 				t.Fatalf("Flush after optional failure: %v", err)
 			}
 			if test.unsupported {
-				if calls != callsAfterFailure || !collection.holePunchDisabled {
+				if calls != callsAfterFailure || !collection.holePunchScheduler.Disabled() {
 					t.Fatalf(
 						"unsupported disable state: calls=%d before=%d disabled=%v",
-						calls, callsAfterFailure, collection.holePunchDisabled,
+						calls, callsAfterFailure, collection.holePunchScheduler.Disabled(),
 					)
 				}
-				if collection.holePunchUnsupported.Load() != 1 {
+				if collection.holePunchScheduler.Metrics().Unsupported != 1 {
 					t.Fatalf("unsupported count = %d, want 1",
-						collection.holePunchUnsupported.Load())
+						collection.holePunchScheduler.Metrics().Unsupported)
 				}
 			} else {
-				if calls != callsAfterFailure || collection.holePunchDisabled || !collection.holePunchInBackoff() {
+				if calls != callsAfterFailure || collection.holePunchScheduler.Disabled() || !collection.holePunchInBackoff() {
 					t.Fatalf(
 						"transient backoff state: calls=%d before=%d disabled=%v inBackoff=%v",
-						calls, callsAfterFailure, collection.holePunchDisabled, collection.holePunchInBackoff(),
+						calls, callsAfterFailure, collection.holePunchScheduler.Disabled(), collection.holePunchInBackoff(),
 					)
 				}
-				if collection.holePunchErrors.Load() != 1 {
+				if collection.holePunchScheduler.Metrics().Errors != 1 {
 					t.Fatalf("error count = %d, want 1",
-						collection.holePunchErrors.Load())
+						collection.holePunchScheduler.Metrics().Errors)
 				}
 			}
 			// Close takes the same bounded foreground path and must remain

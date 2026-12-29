@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/holepunch"
 )
 
 // TestFileStoreForegroundHolePunchSurvivesCrashReopen destroys every range the
@@ -132,7 +133,7 @@ func TestFileStoreForegroundHolePunchSurvivesCrashReopen(t *testing.T) {
 	if attempts < 2 {
 		t.Fatalf("hole-punch attempts = %d, want at least one success and one transient failure", attempts)
 	}
-	if collection.holePunchDisabled {
+	if collection.holePunchScheduler.Disabled() || collection.holePunchDisabled {
 		t.Fatal("transient hole-punch failure permanently disabled reclamation")
 	}
 	stats := collection.Stats()
@@ -328,12 +329,7 @@ func TestFileStoreHolePunchFairSourcesAdvanceIndependently(t *testing.T) {
 	synthetic := *state
 	synthetic.fileEnd = absorbed.Offset + absorbed.Length
 	collection.durableState.Store(&synthetic)
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-	clear(collection.holePunchCompletions[:])
-	clear(collection.holePunchPartials[:])
+	collection.holePunchScheduler = holepunch.Scheduler{}
 
 	var calls []storeio.FreeExtent
 	collection.holePunch = func(_ *os.File, offset, length uint64) (bool, error) {
@@ -358,15 +354,15 @@ func TestFileStoreHolePunchFairSourcesAdvanceIndependently(t *testing.T) {
 		t.Fatalf("fragmented reusable source starved peers: pending=%v absorbed=%v calls=%+v",
 			foundPending, foundAbsorbed, calls)
 	}
-	if collection.holePunchReusableCursor != 0 ||
-		collection.holePunchAbsorbedCursor != 1 {
+	if collection.holePunchScheduler.ReusableCursor() != 0 ||
+		collection.holePunchScheduler.AbsorbedCursor() != 1 {
 		t.Fatalf("independent cursors reusable=%d absorbed=%d",
-			collection.holePunchReusableCursor, collection.holePunchAbsorbedCursor)
+			collection.holePunchScheduler.ReusableCursor(), collection.holePunchScheduler.AbsorbedCursor())
 	}
 
 	// Removing the completion optimization must not make either completed peer
 	// reappear: their source cursors advanced even though reusable stayed pinned.
-	clear(collection.holePunchCompletions[:])
+	collection.holePunchScheduler.ClearCompletions()
 	calls = calls[:0]
 	collection.writer.Lock()
 	err = collection.punchDurableFreeExtentsLocked()
@@ -415,13 +411,7 @@ func TestFileStoreHolePunchSoleSourceUsesFullDiscoveryBudget(t *testing.T) {
 	synthetic := *state
 	synthetic.fileEnd = last.Offset + pageSize
 	collection.durableState.Store(&synthetic)
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-	clear(collection.holePunchCompletions[:])
-	clear(collection.holePunchPartials[:])
-
+	collection.holePunchScheduler = holepunch.Scheduler{}
 	calls := 0
 	collection.holePunch = func(*os.File, uint64, uint64) (bool, error) {
 		calls++
@@ -471,13 +461,7 @@ func TestFileStoreHolePunchRedistributesShortPeerQuota(t *testing.T) {
 	synthetic := *state
 	synthetic.fileEnd = peer.Offset + peer.Length
 	collection.durableState.Store(&synthetic)
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-	clear(collection.holePunchCompletions[:])
-	clear(collection.holePunchPartials[:])
-
+	collection.holePunchScheduler = holepunch.Scheduler{}
 	peerCalled := false
 	collection.holePunch = func(_ *os.File, offset, _ uint64) (bool, error) {
 		peerCalled = peerCalled || offset == peer.Offset
@@ -492,10 +476,10 @@ func TestFileStoreHolePunchRedistributesShortPeerQuota(t *testing.T) {
 	if !peerCalled {
 		t.Fatal("short peer was not punched")
 	}
-	if collection.holePunchReusableCursor != fileStoreHolePunchOffsetSweepDone ||
-		collection.holePunchAbsorbedCursor != 1 {
+	if collection.holePunchScheduler.ReusableCursor() != fileStoreHolePunchOffsetSweepDone ||
+		collection.holePunchScheduler.AbsorbedCursor() != 1 {
 		t.Fatalf("redistributed cursors reusable=%d absorbed=%d",
-			collection.holePunchReusableCursor, collection.holePunchAbsorbedCursor)
+			collection.holePunchScheduler.ReusableCursor(), collection.holePunchScheduler.AbsorbedCursor())
 	}
 }
 
@@ -518,12 +502,7 @@ func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
 	synthetic := *state
 	synthetic.fileEnd = parent.Offset + parent.Length
 	collection.durableState.Store(&synthetic)
-	collection.holePunchReusableCursor = 0
-	collection.holePunchPendingCursor = storeio.PunchableExtentCursor{}
-	collection.holePunchAbsorbedCursor = 0
-	collection.holePunchCandidateSource = 0
-	clear(collection.holePunchCompletions[:])
-	clear(collection.holePunchPartials[:])
+	collection.holePunchScheduler = holepunch.Scheduler{}
 
 	var calls []storeio.FreeExtent
 	collection.holePunch = func(_ *os.File, offset, length uint64) (bool, error) {
@@ -531,7 +510,7 @@ func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
 		return true, nil
 	}
 	for boundary := 0; boundary < 8 &&
-		collection.holePunchReusableCursor != fileStoreHolePunchOffsetSweepDone; boundary++ {
+		collection.holePunchScheduler.ReusableCursor() != fileStoreHolePunchOffsetSweepDone; boundary++ {
 		before := len(calls)
 		collection.writer.Lock()
 		err = collection.punchDurableFreeExtentsLocked()
@@ -547,14 +526,14 @@ func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
 			boundaryBytes > fileStoreHolePunchSelectedBytes {
 			t.Fatalf("boundary calls=%d bytes=%d", len(calls)-before, boundaryBytes)
 		}
-		if boundary == 0 && collection.holePunchReusableCursor != 0 {
+		if boundary == 0 && collection.holePunchScheduler.ReusableCursor() != 0 {
 			t.Fatalf("partial identity advanced cursor=%d",
-				collection.holePunchReusableCursor)
+				collection.holePunchScheduler.ReusableCursor())
 		}
 	}
-	if collection.holePunchReusableCursor != fileStoreHolePunchOffsetSweepDone {
-		t.Fatalf("oversized identity did not converge: cursor=%d partial=%+v",
-			collection.holePunchReusableCursor, collection.holePunchPartials[0])
+	if collection.holePunchScheduler.ReusableCursor() != fileStoreHolePunchOffsetSweepDone {
+		t.Fatalf("oversized identity did not converge: cursor=%d",
+			collection.holePunchScheduler.ReusableCursor())
 	}
 	var punched uint64
 	next := parent.Offset
@@ -565,11 +544,9 @@ func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
 		next += call.Length
 		punched += call.Length
 	}
-	if punched != parent.Length || collection.holePunchPartials[0] != (fileStoreHolePunchPartial{}) ||
-		collection.holePunchSkippedRanges.Load() != 0 {
-		t.Fatalf("oversized completion bytes=%d/%d partial=%+v skipped=%d",
-			punched, parent.Length, collection.holePunchPartials[0],
-			collection.holePunchSkippedRanges.Load())
+	if punched != parent.Length || collection.holePunchScheduler.Metrics().SkippedRanges != 0 {
+		t.Fatalf("oversized completion bytes=%d/%d skipped=%d",
+			punched, parent.Length, collection.holePunchScheduler.Metrics().SkippedRanges)
 	}
 }
 
@@ -593,10 +570,7 @@ func TestFileStoreHolePunchRecordsPlannerAuthorityExactly(t *testing.T) {
 	synthetic := *state
 	synthetic.fileEnd = layout.DataStart + pageSize
 	collection.durableState.Store(&synthetic)
-	collection.holePunchGeneration = 0
-	collection.holePunchReusableCursor = 0
-	clear(collection.holePunchCompletions[:])
-
+	collection.holePunchScheduler = holepunch.Scheduler{}
 	calls := 0
 	collection.holePunch = func(*os.File, uint64, uint64) (bool, error) {
 		calls++
@@ -606,9 +580,9 @@ func TestFileStoreHolePunchRecordsPlannerAuthorityExactly(t *testing.T) {
 	err = collection.punchNewPhysicalGenerationLocked(current - 1)
 	collection.writer.Unlock()
 	if !errors.Is(err, storeio.ErrFreeLogCorrupt) ||
-		collection.holePunchGeneration != 0 || calls != 0 {
+		collection.holePunchScheduler.Generation() != 0 || calls != 0 {
 		t.Fatalf("hard planner error=%v authority=%d calls=%d",
-			err, collection.holePunchGeneration, calls)
+			err, collection.holePunchScheduler.Generation(), calls)
 	}
 	collection.reusable[0].Length = pageSize
 	collection.writer.Lock()
@@ -617,9 +591,9 @@ func TestFileStoreHolePunchRecordsPlannerAuthorityExactly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if collection.holePunchGeneration != current || calls != 1 {
+	if collection.holePunchScheduler.Generation() != current || calls != 1 {
 		t.Fatalf("recorded authority=%d current=%d calls=%d",
-			collection.holePunchGeneration, current, calls)
+			collection.holePunchScheduler.Generation(), current, calls)
 	}
 	collection.writer.Lock()
 	err = collection.punchNewPhysicalGenerationLocked(current)
@@ -656,7 +630,7 @@ func TestFileStoreHolePunchExtentTracksCompletionAndReretirement(
 			t.Fatalf("initial punch failed for %+v", extent)
 		}
 	}
-	if got := collection.holePunchRanges.Load(); got != uint64(len(ranges)) {
+	if got := collection.holePunchScheduler.Metrics().Ranges; got != uint64(len(ranges)) {
 		t.Fatalf("successful ranges = %d, want %d", got, len(ranges))
 	}
 	for _, extent := range ranges {
@@ -681,19 +655,7 @@ func TestFileStoreHolePunchExtentTracksCompletionAndReretirement(
 }
 
 func TestFileStoreHolePunchCursorConvergesThroughCompletionCollisions(t *testing.T) {
-	const collisionCount = 7
-	var bySet [fileStoreHolePunchCompletionSlots][]storeio.FreeExtent
-	var ranges []storeio.FreeExtent
-	for page := uint64(2); len(ranges) == 0; page += 2 {
-		extent := storeio.FreeExtent{
-			Offset: page * 4096, Length: 4096, RetiredGeneration: 11,
-		}
-		set := fileStoreHolePunchCompletionSet(extent)
-		bySet[set] = append(bySet[set], extent)
-		if len(bySet[set]) == collisionCount {
-			ranges = bySet[set]
-		}
-	}
+	ranges := testHolePunchDisjointRanges(7)
 	collection := &Table{}
 	calls := 0
 	collection.holePunch = func(_ *os.File, offset, length uint64) (bool, error) {
@@ -703,7 +665,7 @@ func TestFileStoreHolePunchCursorConvergesThroughCompletionCollisions(t *testing
 	cursor := uint64(0)
 	for range len(ranges) {
 		var candidate [1]storeio.FreeExtent
-		window, next := appendHolePunchOffsetWindow(
+		window, next := holepunch.AppendOffsetWindow(
 			candidate[:0], ranges, cursor, 1,
 		)
 		if len(window) != 1 || !collection.punchFileStoreExtent(window[0]) {
@@ -716,7 +678,7 @@ func TestFileStoreHolePunchCursorConvergesThroughCompletionCollisions(t *testing
 	}
 	for range 10 {
 		var candidate [1]storeio.FreeExtent
-		window, next := appendHolePunchOffsetWindow(
+		window, next := holepunch.AppendOffsetWindow(
 			candidate[:0], ranges, cursor, 1,
 		)
 		if len(window) != 0 || next != fileStoreHolePunchOffsetSweepDone {

@@ -292,7 +292,7 @@ func (c *PageCache) runRingPrefetch(initialized chan<- error) {
 		err = ErrUnsupported
 	}
 	if err == nil {
-		err = ring.useReadArena(c.arena)
+		err = ring.UseReadArena(c.arena)
 	}
 	if err != nil {
 		if ring != nil {
@@ -365,7 +365,7 @@ func (c *PageCache) prepareRingPrefetch(
 	}
 	loads[count] = load
 	arenaOffset := load.frame * c.options.PageSize
-	if err := ring.prepareReadArena(
+	if err := ring.PrepareReadArena(
 		0, arenaOffset, int(ref.Length), int64(ref.Offset), uint64(count),
 	); err != nil {
 		return count + 1, err
@@ -422,7 +422,7 @@ func (c *PageCache) completeRingPrefetch(ring *Ring, loads []pageCacheRingLoad) 
 			return ErrOverflow
 		}
 		load.done = true
-		readErr := completion.Err()
+		readErr := completionErr(completion)
 		n := 0
 		if readErr == nil {
 			n = int(completion.Result)

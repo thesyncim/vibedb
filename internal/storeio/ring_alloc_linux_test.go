@@ -73,11 +73,11 @@ func TestArenaReadSteadyAllocation(t *testing.T) {
 			t.Errorf("release arena: %v", err)
 		}
 	}()
-	if err := ring.useReadArena(arena); err != nil {
+	if err := ring.UseReadArena(arena); err != nil {
 		t.Fatal(err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := ring.prepareReadArena(0, 0, len(value), int64(pageSize), 43); err != nil {
+		if err := ring.PrepareReadArena(0, 0, len(value), int64(pageSize), 43); err != nil {
 			panic(err)
 		}
 		if err := ring.SubmitAndWait(1); err != nil {

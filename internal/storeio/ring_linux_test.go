@@ -85,7 +85,7 @@ func TestFixedWriteAndDataSync(t *testing.T) {
 		if completion.UserData != userData {
 			t.Fatalf("completion %d user data = %d, want %d", i, completion.UserData, userData)
 		}
-		if err := completion.Err(); err != nil {
+		if err := completionErr(completion); err != nil {
 			t.Fatalf("completion %d: %v", i, err)
 		}
 	}
@@ -159,13 +159,13 @@ func TestArenaReadBatch(t *testing.T) {
 			t.Errorf("release arena: %v", err)
 		}
 	}()
-	if err := ring.useReadArena(arena); err != nil {
+	if err := ring.UseReadArena(arena); err != nil {
 		t.Fatal(err)
 	}
-	if err := ring.prepareReadArena(0, 0, len(first), int64(pageSize), 41); err != nil {
+	if err := ring.PrepareReadArena(0, 0, len(first), int64(pageSize), 41); err != nil {
 		t.Fatal(err)
 	}
-	if err := ring.prepareReadArena(0, pageSize, len(second), int64(2*pageSize), 42); err != nil {
+	if err := ring.PrepareReadArena(0, pageSize, len(second), int64(2*pageSize), 42); err != nil {
 		t.Fatal(err)
 	}
 	if err := ring.SubmitAndWait(2); err != nil {
@@ -177,7 +177,7 @@ func TestArenaReadBatch(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("Pop = (%+v,%v,%v)", completion, ok, err)
 		}
-		if err := completion.Err(); err != nil {
+		if err := completionErr(completion); err != nil {
 			t.Fatal(err)
 		}
 		switch completion.UserData {
@@ -241,7 +241,7 @@ func TestRingDeviceContiguousVectorCommit(t *testing.T) {
 	device, file := newRingTestDevice(t)
 	defer device.Close()
 	ringDevice := device.(*ringDevice)
-	if ringDevice.ring.vectorWriteCapacity() < 2 {
+	if ringDevice.ring.VectorWriteCapacity() < 2 {
 		t.Skip("kernel does not support stable vectored writes")
 	}
 	pageSize := os.Getpagesize()
@@ -320,9 +320,9 @@ func TestRingDeviceLinuxChunkedCommitAndUncappedWriteVectors(t *testing.T) {
 	defer vecDev.Close()
 	vecRing := vecDev.(*ringDevice)
 	if vecRing.ring.writeVectorSupported {
-		if got, want := vecRing.ring.vectorWriteCapacity(), 32; got < want {
-			t.Fatalf("vectorWriteCapacity() = %d, want >= %d (BufferCount=4, sqEntries=%d)",
-				got, want, vecRing.ring.submissionCapacity())
+		if got, want := vecRing.ring.VectorWriteCapacity(), 32; got < want {
+			t.Fatalf("VectorWriteCapacity() = %d, want >= %d (BufferCount=4, sqEntries=%d)",
+				got, want, vecRing.ring.SubmissionCapacity())
 		}
 	}
 
@@ -369,12 +369,12 @@ func TestRingDeviceLinuxChunkedCommitAndUncappedWriteVectors(t *testing.T) {
 		}
 	}
 	if err := rd.Prewrite(pages); err != nil {
-		t.Fatalf("Prewrite(%d pages, sqEntries=%d): %v", pageCount, rd.ring.submissionCapacity(), err)
+		t.Fatalf("Prewrite(%d pages, sqEntries=%d): %v", pageCount, rd.ring.SubmissionCapacity(), err)
 	}
 	rootData := []byte("chunked-linux-root")
 	copy(deviceBuffer(t, dev, 0), rootData)
 	if err := dev.Commit(pages, Write{Offset: 0, Length: uint32(len(rootData)), Buffer: 0}); err != nil {
-		t.Fatalf("Commit(%d pages, sqEntries=%d): %v", pageCount, rd.ring.submissionCapacity(), err)
+		t.Fatalf("Commit(%d pages, sqEntries=%d): %v", pageCount, rd.ring.SubmissionCapacity(), err)
 	}
 	for i, w := range pages {
 		want := make([]byte, pageSize)

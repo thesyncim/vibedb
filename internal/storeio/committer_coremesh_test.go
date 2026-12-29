@@ -197,7 +197,7 @@ func TestCommitterIOUringWakeAndClose(t *testing.T) {
 			if err != nil || !ok {
 				return ErrOverflow
 			}
-			if err := comp.Err(); err != nil {
+			if err := completionErr(comp); err != nil {
 				return err
 			}
 			msgWakes.Add(1)
@@ -270,7 +270,7 @@ func TestCommitterIOUringWakeAndClose(t *testing.T) {
 		_ = c.Close()
 		t.Fatal(err)
 	}
-	if comp, ok, err := src.Pop(); err != nil || !ok || comp.Err() != nil {
+	if comp, ok, err := src.Pop(); err != nil || !ok || completionErr(comp) != nil {
 		_ = c.Close()
 		t.Fatalf("spurious msg_ring send = (%+v, %v, %v)", comp, ok, err)
 	}

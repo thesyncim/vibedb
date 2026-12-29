@@ -5,6 +5,8 @@ import (
 	"hash/crc32"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 func BenchmarkLane31EVRP1BSIDict(b *testing.B) {
@@ -98,7 +100,7 @@ func BenchmarkLane31EChecksumCompare(b *testing.B) {
 			b.SetBytes(int64(size))
 			var sink uint32
 			for b.Loop() {
-				sink ^= crc32.Checksum(data, pageChecksumTable)
+				sink ^= crc32.Checksum(data, crc32c.Table)
 			}
 			_ = sink
 		})

@@ -87,7 +87,7 @@ func TestArenaReadDoesNotPrefaultColdCache(t *testing.T) {
 	if before != 0 {
 		t.Fatalf("fresh anonymous arena has %d resident pages", before)
 	}
-	if err := ring.useReadArena(arena); err != nil {
+	if err := ring.UseReadArena(arena); err != nil {
 		t.Fatal(err)
 	}
 	afterBind := ringArenaResidentPages(t, arena)
@@ -95,7 +95,7 @@ func TestArenaReadDoesNotPrefaultColdCache(t *testing.T) {
 		t.Fatalf("binding faulted or registered cold cache: before=%d after=%d buffers=%d", before, afterBind, ring.buffers)
 	}
 	offset := len(arena) - os.Getpagesize()
-	if err := ring.prepareReadArena(0, offset, len(want), 0, 19); err != nil {
+	if err := ring.PrepareReadArena(0, offset, len(want), 0, 19); err != nil {
 		t.Fatal(err)
 	}
 	if err := ring.SubmitAndWait(1); err != nil {

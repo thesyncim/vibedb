@@ -141,7 +141,7 @@ func (c *Committer) shutdownWorker(device Device) {
 		c.setFailure(closeErr)
 	}
 	if wakeFD >= 0 && wakeOps != nil {
-		wakeOps.closeWakeEventFD(int(wakeFD))
+		wakeOps.CloseWakeEventFD(int(wakeFD))
 	}
 	close(c.done)
 	c.broadcast()

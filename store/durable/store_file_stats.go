@@ -123,15 +123,6 @@ type structuralTelemetry struct {
 }
 
 type reclaimTelemetry struct {
-	// Hole punching is a foreground, post-durability space optimization. The
-	// source cursors, physical-generation guard, and disabled flag are
-	// writer-owned; atomic counters keep the optional filesystem results
-	// independently observable and cheap to sample.
-	holePunchRanges        atomic.Uint64
-	holePunchBytes         atomic.Uint64
-	holePunchSkippedRanges atomic.Uint64
-	holePunchUnsupported   atomic.Uint64
-	holePunchErrors        atomic.Uint64
 	// walBackedRetiredBaseline is the reclaimer's cumulative retired bytes
 	// at this member's last WAL-backed checkpoint; see walBackedBudgetExceeded.
 	walBackedRetiredBaseline atomic.Uint64

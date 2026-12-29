@@ -383,17 +383,20 @@ func (c *Table) Stats() Stats {
 				c.primaryNativeFoldAdditionalScratchBytes(),
 			ConcurrentPrimaryScratchBytes: concurrentPrimaryScratch,
 		},
-		ReclaimStats: ReclaimStats{
-			HolePunchRanges:        c.holePunchRanges.Load(),
-			HolePunchBytes:         c.holePunchBytes.Load(),
-			HolePunchSkippedRanges: c.holePunchSkippedRanges.Load(),
-			HolePunchUnsupported:   c.holePunchUnsupported.Load(),
-			HolePunchErrors:        c.holePunchErrors.Load(),
-			RetiredExtentCapacity:  retired.Capacity,
-			PendingRetiredExtents:  retired.Pending,
-			PendingRetiredBytes:    retired.PendingBytes,
-			ReusableExtents:        uint64(len(c.reusable)),
-		},
+		ReclaimStats: func() ReclaimStats {
+			hp := c.holePunchScheduler.Metrics()
+			return ReclaimStats{
+				HolePunchRanges:        hp.Ranges,
+				HolePunchBytes:         hp.Bytes,
+				HolePunchSkippedRanges: hp.SkippedRanges,
+				HolePunchUnsupported:   hp.Unsupported,
+				HolePunchErrors:        hp.Errors,
+				RetiredExtentCapacity:  retired.Capacity,
+				PendingRetiredExtents:  retired.Pending,
+				PendingRetiredBytes:    retired.PendingBytes,
+				ReusableExtents:        uint64(len(c.reusable)),
+			}
+		}(),
 		TinStats: TinStats{
 			TinSidecarSaves:      tinSaves,
 			TinSidecarSaveErrors: tinSaveErrors,

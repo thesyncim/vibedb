@@ -79,7 +79,7 @@ filter, and integer sum kernels, which accept more widths. Exact decimal
 
 | Path | Kernel | Vector threshold |
 | --- | --- | --- |
-| Page checksum (`page_checksum_simd_*.go`) | CRC32C by carry-less multiplication | 256 bytes with `PMULL` or `VPCLMULQDQ`, 128 bytes with AVX and `PCLMULQDQ`; shorter pages use `hash/crc32` |
+| Page checksum ([`vibekit/pagechecksum`](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum.go)) | CRC32C by carry-less multiplication | 256 bytes with `PMULL` or `VPCLMULQDQ`, 128 bytes with AVX and `PCLMULQDQ`; shorter pages use `hash/crc32` |
 | Zero padding ([`zerospan`](../internal/storeio/zerospan/span.go)) | Checks that reserved bytes are zero and measures zero suffixes | 64 bytes on arm64; amd64 uses the scalar 32-byte block |
 | Leaf and column codecs (`internal/storeio`) | FOR group unpacking, ALP decoding, `BWV1` byte slices, FSST scanning, dictionary masks, zone maps | Per codec |
 | Term leaves and postings (`internal/storeio`, `internal/pgfts`, `internal/tin`) | 128-value bit-packed block decoding, roaring set operations | One full block |
@@ -205,7 +205,7 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | Area | Source |
 | --- | --- |
 | Packed pages | [Codecs](../internal/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go` and [filter dispatch](../internal/storeio/primary_graph_unified_filter.go) |
-| Checksums and padding | [NEON CRC32C](../internal/storeio/page_checksum_simd_arm64.go), [AVX CRC32C](../internal/storeio/page_checksum_simd_amd64.go), [zerospan](../internal/storeio/zerospan/) |
+| Checksums and padding | [NEON CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_arm64.go), [AVX CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_amd64.go), [zerospan](../internal/storeio/zerospan/) |
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |

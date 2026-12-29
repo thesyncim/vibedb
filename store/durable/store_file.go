@@ -4,11 +4,11 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/holepunch"
 	"github.com/thesyncim/vibekit/nodemem"
 )
 
@@ -225,11 +225,10 @@ type tableWriteLane struct {
 	tableFreeLog
 	tableBatchScratch
 
-	writerLocked             bool
-	closed                   bool
-	closeDone                bool
-	closePhase               collectionClosePhase
-	holePunchCandidateSource uint8
+	writerLocked bool
+	closed       bool
+	closeDone    bool
+	closePhase   collectionClosePhase
 	// primaryTailFallbackOnce suppresses one retry of the volatile-tail lane
 	// after its bounded admission declines, so the checkpoint-group pressure
 	// retry can use the established structural path instead of repeating the
@@ -369,22 +368,14 @@ type tableFoldState struct {
 }
 
 type tablePunchState struct {
-	holePunchReusableCursor uint64
-	holePunchPendingCursor  storeio.PunchableExtentCursor
-	holePunchAbsorbedCursor uint64
-	holePunchGeneration     uint64
-	holePunchBackoffUntil   time.Time
+	holePunchScheduler holepunch.Scheduler
 	// Tests may replace the platform helper per table. Nil selects the
 	// production Linux/Darwin implementation (or the unsupported no-op).
 	holePunch func(*os.File, uint64, uint64) (bool, error)
 	// holePunchCandidateFenced is a deterministic package-test seam invoked after
 	// bounded candidate discovery completes but before either reader-admission
 	// fence is released. Production leaves it nil.
-	holePunchCandidateFenced   func()
-	holePunchConsecutiveErrors uint32
-	holePunchCompletionVictim  uint32
-	holePunchCompletions       [fileStoreHolePunchCompletionSlots]storeio.FreeExtent
-	holePunchPartials          [fileStoreHolePunchSourceCount]fileStoreHolePunchPartial
+	holePunchCandidateFenced func()
 }
 
 type tableMutationScratch struct {
@@ -698,13 +689,11 @@ type Table struct {
 	// mutationCombiner is a short, bounded arrival lane for synchronous
 	// unindexed primary mutations. It shares one journal barrier across a
 	// contended group and hands the group to the existing atomic Update path.
-	mutationCombiner     *primaryMutationCombiner
-	pendingVisible       []*fileStoreState
-	journal              *storeio.RecoveryJournal
-	holePunchDisabled    bool
-	freeDirtyAll         bool
-	holePunchBaseBackoff time.Duration
-	holePunchNowFn       func() time.Time
+	mutationCombiner  *primaryMutationCombiner
+	pendingVisible    []*fileStoreState
+	journal           *storeio.RecoveryJournal
+	holePunchDisabled bool
+	freeDirtyAll      bool
 	tableRetirement
 	tableLeafBuffers
 	tableFreeSegments

@@ -144,7 +144,7 @@ func (c *Table) retryRetirementAfterPressure() error {
 	c.retirementAbsorbed = absorbed
 	// AppendReusable replaced the prior absorbed window rather than extending
 	// it, so restart its tiny linear hole-punch source at the new prefix.
-	c.holePunchAbsorbedCursor = 0
+	c.holePunchScheduler.ResetAbsorbedCursor()
 	if len(absorbed) == 0 {
 		return storeio.ErrRetiredExtentCapacity
 	}

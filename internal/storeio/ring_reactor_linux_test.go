@@ -376,7 +376,7 @@ func TestReactorRingMsgRingBetweenRings(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("src Pop = (%+v, %v, %v)", sc, ok, err)
 	}
-	if sc.UserData != 99 || sc.Err() != nil {
+	if sc.UserData != 99 || completionErr(sc) != nil {
 		t.Fatalf("src CQE = %+v", sc)
 	}
 	if got := dst.PendingCompletions(); got != 1 {
