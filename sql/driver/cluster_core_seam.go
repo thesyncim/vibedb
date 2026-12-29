@@ -444,10 +444,17 @@ type relationDigestScratch struct {
 }
 
 func (s *relationDigestScratch) writeName(name string) {
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(name)))
-	_, _ = s.Write(lenBuf[:])
-	_, _ = s.Write([]byte(name))
+	binary.LittleEndian.PutUint32(s.fields[:4], uint32(len(name)))
+	_, _ = s.Write(s.fields[:4])
+	s.writeRaw(name)
+}
+
+func (s *relationDigestScratch) writeRaw(text string) {
+	for len(text) > 0 {
+		n := copy(s.fields[:], text)
+		_, _ = s.Write(s.fields[:n])
+		text = text[n:]
+	}
 }
 
 func (s *relationDigestScratch) writeText(text string) {

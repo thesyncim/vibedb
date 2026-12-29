@@ -199,7 +199,7 @@ type awaitedLock interface {
 	await(context.Context, func() bool) error
 }
 
-func awaitContextLock(ctx context.Context, mu *databaseLock, tryLock func() bool, unlock func()) error {
+func awaitContextLock(ctx context.Context, mu awaitedLock, tryLock func() bool, unlock func()) error {
 	if err := contextCancellationError(ctx); err != nil {
 		return err
 	}
@@ -223,22 +223,7 @@ func lockContext(ctx context.Context, mu awaitedLock) error {
 		mu.Lock()
 		return nil
 	}
-	if dbMu, ok := mu.(*databaseLock); ok {
-		return awaitContextLock(ctx, dbMu, dbMu.TryLock, dbMu.Unlock)
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		return err
-	}
-	if !mu.TryLock() {
-		if err := mu.await(ctx, mu.TryLock); err != nil {
-			return err
-		}
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		mu.Unlock()
-		return err
-	}
-	return nil
+	return awaitContextLock(ctx, mu, mu.TryLock, mu.Unlock)
 }
 
 // rlockContext is the read-lock counterpart to lockContext.
@@ -258,5 +243,11 @@ func rlockContext(ctx context.Context, mu *databaseLock) error {
 // durable.ErrCommitOutcomeUnknown after a namespace fence failure.
 // Cancellation therefore controls all work up to this point of no return.
 func contextCheckpoint(ctx context.Context) error {
+	if done := ctx.Done(); done != nil {
+		select {
+		case <-done:
+		default:
+		}
+	}
 	return contextCancellationError(ctx)
 }

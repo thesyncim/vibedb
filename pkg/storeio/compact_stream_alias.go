@@ -55,16 +55,18 @@ func validUnifiedIntegerOrder(op UnifiedIntegerOrder) bool {
 }
 
 func mapCompactStreamErr(err error) error {
-	if err == nil {
+	switch {
+	case err == nil:
 		return nil
-	}
-	if errors.Is(err, compactstream.ErrFull) {
+	case errors.Is(err, compactstream.ErrFull):
 		return ErrCommonPrimaryLeafFull
-	}
-	if errors.Is(err, compactstream.ErrCorrupt) || errors.Is(err, compactstream.ErrInvalidEncoding) {
+	case errors.Is(err, compactstream.ErrInvalidEncoding):
+		return fmt.Errorf("%w: %v", ErrInvalidWrite, err)
+	case errors.Is(err, compactstream.ErrCorrupt):
 		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
+	default:
+		return err
 	}
-	return err
 }
 
 func (d *TableDict) rawTableDict() *tabledict.TableDict {
