@@ -60,7 +60,7 @@ func (v compactStreamView) validateCrossDeltaSyntax() bool {
 	if excCount > v.count/4 || excCount >= v.count {
 		return false
 	}
-	packedLen := vccCrossDeltaPackedBytes(v.count, bw)
+	packedLen := vccPackedBytes(v.count, bw)
 	wantLen := uint64(vccCrossDeltaHdrBytes) + uint64(packedLen) + uint64(excCount)*vccCrossDeltaExcBytes
 	if wantLen != uint64(len(v.data)) {
 		return false
@@ -140,13 +140,7 @@ func (v compactStreamView) validateCrossFDSyntax() bool {
 	}
 	mapData := v.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
 	for a := range refDictCount {
-		var bID int
-		if mapWidth == 1 {
-			bID = int(mapData[a])
-		} else {
-			bID = int(binary.LittleEndian.Uint16(mapData[a*2:]))
-		}
-		if bID >= v.dictCount {
+		if readCrossFDMapID(mapData, a, mapWidth) >= v.dictCount {
 			return false
 		}
 	}
@@ -240,7 +234,7 @@ func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (val in
 	isDate = v.data[3]&vccStreamFlagDate != 0
 	minDelta := int64(binary.LittleEndian.Uint64(v.data[4:]))
 	excCount := int(binary.LittleEndian.Uint32(v.data[12:]))
-	packedLen := vccCrossDeltaPackedBytes(v.count, bw)
+	packedLen := vccPackedBytes(v.count, bw)
 	if excCount != 0 {
 		if off, hit := scanBinarySearchExc16(v.data[vccCrossDeltaHdrBytes+packedLen:], vccCrossDeltaExcBytes, excCount, ordinal); hit {
 			ev := int64(binary.LittleEndian.Uint64(v.data[vccCrossDeltaHdrBytes+packedLen+off+2:]))
@@ -325,7 +319,7 @@ func (v compactStreamView) decodeCrossDeltaBatchInto(dst, colA, unpackTmp []int6
 	bw := v.data[2]
 	minDelta := int64(binary.LittleEndian.Uint64(v.data[4:]))
 	excCount := int(binary.LittleEndian.Uint32(v.data[12:]))
-	packedLen := vccCrossDeltaPackedBytes(n, bw)
+	packedLen := vccPackedBytes(n, bw)
 	dst = dst[:n]
 	colA = colA[:n]
 	if bw == 0 {

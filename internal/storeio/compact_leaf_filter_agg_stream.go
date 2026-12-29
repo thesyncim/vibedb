@@ -539,6 +539,15 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 	return st.mergeInto(specs, acc, groupMask, surv, factor)
 }
 
+func (st *compactStreamView) dict2NullFlags() (n0, n1, ok bool) {
+	e0, ok0 := st.dictionaryEntry(0)
+	e1, ok1 := st.dictionaryEntry(1)
+	if !ok0 || !ok1 {
+		return false, false, false
+	}
+	return bytes.Equal(e0, []byte("null")), bytes.Equal(e1, []byte("null")), true
+}
+
 func (st *compactStreamView) aggOnChunk(
 	sp *LeafAggSpec,
 	base, chunkRows int,
@@ -620,11 +629,7 @@ func (st *compactStreamView) aggOnChunk(
 			}
 		case compactStreamDictionary:
 			if sp.Op == LeafAggCount && st.width == 1 && st.dictCount == 2 {
-				e0, ok0 := st.dictionaryEntry(0)
-				e1, ok1 := st.dictionaryEntry(1)
-				if ok0 && ok1 {
-					n0 := bytes.Equal(e0, []byte("null"))
-					n1 := bytes.Equal(e1, []byte("null"))
+				if n0, n1, ok := st.dict2NullFlags(); ok {
 					switch {
 					case !n0 && !n1:
 						acc.Count += int64(st.count)
@@ -746,11 +751,7 @@ func (st *compactStreamView) aggOnChunk(
 
 	// Fast 1-bit dictionary COUNT via word-wide POPCNT (zero row-by-row bit extraction!).
 	if sp.Op == LeafAggCount && st.kind == compactStreamDictionary && st.width == 1 && st.dictCount == 2 && (base&63) == 0 {
-		e0, ok0 := st.dictionaryEntry(0)
-		e1, ok1 := st.dictionaryEntry(1)
-		if ok0 && ok1 {
-			n0 := bytes.Equal(e0, []byte("null"))
-			n1 := bytes.Equal(e1, []byte("null"))
+		if n0, n1, ok := st.dict2NullFlags(); ok {
 			switch {
 			case !n0 && !n1:
 				acc.Count += int64(surv)

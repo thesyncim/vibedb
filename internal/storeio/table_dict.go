@@ -101,12 +101,7 @@ func (d *TableDict) Template(id uint16) ([]byte, bool) {
 	if d == nil || int(id) >= len(d.tplEnds) {
 		return nil, false
 	}
-	start := uint32(0)
-	if id > 0 {
-		start = d.tplEnds[id-1]
-	}
-	end := d.tplEnds[id]
-	return d.tplData[start:end:end], true
+	return tableDictSliceByID(d.tplData, d.tplEnds, id), true
 }
 
 // FSSTDecoder returns the compact pre-parsed decoder for FSST dictionary id
@@ -143,22 +138,10 @@ func (c *TableDictFSSTColumn) Rows() int { return c.rows }
 // allocations. Requires d to have been built by TableDictBuilder.Build or
 // decoded with buildEncoders=true.
 func (d *TableDict) LookupTemplate(raw []byte) (uint16, bool) {
-	if d == nil || len(d.tplHash) == 0 || len(d.tplEnds) == 0 {
+	if d == nil {
 		return 0, false
 	}
-	mask := uint64(len(d.tplHash) - 1)
-	slot := tableDictFNV64(raw) & mask
-	for {
-		v := d.tplHash[slot]
-		if v == 0 {
-			return 0, false
-		}
-		id := uint16(v - 1)
-		if tpl, ok := d.Template(id); ok && bytes.Equal(tpl, raw) {
-			return id, true
-		}
-		slot = (slot + 1) & mask
-	}
+	return tableDictLookupHash(d.tplHash, d.tplData, d.tplEnds, raw)
 }
 
 // PickFSSTID selects the pre-trained FSST entry in d that compresses a sample
@@ -356,7 +339,7 @@ func (b *TableDictBuilder) ExtendFrom(parent *TableDict, nextGeneration uint64) 
 	}
 	b.tplData = append(b.tplData, parent.tplData...)
 	b.tplEnds = append(b.tplEnds, parent.tplEnds...)
-	b.rehashTemplates(len(b.tplEnds))
+	tableDictRehash(&b.tplHash, b.tplData, b.tplEnds)
 	b.fsstData = append(b.fsstData, parent.fsstData...)
 	b.fsstEnds = append(b.fsstEnds, parent.fsstEnds...)
 	b.fsstDecs = append(b.fsstDecs, parent.fsstDecs...)
@@ -375,7 +358,7 @@ func (b *TableDictBuilder) ExtendFrom(parent *TableDict, nextGeneration uint64) 
 			prev = end
 		}
 	}
-	b.rehashFSST(len(b.fsstEnds))
+	tableDictRehash(&b.fsstHash, b.fsstData, b.fsstEnds)
 }
 
 // AddTemplate inserts raw if not already present (exact byte deduplication via
@@ -384,10 +367,8 @@ func (b *TableDictBuilder) AddTemplate(raw []byte) (uint16, error) {
 	if len(raw) > maxTableDictTemplateBytes {
 		return 0, ErrTableDictCorrupt
 	}
-	if len(b.tplEnds) > 0 {
-		if id, ok := b.lookupTemplate(raw); ok {
-			return id, nil
-		}
+	if id, ok := tableDictLookupHash(b.tplHash, b.tplData, b.tplEnds, raw); ok {
+		return id, nil
 	}
 	if len(b.tplEnds) >= MaxTableDictEntries {
 		return 0, ErrTableDictFull
@@ -395,8 +376,8 @@ func (b *TableDictBuilder) AddTemplate(raw []byte) (uint16, error) {
 	id := uint16(len(b.tplEnds))
 	b.tplData = append(b.tplData, raw...)
 	b.tplEnds = append(b.tplEnds, uint32(len(b.tplData)))
-	if !b.ensureTemplateHash(len(b.tplEnds)) {
-		b.insertTemplateHash(raw, id)
+	if !tableDictEnsureHash(&b.tplHash, b.tplData, b.tplEnds) {
+		tableDictInsertHash(b.tplHash, raw, id)
 	}
 	return id, nil
 }
@@ -431,10 +412,8 @@ func (b *TableDictBuilder) AddFSSTTable(tbl *fsstTable, sc *TableDictScratch) (u
 	}
 	raw := encodeFSSTTableCanonicalInto(sc.fsstBuf[:0], tbl)
 	sc.fsstBuf = raw
-	if len(b.fsstEnds) > 0 {
-		if id, ok := b.lookupFSST(raw); ok {
-			return id, nil
-		}
+	if id, ok := tableDictLookupHash(b.fsstHash, b.fsstData, b.fsstEnds, raw); ok {
+		return id, nil
 	}
 	if len(b.fsstEnds) >= MaxTableDictEntries {
 		return 0, ErrTableDictFull
@@ -448,8 +427,8 @@ func (b *TableDictBuilder) AddFSSTTable(tbl *fsstTable, sc *TableDictScratch) (u
 	b.fsstEnds = append(b.fsstEnds, uint32(len(b.fsstData)))
 	b.fsstDecs = append(b.fsstDecs, dec)
 	b.fsstEncs = append(b.fsstEncs, *tbl)
-	if !b.ensureFSSTHash(len(b.fsstEnds)) {
-		b.insertFSSTHash(raw, id)
+	if !tableDictEnsureHash(&b.fsstHash, b.fsstData, b.fsstEnds) {
+		tableDictInsertHash(b.fsstHash, raw, id)
 	}
 	return id, nil
 }
@@ -506,20 +485,16 @@ func appendTableDictEncoded(
 	binary.LittleEndian.PutUint32(hdr[20:24], tplSecLen)
 	binary.LittleEndian.PutUint32(hdr[24:28], fsstSecLen)
 	dst = append(dst, hdr[:]...)
-	var u32 [4]byte
-	for _, end := range tplEnds {
-		binary.LittleEndian.PutUint32(u32[:], end)
-		dst = append(dst, u32[:]...)
+	dst = appendTableDictSection(dst, tplEnds, tplData)
+	dst = appendTableDictSection(dst, fsstEnds, fsstData)
+	return binary.LittleEndian.AppendUint32(dst, PageChecksum(dst[start:]))
+}
+
+func appendTableDictSection(dst []byte, ends []uint32, data []byte) []byte {
+	for _, end := range ends {
+		dst = binary.LittleEndian.AppendUint32(dst, end)
 	}
-	dst = append(dst, tplData...)
-	for _, end := range fsstEnds {
-		binary.LittleEndian.PutUint32(u32[:], end)
-		dst = append(dst, u32[:]...)
-	}
-	dst = append(dst, fsstData...)
-	crc := PageChecksum(dst[start:])
-	binary.LittleEndian.PutUint32(u32[:], crc)
-	return append(dst, u32[:]...)
+	return append(dst, data...)
 }
 
 // Decode validates and decodes a VTD1 dictionary into dst,
@@ -572,44 +547,16 @@ func (dst *TableDict) Decode(encoded []byte, buildEncoders bool) (retErr error) 
 	if tplSecLen+fsstSecLen != uint64(len(body)) {
 		return ErrTableDictCorrupt
 	}
-	tplSec := body[:tplSecLen]
-	fsstSec := body[tplSecLen:]
-
-	tplOffBytes := uint64(tplCount) * 4
-	if tplOffBytes > uint64(len(tplSec)) {
-		return ErrTableDictCorrupt
+	var err error
+	var tplData []byte
+	dst.tplEnds, tplData, err = decodeTableDictEnds(dst.tplEnds, body[:tplSecLen], tplCount, maxTableDictTemplateBytes)
+	if err != nil {
+		return err
 	}
-	tplData := tplSec[tplOffBytes:]
-	if cap(dst.tplEnds) < tplCount {
-		dst.tplEnds = make([]uint32, tplCount)
-	} else {
-		dst.tplEnds = dst.tplEnds[:tplCount]
-	}
-	prev := uint32(0)
-	for i := range tplCount {
-		end := binary.LittleEndian.Uint32(tplSec[i*4 : i*4+4])
-		if end < prev || uint64(end) > uint64(len(tplData)) || uint64(end-prev) > maxTableDictTemplateBytes {
-			return ErrTableDictCorrupt
-		}
-		dst.tplEnds[i] = end
-		prev = end
-	}
-	if tplCount > 0 && uint64(prev) != uint64(len(tplData)) {
-		return ErrTableDictCorrupt
-	}
-	if tplCount == 0 && len(tplData) != 0 {
-		return ErrTableDictCorrupt
-	}
-
-	fsstOffBytes := uint64(fsstCount) * 4
-	if fsstOffBytes > uint64(len(fsstSec)) {
-		return ErrTableDictCorrupt
-	}
-	fsstData := fsstSec[fsstOffBytes:]
-	if cap(dst.fsstEnds) < fsstCount {
-		dst.fsstEnds = make([]uint32, fsstCount)
-	} else {
-		dst.fsstEnds = dst.fsstEnds[:fsstCount]
+	var fsstData []byte
+	dst.fsstEnds, fsstData, err = decodeTableDictEnds(dst.fsstEnds, body[tplSecLen:], fsstCount, maxTableDictFSSTEntryBytes)
+	if err != nil {
+		return err
 	}
 	if cap(dst.fsstDecs) < fsstCount {
 		dst.fsstDecs = make([]fsstDecoder, fsstCount)
@@ -625,12 +572,8 @@ func (dst *TableDict) Decode(encoded []byte, buildEncoders bool) (retErr error) 
 	} else {
 		dst.fsstEncs = dst.fsstEncs[:0]
 	}
-	prev = 0
-	for i := range fsstCount {
-		end := binary.LittleEndian.Uint32(fsstSec[i*4 : i*4+4])
-		if end < prev || uint64(end) > uint64(len(fsstData)) || uint64(end-prev) > maxTableDictFSSTEntryBytes {
-			return ErrTableDictCorrupt
-		}
+	prev := uint32(0)
+	for i, end := range dst.fsstEnds {
 		var encPtr *fsstTable
 		if buildEncoders {
 			encPtr = &dst.fsstEncs[i]
@@ -639,42 +582,46 @@ func (dst *TableDict) Decode(encoded []byte, buildEncoders bool) (retErr error) 
 		if err != nil {
 			return err
 		}
-		dst.fsstEnds[i] = end
 		dst.fsstDecs[i] = dec
 		prev = end
-	}
-	if fsstCount > 0 && uint64(prev) != uint64(len(fsstData)) {
-		return ErrTableDictCorrupt
-	}
-	if fsstCount == 0 && len(fsstData) != 0 {
-		return ErrTableDictCorrupt
 	}
 	dst.generation = generation
 	dst.tplData = tplData
 	dst.fsstData = fsstData
 	if buildEncoders && tplCount > 0 {
-		size := nextPow2(max(tplCount*2, 16))
-		if cap(dst.tplHash) < size {
-			dst.tplHash = make([]int32, size)
-		} else {
-			dst.tplHash = dst.tplHash[:size]
-			clear(dst.tplHash)
-		}
-		mask := uint64(size - 1)
-		for i := range tplCount {
-			tpl, _ := dst.Template(uint16(i))
-			slot := tableDictFNV64(tpl) & mask
-			for dst.tplHash[slot] != 0 {
-				slot = (slot + 1) & mask
-			}
-			dst.tplHash[slot] = int32(i) + 1
-		}
+		tableDictRehash(&dst.tplHash, dst.tplData, dst.tplEnds)
 		dst.keys.build(dst.tplData, dst.tplEnds)
 	} else {
 		dst.tplHash = dst.tplHash[:0]
 		dst.keys.reset()
 	}
 	return nil
+}
+
+func decodeTableDictEnds(dst []uint32, sec []byte, count int, maxEntry uint64) ([]uint32, []byte, error) {
+	offBytes := uint64(count) * 4
+	if offBytes > uint64(len(sec)) {
+		return dst, nil, ErrTableDictCorrupt
+	}
+	data := sec[offBytes:]
+	if cap(dst) < count {
+		dst = make([]uint32, count)
+	} else {
+		dst = dst[:count]
+	}
+	prev := uint32(0)
+	for i := range count {
+		end := binary.LittleEndian.Uint32(sec[i*4 : i*4+4])
+		if end < prev || uint64(end) > uint64(len(data)) || uint64(end-prev) > maxEntry {
+			return dst, nil, ErrTableDictCorrupt
+		}
+		dst[i] = end
+		prev = end
+	}
+	if uint64(prev) != uint64(len(data)) {
+		return dst, nil, ErrTableDictCorrupt
+	}
+	return dst, data, nil
 }
 
 // DecodeTableDict validates and decodes encoded into a freshly allocated
@@ -735,17 +682,13 @@ func parseFSSTTableBytes(raw []byte, enc *fsstTable) (fsstDecoder, error) {
 
 // --- Open-addressed FNV-1a dedup tables (zero allocs warm) ---
 
-func tableDictFNV64(data []byte) uint64 {
-	const (
-		offset = 14695981039346656037
-		prime  = 1099511628211
-	)
-	h := uint64(offset)
-	for _, b := range data {
-		h ^= uint64(b)
-		h *= prime
+func tableDictSliceByID(data []byte, ends []uint32, id uint16) []byte {
+	start := uint32(0)
+	if id > 0 {
+		start = ends[id-1]
 	}
-	return h
+	end := ends[id]
+	return data[start:end:end]
 }
 
 func nextPow2(n int) int {
@@ -755,122 +698,53 @@ func nextPow2(n int) int {
 	return 1 << bits.Len(uint(n-1))
 }
 
-func (b *TableDictBuilder) templateBytes(id uint16) []byte {
-	start := uint32(0)
-	if id > 0 {
-		start = b.tplEnds[id-1]
-	}
-	return b.tplData[start:b.tplEnds[id]]
-}
-
-func (b *TableDictBuilder) fsstBytes(id uint16) []byte {
-	start := uint32(0)
-	if id > 0 {
-		start = b.fsstEnds[id-1]
-	}
-	return b.fsstData[start:b.fsstEnds[id]]
-}
-
-func (b *TableDictBuilder) ensureTemplateHash(need int) bool {
-	if len(b.tplHash) == 0 || need*2 > len(b.tplHash) {
-		b.rehashTemplates(need)
+func tableDictEnsureHash(hash *[]int32, data []byte, ends []uint32) bool {
+	if len(*hash) == 0 || len(ends)*2 > len(*hash) {
+		tableDictRehash(hash, data, ends)
 		return true
 	}
 	return false
 }
 
-func (b *TableDictBuilder) rehashTemplates(need int) {
-	size := nextPow2(max(need*2, 16))
-	if cap(b.tplHash) < size {
-		b.tplHash = make([]int32, size)
+func tableDictRehash(hash *[]int32, data []byte, ends []uint32) {
+	size := nextPow2(max(len(ends)*2, 16))
+	if cap(*hash) < size {
+		*hash = make([]int32, size)
 	} else {
-		b.tplHash = b.tplHash[:size]
-		clear(b.tplHash)
+		*hash = (*hash)[:size]
+		clear(*hash)
 	}
-	for i := range b.tplEnds {
+	for i := range ends {
 		id := uint16(i)
-		b.insertTemplateHash(b.templateBytes(id), id)
+		tableDictInsertHash(*hash, tableDictSliceByID(data, ends, id), id)
 	}
 }
 
-func (b *TableDictBuilder) insertTemplateHash(raw []byte, id uint16) {
-	mask := uint64(len(b.tplHash) - 1)
-	slot := tableDictFNV64(raw) & mask
+func tableDictInsertHash(hash []int32, raw []byte, id uint16) {
+	mask := uint64(len(hash) - 1)
+	slot := cascadeFNV1a(raw) & mask
 	for {
-		if b.tplHash[slot] == 0 {
-			b.tplHash[slot] = int32(id) + 1
+		if hash[slot] == 0 {
+			hash[slot] = int32(id) + 1
 			return
 		}
 		slot = (slot + 1) & mask
 	}
 }
 
-func (b *TableDictBuilder) lookupTemplate(raw []byte) (uint16, bool) {
-	if len(b.tplHash) == 0 {
+func tableDictLookupHash(hash []int32, data []byte, ends []uint32, raw []byte) (uint16, bool) {
+	if len(hash) == 0 || len(ends) == 0 {
 		return 0, false
 	}
-	mask := uint64(len(b.tplHash) - 1)
-	slot := tableDictFNV64(raw) & mask
+	mask := uint64(len(hash) - 1)
+	slot := cascadeFNV1a(raw) & mask
 	for {
-		v := b.tplHash[slot]
+		v := hash[slot]
 		if v == 0 {
 			return 0, false
 		}
 		id := uint16(v - 1)
-		if bytes.Equal(b.templateBytes(id), raw) {
-			return id, true
-		}
-		slot = (slot + 1) & mask
-	}
-}
-
-func (b *TableDictBuilder) ensureFSSTHash(need int) bool {
-	if len(b.fsstHash) == 0 || need*2 > len(b.fsstHash) {
-		b.rehashFSST(need)
-		return true
-	}
-	return false
-}
-
-func (b *TableDictBuilder) rehashFSST(need int) {
-	size := nextPow2(max(need*2, 16))
-	if cap(b.fsstHash) < size {
-		b.fsstHash = make([]int32, size)
-	} else {
-		b.fsstHash = b.fsstHash[:size]
-		clear(b.fsstHash)
-	}
-	for i := range b.fsstEnds {
-		id := uint16(i)
-		b.insertFSSTHash(b.fsstBytes(id), id)
-	}
-}
-
-func (b *TableDictBuilder) insertFSSTHash(raw []byte, id uint16) {
-	mask := uint64(len(b.fsstHash) - 1)
-	slot := tableDictFNV64(raw) & mask
-	for {
-		if b.fsstHash[slot] == 0 {
-			b.fsstHash[slot] = int32(id) + 1
-			return
-		}
-		slot = (slot + 1) & mask
-	}
-}
-
-func (b *TableDictBuilder) lookupFSST(raw []byte) (uint16, bool) {
-	if len(b.fsstHash) == 0 {
-		return 0, false
-	}
-	mask := uint64(len(b.fsstHash) - 1)
-	slot := tableDictFNV64(raw) & mask
-	for {
-		v := b.fsstHash[slot]
-		if v == 0 {
-			return 0, false
-		}
-		id := uint16(v - 1)
-		if bytes.Equal(b.fsstBytes(id), raw) {
+		if int(id) < len(ends) && bytes.Equal(tableDictSliceByID(data, ends, id), raw) {
 			return id, true
 		}
 		slot = (slot + 1) & mask

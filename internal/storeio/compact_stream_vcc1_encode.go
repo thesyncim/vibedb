@@ -191,11 +191,9 @@ func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
 	return true
 }
 
+// vccCrossDeltaPackedBytes delegates to vccPackedBytes (kept for callers outside this file).
 func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
-	if bw == 0 || rows == 0 {
-		return 0
-	}
-	return int((uint64(rows)*uint64(bw) + 7) >> 3)
+	return vccPackedBytes(rows, bw)
 }
 
 // tryEncodeCompactCrossDelta searches prior candidate base holes and returns the
@@ -337,7 +335,7 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 			u = 0
 		}
 		if bestBW != 0 && u != 0 {
-			writeCompactBits(packed, i*int(bestBW), int(bestBW), u)
+			compactPutBits(packed, i*int(bestBW), int(bestBW), u)
 		}
 	}
 	if excAt != bestExcCount {
@@ -348,22 +346,6 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 		count: n,
 		data:  s.deltaBuf[:bestBytes],
 	}, true
-}
-
-// writeCompactBits writes w (1..64) low bits of val starting at bitPos in dst.
-func writeCompactBits(dst []byte, bitPos, w int, val uint64) {
-	rem := w
-	at := bitPos
-	for rem > 0 {
-		byteIdx := at >> 3
-		bitOff := at & 7
-		take := min(8-bitOff, rem)
-		mask := uint8((1<<uint(take) - 1) << uint(bitOff))
-		dst[byteIdx] = (dst[byteIdx] &^ mask) | uint8((val<<uint(bitOff))&uint64(mask))
-		val >>= uint(take)
-		at += take
-		rem -= take
-	}
 }
 
 // tryEncodeCompactCrossFD checks prior dictionary holes in the same shape and

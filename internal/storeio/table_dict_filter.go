@@ -22,11 +22,7 @@ type FSSTFilterScratch struct {
 
 func (sc *FSSTFilterScratch) resetFirstOK(dec *fsstDecoder, firstByte byte) {
 	clear(sc.firstOK[:])
-	for code := range dec.symCnt {
-		if byte(dec.syms[code]) == firstByte {
-			sc.firstOK[code>>6] |= uint64(1) << (uint(code) & 63)
-		}
-	}
+	sc.orFirstOK(dec, firstByte)
 }
 
 func (sc *FSSTFilterScratch) orFirstOK(dec *fsstDecoder, firstByte byte) {
@@ -35,6 +31,17 @@ func (sc *FSSTFilterScratch) orFirstOK(dec *fsstDecoder, firstByte byte) {
 			sc.firstOK[code>>6] |= uint64(1) << (uint(code) & 63)
 		}
 	}
+}
+
+func (sc *FSSTFilterScratch) firstByteOK(code byte) bool {
+	return code == fsstEscapeCode || sc.firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0
+}
+
+func fsstSymMatches(sym uint64, target []byte, l int) bool {
+	if len(target) >= 8 {
+		return (sym^binary.LittleEndian.Uint64(target))&fsstMask(uint8(l)) == 0
+	}
+	return sym == loadUpTo8(target[:l])
 }
 
 // matchEqual compares row's decoded bytes directly against needle in
@@ -60,14 +67,8 @@ func (dec *fsstDecoder) matchEqual(src, needle []byte) bool {
 			return false
 		}
 		sym := dec.syms[code]
-		if pos+8 <= nLen {
-			if (sym^binary.LittleEndian.Uint64(needle[pos:]))&fsstMask(uint8(l)) != 0 {
-				return false
-			}
-		} else {
-			if sym != loadUpTo8(needle[pos:pos+l]) {
-				return false
-			}
+		if !fsstSymMatches(sym, needle[pos:], l) {
+			return false
 		}
 		pos += l
 		p++
@@ -96,11 +97,7 @@ func (dec *fsstDecoder) matchPrefix(src, prefix []byte) bool {
 		sym := dec.syms[code]
 		rem := pLen - pos
 		if l <= rem {
-			if rem >= 8 {
-				if (sym^binary.LittleEndian.Uint64(prefix[pos:]))&fsstMask(uint8(l)) != 0 {
-					return false
-				}
-			} else if sym != loadUpTo8(prefix[pos:pos+l]) {
+			if !fsstSymMatches(sym, prefix[pos:], l) {
 				return false
 			}
 			pos += l
@@ -210,16 +207,13 @@ func (c *TableDictFSSTColumn) scanEqual(
 
 	// Sound non-canonical VFD1 fallback: first-byte symbol bitmap + zero-buffer match.
 	sc.resetFirstOK(c.dec, needle[0])
-	firstOK := &sc.firstOK
 	minComp := (len(needle) + fsstMaxSymLen - 1) / fsstMaxSymLen
 	if collect && c.idx.lenWidth == 1 && minComp <= 0xFF {
 		minB := uint8(minComp)
 		c.forEachBlockLenMask(
 			func(lens []byte) uint32 { return fsstBlockLenGeMaskImpl(lens, minB) },
 			func(row int, src []byte) {
-				code := src[0]
-				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-					c.dec.matchEqual(src, needle) {
+				if sc.firstByteOK(src[0]) && c.dec.matchEqual(src, needle) {
 					record(row)
 				}
 			},
@@ -235,11 +229,7 @@ func (c *TableDictFSSTColumn) scanEqual(
 			continue
 		}
 		src := c.data[s:e]
-		code := src[0]
-		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
-			continue
-		}
-		if c.dec.matchEqual(src, needle) {
+		if sc.firstByteOK(src[0]) && c.dec.matchEqual(src, needle) {
 			record(r)
 		}
 	}
@@ -284,16 +274,13 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 		sc = &local
 	}
 	sc.resetFirstOK(c.dec, prefix[0])
-	firstOK := &sc.firstOK
 	minComp := (len(prefix) + fsstMaxSymLen - 1) / fsstMaxSymLen
 	if c.idx.lenWidth == 1 && minComp <= 0xFF {
 		minB := uint8(minComp)
 		c.forEachBlockLenMask(
 			func(lens []byte) uint32 { return fsstBlockLenGeMaskImpl(lens, minB) },
 			func(row int, src []byte) {
-				code := src[0]
-				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-					c.dec.matchPrefix(src, prefix) {
+				if sc.firstByteOK(src[0]) && c.dec.matchPrefix(src, prefix) {
 					dst = append(dst, uint32(row))
 				}
 			},
@@ -309,11 +296,7 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 			continue
 		}
 		src := c.data[s:e]
-		code := src[0]
-		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
-			continue
-		}
-		if c.dec.matchPrefix(src, prefix) {
+		if sc.firstByteOK(src[0]) && c.dec.matchPrefix(src, prefix) {
 			dst = append(dst, uint32(r))
 		}
 	}
@@ -445,7 +428,6 @@ func (c *TableDictFSSTColumn) FilterInInto(
 		}
 		sc.orFirstOK(c.dec, nd[0])
 	}
-	firstOK := &sc.firstOK
 	for r := range c.rows {
 		s, e, err := c.idx.rowSpan(r, len(c.data))
 		if err != nil {
@@ -458,8 +440,7 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			continue
 		}
 		src := c.data[s:e]
-		code := src[0]
-		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
+		if !sc.firstByteOK(src[0]) {
 			continue
 		}
 		for _, nd := range needles {

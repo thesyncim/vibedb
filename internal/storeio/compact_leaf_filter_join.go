@@ -38,10 +38,7 @@ type SplitBlockBloom64 struct {
 
 // SplitBlockHashUint64 returns a well-mixed deterministic 64-bit hash for x.
 func SplitBlockHashUint64(x uint64) uint64 {
-	x += 0x9e3779b97f4a7c15
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
-	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
-	return x ^ (x >> 31)
+	return cascadeMix64(x)
 }
 
 // SplitBlockHashBytes returns a fast deterministic 64-bit hash for b.

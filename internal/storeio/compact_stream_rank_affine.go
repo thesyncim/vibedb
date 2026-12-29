@@ -275,20 +275,10 @@ func (v *CompactPrimaryStripeView) rankAffineShapeOrdered(stream compactStreamVi
 	if !stream.rankAffineIsNumber() || !validUnifiedIntegerOrder(op) {
 		return 0, false
 	}
-	predicate := func(rank int) bool {
-		value, _ := stream.rankAffineInteger(rank)
-		switch op {
-		case UnifiedIntegerLess:
-			return value < needle
-		case UnifiedIntegerLessEqual:
-			return value <= needle
-		case UnifiedIntegerGreater:
-			return value > needle
-		default:
-			return value >= needle
-		}
-	}
-	first, last := predicate(0), predicate(v.rows-1)
+	firstVal := int64(binary.LittleEndian.Uint64(stream.data[2:]))
+	step := int64(binary.LittleEndian.Uint64(stream.data[10:]))
+	first := prefixIntegerOrderedMatch(firstVal, step, 0, needle, op)
+	last := prefixIntegerOrderedMatch(firstVal, step, v.rows-1, needle, op)
 	total := v.countShapeBefore(shape, v.rows)
 	if first == last {
 		if first {
@@ -299,7 +289,7 @@ func (v *CompactPrimaryStripeView) rankAffineShapeOrdered(stream compactStreamVi
 	lo, hi := 0, v.rows
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if predicate(mid) == first {
+		if prefixIntegerOrderedMatch(firstVal, step, mid, needle, op) == first {
 			lo = mid + 1
 		} else {
 			hi = mid
