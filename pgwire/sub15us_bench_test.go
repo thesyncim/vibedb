@@ -188,10 +188,6 @@ func setupSub15usServer(tb testing.TB, opts Options) (string, func()) {
 		tb.Fatalf("commit: %v", err)
 	}
 	_ = sess.Close()
-	if _, err := db.RefreshTableVRS1("items"); err != nil {
-		_ = db.Close()
-		tb.Fatalf("RefreshTableVRS1: %v", err)
-	}
 
 	opts.Auth = Trust()
 	srv, err := NewServer(db, opts)

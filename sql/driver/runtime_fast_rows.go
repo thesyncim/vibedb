@@ -4,8 +4,6 @@ import (
 	sqldriver "database/sql/driver"
 
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibemem/memlife"
@@ -122,163 +120,6 @@ func (p *Prepared) finishFastResult(op *preparedCall, dst *Cursor, fr *fastQuery
 	return nil
 }
 
-func (p *Prepared) finishFastJoinRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
-	fr := fastQueryResultPool.Get()
-	jr := src.(*vrs1JoinRows)
-	cur, err := jr.materializeIntoResult(fr)
-	jr.releaseToPool()
-	return p.finishFastResult(op, dst, fr, cur, err)
-}
-
-func materializeVRS1AggIntoResult[A any](
-	fr *fastQueryResult,
-	numCols int,
-	groupKind durable.TypedColumnKind,
-	aggOutputs []A,
-	aggOf func(*A) (sqlast.AggKind, durable.TypedColumnKind),
-	numAggOutputs int,
-	groupOrder []int,
-	cur, end int,
-	groupKeys []vrs1GroupKey,
-	groupAggs []vrs1AggAcc,
-	groupTextArena []byte,
-	aggTextArena []byte,
-	fastSumMode bool,
-	groupHits []int64,
-	fastCounts []int64,
-	fastSums []int64,
-) (query.Cursor, error) {
-	numRows := end - cur
-	cols := fr.res.Columns
-	for outRow := range numRows {
-		gi := groupOrder[cur+outRow]
-		base := gi * numAggOutputs
-		for i := range numCols {
-			if i >= numAggOutputs {
-				cols[i].Cells[outRow] = query.NullCell()
-				continue
-			}
-			agg, colKind := aggOf(&aggOutputs[i])
-			if agg == sqlast.AggNone {
-				k := &groupKeys[gi]
-				if k.isNull {
-					cols[i].Cells[outRow] = query.NullCell()
-					continue
-				}
-				switch groupKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					cols[i].Cells[outRow] = query.Int64Cell(k.i64)
-				case durable.TypedColFloat64:
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(k.f64)
-				case durable.TypedColBool:
-					cols[i].Cells[outRow] = query.BoolCell(k.bol)
-				case durable.TypedColText:
-					cell, err := fr.appendTextCell(groupTextArena[k.tOff : k.tOff+k.tLen])
-					if err != nil {
-						return query.Cursor{}, err
-					}
-					cols[i].Cells[outRow] = cell
-				default:
-					cols[i].Cells[outRow] = query.NullCell()
-				}
-				continue
-			}
-			if fastSumMode {
-				if agg == sqlast.AggCount {
-					cols[i].Cells[outRow] = query.Int64Cell(groupHits[gi])
-					continue
-				}
-				cnt := fastCounts[gi]
-				if cnt == 0 {
-					cols[i].Cells[outRow] = query.NullCell()
-					continue
-				}
-				if agg == sqlast.AggSum {
-					cols[i].Cells[outRow] = query.Int64Cell(fastSums[gi])
-				} else {
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(float64(fastSums[gi]) / float64(cnt))
-				}
-				continue
-			}
-			acc := &groupAggs[base+i]
-			if agg == sqlast.AggCount {
-				cols[i].Cells[outRow] = query.Int64Cell(acc.count)
-				continue
-			}
-			if !acc.hasVal {
-				cols[i].Cells[outRow] = query.NullCell()
-				continue
-			}
-			switch agg {
-			case sqlast.AggSum:
-				if colKind == durable.TypedColInt64 || colKind == durable.TypedColTimestamp {
-					cols[i].Cells[outRow] = query.Int64Cell(acc.sumI64)
-				} else {
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64)
-				}
-			case sqlast.AggAvg:
-				if colKind == durable.TypedColInt64 || colKind == durable.TypedColTimestamp {
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(float64(acc.sumI64) / float64(acc.count))
-				} else {
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64 / float64(acc.count))
-				}
-			case sqlast.AggMin:
-				switch colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					cols[i].Cells[outRow] = query.Int64Cell(acc.minI64)
-				case durable.TypedColFloat64:
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.minF64)
-				case durable.TypedColBool:
-					cols[i].Cells[outRow] = query.BoolCell(acc.minBol)
-				case durable.TypedColText:
-					cell, err := fr.appendTextCell(aggTextArena[acc.minOff : acc.minOff+acc.minLen])
-					if err != nil {
-						return query.Cursor{}, err
-					}
-					cols[i].Cells[outRow] = cell
-				default:
-					cols[i].Cells[outRow] = query.NullCell()
-				}
-			case sqlast.AggMax:
-				switch colKind {
-				case durable.TypedColInt64, durable.TypedColTimestamp:
-					cols[i].Cells[outRow] = query.Int64Cell(acc.maxI64)
-				case durable.TypedColFloat64:
-					cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.maxF64)
-				case durable.TypedColBool:
-					cols[i].Cells[outRow] = query.BoolCell(acc.maxBol)
-				case durable.TypedColText:
-					cell, err := fr.appendTextCell(aggTextArena[acc.maxOff : acc.maxOff+acc.maxLen])
-					if err != nil {
-						return query.Cursor{}, err
-					}
-					cols[i].Cells[outRow] = cell
-				default:
-					cols[i].Cells[outRow] = query.NullCell()
-				}
-			}
-		}
-	}
-	return query.NewResultCursor(&fr.res)
-}
-
-func (r *vrs1JoinRows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, error) {
-	headers := r.plan.outHeaders
-	if r.closed || r.cur >= r.end {
-		fr.reset(headers, 0)
-		return query.NewResultCursor(&fr.res)
-	}
-	fr.reset(headers, r.end-r.cur)
-	keys, keyArena := r.groupKeysAndArena()
-	return materializeVRS1AggIntoResult(
-		fr, len(headers), r.plan.groupKind, r.plan.aggOutputs,
-		func(ao *vrs1JoinAggOutput) (sqlast.AggKind, durable.TypedColumnKind) { return ao.agg, ao.colKind },
-		r.numAggOutputs, r.groupOrder, r.cur, r.end,
-		keys, r.groupAggs, keyArena, r.aggTextArena,
-		r.fastSumMode, r.groupHits, r.fastCounts, r.fastSums,
-	)
-}
-
 func (p *Prepared) finishComplexRouterRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
 	fr := fastQueryResultPool.Get()
 	cr := src.(*complexRouterRows)
@@ -287,20 +128,12 @@ func (p *Prepared) finishComplexRouterRows(op *preparedCall, dst *Cursor, src sq
 	return p.finishFastResult(op, dst, fr, cur, err)
 }
 
-func (p *Prepared) finishFastRows(op *preparedCall, dst *Cursor, src sqldriver.Rows, isVRS1 bool) error {
+func (p *Prepared) finishFastRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
 	fr := fastQueryResultPool.Get()
-	var cur query.Cursor
-	var err error
-	if isVRS1 {
-		vr := src.(*vrs1Rows)
-		cur, err = vr.materializeIntoResult(fr)
-		vr.releaseToPool()
-	} else {
-		pr := src.(*pgftsCountRows)
-		cols := pr.cols
-		val := pr.val
-		_ = pr.Close()
-		cur, err = fr.setSingleInt64(cols, val)
-	}
+	pr := src.(*pgftsCountRows)
+	cols := pr.cols
+	val := pr.val
+	_ = pr.Close()
+	cur, err := fr.setSingleInt64(cols, val)
 	return p.finishFastResult(op, dst, fr, cur, err)
 }

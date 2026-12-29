@@ -570,7 +570,7 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 	}
 	s.statements.set("cnt", cntStmt)
 
-	// Prime VRS1 caches.
+	// Prime direct-read caches.
 	rngWire := buildFusedBES("rng", nil, [][]byte{[]byte("10"), []byte("73")}, nil)
 	rngBodyLen := int(binary.BigEndian.Uint32(rngWire[1:5]))
 	rngBody := rngWire[5 : 1+rngBodyLen]
@@ -581,7 +581,7 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 	txBuf := make([]byte, 0, reactorScratchSize)
 	out, ok := s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0], false)
 	if !ok {
-		// One standard execution warms VRS1 cache; then inline must hit.
+		// One standard execution warms direct-read cache; then inline must hit.
 		var cur BackendRows
 		if qerr := rngStmt.runtime.QueryInto(context.Background(), []any{int64(10), int64(73)}, &cur); qerr != nil {
 			t.Fatal(qerr)

@@ -173,7 +173,7 @@ func TestPipelineBatchMaxMessageBytesMatchesBodyBound(t *testing.T) {
 }
 
 func TestFlushFusedReadBurstEndsCancelableOnPipelineWait(t *testing.T) {
-	_, srv := setupVRS1DirectDB(t, 16)
+	_, srv := setupDirectDB(t, 16)
 	s, conn := newFusedTestSession(t, srv, true)
 
 	// Queue a complete Sync message in the reader buffer so pipelineWait is true.

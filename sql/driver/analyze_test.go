@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -80,7 +79,7 @@ func TestAnalyzeVCS1HLLAccuracyVsLegacy128(t *testing.T) {
 	}
 }
 
-func TestAnalyzeVCS1HistMCVCorrAndVRS1Parity(t *testing.T) {
+func TestAnalyzeVCS1HistMCVCorr(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "analyze_vcs1.vdb")
 	dbHandle, err := Open(path)
@@ -136,12 +135,8 @@ func TestAnalyzeVCS1HistMCVCorrAndVRS1Parity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pass 1: JSON scan fallback (no VRS1 attached yet).
+	// Analyze via JSON scan path.
 	exec(`ANALYZE items`)
-	jsonStats, err := sess.TableStats(ctx, "items")
-	if err != nil {
-		t.Fatal(err)
-	}
 	jsonView, ok, err := sess.TableVCS1Stats(ctx, "items")
 	if err != nil || !ok {
 		t.Fatalf("JSON TableVCS1Stats: ok=%v err=%v", ok, err)
@@ -159,57 +154,8 @@ func TestAnalyzeVCS1HistMCVCorrAndVRS1Parity(t *testing.T) {
 		t.Fatal("expected OpenVCS1Into to reject corrupted VCS1 blob")
 	}
 
-	// Pass 2: Attach live TableVRS1Index and run zero-JSON fast path.
-	vrs1Idx, err := dbHandle.RefreshTableVRS1("items")
-	if err != nil || vrs1Idx == nil {
-		t.Fatalf("RefreshTableVRS1: idx=%v err=%v", vrs1Idx, err)
-	}
-	exec(`ANALYZE items`)
-	vrs1Stats, err := sess.TableStats(ctx, "items")
-	if err != nil {
-		t.Fatal(err)
-	}
-	vrs1View, ok, err := sess.TableVCS1Stats(ctx, "items")
-	if err != nil || !ok {
-		t.Fatalf("VRS1 TableVCS1Stats: ok=%v err=%v", ok, err)
-	}
-
-	// Strict parity between JSON fallback and VRS1 zero-JSON fast path.
-	if jsonStats.RowCount != vrs1Stats.RowCount || len(jsonStats.Columns) != len(vrs1Stats.Columns) {
-		t.Fatalf("TableStats shape mismatch: json=%+v vrs1=%+v", jsonStats, vrs1Stats)
-	}
-	for i := range jsonStats.Columns {
-		jc, vc := jsonStats.Columns[i], vrs1Stats.Columns[i]
-		if jc != vc {
-			t.Fatalf("col %d mismatch: json=%+v vrs1=%+v", i, jc, vc)
-		}
-	}
-	if jsonView.ColCount != vrs1View.ColCount || jsonView.CorrCount != vrs1View.CorrCount || jsonView.RowCount != vrs1View.RowCount {
-		t.Fatalf("VCS1 header mismatch: json=(%d,%d,%d) vrs1=(%d,%d,%d)",
-			jsonView.ColCount, jsonView.CorrCount, jsonView.RowCount,
-			vrs1View.ColCount, vrs1View.CorrCount, vrs1View.RowCount)
-	}
-	for i := 0; i < jsonView.ColCount; i++ {
-		jc, vc := jsonView.ColumnAt(i), vrs1View.ColumnAt(i)
-		if jc.ColID != vc.ColID || jc.Kind != vc.Kind || jc.Flags != vc.Flags ||
-			jc.NonNullCount != vc.NonNullCount || jc.NullCount != vc.NullCount ||
-			jc.NDV != vc.NDV || jc.MinVal != vc.MinVal || jc.MaxVal != vc.MaxVal ||
-			jc.AvgWidth != vc.AvgWidth || jc.BucketCount != vc.BucketCount ||
-			jc.MCVCount != vc.MCVCount ||
-			!bytes.Equal(jc.HLL, vc.HLL) ||
-			!bytes.Equal(jc.HistRaw, vc.HistRaw) ||
-			!bytes.Equal(jc.MCVRaw, vc.MCVRaw) {
-			t.Fatalf("VCS1 column %d mismatch between JSON and VRS1 paths", i)
-		}
-	}
-	for i := 0; i < jsonView.CorrCount; i++ {
-		if jsonView.CorrAt(i) != vrs1View.CorrAt(i) {
-			t.Fatalf("VCS1 corr %d mismatch: json=%+v vrs1=%+v", i, jsonView.CorrAt(i), vrs1View.CorrAt(i))
-		}
-	}
-
 	// Verify semantic richness of VCS1 output (columns sorted: active=0, id=1, region=2, score=3, val=4).
-	regionCol, ok := vrs1View.LookupColumn(2)
+	regionCol, ok := jsonView.LookupColumn(2)
 	if !ok || regionCol.MCVCount == 0 {
 		t.Fatalf("region MCV missing: ok=%v col=%+v", ok, regionCol)
 	}
@@ -222,7 +168,7 @@ func TestAnalyzeVCS1HistMCVCorrAndVRS1Parity(t *testing.T) {
 		t.Fatalf("region hot-us eq fraction = %.4f, want 0.60", eqHot)
 	}
 
-	idCol, ok := vrs1View.LookupColumn(1)
+	idCol, ok := jsonView.LookupColumn(1)
 	if !ok || idCol.BucketCount != storeio.VCS1MaxBuckets {
 		t.Fatalf("id histogram buckets = %d, want %d", idCol.BucketCount, storeio.VCS1MaxBuckets)
 	}
@@ -235,11 +181,11 @@ func TestAnalyzeVCS1HistMCVCorrAndVRS1Parity(t *testing.T) {
 	}
 
 	// Verify id <-> val correlation (CorrMilli == 1000, VCD1 + VFD1) and id -> region FD (FDABMilli == 1000).
-	idValCorr, ok := vrs1View.LookupCorr(1, 4)
+	idValCorr, ok := jsonView.LookupCorr(1, 4)
 	if !ok || idValCorr.CorrMilli != 1000 || idValCorr.Flags&storeio.VCS1CorrFlagVCD1 == 0 {
 		t.Fatalf("id<->val corr = (%+v, %v), want CorrMilli=1000 + VCD1", idValCorr, ok)
 	}
-	idRegionCorr, ok := vrs1View.LookupCorr(1, 2)
+	idRegionCorr, ok := jsonView.LookupCorr(1, 2)
 	if !ok || idRegionCorr.FDABMilli != 1000 || idRegionCorr.Flags&storeio.VCS1CorrFlagVFD1 == 0 {
 		t.Fatalf("id->region corr = (%+v, %v), want FDABMilli=1000 + VFD1", idRegionCorr, ok)
 	}
@@ -284,7 +230,7 @@ func TestAnalyzeVCS1EdgeCases(t *testing.T) {
 		t.Fatalf("empty_t VCS1 = (rows=%d cols=%d ok=%v err=%v)", v.RowCount, v.ColCount, ok, err)
 	}
 
-	// 2. All-NULL column (both JSON and VRS1)
+	// 2. All-NULL column
 	exec(`CREATE TABLE nulls_t (id INTEGER PRIMARY KEY, note TEXT)`)
 	exec(`INSERT INTO nulls_t VALUES (1, NULL), (2, NULL), (3, NULL)`)
 	exec(`ANALYZE nulls_t`)
@@ -292,18 +238,8 @@ func TestAnalyzeVCS1EdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbHandle.RefreshTableVRS1("nulls_t"); err != nil {
-		t.Fatal(err)
-	}
-	exec(`ANALYZE nulls_t`)
-	stVRS1, err := sess.TableStats(ctx, "nulls_t")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range stJSON.Columns {
-		if stJSON.Columns[i] != stVRS1.Columns[i] {
-			t.Fatalf("nulls_t col %d mismatch: json=%+v vrs1=%+v", i, stJSON.Columns[i], stVRS1.Columns[i])
-		}
+	if stJSON.RowCount != 3 || len(stJSON.Columns) != 2 || stJSON.Columns[1].NullCount != 3 {
+		t.Fatalf("nulls_t unexpected stats: %+v", stJSON)
 	}
 
 	// 3. Mixed JSON column types + int->float promotion + nested object
@@ -324,7 +260,7 @@ func TestAnalyzeVCS1EdgeCases(t *testing.T) {
 	}
 }
 
-func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
+func BenchmarkAnalyzeJSON(b *testing.B) {
 	ctx := context.Background()
 	const rows = 10000
 	regions := []string{"us-east", "us-west", "eu-central", "ap-south"}
@@ -374,16 +310,6 @@ func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
 		}
 	})
 
-	if _, err := dbHandle.RefreshTableVRS1("metrics"); err != nil {
-		b.Fatal(err)
-	}
-	b.Run("vrs1_zero_json_10k", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			execSess(`ANALYZE metrics`)
-		}
-	})
-
 	// Measure pure stats computation (excluding catalog fsync).
 	metaCopy := dbHandle.connector.db.tables.get("metrics").meta.clone()
 	tbl := dbHandle.connector.db.tables.get("metrics").collection
@@ -392,22 +318,10 @@ func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer snap.Close()
-	vrs1Idx := tbl.AttachedVRS1ForSnapshot(snap)
-	if vrs1Idx == nil {
-		b.Fatal("expected live VRS1 index")
-	}
 	b.Run("compute_only_json_10k", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, nil); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("compute_only_vrs1_10k", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, vrs1Idx); err != nil {
+			if _, _, err := computeTableStats(ctx, metaCopy, snap); err != nil {
 				b.Fatal(err)
 			}
 		}

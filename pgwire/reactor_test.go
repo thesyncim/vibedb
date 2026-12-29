@@ -164,9 +164,6 @@ func setupReactorTestDB(tb testing.TB) (*sqldriver.Database, *Server) {
 		tb.Fatalf("commit: %v", err)
 	}
 	_ = sess.Close()
-	if _, err := db.RefreshTableVRS1("items"); err != nil {
-		tb.Fatalf("RefreshTableVRS1: %v", err)
-	}
 	srv, err := NewServer(db, Options{Auth: Trust(), DefaultTypedResults: true})
 	if err != nil {
 		tb.Fatalf("NewServer: %v", err)
@@ -206,7 +203,7 @@ func TestReactorTCPUnixPipelinedAndWorkerFallback(t *testing.T) {
 			pgTrustHandshake(t, conn)
 			parseTestStmt(t, conn, "pt", `SELECT id, val FROM items WHERE id = $1`)
 
-			// Single fused point SELECT (primes VRS1 cache on first call, hits reactor inline on second).
+			// Single fused point SELECT (primes direct-read cache on first call, hits reactor inline on second).
 			single := buildFusedBES("pt", nil, [][]byte{[]byte("42")}, nil)
 			var rbuf [4096]byte
 			for range 2 {
@@ -282,7 +279,7 @@ func TestReactorInlineZeroAllocsWarm(t *testing.T) {
 	body = append(body, "42"...)
 	body = binary.BigEndian.AppendUint16(body, 0)
 
-	// Prime VRS1 cache once through the normal fused path.
+	// Prime direct-read cache once through the normal fused path.
 	_ = runSessionBytes(t, s, conn, buildFusedBES("pt", nil, [][]byte{[]byte("42")}, nil))
 	dst := make([]byte, 0, 256)
 	var ok bool

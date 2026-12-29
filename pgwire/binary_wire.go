@@ -517,7 +517,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		return werr == nil
 	}
 
-	// Select: try direct path first (warms VRS1 cache on first call).
+	// Select: try direct path first.
 	fmts := binaryFormatSlice[:]
 	if flags&binFlagBinaryResult == 0 {
 		fmts = textFormatSlice[:]
@@ -548,7 +548,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		}
 	}
 
-	// General cursor fallback (also primes VRS1 cache on first execution).
+	// General cursor fallback.
 	var args [2]any
 	for i := range nParams {
 		args[i] = params[i]

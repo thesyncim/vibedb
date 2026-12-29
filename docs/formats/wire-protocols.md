@@ -7,7 +7,7 @@ every supported wire mode: the PostgreSQL v3 frontend/backend protocol
 (including TLS, SCRAM-SHA-256, simple and extended query state machines,
 pipelining, cancellation, and error/notice fields), `PGCOPY` binary and text/CSV
 `COPY` framing, the compact `VDB1` binary wire protocol, direct
-columnar-to-`DataRow` writers (`CWPT`, `CSBA`, `CSB2`, `VRS1`), the optional
+columnar-to-`DataRow` writers (`CWPT`, `CSBA`, `CSB2`, direct PGv3), the optional
 `_vibedb_wire` negotiated extension (`pgv3` pipeline), and a concise summary of the native
 `VD` SQL TCP wire protocol (version 1). For protocol selection guidance, see
 [Choose a protocol](../reference/protocols.md). For the full native `VD`
@@ -29,7 +29,7 @@ frame's endianness.
 | `VDB1` compact binary wire | `"VDB1\x00\x01\x00\x00"` (`56 44 42 31 00 01 00 00`) | Big-endian | **Live-wired** via `peekBinaryWireMagic` in `pgwire/session.go` and `pgwire/reactor.go` (`Trust` only, no `RequireTLS`); benchmark caller in `bench/pgcompare/workload.go` |
 | `CWPT` passthrough writer | `"CWPT"` (`0x43 0x57 0x50 0x54`) | Little-endian | **Live-wired** via `BackendRows.SetCWPTStream` (called from `gateway/pgwire_query.go`) |
 | `CSBA` adaptive envelope + `CSB2` | `"CSBA"` (`0x43 0x53 0x42 0x41`) wrapping `"CSB2"` (`0x43 0x53 0x42 0x32`) | Little-endian | **Live-wired** inside `BackendRows.SetCWPTStream` / `CWPTDataRowWriter.beginCSBA` |
-| `VRS1` direct PGv3 writer | In-memory `VRS1` stripe -> PGv3 `'D'` | Big-endian output | **Live-wired** via `BackendDirectPGv3Writer` (`*postgresStatement` in `gateway/pgwire_direct.go`) |
+| Direct PGv3 writer | Eligible idle SELECT -> PGv3 `'D'` | Big-endian output | **Live-wired** via `BackendDirectPGv3Writer` (`*postgresStatement` in `gateway/pgwire_direct.go`, `WriteMemoryDirectPGv3`) |
 | `ColwireDataRowWriter` | Internal `colwire.Decoder` -> PGv3 `'D'` | Big-endian output | **Live-wired** in `pgwire/row_encoder.go` and `pgwire/backend.go` |
 | `BlitBinaryDataRowsInto` | Columnar stripes -> PGv3 `'D'` | Big-endian output | Helper in `pgwire/binary_blit.go`; called by `pgwire/pipeline_batch.go` and `pgwire/row_encoder.go` |
 | Native SQL TCP wire v1 (`VD`) | `"VD\x01"` (`0x56 0x44 0x01`) | Little-endian (`CancelJob` u64 BE) | **Live-wired** via `ServeRemote` in `remote_wire.go` (see [native-wire.md](../reference/native-wire.md)) |
@@ -699,15 +699,15 @@ Inner `CSB2` frame (`streamBatchHeaderBytes = 16` B, `dirEntryLen = 5` B):
   UUID (binary 16 B / direct text 36 B), IPv4 (LUT text), UTC timestamps
   (`pgEpochDays`), and `ALP1` decimal FOR directly without string round-trips.
 
-### `VRS1` direct PGv3 writer (**live-wired**)
+### Direct PGv3 writer (**live-wired**)
 
-Implemented in [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go)
+Implemented in [`pgwire/direct_pgv3.go`](../../pgwire/direct_pgv3.go)
 (`tryExecuteDirectPGv3`). Invoked from `executeRuntimeQuery` when `limit == 0`,
 `kind == KindSelect`, `len(directColOIDs) > 0`, `SessionIdle`, and the runtime
 statement implements `BackendDirectPGv3Writer` (satisfied by
-`*postgresStatement` in [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go)).
-Flushes via a pooled `directPGv3Flusher` using `writeRaw`. For the `VRS1`
-stripe layout itself, see [Storage leaves](storage-leaves.md).
+`*postgresStatement` in [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go)
+and in-memory/temp preparations in `sql/driver/direct_wire.go`).
+Flushes via a pooled `directPGv3Flusher` using `writeRaw`.
 
 ### `BlitBinaryDataRowsInto` and `ColwireDataRowWriter`
 
@@ -793,6 +793,6 @@ error status codes (`1..26`, `255`), see
 | `VDB1` compact native binary wire | [`pgwire/binary_wire.go`](../../pgwire/binary_wire.go) (`binaryWireMagic`, `binaryStartup`, `binaryLoop`, `tryBinaryExecInline`, `tryBinaryDMLInline`, `BinaryClient`, `DialBinary`), [`pgwire/session.go`](../../pgwire/session.go) (`serve`), [`pgwire/reactor.go`](../../pgwire/reactor.go) |
 | `CWPT` passthrough & pushdown framing | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) (`PassthroughDecoder`, `AppendPassthroughBatch`), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go), [`pgwire/cwpt_direct.go`](../../internal/pgwirecluster/cwpt_direct.go) (`CWPTDataRowWriter`), [`pgwire/backend.go`](../../pgwire/backend.go) (`BackendRows.SetCWPTStream`), [`gateway/pgwire_query.go`](../../gateway/pgwire_query.go) |
 | `CSBA`, `CSB2`, `CSD1`, `CSW1` | [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) (`IsCSBA`, `ParseCSBAFrame`, `csbaStreamState`), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go) (`CSB2DataRowWriter`), [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`), [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`) |
-| `VRS1` direct PGv3 writer | [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
+| Direct PGv3 writer | [`pgwire/direct_pgv3.go`](../../pgwire/direct_pgv3.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
 | Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../internal/pgwirecluster/colwire_direct.go) (`ColwireDataRowWriter`) |
 | Native SQL TCP wire v1 (`VD`) | [`remote_wire.go`](../../remote_wire.go) (`packet`, `remoteErrors`), [`remote.go`](../../remote.go), [`docs/reference/native-wire.md`](../reference/native-wire.md) |

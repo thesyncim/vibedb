@@ -46,9 +46,6 @@ func setupReactorUpgradeDB(tb testing.TB, opts Options) (*sqldriver.Database, *S
 		tb.Fatalf("commit: %v", err)
 	}
 	_ = sess.Close()
-	if _, err := db.RefreshTableVRS1("items"); err != nil {
-		tb.Fatalf("RefreshTableVRS1: %v", err)
-	}
 	srv, err := NewServer(db, opts)
 	if err != nil {
 		tb.Fatalf("NewServer: %v", err)

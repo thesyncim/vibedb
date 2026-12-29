@@ -80,7 +80,7 @@ step "struct-density guard"
 # 6. Zero-alloc hot-path guards.
 step "zero-alloc hot-path guards"
 "${GO_BIN}" test -count=1 -run '^TestEmbeddedRecompileZeroAlloc$' .
-"${GO_BIN}" test -count=1 -run '^(TestLateMatToPGWireZeroAllocs|TestResultWireAllocations|TestVRS1DirectWireZeroAllocsAndStats)$' ./pgwire
+"${GO_BIN}" test -count=1 -run '^(TestLateMatToPGWireZeroAllocs|TestResultWireAllocations)$' ./pgwire
 
 elapsed="$(( $(date +%s) - started_at ))"
 echo "fast-gate passed in ${elapsed}s"

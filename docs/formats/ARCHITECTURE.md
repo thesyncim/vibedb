@@ -47,7 +47,7 @@ distinct packages:
 +----------------------------------------------------------------------+
 | Storage, Codecs, WAL & Derived Indexes                               |
 | Pages/WAL: SJPAGE00, SJINL000, VJOURNAL, VRED, VJW1, MVB1, VSP1      |
-| Leaves:    VCS1 (stripe), VCSB, VRS1/VRT1/TVR1, VXP1                 |
+| Leaves:    VCS1 (stripe), VCSB, VRS1/VRT1, VXP1                      |
 | Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFD1/VFC1/VCD1/VDF1,           |
 |            internal/codec (CTR1, XCR1, UCT1, FRL1, HXP1, AFM1, GSH1) |
 | Indexes:   VLI2, LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,        |

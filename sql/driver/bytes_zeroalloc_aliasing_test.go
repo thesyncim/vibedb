@@ -4,13 +4,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/pgfts"
 )
@@ -239,52 +236,6 @@ func TestByteSliceNoAliasingUniquePostimages(t *testing.T) {
 	}
 }
 
-// TestByteSliceNoAliasingVRS1DeltaTextPred verifies VRS1 delta text comparisons
-// using byteview.String reflect live buffer mutations cleanly without aliasing.
-func TestByteSliceNoAliasingVRS1DeltaTextPred(t *testing.T) {
-	buf := []byte("bravo")
-	delta := &durable.VRS1DeltaOverlay{
-		RowCount: 1,
-		Texts:    [][][]byte{{buf}},
-	}
-	bpEq := vrs1BoundPred{
-		col:      0,
-		kind:     durable.TypedColText,
-		exprKind: sqlast.ExprCompare,
-		op:       sqlast.OpEq,
-		s1:       "bravo",
-	}
-	bpLt := vrs1BoundPred{
-		col:      0,
-		kind:     durable.TypedColText,
-		exprKind: sqlast.ExprCompare,
-		op:       sqlast.OpLt,
-		s1:       "charlie",
-	}
-	bpBetween := vrs1BoundPred{
-		col:      0,
-		kind:     durable.TypedColText,
-		exprKind: sqlast.ExprBetween,
-		s1:       "alpha",
-		s2:       "delta",
-	}
-	bpIn := vrs1BoundPred{
-		col:      0,
-		kind:     durable.TypedColText,
-		exprKind: sqlast.ExprIn,
-		sList:    []string{"alpha", "bravo", "zulu"},
-	}
-	if !bpEq.evalDeltaValue(delta, 0) || !bpLt.evalDeltaValue(delta, 0) ||
-		!bpBetween.evalDeltaValue(delta, 0) || !bpIn.evalDeltaValue(delta, 0) {
-		t.Fatalf("expected all delta text predicates to match 'bravo'")
-	}
-	copy(buf, "omega")
-	if bpEq.evalDeltaValue(delta, 0) || bpLt.evalDeltaValue(delta, 0) ||
-		bpBetween.evalDeltaValue(delta, 0) || bpIn.evalDeltaValue(delta, 0) {
-		t.Fatalf("expected all delta text predicates to stop matching after buffer overwrite to 'omega'")
-	}
-}
-
 // --- Microbenchmarks for converted paths ---
 
 func BenchmarkByteZeroAllocWideSeenKeys(b *testing.B) {
@@ -412,63 +363,6 @@ func BenchmarkByteZeroAllocPGFTSKeyMap(b *testing.B) {
 			}
 		}
 		_ = sink
-	})
-}
-
-func BenchmarkByteZeroAllocVRS1DeltaTextPred(b *testing.B) {
-	const rows = 512
-	texts := make([][]byte, rows)
-	for i := range rows {
-		texts[i] = []byte("region-" + strconv.Itoa(i%16))
-	}
-	delta := &durable.VRS1DeltaOverlay{
-		RowCount: rows,
-		Texts:    [][][]byte{texts},
-	}
-	bp := vrs1BoundPred{
-		col:      0,
-		kind:     durable.TypedColText,
-		exprKind: sqlast.ExprBetween,
-		s1:       "region-2",
-		s2:       "region-8",
-	}
-	b.Run("eval_func_byteview", func(b *testing.B) {
-		b.ReportAllocs()
-		hits := 0
-		for b.Loop() {
-			for r := range rows {
-				if bp.evalDeltaValue(delta, r) {
-					hits++
-				}
-			}
-		}
-		_ = hits
-	})
-	b.Run("inline_byteview_string", func(b *testing.B) {
-		b.ReportAllocs()
-		hits := 0
-		for b.Loop() {
-			for r := range rows {
-				raw := byteview.String(delta.Texts[0][r])
-				if raw >= bp.s1 && raw <= bp.s2 {
-					hits++
-				}
-			}
-		}
-		_ = hits
-	})
-	b.Run("inline_string_conv", func(b *testing.B) {
-		b.ReportAllocs()
-		hits := 0
-		for b.Loop() {
-			for r := range rows {
-				raw := delta.Texts[0][r]
-				if string(raw) >= bp.s1 && string(raw) <= bp.s2 {
-					hits++
-				}
-			}
-		}
-		_ = hits
 	})
 }
 

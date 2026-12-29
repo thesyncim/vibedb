@@ -20,7 +20,7 @@ checksums.
 | Chapter | Specification | Scope |
 | --- | --- | --- |
 | Overview | [Format and protocol architecture](ARCHITECTURE.md) | Live layering at `fbc9715d1`, resolved magic collisions, invariants, and consolidation plan |
-| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VRS1`/`VRT1`/`TVR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VST1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
+| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VRS1`/`VRT1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VST1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
 | Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, and crash/torn-tail recovery framing |
 | Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
 | Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
@@ -72,7 +72,6 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VDF1` | `0x31464456` | FD dictionary fold inside `TVC1` (Go symbols retain `VFD1*` names) | LE; trailing 4 B CRC32C | Live | [`vdf1/vdf1.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.2/vdf1/vdf1.go), [`internal/storeio/vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go) |
 | `VRS1` | `0x31535256` | Fixed-schema compact typed columnar stripe | LE; trailing 4 B CRC32C | Live | [`internal/storeio/compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go), [`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go) |
 | `VRT1` | `0x31545256` | Fixed-schema single-row typed tuple | LE; enclosing page | Live | [`store/durable/store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) |
-| `TVR1` | `0x31525654` | Snapshot-pinned durable `VRS1` table envelope | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) |
 | `VCS1` | `0x31534356` | Compact primary leaf stripe | LE; enclosing page | Live | [`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go) |
 | `VST1` | `0x31545356` | Table/column optimizer stats block inside `VSB1` (Go symbols retain `VCS1*` names) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`vibecodec/vcs1`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go) |
 | `VCSB` | `0x42534356` | Columnar primary leaf / stripe codec | LE; enclosing page / stripe | Live | [`internal/storeio/columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go), [`internal/columnbatch/stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) |

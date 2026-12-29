@@ -652,10 +652,9 @@ func (session *embeddedSession) PrepareWithParameterTypes(
 }
 
 // BackendDirectPGv3Writer is an optional interface implemented by
-// BackendStatement values whose eligible columnar plans (such as VRS1) can
-// emit standard PostgreSQL v3 DataRow ('D') frames straight into a
-// caller-owned wire buffer, bypassing query.Cell materialization and cursor
-// iteration entirely.
+// BackendStatement values whose eligible columnar plans can emit standard
+// PostgreSQL v3 DataRow ('D') frames straight into a caller-owned wire buffer,
+// bypassing query.Cell materialization and cursor iteration entirely.
 type BackendDirectPGv3Writer interface {
 	WriteDirectPGv3(
 		ctx context.Context,

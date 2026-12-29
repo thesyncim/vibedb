@@ -134,7 +134,7 @@ func (a *computedArgs) arithmetic(e *sqlast.ScalarExpr, params [2]int64, paramCo
 			return 0, false, false
 		}
 		big = t == sqlast.SQLTypeInt8
-		n, ok = extractVRS1Int64OperandRaw(e.Value, params, paramCount)
+		n, ok = extractInt64OperandRaw(e.Value, params, paramCount)
 	case e.Kind == sqlast.ScalarBinary:
 		x, xBig, xOK := a.arithmetic(e.Left, params, paramCount)
 		y, yBig, yOK := a.arithmetic(e.Right, params, paramCount)

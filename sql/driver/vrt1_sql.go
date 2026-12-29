@@ -3,7 +3,9 @@ package driver
 import (
 	"errors"
 	"slices"
+	"strings"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -16,6 +18,66 @@ import (
 // fixed-schema non-columnar SQL table. Tables with JSON/JSONB, OBJECT/ARRAY,
 // NUMERIC/DECIMAL/MONEY, nested paths, or mixed union types cleanly return
 // (nil, false) and remain on the JSON storage path.
+const typedTupleRequiredCaps = TableCapHasSchema | TableCapNotMatView | TableCapPopulated
+
+func (meta *tableMeta) compileTypedColumnSchema(strictFloat bool) (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
+	if meta == nil || !meta.tableCaps().Has(typedTupleRequiredCaps) ||
+		len(meta.PrimaryKeys) > 1 || meta.Schema == nil || len(meta.Schema.Fields) > durable.MaxTypedTupleColumns {
+		return nil, -1, nil, false
+	}
+	specs := make([]durable.TypedColumnSpec, 0, len(meta.Schema.Fields))
+	names = make([]string, 0, len(meta.Schema.Fields))
+	pkCol = -1
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		name := strings.TrimPrefix(f.Path, "/")
+		if name == "" || strings.Contains(name, "/") || strings.Contains(name, "~") || f.ExactNumeric {
+			return nil, -1, nil, false
+		}
+		var fold foldBuffer
+		sqlTypeUpper := fold.upper(strings.TrimSpace(f.SQLType))
+		if sqlTypeUpper == "JSON" || sqlTypeUpper == "JSONB" {
+			return nil, -1, nil, false
+		}
+		mask := store.SchemaType(f.Types) &^ store.SchemaNull
+		var kind durable.TypedColumnKind
+		switch mask {
+		case store.SchemaInteger:
+			kind = durable.TypedColInt64
+		case store.SchemaNumber, store.SchemaNumber | store.SchemaInteger:
+			if strictFloat {
+				switch sqlTypeUpper {
+				case "FLOAT", "FLOAT4", "FLOAT8", "REAL", "DOUBLE", "DOUBLE PRECISION":
+				default:
+					// Bare SQL NUMBER holds arbitrary/exact >2^53 integers; stay on JSON.
+					return nil, -1, nil, false
+				}
+			}
+			kind = durable.TypedColFloat64
+		case store.SchemaBool:
+			kind = durable.TypedColBool
+		case store.SchemaString:
+			kind = durable.TypedColText
+		default:
+			if sqlTypeUpper == "TSVECTOR" {
+				kind = durable.TypedColText
+			} else {
+				return nil, -1, nil, false
+			}
+		}
+		if meta.PrimaryKey != "" && f.Path == meta.PrimaryKey && kind == durable.TypedColInt64 {
+			pkCol = i
+		}
+		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind, NotNull: f.Required})
+		names = append(names, name)
+	}
+	compiled, err := durable.CompileTypedTupleSchema(specs)
+	if err != nil {
+		return nil, -1, nil, false
+	}
+	return compiled, pkCol, names, true
+}
+
 func (meta *tableMeta) compileSQLTypedTupleSchema() (*durable.TypedTupleSchema, bool) {
 	schema, _, _, ok := meta.compileTypedColumnSchema(true)
 	return schema, ok

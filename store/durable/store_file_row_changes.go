@@ -131,14 +131,10 @@ func (c *Table) logRowChange(deleting bool, generation uint64, key, value []byte
 	}
 }
 
-// dropRowChanges ends a log that no longer describes c, and with it the copy
-// that follows it.
+// dropRowChanges ends a log that no longer describes c.
 func (c *Table) dropRowChanges(log *rowChangeLog) {
 	c.rowChanges.CompareAndSwap(log, nil)
 	log.breakOff()
-	if idx := c.attachedVRS1.Load(); idx != nil && idx.builder != nil && idx.builder.log == log {
-		c.attachedVRS1.CompareAndSwap(idx, nil)
-	}
 }
 
 // logBatchRowChanges is logRowChange for the staged batch.

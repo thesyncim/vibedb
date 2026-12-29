@@ -189,7 +189,7 @@ func TestBinaryWireZeroAllocsWarm(t *testing.T) {
 	for i := range ids {
 		ids[i] = int64(1 + i)
 	}
-	// Warm both server VRS1 cache and client buffers.
+	// Warm both server direct-read cache and client buffers.
 	for range 3 {
 		if _, dst, err = bc.ExecInt64(sid, 42, dst[:0]); err != nil {
 			t.Fatal(err)
@@ -235,7 +235,7 @@ func TestBinaryWireZeroAllocsWarm(t *testing.T) {
 	binary.BigEndian.PutUint16(req[2:4], 1)
 	binary.BigEndian.PutUint32(req[4:8], 0)
 	binary.BigEndian.PutUint64(req[8:16], 42)
-	// Warm VRS1 cache once through worker path.
+	// Warm direct-read cache once through worker path.
 	conn.in.Reset(req[1:])
 	_ = s.execBinaryWorker(st, binFlagBinaryResult, [2]int64{42}, 1)
 	tx := make([]byte, 0, 256)
