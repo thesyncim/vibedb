@@ -1,11 +1,11 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"math"
-	"strconv"
 
-	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibeexpr/sqldecimal"
 )
 
 func (r *statementScalar) evalMathFunc(
@@ -182,139 +182,28 @@ func (r *statementScalar) evalMathFunc(
 }
 
 func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
-	roundOp := math.Trunc
-	if doRound {
-		roundOp = math.Round
-	}
-	sc := math.Trunc(scale)
-	if sc == 0 {
-		return roundOp(n), nil
-	}
-	absSc := math.Abs(sc)
-	pow := math.Pow(10, absSc)
-	if absSc < float64(len(pow10Exact)) {
-		pow = pow10Exact[int(absSc)]
-	}
-	if math.IsInf(pow, 0) {
-		if sc < 0 {
-			return 0, nil
+	res, err := sqldecimal.RoundOrTruncScale(n, scale, doRound)
+	if err != nil {
+		if errors.Is(err, sqldecimal.ErrNumericRange) {
+			return 0, ErrScalarNumericRange
 		}
-		return n, nil
-	}
-	var res float64
-	if sc < 0 {
-		res = roundOp(n/pow) * pow
-	} else {
-		scaled := n * pow
-		if math.IsInf(scaled, 0) {
-			return n, nil
-		}
-		res = roundOp(scaled) / pow
-	}
-	if math.IsNaN(res) || math.IsInf(res, 0) {
-		return 0, ErrScalarNumericRange
+		return 0, err
 	}
 	return res, nil
 }
 
 func parseLeadingSign(raw []byte) (int, bool, bool) {
-	if len(raw) == 0 {
-		return 0, false, false
-	}
-	i, neg := 0, false
-	switch raw[0] {
-	case '-':
-		neg, i = true, 1
-	case '+':
-		i = 1
-	}
-	return i, neg, i < len(raw)
+	return sqldecimal.ParseLeadingSign(raw)
 }
 
 func parseASCIIInt64(raw []byte) (int64, bool) {
-	i, neg, ok := parseLeadingSign(raw)
-	if !ok {
-		return 0, false
-	}
-	const maxPos = uint64(math.MaxInt64)
-	limit := maxPos
-	if neg {
-		limit = maxPos + 1
-	}
-	var acc uint64
-	for ; i < len(raw); i++ {
-		d := raw[i] - '0'
-		if d > 9 || acc > (limit-uint64(d))/10 {
-			return 0, false
-		}
-		acc = acc*10 + uint64(d)
-	}
-	if neg {
-		return int64(-acc), true
-	}
-	return int64(acc), true
+	return sqldecimal.ParseASCIIInt64(raw)
 }
 
 func parseASCIIInt(s string) (int, bool) {
-	n, ok := parseASCIIInt64(byteview.Bytes(s))
-	if !ok || n < math.MinInt || n > math.MaxInt {
-		return 0, false
-	}
-	return int(n), true
-}
-
-var pow10Exact = [23]float64{
-	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-	1e20, 1e21, 1e22,
+	return sqldecimal.ParseASCIIInt(s)
 }
 
 func parseScalarFloat64(raw []byte) (float64, bool) {
-	i, neg, ok := parseLeadingSign(raw)
-	if !ok {
-		return 0, false
-	}
-	const maxExactMant = uint64(1) << 53
-	var mant uint64
-	fracDigits := 0
-	seenDot := false
-	digits := 0
-	fast := true
-	for ; i < len(raw); i++ {
-		c := raw[i]
-		d := c - '0'
-		if d <= 9 {
-			digits++
-			if seenDot {
-				fracDigits++
-			}
-			if mant > (maxExactMant-uint64(d))/10 {
-				fast = false
-				break
-			}
-			mant = mant*10 + uint64(d)
-			continue
-		}
-		if c == '.' && !seenDot {
-			seenDot = true
-			continue
-		}
-		fast = false
-		break
-	}
-	if fast && digits > 0 && fracDigits < len(pow10Exact) {
-		f := float64(mant)
-		if fracDigits != 0 {
-			f /= pow10Exact[fracDigits]
-		}
-		if neg {
-			f = -f
-		}
-		return f, true
-	}
-	f, err := strconv.ParseFloat(byteview.String(raw), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	return f, true
+	return sqldecimal.ParseScalarFloat64(raw)
 }

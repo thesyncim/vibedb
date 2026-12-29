@@ -4,137 +4,22 @@ import (
 	"math"
 	"regexp"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibeexpr/sqlregex"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (cr *compiledPGRegexp) count(src string, cancel *CancelFlag) (int64, error) {
-	re := cr.re
-	if !cr.hasLeftAnchor {
-		if prefix, complete := re.LiteralPrefix(); complete {
-			if prefix == "" {
-				return int64(runeCountFast(src) + 1), nil
-			}
-			return int64(strings.Count(src, prefix)), nil
-		}
-		var count int64
-		pos := 0
-		prevMatchEnd := -1
-		iter := 0
-		for pos <= len(src) {
-			if err := cancel.checkpoint(iter); err != nil {
-				return 0, err
-			}
-			iter++
-			loc := re.FindStringIndex(src[pos:])
-			if loc == nil {
-				break
-			}
-			m0 := pos + loc[0]
-			m1 := pos + loc[1]
-			accept := true
-			if m1 == pos {
-				if m0 == prevMatchEnd {
-					accept = false
-				}
-				if pos < len(src) {
-					_, width := utf8.DecodeRuneInString(src[pos:])
-					pos += width
-				} else {
-					pos = len(src) + 1
-				}
-			} else {
-				pos = m1
-			}
-			prevMatchEnd = m1
-			if accept {
-				count++
-			}
-		}
-		return count, nil
+	var checkCancel func(int) error
+	if cancel != nil {
+		checkCancel = cancel.checkpoint
 	}
-	if cr.beginTextOnly {
-		if re.MatchString(src) {
-			return 1, nil
-		}
-		return 0, nil
-	}
-	return int64(len(re.FindAllStringIndex(src, -1))), nil
-}
-
-func extractRegexpExpandName(str string) (name string, num int, rest string, ok bool) {
-	if str == "" {
-		return "", 0, "", false
-	}
-	brace := false
-	if str[0] == '{' {
-		brace = true
-		str = str[1:]
-	}
-	i := 0
-	for i < len(str) {
-		r, size := utf8.DecodeRuneInString(str[i:])
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
-			break
-		}
-		i += size
-	}
-	if i == 0 {
-		return "", 0, "", false
-	}
-	name = str[:i]
-	if brace {
-		if i >= len(str) || str[i] != '}' {
-			return "", 0, "", false
-		}
-		i++
-	}
-	num = 0
-	for j := 0; j < len(name); j++ {
-		if name[j] < '0' || name[j] > '9' || num >= 1e8 {
-			num = -1
-			break
-		}
-		num = num*10 + int(name[j]) - '0'
-	}
-	if name[0] == '0' && len(name) > 1 {
-		num = -1
-	}
-	return name, num, str[i:], true
+	return sqlregex.CountMatches(cr.re, cr.hasLeftAnchor, cr.beginTextOnly, src, checkCancel)
 }
 
 func regexpExpandLen(re *regexp.Regexp, template string, match []int) int64 {
-	var total int64
-	for len(template) > 0 {
-		before, after, ok := strings.Cut(template, "$")
-		if !ok {
-			total = saturatedBytes(total, int64(len(template)))
-			break
-		}
-		total = saturatedBytes(total, int64(len(before)))
-		template = after
-		if template != "" && template[0] == '$' {
-			total = saturatedBytes(total, 1)
-			template = template[1:]
-			continue
-		}
-		name, num, rest, ok := extractRegexpExpandName(template)
-		if !ok {
-			total = saturatedBytes(total, 1)
-			continue
-		}
-		template = rest
-		if num >= 0 {
-			if 2*num+1 < len(match) && match[2*num] >= 0 {
-				total = saturatedBytes(total, int64(match[2*num+1]-match[2*num]))
-			}
-		} else if idx := re.SubexpIndex(name); idx >= 0 && 2*idx+1 < len(match) && match[2*idx] >= 0 {
-			total = saturatedBytes(total, int64(match[2*idx+1]-match[2*idx]))
-		}
-	}
-	return total
+	return sqlregex.ExpandLen(re, template, match)
 }
 
 func appendRegexpReplace(

@@ -44,20 +44,20 @@ func TestPikeVMMatchesStdRegexp(t *testing.T) {
 		src := []byte(tc.src)
 
 		// 1) Match parity
-		gotMatch := re.match(src, &ps)
-		wantMatch := re.stdRe.Match(src)
+		gotMatch := re.Match(src, &ps)
+		wantMatch := re.StdRegexp().Match(src)
 		if gotMatch != wantMatch {
 			t.Fatalf("match(%q, %q, %q) = %v, stdlib = %v", tc.pattern, tc.flags, tc.src, gotMatch, wantMatch)
 		}
 
 		// 2) First submatch indices parity
-		gotFound := re.findSubmatch(src, 0, &ps, true)
-		wantIdx := re.stdRe.FindSubmatchIndex(src)
+		gotFound := re.FindSubmatch(src, 0, &ps, true)
+		wantIdx := re.StdRegexp().FindSubmatchIndex(src)
 		if gotFound != (wantIdx != nil) {
 			t.Fatalf("findSubmatch(%q, %q) found=%v, stdlib=%v", tc.pattern, tc.src, gotFound, wantIdx)
 		}
 		if gotFound {
-			gotCaps := ps.bestCap[:re.numCap]
+			gotCaps := ps.BestCap()[:re.NumCap()]
 			if len(gotCaps) != len(wantIdx) {
 				t.Fatalf("cap len mismatch: got %v, want %v", gotCaps, wantIdx)
 			}
@@ -70,17 +70,17 @@ func TestPikeVMMatchesStdRegexp(t *testing.T) {
 		}
 
 		// 3) Replacement parity (translating PG \1..\9 / \& -> Go ${1}..${9} / ${0})
-		dst, err = re.appendReplacePG(dst[:0], src, []byte(tc.repl), &ps)
+		dst, err = re.AppendReplacePG(dst[:0], src, []byte(tc.repl), &ps)
 		if err != nil {
 			t.Fatalf("appendReplacePG(%q, %q): %v", tc.pattern, tc.src, err)
 		}
 		goRepl := pgReplToGoRepl(tc.repl)
 		var wantRepl string
-		if re.global {
-			wantRepl = re.stdRe.ReplaceAllString(tc.src, goRepl)
+		if re.Global() {
+			wantRepl = re.StdRegexp().ReplaceAllString(tc.src, goRepl)
 		} else {
-			if loc := re.stdRe.FindStringSubmatchIndex(tc.src); loc != nil {
-				expanded := re.stdRe.ExpandString(nil, goRepl, tc.src, loc)
+			if loc := re.StdRegexp().FindStringSubmatchIndex(tc.src); loc != nil {
+				expanded := re.StdRegexp().ExpandString(nil, goRepl, tc.src, loc)
 				wantRepl = tc.src[:loc[0]] + string(expanded) + tc.src[loc[1]:]
 			} else {
 				wantRepl = tc.src
@@ -94,7 +94,7 @@ func TestPikeVMMatchesStdRegexp(t *testing.T) {
 
 	// Verify stdRe is populated on compiledRegex.
 	re, err := compilePGRegex(`^[0-9]+$`, "", false)
-	if err != nil || re.stdRe == nil || !re.stdRe.MatchString("12345") {
+	if err != nil || re.StdRegexp() == nil || !re.StdRegexp().MatchString("12345") {
 		t.Fatalf("cached *regexp.Regexp check failed: %v", err)
 	}
 	_ = regexp.MustCompile

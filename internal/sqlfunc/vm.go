@@ -13,15 +13,16 @@ import (
 // An EvalScratch is NOT safe for concurrent use by multiple goroutines; each
 // worker goroutine should hold its own EvalScratch.
 type EvalScratch struct {
-	arena     []byte
-	stack     []Value
-	locals    []Value
-	regex     pikeScratch
-	extLookup ExtLookupFunc
-	blockCtx  context.Context
-	mutation  MutationExecutor
-	loopIters int
-	depth     int
+	arena       []byte
+	stack       []Value
+	locals      []Value
+	regex       pikeScratch
+	regexMaxCap int
+	extLookup   ExtLookupFunc
+	blockCtx    context.Context
+	mutation    MutationExecutor
+	loopIters   int
+	depth       int
 }
 
 // NewEvalScratch allocates a pre-sized EvalScratch suitable for immediate
@@ -184,21 +185,24 @@ func (s *EvalScratch) runRegex(re *compiledRegex, srcVal Value, replVal *Value, 
 		return NullValue(), err
 	}
 	start := len(s.arena)
+	if re.NumCap() > s.regexMaxCap {
+		s.regexMaxCap = re.NumCap()
+	}
 	if replace {
 		repl, err := requireTextBytes(*replVal, s)
 		if err != nil {
 			return NullValue(), err
 		}
-		s.arena, err = re.appendReplacePG(s.arena, src, repl, &s.regex)
+		s.arena, err = re.AppendReplacePG(s.arena, src, repl, &s.regex)
 		if err != nil {
-			return NullValue(), err
+			return NullValue(), mapSQLRegexErr(err)
 		}
 		return TextValue(s.arena[start:]), nil
 	}
 	var matched bool
-	s.arena, matched, err = re.appendMatchJSON(s.arena, src, &s.regex)
+	s.arena, matched, err = re.AppendMatchJSON(s.arena, src, &s.regex)
 	if err != nil {
-		return NullValue(), err
+		return NullValue(), mapSQLRegexErr(err)
 	}
 	if !matched {
 		return NullValue(), nil
@@ -646,7 +650,10 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				retErr = err
 				goto fail
 			}
-			m := re.match(src, &s.regex)
+			if re.NumCap() > s.regexMaxCap {
+				s.regexMaxCap = re.NumCap()
+			}
+			m := re.Match(src, &s.regex)
 			if negate {
 				m = !m
 			}
