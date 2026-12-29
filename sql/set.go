@@ -315,9 +315,7 @@ func (s *setExpressionParser) errHere(message string) error {
 	return s.owner.errAt(s.tok.pos, message)
 }
 
-func (s *setExpressionParser) parseQuery(
-	context *setParseContext,
-) (*SetExpr, *SetTail, error) {
+func (s *setExpressionParser) parseQuery(context *setParseContext) (*SetExpr, *SetTail, error) {
 	root, err := s.parseUnionExcept(context)
 	if err != nil {
 		return nil, nil, err
@@ -342,9 +340,7 @@ func (s *setExpressionParser) parseQuery(
 	return root, tail, nil
 }
 
-func (s *setExpressionParser) parseUnionExcept(
-	context *setParseContext,
-) (*SetExpr, error) {
+func (s *setExpressionParser) parseUnionExcept(context *setParseContext) (*SetExpr, error) {
 	left, err := s.parseIntersect(context)
 	if err != nil {
 		return nil, err
@@ -367,9 +363,7 @@ func (s *setExpressionParser) parseUnionExcept(
 	return left, nil
 }
 
-func (s *setExpressionParser) parseIntersect(
-	context *setParseContext,
-) (*SetExpr, error) {
+func (s *setExpressionParser) parseIntersect(context *setParseContext) (*SetExpr, error) {
 	left, err := s.parsePrimary(context)
 	if err != nil {
 		return nil, err
@@ -391,9 +385,7 @@ func (s *setExpressionParser) parseIntersect(
 	return left, nil
 }
 
-func (s *setExpressionParser) parsePrimary(
-	context *setParseContext,
-) (*SetExpr, error) {
+func (s *setExpressionParser) parsePrimary(context *setParseContext) (*SetExpr, error) {
 	if s.depth >= maxSetExpressionDepth {
 		return nil, s.owner.errfAt(
 			s.tok.pos, "set-expression nesting exceeds %d levels", maxSetExpressionDepth,
@@ -604,52 +596,46 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 		paren = true
 		s.advance()
 	}
-	parsed := false
+	parsed := true
 	switch s.tok.kind {
+	case tokMinus, tokPlus:
+		neg := s.tok.kind == tokMinus
+		s.advance()
+		if s.tok.kind != tokNumber {
+			parsed = false
+			break
+		}
+		text := s.tok.text
+		if neg {
+			text = "-" + text
+		}
+		value.Operand = Operand{Kind: OperandNumber, Text: s.owner.internString(text), Pos: pos}
 	case tokNumber:
-		value.Operand = Operand{
-			Kind: OperandNumber, Text: s.owner.internString(s.tok.text), Pos: pos,
-		}
-		s.advance()
-		parsed = true
+		value.Operand = Operand{Kind: OperandNumber, Text: s.owner.internString(s.tok.text), Pos: pos}
 	case tokString:
-		value.Operand = Operand{
-			Kind: OperandString, Text: s.owner.internToken(s.tok), Pos: pos,
-		}
-		s.advance()
-		parsed = true
+		value.Operand = Operand{Kind: OperandString, Text: s.owner.internToken(s.tok), Pos: pos}
 	case tokParam:
 		if s.params >= maxParams {
-			return SetValue{}, s.owner.errfAt(
-				pos, "a statement may hold at most %d placeholders", maxParams,
-			)
+			return SetValue{}, s.owner.errfAt(pos, "a statement may hold at most %d placeholders", maxParams)
 		}
-		value.Operand = Operand{
-			Kind: OperandParam, Ordinal: s.params, Pos: pos,
-		}
+		value.Operand = Operand{Kind: OperandParam, Ordinal: s.params, Pos: pos}
 		s.params++
-		s.advance()
-		parsed = true
 	case tokIdent:
 		switch s.tok.kw {
-		case kwTrue:
-			value.Operand = Operand{Kind: OperandBool, Bool: true, Pos: pos}
-			s.advance()
-			parsed = true
-		case kwFalse:
-			value.Operand = Operand{Kind: OperandBool, Pos: pos}
-			s.advance()
-			parsed = true
+		case kwTrue, kwFalse:
+			value.Operand = Operand{Kind: OperandBool, Bool: s.tok.kw == kwTrue, Pos: pos}
 		case kwNull:
 			value.Null = true
-			s.advance()
-			parsed = true
 		case kwDefault:
 			return SetValue{}, newFeatureNotSupportedError(
 				s.owner.lx.src, pos,
 				"DEFAULT is not defined for a schemaless VALUES operand; write an explicit scalar or NULL",
 			)
+		default:
+			parsed = false
 		}
+	default:
+		parsed = false
 	}
 	if !parsed {
 		return SetValue{}, newFeatureNotSupportedError(
@@ -657,6 +643,7 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 			"VALUES set operands accept scalar literals, NULL, and placeholders; use a SELECT operand for expressions",
 		)
 	}
+	s.advance()
 	if paren {
 		if s.tok.kind != tokRParen {
 			return SetValue{}, s.errHere("expected ')' after parenthesized VALUES scalar")
@@ -665,13 +652,21 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 	}
 	if s.tok.kind == tokDoubleColon {
 		s.advance()
-		if s.tok.kind != tokIdent {
+		if s.tok.kind == tokIdent && equalFoldASCII(s.tok.text, "pg_catalog") {
+			peek := s.lx
+			if peek.next().kind == tokDot {
+				s.advance()
+				s.advance()
+			}
+		}
+		if s.tok.kind != tokIdent && !(s.tok.kind == tokQuotedIdent && s.tok.text == "char") {
 			return SetValue{}, newFeatureNotSupportedError(
 				s.owner.lx.src, s.tok.pos,
 				"unsupported cast target in VALUES operand",
 			)
 		}
 		typeName := s.tok.text
+		quotedChar := s.tok.kind == tokQuotedIdent
 		target, ok := scalarCastTargetOf(typeName)
 		if !ok {
 			return SetValue{}, newFeatureNotSupportedError(
@@ -680,15 +675,16 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 			)
 		}
 		hint := castTargetHint(target, typeName)
+		if quotedChar {
+			hint = ScalarCastHintQChar
+		}
 		s.advance()
 		value.Operand.Type = CastType(target, hint)
 	}
 	return value, nil
 }
 
-func (s *setExpressionParser) valuesFirst(
-	pos, base, params, columns int,
-) *SelectStmt {
+func (s *setExpressionParser) valuesFirst(pos, base, params, columns int) *SelectStmt {
 	first := s.state.firsts.one()
 	columnRun := s.state.columns.allocDirty(columns)
 	for column := 0; column < columns; column++ {

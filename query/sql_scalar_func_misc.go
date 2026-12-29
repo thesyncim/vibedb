@@ -27,6 +27,41 @@ func (r *statementScalar) settingsProvider() SessionSettingProvider {
 	return r.extState.settings
 }
 
+func arenaCopyString(arena *[]byte, s string) (statementScalarValue, error) {
+	start := len(*arena)
+	*arena = append(*arena, s...)
+	return arenaStringValue(arena, start), nil
+}
+
+func requireStringPair(name string, a, b statementScalarValue) (string, string, error) {
+	s1, err := requireStringArg(name, a)
+	if err != nil {
+		return "", "", err
+	}
+	s2, err := requireStringArg(name, b)
+	if err != nil {
+		return "", "", err
+	}
+	return s1, s2, nil
+}
+
+func settingResult(arena *[]byte, outVal string, outValid bool, err error) (statementScalarValue, error) {
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	if !outValid {
+		return nullScalarValue(), nil
+	}
+	return arenaCopyString(arena, outVal)
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if s != "" {
+		return s
+	}
+	return fallback
+}
+
 func (r *statementScalar) requireSeqCatalog(name string) error {
 	if r.sequences == nil {
 		return fmt.Errorf("%w: %s requires an active database sequence catalog", ErrScalarType, name)
@@ -34,14 +69,7 @@ func (r *statementScalar) requireSeqCatalog(name string) error {
 	return nil
 }
 
-func (r *statementScalar) evalMiscNonStrictFunc(
-	name string,
-	argIdx []int32,
-	argc int,
-	arena *[]byte,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-) (statementScalarValue, error) {
+func (r *statementScalar) evalMiscNonStrictFunc(name string, argIdx []int32, argc int, arena *[]byte, intermediate *intermediateBudget, intermediateCharge *int64) (statementScalarValue, error) {
 	switch name {
 	case "gen_random_uuid":
 		if extMgr := r.extManager(); extMgr != nil && extMgr.IsEnabled("pgcrypto") {
@@ -109,11 +137,9 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		}
 		isCalled := true
 		if argc == 3 {
-			b, err := requireBoolArg(name, r.values[argIdx[2]])
-			if err != nil {
+			if isCalled, err = requireBoolArg(name, r.values[argIdx[2]]); err != nil {
 				return statementScalarValue{}, err
 			}
-			isCalled = b
 		}
 		if err := r.requireSeqCatalog(name); err != nil {
 			return statementScalarValue{}, err
@@ -155,20 +181,10 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 			if !valValid {
 				return nullScalarValue(), nil
 			}
-			start := len(*arena)
-			*arena = append(*arena, valStr...)
-			return arenaStringValue(arena, start), nil
+			return arenaCopyString(arena, valStr)
 		}
 		outVal, outValid, err := settings.SetConfig(paramName, valStr, valValid, isLocal)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if !outValid {
-			return nullScalarValue(), nil
-		}
-		start := len(*arena)
-		*arena = append(*arena, outVal...)
-		return arenaStringValue(arena, start), nil
+		return settingResult(arena, outVal, outValid, err)
 	case "current_setting":
 		if argc != 1 && argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: current_setting requires 1 or 2 arguments", ErrScalarType)
@@ -192,21 +208,10 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 			if missingOK {
 				return nullScalarValue(), nil
 			}
-			return statementScalarValue{}, &settingSQLStateError{
-				code: "42704",
-				msg:  fmt.Sprintf("unrecognized configuration parameter %q", paramName),
-			}
+			return statementScalarValue{}, &settingSQLStateError{code: "42704", msg: fmt.Sprintf("unrecognized configuration parameter %q", paramName)}
 		}
 		outVal, outValid, err := settings.CurrentSetting(paramName, missingOK)
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if !outValid {
-			return nullScalarValue(), nil
-		}
-		start := len(*arena)
-		*arena = append(*arena, outVal...)
-		return arenaStringValue(arena, start), nil
+		return settingResult(arena, outVal, outValid, err)
 	case "current_schema", "current_database", "current_catalog", "current_user", "session_user", "current_role", "version":
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
@@ -216,25 +221,19 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 		case "current_schema":
 			out = "public"
 			if r.catalogFuncs != nil {
-				if s := r.catalogFuncs.CurrentSchema(); s != "" {
-					out = s
-				}
+				out = nonEmptyOr(r.catalogFuncs.CurrentSchema(), out)
 			}
 		case "current_database", "current_catalog":
 			out = "vibedb"
 			if r.catalogFuncs != nil {
-				if d := r.catalogFuncs.CurrentDatabase(); d != "" {
-					out = d
-				}
+				out = nonEmptyOr(r.catalogFuncs.CurrentDatabase(), out)
 			}
 		case "version":
 			out = "PostgreSQL 16.0 (vibedb)"
 		default:
 			out = "postgres"
 			if r.catalogFuncs != nil {
-				if u := r.catalogFuncs.CurrentUser(); u != "" {
-					out = u
-				}
+				out = nonEmptyOr(r.catalogFuncs.CurrentUser(), out)
 			}
 		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
@@ -276,15 +275,7 @@ func (r *statementScalar) evalMiscNonStrictFunc(
 	}
 }
 
-func (r *statementScalar) evalMiscFunc(
-	name string,
-	argIdx []int32,
-	argc int,
-	arena *[]byte,
-	intermediate *intermediateBudget,
-	intermediateCharge *int64,
-	cancel *CancelFlag,
-) (statementScalarValue, error) {
+func (r *statementScalar) evalMiscFunc(name string, argIdx []int32, argc int, arena *[]byte, intermediate *intermediateBudget, intermediateCharge *int64, cancel *CancelFlag) (statementScalarValue, error) {
 	switch name {
 	case "current_schemas":
 		if argc != 1 {
@@ -327,11 +318,7 @@ func (r *statementScalar) evalMiscFunc(
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: pg_get_serial_sequence requires 2 arguments", ErrScalarType)
 		}
-		tbl, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		col, err := requireStringArg(name, r.values[argIdx[1]])
+		tbl, col, err := requireStringPair(name, r.values[argIdx[0]], r.values[argIdx[1]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -346,18 +333,16 @@ func (r *statementScalar) evalMiscFunc(
 		if tblNorm == "" || colNorm == "" {
 			return nullScalarValue(), nil
 		}
+		start := len(*arena)
+		*arena = append(*arena, "public."...)
 		if r.catalogFuncs != nil {
 			seqName, ok := r.catalogFuncs.SerialSequence(tblNorm, colNorm)
 			if !ok || seqName == "" {
 				return nullScalarValue(), nil
 			}
-			start := len(*arena)
-			*arena = append(*arena, "public."...)
 			*arena = append(*arena, seqName...)
 			return arenaStringValue(arena, start), nil
 		}
-		start := len(*arena)
-		*arena = append(*arena, "public."...)
 		*arena = append(*arena, tblNorm...)
 		*arena = append(*arena, '_')
 		*arena = append(*arena, colNorm...)
@@ -397,9 +382,7 @@ func (r *statementScalar) evalMiscFunc(
 				def, ok = r.catalogFuncs.ConstraintDef(oid)
 			}
 			if ok {
-				start := len(*arena)
-				*arena = append(*arena, def...)
-				return arenaStringValue(arena, start), nil
+				return arenaCopyString(arena, def)
 			}
 		}
 		return nullScalarValue(), nil
@@ -407,11 +390,7 @@ func (r *statementScalar) evalMiscFunc(
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: pg_input_is_valid requires 2 arguments", ErrScalarType)
 		}
-		text, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		target, err := requireStringArg(name, r.values[argIdx[1]])
+		text, target, err := requireStringPair(name, r.values[argIdx[0]], r.values[argIdx[1]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -421,191 +400,198 @@ func (r *statementScalar) evalMiscFunc(
 		}
 		return statementScalarValue{value: scalar{kind: kindBool, bval: valid}}, nil
 	case "array_dims", "array_length", "array_lower", "array_ndims", "array_upper", "cardinality":
-		var shape sqlArrayShape
-		var dim int
-		if name == "array_length" || name == "array_lower" || name == "array_upper" {
-			if argc != 2 {
-				return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
-			}
-			d, err := requireInt64Arg(name, r.values[argIdx[1]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			if d < 1 || d > int64(len(shape.lengths)) {
-				return nullScalarValue(), nil
-			}
-			dim = int(d)
-		} else if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
-		}
-		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array workspace")
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		if err := shape.walk(raw, 0, cancel, nil); err != nil {
-			return statementScalarValue{}, err
-		}
-		if name == "cardinality" {
-			return statementScalarValue{value: arenaIntScalar(arena, shape.cardinality)}, nil
-		}
-		if shape.cardinality == 0 || dim > shape.rank {
-			return nullScalarValue(), nil
-		}
-		// JSON arrays carry no explicit lower bounds. SQL uses one-based
-		// indexing, so each upper bound equals its dimension's length.
-		switch name {
-		case "array_dims":
-			lengths := shape.lengths[:shape.rank]
-			size := 0
-			for _, n := range lengths {
-				size += 4 + intDigits64(n) // [1:n]
-			}
-			if err := intermediate.reserveScalarArena(intermediateCharge, arena, int64(size), "scalar array_dims workspace"); err != nil {
-				return statementScalarValue{}, err
-			}
-			start := len(*arena)
-			for _, n := range lengths {
-				*arena = append(*arena, '[', '1', ':')
-				*arena = strconv.AppendInt(*arena, n, 10)
-				*arena = append(*arena, ']')
-			}
-			return arenaStringValue(arena, start), nil
-		case "array_ndims":
-			return statementScalarValue{value: arenaIntScalar(arena, int64(shape.rank))}, nil
-		case "array_lower":
-			return statementScalarValue{value: arenaIntScalar(arena, 1)}, nil
-		default: // array_length, array_upper
-			return statementScalarValue{value: arenaIntScalar(arena, shape.lengths[dim-1])}, nil
-		}
+		return r.evalArrayShapeFunc(name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
 	case "array_to_string":
-		if argc < 2 || argc > 3 {
-			return statementScalarValue{}, fmt.Errorf("%w: array_to_string takes 2 or 3 arguments", ErrScalarType)
-		}
-		delim, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		hasNullStr := argc == 3 && !r.values[argIdx[2]].isNull()
-		nullStr := ""
-		if hasNullStr {
-			nullStr, err = requireStringArg(name, r.values[argIdx[2]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array_to_string workspace")
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		start := len(*arena)
-		wrote := false
-		var shape sqlArrayShape
-		if err := shape.walk(raw, 0, cancel, func(elem vibejson.RawValue) error {
-			var elemBytes []byte
-			if elem.IsNull() {
-				if !hasNullStr {
-					return nil
-				}
-				elemBytes = byteview.Bytes(nullStr)
-			} else {
-				elemBytes = elem.Bytes()
-			}
-			add := int64(len(elemBytes))
-			if wrote {
-				add = saturatedBytes(add, int64(len(delim)))
-			}
-			if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-				return err
-			}
-			if wrote {
-				*arena = append(*arena, delim...)
-			}
-			if !elem.IsNull() && elem.Kind() == document.String {
-				var ok bool
-				var decErr error
-				*arena, ok, decErr = elem.AppendText(*arena)
-				if !ok || decErr != nil {
-					*arena = append(*arena, elemBytes...)
-				}
-			} else {
-				*arena = append(*arena, elemBytes...)
-			}
-			wrote = true
-			return nil
-		}); err != nil {
-			return statementScalarValue{}, err
-		}
-		return arenaStringValue(arena, start), nil
+		return r.evalArrayToStringFunc(name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
 	case "string_to_array":
-		if argc < 2 || argc > 3 {
-			return statementScalarValue{}, fmt.Errorf("%w: string_to_array takes 2 or 3 arguments", ErrScalarType)
-		}
-		s, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		byRune := r.values[argIdx[1]].isNull()
-		hasMarker := argc == 3 && !r.values[argIdx[2]].isNull()
-		var delim, marker string
-		if !byRune {
-			delim, err = requireStringArg(name, r.values[argIdx[1]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		if hasMarker {
-			marker, err = requireStringArg(name, r.values[argIdx[2]])
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-		}
-		if err := intermediate.reserveScalarArena(intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
-			return statementScalarValue{}, err
-		}
-		start := len(*arena)
-		*arena = append(*arena, '[')
-		// Empty input has no fields. A trailing delimiter adds an empty field.
-		rem := s
-		for iter, more := 0, s != ""; more; iter++ {
-			if err := cancel.checkpoint(iter); err != nil {
-				return statementScalarValue{}, err
-			}
-			var part string
-			switch {
-			case byRune:
-				_, size := utf8.DecodeRuneInString(rem)
-				part, rem = rem[:size], rem[size:]
-				more = rem != ""
-			case delim == "":
-				part, more = rem, false
-			default:
-				part, rem, more = strings.Cut(rem, delim)
-			}
-			isNull := hasMarker && part == marker
-			add := int64(4)
-			if !isNull {
-				add = jsonStringEncodedLen(part)
-			}
-			if iter != 0 {
-				add = saturatedBytes(add, 1)
-			}
-			if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
-				return statementScalarValue{}, err
-			}
-			if iter != 0 {
-				*arena = append(*arena, ',')
-			}
-			if isNull {
-				*arena = append(*arena, "null"...)
-			} else {
-				*arena = appendJSONString(*arena, part)
-			}
-		}
-		*arena = append(*arena, ']')
-		return arenaJSONValue(arena, start), nil
+		return r.evalStringToArrayFunc(name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
+}
+
+func (r *statementScalar) evalArrayShapeFunc(name string, argIdx []int32, argc int, arena *[]byte, intermediate *intermediateBudget, intermediateCharge *int64, cancel *CancelFlag) (statementScalarValue, error) {
+	var shape sqlArrayShape
+	var dim int
+	if name == "array_length" || name == "array_lower" || name == "array_upper" {
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
+		}
+		d, err := requireInt64Arg(name, r.values[argIdx[1]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if d < 1 || d > int64(len(shape.lengths)) {
+			return nullScalarValue(), nil
+		}
+		dim = int(d)
+	} else if argc != 1 {
+		return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
+	}
+	raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array workspace")
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	if err := shape.walk(raw, 0, cancel, nil); err != nil {
+		return statementScalarValue{}, err
+	}
+	if name == "cardinality" {
+		return statementScalarValue{value: arenaIntScalar(arena, shape.cardinality)}, nil
+	}
+	if shape.cardinality == 0 || dim > shape.rank {
+		return nullScalarValue(), nil
+	}
+	// JSON arrays carry no explicit lower bounds. SQL uses one-based
+	// indexing, so each upper bound equals its dimension's length.
+	switch name {
+	case "array_dims":
+		lengths := shape.lengths[:shape.rank]
+		size := 0
+		for _, n := range lengths {
+			size += 4 + intDigits64(n) // [1:n]
+		}
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, int64(size), "scalar array_dims workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		for _, n := range lengths {
+			*arena = append(*arena, '[', '1', ':')
+			*arena = strconv.AppendInt(*arena, n, 10)
+			*arena = append(*arena, ']')
+		}
+		return arenaStringValue(arena, start), nil
+	case "array_ndims":
+		return statementScalarValue{value: arenaIntScalar(arena, int64(shape.rank))}, nil
+	case "array_lower":
+		return statementScalarValue{value: arenaIntScalar(arena, 1)}, nil
+	default: // array_length, array_upper
+		return statementScalarValue{value: arenaIntScalar(arena, shape.lengths[dim-1])}, nil
+	}
+}
+
+func (r *statementScalar) evalArrayToStringFunc(name string, argIdx []int32, argc int, arena *[]byte, intermediate *intermediateBudget, intermediateCharge *int64, cancel *CancelFlag) (statementScalarValue, error) {
+	if argc < 2 || argc > 3 {
+		return statementScalarValue{}, fmt.Errorf("%w: array_to_string takes 2 or 3 arguments", ErrScalarType)
+	}
+	delim, err := requireStringArg(name, r.values[argIdx[1]])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	hasNullStr := argc == 3 && !r.values[argIdx[2]].isNull()
+	nullStr := ""
+	if hasNullStr {
+		if nullStr, err = requireStringArg(name, r.values[argIdx[2]]); err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+	raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array_to_string workspace")
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	start := len(*arena)
+	wrote := false
+	var shape sqlArrayShape
+	if err := shape.walk(raw, 0, cancel, func(elem vibejson.RawValue) error {
+		elemBytes := elem.Bytes()
+		if elem.IsNull() {
+			if !hasNullStr {
+				return nil
+			}
+			elemBytes = byteview.Bytes(nullStr)
+		}
+		add := int64(len(elemBytes))
+		if wrote {
+			add = saturatedBytes(add, int64(len(delim)))
+		}
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
+			return err
+		}
+		if wrote {
+			*arena = append(*arena, delim...)
+		}
+		if !elem.IsNull() && elem.Kind() == document.String {
+			var ok bool
+			var decErr error
+			*arena, ok, decErr = elem.AppendText(*arena)
+			if !ok || decErr != nil {
+				*arena = append(*arena, elemBytes...)
+			}
+		} else {
+			*arena = append(*arena, elemBytes...)
+		}
+		wrote = true
+		return nil
+	}); err != nil {
+		return statementScalarValue{}, err
+	}
+	return arenaStringValue(arena, start), nil
+}
+
+func (r *statementScalar) evalStringToArrayFunc(name string, argIdx []int32, argc int, arena *[]byte, intermediate *intermediateBudget, intermediateCharge *int64, cancel *CancelFlag) (statementScalarValue, error) {
+	if argc < 2 || argc > 3 {
+		return statementScalarValue{}, fmt.Errorf("%w: string_to_array takes 2 or 3 arguments", ErrScalarType)
+	}
+	s, err := requireStringArg(name, r.values[argIdx[0]])
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	byRune := r.values[argIdx[1]].isNull()
+	hasMarker := argc == 3 && !r.values[argIdx[2]].isNull()
+	var delim, marker string
+	if !byRune {
+		if delim, err = requireStringArg(name, r.values[argIdx[1]]); err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+	if hasMarker {
+		if marker, err = requireStringArg(name, r.values[argIdx[2]]); err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+	if err := intermediate.reserveScalarArena(intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
+		return statementScalarValue{}, err
+	}
+	start := len(*arena)
+	*arena = append(*arena, '[')
+	// Empty input has no fields. A trailing delimiter adds an empty field.
+	rem := s
+	for iter, more := 0, s != ""; more; iter++ {
+		if err := cancel.checkpoint(iter); err != nil {
+			return statementScalarValue{}, err
+		}
+		var part string
+		switch {
+		case byRune:
+			_, size := utf8.DecodeRuneInString(rem)
+			part, rem = rem[:size], rem[size:]
+			more = rem != ""
+		case delim == "":
+			part, more = rem, false
+		default:
+			part, rem, more = strings.Cut(rem, delim)
+		}
+		isNull := hasMarker && part == marker
+		add := int64(4)
+		if !isNull {
+			add = jsonStringEncodedLen(part)
+		}
+		if iter != 0 {
+			add = saturatedBytes(add, 1)
+		}
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		if iter != 0 {
+			*arena = append(*arena, ',')
+		}
+		if isNull {
+			*arena = append(*arena, "null"...)
+		} else {
+			*arena = appendJSONString(*arena, part)
+		}
+	}
+	*arena = append(*arena, ']')
+	return arenaJSONValue(arena, start), nil
 }
 
 func appendUUID(dst []byte, u [16]byte) []byte {

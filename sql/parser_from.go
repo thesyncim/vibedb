@@ -275,28 +275,13 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	}
 	switch p.tok.kind {
 	case tokIdent:
-		if tokenTextEqual(p.tok, "UNNEST") {
+		if out, ok, err := p.tryParseTableFuncRef(ref, p.tok); ok || err != nil {
+			return out, err
+		}
+		if tokenTextEqual(p.tok, "UNNEST") || tokenTextEqual(p.tok, "GENERATE_SERIES") {
 			head := p.tok
 			p.advance()
-			if p.tok.kind == tokLParen {
-				return p.parseUnnestTableRef(ref, head.pos)
-			}
 			return p.finishPlainTableName(ref, head)
-		}
-		if tokenTextEqual(p.tok, "GENERATE_SERIES") {
-			head := p.tok
-			p.advance()
-			if p.tok.kind == tokLParen {
-				return p.parseGenerateSeriesTableRef(ref, head.pos)
-			}
-			return p.finishPlainTableName(ref, head)
-		}
-		if tokenTextEqual(p.tok, "PARSE_IDENT") {
-			head := p.tok
-			peek := p.lx
-			if peek.next().kind == tokLParen {
-				return p.parseScalarFuncTableRef("parse_ident", ref, head.pos)
-			}
 		}
 		if err := p.checkNameable("a table name"); err != nil {
 			return ref, err
@@ -344,6 +329,11 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 			return ref, p.errHere("expected a catalog table name after " + schemaPrefix + ".")
 		}
+		if schemaPrefix == "pg_catalog" && p.tok.kind == tokIdent {
+			if out, ok, err := p.tryParseTableFuncRef(ref, p.tok); ok || err != nil {
+				return out, err
+			}
+		}
 		if p.tok.text == "" {
 			return ref, p.errHere("a catalog table name may not be empty")
 		}
@@ -379,6 +369,27 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		return ref, err
 	}
 	return ref, p.rejectDuplicateRangeAlias(ref)
+}
+
+func (p *Parser) tryParseTableFuncRef(ref TableRef, head token) (TableRef, bool, error) {
+	peek := p.lx
+	if peek.next().kind != tokLParen {
+		return ref, false, nil
+	}
+	switch {
+	case tokenTextEqual(head, "UNNEST"):
+		p.advance()
+		out, err := p.parseUnnestTableRef(ref, ref.Pos)
+		return out, true, err
+	case tokenTextEqual(head, "GENERATE_SERIES"):
+		p.advance()
+		out, err := p.parseGenerateSeriesTableRef(ref, ref.Pos)
+		return out, true, err
+	case tokenTextEqual(head, "PARSE_IDENT"):
+		out, err := p.parseScalarFuncTableRef("parse_ident", ref, ref.Pos)
+		return out, true, err
+	}
+	return ref, false, nil
 }
 
 func (p *Parser) finishPlainTableName(ref TableRef, head token) (TableRef, error) {
