@@ -199,6 +199,22 @@ type awaitedLock interface {
 	await(context.Context, func() bool) error
 }
 
+func awaitContextLock(ctx context.Context, mu *databaseLock, tryLock func() bool, unlock func()) error {
+	if err := contextCancellationError(ctx); err != nil {
+		return err
+	}
+	if !tryLock() {
+		if err := mu.await(ctx, tryLock); err != nil {
+			return err
+		}
+	}
+	if err := contextCancellationError(ctx); err != nil {
+		unlock()
+		return err
+	}
+	return nil
+}
+
 // lockContext acquires mu for writing while the acquisition remains
 // cancellable. A context without a Done channel takes the ordinary Lock path,
 // which is the zero-allocation database/sql hot path.
@@ -206,6 +222,9 @@ func lockContext(ctx context.Context, mu awaitedLock) error {
 	if !contextCanCancel(ctx) {
 		mu.Lock()
 		return nil
+	}
+	if dbMu, ok := mu.(*databaseLock); ok {
+		return awaitContextLock(ctx, dbMu, dbMu.TryLock, dbMu.Unlock)
 	}
 	if err := contextCancellationError(ctx); err != nil {
 		return err
@@ -228,19 +247,7 @@ func rlockContext(ctx context.Context, mu *databaseLock) error {
 		mu.RLock()
 		return nil
 	}
-	if err := contextCancellationError(ctx); err != nil {
-		return err
-	}
-	if !mu.TryRLock() {
-		if err := mu.await(ctx, mu.TryRLock); err != nil {
-			return err
-		}
-	}
-	if err := contextCancellationError(ctx); err != nil {
-		mu.RUnlock()
-		return err
-	}
-	return nil
+	return awaitContextLock(ctx, mu, mu.TryRLock, mu.RUnlock)
 }
 
 // contextCheckpoint is placed immediately before a durable publication.
@@ -251,14 +258,5 @@ func rlockContext(ctx context.Context, mu *databaseLock) error {
 // durable.ErrCommitOutcomeUnknown after a namespace fence failure.
 // Cancellation therefore controls all work up to this point of no return.
 func contextCheckpoint(ctx context.Context) error {
-	done := ctx.Done()
-	if done == nil {
-		return contextCancellationError(ctx)
-	}
-	select {
-	case <-done:
-		return contextCancellationError(ctx)
-	default:
-		return contextCancellationError(ctx)
-	}
+	return contextCancellationError(ctx)
 }

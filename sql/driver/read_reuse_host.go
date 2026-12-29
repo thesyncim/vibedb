@@ -9,8 +9,6 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // Bounded replicated read-reuse constants and host helpers kept unconditional
@@ -47,40 +45,20 @@ func (c *conn) resetForReadReuse() error {
 	if c.open {
 		return ErrCursorOpen
 	}
-	var err error
 	// Preserve bounded, scrubbed result/scalar arrays. Snapshots, plans and
 	// cancellation pointers are released by the executor reset.
 	c.exec.ResetReadForReuse(replicatedReadReuseResultBytes)
-	err = errors.Join(err, c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
+	err := c.closeSnapshots()
 	clear(c.args[:cap(c.args)])
 	if cap(c.args) > replicatedReadReuseMaxParams {
 		c.args = nil
 	} else {
 		c.args = c.args[:0]
 	}
-	c.pointDocs = store.Segment{}
 	c.pointSource = query.ValidatedRawSource{}
 	c.resetClusterStateForReadReuse()
-	c.pointRaw = nil
-	c.pointKeyRaw = nil
-	c.pointKeyEnds = nil
-	c.pointKeys = nil
 	c.fileRange = query.FileRangeSource{}
-	c.matchKeys = nil
-	c.insertSeeds = nil
-	c.insertKeyRaw = nil
-	c.insertSeen = nil
-	c.insertTape = nil
-	c.joinCatalog = nil
-	c.joinSnapshot = durable.DatabaseSnapshot{}
-	c.insertSnapshot = durable.Snapshot{}
-	c.querySnap = durable.Snapshot{}
-	c.querySnapInUse = false
-	c.columnarSnap = durable.Snapshot{}
-	c.colKeys = nil
-	c.colDocs = nil
-	c.rowset = rows{closed: true}
-	c.tx = nil
+	c.clearTransientState()
 	c.open = false
 	c.closed = false
 	return err
