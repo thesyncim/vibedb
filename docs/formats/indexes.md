@@ -742,7 +742,7 @@ Authoritative source: [`internal/trgm/persist.go`](https://github.com/thesyncim/
 
 ### 3.5.4 `VRNG0001` Range and Exclusion Sidecar
 
-Authoritative source: [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go).
+Authoritative source: [`internal/rangeidx/persist.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/rangeidx/persist.go).
 
 - **Header (64 B, LE):** `magic="VRNG0001"[8]`, `ver=1: u32`,
   `kind: u32` (`1`=Global, `2`=Partitioned), `flags: u32=0`, `rsv: u32=0`,
@@ -975,7 +975,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `PGB1`, BMW, and `BP1S` | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go), [`internal/pgfts/bm25_bmw_wand.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bmw_wand.go), [`internal/pgfts/config.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/config.go), [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | `BP128Index`, `UnmarshalBP128Index`, `BP128BMWIndex`, `BMWStats`, `BP128TableIndex`, `DecodeBP128TableIndex` |
 | `tin` FTS engine & wire | [`internal/tin/sealed_stream.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream.go), [`internal/tin/sealed_stream_write.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream_write.go), [`internal/tin/segment.go`](https://github.com/thesyncim/vibetin/blob/main/tin/segment.go), [`internal/tin/snapshot_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/snapshot_wire.go), [`internal/tin/seal_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/seal_wire.go), [`internal/tin/distributed.go`](https://github.com/thesyncim/vibetin/blob/main/tin/distributed.go) | `CompactDict`, `streamMagic`, `MarshalSegment`, `MarshalSnapshot`, `MarshalSealed`, `ShardStats` |
 | `VTRGM001` trigram sidecar | [`internal/trgm/persist.go`](https://github.com/thesyncim/vibetin/blob/main/trgm/persist.go) | `vtrgmHeaderMagic`, `vtrgmFooterMagic`, `Open`, `Save` |
-| `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
+| `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
 | `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |

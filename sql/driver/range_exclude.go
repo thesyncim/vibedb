@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/rangeidx"
+	"github.com/thesyncim/vibedb-corpus/rangeidx"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
