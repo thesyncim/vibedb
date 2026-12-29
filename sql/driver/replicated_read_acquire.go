@@ -7,8 +7,6 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -17,7 +15,7 @@ import (
 // it to an idle prepared slot or builds one ordinary session and preparation.
 func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -31,7 +29,7 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 // AcquireReplicatedDataReadInto uses caller-owned lease storage.
 func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -90,7 +88,7 @@ func (a *ReplicatedApply) acquireReplicatedReadLease(
 
 func (a *ReplicatedApply) acquireReplicatedDataRead(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
@@ -125,7 +123,7 @@ func (a *ReplicatedApply) acquireReplicatedDataRead(
 // AcquireReplicatedPointRead is the point-read counterpart.
 func (a *ReplicatedApply) AcquireReplicatedPointRead(
 	ctx context.Context,
-	relation replication.RelationID,
+	relation replread.RelationID,
 	keyBytes []byte,
 	found bool,
 	raw []byte,
@@ -141,7 +139,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 
 // AcquireReplicatedPointReadInto uses caller-owned lease storage.
 func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
@@ -155,7 +153,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 
 // AcquireReplicatedTrustedPointReadInto is the trusted RF3 leader point-read fast path.
 func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, point replicatedstate.PointReadResult, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, point replread.PointReadResult, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
@@ -178,7 +176,7 @@ func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Cont
 }
 
 func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
+	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
 ) (*ReplicatedReadLease, error) {

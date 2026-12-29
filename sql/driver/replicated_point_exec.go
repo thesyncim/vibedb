@@ -7,7 +7,6 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -27,7 +26,7 @@ func (p *replicatedPointExecution) reset() {
 	p.PointExecution.Reset(replicatedReadReuseResultBytes)
 }
 
-func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replication.RelationID,
+func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replread.RelationID,
 	key []byte, found bool, raw []byte, paths [][]byte, options query.ExecOptions, reader *ReplicatedReadSession,
 	trustedPoint bool,
 ) error {

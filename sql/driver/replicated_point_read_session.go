@@ -10,10 +10,7 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson"
 )
@@ -22,7 +19,7 @@ import (
 // result returned by the replicated apply machine.
 func (a *ReplicatedApply) NewPointReadSession(
 	ctx context.Context,
-	relation replication.RelationID,
+	relation replread.RelationID,
 	key []byte,
 	found bool,
 	raw []byte,
@@ -34,7 +31,7 @@ func (a *ReplicatedApply) NewPointReadSession(
 
 func (a *ReplicatedApply) newPointReadSessionInto(
 	ctx context.Context,
-	relation replication.RelationID,
+	relation replread.RelationID,
 	key []byte,
 	found bool,
 	raw []byte,
@@ -123,7 +120,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 }
 
 func (a *ReplicatedApply) pointReadSessionLayoutLocked(
-	relation replication.RelationID,
+	relation replread.RelationID,
 	primaryPaths [][]byte,
 	key []byte,
 	found bool,
@@ -134,7 +131,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutLocked(
 }
 
 func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
-	relation replication.RelationID,
+	relation replread.RelationID,
 	primaryPaths [][]byte,
 	key []byte,
 	found bool,
@@ -226,7 +223,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	validator := &proof.validator
 	arity := len(base.UserPrimaryKeys)
 	if validator.placement.mapper == nil || len(validator.primaryKeys) != arity {
-		validator.placement.mapper = distribution.NewNativeMapper(arity)
+		validator.placement.mapper = replread.NewNativeMapper(arity)
 	}
 	validator.primaryKeys, validator.primary, validator.primaries = base.UserPrimaryKeys, table.primary, table.primaries
 	validator.maxKeyBytes = base.UserLimits.MaxKeyBytes
@@ -241,13 +238,13 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			validator.keyScratch, validator.decodeScratch, validator.schemaTape = nil, nil, nil
 		}
 	}()
-	var validation replicatedstate.MutationValidation
+	var validation replread.MutationValidation
 	if found {
 		validation = validator.ValidatePutOwnership(key, raw, a.identity.Placement.Range)
 	} else {
 		validation = validator.ValidatePointOwnership(key, a.identity.Placement.Range)
 	}
-	if validation != replicatedstate.MutationValidationAccept {
+	if validation != replread.MutationValidationAccept {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: point key or value failed the live relation proof", ErrReplicatedApplyMismatch)
 	}
@@ -270,7 +267,7 @@ const replicatedReadReuseFixedBytes = int64(unsafe.Sizeof(ReplicatedReadSession{
 func (p *replicatedPointSessionProof) validatorBytes() int64 {
 	v := &p.validator
 	return int64(cap(v.keyScratch)) + int64(cap(v.decodeScratch)) +
-		int64(cap(v.schemaTape))*int64(unsafe.Sizeof(vibejson.IndexEntry{})) + int64(unsafe.Sizeof(distribution.NativeMapper{}))
+		int64(cap(v.schemaTape))*int64(unsafe.Sizeof(vibejson.IndexEntry{})) + int64(unsafe.Sizeof(replread.NativeMapper{}))
 }
 
 func (p *replicatedPointSessionProof) retainedBytes() int64 {
@@ -298,7 +295,7 @@ func (p *replicatedPointSessionProof) retainedBytes() int64 {
 var _ interface {
 	NewPointReadSession(
 		context.Context,
-		replication.RelationID,
+		replread.RelationID,
 		[]byte,
 		bool,
 		[]byte,

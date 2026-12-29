@@ -6,7 +6,6 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
@@ -22,7 +21,7 @@ type ReplicatedGraphProbe struct {
 // primary-key lookup. Adjacency has no table-scan fallback.
 func (a *ReplicatedApply) ReadGraphPageInto(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	g graphprobe.Probe,
 	p *ReplicatedGraphProbe,
 	dst []byte,

@@ -6,9 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibegraph/graphwalk"
 )
@@ -78,17 +76,17 @@ func (h replReadFenceHost) CheckActivationBaseLocked() error {
 }
 func (h replReadFenceHost) PointReadBatchAdmittedInto(
 	packed []byte, minimumApplied uint64, maxResultBytes int, dst []byte,
-	admission replicatedstate.PointReadBatchAdmission,
-) (replicatedstate.PointReadBatchResult, error) {
+	admission replread.PointReadBatchAdmission,
+) (replread.PointReadBatchResult, error) {
 	return h.a.machine.PointReadBatchAdmittedInto(packed, minimumApplied, maxResultBytes, dst, admission)
 }
-func (h replReadFenceHost) ExecutionPinRead(pin executionpin.PinID, minimumApplied uint64) (replicatedstate.ExecutionPinReadResult, error) {
+func (h replReadFenceHost) ExecutionPinRead(pin replread.ExecutionPinID, minimumApplied uint64) (replread.ExecutionPinReadResult, error) {
 	return h.a.machine.ExecutionPinRead(pin, minimumApplied)
 }
-func (h replReadFenceHost) ScanActiveExecutionPins(group executionpin.ID, after executionpin.PinID, limit int, minimumApplied uint64) (replicatedstate.ExecutionPinScanResult, error) {
+func (h replReadFenceHost) ScanActiveExecutionPins(group replread.ExecutionPinGroupID, after replread.ExecutionPinID, limit int, minimumApplied uint64) (replread.ExecutionPinScanResult, error) {
 	return h.a.machine.ScanActiveExecutionPins(group, after, limit, minimumApplied)
 }
-func (h replReadFenceHost) RouteGateRead(minimumApplied uint64) (replicatedstate.RouteGateReadResult, error) {
+func (h replReadFenceHost) RouteGateRead(minimumApplied uint64) (replread.RouteGateReadResult, error) {
 	return h.a.machine.RouteGateRead(minimumApplied)
 }
 func (h replReadFenceHost) Errors() replread.Errors { return replReadErrors() }
@@ -149,7 +147,7 @@ func (h *replReadGraphHost) CheckLocked() error { return h.a.checkLocked() }
 func (h *replReadGraphHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
 }
-func (h *replReadGraphHost) OwnsDataReadCut(cut *replicatedstate.DataReadCut) bool {
+func (h *replReadGraphHost) OwnsDataReadCut(cut *replread.DataReadCut) bool {
 	return h.a.machine.OwnsDataReadCut(cut)
 }
 func (h *replReadGraphHost) RelationDescriptorAt(id uint16) (replread.RelationDescriptor, uint64, uint16, bool) {

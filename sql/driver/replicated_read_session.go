@@ -7,8 +7,6 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -22,7 +20,7 @@ type ReplicatedReadSession struct {
 }
 
 func (a *ReplicatedApply) NewDataReadSession(
-	ctx context.Context, cut *replicatedstate.DataReadCut, options query.ExecOptions,
+	ctx context.Context, cut *replread.DataReadCut, options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
 	return a.newDataReadSessionInto(ctx, cut, options, nil)
 }
@@ -30,7 +28,7 @@ func (a *ReplicatedApply) NewDataReadSession(
 // NewAsOfReadSession creates a read-only SQL session answering every query at
 // the historical timestamp pinned by cut.
 func (a *ReplicatedApply) NewAsOfReadSession(
-	ctx context.Context, cut *replicatedstate.AsOfReadCut, options query.ExecOptions,
+	ctx context.Context, cut *replread.AsOfReadCut, options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
 	if a == nil || a.database == nil || ctx == nil {
 		return nil, ErrReplicatedApplyClosed
@@ -55,7 +53,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	reader := &ReplicatedReadSession{}
 	transaction := a.database.newReplicatedReadTx(reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
-		id := replication.RelationID(ordinal + 1)
+		id := replread.RelationID(ordinal + 1)
 		snapshot, admitted := baseCut.Relation(id)
 		if !admitted {
 			continue
@@ -118,7 +116,7 @@ func (db *database) finishReplicatedReadSession(
 
 func (a *ReplicatedApply) newDataReadSessionInto(
 	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
+	cut *replread.DataReadCut,
 	options query.ExecOptions,
 	reuse *ReplicatedReadSession,
 ) (*ReplicatedReadSession, error) {
@@ -156,7 +154,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	}
 	transaction := a.database.newReplicatedReadTx(reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
-		id := replication.RelationID(ordinal + 1)
+		id := replread.RelationID(ordinal + 1)
 		snapshot, admitted := cut.Relation(id)
 		if !admitted {
 			continue

@@ -10,9 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -101,8 +99,8 @@ func (l *ReplicatedReadLease) live() error {
 type replicatedReadReuseKey struct {
 	sql              string
 	paramTypes       []ParamType
-	relation         replication.RelationID
-	primaryPaths     [distribution.KeyspaceWidth]string
+	relation         replread.RelationID
+	primaryPaths     [replread.KeyspaceWidth]string
 	primaryPathCount uint8
 	schemaGeneration uint64
 	allocationGen    uint64

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -30,7 +29,7 @@ var (
 )
 
 type distributedTargetCommit struct {
-	id           distributedtxn.ID
+	id           replread.DistributedTxnID
 	revision     uint64
 	rowsAffected int64
 	document     []byte
@@ -115,7 +114,7 @@ func openDistributedTargetState(src []byte) (revision uint64, rowsAffected int64
 
 // OpenDistributedTransactionJournal opens the shard-local transaction journal
 // next to this catalog's owned table storage.
-func (d *Database) OpenDistributedTransactionJournal() (*distributedtxn.Journal, error) {
+func (d *Database) OpenDistributedTransactionJournal() (*replread.DistributedTxnJournal, error) {
 	if d == nil || d.connector == nil {
 		return nil, ErrDatabaseClosed
 	}
@@ -142,7 +141,7 @@ func (d *Database) OpenDistributedTransactionJournal() (*distributedtxn.Journal,
 }
 
 // DistributedTargetStatus reads the SQL-atomic target state by raw transaction ID.
-func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint64, rowsAffected int64, found bool, err error) {
+func (d *Database) DistributedTargetStatus(id replread.DistributedTxnID) (revision uint64, rowsAffected int64, found bool, err error) {
 	if d == nil || d.connector == nil {
 		return 0, 0, false, ErrDatabaseClosed
 	}
@@ -166,7 +165,7 @@ func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint6
 // APPLIED target state in one database transaction.
 func (s *Session) CommitDistributedTarget(
 	ctx context.Context,
-	id distributedtxn.ID,
+	id replread.DistributedTxnID,
 	expectedRevision uint64,
 	rowsAffected int64,
 ) (int64, error) {

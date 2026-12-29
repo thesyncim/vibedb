@@ -3,14 +3,11 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func (a *ReplicatedApply) readReuseKey(
-	relation replication.RelationID,
+	relation replread.RelationID,
 	primaryPaths [][]byte,
 	text string,
 	parameterTypes []ParamType,
@@ -98,8 +95,8 @@ func (a *ReplicatedApply) validateReadReuseKey(
 	return nil
 }
 
-func cutFenceDigest(cut *replicatedstate.DataReadCut) [32]byte {
+func cutFenceDigest(cut *replread.DataReadCut) [32]byte {
 	return replread.CutFenceDigest(cut)
 }
 
-var _ = distribution.KeyspaceWidth
+var _ = replread.KeyspaceWidth
