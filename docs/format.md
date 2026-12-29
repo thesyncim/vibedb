@@ -938,7 +938,7 @@ Because the replicated state machine stores private rows alongside
 user data and reopen rejects unknown rows, decode the
 [state document](../internal/replicatedstate/state_codec.go) before
 checking snapshot counts. Each owner allocates row keys inside one
-16-prefix [key block](../internal/systemkey/prefix.go), and compile-time
+16-prefix [key block](https://github.com/thesyncim/vibekit/blob/v0.5.0/systemkey/prefix.go), and compile-time
 checks keep the blocks adjacent and disjoint:
 
 | First key byte | Owner |

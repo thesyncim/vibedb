@@ -3,7 +3,7 @@
 // VibeDB, multi-shard RF3 clusters, and optional live PostgreSQL 18.6.
 //
 // For rw-register histories with commit/read timestamps it also delegates
-// directly to internal/histcheck for direct serialization graph verification.
+// directly to vibekit/histcheck for direct serialization graph verification.
 package elle
 
 import (
@@ -12,8 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // OpKind identifies a single list-append operation within a transaction.
@@ -1055,19 +1054,19 @@ func shortestCycleInSCC(adj [][]graphEdge, scc []int) []graphEdge {
 type RWRegisterTxn = histcheck.TxnOp
 
 // CheckRWRegisterSerializable checks an rw-register transaction history with
-// commit timestamps using internal/histcheck.CheckSerializable.
+// commit timestamps using vibekit/histcheck.CheckSerializable.
 func CheckRWRegisterSerializable(txns []RWRegisterTxn) (histcheck.Result, error) {
 	return histcheck.CheckSerializable(&histcheck.TxnHistory{Txns: txns})
 }
 
 // CheckRWRegisterHistory checks a client-observed history (linearizability,
 // fractured reads, unexplained reads, snapshot consistency, and monotonicity)
-// using internal/histcheck.CheckHistory.
+// using vibekit/histcheck.CheckHistory.
 func CheckRWRegisterHistory(ops []histcheck.Op, opts histcheck.Options) (histcheck.Result, error) {
 	return histcheck.CheckHistory(&histcheck.History{Ops: ops}, opts)
 }
 
-// MakeHLCTimestamp constructs an HLC timestamp from wall time and logical counter.
-func MakeHLCTimestamp(wallNS int64, logical int32) hlc.Timestamp {
-	return hlc.Timestamp{WallTime: wallNS, Logical: logical}
+// MakeHLCTimestamp constructs a histcheck timestamp from wall time and logical counter.
+func MakeHLCTimestamp(wallNS int64, logical int32) histcheck.Timestamp {
+	return histcheck.Timestamp{WallTime: wallNS, Logical: logical}
 }

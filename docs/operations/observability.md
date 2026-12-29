@@ -198,7 +198,7 @@ Verify quorum and backups directly with `vibedb cluster nodes` and `vibedb-gatew
 
 - Metrics do **not** represent a simultaneous cluster-wide snapshot; each remote member sample carries its own collection timestamp and saturating `uint64` aggregate.
 - Successful live backups report `backup_scan_bytes = 2 × backup_logical_bytes` due to the two-pass hash and stream. `wal_syncs` counts durability phases (two per Raft `Ready`) rather than raw device flushes.
-- Pair VibeDB counters with host CPU, disk, and network telemetry alongside the exported memory, disk headroom (`vibedb_disk_guard_*`), and descriptor gauges. OpenTelemetry tracing (`internal/telemetry`) stays zero-allocation (`NoopTracer`) until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
+- Pair VibeDB counters with host CPU, disk, and network telemetry alongside the exported memory, disk headroom (`vibedb_disk_guard_*`), and descriptor gauges. OpenTelemetry tracing (`vibekit/telemetry`) stays zero-allocation (`NoopTracer`) until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
 
 ## Source map
 

@@ -1,6 +1,6 @@
 // Package snapshotmodel simulates timestamped reads across Raft groups.
 // Use [Run] with the same seeded [Config] to replay a schedule. The model
-// runs on one thread and emits client histories for internal/histcheck.
+// runs on one thread and emits client histories for vibekit/histcheck.
 // [Result] also reports closure stalls, invariant failures, coverage,
 // write latency and StrictOrder confirmation times. A [Mutation] deliberately
 // breaks a rule to test whether a check detects it.

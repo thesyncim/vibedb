@@ -2,7 +2,7 @@ package requestledger
 
 import (
 	"encoding/binary"
-	"github.com/thesyncim/vibedb/internal/systemkey"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 const (

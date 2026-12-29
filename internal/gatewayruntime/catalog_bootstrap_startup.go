@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/serviceerrors"
+	"github.com/thesyncim/vibekit/serviceerrors"
 )
 
 // Fresh non-bootstrap frontends may finish their private session startup

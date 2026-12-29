@@ -8,7 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
-	"github.com/thesyncim/vibedb/internal/systemkey"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 var splitCaptureBindingDomain = []byte("vibedb/replicated-state/split-capture-binding\x00")

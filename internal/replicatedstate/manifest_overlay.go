@@ -9,9 +9,9 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/systemkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 const (

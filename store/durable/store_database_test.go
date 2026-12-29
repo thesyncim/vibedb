@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 func testTableFilename(t testing.TB, name string) string {

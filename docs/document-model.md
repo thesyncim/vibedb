@@ -25,7 +25,7 @@ byte values, which bypass the JSON rules below.
 
 On disk, each table records the `MaxKeyBytes` and `MaxDocumentBytes`
 configured at creation. The
-[filename encoder](../internal/tablename/tablename.go) turns each byte
+[filename encoder](https://github.com/thesyncim/vibekit/blob/v0.5.0/tablename/tablename.go) turns each byte
 of a logical table name into two lowercase hex digits (for example,
 `a/b` maps to `c-612f62.vjc`), so slashes, spaces, and distinct
 Unicode normalization forms all remain distinct. With a 120-byte name,

@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/conformance"
-	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 // TestNativeCapabilityMatrix consumes every native row in the public

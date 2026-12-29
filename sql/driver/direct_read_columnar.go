@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // directColumnarMaxCachedRows caps per-statement cached VCSB columns so huge

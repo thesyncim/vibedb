@@ -10,11 +10,11 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // closureHistory records a participant group's transactions and the reads a
@@ -36,7 +36,7 @@ func (h *closureHistory) now() int64 {
 func (h *closureHistory) read(T hlc.Timestamp) {
 	h.t.Helper()
 	op := histcheck.Op{ID: uint64(len(h.history.Ops)), Kind: histcheck.KindSnapshotRead,
-		Invoke: h.now(), Outcome: histcheck.OK, TS: T, HasTS: true}
+		Invoke: h.now(), Outcome: histcheck.OK, TS: histcheck.Timestamp{WallTime: T.WallTime, Logical: T.Logical}, HasTS: true}
 	for _, key := range h.keys {
 		_, found, err := h.fixture.base.Table.AppendRaw(nil, []byte(key))
 		if err != nil {
@@ -118,14 +118,14 @@ func TestClosedTimestampReadsPassTheHistoryChecker(t *testing.T) {
 	readBoth()
 	applyStampedTransaction(t, fixture.machine, wallStampedMeta(7, base+commitTimestampHour+3),
 		applyReleaseCommand(t, fixture, x, commitX))
-	writes[x].Complete, writes[x].TS = recorder.now(), commitX
+	writes[x].Complete, writes[x].TS = recorder.now(), histcheck.Timestamp{WallTime: commitX.WallTime, Logical: commitX.Logical}
 	readBoth()
 	prepareY := readTransactionControl(t, fixture, distributedtxn.ReplicatedRoleTarget, y).PrepareTimestamp
 	applyStampedTransaction(t, fixture.machine, wallStampedMeta(8, base+commitTimestampHour+4),
 		commitDecisionCommand(t, fixture, y, prepareY))
 	applyStampedTransaction(t, fixture.machine, wallStampedMeta(9, base+commitTimestampHour+5),
 		applyReleaseCommand(t, fixture, y, prepareY))
-	writes[y].Complete, writes[y].TS = recorder.now(), prepareY
+	writes[y].Complete, writes[y].TS = recorder.now(), histcheck.Timestamp{WallTime: prepareY.WallTime, Logical: prepareY.Logical}
 	readBoth()
 
 	next := uint64(len(atClosure.history.Ops))
@@ -291,7 +291,8 @@ func (d *asOfDriver) put(key string) {
 	if code := bundleCompletionResult(d.t, d.fixture.machine, encoded); code != ResultApplied {
 		d.t.Fatalf("plain write of %s = %d", key, code)
 	}
-	op.Complete, op.Outcome, op.TS, op.HasTS = d.now(), histcheck.OK, d.fixture.machine.CommitClock(), true
+	commitTS := d.fixture.machine.CommitClock()
+	op.Complete, op.Outcome, op.TS, op.HasTS = d.now(), histcheck.OK, histcheck.Timestamp{WallTime: commitTS.WallTime, Logical: commitTS.Logical}, true
 	d.record(op)
 }
 
@@ -321,7 +322,7 @@ func (d *asOfDriver) directBatch(keys ...string) {
 		})
 		ops = append(ops, histcheck.Op{
 			Kind: histcheck.KindWrite, Invoke: d.now(), Writes: writes, Groups: []string{"g"},
-			TS: clock, HasTS: true,
+			TS: histcheck.Timestamp{WallTime: clock.WallTime, Logical: clock.Logical}, HasTS: true,
 		})
 	}
 	applied, _, err := d.fixture.machine.ApplyNormalBatch(entries, make([][32]byte, len(entries)))
@@ -382,7 +383,7 @@ func (d *asOfDriver) commit(id distributedtxn.ID, s hlc.Timestamp) {
 		d.t.Fatalf("release of %x = %+v", id, stored)
 	}
 	transaction.op.Complete, transaction.op.Outcome = d.now(), histcheck.OK
-	transaction.op.TS, transaction.op.HasTS = s, true
+	transaction.op.TS, transaction.op.HasTS = histcheck.Timestamp{WallTime: s.WallTime, Logical: s.Logical}, true
 	d.record(transaction.op)
 	d.finish(id)
 }
@@ -429,7 +430,7 @@ func (d *asOfDriver) read(T hlc.Timestamp) error {
 		}
 		d.floor = floor
 	}
-	op := histcheck.Op{Kind: histcheck.KindSnapshotRead, Invoke: d.now(), TS: T, HasTS: true}
+	op := histcheck.Op{Kind: histcheck.KindSnapshotRead, Invoke: d.now(), TS: histcheck.Timestamp{WallTime: T.WallTime, Logical: T.Logical}, HasTS: true}
 	applied := op
 	var cut AsOfReadCut
 	err := machine.DataReadCutAsOfInto(nil, T, machine.Applied(), &cut)

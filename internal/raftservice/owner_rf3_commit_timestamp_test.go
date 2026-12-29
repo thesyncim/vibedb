@@ -8,13 +8,13 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // commitTimestampRecords reads one transaction's participant record on each
@@ -104,7 +104,7 @@ func assertClocksReach(
 //     timestamps alone: the rebuilt bytes match the staged ones, or the
 //     ledger would refuse them, and the transaction commits.
 //   - The client-observed history of all three writes, with their commit
-//     timestamps and the groups they touched, passes internal/histcheck.
+//     timestamps and the groups they touched, passes vibekit/histcheck.
 func TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp(t *testing.T) {
 	cluster := newMultiGroupRF3Cluster(t, multiGroupRF3MaxGroups)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -205,7 +205,7 @@ func TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp(t *testing.T) {
 	if commit != maxPrepare {
 		t.Fatalf("commit %s, want the largest prepare %s", commit, maxPrepare)
 	}
-	firstOp.TS, firstOp.HasTS = commit, true
+	firstOp.TS, firstOp.HasTS = histcheck.Timestamp{WallTime: commit.WallTime, Logical: commit.Logical}, true
 	history.Ops = append(history.Ops, firstOp)
 	if lag := commit.WallTime - targets[1].PrepareTimestamp.WallTime; lag < int64(30*time.Minute) {
 		t.Fatalf("lagging group prepared at %s, only %s behind commit %s", targets[1].PrepareTimestamp, time.Duration(lag), commit)
@@ -263,7 +263,7 @@ func TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp(t *testing.T) {
 			second[0].CommitTimestamp, second[1].CommitTimestamp, secondDecision, commit)
 	}
 	assertClocksReach(t, ctx, cluster, nil, secondDecision)
-	secondOp.TS, secondOp.HasTS = secondDecision, true
+	secondOp.TS, secondOp.HasTS = histcheck.Timestamp{WallTime: secondDecision.WallTime, Logical: secondDecision.Logical}, true
 	history.Ops = append(history.Ops, secondOp)
 
 	// A fresh gateway A: the lost one stays disconnected.
@@ -291,7 +291,7 @@ func TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp(t *testing.T) {
 		t.Fatalf("rebuilt decision %s, participants %s and %s, largest prepare %s",
 			thirdDecision, third[0].CommitTimestamp, third[1].CommitTimestamp, thirdMax)
 	}
-	thirdOp.TS, thirdOp.HasTS = thirdDecision, true
+	thirdOp.TS, thirdOp.HasTS = histcheck.Timestamp{WallTime: thirdDecision.WallTime, Logical: thirdDecision.Logical}, true
 	history.Ops = append(history.Ops, thirdOp)
 	result, err := histcheck.CheckHistory(&history, histcheck.Options{})
 	if err != nil || len(result.Violations) != 0 || len(result.Inconclusive) != 0 {

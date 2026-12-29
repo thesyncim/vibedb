@@ -7,7 +7,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 // The recovery journal serves two buffered-visible contracts without changing

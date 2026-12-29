@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 // durableJoinOptions is the table geometry the durable join differential

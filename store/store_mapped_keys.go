@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibekit/storekey"
 )
 
 // storeMappedKeyRef is the compact, pointer-free authority for one key in a

@@ -60,7 +60,7 @@ var routingAndObservabilityFeatures = []Feature{
 		),
 		Qualification: stage(StatusPartial, "Tests check a shared timestamp on a join and historical reads on a follower separately. The model tests explore timing faults. A separate history test demonstrates a fractured ordinary read_batch. These tests do not establish end-to-end snapshot isolation under faults.",
 			ref("gateway/as_of_test.go", "TestAsOfSystemTimePropagatesSingleReadCutAcrossMultiGroupJoin"), ref("shardservice/replicated_as_of_test.go", "TestReplicatedServerRF3FollowerAsOfHistoricalSnapshot"),
-			ref("internal/snapshotmodel/model_impl_test.go", "Run"), ref("internal/histcheck/check.go", "CheckHistory"),
+			ref("internal/snapshotmodel/model_impl_test.go", "Run"),
 			ref("internal/snapshotmodel/model_test.go", "TestModelSweepPassesChecker"), ref("internal/snapshotmodel/strict_test.go", "TestStrictOrderIsExactUnderChaos"),
 			ref("internal/snapshotmodel/model_test.go", "TestMutationsAreCaught"),
 			ref("internal/raftservice/snapshot_history_rf3_test.go", "TestRF3CrossGroupReadBatchFracturesADurableWrite"),

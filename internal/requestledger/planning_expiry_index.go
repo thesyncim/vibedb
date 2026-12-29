@@ -3,7 +3,7 @@ package requestledger
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"github.com/thesyncim/vibedb/internal/systemkey"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 var planningExpiryIndexDigestDomain = []byte("vibedb/request-ledger/planning-expiry-index\x00")

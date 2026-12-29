@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // rf3PhantomRecorder records live RF3 interactive transactions as one
@@ -155,7 +155,7 @@ func TestLiveRF3PhantomWriteSkewIsSerializable(t *testing.T) {
 			ts, err := txs[i].Commit(ctx)
 			errs[i] = err
 			if err == nil {
-				ops[i].Outcome, ops[i].TS = histcheck.OK, ts
+				ops[i].Outcome, ops[i].TS = histcheck.OK, histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}
 			}
 		}
 		if concurrent {
@@ -250,7 +250,7 @@ func TestLiveRF3PhantomWriteSkewIsSerializable(t *testing.T) {
 			if err != nil {
 				t.Fatalf("own writes in the scanned range refused: %v", err)
 			}
-			op.Outcome, op.TS = histcheck.OK, ts
+			op.Outcome, op.TS = histcheck.OK, histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}
 			rec.add(op)
 		})
 	}

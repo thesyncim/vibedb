@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // sweepEnvironment selects the long sweep: VIBEDB_SNAPSHOT_MODEL_SEEDS=<n>.

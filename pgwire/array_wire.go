@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // arrayTypes pairs each element type with its array type's oid.

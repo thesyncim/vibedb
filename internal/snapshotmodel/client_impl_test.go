@@ -4,8 +4,8 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 const (
@@ -79,11 +79,11 @@ func (o *op) finish(outcome histcheck.Outcome) {
 		s.latencies = append(s.latencies, s.now-o.rec.Invoke)
 	}
 	if outcome == histcheck.OK && o.rec.HasTS {
-		if o.sess.floor.Less(o.rec.TS) {
-			o.sess.floor = o.rec.TS
+		if o.sess.floor.Less(hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
+			o.sess.floor = hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
 		}
-		if o.gw.observed.Less(o.rec.TS) {
-			o.gw.observed = o.rec.TS
+		if o.gw.observed.Less(hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}) {
+			o.gw.observed = hlc.Timestamp{WallTime: o.rec.TS.WallTime, Logical: o.rec.TS.Logical}
 		}
 	}
 	s.record(o.rec)
@@ -91,7 +91,7 @@ func (o *op) finish(outcome histcheck.Outcome) {
 }
 
 func (o *op) ackWrite(ts hlc.Timestamp) {
-	o.rec.TS, o.rec.HasTS = ts, true
+	o.rec.TS, o.rec.HasTS = histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}, true
 	o.finish(histcheck.OK)
 }
 
@@ -683,7 +683,7 @@ func (s *sim) staleRead(sess *session, groups []int) {
 // gateway ask the leader for a tick carrying T and retry. A read that
 // cannot close within StallBound is a closure stall.
 func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
-	o.rec.TS, o.rec.HasTS = T, true
+	o.rec.TS, o.rec.HasTS = histcheck.Timestamp{WallTime: T.WallTime, Logical: T.Logical}, true
 	keys := make([]string, len(groups))
 	results := make([]kvReadResult, len(groups))
 	pending := make([]bool, len(groups))

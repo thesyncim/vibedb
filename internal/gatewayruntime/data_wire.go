@@ -7,9 +7,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 var errInvalidNativeDataRequest = errors.New("gateway: invalid native data request")

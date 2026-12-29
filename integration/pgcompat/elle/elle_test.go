@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 func app(k, v int) Op {

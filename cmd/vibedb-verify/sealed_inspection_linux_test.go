@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 func TestVerifierSealedSidecarInspectionIsReadOnly(t *testing.T) {
