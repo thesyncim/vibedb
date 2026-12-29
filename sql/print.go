@@ -836,10 +836,14 @@ func (p *printer) setValue(v *SetValue) {
 	case v.Null:
 		p.word("NULL")
 	case v.TypedConstant:
-		p.typedConstant(v.Cast, ScalarCastHintNone, v.Operand)
+		p.typedConstant(v.Cast, v.CastHint, v.Operand)
 	case v.Cast == ScalarCastNumeric:
-		p.typedConstant(v.Cast, ScalarCastHintInt8, v.Operand)
-	case v.Operand.Type != SQLTypeUnknown && v.Operand.Kind == OperandNumber:
+		hint := v.CastHint
+		if hint == ScalarCastHintNone {
+			hint = ScalarCastHintInt8
+		}
+		p.typedConstant(v.Cast, hint, v.Operand)
+	case v.Operand.Type != SQLTypeUnknown && (v.Operand.Kind == OperandNumber || v.Operand.Kind == OperandString):
 		p.operand(Operand{Kind: v.Operand.Kind, Text: v.Operand.Text})
 		p.raw("::")
 		p.raw(sqlTypeCastSpelling(v.Operand.Type))

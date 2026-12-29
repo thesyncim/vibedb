@@ -35,6 +35,7 @@ type SetValue struct {
 	Null          bool
 	TypedConstant bool
 	Cast          ScalarCastTarget
+	CastHint      ScalarCastHint
 	Pos           int
 }
 
@@ -588,6 +589,7 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 		// float typed-string operands remain strings until cast/evaluation.
 		value.TypedConstant = target != ScalarCastNumeric || operand.Kind == OperandString
 		value.Cast = target
+		value.CastHint = castTargetHint(target, head.text)
 		s.advance()
 		return value, nil
 	}
