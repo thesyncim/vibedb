@@ -247,16 +247,10 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	arena := o.arena
 	arenaLen := uint64(len(arena))
 	bucket32 := uint32(bucket)
-	count := int(o.count.Load())
-	if count > len(records) {
+	count32, used64, countsOK := o.validatedCounts()
+	if !countsOK {
 		return 0, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	count32 := uint32(count)
-	used := o.used.Load()
-	if used > uint32(len(arena)) {
-		return 0, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	used64 := uint64(used)
 	var seenSlots [storeio.CommonPrimaryLeafWideSlots / 64]uint64
 	n := 0
 	newerGeneration := uint64(0)
@@ -470,16 +464,10 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
 	arena := o.arena
 	arenaLen := uint64(len(arena))
 	bucket32 := uint32(bucket)
-	count := int(o.count.Load())
-	if count > len(records) {
+	count32, used64, countsOK := o.validatedCounts()
+	if !countsOK {
 		return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	count32 := uint32(count)
-	used := o.used.Load()
-	if used > uint32(len(arena)) {
-		return dst[:0], storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	used64 := uint64(used)
 	scratch := primaryUnifiedMultiSlotPool.Get()
 	scratch.reset(1024)
 	defer primaryUnifiedMultiSlotPool.Put(scratch)
@@ -550,6 +538,18 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecords(
 		return dst[:0], err
 	}
 	return out[:n], nil
+}
+
+func (o *primaryUnifiedOverlay) validatedCounts() (count32 uint32, used64 uint64, ok bool) {
+	count := int(o.count.Load())
+	if count > len(o.records) {
+		return 0, 0, false
+	}
+	used := o.used.Load()
+	if used > uint32(len(o.arena)) {
+		return 0, 0, false
+	}
+	return uint32(count), uint64(used), true
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecordsFromHead(

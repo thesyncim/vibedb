@@ -103,6 +103,26 @@ func (o *primaryUnifiedOverlay) visibleRecord(
 	return nil, nil
 }
 
+// matchRecord reports whether record matches bucket, hash, and key within used.
+func (o *primaryUnifiedOverlay) matchRecord(
+	record *primaryUnifiedOverlayRecord,
+	bucket32 uint32,
+	hash uint64,
+	key []byte,
+	used uint32,
+) (keyEnd uint64, matched bool, ok bool) {
+	keyEnd = uint64(record.keyOffset) + uint64(record.keyLen)
+	if keyEnd > uint64(used) {
+		return 0, false, false
+	}
+	return keyEnd,
+		record.hash == hash &&
+			record.bucket == bucket32 &&
+			record.keyLen == uint16(len(key)) &&
+			bytes.Equal(o.arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)], key),
+		true
+}
+
 // pendingKeyReservationWide reports the newest pending fold shape for key.
 // Absence means the immutable base is still the final shape and therefore has
 // no conservative wide charge. This intentionally ignores folded generations:
@@ -120,23 +140,16 @@ func (o *primaryUnifiedOverlay) pendingKeyReservationWide(
 	folded := o.folded.Load()
 	used := o.used.Load()
 	bucket32 := uint32(bucket)
-	keyLen := uint16(len(key))
 	for head != 0 {
 		if int(head) > len(o.records) {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		record := &o.records[head-1]
-		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
-		if keyEnd > uint64(used) {
+		_, matched, ok := o.matchRecord(record, bucket32, hash, key, used)
+		if !ok {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		if record.generation > folded &&
-			record.hash == hash &&
-			record.bucket == bucket32 &&
-			record.keyLen == keyLen &&
-			bytes.Equal(
-				o.arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)], key,
-			) {
+		if record.generation > folded && matched {
 			return record.reservationWide != 0, nil
 		}
 		head = record.previous
@@ -169,18 +182,13 @@ func (o *primaryUnifiedOverlay) sameSizeReusableRecord(
 	folded := o.folded.Load()
 	used := o.used.Load()
 	bucket32 := uint32(bucket)
-	keyLen := uint16(len(key))
 	for head != 0 {
 		if int(head) > len(o.records) {
 			return nil, false
 		}
 		record := &o.records[head-1]
-		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
-		if record.hash == hash &&
-			record.bucket == bucket32 &&
-			record.keyLen == keyLen &&
-			keyEnd <= uint64(used) &&
-			bytes.Equal(o.arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)], key) {
+		keyEnd, matched, ok := o.matchRecord(record, bucket32, hash, key, used)
+		if ok && matched {
 			// This is the newest record for the key. Never search through an
 			// ineligible latest record and alias an older version underneath it.
 			valueEnd := uint64(record.valueOff) + uint64(record.valueLen)

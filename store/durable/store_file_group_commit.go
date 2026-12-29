@@ -681,61 +681,49 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 			request.err = presentErr
 			continue
 		}
+		var batchErr error
 		switch request.kind {
 		case primaryMutationPut:
-			err := batch.Put(request.key, request.value)
-			if err != nil {
-				if errors.Is(err, ErrBatchTooLarge) {
-					// Caller issued a single-doc Put; never surface batch limits.
-					// Defer this and all later requests so FIFO order (and
-					// same-key visibility) is strictly preserved.
-					request.needsDirect = true
-					needsDirect = true
-					batchFull = true
-				} else {
-					request.err = err
-				}
-				continue
+			batchErr = batch.Put(request.key, request.value)
+			if batchErr == nil {
+				request.created = !present
+				combiner.seen[seenAt].present = true
+				stagedCount++
 			}
-			request.created = !present
-			combiner.seen[seenAt].present = true
-			stagedCount++
 		case primaryMutationPutIfAbsent:
 			if present {
 				request.created = false
 				continue
 			}
-			err := batch.Put(request.key, request.value)
-			if err != nil {
-				if errors.Is(err, ErrBatchTooLarge) {
-					request.needsDirect = true
-					needsDirect = true
-					batchFull = true
-				} else {
-					request.err = err
-				}
-				continue
+			batchErr = batch.Put(request.key, request.value)
+			if batchErr == nil {
+				request.created = true
+				combiner.seen[seenAt].present = true
+				stagedCount++
 			}
-			request.created = true
-			combiner.seen[seenAt].present = true
-			stagedCount++
 		case primaryMutationDelete:
-			err := batch.Delete(request.key)
-			if err != nil {
-				if errors.Is(err, ErrBatchTooLarge) {
-					request.needsDirect = true
-					needsDirect = true
-					batchFull = true
-				} else {
-					request.err = err
-				}
-				continue
+			batchErr = batch.Delete(request.key)
+			if batchErr == nil {
+				request.deleted = present
+				combiner.seen[seenAt].present = false
+				stagedCount++
 			}
-			request.deleted = present
-			combiner.seen[seenAt].present = false
-			stagedCount++
 		default:
 			request.err = errors.New("vibedb: invalid primary mutation kind")
+			continue
+		}
+		if batchErr != nil {
+			if errors.Is(batchErr, ErrBatchTooLarge) {
+				// Caller issued a single-doc op; never surface batch limits.
+				// Defer this and all later requests so FIFO order (and
+				// same-key visibility) is strictly preserved.
+				request.needsDirect = true
+				needsDirect = true
+				batchFull = true
+			} else {
+				request.err = batchErr
+			}
+			continue
 		}
 	}
 

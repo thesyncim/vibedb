@@ -277,6 +277,19 @@ func (l *TxnLog) ReconfigureUnminted(options TxnLogOptions) error {
 	return nil
 }
 
+func (l *TxnLog) verifyUnownedRootLocked() error {
+	if l.checkpointGroup != nil || l.checkpointGroupRetired {
+		return ErrCheckpointGroupOwned
+	}
+	if l.poison != nil {
+		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
+	}
+	if l.root == nil || l.rootInfo == nil {
+		return fmt.Errorf("vibedb: transaction log directory is not open")
+	}
+	return l.verifyRootDirectoryLocked()
+}
+
 // EnsureMinted eagerly creates txn.vtm with the retained profile. The complete
 // registered catalog is re-proved against the pinned directory before create,
 // and the created or already-open marker is then re-proved against every
@@ -288,17 +301,7 @@ func (l *TxnLog) EnsureMinted() error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
-	}
-
-	if l.poison != nil {
-		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
-	}
-	if l.root == nil || l.rootInfo == nil {
-		return fmt.Errorf("vibedb: transaction log directory is not open")
-	}
-	if err := l.verifyRootDirectoryLocked(); err != nil {
+	if err := l.verifyUnownedRootLocked(); err != nil {
 		return err
 	}
 	if err := l.ensureMintedLocked(); err != nil {

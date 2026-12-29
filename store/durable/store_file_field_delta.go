@@ -44,6 +44,23 @@ type FieldDeltaBatchOp struct {
 	Err      error
 }
 
+func firstFieldDeltaErr(ops []FieldDeltaBatchOp) error {
+	for i := range ops {
+		if ops[i].Err != nil {
+			return ops[i].Err
+		}
+	}
+	return nil
+}
+
+func (c *Table) applyFieldDeltaBatchDirect(ops []FieldDeltaBatchOp) error {
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	fc := c.getOrCreateFieldDeltaCombiner()
+	c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
+	return firstFieldDeltaErr(ops)
+}
+
 // UpdateJSONIntFieldDirectBatch applies K single-key top-level canonical
 // integer field mutations in one writer wave: one overlay prepareBatch, one
 // sorted compact binary field-delta VRED batch journal record (PrepareBatch),
@@ -72,20 +89,10 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		return nil
 	}
 	if len(ops) > groupCommitMaxBatch {
-		c.writer.Lock()
-		defer c.writer.Unlock()
-		fc := c.getOrCreateFieldDeltaCombiner()
-		c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
-		for i := range ops {
-			if ops[i].Err != nil {
-				return ops[i].Err
-			}
-		}
-		return nil
+		return c.applyFieldDeltaBatchDirect(ops)
 	}
 	eligible := 0
 	lastEligible := -1
-	needsDirect := false
 	for i := range ops {
 		op := &ops[i]
 		op.Handled = false
@@ -97,23 +104,10 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 			continue
 		}
 		if len(op.Key) > fieldDeltaInlineKeyCap || len(op.FieldKey) > fieldDeltaInlineFieldKeyCap {
-			needsDirect = true
-			break
+			return c.applyFieldDeltaBatchDirect(ops)
 		}
 		eligible++
 		lastEligible = i
-	}
-	if needsDirect {
-		c.writer.Lock()
-		defer c.writer.Unlock()
-		fc := c.getOrCreateFieldDeltaCombiner()
-		c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
-		for i := range ops {
-			if ops[i].Err != nil {
-				return ops[i].Err
-			}
-		}
-		return nil
 	}
 	if eligible == 0 {
 		return nil
@@ -131,12 +125,7 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		if c.writer.TryLock() {
 			c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
 			c.writer.Unlock()
-			for i := range ops {
-				if ops[i].Err != nil {
-					return ops[i].Err
-				}
-			}
-			return nil
+			return firstFieldDeltaErr(ops)
 		}
 	} else if st > 0 && time.Now().UnixNano() >= st {
 		fc.leaderState.CompareAndSwap(st, 0)

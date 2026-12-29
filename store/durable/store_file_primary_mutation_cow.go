@@ -318,16 +318,23 @@ func (c *Table) cowBufferedPrimaryMutation(
 	return nextLeaf, becameEmpty, filledEmpty, nil
 }
 
-func (c *Table) rewritePrimaryCatalogNode(
+func (c *Table) rewritePrimaryCatalogNodeAt(
 	tx *storeio.WriteTransaction,
 	generation uint64,
 	node storeio.GlobalTabletCatalogNodeView,
 	logicalID, nearOffset uint64,
+	low bool,
 	pageBytes uint32,
 	childID uint32,
 	childRef storeio.PageRef,
 ) (storeio.PageRef, error) {
-	page, err := tx.AllocateNear(storeio.PagePrimaryCatalog, pageBytes, logicalID, nearOffset)
+	var page storeio.TransactionPage
+	var err error
+	if low {
+		page, err = tx.AllocateLow(storeio.PagePrimaryCatalog, pageBytes, logicalID)
+	} else {
+		page, err = tx.AllocateNear(storeio.PagePrimaryCatalog, pageBytes, logicalID, nearOffset)
+	}
 	if err != nil {
 		return storeio.PageRef{}, err
 	}
@@ -340,6 +347,18 @@ func (c *Table) rewritePrimaryCatalogNode(
 		return storeio.PageRef{}, err
 	}
 	return page.Ref(), nil
+}
+
+func (c *Table) rewritePrimaryCatalogNode(
+	tx *storeio.WriteTransaction,
+	generation uint64,
+	node storeio.GlobalTabletCatalogNodeView,
+	logicalID, nearOffset uint64,
+	pageBytes uint32,
+	childID uint32,
+	childRef storeio.PageRef,
+) (storeio.PageRef, error) {
+	return c.rewritePrimaryCatalogNodeAt(tx, generation, node, logicalID, nearOffset, false, pageBytes, childID, childRef)
 }
 
 func (c *Table) stagePrimaryMutationLeafAndParents(
@@ -419,21 +438,7 @@ func (c *Table) stagePrimaryMutationLeafAndParents(
 	if !ok {
 		return storeio.PageRef{}, storeio.PageRef{}, false, storeio.ErrGlobalTabletCatalogCorrupt
 	}
-	if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		c.primaryMutationBounds(tx), locator, cow.Root,
-	); err != nil {
-		return storeio.PageRef{}, storeio.PageRef{}, false, err
-	}
-	if err := tabletPage.Stage(); err != nil {
+	if err := c.stageTabletRootPage(tabletPage, generation, c.primaryMutationBounds(tx), locator, cow.Root); err != nil {
 		return storeio.PageRef{}, storeio.PageRef{}, false, err
 	}
 	catalogRef, err := c.rewritePrimaryCatalogNode(
@@ -467,12 +472,11 @@ func (c *Table) stagePrimaryMutationLeafAndParents(
 	if !c.primaryRouter.Load().CanUpdateLeaf(resident, nextLeaf, generation) {
 		return storeio.PageRef{}, storeio.PageRef{}, false, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	for _, ref := range [...]storeio.PageRef{
+	oldRefs := [...]storeio.PageRef{
 		path.leafRoute.Ref, path.anchorRoute.Ref, path.tabletRoute.Ref, path.catalogRef,
-	} {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return storeio.PageRef{}, storeio.PageRef{}, false, err
-		}
+	}
+	if err := c.appendPrimaryRetirements(state, oldRefs[:]); err != nil {
+		return storeio.PageRef{}, storeio.PageRef{}, false, err
 	}
 	if path.hasBranch {
 		if err := c.appendPrimaryRetirement(state, path.branchRef); err != nil {

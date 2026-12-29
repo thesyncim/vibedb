@@ -592,18 +592,7 @@ func (l *TxnLog) validateMissingCheckpointGroupActivation(
 
 	collections := make([]*Table, 0, len(requests))
 	for i := range requests {
-		cfg := collectionOpenConfig{
-			deferJournalReplay:           true,
-			checkpointGroupNamespaceHeld: true,
-		}
-		if recovery.absent {
-			cfg.absentLog = true
-		} else {
-			cfg.decisions = recovery.decisions
-		}
-		collection, openErr := openTable(
-			requests[i].File, requests[i].Options, cfg,
-		)
+		collection, openErr := recovery.openTable(requests[i])
 		if openErr != nil {
 			return errors.Join(
 				fmt.Errorf("%w: inspect missing-certificate member: %w", ErrCheckpointGroupCorrupt, openErr),

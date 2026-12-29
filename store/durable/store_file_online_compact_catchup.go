@@ -415,21 +415,7 @@ func (c *Table) rewriteCatchupPathToSink(
 		FileEnd:                max(curState.fileEnd, sink.BuildFileEnd()),
 		NextLogicalID:          max(curState.root.NextLogicalID, sink.BuildNextLogicalID()),
 	}
-	if _, encErr := storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: gen,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		bounds, locator, cow.Root,
-	); encErr != nil {
-		return storeio.PageRef{}, superseded, encErr
-	}
-	if stageErr := tabletPage.Stage(); stageErr != nil {
+	if stageErr := c.stageTabletRootPage(tabletPage, gen, bounds, locator, cow.Root); stageErr != nil {
 		return storeio.PageRef{}, superseded, stageErr
 	}
 	catalogRef, rwErr := rewriteCatalogNodeToSink(

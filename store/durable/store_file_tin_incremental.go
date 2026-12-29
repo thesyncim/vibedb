@@ -57,31 +57,7 @@ func (snap *Snapshot) buildTinSnapshotIncremental(
 		if !ok {
 			return nil, false, nil
 		}
-		return (&tinSnapshotBuild{
-			generation:        generation,
-			pathIndex:         base.pathIndex,
-			pathSlots:         slotsCopy,
-			indexCount:        idxCount,
-			readerCount:       base.readerCount,
-			sectionCount:      base.sectionCount,
-			layerCount:        base.layerCount,
-			dead:              base.dead,
-			baseEpoch:         base.baseEpoch,
-			keys:              base.keys,
-			keyOverrides:      base.keyOverrides,
-			keyAppended:       base.keyAppended,
-			slots:             base.slots,
-			paths:             paths,
-			baseKeyToOrdinal:  base.baseKeyToOrdinal,
-			deltaKeyToOrdinal: base.deltaKeyToOrdinal,
-			leafRefs:          base.leafRefs,
-			deltaLeafRefs:     base.deltaLeafRefs,
-			leafRefCount:      base.numLeafRefs(),
-			baseBucketKeys:    base.baseBucketKeys,
-			deltaBucketKeys:   base.deltaBucketKeys,
-			liveRows:          base.liveRows,
-			sharesBase:        true,
-		}).seal(file), true, nil
+		return base.cloneForGeneration(generation, paths, slotsCopy, idxCount, true).seal(file), true, nil
 	}
 	if base.diskBacked() {
 		return base.applyLayeredDiff(snap.TypedTupleSchema(), paths, generation, diff)
@@ -311,11 +287,60 @@ func (b *tinSnapshotBuild) applyHeapDiff(
 	for _, ix := range idxSlice {
 		ix.Seal()
 	}
-	return (&tinSnapshotBuild{
+	return b.withOrdinals(generation, paths, pathSlots, len(paths), 0, nil, 0, t).seal(nil), true, nil
+}
+
+func (b *tinSnapshotBuild) cloneForGeneration(
+	generation uint64,
+	paths []tinDefSpec,
+	pathSlots []tinPathSlot,
+	indexCount int,
+	sharesBase bool,
+) *tinSnapshotBuild {
+	return &tinSnapshotBuild{
 		generation:        generation,
 		pathIndex:         b.pathIndex,
 		pathSlots:         pathSlots,
-		indexCount:        len(paths),
+		indexCount:        indexCount,
+		readerCount:       b.readerCount,
+		sectionCount:      b.sectionCount,
+		layerCount:        b.layerCount,
+		dead:              b.dead,
+		baseEpoch:         b.baseEpoch,
+		keys:              b.keys,
+		keyOverrides:      b.keyOverrides,
+		keyAppended:       b.keyAppended,
+		slots:             b.slots,
+		paths:             paths,
+		baseKeyToOrdinal:  b.baseKeyToOrdinal,
+		deltaKeyToOrdinal: b.deltaKeyToOrdinal,
+		leafRefs:          b.leafRefs,
+		deltaLeafRefs:     b.deltaLeafRefs,
+		leafRefCount:      b.numLeafRefs(),
+		baseBucketKeys:    b.baseBucketKeys,
+		deltaBucketKeys:   b.deltaBucketKeys,
+		liveRows:          b.liveRows,
+		sharesBase:        sharesBase,
+	}
+}
+
+func (b *tinSnapshotBuild) withOrdinals(
+	generation uint64,
+	paths []tinDefSpec,
+	pathSlots []tinPathSlot,
+	indexCount, layerCount int,
+	dead *tin.Tombstones,
+	baseEpoch uint64,
+	t *tinOrdinalTable,
+) *tinSnapshotBuild {
+	return &tinSnapshotBuild{
+		generation:        generation,
+		pathIndex:         b.pathIndex,
+		pathSlots:         pathSlots,
+		indexCount:        indexCount,
+		layerCount:        layerCount,
+		dead:              dead,
+		baseEpoch:         baseEpoch,
 		keys:              t.baseKeys,
 		keyOverrides:      t.keyOverrides,
 		keyAppended:       t.keyAppended,
@@ -329,7 +354,7 @@ func (b *tinSnapshotBuild) applyHeapDiff(
 		baseBucketKeys:    t.baseBucketKeys,
 		deltaBucketKeys:   t.deltaBucketKeys,
 		liveRows:          t.liveRows,
-	}).seal(nil), true, nil
+	}
 }
 
 // Layered derivation bounds. A delta folds back onto disk two ways: every
@@ -486,25 +511,5 @@ func (b *tinSnapshotBuild) applyLayeredDiff(
 	if !ok {
 		return nil, false, nil
 	}
-	return (&tinSnapshotBuild{
-		generation:        generation,
-		pathIndex:         b.pathIndex,
-		pathSlots:         pathSlots,
-		layerCount:        len(paths),
-		dead:              dead,
-		baseEpoch:         b.baseEpoch,
-		keys:              t.baseKeys,
-		keyOverrides:      t.keyOverrides,
-		keyAppended:       t.keyAppended,
-		slots:             t.slotMap(),
-		paths:             paths,
-		baseKeyToOrdinal:  t.baseKeyToOrdinal,
-		deltaKeyToOrdinal: t.deltaKeyToOrdinal,
-		leafRefs:          t.baseLeafRefs,
-		deltaLeafRefs:     t.deltaLeafRefs,
-		leafRefCount:      t.leafRefCount,
-		baseBucketKeys:    t.baseBucketKeys,
-		deltaBucketKeys:   t.deltaBucketKeys,
-		liveRows:          t.liveRows,
-	}).seal(file), true, nil
+	return b.withOrdinals(generation, paths, pathSlots, 0, len(paths), dead, b.baseEpoch, t).seal(file), true, nil
 }

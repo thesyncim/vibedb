@@ -359,17 +359,8 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	sc *DurableLateMatScratch,
 	maxWorkers int,
 ) (DurableLateMatResult, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return DurableLateMatResult{}, ErrClosed
-	}
-	if s.live != nil {
-		return DurableLateMatResult{}, nil
-	}
-	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
-		return DurableLateMatResult{Handled: false}, nil
-	}
-	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
-		return DurableLateMatResult{Handled: false}, nil
+	if ok, err := s.validateLateMatAgg(specs, acc, sc); !ok || err != nil {
+		return DurableLateMatResult{}, err
 	}
 	workers := s.resolveLateMatWorkers(maxWorkers)
 	if workers <= 1 {

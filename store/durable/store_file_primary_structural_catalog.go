@@ -6,6 +6,135 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+type stageablePage interface {
+	Bytes() []byte
+	Ref() storeio.PageRef
+	Stage() error
+}
+
+// stageTabletRootPage encodes a tablet root page header/payload and stages it.
+func (c *Table) stageTabletRootPage(
+	tabletPage stageablePage,
+	generation uint64,
+	bounds storeio.GlobalTabletCatalogBounds,
+	locator storeio.PageRef,
+	rawRoot []byte,
+) error {
+	if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
+		tabletPage.Bytes(),
+		storeio.PageHeader{
+			StoreID:    c.storeID,
+			Generation: generation,
+			LogicalID:  tabletPage.Ref().LogicalID,
+			PageSize:   storeio.GlobalTabletCatalogTabletBytes,
+			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
+				storeio.SegmentedTabletRouterRootBytes,
+			Kind: storeio.PageTabletRoute,
+		},
+		bounds, locator, rawRoot,
+	); err != nil {
+		return err
+	}
+	return tabletPage.Stage()
+}
+
+// appendPrimaryRetirements records every ref in refs for retirement.
+func (c *Table) appendPrimaryRetirements(state *fileStoreState, refs []storeio.PageRef) error {
+	for _, ref := range refs {
+		if err := c.appendPrimaryRetirement(state, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stageTabletAnchorPages allocates, encodes, and stages a tablet's anchor
+// pages together with its raw root and locator scratch slices. When
+// oldAnchorRefs is non-empty, matching page IDs allocate near their prior
+// offsets (COW copy).
+func (c *Table) stageTabletAnchorPages(
+	tx *storeio.WriteTransaction,
+	tabletID uint32,
+	generation uint64,
+	layout *storeio.TabletLayout,
+	oldAnchorRefs []storeio.PageRef,
+	rawBuf []byte,
+) (rawRoot, rawLocator []byte, pageCount int, err error) {
+	pageCount = layout.PageCount()
+	var smallPages [4]storeio.TransactionPage
+	anchorPages := smallPages[:]
+	if pageCount > len(anchorPages) {
+		anchorPages = make([]storeio.TransactionPage, pageCount)
+	}
+	var smallRefs [4]storeio.PageRef
+	anchorRefs := smallRefs[:]
+	if pageCount > len(anchorRefs) {
+		anchorRefs = make([]storeio.PageRef, pageCount)
+	} else {
+		anchorRefs = anchorRefs[:pageCount]
+	}
+	for pageID := range pageCount {
+		logicalID, ok := storeio.GlobalTabletCatalogAnchorLogicalID(
+			tabletID, uint8(pageID),
+		)
+		if !ok {
+			if oldAnchorRefs == nil {
+				return nil, nil, 0, ErrPrimaryMacroSplitRequired
+			}
+			return nil, nil, 0, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		var page storeio.TransactionPage
+		if pageID < len(oldAnchorRefs) && oldAnchorRefs[pageID] != (storeio.PageRef{}) {
+			page, err = tx.AllocateNear(
+				storeio.PagePrimaryAnchor,
+				storeio.SegmentedTabletRouterAnchorPageBytes,
+				logicalID, oldAnchorRefs[pageID].Offset,
+			)
+		} else {
+			page, err = tx.Allocate(
+				storeio.PagePrimaryAnchor,
+				storeio.SegmentedTabletRouterAnchorPageBytes,
+				logicalID,
+			)
+		}
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		anchorPages[pageID], anchorRefs[pageID] = page, page.Ref()
+	}
+	const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
+	rawLen := locatorEnd + pageCount*storeio.SegmentedTabletRouterAnchorPageBytes
+	if len(rawBuf) < rawLen {
+		if len(c.primaryLeafScratch) >= rawLen {
+			rawBuf = c.primaryLeafScratch[:rawLen]
+		} else {
+			rawBuf = make([]byte, rawLen)
+		}
+	}
+	rawRoot = rawBuf[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
+	rawLocator = rawBuf[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
+	rawAnchors := rawBuf[locatorEnd:rawLen:rawLen]
+	if _, _, _, _, err = layout.Encode(
+		rawRoot, rawLocator, rawAnchors,
+		storeio.SegmentedTabletRouterHeader{
+			StoreID: c.storeID, TabletID: tabletID, Generation: generation,
+			AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
+		},
+		anchorRefs,
+	); err != nil {
+		return nil, nil, 0, err
+	}
+	for pageID := range pageCount {
+		start := pageID * storeio.SegmentedTabletRouterAnchorPageBytes
+		copy(anchorPages[pageID].Bytes(),
+			rawAnchors[start:start+storeio.SegmentedTabletRouterAnchorPageBytes])
+		if err = anchorPages[pageID].Stage(); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	return rawRoot, rawLocator, pageCount, nil
+}
+
 // stageNewPrimaryTablet encodes one freshly allocated sibling tablet. Its leaf
 // handles are already staged in tx; this routine creates only the compact
 // bounded routing set (anchors, dense locator, and tablet root).
@@ -25,35 +154,6 @@ func (c *Table) stageNewPrimaryTablet(
 	}
 	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
 		return storeio.PageRef{}, 0, ErrPrimaryMacroSplitRequired
-	}
-	var smallPages [4]storeio.TransactionPage
-	anchorPages := smallPages[:]
-	if pageCount > len(anchorPages) {
-		anchorPages = make([]storeio.TransactionPage, pageCount)
-	}
-	var smallRefs [4]storeio.PageRef
-	anchorRefs := smallRefs[:]
-	if pageCount > len(anchorRefs) {
-		anchorRefs = make([]storeio.PageRef, pageCount)
-	} else {
-		anchorRefs = anchorRefs[:pageCount]
-	}
-	for pageID := range pageCount {
-		logicalID, ok := storeio.GlobalTabletCatalogAnchorLogicalID(
-			tabletID, uint8(pageID),
-		)
-		if !ok {
-			return storeio.PageRef{}, 0, ErrPrimaryMacroSplitRequired
-		}
-		page, err := tx.Allocate(
-			storeio.PagePrimaryAnchor,
-			storeio.SegmentedTabletRouterAnchorPageBytes,
-			logicalID,
-		)
-		if err != nil {
-			return storeio.PageRef{}, 0, err
-		}
-		anchorPages[pageID], anchorRefs[pageID] = page, page.Ref()
 	}
 	locatorLogical, ok := storeio.GlobalTabletCatalogLocatorLogicalID(tabletID)
 	if !ok {
@@ -77,36 +177,11 @@ func (c *Table) stageNewPrimaryTablet(
 	if err != nil {
 		return storeio.PageRef{}, 0, err
 	}
-
-	const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
-	anchorBytes := pageCount * storeio.SegmentedTabletRouterAnchorPageBytes
-	rawLen := locatorEnd + anchorBytes
-	var rawBuf []byte
-	if len(c.primaryLeafScratch) >= rawLen {
-		rawBuf = c.primaryLeafScratch[:rawLen]
-	} else {
-		rawBuf = make([]byte, rawLen)
-	}
-	rawRoot := rawBuf[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
-	rawLocator := rawBuf[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
-	rawAnchors := rawBuf[locatorEnd:rawLen:rawLen]
-	if _, _, _, _, err := layout.Encode(
-		rawRoot, rawLocator, rawAnchors,
-		storeio.SegmentedTabletRouterHeader{
-			StoreID: c.storeID, TabletID: tabletID, Generation: generation,
-			AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
-		},
-		anchorRefs,
-	); err != nil {
+	rawRoot, rawLocator, pageCount, err := c.stageTabletAnchorPages(
+		tx, tabletID, generation, &layout, nil, nil,
+	)
+	if err != nil {
 		return storeio.PageRef{}, 0, err
-	}
-	for pageID := range pageCount {
-		start := pageID * storeio.SegmentedTabletRouterAnchorPageBytes
-		copy(anchorPages[pageID].Bytes(),
-			rawAnchors[start:start+storeio.SegmentedTabletRouterAnchorPageBytes])
-		if err := anchorPages[pageID].Stage(); err != nil {
-			return storeio.PageRef{}, 0, err
-		}
 	}
 	locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntries(
 		rawLocator, leaves,
@@ -124,20 +199,7 @@ func (c *Table) stageNewPrimaryTablet(
 	if err := locatorPage.Stage(); err != nil {
 		return storeio.PageRef{}, 0, err
 	}
-	if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletLogical, PageSize: storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		bounds, locatorPage.Ref(), rawRoot,
-	); err != nil {
-		return storeio.PageRef{}, 0, err
-	}
-	if err := tabletPage.Stage(); err != nil {
+	if err := c.stageTabletRootPage(tabletPage, generation, bounds, locatorPage.Ref(), rawRoot); err != nil {
 		return storeio.PageRef{}, 0, err
 	}
 	bytes := uint64(storeio.GlobalTabletCatalogLocatorBytes +

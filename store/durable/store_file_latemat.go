@@ -272,6 +272,26 @@ func (c *Table) ExecuteLateMatAgg(
 	return sc.Snap.ExecuteLateMatAgg(query, specs, acc, sc)
 }
 
+func (s *Snapshot) validateLateMatAgg(
+	specs []storeio.LeafAggSpec,
+	acc []storeio.LeafAggAcc,
+	sc *DurableLateMatScratch,
+) (supported bool, err error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return false, ErrClosed
+	}
+	if s.live != nil {
+		return false, nil
+	}
+	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
+		return false, nil
+	}
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
+		return false, nil
+	}
+	return true, nil
+}
+
 // ExecuteLateMatAgg evaluates query over clean compact .vjc leaves pinned by s
 // and accumulates specs into acc directly over compressed streams.
 // On unsupported leaf/column/overflow, restores acc and returns Handled=false.
@@ -281,17 +301,8 @@ func (s *Snapshot) ExecuteLateMatAgg(
 	acc []storeio.LeafAggAcc,
 	sc *DurableLateMatScratch,
 ) (DurableLateMatResult, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return DurableLateMatResult{}, ErrClosed
-	}
-	if s.live != nil {
-		return DurableLateMatResult{}, nil
-	}
-	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
-		return DurableLateMatResult{Handled: false}, nil
-	}
-	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
-		return DurableLateMatResult{Handled: false}, nil
+	if ok, err := s.validateLateMatAgg(specs, acc, sc); !ok || err != nil {
+		return DurableLateMatResult{}, err
 	}
 	if s.Len() >= LateMatParallelMinRows {
 		if w := s.resolveLateMatWorkers(0); w > 1 {
