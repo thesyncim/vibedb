@@ -219,7 +219,9 @@ func allJoinPathComparisonsProven(
 func (s *Statement) optimizeLegacyTwoWayJoin(
 	resolve func(table string) (planner.JoinTableStats, bool, bool),
 ) error {
-	if s.tree == nil || len(s.tree.From) != 2 || s.relationJoin() != nil || s.hasDecorrelatedExists() {
+	if s.tree == nil || len(s.tree.From) != 2 || s.relationJoin() != nil ||
+		s.hasDecorrelatedExists() || s.window() != nil || s.setSQL() != nil ||
+		s.distinctOn != nil || s.extAgg != nil {
 		return nil
 	}
 	leftRef := &s.tree.From[0]

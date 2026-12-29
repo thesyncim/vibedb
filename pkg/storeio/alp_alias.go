@@ -2,11 +2,10 @@ package storeio
 
 import (
 	"bytes"
+	"github.com/thesyncim/vibecodec/alp"
+	"github.com/thesyncim/vibemem/memlife"
 	"math"
 	"strconv"
-	"sync"
-
-	"github.com/thesyncim/vibecodec/alp"
 )
 
 const (
@@ -38,12 +37,16 @@ func toALPDecimal(d ALPDecimal) alp.ALPDecimal {
 	return alp.ALPDecimal{Mant: d.Mant, Scale: d.Scale}
 }
 
-var alpSpanPool = sync.Pool{
-	New: func() any {
-		s := make([]alp.ColumnSpan, 0, 256)
-		return &s
+var alpSpanPool = memlife.NewPool(
+	func() *[]alp.ColumnSpan { s := make([]alp.ColumnSpan, 0, 256); return &s },
+	func(sp *[]alp.ColumnSpan) bool {
+		if cap(*sp) > 4096 {
+			return false
+		}
+		*sp = (*sp)[:0]
+		return true
 	},
-}
+)
 
 // ALPScratch holds reusable encoder/decoder scratch buffers backed by
 // github.com/thesyncim/vibecodec/alp.
@@ -152,7 +155,7 @@ func (v *ALPView) DecodeALPDecimalStringInto(dst []byte, row int) ([]byte, error
 }
 
 func (v *ALPView) DecodeAllALPDecimalStringsInto(data []byte, spans []ColumnSpan, sc *ALPScratch) ([]byte, []ColumnSpan, error) {
-	bp := alpSpanPool.Get().(*[]alp.ColumnSpan)
+	bp := alpSpanPool.Get()
 	var tmp []alp.ColumnSpan
 	var err error
 	data, tmp, err = v.inner.DecodeAllALPDecimalStringsInto(data, (*bp)[:0], sc)

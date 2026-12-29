@@ -1,8 +1,9 @@
 package storeio
 
 import (
-	"sync"
 	"unsafe"
+
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // IntegerGroupShapeWorkspace is caller-owned per-shape scratch for one
@@ -173,9 +174,7 @@ func (v *CompactPrimaryStripeView) VisitResolvedIntegerGroupsBatch(
 	return v.visitResolvedIntegerGroups(groupResolver, sumResolver, shapeSeen, shapeWork, batch, nil, visitBatch)
 }
 
-var integerGroupKeyScratchPool = sync.Pool{
-	New: func() any { return new([1024]byte) },
-}
+var integerGroupKeyScratchPool = memlife.NewPool[[1024]byte](nil, nil)
 
 func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 	groupResolver, sumResolver *UnifiedHoleResolver,
@@ -189,7 +188,7 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		len(shapeWork) < v.shapeCount {
 		return false, nil
 	}
-	keyScratchBuf := integerGroupKeyScratchPool.Get().(*[1024]byte)
+	keyScratchBuf := integerGroupKeyScratchPool.Get()
 	defer integerGroupKeyScratchPool.Put(keyScratchBuf)
 	keyScratch := keyScratchBuf[:]
 	usedOrdinals := shapeSeen[:v.shapeCount]

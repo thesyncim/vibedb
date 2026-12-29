@@ -1,13 +1,14 @@
 package query
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 
-func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
+func TestTieredExprExecutorCallOneParityAndZeroAllocs(t *testing.T) {
 	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
 	defer func() { _ = exec.Close() }()
 
@@ -24,7 +25,6 @@ func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
 		Sink:       exprjit.SinkMinMaxSumCount,
 	}
 
-	// Small repeated calls promote at JITPromoteHits (4).
 	var cols [exprjit.MaxCols][]int64
 	cols[0] = make([]int64, 64)
 	cols[1] = make([]int64, 64)
@@ -37,23 +37,17 @@ func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
 	if err := exprjit.EvalInterpreted(p, &inSmall, &want); err != nil {
 		t.Fatal(err)
 	}
-	for hit := 1; hit <= JITPromoteHits; hit++ {
-		got = exprjit.EvalResult{}
-		if err := exec.Eval(p, &inSmall, &got); err != nil {
-			t.Fatalf("hit %d: %v", hit, err)
-		}
-		if got != want {
-			t.Fatalf("hit %d mismatch: got %+v, want %+v", hit, got, want)
-		}
-		if hit < JITPromoteHits && exec.IsCompiled(p) {
-			t.Fatalf("hit %d promoted too early", hit)
-		}
+	tier, err := exec.EvalWithTier(p, &inSmall, &got)
+	if err != nil {
+		t.Fatalf("call 1: %v", err)
+	}
+	if got != want {
+		t.Fatalf("call 1 mismatch: got %+v, want %+v", got, want)
 	}
 	if !exec.IsCompiled(p) {
-		t.Fatalf("expected program to promote after %d hits", JITPromoteHits)
+		t.Fatalf("expected call-1 InstantJIT compile (tier=%d)", tier)
 	}
 
-	// Warm zero-alloc gate.
 	if a := alloctest.PerRun(50, func() {
 		var r exprjit.EvalResult
 		_ = exec.Eval(p, &inSmall, &r)
@@ -61,7 +55,20 @@ func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
 		t.Fatalf("TieredExprExecutor warm allocs = %v, want 0", a)
 	}
 
-	// Large call (>= 4096 rows) promotes immediately on first call.
+	// Literal-changed query reuses lifted template at Tier 0 / Tier 1.
+	pLit := *p
+	pLit.Nodes = append([]exprjit.Node(nil), p.Nodes...)
+	pLit.Nodes[1] = exprjit.ConstI64(25)
+	want, got = exprjit.EvalResult{}, exprjit.EvalResult{}
+	if err := exprjit.EvalInterpreted(&pLit, &inSmall, &want); err != nil {
+		t.Fatal(err)
+	}
+	tierLit, err := exec.EvalWithTier(&pLit, &inSmall, &got)
+	if err != nil || got != want {
+		t.Fatalf("literal-change: tier=%d err=%v got=%+v want=%+v", tierLit, err, got, want)
+	}
+
+	// Large call (>= 4096 rows) executes and verifies on call #1.
 	pBig := &exprjit.Program{
 		NumCols: 2,
 		Nodes: []exprjit.Node{
@@ -89,4 +96,21 @@ func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
 	if got != want || !exec.IsCompiled(pBig) {
 		t.Fatalf("large call mismatch/not-compiled: got=%+v want=%+v compiled=%v", got, want, exec.IsCompiled(pBig))
 	}
+	if exec.Stats().TotalEvals == 0 {
+		t.Fatalf("expected non-zero InstantJIT stats")
+	}
+
+	// Concurrent evaluation + clean close drain check.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				var r exprjit.EvalResult
+				_ = exec.Eval(p, &inSmall, &r)
+			}
+		}()
+	}
+	wg.Wait()
 }
