@@ -795,7 +795,7 @@ func asPGErrorIn(err error, src string) *pgError {
 			e.position = pos
 			return e
 		}
-		return newError(sqlstateNumericValueOutOfRange, typ+" out of range")
+		return newError(sqlstateNumericValueOutOfRange, typ+" out of range").withCause(err)
 	}
 	e := asPGErrorAcyclic(err)
 	if e.code == sqlstateDivisionByZero {
@@ -943,6 +943,34 @@ func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
 		return "", 0, false
 	}
 	return lit, charPosition(src, quotePos), true
+}
+
+// reformatShapedLiteralCastError re-formats a literal cast/range error from a
+// shaped statement whose parameterized stmt.sql ($1) failed
+// extractLeadingLiteralCast, using the original simple query text while
+// preserving parameter redaction for non-literal casts.
+func reformatShapedLiteralCastError(pg *pgError, text string) *pgError {
+	if text == "" || pg == nil || pg.cause == nil {
+		return nil
+	}
+	if pg.code != sqlstateInvalidTextRepresentation && pg.code != sqlstateNumericValueOutOfRange {
+		return nil
+	}
+	var invText *query.ScalarInvalidTextError
+	var floatRange *query.ScalarFloatRangeError
+	var intRange *query.ScalarIntegerRangeError
+	if (errors.As(pg.cause, &invText) && (invText.Target == "REAL" || invText.Target == "DOUBLE PRECISION")) ||
+		errors.As(pg.cause, &floatRange) ||
+		errors.As(pg.cause, &intRange) {
+		if reformatted := asPGErrorIn(pg.cause, text); reformatted != nil &&
+			reformatted.message != pg.message {
+			if reformatted.cause == nil {
+				reformatted.withCause(pg.cause)
+			}
+			return reformatted
+		}
+	}
+	return nil
 }
 
 func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok bool) {

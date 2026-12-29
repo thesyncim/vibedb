@@ -228,7 +228,7 @@ func (s *session) appendDMLComplete(kind sqlast.Kind, affected int64) {
 func (s *session) writeDMLError(err error, sql string, remapShape bool) *pgError {
 	pg := s.backendError(err, sql)
 	if remapShape {
-		_ = s.shapeError(pg)
+		_ = s.shapeError(pg, "")
 	}
 	s.w.errorResponse(pg)
 	if pg.severity == "FATAL" {

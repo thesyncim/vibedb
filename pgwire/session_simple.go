@@ -385,13 +385,22 @@ func (s *session) runShaped(text string) (bool, error) {
 			return true, err
 		}
 	}
-	return true, s.shapeError(s.execute(p, 0))
+	return true, s.shapeError(s.execute(p, 0), text)
 }
 
-// shapeError points err into the text of the statement that ran.
-func (s *session) shapeError(err error) error {
+// shapeError points err into the text of the statement that ran. When a shaped
+// statement fails on a leading literal cast/range error whose parameterized
+// stmt.sql ($1) failed extractLeadingLiteralCast, re-format from pg.cause
+// against text while preserving parameter redaction for non-literal casts.
+func (s *session) shapeError(err error, text string) error {
 	var pg *pgError
-	if errors.As(err, &pg) && pg != nil && pg.position != 0 {
+	if !errors.As(err, &pg) || pg == nil {
+		return err
+	}
+	if reformatted := reformatShapedLiteralCastError(pg, text); reformatted != nil {
+		return reformatted
+	}
+	if pg.position != 0 {
 		pg.position = s.shape.position(pg.position-1) + 1
 	}
 	return err
