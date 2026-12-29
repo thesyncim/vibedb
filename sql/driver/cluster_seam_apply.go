@@ -297,6 +297,7 @@ func (h *ReadSessionHandle) SetPointExecution(p any, options query.ExecOptions) 
 		options.Workers = driverQueryWorkers
 	}
 	h.pointPtr = p
+	h.conn.setPointExecution(p)
 	h.conn.exec.Options = options
 	h.conn.adoptClock(options.Clock)
 	h.session.state = SessionIdle
