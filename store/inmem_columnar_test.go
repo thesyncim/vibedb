@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 )
 
 func hasPtrField(t reflect.Type) bool {

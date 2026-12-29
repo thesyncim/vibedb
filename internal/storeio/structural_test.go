@@ -134,7 +134,16 @@ func TestStructuralTimestampRangeAtLastWholeSecond(t *testing.T) {
 	src = append(src, 'T', 0, 1, width, 'Z')
 	src = binary.LittleEndian.AppendUint64(src, 0)
 	src = binary.LittleEndian.AppendUint64(src, last/scale)
-	src = packTimestampDeltas(src, []int64{0, last}, 0, scale, width)
+	// Pack two 34-bit deltas: 0 and last/scale.
+	var packed [9]byte
+	d1 := uint64(last / scale)
+	for bit := uint(0); bit < uint(width); bit++ {
+		if (d1>>bit)&1 != 0 {
+			pos := uint(width) + bit
+			packed[pos>>3] |= 1 << (pos & 7)
+		}
+	}
+	src = append(src, packed[:]...)
 	raw := RawStreamView{kind: RawStreamStructural, rows: 2}
 	if err := DecodeStructuralColumnInto(&raw.st, src); err != nil {
 		t.Fatal(err)

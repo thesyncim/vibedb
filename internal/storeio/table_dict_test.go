@@ -54,7 +54,16 @@ func TestTableDictRoundTripAndExtend(t *testing.T) {
 		t.Fatalf("f0=%d err=%v", f0, err)
 	}
 	gen7 := b.Build()
-	f0Dup, err := b.AddFSSTTable(&gen7.fsstEncs[f0], &sc)
+	dec0, ok := gen7.FSSTDecoder(f0)
+	if !ok {
+		t.Fatalf("missing FSST decoder %d", f0)
+	}
+	var tbl0 fsstTable
+	tbl0.reset()
+	for i := range dec0.symCnt {
+		tbl0.add(fsstSymbol{val: dec0.syms[i], len: dec0.lens[i]})
+	}
+	f0Dup, err := b.AddFSSTTable(&tbl0, &sc)
 	if err != nil || f0Dup != f0 {
 		t.Fatalf("AddFSSTTable dup: got %d want %d err=%v", f0Dup, f0, err)
 	}

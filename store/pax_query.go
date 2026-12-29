@@ -2,7 +2,7 @@ package store
 
 import (
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 )
 
 func (t *PAXTable) blockSet() paxBlockSet {

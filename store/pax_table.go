@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibecodec/paxblock"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -98,7 +98,7 @@ type PAXSnapshot struct {
 	scratchP memlife.Pool[paxblock.QueryScratch]
 }
 
-// PAXTable is a self-morphing multi-block HTAP table backed by internal/paxblock.
+// PAXTable is a self-morphing multi-block HTAP table backed by vibecodec/paxblock.
 //
 // Writes append to the L1-resident hot tail micro-block (~15 ns PK lookups).
 // When the hot tail fills to BlockRows (or Flush is called), it is

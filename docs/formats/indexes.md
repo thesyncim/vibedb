@@ -836,8 +836,8 @@ dedicated authenticated stream (`traversalMagic = 0x31534642`, ASCII `"BFS1"`):
 > `VSB1.VCS1`).
 
 Authoritative sources:
-[`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
-[`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go).
+[`vibecodec/vcs1/vcs1_stats.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats.go),
+[`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go).
 
 **Header (32 bytes, little-endian):**
 
@@ -960,7 +960,7 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VJDS` dense term leaf | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
 | `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
-| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go), [`internal/storeio/vli2_pgm_build.go`](../../internal/storeio/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
+| `VLI2` PGM index | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go), [`vibecodec/vli2/vli2_pgm_build.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vli2/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
 | `LCI1` learned-CDF dir | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
 | `BFF1` Binary Fuse filter | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
 | `EF01` Elias-Fano sequence | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
@@ -978,6 +978,6 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VRNG0001` range sidecar | [`internal/rangeidx/persist.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/rangeidx/persist.go) | `vrngHeaderMagic`, `vrngFooterMagic`, `SaveToFile`, `WriteTo` |
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
-| `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
+| `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`vibecodec/vcs1/vcs1_stats_builder.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/vcs1/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
 | `BSI1` bit-sliced index | [`postings/vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
 | `VBD1` string dict BSI | [`postings/vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |

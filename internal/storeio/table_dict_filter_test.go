@@ -16,7 +16,15 @@ import (
 func encodeNonCanonicalVFD1(t testing.TB, dict *TableDict, id uint16, rows [][]byte, seed int64) []byte {
 	t.Helper()
 	rng := rand.New(rand.NewSource(seed))
-	enc := &dict.fsstEncs[id]
+	dec, ok := dict.FSSTDecoder(id)
+	if !ok {
+		t.Fatalf("missing FSST decoder %d", id)
+	}
+	var enc fsstTable
+	enc.reset()
+	for i := range dec.symCnt {
+		enc.add(fsstSymbol{val: dec.syms[i], len: dec.lens[i]})
+	}
 	lens := make([]int, len(rows))
 	var comp []byte
 	for i, r := range rows {
@@ -102,29 +110,6 @@ func bruteFilterIn(t testing.TB, col *TableDictFSSTColumn, needles [][]byte) []u
 		}
 	}
 	return want
-}
-
-func TestTableDictFSSTBlockMasksMatchScalar(t *testing.T) {
-	rng := rand.New(rand.NewSource(99))
-	for n := 0; n <= 16; n++ {
-		lens := make([]byte, n)
-		for i := range n {
-			lens[i] = byte(rng.Intn(256))
-		}
-		for _, target := range []uint8{0, 1, 7, 15, 127, 255} {
-			if got, want := fsstBlockLenEqMaskImpl(lens, target), fsstBlockLenEqMaskScalar(lens, target); got != want {
-				t.Fatalf("eq n=%d target=%d: got=%#x want=%#x", n, target, got, want)
-			}
-			if got, want := fsstBlockLenGeMaskImpl(lens, target), fsstBlockLenGeMaskScalar(lens, target); got != want {
-				t.Fatalf("ge n=%d target=%d: got=%#x want=%#x", n, target, got, want)
-			}
-		}
-		for _, rngPair := range [][2]uint8{{0, 0}, {0, 255}, {10, 20}, {100, 100}, {200, 250}, {50, 10}} {
-			if got, want := fsstBlockLenRangeMaskImpl(lens, rngPair[0], rngPair[1]), fsstBlockLenRangeMaskScalar(lens, rngPair[0], rngPair[1]); got != want {
-				t.Fatalf("range n=%d [%d,%d]: got=%#x want=%#x", n, rngPair[0], rngPair[1], got, want)
-			}
-		}
-	}
 }
 
 func TestTableDictFSSTFilterParity(t *testing.T) {

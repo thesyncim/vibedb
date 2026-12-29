@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibecodec/vjw1"
 )
 
 const (
@@ -25,13 +26,9 @@ const (
 	RecoveryRecordKindCompressedBatch      = recoveryRecordKindCompressedBatch
 	RecoveryRecordKindCompressedDeltaBatch = recoveryRecordKindCompressedDeltaBatch
 
-	vjwBatchHeaderSize = 16
-	// vjwBatchMinCompressEntries skips compression on empty batches.
+	vjwBatchHeaderSize         = vjw1.BatchHeaderSize
 	vjwBatchMinCompressEntries = 1
-	// vjwBatchMinCompressBytes skips front-coding and LZ4 probing on small
-	// OLTP batches (under 2 KiB), including packed journals whose sectorSize
-	// is 8 bytes, so tiny commits pay zero compression-probe overhead.
-	vjwBatchMinCompressBytes = 2048
+	vjwBatchMinCompressBytes   = vjw1.MinCompressBytes
 )
 
 // vjwCompressorCacheCap bounds retained *lz4.Compressor instances (~139 KiB
@@ -64,6 +61,7 @@ func putVJWCompressor(c *lz4.Compressor) {
 // DrainVJWCompressorCache drops all cached *lz4.Compressor instances so callers
 // or tests can reclaim retained memory explicitly.
 func DrainVJWCompressorCache() {
+	vjw1.DrainCompressorCache()
 	for i := range vjwCompressorSlots {
 		vjwCompressorSlots[i].Store(nil)
 	}

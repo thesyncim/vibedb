@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibekit/crc32c"
 )
 
 func verifyVLI2ExactUint64(t *testing.T, label string, keys []uint64, v *VLI2View, probes []uint64) {
@@ -19,7 +21,7 @@ func verifyVLI2ExactUint64(t *testing.T, label string, keys []uint64, v *VLI2Vie
 		if lo < 0 || hi > len(keys) || lo > hi {
 			t.Fatalf("%s key=%d: out-of-range bounds [%d, %d) for n=%d", label, k, lo, hi, len(keys))
 		}
-		if k > v.minKey && k <= v.maxKey && hi-lo > maxSpan {
+		if len(keys) > 0 && k > keys[0] && k <= keys[len(keys)-1] && hi-lo > maxSpan {
 			t.Fatalf("%s key=%d: span %d exceeds 2*eps+3=%d", label, k, hi-lo, maxSpan)
 		}
 		if want < lo || want > hi {
@@ -258,7 +260,7 @@ func TestVLI2CorruptionFailClosed(t *testing.T) {
 	}
 
 	reCRC := func(buf []byte) []byte {
-		c := crc32.Checksum(buf[:len(buf)-4], vli2CRCTable)
+		c := crc32.Checksum(buf[:len(buf)-4], crc32c.Table)
 		binary.LittleEndian.PutUint32(buf[len(buf)-4:], c)
 		return buf
 	}
@@ -285,10 +287,14 @@ func TestVLI2CorruptionFailClosed(t *testing.T) {
 	}
 
 	// Valid CRC but NaN slope / negative slope / huge intercept on segment 0.
-	if len(raw) >= vli2HeaderLen+8+vli2SegmentLen+4 {
+	const (
+		headerLen  = 40
+		segmentLen = 24
+	)
+	if len(raw) >= headerLen+8+segmentLen+4 {
 		badNaN := slices.Clone(raw)
 		numLevels := int(badNaN[7])
-		segOff := vli2HeaderLen + (numLevels+1)*4
+		segOff := headerLen + (numLevels+1)*4
 		binary.LittleEndian.PutUint64(badNaN[segOff+8:segOff+16], math.Float64bits(math.NaN()))
 		if _, err := OpenVLI2View(reCRC(badNaN)); err == nil {
 			t.Fatal("expected error for NaN slope")
@@ -303,22 +309,6 @@ func TestVLI2CorruptionFailClosed(t *testing.T) {
 		if _, err := OpenVLI2View(reCRC(badIC)); err == nil {
 			t.Fatal("expected error for out-of-range intercept")
 		}
-	}
-}
-
-func TestVLI2ClampHelpersNoOverflow(t *testing.T) {
-	const eps = int64(VLI2MaxEpsilon)
-	for _, pred := range []int64{math.MinInt64, math.MinInt64 + 1, -eps, 0, 50, math.MaxInt64 - 1, math.MaxInt64} {
-		lo := vli2SubClamp(pred, eps+1, 0, 100)
-		hi := vli2AddClamp(pred, eps+2, lo, 100)
-		if lo < 0 || lo > hi || hi > 100 {
-			t.Fatalf("pred=%d got invalid clamped range [%d, %d)", pred, lo, hi)
-		}
-	}
-	// Verify extreme segment prediction saturates cleanly without wrapping.
-	seg := vli2Segment{key: 0, slope: 1e18, intercept: math.MaxInt64 - 10}
-	if got := seg.predict(math.MaxUint64); got < 0 {
-		t.Fatalf("predict wrapped negative: %d", got)
 	}
 }
 
