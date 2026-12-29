@@ -182,10 +182,11 @@ func (s *Statement) prepareDecorrelatedExists() error {
 				// as a boolean scalar subquery (lowerCorrelatedExists).
 				continue
 			}
-			if canLowerCorrelatedAggregateCompare(predicate) {
+			if s.canLowerCorrelatedScalarCompare(predicate) {
 				// A correlated aggregate scalar comparison changes empty-input
-				// cardinality and runs per row as a scalar subquery
-				// (lowerCorrelatedExists).
+				// cardinality, and a multi-level correlated scalar comparison
+				// reads an inherited outer binding; both run per row as a
+				// scalar subquery (lowerCorrelatedExists).
 				continue
 			}
 			return err
@@ -938,7 +939,7 @@ func (s *Statement) lowerCorrelatedExistsExpr(expr *sqlast.Expr) (*sqlast.Expr, 
 		expr.Subquery.Correlation != nil && s.decorrelatedExistsFor(expr) == nil {
 		return existsTruth(expr), true
 	}
-	if canLowerCorrelatedAggregateCompare(expr) && s.decorrelatedExistsFor(expr) == nil {
+	if s.canLowerCorrelatedScalarCompare(expr) && s.decorrelatedExistsFor(expr) == nil {
 		return compareSubqueryTruth(expr), true
 	}
 	if len(expr.Kids) == 0 || s.decorrelatedExistsFor(expr) != nil {
@@ -963,7 +964,7 @@ func (s *Statement) lowerCorrelatedExistsExpr(expr *sqlast.Expr) (*sqlast.Expr, 
 	return &out, true
 }
 
-func canLowerCorrelatedAggregateCompare(expr *sqlast.Expr) bool {
+func (s *Statement) canLowerCorrelatedScalarCompare(expr *sqlast.Expr) bool {
 	if expr == nil || expr.Kind != sqlast.ExprCompare || expr.Subquery == nil ||
 		expr.Subquery.Correlation == nil || expr.Path == nil || expr.RightPath != nil {
 		return false
@@ -979,7 +980,57 @@ func canLowerCorrelatedAggregateCompare(expr *sqlast.Expr) bool {
 		return false
 	}
 	_, hasAgg := firstProjectionAggregatePos(child)
-	return hasAgg && validateCorrelationSpec(child.Correlation) == nil
+	if hasAgg && validateCorrelationSpec(child.Correlation) == nil {
+		return true
+	}
+	hasOuterDepth := false
+	for i := range child.Correlation.Bindings {
+		b := &child.Correlation.Bindings[i]
+		if b.Depth > 1 {
+			hasOuterDepth = true
+			break
+		}
+	}
+	return hasOuterDepth && s.validateScalarCorrelationSpec(child.Correlation) == nil
+}
+
+func (s *Statement) validateScalarCorrelationSpec(spec *sqlast.CorrelationSpec) error {
+	if spec == nil {
+		return fmt.Errorf("correlation metadata is absent")
+	}
+	for i := range spec.Bindings {
+		b := &spec.Bindings[i]
+		if len(b.Segments) == 0 {
+			return fmt.Errorf("correlation metadata does not identify a non-root path")
+		}
+		if b.Depth == 1 {
+			if b.Source != 0 {
+				return fmt.Errorf("correlation metadata does not identify a non-root path in the single outer relation")
+			}
+			continue
+		}
+		if _, ok := lookupOuterParamBinding(s, b); !ok {
+			return fmt.Errorf("correlation metadata does not identify an inherited outer binding")
+		}
+	}
+	for i := range spec.References {
+		reference := &spec.References[i]
+		if reference.Path == nil || reference.Binding < 0 ||
+			reference.Binding >= len(spec.Bindings) {
+			return fmt.Errorf("correlation reference metadata is invalid")
+		}
+		for prior := 0; prior < i; prior++ {
+			if spec.References[prior].Path == reference.Path {
+				return fmt.Errorf("one correlated path occurrence maps to multiple references")
+			}
+		}
+		b := &spec.Bindings[reference.Binding]
+		if b.Source != reference.Path.Source ||
+			!lateralSegmentsEqual(b.Segments, reference.Path.Segments) {
+			return fmt.Errorf("correlated path metadata does not match its binding")
+		}
+	}
+	return nil
 }
 
 func compareSubqueryTruth(expr *sqlast.Expr) *sqlast.Expr {
