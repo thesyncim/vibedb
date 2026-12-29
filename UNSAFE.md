@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 39 non-test Go files that import `unsafe`:
+The root module contains 38 non-test Go files that import `unsafe`:
 
 ```text
 pgwire/extended.go
@@ -53,7 +53,6 @@ pkg/storeio/common_primary_leaf.go
 pkg/storeio/common_primary_unified_scalar_capacity.go
 pkg/storeio/compact_primary_integer_groups.go
 pkg/storeio/compact_primary_merge.go
-pkg/storeio/generation_leases.go
 pkg/storeio/image_spool_mmap_windows.go
 pkg/storeio/path_unix.go
 pkg/storeio/primary_graph.go

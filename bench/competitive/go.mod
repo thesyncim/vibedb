@@ -53,7 +53,7 @@ require (
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibeexpr v0.3.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
-	github.com/thesyncim/vibemem v0.3.3 // indirect
+	github.com/thesyncim/vibemem v0.4.0 // indirect
 	github.com/thesyncim/vibetin v0.4.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect

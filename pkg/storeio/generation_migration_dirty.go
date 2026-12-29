@@ -4,93 +4,69 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/thesyncim/vibemem/genlease"
 )
 
-var ErrGenerationMigrationStarved = errors.New("vibedb: generation migration reconciliation starved")
+// ErrGenerationMigrationStarved reports that bounded reconciliation exhausted
+// its configured round budget while dirty work remained.
+var ErrGenerationMigrationStarved = genlease.ErrReconcileStarved
 
-// GenerationMigrationDirtySet is a fixed-memory coalescing set of immutable
-// source leaf identities dirtied while a replacement generation is copied.
-// A full set rejects the publication observer before visibility, providing
-// explicit foreground backpressure rather than losing reconciliation work.
+// GenerationMigrationReconcileStats summarizes work performed by Reconcile.
+type GenerationMigrationReconcileStats = genlease.ReconcileStats
+
+// GenerationMigrationDirtySet wraps genlease.DirtySet with canonical
+// publication-descriptor decoding and storeio error mapping. mu serializes
+// multi-key ObservePublication calls against Drain without heap-allocating
+// iterator closures.
 type GenerationMigrationDirtySet struct {
-	mu         sync.Mutex
-	entries    []uint64
-	used       int
-	generation uint64
-	topology   bool
+	mu    sync.Mutex
+	inner *genlease.DirtySet
 }
 
+func mapDirtyErr(err error) error {
+	if errors.Is(err, genlease.ErrDirtySetFull) {
+		return ErrQueueFull
+	}
+	if errors.Is(err, genlease.ErrInvalidArgument) {
+		return fmt.Errorf("%w: %v", ErrInvalidWrite, err)
+	}
+	return err
+}
+
+// NewGenerationMigrationDirtySet allocates a bounded coalescing dirty set.
 func NewGenerationMigrationDirtySet(capacity int) (*GenerationMigrationDirtySet, error) {
-	if capacity < 1 || capacity&(capacity-1) != 0 {
-		return nil, fmt.Errorf("%w: migration dirty-set capacity", ErrInvalidWrite)
+	ds, err := genlease.NewDirtySet(capacity)
+	if err != nil {
+		return nil, mapDirtyErr(err)
 	}
-	return &GenerationMigrationDirtySet{entries: make([]uint64, capacity)}, nil
-}
-
-func s3MixHash(k uint64) uint64 {
-	k ^= k >> 30
-	k *= 0xbf58476d1ce4e5b9
-	k ^= k >> 27
-	k *= 0x94d049bb133111eb
-	k ^= k >> 31
-	return k
-}
-
-func (s *GenerationMigrationDirtySet) markLocked(id uint64) error {
-	// Stored values are biased so zero remains the empty marker.
-	if id == ^uint64(0) {
-		return fmt.Errorf("%w: migration dirty identity", ErrInvalidWrite)
-	}
-	value := id + 1
-	mask := uint64(len(s.entries) - 1)
-	for probe := uint64(0); probe < uint64(len(s.entries)); probe++ {
-		at := (s3MixHash(id) + probe) & mask
-		if s.entries[at] == value {
-			return nil
-		}
-		if s.entries[at] == 0 {
-			s.entries[at] = value
-			s.used++
-			return nil
-		}
-	}
-	return ErrQueueFull
+	return &GenerationMigrationDirtySet{inner: ds}, nil
 }
 
 // Mark coalesces one source identity without allocating.
 func (s *GenerationMigrationDirtySet) Mark(id uint64, generation uint64) error {
-	if s == nil || generation == 0 {
+	if s == nil {
 		return fmt.Errorf("%w: migration dirty mark", ErrInvalidWrite)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.markLocked(id); err != nil {
-		return err
-	}
-	if generation > s.generation {
-		s.generation = generation
-	}
-	return nil
+	err := s.inner.Mark(id, generation)
+	s.mu.Unlock()
+	return mapDirtyErr(err)
 }
 
-// MarkTopology conservatively requests a complete rooted revalidation when a
-// publication has no key-local descriptor (or changes routing itself).
+// MarkTopology conservatively requests a complete rooted revalidation.
 func (s *GenerationMigrationDirtySet) MarkTopology(generation uint64) error {
-	if s == nil || generation == 0 {
+	if s == nil {
 		return fmt.Errorf("%w: migration topology mark", ErrInvalidWrite)
 	}
 	s.mu.Lock()
-	s.topology = true
-	if generation > s.generation {
-		s.generation = generation
-	}
+	err := s.inner.MarkTopology(generation)
 	s.mu.Unlock()
-	return nil
+	return mapDirtyErr(err)
 }
 
-// ObservePublication returns a required committer observer. route maps each
-// canonical mutation key to its immutable source-leaf identity. A topology-
-// only descriptor conservatively requests root/vector revalidation.
+// ObservePublication returns a required committer observer mapping each
+// canonical mutation key to its immutable source-leaf identity.
 func (s *GenerationMigrationDirtySet) ObservePublication(
 	route func(key []byte) (uint64, bool),
 ) func(uint64, []byte) error {
@@ -118,72 +94,50 @@ func (s *GenerationMigrationDirtySet) ObservePublication(
 			if !ok {
 				return fmt.Errorf("%w: migration publication route", ErrInvalidWrite)
 			}
-			if err := s.markLocked(id); err != nil {
-				return err
+			if err := s.inner.Mark(id, generation); err != nil {
+				return mapDirtyErr(err)
 			}
 		}
 		if mutations == 0 {
-			s.topology = true
-		}
-		if generation > s.generation {
-			s.generation = generation
+			return mapDirtyErr(s.inner.MarkTopology(generation))
 		}
 		return nil
 	}
 }
 
-// Drain appends the current coalesced identities into caller-owned dst and
-// atomically begins the next reconciliation round. topology means the caller
-// must also revalidate the complete root/router vector. No steady allocation
-// occurs when dst has capacity s.Capacity().
-func (s *GenerationMigrationDirtySet) Drain(
-	dst []uint64,
-) (ids []uint64, generation uint64, topology bool) {
+// Drain appends the current coalesced identities into caller-owned dst.
+func (s *GenerationMigrationDirtySet) Drain(dst []uint64) ([]uint64, uint64, bool) {
 	if s == nil {
 		return dst, 0, false
 	}
 	s.mu.Lock()
-	for at, value := range s.entries {
-		if value != 0 {
-			dst = append(dst, value-1)
-			s.entries[at] = 0
-		}
-	}
-	generation, topology = s.generation, s.topology
-	s.used, s.topology = 0, false
+	ids, generation, topology := s.inner.Drain(dst)
 	s.mu.Unlock()
-	return dst, generation, topology
+	return ids, generation, topology
 }
 
+// Capacity returns the fixed entry capacity of the dirty set.
 func (s *GenerationMigrationDirtySet) Capacity() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.entries)
+	return s.inner.Capacity()
 }
 
-type GenerationMigrationReconcileStats struct {
-	Rounds, Recopied, TopologyRevalidations int
-	ObservedGeneration                      uint64
-}
-
-// Reconcile drains bounded dirty rounds outside the final
-// writer fence. New publications observed during callbacks enter the next
-// round. Exhausting maxRounds is a typed starvation result; callers should
-// pause/back off before retrying rather than monopolizing foreground writes.
-func (dirty *GenerationMigrationDirtySet) Reconcile(
+// Reconcile drains bounded dirty rounds outside the final writer fence.
+func (s *GenerationMigrationDirtySet) Reconcile(
 	maxRounds int,
 	scratch []uint64,
 	recopy func(id uint64) error,
 	revalidateTopology func() error,
 ) (GenerationMigrationReconcileStats, error) {
 	var stats GenerationMigrationReconcileStats
-	if dirty == nil || maxRounds < 1 || cap(scratch) < dirty.Capacity() ||
+	if s == nil || maxRounds < 1 || cap(scratch) < s.Capacity() ||
 		recopy == nil || revalidateTopology == nil {
 		return stats, fmt.Errorf("%w: migration reconcile", ErrInvalidWrite)
 	}
 	for round := 0; round < maxRounds; round++ {
-		ids, generation, topology := dirty.Drain(scratch[:0])
+		ids, generation, topology := s.Drain(scratch[:0])
 		if generation > stats.ObservedGeneration {
 			stats.ObservedGeneration = generation
 		}
@@ -204,20 +158,18 @@ func (dirty *GenerationMigrationDirtySet) Reconcile(
 			stats.Recopied++
 		}
 	}
-	ids, _, topology := dirty.Drain(scratch[:0])
+	ids, _, topology := s.Drain(scratch[:0])
 	if len(ids) != 0 || topology {
-		// Preserve the terminal work for a later backed-off retry. Re-marking can
-		// only fail if callbacks concurrently refilled the entire bounded set;
-		// that is already explicit queue backpressure and the migration aborts.
+		gen := max(stats.ObservedGeneration, 1)
 		for _, id := range ids {
-			if err := dirty.Mark(id, max(stats.ObservedGeneration, 1)); err != nil {
+			if err := s.Mark(id, gen); err != nil {
 				return stats, errors.Join(ErrGenerationMigrationStarved, err)
 			}
 		}
 		if topology {
-			dirty.mu.Lock()
-			dirty.topology = true
-			dirty.mu.Unlock()
+			if err := s.MarkTopology(gen); err != nil {
+				return stats, errors.Join(ErrGenerationMigrationStarved, err)
+			}
 		}
 		return stats, ErrGenerationMigrationStarved
 	}

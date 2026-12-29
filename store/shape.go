@@ -460,6 +460,10 @@ func (c *ShapeCache) allocSlots(n int) []uint32 {
 func (c *ShapeCache) internBytes(b []byte) string {
 	if len(c.chunk)+len(b) > cap(c.chunk) {
 		size := 2 * cap(c.chunk)
+		const (
+			internMinChunk = 1 << 10
+			internMaxChunk = 64 << 10
+		)
 		minimum := internMinChunk
 		if c.arenaMinBytes > 0 {
 			minimum = c.arenaMinBytes

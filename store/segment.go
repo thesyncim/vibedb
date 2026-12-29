@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibemem/intern"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -361,7 +362,7 @@ func (s *Segment) ensureShapeCache() *ShapeCache {
 func (s *Segment) sealIngest() {
 	s.scratch = nil
 	if s.valueDict != nil {
-		s.valueDict.seen = valueSeenSet{}
+		s.valueDict.seen = intern.SeenSet{}
 	}
 	// The conformance cache compiled shapes for the ingest this seal closes.
 	// Rebuilds re-seed from the surviving rows' Rec pointers and reads never
@@ -469,7 +470,7 @@ func (s *Segment) Reset() {
 		s.valueDict.values.Reset()
 		s.valueDict.refs = s.valueDict.refs[:0]
 		s.valueDict.splices = s.valueDict.splices[:0]
-		s.valueDict.seen.reset()
+		s.valueDict.seen.Reset()
 	}
 	// scratch and shapes deliberately survive. scratch is the spill build buffer,
 	// whose contents are always copied into a document's own tape and never
