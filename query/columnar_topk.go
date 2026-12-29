@@ -721,7 +721,7 @@ func appendColumnarTopKCol(dst *columnarTopKCol, src *columnbatch.Column, n, row
 			}
 			raw := src.Bytes(i)
 			off := len(*arena)
-			if off > math.MaxUint32 || len(raw) > math.MaxUint32-off {
+			if uint64(off) > math.MaxUint32 || uint64(len(raw)) > math.MaxUint32-uint64(off) {
 				return false
 			}
 			*arena = append(*arena, raw...)

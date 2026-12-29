@@ -94,6 +94,7 @@ type fileColumnarScratch struct {
 	cSc             CompressedExecScratch
 	cPreds          []CompressedPredicate
 	cWorkerScs      []*CompressedExecScratch
+	singleSnap      [1]*durable.Snapshot
 	sel16Buf        []uint16
 	compressedStats CompressedExecStats
 	mergeWG         sync.WaitGroup
@@ -131,6 +132,7 @@ func (s *fileColumnarScratch) release() {
 	s.cSc.Release()
 	s.cPreds = nil
 	s.cWorkerScs = nil
+	s.singleSnap[0] = nil
 	s.sel16Buf = nil
 	s.compressedStats = CompressedExecStats{}
 	s.cachedNames = nil
@@ -254,9 +256,9 @@ func (p *plan) tryRunFileColumnar(
 	// Route wide VCSB blocks through the unified compressed-domain executor
 	// (WSK1/VTT1 skip pruning + zero-decompress WHERE + late materialization).
 	if isWide {
-		var single [1]*durable.Snapshot
-		single[0] = snapshot
-		err := p.runMultiFileColumnarSnapshots(e, single[:], colNames, schema, sc, stats)
+		sc.singleSnap[0] = snapshot
+		err := p.runMultiFileColumnarSnapshots(e, sc.singleSnap[:], colNames, schema, sc, stats)
+		sc.singleSnap[0] = nil
 		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
 			return false, nil
 		}
