@@ -1004,7 +1004,7 @@ type databaseClusterState struct {
 }
 
 type connClusterState struct {
-	pointRead          *replicatedPointExecution
+	pointRead          any
 	routing            any
 	directWritesFenced bool
 }
@@ -1382,8 +1382,11 @@ func (c *conn) setDirectWritesFenced(v bool) {
 	setConnClusterField(c, func(st *connClusterState) *bool { return &st.directWritesFenced }, v)
 }
 
-func (c *conn) pointExecution() *replicatedPointExecution {
-	return getConnClusterField(c, func(st *connClusterState) **replicatedPointExecution { return &st.pointRead })
+func (c *conn) pointExecution() any {
+	return getConnClusterField(c, func(st *connClusterState) *any { return &st.pointRead })
+}
+func (c *conn) setPointExecution(v any) {
+	setConnClusterField(c, func(st *connClusterState) *any { return &st.pointRead }, v)
 }
 
 func (c *conn) clusterRouterRaw() any {

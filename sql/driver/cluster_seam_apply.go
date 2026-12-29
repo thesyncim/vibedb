@@ -297,6 +297,7 @@ func (h *ReadSessionHandle) SetPointExecution(p any, options query.ExecOptions) 
 		options.Workers = driverQueryWorkers
 	}
 	h.pointPtr = p
+	h.conn.setPointExecution(p)
 	h.conn.exec.Options = options
 	h.conn.adoptClock(options.Clock)
 	h.session.state = SessionIdle
@@ -801,6 +802,10 @@ func RunIdleSessionOp(s *Session, ctx context.Context, fn func(db DriverHost, po
 	}
 	return fn(s.conn.db.driverHost(), &s.conn.pointRaw)
 }
+
+// PointRows exports sql/driver's unexported rows type so ClusterSeam point
+// execution providers can name the return type of QueryPointExecution.
+type PointRows = rows
 
 // QueryPointExecution runs a bound point-execution query on s using raw point
 // bytes, keeping pointMaterializationBudget, pointSource, pointDocs, and rows

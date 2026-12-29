@@ -211,8 +211,6 @@ func lockReplicatedWriter(o ReplicatedOpenOptions, file *os.File) error {
 	return o.lockWriter(file)
 }
 
-type replicatedPointExecution struct{}
-
 type distributedTargetCommit struct {
 	id           [16]byte
 	revision     uint64
@@ -369,7 +367,16 @@ func (t *tx) checkDistributedTargetLocked() error {
 	return nil
 }
 
-func (s *stmt) queryPointExecution(context.Context, []any, [][]byte, [][]byte) (*rows, error) {
+type pointExecutionSeam interface {
+	QueryPointExecution(stmt StmtHost, point any, ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*PointRows, error)
+}
+
+func (s *stmt) queryPointExecution(ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*rows, error) {
+	if pe := s.conn.pointExecution(); pe != nil {
+		if seam, ok := currentClusterSeam().(pointExecutionSeam); ok {
+			return seam.QueryPointExecution(stmtHost{s: s}, pe, ctx, args, primaryPaths, candidateKeys)
+		}
+	}
 	return nil, ErrReplicatedReadReuseUnsupported
 }
 
