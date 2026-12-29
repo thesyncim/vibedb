@@ -566,11 +566,6 @@ func (s Snapshot) AppendIndexKeys(dst []string, name string, values ...vibejson.
 	return dst, err
 }
 
-// IndexKeys is the allocating convenience form of [Snapshot.AppendIndexKeys].
-func (s Snapshot) IndexKeys(name string, values ...vibejson.Index) ([]string, error) {
-	return s.AppendIndexKeys(nil, name, values...)
-}
-
 // AppendIndexRawKeys validates scalar JSON values and probes a declared index.
 // Scalar needles use fixed stack tape storage; with sufficient dst capacity,
 // the complete operation allocates nothing.
@@ -639,12 +634,6 @@ func (c *Table) AppendIndexMasks(dst []Mask, name string, values ...vibejson.Ind
 func (c *Table) AppendIndexCandidateMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
 	snap6, _ := c.Snapshot()
 	return snap6.AppendIndexCandidateMasks(dst, name, values...)
-}
-
-// IndexKeys probes the current Snapshot; see [Snapshot.IndexKeys].
-func (c *Table) IndexKeys(name string, values ...vibejson.Index) ([]string, error) {
-	snap5, _ := c.Snapshot()
-	return snap5.IndexKeys(name, values...)
 }
 
 // AppendIndexRawKeys probes the current Snapshot; see

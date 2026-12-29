@@ -201,7 +201,7 @@ func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {
 			ref := chunk.Docs.ShapeTapeRefAt(i)
 			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			var ok bool
-			total, ok = storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth, false)
+			total, ok = storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth)
 			if !ok {
 				valid = false
 				return false

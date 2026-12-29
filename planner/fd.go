@@ -196,18 +196,6 @@ func (e *EquivClasses) Canonical(col ColumnID) ColumnID {
 	return first
 }
 
-// ClassMembers returns all columns equivalent to col (including col itself).
-func (e *EquivClasses) ClassMembers(col ColumnID) ColSet {
-	if e == nil {
-		return NewColSet(col)
-	}
-	idx := e.findClass(col)
-	if idx < 0 {
-		return NewColSet(col)
-	}
-	return e.classes[idx].Members.Clone()
-}
-
 // ConstantOf returns the constant scalar bound to col's equivalence class, if any.
 func (e *EquivClasses) ConstantOf(col ColumnID) (string, bool) {
 	if e == nil {

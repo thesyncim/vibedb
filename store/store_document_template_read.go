@@ -63,25 +63,6 @@ func decodeTemplateSpan(source []byte, base uint64, kind uint8, spanIndex uint16
 	}
 }
 
-// TemplateSpan returns one field's source coordinates for a templated row,
-// packed as start | end<<16 into the row's original document bytes. Ordinal 0
-// is the whole-document root span; higher ordinals index template fields. It
-// lets a batch reader locate a field without widening the row to a classic tape.
-func (s *Segment) TemplateSpan(i int, template *DocumentTemplate, ordinal int) uint32 {
-	if ordinal == 0 {
-		start, end := storeRootSpan(s.RawAt(i))
-		return start | end<<16
-	}
-	sourceOff, srcLen, kind := s.templateRowMeta(i)
-	spanIndex := template.spanIndex[ordinal]
-	if spanIndex == ^uint16(0) {
-		return 0
-	}
-	span := decodeTemplateSpan(s.source, storeMappedCompactTapeOffset(sourceOff+uint64(srcLen)), kind, spanIndex)
-	runtime.KeepAlive(s.mappedDocs)
-	return span
-}
-
 // templateRowMeta extracts sourceOff, srcLen, and kind for mapped row i in one
 // descriptor load. Callers must keep s.mappedDocs alive past the last read of
 // s.source derived from these offsets.
