@@ -2,7 +2,6 @@ package query
 
 import (
 	"cmp"
-	"errors"
 	"math"
 	"math/bits"
 	"slices"
@@ -26,6 +25,20 @@ func (p *plan) emitColumnarGroupRow(e *Exec, r *Result, pt *columnarGroupTable, 
 		r.Columns[ci].Cells[rowOut] = cell
 	}
 	return nil
+}
+
+func collectGroupPartOrder(dst []uint64, parts []columnarGroupTable, totalGroups int) []uint64 {
+	order := dst[:0]
+	if cap(order) < totalGroups {
+		order = make([]uint64, 0, totalGroups)
+	}
+	for pi := range parts {
+		pHigh := uint64(pi) << 32
+		for ei := range parts[pi].entries {
+			order = append(order, pHigh|uint64(ei))
+		}
+	}
+	return order
 }
 
 func (p *plan) materializeGroupParts(
@@ -75,16 +88,7 @@ func (p *plan) materializeGroupParts(
 		return nil
 	}
 
-	order := sc.partOrder[:0]
-	if cap(order) < totalGroups {
-		order = make([]uint64, 0, totalGroups)
-	}
-	for pi := range parts {
-		pHigh := uint64(pi) << 32
-		for ei := range parts[pi].entries {
-			order = append(order, pHigh|uint64(ei))
-		}
-	}
+	order := collectGroupPartOrder(sc.partOrder, parts, totalGroups)
 	sc.partOrder = order
 
 	if len(order) > 1 {
@@ -169,12 +173,7 @@ func (p *plan) processColumnarGroupBatch(
 			}
 		}
 	}
-	h := *hashes
-	if cap(h) < active {
-		h = make([]uint64, active)
-	} else {
-		h = h[:active]
-	}
+	h := resetSliceCap(*hashes, active)
 	clear(h)
 	for _, vc := range p.groupCols {
 		slot := sc.valToBatch[vc]
@@ -302,10 +301,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 	var rowsScanned uint64
 	var batches uint64
 	var peakRows int
-	workers := stats.Workers
-	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
-		workers = 1
-	}
+	workers := columnarScanWorkerCount(stats.Workers, snapshot.Len())
 
 	var scanErr error
 	var ws []fileColumnarWorker
@@ -316,11 +312,8 @@ func (p *plan) runFileColumnarGroupedAgg(
 			}
 			return p.processColumnarGroupBatch(sc, b, &sc.groups, p.where, &sc.pred, nil, &sc.hashes, &sc.aggOps)
 		})
-		if errors.Is(scanErr, errColumnarNeedFallback) {
-			return false, nil
-		}
 		if scanErr != nil {
-			return true, scanErr
+			return columnarScanErr(scanErr)
 		}
 		handled, err := p.materializeColumnarGroups(e, sc)
 		if !handled || err != nil {
@@ -328,11 +321,9 @@ func (p *plan) runFileColumnarGroupedAgg(
 		}
 	} else {
 		ws = sc.ensureWorkers(workers)
+		resetColumnarWorkerStats(ws)
 		for w := 0; w < workers; w++ {
 			ws[w].groups.reset()
-			ws[w].rowsScanned = 0
-			ws[w].batches = 0
-			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
@@ -341,20 +332,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 			}
 			return p.processColumnarGroupBatch(sc, b, &ww.groups, p.where, &ww.pred, nil, &ww.hashes, &ww.aggOps)
 		})
-		if errors.Is(scanErr, errColumnarNeedFallback) {
-			return false, nil
-		}
 		if scanErr != nil {
-			return true, scanErr
+			return columnarScanErr(scanErr)
 		}
-		for w := 0; w < workers; w++ {
-			ww := &ws[w]
-			rowsScanned += ww.rowsScanned
-			batches += ww.batches
-			if ww.peakRows > peakRows {
-				peakRows = ww.peakRows
-			}
-		}
+		rowsScanned, batches, peakRows = sumColumnarWorkerStats(ws)
 		handled, err := p.mergeAndMaterializeColumnarGroups(e, sc, ws, workers)
 		if !handled || err != nil {
 			return handled, err
@@ -389,10 +370,7 @@ func (kv *columnarGroupKeyVal) cell(arena []byte, r *Result) Cell {
 	case columnbatch.TypeFloat64:
 		return Cell{kind: TypeNumber, word: math.Float64bits(kv.f64)}
 	case columnbatch.TypeBool:
-		if kv.bval {
-			return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-		}
-		return Cell{kind: TypeBool, raw: falseBytes}
+		return columnarBoolCell(kv.bval)
 	case columnbatch.TypeDecimal:
 		return columnarDecimalCell(kv.i64, kv.scale, r)
 	case columnbatch.TypeBytes:

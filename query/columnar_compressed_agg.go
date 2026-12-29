@@ -118,25 +118,11 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
-	if p.hasLimit && p.limit == 0 {
-		if err := e.Result.prepare(p, 0); err != nil {
+	if handled, usedCols, err := p.prepareSingleRowAggShortcut(e, len(projCols), stats.RowsTotal); handled {
+		if err != nil {
 			return true, err
 		}
-		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
-		return true, nil
-	}
-
-	// O(len(snaps)) metadata fast path for unfiltered COUNT(*).
-	if p.where == nil && p.allColumnarCountStar() {
-		r := &e.Result
-		if err := r.prepare(p, 1); err != nil {
-			return true, err
-		}
-		cnt := int64(stats.RowsTotal)
-		for i := range p.columns {
-			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
-		}
-		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, 0, 0, 0)
+		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, usedCols, 0, 0)
 		return true, nil
 	}
 
@@ -145,9 +131,9 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	workers := columnarWorkerCount(stats.Workers, len(snaps))
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
+	resetColumnarWorkerStats(ws)
 	for w := 0; w < workers; w++ {
 		ws[w].aggs = p.resetColumnarAggs(ws[w].aggs)
-		ws[w].rowsScanned, ws[w].batches, ws[w].peakRows = 0, 0, 0
 	}
 
 	isCountStarOnly := p.allColumnarCountStar()
@@ -178,18 +164,12 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				})
 			return err
 		})
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return false, nil
-	}
 	if scanErr != nil {
-		return true, scanErr
+		return columnarScanErr(scanErr)
 	}
 
-	var totalBatches uint64
-	var peakRows int
+	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 	for w := 0; w < workers; w++ {
-		totalBatches += ws[w].batches
-		peakRows = max(peakRows, ws[w].peakRows)
 		for ci := range p.columns {
 			if !sc.aggs[ci].merge(&ws[w].aggs[ci]) {
 				return false, nil
@@ -218,9 +198,9 @@ func (p *plan) runMultiColumnarGroupedAgg(
 	workers := columnarWorkerCount(stats.Workers, len(snaps))
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
+	resetColumnarWorkerStats(ws)
 	for w := 0; w < workers; w++ {
 		ws[w].groups.reset()
-		ws[w].rowsScanned, ws[w].batches, ws[w].peakRows = 0, 0, 0
 	}
 
 	cs, scanErr := scanWideSnapshotsParallel(snaps, workers, preds, cScs,
@@ -238,19 +218,11 @@ func (p *plan) runMultiColumnarGroupedAgg(
 				})
 			return err
 		})
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return false, nil
-	}
 	if scanErr != nil {
-		return true, scanErr
+		return columnarScanErr(scanErr)
 	}
 
-	var totalBatches uint64
-	var peakRows int
-	for w := 0; w < workers; w++ {
-		totalBatches += ws[w].batches
-		peakRows = max(peakRows, ws[w].peakRows)
-	}
+	_, totalBatches, peakRows := sumColumnarWorkerStats(ws)
 
 	handled, err := p.mergeAndMaterializeColumnarGroups(e, sc, ws, workers)
 	if !handled || err != nil {
@@ -314,10 +286,8 @@ func (p *plan) runMultiColumnarTopN(
 		e.finishMultiColumnarStats(sc, stats, CompressedExecStats{RowsTotal: stats.RowsTotal}, 1, len(projCols), 0, 0)
 		return true, nil
 	}
-	for _, pc := range p.columns {
-		if pc.value < 0 {
-			return false, nil
-		}
+	if !p.columnarTopNEligible() {
+		return false, nil
 	}
 	var orderSlotsBuf [16]int
 	var projSlotsBuf [32]int
@@ -326,9 +296,9 @@ func (p *plan) runMultiColumnarTopN(
 	workers := columnarWorkerCount(stats.Workers, len(snaps))
 	ws := sc.ensureWorkers(workers)
 	cScs := sc.ensureCompressedWorkers(workers)
+	resetColumnarWorkerStats(ws)
 	for w := 0; w < workers; w++ {
 		ws[w].topN.reset(k, p.order, len(p.columns))
-		ws[w].rowsScanned, ws[w].batches, ws[w].peakRows = 0, 0, 0
 	}
 
 	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
@@ -367,31 +337,14 @@ func (p *plan) runMultiColumnarTopN(
 				})
 			return err
 		})
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return false, nil
-	}
 	if scanErr != nil {
-		return true, scanErr
+		return columnarScanErr(scanErr)
 	}
 
-	var totalBatches uint64
-	var peakRows int
-	totalCount := 0
-	for w := 0; w < workers; w++ {
-		totalCount += ws[w].topN.count
-	}
-	if unbounded && totalCount > maxUnboundedOrderRows {
-		return false, nil
-	}
 	h := &ws[0].topN
-	for w := 0; w < workers; w++ {
-		totalBatches += ws[w].batches
-		if ws[w].peakRows > peakRows {
-			peakRows = ws[w].peakRows
-		}
-		if w > 0 {
-			h.mergeFrom(&ws[w].topN)
-		}
+	totalBatches, peakRows, ok := mergeTopNWorkers(h, ws, unbounded)
+	if !ok {
+		return false, nil
 	}
 
 	outRows := len(h.slots)
@@ -528,22 +481,9 @@ func (p *plan) runMultiColumnarFallback(
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					batches++
 					peakRows = max(peakRows, b.Rows)
-					if sel16 == nil {
-						for row := 0; row < b.Rows; row++ {
-							sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, row)
-							if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
-								return aerr
-							}
-						}
-						return nil
-					}
-					for _, r := range sel16 {
-						sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, int(r))
-						if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
-							return aerr
-						}
-					}
-					return nil
+					var aerr error
+					sc.rowJSON, aerr = appendColumnarFallbackRows(&sc.fallbackSeg, sc.rowJSON, b, sel16)
+					return aerr
 				})
 			return err
 		})

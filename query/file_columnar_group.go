@@ -139,6 +139,14 @@ func (g *columnarGroupTable) probeBucket(hash uint64, match func(e *columnarGrou
 	}
 }
 
+func (g *columnarGroupTable) initAggStates(planCols []planColumn) int {
+	aggStart := len(g.aggs)
+	for _, pc := range planCols {
+		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
+	}
+	return aggStart
+}
+
 func (g *columnarGroupTable) insertEntry(slot, hash uint64, keyStart, aggStart int) int {
 	entryIdx := len(g.entries)
 	g.entries = append(g.entries, columnarGroupEntry{
@@ -208,11 +216,7 @@ func (g *columnarGroupTable) findOrInsert(
 		g.keyStrs = append(g.keyStrs, gs)
 	}
 
-	aggStart := len(g.aggs)
-	for _, pc := range planCols {
-		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
-	}
-	return g.insertEntry(slot, hash, keyStart, aggStart), true
+	return g.insertEntry(slot, hash, keyStart, g.initAggStates(planCols)), true
 }
 
 type columnarAggOpCode uint8
@@ -292,11 +296,20 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 	keyStart := len(g.keys)
 	g.keys = append(g.keys, columnarGroupKeyVal{typ: colType, scale: scale, i64: v})
 	g.keyStrs = append(g.keyStrs, germanString{})
-	aggStart := len(g.aggs)
-	for _, pc := range planCols {
-		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
+	return g.insertEntry(slot, h, keyStart, g.initAggStates(planCols))
+}
+
+func (a *columnarGroupKeyVal) equalScalar(b *columnarGroupKeyVal, checkScale bool) bool {
+	switch a.typ {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		return a.i64 == b.i64 && (!checkScale || a.scale == b.scale)
+	case columnbatch.TypeFloat64:
+		return (math.IsNaN(a.f64) && math.IsNaN(b.f64)) || a.f64 == b.f64
+	case columnbatch.TypeBool:
+		return a.bval == b.bval
+	default:
+		return false
 	}
-	return g.insertEntry(slot, h, keyStart, aggStart)
 }
 
 func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []columnarGroupKeyVal, srcKeyStrs []germanString, srcArena []byte) bool {
@@ -312,27 +325,11 @@ func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []c
 		if a.typ != b.typ {
 			return false
 		}
-		switch a.typ {
-		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-			if a.i64 != b.i64 {
-				return false
-			}
-		case columnbatch.TypeFloat64:
-			if math.IsNaN(a.f64) && math.IsNaN(b.f64) {
-				continue
-			}
-			if math.Float64bits(a.f64) != math.Float64bits(b.f64) && !(a.f64 == 0 && b.f64 == 0) {
-				return false
-			}
-		case columnbatch.TypeBool:
-			if a.bval != b.bval {
-				return false
-			}
-		case columnbatch.TypeBytes:
+		if a.typ == columnbatch.TypeBytes {
 			if !g.keyStrs[entry.keyStart+k].Equal(srcKeyStrs[k], g.arena, srcArena) {
 				return false
 			}
-		default:
+		} else if !a.equalScalar(b, false) {
 			return false
 		}
 	}

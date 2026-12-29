@@ -2,12 +2,10 @@ package query
 
 import (
 	"errors"
-	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -222,15 +220,10 @@ func ScanCompressedFiltered(
 		// Build deduplicated decode column list covering projCols + any residual preds.
 		needCols := sc.projCols[:0]
 		for _, ci := range projCols {
-			if !slices.Contains(needCols, ci) {
-				needCols = append(needCols, ci)
-			}
+			addJoinCol(&needCols, ci)
 		}
 		for i := range residual {
-			ci := residual[i].Col
-			if !slices.Contains(needCols, ci) {
-				needCols = append(needCols, ci)
-			}
+			addJoinCol(&needCols, residual[i].Col)
 		}
 		sc.projCols = needCols
 		dst := sc.ensureDecodeBatch()
@@ -522,13 +515,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 	snaps []*durable.Snapshot,
 	schema *ColumnarSchema,
 ) error {
-	e.Result.fileData.reset()
-	e.Stats = ExecStats{}
-	e.Workspace.clearColumnarGroupOrdered()
-	if err := e.Workspace.cancel.err(); err != nil {
-		return err
-	}
-	n, err := normalizeFileOptions(e.Options)
+	n, err := beginFileColumnarExec(e)
 	if err != nil {
 		return err
 	}
@@ -545,11 +532,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 	}
 	stats := ExecStats{Workers: n.workers, RowsTotal: totalRows}
 	if nonEmpty == 0 || totalRows == 0 {
-		e.Stats = ExecStats{Workers: 1, ColumnarScan: true}
-		return p.runSnapshotRows(
-			&e.Result, store.Snapshot{}, heapCatalog{},
-			&e.Workspace, 1,
-		)
+		return p.runEmptyColumnarResult(e, 0)
 	}
 
 	var colNames []string
@@ -560,18 +543,12 @@ func (p *plan) runMultiFileColumnarSourceInto(
 			if snap == nil || snap.Len() == 0 {
 				continue
 			}
-			probeErr := snap.ScanColumnarInto(nil, &sc.batch, func(b *columnbatch.Batch) error {
-				sc.cachedNames = sc.cachedNames[:0]
-				for i := range b.Cols {
-					sc.cachedNames = append(sc.cachedNames, b.Cols[i].Name)
-				}
-				return errColumnarProbeHit
-			})
-			if probeErr != nil && !errors.Is(probeErr, errColumnarProbeHit) {
+			names, hit, probeErr := sc.probeColumnarNames(snap)
+			if probeErr != nil {
 				return probeErr
 			}
-			if errors.Is(probeErr, errColumnarProbeHit) {
-				colNames = sc.cachedNames
+			if hit {
+				colNames = names
 				break
 			}
 		}
@@ -582,11 +559,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 
 func (s *fileColumnarScratch) ensureCompressedWorkers(n int) []*CompressedExecScratch {
 	ws := s.ensureWorkers(n)
-	if cap(s.cWorkerScs) < n {
-		s.cWorkerScs = make([]*CompressedExecScratch, n)
-	} else {
-		s.cWorkerScs = s.cWorkerScs[:n]
-	}
+	s.cWorkerScs = resetSliceCap(s.cWorkerScs, n)
 	for i := 0; i < n; i++ {
 		s.cWorkerScs[i] = &ws[i].cSc
 	}
@@ -600,9 +573,6 @@ func (p *plan) canRunColumnarUnboundedOrder() bool {
 	if len(p.joins) != 0 || len(p.marks) != 0 || p.matchCount != 0 || p.correlationSlots != 0 || p.tinTopK.set {
 		return false
 	}
-	if p.runtimeSQLPaths {
-		return false
-	}
 	for i := range p.order {
 		if p.order[i].value < 0 {
 			return false
@@ -613,20 +583,7 @@ func (p *plan) canRunColumnarUnboundedOrder() bool {
 			return false
 		}
 	}
-	for i := range p.valuePaths {
-		if !p.valuePaths[i].topLevel {
-			return false
-		}
-	}
-	for i := range p.numPaths {
-		if !p.numPaths[i].topLevel {
-			return false
-		}
-	}
-	if p.where != nil && !p.where.canEvalColumnar() {
-		return false
-	}
-	return true
+	return p.canEvalColumnarPathsAndWhere()
 }
 
 func (p *plan) runMultiFileColumnarSnapshots(
@@ -641,8 +598,7 @@ func (p *plan) runMultiFileColumnarSnapshots(
 	sc.cPreds = preds
 
 	if alwaysFalse {
-		e.Stats = ExecStats{Workers: 1, RowsTotal: stats.RowsTotal, ColumnarScan: true}
-		return p.runSnapshotRows(&e.Result, store.Snapshot{}, heapCatalog{}, &e.Workspace, 1)
+		return p.runEmptyColumnarResult(e, stats.RowsTotal)
 	}
 
 	if p.canRunColumnarFastPlan() {
@@ -683,14 +639,8 @@ func (p *plan) runMultiFileColumnarSnapshots(
 
 func (e *Exec) finishMultiColumnarStats(sc *fileColumnarScratch, stats ExecStats, cs CompressedExecStats, workers int, projCols int, batches uint64, peakRows int) {
 	sc.compressedStats = cs
-	stats.Workers = workers
 	stats.RowsTotal = cs.RowsTotal
-	stats.RowsScanned = cs.RowsScanned
 	stats.DataSkippedStripes = uint64(cs.BlocksSkippedMinMax + cs.BlocksSkippedVTT1)
 	stats.DataSkippedRows = cs.RowsSkipped
-	stats.Batches = batches
-	stats.PeakBatchRows = peakRows
-	stats.ColumnarScan = true
-	stats.ColumnarProjectedCols = projCols
-	e.Stats = stats
+	e.finishFileColumnarStats(stats, workers, projCols, cs.RowsScanned, batches, peakRows)
 }
