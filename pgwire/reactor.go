@@ -13,25 +13,26 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibekit/coremesh"
 	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibekit/reactor"
 	"github.com/thesyncim/vibemem/memlife"
 	"golang.org/x/sys/unix"
 )
 
-type reactorEventKind uint8
+type reactorEventKind = reactor.EventKind
 
 const (
-	reactorEventWake reactorEventKind = iota
-	reactorEventRead
-	reactorEventWrite
-	reactorEventClose
+	reactorEventWake  = reactor.EventWake
+	reactorEventRead  = reactor.EventRead
+	reactorEventWrite = reactor.EventWrite
+	reactorEventClose = reactor.EventClose
 )
 
-type reactorArmState uint8
+type reactorArmState = reactor.ArmState
 
 const (
-	reactorArmNone reactorArmState = iota
-	reactorArmRead
-	reactorArmWrite
+	reactorArmNone  = reactor.ArmNone
+	reactorArmRead  = reactor.ArmRead
+	reactorArmWrite = reactor.ArmWrite
 )
 
 const (

@@ -466,7 +466,7 @@ func (b *joinBinding) admitProbe(cell scalar, pr *joinProbe) bool {
 	if cell.kind != kindString {
 		return false // table keys are strings; nothing else can name one
 	}
-	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
+	if b.bloom.active() && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
 		return false
 	}
 	pr.probes++

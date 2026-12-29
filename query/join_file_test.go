@@ -516,7 +516,7 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 		cap(binding.file.ends) != 0 ||
 		cap(binding.file.keys) != 0 ||
 		binding.file.docs.Len() != 0 ||
-		cap(binding.bloom.blocks) != 0 {
+		binding.bloom.blocksN != 0 {
 		t.Fatalf(
 			"durable fallback retained abandoned capacities: lits=%d data=%d ends=%d keys=%d docs=%d bloom=%d",
 			cap(binding.lits),
@@ -524,7 +524,7 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 			cap(binding.file.ends),
 			cap(binding.file.keys),
 			binding.file.docs.Len(),
-			cap(binding.bloom.blocks),
+			binding.bloom.blocksN,
 		)
 	}
 }

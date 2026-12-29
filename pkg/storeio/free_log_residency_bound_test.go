@@ -1,36 +1,57 @@
 package storeio
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // TestFreeLogResidencySkipsOptionalSegmentsPastTheLimit pins the replay-side
 // bound: segments a record names are always read, and a segment read only for
 // allocation quality is skipped when its published extents would not fit.
 func TestFreeLogResidencySkipsOptionalSegmentsPastTheLimit(t *testing.T) {
-	segments := []FreeSegment{
-		{FirstOffset: 0, LargestFree: 4096, Count: 100},
-		{FirstOffset: 1 << 20, LargestFree: 1 << 16, Count: 100},
-		{FirstOffset: 2 << 20, LargestFree: 1 << 18, Count: 100},
-		{FirstOffset: 3 << 20, LargestFree: 1 << 17, Count: 40},
+	w := newFreeLogTestWriter(t)
+	layout, err := MutableStoreLayout(testSuperblockPageSize)
+	if err != nil {
+		t.Fatal(err)
 	}
-	records := []freeLogRecord{{delta: FreeDelta{Extent: FreeExtent{Offset: 16}}}}
+	makeSeg := func(startPage, count, lengthPages int) FreeSegment {
+		extents := make([]FreeExtent, count)
+		stride := lengthPages + 1
+		for i := range extents {
+			extents[i] = FreeExtent{
+				Offset:            layout.DataStart + uint64(startPage+i*stride)*uint64(testSuperblockPageSize),
+				Length:            uint64(lengthPages) * uint64(testSuperblockPageSize),
+				RetiredGeneration: 1,
+			}
+		}
+		ref := w.image(extents)
+		return segmentOf(ref, extents)
+	}
+	seg0 := makeSeg(200, 10, 1) // mandatory (targeted by delta), 10 extents
+	seg1 := makeSeg(400, 10, 2) // optional, too large if limit only fits 15
+	seg2 := makeSeg(600, 10, 4) // optional, largest free
+	seg3 := makeSeg(800, 4, 3)  // optional, fits remaining 5 slots
+	index := w.index([]FreeSegment{seg0, seg1, seg2, seg3}, PageRef{})
+	delta := w.delta([]FreeDelta{{Op: FreeOpDelete, Extent: FreeExtent{Offset: seg0.FirstOffset}}}, PageRef{}, index)
 
-	// Mandatory segment 0 (100) plus one record leaves room for exactly one
-	// 40-extent segment: the two larger candidates are skipped although they
-	// hold the larger free extents and the budget would admit them.
-	resident := chooseFreeLogResidency(segments, records, 4, 150)
-	if want := []bool{true, false, false, true}; !equalBools(resident, want) {
-		t.Fatalf("resident = %v, want %v", resident, want)
+	_, pages, err := w.cache.replayExternalFreeLog(delta, w.bounds(), nil, 15, 4)
+	if err != nil {
+		t.Fatalf("replayExternalFreeLog: %v", err)
 	}
-	// With room for everything the budget alone decides, largest first.
-	resident = chooseFreeLogResidency(segments, records, 3, 1000)
-	if want := []bool{true, false, true, true}; !equalBools(resident, want) {
-		t.Fatalf("resident = %v, want %v", resident, want)
+	if want := []bool{true, false, false, true}; !equalBools(pages.Resident, want) {
+		t.Fatalf("resident = %v, want %v", pages.Resident, want)
 	}
-	// A mandatory segment is read even when it alone exceeds the limit; the
-	// replay then fails closed instead of merging records into nothing.
-	resident = chooseFreeLogResidency(segments, records, 1, 10)
-	if want := []bool{true, false, false, false}; !equalBools(resident, want) {
-		t.Fatalf("resident = %v, want %v", resident, want)
+	// With room for everything, budget=3 picks mandatory seg0 + largest seg2, seg3.
+	_, pages, err = w.cache.replayExternalFreeLog(delta, w.bounds(), nil, 1000, 3)
+	if err != nil {
+		t.Fatalf("replayExternalFreeLog budget=3: %v", err)
+	}
+	if want := []bool{true, false, true, true}; !equalBools(pages.Resident, want) {
+		t.Fatalf("resident (budget=3) = %v, want %v", pages.Resident, want)
+	}
+	// A mandatory segment that exceeds the limit fails closed.
+	if _, _, err := w.cache.replayExternalFreeLog(delta, w.bounds(), nil, 5, 1); !errors.Is(err, ErrRetiredExtentCapacity) {
+		t.Fatalf("over-limit mandatory replay err = %v, want %v", err, ErrRetiredExtentCapacity)
 	}
 	if got := FreeLogReplayDemand(100, 1); got != 101 {
 		t.Fatalf("demand = %d, want 101", got)

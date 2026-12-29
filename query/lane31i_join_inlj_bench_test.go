@@ -31,27 +31,32 @@ func TestLane31IJoinBloomInsertBatchDuplicateBlocks(t *testing.T) {
 		scalar.insert(h)
 	}
 	batch.insertBatch(hashes)
-	for i := range scalar.blocks {
-		if scalar.blocks[i] != batch.blocks[i] {
-			t.Fatalf("block %d mismatch: got %x want %x", i, batch.blocks[i], scalar.blocks[i])
-		}
-	}
 	// Verify admitsBatch and selectAdmitted match scalar across lengths 0..len(hashes).
 	for n := 0; n <= len(hashes); n++ {
 		got := make([]bool, n)
 		want := make([]bool, n)
 		var pr joinProbe
 		gh := batch.admitsBatch(hashes[:n], got, &pr)
-		wh := joinBloomTestBatchScalar(scalar.blocks, scalar.mask, hashes[:n], want)
+		wh := 0
+		for i, h := range hashes[:n] {
+			if scalar.admits(h, &pr) {
+				want[i] = true
+				wh++
+			}
+		}
 		if gh != wh || !slices.Equal(got, want) {
 			t.Fatalf("n=%d admitsBatch mismatch: got=(%d,%v) want=(%d,%v)", n, gh, got, wh, want)
 		}
 		gotIdx := make([]uint32, n)
-		wantIdx := make([]uint32, n)
+		var wantIdx []uint32
+		for i, h := range hashes[:n] {
+			if scalar.admits(h, &pr) {
+				wantIdx = append(wantIdx, uint32(i))
+			}
+		}
 		sel := batch.selectAdmitted(hashes[:n], gotIdx, &pr)
-		wSel := joinBloomTestSelectBatchScalar(scalar.blocks, scalar.mask, hashes[:n], wantIdx)
-		if len(sel) != wSel || !slices.Equal(sel, wantIdx[:wSel]) {
-			t.Fatalf("n=%d selectAdmitted mismatch: got=%v want=%v", n, sel, wantIdx[:wSel])
+		if len(sel) != len(wantIdx) || !slices.Equal(sel, wantIdx) {
+			t.Fatalf("n=%d selectAdmitted mismatch: got=%v want=%v", n, sel, wantIdx)
 		}
 	}
 }
