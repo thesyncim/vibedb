@@ -119,6 +119,13 @@ const (
 	// string type, such as DATE or UUID. Its result is described as text, but
 	// it does not make a comparison with a typed column a text comparison.
 	ScalarCastHintOther
+	// ScalarCastHintBPChar marks a cast to CHAR(n)/CHARACTER(n)/BPCHAR(n),
+	// whose trailing spaces are insignificant in comparisons and length(),
+	// while octet_length() reports the blank-padded byte length.
+	ScalarCastHintBPChar
+	// ScalarCastHintJSONB marks a cast to JSONB (canonical sorted-key,
+	// whitespace-free JSON), distinct from text-preserving JSON.
+	ScalarCastHintJSONB
 )
 
 // IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.
@@ -156,9 +163,12 @@ type ScalarExpr struct {
 	// to mirror PostgreSQL without confusing an ordinary CAST over a path.
 	TypedConstant bool
 	CastHint      ScalarCastHint
-	Left          *ScalarExpr
-	Right         *ScalarExpr
-	Pos           int
+	// TypeMod holds an optional positive length modifier on a cast target
+	// (e.g. n in ::char(n) / ::bpchar(n) / ::character(n)).
+	TypeMod int32
+	Left    *ScalarExpr
+	Right   *ScalarExpr
+	Pos     int
 	// TargetPos is the source byte position of a CAST target. Keeping it
 	// distinct from Pos lets unsupported target diagnostics point at the type
 	// while runtime conversion failures point at the authored CAST.

@@ -142,9 +142,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				operand: operand, pos: expr.Pos, representation: representation,
 				sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 				isJSON:        expr.Cast == sqlast.ScalarCastJSON,
+				isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
 				isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 				isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 				timestampKind: castTSKind,
+				typeMod:       expr.TypeMod,
 			})
 			break
 		}
@@ -156,9 +158,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			kind: statementScalarCast, cast: expr.Cast, left: left, right: -1, pos: expr.Pos,
 			sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
+			isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
 			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 			timestampKind: castTSKind,
+			typeMod:       expr.TypeMod,
 		})
 	case sqlast.ScalarCase:
 		root, err := r.compileCase(s, expr)
@@ -231,7 +235,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 		}
 		var funcType sqlast.SQLType
-		if expr.Value.Text == "abs" {
+		isJSONFunc := isJSONReturningFunc(expr.Value.Text)
+		if expr.Value.Text == "jsonb_build_array" && expr.Value.Type == sqlast.SQLTypeArray {
+			funcType = sqlast.SQLTypeArray
+			isJSONFunc = false
+		} else if expr.Value.Text == "abs" {
 			// abs keeps its numeric argument's type (int2abs ... float8abs).
 			funcType = sqlast.ScalarType(expr)
 		}
@@ -239,7 +247,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
 			compiledRegex: compiledRegex, sqlType: funcType,
-			isJSON:        isJSONReturningFunc(expr.Value.Text),
+			isJSON:        isJSONFunc,
 			isTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
 			timestampKind: fnTSKind,
 		})

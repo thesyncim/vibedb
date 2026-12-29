@@ -19,9 +19,9 @@ type scalarTypeSpec struct {
 var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"text", ScalarCastText, ScalarCastHintNone, true, true, true, true},
 	{"varchar", ScalarCastText, ScalarCastHintNone, true, true, false, false},
-	{"char", ScalarCastText, ScalarCastHintNone, true, true, false, false},
-	{"character", ScalarCastText, ScalarCastHintNone, true, true, false, false},
-	{"bpchar", ScalarCastText, ScalarCastHintNone, true, false, false, false},
+	{"char", ScalarCastText, ScalarCastHintBPChar, true, true, false, false},
+	{"character", ScalarCastText, ScalarCastHintBPChar, true, true, false, false},
+	{"bpchar", ScalarCastText, ScalarCastHintBPChar, true, false, false, false},
 	{"name", ScalarCastText, ScalarCastHintNone, true, false, false, false},
 	{"regconfig", ScalarCastText, ScalarCastHintOther, true, false, false, false},
 	{"regclass", ScalarCastText, ScalarCastHintOther, true, false, false, false},
@@ -52,7 +52,7 @@ var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"float8", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
 	{"double", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
 	{"json", ScalarCastJSON, ScalarCastHintNone, true, true, false, false},
-	{"jsonb", ScalarCastJSON, ScalarCastHintNone, true, true, false, false},
+	{"jsonb", ScalarCastJSON, ScalarCastHintJSONB, true, true, false, false},
 	{"vector", ScalarCastVector, ScalarCastHintNone, true, false, false, false},
 	{"sparsevec", ScalarCastVector, ScalarCastHintNone, true, false, false, false},
 	{"pg_catalog", 0, ScalarCastHintNone, false, true, false, false},
@@ -455,6 +455,7 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 			label+" target "+name+" is not supported; use TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON")
 	}
 	withTZ := p.advanceCastTargetName()
+	var typeMod int32
 	if target == ScalarCastVector && p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
@@ -468,6 +469,20 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 		}
 		p.advance()
 		if err := p.expect(tokRParen, "')' after VECTOR dimension"); err != nil {
+			return nil, err
+		}
+	} else if target == ScalarCastText && castTargetHint(target, name) == ScalarCastHintBPChar && p.tok.kind == tokLParen {
+		p.advance()
+		if p.tok.kind != tokNumber {
+			return nil, p.errHere("expected positive integer length modifier in cast")
+		}
+		n, ok := parsePositiveBoundedDim(p.tok.text, maxCharLength)
+		if !ok {
+			return nil, p.invalidTypeModifier(p.tok.pos, name, p.tok.text, maxCharLength)
+		}
+		typeMod = int32(n)
+		p.advance()
+		if err := p.expect(tokRParen, "')' after character length modifier"); err != nil {
 			return nil, err
 		}
 	}
@@ -502,6 +517,7 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 	node := p.newScalar(ScalarCast, pos)
 	node.Cast, node.Left, node.TargetPos = target, child, targetPos
 	node.CastHint = castTargetHint(target, name)
+	node.TypeMod = typeMod
 	if withTZ && node.CastHint == ScalarCastHintTimestamp {
 		node.CastHint = ScalarCastHintTimestamptz
 	}
@@ -569,7 +585,7 @@ func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value O
 }
 
 func castTargetHint(target ScalarCastTarget, name string) ScalarCastHint {
-	if target != ScalarCastText && target != ScalarCastNumeric {
+	if target != ScalarCastText && target != ScalarCastNumeric && target != ScalarCastJSON {
 		return ScalarCastHintNone
 	}
 	spec, ok := lookupScalarTypeSpec(name)

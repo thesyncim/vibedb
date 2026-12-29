@@ -106,9 +106,11 @@ type statementScalarNode struct {
 	boundArrayHasNull bool
 	boundArrayIsNull  bool
 	isJSON            bool
+	isJSONB           bool
 	isInterval        bool
 	isTimestamp       bool
 	timestampKind     sqlast.TimestampTypeKind
+	typeMod           int32
 	subqueryIndex     int32
 	// sqlType is the node's static SQL type, resolved at compile time from
 	// literal spellings, cast targets, catalog-bound path types, and

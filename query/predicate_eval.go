@@ -379,6 +379,9 @@ func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool 
 		return evalJSONKeyExists(idx.Root(), p.lits, p.insensitive)
 	case predArrayQuant:
 		cell := cols[p.col][row]
+		if cell.kind == kindNull {
+			return false
+		}
 		raw := cell.raw
 		if cell.kind == kindString {
 			raw = byteview.Bytes(cell.sval)
@@ -390,7 +393,11 @@ func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool 
 		if err != nil {
 			return false
 		}
-		return evalArrayQuant(idx.Root(), p.lit, p.op, p.insensitive)
+		res := evalArrayQuantTri(idx.Root(), p.lit, p.op, p.insensitive)
+		if p.slot != 0 {
+			return res == triFalse
+		}
+		return res == triTrue
 	case predMatch:
 		return s.evalMatch(p, cols, row)
 	case predInBound:

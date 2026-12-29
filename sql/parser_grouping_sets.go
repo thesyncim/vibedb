@@ -2,7 +2,6 @@ package sql
 
 import (
 	"strconv"
-	"strings"
 )
 
 const (
@@ -524,6 +523,11 @@ func (p *Parser) lowerGroupingSets() error {
 		if i > 0 {
 			b.With = nil
 		}
+		if base.Distinct {
+			b.Distinct = false
+			b.DistinctGrouped = false
+		}
+		b.Where = cloneExpr(base.Where)
 		b.OrderBy = nil
 		b.Limit = nil
 		b.Offset = nil
@@ -554,10 +558,14 @@ func (p *Parser) lowerGroupingSets() error {
 			Columns: len(base.Columns), Params: base.Params, Pos: base.Columns[0].Pos, End: -1,
 		}
 	}
+	combineOp := SetUnionAll
+	if base.Distinct {
+		combineOp = SetUnionDistinct
+	}
 	root := newSelectSet(branches[0])
 	for i := 1; i < len(branches); i++ {
 		root = &SetExpr{
-			Kind: SetBinaryExpr, Operation: SetUnionAll, Left: root, Right: newSelectSet(branches[i]),
+			Kind: SetBinaryExpr, Operation: combineOp, Left: root, Right: newSelectSet(branches[i]),
 			First: branches[0], Columns: len(base.Columns), Params: base.Params, Pos: base.Columns[0].Pos, End: -1,
 		}
 	}
@@ -573,6 +581,10 @@ func (p *Parser) lowerGroupingSets() error {
 	p.out.Columns = p.rewriteGroupingColumns(base.Columns, sets[0].keys, union)
 	p.assignBranchGroupBy(p.out, sets[0].keys)
 	p.out.Having = p.rewriteGroupingExpr(base.Having, sets[0].keys, union)
+	if base.Distinct {
+		p.out.Distinct = false
+		p.out.DistinctGrouped = false
+	}
 	p.out.OrderBy = nil
 	p.out.Limit = nil
 	p.out.Offset = nil
@@ -598,6 +610,9 @@ func (p *Parser) assignBranchGroupBy(dst *SelectStmt, keys []groupingKey) {
 		dst.Extensions.GroupByScalars = scalars
 	} else if dst.Extensions != nil {
 		dst.Extensions.GroupByScalars = nil
+		if dst.Extensions.AsOf == nil && len(dst.Extensions.LockTables) == 0 && len(dst.Extensions.DistinctOn) == 0 {
+			dst.Extensions = nil
+		}
 	}
 }
 
@@ -881,11 +896,17 @@ func (p *Parser) buildGroupingOutputs(cols []ResultColumn) []SetOutputColumn {
 		if name == "" {
 			switch {
 			case c.Agg != AggNone:
-				name = strings.ToLower(c.Agg.String())
+				if c.Path == nil {
+					name = c.Agg.OutputName() + "(*)"
+				} else {
+					name = c.Agg.OutputName() + "(" + c.Path.Spec() + ")"
+				}
 			case c.Path != nil && len(c.Path.Segments) > 0:
 				name = c.Path.Segments[len(c.Path.Segments)-1].Key
 			case isGroupingFunc(c.Scalar):
 				name = "grouping"
+			case c.Path == nil:
+				name = "*"
 			}
 		}
 		outputs[i] = SetOutputColumn{Name: name, Pos: c.Pos}

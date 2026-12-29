@@ -61,6 +61,8 @@ func CoerceUnknown(t SQLType, text string, now time.Time) (Operand, error) {
 		return fail("22007")
 	}
 	switch t {
+	case SQLTypeBPChar:
+		return str(strings.TrimRight(text, " "))
 	case SQLTypeBool:
 		v, ok := pginput.Boolean(text)
 		if !ok {
@@ -919,6 +921,8 @@ func comparisonFamily(t SQLType) SQLType {
 		return SQLTypeTimestamp
 	case SQLTypeTime, SQLTypeTimeTZ:
 		return SQLTypeTime
+	case SQLTypeText, SQLTypeBPChar:
+		return SQLTypeText
 	}
 	return t
 }

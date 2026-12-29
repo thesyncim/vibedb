@@ -498,16 +498,20 @@ func (r *setStatementRuntime) materializeSetTreeLeaf(
 	if err != nil {
 		return 0, 0, err
 	}
-	if err = validateSetStatementLeafResult(source, columns, exec, cursor); err != nil {
+	result := cursor.res
+	if result == nil {
+		result = &exec.Result
+	}
+	if err = validateSetStatementLeafResult(source, columns, result, cursor); err != nil {
 		return 0, 0, err
 	}
 	if err = r.coerceSetStatementLeafResult(
-		&exec.Result, leaf.coercions, cancel,
+		result, leaf.coercions, cancel,
 	); err != nil {
 		return 0, 0, err
 	}
 	r.parent.Stats.mergeSetStatement(exec.Stats)
-	resultBytes = exec.Result.resultBytesUsed
+	resultBytes = result.resultBytesUsed
 	if err = frame.intermediate.reserve("set-expression leaf result", resultBytes); err != nil {
 		return 0, 0, err
 	}
@@ -635,10 +639,9 @@ func (r *setStatementRuntime) coerceSetStatementCell(
 
 func validateSetStatementLeafResult(
 	source, columns int,
-	exec *Exec,
+	result *Result,
 	cursor Cursor,
 ) error {
-	result := &exec.Result
 	if len(result.Columns) != columns {
 		return &SetTreeArityError{
 			Node: source, Left: columns, Right: len(result.Columns),

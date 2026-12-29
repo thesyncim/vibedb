@@ -608,7 +608,7 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 			}
 			out = boolTri(acceptSign(sign, Op(node.op)))
 		} else {
-			out = boolTri(acceptSign(compareScalar(left, right), Op(node.op)))
+			out = boolTri(acceptSign(compareScalarSQL(left, right), Op(node.op)))
 		}
 	}
 	if node.negated {
