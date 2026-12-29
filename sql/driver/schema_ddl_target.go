@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -24,33 +25,12 @@ import (
 // The coordinator must retain Catalog and SourceApplied in its operation
 // journal before preparing the existing replicated schema rollout. Building
 // this artifact alone never authorizes activation or changes serving data.
-type ReplicatedSchemaDDLTarget struct {
-	Catalog []byte
-	Proof   ReplicatedSchemaTargetProof
-	NoOp    bool
-}
+type ReplicatedSchemaDDLTarget = schemacat.DDLTarget
 
 // ValidateReplicatedSchemaDDLTarget checks a detached build receipt. It does
 // not open images or grant serving authority; prepare still verifies the files.
 func ValidateReplicatedSchemaDDLTarget(target ReplicatedSchemaDDLTarget, applied, sourceSchema uint64) error {
-	if applied == 0 || sourceSchema == 0 || sourceSchema == ^uint64(0) {
-		return ErrReplicatedSchemaCatalogImage
-	}
-	if target.NoOp {
-		if len(target.Catalog) != 0 || target.Proof != (ReplicatedSchemaTargetProof{}) {
-			return ErrReplicatedSchemaCatalogImage
-		}
-		return nil
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(target.Catalog)
-	proof := target.Proof
-	if err != nil || image.SchemaGeneration != sourceSchema+1 || proof.Catalog != image ||
-		proof.SourceApplied != applied || proof.Membership != (durable.CheckpointMembershipWitness{}) ||
-		proof.ApplyContract == ([32]byte{}) || proof.Relations.Witness == ([32]byte{}) ||
-		proof.Witness != replicatedSchemaTargetProofDigest(proof) {
-		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	return nil
+	return schemacat.ValidateDDLTarget(target, applied, sourceSchema, ValidateReplicatedSchemaCatalogImage, ErrReplicatedSchemaCatalogImage)
 }
 
 // BuildReplicatedSchemaDDLTarget builds CREATE/DROP INDEX and TRUNCATE images

@@ -5,13 +5,13 @@ package driver
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -19,31 +19,13 @@ import (
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
-var replicatedSchemaTargetProofDomain = []byte(
-	"vibedb/sql/replicated-schema-target-proof\x00",
-)
-
 // ReplicatedSchemaTargetProof binds the canonical catalog image to the exact
 // immutable relation images and deterministic apply contract prepared for it.
-type ReplicatedSchemaTargetProof struct {
-	Catalog       ReplicatedSchemaCatalogImage
-	Relations     replicatedstate.RelationImageCertificate
-	SourceApplied uint64
-	Membership    durable.CheckpointMembershipWitness
-	ApplyContract [sha256.Size]byte
-	Witness       [sha256.Size]byte
-}
+type ReplicatedSchemaTargetProof = schemacat.TargetProof
 
 // CertifyReplicatedSchemaTarget opens only non-serving target storage names
 // from ReplicatedSchemaTargetDirectory and computes their bounded
-// content/cardinality/placement certificate. It does not publish the catalog,
-// change checkpoint membership, or alter serving handles.
-//
-// Every target relation must use a fresh physical identity. This is both the
-// immutable-generation fence and the prerequisite for crash-safe checkpoint
-// membership replacement. A newly introduced global-index relation must be
-// nonempty; its content is expected to have been produced by the distributed
-// backfill path, never synthesized as an empty shortcut here.
+// content/cardinality/placement certificate.
 func (a *ReplicatedApply) CertifyReplicatedSchemaTarget(
 	raw []byte,
 ) (proof ReplicatedSchemaTargetProof, resultErr error) {
@@ -52,11 +34,7 @@ func (a *ReplicatedApply) CertifyReplicatedSchemaTarget(
 
 // PrepareReplicatedSchemaTarget performs the same immutable image audit and,
 // only if no entry after expectedApplied could have changed the live machine's
-// rows or schema, prepares the exact
-// checkpoint replacement membership. The final database lock covers only the
-// O(relation-count) membership certificate; the O(row-count) audit remains off
-// the serving path. expectedApplied must come from the backfill/capture barrier
-// that produced the target images.
+// rows or schema, prepares the exact checkpoint replacement membership.
 func (a *ReplicatedApply) PrepareReplicatedSchemaTarget(
 	raw []byte,
 	expectedApplied uint64,
@@ -83,69 +61,38 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 		a.database.checkpointGroup == nil {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	if prior, found, err := readReplicatedSchemaStageMarker(a.database.dataDir); err != nil {
-		return err
-	} else if found && prior.catalogDigest == proof.Catalog.Digest {
-		if prior.authorization != authorization || prior.sourceApplied != expectedApplied {
-			return ErrReplicatedSchemaCatalogImage
-		}
-	} else if found && prior.catalogDigest != proof.Catalog.Digest {
-		retired, err := schemaProofRetired(a.database.dataDir, prior.catalogDigest, prior.schemaGeneration)
-		if err != nil || !retired {
-			return errors.Join(err, ErrReplicatedSchemaCatalogImage)
-		}
-	}
-	if err := ensureReplicatedSchemaOrigin(a.database.path); err != nil {
-		return err
-	}
-	staged.setReplicatedApplyTable(a.database.getReplicatedApplyTable())
-	staged.setReplicatedCaptureTable(a.database.getReplicatedCaptureTable())
-	members, err := replicatedApplyCheckpointMembers(target, staged)
-	if err != nil {
-		return err
-	}
-	witness, err := a.database.checkpointGroup.PrepareMembershipTransition(
-		members, authorization,
-	)
-	if err != nil {
-		return err
-	}
-	proof.SourceApplied = expectedApplied
-	proof.Membership = witness
-	proof.Witness = replicatedSchemaTargetProofDigest(*proof)
-	if err := writeReplicatedSchemaTargetCatalog(
-		a.database.dataDir, raw, proof.Catalog,
-	); err != nil {
-		return err
-	}
-	storages, err := schemaStageStorageIDs(target)
-	if err != nil {
-		return err
-	}
 	currentRS := a.database.catalog.getReplicatedShardStore()
 	if currentRS == nil {
 		return ErrReplicatedSchemaCatalogImage
 	}
-	sourceStorages, err := schemaStageStorageIDs(*currentRS)
-	if err != nil {
-		return err
+	targetStorages := make([]string, len(target.Relations))
+	for i := range target.Relations {
+		targetStorages[i] = target.Relations[i].Storage
 	}
-	return writeReplicatedSchemaStageMarker(a.database.dataDir, replicatedSchemaStageMarker{
-		schemaGeneration: target.RelationSchemaGeneration,
-		sourceApplied:    expectedApplied, membership: witness,
-		catalogDigest:   proof.Catalog.Digest,
-		relationWitness: proof.Relations.Witness,
-		placementDigest: proof.Relations.PlacementDigest,
-		applyContract:   proof.ApplyContract,
-		authorization:   authorization, targetWitness: proof.Witness,
-		storages: storages, sourceStorages: sourceStorages,
-	})
+	sourceStorages := make([]string, len(currentRS.Relations))
+	for i := range currentRS.Relations {
+		sourceStorages[i] = currentRS.Relations[i].Storage
+	}
+	return schemacat.CheckAndWritePreparedArtifacts(
+		a.database.dataDir, a.database.path,
+		raw, expectedApplied, authorization,
+		target.RelationSchemaGeneration, targetStorages, sourceStorages,
+		func() (durable.CheckpointMembershipWitness, error) {
+			staged.setReplicatedApplyTable(a.database.getReplicatedApplyTable())
+			staged.setReplicatedCaptureTable(a.database.getReplicatedCaptureTable())
+			members, err := replicatedApplyCheckpointMembers(target, staged)
+			if err != nil {
+				return durable.CheckpointMembershipWitness{}, err
+			}
+			return a.database.checkpointGroup.PrepareMembershipTransition(members, authorization)
+		},
+		proof,
+		schemaCatActivationDeps(),
+	)
 }
 
 // RecoverPreparedReplicatedSchemaTarget reconstructs the bounded target proof
-// from the exact canonical catalog plus the durable membership marker. The
-// relation images are recertified off the serving path; no row material is
-// retained after return.
+// from the exact canonical catalog plus the durable membership marker.
 func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTarget(
 	raw []byte,
 	requestDigest [sha256.Size]byte,
@@ -154,9 +101,7 @@ func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTarget(
 }
 
 // RecoverCommittedReplicatedSchemaTarget re-audits the exact immutable target
-// after the source machine applied a peer's proposal of the same change. The
-// caller then proves that command against the machine; the retained stage
-// marker still supplies the original membership and source cut.
+// after the source machine applied a peer's proposal of the same change.
 func (a *ReplicatedApply) RecoverCommittedReplicatedSchemaTarget(
 	raw []byte, requestDigest [sha256.Size]byte,
 ) (ReplicatedSchemaTargetProof, error) {
@@ -169,13 +114,11 @@ func (a *ReplicatedApply) recoverReplicatedSchemaTarget(
 	if a == nil || a.database == nil || requestDigest == ([32]byte{}) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
-	// A stage marker freezes a shadow against replay. Require that durable
-	// preparation before auditing a retained shadow.
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.authorization != requestDigest || marker.catalogDigest != sha256.Sum256(raw) {
-		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	sourceApplied, err := schemacat.ValidatePreparedMarkerForRecovery(a.database.dataDir, raw, requestDigest, schemaCatActivationDeps())
+	if err != nil {
+		return ReplicatedSchemaTargetProof{}, err
 	}
-	verified, err := a.preflightReplicatedSchemaTarget(context.Background(), raw, marker.sourceApplied, requireUnchanged)
+	verified, err := a.preflightReplicatedSchemaTarget(context.Background(), raw, sourceApplied, requireUnchanged)
 	if err != nil {
 		return ReplicatedSchemaTargetProof{}, err
 	}
@@ -186,73 +129,16 @@ func (a *ReplicatedApply) recoverReplicatedSchemaTarget(
 	return a.recoverPreparedSchemaTargetProof(raw, requestDigest, proof)
 }
 
-// recoverPreparedSchemaTargetProof binds an already audited image to its
-// durable preparation. It never opens target tables or scans rows.
 func (a *ReplicatedApply) recoverPreparedSchemaTargetProof(raw []byte, requestDigest [32]byte, proof ReplicatedSchemaTargetProof) (ReplicatedSchemaTargetProof, error) {
-	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.authorization != requestDigest ||
-		marker.catalogDigest != sha256.Sum256(raw) ||
-		marker.catalogDigest != proof.Catalog.Digest ||
-		marker.relationWitness != proof.Relations.Witness ||
-		marker.placementDigest != proof.Relations.PlacementDigest ||
-		marker.applyContract != proof.ApplyContract {
-		return proof, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	proof.SourceApplied = marker.sourceApplied
-	proof.Membership = marker.membership
-	proof.Witness = replicatedSchemaTargetProofDigest(proof)
-	if proof.Witness != marker.targetWitness {
-		return proof, ErrReplicatedSchemaCatalogImage
-	}
-	if _, err := readReplicatedSchemaTargetCatalog(a.database.dataDir, proof.Catalog); err != nil {
-		return ReplicatedSchemaTargetProof{}, err
-	}
-	if err := fenceReplicatedSchemaFiles(a.database.dataDir,
-		replicatedSchemaStageMarkerName, replicatedSchemaTargetCatalogName); err != nil {
-		return ReplicatedSchemaTargetProof{}, err
-	}
-	return proof, nil
+	return schemacat.RecoverPreparedProof(a.database.dataDir, raw, requestDigest, proof, schemaCatActivationDeps())
 }
 
 // ObservePreparedReplicatedSchemaTarget settles a durable prepare after a
-// restart without opening the serving apply machine or rescanning relation
-// rows. The returned witness is covered by the stage marker checksum.
+// restart without opening the serving apply machine or rescanning relation rows.
 func ObservePreparedReplicatedSchemaTarget(
 	path string, raw []byte, requestDigest [sha256.Size]byte,
 ) ([sha256.Size]byte, bool, error) {
-	if path == "" || requestDigest == ([sha256.Size]byte{}) {
-		return [sha256.Size]byte{}, false, ErrReplicatedSchemaCatalogImage
-	}
-	image, err := ValidateReplicatedSchemaCatalogImage(raw)
-	if err != nil {
-		return [sha256.Size]byte{}, false, err
-	}
-	absolute, err := canonicalCatalogPath(path)
-	if err != nil {
-		return [sha256.Size]byte{}, false, err
-	}
-	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
-	if err != nil || !found {
-		return [sha256.Size]byte{}, found, err
-	}
-	if marker.catalogDigest != image.Digest {
-		retired, err := schemaProofRetired(absolute+".tables", marker.catalogDigest, marker.schemaGeneration)
-		if err != nil || retired {
-			return [sha256.Size]byte{}, false, err
-		}
-	}
-	if marker.authorization != requestDigest || marker.catalogDigest != image.Digest ||
-		marker.schemaGeneration != image.SchemaGeneration || marker.targetWitness == ([32]byte{}) {
-		return [sha256.Size]byte{}, false, ErrReplicatedSchemaCatalogImage
-	}
-	if _, err := readReplicatedSchemaTargetCatalog(absolute+".tables", image); err != nil {
-		return [sha256.Size]byte{}, false, err
-	}
-	if err := fenceReplicatedSchemaFiles(absolute+".tables",
-		replicatedSchemaStageMarkerName, replicatedSchemaTargetCatalogName); err != nil {
-		return [sha256.Size]byte{}, false, err
-	}
-	return marker.targetWitness, true, nil
+	return schemacat.ObservePreparedTarget(path, raw, requestDigest, schemaCatActivationDeps())
 }
 
 func (a *ReplicatedApply) certifyReplicatedSchemaTarget(
@@ -270,8 +156,6 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	if a == nil || a.database == nil || a.owner == nil {
 		return proof, ErrReplicatedApplyClosed
 	}
-	// Mutable online targets cannot enter the immutable rollout path. The
-	// online coordinator must first freeze/certify them at its exact cut.
 	if handoff == nil {
 		if err := rejectMutableSchemaShadow(a.database.dataDir); err != nil {
 			return proof, err
@@ -331,7 +215,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	opened := make([]*table, 0, len(targetIdentity.Relations))
 	defer func() {
 		if handoff != nil && handoff.staged == staged && resultErr == nil {
-			return // ownership transferred only after the complete audit
+			return
 		}
 		for i := len(opened) - 1; i >= 0; i-- {
 			resultErr = errors.Join(resultErr, opened[i].collection.Close(), opened[i].file.Close())
@@ -412,9 +296,6 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 			return proof, ErrTransactionConflict
 		}
 	}
-	// Newly added global-index relations start empty in Stage 1 (IndexBuilding)
-	// so concurrent foreground writes maintain them while Stage 2 backfills
-	// existing rows; an empty initial relation image is therefore valid here.
 	contract, err := replicatedstate.RelationBundleApplyContractDigest(
 		binding, relations, replicatedstate.BundleApplyContractOptions{
 			MaxSessions: applyIdentity.MaxSessions, RetryWindow: applyIdentity.RetryWindow,
@@ -456,20 +337,5 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 }
 
 func replicatedSchemaTargetProofDigest(proof ReplicatedSchemaTargetProof) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(replicatedSchemaTargetProofDomain)
-	_, _ = h.Write(proof.Catalog.Digest[:])
-	_, _ = h.Write(proof.Catalog.LocalRelationManifestDigest[:])
-	_, _ = h.Write(proof.Catalog.ApplyProfileDigest[:])
-	_, _ = h.Write(proof.Relations.Witness[:])
-	_, _ = h.Write(proof.ApplyContract[:])
-	var fixed [24]byte
-	binary.LittleEndian.PutUint64(fixed[0:8], proof.SourceApplied)
-	binary.LittleEndian.PutUint64(fixed[8:16], proof.Membership.Sequence)
-	_, _ = h.Write(fixed[:16])
-	_, _ = h.Write(proof.Membership.Source[:])
-	_, _ = h.Write(proof.Membership.Target[:])
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	return schemacat.TargetProofDigest(proof)
 }
