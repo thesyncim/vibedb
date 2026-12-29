@@ -5,11 +5,11 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type columnarDenseGroupScratch struct {
@@ -20,13 +20,17 @@ type columnarDenseGroupScratch struct {
 	gen     uint32
 }
 
-var columnarDenseGroupPool = sync.Pool{
-	New: func() any {
+var columnarDenseGroupPool = memlife.NewPool[columnarDenseGroupScratch](
+	func() *columnarDenseGroupScratch {
 		return &columnarDenseGroupScratch{
 			seen: make([]int32, 0, 64),
 		}
 	},
-}
+	func(d *columnarDenseGroupScratch) bool {
+		d.seen = memlife.ReuseCap(d.seen, vcsbDenseGroupCap)
+		return true
+	},
+)
 
 func (d *columnarDenseGroupScratch) reset() {
 	d.gen++
@@ -249,7 +253,7 @@ func (p *plan) tryRunFileColumnarDenseInt64Group(
 		return false, nil
 	}
 
-	d := columnarDenseGroupPool.Get().(*columnarDenseGroupScratch)
+	d := columnarDenseGroupPool.Get()
 	d.reset()
 	var okAcc bool
 	if !spec.hasSum || vCol.safeSum {
@@ -297,7 +301,7 @@ func tryProcessColumnarDenseBatchInto(
 		}
 		vals = vCol.I64[:b.Rows]
 	}
-	d := columnarDenseGroupPool.Get().(*columnarDenseGroupScratch)
+	d := columnarDenseGroupPool.Get()
 	d.reset()
 	if !d.accumulateChecked(gCol.I64[:b.Rows], vals, spec.hasSum) {
 		columnarDenseGroupPool.Put(d)
