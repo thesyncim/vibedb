@@ -83,7 +83,7 @@ func (c *Table) isOLAPActive() bool {
 // cycles keep its persisted VSB1 sidecar bundle fresh in the background.
 // Pure OLTP KV tables never call PromoteOLAP and pay zero sidecar overhead.
 func (c *Table) PromoteOLAP() {
-	if c == nil || c.isColumnar() {
+	if c == nil || c.isColumnar() || c.options.DisableAutoSidecar {
 		return
 	}
 	c.getOrCreateAutoSidecarWorker().olapActive.Store(true)
@@ -101,7 +101,7 @@ func (s *Snapshot) PromoteOLAP() {
 // coalesced background VSB1 refresh if c does not already have a matching
 // sidecar attached.
 func (c *Table) PromoteAndRefreshAutoSidecar() {
-	if c == nil || c.isColumnar() {
+	if c == nil || c.isColumnar() || c.options.DisableAutoSidecar {
 		return
 	}
 	w := c.getOrCreateAutoSidecarWorker()
@@ -122,7 +122,7 @@ func (s *Snapshot) PromoteAndRefreshAutoSidecar() {
 		return
 	}
 	c := s.collection
-	if c.isColumnar() {
+	if c.isColumnar() || c.options.DisableAutoSidecar {
 		return
 	}
 	w := c.getOrCreateAutoSidecarWorker()
@@ -463,7 +463,7 @@ func (s *Snapshot) AutoSidecarBundle() *SidecarBundle {
 // any snapshot-matching .vsb1 sidecar alongside c's primary file. Missing,
 // stale, or corrupt sidecars are ignored safely without failing Open.
 func (c *Table) tryLoadAutoSidecar() {
-	if c == nil || c.isColumnar() || c.autoSidecarLoaded.Load() {
+	if c == nil || c.isColumnar() || c.options.DisableAutoSidecar || c.autoSidecarLoaded.Load() {
 		return
 	}
 	c.autoSidecarMu.Lock()
@@ -543,7 +543,7 @@ func (c *Table) closeAutoSidecar() {
 // of c's VSB1 sidecar bundle without blocking Flush or Checkpoint on the write
 // critical path.
 func (c *Table) maybeRefreshAutoSidecar() {
-	if c == nil || c.isColumnar() || !c.isOLAPActive() {
+	if c == nil || c.isColumnar() || c.options.DisableAutoSidecar || !c.isOLAPActive() {
 		return
 	}
 	if c.overlay() != nil && c.overlay().hasPending() {
@@ -553,7 +553,7 @@ func (c *Table) maybeRefreshAutoSidecar() {
 }
 
 func (c *Table) runAutoSidecarRefreshOnce() {
-	if c == nil || c.isColumnar() {
+	if c == nil || c.isColumnar() || c.options.DisableAutoSidecar {
 		return
 	}
 	if c.overlay() != nil && c.overlay().hasPending() {

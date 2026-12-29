@@ -66,7 +66,9 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 		}
 	}
 	// The same fixture compiles against the PR base and head. Both default to 64 rows per chunk.
-	options := durable.Options{}
+	// Disable auto-sidecar so 250ms packed SIMD benchmarks are not hijacked mid-run
+	// by the debounced background .vsb1 BSI builder.
+	options := durable.Options{DisableAutoSidecar: true}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)
 	}
@@ -106,7 +108,9 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 		}
 	}
 	// The same fixture compiles against the PR base and head. Both default to 64 rows per chunk.
-	options := durable.Options{}
+	// Disable auto-sidecar so 250ms packed SIMD benchmarks are not hijacked mid-run
+	// by the debounced background .vsb1 BSI builder.
+	options := durable.Options{DisableAutoSidecar: true}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary wide: %v", err)
 	}

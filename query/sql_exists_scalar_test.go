@@ -227,16 +227,13 @@ func TestSQLExistsRejectsCorrelatedSetOperation(t *testing.T) {
 	}
 }
 
-func TestSQLExistsRejectsMultiLevelCorrelation(t *testing.T) {
+func TestSQLExistsMultiLevelCorrelation(t *testing.T) {
+	db := existsScalarDatabase(t)
 	source := `SELECT d.id FROM docs d WHERE EXISTS (SELECT 1 FROM notes n WHERE n.k = d.k AND ` +
 		`EXISTS (SELECT 1 FROM notes x WHERE x.id = d.id))`
-	statement, err := PrepareStatement(source)
-	if statement != nil {
-		statement.Release()
-	}
-	var unsupported *sqlast.FeatureNotSupportedError
-	if !errors.As(err, &unsupported) {
-		t.Fatalf("error = %T %v, want a feature refusal", err, err)
+	got := existsScalarRows(t, db, source)
+	if !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("got = %v, want [1]", got)
 	}
 }
 

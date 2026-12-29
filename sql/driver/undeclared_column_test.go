@@ -120,9 +120,9 @@ func TestPostgreSQLUndeclaredColumnIsUndefined(t *testing.T) {
 }
 
 // A subquery nested in a SELECT-list subquery sees the outermost FROM, as in
-// PostgreSQL, so its reference to x binds; the executor then refuses the
-// two-level correlation with 0A000 rather than reading another relation's
-// field.
+// PostgreSQL, so its reference to x binds. Multi-level EXISTS executes with
+// PostgreSQL semantics; multi-level IN is still refused with 0A000 rather than
+// reading another relation's field.
 func TestPostgreSQLNestedSelectListSubqueryBindsOutermostRange(t *testing.T) {
 	for _, ddl := range []string{"(id STRING PRIMARY KEY)", "(PRIMARY KEY (id))"} {
 		db, err := sql.Open("vibedb", ":memory:")
@@ -139,18 +139,44 @@ func TestPostgreSQLNestedSelectListSubqueryBindsOutermostRange(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for _, query := range []string{
-			`SELECT x.id, (SELECT y.id FROM i AS y WHERE EXISTS (SELECT 1 FROM i AS z WHERE z.id = x.id AND z.id = y.id)) FROM o AS x`,
-			`SELECT x.id, (SELECT y.id FROM i AS y WHERE y.id IN (SELECT z.id FROM i AS z WHERE z.id = x.id)) FROM o AS x`,
-		} {
-			rows, err := db.Query(query)
-			if rows != nil {
+		existsQuery := `SELECT x.id, (SELECT y.id FROM i AS y WHERE EXISTS (SELECT 1 FROM i AS z WHERE z.id = x.id AND z.id = y.id)) FROM o AS x ORDER BY x.id`
+		rows, err := db.Query(existsQuery)
+		if err != nil {
+			t.Fatalf("%s %s: %v", ddl, existsQuery, err)
+		}
+		var got []string
+		for rows.Next() {
+			var xID string
+			var yID sql.NullString
+			if err := rows.Scan(&xID, &yID); err != nil {
 				rows.Close()
+				t.Fatalf("%s scan: %v", ddl, err)
 			}
-			var unsupported *sqlast.FeatureNotSupportedError
-			if !errors.As(err, &unsupported) {
-				t.Errorf("%s %s: %v, want 0A000", ddl, query, err)
+			if yID.Valid {
+				got = append(got, xID+":"+yID.String)
+			} else {
+				got = append(got, xID+":NULL")
 			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows: %v", ddl, err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("%s close: %v", ddl, err)
+		}
+		if len(got) != 2 || got[0] != "a:a" || got[1] != "b:NULL" {
+			t.Errorf("%s %s: got %v, want [a:a b:NULL]", ddl, existsQuery, got)
+		}
+
+		inQuery := `SELECT x.id, (SELECT y.id FROM i AS y WHERE y.id IN (SELECT z.id FROM i AS z WHERE z.id = x.id)) FROM o AS x`
+		rows, err = db.Query(inQuery)
+		if rows != nil {
+			rows.Close()
+		}
+		var unsupported *sqlast.FeatureNotSupportedError
+		if !errors.As(err, &unsupported) {
+			t.Errorf("%s %s: %v, want 0A000", ddl, inQuery, err)
 		}
 	}
 }

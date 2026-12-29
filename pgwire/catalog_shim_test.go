@@ -651,7 +651,12 @@ func FuzzCatalogShimRecognizer(f *testing.F) {
 			t.Fatalf("%s accepted invalid capture %q", shape.command, capture)
 		}
 		answer := &catalogAnswer{database: "app", user: "u", tables: fuzzTables}
-		fixed := shape.respond(answer, capture)
+		var fixed *fixedResult
+		if shape.respond == nil {
+			fixed = catalogResult(shape.emptyCols, fixedRows{})
+		} else {
+			fixed = shape.respond(answer, capture)
+		}
 		if fixed == nil {
 			t.Fatalf("%s recognized but produced no result", shape.command)
 		}
