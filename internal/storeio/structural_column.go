@@ -326,7 +326,7 @@ func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
 
 func (c *StructuralColumn) parseALP(body []byte) error {
 	rest, err := OpenALP(body, &c.alp)
-	if err != nil || len(rest) != 0 || c.alp.rows != c.rows ||
+	if err != nil || len(rest) != 0 || c.alp.Rows() != c.rows ||
 		(c.alp.mode != ALPModeDecimalFOR && c.alp.mode != ALPModeDecimalDelta) {
 		return ErrStructuralCorrupt
 	}
@@ -370,7 +370,7 @@ func (c *StructuralColumn) rowLen(row int) (int, bool) {
 		return c.fsst.decodedLen(c.fsst.data[s:e]), true
 	case StructuralALP:
 		if idx := c.alp.findExcIndex(uint32(row)); idx >= 0 {
-			return int(binary.LittleEndian.Uint16(c.alp.excLens[idx*2:])), true
+			return int(c.alp.ExcLenAt(idx)), true
 		}
 		var buf [64]byte
 		b, err := c.alp.DecodeALPDecimalStringInto(buf[:0], row)

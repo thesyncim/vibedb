@@ -414,14 +414,14 @@ func (v *FuncDepView) FilterEqViaDictAInto(
 	sc *VCC1Scratch,
 ) ([]byte, error) {
 	if v == nil || dictA == nil || v.cardB == 0 || v.rows == 0 {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		return EmptyVRP1Into(dst), nil
 	}
 	if sc == nil {
 		sc = &VCC1Scratch{}
 	}
 	targetCode, found := v.LookupB(target)
 	if !found {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		return EmptyVRP1Into(dst), nil
 	}
 	tCode := uint32(targetCode)
 
@@ -432,140 +432,5 @@ func (v *FuncDepView) FilterEqViaDictAInto(
 			sc.matchIDs = append(sc.matchIDs, int64(ca))
 		}
 	}
-
-	// Fast path: single chunk (<= 65,536 rows) runs pure zero-CRC32C NEON 8 KiB
-	// chunk bitmaps and patches addIDs/remIDs directly in place before encoding
-	// the single final VRP1 output (eliminates 4x CRC32C + EF16 re-decodes!).
-	if dictA.bsi.ebm.Chunks() == 1 && v.rows <= 65536 && (mask == nil || mask.Chunks() <= 1) {
-		key, eKind, eCard, eCount, eData := dictA.bsi.ebm.chunkMeta(0)
-		var root []byte
-		if mask != nil {
-			mBM := resolveChunkBM(&sc.dict.maskBM, mask, key, &sc.rp.arrBuf)
-			if mBM == nil {
-				return finalizeVRP1(dst, 0, 0, nil, nil), nil
-			}
-			eBM := fillChunkBM(&sc.dict.rootBM, eKind, eCard, eCount, eData, &sc.rp.arrBuf)
-			if rpBitmapAndInto(sc.dict.rootBM[:], eBM, mBM) == 0 {
-				return finalizeVRP1(dst, 0, 0, nil, nil), nil
-			}
-			root = sc.dict.rootBM[:]
-		} else {
-			root = fillChunkBM(&sc.dict.rootBM, eKind, eCard, eCount, eData, &sc.rp.arrBuf)
-		}
-		clear(sc.dict.outBM[:])
-		if len(sc.matchIDs) > 0 {
-			bw := dictA.bsi.BitWidth()
-			minU := uint64(dictA.bsi.MinBound())
-			keys := sc.dict.inKeys[:0]
-			for _, id := range sc.matchIDs {
-				keys = append(keys, uint64(id)-minU)
-			}
-			sc.dict.inKeys = keys
-			sc.dict.ensureSliceBMs(bw, false)
-			for b := range bw {
-				sc.dict.grpPtrs[b] = resolveChunkBM(&sc.dict.grpBM[b], &dictA.bsi.slices[b], key, &sc.rp.arrBuf)
-			}
-			hasAny := false
-			inChunkBMRecurse(keys, root, bw-1, sc.dict.grpPtrs, sc.dict.lvlBM, &sc.dict.outBM, &hasAny)
-		}
-		// Patch sparse sorted exceptions directly on the 8 KiB bitmap (zero VRP1 rebuild!).
-		baseLo := uint32(key) << 16
-		baseHi := baseLo + 65536
-		for i := uint32(0); i < v.excCount; i++ {
-			id := binary.LittleEndian.Uint32(v.excRaw[int(i)*8 : int(i)*8+4])
-			if id < baseLo || id >= baseHi {
-				continue
-			}
-			if mask != nil && !mask.Contains(id) {
-				continue
-			}
-			cb := binary.LittleEndian.Uint32(v.excRaw[int(i)*8+4 : int(i)*8+8])
-			local := id - baseLo
-			if cb == tCode {
-				sc.dict.outBM[local>>3] |= 1 << uint(local&7)
-			} else {
-				sc.dict.outBM[local>>3] &^= 1 << uint(local&7)
-			}
-		}
-		cnt := rpBitmapPopCount(sc.dict.outBM[:])
-		if cnt == 0 {
-			return finalizeVRP1(dst, 0, 0, nil, nil), nil
-		}
-		sc.rp.ensureBuilder()
-		sc.rp.dirBuf = sc.rp.dirBuf[:0]
-		sc.rp.payloadBuf = sc.rp.payloadBuf[:0]
-		sc.rp.emitOptimalFromBitmap(key, sc.dict.outBM[:], cnt)
-		return finalizeVRP1(dst, 1, uint64(cnt), sc.rp.dirBuf, sc.rp.payloadBuf), nil
-	}
-
-	var baseView *RoaringView
-	if len(sc.matchIDs) > 0 {
-		sc.baseRaw = dictA.inIDsChunkBMInto(sc.baseRaw[:0], sc.matchIDs, mask, &sc.dict)
-		if err := OpenVRP1Into(sc.baseRaw, &sc.baseView); err != nil {
-			return dst, err
-		}
-		baseView = &sc.baseView
-	}
-
-	// Fast path: 0 exceptions -> baseView IS the exact final answer!
-	if v.excCount == 0 {
-		if baseView == nil {
-			return finalizeVRP1(dst, 0, 0, nil, nil), nil
-		}
-		return append(dst, baseView.Raw()...), nil
-	}
-
-	// Partition exceptions into addIDs (override TO tCode) and remIDs (override AWAY FROM tCode).
-	sc.addIDs = sc.addIDs[:0]
-	sc.remIDs = sc.remIDs[:0]
-	for i := uint32(0); i < v.excCount; i++ {
-		id := binary.LittleEndian.Uint32(v.excRaw[int(i)*8 : int(i)*8+4])
-		cb := binary.LittleEndian.Uint32(v.excRaw[int(i)*8+4 : int(i)*8+8])
-		if mask != nil && !mask.Contains(id) {
-			continue
-		}
-		if cb == tCode {
-			sc.addIDs = append(sc.addIDs, id)
-		} else {
-			sc.remIDs = append(sc.remIDs, id)
-		}
-	}
-
-	// Apply remIDs then addIDs purely with sorted VRP1 algebra (0 allocs warm).
-	if len(sc.remIDs) > 0 && baseView != nil && baseView.Count() > 0 {
-		var err error
-		sc.bsi.ppA, err = BuildVRP1Into(sc.bsi.ppA[:0], sc.remIDs, &sc.rp)
-		if err != nil {
-			return dst, err
-		}
-		if err := OpenVRP1Into(sc.bsi.ppA, &sc.bsi.vA); err != nil {
-			return dst, err
-		}
-		sc.bsi.ppB, err = AndNotInto(sc.bsi.ppB[:0], baseView, &sc.bsi.vA, &sc.rp)
-		if err != nil {
-			return dst, err
-		}
-		if err := OpenVRP1Into(sc.bsi.ppB, &sc.bsi.vB); err != nil {
-			return dst, err
-		}
-		baseView = &sc.bsi.vB
-	}
-	if len(sc.addIDs) > 0 {
-		var err error
-		sc.bsi.ppA, err = BuildVRP1Into(sc.bsi.ppA[:0], sc.addIDs, &sc.rp)
-		if err != nil {
-			return dst, err
-		}
-		if err := OpenVRP1Into(sc.bsi.ppA, &sc.bsi.vA); err != nil {
-			return dst, err
-		}
-		if baseView == nil || baseView.Count() == 0 {
-			return append(dst, sc.bsi.vA.Raw()...), nil
-		}
-		return OrInto(dst, baseView, &sc.bsi.vA, &sc.rp)
-	}
-	if baseView == nil {
-		return finalizeVRP1(dst, 0, 0, nil, nil), nil
-	}
-	return append(dst, baseView.Raw()...), nil
+	return dictA.FilterIDsWithExceptionsInto(dst, v.rows, sc.matchIDs, tCode, v.excRaw, mask, &sc.dict)
 }

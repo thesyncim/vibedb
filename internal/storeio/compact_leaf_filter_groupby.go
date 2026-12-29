@@ -257,43 +257,16 @@ func (g *GroupByScratch) mergeGroup(
 
 func mergeGroupAggs(dst, src *[MaxLateMatGroupAggs]LeafAggAcc, specs []LeafAggSpec) bool {
 	for a := range specs {
-		switch specs[a].Op {
-		case LeafAggCountStar, LeafAggCount:
+		op := specs[a].Op
+		if op == LeafAggCountStar || op == LeafAggCount {
 			dst[a].Count += src[a].Count
-		case LeafAggSumInt, LeafAggSumDecimal:
-			if !src[a].HasValue {
-				continue
-			}
-			dst[a].Scale = src[a].Scale
-			if !dst[a].HasValue {
-				dst[a].HasValue = true
-				dst[a].IntVal = src[a].IntVal
-				continue
-			}
-			s, ok := checkedAddInt64(dst[a].IntVal, src[a].IntVal)
-			if !ok {
-				return false
-			}
-			dst[a].IntVal = s
-		case LeafAggMinInt, LeafAggMinDecimal:
-			if !src[a].HasValue {
-				continue
-			}
-			dst[a].Scale = src[a].Scale
-			if !dst[a].HasValue || src[a].IntVal < dst[a].IntVal {
-				dst[a].HasValue = true
-				dst[a].IntVal = src[a].IntVal
-			}
-		case LeafAggMaxInt, LeafAggMaxDecimal:
-			if !src[a].HasValue {
-				continue
-			}
-			dst[a].Scale = src[a].Scale
-			if !dst[a].HasValue || src[a].IntVal > dst[a].IntVal {
-				dst[a].HasValue = true
-				dst[a].IntVal = src[a].IntVal
-			}
-		default:
+			continue
+		}
+		if !src[a].HasValue {
+			continue
+		}
+		dst[a].Scale = src[a].Scale
+		if !dst[a].addInt(src[a].IntVal, op) {
 			return false
 		}
 	}

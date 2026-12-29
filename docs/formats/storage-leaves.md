@@ -460,7 +460,7 @@ using a wait-free `catalogLayoutEpoch` cache check.
 
 ## 1.6 Column Compression Codecs and Frames
 
-### `ALP1` adaptive lossless float64 and exact decimal (`internal/storeio/alp_codec.go`)
+### `ALP1` adaptive lossless float64 and exact decimal ([`vibecodec/alp`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go))
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -479,7 +479,7 @@ Float64 encoding verifies bit-exactness with
 `-0.0`, NaN payloads, infinities, and subnormals are routed through the
 exception stream without precision loss.
 
-### `VS` structural string column and FSST (`internal/storeio/structural_column.go`, `structural_fsst.go`)
+### `VS` structural string column and FSST (`internal/storeio/structural_column.go`, [`vibecodec/structuralfsst`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go))
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -799,9 +799,9 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) (`TableVRS1Index`, `VRS1ColViewScratch`),
   [`vrs1_fixed_schema.go`](../../sql/driver/vrs1_fixed_schema.go) (`tryExecVRS1Query`).
 - **Column compression codecs (`internal/storeio/`):**
-  [`alp_codec.go`](../../internal/storeio/alp_codec.go) (`ALPView`, `ALPMode`),
+  [`alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) (`ALPView`, `ALPMode`),
   [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
-  [`structural_fsst.go`](../../internal/storeio/structural_fsst.go),
+  [`structural_fsst.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go),
   [`bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
   [`rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
 - **Modern multi-column codec suite (`internal/codec/`):**
@@ -816,15 +816,15 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`cond.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/codec/cond.go) (`OpenCondColumn`).
 - **Sidecars, correlation, bitmaps, skip indexes:**
   [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
-  [`zonemap_table.go`](../../internal/storeio/zonemap_table.go),
+  [`zonemap_table.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/zonemap/zonemap_table.go),
   [`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go),
   [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go),
-  [`roaring_postings.go`](../../internal/storeio/roaring_postings.go),
-  [`vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go),
-  [`vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go),
+  [`roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go),
+  [`vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go),
+  [`vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go),
   [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
   [`vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go),
-  [`vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go),
+  [`vsk1_smart_skip_index.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_smart_skip_index.go),
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),
   [`store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go),
   [`store_file_vcc1.go`](../../store/durable/store_file_vcc1.go),

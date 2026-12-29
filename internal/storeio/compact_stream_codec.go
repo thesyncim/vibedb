@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+
+	"github.com/thesyncim/vibedb-corpus/zonemap"
 )
 
 // Compact scalar streams are the independently decodable columns inside the
@@ -37,13 +39,13 @@ const (
 // UnifiedIntegerOrder names the four exact signed-integer predicates accepted
 // by the storage-native ordered COUNT lane. It is intentionally shared with
 // durable and kept separate from query's parser operators.
-type UnifiedIntegerOrder uint8
+type UnifiedIntegerOrder = zonemap.UnifiedIntegerOrder
 
 const (
-	UnifiedIntegerLess UnifiedIntegerOrder = iota
-	UnifiedIntegerLessEqual
-	UnifiedIntegerGreater
-	UnifiedIntegerGreaterEqual
+	UnifiedIntegerLess         = zonemap.UnifiedIntegerLess
+	UnifiedIntegerLessEqual    = zonemap.UnifiedIntegerLessEqual
+	UnifiedIntegerGreater      = zonemap.UnifiedIntegerGreater
+	UnifiedIntegerGreaterEqual = zonemap.UnifiedIntegerGreaterEqual
 )
 
 func validUnifiedIntegerOrder(op UnifiedIntegerOrder) bool {

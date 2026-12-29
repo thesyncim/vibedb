@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibedb-corpus/index"
 )
 
 func TestResidentPrimaryRankViewParityAndLiveUpdate(t *testing.T) {

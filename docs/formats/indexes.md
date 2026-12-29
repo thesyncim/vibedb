@@ -291,7 +291,7 @@ every view is invalidated by `Reset`, `Prepare`, or the next `Open` call
 
 ### 3.2.5 `VRP1` Hybrid Roaring + Run + Elias-Fano Postings
 
-Authoritative source: [`internal/storeio/roaring_postings.go`](../../internal/storeio/roaring_postings.go).
+Authoritative source: [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go).
 
 `VRP1` stores sorted unique `uint32` document IDs partitioned into 65,536-ID
 chunks. For each chunk, `BuildVRP1Into` picks the strictly smallest encoding
@@ -389,7 +389,7 @@ offsets, and every segment invariant with zero heap allocations. Sentinels:
 
 ### 3.3.2 `LCI1` Learned-CDF Leaf Directory
 
-Authoritative sources: [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go),
+Authoritative sources: [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go),
 [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go).
 
 `LCI1` is a single-pass O(L) ShrinkingCone piecewise-linear CDF index with a
@@ -433,7 +433,7 @@ differing in at most 8 trailing bytes. Ineligible key spaces cache
 
 ### 3.3.3 `BFF1` Binary Fuse Filter (8-bit and 16-bit)
 
-Authoritative source: [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go).
+Authoritative source: [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go).
 
 `BFF1` implements a Graf-Lemire 3-wise Binary Fuse filter with either 8-bit
 (~0.39% FPR) or 16-bit (~0.0015% FPR) fingerprints and 0% false negatives.
@@ -460,7 +460,7 @@ Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`. Probe hashes use
 
 ### 3.3.4 `EF01` Elias-Fano Monotone Sequence
 
-Authoritative source: [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go).
+Authoritative source: [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go).
 
 `EF01` compresses a non-decreasing `uint64` sequence to near
 `2 + floor(log2(universe/n))` bits/item with O(1) random access (`At`) and
@@ -494,7 +494,7 @@ Payload order (LE): `lower`, `upper`, `sel1Super`, `sel1Long`, `sel0Super`,
 
 ### 3.3.5 `TRG1` Roaring Trigram Index
 
-Authoritative source: [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go).
+Authoritative source: [`index/trigram_roaring.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/trigram_roaring.go).
 
 `TRG1` maps packed 3-byte trigrams (`<= 0x00FFFFFF`) to roaring bitmaps in a
 flat pointer-free `bitmap.Arena`, resolved via an open-addressed `uint32` hash
@@ -524,7 +524,7 @@ ascending `gram`), `chunks[nChk]` (`16 B`: `key: u16`, `kind: u8`, `rsv: u8`,
 
 ### 3.3.6 Pointer-Free Slab-Indexed `ART`
 
-Authoritative source: [`internal/index/art_swar.go`](../../internal/index/art_swar.go).
+Authoritative source: [`index/art_swar.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/art_swar.go).
 
 `ART` is an in-memory Adaptive Radix Tree keyed directly by `[]byte` with
 `uint64` values. Node4, Node16, Node48, Node256, and leaves live in typed
@@ -874,7 +874,7 @@ Authoritative sources:
 
 ### 3.7.2 `BSI1` Bit-Sliced Index
 
-Authoritative source: [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go).
+Authoritative source: [`postings/vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go).
 
 `BSI1` encodes a FOR-shifted numeric column as an existence bitmap (`ebm`) plus
 `bitWidth` (`0..64`) individual `VRP1` bit-slices (O'Neil & Quass, SIGMOD
@@ -901,7 +901,7 @@ Sentinel: `ErrBSI1Corrupt`.
 
 ### 3.7.3 `VBD1` Order-Preserving String Dictionary BSI
 
-Authoritative source: [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go).
+Authoritative source: [`postings/vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go).
 
 `VBD1` maps up to `DefaultDictBSIMaxCard = 16384` unique non-null strings in
 strict lexicographical order to IDs `0..card-1` stored in an embedded `BSI1`
@@ -959,13 +959,13 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VJTL` exact-term leaf | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go), [`internal/storeio/index_term_leaf_builder.go`](../../internal/storeio/index_term_leaf_builder.go) | `OpenIndexTermLeaf`, `OpenBuiltIndexTermLeaf`, `IndexTermLeafView`, `IndexTermLeafMaxBytes`, `indexTermLeafChecksum` |
 | `VJDS` dense term leaf | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) | `denseLeafMagic`, `appendDenseLeaf`, `denseStepStride` |
 | `VXP1` leaf pack | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | `PrimaryExactPackEncoder`, `PrimaryExactPackDecoder`, `PrimaryExactPackMaxDecodedBytes` |
-| `VRP1` roaring postings | [`internal/storeio/roaring_postings.go`](../../internal/storeio/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
+| `VRP1` roaring postings | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) | `BuildVRP1Into`, `OpenVRP1Into`, `RoaringView`, `RoaringScratch`, `RoaringKind` |
 | `VLI2` PGM index | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go), [`internal/storeio/vli2_pgm_build.go`](../../internal/storeio/vli2_pgm_build.go) | `VLI2Magic`, `OpenVLI2View`, `OpenVLI2ViewInto`, `VLI2View`, `VLI2DefaultEpsilon` |
-| `LCI1` learned-CDF dir | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
-| `BFF1` Binary Fuse filter | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
-| `EF01` Elias-Fano sequence | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
-| `TRG1` roaring trigrams | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) | `TrigramIndex`, `TrigramScratch`, `BuildTrigramIndex`, `OpenTRG1` |
-| In-memory slab ART | [`internal/index/art_swar.go`](../../internal/index/art_swar.go) | `ART`, `NewART`, `ErrARTOverflow`, `artLeafFlag` |
+| `LCI1` learned-CDF dir | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go), [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) | `LearnedCDF`, `BuildLearnedCDF`, `OpenLCI1`, `leafDirLCI`, `lciMinLeaves` |
+| `BFF1` Binary Fuse filter | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) | `BinaryFuse8`, `BinaryFuse16`, `BuildBinaryFuse8`, `OpenBinaryFuse8`, `OpenBinaryFuse16` |
+| `EF01` Elias-Fano sequence | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
+| `TRG1` roaring trigrams | [`index/trigram_roaring.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/trigram_roaring.go) | `TrigramIndex`, `TrigramScratch`, `BuildTrigramIndex`, `OpenTRG1` |
+| In-memory slab ART | [`index/art_swar.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/art_swar.go) | `ART`, `NewART`, `ErrARTOverflow`, `artLeafFlag` |
 | `VVR1` Vamana + RaBitQ-ex | [`internal/hnsw/vamana_rabitq_flat.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/vamana_rabitq_flat.go), [`internal/hnsw/filtered_vvr.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/filtered_vvr.go) | `VamanaRaBitQ`, `VamanaRaBitQConfig`, `OpenVamanaRaBitQZeroCopy`, `FilteredVVRScratch`, `FilteredSearchMode` |
 | `VHNSW001` / `VHNSW002` | [`internal/hnsw/persist.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/persist.go), [`internal/hnsw/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/sealed_v2.go) | `SaveToFile`, `WriteToWithOptions`, `VHNSW002Magic`, `ErrDocIDLookupNotBuilt` |
 | `RBQ1` / `RBQ2` / `IVR1` / `IRX1` | [`internal/hnsw/rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq.go), [`internal/hnsw/rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq_ex.go), [`internal/hnsw/ivf_rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq.go), [`internal/hnsw/ivf_rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq_ex.go) | `RaBitQStore`, `RaBitQExStore`, `IVFRaBitQ`, `IVFRaBitQEx`, `UnmarshalIVFRaBitQEx` |
@@ -979,5 +979,5 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `VGRAPH01` property graph | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go), [`internal/vgraph/reader.go`](https://github.com/thesyncim/vibegraph/blob/main/reader.go), [`internal/vgraph/errors.go`](https://github.com/thesyncim/vibegraph/blob/main/errors.go) | `Magic`, `FormatVersion`, `FormatVersion2`, `FileHeader`, `PayloadHeader`, `EdgeTypeMask` |
 | `BFS1` graph traversal stream | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) | `TraversalClient`, `traversalMagic`, `staleRange`, `missingView`, `compressedIDs` |
 | `VST1` column stats block | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`internal/storeio/vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) | `VCS1StatsView`, `VCS1ColumnView`, `VCS1Builder`, `VCS1Kind`, `VCS1CorrEntry`, `VCS1HLLPrecision` |
-| `BSI1` bit-sliced index | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
-| `VBD1` string dict BSI | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |
+| `BSI1` bit-sliced index | [`postings/vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go) | `BSIView`, `BSIScratch`, `ErrBSI1Corrupt`, `openVRP1TrustedInto` |
+| `VBD1` string dict BSI | [`postings/vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go) | `DictBSIView`, `DictBSIScratch`, `DefaultDictBSIMaxCard`, `ErrVBD1Corrupt` |

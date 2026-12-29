@@ -29,7 +29,7 @@ func (idx *tableDictKeyIndex) reset() {
 }
 
 func tableDictKeyBloomBits(key []byte) uint64 {
-	h := tableDictFNV64(key)
+	h := cascadeFNV1a(key)
 	h2 := bits.RotateLeft64(h*0x9e3779b97f4a7c15, 29) ^ (h >> 17)
 	return (uint64(1) << (h & 63)) | (uint64(1) << (h2 & 63))
 }

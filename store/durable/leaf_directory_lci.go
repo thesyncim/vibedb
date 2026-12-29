@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibedb-corpus/index"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
