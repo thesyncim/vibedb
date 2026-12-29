@@ -132,34 +132,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		if !meta.isMaterializedView() {
 			pkPtrs = meta.primaryKeyPointers()
 		}
-		pkSet.Reset()
-		pkSet.Reserve(len(pkPtrs))
-		for _, p := range pkPtrs {
-			pkSet.AddString(p)
-		}
-		cols := make([]pgCatalogColSnap, 0, len(tbl.Columns)+len(pkPtrs))
-		colByPtr := bytemap.NewTable[int64](len(tbl.Columns) + len(pkPtrs))
-		seenPtr.Reset()
-		seenPtr.Reserve(len(tbl.Columns) + len(pkPtrs))
-		if meta.Schema != nil {
-			for _, f := range meta.Schema.Fields {
-				if meta.isMaterializedView() && f.Path == matViewPrimaryKey {
-					continue
-				}
-				isSerial := serialSet.HasString(f.Path) || (f.Identity == "" && f.IdentitySequence != "")
-				defaultSQL := f.DefaultSQL
-				if defaultSQL == "" && isSerial && f.IdentitySequence != "" {
-					defaultSQL = "nextval('" + escapeSQLSingleQuote(f.IdentitySequence) + "')"
-				}
-				cols = appendPGCatalogSchemaField(cols, colByPtr, &seenPtr, f, pkSet.HasString(f.Path), isSerial, defaultSQL)
-			}
-		}
-		if meta.isMaterializedView() && len(cols) == 0 {
-			for _, outName := range meta.MaterializedView.Outputs {
-				ptr := string(appendUpdateColumnPointer(nil, outName))
-				cols = appendPGCatalogJSONBCol(cols, colByPtr, &seenPtr, outName, ptr, false)
-			}
-		}
+		cols, colByPtr := buildPGCatalogSchemaCols(meta, pkPtrs, &pkSet, &seenPtr, &serialSet)
 		snap.tables = append(snap.tables, buildPGCatalogTableSnap(
 			snap.oids, tbl.Name, meta, 0, cols, colByPtr, &seenPtr, pkPtrs,
 		))
@@ -217,37 +190,17 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 	return snap
 }
 
+var pgSQLTypeMap = map[string]int{
+	"DATE": 13, "TIME": 19, "TIMETZ": 21, "INTERVAL": 20,
+	"TIMESTAMP": 14, "TIMESTAMPTZ": 15, "NUMERIC": 16,
+	"SMALLINT": 4, "INTEGER": 5, "BIGINT": 3,
+	"UUID": 17, "BYTEA": 1, "JSON": 8, "JSONB": 18,
+}
+
 func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 	var fold foldBuffer
-	switch fold.upper(f.SQLType) {
-	case "DATE":
-		return pgBuiltinTypes[13] // date (1082)
-	case "TIME":
-		return pgBuiltinTypes[19] // time (1083)
-	case "TIMETZ":
-		return pgBuiltinTypes[21] // timetz (1266)
-	case "INTERVAL":
-		return pgBuiltinTypes[20] // interval (1186)
-	case "TIMESTAMP":
-		return pgBuiltinTypes[14] // timestamp (1114)
-	case "TIMESTAMPTZ":
-		return pgBuiltinTypes[15] // timestamptz (1184)
-	case "NUMERIC":
-		return pgBuiltinTypes[16] // numeric (1700)
-	case "SMALLINT":
-		return pgBuiltinTypes[4] // int2 (21)
-	case "INTEGER":
-		return pgBuiltinTypes[5] // int4 (23)
-	case "BIGINT":
-		return pgBuiltinTypes[3] // int8 (20)
-	case "UUID":
-		return pgBuiltinTypes[17] // uuid (2950)
-	case "BYTEA":
-		return pgBuiltinTypes[1] // bytea (17)
-	case "JSON":
-		return pgBuiltinTypes[8] // json (114)
-	case "JSONB":
-		return pgBuiltinTypes[18] // jsonb (3802)
+	if idx, ok := pgSQLTypeMap[fold.upper(f.SQLType)]; ok {
+		return pgBuiltinTypes[idx]
 	}
 	switch kind, _ := modifiedSQLType(f.SQLType); kind {
 	case typedVarchar:

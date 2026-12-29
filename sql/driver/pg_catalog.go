@@ -16,6 +16,25 @@ const (
 	pgSuperuserOID        int64 = 10
 )
 
+var virtualInfoSchemaTables = [...]string{
+	"information_schema.tables",
+	"information_schema.columns",
+	"information_schema.views",
+	"information_schema.table_constraints",
+	"information_schema.key_column_usage",
+	"information_schema.referential_constraints",
+	"information_schema.constraint_column_usage",
+	"information_schema.sequences",
+	"information_schema.schemata",
+}
+
+var virtualPGCatalogTables = [...]string{
+	"pg_namespace", "pg_type", "pg_class", "pg_attribute", "pg_index",
+	"pg_constraint", "pg_attrdef", "pg_sequences", "pg_matviews", "pg_tables",
+	"pg_views", "pg_indexes", "pg_roles", "pg_auth_members", "pg_description",
+	"pg_am", "pg_enum", "pg_database", "pg_extension", "pg_available_extensions",
+}
+
 // canonicalVirtualCatalogTable maps a qualified (pg_catalog.<name> or
 // information_schema.<name>) or unqualified pg_catalog (<name>) SQL relation
 // name to its canonical virtual catalog table name, or "" if it is not a
@@ -28,30 +47,15 @@ func canonicalVirtualCatalogTable(name string) string {
 	if c0 != 'p' && c0 != 'i' {
 		return ""
 	}
-	var fold foldBuffer
 	if c0 == 'i' {
 		if !hasPrefixFoldASCII(name, "information_schema.") {
 			return ""
 		}
-		switch fold.lower(name[len("information_schema."):]) {
-		case "tables":
-			return "information_schema.tables"
-		case "columns":
-			return "information_schema.columns"
-		case "views":
-			return "information_schema.views"
-		case "table_constraints":
-			return "information_schema.table_constraints"
-		case "key_column_usage":
-			return "information_schema.key_column_usage"
-		case "referential_constraints":
-			return "information_schema.referential_constraints"
-		case "constraint_column_usage":
-			return "information_schema.constraint_column_usage"
-		case "sequences":
-			return "information_schema.sequences"
-		case "schemata":
-			return "information_schema.schemata"
+		suffix := name[len("information_schema."):]
+		for _, canon := range virtualInfoSchemaTables {
+			if eqFoldASCII(suffix, canon[len("information_schema."):]) {
+				return canon
+			}
 		}
 		return ""
 	}
@@ -65,47 +69,11 @@ func canonicalVirtualCatalogTable(name string) string {
 	if !hasPrefixFoldASCII(rest, "pg_") {
 		return ""
 	}
-	switch fold.lower(rest[3:]) {
-	case "namespace":
-		return "pg_namespace"
-	case "type":
-		return "pg_type"
-	case "class":
-		return "pg_class"
-	case "attribute":
-		return "pg_attribute"
-	case "index":
-		return "pg_index"
-	case "constraint":
-		return "pg_constraint"
-	case "attrdef":
-		return "pg_attrdef"
-	case "sequences":
-		return "pg_sequences"
-	case "matviews":
-		return "pg_matviews"
-	case "tables":
-		return "pg_tables"
-	case "views":
-		return "pg_views"
-	case "indexes":
-		return "pg_indexes"
-	case "roles":
-		return "pg_roles"
-	case "auth_members":
-		return "pg_auth_members"
-	case "description":
-		return "pg_description"
-	case "am":
-		return "pg_am"
-	case "enum":
-		return "pg_enum"
-	case "database":
-		return "pg_database"
-	case "extension":
-		return "pg_extension"
-	case "available_extensions":
-		return "pg_available_extensions"
+	suffix := rest[3:]
+	for _, canon := range virtualPGCatalogTables {
+		if eqFoldASCII(suffix, canon[3:]) {
+			return canon
+		}
 	}
 	return ""
 }
@@ -165,77 +133,12 @@ func pgTypeForSchemaMask(mask uint16) pgTypeRow {
 	}
 }
 
-type pgCatalogOIDEntry struct {
-	oid int64
-	key string
-}
-
 type pgCatalogOIDAllocator struct {
-	slots []pgCatalogOIDEntry
-	used  int
+	used map[int64]string
 }
 
 func newPGCatalogOIDAllocator() *pgCatalogOIDAllocator {
-	return &pgCatalogOIDAllocator{}
-}
-
-func (a *pgCatalogOIDAllocator) grow() {
-	newCap := len(a.slots) * 2
-	if newCap < 64 {
-		newCap = 64
-	}
-	next := make([]pgCatalogOIDEntry, newCap)
-	mask := uint64(newCap - 1)
-	for _, e := range a.slots {
-		if e.oid == 0 {
-			continue
-		}
-		idx := uint64(e.oid) & mask
-		for next[idx].oid != 0 {
-			idx = (idx + 1) & mask
-		}
-		next[idx] = e
-	}
-	a.slots = next
-}
-
-func (a *pgCatalogOIDAllocator) lookup(oid int64) (string, bool) {
-	if len(a.slots) == 0 {
-		return "", false
-	}
-	mask := uint64(len(a.slots) - 1)
-	idx := uint64(oid) & mask
-	for {
-		e := a.slots[idx]
-		if e.oid == 0 {
-			return "", false
-		}
-		if e.oid == oid {
-			return e.key, true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-func (a *pgCatalogOIDAllocator) insert(oid int64, key string) {
-	if (a.used+1)*10 >= len(a.slots)*7 {
-		a.grow()
-	}
-	mask := uint64(len(a.slots) - 1)
-	idx := uint64(oid) & mask
-	for {
-		e := a.slots[idx]
-		if e.oid == 0 {
-			a.slots[idx] = pgCatalogOIDEntry{oid: oid, key: key}
-			a.used++
-			return
-		}
-		if e.oid == oid {
-			a.slots[idx].key = key
-			return
-		}
-		idx = (idx + 1) & mask
-	}
+	return &pgCatalogOIDAllocator{used: make(map[int64]string)}
 }
 
 // oidFor returns a deterministic, collision-free PostgreSQL-style OID in
@@ -247,6 +150,9 @@ func (a *pgCatalogOIDAllocator) oidFor(key string) int64 {
 		minOID      = 16384
 		span        = 2147483647 - minOID
 	)
+	if a.used == nil {
+		a.used = make(map[int64]string)
+	}
 	h := uint32(fnvOffset32)
 	for i := range len(key) {
 		h ^= uint32(key[i])
@@ -254,9 +160,9 @@ func (a *pgCatalogOIDAllocator) oidFor(key string) int64 {
 	}
 	oid := int64(minOID) + int64(h)%int64(span)
 	for {
-		existing, taken := a.lookup(oid)
+		existing, taken := a.used[oid]
 		if !taken {
-			a.insert(oid, key)
+			a.used[oid] = key
 			return oid
 		}
 		if existing == key {
@@ -300,6 +206,14 @@ type pgCatalogViewSnap struct {
 	meta *viewMeta
 }
 
+func sortAndAssignPropertyGraphOIDs(rows []pgPropertyGraphRow, oids *pgCatalogOIDAllocator) []pgPropertyGraphRow {
+	slices.SortFunc(rows, func(a, b pgPropertyGraphRow) int { return strings.Compare(a.name, b.name) })
+	for i := range rows {
+		rows[i].oid = oids.oidFor("propgraph:" + rows[i].name)
+	}
+	return rows
+}
+
 // Assign OIDs in name order so collisions resolve the same way for both
 // memory and durable catalogs. A row only needs the graph name.
 func pgPropertyGraphRows[T propertyGraph | propertyGraphMeta](graphs *nameTable[*T], oids *pgCatalogOIDAllocator) []pgPropertyGraphRow {
@@ -312,11 +226,7 @@ func pgPropertyGraphRows[T propertyGraph | propertyGraphMeta](graphs *nameTable[
 			rows = append(rows, pgPropertyGraphRow{name: name})
 		}
 	}
-	slices.SortFunc(rows, func(a, b pgPropertyGraphRow) int { return strings.Compare(a.name, b.name) })
-	for i := range rows {
-		rows[i].oid = oids.oidFor("propgraph:" + rows[i].name)
-	}
-	return rows
+	return sortAndAssignPropertyGraphOIDs(rows, oids)
 }
 
 type pgPropertyGraphRow struct {
@@ -387,28 +297,11 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			continue
 		}
 		pkPtrs := t.meta.primaryKeyPointers()
-		pkSet.Reset()
-		for _, p := range pkPtrs {
-			pkSet.AddString(p)
-		}
-
-		colHint := len(pkPtrs)
-		if t.meta.Schema != nil {
-			colHint += len(t.meta.Schema.Fields)
-		}
-		cols := make([]pgCatalogColSnap, 0, colHint)
-		colByPtr := bytemap.NewTable[int64](colHint)
-		seenPtr.Reset()
-
-		if t.meta.Schema != nil && len(t.meta.Schema.Fields) > 0 {
-			for _, f := range t.meta.Schema.Fields {
-				cols = appendPGCatalogSchemaField(cols, colByPtr, &seenPtr, f, pkSet.HasString(f.Path), f.Identity == "" && f.IdentitySequence != "", f.DefaultSQL)
-			}
-		}
 		var rowCount uint64
 		if t.meta.Stats != nil {
 			rowCount = t.meta.Stats.RowCount
 		}
+		cols, colByPtr := buildPGCatalogSchemaCols(t.meta, pkPtrs, &pkSet, &seenPtr, nil)
 		snap.tables = append(snap.tables, buildPGCatalogTableSnap(
 			snap.oids, name, t.meta, rowCount, cols, colByPtr, &seenPtr, pkPtrs,
 		))
@@ -595,6 +488,47 @@ func appendPGCatalogJSONBCols(
 		cols = appendPGCatalogJSONBCol(cols, colByPtr, seenPtr, columnNameFromPointer(ptr), ptr, notNull)
 	}
 	return cols
+}
+
+func buildPGCatalogSchemaCols(
+	meta *tableMeta,
+	pkPtrs []string,
+	pkSet, seenPtr *bytemap.Set,
+	serialSet *bytemap.Set,
+) ([]pgCatalogColSnap, *bytemap.Table[int64]) {
+	pkSet.Reset()
+	pkSet.Reserve(len(pkPtrs))
+	for _, p := range pkPtrs {
+		pkSet.AddString(p)
+	}
+	colHint := len(pkPtrs)
+	if meta.Schema != nil {
+		colHint += len(meta.Schema.Fields)
+	}
+	cols := make([]pgCatalogColSnap, 0, colHint)
+	colByPtr := bytemap.NewTable[int64](colHint)
+	seenPtr.Reset()
+	seenPtr.Reserve(colHint)
+	isMatView := meta.isMaterializedView()
+	if meta.Schema != nil {
+		for _, f := range meta.Schema.Fields {
+			if isMatView && f.Path == matViewPrimaryKey {
+				continue
+			}
+			isSerial := (serialSet != nil && serialSet.HasString(f.Path)) || (f.Identity == "" && f.IdentitySequence != "")
+			defaultSQL := f.DefaultSQL
+			if serialSet != nil && defaultSQL == "" && isSerial && f.IdentitySequence != "" {
+				defaultSQL = "nextval('" + escapeSQLSingleQuote(f.IdentitySequence) + "')"
+			}
+			cols = appendPGCatalogSchemaField(cols, colByPtr, seenPtr, f, pkSet.HasString(f.Path), isSerial, defaultSQL)
+		}
+	}
+	if isMatView && len(cols) == 0 {
+		for _, outName := range meta.MaterializedView.Outputs {
+			cols = appendPGCatalogJSONBCol(cols, colByPtr, seenPtr, outName, string(appendUpdateColumnPointer(nil, outName)), false)
+		}
+	}
+	return cols, colByPtr
 }
 
 func appendPGCatalogSchemaField(

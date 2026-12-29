@@ -164,6 +164,13 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 			materializedBytes = next
 			return nil
 		}
+		copyRow := func(col *store.Table, key, doc []byte) error {
+			if err := checkRow(len(key), len(doc)); err != nil {
+				return err
+			}
+			_, err := col.Put(key, doc)
+			return err
+		}
 
 		if s.conn.tx != nil {
 			if err := s.conn.tx.beginVirtualCatalogQueryStatement(ctx, s, physicalDeps); err != nil {
@@ -180,17 +187,10 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				}
 				if state.snapshot != nil {
 					if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-						if shadowed := state.writes.has(string(key)); shadowed {
+						if state.writes.has(string(key)) || !state.Keep(key) {
 							return nil
 						}
-						if !state.Keep(key) {
-							return nil
-						}
-						if err := checkRow(len(key), len(doc)); err != nil {
-							return err
-						}
-						_, err := col.Put(key, doc)
-						return err
+						return copyRow(col, key, doc)
 					}); err != nil {
 						return nil, err
 					}
@@ -198,14 +198,10 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				var keyBuf [256]byte
 				for wi := range state.writes.count() {
 					key, m := state.writes.at(wi)
-					if m.remove {
-						continue
-					}
-					if err := checkRow(len(key), len(m.document())); err != nil {
-						return nil, err
-					}
-					if _, err := col.Put(append(keyBuf[:0], key...), m.document()); err != nil {
-						return nil, err
+					if !m.remove {
+						if err := copyRow(col, append(keyBuf[:0], key...), m.document()); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -223,11 +219,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					continue
 				}
 				rangeErr := ps.table.rangeSnapshotRaw(ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
-					if err := checkRow(len(key), len(doc)); err != nil {
-						return err
-					}
-					_, putErr := col.Put(key, doc)
-					return putErr
+					return copyRow(col, key, doc)
 				})
 				closeErr := ps.snap.Close()
 				ps.snap = nil
@@ -259,69 +251,41 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	return s.conn.resetRows(s, cursor, nil), nil
 }
 
+var virtualCatalogPopulators = map[string]func(*store.Table, *pgCatalogSnapshot) error{
+	"pg_namespace":                         func(c *store.Table, _ *pgCatalogSnapshot) error { return populatePGNamespace(c) },
+	"pg_type":                              func(c *store.Table, _ *pgCatalogSnapshot) error { return populatePGType(c) },
+	"pg_class":                             populatePGClass,
+	"pg_attribute":                         populatePGAttribute,
+	"pg_index":                             populatePGIndex,
+	"pg_constraint":                        populatePGConstraint,
+	"pg_attrdef":                           populatePGAttrdef,
+	"pg_sequences":                         populatePGSequences,
+	"pg_matviews":                          populatePGMatviews,
+	"pg_tables":                            populatePGTables,
+	"pg_views":                             populatePGViews,
+	"pg_indexes":                           populatePGIndexes,
+	"pg_roles":                             populatePGRoles,
+	"pg_auth_members":                      populatePGAuthMembers,
+	"pg_am":                                func(c *store.Table, _ *pgCatalogSnapshot) error { return populatePGAM(c) },
+	"pg_database":                          populatePGDatabase,
+	"pg_extension":                         populatePGExtension,
+	"pg_available_extensions":              populatePGAvailableExtensions,
+	"information_schema.tables":            populateInfoSchemaTables,
+	"information_schema.columns":           populateInfoSchemaColumns,
+	"information_schema.views":             populateInfoSchemaViews,
+	"information_schema.table_constraints": populateInfoSchemaTableConstraints,
+	"information_schema.key_column_usage":  populateInfoSchemaKeyColumnUsage,
+	"information_schema.referential_constraints": populateInfoSchemaReferentialConstraints,
+	"information_schema.constraint_column_usage": populateInfoSchemaConstraintColumnUsage,
+	"information_schema.sequences":               populateInfoSchemaSequencesFromSnap,
+	"information_schema.schemata":                populateInfoSchemaSchemata,
+}
+
 func populateVirtualCatalogTable(col *store.Table, canonical string, snap *pgCatalogSnapshot) error {
-	switch canonical {
-	case "pg_namespace":
-		return populatePGNamespace(col)
-	case "pg_type":
-		return populatePGType(col)
-	case "pg_class":
-		return populatePGClass(col, snap)
-	case "pg_attribute":
-		return populatePGAttribute(col, snap)
-	case "pg_index":
-		return populatePGIndex(col, snap)
-	case "pg_constraint":
-		return populatePGConstraint(col, snap)
-	case "pg_attrdef":
-		return populatePGAttrdef(col, snap)
-	case "pg_sequences":
-		return populatePGSequences(col, snap)
-	case "pg_matviews":
-		return populatePGMatviews(col, snap)
-	case "pg_tables":
-		return populatePGTables(col, snap)
-	case "pg_views":
-		return populatePGViews(col, snap)
-	case "pg_indexes":
-		return populatePGIndexes(col, snap)
-	case "pg_roles":
-		return populatePGRoles(col, snap)
-	case "pg_auth_members":
-		return populatePGAuthMembers(col, snap)
-	case "pg_description":
-		return populatePGDescription(col)
-	case "pg_am":
-		return populatePGAM(col)
-	case "pg_enum":
-		return populatePGEnum(col)
-	case "pg_database":
-		return populatePGDatabase(col, snap)
-	case "pg_extension":
-		return populatePGExtension(col, snap)
-	case "pg_available_extensions":
-		return populatePGAvailableExtensions(col, snap)
-	case "information_schema.tables":
-		return populateInfoSchemaTables(col, snap)
-	case "information_schema.columns":
-		return populateInfoSchemaColumns(col, snap)
-	case "information_schema.views":
-		return populateInfoSchemaViews(col, snap)
-	case "information_schema.table_constraints":
-		return populateInfoSchemaTableConstraints(col, snap)
-	case "information_schema.key_column_usage":
-		return populateInfoSchemaKeyColumnUsage(col, snap)
-	case "information_schema.referential_constraints":
-		return populateInfoSchemaReferentialConstraints(col, snap)
-	case "information_schema.constraint_column_usage":
-		return populateInfoSchemaConstraintColumnUsage(col, snap)
-	case "information_schema.sequences":
-		return populateInfoSchemaSequencesFromSnap(col, snap)
-	case "information_schema.schemata":
-		return populateInfoSchemaSchemata(col, snap)
-	default:
-		return nil
+	if fn := virtualCatalogPopulators[canonical]; fn != nil {
+		return fn(col, snap)
 	}
+	return nil
 }
 
 // pgCatalogFuncProvider implements query.CatalogFuncProvider over an immutable

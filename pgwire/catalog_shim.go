@@ -319,19 +319,15 @@ func (a *catalogAnswer) oidByName(name string) (uint32, bool) {
 	if a.oidMap != nil {
 		return a.oidMap.GetString(name)
 	}
-	for i := range a.oids {
-		if a.oids[i].name == name {
-			return a.oids[i].oid, true
-		}
+	if i := slices.IndexFunc(a.oids, func(e catalogOIDEntry) bool { return e.name == name }); i >= 0 {
+		return a.oids[i].oid, true
 	}
 	return 0, false
 }
 
 func (a *catalogAnswer) tableByName(name string) *sqldriver.TableInfo {
-	for i := range a.tables {
-		if a.tables[i].Name == name {
-			return &a.tables[i]
-		}
+	if i := slices.IndexFunc(a.tables, func(t sqldriver.TableInfo) bool { return t.Name == name }); i >= 0 {
+		return &a.tables[i]
 	}
 	return nil
 }
@@ -341,22 +337,11 @@ func (a *catalogAnswer) tableByOID(capture string) *sqldriver.TableInfo {
 	if err != nil {
 		return nil
 	}
-	name := ""
-	for i := range a.oids {
-		if a.oids[i].oid == uint32(oid) {
-			name = a.oids[i].name
-			break
-		}
-	}
-	if name == "" {
+	i := slices.IndexFunc(a.oids, func(e catalogOIDEntry) bool { return e.oid == uint32(oid) })
+	if i < 0 {
 		return nil
 	}
-	for i := range a.tables {
-		if a.tables[i].Name == name {
-			return &a.tables[i]
-		}
-	}
-	return nil
+	return a.tableByName(a.oids[i].name)
 }
 
 // catalogShim answers one recognized introspection query, or reports that the
@@ -425,29 +410,20 @@ func (s *session) ensureCatalogOIDs(tables []sqldriver.TableInfo) bool {
 		s.nextCatalogOID = firstCatalogTableOID
 	}
 	for i := range tables {
-		found := false
-		for j := range s.catalogOIDs {
-			if s.catalogOIDs[j].name == tables[i].Name {
-				found = true
-				break
-			}
-		}
-		if found {
+		name := tables[i].Name
+		if slices.ContainsFunc(s.catalogOIDs, func(e catalogOIDEntry) bool { return e.name == name }) {
 			continue
 		}
 		if s.nextCatalogOID < firstCatalogTableOID {
 			return false
 		}
-		s.catalogOIDs = append(s.catalogOIDs, catalogOIDEntry{
-			oid: s.nextCatalogOID, name: strings.Clone(tables[i].Name),
-		})
+		oid := s.nextCatalogOID
 		if s.server != nil {
-			oid := s.server.discoveryOID(tables[i].Name)
-			if oid == 0 {
+			if oid = s.server.discoveryOID(name); oid == 0 {
 				return false
 			}
-			s.catalogOIDs[len(s.catalogOIDs)-1].oid = oid
 		}
+		s.catalogOIDs = append(s.catalogOIDs, catalogOIDEntry{oid: oid, name: strings.Clone(name)})
 		s.nextCatalogOID++
 	}
 	return true
@@ -690,19 +666,13 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 		if index.Unique {
 			definition = "CREATE UNIQUE INDEX "
 		}
-		b.add(index.Name)
-		b.addBool(false)
-		b.addBool(index.Unique)
-		b.addBool(false)
-		b.addBool(true)
-		b.add(definition + index.Name + " ON public." + t.Name +
-			" USING exact (" + strings.Join(display, ", ") + ")")
+		b.addAll(index.Name, "f", boolWord(index.Unique, "t", "f"), "f", "t",
+			definition+index.Name+" ON public."+t.Name+" USING exact ("+strings.Join(display, ", ")+")")
 		b.addNull()
 		b.addNull()
 		b.addNull()
 		b.addNull()
-		b.addBool(false)
-		b.add("0")
+		b.addAll("f", "0")
 		b.addNull()
 	}
 	return catalogResult(cols, b.materialize())

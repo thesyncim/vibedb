@@ -23,42 +23,22 @@ func newPGJSONBuilder(buf []byte) pgJSONBuilder {
 	return pgJSONBuilder{buf: buf[:0]}
 }
 
-func (b pgJSONBuilder) RawUnchecked(s string) pgJSONBuilder {
-	b.buf = append(b.buf, s...)
-	return b
-}
-
-func (b pgJSONBuilder) RawByteUnchecked(c byte) pgJSONBuilder {
-	b.buf = append(b.buf, c)
-	return b
-}
-
-func (b pgJSONBuilder) Int(v int64) pgJSONBuilder {
-	b.buf = strconv.AppendInt(b.buf, v, 10)
-	return b
-}
-
+func (b pgJSONBuilder) RawUnchecked(s string) pgJSONBuilder   { b.buf = append(b.buf, s...); return b }
+func (b pgJSONBuilder) RawByteUnchecked(c byte) pgJSONBuilder { b.buf = append(b.buf, c); return b }
+func (b pgJSONBuilder) Int(v int64) pgJSONBuilder             { b.buf = strconv.AppendInt(b.buf, v, 10); return b }
 func (b pgJSONBuilder) Float64(v float64) pgJSONBuilder {
 	b.buf = strconv.AppendFloat(b.buf, v, 'g', -1, 64)
 	return b
 }
-
-func (b pgJSONBuilder) Bool(v bool) pgJSONBuilder {
-	b.buf = strconv.AppendBool(b.buf, v)
-	return b
-}
-
+func (b pgJSONBuilder) Bool(v bool) pgJSONBuilder { b.buf = strconv.AppendBool(b.buf, v); return b }
 func (b pgJSONBuilder) String(s string) pgJSONBuilder {
 	b.buf = appendDriverJSONString(b.buf, s)
 	return b
 }
-
-func (b pgJSONBuilder) Bytes() []byte {
-	return b.buf
-}
+func (b pgJSONBuilder) Bytes() []byte { return b.buf }
 
 func populatePGNamespace(col *store.Table) error {
-	rows := []struct {
+	rows := [...]struct {
 		oid  int64
 		name string
 	}{
@@ -68,12 +48,9 @@ func populatePGNamespace(col *store.Table) error {
 	}
 	var buf []byte
 	for i, r := range rows {
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"oid":`).Int(r.oid).
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"oid":`).Int(r.oid).
 			RawUnchecked(`,"nspname":`).String(r.name).
-			RawUnchecked(`,"nspowner":`).Int(pgSuperuserOID).
-			RawUnchecked(`,"nspacl":null}`)
-		buf = w.Bytes()
+			RawUnchecked(`,"nspowner":`).Int(pgSuperuserOID).RawUnchecked(`,"nspacl":null}`).Bytes()
 		if err := putCatalogRow(col, i+1, buf); err != nil {
 			return err
 		}
@@ -84,8 +61,7 @@ func populatePGNamespace(col *store.Table) error {
 func populatePGType(col *store.Table) error {
 	var buf []byte
 	for i, t := range pgBuiltinTypes {
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"oid":`).Int(t.oid).
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"oid":`).Int(t.oid).
 			RawUnchecked(`,"typname":`).String(t.name).
 			RawUnchecked(`,"typnamespace":`).Int(pgNamespaceCatalogOID).
 			RawUnchecked(`,"typowner":`).Int(pgSuperuserOID).
@@ -94,8 +70,7 @@ func populatePGType(col *store.Table) error {
 			RawUnchecked(`,"typtype":`).String(t.typtype).
 			RawUnchecked(`,"typcategory":`).String(t.typcategory).
 			RawUnchecked(`,"typisdefined":true,"typdelim":",","typrelid":0,"typelem":0,"typarray":`).Int(t.typarray).
-			RawUnchecked(`,"typbasetype":0,"typtypmod":-1}`)
-		buf = w.Bytes()
+			RawUnchecked(`,"typbasetype":0,"typtypmod":-1}`).Bytes()
 		if err := putCatalogRow(col, i+1, buf); err != nil {
 			return err
 		}
@@ -485,13 +460,10 @@ func populatePGMatviews(col *store.Table, snap *pgCatalogSnapshot) error {
 			continue
 		}
 		seq++
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"schemaname":"public","matviewname":`).String(t.name).
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"schemaname":"public","matviewname":`).String(t.name).
 			RawUnchecked(`,"matviewowner":"vibedb","tablespace":null,"hasindexes":`).Bool(len(t.meta.Indexes) > 0).
 			RawUnchecked(`,"ispopulated":`).Bool(t.meta.MaterializedView.Populated).
-			RawUnchecked(`,"definition":`).String(t.meta.MaterializedView.Query).
-			RawByteUnchecked('}')
-		buf = w.Bytes()
+			RawUnchecked(`,"definition":`).String(t.meta.MaterializedView.Query).RawByteUnchecked('}').Bytes()
 		if err := putCatalogRow(col, seq, buf); err != nil {
 			return err
 		}
@@ -508,12 +480,9 @@ func populatePGTables(col *store.Table, snap *pgCatalogSnapshot) error {
 			continue
 		}
 		seq++
-		hasIdx := t.pkIdxOID != 0 || len(t.meta.Indexes) > 0
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).
-			RawUnchecked(`,"tableowner":"vibedb","tablespace":null,"hasindexes":`).Bool(hasIdx).
-			RawUnchecked(`,"hasrules":false,"hastriggers":false,"rowsecurity":false}`)
-		buf = w.Bytes()
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).
+			RawUnchecked(`,"tableowner":"vibedb","tablespace":null,"hasindexes":`).Bool(t.pkIdxOID != 0 || len(t.meta.Indexes) > 0).
+			RawUnchecked(`,"hasrules":false,"hastriggers":false,"rowsecurity":false}`).Bytes()
 		if err := putCatalogRow(col, seq, buf); err != nil {
 			return err
 		}
@@ -524,11 +493,8 @@ func populatePGTables(col *store.Table, snap *pgCatalogSnapshot) error {
 func populatePGViews(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, v := range snap.views {
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"schemaname":"public","viewname":`).String(v.name).
-			RawUnchecked(`,"viewowner":"vibedb","definition":`).String(v.meta.Query).
-			RawByteUnchecked('}')
-		buf = w.Bytes()
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"schemaname":"public","viewname":`).String(v.name).
+			RawUnchecked(`,"viewowner":"vibedb","definition":`).String(v.meta.Query).RawByteUnchecked('}').Bytes()
 		if err := putCatalogRow(col, i+1, buf); err != nil {
 			return err
 		}
@@ -573,18 +539,10 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGDescription(_ *store.Table) error {
-	// VibeDB does not persist COMMENT ON metadata; an empty pg_description
-	// relation allows ORM/psql/JDBC LEFT JOINs to resolve cleanly.
-	return nil
-}
-
 func populatePGAM(col *store.Table) error {
-	rows := []struct {
-		oid     int64
-		name    string
-		handler string
-		amtype  string
+	rows := [...]struct {
+		oid                  int64
+		name, handler, amtyp string
 	}{
 		{2, "heap", "heap_tableam_handler", "t"},
 		{403, "btree", "bthandler", "i"},
@@ -596,23 +554,14 @@ func populatePGAM(col *store.Table) error {
 	}
 	var buf []byte
 	for i, r := range rows {
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"oid":`).Int(r.oid).
+		buf = newPGJSONBuilder(buf[:0]).RawUnchecked(`{"oid":`).Int(r.oid).
 			RawUnchecked(`,"amname":`).String(r.name).
 			RawUnchecked(`,"amhandler":`).String(r.handler).
-			RawUnchecked(`,"amtype":`).String(r.amtype).
-			RawByteUnchecked('}')
-		buf = w.Bytes()
+			RawUnchecked(`,"amtype":`).String(r.amtyp).RawByteUnchecked('}').Bytes()
 		if err := putCatalogRow(col, i+1, buf); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func populatePGEnum(_ *store.Table) error {
-	// VibeDB does not define user ENUM types; expose an empty pg_enum relation
-	// so Prisma/SQLAlchemy/GORM introspection queries execute without errors.
 	return nil
 }
 

@@ -71,12 +71,7 @@ func dBracedIntVal(n int) string {
 	return "{" + strconv.Itoa(n) + "}"
 }
 
-func dBoolVal(b bool) string {
-	if b {
-		return "t"
-	}
-	return "f"
-}
+func dBoolVal(b bool) string { return boolWord(b, "t", "f") }
 
 func (s *discoveryShape) slot(name string) int {
 	if s.colIndex != nil {
@@ -129,31 +124,8 @@ func containsFoldASCII(s, needle string) bool {
 	if len(needle) == 0 {
 		return true
 	}
-	if len(s) < len(needle) {
-		return false
-	}
-	first := needle[0]
-	limit := len(s) - len(needle)
-	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != first {
-			continue
-		}
-		match := true
-		for j := 1; j < len(needle); j++ {
-			b := s[i+j]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if b != needle[j] {
-				match = false
-				break
-			}
-		}
-		if match {
+	for i := 0; i+len(needle) <= len(s); i++ {
+		if eqFoldASCIILower(s[i:i+len(needle)], needle) {
 			return true
 		}
 	}
@@ -168,16 +140,12 @@ func mayMatchDiscovery(sql string) bool {
 }
 
 func hasTokenSequence(tokens []string, seq ...string) bool {
-	if len(seq) == 0 || len(tokens) < len(seq) {
+	if len(seq) == 0 {
 		return false
 	}
-	limit := len(tokens) - len(seq)
-	for i := 0; i <= limit; i++ {
-		if tokens[i] != seq[0] {
-			continue
-		}
+	for i := 0; i+len(seq) <= len(tokens); i++ {
 		match := true
-		for j := 1; j < len(seq); j++ {
+		for j := range seq {
 			if tokens[i+j] != seq[j] {
 				match = false
 				break
@@ -694,21 +662,117 @@ func discoveryColHint(tables []sqldriver.TableInfo, f discoveryFilter) int {
 		if !f.includes(t.Name) {
 			continue
 		}
-		hint += len(t.Columns) + 1
-		if t.PrimaryKey != "" {
-			foundPK := false
-			for ci := range t.Columns {
-				if t.Columns[ci].Path == t.PrimaryKey {
-					foundPK = true
-					break
-				}
+		discoveryColumnsVisit(t, func(int, string, bool, sqlast.JSONType) { hint++ })
+	}
+	return hint
+}
+
+func (b *discoveryRowBuilder) eachTable(a *catalogAnswer, f discoveryFilter, fn func(r int, t *sqldriver.TableInfo, oid uint32) error) {
+	b.rows.reserve(len(a.tables))
+	for ti := range a.tables {
+		t := &a.tables[ti]
+		if !f.includes(t.Name) {
+			continue
+		}
+		r := b.newRow()
+		if r < 0 {
+			return
+		}
+		oid, _ := a.oidByName(t.Name)
+		if err := fn(r, t, oid); err != nil {
+			b.buildErr = err
+			return
+		}
+		if !b.finishRow(r) {
+			return
+		}
+	}
+}
+
+func (b *discoveryRowBuilder) setCols(r int, colIdxs []int, vals ...string) {
+	for i, c := range colIdxs {
+		b.rows.set(r, c, vals[i])
+	}
+}
+
+func (b *discoveryRowBuilder) emitCols(colIdxs []int, vals ...string) bool {
+	r := b.newRow()
+	if r < 0 {
+		return false
+	}
+	b.setCols(r, colIdxs, vals...)
+	return b.finishRow(r)
+}
+
+func (b *discoveryRowBuilder) eachTableColumn(a *catalogAnswer, f discoveryFilter, fn func(t *sqldriver.TableInfo, oid uint32, pos int, path string, required bool, types sqlast.JSONType)) {
+	b.rows.reserve(discoveryColHint(a.tables, f))
+	for ti := range a.tables {
+		t := &a.tables[ti]
+		if !f.includes(t.Name) {
+			continue
+		}
+		oid, _ := a.oidByName(t.Name)
+		discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
+			if b.buildErr == nil {
+				fn(t, oid, pos, path, required, types)
 			}
-			if !foundPK {
-				hint++
+		})
+		if b.buildErr != nil {
+			return
+		}
+	}
+}
+
+func discoveryIndexHint(tables []sqldriver.TableInfo, f discoveryFilter, includeSecondary, uniqueOnly, perCol bool) int {
+	hint := 0
+	for ti := range tables {
+		t := &tables[ti]
+		if !f.includes(t.Name) {
+			continue
+		}
+		hint++
+		if !includeSecondary {
+			continue
+		}
+		for ii := range t.Indexes {
+			if !uniqueOnly || t.Indexes[ii].Unique {
+				if perCol {
+					hint += len(t.Indexes[ii].Paths)
+				} else {
+					hint++
+				}
 			}
 		}
 	}
 	return hint
+}
+
+func (b *discoveryRowBuilder) eachTableIndex(a *catalogAnswer, f discoveryFilter, includeSecondary, uniqueOnly bool, fn func(t *sqldriver.TableInfo, oid uint32, name string, paths []string, unique, primary bool)) {
+	var pkPath [1]string
+	for ti := range a.tables {
+		t := &a.tables[ti]
+		if !f.includes(t.Name) {
+			continue
+		}
+		oid, _ := a.oidByName(t.Name)
+		pkPath[0] = t.PrimaryKey
+		fn(t, oid, t.Name+"_pkey", pkPath[:], true, true)
+		if b.buildErr != nil {
+			return
+		}
+		if includeSecondary {
+			for ii := range t.Indexes {
+				idx := &t.Indexes[ii]
+				if uniqueOnly && !idx.Unique {
+					continue
+				}
+				fn(t, oid, idx.Name, idx.Paths, idx.Unique, false)
+				if b.buildErr != nil {
+					return
+				}
+			}
+		}
+	}
 }
 
 func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer) (*fixedResult, error) {
@@ -724,22 +788,10 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 		}
 	}
 	eachTable := func(fn func(r int, t *sqldriver.TableInfo, oidStr string)) {
-		rows.reserve(len(a.tables))
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			r := newRow()
-			if r < 0 {
-				break
-			}
+		rb.eachTable(a, f, func(r int, t *sqldriver.TableInfo, oid uint32) error {
 			fn(r, t, strconv.FormatUint(uint64(oid), 10))
-			if !finishRow(r) {
-				break
-			}
-		}
+			return nil
+		})
 	}
 	emitRow := func(kv ...string) {
 		if r := newRow(); r >= 0 {
@@ -785,41 +837,27 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			setAll(r, "oid", oidStr, "schemaid", "2200", "kind", "r", "name", t.Name)
 		})
 	case "RetrieveColumns", "L1_RetrieveColumnNames":
-		rows.reserve(discoveryColHint(a.tables, f))
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			idStr := strconv.FormatUint(uint64(oid), 10)
-			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
-				if rb.buildErr != nil {
-					return
-				}
-				r := newRow()
-				if r < 0 {
-					return
-				}
-				posStr := dSmallIntVal(pos)
-				nameStr := pointerDisplayName(path)
-				setAll(r, "table_id", idStr, "column_position", posStr, "column_name", nameStr,
-					"type_mod", "-1", "dimensions_number", "0", "type_spec", "json", "type_id", "114",
-					"mandatory", dBoolVal(required && types&sqlast.TypeNull == 0),
-					"column_is_inherited", "f", "column_is_dropped", "f",
-					"identity_kind", "", "generated", "",
-					"schemaid", "2200", "majoroid", idStr, "kind", "r", "position", posStr, "name", nameStr)
-				finishRow(r)
-			})
-			if rb.buildErr != nil {
-				break
-			}
-		}
-	case "RetrieveExistentIndices", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveExistentConstraints", "RetrieveConstraints":
-		emitIndex := func(t *sqldriver.TableInfo, idStr string, name string, paths []string, unique, primary bool) {
-			if rb.buildErr != nil {
+		rb.eachTableColumn(a, f, func(_ *sqldriver.TableInfo, oid uint32, pos int, path string, required bool, types sqlast.JSONType) {
+			r := newRow()
+			if r < 0 {
 				return
 			}
+			idStr := strconv.FormatUint(uint64(oid), 10)
+			posStr := dSmallIntVal(pos)
+			nameStr := pointerDisplayName(path)
+			setAll(r, "table_id", idStr, "column_position", posStr, "column_name", nameStr,
+				"type_mod", "-1", "dimensions_number", "0", "type_spec", "json", "type_id", "114",
+				"mandatory", dBoolVal(required && types&sqlast.TypeNull == 0),
+				"column_is_inherited", "f", "column_is_dropped", "f",
+				"identity_kind", "", "generated", "",
+				"schemaid", "2200", "majoroid", idStr, "kind", "r", "position", posStr, "name", nameStr)
+			finishRow(r)
+		})
+	case "RetrieveExistentIndices", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveExistentConstraints", "RetrieveConstraints":
+		includeSecondary := shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints"
+		rows.reserve(discoveryIndexHint(a.tables, f, includeSecondary, false, false))
+		rb.eachTableIndex(a, f, includeSecondary, false, func(t *sqldriver.TableInfo, oid uint32, name string, paths []string, unique, primary bool) {
+			idStr := strconv.FormatUint(uint64(oid), 10)
 			indexIDStr := strconv.FormatUint(uint64(s.server.discoveryOID("index\x00"+t.Name+"\x00"+name)), 10)
 			switch shape.Name {
 			case "RetrieveExistentIndices":
@@ -868,43 +906,7 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 					}
 				}
 			}
-		}
-		var pkPath [1]string
-		idxHint := 0
-		for ti := range a.tables {
-			if f.includes(a.tables[ti].Name) {
-				idxHint++
-				if shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints" {
-					idxHint += len(a.tables[ti].Indexes)
-				}
-			}
-		}
-		rows.reserve(idxHint)
-		for ti := range a.tables {
-			t := &a.tables[ti]
-			if !f.includes(t.Name) {
-				continue
-			}
-			oid, _ := a.oidByName(t.Name)
-			idStr := strconv.FormatUint(uint64(oid), 10)
-			pkPath[0] = t.PrimaryKey
-			emitIndex(t, idStr, t.Name+"_pkey", pkPath[:], true, true)
-			if rb.buildErr != nil {
-				break
-			}
-			if shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints" {
-				for ii := range t.Indexes {
-					idx := &t.Indexes[ii]
-					emitIndex(t, idStr, idx.Name, idx.Paths, idx.Unique, false)
-					if rb.buildErr != nil {
-						break
-					}
-				}
-			}
-			if rb.buildErr != nil {
-				break
-			}
-		}
+		})
 		// All other recognized requests describe object classes VibeDB does not
 		// have: routines, views, foreign keys, triggers, roles, sequences, etc.
 		// Their exact column contract is retained, with zero fabricated objects.

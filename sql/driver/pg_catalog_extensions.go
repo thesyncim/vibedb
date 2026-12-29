@@ -1,34 +1,16 @@
 package driver
 
 import (
-	"slices"
-	"strings"
-
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
-// pgExtensionColumns defines the canonical PostgreSQL pg_catalog.pg_extension
-// projection order used when expanding `SELECT * FROM pg_catalog.pg_extension`.
-var pgExtensionColumns = []string{
-	"oid",
-	"extname",
-	"extowner",
-	"extnamespace",
-	"extrelocatable",
-	"extversion",
-}
-
-// pgAvailableExtensionsColumns defines the canonical PostgreSQL
-// pg_catalog.pg_available_extensions projection order.
-var pgAvailableExtensionsColumns = []string{
-	"name",
-	"default_version",
-	"installed_version",
-	"comment",
-}
+var (
+	pgExtensionColumns           = []string{"oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion"}
+	pgAvailableExtensionsColumns = []string{"name", "default_version", "installed_version", "comment"}
+)
 
 func (d *database) snapshotEmbeddedExtensionsLocked(snap *pgCatalogSnapshot) {
 	if snap == nil {
@@ -88,21 +70,7 @@ func populatePGAvailableExtensions(col *store.Table, snap *pgCatalogSnapshot) er
 // and `SELECT * FROM [pg_catalog.]pg_available_extensions` (including `alias.*`)
 // into their canonical PostgreSQL typed column lists.
 func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string, bool) {
-	fromName, ok := singleFromRelationName(tree)
-	if !ok {
-		return text, false
-	}
-	var cols []string
-	var fold foldBuffer
-	switch fold.lower(fromName) {
-	case "pg_extension", "pg_catalog.pg_extension":
-		cols = pgExtensionColumns
-	case "pg_available_extensions", "pg_catalog.pg_available_extensions":
-		cols = pgAvailableExtensionsColumns
-	default:
-		return text, false
-	}
-	return expandVirtualPGStar(text, tree, cols)
+	return expandVirtualPGTableStar(text, tree, "pg_extension", pgExtensionColumns, "pg_available_extensions", pgAvailableExtensionsColumns)
 }
 
 // BuildVirtualPGCatalogWithExtensions constructs an ephemeral in-memory virtual
@@ -137,15 +105,11 @@ func BuildVirtualPGCatalogWithExtensionsAndGraphs(
 ) (*store.Database, query.CatalogFuncProvider, error) {
 	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
 	if len(propertyGraphs) != 0 {
-		sorted := slices.Clone(propertyGraphs)
-		slices.SortFunc(sorted, func(a, b PropertyGraphInfo) int { return strings.Compare(a.Name, b.Name) })
-		snap.propertyGraphs = make([]pgPropertyGraphRow, len(sorted))
-		for i, pg := range sorted {
-			snap.propertyGraphs[i] = pgPropertyGraphRow{
-				name: pg.Name,
-				oid:  snap.oids.oidFor("propgraph:" + pg.Name),
-			}
+		rows := make([]pgPropertyGraphRow, len(propertyGraphs))
+		for i, pg := range propertyGraphs {
+			rows[i] = pgPropertyGraphRow{name: pg.Name}
 		}
+		snap.propertyGraphs = sortAndAssignPropertyGraphOIDs(rows, snap.oids)
 	}
 	if dbName != "" {
 		snap.dbName = dbName
