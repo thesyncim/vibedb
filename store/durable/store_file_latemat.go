@@ -180,15 +180,8 @@ func (s *Snapshot) ExecuteLateMat(
 	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, query.Preds, &sc.absentStore, &sc.absentRoot, &sc.absentCount, &sc.absentLen, &sc.absentKeys) {
 		return DurableLateMatResult{Handled: true}, nil
 	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
 	cursor := &sc.Cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(cursor, nil, nil); err != nil {
 		return DurableLateMatResult{}, err
 	}
 	cursor.AdoptSpliceScratch(sc.Fallback)
@@ -328,15 +321,8 @@ func (s *Snapshot) executeLateMatAggSerial(
 		return DurableLateMatResult{Handled: true}, nil
 	}
 
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
 	cursor := &sc.Cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(cursor, nil, nil); err != nil {
 		return DurableLateMatResult{}, err
 	}
 	cursor.AdoptSpliceScratch(sc.Fallback)
@@ -490,15 +476,8 @@ func (s *Snapshot) executeLateMatGroupBySerial(
 		return nil, DurableLateMatResult{Handled: true}, nil
 	}
 
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
 	cursor := &gs.Cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(cursor, nil, nil); err != nil {
 		return nil, DurableLateMatResult{}, err
 	}
 	cursor.AdoptSpliceScratch(gs.Fallback)

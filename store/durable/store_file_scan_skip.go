@@ -28,23 +28,9 @@ func (s *Snapshot) RangeDataSkippingRawBuffer(
 	}
 	filter.skippedRows = 0
 	filter.skippedStripes = 0
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	leafBounds := s.leafBounds()
+	if err := s.initPrimaryCursor(&cursor, nil, nil); err != nil {
 		return scratch, err
 	}
 	defer cursor.Close()

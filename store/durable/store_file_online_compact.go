@@ -198,11 +198,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return nil, storeio.GenerationMigrationManifest{}, storeio.ErrGenerationOrder
 	}
-	tx, err := c.beginWriteTransaction(1, storeio.WriteTransactionOptions{
-		StoreID: c.storeID, Generation: generation,
-		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID,
-	})
+	tx, err := c.beginWriteTransaction(1, c.onlineMigrationTxOpts(state, generation))
 	if err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
@@ -258,20 +254,10 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	}); err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
+	if err := c.publishOnlineRootFenced(tx, generation, nextState, nil); err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
 	abort = false
-	c.primaryRouter.Load().AdvanceGeneration(generation)
-	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
-	c.publishFileState(nextState)
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
 	if c.deferredCanonicalLane() {
 		err = c.flushPublishedPhysicalLocked()
 	} else {
@@ -302,11 +288,7 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return reservation, 0, storeio.ErrGenerationOrder
 	}
-	tx, err := c.beginWriteTransaction(1, storeio.WriteTransactionOptions{
-		StoreID: c.storeID, Generation: generation,
-		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID,
-	})
+	tx, err := c.beginWriteTransaction(1, c.onlineMigrationTxOpts(state, generation))
 	if err != nil {
 		return reservation, 0, err
 	}
@@ -336,20 +318,10 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 	nextState := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: state.freeHead}
 	nextState.root.Generation = generation
 	nextState.root.NextLogicalID = tx.NextLogicalID()
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
+	if err := c.publishOnlineRootFenced(tx, generation, nextState, nil); err != nil {
 		return reservation, 0, err
 	}
 	abort = false
-	c.primaryRouter.Load().AdvanceGeneration(generation)
-	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
-	c.publishFileState(nextState)
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
 	if c.deferredCanonicalLane() {
 		err = c.flushPublishedPhysicalLocked()
 	} else {
@@ -844,6 +816,39 @@ func (c *Table) installOnlineCompactionBuildLocked(
 	report.StagingUsedBytes = published.StagingUsedBytes
 	report.StagingExtentCount = published.StagingExtentCount
 	return report, nil
+}
+
+func (c *Table) onlineMigrationTxOpts(state *fileStoreState, generation uint64) storeio.WriteTransactionOptions {
+	return storeio.WriteTransactionOptions{
+		StoreID: c.storeID, Generation: generation,
+		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
+		NextLogicalID: state.root.NextLogicalID,
+	}
+}
+
+func (c *Table) publishOnlineRootFenced(
+	tx *storeio.WriteTransaction,
+	generation uint64,
+	nextState *fileStoreState,
+	onPublish func(),
+) error {
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		return err
+	}
+	if onPublish != nil {
+		onPublish()
+	}
+	c.primaryRouter.Load().AdvanceGeneration(generation)
+	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
+	c.publishFileState(nextState)
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	return nil
 }
 
 func (c *Table) clearOnlineMigrationObserver() {

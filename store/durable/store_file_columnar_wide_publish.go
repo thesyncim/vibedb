@@ -40,15 +40,9 @@ func (c *Table) beginWideWriteLocked(state *fileStoreState) (wideWrite, error) {
 	); err != nil {
 		return wideWrite{}, err
 	}
-	tx, err := c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
-			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
-		},
-	)
+	opts := c.primaryWriteTxOptions(state, generation)
+	opts.ReusablePromoter = nil
+	tx, err := c.beginWriteTransaction(c.options.maxTransactionPages, opts)
 	if err != nil {
 		return wideWrite{}, err
 	}
@@ -150,44 +144,15 @@ func (w *wideWrite) publish(newRoot storeio.PageRef, totalRows uint64, operation
 		return fmt.Errorf("vibedb: reserve wide %s retirements: %w", operation, err)
 	}
 	w.retirementReserved = true
-
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
-	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			value.root, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(value.root, nextInline)
-	}
-	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed = c.retirementAbsorbed[:absorbedStart]
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
+	nextState := c.nextFileState(value.root, value.fileEnd, value.freeHead)
+	if err := c.publishInlineFencedLocked(tx, nextState, nextInline, freeLog, true, func() {
+		w.published = true
+		c.pageValidator.update(nextState)
+		c.primaryRouter.Store(nil)
+		c.publishFileState(nextState)
+	}); err != nil {
 		return err
 	}
-	w.published = true
-	nextState := c.nextFileState(value.root, value.fileEnd, value.freeHead)
-	c.pageValidator.update(nextState)
-	c.primaryRouter.Store(nil)
-	c.publishFileState(nextState)
-	if retiring {
-		c.cache.MarkUnreachable(c.retireRefScratch)
-		c.extractNeverDurableRetirements(absorbedStart)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
 
 	if c.deferredCanonicalLane() {
 		err = c.flushPublishedPhysicalLocked()

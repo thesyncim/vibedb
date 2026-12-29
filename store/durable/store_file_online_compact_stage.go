@@ -62,10 +62,7 @@ func (c *Table) buildOnlineCompactionGenerationStage(
 			}
 		}
 		state := c.state.Load()
-		result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, storeio.GlobalTabletCatalogBounds{
-			StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
-			FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-		})
+		result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, c.primaryCatalogBounds(state))
 		return result, sink, err
 	}
 	builder, err := storeio.NewPrimaryValueGraphStreamBuilderOptions(
@@ -219,10 +216,7 @@ func (c *Table) buildOnlineCompactionGenerationStage(
 		}
 	}
 	state := c.state.Load()
-	result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, storeio.GlobalTabletCatalogBounds{
-		StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
-		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-	})
+	result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, c.primaryCatalogBounds(state))
 	if err != nil {
 		return result, nil, err
 	}

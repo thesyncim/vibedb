@@ -57,13 +57,9 @@ func (r *SortedReader) AppendDocument(dst, key []byte) ([]byte, bool, error) {
 }
 
 func (r *SortedReader) seek(key []byte) error {
-	s, root := r.snapshot, &r.snapshot.state.root
-	r.bounds = storeio.CommonPrimaryLeafBounds{
-		FileEnd: s.state.fileEnd, NextLogicalID: root.NextLogicalID, AllocationQuantum: root.PageSize,
-	}
-	if err := storeio.InitPrimaryGraphCursor(
-		&r.cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), r.bounds, key, nil,
-	); err != nil {
+	s := r.snapshot
+	r.bounds = s.leafBounds()
+	if err := s.initPrimaryCursor(&r.cursor, key, nil); err != nil {
 		return err
 	}
 	r.cursor.AdoptSpliceScratch(r.scratch)

@@ -411,19 +411,10 @@ func (c *Table) acquirePrimaryLeafPageWalk(
 			storeID: state.root.StoreID,
 			bucket:  storeio.BucketID(bucketU),
 			hash:    hash,
-			bounds: storeio.CommonPrimaryLeafBounds{
-				FileEnd:           state.fileEnd,
-				NextLogicalID:     state.root.NextLogicalID,
-				AllocationQuantum: state.root.PageSize,
-			},
+			bounds:  c.primaryLeafBounds(state),
 		}, true, nil
 	}
-	bounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
+	bounds := c.primaryCatalogBounds(state)
 
 	catalogLease, err := c.cache.Acquire(state.root.PrimaryRoot)
 	if err != nil {
@@ -530,11 +521,7 @@ func (c *Table) acquirePrimaryLeafPageWalk(
 	return primaryLeafPageLookup{
 		lease: leafLease, storeID: state.root.StoreID,
 		bucket: leafRoute.Bucket, hash: leafRoute.Hash,
-		bounds: storeio.CommonPrimaryLeafBounds{
-			FileEnd:           state.fileEnd,
-			NextLogicalID:     state.root.NextLogicalID,
-			AllocationQuantum: state.root.PageSize,
-		},
+		bounds: c.primaryLeafBounds(state),
 	}, true, nil
 }
 
@@ -779,10 +766,7 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	c.primaryRootScratch = make([]byte, storeio.SegmentedTabletRouterRootBytes)
 	builtRouter, err := storeio.BuildResidentPrimaryRouter(
 		c.cache, state.root.PrimaryRoot,
-		storeio.GlobalTabletCatalogBounds{
-			StoreID: state.root.StoreID, SelectedRootGeneration: state.root.Generation,
-			FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-		},
+		c.primaryCatalogBounds(state),
 	)
 	if err != nil {
 		return fmt.Errorf("vibedb: build resident primary router: %w", err)
@@ -796,11 +780,7 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	nextCatalogLeafID, nextCatalogBranchID, err :=
 		storeio.GlobalTabletCatalogNextNodeIDs(
 			c.cache, state.root.PrimaryRoot,
-			storeio.GlobalTabletCatalogBounds{
-				StoreID:                state.root.StoreID,
-				SelectedRootGeneration: state.root.Generation,
-				FileEnd:                state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-			},
+			c.primaryCatalogBounds(state),
 		)
 	if err != nil {
 		return fmt.Errorf("vibedb: recover primary catalog identities: %w", err)

@@ -67,72 +67,51 @@ func (cut *primaryCheckpointCut) stageAnchors() error {
 		if pending.checkpointAnchor != (storeio.PageRef{}) {
 			continue
 		}
-		tabletLease, acquireErr := c.cache.Acquire(
-			pending.tabletRoute.Ref,
-		)
-		if acquireErr != nil {
-			return acquireErr
+		tabletLease, err := c.cache.Acquire(pending.tabletRoute.Ref)
+		if err != nil {
+			return err
 		}
-		tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(
-			tabletLease.Page(),
-			c.primaryCatalogBounds(base),
-		)
-		anchorLease, anchorErr := c.cache.Acquire(
-			pending.anchorRoute.Ref,
-		)
-		if anchorErr != nil {
+		tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(tabletLease.Page(), c.primaryCatalogBounds(base))
+		anchorLease, err := c.cache.Acquire(pending.anchorRoute.Ref)
+		if err != nil {
 			tabletLease.Release()
-			return anchorErr
+			return err
 		}
-		anchor := storeio.AdmittedGlobalTabletCatalogAnchor(
-			anchorLease.Page(), &tablet,
-			pending.anchorRoute.PageID,
-		)
+		anchor := storeio.AdmittedGlobalTabletCatalogAnchor(anchorLease.Page(), &tablet, pending.anchorRoute.PageID)
 		rewriteCount := 0
 		for candidate := range c.primaryPendingParents {
 			other := &c.primaryPendingParents[candidate]
-			if other.anchorRoute.Ref !=
-				pending.anchorRoute.Ref {
-				continue
-			}
-			anchorRewrites[rewriteCount] =
-				storeio.GlobalTabletCatalogAnchorHandleRewrite{
-					Route: other.leafRoute,
-					Ref:   other.checkpointLeaf,
+			if other.anchorRoute.Ref == pending.anchorRoute.Ref {
+				anchorRewrites[rewriteCount] = storeio.GlobalTabletCatalogAnchorHandleRewrite{
+					Route: other.leafRoute, Ref: other.checkpointLeaf,
 				}
-			rewriteCount++
+				rewriteCount++
+			}
 		}
-		anchorPage, allocateErr := tx.AllocateNear(
-			storeio.PagePrimaryAnchor,
-			storeio.SegmentedTabletRouterAnchorPageBytes,
+		anchorPage, err := tx.AllocateNear(
+			storeio.PagePrimaryAnchor, storeio.SegmentedTabletRouterAnchorPageBytes,
 			pending.anchorRoute.Ref.LogicalID, pending.anchorRoute.Ref.Offset,
 		)
-		if allocateErr == nil {
-			_, allocateErr = tablet.RewriteAnchorHandles(
-				anchorPage.Bytes(), generation,
-				anchorRewrites[:rewriteCount],
-				anchorPage.Ref(), &anchor,
+		if err == nil {
+			_, err = tablet.RewriteAnchorHandles(
+				anchorPage.Bytes(), generation, anchorRewrites[:rewriteCount], anchorPage.Ref(), &anchor,
 			)
 		}
 		anchorLease.Release()
 		tabletLease.Release()
-		if allocateErr != nil {
-			return allocateErr
+		if err != nil {
+			return err
 		}
-		if stageErr := anchorPage.Stage(); stageErr != nil {
-			return stageErr
+		if err := anchorPage.Stage(); err != nil {
+			return err
 		}
 		for candidate := range c.primaryPendingParents {
-			other := &c.primaryPendingParents[candidate]
-			if other.anchorRoute.Ref ==
-				pending.anchorRoute.Ref {
+			if other := &c.primaryPendingParents[candidate]; other.anchorRoute.Ref == pending.anchorRoute.Ref {
 				other.checkpointAnchor = anchorPage.Ref()
 			}
 		}
-		if appendErr := c.appendPrimaryRetirement(
-			base, pending.anchorRoute.Ref,
-		); appendErr != nil {
-			return appendErr
+		if err := c.appendPrimaryRetirement(base, pending.anchorRoute.Ref); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -146,94 +125,71 @@ func (cut *primaryCheckpointCut) stageTablets() error {
 		if pending.checkpointTablet != (storeio.PageRef{}) {
 			continue
 		}
-		tabletLease, acquireErr := c.cache.Acquire(
-			pending.tabletRoute.Ref,
-		)
-		if acquireErr != nil {
-			return acquireErr
+		tabletLease, err := c.cache.Acquire(pending.tabletRoute.Ref)
+		if err != nil {
+			return err
 		}
-		tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(
-			tabletLease.Page(),
-			c.primaryCatalogBounds(base),
-		)
+		tablet := storeio.AdmittedGlobalTabletCatalogTabletRoot(tabletLease.Page(), c.primaryCatalogBounds(base))
 		rewriteCount := 0
 		for candidate := range c.primaryPendingParents {
 			other := &c.primaryPendingParents[candidate]
-			if other.tabletRoute.Ref !=
-				pending.tabletRoute.Ref {
+			if other.tabletRoute.Ref != pending.tabletRoute.Ref {
 				continue
 			}
 			duplicate := false
 			for prior := 0; prior < rewriteCount; prior++ {
-				if rootRewrites[prior].PageID ==
-					other.anchorRoute.PageID {
+				if rootRewrites[prior].PageID == other.anchorRoute.PageID {
 					duplicate = true
 					break
 				}
 			}
-			if duplicate {
-				continue
-			}
-			rootRewrites[rewriteCount] =
-				storeio.GlobalTabletCatalogAnchorRefRewrite{
-					PageID: other.anchorRoute.PageID,
-					Ref:    other.checkpointAnchor,
+			if !duplicate {
+				rootRewrites[rewriteCount] = storeio.GlobalTabletCatalogAnchorRefRewrite{
+					PageID: other.anchorRoute.PageID, Ref: other.checkpointAnchor,
 				}
-			rewriteCount++
+				rewriteCount++
+			}
 		}
-		tabletPage, allocateErr := tx.AllocateNear(
-			storeio.PageTabletRoute,
-			storeio.GlobalTabletCatalogTabletBytes,
+		tabletPage, err := tx.AllocateNear(
+			storeio.PageTabletRoute, storeio.GlobalTabletCatalogTabletBytes,
 			pending.tabletRoute.Ref.LogicalID, pending.tabletRoute.Ref.Offset,
 		)
 		var rawRoot []byte
-		if allocateErr == nil {
-			rawRoot, allocateErr = tablet.RewriteAnchorRefs(
-				c.primaryRootScratch, generation,
-				rootRewrites[:rewriteCount],
-			)
+		if err == nil {
+			rawRoot, err = tablet.RewriteAnchorRefs(c.primaryRootScratch, generation, rootRewrites[:rewriteCount])
 		}
 		locator, locatorOK := tablet.LocatorRef()
-		if allocateErr == nil && !locatorOK {
-			allocateErr = storeio.ErrGlobalTabletCatalogCorrupt
+		if err == nil && !locatorOK {
+			err = storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		if allocateErr == nil {
-			_, allocateErr =
-				storeio.EncodeGlobalTabletCatalogTabletRoot(
-					tabletPage.Bytes(),
-					storeio.PageHeader{
-						StoreID:    c.storeID,
-						Generation: generation,
-						LogicalID:  tabletPage.Ref().LogicalID,
-						PageSize: storeio.
-							GlobalTabletCatalogTabletBytes,
-						PayloadLength: storeio.
-							GlobalTabletCatalogRootHeader +
-							storeio.
-								SegmentedTabletRouterRootBytes,
-						Kind: storeio.PageTabletRoute,
-					},
-					c.primaryMutationBounds(cut.tx), locator, rawRoot,
-				)
+		if err == nil {
+			_, err = storeio.EncodeGlobalTabletCatalogTabletRoot(
+				tabletPage.Bytes(),
+				storeio.PageHeader{
+					StoreID:       c.storeID,
+					Generation:    generation,
+					LogicalID:     tabletPage.Ref().LogicalID,
+					PageSize:      storeio.GlobalTabletCatalogTabletBytes,
+					PayloadLength: storeio.GlobalTabletCatalogRootHeader + storeio.SegmentedTabletRouterRootBytes,
+					Kind:          storeio.PageTabletRoute,
+				},
+				c.primaryMutationBounds(cut.tx), locator, rawRoot,
+			)
 		}
 		tabletLease.Release()
-		if allocateErr != nil {
-			return allocateErr
+		if err != nil {
+			return err
 		}
-		if stageErr := tabletPage.Stage(); stageErr != nil {
-			return stageErr
+		if err := tabletPage.Stage(); err != nil {
+			return err
 		}
 		for candidate := range c.primaryPendingParents {
-			other := &c.primaryPendingParents[candidate]
-			if other.tabletRoute.Ref ==
-				pending.tabletRoute.Ref {
+			if other := &c.primaryPendingParents[candidate]; other.tabletRoute.Ref == pending.tabletRoute.Ref {
 				other.checkpointTablet = tabletPage.Ref()
 			}
 		}
-		if appendErr := c.appendPrimaryRetirement(
-			base, pending.tabletRoute.Ref,
-		); appendErr != nil {
-			return appendErr
+		if err := c.appendPrimaryRetirement(base, pending.tabletRoute.Ref); err != nil {
+			return err
 		}
 	}
 	return nil

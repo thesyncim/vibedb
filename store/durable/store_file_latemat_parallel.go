@@ -213,10 +213,7 @@ var (
 // fences only, zero leaf payload reads).
 func (s *Snapshot) planLateMatMorsels(leafBounds storeio.CommonPrimaryLeafBounds, fs *lateMatFenceScratch) ([][]byte, error) {
 	var cur storeio.PrimaryGraphCursor
-	root := &s.state.root
-	if err := storeio.InitPrimaryGraphCursor(
-		&cur, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
-	); err != nil {
+	if err := s.initPrimaryCursor(&cur, nil, nil); err != nil {
 		return nil, err
 	}
 	defer cur.Close()
@@ -391,11 +388,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &sc.absentStore, &sc.absentRoot, &sc.absentCount, &sc.absentLen, &sc.absentKeys) {
 		return DurableLateMatResult{Handled: true}, nil
 	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
+	leafBounds := s.leafBounds()
 	fs := lateMatFencePool.Get()
 	defer lateMatFencePool.Put(fs)
 	fences, err := s.planLateMatMorsels(leafBounds, fs)
@@ -505,11 +498,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &gs.absentStore, &gs.absentRoot, &gs.absentCount, &gs.absentLen, &gs.absentKeys) {
 		return nil, DurableLateMatResult{Handled: true}, nil
 	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
+	leafBounds := s.leafBounds()
 	fs := lateMatFencePool.Get()
 	defer lateMatFencePool.Put(fs)
 	fences, err := s.planLateMatMorsels(leafBounds, fs)
@@ -610,57 +599,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 		clear(ms.intSlots)
 		clear(ms.strSlots)
 	}
-	intSlots := ms.intSlots
-	strSlots := ms.strSlots
-	defer func() {
-		ms.intSlots = intSlots
-		ms.strSlots = strSlots
-	}()
 	mask := uint64(slotCap - 1)
-	hashU64 := func(x uint64) uint64 {
-		x ^= x >> 30
-		x *= 0xbf58476d1ce4e5b9
-		x ^= x >> 27
-		x *= 0x94d049bb133111eb
-		return x ^ (x >> 31)
-	}
-	hashBytes := func(b []byte) uint64 {
-		const (
-			offset64 = 14695981039346656037
-			prime64  = 1099511628211
-		)
-		h := uint64(offset64)
-		for _, c := range b {
-			h ^= uint64(c)
-			h *= prime64
-		}
-		return h
-	}
-	growSlots := func() {
-		slotCap <<= 1
-		mask = uint64(slotCap - 1)
-		intSlots = make([]int32, slotCap)
-		strSlots = make([]int32, slotCap)
-		for i := range merged {
-			mr := &merged[i]
-			if mr.IsNull {
-				continue
-			}
-			if mr.IsIntKey {
-				p := hashU64(uint64(mr.KeyInt)) & mask
-				for intSlots[p] != 0 {
-					p = (p + 1) & mask
-				}
-				intSlots[p] = int32(i + 1)
-			} else {
-				p := hashBytes(mr.KeyRaw) & mask
-				for strSlots[p] != 0 {
-					p = (p + 1) & mask
-				}
-				strSlots[p] = int32(i + 1)
-			}
-		}
-	}
 
 	for wi := range workers {
 		rows := states[wi].rows
@@ -672,9 +611,9 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 			case r.IsNull:
 				idx = nullIdx
 			case r.IsIntKey:
-				slotPos = hashU64(uint64(r.KeyInt)) & mask
-				for intSlots[slotPos] != 0 {
-					cand := int(intSlots[slotPos] - 1)
+				slotPos = lateMatHashU64(uint64(r.KeyInt)) & mask
+				for ms.intSlots[slotPos] != 0 {
+					cand := int(ms.intSlots[slotPos] - 1)
 					if merged[cand].KeyInt == r.KeyInt {
 						idx = cand
 						break
@@ -682,9 +621,9 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 					slotPos = (slotPos + 1) & mask
 				}
 			default:
-				slotPos = hashBytes(r.KeyRaw) & mask
-				for strSlots[slotPos] != 0 {
-					cand := int(strSlots[slotPos] - 1)
+				slotPos = lateMatHashBytes(r.KeyRaw) & mask
+				for ms.strSlots[slotPos] != 0 {
+					cand := int(ms.strSlots[slotPos] - 1)
 					if bytes.Equal(merged[cand].KeyRaw, r.KeyRaw) {
 						idx = cand
 						break
@@ -694,18 +633,8 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 			}
 			if idx < 0 {
 				if len(merged)*2 >= slotCap {
-					growSlots()
-					if r.IsIntKey {
-						slotPos = hashU64(uint64(r.KeyInt)) & mask
-						for intSlots[slotPos] != 0 {
-							slotPos = (slotPos + 1) & mask
-						}
-					} else if !r.IsNull {
-						slotPos = hashBytes(r.KeyRaw) & mask
-						for strSlots[slotPos] != 0 {
-							slotPos = (slotPos + 1) & mask
-						}
-					}
+					slotCap, mask = ms.grow(slotCap, merged)
+					slotPos = lateMatFindEmptySlot(ms, r, mask)
 				}
 				cp := *r
 				newIdx := len(merged)
@@ -715,11 +644,11 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 					cp.KeyRaw = keySlab[off:len(keySlab)]
 					cp.KeyOff = int32(off)
 					cp.KeyLen = int32(len(r.KeyRaw))
-					strSlots[slotPos] = int32(newIdx + 1)
+					ms.strSlots[slotPos] = int32(newIdx + 1)
 				} else if r.IsNull {
 					nullIdx = newIdx
 				} else {
-					intSlots[slotPos] = int32(newIdx + 1)
+					ms.intSlots[slotPos] = int32(newIdx + 1)
 				}
 				merged = append(merged, cp)
 				continue
@@ -758,4 +687,63 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	}
 	total.Handled = true
 	return merged, total, nil
+}
+
+func lateMatHashU64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+func lateMatHashBytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
+func lateMatFindEmptySlot(ms *lateMatMergeSlots, r *storeio.LeafGroupRow, mask uint64) uint64 {
+	if r.IsNull {
+		return 0
+	}
+	slots := ms.strSlots
+	var p uint64
+	if r.IsIntKey {
+		slots = ms.intSlots
+		p = lateMatHashU64(uint64(r.KeyInt)) & mask
+	} else {
+		p = lateMatHashBytes(r.KeyRaw) & mask
+	}
+	for slots[p] != 0 {
+		p = (p + 1) & mask
+	}
+	return p
+}
+
+func (ms *lateMatMergeSlots) grow(slotCap int, merged []storeio.LeafGroupRow) (int, uint64) {
+	slotCap <<= 1
+	mask := uint64(slotCap - 1)
+	ms.intSlots = make([]int32, slotCap)
+	ms.strSlots = make([]int32, slotCap)
+	for i := range merged {
+		mr := &merged[i]
+		if mr.IsNull {
+			continue
+		}
+		p := lateMatFindEmptySlot(ms, mr, mask)
+		if mr.IsIntKey {
+			ms.intSlots[p] = int32(i + 1)
+		} else {
+			ms.strSlots[p] = int32(i + 1)
+		}
+	}
+	return slotCap, mask
 }

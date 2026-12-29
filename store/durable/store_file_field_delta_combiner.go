@@ -240,12 +240,7 @@ func (fc *fieldDeltaCombiner) bucketState(bucket storeio.BucketID) int {
 	}
 }
 
-func (c *Table) submitFieldDeltaGroup(
-	key, fieldKey []byte,
-	op FieldDeltaOp,
-	operand int64,
-) (handled, updated bool, err error) {
-	req := fieldDeltaReqPool.Get()
+func initFieldDeltaReq(req *fieldDeltaReq, key, fieldKey []byte, op FieldDeltaOp, operand int64, bw *fieldDeltaBatchWaiter) {
 	req.keyLen = uint8(copy(req.keyBuf[:], key))
 	req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], fieldKey))
 	req.op = op
@@ -253,8 +248,23 @@ func (c *Table) submitFieldDeltaGroup(
 	req.handled = false
 	req.updated = false
 	req.err = nil
-	req.batchWaiter = nil
+	req.batchWaiter = bw
 	req.promoted = false
+}
+
+func (c *Table) validFieldDeltaOp(key, fieldKey []byte) bool {
+	return len(key) > 0 && len(fieldKey) >= 3 &&
+		fieldKey[0] == '"' && fieldKey[len(fieldKey)-1] == ':' &&
+		len(key) <= c.options.MaxKeyBytes && len(key) <= storeio.CommonPrimaryLeafMaxKeyBytes
+}
+
+func (c *Table) submitFieldDeltaGroup(
+	key, fieldKey []byte,
+	op FieldDeltaOp,
+	operand int64,
+) (handled, updated bool, err error) {
+	req := fieldDeltaReqPool.Get()
+	initFieldDeltaReq(req, key, fieldKey, op, operand, nil)
 
 	fc := c.getOrCreateFieldDeltaCombiner()
 	fc.mu.Lock()
@@ -287,21 +297,11 @@ func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int
 	}
 	for i := range ops {
 		op := &ops[i]
-		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
-			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
-			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		if !c.validFieldDeltaOp(op.Key, op.FieldKey) {
 			continue
 		}
 		req := fieldDeltaReqPool.Get()
-		req.keyLen = uint8(copy(req.keyBuf[:], op.Key))
-		req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], op.FieldKey))
-		req.op = op.Op
-		req.operand = op.Operand
-		req.handled = false
-		req.updated = false
-		req.err = nil
-		req.batchWaiter = bw
-		req.promoted = false
+		initFieldDeltaReq(req, op.Key, op.FieldKey, op.Op, op.Operand, bw)
 		reqs = append(reqs, req)
 	}
 	bw.reqs = reqs
@@ -336,9 +336,7 @@ batchDone:
 	ri := 0
 	for i := range ops {
 		op := &ops[i]
-		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
-			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
-			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		if !c.validFieldDeltaOp(op.Key, op.FieldKey) {
 			continue
 		}
 		req := reqs[ri]

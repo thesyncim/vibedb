@@ -749,15 +749,9 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		return false, storeio.ErrGenerationOrder
 	}
 	c.retireScratch = c.retireScratch[:0]
-	tx, err := c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
-			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
-		},
-	)
+	opts := c.primaryWriteTxOptions(state, generation)
+	opts.ReusablePromoter = nil
+	tx, err := c.beginWriteTransaction(c.options.maxTransactionPages, opts)
 	if err != nil {
 		return false, err
 	}
@@ -868,16 +862,7 @@ func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 		return storeio.ErrGenerationOrder
 	}
 	c.retireScratch = c.retireScratch[:0]
-	tx, err := c.beginWriteTransaction(
-		c.options.singleDocumentTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
-			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
-	)
+	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, c.primaryWriteTxOptions(state, generation))
 	if err != nil {
 		return err
 	}

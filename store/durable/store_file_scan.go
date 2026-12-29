@@ -358,17 +358,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 		return s.rangeLive(lower, upper, prefix, scratch, false, fn)
 	}
 	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
+	leafBounds := s.leafBounds()
 	var (
 		cursor storeio.PrimaryGraphCursor
 		err    error
@@ -379,13 +369,10 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	} else if len(prefix) != 0 {
 		err = storeio.InitPrimaryGraphPrefixCursor(
 			&cursor, s.collection.cache, state.root.PrimaryRoot,
-			catalogBounds, leafBounds, prefix,
+			s.catalogBounds(), s.leafBounds(), prefix,
 		)
 	} else {
-		err = storeio.InitPrimaryGraphCursor(
-			&cursor, s.collection.cache, state.root.PrimaryRoot,
-			catalogBounds, leafBounds, lower, upper,
-		)
+		err = s.initPrimaryCursor(&cursor, lower, upper)
 	}
 	if err != nil {
 		if errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {

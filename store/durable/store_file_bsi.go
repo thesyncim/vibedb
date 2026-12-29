@@ -74,20 +74,71 @@ func (idx *TableBSIIndex) MatchesSnapshot(s *Snapshot) bool {
 	return idx.Identity == s.identity()
 }
 
+func sidecarLookup[C any, V any](cols []C, name string, get func(*C) (string, bool, *V)) (*V, bool) {
+	for i := range cols {
+		colName, sup, v := get(&cols[i])
+		if colName == name {
+			if !sup {
+				return nil, false
+			}
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func sidecarResolve[C any, V any](cols []C, name string, notFound, unsupported error, get func(*C) (string, bool, *V)) (*V, error) {
+	for i := range cols {
+		colName, sup, v := get(&cols[i])
+		if colName == name {
+			if !sup {
+				return nil, unsupported
+			}
+			return v, nil
+		}
+	}
+	return nil, notFound
+}
+
+func sidecarTotalBytes[C any](cols []C, rawLen func(*C) int) int {
+	total := 0
+	for i := range cols {
+		total += rawLen(&cols[i])
+	}
+	return total
+}
+
+func bsiColMeta(c *TableBSIColumn) (string, bool, *storeio.BSIView) {
+	return c.Name, c.Supported, &c.view
+}
+
+func bsiColRawLen(c *TableBSIColumn) int { return len(c.raw) }
+
+func appendSidecarTable[C any](
+	dst []byte,
+	magic [4]byte,
+	ver byte,
+	id SnapshotIdentity,
+	rowCount uint64,
+	cols []C,
+	entry func(*C) (string, bool, []byte),
+) []byte {
+	start := len(dst)
+	dst = appendSidecarIdentityHeader(dst, magic, ver, uint16(len(cols)), false, 0, id, rowCount)
+	for i := range cols {
+		name, supported, raw := entry(&cols[i])
+		dst = appendSidecarStr(dst, name)
+		dst = appendSidecarOptionalBlob(dst, supported, raw)
+	}
+	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
+}
+
 // Column returns the validated BSIView for name, or (nil, false) if absent or unsupported.
 func (idx *TableBSIIndex) Column(name string) (*storeio.BSIView, bool) {
 	if idx == nil {
 		return nil, false
 	}
-	for i := range idx.Cols {
-		if idx.Cols[i].Name == name {
-			if !idx.Cols[i].Supported {
-				return nil, false
-			}
-			return &idx.Cols[i].view, true
-		}
-	}
-	return nil, false
+	return sidecarLookup(idx.Cols, name, bsiColMeta)
 }
 
 // ColumnAt returns the validated BSIView for ordinal i, or (nil, false) if invalid/unsupported.
@@ -103,26 +154,14 @@ func (idx *TableBSIIndex) Bytes() int {
 	if idx == nil {
 		return 0
 	}
-	total := 0
-	for i := range idx.Cols {
-		total += len(idx.Cols[i].raw)
-	}
-	return total
+	return sidecarTotalBytes(idx.Cols, bsiColRawLen)
 }
 
 func (idx *TableBSIIndex) resolveCol(name string) (*storeio.BSIView, error) {
 	if idx == nil {
 		return nil, ErrTableBSINotFound
 	}
-	for i := range idx.Cols {
-		if idx.Cols[i].Name == name {
-			if !idx.Cols[i].Supported {
-				return nil, ErrTableBSIUnsupported
-			}
-			return &idx.Cols[i].view, nil
-		}
-	}
-	return nil, ErrTableBSINotFound
+	return sidecarResolve(idx.Cols, name, ErrTableBSINotFound, ErrTableBSIUnsupported, bsiColMeta)
 }
 
 func buildTableSidecarIndex[C any](
@@ -467,17 +506,11 @@ func AppendTableBSIInto(dst []byte, idx *TableBSIIndex) []byte {
 	if idx == nil {
 		return dst
 	}
-	start := len(dst)
-	dst = appendSidecarIdentityHeader(
+	return appendSidecarTable(
 		dst, [4]byte{tableBSIMagic0, tableBSIMagic1, tableBSIMagic2, tableBSIMagic3},
-		tableBSIVer, uint16(len(idx.Cols)), false, 0, idx.Identity, idx.RowCount,
+		tableBSIVer, idx.Identity, idx.RowCount, idx.Cols,
+		func(c *TableBSIColumn) (string, bool, []byte) { return c.Name, c.Supported, c.raw },
 	)
-	for i := range idx.Cols {
-		c := &idx.Cols[i]
-		dst = appendSidecarStr(dst, c.Name)
-		dst = appendSidecarOptionalBlob(dst, c.Supported, c.raw)
-	}
-	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
 func decodeSidecarColumnEntries(src []byte, colCount, pos, end int, corrupt error, visit func(i int, name string, raw []byte, supported bool) error) error {

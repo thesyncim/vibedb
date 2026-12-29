@@ -111,16 +111,9 @@ func (s *Snapshot) VisitColumnBlocks(
 	if limit == 0 || len(lower) != 0 && len(upper) != 0 && string(lower) >= string(upper) {
 		return ColumnBlockResult{}, nil
 	}
-	root := &s.state.root
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
+	leafBounds := s.leafBounds()
 	cursor := &scratch.cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, lower, upper,
-	); err != nil {
+	if err := s.initPrimaryCursor(cursor, lower, upper); err != nil {
 		return ColumnBlockResult{}, err
 	}
 	cursor.AdoptSpliceScratch(scratch.fallback)
@@ -168,15 +161,8 @@ func (s *Snapshot) VisitRowsAt(
 	}
 	if scratch.rows != s {
 		scratch.EndRows()
-		root := &s.state.root
-		leafBounds := storeio.CommonPrimaryLeafBounds{
-			FileEnd:           s.state.fileEnd,
-			NextLogicalID:     root.NextLogicalID,
-			AllocationQuantum: root.PageSize,
-		}
-		if err := storeio.InitPrimaryGraphCursor(
-			cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, key, nil,
-		); err != nil {
+		leafBounds := s.leafBounds()
+		if err := s.initPrimaryCursor(cursor, key, nil); err != nil {
 			return err
 		}
 		cursor.AdoptSpliceScratch(scratch.fallback)
@@ -237,6 +223,22 @@ func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
 	}
 }
 
+func (s *Snapshot) leafBounds() storeio.CommonPrimaryLeafBounds {
+	root := &s.state.root
+	return storeio.CommonPrimaryLeafBounds{
+		FileEnd:           s.state.fileEnd,
+		NextLogicalID:     root.NextLogicalID,
+		AllocationQuantum: root.PageSize,
+	}
+}
+
+func (s *Snapshot) initPrimaryCursor(cursor *storeio.PrimaryGraphCursor, lower, upper []byte) error {
+	return storeio.InitPrimaryGraphCursor(
+		cursor, s.collection.cache, s.state.root.PrimaryRoot,
+		s.catalogBounds(), s.leafBounds(), lower, upper,
+	)
+}
+
 type leafSkipper DataSkippingFilter
 
 func (f *leafSkipper) SkipLeaf(leaf *storeio.CompactPrimaryStripeView, rows int) (bool, error) {
@@ -268,14 +270,8 @@ func (s *Snapshot) Spans(c *SpanCursor, lower, upper []byte, rows, maxBytes int)
 	if s.live != nil {
 		return ErrLiveSnapshot
 	}
-	root := &s.state.root
 	c.upper, c.last = upper, append(c.last[:0], lower...)
-	if err := storeio.InitPrimaryGraphCursor(
-		&c.cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(),
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd: s.state.fileEnd, NextLogicalID: root.NextLogicalID, AllocationQuantum: root.PageSize,
-		}, lower, upper,
-	); err != nil {
+	if err := s.initPrimaryCursor(&c.cursor, lower, upper); err != nil {
 		return err
 	}
 	c.leaves = 1

@@ -156,23 +156,9 @@ func (s *Snapshot) FilterProjectedRangeWithIntegerBatch(
 		lower = fence
 		valueScratch = valueScratch[:0:fenceStart]
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, lower, upper,
-	); err != nil {
+	leafBounds := s.leafBounds()
+	if err := s.initPrimaryCursor(&cursor, lower, upper); err != nil {
 		return ProjectedRangeResult{}, valueScratch, err
 	}
 	var fallbackBuffer []byte

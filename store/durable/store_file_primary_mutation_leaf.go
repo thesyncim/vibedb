@@ -424,9 +424,8 @@ func (c *Table) publishStagedPrimaryMutation(
 	nextLeaf storeio.PageRef,
 	preparedExact primaryExactPrepared,
 ) error {
-	absorbedStart := len(c.retirementAbsorbed)
 	if !c.buffered() {
-		if err := c.publishPrimaryMutationInline(tx, nextState.root, nextInline, false); err != nil {
+		if err := tx.PublishInline(nextState.root, nextInline); err != nil {
 			return err
 		}
 		c.finalizeReusable()
@@ -437,25 +436,11 @@ func (c *Table) publishStagedPrimaryMutation(
 		c.snapshotGate.Unlock()
 		return nil
 	}
-
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	retiring := !c.anyActiveReaders()
-	if err := c.publishPrimaryMutationInline(tx, nextState.root, nextInline, retiring); err != nil {
-		c.endReaderFence()
-		c.snapshotGate.Unlock()
+	if err := c.publishInlineFencedLocked(tx, nextState, nextInline, freeLog, true, func() {
+		c.publishPrimaryLeafStateLocked(route, nextLeaf, nextState, preparedExact)
+	}); err != nil {
 		return err
 	}
-	c.publishPrimaryLeafStateLocked(route, nextLeaf, nextState, preparedExact)
-	if retiring {
-		c.cache.MarkUnreachable(c.retireRefScratch)
-		c.extractNeverDurableRetirements(absorbedStart)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
 	// A snapshot-contended buffered mutation publishes a fresh primary root with no
 	// flush, exactly like a materialize. Record it as the checkpoint base so the
 	// next materialize allocates past this cut's FileEnd and retires its root, not

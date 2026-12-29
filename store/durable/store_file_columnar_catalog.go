@@ -244,12 +244,7 @@ func (c *Table) snapshotIsColumnar(state *fileStoreState) (bool, error) {
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return false, nil
 	}
-	catBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                c.storeID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
+	catBounds := c.primaryCatalogBounds(state)
 	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 		lease, err := c.cache.Acquire(route.Ref)
 		if err != nil {
@@ -276,12 +271,7 @@ func (c *Table) buildColumnarOnlineCompactionPrimary(
 	if err != nil {
 		return storeio.PageRef{}, 0, err
 	}
-	catBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                c.storeID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
+	catBounds := c.primaryCatalogBounds(state)
 	var (
 		docs       uint64
 		lastKeyBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte

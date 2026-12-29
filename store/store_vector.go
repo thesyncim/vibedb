@@ -67,29 +67,14 @@ func (v storeChunkVector) set(id uint32, chunk *Chunk) storeChunkVector {
 }
 
 func (leaf *storeChunkLeaf) empty() bool {
-	for _, c := range leaf.leaves {
-		if c != nil {
-			return false
-		}
-	}
-	return true
+	return allNilPtrs(leaf.leaves[:])
 }
 
 func (node *storeChunkBranch) empty(level uint8) bool {
 	if level == 1 {
-		for _, leaf := range node.leaves {
-			if leaf != nil {
-				return false
-			}
-		}
-		return true
+		return allNilPtrs(node.leaves[:])
 	}
-	for _, child := range node.children {
-		if child != nil {
-			return false
-		}
-	}
-	return true
+	return allNilPtrs(node.children[:])
 }
 
 func (leaf *storeChunkLeaf) set(id uint32, chunk *Chunk) *storeChunkLeaf {

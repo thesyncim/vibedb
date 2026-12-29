@@ -216,19 +216,10 @@ func (c *Table) beginStructuralWrite(state *fileStoreState, generation uint64) (
 	); err != nil {
 		return nil, err
 	}
-	return c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize:         uint32(c.options.PageSize),
-			FileEnd:          txFileEnd,
-			NextLogicalID:    txNextLogicalID,
-			Reusable:         c.reusable,
-			ReuseJournal:     c.reuseJournal,
-			ReusableIndex:    &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
-	)
+	opts := c.primaryWriteTxOptions(state, generation)
+	opts.FileEnd = txFileEnd
+	opts.NextLogicalID = txNextLogicalID
+	return c.beginWriteTransaction(c.options.maxTransactionPages, opts)
 }
 
 // A structural part stores the row count in its leaves while readers
