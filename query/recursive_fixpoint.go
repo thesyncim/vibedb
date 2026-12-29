@@ -38,6 +38,9 @@ var (
 	ErrRecursiveBytes = errors.New("query: recursive byte limit exceeded")
 	// ErrRecursiveSize classifies integer or address-space overflow while sizing.
 	ErrRecursiveSize = errors.New("query: recursive fixpoint size overflow")
+	// errRecursiveStopAfterRows terminates a fixpoint cleanly once an outer
+	// exact LIMIT/OFFSET demand has been admitted.
+	errRecursiveStopAfterRows = errors.New("query: recursive stop after rows")
 )
 
 // RecursiveUnionMode selects the admission rule between the anchor and
@@ -222,11 +225,12 @@ func (e *RecursiveByteBudgetError) Unwrap() error { return ErrRecursiveBytes }
 type RecursiveFixpoint struct {
 	running atomic.Bool
 
-	options  recursiveFixpointOptions
-	result   recursiveSpool
-	working  recursiveSpool
-	identity recursiveIdentity
-	appender RecursiveAppender
+	options       recursiveFixpointOptions
+	stopAfterRows int
+	result        recursiveSpool
+	working       recursiveSpool
+	identity      recursiveIdentity
+	appender      RecursiveAppender
 }
 
 // Run evaluates program to a fixpoint in deterministic breadth-first order.
@@ -234,6 +238,14 @@ type RecursiveFixpoint struct {
 func (f *RecursiveFixpoint) Run(
 	program RecursiveFixpointProgram,
 	options RecursiveFixpointOptions,
+) (RecursiveResult, error) {
+	return f.run(program, options, -1)
+}
+
+func (f *RecursiveFixpoint) run(
+	program RecursiveFixpointProgram,
+	options RecursiveFixpointOptions,
+	stopAfterRows int,
 ) (result RecursiveResult, err error) {
 	if f == nil {
 		return RecursiveResult{}, fmt.Errorf("query: nil recursive fixpoint: %w", ErrRecursiveConfig)
@@ -246,6 +258,7 @@ func (f *RecursiveFixpoint) Run(
 	f.result.reset()
 	f.working.reset()
 	f.appender.deactivate()
+	f.stopAfterRows = stopAfterRows
 
 	if program == nil {
 		return RecursiveResult{}, ErrRecursiveProgram
@@ -265,6 +278,7 @@ func (f *RecursiveFixpoint) Run(
 	}
 	defer func() {
 		f.appender.deactivate()
+		f.stopAfterRows = -1
 		if err != nil {
 			f.result.reset()
 			f.working.reset()
@@ -275,16 +289,26 @@ func (f *RecursiveFixpoint) Run(
 	if err = f.options.cancel.err(); err != nil {
 		return RecursiveResult{}, err
 	}
+	if f.stopAfterRows == 0 {
+		return RecursiveResult{
+			view: recursiveView{spool: &f.result, rows: 0},
+		}, nil
+	}
 
 	f.appender.activate(f, 0)
 	callbackErr := program.Anchor(&f.appender)
-	if err = f.appender.finish(callbackErr); err != nil {
+	if err = f.appender.finish(callbackErr); err != nil && !errors.Is(err, errRecursiveStopAfterRows) {
 		return RecursiveResult{}, err
 	}
+	stopped := errors.Is(err, errRecursiveStopAfterRows)
+	err = nil
 	delta, publishErr := f.publishWorking(0)
 	if publishErr != nil {
 		err = publishErr
 		return RecursiveResult{}, err
+	}
+	if stopped || (f.stopAfterRows >= 0 && f.result.rows >= f.stopAfterRows) {
+		delta = RecursiveDelta{}
 	}
 
 	iterations := 0
@@ -302,14 +326,19 @@ func (f *RecursiveFixpoint) Run(
 		iteration := iterations + 1
 		f.appender.activate(f, iteration)
 		callbackErr = program.Step(delta, &f.appender)
-		if err = f.appender.finish(callbackErr); err != nil {
+		if err = f.appender.finish(callbackErr); err != nil && !errors.Is(err, errRecursiveStopAfterRows) {
 			return RecursiveResult{}, err
 		}
+		stopped = errors.Is(err, errRecursiveStopAfterRows)
+		err = nil
 		iterations = iteration
 		delta, publishErr = f.publishWorking(iteration)
 		if publishErr != nil {
 			err = publishErr
 			return RecursiveResult{}, err
+		}
+		if stopped || (f.stopAfterRows >= 0 && f.result.rows >= f.stopAfterRows) {
+			break
 		}
 	}
 	if err = f.options.cancel.err(); err != nil {
@@ -446,7 +475,13 @@ func (f *RecursiveFixpoint) appendRow(row []Cell, iteration int) error {
 		if err := f.admitBytes(rowBytes, 0); err != nil {
 			return err
 		}
-		return f.working.appendMeasuredRow(row, payload, f.options.cancel)
+		if err := f.working.appendMeasuredRow(row, payload, f.options.cancel); err != nil {
+			return err
+		}
+		if f.stopAfterRows >= 0 && f.result.rows+f.working.rows >= f.stopAfterRows {
+			return errRecursiveStopAfterRows
+		}
+		return nil
 	}
 
 	// DISTINCT must classify a candidate before row/byte admission: a duplicate
@@ -493,6 +528,9 @@ func (f *RecursiveFixpoint) appendRow(row []Cell, iteration int) error {
 	if err := f.identity.insert(hash, rowIndex, true, f.options.cancel); err != nil {
 		f.working.rollbackLastRow()
 		return err
+	}
+	if f.stopAfterRows >= 0 && f.result.rows+f.working.rows >= f.stopAfterRows {
+		return errRecursiveStopAfterRows
 	}
 	return nil
 }

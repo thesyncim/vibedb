@@ -493,10 +493,11 @@ func (p *printer) relationName(ref *TableRef) {
 	}
 	for _, schema := range [...]string{"pg_catalog.", "information_schema.", "pg_temp."} {
 		if name, ok := strings.CutPrefix(ref.Name, schema); ok {
-			if !ref.HasAlias && equalFoldASCII(name, ref.Alias) {
-				name = ref.Alias // the range keeps the authored case
-			}
 			p.word(schema)
+			if !ref.HasAlias && name != ref.Alias && equalFoldASCII(name, ref.Alias) && canPrintUnquotedRelation(ref.Alias) {
+				p.raw(ref.Alias)
+				return
+			}
 			p.rawIdent(name)
 			return
 		}
@@ -505,7 +506,23 @@ func (p *printer) relationName(ref *TableRef) {
 	if visible != nil {
 		p.raw("public.")
 	}
+	if !ref.HasAlias && ref.Name != ref.Alias && equalFoldASCII(ref.Name, ref.Alias) && canPrintUnquotedRelation(ref.Alias) {
+		p.raw(ref.Alias)
+		return
+	}
 	p.rawIdent(ref.Name)
+}
+
+func canPrintUnquotedRelation(name string) bool {
+	if name == "" || !isIdentStart(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isIdentPart(name[i]) {
+			return false
+		}
+	}
+	return !reserved(keywordOf(name))
 }
 
 func (p *printer) groupBy(s *SelectStmt, scalars []*ScalarExpr) {

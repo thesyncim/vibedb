@@ -49,6 +49,21 @@ func (p *Parser) internLowerToken(t token) string {
 	return p.intern(p.tmp)
 }
 
+// internTableToken folds unquoted identifiers to lowercase to match PostgreSQL
+// relation naming while preserving quoted identifiers verbatim.
+func (p *Parser) internTableToken(t token) string {
+	if t.kind != tokIdent {
+		return p.internToken(t)
+	}
+	for i := 0; i < len(t.text); i++ {
+		c := t.text[i]
+		if (c >= 'A' && c <= 'Z') || c >= utf8.RuneSelf {
+			return p.internLowerToken(t)
+		}
+	}
+	return p.internToken(t)
+}
+
 func (p *Parser) qualifiedName(schema, name string, foldName bool) string {
 	buf := append(p.tmp[:0], schema...)
 	buf = append(buf, '.')

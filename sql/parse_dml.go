@@ -383,7 +383,7 @@ func (p *Parser) parseTableIdent(expectedErr string, allowSubquery bool) (token,
 		return token{}, "", p.errHere("a table name may not be empty")
 	}
 	tok := p.tok
-	name := p.internToken(tok)
+	name := p.internTableToken(tok)
 	p.advance()
 	return tok, name, nil
 }
