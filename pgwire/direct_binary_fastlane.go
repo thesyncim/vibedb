@@ -5,6 +5,11 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"sync"
+	"sync/atomic"
+
+	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // DirectBinaryKind selects the PostgreSQL v3 binary wire encoding for a column
@@ -45,6 +50,241 @@ var defaultDirectBinaryEncoder DirectBinaryColumnEncoder = directBinaryFastLaneE
 // DataRow ('D') binary encoder.
 func DefaultDirectBinaryColumnEncoder() DirectBinaryColumnEncoder {
 	return defaultDirectBinaryEncoder
+}
+
+const maxCachedWireBinaryEncoders = 64
+
+var wireBinaryInputPool = memlife.NewPool(
+	func() *exprjit.WireBinaryInput { return &exprjit.WireBinaryInput{} },
+	func(wi *exprjit.WireBinaryInput) bool {
+		if wi == nil {
+			return false
+		}
+		*wi = exprjit.WireBinaryInput{}
+		return true
+	},
+)
+
+type wireSchemaKey struct {
+	n         uint8
+	floatMask uint32
+}
+
+// JITDirectBinaryColumnEncoder implements DirectBinaryColumnEncoder backed by
+// exprjit.CompileWireBinary for fixed-width int64/float64 batches (up to
+// exprjit.MaxCols columns). Batches containing bool, bytes, text, wider
+// schemas, or run after Close fall back seamlessly to
+// WriteDirectBinaryDataRows with identical validation and byte-for-byte output.
+type JITDirectBinaryColumnEncoder struct {
+	mu       sync.RWMutex
+	compiled map[wireSchemaKey]*exprjit.CompiledWireBinary
+	closed   atomic.Bool
+}
+
+// NewJITDirectBinaryColumnEncoder creates a reusable PGv3 binary DataRow ('D')
+// encoder that compiles and caches native exprjit.CompiledWireBinary kernels
+// per fixed-width int64/float64 column shape. Call Close to release executable
+// mappings when finished.
+func NewJITDirectBinaryColumnEncoder() *JITDirectBinaryColumnEncoder {
+	return &JITDirectBinaryColumnEncoder{
+		compiled: make(map[wireSchemaKey]*exprjit.CompiledWireBinary, 8),
+	}
+}
+
+func makeWireSchemaKey(cols []DirectBinaryColumn) (wireSchemaKey, bool) {
+	if len(cols) == 0 || len(cols) > exprjit.MaxCols {
+		return wireSchemaKey{}, false
+	}
+	var k wireSchemaKey
+	k.n = uint8(len(cols))
+	for i := range cols {
+		switch cols[i].Kind {
+		case DirectBinaryInt64:
+		case DirectBinaryFloat64:
+			k.floatMask |= uint32(1) << uint(i)
+		default:
+			return wireSchemaKey{}, false
+		}
+	}
+	return k, true
+}
+
+func (e *JITDirectBinaryColumnEncoder) getOrCompileLocked(key wireSchemaKey) (*exprjit.CompiledWireBinary, bool) {
+	if e.closed.Load() {
+		return nil, false
+	}
+	if cw := e.compiled[key]; cw != nil {
+		return cw, true
+	}
+	specs := make([]exprjit.WireColSpec, key.n)
+	for i := range int(key.n) {
+		kind := exprjit.WireColInt64
+		if key.floatMask&(uint32(1)<<uint(i)) != 0 {
+			kind = exprjit.WireColFloat64
+		}
+		specs[i] = exprjit.WireColSpec{Kind: kind, ColIdx: i}
+	}
+	cw, err := exprjit.CompileWireBinary(specs)
+	if err != nil {
+		return nil, false
+	}
+	if len(e.compiled) >= maxCachedWireBinaryEncoders {
+		for oldK, old := range e.compiled {
+			_ = old.Close()
+			delete(e.compiled, oldK)
+			break
+		}
+	}
+	e.compiled[key] = cw
+	return cw, true
+}
+
+func (e *JITDirectBinaryColumnEncoder) acquireCompiled(key wireSchemaKey) *exprjit.CompiledWireBinary {
+	e.mu.RLock()
+	cw := e.compiled[key]
+	if cw != nil && !e.closed.Load() {
+		return cw
+	}
+	e.mu.RUnlock()
+
+	e.mu.Lock()
+	if _, ok := e.getOrCompileLocked(key); !ok {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	e.mu.RLock()
+	cw = e.compiled[key]
+	if cw == nil || e.closed.Load() {
+		e.mu.RUnlock()
+		return nil
+	}
+	return cw
+}
+
+// IsNative reports whether e compiles and runs native machine code for cols.
+func (e *JITDirectBinaryColumnEncoder) IsNative(cols []DirectBinaryColumn) bool {
+	if e == nil || e.closed.Load() {
+		return false
+	}
+	key, ok := makeWireSchemaKey(cols)
+	if !ok {
+		return false
+	}
+	cw := e.acquireCompiled(key)
+	if cw == nil {
+		return false
+	}
+	native := cw.IsNative()
+	e.mu.RUnlock()
+	return native
+}
+
+// Close releases all cached executable mappings owned by e. Idempotent and
+// safe on a nil receiver; subsequent Emit calls fall back to
+// WriteDirectBinaryDataRows.
+func (e *JITDirectBinaryColumnEncoder) Close() error {
+	if e == nil || !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	e.mu.Lock()
+	var firstErr error
+	for k, cw := range e.compiled {
+		if err := cw.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(e.compiled, k)
+	}
+	e.mu.Unlock()
+	return firstErr
+}
+
+// Emit writes PostgreSQL v3 binary DataRow ('D') frames for in into dst using
+// a cached exprjit.CompiledWireBinary kernel when eligible, or falls back
+// seamlessly to WriteDirectBinaryDataRows.
+func (e *JITDirectBinaryColumnEncoder) Emit(in *DirectBinaryBatch, dst []byte) (int, error) {
+	if e == nil || e.closed.Load() || in == nil || in.NumRows < 0 {
+		return WriteDirectBinaryDataRows(dst, in)
+	}
+	cols := in.Columns
+	key, ok := makeWireSchemaKey(cols)
+	if !ok {
+		return WriteDirectBinaryDataRows(dst, in)
+	}
+	sel := in.SelIndices
+	hasSel := sel != nil
+	outRows := in.NumRows
+	if hasSel {
+		outRows = len(sel)
+	}
+	if outRows == 0 {
+		return 0, nil
+	}
+	if in.NumRows == 0 {
+		return 0, errDirectBinaryInvalidSel
+	}
+
+	anyNulls := false
+	for i := range cols {
+		if err := cols[i].validate(in.NumRows, false); err != nil {
+			return 0, err
+		}
+		if cols[i].hasNulls() {
+			anyNulls = true
+		}
+	}
+	if hasSel {
+		baseRows := uint64(in.NumRows)
+		for _, idx := range sel {
+			if uint64(idx) >= baseRows {
+				return 0, errDirectBinaryInvalidSel
+			}
+		}
+	}
+
+	var total uint64
+	if !anyNulls {
+		rowStride := uint64(directBinaryRowHeader) + uint64(len(cols))*12
+		hi, t64 := bits.Mul64(uint64(outRows), rowStride)
+		if hi != 0 || t64 > math.MaxInt {
+			return 0, errDirectBinarySizeOverflow
+		}
+		total = t64
+	} else {
+		var err error
+		total, err = sizeDirectBinaryMixed(cols, outRows, sel)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if total > uint64(len(dst)) {
+		return 0, errDirectBinaryShortDst
+	}
+
+	cw := e.acquireCompiled(key)
+	if cw == nil {
+		return WriteDirectBinaryDataRows(dst, in)
+	}
+	wi := wireBinaryInputPool.Get()
+	wi.RowCount = in.NumRows
+	wi.Out = dst[:total]
+	wi.SelIndices = sel
+	for i := range cols {
+		if key.floatMask&(uint32(1)<<uint(i)) != 0 {
+			wi.F64Cols[i] = cols[i].Float64
+		} else {
+			wi.Cols[i] = cols[i].Int64
+		}
+		wi.ColNulls[i] = cols[i].Nulls
+	}
+	n, err := cw.Emit(wi)
+	wireBinaryInputPool.Put(wi)
+	e.mu.RUnlock()
+	if err != nil {
+		return WriteDirectBinaryDataRows(dst, in)
+	}
+	return n, nil
 }
 
 // DirectBinaryColumn holds one columnar stripe for direct PGv3 binary framing.

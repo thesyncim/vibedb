@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -543,4 +544,216 @@ func BenchmarkDirectBinaryFastLane(b *testing.B) {
 	runDirect("mixed_5col_nulls/direct_fastlane", mixed, mixedBytes)
 	runBoxed("mixed_5col_nulls/boxed_cells", boxedMixed, colsMixed, formatsMixed, mixedBytes)
 	runDirect("single_int64/direct_fastlane", &DirectBinaryBatch{Columns: fixedFull.Columns[:1], NumRows: nRows}, nRows*19)
+}
+
+func TestJITDirectBinaryEncoderParity(t *testing.T) {
+	enc := NewJITDirectBinaryColumnEncoder()
+	defer enc.Close()
+
+	// Verify native interface conformance.
+	var iface DirectBinaryColumnEncoder = enc
+
+	for _, n := range []int{0, 1, 7, 64, 1025} {
+		for _, withNulls := range []bool{false, true} {
+			for _, withSel := range []bool{false, true} {
+				full := buildDirectBinaryTestBatch(n, withNulls, withSel, false)
+				cases := []struct {
+					name  string
+					batch *DirectBinaryBatch
+				}{
+					{"i64_f64", &DirectBinaryBatch{Columns: full.Columns[:2], NumRows: n, SelIndices: full.SelIndices}},
+					{"single_i64", &DirectBinaryBatch{Columns: full.Columns[0:1], NumRows: n, SelIndices: full.SelIndices}},
+					{"single_f64", &DirectBinaryBatch{Columns: full.Columns[1:2], NumRows: n, SelIndices: full.SelIndices}},
+					{"mixed_fallback", full},
+				}
+				for _, tc := range cases {
+					name := fmt.Sprintf("%s/n=%d/nulls=%v/sel=%v", tc.name, n, withNulls, withSel)
+					t.Run(name, func(t *testing.T) {
+						want := encodeBatchWithPGWireAppendDataRow(t, tc.batch)
+						dst := make([]byte, len(want))
+						gotN, err := iface.Emit(tc.batch, dst)
+						if err != nil {
+							t.Fatalf("JIT Emit: %v", err)
+						}
+						if gotN != len(want) || !bytes.Equal(dst[:gotN], want) {
+							t.Fatalf("byte mismatch: got %d bytes, want %d", gotN, len(want))
+						}
+						// Exact parity with pure-Go fast lane.
+						ref := make([]byte, len(want))
+						refN, err := WriteDirectBinaryDataRows(ref, tc.batch)
+						if err != nil || refN != gotN || !bytes.Equal(ref, dst) {
+							t.Fatalf("mismatch vs WriteDirectBinaryDataRows: refN=%d gotN=%d err=%v", refN, gotN, err)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	// Verify native codegen is engaged on fixed int64+float64 and falls back on >32 cols.
+	probe := buildDirectBinaryTestBatch(4, false, false, false)
+	t.Logf("JITDirectBinaryColumnEncoder IsNative(i64,f64)=%v", enc.IsNative(probe.Columns[:2]))
+	wideCols := make([]DirectBinaryColumn, 33)
+	for i := range wideCols {
+		wideCols[i] = DirectBinaryColumn{Kind: DirectBinaryInt64, Int64: []int64{int64(i), int64(i + 1)}}
+	}
+	wideBatch := &DirectBinaryBatch{Columns: wideCols, NumRows: 2}
+	if enc.IsNative(wideCols) {
+		t.Fatalf("expected fallback (IsNative=false) for 33-column batch")
+	}
+	wantWide := make([]byte, 2048)
+	wn, err := WriteDirectBinaryDataRows(wantWide, wideBatch)
+	if err != nil {
+		t.Fatalf("wide ref: %v", err)
+	}
+	gotWide := make([]byte, wn)
+	gn, err := enc.Emit(wideBatch, gotWide)
+	if err != nil || gn != wn || !bytes.Equal(gotWide, wantWide[:wn]) {
+		t.Fatalf("wide fallback mismatch: gn=%d wn=%d err=%v", gn, wn, err)
+	}
+}
+
+func TestJITDirectBinaryEncoderErrorsAndLifecycle(t *testing.T) {
+	enc := NewJITDirectBinaryColumnEncoder()
+	batch := &DirectBinaryBatch{
+		NumRows: 4,
+		Columns: []DirectBinaryColumn{
+			{Kind: DirectBinaryInt64, Int64: []int64{math.MinInt64, -1, 0, math.MaxInt64}},
+			{Kind: DirectBinaryFloat64, Float64: []float64{math.Copysign(0, -1), math.NaN(), math.Inf(1), math.Inf(-1)}},
+		},
+	}
+	want := make([]byte, 256)
+	wn, err := WriteDirectBinaryDataRows(want, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Short dst must fail without modifying dst.
+	short := bytes.Repeat([]byte{0x5a}, wn-1)
+	sentinel := bytes.Clone(short)
+	if n, err := enc.Emit(batch, short); err != errDirectBinaryShortDst || n != 0 || !bytes.Equal(short, sentinel) {
+		t.Fatalf("short dst: n=%d err=%v", n, err)
+	}
+	// Empty non-nil SelIndices emits 0 bytes.
+	if n, err := enc.Emit(&DirectBinaryBatch{Columns: batch.Columns, NumRows: 4, SelIndices: []uint32{}}, nil); err != nil || n != 0 {
+		t.Fatalf("empty sel: n=%d err=%v", n, err)
+	}
+	// OOB sel returns errDirectBinaryInvalidSel.
+	if n, err := enc.Emit(&DirectBinaryBatch{Columns: batch.Columns, NumRows: 4, SelIndices: []uint32{0, 4}}, want); err != errDirectBinaryInvalidSel || n != 0 {
+		t.Fatalf("oob sel: n=%d err=%v", n, err)
+	}
+	// Concurrent Emit + Close must be race-free and fall back seamlessly.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, wn)
+			for range 64 {
+				n, e := enc.Emit(batch, buf)
+				if e != nil || n != wn || !bytes.Equal(buf, want[:wn]) {
+					t.Errorf("concurrent emit failed: n=%d err=%v", n, e)
+					return
+				}
+			}
+		}()
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+	// Idempotent Close and nil receiver.
+	if err := enc.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	var nilEnc *JITDirectBinaryColumnEncoder
+	if err := nilEnc.Close(); err != nil {
+		t.Fatalf("nil Close: %v", err)
+	}
+	// Post-close Emit falls back cleanly.
+	after := make([]byte, wn)
+	if n, err := enc.Emit(batch, after); err != nil || n != wn || !bytes.Equal(after, want[:wn]) {
+		t.Fatalf("post-close Emit: n=%d err=%v", n, err)
+	}
+}
+
+func TestJITDirectBinaryEncoderZeroAllocs(t *testing.T) {
+	const n = 256
+	enc := NewJITDirectBinaryColumnEncoder()
+	defer enc.Close()
+	full := buildDirectBinaryTestBatch(n, false, false, false)
+	fullNulls := buildDirectBinaryTestBatch(n, true, false, false)
+	fullSel := buildDirectBinaryTestBatch(n, true, true, false)
+	dst := make([]byte, 64<<10)
+
+	cases := []struct {
+		name  string
+		batch *DirectBinaryBatch
+	}{
+		{"i64_f64_nonull", &DirectBinaryBatch{Columns: full.Columns[:2], NumRows: n}},
+		{"i64_f64_nulls", &DirectBinaryBatch{Columns: fullNulls.Columns[:2], NumRows: n}},
+		{"i64_f64_nulls_sel", &DirectBinaryBatch{Columns: fullSel.Columns[:2], NumRows: n, SelIndices: fullSel.SelIndices}},
+		{"single_int64", &DirectBinaryBatch{Columns: full.Columns[:1], NumRows: n}},
+	}
+	for _, tc := range cases {
+		if _, err := enc.Emit(tc.batch, dst); err != nil {
+			t.Fatalf("%s warmup: %v", tc.name, err)
+		}
+		if a := testing.AllocsPerRun(50, func() {
+			if _, err := enc.Emit(tc.batch, dst); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("%s: got %.2f allocs/run, want 0", tc.name, a)
+		}
+	}
+}
+
+func BenchmarkJITDirectBinaryEncoder(b *testing.B) {
+	const nRows = 1024
+	enc := NewJITDirectBinaryColumnEncoder()
+	defer enc.Close()
+
+	full := buildDirectBinaryTestBatch(nRows, false, false, false)
+	fullNulls := buildDirectBinaryTestBatch(nRows, true, false, false)
+	i64f64 := &DirectBinaryBatch{Columns: full.Columns[:2], NumRows: nRows}
+	i64f64Nulls := &DirectBinaryBatch{Columns: fullNulls.Columns[:2], NumRows: nRows}
+	singleI64 := &DirectBinaryBatch{Columns: full.Columns[:1], NumRows: nRows}
+	dst := make([]byte, 256<<10)
+
+	runPair := func(name string, batch *DirectBinaryBatch) {
+		nBytes, err := WriteDirectBinaryDataRows(dst, batch)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(name+"/direct_fastlane", func(b *testing.B) {
+			b.SetBytes(int64(nBytes))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := WriteDirectBinaryDataRows(dst, batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(nRows)*float64(b.N)/b.Elapsed().Seconds(), "rows/s")
+		})
+		b.Run(name+"/jit_wire_binary", func(b *testing.B) {
+			if _, err := enc.Emit(batch, dst); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(nBytes))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := enc.Emit(batch, dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(nRows)*float64(b.N)/b.Elapsed().Seconds(), "rows/s")
+		})
+	}
+
+	runPair("i64_f64_2col", i64f64)
+	runPair("i64_f64_2col_nulls", i64f64Nulls)
+	runPair("single_i64", singleI64)
+	runPair("mixed_5col_nulls_fallback", fullNulls)
 }

@@ -2,9 +2,11 @@ package query
 
 import (
 	"errors"
+	"math"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 // A compressed scan can skip row evaluation only when it resolved every
@@ -177,6 +179,9 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			var err error
 			ww.sel16Buf, err = decodeWideOrSparse(e, dst, stripe, blockRows, projCols, sel, hasSel, where, ww.sel16Buf, &ww.cSc.opScratch, &ww.rowsScanned, &ww.batches, &ww.peakRows,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
+					if where != nil && sel16 == nil && p.tryAccumulateEddiesSingleRowAgg(sc, b, ww.aggs, where) {
+						return nil
+					}
 					return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, where, &ww.pred, sel16)
 				})
 			return err
@@ -539,4 +544,117 @@ func (p *plan) runMultiColumnarFallback(
 	}
 	e.finishMultiColumnarStats(sc, stats, cs, 1, len(allCols), batches, peakRows)
 	return nil
+}
+
+func exprjitF64CmpOp(op Op) (exprjit.Op, bool) {
+	switch op {
+	case Eq:
+		return exprjit.OpF64Eq, true
+	case Ne:
+		return exprjit.OpF64Ne, true
+	case Lt:
+		return exprjit.OpF64Lt, true
+	case Le:
+		return exprjit.OpF64Le, true
+	case Gt:
+		return exprjit.OpF64Gt, true
+	case Ge:
+		return exprjit.OpF64Ge, true
+	default:
+		return exprjit.OpInvalid, false
+	}
+}
+
+func bindEddiesCol(slotToJIT map[int]uint8, in *exprjit.EvalInput, b *columnbatch.Batch, slot int, wantF64 bool) (uint8, bool) {
+	if jc, ok := slotToJIT[slot]; ok {
+		return jc, true
+	}
+	if len(slotToJIT) >= exprjit.MaxCols {
+		return 0, false
+	}
+	col := &b.Cols[slot]
+	if wantF64 && col.Type != columnbatch.TypeFloat64 {
+		return 0, false
+	}
+	if !wantF64 && col.Type != columnbatch.TypeInt64 {
+		return 0, false
+	}
+	jc := uint8(len(slotToJIT))
+	slotToJIT[slot] = jc
+	if wantF64 {
+		in.F64Cols[jc] = col.F64[:b.Rows]
+	} else {
+		in.Cols[jc] = col.I64[:b.Rows]
+	}
+	if col.HasNulls() {
+		in.ColNulls[jc] = col.Nulls
+	}
+	return jc, true
+}
+
+func (p *plan) tryAccumulateEddiesSingleRowAgg(sc *fileColumnarScratch, b *columnbatch.Batch, aggs []columnarAggState, where *compiledPredicate) bool {
+	if where == nil || where.kind != predAnd || len(where.kids) < 2 || b.Rows < 64 {
+		return false
+	}
+	slotToJIT := make(map[int]uint8, 4)
+	var in exprjit.EvalInput
+	in.RowCount = b.Rows
+	conjuncts := make([]exprjit.EddiesConjunct, 0, len(where.kids))
+	for _, kid := range where.kids {
+		if kid == nil || kid.sem != semanticDefault || kid.kind != predCmp || kid.lit.kind != kindNumber {
+			return false
+		}
+		if kid.col < 0 || kid.col >= len(sc.valToBatch) {
+			return false
+		}
+		slot := sc.valToBatch[kid.col]
+		if slot < 0 || slot >= len(b.Cols) {
+			return false
+		}
+		col := &b.Cols[slot]
+		if col.Type == columnbatch.TypeInt64 && kid.lit.isInt {
+			jOp, ok := exprjitCmpOp(kid.op)
+			jc, bok := bindEddiesCol(slotToJIT, &in, b, slot, false)
+			if !ok || !bok {
+				return false
+			}
+			conjuncts = append(conjuncts, exprjit.EddiesConjunct{
+				Nodes: []exprjit.Node{exprjit.ColRef(jc), exprjit.ConstI64(kid.lit.ival), exprjit.Binary(jOp, 0, 1)},
+				Root:  2,
+			})
+		} else if col.Type == columnbatch.TypeFloat64 {
+			fv, fok := kid.lit.float64OfNumber()
+			jOp, ok := exprjitF64CmpOp(kid.op)
+			jc, bok := bindEddiesCol(slotToJIT, &in, b, slot, true)
+			if !fok || math.IsNaN(fv) || !ok || !bok {
+				return false
+			}
+			conjuncts = append(conjuncts, exprjit.EddiesConjunct{
+				Nodes: []exprjit.Node{exprjit.F64ColRef(jc), exprjit.F64Const(fv), exprjit.Binary(jOp, 0, 1)},
+				Root:  2,
+			})
+		} else {
+			return false
+		}
+	}
+	if !p.allColumnarCountStar() {
+		return false
+	}
+	aggProg := &exprjit.Program{
+		NumCols:    len(slotToJIT),
+		FilterNode: -1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		GroupCol2:  -1,
+		Sink:       exprjit.SinkCount,
+	}
+	var res exprjit.EvalResult
+	if err := EvalEddiesMultiConjunctAgg(conjuncts, aggProg, &in, &res); err != nil {
+		return false
+	}
+	cnt := int64(res.Count)
+	for ci := range p.columns {
+		aggs[ci].count += cnt
+	}
+	return true
 }

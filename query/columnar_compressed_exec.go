@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -22,6 +23,7 @@ const (
 	PredBytesRange
 	PredBytesLike
 	PredBytesTokens
+	PredInt128Range
 )
 
 // CompressedPredicate describes one conjunctive (AND) filter pushed into
@@ -31,6 +33,7 @@ type CompressedPredicate struct {
 	Col             int
 	LoI64, HiI64    int64
 	LoF64, HiF64    float64
+	LoI128, HiI128  exprjit.Int128
 	HasLo, HasHi    bool
 	StrictLo        bool
 	StrictHi        bool
@@ -238,21 +241,7 @@ func ScanCompressedFiltered(
 			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, needCols); err != nil {
 				return err
 			}
-			sc.chunkSel = sc.chunkSel[:0]
-			if selSlice == nil {
-				for r := 0; r < chunkRows; r++ {
-					if len(residual) == 0 || evalResidualRow(dst, r, needCols, residual) {
-						sc.chunkSel = append(sc.chunkSel, uint32(r))
-					}
-				}
-			} else {
-				for _, sr := range selSlice {
-					localRow := int(sr) - chunkStart
-					if len(residual) == 0 || evalResidualRow(dst, localRow, needCols, residual) {
-						sc.chunkSel = append(sc.chunkSel, uint32(localRow))
-					}
-				}
-			}
+			sc.chunkSel = evalResidualBatch(sc.chunkSel, dst, chunkStart, chunkRows, selSlice, needCols, residual)
 			if len(sc.chunkSel) == 0 {
 				return nil
 			}

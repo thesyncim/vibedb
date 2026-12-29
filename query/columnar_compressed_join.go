@@ -60,6 +60,7 @@ type joinExecScratch struct {
 	dimKeysI64   []int64
 	dimBuildRows []uint32
 	probeSel     []uint32
+	starScratch  []uint32
 	pairs        uint64
 }
 
