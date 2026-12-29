@@ -320,22 +320,21 @@ func (u *ioUringPoller) removePendingArm(fd int) {
 	}
 }
 
-func (u *ioUringPoller) preparePollRemoveRetry(id uint64) error {
-	err := u.ring.PreparePollRemove(id, uringRemoveUserData)
+func (u *ioUringPoller) retrySQ(fn func() error) error {
+	err := fn()
 	if errors.Is(err, storeio.ErrQueueFull) {
 		_ = u.flushSQ()
-		err = u.ring.PreparePollRemove(id, uringRemoveUserData)
+		err = fn()
 	}
 	return err
 }
 
+func (u *ioUringPoller) preparePollRemoveRetry(id uint64) error {
+	return u.retrySQ(func() error { return u.ring.PreparePollRemove(id, uringRemoveUserData) })
+}
+
 func (u *ioUringPoller) preparePollAddRetry(fd int, mask uint32, id uint64) error {
-	err := u.ring.PreparePollAdd(fd, mask, true, id)
-	if errors.Is(err, storeio.ErrQueueFull) {
-		_ = u.flushSQ()
-		err = u.ring.PreparePollAdd(fd, mask, true, id)
-	}
-	return err
+	return u.retrySQ(func() error { return u.ring.PreparePollAdd(fd, mask, true, id) })
 }
 
 func (u *ioUringPoller) cancelPoll(id uint64) {
@@ -430,22 +429,21 @@ func (u *ioUringPoller) queueWrite(fd int) {
 	u.armPoll(fd, storeio.PollOut, reactorArmWrite)
 }
 
-func (u *ioUringPoller) transitionToWrite(fd int, prev reactorArmState) {
-	if prev == reactorArmWrite {
+func (u *ioUringPoller) transition(fd int, prev, want reactorArmState, mask uint32) {
+	if prev == want {
 		if curID, _ := u.getActive(fd); curID != 0 {
 			return
 		}
 	}
-	u.armPoll(fd, storeio.PollOut, reactorArmWrite)
+	u.armPoll(fd, mask, want)
+}
+
+func (u *ioUringPoller) transitionToWrite(fd int, prev reactorArmState) {
+	u.transition(fd, prev, reactorArmWrite, storeio.PollOut)
 }
 
 func (u *ioUringPoller) transitionToRead(fd int, prev reactorArmState) {
-	if prev == reactorArmRead {
-		if curID, _ := u.getActive(fd); curID != 0 {
-			return
-		}
-	}
-	u.armPoll(fd, storeio.PollIn, reactorArmRead)
+	u.transition(fd, prev, reactorArmRead, storeio.PollIn)
 }
 
 func (u *ioUringPoller) deleteSync(fd int, _ reactorArmState) {
@@ -467,12 +465,7 @@ func (u *ioUringPoller) sendMsgWakeTag(targetRingFD int, msg uint64) error {
 	if u == nil || u.closing || targetRingFD < 0 {
 		return storeio.ErrUnavailable
 	}
-	err := u.ring.PrepareMsgRing(targetRingFD, msg, 0, uringMsgSendUserData)
-	if errors.Is(err, storeio.ErrQueueFull) {
-		_ = u.flushSQ()
-		err = u.ring.PrepareMsgRing(targetRingFD, msg, 0, uringMsgSendUserData)
-	}
-	if err != nil {
+	if err := u.retrySQ(func() error { return u.ring.PrepareMsgRing(targetRingFD, msg, 0, uringMsgSendUserData) }); err != nil {
 		return err
 	}
 	return u.flushSQ()
@@ -492,12 +485,7 @@ func (u *ioUringPoller) ensureWakePoll() {
 	if u.wakeArmed || u.closing {
 		return
 	}
-	err := u.ring.PreparePollAdd(u.wakeFD, storeio.PollIn, true, uringWakeUserData)
-	if errors.Is(err, storeio.ErrQueueFull) {
-		_ = u.flushSQ()
-		err = u.ring.PreparePollAdd(u.wakeFD, storeio.PollIn, true, uringWakeUserData)
-	}
-	if err == nil {
+	if err := u.preparePollAddRetry(u.wakeFD, storeio.PollIn, uringWakeUserData); err == nil {
 		u.wakeArmed = true
 	}
 }
@@ -514,12 +502,7 @@ func (u *ioUringPoller) maybeArmTimeout(timeoutMS int) {
 	if u.activeTimeouts > 0 && deadlineNS >= u.timeoutDeadlineNS {
 		return
 	}
-	err := u.ring.PrepareTimeout(timeoutNS, uringTimeoutUserData)
-	if errors.Is(err, storeio.ErrQueueFull) {
-		_ = u.flushSQ()
-		err = u.ring.PrepareTimeout(timeoutNS, uringTimeoutUserData)
-	}
-	if err == nil {
+	if err := u.retrySQ(func() error { return u.ring.PrepareTimeout(timeoutNS, uringTimeoutUserData) }); err == nil {
 		u.activeTimeouts++
 		if u.activeTimeouts == 1 || deadlineNS < u.timeoutDeadlineNS {
 			u.timeoutDeadlineNS = deadlineNS

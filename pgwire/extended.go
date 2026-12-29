@@ -478,19 +478,26 @@ func (p *prepared) backendRetainedBytes() (int, bool) {
 	return reporter.RetainedBytes()
 }
 
-func preparedChargeMul(total, n, multiplier int) int {
-	if total < 0 || n < 0 || multiplier <= 0 || total > maxPreparedInputBytes ||
-		n > (maxPreparedInputBytes-total)/multiplier {
-		return maxPreparedInputBytes + 1
+func saturatingChargeMul(total, n, multiplier, limit int) int {
+	if total < 0 || n < 0 || multiplier <= 0 || total > limit || n > (limit-total)/multiplier {
+		return limit + 1
 	}
 	return total + n*multiplier
 }
 
-func preparedChargeAdd(total, n int) int {
-	if total < 0 || n < 0 || total > maxPreparedInputBytes || n > maxPreparedInputBytes-total {
-		return maxPreparedInputBytes + 1
+func saturatingChargeAdd(total, n, limit int) int {
+	if total < 0 || n < 0 || total > limit || n > limit-total {
+		return limit + 1
 	}
 	return total + n
+}
+
+func preparedChargeMul(total, n, multiplier int) int {
+	return saturatingChargeMul(total, n, multiplier, maxPreparedInputBytes)
+}
+
+func preparedChargeAdd(total, n int) int {
+	return saturatingChargeAdd(total, n, maxPreparedInputBytes)
 }
 
 // preparedInputCharge is the exact byte count of client-selected storage a
@@ -796,18 +803,11 @@ func encodedJSONStringLen(value string) int {
 }
 
 func bindChargeMul(total, n, multiplier int) int {
-	if total > maxPreparedBindBytes ||
-		n > (maxPreparedBindBytes-total)/multiplier {
-		return maxPreparedBindBytes + 1
-	}
-	return total + n*multiplier
+	return saturatingChargeMul(total, n, multiplier, maxPreparedBindBytes)
 }
 
 func bindChargeAdd(total, n int) int {
-	if total > maxPreparedBindBytes || n > maxPreparedBindBytes-total {
-		return maxPreparedBindBytes + 1
-	}
-	return total + n
+	return saturatingChargeAdd(total, n, maxPreparedBindBytes)
 }
 
 // boundLiteralCharge sums cached per-wire bounds in placeholder-occurrence

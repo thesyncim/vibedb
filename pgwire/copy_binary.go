@@ -147,6 +147,24 @@ func validateCopyBinaryHeader(buf []byte) (ready bool, err error) {
 	return true, nil
 }
 
+func consumeCopyBinaryHeader(buf []byte, usingPending bool, pending *[]byte, headerDone *bool) (off int, ready bool, err error) {
+	if *headerDone {
+		return 0, true, nil
+	}
+	ready, err = validateCopyBinaryHeader(buf)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ready {
+		if !usingPending {
+			*pending = append((*pending)[:0], buf...)
+		}
+		return 0, false, nil
+	}
+	*headerDone = true
+	return copyBinaryHeaderLen, true, nil
+}
+
 func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []copyField) error) error {
 	if len(chunk) == 0 {
 		return nil
@@ -164,20 +182,9 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 		buf = chunk
 	}
 
-	off := 0
-	if !d.headerDone {
-		ready, err := validateCopyBinaryHeader(buf[off:])
-		if err != nil {
-			return err
-		}
-		if !ready {
-			if !usingPending {
-				d.pending = append(d.pending[:0], buf[off:]...)
-			}
-			return nil
-		}
-		off += copyBinaryHeaderLen
-		d.headerDone = true
+	off, ready, err := consumeCopyBinaryHeader(buf, usingPending, &d.pending, &d.headerDone)
+	if err != nil || !ready {
+		return err
 	}
 
 	fields := d.fields[:numCols]
@@ -235,17 +242,21 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 	return nil
 }
 
-func (d *copyBinaryDecoder) finish() error {
-	if !d.headerDone {
+func parseCopyBinaryTrailer(buf []byte, headerDone, eofTrailer bool) error {
+	if !headerDone {
 		return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary header")
 	}
-	if !d.eofTrailer {
+	if !eofTrailer {
 		return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary data (missing end-of-data trailer)")
 	}
-	if len(d.pending) != 0 {
+	if len(buf) != 0 {
 		return newError(sqlstateCopyDataException, "truncated tuple in COPY binary data")
 	}
 	return nil
+}
+
+func (d *copyBinaryDecoder) finish() error {
+	return parseCopyBinaryTrailer(d.pending, d.headerDone, d.eofTrailer)
 }
 
 func decodeCopyBinaryInt(raw []byte, kind copyBinaryKind) (int64, error) {
@@ -395,41 +406,38 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		return append(dst, 0xff, 0xff, 0xff, 0xff), scratch, nil
 	}
 	switch kind {
-	case copyBinInt2:
+	case copyBinInt2, copyBinInt4, copyBinInt8:
 		v, ok := copyCellInt64(cell)
 		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary smallint")
+			name := "bigint"
+			if kind == copyBinInt2 {
+				name = "smallint"
+			} else if kind == copyBinInt4 {
+				name = "integer"
+			}
+			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary "+name)
 		}
-		dst = binary.BigEndian.AppendUint32(dst, 2)
-		return binary.BigEndian.AppendUint16(dst, uint16(int16(v))), scratch, nil
-	case copyBinInt4:
-		v, ok := copyCellInt64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary integer")
+		switch kind {
+		case copyBinInt2:
+			return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32(dst, 2), uint16(int16(v))), scratch, nil
+		case copyBinInt4:
+			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(dst, 4), uint32(int32(v))), scratch, nil
+		default:
+			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, 8), uint64(v)), scratch, nil
 		}
-		dst = binary.BigEndian.AppendUint32(dst, 4)
-		return binary.BigEndian.AppendUint32(dst, uint32(int32(v))), scratch, nil
-	case copyBinInt8:
-		v, ok := copyCellInt64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary bigint")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 8)
-		return binary.BigEndian.AppendUint64(dst, uint64(v)), scratch, nil
-	case copyBinFloat4:
+	case copyBinFloat4, copyBinFloat8, copyBinFloatAny:
 		v, ok := copyCellFloat64(cell)
 		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary real")
+			name := "double precision"
+			if kind == copyBinFloat4 {
+				name = "real"
+			}
+			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary "+name)
 		}
-		dst = binary.BigEndian.AppendUint32(dst, 4)
-		return binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(v))), scratch, nil
-	case copyBinFloat8, copyBinFloatAny:
-		v, ok := copyCellFloat64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary double precision")
+		if kind == copyBinFloat4 {
+			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(dst, 4), math.Float32bits(float32(v))), scratch, nil
 		}
-		dst = binary.BigEndian.AppendUint32(dst, 8)
-		return binary.BigEndian.AppendUint64(dst, math.Float64bits(v)), scratch, nil
+		return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, 8), math.Float64bits(v)), scratch, nil
 	case copyBinBool:
 		b, ok := cell.Bool()
 		if !ok {
@@ -493,22 +501,18 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		}
 		dst = binary.BigEndian.AppendUint32(dst, 8)
 		return binary.BigEndian.AppendUint64(dst, uint64(us)), scratch, nil
-	case copyBinJSON:
+	case copyBinJSON, copyBinJSONB:
 		raw := cell.Payload()
 		if raw == nil {
 			scratch = cell.AppendJSON(scratch[:0])
 			raw = scratch
 		}
-		dst = appendUint32(dst, uint32(len(raw)))
-		return append(dst, raw...), scratch, nil
-	case copyBinJSONB:
-		raw := cell.Payload()
-		if raw == nil {
-			scratch = cell.AppendJSON(scratch[:0])
-			raw = scratch
+		if kind == copyBinJSONB {
+			dst = appendUint32(dst, uint32(len(raw)+1))
+			dst = append(dst, copyBinaryJSONBVer)
+		} else {
+			dst = appendUint32(dst, uint32(len(raw)))
 		}
-		dst = appendUint32(dst, uint32(len(raw)+1))
-		dst = append(dst, copyBinaryJSONBVer)
 		return append(dst, raw...), scratch, nil
 	default:
 		val, nextScratch := copyCellTextBytes(cell, copyBinText, scratch)

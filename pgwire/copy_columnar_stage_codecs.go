@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
@@ -58,8 +59,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 		for {
 			if colIdx >= numCols {
 				s.lineNum++
-				s.pending = s.pending[:0]
-				return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+				return s.failData(fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
 			}
 			if pos >= n {
 				break
@@ -89,8 +89,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 				if buf[pos] == '\n' {
 					s.lineNum++
 					if colIdx != numCols {
-						s.pending = s.pending[:0]
-						return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
+						return s.failData(fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
 					}
 					consumed = pos + 1
 					i = consumed
@@ -99,8 +98,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 					break
 				}
 				if buf[pos] != delim {
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, "invalid CSV line: unexpected trailing character after quoted field")
+					return s.failData("invalid CSV line: unexpected trailing character after quoted field")
 				}
 				pos++
 				if wordMask != 0 {
@@ -128,8 +126,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 
 			c := buf[endPos]
 			if c == quote {
-				s.pending = s.pending[:0]
-				return newError(sqlstateCopyDataException, "invalid CSV line: unescaped quote in unquoted field")
+				return s.failData("invalid CSV line: unescaped quote in unquoted field")
 			}
 
 			isEOL := c == '\n'
@@ -140,8 +137,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 				}
 				s.lineNum++
 				if colIdx == 0 && fieldEnd == rowStart && numCols != 1 {
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d", s.lineNum))
+					return s.failData(fmt.Sprintf("missing data for columns at line %d", s.lineNum))
 				}
 			}
 
@@ -157,8 +153,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 			colIdx++
 			if isEOL {
 				if colIdx != numCols {
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
+					return s.failData(fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
 				}
 				consumed = endPos + 1
 				complete = true
@@ -254,9 +249,7 @@ func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBacks
 	}
 	if hasBackslash {
 		if slab.Kind == CopyStageBytes {
-			if err := appendUnescapedCopyText(&slab.Data, raw); err != nil {
-				return err
-			}
+			appendUnescapedCopyText(&slab.Data, raw)
 			if uint64(len(slab.Data)) > math.MaxUint32 {
 				return copyTextParseErr(copyTextErrArenaOverflow, s.lineNum)
 			}
@@ -264,9 +257,7 @@ func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBacks
 			return nil
 		}
 		s.fieldScratch = s.fieldScratch[:0]
-		if err := appendUnescapedCopyText(&s.fieldScratch, raw); err != nil {
-			return err
-		}
+		appendUnescapedCopyText(&s.fieldScratch, raw)
 		raw = s.fieldScratch
 	}
 	if ek := s.storeUnescapedScalar(colIdx, row, raw, false); ek != 0 {
@@ -285,20 +276,9 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 		return newError(sqlstateCopyDataException, "COPY binary data found after end-of-data trailer")
 	}
 	buf, usingPending := s.prepareChunkBuf(chunk)
-	off := 0
-	if !s.headerDone {
-		ready, err := validateCopyBinaryHeader(buf[off:])
-		if err != nil {
-			return err
-		}
-		if !ready {
-			if !usingPending {
-				s.pending = append(s.pending[:0], buf[off:]...)
-			}
-			return nil
-		}
-		off += copyBinaryHeaderLen
-		s.headerDone = true
+	off, ready, err := consumeCopyBinaryHeader(buf, usingPending, &s.pending, &s.headerDone)
+	if err != nil || !ready {
+		return err
 	}
 
 	numCols := len(s.specs)
@@ -440,11 +420,11 @@ func copyStageIntFits(v int64, bits uint8) bool {
 	}
 }
 
-func appendUnescapedCopyText(dst *[]byte, b []byte) error {
+func appendUnescapedCopyText(dst *[]byte, b []byte) {
 	first := bytes.IndexByte(b, '\\')
 	if first < 0 {
 		*dst = append(*dst, b...)
-		return nil
+		return
 	}
 	buf := append(*dst, b[:first]...)
 	for i := first; i < len(b); i++ {
@@ -479,11 +459,11 @@ func appendUnescapedCopyText(dst *[]byte, b []byte) error {
 				buf = append(buf, val)
 			case 'x':
 				if i+1 < len(b) {
-					if d1, ok := copyHexDigit(b[i+1]); ok {
+					if d1 := textscan.HexDigit(b[i+1]); d1 < 16 {
 						i++
 						val := d1
 						if i+1 < len(b) {
-							if d2, ok := copyHexDigit(b[i+1]); ok {
+							if d2 := textscan.HexDigit(b[i+1]); d2 < 16 {
 								i++
 								val = (val << 4) | d2
 							}
@@ -501,5 +481,4 @@ func appendUnescapedCopyText(dst *[]byte, b []byte) error {
 		buf = append(buf, b[i])
 	}
 	*dst = buf
-	return nil
 }

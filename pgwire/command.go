@@ -396,55 +396,40 @@ func parseSavepointCommandCancelable(
 			err = s.cancelErr
 		}
 	}()
+	var cmd string
 	switch kind {
 	case kindSavepoint:
-		if !eqUpperASCII(s.word(), "SAVEPOINT") {
-			return "", newError(sqlstateSyntaxError, "expected SAVEPOINT")
-		}
-		name := s.word()
-		if name == "" {
-			return "", newError(sqlstateSyntaxError, "SAVEPOINT requires a name")
-		}
-		if !s.atEnd() {
-			return "", newError(sqlstateSyntaxError, "malformed SAVEPOINT command")
-		}
-		return name, nil
+		cmd = "SAVEPOINT"
 	case kindReleaseSavepoint:
-		if !eqUpperASCII(s.word(), "RELEASE") {
-			return "", newError(sqlstateSyntaxError, "expected RELEASE")
-		}
-		if eqUpperASCII(s.peekWord(), "SAVEPOINT") {
-			s.word()
-		}
-		name := s.word()
-		if name == "" {
-			return "", newError(sqlstateSyntaxError, "RELEASE requires a savepoint name")
-		}
-		if !s.atEnd() {
-			return "", newError(sqlstateSyntaxError, "malformed RELEASE command")
-		}
-		return name, nil
+		cmd = "RELEASE"
 	case kindRollbackToSavepoint:
-		if !eqUpperASCII(s.word(), "ROLLBACK") {
-			return "", newError(sqlstateSyntaxError, "expected ROLLBACK")
-		}
-		if !eqUpperASCII(s.word(), "TO") {
-			return "", newError(sqlstateSyntaxError, "ROLLBACK TO requires TO")
-		}
-		if eqUpperASCII(s.peekWord(), "SAVEPOINT") {
-			s.word()
-		}
-		name := s.word()
-		if name == "" {
-			return "", newError(sqlstateSyntaxError, "ROLLBACK TO requires a savepoint name")
-		}
-		if !s.atEnd() {
-			return "", newError(sqlstateSyntaxError, "malformed ROLLBACK TO command")
-		}
-		return name, nil
+		cmd = "ROLLBACK TO"
 	default:
 		return "", newError(sqlstateInternalError, "invalid savepoint command kind")
 	}
+	lead := "SAVEPOINT"
+	if kind == kindReleaseSavepoint {
+		lead = "RELEASE"
+	} else if kind == kindRollbackToSavepoint {
+		lead = "ROLLBACK"
+	}
+	if !eqUpperASCII(s.word(), lead) {
+		return "", newError(sqlstateSyntaxError, "expected "+lead)
+	}
+	if kind == kindRollbackToSavepoint && !eqUpperASCII(s.word(), "TO") {
+		return "", newError(sqlstateSyntaxError, "ROLLBACK TO requires TO")
+	}
+	if kind != kindSavepoint && eqUpperASCII(s.peekWord(), "SAVEPOINT") {
+		s.word()
+	}
+	name := s.word()
+	if name == "" {
+		return "", newError(sqlstateSyntaxError, cmd+" requires a savepoint name")
+	}
+	if !s.atEnd() {
+		return "", newError(sqlstateSyntaxError, "malformed "+cmd+" command")
+	}
+	return name, nil
 }
 
 func isSavepointCommandKind(kind statementKind) bool {

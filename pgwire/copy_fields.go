@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 type copyField struct {
@@ -116,71 +117,62 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			quoted = true
 			i++ // skip opening quote
 			start := i
+			sStart := len(p.scratch)
 			needScratch := false
 			closed := false
+			sameEsc := escape == quote
 			quoteMask := uint64(quote) * swarMask01
 			escMask := uint64(escape) * swarMask01
 			for i < n {
-				i = swarNextQuoteOrEscape(line, i, escape == quote, quoteMask, escMask)
+				chunkStart := i
+				i = swarNextQuoteOrEscape(line, i, sameEsc, quoteMask, escMask)
+				if needScratch && i > chunkStart {
+					p.scratch = append(p.scratch, line[chunkStart:i]...)
+				}
 				if i >= n {
 					break
 				}
 				c := line[i]
 				if c == escape {
-					if escape == quote {
+					if sameEsc {
 						if i+1 < n && line[i+1] == quote {
-							needScratch = true
-							break
+							if !needScratch {
+								p.scratch = append(p.scratch, line[start:i]...)
+								needScratch = true
+							}
+							p.scratch = append(p.scratch, quote)
+							i += 2
+							continue
 						}
-						// Closing quote
-						data = line[start:i]
 						i++
 						closed = true
 						break
 					}
-					needScratch = true
-					break
+					if i+1 >= n {
+						return newError(sqlstateCopyDataException, "invalid CSV line: unterminated escape sequence")
+					}
+					if !needScratch {
+						p.scratch = append(p.scratch, line[start:i]...)
+						needScratch = true
+					}
+					p.scratch = append(p.scratch, line[i+1])
+					i += 2
+					continue
 				}
 				if c == quote {
-					data = line[start:i]
 					i++
 					closed = true
 					break
 				}
+				if needScratch {
+					p.scratch = append(p.scratch, c)
+				}
 				i++
 			}
 			if needScratch {
-				sStart := len(p.scratch)
-				p.scratch = append(p.scratch, line[start:i]...)
-				for i < n {
-					c := line[i]
-					if c == escape {
-						if escape == quote {
-							if i+1 < n && line[i+1] == quote {
-								p.scratch = append(p.scratch, quote)
-								i += 2
-								continue
-							}
-							i++
-							closed = true
-							break
-						}
-						if i+1 >= n {
-							return newError(sqlstateCopyDataException, "invalid CSV line: unterminated escape sequence")
-						}
-						p.scratch = append(p.scratch, line[i+1])
-						i += 2
-						continue
-					}
-					if c == quote {
-						i++
-						closed = true
-						break
-					}
-					p.scratch = append(p.scratch, c)
-					i++
-				}
 				data = p.scratch[sStart:len(p.scratch):len(p.scratch)]
+			} else if closed {
+				data = line[start : i-1]
 			}
 			if !closed {
 				return newError(sqlstateCopyDataException, "invalid CSV line: unterminated quoted field")
@@ -233,21 +225,8 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 
 func (p *copyLineParser) unescapeText(b []byte) []byte {
 	start := len(p.scratch)
-	_ = appendUnescapedCopyText(&p.scratch, b)
+	appendUnescapedCopyText(&p.scratch, b)
 	return p.scratch[start:len(p.scratch):len(p.scratch)]
-}
-
-func copyHexDigit(b byte) (byte, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0', true
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10, true
-	case b >= 'A' && b <= 'F':
-		return b - 'A' + 10, true
-	default:
-		return 0, false
-	}
 }
 
 func parseCopyBool(raw []byte) (bool, bool) {
@@ -456,13 +435,13 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 				c := inner[i]
 				if c == '\\' && i+1 < len(inner) {
 					i++
-					dst = appendCopyJSONEscapedByte(dst, inner[i])
+					dst = textscan.AppendJSONEscapedByte(dst, inner[i])
 					i++
 					continue
 				}
 				if c == '"' {
 					if i+1 < len(inner) && inner[i+1] == '"' {
-						dst = appendCopyJSONEscapedByte(dst, '"')
+						dst = textscan.AppendJSONEscapedByte(dst, '"')
 						i += 2
 						continue
 					}
@@ -470,7 +449,7 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 					closed = true
 					break
 				}
-				dst = appendCopyJSONEscapedByte(dst, c)
+				dst = textscan.AppendJSONEscapedByte(dst, c)
 				i++
 			}
 			if !closed {
@@ -513,34 +492,9 @@ func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
 			if rawElem[j] == '\\' && j+1 < len(rawElem) {
 				j++
 			}
-			dst = appendCopyJSONEscapedByte(dst, rawElem[j])
+			dst = textscan.AppendJSONEscapedByte(dst, rawElem[j])
 		}
 		dst = append(dst, '"')
 	}
 	return append(dst, ']'), true
-}
-
-func appendCopyJSONEscapedByte(dst []byte, c byte) []byte {
-	switch c {
-	case '"':
-		return append(dst, '\\', '"')
-	case '\\':
-		return append(dst, '\\', '\\')
-	case '\b':
-		return append(dst, '\\', 'b')
-	case '\f':
-		return append(dst, '\\', 'f')
-	case '\n':
-		return append(dst, '\\', 'n')
-	case '\r':
-		return append(dst, '\\', 'r')
-	case '\t':
-		return append(dst, '\\', 't')
-	default:
-		if c < 0x20 {
-			const hexDigits = "0123456789abcdef"
-			return append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
-		}
-		return append(dst, c)
-	}
 }

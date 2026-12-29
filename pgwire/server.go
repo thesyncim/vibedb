@@ -610,10 +610,6 @@ func (s *Server) serveAdmittedConnectionShard(conn net.Conn, slot uint32, shardI
 	}
 }
 
-func (s *Server) serveConn(conn net.Conn) (err error) {
-	return s.serveConnShard(conn, 0, -1)
-}
-
 func (s *Server) serveConnShard(conn net.Conn, connSlot uint32, shardIdx int) (err error) {
 	// Done was added by admitConnection. Declare it before the resource
 	// defers so LIFO ordering removes and closes the connection first.
@@ -931,16 +927,24 @@ func (s *Server) canSignalSession(callerUser string, target *session) bool {
 	return s.opts.Auth == nil || isTrust
 }
 
-// cancelBackendByPID implements pg_cancel_backend(pid), returning true if an
-// authorized target session was found and signaled.
-func (s *Server) cancelBackendByPID(callerUser string, pid int32) bool {
+func (s *Server) lookupSignalTarget(callerUser string, pid int32) *session {
 	if s == nil || pid <= 0 {
-		return false
+		return nil
 	}
 	s.mu.Lock()
 	target := s.sessions.get(pid)
 	s.mu.Unlock()
 	if !s.canSignalSession(callerUser, target) {
+		return nil
+	}
+	return target
+}
+
+// cancelBackendByPID implements pg_cancel_backend(pid), returning true if an
+// authorized target session was found and signaled.
+func (s *Server) cancelBackendByPID(callerUser string, pid int32) bool {
+	target := s.lookupSignalTarget(callerUser, pid)
+	if target == nil {
 		return false
 	}
 	target.cancel()
@@ -951,13 +955,8 @@ func (s *Server) cancelBackendByPID(callerUser string, pid int32) bool {
 // active query and closing the target connection so open transactions roll back
 // immediately.
 func (s *Server) terminateBackendByPID(callerUser string, pid int32) bool {
-	if s == nil || pid <= 0 {
-		return false
-	}
-	s.mu.Lock()
-	target := s.sessions.get(pid)
-	s.mu.Unlock()
-	if !s.canSignalSession(callerUser, target) {
+	target := s.lookupSignalTarget(callerUser, pid)
+	if target == nil {
 		return false
 	}
 	target.shutdownCancel()

@@ -10,6 +10,8 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/fastconv"
+	"github.com/thesyncim/vibekit/textscan"
 )
 
 // pgEpochUnix is 2000-01-01 00:00:00 UTC in Unix seconds (PostgreSQL's binary
@@ -103,7 +105,7 @@ func nativeColumnTypeForJSONType(jt sqlast.JSONType) (columnType, bool) {
 }
 
 func isHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+	return textscan.HexDigit(b) < 16
 }
 
 func isHexBytea(text []byte) bool {
@@ -139,24 +141,9 @@ func parseUUIDBytes(s []byte, out *[16]byte) bool {
 }
 
 // daysFromCivil returns days since 1970-01-01 for a valid proleptic Gregorian
-// civil date (Howard Hinnant's civil-to-days algorithm), allocation-free and
-// exact across all 4-digit years 0000..9999.
+// civil date via fastconv.FastDaysFromCivil.
 func daysFromCivil(y, m, d int) int64 {
-	if m <= 2 {
-		y--
-	}
-	era := y / 400
-	if y < 0 && y%400 != 0 {
-		era--
-	}
-	yoe := y - era*400
-	mp := m - 3
-	if m <= 2 {
-		mp = m + 9
-	}
-	doy := (153*mp+2)/5 + d - 1
-	doe := yoe*365 + yoe/4 - yoe/100 + doy
-	return int64(era)*146097 + int64(doe) - 719468
+	return int64(fastconv.FastDaysFromCivil(y, m, d))
 }
 
 func parsePGDateDays(text []byte) (int32, bool) {

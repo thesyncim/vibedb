@@ -38,36 +38,28 @@ func newReactorPoller() (*reactorPoller, error) {
 
 var reactorZeroTimespec unix.Timespec
 
-func (p *reactorPoller) queueRead(fd int) {
+func (p *reactorPoller) queueEvent(fd int, filter int16, flags uint16) {
 	p.changes = append(p.changes, unix.Kevent_t{
 		Ident:  uint64(fd),
-		Filter: unix.EVFILT_READ,
-		Flags:  unix.EV_ADD | unix.EV_ENABLE,
+		Filter: filter,
+		Flags:  flags,
 	})
+}
+
+func (p *reactorPoller) queueRead(fd int) {
+	p.queueEvent(fd, unix.EVFILT_READ, unix.EV_ADD|unix.EV_ENABLE)
 }
 
 func (p *reactorPoller) queueWrite(fd int) {
-	p.changes = append(p.changes, unix.Kevent_t{
-		Ident:  uint64(fd),
-		Filter: unix.EVFILT_WRITE,
-		Flags:  unix.EV_ADD | unix.EV_ENABLE,
-	})
+	p.queueEvent(fd, unix.EVFILT_WRITE, unix.EV_ADD|unix.EV_ENABLE)
 }
 
 func (p *reactorPoller) queueDeleteRead(fd int) {
-	p.changes = append(p.changes, unix.Kevent_t{
-		Ident:  uint64(fd),
-		Filter: unix.EVFILT_READ,
-		Flags:  unix.EV_DELETE,
-	})
+	p.queueEvent(fd, unix.EVFILT_READ, unix.EV_DELETE)
 }
 
 func (p *reactorPoller) queueDeleteWrite(fd int) {
-	p.changes = append(p.changes, unix.Kevent_t{
-		Ident:  uint64(fd),
-		Filter: unix.EVFILT_WRITE,
-		Flags:  unix.EV_DELETE,
-	})
+	p.queueEvent(fd, unix.EVFILT_WRITE, unix.EV_DELETE)
 }
 
 func (p *reactorPoller) dropPending(fd int) bool {
@@ -131,30 +123,25 @@ func (p *reactorPoller) cancelPendingPair(fd int, delFilter, addFilter int16) bo
 	return false
 }
 
+func (p *reactorPoller) transition(fd int, prev, want, other reactorArmState, otherFilter, wantFilter int16) {
+	if prev == want {
+		return
+	}
+	if prev == other && p.cancelPendingPair(fd, wantFilter, otherFilter) {
+		return
+	}
+	if prev == other {
+		p.queueEvent(fd, otherFilter, unix.EV_DELETE)
+	}
+	p.queueEvent(fd, wantFilter, unix.EV_ADD|unix.EV_ENABLE)
+}
+
 func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
-	if prev == reactorArmWrite {
-		return
-	}
-	if prev == reactorArmRead && p.cancelPendingPair(fd, unix.EVFILT_WRITE, unix.EVFILT_READ) {
-		return
-	}
-	if prev == reactorArmRead {
-		p.queueDeleteRead(fd)
-	}
-	p.queueWrite(fd)
+	p.transition(fd, prev, reactorArmWrite, reactorArmRead, unix.EVFILT_READ, unix.EVFILT_WRITE)
 }
 
 func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
-	if prev == reactorArmRead {
-		return
-	}
-	if prev == reactorArmWrite && p.cancelPendingPair(fd, unix.EVFILT_READ, unix.EVFILT_WRITE) {
-		return
-	}
-	if prev == reactorArmWrite {
-		p.queueDeleteWrite(fd)
-	}
-	p.queueRead(fd)
+	p.transition(fd, prev, reactorArmRead, reactorArmWrite, unix.EVFILT_WRITE, unix.EVFILT_READ)
 }
 
 func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {

@@ -142,12 +142,7 @@ func (s *session) push() error  { return s.flush() }
 // uses the flag's atomic Take operation, so a racing request is either consumed
 // by this call or remains armed for the next checkpoint and can never disappear
 // in a load-then-reset window.
-func (s *session) cancel() {
-	s.cancelMu.Lock()
-	defer s.cancelMu.Unlock()
-	if !s.cancelActive {
-		return
-	}
+func (s *session) signalCancelLocked() {
 	s.queryCancel.Cancel()
 	if s.cancelBackend != nil {
 		s.cancelBackend()
@@ -157,6 +152,15 @@ func (s *session) cancel() {
 	}
 }
 
+func (s *session) cancel() {
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if !s.cancelActive {
+		return
+	}
+	s.signalCancelLocked()
+}
+
 // shutdownCancel is stronger than a protocol CancelRequest: Close must also
 // stop a command whose bytes were already read but whose cancellation window
 // has not opened yet. Latching cancelShutdown makes a future beginCancelable
@@ -164,13 +168,7 @@ func (s *session) cancel() {
 func (s *session) shutdownCancel() {
 	s.cancelMu.Lock()
 	s.cancelShutdown = true
-	s.queryCancel.Cancel()
-	if s.cancelBackend != nil {
-		s.cancelBackend()
-	}
-	if s.directCancel != nil {
-		s.directCancel()
-	}
+	s.signalCancelLocked()
 	s.cancelMu.Unlock()
 }
 
@@ -224,13 +222,7 @@ func (s *session) triggerStatementTimeout() {
 	} else {
 		s.statementTimedOut = true
 	}
-	s.queryCancel.Cancel()
-	if s.cancelBackend != nil {
-		s.cancelBackend()
-	}
-	if s.directCancel != nil {
-		s.directCancel()
-	}
+	s.signalCancelLocked()
 }
 
 func (s *session) wasStatementTimeout() bool {

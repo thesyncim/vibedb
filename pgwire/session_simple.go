@@ -397,32 +397,53 @@ func (s *session) shapeError(err error) error {
 	return err
 }
 
+var runtimeStaticTags = [...]string{
+	sqlast.KindCreateTable:             "CREATE TABLE",
+	sqlast.KindCreateIndex:             "CREATE INDEX",
+	sqlast.KindAlterTable:              "ALTER TABLE",
+	sqlast.KindDropTable:               "DROP TABLE",
+	sqlast.KindTruncate:                "TRUNCATE TABLE",
+	sqlast.KindDropIndex:               "DROP INDEX",
+	sqlast.KindRefreshMaterializedView: "REFRESH MATERIALIZED VIEW",
+	sqlast.KindAnalyze:                 "ANALYZE",
+	sqlast.KindCreateRole:              "CREATE ROLE",
+	sqlast.KindAlterRole:               "ALTER ROLE",
+	sqlast.KindDropRole:                "DROP ROLE",
+	sqlast.KindGrant:                   "GRANT",
+	sqlast.KindRevoke:                  "REVOKE",
+	sqlast.KindSetRole:                 "SET",
+	sqlast.KindResetRole:               "RESET",
+	sqlast.KindCreateSequence:          "CREATE SEQUENCE",
+	sqlast.KindAlterSequence:           "ALTER SEQUENCE",
+	sqlast.KindDropSequence:            "DROP SEQUENCE",
+	sqlast.KindCreateExtension:         "CREATE EXTENSION",
+	sqlast.KindDropExtension:           "DROP EXTENSION",
+	sqlast.KindCreateProcedure:         "CREATE PROCEDURE",
+	sqlast.KindDropProcedure:           "DROP PROCEDURE",
+	sqlast.KindCreatePropertyGraph:     "CREATE PROPERTY GRAPH",
+	sqlast.KindDropPropertyGraph:       "DROP PROPERTY GRAPH",
+	sqlast.KindDo:                      "DO",
+	sqlast.KindCloseCursor:             "CLOSE CURSOR",
+	sqlast.KindCall:                    "CALL",
+	sqlast.KindCreateFunction:          "CREATE FUNCTION",
+	sqlast.KindDropFunction:            "DROP FUNCTION",
+	sqlast.KindCreateTrigger:           "CREATE TRIGGER",
+	sqlast.KindDropTrigger:             "DROP TRIGGER",
+	sqlast.KindComment:                 "COMMENT",
+}
+
 func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src string) []byte {
 	switch kind {
 	case sqlast.KindInsert:
-		dst = append(dst, "INSERT 0 "...)
-		return strconv.AppendInt(dst, rows, 10)
+		return strconv.AppendInt(append(dst, "INSERT 0 "...), rows, 10)
 	case sqlast.KindUpdate:
-		dst = append(dst, "UPDATE "...)
-		return strconv.AppendInt(dst, rows, 10)
+		return strconv.AppendInt(append(dst, "UPDATE "...), rows, 10)
 	case sqlast.KindDelete:
-		dst = append(dst, "DELETE "...)
-		return strconv.AppendInt(dst, rows, 10)
+		return strconv.AppendInt(append(dst, "DELETE "...), rows, 10)
 	case sqlast.KindMerge:
-		dst = append(dst, "MERGE "...)
-		return strconv.AppendInt(dst, rows, 10)
-	case sqlast.KindCreateTable:
-		return append(dst, "CREATE TABLE"...)
-	case sqlast.KindCreateIndex:
-		return append(dst, "CREATE INDEX"...)
-	case sqlast.KindAlterTable:
-		return append(dst, "ALTER TABLE"...)
-	case sqlast.KindDropTable:
-		return append(dst, "DROP TABLE"...)
-	case sqlast.KindTruncate:
-		return append(dst, "TRUNCATE TABLE"...)
-	case sqlast.KindDropIndex:
-		return append(dst, "DROP INDEX"...)
+		return strconv.AppendInt(append(dst, "MERGE "...), rows, 10)
+	case sqlast.KindFetch:
+		return strconv.AppendInt(append(dst, "FETCH "...), rows, 10)
 	case sqlast.KindCreateView:
 		if isMaterializedViewSQL(src) {
 			return append(dst, "CREATE MATERIALIZED VIEW"...)
@@ -433,72 +454,10 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 			return append(dst, "DROP MATERIALIZED VIEW"...)
 		}
 		return append(dst, "DROP VIEW"...)
-	case sqlast.KindRefreshMaterializedView:
-		return append(dst, "REFRESH MATERIALIZED VIEW"...)
-	case sqlast.KindAnalyze:
-		return append(dst, "ANALYZE"...)
-	case sqlast.KindCreateRole:
-		return append(dst, "CREATE ROLE"...)
-	case sqlast.KindAlterRole:
-		return append(dst, "ALTER ROLE"...)
 	case sqlast.KindAlterSetting:
 		return append(dst, alterSettingTag(src)...)
-	case sqlast.KindDropRole:
-		return append(dst, "DROP ROLE"...)
-	case sqlast.KindGrant:
-		return append(dst, "GRANT"...)
-	case sqlast.KindRevoke:
-		return append(dst, "REVOKE"...)
-	case sqlast.KindSetRole:
-		return append(dst, "SET"...)
-	case sqlast.KindResetRole:
-		return append(dst, "RESET"...)
-	case sqlast.KindCreateSequence:
-		return append(dst, "CREATE SEQUENCE"...)
-	case sqlast.KindAlterSequence:
-		return append(dst, "ALTER SEQUENCE"...)
-	case sqlast.KindDropSequence:
-		return append(dst, "DROP SEQUENCE"...)
-	case sqlast.KindCreateExtension:
-		return append(dst, "CREATE EXTENSION"...)
-	case sqlast.KindDropExtension:
-		return append(dst, "DROP EXTENSION"...)
-	case sqlast.KindCreateProcedure:
-		return append(dst, "CREATE PROCEDURE"...)
-	case sqlast.KindDropProcedure:
-		return append(dst, "DROP PROCEDURE"...)
-	case sqlast.KindCreatePropertyGraph:
-		return append(dst, "CREATE PROPERTY GRAPH"...)
-	case sqlast.KindDropPropertyGraph:
-		return append(dst, "DROP PROPERTY GRAPH"...)
-	case sqlast.KindDo:
-		return append(dst, "DO"...)
-	case sqlast.KindFetch:
-		return strconv.AppendInt(append(dst, "FETCH "...), rows, 10)
 	case sqlast.KindMove:
 		return strconv.AppendInt(append(dst, "MOVE "...), rows, 10)
-	case sqlast.KindDeclareCursor:
-		return append(dst, "DECLARE CURSOR"...)
-	case sqlast.KindCloseCursor:
-		return append(dst, "CLOSE CURSOR"...)
-	case sqlast.KindPrepare:
-		return append(dst, "PREPARE"...)
-	case sqlast.KindExecute:
-		return append(dst, "EXECUTE"...)
-	case sqlast.KindDeallocate:
-		return append(dst, "DEALLOCATE"...)
-	case sqlast.KindCall:
-		return append(dst, "CALL"...)
-	case sqlast.KindCreateFunction:
-		return append(dst, "CREATE FUNCTION"...)
-	case sqlast.KindDropFunction:
-		return append(dst, "DROP FUNCTION"...)
-	case sqlast.KindCreateTrigger:
-		return append(dst, "CREATE TRIGGER"...)
-	case sqlast.KindDropTrigger:
-		return append(dst, "DROP TRIGGER"...)
-	case sqlast.KindComment:
-		return append(dst, "COMMENT"...)
 	case sqlast.KindAlterOwner:
 		if isMaterializedViewAlterSQL(src) {
 			return append(dst, "ALTER MATERIALIZED VIEW"...)
@@ -507,9 +466,13 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 			return append(dst, "ALTER VIEW"...)
 		}
 		return append(dst, "ALTER FUNCTION"...)
-	default:
-		return append(dst, kind.String()...)
 	}
+	if int(kind) < len(runtimeStaticTags) {
+		if tag := runtimeStaticTags[kind]; tag != "" {
+			return append(dst, tag...)
+		}
+	}
+	return append(dst, kind.String()...)
 }
 
 func isSessionControlSQLWord(word string) bool {

@@ -125,6 +125,19 @@ func isNullAt(nulls []byte, row int) bool {
 	return len(nulls) != 0 && (nulls[row>>3]>>(uint(row)&7))&1 != 0
 }
 
+func blitPutInt64(out []byte, pos int, bits uint64) {
+	d := out[pos : pos+12]
+	binary.BigEndian.PutUint32(d[0:4], 8)
+	binary.BigEndian.PutUint64(d[4:12], bits)
+}
+
+func blitPutUUID(out []byte, pos int, src []byte) {
+	d := out[pos : pos+20]
+	binary.BigEndian.PutUint32(d[0:4], 16)
+	binary.LittleEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(src[0:8]))
+	binary.LittleEndian.PutUint64(d[12:20], binary.LittleEndian.Uint64(src[8:16]))
+}
+
 // BlitBinaryDataRowsInto appends nRows PostgreSQL binary DataRow messages
 // (formatCode=1) built directly from columnar stripes without strconv or
 // intermediate query.Cell boxing.
@@ -225,27 +238,21 @@ func BlitBinaryDataRowsInto(dst []byte, cols []BlitColumn, nRows int) ([]byte, e
 					src := col.Raw
 					_ = src[nRows*8-1]
 					for r := range nRows {
-						d := out[pos : pos+12]
-						binary.BigEndian.PutUint32(d[0:4], 8)
-						binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(src[r*8:r*8+8]))
+						blitPutInt64(out, pos, binary.LittleEndian.Uint64(src[r*8:r*8+8]))
 						pos += rowStride
 					}
 				} else if col.Kind == BlitInt64 {
 					vals := col.Int64
 					_ = vals[nRows-1]
 					for r := range nRows {
-						d := out[pos : pos+12]
-						binary.BigEndian.PutUint32(d[0:4], 8)
-						binary.BigEndian.PutUint64(d[4:12], uint64(vals[r]))
+						blitPutInt64(out, pos, uint64(vals[r]))
 						pos += rowStride
 					}
 				} else {
 					vals := col.Float64
 					_ = vals[nRows-1]
 					for r := range nRows {
-						d := out[pos : pos+12]
-						binary.BigEndian.PutUint32(d[0:4], 8)
-						binary.BigEndian.PutUint64(d[4:12], math.Float64bits(vals[r]))
+						blitPutInt64(out, pos, math.Float64bits(vals[r]))
 						pos += rowStride
 					}
 				}
@@ -255,11 +262,7 @@ func BlitBinaryDataRowsInto(dst []byte, cols []BlitColumn, nRows int) ([]byte, e
 				_ = src[nRows*16-1]
 				pos := colOff
 				for r := range nRows {
-					d := out[pos : pos+20]
-					s := src[r*16 : r*16+16]
-					binary.BigEndian.PutUint32(d[0:4], 16)
-					binary.LittleEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s[0:8]))
-					binary.LittleEndian.PutUint64(d[12:20], binary.LittleEndian.Uint64(s[8:16]))
+					blitPutUUID(out, pos, src[r*16:r*16+16])
 					pos += rowStride
 				}
 				colOff += 20
@@ -369,29 +372,21 @@ func BlitBinaryDataRowsInto(dst []byte, cols []BlitColumn, nRows int) ([]byte, e
 				}
 				pos += 8
 			case BlitInt64:
-				d := out[pos : pos+12]
-				binary.BigEndian.PutUint32(d[0:4], 8)
 				if col.Raw != nil {
-					binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(col.Raw[r*8:r*8+8]))
+					blitPutInt64(out, pos, binary.LittleEndian.Uint64(col.Raw[r*8:r*8+8]))
 				} else {
-					binary.BigEndian.PutUint64(d[4:12], uint64(col.Int64[r]))
+					blitPutInt64(out, pos, uint64(col.Int64[r]))
 				}
 				pos += 12
 			case BlitFloat64:
-				d := out[pos : pos+12]
-				binary.BigEndian.PutUint32(d[0:4], 8)
 				if col.Raw != nil {
-					binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(col.Raw[r*8:r*8+8]))
+					blitPutInt64(out, pos, binary.LittleEndian.Uint64(col.Raw[r*8:r*8+8]))
 				} else {
-					binary.BigEndian.PutUint64(d[4:12], math.Float64bits(col.Float64[r]))
+					blitPutInt64(out, pos, math.Float64bits(col.Float64[r]))
 				}
 				pos += 12
 			case BlitUUID:
-				d := out[pos : pos+20]
-				s := col.UUIDData[r*16 : r*16+16]
-				binary.BigEndian.PutUint32(d[0:4], 16)
-				binary.LittleEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s[0:8]))
-				binary.LittleEndian.PutUint64(d[12:20], binary.LittleEndian.Uint64(s[8:16]))
+				blitPutUUID(out, pos, col.UUIDData[r*16:r*16+16])
 				pos += 20
 			case BlitText:
 				lo, hi := col.TextOffsets[r], col.TextOffsets[r+1]

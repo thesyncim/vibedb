@@ -144,6 +144,22 @@ var wireOps = func() (ops [2][oidJSONB + 1]wireOp) {
 	return ops
 }()
 
+func (e *rowEncoder) setColOp(i int, oid, bpcharWidth int32, format int16) {
+	op := opUnknown
+	if uint32(oid) < uint32(len(wireOps[0])) {
+		op = wireOps[format][oid]
+	}
+	if op == opUnknown {
+		if array := newArrayEncoder(oid, format); array != nil {
+			op, e.cols[i].array = opArray, array
+		}
+	} else if op == opString && oid == oidBPChar && format == formatText && bpcharWidth > 0 {
+		op = opBPChar
+	}
+	e.cols[i].op = op
+	e.cols[i].bpcharWidth = bpcharWidth
+}
+
 func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.schema = cols
 	e.formats = formats
@@ -151,20 +167,7 @@ func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.directFrom = 0
 	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
 	for i := range cols {
-		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
-		op := opUnknown
-		if uint32(oid) < uint32(len(wireOps[0])) {
-			op = wireOps[format][oid]
-		}
-		if op == opUnknown {
-			if array := newArrayEncoder(oid, format); array != nil {
-				op, e.cols[i].array = opArray, array
-			}
-		} else if op == opString && oid == oidBPChar && format == formatText && cols[i].bpcharWidth > 0 {
-			op = opBPChar
-		}
-		e.cols[i].op = op
-		e.cols[i].bpcharWidth = cols[i].bpcharWidth
+		e.setColOp(i, cols[i].typ.oid, cols[i].bpcharWidth, formatFor(formats, i)&1)
 	}
 	e.largest, e.last = 0, false
 }
@@ -187,20 +190,7 @@ func (e *rowEncoder) resetDirect(cols []DirectColumn, formats []int16) {
 	e.directFrom = 0
 	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
 	for i := range cols {
-		oid, format := cols[i].OID, formatFor(formats, i)&1
-		op := opUnknown
-		if uint32(oid) < uint32(len(wireOps[0])) {
-			op = wireOps[format][oid]
-		}
-		if op == opUnknown {
-			if array := newArrayEncoder(oid, format); array != nil {
-				op, e.cols[i].array = opArray, array
-			}
-		} else if op == opString && oid == oidBPChar && format == formatText && cols[i].BPCharWidth > 0 {
-			op = opBPChar
-		}
-		e.cols[i].op = op
-		e.cols[i].bpcharWidth = cols[i].BPCharWidth
+		e.setColOp(i, cols[i].OID, cols[i].BPCharWidth, formatFor(formats, i)&1)
 	}
 	e.largest, e.last = 0, false
 }

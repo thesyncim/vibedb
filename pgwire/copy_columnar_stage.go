@@ -307,14 +307,8 @@ func (s *CopyColumnarStage) Feed(chunk []byte, onBatch func(cols []CopyColumnSla
 // records and flushing any partial trailing batch.
 func (s *CopyColumnarStage) Finish(onBatch func(cols []CopyColumnSlab, rows int) error) error {
 	if s.opts.Format == CopyStageBinary {
-		if !s.headerDone {
-			return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary header")
-		}
-		if !s.eofSeen {
-			return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary data (missing end-of-data trailer)")
-		}
-		if len(s.pending) != 0 {
-			return newError(sqlstateCopyDataException, "truncated tuple in COPY binary data")
+		if err := parseCopyBinaryTrailer(s.pending, s.headerDone, s.eofSeen); err != nil {
+			return err
 		}
 	} else if !s.eofSeen && len(s.pending) > 0 {
 		s.pending = append(s.pending, '\n')
@@ -477,6 +471,11 @@ func (s *CopyColumnarStage) storeUnescapedScalar(colIdx, row int, raw []byte, ar
 	return 0
 }
 
+func (s *CopyColumnarStage) failData(msg string) error {
+	s.pending = s.pending[:0]
+	return newError(sqlstateCopyDataException, msg)
+}
+
 func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
 	buf, usingPending := s.prepareChunkBuf(chunk)
 	delim := s.opts.Delimiter
@@ -555,8 +554,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 				}
 				if buf[pos+1] == '\n' || (buf[pos+1] == '\r' && buf[pos+2] == '\n') {
 					s.lineNum++
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
+					return s.failData("invalid TEXT line: trailing backslash at end of line")
 				}
 				hasBackslash = true
 				skip := pos + 2
@@ -583,14 +581,12 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 				}
 				s.lineNum++
 				if colIdx != numCols-1 {
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, fmt.Sprintf("missing or extra data for columns at line %d: got %d, expected %d", s.lineNum, colIdx+1, numCols))
+					return s.failData(fmt.Sprintf("missing or extra data for columns at line %d: got %d, expected %d", s.lineNum, colIdx+1, numCols))
 				}
 			} else {
 				if colIdx >= numCols {
 					s.lineNum++
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+					return s.failData(fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
 				}
 				fieldEnd = pos
 			}

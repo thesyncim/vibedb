@@ -90,17 +90,33 @@ func (s *session) peekBinaryWireMagic() (bool, error) {
 	return true, nil
 }
 
-func (s *session) writeBinaryHandshakeErr(status byte, msg string) {
-	if len(msg) > 1024 {
-		msg = msg[:1024]
+func (s *session) writeBinaryStatusErr(status byte, msg string, lenBytes int) error {
+	maxMsg := 1024
+	if lenBytes == 4 {
+		maxMsg = 4096
 	}
-	var buf [3]byte
-	buf[0] = status
-	binary.BigEndian.PutUint16(buf[1:3], uint16(len(msg)))
-	_, _ = s.conn.Write(buf[:])
+	if len(msg) > maxMsg {
+		msg = msg[:maxMsg]
+	}
+	var hdr [5]byte
+	hdr[0] = status
+	if lenBytes == 2 {
+		binary.BigEndian.PutUint16(hdr[1:3], uint16(len(msg)))
+	} else {
+		binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
+	}
+	if _, err := s.conn.Write(hdr[:1+lenBytes]); err != nil {
+		return err
+	}
 	if len(msg) > 0 {
-		_, _ = io.WriteString(s.conn, msg)
+		_, err := io.WriteString(s.conn, msg)
+		return err
 	}
+	return nil
+}
+
+func (s *session) writeBinaryHandshakeErr(status byte, msg string) {
+	_ = s.writeBinaryStatusErr(status, msg, 2)
 }
 
 func (s *session) readBinaryName(dst *[binMaxNameBytes]byte, allowEmpty bool, errMsg string) (int, error) {
@@ -187,20 +203,7 @@ func (s *session) binaryLoop() error {
 }
 
 func (s *session) writeBinaryError(status byte, msg string) error {
-	if len(msg) > 4096 {
-		msg = msg[:4096]
-	}
-	var hdr [5]byte
-	hdr[0] = status
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
-	if _, err := s.conn.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(msg) > 0 {
-		_, err := io.WriteString(s.conn, msg)
-		return err
-	}
-	return nil
+	return s.writeBinaryStatusErr(status, msg, 4)
 }
 
 func (s *session) runOneBinaryTurn() bool {

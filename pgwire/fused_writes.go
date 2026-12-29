@@ -301,6 +301,22 @@ func (s *session) execSimpleFastInsert(
 	return rows, execStart, handled, err
 }
 
+func (s *session) runShapedWriteInline(text string, end int) (int, bool, bool) {
+	stmt := s.shaped(text)
+	if stmt == nil {
+		return 0, false, true
+	}
+	handled, err := s.execShapedWrite(stmt, text, true)
+	if !handled {
+		return 0, false, true
+	}
+	if err != nil {
+		s.endErr = err
+		return end, true, false
+	}
+	return end, true, s.w.err == nil
+}
+
 // trySimpleDMLInline executes a single literal autocommit INSERT (or
 // multi-row INSERT via simpleMultiInsertFastExecutor), or a cached shaped
 // INSERT/UPDATE/DELETE (including string parameters and composite PKs),
@@ -373,39 +389,14 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 		if !hasShapeCache {
 			return 0, false, true
 		}
-		stmt := s.shaped(text)
-		if stmt == nil {
-			return 0, false, true
-		}
-		handled, err := s.execShapedWrite(stmt, text, true)
-		if !handled {
-			return 0, false, true
-		}
-		if err != nil {
-			s.endErr = err
-			return end, true, false
-		}
-		return end, true, s.w.err == nil
+		return s.runShapedWriteInline(text, end)
 	}
 	if (lead != 'u' && lead != 'd') || s.simpleCacheLen() == 0 {
 		return 0, false, true
 	}
-	text := byteview.String(raw[:last])
-	stmt := s.shaped(text)
-	if stmt == nil {
-		return 0, false, true
-	}
 	s.beginCancelable()
 	defer s.endCancelable()
-	handled, err := s.execShapedWrite(stmt, text, true)
-	if !handled {
-		return 0, false, true
-	}
-	if err != nil {
-		s.endErr = err
-		return end, true, false
-	}
-	return end, true, s.w.err == nil
+	return s.runShapedWriteInline(byteview.String(raw[:last]), end)
 }
 
 // tryFusedWritesInline runs the writes at the start of data, which has come

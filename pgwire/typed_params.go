@@ -2,12 +2,14 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibeexpr/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // PostgreSQL binary wire constants for numeric and temporal scalar parameters.
@@ -31,8 +33,6 @@ const (
 	// PostgreSQL's 2000-01-01 00:00:00 UTC epoch, in microseconds.
 	minISOTimestampMicros int64 = -63_082_281_600_000_000
 	maxISOTimestampMicros int64 = 252_455_615_999_999_999
-
-	hexLower = "0123456789abcdef"
 )
 
 // paramDecodeReserve computes an allocation-free upper bound on the bytes
@@ -238,7 +238,8 @@ func appendDecodedBinaryNumeric(dst, raw []byte) ([]byte, error) {
 			if k < count {
 				d = digitAt(k)
 			}
-			dst = appendBase10000Padded(dst, d)
+			group := format4Digits(d)
+			dst = append(dst, group[:]...)
 		}
 	}
 
@@ -261,11 +262,11 @@ func appendDecodedBinaryNumeric(dst, raw []byte) ([]byte, error) {
 }
 
 func format4Digits(d uint16) [4]byte {
+	hi := (d / 100) * 2
+	lo := (d % 100) * 2
 	return [4]byte{
-		byte('0' + (d/1000)%10),
-		byte('0' + (d/100)%10),
-		byte('0' + (d/10)%10),
-		byte('0' + d%10),
+		fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1],
+		fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1],
 	}
 }
 
@@ -281,11 +282,6 @@ func appendBase10000Leading(dst []byte, d uint16) []byte {
 	default:
 		return append(dst, group[3])
 	}
-}
-
-func appendBase10000Padded(dst []byte, d uint16) []byte {
-	group := format4Digits(d)
-	return append(dst, group[:]...)
 }
 
 func storeDecodedText(slot *boundValueSlot, decodeStore *[]byte, decoded []byte, start int) *string {
@@ -584,10 +580,7 @@ func bindTextUUID(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, e
 // pgwire/typed_results.go's appendByteaCell decoder.
 func bindBinaryBytea(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
 	start := len(*decodeStore)
-	decoded := append(*decodeStore, '\\', 'x')
-	for _, b := range raw {
-		decoded = append(decoded, hexLower[b>>4], hexLower[b&0x0f])
-	}
+	decoded := hex.AppendEncode(append(*decodeStore, '\\', 'x'), raw)
 	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
@@ -644,77 +637,20 @@ func bindTextByteaHex(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (an
 
 func bindTextByteaEscape(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
 	start := len(*decodeStore)
-	decoded := append(*decodeStore, '\\', 'x')
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b != '\\' {
-			decoded = append(decoded, hexLower[b>>4], hexLower[b&0x0f])
-			i++
-			continue
-		}
-		if i+1 >= len(raw) {
-			return nil, newError(sqlstateInvalidTextRepresentation,
-				"invalid input syntax for type bytea")
-		}
-		if raw[i+1] == '\\' {
-			decoded = append(decoded, hexLower['\\'>>4], hexLower['\\'&0x0f])
-			i += 2
-			continue
-		}
-		if i+3 >= len(raw) ||
-			raw[i+1] < '0' || raw[i+1] > '3' ||
-			raw[i+2] < '0' || raw[i+2] > '7' ||
-			raw[i+3] < '0' || raw[i+3] > '7' {
-			return nil, newError(sqlstateInvalidTextRepresentation,
-				"invalid input syntax for type bytea")
-		}
-		val := (raw[i+1]-'0')<<6 | (raw[i+2]-'0')<<3 | (raw[i+3] - '0')
-		decoded = append(decoded, hexLower[val>>4], hexLower[val&0x0f])
-		i += 4
+	decoded, err := pginput.AppendByteaHex(*decodeStore, byteview.String(raw))
+	if err != nil {
+		return nil, newError(sqlstateInvalidTextRepresentation,
+			"invalid input syntax for type bytea")
 	}
 	return storeDecodedText(slot, decodeStore, decoded, start), nil
 }
 
-func append2Digits(dst []byte, v int) []byte {
-	return append(dst, byte('0'+v/10), byte('0'+v%10))
-}
-
-func append4Digits(dst []byte, v int) []byte {
-	group := format4Digits(uint16(v))
-	return append(dst, group[:]...)
-}
-
 func appendISODate(dst []byte, year, month, day int) []byte {
-	dst = append4Digits(dst, year)
-	dst = append(dst, '-')
-	dst = append2Digits(dst, month)
-	dst = append(dst, '-')
-	dst = append2Digits(dst, day)
-	return dst
+	return pginput.AppendDate(dst, pginput.Date{Year: year, Month: month, Day: day})
 }
 
 func appendISOTime(dst []byte, hour, minute, second, micros int) []byte {
-	dst = append2Digits(dst, hour)
-	dst = append(dst, ':')
-	dst = append2Digits(dst, minute)
-	dst = append(dst, ':')
-	dst = append2Digits(dst, second)
-	if micros > 0 {
-		dst = append(dst, '.')
-		var frac [6]byte
-		frac[0] = byte('0' + (micros/100000)%10)
-		frac[1] = byte('0' + (micros/10000)%10)
-		frac[2] = byte('0' + (micros/1000)%10)
-		frac[3] = byte('0' + (micros/100)%10)
-		frac[4] = byte('0' + (micros/10)%10)
-		frac[5] = byte('0' + micros%10)
-		end := 6
-		for end > 0 && frac[end-1] == '0' {
-			end--
-		}
-		dst = append(dst, frac[:end]...)
-	}
-	return dst
+	return pginput.AppendTime(dst, (int64(hour)*3600+int64(minute)*60+int64(second))*1_000_000+int64(micros), 0, false)
 }
 
 func parseISODateStrict(s []byte) (year, month, day int, ok bool) {
