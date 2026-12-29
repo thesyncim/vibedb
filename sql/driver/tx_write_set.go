@@ -431,15 +431,7 @@ func (w *txWriteSet) reset(allocate bool) {
 func (w *txWriteSet) clear() {
 	// A spilled set's file regions stay allocated until the transaction
 	// ends; the next writes start a fresh heap set.
-	w.spill, w.delta, w.unique, w.listed = nil, 0, nil, 0
-	clear(w.entries)
-	w.entries = w.entries[:0]
-	w.keySpans = w.keySpans[:0]
-	w.keyArena = w.keyArena[:0]
-	if w.index != nil {
-		w.index.Reset()
-	}
-	w.releaseOversized()
+	w.reset(true)
 }
 
 // errSpilledWriteSetClone reports DDL inside a savepoint after a table's

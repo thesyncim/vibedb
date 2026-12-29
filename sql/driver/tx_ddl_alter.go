@@ -69,16 +69,10 @@ func (t *tx) stageAlterTable(
 		return nil, errTriggerDependency
 	}
 	// Ensure table is materialized into t.tables before mutating.
-	if err := t.prepareSavepointsForDDL(); err != nil {
-		return nil, err
-	}
-	state, err := t.ensureShadowTableMaterializedLocked(ctx, definition.Table)
+	state, nextTable, err := t.prepareDDLTableChangeLocked(ctx, definition.Table)
 	if err != nil {
 		return nil, err
 	}
-	t.recordBaseTableLocked(definition.Table)
-
-	nextTable := state.incarnation.cloneShadow()
 	op := alterTableOp{
 		tx:        t,
 		ctx:       ctx,
@@ -421,10 +415,7 @@ func (op *alterTableOp) renameTable() (bool, error) {
 	}
 	ddl := op.tx.ensureDDLState()
 	op.tx.recordBaseTableLocked(op.def.NewName)
-	info, hasInfo := ddl.tableInfo(op.def.Table)
-	if !hasInfo {
-		info = txShadowTableMeta{originName: op.def.Table}
-	}
+	info := ddl.tableInfoOrOrigin(op.def.Table)
 	info.altered = true
 	if info.renamedFrom == "" {
 		info.renamedFrom = op.def.Table
@@ -484,10 +475,7 @@ func (op *alterTableOp) finalize() error {
 
 	// Apply validated mutations into tx shadow state.
 	ddl := op.tx.ensureDDLState()
-	op.state.incarnation = op.nextTable
-	op.state.schema = op.nextTable.schema
-	op.state.uniqueIndexes = cloneUniqueIndexMeta(op.nextMeta.Indexes)
-	op.state.limits = nextLimits
+	op.tx.applyDDLTableChange(op.def.Table, op.state, op.nextTable, nextLimits)
 
 	if err := op.tx.applyResolvedMutations(op.state, op.rowRewrites); err != nil {
 		return err
@@ -519,8 +507,6 @@ func (op *alterTableOp) finalize() error {
 			ddl.seqs.getOrAdd(seqName).shadow = &renamed
 		}
 	}
-	ddl.markTableAltered(op.def.Table)
-	ddl.opCount++
 	return nil
 }
 

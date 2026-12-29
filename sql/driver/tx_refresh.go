@@ -92,17 +92,9 @@ func (t *tx) refreshStatementCutMode(
 	if db.layoutEpoch.Load() != t.layoutEpoch {
 		for i := range viewDependencies {
 			dependency := &viewDependencies[i]
-			if t.ddl != nil && t.ddl.viewChanged(dependency.name) {
-				if t.views.get(dependency.name) != dependency.meta {
-					return fail(&viewDependencyError{
-						name: dependency.name, pos: dependency.pos,
-						transaction: true,
-					})
-				}
-				continue
-			}
+			changed := t.ddl != nil && t.ddl.viewChanged(dependency.name)
 			if t.views.get(dependency.name) != dependency.meta ||
-				db.catalog.Views.get(dependency.name) != dependency.meta {
+				(!changed && db.catalog.Views.get(dependency.name) != dependency.meta) {
 				return fail(&viewDependencyError{
 					name: dependency.name, pos: dependency.pos,
 					transaction: true,
@@ -162,11 +154,7 @@ func (t *tx) refreshStatementCutMode(
 			// The statement parser can recycle its identifier arena on the
 			// next Exec. Retain the immutable catalog key for this transaction.
 			name = layout.name
-			state = t.conn.borrowTable(name)
-			if state == nil {
-				state = new(txTable)
-			}
-			state.reset(name, layout, !t.readOnly)
+			state = t.acquireTableShell(name, layout, !t.readOnly)
 			// Closed snapshot shells carry no logical read cut. Install only
 			// the lease obtained for this statement.
 			if state.refreshSnapshot == nil {
@@ -176,9 +164,6 @@ func (t *tx) refreshStatementCutMode(
 				state.snapshot = nil
 				state.refreshSnapshot = nil
 				state.idleSnapshot = nil
-			}
-			if !t.readOnly {
-				state.conflicts = &layout.incarnation.conflicts
 			}
 			t.refreshStaged.put(name, state)
 		}
@@ -291,17 +276,7 @@ func (t *tx) refreshStatementCutMode(
 			closeErr = errors.Join(closeErr, err)
 		}
 		state.readAck = durable.WriteAck{}
-		if state.refreshSnapshot == nil {
-			t.refreshStates[i] = nil
-			continue
-		}
-		if err := state.refreshSnapshot.Close(); err != nil {
-			if closeErr == nil {
-				closeErr = err
-			} else {
-				closeErr = errors.Join(closeErr, err)
-			}
-		}
+		closeErr = closeRefreshSnapshot(state, closeErr)
 		t.refreshStates[i] = nil
 	}
 	t.refreshStates = t.refreshStates[:0]
@@ -317,19 +292,24 @@ func (t *tx) closeRefreshSnapshots() error {
 		}
 		state.refreshCaptured = false
 		state.refreshLivePoint = false
-		if state.refreshSnapshot != nil {
-			if err := state.refreshSnapshot.Close(); err != nil {
-				if closeErr == nil {
-					closeErr = err
-				} else {
-					closeErr = errors.Join(closeErr, err)
-				}
-			}
-		}
+		closeErr = closeRefreshSnapshot(state, closeErr)
 		t.refreshStates[i] = nil
 	}
 	t.refreshStates = t.refreshStates[:0]
 	t.refreshStaged.reset()
+	return closeErr
+}
+
+func closeRefreshSnapshot(state *txTable, closeErr error) error {
+	if state.refreshSnapshot == nil {
+		return closeErr
+	}
+	if err := state.refreshSnapshot.Close(); err != nil {
+		if closeErr == nil {
+			return err
+		}
+		return errors.Join(closeErr, err)
+	}
 	return closeErr
 }
 

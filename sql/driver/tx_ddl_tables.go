@@ -46,10 +46,7 @@ func (t *tx) execDDLStatement(
 	if err := t.conn.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
-	if t.refusesWrites() {
-		return nil, ErrReadOnlyTransaction
-	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := t.checkWritableDDL(ctx); err != nil {
 		return nil, err
 	}
 	switch statement.Kind() {
@@ -198,10 +195,8 @@ func (t *tx) stageCreateTable(
 	if err := t.prepareSavepointsForDDL(); err != nil {
 		return nil, err
 	}
-	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(definition.Name)
 
-	t.ensureTables()
 	state := &txTable{
 		name:          definition.Name,
 		incarnation:   candidate,
@@ -212,16 +207,10 @@ func (t *tx) stageCreateTable(
 		uniqueIndexes: cloneUniqueIndexMeta(meta.Indexes),
 		limits:        limits,
 	}
-	state.overlaySource = query.NewFileOverlaySource(state)
-	t.tables.set(definition.Name, state)
-	t.attachTableToSavepoints(state)
-
-	ddl.unmarkTableDropped(definition.Name)
-	ddl.setTableInfo(definition.Name, txShadowTableMeta{originName: ""})
+	t.installNewShadowTable(definition.Name, state)
 	for i := range createdSeqs {
 		t.createSequenceLocked(createdSeqs[i].name, createdSeqs[i].state)
 	}
-	ddl.opCount++
 	return result{}, nil
 }
 

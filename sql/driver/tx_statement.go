@@ -327,9 +327,7 @@ func (t *tx) execMutationOver(
 			return nil, err
 		}
 	}
-	switch statement.Kind() {
-	case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
-		query.DDLTruncate, query.DDLDropIndex:
+	if isTxDDLKind(statement.Kind()) {
 		return t.execDDLStatement(ctx, statement)
 	}
 	// Object-kind and prepared view-rebind errors are more specific than a
@@ -422,41 +420,8 @@ func (t *tx) execMutationOver(
 	}
 
 	staged := m.staged
-	limit := limits.MaxBatchDocuments
-	distinct := state.highWaterKeys
-	if distinct < state.writes.count() {
-		distinct = state.writes.count()
-	}
-	for _, mutation := range staged {
-		if _, present := state.writes.get(mutation.key); !present {
-			distinct++
-		}
-	}
-	if distinct > limit {
-		return nil, fmt.Errorf(
-			"%w: statement would bring table %q to %d distinct keys, limit %d: %w",
-			ErrTransactionTooLarge, tableName, distinct, limit, durable.ErrBatchTooLarge)
-	}
-	stagedBytes := state.highWaterBytes
-	if stagedBytes < state.stagedBytes {
-		stagedBytes = state.stagedBytes
-	}
-	probeBytes := state.stagedBytes
-	for _, mutation := range staged {
-		if previous, ok := state.writes.get(mutation.key); ok {
-			probeBytes -= len(mutation.key) + len(previous.document())
-		}
-		probeBytes += len(mutation.key) + len(mutation.document)
-		if probeBytes > stagedBytes {
-			stagedBytes = probeBytes
-		}
-		if stagedBytes > limits.MaxBatchBytes {
-			return nil, fmt.Errorf(
-				"%w: statement would stage %d key/document bytes for table %q, limit %d: %w",
-				ErrTransactionTooLarge, stagedBytes, tableName,
-				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-			)
-		}
+	if err := t.admitStagedMutations(tableName, state, staged); err != nil {
+		return nil, err
 	}
 	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
 		return nil, err
@@ -476,12 +441,8 @@ func (t *tx) execMutationOver(
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 	}
 	if applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, prepared); err != nil {
+		if err := t.publishStaged(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
-		} else if !handled {
-			if err := t.applyResolvedMutations(state, staged); err != nil {
-				return nil, err
-			}
 		}
 
 		if after {
@@ -547,15 +508,20 @@ func (t *tx) execMutationOver(
 		return nil, err
 	}
 	if !applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, prepared); err != nil {
+		if err := t.publishStaged(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
-		} else if !handled {
-			if err := t.applyResolvedMutations(state, staged); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return result{affected: int64(len(staged))}, nil
+}
+
+func (t *tx) publishStaged(ctx context.Context, tableName string, state *txTable, staged []stagedTxMutation, prepared *stmt) error {
+	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, prepared); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	return t.applyResolvedMutations(state, staged)
 }
 
 func (t *tx) consumePrimaryMutationGuard(relation string, selected []string) error {

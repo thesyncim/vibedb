@@ -8,40 +8,39 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+func (t *tx) resolveKeyExistence(state *txTable, key string) (bool, error) {
+	if entry, present := state.writes.get(key); present {
+		return entry.existed, nil
+	}
+	t.trackSerializablePointRead(state, key)
+	if state.truncated {
+		return false, nil
+	}
+	if state.livePointCut {
+		return state.incarnation.collection.ContainsKey(byteview.Bytes(key))
+	}
+	if state.snapshot == nil {
+		return false, nil
+	}
+	if state.incarnation.isColumnar() {
+		return hasColumnarKeyInSnapshot(state.snapshot, byteview.Bytes(key))
+	}
+	raw, found, err := state.snapshot.AppendRaw(
+		state.existenceScratch[:0], byteview.Bytes(key),
+	)
+	state.existenceScratch = raw[:0]
+	return found, err
+}
+
 func (t *tx) stage(state *txTable, key string, document []byte, remove bool) error {
 	if state.copySlab != nil {
 		if err := state.materializeCopyBulkSlab(); err != nil {
 			return err
 		}
 	}
-	existed := false
-	if entry, present := state.writes.get(key); present {
-		existed = entry.existed
-	} else {
-		t.trackSerializablePointRead(state, key)
-		if !state.truncated && state.livePointCut {
-			found, err := state.incarnation.collection.ContainsKey(byteview.Bytes(key))
-			if err != nil {
-				return err
-			}
-			existed = found
-		} else if state.snapshot != nil && !state.truncated {
-			var found bool
-			var err error
-			if state.incarnation.isColumnar() {
-				found, err = hasColumnarKeyInSnapshot(state.snapshot, byteview.Bytes(key))
-			} else {
-				var raw []byte
-				raw, found, err = state.snapshot.AppendRaw(
-					state.existenceScratch[:0], byteview.Bytes(key),
-				)
-				state.existenceScratch = raw[:0]
-			}
-			if err != nil {
-				return err
-			}
-			existed = found
-		}
+	existed, err := t.resolveKeyExistence(state, key)
+	if err != nil {
+		return err
 	}
 	return t.stageKnown(state, key, document, remove, existed)
 }
@@ -86,36 +85,7 @@ func (t *tx) resolveStagedMutationsContext(
 			}
 		}
 		mutation := &staged[i]
-		if entry, present := state.writes.get(mutation.key); present {
-			mutation.existed = entry.existed
-			continue
-		}
-		t.trackSerializablePointRead(state, mutation.key)
-		if state.truncated {
-			continue
-		}
-		if state.livePointCut {
-			found, err := state.incarnation.collection.ContainsKey(byteview.Bytes(mutation.key))
-			if err != nil {
-				return err
-			}
-			mutation.existed = found
-			continue
-		}
-		if state.snapshot == nil {
-			continue
-		}
-		var found bool
-		var err error
-		if state.incarnation.isColumnar() {
-			found, err = hasColumnarKeyInSnapshot(state.snapshot, byteview.Bytes(mutation.key))
-		} else {
-			var raw []byte
-			raw, found, err = state.snapshot.AppendRaw(
-				state.existenceScratch[:0], byteview.Bytes(mutation.key),
-			)
-			state.existenceScratch = raw[:0]
-		}
+		found, err := t.resolveKeyExistence(state, mutation.key)
 		if err != nil {
 			return err
 		}

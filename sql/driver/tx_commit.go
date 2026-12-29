@@ -91,55 +91,8 @@ func (t *tx) Commit() (err error) {
 	if err := t.checkDistributedTargetLocked(); err != nil {
 		return err
 	}
-	if t.isolation == IsolationSerializable {
-		var readNamesBuf [8]string
-		var readNames []string
-		if t.tables.len() <= len(readNamesBuf) {
-			readNames = readNamesBuf[:0]
-		} else {
-			readNames = make([]string, 0, t.tables.len())
-		}
-		for name, state := range t.tables.all {
-			if state.serialReadCoarse || len(state.serialReadOrder) != 0 {
-				readNames = append(readNames, name)
-			}
-		}
-		slices.Sort(readNames)
-		for _, name := range readNames {
-			state := t.tables.get(name)
-			table := t.conn.db.tables.get(name)
-			if table == nil || table != state.incarnation {
-				return fmt.Errorf(
-					"%w: serializable read table %q was dropped or replaced after BEGIN",
-					ErrTransactionConflict, name,
-				)
-			}
-			if state.serialReadCoarse {
-				if state.conflicts.changedSince(state.conflictRevision) {
-					return fmt.Errorf(
-						"%w: serializable read table %q changed after BEGIN",
-						ErrTransactionConflict, name,
-					)
-				}
-				continue
-			}
-			key, historyOverflow, conflict := state.conflicts.conflict(
-				state.conflictRevision, state.serialReadOrder,
-			)
-			if !conflict {
-				continue
-			}
-			if historyOverflow {
-				return fmt.Errorf(
-					"%w: serializable read table %q exceeded its bounded conflict history after BEGIN",
-					ErrTransactionConflict, name,
-				)
-			}
-			return fmt.Errorf(
-				"%w: serializable read table %q key %q changed after BEGIN",
-				ErrTransactionConflict, name, key,
-			)
-		}
+	if err := t.validateSerializableReadsLocked(nil); err != nil {
+		return err
 	}
 
 	var small [8]commitDirtyTable
@@ -172,18 +125,8 @@ func (t *tx) Commit() (err error) {
 					return err
 				}
 			}
-			key, historyOverflow, conflict := t.writeConflict(state)
-			if conflict {
-				if historyOverflow {
-					return fmt.Errorf(
-						"%w: table %q exceeded its bounded conflict history after BEGIN",
-						ErrTransactionConflict, name,
-					)
-				}
-				return fmt.Errorf(
-					"%w: table %q key %q changed after BEGIN",
-					ErrTransactionConflict, name, key,
-				)
+			if err := t.checkWriteConflict(name, state); err != nil {
+				return err
 			}
 		}
 		dirty = append(dirty, commitDirtyTable{name: name, state: state, table: table, unchanged: unchanged})
@@ -192,64 +135,8 @@ func (t *tx) Commit() (err error) {
 		return nil
 	}
 
-	// Materialize every absent dirty table as an EMPTY durable file first. The
-	// staged seeds join the transaction as ordinary batch entries. An aborted
-	// or crashed transaction can leave that empty table behind — documented
-	// catalog residue.
-	for i := range dirty {
-		if dirty[i].table.collection != nil {
-			continue
-		}
-		if _, err := t.conn.db.materializeLocked(dirty[i].name, nil); err != nil {
-			return transactionBatchError(err)
-		}
-		dirty[i].table = t.conn.db.tables.get(dirty[i].name)
-		if dirty[i].table == nil || dirty[i].table.collection == nil {
-			return fmt.Errorf(
-				"vibedb: materialize table %q left no durable table",
-				dirty[i].name,
-			)
-		}
-	}
-
-	singleEmptySlabIngest := len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copySlab != nil && dirty[0].state.copySlab.rows > 0 && dirty[0].state.writes.count() == 0 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted()
-	if !singleEmptySlabIngest {
-		for i := range dirty {
-			if dirty[i].state.copySlab != nil {
-				if err := dirty[i].state.materializeCopyBulkSlab(); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	singleEmptySortedIngest := singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.entries) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
-	for i := range dirty {
-		if dirty[i].unchanged {
-			continue
-		}
-		if singleEmptySortedIngest && dirty[i].state.copyBulk && dirty[i].state.writes.spill == nil {
-			continue
-		}
-		if err := t.validateWriteSet(
-			dirty[i].table.collection, dirty[i].name, dirty[i].state,
-		); err != nil {
-			return err
-		}
-	}
-	// A transaction may have begun before a unique index was created, and two
-	// concurrent transactions can claim the same secondary value through
-	// different primary keys without tripping the primary-key conflict clock.
-	// Recheck every final overlay against the current durable cut while db.mu
-	// fences the subsequent single- or multi-table publication.
-	for i := range dirty {
-		if err := dirty[i].table.validateTransactionUniqueCommit(dirty[i].state); err != nil {
-			return err
-		}
-		if err := t.conn.db.validateTxExcludeLocked(dirty[i].name, dirty[i].state, nil); err != nil {
-			return err
-		}
-	}
-	if err := t.validateForeignKeysAtCommitLocked(dirty); err != nil {
+	singleEmptySortedIngest, err := t.materializeAndValidateDirtyLocked(dirty, true)
+	if err != nil {
 		return err
 	}
 
@@ -263,6 +150,165 @@ func (t *tx) Commit() (err error) {
 		err = t.commitManyTables(dirty)
 	}
 	return err
+}
+
+func conflictKeyError(label, table, key string, historyOverflow bool) error {
+	if historyOverflow {
+		return fmt.Errorf(
+			"%w: %s %q exceeded its bounded conflict history after BEGIN",
+			ErrTransactionConflict, label, table,
+		)
+	}
+	return fmt.Errorf(
+		"%w: %s %q key %q changed after BEGIN",
+		ErrTransactionConflict, label, table, key,
+	)
+}
+
+func (t *tx) checkWriteConflict(name string, state *txTable) error {
+	key, historyOverflow, conflict := t.writeConflict(state)
+	if !conflict {
+		return nil
+	}
+	return conflictKeyError("table", name, key, historyOverflow)
+}
+
+func (t *tx) validateSerializableReadsLocked(ddl *txDDLState) error {
+	if t.isolation != IsolationSerializable {
+		return nil
+	}
+	var readNamesBuf [8]string
+	var readNames []string
+	if t.tables.len() <= len(readNamesBuf) {
+		readNames = readNamesBuf[:0]
+	} else {
+		readNames = make([]string, 0, t.tables.len())
+	}
+	for name, state := range t.tables.all {
+		if state == nil || (!state.serialReadCoarse && len(state.serialReadOrder) == 0) {
+			continue
+		}
+		if ddl != nil {
+			if info, managed := ddl.tableInfo(name); managed && info.originName == "" {
+				continue
+			}
+		}
+		readNames = append(readNames, name)
+	}
+	slices.Sort(readNames)
+	for _, name := range readNames {
+		state := t.tables.get(name)
+		targetName := name
+		if ddl != nil {
+			if info, managed := ddl.tableInfo(name); managed && info.originName != "" {
+				targetName = info.originName
+			}
+		}
+		tbl := t.conn.db.tables.get(targetName)
+		if tbl == nil || (ddl == nil && tbl != state.incarnation) {
+			if ddl != nil {
+				return fmt.Errorf(
+					"%w: serializable read table %q was dropped after BEGIN",
+					ErrTransactionConflict, targetName,
+				)
+			}
+			return fmt.Errorf(
+				"%w: serializable read table %q was dropped or replaced after BEGIN",
+				ErrTransactionConflict, targetName,
+			)
+		}
+		if ddl != nil && state.conflicts == nil {
+			continue
+		}
+		if state.serialReadCoarse {
+			if state.conflicts.changedSince(state.conflictRevision) {
+				return fmt.Errorf(
+					"%w: serializable read table %q changed after BEGIN",
+					ErrTransactionConflict, targetName,
+				)
+			}
+			continue
+		}
+		key, historyOverflow, conflict := state.conflicts.conflict(
+			state.conflictRevision, state.serialReadOrder,
+		)
+		if conflict {
+			return conflictKeyError("serializable read table", targetName, key, historyOverflow)
+		}
+	}
+	return nil
+}
+
+func (t *tx) materializeAndValidateDirtyLocked(dirty []commitDirtyTable, allowSortedIngest bool) (singleEmptySortedIngest bool, err error) {
+	// Materialize every absent dirty table as an EMPTY durable file first. The
+	// staged seeds join the transaction as ordinary batch entries. An aborted
+	// or crashed transaction can leave that empty table behind — documented
+	// catalog residue.
+	d := t.conn.db
+	for i := range dirty {
+		if dirty[i].table.collection != nil {
+			continue
+		}
+		if _, err := d.materializeLocked(dirty[i].name, nil); err != nil {
+			return false, transactionBatchError(err)
+		}
+		dirty[i].table = d.tables.get(dirty[i].name)
+		if dirty[i].table == nil || dirty[i].table.collection == nil {
+			return false, fmt.Errorf(
+				"vibedb: materialize table %q left no durable table",
+				dirty[i].name,
+			)
+		}
+	}
+	if allowSortedIngest {
+		singleEmptySlabIngest := len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copySlab != nil && dirty[0].state.copySlab.rows > 0 && dirty[0].state.writes.count() == 0 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted()
+		if !singleEmptySlabIngest {
+			for i := range dirty {
+				if dirty[i].state.copySlab != nil {
+					if err := dirty[i].state.materializeCopyBulkSlab(); err != nil {
+						return false, err
+					}
+				}
+			}
+		}
+		singleEmptySortedIngest = singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.entries) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
+	}
+	for i := range dirty {
+		if dirty[i].unchanged {
+			continue
+		}
+		if singleEmptySortedIngest && dirty[i].state.copyBulk && dirty[i].state.writes.spill == nil {
+			continue
+		}
+		if err := t.validateWriteSet(
+			dirty[i].table.collection, dirty[i].name, dirty[i].state,
+		); err != nil {
+			return false, err
+		}
+	}
+	// A transaction may have begun before a unique index was created, and two
+	// concurrent transactions can claim the same secondary value through
+	// different primary keys without tripping the primary-key conflict clock.
+	// Recheck every final overlay against the current durable cut while db.mu
+	// fences the subsequent single- or multi-table publication.
+	for i := range dirty {
+		if err := dirty[i].table.validateTransactionUniqueCommit(dirty[i].state); err != nil {
+			return false, err
+		}
+		if err := d.validateTxExcludeLocked(dirty[i].name, dirty[i].state, nil); err != nil {
+			return false, err
+		}
+	}
+	if err := t.validateForeignKeysAtCommitLocked(dirty); err != nil {
+		return false, err
+	}
+	return singleEmptySortedIngest, nil
+}
+
+func (d *database) onTxTablePublishedLocked(name string, tbl *table, state *txTable) {
+	tbl.conflicts.recordTransaction(state)
+	d.hnswOnTxTableCommitLocked(name, tbl, state)
+	d.sidecarsOnTxTableCommitLocked(name, tbl, state)
 }
 
 func (t *tx) writeConflict(
@@ -362,12 +408,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 			if !cc.recordWriteIfNoActive() {
 				cc.recordBinary(&copySlabBinaryKeys{slab: state.copySlab})
 			}
-			state.copySlab.release()
-			if state.copyWide != nil {
-				state.copyWide.discard()
-				state.copyWide = nil
-			}
-			state.copySlab = nil
+			state.releaseCopyState()
 		} else {
 			table.conflicts.recordTransaction(state)
 		}
@@ -429,9 +470,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 		name := dirty[i].name
 		collection := dirty[i].table.collection
 		if collectionMutationPublished(collection, dirty[i].before, err) {
-			dirty[i].table.conflicts.recordTransaction(dirty[i].state)
-			t.conn.db.hnswOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
-			t.conn.db.sidecarsOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
+			t.conn.db.onTxTablePublishedLocked(name, dirty[i].table, dirty[i].state)
 		}
 	}
 	return transactionBatchError(err)
@@ -523,9 +562,7 @@ func (t *tx) validateWriteSet(
 				return err
 			}
 			if found != entry.existed {
-				return fmt.Errorf(
-					"%w: table %q key %q changed after BEGIN",
-					ErrTransactionConflict, tableName, key)
+				return conflictKeyError("table", tableName, key, false)
 			}
 		}
 		return nil
@@ -541,25 +578,14 @@ func (t *tx) validateWriteSet(
 		return err
 	}
 	defer live.Close()
-	scratch := state.existenceScratch[:0]
-	defer func() { state.existenceScratch = scratch[:0] }()
 	for wi := range state.writes.count() {
 		key, entry := state.writes.at(wi)
-		var found bool
-		if state.incarnation.isColumnar() {
-			found, err = hasColumnarKeyInSnapshot(live, byteview.Bytes(key))
-		} else {
-			var current []byte
-			current, found, err = live.AppendRaw(scratch[:0], byteview.Bytes(key))
-			scratch = current
-		}
+		found, err := hasColumnarKeyInSnapshot(live, byteview.Bytes(key))
 		if err != nil {
 			return err
 		}
 		if found != entry.existed {
-			return fmt.Errorf(
-				"%w: table %q key %q changed after BEGIN",
-				ErrTransactionConflict, tableName, key)
+			return conflictKeyError("table", tableName, key, false)
 		}
 	}
 	return nil
@@ -846,18 +872,8 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		}
 		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
 		if !unchanged {
-			conflictKey, historyOverflow, conflict := t.writeConflict(state)
-			if conflict {
-				if historyOverflow {
-					return ack, true, fmt.Errorf(
-						"%w: table %q exceeded its bounded conflict history after BEGIN",
-						ErrTransactionConflict, name,
-					)
-				}
-				return ack, true, fmt.Errorf(
-					"%w: table %q key %q changed after BEGIN",
-					ErrTransactionConflict, name, conflictKey,
-				)
+			if err := t.checkWriteConflict(name, state); err != nil {
+				return ack, true, err
 			}
 		}
 		col := tbl.collection

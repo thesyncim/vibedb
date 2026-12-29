@@ -100,14 +100,9 @@ func (t *tx) beginMutationStatementOver(
 		dependencies []physicalDependency
 		views        []viewDependency
 	)
-	if statement != nil {
-		switch statement.Kind() {
-		case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
-			query.DDLTruncate, query.DDLDropIndex:
-		default:
-			root = statement.Table()
-			dependencies = durable
-		}
+	if statement != nil && !isTxDDLKind(statement.Kind()) {
+		root = statement.Table()
+		dependencies = durable
 	}
 	if prepared != nil && prepared.views != nil {
 		views = prepared.views.dependencies
@@ -189,50 +184,46 @@ func (t *tx) canUseLivePointCut(
 		return true
 	case query.DMLUpdate:
 		upd := tree.Update
-		if upd == nil || upd.Filter == nil || upd.Returning != nil ||
-			len(upd.OrderBy) != 0 || upd.Limit != nil ||
-			t.conn.updateAssignsPrimaryKey(statement) {
+		if upd == nil || t.conn.updateAssignsPrimaryKey(statement) {
 			return false
 		}
-		if prepared != nil && !prepared.serialMutationSafe {
-			return false
-		}
-		layout, exists := t.tableLayoutAtBegin(root)
-		if !exists || layout.incarnation == nil {
-			return false
-		}
-		if pk := layout.incarnation.rowKeyPath(); pk != "" {
-			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
-				return false
-			}
-			return isSinglePKEqPredicate(upd.Filter.Where, pk)
-		}
-		return layout.incarnation.meta != nil &&
-			isCompositePKEqPredicate(upd.Filter.Where, layout.incarnation.meta.PrimaryKeys)
+		return t.canUseLivePointMutationCut(root, upd.Filter, upd.Returning, len(upd.OrderBy), upd.Limit != nil, prepared)
 	case query.DMLDelete:
 		del := tree.Delete
-		if del == nil || del.All || del.Filter == nil || del.Returning != nil ||
-			len(del.OrderBy) != 0 || del.Limit != nil {
+		if del == nil || del.All {
 			return false
 		}
-		if prepared != nil && !prepared.serialMutationSafe {
-			return false
-		}
-		layout, exists := t.tableLayoutAtBegin(root)
-		if !exists || layout.incarnation == nil {
-			return false
-		}
-		if pk := layout.incarnation.rowKeyPath(); pk != "" {
-			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
-				return false
-			}
-			return isSinglePKEqPredicate(del.Filter.Where, pk)
-		}
-		return layout.incarnation.meta != nil &&
-			isCompositePKEqPredicate(del.Filter.Where, layout.incarnation.meta.PrimaryKeys)
+		return t.canUseLivePointMutationCut(root, del.Filter, del.Returning, len(del.OrderBy), del.Limit != nil, prepared)
 	default:
 		return false
 	}
+}
+
+func (t *tx) canUseLivePointMutationCut(
+	root string,
+	filter, returning *sqlast.SelectStmt,
+	orderByLen int,
+	hasLimit bool,
+	prepared *stmt,
+) bool {
+	if filter == nil || returning != nil || orderByLen != 0 || hasLimit {
+		return false
+	}
+	if prepared != nil && !prepared.serialMutationSafe {
+		return false
+	}
+	layout, exists := t.tableLayoutAtBegin(root)
+	if !exists || layout.incarnation == nil {
+		return false
+	}
+	if pk := layout.incarnation.rowKeyPath(); pk != "" {
+		if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
+			return false
+		}
+		return isSinglePKEqPredicate(filter.Where, pk)
+	}
+	return layout.incarnation.meta != nil &&
+		isCompositePKEqPredicate(filter.Where, layout.incarnation.meta.PrimaryKeys)
 }
 
 // isCompositePKEqPredicate reports whether where is a pure AND conjunction

@@ -244,16 +244,8 @@ func (t *tx) stageTruncate(
 			return nil, err
 		}
 		t.recordBaseTableLocked(name)
-		if state.snapshot != nil {
-			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, state.snapshot)
-		}
-		state.truncated = true
-		state.writes.clear()
-		state.stagedBytes = 0
-		info, hasInfo := ddl.tableInfo(name)
-		if !hasInfo {
-			info = txShadowTableMeta{originName: name}
-		}
+		t.truncateShadowTableLocked(ddl, name, state)
+		info := ddl.tableInfoOrOrigin(name)
 		info.truncated = true
 		ddl.setTableInfo(name, info)
 	}

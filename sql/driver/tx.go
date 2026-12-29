@@ -193,12 +193,12 @@ func (s *txRefreshStaged) put(name string, state *txTable) {
 				s.idx.PutString(existing.name, uint32(i))
 			}
 		}
-		i := uint32(len(s.entries))
-		s.entries = append(s.entries, state)
-		s.idx.PutString(name, i)
-		return
 	}
+	i := uint32(len(s.entries))
 	s.entries = append(s.entries, state)
+	if s.idx != nil {
+		s.idx.PutString(name, i)
+	}
 }
 
 func (s *txRefreshStaged) reset() {
@@ -384,11 +384,7 @@ func (transaction *tx) materializeTable(
 	if layout.limitsErr != nil {
 		return layout.limitsErr
 	}
-	state := transaction.conn.borrowTable(name)
-	if state == nil {
-		state = &txTable{}
-	}
-	state.reset(name, layout, allocatePending)
+	state := transaction.acquireTableShell(name, layout, allocatePending)
 	if layout.incarnation.collection != nil {
 		var err error
 		if state.snapshot != nil {
@@ -405,11 +401,22 @@ func (transaction *tx) materializeTable(
 		// masquerades as a live durable snapshot.
 		state.snapshot = nil
 	}
+	transaction.tables.set(name, state)
+	return nil
+}
+
+// acquireTableShell borrows or allocates a txTable shell, resets it for
+// layout, and wires conflict tracking for read-write transactions.
+func (transaction *tx) acquireTableShell(name string, layout transactionTableLayout, allocatePending bool) *txTable {
+	state := transaction.conn.borrowTable(name)
+	if state == nil {
+		state = &txTable{}
+	}
+	state.reset(name, layout, allocatePending)
 	if !transaction.readOnly {
 		state.conflicts = &layout.incarnation.conflicts
 	}
-	transaction.tables.set(name, state)
-	return nil
+	return state
 }
 
 // pinnedReadTables resolves one prepared statement's executable closure —
@@ -507,11 +514,7 @@ func (state *txTable) reset(
 	clear(state.docChunks)
 	docChunks := state.docChunks[:0]
 	validationTape := state.validationTape[:0]
-	state.copySlab.release()
-	if state.copyWide != nil {
-		state.copyWide.discard()
-		state.copyWide = nil
-	}
+	state.releaseCopyState()
 	*state = txTable{
 		work:             state.work,
 		access:           state.access,
@@ -792,8 +795,13 @@ func (t *tx) releaseSnapshots() {
 	t.refreshStaged.reset()
 }
 
-func (st *txTable) hasActiveReadCut() bool {
-	return st != nil && st.readCut != nil
+func (state *txTable) releaseCopyState() {
+	state.copySlab.release()
+	state.copySlab = nil
+	if state.copyWide != nil {
+		state.copyWide.discard()
+		state.copyWide = nil
+	}
 }
 
 func (t *tx) driverHost() DriverHost {

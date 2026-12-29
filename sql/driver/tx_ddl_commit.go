@@ -5,7 +5,6 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/sequence"
@@ -93,7 +92,7 @@ func (t *tx) commitWithDDL() error {
 	if err := cs.mergeAlteredSequencesLocked(); err != nil {
 		return err
 	}
-	if err := cs.validateSerializableReadsLocked(); err != nil {
+	if err := cs.tx.validateSerializableReadsLocked(cs.ddl); err != nil {
 		return err
 	}
 	if err := cs.planTableActionsLocked(); err != nil {
@@ -165,32 +164,10 @@ func (cs *txDDLCommitState) validateBaseCASLocked() error {
 	if casErr != nil {
 		return casErr
 	}
-	ddl.views.each(func(key []byte, rec *ddlViewRecord) bool {
-		if rec.flags&ddlViewHasBase == 0 {
-			return true
-		}
-		name := byteview.String(key)
-		if d.catalog.Views.get(name) != rec.base {
-			casErr = fmt.Errorf("%w: view %q was modified concurrently", ErrTransactionConflict, name)
-			return false
-		}
-		return true
-	})
-	if casErr != nil {
+	if casErr = checkMetaCASLocked(&ddl.views, d.catalog.Views, "view"); casErr != nil {
 		return casErr
 	}
-	ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
-		if rec.flags&ddlGraphHasBase == 0 {
-			return true
-		}
-		name := byteview.String(key)
-		if d.catalog.PropertyGraphs.get(name) != rec.base {
-			casErr = fmt.Errorf("%w: property graph %q was modified concurrently", ErrTransactionConflict, name)
-			return false
-		}
-		return true
-	})
-	if casErr != nil {
+	if casErr = checkMetaCASLocked(&ddl.graphs, d.catalog.PropertyGraphs, "property graph"); casErr != nil {
 		return casErr
 	}
 	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
@@ -208,6 +185,22 @@ func (cs *txDDLCommitState) validateBaseCASLocked() error {
 		}
 		if curSeq == nil || curSeq.Version != rec.base.version {
 			casErr = fmt.Errorf("%w: sequence %q was modified concurrently", ErrTransactionConflict, name)
+			return false
+		}
+		return true
+	})
+	return casErr
+}
+
+func checkMetaCASLocked[T any](records *ddlRecordMap[ddlMetaRecord[T]], live *nameTable[*T], kind string) error {
+	var casErr error
+	records.each(func(key []byte, rec *ddlMetaRecord[T]) bool {
+		if rec.flags&ddlMetaHasBase == 0 {
+			return true
+		}
+		name := byteview.String(key)
+		if live.get(name) != rec.base {
+			casErr = fmt.Errorf("%w: %s %q was modified concurrently", ErrTransactionConflict, kind, name)
 			return false
 		}
 		return true
@@ -253,52 +246,6 @@ func mergeOneAlteredSequenceLocked(d *database, name string, rec *ddlSeqRecord, 
 		return fmt.Errorf("%w: sequence %q was used or altered concurrently", ErrTransactionConflict, name)
 	}
 	*merged.getOrAdd(name) = state
-	return nil
-}
-
-func (cs *txDDLCommitState) validateSerializableReadsLocked() error {
-	t, d, ddl := cs.tx, cs.db, cs.ddl
-	if t.isolation != IsolationSerializable {
-		return nil
-	}
-	readNames := make([]string, 0, t.tables.len())
-	for name, state := range t.tables.all {
-		if state == nil || (!state.serialReadCoarse && len(state.serialReadOrder) == 0) {
-			continue
-		}
-		if info, managed := ddl.tableInfo(name); managed && info.originName == "" {
-			continue
-		}
-		readNames = append(readNames, name)
-	}
-	slices.Sort(readNames)
-	for _, name := range readNames {
-		state := t.tables.get(name)
-		origName := name
-		if info, managed := ddl.tableInfo(name); managed && info.originName != "" {
-			origName = info.originName
-		}
-		tbl := d.tables.get(origName)
-		if tbl == nil {
-			return fmt.Errorf("%w: serializable read table %q was dropped after BEGIN", ErrTransactionConflict, origName)
-		}
-		if state.conflicts == nil {
-			continue
-		}
-		if state.serialReadCoarse {
-			if state.conflicts.changedSince(state.conflictRevision) {
-				return fmt.Errorf("%w: serializable read table %q changed after BEGIN", ErrTransactionConflict, origName)
-			}
-			continue
-		}
-		key, historyOverflow, conflict := state.conflicts.conflict(state.conflictRevision, state.serialReadOrder)
-		if conflict {
-			if historyOverflow {
-				return fmt.Errorf("%w: serializable read table %q exceeded its bounded conflict history after BEGIN", ErrTransactionConflict, origName)
-			}
-			return fmt.Errorf("%w: serializable read table %q key %q changed after BEGIN", ErrTransactionConflict, origName, key)
-		}
-	}
 	return nil
 }
 
@@ -354,12 +301,8 @@ func (cs *txDDLCommitState) planDMLOnlyTableLocked(name string, state *txTable) 
 	if tbl == nil || tbl != state.incarnation {
 		return fmt.Errorf("%w: table %q was dropped or replaced after BEGIN", ErrTransactionConflict, name)
 	}
-	key, historyOverflow, conflict := cs.tx.writeConflict(state)
-	if conflict {
-		if historyOverflow {
-			return fmt.Errorf("%w: table %q exceeded its bounded conflict history after BEGIN", ErrTransactionConflict, name)
-		}
-		return fmt.Errorf("%w: table %q key %q changed after BEGIN", ErrTransactionConflict, name, key)
+	if err := cs.tx.checkWriteConflict(name, state); err != nil {
+		return err
 	}
 	cs.dmlOnlyDirty = append(cs.dmlOnlyDirty, commitDirtyTable{name: name, state: state, table: tbl})
 	return nil
@@ -373,12 +316,8 @@ func (cs *txDDLCommitState) planManagedDDLTableLocked(name string, state *txTabl
 			return fmt.Errorf("%w: table %q was dropped concurrently", ErrTransactionConflict, info.originName)
 		}
 		if !info.truncated && state.hasDirtyOverlay() && state.conflicts != nil {
-			key, historyOverflow, conflict := cs.tx.writeConflict(state)
-			if conflict {
-				if historyOverflow {
-					return fmt.Errorf("%w: table %q exceeded its bounded conflict history after BEGIN", ErrTransactionConflict, info.originName)
-				}
-				return fmt.Errorf("%w: table %q key %q changed after BEGIN", ErrTransactionConflict, info.originName, key)
+			if err := cs.tx.checkWriteConflict(info.originName, state); err != nil {
+				return err
 			}
 			if oldTbl.collection != nil {
 				if err := cs.tx.validateWriteSet(oldTbl.collection, info.originName, state); err != nil {
@@ -525,30 +464,8 @@ func (cs *txDDLCommitState) commitDMLOnlyDirtyLocked() error {
 	if len(dirty) == 0 {
 		return nil
 	}
-	t, d := cs.tx, cs.db
-	for i := range dirty {
-		if dirty[i].table.collection != nil {
-			continue
-		}
-		if _, err := d.materializeLocked(dirty[i].name, nil); err != nil {
-			return transactionBatchError(err)
-		}
-		dirty[i].table = d.tables.get(dirty[i].name)
-	}
-	for i := range dirty {
-		if err := t.validateWriteSet(dirty[i].table.collection, dirty[i].name, dirty[i].state); err != nil {
-			return err
-		}
-	}
-	for i := range dirty {
-		if err := dirty[i].table.validateTransactionUniqueCommit(dirty[i].state); err != nil {
-			return err
-		}
-		if err := d.validateTxExcludeLocked(dirty[i].name, dirty[i].state, nil); err != nil {
-			return err
-		}
-	}
-	if err := t.validateForeignKeysAtCommitLocked(dirty); err != nil {
+	t := cs.tx
+	if _, err := t.materializeAndValidateDirtyLocked(dirty, false); err != nil {
 		return err
 	}
 	if len(dirty) == 1 && t.distributedTarget == nil {
@@ -641,18 +558,22 @@ func (cs *txDDLCommitState) applyCatalogCutoverLocked() {
 	cs.applySequenceCatalogCutoverLocked()
 }
 
+func (d *database) retireTableLocked(name string, old *table) {
+	if old == nil || (old.collection == nil && old.file == nil) {
+		return
+	}
+	storagePath := d.tablePathForMeta(old.meta)
+	d.retired = append(d.retired, retiredTable{
+		name: name, path: storagePath,
+		journal: durable.RecoveryJournalPath(storagePath),
+		file:    old.file, collection: old.collection,
+	})
+}
+
 func (cs *txDDLCommitState) applyTableCatalogCutoverLocked() {
 	d := cs.db
 	for _, origName := range cs.dropOrigNames {
-		old := d.tables.get(origName)
-		if old != nil && (old.collection != nil || old.file != nil) {
-			storagePath := d.tablePathForMeta(old.meta)
-			d.retired = append(d.retired, retiredTable{
-				name: origName, path: storagePath,
-				journal: durable.RecoveryJournalPath(storagePath),
-				file:    old.file, collection: old.collection,
-			})
-		}
+		d.retireTableLocked(origName, d.tables.get(origName))
 		d.tables.remove(origName)
 		d.catalog.Tables.remove(origName)
 		if d.removeObjectGrantsLocked(origName) {
@@ -663,13 +584,8 @@ func (cs *txDDLCommitState) applyTableCatalogCutoverLocked() {
 	for i := range cs.ddlPlans {
 		plan := &cs.ddlPlans[i]
 		if plan.oldTable != nil {
-			if plan.needsNewStorage && (plan.oldTable.collection != nil || plan.oldTable.file != nil) {
-				storagePath := d.tablePathForMeta(plan.oldTable.meta)
-				d.retired = append(d.retired, retiredTable{
-					name: plan.originName, path: storagePath,
-					journal: durable.RecoveryJournalPath(storagePath),
-					file:    plan.oldTable.file, collection: plan.oldTable.collection,
-				})
+			if plan.needsNewStorage {
+				d.retireTableLocked(plan.originName, plan.oldTable)
 			}
 			if plan.originName != plan.finalName {
 				d.tables.remove(plan.originName)
@@ -827,112 +743,88 @@ func (d *database) buildTxDDLStorageLocked(
 	state *txTable,
 	copyExisting bool,
 ) error {
-	if err := d.ensureDataDir(); err != nil {
-		return err
-	}
-	path := d.tablePathForMeta(candidate.meta)
-	file, err := createPublishableTableTemp(d.dataDir, "."+filepath.Base(path)+".tmp-")
-	if err != nil {
-		return err
-	}
-	tmpPath := file.Name()
-	collection, err := durable.Create(file, candidate.durableOptions())
-	if err == nil {
-		batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
-		batchBytes := 0
-		flush := func() error {
-			if len(batch) == 0 {
-				return nil
-			}
-			if candidate.isColumnar() {
-				if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
-					return putErr
+	return d.buildReplacementStorageCoreLocked(
+		ctx, old, candidate, false, false, "transactional DDL SQL storage", nil,
+		func(collection *durable.Table, _ uint64) error {
+			batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
+			batchBytes := 0
+			flush := func() error {
+				if len(batch) == 0 {
+					return nil
 				}
-			} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
-				for i := range batch {
-					if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
+				if candidate.isColumnar() {
+					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
 						return putErr
 					}
-				}
-				return nil
-			}); updateErr != nil {
-				return updateErr
-			}
-			for i := range batch {
-				batch[i] = seedDocument{}
-			}
-			batch = batch[:0]
-			batchBytes = 0
-			return nil
-		}
-		emitDoc := func(key string, doc []byte) error {
-			entryBytes := len(key) + len(doc)
-			if entryBytes > collection.MaxBatchBytes() {
-				return durable.ErrBatchTooLarge
-			}
-			if len(batch) == collection.MaxBatchDocuments() ||
-				batchBytes > collection.MaxBatchBytes()-entryBytes {
-				if flushErr := flush(); flushErr != nil {
-					return flushErr
-				}
-			}
-			batch = append(batch, seedDocument{key: key, document: doc})
-			batchBytes += entryBytes
-			return nil
-		}
-
-		if copyExisting && old != nil && old.collection != nil {
-			var snap *durable.Snapshot
-			snap, err = old.collection.Snapshot()
-			if err == nil {
-				err = old.rangeSnapshotRaw(snap, collection.MaxKeyBytes(), func(key, document []byte) error {
-					if cpErr := contextCheckpoint(ctx); cpErr != nil {
-						return cpErr
-					}
-					ks := string(key)
-					if m, shadowed := state.writes.get(ks); shadowed {
-						if m.remove {
-							return nil
+				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
+					for i := range batch {
+						if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
+							return putErr
 						}
-						return emitDoc(ks, m.document())
 					}
-					return emitDoc(ks, append([]byte(nil), document...))
-				})
-				if closeErr := snap.Close(); closeErr != nil {
-					err = errors.Join(err, closeErr)
+					return nil
+				}); updateErr != nil {
+					return updateErr
+				}
+				clear(batch)
+				batch = batch[:0]
+				batchBytes = 0
+				return nil
+			}
+			emitDoc := func(key string, doc []byte) error {
+				entryBytes := len(key) + len(doc)
+				if entryBytes > collection.MaxBatchBytes() {
+					return durable.ErrBatchTooLarge
+				}
+				if len(batch) == collection.MaxBatchDocuments() ||
+					batchBytes > collection.MaxBatchBytes()-entryBytes {
+					if flushErr := flush(); flushErr != nil {
+						return flushErr
+					}
+				}
+				batch = append(batch, seedDocument{key: key, document: doc})
+				batchBytes += entryBytes
+				return nil
+			}
+
+			var err error
+			if copyExisting && old != nil && old.collection != nil {
+				var snap *durable.Snapshot
+				snap, err = old.collection.Snapshot()
+				if err == nil {
+					err = old.rangeSnapshotRaw(snap, collection.MaxKeyBytes(), func(key, document []byte) error {
+						if cpErr := contextCheckpoint(ctx); cpErr != nil {
+							return cpErr
+						}
+						ks := string(key)
+						if m, shadowed := state.writes.get(ks); shadowed {
+							if m.remove {
+								return nil
+							}
+							return emitDoc(ks, m.document())
+						}
+						return emitDoc(ks, append([]byte(nil), document...))
+					})
+					if closeErr := snap.Close(); closeErr != nil {
+						err = errors.Join(err, closeErr)
+					}
 				}
 			}
-		}
-		if err == nil {
-			for wi := range state.writes.count() {
-				key, m := state.writes.at(wi)
-				if m.remove {
-					continue
-				}
-				if copyExisting && old != nil && old.collection != nil && m.existed {
-					// Already emitted above during snapshot range.
-					continue
-				}
-				if err = emitDoc(key, m.document()); err != nil {
-					break
+			if err == nil {
+				for wi := range state.writes.count() {
+					key, m := state.writes.at(wi)
+					if m.remove || (copyExisting && old != nil && old.collection != nil && m.existed) {
+						continue
+					}
+					if err = emitDoc(key, m.document()); err != nil {
+						break
+					}
 				}
 			}
-		}
-		if err == nil {
-			err = flush()
-		}
-	}
-	if err != nil {
-		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
-	}
-	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, candidate.durableOptions(),
+			if err == nil {
+				err = flush()
+			}
+			return err
+		},
 	)
-	if err != nil {
-		return fmt.Errorf("vibedb: publish transactional DDL SQL storage: %w", err)
-	}
-	candidate.file = file
-	candidate.collection = collection
-	candidate.meta.Materialized = true
-	return nil
 }

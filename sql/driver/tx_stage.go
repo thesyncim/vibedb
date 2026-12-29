@@ -173,10 +173,7 @@ type txStage struct {
 // stageHasDerivedIndexesLocked reports whether a table's commit hooks read the
 // write set's documents after apply.
 func (d *database) stageHasDerivedIndexesLocked(name string) bool {
-	return (d.hnsw != nil && d.hnsw.hasTableIndexes(name)) ||
-		(d.rangeIdx != nil && d.rangeIdx.hasTableEntries(name)) ||
-		(d.trgmIdx != nil && d.trgmIdx.hasTableIndexes(name)) ||
-		(d.sparseIdx != nil && d.sparseIdx.hasTableIndexes(name)) ||
+	return d.hasNonPGFTSDerivedIndexesLocked(name) ||
 		(d.pgftsIdx != nil && d.pgftsIdx.hasTableIndexes(name))
 }
 
