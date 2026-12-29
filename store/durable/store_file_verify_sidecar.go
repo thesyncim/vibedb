@@ -9,7 +9,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // initSkipIndexCheck loads the declared skip-index path count from the page

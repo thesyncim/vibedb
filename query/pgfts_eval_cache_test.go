@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 )
 
 func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {

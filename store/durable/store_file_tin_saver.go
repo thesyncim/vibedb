@@ -3,7 +3,7 @@ package durable
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // Off-query-path persistence of generation-pinned tin builds.

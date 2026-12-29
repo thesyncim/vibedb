@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/idxutil"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // ErrOrdinalSpaceMismatch reports that attached retrieval sidecars disagree on

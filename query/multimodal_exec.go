@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/hybrid"
 	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibetin/pgfts"
 	vgraph "github.com/thesyncim/vibegraph"
 )
 

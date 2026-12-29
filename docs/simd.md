@@ -208,7 +208,7 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 | Checksums and padding | [NEON CRC32C](../internal/storeio/page_checksum_simd_arm64.go), [AVX CRC32C](../internal/storeio/page_checksum_simd_amd64.go), [zerospan](../internal/storeio/zerospan/) |
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
-| Text retrieval | [ASCII folding](../internal/tin/fold_wide.go), [batch scores](../internal/tin/bm25_wide.go) and [scalar scores](../internal/tin/bm25.go) |
+| Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |
 | Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
 | Vectors | [HNSW distances](../internal/hnsw/distance_arm64.go), [MaxSim](../internal/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
 | Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

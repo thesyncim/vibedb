@@ -15,7 +15,7 @@ import (
 
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 	vibejson "github.com/thesyncim/vibejson"
 )
 

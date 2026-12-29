@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 	"github.com/thesyncim/vibedb/store"
 )
 

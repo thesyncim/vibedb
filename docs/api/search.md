@@ -192,7 +192,7 @@ go test ./store/durable -run '^$' -bench '^BenchmarkTin(LayeredResidentHeap|Comp
 
 ## Source map
 
-[Tokenizer](../../internal/tin/tin.go) · [TINQL](../../internal/tin/parse.go) ·
-[BM25](../../internal/tin/bm25.go) · [On-disk index](../../store/durable/store_file_tin.go) ·
+[Tokenizer](https://github.com/thesyncim/vibetin/blob/main/tin/tin.go) · [TINQL](https://github.com/thesyncim/vibetin/blob/main/tin/parse.go) ·
+[BM25](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) · [On-disk index](../../store/durable/store_file_tin.go) ·
 [Compaction](../../store/durable/store_file_tin_compact.go) ·
 [SQL tests](../../sql/driver/tin_fulltext_test.go)

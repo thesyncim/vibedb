@@ -140,7 +140,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) |
 | `VZM1` | `0x314d5a56` | Column-major extent zonemap table | LE; CRC32C validated | Live | [`internal/storeio/zonemap_table.go`](../../internal/storeio/zonemap_table.go) |
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph | LE; header CRC32C | Live | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) |
-| `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index | LE; header CRC32C | Live | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) |
+| `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index | LE; header CRC32C | Live | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go) |
 | `BP1S` | `0x53315042` | Snapshot-pinned durable `PGB1` sidecar | LE; header CRC32C | Live | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) |
 | `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch | LE; trailing 4 B CRC32C | Live | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) |
 | `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch | LE; trailing 4 B CRC32C | Live | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) |
@@ -149,11 +149,11 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `VGRAPH01` | `56 47 52 41 50 48 30 31` | Property graph persistent format | LE; checksummed | Live | [`internal/vgraph/format.go`](https://github.com/thesyncim/vibegraph/blob/main/format.go) |
 | `BFS1` | `0x31534642` | Graph traversal stream frame | LE; checksummed | Live | [`graph/traversal_stream.go`](https://github.com/thesyncim/vibegraph/blob/main/graph/traversal_stream.go) |
 | `VRNG0001` / `VRNGEND1` | ASCII 8 B | Range index persistent header/footer | LE; checksummed | Live | [`internal/rangeidx/persist.go`](../../internal/rangeidx/persist.go) |
-| `VTRGM001` / `VTRGMEND` | ASCII 8 B | Trigram index persistent header/footer | LE; checksummed | Live | [`internal/trgm/persist.go`](../../internal/trgm/persist.go) |
+| `VTRGM001` / `VTRGMEND` | ASCII 8 B | Trigram index persistent header/footer | LE; checksummed | Live | [`internal/trgm/persist.go`](https://github.com/thesyncim/vibetin/blob/main/trgm/persist.go) |
 | `VSPV0001` / `VSPVEND!` / `VSPV002\x00` | ASCII 8 B | Sparse vector index persistence | LE; checksummed | Live | [`internal/sparsevec/persist.go`](../../internal/sparsevec/persist.go), [`sealed_v2.go`](../../internal/sparsevec/sealed_v2.go) |
 | `VCOLB001` / `VCOLBEND` / `VCOLB002` | ASCII 8 B | ColBERT index persistence | LE; checksummed | Live | [`internal/colbert/persist.go`](../../internal/colbert/persist.go), [`sealed_v2.go`](../../internal/colbert/sealed_v2.go) |
 | `VHNSW001` / `VHNSWEND` / `VHNSW002` | ASCII 8 B | HNSW index persistence | LE; checksummed | Live | [`internal/hnsw/persist.go`](../../internal/hnsw/persist.go), [`sealed_v2.go`](../../internal/hnsw/sealed_v2.go) |
-| `vdbT` / `tin{D,C,S,F,G,I}` | ASCII 4 B | `tin` sidecar and wire stats/segment frames | LE; checksummed | Live | [`store/durable/store_file_tin_persist.go`](../../store/durable/store_file_tin_persist.go), [`internal/tin/sealed_stream.go`](../../internal/tin/sealed_stream.go) |
+| `vdbT` / `tin{D,C,S,F,G,I}` | ASCII 4 B | `tin` sidecar and wire stats/segment frames | LE; checksummed | Live | [`store/durable/store_file_tin_persist.go`](../../store/durable/store_file_tin_persist.go), [`internal/tin/sealed_stream.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream.go) |
 
 ### Wire protocols, exchange, replication, and Raft transport
 

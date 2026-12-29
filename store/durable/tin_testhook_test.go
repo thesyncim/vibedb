@@ -3,7 +3,7 @@ package durable
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibetin/tin"
 )
 
 // TinBuildStateForTest reports, for snap's cached generation build, whether
