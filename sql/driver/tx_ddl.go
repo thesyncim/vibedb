@@ -484,50 +484,39 @@ func (t *tx) isShadowManagedTable(name string) bool {
 	return ok
 }
 
-func (t *tx) shadowTableLocked(name string) (*table, bool) {
+func (t *tx) shadowTableLocal(name string) (*table, bool, bool) {
 	if t == nil {
-		return nil, false
+		return nil, false, false
 	}
 	if t.ddl != nil {
 		if t.ddl.isTableDropped(name) {
-			return nil, false
+			return nil, false, false
 		}
 		if st := t.tables.get(name); st != nil && st.incarnation != nil {
-			return st.incarnation, true
+			return st.incarnation, true, false
 		}
 	}
 	if layout, exists := t.tableLayoutAtBegin(name); exists && layout.incarnation != nil {
-		return layout.incarnation, true
+		return layout.incarnation, true, false
 	}
-	if t.conn != nil && t.conn.db != nil {
-		tbl, ok := t.conn.db.tables.find(name)
+	return nil, false, t.conn != nil && t.conn.db != nil
+}
+
+func (t *tx) shadowTableLocked(name string) (*table, bool) {
+	if tbl, ok, needDB := t.shadowTableLocal(name); !needDB {
 		return tbl, ok
 	}
-	return nil, false
+	return t.conn.db.tables.find(name)
 }
 
 func (t *tx) shadowTableExists(name string) bool {
-	if t == nil {
-		return false
-	}
-	if t.ddl != nil {
-		if t.ddl.isTableDropped(name) {
-			return false
-		}
-		if st := t.tables.get(name); st != nil && st.incarnation != nil {
-			return true
-		}
-	}
-	if _, exists := t.tableLayoutAtBegin(name); exists {
-		return true
-	}
-	if t.conn != nil && t.conn.db != nil {
-		t.conn.db.mu.RLock()
-		_, ok := t.conn.db.tables.find(name)
-		t.conn.db.mu.RUnlock()
+	if _, ok, needDB := t.shadowTableLocal(name); !needDB {
 		return ok
 	}
-	return false
+	t.conn.db.mu.RLock()
+	_, ok := t.conn.db.tables.find(name)
+	t.conn.db.mu.RUnlock()
+	return ok
 }
 
 func (t *tx) ensureViewsClonedLocked() {
@@ -575,34 +564,25 @@ func (t *tx) forEachEffectiveTableLocked(fn func(name string, tbl *table) bool) 
 	if t == nil {
 		return
 	}
+	visitBase := func(name string, tbl *table) bool {
+		if tbl == nil || (t.ddl != nil && t.ddl.isTableDropped(name)) {
+			return true
+		}
+		if st := t.tables.get(name); st != nil && st.incarnation != nil {
+			return true
+		}
+		return fn(name, tbl)
+	}
 	if t.layoutEpoch != nil {
 		for i := range t.layoutEpoch.tables {
 			layout := &t.layoutEpoch.tables[i]
-			if layout.incarnation == nil {
-				continue
-			}
-			if t.ddl != nil && t.ddl.isTableDropped(layout.name) {
-				continue
-			}
-			if st := t.tables.get(layout.name); st != nil && st.incarnation != nil {
-				continue
-			}
-			if !fn(layout.name, layout.incarnation) {
+			if !visitBase(layout.name, layout.incarnation) {
 				return
 			}
 		}
 	} else if t.conn != nil && t.conn.db != nil {
 		for name, tbl := range t.conn.db.tables.all {
-			if tbl == nil {
-				continue
-			}
-			if t.ddl != nil && t.ddl.isTableDropped(name) {
-				continue
-			}
-			if st := t.tables.get(name); st != nil && st.incarnation != nil {
-				continue
-			}
-			if !fn(name, tbl) {
+			if !visitBase(name, tbl) {
 				return
 			}
 		}
@@ -653,6 +633,21 @@ func (t *tx) effectiveSequenceExistsLocked(name string) bool {
 	return ok
 }
 
+func (tbl *table) validateDurableAndLimits(op, name string, initLayout bool) (durable.Options, error) {
+	if initLayout {
+		if err := tbl.initColumnarLayout(); err != nil {
+			return durable.Options{}, err
+		}
+	}
+	if err := durable.ValidateOptions(tbl.durableOptions()); err != nil {
+		if op == "CREATE MATERIALIZED VIEW" {
+			return durable.Options{}, fmt.Errorf("vibedb: %s %q: %w", op, name, err)
+		}
+		return durable.Options{}, fmt.Errorf("vibedb: %s %q cannot be represented durably: %w", op, name, err)
+	}
+	return tbl.mutationLimits()
+}
+
 func (t *tx) recordBaseTableLocked(name string) {
 	ddl := t.ensureDDLState()
 	rec := ddl.tables.getOrAdd(name)
@@ -662,20 +657,12 @@ func (t *tx) recordBaseTableLocked(name string) {
 	rec.flags |= ddlTableHasBase
 	if t.layoutEpoch != nil {
 		if layout, ok := t.layoutEpoch.tableLayout(name); ok && layout.incarnation != nil {
-			rec.base = txDDLBaseTable{
-				existed:     true,
-				incarnation: layout.incarnation,
-				schemaRev:   layout.schemaRev,
-			}
+			rec.base = txDDLBaseTable{existed: true, incarnation: layout.incarnation, schemaRev: layout.schemaRev}
 			return
 		}
 	}
 	if tbl, ok := t.conn.db.tables.find(name); ok && tbl != nil {
-		rec.base = txDDLBaseTable{
-			existed:     true,
-			incarnation: tbl,
-			schemaRev:   tbl.schemaRev,
-		}
+		rec.base = txDDLBaseTable{existed: true, incarnation: tbl, schemaRev: tbl.schemaRev}
 		return
 	}
 	rec.base = txDDLBaseTable{existed: false}
@@ -764,7 +751,7 @@ func (t *tx) prepareSavepointsForDDL() error {
 		if t.savepoints[i].ddlBackup != nil {
 			continue
 		}
-		t.savepoints[i].ddlBackup = t.capturePreDDLSavepointFromMark(&t.savepoints[i])
+		t.savepoints[i].ddlBackup = t.captureDDLSavepointFrom(&t.savepoints[i])
 	}
 	return nil
 }
@@ -779,10 +766,6 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 		}
 	}
 	return nil
-}
-
-func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
-	return t.captureDDLSavepointFrom(frame)
 }
 
 func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {

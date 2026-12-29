@@ -284,9 +284,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	}
 	applyErr := d.applyStageLocked(stage)
 	for i := range dirty {
-		state, table := dirty[i].state, dirty[i].table
-		d.hnswOnTxTableCommitLocked(dirty[i].name, table, state)
-		d.sidecarsOnTxTableCommitLocked(dirty[i].name, table, state)
+		d.runTxTableCommitHooksLocked(dirty[i].name, dirty[i].table, dirty[i].state)
 	}
 	if applyErr != nil {
 		return d.failStagedCommit(applyErr)

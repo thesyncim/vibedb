@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -180,13 +179,7 @@ func (t *tx) stageCreateTable(
 	candidate := &table{
 		meta: meta, schema: definition.Schema, primary: primary, primaries: tablePrimaries,
 	}
-	if err := candidate.initColumnarLayout(); err != nil {
-		return nil, err
-	}
-	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE TABLE %q cannot be represented durably: %w", definition.Name, err)
-	}
-	limits, err := candidate.mutationLimits()
+	limits, err := candidate.validateDurableAndLimits("CREATE TABLE", definition.Name, true)
 	if err != nil {
 		return nil, err
 	}

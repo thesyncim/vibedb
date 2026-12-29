@@ -8,7 +8,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/sequence"
 )
@@ -200,10 +199,7 @@ func (t *tx) stageCreateMaterializedView(
 		return nil, err
 	}
 	candidate := &table{meta: meta, primary: primary}
-	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE MATERIALIZED VIEW %q: %w", name, err)
-	}
-	limits, err := candidate.mutationLimits()
+	limits, err := candidate.validateDurableAndLimits("CREATE MATERIALIZED VIEW", name, false)
 	if err != nil {
 		return nil, err
 	}

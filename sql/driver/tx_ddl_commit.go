@@ -358,16 +358,19 @@ func (cs *txDDLCommitState) hasNoChanges() bool {
 		!cs.hasViewChanges && !cs.hasPropertyGraphChanges && !cs.hasSeqChanges && cs.tx.distributedTarget == nil
 }
 
+func hasTableStorage(old *table) bool {
+	return old != nil && (old.collection != nil || old.file != nil)
+}
+
 func (cs *txDDLCommitState) checkRetirementCapacityLocked() error {
 	retireCount := 0
 	for _, origName := range cs.dropOrigNames {
-		if old := cs.db.tables.get(origName); old != nil && (old.collection != nil || old.file != nil) {
+		if hasTableStorage(cs.db.tables.get(origName)) {
 			retireCount++
 		}
 	}
 	for i := range cs.ddlPlans {
-		if cs.ddlPlans[i].oldTable != nil && cs.ddlPlans[i].needsNewStorage &&
-			(cs.ddlPlans[i].oldTable.collection != nil || cs.ddlPlans[i].oldTable.file != nil) {
+		if cs.ddlPlans[i].needsNewStorage && hasTableStorage(cs.ddlPlans[i].oldTable) {
 			retireCount++
 		}
 	}
@@ -497,21 +500,27 @@ func (cs *txDDLCommitState) syncTxnLogLocked() error {
 	if d.txnLog == nil {
 		return nil
 	}
+	detachOld := func(old *table) error {
+		if old == nil || old.collection == nil {
+			return nil
+		}
+		if err := d.txnLog.DetachTable(old.collection); err != nil {
+			return err
+		}
+		cs.detachedOld = append(cs.detachedOld, old.collection)
+		return nil
+	}
 	for _, origName := range cs.dropOrigNames {
-		if old := d.tables.get(origName); old != nil && old.collection != nil {
-			if err := d.txnLog.DetachTable(old.collection); err != nil {
-				return err
-			}
-			cs.detachedOld = append(cs.detachedOld, old.collection)
+		if err := detachOld(d.tables.get(origName)); err != nil {
+			return err
 		}
 	}
 	for i := range cs.ddlPlans {
 		plan := &cs.ddlPlans[i]
-		if plan.oldTable != nil && plan.needsNewStorage && plan.oldTable.collection != nil {
-			if err := d.txnLog.DetachTable(plan.oldTable.collection); err != nil {
+		if plan.needsNewStorage {
+			if err := detachOld(plan.oldTable); err != nil {
 				return err
 			}
-			cs.detachedOld = append(cs.detachedOld, plan.oldTable.collection)
 		}
 		if plan.candidate != nil && plan.candidate.collection != nil {
 			if err := d.txnLog.AdoptTable(plan.candidate.collection); err != nil {
@@ -558,7 +567,7 @@ func (cs *txDDLCommitState) applyCatalogCutoverLocked() {
 }
 
 func (d *database) retireTableLocked(name string, old *table) {
-	if old == nil || (old.collection == nil && old.file == nil) {
+	if !hasTableStorage(old) {
 		return
 	}
 	storagePath := d.tablePathForMeta(old.meta)

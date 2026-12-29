@@ -8,7 +8,6 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 
@@ -82,18 +81,13 @@ func (t *tx) stageCreateIndex(
 		Method: indexDefinitionMethod(definition),
 	}
 	nextTable.meta.Indexes = append(nextTable.meta.Indexes, newIdx)
-	if err := durable.ValidateOptions(nextTable.durableOptions()); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE INDEX %q cannot be represented durably: %w", definition.Definition.Name, err)
-	}
-
 	// If UNIQUE, validate uniqueness across all currently visible rows in tx.
 	if definition.Unique {
 		if err := state.validateVisibleRowsUnique(newIdx); err != nil {
 			return nil, err
 		}
 	}
-
-	nextLimits, err := nextTable.mutationLimits()
+	nextLimits, err := nextTable.validateDurableAndLimits("CREATE INDEX", definition.Definition.Name, false)
 	if err != nil {
 		return nil, err
 	}
