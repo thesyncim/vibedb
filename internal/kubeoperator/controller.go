@@ -1,6 +1,7 @@
 package kubeoperator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,59 +54,30 @@ type Controller struct {
 
 // NewController constructs a reconciling Controller for VibeDBCluster objects.
 func NewController(client KubeClient, reconciler *Reconciler, cfg ControllerConfig) *Controller {
-	if cfg.ResyncPeriod <= 0 {
-		cfg.ResyncPeriod = defaultResyncPeriod
-	}
-	if cfg.Workers <= 0 {
-		cfg.Workers = defaultWorkerCount
-	}
-	if cfg.WatchBackoffMin <= 0 {
-		cfg.WatchBackoffMin = defaultWatchBackoffMin
-	}
+	cfg.ResyncPeriod = cmp.Or(cfg.ResyncPeriod, defaultResyncPeriod)
+	cfg.Workers = cmp.Or(cfg.Workers, defaultWorkerCount)
+	cfg.WatchBackoffMin = cmp.Or(cfg.WatchBackoffMin, defaultWatchBackoffMin)
 	if cfg.WatchBackoffMax < cfg.WatchBackoffMin {
 		cfg.WatchBackoffMax = defaultWatchBackoffMax
 	}
-	if cfg.LeaseDuration <= 0 {
-		cfg.LeaseDuration = defaultLeaseDuration
-	}
+	cfg.LeaseDuration = cmp.Or(cfg.LeaseDuration, defaultLeaseDuration)
 	if cfg.LeaseRenewInterval <= 0 {
-		cfg.LeaseRenewInterval = defaultLeaseRenewEvery
-		if cfg.LeaseRenewInterval > cfg.LeaseDuration/3 {
-			cfg.LeaseRenewInterval = cfg.LeaseDuration / 3
-		}
-		if cfg.LeaseRenewInterval < 10*time.Millisecond {
-			cfg.LeaseRenewInterval = 10 * time.Millisecond
-		}
+		cfg.LeaseRenewInterval = max(min(defaultLeaseRenewEvery, cfg.LeaseDuration/3), 10*time.Millisecond)
 	}
-	if cfg.LeaderElectionNamespace == "" {
-		if cfg.Namespace != "" {
-			cfg.LeaderElectionNamespace = cfg.Namespace
-		} else {
-			cfg.LeaderElectionNamespace = "vibedb-system"
-		}
-	}
-	if cfg.LeaderElectionLeaseName == "" {
-		cfg.LeaderElectionLeaseName = "vibedb-operator-leader"
-	}
+	cfg.LeaderElectionNamespace = cmp.Or(cfg.LeaderElectionNamespace, cfg.Namespace, "vibedb-system")
+	cfg.LeaderElectionLeaseName = cmp.Or(cfg.LeaderElectionLeaseName, "vibedb-operator-leader")
 	if cfg.LeaderElectionIdentity == "" {
 		host, _ := os.Hostname()
-		if host == "" {
-			host = "vibedb-operator"
-		}
-		cfg.LeaderElectionIdentity = host
+		cfg.LeaderElectionIdentity = cmp.Or(host, "vibedb-operator")
 	}
-
 	metrics := reconciler.Metrics
 	if metrics == nil {
 		metrics = NewOperatorMetrics()
 		reconciler.Metrics = metrics
 	}
 	return &Controller{
-		cfg:        cfg,
-		client:     client,
-		reconciler: reconciler,
-		metrics:    metrics,
-		queue:      NewWorkQueue(cfg.QueueBaseDelay, cfg.QueueMaxDelay),
+		cfg: cfg, client: client, reconciler: reconciler, metrics: metrics,
+		queue: NewWorkQueue(cfg.QueueBaseDelay, cfg.QueueMaxDelay),
 	}
 }
 
@@ -179,11 +151,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		leaderWg.Add(1)
-		go func() {
-			defer leaderWg.Done()
-			c.renewLeadershipLoop(runCtx, cancelRun)
-		}()
+		leaderWg.Go(func() { c.renewLeadershipLoop(runCtx, cancelRun) })
 	}
 
 	// Perform initial list to seed the queue and establish a watch resourceVersion.
@@ -200,29 +168,11 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.metrics.SetReady(true)
 
 	var wg sync.WaitGroup
-
-	// Start worker pool.
-	for i := 0; i < c.cfg.Workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.workerLoop(runCtx)
-		}()
+	for range c.cfg.Workers {
+		wg.Go(func() { c.workerLoop(runCtx) })
 	}
-
-	// Start streaming watch with automatic reconnect & exponential backoff.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.watchLoop(runCtx, rv)
-	}()
-
-	// Start periodic resync ticker.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.resyncLoop(runCtx)
-	}()
+	wg.Go(func() { c.watchLoop(runCtx, rv) })
+	wg.Go(func() { c.resyncLoop(runCtx) })
 
 	<-runCtx.Done()
 	c.metrics.SetReady(false)
@@ -254,17 +204,10 @@ func (c *Controller) watchLoop(ctx context.Context, initialRV string) {
 		}
 		if !firstConnect {
 			c.metrics.IncWatchReconnect()
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if !sleepContext(ctx, backoff) {
 				return
-			case <-timer.C:
 			}
-			backoff *= 2
-			if backoff > c.cfg.WatchBackoffMax {
-				backoff = c.cfg.WatchBackoffMax
-			}
+			backoff = min(backoff*2, c.cfg.WatchBackoffMax)
 		}
 		firstConnect = false
 
@@ -329,17 +272,26 @@ func (c *Controller) watchLoop(ctx context.Context, initialRV string) {
 	}
 }
 
-func (c *Controller) resyncLoop(ctx context.Context) {
-	ticker := time.NewTicker(c.cfg.ResyncPeriod)
+func runTicker(ctx context.Context, d time.Duration, fn func() bool) {
+	ticker := time.NewTicker(d)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = c.listAndEnqueue(ctx)
+			if !fn() {
+				return
+			}
 		}
 	}
+}
+
+func (c *Controller) resyncLoop(ctx context.Context) {
+	runTicker(ctx, c.cfg.ResyncPeriod, func() bool {
+		_, _ = c.listAndEnqueue(ctx)
+		return true
+	})
 }
 
 func (c *Controller) workerLoop(ctx context.Context) {
@@ -371,6 +323,17 @@ func (c *Controller) processNext(ctx context.Context, key NamespacedName) {
 
 // --- Optional coordination.k8s.io/v1 Lease Leader Election ---
 
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (c *Controller) waitForLeadership(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
@@ -380,40 +343,30 @@ func (c *Controller) waitForLeadership(ctx context.Context) error {
 		if err == nil && acquired {
 			return nil
 		}
-		timer := time.NewTimer(c.cfg.LeaseRenewInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !sleepContext(ctx, c.cfg.LeaseRenewInterval) {
 			return ctx.Err()
-		case <-timer.C:
 		}
 	}
 }
 
 func (c *Controller) renewLeadershipLoop(ctx context.Context, cancel context.CancelFunc) {
-	ticker := time.NewTicker(c.cfg.LeaseRenewInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			ok, err := c.tryAcquireOrRenewLease(ctx)
-			if err != nil || !ok {
-				cancel()
-				return
-			}
+	runTicker(ctx, c.cfg.LeaseRenewInterval, func() bool {
+		if ok, err := c.tryAcquireOrRenewLease(ctx); err != nil || !ok {
+			cancel()
+			return false
 		}
-	}
+		return true
+	})
 }
 
 func (c *Controller) tryAcquireOrRenewLease(ctx context.Context) (bool, error) {
 	now := time.Now().UTC()
 	ns := c.cfg.LeaderElectionNamespace
 	name := c.cfg.LeaderElectionLeaseName
-	durSec := int32(c.cfg.LeaseDuration.Seconds())
-	if durSec < 1 {
-		durSec = 1
+	durSec := max(int32(c.cfg.LeaseDuration.Seconds()), 1)
+	stamp := func(spec *LeaseSpec) {
+		spec.LeaseDurationSeconds = int32Ptr(durSec)
+		spec.RenewTime = &now
 	}
 
 	lease, err := c.client.GetLease(ctx, ns, name)
@@ -425,13 +378,12 @@ func (c *Controller) tryAcquireOrRenewLease(ctx context.Context) (bool, error) {
 			TypeMeta: TypeMeta{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"},
 			Metadata: ObjectMeta{Name: name, Namespace: ns},
 			Spec: LeaseSpec{
-				HolderIdentity:       strPtr(c.cfg.LeaderElectionIdentity),
-				LeaseDurationSeconds: int32Ptr(durSec),
-				AcquireTime:          &now,
-				RenewTime:            &now,
-				LeaseTransitions:     int32Ptr(0),
+				HolderIdentity:   strPtr(c.cfg.LeaderElectionIdentity),
+				AcquireTime:      &now,
+				LeaseTransitions: int32Ptr(0),
 			},
 		}
+		stamp(&newLease.Spec)
 		if _, createErr := c.client.CreateLease(ctx, newLease); createErr != nil {
 			if IsAlreadyExists(createErr) {
 				return false, nil
@@ -446,8 +398,7 @@ func (c *Controller) tryAcquireOrRenewLease(ctx context.Context) (bool, error) {
 		holder = *lease.Spec.HolderIdentity
 	}
 	if holder == c.cfg.LeaderElectionIdentity {
-		lease.Spec.RenewTime = &now
-		lease.Spec.LeaseDurationSeconds = int32Ptr(durSec)
+		stamp(&lease.Spec)
 		_, updateErr := c.client.UpdateLease(ctx, lease)
 		return updateErr == nil, updateErr
 	}
@@ -465,12 +416,10 @@ func (c *Controller) tryAcquireOrRenewLease(ctx context.Context) (bool, error) {
 	if lease.Spec.LeaseTransitions != nil {
 		transitions = *lease.Spec.LeaseTransitions
 	}
-	transitions++
 	lease.Spec.HolderIdentity = strPtr(c.cfg.LeaderElectionIdentity)
-	lease.Spec.LeaseDurationSeconds = int32Ptr(durSec)
 	lease.Spec.AcquireTime = &now
-	lease.Spec.RenewTime = &now
-	lease.Spec.LeaseTransitions = int32Ptr(transitions)
+	lease.Spec.LeaseTransitions = int32Ptr(transitions + 1)
+	stamp(&lease.Spec)
 	if _, updateErr := c.client.UpdateLease(ctx, lease); updateErr != nil {
 		if IsConflict(updateErr) {
 			return false, nil

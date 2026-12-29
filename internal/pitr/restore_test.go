@@ -607,8 +607,8 @@ func applyEntryToRestoredTable(col *durable.Table, entry ArchivedEntry) error {
 	if len(entry.Data) == 0 {
 		return nil
 	}
-	payload, cmd, isBatch := decodeArchivedCommand(entry.Data)
-	if isBatch {
+	_, payload, cmd, ok := unwrapCommandPayload(entry.Data)
+	if ok && cmd.Kind() == replication.CommandMutationBatch {
 		if cmd.MutationCount() == 0 {
 			return nil
 		}

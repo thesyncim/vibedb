@@ -58,6 +58,11 @@ func (w ArtifactAbandonmentWitness) Valid() bool {
 		w.SchemaGeneration == d.SchemaGeneration && w.ReplicaSetVersion == d.ReplicaSetVersion
 }
 
+func (w ArtifactAbandonmentWitness) matchesRequest(req SourceControlRequest) bool {
+	return w.Valid() && w.Operation == req.Operation && w.Step == req.Step &&
+		w.Owner == req.SourceNode && descriptorMatchesSourceRequest(w.Descriptor, req)
+}
+
 // AppendAbandonmentWitness appends the fixed, canonical replicated grammar.
 // It is deliberately independent of JSON encoders so byte identity is stable
 // across the catalog authority, source transport, and crash journal.
@@ -68,9 +73,7 @@ func AppendAbandonmentWitness(dst []byte, witness ArtifactAbandonmentWitness) ([
 	start := len(dst)
 	dst = append(dst, make([]byte, AbandonmentWitnessBytes)...)
 	out := dst[start:]
-	copy(out[:8], abandonmentWitnessMagic[:])
-	copy(out[8:40], witness.Operation[:])
-	copy(out[40:72], witness.Step[:])
+	appendControlRequestPrefix(out, abandonmentWitnessMagic, witness.Operation, witness.Step)
 	copy(out[72:104], witness.Artifact[:])
 	copy(out[104:120], witness.TargetStore[:])
 	binary.BigEndian.PutUint64(out[120:128], witness.TargetIncarnation)
@@ -90,24 +93,27 @@ func AppendAbandonmentWitness(dst []byte, witness ArtifactAbandonmentWitness) ([
 }
 
 func OpenAbandonmentWitness(raw []byte) (ArtifactAbandonmentWitness, error) {
-	if len(raw) != AbandonmentWitnessBytes || !bytes.Equal(raw[:8], abandonmentWitnessMagic[:]) {
+	if len(raw) != AbandonmentWitnessBytes {
 		return ArtifactAbandonmentWitness{}, ErrAbandonment
 	}
-	var witness ArtifactAbandonmentWitness
-	copy(witness.Operation[:], raw[8:40])
-	copy(witness.Step[:], raw[40:72])
+	op, step, err := openControlRequestPrefix(raw, abandonmentWitnessMagic, ErrAbandonment)
+	if err != nil {
+		return ArtifactAbandonmentWitness{}, err
+	}
+	witness := ArtifactAbandonmentWitness{
+		Operation: op, Step: step,
+		TargetIncarnation:       binary.BigEndian.Uint64(raw[120:128]),
+		SchemaGeneration:        binary.BigEndian.Uint64(raw[128:136]),
+		ReplicaSetVersion:       binary.BigEndian.Uint64(raw[136:144]),
+		OwnerEpoch:              binary.BigEndian.Uint64(raw[160:168]),
+		LeaseRevision:           binary.BigEndian.Uint64(raw[168:176]),
+		LeaseAppliedThrough:     binary.BigEndian.Uint64(raw[176:184]),
+		AbandonedAppliedThrough: binary.BigEndian.Uint64(raw[184:192]),
+		AuthorityRevision:       binary.BigEndian.Uint64(raw[192:200]),
+	}
 	copy(witness.Artifact[:], raw[72:104])
 	copy(witness.TargetStore[:], raw[104:120])
-	witness.TargetIncarnation = binary.BigEndian.Uint64(raw[120:128])
-	witness.SchemaGeneration = binary.BigEndian.Uint64(raw[128:136])
-	witness.ReplicaSetVersion = binary.BigEndian.Uint64(raw[136:144])
 	copy(witness.Owner[:], raw[144:160])
-	witness.OwnerEpoch = binary.BigEndian.Uint64(raw[160:168])
-	witness.LeaseRevision = binary.BigEndian.Uint64(raw[168:176])
-	witness.LeaseAppliedThrough = binary.BigEndian.Uint64(raw[176:184])
-	witness.AbandonedAppliedThrough = binary.BigEndian.Uint64(raw[184:192])
-	witness.AuthorityRevision = binary.BigEndian.Uint64(raw[192:200])
-	var err error
 	witness.Descriptor, err = OpenDescriptor(raw[200:])
 	if err != nil || !witness.Valid() {
 		return ArtifactAbandonmentWitness{}, errors.Join(ErrAbandonment, err)
@@ -146,24 +152,15 @@ func (journal *SourceFileJournal) ScanSourceExports(
 	if journal.closed {
 		return dst[:0], cursor, ErrSourceControl
 	}
-	count := 0
+	var matching []SourceControlRecord
 	for _, rec := range journal.records {
 		if bytes.Compare(rec.Request.Operation[:], cursor.AfterOperation[:]) > 0 {
-			count++
+			matching = append(matching, rec)
 		}
 	}
-	var matching []SourceControlRecord
-	if count > 0 {
-		matching = make([]SourceControlRecord, 0, count)
-		for _, rec := range journal.records {
-			if bytes.Compare(rec.Request.Operation[:], cursor.AfterOperation[:]) > 0 {
-				matching = append(matching, rec)
-			}
-		}
-		sort.Slice(matching, func(i, j int) bool {
-			return bytes.Compare(matching[i].Request.Operation[:], matching[j].Request.Operation[:]) < 0
-		})
-	}
+	sort.Slice(matching, func(i, j int) bool {
+		return bytes.Compare(matching[i].Request.Operation[:], matching[j].Request.Operation[:]) < 0
+	})
 	n := min(len(matching), cap(dst))
 	dst = dst[:n]
 	for i := range n {
@@ -235,9 +232,7 @@ func (collector *AbandonmentCollector) RunPass(
 			continue
 		}
 		pass.Witnessed++
-		if !witness.Valid() || witness.Operation != record.Request.Operation ||
-			witness.Step != record.Request.Step || witness.Owner != record.Request.SourceNode ||
-			!descriptorMatchesSourceRequest(witness.Descriptor, record.Request) {
+		if !witness.matchesRequest(record.Request) {
 			return pass, ErrAbandonment
 		}
 		owned, ownedErr := options.Repository.AbandonedArtifactBytes(witness)
@@ -292,12 +287,5 @@ func (r *Repository) AbandonedArtifactBytes(w ArtifactAbandonmentWitness) (uint6
 	if rec.descriptor != w.Descriptor {
 		return 0, ErrStaleFence
 	}
-	owned := uint64(DescriptorBytes) + rec.stageBytes
-	if rec.complete {
-		owned = uint64(DescriptorBytes) + rec.descriptor.ArtifactBytes
-	}
-	if rec.cursorLive {
-		owned += cursorBytes
-	}
-	return owned, nil
+	return rec.ownedBytes(true), nil
 }

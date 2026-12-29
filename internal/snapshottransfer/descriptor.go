@@ -7,9 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
 const (
@@ -50,10 +53,7 @@ type Descriptor struct {
 }
 
 func (d Descriptor) Valid() bool {
-	return d.Group.ClusterID != ([16]byte{}) &&
-		d.Group.ClusterIncarnation != ([16]byte{}) &&
-		d.Group.TopologyRecoveryEpoch != 0 &&
-		d.Group.ShardIncarnation != ([16]byte{}) && d.Group.GroupID != ([16]byte{}) &&
+	return validGroupKey(d.Group) &&
 		d.SourceMember != 0 && d.TargetMember != 0 &&
 		d.SourceMember != d.TargetMember && d.TargetStore != ([16]byte{}) &&
 		d.TargetIncarnation != 0 && d.SchemaGeneration != 0 &&
@@ -61,6 +61,28 @@ func (d Descriptor) Valid() bool {
 		d.Lineage != ([sha256.Size]byte{}) && d.ArtifactHash != ([sha256.Size]byte{}) &&
 		d.ArtifactBytes != 0 && d.ChunkBytes >= MinChunkBytes &&
 		d.ChunkBytes <= AbsoluteMaxChunkBytes
+}
+
+func validGroupKey(g raftmember.GroupKey) bool {
+	return g.ClusterID != ([16]byte{}) && g.ClusterIncarnation != ([16]byte{}) &&
+		g.TopologyRecoveryEpoch != 0 && g.ShardIncarnation != ([16]byte{}) && g.GroupID != ([16]byte{})
+}
+
+func appendGroupKey(dst []byte, g raftmember.GroupKey) {
+	copy(dst[0:16], g.ClusterID[:])
+	copy(dst[16:32], g.ClusterIncarnation[:])
+	binary.BigEndian.PutUint64(dst[32:40], g.TopologyRecoveryEpoch)
+	copy(dst[40:56], g.ShardIncarnation[:])
+	copy(dst[56:72], g.GroupID[:])
+}
+
+func openGroupKey(src []byte) (g raftmember.GroupKey) {
+	copy(g.ClusterID[:], src[0:16])
+	copy(g.ClusterIncarnation[:], src[16:32])
+	g.TopologyRecoveryEpoch = binary.BigEndian.Uint64(src[32:40])
+	copy(g.ShardIncarnation[:], src[40:56])
+	copy(g.GroupID[:], src[56:72])
+	return g
 }
 
 // AppendDescriptor appends the sole canonical descriptor grammar.
@@ -72,11 +94,7 @@ func AppendDescriptor(dst []byte, d Descriptor) ([]byte, error) {
 	dst = append(dst, make([]byte, DescriptorBytes)...)
 	b := dst[start:]
 	copy(b[:8], descriptorMagic[:])
-	copy(b[8:24], d.Group.ClusterID[:])
-	copy(b[24:40], d.Group.ClusterIncarnation[:])
-	binary.BigEndian.PutUint64(b[40:48], d.Group.TopologyRecoveryEpoch)
-	copy(b[48:64], d.Group.ShardIncarnation[:])
-	copy(b[64:80], d.Group.GroupID[:])
+	appendGroupKey(b[8:80], d.Group)
 	binary.BigEndian.PutUint64(b[80:88], d.SourceMember)
 	binary.BigEndian.PutUint64(b[88:96], d.TargetMember)
 	copy(b[96:112], d.TargetStore[:])
@@ -99,11 +117,7 @@ func OpenDescriptor(raw []byte) (Descriptor, error) {
 		return Descriptor{}, ErrDescriptor
 	}
 	var d Descriptor
-	copy(d.Group.ClusterID[:], raw[8:24])
-	copy(d.Group.ClusterIncarnation[:], raw[24:40])
-	d.Group.TopologyRecoveryEpoch = binary.BigEndian.Uint64(raw[40:48])
-	copy(d.Group.ShardIncarnation[:], raw[48:64])
-	copy(d.Group.GroupID[:], raw[64:80])
+	d.Group = openGroupKey(raw[8:80])
 	d.SourceMember = binary.BigEndian.Uint64(raw[80:88])
 	d.TargetMember = binary.BigEndian.Uint64(raw[88:96])
 	copy(d.TargetStore[:], raw[96:112])
@@ -120,4 +134,73 @@ func OpenDescriptor(raw []byte) (Descriptor, error) {
 		return Descriptor{}, ErrDescriptor
 	}
 	return d, nil
+}
+
+const controlResponsePrefixBytes = 88 + DescriptorBytes
+
+func appendControlResponsePrefix(
+	b []byte, magic [8]byte, state byte, revision uint64,
+	operation, step [32]byte, descriptor Descriptor, invalidErr error,
+) error {
+	copy(b[:8], magic[:])
+	b[8] = state
+	binary.BigEndian.PutUint64(b[16:24], revision)
+	copy(b[24:56], operation[:])
+	copy(b[56:88], step[:])
+	encoded, err := AppendDescriptor(b[88:88], descriptor)
+	if err != nil || len(encoded) != DescriptorBytes {
+		return errors.Join(invalidErr, err)
+	}
+	return nil
+}
+
+func openControlResponsePrefix(
+	raw []byte, magic [8]byte, validState func(byte) bool, invalidErr error,
+) (state byte, revision uint64, operation, step [32]byte, descriptor Descriptor, err error) {
+	if len(raw) < controlResponsePrefixBytes || !bytes.Equal(raw[:8], magic[:]) ||
+		!validState(raw[8]) || !allZero(raw[9:16]) {
+		return 0, 0, operation, step, descriptor, invalidErr
+	}
+	state = raw[8]
+	revision = binary.BigEndian.Uint64(raw[16:24])
+	copy(operation[:], raw[24:56])
+	copy(step[:], raw[56:88])
+	descriptor, err = OpenDescriptor(raw[88:controlResponsePrefixBytes])
+	if err != nil {
+		return 0, 0, operation, step, descriptor, errors.Join(invalidErr, err)
+	}
+	return state, revision, operation, step, descriptor, nil
+}
+
+func readFixed[T any](r io.Reader, buf []byte, open func([]byte) (T, error)) (T, error) {
+	if _, err := io.ReadFull(r, buf); err != nil {
+		var zero T
+		return zero, err
+	}
+	return open(buf)
+}
+
+func writeEncoded[T any](w io.Writer, buf []byte, v T, encode func([]byte, T) ([]byte, error)) error {
+	encoded, err := encode(buf[:0], v)
+	if err != nil {
+		return err
+	}
+	return writeFull(w, encoded)
+}
+
+func allZero(src []byte) bool {
+	for _, value := range src {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func setStreamDeadline(set func(time.Time) error, fn rafttransport.DeadlineFunc, zeroErr error) error {
+	deadline := fn()
+	if deadline.IsZero() {
+		return zeroErr
+	}
+	return set(deadline)
 }

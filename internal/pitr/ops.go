@@ -1,10 +1,9 @@
 package pitr
 
 import (
+	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -55,22 +53,8 @@ func ParseArchiveURI(uri string) (StoreConfig, error) {
 				return StoreConfig{}, fmt.Errorf("pitr: invalid s3 prefix %q: %w", prefix, err)
 			}
 		}
-		cfg := StoreConfig{
-			S3Bucket:          u.Host,
-			S3Prefix:          prefix,
-			S3Endpoint:        firstNonEmptyEnv("PITR_S3_ENDPOINT", "AWS_ENDPOINT_URL"),
-			S3Region:          firstNonEmptyEnv("PITR_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"),
-			S3AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
-			S3SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
-			S3SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
-			S3UsePathStyle:    parseEnvBool("PITR_S3_PATH_STYLE"),
-		}
-		if cfg.S3Region == "" {
-			cfg.S3Region = "us-east-1"
-		}
-		if cfg.S3Endpoint == "" {
-			cfg.S3Endpoint = fmt.Sprintf("https://s3.%s.amazonaws.com", cfg.S3Region)
-		}
+		cfg := StoreConfig{S3Bucket: u.Host, S3Prefix: prefix}
+		resolveS3Defaults(&cfg)
 		return cfg, nil
 	}
 	if strings.HasPrefix(trimmed, "file://") {
@@ -97,45 +81,29 @@ func OpenStore(cfg StoreConfig) (ObjectStore, error) {
 		return NewFileStore(dir)
 	}
 	if bucket != "" {
-		endpoint := strings.TrimSpace(cfg.S3Endpoint)
-		if endpoint == "" {
-			endpoint = firstNonEmptyEnv("PITR_S3_ENDPOINT", "AWS_ENDPOINT_URL")
-		}
-		region := strings.TrimSpace(cfg.S3Region)
-		if region == "" {
-			region = firstNonEmptyEnv("PITR_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION")
-		}
-		if region == "" {
-			region = "us-east-1"
-		}
-		if endpoint == "" {
-			endpoint = fmt.Sprintf("https://s3.%s.amazonaws.com", region)
-		}
-		accessKey := strings.TrimSpace(cfg.S3AccessKeyID)
-		if accessKey == "" {
-			accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
-		}
-		secretKey := strings.TrimSpace(cfg.S3SecretAccessKey)
-		if secretKey == "" {
-			secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-		}
-		sessionToken := strings.TrimSpace(cfg.S3SessionToken)
-		if sessionToken == "" {
-			sessionToken = os.Getenv("AWS_SESSION_TOKEN")
-		}
+		resolveS3Defaults(&cfg)
 		return NewS3Store(S3Config{
-			Endpoint:        endpoint,
-			Region:          region,
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
 			Bucket:          bucket,
 			Prefix:          cfg.S3Prefix,
-			AccessKeyID:     accessKey,
-			SecretAccessKey: secretKey,
-			SessionToken:    sessionToken,
-			UsePathStyle:    cfg.S3UsePathStyle || parseEnvBool("PITR_S3_PATH_STYLE"),
+			AccessKeyID:     cfg.S3AccessKeyID,
+			SecretAccessKey: cfg.S3SecretAccessKey,
+			SessionToken:    cfg.S3SessionToken,
+			UsePathStyle:    cfg.S3UsePathStyle,
 			Transport:       cfg.S3Transport,
 		})
 	}
 	return nil, fmt.Errorf("pitr: neither archive dir nor s3 bucket configured")
+}
+
+func resolveS3Defaults(cfg *StoreConfig) {
+	cfg.S3Region = cmp.Or(strings.TrimSpace(cfg.S3Region), firstNonEmptyEnv("PITR_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"), "us-east-1")
+	cfg.S3Endpoint = cmp.Or(strings.TrimSpace(cfg.S3Endpoint), firstNonEmptyEnv("PITR_S3_ENDPOINT", "AWS_ENDPOINT_URL"), fmt.Sprintf("https://s3.%s.amazonaws.com", cfg.S3Region))
+	cfg.S3AccessKeyID = cmp.Or(strings.TrimSpace(cfg.S3AccessKeyID), os.Getenv("AWS_ACCESS_KEY_ID"))
+	cfg.S3SecretAccessKey = cmp.Or(strings.TrimSpace(cfg.S3SecretAccessKey), os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	cfg.S3SessionToken = cmp.Or(strings.TrimSpace(cfg.S3SessionToken), os.Getenv("AWS_SESSION_TOKEN"))
+	cfg.S3UsePathStyle = cfg.S3UsePathStyle || parseEnvBool("PITR_S3_PATH_STYLE")
 }
 
 func firstNonEmptyEnv(keys ...string) string {
@@ -204,35 +172,56 @@ type ArchiveStatus struct {
 	Gaps              []ArchiveGap     `json:"gaps"`
 }
 
-func newBackupSummary(m *BaseBackupManifest, totalBytes int64) BackupSummary {
-	return BackupSummary{
-		BackupID:          m.BackupID,
-		BaseLSN:           m.BaseLSN,
-		TimestampUnixNano: m.TimestampUnixNano,
-		BaseBackupID:      m.BaseBackupID,
-		ParentBackupID:    m.ParentBackupID,
-		ChainDepth:        m.ChainDepth,
-		ReusedChunkCount:  m.ReusedChunkCount,
-		NewChunkCount:     m.NewChunkCount,
-		SavedBytes:        m.SavedBytes,
-		ArtifactCount:     len(m.Artifacts),
-		TotalBytes:        totalBytes,
+type archiveStats struct {
+	backups           []BackupSummary
+	segments          []SegmentSummary
+	earliestLSN       uint64
+	latestLSN         uint64
+	earliestTimestamp int64
+	latestTimestamp   int64
+	totalRecords      uint64
+	totalArchiveBytes int64
+}
+
+func (s *archiveStats) recordTimestamp(minTS, maxTS int64) {
+	if s.earliestTimestamp == 0 || (minTS > 0 && minTS < s.earliestTimestamp) {
+		s.earliestTimestamp = minTS
+	}
+	if maxTS > s.latestTimestamp {
+		s.latestTimestamp = maxTS
 	}
 }
 
-func newSegmentSummary(key string, hdr SegmentHeader, sum [32]byte, sizeBytes int64) SegmentSummary {
-	return SegmentSummary{
-		Key:               key,
-		SegmentID:         hdr.SegmentID,
-		FirstLSN:          hdr.FirstLSN,
-		LastLSN:           hdr.LastLSN,
-		MinTimestamp:      hdr.MinTimestamp,
-		MaxTimestamp:      hdr.MaxTimestamp,
-		RecordCount:       hdr.RecordCount,
-		SizeBytes:         sizeBytes,
-		UncompressedBytes: hdr.UncompressedLen,
-		Compression:       compressionName(hdr.Compression),
-		SHA256:            hex.EncodeToString(sum[:]),
+func (s *archiveStats) recordBackup(m *BaseBackupManifest, totalBytes int64) {
+	s.backups = append(s.backups, BackupSummary{
+		BackupID: m.BackupID, BaseLSN: m.BaseLSN, TimestampUnixNano: m.TimestampUnixNano,
+		BaseBackupID: m.BaseBackupID, ParentBackupID: m.ParentBackupID, ChainDepth: m.ChainDepth,
+		ReusedChunkCount: m.ReusedChunkCount, NewChunkCount: m.NewChunkCount, SavedBytes: m.SavedBytes,
+		ArtifactCount: len(m.Artifacts), TotalBytes: totalBytes,
+	})
+	s.latestLSN = max(s.latestLSN, m.BaseLSN)
+	s.recordTimestamp(m.TimestampUnixNano, m.TimestampUnixNano)
+}
+
+func (s *archiveStats) recordSegment(key string, hdr SegmentHeader, sum [32]byte, sizeBytes int64) {
+	s.segments = append(s.segments, SegmentSummary{
+		Key: key, SegmentID: hdr.SegmentID, FirstLSN: hdr.FirstLSN, LastLSN: hdr.LastLSN,
+		MinTimestamp: hdr.MinTimestamp, MaxTimestamp: hdr.MaxTimestamp, RecordCount: hdr.RecordCount,
+		SizeBytes: sizeBytes, UncompressedBytes: hdr.UncompressedLen,
+		Compression: compressionName(hdr.Compression), SHA256: hex.EncodeToString(sum[:]),
+	})
+	s.totalRecords += uint64(hdr.RecordCount)
+	s.totalArchiveBytes += sizeBytes
+	if s.earliestLSN == 0 || hdr.FirstLSN < s.earliestLSN {
+		s.earliestLSN = hdr.FirstLSN
+	}
+	s.latestLSN = max(s.latestLSN, hdr.LastLSN)
+	s.recordTimestamp(hdr.MinTimestamp, hdr.MaxTimestamp)
+}
+
+func (s *archiveStats) finalize(manifests []loadedManifest) {
+	if s.earliestLSN == 0 && len(manifests) > 0 {
+		s.earliestLSN = manifests[0].manifest.BaseLSN
 	}
 }
 
@@ -250,11 +239,8 @@ func compressionName(c CompressionKind) string {
 // InspectArchive verifies every base backup manifest, referenced artifact blob, and
 // WAL segment SHA-256 chain fail-closed, returning a structured ArchiveStatus summary.
 func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateOutputOp(ctx, store, 0); err != nil {
 		return ArchiveStatus{}, err
-	}
-	if store == nil {
-		return ArchiveStatus{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 
 	manifests, err := loadAllManifests(ctx, store)
@@ -266,12 +252,11 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 	if err != nil {
 		return ArchiveStatus{}, err
 	}
-	status := ArchiveStatus{
-		Owners:   owners,
-		Backups:  make([]BackupSummary, 0, len(manifests)),
-		Segments: make([]SegmentSummary, 0),
-		Gaps:     make([]ArchiveGap, 0),
+	stats := archiveStats{
+		backups:  make([]BackupSummary, 0, len(manifests)),
+		segments: make([]SegmentSummary, 0),
 	}
+	gaps := make([]ArchiveGap, 0)
 	tracker := newContinuityTracker()
 
 	idx := buildManifestIndex(manifests)
@@ -283,57 +268,15 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 		}
 	}
 
-	var verifiedBlobIdx bytemap.Table[uint32]
-	var verifiedBlobSizes []int64
+	var blobCache blobVerifyCache
 	for _, m := range manifests {
-		if err := ctx.Err(); err != nil {
+		backupBytes, newBytes, err := verifyBaseArtifacts(ctx, store, m.manifest.Artifacts, &blobCache, nil)
+		if err != nil {
 			return ArchiveStatus{}, err
 		}
-		var backupBytes int64
-		for _, art := range m.manifest.Artifacts {
-			if pos, ok := verifiedBlobIdx.GetString(art.SHA256); ok {
-				cachedSize := verifiedBlobSizes[pos]
-				if cachedSize != art.SizeBytes {
-					return ArchiveStatus{}, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d",
-						ErrCorrupted, art.Path, art.SizeBytes, cachedSize)
-				}
-				backupBytes += art.SizeBytes
-				continue
-			}
-			bKey := blobObjectKey(art.SHA256)
-			data, err := store.Get(ctx, bKey)
-			if err != nil {
-				if errors.Is(err, ErrNotFound) {
-					return ArchiveStatus{}, fmt.Errorf("%w: missing backup artifact blob %q for %q", ErrCorrupted, art.SHA256, art.Path)
-				}
-				return ArchiveStatus{}, fmt.Errorf("pitr: read backup artifact blob %q: %w", bKey, err)
-			}
-			if int64(len(data)) != art.SizeBytes {
-				return ArchiveStatus{}, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d",
-					ErrCorrupted, art.Path, art.SizeBytes, len(data))
-			}
-			actualSHA := sha256Hex(data)
-			if actualSHA != art.SHA256 {
-				return ArchiveStatus{}, fmt.Errorf("%w: artifact %q sha256 mismatch: manifest=%s actual=%s",
-					ErrCorrupted, art.Path, art.SHA256, actualSHA)
-			}
-			verifiedBlobIdx.PutString(art.SHA256, uint32(len(verifiedBlobSizes)))
-			verifiedBlobSizes = append(verifiedBlobSizes, int64(len(data)))
-			status.TotalArchiveBytes += int64(len(data))
-			backupBytes += art.SizeBytes
-		}
-		status.Backups = append(status.Backups, newBackupSummary(m.manifest, backupBytes))
-		if m.manifest.BaseLSN > status.LatestLSN {
-			status.LatestLSN = m.manifest.BaseLSN
-		}
-		if status.EarliestTimestamp == 0 || (m.manifest.TimestampUnixNano > 0 && m.manifest.TimestampUnixNano < status.EarliestTimestamp) {
-			status.EarliestTimestamp = m.manifest.TimestampUnixNano
-		}
-		if m.manifest.TimestampUnixNano > status.LatestTimestamp {
-			status.LatestTimestamp = m.manifest.TimestampUnixNano
-		}
+		stats.totalArchiveBytes += newBytes
+		stats.recordBackup(m.manifest, backupBytes)
 	}
-	status.BackupCount = len(status.Backups)
 
 	walObjs, err := store.List(ctx, prefixWAL)
 	if err != nil {
@@ -342,10 +285,11 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 
 	decoder := getPooledDecoder()
 	defer putPooledDecoder(decoder)
-
-	var prevHdr SegmentHeader
-	var prevSHA [32]byte
-	hasPrev := false
+	var chain walChainValidator
+	var oldestBaseLSN uint64
+	if len(manifests) > 0 {
+		oldestBaseLSN = manifests[0].manifest.BaseLSN
+	}
 
 	for _, obj := range walObjs {
 		if err := ctx.Err(); err != nil {
@@ -360,39 +304,11 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 			return ArchiveStatus{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
 		}
 		keyFirst, keyLast, keySegID, keyOK := parseWALSegmentObjectKey(obj.Key)
-		if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
-			return ArchiveStatus{}, fmt.Errorf("%w: segment %q key metadata (%d,%d,%d) != header (%d,%d,%d)",
-				ErrCorrupted, obj.Key, keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
+		// A non-genesis first WAL segment is valid only when manifests[0] covers FirstLSN-1.
+		if err := chain.verifyKeyAndHeader(obj.Key, hdr, keyFirst, keyLast, keySegID, keyOK, true, len(manifests) > 0, oldestBaseLSN); err != nil {
+			return ArchiveStatus{}, err
 		}
-
-		if hasPrev {
-			if hdr.FirstLSN != prevHdr.LastLSN+1 {
-				return ArchiveStatus{}, fmt.Errorf("%w: segment %q FirstLSN=%d != prev LastLSN+1=%d",
-					ErrLSNGap, obj.Key, hdr.FirstLSN, prevHdr.LastLSN+1)
-			}
-			if hdr.PrevSegmentSHA256 != prevSHA {
-				return ArchiveStatus{}, fmt.Errorf("%w: segment %q PrevSegmentSHA256 mismatch", ErrChainBroken, obj.Key)
-			}
-		} else if hdr.FirstLSN > 1 {
-			// A non-genesis first WAL segment is valid only when the oldest retained
-			// base backup covers FirstLSN-1 (e.g., after PruneBefore removed older
-			// segments). Checking only manifests[0] ensures a deleted early segment
-			// is never masked by a newer base backup.
-			if len(manifests) == 0 || manifests[0].manifest.BaseLSN < hdr.FirstLSN-1 {
-				return ArchiveStatus{}, fmt.Errorf("%w: first segment %q starts at LSN %d with no covering oldest base backup",
-					ErrLSNGap, obj.Key, hdr.FirstLSN)
-			}
-		} else {
-			var zeroSHA [32]byte
-			if hdr.PrevSegmentSHA256 != zeroSHA {
-				return ArchiveStatus{}, fmt.Errorf("%w: genesis segment %q must have zero PrevSegmentSHA256",
-					ErrChainBroken, obj.Key)
-			}
-		}
-
-		prevHdr = hdr
-		prevSHA = sum
-		hasPrev = true
+		chain.advance(hdr, sum)
 
 		if err := decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			gap, err := tracker.observe(rec)
@@ -400,49 +316,31 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 				return err
 			}
 			if gap != nil {
-				status.Gaps = append(status.Gaps, *gap)
+				gaps = append(gaps, *gap)
 			}
 			return nil
 		}); err != nil {
 			return ArchiveStatus{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
 		}
-
-		status.Segments = append(status.Segments, newSegmentSummary(obj.Key, hdr, sum, int64(len(raw))))
-		status.TotalRecords += uint64(hdr.RecordCount)
-		status.TotalArchiveBytes += int64(len(raw))
-
-		if status.EarliestLSN == 0 || hdr.FirstLSN < status.EarliestLSN {
-			status.EarliestLSN = hdr.FirstLSN
-		}
-		if hdr.LastLSN > status.LatestLSN {
-			status.LatestLSN = hdr.LastLSN
-		}
-		if status.EarliestTimestamp == 0 || (hdr.MinTimestamp > 0 && hdr.MinTimestamp < status.EarliestTimestamp) {
-			status.EarliestTimestamp = hdr.MinTimestamp
-		}
-		if hdr.MaxTimestamp > status.LatestTimestamp {
-			status.LatestTimestamp = hdr.MaxTimestamp
-		}
+		stats.recordSegment(obj.Key, hdr, sum, int64(len(raw)))
 	}
 
-	status.SegmentCount = len(status.Segments)
-	if status.EarliestLSN == 0 && len(manifests) > 0 {
-		status.EarliestLSN = manifests[0].manifest.BaseLSN
-	}
-	status.ChainVerified = true
-	status.Groups = tracker.ranges()
-	status.Continuous = len(status.Gaps) == 0
-	return status, nil
+	stats.finalize(manifests)
+	return ArchiveStatus{
+		Owners: owners, BackupCount: len(stats.backups), Backups: stats.backups,
+		SegmentCount: len(stats.segments), Segments: stats.segments,
+		EarliestLSN: stats.earliestLSN, LatestLSN: stats.latestLSN,
+		EarliestTimestamp: stats.earliestTimestamp, LatestTimestamp: stats.latestTimestamp,
+		TotalRecords: stats.totalRecords, TotalArchiveBytes: stats.totalArchiveBytes,
+		ChainVerified: true, Continuous: len(gaps) == 0, Groups: tracker.ranges(), Gaps: gaps,
+	}, nil
 }
 
 // PruneBeforeTime resolves cutoffUnixNano to the highest archived LSN with
 // timestamp <= cutoffUnixNano and delegates to PruneBefore.
 func PruneBeforeTime(ctx context.Context, store ObjectStore, cutoffUnixNano int64) (PruneResult, uint64, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateOutputOp(ctx, store, 0); err != nil {
 		return PruneResult{}, 0, err
-	}
-	if store == nil {
-		return PruneResult{}, 0, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 
 	manifests, err := loadAllManifests(ctx, store)
@@ -451,12 +349,15 @@ func PruneBeforeTime(ctx context.Context, store ObjectStore, cutoffUnixNano int6
 	}
 	var cutoffLSN uint64
 	found := false
+	updateCutoff := func(lsn uint64) {
+		if !found || lsn > cutoffLSN {
+			cutoffLSN = lsn
+			found = true
+		}
+	}
 	for _, m := range manifests {
 		if m.manifest.TimestampUnixNano <= cutoffUnixNano {
-			if !found || m.manifest.BaseLSN > cutoffLSN {
-				cutoffLSN = m.manifest.BaseLSN
-				found = true
-			}
+			updateCutoff(m.manifest.BaseLSN)
 		}
 	}
 
@@ -483,18 +384,12 @@ func PruneBeforeTime(ctx context.Context, store ObjectStore, cutoffUnixNano int6
 			continue
 		}
 		if hdr.MaxTimestamp <= cutoffUnixNano {
-			if !found || hdr.LastLSN > cutoffLSN {
-				cutoffLSN = hdr.LastLSN
-				found = true
-			}
+			updateCutoff(hdr.LastLSN)
 			continue
 		}
 		if err := decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			if rec.TimestampUnixNano <= cutoffUnixNano {
-				if !found || rec.LSN > cutoffLSN {
-					cutoffLSN = rec.LSN
-					found = true
-				}
+				updateCutoff(rec.LSN)
 			}
 			return nil
 		}); err != nil {
@@ -566,97 +461,65 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 	return exportToDirWithChunkSize(ctx, store, target, outDir, DefaultOutputSegmentBytes)
 }
 
-func exportToDirWithChunkSize(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string, maxSegmentBytes int) (ExportDirResult, error) {
+func validateOutputOp(ctx context.Context, store ObjectStore, maxSegmentBytes int) error {
 	if err := ctx.Err(); err != nil {
-		return ExportDirResult{}, err
+		return err
 	}
 	if store == nil {
-		return ExportDirResult{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
+		return fmt.Errorf("%w: nil object store", ErrCorrupted)
+	}
+	if maxSegmentBytes > DefaultMaxDecompressedSize {
+		return fmt.Errorf("%w: max output segment size %d exceeds decoder limit %d", ErrInvalidTarget, maxSegmentBytes, DefaultMaxDecompressedSize)
+	}
+	return nil
+}
+
+func (s *stagedOutput) commitSegments(w *segmentStreamWriter, name string, count int64, label string) (path string, lastSum, fileSHA [32]byte, segs int, err error) {
+	if count == 0 {
+		return "", [32]byte{}, [32]byte{}, 0, nil
+	}
+	path = filepath.Join(s.absOut, name)
+	segs, lastSum, fileSHA, err = w.Commit(path)
+	if err != nil {
+		return "", [32]byte{}, [32]byte{}, 0, fmt.Errorf("pitr: encode %s: %w", label, err)
+	}
+	return path, lastSum, fileSHA, segs, nil
+}
+
+func exportToDirWithChunkSize(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string, maxSegmentBytes int) (ExportDirResult, error) {
+	if err := validateOutputOp(ctx, store, maxSegmentBytes); err != nil {
+		return ExportDirResult{}, err
 	}
 	if strings.TrimSpace(outDir) == "" {
 		return ExportDirResult{}, fmt.Errorf("%w: empty output directory", ErrInvalidKey)
 	}
-	if maxSegmentBytes > DefaultMaxDecompressedSize {
-		return ExportDirResult{}, fmt.Errorf("%w: max output segment size %d exceeds decoder limit %d", ErrInvalidTarget, maxSegmentBytes, DefaultMaxDecompressedSize)
-	}
-	absOut, err := filepath.Abs(outDir)
-	if err != nil {
-		return ExportDirResult{}, fmt.Errorf("pitr: resolve output directory: %w", err)
-	}
-	_, statErr := os.Stat(absOut)
-	outExisted := statErr == nil
-	if err := os.MkdirAll(absOut, 0o750); err != nil {
-		return ExportDirResult{}, fmt.Errorf("pitr: create output directory: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed && !outExisted {
-			_ = os.RemoveAll(absOut)
-		}
-	}()
-
-	stageDir, err := os.MkdirTemp(absOut, ".pitr-export-stage-*")
-	if err != nil {
-		return ExportDirResult{}, fmt.Errorf("pitr: create export staging dir: %w", err)
-	}
-	defer func() {
-		_ = os.RemoveAll(stageDir)
-	}()
-
-	stageBaseDir := filepath.Join(stageDir, "base")
-	baseDir := filepath.Join(absOut, "base")
-	wroteBaseArtifact := false
-	segWriter := newSegmentStreamWriter(filepath.Join(stageDir, "wal_export.vpit"), maxSegmentBytes, DefaultCompression)
-	defer func() {
-		_ = segWriter.Close()
-	}()
-
-	recRes, err := NewReplayer(store).Recover(ctx, target,
-		func(art BackupArtifact, data []byte) error {
-			if err := ValidateKey(art.Path); err != nil {
-				return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
-			}
-			dest := filepath.Join(stageBaseDir, filepath.FromSlash(art.Path))
-			rel, relErr := filepath.Rel(stageBaseDir, dest)
-			if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("%w: artifact path escapes base dir: %q", ErrInvalidKey, art.Path)
-			}
-			if err := writeFileAtomic(dest, data); err != nil {
-				return err
-			}
-			wroteBaseArtifact = true
-			return nil
-		},
-		func(rec WALRecord) error {
-			return segWriter.AppendRecord(rec)
-		},
-	)
+	st, err := newStagedOutput(outDir, ".pitr-export-stage-*")
 	if err != nil {
 		return ExportDirResult{}, err
 	}
+	defer st.close()
 
-	if wroteBaseArtifact {
-		if err := os.RemoveAll(baseDir); err != nil {
-			return ExportDirResult{}, fmt.Errorf("pitr: replace base output dir: %w", err)
-		}
-		if err := os.Rename(stageBaseDir, baseDir); err != nil {
-			return ExportDirResult{}, fmt.Errorf("pitr: commit staged base dir: %w", err)
-		}
-		_ = syncDir(absOut)
+	baseDir := filepath.Join(st.absOut, "base")
+	segWriter := newSegmentStreamWriter(filepath.Join(st.stageDir, "wal_export.vpit"), maxSegmentBytes, DefaultCompression)
+	defer func() { _ = segWriter.Close() }()
+
+	recRes, err := NewReplayer(store).Recover(ctx, target, st.writeBaseArtifact, segWriter.AppendRecord)
+	if err != nil {
+		return ExportDirResult{}, err
+	}
+	if _, err := st.commitBase(); err != nil {
+		return ExportDirResult{}, err
+	}
+	if st.wroteBase {
+		_ = syncDir(st.absOut)
 	}
 
-	var (
-		recordsPath     string
-		recordsSHA      string
-		recordsSegments int
-	)
-	if recRes.RecordsReplayed > 0 {
-		recordsPath = filepath.Join(absOut, "wal_export.vpit")
-		segs, _, fileSHA, commitErr := segWriter.Commit(recordsPath)
-		if commitErr != nil {
-			return ExportDirResult{}, fmt.Errorf("pitr: encode exported WAL segment: %w", commitErr)
-		}
-		recordsSegments = segs
+	recordsPath, _, fileSHA, recordsSegments, err := st.commitSegments(segWriter, "wal_export.vpit", recRes.RecordsReplayed, "exported WAL segment")
+	if err != nil {
+		return ExportDirResult{}, err
+	}
+	var recordsSHA string
+	if recordsPath != "" {
 		recordsSHA = hex.EncodeToString(fileSHA[:])
 	}
 
@@ -675,15 +538,10 @@ func exportToDirWithChunkSize(ctx context.Context, store ObjectStore, target Rec
 		RecordsSHA256:                    recordsSHA,
 		RecordsSegments:                  recordsSegments,
 	}
-	manifestRaw, err := vibejson.Marshal(&manifest)
+	manifestPath, err := commitManifest(st, "export_manifest.vibejson", &manifest, false)
 	if err != nil {
-		return ExportDirResult{}, fmt.Errorf("pitr: marshal export manifest: %w", err)
-	}
-	manifestPath := filepath.Join(absOut, "export_manifest.vibejson")
-	if err := writeFileAtomic(manifestPath, manifestRaw); err != nil {
 		return ExportDirResult{}, err
 	}
-	committed = true
 
 	return ExportDirResult{
 		Recovery:        recRes,
@@ -692,6 +550,96 @@ func exportToDirWithChunkSize(ctx context.Context, store ObjectStore, target Rec
 		RecordsSegments: recordsSegments,
 		BaseDir:         baseDir,
 	}, nil
+}
+
+type stagedOutput struct {
+	absOut     string
+	stageDir   string
+	baseDir    string
+	outExisted bool
+	wroteBase  bool
+	committed  bool
+}
+
+func newStagedOutput(outDir, tempPattern string) (*stagedOutput, error) {
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return nil, fmt.Errorf("pitr: resolve output directory: %w", err)
+	}
+	_, statErr := os.Stat(absOut)
+	outExisted := statErr == nil
+	if err := os.MkdirAll(absOut, 0o750); err != nil {
+		return nil, fmt.Errorf("pitr: create output directory: %w", err)
+	}
+	stageDir, err := os.MkdirTemp(absOut, tempPattern)
+	if err != nil {
+		if !outExisted {
+			_ = os.RemoveAll(absOut)
+		}
+		return nil, fmt.Errorf("pitr: create staging dir: %w", err)
+	}
+	return &stagedOutput{
+		absOut:     absOut,
+		stageDir:   stageDir,
+		baseDir:    filepath.Join(stageDir, "base"),
+		outExisted: outExisted,
+	}, nil
+}
+
+func (s *stagedOutput) close() {
+	_ = os.RemoveAll(s.stageDir)
+	if !s.committed && !s.outExisted {
+		_ = os.RemoveAll(s.absOut)
+	}
+}
+
+func (s *stagedOutput) writeBaseArtifact(art BackupArtifact, data []byte) error {
+	if err := ValidateKey(art.Path); err != nil {
+		return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
+	}
+	dest, err := safeJoinUnder(s.baseDir, art.Path)
+	if err != nil {
+		return fmt.Errorf("%w: artifact path escapes base dir: %q", ErrInvalidKey, art.Path)
+	}
+	if err := writeFileAtomic(dest, data); err != nil {
+		return err
+	}
+	s.wroteBase = true
+	return nil
+}
+
+func (s *stagedOutput) commitBase() (string, error) {
+	if !s.wroteBase {
+		return "", nil
+	}
+	baseDir := filepath.Join(s.absOut, "base")
+	if err := os.RemoveAll(baseDir); err != nil {
+		return "", fmt.Errorf("pitr: replace base output dir: %w", err)
+	}
+	if err := os.Rename(s.baseDir, baseDir); err != nil {
+		return "", fmt.Errorf("pitr: commit staged base dir: %w", err)
+	}
+	return baseDir, nil
+}
+
+func commitManifest[T any](s *stagedOutput, name string, v *T, strictSync bool) (string, error) {
+	raw, err := vibejson.Marshal(v)
+	if err != nil {
+		return "", fmt.Errorf("pitr: marshal %s: %w", name, err)
+	}
+	path := filepath.Join(s.absOut, name)
+	if err := writeFileAtomic(path, raw); err != nil {
+		return "", err
+	}
+	if strictSync {
+		if err := syncDir(s.absOut); err != nil {
+			return "", fmt.Errorf("pitr: fsync output directory: %w", err)
+		}
+	} else {
+		_ = syncDir(s.absOut)
+	}
+	s.committed = true
+	return path, nil
 }
 
 func writeFileAtomic(target string, data []byte) error {
@@ -703,41 +651,5 @@ func writeFileAtomic(target string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("pitr: create temp file in %q: %w", parent, err)
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if len(data) > 0 {
-		n, err := tmp.Write(data)
-		if err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("pitr: write temp file %q: %w", tmpPath, err)
-		}
-		if n != len(data) {
-			_ = tmp.Close()
-			return fmt.Errorf("pitr: short write %q: %d != %d", tmpPath, n, len(data))
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("pitr: fsync temp file %q: %w", tmpPath, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("pitr: close temp file %q: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("pitr: rename %q -> %q: %w", tmpPath, target, err)
-	}
-	cleanup = false
-	_ = syncDir(parent)
-	return nil
-}
-
-// ComputeSHA256Hex returns the lowercase hex SHA-256 digest of data.
-func ComputeSHA256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return writeTempAndRename(tmp, tmp.Name(), target, data, false)
 }

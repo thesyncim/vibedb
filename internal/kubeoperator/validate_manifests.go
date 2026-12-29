@@ -3,8 +3,6 @@ package kubeoperator
 import (
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 )
 
@@ -144,7 +142,7 @@ func validateYAMLManifest(raw []byte, sentinel error, expectedDocs int, entryLab
 
 // ValidateCRDManifestFile reads and validates a CRD YAML file from disk.
 func ValidateCRDManifestFile(path string) error {
-	raw, err := readManifestFile(path)
+	raw, err := readBoundedFile(path, MaxManifestBytes, false, true, nil)
 	if err != nil {
 		return fmt.Errorf("%w: read %q: %v", ErrInvalidCRDManifest, path, err)
 	}
@@ -153,25 +151,9 @@ func ValidateCRDManifestFile(path string) error {
 
 // ValidateOperatorManifestFile reads and validates an operator deployment YAML file from disk.
 func ValidateOperatorManifestFile(path string) error {
-	raw, err := readManifestFile(path)
+	raw, err := readBoundedFile(path, MaxManifestBytes, false, true, nil)
 	if err != nil {
 		return fmt.Errorf("%w: read %q: %v", ErrInvalidOperatorManifest, path, err)
 	}
 	return ValidateOperatorManifest(raw)
-}
-
-func readManifestFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, MaxManifestBytes+1))
-	closeErr := f.Close()
-	if readErr != nil || closeErr != nil {
-		return nil, errors.Join(readErr, closeErr)
-	}
-	if len(raw) > MaxManifestBytes {
-		return nil, fmt.Errorf("manifest exceeds %d bytes", MaxManifestBytes)
-	}
-	return raw, nil
 }

@@ -1,12 +1,14 @@
 package kubeoperator
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -210,37 +212,19 @@ func (c *VibeDBCluster) ApplyDefaults() {
 	if c == nil {
 		return
 	}
-	if c.APIVersion == "" {
-		c.APIVersion = CRDAPIVersion
-	}
-	if c.Kind == "" {
-		c.Kind = CRDKind
-	}
-	if c.Spec.Shards.Replicas == 0 {
-		c.Spec.Shards.Replicas = DefaultShardReplicas
-	}
-	if c.Spec.Shards.StorageSize == "" {
-		c.Spec.Shards.StorageSize = DefaultShardStorage
-	}
-	if c.Spec.Gateways.Replicas == 0 {
-		c.Spec.Gateways.Replicas = DefaultGatewayReplicas
-	}
-	if c.Spec.Gateways.ServiceType == "" {
-		c.Spec.Gateways.ServiceType = DefaultGatewayService
-	}
+	c.APIVersion = cmp.Or(c.APIVersion, CRDAPIVersion)
+	c.Kind = cmp.Or(c.Kind, CRDKind)
+	c.Spec.Shards.Replicas = cmp.Or(c.Spec.Shards.Replicas, DefaultShardReplicas)
+	c.Spec.Shards.StorageSize = cmp.Or(c.Spec.Shards.StorageSize, DefaultShardStorage)
+	c.Spec.Gateways.Replicas = cmp.Or(c.Spec.Gateways.Replicas, DefaultGatewayReplicas)
+	c.Spec.Gateways.ServiceType = cmp.Or(c.Spec.Gateways.ServiceType, DefaultGatewayService)
+	c.Spec.UpgradePolicy.DrainTimeout = cmp.Or(c.Spec.UpgradePolicy.DrainTimeout, DefaultDrainTimeout.String())
+	c.Spec.UpgradePolicy.ReadinessTimeout = cmp.Or(c.Spec.UpgradePolicy.ReadinessTimeout, DefaultReadinessTimeout.String())
 	if c.Spec.UpgradePolicy.MaxUnavailable == nil {
-		v := DefaultMaxUnavailable
-		c.Spec.UpgradePolicy.MaxUnavailable = &v
-	}
-	if c.Spec.UpgradePolicy.DrainTimeout == "" {
-		c.Spec.UpgradePolicy.DrainTimeout = DefaultDrainTimeout.String()
+		c.Spec.UpgradePolicy.MaxUnavailable = int32Ptr(DefaultMaxUnavailable)
 	}
 	if c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll == nil {
-		v := true
-		c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll = &v
-	}
-	if c.Spec.UpgradePolicy.ReadinessTimeout == "" {
-		c.Spec.UpgradePolicy.ReadinessTimeout = DefaultReadinessTimeout.String()
+		c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll = boolPtr(true)
 	}
 	if c.Spec.Backup.Enabled && c.Spec.Backup.RetentionDays == 0 {
 		c.Spec.Backup.RetentionDays = DefaultRetentionDays
@@ -251,22 +235,24 @@ func validatePositiveDuration(field, raw string) error {
 	if raw == "" {
 		return nil
 	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return fmt.Errorf("%w: invalid %s %q", ErrInvalidClusterSpec, field, raw)
+	if d, err := time.ParseDuration(raw); err != nil || d <= 0 {
+		return specErr("invalid %s %q", field, raw)
 	}
 	return nil
+}
+
+func specErr(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidClusterSpec}, args...)...)
 }
 
 func parseDurationOr(raw string, fallback time.Duration) time.Duration {
 	if raw == "" {
 		return fallback
 	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return fallback
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
 	}
-	return d
+	return fallback
 }
 
 // Validate checks syntactic and semantic invariants of a VibeDBCluster.
@@ -274,67 +260,51 @@ func parseDurationOr(raw string, fallback time.Duration) time.Duration {
 // controller can surface a Degraded status condition without rejecting admission.
 func (c *VibeDBCluster) Validate() error {
 	if c == nil {
-		return fmt.Errorf("%w: nil cluster", ErrInvalidClusterSpec)
+		return specErr("nil cluster")
 	}
-	if !isDNSLabel(c.Metadata.Name) {
-		return fmt.Errorf("%w: invalid metadata.name %q", ErrInvalidClusterSpec, c.Metadata.Name)
+	for _, chk := range []struct {
+		ok   bool
+		msg  string
+		args []any
+	}{
+		{isDNSLabel(c.Metadata.Name), "invalid metadata.name %q", []any{c.Metadata.Name}},
+		{isDNSLabel(c.Metadata.Namespace), "invalid metadata.namespace %q", []any{c.Metadata.Namespace}},
+		{isImageRef(c.Spec.Image), "invalid spec.image %q", []any{c.Spec.Image}},
+		{c.Spec.Shards.Replicas >= 1, "spec.shards.replicas must be >= 1, got %d", []any{c.Spec.Shards.Replicas}},
+		{isQuantity(c.Spec.Shards.StorageSize), "invalid spec.shards.storageSize %q", []any{c.Spec.Shards.StorageSize}},
+		{c.Spec.Shards.StorageClassName == "" || isDNSLabel(c.Spec.Shards.StorageClassName), "invalid spec.shards.storageClassName %q", []any{c.Spec.Shards.StorageClassName}},
+		{c.Spec.Shards.MemoryBudgetBytes >= 0, "spec.shards.memoryBudgetBytes must be >= 0", nil},
+		{c.Spec.Gateways.Replicas >= 1, "spec.gateways.replicas must be >= 1, got %d", []any{c.Spec.Gateways.Replicas}},
+		{c.Spec.Gateways.ServiceType == "ClusterIP" || c.Spec.Gateways.ServiceType == "NodePort" || c.Spec.Gateways.ServiceType == "LoadBalancer", "invalid spec.gateways.serviceType %q", []any{c.Spec.Gateways.ServiceType}},
+		{c.Spec.TLS.SecretName == "" || isDNSLabel(c.Spec.TLS.SecretName), "invalid spec.tls.secretName %q", []any{c.Spec.TLS.SecretName}},
+		{c.Spec.UpgradePolicy.MaxUnavailable == nil || *c.Spec.UpgradePolicy.MaxUnavailable >= 1, "spec.upgradePolicy.maxUnavailable must be >= 1", nil},
+	} {
+		if !chk.ok {
+			return specErr(chk.msg, chk.args...)
+		}
 	}
-	if !isDNSLabel(c.Metadata.Namespace) {
-		return fmt.Errorf("%w: invalid metadata.namespace %q", ErrInvalidClusterSpec, c.Metadata.Namespace)
-	}
-	if !isImageRef(c.Spec.Image) {
-		return fmt.Errorf("%w: invalid spec.image %q", ErrInvalidClusterSpec, c.Spec.Image)
-	}
-	if c.Spec.Shards.Replicas < 1 {
-		return fmt.Errorf("%w: spec.shards.replicas must be >= 1, got %d", ErrInvalidClusterSpec, c.Spec.Shards.Replicas)
-	}
-	if !isQuantity(c.Spec.Shards.StorageSize) {
-		return fmt.Errorf("%w: invalid spec.shards.storageSize %q", ErrInvalidClusterSpec, c.Spec.Shards.StorageSize)
-	}
-	if c.Spec.Shards.StorageClassName != "" && !isDNSLabel(c.Spec.Shards.StorageClassName) {
-		return fmt.Errorf("%w: invalid spec.shards.storageClassName %q", ErrInvalidClusterSpec, c.Spec.Shards.StorageClassName)
-	}
-	if c.Spec.Shards.MemoryBudgetBytes < 0 {
-		return fmt.Errorf("%w: spec.shards.memoryBudgetBytes must be >= 0", ErrInvalidClusterSpec)
-	}
-	if c.Spec.Gateways.Replicas < 1 {
-		return fmt.Errorf("%w: spec.gateways.replicas must be >= 1, got %d", ErrInvalidClusterSpec, c.Spec.Gateways.Replicas)
-	}
-	switch c.Spec.Gateways.ServiceType {
-	case "ClusterIP", "NodePort", "LoadBalancer":
-	default:
-		return fmt.Errorf("%w: invalid spec.gateways.serviceType %q", ErrInvalidClusterSpec, c.Spec.Gateways.ServiceType)
-	}
-	if c.Spec.TLS.SecretName != "" && !isDNSLabel(c.Spec.TLS.SecretName) {
-		return fmt.Errorf("%w: invalid spec.tls.secretName %q", ErrInvalidClusterSpec, c.Spec.TLS.SecretName)
-	}
-	if err := validatePositiveDuration("spec.tls.rotationInterval", c.Spec.TLS.RotationInterval); err != nil {
-		return err
-	}
-	if c.Spec.UpgradePolicy.MaxUnavailable != nil && *c.Spec.UpgradePolicy.MaxUnavailable < 1 {
-		return fmt.Errorf("%w: spec.upgradePolicy.maxUnavailable must be >= 1", ErrInvalidClusterSpec)
-	}
-	if err := validatePositiveDuration("spec.upgradePolicy.drainTimeout", c.Spec.UpgradePolicy.DrainTimeout); err != nil {
-		return err
-	}
-	if err := validatePositiveDuration("spec.upgradePolicy.readinessTimeout", c.Spec.UpgradePolicy.ReadinessTimeout); err != nil {
-		return err
+	for _, d := range [][2]string{
+		{"spec.tls.rotationInterval", c.Spec.TLS.RotationInterval},
+		{"spec.upgradePolicy.drainTimeout", c.Spec.UpgradePolicy.DrainTimeout},
+		{"spec.upgradePolicy.readinessTimeout", c.Spec.UpgradePolicy.ReadinessTimeout},
+	} {
+		if err := validatePositiveDuration(d[0], d[1]); err != nil {
+			return err
+		}
 	}
 	if c.Spec.Backup.Enabled {
 		if len(strings.Fields(c.Spec.Backup.Schedule)) != 5 {
-			return fmt.Errorf("%w: spec.backup.schedule must be a 5-field cron expression, got %q", ErrInvalidClusterSpec, c.Spec.Backup.Schedule)
+			return specErr("spec.backup.schedule must be a 5-field cron expression, got %q", c.Spec.Backup.Schedule)
 		}
 		if err := validateURI(c.Spec.Backup.RepositoryURI); err != nil {
-			return fmt.Errorf("%w: invalid spec.backup.repositoryURI: %v", ErrInvalidClusterSpec, err)
+			return specErr("invalid spec.backup.repositoryURI: %v", err)
 		}
 		if c.Spec.Backup.RetentionDays < 1 {
-			return fmt.Errorf("%w: spec.backup.retentionDays must be >= 1", ErrInvalidClusterSpec)
+			return specErr("spec.backup.retentionDays must be >= 1")
 		}
 	}
 	if c.Spec.Restore != nil {
-		if err := c.Spec.Restore.validate(); err != nil {
-			return err
-		}
+		return c.Spec.Restore.validate()
 	}
 	return nil
 }
@@ -351,18 +321,17 @@ func validateURI(raw string) error {
 }
 
 func (r *RestoreSpec) validate() error {
-	hasLocal := r.RootDir != "" || r.TemplatePath != "" || r.OperationPath != "" || r.ArtifactPath != ""
-	if r.BackupURI == "" && !hasLocal {
-		return fmt.Errorf("%w: spec.restore requires backupURI or local restore paths", ErrInvalidClusterSpec)
+	if r.BackupURI == "" && r.RootDir == "" && r.TemplatePath == "" && r.OperationPath == "" && r.ArtifactPath == "" {
+		return specErr("spec.restore requires backupURI or local restore paths")
 	}
 	if r.BackupURI != "" {
 		if err := validateURI(r.BackupURI); err != nil {
-			return fmt.Errorf("%w: invalid spec.restore.backupURI: %v", ErrInvalidClusterSpec, err)
+			return specErr("invalid spec.restore.backupURI: %v", err)
 		}
 	}
 	if r.PointInTime != "" {
 		if _, err := time.Parse(time.RFC3339, r.PointInTime); err != nil {
-			return fmt.Errorf("%w: spec.restore.pointInTime must be RFC3339: %v", ErrInvalidClusterSpec, err)
+			return specErr("spec.restore.pointInTime must be RFC3339: %v", err)
 		}
 	}
 	return nil
@@ -475,25 +444,12 @@ func (c *VibeDBCluster) DeepCopy() *VibeDBCluster {
 	out.Metadata = c.Metadata.DeepCopy()
 	out.Spec.Shards.Resources = c.Spec.Shards.Resources.DeepCopy()
 	out.Spec.Gateways.Resources = c.Spec.Gateways.Resources.DeepCopy()
-	if c.Spec.Restore != nil {
-		rc := *c.Spec.Restore
-		out.Spec.Restore = &rc
-	}
-	if c.Spec.UpgradePolicy.MaxUnavailable != nil {
-		v := *c.Spec.UpgradePolicy.MaxUnavailable
-		out.Spec.UpgradePolicy.MaxUnavailable = &v
-	}
-	if c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll != nil {
-		v := *c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll
-		out.Spec.UpgradePolicy.VerifyQuorumBeforeRoll = &v
-	}
-	if c.Status.LastBackupTime != nil {
-		t := *c.Status.LastBackupTime
-		out.Status.LastBackupTime = &t
-	}
+	out.Spec.Restore = clonePtr(c.Spec.Restore)
+	out.Spec.UpgradePolicy.MaxUnavailable = clonePtr(c.Spec.UpgradePolicy.MaxUnavailable)
+	out.Spec.UpgradePolicy.VerifyQuorumBeforeRoll = clonePtr(c.Spec.UpgradePolicy.VerifyQuorumBeforeRoll)
+	out.Status.LastBackupTime = clonePtr(c.Status.LastBackupTime)
 	if len(c.Status.Conditions) > 0 {
-		out.Status.Conditions = make([]Condition, len(c.Status.Conditions))
-		copy(out.Status.Conditions, c.Status.Conditions)
+		out.Status.Conditions = slices.Clone(c.Status.Conditions)
 	}
 	return &out
 }

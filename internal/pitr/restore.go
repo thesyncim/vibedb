@@ -12,7 +12,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson"
 )
 
 // RestoreOptions configures RestoreToPointInTime.
@@ -78,19 +77,12 @@ func RestoreToPointInTime(
 	store ObjectStore,
 	opts RestoreOptions,
 ) (RestoreResult, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateOutputOp(ctx, store, opts.MaxOutputSegmentBytes); err != nil {
 		return RestoreResult{}, err
-	}
-	if store == nil {
-		return RestoreResult{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 	outDir := strings.TrimSpace(opts.OutputDir)
 	if opts.Machine == nil && outDir == "" {
 		return RestoreResult{}, fmt.Errorf("%w: specify either Machine or OutputDir", ErrInvalidTarget)
-	}
-	if opts.MaxOutputSegmentBytes > DefaultMaxDecompressedSize {
-		return RestoreResult{}, fmt.Errorf("%w: max output segment size %d exceeds decoder limit %d",
-			ErrInvalidTarget, opts.MaxOutputSegmentBytes, DefaultMaxDecompressedSize)
 	}
 
 	// Direct machine-only replay.
@@ -107,50 +99,14 @@ func RestoreToPointInTime(
 		return RestoreResult{Replay: replayRes}, nil
 	}
 
-	absOut, err := filepath.Abs(outDir)
+	st, err := newStagedOutput(outDir, ".pitr-restore-stage-*")
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("pitr: resolve output directory: %w", err)
+		return RestoreResult{}, err
 	}
-	_, statErr := os.Stat(absOut)
-	outExisted := statErr == nil
-	if err := os.MkdirAll(absOut, 0o750); err != nil {
-		return RestoreResult{}, fmt.Errorf("pitr: create output directory: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed && !outExisted {
-			_ = os.RemoveAll(absOut)
-		}
-	}()
-
-	stageDir, err := os.MkdirTemp(absOut, ".pitr-restore-stage-*")
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("pitr: create restore staging dir: %w", err)
-	}
-	defer func() {
-		_ = os.RemoveAll(stageDir)
-	}()
-
-	stageBaseDir := filepath.Join(stageDir, "base")
-	wroteBase := false
-	baseHandler := func(art BackupArtifact, data []byte) error {
-		if err := ValidateKey(art.Path); err != nil {
-			return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
-		}
-		dest := filepath.Join(stageBaseDir, filepath.FromSlash(art.Path))
-		rel, relErr := filepath.Rel(stageBaseDir, dest)
-		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("%w: artifact path escapes base dir: %q", ErrInvalidKey, art.Path)
-		}
-		if err := writeFileAtomic(dest, data); err != nil {
-			return err
-		}
-		wroteBase = true
-		return nil
-	}
+	defer st.close()
 
 	// Open staged durable table to materialize replayed KV/mutation state.
-	stageDBPath := filepath.Join(stageDir, "restored.vdb")
+	stageDBPath := filepath.Join(st.stageDir, "restored.vdb")
 	dbFile, restoredCol, err := openStagedRestoreDB(stageDBPath)
 	if err != nil {
 		return RestoreResult{}, err
@@ -169,7 +125,7 @@ func RestoreToPointInTime(
 		_ = closeDB()
 	}()
 
-	segWriter := newSegmentStreamWriter(filepath.Join(stageDir, "replayed.vpit"), opts.MaxOutputSegmentBytes, DefaultCompression)
+	segWriter := newSegmentStreamWriter(filepath.Join(st.stageDir, "replayed.vpit"), opts.MaxOutputSegmentBytes, DefaultCompression)
 	defer func() {
 		_ = segWriter.Close()
 	}()
@@ -209,7 +165,7 @@ func RestoreToPointInTime(
 		Group:             opts.Group,
 		UntilIndex:        opts.UntilIndex,
 		UntilTimeUnixNano: opts.UntilTimeUnixNano,
-		BaseHandler:       baseHandler,
+		BaseHandler:       st.writeBaseArtifact,
 	}, sink, singlePass)
 	if err != nil {
 		return RestoreResult{}, err
@@ -226,18 +182,12 @@ func RestoreToPointInTime(
 		return RestoreResult{}, fmt.Errorf("pitr: finalize staged restore db: %w", err)
 	}
 
-	var baseDir string
-	if wroteBase {
-		baseDir = filepath.Join(absOut, "base")
-		if err := os.RemoveAll(baseDir); err != nil {
-			return RestoreResult{}, fmt.Errorf("pitr: replace base output dir: %w", err)
-		}
-		if err := os.Rename(stageBaseDir, baseDir); err != nil {
-			return RestoreResult{}, fmt.Errorf("pitr: commit staged base dir: %w", err)
-		}
+	baseDir, err := st.commitBase()
+	if err != nil {
+		return RestoreResult{}, err
 	}
 
-	restoredDBPath := filepath.Join(absOut, "restored.vdb")
+	restoredDBPath := filepath.Join(st.absOut, "restored.vdb")
 	stageJournalPath := durable.RecoveryJournalPath(stageDBPath)
 	destJournalPath := durable.RecoveryJournalPath(restoredDBPath)
 	if _, jErr := os.Stat(stageJournalPath); jErr == nil {
@@ -255,18 +205,12 @@ func RestoreToPointInTime(
 		return RestoreResult{}, fmt.Errorf("pitr: commit restored db: %w", err)
 	}
 
-	var (
-		replayedPath     string
-		replayedSHA      string
-		replayedSegments int
-	)
-	if replayedLSN > 0 {
-		replayedPath = filepath.Join(absOut, "replayed.vpit")
-		segs, lastSegSum, _, commitErr := segWriter.Commit(replayedPath)
-		if commitErr != nil {
-			return RestoreResult{}, fmt.Errorf("pitr: encode replayed segment: %w", commitErr)
-		}
-		replayedSegments = segs
+	replayedPath, lastSegSum, _, replayedSegments, err := st.commitSegments(segWriter, "replayed.vpit", int64(replayedLSN), "replayed segment")
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	var replayedSHA string
+	if replayedPath != "" {
 		replayedSHA = hex.EncodeToString(lastSegSum[:])
 	}
 
@@ -287,22 +231,14 @@ func RestoreToPointInTime(
 		ReplayedSegments:       replayedSegments,
 		RestoredAtUnixNano:     time.Now().UTC().UnixNano(),
 	}
-	manifestRaw, err := vibejson.Marshal(&manifest)
+	manifestPath, err := commitManifest(st, "restore_manifest.vibejson", &manifest, true)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("pitr: marshal restore manifest: %w", err)
-	}
-	manifestPath := filepath.Join(absOut, "restore_manifest.vibejson")
-	if err := writeFileAtomic(manifestPath, manifestRaw); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := syncDir(absOut); err != nil {
-		return RestoreResult{}, fmt.Errorf("pitr: fsync output directory: %w", err)
-	}
-	committed = true
 
 	return RestoreResult{
 		Replay:              replayRes,
-		OutputDir:           absOut,
+		OutputDir:           st.absOut,
 		ManifestPath:        manifestPath,
 		ReplayedSegmentPath: replayedPath,
 		RestoredDBPath:      restoredDBPath,

@@ -88,7 +88,7 @@ func verifyReplicatedArtifactWithHashBudgeted(
 	}
 	var src io.Reader = f
 	if budget != nil {
-		src = budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
+		src = budgetedReader{ctx: ctx, budget: budget, lease: lease, reader: f, cost: verifyReadCost}
 	}
 	scratch := verifierScratchPool.Get()
 	defer scratch.release()
@@ -163,7 +163,7 @@ func verifyFileHashBudgeted(
 	defer sha256Pool.Put(s)
 	var reader io.Reader = f
 	if budget != nil {
-		reader = budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
+		reader = budgetedReader{ctx: ctx, budget: budget, lease: lease, reader: f, cost: verifyReadCost}
 	}
 	if _, err := io.CopyN(s.h, reader, int64(d.ArtifactBytes)); err != nil {
 		return err

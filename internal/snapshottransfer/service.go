@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -152,10 +153,7 @@ func (s *Service) Serve(ctx context.Context, conn rafttransport.PeerConnection) 
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	var request [requestBytes]byte
-	if deadline := s.readDeadline(); deadline.IsZero() {
-		_ = conn.Close()
-		return ErrBound
-	} else if err := conn.SetReadDeadline(deadline); err != nil {
+	if err := setStreamDeadline(conn.SetReadDeadline, s.readDeadline, ErrBound); err != nil {
 		_ = conn.Close()
 		return err
 	}
@@ -197,7 +195,7 @@ func refuseStream(conn rafttransport.PeerConnection, writeDeadline rafttransport
 	if writeDeadline == nil {
 		return
 	}
-	if deadline := writeDeadline(); deadline.IsZero() || conn.SetWriteDeadline(deadline) != nil {
+	if err := setStreamDeadline(conn.SetWriteDeadline, writeDeadline, ErrBound); err != nil {
 		return
 	}
 	response := refusalResponse(status)
@@ -254,16 +252,10 @@ func (s *Service) answerAdmitted(
 	if err != nil || local != d.SourceMember || !s.authorize(d) {
 		return ErrStaleFence
 	}
-	charge := int64(d.ChunkBytes)
-	for {
-		current := s.inflight.Load()
-		if current > s.maxInflight-charge {
-			return errAdmission
-		}
-		if s.inflight.CompareAndSwap(current, current+charge) {
-			break
-		}
+	if !tryAddBounded(&s.inflight, s.maxInflight, int64(d.ChunkBytes)) {
+		return errAdmission
 	}
+	charge := int64(d.ChunkBytes)
 	defer s.inflight.Add(-charge)
 	var bufferLease *migrationbudget.BufferLease
 	workspaceBytes := uint64(d.ChunkBytes)
@@ -300,7 +292,7 @@ func (s *Service) answerAdmitted(
 			return ErrBound
 		}
 		delta := int64(workspaceBytes) - int64(cap(workspace))
-		if s.reserveResident(delta) {
+		if tryAddBounded(&s.resident, s.maxInflight, delta) {
 			workspace = make([]byte, 0, workspaceBytes)
 			slot.chunk = workspace
 			retain = true
@@ -324,23 +316,18 @@ func (s *Service) answerAdmitted(
 	}
 	chunkLimit := uint32(workspaceBytes)
 	if s.budget != nil {
-		var ok bool
-		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceCPU, chunkLimit); !ok {
-			return ErrBound
-		}
-		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceDiskRead, chunkLimit); !ok {
-			return ErrBound
-		}
-		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceNetworkSend, chunkLimit); !ok {
-			return ErrBound
+		for _, res := range [3]migrationbudget.Resource{
+			migrationbudget.ResourceCPU, migrationbudget.ResourceDiskRead, migrationbudget.ResourceNetworkSend,
+		} {
+			var ok bool
+			if chunkLimit, ok = clampChunkToBurst(s.budget, res, chunkLimit); !ok {
+				return ErrBound
+			}
 		}
 	}
 	expected := expectedChunkBytesLimited(d, offset, chunkLimit)
 	if expected != 0 && s.budget != nil {
-		readBytes, budgetErr := consumeBudgetBytes(ctx, s.budget, lease, expected,
-			func(bytes uint64) migrationbudget.Cost {
-				return migrationbudget.Cost{DiskRead: bytes}
-			})
+		readBytes, budgetErr := consumeBudgetBytes(ctx, s.budget, lease, expected, diskReadCost)
 		if budgetErr != nil {
 			return budgetErr
 		}
@@ -364,10 +351,7 @@ func (s *Service) answerAdmitted(
 		lease = nil
 	}
 	if len(chunk) != 0 && s.budget != nil {
-		wireBytes, budgetErr := consumeBudgetBytes(ctx, s.budget, nil, uint64(len(chunk)),
-			func(bytes uint64) migrationbudget.Cost {
-				return migrationbudget.Cost{NetworkSend: bytes}
-			})
+		wireBytes, budgetErr := consumeBudgetBytes(ctx, s.budget, nil, uint64(len(chunk)), netSendCost)
 		if budgetErr != nil {
 			return budgetErr
 		}
@@ -395,9 +379,7 @@ func (s *Service) answerAdmitted(
 	// Pace first, then install a fresh transport deadline. A deliberately slow
 	// node budget must not spend the entire wire deadline before the write even
 	// starts.
-	if deadline := s.writeDeadline(); deadline.IsZero() {
-		return ErrBound
-	} else if err := conn.SetWriteDeadline(deadline); err != nil {
+	if err := setStreamDeadline(conn.SetWriteDeadline, s.writeDeadline, ErrBound); err != nil {
 		return err
 	}
 	*responded = true
@@ -440,13 +422,16 @@ func clampChunkToBurst(budget *migrationbudget.Budget, resource migrationbudget.
 	return limit, true
 }
 
-func (s *Service) reserveResident(bytes int64) bool {
+func tryAddBounded(counter *atomic.Int64, limit, delta int64) bool {
+	if delta < 0 {
+		return false
+	}
 	for {
-		current := s.resident.Load()
-		if bytes < 0 || current > s.maxInflight-bytes {
+		current := counter.Load()
+		if current > limit-delta {
 			return false
 		}
-		if s.resident.CompareAndSwap(current, current+bytes) {
+		if counter.CompareAndSwap(current, current+delta) {
 			return true
 		}
 	}
@@ -555,6 +540,19 @@ func streamFailure(ctx context.Context, phase string, offset uint64, cause error
 	return fmt.Errorf("%w: %s at offset %d: %w", ErrSourceStream, phase, offset, cause)
 }
 
+func setDeadlineOrFail(
+	ctx context.Context, offset uint64, phase string,
+	set func(time.Time) error, fn rafttransport.DeadlineFunc,
+) error {
+	if err := setStreamDeadline(set, fn, ErrBound); err != nil {
+		if err == ErrBound {
+			return err
+		}
+		return streamFailure(ctx, phase, offset, err)
+	}
+	return nil
+}
+
 func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerConnection, d Descriptor, offset uint64) error {
 	var request [requestBytes]byte
 	copy(request[:8], requestMagic[:])
@@ -562,25 +560,20 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 		return err
 	}
 	binary.BigEndian.PutUint64(request[8+DescriptorBytes:], offset)
-	if deadline := r.WriteDeadline(); deadline.IsZero() {
-		return ErrBound
-	} else if err := conn.SetWriteDeadline(deadline); err != nil {
-		return streamFailure(ctx, "request", offset, err)
+	if err := setDeadlineOrFail(ctx, offset, "request", conn.SetWriteDeadline, r.WriteDeadline); err != nil {
+		return err
 	}
 	if err := writeFull(conn, request[:]); err != nil {
 		return streamFailure(ctx, "request", offset, err)
 	}
-	if deadline := r.ReadDeadline(); deadline.IsZero() {
-		return ErrBound
-	} else if err := conn.SetReadDeadline(deadline); err != nil {
-		return streamFailure(ctx, "response header", offset, err)
+	if err := setDeadlineOrFail(ctx, offset, "response header", conn.SetReadDeadline, r.ReadDeadline); err != nil {
+		return err
 	}
 	var response [responseBytes]byte
 	if _, err := io.ReadFull(conn, response[:]); err != nil {
 		return streamFailure(ctx, "response header", offset, err)
 	}
-	if !bytes.Equal(response[:8], responseMagic[:]) || response[9] != 0 || response[10] != 0 || response[11] != 0 ||
-		response[12] != 0 || response[13] != 0 || response[14] != 0 || response[15] != 0 {
+	if !bytes.Equal(response[:8], responseMagic[:]) || !allZero(response[9:16]) {
 		return ErrChunk
 	}
 	if response[8] == responseBusy || response[8] == responseRefused {
@@ -636,10 +629,7 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 		// each wire read before it starts. The receiver never holds an active
 		// permit while this wait or while waiting on the source connection.
 		for position := 0; position < len(chunk); {
-			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, nil,
-				uint64(len(chunk)-position), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{NetworkReceive: bytes}
-				})
+			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, nil, uint64(len(chunk)-position), netRecvCost)
 			if budgetErr != nil {
 				return budgetErr
 			}
@@ -647,10 +637,8 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 				return ErrBound
 			}
 			countInt := int(count)
-			if deadline := r.ReadDeadline(); deadline.IsZero() {
-				return ErrBound
-			} else if err := conn.SetReadDeadline(deadline); err != nil {
-				return streamFailure(ctx, "chunk body", offset, err)
+			if err := setDeadlineOrFail(ctx, offset, "chunk body", conn.SetReadDeadline, r.ReadDeadline); err != nil {
+				return err
 			}
 			if _, err := io.ReadFull(conn, chunk[position:position+countInt]); err != nil {
 				return streamFailure(ctx, "chunk body", offset, err)
@@ -678,10 +666,7 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 			// The full chunk digest was already authenticated above via
 			// budgetedHashChunk; appendVerifiedContext writes the verified
 			// slice without re-hashing under the repository lock.
-			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, lease,
-				uint64(len(chunk)-position), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{DiskWrite: bytes}
-				})
+			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, lease, uint64(len(chunk)-position), diskWriteCost)
 			if budgetErr != nil {
 				return budgetErr
 			}
@@ -694,9 +679,6 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 				return err
 			}
 			position += countInt
-		}
-		if len(chunk) == 0 {
-			return nil
 		}
 		r.chunks.Add(1)
 		r.bytes.Add(uint64(len(chunk)))

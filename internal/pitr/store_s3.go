@@ -115,16 +115,25 @@ type S3Store struct {
 	sem              storeSlots
 }
 
+func positiveOr[T ~int | ~int64](vals ...T) T {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 // NewS3Store validates cfg and creates a new S3Store.
 func NewS3Store(cfg S3Config) (*S3Store, error) {
-	if strings.TrimSpace(cfg.Endpoint) == "" {
-		return nil, fmt.Errorf("pitr: s3 endpoint is required")
-	}
-	if strings.TrimSpace(cfg.Region) == "" {
-		return nil, fmt.Errorf("pitr: s3 region is required")
-	}
-	if strings.TrimSpace(cfg.Bucket) == "" {
-		return nil, fmt.Errorf("pitr: s3 bucket is required")
+	for _, req := range []struct{ val, msg string }{
+		{cfg.Endpoint, "endpoint"},
+		{cfg.Region, "region"},
+		{cfg.Bucket, "bucket"},
+	} {
+		if strings.TrimSpace(req.val) == "" {
+			return nil, fmt.Errorf("pitr: s3 %s is required", req.msg)
+		}
 	}
 	if strings.ContainsAny(cfg.Bucket, "/\\\x00 \t\r\n") || cfg.Bucket == "." || cfg.Bucket == ".." {
 		return nil, fmt.Errorf("%w: invalid s3 bucket %q", ErrInvalidKey, cfg.Bucket)
@@ -150,10 +159,6 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 
 	transport := cfg.Transport
 	if transport == nil {
-		respHeaderTimeout := cfg.ResponseHeaderTimeout
-		if respHeaderTimeout <= 0 {
-			respHeaderTimeout = DefaultS3ResponseHeaderTimeout
-		}
 		transport = &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
@@ -166,78 +171,32 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 			IdleConnTimeout:       DefaultS3IdleConnTimeout,
 			TLSHandshakeTimeout:   DefaultS3TLSHandshakeTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
-			ResponseHeaderTimeout: respHeaderTimeout,
+			ResponseHeaderTimeout: positiveOr(cfg.ResponseHeaderTimeout, DefaultS3ResponseHeaderTimeout),
 		}
 	}
-	reqTimeout := cfg.RequestTimeout
-	if reqTimeout <= 0 {
-		reqTimeout = DefaultS3RequestTimeout
-	}
-	maxGetBytes := cfg.MaxGetBytes
-	if maxGetBytes <= 0 {
-		maxGetBytes = DefaultS3MaxGetBytes
-	}
-	maxListBytes := cfg.MaxListBytes
-	if maxListBytes <= 0 {
-		maxListBytes = DefaultS3MaxListBytes
-	}
-	maxAttempts := cfg.MaxAttempts
-	if maxAttempts <= 0 && cfg.Retry.MaxAttempts > 0 {
-		maxAttempts = cfg.Retry.MaxAttempts
-	}
-	if maxAttempts <= 0 {
-		maxAttempts = DefaultS3MaxAttempts
-	}
-	retryBaseBackoff := cfg.RetryBaseBackoff
-	if retryBaseBackoff <= 0 && cfg.Retry.InitialDelay > 0 {
-		retryBaseBackoff = cfg.Retry.InitialDelay
-	}
-	if retryBaseBackoff <= 0 {
-		retryBaseBackoff = DefaultS3RetryBaseBackoff
-	}
-	retryMaxBackoff := cfg.RetryMaxBackoff
-	if retryMaxBackoff <= 0 && cfg.Retry.MaxDelay > 0 {
-		retryMaxBackoff = cfg.Retry.MaxDelay
-	}
-	if retryMaxBackoff <= 0 {
-		retryMaxBackoff = DefaultS3RetryMaxBackoff
-	}
-	if retryBaseBackoff > retryMaxBackoff {
-		retryMaxBackoff = retryBaseBackoff
-	}
+	reqTimeout := positiveOr(cfg.RequestTimeout, DefaultS3RequestTimeout)
+	retryBaseBackoff := positiveOr(cfg.RetryBaseBackoff, cfg.Retry.InitialDelay, DefaultS3RetryBaseBackoff)
+	retryMaxBackoff := max(positiveOr(cfg.RetryMaxBackoff, cfg.Retry.MaxDelay, DefaultS3RetryMaxBackoff), retryBaseBackoff)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-
 	prefix := cfg.Prefix
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
 
 	return &S3Store{
-		endpoint:        parsed,
-		region:          cfg.Region,
-		bucket:          cfg.Bucket,
-		prefix:          prefix,
-		accessKeyID:     cfg.AccessKeyID,
-		secretAccessKey: cfg.SecretAccessKey,
-		sessionToken:    cfg.SessionToken,
-		usePathStyle:    cfg.UsePathStyle,
-		client: &http.Client{
-			Transport: transport,
-			Timeout:   reqTimeout,
-		},
-		now:              nowFn,
-		sleep:            sleepContext,
-		requestTimeout:   reqTimeout,
-		maxGetBytes:      maxGetBytes,
-		maxListBytes:     maxListBytes,
-		maxAttempts:      maxAttempts,
-		retryBaseBackoff: retryBaseBackoff,
-		retryMaxBackoff:  retryMaxBackoff,
-		limiter:          ratelimit.NewBandwidth(cfg.BytesPerSecond, cfg.BurstBytes),
-		sem:              newStoreSlots(cfg.MaxConcurrency),
+		endpoint: parsed, region: cfg.Region, bucket: cfg.Bucket, prefix: prefix,
+		accessKeyID: cfg.AccessKeyID, secretAccessKey: cfg.SecretAccessKey, sessionToken: cfg.SessionToken,
+		usePathStyle: cfg.UsePathStyle, client: &http.Client{Transport: transport, Timeout: reqTimeout},
+		now: nowFn, sleep: sleepContext, requestTimeout: reqTimeout,
+		maxGetBytes:      positiveOr(cfg.MaxGetBytes, DefaultS3MaxGetBytes),
+		maxListBytes:     positiveOr(cfg.MaxListBytes, DefaultS3MaxListBytes),
+		maxAttempts:      positiveOr(cfg.MaxAttempts, cfg.Retry.MaxAttempts, DefaultS3MaxAttempts),
+		retryBaseBackoff: retryBaseBackoff, retryMaxBackoff: retryMaxBackoff,
+		limiter: ratelimit.NewBandwidth(cfg.BytesPerSecond, cfg.BurstBytes),
+		sem:     newStoreSlots(cfg.MaxConcurrency),
 	}, nil
 }
 
@@ -260,36 +219,38 @@ func (s *S3Store) stripPrefix(full string) (string, bool) {
 
 func (s *S3Store) buildURL(objectKey string, query url.Values) (*url.URL, string) {
 	u := *s.endpoint
-	var pathBuilder strings.Builder
+	var b strings.Builder
+	b.WriteString(u.Path)
 	if s.usePathStyle {
-		if u.Path != "" {
-			pathBuilder.WriteString(u.Path)
-		}
-		pathBuilder.WriteByte('/')
-		pathBuilder.WriteString(s.bucket)
+		b.WriteByte('/')
+		b.WriteString(s.bucket)
 		if objectKey != "" {
-			pathBuilder.WriteByte('/')
-			pathBuilder.WriteString(objectKey)
+			b.WriteByte('/')
+			b.WriteString(objectKey)
 		}
 	} else {
 		u.Host = s.bucket + "." + u.Host
-		if u.Path != "" {
-			pathBuilder.WriteString(u.Path)
-		}
-		pathBuilder.WriteByte('/')
-		if objectKey != "" {
-			pathBuilder.WriteString(objectKey)
-		}
+		b.WriteByte('/')
+		b.WriteString(objectKey)
 	}
-	rawPath := pathBuilder.String()
-	u.Path = rawPath
-	u.RawPath = awsURIEncode(rawPath, false)
-	if len(query) > 0 {
-		u.RawQuery = canonicalQueryString(query)
-	} else {
-		u.RawQuery = ""
-	}
+	rawPath := b.String()
+	u.Path, u.RawPath = rawPath, awsURIEncode(rawPath, false)
+	u.RawQuery = canonicalQueryString(query)
 	return &u, rawPath
+}
+
+func (s *S3Store) runOp(ctx context.Context, key string, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if err := s.sem.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.sem.release()
+	return fn()
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
@@ -299,65 +260,69 @@ func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
 // PutWithSHA256 uploads data to key using a caller-provided lowercase hex SHA-256
 // digest for X-Amz-Content-Sha256, avoiding redundant hashing of the PUT body.
 func (s *S3Store) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := ValidateKey(key); err != nil {
-		return err
-	}
-	if err := s.sem.acquire(ctx); err != nil {
-		return err
-	}
-	defer s.sem.release()
-	if !s.limiter.WaitBytes(ctx, len(data)) {
-		return ctx.Err()
-	}
-	return s.doWithRetry(ctx, "PUT", key, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest, func(resp *http.Response) (bool, error) {
-		defer drainAndClose(resp.Body)
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-			return false, s3StatusError("PUT", key, resp)
+	return s.runOp(ctx, key, func() error {
+		if !s.limiter.WaitBytes(ctx, len(data)) {
+			return ctx.Err()
 		}
-		return false, nil
+		return s.doWithRetry(ctx, false, "PUT", key, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest, func(resp *http.Response) (bool, error) {
+			defer drainAndClose(resp.Body)
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+				return false, s3StatusError("PUT", key, resp)
+			}
+			return false, nil
+		})
 	})
 }
 
+func parseS3Time(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func checkS3OKOrNotFound(op, key string, resp *http.Response) error {
+	if resp.StatusCode == http.StatusNotFound {
+		drainAndClose(resp.Body)
+		return ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		err := s3StatusError(op, key, resp)
+		drainAndClose(resp.Body)
+		return err
+	}
+	return nil
+}
+
 func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateKey(key); err != nil {
-		return nil, err
-	}
-	if err := s.sem.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer s.sem.release()
 	var out []byte
-	err := s.doWithRetry(ctx, "GET", key, http.MethodGet, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
-		if resp.StatusCode == http.StatusNotFound {
-			drainAndClose(resp.Body)
-			return false, ErrNotFound
+	err := s.runOp(ctx, key, func() error {
+		if err := s.doWithRetry(ctx, false, "GET", key, http.MethodGet, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
+			if err := checkS3OKOrNotFound("GET", key, resp); err != nil {
+				return false, err
+			}
+			data, readErr := readBoundedBody(resp.Body, responseContentLength(resp), s.maxGetBytes)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return !errors.Is(readErr, ErrCorrupted), fmt.Errorf("pitr: s3 read body %q: %w", key, readErr)
+			}
+			out = data
+			return false, nil
+		}); err != nil {
+			return err
 		}
-		if resp.StatusCode != http.StatusOK {
-			err := s3StatusError("GET", key, resp)
-			drainAndClose(resp.Body)
-			return false, err
+		if !s.limiter.WaitBytes(ctx, len(out)) {
+			return ctx.Err()
 		}
-		data, readErr := readBoundedBody(resp.Body, responseContentLength(resp), s.maxGetBytes)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return !errors.Is(readErr, ErrCorrupted), fmt.Errorf("pitr: s3 read body %q: %w", key, readErr)
-		}
-		out = data
-		return false, nil
+		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if !s.limiter.WaitBytes(ctx, len(out)) {
-		return nil, ctx.Err()
-	}
-	return out, nil
+	return out, err
 }
 
 // Open implements StreamingObjectStore over an HTTP GET response stream so
@@ -372,7 +337,15 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 	if err := s.sem.acquire(ctx); err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	resp, err := s.openResponse(ctx, key)
+	// The successful response body outlives Open; keep its request bound to ctx.
+	var resp *http.Response
+	err := s.doWithRetry(ctx, true, "GET", key, http.MethodGet, s.fullKey(key), nil, nil, "", func(r *http.Response) (bool, error) {
+		if err := checkS3OKOrNotFound("GET", key, r); err != nil {
+			return false, err
+		}
+		resp = r
+		return false, nil
+	})
 	if err != nil {
 		s.sem.release()
 		return nil, ObjectInfo{}, err
@@ -383,129 +356,39 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 	}, s3ObjectInfo(key, resp), nil
 }
 
-// The successful response body outlives Open. Keep its request bound to the
-// caller's context for the entire stream.
-func (s *S3Store) openResponse(ctx context.Context, key string) (*http.Response, error) {
-	for attempt := 0; attempt < s.maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		req, reqErr := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
-		if reqErr != nil {
-			return nil, fmt.Errorf("pitr: s3 get request: %w", reqErr)
-		}
-		r, doErr := s.client.Do(req)
-		if doErr != nil {
-			if attempt+1 < s.maxAttempts && isRetryableS3Error(ctx, doErr) {
-				if sleepErr := s.sleep(ctx, s.retryDelay(attempt, "")); sleepErr != nil {
-					return nil, sleepErr
-				}
-				continue
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("pitr: s3 get %q: %w", key, doErr)
-		}
-		if isRetryableS3Status(r.StatusCode) {
-			statusErr := s3StatusError("GET", key, r)
-			retryAfter := r.Header.Get("Retry-After")
-			drainAndClose(r.Body)
-			if attempt+1 < s.maxAttempts && ctx.Err() == nil {
-				if sleepErr := s.sleep(ctx, s.retryDelay(attempt, retryAfter)); sleepErr != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					return nil, statusErr
-				}
-				continue
-			}
-			return nil, statusErr
-		}
-		if r.StatusCode == http.StatusNotFound {
-			drainAndClose(r.Body)
-			return nil, ErrNotFound
-		}
-		if r.StatusCode != http.StatusOK {
-			statusErr := s3StatusError("GET", key, r)
-			drainAndClose(r.Body)
-			return nil, statusErr
-		}
-		return r, nil
-	}
-	return nil, fmt.Errorf("pitr: s3 get %q: exhausted %d attempts", key, s.maxAttempts)
-}
-
 func s3ObjectInfo(key string, resp *http.Response) ObjectInfo {
-	var size int64
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		if parsedSize, parseErr := strconv.ParseInt(cl, 10, 64); parseErr == nil && parsedSize >= 0 {
-			size = parsedSize
-		}
-	} else if resp.ContentLength >= 0 {
-		size = resp.ContentLength
-	}
-	var modTime time.Time
-	if lm := resp.Header.Get("Last-Modified"); lm != "" {
-		if t, parseErr := http.ParseTime(lm); parseErr == nil {
-			modTime = t.UTC()
-		}
-	}
 	return ObjectInfo{
 		Key:     key,
-		Size:    size,
+		Size:    max(responseContentLength(resp), 0),
 		ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
-		ModTime: modTime,
+		ModTime: parseS3Time(resp.Header.Get("Last-Modified")),
 	}
 }
 
 func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return ObjectInfo{}, err
-	}
-	if err := ValidateKey(key); err != nil {
-		return ObjectInfo{}, err
-	}
-	if err := s.sem.acquire(ctx); err != nil {
-		return ObjectInfo{}, err
-	}
-	defer s.sem.release()
 	var info ObjectInfo
-	err := s.doWithRetry(ctx, "HEAD", key, http.MethodHead, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
-		defer drainAndClose(resp.Body)
-		if resp.StatusCode == http.StatusNotFound {
-			return false, ErrNotFound
-		}
-		if resp.StatusCode != http.StatusOK {
-			return false, s3StatusError("HEAD", key, resp)
-		}
-
-		info = s3ObjectInfo(key, resp)
-		return false, nil
+	err := s.runOp(ctx, key, func() error {
+		return s.doWithRetry(ctx, false, "HEAD", key, http.MethodHead, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
+			if err := checkS3OKOrNotFound("HEAD", key, resp); err != nil {
+				return false, err
+			}
+			defer drainAndClose(resp.Body)
+			info = s3ObjectInfo(key, resp)
+			return false, nil
+		})
 	})
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	return info, nil
+	return info, err
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := ValidateKey(key); err != nil {
-		return err
-	}
-	if err := s.sem.acquire(ctx); err != nil {
-		return err
-	}
-	defer s.sem.release()
-	return s.doWithRetry(ctx, "DELETE", key, http.MethodDelete, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
-		defer drainAndClose(resp.Body)
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
-			return false, nil
-		}
-		return false, s3StatusError("DELETE", key, resp)
+	return s.runOp(ctx, key, func() error {
+		return s.doWithRetry(ctx, false, "DELETE", key, http.MethodDelete, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
+			defer drainAndClose(resp.Body)
+			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+				return false, nil
+			}
+			return false, s3StatusError("DELETE", key, resp)
+		})
 	})
 }
 
@@ -552,7 +435,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			return nil, err
 		}
 		var body []byte
-		err := s.doWithRetry(ctx, "LIST", prefix, http.MethodGet, "", q, nil, "", func(resp *http.Response) (bool, error) {
+		err := s.doWithRetry(ctx, false, "LIST", prefix, http.MethodGet, "", q, nil, "", func(resp *http.Response) (bool, error) {
 			if resp.StatusCode != http.StatusOK {
 				err := s3StatusError("LIST", prefix, resp)
 				drainAndClose(resp.Body)
@@ -580,19 +463,11 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			if !ok || relKey == "" {
 				continue
 			}
-			var modTime time.Time
-			if item.LastModified != "" {
-				if t, err := time.Parse(time.RFC3339Nano, item.LastModified); err == nil {
-					modTime = t.UTC()
-				} else if t, err := http.ParseTime(item.LastModified); err == nil {
-					modTime = t.UTC()
-				}
-			}
 			results = append(results, ObjectInfo{
 				Key:     relKey,
 				Size:    item.Size,
 				ETag:    strings.Trim(item.ETag, "\""),
-				ModTime: modTime,
+				ModTime: parseS3Time(item.LastModified),
 			})
 		}
 
@@ -621,13 +496,13 @@ func responseContentLength(resp *http.Response) int64 {
 	if resp == nil {
 		return -1
 	}
-	if resp.ContentLength >= 0 {
-		return resp.ContentLength
-	}
 	if cl := strings.TrimSpace(resp.Header.Get("Content-Length")); cl != "" {
 		if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n >= 0 {
 			return n
 		}
+	}
+	if resp.ContentLength >= 0 {
+		return resp.ContentLength
 	}
 	return -1
 }

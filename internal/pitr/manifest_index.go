@@ -3,6 +3,7 @@ package pitr
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -33,10 +34,18 @@ type manifestIndex struct {
 }
 
 func buildManifestIndex(manifests []loadedManifest) manifestIndex {
+	return buildManifestIndexWithDup(manifests, nil)
+}
+
+func buildManifestIndexWithDup(manifests []loadedManifest, onDup func(backupID string)) manifestIndex {
 	idx := manifestIndex{manifests: manifests}
 	if len(manifests) > 0 {
 		idx.byID.Reserve(len(manifests))
 		for i, m := range manifests {
+			if onDup != nil && idx.byID.HasString(m.manifest.BackupID) {
+				onDup(m.manifest.BackupID)
+				continue
+			}
 			idx.byID.PutString(m.manifest.BackupID, uint32(i))
 		}
 	}
@@ -61,36 +70,111 @@ func (idx *manifestIndex) getPos(backupID string) (int, bool) {
 
 func resolveManifestChainRoot(m *BaseBackupManifest, idx *manifestIndex) (*BaseBackupManifest, error) {
 	var visited bytemap.Set
+	root, _, err := walkManifestChain(m, idx, &visited)
+	return root, err
+}
+
+func walkManifestChain(m *BaseBackupManifest, idx *manifestIndex, visited *bytemap.Set) (*BaseBackupManifest, ScrubFinding, error) {
+	fail := func(kind, id string, lsn uint64, format string, args ...any) (*BaseBackupManifest, ScrubFinding, error) {
+		err := fmt.Errorf("%w: "+format, append([]any{ErrInvalidChain}, args...)...)
+		return nil, ScrubFinding{Kind: kind, BackupID: id, LSN: lsn, Detail: err.Error()}, err
+	}
+	visited.Reset()
 	cur := m
 	for {
 		if !visited.AddString(cur.BackupID) {
-			return nil, fmt.Errorf("%w: cycle in incremental backup chain at %q", ErrInvalidChain, cur.BackupID)
+			return fail("chain_cycle", m.BackupID, 0, "cycle in incremental backup chain at %q", cur.BackupID)
 		}
 		if cur.ChainDepth == 0 {
-			return cur, nil
+			if m.ChainDepth > 0 && cur.BackupID != m.BaseBackupID {
+				return fail("broken_chain", m.BackupID, 0, "backup %q base_backup_id=%q does not match root %q", m.BackupID, m.BaseBackupID, cur.BackupID)
+			}
+			return cur, ScrubFinding{}, nil
 		}
 		parent, ok := idx.get(cur.ParentBackupID)
 		if !ok {
-			return nil, fmt.Errorf("%w: backup %q references missing parent %q", ErrInvalidChain, cur.BackupID, cur.ParentBackupID)
+			return fail("missing_parent", cur.BackupID, 0, "backup %q references missing parent %q", cur.BackupID, cur.ParentBackupID)
 		}
 		if cur.ChainDepth != parent.ChainDepth+1 {
-			return nil, fmt.Errorf("%w: backup %q chain depth %d != parent %q depth+1 (%d)",
-				ErrInvalidChain, cur.BackupID, cur.ChainDepth, parent.BackupID, parent.ChainDepth+1)
+			return fail("broken_chain", cur.BackupID, 0, "backup %q chain depth %d != parent %q depth+1 (%d)", cur.BackupID, cur.ChainDepth, parent.BackupID, parent.ChainDepth+1)
 		}
 		if cur.BaseLSN < parent.BaseLSN {
-			return nil, fmt.Errorf("%w: backup %q base LSN %d precedes parent %q base LSN %d",
-				ErrInvalidChain, cur.BackupID, cur.BaseLSN, parent.BackupID, parent.BaseLSN)
+			return fail("broken_chain", cur.BackupID, cur.BaseLSN, "backup %q base LSN %d precedes parent %q base LSN %d", cur.BackupID, cur.BaseLSN, parent.BackupID, parent.BaseLSN)
 		}
-		if parent.ChainDepth > 0 && cur.BaseBackupID != parent.BaseBackupID {
-			return nil, fmt.Errorf("%w: backup %q base_backup_id %q != parent %q base_backup_id %q",
-				ErrInvalidChain, cur.BackupID, cur.BaseBackupID, parent.BackupID, parent.BaseBackupID)
+		wantBase := parent.BaseBackupID
+		if parent.ChainDepth == 0 {
+			wantBase = parent.BackupID
 		}
-		if parent.ChainDepth == 0 && cur.BaseBackupID != parent.BackupID {
-			return nil, fmt.Errorf("%w: backup %q base_backup_id %q != root %q",
-				ErrInvalidChain, cur.BackupID, cur.BaseBackupID, parent.BackupID)
+		if cur.BaseBackupID != wantBase {
+			return fail("broken_chain", cur.BackupID, 0, "backup %q base_backup_id %q != expected %q", cur.BackupID, cur.BaseBackupID, wantBase)
 		}
 		cur = parent
 	}
+}
+
+type blobVerifyCache struct {
+	idx   bytemap.Table[uint32]
+	sizes []int64
+}
+
+func verifyArtifactBlob(ctx context.Context, store ObjectStore, art BackupArtifact) ([]byte, error) {
+	bKey := blobObjectKey(art.SHA256)
+	data, err := store.Get(ctx, bKey)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: missing backup artifact blob %q for %q", ErrCorrupted, art.SHA256, art.Path)
+		}
+		return nil, fmt.Errorf("pitr: read backup artifact blob %q: %w", bKey, err)
+	}
+	if int64(len(data)) != art.SizeBytes {
+		return nil, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d",
+			ErrCorrupted, art.Path, art.SizeBytes, len(data))
+	}
+	if actualSHA := sha256Hex(data); actualSHA != art.SHA256 {
+		return nil, fmt.Errorf("%w: artifact %q sha256 mismatch: manifest=%s actual=%s",
+			ErrCorrupted, art.Path, art.SHA256, actualSHA)
+	}
+	return data, nil
+}
+
+func verifyBaseArtifacts(
+	ctx context.Context,
+	store ObjectStore,
+	artifacts []BackupArtifact,
+	cache *blobVerifyCache,
+	handler BaseArtifactHandler,
+) (backupBytes, uniqueNewBytes int64, err error) {
+	for _, art := range artifacts {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		if cache != nil {
+			if pos, ok := cache.idx.GetString(art.SHA256); ok {
+				if cachedSize := cache.sizes[pos]; cachedSize != art.SizeBytes {
+					return 0, 0, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d",
+						ErrCorrupted, art.Path, art.SizeBytes, cachedSize)
+				}
+				backupBytes += art.SizeBytes
+				continue
+			}
+		}
+		data, err := verifyArtifactBlob(ctx, store, art)
+		if err != nil {
+			return 0, 0, err
+		}
+		if cache != nil {
+			cache.idx.PutString(art.SHA256, uint32(len(cache.sizes)))
+			cache.sizes = append(cache.sizes, int64(len(data)))
+			uniqueNewBytes += int64(len(data))
+		}
+		backupBytes += art.SizeBytes
+		if handler != nil {
+			if err := handler(art, data); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	return backupBytes, uniqueNewBytes, nil
 }
 
 type loadedManifest struct {

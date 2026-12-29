@@ -104,12 +104,42 @@ type BackupRepository struct {
 	fault           func(repositoryFault) error
 }
 
-func (r *BackupRepository) recordGetLocked(digest [sha256.Size]byte) (backupRecord, bool) {
-	idx, ok := r.recordIdx.Get(digest[:])
+func slotGet[T any](idx *bytemap.Table[int], slots []T, key [sha256.Size]byte) (T, bool) {
+	var zero T
+	slot, ok := idx.Get(key[:])
 	if !ok {
-		return backupRecord{}, false
+		return zero, false
 	}
-	return r.records[idx], true
+	return slots[slot], true
+}
+
+func slotPut[T any](idx *bytemap.Table[int], slots *[]T, free *[]int, key [sha256.Size]byte, val T) {
+	if slot, ok := idx.Get(key[:]); ok {
+		(*slots)[slot] = val
+		return
+	}
+	var slot int
+	if free != nil && len(*free) > 0 {
+		slot = (*free)[len(*free)-1]
+		*free = (*free)[:len(*free)-1]
+		(*slots)[slot] = val
+	} else {
+		slot = len(*slots)
+		*slots = append(*slots, val)
+	}
+	idx.Put(key[:], slot)
+}
+
+func slotDelete[T any](idx *bytemap.Table[int], slots []T, free *[]int, key [sha256.Size]byte) {
+	if slot, ok := idx.Delete(key[:]); ok {
+		var zero T
+		slots[slot] = zero
+		*free = append(*free, slot)
+	}
+}
+
+func (r *BackupRepository) recordGetLocked(digest [sha256.Size]byte) (backupRecord, bool) {
+	return slotGet(&r.recordIdx, r.records, digest)
 }
 
 func (r *BackupRepository) recordSlotLocked(digest [sha256.Size]byte) (int, bool) {
@@ -118,27 +148,11 @@ func (r *BackupRepository) recordSlotLocked(digest [sha256.Size]byte) (int, bool
 
 func (r *BackupRepository) recordPutLocked(digest [sha256.Size]byte, rec backupRecord) {
 	rec.live = true
-	if idx, ok := r.recordIdx.Get(digest[:]); ok {
-		r.records[idx] = rec
-		return
-	}
-	var idx int
-	if n := len(r.recordFree); n > 0 {
-		idx = r.recordFree[n-1]
-		r.recordFree = r.recordFree[:n-1]
-		r.records[idx] = rec
-	} else {
-		idx = len(r.records)
-		r.records = append(r.records, rec)
-	}
-	r.recordIdx.Put(digest[:], idx)
+	slotPut(&r.recordIdx, &r.records, &r.recordFree, digest, rec)
 }
 
 func (r *BackupRepository) recordDeleteLocked(digest [sha256.Size]byte) {
-	if idx, ok := r.recordIdx.Delete(digest[:]); ok {
-		r.records[idx] = backupRecord{}
-		r.recordFree = append(r.recordFree, idx)
-	}
+	slotDelete(&r.recordIdx, r.records, &r.recordFree, digest)
 }
 
 func (r *BackupRepository) recordCountLocked() int {
@@ -146,35 +160,33 @@ func (r *BackupRepository) recordCountLocked() int {
 }
 
 func (r *BackupRepository) resumeGetLocked(op [sha256.Size]byte) (resumableCheckpoint, bool) {
-	idx, ok := r.resumeIdx.Get(op[:])
-	if !ok {
-		return resumableCheckpoint{}, false
-	}
-	return r.resumes[idx], true
+	return slotGet(&r.resumeIdx, r.resumes, op)
 }
 
 func (r *BackupRepository) resumePutLocked(op [sha256.Size]byte, cp resumableCheckpoint) {
-	if idx, ok := r.resumeIdx.Get(op[:]); ok {
-		r.resumes[idx] = cp
-		return
-	}
-	var idx int
-	if n := len(r.resumeFree); n > 0 {
-		idx = r.resumeFree[n-1]
-		r.resumeFree = r.resumeFree[:n-1]
-		r.resumes[idx] = cp
-	} else {
-		idx = len(r.resumes)
-		r.resumes = append(r.resumes, cp)
-	}
-	r.resumeIdx.Put(op[:], idx)
+	slotPut(&r.resumeIdx, &r.resumes, &r.resumeFree, op, cp)
 }
 
 func (r *BackupRepository) resumeDeleteLocked(op [sha256.Size]byte) {
-	if idx, ok := r.resumeIdx.Delete(op[:]); ok {
-		r.resumes[idx] = resumableCheckpoint{}
-		r.resumeFree = append(r.resumeFree, idx)
+	slotDelete(&r.resumeIdx, r.resumes, &r.resumeFree, op)
+}
+
+func (r *BackupRepository) findRecordByOperationLocked(op [sha256.Size]byte) (slot int, matches int) {
+	slot = -1
+	for i := range r.records {
+		if r.records[i].live && r.records[i].certificate.Operation == op {
+			slot = i
+			matches++
+		}
 	}
+	return slot, matches
+}
+
+func (r *BackupRepository) injectFault(f repositoryFault) error {
+	if r.fault == nil {
+		return nil
+	}
+	return r.fault(f)
 }
 
 func incChunkPin(tbl *bytemap.Table[int], hash [sha256.Size]byte) {
@@ -238,16 +250,20 @@ func (r *BackupRepository) reserveStagedBytes(n uint64) error {
 	return nil
 }
 
-func (r *BackupRepository) releaseStagedBytes(n uint64) {
-	if n == 0 {
-		return
-	}
-	r.mu.Lock()
+func (r *BackupRepository) releaseStagedBytesLocked(n uint64) {
 	if n >= r.stagedDiskBytes {
 		r.stagedDiskBytes = 0
 	} else {
 		r.stagedDiskBytes -= n
 	}
+}
+
+func (r *BackupRepository) releaseStagedBytes(n uint64) {
+	if n == 0 {
+		return
+	}
+	r.mu.Lock()
+	r.releaseStagedBytesLocked(n)
 	r.mu.Unlock()
 }
 
@@ -433,42 +449,57 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 			return err
 		}
 	}
-	if err = syncBackupRoot(r.root); err != nil {
-		return err
+	renamed, err := r.commitCertificateLocked(certificate.Digest, raw, false)
+	if renamed {
+		cleanup = false // The certificate is now the commit point; recovery owns it.
 	}
-	if r.fault != nil {
-		if err = r.fault(faultAfterArtifactsSync); err != nil {
-			return err
-		}
-	}
-	certificateTemp := certificateTempName(certificate.Digest)
-	file, err := openBackupRegular(r.root, certificateTemp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	writeErr := writeBackupFull(file, raw)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return errors.Join(writeErr, syncErr, closeErr)
-	}
-	if err = replaceBackupEntry(r.root, certificateTemp, certificateName(certificate.Digest)); err != nil {
-		return err
-	}
-	cleanup = false // The certificate is now the commit point; recovery owns it.
-	if r.fault != nil {
-		if err = r.fault(faultAfterCertificateRename); err != nil {
-			r.failed = true
-			return err
-		}
-	}
-	if err = syncBackupRoot(r.root); err != nil {
-		r.failed = true
+	if err = r.finalizeCertificateCommitLocked(); err != nil {
 		return err
 	}
 	r.recordPutLocked(certificate.Digest, backupRecord{certificate: cloneCertificate(certificate), rawBytes: need})
 	r.artifacts += len(artifacts)
 	r.diskBytes += need
+	return nil
+}
+
+// commitCertificateLocked syncs staged artifacts, runs pre-certificate fault
+// hooks, atomically publishes tc-<digest> -> c-<digest>, and syncs the root
+// directory. Once renamed is true, recovery owns the certificate and r.failed
+// is set if a subsequent fault or directory sync fails.
+func (r *BackupRepository) commitCertificateLocked(digest [sha256.Size]byte, certRaw []byte, hasSidecar bool) (renamed bool, err error) {
+	if err = syncBackupRoot(r.root); err != nil {
+		return false, err
+	}
+	if hasSidecar {
+		if err = r.injectFault(faultAfterSidecarBeforeCertificate); err != nil {
+			return false, err
+		}
+	}
+	if err = r.injectFault(faultAfterArtifactsSync); err != nil {
+		return false, err
+	}
+	tmp := certificateTempName(digest)
+	if err = writeBackupFile(r.root, tmp, certRaw); err != nil {
+		return false, err
+	}
+	if err = replaceBackupEntry(r.root, tmp, certificateName(digest)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *BackupRepository) finalizeCertificateCommitLocked() error {
+	if err := r.injectFault(faultAfterCertificateRename); err != nil {
+		r.failed = true
+		return err
+	}
+	if err := syncBackupRoot(r.root); err != nil {
+		r.failed = true
+		return err
+	}
 	return nil
 }
 
@@ -500,18 +531,14 @@ func (r *BackupRepository) PublishedDigest(operation [sha256.Size]byte) ([sha256
 	if r.closed || r.failed {
 		return digest, false, ErrRepository
 	}
-	found := false
-	for i := range r.records {
-		rec := &r.records[i]
-		if !rec.live || rec.certificate.Operation != operation {
-			continue
-		}
-		if found {
-			return [sha256.Size]byte{}, false, ErrCertificate
-		}
-		digest, found = rec.certificate.Digest, true
+	slot, matches := r.findRecordByOperationLocked(operation)
+	if matches > 1 {
+		return [sha256.Size]byte{}, false, ErrCertificate
 	}
-	return digest, found, nil
+	if matches == 1 {
+		return r.records[slot].certificate.Digest, true, nil
+	}
+	return digest, false, nil
 }
 
 func (r *BackupRepository) Certificate(digest [sha256.Size]byte) (Certificate, error) {
@@ -594,14 +621,10 @@ func (r *BackupRepository) ReleaseOperation(operation [sha256.Size]byte) ([sha25
 		return [sha256.Size]byte{}, ErrRepository
 	}
 	r.mu.RLock()
+	slot, matches := r.findRecordByOperationLocked(operation)
 	var digest [sha256.Size]byte
-	matches := 0
-	for i := range r.records {
-		record := &r.records[i]
-		if record.live && record.certificate.Operation == operation {
-			digest = record.certificate.Digest
-			matches++
-		}
+	if matches == 1 {
+		digest = r.records[slot].certificate.Digest
 	}
 	r.mu.RUnlock()
 	if matches != 1 {
@@ -641,11 +664,9 @@ func (r *BackupRepository) releaseLocked(digest [sha256.Size]byte) error {
 		return err
 	}
 	r.recordDeleteLocked(digest)
-	if r.fault != nil {
-		if err := r.fault(faultAfterReleaseRename); err != nil {
-			r.failed = true
-			return err
-		}
+	if err := r.injectFault(faultAfterReleaseRename); err != nil {
+		r.failed = true
+		return err
 	}
 	if err := r.finishDelete(digest); err != nil {
 		r.failed = true
@@ -694,13 +715,10 @@ func (r *BackupRepository) releaseRecipeChunksLocked(recipes []ChunkRecipe) uint
 			metaPtr.refs--
 			if metaPtr.refs <= 0 {
 				storedBytes := metaPtr.storedBytes
-				if chunkPinCount(&r.activeChunkPins, entry.ChunkHash) == 0 &&
-					chunkPinCount(&r.stagingChunks, entry.ChunkHash) == 0 &&
-					!r.isChunkPinnedByResumeLocked(entry.ChunkHash) {
-					_ = r.root.Remove(chunkName(entry.ChunkHash))
+				r.chunks.Delete(entry.ChunkHash[:])
+				if r.removeUnreferencedChunkLocked(entry.ChunkHash) {
 					removedAny = true
 				}
-				r.chunks.Delete(entry.ChunkHash[:])
 				reclaimed += storedBytes
 			}
 		}
@@ -728,6 +746,48 @@ func (r *BackupRepository) isChunkPinnedByResumeLocked(hash [sha256.Size]byte) b
 	return false
 }
 
+func (r *BackupRepository) applyNewChunksLocked(newChunks *bytemap.Table[chunkMeta], refIncrements *bytemap.Table[int]) {
+	newChunks.Iterate(func(key []byte, meta chunkMeta) bool {
+		r.chunks.Put(key, chunkMeta{storedBytes: meta.storedBytes, rawBytes: meta.rawBytes, refs: 0})
+		return true
+	})
+	refIncrements.Iterate(func(key []byte, inc int) bool {
+		if metaPtr, ok := r.chunks.GetPtr(key); ok {
+			metaPtr.refs += inc
+		}
+		return true
+	})
+}
+
+func (r *BackupRepository) removeUnreferencedChunkLocked(hash [sha256.Size]byte) bool {
+	if !r.closed && !r.failed && r.root != nil &&
+		!r.chunks.Has(hash[:]) &&
+		chunkPinCount(&r.activeChunkPins, hash) == 0 &&
+		chunkPinCount(&r.stagingChunks, hash) == 0 &&
+		!r.isChunkPinnedByResumeLocked(hash) {
+		_ = r.root.Remove(chunkName(hash))
+		return true
+	}
+	return false
+}
+
+func (r *BackupRepository) collectResumePinnedChunksLocked(out *bytemap.Set, preserveAll bool) {
+	for i := range r.resumes {
+		cp := &r.resumes[i]
+		if cp.Operation == ([sha256.Size]byte{}) {
+			continue
+		}
+		if !preserveAll && !r.inFlightOps.Has(cp.Operation[:]) {
+			continue
+		}
+		for _, item := range cp.Completed {
+			for _, entry := range item.Recipe.Chunks {
+				out.Add(entry.ChunkHash[:])
+			}
+		}
+	}
+}
+
 func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 	entries, err := fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
@@ -735,19 +795,12 @@ func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if artifactDigest, _, ok := parseArtifactName(name, "a-"); ok && artifactDigest == digest {
-			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+		kind, entryDigest, _, ok := classifyRepoEntry(name)
+		if !ok || entryDigest != digest {
 			continue
 		}
-		if recipeDigest, _, ok := parseArtifactName(name, "m-"); ok && recipeDigest == digest {
-			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			continue
-		}
-		if sidecarDigest, _, ok := parseConsistentSidecarName(name); ok && sidecarDigest == digest {
+		switch kind {
+		case repoEntryArtifact, repoEntryRecipe, repoEntryConsistent, repoEntryConsistentTemp:
 			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -756,7 +809,7 @@ func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 	if err := r.root.Remove(consistentSidecarName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := r.root.Remove(formatPrefixDigestSuffix("consistent-", digest, ".cert.tmp")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := r.root.Remove(consistentSidecarName(digest) + ".tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := r.root.Remove(deletingName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -830,19 +883,62 @@ func openBackupRegular(root *os.Root, name string, flags int, mode os.FileMode) 
 	return file, nil
 }
 
-func writeBackupFull(dst io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		n, err := dst.Write(raw)
-		if n < 0 || n > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[n:]
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
+func writeBackupFile(root *os.Root, name string, data []byte) error {
+	file, err := openBackupRegular(root, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	writeErr := writeFull(file, data)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	return errors.Join(writeErr, syncErr, closeErr)
+}
+
+func publishAtomicFile(root *os.Root, tmp, final string, data []byte, allowReplace, syncDir bool) error {
+	_ = root.Remove(tmp)
+	if err := writeBackupFile(root, tmp, data); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	var renameErr error
+	if allowReplace {
+		renameErr = root.Rename(tmp, final)
+	} else {
+		renameErr = replaceBackupEntry(root, tmp, final)
+	}
+	if renameErr != nil {
+		_ = root.Remove(tmp)
+		return renameErr
+	}
+	if syncDir {
+		return syncBackupRoot(root)
 	}
 	return nil
+}
+
+func readBackupFile(root *os.Root, name string, minBytes, maxBytes int64, dst []byte) ([]byte, error) {
+	file, err := openBackupRegular(root, name, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := file.Stat()
+	if statErr != nil || info.Size() < minBytes || info.Size() > maxBytes {
+		_ = file.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, ErrRepository
+	}
+	size := int(info.Size())
+	if cap(dst) < size {
+		dst = make([]byte, size)
+	} else {
+		dst = dst[:size]
+	}
+	_, readErr := io.ReadFull(file, dst)
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
+		return nil, errors.Join(readErr, closeErr)
+	}
+	return dst, nil
 }

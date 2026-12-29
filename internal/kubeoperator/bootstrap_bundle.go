@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -85,53 +83,33 @@ func readBootstrap16(reader io.Reader) (v [16]byte, err error) {
 	_, err = io.ReadFull(reader, v[:])
 	return
 }
-func readBootstrapNode(reader io.Reader) (v rafttransport.NodeID, err error) {
-	_, err = io.ReadFull(reader, v[:])
-	return
-}
 
 func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState, error) {
-	cluster, err := readBootstrap16(random)
-	if err != nil {
-		return nil, bootstrapState{}, err
-	}
-	incarnation, err := readBootstrap16(random)
-	if err != nil {
-		return nil, bootstrapState{}, err
-	}
-	gatewayNode, err := readBootstrapNode(random)
-	if err != nil {
-		return nil, bootstrapState{}, err
-	}
-	clientNode, err := readBootstrapNode(random)
-	if err != nil {
-		return nil, bootstrapState{}, err
+	var cluster, incarnation, gatewayNode, clientNode [16]byte
+	for _, dst := range [4]*[16]byte{&cluster, &incarnation, &gatewayNode, &clientNode} {
+		var err error
+		if *dst, err = readBootstrap16(random); err != nil {
+			return nil, bootstrapState{}, err
+		}
 	}
 	state := bootstrapState{Format: bootstrapFormat, Namespace: c.Namespace, ManifestConfigMap: c.ManifestConfigMap, TLSSecret: c.TLSSecret, GatewayConfigMap: c.GatewayConfigMap, GatewayTLSSecret: c.GatewayTLSSecret, GatewayNodeID: hex.EncodeToString(gatewayNode[:]), ClientNodeID: hex.EncodeToString(clientNode[:])}
 	roles := [3]bootstrapRole{{name: "catalog", distribution: gateway.ReplicatedCatalogDistribution, shard: gateway.ReplicatedCatalogShard, table: gateway.ReplicatedCatalogTable, create: "CREATE TABLE controlplane (PRIMARY KEY (id))", primary: "/id"}, {name: "ledger", distribution: "request-ledger", shard: "all", table: "request_ledger", create: "CREATE TABLE request_ledger (PRIMARY KEY (id))", primary: "/id"}, {name: "data", distribution: "data", shard: "all", table: "documents", create: "CREATE TABLE documents (PRIMARY KEY (id))", primary: "/id"}}
 	allNodes := make([]rafttransport.NodeID, 0, 10)
 	for ri := range roles {
-		shardIncarnation, readErr := readBootstrap16(random)
-		if readErr != nil {
-			return nil, state, readErr
-		}
-		groupID, readErr := readBootstrap16(random)
-		if readErr != nil {
-			return nil, state, readErr
+		var shardIncarnation, groupID [16]byte
+		for _, dst := range [2]*[16]byte{&shardIncarnation, &groupID} {
+			var readErr error
+			if *dst, readErr = readBootstrap16(random); readErr != nil {
+				return nil, state, readErr
+			}
 		}
 		roles[ri].group = raftmember.GroupKey{ClusterID: cluster, ClusterIncarnation: incarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: shardIncarnation, GroupID: groupID}
-		for mi := 0; mi < 3; mi++ {
-			roles[ri].nodes[mi], readErr = readBootstrapNode(random)
-			if readErr != nil {
-				return nil, state, readErr
-			}
-			roles[ri].stores[mi], readErr = readBootstrap16(random)
-			if readErr != nil {
-				return nil, state, readErr
-			}
-			roles[ri].candidateStores[mi], readErr = readBootstrap16(random)
-			if readErr != nil {
-				return nil, state, readErr
+		for mi := range 3 {
+			for _, dst := range [3]*[16]byte{(*[16]byte)(&roles[ri].nodes[mi]), &roles[ri].stores[mi], &roles[ri].candidateStores[mi]} {
+				var readErr error
+				if *dst, readErr = readBootstrap16(random); readErr != nil {
+					return nil, state, readErr
+				}
 			}
 			allNodes = append(allNodes, roles[ri].nodes[mi])
 			state.ShardNodeIDs[ri*3+mi] = hex.EncodeToString(roles[ri].nodes[mi][:])
@@ -192,16 +170,11 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 	clientSecret.putString("client-key.pem", certs[10].key, bootstrapEntrySecret)
 	var peerKeys [3][]bootstrapPeerKey
 	for ri := range roles {
-		for mi := 0; mi < 3; mi++ {
-			block, _ := pem.Decode(certs[ri*3+mi].cert)
-			if block == nil {
-				return nil, state, errors.New("bootstrap: missing peer certificate")
-			}
-			certificate, err := x509.ParseCertificate(block.Bytes)
+		for mi := range 3 {
+			digest, err := bootstrapSPKIPin(certs[ri*3+mi].cert, "bootstrap: missing peer certificate")
 			if err != nil {
 				return nil, state, err
 			}
-			digest := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
 			peerKeys[ri] = append(peerKeys[ri], bootstrapPeerKey{state.ShardNodeIDs[ri*3+mi], hex.EncodeToString(digest[:])})
 		}
 		slices.SortFunc(peerKeys[ri], func(a, b bootstrapPeerKey) int { return strings.Compare(a.NodeID, b.NodeID) })
@@ -210,19 +183,18 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 	if err != nil {
 		return nil, state, err
 	}
+	sourceSeeds, err := bootstrapCatalogSourceSeeds(certs, state)
+	if err != nil {
+		return nil, state, err
+	}
 	for ri := range roles {
 		members := make([]bootstrapMember, 3)
 		grants := make([]bootstrapGrant, 3)
-		for mi := 0; mi < 3; mi++ {
-			host := fmt.Sprintf("vibedb-%s-%d.vibedb-%s-peer", roles[ri].name, mi, roles[ri].name)
-			members[mi] = bootstrapMember{MemberID: uint64(mi + 1), NodeID: state.ShardNodeIDs[ri*3+mi], PeerAddress: host + ":7411"}
+		for mi := range 3 {
+			members[mi] = bootstrapMember{MemberID: uint64(mi + 1), NodeID: state.ShardNodeIDs[ri*3+mi], PeerAddress: bootstrapRoleHost(roles[ri].name, mi) + ":7411"}
 			grants[mi] = bootstrapGrant{NodeID: state.ShardNodeIDs[ri*3+mi], Actions: ^uint16(0)}
 		}
-		sourceSeeds, seedErr := bootstrapCatalogSourceSeeds(certs, state)
-		if seedErr != nil {
-			return nil, state, seedErr
-		}
-		for mi := 0; mi < 3; mi++ {
+		for mi := range 3 {
 			prefix := roles[ri].name + "-" + fmt.Sprint(mi)
 			certName, keyName := prefix+"-cert.pem", prefix+"-key.pem"
 			shardSecret.putString(certName, certs[ri*3+mi].cert, bootstrapEntrySecret)
@@ -322,20 +294,19 @@ func bootstrapCredentials(random io.Reader, now time.Time, domain rafttransport.
 	return result, roots, nil
 }
 
-func (data *bootstrapDataTable) appendConfigMap(w *bytes.Buffer, ns, name string) {
-	fmt.Fprintf(w, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s, namespace: %s}\nbinaryData:\n", name, ns)
-	data.appendData(w)
-}
-
-func (data *bootstrapDataTable) appendSecret(w *bytes.Buffer, ns, name string) {
-	fmt.Fprintf(w, "apiVersion: v1\nkind: Secret\nmetadata: {name: %s, namespace: %s}\ntype: Opaque\ndata:\n", name, ns)
-	data.appendData(w)
-}
-
-func (data *bootstrapDataTable) appendData(w *bytes.Buffer) {
+func (data *bootstrapDataTable) appendManifest(w *bytes.Buffer, kind, ns, name, field string) {
+	fmt.Fprintf(w, "apiVersion: v1\nkind: %s\nmetadata: {name: %s, namespace: %s}\n%s:\n", kind, name, ns, field)
 	var stack [32]bootstrapDataEntry
 	for _, e := range data.appendSortedEntries(stack[:0]) {
 		fmt.Fprintf(w, "  %s: %s\n", e.key, base64.StdEncoding.EncodeToString(e.val))
 	}
 	w.WriteString("---\n")
+}
+
+func (data *bootstrapDataTable) appendConfigMap(w *bytes.Buffer, ns, name string) {
+	data.appendManifest(w, "ConfigMap", ns, name, "binaryData")
+}
+
+func (data *bootstrapDataTable) appendSecret(w *bytes.Buffer, ns, name string) {
+	data.appendManifest(w, "Secret", ns, name, "type: Opaque\ndata")
 }

@@ -97,25 +97,72 @@ func (f *FileStore) removeIfNotActive(path string) (bool, error) {
 	if f.activeTemps.HasString(path) {
 		return false, nil
 	}
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	return true, nil
+	return err == nil, nil
+}
+
+func safeJoinUnder(root, relSlash string) (string, error) {
+	target := filepath.Join(root, filepath.FromSlash(relSlash))
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", ErrInvalidKey
+	}
+	return target, nil
+}
+
+func renameAndSyncDir(src, target string, strictSync bool) error {
+	if err := os.Rename(src, target); err != nil {
+		return fmt.Errorf("pitr: rename %q -> %q: %w", src, target, err)
+	}
+	if err := syncDir(filepath.Dir(target)); err != nil && strictSync {
+		return fmt.Errorf("pitr: fsync parent directory: %w", err)
+	}
+	return nil
+}
+
+func writeTempAndRename(tmp *os.File, tmpPath, target string, data []byte, strictSync bool) error {
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if len(data) > 0 {
+		n, err := tmp.Write(data)
+		if err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("pitr: write temp file %q: %w", tmpPath, err)
+		}
+		if n != len(data) {
+			_ = tmp.Close()
+			return fmt.Errorf("pitr: short write %q: %d != %d", tmpPath, n, len(data))
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("pitr: fsync temp file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("pitr: close temp file %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("pitr: rename %q -> %q: %w", tmpPath, target, err)
+	}
+	cleanup = false
+	if err := syncDir(filepath.Dir(target)); err != nil && strictSync {
+		return fmt.Errorf("pitr: fsync parent directory: %w", err)
+	}
+	return nil
 }
 
 func (f *FileStore) resolveKey(key string) (string, error) {
 	if err := ValidateKey(key); err != nil {
 		return "", err
 	}
-	target := filepath.Join(f.root, filepath.FromSlash(key))
-	rel, err := filepath.Rel(f.root, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", ErrInvalidKey
-	}
-	return target, nil
+	return safeJoinUnder(f.root, key)
 }
 
 func (f *FileStore) Put(ctx context.Context, key string, data []byte) error {
@@ -130,73 +177,47 @@ func (f *FileStore) Put(ctx context.Context, key string, data []byte) error {
 	if err := os.MkdirAll(parent, 0o750); err != nil {
 		return fmt.Errorf("pitr: create parent directory: %w", err)
 	}
-
 	tmp, tmpPath, err := f.createActiveTemp(parent)
 	if err != nil {
 		return fmt.Errorf("pitr: create temp file: %w", err)
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-		f.unregisterActiveTemp(tmpPath)
-	}()
-
-	if len(data) > 0 {
-		n, err := tmp.Write(data)
-		if err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("pitr: write temp file: %w", err)
-		}
-		if n != len(data) {
-			_ = tmp.Close()
-			return fmt.Errorf("pitr: short write: %d != %d", n, len(data))
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("pitr: fsync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("pitr: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("pitr: atomic rename: %w", err)
-	}
-	cleanup = false
-
-	if err := syncDir(parent); err != nil {
-		return fmt.Errorf("pitr: fsync parent directory: %w", err)
-	}
-	return nil
+	defer f.unregisterActiveTemp(tmpPath)
+	return writeTempAndRename(tmp, tmpPath, target, data, true)
 }
 
-func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
+func (f *FileStore) openRegular(ctx context.Context, key string) (*os.File, os.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target, err := f.resolveKey(key)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	file, err := os.Open(target)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, ErrNotFound
+			return nil, nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("pitr: open object %q: %w", key, err)
+		return nil, nil, fmt.Errorf("pitr: open object %q: %w", key, err)
 	}
-	defer func() {
-		_ = file.Close()
-	}()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("pitr: stat object %q: %w", key, err)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("pitr: stat object %q: %w", key, err)
 	}
 	if info.IsDir() {
-		return nil, ErrNotFound
+		_ = file.Close()
+		return nil, nil, ErrNotFound
 	}
+	return file, info, nil
+}
+
+func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
+	file, info, err := f.openRegular(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
 	limit := f.maxGetBytes()
 	if info.Size() > limit {
 		return nil, fmt.Errorf("%w: file object %q size %d exceeds limit %d bytes", ErrCorrupted, key, info.Size(), limit)
@@ -211,34 +232,11 @@ func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
 // Open implements StreamingObjectStore by returning an open read-only file
 // descriptor without buffering the object in memory.
 func (f *FileStore) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, ObjectInfo{}, err
-	}
-	target, err := f.resolveKey(key)
+	file, info, err := f.openRegular(ctx, key)
 	if err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	file, err := os.Open(target)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, ObjectInfo{}, ErrNotFound
-		}
-		return nil, ObjectInfo{}, fmt.Errorf("pitr: open object %q: %w", key, err)
-	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, ObjectInfo{}, fmt.Errorf("pitr: stat object %q: %w", key, err)
-	}
-	if info.IsDir() {
-		_ = file.Close()
-		return nil, ObjectInfo{}, ErrNotFound
-	}
-	return file, ObjectInfo{
-		Key:     key,
-		Size:    info.Size(),
-		ModTime: info.ModTime().UTC(),
-	}, nil
+	return file, ObjectInfo{Key: key, Size: info.Size(), ModTime: info.ModTime().UTC()}, nil
 }
 
 func (f *FileStore) walkFiles(ctx context.Context, fn func(path string, d fs.DirEntry) error) error {
@@ -268,88 +266,47 @@ func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
 // SweepTempFiles removes orphaned partial upload temporary files (.pitr-tmp-*)
 // under the FileStore root and returns the deleted count and reclaimed bytes.
 func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
-	temps, err := f.ListTempFiles(ctx)
+	return f.cleanTempFiles(ctx, 0, true)
+}
+
+func (f *FileStore) statTarget(ctx context.Context, key string) (string, os.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	target, err := f.resolveKey(key)
 	if err != nil {
-		return 0, 0, err
+		return "", nil, err
 	}
-	deleted := 0
-	var bytes int64
-	var syncedDirs bytemap.Set
-	var syncedDirList []string
-	for _, tmp := range temps {
-		if err := ctx.Err(); err != nil {
-			return deleted, bytes, err
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return target, nil, ErrNotFound
 		}
-		target := filepath.Join(f.root, filepath.FromSlash(tmp.Key))
-		removed, err := f.removeIfNotActive(target)
-		if err != nil {
-			return deleted, bytes, fmt.Errorf("pitr: remove temp file %q: %w", tmp.Key, err)
-		}
-		if !removed {
-			continue
-		}
-		deleted++
-		bytes += tmp.Size
-		dir := filepath.Dir(target)
-		if syncedDirs.AddString(dir) {
-			syncedDirList = append(syncedDirList, dir)
-		}
+		return target, nil, fmt.Errorf("pitr: stat object %q: %w", key, err)
 	}
-	for _, dir := range syncedDirList {
-		if err := syncDir(dir); err != nil {
-			return deleted, bytes, fmt.Errorf("pitr: fsync dir after temp sweep: %w", err)
-		}
+	if info.IsDir() {
+		return target, nil, ErrNotFound
 	}
-	return deleted, bytes, nil
+	return target, info, nil
 }
 
 func (f *FileStore) Head(ctx context.Context, key string) (ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return ObjectInfo{}, err
-	}
-	target, err := f.resolveKey(key)
+	_, info, err := f.statTarget(ctx, key)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	info, err := os.Stat(target)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return ObjectInfo{}, ErrNotFound
-		}
-		return ObjectInfo{}, fmt.Errorf("pitr: stat object %q: %w", key, err)
-	}
-	if info.IsDir() {
-		return ObjectInfo{}, ErrNotFound
-	}
-	return ObjectInfo{
-		Key:     key,
-		Size:    info.Size(),
-		ModTime: info.ModTime().UTC(),
-	}, nil
+	return ObjectInfo{Key: key, Size: info.Size(), ModTime: info.ModTime().UTC()}, nil
 }
 
 func (f *FileStore) Delete(ctx context.Context, key string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	target, err := f.resolveKey(key)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("pitr: stat object %q for delete: %w", key, err)
-	}
-	if info.IsDir() {
+	target, _, err := f.statTarget(ctx, key)
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
-	if err := os.Remove(target); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("pitr: delete object %q: %w", key, err)
 	}
 	if err := syncDir(filepath.Dir(target)); err != nil {
@@ -415,25 +372,27 @@ func (f *FileStore) listFiles(ctx context.Context, prefix string, temporary bool
 // in other processes are never raced. A negative minAge defaults to
 // DefaultFileOrphanTempMaxAge.
 func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Duration) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
 	if minAge < 0 {
 		minAge = DefaultFileOrphanTempMaxAge
+	}
+	removed, _, err := f.cleanTempFiles(ctx, minAge, false)
+	return removed, err
+}
+
+func (f *FileStore) cleanTempFiles(ctx context.Context, minAge time.Duration, strictSync bool) (int, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
 	}
 	var cutoff time.Time
 	if minAge > 0 {
 		cutoff = time.Now().Add(-minAge)
 	}
-
 	removed := 0
+	var reclaimed int64
 	var touchedDirs bytemap.Set
 	var touchedDirList []string
 	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
-		if !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
-			return nil
-		}
-		if f.isActiveTemp(path) {
+		if !strings.HasPrefix(d.Name(), fileStoreTempPrefix) || f.isActiveTemp(path) {
 			return nil
 		}
 		info, err := d.Info()
@@ -443,20 +402,18 @@ func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Durati
 			}
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		if minAge > 0 && !info.ModTime().Before(cutoff) {
+		if !info.Mode().IsRegular() || (minAge > 0 && !info.ModTime().Before(cutoff)) {
 			return nil
 		}
 		// Atomically check activeTemps and unlink under activeMu so a concurrent
 		// Put creating a new temp file can never be raced.
 		deleted, err := f.removeIfNotActive(path)
 		if err != nil {
-			return fmt.Errorf("pitr: remove orphan temp file %q: %w", path, err)
+			return fmt.Errorf("pitr: remove temp file %q: %w", path, err)
 		}
 		if deleted {
 			removed++
+			reclaimed += info.Size()
 			dir := filepath.Dir(path)
 			if touchedDirs.AddString(dir) {
 				touchedDirList = append(touchedDirList, dir)
@@ -465,12 +422,14 @@ func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Durati
 		return nil
 	})
 	if err != nil {
-		return removed, fmt.Errorf("pitr: clean orphan temp files: %w", err)
+		return removed, reclaimed, fmt.Errorf("pitr: clean temp files: %w", err)
 	}
 	for _, dir := range touchedDirList {
-		_ = syncDir(dir)
+		if err := syncDir(dir); err != nil && strictSync {
+			return removed, reclaimed, fmt.Errorf("pitr: fsync dir after temp sweep: %w", err)
+		}
 	}
-	return removed, nil
+	return removed, reclaimed, nil
 }
 
 func syncDir(dirPath string) error {

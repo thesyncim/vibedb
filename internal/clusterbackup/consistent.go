@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -85,12 +84,6 @@ type ConsistentCertificate struct {
 	Digest            [sha256.Size]byte
 }
 
-// ChooseConsistentTimestamp queries every source's HLC clock and returns a
-// timestamp strictly at or above every shard group's current HLC.
-func ChooseConsistentTimestamp(ctx context.Context, sources []ConsistentArtifactSource) (hlc.Timestamp, error) {
-	return resolveConsistentTimestamp(ctx, sources, hlc.Timestamp{})
-}
-
 // resolveConsistentTimestamp probes every source, arming each group's AS OF
 // window. A zero snapshotTimestamp resolves to the maximum commit clock. An
 // explicit one is returned unchanged once every group retains history at it:
@@ -156,13 +149,11 @@ func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc
 		var buf [8 + sha256.Size + 16 + inlineGroups*12]byte
 		cursor := copy(buf[:], consistentCertMagic[:])
 		cursor += copy(buf[cursor:], certDigest[:])
-		binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(snapTS.WallTime))
-		binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(snapTS.Logical))
+		putHLC(buf[cursor:cursor+12], snapTS)
 		binary.BigEndian.PutUint32(buf[cursor+12:cursor+16], uint32(len(groupTS)))
 		cursor += 16
 		for _, ts := range groupTS {
-			binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(ts.WallTime))
-			binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(ts.Logical))
+			putHLC(buf[cursor:cursor+12], ts)
 			cursor += 12
 		}
 		return sha256.Sum256(buf[:cursor])
@@ -171,8 +162,7 @@ func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc
 	buf := &bh.buf
 	cursor := copy(buf[:], consistentCertMagic[:])
 	cursor += copy(buf[cursor:], certDigest[:])
-	binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(snapTS.WallTime))
-	binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(snapTS.Logical))
+	putHLC(buf[cursor:cursor+12], snapTS)
 	binary.BigEndian.PutUint32(buf[cursor+12:cursor+16], uint32(len(groupTS)))
 	cursor += 16
 	for _, ts := range groupTS {
@@ -180,8 +170,7 @@ func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc
 			_, _ = bh.h.Write(buf[:cursor])
 			cursor = 0
 		}
-		binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(ts.WallTime))
-		binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(ts.Logical))
+		putHLC(buf[cursor:cursor+12], ts)
 		cursor += 12
 	}
 	if cursor > 0 {
@@ -226,12 +215,10 @@ func AppendConsistentCertificate(dst []byte, cc ConsistentCertificate) ([]byte, 
 	dst = slices.Grow(dst, need)
 	dst = append(dst, consistentCertMagic[:]...)
 	dst = append(dst, cc.Certificate.Digest[:]...)
-	dst = binary.BigEndian.AppendUint64(dst, uint64(cc.SnapshotTimestamp.WallTime))
-	dst = binary.BigEndian.AppendUint32(dst, uint32(cc.SnapshotTimestamp.Logical))
+	dst = appendHLC(dst, cc.SnapshotTimestamp)
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(cc.GroupTimestamps)))
 	for _, ts := range cc.GroupTimestamps {
-		dst = binary.BigEndian.AppendUint64(dst, uint64(ts.WallTime))
-		dst = binary.BigEndian.AppendUint32(dst, uint32(ts.Logical))
+		dst = appendHLC(dst, ts)
 	}
 	dst = append(dst, cc.Digest[:]...)
 	return dst, nil
@@ -248,10 +235,7 @@ func OpenConsistentCertificate(raw []byte, base Certificate) (ConsistentCertific
 		return ConsistentCertificate{}, ErrConsistentTimestamp
 	}
 	off := 8 + sha256.Size
-	snapTS := hlc.Timestamp{
-		WallTime: int64(binary.BigEndian.Uint64(raw[off : off+8])),
-		Logical:  int32(binary.BigEndian.Uint32(raw[off+8 : off+12])),
-	}
+	snapTS := getHLC(raw[off : off+12])
 	count := int(binary.BigEndian.Uint32(raw[off+12 : off+16]))
 	off += 16
 	if count != len(base.Groups) || len(raw) != off+count*12+sha256.Size {
@@ -259,10 +243,7 @@ func OpenConsistentCertificate(raw []byte, base Certificate) (ConsistentCertific
 	}
 	groupTS := make([]hlc.Timestamp, count)
 	for i := range count {
-		groupTS[i] = hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(raw[off : off+8])),
-			Logical:  int32(binary.BigEndian.Uint32(raw[off+8 : off+12])),
-		}
+		groupTS[i] = getHLC(raw[off : off+12])
 		off += 12
 	}
 	var digest [sha256.Size]byte
@@ -280,18 +261,12 @@ func OpenConsistentCertificate(raw []byte, base Certificate) (ConsistentCertific
 }
 
 func consistentSidecarName(certDigest [sha256.Size]byte) string {
-	const prefix = "consistent-"
-	const suffix = ".cert"
-	var buf [len(prefix) + sha256.Size*2 + len(suffix)]byte
-	copy(buf[:], prefix)
-	hex.Encode(buf[len(prefix):len(prefix)+sha256.Size*2], certDigest[:])
-	copy(buf[len(prefix)+sha256.Size*2:], suffix)
-	return string(buf[:])
+	return formatPrefixDigestSuffix("consistent-", certDigest, ".cert")
 }
 
 // CollectConsistentLive coordinates a cluster-wide consistent backup at one
 // shared HLC timestamp across all shard groups. If snapshotTimestamp is zero,
-// ChooseConsistentTimestamp selects the maximum current HLC across sources.
+// resolveConsistentTimestamp selects the maximum current HLC across sources.
 // Every group must certify CutTimestamp >= snapshotTimestamp before the
 // consistency sidecar and certificate are durably published. Sidecar disk
 // budget is reserved upfront and consistent-<hex>.cert is written and fsynced
@@ -376,31 +351,15 @@ func (r *BackupRepository) CollectConsistentLive(
 	opts := liveCollectCommitOptions{
 		extraReservedBytes: consistentSidecarSize(len(sources)),
 		checkExisting: func(record backupRecord) error {
-			existing, ok, err := r.verifyConsistentSidecarLocked(record)
+			existing, err := r.checkExistingConsistentLocked(operation, record, snapshotTimestamp, explicitTimestamp)
 			if err != nil {
 				return err
-			}
-			if !ok {
-				return PartialBackupModeError(operation)
-			}
-			if explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp {
-				return fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
-					ErrConsistentTimestamp, existing.SnapshotTimestamp, snapshotTimestamp)
 			}
 			committedCC = existing
 			return nil
 		},
 		prepareSidecar: func(cert Certificate) ([]byte, hlc.Timestamp, error) {
-			cc := ConsistentCertificate{
-				Certificate:       cloneCertificate(cert),
-				SnapshotTimestamp: snapshotTimestamp,
-				GroupTimestamps:   append([]hlc.Timestamp(nil), groupTimestamps...),
-				Digest:            computeConsistentCertificateDigest(cert.Digest, snapshotTimestamp, groupTimestamps),
-			}
-			if err := VerifyConsistentCertificate(cc); err != nil {
-				return nil, hlc.Timestamp{}, err
-			}
-			encoded, err := AppendConsistentCertificate(nil, cc)
+			cc, encoded, err := buildConsistentCertificate(cert, snapshotTimestamp, append([]hlc.Timestamp(nil), groupTimestamps...))
 			if err != nil {
 				return nil, hlc.Timestamp{}, err
 			}
@@ -414,6 +373,40 @@ func (r *BackupRepository) CollectConsistentLive(
 	return committedCC, nil
 }
 
+func buildConsistentCertificate(cert Certificate, snapshotTimestamp hlc.Timestamp, groupTimestamps []hlc.Timestamp) (ConsistentCertificate, []byte, error) {
+	cc := ConsistentCertificate{
+		Certificate:       cloneCertificate(cert),
+		SnapshotTimestamp: snapshotTimestamp,
+		GroupTimestamps:   groupTimestamps,
+		Digest:            computeConsistentCertificateDigest(cert.Digest, snapshotTimestamp, groupTimestamps),
+	}
+	encoded, err := AppendConsistentCertificate(nil, cc)
+	if err != nil {
+		return ConsistentCertificate{}, nil, err
+	}
+	return cc, encoded, nil
+}
+
+func (r *BackupRepository) checkExistingConsistentLocked(
+	operation [sha256.Size]byte,
+	record backupRecord,
+	snapshotTimestamp hlc.Timestamp,
+	explicitTimestamp bool,
+) (ConsistentCertificate, error) {
+	existing, ok, err := r.verifyConsistentSidecarLocked(record)
+	if err != nil {
+		return ConsistentCertificate{}, err
+	}
+	if !ok {
+		return ConsistentCertificate{}, PartialBackupModeError(operation)
+	}
+	if explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp {
+		return ConsistentCertificate{}, fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
+			ErrConsistentTimestamp, existing.SnapshotTimestamp, snapshotTimestamp)
+	}
+	return existing, nil
+}
+
 func (r *BackupRepository) findPublishedConsistent(
 	operation [sha256.Size]byte,
 	authority CatalogCut,
@@ -421,52 +414,24 @@ func (r *BackupRepository) findPublishedConsistent(
 	explicitTimestamp bool,
 ) (ConsistentCertificate, bool, error) {
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if r.closed || r.failed {
-		r.mu.RUnlock()
 		return ConsistentCertificate{}, false, ErrRepository
 	}
-	var (
-		matched        bool
-		matchedRecord  backupRecord
-		sidecarFile    *os.File
-		sidecarMissing bool
-		sidecarOpenErr error
-	)
-	for i := range r.records {
-		record := r.records[i]
-		if !record.live || record.certificate.Operation != operation {
-			continue
-		}
-		if record.certificate.CatalogGeneration != authority.Generation ||
-			record.certificate.CatalogDigest != authority.Digest ||
-			record.certificate.PolicyGeneration != authority.PolicyGeneration {
-			r.mu.RUnlock()
-			return ConsistentCertificate{}, false, ErrCatalogCut
-		}
-		matched = true
-		matchedRecord = record
-		sidecarFile, sidecarMissing, sidecarOpenErr = openBackupSidecarOptional(r.root, consistentSidecarName(record.certificate.Digest))
-		break
-	}
-	r.mu.RUnlock()
-	if !matched {
+	slot, matches := r.findRecordByOperationLocked(operation)
+	if matches == 0 {
 		return ConsistentCertificate{}, false, nil
 	}
-	if sidecarOpenErr != nil {
-		return ConsistentCertificate{}, false, sidecarOpenErr
+	record := r.records[slot]
+	if record.certificate.CatalogGeneration != authority.Generation ||
+		record.certificate.CatalogDigest != authority.Digest ||
+		record.certificate.PolicyGeneration != authority.PolicyGeneration {
+		return ConsistentCertificate{}, false, ErrCatalogCut
 	}
-	cc, ok, err := verifyOpenedConsistentSidecar(sidecarFile, sidecarMissing, matchedRecord)
+	cc, err := r.checkExistingConsistentLocked(operation, record, snapshotTimestamp, explicitTimestamp)
 	if err != nil {
 		return ConsistentCertificate{}, false, err
 	}
-	if !ok {
-		return ConsistentCertificate{}, false, PartialBackupModeError(operation)
-	}
-	if explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp {
-		return ConsistentCertificate{}, false, fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
-			ErrConsistentTimestamp, cc.SnapshotTimestamp, snapshotTimestamp)
-	}
-	cc.Certificate = cloneCertificate(cc.Certificate)
 	return cc, true, nil
 }
 
@@ -481,73 +446,27 @@ func (r *BackupRepository) VerifyConsistentSidecarIfPresent(base Certificate) (C
 		return ConsistentCertificate{}, false, ErrRepository
 	}
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if r.closed || r.failed {
-		r.mu.RUnlock()
 		return ConsistentCertificate{}, false, ErrRepository
 	}
 	record, exists := r.recordGetLocked(base.Digest)
 	if !exists {
-		r.mu.RUnlock()
 		return ConsistentCertificate{}, false, ErrNotFound
 	}
-	sidecarFile, sidecarMissing, sidecarOpenErr := openBackupSidecarOptional(r.root, consistentSidecarName(record.certificate.Digest))
-	r.mu.RUnlock()
-	if sidecarOpenErr != nil {
-		return ConsistentCertificate{}, false, sidecarOpenErr
-	}
-	cc, ok, err := verifyOpenedConsistentSidecar(sidecarFile, sidecarMissing, record)
-	if err != nil || !ok {
-		return cc, ok, err
-	}
-	cc.Certificate = cloneCertificate(cc.Certificate)
-	return cc, true, nil
+	return r.verifyConsistentSidecarLocked(record)
 }
 
 func (r *BackupRepository) verifyConsistentSidecarLocked(record backupRecord) (ConsistentCertificate, bool, error) {
-	sidecarFile, sidecarMissing, sidecarOpenErr := openBackupSidecarOptional(r.root, consistentSidecarName(record.certificate.Digest))
-	if sidecarOpenErr != nil {
-		return ConsistentCertificate{}, false, sidecarOpenErr
-	}
-	cc, ok, err := verifyOpenedConsistentSidecar(sidecarFile, sidecarMissing, record)
-	if err != nil || !ok {
-		return cc, ok, err
-	}
-	cc.Certificate = cloneCertificate(cc.Certificate)
-	return cc, true, nil
-}
-
-func openBackupSidecarOptional(root *os.Root, name string) (file *os.File, missing bool, err error) {
-	info, statErr := root.Lstat(name)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil, true, nil
-	}
-	if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > AbsoluteMaxCertificateBytes {
-		return nil, false, errors.Join(ErrConsistentTimestamp, statErr)
-	}
-	f, openErr := openBackupRegular(root, name, os.O_RDONLY, 0)
-	if openErr != nil {
-		return nil, false, errors.Join(ErrConsistentTimestamp, openErr)
-	}
-	return f, false, nil
-}
-
-func verifyOpenedConsistentSidecar(file *os.File, missing bool, record backupRecord) (ConsistentCertificate, bool, error) {
-	if missing {
-		if file != nil {
-			_ = file.Close()
-		}
+	raw, err := readBackupFile(r.root, consistentSidecarName(record.certificate.Digest), 0, AbsoluteMaxCertificateBytes, nil)
+	if errors.Is(err, os.ErrNotExist) {
 		if record.consistent || record.sidecarBytes != 0 {
 			return ConsistentCertificate{}, false, fmt.Errorf("%w: consistent sidecar missing", ErrConsistentTimestamp)
 		}
 		return ConsistentCertificate{}, false, nil
 	}
-	if file == nil {
-		return ConsistentCertificate{}, false, ErrConsistentTimestamp
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, AbsoluteMaxCertificateBytes+1))
-	closeErr := file.Close()
-	if readErr != nil || closeErr != nil || len(raw) > AbsoluteMaxCertificateBytes {
-		return ConsistentCertificate{}, false, errors.Join(ErrConsistentTimestamp, readErr, closeErr)
+	if err != nil {
+		return ConsistentCertificate{}, false, errors.Join(ErrConsistentTimestamp, err)
 	}
 	cc, openErr := OpenConsistentCertificate(raw, record.certificate)
 	if openErr != nil {
@@ -556,6 +475,7 @@ func verifyOpenedConsistentSidecar(file *os.File, missing bool, record backupRec
 	if record.consistent && cc.SnapshotTimestamp != record.snapshotTimestamp {
 		return ConsistentCertificate{}, false, fmt.Errorf("%w: consistent sidecar snapshot timestamp mismatch", ErrConsistentTimestamp)
 	}
+	cc.Certificate = cloneCertificate(cc.Certificate)
 	return cc, true, nil
 }
 
@@ -589,16 +509,7 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 			groupTimestamps[i] = snapshotTimestamp
 		}
 	}
-	cc := ConsistentCertificate{
-		Certificate:       cloneCertificate(cert),
-		SnapshotTimestamp: snapshotTimestamp,
-		GroupTimestamps:   groupTimestamps,
-		Digest:            computeConsistentCertificateDigest(cert.Digest, snapshotTimestamp, groupTimestamps),
-	}
-	if err := VerifyConsistentCertificate(cc); err != nil {
-		return ConsistentCertificate{}, err
-	}
-	encoded, err := AppendConsistentCertificate(nil, cc)
+	cc, encoded, err := buildConsistentCertificate(cert, snapshotTimestamp, groupTimestamps)
 	if err != nil {
 		return ConsistentCertificate{}, err
 	}
@@ -612,16 +523,9 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 		return ConsistentCertificate{}, ErrRepository
 	}
 	if rec.consistent {
-		existing, verified, vErr := r.verifyConsistentSidecarLocked(rec)
+		existing, vErr := r.checkExistingConsistentLocked(operation, rec, snapshotTimestamp, explicitTimestamp)
 		if vErr != nil {
 			return ConsistentCertificate{}, vErr
-		}
-		if !verified {
-			return ConsistentCertificate{}, ErrConsistentTimestamp
-		}
-		if explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp {
-			return ConsistentCertificate{}, fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
-				ErrConsistentTimestamp, existing.SnapshotTimestamp, snapshotTimestamp)
 		}
 		return existing, nil
 	}
@@ -631,10 +535,7 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 		return ConsistentCertificate{}, ErrBound
 	}
 	sidecar := consistentSidecarName(cert.Digest)
-	if err := writeBackupSidecarStage(r.root, sidecar, encoded); err != nil {
-		return ConsistentCertificate{}, err
-	}
-	if err := syncBackupRoot(r.root); err != nil {
+	if err := publishAtomicFile(r.root, sidecar+".tmp", sidecar, encoded, false, true); err != nil {
 		return ConsistentCertificate{}, err
 	}
 	rec.sidecarBytes = sidecarLen
@@ -657,38 +558,12 @@ func (r *BackupRepository) ReadConsistentCertificate(base Certificate) (Consiste
 		r.mu.RUnlock()
 		return ConsistentCertificate{}, ErrRepository
 	}
-	f, err := openBackupRegular(r.root, consistentSidecarName(base.Digest), os.O_RDONLY, 0)
+	raw, err := readBackupFile(r.root, consistentSidecarName(base.Digest), 0, AbsoluteMaxCertificateBytes, nil)
 	r.mu.RUnlock()
 	if err != nil {
-		return ConsistentCertificate{}, err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, AbsoluteMaxCertificateBytes+1))
-	closeErr := f.Close()
-	if readErr != nil || closeErr != nil || len(raw) > AbsoluteMaxCertificateBytes {
-		return ConsistentCertificate{}, errors.Join(ErrConsistentTimestamp, readErr, closeErr)
+		return ConsistentCertificate{}, errors.Join(ErrConsistentTimestamp, err)
 	}
 	return OpenConsistentCertificate(raw, base)
-}
-
-func writeBackupSidecarStage(root *os.Root, name string, data []byte) error {
-	tmp := name + ".tmp"
-	_ = root.Remove(tmp)
-	f, err := openBackupRegular(root, tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	writeErr := writeBackupFull(f, data)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		_ = root.Remove(tmp)
-		return errors.Join(writeErr, syncErr, closeErr)
-	}
-	if err := replaceBackupEntry(root, tmp, name); err != nil {
-		_ = root.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
 type liveConsistentAdapter struct {

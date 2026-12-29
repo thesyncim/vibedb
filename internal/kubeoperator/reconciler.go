@@ -124,16 +124,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	status.ObservedGeneration = cluster.Metadata.Generation
 
 	if valErr := desired.Validate(); valErr != nil {
-		status.Phase = PhaseDegraded
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "InvalidSpec",
-			Message:            valErr.Error(),
-		}, r.now())
-		_ = r.updateStatus(ctx, cluster, status)
-		return ReconcileResult{}, valErr
+		return r.failWithStatus(ctx, cluster, &status, "InvalidSpec", valErr)
 	}
 
 	// 3. Paused guard.
@@ -142,17 +133,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		if status.Phase == "" {
 			status.Phase = PhasePending
 		}
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionUnknown,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "ReconciliationPaused",
-			Message:            "reconciliation paused because spec.paused=true",
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{}, nil
+		status.setCond(ConditionReady, ConditionUnknown, cluster.Metadata.Generation,
+			"ReconciliationPaused", "reconciliation paused because spec.paused=true", r.now())
+		return ReconcileResult{}, r.updateStatus(ctx, cluster, status)
 	}
 
 	// 4. Inspect TLS secret for validity, expiry, and rotation hash.
@@ -163,40 +146,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	if tlsState.valid {
 		status.TLSSecretHash = tlsState.hash
 	}
-	status.SetCondition(Condition{
-		Type:               ConditionTLSCertsValid,
-		Status:             tlsState.condStatus,
-		ObservedGeneration: cluster.Metadata.Generation,
-		Reason:             tlsState.reason,
-		Message:            tlsState.message,
-	}, r.now())
+	status.setCond(ConditionTLSCertsValid, tlsState.condStatus, cluster.Metadata.Generation,
+		tlsState.reason, tlsState.message, r.now())
 
 	// 5. One-shot Restore reconciliation.
 	if desired.Spec.Restore != nil {
 		opKey := desired.Spec.Restore.RestoreOperationKey()
 		if status.LastRestoreOperation != opKey && cluster.Metadata.Annotations[AnnotationRestoredOperation] != opKey {
 			status.Phase = PhaseRestoring
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "Restoring",
-				Message:            fmt.Sprintf("executing restore operation %s", opKey),
-			}, r.now())
+			status.setCond(ConditionReady, ConditionFalse, cluster.Metadata.Generation,
+				"Restoring", fmt.Sprintf("executing restore operation %s", opKey), r.now())
 			if err := r.updateStatus(ctx, cluster, status); err != nil {
 				return ReconcileResult{}, err
 			}
 			if restoreErr := r.executeRestore(ctx, desired); restoreErr != nil {
-				status.Phase = PhaseDegraded
-				status.SetCondition(Condition{
-					Type:               ConditionReady,
-					Status:             ConditionFalse,
-					ObservedGeneration: cluster.Metadata.Generation,
-					Reason:             "RestoreFailed",
-					Message:            restoreErr.Error(),
-				}, r.now())
-				_ = r.updateStatus(ctx, cluster, status)
-				return ReconcileResult{}, restoreErr
+				return r.failWithStatus(ctx, cluster, &status, "RestoreFailed", restoreErr)
 			}
 			status.LastRestoreOperation = opKey
 		}
@@ -216,23 +180,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 
 	desiredShards := desired.Spec.Shards.Replicas
 	if desiredShards < MinQuorumShards && !desired.Spec.Shards.AllowUnsafeScaleBelowQuorum {
-		status.Phase = PhaseDegraded
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "UnsafeScaleBelowQuorum",
-			Message:            ErrUnsafeScaleBelowQuorum.Error(),
-		}, r.now())
-		status.SetCondition(Condition{
-			Type:               ConditionQuorumHealthy,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "UnsafeScaleBelowQuorum",
-			Message:            ErrUnsafeScaleBelowQuorum.Error(),
-		}, r.now())
-		_ = r.updateStatus(ctx, cluster, status)
-		return ReconcileResult{}, ErrUnsafeScaleBelowQuorum
+		status.setCond(ConditionQuorumHealthy, ConditionFalse, cluster.Metadata.Generation,
+			"UnsafeScaleBelowQuorum", ErrUnsafeScaleBelowQuorum.Error(), r.now())
+		return r.failWithStatus(ctx, cluster, &status, "UnsafeScaleBelowQuorum", ErrUnsafeScaleBelowQuorum)
 	}
 
 	// During scale-in, keep current StatefulSet replicas until the highest-ordinal
@@ -260,18 +210,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 				if targetVer.Compare(upState.ActiveVersion) < 0 {
 					fenceErr := fmt.Errorf("%w: desired image %q (%s) is below active cluster version %s",
 						clusterversion.ErrVersionDowngrade, desired.Spec.Image, targetVer, upState.ActiveVersion)
-					status.Phase = PhaseDegraded
-					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse, "VersionDowngradeRejected", fenceErr.Error(), "VersionDowngradeRejected", fenceErr.Error(), r.now())
-					_ = r.updateStatus(ctx, cluster, status)
-					return ReconcileResult{}, fenceErr
+					res, _, err := r.failUpgrade(ctx, cluster, &status, "VersionDowngradeRejected", fenceErr, r.now())
+					return res, err
 				}
 				if !clusterversion.IsAdjacentUpgradeStep(upState.ActiveVersion, targetVer) {
 					skipErr := fmt.Errorf("%w: desired image %q (%s) skips beyond N+1 from active %s",
 						clusterversion.ErrVersionSkip, desired.Spec.Image, targetVer, upState.ActiveVersion)
-					status.Phase = PhaseDegraded
-					status.setUpgradeConditions(cluster.Metadata.Generation, ConditionFalse, "VersionSkipRejected", skipErr.Error(), "VersionSkipRejected", skipErr.Error(), r.now())
-					_ = r.updateStatus(ctx, cluster, status)
-					return ReconcileResult{}, skipErr
+					res, _, err := r.failUpgrade(ctx, cluster, &status, "VersionSkipRejected", skipErr, r.now())
+					return res, err
 				}
 			}
 		}
@@ -305,52 +251,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	quorumHealthy := true
 	if r.Admin != nil && len(shardPods) > 0 {
 		quorum, quorumErr = r.Admin.GetQuorumStatus(ctx, desired)
-		if quorumErr != nil {
+		switch {
+		case quorumErr != nil:
 			quorumHealthy = false
-			status.SetCondition(Condition{
-				Type:               ConditionQuorumHealthy,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "QuorumCheckFailed",
-				Message:            quorumErr.Error(),
-			}, r.now())
-		} else if !quorum.QuorumHealthy {
+			status.setCond(ConditionQuorumHealthy, ConditionFalse, cluster.Metadata.Generation,
+				"QuorumCheckFailed", quorumErr.Error(), r.now())
+		case !quorum.QuorumHealthy:
 			quorumHealthy = false
 			msg := quorum.Reason
 			if msg == "" {
 				msg = fmt.Sprintf("healthy voters %d/%d below quorum", quorum.HealthyVoters, quorum.TotalVoters)
 			}
-			status.SetCondition(Condition{
-				Type:               ConditionQuorumHealthy,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "QuorumUnhealthy",
-				Message:            msg,
-			}, r.now())
-		} else {
-			status.SetCondition(Condition{
-				Type:               ConditionQuorumHealthy,
-				Status:             ConditionTrue,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "QuorumHealthy",
-				Message:            fmt.Sprintf("leader=%s healthy=%d/%d", quorum.LeaderPod, quorum.HealthyVoters, quorum.TotalVoters),
-			}, r.now())
+			status.setCond(ConditionQuorumHealthy, ConditionFalse, cluster.Metadata.Generation,
+				"QuorumUnhealthy", msg, r.now())
+		default:
+			status.setCond(ConditionQuorumHealthy, ConditionTrue, cluster.Metadata.Generation,
+				"QuorumHealthy", fmt.Sprintf("leader=%s healthy=%d/%d", quorum.LeaderPod, quorum.HealthyVoters, quorum.TotalVoters), r.now())
 		}
 	} else {
 		quorumHealthy = len(shardPods) >= int(MinQuorum(desiredShards)) && readyShards >= MinQuorum(desiredShards)
-		qCondStatus := ConditionFalse
-		qReason := "WaitingForPods"
+		qCondStatus, qReason := ConditionFalse, "WaitingForPods"
 		if quorumHealthy {
-			qCondStatus = ConditionTrue
-			qReason = "PodsReady"
+			qCondStatus, qReason = ConditionTrue, "PodsReady"
 		}
-		status.SetCondition(Condition{
-			Type:               ConditionQuorumHealthy,
-			Status:             qCondStatus,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             qReason,
-			Message:            fmt.Sprintf("%d/%d shard pods ready", readyShards, desiredShards),
-		}, r.now())
+		status.setCond(ConditionQuorumHealthy, qCondStatus, cluster.Metadata.Generation,
+			qReason, fmt.Sprintf("%d/%d shard pods ready", readyShards, desiredShards), r.now())
 	}
 
 	memberByPod := acquireMemberIndex(quorum.Members)
@@ -362,91 +287,33 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		joins := memberByPod.appendJoinCandidates(names[:0], shardPods)
 		for _, name := range joins {
 			if joinErr := r.Admin.JoinNode(ctx, desired, name); joinErr != nil {
-				status.Phase = PhaseDegraded
-				status.SetCondition(Condition{
-					Type:               ConditionReady,
-					Status:             ConditionFalse,
-					ObservedGeneration: cluster.Metadata.Generation,
-					Reason:             "JoinNodeFailed",
-					Message:            joinErr.Error(),
-				}, r.now())
-				_ = r.updateStatus(ctx, cluster, status)
-				return ReconcileResult{}, joinErr
+				return r.failWithStatus(ctx, cluster, &status, "JoinNodeFailed", joinErr)
 			}
 		}
 		if len(joins) != 0 {
-			status.Phase = PhaseScaling
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "ScalingOut",
-				Message:            "joined newly created shard pod(s) into Raft cluster",
-			}, r.now())
-			if err := r.updateStatus(ctx, cluster, status); err != nil {
-				return ReconcileResult{}, err
-			}
-			return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+			return r.requeueWithStatus(ctx, cluster, &status, PhaseScaling,
+				"ScalingOut", "joined newly created shard pod(s) into Raft cluster")
 		}
 	}
 	if scalingOut && readyShards < desiredShards {
-		status.Phase = PhaseScaling
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "ScalingOut",
-			Message:            fmt.Sprintf("waiting for scaled shard pods (%d/%d ready)", readyShards, desiredShards),
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+		return r.requeueWithStatus(ctx, cluster, &status, PhaseScaling,
+			"ScalingOut", fmt.Sprintf("waiting for scaled shard pods (%d/%d ready)", readyShards, desiredShards))
 	}
 
 	// 12. Scale-in: drain & remove highest-ordinal node BEFORE shrinking StatefulSet replicas.
 	if scalingIn {
 		if desired.VerifyQuorumBeforeRoll() && !quorumHealthy {
-			status.Phase = PhaseDegraded
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "ScaleInPausedQuorumUnhealthy",
-				Message:            "refusing to drain and shrink shards while Raft quorum is unhealthy",
-			}, r.now())
-			if err := r.updateStatus(ctx, cluster, status); err != nil {
-				return ReconcileResult{}, err
-			}
-			return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+			return r.requeueWithStatus(ctx, cluster, &status, PhaseDegraded,
+				"ScaleInPausedQuorumUnhealthy", "refusing to drain and shrink shards while Raft quorum is unhealthy")
 		}
 		if readyShards < currentSTSReplicas {
-			status.Phase = PhaseScaling
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "ScalingInWaitingForPods",
-				Message:            fmt.Sprintf("waiting for all %d current shard pods to be ready before draining", currentSTSReplicas),
-			}, r.now())
-			if err := r.updateStatus(ctx, cluster, status); err != nil {
-				return ReconcileResult{}, err
-			}
-			return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+			return r.requeueWithStatus(ctx, cluster, &status, PhaseScaling,
+				"ScalingInWaitingForPods", fmt.Sprintf("waiting for all %d current shard pods to be ready before draining", currentSTSReplicas))
 		}
 		victimPod := fmt.Sprintf("%s-%d", shardSTSName, currentSTSReplicas-1)
 		if r.Admin != nil {
 			if drainErr := r.Admin.DrainAndRemoveNode(ctx, desired, victimPod, desired.DrainTimeout()); drainErr != nil {
-				status.Phase = PhaseDegraded
-				status.SetCondition(Condition{
-					Type:               ConditionReady,
-					Status:             ConditionFalse,
-					ObservedGeneration: cluster.Metadata.Generation,
-					Reason:             "DrainAndRemoveFailed",
-					Message:            drainErr.Error(),
-				}, r.now())
-				_ = r.updateStatus(ctx, cluster, status)
-				return ReconcileResult{}, drainErr
+				return r.failWithStatus(ctx, cluster, &status, "DrainAndRemoveFailed", drainErr)
 			}
 		}
 		nextReplicas := currentSTSReplicas - 1
@@ -456,18 +323,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		if _, err := r.Client.ApplyPodDisruptionBudget(ctx, desired.buildShardPDB(nextReplicas)); err != nil {
 			return ReconcileResult{}, err
 		}
-		status.Phase = PhaseScaling
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "ScalingIn",
-			Message:            fmt.Sprintf("drained %s and shrunk shard StatefulSet to %d", victimPod, nextReplicas),
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+		return r.requeueWithStatus(ctx, cluster, &status, PhaseScaling,
+			"ScalingIn", fmt.Sprintf("drained %s and shrunk shard StatefulSet to %d", victimPod, nextReplicas))
 	}
 
 	// 13. Quorum-safe Raft-aware rolling upgrade (image change or valid TLS secret rotation).
@@ -491,13 +348,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		}
 	}
 	r.resetRolloutWait(key)
-	status.SetCondition(Condition{
-		Type:               ConditionUpgrading,
-		Status:             ConditionFalse,
-		ObservedGeneration: cluster.Metadata.Generation,
-		Reason:             "UpToDate",
-		Message:            "all shard pods match desired image and TLS revision",
-	}, r.now())
+	status.setCond(ConditionUpgrading, ConditionFalse, cluster.Metadata.Generation,
+		"UpToDate", "all shard pods match desired image and TLS revision", r.now())
 
 	// 14. Steady-state status convergence.
 	allShardsReady := readyShards == desiredShards
@@ -505,49 +357,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 
 	switch {
 	case !allShardsReady || !allGatewaysReady:
-		status.Phase = PhaseBootstrapping
+		phase := PhaseBootstrapping
 		if !quorumHealthy && cluster.Status.Phase != "" && cluster.Status.Phase != PhasePending && cluster.Status.Phase != PhaseBootstrapping {
-			status.Phase = PhaseDegraded
+			phase = PhaseDegraded
 		}
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "WaitingForPods",
-			Message:            fmt.Sprintf("shards=%d/%d gateways=%d/%d ready", readyShards, desiredShards, readyGateways, desired.Spec.Gateways.Replicas),
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+		return r.requeueWithStatus(ctx, cluster, &status, phase,
+			"WaitingForPods", fmt.Sprintf("shards=%d/%d gateways=%d/%d ready", readyShards, desiredShards, readyGateways, desired.Spec.Gateways.Replicas))
 
 	case desired.VerifyQuorumBeforeRoll() && !quorumHealthy:
-		status.Phase = PhaseDegraded
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "QuorumUnhealthy",
-			Message:            "Raft quorum is unhealthy",
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+		return r.requeueWithStatus(ctx, cluster, &status, PhaseDegraded,
+			"QuorumUnhealthy", "Raft quorum is unhealthy")
 
 	case !tlsState.valid:
-		status.Phase = PhaseDegraded
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             tlsState.reason,
-			Message:            tlsState.message,
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
+		return r.requeueWithStatus(ctx, cluster, &status, PhaseDegraded, tlsState.reason, tlsState.message)
 
 	default:
 		status.Phase = PhaseRunning
@@ -555,7 +377,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		if r.UpgradeControl != nil {
 			if upState, stErr := r.UpgradeControl.Status(ctx, desired); stErr == nil && upState.ActiveVersion.Valid() {
 				status.ActiveVersion = upState.ActiveVersion.String()
-			} else if status.ActiveVersion == "" && quorum.ActiveVersion != "" {
+			} else if status.ActiveVersion == "" {
 				status.ActiveVersion = quorum.ActiveVersion
 			}
 		} else if quorum.ActiveVersion != "" {
@@ -563,17 +385,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		} else {
 			status.ActiveVersion = extractImageTag(desired.Spec.Image)
 		}
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionTrue,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "ClusterReady",
-			Message:            fmt.Sprintf("all %d shards and %d gateways are healthy", desiredShards, desired.Spec.Gateways.Replicas),
-		}, r.now())
-		if err := r.updateStatus(ctx, cluster, status); err != nil {
-			return ReconcileResult{}, err
-		}
-		return ReconcileResult{}, nil
+		status.setCond(ConditionReady, ConditionTrue, cluster.Metadata.Generation,
+			"ClusterReady", fmt.Sprintf("all %d shards and %d gateways are healthy", desiredShards, desired.Spec.Gateways.Replicas), r.now())
+		return ReconcileResult{}, r.updateStatus(ctx, cluster, status)
 	}
 }
 
@@ -586,9 +400,25 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, cluster *VibeDBCluster
 		return err
 	}
 	updated := cluster.DeepCopy()
-	updated.Metadata.Finalizers = removeFinalizer(updated.Metadata.Finalizers, FinalizerName)
+	updated.Metadata.Finalizers = slices.DeleteFunc(updated.Metadata.Finalizers, func(f string) bool { return f == FinalizerName })
 	_, err := r.Client.UpdateCluster(ctx, updated)
 	return err
+}
+
+func (r *Reconciler) failWithStatus(ctx context.Context, cluster *VibeDBCluster, status *VibeDBClusterStatus, reason string, err error) (ReconcileResult, error) {
+	status.Phase = PhaseDegraded
+	status.setCond(ConditionReady, ConditionFalse, cluster.Metadata.Generation, reason, err.Error(), r.now())
+	_ = r.updateStatus(ctx, cluster, *status)
+	return ReconcileResult{}, err
+}
+
+func (r *Reconciler) requeueWithStatus(ctx context.Context, cluster *VibeDBCluster, status *VibeDBClusterStatus, phase ClusterPhase, reason, msg string) (ReconcileResult, error) {
+	status.Phase = phase
+	status.setCond(ConditionReady, ConditionFalse, cluster.Metadata.Generation, reason, msg, r.now())
+	if err := r.updateStatus(ctx, cluster, *status); err != nil {
+		return ReconcileResult{}, err
+	}
+	return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, nil
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, cluster *VibeDBCluster, status VibeDBClusterStatus) error {
@@ -607,14 +437,4 @@ func (r *Reconciler) updateStatus(ctx context.Context, cluster *VibeDBCluster, s
 
 func (cluster *VibeDBCluster) hasFinalizer(name string) bool {
 	return slices.Contains(cluster.Metadata.Finalizers, name)
-}
-
-func removeFinalizer(finalizers []string, name string) []string {
-	out := make([]string, 0, len(finalizers))
-	for _, f := range finalizers {
-		if f != name {
-			out = append(out, f)
-		}
-	}
-	return out
 }

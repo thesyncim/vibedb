@@ -218,6 +218,83 @@ func gapError(gap *ArchiveGap, baseLSN uint64) error {
 		ErrArchiveGap, kind, gap.Group, gap.FromIndex, gap.ToIndex, gap.LSN, baseLSN, gap.LSN)
 }
 
+type walChainValidator struct {
+	prevHdr     SegmentHeader
+	prevSHA     [32]byte
+	hasPrev     bool
+	bridgedBase bool
+}
+
+func verifySegmentKeyMeta(key string, hdr SegmentHeader, keyFirst, keyLast, keySegID uint64, keyOK bool) error {
+	if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
+		return fmt.Errorf("%w: segment %q key metadata (%d,%d,%d) != header (%d,%d,%d)",
+			ErrCorrupted, key, keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
+	}
+	return nil
+}
+
+func (v *walChainValidator) verifyLink(key string, hdr SegmentHeader, emit func(kind string, err error)) {
+	if hdr.FirstLSN != v.prevHdr.LastLSN+1 {
+		emit("wal_lsn_gap", fmt.Errorf("%w: segment %q FirstLSN=%d != prev LastLSN+1=%d",
+			ErrLSNGap, key, hdr.FirstLSN, v.prevHdr.LastLSN+1))
+	}
+	if hdr.PrevSegmentSHA256 != v.prevSHA {
+		emit("wal_chain_broken", fmt.Errorf("%w: segment %q PrevSegmentSHA256 mismatch", ErrChainBroken, key))
+	}
+}
+
+func (v *walChainValidator) verifyChain(key string, hdr SegmentHeader, checkFirst, hasBase bool, baseLSN uint64, emit func(kind string, err error)) {
+	if v.hasPrev {
+		v.verifyLink(key, hdr, emit)
+		return
+	}
+	if !checkFirst {
+		return
+	}
+	if hdr.FirstLSN > 1 {
+		if !hasBase || baseLSN < hdr.FirstLSN-1 {
+			emit("wal_lsn_gap", fmt.Errorf("%w: first segment %q starts at LSN %d with no covering base backup",
+				ErrLSNGap, key, hdr.FirstLSN))
+		}
+		return
+	}
+	if hdr.PrevSegmentSHA256 != ([32]byte{}) {
+		emit("wal_chain_broken", fmt.Errorf("%w: genesis segment %q must have zero PrevSegmentSHA256",
+			ErrChainBroken, key))
+	}
+}
+
+func (v *walChainValidator) verifyKeyAndHeader(key string, hdr SegmentHeader, keyFirst, keyLast, keySegID uint64, keyOK, checkFirst, hasBase bool, baseLSN uint64) error {
+	if err := verifySegmentKeyMeta(key, hdr, keyFirst, keyLast, keySegID, keyOK); err != nil {
+		return err
+	}
+	var firstErr error
+	v.verifyChain(key, hdr, checkFirst, hasBase, baseLSN, func(_ string, err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	})
+	return firstErr
+}
+
+func (v *walChainValidator) checkBaseBridge(key string, firstLSN, baseLSN uint64) error {
+	if v.bridgedBase {
+		return nil
+	}
+	if firstLSN > baseLSN+1 {
+		return fmt.Errorf("%w: missing LSNs between base backup LSN %d and segment %q FirstLSN %d",
+			ErrLSNGap, baseLSN, key, firstLSN)
+	}
+	v.bridgedBase = true
+	return nil
+}
+
+func (v *walChainValidator) advance(hdr SegmentHeader, sum [32]byte) {
+	v.prevHdr = hdr
+	v.prevSHA = sum
+	v.hasPrev = true
+}
+
 func ownerMarkerKey(identity string) string {
 	return prefixOwner + hex.EncodeToString([]byte(identity))
 }

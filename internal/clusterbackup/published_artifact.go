@@ -323,22 +323,17 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 	}
 	cut := record.certificate.Groups[index]
 	_, hasRecipe := record.hasRecipe(index)
-	sidecarFile, sidecarMissing, sidecarOpenErr := openBackupSidecarOptional(r.root, consistentSidecarName(digest))
+	_, _, sidecarErr := r.verifyConsistentSidecarLocked(record)
+	if sidecarErr != nil {
+		r.mu.RUnlock()
+		return nil, errors.Join(ErrRepository, sidecarErr)
+	}
 	var file *os.File
 	var openErr error
-	if !hasRecipe && sidecarOpenErr == nil {
+	if !hasRecipe {
 		file, openErr = openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
 	}
 	r.mu.RUnlock()
-	if sidecarOpenErr != nil {
-		return nil, errors.Join(ErrRepository, sidecarOpenErr)
-	}
-	if _, _, sidecarErr := verifyOpenedConsistentSidecar(sidecarFile, sidecarMissing, record); sidecarErr != nil {
-		if file != nil {
-			_ = file.Close()
-		}
-		return nil, errors.Join(ErrRepository, sidecarErr)
-	}
 	if hasRecipe {
 		r.mu.Lock()
 		defer r.mu.Unlock()

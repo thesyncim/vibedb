@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
-	"os"
 	"slices"
 	"sync"
 
@@ -151,24 +150,18 @@ func (r *BackupRepository) collectChunked(
 		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
-	for i := range r.records {
-		rec := &r.records[i]
-		if !rec.live {
-			continue
-		}
-		if rec.certificate.Operation == operation {
-			if rec.certificate.CatalogGeneration == authority.Generation &&
-				rec.certificate.CatalogDigest == authority.Digest &&
-				rec.certificate.PolicyGeneration == authority.PolicyGeneration &&
-				rec.certificate.ParentBackupID == opts.ParentBackupID {
-				certCopy := rec.certificate
-				certCopy.Groups = append([]GroupCut(nil), certCopy.Groups...)
-				r.mu.Unlock()
-				return certCopy, nil
-			}
+	if slot, matches := r.findRecordByOperationLocked(operation); matches > 0 {
+		rec := r.records[slot]
+		if rec.certificate.CatalogGeneration == authority.Generation &&
+			rec.certificate.CatalogDigest == authority.Digest &&
+			rec.certificate.PolicyGeneration == authority.PolicyGeneration &&
+			rec.certificate.ParentBackupID == opts.ParentBackupID {
+			certCopy := cloneCertificate(rec.certificate)
 			r.mu.Unlock()
-			return Certificate{}, ErrCatalogCut
+			return certCopy, nil
 		}
+		r.mu.Unlock()
+		return Certificate{}, ErrCatalogCut
 	}
 	if r.inFlightOps.Has(operation[:]) {
 		r.mu.Unlock()
@@ -246,14 +239,8 @@ func (r *BackupRepository) collectChunked(
 		removedAny := false
 		for _, h := range hashes {
 			decChunkPin(&r.stagingChunks, h)
-			if !committed && !r.closed && !r.failed && r.root != nil {
-				if !r.chunks.Has(h[:]) &&
-					chunkPinCount(&r.activeChunkPins, h) == 0 &&
-					chunkPinCount(&r.stagingChunks, h) == 0 &&
-					!r.isChunkPinnedByResumeLocked(h) {
-					_ = r.root.Remove(chunkName(h))
-					removedAny = true
-				}
+			if !committed && r.removeUnreferencedChunkLocked(h) {
+				removedAny = true
 			}
 		}
 		if removedAny && r.root != nil {
@@ -327,135 +314,102 @@ func (r *BackupRepository) collectChunked(
 	// Process remaining groups using a bounded worker pool that cancels all
 	// siblings on first permanent error and waits for every goroutine to exit.
 	if len(pendingIndices) > 0 {
-		workerCtx, cancelWorkers := context.WithCancelCause(ctx)
-		defer cancelWorkers(nil)
-
 		concurrency := normalizeConcurrency(opts.IO.MaxConcurrency, len(pendingIndices))
-		jobs := make(chan int, len(pendingIndices))
-		for _, idx := range pendingIndices {
-			jobs <- idx
-		}
-		close(jobs)
-
-		var errMu sync.Mutex
-		var firstErr error
-		setErr := func(e error) {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = e
-				cancelWorkers(e)
-			}
-			errMu.Unlock()
-		}
-
-		var wg sync.WaitGroup
-		wg.Add(concurrency)
-		for range concurrency {
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
-					if cause := context.Cause(workerCtx); cause != nil {
-						setErr(cause)
-						return
-					}
-					src := sources[idx]
-					var groupRes groupChunkResult
-					err := Retry(workerCtx, opts.IO.Retry, func(_ int) error {
-						sc := acquireChunkCodecScratch()
-						if cap(sc.rawBuf) < chunkBytes {
-							sc.rawBuf = make([]byte, 0, chunkBytes)
-						} else {
-							sc.rawBuf = sc.rawBuf[:0]
-						}
-						csw := &chunkStreamWriter{
-							ctx:           workerCtx,
-							repo:          r,
-							chunkBytes:    chunkBytes,
-							compressLZ4:   opts.CompressLZ4,
-							maxBytes:      maxArtifactBytes,
-							artifactHash:  sha256.New(),
-							buf:           sc.rawBuf,
-							blobBuf:       sc.encBuf[:0],
-							compBuf:       sc.compBuf[:0],
-							lz4Comp:       &sc.comp,
-							codecScratch:  sc,
-							createdByOp:   &createdByOp,
-							createdByOpMu: &createdByOpMu,
-						}
-						defer func() {
-							sc.rawBuf = csw.buf[:0]
-							sc.encBuf = csw.blobBuf[:0]
-							sc.compBuf = csw.compBuf[:0]
-							releaseChunkCodecScratch(sc)
-						}()
-						dstWriter := ThrottleWriter(workerCtx, csw, limiter)
-						cut, exportErr := src.Exporter.Export(workerCtx, LiveRequest{
-							Operation:    operation,
-							Group:        src.Group,
-							SourceMember: src.SourceMember,
-						}, dstWriter)
-						recordStaged(csw.stagedHashes)
-						if exportErr != nil {
-							return exportErr
-						}
-						recipe, flushErr := csw.Flush()
-						recordStaged(csw.stagedHashes)
-						if flushErr != nil {
-							return flushErr
-						}
-						if cut.Group != src.Group || cut.SourceMember != src.SourceMember ||
-							cut.ArtifactBytes != recipe.ArtifactBytes || cut.ArtifactHash != recipe.ArtifactHash || !cut.Valid() {
-							return ErrArtifactEvidence
-						}
-						groupRes = groupChunkResult{
-							cut:          cut,
-							recipe:       recipe,
-							reusedChunks: csw.reusedChunks,
-							newChunks:    csw.newChunks,
-							savedBytes:   csw.savedBytes,
-							stagedHashes: csw.stagedHashes,
-						}
-						return nil
-					})
-					if err != nil {
-						setErr(err)
-						return
-					}
-					results[idx] = groupRes
-					if opts.IO.Resumable {
-						resumeMu.Lock()
-						resumeCP.Completed = append(resumeCP.Completed, resumableGroupState{
-							GroupIndex:   uint32(idx),
-							Cut:          groupRes.cut,
-							Recipe:       groupRes.recipe,
-							ReusedChunks: groupRes.reusedChunks,
-							NewChunks:    groupRes.newChunks,
-							SavedBytes:   groupRes.savedBytes,
-						})
-						slices.SortFunc(resumeCP.Completed, func(a, b resumableGroupState) int {
-							if a.GroupIndex < b.GroupIndex {
-								return -1
-							}
-							if a.GroupIndex > b.GroupIndex {
-								return 1
-							}
-							return 0
-						})
-						r.mu.Lock()
-						cpErr := r.writeResumeCheckpointLocked(resumeCP)
-						r.mu.Unlock()
-						resumeMu.Unlock()
-						if cpErr != nil {
-							setErr(cpErr)
-							return
-						}
-					}
+		if err := runWorkers(ctx, len(pendingIndices), concurrency, func(workerCtx context.Context, pos int) error {
+			idx := pendingIndices[pos]
+			src := sources[idx]
+			var groupRes groupChunkResult
+			err := Retry(workerCtx, opts.IO.Retry, func(_ int) error {
+				sc := acquireChunkCodecScratch()
+				if cap(sc.rawBuf) < chunkBytes {
+					sc.rawBuf = make([]byte, 0, chunkBytes)
+				} else {
+					sc.rawBuf = sc.rawBuf[:0]
 				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return Certificate{}, firstErr
+				csw := &chunkStreamWriter{
+					ctx:           workerCtx,
+					repo:          r,
+					chunkBytes:    chunkBytes,
+					compressLZ4:   opts.CompressLZ4,
+					maxBytes:      maxArtifactBytes,
+					artifactHash:  sha256.New(),
+					buf:           sc.rawBuf,
+					blobBuf:       sc.encBuf[:0],
+					compBuf:       sc.compBuf[:0],
+					lz4Comp:       &sc.comp,
+					codecScratch:  sc,
+					createdByOp:   &createdByOp,
+					createdByOpMu: &createdByOpMu,
+				}
+				defer func() {
+					sc.rawBuf = csw.buf[:0]
+					sc.encBuf = csw.blobBuf[:0]
+					sc.compBuf = csw.compBuf[:0]
+					releaseChunkCodecScratch(sc)
+				}()
+				dstWriter := ThrottleWriter(workerCtx, csw, limiter)
+				cut, exportErr := src.Exporter.Export(workerCtx, LiveRequest{
+					Operation:    operation,
+					Group:        src.Group,
+					SourceMember: src.SourceMember,
+				}, dstWriter)
+				recordStaged(csw.stagedHashes)
+				if exportErr != nil {
+					return exportErr
+				}
+				recipe, flushErr := csw.Flush()
+				recordStaged(csw.stagedHashes)
+				if flushErr != nil {
+					return flushErr
+				}
+				if cut.Group != src.Group || cut.SourceMember != src.SourceMember ||
+					cut.ArtifactBytes != recipe.ArtifactBytes || cut.ArtifactHash != recipe.ArtifactHash || !cut.Valid() {
+					return ErrArtifactEvidence
+				}
+				groupRes = groupChunkResult{
+					cut:          cut,
+					recipe:       recipe,
+					reusedChunks: csw.reusedChunks,
+					newChunks:    csw.newChunks,
+					savedBytes:   csw.savedBytes,
+					stagedHashes: csw.stagedHashes,
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			results[idx] = groupRes
+			if opts.IO.Resumable {
+				resumeMu.Lock()
+				resumeCP.Completed = append(resumeCP.Completed, resumableGroupState{
+					GroupIndex:   uint32(idx),
+					Cut:          groupRes.cut,
+					Recipe:       groupRes.recipe,
+					ReusedChunks: groupRes.reusedChunks,
+					NewChunks:    groupRes.newChunks,
+					SavedBytes:   groupRes.savedBytes,
+				})
+				slices.SortFunc(resumeCP.Completed, func(a, b resumableGroupState) int {
+					if a.GroupIndex < b.GroupIndex {
+						return -1
+					}
+					if a.GroupIndex > b.GroupIndex {
+						return 1
+					}
+					return 0
+				})
+				r.mu.Lock()
+				cpErr := r.writeResumeCheckpointLocked(resumeCP)
+				r.mu.Unlock()
+				resumeMu.Unlock()
+				if cpErr != nil {
+					return cpErr
+				}
+			}
+			return nil
+		}); err != nil {
+			return Certificate{}, err
 		}
 	}
 
@@ -563,53 +517,18 @@ func (r *BackupRepository) collectChunked(
 	}()
 
 	for i, rawRecipe := range recipeRaws {
-		tmpName := recipeTempName(certificate.Digest, i)
-		f, err := openBackupRegular(r.root, tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return Certificate{}, err
-		}
-		writeErr := writeBackupFull(f, rawRecipe)
-		syncErr := f.Sync()
-		closeErr := f.Close()
-		if writeErr != nil || syncErr != nil || closeErr != nil {
-			return Certificate{}, errors.Join(writeErr, syncErr, closeErr)
-		}
-		if err := replaceBackupEntry(r.root, tmpName, recipeName(certificate.Digest, i)); err != nil {
+		if err := publishAtomicFile(r.root, recipeTempName(certificate.Digest, i), recipeName(certificate.Digest, i), rawRecipe, false, false); err != nil {
 			return Certificate{}, err
 		}
 	}
-	if err := syncBackupRoot(r.root); err != nil {
-		return Certificate{}, err
+	renamed, err := r.commitCertificateLocked(certificate.Digest, certRaw, false)
+	if renamed {
+		cleanupRecipes = false // Certificate rename is the sole atomic commit point.
 	}
-	if r.fault != nil {
-		if err := r.fault(faultAfterArtifactsSync); err != nil {
-			return Certificate{}, err
-		}
-	}
-
-	certTmp := certificateTempName(certificate.Digest)
-	cFile, err := openBackupRegular(r.root, certTmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return Certificate{}, err
 	}
-	writeErr := writeBackupFull(cFile, certRaw)
-	syncErr := cFile.Sync()
-	closeErr := cFile.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return Certificate{}, errors.Join(writeErr, syncErr, closeErr)
-	}
-	if err := replaceBackupEntry(r.root, certTmp, certificateName(certificate.Digest)); err != nil {
-		return Certificate{}, err
-	}
-	cleanupRecipes = false // Certificate rename is the sole atomic commit point.
-	if r.fault != nil {
-		if err := r.fault(faultAfterCertificateRename); err != nil {
-			r.failed = true
-			return Certificate{}, err
-		}
-	}
-	if err := syncBackupRoot(r.root); err != nil {
-		r.failed = true
+	if err := r.finalizeCertificateCommitLocked(); err != nil {
 		return Certificate{}, err
 	}
 
@@ -621,16 +540,7 @@ func (r *BackupRepository) collectChunked(
 		_ = syncBackupRoot(r.root)
 	}
 
-	newChunksToAdd.Iterate(func(key []byte, meta chunkMeta) bool {
-		r.chunks.Put(key, chunkMeta{storedBytes: meta.storedBytes, rawBytes: meta.rawBytes, refs: 0})
-		return true
-	})
-	refIncrements.Iterate(func(key []byte, inc int) bool {
-		if metaPtr, ok := r.chunks.GetPtr(key); ok {
-			metaPtr.refs += inc
-		}
-		return true
-	})
+	r.applyNewChunksLocked(&newChunksToAdd, &refIncrements)
 	recipes := make([]ChunkRecipe, len(results))
 	for i, res := range results {
 		recipes[i] = res.recipe

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"path/filepath"
 
 	"github.com/thesyncim/vibedb/gateway"
 )
@@ -13,8 +12,7 @@ import (
 // immutable file on the gateway PVC. Kubernetes projection symlinks are allowed
 // only at the input; serving keeps the catalog's no-alias disk contract.
 func PrepareGatewaySeed(source, target string) error {
-	if !filepath.IsAbs(source) || filepath.Clean(source) != source ||
-		!filepath.IsAbs(target) || filepath.Clean(target) != target || source == target {
+	if !isCanonicalAbsPath(source) || !isCanonicalAbsPath(target) || source == target {
 		return ErrBootstrap
 	}
 	seed, err := gateway.LoadSnapshot(source)

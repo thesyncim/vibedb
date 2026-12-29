@@ -2,14 +2,11 @@ package snapshottransfer
 
 import (
 	"context"
-	"errors"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
-type SourceControlStreamOpener interface {
-	OpenShardControl(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error)
-}
+type SourceControlStreamOpener = BootstrapControlStreamOpener
 
 type SourceControlClientOptions struct {
 	Opener        SourceControlStreamOpener
@@ -69,7 +66,12 @@ func (client *SourceControlClient) ReleaseReplicaMoveSnapshot(
 	if !descriptorMatchesSourceRequest(descriptor, request) {
 		return ErrSourceConflict
 	}
-	record, err := client.executeRelease(ctx, request)
+	var raw [SourceControlRequestBytes]byte
+	encoded, err := appendSourceControlReleaseRequest(raw[:0], request)
+	if err != nil {
+		return err
+	}
+	record, err := client.exchange(ctx, request, encoded)
 	if err != nil {
 		return err
 	}
@@ -86,11 +88,15 @@ func (client *SourceControlClient) ReleaseReplicaMoveSnapshot(
 func (client *SourceControlClient) AbandonReplicaMoveSnapshot(
 	ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness,
 ) error {
-	if !witness.Valid() || witness.Operation != request.Operation || witness.Step != request.Step ||
-		witness.Owner != request.SourceNode || !descriptorMatchesSourceRequest(witness.Descriptor, request) {
+	if !witness.matchesRequest(request) {
 		return ErrAbandonment
 	}
-	record, err := client.executeAbandon(ctx, request, witness)
+	var raw [SourceControlRequestBytes + AbandonmentWitnessBytes]byte
+	encoded, err := appendSourceControlAbandonRequest(raw[:0], request, witness)
+	if err != nil {
+		return err
+	}
+	record, err := client.exchange(ctx, request, encoded)
 	if err != nil {
 		return err
 	}
@@ -101,29 +107,6 @@ func (client *SourceControlClient) AbandonReplicaMoveSnapshot(
 	return nil
 }
 
-func (client *SourceControlClient) executeAbandon(
-	ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness,
-) (SourceControlRecord, error) {
-	var raw [SourceControlRequestBytes + AbandonmentWitnessBytes]byte
-	encoded, err := appendSourceControlAbandonRequest(raw[:0], request, witness)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	return client.exchange(ctx, request, encoded)
-}
-
-func (client *SourceControlClient) executeRelease(
-	ctx context.Context,
-	request SourceControlRequest,
-) (SourceControlRecord, error) {
-	var raw [SourceControlRequestBytes]byte
-	encoded, err := appendSourceControlReleaseRequest(raw[:0], request)
-	if err != nil {
-		return SourceControlRecord{}, err
-	}
-	return client.exchange(ctx, request, encoded)
-}
-
 func (client *SourceControlClient) exchange(
 	ctx context.Context, request SourceControlRequest, encoded []byte,
 ) (SourceControlRecord, error) {
@@ -132,46 +115,9 @@ func (client *SourceControlClient) exchange(
 		!validSourceControlRequest(request) {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return SourceControlRecord{}, cause
-	}
-	connection, err := client.opener.OpenShardControl(ctx, source)
-	if err != nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
-		return SourceControlRecord{}, err
-	}
-	if connection == nil {
-		return SourceControlRecord{}, ErrSourceControl
-	}
-	defer connection.Close()
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{
-		ClusterID: request.Group.ClusterID, ClusterIncarnation: request.Group.ClusterIncarnation,
-	}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		peer.Node != source || peer.TrustDomain != wantDomain {
-		return SourceControlRecord{}, ErrSourceUnauthorized
-	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if deadline := boundedBootstrapDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
-		return SourceControlRecord{}, ErrSourceControl
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return SourceControlRecord{}, err
-	}
-	if err = writeFull(connection, encoded); err != nil {
-		return SourceControlRecord{}, errors.Join(ErrSourceOutcomeUnknown, err)
-	}
-	if deadline := boundedBootstrapDeadline(ctx, client.readDeadline()); deadline.IsZero() {
-		return SourceControlRecord{}, ErrSourceOutcomeUnknown
-	} else if err = connection.SetReadDeadline(deadline); err != nil {
-		return SourceControlRecord{}, errors.Join(ErrSourceOutcomeUnknown, err)
-	}
-	record, err := ReadSourceControlResponse(connection)
-	if err != nil {
-		return SourceControlRecord{}, errors.Join(ErrSourceOutcomeUnknown, err)
-	}
-	return record, nil
+	return executeControlExchange(
+		ctx, client.opener, client.readDeadline, client.writeDeadline,
+		source, request.Group, encoded, ReadSourceControlResponse,
+		ErrSourceControl, ErrSourceUnauthorized, ErrSourceOutcomeUnknown,
+	)
 }

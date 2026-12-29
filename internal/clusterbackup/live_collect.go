@@ -10,7 +10,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -133,28 +132,12 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
-	for i := range r.records {
-		record := r.records[i]
-		if !record.live {
-			continue
-		}
-		if record.certificate.Operation == operation {
-			if record.certificate.CatalogGeneration == authority.Generation &&
-				record.certificate.CatalogDigest == authority.Digest &&
-				record.certificate.PolicyGeneration == authority.PolicyGeneration {
-				if opts.checkExisting != nil {
-					if err := opts.checkExisting(record); err != nil {
-						r.mu.Unlock()
-						return Certificate{}, err
-					}
-				}
-				existing := cloneCertificate(record.certificate)
-				r.mu.Unlock()
-				return existing, nil
-			}
-			r.mu.Unlock()
-			return Certificate{}, ErrCatalogCut
-		}
+	if existing, found, err := r.matchPublishedOperationLocked(operation, authority, opts.checkExisting); err != nil {
+		r.mu.Unlock()
+		return Certificate{}, err
+	} else if found {
+		r.mu.Unlock()
+		return existing, nil
 	}
 	for index, source := range sources {
 		if source.Exporter == nil || source.SourceMember == 0 || source.Group != authority.Groups[index] {
@@ -194,39 +177,14 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 
 	// Phase 2: stream every shard into its own isolated draft file concurrently
 	// outside r.mu.Lock(), preserving deterministic manifest index ordering.
-	exportCtx, cancelExport := context.WithCancel(ctx)
-	defer cancelExport()
-
 	cuts := make([]GroupCut, len(sources))
-	var (
-		artifactBytes atomic.Uint64
-		firstErrMu    sync.Mutex
-		firstErr      error
-	)
-	recordErr := func(err error) {
-		if err == nil {
-			return
-		}
-		firstErrMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancelExport()
-		}
-		firstErrMu.Unlock()
-	}
-
-	exportOne := func(index int) {
-		if exportCtx.Err() != nil {
-			if parentCause := context.Cause(ctx); parentCause != nil {
-				recordErr(parentCause)
-			}
-			return
-		}
+	var artifactBytes atomic.Uint64
+	workers := min(len(sources), liveCollectMaxWorkers)
+	if err := runWorkers(ctx, len(sources), workers, func(exportCtx context.Context, index int) error {
 		source := sources[index]
 		file, err := r.openLiveDraft(draftID, index)
 		if err != nil {
-			recordErr(err)
-			return
+			return err
 		}
 		writer := &sharedBoundedArtifactWriter{
 			repo:          r,
@@ -262,49 +220,19 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 		// is the reason only when the export itself reported success.
 		for _, cause := range [...]error{writer.boundErr, exportErr, syncErr, closeErr} {
 			if cause != nil {
-				recordErr(fmt.Errorf("%w (group %d of %d)", cause, index+1, len(sources)))
-				return
+				return fmt.Errorf("%w (group %d of %d)", cause, index+1, len(sources))
 			}
 		}
 		if cut.Group != source.Group || cut.SourceMember != source.SourceMember ||
 			cut.ArtifactBytes != writer.written || cut.ArtifactHash != digest || !cut.Valid() {
-			recordErr(fmt.Errorf("%w: group %d of %d returned a cut for %d bytes that does not match the %d bytes streamed",
-				ErrArtifactEvidence, index+1, len(sources), cut.ArtifactBytes, writer.written))
-			return
+			return fmt.Errorf("%w: group %d of %d returned a cut for %d bytes that does not match the %d bytes streamed",
+				ErrArtifactEvidence, index+1, len(sources), cut.ArtifactBytes, writer.written)
 		}
 		cuts[index] = cut
 		artifactBytes.Add(writer.written)
-	}
-
-	workers := min(len(sources), liveCollectMaxWorkers)
-	if workers <= 1 {
-		exportOne(0)
-	} else {
-		jobs := make(chan int, len(sources))
-		for index := range sources {
-			jobs <- index
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for index := range jobs {
-					if exportCtx.Err() != nil {
-						if parentCause := context.Cause(ctx); parentCause != nil {
-							recordErr(parentCause)
-						}
-						return
-					}
-					exportOne(index)
-				}
-			}()
-		}
-		wg.Wait()
-	}
-	if firstErr != nil {
-		return Certificate{}, firstErr
+		return nil
+	}); err != nil {
+		return Certificate{}, err
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return Certificate{}, cause
@@ -378,6 +306,29 @@ func (r *BackupRepository) cleanupLiveDrafts(draftID [sha256.Size]byte, count in
 	}
 }
 
+func (r *BackupRepository) matchPublishedOperationLocked(
+	operation [sha256.Size]byte,
+	authority CatalogCut,
+	checkExisting func(backupRecord) error,
+) (Certificate, bool, error) {
+	slot, matches := r.findRecordByOperationLocked(operation)
+	if matches == 0 {
+		return Certificate{}, false, nil
+	}
+	record := r.records[slot]
+	if record.certificate.CatalogGeneration != authority.Generation ||
+		record.certificate.CatalogDigest != authority.Digest ||
+		record.certificate.PolicyGeneration != authority.PolicyGeneration {
+		return Certificate{}, false, ErrCatalogCut
+	}
+	if checkExisting != nil {
+		if err := checkExisting(record); err != nil {
+			return Certificate{}, false, err
+		}
+	}
+	return cloneCertificate(record.certificate), true, nil
+}
+
 func (r *BackupRepository) commitLiveTable(
 	draftID [sha256.Size]byte,
 	operation [sha256.Size]byte,
@@ -395,24 +346,10 @@ func (r *BackupRepository) commitLiveTable(
 	if r.closed || r.failed {
 		return Certificate{}, false, ErrRepository
 	}
-	for i := range r.records {
-		record := r.records[i]
-		if !record.live {
-			continue
-		}
-		if record.certificate.Operation == operation {
-			if record.certificate.CatalogGeneration == authority.Generation &&
-				record.certificate.CatalogDigest == authority.Digest &&
-				record.certificate.PolicyGeneration == authority.PolicyGeneration {
-				if checkExisting != nil {
-					if err := checkExisting(record); err != nil {
-						return Certificate{}, false, err
-					}
-				}
-				return cloneCertificate(record.certificate), false, nil
-			}
-			return Certificate{}, false, ErrCatalogCut
-		}
+	if existing, found, err := r.matchPublishedOperationLocked(operation, authority, checkExisting); err != nil {
+		return Certificate{}, false, err
+	} else if found {
+		return existing, false, nil
 	}
 	if r.recordIdx.Has(certificate.Digest[:]) {
 		return Certificate{}, false, ErrRepository
@@ -436,7 +373,7 @@ func (r *BackupRepository) commitLiveTable(
 			}
 			if len(sidecarRaw) != 0 {
 				sidecarName := consistentSidecarName(committedDigest)
-				_ = r.root.Remove(formatPrefixDigestSuffix("consistent-", committedDigest, ".cert.tmp"))
+				_ = r.root.Remove(sidecarName + ".tmp")
 				_ = r.root.Remove(sidecarName)
 			}
 			_ = r.root.Remove(certificateTempName(committedDigest))
@@ -451,59 +388,25 @@ func (r *BackupRepository) commitLiveTable(
 		}
 	}
 	if len(sidecarRaw) != 0 {
-		if r.fault != nil {
-			if err := r.fault(faultBeforeSidecarWrite); err != nil {
-				return Certificate{}, false, err
-			}
+		if err := r.injectFault(faultBeforeSidecarWrite); err != nil {
+			return Certificate{}, false, err
 		}
-		if err := writeBackupSidecarStage(r.root, consistentSidecarName(certificate.Digest), sidecarRaw); err != nil {
+		scName := consistentSidecarName(certificate.Digest)
+		if err := publishAtomicFile(r.root, scName+".tmp", scName, sidecarRaw, false, false); err != nil {
 			return Certificate{}, false, err
 		}
 	}
-	if err := syncBackupRoot(r.root); err != nil {
-		return Certificate{}, false, err
-	}
-	if len(sidecarRaw) != 0 && r.fault != nil {
-		if err := r.fault(faultAfterSidecarBeforeCertificate); err != nil {
-			return Certificate{}, false, err
+	renamed, err := r.commitCertificateLocked(certificate.Digest, raw, len(sidecarRaw) != 0)
+	if renamed {
+		innerCleanup = false
+		if rem := reservedBytes.Swap(0); rem > 0 {
+			r.releaseStagedBytesLocked(uint64(rem))
 		}
 	}
-	if r.fault != nil {
-		if err := r.fault(faultAfterArtifactsSync); err != nil {
-			return Certificate{}, false, err
-		}
-	}
-	temporary := certificateTempName(certificate.Digest)
-	file, err := openBackupRegular(r.root, temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return Certificate{}, false, err
+		return Certificate{}, renamed, err
 	}
-	writeErr := writeBackupFull(file, raw)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return Certificate{}, false, errors.Join(writeErr, syncErr, closeErr)
-	}
-	if err = replaceBackupEntry(r.root, temporary, certificateName(certificate.Digest)); err != nil {
-		return Certificate{}, false, err
-	}
-	innerCleanup = false
-	if rem := reservedBytes.Swap(0); rem > 0 {
-		u := uint64(rem)
-		if u >= r.stagedDiskBytes {
-			r.stagedDiskBytes = 0
-		} else {
-			r.stagedDiskBytes -= u
-		}
-	}
-	if r.fault != nil {
-		if err = r.fault(faultAfterCertificateRename); err != nil {
-			r.failed = true
-			return Certificate{}, true, err
-		}
-	}
-	if err = syncBackupRoot(r.root); err != nil {
-		r.failed = true
+	if err = r.finalizeCertificateCommitLocked(); err != nil {
 		return Certificate{}, true, err
 	}
 	stored := cloneCertificate(certificate)

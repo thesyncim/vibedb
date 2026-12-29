@@ -124,10 +124,10 @@ func bootstrapResult(state bootstrapState, size int) BootstrapResult {
 }
 
 func validBootstrapConfig(c BootstrapConfig) bool {
-	return isDNSLabel(c.Namespace) && isDNSLabel(c.ManifestConfigMap) && isDNSLabel(c.TLSSecret) && isDNSLabel(c.GatewayConfigMap) && isDNSLabel(c.GatewayTLSSecret) && filepath.IsAbs(c.StateDirectory) && filepath.Clean(c.StateDirectory) == c.StateDirectory && c.StateDirectory != "/"
+	return isDNSLabel(c.Namespace) && isDNSLabel(c.ManifestConfigMap) && isDNSLabel(c.TLSSecret) && isDNSLabel(c.GatewayConfigMap) && isDNSLabel(c.GatewayTLSSecret) && isCanonicalAbsPath(c.StateDirectory) && c.StateDirectory != "/"
 }
 func validBootstrapStateDirectory(path string) bool {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == string(filepath.Separator) {
+	if !isCanonicalAbsPath(path) || path == string(filepath.Separator) {
 		return false
 	}
 	info, err := os.Lstat(path)
@@ -141,16 +141,26 @@ func validBootstrapState(s bootstrapState, c BootstrapConfig, bundle []byte) boo
 	return s.BundleDigest == hex.EncodeToString(sum[:])
 }
 
+func removeIfExists(path string) (bool, error) {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func isOtherErr(err error) bool { return err != nil && !errors.Is(err, os.ErrNotExist) }
+
 func recoverBootstrap(config BootstrapConfig) ([]byte, bootstrapState, bool, error) {
 	root := config.StateDirectory
 	path := func(name string) string { return filepath.Join(root, name) }
 	cleaned := false
 	for _, name := range []string{bootstrapBundleWrite, bootstrapStateWrite} {
-		if err := os.Remove(path(name)); err == nil {
-			cleaned = true
-		} else if !errors.Is(err, os.ErrNotExist) {
+		removed, err := removeIfExists(path(name))
+		if err != nil {
 			return nil, bootstrapState{}, false, err
 		}
+		cleaned = cleaned || removed
 	}
 	if cleaned {
 		if err := syncDirectory(root); err != nil {
@@ -166,8 +176,7 @@ func recoverBootstrap(config BootstrapConfig) ([]byte, bootstrapState, bool, err
 		}
 		return bundle, state, true, nil
 	}
-	if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) ||
-		bundleErr != nil && !errors.Is(bundleErr, os.ErrNotExist) {
+	if isOtherErr(stateErr) || isOtherErr(bundleErr) {
 		return nil, bootstrapState{}, false, errors.Join(stateErr, bundleErr)
 	}
 	pendingStateRaw, pendingStateErr := os.ReadFile(path(bootstrapStatePending))
@@ -177,19 +186,14 @@ func recoverBootstrap(config BootstrapConfig) ([]byte, bootstrapState, bool, err
 		if pendingBundleErr != nil && bundleErr == nil {
 			candidate = bundle
 		}
-		if len(candidate) == 0 && errors.Is(pendingBundleErr, os.ErrNotExist) &&
-			errors.Is(bundleErr, os.ErrNotExist) {
+		if len(candidate) == 0 && errors.Is(pendingBundleErr, os.ErrNotExist) && errors.Is(bundleErr, os.ErrNotExist) {
 			if err := os.Remove(path(bootstrapStatePending)); err != nil {
 				return nil, bootstrapState{}, false, err
 			}
-			if err := syncDirectory(root); err != nil {
-				return nil, bootstrapState{}, false, err
-			}
-			return nil, bootstrapState{}, false, nil
+			return nil, bootstrapState{}, false, syncDirectory(root)
 		}
 		var state bootstrapState
-		if len(candidate) == 0 || vibejson.Unmarshal(pendingStateRaw, &state) != nil ||
-			!validBootstrapState(state, config, candidate) {
+		if len(candidate) == 0 || vibejson.Unmarshal(pendingStateRaw, &state) != nil || !validBootstrapState(state, config, candidate) {
 			return nil, bootstrapState{}, false, ErrBootstrap
 		}
 		if bundleErr != nil {
@@ -200,68 +204,65 @@ func recoverBootstrap(config BootstrapConfig) ([]byte, bootstrapState, bool, err
 		if err := os.Rename(path(bootstrapStatePending), path(bootstrapStateName)); err != nil {
 			return nil, bootstrapState{}, false, err
 		}
-		if err := syncDirectory(root); err != nil {
-			return nil, bootstrapState{}, false, err
-		}
-		return candidate, state, true, nil
+		return candidate, state, true, syncDirectory(root)
 	}
-	if pendingStateErr != nil && !errors.Is(pendingStateErr, os.ErrNotExist) ||
-		pendingBundleErr != nil && !errors.Is(pendingBundleErr, os.ErrNotExist) {
+	if isOtherErr(pendingStateErr) || isOtherErr(pendingBundleErr) {
 		return nil, bootstrapState{}, false, errors.Join(pendingStateErr, pendingBundleErr)
 	}
 	if bundleErr == nil || pendingBundleErr == nil {
 		return nil, bootstrapState{}, false, ErrBootstrap
 	}
 	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil, bootstrapState{}, false, err
-	}
-	if len(entries) != 0 {
+	if err != nil || len(entries) != 0 {
+		if err != nil {
+			return nil, bootstrapState{}, false, err
+		}
 		return nil, bootstrapState{}, false, ErrBootstrap
 	}
 	return nil, bootstrapState{}, false, nil
 }
 
 func stageBootstrap(root string, bundle, state []byte) error {
-	path := func(name string) string { return filepath.Join(root, name) }
-	if err := writeExclusive(path(bootstrapStateWrite), state, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(path(bootstrapStateWrite), path(bootstrapStatePending)); err != nil {
-		return err
-	}
-	if err := writeExclusive(path(bootstrapBundleWrite), bundle, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(path(bootstrapBundleWrite), path(bootstrapBundlePending)); err != nil {
-		return err
+	for _, item := range [2]struct {
+		tmp, dst string
+		raw      []byte
+	}{
+		{bootstrapStateWrite, bootstrapStatePending, state},
+		{bootstrapBundleWrite, bootstrapBundlePending, bundle},
+	} {
+		tmpPath := filepath.Join(root, item.tmp)
+		if err := writeSyncedFile(tmpPath, item.raw, 0o600, os.O_WRONLY|os.O_CREATE|os.O_EXCL); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpPath, filepath.Join(root, item.dst)); err != nil {
+			return err
+		}
 	}
 	return syncDirectory(root)
 }
 
 func commitBootstrap(root string) error {
-	path := func(name string) string { return filepath.Join(root, name) }
-	if err := os.Rename(path(bootstrapBundlePending), path(bootstrapBundleName)); err != nil {
-		return err
+	for _, pair := range [2][2]string{
+		{bootstrapBundlePending, bootstrapBundleName},
+		{bootstrapStatePending, bootstrapStateName},
+	} {
+		if err := os.Rename(filepath.Join(root, pair[0]), filepath.Join(root, pair[1])); err != nil {
+			return err
+		}
+		if err := syncDirectory(root); err != nil {
+			return err
+		}
 	}
-	if err := syncDirectory(root); err != nil {
-		return err
-	}
-	if err := os.Rename(path(bootstrapStatePending), path(bootstrapStateName)); err != nil {
-		return err
-	}
-	return syncDirectory(root)
+	return nil
 }
 
-func writeExclusive(path string, raw []byte, mode os.FileMode) error {
-	f, e := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+func writeSyncedFile(path string, raw []byte, mode os.FileMode, flags int) error {
+	f, e := os.OpenFile(path, flags, mode)
 	if e != nil {
 		return e
 	}
 	_, we := f.Write(raw)
-	se := f.Sync()
-	ce := f.Close()
-	return errors.Join(we, se, ce)
+	return errors.Join(we, f.Sync(), f.Close())
 }
 func syncDirectory(path string) error {
 	d, e := os.Open(path)

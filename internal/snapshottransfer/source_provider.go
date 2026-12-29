@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
@@ -207,7 +208,7 @@ func safeSourceRepositoryPath(rootPath, repositoryPath string) (string, error) {
 		return "", errors.Join(ErrSourceControl, err)
 	}
 	walk := rootPath
-	parts := splitCleanPath(relative)
+	parts := strings.Split(relative, string(filepath.Separator))
 	for index, part := range parts {
 		walk = filepath.Join(walk, part)
 		info, statErr := os.Lstat(walk)
@@ -222,22 +223,6 @@ func safeSourceRepositoryPath(rootPath, repositoryPath string) (string, error) {
 		}
 	}
 	return repositoryPath, nil
-}
-
-func splitCleanPath(path string) []string {
-	var result []string
-	for path != "." && path != "" {
-		directory, tail := filepath.Split(path)
-		if tail != "" {
-			result = append(result, tail)
-		}
-		path = filepath.Clean(directory)
-		if path == string(filepath.Separator) {
-			break
-		}
-	}
-	slices.Reverse(result)
-	return result
 }
 
 func (provider *RetainedSourceExportProvider) ObserveSourceExport(
@@ -290,9 +275,7 @@ func (provider *RetainedSourceExportProvider) withIdleExportPin(
 func (provider *RetainedSourceExportProvider) AbandonSourceExport(
 	ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness,
 ) error {
-	if provider == nil || ctx == nil || !provider.matchesRequest(request) || !witness.Valid() ||
-		witness.Operation != request.Operation || witness.Step != request.Step ||
-		witness.Owner != request.SourceNode || !descriptorMatchesSourceRequest(witness.Descriptor, request) {
+	if provider == nil || ctx == nil || !provider.matchesRequest(request) || !witness.matchesRequest(request) {
 		return ErrAbandonment
 	}
 	return provider.withIdleExportPin(ctx, request, func(repository *Repository) error {
@@ -341,119 +324,106 @@ func (provider *RetainedSourceExportProvider) PinSourceExport(
 	select {
 	case workspace = <-provider.workspaces:
 		workspaceOwned = true
-		if budget != nil {
-			// Reserve both workspaces as one atomic node-scoped credit. Taking
-			// them independently lets concurrent plans each hold one half and
-			// wait forever for the other half when the pool is tight.
-			workspaceBytes := uint64(provider.options.ChunkBytes) * 2
-			workspaceBuffer, err = budget.AcquireBuffer(ctx, workspaceBytes)
-			if err != nil {
-				returnWorkspace()
-				return SourceExportPlan{}, err
-			}
-			// Buffer reservations precede the heavyweight permit so a blocked
-			// provider never occupies the last active slot while waiting for
-			// node-scoped memory.
-			activeLease, err = budget.Acquire(ctx)
-			if err != nil {
-				returnWorkspace()
-				return SourceExportPlan{}, err
-			}
-			bytes := workspaceBuffer.Bytes()
-			chunk := int(provider.options.ChunkBytes)
-			workspace.artifact = bytes[:0:chunk]
-			workspace.transfer = bytes[chunk : chunk : 2*chunk]
-		}
-		pin, existing, pinErr := provider.checkoutExportPin(request)
-		if pinErr != nil {
-			returnWorkspace()
-			return SourceExportPlan{}, pinErr
-		}
-		cut := pin.snapshot
-		if !existing {
-			var cutErr error
-			cut, cutErr = provider.options.Cut.SnapshotArtifactCut()
-			if cutErr != nil || cut == nil {
-				provider.dropExportPin(request, pin)
-				returnWorkspace()
-				if cutErr != nil {
-					return SourceExportPlan{}, cutErr
-				}
-				return SourceExportPlan{}, ErrSourceControl
-			}
-			fence := cut.Fence()
-			publication := cut.Publication()
-			if fence.ReplicaSetVersion < request.ReplicaSetVersion ||
-				publication.ReplicaSetVersion < request.ReplicaSetVersion {
-				// This replica has not applied the requested membership yet; a
-				// follower donor routinely trails the leader's AddLearner. That is
-				// not a verdict on the request: release the pin rather than
-				// terminalizing it, so the exact retry takes a fresh cut once the
-				// local apply catches up.
-				behindErr := fmt.Errorf("%w: source cut membership requested=%d fence=%d publication=%d",
-					ErrSourceNotCaughtUp, request.ReplicaSetVersion, fence.ReplicaSetVersion,
-					publication.ReplicaSetVersion)
-				behindErr = errors.Join(behindErr, cut.Close())
-				provider.dropExportPin(request, pin)
-				returnWorkspace()
-				return SourceExportPlan{}, behindErr
-			}
-			if fence.ReplicaSetVersion != request.ReplicaSetVersion ||
-				publication.ReplicaSetVersion != request.ReplicaSetVersion ||
-				publication.ConfState == nil ||
-				!slices.Contains(publication.ConfState.GetVoters(), request.SourceMember) ||
-				!slices.Contains(publication.ConfState.GetLearners(), request.TargetMember) ||
-				slices.Contains(publication.ConfState.GetVoters(), request.TargetMember) {
-				staleErr := fmt.Errorf("%w: source cut membership requested=%d fence=%d publication=%d source=%d target=%d voters=%v learners=%v", ErrStaleFence,
-					request.ReplicaSetVersion, fence.ReplicaSetVersion, publication.ReplicaSetVersion,
-					request.SourceMember, request.TargetMember, publication.ConfState.GetVoters(), publication.ConfState.GetLearners())
-				staleErr = errors.Join(staleErr, provider.failExportPin(request, pin, staleErr), cut.Close())
-				returnWorkspace()
-				return SourceExportPlan{}, staleErr
-			}
-			if !provider.publishExportPin(request, pin, cut) {
-				_ = cut.Close()
-				provider.dropExportPin(request, pin)
-				returnWorkspace()
-				return SourceExportPlan{}, ErrSourceControl
-			}
-		}
-		fence := cut.Fence()
-		var releaseOnce sync.Once
-		var finalizeOnce sync.Once
-		var finalizeErr error
-		return SourceExportPlan{
-			Repository: repository, Snapshot: cut, ExpectedFence: fence,
-			Context: ctx, Budget: budget,
-			lease: activeLease,
-			Group: request.Group, SourceMember: request.SourceMember,
-			TargetMember: request.TargetMember, TargetStore: request.TargetStore,
-			TargetIncarnation: request.TargetIncarnation, ChunkBytes: provider.options.ChunkBytes,
-			ArtifactWorkspace: workspace.artifact, TransferWorkspace: workspace.transfer,
-			Finalize: func(cause error) error {
-				if cause != nil && !permanentSourceExportFailure(cause) {
-					return nil
-				}
-				finalizeOnce.Do(func() {
-					if cause == nil {
-						finalizeErr = provider.finishExportPin(request, pin, true)
-					} else {
-						finalizeErr = provider.failExportPin(request, pin, cause)
-					}
-				})
-				return finalizeErr
-			},
-			Release: func() {
-				releaseOnce.Do(func() {
-					provider.idleExportPin(request, pin)
-					returnWorkspace()
-				})
-			},
-		}, nil
 	default:
 		returnWorkspace()
 		return SourceExportPlan{}, ErrBound
 	}
+	if budget != nil {
+		// Reserve both workspaces as one atomic node-scoped credit before
+		// acquiring the heavyweight permit so concurrent plans cannot deadlock.
+		workspaceBuffer, err = budget.AcquireBuffer(ctx, uint64(provider.options.ChunkBytes)*2)
+		if err != nil {
+			returnWorkspace()
+			return SourceExportPlan{}, err
+		}
+		activeLease, err = budget.Acquire(ctx)
+		if err != nil {
+			returnWorkspace()
+			return SourceExportPlan{}, err
+		}
+		buf := workspaceBuffer.Bytes()
+		chunk := int(provider.options.ChunkBytes)
+		workspace.artifact = buf[:0:chunk]
+		workspace.transfer = buf[chunk : chunk : 2*chunk]
+	}
+	pin, existing, pinErr := provider.checkoutExportPin(request)
+	if pinErr != nil {
+		returnWorkspace()
+		return SourceExportPlan{}, pinErr
+	}
+	cut := pin.snapshot
+	if !existing {
+		var cutErr error
+		cut, cutErr = provider.options.Cut.SnapshotArtifactCut()
+		if cutErr != nil || cut == nil {
+			provider.dropExportPin(request, pin)
+			returnWorkspace()
+			if cutErr != nil {
+				return SourceExportPlan{}, cutErr
+			}
+			return SourceExportPlan{}, ErrSourceControl
+		}
+		fence := cut.Fence()
+		publication := cut.Publication()
+		if fence.ReplicaSetVersion < request.ReplicaSetVersion ||
+			publication.ReplicaSetVersion < request.ReplicaSetVersion {
+			behindErr := fmt.Errorf("%w: source cut membership requested=%d fence=%d publication=%d",
+				ErrSourceNotCaughtUp, request.ReplicaSetVersion, fence.ReplicaSetVersion,
+				publication.ReplicaSetVersion)
+			behindErr = errors.Join(behindErr, cut.Close())
+			provider.dropExportPin(request, pin)
+			returnWorkspace()
+			return SourceExportPlan{}, behindErr
+		}
+		if fence.ReplicaSetVersion != request.ReplicaSetVersion ||
+			publication.ReplicaSetVersion != request.ReplicaSetVersion ||
+			publication.ConfState == nil ||
+			!slices.Contains(publication.ConfState.GetVoters(), request.SourceMember) ||
+			!slices.Contains(publication.ConfState.GetLearners(), request.TargetMember) ||
+			slices.Contains(publication.ConfState.GetVoters(), request.TargetMember) {
+			staleErr := fmt.Errorf("%w: source cut membership requested=%d fence=%d publication=%d source=%d target=%d voters=%v learners=%v", ErrStaleFence,
+				request.ReplicaSetVersion, fence.ReplicaSetVersion, publication.ReplicaSetVersion,
+				request.SourceMember, request.TargetMember, publication.ConfState.GetVoters(), publication.ConfState.GetLearners())
+			staleErr = errors.Join(staleErr, provider.failExportPin(request, pin, staleErr), cut.Close())
+			returnWorkspace()
+			return SourceExportPlan{}, staleErr
+		}
+		if !provider.publishExportPin(request, pin, cut) {
+			_ = cut.Close()
+			provider.dropExportPin(request, pin)
+			returnWorkspace()
+			return SourceExportPlan{}, ErrSourceControl
+		}
+	}
+	var releaseOnce, finalizeOnce sync.Once
+	var finalizeErr error
+	return SourceExportPlan{
+		Repository: repository, Snapshot: cut, ExpectedFence: cut.Fence(),
+		Context: ctx, Budget: budget, lease: activeLease,
+		Group: request.Group, SourceMember: request.SourceMember,
+		TargetMember: request.TargetMember, TargetStore: request.TargetStore,
+		TargetIncarnation: request.TargetIncarnation, ChunkBytes: provider.options.ChunkBytes,
+		ArtifactWorkspace: workspace.artifact, TransferWorkspace: workspace.transfer,
+		Finalize: func(cause error) error {
+			if cause != nil && !permanentSourceExportFailure(cause) {
+				return nil
+			}
+			finalizeOnce.Do(func() {
+				if cause == nil {
+					finalizeErr = provider.finishExportPin(request, pin, true)
+				} else {
+					finalizeErr = provider.failExportPin(request, pin, cause)
+				}
+			})
+			return finalizeErr
+		},
+		Release: func() {
+			releaseOnce.Do(func() {
+				provider.idleExportPin(request, pin)
+				returnWorkspace()
+			})
+		},
+	}, nil
 }
 
 // retainPlan protects repository and snapshot ownership without holding the

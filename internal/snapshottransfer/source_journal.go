@@ -6,15 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
-	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"sync"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/crc32c"
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 const (
@@ -32,213 +25,58 @@ var sourceJournalCRC = crc32c.Table
 // completed identity could make a retried replica move export a different
 // snapshot. Live space is bounded by maxRecords * MaxSourceJournalBytes.
 type SourceFileJournal struct {
-	mu         sync.Mutex
-	root       *os.Root
-	lock       *os.File
-	maxRecords int
-	recordIdx  bytemap.Table[int]
-	records    []SourceControlRecord
-	closed     bool
+	fileJournal[SourceControlRecord]
 }
 
 // OpenSourceFileJournal opens or creates a single-writer durable source-export
 // journal. Recovery fails closed on unknown entries, symlinks, corruption,
 // noncanonical records, and retention-bound reductions.
 func OpenSourceFileJournal(path string, maxRecords int) (*SourceFileJournal, error) {
-	if path == "" || maxRecords <= 0 || maxRecords > AbsoluteMaxSourceRecords {
-		return nil, ErrBound
-	}
-	path = filepath.Clean(path)
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.Join(ErrSourceControl, err)
-	}
-	root, err := os.OpenRoot(path)
+	j, err := openFileJournal(path, maxRecords, journalConfig[SourceControlRecord]{
+		prefix:   's',
+		minBytes: sourceJournalHeaderBytes + SourceControlRequestBytes + sourceJournalChecksumBytes,
+		maxBytes: MaxSourceJournalBytes, maxLimit: AbsoluteMaxSourceRecords,
+		invalidErr: ErrSourceControl, missingErr: ErrSourceMissing,
+		conflictErr: ErrSourceConflict, outcomeErr: ErrSourceOutcomeUnknown,
+		operation:       func(r SourceControlRecord) [32]byte { return r.Request.Operation },
+		valid:           validSourceControlRecord,
+		revision:        func(r SourceControlRecord) uint64 { return r.Revision },
+		checkTransition: validSourceJournalStep,
+		append:          appendSourceJournalRecord,
+		open:            openSourceJournalRecord,
+	})
 	if err != nil {
 		return nil, err
 	}
-	lock, err := openRegularWithErr(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600, true, ErrSourceControl)
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	if err = storeio.LockWriter(lock); err != nil {
-		_ = lock.Close()
-		_ = root.Close()
-		return nil, err
-	}
-	journal := &SourceFileJournal{
-		root: root, lock: lock, maxRecords: maxRecords,
-		records: make([]SourceControlRecord, 0, maxRecords),
-	}
-	journal.recordIdx.Reserve(maxRecords)
-	if err = journal.recover(); err != nil {
-		_ = journal.Close()
-		return nil, err
-	}
-	return journal, nil
+	return &SourceFileJournal{fileJournal: j}, nil
 }
 
-func (journal *SourceFileJournal) ReadSourceExport(
-	ctx context.Context,
-	operation [32]byte,
-) (SourceControlRecord, error) {
-	if journal == nil || ctx == nil || operation == ([32]byte{}) {
+func (journal *SourceFileJournal) ReadSourceExport(ctx context.Context, operation [32]byte) (SourceControlRecord, error) {
+	if journal == nil {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return SourceControlRecord{}, cause
+	return journal.read(ctx, operation)
+}
+
+func (journal *SourceFileJournal) PublishSourceExport(ctx context.Context, expected uint64, record SourceControlRecord) error {
+	if journal == nil {
+		return ErrSourceControl
 	}
-	journal.mu.Lock()
-	defer journal.mu.Unlock()
-	if journal.closed {
-		return SourceControlRecord{}, ErrSourceControl
-	}
-	idx, found := journal.recordIdx.Get(operation[:])
+	return journal.publish(ctx, expected, record)
+}
+
+func validSourceJournalStep(found bool, current, next SourceControlRecord) bool {
 	if !found {
-		return SourceControlRecord{}, ErrSourceMissing
+		return next.State == SourceControlRunning && next.Revision == 1
 	}
-	return journal.records[idx], nil
-}
-
-func (journal *SourceFileJournal) PublishSourceExport(
-	ctx context.Context,
-	expected uint64,
-	record SourceControlRecord,
-) error {
-	if journal == nil || ctx == nil || !validSourceControlRecord(record) {
-		return ErrSourceControl
+	if current.Revision == ^uint64(0) || next.Revision != current.Revision+1 || current.Request != next.Request {
+		return false
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	journal.mu.Lock()
-	defer journal.mu.Unlock()
-	if journal.closed {
-		return ErrSourceControl
-	}
-	operation := record.Request.Operation
-	idx, found := journal.recordIdx.Get(operation[:])
-	var current SourceControlRecord
-	if found {
-		current = journal.records[idx]
-	}
-	if expected == 0 && found || expected != 0 && (!found || current.Revision != expected) {
-		return ErrSourceConflict
-	}
-	if expected == ^uint64(0) || record.Revision != expected+1 ||
-		!found && (record.State != SourceControlRunning || record.Revision != 1) ||
-		found && (current.Request != record.Request ||
-			!validSourceJournalTransition(current.State, record.State)) {
-		return ErrSourceConflict
-	}
-	if !found && len(journal.records) == journal.maxRecords {
-		return ErrBound
-	}
-	var storage [MaxSourceJournalBytes]byte
-	raw, err := appendSourceJournalRecord(storage[:0], record)
-	if err != nil {
-		return err
-	}
-	name := sourceJournalName(operation)
-	if err = writeJournalRecordAtomic(journal.root, name, raw, ErrSourceControl, ErrSourceOutcomeUnknown); err != nil {
-		return err
-	}
-	if found {
-		journal.records[idx] = record
-	} else {
-		journal.recordIdx.Put(operation[:], len(journal.records))
-		journal.records = append(journal.records, record)
-	}
-	if err = syncRoot(journal.root); err != nil {
-		return errors.Join(ErrSourceOutcomeUnknown, err)
-	}
-	return nil
-}
-
-func validSourceJournalTransition(current, next SourceControlState) bool {
-	return current == SourceControlRunning && next == SourceControlComplete ||
+	return current.State == SourceControlRunning && next.State == SourceControlComplete ||
 		// The collector may tombstone a Running export only after validating an
 		// exact replicated abandonment witness and deleting through Repository.
-		current == SourceControlRunning && next == SourceControlReleased ||
-		current == SourceControlComplete && next == SourceControlReleased
-}
-
-func (journal *SourceFileJournal) Close() error {
-	if journal == nil {
-		return nil
-	}
-	journal.mu.Lock()
-	defer journal.mu.Unlock()
-	if journal.closed {
-		return nil
-	}
-	journal.closed = true
-	err := errors.Join(storeio.UnlockWriter(journal.lock), journal.lock.Close(), journal.root.Close())
-	_ = journal.recordIdx.Close()
-	journal.lock, journal.root, journal.records = nil, nil, nil
-	return err
-}
-
-func (journal *SourceFileJournal) recover() error {
-	entries, err := fs.ReadDir(journal.root.FS(), ".")
-	if err != nil {
-		return err
-	}
-	removedTemporary := false
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "journal.lock" {
-			continue
-		}
-		if _, temporary := openSourceJournalTemporaryName(name); temporary {
-			if entry.Type()&fs.ModeType != 0 {
-				return ErrSourceControl
-			}
-			if err = journal.root.Remove(name); err != nil {
-				return err
-			}
-			removedTemporary = true
-			continue
-		}
-		operation, ok := openSourceJournalName(name)
-		if !ok || entry.Type()&fs.ModeType != 0 || len(journal.records) == journal.maxRecords {
-			return ErrSourceControl
-		}
-		file, openErr := openRegularWithErr(journal.root, name, os.O_RDONLY, 0, true, ErrSourceControl)
-		if openErr != nil {
-			return openErr
-		}
-		info, statErr := file.Stat()
-		minimum := sourceJournalHeaderBytes + SourceControlRequestBytes + sourceJournalChecksumBytes
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() < int64(minimum) ||
-			info.Size() > int64(MaxSourceJournalBytes) {
-			_ = file.Close()
-			return errors.Join(ErrSourceControl, statErr)
-		}
-		raw := make([]byte, int(info.Size()))
-		_, readErr := io.ReadFull(file, raw)
-		closeErr := file.Close()
-		if readErr != nil || closeErr != nil {
-			return errors.Join(readErr, closeErr)
-		}
-		record, decodeErr := openSourceJournalRecord(raw)
-		if decodeErr != nil || record.Request.Operation != operation {
-			return errors.Join(ErrSourceControl, decodeErr)
-		}
-		if journal.recordIdx.Has(operation[:]) {
-			return ErrSourceControl
-		}
-		journal.recordIdx.Put(operation[:], len(journal.records))
-		journal.records = append(journal.records, record)
-	}
-	if removedTemporary {
-		return syncRoot(journal.root)
-	}
-	return nil
+		current.State == SourceControlRunning && next.State == SourceControlReleased ||
+		current.State == SourceControlComplete && next.State == SourceControlReleased
 }
 
 func appendSourceJournalRecord(dst []byte, record SourceControlRecord) ([]byte, error) {
@@ -264,9 +102,7 @@ func appendSourceJournalRecord(dst []byte, record SourceControlRecord) ([]byte, 
 		}
 	}
 	binary.BigEndian.PutUint32(dst[start+24:start+28], uint32(len(dst)-payloadStart))
-	checksum := crc32.Checksum(dst[start:], sourceJournalCRC)
-	dst = binary.BigEndian.AppendUint32(dst, checksum)
-	return dst, nil
+	return binary.BigEndian.AppendUint32(dst, crc32.Checksum(dst[start:], sourceJournalCRC)), nil
 }
 
 func openSourceJournalRecord(raw []byte) (SourceControlRecord, error) {
@@ -300,7 +136,8 @@ func openSourceJournalRecord(raw []byte) (SourceControlRecord, error) {
 	if !validSourceControlRecord(record) {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	canonical, err := appendSourceJournalRecord(nil, record)
+	var storage [MaxSourceJournalBytes]byte
+	canonical, err := appendSourceJournalRecord(storage[:0], record)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return SourceControlRecord{}, errors.Join(ErrSourceControl, err)
 	}
@@ -309,17 +146,6 @@ func openSourceJournalRecord(raw []byte) (SourceControlRecord, error) {
 
 func sourceJournalName(operation [32]byte) string {
 	return journalRecordName('s', operation)
-}
-
-func openSourceJournalName(name string) ([32]byte, bool) {
-	return openJournalRecordName('s', name)
-}
-
-func openSourceJournalTemporaryName(name string) ([32]byte, bool) {
-	if len(name) != 71 || name[0] != '.' || name[67:] != ".tmp" {
-		return [32]byte{}, false
-	}
-	return openSourceJournalName(name[1:67])
 }
 
 var _ SourceControlJournal = (*SourceFileJournal)(nil)

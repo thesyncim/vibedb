@@ -55,53 +55,22 @@ func (writer budgetedWriter) Write(src []byte) (int, error) {
 	return total, nil
 }
 
-// budgetedReader accounts bytes read from a published artifact while the
-// caller performs its target-side stage write. The disk read and write classes
-// are separate, so an export's source I/O cannot consume the target receive
-// allowance by accident.
+// budgetedReader paces reads against the node budget using cost to map bytes
+// to resource classes. It caps each Read after any pressure downshift while
+// waiting for tokens; short reads conservatively consume the reservation.
 type budgetedReader struct {
 	ctx    context.Context
 	budget *migrationbudget.Budget
 	lease  *migrationbudget.Lease
 	reader io.Reader
-}
-
-// budgetedVerifierReader paces the repository's final artifact verification.
-// Verification reads and hashes an already staged file; it does not charge a
-// target stage write, and it caps the actual Read call after any pressure
-// downshift while waiting for tokens.
-type budgetedVerifierReader struct {
-	ctx    context.Context
-	budget *migrationbudget.Budget
-	lease  *migrationbudget.Lease
-	reader io.Reader
-}
-
-func (reader budgetedVerifierReader) Read(dst []byte) (int, error) {
-	if len(dst) == 0 || reader.budget == nil {
-		return reader.reader.Read(dst)
-	}
-	count, err := consumeBudgetBytes(reader.ctx, reader.budget, reader.lease, uint64(len(dst)), func(bytes uint64) migrationbudget.Cost {
-		return migrationbudget.Cost{CPU: bytes, DiskRead: bytes}
-	})
-	if err != nil {
-		return 0, err
-	}
-	return reader.reader.Read(dst[:int(count)])
+	cost   func(uint64) migrationbudget.Cost
 }
 
 func (reader budgetedReader) Read(dst []byte) (int, error) {
 	if len(dst) == 0 || reader.budget == nil {
 		return reader.reader.Read(dst)
 	}
-	// Reserve all classes before touching the artifact. That bounds the actual
-	// read and the stage write even if foreground pressure shrinks a burst while
-	// the token wait is in progress. A short underlying read conservatively
-	// consumes the reservation; refunds are deliberately impossible.
-	count, err := consumeBudgetBytes(reader.ctx, reader.budget, reader.lease,
-		uint64(len(dst)), func(bytes uint64) migrationbudget.Cost {
-			return migrationbudget.Cost{CPU: bytes, DiskRead: bytes, DiskWrite: bytes}
-		})
+	count, err := consumeBudgetBytes(reader.ctx, reader.budget, reader.lease, uint64(len(dst)), reader.cost)
 	if err != nil {
 		return 0, err
 	}
@@ -138,7 +107,29 @@ func budgetedHashChunk(
 	return s.sum, nil
 }
 
-func cpuCost(bytes uint64) migrationbudget.Cost { return migrationbudget.Cost{CPU: bytes} }
+func cpuCost(bytes uint64) migrationbudget.Cost       { return migrationbudget.Cost{CPU: bytes} }
+func diskReadCost(bytes uint64) migrationbudget.Cost  { return migrationbudget.Cost{DiskRead: bytes} }
+func diskWriteCost(bytes uint64) migrationbudget.Cost { return migrationbudget.Cost{DiskWrite: bytes} }
+func netSendCost(bytes uint64) migrationbudget.Cost   { return migrationbudget.Cost{NetworkSend: bytes} }
+func netRecvCost(bytes uint64) migrationbudget.Cost {
+	return migrationbudget.Cost{NetworkReceive: bytes}
+}
+func verifyReadCost(bytes uint64) migrationbudget.Cost {
+	return migrationbudget.Cost{CPU: bytes, DiskRead: bytes}
+}
+func stageCopyCost(bytes uint64) migrationbudget.Cost {
+	return migrationbudget.Cost{CPU: bytes, DiskRead: bytes, DiskWrite: bytes}
+}
+
+func consumeChunk(
+	ctx context.Context, budget *migrationbudget.Budget, lease *migrationbudget.Lease,
+	cost migrationbudget.Cost,
+) (migrationbudget.Cost, error) {
+	if lease != nil {
+		return lease.ConsumeChunk(ctx, cost)
+	}
+	return budget.ConsumeChunk(ctx, cost)
+}
 
 // consumeBudgetBytes reserves at most requested bytes and converts the
 // per-resource result into one safe byte count for the real operation. Cost
@@ -160,13 +151,7 @@ func consumeBudgetBytes(
 		return requested, nil
 	}
 	requestedCost := costForBytes(requested)
-	var granted migrationbudget.Cost
-	var err error
-	if lease != nil {
-		granted, err = lease.ConsumeChunk(ctx, requestedCost)
-	} else {
-		granted, err = budget.ConsumeChunk(ctx, requestedCost)
-	}
+	granted, err := consumeChunk(ctx, budget, lease, requestedCost)
 	if err != nil {
 		return 0, err
 	}
@@ -200,13 +185,7 @@ func consumeBudgetBytes(
 			return 0, migrationbudget.ErrInvalidConfig
 		}
 		for !costCovers(granted, target) {
-			missing := costDifference(target, granted)
-			var next migrationbudget.Cost
-			if lease != nil {
-				next, err = lease.ConsumeChunk(ctx, missing)
-			} else {
-				next, err = budget.ConsumeChunk(ctx, missing)
-			}
+			next, err := consumeChunk(ctx, budget, lease, costDifference(target, granted))
 			if err != nil {
 				return 0, err
 			}

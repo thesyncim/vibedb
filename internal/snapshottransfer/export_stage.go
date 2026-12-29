@@ -135,35 +135,21 @@ func (s *exportStage) commit(
 			r.mu.Unlock()
 			return ErrBound
 		}
-		if existing.stageFile != nil {
-			if err := existing.stageFile.Close(); err != nil {
-				r.mu.Unlock()
-				return err
-			}
-			existing.stageFile = nil
+		if err := closeField(&existing.stageFile, (*os.File).Close); err != nil {
+			r.mu.Unlock()
+			return err
 		}
 		if err := replaceRepositoryEntry(r.root, s.tempName, existing.stage); err != nil {
 			r.mu.Unlock()
 			return err
 		}
-		s.aborted = true
-		if growth != 0 {
-			r.addDisk(growth)
-		}
+		r.addDisk(growth)
 		existing.stageBytes = d.ArtifactBytes
 		existing.offset = d.ArtifactBytes
-		if err := syncRoot(r.root); err != nil {
-			r.mu.Unlock()
-			return errors.Join(ErrOutcomeUnknown, err)
-		}
 		rec = existing
 	} else {
-		if r.recordCountLocked() == r.limits.MaxArtifacts {
-			r.mu.Unlock()
-			return ErrBound
-		}
 		needed := uint64(DescriptorBytes) + d.ArtifactBytes
-		if !r.canAddDisk(needed) {
+		if r.recordCountLocked() == r.limits.MaxArtifacts || !r.canAddDisk(needed) {
 			r.mu.Unlock()
 			return ErrBound
 		}
@@ -172,19 +158,19 @@ func (s *exportStage) commit(
 			r.mu.Unlock()
 			return err
 		}
-		s.aborted = true
 		rec = &record{
 			descriptor: d, stage: stageName, published: publishedName,
 			offset: d.ArtifactBytes, stageBytes: d.ArtifactBytes,
 		}
 		r.addDisk(needed)
 		r.recordPutLocked(d.ArtifactHash, rec)
-		if err := syncRoot(r.root); err != nil {
-			r.mu.Unlock()
-			return errors.Join(ErrOutcomeUnknown, err)
-		}
 	}
+	s.aborted = true
+	syncErr := syncRoot(r.root)
 	r.mu.Unlock()
+	if syncErr != nil {
+		return errors.Join(ErrOutcomeUnknown, syncErr)
+	}
 
 	if finishErr := r.finish(ctx, lease, rec); finishErr != nil {
 		offset, complete, settleErr := r.OffsetContextWithLease(ctx, lease, d)

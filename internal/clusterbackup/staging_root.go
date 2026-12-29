@@ -65,14 +65,14 @@ func AppendRestoreStagingPermit(dst []byte, permit RestoreStagingPermit) ([]byte
 	copy(raw[112:128], permit.TargetClusterID[:])
 	copy(raw[128:144], permit.TargetClusterIncarnation[:])
 	binary.BigEndian.PutUint32(raw[144:148], permit.Groups)
-	digest := sha256Sum(raw[:152])
+	digest := sha256.Sum256(raw[:152])
 	copy(raw[152:], digest[:])
 	return dst, nil
 }
 
 func OpenRestoreStagingPermit(raw []byte) (RestoreStagingPermit, error) {
 	if len(raw) != RestoreStagingPermitBytes || [8]byte(raw[:8]) != restorePermitMagic ||
-		binary.BigEndian.Uint32(raw[148:152]) != 0 || sha256Sum(raw[:152]) != [sha256.Size]byte(raw[152:]) {
+		binary.BigEndian.Uint32(raw[148:152]) != 0 || sha256.Sum256(raw[:152]) != [sha256.Size]byte(raw[152:]) {
 		return RestoreStagingPermit{}, ErrRestoreStagingRoot
 	}
 	permit := RestoreStagingPermit{CatalogGeneration: binary.BigEndian.Uint64(raw[72:80]),
@@ -87,8 +87,6 @@ func OpenRestoreStagingPermit(raw []byte) (RestoreStagingPermit, error) {
 	}
 	return permit, nil
 }
-
-func sha256Sum(raw []byte) [sha256.Size]byte { return sha256.Sum256(raw) }
 
 type lazyArtifactInput struct {
 	ctx       context.Context
@@ -204,15 +202,10 @@ func OpenRestoreStagingRoot(path string, limits RepositoryLimits) (*RestoreStagi
 	if err = validateStagingEntries(root); err != nil {
 		return nil, err
 	}
-	file, err := openBackupRegular(root, "permit", os.O_RDONLY, 0)
-	if err != nil {
-		return nil, errors.Join(ErrRestoreStagingRoot, err)
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, RestoreStagingPermitBytes+1))
-	closeErr := file.Close()
+	raw, readErr := readBackupFile(root, "permit", RestoreStagingPermitBytes, RestoreStagingPermitBytes, nil)
 	permit, permitErr := OpenRestoreStagingPermit(raw)
-	if readErr != nil || closeErr != nil || permitErr != nil {
-		return nil, errors.Join(ErrRestoreStagingRoot, readErr, closeErr, permitErr)
+	if readErr != nil || permitErr != nil {
+		return nil, errors.Join(ErrRestoreStagingRoot, readErr, permitErr)
 	}
 	repository, err := OpenBackupRepository(filepath.Join(path, "artifacts"), limits)
 	if err != nil {
@@ -272,29 +265,16 @@ func validateStagingEntries(root *os.Root) error {
 }
 
 func publishStagingPermit(root *os.Root, raw []byte) error {
-	if existing, err := openBackupRegular(root, "permit", os.O_RDONLY, 0); err == nil {
-		got, readErr := io.ReadAll(io.LimitReader(existing, RestoreStagingPermitBytes+1))
-		closeErr := existing.Close()
-		if readErr == nil && closeErr == nil && bytes.Equal(got, raw) {
+	if got, err := readBackupFile(root, "permit", 0, RestoreStagingPermitBytes, nil); err == nil {
+		if bytes.Equal(got, raw) {
 			return nil
 		}
-		return errors.Join(ErrRestoreStagingRoot, readErr, closeErr)
+		return ErrRestoreStagingRoot
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(ErrRestoreStagingRoot, err)
 	}
-	_ = root.Remove("permit.tmp")
-	file, err := openBackupRegular(root, "permit.tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
+	if err := publishAtomicFile(root, "permit.tmp", "permit", raw, false, true); err != nil {
+		return errors.Join(ErrRestoreStagingRoot, err)
 	}
-	writeErr := writeBackupFull(file, raw)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return errors.Join(ErrRestoreStagingRoot, writeErr, syncErr, closeErr)
-	}
-	if err = replaceBackupEntry(root, "permit.tmp", "permit"); err != nil {
-		return err
-	}
-	return syncBackupRoot(root)
+	return nil
 }

@@ -2,9 +2,10 @@ package kubeoperator
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -224,31 +225,40 @@ func (m *OperatorMetrics) AppendPrometheus(dst []byte) []byte {
 	return append(dst[:0], m.cachedPrometheus()...)
 }
 
+func appendSortedMapKeys[K comparable, V any](dst []K, m map[K]V, compare func(a, b K) int) []K {
+	keys := dst[:0]
+	for k := range m {
+		keys = append(keys, k)
+	}
+	if len(keys) > 1 {
+		slices.SortFunc(keys, compare)
+	}
+	return keys
+}
+
+func appendPromClusterPrefix(buf []byte, metric, ns, cluster string) []byte {
+	buf = append(buf, metric...)
+	buf = append(buf, "{namespace="...)
+	buf = appendPromQuoted(buf, ns)
+	buf = append(buf, ",cluster="...)
+	return appendPromQuoted(buf, cluster)
+}
+
 func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, reconnects uint64) []byte {
 	buf := scratch.buf[:0]
 
 	buf = append(buf, "# HELP vibedb_operator_reconciles_total Total number of VibeDBCluster reconciliations.\n# TYPE vibedb_operator_reconciles_total counter\n"...)
-	recKeys := scratch.recKeys[:0]
-	for k := range m.reconcilesTotal {
-		recKeys = append(recKeys, k)
-	}
-	if len(recKeys) > 1 {
-		sort.Slice(recKeys, func(i, j int) bool {
-			if recKeys[i].namespace != recKeys[j].namespace {
-				return recKeys[i].namespace < recKeys[j].namespace
-			}
-			if recKeys[i].cluster != recKeys[j].cluster {
-				return recKeys[i].cluster < recKeys[j].cluster
-			}
-			return recKeys[i].result < recKeys[j].result
-		})
-	}
-	scratch.recKeys = recKeys
-	for _, k := range recKeys {
-		buf = append(buf, "vibedb_operator_reconciles_total{namespace="...)
-		buf = appendPromQuoted(buf, k.namespace)
-		buf = append(buf, ",cluster="...)
-		buf = appendPromQuoted(buf, k.cluster)
+	scratch.recKeys = appendSortedMapKeys(scratch.recKeys, m.reconcilesTotal, func(a, b reconcileCounterKey) int {
+		if c := cmp.Compare(a.namespace, b.namespace); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.cluster, b.cluster); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.result, b.result)
+	})
+	for _, k := range scratch.recKeys {
+		buf = appendPromClusterPrefix(buf, "vibedb_operator_reconciles_total", k.namespace, k.cluster)
 		buf = append(buf, ",result="...)
 		buf = appendPromQuoted(buf, k.result)
 		buf = append(buf, "} "...)
@@ -257,21 +267,9 @@ func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, 
 	}
 
 	buf = append(buf, "# HELP vibedb_operator_reconcile_errors_total Total number of failed VibeDBCluster reconciliations.\n# TYPE vibedb_operator_reconcile_errors_total counter\n"...)
-	errKeys := scratch.errKeys[:0]
-	for k := range m.reconcileErrors {
-		errKeys = append(errKeys, k)
-	}
-	if len(errKeys) > 1 {
-		sort.Slice(errKeys, func(i, j int) bool {
-			return lessClusterMetricKey(errKeys[i], errKeys[j])
-		})
-	}
-	scratch.errKeys = errKeys
-	for _, k := range errKeys {
-		buf = append(buf, "vibedb_operator_reconcile_errors_total{namespace="...)
-		buf = appendPromQuoted(buf, k.namespace)
-		buf = append(buf, ",cluster="...)
-		buf = appendPromQuoted(buf, k.cluster)
+	scratch.errKeys = appendSortedMapKeys(scratch.errKeys, m.reconcileErrors, cmpClusterMetricKey)
+	for _, k := range scratch.errKeys {
+		buf = appendPromClusterPrefix(buf, "vibedb_operator_reconcile_errors_total", k.namespace, k.cluster)
 		buf = append(buf, "} "...)
 		buf = strconv.AppendUint(buf, m.reconcileErrors[k], 10)
 		buf = append(buf, '\n')
@@ -294,23 +292,11 @@ func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, 
 	buf = append(buf, '\n')
 
 	buf = append(buf, "# HELP vibedb_operator_cluster_phase Current phase of each managed VibeDBCluster (1 for active phase, 0 otherwise).\n# TYPE vibedb_operator_cluster_phase gauge\n"...)
-	phaseKeys := scratch.phaseKeys[:0]
-	for k := range m.clusterPhases {
-		phaseKeys = append(phaseKeys, k)
-	}
-	if len(phaseKeys) > 1 {
-		sort.Slice(phaseKeys, func(i, j int) bool {
-			return lessClusterMetricKey(phaseKeys[i], phaseKeys[j])
-		})
-	}
-	scratch.phaseKeys = phaseKeys
-	for _, k := range phaseKeys {
+	scratch.phaseKeys = appendSortedMapKeys(scratch.phaseKeys, m.clusterPhases, cmpClusterMetricKey)
+	for _, k := range scratch.phaseKeys {
 		active := m.clusterPhases[k]
 		for _, phase := range AllClusterPhases {
-			buf = append(buf, "vibedb_operator_cluster_phase{namespace="...)
-			buf = appendPromQuoted(buf, k.namespace)
-			buf = append(buf, ",cluster="...)
-			buf = appendPromQuoted(buf, k.cluster)
+			buf = appendPromClusterPrefix(buf, "vibedb_operator_cluster_phase", k.namespace, k.cluster)
 			buf = append(buf, ",phase=\""...)
 			buf = append(buf, phase...)
 			if phase == active {
@@ -361,11 +347,11 @@ func appendPromQuotedSlow(dst []byte, v string) []byte {
 	return strconv.AppendQuote(dst, v)
 }
 
-func lessClusterMetricKey(a, b clusterMetricKey) bool {
-	if a.namespace != b.namespace {
-		return a.namespace < b.namespace
+func cmpClusterMetricKey(a, b clusterMetricKey) int {
+	if c := cmp.Compare(a.namespace, b.namespace); c != 0 {
+		return c
 	}
-	return a.cluster < b.cluster
+	return cmp.Compare(a.cluster, b.cluster)
 }
 
 func allowGETOrHEAD(w http.ResponseWriter, r *http.Request) bool {

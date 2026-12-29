@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -105,47 +105,57 @@ type RestoredReplicaTarget struct {
 // OpenRestoredReplicaState authenticates the canonical allocation and
 // activation receipts retained beside one restored member.vdb.
 func OpenRestoredReplicaState(root string) (RestoredReplicaState, error) {
+	_, _, state, _, err := openRestoredReplicaArtifacts(root)
+	return state, err
+}
+
+func openRestoredReplicaArtifacts(root string) (
+	allocation restoreReplicaAllocation, receipt restoreReplicaReceipt, state RestoredReplicaState, rawReceiptDigest [sha256.Size]byte, err error,
+) {
 	if !validBootstrapStateDirectory(root) {
-		return RestoredReplicaState{}, ErrBootstrap
+		return allocation, receipt, state, rawReceiptDigest, ErrBootstrap
 	}
-	var allocation restoreReplicaAllocation
 	found, err := readRestoreVibe(filepath.Join(root, "allocation.vibejson"), &allocation)
 	if err != nil || !found || allocation.Format != 1 || len(allocation.Operation) != 64 ||
 		len(allocation.LogID) != 32 || len(allocation.UserStorage) != sha256.Size*2 {
-		return RestoredReplicaState{}, errors.Join(ErrBootstrap, err)
+		return allocation, receipt, state, rawReceiptDigest, errors.Join(ErrBootstrap, err)
 	}
-	var receipt restoreReplicaReceipt
-	found, err = readRestoreVibe(filepath.Join(root, "activation.vibejson"), &receipt)
-	if err != nil || !found || !restoreReceiptMatchesAllocation(receipt, allocation) {
-		return RestoredReplicaState{}, errors.Join(ErrBootstrap, err)
+	raw, err := readBoundedFile(filepath.Join(root, "activation.vibejson"), restoreReceiptMaxBytes, true, false, ErrBootstrap)
+	if err != nil {
+		return allocation, receipt, state, rawReceiptDigest, errors.Join(ErrBootstrap, err)
+	}
+	rawReceiptDigest = sha256.Sum256(raw)
+	if err = unmarshalCanonicalVibe(raw, &receipt); err != nil || !restoreReceiptMatchesAllocation(receipt, allocation) {
+		return allocation, receipt, state, rawReceiptDigest, errors.Join(ErrBootstrap, err)
 	}
 	var logID [16]byte
 	if decodeRestoreHex(logID[:], allocation.LogID) != nil || receipt.Identity.LogID != logID {
-		return RestoredReplicaState{}, ErrBootstrap
+		return allocation, receipt, state, rawReceiptDigest, ErrBootstrap
 	}
 	var snapshot pb.Snapshot
 	if err := proto.Unmarshal(receipt.SnapshotBase, &snapshot); err != nil {
-		return RestoredReplicaState{}, errors.Join(ErrBootstrap, err)
+		return allocation, receipt, state, rawReceiptDigest, errors.Join(ErrBootstrap, err)
 	}
 	if _, err := replicatedstate.OpenSnapshotBase(&snapshot); err != nil {
-		return RestoredReplicaState{}, errors.Join(ErrBootstrap, err)
+		return allocation, receipt, state, rawReceiptDigest, errors.Join(ErrBootstrap, err)
 	}
 	var operation [sha256.Size]byte
 	if decodeRestoreHex(operation[:], receipt.Operation) != nil ||
 		allocation.UserStorage != restoreStorageIdentity(operation, allocation.GroupOrdinal, allocation.ReplicaOrdinal) {
-		return RestoredReplicaState{}, ErrBootstrap
+		return allocation, receipt, state, rawReceiptDigest, ErrBootstrap
 	}
 	var targets [3]RestoredReplicaTarget
 	for index, target := range receipt.Targets {
 		if decodeRestoreHex(targets[index].Node[:], target.Node) != nil ||
 			decodeRestoreHex(targets[index].Store[:], target.Store) != nil || target.Member == 0 || target.NodeIncarnation == 0 {
-			return RestoredReplicaState{}, ErrBootstrap
+			return allocation, receipt, state, rawReceiptDigest, ErrBootstrap
 		}
 		targets[index].Member, targets[index].NodeIncarnation = target.Member, target.NodeIncarnation
 	}
-	return RestoredReplicaState{Identity: receipt.Identity, Apply: receipt.Apply, SnapshotBase: &snapshot,
+	state = RestoredReplicaState{Identity: receipt.Identity, Apply: receipt.Apply, SnapshotBase: &snapshot,
 		OperationDigest: operation, GroupOrdinal: receipt.GroupOrdinal, ReplicaOrdinal: receipt.Replica,
-		Targets: targets}, nil
+		Targets: targets}
+	return allocation, receipt, state, rawReceiptDigest, nil
 }
 
 func restoreReceiptMatchesAllocation(receipt restoreReplicaReceipt, allocation restoreReplicaAllocation) bool {
@@ -173,18 +183,15 @@ func RestoreGroup(ctx context.Context, config RestoreGroupConfig) (RestoreGroupR
 	if err != nil || sealed.Digest != config.Operation.Digest {
 		return RestoreGroupResult{}, ErrBootstrap
 	}
-	template, err := openRestoreSchemaSet(config.Template, config.Operation, config.Ordinal)
+	set, snapshot, projection, err := openValidatedRestoreSchemaSet(config.Template, config.Operation, config.Ordinal)
 	if err != nil {
 		return RestoreGroupResult{}, err
 	}
-	projection, err := openRestoreCatalogProjection(config.Template, config.Operation)
-	if err != nil {
-		return RestoreGroupResult{}, err
-	}
+	template := set.Groups[config.Ordinal].Schema
 	if config.Ordinal == config.Operation.CatalogOrdinal {
 		template.projection = projection
 	}
-	template.relationDigest, template.logicalSchemaDigest, err = restorePlannedSchemaDigests(config.Template, template)
+	template.relationDigest, template.logicalSchemaDigest, err = resolvePlannedSchemaDigests(snapshot, template)
 	if err != nil {
 		return RestoreGroupResult{}, err
 	}
@@ -216,33 +223,19 @@ func RestoreGroup(ctx context.Context, config RestoreGroupConfig) (RestoreGroupR
 // projection. Every source group has exactly one dense ordinal, allowing
 // catalog, ledger, and user groups to retain different explicit schemas.
 func ValidateRestoreSchemaSet(raw []byte, operation clusterrestore.Operation, ordinal uint32) error {
-	_, err := openRestoreSchemaSet(raw, operation, ordinal)
-	if err != nil {
-		return err
-	}
-	_, err = openRestoreCatalogProjection(raw, operation)
+	_, _, _, err := openValidatedRestoreSchemaSet(raw, operation, ordinal)
 	return err
 }
 
-func openRestoreSchemaSet(raw []byte, operation clusterrestore.Operation, ordinal uint32) (restoreSchemaTemplate, error) {
-	if len(raw) == 0 || len(raw) > RestoreTemplateMaxBytes ||
-		sha256.Sum256(raw) != operation.TargetCatalogDigest || int(ordinal) >= len(operation.Targets) {
-		return restoreSchemaTemplate{}, ErrBootstrap
+func unmarshalCanonicalVibe[T any](raw []byte, dst *T) error {
+	if err := vibejson.Unmarshal[T](raw, dst); err != nil {
+		return errors.Join(ErrBootstrap, err)
 	}
-	var set restoreSchemaSet
-	if err := vibejson.Unmarshal(raw, &set); err != nil {
-		return restoreSchemaTemplate{}, errors.Join(ErrBootstrap, err)
+	canonical, err := vibejson.Marshal[T](dst)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return errors.Join(ErrBootstrap, err)
 	}
-	canonical, err := vibejson.Marshal(&set)
-	if err != nil || !bytes.Equal(canonical, raw) || set.Format != 1 || len(set.Groups) != len(operation.Targets) {
-		return restoreSchemaTemplate{}, errors.Join(ErrBootstrap, err)
-	}
-	for index, slot := range set.Groups {
-		if slot.Ordinal != uint32(index) || !validRestoreTemplate(slot.Schema) {
-			return restoreSchemaTemplate{}, ErrBootstrap
-		}
-	}
-	return set.Groups[ordinal].Schema, nil
+	return nil
 }
 
 func validRestoreTemplate(t restoreSchemaTemplate) bool {
@@ -360,7 +353,7 @@ func (f *restoreReplicaFactory) OpenReplica(
 	if (group == operation.CatalogOrdinal) != (f.template.projection != nil) {
 		return restoreservice.ReplicaRoot{}, ErrBootstrap
 	}
-	directory := filepath.Join(f.root, "roots", fmt.Sprintf("group-%08d", group), "replica-"+strconv.Itoa(int(replica+1)))
+	directory := filepath.Join(restoreGroupDirectory(f.root, group), "replica-"+strconv.Itoa(int(replica+1)))
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return restoreservice.ReplicaRoot{}, err
 	}
@@ -573,7 +566,7 @@ func restoreRF3Bootstrap(operation clusterrestore.Operation, group uint32, templ
 	data := make([]byte, 0, len(restoreBootstrapMagic)+32+4+32)
 	data = append(data, restoreBootstrapMagic[:]...)
 	data = append(data, operation.Digest[:]...)
-	data = append(data, byte(group>>24), byte(group>>16), byte(group>>8), byte(group))
+	data = binary.BigEndian.AppendUint32(data, group)
 	data = append(data, template[:]...)
 	return &pb.Snapshot{Data: data, Metadata: &pb.SnapshotMetadata{
 		Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
@@ -622,9 +615,10 @@ func recoverRestoreReplica(
 	if err = errors.Join(activation.Apply.Close(), database.Close()); err != nil {
 		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
-	digestBytes, _ := hex.DecodeString(receipt.RootDigest)
 	var digest [sha256.Size]byte
-	copy(digest[:], digestBytes)
+	if err := decodeRestoreHex(digest[:], receipt.RootDigest); err != nil {
+		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+	}
 	return activation, digest, true, nil
 }
 
@@ -663,16 +657,27 @@ func commitRestoreReplica(
 	return digest, nil
 }
 
-func restoreRootDigest(allocation restoreReplicaAllocation, snapshot []byte, operation clusterrestore.Operation, group uint32, replica uint8) (digest [sha256.Size]byte) {
+func restoreDigestWithGroup(domain string, operation [sha256.Size]byte, group uint32, replica uint8, parts ...[]byte) [sha256.Size]byte {
 	h := sha256.New()
-	h.Write([]byte("vibedb/kubeoperator/restore-root/format-1\x00"))
-	h.Write(operation.Digest[:])
-	h.Write([]byte{byte(group >> 24), byte(group >> 16), byte(group >> 8), byte(group), replica})
-	h.Write([]byte(allocation.LogID))
-	h.Write([]byte(allocation.UserStorage))
-	h.Write(snapshot)
+	h.Write([]byte(domain))
+	h.Write(operation[:])
+	var buf [5]byte
+	h.Write(append(binary.BigEndian.AppendUint32(buf[:0], group), replica))
+	for _, p := range parts {
+		h.Write(p)
+	}
+	var digest [sha256.Size]byte
 	copy(digest[:], h.Sum(nil))
 	return digest
+}
+
+func restoreRootDigest(allocation restoreReplicaAllocation, snapshot []byte, operation clusterrestore.Operation, group uint32, replica uint8) [sha256.Size]byte {
+	return restoreDigestWithGroup("vibedb/kubeoperator/restore-root/format-1\x00", operation.Digest, group, replica,
+		[]byte(allocation.LogID), []byte(allocation.UserStorage), snapshot)
+}
+
+func validRestoreHeader(format uint16, opHex string, group, wantGroup uint32, replica, wantReplica uint8, op clusterrestore.Operation) bool {
+	return format == 1 && opHex == hex.EncodeToString(op.Digest[:]) && group == wantGroup && replica == wantReplica
 }
 
 func readRestoreAllocation(path string, operation clusterrestore.Operation, group uint32, replica uint8) (restoreReplicaAllocation, bool, error) {
@@ -681,8 +686,7 @@ func readRestoreAllocation(path string, operation clusterrestore.Operation, grou
 	if err != nil || !found {
 		return value, found, err
 	}
-	if value.Format != 1 || value.Operation != hex.EncodeToString(operation.Digest[:]) ||
-		value.GroupOrdinal != group || value.ReplicaOrdinal != replica ||
+	if !validRestoreHeader(value.Format, value.Operation, value.GroupOrdinal, group, value.ReplicaOrdinal, replica, operation) ||
 		value.UserStorage != restoreStorageIdentity(operation.Digest, group, replica) {
 		return value, false, ErrBootstrap
 	}
@@ -695,30 +699,22 @@ func readRestoreReceipt(path string, operation clusterrestore.Operation, group u
 	if err != nil || !found {
 		return value, found, err
 	}
-	if value.Format != 1 || value.Operation != hex.EncodeToString(operation.Digest[:]) ||
-		value.GroupOrdinal != group || value.Replica != replica || len(value.RootDigest) != 64 {
+	if !validRestoreHeader(value.Format, value.Operation, value.GroupOrdinal, group, value.Replica, replica, operation) || len(value.RootDigest) != 64 {
 		return value, false, ErrBootstrap
 	}
 	return value, true, nil
 }
 
 func readRestoreVibe[T any](path string, destination *T) (bool, error) {
-	raw, err := readRestoreBounded(path)
+	raw, err := readBoundedFile(path, restoreReceiptMaxBytes, true, false, ErrBootstrap)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil || len(raw) == 0 || len(raw) > restoreReceiptMaxBytes {
-		return false, errors.Join(ErrBootstrap, err)
-	}
-	if err := vibejson.Unmarshal[T](raw, destination); err != nil {
-		return false, errors.Join(ErrBootstrap, err)
-	}
-	canonical, err := vibejson.Marshal[T](destination)
 	if err != nil {
-		return false, err
+		return false, errors.Join(ErrBootstrap, err)
 	}
-	if !bytes.Equal(canonical, raw) {
-		return false, ErrBootstrap
+	if err := unmarshalCanonicalVibe[T](raw, destination); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -729,15 +725,7 @@ func writeRestoreVibe[T any](path string, value *T) error {
 		return err
 	}
 	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, raw, 0o600); err != nil {
-		return err
-	}
-	file, err := os.OpenFile(temporary, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	err = errors.Join(file.Sync(), file.Close())
-	if err != nil {
+	if err := writeSyncedFile(temporary, raw, 0o600, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		return err
 	}
 	if err = os.Rename(temporary, path); err != nil {
@@ -747,11 +735,8 @@ func writeRestoreVibe[T any](path string, value *T) error {
 }
 
 func restoreStorageIdentity(operation [sha256.Size]byte, group uint32, replica uint8) string {
-	h := sha256.New()
-	h.Write([]byte("vibedb/kubeoperator/restore-storage/format-1\x00"))
-	h.Write(operation[:])
-	h.Write([]byte{byte(group >> 24), byte(group >> 16), byte(group >> 8), byte(group), replica})
-	return hex.EncodeToString(h.Sum(nil))
+	d := restoreDigestWithGroup("vibedb/kubeoperator/restore-storage/format-1\x00", operation, group, replica)
+	return hex.EncodeToString(d[:])
 }
 
 func decodeRestoreHex(destination []byte, raw string) error {

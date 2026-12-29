@@ -21,6 +21,37 @@ type parentContext struct {
 	isChunked  bool
 }
 
+type cycleDetector struct {
+	stack [16][sha256.Size]byte
+	n     int
+	set   bytemap.Set
+	use   bool
+}
+
+func (c *cycleDetector) add(d [sha256.Size]byte, reserve int) bool {
+	if c.use {
+		return c.set.Add(d[:])
+	}
+	for i := range c.n {
+		if c.stack[i] == d {
+			return false
+		}
+	}
+	if c.n < len(c.stack) {
+		c.stack[c.n] = d
+		c.n++
+		return true
+	}
+	c.use = true
+	c.set.Reserve(reserve)
+	for i := range c.n {
+		c.set.Add(c.stack[i][:])
+	}
+	return c.set.Add(d[:])
+}
+
+func (c *cycleDetector) close() { c.set.Close() }
+
 func (r *BackupRepository) resolveParentLocked(parentID [sha256.Size]byte) (parentContext, error) {
 	if parentID == ([sha256.Size]byte{}) {
 		return parentContext{}, nil
@@ -30,34 +61,12 @@ func (r *BackupRepository) resolveParentLocked(parentID [sha256.Size]byte) (pare
 		return parentContext{}, fmt.Errorf("%w: parent backup %x not found", ErrInvalidChain, parentID[:8])
 	}
 	// Walk the parent chain to verify full closure back to the root base backup.
-	var visitedStack [16][sha256.Size]byte
-	visitedN := 0
-	var visitedSet bytemap.Set
-	defer visitedSet.Close()
-	useSet := false
+	var visited cycleDetector
+	defer visited.close()
 	cur := parentRec.certificate
 	for {
-		if useSet {
-			if !visitedSet.Add(cur.Digest[:]) {
-				return parentContext{}, fmt.Errorf("%w: cycle in parent chain at %x", ErrInvalidChain, cur.Digest[:8])
-			}
-		} else {
-			for i := range visitedN {
-				if visitedStack[i] == cur.Digest {
-					return parentContext{}, fmt.Errorf("%w: cycle in parent chain at %x", ErrInvalidChain, cur.Digest[:8])
-				}
-			}
-			if visitedN < len(visitedStack) {
-				visitedStack[visitedN] = cur.Digest
-				visitedN++
-			} else {
-				useSet = true
-				visitedSet.Reserve(int(parentRec.certificate.ChainDepth) + 1)
-				for i := range visitedN {
-					visitedSet.Add(visitedStack[i][:])
-				}
-				visitedSet.Add(cur.Digest[:])
-			}
+		if !visited.add(cur.Digest, int(parentRec.certificate.ChainDepth)+1) {
+			return parentContext{}, fmt.Errorf("%w: cycle in parent chain at %x", ErrInvalidChain, cur.Digest[:8])
 		}
 		if cur.ChainDepth == 0 {
 			break

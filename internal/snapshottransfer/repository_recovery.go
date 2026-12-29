@@ -15,83 +15,78 @@ const cursorBytes = 48
 
 var cursorMagic = [8]byte{'V', 'B', 'S', 'C', 'U', 'R', 0, 0}
 
+func openAndValidateArtifact(
+	root *os.Root, name string, maxArtifactBytes uint64, hash [sha256.Size]byte, exactSize bool,
+) (*os.File, Descriptor, os.FileInfo, error) {
+	file, err := openRegular(root, name, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, Descriptor{}, nil, err
+	}
+	var raw [DescriptorBytes]byte
+	_, readErr := io.ReadFull(file, raw[:])
+	info, statErr := file.Stat()
+	d, descriptorErr := OpenDescriptor(raw[:])
+	sizeOK := statErr == nil && info.Size() >= DescriptorBytes &&
+		(exactSize && info.Size() == int64(DescriptorBytes)+int64(d.ArtifactBytes) ||
+			!exactSize && uint64(info.Size()-DescriptorBytes) <= d.ArtifactBytes)
+	if readErr != nil || statErr != nil || descriptorErr != nil ||
+		d.ArtifactHash != hash || d.ArtifactBytes > maxArtifactBytes || !sizeOK {
+		return nil, Descriptor{}, nil, errors.Join(ErrRepository, readErr, statErr, descriptorErr, file.Close())
+	}
+	return file, d, info, nil
+}
+
 func (r *Repository) recover() error {
 	entries, err := fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
 		return err
 	}
-	// Cursor temporaries are never authoritative. A synced cursor or published
-	// artifact is the only recovery boundary.
+	// Clean disjoint non-authoritative namespaces in one pass:
+	// 't': cursor temporaries; 'a': abandoning commit point (may be partial);
+	// 'd': deleting commit point (must verify intact before reclamation).
 	for _, entry := range entries {
-		kind, _, ok := parseArtifactName(entry.Name())
-		if ok && kind == 't' {
-			if err := r.root.Remove(entry.Name()); err != nil {
+		name := entry.Name()
+		kind, hash, ok := parseArtifactName(name)
+		if !ok {
+			continue
+		}
+		switch kind {
+		case 't':
+			if err := r.root.Remove(name); err != nil {
 				return err
 			}
-		}
-	}
-	// The abandoning namespace is the commit point for a replicated
-	// abandonment witness. Unlike release, it may contain a partial stage, so
-	// recovery validates only its exact descriptor and hard size bound before
-	// completing deletion. It can never become visible again.
-	for _, entry := range entries {
-		kind, hash, ok := parseArtifactName(entry.Name())
-		if ok && kind == 'a' {
+		case 'a':
 			if entry.Type()&fs.ModeType != 0 {
 				return ErrRepository
 			}
-			file, openErr := openRegular(r.root, entry.Name(), os.O_RDONLY, 0)
+			file, _, _, openErr := openAndValidateArtifact(r.root, name, r.limits.MaxArtifactBytes, hash, false)
 			if openErr != nil {
 				return openErr
 			}
-			var raw [DescriptorBytes]byte
-			_, readErr := io.ReadFull(file, raw[:])
-			d, descriptorErr := OpenDescriptor(raw[:])
-			info, statErr := file.Stat()
-			closeErr := file.Close()
-			if readErr != nil || descriptorErr != nil || statErr != nil || closeErr != nil ||
-				d.ArtifactHash != hash || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
-				info.Size() < DescriptorBytes || uint64(info.Size()-DescriptorBytes) > d.ArtifactBytes {
-				return errors.Join(ErrRepository, readErr, descriptorErr, statErr, closeErr)
+			if closeErr := file.Close(); closeErr != nil {
+				return errors.Join(ErrRepository, closeErr)
 			}
 			_, cursor, _, _ := artifactNames(hash)
 			if removeErr := r.root.Remove(cursor); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return removeErr
 			}
-			if removeErr := r.root.Remove(entry.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			if removeErr := r.root.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return removeErr
 			}
-		}
-	}
-	// The deleting namespace is a durable release commit point. Once a
-	// publication has been renamed here, recovery must finish reclamation and
-	// must never make it visible again.
-	for _, entry := range entries {
-		kind, hash, ok := parseArtifactName(entry.Name())
-		if ok && kind == 'd' {
+		case 'd':
 			if entry.Type()&fs.ModeType != 0 {
 				return ErrRepository
 			}
-			file, err := openRegular(r.root, entry.Name(), os.O_RDONLY, 0)
-			if err != nil {
-				return err
+			file, d, _, openErr := openAndValidateArtifact(r.root, name, r.limits.MaxArtifactBytes, hash, true)
+			if openErr != nil {
+				return openErr
 			}
-			var raw [DescriptorBytes]byte
-			_, readErr := io.ReadFull(file, raw[:])
-			d, descriptorErr := OpenDescriptor(raw[:])
-			info, statErr := file.Stat()
-			verifyErr := error(nil)
-			if readErr == nil && descriptorErr == nil && statErr == nil && d.ArtifactBytes <= r.limits.MaxArtifactBytes &&
-				d.ArtifactHash == hash && info.Size() == int64(DescriptorBytes)+int64(d.ArtifactBytes) {
-				verifyErr = verifyArtifactFile(context.Background(), r.budget, nil, r.budgeted, r.verify, file, d)
-			} else {
-				verifyErr = ErrRepository
+			verifyErr := verifyArtifactFile(context.Background(), r.budget, nil, r.budgeted, r.verify, file, d)
+			if closeErr := file.Close(); verifyErr != nil || closeErr != nil {
+				return errors.Join(ErrRepository, verifyErr, closeErr)
 			}
-			if closeErr := file.Close(); readErr != nil || descriptorErr != nil || statErr != nil || verifyErr != nil || closeErr != nil {
-				return errors.Join(ErrRepository, readErr, descriptorErr, statErr, verifyErr, closeErr)
-			}
-			if err := r.root.Remove(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if removeErr := r.root.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return removeErr
 			}
 		}
 	}
@@ -124,26 +119,12 @@ func (r *Repository) recover() error {
 		if r.recordCountLocked() == r.limits.MaxArtifacts {
 			return ErrBound
 		}
-		file, err := openRegular(r.root, entry.Name(), os.O_RDONLY, 0)
+		file, d, info, err := openAndValidateArtifact(r.root, entry.Name(), r.limits.MaxArtifactBytes, hash, false)
 		if err != nil {
 			return err
 		}
-		var raw [DescriptorBytes]byte
-		_, readErr := io.ReadFull(file, raw[:])
-		info, statErr := file.Stat()
-		if readErr != nil || statErr != nil {
-			_ = file.Close()
-			return errors.Join(ErrRepository, readErr, statErr)
-		}
-		d, err := OpenDescriptor(raw[:])
-		if err != nil || d.ArtifactHash != hash || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
-			info.Size() < DescriptorBytes || uint64(info.Size()-DescriptorBytes) > d.ArtifactBytes {
-			_ = file.Close()
-			return errors.Join(ErrRepository, err)
-		}
 		stage, cursor, _, published := artifactNames(hash)
-		rec := &record{descriptor: d, stage: stage, published: published,
-			complete: kind == 'p'}
+		rec := &record{descriptor: d, stage: stage, published: published, complete: kind == 'p'}
 		if rec.complete {
 			rec.offset = d.ArtifactBytes
 			if verifyErr := verifyArtifactFile(context.Background(), r.budget, nil, r.budgeted, r.verify, file, d); verifyErr != nil {
@@ -169,14 +150,7 @@ func (r *Repository) recover() error {
 			rec.stageBytes = rec.offset
 		}
 		r.recordPutLocked(hash, rec)
-		owned := uint64(DescriptorBytes) + rec.stageBytes
-		if rec.complete {
-			owned = uint64(DescriptorBytes) + d.ArtifactBytes
-		}
-		if rec.cursorLive {
-			owned += cursorBytes
-		}
-		if !r.addDisk(owned) {
+		if !r.addDisk(rec.ownedBytes(true)) {
 			return ErrBound
 		}
 	}
@@ -294,6 +268,5 @@ func (r *Repository) truncateStage(name string, offset uint64) error {
 	if err != nil {
 		return err
 	}
-	err = errors.Join(f.Truncate(int64(DescriptorBytes)+int64(offset)), f.Sync(), f.Close())
-	return err
+	return errors.Join(f.Truncate(int64(DescriptorBytes)+int64(offset)), f.Sync(), f.Close())
 }

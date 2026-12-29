@@ -39,26 +39,14 @@ func (s *artifactScrubber) flatArtifact(
 	readBuf := s.flat
 	file, err := openBackupRegular(s.root, fileName, os.O_RDONLY, 0)
 	if err != nil {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "artifact_unreadable",
-			Backup:     backupHex,
-			File:       fileName,
-			GroupIndex: groupIndex,
-			Detail:     err.Error(),
-		})
+		report.addFinding("artifact_unreadable", backupHex, fileName, groupIndex, err.Error())
 		return false, nil
 	}
 	defer file.Close()
 
 	info, statErr := file.Stat()
 	if statErr != nil || info.Size() < 0 {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "artifact_unreadable",
-			Backup:     backupHex,
-			File:       fileName,
-			GroupIndex: groupIndex,
-			Detail:     "stat artifact: " + errText(statErr),
-		})
+		report.addFinding("artifact_unreadable", backupHex, fileName, groupIndex, "stat artifact: "+errText(statErr))
 		return false, nil
 	}
 	ok := true
@@ -68,13 +56,7 @@ func (s *artifactScrubber) flatArtifact(
 		if uint64(info.Size()) < cut.ArtifactBytes {
 			kind = "artifact_truncated"
 		}
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       kind,
-			Backup:     backupHex,
-			File:       fileName,
-			GroupIndex: groupIndex,
-			Detail:     "artifact size=" + strconv.FormatInt(info.Size(), 10) + " expected=" + strconv.FormatUint(cut.ArtifactBytes, 10),
-		})
+		report.addFinding(kind, backupHex, fileName, groupIndex, "artifact size="+strconv.FormatInt(info.Size(), 10)+" expected="+strconv.FormatUint(cut.ArtifactBytes, 10))
 	}
 
 	h := acquireBackupSHA256()
@@ -103,13 +85,7 @@ func (s *artifactScrubber) flatArtifact(
 			break
 		}
 		if readErr != nil {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "artifact_unreadable",
-				Backup:     backupHex,
-				File:       fileName,
-				GroupIndex: groupIndex,
-				Detail:     readErr.Error(),
-			})
+			report.addFinding("artifact_unreadable", backupHex, fileName, groupIndex, readErr.Error())
 			return false, nil
 		}
 	}
@@ -117,13 +93,7 @@ func (s *artifactScrubber) flatArtifact(
 	h.h.Sum(gotHash[:0])
 	if gotHash != cut.ArtifactHash {
 		ok = false
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "artifact_hash_mismatch",
-			Backup:     backupHex,
-			File:       fileName,
-			GroupIndex: groupIndex,
-			Detail:     "sha256=" + hex.EncodeToString(gotHash[:8]) + " expected=" + hex.EncodeToString(cut.ArtifactHash[:8]),
-		})
+		report.addFinding("artifact_hash_mismatch", backupHex, fileName, groupIndex, "sha256="+hex.EncodeToString(gotHash[:8])+" expected="+hex.EncodeToString(cut.ArtifactHash[:8]))
 	}
 
 	// If this flat artifact is a VDBSNAP snapshot artifact, verify its internal
@@ -143,87 +113,35 @@ func (s *artifactScrubber) chunkedArtifact(
 	ctx context.Context, backupHex string, groupIndex int, recName string, cut GroupCut,
 ) (bool, error) {
 	report := s.report
-	rf, err := openBackupRegular(s.root, recName, os.O_RDONLY, 0)
-	if err != nil {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "recipe_corrupt",
-			Backup:     backupHex,
-			File:       recName,
-			GroupIndex: groupIndex,
-			Detail:     err.Error(),
-		})
-		return false, nil
-	}
-	rInfo, statErr := rf.Stat()
-	if statErr != nil || rInfo.Size() <= 0 || rInfo.Size() > AbsoluteMaxChunkRecipeBytes {
-		_ = rf.Close()
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "recipe_corrupt",
-			Backup:     backupHex,
-			File:       recName,
-			GroupIndex: groupIndex,
-			Detail:     "invalid recipe size: err=" + errText(statErr),
-		})
-		return false, nil
-	}
-	rawRecipe := make([]byte, rInfo.Size())
-	_, readErr := io.ReadFull(rf, rawRecipe)
-	closeErr := rf.Close()
-	if readErr != nil || closeErr != nil {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "recipe_corrupt",
-			Backup:     backupHex,
-			File:       recName,
-			GroupIndex: groupIndex,
-			Detail:     "read recipe: " + errText(errors.Join(readErr, closeErr)),
-		})
+	rawRecipe, readErr := readBackupFile(s.root, recName, 1, AbsoluteMaxChunkRecipeBytes, nil)
+	if readErr != nil {
+		report.addFinding("recipe_corrupt", backupHex, recName, groupIndex, "read recipe: "+errText(readErr))
 		return false, nil
 	}
 	recipe, recErr := OpenChunkRecipe(rawRecipe)
 	if recErr != nil {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "recipe_corrupt",
-			Backup:     backupHex,
-			File:       recName,
-			GroupIndex: groupIndex,
-			Detail:     recErr.Error(),
-		})
+		report.addFinding("recipe_corrupt", backupHex, recName, groupIndex, recErr.Error())
 		return false, nil
 	}
 	if recipe.ArtifactBytes != cut.ArtifactBytes || recipe.ArtifactHash != cut.ArtifactHash {
-		report.Findings = append(report.Findings, ScrubFinding{
-			Kind:       "recipe_mismatch",
-			Backup:     backupHex,
-			File:       recName,
-			GroupIndex: groupIndex,
-			Detail: "recipe bytes=" + strconv.FormatUint(recipe.ArtifactBytes, 10) +
-				"/hash=" + hex.EncodeToString(recipe.ArtifactHash[:8]) +
-				" != cut bytes=" + strconv.FormatUint(cut.ArtifactBytes, 10) +
-				"/hash=" + hex.EncodeToString(cut.ArtifactHash[:8]),
-		})
+		report.addFinding("recipe_mismatch", backupHex, recName, groupIndex,
+			"recipe bytes="+strconv.FormatUint(recipe.ArtifactBytes, 10)+
+				"/hash="+hex.EncodeToString(recipe.ArtifactHash[:8])+
+				" != cut bytes="+strconv.FormatUint(cut.ArtifactBytes, 10)+
+				"/hash="+hex.EncodeToString(cut.ArtifactHash[:8]))
 		return false, nil
 	}
 	if recipe.HasParentRef {
 		pSlot, exists := s.certIdx.Get(recipe.ParentRefDigest[:])
 		if !exists || int(recipe.ParentRefGroupIndex) >= len(s.certs[pSlot].Groups) {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "missing_parent",
-				Backup:     backupHex,
-				File:       recName,
-				GroupIndex: groupIndex,
-				Detail:     "recipe references missing parent " + digestText(recipe.ParentRefDigest) + " group " + strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10),
-			})
+			report.addFinding("missing_parent", backupHex, recName, groupIndex,
+				"recipe references missing parent "+digestText(recipe.ParentRefDigest)+" group "+strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10))
 			return false, nil
 		}
 		parentFlatName, hasParentFlat := getDigestFiles(s.flatFileIdx, s.flatFileLists, recipe.ParentRefDigest).get(int(recipe.ParentRefGroupIndex))
 		if !hasParentFlat {
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "missing_artifact",
-				Backup:     backupHex,
-				File:       recName,
-				GroupIndex: groupIndex,
-				Detail:     "parent flat artifact for " + digestText(recipe.ParentRefDigest) + " group " + strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10) + " missing",
-			})
+			report.addFinding("missing_artifact", backupHex, recName, groupIndex,
+				"parent flat artifact for "+digestText(recipe.ParentRefDigest)+" group "+strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10)+" missing")
 			return false, nil
 		}
 		return s.flatArtifact(ctx, backupHex, groupIndex, parentFlatName, cut)
@@ -259,7 +177,7 @@ func (s *artifactScrubber) chunkedArtifact(
 				Detail:     detail,
 			})
 		}
-		cName, exists := getDigestString(s.chunkFileIdx, s.chunkFileNames, entry.ChunkHash)
+		cName, exists := slotGet(s.chunkFileIdx, s.chunkFileNames, entry.ChunkHash)
 		if !exists {
 			addChunkFinding("missing_chunk", chunkName(entry.ChunkHash),
 				"missing chunk "+digestText(entry.ChunkHash)+" (group "+strconv.Itoa(groupIndex)+" chunk "+strconv.Itoa(chunkIdx)+")")
@@ -339,22 +257,10 @@ func (s *artifactScrubber) chunkedArtifact(
 		artHasher.h.Sum(gotArtHash[:0])
 		if totalRaw != cut.ArtifactBytes {
 			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "artifact_size_mismatch",
-				Backup:     backupHex,
-				File:       recName,
-				GroupIndex: groupIndex,
-				Detail:     "reconstructed artifact bytes=" + strconv.FormatUint(totalRaw, 10) + " expected=" + strconv.FormatUint(cut.ArtifactBytes, 10),
-			})
+			report.addFinding("artifact_size_mismatch", backupHex, recName, groupIndex, "reconstructed artifact bytes="+strconv.FormatUint(totalRaw, 10)+" expected="+strconv.FormatUint(cut.ArtifactBytes, 10))
 		} else if gotArtHash != cut.ArtifactHash {
 			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "artifact_hash_mismatch",
-				Backup:     backupHex,
-				File:       recName,
-				GroupIndex: groupIndex,
-				Detail:     "reconstructed artifact sha256=" + hex.EncodeToString(gotArtHash[:8]) + " expected=" + hex.EncodeToString(cut.ArtifactHash[:8]),
-			})
+			report.addFinding("artifact_hash_mismatch", backupHex, recName, groupIndex, "reconstructed artifact sha256="+hex.EncodeToString(gotArtHash[:8])+" expected="+hex.EncodeToString(cut.ArtifactHash[:8]))
 		}
 	}
 

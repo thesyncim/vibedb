@@ -191,63 +191,29 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 	}
 
 	concurrency := normalizeConcurrency(options.MaxConcurrency, len(certificate.Groups))
-	if concurrency == 1 {
-		workerHash := sha256.New()
-		for index, expected := range certificate.Groups {
-			if err := verifyOne(ctx, index, expected, options.PayloadBuffer, workerHash); err != nil {
-				if cause := context.Cause(ctx); cause != nil {
-					return RestoreStagingPermit{}, cause
-				}
-				if errors.Is(err, ErrRestoreVerify) {
-					return RestoreStagingPermit{}, err
-				}
-				return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, err)
+	bufLen := len(options.PayloadBuffer)
+	var bufPool sync.Pool
+	if err := runWorkers(ctx, len(certificate.Groups), concurrency, func(wctx context.Context, index int) error {
+		workerHash := acquireBackupSHA256()
+		defer releaseBackupSHA256(workerHash)
+		payloadBuf := options.PayloadBuffer
+		if concurrency > 1 && bufLen > 0 {
+			if p, ok := bufPool.Get().(*[]byte); ok {
+				payloadBuf = *p
+			} else {
+				payloadBuf = make([]byte, bufLen)
 			}
+			defer func() { bufPool.Put(&payloadBuf) }()
 		}
-	} else {
-		workerCtx, cancel := context.WithCancelCause(ctx)
-		defer cancel(nil)
-		jobs := make(chan int, len(certificate.Groups))
-		for i := range certificate.Groups {
-			jobs <- i
+		return verifyOne(wctx, index, certificate.Groups[index], payloadBuf, workerHash.h)
+	}); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return RestoreStagingPermit{}, cause
 		}
-		close(jobs)
-		var errMu sync.Mutex
-		var firstErr error
-		var wg sync.WaitGroup
-		wg.Add(concurrency)
-		bufLen := len(options.PayloadBuffer)
-		for range concurrency {
-			go func() {
-				defer wg.Done()
-				var localBuf []byte
-				if bufLen > 0 {
-					localBuf = make([]byte, bufLen)
-				}
-				workerHash := sha256.New()
-				for index := range jobs {
-					if err := verifyOne(workerCtx, index, certificate.Groups[index], localBuf, workerHash); err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-							cancel(err)
-						}
-						errMu.Unlock()
-						return
-					}
-				}
-			}()
+		if errors.Is(err, ErrRestoreVerify) {
+			return RestoreStagingPermit{}, err
 		}
-		wg.Wait()
-		if firstErr != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				return RestoreStagingPermit{}, cause
-			}
-			if errors.Is(firstErr, ErrRestoreVerify) {
-				return RestoreStagingPermit{}, firstErr
-			}
-			return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, firstErr)
-		}
+		return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, err)
 	}
 
 	permit, err := AdmitRestore(certificate, evidence, restore, targetClusterID, targetClusterIncarnation)

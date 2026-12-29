@@ -31,14 +31,14 @@ func (slots storeSlots) acquire(ctx context.Context) error {
 		}
 		return ctx.Err()
 	}
-	if ctx == nil {
-		slots <- struct{}{}
-		return nil
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
 	}
 	select {
 	case slots <- struct{}{}:
 		return nil
-	case <-ctx.Done():
+	case <-done:
 		return ctx.Err()
 	}
 }
@@ -84,29 +84,23 @@ func (r *storeStream) Close() error {
 // RetryPolicy configures idempotent transfer retries.
 type RetryPolicy = ratelimit.RetryPolicy
 
+var permanentErrors = []error{
+	context.Canceled, context.DeadlineExceeded,
+	ErrNotFound, ErrInvalidKey, ErrCorrupted, ErrLSNGap, ErrChainBroken,
+	ErrTargetOutOfRange, ErrEmptySegment, ErrInvalidTarget, ErrConflict,
+	ErrArchiveGap, ErrArchiveOwnedByOther, ErrInvalidChain, ErrBackupHasDependents,
+}
+
 // IsTransientError reports whether err is a transient I/O or HTTP 429/5xx
 // failure safe to retry idempotently.
 func IsTransientError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	if errors.Is(err, ErrNotFound) ||
-		errors.Is(err, ErrInvalidKey) ||
-		errors.Is(err, ErrCorrupted) ||
-		errors.Is(err, ErrLSNGap) ||
-		errors.Is(err, ErrChainBroken) ||
-		errors.Is(err, ErrTargetOutOfRange) ||
-		errors.Is(err, ErrEmptySegment) ||
-		errors.Is(err, ErrInvalidTarget) ||
-		errors.Is(err, ErrConflict) ||
-		errors.Is(err, ErrArchiveGap) ||
-		errors.Is(err, ErrArchiveOwnedByOther) ||
-		errors.Is(err, ErrInvalidChain) ||
-		errors.Is(err, ErrBackupHasDependents) {
-		return false
+	for _, perm := range permanentErrors {
+		if errors.Is(err, perm) {
+			return false
+		}
 	}
 	var statusErr *s3HTTPStatusError
 	if errors.As(err, &statusErr) {
@@ -170,16 +164,31 @@ func NewResilientStore(inner ObjectStore, opts ResilientStoreOptions) *Resilient
 	}
 }
 
+func openObjectStream(ctx context.Context, store ObjectStore, key string) (io.ReadCloser, ObjectInfo, error) {
+	if streaming, ok := store.(StreamingObjectStore); ok {
+		return streaming.Open(ctx, key)
+	}
+	data, err := store.Get(ctx, key)
+	if err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), ObjectInfo{Key: key, Size: int64(len(data))}, nil
+}
+
+func (s *ResilientStore) withSlotRetry(ctx context.Context, fn func(attempt int) error) error {
+	if err := s.sem.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.sem.release()
+	return Retry(ctx, s.retry, fn)
+}
+
 func (s *ResilientStore) Put(ctx context.Context, key string, data []byte) error {
 	return s.PutWithSHA256(ctx, key, data, "")
 }
 
 func (s *ResilientStore) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
-	if err := s.sem.acquire(ctx); err != nil {
-		return err
-	}
-	defer s.sem.release()
-	return Retry(ctx, s.retry, func(_ int) error {
+	return s.withSlotRetry(ctx, func(_ int) error {
 		if !s.limiter.WaitBytes(ctx, len(data)) {
 			return ctx.Err()
 		}
@@ -188,12 +197,8 @@ func (s *ResilientStore) PutWithSHA256(ctx context.Context, key string, data []b
 }
 
 func (s *ResilientStore) Get(ctx context.Context, key string) ([]byte, error) {
-	if err := s.sem.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer s.sem.release()
 	var out []byte
-	err := Retry(ctx, s.retry, func(_ int) error {
+	err := s.withSlotRetry(ctx, func(_ int) error {
 		data, getErr := s.inner.Get(ctx, key)
 		if getErr != nil {
 			return getErr
@@ -214,22 +219,9 @@ func (s *ResilientStore) Open(ctx context.Context, key string) (io.ReadCloser, O
 	var rc io.ReadCloser
 	var info ObjectInfo
 	err := Retry(ctx, s.retry, func(_ int) error {
-		if streaming, ok := s.inner.(StreamingObjectStore); ok {
-			reader, objInfo, openErr := streaming.Open(ctx, key)
-			if openErr != nil {
-				return openErr
-			}
-			rc = reader
-			info = objInfo
-			return nil
-		}
-		data, getErr := s.inner.Get(ctx, key)
-		if getErr != nil {
-			return getErr
-		}
-		rc = io.NopCloser(bytes.NewReader(data))
-		info = ObjectInfo{Key: key, Size: int64(len(data))}
-		return nil
+		var openErr error
+		rc, info, openErr = openObjectStream(ctx, s.inner, key)
+		return openErr
 	})
 	if err != nil {
 		s.sem.release()
@@ -242,45 +234,27 @@ func (s *ResilientStore) Open(ctx context.Context, key string) (io.ReadCloser, O
 }
 
 func (s *ResilientStore) Head(ctx context.Context, key string) (ObjectInfo, error) {
-	if err := s.sem.acquire(ctx); err != nil {
-		return ObjectInfo{}, err
-	}
-	defer s.sem.release()
 	var info ObjectInfo
-	err := Retry(ctx, s.retry, func(_ int) error {
-		got, headErr := s.inner.Head(ctx, key)
-		if headErr != nil {
-			return headErr
-		}
-		info = got
-		return nil
+	err := s.withSlotRetry(ctx, func(_ int) error {
+		var headErr error
+		info, headErr = s.inner.Head(ctx, key)
+		return headErr
 	})
 	return info, err
 }
 
 func (s *ResilientStore) Delete(ctx context.Context, key string) error {
-	if err := s.sem.acquire(ctx); err != nil {
-		return err
-	}
-	defer s.sem.release()
-	return Retry(ctx, s.retry, func(_ int) error {
+	return s.withSlotRetry(ctx, func(_ int) error {
 		return s.inner.Delete(ctx, key)
 	})
 }
 
 func (s *ResilientStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	if err := s.sem.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer s.sem.release()
 	var list []ObjectInfo
-	err := Retry(ctx, s.retry, func(_ int) error {
-		got, listErr := s.inner.List(ctx, prefix)
-		if listErr != nil {
-			return listErr
-		}
-		list = got
-		return nil
+	err := s.withSlotRetry(ctx, func(_ int) error {
+		var listErr error
+		list, listErr = s.inner.List(ctx, prefix)
+		return listErr
 	})
 	return list, err
 }

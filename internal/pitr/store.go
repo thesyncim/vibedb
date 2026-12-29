@@ -3,9 +3,8 @@ package pitr
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -141,6 +140,41 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{}
 }
 
+func resolvePayloadSHA256(body []byte, precomputed string) (string, error) {
+	if precomputed != "" {
+		if !isValidSHA256Hex(precomputed) {
+			return "", fmt.Errorf("%w: invalid precomputed sha256 digest", ErrCorrupted)
+		}
+		if len(body) == 0 && precomputed != emptyPayloadSHA256 {
+			return "", fmt.Errorf("%w: precomputed sha256 does not match empty payload", ErrCorrupted)
+		}
+		return precomputed, nil
+	}
+	if len(body) == 0 {
+		return emptyPayloadSHA256, nil
+	}
+	return sha256Hex(body), nil
+}
+
+func (m *MemoryStore) beginOp(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return ValidateKey(key)
+}
+
+func (m *MemoryStore) lookupLocked(key string) (*memoryObject, bool) {
+	idx, ok := m.objIdx.GetString(key)
+	if !ok {
+		return nil, false
+	}
+	return &m.objs[idx], true
+}
+
+func (o *memoryObject) info() ObjectInfo {
+	return ObjectInfo{Key: o.key, Size: int64(len(o.data)), ETag: o.etag, ModTime: o.modTime}
+}
+
 func (m *MemoryStore) Put(ctx context.Context, key string, data []byte) error {
 	return m.PutWithSHA256(ctx, key, data, "")
 }
@@ -148,37 +182,24 @@ func (m *MemoryStore) Put(ctx context.Context, key string, data []byte) error {
 // PutWithSHA256 stores data at key using a caller-precomputed lowercase hex SHA-256
 // digest as ETag when provided, avoiding redundant hashing of data.
 func (m *MemoryStore) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
-	if err := ctx.Err(); err != nil {
+	if err := m.beginOp(ctx, key); err != nil {
 		return err
 	}
-	if err := ValidateKey(key); err != nil {
+	etag, err := resolvePayloadSHA256(data, sha256HexDigest)
+	if err != nil {
 		return err
 	}
-	etag := sha256HexDigest
-	if etag == "" {
-		sum := sha256.Sum256(data)
-		etag = hex.EncodeToString(sum[:])
-	} else {
-		if !isValidSHA256Hex(etag) {
-			return ErrCorrupted
-		}
-		if len(data) == 0 && etag != emptyPayloadSHA256 {
-			return ErrCorrupted
-		}
-	}
-	copied := make([]byte, len(data))
-	copy(copied, data)
 	obj := memoryObject{
 		key:     key,
-		data:    copied,
+		data:    bytes.Clone(data),
 		etag:    etag,
 		modTime: time.Now().UTC(),
 		flags:   memObjAlive,
 	}
 
 	m.mu.Lock()
-	if idx, ok := m.objIdx.GetString(key); ok {
-		m.objs[idx] = obj
+	if cur, ok := m.lookupLocked(key); ok {
+		*cur = obj
 	} else {
 		var idx uint32
 		if n := len(m.freeIdx); n > 0 {
@@ -195,82 +216,49 @@ func (m *MemoryStore) PutWithSHA256(ctx context.Context, key string, data []byte
 	return nil
 }
 
-func (m *MemoryStore) Get(ctx context.Context, key string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateKey(key); err != nil {
-		return nil, err
+func (m *MemoryStore) withReadObject(ctx context.Context, key string, fn func(*memoryObject)) error {
+	if err := m.beginOp(ctx, key); err != nil {
+		return err
 	}
 	m.mu.RLock()
-	idx, ok := m.objIdx.GetString(key)
+	obj, ok := m.lookupLocked(key)
 	if !ok {
 		m.mu.RUnlock()
-		return nil, ErrNotFound
+		return ErrNotFound
 	}
-	obj := &m.objs[idx]
-	out := make([]byte, len(obj.data))
-	copy(out, obj.data)
+	fn(obj)
 	m.mu.RUnlock()
-	return out, nil
+	return nil
+}
+
+func (m *MemoryStore) Get(ctx context.Context, key string) ([]byte, error) {
+	var out []byte
+	err := m.withReadObject(ctx, key, func(obj *memoryObject) { out = bytes.Clone(obj.data) })
+	return out, err
 }
 
 // Open implements StreamingObjectStore over a copy of the stored object bytes.
 func (m *MemoryStore) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
+	var copied []byte
+	var info ObjectInfo
+	err := m.withReadObject(ctx, key, func(obj *memoryObject) {
+		copied = bytes.Clone(obj.data)
+		info = obj.info()
+	})
+	if err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	if err := ValidateKey(key); err != nil {
-		return nil, ObjectInfo{}, err
-	}
-	m.mu.RLock()
-	idx, ok := m.objIdx.GetString(key)
-	if !ok {
-		m.mu.RUnlock()
-		return nil, ObjectInfo{}, ErrNotFound
-	}
-	obj := &m.objs[idx]
-	copied := make([]byte, len(obj.data))
-	copy(copied, obj.data)
-	info := ObjectInfo{
-		Key:     key,
-		Size:    int64(len(obj.data)),
-		ETag:    obj.etag,
-		ModTime: obj.modTime,
-	}
-	m.mu.RUnlock()
 	return io.NopCloser(bytes.NewReader(copied)), info, nil
 }
 
 func (m *MemoryStore) Head(ctx context.Context, key string) (ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return ObjectInfo{}, err
-	}
-	if err := ValidateKey(key); err != nil {
-		return ObjectInfo{}, err
-	}
-	m.mu.RLock()
-	idx, ok := m.objIdx.GetString(key)
-	if !ok {
-		m.mu.RUnlock()
-		return ObjectInfo{}, ErrNotFound
-	}
-	obj := &m.objs[idx]
-	info := ObjectInfo{
-		Key:     key,
-		Size:    int64(len(obj.data)),
-		ETag:    obj.etag,
-		ModTime: obj.modTime,
-	}
-	m.mu.RUnlock()
-	return info, nil
+	var info ObjectInfo
+	err := m.withReadObject(ctx, key, func(obj *memoryObject) { info = obj.info() })
+	return info, err
 }
 
 func (m *MemoryStore) Delete(ctx context.Context, key string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := ValidateKey(key); err != nil {
+	if err := m.beginOp(ctx, key); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -293,40 +281,22 @@ func (m *MemoryStore) AppendList(ctx context.Context, prefix string, dst []Objec
 	}
 	start := len(dst)
 	m.mu.RLock()
-	dst = m.appendListLocked(dst, prefix)
+	if dst == nil {
+		dst = make([]ObjectInfo, 0, m.objIdx.Len())
+	}
+	for i := range m.objs {
+		obj := &m.objs[i]
+		if obj.flags&memObjAlive != 0 && strings.HasPrefix(obj.key, prefix) {
+			dst = append(dst, obj.info())
+		}
+	}
 	m.mu.RUnlock()
 	slices.SortFunc(dst[start:], compareObjectKeys)
 	return dst, nil
 }
 
 func (m *MemoryStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidatePrefix(prefix); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	results := m.appendListLocked(make([]ObjectInfo, 0, m.objIdx.Len()), prefix)
-	m.mu.RUnlock()
-	slices.SortFunc(results, compareObjectKeys)
-	return results, nil
-}
-
-func (m *MemoryStore) appendListLocked(dst []ObjectInfo, prefix string) []ObjectInfo {
-	for i := range m.objs {
-		obj := &m.objs[i]
-		if obj.flags&memObjAlive == 0 || !strings.HasPrefix(obj.key, prefix) {
-			continue
-		}
-		dst = append(dst, ObjectInfo{
-			Key:     obj.key,
-			Size:    int64(len(obj.data)),
-			ETag:    obj.etag,
-			ModTime: obj.modTime,
-		})
-	}
-	return dst
+	return m.AppendList(ctx, prefix, nil)
 }
 
 func compareObjectKeys(a, b ObjectInfo) int {

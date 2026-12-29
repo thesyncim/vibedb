@@ -25,29 +25,38 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func bootstrapSPKIPin(certPEM []byte, missingMsg string) ([sha256.Size]byte, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return [sha256.Size]byte{}, errors.New(missingMsg)
+	}
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(certificate.RawSubjectPublicKeyInfo), nil
+}
+
+func bootstrapRoleHost(role string, member int) string {
+	return fmt.Sprintf("vibedb-%s-%d.vibedb-%s-peer", role, member, role)
+}
+
 func bootstrapCatalogSourceSeeds(
 	certs []bootstrapCert, state bootstrapState,
 ) ([]nodecontrol.BootstrapGatewaySeed, error) {
 	seeds := make([]nodecontrol.BootstrapGatewaySeed, 3)
 	for member := range seeds {
-		nodeRaw, err := hex.DecodeString(state.ShardNodeIDs[member])
-		if err != nil || len(nodeRaw) != 16 {
+		var node rafttransport.NodeID
+		if decodeRestoreHex(node[:], state.ShardNodeIDs[member]) != nil {
 			return nil, errors.New("bootstrap: invalid role node identity")
 		}
-		var node rafttransport.NodeID
-		copy(node[:], nodeRaw)
-		block, _ := pem.Decode(certs[member].cert)
-		if block == nil {
-			return nil, errors.New("bootstrap: missing source certificate")
-		}
-		certificate, err := x509.ParseCertificate(block.Bytes)
+		digest, err := bootstrapSPKIPin(certs[member].cert, "bootstrap: missing source certificate")
 		if err != nil {
 			return nil, err
 		}
-		digest := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
 		seeds[member] = nodecontrol.BootstrapGatewaySeed{
 			NodeID: node, Incarnation: 1,
-			ControlAddress: fmt.Sprintf("vibedb-catalog-%d.vibedb-catalog-peer:7711", member),
+			ControlAddress: bootstrapRoleHost("catalog", member) + ":7711",
 			SPKIPinDigest:  replication.Digest(digest),
 		}
 		if !seeds[member].Valid() {
@@ -110,14 +119,9 @@ func bootstrapCatalogGenesisForMember(
 
 func bootstrapCatalogGenesisCombinedDigest(catalog, directory []byte) [sha256.Size]byte {
 	input := make([]byte, 0, len(catalog)+len(directory)+64)
-	input = append(input, []byte("vibedb/catalog-genesis-plan\x00")...)
-	var length [8]byte
-	binary.BigEndian.PutUint64(length[:], uint64(len(catalog)))
-	input = append(input, length[:]...)
-	input = append(input, catalog...)
-	binary.BigEndian.PutUint64(length[:], uint64(len(directory)))
-	input = append(input, length[:]...)
-	input = append(input, directory...)
+	input = append(input, "vibedb/catalog-genesis-plan\x00"...)
+	input = append(binary.BigEndian.AppendUint64(input, uint64(len(catalog))), catalog...)
+	input = append(binary.BigEndian.AppendUint64(input, uint64(len(directory))), directory...)
 	return sha256.Sum256(input)
 }
 
@@ -147,17 +151,19 @@ func probeBootstrapRole(role bootstrapRole) (replication.Digest, replication.Dig
 	return replication.Digest(digest), replication.Digest(logical), limits, err
 }
 
+func appendLenString(w io.Writer, s string) {
+	var width [4]byte
+	binary.BigEndian.PutUint32(width[:], uint32(len(s)))
+	w.Write(width[:])
+	w.Write([]byte(s))
+}
+
 func bootstrapLedgerIdentity(group raftmember.GroupKey) (result replication.Digest) {
 	h := sha256.New()
 	h.Write([]byte("vibedb/dev/request-ledger-home/format-0\x00"))
 	appendGroup(h, group)
-	var width [4]byte
-	binary.BigEndian.PutUint32(width[:], uint32(len("request-ledger")))
-	h.Write(width[:])
-	h.Write([]byte("request-ledger"))
-	binary.BigEndian.PutUint32(width[:], 3)
-	h.Write(width[:])
-	h.Write([]byte("all"))
+	appendLenString(h, "request-ledger")
+	appendLenString(h, "all")
 	h.Write(make([]byte, 64))
 	copy(result[:], h.Sum(nil))
 	return
@@ -175,13 +181,8 @@ func authorityDigest(domain string, g raftmember.GroupKey, d distribution.Distri
 	h := sha256.New()
 	h.Write([]byte(domain))
 	appendGroup(h, g)
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(len(d)))
-	h.Write(b[:])
-	h.Write([]byte(d))
-	binary.BigEndian.PutUint32(b[:], uint32(len(s)))
-	h.Write(b[:])
-	h.Write([]byte(s))
+	appendLenString(h, string(d))
+	appendLenString(h, string(s))
 	var gen [16]byte
 	binary.BigEndian.PutUint64(gen[:8], 1)
 	binary.BigEndian.PutUint64(gen[8:], 1)
@@ -202,7 +203,7 @@ func bootstrapCatalog(root string, roles [3]bootstrapRole) ([]byte, error) {
 			prefix := fmt.Sprintf("%s-member-%d", r.name, mi+1)
 			leaders[mi] = distribution.EndpointID(prefix)
 			native, control := distribution.EndpointID(prefix+"-native"), distribution.EndpointID(prefix+"-control")
-			host := fmt.Sprintf("vibedb-%s-%d.vibedb-%s-peer", r.name, mi, r.name)
+			host := bootstrapRoleHost(r.name, mi)
 			endpoints[leaders[mi]] = host + ":7411"
 			endpoints[native] = host + ":7511"
 			endpoints[control] = host + ":7711"
@@ -222,7 +223,15 @@ func bootstrapCatalog(root string, roles [3]bootstrapRole) ([]byte, error) {
 		}
 		descriptors[ri] = desc
 	}
-	config := distribution.ClusterConfig{Distributions: []distribution.DistributionSpec{{Name: roles[0].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}, {Name: roles[1].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}, {Name: roles[2].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}}, Placements: []distribution.TablePlacement{{Table: roles[0].table, Distribution: roles[0].distribution, Columns: []string{roles[0].primary}}, {Table: roles[1].table, Distribution: roles[1].distribution, Columns: []string{roles[1].primary}}, {Table: roles[2].table, Distribution: roles[2].distribution, Columns: []string{roles[2].primary}}}, Manifests: manifests}
+	config := distribution.ClusterConfig{
+		Distributions: make([]distribution.DistributionSpec, len(roles)),
+		Placements:    make([]distribution.TablePlacement, len(roles)),
+		Manifests:     manifests,
+	}
+	for i, r := range roles {
+		config.Distributions[i] = distribution.DistributionSpec{Name: r.distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}
+		config.Placements[i] = distribution.TablePlacement{Table: r.table, Distribution: r.distribution, Columns: []string{r.primary}}
+	}
 	profile := gateway.ReplicatedTableProfile{Table: roles[2].table, Relation: 1, PrimaryKeys: []string{roles[2].primary}, SchemaGeneration: 1, LogicalSchemaDigest: roles[2].logicalSchema, MaxKeyBytes: uint16(roles[2].limits.MaxKeyBytes), MaxDocumentBytes: uint32(roles[2].limits.MaxDocumentBytes)}
 	snapshot, e := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, nil, nil, descriptors, []gateway.ReplicatedTableProfile{profile})
 	if e != nil {
@@ -260,7 +269,7 @@ func bootstrapReplicaControl(roles [3]bootstrapRole, state bootstrapState) ([]by
 	}
 	for roleIndex, role := range roles {
 		for member := 0; member < 3; member++ {
-			host := fmt.Sprintf("vibedb-%s-%d.vibedb-%s-peer", role.name, member, role.name)
+			host := bootstrapRoleHost(role.name, member)
 			node := state.ShardNodeIDs[roleIndex*3+member]
 			m.ShardEndpoints = append(m.ShardEndpoints, bootstrapShardEndpoint{
 				node, host + ":7711", host + ":7611",
@@ -279,21 +288,10 @@ func bootstrapReplicaControl(roles [3]bootstrapRole, state bootstrapState) ([]by
 
 func bootstrapNodeDirectory(roles [3]bootstrapRole, state bootstrapState, certs []bootstrapCert, random io.Reader) ([]byte, error) {
 	records := make([]gateway.NodeRecord, 0, 9)
-	certificateDigest := func(index int) ([32]byte, error) {
-		block, _ := pem.Decode(certs[index].cert)
-		if block == nil {
-			return [32]byte{}, errors.New("bootstrap: missing service certificate")
-		}
-		certificate, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return [32]byte{}, err
-		}
-		return sha256.Sum256(certificate.RawSubjectPublicKeyInfo), nil
-	}
 	for ri := range roles {
-		for mi := 0; mi < 3; mi++ {
-			host := fmt.Sprintf("vibedb-%s-%d.vibedb-%s-peer", roles[ri].name, mi, roles[ri].name)
-			pin, err := certificateDigest(ri*3 + mi)
+		for mi := range 3 {
+			host := bootstrapRoleHost(roles[ri].name, mi)
+			pin, err := bootstrapSPKIPin(certs[ri*3+mi].cert, "bootstrap: missing service certificate")
 			if err != nil {
 				return nil, err
 			}
@@ -308,16 +306,14 @@ func bootstrapNodeDirectory(roles [3]bootstrapRole, state bootstrapState, certs 
 			records = append(records, record)
 		}
 	}
-	gatewayPin, err := certificateDigest(9)
+	gatewayPin, err := bootstrapSPKIPin(certs[9].cert, "bootstrap: missing service certificate")
 	if err != nil {
 		return nil, err
 	}
 	var gatewayNode rafttransport.NodeID
-	rawNode, err := hex.DecodeString(state.GatewayNodeID)
-	if err != nil || len(rawNode) != len(gatewayNode) {
+	if decodeRestoreHex(gatewayNode[:], state.GatewayNodeID) != nil {
 		return nil, errors.New("bootstrap: invalid gateway identity")
 	}
-	copy(gatewayNode[:], rawNode)
 	serviceID, err := readBootstrap16(random)
 	if err != nil {
 		return nil, err

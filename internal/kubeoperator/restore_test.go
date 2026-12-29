@@ -181,8 +181,8 @@ func TestRestoreSchemaSetBindsDistinctDenseGroupSchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	operation := clusterrestore.Operation{Targets: make([]clusterrestore.TargetGroup, 2), TargetCatalogDigest: sha256.Sum256(raw)}
-	selected, err := openRestoreSchemaSet(raw, operation, 1)
-	if err != nil || selected.BaseTable != "catalog" {
+	selected, err := unmarshalCanonicalRestoreSchemaSet(raw, operation, 1)
+	if err != nil || selected.Groups[1].Schema.BaseTable != "catalog" {
 		t.Fatalf("selected=%+v err=%v", selected, err)
 	}
 	set.Groups[1].Ordinal = 0
