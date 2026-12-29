@@ -3,148 +3,81 @@ package query
 import (
 	"errors"
 	"fmt"
-	"math"
-	"reflect"
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
+	"github.com/thesyncim/vibedb-ext/setkernel"
 )
 
 const (
-	// DefaultSetTreeRows bounds rows materialized across every leaf and binary
-	// node in one execution.
-	DefaultSetTreeRows int64 = noRowLimit
-	// DefaultSetTreeBytes bounds the peak statement-wide relation, binary
-	// workspace, and tree-control footprint.
-	DefaultSetTreeBytes = NoByteLimit
-	// DefaultSetTreeDepth bounds the validated expression-tree depth.
-	DefaultSetTreeDepth = 256
-	// DefaultSetTreeNodes bounds leaves plus binary set nodes.
-	DefaultSetTreeNodes = 4_096
+	DefaultSetTreeRows  = setkernel.DefaultSetTreeRows
+	DefaultSetTreeBytes = setkernel.DefaultSetTreeBytes
+	DefaultSetTreeDepth = setkernel.DefaultSetTreeDepth
+	DefaultSetTreeNodes = setkernel.DefaultSetTreeNodes
 )
 
 var (
-	// ErrSetTreeConfig classifies invalid physical limits.
-	ErrSetTreeConfig = errors.New("query: invalid set-expression configuration")
-	// ErrSetTreePlan classifies malformed, cyclic, shared, or disconnected trees.
-	ErrSetTreePlan = errors.New("query: invalid set-expression tree")
-	// ErrSetTreeProgram reports a missing leaf provider.
-	ErrSetTreeProgram = errors.New("query: set-expression program is nil")
-	// ErrSetTreeSource classifies a missing or unstable leaf relation.
-	ErrSetTreeSource = errors.New("query: invalid set-expression leaf relation")
-	// ErrSetTreeInUse reports concurrent or re-entrant use of one executor.
-	ErrSetTreeInUse = errors.New("query: set-expression executor is already running")
-	// ErrSetTreeArity classifies incompatible ordinal widths.
-	ErrSetTreeArity = errors.New("query: set-expression arity mismatch")
-	// ErrSetTreeRows classifies exhaustion of the cumulative materialized-row limit.
-	ErrSetTreeRows = errors.New("query: set-expression total row limit exceeded")
-	// ErrSetTreeBytes classifies exhaustion of the peak physical byte limit.
-	ErrSetTreeBytes = errors.New("query: set-expression byte limit exceeded")
-	// ErrSetTreeDepth classifies a tree deeper than its configured bound.
-	ErrSetTreeDepth = errors.New("query: set-expression depth limit exceeded")
-	// ErrSetTreeNodes classifies a tree larger than its configured node bound.
-	ErrSetTreeNodes = errors.New("query: set-expression node limit exceeded")
-	// ErrSetTreeSize classifies integer or address-space overflow.
-	ErrSetTreeSize = errors.New("query: set-expression size overflow")
+	ErrSetTreeConfig  = setkernel.ErrSetTreeConfig
+	ErrSetTreePlan    = setkernel.ErrSetTreePlan
+	ErrSetTreeProgram = setkernel.ErrSetTreeProgram
+	ErrSetTreeSource  = setkernel.ErrSetTreeSource
+	ErrSetTreeInUse   = setkernel.ErrSetTreeInUse
+	ErrSetTreeArity   = setkernel.ErrSetTreeArity
+	ErrSetTreeRows    = setkernel.ErrSetTreeRows
+	ErrSetTreeBytes   = setkernel.ErrSetTreeBytes
+	ErrSetTreeDepth   = setkernel.ErrSetTreeDepth
+	ErrSetTreeNodes   = setkernel.ErrSetTreeNodes
+	ErrSetTreeSize    = setkernel.ErrSetTreeSize
 )
 
-// SetTreeOperation is one SQL binary set-operation mode.
-type SetTreeOperation uint8
+type SetTreeOperation = setkernel.SetTreeOperation
 
 const (
-	SetTreeUnionAll SetTreeOperation = iota
-	SetTreeUnionDistinct
-	SetTreeIntersectAll
-	SetTreeIntersectDistinct
-	SetTreeExceptAll
-	SetTreeExceptDistinct
+	SetTreeUnionAll          = setkernel.SetTreeUnionAll
+	SetTreeUnionDistinct     = setkernel.SetTreeUnionDistinct
+	SetTreeIntersectAll      = setkernel.SetTreeIntersectAll
+	SetTreeIntersectDistinct = setkernel.SetTreeIntersectDistinct
+	SetTreeExceptAll         = setkernel.SetTreeExceptAll
+	SetTreeExceptDistinct    = setkernel.SetTreeExceptDistinct
 )
 
-func (op SetTreeOperation) valid() bool { return op <= SetTreeExceptDistinct }
-
-var setTreeBinaryOps = [...]setOperation{
-	SetTreeUnionAll:          setUnionAll,
-	SetTreeUnionDistinct:     setUnionDistinct,
-	SetTreeIntersectAll:      setIntersectAll,
-	SetTreeIntersectDistinct: setIntersectDistinct,
-	SetTreeExceptAll:         setExceptAll,
-	SetTreeExceptDistinct:    setExceptDistinct,
-}
-
-func (op SetTreeOperation) binary() (setOperation, error) {
-	if !op.valid() {
-		return 0, fmt.Errorf("query: set-expression operation %d cannot be lowered: %w", op, ErrSetTreePlan)
-	}
-	return setTreeBinaryOps[op], nil
-}
-
-func (op SetTreeOperation) precedence() uint8 {
-	if op == SetTreeIntersectAll || op == SetTreeIntersectDistinct {
-		return 2
-	}
-	return 1
-}
-
-// SetTreeNodeKind distinguishes relation leaves from binary operators.
-type SetTreeNodeKind uint8
+type SetTreeNodeKind = setkernel.SetTreeNodeKind
 
 const (
-	SetTreeLeafNode SetTreeNodeKind = iota
-	SetTreeBinaryNode
+	SetTreeLeafNode   = setkernel.SetTreeLeafNode
+	SetTreeBinaryNode = setkernel.SetTreeBinaryNode
 )
 
-// SetTreeNode is one topologically ordered physical expression node. A leaf
-// names a lowering-owned source and declares its ordinal width. A binary node
-// refers to two earlier nodes and propagates their common width.
-type SetTreeNode struct {
-	Kind      SetTreeNodeKind
-	Source    int
-	Columns   int
-	Left      int
-	Right     int
-	Operation SetTreeOperation
-}
+type (
+	SetTreeNode            = setkernel.SetTreeNode
+	SetTreePlan            = setkernel.SetTreePlan
+	SetTreeArityError      = setkernel.SetTreeArityError
+	SetTreeRowBudgetError  = setkernel.SetTreeRowBudgetError
+	SetTreeByteBudgetError = setkernel.SetTreeByteBudgetError
+	SetTreeDepthError      = setkernel.SetTreeDepthError
+	SetTreeNodeBudgetError = setkernel.SetTreeNodeBudgetError
+)
 
-// NewSetTreeLeaf constructs one leaf node.
 func NewSetTreeLeaf(source, columns int) SetTreeNode {
-	return SetTreeNode{Kind: SetTreeLeafNode, Source: source, Columns: columns}
+	return setkernel.NewSetTreeLeaf(source, columns)
 }
 
-// NewSetTreeBinary constructs one binary node over earlier topological nodes.
 func NewSetTreeBinary(operation SetTreeOperation, left, right int) SetTreeNode {
-	return SetTreeNode{
-		Kind: SetTreeBinaryNode, Operation: operation, Left: left, Right: right,
-	}
+	return setkernel.NewSetTreeBinary(operation, left, right)
 }
 
-// SetTreePlan is a lowering-supplied parenthesized tree in topological order.
-// Every child must precede its parent, Root must be the final node, and every
-// earlier node must have exactly one parent. Strict depth-first postorder is
-// accepted but is not required: independent subtrees may be interleaved before
-// their parents. The single-parent rule prevents DAG aliasing and makes
-// immediate intermediate release safe.
-type SetTreePlan struct {
-	Nodes []SetTreeNode
-	Root  int
-}
-
-// SetTreeSource is a synchronous, stable, read-only leaf relation. The source
-// may be reused as soon as its Leaf callback returns because Run immediately
-// materializes an owned ordinal spool.
+// SetTreeSource is a synchronous, stable, read-only leaf relation.
 type SetTreeSource interface {
 	Rows() int
 	Columns() int
 	Cell(row, column int) Cell
 }
 
-// SetTreeProgram resolves lowering-owned leaf identifiers. The cancellation
-// flag is the same cooperative signal used by the tree and binary kernels.
+// SetTreeProgram resolves lowering-owned leaf identifiers.
 type SetTreeProgram interface {
 	Leaf(source int, cancel *CancelFlag) (SetTreeSource, error)
 }
 
-// setTreeFrameProgram is the prepared-statement boundary. Unlike SetTreeProgram,
-// it materializes each leaf directly into the executor's destination spool so
-// a child SQL Result is copied once, released immediately, and charged to the
-// caller's existing statement frame. consumeSetTreeResult runs while the root
-// spool is still live; runInFrame releases it before returning.
 type setTreeFrameProgram interface {
 	materializeSetTreeLeaf(
 		source, columns int,
@@ -155,9 +88,7 @@ type setTreeFrameProgram interface {
 	consumeSetTreeResult(result SetTreeResult, cancel *CancelFlag) error
 }
 
-// SetTreeOptions are total physical limits for one execution. Zero selects a
-// finite default and minus one disables one limit. Values below minus one are
-// invalid, and at least one limit must remain finite.
+// SetTreeOptions configures physical limits for one execution.
 type SetTreeOptions struct {
 	MaxRows  int64
 	MaxBytes int64
@@ -166,168 +97,356 @@ type SetTreeOptions struct {
 	Cancel   *CancelFlag
 }
 
-type setTreeOptions struct {
-	maxRows  int64
-	maxBytes int64
-	maxDepth int
-	maxNodes int
-	cancel   *CancelFlag
+// SetTreeResult is the root ordinal relation borrowing executor-owned storage.
+type SetTreeResult struct {
+	inner    setkernel.SetTreeResult
+	relation *relationSpool
 }
 
-func normalizeSetTreeOptions(options SetTreeOptions) (setTreeOptions, error) {
-	rows, err := normalizeBudgetLimit("set-expression", "MaxRows", options.MaxRows, DefaultSetTreeRows, ErrSetTreeConfig)
+func (r SetTreeResult) Rows() int              { return r.inner.Rows() }
+func (r SetTreeResult) Columns() int           { return r.inner.Columns() }
+func (r SetTreeResult) Cell(row, col int) Cell { return fromQCell(r.inner.Cell(row, col)) }
+func (r SetTreeResult) Missing(row, col int) bool {
+	return r.inner.Missing(row, col)
+}
+
+var _ SetTreeSource = SetTreeResult{}
+
+type setTreeSourceAdapter struct {
+	src SetTreeSource
+}
+
+func (a *setTreeSourceAdapter) Rows() int    { return a.src.Rows() }
+func (a *setTreeSourceAdapter) Columns() int { return a.src.Columns() }
+func (a *setTreeSourceAdapter) Cell(row, column int) qcell.Cell {
+	return toQCell(a.src.Cell(row, column))
+}
+
+type setTreeProgramAdapter struct {
+	prog    SetTreeProgram
+	qCancel *CancelFlag
+	src     setTreeSourceAdapter
+}
+
+func (a *setTreeProgramAdapter) Leaf(source int, _ *qcell.CancelFlag) (setkernel.SetTreeSource, error) {
+	if a.prog == nil {
+		return nil, ErrSetTreeProgram
+	}
+	src, err := a.prog.Leaf(source, a.qCancel)
 	if err != nil {
-		return setTreeOptions{}, err
+		return nil, err
 	}
-	bytes, err := normalizeBudgetLimit("set-expression", "MaxBytes", options.MaxBytes, DefaultSetTreeBytes, ErrSetTreeConfig)
+	if src == nil {
+		return nil, nil
+	}
+	a.src.src = src
+	return &a.src, nil
+}
+
+type setTreeSpoolSource struct {
+	spool *relationSpool
+}
+
+func (s *setTreeSpoolSource) Rows() int    { return s.spool.rowCount() }
+func (s *setTreeSpoolSource) Columns() int { return s.spool.columnCount() }
+func (s *setTreeSpoolSource) Cell(row, column int) qcell.Cell {
+	return toQCell(s.spool.cellAtOrNull(row, column))
+}
+
+type setTreeFrameAdapter struct {
+	plan    SetTreePlan
+	prog    setTreeFrameProgram
+	frame   *statementFrame
+	qCancel *CancelFlag
+	spool   relationSpool
+	charge  int64
+	src     setTreeSpoolSource
+	cols    map[int]int
+}
+
+func (a *setTreeFrameAdapter) Leaf(source int, _ *qcell.CancelFlag) (setkernel.SetTreeSource, error) {
+	a.releaseCurrent()
+	columns := a.cols[source]
+	_, charge, err := a.prog.materializeSetTreeLeaf(source, columns, &a.spool, a.frame, a.qCancel)
 	if err != nil {
-		return setTreeOptions{}, err
+		a.spool.reset()
+		return nil, err
 	}
-	depth, err := normalizeBudgetLimit("set-expression", "MaxDepth", options.MaxDepth, DefaultSetTreeDepth, ErrSetTreeConfig)
+	a.charge = charge
+	a.src.spool = &a.spool
+	return &a.src, nil
+}
+
+func (a *setTreeFrameAdapter) releaseCurrent() {
+	if a.charge != 0 {
+		a.frame.intermediate.release(a.charge)
+		a.charge = 0
+	}
+	a.spool.reset()
+}
+
+// SetTreeExecutor evaluates SQL set-expression trees using
+// github.com/thesyncim/vibedb-ext/setkernel.
+type SetTreeExecutor struct {
+	inner        setkernel.SetTreeExecutor
+	active       atomic.Bool
+	qCancel      qcell.CancelFlag
+	progAdapter  setTreeProgramAdapter
+	frameAdapter setTreeFrameAdapter
+	resultSpool  relationSpool
+	framePeak    int64
+}
+
+type setFrameByteBudgetError struct {
+	inner error
+	bytes int64
+	limit int64
+}
+
+func (e *setFrameByteBudgetError) Error() string {
+	return fmt.Sprintf("query: set-expression needs %d bytes, exceeding the statement intermediate limit of %d: %v", e.bytes, e.limit, e.inner)
+}
+
+func (e *setFrameByteBudgetError) Unwrap() []error {
+	return []error{ErrIntermediateBudget, e.inner}
+}
+
+func mapSetTreeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, qcell.ErrCanceled) {
+		return ErrCanceled
+	}
+	return err
+}
+
+func (e *SetTreeExecutor) Run(
+	plan SetTreePlan,
+	program SetTreeProgram,
+	options SetTreeOptions,
+) (SetTreeResult, error) {
+	if e == nil {
+		return SetTreeResult{}, ErrSetTreeConfig
+	}
+	if !e.active.CompareAndSwap(false, true) {
+		return SetTreeResult{}, ErrSetTreeInUse
+	}
+	defer e.active.Store(false)
+	if err := options.Cancel.err(); err != nil {
+		return SetTreeResult{}, err
+	}
+	var qc *qcell.CancelFlag
+	if options.Cancel != nil {
+		e.qCancel = qcell.CancelFlag{}
+		if options.Cancel.Canceled() {
+			e.qCancel.Cancel()
+		}
+		qc = &e.qCancel
+	}
+	var prog setkernel.SetTreeProgram
+	if program != nil {
+		e.progAdapter.prog = program
+		e.progAdapter.qCancel = options.Cancel
+		prog = &e.progAdapter
+	}
+	e.framePeak = 0
+	res, err := e.inner.Run(plan, prog, setkernel.SetTreeOptions{
+		MaxRows:  options.MaxRows,
+		MaxBytes: options.MaxBytes,
+		MaxDepth: options.MaxDepth,
+		MaxNodes: options.MaxNodes,
+		Cancel:   qc,
+	})
+	e.progAdapter.prog = nil
+	e.progAdapter.qCancel = nil
+	e.progAdapter.src.src = nil
 	if err != nil {
-		return setTreeOptions{}, err
+		return SetTreeResult{}, mapSetTreeErr(err)
 	}
-	nodes, err := normalizeBudgetLimit("set-expression", "MaxNodes", options.MaxNodes, DefaultSetTreeNodes, ErrSetTreeConfig)
+	return SetTreeResult{inner: res}, nil
+}
+
+func (e *SetTreeExecutor) runInFrame(
+	plan SetTreePlan,
+	program setTreeFrameProgram,
+	options SetTreeOptions,
+	frame *statementFrame,
+) error {
+	if e == nil {
+		return ErrSetTreeConfig
+	}
+	if !e.active.CompareAndSwap(false, true) {
+		return ErrSetTreeInUse
+	}
+	defer e.active.Store(false)
+	if err := options.Cancel.err(); err != nil {
+		return err
+	}
+	if frame == nil {
+		return ErrSetTreeConfig
+	}
+	var qc *qcell.CancelFlag
+	if options.Cancel != nil {
+		e.qCancel = qcell.CancelFlag{}
+		if options.Cancel.Canceled() {
+			e.qCancel.Cancel()
+		}
+		qc = &e.qCancel
+	}
+	fa := &e.frameAdapter
+	fa.plan = plan
+	fa.prog = program
+	fa.frame = frame
+	fa.qCancel = options.Cancel
+	if fa.cols == nil {
+		fa.cols = make(map[int]int, len(plan.Nodes))
+	} else {
+		clear(fa.cols)
+	}
+	for _, n := range plan.Nodes {
+		if n.Kind == SetTreeLeafNode {
+			fa.cols[n.Source] = n.Columns
+		}
+	}
+	priorUsed := frame.intermediate.used
+	maxBytes := options.MaxBytes
+	if rem := frame.intermediate.remaining(); rem >= 0 {
+		if maxBytes < 0 || rem < maxBytes {
+			maxBytes = rem
+		}
+	}
+	e.framePeak = 0
+	res, err := e.inner.Run(plan, fa, setkernel.SetTreeOptions{
+		MaxRows:  options.MaxRows,
+		MaxBytes: maxBytes,
+		MaxDepth: options.MaxDepth,
+		MaxNodes: options.MaxNodes,
+		Cancel:   qc,
+	})
+	fa.releaseCurrent()
+	fa.prog = nil
+	fa.frame = nil
+	fa.qCancel = nil
+	fa.src.spool = nil
 	if err != nil {
-		return setTreeOptions{}, err
+		err = mapSetTreeErr(err)
+		var bErr *SetTreeByteBudgetError
+		if errors.As(err, &bErr) && frame.intermediate.limit >= 0 {
+			return &setFrameByteBudgetError{
+				inner: err,
+				bytes: saturatedBytes(priorUsed, bErr.Bytes),
+				limit: frame.intermediate.limit,
+			}
+		}
+		return err
 	}
-	if rows < 0 && bytes < 0 && depth < 0 && nodes < 0 {
-		return setTreeOptions{}, fmt.Errorf("query: set-expression execution must retain a finite limit: %w", ErrSetTreeConfig)
+	rows := res.Rows()
+	cols := res.Columns()
+	var payload int64
+	for c := range cols {
+		for r := range rows {
+			if err := options.Cancel.checkpoint(r); err != nil {
+				return err
+			}
+			payload += int64(resultCellPayloadBytes(fromQCell(res.Cell(r, c))))
+		}
 	}
-	return setTreeOptions{maxRows: rows, maxBytes: bytes, maxDepth: depth, maxNodes: nodes, cancel: options.Cancel}, nil
-}
-
-// SetTreeArityError identifies the node whose positional widths disagree.
-type SetTreeArityError struct {
-	Node  int
-	Left  int
-	Right int
-}
-
-func (e *SetTreeArityError) Error() string {
-	return fmt.Sprintf("query: set-expression node %d has ordinal widths %d and %d: %v", e.Node, e.Left, e.Right, ErrSetTreeArity)
-}
-
-func (e *SetTreeArityError) Unwrap() error { return ErrSetTreeArity }
-
-// SetTreeRowBudgetError reports cumulative rows through the rejecting node.
-type SetTreeRowBudgetError struct {
-	Node  int
-	Rows  int64
-	Limit int64
-}
-
-func (e *SetTreeRowBudgetError) Error() string {
-	return fmt.Sprintf("query: set-expression needs %d total rows through node %d, exceeding %d: %v", e.Rows, e.Node, e.Limit, ErrSetTreeRows)
-}
-
-func (e *SetTreeRowBudgetError) Unwrap() error { return ErrSetTreeRows }
-
-// SetTreeByteBudgetError reports the peak resource reservation that failed.
-type SetTreeByteBudgetError struct {
-	Resource string
-	Bytes    int64
-	Limit    int64
-	cause    error
-}
-
-func (e *SetTreeByteBudgetError) Error() string {
-	return fmt.Sprintf("query: set-expression %s needs %d bytes, exceeding %d: %v", e.Resource, e.Bytes, e.Limit, ErrSetTreeBytes)
-}
-
-func (e *SetTreeByteBudgetError) Unwrap() []error { return []error{ErrSetTreeBytes, e.cause} }
-
-// SetTreeDepthError reports the first node exceeding the configured depth.
-type SetTreeDepthError struct {
-	Node  int
-	Depth int
-	Limit int
-}
-
-func (e *SetTreeDepthError) Error() string {
-	return fmt.Sprintf("query: set-expression node %d reaches depth %d, exceeding %d: %v", e.Node, e.Depth, e.Limit, ErrSetTreeDepth)
-}
-
-func (e *SetTreeDepthError) Unwrap() error { return ErrSetTreeDepth }
-
-// SetTreeNodeBudgetError reports the complete supplied node count.
-type SetTreeNodeBudgetError struct {
-	Nodes int
-	Limit int
-}
-
-func (e *SetTreeNodeBudgetError) Error() string {
-	return fmt.Sprintf("query: set-expression has %d nodes, exceeding %d: %v", e.Nodes, e.Limit, ErrSetTreeNodes)
-}
-
-func (e *SetTreeNodeBudgetError) Unwrap() error { return ErrSetTreeNodes }
-
-func setTreeControlRetainedBytes(nodes, slots int) int64 {
-	if nodes < 0 || slots < 0 {
-		return math.MaxInt64
+	charge := relationSpoolRetainedBytes(rows, cols, payload)
+	e.framePeak = saturatedBytes(priorUsed, max(e.inner.PeakBytes(), charge))
+	if charge > 0 {
+		if err := frame.intermediate.reserve("set-expression result", charge); err != nil {
+			return err
+		}
+		defer frame.intermediate.release(charge)
 	}
-	perNode := int64(3*wordBytes + 1)
-	perSlot := int64(reflect.TypeFor[setTreeSlot]().Size()) + int64(wordBytes)
-	return saturatedBytes(
-		saturatedProduct(int64(nodes), perNode),
-		saturatedProduct(int64(slots), perSlot),
-	)
-}
-
-func (e *SetTreeExecutor) observeBytes(bytes int64) {
-	if bytes > e.peakBytes {
-		e.peakBytes = bytes
+	if err := e.resultSpool.begin(rows, cols, payload); err != nil {
+		e.resultSpool.reset()
+		return err
 	}
+	defer e.resultSpool.reset()
+	for c := range cols {
+		for r := range rows {
+			sc, ownErr := e.resultSpool.ownCell(fromQCell(res.Cell(r, c)), options.Cancel)
+			if ownErr != nil {
+				return ownErr
+			}
+			e.resultSpool.columns[c].cells[r] = sc
+		}
+	}
+	return program.consumeSetTreeResult(SetTreeResult{inner: res, relation: &e.resultSpool}, options.Cancel)
 }
 
-// PeakBytes returns the exact maximum logical bytes simultaneously admitted by
-// the most recent successful Run. It includes tree-control vectors, live
-// leaf/root spools, and the existing binary kernel's admitted output and
-// workspace. Failed runs clear the value with every other unpublished result.
 func (e *SetTreeExecutor) PeakBytes() int64 {
 	if e == nil {
 		return 0
 	}
-	return e.peakBytes
+	if e.framePeak != 0 {
+		return e.framePeak
+	}
+	return e.inner.PeakBytes()
 }
 
-// Release drops all retained tree, leaf, and binary-node high-water storage.
-// It must not race Run.
 func (e *SetTreeExecutor) Release() {
 	if e == nil {
 		return
 	}
-	e.resetRun(&e.frame)
-	for slot := range e.slots {
-		e.slots[slot].release()
+	e.inner.Release()
+	e.frameAdapter.spool.release()
+	e.frameAdapter.cols = nil
+	e.resultSpool.release()
+	e.framePeak = 0
+	e.progAdapter = setTreeProgramAdapter{}
+	e.frameAdapter = setTreeFrameAdapter{}
+}
+
+func validateSetTreePlan(plan SetTreePlan) error {
+	n := len(plan.Nodes)
+	if n == 0 || plan.Root != n-1 {
+		return fmt.Errorf("query: invalid set-expression root %d for %d nodes: %w", plan.Root, n, ErrSetTreePlan)
 	}
-	e.slots = nil
-	e.free = nil
-	e.nodeSlots = nil
-	e.arities = nil
-	e.depths = nil
-	e.parents = nil
-	e.options = setTreeOptions{}
-	e.frame = statementFrame{}
-	e.peakBytes = 0
+	arities := make([]int, n)
+	parents := make([]int, n)
+	for i, node := range plan.Nodes {
+		switch node.Kind {
+		case SetTreeLeafNode:
+			if node.Source < 0 || node.Columns <= 0 {
+				return fmt.Errorf("query: invalid set-expression leaf %d: %w", i, ErrSetTreePlan)
+			}
+			arities[i] = node.Columns
+		case SetTreeBinaryNode:
+			if node.Operation > SetTreeExceptDistinct {
+				return fmt.Errorf("query: set-expression operation %d cannot be lowered: %w", node.Operation, ErrSetTreePlan)
+			}
+			if node.Left < 0 || node.Left >= i || node.Right < 0 || node.Right >= i || node.Left == node.Right {
+				return fmt.Errorf("query: invalid set-expression child edge at node %d: %w", i, ErrSetTreePlan)
+			}
+			parents[node.Left]++
+			parents[node.Right]++
+			if parents[node.Left] > 1 || parents[node.Right] > 1 {
+				return fmt.Errorf("query: shared set-expression node at %d: %w", i, ErrSetTreePlan)
+			}
+			if arities[node.Left] != arities[node.Right] {
+				return &SetTreeArityError{Node: i, Left: arities[node.Left], Right: arities[node.Right]}
+			}
+			arities[i] = arities[node.Left]
+		default:
+			return fmt.Errorf("query: unknown set-expression node kind %d at %d: %w", node.Kind, i, ErrSetTreePlan)
+		}
+	}
+	for i := 0; i < n-1; i++ {
+		if parents[i] != 1 {
+			return fmt.Errorf("query: disconnected set-expression node %d: %w", i, ErrSetTreePlan)
+		}
+	}
+	return nil
 }
 
-// SetTreeResult is the root ordinal relation. It borrows executor-owned storage
-// until the next Run or Release.
-type SetTreeResult struct{ relation *relationSpool }
+func setTreeOperationValid(op SetTreeOperation) bool { return op <= SetTreeExceptDistinct }
 
-// Rows returns root cardinality.
-func (r SetTreeResult) Rows() int { return r.relation.rowCount() }
-
-// Columns returns root ordinal width.
-func (r SetTreeResult) Columns() int { return r.relation.columnCount() }
-
-// Cell returns a root cell or SQL NULL for an invalid ordinal.
-func (r SetTreeResult) Cell(row, column int) Cell { return r.relation.cellAtOrNull(row, column) }
-
-// Missing reports whether an output NULL retains the missing-path marker.
-func (r SetTreeResult) Missing(row, column int) bool {
-	return r.relation.missingAtOrFalse(row, column)
+func setTreeOperationPrecedence(op SetTreeOperation) uint8 {
+	if op == SetTreeIntersectAll || op == SetTreeIntersectDistinct {
+		return 2
+	}
+	return 1
 }
-
-var _ SetTreeSource = SetTreeResult{}

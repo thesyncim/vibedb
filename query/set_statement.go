@@ -103,16 +103,7 @@ func prepareSetStatementDescriptor(plan SetTreePlan, leaves []setStatementLeaf, 
 	}
 	d.driving = first.Table()
 
-	validator := SetTreeExecutor{options: setTreeOptions{maxRows: -1, maxBytes: -1, maxDepth: -1, maxNodes: -1}}
-	maxSlots, err := validator.preflightPlan(d.plan)
-	if err == nil {
-		err = validator.preparePlanStorage(len(d.plan.Nodes), maxSlots)
-	}
-	if err == nil {
-		err = validator.validatePlan(d.plan)
-	}
-	validator.Release()
-	if err != nil {
+	if err := validateSetTreePlan(d.plan); err != nil {
 		return nil, err
 	}
 

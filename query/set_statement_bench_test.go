@@ -110,10 +110,8 @@ func TestSetStatementWarmExecutionAllocationsAndEagerRelease(t *testing.T) {
 				c.runtime.execs[leaf].Result.resultBytesUsed)
 		}
 	}
-	for slot := range c.runtime.tree.slots {
-		if c.runtime.tree.slots[slot].active {
-			t.Fatalf("set-tree slot %d remained active after publication", slot)
-		}
+	if c.runtime.tree.active.Load() {
+		t.Fatal("set-tree executor remained active after publication")
 	}
 
 	// The ordinary prepared path has no descriptor lookup, runtime pointer, or

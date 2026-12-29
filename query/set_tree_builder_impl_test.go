@@ -56,14 +56,14 @@ func (b *SetTreeBuilder) BuildChain(
 			continue
 		}
 		operation := operations[index]
-		if !operation.valid() {
+		if !setTreeOperationValid(operation) {
 			return SetTreePlan{}, fmt.Errorf(
 				"query: set chain operator %d has mode %d: %w",
 				index, operation, ErrSetTreePlan,
 			)
 		}
 		for len(b.operators) != 0 &&
-			b.operators[len(b.operators)-1].precedence() >= operation.precedence() {
+			setTreeOperationPrecedence(b.operators[len(b.operators)-1]) >= setTreeOperationPrecedence(operation) {
 			b.appendOperatorToken()
 		}
 		b.operators = append(b.operators, operation)
