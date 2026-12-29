@@ -217,6 +217,9 @@ func (p *Parser) parseQualifiedRoutineName(what string) (schema, name string, po
 	return schema, name, pos, nil
 }
 
+// MaxProcedureParams matches PostgreSQL's 100-argument limit for procedures.
+const MaxProcedureParams = 100
+
 func (p *Parser) parseCreateFunction(orReplace bool) error {
 	procedure := tokenTextEqual(p.tok, "PROCEDURE")
 	p.createFunc = CreateFunctionStmt{
@@ -238,7 +241,11 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	var params []FunctionParam
 	if p.tok.kind != tokRParen {
 		for {
-			if len(params) >= 8 {
+			if procedure {
+				if len(params) >= MaxProcedureParams {
+					return p.errHere("CREATE PROCEDURE supports at most 100 arguments")
+				}
+			} else if len(params) >= 8 {
 				return p.errHere("CREATE FUNCTION supports at most 8 arguments")
 			}
 			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
@@ -771,8 +778,8 @@ func (p *Parser) parseCall(dst *Statement) error {
 	}
 	if p.tok.kind != tokRParen {
 		for {
-			if len(c.Args) >= 8 {
-				return p.featureNotSupportedHere("procedures support at most eight arguments")
+			if len(c.Args) >= MaxProcedureParams {
+				return p.featureNotSupportedHere("procedures support at most 100 arguments")
 			}
 			var arg Operand
 			if p.atKeyword(kwNull) {

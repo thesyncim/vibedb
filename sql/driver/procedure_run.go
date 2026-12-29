@@ -43,19 +43,25 @@ const (
 // the storage that its invocations reuse.
 type ProcedureRun[S interface{ Close() error }] struct {
 	ProcedureCursors
-	Host     ProcedureHost[S]
-	Def      *Procedure
-	call     *ast.CallStmt
-	literals []any
-	inputs   [8]any
-	steps    []S
-	bound    []any
-	dynamic  *dynamicStep[S]
+	Host      ProcedureHost[S]
+	Def       *Procedure
+	call      *ast.CallStmt
+	literals  []any
+	inputsBuf [8]any
+	inputs    []any
+	steps     []S
+	bound     []any
+	dynamic   *dynamicStep[S]
 }
 
 // Prepare prepares every static statement of def through the host.
 func (r *ProcedureRun[S]) Prepare(ctx context.Context, host ProcedureHost[S], def *Procedure, call *ast.CallStmt) error {
 	*r = ProcedureRun[S]{Host: host, Def: def, call: call, literals: def.prepareInputs(call)}
+	if n := len(def.spec.Params); n <= len(r.inputsBuf) {
+		r.inputs = r.inputsBuf[:n]
+	} else {
+		r.inputs = make([]any, n)
+	}
 	if len(def.sql) != 0 {
 		r.steps = make([]S, len(def.sql))
 	}
@@ -102,15 +108,15 @@ func (r *ProcedureRun[S]) Close() error {
 
 // Bind converts the arguments of one invocation.
 func (r *ProcedureRun[S]) Bind(args []any) error {
-	return r.Def.bindCall(r.call, args, &r.inputs, r.literals)
+	return r.Def.bindCall(r.call, args, r.inputs, r.literals)
 }
 
 // Execute runs the bound invocation atomically and releases its arguments. A
 // session without a transaction gets one of its own.
 func (r *ProcedureRun[S]) Execute(ctx context.Context, implicit bool, out *query.Exec) error {
-	defer clear(r.inputs[:])
+	defer clear(r.inputs)
 	if len(r.steps) == 0 {
-		return r.Def.runBlock(ctx, &r.inputs, nil, nil, out)
+		return r.Def.runBlock(ctx, r.inputs, nil, nil, out)
 	}
 	if r.Def.IsBlock() {
 		defer r.ResetCursors()
@@ -125,7 +131,7 @@ func (r *ProcedureRun[S]) Execute(ctx context.Context, implicit bool, out *query
 		return err
 	}
 	if r.Def.IsBlock() {
-		err = r.Def.runBlock(ctx, &r.inputs, r, &r.ProcedureCursors, out)
+		err = r.Def.runBlock(ctx, r.inputs, r, &r.ProcedureCursors, out)
 	} else {
 		for i := range r.steps {
 			if err = r.RunStep(ctx, i); err != nil {
@@ -181,12 +187,12 @@ func (r *ProcedureRun[S]) ExecMutation(ctx context.Context, index int, locals []
 			r.dynamic = new(dynamicStep[S])
 		}
 		d := r.dynamic
-		if err := d.bind(ctx, r.Host, r.Def, index, locals, r.inputs[:]); err != nil {
+		if err := d.bind(ctx, r.Host, r.Def, index, locals, r.inputs); err != nil {
 			return err
 		}
 		return d.finish(r.run(ctx, index, d.step, d.args, locals), r.Host.ReusePlans())
 	}
-	bound, err := bindProcedureSlots(q.order, locals, r.inputs[:], r.bound)
+	bound, err := bindProcedureSlots(q.order, locals, r.inputs, r.bound)
 	if err != nil {
 		return err
 	}

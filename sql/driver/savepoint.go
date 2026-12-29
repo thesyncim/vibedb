@@ -231,6 +231,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		if t.conn != nil && t.conn.temps != nil {
 			_ = t.conn.temps.rollbackToSavepoint(name)
 		}
+		if t.conn != nil {
+			t.conn.syncTriggerFuncRefs()
+		}
 		return nil
 	}
 	if err := t.restoreMark(index); err != nil {
@@ -238,6 +241,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	}
 	if t.conn != nil && t.conn.temps != nil {
 		_ = t.conn.temps.rollbackToSavepoint(name)
+	}
+	if t.conn != nil {
+		t.conn.syncTriggerFuncRefs()
 	}
 	return nil
 }

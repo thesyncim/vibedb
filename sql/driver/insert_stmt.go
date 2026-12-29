@@ -101,6 +101,11 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 	if f.documents != nil {
 		*f.documents = (*f.documents)[:0]
 	}
+	if p := f.rows.triggerPlan; p != nil {
+		prev := p.ctx
+		p.ctx = ctx
+		defer func() { p.ctx = prev }()
+	}
 	total := len(f.insert.Rows) + len(w.selected)
 	for range total {
 		if w.cancels {
@@ -158,6 +163,11 @@ func (w *insertWork) Apply(ctx context.Context, in *tableaccess.Changes, from in
 	}
 	if f.documents != nil {
 		*f.documents = (*f.documents)[:0]
+	}
+	if p := f.rows.triggerPlan; p != nil {
+		prev := p.ctx
+		p.ctx = ctx
+		defer func() { p.ctx = prev }()
 	}
 	for i := from; i < in.Len(); i++ {
 		if w.cancels {
@@ -274,6 +284,9 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 	w := &work.insert
 	v := w.begin(ctx, c.clusterBinding(m.tableName), insertBatchRows)
 	v.rows.begin(len(tree.Rows), meta, state.schema, tree.Overriding, c.exprEnv(), m.limits.MaxDocumentBytes, &state.validationTape)
+	if m.triggers.beforeDynamic {
+		v.rows.triggerPlan, _ = m.triggers.Engine.(*localTriggerPlan)
+	}
 	v.statement, v.insert, v.args = m.statement, tree, args
 	v.primary, v.primaries, v.maxKeyBytes = state.primary, state.incarnation.primaries, m.limits.MaxKeyBytes
 	v.rawValidated = c.argsRawValidated
@@ -472,6 +485,9 @@ func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args
 	c.flatInsertBuf = c.flatInsertBuf[:0]
 	v := w.begin(ctx, nil, insertBatchRows)
 	v.rows.begin(len(tree.Rows)+len(selected), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape)
+	if triggers != nil && triggers.beforeDynamic {
+		v.rows.triggerPlan, _ = triggers.Engine.(*localTriggerPlan)
+	}
 	v.statement, v.insert, v.args = s.mutation, tree, args
 	v.primary, v.primaries, v.maxKeyBytes = t.primary, t.primaries, limits.MaxKeyBytes
 	v.rawValidated = c.argsRawValidated

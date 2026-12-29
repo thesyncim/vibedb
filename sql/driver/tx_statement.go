@@ -381,7 +381,7 @@ func (t *tx) execMutationOver(
 	// when row selection, constraint checking or a later action fails. The
 	// outermost statement owns the undo boundary for its whole trigger tree.
 	beforeStatement, afterStatement, after := triggers.beforeStatement, triggers.afterStatement, triggers.afterRows
-	if beforeStatement {
+	if beforeStatement || triggers.beforeDynamic {
 		if t.conn.triggerDepth == 0 {
 			if err := t.savepoint(triggerMark); err != nil {
 				return nil, err

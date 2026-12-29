@@ -32,8 +32,9 @@ type InsertRows struct {
 	// tape and image are reused across rows. An engine that copies each row
 	// into storage lends its own; image nil gives every row its own trigger
 	// output, for callers that keep the rows.
-	tape  *[]vibejson.IndexEntry
-	image *[]byte
+	tape        *[]vibejson.IndexEntry
+	image       *[]byte
+	triggerPlan *localTriggerPlan
 	// canonical holds the statement's rows that Prepare brought into canonical
 	// form, one after another.
 	canonical []byte
@@ -158,10 +159,16 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 		if err = rejectGeneratedColumnValues(doc, r.meta); err != nil {
 			return nil, err
 		}
+		var txBuf [1]TriggerTransaction
+		var tx []TriggerTransaction
+		if r.triggerPlan != nil {
+			txBuf[0] = r.triggerPlan
+			tx = txBuf[:]
+		}
 		if r.image == nil {
-			doc, err = rewriteTriggerImagesInto(nil, r.meta, doc, nil, sqlast.TriggerInsert, r.maxBytes)
+			doc, err = rewriteTriggerImagesInto(nil, r.meta, doc, nil, sqlast.TriggerInsert, r.maxBytes, tx...)
 		} else {
-			doc, err = rewriteTriggerImageReusing(r.image, r.meta, doc, nil, sqlast.TriggerInsert, r.maxBytes)
+			doc, err = rewriteTriggerImageReusing(r.image, r.meta, doc, nil, sqlast.TriggerInsert, r.maxBytes, tx...)
 		}
 		if err != nil {
 			r.refused = true

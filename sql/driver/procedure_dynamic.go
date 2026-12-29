@@ -21,6 +21,7 @@ type dynamicStep[S interface{ Close() error }] struct {
 	source string
 	index  int
 	order  []int
+	ddl    bool
 }
 
 func (d *dynamicStep[S]) Close() error {
@@ -36,12 +37,24 @@ func (d *dynamicStep[S]) Close() error {
 // with table-level authorization always reprepare under the current identity.
 func (d *dynamicStep[S]) finish(err error, reuse bool) error {
 	clear(d.args)
-	if !reuse || err != nil || len(d.source) > 64<<10 || len(d.order) > 1024 {
+	if !reuse || d.ddl || err != nil || len(d.source) > 64<<10 || len(d.order) > 1024 {
 		if closeErr := d.Close(); closeErr != nil {
 			return errors.Join(err, closeErr)
 		}
 	}
 	return err
+}
+
+func isDynamicDDL(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindCreateTable, ast.KindDropTable, ast.KindAlterTable,
+		ast.KindCreateIndex, ast.KindDropIndex,
+		ast.KindCreateView, ast.KindDropView,
+		ast.KindCreateSequence, ast.KindAlterSequence, ast.KindDropSequence,
+		ast.KindTruncate:
+		return true
+	}
+	return false
 }
 
 // bind verifies a single statement before allowing the caller's ordinary
@@ -91,7 +104,9 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		}
 		into := p.block.IntoTargets(index)
 		write := tree.Kind == ast.KindInsert || tree.Kind == ast.KindUpdate || tree.Kind == ast.KindDelete
-		if tree.Explain || write && into.Cursor != 0 || !write && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0 || into.Cursor != 0) || tree.Params() != len(order) {
+		_, singleNode := any(host).(*procedureCall)
+		ddl := singleNode && isDynamicDDL(tree.Kind) && into.Count == 0 && into.Cursor == 0
+		if tree.Explain || write && into.Cursor != 0 || !write && !ddl && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0 || into.Cursor != 0) || tree.Params() != len(order) {
 			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
 		}
 		for i, n := range order {
@@ -101,7 +116,7 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		if err != nil {
 			return err
 		}
-		*d = dynamicStep[S]{source: source, index: index, step: step, order: order, args: make([]any, len(order))}
+		*d = dynamicStep[S]{source: source, index: index, step: step, order: order, args: make([]any, len(order)), ddl: ddl}
 	}
 	_, err := bindProcedureSlots(d.order, locals, inputs, d.args)
 	if err != nil {

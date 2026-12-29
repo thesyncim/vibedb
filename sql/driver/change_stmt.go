@@ -67,6 +67,9 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		if err := c.beginUpdateRows(&w.rows, statement, args, state.incarnation, state.schema, &state.validationTape, limits); err != nil {
 			return nil, err
 		}
+		if m.triggers.beforeDynamic {
+			w.rows.triggerPlan, _ = m.triggers.Engine.(*localTriggerPlan)
+		}
 		w.update.Table = &w.rows
 		source, rules = &w.update, &w.update
 	} else {
@@ -75,6 +78,9 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		}
 		if m.actionMeta != nil {
 			w.removals = rowRemovals{meta: m.actionMeta, maxBytes: limits.MaxDocumentBytes}
+			if m.triggers.beforeDynamic {
+				w.removals.triggerPlan, _ = m.triggers.Engine.(*localTriggerPlan)
+			}
 			rules = &w.removals
 		}
 	}

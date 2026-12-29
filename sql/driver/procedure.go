@@ -39,23 +39,86 @@ type Procedure struct {
 
 type procedureSnap struct {
 	index      bytemap.Table[uint32]
+	byName     bytemap.Table[uint64] // (start << 32) | count
 	procs      []Procedure
 	generation uint64
+}
+
+// procedureSignature returns the canonical overload key for a procedure's
+// input and INOUT argument types. OUT-only parameters do not participate in
+// procedure identity.
+func procedureSignature(name string, params []sqlfunc.ParamSpec) string {
+	var b strings.Builder
+	b.WriteString(name)
+	b.WriteByte('(')
+	wrote := false
+	for _, p := range params {
+		if p.Mode == "OUT" {
+			continue
+		}
+		if wrote {
+			b.WriteByte(',')
+		}
+		b.WriteString(p.Type)
+		wrote = true
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func procedureDropSignature(name string, types []string) string {
+	var b strings.Builder
+	b.WriteString(name)
+	b.WriteByte('(')
+	for i, t := range types {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t)
+	}
+	b.WriteByte(')')
+	return b.String()
 }
 
 func buildProcedureSnap(procs []Procedure, generation uint64) *procedureSnap {
 	if len(procs) == 0 {
 		return &procedureSnap{generation: generation}
 	}
+	slices.SortFunc(procs, func(a, b Procedure) int {
+		if c := strings.Compare(a.spec.Name, b.spec.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(procedureSignature(a.spec.Name, a.spec.Params), procedureSignature(b.spec.Name, b.spec.Params))
+	})
 	snap := &procedureSnap{
 		procs:      procs,
 		generation: generation,
 	}
 	snap.index.Reserve(len(procs))
-	for i := range procs {
-		snap.index.PutString(procs[i].spec.Name, uint32(i))
+	snap.byName.Reserve(len(procs))
+	for i := 0; i < len(procs); {
+		name := procs[i].spec.Name
+		start := i
+		for i < len(procs) && procs[i].spec.Name == name {
+			snap.index.PutString(procedureSignature(name, procs[i].spec.Params), uint32(i))
+			i++
+		}
+		snap.byName.PutString(name, (uint64(start)<<32)|uint64(i-start))
 	}
 	return snap
+}
+
+func (s *procedureSnap) overloads(name string) []Procedure {
+	if s == nil || s.byName.Len() == 0 {
+		return nil
+	}
+	packed, ok := s.byName.GetString(name)
+	if !ok {
+		return nil
+	}
+	start := int(packed >> 32)
+	count := int(uint32(packed))
+	return s.procs[start : start+count]
 }
 
 type procedureCatalog struct {
@@ -64,17 +127,22 @@ type procedureCatalog struct {
 	mu         sync.Mutex
 }
 
-func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
+func (r *procedureCatalog) lookupByName(name string) ([]Procedure, uint64, bool) {
 	if snap := r.snap.Load(); snap != nil {
-		if snap.index.Len() == 0 {
-			return nil, snap.generation, true
-		}
-		if idx, ok := snap.index.GetString(name); ok {
-			return &snap.procs[idx], snap.generation, true
-		}
-		return nil, snap.generation, true
+		return snap.overloads(name), snap.generation, true
 	}
 	return nil, 0, false
+}
+
+func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
+	overloads, gen, loaded := r.lookupByName(name)
+	if !loaded {
+		return nil, 0, false
+	}
+	if len(overloads) == 1 {
+		return &overloads[0], gen, true
+	}
+	return nil, gen, true
 }
 
 // ImageProcedures holds validated definitions at the checkpoint boundary.
@@ -83,6 +151,7 @@ type ImageProcedures map[string]sqlfunc.FuncSpec
 type procedureFile struct {
 	Version    int
 	Procedures ImageProcedures
+	Overloads  []sqlfunc.FuncSpec `json:"overloads,omitempty"`
 }
 
 func (c *conn) procedureRegistry() (*procedureCatalog, string) {
@@ -102,7 +171,7 @@ func ProcedureName(schema, name string) (string, error) {
 
 // CompileProcedure validates the body and resolves parameter ordinals.
 func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
-	if spec.Name == "" || len(spec.Params) > 8 || spec.ReturnType != "void" {
+	if spec.Name == "" || len(spec.Params) > ast.MaxProcedureParams || spec.ReturnType != "void" {
 		return nil, errors.New("invalid procedure definition")
 	}
 	for i, x := range spec.Params {
@@ -218,7 +287,8 @@ func (r *procedureCatalog) load(path string) error {
 			if doc.Version != 1 || doc.Procedures == nil {
 				return errors.New("invalid procedure catalog")
 			}
-			procs = make([]Procedure, 0, len(doc.Procedures))
+			procs = make([]Procedure, 0, len(doc.Procedures)+len(doc.Overloads))
+			seen := make(map[string]struct{}, len(doc.Procedures)+len(doc.Overloads))
 			for name, spec := range doc.Procedures {
 				if name != spec.Name {
 					return errors.New("invalid procedure catalog key")
@@ -227,6 +297,23 @@ func (r *procedureCatalog) load(path string) error {
 				if e != nil {
 					return e
 				}
+				sig := procedureSignature(p.spec.Name, p.spec.Params)
+				if _, dup := seen[sig]; dup {
+					return errors.New("duplicate procedure signature in catalog")
+				}
+				seen[sig] = struct{}{}
+				procs = append(procs, *p)
+			}
+			for _, spec := range doc.Overloads {
+				p, e := CompileProcedure(spec)
+				if e != nil {
+					return e
+				}
+				sig := procedureSignature(p.spec.Name, p.spec.Params)
+				if _, dup := seen[sig]; dup {
+					return errors.New("duplicate procedure signature in catalog")
+				}
+				seen[sig] = struct{}{}
 				procs = append(procs, *p)
 			}
 		}
@@ -238,13 +325,25 @@ func (r *procedureCatalog) load(path string) error {
 func newImageProcedures(procs []Procedure) ImageProcedures {
 	definitions := make(ImageProcedures, len(procs))
 	for i := range procs {
-		definitions[procs[i].spec.Name] = procs[i].spec
+		if _, exists := definitions[procs[i].spec.Name]; !exists {
+			definitions[procs[i].spec.Name] = procs[i].spec
+		}
 	}
 	return definitions
 }
 
 func marshalProcedures(procs []Procedure) ([]byte, error) {
-	return json.Marshal(procedureFile{Version: 1, Procedures: newImageProcedures(procs)})
+	definitions := make(ImageProcedures, len(procs))
+	var overloads []sqlfunc.FuncSpec
+	for i := range procs {
+		spec := procs[i].spec
+		if _, exists := definitions[spec.Name]; !exists {
+			definitions[spec.Name] = spec
+		} else {
+			overloads = append(overloads, spec)
+		}
+	}
+	return json.Marshal(procedureFile{Version: 1, Procedures: definitions, Overloads: overloads})
 }
 
 func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver.Result, error) {
@@ -279,9 +378,32 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 	var old *sqlfunc.FuncSpec
 	oldIdx := -1
 	if cur != nil {
-		if idx, ok := cur.index.GetString(name); ok {
-			oldIdx = int(idx)
-			old = &cur.procs[oldIdx].spec
+		if tree.Kind == ast.KindCreateProcedure {
+			var params []sqlfunc.ParamSpec
+			for _, param := range tree.CreateFunction.Params {
+				params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
+			}
+			sig := procedureSignature(name, params)
+			if idx, ok := cur.index.GetString(sig); ok {
+				oldIdx = int(idx)
+				old = &cur.procs[oldIdx].spec
+			}
+		} else if tree.DropFunction.HasArity {
+			sig := procedureDropSignature(name, tree.DropFunction.Types)
+			if idx, ok := cur.index.GetString(sig); ok {
+				oldIdx = int(idx)
+				old = &cur.procs[oldIdx].spec
+			}
+		} else {
+			matches := cur.overloads(name)
+			if len(matches) > 1 {
+				return nil, &wasmFuncError{"42725", "procedure name " + name + " is not unique"}
+			}
+			if len(matches) == 1 {
+				packed, _ := cur.byName.GetString(name)
+				oldIdx = int(packed >> 32)
+				old = &cur.procs[oldIdx].spec
+			}
 		}
 	}
 	compiled, changed, err := applyProcedureDDL(tree, name, old)
@@ -336,28 +458,31 @@ type procedureCall struct {
 	conn       *conn
 	catalog    *procedureCatalog
 	generation uint64
+	overloaded bool
 }
 
 func (s *stmt) prepareCall(ctx context.Context) error {
 	// Do not lock or resolve a filesystem path on a warmed CALL.
-	if old := s.funcDDL.call; old != nil && old.generation == old.catalog.generation.Load() {
+	if old := s.funcDDL.call; old != nil && !old.overloaded && old.generation == old.catalog.generation.Load() {
 		return nil
 	}
+	return s.prepareCallForArgs(ctx, nil)
+}
+
+func (s *stmt) prepareCallForArgs(ctx context.Context, args []any) error {
 	call := s.tree.Call
 	name, err := ProcedureName(call.Schema, call.Name)
 	if err != nil {
 		return err
 	}
 	r, path := s.conn.procedureRegistry()
-	def, generation, loaded := r.lookup(name)
+	overloads, generation, loaded := r.lookupByName(name)
 	if !loaded {
 		r.mu.Lock()
 		err = r.load(path)
 		if err == nil {
 			if snap := r.snap.Load(); snap != nil {
-				if idx, ok := snap.index.GetString(name); ok {
-					def = &snap.procs[idx]
-				}
+				overloads = snap.overloads(name)
 				generation = snap.generation
 			}
 		}
@@ -366,19 +491,38 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 			return err
 		}
 	}
-	if def == nil || len(def.spec.Params) != len(call.Args) {
+	if len(overloads) == 0 {
 		return missingProcedure(name)
 	}
+	var def *Procedure
+	overloaded := len(overloads) > 1
+	if !overloaded {
+		if len(overloads[0].spec.Params) != len(call.Args) {
+			return missingProcedure(name)
+		}
+		def = &overloads[0]
+	} else {
+		var deferred bool
+		def, deferred, err = resolveProcedureOverload(name, overloads, call.Args, args)
+		if err != nil {
+			return err
+		}
+		if deferred {
+			// Bound parameters will disambiguate the overload at execution time.
+			return nil
+		}
+	}
 	if old := s.funcDDL.call; old != nil {
-		if !slices.Equal(old.Def.spec.Params, def.spec.Params) {
+		if !overloaded && !old.overloaded && !slices.Equal(old.Def.spec.Params, def.spec.Params) {
 			return &wasmFuncError{"0A000", "cached CALL signature changed"}
 		}
 		if old.Def == def {
 			old.generation = generation
+			old.overloaded = overloaded
 			return nil
 		}
 	}
-	plan := &procedureCall{conn: s.conn, catalog: r, generation: generation}
+	plan := &procedureCall{conn: s.conn, catalog: r, generation: generation, overloaded: overloaded}
 	if err := plan.Prepare(ctx, plan, def, call); err != nil {
 		return err
 	}
@@ -387,6 +531,182 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 	}
 	s.funcDDL.call = plan
 	return nil
+}
+
+func resolveProcedureOverload(name string, overloads []Procedure, ops []ast.Operand, args []any) (*Procedure, bool, error) {
+	bestIdx := -1
+	bestScore := -1
+	tied := false
+	anyDeferred := false
+	for i := range overloads {
+		params := overloads[i].spec.Params
+		if len(params) != len(ops) {
+			continue
+		}
+		score := 0
+		matched := true
+		for j, op := range ops {
+			if params[j].Mode == "OUT" {
+				continue
+			}
+			sc, def := scoreProcedureArg(op, params[j].Type, args)
+			if sc == 0 {
+				matched = false
+				break
+			}
+			if def {
+				anyDeferred = true
+			}
+			score += sc
+		}
+		if !matched {
+			continue
+		}
+		if score > bestScore {
+			bestIdx = i
+			bestScore = score
+			tied = false
+		} else if score == bestScore {
+			tied = true
+		}
+	}
+	if bestIdx < 0 {
+		return nil, false, missingProcedure(name)
+	}
+	if tied {
+		if args == nil && anyDeferred {
+			return nil, true, nil
+		}
+		return nil, false, &wasmFuncError{"42725", "procedure " + name + " is not unique"}
+	}
+	return &overloads[bestIdx], false, nil
+}
+
+func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
+	var v any
+	switch op.Kind {
+	case ast.OperandNull:
+		return 1, false
+	case ast.OperandBool:
+		if typ == "BOOLEAN" {
+			return 3, false
+		}
+		return 0, false
+	case ast.OperandString:
+		if typ == "TEXT" || typ == "REFCURSOR" {
+			return 3, false
+		}
+		return 0, false
+	case ast.OperandNumber:
+		if strings.ContainsAny(op.Text, ".eE") {
+			switch typ {
+			case "DOUBLE":
+				return 3, false
+			case "REAL":
+				return 2, false
+			}
+			return 0, false
+		}
+		if n, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
+			return scoreProcedureInt(n, typ), false
+		}
+		switch typ {
+		case "DOUBLE":
+			return 3, false
+		case "REAL":
+			return 2, false
+		}
+		return 0, false
+	case ast.OperandParam:
+		if args == nil {
+			return 1, true
+		}
+		if uint(op.Ordinal) >= uint(len(args)) {
+			return 0, false
+		}
+		v = args[op.Ordinal]
+	default:
+		return 0, false
+	}
+	if v == nil {
+		return 1, false
+	}
+	switch x := v.(type) {
+	case *query.Number:
+		if x == nil {
+			return 1, false
+		}
+		v = string(*x)
+	case query.Number:
+		v = string(x)
+	case *string:
+		if x == nil {
+			return 1, false
+		}
+		v = *x
+	case *bool:
+		if x == nil {
+			return 1, false
+		}
+		v = *x
+	case *int64:
+		if x == nil {
+			return 1, false
+		}
+		v = *x
+	case *float64:
+		if x == nil {
+			return 1, false
+		}
+		v = *x
+	case *[]byte:
+		if x == nil {
+			return 1, false
+		}
+		v = string(*x)
+	case []byte:
+		v = string(x)
+	}
+	switch x := v.(type) {
+	case bool:
+		if typ == "BOOLEAN" {
+			return 3, false
+		}
+	case string:
+		if typ == "TEXT" || typ == "REFCURSOR" {
+			return 3, false
+		}
+	case int:
+		return scoreProcedureInt(int64(x), typ), false
+	case int64:
+		return scoreProcedureInt(x, typ), false
+	case float64:
+		switch typ {
+		case "DOUBLE":
+			return 3, false
+		case "REAL":
+			return 2, false
+		}
+	}
+	return 0, false
+}
+
+func scoreProcedureInt(n int64, typ string) int {
+	inInt32 := n >= math.MinInt32 && n <= math.MaxInt32
+	switch typ {
+	case "INTEGER":
+		if inInt32 {
+			return 3
+		}
+	case "BIGINT":
+		if inInt32 {
+			return 2
+		}
+		return 3
+	case "DOUBLE", "REAL":
+		return 1
+	}
+	return 0
 }
 
 func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
@@ -495,7 +815,11 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 }
 
 func (s *stmt) execCall(ctx context.Context, args []any, out *query.Exec) (driver.Result, error) {
-	if err := s.prepareCall(ctx); err != nil {
+	if s.funcDDL.call == nil || s.funcDDL.call.overloaded {
+		if err := s.prepareCallForArgs(ctx, args); err != nil {
+			return nil, err
+		}
+	} else if err := s.prepareCall(ctx); err != nil {
 		return nil, err
 	}
 	call, c := s.funcDDL.call, s.conn
@@ -700,8 +1024,14 @@ func (p *Procedure) prepareInputs(call *ast.CallStmt) []any {
 }
 
 // bindCall converts the arguments and takes the literals prepared once.
-func (p *Procedure) bindCall(call *ast.CallStmt, args []any, values *[8]any, literals []any) error {
-	if call == nil || len(call.Args) != len(p.spec.Params) {
+func (p *Procedure) bindCall(call *ast.CallStmt, args []any, values []any, literals []any) error {
+	if call == nil {
+		if len(p.spec.Params) == 0 && len(args) == 0 {
+			return nil
+		}
+		return missingProcedure(p.spec.Name)
+	}
+	if len(call.Args) != len(p.spec.Params) {
 		return missingProcedure(p.spec.Name)
 	}
 	if len(args) != call.Params {
@@ -731,7 +1061,7 @@ func (p *Procedure) IsBlock() bool { return p.block != nil }
 // runBlock evaluates the procedure after entering the caller's transaction. It
 // also captures any output row before the VM frame is released. The executor
 // and its cursors are absent when the body has no statements.
-func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor, cursors *ProcedureCursors, out *query.Exec) error {
+func (p *Procedure) runBlock(ctx context.Context, values []any, executor sqlfunc.MutationExecutor, cursors *ProcedureCursors, out *query.Exec) error {
 	// Detach the frame for the duration of this invocation. Nested calls
 	// must never reuse the outer frame while its locals are live.
 	var sc *sqlFuncScratch
@@ -747,7 +1077,13 @@ func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfu
 		defer sqlFuncScratchPool.Put(sc)
 	}
 	buf := sc.extBuf[:0]
-	var inputs [8]sqlfunc.Value
+	var inputsBuf [8]sqlfunc.Value
+	var inputs []sqlfunc.Value
+	if n := len(p.spec.Params); n <= len(inputsBuf) {
+		inputs = inputsBuf[:n]
+	} else {
+		inputs = make([]sqlfunc.Value, n)
+	}
 	for i, v := range values[:len(p.spec.Params)] {
 		switch x := v.(type) {
 		case int64:
@@ -767,16 +1103,16 @@ func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfu
 	if cap(buf) <= 64<<10 {
 		sc.extBuf = buf[:0]
 	}
-	if err := p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor); err != nil {
+	if err := p.block.EvalProcedure(ctx, inputs, sc.eval, executor); err != nil {
 		return err
 	}
 	if cursors != nil && len(p.outputs) > 0 {
-		if err := p.exportPortals(cursors, inputs[:]); err != nil {
+		if err := p.exportPortals(cursors, inputs); err != nil {
 			return err
 		}
 	}
 	if out != nil && len(p.outputs) > 0 {
-		return p.captureOutputs(out, inputs[:], buf, sc)
+		return p.captureOutputs(out, inputs, buf, sc)
 	}
 	return nil
 }

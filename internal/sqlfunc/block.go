@@ -22,10 +22,25 @@ func (e *blockError) SQLState() string { return e.state }
 // CompileBlock compiles an already decoded DO body. Do not unwrap it as a
 // second SQL literal or register the transient program under a function name.
 func CompileBlock(body string, reg *Registry) (*CompiledFunc, error) {
-	fn, err := compileNormalized(FuncSpec{
+	return CompileBlockWithDML(body, reg, nil)
+}
+
+// CompileBlockWithDML compiles an anonymous DO body with optional DML support
+// via add. When add is nil, only scalar PL/pgSQL statements are permitted.
+func CompileBlockWithDML(body string, reg *Registry, add func(string, []int) error) (*CompiledFunc, error) {
+	spec := FuncSpec{
 		Name: "inline_code_block", Schema: "pg_catalog", Language: "plpgsql",
 		ReturnType: "void", Body: body,
-	})
+	}
+	var (
+		fn  *CompiledFunc
+		err error
+	)
+	if add == nil {
+		fn, err = compileNormalized(spec)
+	} else {
+		fn, err = compileProgram(spec, add)
+	}
 	if err != nil {
 		var classified *blockError
 		if errors.Is(err, ErrUnsupportedBlock) || errors.As(err, &classified) {
@@ -57,6 +72,10 @@ func (fn *CompiledFunc) EvalBlockArgs(ctx context.Context, args []Value, scratch
 	if err == nil {
 		return nil
 	}
+	return mapBlockError(err)
+}
+
+func mapBlockError(err error) error {
 	switch {
 	case errors.Is(err, ErrDivisionByZero):
 		return &blockError{"22012", err}

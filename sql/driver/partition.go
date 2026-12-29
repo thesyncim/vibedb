@@ -13,6 +13,100 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+// partitionError attaches an explicit PostgreSQL SQLSTATE code while keeping
+// errors.Is matching the underlying driver/query/store sentinel error.
+type partitionError struct {
+	code  string
+	cause error
+	msg   string
+}
+
+func (e *partitionError) Error() string    { return e.msg }
+func (e *partitionError) SQLState() string { return e.code }
+func (e *partitionError) Unwrap() error    { return e.cause }
+
+func newPartitionError(code string, cause error, format string, args ...any) error {
+	return &partitionError{
+		code:  code,
+		cause: cause,
+		msg:   fmt.Sprintf(format, args...),
+	}
+}
+
+func canonicalAttachSQLType(sqlType string) string {
+	var fold foldBuffer
+	s := fold.upper(strings.TrimSpace(sqlType))
+	switch s {
+	case "INT", "INT4", "INTEGER":
+		return "INTEGER"
+	case "INT8", "BIGINT":
+		return "BIGINT"
+	case "INT2", "SMALLINT":
+		return "SMALLINT"
+	case "BOOL", "BOOLEAN":
+		return "BOOLEAN"
+	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8":
+		return "DOUBLE PRECISION"
+	case "REAL", "FLOAT4", "FLOAT":
+		return "REAL"
+	case "JSON", "JSONB":
+		return "JSONB"
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+		return "TIMESTAMP"
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return "TIMESTAMPTZ"
+	case "VARCHAR", "CHARACTER VARYING", "TEXT":
+		return "TEXT"
+	case "CHAR", "CHARACTER":
+		return "CHARACTER"
+	case "DECIMAL", "NUMERIC":
+		return "NUMERIC"
+	default:
+		return s
+	}
+}
+
+func extractDocPartitionKey(doc []byte, pm *tablePartitionMeta, keyScratch *[]byte) (keyNum int64, keyStr string, isNum bool, err error) {
+	colName := strings.TrimPrefix(pm.KeyColumn, "/")
+	root, ok, perr := parseObjectForRewrite(doc, "partition key")
+	if perr != nil || !ok {
+		return 0, "", false, newPartitionError("23514", ErrCheckViolation,
+			"vibedb: partition key column %q cannot be extracted from row", colName)
+	}
+	found, rawVal, ferr := objectHasTopLevelKey(root, colName, keyScratch)
+	if ferr != nil || !found || len(rawVal) == 0 || string(rawVal) == "null" {
+		return 0, "", false, newPartitionError("23514", ErrCheckViolation,
+			"vibedb: partition key column %q cannot be NULL", colName)
+	}
+	if rawVal[0] == '"' {
+		unquoted, uerr := strconv.Unquote(string(rawVal))
+		if uerr != nil {
+			return 0, "", false, newPartitionError("23514", ErrCheckViolation,
+				"vibedb: invalid string partition key value for column %q", colName)
+		}
+		keyNum, keyStr, isNum, err = parsePartitionBoundKey(pm.KeyType, unquoted, false)
+		if err != nil {
+			return 0, "", false, newPartitionError("23514", ErrCheckViolation, "%s", err.Error())
+		}
+		return keyNum, keyStr, isNum, nil
+	}
+	if rawVal[0] == '-' || (rawVal[0] >= '0' && rawVal[0] <= '9') {
+		rawNum := string(rawVal)
+		keyNum, keyStr, isNum, err = parsePartitionBoundKey(pm.KeyType, rawNum, true)
+		if err != nil {
+			if f, ferr := strconv.ParseFloat(rawNum, 64); ferr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= math.MinInt64 && f <= math.MaxInt64 {
+				keyNum, keyStr, isNum, err = parsePartitionBoundKey(pm.KeyType, strconv.FormatInt(int64(f), 10), true)
+			}
+			if err != nil {
+				return 0, "", false, newPartitionError("23514", ErrCheckViolation, "%s", err.Error())
+			}
+		}
+		return keyNum, keyStr, isNum, nil
+	}
+	return 0, "", false, newPartitionError("23514", ErrCheckViolation,
+		"vibedb: unsupported partition key value for column %q", colName)
+}
+
 // tablePartitionMeta is persisted in tableMeta for both partitioned parent
 // tables (KeyColumn != "") and attached child partition tables (Parent != "").
 // Non-partitioned tables leave tableMeta.Partitioning == nil so hot OLTP paths

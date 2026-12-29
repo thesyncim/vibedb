@@ -10,8 +10,9 @@ import (
 // TriggerVM uses the bounded procedure VM for programs with locals and loops.
 // Image fields occupy named frame slots. Values are never spliced into SQL.
 type TriggerVM struct {
-	Program *CompiledFunc
-	Inserts []TriggerInsert
+	Program    *CompiledFunc
+	Inserts    []TriggerInsert
+	HasDynamic bool
 }
 
 type TriggerInsert struct {
@@ -143,9 +144,22 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	}
 	src.WriteString("END;")
 	spec.Body = src.String()
+	hasExec := hasTriggerExecute(body)
 	code, err := compileProgram(spec, func(text string, order []int) error {
+		if text == "" {
+			tr.VM.HasDynamic = true
+			tr.Steps = append(tr.Steps, TriggerStep{Action: &Trigger{}})
+			tr.VM.Inserts = append(tr.VM.Inserts, TriggerInsert{Text: "", Order: order})
+			return nil
+		}
 		q := triggerParser{lexer: lexer{src: text}}
 		q.advance()
+		if hasExec && (q.tok.isKeyword("UPDATE") || q.tok.isKeyword("DELETE")) {
+			tr.VM.HasDynamic = true
+			tr.Steps = append(tr.Steps, TriggerStep{Action: &Trigger{}})
+			tr.VM.Inserts = append(tr.VM.Inserts, TriggerInsert{Text: text, Order: order})
+			return nil
+		}
 		q.require("INSERT", "INTO")
 		target := q.identifier()
 		if q.err != nil || target == "" || result != "" || q.tok.kind != tokLParen {
@@ -200,5 +214,18 @@ func hasTriggerHandler(body string) bool {
 			return true
 		}
 		prev = t.isKeyword("EXCEPTION")
+	}
+}
+
+func hasTriggerExecute(body string) bool {
+	l := lexer{src: body}
+	for {
+		t, err := l.next()
+		if err != nil || t.kind == tokEOF {
+			return false
+		}
+		if t.isKeyword("EXECUTE") {
+			return true
+		}
 	}
 }

@@ -665,7 +665,7 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 				}
 			}
 			if len(postimages) > 0 {
-				if err := validateUniquePostimages(ctx, t.meta.Indexes, snap, postimages, affected); err != nil {
+				if err := validateUniqueIndexesWithSnapshot(ctx, t, t.collection.MaxKeyBytes(), t.meta.Indexes, snap, postimages, affected); err != nil {
 					return err
 				}
 			}

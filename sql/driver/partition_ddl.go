@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -263,7 +264,11 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 		return fmt.Errorf("vibedb: cannot attach partitioned table %q as a child partition", childName)
 	}
 	if child.meta.PrimaryKey != parent.meta.PrimaryKey || !slices.Equal(child.meta.PrimaryKeys, parent.meta.PrimaryKeys) {
-		return fmt.Errorf("vibedb: partition %q primary key does not match parent %q", childName, parentName)
+		return newPartitionError("42P16", ErrInvalidTableDefinition,
+			"vibedb: partition %q primary key does not match parent %q", childName, parentName)
+	}
+	if err := validateAttachColumnSchema(parentName, childName, parent.meta, child.meta); err != nil {
+		return err
 	}
 	pm := parent.meta.Partitioning
 	spec := alt.PartitionBound
@@ -284,6 +289,9 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 		if err != nil {
 			return err
 		}
+	}
+	if err := validateAttachPartitionRowsLocked(ctx, parentName, childName, child, pm, desc, spec.Default); err != nil {
+		return err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
@@ -317,6 +325,104 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 	}
 	d.advanceLayoutEpochLocked()
 	return nil
+}
+
+func validateAttachColumnSchema(parentName, childName string, parentMeta, childMeta *tableMeta) error {
+	pSchema := parentMeta.Schema
+	cSchema := childMeta.Schema
+	if (pSchema == nil) != (cSchema == nil) {
+		return newPartitionError("42P16", ErrInvalidTableDefinition,
+			"vibedb: partition %q schema does not match parent %q", childName, parentName)
+	}
+	if pSchema == nil {
+		return nil
+	}
+	childFields := make(map[string]schemaFieldMeta, len(cSchema.Fields))
+	for _, cf := range cSchema.Fields {
+		childFields[cf.Path] = cf
+	}
+	parentSeen := make(map[string]struct{}, len(pSchema.Fields))
+	for _, pf := range pSchema.Fields {
+		parentSeen[pf.Path] = struct{}{}
+		colName := strings.TrimPrefix(pf.Path, "/")
+		cf, ok := childFields[pf.Path]
+		if !ok {
+			return newPartitionError("42P16", ErrInvalidTableDefinition,
+				"vibedb: table %q is missing column %q required by parent %q", childName, colName, parentName)
+		}
+		pType := canonicalAttachSQLType(pf.SQLType)
+		cType := canonicalAttachSQLType(cf.SQLType)
+		if pType != "" || cType != "" {
+			if pType != cType {
+				return newPartitionError("42804", query.ErrScalarType,
+					"vibedb: child table %q has type %s for column %q, expected %s", childName, cf.SQLType, colName, pf.SQLType)
+			}
+		} else {
+			pBase := store.SchemaType(pf.Types) &^ store.SchemaNull
+			cBase := store.SchemaType(cf.Types) &^ store.SchemaNull
+			if pBase != cBase || pf.ExactNumeric != cf.ExactNumeric {
+				return newPartitionError("42804", query.ErrScalarType,
+					"vibedb: child table %q has incompatible type for column %q", childName, colName)
+			}
+		}
+		pNotNull := pf.Required || (pf.Types != 0 && store.SchemaType(pf.Types)&store.SchemaNull == 0)
+		cNotNull := cf.Required || (cf.Types != 0 && store.SchemaType(cf.Types)&store.SchemaNull == 0)
+		if pNotNull && !cNotNull {
+			return newPartitionError("23502", store.ErrSchemaViolation,
+				"vibedb: column %q in child table %q must be marked NOT NULL", colName, childName)
+		}
+	}
+	for _, cf := range cSchema.Fields {
+		if _, ok := parentSeen[cf.Path]; !ok {
+			colName := strings.TrimPrefix(cf.Path, "/")
+			return newPartitionError("42P16", ErrInvalidTableDefinition,
+				"vibedb: table %q contains column %q not in parent %q", childName, colName, parentName)
+		}
+	}
+	return nil
+}
+
+func validateAttachPartitionRowsLocked(
+	ctx context.Context,
+	parentName, childName string,
+	child *table,
+	pm *tablePartitionMeta,
+	desc childPartitionMeta,
+	isDefault bool,
+) error {
+	if child.collection == nil {
+		return nil
+	}
+	snapshot, err := child.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	var keyScratch []byte
+	return child.rangeSnapshotRaw(snapshot, child.collection.MaxKeyBytes(), func(_, doc []byte) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		kNum, kStr, kIsNum, kerr := extractDocPartitionKey(doc, pm, &keyScratch)
+		if kerr != nil {
+			return newPartitionError("23514", ErrCheckViolation,
+				"vibedb: partition constraint of relation %q is violated by some row: %s", childName, kerr.Error())
+		}
+		if isDefault {
+			if existing, ok := findRangePartitionForKey(pm.Children, kNum, kStr, kIsNum); ok {
+				return newPartitionError("23514", ErrCheckViolation,
+					"vibedb: partition constraint of relation %q is violated by some row: key %q belongs to existing partition %q of %q",
+					childName, kStr, existing, parentName)
+			}
+			return nil
+		}
+		if !childContainsKey(desc, kNum, kStr, kIsNum) {
+			return newPartitionError("23514", ErrCheckViolation,
+				"vibedb: partition constraint of relation %q is violated by some row: key %q is outside partition bound",
+				childName, kStr)
+		}
+		return nil
+	})
 }
 
 func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {

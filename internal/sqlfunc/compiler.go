@@ -36,6 +36,7 @@ type compiler struct {
 	handler      int
 	handlerDepth int
 	protected    int
+	hasDynamic   bool
 	fn           *CompiledFunc
 	addMutation  func(string, []int) error
 	mutations    uint32
@@ -360,6 +361,20 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		b, ok := c.lookupLocal(s.varName)
 		if !ok {
 			return fmt.Errorf("%w: assignment to undeclared variable %q", ErrCompile, s.varName)
+		}
+		if s.fieldName != "" {
+			if b.record == nil {
+				return fmt.Errorf("%w: %q is not a record", ErrCompile, s.varName)
+			}
+			if b.isConst {
+				return fmt.Errorf("%w: cannot assign to CONSTANT variable %q", ErrCompile, s.varName)
+			}
+			if err := c.emitExpr(s.expr); err != nil {
+				return err
+			}
+			f := c.ensureRecordField(b, s.fieldName)
+			c.emit(opRecordStore, f.slot, b.slot)
+			return nil
 		}
 		if b.record != nil {
 			return fmt.Errorf("%w: record requires row assignment", ErrCompile)

@@ -45,7 +45,11 @@ func (s *stmt) outputProcedure() *Procedure {
 // Capture before releasing the VM frame. Append to the scratch suffix only,
 // because input text may still reference its prefix.
 func (p *Procedure) captureOutputs(out *query.Exec, values []sqlfunc.Value, buf []byte, sc *sqlFuncScratch) error {
-	var cells [8]query.Cell
+	var cellsBuf [8]query.Cell
+	cells := cellsBuf[:]
+	if len(p.outputs) > len(cellsBuf) {
+		cells = make([]query.Cell, len(p.outputs))
+	}
 	n := 0
 	for i, param := range p.spec.Params {
 		if param.Mode == "" {

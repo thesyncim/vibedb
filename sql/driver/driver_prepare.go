@@ -422,7 +422,7 @@ func (c *conn) prepareUtilityStmt(ctx context.Context, src string, tree *sqlast.
 		s.rbacAction = tree.Kind.String()
 		return true, nil
 	case sqlast.KindDo:
-		block, err := c.prepareDo(src, tree.Do)
+		block, err := c.prepareDo(ctx, src, tree.Do)
 		if err != nil {
 			return true, err
 		}

@@ -289,6 +289,9 @@ func (p *localTriggerPlan) addTriggerTargets(meta *tableMeta) bool {
 	}
 	checks := meta.compiledConstraintsFor().checks
 	for i, tr := range meta.Triggers {
+		if checks[i].action != nil && checks[i].action.fn.VM != nil && checks[i].action.fn.VM.HasDynamic {
+			return false
+		}
 		if (!tr.After && !tr.Statement) || checks[i].action == nil {
 			continue
 		}
@@ -370,8 +373,8 @@ func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
 
 // rewriteTriggerImageReusing writes the row BEFORE triggers return into
 // scratch. It stays valid until the next call with the same scratch.
-func rewriteTriggerImageReusing(scratch *[]byte, meta *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
-	out, err := rewriteTriggerImagesInto((*scratch)[:0], meta, doc, old, event, maxBytes)
+func rewriteTriggerImageReusing(scratch *[]byte, meta *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int, tx ...TriggerTransaction) ([]byte, error) {
+	out, err := rewriteTriggerImagesInto((*scratch)[:0], meta, doc, old, event, maxBytes, tx...)
 	if err == nil && len(out) > 0 && cap(out) <= 64<<10 && (len(doc) == 0 || &out[0] != &doc[0]) {
 		*scratch = out[:0]
 	}

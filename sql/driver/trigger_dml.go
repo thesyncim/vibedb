@@ -40,7 +40,7 @@ type dmlTriggers struct {
 	owner *stmt
 	meta  *tableMeta
 
-	beforeStatement, afterStatement, afterRows bool
+	beforeStatement, afterStatement, afterRows, beforeDynamic bool
 }
 
 func (owner *stmt) dmlTriggers(meta *tableMeta, event ast.TriggerEvent, upsert bool) dmlTriggers {
@@ -58,12 +58,16 @@ func (owner *stmt) eventTriggers(meta *tableMeta, events ...ast.TriggerEvent) dm
 	// The parent's transition program starts and ends the statement triggers
 	// of a nested transition insert.
 	nested := owner.transitionChild != nil
+	checks := meta.compiledConstraintsFor().checks
 	for _, e := range events {
 		statement := false
 		for i := range meta.Triggers {
 			tr := &meta.Triggers[i]
 			if !tr.matchesEvent(e) {
 				continue
+			}
+			if !tr.After && !tr.Statement && checks[i].action != nil && checks[i].action.fn.VM != nil && checks[i].action.fn.VM.HasDynamic {
+				d.beforeDynamic = true
 			}
 			if tr.Statement && !nested {
 				statement = true
@@ -75,8 +79,8 @@ func (owner *stmt) eventTriggers(meta *tableMeta, events ...ast.TriggerEvent) dm
 		}
 		d.Add(e, statement)
 	}
-	// A table with only BEFORE ROW triggers needs no plan.
-	if d.beforeStatement || d.afterStatement || d.afterRows {
+	// A table with only static BEFORE ROW triggers needs no plan.
+	if d.beforeStatement || d.afterStatement || d.afterRows || d.beforeDynamic {
 		d.Engine = owner.localTriggers()
 	}
 	return d

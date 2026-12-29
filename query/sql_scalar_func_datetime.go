@@ -295,6 +295,66 @@ func parseTimestampForArith(s string) (time.Time, bool, bool) {
 	return time.Time{}, false, false
 }
 
+// intervalRangeError reports component-wise interval overflow (SQLSTATE 22008).
+type intervalRangeError struct{}
+
+func (*intervalRangeError) Error() string    { return "interval out of range" }
+func (*intervalRangeError) SQLState() string { return "22008" }
+func (*intervalRangeError) Unwrap() error    { return ErrScalarNumericRange }
+
+func appendPGIntervalValue(arena *[]byte, iv pginput.Interval) scalar {
+	start := len(*arena)
+	*arena = pginput.AppendInterval(*arena, iv)
+	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}
+}
+
+func evalIntervalBinary(arena *[]byte, leftStr, rightStr string, subtract bool) (scalar, bool, error) {
+	a, err := pginput.ParseInterval(leftStr)
+	if err != nil {
+		return scalar{}, false, nil
+	}
+	b, err := pginput.ParseInterval(rightStr)
+	if err != nil {
+		return scalar{}, false, nil
+	}
+	var months, days int64
+	var micros int64
+	var ok bool
+	if subtract {
+		months = int64(a.Months) - int64(b.Months)
+		days = int64(a.Days) - int64(b.Days)
+		micros, ok = checkedSubInt64(a.Micros, b.Micros)
+	} else {
+		months = int64(a.Months) + int64(b.Months)
+		days = int64(a.Days) + int64(b.Days)
+		micros, ok = checkedAddInt64(a.Micros, b.Micros)
+	}
+	if !ok || months > math.MaxInt32 || months < math.MinInt32 || days > math.MaxInt32 || days < math.MinInt32 {
+		return scalar{}, true, &intervalRangeError{}
+	}
+	return appendPGIntervalValue(arena, pginput.Interval{
+		Months: int32(months),
+		Days:   int32(days),
+		Micros: micros,
+	}), true, nil
+}
+
+func evalIntervalUnary(arena *[]byte, s string, negate bool) (scalar, bool, error) {
+	a, err := pginput.ParseInterval(s)
+	if err != nil {
+		return scalar{}, false, nil
+	}
+	if negate {
+		if a.Months == math.MinInt32 || a.Days == math.MinInt32 || a.Micros == math.MinInt64 {
+			return scalar{}, true, &intervalRangeError{}
+		}
+		a.Months = -a.Months
+		a.Days = -a.Days
+		a.Micros = -a.Micros
+	}
+	return appendPGIntervalValue(arena, a), true, nil
+}
+
 // parsePGInterval reads interval text with PostgreSQL's interval input
 // function. Months and days stay apart from the clock part; years fold into
 // months, as PostgreSQL stores them.

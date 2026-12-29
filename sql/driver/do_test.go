@@ -91,8 +91,6 @@ func TestDoUnsupportedStatements(t *testing.T) {
 	s := NewMemorySession()
 	defer s.Close()
 	for _, q := range []string{
-		"DO $$ BEGIN INSERT INTO items VALUES (1); END $$",
-		"DO $$ BEGIN IF false THEN EXECUTE 'SELECT 1'; END IF; END $$",
 		"DO $$ BEGIN COMMIT; END $$",
 		"DO $$ BEGIN RAISE NOTICE 'hello'; END $$",
 	} {
@@ -102,7 +100,9 @@ func TestDoUnsupportedStatements(t *testing.T) {
 			t.Fatalf("prepare %q: %v", q, err)
 		}
 	}
-	_, err := s.Exec(t.Context(), "DO $$ BEGIN RETURN 2; END $$")
+	_, err := s.Prepare(t.Context(), "DO $$ BEGIN IF false THEN EXECUTE 'SELECT 1'; END IF; END $$")
+	requireExtSQLState(t, err, "0A000")
+	_, err = s.Exec(t.Context(), "DO $$ BEGIN RETURN 2; END $$")
 	requireExtSQLState(t, err, "42804")
 }
 

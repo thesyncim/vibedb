@@ -484,17 +484,32 @@ func validateTransactionUniqueStatement(
 	if state.truncated {
 		snap = nil
 	}
+	return validateUniqueIndexesWithSnapshot(
+		ctx, state.incarnation, state.limits.MaxKeyBytes, state.uniqueIndexes, snap, postimages, affected,
+	)
+}
+
+func validateUniqueIndexesWithSnapshot(
+	ctx context.Context,
+	tbl *table,
+	maxKeyBytes int,
+	indexes []indexMeta,
+	snap *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+) error {
 	if snap == nil {
-		return validateUniquePostimages(
-			ctx, state.uniqueIndexes, nil, postimages, affected,
-		)
+		return validateUniquePostimages(ctx, indexes, nil, postimages, affectedKeys)
 	}
 	// Partition unique indexes into those physically present in snap and those
-	// staged by transactional CREATE UNIQUE INDEX (not yet built in snap).
+	// not built in snap (columnar tables and transactional CREATE UNIQUE INDEX).
 	var infoBuf [8]store.IndexInfo
 	snapInfos := snap.AppendIndexes(infoBuf[:0])
-	hasStagedOnly := false
-	for _, idx := range state.uniqueIndexes {
+	hasUnbacked := false
+	for _, idx := range indexes {
+		if !idx.Unique {
+			continue
+		}
 		found := false
 		for _, info := range snapInfos {
 			if info.Name == idx.Name {
@@ -503,20 +518,23 @@ func validateTransactionUniqueStatement(
 			}
 		}
 		if !found {
-			hasStagedOnly = true
+			hasUnbacked = true
 			break
 		}
 	}
-	if !hasStagedOnly {
-		return validateUniquePostimages(ctx, state.uniqueIndexes, snap, postimages, affected)
+	if !hasUnbacked {
+		return validateUniquePostimages(ctx, indexes, snap, postimages, affectedKeys)
 	}
-	var backedBuf, stagedBuf [8]indexMeta
-	var backed, stagedOnly []indexMeta
-	if len(state.uniqueIndexes) <= len(backedBuf) {
+	var backedBuf, unbackedBuf [8]indexMeta
+	var backed, unbacked []indexMeta
+	if len(indexes) <= len(backedBuf) {
 		backed = backedBuf[:0]
-		stagedOnly = stagedBuf[:0]
+		unbacked = unbackedBuf[:0]
 	}
-	for _, idx := range state.uniqueIndexes {
+	for _, idx := range indexes {
+		if !idx.Unique {
+			continue
+		}
 		found := false
 		for _, info := range snapInfos {
 			if info.Name == idx.Name {
@@ -527,16 +545,16 @@ func validateTransactionUniqueStatement(
 		if found {
 			backed = append(backed, idx)
 		} else {
-			stagedOnly = append(stagedOnly, idx)
+			unbacked = append(unbacked, idx)
 		}
 	}
 	if len(backed) > 0 {
-		if err := validateUniquePostimages(ctx, backed, snap, postimages, affected); err != nil {
+		if err := validateUniquePostimages(ctx, backed, snap, postimages, affectedKeys); err != nil {
 			return err
 		}
 	}
-	if len(stagedOnly) > 0 {
-		if err := validateStagedUniqueIndexesAgainstSnapshot(ctx, state, stagedOnly, snap, postimages, affected); err != nil {
+	if len(unbacked) > 0 {
+		if err := validateUnbackedUniqueIndexesAgainstSnapshot(ctx, tbl, maxKeyBytes, unbacked, snap, postimages, affectedKeys); err != nil {
 			return err
 		}
 	}
@@ -546,6 +564,20 @@ func validateTransactionUniqueStatement(
 func validateStagedUniqueIndexesAgainstSnapshot(
 	ctx context.Context,
 	state *txTable,
+	indexes []indexMeta,
+	snap *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+) error {
+	return validateUnbackedUniqueIndexesAgainstSnapshot(
+		ctx, state.incarnation, state.limits.MaxKeyBytes, indexes, snap, postimages, affectedKeys,
+	)
+}
+
+func validateUnbackedUniqueIndexesAgainstSnapshot(
+	ctx context.Context,
+	tbl *table,
+	maxKeyBytes int,
 	indexes []indexMeta,
 	snap *durable.Snapshot,
 	postimages []seedDocument,
@@ -597,7 +629,7 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 		if snap == nil || seen.Len() == 0 {
 			continue
 		}
-		if err := state.incarnation.rangeSnapshotRaw(snap, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+		if err := tbl.rangeSnapshotRaw(snap, maxKeyBytes, func(key, doc []byte) error {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
@@ -657,7 +689,7 @@ func (table *table) validateTransactionUniqueCommit(state *txTable) error {
 		return err
 	}
 	defer snapshot.Close()
-	return validateUniquePostimages(
-		context.Background(), table.meta.Indexes, &snapshot, postimages, affected,
+	return validateUniqueIndexesWithSnapshot(
+		context.Background(), table, table.collection.MaxKeyBytes(), table.meta.Indexes, &snapshot, postimages, affected,
 	)
 }

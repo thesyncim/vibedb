@@ -225,7 +225,7 @@ func ArithmeticType(left, right SQLType) SQLType {
 
 // NegateType is unary minus/plus: the operand's own type.
 func NegateType(operand SQLType) SQLType {
-	if operand.IsNumeric() {
+	if operand.IsNumeric() || operand == SQLTypeInterval {
 		return operand
 	}
 	return SQLTypeUnknown
