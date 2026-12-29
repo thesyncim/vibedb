@@ -24,7 +24,7 @@ checksums.
 | Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, and crash/torn-tail recovery framing |
 | Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
 | Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
-| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JCP1`/`VRL1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
+| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JCP1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
 
 ## Conventions
 
@@ -175,7 +175,6 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `RMB1` | `0x31424d52` | Template-compressed mutation batch | LE; trailing 4 B CRC32C | Live | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) |
 | `VCR1` | `0x31524356` | Vectorized columnar Raft batch | LE; trailing 4 B CRC32C | Live | [`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `JID1` / `JCP1` | `0x3144494a` / `0x3150434a` | Apply-time JSON integer-delta (`1..1024` fields) and column-patch descriptors | LE; enclosing `VDBCMD` | Live | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |
-| `VRL1` | `0x314c5256` | Replicated mutation delta log frame | LE; trailing 4 B CRC32C | Live | [`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go) |
 | `VDBRSM\x00\x00` | `56 44 42 52 53 4d 00 00` | Replicated state header | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go) |
 | `VDBTCTL\x00` .. `VDBTREL\x00` | ASCII 8 B | Hidden transaction state records | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP\x00` / `VDBSCHK\x00` / `VDBSREL\x00` / `VDBSEND\x00` | ASCII 8 B | Snapshot artifact stream (`UCT1`/LZ4 chunks) | LE; domain SHA-256 | Live | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |

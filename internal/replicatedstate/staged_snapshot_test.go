@@ -617,3 +617,26 @@ func TestPreparedStagedSnapshotImageAuditCoversEmptyImage(t *testing.T) {
 		t.Fatalf("partial image audit error = %v", err)
 	}
 }
+
+func TestPrepareStagedCaptureSnapshotEmptyDigest(t *testing.T) {
+	empty := snapshotArtifactEmptyCaptureImageDigest()
+	gen, digest, err := prepareStagedCaptureSnapshot(nil, TransitionCaptureTarget{}, empty)
+	if err != nil || gen != 0 || digest != empty {
+		t.Fatalf("singleton empty = gen:%d digest:%x err:%v", gen, digest, err)
+	}
+	gen, digest, err = prepareStagedCaptureSnapshot(nil, TransitionCaptureTarget{}, [sha256.Size]byte{})
+	if err != nil || gen != 0 || digest != ([sha256.Size]byte{}) {
+		t.Fatalf("bundle empty = gen:%d digest:%x err:%v", gen, digest, err)
+	}
+	var m Machine
+	if err := m.verifySnapshotBaseCapture(SnapshotArtifactManifest{
+		Bundle: true, CaptureImageDigest: digest,
+	}); err != nil {
+		t.Fatalf("verify bundle empty capture digest: %v", err)
+	}
+	if err := m.verifySnapshotBaseCapture(SnapshotArtifactManifest{
+		Bundle: true, CaptureImageDigest: empty,
+	}); !errors.Is(err, ErrSnapshotBase) {
+		t.Fatalf("verify bundle non-zero empty capture digest = %v, want ErrSnapshotBase", err)
+	}
+}

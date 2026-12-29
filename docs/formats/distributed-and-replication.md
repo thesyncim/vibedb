@@ -469,22 +469,6 @@ logical operation rather than a gateway preimage:
   `(colLen u16, valLen u32, UTF-8 colName, rawJSON)`. Duplicate columns are
   rejected.
 
-### `VRL1`: replicated state delta log frame
-
-Implemented in
-[`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go).
-
-| Offset | Bytes | Type | Field / constraint |
-| ---: | ---: | --- | --- |
-| 0 | 4 | `u32` | Magic `"VRL1"` (LE `0x314c5256`) |
-| 4 | 1 | `u8` | Version, must equal `1` |
-| 5 | 1 | `u8` | Flags, must equal `0` |
-| 6 | 2 | `u16` | `entryCount` (`<= 65,535`) |
-| 8 | 4 | `u32` | `bodyBytes` |
-| 12 | 4 | `u32` | `rawBytes` (logical uncompressed key+new bytes) |
-| 16 | `bodyBytes` | entries | `op(u8) | keyLen(u16) | payloadLen(u32) | key | payload` (`1` Insert, `2` Delete, `3` Raw, `4` SpanXOR, `5` ResizeDiff) |
-| `len - 4` | 4 | `u32` | Castagnoli CRC32C over `[0, len - 4)` |
-
 ### `VDBRSM\x00\x00` and hidden transaction state records
 
 Implemented in
@@ -791,7 +775,6 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `VDBCMD` & `VDBCMP` envelopes | [`internal/replication/command.go`](../../internal/replication/command.go), [`command_encode.go`](../../internal/replication/command_encode.go), [`completion.go`](../../internal/replication/completion.go), [`types.go`](../../internal/replication/types.go) |
 | `RMB1` & `VCR1` mutation batch codecs | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go), [`vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `JID1` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |
-| `VRL1` delta log codec | [`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go) (`VRL1Encoder`) |
 | `VDBRSM` & transaction state codecs | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP` artifacts & `UCT1` chunks | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
 | `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go), [`interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go), [`journal.go`](../../internal/distributedtxn/journal.go), [`manifest.go`](../../internal/distributedtxn/manifest.go), [`replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go) |

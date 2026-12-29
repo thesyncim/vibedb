@@ -92,7 +92,7 @@ func PrepareStagedSnapshotBundle(
 	if !systemOK || systemSnapshot == nil {
 		return nil, ErrStagedSnapshot
 	}
-	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&snapshots, capture)
+	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&snapshots, capture, [sha256.Size]byte{})
 	if err != nil {
 		return nil, err
 	}
