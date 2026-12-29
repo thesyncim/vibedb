@@ -71,25 +71,18 @@ func (s *session) drainInlineFrames(data, out []byte) ([]byte, int) {
 	return out, pos
 }
 
-func (rc *reactorConn) bufferUnread(data []byte) {
+func bufferReactorRing(dst **reactorRing, data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	if rc.rxRing == nil {
-		rc.rxRing = new(reactorRing)
+	if *dst == nil {
+		*dst = new(reactorRing)
 	}
-	rc.rxRing.Write(data)
+	(*dst).Write(data)
 }
 
-func (rc *reactorConn) bufferPendingWrite(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	if rc.txRing == nil {
-		rc.txRing = new(reactorRing)
-	}
-	rc.txRing.Write(data)
-}
+func (rc *reactorConn) bufferUnread(data []byte)       { bufferReactorRing(&rc.rxRing, data) }
+func (rc *reactorConn) bufferPendingWrite(data []byte) { bufferReactorRing(&rc.txRing, data) }
 
 func (rc *reactorConn) resetIdleDeadline() {
 	if rc.sess.idleSessionTimeout > 0 {
@@ -529,6 +522,21 @@ func (rc *reactorConn) waitUntil(deadline int64) (until time.Time, expired bool)
 	return until, false
 }
 
+func (rc *reactorConn) waitEAGAIN(deadline int64, b []byte, isWrite bool) (int, error) {
+	until, expired := rc.waitUntil(deadline)
+	if expired {
+		return 0, reactorTimeoutErr{}
+	}
+	w, waitErr := rc.waiter()
+	if waitErr != nil {
+		return 0, waitErr
+	}
+	if isWrite {
+		return w.Write(b, until)
+	}
+	return w.Read(b, until)
+}
+
 func (rc *reactorConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -542,15 +550,7 @@ func (rc *reactorConn) Read(b []byte) (int, error) {
 		}
 		n, err := ignoringInterrupts(unix.Read, rc.fd, b)
 		if err == unix.EAGAIN {
-			until, expired := rc.waitUntil(rc.readDeadlineNS.Load())
-			if expired {
-				return 0, reactorTimeoutErr{}
-			}
-			w, waitErr := rc.waiter()
-			if waitErr != nil {
-				return 0, waitErr
-			}
-			if n, err = w.Read(b, until); err == os.ErrDeadlineExceeded {
+			if n, err = rc.waitEAGAIN(rc.readDeadlineNS.Load(), b, false); err == os.ErrDeadlineExceeded {
 				continue
 			}
 		}
@@ -575,15 +575,7 @@ func (rc *reactorConn) Write(b []byte) (int, error) {
 		}
 		n, err := ignoringInterrupts(unix.Write, rc.fd, b[written:])
 		if err == unix.EAGAIN {
-			until, expired := rc.waitUntil(rc.writeDeadlineNS.Load())
-			if expired {
-				return written, reactorTimeoutErr{}
-			}
-			w, waitErr := rc.waiter()
-			if waitErr != nil {
-				return written, waitErr
-			}
-			if n, err = w.Write(b[written:], until); err == os.ErrDeadlineExceeded {
+			if n, err = rc.waitEAGAIN(rc.writeDeadlineNS.Load(), b[written:], true); err == os.ErrDeadlineExceeded {
 				continue
 			}
 		}

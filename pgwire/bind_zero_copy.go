@@ -60,35 +60,18 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 	dst.stmtLen = uint32(stmtLen)
 	pos += stmtLen + 1
 
-	if n-pos < 2 {
+	paramFmtCount, paramFmtOff, nextPos, ok := parseBindFormats(body, pos, n, false)
+	if !ok {
 		return false
 	}
-	paramFmtCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
-	pos += 2
-	if n-pos < paramFmtCount*2 {
-		return false
-	}
-	dst.paramFmtCount = uint16(paramFmtCount)
-	dst.paramFmtOff = uint32(pos)
-	if paramFmtCount > 0 {
-		fmts := body[pos : pos+paramFmtCount*2]
-		for i := 0; i < len(fmts); i += 2 {
-			if fmts[i] != 0 || fmts[i+1] > formatBinary {
-				return false
-			}
-		}
-		pos += len(fmts)
-	}
+	dst.paramFmtCount, dst.paramFmtOff, pos = paramFmtCount, paramFmtOff, nextPos
 
 	if n-pos < 2 {
 		return false
 	}
 	paramCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
-	if paramCount > pgMaxBindParamSpans {
-		return false
-	}
-	if paramFmtCount != 0 && paramFmtCount != 1 && paramFmtCount != paramCount {
+	if paramCount > pgMaxBindParamSpans || (paramFmtCount != 0 && paramFmtCount != 1 && int(paramFmtCount) != paramCount) {
 		return false
 	}
 	dst.paramCount = uint16(paramCount)
@@ -112,25 +95,30 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 		pos += int(plen)
 	}
 
+	resultFmtCount, resultFmtOff, _, ok := parseBindFormats(body, pos, n, true)
+	if !ok {
+		return false
+	}
+	dst.resultFmtCount, dst.resultFmtOff = resultFmtCount, resultFmtOff
+	return true
+}
+
+func parseBindFormats(body []byte, pos, n int, exact bool) (uint16, uint32, int, bool) {
 	if n-pos < 2 {
-		return false
+		return 0, 0, 0, false
 	}
-	resultFmtCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	count := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
-	if n-pos != resultFmtCount*2 {
-		return false
+	if (exact && n-pos != count*2) || (!exact && n-pos < count*2) {
+		return 0, 0, 0, false
 	}
-	dst.resultFmtCount = uint16(resultFmtCount)
-	dst.resultFmtOff = uint32(pos)
-	if resultFmtCount > 0 {
-		fmts := body[pos : pos+resultFmtCount*2]
-		for i := 0; i < len(fmts); i += 2 {
-			if fmts[i] != 0 || fmts[i+1] > formatBinary {
-				return false
-			}
+	off := uint32(pos)
+	for i := 0; i < count*2; i += 2 {
+		if body[pos+i] != 0 || body[pos+i+1] > formatBinary {
+			return 0, 0, 0, false
 		}
 	}
-	return true
+	return uint16(count), off, pos + count*2, true
 }
 
 func scanNUL(b []byte, from int) int {

@@ -54,14 +54,6 @@ func (p *reactorPoller) queueWrite(fd int) {
 	p.queueEvent(fd, unix.EVFILT_WRITE, unix.EV_ADD|unix.EV_ENABLE)
 }
 
-func (p *reactorPoller) queueDeleteRead(fd int) {
-	p.queueEvent(fd, unix.EVFILT_READ, unix.EV_DELETE)
-}
-
-func (p *reactorPoller) queueDeleteWrite(fd int) {
-	p.queueEvent(fd, unix.EVFILT_WRITE, unix.EV_DELETE)
-}
-
 func (p *reactorPoller) dropPending(fd int) bool {
 	if len(p.changes) == 0 {
 		return false
@@ -146,20 +138,9 @@ func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
 
 func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
 	if p.dropPending(fd) {
-		// An unflushed transition was dropped, so remove whichever filter may
-		// currently be registered in kqueue in a single batched syscall
-		// (ENOENT per entry is benign).
 		dels := [2]unix.Kevent_t{
-			{
-				Ident:  uint64(fd),
-				Filter: unix.EVFILT_READ,
-				Flags:  unix.EV_DELETE,
-			},
-			{
-				Ident:  uint64(fd),
-				Filter: unix.EVFILT_WRITE,
-				Flags:  unix.EV_DELETE,
-			},
+			{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_DELETE},
+			{Ident: uint64(fd), Filter: unix.EVFILT_WRITE, Flags: unix.EV_DELETE},
 		}
 		_, _ = unix.Kevent(p.kq, dels[:], nil, nil)
 		return
@@ -173,11 +154,7 @@ func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
 	default:
 		return
 	}
-	del := [1]unix.Kevent_t{{
-		Ident:  uint64(fd),
-		Filter: filter,
-		Flags:  unix.EV_DELETE,
-	}}
+	del := [1]unix.Kevent_t{{Ident: uint64(fd), Filter: filter, Flags: unix.EV_DELETE}}
 	_, _ = unix.Kevent(p.kq, del[:], nil, nil)
 }
 

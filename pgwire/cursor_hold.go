@@ -122,85 +122,71 @@ func (c *holdCursor) release() {
 	c.retainedBytes = 0
 }
 
-func (s *session) closeAllHoldCursors() {
+func (s *session) pruneHoldCursors(dropSavepoints, resetTable bool, fn func(*holdCursor) (drop, changed bool)) {
 	if s.holdCursors == nil {
-		s.holdCursorSavepoints = nil
+		if dropSavepoints {
+			s.holdCursorSavepoints = nil
+		}
 		return
 	}
 	changed := false
-	s.holdCursors.Iterate(func(_ []byte, c *holdCursor) bool {
-		s.portalBytes -= c.retainedBytes
-		c.release()
-		changed = true
+	s.holdCursors.Iterate(func(key []byte, c *holdCursor) bool {
+		drop, did := fn(c)
+		if drop {
+			s.holdCursors.Delete(key)
+			s.portalBytes -= c.retainedBytes
+			c.release()
+		}
+		changed = changed || drop || did
 		return true
 	})
-	s.holdCursors.Reset()
-	if s.holdCursors.ArenaBytes() > retainedBuffer {
-		s.holdCursors = nil
+	if resetTable {
+		s.holdCursors.Reset()
+		if s.holdCursors.ArenaBytes() > retainedBuffer {
+			s.holdCursors = nil
+		}
 	}
-	s.holdCursorSavepoints = nil
+	if dropSavepoints {
+		s.holdCursorSavepoints = nil
+	}
 	if changed {
 		_ = s.syncConnMem()
 	}
 }
 
+func (s *session) closeAllHoldCursors() {
+	s.pruneHoldCursors(true, true, func(c *holdCursor) (bool, bool) {
+		s.portalBytes -= c.retainedBytes
+		c.release()
+		return false, true
+	})
+}
+
 func (s *session) commitHoldCursors() {
-	if s.holdCursors == nil {
-		s.holdCursorSavepoints = nil
-		return
-	}
-	changed := false
-	s.holdCursors.Iterate(func(key []byte, c *holdCursor) bool {
+	s.pruneHoldCursors(true, false, func(c *holdCursor) (bool, bool) {
 		if !c.hold {
-			s.holdCursors.Delete(key)
-			s.portalBytes -= c.retainedBytes
-			c.release()
-			changed = true
-			return true
+			return true, false
 		}
 		if !c.committed {
 			c.committed = true
-			// Non-scrollable cursors past the end can release buffered rows.
 			if !c.scrollable && c.pos > c.nrows && c.retainedBytes > 0 {
 				s.portalBytes -= c.retainedBytes
 				c.release()
 				c.pos = 1
-				changed = true
+				return false, true
 			}
 		}
-		return true
+		return false, false
 	})
-	s.holdCursorSavepoints = nil
-	if changed {
-		_ = s.syncConnMem()
-	}
 }
 
 func (s *session) rollbackHoldCursors() {
-	if s.holdCursors == nil {
-		s.holdCursorSavepoints = nil
-		return
-	}
-	changed := false
-	s.holdCursors.Iterate(func(key []byte, c *holdCursor) bool {
-		if !c.hold || !c.committed {
-			s.holdCursors.Delete(key)
-			s.portalBytes -= c.retainedBytes
-			c.release()
-			changed = true
-		}
-		return true
+	s.pruneHoldCursors(true, false, func(c *holdCursor) (bool, bool) {
+		return !c.hold || !c.committed, false
 	})
-	s.holdCursorSavepoints = nil
-	if changed {
-		_ = s.syncConnMem()
-	}
 }
 
 func (s *session) recordHoldCursorSavepoint(name string) {
-	if s.holdCursors == nil && len(s.holdCursorSavepoints) == 0 {
-		// Still record the mark if a cursor might be declared inside the savepoint.
-	}
 	s.holdCursorSavepoints = append(s.holdCursorSavepoints, cursorSavepoint{
 		name: name,
 		mark: s.holdCursorSerial,
@@ -221,8 +207,7 @@ func (s *session) rollbackHoldCursorSavepoint(name string) {
 	found := -1
 	for i := len(s.holdCursorSavepoints) - 1; i >= 0; i-- {
 		if s.holdCursorSavepoints[i].name == name {
-			mark = s.holdCursorSavepoints[i].mark
-			found = i
+			mark, found = s.holdCursorSavepoints[i].mark, i
 			break
 		}
 	}
@@ -230,22 +215,9 @@ func (s *session) rollbackHoldCursorSavepoint(name string) {
 		return
 	}
 	s.holdCursorSavepoints = s.holdCursorSavepoints[:found+1]
-	if s.holdCursors == nil {
-		return
-	}
-	changed := false
-	s.holdCursors.Iterate(func(key []byte, c *holdCursor) bool {
-		if c.serial > mark && !c.committed {
-			s.holdCursors.Delete(key)
-			s.portalBytes -= c.retainedBytes
-			c.release()
-			changed = true
-		}
-		return true
+	s.pruneHoldCursors(false, false, func(c *holdCursor) (bool, bool) {
+		return c.serial > mark && !c.committed, false
 	})
-	if changed {
-		_ = s.syncConnMem()
-	}
 }
 
 // --- Parsing ----------------------------------------------------------------
@@ -446,51 +418,47 @@ func parseFetchOrMoveCancelable(src string, isMove bool, check func() error) (*c
 			cmd.dir, cmd.count = cursorDirFirst, 1
 		case eqUpperASCII(w, "LAST"):
 			cmd.dir, cmd.count = cursorDirLast, 1
-		case eqUpperASCII(w, "ABSOLUTE"):
+		case eqUpperASCII(w, "ABSOLUTE"), eqUpperASCII(w, "RELATIVE"):
 			n, ok, err := sc.signedInt64()
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
-				return nil, newError(sqlstateSyntaxError, "ABSOLUTE requires an integer count")
+				return nil, newError(sqlstateSyntaxError, strings.ToUpper(w)+" requires an integer count")
 			}
 			cmd.dir, cmd.count = cursorDirAbsolute, n
-		case eqUpperASCII(w, "RELATIVE"):
-			n, ok, err := sc.signedInt64()
-			if err != nil {
-				return nil, err
+			if eqUpperASCII(w, "RELATIVE") {
+				cmd.dir = cursorDirRelative
 			}
-			if !ok {
-				return nil, newError(sqlstateSyntaxError, "RELATIVE requires an integer count")
-			}
-			cmd.dir, cmd.count = cursorDirRelative, n
 		case eqUpperASCII(w, "ALL"):
 			cmd.dir = cursorDirForwardAll
-		case eqUpperASCII(w, "FORWARD"):
+		case eqUpperASCII(w, "FORWARD"), eqUpperASCII(w, "BACKWARD"):
+			fwd := eqUpperASCII(w, "FORWARD")
 			if eqUpperASCII(sc.peekWord(), "ALL") {
 				sc.word()
-				cmd.dir = cursorDirForwardAll
+				if fwd {
+					cmd.dir = cursorDirForwardAll
+				} else {
+					cmd.dir = cursorDirBackwardAll
+				}
 			} else if sc.peekSignedInt64Start() {
 				n, _, err := sc.signedInt64()
 				if err != nil {
 					return nil, err
 				}
-				cmd.dir, cmd.count = cursorDirForward, n
-			} else {
-				cmd.dir, cmd.count = cursorDirForward, 1
-			}
-		case eqUpperASCII(w, "BACKWARD"):
-			if eqUpperASCII(sc.peekWord(), "ALL") {
-				sc.word()
-				cmd.dir = cursorDirBackwardAll
-			} else if sc.peekSignedInt64Start() {
-				n, _, err := sc.signedInt64()
-				if err != nil {
-					return nil, err
+				cmd.count = n
+				if fwd {
+					cmd.dir = cursorDirForward
+				} else {
+					cmd.dir = cursorDirBackward
 				}
-				cmd.dir, cmd.count = cursorDirBackward, n
 			} else {
-				cmd.dir, cmd.count = cursorDirBackward, 1
+				cmd.count = 1
+				if fwd {
+					cmd.dir = cursorDirForward
+				} else {
+					cmd.dir = cursorDirBackward
+				}
 			}
 		default:
 			// Not a direction keyword; rewind so it is parsed as FROM/IN or cursor name.
@@ -728,14 +696,33 @@ func computeFetchPlan(cur *holdCursor, dir cursorDirection, rawCount int64) (sta
 		}
 	}
 
-	clampPos := func(p int64) int {
-		if p < 0 {
-			return 0
+	clampTarget := func(target int64) (int, int, int, int, error) {
+		tp := min(max(target, 0), int64(n)+1)
+		if tp == 0 || int(tp) > n {
+			return 0, 1, 0, int(tp), nil
 		}
-		if p > int64(n)+1 {
-			return n + 1
+		return int(tp), 1, 1, int(tp), nil
+	}
+	planDir := func(fwd bool) (int, int, int, int, error) {
+		step := 1
+		if !fwd {
+			step = -1
 		}
-		return int(p)
+		if rawCount == 0 {
+			return 0, step, 0, pos, nil
+		}
+		if rawCount < 0 {
+			fwd = !fwd
+			if rawCount == math.MinInt64 {
+				rawCount = int64(n) + 1
+			} else {
+				rawCount = -rawCount
+			}
+		}
+		if fwd {
+			return planForward(pos, n, rawCount)
+		}
+		return planBackward(pos, n, rawCount)
 	}
 
 	switch dir {
@@ -754,23 +741,16 @@ func computeFetchPlan(cur *holdCursor, dir cursorDirection, rawCount int64) (sta
 		}
 		return n, 1, 1, n, nil
 	case cursorDirAbsolute:
-		var target int64
-		if rawCount > 0 {
-			target = rawCount
-		} else if rawCount < 0 {
-			if rawCount < -int64(n)-1 {
-				target = 0
-			} else {
-				target = int64(n) + 1 + rawCount
-			}
-		} else {
+		if rawCount == 0 {
 			return 0, 1, 0, 0, nil
 		}
-		tp := clampPos(target)
-		if tp == 0 || tp > n {
-			return 0, 1, 0, tp, nil
+		if rawCount > 0 {
+			return clampTarget(rawCount)
 		}
-		return tp, 1, 1, tp, nil
+		if rawCount < -int64(n)-1 {
+			return clampTarget(0)
+		}
+		return clampTarget(int64(n) + 1 + rawCount)
 	case cursorDirRelative:
 		if rawCount == 0 {
 			if pos >= 1 && pos <= n {
@@ -780,51 +760,19 @@ func computeFetchPlan(cur *holdCursor, dir cursorDirection, rawCount int64) (sta
 		}
 		var target int64
 		if rawCount > 0 {
-			if rawCount > int64(n)+1-int64(pos) {
-				target = int64(n) + 1
-			} else {
-				target = int64(pos) + rawCount
-			}
+			target = int64(pos) + min(rawCount, int64(n)+1-int64(pos))
 		} else {
-			if rawCount < -int64(pos) {
-				target = 0
-			} else {
-				target = int64(pos) + rawCount
-			}
+			target = int64(pos) + max(rawCount, -int64(pos))
 		}
-		tp := clampPos(target)
-		if tp == 0 || tp > n {
-			return 0, 1, 0, tp, nil
-		}
-		return tp, 1, 1, tp, nil
+		return clampTarget(target)
 	case cursorDirForwardAll:
 		return planForward(pos, n, int64(n)+1)
 	case cursorDirBackwardAll:
 		return planBackward(pos, n, int64(n)+1)
 	case cursorDirForward:
-		if rawCount == 0 {
-			return 0, 1, 0, pos, nil
-		}
-		if rawCount > 0 {
-			return planForward(pos, n, rawCount)
-		}
-		// Negative FORWARD is BACKWARD |rawCount|.
-		if rawCount == math.MinInt64 {
-			return planBackward(pos, n, int64(n)+1)
-		}
-		return planBackward(pos, n, -rawCount)
+		return planDir(true)
 	case cursorDirBackward:
-		if rawCount == 0 {
-			return 0, -1, 0, pos, nil
-		}
-		if rawCount > 0 {
-			return planBackward(pos, n, rawCount)
-		}
-		// Negative BACKWARD is FORWARD |rawCount|.
-		if rawCount == math.MinInt64 {
-			return planForward(pos, n, int64(n)+1)
-		}
-		return planForward(pos, n, -rawCount)
+		return planDir(false)
 	default:
 		return 0, 1, 0, pos, nil
 	}
