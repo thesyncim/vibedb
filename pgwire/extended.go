@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/query"
@@ -164,14 +165,17 @@ func (s *session) finishExtendedBatch() error {
 			err = s.sql.Rollback(s.operationContext())
 			s.discardTxNotifications()
 			s.restoreTxParams(true)
+			s.rollbackHoldCursors()
 		case sqldriver.SessionInTransaction:
 			err = s.sql.Commit(s.operationContext())
 			if err == nil {
 				s.commitTxNotifications()
 				s.restoreTxParams(false)
+				s.commitHoldCursors()
 			} else {
 				s.discardTxNotifications()
 				s.restoreTxParams(true)
+				s.rollbackHoldCursors()
 			}
 		}
 		if err != nil {
@@ -327,6 +331,9 @@ func (s *session) handleParse() error {
 		s.statementBindBytes -= old.bindBytes
 		s.parkStatement(old)
 		_ = s.syncConnMem()
+	}
+	if ownedName != "" {
+		stmt.prepareTime = time.Now().UTC()
 	}
 	s.statements.set(ownedName, stmt)
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
@@ -844,14 +851,18 @@ func (s *session) handleDescribe() error {
 			}
 		}
 		s.w.parameterDesc(stmt)
-		return s.describeRows(stmt, nil)
+		return s.describeRows(stmt, stmt.cursorFormats())
 	}
 	p, ok := s.portals.get(m.portal)
 	if !ok {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
 	}
-	return s.describeRows(p.stmt, p.formats)
+	formats := p.formats
+	if len(formats) == 0 {
+		formats = p.stmt.cursorFormats()
+	}
+	return s.describeRows(p.stmt, formats)
 }
 
 // describeRows writes the RowDescription, or NoData for a statement that

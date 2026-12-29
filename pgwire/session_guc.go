@@ -258,6 +258,10 @@ func (s *session) builtinInitialParam(name string, p *parameter) string {
 		if s.server.opts.StatementTimeout > 0 {
 			return formatDurationGUCParam(s.server.opts.StatementTimeout)
 		}
+	case "server_version":
+		return s.server.effectiveServerVersion()
+	case "server_version_num":
+		return s.server.effectiveServerVersionNum()
 	}
 	return p.initial
 }

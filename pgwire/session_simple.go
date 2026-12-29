@@ -348,7 +348,10 @@ func (s *session) runSimple(text string) error {
 			"a statement with placeholders cannot be run through the simple query "+
 				"protocol; use Parse and Bind, which every client library exposes")
 	}
-	if len(stmt.cols) != 0 {
+	if stmt.kind == kindExecute {
+		return s.executeSQLExecute(p, 0, true)
+	}
+	if len(stmt.cols) != 0 && !(stmt.kind == kindFetch && stmt.cursor != nil) {
 		if err := s.w.preparedRowDescription(stmt, nil); err != nil {
 			return err
 		}

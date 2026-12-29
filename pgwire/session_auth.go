@@ -26,7 +26,8 @@ func (s *session) reportStartupFailure(err error) {
 // startup negotiates the connection: optional TLS, GSS refusal, the startup
 // packet, authentication, the parameter report, and the backend key.
 func (s *session) startup() error {
-	var sawSSLRequest, sawGSSENCRequest, tlsActive bool
+	var sawSSLRequest, sawGSSENCRequest bool
+	tlsActive := s.directTLS
 	for {
 		deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.ReadTimeout)
 		code, body, err := s.r.startup()
@@ -266,6 +267,7 @@ func (s *session) negotiate(body []byte) error {
 			"could not configure this connection's intermediate limit: "+err.Error())
 	}
 	s.sql = runtime
+	s.attachSessionEvalHooks()
 	if s.txWriteKeys != 0 || s.txWriteBytes != 0 {
 		s.pushWriteLimits()
 	}
@@ -382,8 +384,8 @@ func (s *session) startupParameter(name, value string) error {
 // parameters that mean anything here, plus the two server_version spellings
 // every client library looks for.
 func (s *session) reportParameters() {
-	s.w.parameterStatus("server_version", serverVersion)
-	s.w.parameterStatus("server_version_num", serverVersionNum)
+	s.w.parameterStatus("server_version", s.server.effectiveServerVersion())
+	s.w.parameterStatus("server_version_num", s.server.effectiveServerVersionNum())
 	s.w.parameterStatus("server_encoding", "UTF8")
 	s.w.parameterStatus("integer_datetimes", "on")
 	s.w.parameterStatus("is_superuser", "off")

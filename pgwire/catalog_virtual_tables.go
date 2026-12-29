@@ -224,11 +224,16 @@ func (s *session) virtualCatalogShim(
 	text string,
 	check func() error,
 ) (*fixedResult, bool, error) {
-	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+	if s.sql == nil || s.sql.State() == sqldriver.SessionFailedTransaction {
 		return nil, false, nil
 	}
 	q, ok := parseVirtualCatalogQuery(text)
 	if !ok {
+		return nil, false, nil
+	}
+	if s.sql.State() != sqldriver.SessionIdle &&
+		q.table != "pg_catalog.pg_prepared_statements" &&
+		q.table != "pg_prepared_statements" {
 		return nil, false, nil
 	}
 	if check != nil {
@@ -276,6 +281,8 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		allCols, table = s.server.buildStatActivityTable()
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
 		allCols, table = s.server.buildStatStatementsTable()
+	case "pg_catalog.pg_prepared_statements", "pg_prepared_statements":
+		allCols, table = s.buildPreparedStatementsTable()
 	case "pg_catalog.pg_settings", "pg_settings":
 		cols, rows := s.buildSettingsRows()
 		return filterSortProjectFixedRows(cols, rows, &q)
@@ -480,6 +487,7 @@ func normalizeVirtualCatalogTable(tok string) string {
 		"pg_catalog.pg_sequences", "pg_sequences",
 		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
 		"pg_catalog.pg_stat_statements", "pg_stat_statements",
+		"pg_catalog.pg_prepared_statements", "pg_prepared_statements",
 		"pg_catalog.pg_settings", "pg_settings",
 		"pg_catalog.pg_db_role_setting", "pg_db_role_setting")
 }

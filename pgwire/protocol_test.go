@@ -1128,7 +1128,7 @@ func TestErrorClassification(t *testing.T) {
 		{`INSERT INTO users VALUES (1)`, sqlstateSyntaxError},
 		{`CREATE TABLE t (a int, b int, c int, d int, e int, f int, g int, h int, i int, PRIMARY KEY (a, b, c, d, e, f, g, h, i))`, sqlstateSyntaxError},
 		{`COPY users TO '/tmp/x'`, sqlstateFeatureNotSupported},
-		{`DECLARE c CURSOR FOR SELECT 1`, sqlstateFeatureNotSupported},
+		{`DECLARE c CURSOR FOR SELECT 1`, sqlstateNoActiveTransaction},
 		{`WITH RECURSIVE x(id) AS (` +
 			`SELECT id FROM users UNION ALL SELECT id FROM x` +
 			`) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM x`, sqlstateFeatureNotSupported},
@@ -1181,6 +1181,11 @@ func TestUnsupportedSQLTaxonomyMatchesDatabaseSQL(t *testing.T) {
 			}
 			if !strings.Contains(unsupported.Msg, reason) {
 				t.Fatalf("database/sql reason = %q, want %q", unsupported.Msg, reason)
+			}
+			if tc.ID == "declare_cursor" {
+				// pgwire supports DECLARE/FETCH/MOVE/CLOSE cursors directly
+				// (including WITH HOLD), while database/sql still refuses them.
+				return
 			}
 			fields := expectError(t, c.query(text), sqlstateFeatureNotSupported)
 			if fields['M'] != unsupported.Msg {

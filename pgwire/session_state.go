@@ -75,6 +75,9 @@ type sessionTransport struct {
 	connSlot   uint32
 	// terminated marks a clean client Terminate, which is not an error.
 	terminated bool
+	// directTLS marks a connection that completed PostgreSQL 17/18 direct TLS
+	// startup (sslnegotiation=direct) before the startup packet.
+	directTLS bool
 	// binaryMode marks a VDB1 native binary wire session.
 	binaryMode bool
 	// handedOff marks ownership transferred to Server.reactors so serve/serveConn
@@ -216,9 +219,12 @@ type sessionTransaction struct {
 }
 
 type sessionObjects struct {
-	statements  protocolObjects[prepared]
-	portals     protocolObjects[portal]
-	binaryStmts []*prepared
+	statements           protocolObjects[prepared]
+	portals              protocolObjects[portal]
+	holdCursors          *bytemap.Table[*holdCursor]
+	holdCursorSerial     uint64
+	holdCursorSavepoints []cursorSavepoint
+	binaryStmts          []*prepared
 	// Simple queries execute synchronously and never suspend a portal.
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.

@@ -40,7 +40,8 @@ func functionDependence(name string) exprDependence {
 		return dependsSession
 	case "gen_random_uuid", "gen_random_bytes", "gen_salt",
 		"uuid_generate_v1", "uuid_generate_v1mc", "uuid_generate_v4",
-		"nextval", "currval", "lastval", "setval":
+		"nextval", "currval", "lastval", "setval",
+		"current_setting", "set_config":
 		return dependsLocal
 	}
 	return 0

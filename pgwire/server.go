@@ -8,6 +8,8 @@ import (
 	"net"
 	"runtime/debug"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -109,6 +111,12 @@ type Options struct {
 	// DefaultTypedResults enables native PostgreSQL types on declared projections
 	// at startup and on RESET. Clients can override it with vibedb.typed_results.
 	DefaultTypedResults bool
+
+	// ServerVersion overrides the advertised PostgreSQL version (major.minor,
+	// for example "18.6" -> server_version_num "180006"). Empty defaults to
+	// "16.0" ("160000"), which matches the verbatim psql 18.4 introspection
+	// templates pinned in pgwire/catalog_shim.go and internal/settings.
+	ServerVersion string
 
 	// MaxConnections bounds authenticated and authenticating ordinary
 	// sessions. Zero selects DefaultMaxConnections; UnlimitedConnections is the
@@ -241,6 +249,9 @@ type Server struct {
 	notifyUnsubOnce   sync.Once
 	notifyClosed      atomic.Bool
 	catalogMeta       *catalogMetadataRegistry
+	serverVersion     string
+	serverVersionNum  string
+	versionString     string
 
 	mu            sync.Mutex
 	sessions      pidSessionTable
@@ -291,6 +302,10 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		return nil, err
 	}
 	if err := opts.validateTLS(); err != nil {
+		return nil, err
+	}
+	sv, svNum, svFull, err := parseServerVersion(opts.ServerVersion)
+	if err != nil {
 		return nil, err
 	}
 	if opts.MaxConnections < UnlimitedConnections {
@@ -370,15 +385,18 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		}
 	}
 	srv := &Server{
-		started:      time.Now(),
-		backend:      backend,
-		opts:         opts,
-		stmtStats:    newStmtStatsRegistry(opts.MaxStatementStats),
-		notifyHub:    newNotifyHub(),
-		notifyBroker: broker,
-		notifyOrigin: origin,
-		catalogMeta:  newCatalogMetadataRegistry(),
-		reactors:     newReactorPool(defaultReactorShards(), opts.PinReactorCores, opts.UseIOUringReactor),
+		started:          time.Now(),
+		backend:          backend,
+		opts:             opts,
+		serverVersion:    sv,
+		serverVersionNum: svNum,
+		versionString:    svFull,
+		stmtStats:        newStmtStatsRegistry(opts.MaxStatementStats),
+		notifyHub:        newNotifyHub(),
+		notifyBroker:     broker,
+		notifyOrigin:     origin,
+		catalogMeta:      newCatalogMetadataRegistry(),
+		reactors:         newReactorPool(defaultReactorShards(), opts.PinReactorCores, opts.UseIOUringReactor),
 	}
 	if broker != nil {
 		srv.notifyUnsubscribe = broker.Subscribe(srv.deliverExternalNotification)
@@ -408,6 +426,47 @@ func (s *Server) acceptStateError(fallback error) error {
 	default:
 		return fallback
 	}
+}
+
+func parseServerVersion(raw string) (ver, num, full string, err error) {
+	if raw == "" {
+		return serverVersion, serverVersionNum, versionString, nil
+	}
+	majorStr, minorStr, ok := strings.Cut(raw, ".")
+	if !ok || strings.Contains(minorStr, ".") || majorStr == "" || minorStr == "" {
+		return "", "", "", fmt.Errorf("pgwire: ServerVersion %q must have format major.minor", raw)
+	}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil || major < 10 || major > 999 || strconv.Itoa(major) != majorStr {
+		return "", "", "", fmt.Errorf("pgwire: invalid ServerVersion major in %q", raw)
+	}
+	minor, err := strconv.Atoi(minorStr)
+	if err != nil || minor < 0 || minor > 9999 || strconv.Itoa(minor) != minorStr {
+		return "", "", "", fmt.Errorf("pgwire: invalid ServerVersion minor in %q", raw)
+	}
+	num = fmt.Sprintf("%d%04d", major, minor)
+	return raw, num, "PostgreSQL " + raw + " (vibedb pgwire)", nil
+}
+
+func (s *Server) effectiveServerVersion() string {
+	if s != nil && s.serverVersion != "" {
+		return s.serverVersion
+	}
+	return serverVersion
+}
+
+func (s *Server) effectiveServerVersionNum() string {
+	if s != nil && s.serverVersionNum != "" {
+		return s.serverVersionNum
+	}
+	return serverVersionNum
+}
+
+func (s *Server) effectiveVersionString() string {
+	if s != nil && s.versionString != "" {
+		return s.versionString
+	}
+	return versionString
 }
 
 // Serve accepts connections on l until l fails or the server is closed. It

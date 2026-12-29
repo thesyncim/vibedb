@@ -107,7 +107,7 @@ func (r *statementScalar) evalFunc(
 		return r.evalJSONNonStrictFunc(name, argIdx, argc, arena, intermediate, intermediateCharge)
 	case "gen_random_uuid",
 		"graph_cost", "graph_edges", "graph_path", "graph_distance", "graph_node_count", "graph_reachable",
-		"nextval", "currval", "lastval", "setval", "set_config",
+		"nextval", "currval", "lastval", "setval", "set_config", "current_setting",
 		"current_schema", "current_database", "current_catalog",
 		"current_user", "session_user", "current_role",
 		"version", "format_type", "obj_description", "col_description":

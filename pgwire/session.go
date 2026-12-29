@@ -327,7 +327,11 @@ func (s *session) serve() error {
 			s.server.unregister(s)
 		}
 	}()
-	if isBin, err := s.peekBinaryWireMagic(); err != nil {
+	if isTLS, err := s.tryDirectTLS(); err != nil {
+		return err
+	} else if isTLS {
+		s.directTLS = true
+	} else if isBin, err := s.peekBinaryWireMagic(); err != nil {
 		return err
 	} else if isBin {
 		if err := s.binaryStartup(); err != nil {
@@ -414,6 +418,7 @@ func (s *session) release() {
 		p.release()
 	}
 	s.portals.named = nil
+	s.closeAllHoldCursors()
 	s.portalBytes = 0
 	s.releaseStatements()
 	s.statements.named = nil
@@ -610,6 +615,7 @@ func (s *session) turn() (more bool, err error) {
 				// MVCC pins immediately before flushing FATAL to a peer
 				// that may no longer be reading.
 				s.closeRuntimePortals()
+				s.rollbackHoldCursors()
 				_ = s.sql.Rollback(s.operationContext())
 				s.restoreTxParams(true)
 				s.discardTxNotifications()

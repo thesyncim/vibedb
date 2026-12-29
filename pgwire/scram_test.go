@@ -446,15 +446,14 @@ func TestSCRAMRejectsAReplayedNonce(t *testing.T) {
 }
 
 func TestNewVerifierRefusesAPasswordItCannotNormalize(t *testing.T) {
-	for _, password := range []string{"", "café", "tab\there", "line\nbreak"} {
+	for _, password := range []string{"", "\u00AD", "tab\there", "line\nbreak", "\u0007", "\u0627\u0031"} {
 		if _, err := NewVerifier(password); err == nil {
-			t.Errorf("NewVerifier accepted %q, which needs SASLprep this package does not "+
-				"implement", password)
+			t.Errorf("NewVerifier accepted invalid password %q", password)
 		}
 	}
-	for _, password := range []string{"Printable-ASCII_1234!", "with space", " leading and trailing "} {
+	for _, password := range []string{"Printable-ASCII_1234!", "with space", " leading and trailing ", "caf\u00E9", "cafe\u0301", "I\u00ADX", "user\u00A0name"} {
 		if _, err := NewVerifier(password); err != nil {
-			t.Errorf("NewVerifier refused safe ASCII password %q: %v", password, err)
+			t.Errorf("NewVerifier refused valid password %q: %v", password, err)
 		}
 	}
 }

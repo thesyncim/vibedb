@@ -199,6 +199,12 @@ func (s *session) execute(p *portal, limit int32) error {
 		s.w.commandComplete(stmt.tag)
 		return nil
 
+	case stmt.kind == kindPrepare:
+		return s.executeSQLPrepare(stmt.sqlPrepare)
+
+	case stmt.kind == kindExecute:
+		return s.executeSQLExecute(p, limit, false)
+
 	case stmt.kind == kindDeallocate:
 		if stmt.deallocateAll {
 			s.deallocateAllStatements(stmt)
@@ -220,6 +226,18 @@ func (s *session) execute(p *portal, limit int32) error {
 		_ = s.takeCancel()
 		s.w.commandComplete(stmt.tag)
 		return nil
+
+	case stmt.kind == kindDeclare:
+		return s.executeDeclare(p, stmt.cursor)
+
+	case stmt.kind == kindFetch || stmt.kind == kindMove:
+		if stmt.cursor != nil {
+			return s.executeFetchOrMove(p, stmt.cursor)
+		}
+		return s.executeRuntimeQuery(p, limit)
+
+	case stmt.kind == kindClose:
+		return s.executeClose(stmt.cursor)
 
 	case stmt.kind == kindCopy:
 		return s.executeCopy(stmt.copy)
@@ -302,12 +320,15 @@ func (s *session) executeTransaction(stmt *prepared) error {
 			tag = "ROLLBACK"
 			s.restoreTxParams(true)
 			s.discardTxNotifications()
+			s.rollbackHoldCursors()
 		} else if err == nil {
 			s.restoreTxParams(false)
 			s.commitTxNotifications()
+			s.commitHoldCursors()
 		} else {
 			if s.sql.State() == sqldriver.SessionIdle {
 				s.restoreTxParams(true)
+				s.rollbackHoldCursors()
 			}
 			s.discardTxNotifications()
 		}
@@ -315,6 +336,7 @@ func (s *session) executeTransaction(stmt *prepared) error {
 		s.endBlockClock()
 	case kindRollback:
 		s.closeRuntimePortals()
+		s.rollbackHoldCursors()
 		err = s.sql.Rollback(s.operationContext())
 		s.restoreTxParams(true)
 		s.discardTxNotifications()
@@ -354,10 +376,12 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 		err = s.sql.Savepoint(s.operationContext(), name)
 		if err == nil {
 			s.recordNotifySavepoint(name)
+			s.recordHoldCursorSavepoint(name)
 		}
 	case kindReleaseSavepoint:
 		err = s.sql.ReleaseSavepoint(s.operationContext(), name)
 		if err == nil {
+			s.releaseHoldCursorSavepoint(name)
 			if readOnly, ok := s.releaseNotifySavepoint(name); ok {
 				err = s.restoreTransactionReadOnly(readOnly)
 			}
@@ -367,6 +391,7 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 		// at the runtime; ReadyForQuery then reports T rather than E.
 		err = s.sql.RollbackTo(s.operationContext(), name)
 		if err == nil {
+			s.rollbackHoldCursorSavepoint(name)
 			if readOnly, ok := s.rollbackNotifySavepoint(name); ok {
 				err = s.restoreTransactionReadOnly(readOnly)
 			}
@@ -692,6 +717,7 @@ func (s *session) discardAll() {
 		s.recyclePortal(p)
 	}
 	s.portals.resetNamed()
+	s.closeAllHoldCursors()
 	s.portalBytes = 0
 	s.releaseStatements()
 	s.dropParked()

@@ -382,21 +382,23 @@ type conn struct {
 	// routing is the per-connection Router used by the cluster facade's write
 	// preflight. It is created on first placed write and stays nil for the
 	// default single-store path.
-	routing      *distribution.Router
-	sequences    sequence.Session
-	temps        *tempCatalog
-	activeRole   string
-	jobOwner     string
-	columnarSnap durable.Snapshot
-	querySnap    durable.Snapshot
-	colKeys      [][]byte
-	colDocs      [][]byte
-	hnswEfSearch int
-	hnswQueryVec []float32
-	hnswResults  hnswSearchResults
-	hnswSnap     durable.Snapshot
-	hnswFilter   *hnswFilterEval
-	sidecars     *connSidecarState
+	routing          *distribution.Router
+	sequences        sequence.Session
+	temps            *tempCatalog
+	activeRole       string
+	jobOwner         string
+	columnarSnap     durable.Snapshot
+	querySnap        durable.Snapshot
+	colKeys          [][]byte
+	colDocs          [][]byte
+	hnswEfSearch     int
+	hnswQueryVec     []float32
+	hnswResults      hnswSearchResults
+	hnswSnap         durable.Snapshot
+	hnswFilter       *hnswFilterEval
+	sidecars         *connSidecarState
+	virtualStats     func(canonical string, col *store.Table) error
+	virtualStatsMode bool
 
 	streamed         bool
 	argsRawValidated bool

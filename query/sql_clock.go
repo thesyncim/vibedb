@@ -51,7 +51,7 @@ func (r *statementScalar) replayError(name string) error {
 		set = r.clock.Statement != 0
 	case "clock_timestamp":
 		set = r.clock.Submitted != 0
-	case "gen_random_uuid", "nextval", "currval", "lastval", "setval":
+	case "gen_random_uuid", "nextval", "currval", "lastval", "setval", "current_setting", "set_config":
 		set = false
 	}
 	if set {
