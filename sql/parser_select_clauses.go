@@ -112,46 +112,32 @@ func (p *Parser) outputColumnKey(i int, pos int) (*ScalarExpr, error) {
 
 // --- GROUP BY, ORDER BY, LIMIT ---------------------------------------------
 
+func (p *Parser) appendPlainGroupKey(k groupingKey) error {
+	if k.scalar != nil && scalarContinues(p.tok) {
+		expr, err := p.continueScalarExpression(k.scalar, scalarSelect)
+		if err != nil {
+			return err
+		}
+		if _, hasAgg := expr.dependencyKinds(); hasAgg {
+			return p.errAt(expr.Pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+		}
+		k.scalar = expr
+	}
+	if k.path != nil {
+		p.groupBy = append(p.groupBy, k.path)
+	} else if k.scalar != nil {
+		ext := p.extensions()
+		ext.GroupByScalars = append(ext.GroupByScalars, k.scalar)
+	}
+	return nil
+}
+
 func (p *Parser) parseGroupBy() error {
 	if !p.acceptKeyword(kwGroup) {
 		return nil
 	}
 	if err := p.expectKeyword(kwBy, "BY after GROUP"); err != nil {
 		return err
-	}
-	if p.atGroupingSetKeyword() || p.tok.kind == tokLParen {
-		firstSets, isExt, err := p.parseGroupingElement()
-		if err != nil {
-			return err
-		}
-		if isExt {
-			return p.parseGroupByWithSets(firstSets)
-		}
-		// Plain element parsed before noticing a later GROUPING SETS / ROLLUP / CUBE / ().
-		if len(firstSets) == 1 && len(firstSets[0].keys) == 1 {
-			k := firstSets[0].keys[0]
-			if k.scalar != nil && scalarContinues(p.tok) {
-				expr, err := p.continueScalarExpression(k.scalar, scalarSelect)
-				if err != nil {
-					return err
-				}
-				if _, hasAgg := expr.dependencyKinds(); hasAgg {
-					return p.errAt(expr.Pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-				}
-				k.scalar = expr
-			}
-			if k.path != nil {
-				p.groupBy = append(p.groupBy, k.path)
-			} else if k.scalar != nil {
-				ext := p.extensions()
-				ext.GroupByScalars = append(ext.GroupByScalars, k.scalar)
-			}
-			if p.tok.kind != tokComma {
-				p.out.GroupBy = p.groupBy
-				return nil
-			}
-			p.advance()
-		}
 	}
 	totalKeys := len(p.groupBy) + len(p.out.GroupByScalarExprs())
 	for {
@@ -161,6 +147,9 @@ func (p *Parser) parseGroupBy() error {
 				return err
 			}
 			if isExt {
+				if totalKeys == 0 {
+					return p.parseGroupByWithSets(nextSets)
+				}
 				var prefix []groupingKey
 				for _, path := range p.groupBy {
 					prefix = append(prefix, groupingKey{path: path})
@@ -175,22 +164,8 @@ func (p *Parser) parseGroupBy() error {
 				return p.parseGroupByWithSets(combined)
 			}
 			if len(nextSets) == 1 && len(nextSets[0].keys) == 1 {
-				k := nextSets[0].keys[0]
-				if k.scalar != nil && scalarContinues(p.tok) {
-					expr, err := p.continueScalarExpression(k.scalar, scalarSelect)
-					if err != nil {
-						return err
-					}
-					if _, hasAgg := expr.dependencyKinds(); hasAgg {
-						return p.errAt(expr.Pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-					}
-					k.scalar = expr
-				}
-				if k.path != nil {
-					p.groupBy = append(p.groupBy, k.path)
-				} else if k.scalar != nil {
-					ext := p.extensions()
-					ext.GroupByScalars = append(ext.GroupByScalars, k.scalar)
+				if err := p.appendPlainGroupKey(nextSets[0].keys[0]); err != nil {
+					return err
 				}
 				totalKeys++
 				if totalKeys > maxClauseItems {
@@ -205,95 +180,14 @@ func (p *Parser) parseGroupBy() error {
 			}
 		}
 		pos := p.tok.pos
-		switch {
-		case p.tok.kind == tokNumber:
-			text := p.tok.text
-			position, err := strconv.ParseUint(text, 10, 63)
-			if err != nil || position == 0 || int(position) > len(p.columns) {
-				return p.errfAt(pos, "GROUP BY position %s is not in select list", text)
-			}
-			col := &p.columns[position-1]
-			if col.Agg != AggNone || col.Window != nil {
-				return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-			}
-			p.advance()
-			if col.Scalar != nil {
-				if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
-					return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-				}
-				ext := p.extensions()
-				ext.GroupByScalars = append(ext.GroupByScalars, col.Scalar)
-			} else if col.Path != nil {
-				p.groupBy = append(p.groupBy, col.Path)
-			}
-			totalKeys++
-		case p.startsComputedGroupKey():
-			expr, err := p.parseScalarExpression(scalarSelect)
-			if err != nil {
-				return err
-			}
-			if _, hasAgg := expr.dependencyKinds(); hasAgg {
-				return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-			}
-			if expr.Kind == ScalarPath && expr.Path != nil {
-				p.groupBy = append(p.groupBy, expr.Path)
-			} else {
-				ext := p.extensions()
-				ext.GroupByScalars = append(ext.GroupByScalars, expr)
-			}
-			totalKeys++
-		default:
-			path, err := p.parseKeyPath(
-				"GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-			if err != nil {
-				return err
-			}
-			if scalarContinues(p.tok) {
-				left := p.scalarFromColumn(ResultColumn{Path: path, Pos: pos})
-				expr, err := p.continueScalarExpression(left, scalarSelect)
-				if err != nil {
-					return err
-				}
-				if _, hasAgg := expr.dependencyKinds(); hasAgg {
-					return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-				}
-				ext := p.extensions()
-				ext.GroupByScalars = append(ext.GroupByScalars, expr)
-			} else if len(path.Segments) == 1 && path.Segments[0].Key != "" {
-				// If a single unqualified name matches a SELECT alias for a
-				// computed scalar or path, resolve it without backtracking.
-				matched := false
-				name := path.Segments[0].Key
-				for i := range p.columns {
-					col := &p.columns[i]
-					if col.Alias != "" && col.Alias == name && col.Agg == AggNone && col.Window == nil {
-						if col.Scalar != nil {
-							if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
-								return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
-							}
-							ext := p.extensions()
-							ext.GroupByScalars = append(ext.GroupByScalars, col.Scalar)
-							matched = true
-							break
-						}
-						if col.Path != nil {
-							p.groupBy = append(p.groupBy, col.Path)
-							matched = true
-							break
-						}
-					}
-				}
-				if !matched {
-					p.groupBy = append(p.groupBy, path)
-				} else if n := len(p.pending); n > 0 && p.pending[n-1].path == path {
-					// The name was an output alias, not a column reference.
-					p.pending = p.pending[:n-1]
-				}
-			} else {
-				p.groupBy = append(p.groupBy, path)
-			}
-			totalKeys++
+		k, err := p.parseSingleGroupKey(false)
+		if err != nil {
+			return err
 		}
+		if err := p.appendPlainGroupKey(k); err != nil {
+			return err
+		}
+		totalKeys++
 		if totalKeys > maxClauseItems {
 			return p.errfAt(pos, "GROUP BY may hold at most %d keys", maxClauseItems)
 		}
@@ -519,14 +413,6 @@ func (p *Parser) orderOutputArityDeferred(column *ResultColumn) bool {
 
 // resolveOrderAlias replaces a sort key that names an output alias with the
 // path that alias projects.
-//
-// SQL resolves an ORDER BY name against the select list before the table, and
-// this follows that rule so `SELECT team AS t ... ORDER BY t` works. The
-// replacement shares the projection's own *PathExpr rather than copying it, so
-// the two resolve as one and can never disagree about which range variable they
-// belong to. The path just parsed is dropped from the pending list — it is the
-// last entry, since nothing else has been parsed since — so resolution does not
-// later try to bind an identifier that turned out to be an alias.
 func (p *Parser) resolveOrderAlias(path *PathExpr) (*PathExpr, int, error) {
 	last := len(p.pending) - 1
 	if last < 0 || p.pending[last].path != path {

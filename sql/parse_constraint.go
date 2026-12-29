@@ -2,6 +2,24 @@ package sql
 
 // Table and column constraint parsing.
 
+var excludeOps = [...]struct {
+	k  tokenKind
+	op string
+}{
+	{tokEq, "="}, {tokOverlaps, "&&"}, {tokNe, "<>"},
+	{tokContains, "@>"}, {tokContainedBy, "<@"},
+	{tokLt, "<"}, {tokLe, "<="}, {tokGt, ">"}, {tokGe, ">="},
+}
+
+func excludeOpSpelling(k tokenKind) string {
+	for _, e := range excludeOps {
+		if e.k == k {
+			return e.op
+		}
+	}
+	return ""
+}
+
 // parseExcludeConstraint parses PostgreSQL EXCLUDE [USING <method>]
 // (elem1 WITH <op1>, ...) [WHERE (<expr>)].
 func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstraintDef, error) {
@@ -36,24 +54,8 @@ func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstrain
 		}
 		var op string
 		switch p.tok.kind {
-		case tokEq:
-			op = "="
-		case tokOverlaps:
-			op = "&&"
-		case tokNe:
-			op = "<>"
-		case tokContains:
-			op = "@>"
-		case tokContainedBy:
-			op = "<@"
-		case tokLt:
-			op = "<"
-		case tokLe:
-			op = "<="
-		case tokGt:
-			op = ">"
-		case tokGe:
-			op = ">="
+		case tokEq, tokOverlaps, tokNe, tokContains, tokContainedBy, tokLt, tokLe, tokGt, tokGe:
+			op = excludeOpSpelling(p.tok.kind)
 		default:
 			return ExcludeConstraintDef{}, p.errHere("expected comparison or range operator after WITH in EXCLUDE")
 		}

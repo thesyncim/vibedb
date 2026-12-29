@@ -1,24 +1,6 @@
 package sql
 
 // The predicate grammar.
-//
-// Precedence, loosest to tightest:
-//
-//	OR
-//	AND
-//	NOT
-//	= <> < <= > >=, IS [NOT] NULL, IS [NOT] MISSING, [NOT] IN, [NOT] BETWEEN, @>
-//	( ), path, literal
-//
-// It is a plain recursive descent rather than a Pratt table because the ladder
-// has four fixed rungs and no user-extensible operator set: a table would add a
-// binding-power lookup per token to express four functions that never change.
-//
-// Two placements of NOT are easy to get wrong and are both tested. `NOT a = b`
-// binds as `NOT (a = b)`, because NOT is looser than comparison — the reading
-// that makes `NOT a = b` mean what an author expects. And the AND inside
-// `a BETWEEN 1 AND 2` is part of BETWEEN rather than a conjunction, which falls
-// out of parsing the bounds at leaf level, below the rung AND lives on.
 
 // An exprContext says which clause a predicate is being parsed for. It exists
 // because the clauses admit genuinely different leaves: WHERE runs before any
@@ -107,12 +89,6 @@ func (p *Parser) continueBoolean(ctx exprContext, kind ExprKind, first *Expr) (*
 
 // pushKid appends one operand of an n-ary boolean node, splicing in the
 // operands of a same-kind child instead of nesting it.
-//
-// Flattening is a normalization, not an optimization: `a OR b OR c` and
-// `(a OR b) OR c` denote the same predicate, and a consumer that had to handle
-// both shapes would be handling an accident of where the author put brackets.
-// It also hands query's OR-to-IN coalescing every disjunct of one disjunction
-// in one list, which is exactly what that rewrite scans.
 func (p *Parser) pushKid(kind ExprKind, kid *Expr) {
 	if kid.Kind == kind {
 		p.kidStack = append(p.kidStack, kid.Kids...)
@@ -152,9 +128,6 @@ func (p *Parser) parseNot(ctx exprContext) (*Expr, error) {
 
 // finishParenScalarOperand handles a parenthesized group that turned out to be
 // a scalar value rather than a condition: "(a + b) >= 5" or "(x)::numeric = 1".
-// The group parsed as a bare scalar truth; when a comparison or scalar operator
-// follows the closing parenthesis, that scalar is the left operand of the
-// condition that continues here. Any other group is returned unchanged.
 func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos int) (*Expr, error) {
 	if inner == nil {
 		return inner, nil
@@ -275,9 +248,6 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			return p.parseScalarCondition(ctx, p.newScalarSubquery(sub, openPos), openPos)
 		}
 		// Check for PostgreSQL row-value comparison: (p1, p2, ...) <op> (v1, v2, ...).
-		// Only inspect when the first token is a plain path head (not a boolean
-		// prefix keyword, subquery, or nested paren) so ordinary parenthesized
-		// predicates pay zero extra work and never backtrack.
 		if p.isRowValuePathStart() {
 			firstPos := p.tok.pos
 			firstPath, err := p.parsePath(false)
@@ -331,7 +301,6 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		if ctx == ctxJoin {
 			// Parse the complete nested query first so malformed EXISTS syntax
 			// remains a ParseError. A valid shape is then refused at its operator;
-			// no executable ON expression is ever returned.
 			return nil, newFeatureNotSupportedError(
 				p.lx.src, pos, joinOnPredicateSubqueryUnsupported,
 			)
@@ -504,9 +473,6 @@ func (e *Expr) markDistinct(path *PathExpr) {
 }
 
 // parseTypedHeadPrimary consumes a fixed candidate type name exactly once.
-// A following string becomes a typed constant; every other token continues
-// through the ordinary path lane so columns named bool, boolean, text, or one
-// of the explicitly refused future types retain the native predicate plan.
 func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
 	leafPos := p.tok.pos
 	target, supported, _ := scalarTypedStringHead(p.tok)
@@ -770,15 +736,7 @@ func (p *Parser) parseLeafTail(
 			if err != nil {
 				return nil, err
 			}
-			e := p.exprs.one()
-			*e = Expr{
-				Kind: ExprScalarCompare, Op: op, Column: -1,
-				ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
-				ScalarRight: right,
-				Value:       Operand{Pos: operatorPos},
-				Pos:         pos,
-			}
-			return e, nil
+			return p.newScalarCompareExpr(op, agg, path, right, operatorPos, pos), nil
 		}
 		p.consumeTypedHeadTimestampQualifier(&head)
 		if p.tok.kind == tokString {
@@ -792,22 +750,9 @@ func (p *Parser) parseLeafTail(
 				return nil, err
 			}
 			if folded, ok := right.directTypedConstantOperand(); ok {
-				e := p.exprs.one()
-				*e = Expr{
-					Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
-					Path: path, Value: folded, Pos: pos,
-				}
-				return e, nil
+				return p.newPathCompareExpr(op, agg, path, folded, pos), nil
 			}
-			e := p.exprs.one()
-			*e = Expr{
-				Kind: ExprScalarCompare, Op: op, Column: -1,
-				ScalarLeft: p.scalarFromColumn(ResultColumn{
-					Agg: agg, Path: path, Pos: pos,
-				}),
-				ScalarRight: right, Pos: pos,
-			}
-			return e, nil
+			return p.newScalarCompareExpr(op, agg, path, right, 0, pos), nil
 		}
 		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
 			return nil, err
@@ -854,9 +799,7 @@ func (p *Parser) parseLeafTail(
 			// Parentheses around a plain operand change nothing.
 			switch {
 			case right.Kind == ScalarLiteral && right.Value.Type == SQLTypeUnknown:
-				e := p.exprs.one()
-				*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: right.Value, Pos: pos}
-				return e, nil
+				return p.newPathCompareExpr(op, agg, path, right.Value, pos), nil
 			case right.Kind == ScalarPath && pathComparison && agg == AggNone:
 				e := p.exprs.one()
 				*e = Expr{
@@ -909,9 +852,23 @@ func (p *Parser) parseLeafTail(
 		}
 		return p.compareWithScalarRight(op, agg, path, right, operatorPos, pos), nil
 	}
+	return p.newPathCompareExpr(op, agg, path, value, pos), nil
+}
+
+func (p *Parser) newScalarCompareExpr(op CmpOp, agg AggKind, path *PathExpr, right *ScalarExpr, operatorPos, pos int) *Expr {
 	e := p.exprs.one()
-	*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: value, Pos: pos}
-	return e, nil
+	*e = Expr{
+		Kind: ExprScalarCompare, Op: op, Column: -1,
+		ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
+		ScalarRight: right, Value: Operand{Pos: operatorPos}, Pos: pos,
+	}
+	return e
+}
+
+func (p *Parser) newPathCompareExpr(op CmpOp, agg AggKind, path *PathExpr, val Operand, pos int) *Expr {
+	e := p.exprs.one()
+	*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: val, Pos: pos}
+	return e
 }
 
 func (p *Parser) compareLeafScalarRight(
@@ -928,10 +885,7 @@ func (p *Parser) compareLeafScalarRight(
 			return nil, p.errHere("expected a literal or '?' on the right side of the comparison")
 		}
 		e := p.exprs.one()
-		*e = Expr{
-			Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
-			Path: path, RightPath: right.Path, Value: Operand{Pos: operatorPos}, Pos: pos,
-		}
+		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, RightPath: right.Path, Value: Operand{Pos: operatorPos}, Pos: pos}
 		return e, nil
 	}
 	var err error
@@ -939,15 +893,7 @@ func (p *Parser) compareLeafScalarRight(
 	if err != nil {
 		return nil, err
 	}
-	e := p.exprs.one()
-	*e = Expr{
-		Kind: ExprScalarCompare, Op: op, Column: -1,
-		ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
-		ScalarRight: right,
-		Value:       Operand{Pos: operatorPos},
-		Pos:         pos,
-	}
-	return e, nil
+	return p.newScalarCompareExpr(op, agg, path, right, operatorPos, pos), nil
 }
 
 func (p *Parser) isRowValuePathStart() bool {

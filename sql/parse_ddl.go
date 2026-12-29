@@ -3,25 +3,6 @@ package sql
 import "strings"
 
 // Parsing CREATE TABLE, CREATE INDEX, and bounded ALTER TABLE.
-//
-// The grammar:
-//
-//	create-table = "CREATE" "TABLE" [ "IF" "NOT" "EXISTS" ] name
-//	               [ "(" table-item { "," table-item } ")" ] ;
-//	table-item   = column-def | "PRIMARY" "KEY" "(" path { "," path } ")" ;
-//	column-def   = path type-name { column-constraint } ;
-//	column-constraint = "NOT" "NULL" | "NULL" | "PRIMARY" "KEY" ;
-//
-//	create-index = "CREATE" [ "UNIQUE" ] "INDEX"
-//	               [ "IF" "NOT" "EXISTS" ] [ name ]
-//	               "ON" name "(" path { "," path } ")" ;
-//
-// Type names are matched case-insensitively against a table of spellings rather
-// than through the keyword enum. Type names are not clause keywords: they appear
-// in exactly one position, they are numerous, and reserving twenty-five more
-// words would take twenty-five plausible JSON field names away from every
-// SELECT in the dialect to buy nothing. Folding the identifier text at the one
-// place a type is expected costs a compare and reserves nothing.
 
 // parseCreate parses a CREATE statement of either kind. The current token is
 // CREATE.
@@ -34,17 +15,17 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "TEMP"), tokenTextEqual(p.tok, "TEMPORARY"),
 		tokenTextEqual(p.tok, "LOCAL"), tokenTextEqual(p.tok, "GLOBAL"):
 		return p.parseCreateTemporary(dst)
-	case p.atKeyword(kwIndex):
-		p.advance()
-		dst.Kind, dst.CreateIndex = KindCreateIndex, &p.idx
-		return p.parseCreateIndex(false)
-	case p.atKeyword(kwUnique):
-		p.advance()
-		if err := p.expectKeyword(kwIndex, "INDEX after UNIQUE"); err != nil {
-			return err
+	case p.atKeyword(kwIndex), p.atKeyword(kwUnique):
+		unique := p.acceptKeyword(kwUnique)
+		if unique {
+			if err := p.expectKeyword(kwIndex, "INDEX after UNIQUE"); err != nil {
+				return err
+			}
+		} else {
+			p.advance()
 		}
 		dst.Kind, dst.CreateIndex = KindCreateIndex, &p.idx
-		return p.parseCreateIndex(true)
+		return p.parseCreateIndex(unique)
 	case p.atKeyword(kwView):
 		p.advance()
 		dst.Kind, dst.CreateView = KindCreateView, &p.view
@@ -52,23 +33,20 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.CreateSequence = KindCreateSequence, &p.createSeq
 		return p.parseCreateSequence()
-	case tokenTextEqual(p.tok, "ROLE"):
+	case tokenTextEqual(p.tok, "ROLE"), tokenTextEqual(p.tok, "USER"):
 		dst.Kind, dst.CreateRole = KindCreateRole, &p.createRole
-		return p.parseCreateRole(false)
-	case tokenTextEqual(p.tok, "USER"):
-		dst.Kind, dst.CreateRole = KindCreateRole, &p.createRole
-		return p.parseCreateRole(true)
+		return p.parseCreateRole(tokenTextEqual(p.tok, "USER"))
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.CreateExtension = KindCreateExtension, &p.createExt
 		return p.parseCreateExtension()
-	case tokenTextEqual(p.tok, "PROCEDURE"):
-		dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
+	case tokenTextEqual(p.tok, "PROCEDURE"), tokenTextEqual(p.tok, "FUNCTION"):
+		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
+		if tokenTextEqual(p.tok, "PROCEDURE") {
+			dst.Kind = KindCreateProcedure
+		}
 		return p.parseCreateFunction(false)
 	case tokenTextEqual(p.tok, "TRIGGER"):
 		return p.parseCreateTrigger(dst, false)
-	case tokenTextEqual(p.tok, "FUNCTION"):
-		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
-		return p.parseCreateFunction(false)
 	case tokenTextEqual(p.tok, "PROPERTY"):
 		dst.Kind, dst.CreatePropertyGraph = KindCreatePropertyGraph, &p.createGraph
 		return p.parseCreatePropertyGraph()
@@ -86,25 +64,21 @@ func (p *Parser) parseCreate(dst *Statement) error {
 			return p.errHere("expected REPLACE after OR")
 		}
 		p.advance() // REPLACE
-		if p.atKeyword(kwView) {
+		switch {
+		case p.atKeyword(kwView):
 			p.advance() // VIEW
 			dst.Kind, dst.CreateView = KindCreateView, &p.view
 			return p.parseCreateView(-1, true)
-		}
-		if tokenTextEqual(p.tok, "PROCEDURE") {
-			dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
-			return p.parseCreateFunction(true)
-		}
-		if tokenTextEqual(p.tok, "TRIGGER") {
+		case tokenTextEqual(p.tok, "TRIGGER"):
 			return p.parseCreateTrigger(dst, true)
-		}
-		if tokenTextEqual(p.tok, "FUNCTION") {
+		case tokenTextEqual(p.tok, "PROCEDURE"), tokenTextEqual(p.tok, "FUNCTION"):
 			dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
+			if tokenTextEqual(p.tok, "PROCEDURE") {
+				dst.Kind = KindCreateProcedure
+			}
 			return p.parseCreateFunction(true)
 		}
-		return p.featureNotSupportedHere(
-			"CREATE OR REPLACE supports VIEW, FUNCTION, PROCEDURE and TRIGGER",
-		)
+		return p.featureNotSupportedHere("CREATE OR REPLACE supports VIEW, FUNCTION, PROCEDURE and TRIGGER")
 	case tokenTextEqual(p.tok, "CONSTRAINT"), tokenTextEqual(p.tok, "EVENT"):
 		p.advance()
 		if !tokenTextEqual(p.tok, "TRIGGER") {
@@ -112,9 +86,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 		}
 		return p.featureNotSupportedHere("constraint and event triggers are unsupported")
 	case p.tok.kind == tokIdent && isUnsupportedCreateObject(p.tok.text):
-		return p.featureNotSupportedHere(
-			"CREATE " + asciiUpper(p.tok.text) + " is not supported",
-		)
+		return p.featureNotSupportedHere("CREATE " + asciiUpper(p.tok.text) + " is not supported")
 	}
 	return p.errHere("expected TABLE, INDEX, VIEW, or MATERIALIZED VIEW after CREATE")
 }

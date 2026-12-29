@@ -229,7 +229,7 @@ func (p *Parser) parseGroupingElement() (sets []groupingSet, isExt bool, err err
 		}
 		var keys []groupingKey
 		for {
-			k, err := p.parseSingleGroupKey()
+			k, err := p.parseSingleGroupKey(true)
 			if err != nil {
 				return nil, true, err
 			}
@@ -260,7 +260,7 @@ func (p *Parser) parseGroupingElement() (sets []groupingSet, isExt bool, err err
 		}
 		return []groupingSet{{keys: keys}}, true, nil
 	}
-	k, err := p.parseSingleGroupKey()
+	k, err := p.parseSingleGroupKey(true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -284,7 +284,7 @@ func (p *Parser) parseGroupingRollupCubeArgs(pos int, kind string) ([][]grouping
 			} else {
 				var tuple []groupingKey
 				for {
-					k, err := p.parseSingleGroupKey()
+					k, err := p.parseSingleGroupKey(true)
 					if err != nil {
 						return nil, err
 					}
@@ -300,7 +300,7 @@ func (p *Parser) parseGroupingRollupCubeArgs(pos int, kind string) ([][]grouping
 				items = append(items, tuple)
 			}
 		} else {
-			k, err := p.parseSingleGroupKey()
+			k, err := p.parseSingleGroupKey(true)
 			if err != nil {
 				return nil, err
 			}
@@ -322,7 +322,20 @@ func (p *Parser) parseGroupingRollupCubeArgs(pos int, kind string) ([][]grouping
 
 // parseSingleGroupKey parses one ordinal position, scalar expression, path, or
 // SELECT output alias as a groupingKey without mutating p.out.GroupBy.
-func (p *Parser) parseSingleGroupKey() (groupingKey, error) {
+func (p *Parser) parseSingleGroupKey(clone bool) (groupingKey, error) {
+	const aggErr = "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row"
+	wrapScalar := func(sc *ScalarExpr) *ScalarExpr {
+		if clone {
+			return cloneScalarExpr(sc)
+		}
+		return sc
+	}
+	wrapPath := func(path *PathExpr) *PathExpr {
+		if clone {
+			return clonePathExpr(path)
+		}
+		return path
+	}
 	pos := p.tok.pos
 	switch {
 	case p.tok.kind == tokNumber:
@@ -333,31 +346,30 @@ func (p *Parser) parseSingleGroupKey() (groupingKey, error) {
 		}
 		col := &p.columns[position-1]
 		if col.Agg != AggNone || col.Window != nil {
-			return groupingKey{}, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+			return groupingKey{}, p.errAt(pos, aggErr)
 		}
 		p.advance()
 		if col.Scalar != nil {
 			if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
-				return groupingKey{}, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+				return groupingKey{}, p.errAt(pos, aggErr)
 			}
-			return groupingKey{scalar: cloneScalarExpr(col.Scalar)}, nil
+			return groupingKey{scalar: wrapScalar(col.Scalar)}, nil
 		}
-		return groupingKey{path: clonePathExpr(col.Path)}, nil
+		return groupingKey{path: wrapPath(col.Path)}, nil
 	case p.startsComputedGroupKey():
 		expr, err := p.parseScalarExpression(scalarSelect)
 		if err != nil {
 			return groupingKey{}, err
 		}
 		if _, hasAgg := expr.dependencyKinds(); hasAgg {
-			return groupingKey{}, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+			return groupingKey{}, p.errAt(pos, aggErr)
 		}
 		if expr.Kind == ScalarPath && expr.Path != nil {
 			return groupingKey{path: expr.Path}, nil
 		}
 		return groupingKey{scalar: expr}, nil
 	default:
-		path, err := p.parseKeyPath(
-			"GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+		path, err := p.parseKeyPath(aggErr)
 		if err != nil {
 			return groupingKey{}, err
 		}
@@ -368,7 +380,7 @@ func (p *Parser) parseSingleGroupKey() (groupingKey, error) {
 				return groupingKey{}, err
 			}
 			if _, hasAgg := expr.dependencyKinds(); hasAgg {
-				return groupingKey{}, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+				return groupingKey{}, p.errAt(pos, aggErr)
 			}
 			return groupingKey{scalar: expr}, nil
 		}
@@ -379,18 +391,18 @@ func (p *Parser) parseSingleGroupKey() (groupingKey, error) {
 				if col.Alias != "" && col.Alias == name && col.Agg == AggNone && col.Window == nil {
 					if col.Scalar != nil {
 						if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
-							return groupingKey{}, p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+							return groupingKey{}, p.errAt(pos, aggErr)
 						}
 						if n := len(p.pending); n > 0 && p.pending[n-1].path == path {
 							p.pending = p.pending[:n-1]
 						}
-						return groupingKey{scalar: cloneScalarExpr(col.Scalar)}, nil
+						return groupingKey{scalar: wrapScalar(col.Scalar)}, nil
 					}
 					if col.Path != nil {
 						if n := len(p.pending); n > 0 && p.pending[n-1].path == path {
 							p.pending = p.pending[:n-1]
 						}
-						return groupingKey{path: clonePathExpr(col.Path)}, nil
+						return groupingKey{path: wrapPath(col.Path)}, nil
 					}
 				}
 			}
@@ -536,38 +548,17 @@ func (p *Parser) lowerGroupingSets() error {
 		return err
 	}
 
-	root := &SetExpr{
-		Kind:      SetSelectExpr,
-		Select:    branches[0],
-		First:     branches[0],
-		Columns:   len(base.Columns),
-		ParamBase: 0,
-		Params:    base.Params,
-		Pos:       base.Columns[0].Pos,
-		End:       -1,
-	}
-	for i := 1; i < len(branches); i++ {
-		right := &SetExpr{
-			Kind:      SetSelectExpr,
-			Select:    branches[i],
-			First:     branches[i],
-			Columns:   len(base.Columns),
-			ParamBase: 0,
-			Params:    base.Params,
-			Pos:       base.Columns[0].Pos,
-			End:       -1,
+	newSelectSet := func(b *SelectStmt) *SetExpr {
+		return &SetExpr{
+			Kind: SetSelectExpr, Select: b, First: b,
+			Columns: len(base.Columns), Params: base.Params, Pos: base.Columns[0].Pos, End: -1,
 		}
+	}
+	root := newSelectSet(branches[0])
+	for i := 1; i < len(branches); i++ {
 		root = &SetExpr{
-			Kind:      SetBinaryExpr,
-			Operation: SetUnionAll,
-			Left:      root,
-			Right:     right,
-			First:     branches[0],
-			Columns:   len(base.Columns),
-			ParamBase: 0,
-			Params:    base.Params,
-			Pos:       base.Columns[0].Pos,
-			End:       -1,
+			Kind: SetBinaryExpr, Operation: SetUnionAll, Left: root, Right: newSelectSet(branches[i]),
+			First: branches[0], Columns: len(base.Columns), Params: base.Params, Pos: base.Columns[0].Pos, End: -1,
 		}
 	}
 

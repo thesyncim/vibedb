@@ -1,20 +1,6 @@
 package sql
 
 // The abstract syntax tree.
-//
-// Every node is a plain struct with exported fields and no methods that hide
-// state, so a lowering pass reads it as data. The tree is deliberately shaped
-// after the engine's own vocabulary rather than after SQL's: a predicate is one
-// tagged node with an n-ary child list, exactly like query's compiledPredicate,
-// because the lowering that consumes this is a rename and a walk rather than a
-// translation. Where SQL has a construct the engine has no counterpart for, the
-// parser rejects it, so no node here exists to represent one. Clauses such as
-// [SelectStmt.Having] and [SelectStmt.Offset] that run around the core scan plan
-// remain explicit nodes and are applied by the statement layer.
-//
-// A tree produced by a [Parser] is owned by that Parser and is valid only until
-// its next Parse; see the Parser documentation. It never points into the
-// statement text, so the source may be reused as soon as Parse returns.
 
 // RowLockMode identifies a PostgreSQL SELECT ... FOR locking strength.
 type RowLockMode uint8
@@ -68,12 +54,6 @@ type SelectStmt struct {
 	GroupBy []*PathExpr
 
 	// Having is the post-aggregation filter, or nil.
-	//
-	// The parser binds every HAVING leaf to a column already in the SELECT list
-	// or to a GROUP BY key. The query statement layer evaluates it after
-	// reduction and before ordering, offset, and limit. Any other lowerer that
-	// cannot supply that step must reject a non-nil Having explicitly; silently
-	// dropping a filter returns wrong rows.
 	Having *Expr
 
 	// Windows holds the named window definitions declared by this SELECT's
@@ -89,10 +69,6 @@ type SelectStmt struct {
 	Limit *Operand
 
 	// Offset is the number of leading rows to skip, or nil.
-	//
-	// The query statement layer applies it after ordering and before limit.
-	// The same rule as Having applies to any other lowerer: reject a non-nil
-	// Offset rather than ignore it.
 	Offset *Operand
 
 	// Params is the number of '?' placeholders in the statement. Placeholder
@@ -105,14 +81,6 @@ type SelectStmt struct {
 	ParamBase int
 
 	// Correlation is the cold outer-reference sidecar of a predicate subquery.
-	// It is nil for top-level statements, uncorrelated predicate subqueries,
-	// CTE definitions, and ordinary derived relations. Keeping the occurrence
-	// map here leaves every PathExpr at its established size and makes the
-	// overwhelmingly common uncorrelated path pay neither storage nor work.
-	//
-	// A consumer must not infer executability from a non-nil sidecar: it records
-	// all syntactically valid correlated shapes so a semantic layer can either
-	// decorrelate them or issue a positioned refusal.
 	Correlation *CorrelationSpec
 
 	// Set is the cold query-expression sidecar. It is nil for an ordinary
@@ -131,8 +99,6 @@ type SelectStmt struct {
 
 // SelectExtensions holds cold optional SELECT clauses that are absent from
 // ordinary queries. Owned by the Parser's reusable slab for zero warm allocs.
-// AsOfSystemTime records a SELECT ... AS OF SYSTEM TIME clause, which pins a
-// historical or bounded-stale HLC read cut across distributed shards.
 type AsOfSystemTime struct {
 	// Raw is the string literal or numeric timestamp argument (for example
 	// "-5s", "2026-05-01T12:00:00Z", or an epoch nanosecond integer). Empty
@@ -242,11 +208,6 @@ type CommonTableExpr struct {
 // RecursiveCTE is validated, allocation-free metadata for the supported SQL
 // recursive shape. Its zero value identifies an ordinary definition, including
 // an ordinary definition authored inside WITH RECURSIVE.
-//
-// Anchor and Term are exact leaves of CommonTableExpr.Query.Set. Their
-// ParamBase values are relative to that CTE body; Query.ParamBase is the body's
-// absolute base in the containing statement. Lowering adds the two with checked
-// arithmetic and never renumbers operands.
 type RecursiveCTE struct {
 	Anchor    *SelectStmt
 	Term      *SelectStmt
@@ -319,13 +280,6 @@ type TableFunction struct {
 
 // CTEReferenceKind classifies a physical-looking relation reference that may
 // instead be an illegal self or forward CTE reference if catalog lookup fails.
-// The parser cannot reject it outright: in
-//
-//	WITH users AS (SELECT * FROM users) SELECT * FROM users
-//
-// the body legally reads a physical table named users when one exists.
-// A catalog-aware binder resolves [TableRef.Name] physically first, then uses
-// this metadata for a positioned undefined-relation diagnostic if it does not.
 type CTEReferenceKind uint8
 
 const (
@@ -345,11 +299,6 @@ type CTEReferenceMetadata struct {
 // visible outer relation. Bindings are unique by (Depth, Source, Segments) and
 // remain in first-reference order, so a prepared lowerer can compile them once
 // and fill the same slots for every outer row.
-//
-// Depth is one for the immediately containing SELECT, two for its parent, and
-// so on. Source indexes that SELECT's From slice. This explicit pair avoids
-// flattening nested lexical scopes or relying on aliases after parsing. Pos
-// identifies the first path occurrence that requested the binding.
 type CorrelationBinding struct {
 	Depth    int
 	Source   int
@@ -455,9 +404,6 @@ type JoinCond struct {
 	// It is nil for USING and CROSS JOIN.
 	Expr *Expr
 	// Using records that the equality came from JOIN ... USING rather than ON.
-	// The distinction is semantic: USING contributes one unqualified output
-	// column whose value is the coalescing of the two keys, while an equivalent
-	// ON equality leaves an unqualified name ambiguous.
 	Using bool
 	// UsingColumns preserves a composite USING list in source order.
 	UsingColumns []string
@@ -705,8 +651,6 @@ type OrderTerm struct {
 	// Output is the one-based SELECT-list ordinal when ORDER BY names a deferred
 	// output alias (for example a window, computed scalar, or aggregate
 	// expression) or uses an explicit positional reference such as ORDER BY 2.
-	// Zero means Path is authoritative. A one-based encoding keeps the zero
-	// value compatible with every existing AST literal.
 	Output int
 	// Scalar is a computed sort key. It is nil for the established path and
 	// output-alias forms. Output remains authoritative when non-zero.
@@ -719,24 +663,11 @@ type OrderTerm struct {
 }
 
 // A PathExpr addresses a value inside one range variable's documents.
-//
-// Segments is empty for the whole document — the form '*' and 'alias.*' take,
-// and the form the engine spells as the empty path spec. See [PathExpr.Spec]
-// for the rendering the engine's path compiler consumes, and the package
-// documentation for how the leading identifier is decided to be a range
-// variable rather than a field.
 type PathExpr struct {
 	// Source is normally an index into [SelectStmt.From].
-	// A path listed by a containing [CorrelationSpec.References] instead indexes
-	// the ancestor From named by that reference's binding.
-	// [ConflictUnresolvedSource] is the one deliberate exception: it marks a
-	// bare top-level column in INSERT ... ON CONFLICT DO UPDATE until the SQL
-	// catalog can decide whether the name is ambiguous or undefined.
 	Source int
 	// MergedUsing is the one-based From index of the USING clause whose merged
 	// output this unqualified path names. Zero means an ordinary source path.
-	// FULL JOIN needs this identity because COALESCE(left,right) cannot be
-	// represented by either qualified input path alone.
 	MergedUsing int32
 	// Type is the path's static SQL type, written by catalog-aware binding
 	// ([BindColumnTypes]). The parser leaves it SQLTypeUnknown, which keeps
@@ -807,8 +738,6 @@ const (
 	// full-string RE2 pattern). Compiled once at query prepare time.
 	ExprRegex
 	// ExprJSONExists is Path ? key, Path ?| ARRAY[...], or Path ?& ARRAY[...].
-	// Value holds the single key for '?'; List holds the keys for '?|'/'?&' with
-	// Insensitive=true distinguishing '?&' (all keys) from '?|' (any key).
 	ExprJSONExists
 	// ExprArrayQuant is Value <op> ANY(Path) / Value <op> ALL(Path).
 	// Insensitive=true marks ALL; false marks ANY/SOME.
@@ -874,12 +803,6 @@ func (o CmpOp) String() string {
 }
 
 // An Expr is one node of a predicate tree.
-//
-// It is a single tagged struct rather than an interface hierarchy for the same
-// reason query's compiledPredicate is: the tree is walked by a switch on the
-// tag in every consumer, an interface would put one indirection and one
-// dynamic dispatch on each node, and a per-kind concrete type would need a
-// per-kind arena to keep parsing allocation-free.
 type Expr struct {
 	Kind ExprKind
 	// Op is meaningful for ExprCompare.
@@ -896,8 +819,6 @@ type Expr struct {
 	AggDistinct bool
 	// Column is the [SelectStmt.Columns] index a HAVING leaf reads, or -1
 	// when the aggregate or GROUP BY key needs a hidden reduction column.
-	// It is -1 everywhere outside HAVING. Hidden dependencies are part of the
-	// same reduction and never extend the public SELECT output.
 	Column int
 	// Path is the left operand of every path-led leaf kind, and nil for boolean
 	// nodes and ExprConstant. It is nil for a COUNT(*) HAVING leaf, matching
@@ -909,8 +830,6 @@ type Expr struct {
 	// HAVING keeps it nil and uses Value or Subquery.
 	RightPath *PathExpr
 	// ScalarLeft and ScalarRight are populated only by scalar predicate kinds.
-	// Keeping them cold avoids widening every existing path leaf with an
-	// interface value or changing its fast lowering representation.
 	ScalarLeft  *ScalarExpr
 	ScalarRight *ScalarExpr
 	// Value is the right operand of ExprCompare and ExprContains.
@@ -940,9 +859,6 @@ const (
 	// OperandString is a '...' string literal, decoded.
 	OperandString OperandKind = iota
 	// OperandNumber is a numeric literal, kept as its exact source spelling.
-	// It is not converted to float64 or int64 here: the engine compares
-	// numbers by exact decimal value, and an integer past float64's mantissa
-	// would lose that exactness on the way through a Go float.
 	OperandNumber
 	// OperandBool is TRUE or FALSE.
 	OperandBool

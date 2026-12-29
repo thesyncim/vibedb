@@ -294,10 +294,6 @@ func decimalSpelling(text string) (string, bool) {
 // literals. A literal that is not valid input for its type is an
 // [InputError], and a comparison of two typed operands without a common
 // operator is an [UndefinedOperatorError].
-//
-// params has one entry per placeholder: a declared type, or SQLTypeUnknown,
-// which receives the type the first typed use infers. The caller coerces a
-// string bound to an inferred slot with [CoerceUnknown] at execution.
 func (s *Statement) CoerceUnknownLiterals(params []SQLType, now time.Time) error {
 	if s == nil {
 		return nil

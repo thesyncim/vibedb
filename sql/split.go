@@ -6,10 +6,6 @@ package sql
 // quoted identifier, a dollar string, or a comment never separates two
 // statements. Every returned text still goes through [ParseStatement]; the
 // split grants no grammar of its own.
-//
-// An empty statement is an error: a separator is meaningful only between two
-// declarations, and one optional trailing semicolon is the only terminator a
-// script may carry.
 func SplitStatements(src string) ([]string, error) {
 	lx := lexer{src: src}
 	var statements []string

@@ -140,8 +140,6 @@ func (p *Parser) parseJoin() (bool, error) {
 // validating ON syntax. Ordinary ON paths are resolved after the complete FROM
 // list is parsed, but a nested predicate subquery resolves immediately in its
 // child parser and must see both the accumulated left side and this relation.
-// The temporary entry is removed before returning; unsupported subqueries are
-// still discarded and no executable ON expression is published for them.
 func (p *Parser) parseJoinCondWithCurrent(ref TableRef) (*JoinCond, error) {
 	base := len(p.from)
 	p.from = append(p.from, ref)
@@ -153,8 +151,6 @@ func (p *Parser) parseJoinCondWithCurrent(ref TableRef) (*JoinCond, error) {
 }
 
 // parseUsingCond lowers every simple name to one explicitly bound equality.
-// The names remain on the condition because SQL exposes one merged,
-// unqualified output per item while retaining both qualified inputs.
 func (p *Parser) parseUsingCond(joinSource int) (*JoinCond, error) {
 	pos := p.tok.pos
 	if err := p.expect(tokLParen, "'(' after USING"); err != nil {

@@ -2,52 +2,56 @@ package sql
 
 import "math/bits"
 
-// The '@>' needle scanner.
-//
-// The right-hand side of containment is a JSON document, not a SQL literal:
-// its strings are double-quoted, its escapes are backslash escapes, and its
-// numbers are JSON numbers. Lexing it with SQL's rules would misread every one
-// of those, so it is delimited structurally straight out of the statement text
-// and kept verbatim.
-//
-// Delimiting is not validating. Whether the needle is a well-formed JSON
-// document is settled when the statement is lowered, by the same indexer that
-// will match it — one implementation of the JSON grammar rather than a second
-// one here that could drift from it. What this must guarantee is only that the
-// value is closed, so the parser resumes at the right byte and an unterminated
-// needle is reported here rather than swallowing the rest of the statement.
+// maxJSONDepth bounds '@>' and bare JSON document needle nesting.
+const maxJSONDepth = 1000
 
-// scanJSONValue reads one JSON value beginning at or after from and returns its
-// exact source text together with the offsets it spans.
-func (p *Parser) scanJSONValue(from int) (text string, start, end int, err error) {
+func (p *Parser) advanceCancelCheck(i, nextCheck int) (int, error) {
+	if p.cancel != nil && i >= nextCheck {
+		if err := p.checkCancellation(); err != nil {
+			return 0, err
+		}
+		return i + parserCancelByteInterval, nil
+	}
+	return nextCheck, nil
+}
+
+func (p *Parser) scanJSONValue(from int) (string, int, int, error) {
+	return p.scanJSONValueMode(from, false, "expected a JSON document after '@>'")
+}
+
+func (p *Parser) scanJSONDocument(from int) (string, int, int, error) {
+	return p.scanJSONValueMode(from, true, "expected a JSON document")
+}
+
+func (p *Parser) scanJSONValueMode(from int, containerOnly bool, emptyMsg string) (text string, start, end int, err error) {
 	src := p.lx.src
 	i := from
-	if err := p.checkCancellation(); err != nil {
-		return "", i, 0, err
-	}
-	nextCheck := i + parserCancelByteInterval
+	nextCheck := i
 	for i < len(src) && isJSONSpace(src[i]) {
-		if i >= nextCheck {
-			if err := p.checkCancellation(); err != nil {
-				return "", i, 0, err
-			}
-			nextCheck = i + parserCancelByteInterval
+		if nextCheck, err = p.advanceCancelCheck(i, nextCheck); err != nil {
+			return "", i, 0, err
 		}
 		i++
 	}
 	if i >= len(src) {
-		return "", i, 0, p.errAt(i, "expected a JSON document after '@>'")
+		return "", i, 0, p.errAt(i, emptyMsg)
 	}
 	start = i
 	switch src[i] {
 	case '{', '[':
 		end, err = p.scanJSONContainer(i)
 	case '"':
+		if containerOnly {
+			return "", start, 0, p.errAt(start, "expected a JSON object or array")
+		}
 		end, err = p.scanJSONString(i)
 	default:
+		if containerOnly {
+			return "", start, 0, p.errAt(start, "expected a JSON object or array")
+		}
 		end, err = p.scanJSONScalar(i)
 		if err == nil && end == start {
-			err = p.errAt(start, "expected a JSON document after '@>'")
+			err = p.errAt(start, emptyMsg)
 		}
 	}
 	if err != nil {
@@ -62,16 +66,11 @@ func (p *Parser) scanJSONContainer(i int) (int, error) {
 	src := p.lx.src
 	start := i
 	depth := 0
-	if err := p.checkCancellation(); err != nil {
-		return 0, err
-	}
-	nextCheck := i + parserCancelByteInterval
+	nextCheck := i
+	var err error
 	for i < len(src) {
-		if i >= nextCheck {
-			if err := p.checkCancellation(); err != nil {
-				return 0, err
-			}
-			nextCheck = i + parserCancelByteInterval
+		if nextCheck, err = p.advanceCancelCheck(i, nextCheck); err != nil {
+			return 0, err
 		}
 		switch src[i] {
 		case '{', '[':
@@ -99,70 +98,46 @@ func (p *Parser) scanJSONContainer(i int) (int, error) {
 	return 0, p.errAt(start, "unterminated JSON document after '@>'")
 }
 
-// maxJSONDepth bounds needle nesting. The scan is iterative, so this is not a
-// stack guard; it is a guard against a fuzz input that is nothing but a
-// megabyte of '[' being reported as a valid needle and handed on to a lowering
-// pass that would then have to reject it.
-const maxJSONDepth = 1000
-
 // scanJSONString returns the offset just past a JSON string, honoring backslash
 // escapes so an escaped quote does not close it early.
 func (p *Parser) scanJSONString(i int) (int, error) {
+	const (
+		lo     = 0x0101010101010101
+		hi     = 0x8080808080808080
+		mask7F = 0x7f7f7f7f7f7f7f7f
+	)
 	src := p.lx.src
+	n := len(src)
 	start := i
 	i++ // opening quote
-	if p.cancel == nil {
-		const (
-			lo     = 0x0101010101010101
-			hi     = 0x8080808080808080
-			mask7F = 0x7f7f7f7f7f7f7f7f
-		)
-		n := len(src)
-		for n-i >= 8 {
-			b := src[i : i+8]
-			w := uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
-				uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
-			xq := w ^ ('"' * lo)
-			xb := w ^ ('\\' * lo)
-			hit := (^(((xq & mask7F) + mask7F) | xq) | ^(((xb & mask7F) + mask7F) | xb)) & hi
-			if hit != 0 {
-				i += bits.TrailingZeros64(hit) / 8
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				return i + 1, nil
-			}
-			i += 8
+	nextCheck := i
+	var err error
+	for n-i >= 8 {
+		if nextCheck, err = p.advanceCancelCheck(i, nextCheck); err != nil {
+			return 0, err
 		}
-		for i < n {
-			switch src[i] {
-			case '\\':
+		b := src[i : i+8]
+		w := uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+			uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+		xq := w ^ ('"' * lo)
+		xb := w ^ ('\\' * lo)
+		hit := (^(((xq & mask7F) + mask7F) | xq) | ^(((xb & mask7F) + mask7F) | xb)) & hi
+		if hit != 0 {
+			i += bits.TrailingZeros64(hit) / 8
+			if src[i] == '\\' {
 				i += 2
-			case '"':
-				return i + 1, nil
-			default:
-				i++
+				continue
 			}
+			return i + 1, nil
 		}
-		return 0, p.errAt(start, "unterminated JSON string after '@>'")
+		i += 8
 	}
-	if err := p.checkCancellation(); err != nil {
-		return 0, err
-	}
-	nextCheck := i + parserCancelByteInterval
-	for i < len(src) {
-		if i >= nextCheck {
-			if err := p.checkCancellation(); err != nil {
-				return 0, err
-			}
-			nextCheck = i + parserCancelByteInterval
+	for i < n {
+		if nextCheck, err = p.advanceCancelCheck(i, nextCheck); err != nil {
+			return 0, err
 		}
 		switch src[i] {
 		case '\\':
-			// A trailing backslash at end of input would step past the end;
-			// the loop condition catches that on the next iteration because
-			// i only ever grows.
 			i += 2
 		case '"':
 			return i + 1, nil
@@ -173,20 +148,14 @@ func (p *Parser) scanJSONString(i int) (int, error) {
 	return 0, p.errAt(start, "unterminated JSON string after '@>'")
 }
 
-// scanJSONScalar returns the offset just past a JSON scalar run: everything up
-// to the first byte that cannot continue a number or a bare keyword.
+// scanJSONScalar returns the offset just past a JSON scalar run.
 func (p *Parser) scanJSONScalar(i int) (int, error) {
 	src := p.lx.src
-	if err := p.checkCancellation(); err != nil {
-		return 0, err
-	}
-	nextCheck := i + parserCancelByteInterval
+	nextCheck := i
+	var err error
 	for i < len(src) {
-		if i >= nextCheck {
-			if err := p.checkCancellation(); err != nil {
-				return 0, err
-			}
-			nextCheck = i + parserCancelByteInterval
+		if nextCheck, err = p.advanceCancelCheck(i, nextCheck); err != nil {
+			return 0, err
 		}
 		c := src[i]
 		if isJSONSpace(c) || c == ',' || c == ')' || c == ']' || c == '}' {

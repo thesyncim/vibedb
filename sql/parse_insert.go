@@ -202,15 +202,6 @@ func (p *Parser) insertParenthesizedSource() bool {
 // remainder as a query. A successful full parse wins, which preserves
 // unquoted, non-reserved names such as RETURNING wherever the query grammar
 // accepts them.
-//
-// On failure, the parser's exact error position bounds a constant-size search
-// for the last top-level RETURNING or ON CONFLICT boundary. Two candidates are
-// sufficient because an unreserved RETURNING may be consumed as a bare table
-// alias, moving the full parse error to the following RETURNING projection.
-// A fixed stack array retains those candidates and at most two prefixes are
-// reparsed. The work is therefore linear in statement size (one full parse,
-// one scan, and at most two prefix parses), rather than one near-full reparse
-// per keyword-shaped identifier.
 func (p *Parser) parseInsertSource() error {
 	start := p.tok.pos
 	child := p.nextSetLeafParser()
@@ -565,80 +556,10 @@ func (p *Parser) parseInsertRow(first bool) (InsertRow, error) {
 // is source-independent: no column/path references, aggregates, SCORE(), or
 // subqueries may appear because a VALUES row has no input relation.
 func (p *Parser) validateInsertValueScalarExpression(expr *ScalarExpr) error {
-	if expr == nil {
-		return nil
-	}
-	switch expr.Kind {
-	case ScalarPath:
-		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
-	case ScalarAggregate:
-		return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
-	case ScalarScore:
-		return p.errAt(expr.Pos, "SCORE() is not allowed in INSERT VALUES")
-	}
-	if err := p.validateInsertValueScalarExpression(expr.Left); err != nil {
-		return err
-	}
-	if err := p.validateInsertValueScalarExpression(expr.Right); err != nil {
-		return err
-	}
-	for i := range expr.Whens {
-		if err := p.validateInsertValuePredicateExpression(expr.Whens[i].Predicate); err != nil {
-			return err
-		}
-		if err := p.validateInsertValueScalarExpression(expr.Whens[i].Match); err != nil {
-			return err
-		}
-		if err := p.validateInsertValueScalarExpression(expr.Whens[i].Result); err != nil {
-			return err
-		}
-	}
-	return p.validateInsertValueScalarExpression(expr.Else)
-}
-
-func (p *Parser) validateInsertValuePredicateExpression(expr *Expr) error {
-	if expr == nil {
-		return nil
-	}
-	if expr.Subquery != nil {
-		return newFeatureNotSupportedError(
-			p.lx.src, expr.Pos,
-			"subqueries are not supported in INSERT VALUES; compute the value before the mutation",
-		)
-	}
-	if expr.Agg != AggNone {
-		return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
-	}
-	if expr.Path != nil || expr.RightPath != nil {
-		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
-	}
-	if err := p.validateInsertValueScalarExpression(expr.ScalarLeft); err != nil {
-		return err
-	}
-	if err := p.validateInsertValueScalarExpression(expr.ScalarRight); err != nil {
-		return err
-	}
-	for _, child := range expr.Kids {
-		if err := p.validateInsertValuePredicateExpression(child); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.validateMutationScalar(expr, true)
 }
 
 // parseDocumentOperand reads a whole JSON document.
-//
-// Three spellings are accepted, and each exists because one of the three ways a
-// document reaches a statement needs it: a '?' placeholder for the ordinary
-// driver case, where the document is a []byte the application already holds; a
-// single-quoted SQL string for a document written inline in SQL text; and a
-// bare JSON object or array, delimited structurally out of the source exactly
-// as the '@>' needle is, so a hand-written statement does not have to double
-// every quote inside its own document.
-//
-// None of the three is validated here. Validation is the store's, performed by
-// the same parser that will index the document, because a second JSON grammar
-// in this package would be a second thing to keep in agreement with the first.
 func (p *Parser) parseDocumentOperand() (Operand, error) {
 	pos := p.tok.pos
 	switch {
@@ -658,39 +579,4 @@ func (p *Parser) parseDocumentOperand() (Operand, error) {
 		return Operand{}, p.errHere("NULL is not a document: a stored document is JSON text, and the JSON document 'null' is written as the literal null inside a placeholder or a quoted string")
 	}
 	return Operand{}, p.errHere("expected a document: '?', a single-quoted JSON string, or a bare JSON object or array")
-}
-
-// scanJSONDocument delimits one bare JSON document out of the statement text.
-// It is scanJSONValue with the diagnostics reworded, since "after '@>'" is
-// wrong here and a wrong position hint is worse than none.
-func (p *Parser) scanJSONDocument(from int) (text string, start, end int, err error) {
-	src := p.lx.src
-	i := from
-	if err := p.checkCancellation(); err != nil {
-		return "", i, 0, err
-	}
-	nextCheck := i + parserCancelByteInterval
-	for i < len(src) && isJSONSpace(src[i]) {
-		if i >= nextCheck {
-			if err := p.checkCancellation(); err != nil {
-				return "", i, 0, err
-			}
-			nextCheck = i + parserCancelByteInterval
-		}
-		i++
-	}
-	if i >= len(src) {
-		return "", i, 0, p.errAt(i, "expected a JSON document")
-	}
-	start = i
-	switch src[i] {
-	case '{', '[':
-		end, err = p.scanJSONContainer(i)
-	default:
-		return "", start, 0, p.errAt(start, "expected a JSON object or array")
-	}
-	if err != nil {
-		return "", start, 0, err
-	}
-	return src[start:end], start, end, nil
 }

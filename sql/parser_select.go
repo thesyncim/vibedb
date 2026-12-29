@@ -35,12 +35,6 @@ const (
 )
 
 // tryAggregate decides whether the current token opens an aggregate call.
-//
-// The decision needs one token of lookahead the parser does not otherwise
-// keep, so the identifier is consumed and handed back when it turns out not to
-// be a call. The lookahead is what lets a document field named "count" or "sum"
-// still be projected: the keyword is an aggregate only when a '(' follows it,
-// and a schemaless store has no schema to forbid such a field.
 func (p *Parser) tryAggregate() (AggKind, token, aggState) {
 	if p.tok.kind != tokIdent {
 		return AggNone, token{}, aggNothing
@@ -433,8 +427,7 @@ func (e *ScalarExpr) typedConstantOutputName() string {
 	return e.CastTypeName()
 }
 
-// CastTypeName is the PostgreSQL name of a cast's target type, which names a
-// result column whose operand has no name of its own.
+// CastTypeName is the PostgreSQL name of a cast's target type.
 func (expr *ScalarExpr) CastTypeName() string {
 	switch expr.Cast {
 	case ScalarCastText:
@@ -442,19 +435,7 @@ func (expr *ScalarExpr) CastTypeName() string {
 	case ScalarCastBoolean:
 		return "bool"
 	case ScalarCastNumeric:
-		switch expr.CastHint {
-		case ScalarCastHintInt2:
-			return "int2"
-		case ScalarCastHintInt4:
-			return "int4"
-		case ScalarCastHintInt8:
-			return "int8"
-		case ScalarCastHintFloat4:
-			return "float4"
-		case ScalarCastHintFloat8:
-			return "float8"
-		}
-		return "numeric"
+		return numericTypeName(expr.CastHint)
 	case ScalarCastJSON:
 		return "json"
 	default:
@@ -575,8 +556,6 @@ func (p *Parser) parseColumnAlias(aliasable bool) (string, error) {
 }
 
 // parseSelectUnnestColumn parses a SELECT item unnest(array_expr) [[AS] name].
-// The item becomes a path to the single column of a FROM item appended by
-// appendSelectSRF once FROM has been read.
 func (p *Parser) parseSelectUnnestColumn(col ResultColumn) (ResultColumn, error) {
 	pos := p.tok.pos
 	if p.selectSRF != nil {

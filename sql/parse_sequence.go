@@ -64,24 +64,16 @@ func (p *Parser) parseDropSequence() error {
 	if err != nil {
 		return err
 	}
-	p.dropSeq.IfExists = exists
 	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
-	p.dropSeq.Name, p.dropSeq.Pos = name, pos
-	multiple := false
-	for p.tok.kind == tokComma {
-		multiple = true
-		p.advance()
-		if _, _, err := p.parseTableName(); err != nil {
-			return err
-		}
+	p.dropSeq.IfExists, p.dropSeq.Name, p.dropSeq.Pos = exists, name, pos
+	multiple, behavior, err := p.consumeExtraDropTables()
+	if err != nil {
+		return err
 	}
-	behavior := p.acceptDropBehavior()
-	if behavior == dropRestrict {
-		p.dropSeq.Restrict = true
-	}
+	p.dropSeq.Restrict = behavior == dropRestrict
 	if multiple || behavior == dropCascade {
 		if err := p.expectEnd(); err != nil {
 			return err
@@ -96,43 +88,26 @@ func (p *Parser) parseDropSequence() error {
 
 func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (SequenceOptions, error) {
 	var opts SequenceOptions
-	for {
-		if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon || (stopAtRParen && p.tok.kind == tokRParen) {
-			break
-		}
+	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon && (!stopAtRParen || p.tok.kind != tokRParen) {
+		var err error
 		switch {
 		case p.atKeyword(kwAs):
 			if opts.HasDataType {
 				return opts, p.errHere("conflicting or redundant AS option in sequence")
 			}
 			p.advance()
-			dt, err := p.parseSequenceDataType()
-			if err != nil {
-				return opts, err
-			}
+			opts.DataType, err = p.parseSequenceDataType()
 			opts.HasDataType = true
-			opts.DataType = dt
-
 		case tokenTextEqual(p.tok, "INCREMENT"):
-			if err := p.parseSequenceIntOption(&opts.HasIncrement, &opts.Increment, false, "INCREMENT", "INCREMENT value", kwBy); err != nil {
-				return opts, err
-			}
-
+			err = p.parseSequenceIntOption(&opts.HasIncrement, &opts.Increment, false, "INCREMENT", "INCREMENT value", kwBy)
 		case tokenTextEqual(p.tok, "MINVALUE"):
-			if err := p.parseSequenceIntOption(&opts.HasMinValue, &opts.MinValue, opts.NoMinValue, "MINVALUE", "MINVALUE", kwNone); err != nil {
-				return opts, err
-			}
-
+			err = p.parseSequenceIntOption(&opts.HasMinValue, &opts.MinValue, opts.NoMinValue, "MINVALUE", "MINVALUE", kwNone)
 		case tokenTextEqual(p.tok, "MAXVALUE"):
-			if err := p.parseSequenceIntOption(&opts.HasMaxValue, &opts.MaxValue, opts.NoMaxValue, "MAXVALUE", "MAXVALUE", kwNone); err != nil {
-				return opts, err
-			}
-
+			err = p.parseSequenceIntOption(&opts.HasMaxValue, &opts.MaxValue, opts.NoMaxValue, "MAXVALUE", "MAXVALUE", kwNone)
 		case tokenTextEqual(p.tok, "START"):
-			if err := p.parseSequenceIntOption(&opts.HasStart, &opts.Start, false, "START", "START value", kwWith); err != nil {
-				return opts, err
-			}
-
+			err = p.parseSequenceIntOption(&opts.HasStart, &opts.Start, false, "START", "START value", kwWith)
+		case tokenTextEqual(p.tok, "CACHE"):
+			err = p.parseSequenceIntOption(&opts.HasCache, &opts.Cache, false, "CACHE", "CACHE value", kwNone)
 		case tokenTextEqual(p.tok, "RESTART"):
 			if !allowRestart {
 				return opts, p.errHere("RESTART is only valid in ALTER SEQUENCE")
@@ -142,36 +117,16 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 			}
 			p.advance()
 			opts.HasRestart = true
-			if p.atKeyword(kwWith) {
-				p.advance()
-				val, err := p.parseSignedInt64("RESTART value")
-				if err != nil {
-					return opts, err
-				}
+			if p.acceptKeyword(kwWith) || p.tok.kind == tokNumber || p.tok.kind == tokMinus || p.tok.kind == tokPlus {
+				opts.RestartValue, err = p.parseSignedInt64("RESTART value")
 				opts.HasRestartValue = true
-				opts.RestartValue = val
-			} else if p.tok.kind == tokNumber || p.tok.kind == tokMinus || p.tok.kind == tokPlus {
-				val, err := p.parseSignedInt64("RESTART value")
-				if err != nil {
-					return opts, err
-				}
-				opts.HasRestartValue = true
-				opts.RestartValue = val
 			}
-
-		case tokenTextEqual(p.tok, "CACHE"):
-			if err := p.parseSequenceIntOption(&opts.HasCache, &opts.Cache, false, "CACHE", "CACHE value", kwNone); err != nil {
-				return opts, err
-			}
-
 		case tokenTextEqual(p.tok, "CYCLE"):
 			if opts.HasCycle {
 				return opts, p.errHere("conflicting or redundant CYCLE option in sequence")
 			}
 			p.advance()
-			opts.HasCycle = true
-			opts.Cycle = true
-
+			opts.HasCycle, opts.Cycle = true, true
 		case tokenTextEqual(p.tok, "NO"):
 			p.advance()
 			switch {
@@ -179,31 +134,27 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 				if opts.HasMinValue || opts.NoMinValue {
 					return opts, p.errHere("conflicting or redundant MINVALUE option in sequence")
 				}
-				p.advance()
 				opts.NoMinValue = true
 			case tokenTextEqual(p.tok, "MAXVALUE"):
 				if opts.HasMaxValue || opts.NoMaxValue {
 					return opts, p.errHere("conflicting or redundant MAXVALUE option in sequence")
 				}
-				p.advance()
 				opts.NoMaxValue = true
 			case tokenTextEqual(p.tok, "CYCLE"):
 				if opts.HasCycle {
 					return opts, p.errHere("conflicting or redundant CYCLE option in sequence")
 				}
-				p.advance()
-				opts.HasCycle = true
-				opts.Cycle = false
+				opts.HasCycle, opts.Cycle = true, false
 			default:
 				return opts, p.errHere("expected MINVALUE, MAXVALUE, or CYCLE after NO")
 			}
-
+			p.advance()
 		case !stopAtRParen && tokenTextEqual(p.tok, "OWNED"):
 			if opts.HasOwnedBy {
 				return opts, p.errHere("conflicting or redundant OWNED BY option in sequence")
 			}
 			p.advance() // OWNED
-			if err := p.expectKeyword(kwBy, "BY after OWNED"); err != nil {
+			if err = p.expectKeyword(kwBy, "BY after OWNED"); err != nil {
 				return opts, err
 			}
 			opts.HasOwnedBy = true
@@ -212,7 +163,6 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 				p.advance()
 				continue
 			}
-			// OWNED BY [public.]table.column
 			parts, err := p.parseDottedObjectName(2, 3, "a table.column target after OWNED BY")
 			if err != nil {
 				return opts, err
@@ -221,15 +171,14 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 				if !equalFoldASCII(parts[0], "public") {
 					return opts, p.errHere("OWNED BY schema prefix outside public is not supported")
 				}
-				opts.OwnedByTable = parts[1]
-				opts.OwnedByColumn = parts[2]
-			} else {
-				opts.OwnedByTable = parts[0]
-				opts.OwnedByColumn = parts[1]
+				parts = parts[1:]
 			}
-
+			opts.OwnedByTable, opts.OwnedByColumn = parts[0], parts[1]
 		default:
 			return opts, p.errHere("unexpected token in sequence options")
+		}
+		if err != nil {
+			return opts, err
 		}
 	}
 	return opts, nil
@@ -293,4 +242,66 @@ func (p *Parser) parseSignedInt64(context string) (int64, error) {
 		return 0, p.errfAt(pos, "invalid 64-bit integer %q for %s", text, context)
 	}
 	return val, nil
+}
+
+// SequenceOptions holds parsed sequence options for CREATE SEQUENCE,
+// ALTER SEQUENCE, and GENERATED ... AS IDENTITY ( ... ).
+type SequenceOptions struct {
+	HasDataType bool
+	DataType    string // "SMALLINT", "INTEGER", or "BIGINT"
+
+	HasIncrement bool
+	Increment    int64
+
+	HasMinValue bool
+	NoMinValue  bool
+	MinValue    int64
+
+	HasMaxValue bool
+	NoMaxValue  bool
+	MaxValue    int64
+
+	HasStart bool
+	Start    int64
+
+	HasRestart      bool
+	HasRestartValue bool
+	RestartValue    int64
+
+	HasCache bool
+	Cache    int64
+
+	HasCycle bool
+	Cycle    bool
+
+	HasOwnedBy    bool
+	OwnedByNone   bool
+	OwnedByTable  string
+	OwnedByColumn string
+}
+
+// CreateSequenceStmt is one parsed CREATE SEQUENCE statement.
+type CreateSequenceStmt struct {
+	Name        string
+	IfNotExists bool
+	Options     SequenceOptions
+	Pos         int
+}
+
+// AlterSequenceStmt is one parsed ALTER SEQUENCE statement.
+type AlterSequenceStmt struct {
+	Name       string
+	IfExists   bool
+	Options    SequenceOptions
+	HasOwnerTo bool
+	OwnerTo    string
+	Pos        int
+}
+
+// DropSequenceStmt is one parsed DROP SEQUENCE statement.
+type DropSequenceStmt struct {
+	Name     string
+	IfExists bool
+	Restrict bool
+	Pos      int
 }

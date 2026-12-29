@@ -6,12 +6,6 @@ import (
 )
 
 // parseDerivedTableRef parses the parenthesized SELECT of a derived relation.
-// The nested statement uses the same child-parser path as predicate subqueries,
-// which preserves independent FROM scope, arena ownership, nesting limits,
-// cancellation, position rebasing, and placeholder accounting in one place.
-// parseUnnestTableRef lowers PostgreSQL FROM unnest(ARRAY[...], ...) [WITH ORDINALITY] [AS alias [(c1, c2, ...)]]
-// directly into a native RelationDerived VALUES relation so joins, filters,
-// ordering, CTEs, and distributed execution work with zero extra runtime code.
 func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	p.advance() // '('
 	if !p.unnestArgsAreLiteralArrays() {

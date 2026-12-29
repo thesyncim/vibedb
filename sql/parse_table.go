@@ -368,18 +368,17 @@ func (p *Parser) parseOnCommitClause() (TempTableOnCommit, int, error) {
 	}
 	p.advance() // COMMIT
 	switch {
-	case tokenTextEqual(p.tok, "PRESERVE"):
+	case tokenTextEqual(p.tok, "PRESERVE"), p.atKeyword(kwDelete):
+		action := OnCommitPreserveRows
+		word := "PRESERVE"
+		if p.atKeyword(kwDelete) {
+			action, word = OnCommitDeleteRows, "DELETE"
+		}
 		p.advance()
-		if err := p.expectKeyword(kwRows, "ROWS after ON COMMIT PRESERVE"); err != nil {
+		if err := p.expectKeyword(kwRows, "ROWS after ON COMMIT "+word); err != nil {
 			return OnCommitPreserveRows, pos, err
 		}
-		return OnCommitPreserveRows, pos, nil
-	case p.atKeyword(kwDelete):
-		p.advance()
-		if err := p.expectKeyword(kwRows, "ROWS after ON COMMIT DELETE"); err != nil {
-			return OnCommitPreserveRows, pos, err
-		}
-		return OnCommitDeleteRows, pos, nil
+		return action, pos, nil
 	case p.atKeyword(kwDrop):
 		p.advance()
 		return OnCommitDrop, pos, nil

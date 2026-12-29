@@ -28,50 +28,31 @@ func isPublicSchemaToken(tok token) bool {
 	return tok.kind == tokQuotedIdent && tok.text == "public"
 }
 
-// isSupportedSessionGUC reports whether name is a standard PostgreSQL session
-// GUC accepted by SET / RESET in embedded SQL (including all standard pg_dump
-// preamble settings).
+var supportedSessionGUCs = map[string]struct{}{
+	"application_name": {}, "bytea_output": {}, "client_encoding": {},
+	"check_function_bodies": {}, "client_min_messages": {}, "default_tablespace": {},
+	"default_table_access_method": {}, "default_transaction_isolation": {},
+	"default_transaction_read_only": {}, "datestyle": {}, "extra_float_digits": {},
+	"idle_in_transaction_session_timeout": {}, "idle_session_timeout": {},
+	"intervalstyle": {}, "lock_timeout": {}, "row_security": {},
+	"statement_timeout": {}, "standard_conforming_strings": {}, "search_path": {},
+	"synchronous_commit": {}, "timezone": {}, "transaction_timeout": {}, "xmloption": {},
+}
+
 func isSupportedSessionGUC(name string) bool {
 	if len(name) < 4 || len(name) > 40 {
 		return false
 	}
-	switch name[0] | 0x20 {
-	case 'a':
-		return equalFoldASCII(name, "application_name")
-	case 'b':
-		return equalFoldASCII(name, "bytea_output")
-	case 'c':
-		return equalFoldASCII(name, "client_encoding") ||
-			equalFoldASCII(name, "check_function_bodies") ||
-			equalFoldASCII(name, "client_min_messages")
-	case 'd':
-		return equalFoldASCII(name, "default_tablespace") ||
-			equalFoldASCII(name, "default_table_access_method") ||
-			equalFoldASCII(name, "default_transaction_isolation") ||
-			equalFoldASCII(name, "default_transaction_read_only") ||
-			equalFoldASCII(name, "datestyle")
-	case 'e':
-		return equalFoldASCII(name, "extra_float_digits")
-	case 'i':
-		return equalFoldASCII(name, "idle_in_transaction_session_timeout") ||
-			equalFoldASCII(name, "idle_session_timeout") ||
-			equalFoldASCII(name, "intervalstyle")
-	case 'l':
-		return equalFoldASCII(name, "lock_timeout")
-	case 'r':
-		return equalFoldASCII(name, "row_security")
-	case 's':
-		return equalFoldASCII(name, "statement_timeout") ||
-			equalFoldASCII(name, "standard_conforming_strings") ||
-			equalFoldASCII(name, "search_path") ||
-			equalFoldASCII(name, "synchronous_commit")
-	case 't':
-		return equalFoldASCII(name, "timezone") ||
-			equalFoldASCII(name, "transaction_timeout")
-	case 'x':
-		return equalFoldASCII(name, "xmloption")
+	var buf [40]byte
+	for i := range len(name) {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
 	}
-	return false
+	_, ok := supportedSessionGUCs[string(buf[:len(name)])]
+	return ok
 }
 
 // parseComment parses:

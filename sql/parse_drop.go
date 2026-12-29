@@ -32,14 +32,14 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.DropExtension = KindDropExtension, &p.dropExt
 		return p.parseDropExtension()
-	case tokenTextEqual(p.tok, "PROCEDURE"):
-		dst.Kind, dst.DropFunction = KindDropProcedure, &p.dropFunc
+	case tokenTextEqual(p.tok, "PROCEDURE"), tokenTextEqual(p.tok, "FUNCTION"):
+		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
+		if tokenTextEqual(p.tok, "PROCEDURE") {
+			dst.Kind = KindDropProcedure
+		}
 		return p.parseDropFunction()
 	case tokenTextEqual(p.tok, "TRIGGER"):
 		return p.parseDropTrigger(dst)
-	case tokenTextEqual(p.tok, "FUNCTION"):
-		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
-		return p.parseDropFunction()
 	case tokenTextEqual(p.tok, "PROPERTY"):
 		dst.Kind, dst.DropPropertyGraph = KindDropPropertyGraph, &p.dropGraph
 		return p.parseDropPropertyGraph()
@@ -67,36 +67,38 @@ func (p *Parser) parseDropTable() error {
 	if err != nil {
 		return err
 	}
-	p.drop.IfExists = exists
 	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
-	p.drop.Table, p.drop.Pos = name, pos
-	multiple := false
-	if p.tok.kind == tokComma {
-		multiple = true
-		for p.tok.kind == tokComma {
-			p.advance()
-			if _, _, err := p.parseTableName(); err != nil {
-				return err
-			}
-		}
+	p.drop.IfExists, p.drop.Table, p.drop.Pos = exists, name, pos
+	multiple, behavior, err := p.consumeExtraDropTables()
+	if err != nil {
+		return err
 	}
-	behavior := p.acceptDropBehavior()
 	if multiple {
 		if err := p.expectEnd(); err != nil {
 			return err
 		}
-		return p.featureNotSupportedHere(
-			"DROP TABLE of multiple tables is not supported",
-		)
+		return p.featureNotSupportedHere("DROP TABLE of multiple tables is not supported")
 	}
 	p.drop.Cascade = behavior == dropCascade
 	if err := p.rejectAlias(); err != nil {
 		return err
 	}
 	return p.expectEnd()
+}
+
+func (p *Parser) consumeExtraDropTables() (bool, dropBehavior, error) {
+	multiple := false
+	for p.tok.kind == tokComma {
+		multiple = true
+		p.advance()
+		if _, _, err := p.parseTableName(); err != nil {
+			return false, dropBehaviorNone, err
+		}
+	}
+	return multiple, p.acceptDropBehavior(), nil
 }
 
 func (p *Parser) parseDropIndex() error {
@@ -106,21 +108,18 @@ func (p *Parser) parseDropIndex() error {
 	if err != nil {
 		return err
 	}
-	p.dropIndex.IfExists = exists
-	p.dropIndex.Pos = p.tok.pos
+	p.dropIndex.IfExists, p.dropIndex.Pos = exists, p.tok.pos
 	name, err := p.parseIndexName("an index name")
 	if err != nil {
 		return err
 	}
 	p.dropIndex.Name = name
 	multiple := false
-	if p.tok.kind == tokComma {
+	for p.tok.kind == tokComma {
 		multiple = true
-		for p.tok.kind == tokComma {
-			p.advance()
-			if _, err := p.parseIndexName("an index name"); err != nil {
-				return err
-			}
+		p.advance()
+		if _, err := p.parseIndexName("an index name"); err != nil {
+			return err
 		}
 	}
 	behavior := p.acceptDropBehavior()
@@ -129,29 +128,21 @@ func (p *Parser) parseDropIndex() error {
 			return err
 		}
 		if multiple {
-			return p.featureNotSupportedHere(
-				"DROP INDEX of multiple indexes is not supported",
-			)
+			return p.featureNotSupportedHere("DROP INDEX of multiple indexes is not supported")
 		}
-		return p.featureNotSupportedHere(
-			"DROP INDEX CASCADE is not supported",
-		)
+		return p.featureNotSupportedHere("DROP INDEX CASCADE is not supported")
 	}
 	if p.acceptKeyword(kwOn) {
 		table, pos, err := p.parseTableName()
 		if err != nil {
 			return err
 		}
-		p.dropIndex.Table = table
-		p.dropIndex.HasTable = true
-		p.dropIndex.TablePos = pos
+		p.dropIndex.Table, p.dropIndex.HasTable, p.dropIndex.TablePos = table, true, pos
 		if p.acceptDropBehavior() == dropCascade {
 			if err := p.expectEnd(); err != nil {
 				return err
 			}
-			return p.featureNotSupportedHere(
-				"DROP INDEX CASCADE is not supported",
-			)
+			return p.featureNotSupportedHere("DROP INDEX CASCADE is not supported")
 		}
 		if err := p.rejectAlias(); err != nil {
 			return err
@@ -380,4 +371,52 @@ func (p *Parser) consumeUnsupportedParenthesized() error {
 
 func tokenTextEqual(tok token, value string) bool {
 	return tok.kind == tokIdent && equalFoldASCII(tok.text, value)
+}
+
+// A DropTableStmt is one parsed DROP TABLE.
+type DropTableStmt struct {
+	// Table is the table removed from the SQL catalog.
+	Table string
+	// IfExists makes dropping an absent table a successful no-op.
+	IfExists bool
+	// Cascade drops dependent foreign key constraints referencing Table.
+	Cascade bool
+	// Pos is the byte offset of the table name.
+	Pos int
+}
+
+// A TruncateStmt is one parsed TRUNCATE [TABLE] table [, ...]
+// [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT] statement.
+type TruncateStmt struct {
+	// Table is the first table whose documents are to be removed.
+	Table string
+	// Pos is the byte offset of the first table name.
+	Pos int
+	// Tables lists all target tables in source order (always len >= 1,
+	// with Tables[0] == Table).
+	Tables []string
+	// Positions lists the byte offset of each target in Tables.
+	Positions []int
+	// RestartIdentity resets owned sequences when RESTART IDENTITY is specified.
+	RestartIdentity bool
+	// ContinueIdentity records explicit CONTINUE IDENTITY.
+	ContinueIdentity bool
+	// Cascade truncates tables referencing any target via foreign keys.
+	Cascade bool
+}
+
+// A DropIndexStmt is one parsed DROP INDEX statement.
+type DropIndexStmt struct {
+	// Name is the index removed from the catalog.
+	Name string
+	// IfExists makes an absent index a successful no-op.
+	IfExists bool
+	// Table is the optional table named by ON.
+	Table string
+	// HasTable records whether ON table was present.
+	HasTable bool
+	// Pos is the byte offset of the index name.
+	Pos int
+	// TablePos is the byte offset of Table when HasTable is true.
+	TablePos int
 }

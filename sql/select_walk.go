@@ -43,9 +43,6 @@ func EachSubquery(s *SelectStmt, visit func(*SelectStmt) error) error {
 // own query, the SELECTs that stand for its WHERE and RETURNING clauses, and
 // the subqueries of its expressions. A query that tree keeps as text only,
 // as a data-modifying CTE does, is not visited.
-//
-// It fails on a kind of relation or expression it does not know, because that
-// one may hold a query where the walk does not look.
 func WalkStatementSelects(tree *Statement, visit func(*SelectStmt) error) error {
 	w := selectWalk{visit: visit, strict: true}
 	return w.statement(tree)
@@ -453,9 +450,6 @@ func (w *selectWalk) orderBy(terms []OrderTerm) error {
 // order: function arguments and join conditions of FROM, every part of the
 // SELECT list including FILTER, aggregate ORDER BY and window definitions,
 // WHERE, HAVING and the keys of WINDOW, DISTINCT ON, GROUP BY and ORDER BY.
-// It enters neither the expressions themselves nor the queries of WITH, FROM
-// and set operations. A pass over the expressions of a SELECT must use it, so
-// that a clause added to the syntax reaches every pass.
 func EachExpr(s *SelectStmt, scalar func(*ScalarExpr) error, predicate func(*Expr) error) error {
 	list := func(exprs []*ScalarExpr) error {
 		for _, e := range exprs {

@@ -15,9 +15,6 @@ type ComputedOperand struct {
 // shape as id = $1. The new parameters follow the statement's own, in the
 // order of the result; constant refuses functions whose result must be
 // computed for each row.
-//
-// It runs after [BindStatementTypes], whose params it takes, and appends to
-// dst.
 func BindComputedOperands(dst []ComputedOperand, tree *Statement, params []SQLType, constant func(function string) bool) []ComputedOperand {
 	if tree == nil {
 		return dst

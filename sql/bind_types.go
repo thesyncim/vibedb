@@ -16,14 +16,6 @@ type ColumnTypeFunc func(table, pointer string) SQLType
 // propagate through any nesting. Correlated paths resolve against the
 // enclosing statement that owns them. Paths that name nothing typed keep
 // SQLTypeUnknown.
-//
-// Binding is part of catalog-aware analysis: the query compiler reads the
-// annotations and resolves every operator from static types alone. It runs
-// once per prepare over a freshly parsed tree, so it may write the tree.
-//
-// Binding also resolves min and max against their argument type, as
-// PostgreSQL's function lookup does: an argument type with no min or max
-// (boolean, uuid, bytea) is an [UndefinedAggregateError].
 func BindColumnTypes(root *SelectStmt, column ColumnTypeFunc) error {
 	if root == nil || column == nil {
 		return nil

@@ -94,6 +94,12 @@ func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
 	p.alter.IfExists = p.alter.TableIfExists || op.IfExists
 }
 
+func (p *Parser) acceptOptionalColumn() {
+	if tokenTextEqual(p.tok, "COLUMN") {
+		p.advance()
+	}
+}
+
 func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 	op := AlterTableOp{Pos: p.tok.pos}
 	p.advance() // RENAME
@@ -103,8 +109,7 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 		if err != nil {
 			return op, err
 		}
-		op.Action = AlterRenameTable
-		op.NewName = newTable
+		op.Action, op.NewName = AlterRenameTable, newTable
 		return op, nil
 	}
 	if tokenTextEqual(p.tok, "CONSTRAINT") {
@@ -121,14 +126,10 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 		if err != nil {
 			return op, err
 		}
-		op.Action = AlterRenameConstraint
-		op.OldName = oldName
-		op.NewName = newName
+		op.Action, op.OldName, op.NewName = AlterRenameConstraint, oldName, newName
 		return op, nil
 	}
-	if tokenTextEqual(p.tok, "COLUMN") {
-		p.advance()
-	}
+	p.acceptOptionalColumn()
 	colPos := p.tok.pos
 	path, err := p.parsePath(false)
 	if err != nil {
@@ -142,9 +143,7 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 	if err != nil {
 		return op, err
 	}
-	op.Action = AlterRenameColumn
-	op.Column = ColumnDef{Path: path, Pos: colPos}
-	op.NewName = newCol
+	op.Action, op.Column, op.NewName = AlterRenameColumn, ColumnDef{Path: path, Pos: colPos}, newCol
 	return op, nil
 }
 
@@ -164,15 +163,12 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		if p.atKeyword(kwPrimary) || p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") || tokenTextEqual(p.tok, "EXCLUDE") {
 			return p.parseAlterAddConstraintOp(op.Pos, "")
 		}
-		if tokenTextEqual(p.tok, "COLUMN") {
-			p.advance()
-		}
+		p.acceptOptionalColumn()
 		exists, err := p.parseIfNotExists()
 		if err != nil {
 			return op, err
 		}
-		op.Action = AlterAddColumn
-		op.IfNotExists = exists
+		op.Action, op.IfNotExists = AlterAddColumn, exists
 		column, err := p.parseColumnDef()
 		if err != nil {
 			return op, err
@@ -191,24 +187,19 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 			if err != nil {
 				return op, err
 			}
-			op.IfExists = exists
 			cname, err := p.parseAliasName("a constraint name")
 			if err != nil {
 				return op, err
 			}
-			op.Action = AlterDropConstraint
-			op.NewName = cname
+			op.Action, op.IfExists, op.NewName = AlterDropConstraint, exists, cname
 			_ = p.acceptDropBehavior()
 			return op, nil
 		}
-		if tokenTextEqual(p.tok, "COLUMN") {
-			p.advance()
-		}
+		p.acceptOptionalColumn()
 		exists, err := p.parseIfExists()
 		if err != nil {
 			return op, err
 		}
-		op.IfExists = exists
 		colPos := p.tok.pos
 		path, err := p.parsePath(false)
 		if err != nil {
@@ -217,15 +208,12 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		if p.acceptDropBehavior() == dropCascade {
 			return op, p.featureNotSupportedHere("ALTER TABLE DROP COLUMN CASCADE is not supported")
 		}
-		op.Action = AlterDropColumn
-		op.Column = ColumnDef{Path: path, Pos: colPos}
+		op.Action, op.IfExists, op.Column = AlterDropColumn, exists, ColumnDef{Path: path, Pos: colPos}
 		return op, nil
 
 	case tokenTextEqual(p.tok, "ALTER"):
 		p.advance()
-		if tokenTextEqual(p.tok, "COLUMN") {
-			p.advance()
-		}
+		p.acceptOptionalColumn()
 		colPos := p.tok.pos
 		path, err := p.parsePath(false)
 		if err != nil {

@@ -4,6 +4,45 @@ import "strconv"
 
 // Column definitions and SQL type parsing.
 
+const (
+	colTypeDouble uint8 = 1 << iota
+	colTypeCharacter
+	colTypeTimestamp
+	colTypeTime
+	colTypeVector
+	colTypeSparseVec
+)
+
+type colTypeSpec struct {
+	sqlType  string
+	modified string
+	serial   SerialKind
+	exact    bool
+	flags    uint8
+}
+
+var columnTypeSpecs = map[string]colTypeSpec{
+	"SMALLSERIAL": {sqlType: "SMALLINT", serial: SerialSmall}, "SERIAL2": {sqlType: "SMALLINT", serial: SerialSmall},
+	"SERIAL": {sqlType: "INTEGER", serial: SerialInt}, "SERIAL4": {sqlType: "INTEGER", serial: SerialInt},
+	"BIGSERIAL": {sqlType: "BIGINT", serial: SerialBig}, "SERIAL8": {sqlType: "BIGINT", serial: SerialBig},
+	"SMALLINT": {sqlType: "SMALLINT"}, "INT2": {sqlType: "SMALLINT"}, "TINYINT": {sqlType: "SMALLINT"},
+	"INTEGER": {sqlType: "INTEGER"}, "INT": {sqlType: "INTEGER"}, "INT4": {sqlType: "INTEGER"},
+	"BIGINT": {sqlType: "BIGINT"}, "INT8": {sqlType: "BIGINT"}, "OID": {sqlType: "OID"},
+	"NUMERIC": {sqlType: "NUMERIC", modified: "NUMERIC", exact: true}, "DECIMAL": {sqlType: "NUMERIC", modified: "NUMERIC", exact: true},
+	"MONEY":  {sqlType: "NUMERIC", exact: true},
+	"DOUBLE": {sqlType: "DOUBLE PRECISION", flags: colTypeDouble},
+	"FLOAT":  {sqlType: "DOUBLE PRECISION"}, "FLOAT8": {sqlType: "DOUBLE PRECISION"}, "REAL": {sqlType: "DOUBLE PRECISION"}, "FLOAT4": {sqlType: "DOUBLE PRECISION"},
+	"DATE": {sqlType: "DATE"}, "TIME": {sqlType: "TIME", flags: colTypeTime}, "TIMETZ": {sqlType: "TIMETZ"},
+	"INTERVAL": {sqlType: "INTERVAL"}, "TIMESTAMP": {sqlType: "TIMESTAMP", flags: colTypeTimestamp},
+	"DATETIME": {sqlType: "TIMESTAMP"}, "TIMESTAMPTZ": {sqlType: "TIMESTAMPTZ"},
+	"UUID": {sqlType: "UUID"}, "BYTEA": {sqlType: "BYTEA"}, "JSON": {sqlType: "JSON"}, "JSONB": {sqlType: "JSONB"},
+	"DATERANGE": {sqlType: "DATERANGE"}, "TSVECTOR": {sqlType: "TSVECTOR"}, "TSQUERY": {sqlType: "TSQUERY"},
+	"VECTOR": {sqlType: "VECTOR", flags: colTypeVector}, "SPARSEVEC": {sqlType: "SPARSEVEC", flags: colTypeSparseVec},
+	"VARCHAR": {modified: "VARCHAR"}, "BPCHAR": {modified: "BPCHAR"},
+	"CHAR": {sqlType: "BPCHAR(1)", modified: "BPCHAR"}, "NCHAR": {sqlType: "BPCHAR(1)", modified: "BPCHAR"},
+	"CHARACTER": {sqlType: "BPCHAR(1)", modified: "BPCHAR", flags: colTypeCharacter},
+}
+
 func (p *Parser) parseColumnDef() (ColumnDef, error) {
 	column := ColumnDef{Pos: p.tok.pos}
 	path, err := p.parsePath(false)
@@ -277,69 +316,14 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	)
 	// modified is the type whose length or precision the column keeps:
 	// VARCHAR(n), BPCHAR(n) or NUMERIC(p,s), as they are recorded.
-	switch string(name) {
-	case "SMALLSERIAL", "SERIAL2":
-		serial, sqlType = SerialSmall, "SMALLINT"
-	case "SERIAL", "SERIAL4":
-		serial, sqlType = SerialInt, "INTEGER"
-	case "BIGSERIAL", "SERIAL8":
-		serial, sqlType = SerialBig, "BIGINT"
-	case "SMALLINT", "INT2", "TINYINT":
-		sqlType = "SMALLINT"
-	case "INTEGER", "INT", "INT4":
-		sqlType = "INTEGER"
-	case "BIGINT", "INT8":
-		sqlType = "BIGINT"
-	case "OID":
-		sqlType = "OID"
-	case "NUMERIC", "DECIMAL":
-		exactNumeric, sqlType, modified = true, "NUMERIC", "NUMERIC"
-	case "MONEY":
-		exactNumeric, sqlType = true, "NUMERIC"
-	case "DOUBLE":
-		sqlType, isDouble = "DOUBLE PRECISION", true
-	case "FLOAT", "FLOAT8", "REAL", "FLOAT4":
-		sqlType = "DOUBLE PRECISION"
-	case "DATE":
-		sqlType = "DATE"
-	case "TIME":
-		sqlType, isTime = "TIME", true
-	case "TIMETZ":
-		sqlType = "TIMETZ"
-	case "INTERVAL":
-		sqlType = "INTERVAL"
-	case "TIMESTAMP":
-		sqlType, isTimestamp = "TIMESTAMP", true
-	case "DATETIME":
-		sqlType = "TIMESTAMP"
-	case "TIMESTAMPTZ":
-		sqlType = "TIMESTAMPTZ"
-	case "UUID":
-		sqlType = "UUID"
-	case "BYTEA":
-		sqlType = "BYTEA"
-	case "JSON":
-		sqlType = "JSON"
-	case "JSONB":
-		sqlType = "JSONB"
-	case "DATERANGE":
-		sqlType = "DATERANGE"
-	case "TSVECTOR":
-		sqlType = "TSVECTOR"
-	case "TSQUERY":
-		sqlType = "TSQUERY"
-	case "VECTOR":
-		sqlType, isVector = "VECTOR", true
-	case "SPARSEVEC":
-		sqlType, isSparseVec = "SPARSEVEC", true
-	case "VARCHAR":
-		modified = "VARCHAR"
-	case "CHAR", "NCHAR":
-		modified, sqlType = "BPCHAR", "BPCHAR(1)" // the length PostgreSQL gives a bare CHAR
-	case "CHARACTER":
-		modified, sqlType, isCharacter = "BPCHAR", "BPCHAR(1)", true
-	case "BPCHAR":
-		modified = "BPCHAR"
+	if spec, ok := columnTypeSpecs[string(name)]; ok {
+		serial, exactNumeric, sqlType, modified = spec.serial, spec.exact, spec.sqlType, spec.modified
+		isDouble = spec.flags&colTypeDouble != 0
+		isCharacter = spec.flags&colTypeCharacter != 0
+		isTimestamp = spec.flags&colTypeTimestamp != 0
+		isTime = spec.flags&colTypeTime != 0
+		isVector = spec.flags&colTypeVector != 0
+		isSparseVec = spec.flags&colTypeSparseVec != 0
 	}
 	isTimestampOrTime := isTimestamp || isTime
 	var vectorDim int
@@ -365,22 +349,17 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		}
 		modTok := p.tok
 		p.advance()
-		if isVector {
-			dim, valid := parsePositiveVectorDim(modTok.text)
+		if isVector || isSparseVec {
+			label, maxDim, parseFn := "VECTOR", 65536, parsePositiveVectorDim
+			if isSparseVec {
+				label, maxDim, parseFn = "SPARSEVEC", 1000000, parsePositiveSparseOrVectorDim
+			}
+			dim, valid := parseFn(modTok.text)
 			if !valid {
-				return 0, SerialNone, false, "", 0, p.errAt(modTok.pos, "VECTOR dimension must be a positive integer between 1 and 65536")
+				return 0, SerialNone, false, "", 0, p.errfAt(modTok.pos, "%s dimension must be a positive integer between 1 and %d", label, maxDim)
 			}
 			if p.tok.kind == tokComma {
-				return 0, SerialNone, false, "", 0, p.errHere("VECTOR accepts a single positive integer dimension")
-			}
-			vectorDim = dim
-		} else if isSparseVec {
-			dim, valid := parsePositiveSparseOrVectorDim(modTok.text)
-			if !valid {
-				return 0, SerialNone, false, "", 0, p.errAt(modTok.pos, "SPARSEVEC dimension must be a positive integer between 1 and 1000000")
-			}
-			if p.tok.kind == tokComma {
-				return 0, SerialNone, false, "", 0, p.errHere("SPARSEVEC accepts a single positive integer dimension")
+				return 0, SerialNone, false, "", 0, p.errfHere("%s accepts a single positive integer dimension", label)
 			}
 			vectorDim = dim
 		} else if modified != "" {

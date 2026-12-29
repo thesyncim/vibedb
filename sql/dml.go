@@ -1,17 +1,6 @@
 package sql
 
 // The data-manipulation half of the abstract syntax tree.
-//
-// The shape here follows one decision, and everything else in this file is a
-// consequence of it: a DML statement's row selection is not a second dialect,
-// it is the SELECT dialect. An UPDATE's or a DELETE's WHERE is parsed by the
-// same predicate grammar, resolved by the same path rule, and carried in a real
-// [SelectStmt] — see [UpdateStmt.Filter] — so a lowering pass reuses the SELECT
-// lowering verbatim instead of reimplementing it. That is not a convenience.
-// The engine's three-valued lowering is subtle enough that a second
-// implementation would disagree with the first on exactly the inputs nobody
-// tests, and "DELETE removes what SELECT returns" would become a hope rather
-// than a structural fact.
 
 // A Kind names a statement's sort. It exists because a driver has to route
 // before it can execute: database/sql sends a SELECT to Query and everything
@@ -219,17 +208,9 @@ func (k Kind) String() string {
 func (k Kind) IsQuery() bool { return k == KindSelect }
 
 // DocumentColumn is how a statement names the whole stored document.
-//
-// The store's unit is a document, not a tuple, so the only assignment target an
-// UPDATE can have is the document itself. INSERT carries either one complete
-// document with VALUES (?) or synthesizes one flat object from a field list.
 const DocumentColumn = "$doc"
 
 // A Statement is one parsed statement of any kind.
-//
-// Exactly one body pointer is non-nil, selected by Kind. It is a tagged struct
-// rather than an interface because every consumer switches on the kind anyway,
-// and because the bodies are already concrete types a caller wants by name.
 type Statement struct {
 	Kind Kind
 	// Explain marks a SELECT whose caller requested plan output instead of the
@@ -368,8 +349,6 @@ func (s *Statement) Params() int {
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.
-		// Savepoint control statements likewise bind no parameters: the mark
-		// name is an identifier resolved when the statement is prepared.
 		return 0
 	}
 	if s.Select == nil {
@@ -379,25 +358,6 @@ func (s *Statement) Params() int {
 }
 
 // An InsertStmt is one parsed INSERT.
-//
-// # Documents, flat fields, and identity
-//
-// Every INSERT derives identity from the table's declared scalar JSON PRIMARY
-// KEY. One form binds a complete JSON document; the other synthesizes a flat
-// object from distinct top-level fields and scalar values:
-//
-//	INSERT INTO users VALUES (?)
-//	INSERT INTO users (id, name) VALUES (?, ?)
-//
-// Nested construction is deliberately not inferred from a path-shaped column
-// list. A caller with a nested value binds the complete document, preserving
-// its exact JSON representation and leaving structural editing outside the SQL
-// parser.
-//
-// There is no caller-supplied physical-key form and no generated sequence.
-// Keeping identity in the document makes CREATE TABLE's PRIMARY KEY declaration
-// the one source of truth for INSERT, point predicates, indexes, and reopen.
-// InsertOverriding records an optional OVERRIDING {SYSTEM | USER} VALUE clause.
 type InsertOverriding uint8
 
 const (
@@ -411,8 +371,6 @@ type InsertStmt struct {
 	Table string
 	// Alias is the explicit PostgreSQL-style target range name from
 	// INSERT INTO table AS alias. It is empty when the target was not aliased.
-	// When present it completely hides Table from ON CONFLICT expressions and
-	// RETURNING qualification.
 	Alias string
 	// AliasPos is the byte offset of Alias. It is zero when Alias is empty.
 	AliasPos int
@@ -447,8 +405,6 @@ type InsertStmt struct {
 	// conflicts can be handled, whether the target is implicit or explicit.
 	OnConflictDoNothing bool
 	// OnConflictPos is the byte offset of ON in the authored ON CONFLICT clause.
-	// It is zero when no conflict action was written. Consumers should prefer the
-	// narrower OnConflictUpdate.Pos when diagnosing a DO UPDATE action.
 	OnConflictPos int
 	// OnConflictUpdate carries the alternative conflict action. It is nil when
 	// there is no DO UPDATE clause. The parser guarantees that this and
@@ -456,10 +412,6 @@ type InsertStmt struct {
 	OnConflictUpdate *InsertConflictUpdate
 	// Returning is the projection evaluated over the documents this INSERT
 	// publishes, in VALUES order. It is nil when the statement returns no rows.
-	//
-	// This is a real SelectStmt so RETURNING uses the same path resolution,
-	// projection semantics, output names, and lowering as SELECT. Its From has
-	// exactly one entry: Table.
 	Returning *SelectStmt
 	// Params is the number of '?' placeholders.
 	Params int
@@ -477,8 +429,6 @@ type InsertConflictUpdate struct {
 	// It is otherwise the zero operand and Assignments is non-empty.
 	Doc Operand
 	// Assignments use the same direct Operand fast path as ordinary UPDATE.
-	// Computed right-hand sides carry OperandExpression plus Expr; their paths
-	// use virtual Source 0 for the current row and Source 1 for EXCLUDED.
 	Assignments []UpdateAssignment
 	// Where selects the existing-row branch before evaluating any SET value.
 	// It uses the same current (0) and EXCLUDED (1) namespaces as Expr.
@@ -533,10 +483,6 @@ type UpdateStmt struct {
 	Assignments []UpdateAssignment
 	// Filter is the equivalent SELECT whose surviving rows this statement
 	// updates: "SELECT count(*) FROM Table WHERE ...", with the same WHERE.
-	//
-	// Carrying a real SelectStmt rather than a bare *Expr is what makes the
-	// promise "UPDATE writes exactly the documents SELECT returns" structural: a
-	// lowering pass hands this to the SELECT lowering unchanged.
 	Filter *SelectStmt
 	// OrderBy is the mutation's optional bounded-selection ordering. The
 	// driver deliberately keeps it outside Filter: query.Filter evaluates a
@@ -553,8 +499,6 @@ type UpdateStmt struct {
 	// join row. When present, Returning reads [postimage, source1, ...].
 	ReturningSources []PathExpr
 	// Key lists the target's primary key columns, when the engine knows them.
-	// A mutation that selects its rows with a join then reads those instead
-	// of whole rows.
 	Key []PathExpr
 	// Params is the number of '?' placeholders.
 	Params int
@@ -565,13 +509,6 @@ type UpdateStmt struct {
 }
 
 // UpdateAssignment replaces one declared top-level column with one scalar.
-// Exactly one representation is active: literals, placeholders, NULL, and
-// folded typed constants use Value directly; a computed expression uses Expr
-// and sets Value.Kind to [OperandExpression]. Keeping the direct operand lane
-// preserves the allocation-free common case while making computed assignments
-// fail closed in legacy write paths. Every Expr in one SET list reads the same
-// pre-update row; assignment order never makes an earlier result visible to a
-// later right-hand side.
 type UpdateAssignment struct {
 	Column string
 	Value  Operand

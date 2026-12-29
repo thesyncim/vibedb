@@ -7,18 +7,14 @@ func (p *Parser) parseCreateView(materializedPos int, orReplace bool) error {
 		Materialized: materializedPos >= 0,
 		OrReplace:    orReplace,
 	}
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwNot, "NOT after IF"); err != nil {
-			return err
-		}
-		if err := p.expectKeyword(kwExists, "EXISTS after IF NOT"); err != nil {
-			return err
-		}
-		if orReplace {
-			return p.errHere("CREATE OR REPLACE VIEW cannot be combined with IF NOT EXISTS")
-		}
-		p.view.IfNotExists = true
+	exists, err := p.parseIfNotExists()
+	if err != nil {
+		return err
 	}
+	if exists && orReplace {
+		return p.errHere("CREATE OR REPLACE VIEW cannot be combined with IF NOT EXISTS")
+	}
+	p.view.IfNotExists = exists
 	name, pos, err := p.parseViewName()
 	if err != nil {
 		return err
@@ -65,11 +61,9 @@ func (p *Parser) parseCreateView(materializedPos int, orReplace bool) error {
 	return nil
 }
 
-func (p *Parser) parseTrailingWithData() error {
-	p.trailingWithDataPos = p.tok.pos
-	p.advance() // WITH
+func (p *Parser) parseWithDataTail() (bool, error) {
 	if p.acceptKeyword(kwNot) {
-		return p.errHere("expected DATA or NO DATA after WITH")
+		return false, p.errHere("expected DATA or NO DATA after WITH")
 	}
 	withNoData := false
 	if tokenTextEqual(p.tok, "NO") {
@@ -77,26 +71,36 @@ func (p *Parser) parseTrailingWithData() error {
 		p.advance()
 	}
 	if !tokenTextEqual(p.tok, "DATA") {
-		return p.errHere("expected DATA or NO DATA after WITH")
+		return false, p.errHere("expected DATA or NO DATA after WITH")
 	}
 	p.advance()
-	p.view.WithNoData = withNoData
+	return withNoData, nil
+}
+
+func (p *Parser) parseTrailingWithData() error {
+	p.trailingWithDataPos = p.tok.pos
+	p.advance() // WITH
+	noData, err := p.parseWithDataTail()
+	if err != nil {
+		return err
+	}
+	p.view.WithNoData = noData
 	return nil
 }
 
 func (s *setExpressionParser) parseTrailingWithData() error {
 	s.owner.trailingWithDataPos = s.tok.pos
 	s.advance() // WITH
-	withNoData := false
+	noData := false
 	if tokenTextEqual(s.tok, "NO") {
-		withNoData = true
+		noData = true
 		s.advance()
 	}
 	if !tokenTextEqual(s.tok, "DATA") {
 		return s.errHere("expected DATA or NO DATA after WITH")
 	}
 	s.advance()
-	s.owner.view.WithNoData = withNoData
+	s.owner.view.WithNoData = noData
 	return nil
 }
 
@@ -288,4 +292,50 @@ func firstParameterPosition(source string, start int) int {
 			return start
 		}
 	}
+}
+
+// CreateViewStmt is one durable ordinary-view or materialized-view definition.
+type CreateViewStmt struct {
+	Name         string
+	Columns      []string
+	ColumnPos    []int
+	Query        *SelectStmt
+	QuerySQL     string
+	Pos          int
+	QueryPos     int
+	Materialized bool
+	OrReplace    bool
+	IfNotExists  bool
+	WithNoData   bool
+}
+
+// DropViewStmt removes one ordinary view or materialized view. RESTRICT is the
+// only implemented dependency behavior and is also the default; CASCADE is
+// parsed and refused rather than silently weakened.
+type DropViewStmt struct {
+	Name         string
+	IfExists     bool
+	Restrict     bool
+	Materialized bool
+	Pos          int
+	BehaviorPos  int
+}
+
+// RefreshMaterializedViewStmt refreshes a materialized view's stored rows from
+// its persisted query definition.
+type RefreshMaterializedViewStmt struct {
+	Name         string
+	Concurrently bool
+	WithNoData   bool
+	Pos          int
+}
+
+// AnalyzeStmt collects compact table and column statistics for one named table
+// (optionally restricted to an explicit column list) or for every table in the
+// catalog when Table is empty.
+type AnalyzeStmt struct {
+	Table     string
+	Columns   []string
+	ColumnPos []int
+	Pos       int
 }

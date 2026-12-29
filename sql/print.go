@@ -27,9 +27,6 @@ func (p *printer) resetForPool() bool {
 // same tree, positions aside: the same nodes, operand order, placeholder
 // numbering, names and lowered forms. A tree without such text is an
 // [UnprintableError].
-//
-// The parser lowers several spellings to one tree, so the text is not the
-// authored one: x::uuid and x::date are the same node and print the same.
 func AppendSelect(dst []byte, stmt *SelectStmt) ([]byte, error) {
 	p := printerPool.Get()
 	p.dst = dst
@@ -150,12 +147,8 @@ func (p *printer) names(names []string) {
 
 // query prints a statement or a subquery body. Its placeholders restart at
 // zero, offset by the number printed before it.
-func (p *printer) query(s *SelectStmt, outer *printScope, spec *CorrelationSpec) {
-	if s == nil {
-		p.fail("a query without a body")
-		return
-	}
-	savedScope, savedBase, savedCTEs, savedTop := p.scope, p.base, len(p.ctes), p.scopeTop
+func (p *printer) pushScope(s *SelectStmt, outer *printScope, spec *CorrelationSpec) (saved *printScope, savedBase, savedTop int) {
+	saved, savedBase, savedTop = p.scope, p.base, p.scopeTop
 	if p.scopeTop < len(p.scopes) {
 		sc := &p.scopes[p.scopeTop]
 		*sc = printScope{stmt: s, outer: outer, spec: spec}
@@ -168,15 +161,30 @@ func (p *printer) query(s *SelectStmt, outer *printScope, spec *CorrelationSpec)
 		p.fail("placeholders are not in source order")
 	}
 	p.base = p.params
+	return saved, savedBase, savedTop
+}
+
+func (p *printer) popScope(saved *printScope, savedBase, savedTop int) {
+	if p.scopeTop > savedTop {
+		p.scopes[savedTop] = printScope{}
+	}
+	p.scope, p.base, p.scopeTop = saved, savedBase, savedTop
+}
+
+func (p *printer) query(s *SelectStmt, outer *printScope, spec *CorrelationSpec) {
+	if s == nil {
+		p.fail("a query without a body")
+		return
+	}
+	savedCTEs := len(p.ctes)
+	saved, savedBase, savedTop := p.pushScope(s, outer, spec)
 	if s.Set != nil {
 		p.setExpr(s.Set.Root, s.Set.Tail)
 	} else {
 		p.selectBody(s)
 	}
-	if p.scopeTop > savedTop {
-		p.scopes[savedTop] = printScope{}
-	}
-	p.scope, p.base, p.ctes, p.scopeTop = savedScope, savedBase, p.ctes[:savedCTEs], savedTop
+	p.popScope(saved, savedBase, savedTop)
+	p.ctes = p.ctes[:savedCTEs]
 }
 
 func (p *printer) with(w *WithClause) {
@@ -343,20 +351,7 @@ func (p *printer) from(from []TableRef) {
 		if ref.Alias == selectSRFName {
 			continue
 		}
-		switch ref.Join {
-		case JoinNone:
-			p.word("FROM")
-		case JoinInner:
-			p.word("JOIN")
-		case JoinLeft:
-			p.word("LEFT JOIN")
-		case JoinRight:
-			p.word("RIGHT JOIN")
-		case JoinFull:
-			p.word("FULL JOIN")
-		default:
-			p.word("CROSS JOIN")
-		}
+		p.word([...]string{"FROM", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN"}[ref.Join])
 		if (i == 0) != (ref.Join == JoinNone) {
 			p.fail("a FROM item without its join")
 		}
@@ -621,18 +616,10 @@ func (p *printer) rowCounts(limit, offset *Operand) {
 }
 
 func (p *printer) locking(s *SelectStmt, tables []string) {
-	switch s.LockMode {
-	case RowLockNone:
+	if s.LockMode == RowLockNone {
 		return
-	case RowLockUpdate:
-		p.word("FOR UPDATE")
-	case RowLockNoKeyUpdate:
-		p.word("FOR NO KEY UPDATE")
-	case RowLockShare:
-		p.word("FOR SHARE")
-	case RowLockKeyShare:
-		p.word("FOR KEY SHARE")
 	}
+	p.word([...]string{"", "FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"}[s.LockMode])
 	if len(tables) != 0 {
 		p.word("OF")
 		p.list(len(tables), func(i int) {
@@ -658,24 +645,9 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 	switch e.Kind {
 	case SetSelectExpr:
 		// The leaf's WITH stays visible to the operands after it.
-		savedScope, savedBase, savedTop := p.scope, p.base, p.scopeTop
-		if p.scopeTop < len(p.scopes) {
-			sc := &p.scopes[p.scopeTop]
-			*sc = printScope{stmt: e.Select, outer: savedScope.outer, spec: savedScope.spec}
-			p.scope = sc
-			p.scopeTop++
-		} else {
-			p.scope = &printScope{stmt: e.Select, outer: savedScope.outer, spec: savedScope.spec}
-		}
-		if e.Select.ParamBase != p.params-p.base {
-			p.fail("placeholders are not in source order")
-		}
-		p.base = p.params
+		saved, savedBase, savedTop := p.pushScope(e.Select, p.scope.outer, p.scope.spec)
 		p.selectBody(e.Select)
-		if p.scopeTop > savedTop {
-			p.scopes[savedTop] = printScope{}
-		}
-		p.scope, p.base, p.scopeTop = savedScope, savedBase, savedTop
+		p.popScope(saved, savedBase, savedTop)
 	case SetValuesExpr:
 		p.word("VALUES")
 		rows := e.Values.Rows
@@ -706,20 +678,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 			p.fail("a set operation without its parentheses")
 		}
 		p.setExpr(e.Left, nil)
-		switch e.Operation {
-		case SetUnionAll:
-			p.word("UNION ALL")
-		case SetUnionDistinct:
-			p.word("UNION")
-		case SetIntersectAll:
-			p.word("INTERSECT ALL")
-		case SetIntersectDistinct:
-			p.word("INTERSECT")
-		case SetExceptAll:
-			p.word("EXCEPT ALL")
-		case SetExceptDistinct:
-			p.word("EXCEPT")
-		}
+		p.word([...]string{"UNION ALL", "UNION", "INTERSECT ALL", "INTERSECT", "EXCEPT ALL", "EXCEPT"}[e.Operation])
 		p.setExpr(e.Right, nil)
 	default:
 		p.fail("an unknown set expression")

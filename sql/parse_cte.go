@@ -83,22 +83,13 @@ func (p *Parser) parseWithClause() error {
 			if retStmt != nil {
 				stub.Columns = append([]ResultColumn(nil), retStmt.Columns...)
 			}
-			columnPositions := p.ints.allocDirty(len(aliasPos))
-			copy(columnPositions, aliasPos)
-			p.cteScratch = append(p.cteScratch, CommonTableExpr{
-				Name: name, Columns: columns, ColumnPos: columnPositions,
-				Query:           stub,
-				MutationSQL:     bodySQL,
-				MutationStart:   bodyStart,
-				MutationEnd:     bodyEnd,
-				Materialization: materialization,
-				Pos:             namePos, HintPos: hintPos,
-			})
-			if len(p.cteScratch) > maxClauseItems {
-				return p.errfAt(namePos,
-					"a WITH clause may hold at most %d common table expressions", maxClauseItems)
+			if err := p.appendCTEDef(CommonTableExpr{
+				Name: name, Columns: columns, Query: stub,
+				MutationSQL: bodySQL, MutationStart: bodyStart, MutationEnd: bodyEnd,
+				Materialization: materialization, Pos: namePos, HintPos: hintPos,
+			}, aliasPos); err != nil {
+				return err
 			}
-			p.activeCTEs.defs = p.cteScratch
 			if p.tok.kind != tokComma {
 				goto withDone
 			}
@@ -140,20 +131,14 @@ func (p *Parser) parseWithClause() error {
 				len(columns), len(query.Columns),
 			)
 		}
-		columnPositions := p.ints.allocDirty(len(aliasPos))
-		copy(columnPositions, aliasPos)
-		p.cteScratch = append(p.cteScratch, CommonTableExpr{
-			Name: name, Columns: columns, ColumnPos: columnPositions,
+		if err := p.appendCTEDef(CommonTableExpr{
+			Name: name, Columns: columns,
 			ColumnArityDeferred: len(columns) != 0 && !arityKnown,
-			Query:               query,
-			Materialization:     materialization,
-			Pos:                 namePos, HintPos: hintPos,
-		})
-		if len(p.cteScratch) > maxClauseItems {
-			return p.errfAt(namePos,
-				"a WITH clause may hold at most %d common table expressions", maxClauseItems)
+			Query:               query, Materialization: materialization,
+			Pos: namePos, HintPos: hintPos,
+		}, aliasPos); err != nil {
+			return err
 		}
-		p.activeCTEs.defs = p.cteScratch
 
 		if p.tok.kind != tokComma {
 			break
@@ -179,6 +164,18 @@ withDone:
 			return err
 		}
 	}
+	return nil
+}
+
+func (p *Parser) appendCTEDef(def CommonTableExpr, aliasPos []int) error {
+	positions := p.ints.allocDirty(len(aliasPos))
+	copy(positions, aliasPos)
+	def.ColumnPos = positions
+	p.cteScratch = append(p.cteScratch, def)
+	if len(p.cteScratch) > maxClauseItems {
+		return p.errfAt(def.Pos, "a WITH clause may hold at most %d common table expressions", maxClauseItems)
+	}
+	p.activeCTEs.defs = p.cteScratch
 	return nil
 }
 
@@ -241,8 +238,6 @@ func (p *Parser) parseCTEName() (string, int, error) {
 }
 
 // parseCTEColumnAliases parses the optional list immediately after a CTE name.
-// Positions are scratch because only the first excess alias needs to survive,
-// and only on the error path after the body output count is known.
 func (p *Parser) parseCTEColumnAliases() ([]string, []int, error) {
 	if p.tok.kind != tokLParen {
 		return nil, nil, nil

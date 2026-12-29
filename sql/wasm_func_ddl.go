@@ -96,169 +96,21 @@ func (p *Parser) scalarStarts(tok token) bool {
 	return ok
 }
 
-// extScalarFuncName recognizes VibeDB's built-in ext/ extension scalar functions
-// with zero allocations. Enabling or disabling the providing extension is
-// enforced at query execution time via ExecOptions.Extensions.
-func extScalarFuncName(s string) (string, bool) {
-	if len(s) < 4 || len(s) > 25 {
-		return "", false
-	}
-	switch s[0] | 0x20 {
-	case 'c':
-		switch {
-		case equalFoldASCII(s, "citext_cmp"):
-			return "citext_cmp", true
-		case equalFoldASCII(s, "citext_eq"):
-			return "citext_eq", true
-		case equalFoldASCII(s, "citext_hash"):
-			return "citext_hash", true
-		case equalFoldASCII(s, "citext_ne"):
-			return "citext_ne", true
-		case equalFoldASCII(s, "colbert_maxsim"):
-			return "colbert_maxsim", true
-		case equalFoldASCII(s, "cosine_distance"):
-			return "cosine_distance", true
-		case equalFoldASCII(s, "crypt"):
-			return "crypt", true
-		}
-	case 'd':
-		if equalFoldASCII(s, "digest") {
-			return "digest", true
-		}
-	case 'g':
-		switch {
-		case equalFoldASCII(s, "gen_random_bytes"):
-			return "gen_random_bytes", true
-		case equalFoldASCII(s, "gen_salt"):
-			return "gen_salt", true
-		}
-	case 'h':
-		if equalFoldASCII(s, "hmac") {
-			return "hmac", true
-		}
-	case 'i':
-		switch {
-		case equalFoldASCII(s, "immutable_unaccent"):
-			return "immutable_unaccent", true
-		case equalFoldASCII(s, "inner_product"):
-			return "inner_product", true
-		}
-	case 'l':
-		switch {
-		case equalFoldASCII(s, "l1_distance"):
-			return "l1_distance", true
-		case equalFoldASCII(s, "l2_distance"):
-			return "l2_distance", true
-		}
-	case 'p':
-		switch {
-		case equalFoldASCII(s, "pg_stat_statements_reset"):
-			return "pg_stat_statements_reset", true
-		case equalFoldASCII(s, "phraseto_tsquery"):
-			return "phraseto_tsquery", true
-		case equalFoldASCII(s, "plainto_tsquery"):
-			return "plainto_tsquery", true
-		}
-	case 'r':
-		if equalFoldASCII(s, "rrf_score") {
-			return "rrf_score", true
-		}
-	case 's':
-		switch {
-		case equalFoldASCII(s, "setweight"):
-			return "setweight", true
-		case equalFoldASCII(s, "show_trgm"):
-			return "show_trgm", true
-		case equalFoldASCII(s, "similarity"):
-			return "similarity", true
-		case equalFoldASCII(s, "strip"):
-			return "strip", true
-		}
-	case 't':
-		switch {
-		case equalFoldASCII(s, "to_tsquery"):
-			return "to_tsquery", true
-		case equalFoldASCII(s, "to_tsvector"):
-			return "to_tsvector", true
-		case equalFoldASCII(s, "ts_headline"):
-			return "ts_headline", true
-		case equalFoldASCII(s, "ts_rank"):
-			return "ts_rank", true
-		case equalFoldASCII(s, "ts_rank_cd"):
-			return "ts_rank_cd", true
-		case equalFoldASCII(s, "tsvector_to_array"):
-			return "tsvector_to_array", true
-		}
-	case 'u':
-		switch {
-		case equalFoldASCII(s, "uuid_generate_v4"):
-			return "uuid_generate_v4", true
-		case equalFoldASCII(s, "uuid_generate_v5"):
-			return "uuid_generate_v5", true
-		case equalFoldASCII(s, "uuid_nil"):
-			return "uuid_nil", true
-		case equalFoldASCII(s, "uuid_ns_dns"):
-			return "uuid_ns_dns", true
-		case equalFoldASCII(s, "uuid_ns_oid"):
-			return "uuid_ns_oid", true
-		case equalFoldASCII(s, "uuid_ns_url"):
-			return "uuid_ns_url", true
-		case equalFoldASCII(s, "uuid_ns_x500"):
-			return "uuid_ns_x500", true
-		}
-	case 'v':
-		switch {
-		case equalFoldASCII(s, "vector_dims"):
-			return "vector_dims", true
-		case equalFoldASCII(s, "vector_norm"):
-			return "vector_norm", true
-		}
-	case 'w':
-		switch {
-		case equalFoldASCII(s, "websearch_to_tsquery"):
-			return "websearch_to_tsquery", true
-		case equalFoldASCII(s, "word_similarity"):
-			return "word_similarity", true
-		}
-	}
-	return "", false
+var functionSQLTypes = map[string]string{
+	"BIGINT": "BIGINT", "INT8": "BIGINT",
+	"INT": "INTEGER", "INTEGER": "INTEGER", "INT4": "INTEGER", "SMALLINT": "INTEGER", "INT2": "INTEGER",
+	"DOUBLE": "DOUBLE", "DOUBLE PRECISION": "DOUBLE", "FLOAT8": "DOUBLE", "FLOAT": "DOUBLE", "NUMBER": "DOUBLE", "NUMERIC": "DOUBLE", "DECIMAL": "DOUBLE",
+	"REAL": "REAL", "FLOAT4": "REAL",
+	"TEXT": "TEXT", "STRING": "TEXT", "VARCHAR": "TEXT", "CHARACTER VARYING": "TEXT", "CHAR": "TEXT", "CHARACTER": "TEXT",
+	"DATE": "TEXT", "TIME": "TEXT", "TIMESTAMP": "TEXT", "TIMESTAMPTZ": "TEXT", "UUID": "TEXT", "CITEXT": "TEXT", "REGDICTIONARY": "TEXT", "REGCONFIG": "TEXT",
+	"BYTEA": "BYTEA", "BOOL": "BOOLEAN", "BOOLEAN": "BOOLEAN", "JSON": "JSONB", "JSONB": "JSONB",
+	"VECTOR": "VECTOR", "SPARSEVEC": "SPARSEVEC", "DATERANGE": "DATERANGE", "TSVECTOR": "TSVECTOR", "TSQUERY": "TSQUERY", "VOID": "VOID",
 }
 
 func normalizeFunctionSQLType(raw string) (string, bool) {
 	var buf [maxTypeNameLen]byte
-	switch string(foldASCII(&buf, strings.TrimSpace(raw))) {
-	case "BIGINT", "INT8":
-		return "BIGINT", true
-	case "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
-		return "INTEGER", true
-	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT", "NUMBER", "NUMERIC", "DECIMAL":
-		return "DOUBLE", true
-	case "REAL", "FLOAT4":
-		return "REAL", true
-	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER",
-		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "CITEXT", "REGDICTIONARY", "REGCONFIG":
-		return "TEXT", true
-	case "BYTEA":
-		return "BYTEA", true
-	case "BOOL", "BOOLEAN":
-		return "BOOLEAN", true
-	case "JSON", "JSONB":
-		return "JSONB", true
-	case "VECTOR":
-		return "VECTOR", true
-	case "SPARSEVEC":
-		return "SPARSEVEC", true
-	case "DATERANGE":
-		return "DATERANGE", true
-	case "TSVECTOR":
-		return "TSVECTOR", true
-	case "TSQUERY":
-		return "TSQUERY", true
-	case "VOID":
-		return "VOID", true
-	default:
-		return "", false
-	}
+	t, ok := functionSQLTypes[string(foldASCII(&buf, strings.TrimSpace(raw)))]
+	return t, ok
 }
 
 func (p *Parser) lookupScalarFuncName(tok token) (string, bool) {
@@ -774,16 +626,20 @@ func (p *Parser) parseSet(dst *Statement) error {
 	return p.featureNotSupportedHere("SET is only supported for ROLE")
 }
 
-func (p *Parser) parseSetSessionGUC(setPos int, local bool) error {
-	p.setConfig = SetConfigStmt{Local: local, Pos: setPos}
-	p.setConfig.Name = p.internLowerASCII(p.tok.text)
-	p.advance()
+func (p *Parser) parseSetConfigStmt(name string, setPos int, local bool) error {
+	p.setConfig = SetConfigStmt{Name: name, Local: local, Pos: setPos}
 	if p.tok.kind == tokEq || p.atKeyword(kwTo) {
 		p.advance()
 	} else {
 		return p.errHere("expected '=' or TO after configuration parameter name")
 	}
 	return p.parseSetConfigValue()
+}
+
+func (p *Parser) parseSetSessionGUC(setPos int, local bool) error {
+	name := p.internLowerASCII(p.tok.text)
+	p.advance()
+	return p.parseSetConfigStmt(name, setPos, local)
 }
 
 func (p *Parser) parseSetConfigValue() error {
@@ -848,13 +704,13 @@ func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
 	if err != nil {
 		return err
 	}
-	p.setConfig = SetConfigStmt{Name: name, Local: local, Pos: setPos}
-	if p.tok.kind == tokEq || p.atKeyword(kwTo) {
-		p.advance()
-	} else {
-		return p.errHere("expected '=' or TO after configuration parameter name")
-	}
-	return p.parseSetConfigValue()
+	return p.parseSetConfigStmt(name, setPos, local)
+}
+
+func (p *Parser) setResetConfig(dst *Statement, name string, pos int) error {
+	p.setConfig = SetConfigStmt{Name: name, Reset: true, Pos: pos}
+	dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
+	return p.expectEnd()
 }
 
 func (p *Parser) parseReset(dst *Statement) error {
@@ -868,13 +724,7 @@ func (p *Parser) parseReset(dst *Statement) error {
 	}
 	if tokenTextEqual(p.tok, "ALL") {
 		p.advance()
-		p.setConfig = SetConfigStmt{
-			Name:  "all",
-			Reset: true,
-			Pos:   resetPos,
-		}
-		dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
-		return p.expectEnd()
+		return p.setResetConfig(dst, "all", resetPos)
 	}
 	if p.tok.kind == tokIdent && isSupportedConfigNamespace(p.tok.text) {
 		peek := p.lx
@@ -883,24 +733,78 @@ func (p *Parser) parseReset(dst *Statement) error {
 			if err != nil {
 				return err
 			}
-			p.setConfig = SetConfigStmt{
-				Name:  name,
-				Reset: true,
-				Pos:   resetPos,
-			}
-			dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
-			return p.expectEnd()
+			return p.setResetConfig(dst, name, resetPos)
 		}
 	}
 	if p.tok.kind == tokIdent && isSupportedSessionGUC(p.tok.text) {
-		p.setConfig = SetConfigStmt{
-			Name:  p.internLowerASCII(p.tok.text),
-			Reset: true,
-			Pos:   resetPos,
-		}
+		name := p.internLowerASCII(p.tok.text)
 		p.advance()
-		dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
-		return p.expectEnd()
+		return p.setResetConfig(dst, name, resetPos)
 	}
 	return p.featureNotSupportedHere("RESET is only supported for ROLE")
+}
+
+// CallStmt is a procedure invocation with positional input arguments.
+type CallStmt struct {
+	Schema, Name string
+	Args         []Operand
+	Params       int
+}
+
+func (p *Parser) parseCall(dst *Statement) error {
+	p.advance()
+	name, _, err := p.parseExtensionName("procedure name")
+	if err != nil {
+		return err
+	}
+	c := &CallStmt{Name: name}
+	if p.tok.kind == tokDot {
+		p.advance()
+		c.Schema = c.Name
+		c.Name, _, err = p.parseExtensionName("procedure name")
+		if err != nil {
+			return err
+		}
+	}
+	if err = p.expect(tokLParen, "'(' after procedure name"); err != nil {
+		return err
+	}
+	if p.tok.kind != tokRParen {
+		for {
+			if len(c.Args) >= 8 {
+				return p.featureNotSupportedHere("procedures support at most eight arguments")
+			}
+			var arg Operand
+			if p.atKeyword(kwNull) {
+				arg = Operand{Kind: OperandNull, Pos: p.tok.pos}
+				p.advance()
+			} else {
+				negative := p.tok.kind == tokMinus
+				if negative {
+					p.advance()
+					if p.tok.kind != tokNumber {
+						return p.errHere("expected numeric literal")
+					}
+				}
+				arg, err = p.parseOperand()
+				if err != nil {
+					return err
+				}
+				if negative {
+					arg.Text = "-" + arg.Text
+				}
+			}
+			c.Args = append(c.Args, arg)
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if err = p.expect(tokRParen, "')' after CALL arguments"); err != nil {
+		return err
+	}
+	c.Params = p.params
+	dst.Kind, dst.Call = KindCall, c
+	return p.expectEnd()
 }

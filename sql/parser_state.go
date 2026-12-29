@@ -10,9 +10,6 @@ type parserContext struct {
 	activeCTEs          cteScope
 	// hiddenMutationTable and hiddenMutationAlias are lexical name-resolution
 	// context inherited only by predicate subqueries of an aliased mutation.
-	// They keep the physical target name hidden even when a child has zero or
-	// several local sources; a real child relation of that name still shadows
-	// the hidden outer name through ordinary local range resolution.
 	hiddenMutationTable   string
 	hiddenMutationAlias   string
 	allowTrailingWithData bool
@@ -30,11 +27,6 @@ type parserContext struct {
 
 type parserScratch struct {
 	// Parse-time scratch that no parsed statement retains.
-	//
-	// parseOr and parseAnd recurse through each other,
-	// so an inner conjunction would overwrite the outer disjunction's operands
-	// if they shared one flat buffer. Operands are pushed above a base marker
-	// and cut back to it once the node is built.
 	kidStack  []*Expr
 	opScratch []Operand
 	pending   []pendingPath
@@ -78,8 +70,6 @@ type parserClauses struct {
 	idxPaths            []*PathExpr
 
 	// DML filters and RETURNING projections reuse the clause buffers below.
-	// These retained copies keep a filter's slice headers valid while a
-	// mutation's RETURNING projection is parsed.
 	filterColumns   []ResultColumn
 	filterFrom      []TableRef
 	filterGroupBy   []*PathExpr

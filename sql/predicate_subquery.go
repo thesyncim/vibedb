@@ -39,12 +39,6 @@ func (p *Parser) beginPredicateCorrelation() *correlationCapture {
 
 // parseSubquery parses an independently scoped SELECT beginning at the current
 // token and consumes the ')' belonging to its caller.
-//
-// A child Parser is intentional. A nested statement has its own FROM scope and
-// its tree must remain live beside the outer tree; sharing the outer clause
-// scratch would either overwrite the outer SELECT list or require copying the
-// whole tree. Child parsers retain and refill their arenas, so after a warm-up
-// the shape remains allocation-free.
 func (p *Parser) parseSubquery(exists bool) (*SelectStmt, error) {
 	return p.parseSubqueryScopedInternal(exists, nil, nil, false)
 }

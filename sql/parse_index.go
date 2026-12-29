@@ -250,32 +250,22 @@ func (p *Parser) parseWithParams() ([]IndexStorageParam, error) {
 	return params, nil
 }
 
-// parseIndexMethod reads the access method after USING. USING btree is accepted
-// as an alias for the default exact scalar posting index (Method == ""); tin,
-// hnsw, gin, and gist preserve their canonical lowercase method names.
+var indexMethods = [...]struct{ raw, canon string }{
+	{"btree", ""}, {"tin", "tin"}, {"hnsw", "hnsw"}, {"gin", "gin"},
+	{"gist", "gist"}, {"sparse", "sparse"}, {"ivfflat", "ivfflat"},
+}
+
 func (p *Parser) parseIndexMethod() (string, error) {
 	name, err := p.parseAliasName("an index method after USING")
 	if err != nil {
 		return "", err
 	}
-	switch {
-	case equalFoldASCII(name, "btree"):
-		return "", nil
-	case equalFoldASCII(name, "tin"):
-		return "tin", nil
-	case equalFoldASCII(name, "hnsw"):
-		return "hnsw", nil
-	case equalFoldASCII(name, "gin"):
-		return "gin", nil
-	case equalFoldASCII(name, "gist"):
-		return "gist", nil
-	case equalFoldASCII(name, "sparse"):
-		return "sparse", nil
-	case equalFoldASCII(name, "ivfflat"):
-		return "ivfflat", nil
-	default:
-		return "", p.errHere("INDEX ... USING names an unknown method: supported methods are btree, tin, hnsw, gin, gist, sparse, and ivfflat")
+	for _, m := range indexMethods {
+		if equalFoldASCII(name, m.raw) {
+			return m.canon, nil
+		}
 	}
+	return "", p.errHere("INDEX ... USING names an unknown method: supported methods are btree, tin, hnsw, gin, gist, sparse, and ivfflat")
 }
 
 // parseIndexPath reads one indexed path or scalar expression, accepting

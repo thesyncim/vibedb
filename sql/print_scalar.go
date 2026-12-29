@@ -123,27 +123,7 @@ func (p *printer) subquery(s *SelectStmt) {
 }
 
 func (p *printer) binary(e *ScalarExpr) {
-	operator := ""
-	switch e.Op {
-	case ScalarAdd:
-		operator = "+"
-	case ScalarSubtract:
-		operator = "-"
-	case ScalarMultiply:
-		operator = "*"
-	case ScalarDivide:
-		operator = "/"
-	case ScalarModulo:
-		operator = "%"
-	case ScalarConcat:
-		operator = "||"
-	case ScalarVecCosineDist:
-		operator = "<=>"
-	case ScalarVecL2Dist:
-		operator = "<->"
-	case ScalarVecInnerProduct:
-		operator = "<#>"
-	case ScalarSubscript:
+	if e.Op == ScalarSubscript {
 		// A path would take the subscript as one more path segment.
 		if e.Left.Kind == ScalarPath {
 			p.group(e.Left)
@@ -154,7 +134,9 @@ func (p *printer) binary(e *ScalarExpr) {
 		p.scalar(e.Right, 1)
 		p.raw("]")
 		return
-	default:
+	}
+	operator := binaryOpSpelling(e.Op)
+	if operator == "" {
 		if !e.Op.Conditional() {
 			p.fail("a comparison used as a value")
 			return
@@ -210,32 +192,37 @@ func (p *printer) cast(e *ScalarExpr) {
 	}
 }
 
+var binaryOpSpellings = [...]struct {
+	op   ScalarOp
+	text string
+}{
+	{ScalarAdd, "+"}, {ScalarSubtract, "-"}, {ScalarMultiply, "*"},
+	{ScalarDivide, "/"}, {ScalarModulo, "%"}, {ScalarConcat, "||"},
+	{ScalarVecCosineDist, "<=>"}, {ScalarVecL2Dist, "<->"}, {ScalarVecInnerProduct, "<#>"},
+}
+
+func binaryOpSpelling(op ScalarOp) string {
+	for _, e := range binaryOpSpellings {
+		if e.op == op {
+			return e.text
+		}
+	}
+	return ""
+}
+
 func textTypeName(hint ScalarCastHint) string {
-	switch hint {
-	case ScalarCastHintInterval:
-		return "interval"
-	case ScalarCastHintTimestamp:
-		return "timestamp"
-	case ScalarCastHintTimestamptz:
-		return "timestamptz"
-	case ScalarCastHintOther:
-		return "date"
+	if s := [...]string{
+		ScalarCastHintInterval: "interval", ScalarCastHintTimestamp: "timestamp",
+		ScalarCastHintTimestamptz: "timestamptz", ScalarCastHintOther: "date",
+	}[min(hint, ScalarCastHintOther)]; s != "" {
+		return s
 	}
 	return "text"
 }
 
 func numericTypeName(hint ScalarCastHint) string {
-	switch hint {
-	case ScalarCastHintInt2:
-		return "int2"
-	case ScalarCastHintInt4:
-		return "int4"
-	case ScalarCastHintInt8:
-		return "int8"
-	case ScalarCastHintFloat4:
-		return "float4"
-	case ScalarCastHintFloat8:
-		return "float8"
+	if hint >= ScalarCastHintInt2 && hint <= ScalarCastHintFloat8 {
+		return [...]string{"int2", "int4", "int8", "float4", "float8"}[hint-ScalarCastHintInt2]
 	}
 	return "numeric"
 }

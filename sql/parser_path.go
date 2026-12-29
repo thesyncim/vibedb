@@ -1,6 +1,9 @@
 package sql
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // --- paths -----------------------------------------------------------------
 
@@ -8,10 +11,6 @@ import "strconv"
 // with reason. The rejection is here rather than at validation because the
 // aggregate's '(' is the byte to point at, and by validation time the position
 // is gone.
-//
-// An aggregate keyword that is not a call is an ordinary field name — a
-// document may well have a key called "count" — so it continues as a path from
-// the identifier tryAggregate already consumed.
 func (p *Parser) parseKeyPath(reason string) (*PathExpr, error) {
 	switch _, head, state := p.tryAggregate(); state {
 	case aggCall:
@@ -175,9 +174,6 @@ loop:
 }
 
 // JSON object accessors are compiled exactly like native path segments.
-// Numeric keys and array indexes are refused: RFC 6901 paths intentionally
-// unify those spellings, whereas PostgreSQL distinguishes ->'0' from ->0.
-// Silently accepting them would return an array element for an object key.
 func (p *Parser) parseJSONAccessor() (Segment, error) {
 	if p.tok.kind == tokNumber {
 		n, err := strconv.Atoi(p.tok.text)
@@ -249,4 +245,33 @@ func (p *Parser) newPath(pos int, segs []Segment, eligible, star bool) *PathExpr
 	*path = PathExpr{Source: -1, Segments: stored, Pos: pos}
 	p.pending = append(p.pending, pendingPath{path: path, eligible: eligible, star: star})
 	return path
+}
+
+// Text equality can use the native indexed/routed path predicate when no
+// non-string JSON value can stringify to the literal. This is a sufficient
+// condition from the JSON grammar, never an assumption about stored types.
+func (e *Expr) lowerTextPathEquality() {
+	if e.Op != OpEq {
+		return
+	}
+	left, right := e.ScalarLeft, e.ScalarRight
+	if left.Kind == ScalarLiteral {
+		left, right = right, left
+	}
+	if left.Kind != ScalarCast || left.Cast != ScalarCastText || left.Left == nil ||
+		left.Left.Kind != ScalarPath || right.Kind != ScalarLiteral || right.Value.Kind != OperandString {
+		return
+	}
+	text := strings.TrimSpace(right.Value.Text)
+	if text == "true" || text == "false" {
+		return
+	}
+	if len(text) != 0 {
+		c := text[0]
+		if c == '{' || c == '[' || c == '-' || c >= '0' && c <= '9' {
+			return
+		}
+	}
+	*e = Expr{Kind: ExprCompare, Op: OpEq, Column: -1,
+		Path: left.Left.Path, Value: right.Value, Pos: e.Pos}
 }

@@ -17,8 +17,6 @@ const (
 )
 
 // SetExprKind discriminates leaves, binary operations, and authored groups.
-// A group is never flattened even when it does not change precedence: its
-// local ORDER BY/LIMIT/OFFSET scope and source positions remain observable.
 type SetExprKind uint8
 
 const (
@@ -104,8 +102,6 @@ type SetOrderTerm struct {
 }
 
 // SetTail is ORDER BY/LIMIT/OFFSET scoped to one complete query expression.
-// Root Tail applies after the whole set. A group Tail applies only inside that
-// authored parenthesis.
 type SetTail struct {
 	OrderBy []SetOrderTerm
 	Limit   *Operand

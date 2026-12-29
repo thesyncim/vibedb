@@ -10,11 +10,6 @@ import (
 // LocalValue returns the first part of an expression whose value depends on
 // when or on which node the expression runs, or "" when there is none: the
 // clock, the session, randomness, a sequence, or a date word such as 'today'.
-// Replicas that each evaluate such an expression store different rows.
-//
-// It reads tokens, so it also finds a part the parser has folded. Any string
-// that is valid relative date input counts, because the expression around it
-// may read it as a date.
 func LocalValue(expr string) string {
 	name := ""
 	scanExpression(expr, func(prev, tok, next token) bool {
@@ -62,25 +57,8 @@ func CallsFunction(expr string) string {
 
 func lowerASCIIIfNeeded(s string) string {
 	for i := range len(s) {
-		c := s[i]
-		if c >= 0x80 {
+		if s[i] >= 0x80 || (s[i] >= 'A' && s[i] <= 'Z') {
 			return strings.ToLower(s)
-		}
-		if c >= 'A' && c <= 'Z' {
-			var b strings.Builder
-			b.Grow(len(s))
-			b.WriteString(s[:i])
-			for j := i; j < len(s); j++ {
-				ch := s[j]
-				if ch >= 0x80 {
-					return strings.ToLower(s)
-				}
-				if ch >= 'A' && ch <= 'Z' {
-					ch += 'a' - 'A'
-				}
-				b.WriteByte(ch)
-			}
-			return b.String()
 		}
 	}
 	return s

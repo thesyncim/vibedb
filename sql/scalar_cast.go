@@ -1,89 +1,116 @@
 package sql
 
-import "github.com/thesyncim/vibedb/internal/pginput"
+import (
+	"strconv"
 
-// scalarTypedStringHead is deliberately a fixed classifier. PostgreSQL also
-// allows catalog-resolved type names, but probing every identifier would tax
-// ordinary path parsing and could scan attacker-sized tokens more than once.
-// Known unsupported built-ins are consumed only to return an explicit 0A000
-// when they actually precede a string.
+	"github.com/thesyncim/vibedb/internal/pginput"
+)
+
+type scalarTypeSpec struct {
+	name            string
+	target          ScalarCastTarget
+	hint            ScalarCastHint
+	castSupported   bool
+	headKnown       bool
+	headSupported   bool
+	quotedSupported bool
+}
+
+var scalarTypeSpecs = [...]scalarTypeSpec{
+	{"text", ScalarCastText, ScalarCastHintNone, true, true, true, true},
+	{"varchar", ScalarCastText, ScalarCastHintNone, true, true, false, false},
+	{"char", ScalarCastText, ScalarCastHintNone, true, true, false, false},
+	{"character", ScalarCastText, ScalarCastHintNone, true, true, false, false},
+	{"bpchar", ScalarCastText, ScalarCastHintNone, true, false, false, false},
+	{"name", ScalarCastText, ScalarCastHintNone, true, false, false, false},
+	{"regconfig", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"regclass", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"uuid", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"date", ScalarCastText, ScalarCastHintOther, true, true, true, false},
+	{"time", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"daterange", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"tsvector", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"tsquery", ScalarCastText, ScalarCastHintOther, true, false, false, false},
+	{"interval", ScalarCastText, ScalarCastHintInterval, true, true, true, false},
+	{"timestamp", ScalarCastText, ScalarCastHintTimestamp, true, true, true, false},
+	{"timestamptz", ScalarCastText, ScalarCastHintTimestamptz, true, true, true, false},
+	{"bool", ScalarCastBoolean, ScalarCastHintNone, true, true, true, true},
+	{"boolean", ScalarCastBoolean, ScalarCastHintNone, true, true, true, false},
+	{"numeric", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
+	{"decimal", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
+	{"oid", ScalarCastNumeric, ScalarCastHintNone, true, false, false, false},
+	{"int", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, false},
+	{"int2", ScalarCastNumeric, ScalarCastHintInt2, true, true, true, true},
+	{"int4", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, true},
+	{"int8", ScalarCastNumeric, ScalarCastHintInt8, true, true, true, true},
+	{"smallint", ScalarCastNumeric, ScalarCastHintInt2, true, true, true, false},
+	{"integer", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, false},
+	{"bigint", ScalarCastNumeric, ScalarCastHintInt8, true, true, true, false},
+	{"float4", ScalarCastNumeric, ScalarCastHintFloat4, true, false, false, false},
+	{"real", ScalarCastNumeric, ScalarCastHintFloat4, true, false, false, false},
+	{"float", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
+	{"float8", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
+	{"double", ScalarCastNumeric, ScalarCastHintFloat8, true, false, false, false},
+	{"json", ScalarCastJSON, ScalarCastHintNone, true, true, false, false},
+	{"jsonb", ScalarCastJSON, ScalarCastHintNone, true, true, false, false},
+	{"vector", ScalarCastVector, ScalarCastHintNone, true, false, false, false},
+	{"sparsevec", ScalarCastVector, ScalarCastHintNone, true, false, false, false},
+	{"pg_catalog", 0, ScalarCastHintNone, false, true, false, false},
+}
+
+var scalarTypeHash [128]uint8
+
+func init() {
+	for idx, spec := range scalarTypeSpecs {
+		for i := foldHash(spec.name) & 127; ; i = (i + 1) & 127 {
+			if scalarTypeHash[i] == 0 {
+				scalarTypeHash[i] = uint8(idx + 1)
+				break
+			}
+		}
+	}
+}
+
+func lookupScalarTypeSpec(text string) (scalarTypeSpec, bool) {
+	if len(text) < 3 || len(text) > 11 {
+		return scalarTypeSpec{}, false
+	}
+	for i := foldHash(text) & 127; ; i = (i + 1) & 127 {
+		idx := scalarTypeHash[i]
+		if idx == 0 {
+			return scalarTypeSpec{}, false
+		}
+		if spec := scalarTypeSpecs[idx-1]; equalFoldASCII(text, spec.name) {
+			return spec, true
+		}
+	}
+}
+
 func scalarTypedStringHead(tok token) (ScalarCastTarget, bool, bool) {
 	if tok.kind == tokQuotedIdent && !tok.esc {
-		switch tok.text {
-		case "int2", "int4", "int8":
-			return ScalarCastNumeric, true, true
-		case "text":
-			return ScalarCastText, true, true
-		case "bool":
-			return ScalarCastBoolean, true, true
-		case "boolean":
-			// PostgreSQL's BOOLEAN keyword maps to pg_catalog.bool, but a
-			// quoted name is a catalog lookup and no type named boolean exists.
-			return 0, false, true
-		default:
+		spec, ok := lookupScalarTypeSpec(tok.text)
+		if !ok || tok.text != spec.name {
 			return 0, false, false
 		}
+		if spec.quotedSupported {
+			return spec.target, true, true
+		}
+		if tok.text == "boolean" {
+			return 0, false, true
+		}
+		return 0, false, false
 	}
 	if tok.kind != tokIdent {
 		return 0, false, false
 	}
-	switch len(tok.text) {
-	case 3:
-		if equalFoldASCII(tok.text, "int") {
-			return ScalarCastNumeric, true, true
-		}
-	case 4:
-		switch {
-		case equalFoldASCII(tok.text, "text"), equalFoldASCII(tok.text, "date"):
-			return ScalarCastText, true, true
-		case equalFoldASCII(tok.text, "bool"):
-			return ScalarCastBoolean, true, true
-		case equalFoldASCII(tok.text, "int2"), equalFoldASCII(tok.text, "int4"), equalFoldASCII(tok.text, "int8"):
-			return ScalarCastNumeric, true, true
-		case equalFoldASCII(tok.text, "json"), equalFoldASCII(tok.text, "char"):
-			return 0, false, true
-		}
-	case 5:
-		if equalFoldASCII(tok.text, "jsonb") {
-			return 0, false, true
-		}
-	case 6:
-		if equalFoldASCII(tok.text, "bigint") {
-			return ScalarCastNumeric, true, true
-		}
-	case 7:
-		switch {
-		case equalFoldASCII(tok.text, "boolean"):
-			return ScalarCastBoolean, true, true
-		case equalFoldASCII(tok.text, "integer"):
-			return ScalarCastNumeric, true, true
-		case equalFoldASCII(tok.text, "numeric"), equalFoldASCII(tok.text, "decimal"), equalFoldASCII(tok.text, "varchar"):
-			return 0, false, true
-		}
-	case 8:
-		switch {
-		case equalFoldASCII(tok.text, "interval"):
-			return ScalarCastText, true, true
-		case equalFoldASCII(tok.text, "smallint"):
-			return ScalarCastNumeric, true, true
-		}
-	case 9:
-		switch {
-		case equalFoldASCII(tok.text, "timestamp"):
-			return ScalarCastText, true, true
-		case equalFoldASCII(tok.text, "character"):
-			return 0, false, true
-		}
-	case 10:
-		if equalFoldASCII(tok.text, "pg_catalog") {
-			return 0, false, true
-		}
-	case 11:
-		if equalFoldASCII(tok.text, "timestamptz") {
-			return ScalarCastText, true, true
-		}
+	spec, ok := lookupScalarTypeSpec(tok.text)
+	if !ok || !spec.headKnown {
+		return 0, false, false
 	}
-	return 0, false, false
+	if !spec.headSupported {
+		return 0, false, true
+	}
+	return spec.target, true, true
 }
 
 // rejectUnsupportedTypedStringSuffix catches PostgreSQL typed-constant forms
@@ -524,50 +551,11 @@ func (p *Parser) advanceCastTargetName() bool {
 }
 
 func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
-	switch {
-	case equalFoldASCII(text, "text"),
-		equalFoldASCII(text, "varchar"),
-		equalFoldASCII(text, "char"),
-		equalFoldASCII(text, "character"),
-		equalFoldASCII(text, "bpchar"),
-		equalFoldASCII(text, "name"),
-		equalFoldASCII(text, "regclass"),
-		equalFoldASCII(text, "uuid"),
-		equalFoldASCII(text, "date"),
-		equalFoldASCII(text, "time"),
-		equalFoldASCII(text, "timestamp"),
-		equalFoldASCII(text, "timestamptz"),
-		equalFoldASCII(text, "interval"),
-		equalFoldASCII(text, "daterange"),
-		equalFoldASCII(text, "tsvector"),
-		equalFoldASCII(text, "tsquery"),
-		equalFoldASCII(text, "regconfig"):
-		return ScalarCastText, true
-	case equalFoldASCII(text, "boolean"), equalFoldASCII(text, "bool"):
-		return ScalarCastBoolean, true
-	case equalFoldASCII(text, "numeric"),
-		equalFoldASCII(text, "decimal"),
-		equalFoldASCII(text, "oid"),
-		equalFoldASCII(text, "int"),
-		equalFoldASCII(text, "int2"),
-		equalFoldASCII(text, "int4"),
-		equalFoldASCII(text, "int8"),
-		equalFoldASCII(text, "integer"),
-		equalFoldASCII(text, "bigint"),
-		equalFoldASCII(text, "smallint"),
-		equalFoldASCII(text, "float"),
-		equalFoldASCII(text, "float4"),
-		equalFoldASCII(text, "float8"),
-		equalFoldASCII(text, "real"),
-		equalFoldASCII(text, "double"):
-		return ScalarCastNumeric, true
-	case equalFoldASCII(text, "json"), equalFoldASCII(text, "jsonb"):
-		return ScalarCastJSON, true
-	case equalFoldASCII(text, "vector"), equalFoldASCII(text, "sparsevec"):
-		return ScalarCastVector, true
-	default:
+	spec, ok := lookupScalarTypeSpec(text)
+	if !ok || !spec.castSupported {
 		return 0, false
 	}
+	return spec.target, true
 }
 
 func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value Operand) *ScalarExpr {
@@ -581,50 +569,52 @@ func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value O
 }
 
 func castTargetHint(target ScalarCastTarget, name string) ScalarCastHint {
-	switch target {
-	case ScalarCastText:
-		return scalarCastHintOf(name)
-	case ScalarCastNumeric:
-		return numericCastHintOf(name)
-	default:
+	if target != ScalarCastText && target != ScalarCastNumeric {
 		return ScalarCastHintNone
 	}
-}
-
-// numericCastHintOf names the exact numeric target of a cast spelled text:
-// an integer width, a float width, or none for NUMERIC/DECIMAL. OID is an
-// unsigned 32-bit type in PostgreSQL; it has no arithmetic of its own here and
-// is left as NUMERIC.
-func numericCastHintOf(text string) ScalarCastHint {
-	switch {
-	case equalFoldASCII(text, "int2"), equalFoldASCII(text, "smallint"):
-		return ScalarCastHintInt2
-	case equalFoldASCII(text, "int"), equalFoldASCII(text, "int4"), equalFoldASCII(text, "integer"):
-		return ScalarCastHintInt4
-	case equalFoldASCII(text, "int8"), equalFoldASCII(text, "bigint"):
-		return ScalarCastHintInt8
-	case equalFoldASCII(text, "float4"), equalFoldASCII(text, "real"):
-		return ScalarCastHintFloat4
-	case equalFoldASCII(text, "float"), equalFoldASCII(text, "float8"), equalFoldASCII(text, "double"):
-		return ScalarCastHintFloat8
-	default:
+	spec, ok := lookupScalarTypeSpec(name)
+	if !ok || spec.target != target {
 		return ScalarCastHintNone
 	}
+	return spec.hint
 }
 
 func scalarCastHintOf(text string) ScalarCastHint {
-	switch {
-	case equalFoldASCII(text, "interval"):
-		return ScalarCastHintInterval
-	case equalFoldASCII(text, "timestamp"):
-		return ScalarCastHintTimestamp
-	case equalFoldASCII(text, "timestamptz"):
-		return ScalarCastHintTimestamptz
-	case equalFoldASCII(text, "date"), equalFoldASCII(text, "time"), equalFoldASCII(text, "uuid"),
-		equalFoldASCII(text, "regclass"), equalFoldASCII(text, "daterange"), equalFoldASCII(text, "tsvector"),
-		equalFoldASCII(text, "tsquery"), equalFoldASCII(text, "regconfig"):
-		return ScalarCastHintOther
-	default:
+	spec, ok := lookupScalarTypeSpec(text)
+	if !ok || spec.target != ScalarCastText {
 		return ScalarCastHintNone
 	}
+	return spec.hint
+}
+
+func integerType(head string) (int, string, ScalarCastHint) {
+	switch {
+	case equalFoldASCII(head, "int2"), equalFoldASCII(head, "smallint"):
+		return 16, "smallint", ScalarCastHintInt2
+	case equalFoldASCII(head, "int8"), equalFoldASCII(head, "bigint"):
+		return 64, "bigint", ScalarCastHintInt8
+	default:
+		return 32, "integer", ScalarCastHintInt4
+	}
+}
+
+// integerConstant normalizes PostgreSQL integer input once, before planning.
+func (p *Parser) integerConstant(head, literal token) (Operand, error) {
+	bits, name, _ := integerType(head.text)
+	var check func() error
+	if p.cancel != nil {
+		check = p.checkCancellation
+	}
+	n, err := pginput.Integer(literal.text, bits, check)
+	switch err {
+	case pginput.ErrIntegerSyntax:
+		return Operand{}, newInvalidTextRepresentationError(p.lx.src, literal.pos, name, "invalid input syntax for type "+name)
+	case pginput.ErrIntegerRange:
+		return Operand{}, &IntegerRangeError{parseErrorAt(p.lx.src, literal.pos, "value out of range for type "+name)}
+	case nil:
+	default:
+		return Operand{}, err
+	}
+	var buf [20]byte
+	return Operand{Kind: OperandNumber, Text: p.intern(strconv.AppendInt(buf[:0], n, 10)), Pos: literal.pos}, nil
 }

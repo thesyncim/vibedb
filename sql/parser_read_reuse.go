@@ -10,11 +10,6 @@ import "unsafe"
 // are counted here. A parser with optional parser state or a cancellation hook
 // declines because those states have additional ownership graphs that are not
 // part of the bounded direct-read preparation contract.
-//
-// The method does not change the parser. Callers must clear a cancellation
-// hook with SetCancellationCheck(nil) before retaining a parser, or keep the
-// parser out of the reuse pool. A false result is a safe decline, never a
-// partial byte estimate.
 func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 	if p == nil || p.scalar != nil {
 		return 0, false
