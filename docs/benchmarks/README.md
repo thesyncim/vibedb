@@ -834,7 +834,7 @@ one packed page without transport or index reads, while the weighted benchmark
 captures best-case pruning when all 1,024 weights exceed an established bound.
 
 ```sh
-GOEXPERIMENT=simd go test ./internal/graphwalk -bench '^Benchmark(RoutePage|WeightPruning)$' -benchmem -count=4
+GOEXPERIMENT=simd go test github.com/thesyncim/vibegraph/graphwalk -bench '^Benchmark(RoutePage|WeightPruning)$' -benchmem -count=4
 ```
 
 ### Separate consensus, encoding and traversal
@@ -842,7 +842,7 @@ GOEXPERIMENT=simd go test ./internal/graphwalk -bench '^Benchmark(RoutePage|Weig
 ```sh
 go test ./gateway -run '^$' -bench '^BenchmarkLiveRF3Graph$' -benchmem -benchtime=250x
 go test ./sql/driver ./shardservice -run '^$' -bench '^Benchmark(DescribeSessionGraph|ReplicatedGraphProbe|GraphProbeWire)$' -benchmem
-GOEXPERIMENT=simd go test ./internal/graphwalk ./graph -run 'TestPacked|TestExpansionTails' -bench '^Benchmark(GraphPacked|ShardExpand)$' -benchmem
+GOEXPERIMENT=simd go test github.com/thesyncim/vibegraph/graphwalk ./graph -run 'TestPacked|TestExpansionTails' -bench '^Benchmark(GraphPacked|ShardExpand)$' -benchmem
 go test ./graph/sqlgraph -run '^$' -bench '^BenchmarkExportRange$' -benchmem -benchtime=10x
 ```
 

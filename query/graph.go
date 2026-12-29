@@ -7,7 +7,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
 // ErrUnknownGraph reports that a graph name is absent from the bound catalog.

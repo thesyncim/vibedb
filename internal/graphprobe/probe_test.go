@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
 func TestGraphProbePage(t *testing.T) {

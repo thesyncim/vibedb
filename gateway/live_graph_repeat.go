@@ -4,9 +4,9 @@ import (
 	"context"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibegraph/graphwalk"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
