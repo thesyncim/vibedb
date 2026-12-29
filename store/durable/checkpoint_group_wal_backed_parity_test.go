@@ -500,3 +500,145 @@ func TestCheckpointGroupWALBackedMembershipTransitionNoAdopt(t *testing.T) {
 		t.Fatalf("expanded Update(3): %v", err)
 	}
 }
+
+func TestCheckpointGroupWALBackedSeededReopenPersistence(t *testing.T) {
+	dir := t.TempDir()
+	sysFile, sysTbl, sysOpts := createWALBackedTable(t, dir, "system.vjc", true)
+	userFile, userTbl, userOpts := createWALBackedTable(t, dir, "user.vjc", false)
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatalf("NewTxnLog: %v", err)
+	}
+	members := []NamedTable{
+		{Name: "system", Table: sysTbl},
+		{Name: "user", Table: userTbl},
+	}
+	seed := CheckpointGroupSeed{
+		Applied:  9,
+		Member:   "system",
+		Envelope: []byte(`{"state":"imported-persist"}`),
+		Images: []CheckpointGroupSeedImage{
+			{Table: userTbl, Generation: userTbl.Generation()},
+		},
+	}
+	group, err := NewSeededCheckpointGroup(log, members, seed, CheckpointGroupOptions{
+		WALBacked:       true,
+		CheckpointEvery: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewSeededCheckpointGroup: %v", err)
+	}
+	_ = group.Close()
+	_ = log.Close()
+	_ = sysTbl.Close()
+	_ = userTbl.Close()
+	_ = sysFile.Close()
+	_ = userFile.Close()
+
+	reopen := func(seedMember string) ([]*Table, *TxnLog, *CheckpointGroup, error) {
+		sf := openWALBackedTableFile(t, dir, "system.vjc")
+		uf := openWALBackedTableFile(t, dir, "user.vjc")
+		tbls, l, g, e := OpenTablesWithSeededCheckpointGroup(
+			dir, TxnLogOptions{},
+			[]TransactionTableOpen{
+				{File: sf, Options: sysOpts},
+				{File: uf, Options: userOpts},
+			},
+			[]string{"system", "user"},
+			seedMember,
+			CheckpointGroupOptions{WALBacked: true, CheckpointEvery: 8},
+		)
+		if e != nil {
+			_ = sf.Close()
+			_ = uf.Close()
+		}
+		return tbls, l, g, e
+	}
+	closeAll := func(tbls []*Table, l *TxnLog, g *CheckpointGroup) {
+		_ = g.Close()
+		_ = l.Close()
+		for _, tbl := range tbls {
+			_ = tbl.Close()
+		}
+	}
+
+	// Wrong seedPendingMember must be rejected on reopen from persisted checkpoint.roots.
+	if _, _, _, err := reopen("user"); !errors.Is(err, ErrCheckpointGroupCorrupt) {
+		t.Fatalf("wrong seedMember reopen = %v, want ErrCheckpointGroupCorrupt", err)
+	}
+
+	// Phase 1: Reopen at cut 0 before Seed().
+	tbls, l, g, err := reopen("system")
+	if err != nil {
+		t.Fatalf("reopen phase 1: %v", err)
+	}
+	if !g.SeedPending() || !g.SeedActivationPending() || g.SeedStateAuthoritative() {
+		t.Fatalf("phase 1 flags = pending:%v activation:%v auth:%v",
+			g.SeedPending(), g.SeedActivationPending(), g.SeedStateAuthoritative())
+	}
+	if got, ok := g.SeedAppliedIndex(); !ok || got != 9 {
+		t.Fatalf("phase 1 SeedAppliedIndex = %d, %v; want 9, true", got, ok)
+	}
+	if seeded, err := g.ValidateSeedState(9, "system", seed.Envelope); err != nil || !seeded {
+		t.Fatalf("phase 1 ValidateSeedState = %v, %v", seeded, err)
+	}
+	if seeded, err := g.ValidateSeedState(9, "system", []byte(`{"state":"wrong"}`)); !seeded || !errors.Is(err, ErrCheckpointGroupCorrupt) {
+		t.Fatalf("phase 1 tampered ValidateSeedState = %v, %v; want true, ErrCheckpointGroupCorrupt", seeded, err)
+	}
+
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	live := []NamedTable{{Name: "system", Table: tbls[0]}, {Name: "user", Table: tbls[1]}}
+	if err := g.Seed(seed, live[0], limits, []byte("state")); err != nil {
+		t.Fatalf("Seed after reopen: %v", err)
+	}
+	closeAll(tbls, l, g)
+
+	// Phase 2: Reopen right after Seed() (applied=9, txn=1).
+	tbls, l, g, err = reopen("system")
+	if err != nil {
+		t.Fatalf("reopen phase 2: %v", err)
+	}
+	if g.SeedPending() || !g.SeedStateAuthoritative() || !g.SeedActivationPending() {
+		t.Fatalf("phase 2 flags = pending:%v auth:%v activation:%v",
+			g.SeedPending(), g.SeedStateAuthoritative(), g.SeedActivationPending())
+	}
+	if seeded, err := g.ValidateSeedState(9, "system", seed.Envelope); err != nil || !seeded {
+		t.Fatalf("phase 2 ValidateSeedState = %v, %v", seeded, err)
+	}
+
+	live = []NamedTable{{Name: "system", Table: tbls[0]}, {Name: "user", Table: tbls[1]}}
+	// Bind update at applied 9 advances txn to 2.
+	if err := g.Update(9, live, limits, func(b *DatabaseBatch) error {
+		sb, err := b.TableHandle(tbls[0])
+		if err != nil {
+			return err
+		}
+		return sb.Put([]byte("state"), []byte(`{"state":"bound"}`))
+	}); err != nil {
+		t.Fatalf("bind Update(9): %v", err)
+	}
+	if err := g.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after bind: %v", err)
+	}
+	closeAll(tbls, l, g)
+
+	// Phase 3: Reopen after bind checkpoint (applied=9, txn=2).
+	tbls, l, g, err = reopen("system")
+	if err != nil {
+		t.Fatalf("reopen phase 3: %v", err)
+	}
+	defer closeAll(tbls, l, g)
+	if g.SeedPending() || g.SeedStateAuthoritative() || g.SeedActivationPending() {
+		t.Fatalf("phase 3 flags = pending:%v auth:%v activation:%v, want all false",
+			g.SeedPending(), g.SeedStateAuthoritative(), g.SeedActivationPending())
+	}
+	if got, ok := g.SeedAppliedIndex(); !ok || got != 9 {
+		t.Fatalf("phase 3 SeedAppliedIndex = %d, %v; want 9, true", got, ok)
+	}
+	if seeded, err := g.ValidateSeedState(9, "system", seed.Envelope); err != nil || !seeded {
+		t.Fatalf("phase 3 ValidateSeedState = %v, %v", seeded, err)
+	}
+	if seeded, err := g.ValidateSeedState(9, "system", []byte(`{"state":"wrong"}`)); !seeded || !errors.Is(err, ErrCheckpointGroupCorrupt) {
+		t.Fatalf("phase 3 tampered ValidateSeedState = %v, %v; want true, ErrCheckpointGroupCorrupt", seeded, err)
+	}
+}

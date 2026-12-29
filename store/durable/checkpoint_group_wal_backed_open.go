@@ -118,6 +118,7 @@ func (log *TxnLog) newWALBackedCheckpointGroup(
 	}
 	initialVector, err := appendWALBackedRootsLocked(
 		nil, ordered, 1, walBackedCut(groupID, lineage, 0),
+		RootVectorSeed{Applied: seedApplied, State: seedState, Member: seedMember},
 	)
 	if err != nil {
 		return nil, errors.Join(err, rv.Close())
@@ -262,7 +263,7 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	rvPath := filepath.Join(log.dir, ExactRootVectorFilename)
-	state, err := openWALBackedRootVectorState(log, rvPath, requests, names, snapshotTarget, options, membershipAuthority)
+	state, err := openWALBackedRootVectorState(log, rvPath, requests, names, seedPendingMember, snapshotTarget, options, membershipAuthority)
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
@@ -357,6 +358,7 @@ func openWALBackedRootVectorState(
 	rvPath string,
 	requests []TransactionTableOpen,
 	names []string,
+	seedPendingMember string,
 	snapshotTarget bool,
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
@@ -377,6 +379,9 @@ func openWALBackedRootVectorState(
 	vector, floors, err := rv.Read()
 	if err != nil {
 		return fail(err)
+	}
+	if seedPendingMember != "" && vector.HasSeed() && vector.Seed.Member != sha256.Sum256([]byte(seedPendingMember)) {
+		return fail(fmt.Errorf("%w: seed member mismatch", ErrCheckpointGroupCorrupt))
 	}
 	if snapshotTarget && vector.Cut.Applied <= 1 {
 		return fail(ErrCheckpointGroupSeedChanged)
@@ -590,6 +595,7 @@ func finalizeWALBackedMembershipTransition(
 	nextVector, vecErr := appendWALBackedRootsLocked(
 		nil, members, state.vector.Sequence+1,
 		walBackedCut(state.vector.Cut.GroupID, state.vector.Cut.Lineage, state.vector.Cut.Applied),
+		state.vector.Seed,
 	)
 	unlockCheckpointMembershipTables(order)
 	if vecErr != nil {
@@ -633,6 +639,10 @@ func attachOpenedWALBackedGroup(
 	for _, collection := range collections {
 		log.registerTable(collection)
 	}
+	txn := vector.Cut.Applied
+	if vector.HasSeed() {
+		txn = vector.Seed.Txn
+	}
 	group := &CheckpointGroup{
 		log:                  log,
 		members:              members,
@@ -644,14 +654,17 @@ func attachOpenedWALBackedGroup(
 		walLineage:           vector.Cut.Lineage,
 		rootVectorSequence:   vector.Sequence,
 		applied:              vector.Cut.Applied,
-		txn:                  vector.Cut.Applied,
+		txn:                  txn,
+		seedApplied:          vector.Seed.Applied,
+		seedState:            vector.Seed.State,
+		seedMember:           vector.Seed.Member,
 	}
 	group.rebuildNameIndex()
 	group.certApplied.Store(vector.Cut.Applied)
-	group.certTxn.Store(vector.Cut.Applied)
-	group.foldedTxn.Store(vector.Cut.Applied)
+	group.certTxn.Store(txn)
+	group.foldedTxn.Store(txn)
 	group.visibleApplied.Store(vector.Cut.Applied)
-	group.visibleTxn.Store(vector.Cut.Applied)
+	group.visibleTxn.Store(txn)
 
 	log.commitMu.Lock()
 	if err := group.attachLocked(); err != nil {

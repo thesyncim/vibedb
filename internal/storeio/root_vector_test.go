@@ -288,3 +288,84 @@ func TestRootVectorEncodeReusesBank(t *testing.T) {
 		t.Fatal("accepted out-of-order roots")
 	}
 }
+
+func TestRootVectorSeedFormatRoundTripAndValidation(t *testing.T) {
+	vector := rootVectorTestFixture(t, 4, 5)
+	vector.Cut.Applied = 9
+	vector.Seed = RootVectorSeed{
+		Applied: 9,
+		State:   sha256.Sum256([]byte("seed-state")),
+		Member:  sha256.Sum256([]byte("system")),
+		Txn:     1,
+	}
+	bankBytes, err := RootVectorBankBytesForVector(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, bankBytes)
+	encoded, err := EncodeRootVectorBank(buf, vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if encoded[8] != byte(RootVectorFormatSeed) || encoded[9] != 0 {
+		t.Fatalf("format = %d, want %d", uint16(encoded[8])|uint16(encoded[9])<<8, RootVectorFormatSeed)
+	}
+	decoded, err := DecodeRootVectorBank(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.HasSeed() || decoded.Seed != vector.Seed || !RootVectorSameContent(vector, decoded) {
+		t.Fatalf("decoded seed mismatch: got=%+v want=%+v", decoded.Seed, vector.Seed)
+	}
+
+	// Non-zero seed reserved byte must fail decode even after recomputing checksum.
+	tampered := slices.Clone(encoded)
+	tampered[rootVectorSeedReservedOffset] = 1
+	cs := rootVectorChecksum(tampered)
+	copy(tampered[rootVectorChecksumOffset:rootVectorReservedOffset], cs[:])
+	if _, err := DecodeRootVectorBank(tampered); err == nil {
+		t.Fatal("accepted non-zero reserved seed header byte")
+	}
+
+	// Successor cannot change seed identity or regress Seed.Txn.
+	changed := vector
+	changed.Sequence = 2
+	changed.Seed.State = sha256.Sum256([]byte("other-state"))
+	if err := ValidateRootVectorSuccessor(vector, changed); err == nil {
+		t.Fatal("accepted seed state change across successor")
+	}
+	regressed := vector
+	regressed.Sequence = 2
+	regressed.Seed.Txn = 2
+	if err := ValidateRootVectorSuccessor(regressed, vector); err == nil {
+		t.Fatal("accepted Seed.Txn regression across successor")
+	}
+
+	// Invalid cut/txn combinations fail validation.
+	badCut := vector
+	badCut.Cut.Applied = 8
+	if _, err := EncodeRootVectorBank(buf, badCut); err == nil {
+		t.Fatal("accepted cut below Seed.Applied")
+	}
+	badPost := vector
+	badPost.Cut.Applied = 10
+	badPost.Seed.Txn = 1
+	if _, err := EncodeRootVectorBank(buf, badPost); err == nil {
+		t.Fatal("accepted post-seed cut with Seed.Txn < 2")
+	}
+
+	// Unseeded vectors stay on format 1.
+	plain := rootVectorTestFixture(t, 4, 5)
+	plainSize, err := RootVectorBankBytesForVector(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainBuf := make([]byte, plainSize)
+	plainEncoded, err := EncodeRootVectorBank(plainBuf, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plainEncoded[8] != byte(RootVectorFormat) {
+		t.Fatalf("unseeded format = %d, want %d", plainEncoded[8], RootVectorFormat)
+	}
+}
