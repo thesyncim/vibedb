@@ -159,8 +159,7 @@ func encodeVJWBatchRecordInto(
 }
 
 // decodeRecoveryCompressedBatchRecord validates and decodes one VJW compressed
-// batch or delta-batch record at the start of src. On success it returns a
-// RecoveryRecord whose Kind is the logical kind (Batch or DeltaBatch).
+// batch or delta-batch record at the start of src via vibecodec/vjw1.
 func decodeRecoveryCompressedBatchRecord(
 	src []byte,
 	sectorSize uint32,
@@ -170,169 +169,18 @@ func decodeRecoveryCompressedBatchRecord(
 	vjwSc *vjwDecodeScratch,
 	discard bool,
 ) (RecoveryRecord, int, error) {
-	logicalKind, kindOK := vjwLogicalKindFor(wireKind)
-	if !kindOK {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("unsupported compressed batch record kind")
-	}
-	sequence := binary.LittleEndian.Uint64(src[8:16])
-	generation := binary.LittleEndian.Uint64(src[16:24])
-	entryCount := binary.LittleEndian.Uint32(src[24:28])
-	bodyLen := binary.LittleEndian.Uint32(src[28:32])
-	if sequence != expectedSequence && sequence != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalTailError("compressed batch sequence")
-	}
-	bodyEnd := uint64(RecoveryJournalRecordPrefixSize) + uint64(bodyLen)
-	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
-		return RecoveryRecord{}, 0, recoveryJournalTailError("compressed batch length overruns region")
-	}
-	checksum := vjw1.Checksum(src[:bodyEnd])
-	stored := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
-	if stored != checksum ||
-		binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) != ^checksum {
-		if recoveryStandaloneLayoutAuthenticated(src) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"compressed batch kind authenticates standalone layout",
-			)
-		}
-		return RecoveryRecord{}, 0, recoveryJournalTailError("compressed batch checksum")
-	}
-	if sequence == 0 || generation == 0 || entryCount == 0 ||
-		binary.LittleEndian.Uint16(src[6:8]) != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid compressed batch framing")
-	}
-	if uint64(entryCount) > uint64(maxIntValue) || !recoveryBatchEntryArenaFits(uint64(entryCount)) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid compressed batch entry count")
-	}
-	if logicalKind == recoveryRecordKindDeltaBatch && generation < uint64(entryCount) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid compressed delta batch generation range")
-	}
-	if bodyLen <= vjwBatchHeaderSize {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch header truncated")
-	}
-	body := src[RecoveryJournalRecordPrefixSize:bodyEnd]
-	if binary.LittleEndian.Uint32(body[0:4]) != vjw1.BatchMagic ||
-		binary.LittleEndian.Uint32(body[12:16]) != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch header magic or flags")
-	}
-	rawLen := uint64(binary.LittleEndian.Uint32(body[4:8]))
-	arenaLen := uint64(binary.LittleEndian.Uint32(body[8:12]))
-	compData := body[vjwBatchHeaderSize:]
-	if rawLen == 0 || rawLen > RecoveryJournalMaxCapacityBytes ||
-		arenaLen > RecoveryJournalMaxCapacityBytes ||
-		uint64(len(compData)) >= rawLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch length bounds")
-	}
-	// Every encoded entry needs at least 1 byte kind + 3 varint bytes + 1 byte key.
-	if uint64(entryCount) > rawLen/5 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry count overruns raw stream")
-	}
-	padded, ok := checkedRecoveryPadRaw(
-		sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize,
-	)
-	if !ok {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid padded compressed batch length")
-	}
-
-	var rawBuf, arenaBuf []byte
+	var sc *vjw1.Scratch
+	var local vjw1.Scratch
 	if vjwSc != nil {
-		if uint64(cap(vjwSc.raw)) < rawLen {
-			vjwSc.raw = make([]byte, int(rawLen))
-		}
-		rawBuf = vjwSc.raw[:int(rawLen)]
-		if arenaLen > 0 {
-			if uint64(cap(vjwSc.arena)) < arenaLen {
-				vjwSc.arena = make([]byte, int(arenaLen))
-			}
-			arenaBuf = vjwSc.arena[:0]
-		}
-	} else {
-		rawBuf = make([]byte, int(rawLen))
-		if arenaLen > 0 {
-			arenaBuf = make([]byte, 0, int(arenaLen))
-		}
+		local = vjw1.Scratch{Raw: vjwSc.raw, Arena: vjwSc.arena}
+		sc = &local
 	}
-	decompressed, err := lz4.UncompressBlock(compData, rawBuf)
-	if err != nil || uint64(decompressed) != rawLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch LZ4 decompress failed")
+	rec, n, err := vjw1.DecodeCompressedBatchRecord(
+		src, sectorSize, expectedSequence, wireKind, scratch, sc, discard,
+	)
+	if vjwSc != nil {
+		vjwSc.raw = local.Raw
+		vjwSc.arena = local.Arena
 	}
-
-	entries := scratch[:0]
-	if !discard && uint64(cap(entries)) < uint64(entryCount) {
-		entries = make([]RecoveryBatchEntry, 0, entryCount)
-	}
-	cursor := 0
-	var prevKey []byte
-	for i := uint32(0); i < entryCount; i++ {
-		if cursor >= len(rawBuf) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry kind overruns")
-		}
-		entryKind := uint16(rawBuf[cursor])
-		cursor++
-		if !recoveryBatchEntryKindAllowed(logicalKind, entryKind) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry kind")
-		}
-		sharedU, n := vjw1.ReadVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch shared prefix length")
-		}
-		cursor += n
-		suffixU, n := vjw1.ReadVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key suffix length")
-		}
-		cursor += n
-		valU, n := vjw1.ReadVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch value length")
-		}
-		cursor += n
-		if (i == 0 && sharedU != 0) || sharedU > uint64(len(prevKey)) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch shared prefix exceeds previous key")
-		}
-		keyLenU := sharedU + suffixU
-		if keyLenU == 0 || keyLenU < sharedU || keyLenU > uint64(^uint32(0)) || valU > uint64(^uint32(0)) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key or value length")
-		}
-		rem := uint64(len(rawBuf) - cursor)
-		if suffixU > rem || valU > rem-suffixU {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch payload overruns raw stream")
-		}
-		suffix := rawBuf[cursor : cursor+int(suffixU)]
-		cursor += int(suffixU)
-		val := rawBuf[cursor : cursor+int(valU)]
-		cursor += int(valU)
-
-		if !recoveryBatchEntryWellFormed(entryKind, val) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch stamped entry value")
-		}
-
-		var key []byte
-		if sharedU == 0 {
-			key = suffix
-		} else {
-			if uint64(len(arenaBuf))+keyLenU > arenaLen {
-				return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key arena overrun")
-			}
-			start := len(arenaBuf)
-			arenaBuf = append(arenaBuf, prevKey[:int(sharedU)]...)
-			arenaBuf = append(arenaBuf, suffix...)
-			key = arenaBuf[start:]
-		}
-		if logicalKind != recoveryRecordKindDeltaBatch && i > 0 && bytes.Compare(prevKey, key) >= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("compressed batch entries are not in canonical unique-key order")
-		}
-		prevKey = key
-		if !discard {
-			entries = append(entries, RecoveryBatchEntry{Kind: entryKind, Key: key, Value: val})
-		}
-	}
-	if cursor != len(rawBuf) || uint64(len(arenaBuf)) != arenaLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch trailing bytes or arena length mismatch")
-	}
-	return RecoveryRecord{
-		Sequence:   sequence,
-		Generation: generation,
-		Kind:       logicalKind,
-		Entries:    entries,
-	}, padded, nil
+	return rec, n, mapVJW1Err(err)
 }

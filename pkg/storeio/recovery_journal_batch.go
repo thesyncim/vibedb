@@ -1,34 +1,17 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
+
+	"github.com/thesyncim/vibecodec/vjw1"
 )
 
 func recoveryBatchEntryKindAllowed(recordKind, entryKind uint16) bool {
-	if recordKind != recoveryRecordKindBatch && recordKind != recoveryRecordKindDeltaBatch &&
-		recordKind != recoveryRecordKindConditionalBatch {
-		return false
-	}
-	return entryKind == recoveryRecordKindPut ||
-		entryKind == recoveryRecordKindDelete ||
-		entryKind == recoveryRecordKindStampedPut ||
-		(recordKind != recoveryRecordKindConditionalBatch && entryKind == recoveryRecordKindFieldDelta)
+	return vjw1.BatchEntryKindAllowed(recordKind, entryKind)
 }
 
-// recoveryBatchEntryWellFormed checks the value grammar an entry kind fixes.
 func recoveryBatchEntryWellFormed(kind uint16, value []byte) bool {
-	switch kind {
-	case recoveryRecordKindStampedPut:
-		_, _, ok := decodeRecoveryStampedValue(value)
-		return ok
-	case recoveryRecordKindFieldDelta:
-		_, _, _, ok := DecodeRecoveryFieldDeltaValue(value)
-		return ok
-	default:
-		return true
-	}
+	return vjw1.BatchEntryWellFormed(kind, value)
 }
 
 func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
@@ -46,52 +29,11 @@ func checkedRecoveryBatchBodyAdd(body, keyLen, valueLen uint64) (uint64, bool) {
 	return next, ok
 }
 
-// checkedRecoveryBatchEntriesAndBodyLen validates every entry's kind,
-// canonical unique-key order (for non-delta batches), well-formedness, and
-// framed body length in a single pass without allowing uint32 wrap.
-func checkedRecoveryBatchEntriesAndBodyLen(recordKind uint16, entries []RecoveryBatchEntry) (uint64, bool) {
-	if len(entries) == 0 || uint64(len(entries)) > uint64(^uint32(0)) ||
-		(recordKind != recoveryRecordKindBatch && recordKind != recoveryRecordKindDeltaBatch &&
-			recordKind != recoveryRecordKindConditionalBatch) {
-		return 0, false
-	}
-	var body uint64
-	var prevKey []byte
-	for i := range entries {
-		e := entries[i]
-		if !recoveryBatchEntryKindAllowed(recordKind, e.Kind) || !recoveryBatchEntryWellFormed(e.Kind, e.Value) ||
-			(recordKind != recoveryRecordKindDeltaBatch && i != 0 && bytes.Compare(prevKey, e.Key) >= 0) {
-			return 0, false
-		}
-		prevKey = e.Key
-		var ok bool
-		if body, ok = checkedRecoveryBatchBodyAdd(body, uint64(len(e.Key)), uint64(len(e.Value))); !ok {
-			return 0, false
-		}
-	}
-	return body, true
-}
-
-func checkedRecoveryBatchRecordPaddedSizeForBody(sectorSize uint32, body uint64) (int, bool) {
-	raw, ok := checkedSizeAdd(RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize, body, uint64(maxIntValue))
-	if !ok {
-		return 0, false
-	}
-	return checkedRecoveryPadRaw(sectorSize, raw)
-}
-
 // RecoveryBatchPlan is an opaque, allocation-free sizing result for one batch
-// record. Preparing once lets a caller use the same validated layout for its
-// capacity decision, append, and byte accounting instead of rescanning every
-// entry at each step. A plan is bound to the authenticated top-level record
-// kind that prepared it, preventing a consecutive-generation delta plan from
-// crossing into a one-generation atomic append. Its fields are deliberately
-// private: only this package can mint an accepted layout.
+// record, backed by github.com/thesyncim/vibecodec/vjw1.BatchPlan.
 type RecoveryBatchPlan struct {
-	recordKind uint16
-	sectorSize uint32
+	inner      vjw1.BatchPlan
 	entryCount int
-	bodyLen    uint64
 	padded     int
 }
 
@@ -107,391 +49,88 @@ func prepareRecoveryDeltaBatch(sectorSize uint32, entries []RecoveryBatchEntry) 
 }
 
 func prepareRecoveryBatchForKind(recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry) (RecoveryBatchPlan, bool) {
-	body, ok := checkedRecoveryBatchEntriesAndBodyLen(recordKind, entries)
+	inner, ok := vjw1.PrepareBatchForKind(recordKind, sectorSize, entries)
 	if !ok {
 		return RecoveryBatchPlan{}, false
 	}
-	if recordKind == recoveryRecordKindConditionalBatch {
-		if body, ok = checkedSizeAdd(RecoveryConditionalHeaderSize, body, uint64(^uint32(0))); !ok {
-			return RecoveryBatchPlan{}, false
-		}
-	}
-	padded, ok := checkedRecoveryBatchRecordPaddedSizeForBody(sectorSize, body)
-	if !ok {
-		return RecoveryBatchPlan{}, false
-	}
-	return RecoveryBatchPlan{
-		recordKind: recordKind, sectorSize: sectorSize,
-		entryCount: len(entries), bodyLen: body, padded: padded,
-	}, true
+	return RecoveryBatchPlan{inner: inner, entryCount: len(entries), padded: inner.PaddedSize()}, true
 }
 
 func (p RecoveryBatchPlan) validFor(sectorSize uint32, entryCount int) bool {
-	if (p.recordKind != recoveryRecordKindBatch &&
-		p.recordKind != recoveryRecordKindDeltaBatch &&
-		p.recordKind != recoveryRecordKindConditionalBatch) ||
-		p.sectorSize != sectorSize || p.entryCount != entryCount ||
-		p.entryCount <= 0 || p.bodyLen > uint64(^uint32(0)) || p.padded <= 0 {
-		return false
-	}
-	padded, ok := checkedRecoveryBatchRecordPaddedSizeForBody(p.sectorSize, p.bodyLen)
-	return ok && padded == p.padded
+	return p.inner.ValidFor(sectorSize, entryCount) && p.padded == p.inner.PaddedSize()
 }
 
 func (p RecoveryBatchPlan) validForKind(recordKind uint16, sectorSize uint32, entryCount int) bool {
-	return p.recordKind == recordKind && p.validFor(sectorSize, entryCount)
+	return p.inner.ValidForKind(recordKind, sectorSize, entryCount) && p.padded == p.inner.PaddedSize()
 }
 
-// RecoveryBatchRecordPaddedSize returns the on-disk byte cost of one batch
-// record carrying entries, padded to the sector granule.
 func RecoveryBatchRecordPaddedSize(sectorSize uint32, entries []RecoveryBatchEntry) int {
-	plan, ok := prepareRecoveryBatchForKind(recoveryRecordKindBatch, sectorSize, entries)
-	if !ok {
-		return maxIntValue
-	}
-	return plan.padded
+	return vjw1.BatchRecordPaddedSize(sectorSize, entries)
 }
 
-// RecoveryBatchRecordPaddedSizeForPayload returns the exact padded record size
-// for a batch with entryCount fixed entry headers and totalPayloadBytes bytes
-// after those headers. That payload is the sum of key and value bytes. Invalid
-// or unrepresentable inputs saturate at the largest int.
 func RecoveryBatchRecordPaddedSizeForPayload(sectorSize uint32, entryCount, totalPayloadBytes int) int {
-	if entryCount <= 0 || totalPayloadBytes < 0 || uint64(entryCount) > uint64(^uint32(0)) {
-		return maxIntValue
-	}
-	const wireLimit = uint64(^uint32(0))
-	body, ok := checkedSizeMul(uint64(entryCount), RecoveryBatchEntryHeaderSize, wireLimit)
-	if ok {
-		body, ok = checkedSizeAdd(body, uint64(totalPayloadBytes), wireLimit)
-	}
-	if !ok {
-		return maxIntValue
-	}
-	padded, ok := checkedRecoveryBatchRecordPaddedSizeForBody(sectorSize, body)
-	if !ok {
-		return maxIntValue
-	}
-	return padded
+	return vjw1.BatchRecordPaddedSizeForPayload(sectorSize, entryCount, totalPayloadBytes)
 }
 
 func (rj *RecoveryJournal) commitAppendWindow(
 	written uint64, nextFamily recoveryRecordFamily, nextDeltaEnd, nextAtomicGeneration uint64,
 	nextAtomicKind uint16, nextConditional recoveryConditionalChain,
 ) uint64 {
+	sequence := rj.nextSequence
 	rj.cursor += written
+	rj.nextSequence++
 	rj.family, rj.deltaEndGeneration = nextFamily, nextDeltaEnd
 	rj.atomicLastGeneration, rj.atomicLastKind = nextAtomicGeneration, nextAtomicKind
 	rj.conditionalChain = nextConditional
-	seq := rj.nextSequence
-	rj.nextSequence++
-	return seq
-}
-
-func encodeRecoveryBatchEntries(buf []byte, cursor, bodyEnd uint64, recordKind uint16, entries []RecoveryBatchEntry) (uint64, error) {
-	var prevKey []byte
-	for i := range entries {
-		entry := entries[i]
-		if !recoveryBatchEntryKindAllowed(recordKind, entry.Kind) || !recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
-			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-		}
-		if len(entry.Key) == 0 || uint64(len(entry.Key)) > uint64(^uint32(0)) || uint64(len(entry.Value)) > uint64(^uint32(0)) {
-			return 0, fmt.Errorf("%w: batch entry key or value length", ErrInvalidWrite)
-		}
-		if recordKind != recoveryRecordKindDeltaBatch && i != 0 && bytes.Compare(prevKey, entry.Key) >= 0 {
-			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-		}
-		prevKey = entry.Key
-		entryEnd := cursor + RecoveryBatchEntryHeaderSize + uint64(len(entry.Key)) + uint64(len(entry.Value))
-		if entryEnd > bodyEnd {
-			return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
-		}
-		eh := buf[cursor : cursor+RecoveryBatchEntryHeaderSize]
-		_ = eh[11]
-		binary.LittleEndian.PutUint16(eh[0:2], entry.Kind)
-		eh[2], eh[3] = 0, 0
-		binary.LittleEndian.PutUint32(eh[4:8], uint32(len(entry.Key)))
-		binary.LittleEndian.PutUint32(eh[8:12], uint32(len(entry.Value)))
-		cursor += RecoveryBatchEntryHeaderSize
-		cursor += uint64(copy(buf[cursor:], entry.Key))
-		cursor += uint64(copy(buf[cursor:], entry.Value))
-	}
-	if cursor != bodyEnd {
-		return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
-	}
-	return cursor, nil
-}
-
-func encodeRecoveryBatchRecordPrepared(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan) (int, error) {
-	if rec.Kind != recoveryRecordKindBatch && rec.Kind != recoveryRecordKindDeltaBatch {
-		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-	}
-	if rec.Kind == recoveryRecordKindDeltaBatch && rec.Generation < uint64(len(rec.Entries)) {
-		return 0, fmt.Errorf("%w: delta batch generation range", ErrInvalidWrite)
-	}
-	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, false)
+	return sequence
 }
 
 func encodeRecoveryBatchFrame(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan, withConditional bool) (int, error) {
-	if rec.Sequence == 0 || rec.Generation == 0 {
-		return 0, fmt.Errorf("%w: zero sequence or generation", ErrInvalidWrite)
-	}
-	if withConditional && !recoveryConditionalHeaderValid(rec.Conditional) {
-		return 0, fmt.Errorf("%w: conditional header", ErrInvalidWrite)
-	}
-	if !plan.validForKind(rec.Kind, sectorSize, len(rec.Entries)) {
-		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
-	}
-	if len(dst) < plan.padded {
-		return 0, fmt.Errorf("%w: batch record buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), plan.padded)
-	}
-	buf := dst[:plan.padded]
-	writeRecoveryRecordPrefix(buf, rec.Kind, rec.Sequence, rec.Generation, uint32(len(rec.Entries)), uint32(plan.bodyLen))
-	cursor := uint64(RecoveryJournalRecordPrefixSize)
-	bodyEnd := cursor + plan.bodyLen
-	if withConditional {
-		headerEnd := cursor + RecoveryConditionalHeaderSize
-		if headerEnd > bodyEnd {
-			return 0, fmt.Errorf("%w: conditional batch plan", ErrInvalidWrite)
-		}
-		encodeRecoveryConditionalHeader(buf[cursor:headerEnd], rec.Conditional)
-		cursor = headerEnd
-	}
-	cursor, err := encodeRecoveryBatchEntries(buf, cursor, bodyEnd, rec.Kind, rec.Entries)
-	if err != nil {
-		return 0, err
-	}
-	writeRecoveryRecordTrailer(buf, int(cursor), rec.Generation, PageChecksum(buf[:cursor]))
-	return plan.padded, nil
+	n, err := vjw1.EncodeBatchFrame(dst, sectorSize, rec, plan.inner, withConditional)
+	return n, mapVJW1Err(err)
 }
 
-func decodeRecoveryBatchFrame(src []byte, sectorSize uint32, expectedSequence uint64, recordKind uint16, scratch []RecoveryBatchEntry, discard, withConditional bool) (RecoveryRecord, int, error) {
-	label := "batch"
-	if withConditional {
-		label = "conditional batch"
-	}
-	sequence := binary.LittleEndian.Uint64(src[8:16])
-	generation := binary.LittleEndian.Uint64(src[16:24])
-	entryCount := binary.LittleEndian.Uint32(src[24:28])
-	bodyLen := binary.LittleEndian.Uint32(src[28:32])
-	if sequence != expectedSequence && sequence != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " sequence")
-	}
-	bodyEnd := uint64(RecoveryJournalRecordPrefixSize) + uint64(bodyLen)
-	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
-		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " length overruns region")
-	}
-	if !crc32cTrailerValidAt(src, bodyEnd) {
-		if recoveryStandaloneLayoutAuthenticated(src) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(label + " kind authenticates standalone layout")
-		}
-		return RecoveryRecord{}, 0, recoveryJournalTailError(label + " checksum")
-	}
-	if sequence == 0 || generation == 0 || entryCount == 0 || binary.LittleEndian.Uint16(src[6:8]) != 0 ||
-		(withConditional && uint64(bodyLen) < RecoveryConditionalHeaderSize) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid " + label + " framing")
-	}
-	var conditional RecoveryConditionalHeader
-	entryStart, entriesBody := uint64(RecoveryJournalRecordPrefixSize), uint64(bodyLen)
-	if withConditional {
-		var ok bool
-		if conditional, ok = decodeRecoveryConditionalHeader(src[entryStart : entryStart+RecoveryConditionalHeaderSize]); !ok {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid conditional header")
-		}
-		entryStart += RecoveryConditionalHeaderSize
-		entriesBody -= RecoveryConditionalHeaderSize
-	}
-	if uint64(entryCount) > entriesBody/(RecoveryBatchEntryHeaderSize+1) || uint64(entryCount) > uint64(maxIntValue) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid " + label + " entry count overruns body")
-	}
-	if !recoveryBatchEntryArenaFits(uint64(entryCount)) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid " + label + " entry arena overflows address space")
-	}
-	entries, err := scanRecoveryEntries(src, entryStart, bodyEnd, entryCount, recordKind, scratch, discard)
-	if err != nil {
-		return RecoveryRecord{}, 0, err
-	}
-	if recordKind == recoveryRecordKindDeltaBatch && generation < uint64(entryCount) {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid delta batch generation range")
-	}
-	padded, ok := checkedRecoveryPadRaw(sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize)
-	if !ok {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid padded " + label + " length")
-	}
-	return RecoveryRecord{Sequence: sequence, Generation: generation, Kind: recordKind, Entries: entries, Conditional: conditional}, padded, nil
+func encodeRecoveryBatchRecordPrepared(dst []byte, sectorSize uint32, rec RecoveryRecord, plan RecoveryBatchPlan) (int, error) {
+	return encodeRecoveryBatchFrame(dst, sectorSize, rec, plan, false)
 }
 
-// Callers have verified the checksum, entry count and arena size. Check
-// ordering while walking the bytes so validation needs only the previous key.
-func scanRecoveryEntries(src []byte, cursor, bodyEnd uint64, entryCount uint32, recordKind uint16, scratch []RecoveryBatchEntry, discard bool) ([]RecoveryBatchEntry, error) {
-	entries := scratch[:0]
-	if !discard && uint64(cap(entries)) < uint64(entryCount) {
-		entries = make([]RecoveryBatchEntry, 0, entryCount)
-	}
-	var previous []byte
-	for i := uint32(0); i < entryCount; i++ {
-		if cursor+RecoveryBatchEntryHeaderSize > bodyEnd {
-			return nil, recoveryJournalSemanticError("checksum-valid batch entry header overruns")
-		}
-		eh := src[cursor : cursor+RecoveryBatchEntryHeaderSize]
-		_ = eh[11]
-		entryKind := binary.LittleEndian.Uint16(eh[0:2])
-		if binary.LittleEndian.Uint16(eh[2:4]) != 0 || !recoveryBatchEntryKindAllowed(recordKind, entryKind) {
-			return nil, recoveryJournalSemanticError("checksum-valid batch entry kind or reserved")
-		}
-		keyLen, valueLen := uint64(binary.LittleEndian.Uint32(eh[4:8])), uint64(binary.LittleEndian.Uint32(eh[8:12]))
-		if keyLen == 0 {
-			return nil, recoveryJournalSemanticError("checksum-valid batch entry key length")
-		}
-		keyStart := cursor + RecoveryBatchEntryHeaderSize
-		valueStart := keyStart + keyLen
-		entryEnd := valueStart + valueLen
-		if entryEnd > bodyEnd {
-			return nil, recoveryJournalSemanticError("checksum-valid batch entry overruns body")
-		}
-		if !recoveryBatchEntryWellFormed(entryKind, src[valueStart:entryEnd]) {
-			return nil, recoveryJournalSemanticError("checksum-valid stamped batch entry value")
-		}
-		key := src[keyStart:valueStart]
-		if recordKind != recoveryRecordKindDeltaBatch && i > 0 && bytes.Compare(previous, key) >= 0 {
-			return nil, recoveryJournalSemanticError("batch entries are not in canonical unique-key order")
-		}
-		previous = key
-		if !discard {
-			entries = append(entries, RecoveryBatchEntry{Kind: entryKind, Key: key, Value: src[valueStart:entryEnd]})
-		}
-		cursor = entryEnd
-	}
-	if cursor != bodyEnd {
-		return nil, recoveryJournalSemanticError("checksum-valid batch body length mismatch")
-	}
-	return entries, nil
-}
-
-type recoveryRecordFamily uint8
+type recoveryRecordFamily = vjw1.RecordFamily
 
 const (
-	recoveryRecordFamilyEmpty recoveryRecordFamily = iota
-	recoveryRecordFamilyAtomic
-	recoveryRecordFamilyDelta
+	recoveryRecordFamilyEmpty  = vjw1.RecordFamilyEmpty
+	recoveryRecordFamilyAtomic = vjw1.RecordFamilyAtomic
+	recoveryRecordFamilyDelta  = vjw1.RecordFamilyDelta
 )
 
 type recoveryConditionalChain struct {
-	markerID [16]byte
-	epoch    uint64
-	lastTxn  uint64
-	set      bool
+	inner vjw1.ConditionalChain
 }
 
-func (chain recoveryConditionalChain) advance(
-	rec RecoveryRecord,
-) (recoveryConditionalChain, error) {
-	if rec.Kind != recoveryRecordKindConditionalBatch {
-		return chain, nil
+func (c recoveryConditionalChain) advance(rec RecoveryRecord) (recoveryConditionalChain, error) {
+	next, err := c.inner.Advance(rec)
+	if err != nil {
+		return recoveryConditionalChain{}, mapVJW1Err(err)
 	}
-	if !chain.set {
-		return recoveryConditionalChain{
-			markerID: rec.Conditional.MarkerID,
-			epoch:    rec.Conditional.MarkerEpoch,
-			lastTxn:  rec.Conditional.TxnID,
-			set:      true,
-		}, nil
-	}
-	if rec.Conditional.MarkerID != chain.markerID ||
-		rec.Conditional.MarkerEpoch != chain.epoch ||
-		rec.Conditional.TxnID <= chain.lastTxn {
-		return recoveryConditionalChain{}, recoveryJournalSemanticError(
-			"conditional records do not share one marker epoch and increasing transaction ids",
-		)
-	}
-	chain.lastTxn = rec.Conditional.TxnID
-	return chain, nil
+	return recoveryConditionalChain{inner: next}, nil
 }
 
 func recoveryRecordFamilyForKind(kind uint16) (recoveryRecordFamily, bool) {
-	switch kind {
-	case recoveryRecordKindPut, recoveryRecordKindDelete,
-		recoveryRecordKindFieldDelta,
-		recoveryRecordKindBatch, recoveryRecordKindConditionalBatch:
-		return recoveryRecordFamilyAtomic, true
-	case recoveryRecordKindDeltaBatch:
-		return recoveryRecordFamilyDelta, true
-	default:
-		return recoveryRecordFamilyEmpty, false
-	}
+	return vjw1.RecordFamilyForKind(kind)
 }
 
 func recoveryRecordBuildsAfterBase(rec RecoveryRecord, count, baseGeneration uint64) bool {
-	if rec.Kind != recoveryRecordKindDeltaBatch {
-		return rec.Generation > baseGeneration
-	}
-
-	return count != 0 && rec.Generation >= count &&
-		rec.Generation-count >= baseGeneration
-}
-
-func nextRecoveryRecordFamily(
-	current recoveryRecordFamily, kind uint16,
-) (recoveryRecordFamily, bool) {
-	next, ok := recoveryRecordFamilyForKind(kind)
-	if !ok || current != recoveryRecordFamilyEmpty && current != next {
-		return recoveryRecordFamilyEmpty, false
-	}
-	return next, true
+	return vjw1.RecordBuildsAfterBase(rec, count, baseGeneration)
 }
 
 func validateRecoveryRecordInWindow(
-	rec RecoveryRecord,
-	count, baseGeneration uint64,
-	current recoveryRecordFamily,
-	deltaEndGeneration uint64,
-	atomicLastGeneration uint64,
-	atomicLastKind uint16,
+	rec RecoveryRecord, count, baseGeneration uint64, current recoveryRecordFamily,
+	deltaEndGeneration, atomicLastGeneration uint64, atomicLastKind uint16,
 ) (recoveryRecordFamily, uint64, uint64, uint16, error) {
-	if !recoveryRecordBuildsAfterBase(rec, count, baseGeneration) {
-		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryJournalSemanticError(
-			"record generation does not build beyond journal base",
-		)
-	}
-	next, ok := nextRecoveryRecordFamily(current, rec.Kind)
-	if !ok {
-		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryJournalSemanticError(
-			"mixed recovery-record families in one live window",
-		)
-	}
-	if next == recoveryRecordFamilyAtomic {
-		valid := false
-		if current == recoveryRecordFamilyEmpty {
-			valid = baseGeneration != ^uint64(0) &&
-				rec.Generation == baseGeneration+1
-		} else if rec.Generation == atomicLastGeneration {
-			// A conditional prepare may abort without publishing its generation;
-			// the immediately following record may therefore reuse it.
-			valid = atomicLastKind == recoveryRecordKindConditionalBatch
-		} else {
-			valid = atomicLastGeneration != ^uint64(0) &&
-				rec.Generation == atomicLastGeneration+1
-		}
-		if !valid {
-			return recoveryRecordFamilyEmpty, 0, 0, 0,
-				recoveryJournalSemanticError(
-					"atomic records do not form a valid generation chain",
-				)
-		}
-		return next, deltaEndGeneration, rec.Generation, rec.Kind, nil
-	}
-	chainEnd := baseGeneration
-	if current == recoveryRecordFamilyDelta {
-		chainEnd = deltaEndGeneration
-	}
-
-	firstGeneration := rec.Generation - count + 1
-	if chainEnd == ^uint64(0) || firstGeneration != chainEnd+1 {
-		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryJournalSemanticError(
-			"delta batches do not form one contiguous generation chain",
-		)
-	}
-	return next, rec.Generation, atomicLastGeneration, atomicLastKind, nil
+	f, d, a, k, err := vjw1.ValidateRecordInWindow(
+		rec, count, baseGeneration, current,
+		deltaEndGeneration, atomicLastGeneration, atomicLastKind,
+	)
+	return f, d, a, k, mapVJW1Err(err)
 }
 
 func (rj *RecoveryJournal) validateAppendRecord(rec RecoveryRecord) (recoveryRecordFamily, uint64, uint64, uint16, recoveryConditionalChain, error) {
@@ -583,14 +222,8 @@ func (rj *RecoveryJournal) prepareBatchKind(recordKind uint16, label string, ent
 	return plan, nil
 }
 
-// PrepareBatch validates and sizes one batch without allocating. The returned
-// opaque plan can be reused for the capacity decision, append, and accounting.
-// AppendPreparedBatch still validates every entry while encoding: a body-size
-// change fails closed before any write, while same-size content changes remain
-// safe because framing and CRC are recomputed from the final bytes.
-func (rj *RecoveryJournal) PrepareBatch(
-	entries []RecoveryBatchEntry,
-) (RecoveryBatchPlan, error) {
+// PrepareBatch validates and sizes one batch without allocating.
+func (rj *RecoveryJournal) PrepareBatch(entries []RecoveryBatchEntry) (RecoveryBatchPlan, error) {
 	return rj.prepareBatchKind(recoveryRecordKindBatch, "batch", entries)
 }
 
@@ -605,11 +238,8 @@ func (rj *RecoveryJournal) FitsDeltaBatch(entries []RecoveryBatchEntry) bool {
 }
 
 // PrepareDeltaBatch validates and sizes one authenticated delta batch without
-// allocating. The returned plan is bound to RecoveryRecordKindDeltaBatch and
-// cannot be used by an atomic or conditional append.
-func (rj *RecoveryJournal) PrepareDeltaBatch(
-	entries []RecoveryBatchEntry,
-) (RecoveryBatchPlan, error) {
+// allocating.
+func (rj *RecoveryJournal) PrepareDeltaBatch(entries []RecoveryBatchEntry) (RecoveryBatchPlan, error) {
 	return rj.prepareBatchKind(recoveryRecordKindDeltaBatch, "delta batch", entries)
 }
 

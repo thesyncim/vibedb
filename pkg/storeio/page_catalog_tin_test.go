@@ -62,6 +62,7 @@ func TestPageCatalogTinRoundTrip(t *testing.T) {
 }
 
 func TestPageCatalogTinEmptyOmitsSection(t *testing.T) {
+	const pageCatalogCanonicalTinIndexes = uint16(1 << 2)
 	plain := mustBuildTinCatalog(t, PageCatalogDefinition{
 		Indexes: []PageCatalogIndex{{Name: "id", Paths: []string{"/id"}}},
 	})
@@ -127,6 +128,10 @@ func TestPageCatalogTinDefinitionRejects(t *testing.T) {
 }
 
 func TestPageCatalogTinCorruptRefusals(t *testing.T) {
+	const (
+		pageCatalogCanonicalTinIndexes = uint16(1 << 2)
+		pageCatalogTinRecordSize       = 8
+	)
 	catalog := mustBuildTinCatalog(t, PageCatalogDefinition{
 		TinIndexes: []PageCatalogTinIndex{{Name: "body_tin", Path: "/body"}},
 	})

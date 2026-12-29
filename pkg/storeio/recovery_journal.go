@@ -15,28 +15,21 @@ import (
 // one journal file. BaseGeneration is the store root generation the live region
 // builds upon; BaseSequence anchors monotonic sequence validation across recycles.
 type RecoveryJournalHeader struct {
-	Format         uint32
-	StoreID        [16]byte
-	JournalID      [16]byte
-	PageSize       uint32
-	SectorSize     uint32
-	BaseGeneration uint64
-	BaseSequence   uint64
-	Capacity       uint64
-	// SealedCapacity requires an exact-size journal; allocation is strict unless
-	// PortableCapacity is explicitly set. Immutable across recycle.
-	SealedCapacity bool
-	// PortableCapacity retains exact sealed size without private reservation.
+	Format           uint32
+	StoreID          [16]byte
+	JournalID        [16]byte
+	PageSize         uint32
+	SectorSize       uint32
+	BaseGeneration   uint64
+	BaseSequence     uint64
+	Capacity         uint64
+	SealedCapacity   bool
 	PortableCapacity bool
-	// AdaptiveCapacity enables compact InitialCapacity, geometric growth up to
-	// MaxCapacity, and shrink back on clean Recycle.
 	AdaptiveCapacity bool
 	InitialCapacity  uint64
 	MaxCapacity      uint64
-	// RecycleCount is strictly monotonic across header publications.
-	RecycleCount uint64
-	// ImageProof binds a recycled base to an exact publisher checkpoint.
-	ImageProof [32]byte `json:",omitzero"`
+	RecycleCount     uint64
+	ImageProof       [32]byte `json:",omitzero"`
 }
 
 func recoveryBatchEntryArenaFits(entryCount uint64) bool {
@@ -182,11 +175,11 @@ func (i *RecoveryJournalInspection) BaseGeneration() uint64 {
 // Opening validates that all prepares share a marker and epoch and have
 // increasing IDs. This summary carries no commit decision.
 func (rj *RecoveryJournal) LastConditional() (RecoveryConditionalHeader, bool) {
-	if rj == nil || !rj.conditionalChain.set {
+	if rj == nil || !rj.conditionalChain.inner.Set {
 		return RecoveryConditionalHeader{}, false
 	}
-	chain := rj.conditionalChain
-	return RecoveryConditionalHeader{MarkerID: chain.markerID, MarkerEpoch: chain.epoch, TxnID: chain.lastTxn}, true
+	chain := rj.conditionalChain.inner
+	return RecoveryConditionalHeader{MarkerID: chain.MarkerID, MarkerEpoch: chain.Epoch, TxnID: chain.LastTxn}, true
 }
 
 func (i *RecoveryJournalInspection) LastConditional() (RecoveryConditionalHeader, bool) {

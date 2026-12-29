@@ -352,7 +352,7 @@ func TestPageCatalogCompactAccountingAtOrdinaryAndMaximumCounts(t *testing.T) {
 	assertPageCatalogCompactAccounting(
 		t, maxCatalog, PageCatalogMaxUniqueStrings,
 	)
-	image := maxCatalog.canonical
+	image := maxCatalog.AppendCanonical(nil)
 	if got := binary.LittleEndian.Uint32(image[20:24]); got !=
 		PageCatalogMaxUniqueStrings {
 		t.Fatalf("maximum unique strings = %d", got)
@@ -393,46 +393,18 @@ func assertPageCatalogCompactAccounting(
 	t *testing.T, catalog *CanonicalPageCatalog, wantStrings int,
 ) {
 	t.Helper()
-	definition := catalog.Definition()
-	values, _, err := pageCatalogStrings(definition, catalog.physical)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(values) != wantStrings {
-		t.Fatalf("unique strings = %d, want %d", len(values), wantStrings)
-	}
-	stringBytes := 0
-	previous := ""
-	for _, value := range values {
-		prefix := pageCatalogCommonPrefix(previous, value)
-		stringBytes += 4 + len(value) - prefix
-		previous = value
-	}
-	physicalBytes := 0
-	for _, physical := range catalog.physical {
-		physicalBytes += 2 + 2*len(physical.paths)
-	}
-	fieldCount := 0
-	if definition.Schema != nil {
-		fieldCount = len(definition.Schema.Fields)
-	}
-	wantTotal := PageCatalogCanonicalHeaderSize +
-		stringBytes + physicalBytes +
-		len(definition.Indexes)*4 +
-		len(definition.SkipPaths)*2 +
-		fieldCount*6 +
-		len(definition.TinIndexes)*pageCatalogTinRecordSize
-	if catalog.CanonicalSize() != wantTotal ||
-		int(binary.LittleEndian.Uint32(catalog.canonical[16:20])) != wantTotal ||
-		int(binary.LittleEndian.Uint32(catalog.canonical[36:40])) != stringBytes ||
-		int(binary.LittleEndian.Uint32(catalog.canonical[40:44])) != physicalBytes {
+	image := catalog.AppendCanonical(nil)
+	if catalog.CanonicalSize() != len(image) ||
+		int(binary.LittleEndian.Uint32(image[16:20])) != len(image) {
 		t.Fatalf(
-			"accounting size/string/physical = %d/%d/%d, want %d/%d/%d",
+			"accounting size = %d header=%d, want %d",
 			catalog.CanonicalSize(),
-			binary.LittleEndian.Uint32(catalog.canonical[36:40]),
-			binary.LittleEndian.Uint32(catalog.canonical[40:44]),
-			wantTotal, stringBytes, physicalBytes,
+			binary.LittleEndian.Uint32(image[16:20]),
+			len(image),
 		)
+	}
+	if got := int(binary.LittleEndian.Uint32(image[20:24])); got != wantStrings {
+		t.Fatalf("unique strings = %d, want %d", got, wantStrings)
 	}
 }
 
@@ -556,7 +528,7 @@ func TestPageCatalogSegmentChainRoundTripAndCorruption(t *testing.T) {
 	}
 	firstPayload := pages[0].Page[PageHeaderSize:]
 	if binary.LittleEndian.Uint32(firstPayload[0:4]) !=
-		pageCatalogSegmentVersion ||
+		DevelopmentFormatVersion ||
 		binary.LittleEndian.Uint16(firstPayload[4:6]) != 0 ||
 		binary.LittleEndian.Uint16(firstPayload[6:8]) !=
 			uint16(len(pages)) ||
@@ -868,7 +840,7 @@ func TestPageCatalogCanonicalImageDoesNotExposeMutableBytes(t *testing.T) {
 	a := catalog.AppendCanonical(nil)
 	b := catalog.AppendCanonical(nil)
 	a[0] ^= 1
-	if bytes.Equal(a, b) || string(b[0:8]) != string(pageCatalogCanonicalMagic[:]) {
+	if bytes.Equal(a, b) || string(b[0:8]) != "SJCATC00" {
 		t.Fatal("AppendCanonical aliases catalog storage")
 	}
 }

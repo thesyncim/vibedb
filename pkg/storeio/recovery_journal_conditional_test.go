@@ -143,8 +143,8 @@ func TestRecoveryConditionalBatchFramingGolden(t *testing.T) {
 		t.Fatalf("entry count = %d, want %d", got, len(entries))
 	}
 	bodyLen := binary.LittleEndian.Uint32(encoded[28:32])
-	if bodyLen != uint32(plan.bodyLen) {
-		t.Fatalf("bodyLen = %d, want %d", bodyLen, plan.bodyLen)
+	if bodyLen != uint32(plan.inner.BodyLen()) {
+		t.Fatalf("bodyLen = %d, want %d", bodyLen, plan.inner.BodyLen())
 	}
 	if bodyLen < RecoveryConditionalHeaderSize {
 		t.Fatalf("bodyLen %d shorter than conditional header", bodyLen)
