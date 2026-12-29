@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 
@@ -301,165 +300,7 @@ func (log *TxnLog) newCheckpointGroup(
 	if err != nil {
 		return nil, err
 	}
-	if options.WALBacked {
-		return log.newWALBackedCheckpointGroup(members, options, seed)
-	}
-	ordered, err := options.orderedMembers(members)
-	if err != nil {
-		return nil, err
-	}
-	if log == nil {
-		return nil, fmt.Errorf("%w: nil transaction log", ErrCheckpointGroupOwned)
-	}
-	if err := log.ValidateTables(members); err != nil {
-		return nil, err
-	}
-	var seedApplied uint64
-	var seedState, seedMember [sha256.Size]byte
-	if seed != nil {
-		seedApplied, seedState, seedMember, err = prepareCheckpointGroupSeed(*seed, ordered)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if checkpointGroupAfterInitialValidationHook != nil {
-		checkpointGroupAfterInitialValidationHook()
-	}
-	checkpointGroupNamespaceLease.Lock()
-	defer checkpointGroupNamespaceLease.Unlock()
-	// Marker mint is a namespace mutation too. Keep it behind the same writer
-	// lease as the directory scan and fixed-name certificate publication so a
-	// generic recovery admitted on an absent certificate must finish (including
-	// mint-residue removal) before activation can create txn.vtm.
-	if err := log.EnsureMinted(); err != nil {
-		return nil, err
-	}
-
-	log.commitMu.Lock()
-	defer log.commitMu.Unlock()
-	if log.checkpointGroup != nil || log.checkpointGroupRetired {
-		return nil, ErrCheckpointGroupOwned
-	}
-	// Validate again under the commit fence and atomically claim the complete
-	// registered catalog. The preliminary proof is only an early diagnostic: an
-	// AdoptTable racing between it and this lock must not leave a generic
-	// nonmember handle beside a newly published fixed-membership certificate.
-	if err := log.validateTablesLocked(members); err != nil {
-		return nil, err
-	}
-	if log.marker == nil {
-		return nil, fmt.Errorf("%w: transaction marker is not open", ErrCheckpointGroupCorrupt)
-	}
-	order, err := lockCheckpointActivation(ordered)
-	if err != nil {
-		return nil, err
-	}
-	defer unlockCheckpointMembershipTables(order)
-	if seed != nil {
-		for _, image := range seed.Images {
-			if image.Table.Generation() != image.Generation {
-				return nil, ErrCheckpointGroupSeedChanged
-			}
-		}
-	}
-	if err := log.claimCheckpointGroupCatalogLocked(ordered); err != nil {
-		return nil, err
-	}
-	if checkpointGroupAfterDirectoryMembershipHook != nil {
-		checkpointGroupAfterDirectoryMembershipHook()
-	}
-	file, _, openErr := log.openCheckpointGroupCertificate(os.O_RDWR)
-	if openErr == nil {
-		cause := ErrCheckpointGroupRecoveryRequired
-		log.fenceCheckpointGroupActivationLocked(order, cause)
-		return nil, errors.Join(cause, file.Close())
-	}
-	if !errors.Is(openErr, os.ErrNotExist) {
-		// A malformed, inaccessible, or otherwise uncertain fixed-name entry is
-		// still a persistent ownership claim. Returning mutable generic handles
-		// here would recreate the same post-publication escape as a failed
-		// directory Sync.
-		log.fenceCheckpointGroupActivationLocked(order, openErr)
-		return nil, openErr
-	}
-	published := false
-	decisions, scanErr := log.rescanMarker()
-	if scanErr != nil {
-		return nil, scanErr
-	}
-	if decisions.MaxTxnID() != 0 || log.marker.Cursor() != 0 ||
-		log.marker.Header().BaseSequence != 0 {
-		return nil, fmt.Errorf("%w: missing certificate beside a non-empty marker", ErrCheckpointGroupCorrupt)
-	}
-	witnessed := make(map[*Table]struct{}, len(ordered))
-	if seed != nil {
-		for _, image := range seed.Images {
-			witnessed[image.Table] = struct{}{}
-		}
-	}
-	for _, member := range ordered {
-		if member.collection.journal == nil || member.collection.journal.Cursor() != 0 {
-			return nil, fmt.Errorf("%w: missing certificate beside live member journal %q", ErrCheckpointGroupCorrupt, member.name)
-		}
-		if _, imported := witnessed[member.collection]; !imported {
-			if member.collection.Len() != 0 {
-				return nil, fmt.Errorf("%w: missing certificate beside non-empty member %q", ErrCheckpointGroupCorrupt, member.name)
-			}
-		}
-	}
-	holds, holdsErr := directoryHoldsAnyConditional(log.root)
-	if holdsErr != nil {
-		return nil, holdsErr
-	}
-	if holds {
-		return nil, fmt.Errorf(
-			"%w: activation directory contains an unowned conditional journal",
-			ErrCheckpointGroupCorrupt,
-		)
-	}
-	certificate := checkpointGroupCertificate{
-		sequence: 1, markerID: log.marker.Header().MarkerID,
-		markerEpoch: log.marker.Header().Epoch, members: ordered,
-		seedApplied: seedApplied, seedState: seedState, seedMember: seedMember,
-	}
-	file, published, openErr = log.createCheckpointGroupCertificate(certificate)
-	if openErr != nil {
-		if published {
-			// The canonical name is already visible. Settle the exact published
-			// certificate in place so an outcome-unknown directory barrier does
-			// not strand otherwise healthy activation handles.
-			settleErr := syncTxnLogDirectory(log.root)
-			var recovered checkpointGroupCertificate
-			if settleErr == nil {
-				file, recovered, settleErr = log.openCheckpointGroupCertificate(os.O_RDWR)
-			}
-			if settleErr == nil && recovered.sequence == certificate.sequence &&
-				equalCheckpointGroupCertificateBody(recovered, certificate) {
-				certificate = recovered
-				openErr = nil
-			} else {
-				if file != nil {
-					settleErr = errors.Join(settleErr, file.Close())
-					file = nil
-				}
-				log.fenceCheckpointGroupActivationLocked(order, errors.Join(openErr, settleErr))
-				return nil, errors.Join(openErr, settleErr)
-			}
-		} else {
-			return nil, openErr
-		}
-	}
-	group, err := log.checkpointGroupFromCertificateLocked(file, certificate, ordered, options)
-	if err != nil {
-		log.fenceCheckpointGroupActivationLocked(order, err)
-		return nil, errors.Join(err, file.Close())
-	}
-	if err := group.validateRecoveredMembersLocked(true); err != nil {
-		log.fenceCheckpointGroupActivationLocked(order, err)
-		return nil, errors.Join(err, file.Close())
-	}
-	group.publishOwnershipLocked(order)
-	return group, nil
+	return log.newWALBackedCheckpointGroup(members, options, seed)
 }
 
 // claimCheckpointGroupCatalogLocked turns an empty/subset registration into
@@ -647,54 +488,6 @@ func (l *TxnLog) fenceCheckpointGroupActivationLocked(order []*Table, cause erro
 	}
 }
 
-func (l *TxnLog) checkpointGroupFromCertificateLocked(
-	file *os.File,
-	certificate checkpointGroupCertificate,
-	members []checkpointGroupMember,
-	options CheckpointGroupOptions,
-) (*CheckpointGroup, error) {
-	if l == nil || l.marker == nil || file == nil {
-		return nil, ErrCheckpointGroupCorrupt
-	}
-	if err := validateCheckpointGroupCertificate(certificate, l.marker.Header(), members); err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	group := &CheckpointGroup{
-		log: l, members: members, namedMembers: checkpointNamedMembers(members),
-		opts: options,
-		file: file, fileInfo: info, sequence: certificate.sequence,
-		txnBase: certificate.txnBase, markerEpoch: certificate.markerEpoch,
-		markerID: certificate.markerID, txn: certificate.txnHighWater,
-		applied: certificate.applied, maxApplySpan: certificate.maxApplySpan,
-		maxSpanTxn: certificate.maxSpanTxn, maxSpanFirst: certificate.maxSpanFirst,
-		maxSpanLast:      certificate.maxSpanLast,
-		certMaxApplySpan: certificate.maxApplySpan,
-		certMaxSpanTxn:   certificate.maxSpanTxn, certMaxSpanFirst: certificate.maxSpanFirst,
-		certMaxSpanLast: certificate.maxSpanLast,
-		seedApplied:     certificate.seedApplied, seedState: certificate.seedState,
-		seedMember:          certificate.seedMember,
-		retentionApplied:    certificate.retentionApplied,
-		retentionCommitment: certificate.retentionCommitment,
-	}
-	group.rebuildNameIndex()
-	group.certApplied.Store(certificate.applied)
-	group.certTxn.Store(certificate.txnHighWater)
-	group.foldedTxn.Store(certificate.txnHighWater)
-	group.visibleApplied.Store(certificate.applied)
-	group.visibleTxn.Store(certificate.txnHighWater)
-	if certificate.txnHighWater == math.MaxUint64 {
-		// An empty marker anchored at the terminal transaction has no record
-		// whose ID can seed generic marker recovery. Preserve the checkpoint
-		// certificate's exhausted durable counter instead of wrapping to one.
-		l.nextTxnID = math.MaxUint64
-	}
-	return group, nil
-}
-
 // lockCheckpointActivation checks the entire catalog under the member writer
 // locks. The caller holds commitMu and keeps these locks through publication.
 func lockCheckpointActivation(members []checkpointGroupMember) ([]*Table, error) {
@@ -711,7 +504,7 @@ func lockCheckpointActivation(members []checkpointGroupMember) ([]*Table, error)
 }
 
 func (g *CheckpointGroup) attachLocked() error {
-	if g == nil || g.log == nil || (!g.walBacked && g.log.marker == nil) ||
+	if g == nil || g.log == nil ||
 		g.log.checkpointGroup != nil || g.log.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
 	}
@@ -729,80 +522,4 @@ func (g *CheckpointGroup) publishOwnershipLocked(order []*Table) {
 		c.checkpointGroup.Store(g)
 	}
 	g.log.checkpointGroup = g
-	if !g.walBacked {
-		g.enableBufferedJournalWritesLocked()
-		g.pinAdaptiveJournalsLocked()
-	}
-}
-
-func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
-	if g == nil || g.walBacked {
-		return
-	}
-	for _, member := range g.members {
-		member.collection.pinCheckpointGroupAdaptiveJournalLocked()
-	}
-}
-
-// pinCheckpointGroupAdaptiveJournalLocked promotes a journal-backed checkpoint
-// group member's adaptive recovery journal to its fixed nominal MaxCapacity on
-// disk during group activation/attachment (while writer is held). Journal-backed
-// checkpoint groups amortize unsynced kind-4 conditional appends across their
-// full nominal window and must neither issue mid-apply GrowCapacity header
-// syncs without a group checkpoint nor shrink/re-grow across clean reopens.
-func (c *Table) pinCheckpointGroupAdaptiveJournalLocked() {
-	if c == nil || c.journal == nil {
-		return
-	}
-	header := c.journal.Header()
-	if !header.AdaptiveCapacity || header.RecycleCount == math.MaxUint64 {
-		return
-	}
-	_ = c.journal.PromoteAdaptiveToFixedCapacity(c.journalPowerSafe)
-}
-
-func (g *CheckpointGroup) enableBufferedJournalWritesLocked() {
-	if g == nil {
-		return
-	}
-	for _, member := range g.members {
-		if member.collection != nil && member.collection.journal != nil {
-			_ = member.collection.journal.SetBufferedWrites(g.opts.BufferedJournalWrites)
-		}
-	}
-	if g.log != nil && g.log.marker != nil {
-		_ = g.log.marker.SetBufferedWrites(g.opts.BufferedJournalWrites)
-	}
-}
-
-func (g *CheckpointGroup) validateRecoveredMembersLocked(requireEmptyJournal bool) error {
-	if g == nil || g.log == nil || g.log.marker == nil {
-		return ErrCheckpointGroupCorrupt
-	}
-	header := g.log.marker.Header()
-	if header.MarkerID != g.markerID {
-		return fmt.Errorf("%w: marker identity", ErrCheckpointGroupCorrupt)
-	}
-	if header.Epoch != g.markerEpoch {
-		// The only accepted mismatch is the crash interval after an empty marker
-		// recycle and before the same-cut certificate rewrite.
-		if header.Epoch != g.markerEpoch+1 || g.log.marker.Cursor() != 0 {
-			return fmt.Errorf("%w: marker epoch", ErrCheckpointGroupCorrupt)
-		}
-		for _, member := range g.members {
-			if member.collection.journal == nil || member.collection.journal.Cursor() != 0 {
-				return fmt.Errorf("%w: marker rollover with a live journal", ErrCheckpointGroupCorrupt)
-			}
-		}
-		g.markerEpoch = header.Epoch
-		g.txnBase = g.txn
-	}
-	if requireEmptyJournal {
-		for _, member := range g.members {
-			if member.collection.journal == nil || member.collection.journal.Cursor() != 0 {
-				return fmt.Errorf("%w: member %q was not recovered", ErrCheckpointGroupCorrupt, member.name)
-			}
-		}
-	}
-	return nil
 }

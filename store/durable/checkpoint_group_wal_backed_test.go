@@ -254,16 +254,7 @@ func TestCheckpointGroupWALBackedDiskFootprint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTxnLog(legacy): %v", err)
 	}
-	legGroup, err := NewCheckpointGroup(legLog, []NamedTable{
-		{Name: "system", Table: legSys},
-		{Name: "user", Table: legUser},
-		{Name: "capture", Table: legCap},
-	}, CheckpointGroupOptions{CheckpointEvery: 128, BufferedJournalWrites: true})
-	if err != nil {
-		t.Fatalf("NewCheckpointGroup(legacy): %v", err)
-	}
 	legacyBytes, legacyFiles := dirTotalBytesAndFiles(t, legacyDir)
-	_ = legGroup.Close()
 	_ = legLog.Close()
 	_ = legSys.Close()
 	_ = legUser.Close()

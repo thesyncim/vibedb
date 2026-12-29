@@ -17,49 +17,14 @@ import (
 // replicated apply. It deliberately has one on-disk format (format 0): there is
 // no compatibility ladder and no alternate record grammar.
 const (
-	checkpointGroupFilename           = "checkpoint.vgc"
-	checkpointGroupFormat      uint16 = 0
-	checkpointGroupSlotBytes          = 4096
-	checkpointGroupSlots              = 2
-	checkpointGroupFileBytes          = checkpointGroupSlotBytes * checkpointGroupSlots
-	checkpointGroupHeaderBytes        = 168
-	// Byte 14 is the authenticated maximum logical apply span represented by any
-	// one physical transaction in this certificate's history. Byte 15 remains
-	// canonical zero padding. A max-span byte of zero is the sole canonical
-	// encoding of effective span one and preserves every
-	// legacy format-0 certificate byte-for-byte. Values 2..128 enable the
-	// bounded consecutive-update grammar. Encoded one and values above the hard
-	// bound are authenticated corruption.
-	checkpointGroupMaxApplySpanOffset = 14
-	checkpointGroupMemberBytes        = 64
-	checkpointGroupChecksumOffset     = checkpointGroupSlotBytes - sha256.Size
-	// The final 24 authenticated bytes before the checksum are outside even the
-	// maximum member and retention banks. Legacy format-0 files keep them all
-	// zero. A widened max span uses them as the exact transaction/range witness
-	// that prevents a checksum-valid certificate from merely widening its
-	// applied/transaction sanity envelope.
-	checkpointGroupMaxSpanWitnessTxnOffset   = checkpointGroupChecksumOffset - 24
-	checkpointGroupMaxSpanWitnessFirstOffset = checkpointGroupChecksumOffset - 16
-	checkpointGroupMaxSpanWitnessLastOffset  = checkpointGroupChecksumOffset - 8
-	// The retention seal occupies the authenticated 32 bytes immediately before
-	// the max-span witness. The maximum 60-member bank ends at its applied field.
-	checkpointGroupRetentionEndOffset     = checkpointGroupMaxSpanWitnessTxnOffset
-	checkpointGroupRetentionCommitOffset  = checkpointGroupRetentionEndOffset - 24
-	checkpointGroupRetentionAppliedOffset = checkpointGroupRetentionCommitOffset - 8
-	checkpointGroupMaxMembers             = (checkpointGroupRetentionAppliedOffset - checkpointGroupHeaderBytes) / checkpointGroupMemberBytes
-	defaultCheckpointEvery                = 128
+	checkpointGroupFilename = "checkpoint.vgc"
 	// MaxCheckpointGroupUpdateEntries bounds the logical index range one
 	// physical group transaction may certify. It matches the replicated apply
 	// port's independent bound without importing that higher layer.
 	MaxCheckpointGroupUpdateEntries = 128
-	checkpointGroupDigestDomainStr  = "vibedb/checkpoint-group/format-0\x00"
 )
 
-var checkpointGroupMagic = [8]byte{'V', 'I', 'B', 'E', 'C', 'P', 'G', 0}
-var checkpointGroupDigestDomain = []byte(checkpointGroupDigestDomainStr)
 var checkpointGroupSeedDomain = []byte("vibedb/checkpoint-group/seed-state-envelope/format-0\x00")
-var checkpointGroupLineageDomain = []byte("vibedb/checkpoint-group/lineage/format-0\x00")
-var checkpointRetentionSealDomain = []byte("vibedb/checkpoint-group/retention-seal/format-0\x00")
 var checkpointRetentionWitnessDomain = []byte(
 	"vibedb/checkpoint-group/retention-witness/format-0\x00",
 )
@@ -202,12 +167,9 @@ type CheckpointGroupSeedImage struct {
 }
 
 func (o CheckpointGroupOptions) normalized() (CheckpointGroupOptions, error) {
+	o.WALBacked = true
 	if o.CheckpointEvery == 0 {
-		if o.WALBacked {
-			o.CheckpointEvery = defaultWALBackedCheckpointEvery
-		} else {
-			o.CheckpointEvery = defaultCheckpointEvery
-		}
+		o.CheckpointEvery = defaultWALBackedCheckpointEvery
 	}
 	if o.CheckpointEvery == math.MaxUint64 {
 		return CheckpointGroupOptions{}, ErrCheckpointGroupSequence
@@ -313,7 +275,12 @@ func (w CheckpointRetentionWitness) BindsAppliedIndex(applied uint64) bool {
 // binding into a future WAL generation lineage record. It is not independently
 // valid without ValidateRetentionWitness on the owning checkpoint group.
 func (w CheckpointRetentionWitness) Commitment() [sha256.Size]byte {
-	return checkpointRetentionWitnessCommitment(w)
+	var buf [128]byte
+	pos := copy(buf[:], checkpointRetentionWitnessDomain)
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], w.applied)
+	pos += 8
+	pos += copy(buf[pos:], w.commitment[:])
+	return sha256.Sum256(buf[:pos])
 }
 
 // IsZero reports the invalid zero witness.
@@ -365,9 +332,8 @@ type CheckpointGroup struct {
 	// tests. It is nil in production; see SetCertificateSyncForTesting.
 	certificateSync atomic.Pointer[func(*os.File) error]
 
-	log              *TxnLog
-	members          []checkpointGroupMember
-	retentionMembers [checkpointGroupSlots][]checkpointGroupMember
+	log     *TxnLog
+	members []checkpointGroupMember
 	// walBackedOrder and walBackedVector are checkpointWALBackedLocked's
 	// reusable snapshot-order and published-member buffers; guarded by mu.
 	walBackedOrder  []*Table
@@ -381,7 +347,6 @@ type CheckpointGroup struct {
 	file          *os.File
 	fileInfo      os.FileInfo
 	batch         checkpointGroupBatchWorkspace
-	certBuf       [checkpointGroupSlotBytes]byte
 
 	walBacked              bool
 	walBackedCheckpointing atomic.Bool

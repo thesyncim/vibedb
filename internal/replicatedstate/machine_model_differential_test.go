@@ -2022,7 +2022,7 @@ func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixt
 		{Name: systemTableName, Table: system.Table},
 		{Name: "base", Table: base.Table},
 		{Name: "global", Table: global.Table},
-	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2078,7 +2078,7 @@ func openMachineModelBundle(t testing.TB, template relationBundleFixture, dir st
 			{File: open("global"), Options: durable.Options{}},
 		},
 		[]string{systemTableName, "base", "global"},
-		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+		durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if err != nil {
 		return relationBundleFixture{}, err

@@ -403,9 +403,7 @@ func (g *CheckpointGroup) AddMemberAt(
 	if err := g.checkUsableLocked(); err != nil {
 		return nil, nil, err
 	}
-	if !g.walBacked {
-		return nil, nil, fmt.Errorf("%w: AddMemberAt requires a WAL-backed group", ErrDatabaseTransactionUnsupportedLane)
-	}
+
 	if existing := g.memberByName(name); existing != nil {
 		if existing.file == nil || filepath.Base(existing.file.Name()) != filepath.Base(path) {
 			return nil, nil, fmt.Errorf("%w: member %q already exists at another path", ErrCheckpointGroupOwned, name)
@@ -605,9 +603,7 @@ func (g *CheckpointGroup) RemoveMemberAt(applied uint64, name string) error {
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if !g.walBacked {
-		return fmt.Errorf("%w: RemoveMemberAt requires a WAL-backed group", ErrDatabaseTransactionUnsupportedLane)
-	}
+
 	c := g.memberByName(name)
 	if c == nil {
 		return nil

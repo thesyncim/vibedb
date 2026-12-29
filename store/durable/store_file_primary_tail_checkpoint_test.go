@@ -113,7 +113,7 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 	}
 
 	group.mu.Lock()
-	err = group.certifyLocked()
+	err = group.checkpointWALBackedLocked()
 	group.mu.Unlock()
 	if err != nil {
 		t.Fatalf("certificate-only cut before snapshot materialization: %v", err)
@@ -618,7 +618,7 @@ func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) 
 			crashSize, controlSize)
 	}
 	group.mu.Lock()
-	err = group.certifyLocked()
+	err = group.checkpointWALBackedLocked()
 	group.mu.Unlock()
 	if err != nil {
 		t.Fatalf("certificate-only cut: %v", err)

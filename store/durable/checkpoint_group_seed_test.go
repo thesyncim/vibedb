@@ -2,9 +2,7 @@ package durable
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -433,57 +431,6 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 		defaultTxnLimits(), []byte("wrong-state-key"),
 	); !errors.Is(err, ErrCheckpointGroupCorrupt) {
 		t.Fatalf("reopened post-activation wrong-key Seed = %v", err)
-	}
-}
-
-func TestCheckpointGroupCertificateRejectsImpossibleAppliedCuts(t *testing.T) {
-	seedState := sha256.Sum256([]byte("seed-state"))
-	seedMember := sha256.Sum256([]byte("seed-member"))
-	for name, certificate := range map[string]checkpointGroupCertificate{
-		"ordinary applied beyond transactions": {
-			applied: 2, txnHighWater: 1,
-		},
-		"ordinary terminal applied": {
-			applied: math.MaxUint64, txnHighWater: math.MaxUint64,
-		},
-		"seed advanced without second transaction": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-			applied: 10, txnHighWater: 1,
-		},
-		"seed advanced beyond transaction prefix": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-			applied: 12, txnHighWater: 3,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if validCheckpointGroupSeedCertificate(certificate) {
-				t.Fatalf("accepted impossible certificate %+v", certificate)
-			}
-		})
-	}
-	for name, certificate := range map[string]checkpointGroupCertificate{
-		"ordinary": {applied: 2, txnHighWater: 2},
-		"seed c0": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-		},
-		"seed transaction": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-			applied: 9, txnHighWater: 1,
-		},
-		"seed base": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-			applied: 9, txnHighWater: 2,
-		},
-		"seed advanced": {
-			seedApplied: 9, seedState: seedState, seedMember: seedMember,
-			applied: 11, txnHighWater: 4,
-		},
-	} {
-		t.Run("valid "+name, func(t *testing.T) {
-			if !validCheckpointGroupSeedCertificate(certificate) {
-				t.Fatalf("rejected reachable certificate %+v", certificate)
-			}
-		})
 	}
 }
 

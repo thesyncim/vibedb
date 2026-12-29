@@ -288,12 +288,7 @@ func TestRelationCaptureCrashRecoveryIsAtomicWithRows(t *testing.T) {
 		phase       durable.CheckpointGroupFaultPhaseForFacadeTest
 		duringApply bool
 	}{
-		{"prepare_append", durable.CheckpointGroupFaultAfterPrepareAppendForFacadeTest, true},
 		{"decision_append", durable.CheckpointGroupFaultAfterDecisionAppendForFacadeTest, true},
-		{"journal_sync", durable.CheckpointGroupFaultAfterJournalSyncForFacadeTest, false},
-		{"physical_checkpoint", durable.CheckpointGroupFaultAfterPhysicalCheckpointForFacadeTest, false},
-		{"certificate_write", durable.CheckpointGroupFaultAfterCertificateWriteForFacadeTest, false},
-		{"certificate_sync", durable.CheckpointGroupFaultAfterCertificateSyncForFacadeTest, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			limits := durable.Options{MaxDocumentBytes: 1024, InlineValueBytes: 128}
@@ -346,7 +341,7 @@ func TestRelationCaptureCrashRecoveryIsAtomicWithRows(t *testing.T) {
 				opens[i] = durable.TransactionTableOpen{File: file, Options: collectionOptions[i]}
 			}
 			collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
-				dir, durable.TxnLogOptions{}, opens, names, durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+				dir, durable.TxnLogOptions{}, opens, names, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 			)
 			if err != nil {
 				t.Fatal(err)

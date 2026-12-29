@@ -197,26 +197,13 @@ func (g *CheckpointGroup) Seed(
 				readErr,
 			)
 		}
-		if g.walBacked {
-			return g.checkpointWALBackedLocked()
-		}
-		return g.checkpointLocked()
+		return g.checkpointWALBackedLocked()
 	}
 	if g.applied != 0 || g.txn != 0 || g.foldedTxn.Load() != 0 ||
 		g.certApplied.Load() != 0 || g.certTxn.Load() != 0 {
 		return fmt.Errorf("%w: seed requires cut zero", ErrCheckpointGroupSequence)
 	}
-	if !g.walBacked {
-		if err := owned.checkCheckpointMutation(1); err != nil {
-			return err
-		}
-		if err := g.requireCertificateSequenceBudgetLocked(1); err != nil {
-			return err
-		}
-		if _, _, _, _, err := g.markerAdmissionSnapshotLocked(1, false); err != nil {
-			return err
-		}
-	} else if g.rootVectorSequence > math.MaxUint64-2 {
+	if g.rootVectorSequence > math.MaxUint64-2 {
 		return ErrCheckpointGroupSequence
 	}
 
@@ -236,50 +223,13 @@ func (g *CheckpointGroup) Seed(
 	dirty := []NamedTable{{Name: member.Name, Table: owned}}
 	dirtyBatches := []*WriteBatch{wb}
 	batchIdx := writeBatchIndex{members: dirty, batches: dirtyBatches}
-	if g.walBacked {
-		if err := g.commitTransitionWALBackedLocked(1, applied, dirty, batchIdx, limits); err != nil {
-			return err
-		}
-		g.txn = 1
-		g.applied = applied
-		g.updates.Add(1)
-		return g.checkpointWALBackedLocked()
+	if err := g.commitTransitionWALBackedLocked(1, applied, dirty, batchIdx, limits); err != nil {
+		return err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		room, roomErr := g.markerRoomLocked(1)
-		if roomErr != nil {
-			return roomErr
-		}
-		if !room {
-			// One same-cut certificate rolls the empty marker. The second certifies
-			// the seed. Refuse before either persistent transition if only one remains.
-			if err := g.requireCertificateSequenceBudgetLocked(2); err != nil {
-				return err
-			}
-			if err := g.checkpointLocked(); err != nil {
-				return err
-			}
-			if err := g.recycleMarkerLocked(); err != nil {
-				return err
-			}
-			continue
-		}
-		err = g.commitTransitionLocked(1, applied, dirty, batchIdx, limits)
-		if errors.Is(err, ErrCheckpointGroupPressure) {
-			if err := g.checkpointLocked(); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		g.txn = 1
-		g.applied = applied
-		g.updates.Add(1)
-		return g.checkpointLocked()
-	}
-	return ErrCheckpointGroupPressure
+	g.txn = 1
+	g.applied = applied
+	g.updates.Add(1)
+	return g.checkpointWALBackedLocked()
 }
 
 // Update publishes one fixed-group transition. The normal per-transition path
@@ -382,176 +332,12 @@ func (g *CheckpointGroup) updateLocked(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked {
-		return g.updateWALBackedLocked(update, members, limits, fn)
-	}
-	if err := g.checkSeededUpdateLocked(update); err != nil {
-		return err
-	}
-	if err := g.validateCheckpointGroupUpdateSequence(update); err != nil {
-		return err
-	}
-	batch, err := g.batch.prepare(members)
-	if err != nil {
-		return err
-	}
-	if batch == nil {
-		return fmt.Errorf("%w: transition has no durable mutation", ErrCheckpointGroupSequence)
-	}
-	defer g.batch.release()
-	ordered := members
-	if err := g.validateCheckpointGroupMembers(ordered, false); err != nil {
-		return err
-	}
-	// One terminal transaction ID is reserved by the marker grammar. Refuse
-	// before fn just as certificate exhaustion does. The two counters advance
-	// independently and neither may rely on the other's preflight.
-	if g.txn >= math.MaxUint64-1 {
-		return ErrCheckpointGroupSequence
-	}
-	// Every accepted update needs one future certificate. An existing visible
-	// suffix may additionally need a pressure/admission checkpoint. Qualify this
-	// base budget before marker lineage so an aligned certificate-terminal owner
-	// with a retained aborted marker suffix remains a read-only endpoint rather
-	// than being misclassified as live corruption.
-	requiredSequences := uint64(1)
-	if g.certTxn.Load() != g.txn {
-		requiredSequences++
-	}
-	if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
-		return err
-	}
-	preflightMarker := math.MaxUint64-g.sequence <= 3
-	markerCursor, markerCapacity, markerMayNeedRollover, markerWindowCaptured, err :=
-		g.markerAdmissionSnapshotLocked(len(ordered), preflightMarker)
-	if err != nil {
-		return err
-	}
-	// Only within the final three generations inspect the marker before fn: a
-	// non-empty marker means the actual dirty subset may also require a same-cut
-	// rollover. Far from exhaustion the post-callback exact check remains the sole
-	// hot-path marker lock. An empty marker cannot require rollover for any subset
-	// that fits it.
-	if preflightMarker && markerMayNeedRollover {
-		requiredSequences++
-		if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
-			return err
-		}
-	}
-	// Periodic barriers are admission work for the next physical transaction.
-	// This keeps every checkpoint failure pre-mutation: a caller never receives
-	// a terminal checkpoint error after its requested publication is visible.
-	checkpointDue := g.txn-g.certTxn.Load() >= g.opts.CheckpointEvery
-	if checkpointDue {
-		if _, err := g.checkpointCountingLocked(&g.periodicCheckpoints); err != nil {
-			return err
-		}
-	}
-
-	if err := fn(batch); err != nil {
-		return err
-	}
-
-	dirty, _, err := g.collectCheckpointGroupDirty(ordered, batch, limits)
-	if err != nil {
-		return err
-	}
-	// Near terminal exhaustion, reuse the cursor/capacity captured under commitMu
-	// before fn. g.mu excludes every group marker writer. Otherwise retain the
-	// single exact marker-room acquisition used by the ordinary hot path.
-	actualMarkerRoom := false
-	if markerWindowCaptured {
-		padded, ok := txnDecisionRecordBytes(len(dirty))
-		if !ok || uint64(padded) > markerCapacity {
-			return ErrTxnTooLarge
-		}
-		actualMarkerRoom = uint64(padded) <= markerCapacity-markerCursor
-	} else {
-		actualMarkerRoom, err = g.markerRoomLocked(len(dirty))
-		if err != nil {
-			return err
-		}
-	}
-
-	certificationRetry := false
-	pressureRetry := false
-	for attempt := 0; attempt < 3; attempt++ {
-		if !actualMarkerRoom {
-			requiredSequences := uint64(2) // marker successor + future update certificate
-			if g.certTxn.Load() != g.txn {
-				requiredSequences++
-			}
-			if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
-				return err
-			}
-			if _, err := g.checkpointCountingLocked(&g.markerCheckpoints); err != nil {
-				return err
-			}
-			if err := g.recycleMarkerLocked(); err != nil {
-				return err
-			}
-			actualMarkerRoom, err = g.markerRoomLocked(len(dirty))
-			if err != nil {
-				return err
-			}
-			if !actualMarkerRoom {
-				return ErrTxnTooLarge
-			}
-		}
-		err = g.commitTransitionLocked(g.txn+1, update.lastApplied, dirty, batch.batchIndex(), limits)
-		if isExactCheckpointGroupCertificationRequired(err) {
-			if certificationRetry {
-				return err
-			}
-			certificationRetry = true
-			// commitTransitionLocked has unwound all staged members and released
-			// commitMu/writers before returning. Certification therefore keeps the
-			// established group lock order and does not deadlock on a dirty member.
-			if err := g.certifyLocked(); err != nil {
-				return err
-			}
-			continue
-		}
-		// Only the exact sentinel above authorizes certification and a retry. A
-		// wrapped or joined sentinel also carries an inner failure from the
-		// unwinding path; keep that terminal error intact rather than allowing the
-		// generic public-pressure retry to consume it.
-		if errors.Is(err, errCheckpointGroupCertificationRequired) {
-			return err
-		}
-		if !errors.Is(err, ErrCheckpointGroupPressure) {
-			if err == nil {
-				g.recordCheckpointGroupApplied(update)
-			}
-			return err
-		}
-		if pressureRetry {
-			return err
-		}
-		pressureRetry = true
-		requiredSequences := uint64(1) // future certificate for this update
-		if g.certTxn.Load() != g.txn {
-			requiredSequences++
-		}
-		if err := g.requireCertificateSequenceBudgetLocked(requiredSequences); err != nil {
-			return err
-		}
-		if _, err := g.checkpointCountingLocked(&g.pressureCheckpoints); err != nil {
-			return err
-		}
-	}
-	return ErrCheckpointGroupPressure
+	return g.updateWALBackedLocked(update, members, limits, fn)
 }
 
 func (g *CheckpointGroup) checkpointCountingLocked(counter *atomic.Uint64) (bool, error) {
 	before := g.physicalCheckpoints.Load()
-	var err error
-	if g.walBacked {
-		err = g.checkpointWALBackedLocked()
-	} else {
-		err = g.checkpointLocked()
-	}
-	if err != nil {
+	if err := g.checkpointWALBackedLocked(); err != nil {
 		return false, err
 	}
 	if g.physicalCheckpoints.Load() != before {
@@ -559,121 +345,6 @@ func (g *CheckpointGroup) checkpointCountingLocked(counter *atomic.Uint64) (bool
 		return true, nil
 	}
 	return false, nil
-}
-
-func (g *CheckpointGroup) commitTransitionLocked(
-	txnID uint64,
-	applied uint64,
-	dirty []NamedTable,
-	batches writeBatchIndex,
-	limits TxnLimits,
-) (err error) {
-	log := g.log
-	log.commitMu.Lock()
-	defer log.commitMu.Unlock()
-	if log.checkpointGroup != g {
-		return ErrCheckpointGroupOwned
-	}
-	if log.poison != nil {
-		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, log.poison)
-	}
-	if log.root == nil || log.rootInfo == nil {
-		return fmt.Errorf("vibedb: transaction log directory is not open")
-	}
-	if log.marker == nil || log.marker.Header().MarkerID != g.markerID ||
-		log.marker.Header().Epoch != g.markerEpoch {
-		return fmt.Errorf("%w: transaction marker identity", ErrCheckpointGroupCorrupt)
-	}
-	if log.marker.Header().BaseSequence != g.txnBase ||
-		log.marker.NextSequence() != txnID {
-		return fmt.Errorf("%w: transaction marker sequence lineage", ErrCheckpointGroupCorrupt)
-	}
-
-	order := g.lockCheckpointGroupOrder(dirty)
-	defer g.unlockCheckpointGroupOrder(order)
-
-	for i := range order {
-		c := order[i].Table
-		if c.checkpointGroup.Load() != g || c.closed {
-			return ErrCheckpointGroupOwned
-		}
-		if failure := c.PersistenceError(); failure != nil {
-			return fmt.Errorf("vibedb: table %q persistence: %w", order[i].Name, failure)
-		}
-	}
-	staged, stagedLive, err := g.stageCheckpointGroupOrder(order, dirty, batches, limits)
-	defer func() {
-		g.releaseCheckpointGroupStaged(order, staged, stagedLive, err != nil)
-	}()
-	if err != nil {
-		return err
-	}
-
-	header := log.marker.Header()
-	if cap(g.batch.targets) < len(order) {
-		g.batch.targets = make([]storeio.TxnTableRef, len(order))
-	} else {
-		g.batch.targets = g.batch.targets[:len(order)]
-	}
-	targets := g.batch.targets
-	for i := range order {
-		c := order[i].Table
-		if prepErr := c.preparePrimaryBatchConditionalLocked(
-			&staged[i], header.MarkerID, header.Epoch, txnID, false,
-		); prepErr != nil {
-			return prepErr
-		}
-		targets[i] = storeio.TxnTableRef{
-			StoreID: c.storeID, JournalID: c.journalID,
-			PreparedGeneration: staged[i].generation,
-		}
-	}
-	if checkpointGroupFaultHook != nil {
-		for i := range order {
-			if c := order[i].Table; c != nil && c.journal != nil {
-				if flushErr := c.journal.Flush(); flushErr != nil {
-					return flushErr
-				}
-			}
-		}
-		if err := checkpointGroupFaultHook(checkpointGroupAfterPrepareAppend); err != nil {
-			return err
-		}
-	}
-	dcsn, appendErr := log.marker.AppendDecision(txnID, targets)
-	if appendErr != nil {
-		poisoned := journalCommitOutcomeUnknown(appendErr)
-		log.poison = poisoned
-		g.poison = poisoned
-		return poisoned
-	}
-	if dcsn != txnID {
-		poisoned := journalCommitOutcomeUnknown(fmt.Errorf(
-			"%w: decision sequence %d, want transaction %d",
-			ErrCheckpointGroupCorrupt, dcsn, txnID,
-		))
-		log.poison = poisoned
-		g.poison = poisoned
-		return poisoned
-	}
-	if checkpointGroupFaultHook != nil {
-		if flushErr := log.marker.Flush(); flushErr != nil {
-			poisoned := journalCommitOutcomeUnknown(flushErr)
-			log.poison = poisoned
-			g.poison = poisoned
-			return poisoned
-		}
-		if hookErr := checkpointGroupFaultHook(checkpointGroupAfterDecisionAppend); hookErr != nil {
-			poisoned := journalCommitOutcomeUnknown(hookErr)
-			log.poison = poisoned
-			g.poison = poisoned
-			return poisoned
-		}
-	}
-
-	g.publishCheckpointGroupStagedGateHeld(order, staged, txnID, applied)
-	stagedLive = 0
-	return nil
 }
 
 func (g *CheckpointGroup) validateCheckpointGroupUpdateSequence(update checkpointGroupUpdate) error {
@@ -859,25 +530,6 @@ func checkpointNamedMembers(members []checkpointGroupMember) []NamedTable {
 		result[i] = NamedTable{Name: members[i].name, Table: members[i].collection}
 	}
 	return result
-}
-
-func (c *Table) checkCheckpointRecycle() error {
-	if c == nil || c.journal == nil {
-		return ErrCheckpointGroupCorrupt
-	}
-	header := c.journal.Header()
-	if header.RecycleCount != math.MaxUint64 {
-		return nil
-	}
-	// RecoveryJournal.Recycle is an exact no-op for an empty journal already
-	// anchored at this table's visible generation. A final-DCSN endpoint
-	// remains foldable for the same reason. Only a header-changing checkpoint
-	// needs a recycle successor.
-	if c.journal.Cursor() == 0 &&
-		header.BaseGeneration == c.Generation() {
-		return nil
-	}
-	return ErrCheckpointGroupSequence
 }
 
 func (c *Table) checkCheckpointMutation(maxDocuments int) error {

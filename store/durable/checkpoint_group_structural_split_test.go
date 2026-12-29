@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,70 +11,6 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-// TestCheckpointGroupStructuralSplitCertificatePreflightRejectsTerminalMember
-// verifies that the certification retry remains an all-member preflight. A
-// terminal recycle counter on the idle member rejects the split before any
-// certificate, root, marker, or logical publication changes; repairing that
-// member permits the exact same batch to retry once.
-func TestCheckpointGroupStructuralSplitCertificatePreflightRejectsTerminalMember(t *testing.T) {
-	indexedOptions := structuralCertificationExactOptions(structuralCertificationOptions())
-	dir, members, _, group, _ := newStructuralCertificationGroupWithOptions(t, indexedOptions)
-	allMembers := map[string]bool{"system": true, "user": true}
-	targetOnly := map[string]bool{"system": true}
-	callbackCount := 0
-	for batch := 0; batch < 4; batch++ {
-		if err := structuralCertificationBatch(
-			t, group, members,
-			uint64(batch*structuralCertificationBatchRows+1),
-			allMembers, &callbackCount,
-		); err != nil {
-			t.Fatalf("seed batch %d: %v", batch, err)
-		}
-	}
-	idle := members[1].Table
-	originalRecycleCount := idle.journal.Header().RecycleCount
-	checkpointGroupTestRewriteLiveJournalHeader(
-		t, group, idle,
-		func(header *storeio.RecoveryJournalHeader) {
-			header.RecycleCount = ^uint64(0)
-		},
-	)
-	beforeDirectory := checkpointGroupDirectoryBytes(t, dir)
-	beforeStats := group.Stats()
-	beforeTargetGeneration := members[0].Table.Generation()
-	if err := structuralCertificationBatch(
-		t, group, members[:1], 257, targetOnly, &callbackCount,
-	); !errors.Is(err, ErrCheckpointGroupSequence) {
-		t.Fatalf("terminal split admission = %v, want sequence exhaustion", err)
-	}
-	if callbackCount != 5 {
-		t.Fatalf("terminal rejection callbacks = %d, want one callback before certifier preflight", callbackCount)
-	}
-	if got := members[0].Table.Generation(); got != beforeTargetGeneration {
-		t.Fatalf("terminal rejection advanced target generation to %d from %d",
-			got, beforeTargetGeneration)
-	}
-	if after := group.Stats(); after != beforeStats {
-		t.Fatalf("terminal rejection changed stats: before=%+v after=%+v", beforeStats, after)
-	}
-	requireCheckpointGroupDirectoryBytes(t, dir, beforeDirectory)
-	checkpointGroupTestRewriteLiveJournalHeader(
-		t, group, idle,
-		func(header *storeio.RecoveryJournalHeader) {
-			header.RecycleCount = originalRecycleCount
-		},
-	)
-	if err := structuralCertificationBatch(
-		t, group, members[:1], 257, targetOnly, &callbackCount,
-	); err != nil {
-		t.Fatalf("repaired exact split retry: %v", err)
-	}
-	if callbackCount != 6 {
-		t.Fatalf("repaired retry callbacks = %d, want one callback after certifier preflight", callbackCount)
-	}
-}
-
-// TestCheckpointGroupStructuralSplitMixedMemberRoots exercises the mixed-root
 // state after structural certification. The narrow member performs the local
 // physical fold for the split while the wider member has only a certified
 // journal suffix and stays at its previous physical root. Recovery discards the

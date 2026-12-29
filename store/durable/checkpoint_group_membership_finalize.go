@@ -41,13 +41,7 @@ func (g *CheckpointGroup) FinalizeMembershipTransition(
 	if err != nil || checkpointMembershipWitness(prior) != witness || prior.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	currentCert := func() checkpointGroupCertificate {
-		if g.walBacked {
-			return g.walBackedCertificateLocked()
-		}
-		return g.certificateLocked()
-	}
-	current := currentCert()
+	current := g.walBackedCertificateLocked()
 	if !checkpointMembershipCommittedSourceMatches(prior, current, committedApplied, commandDigest) {
 		return ErrCheckpointMembershipTransition
 	}
@@ -59,20 +53,11 @@ func (g *CheckpointGroup) FinalizeMembershipTransition(
 	}
 	// Fold the sole committed transition before certifying shared member roots.
 	// A crash before the final record is written can retry from the same exact
-	// source digest; checkpoint/marker rollover does not change that digest.
-	if g.walBacked {
-		if err := g.checkpointWALBackedLocked(); err != nil {
-			return err
-		}
-	} else {
-		if err := g.checkpointLocked(); err != nil {
-			return err
-		}
-		if err := g.recycleMarkerLocked(); err != nil {
-			return err
-		}
+	// source digest.
+	if err := g.checkpointWALBackedLocked(); err != nil {
+		return err
 	}
-	current = currentCert()
+	current = g.walBackedCertificateLocked()
 	final := prior
 	final.sequence, final.prepared, final.commandDigest = prior.sequence+1, witness, commandDigest
 	final.sourceSequence, final.applied, final.txnHighWater = current.sequence, current.applied, current.txnHighWater
@@ -135,19 +120,10 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransition(
 	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	var current checkpointGroupCertificate
-	if g.walBacked {
-		current = g.walBackedCertificateLocked()
-		if current.applied != g.certApplied.Load() ||
-			!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
-			return ErrCheckpointMembershipTransition
-		}
-	} else {
-		current = g.certificateLocked()
-		if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
-			!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
-			return ErrCheckpointMembershipTransition
-		}
+	current := g.walBackedCertificateLocked()
+	if current.applied != g.certApplied.Load() ||
+		!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
+		return ErrCheckpointMembershipTransition
 	}
 	return nil
 }
@@ -292,27 +268,14 @@ func validateFinalizedCheckpointMembershipTransition(
 			record.authorization == authorization, record.applied, committedApplied,
 			record.commandDigest == commandDigest)
 	}
-	var selected checkpointGroupCertificate
-	fromRootVector := false
-	file, cert, err := log.openCheckpointGroupCertificate(os.O_RDONLY)
-	if errors.Is(err, os.ErrNotExist) {
-		// A WAL-backed group has no certificate file; its selected cut is the
-		// exact-root vector. The serving group in this process holds that
-		// sidecar's writer lock, so it is read without claiming the lock.
-		vector, readErr := ReadExactRootVector(filepath.Join(dir, ExactRootVectorFilename))
-		if readErr != nil {
-			return fmt.Errorf("read selected root vector checkpoint: %w", readErr)
-		}
-		selected = walBackedCertFromRootVector(vector)
-		fromRootVector = true
-	} else if err != nil {
-		return fmt.Errorf("open selected checkpoint certificate: %w", err)
-	} else {
-		if err := file.Close(); err != nil {
-			return err
-		}
-		selected = cert
+	// A WAL-backed group stores its selected cut in checkpoint.roots.
+	// The serving group in this process holds that sidecar's writer lock,
+	// so it is read without claiming the lock.
+	vector, readErr := ReadExactRootVector(filepath.Join(dir, ExactRootVectorFilename))
+	if readErr != nil {
+		return fmt.Errorf("read selected root vector checkpoint: %w", readErr)
 	}
+	selected := walBackedCertFromRootVector(vector)
 	if !selectedRequired && checkpointMembershipSourceDigest(selected) == record.source {
 		return nil
 	}
@@ -323,27 +286,16 @@ func validateFinalizedCheckpointMembershipTransition(
 			selected.txnHighWater, record.txnHighWater, selected.markerID == record.markerID,
 			len(selected.members), len(record.members))
 	}
-	if fromRootVector {
-		byDigest := make(map[[sha256.Size]byte]checkpointGroupMember, len(selected.members))
-		for _, current := range selected.members {
-			byDigest[current.nameDigest] = current
-		}
-		for i, member := range record.members {
-			current, ok := byDigest[member.nameDigest]
-			if !ok || member.storeID != current.storeID || member.journalID != current.journalID {
-				return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
-					ErrCheckpointMembershipTransition, i, ok,
-					ok && member.storeID == current.storeID, ok && member.journalID == current.journalID)
-			}
-		}
-	} else {
-		for i, member := range record.members {
-			current := selected.members[i]
-			if member.nameDigest != current.nameDigest || member.storeID != current.storeID || member.journalID != current.journalID {
-				return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
-					ErrCheckpointMembershipTransition, i, member.nameDigest == current.nameDigest,
-					member.storeID == current.storeID, member.journalID == current.journalID)
-			}
+	byDigest := make(map[[sha256.Size]byte]checkpointGroupMember, len(selected.members))
+	for _, current := range selected.members {
+		byDigest[current.nameDigest] = current
+	}
+	for i, member := range record.members {
+		current, ok := byDigest[member.nameDigest]
+		if !ok || member.storeID != current.storeID || member.journalID != current.journalID {
+			return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
+				ErrCheckpointMembershipTransition, i, ok,
+				ok && member.storeID == current.storeID, ok && member.journalID == current.journalID)
 		}
 	}
 	return nil
