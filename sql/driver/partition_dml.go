@@ -445,6 +445,18 @@ func initMergedReturningResult(returning *query.Statement) query.Result {
 	return res
 }
 
+func (c *conn) snapshotPartitionParentMeta(targetName string) *tableMeta {
+	c.db.mu.RLock()
+	defer c.db.mu.RUnlock()
+	parent := c.db.tables.get(targetName)
+	if parent == nil || parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return nil
+	}
+	parentMeta := parent.meta.clone()
+	parentMeta.Partitioning = parent.meta.Partitioning.clone()
+	return parentMeta
+}
+
 func (c *conn) ensureInsertAutoPartitions(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -458,15 +470,10 @@ func (c *conn) ensureInsertAutoPartitions(
 	if tree == nil || tree.Source != nil || len(tree.Rows) == 0 {
 		return nil
 	}
-	c.db.mu.RLock()
-	parent := c.db.tables.get(targetName)
-	if parent == nil || parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		c.db.mu.RUnlock()
+	parentMeta := c.snapshotPartitionParentMeta(targetName)
+	if parentMeta == nil {
 		return nil
 	}
-	parentMeta := parent.meta.clone()
-	parentMeta.Partitioning = parent.meta.Partitioning.clone()
-	c.db.mu.RUnlock()
 
 	pm := parentMeta.Partitioning
 	if pm.IntervalNS <= 0 {
@@ -652,15 +659,10 @@ func (c *conn) tryExecPartitionedInTx(
 
 	// Read a fresh snapshot of the parent's partitioning metadata under RLock
 	// (children list may have grown from concurrent auto-partition creation).
-	c.db.mu.RLock()
-	parent, ok := c.db.tables.find(targetName)
-	if !ok || parent.meta == nil || !parent.meta.Partitioning.isParent() {
-		c.db.mu.RUnlock()
+	parentMeta := c.snapshotPartitionParentMeta(targetName)
+	if parentMeta == nil {
 		return true, nil, fmt.Errorf("%w: %q", ErrTableNotFound, targetName)
 	}
-	parentMeta := parent.meta.clone()
-	parentMeta.Partitioning = parent.meta.Partitioning.clone()
-	c.db.mu.RUnlock()
 	pm := parentMeta.Partitioning
 
 	if statement.Kind() == query.DMLInsert {
@@ -857,6 +859,26 @@ func prepareChildChangeDML(origTree *sqlast.Statement, childName string, hasLimi
 	return scratch.Prepare("", &childTree, nil)
 }
 
+func emptyPartitionMutationResult(returning *query.Statement, returned *query.Cursor) (bool, sqldriver.Result, error) {
+	if cerr := setEmptyReturning(returning, returned); cerr != nil {
+		return true, nil, cerr
+	}
+	return true, result{affected: 0}, nil
+}
+
+func (c *conn) beginPartitionSavepoint(t *tx) (string, func(error) (bool, sqldriver.Result, error), error) {
+	spName := c.nextPartitionSavepointName(t)
+	if err := t.savepoint(spName); err != nil {
+		return "", nil, err
+	}
+	rollback := func(err error) (bool, sqldriver.Result, error) {
+		_ = t.rollbackToSavepoint(spName)
+		_ = t.releaseSavepoint(spName)
+		return true, nil, err
+	}
+	return spName, rollback, nil
+}
+
 func (c *conn) execPartitionedSavepointLoopLimited(
 	ctx context.Context,
 	t *tx,
@@ -869,18 +891,10 @@ func (c *conn) execPartitionedSavepointLoopLimited(
 	returned *query.Cursor,
 ) (bool, sqldriver.Result, error) {
 	if count == 0 || (hasLimit && remaining <= 0) {
-		if cerr := setEmptyReturning(returning, returned); cerr != nil {
-			return true, nil, cerr
-		}
-		return true, result{affected: 0}, nil
+		return emptyPartitionMutationResult(returning, returned)
 	}
-	spName := c.nextPartitionSavepointName(t)
-	if err := t.savepoint(spName); err != nil {
-		return true, nil, err
-	}
-	rollback := func(err error) (bool, sqldriver.Result, error) {
-		_ = t.rollbackToSavepoint(spName)
-		_ = t.releaseSavepoint(spName)
+	spName, rollback, err := c.beginPartitionSavepoint(t)
+	if err != nil {
 		return true, nil, err
 	}
 	var (
@@ -969,18 +983,10 @@ func (c *conn) execPartitionedUpdateWithMovement(
 	returned *query.Cursor,
 ) (bool, sqldriver.Result, error) {
 	if len(matched) == 0 || (hasLimit && remaining <= 0) {
-		if cerr := setEmptyReturning(returning, returned); cerr != nil {
-			return true, nil, cerr
-		}
-		return true, result{affected: 0}, nil
+		return emptyPartitionMutationResult(returning, returned)
 	}
-	spName := c.nextPartitionSavepointName(t)
-	if err := t.savepoint(spName); err != nil {
-		return true, nil, err
-	}
-	rollback := func(err error) (bool, sqldriver.Result, error) {
-		_ = t.rollbackToSavepoint(spName)
-		_ = t.releaseSavepoint(spName)
+	spName, rollback, err := c.beginPartitionSavepoint(t)
+	if err != nil {
 		return true, nil, err
 	}
 

@@ -344,22 +344,26 @@ func marshalProcedures(procs []Procedure) ([]byte, error) {
 	return json.Marshal(procedureFile{Version: 1, Procedures: definitions, Overloads: overloads})
 }
 
-func (cur *procedureSnap) findForDDL(tree *ast.Statement, name string) (int, *sqlfunc.FuncSpec, error) {
-	if cur == nil {
-		return -1, nil, nil
-	}
+func procedureDDLSignature(tree *ast.Statement, name string) (string, bool) {
 	if tree.Kind == ast.KindCreateProcedure {
 		var params []sqlfunc.ParamSpec
 		for _, param := range tree.CreateFunction.Params {
 			params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
 		}
-		if idx, ok := cur.index.GetString(procedureSignature(name, params)); ok {
-			return int(idx), &cur.procs[idx].spec, nil
-		}
-		return -1, nil, nil
+		return procedureSignature(name, params), true
 	}
 	if tree.DropFunction.HasArity {
-		if idx, ok := cur.index.GetString(procedureDropSignature(name, tree.DropFunction.Types)); ok {
+		return procedureDropSignature(name, tree.DropFunction.Types), true
+	}
+	return "", false
+}
+
+func (cur *procedureSnap) findForDDL(tree *ast.Statement, name string) (int, *sqlfunc.FuncSpec, error) {
+	if cur == nil {
+		return -1, nil, nil
+	}
+	if sig, ok := procedureDDLSignature(tree, name); ok {
+		if idx, found := cur.index.GetString(sig); found {
 			return int(idx), &cur.procs[idx].spec, nil
 		}
 		return -1, nil, nil
@@ -619,43 +623,14 @@ func scoreProcedureFloat(typ string) int {
 }
 
 func unwrapProcedureArg(v any) any {
-	switch x := v.(type) {
-	case *query.Number:
-		if x == nil {
-			return nil
-		}
-		return string(*x)
+	switch x := derefMutationCTEArg(v).(type) {
 	case query.Number:
 		return string(x)
-	case *string:
-		if x == nil {
-			return nil
-		}
-		return *x
-	case *bool:
-		if x == nil {
-			return nil
-		}
-		return *x
-	case *int64:
-		if x == nil {
-			return nil
-		}
-		return *x
-	case *float64:
-		if x == nil {
-			return nil
-		}
-		return *x
-	case *[]byte:
-		if x == nil {
-			return nil
-		}
-		return string(*x)
 	case []byte:
 		return string(x)
+	default:
+		return x
 	}
-	return v
 }
 
 func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
@@ -952,21 +927,7 @@ func ChangeProcedureOverloads(tree *ast.Statement, existing []sqlfunc.FuncSpec) 
 	}
 	var old *sqlfunc.FuncSpec
 	oldIdx := -1
-	if tree.Kind == ast.KindCreateProcedure {
-		var params []sqlfunc.ParamSpec
-		for _, param := range tree.CreateFunction.Params {
-			params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
-		}
-		sig := procedureSignature(name, params)
-		for i := range existing {
-			if procedureSignature(name, existing[i].Params) == sig {
-				oldIdx = i
-				old = &existing[i]
-				break
-			}
-		}
-	} else if tree.DropFunction.HasArity {
-		sig := procedureDropSignature(name, tree.DropFunction.Types)
+	if sig, ok := procedureDDLSignature(tree, name); ok {
 		for i := range existing {
 			if procedureSignature(name, existing[i].Params) == sig {
 				oldIdx = i
