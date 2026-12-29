@@ -307,7 +307,6 @@ func (c *Table) commitInlineRootLocked(
 		}
 		c.primaryRouter.Load().AdvanceGeneration(generation)
 		c.pageValidator.update(nextState)
-		c.declareSameRows(nextState.root.Generation)
 		c.publishFileState(nextState)
 	})
 }

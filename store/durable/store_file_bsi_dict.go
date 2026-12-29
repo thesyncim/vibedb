@@ -336,14 +336,6 @@ func (idx *TableDictBSIIndex) EqStringInto(dst []byte, col string, val []byte, m
 	return v.EqStringInto(dst, val, mask, sc)
 }
 
-func (idx *TableDictBSIIndex) RangeStringInto(dst []byte, col string, lo, hi []byte, loInc, hiInc bool, mask *storeio.RoaringView, sc *storeio.DictBSIScratch) ([]byte, error) {
-	v, err := idx.resolveCol(col)
-	if err != nil {
-		return dst, err
-	}
-	return v.RangeStringInto(dst, lo, hi, loInc, hiInc, mask, sc)
-}
-
 func (idx *TableDictBSIIndex) PrefixInto(dst []byte, col string, prefix []byte, mask *storeio.RoaringView, sc *storeio.DictBSIScratch) ([]byte, error) {
 	v, err := idx.resolveCol(col)
 	if err != nil {

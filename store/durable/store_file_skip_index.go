@@ -267,48 +267,6 @@ func (f *DataSkippingFilter) AttachVSK1WithColMap(
 	return f.count != 0 || f.textCount > 0
 }
 
-// CompileVSK1Filter compiles LIKE, ILIKE, and token predicates against
-// colPaths and attaches view for leaf pruning via MayContainLeaf.
-func (f *DataSkippingFilter) CompileVSK1Filter(
-	view *storeio.VSK1View,
-	colPaths []string,
-	predicates []DataSkippingPredicate,
-) bool {
-	if f == nil {
-		return false
-	}
-	for i := 0; i < f.count; i++ {
-		f.constraints[i].hasLower = false
-		f.constraints[i].hasUpper = false
-	}
-	f.count = 0
-	for i := 0; i < f.textCount; i++ {
-		f.textConstraints[i].pattern = nil
-		f.textConstraints[i].tokens = nil
-	}
-	f.textCount = 0
-	f.tokenBuf = f.tokenBuf[:0]
-	f.summaryCount = 0
-	f.skippedRows = 0
-	f.skippedStripes = 0
-	f.alwaysFalse = false
-	f.vsk1 = view
-	f.vsk1LeafID = -1
-	f.vsk1HasColMap = false
-
-	for _, predicate := range predicates {
-		if predicate.Op < DataSkippingLike || predicate.Op > DataSkippingTokenContains {
-			continue
-		}
-		ordinal := slices.Index(colPaths, predicate.Path)
-		if ordinal < 0 || ordinal > int(^uint8(0)) {
-			continue
-		}
-		f.appendTextConstraint(uint8(ordinal), predicate)
-	}
-	return f.textCount > 0 && view != nil
-}
-
 func (f *DataSkippingFilter) ensureTextArena() {
 	const wantArena = storeio.PageCatalogMaxSkipIndexes * DataSkippingTextMaxPatternBytes
 	if cap(f.textArena) < wantArena {

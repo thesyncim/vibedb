@@ -3,6 +3,7 @@ package durable
 import (
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
@@ -59,8 +60,8 @@ func TestDataSkippingVSK1TokenAndLike(t *testing.T) {
 		{Path: "/tok", Op: DataSkippingTokenContains, Pattern: "err_504_timeout gateway"},
 		{Path: "/msg", Op: DataSkippingILike, Pattern: "%ERR_504_TIMEOUT%"},
 	}
-	if !filter.CompileVSK1Filter(view, colPaths, preds) {
-		t.Fatal("expected CompileVSK1Filter to enable")
+	if !compileVSK1FilterForTest(&filter, view, colPaths, preds) {
+		t.Fatal("expected compileVSK1FilterForTest to enable")
 	}
 	if filter.TextConstraintCount() != 2 {
 		t.Fatalf("TextConstraintCount = %d, want 2", filter.TextConstraintCount())
@@ -87,12 +88,53 @@ func TestDataSkippingVSK1TokenAndLike(t *testing.T) {
 
 	// Warm zero-alloc compile & probe.
 	if allocs := alloctest.PerRun(50, func() {
-		_ = filter.CompileVSK1Filter(view, colPaths, preds)
+		_ = compileVSK1FilterForTest(&filter, view, colPaths, preds)
 		_, _ = filter.MayContainLeaf(0, nil)
 		_, _ = filter.MayContainLeaf(targetLeaf, nil)
 	}); allocs != 0 {
 		t.Fatalf("warm DataSkippingFilter+VSK1 allocs = %v, want 0", allocs)
 	}
+}
+
+func compileVSK1FilterForTest(
+	f *DataSkippingFilter,
+	view *storeio.VSK1View,
+	colPaths []string,
+	predicates []DataSkippingPredicate,
+) bool {
+	if f == nil {
+		return false
+	}
+	for i := 0; i < f.count; i++ {
+		f.constraints[i].hasLower = false
+		f.constraints[i].hasUpper = false
+	}
+	f.count = 0
+	for i := 0; i < f.textCount; i++ {
+		f.textConstraints[i].pattern = nil
+		f.textConstraints[i].tokens = nil
+	}
+	f.textCount = 0
+	f.tokenBuf = f.tokenBuf[:0]
+	f.summaryCount = 0
+	f.skippedRows = 0
+	f.skippedStripes = 0
+	f.alwaysFalse = false
+	f.vsk1 = view
+	f.vsk1LeafID = -1
+	f.vsk1HasColMap = false
+
+	for _, predicate := range predicates {
+		if predicate.Op < DataSkippingLike || predicate.Op > DataSkippingTokenContains {
+			continue
+		}
+		ordinal := slices.Index(colPaths, predicate.Path)
+		if ordinal < 0 || ordinal > int(^uint8(0)) {
+			continue
+		}
+		f.appendTextConstraint(uint8(ordinal), predicate)
+	}
+	return f.textCount > 0 && view != nil
 }
 
 func TestDataSkippingZeroOLTPPenaltyAndSnapshotAttach(t *testing.T) {

@@ -134,7 +134,7 @@ func TestBatchProbeSortedLeafReuseAndParity(t *testing.T) {
 	dst := make([]PointFieldValue, len(probeKeys)*len(projKeys))
 	foundOut := make([]bool, len(probeKeys))
 	projOut := make([]bool, len(probeKeys))
-	if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+	if err := batchProbeProjectedIntoForTest(snap, probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
 		t.Fatalf("BatchProbeProjectedInto: %v", err)
 	}
 	if !foundOut[0] || foundOut[1] || !foundOut[2] || !foundOut[3] {
@@ -177,12 +177,12 @@ func TestBatchProbeWarmZeroAllocs(t *testing.T) {
 	foundOut := make([]bool, len(probeKeys))
 	projOut := make([]bool, len(probeKeys))
 
-	if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+	if err := batchProbeProjectedIntoForTest(snap, probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
 
 	allocs := alloctest.PerRun(20, func() {
-		if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+		if err := batchProbeProjectedIntoForTest(snap, probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
 			t.Fatalf("BatchProbeProjectedInto: %v", err)
 		}
 	})
@@ -304,7 +304,7 @@ func TestBatchProbeReportsRowWithoutProjectedField(t *testing.T) {
 		found     = make([]bool, n)
 		projected = make([]bool, n)
 	)
-	if err := snap.BatchProbeProjectedInto(keys, projKeys, vals, found, projected, &sc); err != nil {
+	if err := batchProbeProjectedIntoForTest(snap, keys, projKeys, vals, found, projected, &sc); err != nil {
 		t.Fatal(err)
 	}
 	for i := range n {
@@ -313,4 +313,48 @@ func TestBatchProbeReportsRowWithoutProjectedField(t *testing.T) {
 			t.Fatalf("row %d = %+v found %v projected %v", i, row[:2], found[i], projected[i])
 		}
 	}
+}
+
+func batchProbeProjectedIntoForTest(
+	s *Snapshot,
+	keys [][]byte,
+	projKeys []string,
+	dst []PointFieldValue,
+	foundOut []bool,
+	projectedOut []bool,
+	sc *BatchProbeScratch,
+) error {
+	stride := len(projKeys)
+	if len(foundOut) < len(keys) || len(projectedOut) < len(keys) || len(dst) < len(keys)*stride {
+		return fmt.Errorf("durable: BatchProbeProjectedInto destination buffers too small")
+	}
+	sc.batchText = sc.batchText[:0]
+	bs := s.BeginBatchProbe(sc)
+	defer bs.End()
+	for i, k := range keys {
+		rowDst := dst[i*stride : (i+1)*stride]
+		found, ok, err := bs.ProbeProjected(k, projKeys, rowDst)
+		if err != nil {
+			return err
+		}
+		foundOut[i] = found
+		projectedOut[i] = ok
+		if found && ok {
+			for j := range rowDst {
+				if len(rowDst[j].Raw) > 0 {
+					start := len(sc.batchText)
+					sc.batchText = append(sc.batchText, rowDst[j].Raw...)
+					rowDst[j].Raw = sc.batchText[start:len(sc.batchText):len(sc.batchText)]
+					if rowDst[j].Kind == PointFieldString {
+						rowDst[j].Text = rowDst[j].Raw[1 : len(rowDst[j].Raw)-1]
+					}
+				} else if len(rowDst[j].Text) > 0 {
+					start := len(sc.batchText)
+					sc.batchText = append(sc.batchText, rowDst[j].Text...)
+					rowDst[j].Text = sc.batchText[start:len(sc.batchText):len(sc.batchText)]
+				}
+			}
+		}
+	}
+	return nil
 }

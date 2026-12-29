@@ -133,7 +133,6 @@ func (c *Table) initializeFileState(state *fileStoreState) {
 // bounds unpublished durability work, so recording a generation allocates
 // nothing.
 func (c *Table) publishFileState(state *fileStoreState) {
-	c.checkRowChanges(state.root.Generation)
 	c.installFileState(state)
 	// The physical pointer (including visibleState on the packed lane) is the
 	// first half of a fold/structural publication. Resetting the packed cut last
@@ -281,9 +280,6 @@ func (c *Table) promoteDurableStateLocked(generation uint64) {
 // remains sticky-failed in either case, rejecting every later mutation,
 // checkpoint, and Close until the table is reopened.
 func (c *Table) poisonPersistence(_ error) {
-	if log := c.rowChanges.Load(); log != nil {
-		c.dropRowChanges(log)
-	}
 	c.snapshotGate.Lock()
 	c.visibilityMu.Lock()
 	// An asynchronous canonical replacement may have changed bytes addressed
@@ -453,7 +449,6 @@ func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileSto
 // intermediate view out of the physical durability queue, just as for a
 // packed row overlay. The writer holds snapshotGate and the epoch fence.
 func (c *Table) publishColumnarCut(value fileStoreState) {
-	c.checkRowChanges(value.root.Generation)
 	c.visibilityMu.Lock()
 	next := c.columnarStateLocked(value, false)
 	c.pageValidator.update(next)

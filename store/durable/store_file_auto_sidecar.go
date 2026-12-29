@@ -278,37 +278,7 @@ func (c *Table) waitAutoSidecarIdle() {
 	w.mu.Unlock()
 }
 
-// RegisterCloseHook registers a callback invoked with c's StoreID immediately
-// before c's auto-loaded VSB1 mmap sidecar is unmapped on Table.Close. Hooks
-// are instance-owned on c so independent tables never leak across DBs.
-func (c *Table) RegisterCloseHook(fn func([16]byte)) {
-	if c == nil || fn == nil {
-		return
-	}
-	c.autoSidecarMu.Lock()
-	defer c.autoSidecarMu.Unlock()
-	if c.closed {
-		return
-	}
-	var old []func([16]byte)
-	if p := c.closeHooks.Load(); p != nil {
-		old = *p
-	}
-	next := make([]func([16]byte), len(old)+1)
-	copy(next, old)
-	next[len(old)] = fn
-	c.closeHooks.Store(&next)
-}
-
-func (c *Table) runCloseHooks() {
-	p := c.closeHooks.Swap(nil)
-	if p == nil {
-		return
-	}
-	for _, fn := range *p {
-		fn(c.storeID)
-	}
-}
+// AutoSidecarBundle returns the wait-free RCU-published SidecarBundle currently
 
 // SetAttachedBSI stores an opaque snapshot-pinned BSI bundle on c (wait-free
 // RCU publish). Passing nil detaches it. Automatically cleared on Table.Close.
@@ -425,17 +395,6 @@ func (c *Table) setAutoSidecarPath(path string) {
 	c.autoSidecarMu.Unlock()
 }
 
-// AutoSidecarPath returns the sidecar bundle path associated with c, or "".
-func (c *Table) AutoSidecarPath() string {
-	if c == nil {
-		return ""
-	}
-	c.autoSidecarMu.Lock()
-	p := c.autoSidecarPath
-	c.autoSidecarMu.Unlock()
-	return p
-}
-
 // AutoSidecarBundle returns the wait-free RCU-published SidecarBundle currently
 // attached to c, or nil when none is loaded.
 func (c *Table) AutoSidecarBundle() *SidecarBundle {
@@ -525,7 +484,6 @@ func (c *Table) closeAutoSidecar() {
 	autoSidecarWorkers.Delete(c)
 	c.attachedBSI.Store(nil)
 	c.attachedBP128.Store(nil)
-	c.runCloseHooks()
 	c.autoSidecarMu.Lock()
 	cur := c.autoSidecar.Swap(nil)
 	retired := c.autoSidecarRetired

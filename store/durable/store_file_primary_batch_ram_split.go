@@ -409,7 +409,6 @@ func (c *Table) publishLeafSplitLocked(split *leafSplit, generation uint64, quie
 	root := state.root
 	if !quiet {
 		root.Generation, root.DocumentCount = generation, view.documentCount
-		c.declareSameRows(generation)
 	}
 	next := c.nextFileState(root, end, state.freeHead)
 

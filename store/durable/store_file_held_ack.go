@@ -94,7 +94,6 @@ func (c *Table) journalOverlayMutationLocked(
 	if deleting {
 		kind = storeio.RecoveryRecordKindDelete
 	}
-	c.logRowChange(deleting, root.Generation, key, value)
 	return c.journalHeldLocked(cut, kind, root.Generation, key, value)
 }
 
@@ -136,7 +135,6 @@ func (c *Table) publishOverlayMutationLocked(held heldWrite, mutations uint64, s
 func (c *Table) holdPublished(held heldWrite, mutations uint64) {
 	c.writerCut.Store(held.cut)
 	c.heldGeneration = fileLogicalCutGeneration(held.cut)
-	c.checkRowChanges(c.heldGeneration)
 	c.pageValidator.advanceGeneration(c.heldGeneration)
 	g := &c.journalGroup
 	g.mu.Lock()

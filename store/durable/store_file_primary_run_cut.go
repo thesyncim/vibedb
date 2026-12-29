@@ -90,7 +90,6 @@ func (c *Table) flushWaitingRunsLocked() error {
 			curRouter.AdvanceGeneration(nextGen)
 		}
 		c.pageValidator.update(nextState)
-		c.declareSameRows(nextGen)
 		c.publishFileState(nextState)
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
