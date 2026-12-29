@@ -46,14 +46,12 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	}
 	pt := db.tables.get(sj.parentTable)
 	mt := db.tables.get(sj.memberTable)
-	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
-		pt.meta == nil || mt.meta == nil ||
-		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() {
+	if !pt.isComplexRouterSource() || !mt.isComplexRouterSource() {
 		db.mu.RUnlock()
 		return nil, false, nil
 	}
-	pTok := complexTableToken{name: sj.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
-	mTok := complexTableToken{name: sj.memberTable, schemaRev: mt.schemaRev, pos: mt.collection.ImagePosition(), rowCount: mt.collection.Len()}
+	pTok := pt.complexToken(sj.parentTable)
+	mTok := mt.complexToken(sj.memberTable)
 
 	if sc := cache.sjFTS.Load(); sc != nil && sc.parentTok == pTok && sc.memberTok == mTok {
 		if res, ok := sc.lookup(sj.queryKey); ok {
@@ -152,10 +150,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 }
 
 func (cache *complexDBCache) returnSemiJoinFTSResult(res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
-	rows := cache.rowSlot.Swap(nil)
-	if rows == nil {
-		rows = &complexRouterRows{cache: cache}
-	}
+	rows := cache.acquireRowSlot()
 	rows.closed = false
 	rows.idx = nil
 	rows.sjRes = res

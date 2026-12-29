@@ -122,14 +122,6 @@ func appendComplexRawBytes(dst []byte, rv vibejson.RawValue) []byte {
 	}
 }
 
-func stringifyComplexRawValue(rv vibejson.RawValue, tmp []byte) (string, []byte) {
-	tmp = appendComplexRawBytes(tmp, rv)
-	if len(tmp) == 0 {
-		return "", tmp
-	}
-	return string(tmp), tmp
-}
-
 func asComplexRawInt64(rv vibejson.RawValue) (int64, bool) {
 	if rv.Kind() != jsondoc.Number {
 		return 0, false
@@ -350,8 +342,11 @@ func readComplexStringField(c *vibejson.DecodeCursor, tmp []byte) (string, []byt
 	if err != nil {
 		return "", tmp, err
 	}
-	s, out := stringifyComplexRawValue(rv, tmp)
-	return s, out, nil
+	tmp = appendComplexRawBytes(tmp, rv)
+	if len(tmp) == 0 {
+		return "", tmp, nil
+	}
+	return string(tmp), tmp, nil
 }
 
 func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
@@ -649,7 +644,7 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 		if !rp.deleted {
 			for ti := rp.tsvStart; ti < rp.tsvStart+rp.tsvCount; ti++ {
 				sp := tsvSpans[ti]
-				keyBuf = appendComplexPairKeyBytes(keyBuf, rp.scope, tsvArena[sp.off:sp.off+sp.len])
+				keyBuf = appendComplexPairKey(keyBuf, rp.scope, byteview.String(tsvArena[sp.off:sp.off+sp.len]))
 				appendPosting(idx.parentTSVList, keyBuf, rk, true)
 			}
 		}
@@ -693,7 +688,7 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 			return nil
 		}
 		sc, pk, mk := mDec.scopeBuf, mDec.pkBuf, mDec.memBuf
-		keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), pk)
+		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(pk))
 		rk, ok := pkToRank.Get(keyBuf)
 		if !ok || idx.deleted[rk] {
 			return nil
@@ -709,13 +704,13 @@ func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 			idx.minMemVals[rk] = interned.v
 			idx.hasMinMem[rk] = true
 		}
-		keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), mk)
+		keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(mk))
 		appendPosting(idx.memberLists, keyBuf, rk, false)
 		if acctTerms != nil {
 			if rng, found := acctTerms.Get(keyBuf); found {
 				for ti := rng.off; ti < rng.off+rng.len; ti++ {
 					sp := acctTermSpans[ti]
-					keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), acctTermArena[sp.off:sp.off+sp.len])
+					keyBuf = appendComplexPairKey(keyBuf, byteview.String(sc), byteview.String(acctTermArena[sp.off:sp.off+sp.len]))
 					appendPosting(idx.acctTSVList, keyBuf, rk, false)
 				}
 			}

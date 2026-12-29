@@ -159,10 +159,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	var raPtr *resolvedComplexArgs
 	var rows *complexRouterRows
 	if plan.hasParams {
-		rows = cache.rowSlot.Swap(nil)
-		if rows == nil {
-			rows = &complexRouterRows{cache: cache}
-		}
+		rows = cache.acquireRowSlot()
 		if !plan.resolveArgs(args, &rows.ra) {
 			cache.rowSlot.Store(rows)
 			return nil, false, nil
@@ -179,19 +176,17 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	if plan.acctTable != "" {
 		at = db.tables.get(plan.acctTable)
 	}
-	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
-		pt.meta == nil || mt.meta == nil ||
-		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() ||
-		(plan.acctTable != "" && (at == nil || at.collection == nil || at.meta == nil || at.meta.isMaterializedView())) {
+	if !pt.isComplexRouterSource() || !mt.isComplexRouterSource() ||
+		(plan.acctTable != "" && !at.isComplexRouterSource()) {
 		db.mu.RUnlock()
 		cache.releaseRowSlot(rows)
 		return nil, false, nil
 	}
-	pTok := complexTableToken{name: plan.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
-	mTok := complexTableToken{name: plan.memberTable, schemaRev: mt.schemaRev, pos: mt.collection.ImagePosition(), rowCount: mt.collection.Len()}
+	pTok := pt.complexToken(plan.parentTable)
+	mTok := mt.complexToken(plan.memberTable)
 	var aTok complexTableToken
 	if at != nil {
-		aTok = complexTableToken{name: plan.acctTable, schemaRev: at.schemaRev, pos: at.collection.ImagePosition(), rowCount: at.collection.Len()}
+		aTok = at.complexToken(plan.acctTable)
 	}
 	idx := cache.snap.Load()
 	if idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
@@ -264,10 +259,7 @@ func (cache *complexDBCache) execOnIndex(idx *complexSnapIndex, plan *complexRou
 
 func (cache *complexDBCache) execOnIndexWithRows(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
 	if rows == nil {
-		rows = cache.rowSlot.Swap(nil)
-		if rows == nil {
-			rows = &complexRouterRows{cache: cache}
-		}
+		rows = cache.acquireRowSlot()
 	}
 	rows.closed = false
 	rows.idx = idx
