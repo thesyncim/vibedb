@@ -200,6 +200,16 @@ func (r *columnarSnapshotReader) appendKey(dst, doc []byte) ([]byte, error) {
 	return appendPrimaryKey(dst, doc, t.meta.PrimaryKey, t.primary, t.meta.PrimaryKeys, t.primaries, r.state.limits.MaxKeyBytes)
 }
 
+func (r *columnarSnapshotReader) flushBatch() error {
+	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
+		return err
+	}
+	if r.batch.Len() > 0 {
+		return r.sink(&r.batch)
+	}
+	return nil
+}
+
 func (r *columnarSnapshotReader) visitDoc(doc []byte) error {
 	if r.seen++; r.seen&63 == 0 {
 		if err := contextCheckpoint(r.ctx); err != nil {
@@ -221,13 +231,8 @@ func (r *columnarSnapshotReader) visitDoc(doc []byte) error {
 	if err := contextCheckpoint(r.ctx); err != nil {
 		return err
 	}
-	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
+	if err := r.flushBatch(); err != nil {
 		return err
-	}
-	if r.batch.Len() > 0 {
-		if err := r.sink(&r.batch); err != nil {
-			return err
-		}
 	}
 	r.batch.Reset()
 	return nil
@@ -248,9 +253,7 @@ func (r *columnarSnapshotReader) Scan(ctx context.Context, span tableaccess.Span
 	}()
 	err := scanColumnarSnapshotDocs(r.state.snapshot, r.visit)
 	if err == nil && r.batch.Len() > 0 {
-		if err = r.eval.Apply(r.push, &r.batch, 0); err == nil && r.batch.Len() > 0 {
-			err = r.sink(&r.batch)
-		}
+		err = r.flushBatch()
 	}
 	if err == tableaccess.ErrStop {
 		return nil
@@ -294,6 +297,14 @@ func (w *txTableAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess
 
 func (w *txTableAccess) Ordered() bool { return false }
 
+func (w *txTableAccess) durableReader(snapshot *durable.Snapshot) *tableaccess.DurableReader {
+	if w.base == nil {
+		w.base = tableaccess.NewDurableReader(nil)
+	}
+	w.base.Reset(snapshot)
+	return w.base
+}
+
 // Scan reads the table as it stood when Scan started through MergeReader, so
 // writes staged while Scan runs stay invisible.
 func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *tableaccess.Pushdown, batchRows int, sink tableaccess.Sink) error {
@@ -333,12 +344,9 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 	columnar := hasBase && state.incarnation != nil && state.incarnation.isColumnar()
 	hasWrites := state.writes.count() > 0
 	if hasBase && !columnar && !hasWrites && state.readCut == nil {
-		if w.base == nil {
-			w.base = tableaccess.NewDurableReader(nil)
-		}
-		w.base.Reset(state.snapshot)
-		defer w.base.Reset(nil)
-		return w.base.Scan(ctx, span, push, batchRows, sink)
+		base := w.durableReader(state.snapshot)
+		defer base.Reset(nil)
+		return base.Scan(ctx, span, push, batchRows, sink)
 	}
 	var mark *savepointTableMark
 	if hasWrites {
@@ -361,12 +369,9 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 		defer func() { w.colReader.state = nil }()
 		base = &w.colReader
 	default:
-		if w.base == nil {
-			w.base = tableaccess.NewDurableReader(nil)
-		}
-		w.base.Reset(state.snapshot)
-		defer w.base.Reset(nil)
-		base = w.base
+		r := w.durableReader(state.snapshot)
+		defer r.Reset(nil)
+		base = r
 	}
 	w.stagedView.reset(state, mark)
 	w.merge.Reset(base, &w.stagedView)

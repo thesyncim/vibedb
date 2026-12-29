@@ -182,6 +182,32 @@ func resolveFastIntUpdatePlan(
 	return pl
 }
 
+func (db *database) lockFastIntUpdateTable(
+	s *stmt,
+	upd *sqlast.UpdateStmt,
+	assign *sqlast.UpdateAssignment,
+	tableName, targetCol string,
+	paramCount int,
+) (*table, *catalogLayoutEpoch, *fastIntUpdatePlan) {
+	db.mu.RLock()
+	if db.closed || db.catalogNeedsSettleLocked() {
+		db.mu.RUnlock()
+		return nil, nil, nil
+	}
+	tbl := db.tables.get(tableName)
+	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+		db.mu.RUnlock()
+		return nil, nil, nil
+	}
+	epoch := db.layoutEpoch.Load()
+	pl := resolveFastIntUpdatePlan(s, upd, assign, tableName, targetCol, db, tbl, epoch, paramCount)
+	if pl == nil {
+		db.mu.RUnlock()
+		return nil, nil, nil
+	}
+	return tbl, epoch, pl
+}
+
 // ExecDirectPGv3Int64 executes an eligible single-PK UPDATE of one unindexed
 // top-level NOT NULL integer column (`SET col = col + $k`, `SET col = col + lit`,
 // `SET col = col - lit`, `SET col = $v`, or `SET col = lit WHERE pk = $p`)
@@ -202,20 +228,8 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	tableName := upd.Table
 	targetCol := assign.Column
 	for {
-		db.mu.RLock()
-		if db.closed || db.catalogNeedsSettleLocked() {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		tbl := db.tables.get(tableName)
-		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		epoch := db.layoutEpoch.Load()
-		pl := resolveFastIntUpdatePlan(s, upd, assign, tableName, targetCol, db, tbl, epoch, paramCount)
+		tbl, epoch, pl := db.lockFastIntUpdateTable(s, upd, assign, tableName, targetCol, paramCount)
 		if pl == nil {
-			db.mu.RUnlock()
 			return 0, false, nil
 		}
 		operand := pl.operand(params)
@@ -318,20 +332,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 	}
 
 	var extraKeySlab []byte
-	db.mu.RLock()
-	if db.closed || db.catalogNeedsSettleLocked() {
-		db.mu.RUnlock()
-		return false
-	}
-	tbl := db.tables.get(tableName)
-	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-		db.mu.RUnlock()
-		return false
-	}
-	epoch := db.layoutEpoch.Load()
-	pl := resolveFastIntUpdatePlan(p.statement, upd, assign, tableName, targetCol, db, tbl, epoch, paramCount)
+	tbl, _, pl := db.lockFastIntUpdateTable(p.statement, upd, assign, tableName, targetCol, paramCount)
 	if pl == nil {
-		db.mu.RUnlock()
 		return false
 	}
 	spare := 64 - pl.entry.bits
@@ -491,6 +493,30 @@ func validateFastIntUpdateCol(
 	}, true
 }
 
+func parseFastIntOperand(op sqlast.Operand, pkParamIdx, paramCount int, negate bool) (valParamIdx int, literal int64, ok bool) {
+	switch op.Kind {
+	case sqlast.OperandParam:
+		if negate || op.Ordinal < 0 || op.Ordinal >= paramCount || max(pkParamIdx, op.Ordinal)+1 != paramCount {
+			return -1, 0, false
+		}
+		return op.Ordinal, 0, true
+	case sqlast.OperandNumber:
+		if pkParamIdx+1 != paramCount {
+			return -1, 0, false
+		}
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		if err != nil || (negate && v == math.MinInt64) {
+			return -1, 0, false
+		}
+		if negate {
+			v = -v
+		}
+		return -1, v, true
+	default:
+		return -1, 0, false
+	}
+}
+
 func compileFastIntUpdateOperands(
 	upd *sqlast.UpdateStmt,
 	assign *sqlast.UpdateAssignment,
@@ -499,83 +525,30 @@ func compileFastIntUpdateOperands(
 ) (op durable.FieldDeltaOp, pkParamIdx int, valParamIdx int, literal int64, ok bool) {
 	where := upd.Filter.Where
 	if where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq ||
-		where.Subquery != nil || where.Path == nil || where.RightPath != nil {
-		return 0, 0, -1, 0, false
-	}
-	var pbuf [128]byte
-	if string(where.Path.AppendPointer(pbuf[:0])) != entry.pkPath {
-		return 0, 0, -1, 0, false
-	}
-	if where.Value.Kind != sqlast.OperandParam || where.Value.Ordinal < 0 || where.Value.Ordinal >= paramCount {
+		where.Subquery != nil || where.RightPath != nil || !pathMatchesPointer(where.Path, entry.pkPath) ||
+		where.Value.Kind != sqlast.OperandParam || where.Value.Ordinal < 0 || where.Value.Ordinal >= paramCount {
 		return 0, 0, -1, 0, false
 	}
 	pkParamIdx = where.Value.Ordinal
-
-	switch assign.Value.Kind {
-	case sqlast.OperandParam:
-		if assign.Value.Ordinal < 0 || assign.Value.Ordinal >= paramCount {
-			return 0, 0, -1, 0, false
-		}
-		if max(pkParamIdx, assign.Value.Ordinal)+1 != paramCount {
-			return 0, 0, -1, 0, false
-		}
-		return durable.FieldDeltaSetInt64, pkParamIdx, assign.Value.Ordinal, 0, true
-	case sqlast.OperandNumber:
-		if pkParamIdx+1 != paramCount {
-			return 0, 0, -1, 0, false
-		}
-		v, err := strconv.ParseInt(assign.Value.Text, 10, 64)
-		if err != nil {
-			return 0, 0, -1, 0, false
-		}
-		return durable.FieldDeltaSetInt64, pkParamIdx, -1, v, true
-	case sqlast.OperandExpression:
+	if assign.Value.Kind == sqlast.OperandExpression {
 		expr := assign.Expr
 		if expr == nil || expr.Kind != sqlast.ScalarBinary ||
-			(expr.Op != sqlast.ScalarAdd && expr.Op != sqlast.ScalarSubtract) {
+			(expr.Op != sqlast.ScalarAdd && expr.Op != sqlast.ScalarSubtract) ||
+			expr.Left == nil || expr.Left.Kind != sqlast.ScalarPath || !pathMatchesPointer(expr.Left.Path, entry.colPath) ||
+			expr.Right == nil || expr.Right.Kind != sqlast.ScalarLiteral {
 			return 0, 0, -1, 0, false
 		}
-		if expr.Left == nil || expr.Left.Kind != sqlast.ScalarPath || expr.Left.Path == nil {
+		valParamIdx, literal, ok = parseFastIntOperand(expr.Right.Value, pkParamIdx, paramCount, expr.Op == sqlast.ScalarSubtract)
+		if !ok {
 			return 0, 0, -1, 0, false
 		}
-		var lpbuf [128]byte
-		if string(expr.Left.Path.AppendPointer(lpbuf[:0])) != entry.colPath {
-			return 0, 0, -1, 0, false
-		}
-		if expr.Right == nil || expr.Right.Kind != sqlast.ScalarLiteral {
-			return 0, 0, -1, 0, false
-		}
-		rhs := expr.Right.Value
-		switch rhs.Kind {
-		case sqlast.OperandNumber:
-			if pkParamIdx+1 != paramCount {
-				return 0, 0, -1, 0, false
-			}
-			delta, err := strconv.ParseInt(rhs.Text, 10, 64)
-			if err != nil {
-				return 0, 0, -1, 0, false
-			}
-			if expr.Op == sqlast.ScalarSubtract {
-				if delta == math.MinInt64 {
-					return 0, 0, -1, 0, false
-				}
-				delta = -delta
-			}
-			return durable.FieldDeltaAddInt64, pkParamIdx, -1, delta, true
-		case sqlast.OperandParam:
-			if expr.Op != sqlast.ScalarAdd || rhs.Ordinal < 0 || rhs.Ordinal >= paramCount {
-				return 0, 0, -1, 0, false
-			}
-			if max(pkParamIdx, rhs.Ordinal)+1 != paramCount {
-				return 0, 0, -1, 0, false
-			}
-			return durable.FieldDeltaAddInt64, pkParamIdx, rhs.Ordinal, 0, true
-		default:
-			return 0, 0, -1, 0, false
-		}
-	default:
+		return durable.FieldDeltaAddInt64, pkParamIdx, valParamIdx, literal, true
+	}
+	valParamIdx, literal, ok = parseFastIntOperand(assign.Value, pkParamIdx, paramCount, false)
+	if !ok {
 		return 0, 0, -1, 0, false
 	}
+	return durable.FieldDeltaSetInt64, pkParamIdx, valParamIdx, literal, true
 }
 
 // fastIntBits is the width of an integer type, or 0 for any other type.

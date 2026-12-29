@@ -128,6 +128,18 @@ func mapCreateIndexErr(err error, definition query.IndexDefinition) error {
 	return err
 }
 
+func (d *database) pendingIndexRefreshErrLocked(t *table, label string, syncErr error, bumpRev bool) error {
+	if bumpRev {
+		t.schemaRev = d.nextTableSchemaRevLocked()
+	}
+	d.advanceLayoutEpochLocked()
+	d.catalogWritePending = true
+	return fmt.Errorf(
+		"%w: durable %s committed before SQL catalog refresh: %v",
+		durable.ErrCommitOutcomeUnknown, label, syncErr,
+	)
+}
+
 func (d *database) publishIndexCatalogLocked(t *table, jobID uint64, label string) error {
 	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
@@ -249,13 +261,7 @@ func (d *database) createIndexContextJob(
 	// this exact table object, even if refreshing or persisting its SQL mirror
 	// fails below.
 	if _, syncErr := t.syncIndexMeta(); syncErr != nil {
-		t.schemaRev = d.nextTableSchemaRevLocked()
-		d.advanceLayoutEpochLocked()
-		d.catalogWritePending = true
-		return nil, fmt.Errorf(
-			"%w: durable index committed before SQL catalog refresh: %v",
-			durable.ErrCommitOutcomeUnknown, syncErr,
-		)
+		return nil, d.pendingIndexRefreshErrLocked(t, "index", syncErr, true)
 	}
 	if err := d.publishIndexCatalogLocked(t, jobID, "index"); err != nil {
 		return nil, err
@@ -331,12 +337,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 		Unique: true,
 	})
 	if _, syncErr := t.syncIndexMeta(); syncErr != nil {
-		d.catalogWritePending = true
-		d.advanceLayoutEpochLocked()
-		return nil, fmt.Errorf(
-			"%w: durable unique index committed before SQL catalog refresh: %v",
-			durable.ErrCommitOutcomeUnknown, syncErr,
-		)
+		return nil, d.pendingIndexRefreshErrLocked(t, "unique index", syncErr, false)
 	}
 	if err := d.publishIndexCatalogLocked(t, jobID, "unique index"); err != nil {
 		return nil, err
