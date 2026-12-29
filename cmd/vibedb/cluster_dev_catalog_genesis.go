@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/pkg/rf3spec"
 	"github.com/thesyncim/vibejson"
 )
 
