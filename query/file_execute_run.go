@@ -22,24 +22,32 @@ import (
 // nothing. Materialized cells own their bytes and stay valid after the snapshot
 // is closed, until e is reused or released. The snapshot stays owned by the
 // caller.
+func prepareFileExec(e *Exec, snapshot *durable.Snapshot, source string) (normalizedFileOptions, error) {
+	e.Result.fileData.reset()
+	e.Stats = ExecStats{}
+	e.Workspace.tinTopKPlan = nil
+	if err := e.Workspace.cancel.err(); err != nil {
+		return normalizedFileOptions{}, err
+	}
+	n, err := normalizeFileOptions(e.Options)
+	if err != nil {
+		return normalizedFileOptions{}, err
+	}
+	if snapshot == nil {
+		return normalizedFileOptions{}, fmt.Errorf("query: %s was given a nil snapshot", source)
+	}
+	return n, nil
+}
+
 func (p *plan) runFileInto(
 	e *Exec,
 	snapshot *durable.Snapshot,
 	catalog durable.DatabaseSnapshot,
 	rangeSource *FileRangeSource,
 ) error {
-	e.Result.fileData.reset()
-	e.Stats = ExecStats{}
-	e.Workspace.tinTopKPlan = nil
-	if err := e.Workspace.cancel.err(); err != nil {
-		return err
-	}
-	n, err := normalizeFileOptions(e.Options)
+	n, err := prepareFileExec(e, snapshot, "FromFile")
 	if err != nil {
 		return err
-	}
-	if snapshot == nil {
-		return fmt.Errorf("query: FromFile was given a nil snapshot")
 	}
 	// ==> binds against the driving snapshot's generation-pinned tin
 	// catalog before any scan starts, exactly like the heap sources.
@@ -160,18 +168,9 @@ func (p *plan) runFileInto(
 // persistent index, covering aggregate, zone-pruning, and direct-count paths
 // without even consulting an overlay.
 func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay FileOverlay) error {
-	e.Result.fileData.reset()
-	e.Stats = ExecStats{}
-	e.Workspace.tinTopKPlan = nil
-	if err := e.Workspace.cancel.err(); err != nil {
-		return err
-	}
-	n, err := normalizeFileOptions(e.Options)
+	n, err := prepareFileExec(e, snapshot, "FromFileOverlay")
 	if err != nil {
 		return err
-	}
-	if snapshot == nil {
-		return fmt.Errorf("query: FromFileOverlay was given a nil snapshot")
 	}
 	// ==> binds against the driving snapshot only: the overlay path
 	// carries no database cut, and staged writes hide terms from
@@ -622,6 +621,10 @@ func (p *plan) finalizeFileBatchedResult(
 		}
 		return result, nil
 	default:
+		defer func() {
+			clear(rows)
+			e.file.rows = rows[:0]
+		}()
 		if len(rowRuns) != 0 {
 			if len(rows) != 0 {
 				run, spillErr := spills.writeRows(p, rows)
@@ -629,60 +632,43 @@ func (p *plan) finalizeFileBatchedResult(
 					return result, spillErr
 				}
 				rowRuns = append(rowRuns, run)
-				clear(rows)
-				rows = rows[:0]
 			}
 			rowRuns, err = spills.reduceRowRuns(p, rowRuns)
 			e.file.rowRuns = rowRuns
 			if err != nil {
 				return result, err
 			}
-			e.file.rows = rows[:0]
 			return result, spills.readMergedRows(p, &result, rowRuns, resultRows)
-		} else if len(p.order) != 0 {
-			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
+		}
+		limit := p.resultLimit()
+		cmpFn := compareFileOrdinal
+		if len(p.order) != 0 {
+			cmpFn = p.compareFileRows
+		}
+		if limit >= 0 && limit < len(rows) {
+			if len(p.order) != 0 {
 				if top, handled := p.tryFileRowsVecTopK(rows, limit, &e.file); handled {
 					clear(rows[len(top):])
 					rows = top
-				} else {
-					top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, p.compareFileRows)
-					if topErr != nil {
-						clear(rows)
-						e.file.rows = rows[:0]
-						return result, topErr
-					}
-					clear(rows[len(top):])
-					rows = top
+					goto materialize
 				}
-			} else {
-				slices.SortStableFunc(rows, p.compareFileRows)
 			}
+			top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, cmpFn)
+			if topErr != nil {
+				return result, topErr
+			}
+			clear(rows[len(top):])
+			rows = top
+		} else if len(p.order) != 0 {
+			slices.SortStableFunc(rows, cmpFn)
 		} else {
-			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
-				top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, compareFileOrdinal)
-				if topErr != nil {
-					clear(rows)
-					e.file.rows = rows[:0]
-					return result, topErr
-				}
-				clear(rows[len(top):])
-				rows = top
-			} else {
-				slices.SortFunc(rows, compareFileOrdinal)
-			}
+			slices.SortFunc(rows, cmpFn)
 		}
-		if limit := p.resultLimit(); limit >= 0 && len(rows) > limit {
+	materialize:
+		if limit >= 0 && len(rows) > limit {
 			clear(rows[limit:])
 			rows = rows[:limit]
 		}
-		result, err = p.fileRowResultInto(result, rows, e.Options.Cancel)
-		if err != nil {
-			clear(rows)
-			e.file.rows = rows[:0]
-			return result, err
-		}
-		clear(rows)
-		e.file.rows = rows[:0]
-		return result, nil
+		return p.fileRowResultInto(result, rows, e.Options.Cancel)
 	}
 }

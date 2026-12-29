@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -335,7 +334,7 @@ func (p *plan) collectBSIPreds(node *compiledPredicate, b *FileBSIBundle, sc *fi
 		if node.insensitive || node.col < 0 || node.col >= len(p.valuePaths) || b.Dict == nil {
 			return false
 		}
-		pfx, ok := strictSimpleLikePrefix(node.pattern)
+		pfx, ok := parseStrictLikePrefix(node.pattern)
 		if !ok {
 			return false
 		}
@@ -402,19 +401,6 @@ func (sc *fileBSIScratch) mergeIntPred(v *storeio.BSIView, lo, hi int64) {
 		}
 	}
 	sc.intPreds = append(sc.intPreds, storeio.CompoundIntPred{View: v, Lo: lo, Hi: hi})
-}
-
-// strictSimpleLikePrefix returns (prefix, true) iff pat is "<literal>%" with
-// no unescaped '%', '_', or '\' inside <literal>.
-func strictSimpleLikePrefix(pat string) (string, bool) {
-	if len(pat) == 0 || pat[len(pat)-1] != '%' {
-		return "", false
-	}
-	pfx := pat[:len(pat)-1]
-	if strings.ContainsAny(pfx, "%_\\") {
-		return "", false
-	}
-	return pfx, true
 }
 
 func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView, bool, error) {

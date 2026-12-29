@@ -131,9 +131,6 @@ func appendSpillAgg(dst []byte, a aggAcc, numScratch *[]byte) []byte {
 			dst = binary.AppendVarint(dst, a.smallCoeff)
 			return dst
 		}
-		if a.num == nil {
-			return append(dst, spillAggModeNone)
-		}
 	}
 	if a.num == nil {
 		return append(dst, spillAggModeNone)

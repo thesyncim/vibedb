@@ -49,14 +49,10 @@ func fileVecTopKHeapify(heap []fileVecTopKEntry, desc bool) {
 }
 
 func orderDirDesc(dir Direction) (desc, ok bool) {
-	switch dir {
-	case Asc, AscNullsFirst:
-		return false, true
-	case Desc, DescNullsLast:
-		return true, true
-	default:
+	if dir > DescNullsLast {
 		return false, false
 	}
+	return dir.descending(), true
 }
 
 func (p *plan) scanFileVecSpan(
@@ -90,25 +86,6 @@ func (p *plan) fileSpanReader0(e *Exec) *fileSpanReader {
 		e.file.spans[0] = r
 	}
 	return r
-}
-
-func opToVecCmp(op Op) (VecCmpOp, bool) {
-	switch op {
-	case Eq:
-		return VecCmpEQ, true
-	case Ne:
-		return VecCmpNE, true
-	case Lt:
-		return VecCmpLT, true
-	case Le:
-		return VecCmpLE, true
-	case Gt:
-		return VecCmpGT, true
-	case Ge:
-		return VecCmpGE, true
-	default:
-		return 0, false
-	}
 }
 
 type fileVecTopKState struct {
@@ -261,7 +238,7 @@ func (p *plan) tryRunFileVecTopK(
 			w.lit.kind != kindNumber || !w.lit.isInt {
 			return Result{}, ExecStats{}, false, nil
 		}
-		if _, ok := opToVecCmp(w.op); !ok {
+		if !isSimpleCmpOp(w.op) {
 			return Result{}, ExecStats{}, false, nil
 		}
 		st.hasFilter = true

@@ -137,12 +137,7 @@ func (p *plan) fastColumnSum(c *fileColumns) (fastColumnSumPlan, bool) {
 		}
 		switch w.kind {
 		case predCmp:
-			if w.lit.kind == kindNumber && w.lit.isInt {
-				switch w.op {
-				case Eq, Ne, Lt, Le, Gt, Ge:
-				default:
-					return fastColumnSumPlan{}, false
-				}
+			if w.lit.kind == kindNumber && w.lit.isInt && isSimpleCmpOp(w.op) {
 				out.hasFilter = true
 				out.filterKind = fastSumFilterInt
 				out.filterCol = c.values[w.col]
@@ -209,6 +204,33 @@ func (p *plan) storeFastSumAccs(part *filePartial, slot *fileSlot, accs []aggAcc
 	part.bytes = int64(len(accs)) * aggAccStructBytes
 }
 
+func (p *plan) applyFastSumBatch(
+	part *filePartial,
+	slot *fileSlot,
+	count int,
+	sums []int64,
+	sumCounts []int64,
+	sumSlotOf func(colIdx int) int,
+	budget *aggregateBudget,
+) error {
+	accs := ensureFastSumAccs(part, slot, len(p.columns))
+	for i, col := range p.columns {
+		switch col.agg {
+		case aggCount:
+			accs[i].count += count
+		case aggSum:
+			si := sumSlotOf(i)
+			if si >= 0 && sumCounts[si] > 0 {
+				if err := accs[i].addInt64Chunk(sums[si], int(sumCounts[si]), budget); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	p.storeFastSumAccs(part, slot, accs)
+	return nil
+}
+
 // tryReduceFastSum reduces a single-row COUNT(*)/SUM(int) batch directly from
 // ColumnBlockInts without spreading ints, boxing scalars, or building a
 // selection vector. It returns false (preserving prior part.accs) whenever any
@@ -265,21 +287,8 @@ func (p *plan) tryReduceFastSum(
 			sums[i] = colSum
 			counts[i] = colCount
 		}
-		accs := ensureFastSumAccs(part, slot, len(p.columns))
-		for i, col := range p.columns {
-			switch col.agg {
-			case aggCount:
-				accs[i].count += rows
-			case aggSum:
-				if counts[i] > 0 {
-					if err := accs[i].addInt64Chunk(sums[i], int(counts[i]), budget); err != nil {
-						return true, err
-					}
-				}
-			}
-		}
-		p.storeFastSumAccs(part, slot, accs)
-		return true, nil
+		err := p.applyFastSumBatch(part, slot, rows, sums[:], counts[:], func(i int) int { return i }, budget)
+		return true, err
 	}
 
 	if fs.filterKind == fastSumFilterDictEq || fs.filterKind == fastSumFilterDictPrefix {
@@ -298,7 +307,6 @@ func (p *plan) tryReduceFastSum(
 			}
 		}
 	}
-	accs := ensureFastSumAccs(part, slot, len(p.columns))
 	fvals := fb.Ints[:rows]
 	target := fs.filterVal
 	op := fs.filterOp
@@ -317,8 +325,7 @@ func (p *plan) tryReduceFastSum(
 	}
 	if !multiSum && sumIdx >= 0 {
 		vb := &blocks[planCols.nums[p.columns[sumIdx].num]]
-		var count int64
-		var sum int64
+		var count, sum int64
 		if vb.Count == 0 {
 			for _, fv := range fvals {
 				if fastColumnSumMatches(op, fv, target) {
@@ -331,29 +338,21 @@ func (p *plan) tryReduceFastSum(
 				if !fastColumnSumMatches(op, fv, target) {
 					continue
 				}
-				v := vvals[r]
-				s := sum + v
-				if ((sum ^ s) & (v ^ s)) < 0 {
+				next, ok := checkedAddInt64(sum, vvals[r])
+				if !ok {
 					return false, nil
 				}
-				sum = s
+				sum = next
 				count++
 			}
 		}
-		for i, col := range p.columns {
-			switch col.agg {
-			case aggCount:
-				accs[i].count += int(count)
-			case aggSum:
-				if vb.Count != 0 && count > 0 {
-					if err := accs[i].addInt64Chunk(sum, int(count), budget); err != nil {
-						return true, err
-					}
-				}
-			}
+		sumArr := [1]int64{sum}
+		cntArr := [1]int64{0}
+		if vb.Count != 0 {
+			cntArr[0] = count
 		}
-		p.storeFastSumAccs(part, slot, accs)
-		return true, nil
+		err := p.applyFastSumBatch(part, slot, int(count), sumArr[:], cntArr[:], func(int) int { return 0 }, budget)
+		return true, err
 	}
 
 	return false, nil
@@ -393,22 +392,14 @@ func (p *plan) tryReduceDictFilterSum(
 	if !ok {
 		return false, nil
 	}
-	accs := ensureFastSumAccs(part, slot, len(p.columns))
-	for i, col := range p.columns {
-		switch col.agg {
-		case aggCount:
-			accs[i].count += int(count)
-		case aggSum:
-			si := colToSum[i]
-			if valBlocks[si].Count != 0 && count > 0 {
-				if err := accs[i].addInt64Chunk(sums[si], int(count), budget); err != nil {
-					return true, err
-				}
-			}
+	var sumCounts [8]int64
+	for si := range numSums {
+		if valBlocks[si].Count != 0 {
+			sumCounts[si] = count
 		}
 	}
-	p.storeFastSumAccs(part, slot, accs)
-	return true, nil
+	err := p.applyFastSumBatch(part, slot, int(count), sums[:numSums], sumCounts[:numSums], func(i int) int { return colToSum[i] }, budget)
+	return true, err
 }
 
 type fastIntGroupSlot struct {
@@ -648,8 +639,8 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 				entry := &groups[s.group]
 				entry.count++
 				if hasVals {
-					sum := entry.sum + v
-					if ((entry.sum ^ sum) & (v ^ sum)) < 0 {
+					sum, ok := checkedAddInt64(entry.sum, v)
+					if !ok {
 						g.groups = groups
 						g.declined = true
 						return tableaccess.ErrStop

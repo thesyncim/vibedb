@@ -38,9 +38,26 @@ type topKPredNode struct {
 	flatStr  bool // true when flatVal is an unescaped string body (without quotes)
 }
 
-func skipTopKJSONWS(raw []byte, i int) int { return rawSkipSpace(raw, i) }
-
-func skipTopKJSONValue(raw []byte, i int) (int, bool) { return rawSkipValue(raw, i) }
+// scanUnescapedJSONString scans a quoted JSON string starting at raw[i] == '"'
+// with no escapes or control characters, returning its unquoted body and next index.
+func scanUnescapedJSONString(raw []byte, i int) (string, int, bool) {
+	n := len(raw)
+	if i >= n || raw[i] != '"' {
+		return "", 0, false
+	}
+	i++
+	start := i
+	for i < n && raw[i] != '"' {
+		if raw[i] == '\\' || raw[i] < 0x20 {
+			return "", 0, false
+		}
+		i++
+	}
+	if i >= n {
+		return "", 0, false
+	}
+	return byteview.String(raw[start:i]), i + 1, true
+}
 
 // extractTopKFlatSinglePair detects a flat JSON object needle with exactly one
 // member whose key is an unescaped string and whose value is either an
@@ -48,80 +65,45 @@ func skipTopKJSONValue(raw []byte, i int) (int, bool) { return rawSkipValue(raw,
 func extractTopKFlatSinglePair(needle vibejson.Index) (key, val string, isStr, ok bool) {
 	raw := needle.Root().Raw().Bytes()
 	n := len(raw)
-	i := skipTopKJSONWS(raw, 0)
+	i := rawSkipSpace(raw, 0)
 	if i >= n || raw[i] != '{' {
 		return "", "", false, false
 	}
-	i = skipTopKJSONWS(raw, i+1)
-	if i >= n || raw[i] != '"' {
+	key, i, ok = scanUnescapedJSONString(raw, rawSkipSpace(raw, i+1))
+	if !ok {
 		return "", "", false, false
 	}
-	i++
-	kStart := i
-	for i < n && raw[i] != '"' {
-		if raw[i] == '\\' || raw[i] < 0x20 {
-			return "", "", false, false
-		}
-		i++
-	}
-	if i >= n {
-		return "", "", false, false
-	}
-	key = byteview.String(raw[kStart:i])
-	i = skipTopKJSONWS(raw, i+1)
+	i = rawSkipSpace(raw, i)
 	if i >= n || raw[i] != ':' {
 		return "", "", false, false
 	}
-	i = skipTopKJSONWS(raw, i+1)
+	i = rawSkipSpace(raw, i+1)
 	if i >= n {
 		return "", "", false, false
 	}
 	switch raw[i] {
 	case '"':
-		i++
-		vStart := i
-		for i < n && raw[i] != '"' {
-			if raw[i] == '\\' || raw[i] < 0x20 {
-				return "", "", false, false
-			}
-			i++
-		}
-		if i >= n {
+		val, i, ok = scanUnescapedJSONString(raw, i)
+		if !ok {
 			return "", "", false, false
 		}
-		val = byteview.String(raw[vStart:i])
 		isStr = true
-		i++
-	case 't':
-		if i+4 <= n && string(raw[i:i+4]) == "true" {
-			val = "true"
-			i += 4
-		} else {
+	case 't', 'f', 'n':
+		lit := "null"
+		if raw[i] == 't' {
+			lit = "true"
+		} else if raw[i] == 'f' {
+			lit = "false"
+		}
+		if i+len(lit) > n || string(raw[i:i+len(lit)]) != lit {
 			return "", "", false, false
 		}
-	case 'f':
-		if i+5 <= n && string(raw[i:i+5]) == "false" {
-			val = "false"
-			i += 5
-		} else {
-			return "", "", false, false
-		}
-	case 'n':
-		if i+4 <= n && string(raw[i:i+4]) == "null" {
-			val = "null"
-			i += 4
-		} else {
-			return "", "", false, false
-		}
+		val, i = lit, i+len(lit)
 	default:
 		return "", "", false, false
 	}
-	i = skipTopKJSONWS(raw, i)
-	if i >= n || raw[i] != '}' {
-		return "", "", false, false
-	}
-	i = skipTopKJSONWS(raw, i+1)
-	if i != n {
+	i = rawSkipSpace(raw, i)
+	if i >= n || raw[i] != '}' || rawSkipSpace(raw, i+1) != n {
 		return "", "", false, false
 	}
 	return key, val, isStr, true
@@ -133,44 +115,33 @@ func extractTopKFlatSinglePair(needle vibejson.Index) (key, val string, isStr, o
 // back to the full vibejson containment path.
 func matchTopKFlatSinglePair(raw []byte, key, val string, isStr bool) (matched, ok bool) {
 	n := len(raw)
-	i := skipTopKJSONWS(raw, 0)
+	i := rawSkipSpace(raw, 0)
 	if i >= n || raw[i] != '{' {
 		return false, false
 	}
 	i++
 	seen := false
 	for {
-		i = skipTopKJSONWS(raw, i)
+		i = rawSkipSpace(raw, i)
 		if i >= n {
 			return false, false
 		}
 		if raw[i] == '}' {
 			return matched, true
 		}
-		if raw[i] != '"' {
+		k, next, kok := scanUnescapedJSONString(raw, i)
+		if !kok {
 			return false, false
 		}
-		i++
-		kStart := i
-		for i < n && raw[i] != '"' {
-			if raw[i] == '\\' || raw[i] < 0x20 {
-				return false, false
-			}
-			i++
-		}
-		if i >= n {
-			return false, false
-		}
-		keyMatch := byteview.String(raw[kStart:i]) == key
-		i = skipTopKJSONWS(raw, i+1)
+		i = rawSkipSpace(raw, next)
 		if i >= n || raw[i] != ':' {
 			return false, false
 		}
-		i = skipTopKJSONWS(raw, i+1)
+		i = rawSkipSpace(raw, i+1)
 		if i >= n {
 			return false, false
 		}
-		if keyMatch {
+		if k == key {
 			if seen {
 				return false, false
 			}
@@ -179,19 +150,12 @@ func matchTopKFlatSinglePair(raw []byte, key, val string, isStr bool) (matched, 
 				if raw[i] != '"' {
 					return false, true
 				}
-				i++
-				vStart := i
-				for i < n && raw[i] != '"' {
-					if raw[i] == '\\' || raw[i] < 0x20 {
-						return false, false
-					}
-					i++
-				}
-				if i >= n {
+				var v string
+				v, i, ok = scanUnescapedJSONString(raw, i)
+				if !ok {
 					return false, false
 				}
-				matched = byteview.String(raw[vStart:i]) == val
-				i++
+				matched = v == val
 			} else if raw[i] == 't' || raw[i] == 'f' || raw[i] == 'n' {
 				vStart := i
 				for i < n && raw[i] >= 'a' && raw[i] <= 'z' {
@@ -200,20 +164,18 @@ func matchTopKFlatSinglePair(raw []byte, key, val string, isStr bool) (matched, 
 				matched = byteview.String(raw[vStart:i]) == val
 			} else {
 				var vok bool
-				i, vok = skipTopKJSONValue(raw, i)
-				if !vok {
+				if i, vok = rawSkipValue(raw, i); !vok {
 					return false, false
 				}
 				matched = false
 			}
 		} else {
 			var vok bool
-			i, vok = skipTopKJSONValue(raw, i)
-			if !vok {
+			if i, vok = rawSkipValue(raw, i); !vok {
 				return false, false
 			}
 		}
-		i = skipTopKJSONWS(raw, i)
+		i = rawSkipSpace(raw, i)
 		if i >= n {
 			return false, false
 		}
@@ -221,10 +183,7 @@ func matchTopKFlatSinglePair(raw []byte, key, val string, isStr bool) (matched, 
 			i++
 			continue
 		}
-		if raw[i] == '}' {
-			return matched, true
-		}
-		return false, false
+		return matched, raw[i] == '}'
 	}
 }
 
@@ -598,16 +557,7 @@ func (s *fileSmallScan) materializeOrderedTopKResult(p *plan, e *Exec, directRes
 	// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
 	for i := range s.topKOutSpans {
 		sp := s.topKOutSpans[i]
-		raw := s.topKOutText[sp.start:sp.end:sp.end]
-		if sp.isStr {
-			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
-				kind: kindString,
-				sval: byteview.String(raw[1 : len(raw)-1]),
-				raw:  raw,
-			}
-		} else {
-			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
-		}
+		s.topKOutCells[sp.row*s.topKOutCols+sp.col] = resolveMaskSpanScalar(sp, s.topKOutText, &s.work.text)
 	}
 	numCols := s.topKOutCols
 	for row := range outRows {
@@ -623,24 +573,30 @@ func (s *fileSmallScan) materializeOrderedTopKResult(p *plan, e *Exec, directRes
 	return nil
 }
 
-func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+func (s *fileSmallScan) acceptOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (int, bool, error) {
 	if err := s.work.cancel.err(); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if s.span != nil && !s.span.kept(key) {
-		return false, nil
+		return 0, false, nil
 	}
-	p := s.p
-	if !s.evalOrderedTopKRow(p, vals) {
-		return false, s.work.eval.firstError()
+	if !s.evalOrderedTopKRow(s.p, vals) {
+		return 0, false, s.work.eval.firstError()
 	}
 	if err := s.work.eval.firstError(); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	row := s.topKOutRows
 	s.topKOutRows++
-	numCols := s.topKOutCols
-	res := &s.e.Result
+	return row, true, nil
+}
+
+func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+	row, accepted, err := s.acceptOrderedTopKRow(key, vals)
+	if !accepted || err != nil {
+		return false, err
+	}
+	p, numCols, res := s.p, s.topKOutCols, &s.e.Result
 	// VisitIndexPrefixOrderedTopK may probe one extra tie row (res.Matched > need)
 	// before returning Supported=false; skip writing past the pre-allocated limit.
 	if numCols == 0 || row >= len(res.Columns[0].Cells) {
@@ -677,8 +633,7 @@ func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.Compac
 				}
 			case storeio.CompactPointRaw:
 				raw := res.fileData.appendBytes(cv.Raw)
-				sc := classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
-				cell = cellFromScalar(sc)
+				cell = cellFromScalar(classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text))
 				if err := res.admitResultCell(cell); err != nil {
 					return false, err
 				}
@@ -686,11 +641,7 @@ func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.Compac
 			case storeio.CompactPointNull:
 				cell = Cell{kind: TypeNull, raw: nullBytes}
 			case storeio.CompactPointBool:
-				if cv.BoolVal {
-					cell = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-				} else {
-					cell = Cell{kind: TypeBool, raw: falseBytes}
-				}
+				cell = cellFromScalar(compactPointBoolScalar(cv.BoolVal))
 			}
 		}
 		res.Columns[col].Cells[row] = cell

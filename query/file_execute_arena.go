@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -131,24 +132,28 @@ func (a *fileArena) rewind() {
 	a.used = 0
 }
 
+func ensureArenaCap[T any](buf []T, used, n int, label string) ([]T, int, error) {
+	if n < 0 || used > math.MaxInt-n {
+		return nil, 0, fmt.Errorf("query: durable result %s overflows int", label)
+	}
+	nextUsed := used + n
+	if cap(buf)-len(buf) < n {
+		buf = make([]T, 0, growCap(cap(buf), nextUsed))
+	}
+	return buf, nextUsed, nil
+}
+
 // takeBytes reserves exactly n bytes and returns them as an empty slice capped
 // at n, so appends into it land in the arena and cannot be seen past their
 // reservation. The exact capping is what lets one reservation serve a whole row:
 // see ownScalarInto for why the storage a row is packed into must never move
 // while the row is being packed.
 func (a *fileArena) takeBytes(n int) ([]byte, error) {
-	if n < 0 || a.used > int(^uint(0)>>1)-n {
-		return nil, fmt.Errorf("query: durable result arena byte size overflows int")
+	buf, nextUsed, err := ensureArenaCap(a.bytes, a.used, n, "arena byte size")
+	if err != nil {
+		return nil, err
 	}
-	nextUsed := a.used + n
-	nextCapacity := cap(a.bytes)
-	if cap(a.bytes)-len(a.bytes) < n {
-		nextCapacity = growCap(cap(a.bytes), nextUsed)
-	}
-	a.used = nextUsed
-	if cap(a.bytes)-len(a.bytes) < n {
-		a.bytes = make([]byte, 0, nextCapacity)
-	}
+	a.bytes, a.used = buf, nextUsed
 	at := len(a.bytes)
 	a.bytes = a.bytes[:at+n]
 	return a.bytes[at : at : at+n], nil
@@ -158,17 +163,11 @@ func (a *fileArena) takeBytes(n int) ([]byte, error) {
 // span. It lets a batch reserve once before any returned row can pin the
 // current array; takeHeads remains the per-row partitioning operation.
 func (a *fileArena) reserveHeads(n int) error {
-	if n < 0 || len(a.heads) > int(^uint(0)>>1)-n {
-		return fmt.Errorf("query: durable result scalar arena overflows int")
+	buf, _, err := ensureArenaCap(a.heads, len(a.heads), n, "scalar arena")
+	if err != nil {
+		return err
 	}
-	required := len(a.heads) + n
-	nextCapacity := cap(a.heads)
-	if cap(a.heads)-len(a.heads) < n {
-		nextCapacity = growCap(cap(a.heads), required)
-	}
-	if cap(a.heads)-len(a.heads) < n {
-		a.heads = make([]scalar, 0, nextCapacity)
-	}
+	a.heads = buf
 	return nil
 }
 
@@ -187,17 +186,11 @@ func (a *fileArena) takeHeads(n int) ([]scalar, error) {
 // are not, because an accumulator is folded into rather than assigned, so a
 // previous batch's tallies would be counted as this one's.
 func (a *fileArena) takeAccs(n int) ([]aggAcc, error) {
-	if n < 0 || len(a.accs) > int(^uint(0)>>1)-n {
-		return nil, fmt.Errorf("query: durable result aggregate arena overflows int")
+	buf, _, err := ensureArenaCap(a.accs, len(a.accs), n, "aggregate arena")
+	if err != nil {
+		return nil, err
 	}
-	required := len(a.accs) + n
-	nextCapacity := cap(a.accs)
-	if cap(a.accs)-len(a.accs) < n {
-		nextCapacity = growCap(cap(a.accs), required)
-	}
-	if cap(a.accs)-len(a.accs) < n {
-		a.accs = make([]aggAcc, 0, nextCapacity)
-	}
+	a.accs = buf
 	at := len(a.accs)
 	a.accs = a.accs[:at+n]
 	out := a.accs[at : at+n : at+n]
@@ -287,6 +280,23 @@ func (a *fileArena) ownScalars(
 	return out, int64(n)*scalarStructBytes + int64(need), nil
 }
 
+func scalarsOwnBytes(src []scalar) int {
+	n := 0
+	for _, s := range src {
+		n += scalarOwnBytes(s)
+	}
+	return n
+}
+
+func packScalarsInto(arena []byte, dst, src []scalar) ([]byte, []scalar) {
+	for _, s := range src {
+		var d scalar
+		arena, d = ownScalarInto(arena, s)
+		dst = append(dst, d)
+	}
+	return arena, dst
+}
+
 // repackRow re-detaches a surviving row into a, so that the storage a worker
 // packed it into can be abandoned. It is ownScalars applied to an already
 // detached row rather than to a batch column, and it holds the same invariant:
@@ -297,13 +307,7 @@ func (a *fileArena) repackRow(r fileRow) (fileRow, error) {
 	if n == 0 {
 		return r, nil
 	}
-	need := 0
-	for _, s := range r.values {
-		need += scalarOwnBytes(s)
-	}
-	for _, s := range r.order {
-		need += scalarOwnBytes(s)
-	}
+	need := scalarsOwnBytes(r.values) + scalarsOwnBytes(r.order)
 	arena, err := a.takeBytes(max(need, 1))
 	if err != nil {
 		return fileRow{}, err
@@ -312,17 +316,8 @@ func (a *fileArena) repackRow(r fileRow) (fileRow, error) {
 	if err != nil {
 		return fileRow{}, err
 	}
-	out = out[:0]
-	for _, s := range r.values {
-		var d scalar
-		arena, d = ownScalarInto(arena, s)
-		out = append(out, d)
-	}
-	for _, s := range r.order {
-		var d scalar
-		arena, d = ownScalarInto(arena, s)
-		out = append(out, d)
-	}
+	arena, out = packScalarsInto(arena, out[:0], r.values)
+	_, out = packScalarsInto(arena, out, r.order)
 	values := len(r.values)
 	return fileRow{
 		values:  out[:values:values],
@@ -548,46 +543,22 @@ func (p *plan) compareFileRows(a, b fileRow) int {
 	return compareFileOrdinal(a, b)
 }
 
-func compareFileOrdinal(a, b fileRow) int {
-	switch {
-	case a.ordinal < b.ordinal:
-		return -1
-	case a.ordinal > b.ordinal:
-		return 1
-	default:
-		return 0
-	}
-}
+func compareFileOrdinal(a, b fileRow) int { return cmp.Compare(a.ordinal, b.ordinal) }
 
 func (p *plan) compareFileGroups(a, b fileGroup) int {
 	for _, o := range p.order {
-		c := compareOrderedScalarSemantic(o.sem, a.scalars[o.slot], b.scalars[o.slot], o.dir)
-		if c != 0 {
+		if c := compareOrderedScalarSemantic(o.sem, a.scalars[o.slot], b.scalars[o.slot], o.dir); c != 0 {
 			return c
 		}
 	}
-	switch {
-	case a.first < b.first:
-		return -1
-	case a.first > b.first:
-		return 1
-	default:
-		return 0
-	}
+	return cmp.Compare(a.first, b.first)
 }
 
 func (p *plan) compareResultGroups(a, b fileGroup) int {
 	if len(p.order) != 0 {
 		return p.compareFileGroups(a, b)
 	}
-	switch {
-	case a.first < b.first:
-		return -1
-	case a.first > b.first:
-		return 1
-	default:
-		return 0
-	}
+	return cmp.Compare(a.first, b.first)
 }
 
 func (p *plan) resultLimit() int {
