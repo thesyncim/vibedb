@@ -3,10 +3,76 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibeexpr/pginput"
 )
+
+// appendTextDataRowsRef encodes cols as PostgreSQL text DataRow messages
+// (formatCode=0) using strconv/hex for direct benchmark comparison against
+// BlitBinaryDataRowsInto.
+func appendTextDataRowsRef(dst []byte, cols []BlitColumn, nRows int) ([]byte, error) {
+	width := len(cols)
+	var uuidHex [36]byte
+	uuidHex[8], uuidHex[13], uuidHex[18], uuidHex[23] = '-', '-', '-', '-'
+	for r := range nRows {
+		start := len(dst)
+		dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+		for c := range cols {
+			col := &cols[c]
+			if isNullAt(col.Nulls, r) {
+				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				continue
+			}
+			at := len(dst)
+			dst = append(dst, 0, 0, 0, 0)
+			switch col.Kind {
+			case BlitInt32:
+				var v int32
+				if col.Raw != nil {
+					v = int32(binary.LittleEndian.Uint32(col.Raw[r*4:]))
+				} else {
+					v = col.Int32[r]
+				}
+				dst = strconv.AppendInt(dst, int64(v), 10)
+			case BlitInt64:
+				var v int64
+				if col.Raw != nil {
+					v = int64(binary.LittleEndian.Uint64(col.Raw[r*8:]))
+				} else {
+					v = col.Int64[r]
+				}
+				dst = strconv.AppendInt(dst, v, 10)
+			case BlitFloat64:
+				var v float64
+				if col.Raw != nil {
+					v = math.Float64frombits(binary.LittleEndian.Uint64(col.Raw[r*8:]))
+				} else {
+					v = col.Float64[r]
+				}
+				dst = pginput.AppendFloat8(dst, v)
+			case BlitUUID:
+				u := col.UUIDData[r*16 : r*16+16]
+				hex.Encode(uuidHex[0:8], u[0:4])
+				hex.Encode(uuidHex[9:13], u[4:6])
+				hex.Encode(uuidHex[14:18], u[6:8])
+				hex.Encode(uuidHex[19:23], u[8:10])
+				hex.Encode(uuidHex[24:36], u[10:16])
+				dst = append(dst, uuidHex[:]...)
+			case BlitText:
+				lo, hi := col.TextOffsets[r], col.TextOffsets[r+1]
+				dst = append(dst, col.TextData[lo:hi]...)
+			}
+			binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
+		}
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+	}
+	return dst, nil
+}
 
 func buildBlitTestDataset(n int, withNulls bool) ([]BlitColumn, []BlitColumn) {
 	i32 := make([]int32, n)
