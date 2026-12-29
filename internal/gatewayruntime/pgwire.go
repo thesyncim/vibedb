@@ -11,9 +11,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/pgdump"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/pgdump"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

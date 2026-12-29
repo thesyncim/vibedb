@@ -8,6 +8,7 @@ require (
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
+	github.com/thesyncim/vibedb-ext v0.5.0
 	github.com/thesyncim/vibejson v0.11.1
 	github.com/thesyncim/vibekit v0.5.0
 	go.etcd.io/bbolt v1.5.0
@@ -51,7 +52,6 @@ require (
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/thesyncim/vibecodec v0.6.0 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
-	github.com/thesyncim/vibedb-ext v0.4.0 // indirect
 	github.com/thesyncim/vibeexpr v0.3.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibemem v0.2.0 // indirect

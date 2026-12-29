@@ -11,6 +11,13 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
+const (
+	// maxParamsPerInsert caps parameter count per prepared multi-row INSERT.
+	maxParamsPerInsert = 16384
+	// maxRetainedLineBytes caps scratch buffer retention across COPY blocks.
+	maxRetainedLineBytes = 4 << 20
+)
+
 // copyStreamError marks a COPY failure of the input stream itself: a read
 // error or a missing terminator. The block cannot be skipped, so the import
 // stops there even under WithContinueOnError.
