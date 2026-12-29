@@ -332,3 +332,41 @@ func (j *statementRelationJoin) ensureINLJ() *relationJoinINLJState {
 	}
 	return j.inlj
 }
+
+func (j *statementRelationJoin) resetINLJFilters(owner *Statement) *relationJoinINLJState {
+	st := j.ensureINLJ()
+	clear(st.operandFiltered)
+	clear(st.stageFiltered)
+	if !st.extraPrepared {
+		if !st.configured {
+			j.prepareOperandFilters(owner)
+		}
+		j.attachStageExtraWhere(owner)
+	}
+	return st
+}
+
+func (j *statementRelationJoin) stageAndOperand(i int) (*relationJoinStage, int) {
+	if j.execPlan != nil && i < len(j.execPlan.stages) {
+		return &j.execPlan.stages[i], j.execPlan.rightOperand[i]
+	}
+	return &j.stages[i], i + 1
+}
+
+func copyDecimalKeyText(val scalar, dst *[64]byte, allowAlloc bool) (scalar, bool) {
+	if val.kind != kindNumber || val.isInt || len(val.num) == 0 {
+		return val, true
+	}
+	if len(val.num) <= len(dst) {
+		n := copy(dst[:], val.num)
+		val.num = dst[:n]
+		return val, true
+	}
+	if !allowAlloc {
+		return val, false
+	}
+	cp := make([]byte, len(val.num))
+	copy(cp, val.num)
+	val.num = cp
+	return val, true
+}

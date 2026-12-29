@@ -35,6 +35,48 @@ func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64)
 	archsimd.ClearAVXUpperBits()
 }
 
+func probeAVX2Bloom8(
+	blocks []joinBloomBlock,
+	mask uint32,
+	hashes []uint64,
+	one, zero archsimd.Uint32x8,
+	salts *[8]archsimd.Uint32x8,
+) uint8 {
+	var ptrs [8]*joinBloomBlock
+	var lowArr, wArr [8]uint32
+	for k := range 8 {
+		h := hashes[k]
+		ptrs[k] = &blocks[uint32(h>>32)&mask]
+		lowArr[k] = uint32(h)
+	}
+	low := archsimd.LoadUint32x8Array(&lowArr)
+	for k := range 8 {
+		wArr[k] = ptrs[k][0]
+	}
+	bit := one.ShiftLeft(low.Mul(salts[0]).ShiftAllRight(27))
+	active := archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero)
+	if active.ToBits() == 0 {
+		return 0
+	}
+	for lane := 1; lane < 8; lane++ {
+		for k := range 8 {
+			wArr[k] = ptrs[k][lane]
+		}
+		bit = one.ShiftLeft(low.Mul(salts[lane]).ShiftAllRight(27))
+		active = active.And(archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero))
+		if active.ToBits() == 0 {
+			return 0
+		}
+	}
+	return active.ToBits()
+}
+
+func loadAVX2BloomSalts(salts *[8]archsimd.Uint32x8) {
+	for lane := range 8 {
+		salts[lane] = archsimd.BroadcastUint32x8(joinBloomSalt[lane])
+	}
+}
+
 // joinBloomTestBatch probes eight keys at a time in AVX2 lanes with a
 // single-instruction VMOVMSKPS early exit as soon as all eight lanes miss.
 func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
@@ -46,43 +88,16 @@ func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, a
 	one := archsimd.BroadcastUint32x8(1)
 	var zero archsimd.Uint32x8
 	var salts [8]archsimd.Uint32x8
-	for lane := range 8 {
-		salts[lane] = archsimd.BroadcastUint32x8(joinBloomSalt[lane])
-	}
-	var ptrs [8]*joinBloomBlock
-	var lowArr, wArr [8]uint32
+	loadAVX2BloomSalts(&salts)
 	i := 0
 	for ; i+8 <= n; i += 8 {
-		for k := range 8 {
-			h := hashes[i+k]
-			ptrs[k] = &blocks[uint32(h>>32)&mask]
-			lowArr[k] = uint32(h)
-		}
-		low := archsimd.LoadUint32x8Array(&lowArr)
-		for k := range 8 {
-			wArr[k] = ptrs[k][0]
-		}
-		bit := one.ShiftLeft(low.Mul(salts[0]).ShiftAllRight(27))
-		active := archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero)
-		if active.ToBits() == 0 {
-			for k := range 8 {
-				admitted[i+k] = false
-			}
+		m := probeAVX2Bloom8(blocks, mask, hashes[i:i+8], one, zero, &salts)
+		if m == 0 {
+			clear(admitted[i : i+8])
 			continue
 		}
-		for lane := 1; lane < 8; lane++ {
-			for k := range 8 {
-				wArr[k] = ptrs[k][lane]
-			}
-			bit = one.ShiftLeft(low.Mul(salts[lane]).ShiftAllRight(27))
-			active = active.And(archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero))
-			if active.ToBits() == 0 {
-				break
-			}
-		}
-		bits := active.ToBits()
 		for k := range 8 {
-			ok := bits&(uint8(1)<<uint(k)) != 0
+			ok := m&(uint8(1)<<uint(k)) != 0
 			admitted[i+k] = ok
 			if ok {
 				hits++
@@ -107,38 +122,10 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 	one := archsimd.BroadcastUint32x8(1)
 	var zero archsimd.Uint32x8
 	var salts [8]archsimd.Uint32x8
-	for lane := range 8 {
-		salts[lane] = archsimd.BroadcastUint32x8(joinBloomSalt[lane])
-	}
-	var ptrs [8]*joinBloomBlock
-	var lowArr, wArr [8]uint32
+	loadAVX2BloomSalts(&salts)
 	i := 0
 	for ; i+8 <= n; i += 8 {
-		for k := range 8 {
-			h := hashes[i+k]
-			ptrs[k] = &blocks[uint32(h>>32)&mask]
-			lowArr[k] = uint32(h)
-		}
-		low := archsimd.LoadUint32x8Array(&lowArr)
-		for k := range 8 {
-			wArr[k] = ptrs[k][0]
-		}
-		bit := one.ShiftLeft(low.Mul(salts[0]).ShiftAllRight(27))
-		active := archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero)
-		if active.ToBits() == 0 {
-			continue
-		}
-		for lane := 1; lane < 8; lane++ {
-			for k := range 8 {
-				wArr[k] = ptrs[k][lane]
-			}
-			bit = one.ShiftLeft(low.Mul(salts[lane]).ShiftAllRight(27))
-			active = active.And(archsimd.LoadUint32x8Array(&wArr).And(bit).NotEqual(zero))
-			if active.ToBits() == 0 {
-				break
-			}
-		}
-		m := active.ToBits()
+		m := probeAVX2Bloom8(blocks, mask, hashes[i:i+8], one, zero, &salts)
 		for m != 0 {
 			k := bits.TrailingZeros8(m)
 			dst[hits] = uint32(i + k)

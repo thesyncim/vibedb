@@ -199,16 +199,7 @@ func (j *statementRelationJoin) resolveStageConstKeys(match inljIndexMatch, args
 		if !known || val.kind == kindNull {
 			return true, nil
 		}
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) <= len(st.stageConstText[c]) {
-				n := copy(st.stageConstText[c][:], val.num)
-				val.num = st.stageConstText[c][:n]
-			} else {
-				cp := make([]byte, len(val.num))
-				copy(cp, val.num)
-				val.num = cp
-			}
-		}
+		val, _ = copyDecimalKeyText(val, &st.stageConstText[c], true)
 		st.stageConstKeys[c] = scalarToJoinKeyValue(val)
 	}
 	return false, nil
@@ -402,6 +393,12 @@ func (j *statementRelationJoin) runStageINLJ(
 		return 0, 0, 0, nil
 	}
 
+	fail := func(e error) (int64, int, uint64, error) {
+		out.reset()
+		frame.intermediate.release(charge)
+		return 0, 0, probes, e
+	}
+
 	st := j.inlj
 	if !rightFlipped {
 		constNull, cErr := j.resolveStageConstKeys(match, args)
@@ -418,18 +415,14 @@ func (j *statementRelationJoin) runStageINLJ(
 			if stage.ref.Join == sqlast.JoinLeft {
 				for orow := 0; orow < outer.rows; orow++ {
 					if err := cancel.checkpoint(orow); err != nil {
-						out.reset()
-						frame.intermediate.release(charge)
-						return 0, 0, 0, err
+						return fail(err)
 					}
 					nextPairs, emitErr := j.emitStageINLJPair(
 						stage, op, outer, out, orow, nil, false, rightFlipped, hasUsing,
 						pairs, pairLimit, rowCellBytes, &charge, cancel, frame,
 					)
 					if emitErr != nil {
-						out.reset()
-						frame.intermediate.release(charge)
-						return 0, 0, 0, emitErr
+						return fail(emitErr)
 					}
 					pairs = nextPairs
 					if earlyStopLimit >= 0 && pairs >= earlyStopLimit {
@@ -463,11 +456,6 @@ func (j *statementRelationJoin) runStageINLJ(
 		}
 		pairs = nextPairs
 		return nil
-	}
-	fail := func(e error) (int64, int, uint64, error) {
-		out.reset()
-		frame.intermediate.release(charge)
-		return 0, 0, probes, e
 	}
 
 	outerKeys := j.stageKeyBuf(len(stage.keys))

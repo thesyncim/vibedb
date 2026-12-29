@@ -218,24 +218,31 @@ func (s *Statement) discardRelations() {
 	}
 }
 
+func (d *statementCTE) resetState(frame *statementFrame, clearExec bool) {
+	d.recursiveDefinition.releaseExecution()
+	if frame != nil {
+		d.cleanupChild(frame)
+		frame.intermediate.release(d.activeBytes)
+	} else if clearExec {
+		d.exec.clearBorrowedViews()
+		if d.stmt != nil {
+			d.stmt.discardRelations()
+		}
+	}
+	d.spool.reset()
+	d.activeBytes = 0
+	d.activeFrame = nil
+	d.state = cteIdle
+}
+
 func (c *statementCTEs) releaseExecution(frame *statementFrame) {
 	if c == nil {
 		return
 	}
 	for _, def := range c.defs {
-		if def == nil {
-			continue
+		if def != nil {
+			def.resetState(def.publicationFrame(frame), false)
 		}
-		publicationFrame := def.publicationFrame(frame)
-		def.recursiveDefinition.releaseExecution()
-		def.cleanupChild(publicationFrame)
-		def.spool.reset()
-		if publicationFrame != nil {
-			publicationFrame.intermediate.release(def.activeBytes)
-		}
-		def.activeBytes = 0
-		def.activeFrame = nil
-		def.state = cteIdle
 	}
 }
 
@@ -251,25 +258,10 @@ func (c *statementCTEs) discardExecution() {
 		return
 	}
 	for _, def := range c.defs {
-		if def == nil {
-			continue
+		if def != nil {
+			def.resetState(def.publicationFrame(nil), true)
+			def.runEvaluations = 0
 		}
-		def.recursiveDefinition.releaseExecution()
-		publicationFrame := def.publicationFrame(nil)
-		if publicationFrame != nil {
-			def.cleanupChild(publicationFrame)
-			publicationFrame.intermediate.release(def.activeBytes)
-		} else {
-			def.exec.clearBorrowedViews()
-			if def.stmt != nil {
-				def.stmt.discardRelations()
-			}
-		}
-		def.spool.reset()
-		def.activeBytes = 0
-		def.activeFrame = nil
-		def.state = cteIdle
-		def.runEvaluations = 0
 	}
 }
 
@@ -281,14 +273,8 @@ func (c *statementCTEs) release() {
 		if def == nil {
 			continue
 		}
-		publicationFrame := def.publicationFrame(nil)
-		if publicationFrame != nil {
-			def.recursiveDefinition.releaseExecution()
-			def.cleanupChild(publicationFrame)
-			publicationFrame.intermediate.release(def.activeBytes)
-			def.activeBytes = 0
-			def.activeFrame = nil
-			def.state = cteIdle
+		if publicationFrame := def.publicationFrame(nil); publicationFrame != nil {
+			def.resetState(publicationFrame, false)
 		}
 		if def.recursiveDefinition != nil {
 			def.recursiveDefinition.release()
