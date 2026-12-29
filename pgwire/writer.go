@@ -397,6 +397,16 @@ func (w *writer) parseComplete()      { w.write(frameParseComplete[:]) }
 func (w *writer) bindComplete()       { w.write(pipelineBindComplete[:]) }
 func (w *writer) closeComplete()      { w.write(pipelineCloseComplete[:]) }
 func (w *writer) portalSuspended()    { w.write(framePortalSuspended[:]) }
+
+// Pre-encoded fixed backend messages shared by writer and fused paths.
+var (
+	pipelineBindComplete  = [5]byte{msgBindComplete, 0, 0, 0, 4}
+	pipelineCloseComplete = [5]byte{msgCloseComplete, 0, 0, 0, 4}
+)
+
+func appendReadyForQuery(dst []byte, status byte) []byte {
+	return append(dst, msgReadyForQuery, 0, 0, 0, 5, status)
+}
 func (w *writer) parameterDesc(stmt *prepared) {
 	if stmt.paramDescFrame == nil {
 		buf := make([]byte, 0, 7+4*stmt.wireParams)

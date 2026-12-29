@@ -23,10 +23,6 @@ var (
 	// emptyPipelineParam distinguishes a zero-length non-NULL Bind parameter
 	// (wire length 0) from SQL NULL (wire length -1 -> nil slice) with 0 allocs.
 	emptyPipelineParam [0]byte
-
-	// Pre-encoded fixed backend messages.
-	pipelineBindComplete  = [5]byte{msgBindComplete, 0, 0, 0, 4}
-	pipelineCloseComplete = [5]byte{msgCloseComplete, 0, 0, 0, 4}
 )
 
 const (
@@ -715,10 +711,6 @@ func appendPipelineCommandComplete(dst []byte, tag string) []byte {
 	pos += copy(dst[pos:], tag)
 	dst[pos] = 0
 	return dst
-}
-
-func appendReadyForQuery(dst []byte, status byte) []byte {
-	return append(dst, msgReadyForQuery, 0, 0, 0, 5, status)
 }
 
 func pipelineWriteBatchError(err error) PipelineError {
