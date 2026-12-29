@@ -755,9 +755,7 @@ func releaseUnifiedPrimaryLeafBuilder(b *UnifiedPrimaryLeafBuilder) {
 
 func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	if b.counts.SlotCount() > unifiedBuilderPoolMaxTable || b.counts.ArenaBytes() > unifiedBuilderPoolMaxBytes ||
-		b.dictionaryID.SlotCount() > unifiedBuilderPoolMaxTable || b.dictionaryID.ArenaBytes() > unifiedBuilderPoolMaxBytes ||
-		cap(b.compact.stream.dictionaryTable) > unifiedBuilderPoolMaxTable ||
-		cap(b.compact.stream.dictionaryStamp) > unifiedBuilderPoolMaxTable {
+		b.dictionaryID.SlotCount() > unifiedBuilderPoolMaxTable || b.dictionaryID.ArenaBytes() > unifiedBuilderPoolMaxBytes {
 		return false
 	}
 	if cap(b.heap) > unifiedBuilderPoolMaxBytes ||
@@ -876,23 +874,9 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	u.dictMasks = memlife.ReuseBytes(u.dictMasks, unifiedBuilderPoolMaxBytes)
 	u.dictBuckets = memlife.ReuseCap(u.dictBuckets, unifiedBuilderPoolMaxTable)
 
-	v := &c.vcc
-	v.reset()
-	v.intVals = memlife.ResetSlice(v.intVals[:cap(v.intVals)], unifiedBuilderPoolMaxShapes)
-	v.intFlat = memlife.ReuseCap(v.intFlat, unifiedBuilderPoolMaxSpans)
-	v.dateVals = memlife.ResetSlice(v.dateVals[:cap(v.dateVals)], unifiedBuilderPoolMaxShapes)
-	v.dateFlat = memlife.ReuseCap(v.dateFlat, unifiedBuilderPoolMaxSpans)
-	v.dictIDs = memlife.ResetSlice(v.dictIDs[:cap(v.dictIDs)], unifiedBuilderPoolMaxShapes)
-	v.dictFlat = memlife.ReuseCap(v.dictFlat, unifiedBuilderPoolMaxSpans)
-	v.deltas = memlife.ReuseCap(v.deltas, CompactPrimaryStripeMaxRows)
-	v.fdCounts = memlife.ReuseCap(v.fdCounts, unifiedBuilderPoolMaxTable)
-	v.fdWinner = memlife.ReuseCap(v.fdWinner, unifiedBuilderPoolMaxTable)
-	v.fdBestWinner = memlife.ReuseCap(v.fdBestWinner, unifiedBuilderPoolMaxTable)
-	v.fdBuf = memlife.ReuseBytes(v.fdBuf, unifiedBuilderPoolMaxBytes)
-	v.deltaBuf = memlife.ReuseBytes(v.deltaBuf, unifiedBuilderPoolMaxBytes)
+	c.vcc.reset()
 
 	st := &c.stream
-	clear(st.candidates[:])
 	for i := range st.data {
 		st.data[i] = memlife.ReuseBytes(st.data[i], unifiedBuilderPoolMaxBytes)
 	}
@@ -900,14 +884,8 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 		st.dict[i] = memlife.ResetSlice(st.dict[i][:cap(st.dict[i])], CompactPrimaryStripeMaxRows)
 	}
 	st.dictRowIDs = memlife.ReuseCap(st.dictRowIDs, CompactPrimaryStripeMaxRows)
-	st.dictOrder = memlife.ReuseCap(st.dictOrder, CompactPrimaryStripeMaxRows)
-	st.dictRemap = memlife.ReuseCap(st.dictRemap, CompactPrimaryStripeMaxRows)
-	for i := range st.alphabet {
-		st.alphabet[i] = memlife.ReuseBytes(st.alphabet[i], unifiedBuilderPoolMaxBytes)
-	}
 	st.integers = memlife.ReuseCap(st.integers, CompactPrimaryStripeMaxRows)
 	st.dates = memlife.ReuseCap(st.dates, CompactPrimaryStripeMaxRows)
-	st.parsed = memlife.ReuseCap(st.parsed, CompactPrimaryStripeMaxRows)
 	st.noStructural = false
 	st.skipFSST = false
 	st.skipHighCardDict = false
@@ -916,7 +894,6 @@ func (b *UnifiedPrimaryLeafBuilder) resetForPool() bool {
 	st.structuralBuf = memlife.ReuseBytes(st.structuralBuf, unifiedBuilderPoolMaxBytes)
 	st.structuralRows = memlife.ResetSlice(st.structuralRows[:cap(st.structuralRows)], CompactPrimaryStripeMaxRows)
 	st.tableDict = nil
-	st.tableDictScratch = nil
 
 	m := &b.merge
 	m.records = memlife.ResetSlice(m.records[:cap(m.records)], CompactPrimaryStripeMaxRows)

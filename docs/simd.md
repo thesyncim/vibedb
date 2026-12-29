@@ -204,7 +204,7 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 
 | Area | Source |
 | --- | --- |
-| Packed pages | [Codecs](../internal/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go` and [filter dispatch](../internal/storeio/primary_graph_unified_filter.go) |
+| Packed pages | [Codecs](../internal/storeio/compact_stream_alias.go) (`vibecodec/compactstream`) and [filter dispatch](../internal/storeio/primary_graph_unified_filter.go) |
 | Checksums and padding | [NEON CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_arm64.go), [AVX CRC32C](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum_simd_amd64.go), [zerospan](../internal/storeio/zerospan/) |
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |

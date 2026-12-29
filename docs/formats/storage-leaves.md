@@ -281,7 +281,7 @@ Immediately following the 40-byte header:
 5. Packed row shape codes (`shapeCodeBytes` B) and 64-row restart rank table (`rankBytes` B).
 6. Shape template/stream data (`shapeBytes` B), summary section (`summaryBytes` B), and optional stamp section.
 
-### Scalar stream kinds (`compact_stream_codec.go`)
+### Scalar stream kinds (`compact_stream_alias.go`)
 
 Every column stream starts with a 12-byte header: `kind: u8`, `width: u8`,
 `dictCount: u16`, `count: u32`, `dictBytes: u16`, `dataBytes: u16`. Restart
@@ -754,7 +754,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 - **`VCS1` compact document leaves & `VTD1`:**
   [`compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go) (`CompactPrimaryStripeView`, `OpenCompactPrimaryStripeWithDict`),
   [`compact_primary_stripe_encode.go`](../../internal/storeio/compact_primary_stripe_encode.go),
-  [`compact_stream_codec.go`](../../internal/storeio/compact_stream_codec.go),
+  [`compact_stream_alias.go`](../../internal/storeio/compact_stream_alias.go),
   [`unified_canonical_form.go`](../../internal/storeio/unified_canonical_form.go) (`AppendCanonicalIndexed`, `CanonicalSpanIndex`),
   [`table_dict.go`](../../internal/storeio/table_dict.go) (`TableDict`).
 - **`VCSB` typed columnar leaves & `columnbatch`:**

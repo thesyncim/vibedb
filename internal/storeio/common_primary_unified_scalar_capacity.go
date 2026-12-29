@@ -78,12 +78,8 @@ func (s *compactStreamScratch) capacityBytes() uint64 {
 	for index := range s.data {
 		bytes += uint64(cap(s.data[index]))
 		bytes += uint64(cap(s.dict[index])) * uint64(unsafe.Sizeof([]byte{}))
-		bytes += uint64(cap(s.alphabet[index]))
 	}
 	bytes += uint64(cap(s.integers)) * uint64(unsafe.Sizeof(int64(0)))
 	bytes += uint64(cap(s.dates)) * uint64(unsafe.Sizeof(int32(0)))
-	bytes += uint64(cap(s.parsed)) * uint64(unsafe.Sizeof(uint64(0)))
-	bytes += uint64(cap(s.dictionaryTable)) * uint64(unsafe.Sizeof(uint32(0)))
-	bytes += uint64(cap(s.dictionaryStamp)) * uint64(unsafe.Sizeof(uint32(0)))
 	return bytes
 }
