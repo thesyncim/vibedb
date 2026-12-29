@@ -234,34 +234,7 @@ func (r *raft) needStorageAppendRespMsg(rd Ready) bool {
 // state, and apply a snapshot. The message also carries a set of responses
 // that should be delivered after the rest of the message is processed. Used
 // with AsyncStorageWrites.
-func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
-	needResp := r.needStorageAppendRespMsg(rd)
-	afterLen := len(r.msgsAfterAppend)
-	r.msgsAfterAppendDetached = false
-	if !needResp && afterLen == 0 {
-		s := new(msgSlab)
-		s.from = r.id
-		s.msg = pb.Message{
-			Type:    &ptrMsgStorageAppend,
-			To:      &ptrLocalAppend,
-			From:    &s.from,
-			Entries: rd.Entries,
-		}
-		if !IsEmptyHardState(rd.HardState) {
-			s.term = rd.GetTerm()
-			s.vote = rd.GetVote()
-			s.commit = rd.GetCommit()
-			s.msg.Term = &s.term
-			s.msg.Vote = &s.vote
-			s.msg.Commit = &s.commit
-		}
-		if !IsEmptySnap(rd.Snapshot) {
-			s.msg.Snapshot = rd.Snapshot
-		}
-		return &s.msg
-	}
-	slab := new(storageAppendSlab)
-	s := &slab.append
+func (s *msgSlab) initStorageAppend(r *raft, rd Ready) {
 	s.from = r.id
 	s.msg = pb.Message{
 		Type:    &ptrMsgStorageAppend,
@@ -280,6 +253,20 @@ func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
 	if !IsEmptySnap(rd.Snapshot) {
 		s.msg.Snapshot = rd.Snapshot
 	}
+}
+
+func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
+	needResp := r.needStorageAppendRespMsg(rd)
+	afterLen := len(r.msgsAfterAppend)
+	r.msgsAfterAppendDetached = false
+	if !needResp && afterLen == 0 {
+		s := new(msgSlab)
+		s.initStorageAppend(r, rd)
+		return &s.msg
+	}
+	slab := new(storageAppendSlab)
+	s := &slab.append
+	s.initStorageAppend(r, rd)
 	totalResps := afterLen
 	if needResp {
 		totalResps++

@@ -234,21 +234,26 @@ func (r *raft) sendHeartbeatWithProgress(to uint64, pr *tracker.Progress, ctx []
 	pr.SentCommit(commit)
 }
 
-// bcastAppend sends RPC, with entries to all peers that are not up-to-date
-// according to the progress recorded in r.trk.
-func (r *raft) bcastAppend() {
+func (r *raft) visitOtherPeers(fn func(id uint64, pr *tracker.Progress)) {
 	if r.fastPeerCount != 0 {
 		for i := range r.fastPeerCount {
 			if s := r.fastPeers[i]; s.id != r.id {
-				r.maybeSendAppendWithProgress(s.id, s.pr, true)
+				fn(s.id, s.pr)
 			}
 		}
 		return
 	}
 	r.trk.Visit(func(id uint64, pr *tracker.Progress) {
-		if id == r.id {
-			return
+		if id != r.id {
+			fn(id, pr)
 		}
+	})
+}
+
+// bcastAppend sends RPC, with entries to all peers that are not up-to-date
+// according to the progress recorded in r.trk.
+func (r *raft) bcastAppend() {
+	r.visitOtherPeers(func(id uint64, pr *tracker.Progress) {
 		r.maybeSendAppendWithProgress(id, pr, true)
 	})
 }
@@ -259,18 +264,7 @@ func (r *raft) bcastHeartbeat() {
 }
 
 func (r *raft) bcastHeartbeatWithCtx(ctx []byte) {
-	if r.fastPeerCount != 0 {
-		for i := range r.fastPeerCount {
-			if s := r.fastPeers[i]; s.id != r.id {
-				r.sendHeartbeatWithProgress(s.id, s.pr, ctx)
-			}
-		}
-		return
-	}
-	r.trk.Visit(func(id uint64, pr *tracker.Progress) {
-		if id == r.id {
-			return
-		}
+	r.visitOtherPeers(func(id uint64, pr *tracker.Progress) {
 		r.sendHeartbeatWithProgress(id, pr, ctx)
 	})
 }
@@ -298,6 +292,16 @@ func (r *raft) appendSelfAck(li uint64) {
 	r.traceSendMessage(&s.msg)
 }
 
+func cloneEntryOrProto(e *pb.Entry, term, index uint64) *pb.Entry {
+	if c := cloneEntryDirect(e, term, index); c != nil {
+		return c
+	}
+	c := proto.Clone(e).(*pb.Entry)
+	c.Term = new(term)
+	c.Index = new(index)
+	return c
+}
+
 func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	if len(es) == 0 {
 		return true
@@ -311,17 +315,11 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 			)
 			return false
 		}
-		c := cloneEntryDirect(es[0], r.Term, li+1)
-		if c == nil {
-			c = proto.Clone(es[0]).(*pb.Entry)
-			c.Term = new(r.Term)
-			c.Index = new(li + 1)
-		}
+		c := cloneEntryOrProto(es[0], r.Term, li+1)
 		if StateTraceDeployed {
 			r.traceReplicate(c)
 		}
-		li = r.raftLog.appendOne(c)
-		r.appendSelfAck(li)
+		r.appendSelfAck(r.raftLog.appendOne(c))
 		return true
 	}
 	// Track the size of this uncommitted proposal before allocating/cloning.
@@ -337,13 +335,7 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	if !ok {
 		cloned = make([]*pb.Entry, len(es))
 		for i := range es {
-			if c := cloneEntryDirect(es[i], r.Term, li+1+uint64(i)); c != nil {
-				cloned[i] = c
-				continue
-			}
-			cloned[i] = proto.Clone(es[i]).(*pb.Entry)
-			cloned[i].Term = new(r.Term)
-			cloned[i].Index = new(li + 1 + uint64(i))
+			cloned[i] = cloneEntryOrProto(es[i], r.Term, li+1+uint64(i))
 		}
 	}
 

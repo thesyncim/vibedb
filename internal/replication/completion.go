@@ -3,7 +3,6 @@ package replication
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"unicode/utf8"
 )
 
 var completionMagic = [8]byte{'V', 'D', 'B', 'C', 'M', 'P', 0, 0}
@@ -212,12 +211,7 @@ func appendCompletion(dst []byte, completion CompletionBytes, distStr, shardStr 
 	if completionOverlapsAppendRegion(dst, total, completion, distStr, shardStr, fromStrings) {
 		return dst, semantic("completion input aliases destination append region")
 	}
-	distLen := len(completion.Distribution)
-	shardLen := len(completion.Shard)
-	if fromStrings {
-		distLen = len(distStr)
-		shardLen = len(shardStr)
-	}
+	distLen, shardLen := completionTextLens(completion, distStr, shardStr, fromStrings)
 	start := len(dst)
 	dst = extendZeroed(dst, total)
 	frame := dst[start:]
@@ -287,16 +281,18 @@ func completionOverlapsAppendRegion(dst []byte, total int, completion Completion
 		byteSlicesOverlap(region, completion.InlineResult)
 }
 
+func completionTextLens(completion CompletionBytes, distStr, shardStr string, fromStrings bool) (int, int) {
+	if fromStrings {
+		return len(distStr), len(shardStr)
+	}
+	return len(completion.Distribution), len(completion.Shard)
+}
+
 func measureCompletion(completion CompletionBytes, distStr, shardStr string, fromStrings bool) (int, error) {
 	if err := validateCompletion(completion, distStr, shardStr, fromStrings); err != nil {
 		return 0, err
 	}
-	distLen := len(completion.Distribution)
-	shardLen := len(completion.Shard)
-	if fromStrings {
-		distLen = len(distStr)
-		shardLen = len(shardStr)
-	}
+	distLen, shardLen := completionTextLens(completion, distStr, shardStr, fromStrings)
 	total := uint64(completionHeaderBytes + envelopeChecksumBytes)
 	for _, size := range [...]int{
 		len(completion.Tenant), distLen,
@@ -311,60 +307,41 @@ func measureCompletion(completion CompletionBytes, distStr, shardStr string, fro
 	return int(total), nil
 }
 
-func validateCompletion(completion CompletionBytes, distStr, shardStr string, fromStrings bool) error {
-	if !nonzero128(completion.ClusterID) || !nonzero128(completion.ClusterIncarnation) ||
-		!nonzero128(completion.ShardIncarnation) || !nonzero128(completion.GroupID) ||
-		!nonzero128(completion.ClientID) || !nonzeroDigest(completion.Fingerprint) ||
-		!nonzeroDigest(completion.ResultDigest) {
+func validateCompletionFields(
+	clusterID, clusterInc, shardInc, groupID, clientID ID128,
+	fingerprint, resultDigest Digest,
+	topoEpoch, allocGen, rsVer, policyGen, protEpoch, routeVer, routeGen, clientEpoch, clientSeq, appliedSeq uint64,
+	resultCode uint32, resultFormat uint16, storage CompletionStorage, resultLength uint64, inlineResult []byte,
+	fromDecode bool,
+) error {
+	if !nonzero128(clusterID) || !nonzero128(clusterInc) ||
+		!nonzero128(shardInc) || !nonzero128(groupID) ||
+		!nonzero128(clientID) || !nonzeroDigest(fingerprint) ||
+		!nonzeroDigest(resultDigest) {
 		return semantic("completion contains a zero identity or digest")
 	}
-	if completion.TopologyRecoveryEpoch == 0 || completion.AllocationGeneration == 0 ||
-		completion.ReplicaSetVersion == 0 || completion.ActivePolicyGeneration == 0 ||
-		completion.ProtectionEpoch == 0 || completion.RoutingVersion == 0 ||
-		completion.RouteGeneration == 0 || completion.ClientEpoch == 0 ||
-		completion.ClientSequence == 0 || completion.AppliedSequence == 0 {
-		return semantic("completion contains a zero generation, epoch, or sequence")
+	if topoEpoch == 0 || allocGen == 0 || rsVer == 0 || policyGen == 0 ||
+		protEpoch == 0 || routeVer == 0 || routeGen == 0 ||
+		clientEpoch == 0 || clientSeq == 0 || appliedSeq == 0 ||
+		resultFormat == 0 {
+		return semantic("completion contains a zero generation, epoch, sequence, or format")
 	}
-	if completion.ResultFormat == 0 {
-		return semantic("completion result format is zero")
-	}
-	if len(completion.Tenant) == 0 || len(completion.Tenant) > MaxIdentityBytes {
-		return semantic("tenant identity length")
-	}
-	if fromStrings {
-		if err := validateTextIdentityString("distribution", distStr, MaxIdentityBytes); err != nil {
-			return err
+	if resultLength > MaxCompletionResultBytes {
+		if fromDecode {
+			return semantic("completion contains an invalid scalar")
 		}
-		if err := validateTextIdentityString("shard", shardStr, MaxIdentityBytes); err != nil {
-			return err
-		}
-	} else {
-		if err := validateTextIdentityBytes("distribution", completion.Distribution, MaxIdentityBytes); err != nil {
-			return err
-		}
-		if err := validateTextIdentityBytes("shard", completion.Shard, MaxIdentityBytes); err != nil {
-			return err
-		}
-	}
-	if completion.ResultLength > MaxCompletionResultBytes {
 		return ErrEnvelopeTooLarge
 	}
-	switch completion.Storage {
+	switch storage {
 	case CompletionInline:
-		if completion.ResultLength > MaxInlineCompletionBytes ||
-			completion.ResultLength != uint64(len(completion.InlineResult)) {
+		if resultLength > MaxInlineCompletionBytes || resultLength != uint64(len(inlineResult)) {
 			return semantic("inline completion length")
 		}
-		want := completionResultDigest(
-			completion.ResultCode, completion.ResultFormat,
-			completion.ResultLength, completion.InlineResult,
-		)
-		if completion.ResultDigest != want {
+		if resultDigest != completionResultDigest(resultCode, resultFormat, resultLength, inlineResult) {
 			return semantic("inline completion result digest")
 		}
 	case CompletionDigestReference:
-		if completion.ResultLength <= MaxInlineCompletionBytes ||
-			len(completion.InlineResult) != 0 {
+		if resultLength <= MaxInlineCompletionBytes || len(inlineResult) != 0 {
 			return semantic("referenced completion length or inline bytes")
 		}
 	default:
@@ -373,51 +350,46 @@ func validateCompletion(completion CompletionBytes, distStr, shardStr string, fr
 	return nil
 }
 
-func validateTextIdentityString(field, value string, limit int) error {
-	if len(value) == 0 || len(value) > limit {
-		return semantic(field + " identity length")
+func validateCompletion(completion CompletionBytes, distStr, shardStr string, fromStrings bool) error {
+	if err := validateCompletionFields(
+		completion.ClusterID, completion.ClusterIncarnation, completion.ShardIncarnation,
+		completion.GroupID, completion.ClientID, completion.Fingerprint, completion.ResultDigest,
+		completion.TopologyRecoveryEpoch, completion.AllocationGeneration, completion.ReplicaSetVersion,
+		completion.ActivePolicyGeneration, completion.ProtectionEpoch, completion.RoutingVersion,
+		completion.RouteGeneration, completion.ClientEpoch, completion.ClientSequence,
+		completion.AppliedSequence, completion.ResultCode, completion.ResultFormat,
+		completion.Storage, completion.ResultLength, completion.InlineResult, false,
+	); err != nil {
+		return err
 	}
-	if !utf8.ValidString(value) {
-		return semantic(field + " identity is not valid UTF-8")
+	if len(completion.Tenant) == 0 || len(completion.Tenant) > MaxIdentityBytes {
+		return semantic("tenant identity length")
 	}
-	return nil
-}
-
-func validateTextIdentityBytes(field string, value []byte, limit int) error {
-	if len(value) == 0 || len(value) > limit {
-		return semantic(field + " identity length")
+	if fromStrings {
+		if err := validateTextIdentityString("distribution", distStr, MaxIdentityBytes); err != nil {
+			return err
+		}
+		return validateTextIdentityString("shard", shardStr, MaxIdentityBytes)
 	}
-	if !utf8.Valid(value) {
-		return semantic(field + " identity is not valid UTF-8")
+	if err := validateTextIdentityBytes("distribution", completion.Distribution, MaxIdentityBytes); err != nil {
+		return err
 	}
-	return nil
+	return validateTextIdentityBytes("shard", completion.Shard, MaxIdentityBytes)
 }
 
 // OpenCompletion validates one exact completion and returns a borrowed view.
 func OpenCompletion(src []byte) (CompletionView, error) {
-	if len(src) < completionHeaderBytes+envelopeChecksumBytes {
-		return CompletionView{}, corrupt("short completion")
-	}
-	if len(src) > MaxCompletionEnvelopeBytes {
-		return CompletionView{}, ErrEnvelopeTooLarge
-	}
-	if string(src[:8]) != string(completionMagic[:]) {
-		return CompletionView{}, corrupt("completion magic")
-	}
-	format := binary.LittleEndian.Uint16(src[8:10])
-	if format != completionCodecFormat {
-		return CompletionView{}, unsupported("completion", format)
-	}
-	if binary.LittleEndian.Uint16(src[12:14]) != completionHeaderBytes {
-		return CompletionView{}, corrupt("completion header size")
+	if err := openEnvelopeHeader(src, "completion", completionMagic, completionHeaderBytes, MaxCompletionEnvelopeBytes, func(format uint16) error {
+		if format != completionCodecFormat {
+			return unsupported("completion", format)
+		}
+		return nil
+	}); err != nil {
+		return CompletionView{}, err
 	}
 	total := binary.LittleEndian.Uint32(src[16:20])
 	bodyBytes := binary.LittleEndian.Uint32(src[28:32])
-	if uint64(total) != uint64(len(src)) ||
-		uint64(bodyBytes)+completionHeaderBytes+envelopeChecksumBytes != uint64(total) {
-		return CompletionView{}, corrupt("completion total or body length")
-	}
-	if err := verifyEnvelopeChecksum(src); err != nil {
+	if err := verifyEnvelopeLengths(src, completionHeaderBytes, total, bodyBytes, "completion"); err != nil {
 		return CompletionView{}, err
 	}
 	if src[11] != 0 || !allZero(src[278:288]) {
@@ -449,72 +421,30 @@ func OpenCompletion(src []byte) (CompletionView, error) {
 	copy(view.RetryHome[:], src[256:264])
 	view.ResultLength = binary.LittleEndian.Uint64(src[264:272])
 
-	tenantLen := int(binary.LittleEndian.Uint16(src[272:274]))
-	distributionLen := int(binary.LittleEndian.Uint16(src[274:276]))
-	shardLen := int(binary.LittleEndian.Uint16(src[276:278]))
-	identityBytes := tenantLen + distributionLen + shardLen
-	bodyEnd := len(src) - envelopeChecksumBytes
-	if tenantLen == 0 || tenantLen > MaxIdentityBytes ||
-		distributionLen == 0 || distributionLen > MaxIdentityBytes ||
-		shardLen == 0 || shardLen > MaxIdentityBytes || inlineBytes < 0 ||
-		identityBytes < 0 || identityBytes > bodyEnd-completionHeaderBytes ||
-		inlineBytes != bodyEnd-completionHeaderBytes-identityBytes {
+	if inlineBytes < 0 {
 		return CompletionView{}, semantic("completion body lengths")
 	}
-	cursor := completionHeaderBytes
-	end := cursor + tenantLen
-	view.Tenant = src[cursor:end:end]
-	cursor = end
-	end = cursor + distributionLen
-	view.Distribution = src[cursor:end:end]
-	cursor = end
-	end = cursor + shardLen
-	view.Shard = src[cursor:end:end]
-	cursor = end
-	view.InlineResult = src[cursor:bodyEnd:bodyEnd]
-	if !utf8.Valid(view.Distribution) || !utf8.Valid(view.Shard) {
-		return CompletionView{}, semantic("completion text identity is not valid UTF-8")
+	tenant, distribution, shard, cursor, err := openIdentitySlices(
+		src, completionHeaderBytes, 272, inlineBytes,
+		"completion body lengths", "completion text identity is not valid UTF-8",
+	)
+	if err != nil {
+		return CompletionView{}, err
 	}
-	if err := validateCompletionView(view); err != nil {
+	bodyEnd := len(src) - envelopeChecksumBytes
+	view.Tenant, view.Distribution, view.Shard = tenant, distribution, shard
+	view.InlineResult = src[cursor:bodyEnd:bodyEnd]
+	if err := validateCompletionFields(
+		view.ClusterID, view.ClusterIncarnation, view.ShardIncarnation,
+		view.GroupID, view.ClientID, view.Fingerprint, view.ResultDigest,
+		view.TopologyRecoveryEpoch, view.AllocationGeneration, view.ReplicaSetVersion,
+		view.ActivePolicyGeneration, view.ProtectionEpoch, view.RoutingVersion,
+		view.RouteGeneration, view.ClientEpoch, view.ClientSequence,
+		view.AppliedSequence, view.ResultCode, view.ResultFormat,
+		view.Storage, view.ResultLength, view.InlineResult, true,
+	); err != nil {
 		return CompletionView{}, err
 	}
 	view.raw = src[:len(src):len(src)]
 	return view, nil
-}
-
-func validateCompletionView(view CompletionView) error {
-	if !nonzero128(view.ClusterID) || !nonzero128(view.ClusterIncarnation) ||
-		!nonzero128(view.ShardIncarnation) || !nonzero128(view.GroupID) ||
-		!nonzero128(view.ClientID) || !nonzeroDigest(view.Fingerprint) ||
-		!nonzeroDigest(view.ResultDigest) {
-		return semantic("completion contains a zero identity or digest")
-	}
-	if view.TopologyRecoveryEpoch == 0 || view.AllocationGeneration == 0 ||
-		view.ReplicaSetVersion == 0 || view.ActivePolicyGeneration == 0 ||
-		view.ProtectionEpoch == 0 || view.RoutingVersion == 0 ||
-		view.RouteGeneration == 0 || view.ClientEpoch == 0 ||
-		view.ClientSequence == 0 || view.AppliedSequence == 0 ||
-		view.ResultFormat == 0 || view.ResultLength > MaxCompletionResultBytes {
-		return semantic("completion contains an invalid scalar")
-	}
-	switch view.Storage {
-	case CompletionInline:
-		if view.ResultLength > MaxInlineCompletionBytes ||
-			view.ResultLength != uint64(len(view.InlineResult)) {
-			return semantic("inline completion length")
-		}
-		want := completionResultDigest(
-			view.ResultCode, view.ResultFormat, view.ResultLength, view.InlineResult,
-		)
-		if view.ResultDigest != want {
-			return semantic("inline completion result digest")
-		}
-	case CompletionDigestReference:
-		if view.ResultLength <= MaxInlineCompletionBytes || len(view.InlineResult) != 0 {
-			return semantic("referenced completion length or inline bytes")
-		}
-	default:
-		return semantic("unknown completion storage kind")
-	}
-	return nil
 }

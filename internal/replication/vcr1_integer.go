@@ -150,7 +150,7 @@ func encodeUint64Stream(dst []byte, vals []uint64, signedHint bool, scratch *VCR
 	default:
 		dst = append(dst, vcrIntEncRaw)
 		start := len(dst)
-		dst = growZeroBytes(dst, n*8)
+		dst = extendZeroed(dst, n*8)
 		buf := dst[start:]
 		for i := range n {
 			binary.LittleEndian.PutUint64(buf[i*8:], vals[i])
@@ -177,10 +177,7 @@ func decodeUint64Stream(dst []uint64, src []byte, _ bool, scratch *VCRScratch) e
 		if len(body) != 8 {
 			return ErrVCR1Corrupt
 		}
-		val := binary.LittleEndian.Uint64(body)
-		for i := range n {
-			dst[i] = val
-		}
+		fillUint64(dst, binary.LittleEndian.Uint64(body))
 		return nil
 
 	case vcrIntEncDeltaFOR:
@@ -232,9 +229,7 @@ func decodeUint64Stream(dst []uint64, src []byte, _ bool, scratch *VCRScratch) e
 			if len(packed) != 0 {
 				return ErrVCR1Corrupt
 			}
-			for i := range n {
-				dst[i] = base
-			}
+			fillUint64(dst, base)
 			return nil
 		}
 		if err := unpackBitpacked(dst, packed, width); err != nil {
@@ -262,9 +257,7 @@ func decodeUint64Stream(dst []uint64, src []byte, _ bool, scratch *VCRScratch) e
 				return ErrVCR1Corrupt
 			}
 			end := out + int(cnt)
-			for i := out; i < end; i++ {
-				dst[i] = val
-			}
+			fillUint64(dst[out:end], val)
 			out = end
 			pos += 12
 		}
@@ -287,9 +280,13 @@ func decodeUint64Stream(dst []uint64, src []byte, _ bool, scratch *VCRScratch) e
 	}
 }
 
-func bitWidth64(maxVal uint64) int {
-	return bits.Len64(maxVal)
+func fillUint64(dst []uint64, v uint64) {
+	for i := range dst {
+		dst[i] = v
+	}
 }
+
+func bitWidth64(maxVal uint64) int { return bits.Len64(maxVal) }
 
 func packedBytes(n, width int) int {
 	if n <= 0 || width <= 0 {
@@ -307,7 +304,7 @@ func appendBitpacked(dst []byte, vals []uint64, width int) []byte {
 	}
 	totalBytes := packedBytes(n, width)
 	start := len(dst)
-	dst = growZeroBytes(dst, totalBytes)
+	dst = extendZeroed(dst, totalBytes)
 	buf := dst[start:]
 	switch width {
 	case 8:

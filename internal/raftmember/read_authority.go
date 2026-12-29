@@ -227,6 +227,11 @@ func (runtime *Runtime) ReadAuthorityEnabled() bool {
 	return runtime != nil && runtime.authority != nil && !runtime.authority.disabled
 }
 
+func (state *runtimeAuthority) recordClockBlocked(input raftmodel.ElectionInput, reason int) {
+	clock := state.clock.Evidence()
+	state.recordGateBlocked(input, reason, clock.Sample, clock.Initialized && !clock.Faulted)
+}
+
 func (runtime *Runtime) authorityElectionGate(input raftmodel.ElectionInput) error {
 	state := runtime.authority
 	if state == nil || state.promise == nil {
@@ -234,19 +239,15 @@ func (runtime *Runtime) authorityElectionGate(input raftmodel.ElectionInput) err
 	}
 	quarantined, err := state.promise.ElectionQuarantined()
 	if err != nil {
-		clock := state.clock.Evidence()
 		if authorityGateErrorIsClockFault(err) {
 			state.recordGateBlocked(input, ReadAuthorityGateClockFault, 0, false)
 		} else {
-			state.recordGateBlocked(input, ReadAuthorityGateQuarantine, clock.Sample,
-				clock.Initialized && !clock.Faulted)
+			state.recordClockBlocked(input, ReadAuthorityGateQuarantine)
 		}
 		return err
 	}
 	if quarantined {
-		clock := state.clock.Evidence()
-		state.recordGateBlocked(input, ReadAuthorityGateQuarantine, clock.Sample,
-			clock.Initialized && !clock.Faulted)
+		state.recordClockBlocked(input, ReadAuthorityGateQuarantine)
 		return ErrAuthorityElectionBlocked
 	}
 	state.observeQuarantineExpired()

@@ -291,24 +291,7 @@ func parseKeySuffixUint(s []byte, padWidth uint8) (int64, bool) {
 }
 
 func formatKeySuffixUint(dst []byte, v int64, padWidth uint8) []byte {
-	var buf [20]byte
-	u := uint64(v)
-	pos := len(buf)
-	if u == 0 {
-		pos--
-		buf[pos] = '0'
-	} else {
-		for u > 0 {
-			pos--
-			buf[pos] = byte('0' + u%10)
-			u /= 10
-		}
-	}
-	for len(buf)-pos < int(padWidth) {
-		pos--
-		buf[pos] = '0'
-	}
-	return append(dst, buf[pos:]...)
+	return appendUintDecimal(dst, uint64(v), padWidth, false)
 }
 
 func encodeMeta(dst []byte, muts []Mutation) []byte {

@@ -94,28 +94,42 @@ func (runtime *Runtime) PrepareLeaderTransfer(
 	return guard, nil
 }
 
+func leaderActiveAtTerm(status raft.BasicStatus, memberID, term uint64) bool {
+	return status.GetTerm() == term && status.ID == memberID &&
+		status.Lead == memberID && status.RaftState == raft.StateLeader
+}
+
+func (runtime *Runtime) requireDrainingGuard(guard LeaderTransferGuard) (*leaderTransferState, error) {
+	if err := runtime.checkUsable(); err != nil {
+		return nil, err
+	}
+	runtime.refreshLeaderTransfer()
+	state := runtime.leaderTransfer
+	if state == nil || !runtime.matchesLeaderTransfer(state, guard) {
+		return nil, ErrLeaderTransferGuard
+	}
+	return state, nil
+}
+
 // CheckLeaderTransferReady performs the read-only final admission check for a
 // prepared guard. It is safe to retry while the authority promise or a Ready
 // boundary is still active; it admits no Raft input and does not release or
 // renew the authority promise.
 func (runtime *Runtime) CheckLeaderTransferReady(guard LeaderTransferGuard) error {
-	if err := runtime.checkUsable(); err != nil {
+	state, err := runtime.requireDrainingGuard(guard)
+	if err != nil {
 		return err
 	}
-	runtime.refreshLeaderTransfer()
-	state := runtime.leaderTransfer
-	if state == nil || state.phase != leaderTransferDraining || !runtime.matchesLeaderTransfer(state, guard) {
+	if state.phase != leaderTransferDraining {
 		return ErrLeaderTransferGuard
 	}
 	if err := runtime.requireEmptyInputWindow(); err != nil {
 		return err
 	}
-	status := runtime.node.Status()
-	if status.GetTerm() != guard.term || status.ID != guard.memberID ||
-		status.Lead != guard.memberID || status.RaftState != raft.StateLeader {
+	if !leaderActiveAtTerm(runtime.node.Status(), guard.memberID, guard.term) {
 		return ErrLeaderTransferGuard
 	}
-	err := runtime.node.CheckLeaderTransferReady(guard.target)
+	err = runtime.node.CheckLeaderTransferReady(guard.target)
 	if err == nil {
 		err = runtime.proveLeaderTransferTarget(guard.target)
 	}
@@ -132,13 +146,9 @@ func (runtime *Runtime) CheckLeaderTransferReady(guard LeaderTransferGuard) erro
 // RawNode admission boundary. A nil error means only that RawNode accepted the
 // request; leadership completion remains observable through Runtime.Status.
 func (runtime *Runtime) TransferLeader(guard LeaderTransferGuard) error {
-	if err := runtime.checkUsable(); err != nil {
+	state, err := runtime.requireDrainingGuard(guard)
+	if err != nil {
 		return err
-	}
-	runtime.refreshLeaderTransfer()
-	state := runtime.leaderTransfer
-	if state == nil || !runtime.matchesLeaderTransfer(state, guard) {
-		return ErrLeaderTransferGuard
 	}
 	if state.phase != leaderTransferDraining {
 		return ErrLeaderTransferInProgress
@@ -226,8 +236,7 @@ func (runtime *Runtime) refreshLeaderTransfer() {
 	if runtime.refreshLeaderTransferOutcome(state, status) {
 		return
 	}
-	if status.GetTerm() != state.guard.term || status.ID != state.guard.memberID ||
-		status.Lead != state.guard.memberID || status.RaftState != raft.StateLeader {
+	if !leaderActiveAtTerm(status, state.guard.memberID, state.guard.term) {
 		runtime.leaderTransfer = nil
 	}
 }

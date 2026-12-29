@@ -139,6 +139,24 @@ func consumeCanonicalBytesField(src []byte) ([]byte, int, bool) {
 	return src[prefix:end], end, true
 }
 
+func consumeCanonicalDigestField(src []byte) ([MembershipTransitionDigestBytes]byte, int, bool) {
+	var digest [MembershipTransitionDigestBytes]byte
+	b, n, ok := consumeCanonicalBytesField(src)
+	if !ok || len(b) != MembershipTransitionDigestBytes {
+		return digest, 0, false
+	}
+	copy(digest[:], b)
+	return digest, n, true
+}
+
+func consumeCanonicalChangeType(src []byte) (pb.ConfChangeType, int, bool) {
+	v, n, ok := consumeCanonicalVarintField(src)
+	if !ok || uint64(int64(int32(v))) != v {
+		return 0, 0, false
+	}
+	return pb.ConfChangeType(int32(v)), n, true
+}
+
 func openCanonicalConfChangeV1(data []byte) (pb.ConfChangeType, uint64, [MembershipTransitionDigestBytes]byte, bool) {
 	var digest [MembershipTransitionDigestBytes]byte
 	var changeType pb.ConfChangeType
@@ -152,37 +170,35 @@ func openCanonicalConfChangeV1(data []byte) (pb.ConfChangeType, uint64, [Members
 		}
 		lastField = num
 		data = data[tagLen:]
+		var n int
+		var ok bool
 		switch num {
-		case 1, 2, 3:
+		case 1:
 			if wt != protowire.VarintType {
 				return 0, 0, digest, false
 			}
-			v, n, ok := consumeCanonicalVarintField(data)
-			if !ok {
+			_, n, ok = consumeCanonicalVarintField(data)
+		case 2:
+			if wt != protowire.VarintType {
 				return 0, 0, digest, false
 			}
-			switch num {
-			case 2:
-				if uint64(int64(int32(v))) != v {
-					return 0, 0, digest, false
-				}
-				changeType = pb.ConfChangeType(int32(v))
-			case 3:
-				nodeID = v
+			changeType, n, ok = consumeCanonicalChangeType(data)
+		case 3:
+			if wt != protowire.VarintType {
+				return 0, 0, digest, false
 			}
-			data = data[n:]
+			nodeID, n, ok = consumeCanonicalVarintField(data)
 		case 4:
 			if wt != protowire.BytesType {
 				return 0, 0, digest, false
 			}
-			b, n, ok := consumeCanonicalBytesField(data)
-			if !ok || len(b) != MembershipTransitionDigestBytes {
-				return 0, 0, digest, false
-			}
-			copy(digest[:], b)
-			hasContext = true
-			data = data[n:]
+			digest, n, ok = consumeCanonicalDigestField(data)
+			hasContext = ok
 		}
+		if !ok {
+			return 0, 0, digest, false
+		}
+		data = data[n:]
 	}
 	if !hasContext {
 		return 0, 0, digest, false
@@ -201,17 +217,15 @@ func openCanonicalConfChangeSingle(data []byte) (pb.ConfChangeType, uint64, bool
 		}
 		lastField = num
 		data = data[tagLen:]
-		v, n, ok := consumeCanonicalVarintField(data)
+		var n int
+		var ok bool
+		if num == 1 {
+			changeType, n, ok = consumeCanonicalChangeType(data)
+		} else {
+			nodeID, n, ok = consumeCanonicalVarintField(data)
+		}
 		if !ok {
 			return 0, 0, false
-		}
-		if num == 1 {
-			if uint64(int64(int32(v))) != v {
-				return 0, 0, false
-			}
-			changeType = pb.ConfChangeType(int32(v))
-		} else {
-			nodeID = v
 		}
 		data = data[n:]
 	}
@@ -231,42 +245,37 @@ func openCanonicalConfChangeV2(data []byte) (pb.ConfChangeType, uint64, [Members
 		}
 		lastField = num
 		data = data[tagLen:]
+		var n int
+		var ok bool
 		switch num {
 		case 1:
+			var v uint64
 			if wt != protowire.VarintType {
 				return 0, 0, digest, false
 			}
-			v, n, ok := consumeCanonicalVarintField(data)
-			if !ok || v != uint64(pb.ConfChangeTransition_ConfChangeTransitionAuto) {
-				return 0, 0, digest, false
-			}
-			data = data[n:]
+			v, n, ok = consumeCanonicalVarintField(data)
+			ok = ok && v == uint64(pb.ConfChangeTransition_ConfChangeTransitionAuto)
 		case 2:
+			var b []byte
 			if wt != protowire.BytesType {
 				return 0, 0, digest, false
 			}
-			b, n, ok := consumeCanonicalBytesField(data)
-			if !ok {
-				return 0, 0, digest, false
+			b, n, ok = consumeCanonicalBytesField(data)
+			if ok {
+				changeType, nodeID, ok = openCanonicalConfChangeSingle(b)
+				hasChange = ok
 			}
-			changeType, nodeID, ok = openCanonicalConfChangeSingle(b)
-			if !ok {
-				return 0, 0, digest, false
-			}
-			hasChange = true
-			data = data[n:]
 		case 3:
 			if wt != protowire.BytesType {
 				return 0, 0, digest, false
 			}
-			b, n, ok := consumeCanonicalBytesField(data)
-			if !ok || len(b) != MembershipTransitionDigestBytes {
-				return 0, 0, digest, false
-			}
-			copy(digest[:], b)
-			hasContext = true
-			data = data[n:]
+			digest, n, ok = consumeCanonicalDigestField(data)
+			hasContext = ok
 		}
+		if !ok {
+			return 0, 0, digest, false
+		}
+		data = data[n:]
 	}
 	if !hasChange || !hasContext {
 		return 0, 0, digest, false

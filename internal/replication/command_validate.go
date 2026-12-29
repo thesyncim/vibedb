@@ -1,8 +1,6 @@
 package replication
 
 import (
-	"unicode/utf8"
-
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -29,6 +27,11 @@ func validateCommandAuthority(kind CommandKind, class CommandAuthorityClass) err
 	return nil
 }
 
+func (c Command) hasNoControlPayloads() bool {
+	return len(c.Transaction) == 0 && len(c.RequestLedger) == 0 &&
+		len(c.RouteGate) == 0 && len(c.ExecutionPin) == 0
+}
+
 func validateCommandHeader(command Command) error {
 	if !validCommandAuthorityClass(command.AuthorityClass) {
 		return semantic("command authority class")
@@ -47,8 +50,7 @@ func validateCommandHeader(command Command) error {
 	}
 	switch command.Kind {
 	case CommandMutationBatch, CommandRetainedPrune:
-		if len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
-			len(command.RouteGate) != 0 || len(command.ExecutionPin) != 0 {
+		if !command.hasNoControlPayloads() {
 			return semantic("ordinary command carries transaction control")
 		}
 		if err := validateRelationBatches(command.Batches); err != nil {
@@ -71,14 +73,11 @@ func validateCommandHeader(command Command) error {
 		}
 	case CommandSessionRetire, CommandSessionRelease, CommandSessionOpen,
 		CommandSessionRenew, CommandSessionRevoke:
-		if len(command.Batches) != 0 || len(command.Transaction) != 0 ||
-			len(command.RequestLedger) != 0 || len(command.RouteGate) != 0 ||
-			len(command.ExecutionPin) != 0 {
+		if len(command.Batches) != 0 || !command.hasNoControlPayloads() {
 			return semantic("session lifecycle command carries payload")
 		}
 	case CommandTransaction:
-		if len(command.RequestLedger) != 0 || len(command.RouteGate) != 0 ||
-			len(command.ExecutionPin) != 0 {
+		if len(command.RequestLedger) != 0 || len(command.RouteGate) != 0 || len(command.ExecutionPin) != 0 {
 			return semantic("transaction command carries unrelated control")
 		}
 		control, err := validatedTransactionControl(command.Transaction)
@@ -110,17 +109,13 @@ func validateCommandHeader(command Command) error {
 	case CommandRequestLedger:
 		if len(command.Batches) != 0 || len(command.Transaction) != 0 ||
 			len(command.RequestLedger) == 0 || len(command.RouteGate) != 0 ||
-			len(command.ExecutionPin) != 0 {
-			return semantic("request ledger command body")
-		}
-		if err := requestledger.ValidateCommand(command.RequestLedger); err != nil {
+			len(command.ExecutionPin) != 0 || requestledger.ValidateCommand(command.RequestLedger) != nil {
 			return semantic("request ledger command body")
 		}
 	case CommandRouteGate:
 		gate, gateErr := routegate.OpenCommand(command.RouteGate)
 		if len(command.Batches) != 0 || len(command.Transaction) != 0 ||
-			len(command.RequestLedger) != 0 ||
-			len(command.ExecutionPin) != 0 ||
+			len(command.RequestLedger) != 0 || len(command.ExecutionPin) != 0 ||
 			len(command.RouteGate) != routegate.CommandBytes || gateErr != nil ||
 			!routeGateAuthorityMatches(command.AuthorityClass, gate.Operation) {
 			return semantic("route-gate command")
@@ -128,8 +123,7 @@ func validateCommandHeader(command Command) error {
 	case CommandExecutionPin:
 		if !IsExecutionPinAuthority(command.AuthorityClass) || len(command.Batches) != 0 ||
 			len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
-			len(command.RouteGate) != 0 ||
-			len(command.ExecutionPin) != executionpin.CommandBytes {
+			len(command.RouteGate) != 0 || len(command.ExecutionPin) != executionpin.CommandBytes {
 			return semantic("execution-pin command payload or authority")
 		}
 		if _, err := openExecutionPinCommand(command.ExecutionPin); err != nil {
@@ -137,9 +131,7 @@ func validateCommandHeader(command Command) error {
 		}
 	case CommandSplitCaptureActivate:
 		if command.AuthorityClass != CommandAuthorityTopology || len(command.Batches) != 0 ||
-			len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
-			len(command.RouteGate) != 0 || len(command.ExecutionPin) != 0 ||
-			len(command.SplitCaptureActivation) == 0 {
+			!command.hasNoControlPayloads() || len(command.SplitCaptureActivation) == 0 {
 			return semantic("split capture command payload")
 		}
 		if _, err := splitcapture.OpenCommand(command.SplitCaptureActivation); err != nil {
@@ -147,9 +139,7 @@ func validateCommandHeader(command Command) error {
 		}
 	case CommandSplitCaptureRetire:
 		if command.AuthorityClass != CommandAuthorityTopology || len(command.Batches) != 0 ||
-			len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
-			len(command.RouteGate) != 0 || len(command.ExecutionPin) != 0 ||
-			len(command.SplitCaptureActivation) != 0 {
+			!command.hasNoControlPayloads() || len(command.SplitCaptureActivation) != 0 {
 			return semantic("split capture retirement payload")
 		}
 		if _, err := splitcapture.OpenRetire(command.SplitCaptureRetire); err != nil {
@@ -172,20 +162,13 @@ func commandKindIsSessionLifecycle(kind CommandKind) bool {
 }
 
 func validateCommandEnvelopeMetadata(command Command, requireFingerprint bool) error {
-	if !nonzero128(command.ClusterID) || !nonzero128(command.ClusterIncarnation) ||
-		!nonzero128(command.ShardIncarnation) || !nonzero128(command.GroupID) ||
-		!nonzero128(command.ClientID) {
-		return semantic("command contains a zero identity")
-	}
-	if command.TopologyRecoveryEpoch == 0 || command.AllocationGeneration == 0 ||
-		command.ReplicaSetVersion == 0 || command.ActivePolicyGeneration == 0 ||
-		command.ProtectionEpoch == 0 || command.OwnershipEpoch == 0 ||
-		command.SchemaGeneration == 0 || command.RoutingVersion == 0 ||
-		command.RouteGeneration == 0 {
-		return semantic("command contains a zero generation, epoch, or sequence")
-	}
-	if err := validateCommandClientTuple(
-		command.Kind, command.ClientEpoch, command.ClientSequence, command.AckThrough,
+	if err := validateCommandScalars(
+		command.Kind, command.ClusterID, command.ClusterIncarnation, command.ShardIncarnation,
+		command.GroupID, command.ClientID, command.Fingerprint, requireFingerprint,
+		command.TopologyRecoveryEpoch, command.AllocationGeneration, command.ReplicaSetVersion,
+		command.ActivePolicyGeneration, command.ProtectionEpoch, command.OwnershipEpoch,
+		command.SchemaGeneration, command.RoutingVersion, command.RouteGeneration,
+		command.ClientEpoch, command.ClientSequence, command.AckThrough,
 	); err != nil {
 		return err
 	}
@@ -194,19 +177,13 @@ func validateCommandEnvelopeMetadata(command Command, requireFingerprint bool) e
 	); err != nil {
 		return err
 	}
-	if requireFingerprint && !nonzeroDigest(command.Fingerprint) {
-		return semantic("command contains a zero request fingerprint")
-	}
 	if len(command.Tenant) == 0 || len(command.Tenant) > MaxIdentityBytes {
 		return semantic("tenant identity length")
 	}
-	if err := validateTextIdentity("distribution", command.Distribution, MaxIdentityBytes); err != nil {
+	if err := validateTextIdentityString("distribution", command.Distribution, MaxIdentityBytes); err != nil {
 		return err
 	}
-	if err := validateTextIdentity("shard", command.Shard, MaxIdentityBytes); err != nil {
-		return err
-	}
-	return nil
+	return validateTextIdentityString("shard", command.Shard, MaxIdentityBytes)
 }
 
 func transactionOperationCarriesRelationBatches(
@@ -255,14 +232,23 @@ func commandMutationCount(command Command) int {
 	return count
 }
 
-func validateTextIdentity(field, value string, limit int) error {
-	if value == "" || len(value) > limit {
-		return semantic(field + " identity length")
+func validateCommandScalars(
+	kind CommandKind,
+	clusterID, clusterInc, shardInc, groupID, clientID ID128,
+	fingerprint Digest, requireFingerprint bool,
+	topoEpoch, allocGen, rsVer, policyGen, protEpoch, ownerEpoch, schemaGen, routeVer, routeGen uint64,
+	clientEpoch, clientSeq, ackThrough uint64,
+) error {
+	if !nonzero128(clusterID) || !nonzero128(clusterInc) ||
+		!nonzero128(shardInc) || !nonzero128(groupID) ||
+		!nonzero128(clientID) || (requireFingerprint && !nonzeroDigest(fingerprint)) {
+		return semantic("command contains a zero identity or fingerprint")
 	}
-	if !utf8.ValidString(value) {
-		return semantic(field + " identity is not valid UTF-8")
+	if topoEpoch == 0 || allocGen == 0 || rsVer == 0 || policyGen == 0 ||
+		protEpoch == 0 || ownerEpoch == 0 || schemaGen == 0 || routeVer == 0 || routeGen == 0 {
+		return semantic("command contains a zero generation, epoch, or sequence")
 	}
-	return nil
+	return validateCommandClientTuple(kind, clientEpoch, clientSeq, ackThrough)
 }
 
 func validateMutation(mutation Mutation) error {
@@ -293,7 +279,7 @@ func validateMutation(mutation Mutation) error {
 		if !zeroExpected {
 			return semantic("put carries delete compare")
 		}
-	case MutationDelete:
+	case MutationDelete, MutationCheckAbsent:
 		if len(mutation.Value) != 0 || !zeroExpected {
 			return semantic("delete carries value bytes")
 		}
@@ -302,10 +288,6 @@ func validateMutation(mutation Mutation) error {
 			mutation.ExpectedValueLength > MaxMutationValueBytes ||
 			mutation.ExpectedValueDigest == (Digest{}) {
 			return semantic("delete compare value identity")
-		}
-	case MutationCheckAbsent:
-		if len(mutation.Value) != 0 || !zeroExpected {
-			return semantic("delete carries value bytes")
 		}
 	case MutationPutDigestEqual:
 		if len(mutation.Value) == 0 || len(mutation.Value) > MaxMutationValueBytes ||
@@ -353,57 +335,6 @@ func routeGateAuthorityMatches(class CommandAuthorityClass, operation routegate.
 	default:
 		return false
 	}
-}
-
-func openCommandKind(wire uint8) (CommandKind, bool) {
-	switch wire {
-	case commandWireMutationBatch:
-		return CommandMutationBatch, true
-	case commandWireSessionRetire:
-		return CommandSessionRetire, true
-	case commandWireSessionRelease:
-		return CommandSessionRelease, true
-	case commandWireSessionOpen:
-		return CommandSessionOpen, true
-	case commandWireSessionRenew:
-		return CommandSessionRenew, true
-	case commandWireSessionRevoke:
-		return CommandSessionRevoke, true
-	case commandWireTransaction:
-		return CommandTransaction, true
-	case commandWireRequestLedger:
-		return CommandRequestLedger, true
-	case commandWireRouteGate:
-		return CommandRouteGate, true
-	case commandWireExecutionPin:
-		return CommandExecutionPin, true
-	case commandWireRetainedPrune:
-		return CommandRetainedPrune, true
-	case commandWireSplitCaptureActivate:
-		return CommandSplitCaptureActivate, true
-	case commandWireSplitCaptureRetire:
-		return CommandSplitCaptureRetire, true
-	default:
-		return 0, false
-	}
-}
-
-func validateDecodedCommandScalars(view CommandView) error {
-	if !nonzero128(view.ClusterID) || !nonzero128(view.ClusterIncarnation) ||
-		!nonzero128(view.ShardIncarnation) || !nonzero128(view.GroupID) ||
-		!nonzero128(view.ClientID) || !nonzeroDigest(view.Fingerprint) {
-		return semantic("command contains a zero identity or fingerprint")
-	}
-	if view.TopologyRecoveryEpoch == 0 || view.AllocationGeneration == 0 ||
-		view.ReplicaSetVersion == 0 || view.ActivePolicyGeneration == 0 ||
-		view.ProtectionEpoch == 0 || view.OwnershipEpoch == 0 ||
-		view.SchemaGeneration == 0 || view.RoutingVersion == 0 ||
-		view.RouteGeneration == 0 {
-		return semantic("command contains a zero generation, epoch, or sequence")
-	}
-	return validateCommandClientTuple(
-		view.kind, view.ClientEpoch, view.ClientSequence, view.AckThrough,
-	)
 }
 
 func validateCommandClientTuple(kind CommandKind, epoch, sequence, ackThrough uint64) error {

@@ -24,6 +24,41 @@ func (runtime *Runtime) checkNoPendingSettlement() error {
 	return nil
 }
 
+func (runtime *Runtime) reserveInputOrFail() error {
+	if err := runtime.reserveProtocolInput(); err != nil {
+		if deterministicPersistFailure(err) {
+			return runtime.fail(err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (runtime *Runtime) beginEmptyInput() error {
+	if err := runtime.requireEmptyInputWindow(); err != nil {
+		return err
+	}
+	return runtime.reserveInputOrFail()
+}
+
+func (runtime *Runtime) admitCommandOrFail(data []byte) error {
+	if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
+		if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
+			errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
+			return runtime.fail(err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (runtime *Runtime) releaseFailedProposal(bytes int64) {
+	if runtime.memory != nil && bytes > 0 {
+		runtime.memory.Raft.Release(bytes)
+		runtime.proposalMemoryReserved -= bytes
+	}
+}
+
 func (runtime *Runtime) requireEmptyInputWindow() error {
 	if err := runtime.checkNoPendingSettlement(); err != nil {
 		return err
@@ -91,18 +126,11 @@ func (runtime *Runtime) Propose(data []byte) error {
 	} else if err := runtime.requireEmptyInputWindow(); err != nil {
 		return err
 	}
-	if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
-		if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
-			errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
-			return runtime.fail(err)
-		}
+	if err := runtime.admitCommandOrFail(data); err != nil {
 		return err
 	}
 	if !continuing {
-		if err := runtime.reserveProtocolInput(); err != nil {
-			if deterministicPersistFailure(err) {
-				return runtime.fail(err)
-			}
+		if err := runtime.reserveInputOrFail(); err != nil {
 			return err
 		}
 	}
@@ -111,10 +139,7 @@ func (runtime *Runtime) Propose(data []byte) error {
 	}
 	runtime.node.AbsorbStampFloor(replication.CommandCommitTimestampFloor(data))
 	if err := runtime.node.Propose(data); err != nil {
-		if runtime.memory != nil && dataBytes > 0 {
-			runtime.memory.Raft.Release(dataBytes)
-			runtime.proposalMemoryReserved -= dataBytes
-		}
+		runtime.releaseFailedProposal(dataBytes)
 		return err
 	}
 	runtime.proposalBatchEntries++
@@ -135,13 +160,7 @@ func (runtime *Runtime) ProposeClockTick() (hlc.Timestamp, error) {
 	if runtime.proposalBatchEntries != 0 {
 		return hlc.Timestamp{}, raftmodel.ErrReadyPending
 	}
-	if err := runtime.requireEmptyInputWindow(); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return hlc.Timestamp{}, runtime.fail(err)
-		}
+	if err := runtime.beginEmptyInput(); err != nil {
 		return hlc.Timestamp{}, err
 	}
 	stamp, err := runtime.node.ProposeClockTick()
@@ -175,11 +194,7 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 			return raftmodel.ErrAdmissionBound
 		}
 		total += dataBytes
-		if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
-			if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
-				errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
-				return runtime.fail(err)
-			}
+		if err := runtime.admitCommandOrFail(data); err != nil {
 			return err
 		}
 	}
@@ -188,20 +203,14 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 	for _, data := range commands {
 		runtime.node.AbsorbStampFloor(replication.CommandCommitTimestampFloor(data))
 	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return runtime.fail(err)
-		}
+	if err := runtime.reserveInputOrFail(); err != nil {
 		return err
 	}
 	if err := runtime.reserveProposalMemory(total); err != nil {
 		return err
 	}
 	if err := runtime.node.ProposeBatch(commands); err != nil {
-		if runtime.memory != nil && total > 0 {
-			runtime.memory.Raft.Release(total)
-			runtime.proposalMemoryReserved -= total
-		}
+		runtime.releaseFailedProposal(total)
 		return err
 	}
 	runtime.proposalBatchEntries = len(commands)
@@ -213,13 +222,7 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 // the existing model-checked Raft path. Runtime does not itself authorize
 // membership or grant serving authority. Nil means only local core admission.
 func (runtime *Runtime) ProposeConfChange(change pb.ConfChangeI) error {
-	if err := runtime.requireEmptyInputWindow(); err != nil {
-		return err
-	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return runtime.fail(err)
-		}
+	if err := runtime.beginEmptyInput(); err != nil {
 		return err
 	}
 	runtime.invalidateAuthority()
@@ -262,10 +265,7 @@ func (runtime *Runtime) stepMessage(message *pb.Message, owned bool) error {
 	if message.GetTo() != runtime.identity.MemberID {
 		return errors.New("raftmember: ordinary message targets another member")
 	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return runtime.fail(err)
-		}
+	if err := runtime.reserveInputOrFail(); err != nil {
 		return err
 	}
 	// A pre-vote message carries a term its sender has not adopted, so it is
@@ -291,13 +291,7 @@ func (runtime *Runtime) stepMessage(message *pb.Message, owned bool) error {
 // Tick advances exactly one logical Raft tick. Runtime supplies no wall-clock
 // cadence and owns no timer.
 func (runtime *Runtime) Tick() error {
-	if err := runtime.requireEmptyInputWindow(); err != nil {
-		return err
-	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return runtime.fail(err)
-		}
+	if err := runtime.beginEmptyInput(); err != nil {
 		return err
 	}
 	if err := runtime.driveNodeCheckpoint(true); err != nil {
@@ -316,13 +310,7 @@ func (runtime *Runtime) Tick() error {
 
 // Campaign starts one local election attempt after Ready and WAL admission.
 func (runtime *Runtime) Campaign() error {
-	if err := runtime.requireEmptyInputWindow(); err != nil {
-		return err
-	}
-	if err := runtime.reserveProtocolInput(); err != nil {
-		if deterministicPersistFailure(err) {
-			return runtime.fail(err)
-		}
+	if err := runtime.beginEmptyInput(); err != nil {
 		return err
 	}
 	err := runtime.node.Campaign()
@@ -366,9 +354,7 @@ func (runtime *Runtime) DriveReady(
 			}
 			return DriveResult{}, err
 		}
-		runtime.proposalBatchEntries = 0
-		runtime.proposalBatchBytes = 0
-		runtime.releaseProposalMemory()
+		runtime.clearProposalBatch()
 		progress, ok := runtime.node.CurrentReady()
 		if !ok {
 			return DriveResult{}, runtime.fail(errors.New("captured Ready has no progress record"))

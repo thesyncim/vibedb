@@ -116,6 +116,11 @@ func (runtime *Runtime) ConfigureWALGeneration(options WALGenerationDriverOption
 	return nil
 }
 
+func clearWALKey(key *raftstore.Key) {
+	clear(key.Material[:])
+	clear(key.Wrapped)
+}
+
 func newWALGenerationDriver(options WALGenerationDriverOptions) *walGenerationDriver {
 	key := options.Key
 	key.Wrapped = append([]byte(nil), options.Key.Wrapped...)
@@ -426,6 +431,10 @@ var walGenerationCapture = func(
 	return apply.CaptureWALBase(options)
 }
 
+func walMaintenancePanic(recovered any) error {
+	return fmt.Errorf("%w: %v", ErrWALMaintenancePanic, recovered)
+}
+
 func runWALGenerationBuild(
 	driver *walGenerationDriver,
 	wal *raftstore.Store,
@@ -439,9 +448,7 @@ func runWALGenerationBuild(
 			if result.builder != nil {
 				_ = result.builder.Close()
 			}
-			result = walGenerationBuildResult{
-				err: fmt.Errorf("%w: %v", ErrWALMaintenancePanic, recovered), panicked: true,
-			}
+			result = walGenerationBuildResult{err: walMaintenancePanic(recovered), panicked: true}
 		}
 	}()
 	baseIndex, err := wal.SnapshotIndex()
@@ -646,9 +653,7 @@ func (runtime *Runtime) walGenerationSettleStep() func(
 	) (result walGenerationSettleResult) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				result = walGenerationSettleResult{
-					err: fmt.Errorf("%w: %v", ErrWALMaintenancePanic, recovered), panicked: true,
-				}
+				result = walGenerationSettleResult{err: walMaintenancePanic(recovered), panicked: true}
 			}
 		}()
 		var closeErr error
@@ -684,19 +689,17 @@ func (runtime *Runtime) consumeWALGenerationSettle(
 	driver *walGenerationDriver,
 	result walGenerationSettleResult,
 ) {
-	if result.panicked {
-		runtime.releaseWALSettlementWindow()
-		driver.state = walGenIdle
-		_ = runtime.fail(result.err)
-		return
-	}
-	if result.pending {
+	if result.pending && !result.panicked {
 		driver.state = walGenActivationPending
 		runtime.reportWALGenerationError(driver, result.err)
 		return
 	}
 	runtime.releaseWALSettlementWindow()
 	driver.state = walGenIdle
+	if result.panicked {
+		_ = runtime.fail(result.err)
+		return
+	}
 	runtime.reportWALGenerationError(driver, result.err)
 }
 

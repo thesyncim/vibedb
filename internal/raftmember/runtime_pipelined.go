@@ -197,9 +197,18 @@ func (p *pipelinedRuntime) deliverResponse(
 	return err
 }
 
-func (p *pipelinedRuntime) driveResponses(
-	send func(OutboundMessage) error,
-) (DriveResult, bool, error) {
+func (p *pipelinedRuntime) driveResponseAt(responses []*pb.Message, index *int, label string, send func(OutboundMessage) error) (DriveResult, bool, error) {
+	if *index < 0 || *index > len(responses) {
+		return DriveResult{}, true, p.runtime.fail(errors.New("raftmember: " + label + " response cursor corrupt"))
+	}
+	if err := p.deliverResponse(responses[*index], send); err != nil {
+		return DriveResult{}, true, err
+	}
+	*index++
+	return DriveResult{Kind: DriveMessage}, true, nil
+}
+
+func (p *pipelinedRuntime) driveResponses(send func(OutboundMessage) error) (DriveResult, bool, error) {
 	// The existing apply machinery temporarily owns Node.phase. Local append
 	// responses mutate RawNode and therefore wait until the apply task has
 	// reached FinishPipelinedApply and restored PhaseIdle.
@@ -213,33 +222,20 @@ func (p *pipelinedRuntime) driveResponses(
 				p.appendCompleted.pop()
 				continue
 			}
-			if int(completion.responseIndex) > len(responses) {
-				return DriveResult{}, true, p.runtime.fail(errors.New("raftmember: append response cursor corrupt"))
-			}
-			if err := p.deliverResponse(responses[completion.responseIndex], send); err != nil {
-				return DriveResult{}, true, err
-			}
-			completion.responseIndex++
-			return DriveResult{Kind: DriveMessage}, true, nil
+			idx := int(completion.responseIndex)
+			res, done, err := p.driveResponseAt(responses, &idx, "append", send)
+			completion.responseIndex = uint16(idx)
+			return res, done, err
 		}
 		if p.applyCurrent.message == nil || !p.applyFinished {
 			return DriveResult{}, false, nil
 		}
 		responses := p.applyCurrent.message.GetResponses()
 		if p.applyResponseIndex == len(responses) {
-			p.applyCurrent = pipelinedApplyTask{}
-			p.applyResponseIndex = 0
-			p.applyFinished = false
+			p.applyCurrent, p.applyResponseIndex, p.applyFinished = pipelinedApplyTask{}, 0, false
 			continue
 		}
-		if p.applyResponseIndex < 0 || p.applyResponseIndex > len(responses) {
-			return DriveResult{}, true, p.runtime.fail(errors.New("raftmember: apply response cursor corrupt"))
-		}
-		if err := p.deliverResponse(responses[p.applyResponseIndex], send); err != nil {
-			return DriveResult{}, true, err
-		}
-		p.applyResponseIndex++
-		return DriveResult{Kind: DriveMessage}, true, nil
+		return p.driveResponseAt(responses, &p.applyResponseIndex, "apply", send)
 	}
 }
 
@@ -416,9 +412,7 @@ driveDirect:
 			}
 		}
 	}
-	runtime.proposalBatchEntries = 0
-	runtime.proposalBatchBytes = 0
-	runtime.releaseProposalMemory()
+	runtime.clearProposalBatch()
 	runtime.node.ReleasePipelinedMessages(ready.Messages)
 	result := DriveResult{Kind: DriveCaptured, ReadOutcomes: ready.ReadOutcomes,
 		ProposalCount: proposalCount, ProposalBytes: proposalBytes}

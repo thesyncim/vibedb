@@ -14,9 +14,37 @@ const (
 	pipelinedResultCapacity  = 8
 )
 
-// pipelinedMessageQueue is an owner-thread-only fixed ring. Pipelined Ready
-// admission proves capacity before RawNode transfers ownership, so overflow is
-// always an invariant failure rather than a reason to grow on the hot path.
+// fixedRing helpers operate on owner-thread-only fixed inline arrays so
+// Pipelined Ready admission never allocates or grows on the hot path.
+func ringPush[T any](items []T, head, count *uint16, value T) bool {
+	if int(*count) == len(items) {
+		return false
+	}
+	items[(int(*head)+int(*count))%len(items)] = value
+	*count++
+	return true
+}
+
+func ringFront[T any](items []T, head, count uint16) (*T, bool) {
+	if count == 0 {
+		return nil, false
+	}
+	return &items[head], true
+}
+
+func ringPop[T any](items []T, head, count *uint16) (T, bool) {
+	if *count == 0 {
+		var zero T
+		return zero, false
+	}
+	value := items[*head]
+	var zero T
+	items[*head] = zero
+	*head = uint16((int(*head) + 1) % len(items))
+	*count--
+	return value, true
+}
+
 type pipelinedMessageQueue struct {
 	items [pipelinedMessageCapacity]*pb.Message
 	head  uint16
@@ -24,31 +52,19 @@ type pipelinedMessageQueue struct {
 }
 
 func (q *pipelinedMessageQueue) push(message *pb.Message) bool {
-	if message == nil || int(q.count) == len(q.items) {
-		return false
-	}
-	position := (int(q.head) + int(q.count)) % len(q.items)
-	q.items[position] = message
-	q.count++
-	return true
+	return message != nil && ringPush(q.items[:], &q.head, &q.count, message)
 }
 
 func (q *pipelinedMessageQueue) front() (*pb.Message, bool) {
-	if q.count == 0 {
-		return nil, false
+	if p, ok := ringFront(q.items[:], q.head, q.count); ok {
+		return *p, true
 	}
-	return q.items[q.head], true
+	return nil, false
 }
 
 func (q *pipelinedMessageQueue) pop() *pb.Message {
-	message, ok := q.front()
-	if !ok {
-		return nil
-	}
-	q.items[q.head] = nil
-	q.head = uint16((int(q.head) + 1) % len(q.items))
-	q.count--
-	return message
+	m, _ := ringPop(q.items[:], &q.head, &q.count)
+	return m
 }
 
 func (q *pipelinedMessageQueue) len() int       { return int(q.count) }
@@ -73,31 +89,14 @@ type pipelinedAppendCompletionQueue struct {
 }
 
 func (q *pipelinedAppendCompletionQueue) push(completion pipelinedAppendCompletion) bool {
-	if completion.message == nil || int(q.count) == len(q.items) {
-		return false
-	}
-	position := (int(q.head) + int(q.count)) % len(q.items)
-	q.items[position] = completion
-	q.count++
-	return true
+	return completion.message != nil && ringPush(q.items[:], &q.head, &q.count, completion)
 }
 
 func (q *pipelinedAppendCompletionQueue) front() (*pipelinedAppendCompletion, bool) {
-	if q.count == 0 {
-		return nil, false
-	}
-	return &q.items[q.head], true
+	return ringFront(q.items[:], q.head, q.count)
 }
 
-func (q *pipelinedAppendCompletionQueue) pop() {
-	if q.count == 0 {
-		return
-	}
-	q.items[q.head] = pipelinedAppendCompletion{}
-	q.head = uint16((int(q.head) + 1) % len(q.items))
-	q.count--
-}
-
+func (q *pipelinedAppendCompletionQueue) pop()     { _, _ = ringPop(q.items[:], &q.head, &q.count) }
 func (q *pipelinedAppendCompletionQueue) len() int { return int(q.count) }
 
 type pipelinedApplyTask struct {
@@ -112,31 +111,19 @@ type pipelinedApplyQueue struct {
 }
 
 func (q *pipelinedApplyQueue) push(task pipelinedApplyTask) bool {
-	if task.message == nil || int(q.count) == len(q.items) {
-		return false
-	}
-	position := (int(q.head) + int(q.count)) % len(q.items)
-	q.items[position] = task
-	q.count++
-	return true
+	return task.message != nil && ringPush(q.items[:], &q.head, &q.count, task)
 }
 
 func (q *pipelinedApplyQueue) front() (pipelinedApplyTask, bool) {
-	if q.count == 0 {
-		return pipelinedApplyTask{}, false
+	if p, ok := ringFront(q.items[:], q.head, q.count); ok {
+		return *p, true
 	}
-	return q.items[q.head], true
+	return pipelinedApplyTask{}, false
 }
 
 func (q *pipelinedApplyQueue) pop() pipelinedApplyTask {
-	task, ok := q.front()
-	if !ok {
-		return pipelinedApplyTask{}
-	}
-	q.items[q.head] = pipelinedApplyTask{}
-	q.head = uint16((int(q.head) + 1) % len(q.items))
-	q.count--
-	return task
+	t, _ := ringPop(q.items[:], &q.head, &q.count)
+	return t
 }
 
 func (q *pipelinedApplyQueue) len() int       { return int(q.count) }
@@ -149,6 +136,30 @@ type pipelinedRingIndex struct {
 	_     [56]byte
 }
 
+func spscPush[T any](head, tail *pipelinedRingIndex, items []T, value T) bool {
+	t := tail.value.Load()
+	if t-head.value.Load() >= uint64(len(items)) {
+		return false
+	}
+	items[t%uint64(len(items))] = value
+	tail.value.Store(t + 1)
+	return true
+}
+
+func spscPop[T any](head, tail *pipelinedRingIndex, items []T) (T, bool) {
+	h := head.value.Load()
+	if h == tail.value.Load() {
+		var zero T
+		return zero, false
+	}
+	pos := h % uint64(len(items))
+	value := items[pos]
+	var zero T
+	items[pos] = zero
+	head.value.Store(h + 1)
+	return value, true
+}
+
 // pipelinedAppendRing is the single-owner-to-single-worker scheduling lane.
 // Publication of tail happens after the slot write; publication of head
 // happens after the slot has been copied and cleared.
@@ -159,41 +170,27 @@ type pipelinedAppendRing struct {
 }
 
 func (q *pipelinedAppendRing) push(work pipelinedAppendWork) bool {
-	tail := q.tail.value.Load()
-	if tail-q.head.value.Load() >= uint64(len(q.items)) {
-		return false
-	}
-	q.items[tail%uint64(len(q.items))] = work
-	q.tail.value.Store(tail + 1)
-	return true
+	return spscPush(&q.head, &q.tail, q.items[:], work)
 }
 
 func (q *pipelinedAppendRing) front() (pipelinedAppendWork, bool) {
-	head := q.head.value.Load()
-	if head == q.tail.value.Load() {
+	h := q.head.value.Load()
+	if h == q.tail.value.Load() {
 		return pipelinedAppendWork{}, false
 	}
-	return q.items[head%uint64(len(q.items))], true
+	return q.items[h%uint64(len(q.items))], true
 }
 
 // copyPrefix copies the bounded contiguous prefix currently available in the
 // ring without retiring any slot. Node-wide persistence must first accept the
 // complete series; only then may popN release the copied entries. The caller
 // owns dst and must pass a capacity no larger than MaxPersistGroupBatches.
-func (q *pipelinedAppendRing) copyPrefix(
-	dst *[raftstore.MaxPersistGroupBatches]pipelinedAppendWork,
-) int {
+func (q *pipelinedAppendRing) copyPrefix(dst *[raftstore.MaxPersistGroupBatches]pipelinedAppendWork) int {
 	if q == nil || dst == nil {
 		return 0
 	}
 	head := q.head.value.Load()
-	available := q.tail.value.Load() - head
-	if available == 0 {
-		return 0
-	}
-	if available > uint64(len(dst)) {
-		available = uint64(len(dst))
-	}
+	available := min(q.tail.value.Load()-head, uint64(len(dst)))
 	for index := uint64(0); index < available; index++ {
 		dst[index] = q.items[(head+index)%uint64(len(q.items))]
 	}
@@ -219,20 +216,10 @@ func (q *pipelinedAppendRing) popN(count int) bool {
 }
 
 func (q *pipelinedAppendRing) pop() (pipelinedAppendWork, bool) {
-	head := q.head.value.Load()
-	work, ok := q.front()
-	if !ok {
-		return pipelinedAppendWork{}, false
-	}
-	position := head % uint64(len(q.items))
-	q.items[position] = pipelinedAppendWork{}
-	q.head.value.Store(head + 1)
-	return work, true
+	return spscPop(&q.head, &q.tail, q.items[:])
 }
 
-func (q *pipelinedAppendRing) len() int {
-	return int(q.tail.value.Load() - q.head.value.Load())
-}
+func (q *pipelinedAppendRing) len() int { return int(q.tail.value.Load() - q.head.value.Load()) }
 
 type pipelinedAppendResult struct {
 	works [raftstore.MaxPersistGroupBatches]pipelinedAppendWork
@@ -248,27 +235,11 @@ type pipelinedResultRing struct {
 }
 
 func (q *pipelinedResultRing) push(result pipelinedAppendResult) bool {
-	tail := q.tail.value.Load()
-	if tail-q.head.value.Load() >= uint64(len(q.items)) {
-		return false
-	}
-	q.items[tail%uint64(len(q.items))] = result
-	q.tail.value.Store(tail + 1)
-	return true
+	return spscPush(&q.head, &q.tail, q.items[:], result)
 }
 
 func (q *pipelinedResultRing) pop() (pipelinedAppendResult, bool) {
-	head := q.head.value.Load()
-	if head == q.tail.value.Load() {
-		return pipelinedAppendResult{}, false
-	}
-	position := head % uint64(len(q.items))
-	result := q.items[position]
-	q.items[position] = pipelinedAppendResult{}
-	q.head.value.Store(head + 1)
-	return result, true
+	return spscPop(&q.head, &q.tail, q.items[:])
 }
 
-func (q *pipelinedResultRing) len() int {
-	return int(q.tail.value.Load() - q.head.value.Load())
-}
+func (q *pipelinedResultRing) len() int { return int(q.tail.value.Load() - q.head.value.Load()) }

@@ -1,8 +1,6 @@
 package replication
 
 import (
-	"encoding/binary"
-
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 )
 
@@ -30,34 +28,12 @@ func MeasureTransactionMutationBytes(
 	if len(batches) == 1 {
 		layout.InlineRelationID = batches[0].Relation
 	}
-	total := uint64(0)
-	for batchIndex := range batches {
-		batch := &batches[batchIndex]
-		if len(batches) > 1 {
-			var ok bool
-			total, ok = checkedAdd(total, relationBatchHeaderBytes, MaxCommandBytes)
-			if !ok {
-				return TransactionMutationBytesLayout{}, ErrEnvelopeTooLarge
-			}
-		}
-		for mutationIndex := range batch.Mutations {
-			mutation := &batch.Mutations[mutationIndex]
-			if err := validateMutation(*mutation); err != nil {
-				return TransactionMutationBytesLayout{}, err
-			}
-			mutationBytes := uint64(mutationHeaderBytes + len(mutation.Key) + mutationWireValueBytes(*mutation))
-			var ok bool
-			total, ok = checkedAdd(total, mutationBytes, MaxCommandBytes)
-			if !ok {
-				return TransactionMutationBytesLayout{}, ErrEnvelopeTooLarge
-			}
-		}
-		if len(batch.Mutations) > MaxMutations-int(layout.MutationCount) {
-			return TransactionMutationBytesLayout{}, ErrEnvelopeTooLarge
-		}
-		layout.MutationCount += uint32(len(batch.Mutations))
+	total, count, err := measureRelationBatches(batches, 0)
+	if err != nil {
+		return TransactionMutationBytesLayout{}, err
 	}
 	layout.Bytes = int(total)
+	layout.MutationCount = count
 	return layout, nil
 }
 
@@ -76,44 +52,7 @@ func AppendTransactionMutationBytes(
 	}
 	start := len(dst)
 	dst = extendZeroed(dst, layout.Bytes)
-	frame := dst[start:]
-	cursor := 0
-	for batchIndex := range batches {
-		batch := &batches[batchIndex]
-		headerAt := cursor
-		if layout.RelationCount > 1 {
-			binary.LittleEndian.PutUint16(frame[cursor:cursor+2], uint16(batch.Relation))
-			binary.LittleEndian.PutUint16(frame[cursor+2:cursor+4], uint16(len(batch.Mutations)))
-			cursor += relationBatchHeaderBytes
-		}
-		payloadAt := cursor
-		for mutationIndex := range batch.Mutations {
-			mutation := &batch.Mutations[mutationIndex]
-			frame[cursor] = byte(mutation.Kind)
-			frame[cursor+1] = mutationFlags(*mutation)
-			binary.LittleEndian.PutUint16(frame[cursor+2:cursor+4], uint16(len(mutation.Key)))
-			binary.LittleEndian.PutUint32(frame[cursor+4:cursor+8], uint32(mutationWireValueBytes(*mutation)))
-			cursor += mutationHeaderBytes
-			cursor += copy(frame[cursor:], mutation.Key)
-			if mutation.Kind.carriesCompare() {
-				binary.LittleEndian.PutUint64(frame[cursor:cursor+8], mutation.ExpectedValueLength)
-				copy(frame[cursor+8:cursor+mutationDigestCompareBytes], mutation.ExpectedValueDigest[:])
-				cursor += mutationDigestCompareBytes
-			}
-			if !mutation.Kind.compareOnly() {
-				cursor += copy(frame[cursor:], mutation.Value)
-			}
-			if mutation.Times != nil {
-				cursor += copy(frame[cursor:], mutation.Times[:])
-			}
-		}
-		if layout.RelationCount > 1 {
-			binary.LittleEndian.PutUint32(
-				frame[headerAt+4:headerAt+8], uint32(cursor-payloadAt),
-			)
-		}
-	}
-	if cursor != layout.Bytes {
+	if appendRelationBatches(dst[start:], batches) != layout.Bytes {
 		return dst[:start], TransactionMutationBytesLayout{}, ErrEnvelopeCorrupt
 	}
 	return dst, layout, nil

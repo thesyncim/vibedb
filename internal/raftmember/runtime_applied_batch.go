@@ -97,48 +97,13 @@ func (batch AppliedBatch) FinalPublication() raftmodel.Publication {
 // LookupCompletion resolves the owned deterministic completion for one
 // nonempty command. hasCommand is false for an empty Raft no-op. The lookup is
 // intentionally performed only when a serving settlement sink needs it.
-func (batch AppliedBatch) LookupCompletion(
-	index int,
-) (lookup replicatedstate.CompletionLookup, hasCommand bool, err error) {
-	entry, ok := batch.normal.Entry(index)
-	if !ok {
-		return replicatedstate.CompletionLookup{}, false, errors.New("raftmember: applied result index out of range")
-	}
-	if len(entry.Data) == 0 {
-		return replicatedstate.CompletionLookup{}, false, nil
-	}
-	if batch.apply == nil {
-		return replicatedstate.CompletionLookup{}, true, ErrRuntimeClosed
-	}
-	if completion, ok := batch.normal.Completion(index); ok {
-		lookup, err = lookupOriginalCompletion(entry, completion, nil, false)
-		return lookup, true, err
-	}
-	lookup, err = batch.apply.LookupCompletion(entry.Data)
-	return lookup, true, err
+func (batch AppliedBatch) LookupCompletion(index int) (replicatedstate.CompletionLookup, bool, error) {
+	return batch.resolveCompletion(index, nil, false, nil)
 }
 
 // LookupCompletionInto is LookupCompletion with caller-owned result storage.
-func (batch AppliedBatch) LookupCompletionInto(
-	index int,
-	dst []byte,
-) (lookup replicatedstate.CompletionLookup, hasCommand bool, err error) {
-	entry, ok := batch.normal.Entry(index)
-	if !ok {
-		return replicatedstate.CompletionLookup{}, false, errors.New("raftmember: applied result index out of range")
-	}
-	if len(entry.Data) == 0 {
-		return replicatedstate.CompletionLookup{}, false, nil
-	}
-	if batch.apply == nil {
-		return replicatedstate.CompletionLookup{}, true, ErrRuntimeClosed
-	}
-	if completion, ok := batch.normal.Completion(index); ok {
-		lookup, err = lookupOriginalCompletion(entry, completion, dst, true)
-		return lookup, true, err
-	}
-	lookup, err = batch.apply.LookupCompletionInto(entry.Data, dst)
-	return lookup, true, err
+func (batch AppliedBatch) LookupCompletionInto(index int, dst []byte) (replicatedstate.CompletionLookup, bool, error) {
+	return batch.resolveCompletion(index, dst, true, nil)
 }
 
 // BeginCompletionLookup captures one exact durable cut for every completion
@@ -175,10 +140,16 @@ func (batch AppliedBatch) LookupCompletionIntoWorkspace(
 	workspace *AppliedBatchCompletionWorkspace,
 	index int,
 	dst []byte,
-) (lookup replicatedstate.CompletionLookup, hasCommand bool, err error) {
+) (replicatedstate.CompletionLookup, bool, error) {
 	if workspace == nil || workspace.owner != batch.apply || workspace.source != batch.source {
 		return replicatedstate.CompletionLookup{}, false, replicatedstate.ErrCompletionWorkspaceBusy
 	}
+	return batch.resolveCompletion(index, dst, true, workspace)
+}
+
+func (batch AppliedBatch) resolveCompletion(
+	index int, dst []byte, into bool, workspace *AppliedBatchCompletionWorkspace,
+) (lookup replicatedstate.CompletionLookup, hasCommand bool, err error) {
 	entry, ok := batch.normal.Entry(index)
 	if !ok {
 		return replicatedstate.CompletionLookup{}, false, errors.New("raftmember: applied result index out of range")
@@ -186,11 +157,20 @@ func (batch AppliedBatch) LookupCompletionIntoWorkspace(
 	if len(entry.Data) == 0 {
 		return replicatedstate.CompletionLookup{}, false, nil
 	}
+	if batch.apply == nil {
+		return replicatedstate.CompletionLookup{}, true, ErrRuntimeClosed
+	}
 	if completion, ok := batch.normal.Completion(index); ok {
-		lookup, err = lookupOriginalCompletion(entry, completion, dst, true)
+		lookup, err = lookupOriginalCompletion(entry, completion, dst, into)
 		return lookup, true, err
 	}
-	lookup, err = batch.apply.LookupCompletionIntoWorkspace(&workspace.apply, entry.Data, dst)
+	if workspace != nil {
+		lookup, err = batch.apply.LookupCompletionIntoWorkspace(&workspace.apply, entry.Data, dst)
+	} else if into {
+		lookup, err = batch.apply.LookupCompletionInto(entry.Data, dst)
+	} else {
+		lookup, err = batch.apply.LookupCompletion(entry.Data)
+	}
 	return lookup, true, err
 }
 

@@ -115,39 +115,17 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 		respIndex = mlastIndex
 		accepted = true
 	}
-	if accepted {
-		s := r.allocSyncMsgSlab()
-		s.from = r.id
-		s.to = m.GetFrom()
-		s.index = respIndex
-		s.term = r.Term
-		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
-		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-		r.traceSendMessage(&s.msg)
-		return
-	}
-	r.logger.Debugf("%x [logterm: %d, index: %d] rejected MsgApp [logterm: %d, index: %d] from %x",
-		r.id, r.raftLog.zeroTermOnOutOfBounds(r.raftLog.term(m.GetIndex())), m.GetIndex(), m.GetLogTerm(), m.GetIndex(), m.GetFrom())
-
-	hintIndex := min(m.GetIndex(), r.raftLog.lastIndex())
-	hintIndex, hintTerm := r.raftLog.findConflictByTerm(hintIndex, m.GetLogTerm())
 	s := r.allocSyncMsgSlab()
-	s.from = r.id
-	s.to = m.GetFrom()
-	s.index = m.GetIndex()
-	s.reject = true
-	s.rejectHint = hintIndex
-	s.logTerm = hintTerm
-	s.term = r.Term
-	s.msg = pb.Message{
-		From:       &s.from,
-		To:         &s.to,
-		Type:       &ptrMsgAppResp,
-		Index:      &s.index,
-		Reject:     &s.reject,
-		RejectHint: &s.rejectHint,
-		LogTerm:    &s.logTerm,
-		Term:       &s.term,
+	s.from, s.to, s.index, s.term = r.id, m.GetFrom(), m.GetIndex(), r.Term
+	s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
+	if accepted {
+		s.index = respIndex
+	} else {
+		r.logger.Debugf("%x [logterm: %d, index: %d] rejected MsgApp [logterm: %d, index: %d] from %x",
+			r.id, r.raftLog.zeroTermOnOutOfBounds(r.raftLog.term(m.GetIndex())), m.GetIndex(), m.GetLogTerm(), m.GetIndex(), m.GetFrom())
+		hintIndex, hintTerm := r.raftLog.findConflictByTerm(min(m.GetIndex(), r.raftLog.lastIndex()), m.GetLogTerm())
+		s.reject, s.rejectHint, s.logTerm = true, hintIndex, hintTerm
+		s.msg.Reject, s.msg.RejectHint, s.msg.LogTerm = &s.reject, &s.rejectHint, &s.logTerm
 	}
 	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
 	r.traceSendMessage(&s.msg)

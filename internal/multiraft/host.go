@@ -705,14 +705,7 @@ func (host *Host) Remove(key raftmember.GroupKey) error {
 		}
 		host.finishTrackedGroup(group, ProposalGroupRemoved)
 		group.retiring = true
-		host.removeFromActive(group)
-		if group.idleQuiescent {
-			clearQuiescenceAgreement(group)
-			group.idleQuiescent = false
-			if host.quiescentGroups > 0 {
-				host.quiescentGroups--
-			}
-		}
+		host.leaveActiveAndQuiescence(group)
 		host.snapshotRev++
 	}
 	if group.runtime != nil {
@@ -789,10 +782,7 @@ func (host *Host) clearQueues() {
 		group.activeIdx = -1
 		clearQuiescenceAgreement(group)
 		group.idleQuiescent = false
-		group.idleTicks = 0
-		group.idleReadIndexPending = 0
-		group.idleReadIndexTerm = 0
-		group.idleReadIndexLeader = 0
+		resetGroupIdleMetrics(group)
 	}
 	clear(host.activeOrder)
 	host.activeOrder = nil

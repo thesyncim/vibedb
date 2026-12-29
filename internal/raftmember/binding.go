@@ -146,13 +146,12 @@ func bindingFromIdentity(
 //
 // This function does not call BeginIncarnation, construct a Node, or grant
 // serving authority.
-func BindPreparedSQL(
-	wal *raftstore.Store,
+func bindPrepared(
+	binding sqldriver.ReplicatedShardStoreBinding,
+	err error,
 	database *sqldriver.Database,
-	authority sqldriver.ReplicatedAuthorityProfile,
 	userTable string,
 ) (sqldriver.ReplicatedShardStoreIdentity, error) {
-	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
 		return sqldriver.ReplicatedShardStoreIdentity{}, err
 	}
@@ -160,6 +159,16 @@ func BindPreparedSQL(
 		return sqldriver.ReplicatedShardStoreIdentity{}, ErrInvalidDatabase
 	}
 	return database.BindReplicatedShardStore(binding, userTable)
+}
+
+func BindPreparedSQL(
+	wal *raftstore.Store,
+	database *sqldriver.Database,
+	authority sqldriver.ReplicatedAuthorityProfile,
+	userTable string,
+) (sqldriver.ReplicatedShardStoreIdentity, error) {
+	binding, err := BindingFromWAL(wal, authority)
+	return bindPrepared(binding, err, database, userTable)
 }
 
 // BindPreparedNodeSQL publishes the exact replicated SQL identity for one
@@ -171,13 +180,7 @@ func BindPreparedNodeSQL(
 	userTable string,
 ) (sqldriver.ReplicatedShardStoreIdentity, error) {
 	binding, err := BindingFromNodeGroup(group, authority)
-	if err != nil {
-		return sqldriver.ReplicatedShardStoreIdentity{}, err
-	}
-	if database == nil {
-		return sqldriver.ReplicatedShardStoreIdentity{}, ErrInvalidDatabase
-	}
-	return database.BindReplicatedShardStore(binding, userTable)
+	return bindPrepared(binding, err, database, userTable)
 }
 
 // OpenBoundSQLForSettlement recovers only the crash window in which the SQL

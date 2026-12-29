@@ -88,31 +88,18 @@ func OpenBoundSQLWithApplyForGenerationActivation(
 	if err != nil {
 		return nil, nil, err
 	}
-	if expectedSQL.Binding != binding {
-		return nil, nil, ErrBindingMismatch
-	}
-	database, err := sqldriver.OpenReplicatedShardStoreWithApply(
-		path, expectedSQL, expectedApply, opening...,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
 	options := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: expectedApply.MaxSessions,
 		RetryWindow: expectedApply.RetryWindow,
 		TxnLimits:   expectedApply.TxnLimits,
 		Placement:   expectedApply.Placement,
 	}
-	claim, actual, err := database.OpenReplicatedApply(expectedSQL, bootstrap, options)
-	if err != nil || !actual.Equal(expectedApply) {
-		if claim != nil {
-			_ = claim.Close()
-		}
-		closeErr := database.Close()
-		if err == nil {
-			err = sqldriver.ErrReplicatedApplyMismatch
-		}
-		return nil, nil, errors.Join(err, closeErr)
+	database, claim, err := openBoundSQLPair(
+		path, binding, bootstrap, expectedSQL, expectedApply, options,
+		sqldriver.OpenReplicatedShardStoreWithApply, opening...,
+	)
+	if err != nil {
+		return nil, nil, err
 	}
 	activation, err := wal.PendingGenerationActivation()
 	if err == nil {

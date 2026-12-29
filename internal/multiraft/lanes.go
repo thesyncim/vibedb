@@ -272,8 +272,10 @@ func (set *ExecutionLanes) Add(runtime *raftmember.Runtime) error {
 	return set.addRuntime(runtime)
 }
 
-func (set *ExecutionLanes) withGroup(
+func (set *ExecutionLanes) withGroupInvalidated(
 	key raftmember.GroupKey,
+	countCall bool,
+	syncAllReadAuthority bool,
 	operation func(*Host) error,
 ) error {
 	lane, err := set.laneFor(key)
@@ -283,27 +285,36 @@ func (set *ExecutionLanes) withGroup(
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
 	lane.invalidateReadAuthorityGroupLocked(key)
-	lane.counters.calls.Add(1)
+	if countCall {
+		lane.counters.calls.Add(1)
+	}
 	if set.state.Load() != executionLanesOpen {
-		lane.counters.rejected.Add(1)
+		if countCall {
+			lane.counters.rejected.Add(1)
+		}
 		return ErrHostClosed
 	}
 	err = operation(lane.host)
-	if err != nil {
+	if countCall && err != nil {
 		lane.counters.rejected.Add(1)
 	}
 	lane.syncSnapshotLocked()
-	lane.refreshReadAuthorityGroupLocked(key)
+	if syncAllReadAuthority {
+		lane.syncReadAuthorityTableLocked()
+	} else {
+		lane.refreshReadAuthorityGroupLocked(key)
+	}
 	return err
+}
+
+func (set *ExecutionLanes) withGroup(key raftmember.GroupKey, operation func(*Host) error) error {
+	return set.withGroupInvalidated(key, true, false, operation)
 }
 
 // withGroupQueued executes a queue-only Host operation that cannot alter any
 // Runtime's leadership, term, authority token, or group membership, leaving
 // readAuthoritySnap intact for both key and all sibling groups.
-func (set *ExecutionLanes) withGroupQueued(
-	key raftmember.GroupKey,
-	operation func(*Host) error,
-) error {
+func (set *ExecutionLanes) withGroupQueued(key raftmember.GroupKey, operation func(*Host) error) error {
 	lane, err := set.lockGroup(key)
 	if err != nil {
 		return err
@@ -321,20 +332,9 @@ func (set *ExecutionLanes) Remove(key raftmember.GroupKey) error {
 }
 
 func (set *ExecutionLanes) QuiesceSQLGeneration(key raftmember.GroupKey) error {
-	lane, err := set.laneFor(key)
-	if err != nil {
-		return err
-	}
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	lane.invalidateReadAuthorityGroupLocked(key)
-	if set.state.Load() != executionLanesOpen {
-		return ErrHostClosed
-	}
-	err = lane.host.QuiesceSQLGeneration(key)
-	lane.syncSnapshotLocked()
-	lane.syncReadAuthorityTableLocked()
-	return err
+	return set.withGroupInvalidated(key, false, true, func(host *Host) error {
+		return host.QuiesceSQLGeneration(key)
+	})
 }
 
 func (set *ExecutionLanes) FenceCommittedSchemaGeneration(key raftmember.GroupKey) error {
@@ -360,20 +360,9 @@ func (set *ExecutionLanes) InstallSQLGeneration(
 	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
 	expectedApply sqldriver.ReplicatedApplyIdentity,
 ) error {
-	lane, err := set.laneFor(key)
-	if err != nil {
-		return err
-	}
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	lane.invalidateReadAuthorityGroupLocked(key)
-	if set.state.Load() != executionLanesOpen {
-		return ErrHostClosed
-	}
-	err = lane.host.InstallSQLGeneration(key, database, apply, expectedSQL, expectedApply)
-	lane.syncSnapshotLocked()
-	lane.refreshReadAuthorityGroupLocked(key)
-	return err
+	return set.withGroupInvalidated(key, false, false, func(host *Host) error {
+		return host.InstallSQLGeneration(key, database, apply, expectedSQL, expectedApply)
+	})
 }
 
 func (set *ExecutionLanes) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) error {
@@ -571,7 +560,36 @@ func (set *ExecutionLanes) WakeIfQuiescent(key raftmember.GroupKey) (bool, error
 	return woke, err
 }
 
-func (set *ExecutionLanes) WakeAll() int {
+func lockGroupValue[T any](set *ExecutionLanes, key raftmember.GroupKey, op func(*Host) (T, error)) (T, error) {
+	lane, err := set.lockGroup(key)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer lane.mu.Unlock()
+	result, err := op(lane.host)
+	if err != nil {
+		lane.counters.rejected.Add(1)
+	}
+	return result, err
+}
+
+func lockGroupPair[T, U any](set *ExecutionLanes, key raftmember.GroupKey, op func(*Host) (T, U, error)) (T, U, error) {
+	lane, err := set.lockGroup(key)
+	if err != nil {
+		var zt T
+		var zu U
+		return zt, zu, err
+	}
+	defer lane.mu.Unlock()
+	a, b, err := op(lane.host)
+	if err != nil {
+		lane.counters.rejected.Add(1)
+	}
+	return a, b, err
+}
+
+func (set *ExecutionLanes) sumAcrossLanes(op func(*Host) int) int {
 	if set == nil || set.state.Load() != executionLanesOpen {
 		return 0
 	}
@@ -580,57 +598,28 @@ func (set *ExecutionLanes) WakeAll() int {
 		lane := &set.lanes[index]
 		lane.mu.Lock()
 		if set.state.Load() == executionLanesOpen {
-			total += lane.host.WakeAll()
+			total += op(lane.host)
 		}
 		lane.mu.Unlock()
 	}
 	return total
+}
+
+func (set *ExecutionLanes) WakeAll() int {
+	return set.sumAcrossLanes((*Host).WakeAll)
 }
 
 // WakeQuiescentGroups applies Host.WakeQuiescentGroups to every lane.
 func (set *ExecutionLanes) WakeQuiescentGroups(match QuiescentMatch) int {
-	if set == nil || set.state.Load() != executionLanesOpen {
-		return 0
-	}
-	total := 0
-	for index := range set.lanes {
-		lane := &set.lanes[index]
-		lane.mu.Lock()
-		if set.state.Load() == executionLanesOpen {
-			total += lane.host.WakeQuiescentGroups(match)
-		}
-		lane.mu.Unlock()
-	}
-	return total
+	return set.sumAcrossLanes(func(host *Host) int { return host.WakeQuiescentGroups(match) })
 }
 
 func (set *ExecutionLanes) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return false, err
-	}
-	defer lane.mu.Unlock()
-	quiescent, err := lane.host.IsIdleQuiescent(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return quiescent, err
+	return lockGroupValue(set, key, func(host *Host) (bool, error) { return host.IsIdleQuiescent(key) })
 }
 
 func (set *ExecutionLanes) IdleQuiescentCount() int {
-	if set == nil || set.state.Load() != executionLanesOpen {
-		return 0
-	}
-	total := 0
-	for index := range set.lanes {
-		lane := &set.lanes[index]
-		lane.mu.Lock()
-		if set.state.Load() == executionLanesOpen {
-			total += lane.host.IdleQuiescentCount()
-		}
-		lane.mu.Unlock()
-	}
-	return total
+	return set.sumAcrossLanes((*Host).IdleQuiescentCount)
 }
 
 func (set *ExecutionLanes) RequestCampaign(key raftmember.GroupKey) error {
@@ -638,119 +627,47 @@ func (set *ExecutionLanes) RequestCampaign(key raftmember.GroupKey) error {
 }
 
 func (set *ExecutionLanes) Publication(key raftmember.GroupKey) (raftmodel.Publication, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return raftmodel.Publication{}, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.Publication(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+	return lockGroupValue(set, key, func(host *Host) (raftmodel.Publication, error) { return host.Publication(key) })
 }
 
 // ConfigurationReplay serializes capability acquisition with the owning lane.
 // Entry verification through the returned capability does not acquire the lane.
 func (set *ExecutionLanes) ConfigurationReplay(key raftmember.GroupKey) (raftmember.CommittedConfigurationReplay, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return nil, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.ConfigurationReplay(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+	return lockGroupValue(set, key, func(host *Host) (raftmember.CommittedConfigurationReplay, error) {
+		return host.ConfigurationReplay(key)
+	})
 }
 
 func (set *ExecutionLanes) SnapshotState(key raftmember.GroupKey) (replicatedstate.State, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return replicatedstate.State{}, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.SnapshotState(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+	return lockGroupValue(set, key, func(host *Host) (replicatedstate.State, error) { return host.SnapshotState(key) })
 }
 
-func (set *ExecutionLanes) SnapshotAuthorizationFence(
-	key raftmember.GroupKey,
-) (replicatedstate.SnapshotFence, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return replicatedstate.SnapshotFence{}, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.SnapshotAuthorizationFence(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+func (set *ExecutionLanes) SnapshotAuthorizationFence(key raftmember.GroupKey) (replicatedstate.SnapshotFence, error) {
+	return lockGroupValue(set, key, func(host *Host) (replicatedstate.SnapshotFence, error) {
+		return host.SnapshotAuthorizationFence(key)
+	})
 }
 
-func (set *ExecutionLanes) SnapshotBaseCertificate(
-	key raftmember.GroupKey,
-) (replicatedstate.SnapshotBaseCertificate, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return replicatedstate.SnapshotBaseCertificate{}, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.SnapshotBaseCertificate(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+func (set *ExecutionLanes) SnapshotBaseCertificate(key raftmember.GroupKey) (replicatedstate.SnapshotBaseCertificate, error) {
+	return lockGroupValue(set, key, func(host *Host) (replicatedstate.SnapshotBaseCertificate, error) {
+		return host.SnapshotBaseCertificate(key)
+	})
 }
 
 func (set *ExecutionLanes) Status(key raftmember.GroupKey) (raftmember.RuntimeStatus, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return raftmember.RuntimeStatus{}, err
-	}
-	defer lane.mu.Unlock()
-	result, err := lane.host.Status(key)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, err
+	return lockGroupValue(set, key, func(host *Host) (raftmember.RuntimeStatus, error) { return host.Status(key) })
 }
 
-func (set *ExecutionLanes) Progress(
-	key raftmember.GroupKey,
-	memberID uint64,
-) (raftmodel.MemberProgress, bool, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return raftmodel.MemberProgress{}, false, err
-	}
-	defer lane.mu.Unlock()
-	result, found, err := lane.host.Progress(key, memberID)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, found, err
+func (set *ExecutionLanes) Progress(key raftmember.GroupKey, memberID uint64) (raftmodel.MemberProgress, bool, error) {
+	return lockGroupPair(set, key, func(host *Host) (raftmodel.MemberProgress, bool, error) {
+		return host.Progress(key, memberID)
+	})
 }
 
-func (set *ExecutionLanes) DurablePromotion(
-	key raftmember.GroupKey,
-	memberID uint64,
-) (raftmember.DurablePromotionProof, bool, error) {
-	lane, err := set.lockGroup(key)
-	if err != nil {
-		return raftmember.DurablePromotionProof{}, false, err
-	}
-	defer lane.mu.Unlock()
-	result, found, err := lane.host.DurablePromotion(key, memberID)
-	if err != nil {
-		lane.counters.rejected.Add(1)
-	}
-	return result, found, err
+func (set *ExecutionLanes) DurablePromotion(key raftmember.GroupKey, memberID uint64) (raftmember.DurablePromotionProof, bool, error) {
+	return lockGroupPair(set, key, func(host *Host) (raftmember.DurablePromotionProof, bool, error) {
+		return host.DurablePromotion(key, memberID)
+	})
 }
 
 func (set *ExecutionLanes) drainMeshLocked(index int) {

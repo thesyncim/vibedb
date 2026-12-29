@@ -8,6 +8,69 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// maxRetainedHostQueueCap bounds the backing slice capacity retained by warm
+// message, proposal, and outbound queues across empty transitions. Oversized
+// bursts drop back to nil on drain so a one-off spike never pins memory.
+const maxRetainedHostQueueCap = 128
+
+type sliceQueue[T any] struct {
+	items []T
+	head  int
+}
+
+func (q *sliceQueue[T]) len() int { return len(q.items) - q.head }
+
+func (q *sliceQueue[T]) push(item T) {
+	if q.head != 0 && len(q.items) == cap(q.items) {
+		q.compact()
+	}
+	q.items = append(q.items, item)
+}
+
+func (q *sliceQueue[T]) peek() (T, bool) {
+	if q.head == len(q.items) {
+		var zero T
+		return zero, false
+	}
+	return q.items[q.head], true
+}
+
+func (q *sliceQueue[T]) pop() (T, bool) {
+	if q.head == len(q.items) {
+		var zero T
+		return zero, false
+	}
+	result := q.items[q.head]
+	var zero T
+	q.items[q.head] = zero
+	q.head++
+	if q.head == len(q.items) {
+		if cap(q.items) <= maxRetainedHostQueueCap {
+			q.items = q.items[:0]
+		} else {
+			q.items = nil
+		}
+		q.head = 0
+	} else if q.head >= 64 && q.head >= len(q.items)/2 {
+		q.compact()
+	}
+	return result, true
+}
+
+func (q *sliceQueue[T]) compact() {
+	copy(q.items, q.items[q.head:])
+	live := len(q.items) - q.head
+	clear(q.items[live:])
+	q.items = q.items[:live]
+	q.head = 0
+}
+
+func (q *sliceQueue[T]) clear() {
+	clear(q.items)
+	q.items = nil
+	q.head = 0
+}
+
 type queuedMessage struct {
 	release         func()
 	message         *pb.Message
@@ -17,63 +80,7 @@ type queuedMessage struct {
 	quiescence      raftmember.QuiescenceMarker
 }
 
-type messageQueue struct {
-	items []queuedMessage
-	head  int
-}
-
-func (queue *messageQueue) len() int { return len(queue.items) - queue.head }
-
-func (queue *messageQueue) push(item queuedMessage) {
-	queue.compactForPush()
-	queue.items = append(queue.items, item)
-}
-
-func (queue *messageQueue) pop() (queuedMessage, bool) {
-	if queue.head == len(queue.items) {
-		return queuedMessage{}, false
-	}
-	result := queue.items[queue.head]
-	queue.items[queue.head] = queuedMessage{}
-	queue.head++
-	queue.compactAfterPop()
-	return result, true
-}
-
-func (queue *messageQueue) compactForPush() {
-	if queue.head == 0 || len(queue.items) < cap(queue.items) {
-		return
-	}
-	queue.compact()
-}
-
-// maxRetainedHostQueueCap bounds the backing slice capacity retained by warm
-// message, proposal, and outbound queues across empty transitions. Oversized
-// bursts drop back to nil on drain so a one-off spike never pins memory.
-const maxRetainedHostQueueCap = 128
-
-func (queue *messageQueue) compactAfterPop() {
-	if queue.head == len(queue.items) {
-		if cap(queue.items) <= maxRetainedHostQueueCap {
-			queue.items = queue.items[:0]
-		} else {
-			queue.items = nil
-		}
-		queue.head = 0
-		return
-	}
-	if queue.head >= 64 && queue.head >= len(queue.items)/2 {
-		queue.compact()
-	}
-}
-
-func (queue *messageQueue) compact() {
-	copy(queue.items, queue.items[queue.head:])
-	live := len(queue.items) - queue.head
-	clear(queue.items[live:])
-	queue.items = queue.items[:live]
-	queue.head = 0
-}
+type messageQueue struct{ sliceQueue[queuedMessage] }
 
 func (queue *messageQueue) clear() {
 	for _, m := range queue.items[queue.head:] {
@@ -81,9 +88,7 @@ func (queue *messageQueue) clear() {
 			m.release()
 		}
 	}
-	clear(queue.items)
-	queue.items = nil
-	queue.head = 0
+	queue.sliceQueue.clear()
 }
 
 type queuedProposal struct {
@@ -92,60 +97,7 @@ type queuedProposal struct {
 	tracked bool
 }
 
-type proposalQueue struct {
-	items []queuedProposal
-	head  int
-}
-
-func (queue *proposalQueue) len() int { return len(queue.items) - queue.head }
-
-func (queue *proposalQueue) push(item queuedProposal) {
-	if queue.head != 0 && len(queue.items) == cap(queue.items) {
-		queue.compact()
-	}
-	queue.items = append(queue.items, item)
-}
-
-func (queue *proposalQueue) pop() (queuedProposal, bool) {
-	if queue.head == len(queue.items) {
-		return queuedProposal{}, false
-	}
-	result := queue.items[queue.head]
-	queue.items[queue.head] = queuedProposal{}
-	queue.head++
-	if queue.head == len(queue.items) {
-		if cap(queue.items) <= maxRetainedHostQueueCap {
-			queue.items = queue.items[:0]
-		} else {
-			queue.items = nil
-		}
-		queue.head = 0
-	} else if queue.head >= 64 && queue.head >= len(queue.items)/2 {
-		queue.compact()
-	}
-	return result, true
-}
-
-func (queue *proposalQueue) clear() {
-	clear(queue.items)
-	queue.items = nil
-	queue.head = 0
-}
-
-func (queue *proposalQueue) peek() (queuedProposal, bool) {
-	if queue.head == len(queue.items) {
-		return queuedProposal{}, false
-	}
-	return queue.items[queue.head], true
-}
-
-func (queue *proposalQueue) compact() {
-	copy(queue.items, queue.items[queue.head:])
-	live := len(queue.items) - queue.head
-	clear(queue.items[live:])
-	queue.items = queue.items[:live]
-	queue.head = 0
-}
+type proposalQueue = sliceQueue[queuedProposal]
 
 type inputClass uint8
 
@@ -162,53 +114,7 @@ type outboundItem struct {
 	size    int64
 }
 
-type outboundQueue struct {
-	items []outboundItem
-	head  int
-}
-
-func (queue *outboundQueue) len() int { return len(queue.items) - queue.head }
-
-func (queue *outboundQueue) push(item outboundItem) {
-	if queue.head != 0 && len(queue.items) == cap(queue.items) {
-		queue.compact()
-	}
-	queue.items = append(queue.items, item)
-}
-
-func (queue *outboundQueue) pop() (outboundItem, bool) {
-	if queue.head == len(queue.items) {
-		return outboundItem{}, false
-	}
-	result := queue.items[queue.head]
-	queue.items[queue.head] = outboundItem{}
-	queue.head++
-	if queue.head == len(queue.items) {
-		if cap(queue.items) <= maxRetainedHostQueueCap {
-			queue.items = queue.items[:0]
-		} else {
-			queue.items = nil
-		}
-		queue.head = 0
-	} else if queue.head >= 64 && queue.head >= len(queue.items)/2 {
-		queue.compact()
-	}
-	return result, true
-}
-
-func (queue *outboundQueue) compact() {
-	copy(queue.items, queue.items[queue.head:])
-	live := len(queue.items) - queue.head
-	clear(queue.items[live:])
-	queue.items = queue.items[:live]
-	queue.head = 0
-}
-
-func (queue *outboundQueue) clear() {
-	clear(queue.items)
-	queue.items = nil
-	queue.head = 0
-}
+type outboundQueue = sliceQueue[outboundItem]
 
 // signalAsync is the sole worker-side entry point. Each Runtime coalesces onto
 // at most one entry in the lock-free coremesh MPSC queue (falling back to the
@@ -303,14 +209,18 @@ func (host *Host) wake(group *groupState) {
 		return
 	}
 	if host.runnableHead != 0 && len(host.runnable) == cap(host.runnable) {
-		copy(host.runnable, host.runnable[host.runnableHead:])
-		live := len(host.runnable) - host.runnableHead
-		clear(host.runnable[live:])
-		host.runnable = host.runnable[:live]
-		host.runnableHead = 0
+		host.compactRunnable()
 	}
 	group.runnable = true
 	host.runnable = append(host.runnable, group)
+}
+
+func (host *Host) compactRunnable() {
+	copy(host.runnable, host.runnable[host.runnableHead:])
+	live := len(host.runnable) - host.runnableHead
+	clear(host.runnable[live:])
+	host.runnable = host.runnable[:live]
+	host.runnableHead = 0
 }
 
 func (host *Host) popRunnable() *groupState {
@@ -327,11 +237,7 @@ func (host *Host) popRunnable() *groupState {
 		host.runnable = host.runnable[:0]
 		host.runnableHead = 0
 	} else if host.runnableHead >= 64 && host.runnableHead >= len(host.runnable)/2 {
-		copy(host.runnable, host.runnable[host.runnableHead:])
-		live := len(host.runnable) - host.runnableHead
-		clear(host.runnable[live:])
-		host.runnable = host.runnable[:live]
-		host.runnableHead = 0
+		host.compactRunnable()
 	}
 	if group != nil {
 		group.runnable = false

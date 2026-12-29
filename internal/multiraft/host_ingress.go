@@ -216,17 +216,26 @@ func (host *Host) adoptAuthorityMessage(
 	return nil
 }
 
+func lookupAuthority[T any](host *Host, key raftmember.GroupKey) (*groupState, T, error) {
+	var zero T
+	group, err := host.lookup(key)
+	if err != nil {
+		return nil, zero, err
+	}
+	rt, ok := group.runtime.(T)
+	if !ok {
+		return nil, zero, raftauthority.ErrPolicyDisabled
+	}
+	return group, rt, nil
+}
+
 // StartReadAuthorityRound starts the explicitly configured holder protocol
 // for one group. Requests are emitted by subsequent bounded RunOne turns so
 // the Host's ordinary outbox limits still apply.
 func (host *Host) StartReadAuthorityRound(key raftmember.GroupKey) error {
-	group, err := host.lookup(key)
+	group, runtime, err := lookupAuthority[authorityRoundRuntime](host, key)
 	if err != nil {
 		return err
-	}
-	runtime, ok := group.runtime.(authorityRoundRuntime)
-	if !ok {
-		return raftauthority.ErrPolicyDisabled
 	}
 	if err := runtime.StartReadAuthorityRound(); err != nil {
 		return err
@@ -241,13 +250,9 @@ func (host *Host) StartReadAuthorityRound(key raftmember.GroupKey) error {
 // still outside its bounded renewal lead window, so repeated reads do not
 // create quorum traffic on every call.
 func (host *Host) EnsureReadAuthorityRound(key raftmember.GroupKey) error {
-	group, err := host.lookup(key)
+	group, runtime, err := lookupAuthority[authorityEnsureRuntime](host, key)
 	if err != nil {
 		return err
-	}
-	runtime, ok := group.runtime.(authorityEnsureRuntime)
-	if !ok {
-		return raftauthority.ErrPolicyDisabled
 	}
 	if err := runtime.EnsureReadAuthorityRound(); err != nil {
 		return err
@@ -257,21 +262,6 @@ func (host *Host) EnsureReadAuthorityRound(key raftmember.GroupKey) error {
 		host.wake(group)
 	}
 	return nil
-}
-
-// ReadAuthorityRoundMetrics returns the detached actual protocol counters for
-// one group. Diagnostics may call the aggregate Host form below concurrently;
-// no Runtime state is mutated.
-func (host *Host) ReadAuthorityRoundMetricsFor(key raftmember.GroupKey) (raftmember.ReadAuthorityRoundMetrics, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return raftmember.ReadAuthorityRoundMetrics{}, err
-	}
-	runtime, ok := group.runtime.(authorityRoundMetricsRuntime)
-	if !ok {
-		return raftmember.ReadAuthorityRoundMetrics{}, raftauthority.ErrPolicyDisabled
-	}
-	return runtime.ReadAuthorityRoundMetrics(), nil
 }
 
 // ReadAuthorityRoundMetrics returns the detached counters for every group on
@@ -316,18 +306,12 @@ func (host *Host) ReadAuthorityEvidence() []raftmember.ReadAuthorityEvidence {
 // ReadAuthorityToken returns the current holder capability from the exact
 // serialized Runtime owner. A missing or disabled runtime is a normal signal
 // for the ReadIndex fallback.
-func (host *Host) ReadAuthorityToken(
-	key raftmember.GroupKey,
-) (raftauthority.AuthorityToken, error) {
-	group, err := host.lookup(key)
+func (host *Host) ReadAuthorityToken(key raftmember.GroupKey) (raftauthority.AuthorityToken, error) {
+	_, provider, err := lookupAuthority[interface {
+		ReadAuthorityToken() (raftauthority.AuthorityToken, error)
+	}](host, key)
 	if err != nil {
 		return raftauthority.AuthorityToken{}, err
-	}
-	provider, ok := group.runtime.(interface {
-		ReadAuthorityToken() (raftauthority.AuthorityToken, error)
-	})
-	if !ok {
-		return raftauthority.AuthorityToken{}, raftauthority.ErrPolicyDisabled
 	}
 	return provider.ReadAuthorityToken()
 }
@@ -335,18 +319,12 @@ func (host *Host) ReadAuthorityToken(
 // ValidateReadAuthorityToken performs the serialized final revalidation used
 // after a source has captured an immutable data cut. It never extends a token
 // or changes the quorum protocol.
-func (host *Host) ValidateReadAuthorityToken(
-	key raftmember.GroupKey, token raftauthority.AuthorityToken,
-) error {
-	group, err := host.lookup(key)
+func (host *Host) ValidateReadAuthorityToken(key raftmember.GroupKey, token raftauthority.AuthorityToken) error {
+	_, provider, err := lookupAuthority[interface {
+		ValidateReadAuthorityToken(raftauthority.AuthorityToken) error
+	}](host, key)
 	if err != nil {
 		return err
-	}
-	provider, ok := group.runtime.(interface {
-		ValidateReadAuthorityToken(raftauthority.AuthorityToken) error
-	})
-	if !ok {
-		return raftauthority.ErrPolicyDisabled
 	}
 	return provider.ValidateReadAuthorityToken(token)
 }
@@ -356,33 +334,57 @@ func (host *Host) ValidateReadAuthorityToken(
 // capability: plain Host callers retain the ordinary queued Owner path.
 // Validate the local serving identity and leader term under the same lock as
 // the Runtime token check so a read cannot cross a role or incarnation edge.
-func (host *Host) tryValidateReadAuthorityToken(
+func (host *Host) validateAuthorityIdentityAndStatus(
 	key raftmember.GroupKey,
 	memberID, nodeIncarnation, term uint64,
 	token raftauthority.AuthorityToken,
+	group *groupState,
+	status raftmember.RuntimeStatus,
 ) error {
-	group, err := host.lookup(key)
-	if err != nil {
-		return err
-	}
-	if group.memberID != memberID || group.runtime == nil {
-		return raftmodel.ErrNotLeader
-	}
-	identity := group.sourceOwner
-	if identity.Group != key || identity.MemberID != memberID ||
-		identity.NodeIncarnation != nodeIncarnation {
-		return raftmodel.ErrNotLeader
-	}
-	status, err := group.runtime.Status()
-	if err != nil {
-		return err
-	}
 	if status.MemberID != memberID || status.LeaderID != memberID || status.Term != term {
 		return raftmodel.ErrNotLeader
 	}
 	if token.Group != raftauthorityGroup(key) || token.Term != term ||
 		token.Holder != memberID || token.HolderIncarnation != nodeIncarnation {
 		return raftauthority.ErrObservationStale
+	}
+	return nil
+}
+
+func (host *Host) checkAuthorityGroupIdentity(
+	key raftmember.GroupKey,
+	memberID, nodeIncarnation uint64,
+) (*groupState, error) {
+	group, err := host.lookup(key)
+	if err != nil {
+		return nil, err
+	}
+	if group.memberID != memberID || group.runtime == nil {
+		return nil, raftmodel.ErrNotLeader
+	}
+	identity := group.sourceOwner
+	if identity.Group != key || identity.MemberID != memberID ||
+		identity.NodeIncarnation != nodeIncarnation {
+		return nil, raftmodel.ErrNotLeader
+	}
+	return group, nil
+}
+
+func (host *Host) tryValidateReadAuthorityToken(
+	key raftmember.GroupKey,
+	memberID, nodeIncarnation, term uint64,
+	token raftauthority.AuthorityToken,
+) error {
+	group, err := host.checkAuthorityGroupIdentity(key, memberID, nodeIncarnation)
+	if err != nil {
+		return err
+	}
+	status, err := group.runtime.Status()
+	if err != nil {
+		return err
+	}
+	if err := host.validateAuthorityIdentityAndStatus(key, memberID, nodeIncarnation, term, token, group, status); err != nil {
+		return err
 	}
 	provider, ok := group.runtime.(interface {
 		ValidateReadAuthorityToken(raftauthority.AuthorityToken) error
@@ -410,17 +412,9 @@ func (host *Host) tryValidateReadAuthorityTokenReadOnly(
 	memberID, nodeIncarnation, term uint64,
 	token raftauthority.AuthorityToken,
 ) (handled bool, err error) {
-	group, err := host.lookup(key)
+	group, err := host.checkAuthorityGroupIdentity(key, memberID, nodeIncarnation)
 	if err != nil {
 		return true, err
-	}
-	if group.memberID != memberID || group.runtime == nil {
-		return true, raftmodel.ErrNotLeader
-	}
-	identity := group.sourceOwner
-	if identity.Group != key || identity.MemberID != memberID ||
-		identity.NodeIncarnation != nodeIncarnation {
-		return true, raftmodel.ErrNotLeader
 	}
 	statusReader, ok := group.runtime.(readOnlyStatusRuntime)
 	if !ok {
@@ -437,12 +431,8 @@ func (host *Host) tryValidateReadAuthorityTokenReadOnly(
 	if !statusOK {
 		return false, nil
 	}
-	if status.MemberID != memberID || status.LeaderID != memberID || status.Term != term {
-		return true, raftmodel.ErrNotLeader
-	}
-	if token.Group != raftauthorityGroup(key) || token.Term != term ||
-		token.Holder != memberID || token.HolderIncarnation != nodeIncarnation {
-		return true, raftauthority.ErrObservationStale
+	if err := host.validateAuthorityIdentityAndStatus(key, memberID, nodeIncarnation, term, token, group, status); err != nil {
+		return true, err
 	}
 	return true, validator.ValidateReadAuthorityTokenReadOnly(token)
 }

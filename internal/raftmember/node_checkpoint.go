@@ -196,16 +196,20 @@ func nodeMaintenanceDeferred(err error) bool {
 		errors.Is(err, seglog.ErrBounds)
 }
 
+func stopRetryTimer(retryTimer **time.Timer, retry *<-chan time.Time) {
+	if *retryTimer != nil {
+		(*retryTimer).Stop()
+		*retryTimer = nil
+		*retry = nil
+	}
+}
+
 func (c *NodeCheckpointCoordinator) maintain(retryTimer **time.Timer, retry *<-chan time.Time) {
 	err := c.sequencer.MaintainNodeLog()
 	deferred := nodeMaintenanceDeferred(err)
 	if err == nil {
 		c.clearUrgentStragglers()
-		if *retryTimer != nil {
-			(*retryTimer).Stop()
-			*retryTimer = nil
-			*retry = nil
-		}
+		stopRetryTimer(retryTimer, retry)
 		return
 	}
 	if deferred {
@@ -218,11 +222,7 @@ func (c *NodeCheckpointCoordinator) maintain(retryTimer **time.Timer, retry *<-c
 		}
 		return
 	}
-	if *retryTimer != nil {
-		(*retryTimer).Stop()
-		*retryTimer = nil
-		*retry = nil
-	}
+	stopRetryTimer(retryTimer, retry)
 	c.mu.Lock()
 	if c.maintenanceErr == nil {
 		c.maintenanceErr = err
@@ -384,6 +384,11 @@ func (runtime *Runtime) ConfigureNodeCheckpointing(coordinator *NodeCheckpointCo
 	return nil
 }
 
+func (driver *nodeCheckpointDriver) resetIdle() {
+	driver.phase = nodeCheckpointIdle
+	driver.result = nodeCheckpointBuildResult{}
+}
+
 func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 	driver := runtime.nodeCheckpoint
 	if driver == nil {
@@ -397,8 +402,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		}
 		switch nodeCheckpointOutcome(err) {
 		case nodeCheckpointPublished:
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		case nodeCheckpointDeferred:
 			// The log references nothing new; the same capture is
@@ -414,12 +418,10 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			return nil
 		case nodeCheckpointSuperseded:
 			runtime.reportNodeCheckpointError(errors.Join(ErrNodeCheckpointDeclined, err))
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		default:
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			runtime.reportNodeCheckpointError(err)
 			return err
 		}
@@ -446,14 +448,12 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		result := &driver.result
 		if result.err != nil {
 			runtime.reportNodeCheckpointError(result.err)
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		}
 		if result.preparation == nil || result.snapshot == nil {
 			runtime.reportNodeCheckpointError(sqldriver.ErrWALBasePreparation)
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		}
 		// A held capture stays pending at its fixed index; it is revalidated
@@ -463,8 +463,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		}
 		if err := runtime.apply.ValidateWALBasePreparation(result.preparation); err != nil {
 			runtime.reportNodeCheckpointError(err)
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		}
 		if !confStateHasMember(result.snapshot.GetMetadata().GetConfState(), runtime.identity.MemberID) {
@@ -475,8 +474,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 				"%w: checkpoint %d ConfState %v excludes local member %d",
 				ErrNodeCheckpointDeclined, result.snapshot.GetMetadata().GetIndex(),
 				result.snapshot.GetMetadata().GetConfState(), runtime.identity.MemberID))
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		}
 		baseIndex, err := runtime.nodePersistence.stable.CheckpointIndex()
@@ -487,8 +485,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			return sqldriver.ErrWALBasePreparation
 		}
 		if result.snapshot.GetMetadata().GetIndex() <= baseIndex {
-			driver.phase = nodeCheckpointIdle
-			driver.result = nodeCheckpointBuildResult{}
+			driver.resetIdle()
 			return nil
 		}
 		// Apply does not wait for a commit-only append, so the capture can

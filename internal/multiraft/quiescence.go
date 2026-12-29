@@ -262,6 +262,17 @@ func (host *Host) removeFromActive(group *groupState) {
 	host.activeGroupCount.Store(int32(len(host.activeOrder)))
 }
 
+func (host *Host) leaveActiveAndQuiescence(group *groupState) {
+	host.removeFromActive(group)
+	if group.idleQuiescent {
+		clearQuiescenceAgreement(group)
+		group.idleQuiescent = false
+		if host.quiescentGroups > 0 {
+			host.quiescentGroups--
+		}
+	}
+}
+
 func (host *Host) recordActivity(group *groupState) {
 	if host == nil || group == nil {
 		return
@@ -291,12 +302,23 @@ func (host *Host) recordActivity(group *groupState) {
 	}
 }
 
+func clearQuiescenceOffer(group *groupState) {
+	group.agreement.offer = raftmember.QuiescenceMarker{}
+	group.agreement.acked = group.agreement.acked[:0]
+}
+
+func resetGroupIdleMetrics(group *groupState) {
+	group.idleTicks = 0
+	group.idleReadIndexPending = 0
+	group.idleReadIndexTerm = 0
+	group.idleReadIndexLeader = 0
+}
+
 func clearQuiescenceAgreement(group *groupState) {
 	if group.agreement == nil {
 		return
 	}
-	group.agreement.offer = raftmember.QuiescenceMarker{}
-	group.agreement.acked = group.agreement.acked[:0]
+	clearQuiescenceOffer(group)
 	group.agreement.agreed = raftmember.QuiescenceMarker{}
 	group.agreement.offered = raftmember.QuiescenceMarker{}
 }
@@ -332,8 +354,7 @@ func (host *Host) quiescenceKeepalive(
 		// The offer is withdrawn, so the next one takes a new epoch and a
 		// duplicate of the voter's earlier echo cannot count again.
 		if slices.Contains(group.agreement.acked, message.GetFrom()) {
-			group.agreement.offer = raftmember.QuiescenceMarker{}
-			group.agreement.acked = group.agreement.acked[:0]
+			clearQuiescenceOffer(group)
 		}
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && marker.Present() {
@@ -452,8 +473,7 @@ func (host *Host) agreeQuiescence(group *groupState, marker raftmember.Quiescenc
 	if _, ok := stablePublication(group.runtime, marker.Commit); !ok {
 		return
 	}
-	group.agreement.offer = raftmember.QuiescenceMarker{}
-	group.agreement.acked = group.agreement.acked[:0]
+	clearQuiescenceOffer(group)
 	host.enterQuiescence(group, marker)
 }
 
@@ -530,8 +550,7 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 		status.Term != group.idleLastTerm || status.LeaderID != group.idleLastLeader ||
 		status.Commit != group.idleLastCommit || status.Applied != group.idleLastApplied {
 		group.idleTicks = 0
-		group.agreement.offer = raftmember.QuiescenceMarker{}
-		group.agreement.acked = group.agreement.acked[:0]
+		clearQuiescenceOffer(group)
 		group.idleLastTerm = status.Term
 		group.idleLastLeader = status.LeaderID
 		group.idleLastCommit = status.Commit
@@ -572,8 +591,7 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 			return
 		}
 	}
-	group.agreement.offer = raftmember.QuiescenceMarker{}
-	group.agreement.acked = group.agreement.acked[:0]
+	clearQuiescenceOffer(group)
 	// A read-authority round is left as it is. A quiesced leader serves lease
 	// reads while that round is valid; renewal is read-driven and its request
 	// wakes the group (EnsureReadAuthorityRound), so a lease is never extended

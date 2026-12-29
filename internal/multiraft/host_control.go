@@ -84,63 +84,63 @@ func (host *Host) ReadIndex(key raftmember.GroupKey, context []byte) error {
 	return err
 }
 
-// Publication returns the group's detached atomically published apply cut.
-func (host *Host) Publication(key raftmember.GroupKey) (raftmodel.Publication, error) {
+func lookupValue[T any](host *Host, key raftmember.GroupKey, op func(*groupState) (T, error)) (T, error) {
 	group, err := host.lookup(key)
 	if err != nil {
-		return raftmodel.Publication{}, err
+		var zero T
+		return zero, err
 	}
-	return group.runtime.Publication()
+	return op(group)
+}
+
+func lookupPair[T, U any](host *Host, key raftmember.GroupKey, op func(*groupState) (T, U, error)) (T, U, error) {
+	group, err := host.lookup(key)
+	if err != nil {
+		var zt T
+		var zu U
+		return zt, zu, err
+	}
+	return op(group)
+}
+
+// Publication returns the group's detached atomically published apply cut.
+func (host *Host) Publication(key raftmember.GroupKey) (raftmodel.Publication, error) {
+	return lookupValue(host, key, func(group *groupState) (raftmodel.Publication, error) { return group.runtime.Publication() })
 }
 
 // ConfigurationReplay obtains the group's durable configuration replay
 // capability while the caller owns the Host. The capability may subsequently
 // verify entries independently of the Runtime's serialized execution.
 func (host *Host) ConfigurationReplay(key raftmember.GroupKey) (raftmember.CommittedConfigurationReplay, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return nil, err
-	}
-	source, ok := group.runtime.(configurationReplayRuntime)
-	if !ok {
-		return nil, nil
-	}
-	return source.ConfigurationReplay()
+	return lookupValue(host, key, func(group *groupState) (raftmember.CommittedConfigurationReplay, error) {
+		source, ok := group.runtime.(configurationReplayRuntime)
+		if !ok {
+			return nil, nil
+		}
+		return source.ConfigurationReplay()
+	})
 }
 
 // DurablePromotion returns the exact bounded durable-log witness for an
 // unapplied target promotion.
-func (host *Host) DurablePromotion(
-	key raftmember.GroupKey,
-	target uint64,
-) (raftmember.DurablePromotionProof, bool, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return raftmember.DurablePromotionProof{}, false, err
-	}
-	return group.runtime.DurablePromotion(target)
+func (host *Host) DurablePromotion(key raftmember.GroupKey, target uint64) (raftmember.DurablePromotionProof, bool, error) {
+	return lookupPair(host, key, func(group *groupState) (raftmember.DurablePromotionProof, bool, error) {
+		return group.runtime.DurablePromotion(target)
+	})
 }
 
 // SnapshotState returns one group's coherent durable state for control-plane
 // verification of an installed certified learner base.
 func (host *Host) SnapshotState(key raftmember.GroupKey) (replicatedstate.State, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return replicatedstate.State{}, err
-	}
-	return group.runtime.SnapshotState()
+	return lookupValue(host, key, func(group *groupState) (replicatedstate.State, error) { return group.runtime.SnapshotState() })
 }
 
 // SnapshotAuthorizationFence returns one group's fixed-width durable serving
 // metadata without acquiring or scanning a full state snapshot.
-func (host *Host) SnapshotAuthorizationFence(
-	key raftmember.GroupKey,
-) (replicatedstate.SnapshotFence, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return replicatedstate.SnapshotFence{}, err
-	}
-	return group.runtime.SnapshotAuthorizationFence()
+func (host *Host) SnapshotAuthorizationFence(key raftmember.GroupKey) (replicatedstate.SnapshotFence, error) {
+	return lookupValue(host, key, func(group *groupState) (replicatedstate.SnapshotFence, error) {
+		return group.runtime.SnapshotAuthorizationFence()
+	})
 }
 
 // PublishedLogicalEpochs returns the applied command epochs for one group.
@@ -162,40 +162,38 @@ func (host *Host) PublishedLogicalEpochs(
 
 // SnapshotBaseCertificate returns the exact immutable certificate retained by
 // one member's current WAL generation.
-func (host *Host) SnapshotBaseCertificate(
-	key raftmember.GroupKey,
-) (replicatedstate.SnapshotBaseCertificate, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return replicatedstate.SnapshotBaseCertificate{}, err
-	}
-	source, ok := group.runtime.(snapshotBaseRuntime)
-	if !ok {
-		return replicatedstate.SnapshotBaseCertificate{}, nil
-	}
-	return source.SnapshotBaseCertificate()
+func (host *Host) SnapshotBaseCertificate(key raftmember.GroupKey) (replicatedstate.SnapshotBaseCertificate, error) {
+	return lookupValue(host, key, func(group *groupState) (replicatedstate.SnapshotBaseCertificate, error) {
+		source, ok := group.runtime.(snapshotBaseRuntime)
+		if !ok {
+			return replicatedstate.SnapshotBaseCertificate{}, nil
+		}
+		return source.SnapshotBaseCertificate()
+	})
 }
 
 // Status returns one group's detached local Raft status.
 func (host *Host) Status(key raftmember.GroupKey) (raftmember.RuntimeStatus, error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return raftmember.RuntimeStatus{}, err
-	}
-	return group.runtime.Status()
+	return lookupValue(host, key, func(group *groupState) (raftmember.RuntimeStatus, error) { return group.runtime.Status() })
 }
 
 // Progress returns one member's allocation-free replication progress from the
 // local leader.
-func (host *Host) Progress(
-	key raftmember.GroupKey,
-	memberID uint64,
-) (raftmodel.MemberProgress, bool, error) {
+func (host *Host) Progress(key raftmember.GroupKey, memberID uint64) (raftmodel.MemberProgress, bool, error) {
+	return lookupPair(host, key, func(group *groupState) (raftmodel.MemberProgress, bool, error) {
+		return group.runtime.Progress(memberID)
+	})
+}
+
+func (host *Host) lookupForTransfer(key raftmember.GroupKey) (*groupState, error) {
 	group, err := host.lookup(key)
 	if err != nil {
-		return raftmodel.MemberProgress{}, false, err
+		return nil, err
 	}
-	return group.runtime.Progress(memberID)
+	if group.schemaQuiescing || group.schemaQuiesced {
+		return nil, ErrGroupBusy
+	}
+	return group, nil
 }
 
 // PrepareLeaderTransfer reserves an authorized leadership handoff without
@@ -204,15 +202,9 @@ func (host *Host) Progress(
 func (host *Host) PrepareLeaderTransfer(
 	key raftmember.GroupKey, transferee uint64,
 ) (raftmember.LeaderTransferGuard, error) {
-	group, err := host.lookup(key)
+	group, err := host.lookupForTransfer(key)
 	if err != nil {
 		return raftmember.LeaderTransferGuard{}, err
-	}
-	if group.schemaQuiescing || group.schemaQuiesced {
-		// Do not let a retained transfer prepare after schema quiescence has
-		// fenced scheduling.  Preparation revokes authority and would leave an
-		// admitted handoff unable to observe the protocol edges needed to settle.
-		return raftmember.LeaderTransferGuard{}, ErrGroupBusy
 	}
 	guard, err := group.runtime.PrepareLeaderTransfer(transferee)
 	host.finishDirectControl(group, err)
@@ -228,14 +220,9 @@ func (host *Host) PrepareLeaderTransfer(
 func (host *Host) CheckLeaderTransferReady(
 	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
 ) error {
-	group, err := host.lookup(key)
+	group, err := host.lookupForTransfer(key)
 	if err != nil {
 		return err
-	}
-	if group.schemaQuiescing || group.schemaQuiesced {
-		// Schema quiescence owns the group's scheduling fence. Do not probe the
-		// Runtime with a stale guard after SQL handles have been removed.
-		return ErrGroupBusy
 	}
 	err = group.runtime.CheckLeaderTransferReady(guard)
 	host.finishDirectControl(group, err)
@@ -248,15 +235,9 @@ func (host *Host) CheckLeaderTransferReady(
 func (host *Host) TransferLeader(
 	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
 ) error {
-	group, err := host.lookup(key)
+	group, err := host.lookupForTransfer(key)
 	if err != nil {
 		return err
-	}
-	if group.schemaQuiescing || group.schemaQuiesced {
-		// Keep a retained pre-admission guard from crossing into RawNode while
-		// schema replacement has fenced the group. Cancellation remains allowed
-		// through its separate narrow lifecycle path.
-		return ErrGroupBusy
 	}
 	host.recordActivity(group)
 	err = group.runtime.TransferLeader(guard)
@@ -312,19 +293,22 @@ func (host *Host) CancelLeaderTransfer(
 	return err
 }
 
+func (host *Host) failGroup(group *groupState, err error) {
+	if failure := group.runtime.Failure(); failure != nil {
+		group.failure = failure
+	} else {
+		group.failure = err
+	}
+	host.purgeGroup(group)
+}
+
 func (host *Host) finishDirectControl(group *groupState, controlErr error) {
 	if group == nil || group.runtime == nil {
 		return
 	}
-	failure := group.runtime.Failure()
-	if failure != nil || errors.Is(controlErr, raftmember.ErrRuntimeFailed) ||
+	if group.runtime.Failure() != nil || errors.Is(controlErr, raftmember.ErrRuntimeFailed) ||
 		errors.Is(controlErr, raftmember.ErrRuntimeClosed) {
-		if failure != nil {
-			group.failure = failure
-		} else {
-			group.failure = controlErr
-		}
-		host.purgeGroup(group)
+		host.failGroup(group, controlErr)
 		return
 	}
 	if controlErr == nil || errors.Is(controlErr, raftmodel.ErrReadyPending) {
@@ -414,14 +398,7 @@ func (host *Host) QuiesceSQLGeneration(key raftmember.GroupKey) error {
 	}
 	group.schemaQuiesced = true
 	group.runnable = false
-	host.removeFromActive(group)
-	if group.idleQuiescent {
-		clearQuiescenceAgreement(group)
-		group.idleQuiescent = false
-		if host.quiescentGroups > 0 {
-			host.quiescentGroups--
-		}
-	}
+	host.leaveActiveAndQuiescence(group)
 	host.snapshotRev++
 	return nil
 }

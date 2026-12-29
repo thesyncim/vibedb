@@ -212,19 +212,27 @@ func (runtime *Runtime) AuthorityOutboundPending() bool {
 	return runtime != nil && runtime.authority != nil && len(runtime.authority.outbound) != 0
 }
 
+func (runtime *Runtime) requireActiveAuthority() (*runtimeAuthority, error) {
+	if err := runtime.checkUsable(); err != nil {
+		return nil, err
+	}
+	state := runtime.authority
+	if state == nil || state.disabled {
+		return nil, raftauthority.ErrPolicyDisabled
+	}
+	if runtime.transferPending() {
+		return nil, ErrAuthorityTransferPending
+	}
+	return state, nil
+}
+
 // ReadAuthorityToken returns the current holder capability after a fresh
 // observation. The caller must perform ValidateReadAuthorityToken in the
 // serialized owner immediately before exposing a new data cut.
 func (runtime *Runtime) ReadAuthorityToken() (raftauthority.AuthorityToken, error) {
-	if err := runtime.checkUsable(); err != nil {
+	state, err := runtime.requireActiveAuthority()
+	if err != nil {
 		return raftauthority.AuthorityToken{}, err
-	}
-	state := runtime.authority
-	if state == nil || state.disabled {
-		return raftauthority.AuthorityToken{}, raftauthority.ErrPolicyDisabled
-	}
-	if runtime.transferPending() {
-		return raftauthority.AuthorityToken{}, ErrAuthorityTransferPending
 	}
 	observation, err := runtime.ReadAuthorityObservation()
 	if err != nil {
@@ -275,15 +283,9 @@ func (runtime *Runtime) ValidateReadAuthorityTokenReadOnly(token raftauthority.A
 }
 
 func (runtime *Runtime) validateReadAuthorityToken(token *raftauthority.AuthorityToken, readOnly bool) error {
-	if err := runtime.checkUsable(); err != nil {
+	state, err := runtime.requireActiveAuthority()
+	if err != nil {
 		return err
-	}
-	state := runtime.authority
-	if state == nil || state.disabled {
-		return raftauthority.ErrPolicyDisabled
-	}
-	if runtime.transferPending() {
-		return ErrAuthorityTransferPending
 	}
 	observation, err := runtime.readAuthorityObservation(readOnly)
 	if err != nil {
@@ -301,21 +303,41 @@ func (runtime *Runtime) validateReadAuthorityToken(token *raftauthority.Authorit
 	return raftauthority.ErrObservationStale
 }
 
+// selectTokenAt returns the freshest valid authority token across renewal and
+// round at now without mutating Runtime state.
+func (state *runtimeAuthority) selectTokenAt(
+	now time.Duration, observation raftauthority.AuthorityObservation,
+) (primary, second raftauthority.AuthorityToken, hasPrimary, hasSecond, renewalExpired bool) {
+	if state.renewal != nil {
+		if state.renewal.ExpiredAt(now) {
+			renewalExpired = true
+		} else if state.renewal.HasQuorum() {
+			if candidate, err := state.renewal.TokenAt(now, observation); err == nil {
+				primary, hasPrimary = candidate, true
+			}
+		}
+	}
+	if state.round != nil && !state.round.ExpiredAt(now) {
+		if candidate, err := state.round.TokenAt(now, observation); err == nil {
+			if !hasPrimary {
+				primary, hasPrimary = candidate, true
+			} else if candidate != primary {
+				second, hasSecond = candidate, true
+			}
+		}
+	}
+	return primary, second, hasPrimary, hasSecond, renewalExpired
+}
+
 // ReadPointAuthorityTokenReadOnly returns a currently valid authority token
 // without mutating Runtime or Node state. needsExclusive is true whenever a
 // round has expired, is missing, is within the renewal lead window, or has
 // pending outbound authority traffic, signaling the caller to take the
 // exclusive lane lock to run the ordinary mutation/renewal edge.
 func (runtime *Runtime) ReadPointAuthorityTokenReadOnly() (token raftauthority.AuthorityToken, needsExclusive bool, err error) {
-	if err := runtime.checkUsable(); err != nil {
+	state, err := runtime.requireActiveAuthority()
+	if err != nil {
 		return raftauthority.AuthorityToken{}, false, err
-	}
-	state := runtime.authority
-	if state == nil || state.disabled {
-		return raftauthority.AuthorityToken{}, false, raftauthority.ErrPolicyDisabled
-	}
-	if runtime.transferPending() {
-		return raftauthority.AuthorityToken{}, false, ErrAuthorityTransferPending
 	}
 	observation, err := runtime.readAuthorityObservation(true)
 	if err != nil {
@@ -328,36 +350,12 @@ func (runtime *Runtime) ReadPointAuthorityTokenReadOnly() (token raftauthority.A
 	if nowErr != nil {
 		return raftauthority.AuthorityToken{}, false, nowErr
 	}
-	var found bool
-	if state.renewal != nil {
-		if state.renewal.ExpiredAt(now) {
-			return raftauthority.AuthorityToken{}, true, nil
-		}
-		if state.renewal.HasQuorum() {
-			if candidate, tokenErr := state.renewal.TokenAt(now, observation); tokenErr == nil {
-				token = candidate
-				found = true
-			}
-		}
-	}
-	if !found {
-		if state.round == nil {
-			return raftauthority.AuthorityToken{}, true, nil
-		}
-		if state.round.ExpiredAt(now) {
-			return raftauthority.AuthorityToken{}, true, nil
-		}
-		candidate, tokenErr := state.round.TokenAt(now, observation)
-		if tokenErr != nil {
-			return raftauthority.AuthorityToken{}, true, nil
-		}
-		token = candidate
-	}
-	usable, usableErr := state.policy.UsableDuration()
-	if usableErr != nil {
+	token, _, found, _, renewalExpired := state.selectTokenAt(now, observation)
+	if renewalExpired || !found {
 		return raftauthority.AuthorityToken{}, true, nil
 	}
-	if authorityRenewalDue(token.ExpiresAt, now, usable, state.policy.RoundingMargin) {
+	usable, usableErr := state.policy.UsableDuration()
+	if usableErr != nil || authorityRenewalDue(token.ExpiresAt, now, usable, state.policy.RoundingMargin) {
 		return raftauthority.AuthorityToken{}, true, nil
 	}
 	return token, false, nil
