@@ -151,18 +151,11 @@ func compactStreamViewFromCodec(c compactstream.View, dict *TableDict) compactSt
 	}
 }
 
-func compactStreamBounds(src []byte) (dictCount, dirEnd, dataStart, total int) {
-	return compactstream.Bounds(src)
-}
-
-func compactStreamEncodedLen(src []byte) (int, bool) {
-	return compactstream.EncodedLen(src)
-}
-
+func compactStreamBounds(src []byte) (int, int, int, int) { return compactstream.Bounds(src) }
+func compactStreamEncodedLen(src []byte) (int, bool)      { return compactstream.EncodedLen(src) }
 func openCompactStream(src []byte) (compactStreamView, error) {
 	return openCompactStreamWithDict(src, nil)
 }
-
 func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, error) {
 	v, err := compactstream.OpenWithDict(src, dict.rawTableDict())
 	if err != nil {
@@ -170,11 +163,9 @@ func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, 
 	}
 	return compactStreamViewFromCodec(v, dict), nil
 }
-
 func admittedCompactStream(src []byte) (compactStreamView, bool) {
 	return admittedCompactStreamWithDict(src, nil)
 }
-
 func admittedCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, bool) {
 	v, ok := compactstream.AdmittedWithDict(src, dict.rawTableDict())
 	if !ok {
@@ -193,25 +184,15 @@ func (v *compactStreamView) encoding() compactStreamEncoding {
 	}
 }
 
-func (v compactStreamView) appendBinary(dst []byte) []byte {
-	return v.toCodec().AppendBinary(dst)
-}
-
+func (v compactStreamView) appendBinary(dst []byte) []byte { return v.toCodec().AppendBinary(dst) }
 func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 	return v.toCodec().AppendValue(dst, row)
 }
-
-func (v compactStreamView) validate() error {
-	return mapCompactStreamErr(v.toCodec().Validate())
-}
-
+func (v compactStreamView) validate() error { return mapCompactStreamErr(v.toCodec().Validate()) }
 func (v compactStreamView) validateCrossDeltaSyntax() bool {
 	return v.toCodec().ValidateCrossDeltaSyntax()
 }
-
-func (v compactStreamView) validateCrossFDSyntax() bool {
-	return v.toCodec().ValidateCrossFDSyntax()
-}
+func (v compactStreamView) validateCrossFDSyntax() bool { return v.toCodec().ValidateCrossFDSyntax() }
 
 func (v compactStreamView) validateCrossDeltaRef(hole int, ref *compactStreamView) bool {
 	var cr *compactstream.View
@@ -235,109 +216,76 @@ func (v *compactStreamView) shapeCoordinate(rank, ordinal int) int {
 	c := v.toCodec()
 	return c.ShapeCoordinate(rank, ordinal)
 }
-
 func (v *compactStreamView) matchesShapeRows(shapeRows, leafRows int) bool {
 	c := v.toCodec()
 	return c.MatchesShapeRows(shapeRows, leafRows)
 }
-
 func (v compactStreamView) dictionaryEntry(id int) ([]byte, bool) {
 	return v.toCodec().DictionaryEntry(id)
 }
-
 func (v compactStreamView) alphabetBlock(block int) (base uint64, lengths []byte, packedBit, rows, width int) {
 	return v.toCodec().AlphabetBlock(block)
 }
-
 func (v compactStreamView) alphabetParts() (alphabet, prefix, suffix []byte, ok bool) {
 	return v.toCodec().AlphabetParts()
 }
-
 func (v *compactStreamView) appendPrefixInteger(dst []byte, value int64) ([]byte, bool) {
 	c := v.toCodec()
 	return c.AppendPrefixInteger(dst, value)
 }
-
 func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
 	return v.toCodec().FindPrefixInteger(needle)
 }
-
 func (v compactStreamView) barePrefixIntegerArithmetic() (first, step int64, ok bool) {
 	return v.toCodec().BarePrefixIntegerArithmetic()
 }
-
-func (v compactStreamView) validIntegerFORData() bool {
-	return v.toCodec().ValidIntegerFORData()
-}
-
-func (v compactStreamView) countDictionaryEqual(needle []byte) (matched int, supported bool) {
+func (v compactStreamView) countDictionaryEqual(needle []byte) (int, bool) {
 	return v.toCodec().CountDictionaryEqual(needle)
 }
-
-func (v compactStreamView) countIntegerEqual(needle int64) (matched int, supported bool) {
+func (v compactStreamView) countIntegerEqual(needle int64) (int, bool) {
 	return v.toCodec().IntegerEqual(needle)
 }
-
-func (v compactStreamView) countIntegerOrdered(needle int64, op UnifiedIntegerOrder) (matched int, supported bool) {
+func (v compactStreamView) countIntegerOrdered(needle int64, op UnifiedIntegerOrder) (int, bool) {
 	return v.toCodec().IntegerOrdered(needle, op)
 }
-
-func (v compactStreamView) countIntegerInterval(interval UnifiedIntegerInterval) (matched int, supported bool) {
+func (v compactStreamView) countIntegerInterval(interval UnifiedIntegerInterval) (int, bool) {
 	return v.toCodec().IntegerInterval(interval)
 }
-
-func (v compactStreamView) countIntegerExtrema() (minimum, maximum int64, found, supported bool) {
+func (v compactStreamView) countIntegerExtrema() (int64, int64, bool, bool) {
 	return v.toCodec().CountIntegerExtrema()
 }
-
-func (v compactStreamView) countNumberEqual(needle []byte, needleInt int64, needleIsInt bool, scratch []byte, ids []uint64) (matched int, out []byte, outIDs []uint64, supported bool) {
+func (v compactStreamView) countNumberEqual(needle []byte, needleInt int64, needleIsInt bool, scratch []byte, ids []uint64) (int, []byte, []uint64, bool) {
 	return v.toCodec().NumberEqual(needle, needleInt, needleIsInt, scratch, ids)
 }
-
-func (v compactStreamView) countSpellingEqual(needle, scratch []byte) (matched int, out []byte, supported bool) {
+func (v compactStreamView) countSpellingEqual(needle, scratch []byte) (int, []byte, bool) {
 	return v.toCodec().SpellingEqual(needle, scratch)
 }
-
 func (v compactStreamView) restartInteger(prefix, row int) (int64, bool) {
 	return v.toCodec().RestartInteger(prefix, row)
 }
-
 func (v compactStreamView) prefixInteger(row int) (int64, bool) {
 	return v.toCodec().PrefixInteger(row)
 }
-
-func (v compactStreamView) rankAffineIsNumber() bool {
-	return v.toCodec().RankAffineIsNumber()
-}
-
+func (v compactStreamView) rankAffineIsNumber() bool { return v.toCodec().RankAffineIsNumber() }
 func (v compactStreamView) rankAffineInteger(rank int) (int64, bool) {
 	return v.toCodec().RankAffineInteger(rank)
 }
-
-func (v compactStreamView) vccIntAt(ordinal int) (int64, bool) {
-	return v.toCodec().IntegerAt(ordinal)
-}
-
+func (v compactStreamView) vccIntAt(ordinal int) (int64, bool) { return v.toCodec().IntegerAt(ordinal) }
 func (v compactStreamView) vccDictIDAt(ordinal int) (uint32, bool) {
 	return v.toCodec().DictionaryIDAt(ordinal)
 }
-
-func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (val int64, isDate, ok bool) {
+func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (int64, bool, bool) {
 	return v.toCodec().DecodeCrossDeltaAt(ordinal, refVal)
 }
-
 func (v compactStreamView) appendCrossDeltaAt(dst []byte, ordinal int, refVal int64) ([]byte, bool) {
 	return v.toCodec().AppendCrossDeltaAt(dst, ordinal, refVal)
 }
-
 func (v compactStreamView) decodeCrossDeltaBatchInto(dst, colA, unpackTmp []int64) bool {
 	return v.toCodec().DecodeCrossDeltaBatchInto(dst, colA, unpackTmp)
 }
-
 func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
 	return v.toCodec().CrossFDIDAt(ordinal, refID)
 }
-
 func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32) ([]byte, bool) {
 	return v.toCodec().AppendCrossFDAt(dst, ordinal, refID)
 }
@@ -388,24 +336,101 @@ func (c *compactRankContext) resolve(v *CompactPrimaryStripeView) {
 	c.resolved = true
 }
 
+func (v *CompactPrimaryStripeView) countShapeBefore(shape, end int) int {
+	if end <= 0 {
+		return 0
+	}
+	if end >= v.rows {
+		e, ok := v.shapeEntry(shape)
+		if !ok {
+			return 0
+		}
+		return e.rows
+	}
+	return v.shapeOrdinal(end, shape)
+}
+
+func (v *CompactPrimaryStripeView) shapeRank(shape, ordinal int) (int, bool) {
+	total := v.countShapeBefore(shape, v.rows)
+	if ordinal < 0 || ordinal >= total {
+		return 0, false
+	}
+	lo, hi := 0, (v.rows+compactStreamRestart-1)/compactStreamRestart
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if v.countShapeBefore(shape, mid*compactStreamRestart) <= ordinal {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start := (lo - 1) * compactStreamRestart
+	seen := v.countShapeBefore(shape, start)
+	for rank := start; rank < min(start+compactStreamRestart, v.rows); rank++ {
+		if v.rowShape(rank) == shape {
+			if seen == ordinal {
+				return rank, true
+			}
+			seen++
+		}
+	}
+	return 0, false
+}
+
 func (v *CompactPrimaryStripeView) rankAffineShapeEqual(stream compactStreamView, shape int, value int64) int {
-	return stream.toCodec().RankAffineShapeEqual(compactRankLayout{v}, shape, value)
+	if rank, found := stream.toCodec().RankAffineFindInteger(value); found && v.rowShape(rank) == shape {
+		return 1
+	}
+	return 0
 }
 
 func (v *CompactPrimaryStripeView) rankAffineShapeSpelling(stream compactStreamView, shape int, value []byte) int {
-	return compactstream.RankAffineShapeSpelling(compactRankLayout{v}, stream.toCodec(), shape, value)
+	if rank, found := stream.toCodec().RankAffineFindSpelling(value); found && v.rowShape(rank) == shape {
+		return 1
+	}
+	return 0
 }
 
 func (v *CompactPrimaryStripeView) rankAffineShapeOrdered(stream compactStreamView, shape int, needle int64, op UnifiedIntegerOrder) (int, bool) {
-	return stream.toCodec().RankAffineShapeOrdered(compactRankLayout{v}, shape, needle, op)
+	lo, hi, ok := stream.toCodec().RankAffineOrderedRange(v.rows, needle, op)
+	if !ok {
+		return 0, false
+	}
+	return v.countShapeBefore(shape, hi) - v.countShapeBefore(shape, lo), true
 }
 
 func (v *CompactPrimaryStripeView) rankAffineShapeInterval(stream compactStreamView, shape int, interval UnifiedIntegerInterval) (int, bool) {
-	return stream.toCodec().RankAffineShapeInterval(compactRankLayout{v}, shape, interval)
+	if !stream.toCodec().RankAffineIsNumber() {
+		return 0, false
+	}
+	if !interval.UpperUnbounded && interval.Upper <= interval.Lower {
+		return 0, true
+	}
+	lower, _ := v.rankAffineShapeOrdered(stream, shape, interval.Lower, UnifiedIntegerGreaterEqual)
+	if interval.UpperUnbounded {
+		return lower, true
+	}
+	upper, _ := v.rankAffineShapeOrdered(stream, shape, interval.Upper, UnifiedIntegerGreaterEqual)
+	return lower - upper, true
 }
 
 func (v *CompactPrimaryStripeView) rankAffineShapeExtrema(stream compactStreamView, shape int) (minimum, maximum int64, found, supported bool) {
-	return stream.toCodec().RankAffineShapeExtrema(compactRankLayout{v}, shape)
+	cs := stream.toCodec()
+	if !cs.RankAffineIsNumber() {
+		return 0, 0, false, false
+	}
+	total := v.countShapeBefore(shape, v.rows)
+	if total == 0 {
+		return 0, 0, false, true
+	}
+	first, ok1 := v.shapeRank(shape, 0)
+	last, ok2 := v.shapeRank(shape, total-1)
+	if !ok1 || !ok2 {
+		return 0, 0, false, false
+	}
+	a, _ := cs.RankAffineInteger(first)
+	b, _ := cs.RankAffineInteger(last)
+	return min(a, b), max(a, b), true, true
 }
 
 type vccShapeScratch struct {
@@ -452,15 +477,12 @@ func (s *compactStreamScratch) syncInner() *compactstream.Scratch {
 func (s *compactStreamScratch) encode(values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeInto(values))
 }
-
 func (s *compactStreamScratch) encodeKeys(values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeKeysInto(values))
 }
-
 func (s *compactStreamScratch) encodeShape(values [][]byte, ranks []uint16, leafRows int) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeShapeInto(values, ranks, leafRows))
 }
-
 func (s *compactStreamScratch) encodeShapeWithRankContext(
 	values [][]byte,
 	ranks []uint16,
@@ -484,68 +506,49 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	}
 	return enc
 }
-
 func (s *compactStreamScratch) encodeAlphabet(slot int, values [][]byte, limit int) (compactStreamEncoding, bool) {
 	enc, ok := s.syncInner().EncodeAlphabet(slot, values, limit)
 	return compactStreamEncodingFromCodec(enc), ok
 }
-
 func (s *compactStreamScratch) encodeDate(slot int, values []int32) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDate(slot, values))
 }
-
 func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDelta(slot, values))
 }
-
 func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
 }
-
 func (s *compactStreamScratch) encodeFOR(slot int, values []int64) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeFOR(slot, values))
 }
-
 func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
 }
-
 func (s *compactStreamScratch) encodePrefixIntShape(slot int, values [][]byte, ranks []uint16, leafRows int) (compactStreamEncoding, bool) {
 	enc, ok := s.syncInner().EncodePrefixIntShape(slot, values, ranks, leafRows)
 	return compactStreamEncodingFromCodec(enc), ok
 }
-
 func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
 	return compactStreamEncodingFromCodec(s.syncInner().FinishDictionary(values))
 }
-
 func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 	return s.syncInner().MeasureDictionary(values)
 }
-
 func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit int) int {
 	return s.syncInner().MeasureDictionaryWithLimit(values, limit)
-}
-
-func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	enc, ok := s.syncInner().TryEncodeStructural(values, limit)
-	return compactStreamEncodingFromCodec(enc), ok
 }
 
 func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
 	return compactstream.DecodeStreamDictIDsInto(dst, e.toCodec())
 }
-
 func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
 	return compactstream.DecodeStreamIntValuesInto(dst, e.toCodec())
 }
-
 func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
 func compactDecimalDigits(value uint64) int         { return compactstream.CompactDecimalDigits(value) }
 func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }
 func compactReadBits(data []byte, b, w int) uint64  { return compactstream.ReadBits(data, b, w) }
-func compactUvarintLen(value uint64) int            { return compactstream.CompactUvarintLen(value) }
-func putCompactUvarint(dst []byte, v uint64) int    { return compactstream.PutCompactUvarint(dst, v) }
 func readCompactUvarint(src []byte) (uint64, int, bool) {
 	return compactstream.ReadUvarint(src)
 }
@@ -560,10 +563,6 @@ func compactDaysBeforeYear(year int) int             { return compactstream.Days
 func isVCCIntBaseKind(kind uint8) bool               { return compactstream.IsVCCIntBaseKind(kind) }
 func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
 	return compactstream.VCCPackedBytes(rows, bw)
-}
-func vccCanonicalIntLen(v int64) int { return compactstream.VCCCanonicalIntLen(v) }
-func countCompactPackedExtrema(data []byte, count, width int) (minimum, maximum uint64, found, supported bool) {
-	return compactstream.CountCompactPackedExtrema(data, count, width)
 }
 func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base byte) (int, bool) {
 	return compactstream.ScanAlphabetSIMD(dst, data, bit, width, cardinality, base)
