@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -414,48 +413,14 @@ func (s *CopyColumnarStage) storeBinaryField(colIdx, row int, raw []byte, tsCach
 		}
 		slab.Bools[row] = b
 		return nil
-	case copyBinBytea:
-		var bs boundValueSlot
-		if _, err := bindBinaryBytea(raw, &bs, &slab.Data); err != nil {
-			return err
-		}
-	case copyBinUUID:
-		var bs boundValueSlot
-		if _, err := bindBinaryUUID(raw, &bs, &slab.Data); err != nil {
-			return err
-		}
-	case copyBinDate:
-		start := len(slab.Data)
-		var err error
-		slab.Data, err = appendPGDateDaysDirect(slab.Data, raw)
-		if err != nil {
-			slab.Data = slab.Data[:start]
-			return err
-		}
-	case copyBinTimestamp, copyBinTimestamptz:
-		start := len(slab.Data)
-		var err error
-		slab.Data, err = appendPGTimestampMicrosCached(slab.Data, raw, sp.binKind == copyBinTimestamptz, tsCache)
-		if err != nil {
-			slab.Data = slab.Data[:start]
-			return err
-		}
-	case copyBinJSON:
-		if vibejson.Validate(raw) != nil {
-			return newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type json")
-		}
-		slab.Data = append(slab.Data, raw...)
-	case copyBinJSONB:
-		if len(raw) < 1 || raw[0] != copyBinaryJSONBVer {
-			return newError(sqlstateCopyDataException, "unsupported jsonb version number in COPY binary data")
-		}
-		payload := raw[1:]
-		if vibejson.Validate(payload) != nil {
-			return newError(sqlstateInvalidTextRepresentation, "invalid input syntax for type jsonb")
-		}
-		slab.Data = append(slab.Data, payload...)
 	default:
-		slab.Data = append(slab.Data, raw...)
+		start := len(slab.Data)
+		var err error
+		slab.Data, _, err = appendCopyBinaryBytes(slab.Data, raw, sp.binKind, tsCache)
+		if err != nil {
+			slab.Data = slab.Data[:start]
+			return err
+		}
 	}
 	if !arenaSafe && uint64(len(slab.Data)) > math.MaxUint32 {
 		return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")

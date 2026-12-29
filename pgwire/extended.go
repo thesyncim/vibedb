@@ -267,60 +267,15 @@ func (s *session) handleParse() error {
 	if m.name == "" && s.unparkFor(m) {
 		return s.answerOrDefer(s.canDeferPipeline(s.statements.unnamed), pendingDirectParseComplete, s.w.parseComplete)
 	}
-	charge := preparedInputCharge(m.name, m.query, len(m.paramOIDs))
-	if s.statementBytes+charge > maxPreparedInputBytes {
-		s.dropParked()
-	}
-	retained := s.statementBytes + charge
+	replaceBytes := 0
 	if old != nil {
-		retained -= old.retainedBytes
+		replaceBytes = old.retainedBytes
 	}
-	if charge > maxPreparedInputBytes || retained > maxPreparedInputBytes {
-		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-			"prepared statements on one connection may retain at most %d bytes of "+
-				"names, SQL, and parameter type metadata", maxPreparedInputBytes))
-	}
-	ownedName, ownedQuery, err := ownPreparedTextCancelable(
-		m.name, m.query, s.cancelCheck,
-	)
-	if err != nil {
-		return asPGErrorIn(err, m.query)
-	}
-	stmt, err := s.prepare(ownedName, ownedQuery, m.paramOIDs)
+	stmt, retained, err := s.admitPreparedStatement(m.name, m.query, m.paramOIDs, 0, replaceBytes, sqlstateProtocolViolation, true)
 	if err != nil {
 		return err
 	}
-	if len(m.paramOIDs) > stmt.wireParams {
-		stmt.release()
-		return newError(sqlstateProtocolViolation, fmt.Sprintf(
-			"parse message declares %d parameter types, but the statement has %d wire parameters",
-			len(m.paramOIDs), stmt.wireParams))
-	}
-	derivedCharge := stmt.derivedCharge()
-	if parked := s.statementBytes; retained > maxPreparedInputBytes-derivedCharge && s.dropParked() {
-		retained -= parked - s.statementBytes
-	}
-	if derivedCharge > maxPreparedInputBytes-charge ||
-		retained > maxPreparedInputBytes-derivedCharge {
-		stmt.release()
-		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
-			"prepared statements on one connection may retain at most %d bytes of "+
-				"input, numbered-parameter mappings, and wire-parameter metadata",
-			maxPreparedInputBytes))
-	}
-	charge += derivedCharge
-	retained += derivedCharge
-	stmt.retainedBytes = charge
-	if len(m.paramOIDs) != 0 {
-		// An exact-size allocation keeps the charge exact instead of depending
-		// on append's implementation-selected spare capacity.
-		stmt.paramOIDs = make([]int32, len(m.paramOIDs))
-		copy(stmt.paramOIDs, m.paramOIDs)
-	}
-	if err := stmt.validateDeclaredParamOIDs(); err != nil {
-		stmt.release()
-		return err
-	}
+	ownedName := stmt.name
 	added := retained - s.statementBytes
 	s.statementBytes = retained
 	if err := s.syncConnMem(); err != nil {
@@ -346,6 +301,66 @@ func (s *session) handleParse() error {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
 	}
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectParseComplete, s.w.parseComplete)
+}
+
+func (s *session) admitPreparedStatement(
+	name, queryText string,
+	paramOIDs []int32,
+	extraCharge, replaceBytes int,
+	paramCountCode string,
+	exactOIDCopy bool,
+) (*prepared, int, error) {
+	charge := preparedChargeAdd(preparedInputCharge(name, queryText, len(paramOIDs)), extraCharge)
+	if s.statementBytes+charge > maxPreparedInputBytes {
+		s.dropParked()
+	}
+	retained := s.statementBytes + charge - replaceBytes
+	if charge > maxPreparedInputBytes || retained > maxPreparedInputBytes {
+		return nil, 0, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+			"prepared statements on one connection may retain at most %d bytes of "+
+				"names, SQL, and parameter type metadata", maxPreparedInputBytes))
+	}
+	ownedName, ownedQuery, err := ownPreparedTextCancelable(name, queryText, s.cancelCheck)
+	if err != nil {
+		return nil, 0, asPGErrorIn(err, queryText)
+	}
+	stmt, err := s.prepare(ownedName, ownedQuery, paramOIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(paramOIDs) > stmt.wireParams {
+		stmt.release()
+		return nil, 0, newError(paramCountCode, fmt.Sprintf(
+			"statement declares %d parameter types, but has %d wire parameters",
+			len(paramOIDs), stmt.wireParams))
+	}
+	derivedCharge := stmt.derivedCharge()
+	if parked := s.statementBytes; retained > maxPreparedInputBytes-derivedCharge && s.dropParked() {
+		retained -= parked - s.statementBytes
+	}
+	if derivedCharge > maxPreparedInputBytes-charge || retained > maxPreparedInputBytes-derivedCharge {
+		stmt.release()
+		return nil, 0, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+			"prepared statements on one connection may retain at most %d bytes of "+
+				"input, numbered-parameter mappings, and wire-parameter metadata",
+			maxPreparedInputBytes))
+	}
+	charge += derivedCharge
+	retained += derivedCharge
+	stmt.retainedBytes = charge
+	if len(paramOIDs) != 0 {
+		if exactOIDCopy {
+			stmt.paramOIDs = make([]int32, len(paramOIDs))
+			copy(stmt.paramOIDs, paramOIDs)
+		} else {
+			stmt.paramOIDs = append([]int32(nil), paramOIDs...)
+		}
+	}
+	if err := stmt.validateDeclaredParamOIDs(); err != nil {
+		stmt.release()
+		return nil, 0, err
+	}
+	return stmt, retained, nil
 }
 
 // answerOrDefer queues one static handshake response (ParseComplete,
@@ -1037,19 +1052,5 @@ func (s *session) handleClose() error {
 // destroys its plan, and a portal that outlived the plan it was bound to would
 // be a dangling pointer with a wire protocol in front of it.
 func (s *session) closePortalsOf(stmt *prepared) {
-	if p := s.portals.unnamed; p != nil && p.stmt == stmt {
-		s.portals.unnamed = nil
-		s.portalBytes -= p.retainedBytes
-		s.recyclePortal(p)
-	}
-	if s.portals.namedLen() == 0 {
-		return
-	}
-	for name, p := range s.portals.eachNamed {
-		if p.stmt == stmt {
-			s.portals.deleteNamed(name)
-			s.portalBytes -= p.retainedBytes
-			s.recyclePortal(p)
-		}
-	}
+	s.dropPortals(dropPortalsOfStmt, stmt)
 }

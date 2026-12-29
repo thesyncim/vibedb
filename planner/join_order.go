@@ -203,6 +203,61 @@ type relColFilterGroup struct {
 	neqKnown     bool
 }
 
+func parseRangeBound(raw string) (canon string, isNull, ok bool) {
+	if raw == "" {
+		return "", false, false
+	}
+	if isNullScalarJSON(raw) {
+		return "", true, true
+	}
+	c, err := CanonicalScalarJSON(raw)
+	return c, err == nil && c == "null", err == nil
+}
+
+func tightenFilterRange(r *scalarRange, op JoinFilterOp, lo, hi string) (isNull, ok bool) {
+	if op == JoinFilterBetween {
+		cLo, nLo, okLo := parseRangeBound(lo)
+		cHi, nHi, okHi := parseRangeBound(hi)
+		if nLo || nHi {
+			return true, true
+		}
+		if !okLo || !okHi {
+			return false, false
+		}
+		r.tightenLower(cLo, true)
+		r.tightenUpper(cHi, true)
+		return false, true
+	}
+	isUpper := op == JoinFilterLt || op == JoinFilterLte
+	raw := lo
+	if isUpper {
+		raw = hi
+	}
+	c, nullVal, parsed := parseRangeBound(raw)
+	if !parsed || nullVal {
+		return nullVal, parsed
+	}
+	if isUpper {
+		r.tightenUpper(c, op == JoinFilterLte)
+	} else {
+		r.tightenLower(c, op == JoinFilterGte)
+	}
+	return false, true
+}
+
+func likePrefixRange(literal string) (lo string, hasHi bool, hi string, ok bool) {
+	canonLo, err := CanonicalStatisticString(literal)
+	if err != nil {
+		return "", false, "", false
+	}
+	if nextPref, more := nextLexicographicPrefix(literal); more {
+		if ch, errHi := CanonicalStatisticString(nextPref); errHi == nil {
+			return canonLo, true, ch, true
+		}
+	}
+	return canonLo, false, "", true
+}
+
 // EstimateRelationCardinality estimates the surviving row count of rel after
 // applying its local Filters, using ANALYZE HLL NDV / null fraction / min-max
 // bounds when available, merging same-column equality/range/null predicates
@@ -233,13 +288,6 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	var otherSelsBuf [4]float64
 	sels := otherSelsBuf[:0]
 
-	canonNonNull := func(raw string) (string, bool) {
-		if isNullScalarJSON(raw) {
-			return "", false
-		}
-		return canonicalScalarOrRaw(raw), true
-	}
-
 	for _, f := range rel.Filters {
 		if f.Column == "" {
 			sel, contradictory := estimateSingleFilterSelectivity(rel, f, base)
@@ -262,8 +310,11 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		case JoinFilterEq:
 			g.hasStrict = true
 			if val := firstNonEmpty(f.LowerJSON, f.UpperJSON); val != "" {
-				c, ok := canonNonNull(val)
-				if !ok || (g.eqKnown && !equalCanonicalScalars(g.eqVal, c)) {
+				if isNullScalarJSON(val) {
+					return 0
+				}
+				c := canonicalScalarOrRaw(val)
+				if g.eqKnown && !equalCanonicalScalars(g.eqVal, c) {
 					return 0
 				}
 				g.eqKnown, g.eqVal = true, c
@@ -278,53 +329,21 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 				g.inCount = f.InCount
 			}
 			g.hasIn = true
-		case JoinFilterLt, JoinFilterLte:
+		case JoinFilterLt, JoinFilterLte, JoinFilterGt, JoinFilterGte, JoinFilterBetween:
 			g.hasStrict = true
-			if f.UpperJSON == "" {
-				g.extraFilters = append(g.extraFilters, f)
-			} else if isNullScalarJSON(f.UpperJSON) {
+			if isNull, ok := tightenFilterRange(&g.scalarRange, f.Op, f.LowerJSON, f.UpperJSON); isNull {
 				return 0
-			} else if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
-				g.tightenUpper(c, f.Op == JoinFilterLte)
-			} else {
-				g.extraFilters = append(g.extraFilters, f)
-			}
-		case JoinFilterGt, JoinFilterGte:
-			g.hasStrict = true
-			if f.LowerJSON == "" {
-				g.extraFilters = append(g.extraFilters, f)
-			} else if isNullScalarJSON(f.LowerJSON) {
-				return 0
-			} else if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
-				g.tightenLower(c, f.Op == JoinFilterGte)
-			} else {
-				g.extraFilters = append(g.extraFilters, f)
-			}
-		case JoinFilterBetween:
-			g.hasStrict = true
-			if f.LowerJSON == "" || f.UpperJSON == "" {
-				g.extraFilters = append(g.extraFilters, f)
-			} else if isNullScalarJSON(f.LowerJSON) || isNullScalarJSON(f.UpperJSON) {
-				return 0
-			} else if cLo, errLo := CanonicalScalarJSON(f.LowerJSON); errLo == nil {
-				if cHi, errHi := CanonicalScalarJSON(f.UpperJSON); errHi == nil {
-					g.tightenLower(cLo, true)
-					g.tightenUpper(cHi, true)
-				} else {
-					g.extraFilters = append(g.extraFilters, f)
-				}
-			} else {
+			} else if !ok {
 				g.extraFilters = append(g.extraFilters, f)
 			}
 		case JoinFilterNeq:
 			g.hasStrict = true
 			if val := firstNonEmpty(f.LowerJSON, f.UpperJSON); val != "" {
-				c, ok := canonNonNull(val)
-				if !ok {
+				if isNullScalarJSON(val) {
 					return 0
 				}
 				if !g.neqKnown {
-					g.neqKnown, g.neqVal = true, c
+					g.neqKnown, g.neqVal = true, canonicalScalarOrRaw(val)
 				}
 			}
 			g.neqCount++
@@ -339,15 +358,6 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		}
 	}
 
-	emit := func(h JoinFilterHint) bool {
-		sel, contradictory := estimateSingleFilterSelectivity(rel, h, base)
-		if contradictory {
-			return false
-		}
-		sels = append(sels, sel)
-		return true
-	}
-
 	for i := range groups {
 		g := &groups[i]
 		// Contradiction: IS NULL combined with IS NOT NULL or any strict predicate.
@@ -355,7 +365,8 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			return 0
 		}
 		if g.hasIsNull {
-			emit(JoinFilterHint{Column: g.col, Op: JoinFilterIsNull})
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIsNull}, base)
+			sels = append(sels, sel)
 			continue
 		}
 		if empty, point := g.canonicalBounds(); empty {
@@ -397,13 +408,19 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		case g.hasIsNotNull && len(g.extraFilters) == 0:
 			hint = JoinFilterHint{Column: g.col, Op: JoinFilterIsNotNull}
 		}
-		if hint.Column != "" && !emit(hint) {
-			return 0
-		}
-		for _, ef := range g.extraFilters {
-			if !emit(ef) {
+		if hint.Column != "" {
+			sel, contradictory := estimateSingleFilterSelectivity(rel, hint, base)
+			if contradictory {
 				return 0
 			}
+			sels = append(sels, sel)
+		}
+		for _, ef := range g.extraFilters {
+			sel, contradictory := estimateSingleFilterSelectivity(rel, ef, base)
+			if contradictory {
+				return 0
+			}
+			sels = append(sels, sel)
 		}
 	}
 
@@ -536,17 +553,14 @@ func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, ba
 			return 0.1, false
 		case likePatternPrefix:
 			if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" {
-				if canonLo, errLo := CanonicalStatisticString(lit); errLo == nil {
+				if canonLo, hasHi, canonHi, ok := likePrefixRange(lit); ok {
 					lo, okLo := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, canonLo)
 					hi, okHi := 1.0, true
-					if nextPref, hasNext := nextLexicographicPrefix(lit); hasNext {
-						if canonHi, errHi := CanonicalStatisticString(nextPref); errHi == nil {
-							hi, okHi = interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, canonHi)
-						}
+					if hasHi {
+						hi, okHi = interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, canonHi)
 					}
 					if okLo && okHi {
-						span := max(0.0, hi-lo)
-						return clampSelectivity(nonNullFrac*span, minFloor, nonNullFrac), false
+						return clampSelectivity(nonNullFrac*max(0.0, hi-lo), minFloor, nonNullFrac), false
 					}
 				}
 			}

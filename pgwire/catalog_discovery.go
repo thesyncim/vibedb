@@ -213,46 +213,21 @@ func discoveryTokensInto(dst []string, sql string, check func() error) ([]string
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "--") {
-			for i < len(sql) && sql[i] != '\n' {
-				i++
-			}
+			i, _ = skipLineCommentCancelable(sql, i, nil)
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "/*") {
-			i += 2
-			depth := 1
-			for i < len(sql) && depth > 0 {
-				if strings.HasPrefix(sql[i:], "/*") {
-					depth++
-					i += 2
-				} else if strings.HasPrefix(sql[i:], "*/") {
-					depth--
-					i += 2
-				} else {
-					i++
-				}
-			}
-			if depth != 0 {
+			var ok bool
+			i, ok, _ = skipBlockCommentCancelable(sql, i, nil)
+			if !ok {
 				return nil, nil
 			}
 			continue
 		}
 		if c == '\'' || c == '"' {
-			i++
-			closed := false
-			for i < len(sql) {
-				if sql[i] == c {
-					i++
-					if i < len(sql) && sql[i] == c {
-						i++
-						continue
-					}
-					closed = true
-					break
-				}
-				i++
-			}
-			if !closed {
+			var ok bool
+			i, ok, _ = skipQuotedCheckedCancelable(sql, i, c, nil)
+			if !ok {
 				return nil, nil
 			}
 			out = append(out, sql[start:i])

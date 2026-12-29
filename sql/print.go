@@ -502,26 +502,23 @@ func (p *printer) relationName(ref *TableRef) {
 		p.ident(ref.Name)
 		return
 	}
-	for _, schema := range [...]string{"pg_catalog.", "information_schema.", "pg_temp."} {
-		if name, ok := strings.CutPrefix(ref.Name, schema); ok {
-			p.word(schema)
-			if !ref.HasAlias && name != ref.Alias && equalFoldASCII(name, ref.Alias) && canPrintUnquotedRelation(ref.Alias) {
-				p.raw(ref.Alias)
-				return
-			}
-			p.rawIdent(name)
-			return
+	name := ref.Name
+	schema := ""
+	for _, prefix := range [...]string{"pg_catalog.", "information_schema.", "pg_temp."} {
+		if stripped, ok := strings.CutPrefix(ref.Name, prefix); ok {
+			schema, name = prefix, stripped
+			break
 		}
 	}
-	p.word("")
-	if visible != nil {
+	p.word(schema)
+	if schema == "" && visible != nil {
 		p.raw("public.")
 	}
-	if !ref.HasAlias && ref.Name != ref.Alias && equalFoldASCII(ref.Name, ref.Alias) && canPrintUnquotedRelation(ref.Alias) {
+	if !ref.HasAlias && name != ref.Alias && equalFoldASCII(name, ref.Alias) && canPrintUnquotedRelation(ref.Alias) {
 		p.raw(ref.Alias)
 		return
 	}
-	p.rawIdent(ref.Name)
+	p.rawIdent(name)
 }
 
 func canPrintUnquotedRelation(name string) bool {

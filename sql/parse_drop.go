@@ -72,10 +72,11 @@ func (p *Parser) parseDropTable() error {
 		return err
 	}
 	p.drop.IfExists, p.drop.Table, p.drop.Pos = exists, name, pos
-	multiple, behavior, err := p.consumeExtraDropTables()
+	multiple, err := p.consumeExtraCommaNames(true)
 	if err != nil {
 		return err
 	}
+	behavior := p.acceptDropBehavior()
 	if multiple {
 		if err := p.expectEnd(); err != nil {
 			return err
@@ -89,16 +90,22 @@ func (p *Parser) parseDropTable() error {
 	return p.expectEnd()
 }
 
-func (p *Parser) consumeExtraDropTables() (bool, dropBehavior, error) {
+func (p *Parser) consumeExtraCommaNames(isTable bool) (bool, error) {
 	multiple := false
 	for p.tok.kind == tokComma {
 		multiple = true
 		p.advance()
-		if _, _, err := p.parseTableName(); err != nil {
-			return false, dropBehaviorNone, err
+		var err error
+		if isTable {
+			_, _, err = p.parseTableName()
+		} else {
+			_, err = p.parseIndexName("an index name")
+		}
+		if err != nil {
+			return false, err
 		}
 	}
-	return multiple, p.acceptDropBehavior(), nil
+	return multiple, nil
 }
 
 func (p *Parser) parseDropIndex() error {
@@ -114,13 +121,9 @@ func (p *Parser) parseDropIndex() error {
 		return err
 	}
 	p.dropIndex.Name = name
-	multiple := false
-	for p.tok.kind == tokComma {
-		multiple = true
-		p.advance()
-		if _, err := p.parseIndexName("an index name"); err != nil {
-			return err
-		}
+	multiple, err := p.consumeExtraCommaNames(false)
+	if err != nil {
+		return err
 	}
 	behavior := p.acceptDropBehavior()
 	if multiple || behavior == dropCascade {

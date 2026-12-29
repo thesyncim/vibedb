@@ -162,78 +162,180 @@ func (e *Expr) dependencyKinds() (path, aggregate bool) {
 	return path, aggregate
 }
 
-func (p *Parser) firstUngroupedScalarPath(expr *ScalarExpr) *PathExpr {
-	if expr == nil || p.isGroupScalar(expr) {
+type exprWalkMode uint8
+
+const (
+	exprWalkUngrouped exprWalkMode = iota
+	exprWalkJoin
+	exprWalkGrouping
+	exprWalkMutation
+)
+
+type exprChecker struct {
+	p            *Parser
+	mode         exprWalkMode
+	limit        int
+	insertValues bool
+	union        []groupingKey
+	badPath      *PathExpr
+}
+
+func (c *exprChecker) scalar(expr *ScalarExpr) error {
+	if expr == nil {
 		return nil
 	}
-	if expr.Kind == ScalarSubquery {
-		sub := expr.Subquery()
-		if sub != nil && sub.Correlation != nil {
-			for i := range sub.Correlation.Bindings {
-				b := &sub.Correlation.Bindings[i]
-				if b.Depth != 1 {
-					continue
-				}
-				candidate := PathExpr{Source: b.Source, Segments: b.Segments, Pos: b.Pos}
-				if !p.isGroupKey(&candidate) {
-					return &candidate
+	switch c.mode {
+	case exprWalkUngrouped:
+		if c.badPath != nil || c.p.isGroupScalar(expr) {
+			return nil
+		}
+		if expr.Kind == ScalarSubquery {
+			sub := expr.Subquery()
+			if sub != nil && sub.Correlation != nil {
+				for i := range sub.Correlation.Bindings {
+					b := &sub.Correlation.Bindings[i]
+					if b.Depth != 1 {
+						continue
+					}
+					candidate := PathExpr{Source: b.Source, Segments: b.Segments, Pos: b.Pos}
+					if !c.p.isGroupKey(&candidate) {
+						c.badPath = &candidate
+						return nil
+					}
 				}
 			}
+			return nil
 		}
-		return nil
+		if expr.Kind == ScalarAggregate || isGroupingFunc(expr) {
+			return nil
+		}
+		if expr.Kind == ScalarPath && !c.p.isGroupKey(expr.Path) {
+			c.badPath = expr.Path
+			return nil
+		}
+	case exprWalkJoin:
+		if expr.Path != nil && !c.p.isCorrelationReference(expr.Path) && expr.Path.Source > c.limit {
+			return c.p.errfAt(expr.Path.Pos, "ON references %q, which this statement joins later", c.p.out.From[expr.Path.Source].Alias)
+		}
+	case exprWalkGrouping:
+		if isGroupingFunc(expr) {
+			for i := range expr.Whens {
+				if !c.p.isGroupingArgValid(expr.Whens[i].Result, c.union) {
+					return c.p.errAt(expr.Whens[i].Pos, "arguments to GROUPING must be grouping expressions of the associated query level")
+				}
+			}
+			return nil
+		}
+		if expr.Kind == ScalarAggregate {
+			return nil
+		}
+	case exprWalkMutation:
+		if c.insertValues {
+			switch expr.Kind {
+			case ScalarPath:
+				return c.p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
+			case ScalarAggregate:
+				return c.p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
+			case ScalarScore:
+				return c.p.errAt(expr.Pos, "SCORE() is not allowed in INSERT VALUES")
+			}
+		} else if expr.Kind == ScalarAggregate {
+			return newFeatureNotSupportedError(c.p.lx.src, expr.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
+		}
 	}
-	if expr.Kind == ScalarAggregate || isGroupingFunc(expr) {
-		return nil
+	if err := c.scalar(expr.Left); err != nil {
+		return err
 	}
-	if expr.Kind == ScalarPath && !p.isGroupKey(expr.Path) {
-		return expr.Path
+	if err := c.scalar(expr.Right); err != nil {
+		return err
 	}
-	if path := p.firstUngroupedScalarPath(expr.Left); path != nil {
-		return path
-	}
-	if path := p.firstUngroupedScalarPath(expr.Right); path != nil {
-		return path
-	}
-	if path := p.firstUngroupedScalarPath(expr.Else); path != nil {
-		return path
+	if err := c.scalar(expr.Else); err != nil {
+		return err
 	}
 	for i := range expr.Whens {
 		arm := &expr.Whens[i]
-		if path := p.firstUngroupedScalarPath(arm.Match); path != nil {
-			return path
+		if err := c.expr(arm.Predicate); err != nil {
+			return err
 		}
-		if path := p.firstUngroupedScalarPath(arm.Result); path != nil {
-			return path
+		if err := c.scalar(arm.Match); err != nil {
+			return err
 		}
-		if path := p.firstUngroupedPredicatePath(arm.Predicate); path != nil {
-			return path
+		if err := c.scalar(arm.Result); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (p *Parser) firstUngroupedPredicatePath(expr *Expr) *PathExpr {
-	if expr == nil {
+func (c *exprChecker) expr(e *Expr) error {
+	if e == nil {
 		return nil
 	}
-	if expr.Agg == AggNone && expr.Path != nil && !p.isGroupKey(expr.Path) {
-		return expr.Path
+	switch c.mode {
+	case exprWalkUngrouped:
+		if c.badPath != nil {
+			return nil
+		}
+		if e.Agg == AggNone && e.Path != nil && !c.p.isGroupKey(e.Path) {
+			c.badPath = e.Path
+			return nil
+		}
+		if e.RightPath != nil && !c.p.isGroupKey(e.RightPath) {
+			c.badPath = e.RightPath
+			return nil
+		}
+	case exprWalkJoin:
+		if e.Subquery != nil || e.Kind == ExprExists {
+			return newFeatureNotSupportedError(c.p.lx.src, e.Pos, joinOnPredicateSubqueryUnsupported)
+		}
+		if e.Path != nil && !c.p.isCorrelationReference(e.Path) && e.Path.Source > c.limit {
+			return c.p.errfAt(e.Path.Pos, "ON references %q, which this statement joins later", c.p.out.From[e.Path.Source].Alias)
+		}
+		if e.RightPath != nil && !c.p.isCorrelationReference(e.RightPath) && e.RightPath.Source > c.limit {
+			return c.p.errfAt(e.RightPath.Pos, "ON references %q, which this statement joins later", c.p.out.From[e.RightPath.Source].Alias)
+		}
+	case exprWalkMutation:
+		if e.Subquery != nil {
+			msg := "subqueries are not supported in UPDATE SET expressions; compute the value before the mutation"
+			if c.insertValues {
+				msg = "subqueries are not supported in INSERT VALUES; compute the value before the mutation"
+			}
+			return newFeatureNotSupportedError(c.p.lx.src, e.Pos, msg)
+		}
+		if e.Agg != AggNone {
+			if c.insertValues {
+				return c.p.errAt(e.Pos, "aggregate functions are not allowed in INSERT VALUES")
+			}
+			return newFeatureNotSupportedError(c.p.lx.src, e.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
+		}
+		if c.insertValues && (e.Path != nil || e.RightPath != nil) {
+			return c.p.errAt(e.Pos, "column references are not allowed in INSERT VALUES")
+		}
 	}
-	if expr.RightPath != nil && !p.isGroupKey(expr.RightPath) {
-		return expr.RightPath
+	if err := c.scalar(e.ScalarLeft); err != nil {
+		return err
 	}
-	if path := p.firstUngroupedScalarPath(expr.ScalarLeft); path != nil {
-		return path
+	if err := c.scalar(e.ScalarRight); err != nil {
+		return err
 	}
-	if path := p.firstUngroupedScalarPath(expr.ScalarRight); path != nil {
-		return path
-	}
-	for _, kid := range expr.Kids {
-		if path := p.firstUngroupedPredicatePath(kid); path != nil {
-			return path
+	for _, kid := range e.Kids {
+		if err := c.expr(kid); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (p *Parser) firstUngroupedScalarPath(expr *ScalarExpr) *PathExpr {
+	c := exprChecker{p: p, mode: exprWalkUngrouped}
+	_ = c.scalar(expr)
+	return c.badPath
+}
+
+func (p *Parser) firstUngroupedPredicatePath(expr *Expr) *PathExpr {
+	c := exprChecker{p: p, mode: exprWalkUngrouped}
+	_ = c.expr(expr)
+	return c.badPath
 }
 
 func (p *Parser) validateWindows(grouped, hasAggregate bool) error {
@@ -334,69 +436,9 @@ func (p *Parser) validateWindowPath(
 		clause, path.Spec())
 }
 
-func (p *Parser) validateJoinScalar(sc *ScalarExpr, limit int) error {
-	if sc == nil {
-		return nil
-	}
-	if sc.Path != nil && !p.isCorrelationReference(sc.Path) && sc.Path.Source > limit {
-		return p.errfAt(sc.Path.Pos,
-			"ON references %q, which this statement joins later",
-			p.out.From[sc.Path.Source].Alias)
-	}
-	if err := p.validateJoinScalar(sc.Left, limit); err != nil {
-		return err
-	}
-	if err := p.validateJoinScalar(sc.Right, limit); err != nil {
-		return err
-	}
-	if err := p.validateJoinScalar(sc.Else, limit); err != nil {
-		return err
-	}
-	for _, arm := range sc.Whens {
-		if err := p.validateJoinExpr(arm.Predicate, limit); err != nil {
-			return err
-		}
-		if err := p.validateJoinScalar(arm.Match, limit); err != nil {
-			return err
-		}
-		if err := p.validateJoinScalar(arm.Result, limit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (p *Parser) validateJoinExpr(expr *Expr, limit int) error {
-	if expr == nil {
-		return nil
-	}
-	if expr.Subquery != nil || expr.Kind == ExprExists {
-		return newFeatureNotSupportedError(
-			p.lx.src, expr.Pos, joinOnPredicateSubqueryUnsupported,
-		)
-	}
-	if expr.Path != nil && !p.isCorrelationReference(expr.Path) && expr.Path.Source > limit {
-		return p.errfAt(expr.Path.Pos,
-			"ON references %q, which this statement joins later",
-			p.out.From[expr.Path.Source].Alias)
-	}
-	if expr.RightPath != nil && !p.isCorrelationReference(expr.RightPath) && expr.RightPath.Source > limit {
-		return p.errfAt(expr.RightPath.Pos,
-			"ON references %q, which this statement joins later",
-			p.out.From[expr.RightPath.Source].Alias)
-	}
-	if err := p.validateJoinScalar(expr.ScalarLeft, limit); err != nil {
-		return err
-	}
-	if err := p.validateJoinScalar(expr.ScalarRight, limit); err != nil {
-		return err
-	}
-	for _, kid := range expr.Kids {
-		if err := p.validateJoinExpr(kid, limit); err != nil {
-			return err
-		}
-	}
-	return nil
+	c := exprChecker{p: p, mode: exprWalkJoin, limit: limit}
+	return c.expr(expr)
 }
 
 func (p *Parser) validateJoins() error {

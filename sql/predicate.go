@@ -472,36 +472,52 @@ func (e *Expr) markDistinct(path *PathExpr) {
 	e.AggDistinct = e.Agg != AggNone && e.Path == path
 }
 
-// parseTypedHeadPrimary consumes a fixed candidate type name exactly once.
-func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
-	leafPos := p.tok.pos
+// parseTypedHead consumes a fixed candidate type name exactly once and resolves
+// whether it forms a pg_catalog function call, a typed string literal cast, or
+// a column path (rejecting unsupported typed-string suffixes and qualified paths).
+func (p *Parser) parseTypedHead(ctx scalarExprContext, allowQualifiedPath, checkPathAllowed bool) (head token, scalar *ScalarExpr, path *PathExpr, isFunc, isCast bool, err error) {
 	target, supported, _ := scalarTypedStringHead(p.tok)
-	head := p.tok
+	head = p.tok
 	p.advance()
-	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarContextForPredicate(ctx)); matched {
-		if err != nil {
-			return nil, err
-		}
-		return p.parseScalarCondition(ctx, fnNode, leafPos)
+	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
+		return head, fnNode, nil, true, false, err
 	}
 	p.consumeTypedHeadTimestampQualifier(&head)
 	if p.tok.kind == tokString {
 		value, err := p.parseTypedStringAfterHead(head, target, supported)
 		if err != nil {
-			return nil, err
+			return head, nil, nil, false, false, err
 		}
-		cast := p.newTypedStringCast(head, target, value)
-		return p.parseScalarCondition(ctx, cast, leafPos)
+		return head, p.newTypedStringCast(head, target, value), nil, false, true, nil
 	}
 	if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
-		return nil, err
+		return head, nil, nil, false, false, err
 	}
-	path, err := p.continuePath(head, false)
+	if checkPathAllowed {
+		qualified := head.kind == tokIdent && equalFoldASCII(head.text, "pg_catalog") && p.tok.kind == tokDot
+		if !qualified {
+			return head, nil, nil, false, false, p.errHere("expected a literal or '?' on the right side of the comparison")
+		}
+	}
+	path, err = p.continuePath(head, allowQualifiedPath)
+	if err != nil {
+		return head, nil, nil, false, false, err
+	}
+	if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
+		return head, nil, nil, false, false, err
+	}
+	return head, nil, path, false, false, nil
+}
+
+// parseTypedHeadPrimary consumes a fixed candidate type name exactly once.
+func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
+	leafPos := p.tok.pos
+	_, sc, path, isFunc, isCast, err := p.parseTypedHead(scalarContextForPredicate(ctx), false, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
-		return nil, err
+	if isFunc || isCast {
+		return p.parseScalarCondition(ctx, sc, leafPos)
 	}
 	return p.finishPathLeaf(ctx, AggNone, path, leafPos)
 }
@@ -725,27 +741,20 @@ func (p *Parser) parseLeafTail(
 		}
 		return p.compareLeafScalarRight(scalarCtx, agg, path, op, pos, operatorPos, right, pathComparison)
 	}
-	if target, supported, known := scalarTypedStringHead(p.tok); known {
-		head := p.tok
-		p.advance()
-		if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarContextForPredicate(ctx)); matched {
-			if err != nil {
-				return nil, err
-			}
-			right, err := p.continueScalarExpression(fnNode, scalarContextForPredicate(ctx))
+	if _, _, known := scalarTypedStringHead(p.tok); known {
+		_, sc, rightPath, isFunc, isCast, err := p.parseTypedHead(scalarContextForPredicate(ctx), false, !pathComparison)
+		if err != nil {
+			return nil, err
+		}
+		if isFunc {
+			right, err := p.continueScalarExpression(sc, scalarContextForPredicate(ctx))
 			if err != nil {
 				return nil, err
 			}
 			return p.newScalarCompareExpr(op, agg, path, right, operatorPos, pos), nil
 		}
-		p.consumeTypedHeadTimestampQualifier(&head)
-		if p.tok.kind == tokString {
-			value, err := p.parseTypedStringAfterHead(head, target, supported)
-			if err != nil {
-				return nil, err
-			}
-			right := p.newTypedStringCast(head, target, value)
-			right, err = p.parseScalarTypecasts(right, scalarWhere)
+		if isCast {
+			right, err := p.parseScalarTypecasts(sc, scalarWhere)
 			if err != nil {
 				return nil, err
 			}
@@ -754,25 +763,10 @@ func (p *Parser) parseLeafTail(
 			}
 			return p.newScalarCompareExpr(op, agg, path, right, 0, pos), nil
 		}
-		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
-			return nil, err
-		}
-		qualified := head.kind == tokIdent && equalFoldASCII(head.text, "pg_catalog") &&
-			p.tok.kind == tokDot
-		if !pathComparison && !qualified {
-			return nil, p.errHere("expected a literal or '?' on the right side of the comparison")
-		}
-		right, err := p.continuePath(head, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectQualifiedTypedStringPath(head, right); err != nil {
-			return nil, err
-		}
 		if !pathComparison {
 			return nil, p.errHere("expected a literal or '?' on the right side of the comparison")
 		}
-		return p.finishPathCompareRight(ctx, agg, path, right, op, operatorPos, pos)
+		return p.finishPathCompareRight(ctx, agg, path, rightPath, op, operatorPos, pos)
 	}
 	// kwScore rides the nameable-word lane: SCORE is a relevance function
 	// only with '(', so a bare score is a field reference exactly like an

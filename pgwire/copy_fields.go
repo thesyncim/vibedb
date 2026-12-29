@@ -1,10 +1,8 @@
 package pgwire
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
-	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -70,18 +68,11 @@ func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 		}
 	}
 	for i < n {
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(line[i : i+8])
-			mask := swarMatchByte(w, delim) | swarMatchByte(w, '\\')
-			if mask != 0 {
-				i += bits.TrailingZeros64(mask) >> 3
-				break
-			}
-			i += 8
-		}
-		if i >= n {
+		off := swarFindAny2(line[i:], delim, '\\')
+		if off < 0 {
 			break
 		}
+		i += off
 		c := line[i]
 		if c == '\\' {
 			if i+1 >= n {
@@ -91,11 +82,9 @@ func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 			i += 2
 			continue
 		}
-		if c == delim {
-			emit(line[start:i])
-			start = i + 1
-			hasBackslash = false
-		}
+		emit(line[start:i])
+		start = i + 1
+		hasBackslash = false
 		i++
 	}
 	emit(line[start:])
@@ -129,19 +118,10 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			start := i
 			needScratch := false
 			closed := false
+			quoteMask := uint64(quote) * swarMask01
+			escMask := uint64(escape) * swarMask01
 			for i < n {
-				for n-i >= 8 {
-					w := binary.LittleEndian.Uint64(line[i : i+8])
-					mask := swarMatchByte(w, quote)
-					if escape != quote {
-						mask |= swarMatchByte(w, escape)
-					}
-					if mask != 0 {
-						i += bits.TrailingZeros64(mask) >> 3
-						break
-					}
-					i += 8
-				}
+				i = swarNextQuoteOrEscape(line, i, escape == quote, quoteMask, escMask)
 				if i >= n {
 					break
 				}
@@ -210,20 +190,13 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			}
 		} else {
 			start := i
-			for n-i >= 8 {
-				w := binary.LittleEndian.Uint64(line[i : i+8])
-				mask := swarMatchByte(w, delim) | swarMatchByte(w, quote)
-				if mask != 0 {
-					i += bits.TrailingZeros64(mask) >> 3
-					break
-				}
-				i += 8
+			if off := swarFindAny2(line[i:], delim, quote); off >= 0 {
+				i += off
+			} else {
+				i = n
 			}
-			for i < n && line[i] != delim {
-				if line[i] == quote {
-					return newError(sqlstateCopyDataException, "invalid CSV line: unescaped quote in unquoted field")
-				}
-				i++
+			if i < n && line[i] == quote {
+				return newError(sqlstateCopyDataException, "invalid CSV line: unescaped quote in unquoted field")
 			}
 			data = line[start:i]
 		}
@@ -310,22 +283,9 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		case sqlast.SQLTypeInt4:
 			bits, name = 32, "integer"
 		}
-		if v, okFast := parseCopyInt64Fast(raw); okFast {
-			switch bits {
-			case 64:
-				slot.i64 = v
-				return &slot.i64, nil
-			case 32:
-				if v >= math.MinInt32 && v <= math.MaxInt32 {
-					slot.i64 = v
-					return &slot.i64, nil
-				}
-			case 16:
-				if v >= math.MinInt16 && v <= math.MaxInt16 {
-					slot.i64 = v
-					return &slot.i64, nil
-				}
-			}
+		if v, okFast := parseInt64SWAR(raw); okFast && copyStageIntFits(v, uint8(bits)) {
+			slot.i64 = v
+			return &slot.i64, nil
 		}
 		v, err := pginput.Integer(byteview.String(raw), bits, nil)
 		switch err {
@@ -400,7 +360,7 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 // `{a,b}`, `{"direito civil","art. 1.º, \"caput\""}`, `{NULL,a}`) into a
 // canonical JSON array appended into dst with zero allocations once dst is warm.
 func skipArrayWSAndComma(inner []byte, i int) (int, bool) {
-	for i < len(inner) && isPGWhitespace(inner[i]) {
+	for i < len(inner) && isSQLSpace(inner[i]) {
 		i++
 	}
 	if i < len(inner) {

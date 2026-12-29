@@ -256,28 +256,11 @@ func (sc *scanner) cursorName() (name string, quoted bool, ok bool) {
 		return "", false, false
 	}
 	if sc.src[sc.pos] == '"' {
-		var stack [64]byte
-		out := stack[:0]
-		for i := sc.pos + 1; i < len(sc.src); i++ {
-			if sc.canceledAt(i) {
-				return "", true, false
-			}
-			if sc.src[i] != '"' {
-				out = append(out, sc.src[i])
-				continue
-			}
-			if i+1 < len(sc.src) && sc.src[i+1] == '"' {
-				out = append(out, '"')
-				i++
-				continue
-			}
-			sc.pos = i + 1
-			if len(out) == 0 {
-				return "", true, false
-			}
-			return string(out), true, true
+		name, ok := sc.readDoubleQuoted()
+		if !ok || len(name) == 0 {
+			return "", true, false
 		}
-		return "", true, false
+		return name, true, true
 	}
 	start := sc.pos
 	for sc.pos < len(sc.src) {

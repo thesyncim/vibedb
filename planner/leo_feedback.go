@@ -532,6 +532,16 @@ func (t *LEOFeedbackTable) publishSlotStats(
 	t.records.Add(1)
 }
 
+func (t *LEOFeedbackTable) applyCorrFlag(flags uint64, corr float64) uint64 {
+	if math.Abs(math.Log(corr)) >= t.cfg.CorrLogThreshold {
+		if flags&leoFlagHasCorr == 0 {
+			t.correlations.Add(1)
+		}
+		return flags | leoFlagHasCorr
+	}
+	return flags &^ leoFlagHasCorr
+}
+
 func (t *LEOFeedbackTable) writeNewSlot(
 	slot *leoSlot, prevSeq, h uint64, k LEOKey, epoch uint64,
 	obsRatio, estimatedRows float64, actualRows uint64, obsCorr float64, isMulti, captureCorr bool,
@@ -543,10 +553,7 @@ func (t *LEOFeedbackTable) writeNewSlot(
 	corr := 1.0
 	if captureCorr {
 		corr = obsCorr
-		if math.Abs(math.Log(corr)) >= t.cfg.CorrLogThreshold {
-			flags |= leoFlagHasCorr
-			t.correlations.Add(1)
-		}
+		flags = t.applyCorrFlag(flags, corr)
 	}
 	slot.tableID.Store(k.TableID)
 	slot.colMask.Store(k.ColMask)
@@ -602,14 +609,7 @@ func (t *LEOFeedbackTable) updateExistingSlot(
 		newObs = min(oldObs, math.MaxUint32-1) + 1
 	}
 	if captureCorr {
-		if math.Abs(math.Log(newCorr)) >= t.cfg.CorrLogThreshold {
-			if flags&leoFlagHasCorr == 0 {
-				t.correlations.Add(1)
-			}
-			flags |= leoFlagHasCorr
-		} else {
-			flags &^= leoFlagHasCorr
-		}
+		flags = t.applyCorrFlag(flags, newCorr)
 	}
 	t.publishSlotStats(slot, prevSeq, max(epoch, oldEpoch), newObs, flags, newRatio, newCorr, estimatedRows, actualRows)
 }

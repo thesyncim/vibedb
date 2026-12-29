@@ -65,15 +65,19 @@ func (p *Parser) parseWithDataTail() (bool, error) {
 	if p.acceptKeyword(kwNot) {
 		return false, p.errHere("expected DATA or NO DATA after WITH")
 	}
+	return p.parseWithDataBody(&p.tok, p.advance)
+}
+
+func (p *Parser) parseWithDataBody(tok *token, advance func()) (bool, error) {
 	withNoData := false
-	if tokenTextEqual(p.tok, "NO") {
+	if tokenTextEqual(*tok, "NO") {
 		withNoData = true
-		p.advance()
+		advance()
 	}
-	if !tokenTextEqual(p.tok, "DATA") {
-		return false, p.errHere("expected DATA or NO DATA after WITH")
+	if !tokenTextEqual(*tok, "DATA") {
+		return false, p.errfAt(tok.pos, "expected DATA or NO DATA after WITH")
 	}
-	p.advance()
+	advance()
 	return withNoData, nil
 }
 
@@ -91,15 +95,10 @@ func (p *Parser) parseTrailingWithData() error {
 func (s *setExpressionParser) parseTrailingWithData() error {
 	s.owner.trailingWithDataPos = s.tok.pos
 	s.advance() // WITH
-	noData := false
-	if tokenTextEqual(s.tok, "NO") {
-		noData = true
-		s.advance()
+	noData, err := s.owner.parseWithDataBody(&s.tok, s.advance)
+	if err != nil {
+		return err
 	}
-	if !tokenTextEqual(s.tok, "DATA") {
-		return s.errHere("expected DATA or NO DATA after WITH")
-	}
-	s.advance()
 	s.owner.view.WithNoData = noData
 	return nil
 }
@@ -214,14 +213,11 @@ func (p *Parser) parseRefreshMaterializedView() error {
 	p.refreshMatView.Name, p.refreshMatView.Pos = name, pos
 	if tokenTextEqual(p.tok, "WITH") {
 		p.advance()
-		if tokenTextEqual(p.tok, "NO") {
-			p.refreshMatView.WithNoData = true
-			p.advance()
+		noData, err := p.parseWithDataBody(&p.tok, p.advance)
+		if err != nil {
+			return err
 		}
-		if !tokenTextEqual(p.tok, "DATA") {
-			return p.errHere("expected DATA or NO DATA after WITH")
-		}
-		p.advance()
+		p.refreshMatView.WithNoData = noData
 	}
 	return p.expectEnd()
 }

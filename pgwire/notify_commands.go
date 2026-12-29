@@ -490,6 +490,10 @@ func parsePGNotifySelectCancelable(
 }
 
 func (s *scanner) parsePGNotifyArg(nextPositional *int) (pgNotifyArg, bool, bool, error) {
+	return s.parseScalarCallArg(nextPositional, false)
+}
+
+func (s *scanner) parseScalarCallArg(nextPositional *int, allowBool bool) (pgNotifyArg, bool, bool, error) {
 	s.skip()
 	if s.cancelErr != nil {
 		return pgNotifyArg{}, false, false, s.cancelErr
@@ -515,27 +519,27 @@ func (s *scanner) parsePGNotifyArg(nextPositional *int) (pgNotifyArg, bool, bool
 			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "invalid parameter reference in pg_notify")
 		}
 		num, ok := s.number()
-		if !ok {
-			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "invalid parameter reference in pg_notify")
-		}
 		idx, err := strconv.Atoi(num)
-		if err != nil || idx <= 0 || idx > maxParameters {
+		if !ok || err != nil || idx <= 0 || idx > maxParameters {
 			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError, "parameter number out of range in pg_notify")
 		}
-		arg = pgNotifyArg{isParam: true, param: idx}
-		sawDollar = true
+		arg, sawDollar = pgNotifyArg{isParam: true, param: idx}, true
 	case '?':
 		s.pos++
 		*nextPositional++
-		arg = pgNotifyArg{isParam: true, param: *nextPositional}
-		sawQ = true
+		arg, sawQ = pgNotifyArg{isParam: true, param: *nextPositional}, true
 	default:
-		w := s.word()
-		if !strings.EqualFold(w, "NULL") {
+		switch w := s.word(); {
+		case eqFoldASCIIUpper(w, "NULL"):
+			arg = pgNotifyArg{isNull: true}
+		case allowBool && eqFoldASCIIUpper(w, "TRUE"):
+			arg = pgNotifyArg{literal: "true"}
+		case allowBool && eqFoldASCIIUpper(w, "FALSE"):
+			arg = pgNotifyArg{literal: "false"}
+		default:
 			return pgNotifyArg{}, false, false, newError(sqlstateSyntaxError,
 				"pg_notify arguments must be string literals, NULL, or parameters ($1, $2)")
 		}
-		arg = pgNotifyArg{isNull: true}
 	}
 	if err := s.skipOptionalPGNotifyCast(); err != nil {
 		return pgNotifyArg{}, false, false, err

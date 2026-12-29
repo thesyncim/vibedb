@@ -59,20 +59,23 @@ func (p *Parser) SetFuncResolver(fn func(name string) bool) {
 // resolveScalarFuncName resolves built-in SQL functions, built-in ext/ extension
 // functions, and (when followed by '(') dynamically registered UDFs via funcResolver.
 func (p *Parser) resolveScalarFuncName(tok token) (string, bool) {
+	return p.resolveScalarFuncNameMode(tok, true)
+}
+
+func (p *Parser) resolveScalarFuncNameMode(tok token, requireParen bool) (string, bool) {
 	if name, ok := builtinScalarFuncName(tok); ok {
 		return name, true
 	}
-	if p.funcResolver == nil || tok.kind != tokIdent || len(tok.text) == 0 {
+	if p.funcResolver == nil || tok.kind != tokIdent || len(tok.text) == 0 || !p.funcResolver(tok.text) {
 		return "", false
 	}
-	if !p.funcResolver(tok.text) {
-		return "", false
-	}
-	// Only treat a dynamic UDF identifier as a function call when immediately
-	// followed by '(' so column names that match a UDF remain ordinary paths.
-	peek := p.lx
-	if peek.next().kind != tokLParen {
-		return "", false
+	if requireParen {
+		// Only treat a dynamic UDF identifier as a function call when immediately
+		// followed by '(' so column names that match a UDF remain ordinary paths.
+		peek := p.lx
+		if peek.next().kind != tokLParen {
+			return "", false
+		}
 	}
 	return p.internLowerASCII(tok.text), true
 }
@@ -114,20 +117,40 @@ func normalizeFunctionSQLType(raw string) (string, bool) {
 }
 
 func (p *Parser) lookupScalarFuncName(tok token) (string, bool) {
-	if name, ok := builtinScalarFuncName(tok); ok {
-		return name, true
-	}
-	if p.funcResolver == nil || tok.kind != tokIdent || len(tok.text) == 0 {
-		return "", false
-	}
-	if !p.funcResolver(tok.text) {
-		return "", false
-	}
-	return p.internLowerASCII(tok.text), true
+	return p.resolveScalarFuncNameMode(tok, false)
 }
 
 func (p *Parser) parseFunctionTypeName() (string, error) {
 	return p.parseRoutineTypeName(false)
+}
+
+func (p *Parser) consumeRoutineTypeTail(base string, keepCanonical bool) string {
+	switch {
+	case equalFoldASCII(base, "DOUBLE") && tokenTextEqual(p.tok, "PRECISION"):
+		p.advance()
+		if keepCanonical {
+			return "DOUBLE PRECISION"
+		}
+	case equalFoldASCII(base, "CHARACTER") && tokenTextEqual(p.tok, "VARYING"):
+		p.advance()
+		if keepCanonical {
+			return "CHARACTER VARYING"
+		}
+		return "varchar"
+	case (equalFoldASCII(base, "TIMESTAMP") || (!keepCanonical && equalFoldASCII(base, "TIME"))) &&
+		p.tok.kind == tokIdent && (equalFoldASCII(p.tok.text, "WITH") || equalFoldASCII(p.tok.text, "WITHOUT")):
+		p.advance()
+		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "TIME") {
+			p.advance()
+		}
+		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "ZONE") {
+			p.advance()
+		}
+		if keepCanonical {
+			return "TIMESTAMPTZ"
+		}
+	}
+	return base
 }
 
 func (p *Parser) parseRoutineTypeName(procedure bool) (string, error) {
@@ -149,22 +172,7 @@ func (p *Parser) parseRoutineTypeName(procedure bool) (string, error) {
 	if procedure && equalFoldASCII(base, "REFCURSOR") {
 		return "REFCURSOR", nil
 	}
-	if equalFoldASCII(base, "DOUBLE") && tokenTextEqual(p.tok, "PRECISION") {
-		p.advance()
-		base = "DOUBLE PRECISION"
-	} else if equalFoldASCII(base, "CHARACTER") && tokenTextEqual(p.tok, "VARYING") {
-		p.advance()
-		base = "CHARACTER VARYING"
-	} else if equalFoldASCII(base, "TIMESTAMP") && (tokenTextEqual(p.tok, "WITH") || tokenTextEqual(p.tok, "WITHOUT")) {
-		p.advance()
-		if tokenTextEqual(p.tok, "TIME") {
-			p.advance()
-		}
-		if tokenTextEqual(p.tok, "ZONE") {
-			p.advance()
-		}
-		base = "TIMESTAMPTZ"
-	}
+	base = p.consumeRoutineTypeTail(base, true)
 	// Accept optional type modifier like VARCHAR(255) or VECTOR(128) or SPARSEVEC(250002).
 	if p.tok.kind == tokLParen {
 		p.advance()
@@ -220,6 +228,94 @@ func (p *Parser) parseQualifiedRoutineName(what string) (schema, name string, po
 // MaxProcedureParams matches PostgreSQL's 100-argument limit for procedures.
 const MaxProcedureParams = 100
 
+func (p *Parser) skipOptionalParamName(allowKeywordLead bool) {
+	firstTok := p.tok
+	peek := p.lx
+	nextTok := peek.next()
+	isNamed := (allowKeywordLead || firstTok.kind == tokIdent || firstTok.kind == tokQuotedIdent) &&
+		nextTok.kind == tokIdent &&
+		!tokenTextEqual(nextTok, "PRECISION") &&
+		!tokenTextEqual(nextTok, "VARYING") &&
+		!tokenTextEqual(nextTok, "WITH") &&
+		!tokenTextEqual(nextTok, "WITHOUT") &&
+		!tokenTextEqual(nextTok, "DEFAULT") &&
+		(allowKeywordLead || (!tokenTextEqual(firstTok, "DOUBLE") && !tokenTextEqual(firstTok, "CHARACTER")))
+	if isNamed {
+		p.advance()
+	}
+}
+
+func (p *Parser) parseRoutineParamList(procedure bool) ([]FunctionParam, error) {
+	var params []FunctionParam
+	if p.tok.kind != tokRParen {
+		for {
+			if procedure && len(params) >= MaxProcedureParams {
+				return nil, p.errHere("CREATE PROCEDURE supports at most 100 arguments")
+			}
+			if !procedure && len(params) >= 8 {
+				return nil, p.errHere("CREATE FUNCTION supports at most 8 arguments")
+			}
+			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
+				return nil, p.errHere("expected a parameter name or type")
+			}
+			var param FunctionParam
+			if procedure && p.tok.kind == tokIdent {
+				switch {
+				case tokenTextEqual(p.tok, "OUT"):
+					param.Mode = "OUT"
+					p.advance()
+				case tokenTextEqual(p.tok, "INOUT"):
+					param.Mode = "INOUT"
+					p.advance()
+				case tokenTextEqual(p.tok, "IN"):
+					p.advance()
+				case tokenTextEqual(p.tok, "VARIADIC"):
+					return nil, p.featureNotSupportedHere("variadic procedure arguments")
+				}
+				if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
+					return nil, p.errHere("expected procedure parameter after mode")
+				}
+			} else if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
+				peek := p.lx
+				if next := peek.next(); next.kind == tokIdent || next.kind == tokQuotedIdent {
+					p.advance()
+				}
+			}
+			firstTok := p.tok
+			p.skipOptionalParamName(true)
+			if p.tok.pos != firstTok.pos {
+				param.Name = p.internToken(firstTok)
+			}
+			typ, err := p.parseRoutineTypeName(procedure)
+			if err != nil {
+				return nil, err
+			}
+			if typ == "REFCURSOR" && param.Mode == "" {
+				return nil, p.featureNotSupportedHere("REFCURSOR requires OUT or INOUT")
+			}
+			param.Type = typ
+			if p.tok.kind == tokEq || tokenTextEqual(p.tok, "DEFAULT") {
+				if procedure {
+					return nil, p.featureNotSupportedHere("procedure argument defaults")
+				}
+				p.advance()
+				if _, err := p.parseScalarExpression(scalarSelect); err != nil {
+					return nil, err
+				}
+			}
+			params = append(params, param)
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if err := p.expect(tokRParen, "')' after function parameter list"); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
+
 func (p *Parser) parseCreateFunction(orReplace bool) error {
 	procedure := tokenTextEqual(p.tok, "PROCEDURE")
 	p.createFunc = CreateFunctionStmt{
@@ -238,83 +334,8 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	if err := p.expect(tokLParen, "'(' after function name"); err != nil {
 		return err
 	}
-	var params []FunctionParam
-	if p.tok.kind != tokRParen {
-		for {
-			if procedure {
-				if len(params) >= MaxProcedureParams {
-					return p.errHere("CREATE PROCEDURE supports at most 100 arguments")
-				}
-			} else if len(params) >= 8 {
-				return p.errHere("CREATE FUNCTION supports at most 8 arguments")
-			}
-			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
-				return p.errHere("expected a parameter name or type")
-			}
-			var param FunctionParam
-			if procedure && p.tok.kind == tokIdent {
-				switch {
-				case tokenTextEqual(p.tok, "OUT"):
-					param.Mode = "OUT"
-					p.advance()
-				case tokenTextEqual(p.tok, "INOUT"):
-					param.Mode = "INOUT"
-					p.advance()
-				case tokenTextEqual(p.tok, "IN"):
-					p.advance()
-				case tokenTextEqual(p.tok, "VARIADIC"):
-					return p.featureNotSupportedHere("variadic procedure arguments")
-				}
-				if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
-					return p.errHere("expected procedure parameter after mode")
-				}
-			} else if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
-				peek := p.lx
-				if next := peek.next(); next.kind == tokIdent || next.kind == tokQuotedIdent {
-					p.advance()
-				}
-			}
-			// Decide whether this item is "<name> <type>" or just "<type>".
-			firstTok := p.tok
-			peek := p.lx
-			nextTok := peek.next()
-
-			isNamed := nextTok.kind == tokIdent &&
-				!tokenTextEqual(nextTok, "PRECISION") &&
-				!tokenTextEqual(nextTok, "VARYING") &&
-				!tokenTextEqual(nextTok, "WITH") &&
-				!tokenTextEqual(nextTok, "WITHOUT") &&
-				!tokenTextEqual(nextTok, "DEFAULT")
-			if isNamed {
-				param.Name = p.internToken(firstTok)
-				p.advance()
-			}
-			typ, err := p.parseRoutineTypeName(procedure)
-			if err != nil {
-				return err
-			}
-			if typ == "REFCURSOR" && param.Mode == "" {
-				return p.featureNotSupportedHere("REFCURSOR requires OUT or INOUT")
-			}
-			param.Type = typ
-			// Skip optional DEFAULT <expr> / = <expr> (parsed verbatim by internal/sqlfunc).
-			if p.tok.kind == tokEq || tokenTextEqual(p.tok, "DEFAULT") {
-				if procedure {
-					return p.featureNotSupportedHere("procedure argument defaults")
-				}
-				p.advance()
-				if _, err := p.parseScalarExpression(scalarSelect); err != nil {
-					return err
-				}
-			}
-			params = append(params, param)
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-	}
-	if err := p.expect(tokRParen, "')' after function parameter list"); err != nil {
+	params, err := p.parseRoutineParamList(procedure)
+	if err != nil {
 		return err
 	}
 	p.createFunc.Params = params
@@ -421,37 +442,25 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			}
 			p.advance()
 
-		case tokenTextEqual(p.tok, "RETURNS"):
+		case tokenTextEqual(p.tok, "RETURNS"), tokenTextEqual(p.tok, "CALLED"):
+			strict := tokenTextEqual(p.tok, "RETURNS")
 			p.advance()
-			if err := p.expectKeyword(kwNull, "NULL after RETURNS"); err != nil {
-				return err
+			if strict {
+				if err := p.expectKeyword(kwNull, "NULL after RETURNS"); err != nil {
+					return err
+				}
 			}
-			if err := p.expectKeyword(kwOn, "ON after RETURNS NULL"); err != nil {
+			if err := p.expectKeyword(kwOn, "ON after RETURNS NULL / CALLED"); err != nil {
 				return err
 			}
 			if err := p.expectKeyword(kwNull, "NULL after ON"); err != nil {
 				return err
 			}
 			if !tokenTextEqual(p.tok, "INPUT") {
-				return p.errHere("expected INPUT after RETURNS NULL ON NULL")
+				return p.errHere("expected INPUT after ON NULL")
 			}
 			p.advance()
-			p.createFunc.Strict = true
-			explicitStrict = true
-
-		case tokenTextEqual(p.tok, "CALLED"):
-			p.advance()
-			if err := p.expectKeyword(kwOn, "ON after CALLED"); err != nil {
-				return err
-			}
-			if err := p.expectKeyword(kwNull, "NULL after ON"); err != nil {
-				return err
-			}
-			if !tokenTextEqual(p.tok, "INPUT") {
-				return p.errHere("expected INPUT after CALLED ON NULL")
-			}
-			p.advance()
-			p.createFunc.Strict = false
+			p.createFunc.Strict = strict
 			explicitStrict = true
 
 		case p.atKeyword(kwSet):
@@ -548,16 +557,7 @@ func (p *Parser) parseDropFunction() error {
 				if procedure && p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "INOUT") || tokenTextEqual(p.tok, "OUT")) {
 					p.advance()
 				}
-				firstTok := p.tok
-				peek := p.lx
-				nextTok := peek.next()
-				if nextTok.kind == tokIdent &&
-					!tokenTextEqual(nextTok, "PRECISION") &&
-					!tokenTextEqual(nextTok, "VARYING") &&
-					!tokenTextEqual(firstTok, "DOUBLE") &&
-					!tokenTextEqual(firstTok, "CHARACTER") {
-					p.advance()
-				}
+				p.skipOptionalParamName(false)
 				typ, err := p.parseRoutineTypeName(procedure)
 				if err != nil {
 					return err

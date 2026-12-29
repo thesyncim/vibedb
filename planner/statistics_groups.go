@@ -6,7 +6,6 @@ import (
 	"math/bits"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -273,6 +272,51 @@ type EqualityConstraint struct {
 	Values []string
 }
 
+func (s TableStatistic) jointSelectivityFor(g *compactGroupStatistic, slots [MaxStatisticsGroupColumns]int, constraints []EqualityConstraint) (Estimate, bool) {
+	c := s.catalog
+	combinations := 1.0
+	for i := uint32(0); i < g.pathCount; i++ {
+		n := len(constraints[slots[i]].Values)
+		if n == 0 {
+			return ExactEstimate(0), true
+		}
+		combinations = min(math.MaxFloat64, combinations*float64(n))
+	}
+	result := Estimate{Confidence: float64(g.distinct.confidence)}
+	total, totalLower, totalUpper, matches := 0.0, 0.0, 0.0, 0.0
+	for i := uint32(0); i < g.tupleCount; i++ {
+		t := c.tuples[g.tupleBase+i]
+		f := t.frequency.public()
+		total += f.Value
+		totalLower += f.Lower
+		totalUpper += f.Upper
+		match := true
+		for j := uint32(0); j < g.pathCount; j++ {
+			v := c.groupString(c.tupleValues[t.valueBase+j])
+			if v == "null" || !slices.Contains(constraints[slots[j]].Values, v) {
+				match = false
+				break
+			}
+		}
+		result.Confidence = min(result.Confidence, f.Confidence)
+		if match {
+			matches++
+			result.Value += f.Value
+			result.Lower += f.Lower
+			result.Upper += f.Upper
+		}
+	}
+	residual := max(0, combinations-matches)
+	n := float64(g.tupleCount)
+	result.Value += max(0, 1-total) * min(1, residual/max(1, g.distinct.value-n))
+	result.Lower += max(0, 1-totalUpper) * min(1, residual/max(1, g.distinct.upper-n))
+	result.Upper += max(0, 1-totalLower) * min(1, residual/max(1, g.distinct.lower()-n))
+	result.Value = min(1, result.Value)
+	result.Lower = min(result.Value, result.Lower)
+	result.Upper = min(1, max(result.Value, result.Upper))
+	return result, true
+}
+
 // JointSelectivity estimates a fully constrained published column group. It
 // returns false rather than inventing correlations when the group is absent.
 // MCV matches are counted once even for IN predicates; residual mass is spread
@@ -282,13 +326,14 @@ func (s TableStatistic) JointSelectivity(constraints []EqualityConstraint) (Esti
 		return Estimate{}, false
 	}
 	c := s.catalog
-	for _, g := range c.groupEntries(s.index, "") {
+	entries := c.groupEntries(s.index, "")
+	for gi := range entries {
+		g := &entries[gi]
 		if g.table != s.index || g.partition.length != 0 || int(g.pathCount) != len(constraints) {
 			continue
 		}
 		var slots [MaxStatisticsGroupColumns]int
 		complete := true
-		combinations := 1.0
 		for i := uint32(0); i < g.pathCount; i++ {
 			slots[i] = -1
 			p := c.groupString(c.groupPaths[g.pathBase+i])
@@ -304,48 +349,11 @@ func (s TableStatistic) JointSelectivity(constraints []EqualityConstraint) (Esti
 				complete = false
 				break
 			}
-			n := len(constraints[slots[i]].Values)
-			if n == 0 {
-				return ExactEstimate(0), true
-			}
-			combinations = min(math.MaxFloat64, combinations*float64(n))
 		}
 		if !complete {
 			continue
 		}
-		result := Estimate{Confidence: float64(g.distinct.confidence)}
-		total, totalLower, totalUpper, matches := 0.0, 0.0, 0.0, 0.0
-		for i := uint32(0); i < g.tupleCount; i++ {
-			t := c.tuples[g.tupleBase+i]
-			f := t.frequency.public()
-			total += f.Value
-			totalLower += f.Lower
-			totalUpper += f.Upper
-			match := true
-			for j := uint32(0); j < g.pathCount; j++ {
-				v := c.groupString(c.tupleValues[t.valueBase+j])
-				if v == "null" || !slices.Contains(constraints[slots[j]].Values, v) {
-					match = false
-					break
-				}
-			}
-			result.Confidence = min(result.Confidence, f.Confidence)
-			if match {
-				matches++
-				result.Value += f.Value
-				result.Lower += f.Lower
-				result.Upper += f.Upper
-			}
-		}
-		residual := max(0, combinations-matches)
-		n := float64(g.tupleCount)
-		result.Value += max(0, 1-total) * min(1, residual/max(1, g.distinct.value-n))
-		result.Lower += max(0, 1-totalUpper) * min(1, residual/max(1, g.distinct.upper-n))
-		result.Upper += max(0, 1-totalLower) * min(1, residual/max(1, g.distinct.lower()-n))
-		result.Value = min(1, result.Value)
-		result.Lower = min(result.Value, result.Lower)
-		result.Upper = min(1, max(result.Value, result.Upper))
-		return result, true
+		return s.jointSelectivityFor(g, slots, constraints)
 	}
 	return Estimate{}, false
 }
@@ -382,20 +390,26 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 		}
 	}
 	var factors [MaxStatisticsGroupColumns]Estimate
-	var subset [MaxStatisticsGroupColumns]EqualityConstraint
 	used, count := uint16(0), 0
+	entries := s.catalog.groupEntries(s.index, "")
 	for {
+		bestIdx := -1
 		bestMask := uint16(0)
 		bestCount := 0
-		for _, g := range s.catalog.groupEntries(s.index, "") {
+		var bestSlots [MaxStatisticsGroupColumns]int
+		for gi := range entries {
+			g := &entries[gi]
 			if g.table != s.index || g.partition.length != 0 || int(g.pathCount) <= bestCount {
 				continue
 			}
+			var slots [MaxStatisticsGroupColumns]int
 			mask := uint16(0)
 			for i := uint32(0); i < g.pathCount; i++ {
+				slots[i] = -1
 				path := s.catalog.groupString(s.catalog.groupPaths[g.pathBase+i])
 				for j, q := range constraints {
 					if path == q.Path {
+						slots[i] = j
 						mask |= 1 << j
 						break
 					}
@@ -404,19 +418,12 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 			if mask&used != 0 || bits.OnesCount16(mask) != int(g.pathCount) {
 				continue
 			}
-			bestMask, bestCount = mask, int(g.pathCount)
+			bestIdx, bestMask, bestCount, bestSlots = gi, mask, int(g.pathCount), slots
 		}
 		if bestMask == 0 {
 			break
 		}
-		n := 0
-		for i, q := range constraints {
-			if bestMask&(1<<i) != 0 {
-				subset[n] = q
-				n++
-			}
-		}
-		e, ok := s.JointSelectivity(subset[:n])
+		e, ok := s.jointSelectivityFor(&entries[bestIdx], bestSlots, constraints)
 		if !ok {
 			return Estimate{}, false
 		}
@@ -434,24 +441,38 @@ func (s TableStatistic) ConjunctionSelectivity(constraints []EqualityConstraint)
 		factors[count] = tableColumnEqualitySetEstimate(s, q)
 		count++
 	}
-	slices.SortFunc(factors[:count], func(a, b Estimate) int {
-		if a.Upper < b.Upper {
+	return combineEstimatesBackoff(factors[:count], true), true
+}
+
+func combineEstimatesBackoff(factors []Estimate, sortByUpper bool) Estimate {
+	slices.SortFunc(factors, func(a, b Estimate) int {
+		av, bv := a.Value, b.Value
+		if sortByUpper {
+			av, bv = a.Upper, b.Upper
+		}
+		if av < bv {
 			return -1
 		}
-		if a.Upper > b.Upper {
+		if av > bv {
 			return 1
 		}
 		return 0
 	})
 	result, exponent := ExactEstimate(1), 1.0
-	for _, e := range factors[:count] {
-		result.Value *= math.Pow(e.Value, exponent)
-		result.Lower *= math.Pow(e.Lower, exponent)
-		result.Upper *= math.Pow(e.Upper, exponent)
+	for _, e := range factors {
+		if sortByUpper {
+			result.Value *= math.Pow(e.Value, exponent)
+			result.Lower *= math.Pow(e.Lower, exponent)
+			result.Upper *= math.Pow(e.Upper, exponent)
+		} else {
+			result.Value *= powApprox(max(0, e.Value), exponent)
+			result.Lower *= powApprox(max(0, e.Lower), exponent)
+			result.Upper *= powApprox(max(0, e.Upper), exponent)
+		}
 		result.Confidence = min(result.Confidence, e.Confidence)
-		exponent *= .5
+		exponent *= 0.5
 	}
-	return result, true
+	return result
 }
 
 func tableColumnEqualitySetEstimate(s TableStatistic, q EqualityConstraint) Estimate {
@@ -477,16 +498,27 @@ func tableColumnEqualitySetEstimate(s TableStatistic, q EqualityConstraint) Esti
 // Directories are ordered by table, partition, then path set. A hot lookup
 // searches only one publication's group run, never every shard in the catalog.
 func (c *StatisticsCatalog) groupEntries(table uint32, partition string) []compactGroupStatistic {
-	cmp := func(g compactGroupStatistic) int {
-		if g.table != table {
-			if g.table < table {
-				return -1
-			}
-			return 1
+	n := len(c.groups)
+	lo, hi := 0, n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		g := c.groups[mid]
+		if g.table < table || (g.table == table && c.groupString(g.partition) < partition) {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
-		return strings.Compare(c.groupString(g.partition), partition)
 	}
-	start := sort.Search(len(c.groups), func(i int) bool { return cmp(c.groups[i]) >= 0 })
-	end := sort.Search(len(c.groups)-start, func(i int) bool { return cmp(c.groups[start+i]) > 0 })
-	return c.groups[start : start+end]
+	start := lo
+	hi = n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		g := c.groups[mid]
+		if g.table < table || (g.table == table && c.groupString(g.partition) <= partition) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return c.groups[start:lo]
 }

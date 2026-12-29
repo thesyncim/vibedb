@@ -233,6 +233,37 @@ func (m *Memo) NewGroup(logical LogicalProperties) (GroupID, error) {
 	return group, nil
 }
 
+func (m *Memo) validateExpr(expr Expression) error {
+	if expr.Op == OpInvalid {
+		return ErrInvalidMemo
+	}
+	for _, child := range expr.Children {
+		if int(child) >= len(m.groups) {
+			return fmt.Errorf("%w: expression child group %d does not exist", ErrInvalidMemo, child)
+		}
+	}
+	return nil
+}
+
+func (m *Memo) appendExpr(group GroupID, expr Expression, gh32, ih32 uint32) (ExprID, error) {
+	if uint64(len(m.expressions)) >= uint64(m.limits.MaxExpressions) {
+		return NoExpr, fmt.Errorf("%w: expressions reached %d", ErrSearchBudget, m.limits.MaxExpressions)
+	}
+	payload, ok := expressionPayloadBytes(expr)
+	if !ok || m.payloadBytes > m.limits.MaxMemoPayloadBytes ||
+		payload > m.limits.MaxMemoPayloadBytes-m.payloadBytes {
+		return NoExpr, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
+	}
+	id := ExprID(len(m.expressions))
+	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
+	owner := &m.groups[group]
+	m.linkExpression(owner, id)
+	m.addIndexEntry(gh32, id)
+	m.addIndexEntry(ih32, id)
+	m.payloadBytes += payload
+	return id, nil
+}
+
 // Intern creates a group for expr, or reuses a group holding an identical root
 // expression and identical logical properties.
 func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, ExprID, error) {
@@ -242,8 +273,7 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 	if m.state == memoSealed {
 		return NoGroup, NoExpr, ErrMemoSealed
 	}
-	hash := internExpressionHash(m.indexSalt, expr, logical)
-	h32 := foldIndexHash(hash)
+	h32 := foldIndexHash(internExpressionHash(m.indexSalt, expr, logical))
 	if len(m.index) != 0 {
 		mask := uint64(len(m.index) - 1)
 		for pos := uint64(h32) & mask; ; pos = (pos + 1) & mask {
@@ -259,13 +289,8 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 			}
 		}
 	}
-	if expr.Op == OpInvalid {
-		return NoGroup, NoExpr, ErrInvalidMemo
-	}
-	for _, child := range expr.Children {
-		if int(child) >= len(m.groups) {
-			return NoGroup, NoExpr, fmt.Errorf("%w: expression child group %d does not exist", ErrInvalidMemo, child)
-		}
+	if err := m.validateExpr(expr); err != nil {
+		return NoGroup, NoExpr, err
 	}
 	if uint64(len(m.expressions)) >= uint64(m.limits.MaxExpressions) {
 		return NoGroup, NoExpr, fmt.Errorf("%w: expressions reached %d", ErrSearchBudget, m.limits.MaxExpressions)
@@ -274,7 +299,7 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 	if err != nil {
 		return NoGroup, NoExpr, err
 	}
-	id, err := m.addNewGroupExpr(group, expr, h32)
+	id, err := m.appendExpr(group, expr, foldIndexHash(groupExpressionHash(m.indexSalt, group, expr)), h32)
 	if err != nil {
 		// Rolling back the last group keeps Intern atomic on any error.
 		m.rollbackLastGroup()
@@ -294,31 +319,6 @@ func (m *Memo) cloneExprIntoMemo(e Expression) Expression {
 	return e
 }
 
-// addNewGroupExpr inserts expr into a freshly created empty group, reusing the
-// caller's already-computed intern hash and skipping the guaranteed-miss
-// group-expression table probe.
-func (m *Memo) addNewGroupExpr(group GroupID, expr Expression, internHash uint32) (ExprID, error) {
-	if uint64(len(m.expressions)) >= uint64(m.limits.MaxExpressions) {
-		return NoExpr, fmt.Errorf("%w: expressions reached %d", ErrSearchBudget, m.limits.MaxExpressions)
-	}
-	payload, ok := expressionPayloadBytes(expr)
-	if !ok || m.payloadBytes > m.limits.MaxMemoPayloadBytes ||
-		payload > m.limits.MaxMemoPayloadBytes-m.payloadBytes {
-		return NoExpr, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
-	}
-	id := ExprID(len(m.expressions))
-	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
-	owner := &m.groups[group]
-	owner.firstExpression = id
-	owner.lastExpression = id
-	owner.expressionCount = 1
-	gh32 := foldIndexHash(groupExpressionHash(m.indexSalt, group, expr))
-	m.addIndexEntry(gh32, id)
-	m.addIndexEntry(internHash, id)
-	m.payloadBytes += payload
-	return id, nil
-}
-
 func (m *Memo) linkExpression(owner *memoGroup, id ExprID) {
 	if owner.firstExpression == NoExpr {
 		owner.firstExpression = id
@@ -332,19 +332,16 @@ func (m *Memo) linkExpression(owner *memoGroup, id ExprID) {
 // Add inserts an expression equivalent to group. added is false for an exact
 // duplicate already in that group.
 func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err error) {
-	if m == nil || int(group) >= len(m.groups) || expr.Op == OpInvalid {
+	if m == nil || int(group) >= len(m.groups) {
 		return NoExpr, false, ErrInvalidMemo
 	}
 	if m.state == memoSealed {
 		return NoExpr, false, ErrMemoSealed
 	}
-	for _, child := range expr.Children {
-		if int(child) >= len(m.groups) {
-			return NoExpr, false, fmt.Errorf("%w: expression child group %d does not exist", ErrInvalidMemo, child)
-		}
+	if err := m.validateExpr(expr); err != nil {
+		return NoExpr, false, err
 	}
-	groupHash := groupExpressionHash(m.indexSalt, group, expr)
-	gh32 := foldIndexHash(groupHash)
+	gh32 := foldIndexHash(groupExpressionHash(m.indexSalt, group, expr))
 	if len(m.index) != 0 {
 		mask := uint64(len(m.index) - 1)
 		for pos := uint64(gh32) & mask; ; pos = (pos + 1) & mask {
@@ -360,22 +357,11 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 			}
 		}
 	}
-	if uint64(len(m.expressions)) >= uint64(m.limits.MaxExpressions) {
-		return NoExpr, false, fmt.Errorf("%w: expressions reached %d", ErrSearchBudget, m.limits.MaxExpressions)
+	ih32 := foldIndexHash(internExpressionHash(m.indexSalt, expr, m.groups[group].logical))
+	id, err = m.appendExpr(group, expr, gh32, ih32)
+	if err != nil {
+		return NoExpr, false, err
 	}
-	payload, ok := expressionPayloadBytes(expr)
-	if !ok || m.payloadBytes > m.limits.MaxMemoPayloadBytes ||
-		payload > m.limits.MaxMemoPayloadBytes-m.payloadBytes {
-		return NoExpr, false, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
-	}
-	id = ExprID(len(m.expressions))
-	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
-	owner := &m.groups[group]
-	m.linkExpression(owner, id)
-	m.addIndexEntry(gh32, id)
-	internHash := foldIndexHash(internExpressionHash(m.indexSalt, expr, owner.logical))
-	m.addIndexEntry(internHash, id)
-	m.payloadBytes += payload
 	return id, true, nil
 }
 

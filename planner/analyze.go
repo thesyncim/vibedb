@@ -160,19 +160,12 @@ type PartitionAnalysis struct {
 	sampleBytes       int
 }
 
-// AnalyzePartition scans rows once and retains bounded bottom-k samples and
-// mergeable KMV distinct sketches. groups are workload-selected multicolumn path
-// sets; single-column synopses are always collected. The iterator must emit each
-// live row once. Source errors and cancellation discard the partial analysis.
-func AnalyzePartition(ctx context.Context, generation uint64, table, partition string, paths []string, groups [][]string, rows iter.Seq2[StatisticsRow, error], options AnalyzeOptions) (*PartitionAnalysis, error) {
+func newPartitionAnalysis(generation uint64, table, partition string, paths []string, groups [][]string, options AnalyzeOptions, allocDistinct bool) (*PartitionAnalysis, error) {
 	options, err := options.defaults()
 	if err != nil {
 		return nil, err
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if table == "" || partition == "" || !utf8.ValidString(table) || !utf8.ValidString(partition) || len(paths) == 0 || len(paths) > 256 || len(groups) > 256 || rows == nil {
+	if table == "" || partition == "" || !utf8.ValidString(table) || !utf8.ValidString(partition) || len(paths) == 0 || len(paths) > 256 || len(groups) > 256 {
 		return nil, fmt.Errorf("%w: invalid analysis source", ErrInvalidStatistics)
 	}
 	a := &PartitionAnalysis{generation: generation, table: strings.Clone(table), partition: strings.Clone(partition), options: options, paths: make([]string, len(paths)), nulls: make([]uint64, len(paths)), valueBytes: make([]uint64, len(paths))}
@@ -208,10 +201,31 @@ func AnalyzePartition(ctx context.Context, generation uint64, table, partition s
 		a.groups = append(a.groups, normalized.Paths)
 		a.ordinals = append(a.ordinals, ordinals)
 	}
-	a.distinct = make([]distinctSample, len(a.groups))
-	for i := range a.distinct {
-		a.distinct[i].capacity = options.DistinctEntries
+	if allocDistinct {
+		a.distinct = make([]distinctSample, len(a.groups))
+		for i := range a.distinct {
+			a.distinct[i].capacity = options.DistinctEntries
+		}
 	}
+	return a, nil
+}
+
+// AnalyzePartition scans rows once and retains bounded bottom-k samples and
+// mergeable KMV distinct sketches. groups are workload-selected multicolumn path
+// sets; single-column synopses are always collected. The iterator must emit each
+// live row once. Source errors and cancellation discard the partial analysis.
+func AnalyzePartition(ctx context.Context, generation uint64, table, partition string, paths []string, groups [][]string, rows iter.Seq2[StatisticsRow, error], options AnalyzeOptions) (*PartitionAnalysis, error) {
+	if rows == nil {
+		return nil, fmt.Errorf("%w: invalid analysis source", ErrInvalidStatistics)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a, err := newPartitionAnalysis(generation, table, partition, paths, groups, options, true)
+	if err != nil {
+		return nil, err
+	}
+	options = a.options
 	var key []byte
 	values := make([]string, len(paths))
 	for row, sourceErr := range rows {

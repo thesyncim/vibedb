@@ -642,29 +642,13 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		path, err := p.continuePath(head, ctx == scalarSelect)
 		return p.newScalarPath(ctx, pos, path, err)
 	}
-	if target, supported, known := scalarTypedStringHead(p.tok); known {
-		head := p.tok
-		p.advance()
-		if node, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
-			return node, err
-		}
-		p.consumeTypedHeadTimestampQualifier(&head)
-		if p.tok.kind == tokString {
-			value, err := p.parseTypedStringAfterHead(head, target, supported)
-			if err != nil {
-				return nil, err
-			}
-			return p.newTypedStringCast(head, target, value), nil
-		}
-		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
-			return nil, err
-		}
-		path, err := p.continuePath(head, ctx == scalarSelect)
+	if _, _, known := scalarTypedStringHead(p.tok); known {
+		_, sc, path, isFunc, isCast, err := p.parseTypedHead(ctx, ctx == scalarSelect, false)
 		if err != nil {
 			return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
 		}
-		if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
-			return nil, err
+		if isFunc || isCast {
+			return sc, nil
 		}
 		return p.newScalarPath(ctx, pos, path, nil)
 	}
@@ -838,73 +822,13 @@ func (p *Parser) validateUpdatePredicateExpression(expr *Expr) error {
 }
 
 func (p *Parser) validateMutationScalar(expr *ScalarExpr, insertValues bool) error {
-	if expr == nil {
-		return nil
-	}
-	if insertValues {
-		switch expr.Kind {
-		case ScalarPath:
-			return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
-		case ScalarAggregate:
-			return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
-		case ScalarScore:
-			return p.errAt(expr.Pos, "SCORE() is not allowed in INSERT VALUES")
-		}
-	} else if expr.Kind == ScalarAggregate {
-		return newFeatureNotSupportedError(p.lx.src, expr.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
-	}
-	if err := p.validateMutationScalar(expr.Left, insertValues); err != nil {
-		return err
-	}
-	if err := p.validateMutationScalar(expr.Right, insertValues); err != nil {
-		return err
-	}
-	for i := range expr.Whens {
-		if err := p.validateMutationPredicate(expr.Whens[i].Predicate, insertValues); err != nil {
-			return err
-		}
-		if err := p.validateMutationScalar(expr.Whens[i].Match, insertValues); err != nil {
-			return err
-		}
-		if err := p.validateMutationScalar(expr.Whens[i].Result, insertValues); err != nil {
-			return err
-		}
-	}
-	return p.validateMutationScalar(expr.Else, insertValues)
+	c := exprChecker{p: p, mode: exprWalkMutation, insertValues: insertValues}
+	return c.scalar(expr)
 }
 
 func (p *Parser) validateMutationPredicate(expr *Expr, insertValues bool) error {
-	if expr == nil {
-		return nil
-	}
-	if expr.Subquery != nil {
-		msg := "subqueries are not supported in UPDATE SET expressions; compute the value before the mutation"
-		if insertValues {
-			msg = "subqueries are not supported in INSERT VALUES; compute the value before the mutation"
-		}
-		return newFeatureNotSupportedError(p.lx.src, expr.Pos, msg)
-	}
-	if expr.Agg != AggNone {
-		if insertValues {
-			return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
-		}
-		return newFeatureNotSupportedError(p.lx.src, expr.Pos, "an aggregate is not allowed in UPDATE SET because the expression is evaluated once per input row")
-	}
-	if insertValues && (expr.Path != nil || expr.RightPath != nil) {
-		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
-	}
-	if err := p.validateMutationScalar(expr.ScalarLeft, insertValues); err != nil {
-		return err
-	}
-	if err := p.validateMutationScalar(expr.ScalarRight, insertValues); err != nil {
-		return err
-	}
-	for _, child := range expr.Kids {
-		if err := p.validateMutationPredicate(child, insertValues); err != nil {
-			return err
-		}
-	}
-	return nil
+	c := exprChecker{p: p, mode: exprWalkMutation, insertValues: insertValues}
+	return c.expr(expr)
 }
 
 func equalFoldASCII(left, right string) bool {

@@ -114,15 +114,17 @@ func isRegexOp(k tokenKind) bool {
 	return k == tokRegexMatch || k == tokRegexIMatch || k == tokRegexNotMatch || k == tokRegexNotIMatch
 }
 
+func regexOpFlags(k tokenKind) (insensitive, negated bool) {
+	return k == tokRegexIMatch || k == tokRegexNotIMatch, k == tokRegexNotMatch || k == tokRegexNotIMatch
+}
+
 // parsePathRegexTail lowers Path ~ / ~* / !~ / !~* Pattern into a first-class
 // ExprRegex node when Pattern is a string literal or placeholder so the query
 // engine compiles the regex once at prepare time with zero per-row allocation.
 // Computed RHS expressions fall back to the scalar REGEXP_LIKE path.
 func (p *Parser) parsePathRegexTail(ctx exprContext, agg AggKind, path *PathExpr, pos int) (*Expr, error) {
-	opKind := p.tok.kind
 	opPos := p.tok.pos
-	insensitive := opKind == tokRegexIMatch || opKind == tokRegexNotIMatch
-	negated := opKind == tokRegexNotMatch || opKind == tokRegexNotIMatch
+	insensitive, negated := regexOpFlags(p.tok.kind)
 	p.advance()
 	if agg == AggNone && (p.tok.kind == tokString || p.tok.kind == tokParam) {
 		value, err := p.parseOperand()
@@ -131,28 +133,22 @@ func (p *Parser) parsePathRegexTail(ctx exprContext, agg AggKind, path *PathExpr
 		}
 		if !scalarContinues(p.tok) {
 			e := p.exprs.one()
-			*e = Expr{
-				Kind: ExprRegex, Negated: negated, Insensitive: insensitive,
-				Column: -1, Path: path, Value: value, Pos: pos,
-			}
+			*e = Expr{Kind: ExprRegex, Negated: negated, Insensitive: insensitive, Column: -1, Path: path, Value: value, Pos: pos}
 			return e, nil
 		}
-		// Computed RHS starting with a string/param (e.g. w ~ '^' || prefix).
 		lit := p.newScalar(ScalarLiteral, value.Pos)
 		lit.Value = value
 		pattern, err := p.continueScalarExpression(lit, scalarContextForPredicate(ctx))
 		if err != nil {
 			return nil, err
 		}
-		left := p.scalarFromColumn(ResultColumn{Path: path, Pos: pos})
-		return p.buildRegexpLikePredicate(left, pattern, insensitive, negated, pos, opPos), nil
+		return p.buildRegexpLikePredicate(p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pattern, insensitive, negated, pos, opPos), nil
 	}
 	pattern, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
 	if err != nil {
 		return nil, err
 	}
-	left := p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
-	return p.buildRegexpLikePredicate(left, pattern, insensitive, negated, pos, opPos), nil
+	return p.buildRegexpLikePredicate(p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}), pattern, insensitive, negated, pos, opPos), nil
 }
 
 // parsePathSimilarToTail lowers Path [NOT] SIMILAR TO pattern [ESCAPE e].
@@ -166,27 +162,21 @@ func (p *Parser) parsePathSimilarToTail(scalarCtx scalarExprContext, agg AggKind
 		return nil, err
 	}
 	if !literal {
-		left := p.scalarFromColumn(ResultColumn{Path: path, Pos: pos})
-		return p.buildRegexpLikePredicate(left, regex, false, negated, pos, opPos), nil
+		return p.buildRegexpLikePredicate(p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), regex, false, negated, pos, opPos), nil
 	}
 	e := p.exprs.one()
-	*e = Expr{
-		Kind: ExprRegex, Negated: negated,
-		Column: -1, Path: path, Value: regex.Value, Pos: pos,
-	}
+	*e = Expr{Kind: ExprRegex, Negated: negated, Column: -1, Path: path, Value: regex.Value, Pos: pos}
 	return e, nil
 }
 
 func (p *Parser) parseRegexTail(scalarCtx scalarExprContext, left *ScalarExpr, pos int) (*Expr, error) {
-	opKind := p.tok.kind
 	opPos := p.tok.pos
+	insensitive, negated := regexOpFlags(p.tok.kind)
 	p.advance()
 	pattern, err := p.parseScalarExpression(scalarCtx)
 	if err != nil {
 		return nil, err
 	}
-	insensitive := opKind == tokRegexIMatch || opKind == tokRegexNotIMatch
-	negated := opKind == tokRegexNotMatch || opKind == tokRegexNotIMatch
 	return p.buildRegexpLikePredicate(left, pattern, insensitive, negated, pos, opPos), nil
 }
 

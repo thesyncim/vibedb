@@ -664,7 +664,7 @@ func findWordBoundaryFold(s, upperWord string) int {
 }
 
 func isSQLSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
 }
 
 func splitTopLevelAND(s string) []string {

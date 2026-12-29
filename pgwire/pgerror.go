@@ -473,44 +473,36 @@ var (
 	unknownOutcomeChecks atomic.Pointer[[]UnknownOutcomeCheck]
 )
 
+func registerErrorHook[T any](ptr *atomic.Pointer[[]T], fn T) {
+	pgErrorHookMu.Lock()
+	defer pgErrorHookMu.Unlock()
+	var next []T
+	if cur := ptr.Load(); cur != nil {
+		next = make([]T, len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = fn
+	} else {
+		next = []T{fn}
+	}
+	ptr.Store(&next)
+}
+
 // RegisterErrorMapper installs a thread-safe error classification hook used
 // by pgwire to map domain-package errors to SQLSTATE codes without importing
 // those packages.
 func RegisterErrorMapper(fn func(error) (sqlstate, message string, ok bool)) {
-	if fn == nil {
-		return
+	if fn != nil {
+		registerErrorHook(&errorMappers, ErrorMapper(fn))
 	}
-	pgErrorHookMu.Lock()
-	defer pgErrorHookMu.Unlock()
-	var next []ErrorMapper
-	if cur := errorMappers.Load(); cur != nil {
-		next = make([]ErrorMapper, len(*cur)+1)
-		copy(next, *cur)
-		next[len(*cur)] = fn
-	} else {
-		next = []ErrorMapper{fn}
-	}
-	errorMappers.Store(&next)
 }
 
 // RegisterUnknownOutcomeCheck installs a thread-safe predicate identifying
 // indeterminate outcome errors that must map to SQLSTATE 40003
 // (statement_completion_unknown).
 func RegisterUnknownOutcomeCheck(fn func(error) bool) {
-	if fn == nil {
-		return
+	if fn != nil {
+		registerErrorHook(&unknownOutcomeChecks, UnknownOutcomeCheck(fn))
 	}
-	pgErrorHookMu.Lock()
-	defer pgErrorHookMu.Unlock()
-	var next []UnknownOutcomeCheck
-	if cur := unknownOutcomeChecks.Load(); cur != nil {
-		next = make([]UnknownOutcomeCheck, len(*cur)+1)
-		copy(next, *cur)
-		next[len(*cur)] = fn
-	} else {
-		next = []UnknownOutcomeCheck{fn}
-	}
-	unknownOutcomeChecks.Store(&next)
 }
 
 func isUnknownOutcomeError(err error) bool {
@@ -666,69 +658,64 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 }
 
 func matchSQLASTError(err error, preRuntime bool) *pgError {
+	if err == nil {
+		return nil
+	}
+	if pg := matchSQLASTErrorDirect(err, preRuntime); pg != nil {
+		return pg
+	}
+	for unwrapped := errors.Unwrap(err); unwrapped != nil; unwrapped = errors.Unwrap(unwrapped) {
+		if pg := matchSQLASTErrorDirect(unwrapped, preRuntime); pg != nil {
+			return pg
+		}
+	}
+	if !preRuntime && errors.Is(err, sqldriver.ErrConflictTarget) {
+		return newError(sqlstateInvalidColumnReference, sqldriver.ErrConflictTarget.Error())
+	}
+	return nil
+}
+
+func matchSQLASTErrorDirect(err error, preRuntime bool) *pgError {
 	if preRuntime {
-		var undefCol *sqlast.UndefinedColumnError
-		if errors.As(err, &undefCol) {
-			return newError(sqlstateUndefinedColumn, undefCol.Msg)
-		}
-		var missFrom *sqlast.MissingFromEntryError
-		if errors.As(err, &missFrom) {
-			return newError(sqlstateUndefinedTable, missFrom.Msg)
-		}
-		var ambigCol *sqlast.AmbiguousColumnError
-		if errors.As(err, &ambigCol) {
-			return newError(sqlstateAmbiguousColumn, ambigCol.Msg)
+		switch e := err.(type) {
+		case *sqlast.UndefinedColumnError:
+			return newError(sqlstateUndefinedColumn, e.Msg)
+		case *sqlast.MissingFromEntryError:
+			return newError(sqlstateUndefinedTable, e.Msg)
+		case *sqlast.AmbiguousColumnError:
+			return newError(sqlstateAmbiguousColumn, e.Msg)
 		}
 		return nil
 	}
-	if errors.Is(err, sqldriver.ErrConflictTarget) {
-		return newError(sqlstateInvalidColumnReference, sqldriver.ErrConflictTarget.Error())
-	}
-	var (
-		feat     *sqlast.FeatureNotSupportedError
-		invText  *sqlast.InvalidTextRepresentationError
-		invParam *sqlast.InvalidParameterError
-		undefTyp *sqlast.UndefinedTypeError
-		coerce   *sqlast.CannotCoerceError
-		undefOp  *sqlast.UndefinedOperatorError
-		dupCTE   *sqlast.DuplicateCTEError
-		qualAsgn *sqlast.QualifiedAssignmentTargetError
-		invTbl   *sqlast.InvalidTableReferenceError
-		ambAlias *sqlast.AmbiguousAliasError
-		ambOut   *sqlast.AmbiguousOutputError
-		invOrd   *sqlast.InvalidOrderPositionError
-		cteArity *sqlast.CTEColumnAliasArityError
-		qArity   *query.CTEColumnAliasArityError
-	)
-	switch {
-	case errors.As(err, &feat):
-		return newError(sqlstateFeatureNotSupported, feat.Msg)
-	case errors.As(err, &invText):
-		return newError(sqlstateInvalidTextRepresentation, invText.Msg)
-	case errors.As(err, &invParam):
-		return newError(sqlstateInvalidParameterValue, invParam.Msg)
-	case errors.As(err, &undefTyp):
-		return newError(sqlstateUndefinedObject, undefTyp.Msg).withHint(undefTyp.SQLHint())
-	case errors.As(err, &coerce):
-		return newError(sqlstateCannotCoerce, coerce.Msg)
-	case errors.As(err, &undefOp):
-		return newError(sqlstateUndefinedFunction, undefOp.Msg).withHint(undefOp.SQLHint())
-	case errors.As(err, &dupCTE):
-		return newError(sqlstateDuplicateAlias, dupCTE.Msg)
-	case errors.As(err, &qualAsgn):
-		return newError(sqlstateUndefinedColumn, qualAsgn.Msg).withHint(qualAsgn.SQLHint())
-	case errors.As(err, &invTbl):
-		return newError(sqlstateUndefinedTable, invTbl.Msg).withHint(invTbl.SQLHint())
-	case errors.As(err, &ambAlias):
-		return newError(sqlstateAmbiguousAlias, ambAlias.Msg)
-	case errors.As(err, &ambOut):
-		return newError(sqlstateAmbiguousColumn, ambOut.Msg)
-	case errors.As(err, &invOrd):
-		return newError(sqlstateInvalidColumnReference, invOrd.Msg)
-	case errors.As(err, &cteArity):
-		return newError(sqlstateInvalidColumnReference, cteArity.Msg)
-	case errors.As(err, &qArity):
-		return newError(sqlstateInvalidColumnReference, qArity.Error())
+	switch e := err.(type) {
+	case *sqlast.FeatureNotSupportedError:
+		return newError(sqlstateFeatureNotSupported, e.Msg)
+	case *sqlast.InvalidTextRepresentationError:
+		return newError(sqlstateInvalidTextRepresentation, e.Msg)
+	case *sqlast.InvalidParameterError:
+		return newError(sqlstateInvalidParameterValue, e.Msg)
+	case *sqlast.UndefinedTypeError:
+		return newError(sqlstateUndefinedObject, e.Msg).withHint(e.SQLHint())
+	case *sqlast.CannotCoerceError:
+		return newError(sqlstateCannotCoerce, e.Msg)
+	case *sqlast.UndefinedOperatorError:
+		return newError(sqlstateUndefinedFunction, e.Msg).withHint(e.SQLHint())
+	case *sqlast.DuplicateCTEError:
+		return newError(sqlstateDuplicateAlias, e.Msg)
+	case *sqlast.QualifiedAssignmentTargetError:
+		return newError(sqlstateUndefinedColumn, e.Msg).withHint(e.SQLHint())
+	case *sqlast.InvalidTableReferenceError:
+		return newError(sqlstateUndefinedTable, e.Msg).withHint(e.SQLHint())
+	case *sqlast.AmbiguousAliasError:
+		return newError(sqlstateAmbiguousAlias, e.Msg)
+	case *sqlast.AmbiguousOutputError:
+		return newError(sqlstateAmbiguousColumn, e.Msg)
+	case *sqlast.InvalidOrderPositionError:
+		return newError(sqlstateInvalidColumnReference, e.Msg)
+	case *sqlast.CTEColumnAliasArityError:
+		return newError(sqlstateInvalidColumnReference, e.Msg)
+	case *query.CTEColumnAliasArityError:
+		return newError(sqlstateInvalidColumnReference, e.Error())
 	}
 	return nil
 }
@@ -841,7 +828,7 @@ func singleInsertIntegerErrorType(msg string) (string, bool) {
 	return "", false
 }
 
-func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
+func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok bool) {
 	upper := strings.ToUpper(src)
 	idx := strings.Index(upper, "VALUES")
 	if idx < 0 {
@@ -862,6 +849,9 @@ func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
 		return "", 0, false
 	}
 	start := i
+	if !wantLit {
+		return "", charPosition(src, start), true
+	}
 	i++
 	var buf strings.Builder
 	closed := false
@@ -891,27 +881,13 @@ func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
 	return buf.String(), charPosition(src, start), true
 }
 
+func extractSingleInsertLiteral(src string) (lit string, pos int, ok bool) {
+	return scanSingleInsertLiteral(src, true)
+}
+
 func findSingleInsertLiteralPos(src string) int {
-	upper := strings.ToUpper(src)
-	idx := strings.Index(upper, "VALUES")
-	if idx < 0 {
-		return 0
-	}
-	i := idx + len("VALUES")
-	for i < len(src) && src[i] != '(' {
-		i++
-	}
-	if i >= len(src) {
-		return 0
-	}
-	i++
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-		i++
-	}
-	if i >= len(src) || src[i] != '\'' {
-		return 0
-	}
-	return charPosition(src, i)
+	_, pos, _ := scanSingleInsertLiteral(src, false)
+	return pos
 }
 
 type sqlstateMapping struct {
