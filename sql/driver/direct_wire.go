@@ -106,13 +106,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	if s.checkPositionalArgumentCount(paramCount) != nil {
 		return dst, 0, false, nil
 	}
-	if err := c.usable(ctx); err != nil {
-		return dst, 0, false, nil
-	}
-	if c.open {
-		return dst, 0, false, nil
-	}
-	if err := s.checkRBAC(); err != nil {
+	if c.usable(ctx) != nil || c.open || s.checkRBAC() != nil {
 		return dst, 0, false, nil
 	}
 	if err := contextCheckpoint(ctx); err != nil {
