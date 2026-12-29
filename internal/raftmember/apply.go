@@ -10,6 +10,62 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+func openPreparedApplyWith(
+	binding sqldriver.ReplicatedShardStoreBinding,
+	bootstrap *pb.Snapshot,
+	database *sqldriver.Database,
+	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
+	options sqldriver.ReplicatedApplyOptions,
+) (*sqldriver.ReplicatedApply, sqldriver.ReplicatedApplyIdentity, error) {
+	if database == nil {
+		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrInvalidDatabase
+	}
+	if expectedSQL.Binding != binding {
+		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
+	}
+	if _, err := database.RequireReplicatedShardStore(expectedSQL); err != nil {
+		return nil, sqldriver.ReplicatedApplyIdentity{}, err
+	}
+	return database.OpenReplicatedApply(expectedSQL, bootstrap, options)
+}
+
+func openBoundSQLPair(
+	path string,
+	binding sqldriver.ReplicatedShardStoreBinding,
+	bootstrap *pb.Snapshot,
+	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
+	expectedApply sqldriver.ReplicatedApplyIdentity,
+	options sqldriver.ReplicatedApplyOptions,
+	open func(string, sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity, ...sqldriver.ReplicatedOpenOptions) (*sqldriver.Database, error),
+	opening ...sqldriver.ReplicatedOpenOptions,
+) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	if expectedSQL.Binding != binding {
+		return nil, nil, ErrBindingMismatch
+	}
+	database, err := open(path, expectedSQL, expectedApply, opening...)
+	if err != nil {
+		return nil, nil, err
+	}
+	claim, actual, err := database.OpenReplicatedApply(expectedSQL, bootstrap, options)
+	if err != nil || !actual.Equal(expectedApply) {
+		if claim != nil {
+			_ = claim.Close()
+		}
+		closeErr := database.Close()
+		// A source-not-committed proof permits an ordinary reopen only after
+		// this recovery handle closed cleanly. Never hide cleanup uncertainty
+		// behind the otherwise retryable exact-cut sentinel.
+		if closeErr != nil && errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
+			err = fmt.Errorf("%w: schema source cleanup: %v", ErrRuntimeOwnership, err)
+		}
+		if err == nil {
+			err = sqldriver.ErrReplicatedApplyMismatch
+		}
+		return nil, nil, errors.Join(err, closeErr)
+	}
+	return database, claim, nil
+}
+
 // OpenPreparedApply activates or acquires trusted apply on an already-open,
 // exactly bound SQL root. WAL health and the static bootstrap are read before
 // the SQL catalog can be mutated. It does not mint an incarnation, construct a
@@ -25,16 +81,7 @@ func OpenPreparedApply(
 	if err != nil {
 		return nil, sqldriver.ReplicatedApplyIdentity{}, err
 	}
-	if database == nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrInvalidDatabase
-	}
-	if expectedSQL.Binding != binding {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
-	}
-	if _, err := database.RequireReplicatedShardStore(expectedSQL); err != nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, err
-	}
-	return database.OpenReplicatedApply(expectedSQL, bootstrap, options)
+	return openPreparedApplyWith(binding, bootstrap, database, expectedSQL, options)
 }
 
 // OpenPreparedNodeApply acquires trusted apply against one authenticated group
@@ -51,17 +98,21 @@ func OpenPreparedNodeApply(
 	if err != nil {
 		return nil, sqldriver.ReplicatedApplyIdentity{}, err
 	}
-	if database == nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrInvalidDatabase
-	}
-	if expectedSQL.Binding != binding {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, ErrBindingMismatch
-	}
-	if _, err := database.RequireReplicatedShardStore(expectedSQL); err != nil {
-		return nil, sqldriver.ReplicatedApplyIdentity{}, err
-	}
 	options.WALBacked = true
-	return database.OpenReplicatedApply(expectedSQL, bootstrap, options)
+	return openPreparedApplyWith(binding, bootstrap, database, expectedSQL, options)
+}
+
+func snapshotBootstrap(
+	base *pb.Snapshot, err error, readErr, recoverErr string,
+) (*pb.Snapshot, error) {
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrWALUnavailable, readErr, err)
+	}
+	bootstrap, err := replicatedstate.StaticBootstrapForSnapshot(base)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrWALUnavailable, recoverErr, err)
+	}
+	return bootstrap, nil
 }
 
 func nodeApplyPrerequisites(
@@ -73,16 +124,9 @@ func nodeApplyPrerequisites(
 		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	base, err := group.Snapshot()
+	bootstrap, err := snapshotBootstrap(base, err, "read node group checkpoint", "recover static bootstrap from node group checkpoint")
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, fmt.Errorf(
-			"%w: read node group checkpoint: %w", ErrWALUnavailable, err,
-		)
-	}
-	bootstrap, err := replicatedstate.StaticBootstrapForSnapshot(base)
-	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, fmt.Errorf(
-			"%w: recover static bootstrap from node group checkpoint: %w", ErrWALUnavailable, err,
-		)
+		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	return binding, bootstrap, nil
 }
@@ -130,30 +174,7 @@ func openBoundNodeSQLWithApply(
 	if err != nil {
 		return nil, nil, err
 	}
-	if expectedSQL.Binding != binding {
-		return nil, nil, ErrBindingMismatch
-	}
-	database, err := open(path, expectedSQL, expectedApply, opening...)
-	if err != nil {
-		return nil, nil, err
-	}
-	claim, actual, err := database.OpenReplicatedApply(
-		expectedSQL, bootstrap, replicatedApplyOptions(expectedApply),
-	)
-	if err != nil || !actual.Equal(expectedApply) {
-		if claim != nil {
-			_ = claim.Close()
-		}
-		closeErr := database.Close()
-		if closeErr != nil && errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
-			err = fmt.Errorf("%w: schema source cleanup: %v", ErrRuntimeOwnership, err)
-		}
-		if err == nil {
-			err = sqldriver.ErrReplicatedApplyMismatch
-		}
-		return nil, nil, errors.Join(err, closeErr)
-	}
-	return database, claim, nil
+	return openBoundSQLPair(path, binding, bootstrap, expectedSQL, expectedApply, replicatedApplyOptions(expectedApply), open, opening...)
 }
 
 func replicatedApplyOptions(expected sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
@@ -182,35 +203,7 @@ func openBoundSQLWithApply(
 	if err != nil {
 		return nil, nil, err
 	}
-	if expectedSQL.Binding != binding {
-		return nil, nil, ErrBindingMismatch
-	}
-	database, err := open(
-		path, expectedSQL, expectedApply, opening...,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	claim, actual, err := database.OpenReplicatedApply(
-		expectedSQL, bootstrap, replicatedApplyOptions(expectedApply),
-	)
-	if err != nil || !actual.Equal(expectedApply) {
-		if claim != nil {
-			_ = claim.Close()
-		}
-		closeErr := database.Close()
-		// A source-not-committed proof permits an ordinary reopen only after
-		// this recovery handle closed cleanly. Never hide cleanup uncertainty
-		// behind the otherwise retryable exact-cut sentinel.
-		if closeErr != nil && errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
-			err = fmt.Errorf("%w: schema source cleanup: %v", ErrRuntimeOwnership, err)
-		}
-		if err == nil {
-			err = sqldriver.ErrReplicatedApplyMismatch
-		}
-		return nil, nil, errors.Join(err, closeErr)
-	}
-	return database, claim, nil
+	return openBoundSQLPair(path, binding, bootstrap, expectedSQL, expectedApply, replicatedApplyOptions(expectedApply), open, opening...)
 }
 
 // OpenBoundSQLWithApplyForSettlement resolves activation publication whose
@@ -264,16 +257,9 @@ func applyPrerequisites(
 		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	base, err := wal.Snapshot()
+	bootstrap, err := snapshotBootstrap(base, err, "read snapshot base", "recover static bootstrap from snapshot base")
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, fmt.Errorf(
-			"%w: read snapshot base: %w", ErrWALUnavailable, err,
-		)
-	}
-	bootstrap, err := replicatedstate.StaticBootstrapForSnapshot(base)
-	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, fmt.Errorf(
-			"%w: recover static bootstrap from snapshot base: %w", ErrWALUnavailable, err,
-		)
+		return sqldriver.ReplicatedShardStoreBinding{}, nil, err
 	}
 	return binding, bootstrap, nil
 }

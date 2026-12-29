@@ -160,8 +160,12 @@ func (lane *executionLane) invalidateReadAuthorityGroupLocked(key raftmember.Gro
 	}
 }
 
+func groupLive(group *groupState) bool {
+	return group != nil && group.failure == nil && !group.retiring && !group.schemaQuiesced && group.runtime != nil
+}
+
 func captureReadAuthorityEntry(key raftmember.GroupKey, group *groupState) (laneReadAuthorityEntry, bool) {
-	if group == nil || group.failure != nil || group.retiring || group.schemaQuiesced || group.runtime == nil {
+	if !groupLive(group) {
 		return laneReadAuthorityEntry{}, false
 	}
 	reader, ok := group.runtime.(readAuthoritySnapshotRuntime)
@@ -194,11 +198,17 @@ func captureReadAuthorityEntry(key raftmember.GroupKey, group *groupState) (lane
 }
 
 func groupEligibleForReadAuthority(group *groupState) bool {
-	if group == nil || group.failure != nil || group.retiring || group.schemaQuiesced || group.runtime == nil {
+	if !groupLive(group) {
 		return false
 	}
 	_, ok := group.runtime.(readAuthoritySnapshotRuntime)
 	return ok
+}
+
+func clearSlot(slot *atomic.Pointer[laneReadAuthorityEntry]) {
+	if slot != nil && slot.Load() != nil {
+		slot.Store(nil)
+	}
 }
 
 func (lane *executionLane) storeReadAuthoritySlotLocked(
@@ -210,9 +220,7 @@ func (lane *executionLane) storeReadAuthoritySlotLocked(
 	}
 	nextEntry, nextOK := captureReadAuthorityEntry(group.key, group)
 	if !nextOK {
-		if slot.Load() != nil {
-			slot.Store(nil)
-		}
+		clearSlot(slot)
 		return
 	}
 	if prev := slot.Load(); prev != nil && *prev == nextEntry {
@@ -227,9 +235,7 @@ func (lane *executionLane) invalidateIneligibleSlotLocked(key raftmember.GroupKe
 	if groupEligibleForReadAuthority(group) {
 		return
 	}
-	if slot != nil && slot.Load() != nil {
-		slot.Store(nil)
-	}
+	clearSlot(slot)
 	if group != nil {
 		group.readAuthoritySlot = nil
 	}
@@ -335,7 +341,7 @@ func (lane *executionLane) refreshReadAuthorityGroupLocked(key raftmember.GroupK
 }
 
 func captureGroupSnapshotEntry(group *groupState) (laneGroupSnapshotEntry, bool) {
-	if group == nil || group.failure != nil || group.retiring || group.schemaQuiesced || group.runtime == nil {
+	if !groupLive(group) {
 		return laneGroupSnapshotEntry{}, false
 	}
 	source, ok := group.runtime.(logicalEpochRuntime)

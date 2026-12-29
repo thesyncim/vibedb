@@ -41,186 +41,146 @@ func (lane *ExecutionLane) accepts(key raftmember.GroupKey) error {
 	return nil
 }
 
+func (lane *ExecutionLane) valid() bool {
+	return lane != nil && lane.set != nil && lane.index >= 0 && lane.index < len(lane.set.lanes)
+}
+
+func (lane *ExecutionLane) lockHostInt(op func(*Host) int) int {
+	if !lane.valid() {
+		return 0
+	}
+	entry := &lane.set.lanes[lane.index]
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if lane.set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	return op(entry.host)
+}
+
+func laneDo(lane *ExecutionLane, key raftmember.GroupKey, op func(*ExecutionLanes, raftmember.GroupKey) error) error {
+	if err := lane.accepts(key); err != nil {
+		return err
+	}
+	return op(lane.set, key)
+}
+
+func laneVal[T any](lane *ExecutionLane, key raftmember.GroupKey, op func(*ExecutionLanes, raftmember.GroupKey) (T, error)) (T, error) {
+	if err := lane.accepts(key); err != nil {
+		var zero T
+		return zero, err
+	}
+	return op(lane.set, key)
+}
+
+func lanePair[T, U any](lane *ExecutionLane, key raftmember.GroupKey, op func(*ExecutionLanes, raftmember.GroupKey) (T, U, error)) (T, U, error) {
+	if err := lane.accepts(key); err != nil {
+		var zt T
+		var zu U
+		return zt, zu, err
+	}
+	return op(lane.set, key)
+}
+
 func (lane *ExecutionLane) AdoptMessage(key raftmember.GroupKey, message *pb.Message) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.AdoptMessage(key, message)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.AdoptMessage(k, message) })
 }
 
-func (lane *ExecutionLane) AdoptMarkedMessage(
-	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.AdoptMarkedMessage(key, message, marker)
+func (lane *ExecutionLane) AdoptMarkedMessage(key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.AdoptMarkedMessage(k, message, marker) })
 }
 
-func (lane *ExecutionLane) AdoptRecyclableHeartbeat(
-	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func(),
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.AdoptRecyclableHeartbeat(key, message, marker, release)
+func (lane *ExecutionLane) AdoptRecyclableHeartbeat(key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func()) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
+		return s.AdoptRecyclableHeartbeat(k, message, marker, release)
+	})
 }
 
-func (lane *ExecutionLane) AdoptAuthorityMessage(
-	key raftmember.GroupKey,
-	message *raftauthority.Message,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.AdoptAuthorityMessage(key, message)
+func (lane *ExecutionLane) AdoptAuthorityMessage(key raftmember.GroupKey, message *raftauthority.Message) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.AdoptAuthorityMessage(k, message) })
 }
 
-func (lane *ExecutionLane) AdoptAuthenticatedAuthorityMessage(
-	key raftmember.GroupKey,
-	source uint64,
-	message *raftauthority.Message,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.AdoptAuthenticatedAuthorityMessage(key, source, message)
+func (lane *ExecutionLane) AdoptAuthenticatedAuthorityMessage(key raftmember.GroupKey, source uint64, message *raftauthority.Message) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
+		return s.AdoptAuthenticatedAuthorityMessage(k, source, message)
+	})
 }
 
 func (lane *ExecutionLane) StartReadAuthorityRound(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.StartReadAuthorityRound(key)
+	return laneDo(lane, key, (*ExecutionLanes).StartReadAuthorityRound)
 }
 
 func (lane *ExecutionLane) EnsureReadAuthorityRound(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.EnsureReadAuthorityRound(key)
+	return laneDo(lane, key, (*ExecutionLanes).EnsureReadAuthorityRound)
 }
 
-func (lane *ExecutionLane) ReadAuthorityToken(
-	key raftmember.GroupKey,
-) (raftauthority.AuthorityToken, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftauthority.AuthorityToken{}, err
-	}
-	return lane.set.ReadAuthorityToken(key)
+func (lane *ExecutionLane) ReadAuthorityToken(key raftmember.GroupKey) (raftauthority.AuthorityToken, error) {
+	return laneVal(lane, key, (*ExecutionLanes).ReadAuthorityToken)
 }
 
-func (lane *ExecutionLane) ValidateReadAuthorityToken(
-	key raftmember.GroupKey, token raftauthority.AuthorityToken,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.ValidateReadAuthorityToken(key, token)
+func (lane *ExecutionLane) ValidateReadAuthorityToken(key raftmember.GroupKey, token raftauthority.AuthorityToken) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
+		return s.ValidateReadAuthorityToken(k, token)
+	})
 }
 
 func (lane *ExecutionLane) EnqueueTrackedProposal(key raftmember.GroupKey, data []byte, token ProposalToken) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.EnqueueTrackedProposal(key, data, token)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
+		return s.EnqueueTrackedProposal(k, data, token)
+	})
 }
 
 func (lane *ExecutionLane) EnqueueProposal(key raftmember.GroupKey, data []byte) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.EnqueueProposal(key, data)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.EnqueueProposal(k, data) })
 }
 
 func (lane *ExecutionLane) ProposeConfChange(key raftmember.GroupKey, change pb.ConfChangeI) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.ProposeConfChange(key, change)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.ProposeConfChange(k, change) })
 }
 
 func (lane *ExecutionLane) ProposeControl(key raftmember.GroupKey, data []byte) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.ProposeControl(key, data)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.ProposeControl(k, data) })
 }
 
 func (lane *ExecutionLane) ProposeClockTick(key raftmember.GroupKey) (hlc.Timestamp, error) {
-	if err := lane.accepts(key); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	return lane.set.ProposeClockTick(key)
+	return laneVal(lane, key, (*ExecutionLanes).ProposeClockTick)
 }
 
 func (lane *ExecutionLane) ReadIndex(key raftmember.GroupKey, context []byte) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.ReadIndex(key, context)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.ReadIndex(k, context) })
 }
 
-func (lane *ExecutionLane) PrepareLeaderTransfer(
-	key raftmember.GroupKey, transferee uint64,
-) (raftmember.LeaderTransferGuard, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmember.LeaderTransferGuard{}, err
-	}
-	return lane.set.PrepareLeaderTransfer(key, transferee)
+func (lane *ExecutionLane) PrepareLeaderTransfer(key raftmember.GroupKey, transferee uint64) (raftmember.LeaderTransferGuard, error) {
+	return laneVal(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) (raftmember.LeaderTransferGuard, error) {
+		return s.PrepareLeaderTransfer(k, transferee)
+	})
 }
 
-func (lane *ExecutionLane) CheckLeaderTransferReady(
-	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.CheckLeaderTransferReady(key, guard)
+func (lane *ExecutionLane) CheckLeaderTransferReady(key raftmember.GroupKey, guard raftmember.LeaderTransferGuard) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.CheckLeaderTransferReady(k, guard) })
 }
 
-func (lane *ExecutionLane) TransferLeader(
-	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.TransferLeader(key, guard)
+func (lane *ExecutionLane) TransferLeader(key raftmember.GroupKey, guard raftmember.LeaderTransferGuard) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.TransferLeader(k, guard) })
 }
 
-func (lane *ExecutionLane) CancelLeaderTransfer(
-	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
-) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.CancelLeaderTransfer(key, guard)
+func (lane *ExecutionLane) CancelLeaderTransfer(key raftmember.GroupKey, guard raftmember.LeaderTransferGuard) error {
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error { return s.CancelLeaderTransfer(k, guard) })
 }
 
-func (lane *ExecutionLane) LeaderTransferOutcome(
-	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
-) (raftmember.LeaderTransferOutcome, bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmember.LeaderTransferOutcome{}, false, err
-	}
-	return lane.set.LeaderTransferOutcome(key, guard)
+func (lane *ExecutionLane) LeaderTransferOutcome(key raftmember.GroupKey, guard raftmember.LeaderTransferGuard) (raftmember.LeaderTransferOutcome, bool, error) {
+	return lanePair(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) (raftmember.LeaderTransferOutcome, bool, error) {
+		return s.LeaderTransferOutcome(k, guard)
+	})
 }
 
 func (lane *ExecutionLane) RequestTick(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.RequestTick(key)
+	return laneDo(lane, key, (*ExecutionLanes).RequestTick)
 }
 
 func (lane *ExecutionLane) HasActiveGroups() bool {
-	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
-		return false
-	}
-	if lane.set.state.Load() != executionLanesOpen {
-		return false
-	}
-	return lane.set.lanes[lane.index].host.HasActiveGroups()
+	return lane.valid() && lane.set.state.Load() == executionLanesOpen &&
+		lane.set.lanes[lane.index].host.HasActiveGroups()
 }
 
 func (lane *ExecutionLane) RequestTickActive() (int, int, error) {
@@ -231,128 +191,70 @@ func (lane *ExecutionLane) RequestTickActive() (int, int, error) {
 }
 
 func (lane *ExecutionLane) WakeGroup(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.WakeGroup(key)
+	return laneDo(lane, key, (*ExecutionLanes).WakeGroup)
 }
 
 func (lane *ExecutionLane) WakeIfQuiescent(key raftmember.GroupKey) (bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return false, err
-	}
-	return lane.set.WakeIfQuiescent(key)
+	return laneVal(lane, key, (*ExecutionLanes).WakeIfQuiescent)
 }
 
-func (lane *ExecutionLane) WakeAll() int {
-	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
-		return 0
-	}
-	entry := &lane.set.lanes[lane.index]
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if lane.set.state.Load() != executionLanesOpen {
-		return 0
-	}
-	return entry.host.WakeAll()
-}
+func (lane *ExecutionLane) WakeAll() int { return lane.lockHostInt((*Host).WakeAll) }
 
 // QuiescenceEntries reports this lane Host's entries into quiescence without
 // taking the lane lock.
 func (lane *ExecutionLane) QuiescenceEntries() uint64 {
-	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+	if !lane.valid() {
 		return 0
 	}
 	return lane.set.lanes[lane.index].host.QuiescenceEntries()
 }
 
 func (lane *ExecutionLane) WakeQuiescentGroups(match QuiescentMatch) int {
-	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
-		return 0
-	}
-	entry := &lane.set.lanes[lane.index]
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if lane.set.state.Load() != executionLanesOpen {
-		return 0
-	}
-	return entry.host.WakeQuiescentGroups(match)
+	return lane.lockHostInt(func(host *Host) int { return host.WakeQuiescentGroups(match) })
 }
 
 func (lane *ExecutionLane) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return false, err
-	}
-	return lane.set.IsIdleQuiescent(key)
+	return laneVal(lane, key, (*ExecutionLanes).IsIdleQuiescent)
 }
 
 func (lane *ExecutionLane) IdleQuiescentCount() int {
-	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
-		return 0
-	}
-	entry := &lane.set.lanes[lane.index]
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if lane.set.state.Load() != executionLanesOpen {
-		return 0
-	}
-	return entry.host.IdleQuiescentCount()
+	return lane.lockHostInt((*Host).IdleQuiescentCount)
 }
 
 func (lane *ExecutionLane) RequestCampaign(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.RequestCampaign(key)
+	return laneDo(lane, key, (*ExecutionLanes).RequestCampaign)
 }
 
 func (lane *ExecutionLane) Publication(key raftmember.GroupKey) (raftmodel.Publication, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmodel.Publication{}, err
-	}
-	return lane.set.Publication(key)
+	return laneVal(lane, key, (*ExecutionLanes).Publication)
 }
 
 func (lane *ExecutionLane) ConfigurationReplay(key raftmember.GroupKey) (raftmember.CommittedConfigurationReplay, error) {
-	if err := lane.accepts(key); err != nil {
-		return nil, err
-	}
-	return lane.set.ConfigurationReplay(key)
+	return laneVal(lane, key, (*ExecutionLanes).ConfigurationReplay)
 }
 
 func (lane *ExecutionLane) Status(key raftmember.GroupKey) (raftmember.RuntimeStatus, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmember.RuntimeStatus{}, err
-	}
-	return lane.set.Status(key)
+	return laneVal(lane, key, (*ExecutionLanes).Status)
 }
 
 func (lane *ExecutionLane) Progress(key raftmember.GroupKey, memberID uint64) (raftmodel.MemberProgress, bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmodel.MemberProgress{}, false, err
-	}
-	return lane.set.Progress(key, memberID)
+	return lanePair(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) (raftmodel.MemberProgress, bool, error) {
+		return s.Progress(k, memberID)
+	})
 }
 
 func (lane *ExecutionLane) DurablePromotion(key raftmember.GroupKey, memberID uint64) (raftmember.DurablePromotionProof, bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return raftmember.DurablePromotionProof{}, false, err
-	}
-	return lane.set.DurablePromotion(key, memberID)
+	return lanePair(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) (raftmember.DurablePromotionProof, bool, error) {
+		return s.DurablePromotion(k, memberID)
+	})
 }
 
 func (lane *ExecutionLane) SnapshotState(key raftmember.GroupKey) (replicatedstate.State, error) {
-	if err := lane.accepts(key); err != nil {
-		return replicatedstate.State{}, err
-	}
-	return lane.set.SnapshotState(key)
+	return laneVal(lane, key, (*ExecutionLanes).SnapshotState)
 }
 
 func (lane *ExecutionLane) SnapshotAuthorizationFence(key raftmember.GroupKey) (replicatedstate.SnapshotFence, error) {
-	if err := lane.accepts(key); err != nil {
-		return replicatedstate.SnapshotFence{}, err
-	}
-	return lane.set.SnapshotAuthorizationFence(key)
+	return laneVal(lane, key, (*ExecutionLanes).SnapshotAuthorizationFence)
 }
 
 func (lane *ExecutionLane) PublishedLogicalEpochs(key raftmember.GroupKey) (uint64, uint64, uint64, uint64, uint64, uint64, bool) {
@@ -363,40 +265,25 @@ func (lane *ExecutionLane) PublishedLogicalEpochs(key raftmember.GroupKey) (uint
 }
 
 func (lane *ExecutionLane) SnapshotBaseCertificate(key raftmember.GroupKey) (replicatedstate.SnapshotBaseCertificate, error) {
-	if err := lane.accepts(key); err != nil {
-		return replicatedstate.SnapshotBaseCertificate{}, err
-	}
-	return lane.set.SnapshotBaseCertificate(key)
+	return laneVal(lane, key, (*ExecutionLanes).SnapshotBaseCertificate)
 }
 
 func (lane *ExecutionLane) Remove(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.Remove(key)
+	return laneDo(lane, key, (*ExecutionLanes).Remove)
 }
 
 func (lane *ExecutionLane) QuiesceSQLGeneration(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.QuiesceSQLGeneration(key)
+	return laneDo(lane, key, (*ExecutionLanes).QuiesceSQLGeneration)
 }
 
 func (lane *ExecutionLane) FenceCommittedSchemaGeneration(key raftmember.GroupKey) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.FenceCommittedSchemaGeneration(key)
+	return laneDo(lane, key, (*ExecutionLanes).FenceCommittedSchemaGeneration)
 }
 
-func (lane *ExecutionLane) ObserveSchemaTransition(
-	key raftmember.GroupKey, command []byte,
-) (uint64, bool, error) {
-	if err := lane.accepts(key); err != nil {
-		return 0, false, err
-	}
-	return lane.set.ObserveSchemaTransition(key, command)
+func (lane *ExecutionLane) ObserveSchemaTransition(key raftmember.GroupKey, command []byte) (uint64, bool, error) {
+	return lanePair(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) (uint64, bool, error) {
+		return s.ObserveSchemaTransition(k, command)
+	})
 }
 
 func (lane *ExecutionLane) InstallSQLGeneration(
@@ -404,10 +291,9 @@ func (lane *ExecutionLane) InstallSQLGeneration(
 	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
 	expectedApply sqldriver.ReplicatedApplyIdentity,
 ) error {
-	if err := lane.accepts(key); err != nil {
-		return err
-	}
-	return lane.set.InstallSQLGeneration(key, database, apply, expectedSQL, expectedApply)
+	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
+		return s.InstallSQLGeneration(k, database, apply, expectedSQL, expectedApply)
+	})
 }
 
 // Add transfers a Runtime to this exact deterministic lane. It exists for

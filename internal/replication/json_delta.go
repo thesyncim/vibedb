@@ -240,10 +240,6 @@ func uniqueJSONColumns(value []byte, off, field, count int) bool {
 		var slots [32]uint32
 		return checkJSONColumns(value, off, field, count, slots[:])
 	}
-	return uniqueLargeJSONColumns(value, off, field, count)
-}
-
-func uniqueLargeJSONColumns(value []byte, off, field, count int) bool {
 	var slots [2 * MaxJSONInt64DeltaFields]uint32
 	return checkJSONColumns(value, off, field, count, slots[:])
 }

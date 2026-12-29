@@ -222,6 +222,22 @@ func (scratch *VCRScratch) dictLookupInsert(cv *VCRColumnView, row int, s []byte
 	}
 }
 
+func (cv *VCRColumnView) fillStrRun(start, end int, val []byte) {
+	if cv.HasNulls {
+		for r := start; r < end; r++ {
+			if cv.IsNull(r) {
+				cv.Strs[r] = nil
+			} else {
+				cv.Strs[r] = val
+			}
+		}
+		return
+	}
+	for r := start; r < end; r++ {
+		cv.Strs[r] = val
+	}
+}
+
 func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, scratch *VCRScratch) error {
 	switch encMode {
 	case vcrStrEncConst:
@@ -232,20 +248,7 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 		if uint64(ln) > uint64(vcrMaxStrLen) || uint64(4)+uint64(ln) != uint64(len(src)) {
 			return ErrVCR1Corrupt
 		}
-		val := src[4 : 4+ln : 4+ln]
-		if cv.HasNulls {
-			for r := range n {
-				if cv.IsNull(r) {
-					cv.Strs[r] = nil
-				} else {
-					cv.Strs[r] = val
-				}
-			}
-		} else {
-			for r := range n {
-				cv.Strs[r] = val
-			}
-		}
+		cv.fillStrRun(0, n, src[4:4+ln:4+ln])
 		return nil
 
 	case vcrStrEncRLE:
@@ -271,21 +274,8 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 			}
 			val := src[pos : pos+int(ln) : pos+int(ln)]
 			pos += int(ln)
-			end := out + int(cnt)
-			if cv.HasNulls {
-				for r := out; r < end; r++ {
-					if cv.IsNull(r) {
-						cv.Strs[r] = nil
-					} else {
-						cv.Strs[r] = val
-					}
-				}
-			} else {
-				for r := out; r < end; r++ {
-					cv.Strs[r] = val
-				}
-			}
-			out = end
+			cv.fillStrRun(out, out+int(cnt), val)
+			out += int(cnt)
 		}
 		if out != n || pos != len(src) {
 			return ErrVCR1Corrupt
@@ -305,30 +295,19 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 			return ErrVCR1Corrupt
 		}
 		offSec := src[4 : 4+int(offBytes)]
-		if binary.LittleEndian.Uint32(offSec[0:4]) != 0 {
-			return ErrVCR1Corrupt
-		}
 		totalDictBytes := binary.LittleEndian.Uint32(offSec[dictCount*4 : dictCount*4+4])
 		dictStart := uint64(4) + offBytes
 		if dictStart+uint64(totalDictBytes)+1 > uint64(len(src)) {
 			return ErrVCR1Corrupt
 		}
 		dictData := src[dictStart : dictStart+uint64(totalDictBytes)]
-		// Validate monotonic offsets and capture spans into scratch.
 		scratch.dictSpans = slices.Grow(scratch.dictSpans[:0], int(dictCount))[:int(dictCount)]
-		prevOff := uint32(0)
-		for i := range int(dictCount) {
-			endOff := binary.LittleEndian.Uint32(offSec[(i+1)*4 : (i+2)*4])
-			if endOff < prevOff || endOff > totalDictBytes || uint64(endOff-prevOff) > uint64(vcrMaxStrLen) {
-				return ErrVCR1Corrupt
-			}
-			scratch.dictSpans[i] = vcrSpan{off: prevOff, len: endOff - prevOff}
-			prevOff = endOff
+		if err := parseVCRStrOffsets(offSec, int(dictCount), totalDictBytes, scratch.dictSpans); err != nil {
+			return err
 		}
 		widthPos := int(dictStart + uint64(totalDictBytes))
 		codeWidth := int(src[widthPos])
-		wantWidth := bitWidth64(uint64(dictCount - 1))
-		if codeWidth != wantWidth {
+		if codeWidth != bitWidth64(uint64(dictCount-1)) {
 			return ErrVCR1Corrupt
 		}
 		packed := src[widthPos+1:]
@@ -337,14 +316,7 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 				return ErrVCR1Corrupt
 			}
 			sp := scratch.dictSpans[0]
-			val := dictData[sp.off : sp.off+sp.len : sp.off+sp.len]
-			for r := range n {
-				if cv.HasNulls && cv.IsNull(r) {
-					cv.Strs[r] = nil
-				} else {
-					cv.Strs[r] = val
-				}
-			}
+			cv.fillStrRun(0, n, dictData[sp.off:sp.off+sp.len:sp.off+sp.len])
 			return nil
 		}
 		pack := slices.Grow(scratch.packBuf[:0], n)[:n]
@@ -372,17 +344,14 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 			return ErrVCR1Corrupt
 		}
 		offSec := src[0:int(offBytes)]
-		if binary.LittleEndian.Uint32(offSec[0:4]) != 0 {
-			return ErrVCR1Corrupt
-		}
 		rawBytes := src[int(offBytes):]
 		rawLen := uint32(len(rawBytes))
+		if err := parseVCRStrOffsets(offSec, n, rawLen, nil); err != nil {
+			return err
+		}
 		prevOff := uint32(0)
 		for r := range n {
 			endOff := binary.LittleEndian.Uint32(offSec[(r+1)*4 : (r+2)*4])
-			if endOff < prevOff || endOff > rawLen || uint64(endOff-prevOff) > uint64(vcrMaxStrLen) {
-				return ErrVCR1Corrupt
-			}
 			if cv.HasNulls && cv.IsNull(r) {
 				cv.Strs[r] = nil
 			} else {
@@ -398,6 +367,24 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 	default:
 		return ErrVCR1Corrupt
 	}
+}
+
+func parseVCRStrOffsets(offSec []byte, count int, dataLen uint32, spans []vcrSpan) error {
+	if binary.LittleEndian.Uint32(offSec[0:4]) != 0 {
+		return ErrVCR1Corrupt
+	}
+	prev := uint32(0)
+	for i := range count {
+		end := binary.LittleEndian.Uint32(offSec[(i+1)*4 : (i+2)*4])
+		if end < prev || end > dataLen || uint64(end-prev) > uint64(vcrMaxStrLen) {
+			return ErrVCR1Corrupt
+		}
+		if spans != nil {
+			spans[i] = vcrSpan{off: prev, len: end - prev}
+		}
+		prev = end
+	}
+	return nil
 }
 
 func vcrFNV1a(b []byte) uint64 {

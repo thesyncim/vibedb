@@ -26,6 +26,49 @@ func ValidateImmutableBaseApplyCapacity(
 	return validateLiveApplyCapacity(wal, apply, false)
 }
 
+func validateLiveCapacity(
+	apply *sqldriver.ReplicatedApply,
+	profile raftstore.CapacityProfile,
+	bindingFn func(sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error),
+	initialState func() (uint64, error),
+	lastIndexFn func() (uint64, error),
+	requireInitialBase bool,
+	isNode bool,
+) error {
+	if apply == nil {
+		return sqldriver.ErrReplicatedApplyClosed
+	}
+	applyProfile, err := apply.CapacityQualificationProfile()
+	if err != nil {
+		return err
+	}
+	liveBinding, err := bindingFn(applyProfile.Binding.Authority)
+	if err != nil {
+		return err
+	}
+	if liveBinding != applyProfile.Binding {
+		if isNode {
+			return fmt.Errorf("%w: replicated apply claim belongs to another node group binding", ErrBindingMismatch)
+		}
+		return fmt.Errorf("%w: replicated apply claim belongs to another WAL binding", ErrBindingMismatch)
+	}
+	commit, err := initialState()
+	if err != nil {
+		return err
+	}
+	lastIndex, err := lastIndexFn()
+	if err != nil {
+		return err
+	}
+	if requireInitialBase && profile.LogBaseIndex != 1 {
+		return fmt.Errorf("%w: require initial snapshot base 1, got %d", ErrApplyCapacity, profile.LogBaseIndex)
+	}
+	if isNode {
+		return validateApplyCapacity(profile, applyProfile, max(commit, applyProfile.Applied), lastIndex)
+	}
+	return validateImmutableBaseApplyCapacity(profile, applyProfile, max(commit, applyProfile.Applied), lastIndex)
+}
+
 // ValidateNodeApplyCapacity proves the same bounded apply contract against one
 // group in the authenticated node-wide log. Its per-segment index bound does
 // not cap total history retained across segments.
@@ -40,30 +83,26 @@ func ValidateNodeApplyCapacity(
 	if err != nil {
 		return fmt.Errorf("%w: inspect node group capacity profile: %w", ErrWALUnavailable, err)
 	}
-	if apply == nil {
-		return sqldriver.ErrReplicatedApplyClosed
-	}
-	applyProfile, err := apply.CapacityQualificationProfile()
-	if err != nil {
-		return err
-	}
-	liveBinding, err := BindingFromNodeGroup(group, applyProfile.Binding.Authority)
-	if err != nil {
-		return err
-	}
-	if liveBinding != applyProfile.Binding {
-		return fmt.Errorf("%w: replicated apply claim belongs to another node group binding", ErrBindingMismatch)
-	}
-	hard, _, err := group.InitialState()
-	if err != nil {
-		return fmt.Errorf("%w: inspect node group hard state: %w", ErrWALUnavailable, err)
-	}
-	last, err := group.LastIndex()
-	if err != nil {
-		return fmt.Errorf("%w: inspect node group last index: %w", ErrWALUnavailable, err)
-	}
-	return validateApplyCapacity(
-		profile, applyProfile, max(hard.GetCommit(), applyProfile.Applied), last,
+	return validateLiveCapacity(
+		apply, profile,
+		func(auth sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error) {
+			return BindingFromNodeGroup(group, auth)
+		},
+		func() (uint64, error) {
+			hard, _, err := group.InitialState()
+			if err != nil {
+				return 0, fmt.Errorf("%w: inspect node group hard state: %w", ErrWALUnavailable, err)
+			}
+			return hard.GetCommit(), nil
+		},
+		func() (uint64, error) {
+			last, err := group.LastIndex()
+			if err != nil {
+				return 0, fmt.Errorf("%w: inspect node group last index: %w", ErrWALUnavailable, err)
+			}
+			return last, nil
+		},
+		false, true,
 	)
 }
 
@@ -82,39 +121,26 @@ func validateLiveApplyCapacity(
 	if wal.RecoveredTornCurrentSlot() || wal.RecoveredTornFamilySlot() {
 		return ErrWALQuarantined
 	}
-	if apply == nil {
-		return sqldriver.ErrReplicatedApplyClosed
-	}
-	applyProfile, err := apply.CapacityQualificationProfile()
-	if err != nil {
-		return err
-	}
-	liveBinding, err := BindingFromWAL(wal, applyProfile.Binding.Authority)
-	if err != nil {
-		return err
-	}
-	if liveBinding != applyProfile.Binding {
-		return fmt.Errorf(
-			"%w: replicated apply claim belongs to another WAL binding",
-			ErrBindingMismatch,
-		)
-	}
-	hardState, _, err := wal.InitialState()
-	if err != nil {
-		return fmt.Errorf("%w: inspect hard state: %w", ErrWALUnavailable, err)
-	}
-	lastIndex, err := wal.LastIndex()
-	if err != nil {
-		return fmt.Errorf("%w: inspect last index: %w", ErrWALUnavailable, err)
-	}
-	if requireInitialBase && profile.LogBaseIndex != 1 {
-		return fmt.Errorf(
-			"%w: require initial snapshot base 1, got %d",
-			ErrApplyCapacity, profile.LogBaseIndex,
-		)
-	}
-	return validateImmutableBaseApplyCapacity(
-		profile, applyProfile, max(hardState.GetCommit(), applyProfile.Applied), lastIndex,
+	return validateLiveCapacity(
+		apply, profile,
+		func(auth sqldriver.ReplicatedAuthorityProfile) (sqldriver.ReplicatedShardStoreBinding, error) {
+			return BindingFromWAL(wal, auth)
+		},
+		func() (uint64, error) {
+			hard, _, err := wal.InitialState()
+			if err != nil {
+				return 0, fmt.Errorf("%w: inspect hard state: %w", ErrWALUnavailable, err)
+			}
+			return hard.GetCommit(), nil
+		},
+		func() (uint64, error) {
+			last, err := wal.LastIndex()
+			if err != nil {
+				return 0, fmt.Errorf("%w: inspect last index: %w", ErrWALUnavailable, err)
+			}
+			return last, nil
+		},
+		requireInitialBase, false,
 	)
 }
 

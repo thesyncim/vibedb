@@ -306,6 +306,20 @@ func (runtime *Runtime) observeTransferPeer(from, messageTerm uint64) {
 	}
 }
 
+func (runtime *Runtime) observeTransferAuthorityEvent(peer uint64, message *raftauthority.Message, isGrant bool) {
+	voter := runtime.transferVoter(peer, message.Request.Term, true)
+	now, ok := runtime.transferEvidenceClock()
+	if voter == nil || !ok || message.Request.Nonce < voter.requestNonce {
+		return
+	}
+	if isGrant {
+		voter.grantAt, voter.granted = now, true
+		return
+	}
+	voter.requestNonce, voter.requestAt = message.Request.Nonce, now
+	voter.grantAt, voter.granted = 0, false
+}
+
 // observeTransferAuthorityRequest records a request leaving this leader.
 func (runtime *Runtime) observeTransferAuthorityRequest(outbound OutboundMessage) {
 	message := outbound.Authority
@@ -314,13 +328,7 @@ func (runtime *Runtime) observeTransferAuthorityRequest(outbound OutboundMessage
 		message.Request.Term != runtime.node.Status().GetTerm() {
 		return
 	}
-	voter := runtime.transferVoter(outbound.To, message.Request.Term, true)
-	now, ok := runtime.transferEvidenceClock()
-	if voter == nil || !ok || message.Request.Nonce < voter.requestNonce {
-		return
-	}
-	voter.requestNonce, voter.requestAt = message.Request.Nonce, now
-	voter.grantAt, voter.granted = 0, false
+	runtime.observeTransferAuthorityEvent(outbound.To, message, false)
 }
 
 // observeTransferAuthorityGrant records a grant for this holder, whether or
@@ -331,12 +339,7 @@ func (runtime *Runtime) observeTransferAuthorityGrant(source uint64, message *ra
 		message.Request.Term != runtime.node.Status().GetTerm() {
 		return
 	}
-	voter := runtime.transferVoter(source, message.Request.Term, true)
-	now, ok := runtime.transferEvidenceClock()
-	if voter == nil || !ok || message.Request.Nonce < voter.requestNonce {
-		return
-	}
-	voter.grantAt, voter.granted = now, true
+	runtime.observeTransferAuthorityEvent(source, message, true)
 }
 
 // transferVoterElectable reports whether member provably holds no live
@@ -507,8 +510,7 @@ func (runtime *Runtime) refreshLeaderTransferOutcome(state *leaderTransferState,
 	if state.phase != leaderTransferRaftPending {
 		return false
 	}
-	if status.GetTerm() != state.guard.term || status.ID != state.guard.memberID ||
-		status.Lead != state.guard.memberID || status.RaftState != raft.StateLeader {
+	if !leaderActiveAtTerm(status, state.guard.memberID, state.guard.term) {
 		runtime.settleLeaderTransfer(state, LeaderTransferCompleted)
 		return true
 	}

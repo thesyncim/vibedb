@@ -88,16 +88,7 @@ func (host *Host) runRunnableGroup(group *groupState) (progress Progress, done, 
 						progress.LateJoinQueued = lateJoinQueued
 						progress.LateJoinUsed = true
 						progress.LateJoinEntries = progress.ProposalCount
-						if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
-							group.failure = inputErr
-							progress.Kind = ProgressFault
-							host.purgeGroup(group)
-						} else {
-							if progress.Kind != ProgressProposal {
-								host.observeTrackedLeadership(group)
-							}
-							host.wake(group)
-						}
+						host.finishConsumedInput(group, &progress, inputErr)
 						return progress, true, false, false, inputErr
 					}
 					// A queued proposal that cannot fit the remaining bounded
@@ -123,12 +114,7 @@ func (host *Host) runRunnableGroup(group *groupState) (progress Progress, done, 
 		}
 		if failure := group.runtime.Failure(); failure != nil ||
 			errors.Is(err, raftmember.ErrRuntimeFailed) || errors.Is(err, raftmember.ErrRuntimeClosed) {
-			if failure != nil {
-				group.failure = failure
-			} else {
-				group.failure = err
-			}
-			host.purgeGroup(group)
+			host.failGroup(group, err)
 			progress := Progress{Group: group.key, Kind: ProgressFault}
 			host.observeCommitProgress(group, &progress)
 			return progress, true, false, false, err
@@ -181,21 +167,15 @@ func (host *Host) runRunnableGroup(group *groupState) (progress Progress, done, 
 		return Progress{}, false, false, false, nil
 	}
 
-	progress, consumed, inputErr := host.runInputWithPreflight(group, verifiedLeaderTerm, leaderVerified)
+	progress, consumed, inputErr := host.runInputBoundedWithPreflight(
+		group, raftmodel.MaxProposalBatchEntries, raftmodel.MaxProposalBatchBytes, false,
+		verifiedLeaderTerm, leaderVerified,
+	)
 	if !consumed {
 		host.maybeEnterIdleQuiescence(group)
 		return Progress{}, false, false, true, nil
 	}
-	if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
-		group.failure = inputErr
-		progress.Kind = ProgressFault
-		host.purgeGroup(group)
-	} else {
-		if progress.Kind != ProgressProposal {
-			host.observeTrackedLeadership(group)
-		}
-		host.wake(group)
-	}
+	host.finishConsumedInput(group, &progress, inputErr)
 	return progress, true, false, false, inputErr
 }
 
@@ -272,15 +252,31 @@ func (host *Host) refreshTrackedPending(group *groupState) {
 	}
 }
 
+func (host *Host) finishConsumedInput(group *groupState, progress *Progress, inputErr error) {
+	if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
+		group.failure = inputErr
+		progress.Kind = ProgressFault
+		host.purgeGroup(group)
+		return
+	}
+	if progress.Kind != ProgressProposal {
+		host.observeTrackedLeadership(group)
+	}
+	host.wake(group)
+}
+
+func (host *Host) trackedLeaderAt(group *groupState, status raftmember.RuntimeStatus, term uint64) bool {
+	return status.MemberID == group.memberID && status.LeaderID == group.memberID &&
+		status.RaftState == raft.StateLeader && status.Term == term
+}
+
 func (host *Host) observeTrackedLeadership(group *groupState) (uint64, bool) {
 	if host == nil || group == nil || group.runtime == nil ||
 		group.trackedLeaderTerm == 0 || host.serving.ProposalGroups == nil {
 		return 0, false
 	}
 	status, err := group.runtime.Status()
-	if err != nil || status.MemberID != group.memberID ||
-		status.LeaderID != group.memberID || status.RaftState != raft.StateLeader ||
-		status.Term != group.trackedLeaderTerm {
+	if err != nil || !host.trackedLeaderAt(group, status, group.trackedLeaderTerm) {
 		host.finishTrackedGroup(group, ProposalGroupLeadershipLost)
 		return 0, false
 	}
@@ -298,13 +294,10 @@ func (host *Host) preflightTrackedProposal(group *groupState) (uint64, error) {
 		}
 		return 0, err
 	}
-	if group.trackedLeaderTerm != 0 &&
-		(status.MemberID != group.memberID || status.LeaderID != group.memberID ||
-			status.RaftState != raft.StateLeader || status.Term != group.trackedLeaderTerm) {
+	if group.trackedLeaderTerm != 0 && !host.trackedLeaderAt(group, status, group.trackedLeaderTerm) {
 		host.finishTrackedGroup(group, ProposalGroupLeadershipLost)
 	}
-	if status.MemberID != group.memberID || status.LeaderID != group.memberID ||
-		status.RaftState != raft.StateLeader || status.Term == 0 {
+	if status.Term == 0 || !host.trackedLeaderAt(group, status, status.Term) {
 		return 0, raftmodel.ErrNotLeader
 	}
 	return status.Term, nil
@@ -332,29 +325,8 @@ func (host *Host) purgeGroup(group *groupState) {
 	group.items = 0
 	group.bytes = 0
 	group.runnable = false
-	group.idleTicks = 0
-	group.idleReadIndexPending = 0
-	group.idleReadIndexTerm = 0
-	group.idleReadIndexLeader = 0
-	host.removeFromActive(group)
-	if group.idleQuiescent {
-		clearQuiescenceAgreement(group)
-		group.idleQuiescent = false
-		if host.quiescentGroups > 0 {
-			host.quiescentGroups--
-		}
-	}
-}
-
-func (host *Host) runInputWithPreflight(
-	group *groupState,
-	verifiedLeaderTerm uint64,
-	leaderVerified bool,
-) (result Progress, consumed bool, resultErr error) {
-	return host.runInputBoundedWithPreflight(
-		group, raftmodel.MaxProposalBatchEntries, raftmodel.MaxProposalBatchBytes, false,
-		verifiedLeaderTerm, leaderVerified,
-	)
+	resetGroupIdleMetrics(group)
+	host.leaveActiveAndQuiescence(group)
 }
 
 func (host *Host) runInputBounded(

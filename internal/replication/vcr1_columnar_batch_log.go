@@ -311,14 +311,14 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 
 	out := dst[:0]
 	// Reserve header.
-	out = growZeroBytes(out, vcrHeaderLen)
+	out = extendZeroed(out, vcrHeaderLen)
 
 	// 1. Op section: 2 bits/row LSB-first.
 	opOff := uint32(len(out))
 	opBytes := (n*2 + 7) >> 3
 	if opBytes > 0 {
 		start := len(out)
-		out = growZeroBytes(out, opBytes)
+		out = extendZeroed(out, opBytes)
 		buf := out[start:]
 		for r := range n {
 			bitPos := r * 2
@@ -338,7 +338,7 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 	schemaOff := uint32(len(out))
 	dirLen := ncols * vcrDirEntryLen
 	if dirLen > 0 {
-		out = growZeroBytes(out, dirLen)
+		out = extendZeroed(out, dirLen)
 	}
 
 	// Prepare per-column metadata scratch.
@@ -364,7 +364,7 @@ func EncodeVCR1Into(dst []byte, batch *VCRBatchView, scratch *VCRScratch) ([]byt
 		scratch.nullOffs[c] = uint32(len(out)) - nullOff
 		if hasNull && maskBytes > 0 {
 			start := len(out)
-			out = growZeroBytes(out, maskBytes)
+			out = extendZeroed(out, maskBytes)
 			copy(out[start:], cv.NullMask[:maskBytes])
 			// Ensure unused tail bits are strictly 0.
 			if rem := uint(n) & 7; rem != 0 {
@@ -472,10 +472,8 @@ func (dst *VCRBatchView) DecodeVCR1(frame []byte, scratch *VCRScratch) error {
 		return fail(ErrVCR1Corrupt)
 	}
 	// Reserved bytes must be zero.
-	for i := 40; i < 56; i++ {
-		if frame[i] != 0 {
-			return fail(ErrVCR1Corrupt)
-		}
+	if !allZero(frame[40:56]) {
+		return fail(ErrVCR1Corrupt)
 	}
 	ncols := binary.LittleEndian.Uint16(frame[6:8])
 	nrows := binary.LittleEndian.Uint32(frame[8:12])
@@ -689,14 +687,4 @@ func (scratch *VCRScratch) fillInt64NullsForEncode(cv *VCRColumnView, n int) []u
 	}
 	scratch.u64Buf = buf
 	return buf
-}
-
-func growZeroBytes(b []byte, n int) []byte {
-	if n <= 0 {
-		return b
-	}
-	oldLen := len(b)
-	b = slices.Grow(b, n)[:oldLen+n]
-	clear(b[oldLen:])
-	return b
 }

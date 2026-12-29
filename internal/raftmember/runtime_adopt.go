@@ -108,19 +108,32 @@ func AdoptNodeRuntime(
 		stable: group, database: database, apply: apply, nodePersistence: persistence,
 		identity: identity,
 	}
-	runtime.node, err = raftmodel.NewPipelinedNodeWithOptions(
-		identity.MemberID, incarnation, group, apply,
-		raftmodel.NodeOptions{ElectionGate: runtime.authorityElectionGate},
-	)
+	return runtime.finishAdoption(incarnation, true)
+}
+
+func (runtime *Runtime) finishAdoption(incarnation uint64, pipelined bool) (*Runtime, error) {
+	var err error
+	opts := raftmodel.NodeOptions{ElectionGate: runtime.authorityElectionGate}
+	if pipelined {
+		runtime.node, err = raftmodel.NewPipelinedNodeWithOptions(
+			runtime.identity.MemberID, incarnation, runtime.stableStore(), runtime.apply, opts,
+		)
+	} else {
+		runtime.node, err = raftmodel.NewNodeWithOptions(
+			runtime.identity.MemberID, incarnation, runtime.stableStore(), runtime.apply, opts,
+		)
+	}
 	if err != nil {
 		return runtime.abortAdoption(fmt.Errorf("raftmember: construct node: %w", err))
 	}
 	if err = runtime.node.BindMembershipTransitionContext(); err != nil {
 		return runtime.abortAdoption(fmt.Errorf("raftmember: bind membership transition context: %w", err))
 	}
-	runtime.pipelined, err = newPipelinedRuntime(runtime)
-	if err != nil {
-		return runtime.abortAdoption(fmt.Errorf("raftmember: construct node append lane: %w", err))
+	if pipelined {
+		runtime.pipelined, err = newPipelinedRuntime(runtime)
+		if err != nil {
+			return runtime.abortAdoption(fmt.Errorf("raftmember: construct append lane: %w", err))
+		}
 	}
 	runtime.reportRaftMemory()
 	return runtime, nil
@@ -267,31 +280,7 @@ func adoptRuntime(
 		return runtime.abortAdoption(fmt.Errorf("raftmember: begin incarnation: %w", err))
 	}
 	runtime.identity.NodeIncarnation = incarnation
-	if pipelined {
-		runtime.node, err = raftmodel.NewPipelinedNodeWithOptions(
-			sealed.MemberID, incarnation, wal, apply,
-			raftmodel.NodeOptions{ElectionGate: runtime.authorityElectionGate},
-		)
-	} else {
-		runtime.node, err = raftmodel.NewNodeWithOptions(
-			sealed.MemberID, incarnation, wal, apply,
-			raftmodel.NodeOptions{ElectionGate: runtime.authorityElectionGate},
-		)
-	}
-	if err != nil {
-		return runtime.abortAdoption(fmt.Errorf("raftmember: construct node: %w", err))
-	}
-	if err = runtime.node.BindMembershipTransitionContext(); err != nil {
-		return runtime.abortAdoption(fmt.Errorf("raftmember: bind membership transition context: %w", err))
-	}
-	if pipelined {
-		runtime.pipelined, err = newPipelinedRuntime(runtime)
-		if err != nil {
-			return runtime.abortAdoption(fmt.Errorf("raftmember: construct append lane: %w", err))
-		}
-	}
-	runtime.reportRaftMemory()
-	return runtime, nil
+	return runtime.finishAdoption(incarnation, pipelined)
 }
 
 func (runtime *Runtime) abortAdoption(setupErr error) (*Runtime, error) {

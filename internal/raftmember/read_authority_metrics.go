@@ -204,6 +204,12 @@ func (state *runtimeAuthority) observeQuarantineExpired() {
 	state.gate.QuarantineExpiredAvailable = true
 }
 
+func (runtime *Runtime) authorityHandlesUsable() bool {
+	return !runtime.state.isStoppingOrClosed() && runtime.node != nil &&
+		runtime.stableStore() != nil && runtime.apply != nil && runtime.database != nil &&
+		runtime.failure == nil && runtime.node.Phase() != raftmodel.PhaseFailed
+}
+
 // ReadAuthorityEvidence returns the detached per-group authority proof used by
 // diagnostics. It takes one fresh checked-clock sample to classify the current
 // holder and promise state, but never enters a round, clears an expired round,
@@ -218,9 +224,7 @@ func (runtime *Runtime) ReadAuthorityEvidence() ReadAuthorityEvidence {
 	result.Identity = runtime.Identity()
 	state := runtime.authority
 	if state == nil {
-		if runtime.state.isStoppingOrClosed() || runtime.node == nil || runtime.stableStore() == nil ||
-			runtime.apply == nil || runtime.database == nil || runtime.failure != nil ||
-			runtime.node.Phase() == raftmodel.PhaseFailed {
+		if !runtime.authorityHandlesUsable() {
 			result.Status = ReadAuthorityEvidenceUnavailable
 			return result
 		}
@@ -258,9 +262,7 @@ func (runtime *Runtime) ReadAuthorityEvidence() ReadAuthorityEvidence {
 				(result.Promise.QuarantineUntil != 0 && now < result.Promise.QuarantineUntil)
 		}
 	}
-	servingUsable := !runtime.state.isStoppingOrClosed() && runtime.node != nil &&
-		runtime.stableStore() != nil && runtime.apply != nil && runtime.database != nil &&
-		runtime.failure == nil && runtime.node.Phase() != raftmodel.PhaseFailed
+	servingUsable := runtime.authorityHandlesUsable()
 	var observation raftauthority.AuthorityObservation
 	if servingUsable {
 		var observationErr error
@@ -356,30 +358,7 @@ func (runtime *Runtime) ReadAuthoritySnapshot() (ReadAuthoritySnapshot, bool) {
 	if nowErr != nil {
 		return ReadAuthoritySnapshot{}, false
 	}
-	var primary, second raftauthority.AuthorityToken
-	var hasPrimary, hasSecond bool
-	renewalExpired := false
-	if state.renewal != nil {
-		if state.renewal.ExpiredAt(now) {
-			renewalExpired = true
-		} else if state.renewal.HasQuorum() {
-			if candidate, tokenErr := state.renewal.TokenAt(now, observation); tokenErr == nil {
-				primary = candidate
-				hasPrimary = true
-			}
-		}
-	}
-	if state.round != nil && !state.round.ExpiredAt(now) {
-		if candidate, tokenErr := state.round.TokenAt(now, observation); tokenErr == nil {
-			if !hasPrimary {
-				primary = candidate
-				hasPrimary = true
-			} else if candidate != primary {
-				second = candidate
-				hasSecond = true
-			}
-		}
-	}
+	primary, second, hasPrimary, hasSecond, renewalExpired := state.selectTokenAt(now, observation)
 	if !hasPrimary {
 		return ReadAuthoritySnapshot{}, false
 	}

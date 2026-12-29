@@ -194,42 +194,7 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	if command.Kind == CommandSplitCaptureRetire {
 		cursor += copy(frame[cursor:], command.SplitCaptureRetire)
 	}
-	for batchIndex := range command.Batches {
-		batch := &command.Batches[batchIndex]
-		headerAt := -1
-		if len(command.Batches) > 1 {
-			headerAt = cursor
-			appendU16(frame, cursor, uint16(batch.Relation))
-			appendU16(frame, cursor+2, uint16(len(batch.Mutations)))
-			cursor += relationBatchHeaderBytes
-		}
-		for mutationIndex := range batch.Mutations {
-			mutation := &batch.Mutations[mutationIndex]
-			valueBytes := mutationWireValueBytes(*mutation)
-			frame[cursor] = byte(mutation.Kind)
-			frame[cursor+1] = mutationFlags(*mutation)
-			appendU16(frame, cursor+2, uint16(len(mutation.Key)))
-			appendU32(frame, cursor+4, uint32(valueBytes))
-			cursor += mutationHeaderBytes
-			cursor += copy(frame[cursor:], mutation.Key)
-			if mutation.Kind.carriesCompare() {
-				appendU64(frame, cursor, mutation.ExpectedValueLength)
-				copy(frame[cursor+8:cursor+mutationDigestCompareBytes], mutation.ExpectedValueDigest[:])
-				cursor += mutationDigestCompareBytes
-			}
-			if !mutation.Kind.compareOnly() {
-				cursor += copy(frame[cursor:], mutation.Value)
-			}
-			if mutation.Times != nil {
-				cursor += copy(frame[cursor:], mutation.Times[:])
-			}
-		}
-		if headerAt >= 0 {
-			appendU32(
-				frame, headerAt+4, uint32(cursor-headerAt-relationBatchHeaderBytes),
-			)
-		}
-	}
+	cursor += appendRelationBatches(frame[cursor:], command.Batches)
 	if cursor != total-envelopeChecksumBytes {
 		panic("replication: measured command size diverged during encode")
 	}
@@ -332,37 +297,43 @@ func commandOverlapsAppendRegion(dst []byte, total int, command Command) bool {
 	return false
 }
 
-func commandWireKind(kind CommandKind) uint8 {
-	switch kind {
-	case CommandMutationBatch:
-		return commandWireMutationBatch
-	case CommandSessionRetire:
-		return commandWireSessionRetire
-	case CommandSessionRelease:
-		return commandWireSessionRelease
-	case CommandSessionOpen:
-		return commandWireSessionOpen
-	case CommandSessionRenew:
-		return commandWireSessionRenew
-	case CommandSessionRevoke:
-		return commandWireSessionRevoke
-	case CommandTransaction:
-		return commandWireTransaction
-	case CommandRequestLedger:
-		return commandWireRequestLedger
-	case CommandRouteGate:
-		return commandWireRouteGate
-	case CommandExecutionPin:
-		return commandWireExecutionPin
-	case CommandRetainedPrune:
-		return commandWireRetainedPrune
-	case CommandSplitCaptureActivate:
-		return commandWireSplitCaptureActivate
-	case CommandSplitCaptureRetire:
-		return commandWireSplitCaptureRetire
-	default:
-		panic("replication: validated command kind has no wire encoding")
+func appendRelationBatches(frame []byte, batches []RelationMutationBatch) int {
+	cursor := 0
+	multi := len(batches) > 1
+	for batchIndex := range batches {
+		batch := &batches[batchIndex]
+		headerAt := cursor
+		if multi {
+			appendU16(frame, cursor, uint16(batch.Relation))
+			appendU16(frame, cursor+2, uint16(len(batch.Mutations)))
+			cursor += relationBatchHeaderBytes
+		}
+		payloadAt := cursor
+		for mutationIndex := range batch.Mutations {
+			mutation := &batch.Mutations[mutationIndex]
+			frame[cursor] = byte(mutation.Kind)
+			frame[cursor+1] = mutationFlags(*mutation)
+			appendU16(frame, cursor+2, uint16(len(mutation.Key)))
+			appendU32(frame, cursor+4, uint32(mutationWireValueBytes(*mutation)))
+			cursor += mutationHeaderBytes
+			cursor += copy(frame[cursor:], mutation.Key)
+			if mutation.Kind.carriesCompare() {
+				appendU64(frame, cursor, mutation.ExpectedValueLength)
+				copy(frame[cursor+8:cursor+mutationDigestCompareBytes], mutation.ExpectedValueDigest[:])
+				cursor += mutationDigestCompareBytes
+			}
+			if !mutation.Kind.compareOnly() {
+				cursor += copy(frame[cursor:], mutation.Value)
+			}
+			if mutation.Times != nil {
+				cursor += copy(frame[cursor:], mutation.Times[:])
+			}
+		}
+		if multi {
+			appendU32(frame, headerAt+4, uint32(cursor-payloadAt))
+		}
 	}
+	return cursor
 }
 
 func measureCommand(command Command) (int, error) {
@@ -370,6 +341,36 @@ func measureCommand(command Command) (int, error) {
 		return 0, err
 	}
 	return measureValidatedCommand(command, len(command.Transaction))
+}
+
+func measureRelationBatches(batches []RelationMutationBatch, total uint64) (uint64, uint32, error) {
+	var mutations uint32
+	if len(batches) > 1 {
+		var ok bool
+		total, ok = checkedAdd(total, uint64(len(batches)*relationBatchHeaderBytes), MaxCommandBytes)
+		if !ok {
+			return 0, 0, ErrEnvelopeTooLarge
+		}
+	}
+	for batchIndex := range batches {
+		batch := &batches[batchIndex]
+		for mutationIndex := range batch.Mutations {
+			mutation := &batch.Mutations[mutationIndex]
+			if err := validateMutation(*mutation); err != nil {
+				return 0, 0, err
+			}
+			var ok bool
+			total, ok = checkedAdd(total, uint64(mutationHeaderBytes+len(mutation.Key)+mutationWireValueBytes(*mutation)), MaxCommandBytes)
+			if !ok {
+				return 0, 0, ErrEnvelopeTooLarge
+			}
+		}
+		if len(batch.Mutations) > MaxMutations-int(mutations) {
+			return 0, 0, ErrEnvelopeTooLarge
+		}
+		mutations += uint32(len(batch.Mutations))
+	}
+	return total, mutations, nil
 }
 
 func measureValidatedCommand(command Command, transactionBytes int) (int, error) {
@@ -415,34 +416,9 @@ func measureValidatedCommand(command Command, transactionBytes int) (int, error)
 			return 0, ErrEnvelopeTooLarge
 		}
 	}
-	if len(command.Batches) > 1 {
-		var ok bool
-		total, ok = checkedAdd(
-			total, uint64(len(command.Batches)*relationBatchHeaderBytes), MaxCommandBytes,
-		)
-		if !ok {
-			return 0, ErrEnvelopeTooLarge
-		}
-	}
-	for batchIndex := range command.Batches {
-		batch := &command.Batches[batchIndex]
-		for mutationIndex := range batch.Mutations {
-			mutation := &batch.Mutations[mutationIndex]
-			if err := validateMutation(*mutation); err != nil {
-				return 0, err
-			}
-			var ok bool
-			total, ok = checkedAdd(total, mutationHeaderBytes, MaxCommandBytes)
-			if ok {
-				total, ok = checkedAdd(total, uint64(len(mutation.Key)), MaxCommandBytes)
-			}
-			if ok {
-				total, ok = checkedAdd(total, uint64(mutationWireValueBytes(*mutation)), MaxCommandBytes)
-			}
-			if !ok {
-				return 0, ErrEnvelopeTooLarge
-			}
-		}
+	total, _, err := measureRelationBatches(command.Batches, total)
+	if err != nil {
+		return 0, err
 	}
 	return int(total), nil
 }

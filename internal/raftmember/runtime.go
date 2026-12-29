@@ -358,27 +358,17 @@ func (runtime *Runtime) stableStore() runtimeStableStore {
 	return runtime.wal
 }
 
-func (runtime *Runtime) checkUsable() error {
-	if runtime == nil || runtime.state.isStoppingOrClosed() || runtime.node == nil ||
-		runtime.stableStore() == nil || runtime.apply == nil || runtime.database == nil {
-		return ErrRuntimeClosed
-	}
-	if runtime.failure != nil {
-		return runtime.failure
-	}
-	if runtime.node.Phase() == raftmodel.PhaseFailed {
-		return runtime.fail(runtime.node.Failure())
-	}
-	return nil
-}
+func (runtime *Runtime) checkUsable() error { return runtime.checkNodeUsable(true) }
 
 // checkLeaderTransferUsable is the narrower lifecycle fence used by
 // pre-admission cancellation. Cancellation only releases the in-memory guard;
 // it does not inspect or mutate SQL state, so it remains valid while a Runtime
 // is temporarily quiesced for a schema-generation swap.
-func (runtime *Runtime) checkLeaderTransferUsable() error {
+func (runtime *Runtime) checkLeaderTransferUsable() error { return runtime.checkNodeUsable(false) }
+
+func (runtime *Runtime) checkNodeUsable(requireSQL bool) error {
 	if runtime == nil || runtime.state.isStoppingOrClosed() || runtime.node == nil ||
-		runtime.stableStore() == nil {
+		runtime.stableStore() == nil || (requireSQL && (runtime.apply == nil || runtime.database == nil)) {
 		return ErrRuntimeClosed
 	}
 	if runtime.failure != nil {
@@ -424,8 +414,7 @@ func (runtime *Runtime) QuiesceSQLGeneration() error {
 			}
 			resume.Key.Wrapped = append([]byte(nil), driver.key.Wrapped...)
 			runtime.schemaWALResume = resume
-			clear(driver.key.Material[:])
-			clear(driver.key.Wrapped)
+			clearWALKey(&driver.key)
 			runtime.walGeneration = nil
 		}
 		// A node checkpoint can still retain the old apply handle after Raft
@@ -502,20 +491,23 @@ func (runtime *Runtime) InstallSQLGeneration(
 	runtime.state = runtimeActive
 	if runtime.schemaWALResume != nil {
 		runtime.walGeneration = newWALGenerationDriver(*runtime.schemaWALResume)
-		clear(runtime.schemaWALResume.Key.Material[:])
-		clear(runtime.schemaWALResume.Key.Wrapped)
+		clearWALKey(&runtime.schemaWALResume.Key)
 		runtime.schemaWALResume = nil
 	}
 	return nil
+}
+
+func (runtime *Runtime) clearProposalBatch() {
+	runtime.proposalBatchEntries = 0
+	runtime.proposalBatchBytes = 0
+	runtime.releaseProposalMemory()
 }
 
 func (runtime *Runtime) fail(cause error) error {
 	if cause == nil {
 		cause = errors.New("unknown terminal failure")
 	}
-	runtime.proposalBatchEntries = 0
-	runtime.proposalBatchBytes = 0
-	runtime.releaseProposalMemory()
+	runtime.clearProposalBatch()
 	if runtime.failure == nil {
 		runtime.failure = errors.Join(ErrRuntimeFailed, cause)
 	}
@@ -606,19 +598,26 @@ func (runtime *Runtime) BindEntryClock(clock *hlc.Clock) {
 	runtime.node.BindEntryClock(clock)
 }
 
-// Status returns detached local Raft status without allocating the leader's
-// complete progress map.
-func (runtime *Runtime) Status() (RuntimeStatus, error) {
+func (runtime *Runtime) scalarStatus(readOnly bool) (RuntimeStatus, bool, error) {
 	if err := runtime.checkUsable(); err != nil {
-		return RuntimeStatus{}, err
+		return RuntimeStatus{}, readOnly, err
 	}
-	runtime.refreshLeaderTransfer()
+	if readOnly {
+		if runtime.leaderTransfer != nil {
+			return RuntimeStatus{}, false, nil
+		}
+	} else {
+		runtime.refreshLeaderTransfer()
+	}
 	memberID, status := runtime.node.ScalarStatus()
 	publishedApplied := runtime.node.PublishedApplied()
 	checkpointApplied := runtime.checkpointAppliedForStatus()
 	if status.Applied > publishedApplied || publishedApplied > status.Commit ||
 		checkpointApplied > publishedApplied {
-		return RuntimeStatus{}, runtime.fail(fmt.Errorf(
+		if readOnly {
+			return RuntimeStatus{}, false, nil
+		}
+		return RuntimeStatus{}, false, runtime.fail(fmt.Errorf(
 			"runtime status cuts are inconsistent: raw applied %d, published %d, checkpoint %d, commit %d",
 			status.Applied, publishedApplied, checkpointApplied, status.Commit,
 		))
@@ -629,33 +628,21 @@ func (runtime *Runtime) Status() (RuntimeStatus, error) {
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
 		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),
-	}, nil
+	}, true, nil
+}
+
+// Status returns detached local Raft status without allocating the leader's
+// complete progress map.
+func (runtime *Runtime) Status() (RuntimeStatus, error) {
+	status, _, err := runtime.scalarStatus(false)
+	return status, err
 }
 
 // StatusReadOnly returns the same detached status as Status without mutating
 // Runtime state. ok is false when a leader transfer guard is present and must
 // be refreshed under the exclusive owner lock.
 func (runtime *Runtime) StatusReadOnly() (RuntimeStatus, bool, error) {
-	if err := runtime.checkUsable(); err != nil {
-		return RuntimeStatus{}, true, err
-	}
-	if runtime.leaderTransfer != nil {
-		return RuntimeStatus{}, false, nil
-	}
-	memberID, status := runtime.node.ScalarStatus()
-	publishedApplied := runtime.node.PublishedApplied()
-	checkpointApplied := runtime.checkpointAppliedForStatus()
-	if status.Applied > publishedApplied || publishedApplied > status.Commit ||
-		checkpointApplied > publishedApplied {
-		return RuntimeStatus{}, false, nil
-	}
-	return RuntimeStatus{
-		MemberID: memberID, LeaderID: status.Lead, Term: status.Term,
-		Commit: status.Commit, Applied: publishedApplied,
-		CheckpointApplied: checkpointApplied,
-		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
-		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),
-	}, true, nil
+	return runtime.scalarStatus(true)
 }
 
 // CommitMetrics returns the cumulative core-authority counters. Runtime and
@@ -750,33 +737,25 @@ func (runtime *Runtime) Close() error {
 	}
 	if runtime.walGeneration != nil {
 		runtime.stopWALGeneration()
-		clear(runtime.walGeneration.key.Material[:])
-		clear(runtime.walGeneration.key.Wrapped)
+		clearWALKey(&runtime.walGeneration.key)
 		runtime.walGeneration = nil
 	}
 	if runtime.schemaWALResume != nil {
-		clear(runtime.schemaWALResume.Key.Material[:])
-		clear(runtime.schemaWALResume.Key.Wrapped)
+		clearWALKey(&runtime.schemaWALResume.Key)
 		runtime.schemaWALResume = nil
 	}
 	runtime.node = nil
 	var closeErr error
 	if runtime.apply != nil {
-		if err := runtime.apply.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
-		}
+		closeErr = errors.Join(closeErr, runtime.apply.Close())
 		runtime.apply = nil
 	}
 	if runtime.database != nil {
-		if err := runtime.database.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
-		}
+		closeErr = errors.Join(closeErr, runtime.database.Close())
 		runtime.database = nil
 	}
 	if runtime.wal != nil {
-		if err := runtime.wal.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
-		}
+		closeErr = errors.Join(closeErr, runtime.wal.Close())
 		runtime.wal = nil
 	}
 	runtime.stable = nil

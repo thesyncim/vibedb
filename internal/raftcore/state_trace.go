@@ -254,11 +254,10 @@ func (r *raft) traceConfChangeEvent(cfg tracker.Config) {
 	r.traceEvent(rsmApplyConfChange, nil, cc)
 }
 
-func (r *raft) traceSendMessage(m *raftpb.Message) {
+func (r *raft) traceMessageEvent(m *raftpb.Message, receive bool) {
 	if r.traceLogger == nil {
 		return
 	}
-
 	var evt stateMachineEventType
 	switch m.GetType() {
 	case raftpb.MsgApp, raftpb.MsgHeartbeat, raftpb.MsgSnap:
@@ -272,29 +271,12 @@ func (r *raft) traceSendMessage(m *raftpb.Message) {
 	default:
 		return
 	}
-
+	if receive {
+		evt++                        // rsmReceive* immediately follows its rsmSend* counterpart.
+		time.Sleep(time.Millisecond) // sleep 1ms to reduce time shift impact accross node
+	}
 	r.traceEvent(evt, m, nil)
 }
 
-func (r *raft) traceReceiveMessage(m *raftpb.Message) {
-	if r.traceLogger == nil {
-		return
-	}
-
-	var evt stateMachineEventType
-	switch m.GetType() {
-	case raftpb.MsgApp, raftpb.MsgHeartbeat, raftpb.MsgSnap:
-		evt = rsmReceiveAppendEntriesRequest
-	case raftpb.MsgAppResp, raftpb.MsgHeartbeatResp:
-		evt = rsmReceiveAppendEntriesResponse
-	case raftpb.MsgVote:
-		evt = rsmReceiveRequestVoteRequest
-	case raftpb.MsgVoteResp:
-		evt = rsmReceiveRequestVoteResponse
-	default:
-		return
-	}
-
-	time.Sleep(time.Millisecond) // sleep 1ms to reduce time shift impact accross node
-	r.traceEvent(evt, m, nil)
-}
+func (r *raft) traceSendMessage(m *raftpb.Message)    { r.traceMessageEvent(m, false) }
+func (r *raft) traceReceiveMessage(m *raftpb.Message) { r.traceMessageEvent(m, true) }

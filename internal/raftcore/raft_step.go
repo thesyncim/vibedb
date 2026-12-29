@@ -617,6 +617,32 @@ func (r *raft) stepLeader(m *pb.Message) error {
 	return nil
 }
 
+func (r *raft) forwardToLeader(m *pb.Message, label string) {
+	if r.lead == None {
+		r.logger.Infof("%x no leader at term %d; dropping %s", r.id, r.Term, label)
+		return
+	}
+	m.To = new(r.lead)
+	r.send(m)
+}
+
+func (r *raft) adoptLeaderMessage(m *pb.Message, becomeFollower bool) {
+	if becomeFollower {
+		r.becomeFollower(m.GetTerm(), m.GetFrom()) // always m.Term == r.Term
+	} else {
+		r.electionElapsed = 0
+		r.lead = m.GetFrom()
+	}
+	switch m.GetType() {
+	case pb.MsgApp:
+		r.handleAppendEntries(m)
+	case pb.MsgHeartbeat:
+		r.handleHeartbeat(m)
+	case pb.MsgSnap:
+		r.handleSnapshot(m)
+	}
+}
+
 // stepCandidate is shared by StateCandidate and StatePreCandidate; the difference is
 // whether they respond to MsgVoteResp or MsgPreVoteResp.
 func (r *raft) stepCandidate(m *pb.Message) error {
@@ -633,15 +659,8 @@ func (r *raft) stepCandidate(m *pb.Message) error {
 	case pb.MsgProp:
 		r.logger.Infof("%x no leader at term %d; dropping proposal", r.id, r.Term)
 		return ErrProposalDropped
-	case pb.MsgApp:
-		r.becomeFollower(m.GetTerm(), m.GetFrom()) // always m.Term == r.Term
-		r.handleAppendEntries(m)
-	case pb.MsgHeartbeat:
-		r.becomeFollower(m.GetTerm(), m.GetFrom()) // always m.Term == r.Term
-		r.handleHeartbeat(m)
-	case pb.MsgSnap:
-		r.becomeFollower(m.GetTerm(), m.GetFrom()) // always m.Term == r.Term
-		r.handleSnapshot(m)
+	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgSnap:
+		r.adoptLeaderMessage(m, true)
 	case myVoteRespType:
 		gr, rj, res := r.poll(m.GetFrom(), m.GetType(), !m.GetReject())
 		r.logger.Infof("%x has received %d %s votes and %d vote rejections", r.id, gr, m.GetType(), rj)
@@ -676,25 +695,10 @@ func (r *raft) stepFollower(m *pb.Message) error {
 		}
 		m.To = new(r.lead)
 		r.send(m)
-	case pb.MsgApp:
-		r.electionElapsed = 0
-		r.lead = m.GetFrom()
-		r.handleAppendEntries(m)
-	case pb.MsgHeartbeat:
-		r.electionElapsed = 0
-		r.lead = m.GetFrom()
-		r.handleHeartbeat(m)
-	case pb.MsgSnap:
-		r.electionElapsed = 0
-		r.lead = m.GetFrom()
-		r.handleSnapshot(m)
+	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgSnap:
+		r.adoptLeaderMessage(m, false)
 	case pb.MsgTransferLeader:
-		if r.lead == None {
-			r.logger.Infof("%x no leader at term %d; dropping leader transfer msg", r.id, r.Term)
-			return nil
-		}
-		m.To = new(r.lead)
-		r.send(m)
+		r.forwardToLeader(m, "leader transfer msg")
 	case pb.MsgForgetLeader:
 		if r.readOnly.option == ReadOnlyLeaseBased {
 			r.logger.Error("ignoring MsgForgetLeader due to ReadOnlyLeaseBased")
@@ -711,12 +715,7 @@ func (r *raft) stepFollower(m *pb.Message) error {
 		// extra round trip.
 		r.hup(campaignTransfer)
 	case pb.MsgReadIndex:
-		if r.lead == None {
-			r.logger.Infof("%x no leader at term %d; dropping index reading msg", r.id, r.Term)
-			return nil
-		}
-		m.To = new(r.lead)
-		r.send(m)
+		r.forwardToLeader(m, "index reading msg")
 	case pb.MsgReadIndexResp:
 		if len(m.GetEntries()) != 1 {
 			r.logger.Errorf("%x invalid format of MsgReadIndexResp from %x, entries count: %d", r.id, m.GetFrom(), len(m.GetEntries()))

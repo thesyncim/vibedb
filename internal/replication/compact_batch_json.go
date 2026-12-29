@@ -178,12 +178,16 @@ func parseCanonicalIntSlow(b []byte) (int64, bool) {
 }
 
 func appendSignedInt(dst []byte, v int64) []byte {
-	var buf [24]byte
 	neg := v < 0
 	u := uint64(v)
 	if neg {
 		u = 0 - u
 	}
+	return appendUintDecimal(dst, u, 0, neg)
+}
+
+func appendUintDecimal(dst []byte, u uint64, padWidth uint8, neg bool) []byte {
+	var buf [24]byte
 	pos := len(buf)
 	if u == 0 {
 		pos--
@@ -194,6 +198,10 @@ func appendSignedInt(dst []byte, v int64) []byte {
 			buf[pos] = byte('0' + u%10)
 			u /= 10
 		}
+	}
+	for len(buf)-pos < int(padWidth) {
+		pos--
+		buf[pos] = '0'
 	}
 	if neg {
 		pos--

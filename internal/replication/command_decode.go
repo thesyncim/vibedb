@@ -1,10 +1,8 @@
 package replication
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
@@ -17,29 +15,17 @@ import (
 // OpenCommand validates one exact command envelope and returns a borrowed
 // view. It performs no allocation on valid input.
 func OpenCommand(src []byte) (CommandView, error) {
-	if len(src) < commandHeaderBytes+envelopeChecksumBytes {
-		return CommandView{}, corrupt("short command")
-	}
-	if len(src) > MaxCommandBytes {
-		return CommandView{}, ErrEnvelopeTooLarge
-	}
-	if !bytes.Equal(src[:8], commandMagic[:]) {
-		return CommandView{}, corrupt("command magic")
-	}
-	sentinel := binary.LittleEndian.Uint16(src[8:10])
-	if sentinel != commandCodecSentinel {
-		return CommandView{}, unsupportedCommandSentinel(sentinel)
-	}
-	if binary.LittleEndian.Uint16(src[12:14]) != commandHeaderBytes {
-		return CommandView{}, corrupt("command header size")
+	if err := openEnvelopeHeader(src, "command", commandMagic, commandHeaderBytes, MaxCommandBytes, func(sentinel uint16) error {
+		if sentinel != commandCodecSentinel {
+			return unsupportedCommandSentinel(sentinel)
+		}
+		return nil
+	}); err != nil {
+		return CommandView{}, err
 	}
 	total := binary.LittleEndian.Uint32(src[16:20])
 	bodyBytes := binary.LittleEndian.Uint32(src[20:24])
-	if uint64(total) != uint64(len(src)) ||
-		uint64(bodyBytes)+commandHeaderBytes+envelopeChecksumBytes != uint64(total) {
-		return CommandView{}, corrupt("command total or body length")
-	}
-	if err := verifyEnvelopeChecksum(src); err != nil {
+	if err := verifyEnvelopeLengths(src, commandHeaderBytes, total, bodyBytes, "command"); err != nil {
 		return CommandView{}, err
 	}
 	kind, ok := openCommandKind(src[10])
@@ -56,45 +42,39 @@ func OpenCommand(src []byte) (CommandView, error) {
 	count := binary.LittleEndian.Uint32(src[24:28])
 	relationCount := binary.LittleEndian.Uint16(src[28:30])
 	inlineRelationID := RelationID(binary.LittleEndian.Uint16(src[30:32]))
+	emptyRelations := count == 0 && relationCount == 0 && inlineRelationID == 0
+	validNonEmptyRelations := count != 0 && uint64(count) <= MaxMutations &&
+		relationCount != 0 && relationCount <= MaxRelationBatches &&
+		(relationCount == 1) == (inlineRelationID != 0) &&
+		inlineRelationID <= MaxRelationID
 	switch kind {
 	case CommandMutationBatch, CommandRetainedPrune:
-		if count == 0 || uint64(count) > MaxMutations || relationCount == 0 ||
-			relationCount > MaxRelationBatches ||
-			(relationCount == 1) != (inlineRelationID != 0) ||
-			inlineRelationID > MaxRelationID {
+		if !validNonEmptyRelations {
 			return CommandView{}, semantic("mutation or relation batch count")
 		}
 	case CommandSessionRetire, CommandSessionRelease, CommandSessionOpen,
 		CommandSessionRenew, CommandSessionRevoke:
-		if count != 0 || relationCount != 0 || inlineRelationID != 0 {
+		if !emptyRelations {
 			return CommandView{}, semantic("session lifecycle command carries relation batches")
 		}
 	case CommandTransaction:
-		if count == 0 && relationCount == 0 && inlineRelationID == 0 {
-			break
-		}
-		if count == 0 || relationCount == 0 || uint64(count) > MaxMutations ||
-			relationCount > MaxRelationBatches ||
-			(relationCount == 1) != (inlineRelationID != 0) ||
-			inlineRelationID > MaxRelationID {
+		if !emptyRelations && !validNonEmptyRelations {
 			return CommandView{}, semantic("transaction mutation or relation batch count")
 		}
 	case CommandRequestLedger:
-		if count != 0 || relationCount != 0 || inlineRelationID != 0 {
+		if !emptyRelations {
 			return CommandView{}, semantic("request ledger command carries relation batches")
 		}
 	case CommandRouteGate:
-		if count != 0 || relationCount != 0 ||
-			inlineRelationID != 0 {
+		if !emptyRelations {
 			return CommandView{}, semantic("route-gate command header")
 		}
 	case CommandExecutionPin:
-		if !IsExecutionPinAuthority(authorityClass) || count != 0 || relationCount != 0 ||
-			inlineRelationID != 0 {
+		if !IsExecutionPinAuthority(authorityClass) || !emptyRelations {
 			return CommandView{}, semantic("execution-pin command header")
 		}
 	case CommandSplitCaptureActivate, CommandSplitCaptureRetire:
-		if authorityClass != CommandAuthorityTopology || count != 0 || relationCount != 0 || inlineRelationID != 0 {
+		if authorityClass != CommandAuthorityTopology || !emptyRelations {
 			return CommandView{}, semantic("split capture command header")
 		}
 	}
@@ -120,31 +100,23 @@ func OpenCommand(src []byte) (CommandView, error) {
 	copy(view.RetryHome[:], src[232:240])
 	view.AckThrough = binary.LittleEndian.Uint64(src[248:256])
 
-	tenantLen := int(binary.LittleEndian.Uint16(src[240:242]))
-	distributionLen := int(binary.LittleEndian.Uint16(src[242:244]))
-	shardLen := int(binary.LittleEndian.Uint16(src[244:246]))
-	identityBytes := tenantLen + distributionLen + shardLen
 	bodyEnd := len(src) - envelopeChecksumBytes
-	if tenantLen == 0 || tenantLen > MaxIdentityBytes ||
-		distributionLen == 0 || distributionLen > MaxIdentityBytes ||
-		shardLen == 0 || shardLen > MaxIdentityBytes ||
-		identityBytes < 0 || identityBytes > bodyEnd-commandHeaderBytes {
-		return CommandView{}, semantic("command identity lengths")
+	tenant, distribution, shard, cursor, err := openIdentitySlices(
+		src, commandHeaderBytes, 240, -1,
+		"command identity lengths", "command text identity is not valid UTF-8",
+	)
+	if err != nil {
+		return CommandView{}, err
 	}
-	cursor := commandHeaderBytes
-	end := cursor + tenantLen
-	view.Tenant = src[cursor:end:end]
-	cursor = end
-	end = cursor + distributionLen
-	view.Distribution = src[cursor:end:end]
-	cursor = end
-	end = cursor + shardLen
-	view.Shard = src[cursor:end:end]
-	cursor = end
-	if !utf8.Valid(view.Distribution) || !utf8.Valid(view.Shard) {
-		return CommandView{}, semantic("command text identity is not valid UTF-8")
-	}
-	if err := validateDecodedCommandScalars(view); err != nil {
+	view.Tenant, view.Distribution, view.Shard = tenant, distribution, shard
+	if err := validateCommandScalars(
+		view.kind, view.ClusterID, view.ClusterIncarnation, view.ShardIncarnation,
+		view.GroupID, view.ClientID, view.Fingerprint, true,
+		view.TopologyRecoveryEpoch, view.AllocationGeneration, view.ReplicaSetVersion,
+		view.ActivePolicyGeneration, view.ProtectionEpoch, view.OwnershipEpoch,
+		view.SchemaGeneration, view.RoutingVersion, view.RouteGeneration,
+		view.ClientEpoch, view.ClientSequence, view.AckThrough,
+	); err != nil {
 		return CommandView{}, err
 	}
 	payload := src[cursor:bodyEnd:bodyEnd]
@@ -315,6 +287,14 @@ func OpenCommand(src []byte) (CommandView, error) {
 	return view, nil
 }
 
+func validateCompareIdentity(value []byte) bool {
+	if len(value) < mutationDigestCompareBytes {
+		return false
+	}
+	l := binary.LittleEndian.Uint64(value[:8])
+	return l != 0 && l <= MaxMutationValueBytes && !allZero(value[8:mutationDigestCompareBytes])
+}
+
 func validateMutationBytes(src []byte, count uint32) error {
 	cursor := 0
 	for index := uint32(0); index < count; index++ {
@@ -379,18 +359,13 @@ func validateMutationBytes(src []byte, count uint32) error {
 				return semantic("delete carries value bytes")
 			}
 		case MutationDeleteDigestEqual, MutationCheckDigestEqual:
-			if len(value) != mutationDigestCompareBytes ||
-				binary.LittleEndian.Uint64(value[:8]) == 0 ||
-				binary.LittleEndian.Uint64(value[:8]) > MaxMutationValueBytes ||
-				allZero(value[8:]) {
+			if len(value) != mutationDigestCompareBytes || !validateCompareIdentity(value) {
 				return semantic("delete compare value identity")
 			}
 		case MutationPutDigestEqual:
 			if len(value) <= mutationDigestCompareBytes ||
 				len(value)-mutationDigestCompareBytes > MaxMutationValueBytes ||
-				binary.LittleEndian.Uint64(value[:8]) == 0 ||
-				binary.LittleEndian.Uint64(value[:8]) > MaxMutationValueBytes ||
-				allZero(value[8:mutationDigestCompareBytes]) {
+				!validateCompareIdentity(value) {
 				return semantic("put compare value identity")
 			}
 		default:
@@ -470,6 +445,25 @@ func (d *relationBatchDecoder) next() (relation RelationID, count uint32, payloa
 	return relation, uint32(batchCount), payload, false, nil
 }
 
+func nextValidatedCompactMutation(s *compactBatchCursorScratch) (Mutation, bool, error) {
+	mv, ok, decErr := s.cursor.NextMutationInto(s.key[:0], s.val[:0], &s.times)
+	if decErr != nil {
+		return Mutation{}, false, corrupt("compact RMB1 row")
+	}
+	if !ok {
+		return Mutation{}, false, nil
+	}
+	s.val = mv.Value
+	m := Mutation{
+		Kind: mv.Kind, Key: mv.Key, Value: mv.Value, ReturnDoc: mv.ReturnDoc,
+		Times: mv.Times, ExpectedValueLength: mv.ExpectedValueLength, ExpectedValueDigest: mv.ExpectedValueDigest,
+	}
+	if err := validateMutation(m); err != nil {
+		return Mutation{}, false, err
+	}
+	return m, true, nil
+}
+
 func validateAndDigestCompactRelationBytes(
 	src []byte,
 	totalMutations uint32,
@@ -506,20 +500,12 @@ func validateAndDigestCompactRelationBytes(
 		if writeRelHeader {
 			var rawPayload uint64
 			for {
-				mv, ok, decErr := s.cursor.NextMutationInto(s.key[:0], s.val[:0], &s.times)
+				m, ok, decErr := nextValidatedCompactMutation(s)
 				if decErr != nil {
-					return corrupt("compact RMB1 row")
+					return decErr
 				}
 				if !ok {
 					break
-				}
-				s.val = mv.Value
-				m := Mutation{
-					Kind: mv.Kind, Key: mv.Key, Value: mv.Value, ReturnDoc: mv.ReturnDoc,
-					Times: mv.Times, ExpectedValueLength: mv.ExpectedValueLength, ExpectedValueDigest: mv.ExpectedValueDigest,
-				}
-				if vErr := validateMutation(m); vErr != nil {
-					return vErr
 				}
 				var okAdd bool
 				rawPayload, okAdd = checkedAdd(rawPayload, uint64(mutationHeaderBytes+len(m.Key)+mutationWireValueBytes(m)), MaxCommandBytes)
@@ -537,29 +523,13 @@ func validateAndDigestCompactRelationBytes(
 			}
 		}
 		var seen uint32
-		var canonicalBytes uint64
 		for {
-			mv, ok, decErr := s.cursor.NextMutationInto(s.key[:0], s.val[:0], &s.times)
+			m, ok, decErr := nextValidatedCompactMutation(s)
 			if decErr != nil {
-				return corrupt("compact RMB1 row")
+				return decErr
 			}
 			if !ok {
 				break
-			}
-			s.val = mv.Value
-			m := Mutation{
-				Kind: mv.Kind, Key: mv.Key, Value: mv.Value, ReturnDoc: mv.ReturnDoc,
-				Times: mv.Times, ExpectedValueLength: mv.ExpectedValueLength, ExpectedValueDigest: mv.ExpectedValueDigest,
-			}
-			if !writeRelHeader {
-				if vErr := validateMutation(m); vErr != nil {
-					return vErr
-				}
-				var okAdd bool
-				canonicalBytes, okAdd = checkedAdd(canonicalBytes, uint64(mutationHeaderBytes+len(m.Key)+mutationWireValueBytes(m)), MaxCommandBytes)
-				if !okAdd {
-					return ErrEnvelopeTooLarge
-				}
 			}
 			writeMutationToDigest(s.hash, &s.mutationHeader, &s.compare, m)
 			seen++
@@ -570,28 +540,10 @@ func validateAndDigestCompactRelationBytes(
 		return nil
 	}
 
-	if relationCount == 1 {
-		if err := hashBatch(src, totalMutations, false, inlineRelationID); err != nil {
-			return distributedtxn.Digest{}, err
-		}
-		s.hash.Sum(s.digest[:0])
-		return finishTransactionMutationDigest(s.framing, s.digest), nil
-	}
-	dec, err := newRelationBatchDecoder(src, totalMutations, relationCount, inlineRelationID)
-	if err != nil {
+	if err := walkRelationBytes(src, totalMutations, relationCount, inlineRelationID, func(rel RelationID, count uint32, payload []byte) error {
+		return hashBatch(payload, count, relationCount > 1, rel)
+	}); err != nil {
 		return distributedtxn.Digest{}, err
-	}
-	for {
-		relation, count, payload, done, nextErr := dec.next()
-		if nextErr != nil {
-			return distributedtxn.Digest{}, nextErr
-		}
-		if done {
-			break
-		}
-		if err := hashBatch(payload, count, true, relation); err != nil {
-			return distributedtxn.Digest{}, err
-		}
 	}
 	s.hash.Sum(s.digest[:0])
 	return finishTransactionMutationDigest(s.framing, s.digest), nil
@@ -609,24 +561,12 @@ func validateCompactMutationBytes(src []byte, expectedCount uint32) error {
 	}
 	var seen uint32
 	for {
-		mv, ok, decErr := s.cursor.NextMutationInto(s.key[:0], s.val[:0], &s.times)
+		_, ok, decErr := nextValidatedCompactMutation(s)
 		if decErr != nil {
-			return corrupt("compact RMB1 row")
+			return decErr
 		}
 		if !ok {
 			break
-		}
-		s.val = mv.Value
-		if err := validateMutation(Mutation{
-			Kind:                mv.Kind,
-			Key:                 mv.Key,
-			Value:               mv.Value,
-			ReturnDoc:           mv.ReturnDoc,
-			Times:               mv.Times,
-			ExpectedValueLength: mv.ExpectedValueLength,
-			ExpectedValueDigest: mv.ExpectedValueDigest,
-		}); err != nil {
-			return err
 		}
 		seen++
 	}
@@ -636,62 +576,45 @@ func validateCompactMutationBytes(src []byte, expectedCount uint32) error {
 	return nil
 }
 
-func validateCompactRelationBytes(
+func walkRelationBytes(
 	src []byte,
 	totalMutations uint32,
 	relationCount uint16,
 	inlineRelationID RelationID,
+	fn func(RelationID, uint32, []byte) error,
 ) error {
 	if relationCount == 1 {
 		if inlineRelationID == 0 || inlineRelationID > MaxRelationID {
 			return semantic("inline relation identity")
 		}
-		return validateCompactMutationBytes(src, totalMutations)
+		return fn(inlineRelationID, totalMutations, src)
 	}
 	dec, err := newRelationBatchDecoder(src, totalMutations, relationCount, inlineRelationID)
 	if err != nil {
 		return err
 	}
 	for {
-		_, count, payload, done, nextErr := dec.next()
+		rel, count, payload, done, nextErr := dec.next()
 		if nextErr != nil {
 			return nextErr
 		}
 		if done {
 			return nil
 		}
-		if err := validateCompactMutationBytes(payload, count); err != nil {
+		if err := fn(rel, count, payload); err != nil {
 			return err
 		}
 	}
 }
 
-func validateRelationBytes(
-	src []byte,
-	totalMutations uint32,
-	relationCount uint16,
-	inlineRelationID RelationID,
-) error {
-	if relationCount == 1 {
-		if inlineRelationID == 0 || inlineRelationID > MaxRelationID {
-			return semantic("inline relation identity")
-		}
-		return validateMutationBytes(src, totalMutations)
-	}
-	dec, err := newRelationBatchDecoder(src, totalMutations, relationCount, inlineRelationID)
-	if err != nil {
-		return err
-	}
-	for {
-		_, count, payload, done, nextErr := dec.next()
-		if nextErr != nil {
-			return nextErr
-		}
-		if done {
-			return nil
-		}
-		if err := validateMutationBytes(payload, count); err != nil {
-			return err
-		}
-	}
+func validateCompactRelationBytes(src []byte, totalMutations uint32, relationCount uint16, inlineRelationID RelationID) error {
+	return walkRelationBytes(src, totalMutations, relationCount, inlineRelationID, func(_ RelationID, count uint32, payload []byte) error {
+		return validateCompactMutationBytes(payload, count)
+	})
+}
+
+func validateRelationBytes(src []byte, totalMutations uint32, relationCount uint16, inlineRelationID RelationID) error {
+	return walkRelationBytes(src, totalMutations, relationCount, inlineRelationID, func(_ RelationID, count uint32, payload []byte) error {
+		return validateMutationBytes(payload, count)
+	})
 }

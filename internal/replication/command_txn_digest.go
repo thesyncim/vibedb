@@ -14,16 +14,11 @@ func writeMutationToDigest(
 	cmp *[mutationDigestCompareBytes]byte,
 	mutation Mutation,
 ) {
-	clear(hdr[:])
-	hdr[0] = byte(mutation.Kind)
-	hdr[1] = mutationFlags(mutation)
-	binary.LittleEndian.PutUint16(hdr[2:4], uint16(len(mutation.Key)))
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(mutationWireValueBytes(mutation)))
+	putDigestMutationHeader(hdr, mutation)
 	_, _ = h.Write(hdr[:])
 	_, _ = h.Write(mutation.Key)
 	if mutation.Kind.carriesCompare() {
-		binary.LittleEndian.PutUint64(cmp[:8], mutation.ExpectedValueLength)
-		copy(cmp[8:], mutation.ExpectedValueDigest[:])
+		putDigestCompare(cmp, mutation)
 		_, _ = h.Write(cmp[:])
 	}
 	if !mutation.Kind.compareOnly() {
@@ -34,15 +29,22 @@ func writeMutationToDigest(
 	}
 }
 
-// TransactionMutationDigest returns the domain-separated SHA-256 identity of
-// canonical native relation batches. The fixed framing prefix binds the
-// compact singleton relation ID and the batch/mutation counts, which otherwise
-// live in the outer command header rather than singleton relation bytes.
-func TransactionMutationDigest(
-	batches []RelationMutationBatch,
-) (distributedtxn.Digest, error) {
+func putDigestMutationHeader(hdr *[mutationHeaderBytes]byte, mutation Mutation) {
+	clear(hdr[:])
+	hdr[0] = byte(mutation.Kind)
+	hdr[1] = mutationFlags(mutation)
+	binary.LittleEndian.PutUint16(hdr[2:4], uint16(len(mutation.Key)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(mutationWireValueBytes(mutation)))
+}
+
+func putDigestCompare(cmp *[mutationDigestCompareBytes]byte, mutation Mutation) {
+	binary.LittleEndian.PutUint64(cmp[:8], mutation.ExpectedValueLength)
+	copy(cmp[8:], mutation.ExpectedValueDigest[:])
+}
+
+func prepareDigestFraming(batches []RelationMutationBatch) ([8]byte, error) {
 	if err := validateRelationBatches(batches); err != nil {
-		return distributedtxn.Digest{}, err
+		return [8]byte{}, err
 	}
 	var framing [8]byte
 	binary.LittleEndian.PutUint16(framing[0:2], uint16(len(batches)))
@@ -50,62 +52,78 @@ func TransactionMutationDigest(
 		binary.LittleEndian.PutUint16(framing[2:4], uint16(batches[0].Relation))
 	}
 	binary.LittleEndian.PutUint32(framing[4:8], uint32(commandMutationCount(Command{Batches: batches})))
+	return framing, nil
+}
+
+func validateAndSumDigestBatch(batch *RelationMutationBatch, canonicalBytes uint64, multi bool) (uint64, uint64, error) {
+	payloadBytes := uint64(0)
+	for mutationIndex := range batch.Mutations {
+		mutation := &batch.Mutations[mutationIndex]
+		if err := validateMutation(*mutation); err != nil {
+			return 0, 0, err
+		}
+		var ok bool
+		payloadBytes, ok = checkedAdd(
+			payloadBytes,
+			uint64(mutationHeaderBytes+len(mutation.Key)+mutationWireValueBytes(*mutation)),
+			MaxCommandBytes,
+		)
+		if !ok {
+			return 0, 0, ErrEnvelopeTooLarge
+		}
+	}
+	addBytes := payloadBytes
+	if multi {
+		addBytes += relationBatchHeaderBytes
+	}
+	next, ok := checkedAdd(canonicalBytes, addBytes, MaxCommandBytes)
+	if !ok {
+		return 0, 0, ErrEnvelopeTooLarge
+	}
+	return payloadBytes, next, nil
+}
+
+func putDigestBatchHeader(relHdr *[relationBatchHeaderBytes]byte, batch *RelationMutationBatch, payloadBytes uint64) {
+	clear(relHdr[:])
+	binary.LittleEndian.PutUint16(relHdr[0:2], uint16(batch.Relation))
+	binary.LittleEndian.PutUint16(relHdr[2:4], uint16(len(batch.Mutations)))
+	binary.LittleEndian.PutUint32(relHdr[4:8], uint32(payloadBytes))
+}
+
+// TransactionMutationDigest returns the domain-separated SHA-256 identity of
+// canonical native relation batches. The fixed framing prefix binds the
+// compact singleton relation ID and the batch/mutation counts, which otherwise
+// live in the outer command header rather than singleton relation bytes.
+func TransactionMutationDigest(batches []RelationMutationBatch) (distributedtxn.Digest, error) {
+	framing, err := prepareDigestFraming(batches)
+	if err != nil {
+		return distributedtxn.Digest{}, err
+	}
 	h := sha256.New()
+	multi := len(batches) > 1
 	canonicalBytes := uint64(0)
+	var relHdr [relationBatchHeaderBytes]byte
+	var mutHdr [mutationHeaderBytes]byte
+	var cmp [mutationDigestCompareBytes]byte
 	for batchIndex := range batches {
 		batch := &batches[batchIndex]
-		if len(batches) > 1 {
-			var header [relationBatchHeaderBytes]byte
-			binary.LittleEndian.PutUint16(header[0:2], uint16(batch.Relation))
-			binary.LittleEndian.PutUint16(header[2:4], uint16(len(batch.Mutations)))
-			payloadBytes := uint64(0)
-			for mutationIndex := range batch.Mutations {
-				mutation := batch.Mutations[mutationIndex]
-				if err := validateMutation(mutation); err != nil {
-					return distributedtxn.Digest{}, err
-				}
-				mutationBytes := uint64(mutationHeaderBytes + len(mutation.Key) + mutationWireValueBytes(mutation))
-				var ok bool
-				payloadBytes, ok = checkedAdd(payloadBytes, mutationBytes, MaxCommandBytes)
-				if !ok {
-					return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-				}
-			}
-			var ok bool
-			canonicalBytes, ok = checkedAdd(
-				canonicalBytes, uint64(relationBatchHeaderBytes)+payloadBytes, MaxCommandBytes,
-			)
-			if !ok {
-				return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-			}
-			binary.LittleEndian.PutUint32(header[4:8], uint32(payloadBytes))
-			_, _ = h.Write(header[:])
+		var payloadBytes uint64
+		payloadBytes, canonicalBytes, err = validateAndSumDigestBatch(batch, canonicalBytes, multi)
+		if err != nil {
+			return distributedtxn.Digest{}, err
+		}
+		if multi {
+			putDigestBatchHeader(&relHdr, batch, payloadBytes)
+			_, _ = h.Write(relHdr[:])
 		}
 		for mutationIndex := range batch.Mutations {
 			mutation := batch.Mutations[mutationIndex]
-			if len(batches) == 1 {
-				if err := validateMutation(mutation); err != nil {
-					return distributedtxn.Digest{}, err
-				}
-				mutationBytes := uint64(mutationHeaderBytes + len(mutation.Key) + mutationWireValueBytes(mutation))
-				var ok bool
-				canonicalBytes, ok = checkedAdd(canonicalBytes, mutationBytes, MaxCommandBytes)
-				if !ok {
-					return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-				}
-			}
-			var header [mutationHeaderBytes]byte
-			header[0] = byte(mutation.Kind)
-			header[1] = mutationFlags(mutation)
-			binary.LittleEndian.PutUint16(header[2:4], uint16(len(mutation.Key)))
-			binary.LittleEndian.PutUint32(header[4:8], uint32(mutationWireValueBytes(mutation)))
-			_, _ = h.Write(header[:])
+			putDigestMutationHeader(&mutHdr, mutation)
+			_, _ = h.Write(mutHdr[:])
 			_, _ = h.Write(mutation.Key)
 			if mutation.Kind.carriesCompare() {
-				var compare [mutationDigestCompareBytes]byte
-				binary.LittleEndian.PutUint64(compare[:8], mutation.ExpectedValueLength)
-				copy(compare[8:], mutation.ExpectedValueDigest[:])
-				_, _ = h.Write(compare[:])
+				putDigestCompare(&cmp, mutation)
+				_, _ = h.Write(cmp[:])
 			}
 			if !mutation.Kind.compareOnly() {
 				_, _ = h.Write(mutation.Value)
@@ -125,7 +143,6 @@ func TransactionMutationDigest(
 // in Digest, and the result is byte-identical to TransactionMutationDigest.
 type TransactionMutationDigester struct {
 	hash            hash.Hash
-	framing         [8]byte
 	relationHeader  [relationBatchHeaderBytes]byte
 	mutationHeader  [mutationHeaderBytes]byte
 	compare         [mutationDigestCompareBytes]byte
@@ -134,75 +151,38 @@ type TransactionMutationDigester struct {
 
 // Digest returns the canonical native relation-batch identity while retaining
 // only reusable fixed hash state between calls.
-func (digester *TransactionMutationDigester) Digest(
-	batches []RelationMutationBatch,
-) (distributedtxn.Digest, error) {
+func (digester *TransactionMutationDigester) Digest(batches []RelationMutationBatch) (distributedtxn.Digest, error) {
 	if digester == nil {
 		return distributedtxn.Digest{}, ErrEnvelopeSemantic
 	}
-	if err := validateRelationBatches(batches); err != nil {
+	framing, err := prepareDigestFraming(batches)
+	if err != nil {
 		return distributedtxn.Digest{}, err
 	}
-	clear(digester.framing[:])
-	binary.LittleEndian.PutUint16(digester.framing[0:2], uint16(len(batches)))
-	if len(batches) == 1 {
-		binary.LittleEndian.PutUint16(digester.framing[2:4], uint16(batches[0].Relation))
-	}
-	binary.LittleEndian.PutUint32(digester.framing[4:8], uint32(commandMutationCount(Command{Batches: batches})))
 	if digester.hash == nil {
 		digester.hash = sha256.New()
 	} else {
 		digester.hash.Reset()
 	}
-	h := digester.hash
+	multi := len(batches) > 1
 	canonicalBytes := uint64(0)
 	for batchIndex := range batches {
 		batch := &batches[batchIndex]
-		if len(batches) > 1 {
-			clear(digester.relationHeader[:])
-			binary.LittleEndian.PutUint16(digester.relationHeader[0:2], uint16(batch.Relation))
-			binary.LittleEndian.PutUint16(digester.relationHeader[2:4], uint16(len(batch.Mutations)))
-			payloadBytes := uint64(0)
-			for mutationIndex := range batch.Mutations {
-				mutation := batch.Mutations[mutationIndex]
-				if err := validateMutation(mutation); err != nil {
-					return distributedtxn.Digest{}, err
-				}
-				mutationBytes := uint64(mutationHeaderBytes + len(mutation.Key) + mutationWireValueBytes(mutation))
-				var ok bool
-				payloadBytes, ok = checkedAdd(payloadBytes, mutationBytes, MaxCommandBytes)
-				if !ok {
-					return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-				}
-			}
-			var ok bool
-			canonicalBytes, ok = checkedAdd(
-				canonicalBytes, uint64(relationBatchHeaderBytes)+payloadBytes, MaxCommandBytes,
-			)
-			if !ok {
-				return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-			}
-			binary.LittleEndian.PutUint32(digester.relationHeader[4:8], uint32(payloadBytes))
-			_, _ = h.Write(digester.relationHeader[:])
+		var payloadBytes uint64
+		payloadBytes, canonicalBytes, err = validateAndSumDigestBatch(batch, canonicalBytes, multi)
+		if err != nil {
+			return distributedtxn.Digest{}, err
+		}
+		if multi {
+			putDigestBatchHeader(&digester.relationHeader, batch, payloadBytes)
+			_, _ = digester.hash.Write(digester.relationHeader[:])
 		}
 		for mutationIndex := range batch.Mutations {
-			mutation := batch.Mutations[mutationIndex]
-			if len(batches) == 1 {
-				if err := validateMutation(mutation); err != nil {
-					return distributedtxn.Digest{}, err
-				}
-				mutationBytes := uint64(mutationHeaderBytes + len(mutation.Key) + mutationWireValueBytes(mutation))
-				var ok bool
-				canonicalBytes, ok = checkedAdd(canonicalBytes, mutationBytes, MaxCommandBytes)
-				if !ok {
-					return distributedtxn.Digest{}, ErrEnvelopeTooLarge
-				}
-			}
-			writeMutationToDigest(h, &digester.mutationHeader, &digester.compare, mutation)
+			writeMutationToDigest(digester.hash, &digester.mutationHeader, &digester.compare, batch.Mutations[mutationIndex])
 		}
 	}
-	h.Sum(digester.canonicalDigest[:0])
-	return finishTransactionMutationDigest(digester.framing, digester.canonicalDigest), nil
+	digester.hash.Sum(digester.canonicalDigest[:0])
+	return finishTransactionMutationDigest(framing, digester.canonicalDigest), nil
 }
 
 // RelationMutationDigest recomputes the canonical mutation digest of the

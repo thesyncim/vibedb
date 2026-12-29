@@ -332,6 +332,10 @@ func (c *CompactBatchCursor) openVCR1(src []byte, maxRows int) ([]byte, error) {
 	c.isVCR1 = false
 	c.rows = 0
 	c.rowIdx = 0
+	failCorrupt := func() ([]byte, error) {
+		c.vcrBatch.Rows = 0
+		return nil, ErrCompactBatchCorrupt
+	}
 	if len(src) < vcrHeaderLen+vcrTrailerLen {
 		return nil, errors.Join(ErrCompactBatchCorrupt, ErrVCR1Corrupt)
 	}
@@ -345,83 +349,63 @@ func (c *CompactBatchCursor) openVCR1(src []byte, maxRows int) ([]byte, error) {
 	}
 	n := int(c.vcrBatch.Rows)
 	if n > maxRows || c.vcrBatch.Cols < 2 || n == 0 {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
+		return failCorrupt()
 	}
 	tag := c.vcrBatch.LSNs[0]
 	if tag&vcrBatchTagMask != vcrBatchMagicTag || tag&vcrBatchReservedM != 0 {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
+		return failCorrupt()
 	}
 	for r := 1; r < n; r++ {
 		if c.vcrBatch.LSNs[r] != tag {
-			c.vcrBatch.Rows = 0
-			return nil, ErrCompactBatchCorrupt
+			return failCorrupt()
 		}
 	}
 	keyPrefix := tag&vcrBatchKeyModeBit != 0
 	valJSON := tag&vcrBatchValModeBit != 0
 	keyPad := uint8(tag & vcrBatchPadMask)
-	if !keyPrefix && keyPad != 0 {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
-	}
-	if keyPrefix && keyPad > 20 {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
-	}
-	if c.vcrBatch.Columns[0].Kind != VCRColString || c.vcrBatch.Columns[1].Kind != VCRColString {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
+	if (!keyPrefix && keyPad != 0) || (keyPrefix && keyPad > 20) ||
+		c.vcrBatch.Columns[0].Kind != VCRColString || c.vcrBatch.Columns[1].Kind != VCRColString {
+		return failCorrupt()
 	}
 	if keyPrefix {
 		for r := range n {
 			if c.vcrBatch.PKs[r] > math.MaxInt64 {
-				c.vcrBatch.Rows = 0
-				return nil, ErrCompactBatchCorrupt
+				return failCorrupt()
 			}
 		}
 	}
 	if valJSON {
 		if c.vcrBatch.Cols < 3 || c.vcrBatch.Columns[1].IsNull(0) {
-			c.vcrBatch.Rows = 0
-			return nil, ErrCompactBatchCorrupt
+			return failCorrupt()
 		}
 		segData := c.vcrBatch.Columns[1].Strs[0]
 		if len(segData) < 2 || len(segData) > rmbMaxStaticLen {
-			c.vcrBatch.Rows = 0
-			return nil, ErrCompactBatchCorrupt
+			return failCorrupt()
 		}
 		segCount := int(binary.LittleEndian.Uint16(segData[0:2]))
-		wantSegs := int(c.vcrBatch.Cols) - 1
-		if segCount != wantSegs || segCount < 2 {
-			c.vcrBatch.Rows = 0
-			return nil, ErrCompactBatchCorrupt
+		if segCount != int(c.vcrBatch.Cols)-1 || segCount < 2 {
+			return failCorrupt()
 		}
 		c.vcrSegs = slices.Grow(c.vcrSegs[:0], segCount)[:segCount]
 		pos := 2
 		for s := range segCount {
 			if pos+2 > len(segData) {
-				c.vcrBatch.Rows = 0
-				return nil, ErrCompactBatchCorrupt
+				return failCorrupt()
 			}
 			ln := int(binary.LittleEndian.Uint16(segData[pos : pos+2]))
 			pos += 2
 			if pos+ln > len(segData) {
-				c.vcrBatch.Rows = 0
-				return nil, ErrCompactBatchCorrupt
+				return failCorrupt()
 			}
 			c.vcrSegs[s] = rmbBytesSpan{off: uint32(pos), len: uint32(ln)}
 			pos += ln
 		}
 		if pos != len(segData) {
-			c.vcrBatch.Rows = 0
-			return nil, ErrCompactBatchCorrupt
+			return failCorrupt()
 		}
 		c.vcrSegData = segData
 	} else if c.vcrBatch.Cols != 2 {
-		c.vcrBatch.Rows = 0
-		return nil, ErrCompactBatchCorrupt
+		return failCorrupt()
 	}
 	c.isVCR1 = true
 	c.vcrKeyMode = keyPrefix

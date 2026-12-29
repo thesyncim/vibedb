@@ -34,6 +34,13 @@ func (p *pipelinedRuntime) publishAppendResult(result pipelinedAppendResult) boo
 	return true
 }
 
+func fillPersistBatches(dst []raftmodel.PersistBatch, works []pipelinedAppendWork) []raftmodel.PersistBatch {
+	for i := range works {
+		dst[i] = works[i].batch
+	}
+	return dst[:len(works)]
+}
+
 func (p *pipelinedRuntime) runAppendWorker() {
 	defer close(p.done)
 	var active pipelinedAppendResult
@@ -79,13 +86,10 @@ func (p *pipelinedRuntime) runAppendWorker() {
 			case <-p.workerWake:
 			}
 		}
-		for index := 0; index < int(active.count); index++ {
-			batches[index] = active.works[index].batch
-		}
 		if hook := p.beforePersist.Load(); hook != nil {
 			(*hook)()
 		}
-		active.err = p.runtime.wal.PersistGroup(batches[:active.count])
+		active.err = p.runtime.wal.PersistGroup(fillPersistBatches(batches[:], active.works[:active.count]))
 		clear(batches[:active.count])
 		if !p.publishAppendResult(active) {
 			return
@@ -187,10 +191,7 @@ func (p *pipelinedRuntime) submitNodeSeries(
 		return p.runtime.fail(errors.New("raftmember: invalid node append series"))
 	}
 	var batches [raftstore.MaxPersistGroupBatches]raftmodel.PersistBatch
-	for index := 0; index < count; index++ {
-		batches[index] = works[index].batch
-	}
-	if _, err := p.runtime.nodePersistence.SubmitSeries(batches[:count]); err != nil {
+	if _, err := p.runtime.nodePersistence.SubmitSeries(fillPersistBatches(batches[:], works[:count])); err != nil {
 		return err
 	}
 	copy(p.nodeWorks[:count], works[:count])

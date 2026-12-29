@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"hash/crc32"
 	"slices"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -503,6 +504,123 @@ func verifyEnvelopeChecksum(src []byte) error {
 		return corrupt("checksum")
 	}
 	return nil
+}
+
+func validateTextIdentityString(field, value string, limit int) error {
+	if len(value) == 0 || len(value) > limit {
+		return semantic(field + " identity length")
+	}
+	if !utf8.ValidString(value) {
+		return semantic(field + " identity is not valid UTF-8")
+	}
+	return nil
+}
+
+func validateTextIdentityBytes(field string, value []byte, limit int) error {
+	if len(value) == 0 || len(value) > limit {
+		return semantic(field + " identity length")
+	}
+	if !utf8.Valid(value) {
+		return semantic(field + " identity is not valid UTF-8")
+	}
+	return nil
+}
+
+var commandKindToWire = [...]uint8{
+	CommandMutationBatch:        commandWireMutationBatch,
+	CommandSessionRetire:        commandWireSessionRetire,
+	CommandSessionRelease:       commandWireSessionRelease,
+	CommandSessionOpen:          commandWireSessionOpen,
+	CommandSessionRenew:         commandWireSessionRenew,
+	CommandSessionRevoke:        commandWireSessionRevoke,
+	CommandTransaction:          commandWireTransaction,
+	CommandRequestLedger:        commandWireRequestLedger,
+	CommandRouteGate:            commandWireRouteGate,
+	CommandExecutionPin:         commandWireExecutionPin,
+	CommandRetainedPrune:        commandWireRetainedPrune,
+	CommandSplitCaptureActivate: commandWireSplitCaptureActivate,
+	CommandSplitCaptureRetire:   commandWireSplitCaptureRetire,
+}
+
+func commandWireKind(kind CommandKind) uint8 {
+	if int(kind) < len(commandKindToWire) {
+		if w := commandKindToWire[kind]; w != 0 {
+			return w
+		}
+	}
+	panic("replication: validated command kind has no wire encoding")
+}
+
+func openCommandKind(wire uint8) (CommandKind, bool) {
+	if wire == 0 {
+		return 0, false
+	}
+	for k, w := range commandKindToWire {
+		if w == wire {
+			return CommandKind(k), true
+		}
+	}
+	return 0, false
+}
+
+func openEnvelopeHeader(
+	src []byte, name string, magic [8]byte, headerBytes, maxBytes int, checkFormat func(uint16) error,
+) error {
+	if len(src) < headerBytes+envelopeChecksumBytes {
+		return corrupt("short " + name)
+	}
+	if len(src) > maxBytes {
+		return ErrEnvelopeTooLarge
+	}
+	if string(src[:8]) != string(magic[:]) {
+		return corrupt(name + " magic")
+	}
+	if err := checkFormat(binary.LittleEndian.Uint16(src[8:10])); err != nil {
+		return err
+	}
+	if int(binary.LittleEndian.Uint16(src[12:14])) != headerBytes {
+		return corrupt(name + " header size")
+	}
+	return verifyEnvelopeChecksum(src)
+}
+
+func verifyEnvelopeLengths(src []byte, headerBytes int, total, bodyBytes uint32, name string) error {
+	if uint64(total) != uint64(len(src)) ||
+		uint64(bodyBytes)+uint64(headerBytes)+envelopeChecksumBytes != uint64(total) {
+		return corrupt(name + " total or body length")
+	}
+	return nil
+}
+
+func openIdentitySlices(
+	src []byte, headerBytes, lenOffset int, expectedRemainder int, lenErr, utf8Err string,
+) (tenant, distribution, shard []byte, cursor int, err error) {
+	tenantLen := int(binary.LittleEndian.Uint16(src[lenOffset : lenOffset+2]))
+	distributionLen := int(binary.LittleEndian.Uint16(src[lenOffset+2 : lenOffset+4]))
+	shardLen := int(binary.LittleEndian.Uint16(src[lenOffset+4 : lenOffset+6]))
+	identityBytes := tenantLen + distributionLen + shardLen
+	bodyEnd := len(src) - envelopeChecksumBytes
+	if tenantLen == 0 || tenantLen > MaxIdentityBytes ||
+		distributionLen == 0 || distributionLen > MaxIdentityBytes ||
+		shardLen == 0 || shardLen > MaxIdentityBytes ||
+		identityBytes < 0 || identityBytes > bodyEnd-headerBytes ||
+		(expectedRemainder >= 0 && expectedRemainder != bodyEnd-headerBytes-identityBytes) {
+		return nil, nil, nil, 0, semantic(lenErr)
+	}
+	cursor = headerBytes
+	end := cursor + tenantLen
+	tenant = src[cursor:end:end]
+	cursor = end
+	end = cursor + distributionLen
+	distribution = src[cursor:end:end]
+	cursor = end
+	end = cursor + shardLen
+	shard = src[cursor:end:end]
+	cursor = end
+	if !utf8.Valid(distribution) || !utf8.Valid(shard) {
+		return nil, nil, nil, 0, semantic(utf8Err)
+	}
+	return tenant, distribution, shard, cursor, nil
 }
 
 func appendU16(dst []byte, at int, value uint16) {

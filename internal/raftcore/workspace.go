@@ -90,6 +90,22 @@ type proposeSlot struct {
 	entries [1]*pb.Entry
 }
 
+func initClonedEntryMeta(s *entrySlab, src *pb.Entry, term, index uint64) *pb.Entry {
+	s.term = term
+	s.index = index
+	s.entry.Term = &s.term
+	s.entry.Index = &s.index
+	if src.Type != nil {
+		if *src.Type == pb.EntryNormal {
+			s.entry.Type = &ptrEntryNormal
+		} else {
+			s.typ = *src.Type
+			s.entry.Type = &s.typ
+		}
+	}
+	return &s.entry
+}
+
 func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 	if src == nil || len(src.ProtoReflect().GetUnknown()) != 0 {
 		return nil
@@ -108,19 +124,7 @@ func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 			s.entry.Data = data
 		}
 	}
-	s.term = term
-	s.index = index
-	s.entry.Term = &s.term
-	s.entry.Index = &s.index
-	if src.Type != nil {
-		if *src.Type == pb.EntryNormal {
-			s.entry.Type = &ptrEntryNormal
-		} else {
-			s.typ = *src.Type
-			s.entry.Type = &s.typ
-		}
-	}
-	return &s.entry
+	return initClonedEntryMeta(s, src, term, index)
 }
 
 func cloneEntriesDirect(es []*pb.Entry, term, firstIndex uint64) ([]*pb.Entry, bool) {
@@ -165,19 +169,7 @@ func cloneEntriesDirect(es []*pb.Entry, term, firstIndex uint64) ([]*pb.Entry, b
 				off += m
 			}
 		}
-		s.term = term
-		s.index = firstIndex + uint64(i)
-		s.entry.Term = &s.term
-		s.entry.Index = &s.index
-		if src.Type != nil {
-			if *src.Type == pb.EntryNormal {
-				s.entry.Type = &ptrEntryNormal
-			} else {
-				s.typ = *src.Type
-				s.entry.Type = &s.typ
-			}
-		}
-		cloned[i] = &s.entry
+		cloned[i] = initClonedEntryMeta(s, src, term, firstIndex+uint64(i))
 	}
 	return cloned, true
 }
