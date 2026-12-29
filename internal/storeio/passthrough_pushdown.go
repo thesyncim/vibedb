@@ -118,31 +118,23 @@ func (r *RawStreamView) countFORRange(lo, hi int64) int {
 		return r.rows
 	}
 	w := r.view.width
-	data := r.view.data[8:]
-	switch w {
-	case 7:
-		if loU == hiU {
-			return countCompactPacked7EqualImpl(data, r.rows, loU)
-		}
-		return countCompactPacked7BetweenImpl(data, r.rows, loU, hiU+1)
-	case 8:
-		if loU == hiU {
-			return countCompactPacked8EqualImpl(data, r.rows, loU)
-		}
-		return countCompactPacked8BetweenImpl(data, r.rows, loU, hiU+1)
-	case 10:
-		if loU == hiU {
-			return countCompactPacked10EqualImpl(data, r.rows, loU)
-		}
-		return countCompactPacked10BetweenImpl(data, r.rows, loU, hiU+1)
-	case 16:
-		if loU == hiU {
-			return countCompactPacked16EqualImpl(data, r.rows, loU)
-		}
-		return countCompactPacked16BetweenImpl(data, r.rows, loU, hiU+1)
-	case 32:
-		return countStructuralRangeU32Impl(data, r.rows, uint32(loU), uint32(hiU))
+	if w == 32 {
+		return countStructuralRangeU32Impl(r.view.data[8:], r.rows, uint32(loU), uint32(hiU))
 	}
+	if w == 7 || w == 8 || w == 10 || w == 16 {
+		if lo == hi {
+			if n, ok := r.view.countIntegerEqual(lo); ok {
+				return n
+			}
+		} else if n, ok := r.view.countIntegerInterval(UnifiedIntegerInterval{
+			Lower:          lo,
+			Upper:          hi + 1,
+			UpperUnbounded: hi == math.MaxInt64,
+		}); ok {
+			return n
+		}
+	}
+	data := r.view.data[8:]
 	span := hiU - loU
 	matched := 0
 	var buf [compactStreamRestart]int64
@@ -508,18 +500,13 @@ func (r *RawStreamView) CountDictEq(needle []byte) (int, error) {
 		return r.rows, nil
 	}
 	w := int(r.view.width)
+	if w == 7 || w == 8 || w == 10 || w == 16 {
+		if matched, ok := r.view.countDictionaryEqual(needle); ok {
+			return matched, nil
+		}
+	}
 	want := uint64(target)
 	data := r.view.data
-	switch w {
-	case 7:
-		return countCompactPacked7EqualImpl(data, r.rows, want), nil
-	case 8:
-		return countCompactPacked8EqualImpl(data, r.rows, want), nil
-	case 10:
-		return countCompactPacked10EqualImpl(data, r.rows, want), nil
-	case 16:
-		return countCompactPacked16EqualImpl(data, r.rows, want), nil
-	}
 	matched := 0
 	for i := range r.rows {
 		if compactReadBits(data, i*w, w) == want {

@@ -1,0 +1,567 @@
+package storeio
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/thesyncim/vibecodec/compactstream"
+	"github.com/thesyncim/vibecodec/tabledict"
+)
+
+const (
+	compactStreamRestart = compactstream.RestartRows
+	compactStreamHeader  = compactstream.HeaderBytes
+
+	compactStreamDictionary = compactstream.KindDictionary
+	compactStreamFront      = compactstream.KindFront
+	compactStreamFOR        = compactstream.KindFOR
+	compactStreamDelta      = compactstream.KindDelta
+	compactStreamDate       = compactstream.KindDate
+	compactStreamPrefixInt  = compactstream.KindPrefixInt
+	compactStreamDeltaPack  = compactstream.KindDeltaPack
+	compactStreamAlphabet   = compactstream.KindAlphabet
+	compactStreamRankAffine = compactstream.KindRankAffine
+	compactStreamStructural = compactstream.KindStructural
+	compactStreamDictFSST   = compactstream.KindDictFSST
+	compactStreamCrossDelta = compactstream.KindCrossDelta
+	compactStreamCrossFD    = compactstream.KindCrossFD
+	compactStreamKindLimit  = compactstream.KindLimit
+
+	vccCrossDeltaHdrBytes = compactstream.VCCCrossDeltaHeaderBytes
+	vccCrossDeltaExcBytes = compactstream.VCCCrossDeltaExcBytes
+	vccStreamFlagDate     = compactstream.VCCStreamFlagDate
+	vccCrossFDHdrBytes    = compactstream.VCCCrossFDHeaderBytes
+	vccMaxRefHoles        = compactstream.VCCMaxRefHoles
+	vccMinShapeRows       = compactstream.VCCMinShapeRows
+)
+
+// UnifiedIntegerOrder names the four exact signed-integer predicates accepted
+// by the storage-native ordered COUNT lane.
+type UnifiedIntegerOrder = compactstream.UnifiedIntegerOrder
+
+const (
+	UnifiedIntegerLess         = compactstream.UnifiedIntegerLess
+	UnifiedIntegerLessEqual    = compactstream.UnifiedIntegerLessEqual
+	UnifiedIntegerGreater      = compactstream.UnifiedIntegerGreater
+	UnifiedIntegerGreaterEqual = compactstream.UnifiedIntegerGreaterEqual
+)
+
+// UnifiedIntegerInterval is the normalized form of two ordered integer comparisons.
+type UnifiedIntegerInterval = compactstream.UnifiedIntegerInterval
+
+func validUnifiedIntegerOrder(op UnifiedIntegerOrder) bool {
+	return compactstream.ValidUnifiedIntegerOrder(op)
+}
+
+func mapCompactStreamErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, compactstream.ErrCorrupt) ||
+		errors.Is(err, compactstream.ErrFull) ||
+		errors.Is(err, compactstream.ErrInvalidEncoding) {
+		return fmt.Errorf("%w: %v", ErrCommonPrimaryLeafCorrupt, err)
+	}
+	return err
+}
+
+func (d *TableDict) rawTableDict() *tabledict.TableDict {
+	if d == nil {
+		return nil
+	}
+	return &d.inner
+}
+
+// compactStreamEncoding mirrors compactstream.Encoding while keeping stored
+// pointing at storeio's *compactStreamView wrapper.
+type compactStreamEncoding struct {
+	kind   uint8
+	width  uint8
+	count  int
+	data   []byte
+	dict   [][]byte
+	stored *compactStreamView
+}
+
+func (e compactStreamEncoding) toCodec() compactstream.Encoding {
+	return compactstream.NewEncoding(e.kind, e.width, e.count, e.data, e.dict)
+}
+
+func compactStreamEncodingFromCodec(e compactstream.Encoding) compactStreamEncoding {
+	return compactStreamEncoding{
+		kind:  e.Kind(),
+		width: e.Width(),
+		count: e.Count(),
+		data:  e.Data(),
+		dict:  e.Dict(),
+	}
+}
+
+func (e compactStreamEncoding) encodedBytes() int {
+	if e.stored != nil {
+		return e.stored.encoded
+	}
+	return e.toCodec().EncodedBytes()
+}
+
+func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
+	if e.stored != nil {
+		return e.stored.appendBinary(dst), nil
+	}
+	out, err := e.toCodec().AppendBinary(dst)
+	return out, mapCompactStreamErr(err)
+}
+
+// compactStreamView preserves storeio's pinned 112-byte layout while delegating
+// grammar, scanning, and decoding to github.com/thesyncim/vibecodec/compactstream.
+type compactStreamView struct {
+	kind      uint8
+	width     uint8
+	count     int
+	dictCount int
+	dictDir   []byte
+	dictData  []byte
+	data      []byte
+	encoded   int
+	dict      *TableDict
+}
+
+func (v compactStreamView) toCodec() compactstream.View {
+	return compactstream.NewView(
+		v.kind, v.width, v.count, v.dictCount,
+		v.dictDir, v.dictData, v.data, v.encoded, v.dict.rawTableDict(),
+	)
+}
+
+func compactStreamViewFromCodec(c compactstream.View, dict *TableDict) compactStreamView {
+	return compactStreamView{
+		kind:      c.Kind(),
+		width:     c.Width(),
+		count:     c.Count(),
+		dictCount: c.DictCount(),
+		dictDir:   c.DictDir(),
+		dictData:  c.DictData(),
+		data:      c.Data(),
+		encoded:   c.Encoded(),
+		dict:      dict,
+	}
+}
+
+func compactStreamBounds(src []byte) (dictCount, dirEnd, dataStart, total int) {
+	return compactstream.Bounds(src)
+}
+
+func compactStreamEncodedLen(src []byte) (int, bool) {
+	return compactstream.EncodedLen(src)
+}
+
+func openCompactStream(src []byte) (compactStreamView, error) {
+	return openCompactStreamWithDict(src, nil)
+}
+
+func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, error) {
+	v, err := compactstream.OpenWithDict(src, dict.rawTableDict())
+	if err != nil {
+		return compactStreamView{}, mapCompactStreamErr(err)
+	}
+	return compactStreamViewFromCodec(v, dict), nil
+}
+
+func admittedCompactStream(src []byte) (compactStreamView, bool) {
+	return admittedCompactStreamWithDict(src, nil)
+}
+
+func admittedCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, bool) {
+	v, ok := compactstream.AdmittedWithDict(src, dict.rawTableDict())
+	if !ok {
+		return compactStreamView{}, false
+	}
+	return compactStreamViewFromCodec(v, dict), true
+}
+
+func (v *compactStreamView) encoding() compactStreamEncoding {
+	return compactStreamEncoding{
+		kind:   v.kind,
+		width:  v.width,
+		count:  v.count,
+		data:   v.data,
+		stored: v,
+	}
+}
+
+func (v compactStreamView) appendBinary(dst []byte) []byte {
+	return v.toCodec().AppendBinary(dst)
+}
+
+func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
+	return v.toCodec().AppendValue(dst, row)
+}
+
+func (v compactStreamView) validate() error {
+	return mapCompactStreamErr(v.toCodec().Validate())
+}
+
+func (v compactStreamView) validateCrossDeltaSyntax() bool {
+	return v.toCodec().ValidateCrossDeltaSyntax()
+}
+
+func (v compactStreamView) validateCrossFDSyntax() bool {
+	return v.toCodec().ValidateCrossFDSyntax()
+}
+
+func (v compactStreamView) validateCrossDeltaRef(hole int, ref *compactStreamView) bool {
+	var cr *compactstream.View
+	if ref != nil {
+		tmp := ref.toCodec()
+		cr = &tmp
+	}
+	return v.toCodec().ValidateCrossDeltaRef(hole, cr)
+}
+
+func (v compactStreamView) validateCrossFDRef(hole int, ref *compactStreamView) bool {
+	var cr *compactstream.View
+	if ref != nil {
+		tmp := ref.toCodec()
+		cr = &tmp
+	}
+	return v.toCodec().ValidateCrossFDRef(hole, cr)
+}
+
+func (v *compactStreamView) shapeCoordinate(rank, ordinal int) int {
+	c := v.toCodec()
+	return c.ShapeCoordinate(rank, ordinal)
+}
+
+func (v *compactStreamView) matchesShapeRows(shapeRows, leafRows int) bool {
+	c := v.toCodec()
+	return c.MatchesShapeRows(shapeRows, leafRows)
+}
+
+func (v compactStreamView) dictionaryEntry(id int) ([]byte, bool) {
+	return v.toCodec().DictionaryEntry(id)
+}
+
+func (v compactStreamView) alphabetBlock(block int) (base uint64, lengths []byte, packedBit, rows, width int) {
+	return v.toCodec().AlphabetBlock(block)
+}
+
+func (v compactStreamView) alphabetParts() (alphabet, prefix, suffix []byte, ok bool) {
+	return v.toCodec().AlphabetParts()
+}
+
+func (v *compactStreamView) appendPrefixInteger(dst []byte, value int64) ([]byte, bool) {
+	c := v.toCodec()
+	return c.AppendPrefixInteger(dst, value)
+}
+
+func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
+	return v.toCodec().FindPrefixInteger(needle)
+}
+
+func (v compactStreamView) barePrefixIntegerArithmetic() (first, step int64, ok bool) {
+	return v.toCodec().BarePrefixIntegerArithmetic()
+}
+
+func (v compactStreamView) validIntegerFORData() bool {
+	return v.toCodec().ValidIntegerFORData()
+}
+
+func (v compactStreamView) countDictionaryEqual(needle []byte) (matched int, supported bool) {
+	return v.toCodec().CountDictionaryEqual(needle)
+}
+
+func (v compactStreamView) countIntegerEqual(needle int64) (matched int, supported bool) {
+	return v.toCodec().IntegerEqual(needle)
+}
+
+func (v compactStreamView) countIntegerOrdered(needle int64, op UnifiedIntegerOrder) (matched int, supported bool) {
+	return v.toCodec().IntegerOrdered(needle, op)
+}
+
+func (v compactStreamView) countIntegerInterval(interval UnifiedIntegerInterval) (matched int, supported bool) {
+	return v.toCodec().IntegerInterval(interval)
+}
+
+func (v compactStreamView) countIntegerExtrema() (minimum, maximum int64, found, supported bool) {
+	return v.toCodec().CountIntegerExtrema()
+}
+
+func (v compactStreamView) countNumberEqual(needle []byte, needleInt int64, needleIsInt bool, scratch []byte, ids []uint64) (matched int, out []byte, outIDs []uint64, supported bool) {
+	return v.toCodec().NumberEqual(needle, needleInt, needleIsInt, scratch, ids)
+}
+
+func (v compactStreamView) countSpellingEqual(needle, scratch []byte) (matched int, out []byte, supported bool) {
+	return v.toCodec().SpellingEqual(needle, scratch)
+}
+
+func (v compactStreamView) restartInteger(prefix, row int) (int64, bool) {
+	return v.toCodec().RestartInteger(prefix, row)
+}
+
+func (v compactStreamView) prefixInteger(row int) (int64, bool) {
+	return v.toCodec().PrefixInteger(row)
+}
+
+func (v compactStreamView) rankAffineIsNumber() bool {
+	return v.toCodec().RankAffineIsNumber()
+}
+
+func (v compactStreamView) rankAffineInteger(rank int) (int64, bool) {
+	return v.toCodec().RankAffineInteger(rank)
+}
+
+func (v compactStreamView) vccIntAt(ordinal int) (int64, bool) {
+	return v.toCodec().IntegerAt(ordinal)
+}
+
+func (v compactStreamView) vccDictIDAt(ordinal int) (uint32, bool) {
+	return v.toCodec().DictionaryIDAt(ordinal)
+}
+
+func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (val int64, isDate, ok bool) {
+	return v.toCodec().DecodeCrossDeltaAt(ordinal, refVal)
+}
+
+func (v compactStreamView) appendCrossDeltaAt(dst []byte, ordinal int, refVal int64) ([]byte, bool) {
+	return v.toCodec().AppendCrossDeltaAt(dst, ordinal, refVal)
+}
+
+func (v compactStreamView) decodeCrossDeltaBatchInto(dst, colA, unpackTmp []int64) bool {
+	return v.toCodec().DecodeCrossDeltaBatchInto(dst, colA, unpackTmp)
+}
+
+func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
+	return v.toCodec().CrossFDIDAt(ordinal, refID)
+}
+
+func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32) ([]byte, bool) {
+	return v.toCodec().AppendCrossFDAt(dst, ordinal, refID)
+}
+
+func (v compactStreamView) packedDeltaIntegerAt(row, prefix int) (int64, bool) {
+	if row < 0 || row >= v.count {
+		return 0, false
+	}
+	block := row / compactStreamRestart
+	cursor := int(binary.LittleEndian.Uint32(v.data[prefix+block*4:]))
+	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
+	width := int(v.data[cursor+8])
+	steps := row - block*compactStreamRestart
+	if steps == 0 || width == 0 {
+		return value, true
+	}
+	return decodePackedDeltaSteps(value, v.data[cursor+9:], width, steps), true
+}
+
+// compactRankLayout adapts *CompactPrimaryStripeView to compactstream.RankLayout.
+type compactRankLayout struct{ v *CompactPrimaryStripeView }
+
+func (l compactRankLayout) Rows() int       { return l.v.rows }
+func (l compactRankLayout) ShapeCount() int { return l.v.ShapeCount() }
+func (l compactRankLayout) ShapeRows(shape int) (int, bool) {
+	e, ok := l.v.shapeEntry(shape)
+	return e.rows, ok
+}
+func (l compactRankLayout) RowShape(rank int) int           { return l.v.rowShape(rank) }
+func (l compactRankLayout) ShapeOrdinal(end, shape int) int { return l.v.shapeOrdinal(end, shape) }
+
+type compactRankContext struct {
+	shape     int
+	shapeRows int
+	storage   []uint16
+	ranks     []uint16
+	resolved  bool
+	inner     compactstream.RankContext
+}
+
+func (c *compactRankContext) resolve(v *CompactPrimaryStripeView) {
+	if c == nil || c.resolved || v == nil {
+		return
+	}
+	c.inner = compactstream.NewRankContext(c.shape, c.shapeRows, c.storage)
+	c.inner.Resolve(compactRankLayout{v})
+	c.ranks = c.inner.Ranks()
+	c.resolved = true
+}
+
+func (v *CompactPrimaryStripeView) rankAffineShapeEqual(stream compactStreamView, shape int, value int64) int {
+	return stream.toCodec().RankAffineShapeEqual(compactRankLayout{v}, shape, value)
+}
+
+func (v *CompactPrimaryStripeView) rankAffineShapeSpelling(stream compactStreamView, shape int, value []byte) int {
+	return compactstream.RankAffineShapeSpelling(compactRankLayout{v}, stream.toCodec(), shape, value)
+}
+
+func (v *CompactPrimaryStripeView) rankAffineShapeOrdered(stream compactStreamView, shape int, needle int64, op UnifiedIntegerOrder) (int, bool) {
+	return stream.toCodec().RankAffineShapeOrdered(compactRankLayout{v}, shape, needle, op)
+}
+
+func (v *CompactPrimaryStripeView) rankAffineShapeInterval(stream compactStreamView, shape int, interval UnifiedIntegerInterval) (int, bool) {
+	return stream.toCodec().RankAffineShapeInterval(compactRankLayout{v}, shape, interval)
+}
+
+func (v *CompactPrimaryStripeView) rankAffineShapeExtrema(stream compactStreamView, shape int) (minimum, maximum int64, found, supported bool) {
+	return stream.toCodec().RankAffineShapeExtrema(compactRankLayout{v}, shape)
+}
+
+type vccShapeScratch struct {
+	inner compactstream.VCCShapeScratch
+}
+
+func (s *vccShapeScratch) reset() { s.inner.Reset() }
+
+func (s *vccShapeScratch) maybeEncodeShapeVCC1(hole int, indep compactStreamEncoding) (compactStreamEncoding, bool) {
+	enc, ok := s.inner.MaybeEncodeShapeVCC1(hole, indep.toCodec())
+	if !ok {
+		return compactStreamEncoding{}, false
+	}
+	return compactStreamEncodingFromCodec(enc), true
+}
+
+type compactStreamScratch struct {
+	inner            compactstream.Scratch
+	data             [4][]byte
+	dict             [4][][]byte
+	dictRowIDs       []uint32
+	integers         []int64
+	dates            []int32
+	noStructural     bool
+	skipFSST         bool
+	skipHighCardDict bool
+	fsstHintView     *CompactPrimaryStripeView
+	fsstHintBody     []byte
+	structural       *StructuralScratch
+	structuralBuf    []byte
+	structuralRows   [][]byte
+	tableDict        *TableDict
+}
+
+func (s *compactStreamScratch) syncInner() *compactstream.Scratch {
+	s.inner.SetTableDict(s.tableDict.rawTableDict())
+	s.inner.SetFSSTHintBody(s.fsstHintBody)
+	s.inner.SetSkipFSST(s.skipFSST)
+	s.inner.SetNoStructural(s.noStructural)
+	s.inner.SetSkipHighCardDict(s.skipHighCardDict)
+	return &s.inner
+}
+
+func (s *compactStreamScratch) encode(values [][]byte) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeInto(values))
+}
+
+func (s *compactStreamScratch) encodeKeys(values [][]byte) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeKeysInto(values))
+}
+
+func (s *compactStreamScratch) encodeShape(values [][]byte, ranks []uint16, leafRows int) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeShapeInto(values, ranks, leafRows))
+}
+
+func (s *compactStreamScratch) encodeShapeWithRankContext(
+	values [][]byte,
+	ranks []uint16,
+	leafRows int,
+	rankContext *compactRankContext,
+	rankView *CompactPrimaryStripeView,
+) compactStreamEncoding {
+	var rc *compactstream.RankContext
+	if rankContext != nil {
+		rankContext.inner = compactstream.NewRankContext(rankContext.shape, rankContext.shapeRows, rankContext.storage)
+		rc = &rankContext.inner
+	}
+	var rl compactstream.RankLayout
+	if rankView != nil {
+		rl = compactRankLayout{rankView}
+	}
+	enc := compactStreamEncodingFromCodec(s.syncInner().EncodeShapeWithRankContext(values, ranks, leafRows, rc, rl))
+	if rankContext != nil {
+		rankContext.ranks = rankContext.inner.Ranks()
+		rankContext.resolved = rankContext.ranks != nil
+	}
+	return enc
+}
+
+func (s *compactStreamScratch) encodeAlphabet(slot int, values [][]byte, limit int) (compactStreamEncoding, bool) {
+	enc, ok := s.syncInner().EncodeAlphabet(slot, values, limit)
+	return compactStreamEncodingFromCodec(enc), ok
+}
+
+func (s *compactStreamScratch) encodeDate(slot int, values []int32) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeDate(slot, values))
+}
+
+func (s *compactStreamScratch) encodeDelta(slot int, values []int64) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeDelta(slot, values))
+}
+
+func (s *compactStreamScratch) encodeDeltaPack(slot int, values []int64) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeDeltaPack(slot, values))
+}
+
+func (s *compactStreamScratch) encodeFOR(slot int, values []int64) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeFOR(slot, values))
+}
+
+func (s *compactStreamScratch) encodeFront(slot int, values [][]byte) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().EncodeFront(slot, values))
+}
+
+func (s *compactStreamScratch) encodePrefixIntShape(slot int, values [][]byte, ranks []uint16, leafRows int) (compactStreamEncoding, bool) {
+	enc, ok := s.syncInner().EncodePrefixIntShape(slot, values, ranks, leafRows)
+	return compactStreamEncodingFromCodec(enc), ok
+}
+
+func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
+	return compactStreamEncodingFromCodec(s.syncInner().FinishDictionary(values))
+}
+
+func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
+	return s.syncInner().MeasureDictionary(values)
+}
+
+func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit int) int {
+	return s.syncInner().MeasureDictionaryWithLimit(values, limit)
+}
+
+func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	enc, ok := s.syncInner().TryEncodeStructural(values, limit)
+	return compactStreamEncodingFromCodec(enc), ok
+}
+
+func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
+	return compactstream.DecodeStreamDictIDsInto(dst, e.toCodec())
+}
+
+func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
+	return compactstream.DecodeStreamIntValuesInto(dst, e.toCodec())
+}
+
+func compactCommonPrefix(a, b []byte) int           { return compactstream.CompactCommonPrefix(a, b) }
+func compactDecimalDigits(value uint64) int         { return compactstream.CompactDecimalDigits(value) }
+func compactPutBits(dst []byte, b, w int, v uint64) { compactstream.CompactPutBits(dst, b, w, v) }
+func compactReadBits(data []byte, b, w int) uint64  { return compactstream.ReadBits(data, b, w) }
+func compactUvarintLen(value uint64) int            { return compactstream.CompactUvarintLen(value) }
+func putCompactUvarint(dst []byte, v uint64) int    { return compactstream.PutCompactUvarint(dst, v) }
+func readCompactUvarint(src []byte) (uint64, int, bool) {
+	return compactstream.ReadUvarint(src)
+}
+func decodePackedDeltaSteps(value int64, packed []byte, width, steps int) int64 {
+	return compactstream.DecodePackedDeltaSteps(value, packed, width, steps)
+}
+func appendCompactDateArithmetic(dst []byte, ordinal int32) []byte {
+	return compactstream.AppendCompactDateArithmetic(dst, ordinal)
+}
+func compactDateOrdinal(needle []byte) (int32, bool) { return compactstream.DateOrdinal(needle) }
+func compactDaysBeforeYear(year int) int             { return compactstream.DaysBeforeYear(year) }
+func isVCCIntBaseKind(kind uint8) bool               { return compactstream.IsVCCIntBaseKind(kind) }
+func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
+	return compactstream.VCCPackedBytes(rows, bw)
+}
+func vccCanonicalIntLen(v int64) int { return compactstream.VCCCanonicalIntLen(v) }
+func countCompactPackedExtrema(data []byte, count, width int) (minimum, maximum uint64, found, supported bool) {
+	return compactstream.CountCompactPackedExtrema(data, count, width)
+}
+func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base byte) (int, bool) {
+	return compactstream.ScanAlphabetSIMD(dst, data, bit, width, cardinality, base)
+}
