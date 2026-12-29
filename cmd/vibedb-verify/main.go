@@ -34,9 +34,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/pkg/storeio"
+	"github.com/thesyncim/vibedb/pkg/tablename"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // Put inserts or replaces one document or opaque value. Every table is an

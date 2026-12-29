@@ -3,7 +3,7 @@ package durable
 import (
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func primaryUnifiedOverlayBucketHash(bucket storeio.BucketID) uint32 {

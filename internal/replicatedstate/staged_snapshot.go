@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"

@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/conformance"
-	"github.com/thesyncim/vibedb/internal/tablename"
+	"github.com/thesyncim/vibedb/pkg/tablename"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 )

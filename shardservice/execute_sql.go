@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibedb/pkg/settings"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	"github.com/thesyncim/vibedb/store"
 )
 

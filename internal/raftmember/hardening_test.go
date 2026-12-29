@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftstore"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

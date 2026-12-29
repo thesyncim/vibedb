@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/histcheck"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // OpKind identifies a single list-append operation within a transaction.

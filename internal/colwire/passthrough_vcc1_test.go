@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func buildVCC1PassthroughStreams(t testing.TB, n int) ([]storeio.RawColumnStream, []storeio.CommonPrimaryLeafRecord) {

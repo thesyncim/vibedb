@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestPublisherResumeProcessLoss(t *testing.T) {

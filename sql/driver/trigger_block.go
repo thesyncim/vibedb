@@ -1,7 +1,7 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibemem/memlife"
 )

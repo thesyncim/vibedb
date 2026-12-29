@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibecodec/pipe"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
 	exprjit "github.com/thesyncim/vibeexpr"
 )

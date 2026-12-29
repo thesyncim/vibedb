@@ -3,7 +3,7 @@ package distributedtxn
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func validateReplicatedMeta(

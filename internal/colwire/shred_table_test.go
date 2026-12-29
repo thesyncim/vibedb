@@ -12,7 +12,7 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
-	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibedb/pkg/jsonb"
 	"github.com/thesyncim/vibedb/query"
 )
 

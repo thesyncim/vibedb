@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/filterterm"
+	"github.com/thesyncim/vibedb/pkg/filterterm"
 )
 
 func TestWideDecimalAdjustedExponentRegressions(t *testing.T) {

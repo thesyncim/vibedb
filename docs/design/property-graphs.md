@@ -51,14 +51,14 @@ must be recreated after reconnecting.
 ## Storage and execution
 
 Unweighted breadth-first search visits vertices in increasing hop order using a
-[frontier](../../internal/graphwalk/frontier.go) queue backed by a hash table
+[frontier](../../pkg/graphwalk/frontier.go) queue backed by a hash table
 with two offsets per queue slot in a single allocation (12 bytes per slot,
 plus previous arrays briefly during growth). Memory sessions traverse the
 outgoing foreign-key lookup directly, whereas file sessions require a
 single-column exact index on the source column.
 
 Weighted queries—[`graph_path`, `graph_edges`, and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)—run
-a [sparse Dijkstra search](../../internal/graphwalk/routes.go) costing 36 bytes
+a [sparse Dijkstra search](../../pkg/graphwalk/routes.go) costing 36 bytes
 per reserved vertex slot for heap and hash offsets (plus 8 bytes per slot for
 the incoming edge key when returning edge IDs, and the prior arrays temporarily
 during growth). Path reconstruction follows predecessor links and reuses the

@@ -6,7 +6,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"

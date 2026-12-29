@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/sequence"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 )
 
 func TestDriverRCU2ZeroAllocs(t *testing.T) {

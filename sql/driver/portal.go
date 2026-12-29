@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )

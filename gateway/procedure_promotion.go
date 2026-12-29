@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"

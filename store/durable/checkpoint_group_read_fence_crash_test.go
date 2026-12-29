@@ -10,7 +10,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // The crash proofs below drive checkpoint groups through a workload whose

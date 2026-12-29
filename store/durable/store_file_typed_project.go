@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/pginput"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // projectStoredRow reads the members keys of a stored row, binary or JSON, into

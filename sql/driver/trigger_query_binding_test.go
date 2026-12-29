@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 

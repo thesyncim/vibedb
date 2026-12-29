@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A binary row projects as its document does.

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/query"

@@ -5,7 +5,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/cores"

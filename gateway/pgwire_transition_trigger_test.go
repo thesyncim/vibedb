@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )

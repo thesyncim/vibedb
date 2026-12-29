@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func TestMutationRefusalCodecRoundTrip(t *testing.T) {

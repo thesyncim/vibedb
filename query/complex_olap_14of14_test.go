@@ -3,7 +3,7 @@ package query
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestMatchDigitBlockLiteral(t *testing.T) {

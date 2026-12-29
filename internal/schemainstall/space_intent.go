@@ -3,7 +3,7 @@
 package schemainstall
 
 import (
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

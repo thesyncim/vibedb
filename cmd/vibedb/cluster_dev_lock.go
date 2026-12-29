@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 )
 
 const devClusterLockName = dbimage.LockName

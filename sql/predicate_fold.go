@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 // compareWithScalarRight builds the comparison of a stored path or aggregate

@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

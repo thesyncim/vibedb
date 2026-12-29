@@ -6,7 +6,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibeexpr/sqldatetime"
 	"github.com/thesyncim/vibejson/x/byteview"

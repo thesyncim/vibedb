@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func TestAsOfReadCutForEachUndoAboveAndOwnership(t *testing.T) {

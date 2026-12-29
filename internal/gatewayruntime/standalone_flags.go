@@ -9,7 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 // runServe parses the standalone command's compatibility flags and forwards

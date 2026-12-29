@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 	"github.com/thesyncim/vibedb/query"
 )
 

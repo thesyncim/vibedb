@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // RangeRaw visits live rows in bytewise lexical key order. key and value are

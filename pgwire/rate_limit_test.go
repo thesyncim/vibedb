@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibedb/pkg/settings"
 )
 
 // rateBackend models roles: every session is a non-superuser, and roles

@@ -3,8 +3,8 @@ package graphprobe
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/graphwalk"
 )
 
 // Probe reads one relation at a strong replicated read cut. Field ordinals

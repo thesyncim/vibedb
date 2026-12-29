@@ -5,7 +5,7 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibedb/pkg/jsonb"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bitmap"
 	"github.com/thesyncim/vibekit/bytemap"

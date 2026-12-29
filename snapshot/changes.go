@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	"github.com/thesyncim/vibedb/pkg/imageblock"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibemem/memlife"
 )

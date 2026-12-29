@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibedb/pkg/pgv3enc"
 	"github.com/thesyncim/vibedb/query"
 )
 

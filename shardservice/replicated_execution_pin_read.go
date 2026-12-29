@@ -6,7 +6,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // The value is an 8-byte header, the fixed record slot, and the 16-byte

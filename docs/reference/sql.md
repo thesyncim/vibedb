@@ -262,7 +262,7 @@ with `42601`). `current_time`, `current_timestamp`, `localtime`, and
 Durable sequences are managed with `CREATE SEQUENCE`, `ALTER SEQUENCE`, and
 `DROP SEQUENCE`, and accessed through `nextval()`, `currval()`, `setval()`,
 and `lastval()`. Memory, file, and cluster sessions share
-[one sequence engine](../../internal/sequence/sequence.go), which persists
+[one sequence engine](../../pkg/sequence/sequence.go), which persists
 each reservation before issuing values so crashes can introduce gaps but
 never duplicate values. File-backed databases reserve 32 values per write,
 matching PostgreSQL. On an RF3 cluster, each sequence is stored as a

@@ -7,7 +7,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // Snapshot consistency at T as a constraint problem.

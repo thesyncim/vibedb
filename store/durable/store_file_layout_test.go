@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 func testMutableDataStart(pageSize int) int {
 	layout, err := storeio.MutableStoreLayout(uint32(pageSize))

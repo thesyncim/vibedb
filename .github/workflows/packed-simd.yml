@@ -3,10 +3,10 @@ name: packed-simd
 on:
   pull_request:
     paths:
-      - 'internal/storeio/compact_stream_codec*'
-      - 'internal/storeio/compact_primary_stripe.go'
-      - 'internal/storeio/primary_graph_integer_extrema_test.go'
-      - 'internal/storeio/primary_graph_unified_filter.go'
+      - 'pkg/storeio/compact_stream_codec*'
+      - 'pkg/storeio/compact_primary_stripe.go'
+      - 'pkg/storeio/primary_graph_integer_extrema_test.go'
+      - 'pkg/storeio/primary_graph_unified_filter.go'
       - 'store/durable/store_file_unified_read.go'
       - 'query/file_execute.go'
       - 'query/file_execute_cover.go'
@@ -130,8 +130,8 @@ jobs:
             printf 'git rev-parse --verify %q^{commit}\n' "${base_selector}"
             printf 'git worktree add --detach %q %q\n' "${base_worktree}" "${base_sha}"
             printf 'cp %q %q\n' \
-              "${GITHUB_WORKSPACE}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-              "${base_worktree}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go"
+              "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
+              "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
             printf 'cp %q %q\n' \
               "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
               "${base_worktree}/query/file_packed_count_bench_test.go"
@@ -144,26 +144,26 @@ jobs:
             printf 'cp %q %q\n' \
               "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go" \
               "${base_worktree}/query/file_packed_extrema_bench_test.go"
-            printf 'go test -run %q -c -o %q ./internal/storeio\n' '^$' "${binaries}/base-storeio.test"
+            printf 'go test -run %q -c -o %q ./pkg/storeio\n' '^$' "${binaries}/base-storeio.test"
             printf 'go test -run %q -c -o %q ./query\n' '^$' "${binaries}/base-query.test"
-            printf 'go test -run %q -c -o %q ./internal/storeio\n' '^$' "${binaries}/head-storeio.test"
+            printf 'go test -run %q -c -o %q ./pkg/storeio\n' '^$' "${binaries}/head-storeio.test"
             printf 'go test -run %q -c -o %q ./query\n' '^$' "${binaries}/head-query.test"
           } > "${evidence}/prepare-commands.txt"
 
           git worktree add --detach "${base_worktree}" "${base_sha}"
           trap 'git worktree remove --force "${base_worktree}" >/dev/null 2>&1 || true' EXIT
-          test -f "${GITHUB_WORKSPACE}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go"
+          test -f "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
           test -f "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go"
           test -f "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go"
           test -f "${GITHUB_WORKSPACE}/query/file_packed_interval_bench_test.go"
           test -f "${GITHUB_WORKSPACE}/query/file_packed_extrema_bench_test.go"
-          mkdir -p "${base_worktree}/internal/storeio" "${base_worktree}/query"
-          cp -- "${GITHUB_WORKSPACE}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-            "${base_worktree}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go"
+          mkdir -p "${base_worktree}/pkg/storeio" "${base_worktree}/query"
+          cp -- "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
+            "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
           cp -- "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
             "${base_worktree}/query/file_packed_count_bench_test.go"
-          cmp -- "${GITHUB_WORKSPACE}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go" \
-            "${base_worktree}/internal/storeio/compact_stream_codec_packed_equal_bench_test.go"
+          cmp -- "${GITHUB_WORKSPACE}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go" \
+            "${base_worktree}/pkg/storeio/compact_stream_codec_packed_equal_bench_test.go"
           cmp -- "${GITHUB_WORKSPACE}/query/file_packed_count_bench_test.go" \
             "${base_worktree}/query/file_packed_count_bench_test.go"
           cp -- "${GITHUB_WORKSPACE}/query/file_packed_order_bench_test.go" \
@@ -181,10 +181,10 @@ jobs:
           git -C "${base_worktree}" status --short > "${metadata}/base-worktree-status.txt"
 
           cd "${GITHUB_WORKSPACE}"
-          go test -run '^$' -c -o "${binaries}/head-storeio.test" ./internal/storeio
+          go test -run '^$' -c -o "${binaries}/head-storeio.test" ./pkg/storeio
           go test -run '^$' -c -o "${binaries}/head-query.test" ./query
           cd "${base_worktree}"
-          go test -run '^$' -c -o "${binaries}/base-storeio.test" ./internal/storeio
+          go test -run '^$' -c -o "${binaries}/base-storeio.test" ./pkg/storeio
           go test -run '^$' -c -o "${binaries}/base-query.test" ./query
           for binary in "${binaries}"/*.test; do
             test -x "${binary}"
@@ -198,22 +198,22 @@ jobs:
           set -euo pipefail
           evidence="${RUNNER_TEMP}/packed-simd"
           {
-            printf 'VIBEDB_TEST_REQUIRE_AVX2=%q go test -v -count=1 -timeout=5m ./internal/storeio -run %q\n' \
+            printf 'VIBEDB_TEST_REQUIRE_AVX2=%q go test -v -count=1 -timeout=5m ./pkg/storeio -run %q\n' \
               "${VIBEDB_TEST_REQUIRE_AVX2}" \
               'Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|CompactStream|CompactPrimaryStripe|PrimaryGraphIntegerExtrema)'
             printf 'go test -count=1 -timeout=5m ./query -run %q\n' \
               '^TestFilePacked(EqualityCount|OrderedCount|IntegerInterval|IntegerExtrema).*$'
-            printf 'VIBEDB_TEST_REQUIRE_AVX2=%q go test -v -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=5m ./internal/storeio -run %q\n' \
+            printf 'VIBEDB_TEST_REQUIRE_AVX2=%q go test -v -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=5m ./pkg/storeio -run %q\n' \
               "${VIBEDB_TEST_REQUIRE_AVX2}" \
               '^(TestCountCompactPacked(Equal|Less|Between)|TestCompactPacked|TestCompactInteger(Ordered|Interval|Extrema)|TestPrimaryGraphIntegerExtrema)'
           } > "${evidence}/focused-test-commands.txt"
-          go test -v -count=1 -timeout=5m ./internal/storeio \
+          go test -v -count=1 -timeout=5m ./pkg/storeio \
             -run 'Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|CompactStream|CompactPrimaryStripe|PrimaryGraphIntegerExtrema)' \
             2>&1 | tee "${evidence}/focused-storeio-tests.txt"
           go test -count=1 -timeout=5m ./query \
             -run '^TestFilePacked(EqualityCount|OrderedCount|IntegerInterval|IntegerExtrema).*$' \
             2>&1 | tee "${evidence}/focused-query-tests.txt"
-          go test -v -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=5m ./internal/storeio \
+          go test -v -race -gcflags=all=-d=checkptr=2 -count=1 -timeout=5m ./pkg/storeio \
             -run '^(TestCountCompactPacked(Equal|Less|Between)|TestCompactPacked|TestCompactInteger(Ordered|Interval|Extrema)|TestPrimaryGraphIntegerExtrema)' \
             2>&1 | tee "${evidence}/packed-race-checkptr-tests.txt"
 
@@ -237,9 +237,9 @@ jobs:
             printf 'GODEBUG=%s\n' "${GODEBUG}"
           } > "${evidence}/environment.txt"
           tests='Test(CountCompact|CompactPacked|CompactInteger(Ordered|Interval|Extrema)|PrimaryGraphIntegerExtrema)|^TestFilePacked(EqualityCount|OrderedCount|IntegerInterval|IntegerExtrema).*$'
-          printf 'GOAMD64=v1 GOEXPERIMENT=simd GODEBUG=cpu.avx2=off go test -v -count=1 -timeout=5m ./internal/storeio ./query -run %q\n' \
+          printf 'GOAMD64=v1 GOEXPERIMENT=simd GODEBUG=cpu.avx2=off go test -v -count=1 -timeout=5m ./pkg/storeio ./query -run %q\n' \
             "${tests}" > "${evidence}/commands.txt"
-          go test -v -count=1 -timeout=5m ./internal/storeio ./query \
+          go test -v -count=1 -timeout=5m ./pkg/storeio ./query \
             -run "${tests}" 2>&1 | tee "${evidence}/tests.txt"
 
       - name: Qualify AMD64 extrema AVX2 speed
@@ -252,7 +252,7 @@ jobs:
           set -euo pipefail
           test "$(go env GOARCH)" = amd64
           test "$(go env GOAMD64)" = v1
-          VIBEDB_TEST_REQUIRE_AVX2=1 go test -count=1 -timeout=5m ./internal/storeio \
+          VIBEDB_TEST_REQUIRE_AVX2=1 go test -count=1 -timeout=5m ./pkg/storeio \
             -run '^TestCountCompactPackedExtremaDispatchAVX2$'
           bash scripts/bench/run-packed-extrema-avx2.sh \
             "${RUNNER_TEMP}/packed-simd/avx2-extrema" \

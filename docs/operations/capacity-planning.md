@@ -109,5 +109,5 @@ under foreground pressure backoff, down to 12.5% rate). See
 
 - Listener defaults: [cmd/vibedb-shard/serve_rf3.go](../../cmd/vibedb-shard/serve_rf3.go)
 - Group and WAL bounds: [cmd/vibedb-shard/rf3_manifest.go](../../cmd/vibedb-shard/rf3_manifest.go), [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go)
-- Memory and disk admission: [internal/resourceguard/](../../internal/resourceguard/), [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
+- Memory and disk admission: [internal/resourceguard/](../../pkg/resourceguard/), [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
 - Migration budget: [internal/migrationbudget/budget.go](../../internal/migrationbudget/budget.go)

@@ -190,7 +190,7 @@ func TestEngineDependencyBoundaries(t *testing.T) {
 		root      string
 		forbidden []string
 	}{
-		{"internal/storeio", physical},
+		{"pkg/storeio", physical},
 		{"store/durable", storage},
 		{"query", adapters},
 	} {

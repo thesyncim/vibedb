@@ -8,8 +8,8 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 func TestObservabilityExportsHotShardUnsplittableMetrics(t *testing.T) {

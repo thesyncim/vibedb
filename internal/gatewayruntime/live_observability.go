@@ -16,8 +16,8 @@ import (
 
 	"github.com/thesyncim/vibedb-ext/statstatements"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/telemetry"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 	"github.com/thesyncim/vibekit/bytemap"
 )
 

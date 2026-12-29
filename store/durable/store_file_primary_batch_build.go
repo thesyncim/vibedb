@@ -6,7 +6,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // buildPrimaryBatchLeaves rewrites one frame per touched leaf, laying every frame

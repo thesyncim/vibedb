@@ -3,7 +3,7 @@ package durable
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // RawStreamFrameKind identifies the zero-transcode raw leaf layout yielded by

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/pkg/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibekit/bytemap"
 )

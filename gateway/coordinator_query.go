@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"

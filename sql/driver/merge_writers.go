@@ -6,7 +6,7 @@ import (
 
 	"github.com/thesyncim/vibejson/x/byteview"
 
-	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/pkg/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )

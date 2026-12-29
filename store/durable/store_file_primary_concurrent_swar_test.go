@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchcorpus"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func BenchmarkConcurrentCanonicalizeCompare(b *testing.B) {

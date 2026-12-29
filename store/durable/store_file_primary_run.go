@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A run is the waiting rows of one leaf that may need several leaves. Rows

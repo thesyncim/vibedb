@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func newTestCoordinator(t *testing.T, physical hlc.PhysicalClock, maxOffset time.Duration, iso IsolationLevel) (*InteractiveCoordinator, *MemoryDecisionStore, *MemoryParticipantStore, *hlc.Clock) {

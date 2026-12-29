@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func openRCUBenchTable(t testing.TB, count int, buffered bool) (*Table, *os.File, [][]byte) {

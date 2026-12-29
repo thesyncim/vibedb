@@ -39,7 +39,7 @@ uname -a > "${evidence_dir}/uname.txt"
 # Diagnostic only: io_uring is optional for production's automatic backend.
 # Preserve explicit skips when unavailable; a live-writer exclusion failure or
 # persistent post-SIGKILL lease still fails the command through pipefail.
-go test -v -count=1 -timeout=1m -run='^TestRegisteredWriterSIGKILLRelease$' ./internal/storeio \
+go test -v -count=1 -timeout=1m -run='^TestRegisteredWriterSIGKILLRelease$' ./pkg/storeio \
   | tee "${evidence_dir}/registered-writer-sigkill.txt"
 
 run_gate utc_tls ./internal/rafttransport TestPeerTLSIndependentUTCStepMatrix 2m

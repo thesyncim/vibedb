@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 func residentShareTestLedger(t *testing.T, bound uint64) *nodemem.Ledger {

@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb-corpus/index"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // lciMinLeaves gates lazy LCI1 construction so tiny tables (< 64 leaves) pay

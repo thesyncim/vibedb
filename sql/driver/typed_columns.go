@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibemem/memlife"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"

@@ -5,7 +5,7 @@ import (
 	"math"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 )
 
 const residentBudgetGrowQuantum = int64(256 << 10)

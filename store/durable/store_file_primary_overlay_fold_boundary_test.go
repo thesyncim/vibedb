@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // TestPrimaryOverlayFoldHidesRecordsAnEarlierFoldConsumed pins the lower

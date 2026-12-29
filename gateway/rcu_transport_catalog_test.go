@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/pkg/sequence"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 

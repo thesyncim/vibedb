@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/pkg/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"

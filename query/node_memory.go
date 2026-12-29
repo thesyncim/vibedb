@@ -3,7 +3,7 @@ package query
 import (
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 )
 
 // nodeAccount mirrors one per-statement budget's logical high-water into the

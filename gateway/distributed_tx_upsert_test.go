@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -103,7 +103,7 @@ var clusterUpsertGaps = map[string]string{
 // TestClusterUpsertMatchesPostgres runs the recorded cases in an interactive
 // transaction over in-memory shards.
 func TestClusterUpsertMatchesPostgres(t *testing.T) {
-	raw, err := os.ReadFile("../internal/stmt/testdata/upsert_pg16.json")
+	raw, err := os.ReadFile("../pkg/stmt/testdata/upsert_pg16.json")
 	if err != nil {
 		t.Fatal(err)
 	}

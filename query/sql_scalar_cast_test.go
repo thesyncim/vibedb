@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 func TestSQLScalarCastExactValuesRepresentationsAndLazyOwnership(t *testing.T) {

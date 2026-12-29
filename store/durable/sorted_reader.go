@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // SortedReader reads the documents of ascending keys from one snapshot. It
 // keeps the leaf of the last key, so the rows of a leaf share one lookup. The

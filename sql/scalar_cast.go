@@ -3,7 +3,7 @@ package sql
 import (
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 type scalarTypeSpec struct {

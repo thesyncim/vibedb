@@ -6,7 +6,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 type exactDiffEntry struct {

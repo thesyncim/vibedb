@@ -9,7 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibekit/crc32c"
 
 	vibejson "github.com/thesyncim/vibejson"

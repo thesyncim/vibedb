@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 func TestRF3ListenerSocketDemand(t *testing.T) {

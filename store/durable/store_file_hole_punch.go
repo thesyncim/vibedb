@@ -5,7 +5,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // fileStoreHolePunchCandidateRuns bounds the fragmented physical runs inspected

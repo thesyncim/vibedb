@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 // rf3SchemaControlServices retains the node-wide schema journal and artifacts.

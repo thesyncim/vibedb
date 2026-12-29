@@ -7,7 +7,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/pkg/graphwalk"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"

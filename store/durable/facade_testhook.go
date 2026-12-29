@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // CheckpointGroupFaultPhaseForFacadeTest names one post-I/O crash seam. It is
 // exported only for cross-package recovery qualification; production code must

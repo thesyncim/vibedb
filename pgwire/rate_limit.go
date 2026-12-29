@@ -1,7 +1,7 @@
 package pgwire
 
 import (
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibedb/pkg/settings"
 	"github.com/thesyncim/vibekit/ratelimit"
 )
 

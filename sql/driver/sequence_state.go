@@ -10,7 +10,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/pkg/sequence"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"

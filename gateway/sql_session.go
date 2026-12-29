@@ -5,9 +5,9 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
 )

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb-ext/statstatements"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/telemetry"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 func TestLiveObservabilityZeroAllocWhenDisabled(t *testing.T) {

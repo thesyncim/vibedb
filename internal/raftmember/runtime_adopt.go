@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 

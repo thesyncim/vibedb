@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 const (

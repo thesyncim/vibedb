@@ -12,8 +12,8 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/filterterm"
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/filterterm"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	queryengine "github.com/thesyncim/vibedb/query"
 	vibejson "github.com/thesyncim/vibejson"

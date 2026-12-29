@@ -6,10 +6,10 @@ import (
 	"crypto/sha256"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

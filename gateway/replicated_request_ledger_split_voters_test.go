@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func testLedgerMember(t testing.TB) (*RequestLedgerSplitVoters, RequestLedgerSplit, ledgerTransfer, string, raftstore.Key, [32]byte) {

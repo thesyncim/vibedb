@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchstats"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // The split workload appends splitRowsPerUpdate sequential rows per replicated

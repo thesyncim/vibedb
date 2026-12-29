@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
 )
 
 func snapshotTestVersion(t testing.TB, root string, data []byte) string {

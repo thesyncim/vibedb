@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"weak"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // On 32-bit targets, 4-byte alignment leaves only 3B after Kind, 0B after

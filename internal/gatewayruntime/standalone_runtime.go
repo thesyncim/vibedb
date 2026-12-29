@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/controllerlease"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 type standaloneOpsFlags struct {

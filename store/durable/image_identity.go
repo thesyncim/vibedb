@@ -1,6 +1,6 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
+import "github.com/thesyncim/vibedb/pkg/storeio"
 
 // ImageIdentity is an opaque, constant-size identity for one fully durable
 // reader-visible table image. It binds the durable store UUID, exact

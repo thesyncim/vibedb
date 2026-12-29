@@ -2,7 +2,7 @@ package gatewayruntime
 
 import (
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 // ListenerSocketDemand returns the worst-case accepted-connection descriptors

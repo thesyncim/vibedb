@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // A commit holds every page it writes in the cache, so one commit can write

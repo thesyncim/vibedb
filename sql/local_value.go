@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 // LocalValue returns the first part of an expression whose value depends on

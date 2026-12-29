@@ -3,10 +3,10 @@ package raftserve
 import (
 	"errors"
 	"github.com/thesyncim/vibedb/internal/multiraft"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/pkg/nodemem"
 )
 
 // Enqueue validates and reserves one exact command attempt before Host queue

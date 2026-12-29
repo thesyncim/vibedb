@@ -3,7 +3,7 @@ package query
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 

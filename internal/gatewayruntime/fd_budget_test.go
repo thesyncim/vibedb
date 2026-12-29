@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
 )
 
 func TestConfigListenerSocketDemand(t *testing.T) {

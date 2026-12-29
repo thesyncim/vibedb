@@ -7,7 +7,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/histcheck"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // Mutation selects one deliberately introduced bug. Each exists to prove

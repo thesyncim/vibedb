@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibemem/memlife"
 
-	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibedb/pkg/jsonb"
 )
 
 func (meta *tableMeta) hasJSONColumns() bool {

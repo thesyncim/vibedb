@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/pkg/sequence"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"

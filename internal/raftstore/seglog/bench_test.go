@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
+	"github.com/thesyncim/vibedb/pkg/storeio/zerospan"
 	"os"
 	"testing"
 )

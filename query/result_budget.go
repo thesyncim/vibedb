@@ -6,7 +6,7 @@ import (
 	"math"
 	"reflect"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 const (

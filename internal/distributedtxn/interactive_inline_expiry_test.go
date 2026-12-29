@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // inlineExpiryFixture is a coordinator whose wall clock (idle expiry) and

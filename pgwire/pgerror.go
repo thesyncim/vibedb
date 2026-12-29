@@ -12,9 +12,9 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/settings"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/pkg/resourceguard"
+	"github.com/thesyncim/vibedb/pkg/settings"
+	"github.com/thesyncim/vibedb/pkg/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

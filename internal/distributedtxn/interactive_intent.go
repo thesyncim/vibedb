@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/pkg/settings"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

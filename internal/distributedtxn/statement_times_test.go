@@ -5,7 +5,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 // A row's times must follow it through overwrite, rollback, spill records and

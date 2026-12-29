@@ -80,7 +80,7 @@ filter, and integer sum kernels, which accept more widths. Exact decimal
 | Path | Kernel | Vector threshold |
 | --- | --- | --- |
 | Page checksum (`page_checksum_simd_*.go`) | CRC32C by carry-less multiplication | 256 bytes with `PMULL` or `VPCLMULQDQ`, 128 bytes with AVX and `PCLMULQDQ`; shorter pages use `hash/crc32` |
-| Zero padding ([`zerospan`](../internal/storeio/zerospan/span.go)) | Checks that reserved bytes are zero and measures zero suffixes | 64 bytes on arm64; amd64 uses the scalar 32-byte block |
+| Zero padding ([`zerospan`](../pkg/storeio/zerospan/span.go)) | Checks that reserved bytes are zero and measures zero suffixes | 64 bytes on arm64; amd64 uses the scalar 32-byte block |
 | Leaf and column codecs (`internal/storeio`) | FOR group unpacking, ALP decoding, `BWV1` byte slices, FSST scanning, dictionary masks, zone maps | Per codec |
 | Term leaves and postings (`internal/storeio`, `internal/pgfts`, `internal/tin`) | 128-value bit-packed block decoding, roaring set operations | One full block |
 | Column batches (`internal/columnbatch`, `internal/colwire`) | Unpacking, filters, reductions, null bitmaps, JSON escape search | Per kernel |
@@ -89,7 +89,7 @@ filter, and integer sum kernels, which accept more widths. Exact decimal
 | SQL and JSON scanning (`sql`, `internal/jsonb`, `internal/textscan`) | Whitespace, identifiers, digits, string ends, escapes | 16 bytes |
 
 `zerospan` replaces the per-package padding loops in the storage and
-log decoders. [`All`](../internal/storeio/zerospan/span.go) accepts an
+log decoders. [`All`](../pkg/storeio/zerospan/span.go) accepts an
 empty slice and reports whether every byte is zero, and `Trailing`
 returns the exact length of the zero suffix by scanning from the end.
 Superblocks, sealed containers, checkpoint certificates, Raft log
@@ -141,11 +141,11 @@ scalar `ScoreSingle`.
 ## Graph adjacency
 
 Two distinct kernels operate during traversal.
-[Membership](../internal/graphwalk/packed.go) tests whether a packed
+[Membership](../pkg/graphwalk/packed.go) tests whether a packed
 batch already contains the target vertex before enqueuing that layer.
 Batches of at least 16 bytes (four IDs) use vectors:
-[AVX2](../internal/graphwalk/packed_amd64.go) compares two vectors of
-eight IDs, while [NEON](../internal/graphwalk/packed_arm64.go) compares
+[AVX2](../pkg/graphwalk/packed_amd64.go) compares two vectors of
+eight IDs, while [NEON](../pkg/graphwalk/packed_arm64.go) compares
 four vectors of four IDs, and both finish with narrower vectors and
 then single IDs.
 
@@ -187,7 +187,7 @@ lengths, offsets, and boundary values:
 
 | Area | Test |
 | --- | --- |
-| Zero padding | `TestPaddingParity` in [zerospan](../internal/storeio/zerospan/span_test.go) |
+| Zero padding | `TestPaddingParity` in [zerospan](../pkg/storeio/zerospan/span_test.go) |
 | Column batches | `TestSIMDVsScalarParity` in [columnbatch](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/simd_codec_test.go) |
 | Bitmaps and visible sums | `TestDenseParity` in `internal/bitmap`, `TestVisibleSumParity` in `internal/delta` |
 | PostgreSQL input | `TestPGInputSIMDScanMatchesNaive` and `TestByteaVectorParity` in `internal/pginput` |
@@ -204,11 +204,11 @@ workflows repeat the packed-count tests on amd64 with AVX2 disabled.
 
 | Area | Source |
 | --- | --- |
-| Packed pages | [Codecs](../internal/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go` and [filter dispatch](../internal/storeio/primary_graph_unified_filter.go) |
-| Checksums and padding | [NEON CRC32C](../internal/storeio/page_checksum_simd_arm64.go), [AVX CRC32C](../internal/storeio/page_checksum_simd_amd64.go), [zerospan](../internal/storeio/zerospan/) |
+| Packed pages | [Codecs](../pkg/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go` and [filter dispatch](../pkg/storeio/primary_graph_unified_filter.go) |
+| Checksums and padding | [NEON CRC32C](../pkg/storeio/page_checksum_simd_arm64.go), [AVX CRC32C](../pkg/storeio/page_checksum_simd_amd64.go), [zerospan](../pkg/storeio/zerospan/) |
 | Batch filters | [NEON masks](../query/vec_batch_simd_arm64.go), [AVX2 masks](../query/vec_batch_simd_amd64.go), and [tests](../query/vec_filter_pack_test.go) |
 | Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
 | Text retrieval | [ASCII folding](https://github.com/thesyncim/vibetin/blob/main/tin/fold_wide.go), [batch scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25_wide.go) and [scalar scores](https://github.com/thesyncim/vibetin/blob/main/tin/bm25.go) |
-| Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../internal/graphwalk/packed.go) |
+| Graph traversal | [Target extraction](https://github.com/thesyncim/vibegraph/blob/main/graph/targets_arm64.go) and [membership](../pkg/graphwalk/packed.go) |
 | Vectors | [HNSW distances](https://github.com/thesyncim/vibevec/blob/main/hnsw/distance_arm64.go), [MaxSim](https://github.com/thesyncim/vibevec/blob/main/colbert/maxsim_arm64.go), and [bitmaps](https://github.com/thesyncim/vibekit/blob/main/bitmap/dense_arm64.go) |
 | Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

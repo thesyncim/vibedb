@@ -433,5 +433,5 @@ limits.
 ## Source map
 
 - [vibedb.go](../../vibedb.go) · [query/](../../query/) · [sql/parser.go](../../sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
-- [sql/driver/staged_commit.go](../../sql/driver/staged_commit.go) · [internal/nodemem/plan.go](../../internal/nodemem/plan.go) · [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go) · [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
+- [sql/driver/staged_commit.go](../../sql/driver/staged_commit.go) · [internal/nodemem/plan.go](../../pkg/nodemem/plan.go) · [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go) · [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
 - [gateway/profile.go](../../gateway/profile.go) · [shardservice/replicated_server.go](../../shardservice/replicated_server.go) · [store/durable/store_file_options.go](../../store/durable/store_file_options.go) · [internal/raftstore/types.go](../../internal/raftstore/types.go)

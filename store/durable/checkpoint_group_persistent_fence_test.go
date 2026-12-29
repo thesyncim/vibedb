@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func TestCheckpointGroupMissingCertificateOnlyAdmitsCleanActivation(t *testing.T) {

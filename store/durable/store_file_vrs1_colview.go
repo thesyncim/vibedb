@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 var _ colview.TableReader = (*TableVRS1Index)(nil)

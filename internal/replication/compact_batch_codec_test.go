@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 func makeMutationWorkload(name string, n int) []Mutation {

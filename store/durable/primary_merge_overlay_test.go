@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 func naiveChooseSlot(hash uint64, used [4]uint64) (uint8, bool) {

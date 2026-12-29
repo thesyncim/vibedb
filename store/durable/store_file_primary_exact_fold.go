@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // primaryExactFoldPlan is one touched (index, term)'s dirty classification

@@ -3,7 +3,7 @@ package durable
 import (
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
 // checkpointDescs exposes every raw overlay publication in

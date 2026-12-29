@@ -3,7 +3,7 @@ package query
 import (
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/filterterm"
+	"github.com/thesyncim/vibedb/pkg/filterterm"
 )
 
 // GROUP BY key encoding.

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibedb/pkg/jsonb"
 )
 
 func evalMultiMemberRef(entities []MultiMemberEntity, links []MultiMemberLink, q MultiMemberQuery) []MultiMemberRow {

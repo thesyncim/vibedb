@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/pkg/pginput"
 )
 
 // BlitKind selects the columnar binary encoding emitted into PostgreSQL
