@@ -186,13 +186,6 @@ func appendCanonicalTimestampUTC(dst []byte, tm time.Time) []byte {
 	return sqlast.AppendCanonicalTimestamptzUTC(dst, tm)
 }
 
-// addPGInterval adds years, months, days, and sub-day duration to ts using
-// PostgreSQL's month-end clamping semantics (e.g. Jan 31 + 1 month = Feb 28
-// rather than Go's time.AddDate overflow to Mar 3).
-func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) time.Time {
-	return sqldatetime.AddPGInterval(ts, years, months, days, dur)
-}
-
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
 	years, months, days, dur, ok := parsePGInterval(intervalStr)
 	if !ok && !subtract {
@@ -211,10 +204,6 @@ func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtra
 	}
 	*arena = out
 	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
-}
-
-func parseTimestampForArith(s string) (time.Time, bool, bool) {
-	return sqldatetime.ParseTimestampForArith(s)
 }
 
 // intervalRangeError reports component-wise interval overflow (SQLSTATE 22008).
