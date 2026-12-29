@@ -57,7 +57,7 @@ func TestOwnedSourceHasNoLegacyErrorNamespace(t *testing.T) {
 	directories := []string{
 		storeDir,
 		filepath.Join(storeDir, "durable"),
-		filepath.Join(storeDir, "..", "internal", "storeio"),
+		filepath.Join(storeDir, "..", "pkg", "storeio"),
 	}
 	for _, directory := range directories {
 		err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, walkErr error) error {

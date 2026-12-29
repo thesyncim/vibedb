@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/holepunch"
 	"github.com/thesyncim/vibekit/nodemem"

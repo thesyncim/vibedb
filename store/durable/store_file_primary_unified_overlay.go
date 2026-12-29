@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
