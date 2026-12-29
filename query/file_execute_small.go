@@ -613,7 +613,7 @@ func (p *plan) classifyRawPhase(ctx *execCtx, cols []int, text *[]byte, w *Works
 		}
 		need += escaped
 	}
-	return ctx.classifyColumns(p, cols, text, need, false, w)
+	return ctx.classifyColumns(p, cols, text, need, 0, false, w)
 }
 
 func (p *plan) classifyRawPhases(ctx *execCtx, w *Workspace) error {

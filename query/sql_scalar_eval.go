@@ -19,14 +19,12 @@ func (r *statementScalar) evalNodes(
 	cancel *CancelFlag,
 ) error {
 	r.values = resize(r.values, len(r.nodes))
+	checkCancel := cancel != nil
 	for i := start; i < end; i++ {
-		// One source row may carry the parser's full bounded scalar program
-		// (many output expressions, each with nested arithmetic). Row-level
-		// checkpoints alone would make cancellation wait for that whole program.
-		// The nil flag remains one predictable branch and the armed atomic load is
-		// amortized across cancellationCheckMask+1 nodes.
-		if err := cancel.checkpoint(i - start); err != nil {
-			return err
+		if checkCancel {
+			if err := cancel.checkpoint(i - start); err != nil {
+				return err
+			}
 		}
 		write := i
 		node := &r.nodes[i]

@@ -151,6 +151,8 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 	return nil
 }
 
+var emptyDriverBytes = []byte{}
+
 func (r *rows) value(cell query.Cell) sqldriver.Value {
 	switch cell.Kind() {
 	case query.TypeNull:
@@ -179,14 +181,14 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 	case query.TypeString:
 		value, _ := cell.TextBytes()
 		if len(value) == 0 {
-			return []byte{}
+			return emptyDriverBytes
 		}
 		return value
 	default:
 		if raw := cell.Payload(); len(raw) != 0 {
 			return raw
 		}
-		return []byte{}
+		return emptyDriverBytes
 	}
 }
 

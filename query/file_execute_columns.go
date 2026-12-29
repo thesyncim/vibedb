@@ -145,7 +145,7 @@ func (c *columnValues) extract(
 			textNeed += need
 			c.rest = append(c.rest, col)
 		}
-		if err := ctx.classifyColumns(p, c.rest, text, textNeed, false, w); err != nil {
+		if err := ctx.classifyColumns(p, c.rest, text, textNeed, 0, false, w); err != nil {
 			return err
 		}
 	}
