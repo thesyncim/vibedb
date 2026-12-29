@@ -552,17 +552,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		return err
 	}
 	var key string
-	if len(state.incarnation.primaries) > 1 {
-		c.insertKeyRaw, key, _, err = appendTableDocumentKeyBudgeted(
-			c.insertKeyRaw[:0], document, state.incarnation,
-			limits.MaxKeyBytes, &s.budget,
-		)
-	} else {
-		c.insertKeyRaw, key, _, err = appendDocumentKeyBudgeted(
-			c.insertKeyRaw[:0], document, state.primaryKey,
-			state.primary, limits.MaxKeyBytes, &s.budget,
-		)
-	}
+	c.insertKeyRaw, key, err = state.appendKeyBudgeted(c.insertKeyRaw[:0], document, &s.budget)
 	if err != nil {
 		return err
 	}
@@ -734,6 +724,15 @@ func (s *insertSelectStream) writtenByStatement(key string) bool {
 // should run as an implicit transaction so that it can stream. The
 // transaction rechecks eligibility against its own view and falls back to
 // the statement-local path when that fails. The caller holds d.mu.
+func (state *txTable) appendKeyBudgeted(dst, doc []byte, budget *insertSelectIntermediateBudget) ([]byte, string, error) {
+	if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
+		raw, key, _, err := appendTableDocumentKeyBudgeted(dst, doc, state.incarnation, state.limits.MaxKeyBytes, budget)
+		return raw, key, err
+	}
+	raw, key, _, err := appendDocumentKeyBudgeted(dst, doc, state.primaryKey, state.primary, state.limits.MaxKeyBytes, budget)
+	return raw, key, err
+}
+
 func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) bool {
 	if !insertSelectStreaming || m.Kind() != query.DMLInsert || prepared == nil || prepared.mutation != m ||
 		prepared.insertSource == nil || prepared.hasTempDep || !txSpillSupported || c.tx != nil {

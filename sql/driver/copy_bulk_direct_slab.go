@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/thesyncim/vibecodec/colview"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
@@ -201,7 +202,7 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 		dst := &chunk.cols[h]
 		dst.kind = cb.Kind
 		if cb.NullCount > 0 {
-			words := (rows + 63) >> 6
+			words := colview.NullBitmapWords(rows)
 			dst.nulls = slices.Grow(dst.nulls[:0], words)[:words]
 			copy(dst.nulls, cb.Nulls[:words])
 			dst.nullCount = cb.NullCount
@@ -416,7 +417,7 @@ func copySlabBytes(cols []copySlabColChunk) int {
 }
 
 func isNullBit(words []uint64, row int) bool {
-	return (words[row>>6] & (uint64(1) << (uint(row) & 63))) != 0
+	return colview.IsNullBit(words, row)
 }
 
 func setNullBit(words []uint64, row int) {
@@ -535,7 +536,6 @@ func (s *txCopyBulkSlab) locateRow(absRow int) (chunkIdx, rowInChunk int) {
 	return len(s.chunks) - 1, s.chunks[len(s.chunks)-1].rows - 1
 }
 
-// buildTypedIngestSource constructs a zero-copy CopyTypedIngestSource over s.
 func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSource, error) {
 	if err := s.ensureSorted(); err != nil {
 		return nil, err
@@ -579,7 +579,7 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 				}
 			}
 			// Gather cross-chunk or out-of-order window into reusable winScratch.
-			words := (maxCount + 63) >> 6
+			words := colview.NullBitmapWords(maxCount)
 			for h := range holes {
 				w := &s.winScratch[h]
 				w.kind = s.chunks[0].cols[h].kind
@@ -642,36 +642,33 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 					ci++
 					off = 0
 				}
-				for h := range holes {
-					dst[h] = s.winScratch[h].toStoreioColumn(0, maxCount)
-				}
-				return dst
-			}
-			for i := range maxCount {
-				logical := int(s.order[rowStart+i])
-				ci, off := s.locateRow(logical)
-				ch := &s.chunks[ci]
-				for h := range holes {
-					src := &ch.cols[h]
-					w := &s.winScratch[h]
-					if src.nullCount > 0 && isNullBit(src.nulls, off) {
-						setNullBit(w.nulls, i)
-						w.nullCount++
-						if w.kind == CopyColumnBytes {
+			} else {
+				for i := range maxCount {
+					logical := int(s.order[rowStart+i])
+					ci, off := s.locateRow(logical)
+					ch := &s.chunks[ci]
+					for h := range holes {
+						src := &ch.cols[h]
+						w := &s.winScratch[h]
+						if src.nullCount > 0 && isNullBit(src.nulls, off) {
+							setNullBit(w.nulls, i)
+							w.nullCount++
+							if w.kind == CopyColumnBytes {
+								w.offsets = append(w.offsets, uint32(len(w.data)))
+							}
+							continue
+						}
+						switch w.kind {
+						case CopyColumnInt64:
+							w.ints[i] = src.ints[off]
+						case CopyColumnFloat64:
+							w.floats[i] = src.floats[off]
+						case CopyColumnBool:
+							w.bools[i] = src.bools[off]
+						case CopyColumnBytes:
+							w.data = append(w.data, src.data[src.offsets[off]:src.offsets[off+1]]...)
 							w.offsets = append(w.offsets, uint32(len(w.data)))
 						}
-						continue
-					}
-					switch w.kind {
-					case CopyColumnInt64:
-						w.ints[i] = src.ints[off]
-					case CopyColumnFloat64:
-						w.floats[i] = src.floats[off]
-					case CopyColumnBool:
-						w.bools[i] = src.bools[off]
-					case CopyColumnBytes:
-						w.data = append(w.data, src.data[src.offsets[off]:src.offsets[off+1]]...)
-						w.offsets = append(w.offsets, uint32(len(w.data)))
 					}
 				}
 			}

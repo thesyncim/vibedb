@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -33,10 +32,7 @@ func (s *stmt) queryTransactionRows(ctx context.Context, args []any, primaryPath
 		return nil, s.missingDependency(s.query.Table(), true)
 	}
 	if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
-		return nil, fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, s.query.Table(),
-		)
+		return nil, errUnpopulatedMatView(s.query.Table())
 	}
 	if candidateRead && !primaryPathsMatchTable(primaryPaths, state.primaryKey, state.primaryKeys) {
 		return nil, errors.New("vibedb: candidate primary path does not match the live table")
@@ -152,10 +148,7 @@ func (s *stmt) queryTransactionCatalog(ctx context.Context, args []any, open pag
 	for _, dependency := range s.dependencies {
 		if st := s.conn.tx.tables.get(dependency.name); st != nil && st.incarnation != nil &&
 			st.incarnation.meta.isUnpopulatedMatView() {
-			return nil, fmt.Errorf(
-				"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-				ErrMaterializedViewNotPopulated, dependency.name,
-			)
+			return nil, errUnpopulatedMatView(dependency.name)
 		}
 	}
 	if open != nil && s.pageJoinEligible(false) {
@@ -165,11 +158,7 @@ func (s *stmt) queryTransactionCatalog(ctx context.Context, args []any, open pag
 		if err != nil {
 			return nil, err
 		}
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		s.conn.open = true
-		return s.conn.resetRows(s, cursor, nil), nil
+		return s.openRowsChecked(ctx, cursor)
 	}
 	if s.txDirectJoinEligible() {
 		txJoinSrc := s.conn.bindTransactionJoinIndexSource(s.conn.tx, s.dependencies)
@@ -186,11 +175,7 @@ func (s *stmt) queryTransactionCatalog(ctx context.Context, args []any, open pag
 		if err != nil {
 			return nil, err
 		}
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		s.conn.open = true
-		return s.conn.resetRows(s, cursor, nil), nil
+		return s.openRowsChecked(ctx, cursor)
 	}
 	if len(s.dependencies) == 0 && s.query.Table() == "" {
 		return s.runQuerySource(ctx, args, query.Source{})

@@ -256,184 +256,9 @@ type memoryChange struct {
 	keyBuf  []byte
 }
 
-// memoryChangeAccess adapts a memory or temporary table to tableaccess for
-// UPDATE and DELETE, supporting in-place mutations, key moves, and deletes
-// with undo rollback and row-by-row uniqueDirectory checks.
-type memoryChangeAccess struct {
-	c             *conn
-	table         *tempTable
-	undo          []memoryUndo
-	before        *memoryRows
-	raw           []byte
-	marked        bool
-	privateDelete bool
-}
-
-func (a *memoryChangeAccess) Reader(string) (tableaccess.Reader, error) { return a, nil }
-func (a *memoryChangeAccess) Writer(string) (tableaccess.Writer, error) { return a, nil }
-func (a *memoryChangeAccess) Ordered() bool                             { return false }
-func (a *memoryChangeAccess) Commit(context.Context) error              { return nil }
-func (a *memoryChangeAccess) Rollback() error                           { return a.RollbackTo(nil, tableaccess.Mark{}) }
-
-func (a *memoryChangeAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Pushdown, int, tableaccess.Sink) error {
-	return tableaccess.ErrUnsupported
-}
-
-func (a *memoryChangeAccess) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
-	return tableaccess.ErrUnsupported
-}
-
-func (a *memoryChangeAccess) Mark(context.Context) (tableaccess.Mark, error) {
-	if a.marked {
-		return tableaccess.Mark{}, tableaccess.ErrUnsupported
-	}
-	a.marked = true
-	if a.table.rows.columns != nil {
-		before := a.table.rows
-		before.unique = nil
-		a.before = &before
-	}
-	return tableaccess.Mark{At: 1}, nil
-}
-
-func (a *memoryChangeAccess) Release(context.Context, tableaccess.Mark) error {
-	a.marked, a.before = false, nil
-	return nil
-}
-
-func (a *memoryChangeAccess) RollbackTo(context.Context, tableaccess.Mark) error {
-	t := a.table
-	// A failed child cascade trigger rolls back tempCatalog's snapshot,
-	// replacing c.temps.tables[t.name] with a clone of the post-Apply state.
-	// Undo this statement's writes on that live table so parent rows revert too.
-	if a.c != nil && a.c.temps != nil {
-		if live := a.c.temps.tables.get(t.name); live != nil && live != t {
-			t = live
-			a.table = live
-		}
-	}
-	if a.before != nil {
-		t.rows = *a.before
-		a.forget()
-		return nil
-	}
-	for i := len(a.undo) - 1; i >= 0; i-- {
-		u := &a.undo[i]
-		if u.old == nil {
-			t.rows.remove(u.key)
-		} else {
-			t.rows.put(u.key, u.old)
-		}
-	}
-	a.forget()
-	return nil
-}
-
-func (a *memoryChangeAccess) forget() {
-	clear(a.undo)
-	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
-		a.undo = nil
-	}
-	if cap(a.raw) > maxRetainedAccessBytes {
-		a.raw = nil
-	}
-}
-
-func (a *memoryChangeAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
-	for i, key := range keys {
-		if i&255 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-		}
-		_, document := a.table.rows.readKey(byteview.String(key), &a.raw)
-		if found[i] = document != nil; found[i] {
-			dst.Append(key, document)
-		}
-	}
-	return nil
-}
-
-func (a *memoryChangeAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
-	t := a.table
-	unique := hasUniqueIndex(t.meta.Indexes)
-	for i := range c.Len() {
-		if i&255 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				return i, err
-			}
-		}
-		kind := c.Kind(i)
-		switch kind {
-		case tableaccess.Delete:
-			rawOld, _ := c.Old(i)
-			oldKey := byteview.String(rawOld)
-			oldRow, old := t.rows.readKey(oldKey, nil)
-			if old == nil {
-				continue
-			}
-			var ownedOldKey string
-			if a.before == nil && !a.privateDelete {
-				ownedOldKey = t.rows.key(t.rows.order[oldRow])
-			}
-			t.rows.removeRow(oldKey, a.privateDelete)
-			if a.before == nil && !a.privateDelete {
-				a.undo = append(a.undo, memoryUndo{key: ownedOldKey, old: old})
-			}
-		case tableaccess.Update:
-			rawOld, _ := c.Old(i)
-			rawNew, document := c.New(i)
-			oldKey := byteview.String(rawOld)
-			newKey := byteview.String(rawNew)
-			moves := c.Moves(i)
-			oldRow, old := t.rows.readKey(oldKey, nil)
-			if old == nil {
-				return i, ErrTransactionConflict
-			}
-			if moves && t.rows.contains(newKey) {
-				return i, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
-			}
-			var directory *uniqueDirectory
-			if unique {
-				var err error
-				if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
-					return i, err
-				}
-				if err := directory.check(&t.rows, newKey, document, oldRow); err != nil {
-					return i, err
-				}
-				if !moves {
-					directory.keep = true
-				}
-			}
-			if moves {
-				var ownedOldKey string
-				if a.before == nil {
-					ownedOldKey = t.rows.key(t.rows.order[oldRow])
-				}
-				t.rows.remove(oldKey)
-				ownedNewKey, _ := t.rows.insert(newKey, document)
-				if a.before == nil {
-					a.undo = append(a.undo,
-						memoryUndo{key: ownedOldKey, old: old},
-						memoryUndo{key: ownedNewKey, old: nil},
-					)
-				}
-			} else {
-				ownedKey, _ := t.rows.put(oldKey, document)
-				if directory != nil {
-					directory.keep = false
-				}
-				if a.before == nil {
-					a.undo = append(a.undo, memoryUndo{key: ownedKey, old: old})
-				}
-			}
-		default:
-			return i, tableaccess.ErrUnsupported
-		}
-	}
-	return c.Len(), nil
-}
+// memoryChangeAccess reuses memoryAccess with changeMode semantics for UPDATE
+// and DELETE.
+type memoryChangeAccess = memoryAccess
 
 // memoryChangedForeignKeys checks outgoing foreign keys, propagates incoming
 // actions (CASCADE, SET NULL, SET DEFAULT, RESTRICT, NO ACTION), and updates
@@ -447,12 +272,6 @@ type memoryChangedForeignKeys struct {
 	pending      *fkMutationPlan
 	changes      []keptChange
 	arena        []byte
-}
-
-func (k *memoryChangedForeignKeys) keep(b []byte) []byte {
-	start := len(k.arena)
-	k.arena = append(k.arena, b...)
-	return k.arena[start:len(k.arena):len(k.arena)]
 }
 
 func (k *memoryChangedForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
@@ -631,7 +450,7 @@ func (c *conn) changeRowsMemory(
 	wrap := tbl.asTableWrapper()
 	defer func() {
 		access.forget()
-		access.c, access.table, access.before, access.marked, access.privateDelete = nil, nil, nil, false, false
+		access.c, access.table, access.before, access.marked, access.privateDelete, access.changeMode = nil, nil, nil, false, false, false
 		if m.keys.pending != nil {
 			m.keys.pending.close()
 		}
@@ -712,24 +531,10 @@ func (c *conn) changeRowsMemory(
 			return nil, err
 		}
 		keys = w.joined.keys
-	} else if !isUpdate {
-		var point *sqlast.Expr
-		if !actions && returning == nil && tbl.incoming == 0 && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && filter != nil && filter.Where != nil {
-			point = s.memoryMutationPoint(tbl, filter.Where)
-		}
-		if point != nil {
-			keys, _, _, err = c.matchMemoryPoint(s, tbl, point, args)
-		} else if tbl.rows.count == 0 {
-			keys = nil
-		} else {
-			keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl, m)
-		}
-		if err != nil {
-			return nil, err
-		}
 	} else {
 		var point *sqlast.Expr
-		if c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && filter != nil && filter.Where != nil {
+		allowPoint := isUpdate || (!actions && returning == nil && tbl.incoming == 0)
+		if allowPoint && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && filter != nil && filter.Where != nil {
 			point = s.memoryMutationPoint(tbl, filter.Where)
 		}
 		if point != nil {
@@ -784,7 +589,7 @@ func (c *conn) changeRowsMemory(
 
 	privateDelete := !isUpdate && len(keys) == 1 && !actions && returning == nil &&
 		c.memory != nil && c.triggerDepth == 0 && !c.inActiveTx() && len(tbl.fks) == 0 && tbl.incoming == 0
-	access.c, access.table, access.privateDelete = c, tbl, privateDelete
+	access.c, access.table, access.privateDelete, access.changeMode = c, tbl, privateDelete, true
 	rows := dml.Rows{Reader: access, Keys: keys}
 	if isUpdate {
 		w.update.Select(rows)

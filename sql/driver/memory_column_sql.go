@@ -16,6 +16,40 @@ import (
 // These are admission thresholds for an encoding, never SQL limits.
 const maxColumnTextBytes = 256
 
+func classifyMemoryColumnField(field *schemaFieldMeta, name, primaryKey string) (lo, hi int64, isText, isPK bool, docExtra int, ok bool) {
+	if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.ExactNumeric {
+		return 0, 0, false, false, 0, false
+	}
+	width, limit := classifyTypedSQLType(field.SQLType)
+	if field.SQLType != "" && width < typedInt2 && width != typedVarchar {
+		return 0, 0, false, false, 0, false
+	}
+	lo, hi = math.MinInt64, math.MaxInt64
+	if width >= typedInt2 {
+		bits := width.integerBits()
+		lo, hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
+	} else if width == typedVarchar {
+		hi = int64(limit)
+	}
+	isPK = field.Path == primaryKey
+	switch store.SchemaType(field.Types) &^ store.SchemaNull {
+	case store.SchemaInteger:
+		return lo, hi, false, isPK, 20, true
+	case store.SchemaString:
+		return lo, hi, true, isPK, 6*maxColumnTextBytes + 2, true
+	default:
+		return 0, 0, false, false, 0, false
+	}
+}
+
+func columnFieldPrefix(i int, name string) []byte {
+	sep := byte(',')
+	if i == 0 {
+		sep = '{'
+	}
+	return append(appendJSONString([]byte{sep}, name), ':')
+}
+
 func (t *tempTable) newColumns(insert *sqlast.InsertStmt, order []uint32) *memoryColumns {
 	schema := t.meta.Schema
 	if schema == nil || len(schema.Fields) != len(order) || len(order) == 0 || len(order) > 64 ||
@@ -40,45 +74,23 @@ func (t *tempTable) newColumns(insert *sqlast.InsertStmt, order []uint32) *memor
 				break
 			}
 		}
-		if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.ExactNumeric {
-			return nil
-		}
-		width, limit := classifyTypedSQLType(field.SQLType)
-		if field.SQLType != "" && width < typedInt2 && width != typedVarchar {
+		lo, hi, isText, isPK, extra, ok := classifyMemoryColumnField(field, name, t.meta.PrimaryKey)
+		if !ok {
 			return nil
 		}
 		// Use the schema's name. The INSERT parser arena may be recycled.
 		f := &d.fields[i]
 		f.name = field.Path[1:]
-		sep := byte(',')
-		if i == 0 {
-			sep = '{'
-		}
-		f.prefix = append(appendJSONString([]byte{sep}, name), ':')
-		f.lo, f.hi = math.MinInt64, math.MaxInt64
-		if width >= typedInt2 {
-			bits := width.integerBits()
-			f.lo, f.hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
-		} else if width == typedVarchar {
-			f.hi = int64(limit)
-		}
-		maxDoc += len(f.prefix)
-		switch store.SchemaType(field.Types) &^ store.SchemaNull {
-		case store.SchemaInteger:
-			maxDoc += 20
-			if field.Path == t.meta.PrimaryKey {
-				d.primary = i
-			}
-		case store.SchemaString:
-			maxDoc += 6*maxColumnTextBytes + 2
-			if field.Path == t.meta.PrimaryKey {
-				d.primary = i
+		f.prefix = columnFieldPrefix(i, name)
+		f.lo, f.hi = lo, hi
+		maxDoc += len(f.prefix) + extra
+		if isPK {
+			d.primary = i
+			if isText {
 				d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
-			} else {
-				f.text = &memoryDictionary{}
 			}
-		default:
-			return nil
+		} else if isText {
+			f.text = &memoryDictionary{}
 		}
 	}
 	if d.primary < 0 || maxDoc > tempMutationLimits().MaxDocumentBytes {

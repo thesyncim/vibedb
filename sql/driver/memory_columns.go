@@ -265,18 +265,17 @@ func (d *memoryColumns) appendID(row int, first, id int64) bool {
 	return true
 }
 
-func (m *memoryRows) columnRow(id int64) int {
-	d := m.columns
-	if d.gap == 0 || id-m.first < int64(d.gap) {
-		if uint64(id-m.first) < uint64(m.count) {
-			return int(id - m.first)
+func (d *memoryColumns) idRow(first int64, count int, id int64) int {
+	if d.gap == 0 || id-first < int64(d.gap) {
+		if uint64(id-first) < uint64(count) {
+			return int(id - first)
 		}
 		return -1
 	}
-	lo, hi := d.gap, m.count
+	lo, hi := d.gap, count
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		k := d.id(mid, m.first)
+		k := d.id(mid, first)
 		if k < id {
 			lo = mid + 1
 		} else if k > id {
@@ -286,6 +285,10 @@ func (m *memoryRows) columnRow(id int64) int {
 		}
 	}
 	return -1
+}
+
+func (m *memoryRows) columnRow(id int64) int {
+	return m.columns.idRow(m.first, m.count, id)
 }
 
 func (d *memoryColumns) appendDocument(dst []byte, row int, first int64) []byte {

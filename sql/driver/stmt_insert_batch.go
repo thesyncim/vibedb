@@ -178,10 +178,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	return execDirectInsertMultiLocked(db, t, ins, sc, plan, k, outAffected, outErrs)
 }
 
-func eligibleForDirectInsertBatch(p *Prepared, ctx context.Context, k, paramCount, affLen, errsLen int) (*conn, *sqlast.InsertStmt, bool) {
-	if k > fastInsertBatchInlineCap || affLen < k || errsLen < k || paramCount < 1 || paramCount > DirectInsertMaxParams {
-		return nil, nil, false
-	}
+func (p *Prepared) eligibleForDirectWrite(ctx context.Context) (*conn, *stmt, bool) {
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil {
 		return nil, nil, false
@@ -192,15 +189,23 @@ func eligibleForDirectInsertBatch(p *Prepared, ctx context.Context, k, paramCoun
 	s := p.statement
 	c := p.session.conn
 	if p.session.state != SessionIdle || p.session.current != nil ||
-		c.activeRole != "" || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
 		c.pointExecution() != nil || s.mutationCTE || s.mutation == nil ||
 		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
 		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
 		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
-		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		c.db == nil || (c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
 		return nil, nil, false
 	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindInsert || s.tree.Insert == nil || c.db == nil {
+	return c, s, true
+}
+
+func eligibleForDirectInsertBatch(p *Prepared, ctx context.Context, k, paramCount, affLen, errsLen int) (*conn, *sqlast.InsertStmt, bool) {
+	if k > fastInsertBatchInlineCap || affLen < k || errsLen < k || paramCount < 1 || paramCount > DirectInsertMaxParams {
+		return nil, nil, false
+	}
+	c, s, ok := p.eligibleForDirectWrite(ctx)
+	if !ok || c.activeRole != "" || s.tree == nil || s.tree.Kind != sqlast.KindInsert || s.tree.Insert == nil {
 		return nil, nil, false
 	}
 	ins := s.tree.Insert
@@ -426,14 +431,7 @@ func execDirectInsertMultiLocked(db *database, t *table, ins *sqlast.InsertStmt,
 	if anyPub {
 		db.pgftsOnPutNewTSVEntriesBatchLocked(ins.Table, t, entries, pub, sc.rows[:len(entries)], plan.hasGen, plan.genColPath, sc.tsv[:])
 	}
-	ack := t.releaseTable()
-	db.mu.RUnlock()
-	if drainNow {
-		db.mu.Lock()
-		db.drainPendingConflictsLocked()
-		db.mu.Unlock()
-	}
-	if err := ack.Wait(); err != nil {
+	if err := finishDirectTableWriteRLock(db, t, drainNow); err != nil {
 		for r := range k {
 			if outErrs[r] == nil {
 				outAffected[r], outErrs[r] = 0, err

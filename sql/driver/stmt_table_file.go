@@ -236,43 +236,33 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 		}
 		return err
 	}
-	if t.collection == nil {
-		// A table whose file was published but not acknowledged stays live, so
-		// its rows still count as written.
-		if _, err = d.materializeLocked(a.name, a.rows); t.collection == nil {
-			return err
-		}
-	} else {
-		before := t.collection.LatestGeneration()
-		err = a.put()
-		if !collectionMutationPublished(t.collection, before, err) {
-			return err
-		}
-	}
-	t.conflicts.recordSeeds(a.rows)
-	d.hnswOnPutSeedsLocked(a.name, t, a.rows)
-	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(a.name, t, a.rows, a.pgftsUnchanged)
-	return err
+	return d.publishSeedRowsLocked(a.name, t, a.rows, a.put, a.pgftsUnchanged)
 }
 
 // storeRowsLocked writes rows as one atomic batch and tells everything that
 // follows the table.
 func (d *database) storeRowsLocked(name string, t *table, rows []seedDocument) error {
+	return d.publishSeedRowsLocked(name, t, rows, func() error { return t.putSeedsAtomic(rows) }, false)
+}
+
+func (d *database) publishSeedRowsLocked(name string, t *table, rows []seedDocument, put func() error, skipPGFTS bool) error {
 	var err error
 	if t.collection == nil {
+		// A table whose file was published but not acknowledged stays live, so
+		// its rows still count as written.
 		if _, err = d.materializeLocked(name, rows); t.collection == nil {
 			return err
 		}
 	} else {
 		before := t.collection.LatestGeneration()
-		err = t.putSeedsAtomic(rows)
+		err = put()
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err
 		}
 	}
 	t.conflicts.recordSeeds(rows)
 	d.hnswOnPutSeedsLocked(name, t, rows)
-	d.sidecarsOnPutSeedsLocked(name, t, rows)
+	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(name, t, rows, skipPGFTS)
 	return err
 }
 

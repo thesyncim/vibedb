@@ -91,9 +91,7 @@ func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit func
 	return nil
 }
 
-// encodeEach encodes rows directly into c in batches of w.batch, avoiding an
-// intermediate placeholder batch when Upsert runs without separate Rules.
-func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+func (w *insertWork) resetBatchArenas() {
 	f := &w.values
 	if f.keys != nil {
 		*f.keys = (*f.keys)[:0]
@@ -101,6 +99,27 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 	if f.documents != nil {
 		*f.documents = (*f.documents)[:0]
 	}
+}
+
+func (w *insertWork) encodeRow(ctx context.Context) ([]byte, string, error) {
+	if w.cancels {
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, "", err
+		}
+	}
+	w.values.rows.refused = false
+	document, key, err := w.next()
+	if err == nil && w.placement != nil {
+		err = w.route.add(w.placement, document, w.row)
+	}
+	return document, key, err
+}
+
+// encodeEach encodes rows directly into c in batches of w.batch, avoiding an
+// intermediate placeholder batch when Upsert runs without separate Rules.
+func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+	f := &w.values
+	w.resetBatchArenas()
 	if p := f.rows.triggerPlan; p != nil {
 		prev := p.ctx
 		p.ctx = ctx
@@ -108,16 +127,7 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 	}
 	total := len(f.insert.Rows) + len(w.selected)
 	for range total {
-		if w.cancels {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-		}
-		f.rows.refused = false
-		document, key, err := w.next()
-		if err == nil && w.placement != nil {
-			err = w.route.add(w.placement, document, w.row)
-		}
+		document, key, err := w.encodeRow(ctx)
 		if err != nil {
 			if !f.rows.refused {
 				c.Reset()
@@ -136,12 +146,7 @@ func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emi
 			if err := emit(); err != nil {
 				return err
 			}
-			if f.keys != nil {
-				*f.keys = (*f.keys)[:0]
-			}
-			if f.documents != nil {
-				*f.documents = (*f.documents)[:0]
-			}
+			w.resetBatchArenas()
 		}
 	}
 	return nil
@@ -158,28 +163,14 @@ func (w *insertWork) next() ([]byte, string, error) {
 // Apply implements dml.Rules.
 func (w *insertWork) Apply(ctx context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
 	f := &w.values
-	if f.keys != nil {
-		*f.keys = (*f.keys)[:0]
-	}
-	if f.documents != nil {
-		*f.documents = (*f.documents)[:0]
-	}
+	w.resetBatchArenas()
 	if p := f.rows.triggerPlan; p != nil {
 		prev := p.ctx
 		p.ctx = ctx
 		defer func() { p.ctx = prev }()
 	}
 	for i := from; i < in.Len(); i++ {
-		if w.cancels {
-			if err := contextCheckpoint(ctx); err != nil {
-				return 0, err
-			}
-		}
-		f.rows.refused = false
-		document, key, err := w.next()
-		if err == nil && w.placement != nil {
-			err = w.route.add(w.placement, document, w.row)
-		}
+		document, key, err := w.encodeRow(ctx)
 		if err != nil {
 			if !f.rows.refused {
 				// PostgreSQL reads a value as its column's type before it

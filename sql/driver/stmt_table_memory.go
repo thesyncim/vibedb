@@ -24,9 +24,14 @@ type memoryAccess struct {
 	touched   *bytemap.Set
 	n         int
 	doc       []byte // scratch for Holders when reading columnar rows
+	raw       []byte // scratch for Get when reading columnar rows
 	scanDepth int
 	scanSnap  *memoryRows
 	scanCur   memoryScanCursor
+	// changeMode skips FK undo work (handled by memoryChangedForeignKeys) and
+	// ignores missing rows on DELETE.
+	changeMode    bool
+	privateDelete bool
 }
 
 var _ tableaccess.CursorReader = (*memoryAccess)(nil)
@@ -66,33 +71,40 @@ func (a *memoryAccess) Release(context.Context, tableaccess.Mark) error {
 
 func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 	a.snapshotForWrite()
+	t := a.table
 	// A later step that failed may have put a copy of the table back.
-	t := a.c.temps.tables.get(a.table.name)
-	for i := len(a.undo) - 1; i >= 0; i-- {
-		u := &a.undo[i]
-		for j := range t.fks {
-			t.fks[j].unlink(u.key)
-		}
-		if u.old == nil {
-			if a.before == nil {
-				t.rows.remove(u.key)
-			}
-			continue
-		}
-		key := u.key
-		if a.before == nil {
-			key, _ = t.rows.put(u.key, u.old)
-		}
-		for j := range t.fks {
-			f := &t.fks[j]
-			if err := f.encode(u.old); err != nil {
-				return err
-			}
-			f.link(key, f.scratch)
+	if a.c != nil && a.c.temps != nil {
+		if live := a.c.temps.tables.get(t.name); live != nil && live != t {
+			t = live
+			a.table = live
 		}
 	}
 	if a.before != nil {
 		t.rows = *a.before
+		a.forget()
+		return nil
+	}
+	for i := len(a.undo) - 1; i >= 0; i-- {
+		u := &a.undo[i]
+		if !a.changeMode {
+			for j := range t.fks {
+				t.fks[j].unlink(u.key)
+			}
+		}
+		if u.old == nil {
+			t.rows.remove(u.key)
+			continue
+		}
+		key, _ := t.rows.put(u.key, u.old)
+		if !a.changeMode {
+			for j := range t.fks {
+				f := &t.fks[j]
+				if err := f.encode(u.old); err != nil {
+					return err
+				}
+				f.link(key, f.scratch)
+			}
+		}
 	}
 	a.forget()
 	return nil
@@ -120,6 +132,9 @@ func (a *memoryAccess) forget() {
 	if cap(a.doc) > maxRetainedAccessBytes {
 		a.doc = nil
 	}
+	if cap(a.raw) > maxRetainedAccessBytes {
+		a.raw = nil
+	}
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -133,7 +148,7 @@ func (a *memoryAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.
 				return err
 			}
 		}
-		_, document := a.table.rows.readKey(byteview.String(key), nil)
+		_, document := a.table.rows.readKey(byteview.String(key), &a.raw)
 		if found[i] = document != nil; found[i] {
 			dst.Append(key, document)
 		}
@@ -376,27 +391,39 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 
 func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int, unique bool) error {
 	t, kind := a.table, c.Kind(i)
+	if a.changeMode && kind != tableaccess.Delete && kind != tableaccess.Update {
+		return tableaccess.ErrUnsupported
+	}
 	raw, document := c.New(i)
 	key := byteview.String(raw)
 	var old []byte
 	row := -1
 	if kind != tableaccess.Insert {
 		oldRaw, _ := c.Old(i)
-		if row, old = t.rows.readKey(byteview.String(oldRaw), nil); old == nil {
+		oldKeyRaw := byteview.String(oldRaw)
+		if row, old = t.rows.readKey(oldKeyRaw, nil); old == nil {
+			if a.changeMode && kind == tableaccess.Delete {
+				return nil
+			}
 			return ErrTransactionConflict
 		}
 		if kind == tableaccess.Delete || c.Moves(i) {
-			var oldKey string
-			if t.rows.columns == nil {
-				// Page bytes are immutable (remove passes private=false).
-				oldKey = t.rows.key(t.rows.order[row])
-			} else {
-				oldKey = string(oldRaw)
+			privDel := kind == tableaccess.Delete && a.privateDelete
+			recordUndo := a.before == nil && !privDel
+			var ownedOldKey string
+			if recordUndo {
+				if t.rows.columns == nil {
+					// Page bytes are immutable (remove passes private=false).
+					ownedOldKey = t.rows.key(t.rows.order[row])
+				} else {
+					ownedOldKey = string(oldRaw)
+				}
 			}
 			a.snapshotForWrite()
-			// The undo log keeps the key.
-			t.rows.remove(oldKey)
-			a.undo = append(a.undo, memoryUndo{key: oldKey, old: old})
+			t.rows.removeRow(oldKeyRaw, privDel)
+			if recordUndo {
+				a.undo = append(a.undo, memoryUndo{key: ownedOldKey, old: old})
+			}
 			if kind == tableaccess.Delete {
 				return nil
 			}
@@ -409,8 +436,10 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
 			return a.c.duplicateKey(byteview.String(raw))
 		}
-		a.undo = append(a.undo, memoryUndo{key: key})
-		if old != nil && t.incoming != 0 {
+		if a.before == nil {
+			a.undo = append(a.undo, memoryUndo{key: key})
+		}
+		if !a.changeMode && old != nil && t.incoming != 0 {
 			a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
 		}
 		return nil
@@ -427,12 +456,16 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		if err := directory.check(&t.rows, key, document, row); err != nil {
 			return err
 		}
-		directory.keep = true // the write below stores this document
+		if !c.Moves(i) {
+			directory.keep = true // the write below stores this document
+		}
 	}
 	a.snapshotForWrite()
 	if fresh {
 		key, document = t.rows.insert(key, document)
-		a.undo = append(a.undo, memoryUndo{key: key})
+		if a.before == nil {
+			a.undo = append(a.undo, memoryUndo{key: key})
+		}
 	} else {
 		if t.rows.columns == nil {
 			t.rows.replace(row, document, false)
@@ -441,12 +474,14 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		} else {
 			key, document = t.rows.put(key, document)
 		}
-		a.undo = append(a.undo, memoryUndo{key: key, old: old})
+		if a.before == nil {
+			a.undo = append(a.undo, memoryUndo{key: key, old: old})
+		}
 	}
 	if directory != nil {
 		directory.keep = false
 	}
-	if old != nil && t.incoming != 0 {
+	if !a.changeMode && old != nil && t.incoming != 0 {
 		a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
 	}
 	return nil

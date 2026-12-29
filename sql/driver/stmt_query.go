@@ -298,16 +298,20 @@ func (s *stmt) queryIndependentRows(ctx context.Context, args []any) (*rows, err
 	return s.runQuerySource(ctx, args, query.Source{})
 }
 
-func (s *stmt) runQuerySource(ctx context.Context, args []any, source query.Source) (*rows, error) {
-	cursor, runErr := s.query.RunInto(&s.conn.exec, source, args)
-	if runErr != nil {
-		return nil, runErr
-	}
+func (s *stmt) openRowsChecked(ctx context.Context, cursor query.Cursor) (*rows, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
 	s.conn.open = true
 	return s.conn.resetRows(s, cursor, nil), nil
+}
+
+func (s *stmt) runQuerySource(ctx context.Context, args []any, source query.Source) (*rows, error) {
+	cursor, runErr := s.query.RunInto(&s.conn.exec, source, args)
+	if runErr != nil {
+		return nil, runErr
+	}
+	return s.openRowsChecked(ctx, cursor)
 }
 
 func (s *stmt) queryPointKeys(args []any, candidateKeys [][]byte, maxKeyBytes int) ([]string, error) {

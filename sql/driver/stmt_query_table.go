@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -43,10 +42,7 @@ func (s *stmt) queryStoredRows(ctx context.Context, args []any, primaryPaths, ca
 	}
 	if t.meta.isUnpopulatedMatView() {
 		s.conn.db.mu.RUnlock()
-		return nil, fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, s.query.Table(),
-		)
+		return nil, errUnpopulatedMatView(s.query.Table())
 	}
 	if t.meta.Partitioning.isParent() {
 		return s.queryPartitionedRows(ctx, t, args)
@@ -339,9 +335,5 @@ func (s *stmt) runDurableCatalog(ctx context.Context, args []any, catalog *durab
 	if err != nil {
 		return nil, err
 	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
-	}
-	s.conn.open = true
-	return s.conn.resetRows(s, cursor, nil), nil
+	return s.openRowsChecked(ctx, cursor)
 }

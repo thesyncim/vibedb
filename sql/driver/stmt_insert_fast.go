@@ -96,20 +96,22 @@ type simpleInsertCache struct {
 	typedCols  [simpleInsertMaxCols]durable.ExactTypedColumn
 }
 
+func (e *simpleInsertTemplate) matchesCols(spec *simpleInsertSpec) bool {
+	if e.nCols != spec.nCols || e.table != spec.table {
+		return false
+	}
+	for c := range spec.nCols {
+		if e.cols[c] != spec.cols[c] {
+			return false
+		}
+	}
+	return true
+}
+
 func (sc *simpleInsertCache) lookup(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) *stmt {
 	for i := range sc.entries {
 		e := &sc.entries[i]
-		if e.stmt == nil || e.meta != meta || e.epoch != epoch || e.nCols != spec.nCols || e.table != spec.table {
-			continue
-		}
-		match := true
-		for c := range spec.nCols {
-			if e.cols[c] != spec.cols[c] {
-				match = false
-				break
-			}
-		}
-		if match {
+		if e.stmt != nil && e.meta == meta && e.epoch == epoch && e.matchesCols(spec) {
 			sc.hits++
 			return e.stmt
 		}
@@ -121,18 +123,7 @@ func (sc *simpleInsertCache) store(spec *simpleInsertSpec, meta *tableMeta, epoc
 	sc.misses++
 	slot := -1
 	for i := range sc.entries {
-		e := &sc.entries[i]
-		if e.stmt == nil || e.nCols != spec.nCols || e.table != spec.table {
-			continue
-		}
-		match := true
-		for c := range spec.nCols {
-			if e.cols[c] != spec.cols[c] {
-				match = false
-				break
-			}
-		}
-		if match {
+		if e := &sc.entries[i]; e.stmt != nil && e.matchesCols(spec) {
 			slot = i
 			break
 		}
@@ -570,6 +561,17 @@ func (c *conn) prepareSimpleInsertRow(
 	return doc, key, tsv, nTyped, true, nil
 }
 
+func finishDirectTableWriteRLock(d *database, t *table, drainNow bool) error {
+	ack := t.releaseTable()
+	d.mu.RUnlock()
+	if drainNow {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
+	}
+	return ack.Wait()
+}
+
 // execDirectInsertSingleRLock runs a single-row direct INSERT while holding
 // d.mu.RLock. It drops d.mu.RLock before returning whenever retry is false.
 func execDirectInsertSingleRLock(
@@ -621,21 +623,10 @@ func execDirectInsertSingleRLock(
 			if !t.conflicts.recordWriteNoActiveAtomic() {
 				drainNow = d.enqueuePendingConflict(t, key, nil, 0)
 			}
-			if hasGen {
-				d.pgftsOnPutNewTSVLocked(tableName, t, key, genColPath, tsv, doc)
-			} else {
-				d.pgftsOnPutNewTSVLocked(tableName, t, key, "", nil, doc)
-			}
+			d.pgftsOnPutNewTSVLocked(tableName, t, key, genColPath, tsv, doc)
 		}
 	}
-	ack := t.releaseTable()
-	d.mu.RUnlock()
-	if drainNow {
-		d.mu.Lock()
-		d.drainPendingConflictsLocked()
-		d.mu.Unlock()
-	}
-	if ackErr := ack.Wait(); err == nil {
+	if ackErr := finishDirectTableWriteRLock(d, t, drainNow); err == nil {
 		err = ackErr
 	}
 	if err != nil {
@@ -677,12 +668,8 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	var conflictKey [1]string
 	conflictKey[0] = byteview.String(key)
 	t.conflicts.recordKeys(conflictKey[:])
-	if plan.hasGen {
-		d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
-	} else {
-		d.pgftsOnPutNewTSVLocked(spec.table, t, key, "", nil, buf)
-	}
-	return affectedResult(1), true, mapDurableUniqueConstraintError(putErr)
+	d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
+	return affectedResult(1), true, nil
 }
 
 // tryExecSimpleInsertWithGenRLock is the concurrent RLock counterpart of
