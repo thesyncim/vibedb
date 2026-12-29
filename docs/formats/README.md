@@ -97,9 +97,9 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `FRL1` | `0x314c5246` | Cross-column formula synthesis codec frame | LE; dual CRC32C | Live | [`internal/codec/formula_synth.go`](../../internal/codec/formula_synth.go) |
 | `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` rANS codec | LE; dual CRC32C | Live | [`internal/codec/fd_quotient_xcr1.go`](../../internal/codec/fd_quotient_xcr1.go) |
 | `UCT1` | `0x31544355` | Unified MDL-racing columnar table (`CTR1`/`XCR1`/`Raw`) | LE; CRC32C validated | Live | [`internal/codec/unified_table_codec.go`](../../internal/codec/unified_table_codec.go) |
-| `VDELTA01` | `56 44 45 4c 54 41 30 31` | Corpus incremental delta segment | LE; XXH64 validated | Live | [`corpus/delta/format.go`](../../corpus/delta/format.go) |
-| `VLXS0001` | `56 4c 58 53 30 30 30 31` | Corpus lexical statistics segment | LE; checksummed | Live | [`corpus/lexstats/format.go`](../../corpus/lexstats/format.go) |
-| `VREC0001` | `56 52 45 43 30 30 30 31` | Corpus record file | LE; checksummed | Live | [`corpus/recfile/format.go`](../../corpus/recfile/format.go) |
+| `VDELTA01` | `56 44 45 4c 54 41 30 31` | Corpus incremental delta segment | LE; XXH64 validated | Live | [`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go) |
+| `VLXS0001` | `56 4c 58 53 30 30 30 31` | Corpus lexical statistics segment | LE; checksummed | Live | [`corpus/lexstats/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/lexstats/format.go) |
+| `VREC0001` | `56 52 45 43 30 30 30 31` | Corpus record file | LE; checksummed | Live | [`corpus/recfile/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/recfile/format.go) |
 
 ### Format 0 envelopes, WAL, and durability
 
