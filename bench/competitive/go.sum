@@ -108,8 +108,8 @@ github.com/thesyncim/vibegraph v0.4.0 h1:TYYygkTvoAkbGzXU08ITg4MvPRAYMU2/tdG+AFj
 github.com/thesyncim/vibegraph v0.4.0/go.mod h1:ju9El2qXZnnZcBcc1tPFXpn4PWwJoeqJY0pm9SZdGJo=
 github.com/thesyncim/vibejson v0.12.0 h1:1JhzE88dq5i3m1yLm6d6dYyVpF7snWY7n48eHd8Vc3g=
 github.com/thesyncim/vibejson v0.12.0/go.mod h1:G4TBr+6QraiYUM7Uk/yGu+G37rCM3lvqemndeNWQO6o=
-github.com/thesyncim/vibekit v0.6.0 h1:0jy6cyobsNlNty7j+TJrDcedea+0BpkThLp8KfrNjJE=
-github.com/thesyncim/vibekit v0.6.0/go.mod h1:cbNr7lM4NZyQiASe4iuHVTgdmNffSlAm4eJ2NtABBlU=
+github.com/thesyncim/vibekit v0.8.0 h1:L/w9y2C5umSkvXogLT1yfCNchO38FHTxUV5w98v4Y18=
+github.com/thesyncim/vibekit v0.8.0/go.mod h1:cbNr7lM4NZyQiASe4iuHVTgdmNffSlAm4eJ2NtABBlU=
 github.com/thesyncim/vibemem v0.3.0 h1:6HO2Hd7qUnaZ+oqTyb4DIRTPKjf3SCkfeYghsbsqRd4=
 github.com/thesyncim/vibemem v0.3.0/go.mod h1:IioTVigKCq5kOPlKt01bXxQ6sw46s+U/SXEtQccQDyE=
 github.com/thesyncim/vibetin v0.3.0 h1:C43tivxQ+JIss86qnf6h4LUp13DFAqFNrC0f4/yA2eI=

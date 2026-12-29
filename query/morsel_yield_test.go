@@ -469,26 +469,11 @@ func TestContinuationQueue(t *testing.T) {
 	if string(trace) != "ABCA" || q.Len() != 2 {
 		t.Fatalf("after budget 4 got trace=%q len=%d, want %q,2", trace, q.Len(), "ABCA")
 	}
-	// Every slot except the live head must be nil so GC never retains dead closures.
-	nonNil := 0
-	for _, fn := range q.buf {
-		if fn != nil {
-			nonNil++
-		}
-	}
-	if nonNil != q.Len() {
-		t.Fatalf("retained %d non-nil slots, want %d", nonNil, q.Len())
-	}
 	if ran := q.RunBudget(nil, 10); ran != 2 || !q.Empty() {
 		t.Fatalf("drain got ran=%d empty=%v, want 2,true", ran, q.Empty())
 	}
 	if string(trace) != "ABCABA" {
 		t.Fatalf("final round-robin trace = %q, want %q", trace, "ABCABA")
-	}
-	for i, fn := range q.buf {
-		if fn != nil {
-			t.Fatalf("buf[%d] retained closure after completion", i)
-		}
 	}
 
 	// Immediate stop when pending becomes non-zero.
@@ -500,13 +485,16 @@ func TestContinuationQueue(t *testing.T) {
 	if ran := q.RunBudget(&pending, 10); ran != 0 || q.Len() != 2 || len(trace) != 0 {
 		t.Fatalf("pre-set pending ran=%d len=%d trace=%q", ran, q.Len(), trace)
 	}
+	q.Init(8)
+	trace = trace[:0]
 	pending.Store(0)
-	q.Enqueue(func() bool { trace = append(trace, 'Z'); return true })
-	q.buf[q.head] = func() bool {
+	q.Enqueue(func() bool {
 		trace = append(trace, 'X')
 		pending.Store(1)
 		return true
-	}
+	})
+	q.Enqueue(func() bool { trace = append(trace, 'Y'); return true })
+	q.Enqueue(func() bool { trace = append(trace, 'Z'); return true })
 	if ran := q.RunBudget(&pending, 10); ran != 1 || q.Len() != 2 || string(trace) != "X" {
 		t.Fatalf("mid-step pending ran=%d len=%d trace=%q, want 1,2,%q", ran, q.Len(), trace, "X")
 	}

@@ -692,8 +692,8 @@ func (g *columnarGroupTable) keyCell(idx int, r *Result) Cell {
 	if !kv.isNull && kv.typ == columnbatch.TypeBytes {
 		gs := g.keyStrs[idx]
 		if gs.IsInline() {
-			buf := gs.inlineBytes()
-			copied := r.fileData.appendBytes(buf[:gs.length])
+			var buf [germanInlineLimit]byte
+			copied := r.fileData.appendBytes(gs.AppendTo(buf[:0], nil))
 			return Cell{kind: TypeString, text: byteview.String(copied)}
 		}
 		copied := r.fileData.appendBytes(gs.ArenaBytes(g.arena))
