@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
 // GraphReadResult holds a single packed row. A synchronous local caller owns

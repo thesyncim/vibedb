@@ -6,9 +6,9 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibegraph/graphprobe"
 	"github.com/thesyncim/vibegraph/graphwalk"
 	"github.com/thesyncim/vibekit/orderedkey"
 )

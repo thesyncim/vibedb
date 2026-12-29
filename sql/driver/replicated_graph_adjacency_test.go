@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
 func adjacencyEntry(t testing.TB, source, id, target, weight int) []byte {
