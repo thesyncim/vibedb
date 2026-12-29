@@ -19,36 +19,50 @@ type triggerMeta = TriggerInfo
 
 var errTriggerDependency = &wasmFuncError{"2BP01", "drop dependent triggers before altering the table"}
 
-func (c *conn) hasTriggerFunctionLocked(name string) bool {
-	matches := func(m *tableMeta) bool {
-		if m == nil {
-			return false
-		}
-		for _, tr := range m.Triggers {
-			if tr.Function == name {
+func (c *conn) visitSessionTriggerMetas(includeTempBase bool, visit func(*tableMeta) bool) bool {
+	if c.temps != nil {
+		for _, t := range c.temps.tables.all {
+			if t != nil && t.meta != nil && !visit(t.meta) {
 				return true
 			}
 		}
-		return false
-	}
-	if c.temps != nil {
-		for _, t := range c.temps.tables.all {
-			if matches(t.meta) {
-				return true
+		if includeTempBase && c.temps.inTx && c.temps.txBase.valid {
+			for i := range c.temps.txBase.tables {
+				if t := c.temps.txBase.tables[i].val; t != nil && t.meta != nil && !visit(t.meta) {
+					return true
+				}
 			}
 		}
 	}
 	if c.tx != nil && !c.tx.done && c.tx.ddl != nil {
 		for _, st := range c.tx.tables.all {
-			if st != nil && st.incarnation != nil && matches(st.incarnation.meta) {
+			if st != nil && st.incarnation != nil && st.incarnation.meta != nil && !visit(st.incarnation.meta) {
 				return true
 			}
 		}
 	}
+	return false
+}
+
+func (c *conn) hasTriggerFunctionLocked(name string) bool {
+	if c.visitSessionTriggerMetas(false, func(m *tableMeta) bool {
+		for _, tr := range m.Triggers {
+			if tr.Function == name {
+				return false
+			}
+		}
+		return true
+	}) {
+		return true
+	}
 	if c.memory == nil {
 		for _, t := range c.db.tables.all {
-			if matches(t.meta) {
-				return true
+			if t.meta != nil {
+				for _, tr := range t.meta.Triggers {
+					if tr.Function == name {
+						return true
+					}
+				}
 			}
 		}
 		for owner, refs := range c.db.tempTriggerFuncs {
@@ -68,38 +82,15 @@ func (c *conn) syncTriggerFuncRefsLocked() {
 		return
 	}
 	var refs map[string]int
-	addMeta := func(m *tableMeta) {
-		if m == nil {
-			return
-		}
+	c.visitSessionTriggerMetas(true, func(m *tableMeta) bool {
 		for _, tr := range m.Triggers {
 			if refs == nil {
 				refs = make(map[string]int)
 			}
 			refs[tr.Function]++
 		}
-	}
-	if c.temps != nil {
-		for _, t := range c.temps.tables.all {
-			if t != nil {
-				addMeta(t.meta)
-			}
-		}
-		if c.temps.inTx && c.temps.txBase.valid {
-			for i := range c.temps.txBase.tables {
-				if t := c.temps.txBase.tables[i].val; t != nil {
-					addMeta(t.meta)
-				}
-			}
-		}
-	}
-	if c.tx != nil && !c.tx.done && c.tx.ddl != nil {
-		for _, st := range c.tx.tables.all {
-			if st != nil && st.incarnation != nil {
-				addMeta(st.incarnation.meta)
-			}
-		}
-	}
+		return true
+	})
 	if len(refs) == 0 {
 		if c.db.tempTriggerFuncs != nil {
 			delete(c.db.tempTriggerFuncs, c)
@@ -196,22 +187,11 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	if !temporary && c.inActiveTx() {
 		return c.tx.stageChangeTrigger(ctx, s, tableName, name)
 	}
-	if temporary {
-		if c.inActiveTx() && (c.tx != nil && c.tx.refusesWrites() || c.temps != nil && c.temps.inTx && c.temps.txReadOnly) {
-			return nil, ErrReadOnlyTransaction
-		}
-		if c.memory == nil {
-			// The function catalog of a file session loads under the
-			// database lock.
-			if err := lockContext(ctx, &d.mu); err != nil {
-				return nil, err
-			}
-			defer d.mu.Unlock()
-			if d.closed {
-				return nil, driver.ErrBadConn
-			}
-		}
-	} else {
+	if temporary && c.inActiveTx() && (c.tx != nil && c.tx.refusesWrites() || c.temps != nil && c.temps.inTx && c.temps.txReadOnly) {
+		return nil, ErrReadOnlyTransaction
+	}
+	if !temporary || c.memory == nil {
+		// The function catalog of a file session loads under the database lock.
 		if err := lockContext(ctx, &d.mu); err != nil {
 			return nil, err
 		}
@@ -219,6 +199,8 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 		if d.closed {
 			return nil, driver.ErrBadConn
 		}
+	}
+	if !temporary {
 		if err := d.settleCatalogLocked(); err != nil {
 			return nil, err
 		}

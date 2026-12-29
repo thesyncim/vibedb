@@ -44,40 +44,39 @@ type procedureSnap struct {
 	generation uint64
 }
 
-// procedureSignature returns the canonical overload key for a procedure's
-// input and INOUT argument types. OUT-only parameters do not participate in
-// procedure identity.
-func procedureSignature(name string, params []sqlfunc.ParamSpec) string {
+func formatProcedureSig(name string, n int, at func(int) (string, bool)) string {
 	var b strings.Builder
 	b.WriteString(name)
 	b.WriteByte('(')
 	wrote := false
-	for _, p := range params {
-		if p.Mode == "OUT" {
+	for i := range n {
+		t, ok := at(i)
+		if !ok {
 			continue
 		}
 		if wrote {
 			b.WriteByte(',')
 		}
-		b.WriteString(p.Type)
+		b.WriteString(t)
 		wrote = true
 	}
 	b.WriteByte(')')
 	return b.String()
 }
 
+// procedureSignature returns the canonical overload key for a procedure's
+// input and INOUT argument types. OUT-only parameters do not participate in
+// procedure identity.
+func procedureSignature(name string, params []sqlfunc.ParamSpec) string {
+	return formatProcedureSig(name, len(params), func(i int) (string, bool) {
+		return params[i].Type, params[i].Mode != "OUT"
+	})
+}
+
 func procedureDropSignature(name string, types []string) string {
-	var b strings.Builder
-	b.WriteString(name)
-	b.WriteByte('(')
-	for i, t := range types {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(t)
-	}
-	b.WriteByte(')')
-	return b.String()
+	return formatProcedureSig(name, len(types), func(i int) (string, bool) {
+		return types[i], true
+	})
 }
 
 func buildProcedureSnap(procs []Procedure, generation uint64) *procedureSnap {
@@ -289,32 +288,31 @@ func (r *procedureCatalog) load(path string) error {
 			}
 			procs = make([]Procedure, 0, len(doc.Procedures)+len(doc.Overloads))
 			seen := make(map[string]struct{}, len(doc.Procedures)+len(doc.Overloads))
+			add := func(spec sqlfunc.FuncSpec) error {
+				p, e := CompileProcedure(spec)
+				if e != nil {
+					return e
+				}
+				sig := procedureSignature(p.spec.Name, p.spec.Params)
+				if _, dup := seen[sig]; dup {
+					return errors.New("duplicate procedure signature in catalog")
+				}
+				seen[sig] = struct{}{}
+				procs = append(procs, *p)
+				return nil
+			}
 			for name, spec := range doc.Procedures {
 				if name != spec.Name {
 					return errors.New("invalid procedure catalog key")
 				}
-				p, e := CompileProcedure(spec)
-				if e != nil {
-					return e
+				if err := add(spec); err != nil {
+					return err
 				}
-				sig := procedureSignature(p.spec.Name, p.spec.Params)
-				if _, dup := seen[sig]; dup {
-					return errors.New("duplicate procedure signature in catalog")
-				}
-				seen[sig] = struct{}{}
-				procs = append(procs, *p)
 			}
 			for _, spec := range doc.Overloads {
-				p, e := CompileProcedure(spec)
-				if e != nil {
-					return e
+				if err := add(spec); err != nil {
+					return err
 				}
-				sig := procedureSignature(p.spec.Name, p.spec.Params)
-				if _, dup := seen[sig]; dup {
-					return errors.New("duplicate procedure signature in catalog")
-				}
-				seen[sig] = struct{}{}
-				procs = append(procs, *p)
 			}
 		}
 	}
@@ -346,6 +344,38 @@ func marshalProcedures(procs []Procedure) ([]byte, error) {
 	return json.Marshal(procedureFile{Version: 1, Procedures: definitions, Overloads: overloads})
 }
 
+func (cur *procedureSnap) findForDDL(tree *ast.Statement, name string) (int, *sqlfunc.FuncSpec, error) {
+	if cur == nil {
+		return -1, nil, nil
+	}
+	if tree.Kind == ast.KindCreateProcedure {
+		var params []sqlfunc.ParamSpec
+		for _, param := range tree.CreateFunction.Params {
+			params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
+		}
+		if idx, ok := cur.index.GetString(procedureSignature(name, params)); ok {
+			return int(idx), &cur.procs[idx].spec, nil
+		}
+		return -1, nil, nil
+	}
+	if tree.DropFunction.HasArity {
+		if idx, ok := cur.index.GetString(procedureDropSignature(name, tree.DropFunction.Types)); ok {
+			return int(idx), &cur.procs[idx].spec, nil
+		}
+		return -1, nil, nil
+	}
+	matches := cur.overloads(name)
+	if len(matches) > 1 {
+		return -1, nil, &wasmFuncError{"42725", "procedure name " + name + " is not unique"}
+	}
+	if len(matches) == 1 {
+		packed, _ := cur.byName.GetString(name)
+		idx := int(packed >> 32)
+		return idx, &cur.procs[idx].spec, nil
+	}
+	return -1, nil, nil
+}
+
 func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver.Result, error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
@@ -375,36 +405,9 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 		return nil, err
 	}
 	cur := r.snap.Load()
-	var old *sqlfunc.FuncSpec
-	oldIdx := -1
-	if cur != nil {
-		if tree.Kind == ast.KindCreateProcedure {
-			var params []sqlfunc.ParamSpec
-			for _, param := range tree.CreateFunction.Params {
-				params = append(params, sqlfunc.ParamSpec{Name: param.Name, Type: param.Type, Mode: param.Mode})
-			}
-			sig := procedureSignature(name, params)
-			if idx, ok := cur.index.GetString(sig); ok {
-				oldIdx = int(idx)
-				old = &cur.procs[oldIdx].spec
-			}
-		} else if tree.DropFunction.HasArity {
-			sig := procedureDropSignature(name, tree.DropFunction.Types)
-			if idx, ok := cur.index.GetString(sig); ok {
-				oldIdx = int(idx)
-				old = &cur.procs[oldIdx].spec
-			}
-		} else {
-			matches := cur.overloads(name)
-			if len(matches) > 1 {
-				return nil, &wasmFuncError{"42725", "procedure name " + name + " is not unique"}
-			}
-			if len(matches) == 1 {
-				packed, _ := cur.byName.GetString(name)
-				oldIdx = int(packed >> 32)
-				old = &cur.procs[oldIdx].spec
-			}
-		}
+	oldIdx, old, err := cur.findForDDL(tree, name)
+	if err != nil {
+		return nil, err
 	}
 	compiled, changed, err := applyProcedureDDL(tree, name, old)
 	if err != nil || !changed {
@@ -582,6 +585,56 @@ func resolveProcedureOverload(name string, overloads []Procedure, ops []ast.Oper
 	return &overloads[bestIdx], false, nil
 }
 
+func scoreProcedureFloat(typ string) int {
+	switch typ {
+	case "DOUBLE":
+		return 3
+	case "REAL":
+		return 2
+	}
+	return 0
+}
+
+func unwrapProcedureArg(v any) any {
+	switch x := v.(type) {
+	case *query.Number:
+		if x == nil {
+			return nil
+		}
+		return string(*x)
+	case query.Number:
+		return string(x)
+	case *string:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *bool:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *int64:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *float64:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *[]byte:
+		if x == nil {
+			return nil
+		}
+		return string(*x)
+	case []byte:
+		return string(x)
+	}
+	return v
+}
+
 func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
 	var v any
 	switch op.Kind {
@@ -598,25 +651,12 @@ func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
 		}
 		return 0, false
 	case ast.OperandNumber:
-		if strings.ContainsAny(op.Text, ".eE") {
-			switch typ {
-			case "DOUBLE":
-				return 3, false
-			case "REAL":
-				return 2, false
+		if !strings.ContainsAny(op.Text, ".eE") {
+			if n, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
+				return scoreProcedureInt(n, typ), false
 			}
-			return 0, false
 		}
-		if n, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
-			return scoreProcedureInt(n, typ), false
-		}
-		switch typ {
-		case "DOUBLE":
-			return 3, false
-		case "REAL":
-			return 2, false
-		}
-		return 0, false
+		return scoreProcedureFloat(typ), false
 	case ast.OperandParam:
 		if args == nil {
 			return 1, true
@@ -628,44 +668,8 @@ func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
 	default:
 		return 0, false
 	}
-	if v == nil {
+	if v = unwrapProcedureArg(v); v == nil {
 		return 1, false
-	}
-	switch x := v.(type) {
-	case *query.Number:
-		if x == nil {
-			return 1, false
-		}
-		v = string(*x)
-	case query.Number:
-		v = string(x)
-	case *string:
-		if x == nil {
-			return 1, false
-		}
-		v = *x
-	case *bool:
-		if x == nil {
-			return 1, false
-		}
-		v = *x
-	case *int64:
-		if x == nil {
-			return 1, false
-		}
-		v = *x
-	case *float64:
-		if x == nil {
-			return 1, false
-		}
-		v = *x
-	case *[]byte:
-		if x == nil {
-			return 1, false
-		}
-		v = string(*x)
-	case []byte:
-		v = string(x)
 	}
 	switch x := v.(type) {
 	case bool:
@@ -681,12 +685,7 @@ func scoreProcedureArg(op ast.Operand, typ string, args []any) (int, bool) {
 	case int64:
 		return scoreProcedureInt(x, typ), false
 	case float64:
-		switch typ {
-		case "DOUBLE":
-			return 3, false
-		case "REAL":
-			return 2, false
-		}
+		return scoreProcedureFloat(typ), false
 	}
 	return 0, false
 }
@@ -726,45 +725,8 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 	default:
 		return nil, errors.New("unsupported CALL argument")
 	}
-	if v == nil {
+	if v = unwrapProcedureArg(v); v == nil {
 		return nil, nil
-	}
-	switch x := v.(type) {
-	case *query.Number:
-		if x == nil {
-			return nil, nil
-		}
-		v = string(*x)
-	case query.Number:
-		v = string(x)
-	case *string:
-		if x == nil {
-			return nil, nil
-		}
-		v = *x
-	case *bool:
-		if x == nil {
-			return nil, nil
-		}
-		v = *x
-	case *int64:
-		if x == nil {
-			return nil, nil
-		}
-		v = *x
-	case *float64:
-		if x == nil {
-			return nil, nil
-		}
-		v = *x
-	case *[]byte:
-		if x == nil {
-			return nil, nil
-		}
-		v = string(*x)
-	}
-	if data, ok := v.([]byte); ok {
-		v = string(data)
 	}
 	switch typ {
 	case "TEXT", "REFCURSOR":

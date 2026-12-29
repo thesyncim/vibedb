@@ -200,6 +200,10 @@ func assignProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, colu
 	return nil
 }
 func procedureValue(cell query.Cell) (sqlfunc.Value, error) {
+	return cellToSQLFuncValue(cell, true, "EXECUTE INTO")
+}
+
+func cellToSQLFuncValue(cell query.Cell, clone bool, label string) (sqlfunc.Value, error) {
 	switch cell.Kind() {
 	case query.TypeNull:
 		return sqlfunc.NullValue(), nil
@@ -208,18 +212,29 @@ func procedureValue(cell query.Cell) (sqlfunc.Value, error) {
 		return sqlfunc.BoolValue(v), nil
 	case query.TypeString:
 		v, _ := cell.TextBytes()
-		return sqlfunc.TextValue(bytes.Clone(v)), nil
+		if clone {
+			v = bytes.Clone(v)
+		}
+		return sqlfunc.TextValue(v), nil
 	case query.TypeNumber:
 		if v, ok := cell.Int64(); ok {
 			return sqlfunc.Int64Value(v), nil
-		} else if v, e := strconv.ParseInt(byteview.String(cell.Payload()), 10, 64); e == nil {
-			return sqlfunc.Int64Value(v), nil
-		} else if v, ok := cell.Float64(); ok {
-			return sqlfunc.Float64Value(v), nil
-		} else {
-			return sqlfunc.NullValue(), &wasmFuncError{"22003", "EXECUTE INTO numeric value out of range"}
 		}
+		raw := cell.Payload()
+		if len(raw) == 0 {
+			raw = cell.JSON()
+		}
+		if v, e := strconv.ParseInt(byteview.String(raw), 10, 64); e == nil {
+			return sqlfunc.Int64Value(v), nil
+		}
+		if v, ok := cell.Float64(); ok {
+			return sqlfunc.Float64Value(v), nil
+		}
+		return sqlfunc.NullValue(), &wasmFuncError{"22003", label + " numeric value out of range"}
 	default:
-		return sqlfunc.NullValue(), &wasmFuncError{"42804", "EXECUTE INTO requires scalar fields"}
+		if label == "" {
+			return sqlfunc.NullValue(), errors.New("trigger variables must be scalar")
+		}
+		return sqlfunc.NullValue(), &wasmFuncError{"42804", label + " requires scalar fields"}
 	}
 }

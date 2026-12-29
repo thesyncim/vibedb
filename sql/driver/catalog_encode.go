@@ -4,24 +4,62 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func appendOptStr(w vibejson.TrustedAppender, key, val string) vibejson.TrustedAppender {
+	if val == "" {
+		return w
+	}
+	return w.RawUnchecked(key).String(val)
+}
+
+func appendOptBool(w vibejson.TrustedAppender, key string, val bool) vibejson.TrustedAppender {
+	if !val {
+		return w
+	}
+	return w.RawUnchecked(key)
+}
+
+func appendOptInt(w vibejson.TrustedAppender, key string, val int64) vibejson.TrustedAppender {
+	if val == 0 {
+		return w
+	}
+	return w.RawUnchecked(key).Int(val)
+}
+
+func appendOptUint(w vibejson.TrustedAppender, key string, val uint64) vibejson.TrustedAppender {
+	if val == 0 {
+		return w
+	}
+	return w.RawUnchecked(key).Uint(val)
+}
+
+func appendOptStrArray(w vibejson.TrustedAppender, key string, values []string) vibejson.TrustedAppender {
+	if len(values) == 0 {
+		return w
+	}
+	return appendStringArray(w.RawUnchecked(key), values)
+}
+
+func appendJSONSlice[T any](w vibejson.TrustedAppender, key string, values []T, fn func(vibejson.TrustedAppender, T) vibejson.TrustedAppender) vibejson.TrustedAppender {
+	if len(values) == 0 {
+		return w
+	}
+	w = w.RawUnchecked(key).RawByteUnchecked('[')
+	for i := range values {
+		if i != 0 {
+			w = w.RawByteUnchecked(',')
+		}
+		w = fn(w, values[i])
+	}
+	return w.RawByteUnchecked(']')
+}
+
 func appendPropertyGraphMeta(w vibejson.TrustedAppender, m *propertyGraphMeta) vibejson.TrustedAppender {
-	w = w.RawUnchecked(`{"vertices":`).String(m.Vertices).
-		RawUnchecked(`,"edges":`).String(m.Edges)
-	if m.VertexKey != "" {
-		w = w.RawUnchecked(`,"vertex_key":`).String(m.VertexKey)
-	}
-	if m.EdgeKey != "" {
-		w = w.RawUnchecked(`,"edge_key":`).String(m.EdgeKey)
-	}
-	w = w.RawUnchecked(`,"source":`).String(m.Source).
-		RawUnchecked(`,"target":`).String(m.Target)
-	if m.EdgeAlias != "" {
-		w = w.RawUnchecked(`,"edge_alias":`).String(m.EdgeAlias)
-	}
-	if m.EdgeWhere != "" {
-		w = w.RawUnchecked(`,"edge_where":`).String(m.EdgeWhere)
-	}
-	return w.RawByteUnchecked('}')
+	w = w.RawUnchecked(`{"vertices":`).String(m.Vertices).RawUnchecked(`,"edges":`).String(m.Edges)
+	w = appendOptStr(w, `,"vertex_key":`, m.VertexKey)
+	w = appendOptStr(w, `,"edge_key":`, m.EdgeKey)
+	w = w.RawUnchecked(`,"source":`).String(m.Source).RawUnchecked(`,"target":`).String(m.Target)
+	w = appendOptStr(w, `,"edge_alias":`, m.EdgeAlias)
+	return appendOptStr(w, `,"edge_where":`, m.EdgeWhere).RawByteUnchecked('}')
 }
 
 func appendSequenceMeta(w vibejson.TrustedAppender, m *sequenceMeta) vibejson.TrustedAppender {
@@ -30,298 +68,127 @@ func appendSequenceMeta(w vibejson.TrustedAppender, m *sequenceMeta) vibejson.Tr
 		RawUnchecked(`,"max_value":`).Int(m.MaxValue).
 		RawUnchecked(`,"start":`).Int(m.Start).
 		RawUnchecked(`,"cache":`).Int(m.Cache)
-	if m.Cycle {
-		w = w.RawUnchecked(`,"cycle":true`)
-	}
-	if m.Called {
-		w = w.RawUnchecked(`,"is_called":true`)
-	}
+	w = appendOptBool(w, `,"cycle":true`, m.Cycle)
+	w = appendOptBool(w, `,"is_called":true`, m.Called)
 	w = w.RawUnchecked(`,"persisted_value":`).Int(m.Last)
-	if m.Version != 0 {
-		w = w.RawUnchecked(`,"generation":`).Uint(m.Version)
-	}
-	if m.OwnerTable != "" {
-		w = w.RawUnchecked(`,"owner_table":`).String(m.OwnerTable)
-	}
-	if m.OwnerColumn != "" {
-		w = w.RawUnchecked(`,"owner_column":`).String(m.OwnerColumn)
-	}
-	if m.DataType != "" {
-		w = w.RawUnchecked(`,"data_type":`).String(m.DataType)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptUint(w, `,"generation":`, m.Version)
+	w = appendOptStr(w, `,"owner_table":`, m.OwnerTable)
+	w = appendOptStr(w, `,"owner_column":`, m.OwnerColumn)
+	return appendOptStr(w, `,"data_type":`, m.DataType).RawByteUnchecked('}')
 }
 
 func appendTableMeta(w vibejson.TrustedAppender, m *tableMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"primary_key":`).String(m.PrimaryKey)
 	if len(m.PrimaryKeys) > 1 {
-		w = w.RawUnchecked(`,"primary_keys":[`)
-		for i, pk := range m.PrimaryKeys {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = w.String(pk)
-		}
-		w = w.RawByteUnchecked(']')
+		w = appendStringArray(w.RawUnchecked(`,"primary_keys":`), m.PrimaryKeys)
 	}
 	if m.Schema != nil {
-		w = w.RawUnchecked(`,"schema":`)
-		w = appendSchemaMeta(w, *m.Schema)
+		w = appendSchemaMeta(w.RawUnchecked(`,"schema":`), *m.Schema)
 	}
-	if len(m.Indexes) != 0 {
-		w = w.RawUnchecked(`,"indexes":[`)
-		for i := range m.Indexes {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = appendIndexMeta(w, m.Indexes[i])
-		}
-		w = w.RawByteUnchecked(']')
-	}
-	if m.Storage != "" {
-		w = w.RawUnchecked(`,"storage":`).String(m.Storage)
-	}
-	if m.Materialized {
-		w = w.RawUnchecked(`,"materialized":true`)
-	}
-	if m.Columnar {
-		w = w.RawUnchecked(`,"columnar":true`)
-	}
-	if m.SealedRecoveryJournalBytes != 0 {
-		w = w.RawUnchecked(`,"sealed_recovery_journal_bytes":`).Uint(m.SealedRecoveryJournalBytes)
-	}
+	w = appendJSONSlice(w, `,"indexes":`, m.Indexes, appendIndexMeta)
+	w = appendOptStr(w, `,"storage":`, m.Storage)
+	w = appendOptBool(w, `,"materialized":true`, m.Materialized)
+	w = appendOptBool(w, `,"columnar":true`, m.Columnar)
+	w = appendOptUint(w, `,"sealed_recovery_journal_bytes":`, m.SealedRecoveryJournalBytes)
 	if len(m.Triggers) != 0 {
 		w = appendTriggers(w, m.Triggers)
 	}
-	if len(m.Checks) != 0 {
-		w = w.RawUnchecked(`,"checks":`)
-		w = appendStringArray(w, m.Checks)
-	}
+	w = appendOptStrArray(w, `,"checks":`, m.Checks)
 	if hasNonEmptyString(m.CheckNames) {
-		w = w.RawUnchecked(`,"check_names":`)
-		w = appendStringArray(w, m.CheckNames)
+		w = appendStringArray(w.RawUnchecked(`,"check_names":`), m.CheckNames)
 	}
-	if len(m.ForeignKeys) != 0 {
-		w = w.RawUnchecked(`,"foreign_keys":[`)
-		for i := range m.ForeignKeys {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = appendForeignKeyMeta(w, m.ForeignKeys[i])
-		}
-		w = w.RawByteUnchecked(']')
-	}
+	w = appendJSONSlice(w, `,"foreign_keys":`, m.ForeignKeys, appendForeignKeyMeta)
 	if m.MaterializedView != nil {
-		w = w.RawUnchecked(`,"materialized_view":`)
-		w = appendMaterializedViewMeta(w, *m.MaterializedView)
+		w = appendMaterializedViewMeta(w.RawUnchecked(`,"materialized_view":`), *m.MaterializedView)
 	}
 	if m.Stats != nil {
-		w = w.RawUnchecked(`,"stats":`)
-		w = appendTableStats(w, *m.Stats)
+		w = appendTableStats(w.RawUnchecked(`,"stats":`), *m.Stats)
 	}
 	if m.Partitioning != nil {
-		w = w.RawUnchecked(`,"partitioning":`)
-		w = appendPartitioningMeta(w, *m.Partitioning)
+		w = appendPartitioningMeta(w.RawUnchecked(`,"partitioning":`), *m.Partitioning)
 	}
 	return w.RawByteUnchecked('}')
 }
 
 func appendPartitioningMeta(w vibejson.TrustedAppender, p tablePartitionMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"key_column":`).String(p.KeyColumn)
-	if p.KeyType != "" {
-		w = w.RawUnchecked(`,"key_type":`).String(p.KeyType)
-	}
-	if p.RetentionNS != 0 {
-		w = w.RawUnchecked(`,"retention_ns":`).Int(p.RetentionNS)
-	}
-	if p.IntervalNS != 0 {
-		w = w.RawUnchecked(`,"interval_ns":`).Int(p.IntervalNS)
-	}
-	if len(p.ClusterBy) != 0 {
-		w = w.RawUnchecked(`,"cluster_by":`)
-		w = appendStringArray(w, p.ClusterBy)
-	}
-	if len(p.SkipColumns) != 0 {
-		w = w.RawUnchecked(`,"skip_columns":`)
-		w = appendStringArray(w, p.SkipColumns)
-	}
-	if p.DefaultChild != "" {
-		w = w.RawUnchecked(`,"default_child":`).String(p.DefaultChild)
-	}
-	if len(p.Children) != 0 {
-		w = w.RawUnchecked(`,"children":[`)
-		for i := range p.Children {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = appendChildPartitionMeta(w, p.Children[i])
-		}
-		w = w.RawByteUnchecked(']')
-	}
-	if p.Parent != "" {
-		w = w.RawUnchecked(`,"parent":`).String(p.Parent)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptStr(w, `,"key_type":`, p.KeyType)
+	w = appendOptInt(w, `,"retention_ns":`, p.RetentionNS)
+	w = appendOptInt(w, `,"interval_ns":`, p.IntervalNS)
+	w = appendOptStrArray(w, `,"cluster_by":`, p.ClusterBy)
+	w = appendOptStrArray(w, `,"skip_columns":`, p.SkipColumns)
+	w = appendOptStr(w, `,"default_child":`, p.DefaultChild)
+	w = appendJSONSlice(w, `,"children":`, p.Children, appendChildPartitionMeta)
+	return appendOptStr(w, `,"parent":`, p.Parent).RawByteUnchecked('}')
 }
 
 func appendChildPartitionMeta(w vibejson.TrustedAppender, ch childPartitionMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"name":`).String(ch.Name)
-	if ch.Lower != "" {
-		w = w.RawUnchecked(`,"lower":`).String(ch.Lower)
-	}
-	if ch.Upper != "" {
-		w = w.RawUnchecked(`,"upper":`).String(ch.Upper)
-	}
-	if ch.HasLower {
-		w = w.RawUnchecked(`,"has_lower":true`)
-	}
-	if ch.HasUpper {
-		w = w.RawUnchecked(`,"has_upper":true`)
-	}
-	if ch.LowerNum != 0 {
-		w = w.RawUnchecked(`,"lower_num":`).Int(ch.LowerNum)
-	}
-	if ch.UpperNum != 0 {
-		w = w.RawUnchecked(`,"upper_num":`).Int(ch.UpperNum)
-	}
-	if ch.IsNumeric {
-		w = w.RawUnchecked(`,"is_numeric":true`)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptStr(w, `,"lower":`, ch.Lower)
+	w = appendOptStr(w, `,"upper":`, ch.Upper)
+	w = appendOptBool(w, `,"has_lower":true`, ch.HasLower)
+	w = appendOptBool(w, `,"has_upper":true`, ch.HasUpper)
+	w = appendOptInt(w, `,"lower_num":`, ch.LowerNum)
+	w = appendOptInt(w, `,"upper_num":`, ch.UpperNum)
+	return appendOptBool(w, `,"is_numeric":true`, ch.IsNumeric).RawByteUnchecked('}')
 }
 
 func appendMaterializedViewMeta(w vibejson.TrustedAppender, mv materializedViewMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"query":`).String(mv.Query)
-	if len(mv.Columns) != 0 {
-		w = w.RawUnchecked(`,"columns":`)
-		w = appendStringArray(w, mv.Columns)
-	}
-	w = w.RawUnchecked(`,"outputs":`)
-	w = appendStringArray(w, mv.Outputs)
-	if mv.Populated {
-		w = w.RawUnchecked(`,"populated":true`)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptStrArray(w, `,"columns":`, mv.Columns)
+	w = appendStringArray(w.RawUnchecked(`,"outputs":`), mv.Outputs)
+	return appendOptBool(w, `,"populated":true`, mv.Populated).RawByteUnchecked('}')
 }
 
 func appendTableStats(w vibejson.TrustedAppender, st TableStats) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"row_count":`).Uint(st.RowCount).
 		RawUnchecked(`,"updated_unix_nano":`).Int(st.UpdatedUnixNano)
-	if len(st.Columns) != 0 {
-		w = w.RawUnchecked(`,"columns":[`)
-		for i := range st.Columns {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = appendColumnStats(w, st.Columns[i])
-		}
-		w = w.RawByteUnchecked(']')
-	}
-	return w.RawByteUnchecked('}')
+	return appendJSONSlice(w, `,"columns":`, st.Columns, appendColumnStats).RawByteUnchecked('}')
 }
 
 func appendColumnStats(w vibejson.TrustedAppender, col ColumnStats) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"name":`).String(col.Name)
-	if col.NullCount != 0 {
-		w = w.RawUnchecked(`,"null_count":`).Uint(col.NullCount)
-	}
-	if col.NonNullCount != 0 {
-		w = w.RawUnchecked(`,"non_null_count":`).Uint(col.NonNullCount)
-	}
-	if col.DistinctEstimate != 0 {
-		w = w.RawUnchecked(`,"distinct_estimate":`).Uint(col.DistinctEstimate)
-	}
-	if col.MinJSON != "" {
-		w = w.RawUnchecked(`,"min_json":`).String(col.MinJSON)
-	}
-	if col.MaxJSON != "" {
-		w = w.RawUnchecked(`,"max_json":`).String(col.MaxJSON)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptUint(w, `,"null_count":`, col.NullCount)
+	w = appendOptUint(w, `,"non_null_count":`, col.NonNullCount)
+	w = appendOptUint(w, `,"distinct_estimate":`, col.DistinctEstimate)
+	w = appendOptStr(w, `,"min_json":`, col.MinJSON)
+	return appendOptStr(w, `,"max_json":`, col.MaxJSON).RawByteUnchecked('}')
 }
 
 func appendForeignKeyMeta(w vibejson.TrustedAppender, fk foreignKeyMeta) vibejson.TrustedAppender {
-	w = w.RawUnchecked(`{"name":`).String(fk.Name).
-		RawUnchecked(`,"columns":`)
-	w = appendStringArray(w, fk.Columns)
-	w = w.RawUnchecked(`,"ref_table":`).String(fk.RefTable).
-		RawUnchecked(`,"ref_columns":`)
-	w = appendStringArray(w, fk.RefColumns)
-	if fk.OnDelete != "" {
-		w = w.RawUnchecked(`,"on_delete":`).String(fk.OnDelete)
-	}
-	if fk.OnUpdate != "" {
-		w = w.RawUnchecked(`,"on_update":`).String(fk.OnUpdate)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendStringArray(w.RawUnchecked(`{"name":`).String(fk.Name).RawUnchecked(`,"columns":`), fk.Columns)
+	w = appendStringArray(w.RawUnchecked(`,"ref_table":`).String(fk.RefTable).RawUnchecked(`,"ref_columns":`), fk.RefColumns)
+	w = appendOptStr(w, `,"on_delete":`, fk.OnDelete)
+	return appendOptStr(w, `,"on_update":`, fk.OnUpdate).RawByteUnchecked('}')
 }
 
 func appendViewMeta(w vibejson.TrustedAppender, m *viewMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"query":`).String(m.Query)
-	if len(m.Columns) != 0 {
-		w = w.RawUnchecked(`,"columns":`)
-		w = appendStringArray(w, m.Columns)
-	}
-	w = w.RawUnchecked(`,"outputs":`)
-	w = appendStringArray(w, m.Outputs)
-	if len(m.ViewDependencies) != 0 {
-		w = w.RawUnchecked(`,"view_dependencies":`)
-		w = appendStringArray(w, m.ViewDependencies)
-	}
-	if len(m.TableDependencies) != 0 {
-		w = w.RawUnchecked(`,"table_dependencies":`)
-		w = appendStringArray(w, m.TableDependencies)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendOptStrArray(w, `,"columns":`, m.Columns)
+	w = appendStringArray(w.RawUnchecked(`,"outputs":`), m.Outputs)
+	w = appendOptStrArray(w, `,"view_dependencies":`, m.ViewDependencies)
+	return appendOptStrArray(w, `,"table_dependencies":`, m.TableDependencies).RawByteUnchecked('}')
+}
+
+func appendSchemaFieldMeta(w vibejson.TrustedAppender, f schemaFieldMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"path":`).String(f.Path).RawUnchecked(`,"types":`).Uint(uint64(f.Types))
+	w = appendOptBool(w, `,"required":true`, f.Required)
+	w = appendOptStr(w, `,"default_sql":`, f.DefaultSQL)
+	w = appendOptStr(w, `,"identity":`, f.Identity)
+	w = appendOptStr(w, `,"identity_sequence":`, f.IdentitySequence)
+	w = appendOptStr(w, `,"generated_expr":`, f.GeneratedExpr)
+	w = appendOptBool(w, `,"exact_numeric":true`, f.ExactNumeric)
+	return appendOptStr(w, `,"sql_type":`, f.SQLType).RawByteUnchecked('}')
 }
 
 func appendSchemaMeta(w vibejson.TrustedAppender, m schemaMeta) vibejson.TrustedAppender {
-	w = w.RawUnchecked(`{"root":`).Uint(uint64(m.Root))
-	if len(m.Fields) != 0 {
-		w = w.RawUnchecked(`,"fields":[`)
-		for i, f := range m.Fields {
-			if i != 0 {
-				w = w.RawByteUnchecked(',')
-			}
-			w = w.RawUnchecked(`{"path":`).String(f.Path).RawUnchecked(`,"types":`).Uint(uint64(f.Types))
-			if f.Required {
-				w = w.RawUnchecked(`,"required":true`)
-			}
-			if f.DefaultSQL != "" {
-				w = w.RawUnchecked(`,"default_sql":`).String(f.DefaultSQL)
-			}
-			if f.Identity != "" {
-				w = w.RawUnchecked(`,"identity":`).String(f.Identity)
-			}
-			if f.IdentitySequence != "" {
-				w = w.RawUnchecked(`,"identity_sequence":`).String(f.IdentitySequence)
-			}
-			if f.GeneratedExpr != "" {
-				w = w.RawUnchecked(`,"generated_expr":`).String(f.GeneratedExpr)
-			}
-			if f.ExactNumeric {
-				w = w.RawUnchecked(`,"exact_numeric":true`)
-			}
-			if f.SQLType != "" {
-				w = w.RawUnchecked(`,"sql_type":`).String(f.SQLType)
-			}
-			w = w.RawByteUnchecked('}')
-		}
-		w = w.RawByteUnchecked(']')
-	}
-	return w.RawByteUnchecked('}')
+	return appendJSONSlice(w.RawUnchecked(`{"root":`).Uint(uint64(m.Root)), `,"fields":`, m.Fields, appendSchemaFieldMeta).RawByteUnchecked('}')
 }
 
 func appendIndexMeta(w vibejson.TrustedAppender, m indexMeta) vibejson.TrustedAppender {
-	w = w.RawUnchecked(`{"name":`).String(m.Name).RawUnchecked(`,"paths":`)
-	w = appendStringArray(w, m.Paths)
-	if m.Unique {
-		w = w.RawUnchecked(`,"unique":true`)
-	}
-	if m.Method != "" {
-		w = w.RawUnchecked(`,"method":`).String(m.Method)
-	}
-	return w.RawByteUnchecked('}')
+	w = appendStringArray(w.RawUnchecked(`{"name":`).String(m.Name).RawUnchecked(`,"paths":`), m.Paths)
+	w = appendOptBool(w, `,"unique":true`, m.Unique)
+	return appendOptStr(w, `,"method":`, m.Method).RawByteUnchecked('}')
 }
 
 func appendStringArray(w vibejson.TrustedAppender, values []string) vibejson.TrustedAppender {

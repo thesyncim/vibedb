@@ -262,22 +262,30 @@ func (m *tableMeta) validateRules() error {
 	return nil
 }
 
-func (m *tableMeta) dropCheckConstraint(cname string) bool {
+func (m *tableMeta) findCheckByName(cname string) int {
 	if m == nil || cname == "" {
-		return false
+		return -1
 	}
 	for i := range m.Checks {
 		if i < len(m.CheckNames) && m.CheckNames[i] == cname {
-			m.Checks = append(m.Checks[:i], m.Checks[i+1:]...)
-			m.CheckNames = append(m.CheckNames[:i], m.CheckNames[i+1:]...)
-			if !hasNonEmptyString(m.CheckNames) {
-				m.CheckNames = nil
-			}
-			m.invalidateCompiledConstraints()
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
+}
+
+func (m *tableMeta) dropCheckConstraint(cname string) bool {
+	i := m.findCheckByName(cname)
+	if i < 0 {
+		return false
+	}
+	m.Checks = append(m.Checks[:i], m.Checks[i+1:]...)
+	m.CheckNames = append(m.CheckNames[:i], m.CheckNames[i+1:]...)
+	if !hasNonEmptyString(m.CheckNames) {
+		m.CheckNames = nil
+	}
+	m.invalidateCompiledConstraints()
+	return true
 }
 
 func (m *tableMeta) hasConstraintName(cname string) bool {
@@ -289,26 +297,20 @@ func (m *tableMeta) hasConstraintName(cname string) bool {
 			return true
 		}
 	}
-	for i := range m.Checks {
-		if i < len(m.CheckNames) && m.CheckNames[i] == cname {
-			return true
-		}
-	}
-	return false
+	return m.findCheckByName(cname) >= 0
 }
 
 func (m *tableMeta) renameCheckConstraint(oldName, newName string) bool {
-	if m == nil || oldName == "" || newName == "" {
+	if newName == "" {
 		return false
 	}
-	for i := range m.Checks {
-		if i < len(m.CheckNames) && m.CheckNames[i] == oldName {
-			m.CheckNames[i] = newName
-			m.invalidateCompiledConstraints()
-			return true
-		}
+	i := m.findCheckByName(oldName)
+	if i < 0 {
+		return false
 	}
-	return false
+	m.CheckNames[i] = newName
+	m.invalidateCompiledConstraints()
+	return true
 }
 
 func hasNonEmptyString(values []string) bool {
