@@ -2,10 +2,10 @@ package distributedtxn
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -719,14 +719,7 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupLockKeys {
 	}
 	if len(batches) > 1 {
 		slices.SortFunc(batches, func(a, b groupLockKeys) int {
-			switch {
-			case a.groupID < b.groupID:
-				return -1
-			case a.groupID > b.groupID:
-				return 1
-			default:
-				return 0
-			}
+			return cmp.Compare(a.groupID, b.groupID)
 		})
 	}
 	return batches
@@ -741,19 +734,9 @@ func (c *InteractiveCoordinator) releaseAllRowLocks(ctx context.Context, groups 
 		return
 	}
 	releaseCtx := context.WithoutCancel(ctx)
-	if len(groups) == 1 {
-		_ = locker.ReleaseRowLocks(releaseCtx, groups[0], txnID, nil)
-		return
-	}
-	var wg sync.WaitGroup
-	for _, gid := range groups {
-		wg.Add(1)
-		go func(groupID uint64) {
-			defer wg.Done()
-			_ = locker.ReleaseRowLocks(releaseCtx, groupID, txnID, nil)
-		}(gid)
-	}
-	wg.Wait()
+	VisitParticipants(releaseCtx, len(groups), func(i int) {
+		_ = locker.ReleaseRowLocks(releaseCtx, groups[i], txnID, nil)
+	})
 }
 
 func (c *InteractiveCoordinator) releaseRowLocksNotIn(ctx context.Context, lockedGroups, excludeGroups []uint64, txnID uint64) {

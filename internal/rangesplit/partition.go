@@ -342,66 +342,63 @@ func SplitPlanDigest(plan *autosplit.SplitPlan) ([sha256.Size]byte, error) {
 	return digest, nil
 }
 
-func writeManifestShard(h hash.Hash, shard distribution.Shard) {
-	writeBytes(h, []byte(shard.ID))
-	var fixed [33]byte
-	copy(fixed[0:8], shard.Range.Start[:])
-	copy(fixed[8:16], shard.Range.End.Point[:])
-	if shard.Range.End.Max {
+func writeKeyRange(h hash.Hash, r distribution.KeyRange) {
+	var fixed [17]byte
+	copy(fixed[0:8], r.Start[:])
+	copy(fixed[8:16], r.End.Point[:])
+	if r.End.Max {
 		fixed[16] = 1
 	}
-	binary.LittleEndian.PutUint64(fixed[17:25], uint64(shard.AllocationGeneration))
-	binary.LittleEndian.PutUint64(fixed[25:33], uint64(shard.Epoch))
 	_, _ = h.Write(fixed[:])
+}
+
+func writeLeaders(h hash.Hash, leaders []distribution.EndpointID) {
 	var count [8]byte
-	binary.LittleEndian.PutUint64(count[:], uint64(len(shard.Leaders)))
+	binary.LittleEndian.PutUint64(count[:], uint64(len(leaders)))
 	_, _ = h.Write(count[:])
-	for _, leader := range shard.Leaders {
+	for _, leader := range leaders {
 		writeBytes(h, []byte(leader))
 	}
+}
+
+func writeManifestShard(h hash.Hash, shard distribution.Shard) {
+	writeBytes(h, []byte(shard.ID))
+	writeKeyRange(h, shard.Range)
+	var fixed [16]byte
+	binary.LittleEndian.PutUint64(fixed[0:8], uint64(shard.AllocationGeneration))
+	binary.LittleEndian.PutUint64(fixed[8:16], uint64(shard.Epoch))
+	_, _ = h.Write(fixed[:])
+	writeLeaders(h, shard.Leaders)
 }
 
 func writeSourceIdentity(h hash.Hash, source autosplit.SourceIdentity) {
 	writeBytes(h, []byte(source.Distribution))
 	writeBytes(h, []byte(source.Shard))
-	var fixed [42]byte
-	binary.LittleEndian.PutUint64(fixed[0:8], uint64(source.AllocationGeneration))
-	copy(fixed[8:16], source.Range.Start[:])
-	copy(fixed[16:24], source.Range.End.Point[:])
-	if source.Range.End.Max {
-		fixed[24] = 1
-	}
-	fixed[25] = source.BucketBits
-	binary.LittleEndian.PutUint64(fixed[26:34], uint64(source.RoutingVersion))
-	binary.LittleEndian.PutUint64(fixed[34:42], uint64(source.OwnershipEpoch))
+	var fixed [8]byte
+	binary.LittleEndian.PutUint64(fixed[:], uint64(source.AllocationGeneration))
 	_, _ = h.Write(fixed[:])
+	writeKeyRange(h, source.Range)
+	var tail [17]byte
+	tail[0] = source.BucketBits
+	binary.LittleEndian.PutUint64(tail[1:9], uint64(source.RoutingVersion))
+	binary.LittleEndian.PutUint64(tail[9:17], uint64(source.OwnershipEpoch))
+	_, _ = h.Write(tail[:])
 }
 
 func writeChild(h hash.Hash, child autosplit.SplitChild) {
 	writeBytes(h, []byte(child.Shard))
-	var fixed [34]byte
-	copy(fixed[0:8], child.Range.Start[:])
-	copy(fixed[8:16], child.Range.End.Point[:])
-	if child.Range.End.Max {
-		fixed[16] = 1
-	}
+	writeKeyRange(h, child.Range)
+	var fixed [17]byte
 	if child.Retained {
-		fixed[17] = 1
+		fixed[0] = 1
 	}
-	binary.LittleEndian.PutUint64(fixed[18:26], uint64(child.AllocationGeneration))
-	binary.LittleEndian.PutUint64(fixed[26:34], uint64(child.OwnershipEpoch))
+	binary.LittleEndian.PutUint64(fixed[1:9], uint64(child.AllocationGeneration))
+	binary.LittleEndian.PutUint64(fixed[9:17], uint64(child.OwnershipEpoch))
 	_, _ = h.Write(fixed[:])
-	var count [8]byte
-	binary.LittleEndian.PutUint64(count[:], uint64(len(child.Leaders)))
-	_, _ = h.Write(count[:])
-	for _, leader := range child.Leaders {
-		writeBytes(h, []byte(leader))
-	}
+	writeLeaders(h, child.Leaders)
 }
 
 func writeBytes(h hash.Hash, value []byte) {
 	var size [8]byte
-	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-	_, _ = h.Write(size[:])
-	_, _ = h.Write(value)
+	hashTailFrame(h, &size, value)
 }

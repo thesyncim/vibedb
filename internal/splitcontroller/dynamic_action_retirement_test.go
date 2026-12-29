@@ -83,7 +83,7 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 		t.Fatal(err)
 	}
 	routeKey := admittedPlanRouteKey{operation: operation, digest: admission.PlanDigest}
-	routes.plans = append(routes.plans, admittedPlanRouteEntry{key: routeKey})
+	routes.plans.upsertLocked(routeKey, admittedPlanRoutes{})
 	authority := &splitOperationTerminalAuthorityStub{
 		operation: operation, digest: admission.PlanDigest,
 		proof: sha256.Sum256([]byte("replicated catalog terminal proof")), terminal: true,
@@ -109,9 +109,9 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 	if err = retirer.RetireTerminalOperation(t.Context(), operation, admission.PlanDigest); err != nil {
 		t.Fatal(err)
 	}
-	if len(grants.grants) != 0 || len(routes.plans) != 0 || len(binder.active) != 0 ||
-		len(data.entries) != 0 || cleanupCalls != 1 {
-		t.Fatalf("grants=%d routes=%d admissions=%d", len(grants.grants), len(routes.plans), len(binder.active))
+	if len(grants.grants) != 0 || len(routes.plans.entries) != 0 || len(binder.active) != 0 ||
+		len(data.entries.entries) != 0 || cleanupCalls != 1 {
+		t.Fatalf("grants=%d routes=%d admissions=%d", len(grants.grants), len(routes.plans.entries), len(binder.active))
 	}
 	if _, err = lease.PinnedStore(); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("retained lease remained usable: %v", err)
@@ -130,8 +130,8 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 	}
 	// Terminal cleanup returns both bounded indexes to full capacity.
 	grants.grants = upsertGrantEntry(grants.grants, grantKey, ShardActionGrant{})
-	routes.plans = append(routes.plans, admittedPlanRouteEntry{key: routeKey})
-	if len(grants.grants) != grants.limit || len(routes.plans) != routes.limit {
+	routes.plans.upsertLocked(routeKey, admittedPlanRoutes{})
+	if len(grants.grants) != grants.limit || len(routes.plans.entries) != routes.plans.limit {
 		t.Fatal("retired index capacity was not reusable")
 	}
 }

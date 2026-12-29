@@ -1,7 +1,6 @@
 package splitcontroller
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"errors"
 	"math"
@@ -200,19 +199,11 @@ func AppendPlanIntent(dst []byte, catalog *gateway.Snapshot, plan *Plan) ([]byte
 // OpenPlanIntent validates canonical uniqueness and reconstructs the exact
 // immutable plan against the source or already-published catalog generation.
 func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
-	if len(raw) == 0 || len(raw) > MaxPlanIntentBytes || catalog == nil {
+	if catalog == nil {
 		return nil, ErrPlanIntent
 	}
-	var intent persistedPlanIntent
-	if err := vibejson.Unmarshal(raw, &intent); err != nil {
-		return nil, errors.Join(err, ErrPlanIntent)
-	}
-	canonical, err := vibejson.Marshal(&intent)
-	if err != nil {
-		return nil, errors.Join(err, ErrPlanIntent)
-	}
-	canonical, err = vibejson.AppendCanonicalize(nil, canonical)
-	if err != nil || !bytes.Equal(raw, canonical) || intent.Operation == ([32]byte{}) ||
+	intent, err := openCanonicalVibeJSON[persistedPlanIntent](raw, MaxPlanIntentBytes, ErrPlanIntent)
+	if err != nil || intent.Operation == ([32]byte{}) ||
 		intent.SourceGeneration == 0 || intent.Table == "" || len(intent.Columns) == 0 ||
 		len(intent.Children) < 2 || len(intent.Children) > autosplit.MaxSplitChildren ||
 		len(intent.Targets) != len(intent.Children)-1 {
@@ -462,19 +453,6 @@ func reconstructPersistedSourceManifest(
 		len(children) > autosplit.MaxSplitChildren {
 		return nil, ErrPlanIntent
 	}
-	start := findShardStartOrdinal(target, source.Range.Start)
-	if start < 0 || start+len(children) > target.ShardCount() {
-		return nil, ErrPlanIntent
-	}
-	for index := range children {
-		shard, ok := target.ShardInfo(start + index)
-		child := children[index]
-		if !ok || shard.ID != child.Shard ||
-			shard.AllocationGeneration != child.AllocationGeneration || shard.Range != child.Range ||
-			shard.Epoch != child.OwnershipEpoch || !slices.Equal(shard.Leaders, child.Leaders) {
-			return nil, ErrPlanIntent
-		}
-	}
 	retained := -1
 	for index := range children {
 		if children[index].Retained {
@@ -490,22 +468,9 @@ func reconstructPersistedSourceManifest(
 		children[retained].OwnershipEpoch != source.OwnershipEpoch+1 {
 		return nil, ErrPlanIntent
 	}
-	shards := make([]distribution.Shard, 0, target.ShardCount()-len(children)+1)
-	for ordinal := 0; ordinal < start; ordinal++ {
-		shard, _ := target.ShardInfo(ordinal)
-		shards = append(shards, shard)
-	}
-	shards = append(shards, distribution.Shard{
-		ID: source.Shard, AllocationGeneration: source.AllocationGeneration,
-		Range: source.Range, Leaders: children[retained].Leaders, Epoch: source.OwnershipEpoch,
-	})
-	for ordinal := start + len(children); ordinal < target.ShardCount(); ordinal++ {
-		shard, _ := target.ShardInfo(ordinal)
-		shards = append(shards, shard)
-	}
-	manifest, err := distribution.NewManifest(source.Distribution, source.RoutingVersion, shards)
+	manifest, err := buildSourceManifestFromChildren(target, source, children, ErrPlanIntent)
 	if err != nil {
-		return nil, errors.Join(err, ErrPlanIntent)
+		return nil, err
 	}
 	return manifest, nil
 }

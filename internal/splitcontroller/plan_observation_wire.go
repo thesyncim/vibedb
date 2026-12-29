@@ -108,82 +108,104 @@ type planObservationWireRuntimeStatus struct {
 	RaftState         uint8  `json:"raft_state"`
 }
 
-func appendOptionalArtifacts(value *rangesplit.ChildArtifactSet) ([]byte, error) {
+func appendOptional[T any](value *T, encode func([]byte, *T) ([]byte, error)) ([]byte, error) {
 	if value == nil {
 		return nil, nil
 	}
-	return rangesplit.AppendChildArtifactSet(nil, *value)
+	return encode(nil, value)
+}
+
+func appendOptionalArtifacts(value *rangesplit.ChildArtifactSet) ([]byte, error) {
+	return appendOptional(value, func(dst []byte, v *rangesplit.ChildArtifactSet) ([]byte, error) {
+		return rangesplit.AppendChildArtifactSet(dst, *v)
+	})
 }
 func appendOptionalTail(value *rangesplit.TailCursor) ([]byte, error) {
-	if value == nil {
-		return nil, nil
-	}
-	return rangesplit.AppendTailCursor(nil, *value)
+	return appendOptional(value, func(dst []byte, v *rangesplit.TailCursor) ([]byte, error) {
+		return rangesplit.AppendTailCursor(dst, *v)
+	})
 }
 func appendOptionalCertificate(value *rangesplit.CutoverCertificate) ([]byte, error) {
-	if value == nil {
-		return nil, nil
-	}
-	return rangesplit.AppendCutoverCertificate(nil, value)
+	return appendOptional(value, rangesplit.AppendCutoverCertificate)
 }
 func appendOptionalPrune(value *rangesplit.RetainedPruneCursor) ([]byte, error) {
-	if value == nil {
-		return nil, nil
-	}
-	return rangesplit.AppendRetainedPruneCursor(nil, value)
+	return appendOptional(value, rangesplit.AppendRetainedPruneCursor)
 }
 func appendOptionalStage(value *rangesplit.ChildStageCursor) ([]byte, error) {
-	if value == nil {
+	return appendOptional(value, rangesplit.AppendChildStageCursor)
+}
+
+func openOptional[T any](raw []byte, decode func([]byte) (T, error)) (*T, error) {
+	if len(raw) == 0 {
 		return nil, nil
 	}
-	return rangesplit.AppendChildStageCursor(nil, value)
+	value, err := decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+type observedSourceFields struct {
+	state       replicatedstate.State
+	serving     raftservice.ServingState
+	release     SourceRelease
+	artifacts   *rangesplit.ChildArtifactSet
+	tail        *rangesplit.TailCursor
+	certificate *rangesplit.CutoverCertificate
+	prune       *rangesplit.RetainedPruneCursor
+}
+
+func openObservedSourceFields(
+	stateRaw []byte,
+	servingWire planObservationWireServingState,
+	releaseBits uint8,
+	artifactsRaw, tailRaw, certRaw, pruneRaw []byte,
+) (observedSourceFields, error) {
+	var out observedSourceFields
+	var err error
+	if out.state, err = replicatedstate.OpenState(stateRaw); err != nil {
+		return out, err
+	}
+	if out.serving, err = openWireServingState(servingWire); err != nil {
+		return out, err
+	}
+	if out.release, err = openSourceRelease(releaseBits); err != nil {
+		return out, err
+	}
+	if out.artifacts, err = openOptional(artifactsRaw, rangesplit.OpenChildArtifactSet); err != nil {
+		return out, err
+	}
+	if out.tail, err = openOptional(tailRaw, rangesplit.OpenTailCursor); err != nil {
+		return out, err
+	}
+	if len(certRaw) != 0 {
+		if out.certificate, err = rangesplit.OpenCutoverCertificate(certRaw); err != nil {
+			return out, err
+		}
+	}
+	if len(pruneRaw) != 0 {
+		if out.prune, err = rangesplit.OpenRetainedPruneCursor(pruneRaw); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }
 
 func openSourcePlanObservation(response planObservationWireResponse) (SourcePlanObservation, error) {
-	state, err := replicatedstate.OpenState(response.State)
+	f, err := openObservedSourceFields(
+		response.State, response.Serving, response.Release,
+		response.Artifacts, response.Tail, response.Certificate, response.Prune,
+	)
 	if err != nil {
 		return SourcePlanObservation{}, err
 	}
-	serving, err := openWireServingState(response.Serving)
-	if err != nil {
-		return SourcePlanObservation{}, err
-	}
-	release, err := openSourceRelease(response.Release)
-	if err != nil {
-		return SourcePlanObservation{}, err
-	}
-	result := SourcePlanObservation{
-		RequestDigest: response.RequestDigest, State: state,
-		Status: serving.Status, Serving: serving,
-		CaptureHead: response.CaptureHead, Release: release,
-	}
-	if len(response.Artifacts) != 0 {
-		value, openErr := rangesplit.OpenChildArtifactSet(response.Artifacts)
-		if openErr != nil {
-			return SourcePlanObservation{}, openErr
-		}
-		result.Artifacts = &value
-	}
-	if len(response.Tail) != 0 {
-		value, openErr := rangesplit.OpenTailCursor(response.Tail)
-		if openErr != nil {
-			return SourcePlanObservation{}, openErr
-		}
-		result.Tail = &value
-	}
-	if len(response.Certificate) != 0 {
-		result.Certificate, err = rangesplit.OpenCutoverCertificate(response.Certificate)
-		if err != nil {
-			return SourcePlanObservation{}, err
-		}
-	}
-	if len(response.Prune) != 0 {
-		result.Prune, err = rangesplit.OpenRetainedPruneCursor(response.Prune)
-		if err != nil {
-			return SourcePlanObservation{}, err
-		}
-	}
-	return result, nil
+	return SourcePlanObservation{
+		RequestDigest: response.RequestDigest, State: f.state,
+		Status: f.serving.Status, Serving: f.serving,
+		CaptureHead: response.CaptureHead, Release: f.release,
+		Artifacts: f.artifacts, Tail: f.tail, Certificate: f.certificate, Prune: f.prune,
+	}, nil
 }
 
 func openChildPlanObservation(response planObservationWireResponse) (ChildPlanObservation, error) {
@@ -349,15 +371,5 @@ func appendCanonicalVibeJSON[T any](dst []byte, value *T) ([]byte, error) {
 }
 
 func writePlanObservationFull(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if err != nil {
-			return err
-		}
-		if written <= 0 || written > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[written:]
-	}
-	return nil
+	return writeAll(writer, raw)
 }

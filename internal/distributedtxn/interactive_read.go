@@ -122,24 +122,13 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 		}
 
 		if res.IntentConflict {
-			if intentRetries < t.coord.cfg.IntentConflictRetries {
-				resolved, resolveErr := t.coord.resolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS, 0, true)
-				if resolveErr != nil {
-					return nil, false, resolveErr
-				}
-				if resolved {
-					intentRetries++
-					continue
-				}
+			resolved, err := t.resolveReadConflict(ctx, groupID, key, res, intentRetries, true)
+			if err != nil {
+				return nil, false, err
 			}
-			t.mu.Lock()
-			t.bumpConflictTSLocked(res.VersionTS)
-			t.mu.Unlock()
-			return nil, false, &WriteConflictError{
-				GroupID:       groupID,
-				Key:           bytes.Clone(key),
-				ConflictTxnID: res.ConflictTxnID,
-				ConflictTS:    res.VersionTS,
+			if resolved {
+				intentRetries++
+				continue
 			}
 		}
 
@@ -296,82 +285,42 @@ func (s *ScanScratch) pageOf(groupID uint64, keys [][]byte) bool {
 		len(keys) <= len(s.keys) && &keys[0] == &s.keys[0]
 }
 
+func resetSliceCap[T any](s []T, maxCap int) []T {
+	if cap(s) > maxCap {
+		return nil
+	}
+	return s[:0]
+}
+
 // Reset drops oversized backing stores and all borrowed key references.
 func (s *ScanScratch) Reset() {
 	if cap(s.keys) > 1024 || cap(s.values) > 256 || cap(s.batchRes) > 256 || cap(s.keyArena)+cap(s.valueArena) > 64<<10 {
 		*s = ScanScratch{}
 		return
 	}
-	clear(s.keys)
-	clear(s.values)
-	clear(s.remoteKeys)
-	clear(s.batchRes)
-	s.paged, s.covered = false, false
-	s.keys = s.keys[:0]
-	s.values = s.values[:0]
-	s.remoteKeys = s.remoteKeys[:0]
-	s.remoteIdx = s.remoteIdx[:0]
-	s.batchRes = s.batchRes[:0]
-	s.keyArena = s.keyArena[:0]
-	s.valueArena = s.valueArena[:0]
+	s.Clear()
 }
 
 // ResetBounded drops individual oversized backing slices exceeding maxBytes
 // while retaining warm buffers within bounds and clearing all borrowed key and
 // value references.
 func (s *ScanScratch) ResetBounded(maxBytes int) {
-	clear(s.keys)
-	clear(s.values)
-	clear(s.remoteKeys)
-	clear(s.batchRes)
-	s.paged, s.covered = false, false
-	s.pageGroup, s.fence = 0, 0
 	if maxBytes <= 0 {
 		*s = ScanScratch{}
 		return
 	}
+	s.Clear()
+	s.pageGroup, s.fence = 0, 0
 	sliceLimit := maxBytes / 24
-	if cap(s.keys) > sliceLimit {
-		s.keys = nil
-	} else {
-		s.keys = s.keys[:0]
-	}
-	if cap(s.values) > sliceLimit {
-		s.values = nil
-	} else {
-		s.values = s.values[:0]
-	}
-	if cap(s.remoteKeys) > sliceLimit {
-		s.remoteKeys = nil
-	} else {
-		s.remoteKeys = s.remoteKeys[:0]
-	}
-	if cap(s.batchRes) > maxBytes/64 {
-		s.batchRes = nil
-	} else {
-		s.batchRes = s.batchRes[:0]
-	}
-	if cap(s.remoteIdx) > maxBytes/8 {
-		s.remoteIdx = nil
-	} else {
-		s.remoteIdx = s.remoteIdx[:0]
-	}
-	if cap(s.found) > maxBytes {
-		s.found = nil
-	} else {
-		s.found = s.found[:0]
-	}
+	s.keys = resetSliceCap(s.keys, sliceLimit)
+	s.values = resetSliceCap(s.values, sliceLimit)
+	s.remoteKeys = resetSliceCap(s.remoteKeys, sliceLimit)
+	s.batchRes = resetSliceCap(s.batchRes, maxBytes/64)
+	s.remoteIdx = resetSliceCap(s.remoteIdx, maxBytes/8)
+	s.found = resetSliceCap(s.found, maxBytes)
 	arenaLimit := maxBytes / 2
-	if cap(s.keyArena) > arenaLimit {
-		s.keyArena = nil
-	} else {
-		s.keyArena = s.keyArena[:0]
-	}
-	if cap(s.valueArena) > arenaLimit {
-		s.valueArena = nil
-	} else {
-		s.valueArena = s.valueArena[:0]
-	}
+	s.keyArena = resetSliceCap(s.keyArena, arenaLimit)
+	s.valueArena = resetSliceCap(s.valueArena, arenaLimit)
 }
 
 // Clear drops every borrowed key reference and keeps all capacity, for a

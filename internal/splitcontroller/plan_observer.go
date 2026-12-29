@@ -489,8 +489,9 @@ func (plan *Plan) newObservationRequest(
 		Shard: shard, Allocation: allocation, Child: child,
 		ControlEndpoints: append([]distribution.EndpointID(nil), endpoints...),
 	}
+	var epBuf [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	if route, found := catalog.ResolveReplicatedRoute(
-		distributionName, shard, make([]gateway.ReplicatedEndpoint, 0, gateway.ServingReplicaCount),
+		distributionName, shard, epBuf[:0],
 	); found && route.AllocationGeneration == uint64(allocation) {
 		request.Group, request.Command = route.Group, route.Command
 	} else if child != plan.retained {

@@ -219,35 +219,15 @@ func (factory *LocalAdmittedGrantFactory) BuildAdmittedShardActionGrants(
 	return result, nil
 }
 
-func exactAdmissionRegistryLease(leases []*RuntimeStoreLease, used []bool, registry *RuntimeStoreRegistry) (*RuntimeStoreLease, int, error) {
-	if registry == nil || len(leases) != len(used) {
-		return nil, -1, ErrRemoteExecution
-	}
-	found := -1
-	for index, lease := range leases {
-		if !used[index] && lease != nil && lease.registry == registry && lease.store != nil && lease.store.manifest == registry.manifest {
-			if found >= 0 {
-				return nil, -1, ErrRemoteExecution
-			}
-			found = index
-		}
-	}
-	if found < 0 {
-		return nil, -1, ErrRemoteExecution
-	}
-	return leases[found], found, nil
-}
-
-func exactAdmissionLease(
-	leases []*RuntimeStoreLease, used []bool, digest [32]byte,
+func findExactAdmissionLease(
+	leases []*RuntimeStoreLease, used []bool, match func(*RuntimeStoreLease) bool,
 ) (*RuntimeStoreLease, int, error) {
-	if digest == ([32]byte{}) || len(leases) != len(used) {
+	if len(leases) != len(used) {
 		return nil, -1, ErrRemoteExecution
 	}
 	found := -1
 	for index, lease := range leases {
-		if used[index] || lease == nil || lease.registry == nil || lease.store == nil ||
-			lease.registry.manifest != digest || lease.store.manifest != digest {
+		if used[index] || lease == nil || lease.registry == nil || lease.store == nil || !match(lease) {
 			continue
 		}
 		if found >= 0 {
@@ -259,6 +239,26 @@ func exactAdmissionLease(
 		return nil, -1, ErrRemoteExecution
 	}
 	return leases[found], found, nil
+}
+
+func exactAdmissionRegistryLease(leases []*RuntimeStoreLease, used []bool, registry *RuntimeStoreRegistry) (*RuntimeStoreLease, int, error) {
+	if registry == nil {
+		return nil, -1, ErrRemoteExecution
+	}
+	return findExactAdmissionLease(leases, used, func(lease *RuntimeStoreLease) bool {
+		return lease.registry == registry && lease.store.manifest == registry.manifest
+	})
+}
+
+func exactAdmissionLease(
+	leases []*RuntimeStoreLease, used []bool, digest [32]byte,
+) (*RuntimeStoreLease, int, error) {
+	if digest == ([32]byte{}) {
+		return nil, -1, ErrRemoteExecution
+	}
+	return findExactAdmissionLease(leases, used, func(lease *RuntimeStoreLease) bool {
+		return lease.registry.manifest == digest && lease.store.manifest == digest
+	})
 }
 
 func routeMemberOwnedByNode(

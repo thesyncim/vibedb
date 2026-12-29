@@ -87,9 +87,8 @@ func TestSplitControllerRCUZeroAllocs(t *testing.T) {
 	}
 
 	// 3. RoutedShardControl.hintedReplica + unchanged rememberLeader
-	router := &RoutedShardControl{
-		limit: 16,
-	}
+	router := &RoutedShardControl{}
+	router.hints.init(16)
 	hintKey := shardControlHintKey{group: group, allocation: 1}
 	router.rememberLeader(hintKey, 2)
 	replicas := []gateway.ReplicatedEndpoint{{Member: 1}, {Member: 2}, {Member: 3}}
@@ -127,9 +126,8 @@ func TestSplitControllerRCUConcurrentStress(t *testing.T) {
 	digest := sha256.Sum256([]byte("stress"))
 	group, target, _ := testRCUCoords()
 	grants, _ := NewDynamicShardActionGrants(64)
-	router := &RoutedShardControl{
-		limit: 64,
-	}
+	router := &RoutedShardControl{}
+	router.hints.init(64)
 	hintKey := shardControlHintKey{group: group, allocation: 1}
 	replicas := []gateway.ReplicatedEndpoint{{Member: 1}, {Member: 2}, {Member: 3}}
 
@@ -191,7 +189,8 @@ func BenchmarkSplitControllerRCU(b *testing.B) {
 	}
 	obsReq.RequestDigest = planObservationRequestDigest(obsReq)
 
-	router := &RoutedShardControl{limit: 64}
+	router := &RoutedShardControl{}
+	router.hints.init(64)
 	hintKey := shardControlHintKey{group: group, allocation: 1}
 	router.rememberLeader(hintKey, 2)
 	replicas := []gateway.ReplicatedEndpoint{{Member: 1}, {Member: 2}, {Member: 3}}

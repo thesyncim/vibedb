@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 // ParticipantKeyPager scans in participant order. A nil after starts a scan,
@@ -153,25 +155,28 @@ func (ws *txnWorkspace) stagedVersion(g *txnGroupState, key []byte, fence int) (
 // but must read a page with ReadBatchInto, passing the returned keys and
 // the same scratch, before staging writes that page's rows lead to.
 // A page can be empty before EOF. Keys expire on the next scan with scratch.
-func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, prefix []byte, c *ScanCursor, limit int, s *ScanScratch) ([][]byte, bool, error) {
-	defer t.exitOp(t.enterOp())
-	if c == nil || s == nil || limit <= 0 {
-		return nil, false, errInvalidPage
-	}
+type scanPagePrep struct {
+	groupID uint64
+	prefix  []byte
+	after   []byte
+	guard   bool
+	fence   ScanFence
+	readCut hlc.ReadCut
+	txnID   uint64
+}
+
+func (t *InteractiveTxn) beginScanPage(ctx context.Context, groupID uint64, prefix []byte, c *ScanCursor, s *ScanScratch) (scanPagePrep, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return scanPagePrep{}, err
 	}
 	if err := t.RenewRowLocksIfDue(ctx); err != nil {
-		return nil, false, err
+		return scanPagePrep{}, err
 	}
-	clear(s.keys)
-	s.keys = s.keys[:0]
-	s.keyArena = s.keyArena[:0]
 	s.paged, s.covered = false, false
 	t.mu.Lock()
 	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
-		return nil, false, err
+		return scanPagePrep{}, err
 	}
 	if !c.fenced {
 		c.fenced, c.fence, c.cuts = true, 0, 0
@@ -182,95 +187,135 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 		for _, cut := range t.ws.logCuts[c.cuts:] {
 			if cut < c.fence {
 				t.mu.Unlock()
-				return nil, false, errScanFenceRolledBack
+				return scanPagePrep{}, errScanFenceRolledBack
 			}
 		}
 		c.cuts = len(t.ws.logCuts)
 	}
 	t.touchActivityLocked()
-	var remote [][]byte
-	if !c.remoteDone {
-		p := t.coord.cfg.Participants
-		spans, readTS := t.recordsSpans(), t.readCut.ReadTS
-		guard := t.needsScanFenceLocked(groupID)
-		t.mu.Unlock()
-		var fence ScanFence
-		if guard {
-			var e error
-			fence, e = t.coord.scanValidator.CaptureScanFence(ctx, groupID)
-			if e != nil {
-				return nil, false, e
-			}
-		}
-		if spans {
-			// Mark before listing: an insert at or below readTS either
-			// precedes the mark and is listed, or follows it and is refused.
-			if err := p.(ReadSpanValidator).MarkReadSpan(ctx, groupID, prefix, readTS); err != nil {
-				return nil, false, err
-			}
-		}
-		after := c.after
-		if len(after) == 0 {
-			after = nil
-		}
-		var keys [][]byte
-		var next []byte
+	prep := scanPagePrep{
+		groupID: groupID,
+		prefix:  prefix,
+		guard:   t.needsScanFenceLocked(groupID),
+		readCut: t.readCut,
+		txnID:   t.id,
+	}
+	spans := t.recordsSpans()
+	t.mu.Unlock()
+	if prep.guard {
 		var err error
+		prep.fence, err = t.coord.scanValidator.CaptureScanFence(ctx, groupID)
+		if err != nil {
+			return scanPagePrep{}, err
+		}
+	}
+	if spans {
+		// Mark before listing: an insert at or below readTS either
+		// precedes the mark and is listed, or follows it and is refused.
+		if err := t.coord.cfg.Participants.(ReadSpanValidator).MarkReadSpan(ctx, groupID, prefix, prep.readCut.ReadTS); err != nil {
+			return scanPagePrep{}, err
+		}
+	}
+	if len(c.after) > 0 {
+		prep.after = c.after
+	}
+	return prep, nil
+}
+
+// finishScanPageLocked validates the returned page, records scan fences/spans,
+// advances the cursor, and returns with t.mu held on success.
+func (t *InteractiveTxn) finishScanPageLocked(ctx context.Context, prep scanPagePrep, c *ScanCursor, s *ScanScratch, keys [][]byte, next []byte, limit int) (*txnGroupState, error) {
+	if len(keys) > limit || next != nil && (len(next) == 0 || bytes.Equal(c.after, next)) {
+		return nil, errInvalidPage
+	}
+	for _, k := range keys {
+		if !bytes.HasPrefix(k, prep.prefix) {
+			return nil, errInvalidPage
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	if err := t.checkActiveLocked(ctx); err != nil {
+		t.mu.Unlock()
+		return nil, err
+	}
+	if prep.guard {
+		if err := t.recordFenceLocked(prep.groupID, prep.fence); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+	}
+	if t.recordsSpans() {
+		// The page covers (after, next]; record it before any of its
+		// keys is read so those reads need no per-key record.
+		if err := t.recordSpanLocked(prep.groupID, prep.prefix, prep.after, next); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+		s.covered = true
+	}
+	c.remoteDone = next == nil
+	c.after = append(c.after[:0], next...)
+	if t.ws != nil {
+		if idx := t.ws.findGroup(prep.groupID); idx >= 0 {
+			return &t.ws.groups[idx], nil
+		}
+	}
+	return nil, nil
+}
+
+func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, prefix []byte, c *ScanCursor, limit int, s *ScanScratch) ([][]byte, bool, error) {
+	defer t.exitOp(t.enterOp())
+	if c == nil || s == nil || limit <= 0 {
+		return nil, false, errInvalidPage
+	}
+	clear(s.keys)
+	s.keys = s.keys[:0]
+	s.keyArena = s.keyArena[:0]
+	var remote [][]byte
+	var g *txnGroupState
+	if !c.remoteDone {
+		prep, err := t.beginScanPage(ctx, groupID, prefix, c, s)
+		if err != nil {
+			return nil, false, err
+		}
+		var next []byte
 		if pager := t.coord.pager; pager != nil {
-			keys, next, err = pager.ScanKeyPageInto(ctx, groupID, prefix, after, limit, s)
+			remote, next, err = pager.ScanKeyPageInto(ctx, groupID, prefix, prep.after, limit, s)
 		} else {
-			keys, next, err = ReadKeyPage(ctx, p, groupID, prefix, after, limit, s)
+			remote, next, err = ReadKeyPage(ctx, t.coord.cfg.Participants, groupID, prefix, prep.after, limit, s)
 		}
 		if err != nil {
 			return nil, false, err
 		}
-		if len(keys) > limit || next != nil && (len(next) == 0 || bytes.Equal(c.after, next)) {
-			return nil, false, errInvalidPage
+		g, err = t.finishScanPageLocked(ctx, prep, c, s, remote, next, limit)
+		if err != nil {
+			return nil, false, err
 		}
-		for _, k := range keys {
-			if !bytes.HasPrefix(k, prefix) {
-				return nil, false, errInvalidPage
-			}
-		}
+	} else {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
+		if err := t.RenewRowLocksIfDue(ctx); err != nil {
+			return nil, false, err
+		}
+		s.paged, s.covered = false, false
 		t.mu.Lock()
 		if err := t.checkActiveLocked(ctx); err != nil {
 			t.mu.Unlock()
 			return nil, false, err
 		}
-		if guard {
-			if err := t.recordFenceLocked(groupID, fence); err != nil {
-				t.mu.Unlock()
-				return nil, false, err
+		t.touchActivityLocked()
+		if t.ws != nil {
+			if idx := t.ws.findGroup(groupID); idx >= 0 {
+				g = &t.ws.groups[idx]
 			}
 		}
-		if t.recordsSpans() {
-			// The page covers (after, next]; record it before any of its
-			// keys is read so those reads need no per-key record.
-			var lo []byte
-			if len(c.after) > 0 {
-				lo = c.after
-			}
-			if err := t.recordSpanLocked(groupID, prefix, lo, next); err != nil {
-				t.mu.Unlock()
-				return nil, false, err
-			}
-			s.covered = true
-		}
-		c.remoteDone = next == nil
-		c.after = append(c.after[:0], next...)
-		remote = keys
 	}
 	defer t.mu.Unlock()
 	s.paged, s.pageGroup, s.fence = true, groupID, c.fence
-	var g *txnGroupState
-	if t.ws != nil {
-		if idx := t.ws.findGroup(groupID); idx >= 0 {
-			g = &t.ws.groups[idx]
-		}
-	}
 	// The scratch pager can return s.keys itself. Compact only toward
 	// the front, then clear stale references before appending staged keys.
 	out := s.keys[:0]

@@ -57,6 +57,54 @@ func (t *InteractiveTxn) runCommitChecksLocked(ctx context.Context) error {
 	return nil
 }
 
+func (t *InteractiveTxn) abortLocalLocked(ctx context.Context, lockedGroups []uint64, unregister bool) {
+	t.clearLocalStateLocked()
+	t.state.Store(uint32(txnAborted))
+	if unregister {
+		t.coord.unregisterActive(t.id)
+	}
+	if len(lockedGroups) > 0 {
+		t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
+	}
+	t.coord.cleanupParticipantTxn(t.id)
+}
+
+func (t *InteractiveTxn) collectDirtyGroupsLocked(dst []uint64) []uint64 {
+	dst = dst[:0]
+	for i := range t.ws.groups {
+		if t.ws.groups[i].activeWrites > 0 {
+			dst = append(dst, t.ws.groups[i].groupID)
+		}
+	}
+	if len(dst) > 1 {
+		slices.Sort(dst)
+	}
+	return dst
+}
+
+type phaseFanoutCtx struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	pooled *pooledFanoutCtx
+}
+
+func acquirePhaseFanoutCtx(parent context.Context) phaseFanoutCtx {
+	if parent.Done() == nil {
+		pooled := acquirePooledFanoutCtx(parent)
+		return phaseFanoutCtx{ctx: pooled, cancel: pooled.cancel, pooled: pooled}
+	}
+	ctx, cancel := context.WithCancel(sharedFanoutContext{Context: parent})
+	return phaseFanoutCtx{ctx: ctx, cancel: cancel}
+}
+
+func (p phaseFanoutCtx) release() {
+	if p.pooled != nil {
+		p.pooled.release()
+	} else if p.cancel != nil {
+		p.cancel()
+	}
+}
+
 // Commit atomically commits the transaction across all dirty shard groups
 // using the single-shard fast path or the two-phase write-intent protocol.
 func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
@@ -69,14 +117,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	if spillErr := t.ws.spillErr(); spillErr != nil && txnLifecycleState(t.state.Load()) == txnActive {
 		// The workspace lost data to a scratch-file failure: abort.
-		lockedGroups := t.collectLockedGroupsLocked(nil)
-		t.clearLocalStateLocked()
-		t.state.Store(uint32(txnAborted))
-		t.coord.unregisterActive(t.id)
-		if len(lockedGroups) > 0 {
-			t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
-		}
-		t.coord.cleanupParticipantTxn(t.id)
+		t.abortLocalLocked(ctx, t.collectLockedGroupsLocked(nil), true)
 		return hlc.Timestamp{}, spillErr
 	}
 	if err := t.checkActiveLocked(ctx); err != nil {
@@ -112,15 +153,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Collect sorted dirty groups using workspace buffer.
 	ws := t.ws
-	dirtyGroups := ws.participantsBuf[:0]
-	for i := range ws.groups {
-		if ws.groups[i].activeWrites > 0 {
-			dirtyGroups = append(dirtyGroups, ws.groups[i].groupID)
-		}
-	}
-	if len(dirtyGroups) > 1 {
-		slices.Sort(dirtyGroups)
-	}
+	dirtyGroups := t.collectDirtyGroupsLocked(ws.participantsBuf)
 	ws.participantsBuf = dirtyGroups
 
 	// Single-shard 1PC fast path when all writes and (if serializable) all reads
@@ -197,10 +230,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		Participants: dirtyGroups,
 	}
 	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
-		t.clearLocalStateLocked()
-		t.state.Store(uint32(txnAborted))
-		t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
-		t.coord.cleanupParticipantTxn(t.id)
+		t.abortLocalLocked(ctx, lockedGroups, false)
 		return hlc.Timestamp{}, err
 	}
 
@@ -488,18 +518,9 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			return err
 		}
 	} else {
-		var (
-			phaseCtx context.Context
-			cancel   context.CancelFunc
-		)
-		if ctx.Done() == nil {
-			pooled := acquirePooledFanoutCtx(ctx)
-			defer pooled.release()
-			phaseCtx, cancel = pooled, pooled.cancel
-		} else {
-			phaseCtx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
-			defer cancel()
-		}
+		fan := acquirePhaseFanoutCtx(ctx)
+		defer fan.release()
+		phaseCtx, cancel := fan.ctx, fan.cancel
 		var w participantWindow
 		if !streams {
 			ws.intentsBuf = slices.Grow(ws.intentsBuf[:0], t.writeKeys)
@@ -570,14 +591,9 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	var w participantWindow
 	var cancel context.CancelFunc
 	if count > 1 {
-		if ctx.Done() == nil {
-			pooled := acquirePooledFanoutCtx(ctx)
-			defer pooled.release()
-			ctx, cancel = pooled, pooled.cancel
-		} else {
-			ctx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
-			defer cancel()
-		}
+		fan := acquirePhaseFanoutCtx(ctx)
+		defer fan.release()
+		ctx, cancel = fan.ctx, fan.cancel
 	}
 	_, streams = t.coord.cfg.Participants.(WriteSetStager)
 	if !streams {

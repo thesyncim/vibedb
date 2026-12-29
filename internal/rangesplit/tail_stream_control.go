@@ -1,7 +1,6 @@
 package rangesplit
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -123,14 +122,12 @@ func AppendTailStreamRequestWithWorkspace(
 		return dst, ErrTailStream
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, tailStreamFrameHeaderBytes+tailStreamBindingBytes)...)
-	frame := dst[start:]
+	dst, frame := allocFrame(dst, tailStreamFrameHeaderBytes+tailStreamBindingBytes)
 	clear(frame)
-	copy(frame[:8], tailStreamRequestMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], tailStreamWireFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], tailStreamFrameHeaderBytes)
+	putFrameHeader(frame, tailStreamRequestMagic, tailStreamWireFormat, tailStreamFrameHeaderBytes, 0)
 	binary.LittleEndian.PutUint32(frame[16:20], tailStreamBindingBytes)
-	appendTailStreamBinding(frame[tailStreamFrameHeaderBytes:tailStreamFrameHeaderBytes+tailStreamBindingBytes], request.Binding)
+	bc := newEncoder(frame[tailStreamFrameHeaderBytes : tailStreamFrameHeaderBytes+tailStreamBindingBytes])
+	visitTailStreamBinding(&bc, &request.Binding)
 	batchStart := len(frame)
 	var err error
 	frame, err = AppendTailBatchWithWorkspace(frame, request.Batch, &workspace.batch)
@@ -144,7 +141,7 @@ func AppendTailStreamRequestWithWorkspace(
 	}
 	binary.LittleEndian.PutUint32(frame[12:16], uint32(len(frame)+sha256.Size))
 	binary.LittleEndian.PutUint32(frame[24:28], uint32(batchBytes))
-	workspace.computeDigest(tailStreamRequestDomain, frame)
+	sealFrameDigest(&workspace.hasher, &workspace.digest, tailStreamRequestDomain, frame)
 	frame = append(frame, workspace.digest[:]...)
 	if start == 0 {
 		return frame, nil
@@ -162,18 +159,12 @@ func OpenTailStreamRequestWithWorkspace(
 ) (TailStreamRequest, error) {
 	minimum := tailStreamFrameHeaderBytes + tailStreamBindingBytes +
 		tailBatchWireHeaderBytes + 2*sha256.Size
-	if workspace == nil || len(raw) < minimum || len(raw) > MaxTailStreamRequestBytes ||
-		!bytes.Equal(raw[:8], tailStreamRequestMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != tailStreamWireFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != tailStreamFrameHeaderBytes ||
-		uint64(binary.LittleEndian.Uint32(raw[12:16])) != uint64(len(raw)) ||
+	if workspace == nil || !validFrameHeader(raw, tailStreamRequestMagic, tailStreamWireFormat, tailStreamFrameHeaderBytes,
+		minimum, MaxTailStreamRequestBytes) ||
 		binary.LittleEndian.Uint32(raw[16:20]) != tailStreamBindingBytes ||
 		!allChildArtifactZero(raw[20:24]) ||
-		!allChildArtifactZero(raw[28:32]) {
-		return TailStreamRequest{}, ErrTailStream
-	}
-	workspace.computeDigest(tailStreamRequestDomain, raw[:len(raw)-sha256.Size])
-	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
+		!allChildArtifactZero(raw[28:32]) ||
+		!verifyFrameDigest(&workspace.hasher, &workspace.digest, tailStreamRequestDomain, raw) {
 		return TailStreamRequest{}, ErrTailStream
 	}
 	batchBytes := int(binary.LittleEndian.Uint32(raw[24:28]))
@@ -209,10 +200,7 @@ func (p *Partitioner) ValidateTailStreamRequest(
 	want, err := NewTailStreamBinding(operation, manifest)
 	if err != nil || request.Binding != want || workspace == nil ||
 		p.VerifyTailBatch(request.Batch, workspace) != nil ||
-		request.Batch.Child != want.Child || request.Batch.PlanDigest != want.PlanDigest ||
-		request.Batch.PlacementDigest != want.PlacementDigest ||
-		request.Batch.SourceBaseDigest != want.Source.BaseDigest ||
-		request.Batch.ChildBaseDigest != want.ArtifactDigest {
+		validateTailStreamRequestShape(request) != nil {
 		return errors.Join(ErrTailStream, err)
 	}
 	return nil
@@ -234,16 +222,13 @@ func AppendTailStreamResponseWithWorkspace(
 		return dst, ErrTailStream
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, TailStreamResponseBytes)...)
-	frame := dst[start:]
+	dst, frame := allocFrame(dst, TailStreamResponseBytes)
 	clear(frame)
-	copy(frame[:8], tailStreamResponseMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], tailStreamWireFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], tailStreamFrameHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], TailStreamResponseBytes)
+	putFrameHeader(frame, tailStreamResponseMagic, tailStreamWireFormat, tailStreamFrameHeaderBytes, TailStreamResponseBytes)
 	binary.LittleEndian.PutUint32(frame[16:20], tailStreamBindingBytes)
 	binary.LittleEndian.PutUint32(frame[20:24], childStageCursorBytes)
-	appendTailStreamBinding(frame[tailStreamFrameHeaderBytes:tailStreamFrameHeaderBytes+tailStreamBindingBytes], response.Binding)
+	bc := newEncoder(frame[tailStreamFrameHeaderBytes : tailStreamFrameHeaderBytes+tailStreamBindingBytes])
+	visitTailStreamBinding(&bc, &response.Binding)
 	at := tailStreamFrameHeaderBytes + tailStreamBindingBytes
 	copy(frame[at:at+sha256.Size], response.RequestDigest[:])
 	at += sha256.Size
@@ -253,7 +238,7 @@ func AppendTailStreamResponseWithWorkspace(
 	if err != nil || len(encoded)+sha256.Size != len(frame) {
 		return dst[:start], errors.Join(ErrTailStream, err)
 	}
-	workspace.computeDigest(tailStreamResponseDomain, encoded)
+	sealFrameDigest(&workspace.hasher, &workspace.digest, tailStreamResponseDomain, encoded)
 	copy(frame[len(frame)-sha256.Size:], workspace.digest[:])
 	return dst, nil
 }
@@ -266,18 +251,12 @@ func OpenTailStreamResponseWithWorkspace(
 	raw []byte,
 	workspace *TailStreamCodecWorkspace,
 ) (TailStreamResponse, error) {
-	if workspace == nil || len(raw) != TailStreamResponseBytes ||
-		!bytes.Equal(raw[:8], tailStreamResponseMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != tailStreamWireFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != tailStreamFrameHeaderBytes ||
-		binary.LittleEndian.Uint32(raw[12:16]) != TailStreamResponseBytes ||
+	if workspace == nil || !validFrameHeader(raw, tailStreamResponseMagic, tailStreamWireFormat, tailStreamFrameHeaderBytes,
+		TailStreamResponseBytes, TailStreamResponseBytes) ||
 		binary.LittleEndian.Uint32(raw[16:20]) != tailStreamBindingBytes ||
 		binary.LittleEndian.Uint32(raw[20:24]) != childStageCursorBytes ||
-		!allChildArtifactZero(raw[24:32]) {
-		return TailStreamResponse{}, ErrTailStream
-	}
-	workspace.computeDigest(tailStreamResponseDomain, raw[:len(raw)-sha256.Size])
-	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
+		!allChildArtifactZero(raw[24:32]) ||
+		!verifyFrameDigest(&workspace.hasher, &workspace.digest, tailStreamResponseDomain, raw) {
 		return TailStreamResponse{}, ErrTailStream
 	}
 	binding, err := openTailStreamBinding(raw[tailStreamFrameHeaderBytes : tailStreamFrameHeaderBytes+tailStreamBindingBytes])
@@ -308,37 +287,29 @@ func ValidateTailStreamResponse(request TailStreamRequest, response TailStreamRe
 	return nil
 }
 
-func appendTailStreamBinding(dst []byte, binding TailStreamBinding) {
-	clear(dst[:tailStreamBindingBytes])
-	digests := [...][sha256.Size]byte{
-		binding.Operation, binding.PlanDigest, binding.PlacementDigest, binding.ArtifactDigest,
-		binding.Source.DataChainDigest, binding.Source.BaseDigest, binding.Source.EntryDigest,
-	}
-	for index := range digests {
-		copy(dst[index*sha256.Size:(index+1)*sha256.Size], digests[index][:])
-	}
-	binary.LittleEndian.PutUint64(dst[224:232], binding.Source.Applied)
-	binary.LittleEndian.PutUint64(dst[232:240], binding.Source.Term)
-	binary.LittleEndian.PutUint64(dst[240:248], binding.Source.RouteGeneration)
-	dst[248] = binding.Child
+func visitTailStreamBinding(c *frameCodec, b *TailStreamBinding) {
+	c.digest(&b.Operation)
+	c.digest(&b.PlanDigest)
+	c.digest(&b.PlacementDigest)
+	c.digest(&b.ArtifactDigest)
+	c.digest(&b.Source.DataChainDigest)
+	c.digest(&b.Source.BaseDigest)
+	c.digest(&b.Source.EntryDigest)
+	c.u64(&b.Source.Applied)
+	c.u64(&b.Source.Term)
+	c.u64(&b.Source.RouteGeneration)
+	c.u8(&b.Child)
+	c.zero(7)
 }
 
 func openTailStreamBinding(raw []byte) (TailStreamBinding, error) {
-	if len(raw) != tailStreamBindingBytes || !allChildArtifactZero(raw[249:256]) {
+	if len(raw) != tailStreamBindingBytes {
 		return TailStreamBinding{}, ErrTailStream
 	}
-	binding := TailStreamBinding{Child: raw[248]}
-	copy(binding.Operation[:], raw[0:32])
-	copy(binding.PlanDigest[:], raw[32:64])
-	copy(binding.PlacementDigest[:], raw[64:96])
-	copy(binding.ArtifactDigest[:], raw[96:128])
-	copy(binding.Source.DataChainDigest[:], raw[128:160])
-	copy(binding.Source.BaseDigest[:], raw[160:192])
-	copy(binding.Source.EntryDigest[:], raw[192:224])
-	binding.Source.Applied = binary.LittleEndian.Uint64(raw[224:232])
-	binding.Source.Term = binary.LittleEndian.Uint64(raw[232:240])
-	binding.Source.RouteGeneration = binary.LittleEndian.Uint64(raw[240:248])
-	if !validTailStreamBinding(binding) {
+	var binding TailStreamBinding
+	c := newDecoder(raw)
+	visitTailStreamBinding(&c, &binding)
+	if !c.ok || !validTailStreamBinding(binding) {
 		return TailStreamBinding{}, ErrTailStream
 	}
 	return binding, nil
@@ -349,12 +320,8 @@ func validTailStreamBinding(binding TailStreamBinding) bool {
 		binding.PlanDigest != ([sha256.Size]byte{}) &&
 		binding.PlacementDigest != ([sha256.Size]byte{}) &&
 		binding.ArtifactDigest != ([sha256.Size]byte{}) &&
-		binding.Source.DataChainDigest != ([sha256.Size]byte{}) &&
-		binding.Source.BaseDigest != ([sha256.Size]byte{}) &&
-		binding.Source.EntryDigest != ([sha256.Size]byte{}) &&
-		binding.Source.Applied > 0 && binding.Source.Applied < math.MaxUint64 &&
-		binding.Source.Term > 0 && binding.Source.Term < math.MaxUint64 &&
-		binding.Source.RouteGeneration > 0 && binding.Source.RouteGeneration < math.MaxUint64 &&
+		validControlCut(binding.Source) &&
+		binding.Source.RouteGeneration < math.MaxUint64 &&
 		binding.Child < autosplit.MaxSplitChildren
 }
 
@@ -401,14 +368,4 @@ func cursorMatchesTailStreamResult(
 		cursor.PlacementDigest() == binding.PlacementDigest &&
 		cursor.ArtifactDigest() == binding.ArtifactDigest && cursor.LastBatchDigest() == batchDigest &&
 		cut.BaseDigest == binding.Source.BaseDigest && cut.Applied >= binding.Source.Applied
-}
-
-func (workspace *TailStreamCodecWorkspace) computeDigest(domain, raw []byte) {
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	workspace.hasher.Reset()
-	_, _ = workspace.hasher.Write(domain)
-	_, _ = workspace.hasher.Write(raw)
-	_ = workspace.hasher.Sum(workspace.digest[:0])
 }

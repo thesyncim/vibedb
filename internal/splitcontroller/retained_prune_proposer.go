@@ -142,13 +142,7 @@ func RetainedPruneClientID(operation OperationID) replication.ID128 {
 }
 
 func retainedPruneClientID(operation OperationID) replication.ID128 {
-	var input [len("vibedb/split-controller/retained-prune-client\x00") + sha256.Size]byte
-	copy(input[:], retainedPruneClientDomain)
-	copy(input[len(retainedPruneClientDomain):], operation[:])
-	sum := sha256.Sum256(input[:])
-	var id replication.ID128
-	copy(id[:], sum[:len(id)])
-	return id
+	return derivedClientID(retainedPruneClientDomain, operation)
 }
 
 func (p *RF3RetainedPruneProposer) ProposeRetainedPrune(
@@ -300,13 +294,5 @@ func retainedPrunePendingMatches(
 // RetainedPruneTenant returns the canonical printable tenant identity reserved
 // for operation's dedicated topology session. The returned bytes are owned.
 func RetainedPruneTenant(operation OperationID) []byte {
-	const prefix = "split-prune:"
-	const hex = "0123456789abcdef"
-	var tenant [len(prefix) + 2*sha256.Size]byte
-	copy(tenant[:], prefix)
-	for index, value := range operation {
-		tenant[len(prefix)+2*index] = hex[value>>4]
-		tenant[len(prefix)+2*index+1] = hex[value&15]
-	}
-	return tenant[:]
+	return derivedTenant("split-prune:", operation)
 }

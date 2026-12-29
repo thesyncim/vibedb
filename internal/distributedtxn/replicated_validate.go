@@ -6,36 +6,55 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
-func (command *ReplicatedCommand) validatedSize() (int, error) {
-	if command.ID.IsZero() || command.ControllerEpoch == 0 ||
-		command.ExecutionPinDigest == (Digest{}) {
-		return 0, ErrCorrupt
+func validateReplicatedMeta(
+	role ReplicatedRole,
+	operation ReplicatedOperation,
+	payloadKind ReplicatedPayloadKind,
+	id ID,
+	expectedRevision uint64,
+	controllerEpoch uint64,
+	executionPinDigest Digest,
+	page TargetPage,
+	beginWall int64,
+	commitTS hlc.Timestamp,
+) (wantPayload ReplicatedPayloadKind, carriesTarget, abortFence bool, err error) {
+	if id.IsZero() || controllerEpoch == 0 || executionPinDigest == (Digest{}) {
+		return 0, false, false, ErrCorrupt
 	}
-	wantRole, wantPayload, creation, ok := replicatedOperationShape(command.Operation)
-	abortFence := command.Operation == ReplicatedAbortReleaseTarget &&
-		command.ExpectedRevision == 0
+	wantRole, wantPayload, creation, ok := replicatedOperationShape(operation)
+	abortFence = operation == ReplicatedAbortReleaseTarget && expectedRevision == 0
 	if abortFence {
 		wantPayload, creation = ReplicatedPayloadTargetStage, true
 	}
-	creation, ok = replicatedPagedShape(command.Operation, command.Page, creation, ok, abortFence)
+	creation, ok = replicatedPagedShape(operation, page, creation, ok, abortFence)
+	if !ok || role != wantRole || payloadKind != wantPayload ||
+		(creation && expectedRevision != 0) || (!creation && expectedRevision == 0) ||
+		!replicatedBeginWallValid(operation, creation, beginWall) {
+		return 0, false, false, ErrCorrupt
+	}
+	if replicatedCommandCarriesCommitTimestamp(operation) {
+		if !validCommitTimestamp(operation, commitTS) {
+			return 0, false, false, ErrCorrupt
+		}
+	} else if commitTS != (hlc.Timestamp{}) {
+		return 0, false, false, ErrCorrupt
+	}
+	return wantPayload, replicatedCommandCarriesTarget(operation, expectedRevision), abortFence, nil
+}
+
+func (command *ReplicatedCommand) validatedSize() (int, error) {
 	if replicatedPageIndexPayload(command.Operation, command.Page) && len(command.Payload) != 0 {
 		return 0, ErrCorrupt
 	}
-	if !ok || command.Role != wantRole || command.PayloadKind != wantPayload ||
-		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) ||
-		!replicatedBeginWallValid(command.Operation, creation, command.BeginWall) {
-		return 0, ErrCorrupt
-	}
-	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
-		if !validCommitTimestamp(command.Operation, command.CommitTimestamp) {
-			return 0, ErrCorrupt
-		}
-	} else if command.CommitTimestamp != (hlc.Timestamp{}) {
-		return 0, ErrCorrupt
-	}
-	carriesTarget := replicatedCommandCarriesTarget(
-		command.Operation, command.ExpectedRevision,
+	wantPayload, carriesTarget, abortFence, err := validateReplicatedMeta(
+		command.Role, command.Operation, command.PayloadKind,
+		command.ID, command.ExpectedRevision, command.ControllerEpoch,
+		command.ExecutionPinDigest, command.Page, command.BeginWall,
+		command.CommitTimestamp,
 	)
+	if err != nil {
+		return 0, err
+	}
 	if !carriesTarget && !command.Target.isZero() {
 		return 0, ErrCorrupt
 	}
@@ -173,8 +192,8 @@ func validateReplicatedCoordinatorPayload(
 		return ErrTooLarge
 	}
 	var targetScratch [MaxInlineTargets]TransactionTargetRef
-	record, err := OpenCoordinatorInto(payload, targetScratch[:])
-	if err != nil || !canonicalCoordinatorBytes(payload) || record.ID != id ||
+	record, err := openInlineCoordinatorCanonical(payload, targetScratch[:])
+	if err != nil || record.ID != id ||
 		record.State != CoordinatorStaging || record.Revision != 1 ||
 		operation != ReplicatedBeginPrepareCoordinator {
 		return ErrCorrupt

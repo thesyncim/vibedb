@@ -2,7 +2,6 @@ package distributedtxn
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -54,7 +53,14 @@ func (c *InteractiveCoordinator) idleExpiryEnabled() bool {
 // out since the last activity. A transaction with work in flight is never
 // expired by another caller; its owner settles it on its own next check.
 func (c *InteractiveCoordinator) idleExpiredAt(tx *InteractiveTxn, now time.Time) bool {
+	return c.idleExpiredCheck(tx, now, false)
+}
+
+func (c *InteractiveCoordinator) idleExpiredCheck(tx *InteractiveTxn, now time.Time, owner bool) bool {
 	v := uint32(tx.inFlight.Load())
+	if owner && v&inFlightIdleExpired != 0 {
+		return true
+	}
 	if v&inFlightCountMask != 0 {
 		// A running operation or statement is progress, however long it
 		// runs without calling the transaction.
@@ -127,6 +133,17 @@ func (c *InteractiveCoordinator) settleIdleExpiredInShard(ctx context.Context, i
 	}
 }
 
+func (c *InteractiveCoordinator) lookupActiveLocked(txnID uint64) *InteractiveTxn {
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	entry := shard.first
+	if shard.id != txnID {
+		entry = shard.txns.getOrZero(txnID)
+	}
+	shard.mu.Unlock()
+	return entry.txn
+}
+
 // idleDeadlineOf returns when the local transaction txnID would
 // idle-expire if it stays as it is: its last activity plus the idle
 // timeout, or a full idle timeout from now while it has work in flight
@@ -136,14 +153,7 @@ func (c *InteractiveCoordinator) idleDeadlineOf(txnID uint64) time.Time {
 	if !c.idleExpiryEnabled() || txnID == 0 {
 		return time.Time{}
 	}
-	shard := &c.activeShards[txnID&(activeTxnShards-1)]
-	shard.mu.Lock()
-	entry := shard.first
-	if shard.id != txnID {
-		entry = shard.txns.getOrZero(txnID)
-	}
-	shard.mu.Unlock()
-	tx := entry.txn
+	tx := c.lookupActiveLocked(txnID)
 	if tx == nil {
 		return time.Time{}
 	}
@@ -161,20 +171,12 @@ func (c *InteractiveCoordinator) settleIdleExpiredOwner(ctx context.Context, txn
 	if !c.idleExpiryEnabled() || txnID == 0 {
 		return false
 	}
-	shard := &c.activeShards[txnID&(activeTxnShards-1)]
-	shard.mu.Lock()
-	entry := shard.first
-	if shard.id != txnID {
-		entry = shard.txns.getOrZero(txnID)
-	}
-	if entry.txn == nil {
-		shard.mu.Unlock()
+	tx := c.lookupActiveLocked(txnID)
+	if tx == nil {
 		return false
 	}
 	now := c.now()
-	expired := c.idleExpiredAt(entry.txn, now)
-	shard.mu.Unlock()
-	return expired && c.settleIdleExpired(ctx, entry.txn, txnID, now)
+	return c.idleExpiredAt(tx, now) && c.settleIdleExpired(ctx, tx, txnID, now)
 }
 
 // fenceExpiredLocked marks tx expired and unregisters it. tx.mu is held and
@@ -182,14 +184,7 @@ func (c *InteractiveCoordinator) settleIdleExpiredOwner(ctx context.Context, txn
 // releaseExpired must release.
 func (c *InteractiveCoordinator) fenceExpiredLocked(tx *InteractiveTxn) (dirtyGroups, lockedGroups []uint64) {
 	if tx.ws != nil && tx.writeKeys > 0 {
-		for i := range tx.ws.groups {
-			if tx.ws.groups[i].activeWrites > 0 {
-				dirtyGroups = append(dirtyGroups, tx.ws.groups[i].groupID)
-			}
-		}
-		if len(dirtyGroups) > 1 {
-			slices.Sort(dirtyGroups)
-		}
+		dirtyGroups = tx.collectDirtyGroupsLocked(nil)
 	}
 	lockedGroups = tx.collectLockedGroupsLocked(nil)
 	tx.clearLocalStateLocked()

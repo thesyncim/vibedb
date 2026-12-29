@@ -574,23 +574,14 @@ func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIn
 	if t.ws == nil {
 		return dst
 	}
-	gidx := t.ws.findGroup(groupID)
-	if gidx < 0 {
+	g := t.ws.group(groupID)
+	if g == nil {
 		return dst
 	}
-	g := &t.ws.groups[gidx]
-	for i := 0; i < g.writes.Len(); i++ {
-		w := g.writes.At(i)
-		if !w.active {
-			continue
-		}
-		dst = append(dst, WriteIntent{
-			Op:    w.op,
-			Key:   t.ws.slice(w.key),
-			Value: t.ws.slice(w.value),
-			Times: t.ws.statementTimes(w),
-		})
-	}
+	_ = (groupWriteSet{ws: t.ws, g: g}).Range(func(w WriteIntent) error {
+		dst = append(dst, w)
+		return nil
+	})
 	return dst
 }
 

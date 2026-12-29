@@ -422,35 +422,11 @@ func readSourceTopologyReply(reader io.Reader, nonce [16]byte) (*shardservice.Re
 }
 
 func sourceTopologyReadDeadline(ctx context.Context, connection rafttransport.PeerConnection, deadline time.Time) error {
-	if deadline.IsZero() {
-		return ErrSourceTopology
-	}
-	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
-		deadline = parent
-	}
-	return connection.SetReadDeadline(deadline)
+	return setConnReadDeadline(ctx, connection, deadline, ErrSourceTopology)
 }
 func sourceTopologyWriteDeadline(ctx context.Context, connection rafttransport.PeerConnection, deadline time.Time) error {
-	if deadline.IsZero() {
-		return ErrSourceTopology
-	}
-	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
-		deadline = parent
-	}
-	return connection.SetWriteDeadline(deadline)
+	return setConnWriteDeadline(ctx, connection, deadline, ErrSourceTopology)
 }
 func sourceTopologyWriteFull(writer io.Writer, raw []byte) error {
-	for len(raw) > 0 {
-		n, err := writer.Write(raw)
-		if n > 0 {
-			raw = raw[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
+	return writeAll(writer, raw)
 }

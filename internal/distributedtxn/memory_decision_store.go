@@ -28,14 +28,6 @@ func u64Hash(x uint64) uint64 {
 	return x
 }
 
-func u64NextPow2(n int) int {
-	size := 16
-	for size < n {
-		size <<= 1
-	}
-	return size
-}
-
 // u64Table is a flat, open-addressed hash table keyed by uint64 backed by
 // flatmap.Table (tombstone-free backward-shift deletion, zero GC pointers when
 // V is pointer-free).
@@ -69,156 +61,7 @@ func (t *u64Table[V]) delete(key uint64) bool {
 	return true
 }
 
-type decisionKV struct {
-	key   uint64
-	entry memoryDecisionEntry
-}
-
-// decisionTable stores decision entries packed in a contiguous noscan slice
-// indexed by a compact uint32 open-addressed hash table (0 = empty, idx+1 =
-// live entry index). Both backing slices are pointer-free (noscan spans),
-// using half the memory of direct slot storage while keeping O(1) lookup,
-// insert, and swap-remove delete with zero tombstones.
-type decisionTable struct {
-	entries []decisionKV
-	slots   []uint32
-}
-
-func (t *decisionTable) len() int { return len(t.entries) }
-
-func (t *decisionTable) growSlots(newCap int) {
-	slots := make([]uint32, newCap)
-	mask := uint64(newCap - 1)
-	for i := range t.entries {
-		pos := u64Hash(t.entries[i].key) & mask
-		for slots[pos] != 0 {
-			pos = (pos + 1) & mask
-		}
-		slots[pos] = uint32(i + 1)
-	}
-	t.slots = slots
-}
-
-func (t *decisionTable) get(key uint64) (memoryDecisionEntry, bool) {
-	if len(t.slots) == 0 {
-		return memoryDecisionEntry{}, false
-	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	for {
-		slot := t.slots[pos]
-		if slot == 0 {
-			return memoryDecisionEntry{}, false
-		}
-		kv := &t.entries[slot-1]
-		if kv.key == key {
-			return kv.entry, true
-		}
-		pos = (pos + 1) & mask
-	}
-}
-
-func (t *decisionTable) set(key uint64, entry memoryDecisionEntry) {
-	if len(t.slots) > 0 {
-		mask := uint64(len(t.slots) - 1)
-		pos := u64Hash(key) & mask
-		for {
-			slot := t.slots[pos]
-			if slot == 0 {
-				break
-			}
-			kv := &t.entries[slot-1]
-			if kv.key == key {
-				kv.entry = entry
-				return
-			}
-			pos = (pos + 1) & mask
-		}
-	}
-	idx := len(t.entries)
-	t.entries = append(t.entries, decisionKV{key: key, entry: entry})
-	if len(t.slots) == 0 {
-		t.growSlots(32)
-		return
-	}
-	if len(t.entries)*4 > len(t.slots)*3 {
-		t.growSlots(len(t.slots) * 2)
-		return
-	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	for t.slots[pos] != 0 {
-		pos = (pos + 1) & mask
-	}
-	t.slots[pos] = uint32(idx + 1)
-}
-
-func (t *decisionTable) removeSlot(pos uint64) {
-	mask := uint64(len(t.slots) - 1)
-	i := pos
-	j := i
-	for {
-		j = (j + 1) & mask
-		slot := t.slots[j]
-		if slot == 0 {
-			break
-		}
-		k := u64Hash(t.entries[slot-1].key) & mask
-		if i <= j {
-			if i < k && k <= j {
-				continue
-			}
-		} else {
-			if i < k || k <= j {
-				continue
-			}
-		}
-		t.slots[i] = slot
-		i = j
-	}
-	t.slots[i] = 0
-}
-
-func (t *decisionTable) delete(key uint64) bool {
-	if len(t.entries) == 0 || len(t.slots) == 0 {
-		return false
-	}
-	mask := uint64(len(t.slots) - 1)
-	pos := u64Hash(key) & mask
-	var idx int
-	for {
-		slot := t.slots[pos]
-		if slot == 0 {
-			return false
-		}
-		if t.entries[slot-1].key == key {
-			idx = int(slot - 1)
-			break
-		}
-		pos = (pos + 1) & mask
-	}
-	last := len(t.entries) - 1
-	// Remove deleted entry's slot via Algorithm R first (before swapping entries).
-	t.removeSlot(pos)
-	if idx != last {
-		moved := t.entries[last]
-		t.entries[idx] = moved
-		// Update the single hash slot pointing to last -> idx.
-		mpos := u64Hash(moved.key) & mask
-		for {
-			if t.slots[mpos] == uint32(last+1) {
-				t.slots[mpos] = uint32(idx + 1)
-				break
-			}
-			mpos = (mpos + 1) & mask
-		}
-	}
-	t.entries[last] = decisionKV{}
-	t.entries = t.entries[:last]
-	return true
-}
-
-// memoryDecisionEntry is pointer-free so Go stores decisionTable entries
+// memoryDecisionEntry is pointer-free so Go stores u64Table entries
 // on noscan spans (zero GC mark scanning across retained decisions).
 // Records larger than memoryDecisionInlineCap store their bytes in shard.overflow.
 type memoryDecisionEntry struct {
@@ -231,7 +74,7 @@ type memoryDecisionEntry struct {
 
 type decisionShard struct {
 	mu            sync.RWMutex
-	records       decisionTable
+	records       u64Table[memoryDecisionEntry]
 	overflow      u64Table[[]byte] // empty unless a record exceeds memoryDecisionInlineCap
 	unresolved    u64Table[struct{}]
 	resolvedOrder []uint64
@@ -293,12 +136,12 @@ func (s *MemoryDecisionStore) PruneResolvedBefore(safeTS hlc.Timestamp) int {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		victims = victims[:0]
-		for j := range sh.records.entries {
-			kv := &sh.records.entries[j]
-			if kv.entry.resolved && kv.entry.commitTS.LessEq(safeTS) {
-				victims = append(victims, kv.key)
+		sh.records.forEach(func(id uint64, entry memoryDecisionEntry) bool {
+			if entry.resolved && entry.commitTS.LessEq(safeTS) {
+				victims = append(victims, id)
 			}
-		}
+			return true
+		})
 		for _, id := range victims {
 			sh.records.delete(id)
 			if sh.overflow.len() > 0 {
@@ -376,6 +219,30 @@ func (s *MemoryDecisionStore) PutDecision(ctx context.Context, rec DecisionRecor
 	return nil
 }
 
+func (sh *decisionShard) decodeEntryLocked(id uint64, entry memoryDecisionEntry) (DecisionRecord, error) {
+	if entry.rawLen > 0 {
+		return decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
+	}
+	return DecodeDecisionRecord(sh.overflow.getOrZero(id))
+}
+
+func (s *MemoryDecisionStore) evictShardExcess(sh *decisionShard, limit int64, perShard bool) {
+	sh.mu.Lock()
+	if excess := s.totalResolved.Load() - limit; excess > 0 {
+		take := excess
+		if perShard {
+			if share := (excess + decisionShardCount - 1) / decisionShardCount; share < take {
+				take = share
+			}
+		}
+		if evicted := sh.evictOneBatchLocked(take); evicted > 0 {
+			s.totalResolved.Add(-evicted)
+			s.totalRecords.Add(-evicted)
+		}
+	}
+	sh.mu.Unlock()
+}
+
 // GetDecision retrieves the durable decision record for txnID.
 func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (DecisionRecord, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -388,15 +255,7 @@ func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (De
 		sh.mu.RUnlock()
 		return DecisionRecord{}, false, nil
 	}
-	var (
-		rec DecisionRecord
-		err error
-	)
-	if entry.rawLen > 0 {
-		rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
-	} else {
-		rec, err = DecodeDecisionRecord(sh.overflow.getOrZero(txnID))
-	}
+	rec, err := sh.decodeEntryLocked(txnID, entry)
 	sh.mu.RUnlock()
 	if err != nil {
 		return DecisionRecord{}, false, err
@@ -475,42 +334,19 @@ func (sh *decisionShard) evictOneBatchLocked(need int64) int64 {
 
 func (s *MemoryDecisionStore) evictGlobal(limit int64, start int) {
 	for pass := 0; pass < decisionShardCount; pass++ {
-		total := s.totalResolved.Load()
-		if total <= limit {
+		if s.totalResolved.Load() <= limit {
 			return
 		}
 		// Evict fairly across shards (one per shard per round when many remain,
 		// or the full remainder on the last shard).
-		sh := &s.shards[(start+pass)&decisionShardMask]
-		sh.mu.Lock()
-		excess := s.totalResolved.Load() - limit
-		if excess > 0 {
-			take := excess
-			if perShard := (excess + decisionShardCount - 1) / decisionShardCount; perShard < take {
-				take = perShard
-			}
-			if evicted := sh.evictOneBatchLocked(take); evicted > 0 {
-				s.totalResolved.Add(-evicted)
-				s.totalRecords.Add(-evicted)
-			}
-		}
-		sh.mu.Unlock()
+		s.evictShardExcess(&s.shards[(start+pass)&decisionShardMask], limit, true)
 	}
 	// Final sweep if one shard held the bulk of resolved entries.
 	for i := range s.shards {
-		excess := s.totalResolved.Load() - limit
-		if excess <= 0 {
+		if s.totalResolved.Load() <= limit {
 			return
 		}
-		sh := &s.shards[i]
-		sh.mu.Lock()
-		if excess = s.totalResolved.Load() - limit; excess > 0 {
-			if evicted := sh.evictOneBatchLocked(excess); evicted > 0 {
-				s.totalResolved.Add(-evicted)
-				s.totalRecords.Add(-evicted)
-			}
-		}
-		sh.mu.Unlock()
+		s.evictShardExcess(&s.shards[i], limit, false)
 	}
 }
 
@@ -539,23 +375,19 @@ func (s *MemoryDecisionStore) ListDecisions(ctx context.Context) ([]DecisionReco
 		sh.mu.RLock()
 		if sh.records.len() > 0 {
 			out = slices.Grow(out, sh.records.len())
-			for j := range sh.records.entries {
-				kv := &sh.records.entries[j]
-				id, entry := kv.key, kv.entry
-				var (
-					rec DecisionRecord
-					err error
-				)
-				if entry.rawLen > 0 {
-					rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
-				} else {
-					rec, err = DecodeDecisionRecord(sh.overflow.getOrZero(id))
-				}
+			var iterErr error
+			sh.records.forEach(func(id uint64, entry memoryDecisionEntry) bool {
+				rec, err := sh.decodeEntryLocked(id, entry)
 				if err != nil {
-					sh.mu.RUnlock()
-					return nil, err
+					iterErr = err
+					return false
 				}
 				out = append(out, rec)
+				return true
+			})
+			if iterErr != nil {
+				sh.mu.RUnlock()
+				return nil, iterErr
 			}
 		}
 		sh.mu.RUnlock()
@@ -579,15 +411,7 @@ func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]De
 			var iterErr error
 			sh.unresolved.forEach(func(id uint64, _ struct{}) bool {
 				if entry, ok := sh.records.get(id); ok && !entry.resolved {
-					var (
-						rec DecisionRecord
-						err error
-					)
-					if entry.rawLen > 0 {
-						rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
-					} else {
-						rec, err = DecodeDecisionRecord(sh.overflow.getOrZero(id))
-					}
+					rec, err := sh.decodeEntryLocked(id, entry)
 					if err != nil {
 						iterErr = err
 						return false

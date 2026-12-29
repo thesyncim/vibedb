@@ -175,8 +175,8 @@ func (sh *memRowLockShard) removeOwnerKeyLocked(txnID uint64, key []byte) {
 		}
 	}
 	sh.ownerKeys.set(txnID, dst)
-	slab.Reset()
-	sh.scratchSlab = slab
+	sh.releaseSlabLocked(slab)
+	sh.scratchSlab = nil
 }
 
 func (sh *memRowLockShard) addOwnerKeyLocked(txnID uint64, key []byte) {

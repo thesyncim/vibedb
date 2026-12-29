@@ -253,9 +253,9 @@ func (plan *Plan) remoteObservationSourceNode(observed Observation) (rafttranspo
 	if plan == nil || observed.Catalog == nil || observed.SourceStatus.MemberID == 0 {
 		return rafttransport.NodeID{}, ErrRemoteExecution
 	}
+	var epBuf [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, ok := observed.Catalog.ResolveReplicatedRoute(
-		plan.source.Distribution, plan.source.Shard,
-		make([]gateway.ReplicatedEndpoint, 0, gateway.ServingReplicaCount),
+		plan.source.Distribution, plan.source.Shard, epBuf[:0],
 	)
 	if !ok {
 		return rafttransport.NodeID{}, ErrRemoteExecution

@@ -276,13 +276,9 @@ func (l *LocalChildLifecycle) registerStagedNodeGroupLocked() (*raftstore.GroupV
 		if descErr != nil || gotDesc != wantDesc {
 			return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, descErr)
 		}
-		binding, bindErr := raftmember.BindingFromNodeGroup(existing, l.options.Authority)
-		if bindErr != nil || binding != l.options.SQL.Binding {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, bindErr)
-		}
-		base, snapErr := existing.Snapshot()
-		if snapErr != nil || !proto.Equal(base, l.activation.SnapshotBase) {
-			return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, snapErr)
+		binding, bindErr := l.verifyNodeGroupBinding(existing)
+		if bindErr != nil {
+			return nil, sqldriver.ReplicatedShardStoreBinding{}, bindErr
 		}
 		return existing, binding, nil
 	}
@@ -309,15 +305,23 @@ func (l *LocalChildLifecycle) registerStagedNodeGroupLocked() (*raftstore.GroupV
 	if !ok {
 		return nil, sqldriver.ReplicatedShardStoreBinding{}, ErrRuntimeStore
 	}
+	binding, err := l.verifyNodeGroupBinding(group)
+	if err != nil {
+		return nil, sqldriver.ReplicatedShardStoreBinding{}, err
+	}
+	return group, binding, nil
+}
+
+func (l *LocalChildLifecycle) verifyNodeGroupBinding(group *raftstore.GroupView) (sqldriver.ReplicatedShardStoreBinding, error) {
 	binding, err := raftmember.BindingFromNodeGroup(group, l.options.Authority)
 	if err != nil || binding != l.options.SQL.Binding {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
+		return sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
 	}
 	base, err := group.Snapshot()
 	if err != nil || !proto.Equal(base, l.activation.SnapshotBase) {
-		return nil, sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
+		return sqldriver.ReplicatedShardStoreBinding{}, errors.Join(raftmember.ErrBindingMismatch, err)
 	}
-	return group, binding, nil
+	return binding, nil
 }
 
 // ObserveChild returns the monotonic, bounded local lifecycle proof without

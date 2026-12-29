@@ -38,57 +38,40 @@ func AppendActionWitness(dst []byte, witness ActionWitness) ([]byte, error) {
 	if !validActionWitness(witness) {
 		return dst, ErrRemoteExecution
 	}
-	start := len(dst)
-	dst = append(dst, make([]byte, MaxActionWitnessControlBytes)...)
-	raw := dst[start:]
-	copy(raw[:8], actionWitnessMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], actionWitnessFormat)
-	binary.LittleEndian.PutUint32(raw[12:16], MaxActionWitnessControlBytes)
-	copy(raw[16:48], witness.Operation[:])
-	copy(raw[48:80], witness.PlanDigest[:])
-	binary.LittleEndian.PutUint64(raw[80:88], witness.CatalogGeneration)
-	copy(raw[88:120], witness.CatalogDigest[:])
-	binary.LittleEndian.PutUint64(raw[120:128], witness.Sequence)
-	copy(raw[128:160], witness.PredecessorDigest[:])
-	copy(raw[160:192], witness.Step[:])
-	raw[192] = actionWitnessIntent
-	if witness.Settled {
-		raw[192] = actionWitnessSettled
-	}
-	hash := sha256.New()
-	_, _ = hash.Write(actionWitnessDomain)
-	_, _ = hash.Write(raw[:200])
-	_ = hash.Sum(raw[200:200])
-	return dst, nil
+	return sealFixedEnvelope(dst, actionWitnessMagic, actionWitnessFormat, 0,
+		MaxActionWitnessControlBytes, actionWitnessDomain, func(raw []byte) {
+			copy(raw[16:48], witness.Operation[:])
+			copy(raw[48:80], witness.PlanDigest[:])
+			binary.LittleEndian.PutUint64(raw[80:88], witness.CatalogGeneration)
+			copy(raw[88:120], witness.CatalogDigest[:])
+			binary.LittleEndian.PutUint64(raw[120:128], witness.Sequence)
+			copy(raw[128:160], witness.PredecessorDigest[:])
+			copy(raw[160:192], witness.Step[:])
+			raw[192] = actionWitnessIntent
+			if witness.Settled {
+				raw[192] = actionWitnessSettled
+			}
+			clear(raw[193:200])
+		}), nil
 }
 
 func OpenActionWitness(raw []byte) (ActionWitness, error) {
-	if len(raw) != MaxActionWitnessControlBytes || !bytes.Equal(raw[:8], actionWitnessMagic[:]) ||
-		binary.LittleEndian.Uint16(raw[8:10]) != actionWitnessFormat ||
-		binary.LittleEndian.Uint16(raw[10:12]) != 0 ||
-		binary.LittleEndian.Uint32(raw[12:16]) != MaxActionWitnessControlBytes ||
-		(raw[192] != actionWitnessIntent && raw[192] != actionWitnessSettled) ||
-		!allZero(raw[193:200]) {
-		return ActionWitness{}, ErrRemoteExecution
-	}
-	hash := sha256.New()
-	_, _ = hash.Write(actionWitnessDomain)
-	_, _ = hash.Write(raw[:200])
-	var digest [sha256.Size]byte
-	_ = hash.Sum(digest[:0])
-	if !bytes.Equal(digest[:], raw[200:]) {
+	body, ok := verifyFixedEnvelope(raw, actionWitnessMagic, actionWitnessFormat, 0,
+		MaxActionWitnessControlBytes, MaxActionWitnessControlBytes, actionWitnessDomain)
+	if !ok || (body[192] != actionWitnessIntent && body[192] != actionWitnessSettled) ||
+		!allZero(body[193:200]) {
 		return ActionWitness{}, ErrRemoteExecution
 	}
 	result := ActionWitness{
-		CatalogGeneration: binary.LittleEndian.Uint64(raw[80:88]),
-		Sequence:          binary.LittleEndian.Uint64(raw[120:128]),
-		Settled:           raw[192] == actionWitnessSettled,
+		CatalogGeneration: binary.LittleEndian.Uint64(body[80:88]),
+		Sequence:          binary.LittleEndian.Uint64(body[120:128]),
+		Settled:           body[192] == actionWitnessSettled,
 	}
-	copy(result.Operation[:], raw[16:48])
-	copy(result.PlanDigest[:], raw[48:80])
-	copy(result.CatalogDigest[:], raw[88:120])
-	copy(result.PredecessorDigest[:], raw[128:160])
-	copy(result.Step[:], raw[160:192])
+	copy(result.Operation[:], body[16:48])
+	copy(result.PlanDigest[:], body[48:80])
+	copy(result.CatalogDigest[:], body[88:120])
+	copy(result.PredecessorDigest[:], body[128:160])
+	copy(result.Step[:], body[160:192])
 	if !validActionWitness(result) {
 		return ActionWitness{}, ErrRemoteExecution
 	}
@@ -104,15 +87,6 @@ func validActionWitness(witness ActionWitness) bool {
 		witness.CatalogGeneration != 0 && witness.CatalogDigest != ([32]byte{}) &&
 		witness.Sequence != 0 && witness.PredecessorDigest != ([32]byte{}) &&
 		witness.Step != ([32]byte{})
-}
-
-func allZero(raw []byte) bool {
-	for _, value := range raw {
-		if value != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // BeginActionWitness durably installs an intent on every local operation

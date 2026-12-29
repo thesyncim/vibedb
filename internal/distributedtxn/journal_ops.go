@@ -47,6 +47,114 @@ func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 	return status, nil
 }
 
+func (j *Journal) validateManifestSegmentAppendLocked(
+	id ID, raw []byte, page ManifestPage, usedBytes uint64, conflictErr error,
+) (dup bool, err error) {
+	coordinator := j.coordinators.getOrZero(id)
+	if coordinator == nil || !coordinator.hasManifest ||
+		coordinator.status.CoordinatorState != CoordinatorStaging {
+		return false, conflictErr
+	}
+	manifest := j.manifests.getOrZero(id)
+	if manifest == nil {
+		manifest = &journalManifest{}
+		j.manifests.set(id, manifest)
+	}
+	index := uint64(page.Segment.Index)
+	segmentCount := uint64(len(manifest.segments))
+	if index < segmentCount {
+		if !bytes.Equal(manifest.segments[int(index)], raw) {
+			return false, ErrJournalConflict
+		}
+		return true, nil
+	}
+	if index != segmentCount || page.Segment.FirstTarget != manifest.targetCount ||
+		!manifest.pageWithinDescriptor(page, len(raw), coordinator.manifest) {
+		return false, conflictErr
+	}
+	if usedBytes > MaxActiveManifestBytes ||
+		uint64(len(raw)) > MaxActiveManifestBytes-usedBytes {
+		return false, ErrTooLarge
+	}
+	first := &page.Targets[0]
+	if manifest.targetCount != 0 && compareIdentityBytes(
+		manifest.lastDistribution[:manifest.lastDistributionLen],
+		manifest.lastShard[:manifest.lastShardLen],
+		first.Distribution, first.Shard,
+	) >= 0 {
+		return false, ErrCorrupt
+	}
+	return false, nil
+}
+
+func (j *Journal) appendManifestSegmentLocked(
+	id ID, raw []byte, segIndex, segTargetCount uint32, segDigest [32]byte,
+	lastDist, lastShard []byte,
+) {
+	manifest := j.manifests.getOrZero(id)
+	if manifest == nil {
+		manifest = &journalManifest{}
+		j.manifests.set(id, manifest)
+	}
+	copy(manifest.lastDistribution[:], lastDist)
+	copy(manifest.lastShard[:], lastShard)
+	manifest.lastDistributionLen = uint8(len(lastDist))
+	manifest.lastShardLen = uint8(len(lastShard))
+	manifest.chain = appendManifestChain(manifest.chain, segIndex, segDigest)
+	manifest.targetCount += uint64(segTargetCount)
+	manifest.encodedBytes += uint64(len(raw))
+	manifest.segments = append(manifest.segments, bytes.Clone(raw))
+	j.manifestBytes += uint64(len(raw))
+}
+
+func (j *Journal) insertCoordinatorLocked(
+	status Status, raw []byte, desc ManifestDescriptor, hasManifest bool, reserve uint64,
+) {
+	rec := &journalRecord{
+		status: status, stage: bytes.Clone(raw),
+		manifest: desc, hasManifest: hasManifest,
+	}
+	rec.renewRecoveryLocked(journalNow())
+	j.coordinators.set(status.ID, rec)
+	if hasManifest && j.manifests.getOrZero(status.ID) == nil {
+		j.manifests.set(status.ID, &journalManifest{})
+	}
+	j.controlReserve += reserve
+}
+
+func (j *Journal) advanceCoordinatorLocked(id ID, next CoordinatorState, adjustReserve, renew bool) {
+	record := j.coordinators.getOrZero(id)
+	if adjustReserve {
+		j.replaceControlReserveLocked(
+			record.status.CoordinatorState.controlReserve(record.hasManifest),
+			next.controlReserve(record.hasManifest),
+		)
+	}
+	record.status.Revision++
+	record.status.CoordinatorState = next
+	if renew {
+		record.renewRecoveryLocked(journalNow())
+	}
+	if next == CoordinatorRetired {
+		j.releaseManifestLocked(id)
+	}
+}
+
+func (j *Journal) advanceTargetLocked(id ID, next TargetState, adjustReserve bool) {
+	record := j.targets.getOrZero(id)
+	if adjustReserve {
+		j.replaceControlReserveLocked(
+			record.status.TargetState.controlReserve(),
+			next.controlReserve(),
+		)
+	}
+	record.status.Revision++
+	record.status.TargetState = next
+	if next == TargetAborted || next == TargetReleased {
+		j.removeBarrierLocked(id)
+	}
+}
+
 // StageManifestSegment durably appends one canonical manifest page. Pages must
 // arrive in order; retries of the exact page are idempotent. targets and
 // identities are caller scratch and may be reused immediately after return.
@@ -67,50 +175,22 @@ func (j *Journal) StageManifestSegment(
 		j.mu.Unlock()
 		return ManifestSegment{}, err
 	}
-	coordinator := j.coordinators.getOrZero(id)
-	if coordinator == nil || !coordinator.hasManifest ||
-		coordinator.status.CoordinatorState != CoordinatorStaging {
-		j.mu.Unlock()
-		return ManifestSegment{}, ErrJournalConflict
-	}
-	manifest := j.manifests.getOrZero(id)
-	if manifest == nil {
-		manifest = &journalManifest{}
-		j.manifests.set(id, manifest)
-	}
-	index := uint64(page.Segment.Index)
-	segmentCount := uint64(len(manifest.segments))
-	if index < segmentCount {
-		match := bytes.Equal(manifest.segments[int(index)], raw)
-		j.mu.Unlock()
-		if match {
-			return page.Segment, nil
-		}
-		return ManifestSegment{}, ErrJournalConflict
-	}
-	if index != segmentCount || page.Segment.FirstTarget != manifest.targetCount ||
-		!manifest.pageWithinDescriptor(page, len(raw), coordinator.manifest) {
-		j.mu.Unlock()
-		return ManifestSegment{}, ErrJournalConflict
-	}
 	if !j.admitsDataLocked(len(raw), 0) {
 		j.mu.Unlock()
 		return ManifestSegment{}, ErrTooLarge
 	}
 	usedManifest := j.manifestBytes + j.pendingManifestBytes
-	if usedManifest < j.manifestBytes || usedManifest > MaxActiveManifestBytes ||
-		uint64(len(raw)) > MaxActiveManifestBytes-usedManifest {
-		j.mu.Unlock()
-		return ManifestSegment{}, ErrTooLarge
+	if usedManifest < j.manifestBytes {
+		usedManifest = MaxActiveManifestBytes + 1
 	}
-	first := &page.Targets[0]
-	if manifest.targetCount != 0 && compareIdentityBytes(
-		manifest.lastDistribution[:manifest.lastDistributionLen],
-		manifest.lastShard[:manifest.lastShardLen],
-		first.Distribution, first.Shard,
-	) >= 0 {
+	dup, err := j.validateManifestSegmentAppendLocked(id, raw, page, usedManifest, ErrJournalConflict)
+	if err != nil {
 		j.mu.Unlock()
-		return ManifestSegment{}, ErrCorrupt
+		return ManifestSegment{}, err
+	}
+	if dup {
+		j.mu.Unlock()
+		return page.Segment, nil
 	}
 	last := &page.Targets[len(page.Targets)-1]
 	op := journalCommitOp{
@@ -728,18 +808,4 @@ func (j *Journal) removeBarrierLocked(id ID) {
 	j.barriers--
 	close(j.barrierChanged)
 	j.barrierChanged = make(chan struct{})
-}
-
-func scopesOverlap(a, b []IntentScope) bool {
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		if a[i].End <= b[j].Start {
-			i++
-		} else if b[j].End <= a[i].Start {
-			j++
-		} else {
-			return true
-		}
-	}
-	return false
 }

@@ -463,11 +463,6 @@ func ValidateReplicatedCommand(src []byte) error {
 	copy(executionPinDigest[:], src[136:168])
 	var id ID
 	copy(id[:], src[32:48])
-	wantRole, wantPayload, creation, ok := replicatedOperationShape(operation)
-	abortFence := operation == ReplicatedAbortReleaseTarget && expectedRevision == 0
-	if abortFence {
-		wantPayload, creation = ReplicatedPayloadTargetStage, true
-	}
 	page := TargetPage{Paged: src[10] == 1}
 	scopeEnd := replicatedCommandHeaderBytes + scopeCount*8
 	payloadEnd := len(src) - replicatedCommandChecksumBytes
@@ -479,16 +474,22 @@ func ValidateReplicatedCommand(src []byte) error {
 		page.Index = binary.LittleEndian.Uint64(payload)
 		payload = payload[:0:0]
 	}
-	creation, ok = replicatedPagedShape(operation, page, creation, ok, abortFence)
-	if id.IsZero() || controllerEpoch == 0 || executionPinDigest == (Digest{}) ||
-		!ok || role != wantRole || payloadKind != wantPayload ||
-		(creation && expectedRevision != 0) || (!creation && expectedRevision == 0) {
-		return ErrCorrupt
+	var commitTS hlc.Timestamp
+	if replicatedCommandCarriesCommitTimestamp(operation) {
+		commitTS = hlc.Timestamp{
+			WallTime: int64(binary.LittleEndian.Uint64(src[48:56])),
+			Logical:  int32(binary.LittleEndian.Uint32(src[56:60])),
+		}
 	}
-	if !replicatedBeginWallValid(operation, creation, int64(binary.LittleEndian.Uint64(src[168:176]))) {
-		return ErrCorrupt
+	wantPayload, carriesTarget, abortFence, err := validateReplicatedMeta(
+		role, operation, payloadKind, id, expectedRevision, controllerEpoch,
+		executionPinDigest, page, int64(binary.LittleEndian.Uint64(src[168:176])),
+		commitTS,
+	)
+	if err != nil {
+		return err
 	}
-	if replicatedCommandCarriesTarget(operation, expectedRevision) {
+	if carriesTarget {
 		var coordinatorGroup, coordinatorShardIncarnation ID
 		var mutationDigest Digest
 		copy(coordinatorGroup[:], src[48:64])
@@ -512,12 +513,6 @@ func ValidateReplicatedCommand(src []byte) error {
 	zeroFrom := 48
 	if replicatedCommandCarriesCommitTimestamp(operation) {
 		zeroFrom = 60
-		if !validCommitTimestamp(operation, hlc.Timestamp{
-			WallTime: int64(binary.LittleEndian.Uint64(src[48:56])),
-			Logical:  int32(binary.LittleEndian.Uint32(src[56:60])),
-		}) {
-			return ErrCorrupt
-		}
 	}
 	if !allZero(src[zeroFrom:121]) || scopeCount != 0 ||
 		binary.LittleEndian.Uint32(src[124:128]) != 0 {

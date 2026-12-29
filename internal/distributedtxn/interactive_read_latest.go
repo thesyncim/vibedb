@@ -8,6 +8,29 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
+func (t *InteractiveTxn) resolveReadConflict(ctx context.Context, groupID uint64, key []byte, res ParticipantReadResult, intentRetries int, bumpConflictTS bool) (bool, error) {
+	if intentRetries < t.coord.cfg.IntentConflictRetries {
+		resolved, resolveErr := t.coord.resolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS, 0, true)
+		if resolveErr != nil {
+			return false, resolveErr
+		}
+		if resolved {
+			return true, nil
+		}
+	}
+	if bumpConflictTS {
+		t.mu.Lock()
+		t.bumpConflictTSLocked(res.VersionTS)
+		t.mu.Unlock()
+	}
+	return false, &WriteConflictError{
+		GroupID:       groupID,
+		Key:           bytes.Clone(key),
+		ConflictTxnID: res.ConflictTxnID,
+		ConflictTS:    res.VersionTS,
+	}
+}
+
 // ReadLatest reads the latest committed value of key on groupID (checking own
 // staged writes first) using a fresh coordinator ReadCut. Used after acquiring
 // pessimistic row locks to implement READ COMMITTED re-evaluation and
@@ -54,21 +77,13 @@ func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []b
 			return nil, false, hlc.Timestamp{}, readErr
 		}
 		if res.IntentConflict {
-			if intentRetries < t.coord.cfg.IntentConflictRetries {
-				resolved, resolveErr := t.coord.resolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS, 0, true)
-				if resolveErr != nil {
-					return nil, false, hlc.Timestamp{}, resolveErr
-				}
-				if resolved {
-					intentRetries++
-					continue
-				}
+			resolved, err := t.resolveReadConflict(ctx, groupID, key, res, intentRetries, false)
+			if err != nil {
+				return nil, false, res.VersionTS, err
 			}
-			return nil, false, res.VersionTS, &WriteConflictError{
-				GroupID:       groupID,
-				Key:           bytes.Clone(key),
-				ConflictTxnID: res.ConflictTxnID,
-				ConflictTS:    res.VersionTS,
+			if resolved {
+				intentRetries++
+				continue
 			}
 		}
 		if !res.VersionTS.IsEmpty() {

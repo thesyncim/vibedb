@@ -36,23 +36,23 @@ func (resolver RF3TailSinkResolver) ResolveSplitTailSinks(
 			return nil, err
 		}
 		trust := trustDomainFromChildTarget(target)
-		remotes := make([]*RemoteTailSink, len(target.Replicas))
+		remotes := make([]RemoteTailSink, len(target.Replicas))
 		for index, replica := range target.Replicas {
-			remotes[index], err = NewRemoteTailSink(
+			sink, err := NewRemoteTailSink(
 				ctx, resolver.Client, replica.Node, trust, binding,
 			)
 			if err != nil {
 				return nil, err
 			}
+			remotes[index] = *sink
 		}
 		result[child] = func(batch rangesplit.TailBatch) error {
-			var joined error
-			for _, sink := range remotes {
-				if joined == nil {
-					joined = sink.Apply(batch)
+			for i := range remotes {
+				if err := remotes[i].Apply(batch); err != nil {
+					return err
 				}
 			}
-			return joined
+			return nil
 		}
 	}
 	for _, sink := range result {

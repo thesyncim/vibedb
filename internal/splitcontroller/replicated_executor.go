@@ -255,12 +255,13 @@ func cursorWithoutBarrier(cursor [8]uint64) [8]uint64 {
 	return cursor
 }
 
-func settleReplicatedOperationSubmit(
+func settleReplicatedOperationWrite(
 	ctx context.Context,
 	journal ReplicatedOperationJournal,
 	record gateway.ReplicatedOperationRecord,
+	write func() error,
 ) error {
-	err := journal.SubmitOperation(ctx, record)
+	err := write()
 	if !errors.Is(err, gateway.ErrReplicatedCatalogPending) {
 		return err
 	}
@@ -274,24 +275,25 @@ func settleReplicatedOperationSubmit(
 	return nil
 }
 
+func settleReplicatedOperationSubmit(
+	ctx context.Context,
+	journal ReplicatedOperationJournal,
+	record gateway.ReplicatedOperationRecord,
+) error {
+	return settleReplicatedOperationWrite(ctx, journal, record, func() error {
+		return journal.SubmitOperation(ctx, record)
+	})
+}
+
 func settleReplicatedOperationPublish(
 	ctx context.Context,
 	journal ReplicatedOperationJournal,
 	expected uint64,
 	record gateway.ReplicatedOperationRecord,
 ) error {
-	err := journal.PublishOperation(ctx, expected, record)
-	if !errors.Is(err, gateway.ErrReplicatedCatalogPending) {
-		return err
-	}
-	if err = journal.RetryPending(ctx); err != nil {
-		return err
-	}
-	settled, err := journal.ReadOperation(ctx, record.ID)
-	if err != nil || !settled.Equal(record) {
-		return errors.Join(err, ErrReplicatedExecution)
-	}
-	return nil
+	return settleReplicatedOperationWrite(ctx, journal, record, func() error {
+		return journal.PublishOperation(ctx, expected, record)
+	})
 }
 
 func settleReplicatedOperationDelete(

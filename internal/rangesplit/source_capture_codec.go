@@ -7,7 +7,6 @@ import (
 	"errors"
 	"hash"
 	"math"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -295,11 +294,9 @@ func (c *SourceCapture) decodeHeader(
 	if (TailSourceCoordinates{OwnershipEpoch: publication.ownershipEpoch, RoutingVersion: publication.routingVersion, RouteGeneration: publication.routeGeneration}) != c.partitioner.initialCoordinates(publication.routeGeneration) {
 		return ChildArtifactSourceCut{}, sourceCapturePublication{}, ErrSourceCapture
 	}
-	if publication.applied == 0 || publication.applied == math.MaxUint64 ||
-		publication.term == 0 || publication.term == math.MaxUint64 ||
-		publication.ownershipEpoch == 0 || publication.routingVersion == 0 ||
-		publication.routeGeneration == 0 || dataChain == ([sha256.Size]byte{}) ||
-		base == ([sha256.Size]byte{}) || entry == ([sha256.Size]byte{}) {
+	if !validAppliedTerm(publication.applied, publication.term) ||
+		!validSourceCoordinates(TailSourceCoordinates{OwnershipEpoch: publication.ownershipEpoch, RoutingVersion: publication.routingVersion, RouteGeneration: publication.routeGeneration}) ||
+		dataChain == ([sha256.Size]byte{}) || base == ([sha256.Size]byte{}) || entry == ([sha256.Size]byte{}) {
 		return ChildArtifactSourceCut{}, sourceCapturePublication{}, ErrSourceCapture
 	}
 	state := replicatedstate.State{
@@ -433,24 +430,14 @@ func (c *SourceCapture) decodeEntry(
 }
 
 func appendSourceCaptureEnvelope(dst []byte, kind uint8, total int) ([]byte, []byte) {
-	start := len(dst)
-	dst = slices.Grow(dst, total)
-	dst = dst[:start+total]
-	frame := dst[start:]
+	dst, frame := allocFrame(dst, total)
 	clear(frame)
-	copy(frame[0:8], sourceCaptureMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], sourceCaptureFormat)
-	frame[10] = kind
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	putFrameHeader(frame, sourceCaptureMagic, sourceCaptureFormat, uint16(kind), uint32(total))
 	return dst, frame
 }
 
 func validSourceCaptureEnvelope(raw []byte, kind uint8, fixed int) bool {
-	return len(raw) >= sourceCaptureEnvelopeBytes && len(raw) >= fixed &&
-		[8]byte(raw[:8]) == sourceCaptureMagic &&
-		binary.LittleEndian.Uint16(raw[8:10]) == sourceCaptureFormat &&
-		binary.LittleEndian.Uint16(raw[10:12]) == uint16(kind) &&
-		uint64(binary.LittleEndian.Uint32(raw[12:16])) == uint64(len(raw))
+	return validFrameHeader(raw, sourceCaptureMagic, sourceCaptureFormat, uint16(kind), max(sourceCaptureEnvelopeBytes, fixed), math.MaxInt)
 }
 
 func (c *SourceCapture) hashHeader(
@@ -511,7 +498,7 @@ func (c *SourceCapture) hashEntry(
 			_, _ = h.Write(workspace.size[:2])
 		}
 		hashTailFrame(h, &workspace.size, transition.Key)
-		hashBeforeWitness(h, &workspace.fixed, transition.BeforeWitness)
+		hashBeforeWitness(h, workspace.fixed[:], transition.BeforeWitness)
 		hashOptionalCaptureFrame(h, &workspace.size, transition.After)
 	}
 	_ = h.Sum(workspace.digest[:0])
@@ -592,41 +579,12 @@ func (c *SourceCapture) hashFinish(
 	return workspace.digest
 }
 
-func hashBeforeWitness(h hash.Hash, fixed *[144]byte, witness TailBeforeWitness) {
-	if !witness.Present {
-		fixed[0] = 0
-		_, _ = h.Write(fixed[:1])
-		return
-	}
-	fixed[0] = 1
-	copy(fixed[1:9], witness.Point[:])
-	binary.LittleEndian.PutUint32(fixed[9:13], witness.DocumentBytes)
-	copy(fixed[13:45], witness.Digest[:])
-	_, _ = h.Write(fixed[:45])
-}
-
 func (workspace *SourceCaptureWorkspace) resetHasher() hash.Hash {
-	if workspace.hasher == nil {
-		workspace.hasher = sha256.New()
-	}
-	workspace.hasher.Reset()
-	return workspace.hasher
-}
-
-func hashOptionalCaptureFrame(h hash.Hash, size *[8]byte, value []byte) {
-	if value == nil {
-		size[0] = 0
-		_, _ = h.Write(size[:1])
-		return
-	}
-	size[0] = 1
-	_, _ = h.Write(size[:1])
-	hashTailFrame(h, size, value)
+	return resetHasher(&workspace.hasher)
 }
 
 func (record *sourceCaptureEntry) valid() bool {
-	return record.Applied != 0 && record.Applied != math.MaxUint64 &&
-		record.Term != 0 && record.Term != math.MaxUint64 &&
+	return validAppliedTerm(record.Applied, record.Term) &&
 		record.BeforeOwnershipEpoch != 0 && record.AfterOwnershipEpoch != 0 &&
 		record.BeforeRoutingVersion != 0 && record.AfterRoutingVersion != 0 &&
 		record.BeforeRouteGeneration != 0 && record.AfterRouteGeneration != 0 &&

@@ -262,33 +262,12 @@ func (s *DurableRuntimeStore) Persist(
 	}
 	raw := make([]byte, runtimeHeaderBytes+len(payload)+runtimeDigestBytes)
 	appendRuntimeState(raw, kind, child, revision, s.operation, s.manifest, payload)
-	temporary, temporaryName, err := createRuntimeTemporary(s.operationRoot, name)
+	afterReplace, err := writeAtomicRootFile(s.operationRoot, name, raw, s.syncOperation)
 	if err != nil {
-		return err
-	}
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = s.operationRoot.Remove(temporaryName)
+		if afterReplace {
+			s.uncertain = true
 		}
-	}()
-	if err = writeRuntimeBytes(temporary, raw); err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
 		return err
-	}
-	if err = replaceRuntimeState(s.operationRoot, temporaryName, name); err != nil {
-		s.uncertain = true
-		return errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
-	}
-	renamed = true
-	if err = s.syncOperation(s.operationRoot); err != nil {
-		s.uncertain = true
-		return errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
 	}
 	current.revision = revision
 	current.payload = append(current.payload[:0], payload...)
@@ -436,10 +415,8 @@ func appendRuntimeState(
 	copy(dst[56:88], manifest[:])
 	binary.LittleEndian.PutUint32(dst[88:92], uint32(len(payload)))
 	copy(dst[runtimeHeaderBytes:], payload)
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeStateDomain)
-	_, _ = digest.Write(dst[:len(dst)-runtimeDigestBytes])
-	_ = digest.Sum(dst[len(dst)-runtimeDigestBytes : len(dst)-runtimeDigestBytes])
+	digest := envelopeDigest(runtimeStateDomain, dst[:len(dst)-runtimeDigestBytes])
+	copy(dst[len(dst)-runtimeDigestBytes:], digest[:])
 }
 
 func openRuntimeState(
@@ -465,11 +442,7 @@ func openRuntimeState(
 		runtimeHeaderBytes+payloadBytes+runtimeDigestBytes != len(raw) {
 		return 0, nil, ErrRuntimeStore
 	}
-	digest := sha256.New()
-	_, _ = digest.Write(runtimeStateDomain)
-	_, _ = digest.Write(raw[:len(raw)-runtimeDigestBytes])
-	var computed [sha256.Size]byte
-	_ = digest.Sum(computed[:0])
+	computed := envelopeDigest(runtimeStateDomain, raw[:len(raw)-runtimeDigestBytes])
 	if !bytes.Equal(computed[:], raw[len(raw)-runtimeDigestBytes:]) {
 		return 0, nil, ErrRuntimeStore
 	}

@@ -202,19 +202,7 @@ func (service *ControllerService) recordOpOutcome(id [32]byte, passNum uint64, e
 	if st.failures < 16 {
 		st.failures++
 	}
-	delay := uint64(service.backoffBasePasses)
-	ceiling := uint64(service.backoffMaxPasses)
-	for step := uint8(1); step < st.failures && delay < ceiling; step++ {
-		if delay > ceiling-delay {
-			delay = ceiling
-			break
-		}
-		delay <<= 1
-	}
-	if delay > ceiling {
-		delay = ceiling
-	}
-	st.nextPass = passNum + delay
+	st.nextPass = passNum + nextExpBackoffU64(uint64(service.backoffBasePasses), uint64(service.backoffMaxPasses), st.failures)
 	if idx >= 0 {
 		service.opBackoff[idx] = st
 	} else {

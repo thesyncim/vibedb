@@ -645,8 +645,7 @@ func tailEntrySeals(entry TailEntry) bool {
 
 func validTailBatchCoordinates(batch TailBatch) bool {
 	before, after := batch.beforeCoordinates(), batch.afterCoordinates()
-	return before.OwnershipEpoch != 0 && before.RoutingVersion != 0 &&
-		before.RouteGeneration != 0 &&
+	return validSourceCoordinates(before) &&
 		(after == before || before.OwnershipEpoch != math.MaxUint64 &&
 			after.OwnershipEpoch == before.OwnershipEpoch+1 &&
 			after.RoutingVersion > before.RoutingVersion && after.RouteGeneration > before.RouteGeneration && batch.TransitionCount == 0 &&
@@ -793,23 +792,10 @@ func (w *TailWorkspace) hashTransition(
 		_, _ = h.Write(w.fixed[:2])
 	}
 	w.hashFrame(h, transition.Key)
-	w.hashBeforeWitness(h, before)
-	w.hashOptionalFrame(h, transition.After)
+	hashBeforeWitness(h, w.fixed[:], before)
+	hashOptionalCaptureFrame(h, &w.size, transition.After)
 	w.fixed[0], w.fixed[1] = route.before, route.after
 	_, _ = h.Write(w.fixed[:2])
-}
-
-func (w *TailWorkspace) hashBeforeWitness(h hash.Hash, before TailBeforeWitness) {
-	if !before.Present {
-		w.fixed[0] = 0
-		_, _ = h.Write(w.fixed[:1])
-		return
-	}
-	w.fixed[0] = 1
-	copy(w.fixed[1:9], before.Point[:])
-	binary.LittleEndian.PutUint32(w.fixed[9:13], before.DocumentBytes)
-	copy(w.fixed[13:45], before.Digest[:])
-	_, _ = h.Write(w.fixed[:45])
 }
 
 func (w *TailWorkspace) hashTailOperation(
@@ -817,17 +803,6 @@ func (w *TailWorkspace) hashTailOperation(
 	operation TailOperation,
 ) {
 	hashWitnessedTailOperation(w.hashers[child+1], w.fixed[:], operation)
-}
-
-func (w *TailWorkspace) hashOptionalFrame(h hash.Hash, value []byte) {
-	if value == nil {
-		w.fixed[0] = 0
-		_, _ = h.Write(w.fixed[:1])
-		return
-	}
-	w.fixed[0] = 1
-	_, _ = h.Write(w.fixed[:1])
-	w.hashFrame(h, value)
 }
 
 func (w *TailWorkspace) hashFrame(h hash.Hash, value []byte) {

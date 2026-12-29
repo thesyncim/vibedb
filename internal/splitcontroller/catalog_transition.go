@@ -63,15 +63,7 @@ func BuildCertifiedRangeSplitBatch(current *gateway.Snapshot, nextGeneration uin
 }
 
 func BuildCertifiedRangeSplitTransition(current *gateway.Snapshot, nextManifest *distribution.Manifest, nextGeneration uint64, partitioner *rangesplit.Partitioner, certificate rangesplit.CutoverCertificate) (*gateway.Snapshot, error) {
-	if current == nil || nextManifest == nil || partitioner == nil {
-		return nil, rangesplit.ErrManifestTransition
-	}
-	currentManifest, ok := current.Manifest(nextManifest.Distribution())
-	if !ok {
-		return nil, rangesplit.ErrManifestTransition
-	}
-	if err := partitioner.ValidatePublicationTransition(currentManifest, nextManifest, current.Generation(), nextGeneration, certificate); err != nil {
-		return nil, err
-	}
-	return gateway.BuildManifestTransition(current, nextManifest, nextGeneration)
+	return BuildCertifiedRangeSplitBatch(current, nextGeneration, []CertifiedRangeSplit{{
+		Target: nextManifest, Partitioner: partitioner, Certificate: certificate,
+	}})
 }

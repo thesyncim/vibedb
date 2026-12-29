@@ -26,17 +26,11 @@ func (store *DurableRuntimeStore) NewLocalChildActions(
 	collection *durable.Table,
 	checkpointBytes uint64,
 ) (*LocalChildActions, error) {
-	if store == nil || collection == nil || !collection.SupportsUpdate() ||
-		!collection.HasSynchronousDurability() || collection.HasOpaqueValues() {
+	if collection == nil {
 		return nil, ErrRuntimeStore
 	}
-	if checkpointBytes != 0 && checkpointBytes < rangesplit.MaxChildArtifactChunkBytes {
-		return nil, ErrRuntimeStore
-	}
-	return &LocalChildActions{
-		store: store, collection: collection, collections: []*durable.Table{collection},
-		checkpointBytes: checkpointBytes,
-	}, nil
+	cols := [1]*durable.Table{collection}
+	return store.NewLocalChildBundleActions(cols[:], checkpointBytes)
 }
 
 // NewLocalChildBundleActions owns one dense non-serving multi-relation child
