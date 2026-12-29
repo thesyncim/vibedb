@@ -16,7 +16,12 @@ func (c *conn) expandStatementDeclaredStars(ctx context.Context, tree *sqlast.St
 	case sqlast.KindSelect:
 		root = tree.Select
 	case sqlast.KindInsert:
-		root = tree.Insert.Source
+		// Without an explicit column list, INSERT ... SELECT uses VibeDB's
+		// single JSON-document column contract where `*` and `alias.*` yield
+		// the full row document rather than expanding declared table columns.
+		if len(tree.Insert.Columns) > 0 {
+			root = tree.Insert.Source
+		}
 		if err := c.expandSelectDeclaredStars(ctx, tree.Insert.Returning, src, nil); err != nil {
 			return err
 		}
