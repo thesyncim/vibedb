@@ -63,6 +63,41 @@ type joinExecScratch struct {
 	pairs        uint64
 }
 
+// probeOpenTable finds or reserves a slot in a 1-based power-of-two open-addressed
+// uint32 hash table (load factor <= 0.5). Returns (slot, -1) when absent or
+// (slot, existingIdx) when matched.
+func probeOpenTable(tab *[]uint32, n, minInit int, hash uint64, hashOf func(int) uint64, match func(int) bool) (slot uint64, existing int) {
+	t := *tab
+	if len(t) == 0 {
+		t = make([]uint32, minInit)
+		*tab = t
+	} else if (n+1)*2 > len(t) {
+		newCap := len(t) * 2
+		t = make([]uint32, newCap)
+		mask := uint64(newCap - 1)
+		for i := range n {
+			s := hashOf(i) & mask
+			for t[s] != 0 {
+				s = (s + 1) & mask
+			}
+			t[s] = uint32(i + 1)
+		}
+		*tab = t
+	}
+	mask := uint64(len(t) - 1)
+	slot = hash & mask
+	for {
+		entry := t[slot]
+		if entry == 0 {
+			return slot, -1
+		}
+		if idx := int(entry - 1); match(idx) {
+			return slot, idx
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 func joinFindOrInsertGroup(
 	groups *[]joinGroupEntry,
 	groupAggs *[]columnarAggState,
@@ -75,52 +110,29 @@ func joinFindOrInsertGroup(
 	outputs []CompressedJoinOutput,
 ) (gIdx int, inserted bool) {
 	gs := *groups
-	tab := *groupTab
-	if len(tab) == 0 {
-		tab = make([]uint32, 32)
-		*groupTab = tab
-	} else if (len(gs)+1)*2 > len(tab) {
-		newCap := len(tab) * 2
-		tab = make([]uint32, newCap)
-		mask := uint64(newCap - 1)
-		for i := range gs {
-			slot := gs[i].hash & mask
-			for tab[slot] != 0 {
-				slot = (slot + 1) & mask
-			}
-			tab[slot] = uint32(i + 1)
-		}
-		*groupTab = tab
+	slot, existing := probeOpenTable(groupTab, len(gs), 32, h,
+		func(i int) uint64 { return gs[i].hash },
+		func(i int) bool { return gs[i].hash == h && joinKeyEqual(gs[i].key, kv, tableArena, keyArena) },
+	)
+	if existing >= 0 {
+		return existing, false
 	}
-	mask := uint64(len(tab) - 1)
-	slot := h & mask
-	for {
-		entry := tab[slot]
-		if entry == 0 {
-			if copyInto != nil && !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				off := len(*copyInto)
-				*copyInto = append(*copyInto, keyArena[kv.strOff:kv.strOff+kv.strLen]...)
-				kv.strOff = off
-			}
-			gIdx = len(gs)
-			nOut := len(outputs)
-			aggStart := len(*groupAggs)
-			aggs := resize(*groupAggs, aggStart+nOut)
-			for i := 0; i < nOut; i++ {
-				aggs[aggStart+i].reset(joinAggKindToQuery(outputs[i].Kind))
-			}
-			*groupAggs = aggs
-			gs = append(gs, joinGroupEntry{key: kv, hash: h, aggStart: aggStart})
-			*groups = gs
-			tab[slot] = uint32(gIdx + 1)
-			return gIdx, true
-		}
-		idx := int(entry - 1)
-		if gs[idx].hash == h && joinKeyEqual(gs[idx].key, kv, tableArena, keyArena) {
-			return idx, false
-		}
-		slot = (slot + 1) & mask
+	if copyInto != nil && !kv.isNull && kv.typ == columnbatch.TypeBytes {
+		off := len(*copyInto)
+		*copyInto = append(*copyInto, keyArena[kv.strOff:kv.strOff+kv.strLen]...)
+		kv.strOff = off
 	}
+	gIdx = len(gs)
+	nOut := len(outputs)
+	aggStart := len(*groupAggs)
+	aggs := resize(*groupAggs, aggStart+nOut)
+	for i := 0; i < nOut; i++ {
+		aggs[aggStart+i].reset(joinAggKindToQuery(outputs[i].Kind))
+	}
+	*groupAggs = aggs
+	*groups = append(gs, joinGroupEntry{key: kv, hash: h, aggStart: aggStart})
+	(*groupTab)[slot] = uint32(gIdx + 1)
+	return gIdx, true
 }
 
 func joinColPos(cols []int, colIdx int) int {

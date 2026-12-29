@@ -303,43 +303,21 @@ func (ms *tbMergeScratch) reset() {
 
 func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, isBytes bool, nSpecs int) (idx int, inserted bool) {
 	keys := ms.keys
-	tab := ms.tab
-	if len(tab) == 0 {
-		tab = make([]uint32, 64)
-		ms.tab = tab
-	} else if (len(keys)+1)*2 > len(tab) {
-		newCap := len(tab) * 2
-		tab = make([]uint32, newCap)
-		mask := uint64(newCap - 1)
-		for i := range keys {
-			slot := keys[i].hash & mask
-			for tab[slot] != 0 {
-				slot = (slot + 1) & mask
-			}
-			tab[slot] = uint32(i + 1)
-		}
-		ms.tab = tab
+	slot, existing := probeOpenTable(&ms.tab, len(keys), 64, k.hash,
+		func(i int) uint64 { return keys[i].hash },
+		func(i int) bool { return keys[i].hash == k.hash && keys[i].equal(&k, ms.arena, isBytes) },
+	)
+	if existing >= 0 {
+		return existing, false
 	}
-	mask := uint64(len(tab) - 1)
-	slot := k.hash & mask
-	for {
-		entry := tab[slot]
-		if entry == 0 {
-			idx = len(keys)
-			ms.keys = append(ms.keys, k)
-			base := len(ms.aggs)
-			need := base + nSpecs
-			ms.aggs = resize(ms.aggs, need)
-			clear(ms.aggs[base:need])
-			tab[slot] = uint32(idx + 1)
-			return idx, true
-		}
-		cand := int(entry - 1)
-		if keys[cand].hash == k.hash && keys[cand].equal(&k, ms.arena, isBytes) {
-			return cand, false
-		}
-		slot = (slot + 1) & mask
-	}
+	idx = len(keys)
+	ms.keys = append(keys, k)
+	base := len(ms.aggs)
+	need := base + nSpecs
+	ms.aggs = resize(ms.aggs, need)
+	clear(ms.aggs[base:need])
+	ms.tab[slot] = uint32(idx + 1)
+	return idx, true
 }
 
 // tryRunMultiColumnarTimeBucketInto executes SQL queries of the form
@@ -636,14 +614,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		ms.singleSnap[0] = src.file
 		snaps = ms.singleSnap[:]
 	}
-	var totalRows uint64
-	nonEmpty := 0
-	for _, sn := range snaps {
-		if sn != nil && sn.Len() > 0 {
-			totalRows += sn.Len()
-			nonEmpty++
-		}
-	}
+	totalRows, nonEmpty := countNonEmptySnaps(snaps)
 
 	var cs CompressedExecStats
 	ms.reset()

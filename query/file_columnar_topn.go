@@ -333,6 +333,26 @@ func (h *columnarTopNHeap) siftDown(idx int) {
 	}
 }
 
+func (h *columnarTopNHeap) fillSlots(dst []columnarGroupKeyVal, base int, b *columnbatch.Batch, row int, slots []int, replacing bool) []columnarGroupKeyVal {
+	for i, s := range slots {
+		var col *columnbatch.Column
+		if s >= 0 {
+			col = &b.Cols[s]
+		}
+		if replacing {
+			h.liveBytes -= dst[base+i].strLen
+		}
+		kv := extractBatchKeyVal(col, row, &h.arena)
+		h.liveBytes += kv.strLen
+		if replacing {
+			dst[base+i] = kv
+		} else {
+			dst = append(dst, kv)
+		}
+	}
+	return dst
+}
+
 func (h *columnarTopNHeap) pushFromBatch(
 	b *columnbatch.Batch,
 	row int,
@@ -342,52 +362,15 @@ func (h *columnarTopNHeap) pushFromBatch(
 	if h.count < h.limit {
 		slot := h.count
 		h.count++
-		for _, os := range orderSlots {
-			var col *columnbatch.Column
-			if os >= 0 {
-				col = &b.Cols[os]
-			}
-			kv := extractBatchKeyVal(col, row, &h.arena)
-			h.liveBytes += kv.strLen
-			h.orderVals = append(h.orderVals, kv)
-		}
-		for _, ps := range projSlots {
-			var col *columnbatch.Column
-			if ps >= 0 {
-				col = &b.Cols[ps]
-			}
-			kv := extractBatchKeyVal(col, row, &h.arena)
-			h.liveBytes += kv.strLen
-			h.projVals = append(h.projVals, kv)
-		}
+		h.orderVals = h.fillSlots(h.orderVals, 0, b, row, orderSlots, false)
+		h.projVals = h.fillSlots(h.projVals, 0, b, row, projSlots, false)
 		h.slots = append(h.slots, slot)
 		h.siftUp(len(h.slots) - 1)
 		return
 	}
-	// Replace worst element at heap root (h.slots[0]).
 	slot := h.slots[0]
-	oBase := slot * h.numOrder
-	for i, os := range orderSlots {
-		var col *columnbatch.Column
-		if os >= 0 {
-			col = &b.Cols[os]
-		}
-		h.liveBytes -= h.orderVals[oBase+i].strLen
-		kv := extractBatchKeyVal(col, row, &h.arena)
-		h.liveBytes += kv.strLen
-		h.orderVals[oBase+i] = kv
-	}
-	pBase := slot * h.numProj
-	for i, ps := range projSlots {
-		var col *columnbatch.Column
-		if ps >= 0 {
-			col = &b.Cols[ps]
-		}
-		h.liveBytes -= h.projVals[pBase+i].strLen
-		kv := extractBatchKeyVal(col, row, &h.arena)
-		h.liveBytes += kv.strLen
-		h.projVals[pBase+i] = kv
-	}
+	h.orderVals = h.fillSlots(h.orderVals, slot*h.numOrder, b, row, orderSlots, true)
+	h.projVals = h.fillSlots(h.projVals, slot*h.numProj, b, row, projSlots, true)
 	h.siftDown(0)
 	h.compactArenaIfNeeded()
 }
@@ -523,41 +506,27 @@ func (p *plan) runFileColumnarTopN(
 			col0 = &b.Cols[os0]
 		}
 
-		// Specialized inner loop for the hottest case: non-null float64 or int64
-		// primary sort key once the heap is full (rejects >99.9% of rows in 1 compare).
+		// Specialized inner loop for non-null float64 or int64 primary sort key
+		// once the heap is full (rejects >99.9% of rows in 1 compare).
 		if col0 != nil && !col0.HasNulls() {
+			desc := dir0.descending()
 			switch col0.Type {
 			case columnbatch.TypeFloat64:
 				f64 := col0.F64
-				desc := dir0.descending()
 				for idx := 0; idx < active; idx++ {
 					row := idx
 					if filtered {
 						row = int(sel[idx])
 					}
 					if h.count == k {
-						worstSlot := h.slots[0]
-						w0 := &h.orderVals[worstSlot*numOrder]
+						w0 := &h.orderVals[h.slots[0]*numOrder]
 						if !w0.isNull {
 							v := f64[row]
-							if desc {
-								if v < w0.f64 {
-									continue
-								}
-								if !(v > w0.f64) {
-									if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-										continue
-									}
-								}
-							} else {
-								if v > w0.f64 {
-									continue
-								}
-								if !(v < w0.f64) {
-									if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
-										continue
-									}
-								}
+							if (desc && v < w0.f64) || (!desc && v > w0.f64) {
+								continue
+							}
+							if ((desc && !(v > w0.f64)) || (!desc && !(v < w0.f64))) && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+								continue
 							}
 						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
 							continue
@@ -568,35 +537,20 @@ func (p *plan) runFileColumnarTopN(
 				return nil
 			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 				i64 := col0.I64
-				desc := dir0.descending()
 				for idx := 0; idx < active; idx++ {
 					row := idx
 					if filtered {
 						row = int(sel[idx])
 					}
 					if h.count == k {
-						worstSlot := h.slots[0]
-						w0 := &h.orderVals[worstSlot*numOrder]
+						w0 := &h.orderVals[h.slots[0]*numOrder]
 						if !w0.isNull {
 							v := i64[row]
-							if desc {
-								if v < w0.i64 {
-									continue
-								}
-								if v == w0.i64 {
-									if !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
-										continue
-									}
-								}
-							} else {
-								if v > w0.i64 {
-									continue
-								}
-								if v == w0.i64 {
-									if !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
-										continue
-									}
-								}
+							if (desc && v < w0.i64) || (!desc && v > w0.i64) {
+								continue
+							}
+							if v == w0.i64 && !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
+								continue
 							}
 						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
 							continue

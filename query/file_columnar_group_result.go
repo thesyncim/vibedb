@@ -305,31 +305,20 @@ func tryProcessColumnarDenseBatchInto(
 	}
 	// Verify no cross-batch int64 overflow before mutating groups.
 	if spec.hasSum && len(groups.entries) > 0 {
-		mask := uint64(len(groups.buckets) - 1)
 		for _, keyIdx := range d.seen {
-			k := int64(keyIdx)
-			h := columnbatch.MixHash64(0, uint64(k))
-			slot := h & mask
-			for {
-				idx := groups.buckets[slot]
-				if idx == 0 {
-					break
-				}
-				e := &groups.entries[idx-1]
-				if e.hash == h && !groups.keys[e.keyStart].isNull && groups.keys[e.keyStart].i64 == k {
-					aggs := groups.aggs[e.aggStart:]
-					s := d.sum[keyIdx]
-					for ci, pc := range p.columns {
-						if pc.agg == aggSum {
-							if _, ok := checkedAddInt64(aggs[ci].sumI64, s); !ok {
-								columnarDenseGroupPool.Put(d)
-								return false
-							}
-						}
+			gi := groups.findInt64(int64(keyIdx))
+			if gi < 0 {
+				continue
+			}
+			aggs := groups.aggs[groups.entries[gi].aggStart:]
+			s := d.sum[keyIdx]
+			for ci, pc := range p.columns {
+				if pc.agg == aggSum {
+					if _, ok := checkedAddInt64(aggs[ci].sumI64, s); !ok {
+						columnarDenseGroupPool.Put(d)
+						return false
 					}
-					break
 				}
-				slot = (slot + 1) & mask
 			}
 		}
 	}

@@ -161,12 +161,7 @@ func evalCompressedPreds(
 	var costBuf [16]int
 	var colBuf [16]int
 	var encBuf [16]columnbatch.Encoding
-	var order []int
-	if n <= len(orderBuf) {
-		order = orderBuf[:n]
-	} else {
-		order = make([]int, n)
-	}
+	order := stackOrAlloc(orderBuf[:], n)
 	for i := 0; i < n; i++ {
 		order[i] = i
 	}
@@ -176,26 +171,14 @@ func evalCompressedPreds(
 	// range before expensive text codecs run.
 	hasVerified := columnbatch.OpenVerifiedStripe(stripe, &sc.verified) == nil
 	if n > 1 {
-		var costs []int
-		if n <= len(costBuf) {
-			costs = costBuf[:n]
-		} else {
-			costs = make([]int, n)
-		}
+		costs := stackOrAlloc(costBuf[:], n)
 		if hasVerified {
 			for i := 0; i < n; i++ {
 				costs[i] = predSelectivityCost(preds[i].Kind, sc.verified.ColEncoding(preds[i].Col))
 			}
 		} else {
-			var cols []int
-			var encs []columnbatch.Encoding
-			if n <= len(colBuf) {
-				cols = colBuf[:n]
-				encs = encBuf[:n]
-			} else {
-				cols = make([]int, n)
-				encs = make([]columnbatch.Encoding, n)
-			}
+			cols := stackOrAlloc(colBuf[:], n)
+			encs := stackOrAlloc(encBuf[:], n)
 			for i := 0; i < n; i++ {
 				cols[i] = preds[i].Col
 			}
@@ -223,60 +206,7 @@ func evalCompressedPreds(
 
 	for oi := 0; oi < n; oi++ {
 		p := &preds[order[oi]]
-		var (
-			matched      []uint32
-			handled      bool
-			keepResidual bool
-		)
-		switch p.Kind {
-		case PredInt64Range:
-			if hasVerified {
-				matched, handled, err = sc.verified.FilterInt64Range(p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			} else {
-				matched, handled, err = columnbatch.FilterEncodedInt64Range(stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			}
-		case PredFloat64Range:
-			if hasVerified {
-				matched, handled, err = sc.verified.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			} else {
-				matched, handled, err = columnbatch.FilterEncodedFloat64Range(stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			}
-			// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
-			keepResidual = p.StrictLo || p.StrictHi
-		case PredBytesEq:
-			if hasVerified {
-				matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-				if err == nil && !handled {
-					matched, handled, err = sc.verified.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-				}
-			} else {
-				matched, handled, err = columnbatch.FilterEncodedDictEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-				if err == nil && !handled {
-					matched, handled, err = columnbatch.MatchEncodedTextEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
-				}
-			}
-		case PredBytesRange:
-			if hasVerified {
-				matched, handled, err = sc.verified.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			} else {
-				matched, handled, err = columnbatch.FilterEncodedDictRange(stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
-			}
-			keepResidual = p.StrictLo || p.StrictHi
-		case PredBytesLike:
-			rowLo, rowHi := 0, rows
-			if hasSel && len(sc.sel) > 0 {
-				rowLo, rowHi = int(sc.sel[0]), int(sc.sel[len(sc.sel)-1])+1
-			}
-			if hasVerified {
-				matched, handled, err = sc.verified.MatchTextLikeRange(p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
-			} else if hasSel && len(sc.sel) > 0 {
-				matched, handled, err = columnbatch.MatchEncodedTextLikeRange(stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
-			} else {
-				matched, handled, err = columnbatch.MatchEncodedTextLike(stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch)
-			}
-		case PredBoolEq, PredBytesTokens:
-			handled = false
-		}
+		matched, handled, keepResidual, err := evalSingleCompressedPred(p, stripe, rows, hasVerified, hasSel, sc.sel, sc)
 		if err != nil {
 			return nil, false, nil, err
 		}
@@ -295,8 +225,81 @@ func evalCompressedPreds(
 		}
 	}
 	sc.residual = residual
-	_ = rows
 	return sc.sel, hasSel, residual, nil
+}
+
+func evalSingleCompressedPred(
+	p *CompressedPredicate,
+	stripe []byte,
+	rows int,
+	hasVerified, hasSel bool,
+	sel []uint32,
+	sc *CompressedExecScratch,
+) (matched []uint32, handled, keepResidual bool, err error) {
+	switch p.Kind {
+	case PredInt64Range:
+		if hasVerified {
+			matched, handled, err = sc.verified.FilterInt64Range(p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		} else {
+			matched, handled, err = columnbatch.FilterEncodedInt64Range(stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		}
+	case PredFloat64Range:
+		if hasVerified {
+			matched, handled, err = sc.verified.FilterFloat64Range(p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		} else {
+			matched, handled, err = columnbatch.FilterEncodedFloat64Range(stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		}
+		// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
+		keepResidual = p.StrictLo || p.StrictHi
+	case PredBytesEq:
+		if hasVerified {
+			matched, handled, err = sc.verified.FilterDictEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
+			if err == nil && !handled {
+				matched, handled, err = sc.verified.MatchTextEq(p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
+			}
+		} else {
+			matched, handled, err = columnbatch.FilterEncodedDictEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
+			if err == nil && !handled {
+				matched, handled, err = columnbatch.MatchEncodedTextEq(stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch)
+			}
+		}
+	case PredBytesRange:
+		if hasVerified {
+			matched, handled, err = sc.verified.FilterDictRange(p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		} else {
+			matched, handled, err = columnbatch.FilterEncodedDictRange(stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch)
+		}
+		keepResidual = p.StrictLo || p.StrictHi
+	case PredBytesLike:
+		rowLo, rowHi := 0, rows
+		if hasSel && len(sel) > 0 {
+			rowLo, rowHi = int(sel[0]), int(sel[len(sel)-1])+1
+		}
+		if hasVerified {
+			matched, handled, err = sc.verified.MatchTextLikeRange(p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
+		} else if hasSel && len(sel) > 0 {
+			matched, handled, err = columnbatch.MatchEncodedTextLikeRange(stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch)
+		} else {
+			matched, handled, err = columnbatch.MatchEncodedTextLike(stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch)
+		}
+	}
+	return matched, handled, keepResidual, err
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasNonASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFoldASCII(haystack, needle []byte) bool {
@@ -306,40 +309,18 @@ func containsFoldASCII(haystack, needle []byte) bool {
 	if len(needle) > len(haystack) {
 		return false
 	}
-	for i := range haystack {
-		if haystack[i] >= 0x80 {
-			return bytes.Contains(bytes.ToLower(haystack), bytes.ToLower(needle))
-		}
+	if hasNonASCII(haystack) || hasNonASCII(needle) {
+		return bytes.Contains(bytes.ToLower(haystack), bytes.ToLower(needle))
 	}
-	for i := range needle {
-		if needle[i] >= 0x80 {
-			return bytes.Contains(bytes.ToLower(haystack), bytes.ToLower(needle))
-		}
-	}
-	first := needle[0]
-	if first >= 'A' && first <= 'Z' {
-		first += 'a' - 'A'
-	}
+	first := asciiLowerByte(needle[0])
 	limit := len(haystack) - len(needle)
 	for i := 0; i <= limit; i++ {
-		c := haystack[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != first {
+		if asciiLowerByte(haystack[i]) != first {
 			continue
 		}
 		match := true
 		for j := 1; j < len(needle); j++ {
-			a := haystack[i+j]
-			if a >= 'A' && a <= 'Z' {
-				a += 'a' - 'A'
-			}
-			b := needle[j]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if a != b {
+			if asciiLowerByte(haystack[i+j]) != asciiLowerByte(needle[j]) {
 				match = false
 				break
 			}
@@ -442,55 +423,54 @@ func appendSingleNumEq(preds []CompressedPredicate, col int, ct columnbatch.ColT
 	return append(preds, CompressedPredicate{Kind: PredInt64Range, Col: col, LoI64: iv, HiI64: iv, HasLo: true, HasHi: true}), true
 }
 
+func appendOrderedHull[T any](lits []scalar, extract func(scalar) (T, bool), less func(a, b T) bool) (lo, hi T, ok bool) {
+	for i := range lits {
+		v, vok := extract(lits[i])
+		if !vok {
+			return lo, hi, false
+		}
+		if i == 0 || less(v, lo) {
+			lo = v
+		}
+		if i == 0 || less(hi, v) {
+			hi = v
+		}
+	}
+	return lo, hi, true
+}
+
 func appendInHull(preds []CompressedPredicate, col int, ct columnbatch.ColType, lits []scalar) []CompressedPredicate {
-	if lits[0].kind == kindNumber {
+	switch lits[0].kind {
+	case kindNumber:
 		if ct == columnbatch.TypeFloat64 || !lits[0].isInt {
-			var lo, hi float64
-			for i := range lits {
-				if lits[i].kind != kindNumber {
-					return preds
+			lo, hi, ok := appendOrderedHull(lits, func(s scalar) (float64, bool) {
+				if s.kind != kindNumber {
+					return 0, false
 				}
-				f, fok := lits[i].float64OfNumber()
-				if !fok || math.IsNaN(f) {
-					return preds
-				}
-				if i == 0 || f < lo {
-					lo = f
-				}
-				if i == 0 || f > hi {
-					hi = f
-				}
+				f, fok := s.float64OfNumber()
+				return f, fok && !math.IsNaN(f)
+			}, func(a, b float64) bool { return a < b })
+			if !ok {
+				return preds
 			}
 			return append(preds, CompressedPredicate{Kind: PredFloat64Range, Col: col, LoF64: lo, HiF64: hi, HasLo: true, HasHi: true})
 		}
-		var lo, hi int64
-		for i := range lits {
-			if lits[i].kind != kindNumber || !lits[i].isInt {
-				return preds
-			}
-			v := lits[i].ival
-			if i == 0 || v < lo {
-				lo = v
-			}
-			if i == 0 || v > hi {
-				hi = v
-			}
+		lo, hi, ok := appendOrderedHull(lits, func(s scalar) (int64, bool) {
+			return s.ival, s.kind == kindNumber && s.isInt
+		}, func(a, b int64) bool { return a < b })
+		if !ok {
+			return preds
 		}
 		return append(preds, CompressedPredicate{Kind: PredInt64Range, Col: col, LoI64: lo, HiI64: hi, HasLo: true, HasHi: true})
-	}
-	if lits[0].kind == kindString {
-		var lo, hi []byte
-		for i := range lits {
-			if lits[i].kind != kindString {
-				return preds
+	case kindString:
+		lo, hi, ok := appendOrderedHull(lits, func(s scalar) ([]byte, bool) {
+			if s.kind != kindString {
+				return nil, false
 			}
-			b := byteview.Bytes(lits[i].sval)
-			if i == 0 || bytes.Compare(b, lo) < 0 {
-				lo = b
-			}
-			if i == 0 || bytes.Compare(b, hi) > 0 {
-				hi = b
-			}
+			return byteview.Bytes(s.sval), true
+		}, func(a, b []byte) bool { return bytes.Compare(a, b) < 0 })
+		if !ok {
+			return preds
 		}
 		return append(preds, CompressedPredicate{Kind: PredBytesRange, Col: col, LoBytes: lo, HiBytes: hi, HasLo: true, HasHi: true})
 	}

@@ -73,13 +73,8 @@ func (c *columnarTopKCol) cell(row int, arena []byte, r *Result) Cell {
 	}
 }
 
-type topKFastInt struct {
-	key int64
-	row uint32
-}
-
-type topKFastFlt struct {
-	key float64
+type topKFastItem[T cmp.Ordered] struct {
+	key T
 	row uint32
 }
 
@@ -102,8 +97,8 @@ type columnarTopKCache struct {
 	zm             ZoneMapIndex
 	blockOrderAsc  []uint32
 	blockOrderDesc []uint32
-	fastIntHeap    []topKFastInt
-	fastFltHeap    []topKFastFlt
+	fastIntHeap    []topKFastItem[int64]
+	fastFltHeap    []topKFastItem[float64]
 	scanner        DynamicTopKScanner
 	dict           [][]byte
 	dictCodes      []uint32
@@ -241,32 +236,12 @@ func (tc *columnarTopKCache) ensure(
 	blocks := tc.zm.Blocks
 	switch cv.Kind {
 	case colview.ColInt64:
-		slices.SortFunc(tc.blockOrderAsc, func(a, b uint32) int {
-			if c := cmp.Compare(blocks[a].MinInt, blocks[b].MinInt); c != 0 {
-				return c
-			}
-			return cmp.Compare(blocks[a].Start, blocks[b].Start)
-		})
-		slices.SortFunc(tc.blockOrderDesc, func(a, b uint32) int {
-			if c := cmp.Compare(blocks[b].MaxInt, blocks[a].MaxInt); c != 0 {
-				return c
-			}
-			return cmp.Compare(blocks[a].Start, blocks[b].Start)
-		})
+		sortTopKBlockOrder(tc.blockOrderAsc, blocks, false, func(b BlockZoneMap) int64 { return b.MinInt })
+		sortTopKBlockOrder(tc.blockOrderDesc, blocks, true, func(b BlockZoneMap) int64 { return b.MaxInt })
 	case colview.ColFloat64:
 		if !tc.hasNaN {
-			slices.SortFunc(tc.blockOrderAsc, func(a, b uint32) int {
-				if c := cmp.Compare(blocks[a].MinFlt, blocks[b].MinFlt); c != 0 {
-					return c
-				}
-				return cmp.Compare(blocks[a].Start, blocks[b].Start)
-			})
-			slices.SortFunc(tc.blockOrderDesc, func(a, b uint32) int {
-				if c := cmp.Compare(blocks[b].MaxFlt, blocks[a].MaxFlt); c != 0 {
-					return c
-				}
-				return cmp.Compare(blocks[a].Start, blocks[b].Start)
-			})
+			sortTopKBlockOrder(tc.blockOrderAsc, blocks, false, func(b BlockZoneMap) float64 { return b.MinFlt })
+			sortTopKBlockOrder(tc.blockOrderDesc, blocks, true, func(b BlockZoneMap) float64 { return b.MaxFlt })
 		}
 	}
 	tc.colView = cv
@@ -274,16 +249,97 @@ func (tc *columnarTopKCache) ensure(
 	return true
 }
 
+func sortTopKBlockOrder[T cmp.Ordered](order []uint32, blocks []BlockZoneMap, desc bool, key func(BlockZoneMap) T) {
+	slices.SortFunc(order, func(a, b uint32) int {
+		c := cmp.Compare(key(blocks[a]), key(blocks[b]))
+		if desc {
+			c = -c
+		}
+		if c != 0 {
+			return c
+		}
+		return cmp.Compare(blocks[a].Start, blocks[b].Start)
+	})
+}
+
+func scanFastNoNullDesc[T cmp.Ordered](
+	h []topKFastItem[T],
+	vals []T,
+	start, end, k int,
+) []topKFastItem[T] {
+	r := start
+	for len(h) < k && r < end {
+		h = append(h, topKFastItem[T]{key: vals[r], row: uint32(r)})
+		siftUpFastDesc(h, len(h)-1)
+		r++
+	}
+	if r < end {
+		rootKey, rootRow := h[0].key, h[0].row
+		for ; r < end; r++ {
+			v := vals[r]
+			if v < rootKey || (v == rootKey && uint32(r) >= rootRow) {
+				continue
+			}
+			h[0] = topKFastItem[T]{key: v, row: uint32(r)}
+			siftDownFastDesc(h, 0)
+			rootKey, rootRow = h[0].key, h[0].row
+		}
+	}
+	return h
+}
+
+func scanFastNoNullAsc[T cmp.Ordered](
+	h []topKFastItem[T],
+	vals []T,
+	start, end, k int,
+) []topKFastItem[T] {
+	r := start
+	for len(h) < k && r < end {
+		h = append(h, topKFastItem[T]{key: vals[r], row: uint32(r)})
+		siftUpFastAsc(h, len(h)-1)
+		r++
+	}
+	if r < end {
+		rootKey, rootRow := h[0].key, h[0].row
+		for ; r < end; r++ {
+			v := vals[r]
+			if v > rootKey || (v == rootKey && uint32(r) >= rootRow) {
+				continue
+			}
+			h[0] = topKFastItem[T]{key: v, row: uint32(r)}
+			siftDownFastAsc(h, 0)
+			rootKey, rootRow = h[0].key, h[0].row
+		}
+	}
+	return h
+}
+
+func drainFastTopK[T cmp.Ordered](h []topKFastItem[T], winners []uint32, desc bool) ([]topKFastItem[T], []uint32) {
+	out := resizeFileProjection(winners, len(h))
+	for i := len(h) - 1; i >= 0; i-- {
+		out[i] = h[0].row
+		last := len(h) - 1
+		h[0] = h[last]
+		h = h[:last]
+		if len(h) > 1 {
+			if desc {
+				siftDownFastDesc(h, 0)
+			} else {
+				siftDownFastAsc(h, 0)
+			}
+		}
+	}
+	return h, out
+}
+
 func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []uint32, stats TopKStats) {
 	blocks := tc.zm.Blocks
 	vals := tc.colView.Ints
 	stats.TotalBlocks = len(blocks)
-	if k > tc.colView.RowCount {
-		k = tc.colView.RowCount
-	}
+	k = min(k, tc.colView.RowCount)
 	h := tc.fastIntHeap
 	if cap(h) < k {
-		h = make([]topKFastInt, 0, k)
+		h = make([]topKFastItem[int64], 0, k)
 	} else {
 		h = h[:0]
 	}
@@ -291,126 +347,44 @@ func (tc *columnarTopKCache) scanFastInt64NoNull(k int, desc bool) (winners []ui
 	if desc {
 		order = tc.blockOrderDesc
 	}
-	if desc {
-		for _, bi := range order {
-			z := blocks[bi]
-			if len(h) == k {
-				if z.MaxInt < h[0].key || (z.MaxInt == h[0].key && z.Start >= h[0].row) {
-					stats.BlocksSkipped++
-					if z.MaxInt < h[0].key {
-						stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-						stats.EarlyStopped = true
-						break
-					}
-					continue
-				}
-			}
-			stats.BlocksVisited++
-			start, end := int(z.Start), int(z.End)
-			stats.RowsScanned += end - start
-			r := start
-			for len(h) < k && r < end {
-				h = append(h, topKFastInt{key: vals[r], row: uint32(r)})
-				siftUpFastIntDesc(h, len(h)-1)
-				r++
-			}
-			if r < end {
-				rootKey := h[0].key
-				rootRow := h[0].row
-				for ; r < end; r++ {
-					v := vals[r]
-					if v < rootKey {
-						continue
-					}
-					if v == rootKey && uint32(r) >= rootRow {
-						continue
-					}
-					h[0] = topKFastInt{key: v, row: uint32(r)}
-					siftDownFastIntDesc(h, 0)
-					rootKey = h[0].key
-					rootRow = h[0].row
-				}
-			}
-		}
-		tc.fastIntHeap = h
-		out := resizeFileProjection(tc.winners, len(h))
-		for i := len(h) - 1; i >= 0; i-- {
-			out[i] = h[0].row
-			last := len(h) - 1
-			h[0] = h[last]
-			h = h[:last]
-			if len(h) > 1 {
-				siftDownFastIntDesc(h, 0)
-			}
-		}
-		tc.winners = out
-		return out, stats
-	}
 	for _, bi := range order {
 		z := blocks[bi]
 		if len(h) == k {
-			if z.MinInt > h[0].key || (z.MinInt == h[0].key && z.Start >= h[0].row) {
+			zb := z.MinInt
+			if desc {
+				zb = z.MaxInt
+			}
+			if (desc && zb < h[0].key) || (!desc && zb > h[0].key) {
+				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
+				stats.EarlyStopped = true
+				break
+			}
+			if zb == h[0].key && z.Start >= h[0].row {
 				stats.BlocksSkipped++
-				if z.MinInt > h[0].key {
-					stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-					stats.EarlyStopped = true
-					break
-				}
 				continue
 			}
 		}
 		stats.BlocksVisited++
 		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
-		r := start
-		for len(h) < k && r < end {
-			h = append(h, topKFastInt{key: vals[r], row: uint32(r)})
-			siftUpFastIntAsc(h, len(h)-1)
-			r++
-		}
-		if r < end {
-			rootKey := h[0].key
-			rootRow := h[0].row
-			for ; r < end; r++ {
-				v := vals[r]
-				if v > rootKey {
-					continue
-				}
-				if v == rootKey && uint32(r) >= rootRow {
-					continue
-				}
-				h[0] = topKFastInt{key: v, row: uint32(r)}
-				siftDownFastIntAsc(h, 0)
-				rootKey = h[0].key
-				rootRow = h[0].row
-			}
+		if desc {
+			h = scanFastNoNullDesc(h, vals, start, end, k)
+		} else {
+			h = scanFastNoNullAsc(h, vals, start, end, k)
 		}
 	}
-	tc.fastIntHeap = h
-	out := resizeFileProjection(tc.winners, len(h))
-	for i := len(h) - 1; i >= 0; i-- {
-		out[i] = h[0].row
-		last := len(h) - 1
-		h[0] = h[last]
-		h = h[:last]
-		if len(h) > 1 {
-			siftDownFastIntAsc(h, 0)
-		}
-	}
-	tc.winners = out
-	return out, stats
+	tc.fastIntHeap, tc.winners = drainFastTopK(h, tc.winners, desc)
+	return tc.winners, stats
 }
 
 func (tc *columnarTopKCache) scanFastFloat64NoNullNoNaN(k int, desc bool) (winners []uint32, stats TopKStats) {
 	blocks := tc.zm.Blocks
 	vals := tc.colView.Floats
 	stats.TotalBlocks = len(blocks)
-	if k > tc.colView.RowCount {
-		k = tc.colView.RowCount
-	}
+	k = min(k, tc.colView.RowCount)
 	h := tc.fastFltHeap
 	if cap(h) < k {
-		h = make([]topKFastFlt, 0, k)
+		h = make([]topKFastItem[float64], 0, k)
 	} else {
 		h = h[:0]
 	}
@@ -418,118 +392,38 @@ func (tc *columnarTopKCache) scanFastFloat64NoNullNoNaN(k int, desc bool) (winne
 	if desc {
 		order = tc.blockOrderDesc
 	}
-	if desc {
-		for _, bi := range order {
-			z := blocks[bi]
-			if len(h) == k {
-				if z.MaxFlt < h[0].key || (z.MaxFlt == h[0].key && z.Start >= h[0].row) {
-					stats.BlocksSkipped++
-					if z.MaxFlt < h[0].key {
-						stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-						stats.EarlyStopped = true
-						break
-					}
-					continue
-				}
-			}
-			stats.BlocksVisited++
-			start, end := int(z.Start), int(z.End)
-			stats.RowsScanned += end - start
-			r := start
-			for len(h) < k && r < end {
-				h = append(h, topKFastFlt{key: vals[r], row: uint32(r)})
-				siftUpFastFltDesc(h, len(h)-1)
-				r++
-			}
-			if r < end {
-				rootKey := h[0].key
-				rootRow := h[0].row
-				for ; r < end; r++ {
-					v := vals[r]
-					if v < rootKey {
-						continue
-					}
-					if v == rootKey && uint32(r) >= rootRow {
-						continue
-					}
-					h[0] = topKFastFlt{key: v, row: uint32(r)}
-					siftDownFastFltDesc(h, 0)
-					rootKey = h[0].key
-					rootRow = h[0].row
-				}
-			}
-		}
-		tc.fastFltHeap = h
-		out := resizeFileProjection(tc.winners, len(h))
-		for i := len(h) - 1; i >= 0; i-- {
-			out[i] = h[0].row
-			last := len(h) - 1
-			h[0] = h[last]
-			h = h[:last]
-			if len(h) > 1 {
-				siftDownFastFltDesc(h, 0)
-			}
-		}
-		tc.winners = out
-		return out, stats
-	}
 	for _, bi := range order {
 		z := blocks[bi]
 		if len(h) == k {
-			if z.MinFlt > h[0].key || (z.MinFlt == h[0].key && z.Start >= h[0].row) {
+			zb := z.MinFlt
+			if desc {
+				zb = z.MaxFlt
+			}
+			if (desc && zb < h[0].key) || (!desc && zb > h[0].key) {
+				stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
+				stats.EarlyStopped = true
+				break
+			}
+			if zb == h[0].key && z.Start >= h[0].row {
 				stats.BlocksSkipped++
-				if z.MinFlt > h[0].key {
-					stats.BlocksSkipped = stats.TotalBlocks - stats.BlocksVisited
-					stats.EarlyStopped = true
-					break
-				}
 				continue
 			}
 		}
 		stats.BlocksVisited++
 		start, end := int(z.Start), int(z.End)
 		stats.RowsScanned += end - start
-		r := start
-		for len(h) < k && r < end {
-			h = append(h, topKFastFlt{key: vals[r], row: uint32(r)})
-			siftUpFastFltAsc(h, len(h)-1)
-			r++
-		}
-		if r < end {
-			rootKey := h[0].key
-			rootRow := h[0].row
-			for ; r < end; r++ {
-				v := vals[r]
-				if v > rootKey {
-					continue
-				}
-				if v == rootKey && uint32(r) >= rootRow {
-					continue
-				}
-				h[0] = topKFastFlt{key: v, row: uint32(r)}
-				siftDownFastFltAsc(h, 0)
-				rootKey = h[0].key
-				rootRow = h[0].row
-			}
+		if desc {
+			h = scanFastNoNullDesc(h, vals, start, end, k)
+		} else {
+			h = scanFastNoNullAsc(h, vals, start, end, k)
 		}
 	}
-	tc.fastFltHeap = h
-	out := resizeFileProjection(tc.winners, len(h))
-	for i := len(h) - 1; i >= 0; i-- {
-		out[i] = h[0].row
-		last := len(h) - 1
-		h[0] = h[last]
-		h = h[:last]
-		if len(h) > 1 {
-			siftDownFastFltAsc(h, 0)
-		}
-	}
-	tc.winners = out
-	return out, stats
+	tc.fastFltHeap, tc.winners = drainFastTopK(h, tc.winners, desc)
+	return tc.winners, stats
 }
 
-// DESC top-K keeps a min-heap (worst = smallest key, or largest rowID on tie).
-func siftUpFastIntDesc(h []topKFastInt, i int) {
+// DESC keeps a min-heap (worst = smallest key, or largest rowID on tie).
+func siftUpFastDesc[T cmp.Ordered](h []topKFastItem[T], i int) {
 	item := h[i]
 	for i > 0 {
 		p := (i - 1) >> 1
@@ -542,7 +436,7 @@ func siftUpFastIntDesc(h []topKFastInt, i int) {
 	h[i] = item
 }
 
-func siftDownFastIntDesc(h []topKFastInt, i int) {
+func siftDownFastDesc[T cmp.Ordered](h []topKFastItem[T], i int) {
 	n, item := len(h), h[i]
 	for {
 		l := (i << 1) + 1
@@ -564,8 +458,8 @@ func siftDownFastIntDesc(h []topKFastInt, i int) {
 	h[i] = item
 }
 
-// ASC top-K keeps a max-heap (worst = largest key, or largest rowID on tie).
-func siftUpFastIntAsc(h []topKFastInt, i int) {
+// ASC keeps a max-heap (worst = largest key, or largest rowID on tie).
+func siftUpFastAsc[T cmp.Ordered](h []topKFastItem[T], i int) {
 	item := h[i]
 	for i > 0 {
 		p := (i - 1) >> 1
@@ -578,7 +472,7 @@ func siftUpFastIntAsc(h []topKFastInt, i int) {
 	h[i] = item
 }
 
-func siftDownFastIntAsc(h []topKFastInt, i int) {
+func siftDownFastAsc[T cmp.Ordered](h []topKFastItem[T], i int) {
 	n, item := len(h), h[i]
 	for {
 		l := (i << 1) + 1
@@ -600,89 +494,22 @@ func siftDownFastIntAsc(h []topKFastInt, i int) {
 	h[i] = item
 }
 
-func siftUpFastFltDesc(h []topKFastFlt, i int) {
-	item := h[i]
-	for i > 0 {
-		p := (i - 1) >> 1
-		pv := h[p]
-		if item.key > pv.key || (item.key == pv.key && item.row < pv.row) {
-			break
-		}
-		h[i], i = pv, p
+func growBitmapWords(dst []uint64, words int) []uint64 {
+	if cap(dst) < words {
+		next := make([]uint64, words)
+		copy(next, dst)
+		return next
 	}
-	h[i] = item
-}
-
-func siftDownFastFltDesc(h []topKFastFlt, i int) {
-	n, item := len(h), h[i]
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		w, wv := l, h[l]
-		if r := l + 1; r < n {
-			rv := h[r]
-			if rv.key < wv.key || (rv.key == wv.key && rv.row > wv.row) {
-				w, wv = r, rv
-			}
-		}
-		if item.key < wv.key || (item.key == wv.key && item.row > wv.row) {
-			break
-		}
-		h[i], i = wv, w
-	}
-	h[i] = item
-}
-
-func siftUpFastFltAsc(h []topKFastFlt, i int) {
-	item := h[i]
-	for i > 0 {
-		p := (i - 1) >> 1
-		pv := h[p]
-		if item.key < pv.key || (item.key == pv.key && item.row < pv.row) {
-			break
-		}
-		h[i], i = pv, p
-	}
-	h[i] = item
-}
-
-func siftDownFastFltAsc(h []topKFastFlt, i int) {
-	n, item := len(h), h[i]
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		w, wv := l, h[l]
-		if r := l + 1; r < n {
-			rv := h[r]
-			if rv.key > wv.key || (rv.key == wv.key && rv.row > wv.row) {
-				w, wv = r, rv
-			}
-		}
-		if item.key > wv.key || (item.key == wv.key && item.row > wv.row) {
-			break
-		}
-		h[i], i = wv, w
-	}
-	h[i] = item
+	prev := len(dst)
+	dst = dst[:words]
+	clear(dst[prev:words])
+	return dst
 }
 
 func appendColumnarTopKCol(dst *columnarTopKCol, src *columnbatch.Column, n, rowBase int, arena *[]byte) bool {
 	if src.HasNulls() {
 		dst.hasNulls = true
-		words := colview.NullBitmapWords(rowBase + n)
-		if cap(dst.nulls) < words {
-			next := make([]uint64, words)
-			copy(next, dst.nulls)
-			dst.nulls = next
-		} else {
-			prev := len(dst.nulls)
-			dst.nulls = dst.nulls[:words]
-			clear(dst.nulls[prev:words])
-		}
+		dst.nulls = growBitmapWords(dst.nulls, colview.NullBitmapWords(rowBase+n))
 		for i := range n {
 			if src.IsNull(i) {
 				r := rowBase + i
@@ -696,16 +523,7 @@ func appendColumnarTopKCol(dst *columnarTopKCol, src *columnbatch.Column, n, row
 	case columnbatch.TypeFloat64:
 		dst.floats = append(dst.floats, src.F64[:n]...)
 	case columnbatch.TypeBool:
-		words := colview.NullBitmapWords(rowBase + n)
-		if cap(dst.bools) < words {
-			next := make([]uint64, words)
-			copy(next, dst.bools)
-			dst.bools = next
-		} else {
-			prev := len(dst.bools)
-			dst.bools = dst.bools[:words]
-			clear(dst.bools[prev:words])
-		}
+		dst.bools = growBitmapWords(dst.bools, colview.NullBitmapWords(rowBase+n))
 		for i := range n {
 			if !src.IsNull(i) && src.Bool(i) {
 				r := rowBase + i
@@ -734,15 +552,6 @@ func appendColumnarTopKCol(dst *columnarTopKCol, src *columnbatch.Column, n, row
 	return true
 }
 
-func hashColumnarBytesFNV(b []byte) uint64 {
-	var h uint64 = 14695981039346656037
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
-}
-
 func buildColumnarTextDictInto(
 	dict [][]byte,
 	codes []uint32,
@@ -753,11 +562,7 @@ func buildColumnarTextDictInto(
 	nulls []uint64,
 ) ([][]byte, []uint32, []uint32, bool) {
 	n := len(byteOff)
-	if cap(codes) < n {
-		codes = make([]uint32, n)
-	} else {
-		codes = codes[:n]
-	}
+	codes = resetSliceCap(codes, n)
 	dict = dict[:0]
 
 	const initialTable = 128
@@ -768,11 +573,8 @@ func buildColumnarTextDictInto(
 		for tableSize*2 <= prev {
 			tableSize *= 2
 		}
-		slots = slots[:tableSize]
-		clear(slots)
-	} else {
-		slots = make([]uint32, tableSize)
 	}
+	slots = resizeFileProjection(slots, tableSize)
 	mask := uint64(tableSize - 1)
 	hasNulls := len(nulls) > 0
 
@@ -783,7 +585,7 @@ func buildColumnarTextDictInto(
 		}
 		off := byteOff[r]
 		s := arena[off : off+byteLen[r]]
-		h := hashColumnarBytesFNV(s)
+		h := columnbatch.CanonicalHash64(s)
 		pos := h & mask
 		found := false
 		for {
@@ -809,15 +611,10 @@ func buildColumnarTextDictInto(
 			if tableSize > maxTable {
 				return dict[:0], codes[:0], slots, false
 			}
-			if cap(slots) >= tableSize {
-				slots = slots[:tableSize]
-				clear(slots)
-			} else {
-				slots = make([]uint32, tableSize)
-			}
+			slots = resizeFileProjection(slots, tableSize)
 			mask = uint64(tableSize - 1)
 			for i, existing := range dict {
-				p := hashColumnarBytesFNV(existing) & mask
+				p := columnbatch.CanonicalHash64(existing) & mask
 				for slots[p] != 0 {
 					p = (p + 1) & mask
 				}

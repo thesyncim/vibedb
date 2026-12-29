@@ -176,6 +176,13 @@ func canSkipBlock(sm storeio.WideBlockSkipView, preds []CompressedPredicate) (sk
 const sparseDecodeThreshold = 256
 const maxUnboundedOrderRows = 65536
 
+func stackOrAlloc[T any](buf []T, n int) []T {
+	if n <= len(buf) {
+		return buf[:n]
+	}
+	return make([]T, n)
+}
+
 // ScanCompressedFiltered executes a 4-stage zero-decompression scan over snap:
 //  1. Prune disjoint blocks via WSK1 min/max bounds & VTT1 Binary-Fuse3 filters
 //     (zero PageOverflow reads for skipped blocks).
@@ -194,12 +201,8 @@ func ScanCompressedFiltered(
 	if snap == nil {
 		return stats, durable.ErrClosed
 	}
-	ownScratch := false
 	if sc == nil {
 		sc = &CompressedExecScratch{}
-		ownScratch = true
-	}
-	if ownScratch {
 		defer sc.Release()
 	}
 
@@ -231,63 +234,55 @@ func ScanCompressedFiltered(
 		dst := sc.ensureDecodeBatch()
 
 		total := v.Rows()
-		if !hasSel {
-			for start := 0; start < total; start += columnbatch.MaxBatchRows {
-				chunkRows := min(columnbatch.MaxBatchRows, total-start)
-				if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, start, chunkRows, needCols); err != nil {
-					return err
-				}
-				sc.chunkSel = sc.chunkSel[:0]
-				if len(residual) == 0 {
-					for r := 0; r < chunkRows; r++ {
+		emitChunk := func(chunkStart, chunkRows int, selSlice []uint32) error {
+			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, needCols); err != nil {
+				return err
+			}
+			sc.chunkSel = sc.chunkSel[:0]
+			if selSlice == nil {
+				for r := 0; r < chunkRows; r++ {
+					if len(residual) == 0 || evalResidualRow(dst, r, needCols, residual) {
 						sc.chunkSel = append(sc.chunkSel, uint32(r))
 					}
-				} else {
-					for r := 0; r < chunkRows; r++ {
-						if evalResidualRow(dst, r, needCols, residual) {
-							sc.chunkSel = append(sc.chunkSel, uint32(r))
-						}
+				}
+			} else {
+				for _, sr := range selSlice {
+					localRow := int(sr) - chunkStart
+					if len(residual) == 0 || evalResidualRow(dst, localRow, needCols, residual) {
+						sc.chunkSel = append(sc.chunkSel, uint32(localRow))
 					}
 				}
-				if len(sc.chunkSel) == 0 {
-					continue
-				}
-				stats.RowsMatched += uint64(len(sc.chunkSel))
-				if fn != nil {
-					if err := fn(dst, sc.chunkSel); err != nil {
-						return err
-					}
+			}
+			if len(sc.chunkSel) == 0 {
+				return nil
+			}
+			stats.RowsMatched += uint64(len(sc.chunkSel))
+			if fn != nil {
+				return fn(dst, sc.chunkSel)
+			}
+			return nil
+		}
+
+		if !hasSel {
+			for start := 0; start < total; start += columnbatch.MaxBatchRows {
+				if err := emitChunk(start, min(columnbatch.MaxBatchRows, total-start), nil); err != nil {
+					return err
 				}
 			}
 			return nil
 		}
 
-		// Selected rows only: decode only chunks that contain at least one surviving row.
-		si := 0
-		for si < len(sel) {
+		for si := 0; si < len(sel); {
 			chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
 			chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, total)
-			chunkRows := chunkEnd - chunkStart
-			if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, chunkStart, chunkRows, needCols); err != nil {
+			endIdx := si
+			for endIdx < len(sel) && int(sel[endIdx]) < chunkEnd {
+				endIdx++
+			}
+			if err := emitChunk(chunkStart, chunkEnd-chunkStart, sel[si:endIdx]); err != nil {
 				return err
 			}
-			sc.chunkSel = sc.chunkSel[:0]
-			for si < len(sel) && int(sel[si]) < chunkEnd {
-				localRow := int(sel[si]) - chunkStart
-				if len(residual) == 0 || evalResidualRow(dst, localRow, needCols, residual) {
-					sc.chunkSel = append(sc.chunkSel, uint32(localRow))
-				}
-				si++
-			}
-			if len(sc.chunkSel) == 0 {
-				continue
-			}
-			stats.RowsMatched += uint64(len(sc.chunkSel))
-			if fn != nil {
-				if err := fn(dst, sc.chunkSel); err != nil {
-					return err
-				}
-			}
+			si = endIdx
 		}
 		return nil
 	})
@@ -360,12 +355,7 @@ func runWideWorkers(workers, total int, work func(wIdx, i int) error) error {
 		return nil
 	}
 	var errBuf [64]error
-	var perWorkerErr []error
-	if workers <= len(errBuf) {
-		perWorkerErr = errBuf[:workers]
-	} else {
-		perWorkerErr = make([]error, workers)
-	}
+	perWorkerErr := stackOrAlloc(errBuf[:], workers)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -425,12 +415,7 @@ func scanWideSnapshotsParallel(
 	}
 
 	var statsBuf [64]CompressedExecStats
-	var perWorkerStats []CompressedExecStats
-	if workers <= len(statsBuf) {
-		perWorkerStats = statsBuf[:workers]
-	} else {
-		perWorkerStats = make([]CompressedExecStats, workers)
-	}
+	perWorkerStats := stackOrAlloc(statsBuf[:], workers)
 	firstErr := runWideWorkers(workers, len(snaps), func(wIdx, i int) error {
 		st, err := runOne(wIdx, workerScratches[wIdx], snaps[i])
 		perWorkerStats[wIdx].add(st)
@@ -484,12 +469,7 @@ func scanWideBlocksParallel(
 	nBlocks := len(bRows)
 	effWorkers := min(workers, nBlocks, len(workerScratches))
 	var matchedBuf [64]uint64
-	var perWorkerMatched []uint64
-	if effWorkers <= len(matchedBuf) {
-		perWorkerMatched = matchedBuf[:effWorkers]
-	} else {
-		perWorkerMatched = make([]uint64, effWorkers)
-	}
+	perWorkerMatched := stackOrAlloc(matchedBuf[:], effWorkers)
 	firstErr := runWideWorkers(effWorkers, nBlocks, func(wIdx, bi int) error {
 		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
 		rows := bRows[bi]
@@ -512,6 +492,16 @@ func scanWideBlocksParallel(
 //  2. Zero-decompression WHERE evaluation via #2047 compressed operators.
 //  3. Zero-decompression COUNT(*) / compressed aggregation & GROUP BY.
 //  4. Late materialization of ONLY surviving chunks & projected columns.
+func countNonEmptySnaps(snaps []*durable.Snapshot) (totalRows uint64, nonEmpty int) {
+	for _, snap := range snaps {
+		if snap != nil && snap.Len() > 0 {
+			totalRows += snap.Len()
+			nonEmpty++
+		}
+	}
+	return totalRows, nonEmpty
+}
+
 func (p *plan) runMultiFileColumnarSourceInto(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -524,14 +514,7 @@ func (p *plan) runMultiFileColumnarSourceInto(
 	sc := e.file.ensureColumnar()
 	sc.compressedStats = CompressedExecStats{}
 
-	var totalRows uint64
-	nonEmpty := 0
-	for _, snap := range snaps {
-		if snap != nil && snap.Len() > 0 {
-			totalRows += snap.Len()
-			nonEmpty++
-		}
-	}
+	totalRows, nonEmpty := countNonEmptySnaps(snaps)
 	stats := ExecStats{Workers: n.workers, RowsTotal: totalRows}
 	if nonEmpty == 0 || totalRows == 0 {
 		return p.runEmptyColumnarResult(e, 0)

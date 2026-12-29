@@ -140,14 +140,18 @@ func (s *fileColumnarScratch) release() {
 	s.rowJSON = nil
 }
 
-func (s *fileColumnarScratch) ensureWorkers(n int) []fileColumnarWorker {
-	if cap(s.workers) < n {
-		old := s.workers
-		s.workers = make([]fileColumnarWorker, n)
-		copy(s.workers, old)
-	} else {
-		s.workers = s.workers[:n]
+func growKeepCap[T any](s []T, n int) []T {
+	if cap(s) < n {
+		old := s
+		s = make([]T, n)
+		copy(s, old)
+		return s
 	}
+	return s[:n]
+}
+
+func (s *fileColumnarScratch) ensureWorkers(n int) []fileColumnarWorker {
+	s.workers = growKeepCap(s.workers, n)
 	return s.workers
 }
 
@@ -571,13 +575,7 @@ func nextPow2AtMost(n, maxVal int) int {
 }
 
 func (s *fileColumnarScratch) ensureMergeParts(n int) []columnarGroupTable {
-	if cap(s.mergeParts) < n {
-		old := s.mergeParts
-		s.mergeParts = make([]columnarGroupTable, n)
-		copy(s.mergeParts, old)
-	} else {
-		s.mergeParts = s.mergeParts[:n]
-	}
+	s.mergeParts = growKeepCap(s.mergeParts, n)
 	return s.mergeParts
 }
 
@@ -628,7 +626,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 		if ci > 0 {
 			dst = append(dst, ',')
 		}
-		dst = appendJSONQuotedString(dst, col.Name)
+		dst = appendJSONString(dst, col.Name)
 		dst = append(dst, ':')
 		if col.IsNull(row) {
 			dst = append(dst, "null"...)
@@ -653,8 +651,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 		case columnbatch.TypeDecimal:
 			dst = appendScaledInt64(dst, col.I64[row], int(col.Scale))
 		case columnbatch.TypeBytes:
-			raw := col.Bytes(row)
-			dst = appendJSONQuotedBytes(dst, raw)
+			dst = appendJSONString(dst, byteview.String(col.Bytes(row)))
 		case columnbatch.TypeDynamic:
 			kind := columnbatch.DynamicKind(col.Kinds[row])
 			word := col.Words[row]
@@ -678,7 +675,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 				}
 			case columnbatch.DynBytes:
 				off, length := columnbatch.UnpackRef(word)
-				dst = appendJSONQuotedBytes(dst, col.Arena[off:off+length])
+				dst = appendJSONString(dst, byteview.String(col.Arena[off:off+length]))
 			case columnbatch.DynJSON:
 				off, length := columnbatch.UnpackRef(word)
 				raw := col.Arena[off : off+length]
@@ -695,40 +692,5 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 		}
 	}
 	dst = append(dst, '}')
-	return dst
-}
-
-func appendJSONQuotedString(dst []byte, s string) []byte {
-	return appendJSONQuotedBytes(dst, byteview.Bytes(s))
-}
-
-func appendJSONQuotedBytes(dst []byte, raw []byte) []byte {
-	dst = append(dst, '"')
-	for _, c := range raw {
-		switch c {
-		case '"':
-			dst = append(dst, '\\', '"')
-		case '\\':
-			dst = append(dst, '\\', '\\')
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			if c < 0x20 {
-				const hex = "0123456789abcdef"
-				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			} else {
-				dst = append(dst, c)
-			}
-		}
-	}
-	dst = append(dst, '"')
 	return dst
 }

@@ -284,6 +284,26 @@ func buildColumnarAggOps(dst []columnarAggOp, planCols []planColumn, valToBatch,
 	return dst, true
 }
 
+func (g *columnarGroupTable) findInt64(v int64) int {
+	if len(g.buckets) == 0 {
+		return -1
+	}
+	h := columnbatch.MixHash64(0, uint64(v))
+	mask := uint64(len(g.buckets) - 1)
+	slot := h & mask
+	for {
+		idx := g.buckets[slot]
+		if idx == 0 {
+			return -1
+		}
+		e := &g.entries[idx-1]
+		if e.hash == h && !g.keys[e.keyStart].isNull && g.keys[e.keyStart].i64 == v {
+			return int(idx - 1)
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColType, scale int8, planCols []planColumn) int {
 	h := columnbatch.MixHash64(0, uint64(v))
 	slot, existing := g.probeBucket(h, func(e *columnarGroupEntry) bool {
