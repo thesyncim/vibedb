@@ -15,12 +15,6 @@ type PrimaryValueGraphStreamBuilder struct {
 	planner *PrimaryValueLeafWindowPlanner
 }
 
-func NewPrimaryValueGraphStreamBuilder(
-	sink PrimaryGraphBuildSink, summaries []vibejson.CompiledPointer,
-) (*PrimaryValueGraphStreamBuilder, error) {
-	return NewPrimaryValueGraphStreamBuilderOptions(sink, summaries, false)
-}
-
 // NewPrimaryValueGraphStreamBuilderOptions preserves the table's opaque
 // value contract while retaining the same bounded streaming graph build.
 func NewPrimaryValueGraphStreamBuilderOptions(

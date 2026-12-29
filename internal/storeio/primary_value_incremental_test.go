@@ -56,7 +56,7 @@ func TestPlanFillsLeaf(t *testing.T) {
 	for _, kind := range []string{"regular", "text", "jumps", "shapes", "turns"} {
 		for _, extent := range []int{8 << 10, CommonPrimaryLeafMaxExtentBytes} {
 			records := leafPrefixRecords(kind, CompactPrimaryStripeMaxRows)
-			planner, err := NewPrimaryValueLeafWindowPlanner(nil)
+			planner, err := NewPrimaryValueLeafWindowPlannerOptions(nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -132,7 +132,7 @@ func TestLeafPrefixSearchMeasuresFew(t *testing.T) {
 // nothing on the caller's reusable planner.
 func TestPlanUnplacedZeroAlloc(t *testing.T) {
 	records := leafPrefixRecords("regular", CompactPrimaryStripeMaxRows)
-	planner, err := NewPrimaryValueLeafWindowPlanner(nil)
+	planner, err := NewPrimaryValueLeafWindowPlannerOptions(nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

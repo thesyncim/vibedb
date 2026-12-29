@@ -65,35 +65,6 @@ func TestSOTADeviceMmapPostingZeroAllocs(t *testing.T) {
 		t.Fatalf("OpenPostingPage+Lookup+Iter allocs = %.1f, want 0", allocs)
 	}
 
-	// sealedSectionSeen handles <= 32 unique IDs with zero heap allocations
-	// and falls back seamlessly beyond 32 IDs.
-	var seen sealedSectionSeen
-	if allocs := testing.AllocsPerRun(200, func() {
-		seen = sealedSectionSeen{}
-		for id := uint32(1); id <= 32; id++ {
-			if !seen.add(id) {
-				panic("unexpected dup")
-			}
-		}
-		if seen.add(17) {
-			panic("missed dup")
-		}
-		if seen.m != nil {
-			panic("unexpected map fallback")
-		}
-	}); allocs != 0 {
-		t.Fatalf("sealedSectionSeen(32) allocs = %.1f, want 0", allocs)
-	}
-	var grown sealedSectionSeen
-	for id := uint32(1); id <= 64; id++ {
-		if !grown.add(id) {
-			t.Fatalf("unexpected dup %d", id)
-		}
-	}
-	if grown.add(1) || grown.add(32) || grown.add(64) {
-		t.Fatal("missed duplicate after map fallback")
-	}
-
 	// rootVectorIdentityCommitment allocates nothing.
 	members := make([]RootVectorMember, 4)
 	for i := range members {

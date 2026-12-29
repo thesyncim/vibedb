@@ -20,7 +20,7 @@ func TestPrimaryValueGraphStreamStagesMixedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	builder, err := NewPrimaryValueGraphStreamBuilder(sink, nil)
+	builder, err := NewPrimaryValueGraphStreamBuilderOptions(sink, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

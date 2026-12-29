@@ -64,43 +64,6 @@ type PrimaryExactInventoryView struct {
 	count   uint32
 }
 
-func EncodePrimaryExactInventoryPage(dst []byte, storeID [16]byte, generation, logicalID uint64, next PageRef, refs []PageRef) ([]byte, error) {
-	payloadBytes := primaryExactInventoryHeaderBytes + len(refs)*primaryExactInventoryEntryBytes
-	if len(refs) == 0 || payloadBytes > len(dst)-PageHeaderSize-PageTrailerSize || next != (PageRef{}) && next.Kind != PagePrimaryExactInventory {
-		return nil, fmt.Errorf("%w: exact inventory size", ErrInvalidWrite)
-	}
-	var previousEnd uint64
-	for i, ref := range refs {
-		if ref.Kind != PagePrimaryExactPack || i != 0 && ref.Offset < previousEnd || uint64(ref.Length) > ^uint64(0)-ref.Offset {
-			return nil, fmt.Errorf("%w: exact inventory order", ErrInvalidWrite)
-		}
-		previousEnd = ref.Offset + uint64(ref.Length)
-	}
-	payload, err := InitPage(dst, PageHeader{StoreID: storeID, Generation: generation, LogicalID: logicalID, PageSize: uint32(len(dst)), PayloadLength: uint32(payloadBytes), Kind: PagePrimaryExactInventory})
-	if err != nil {
-		return nil, err
-	}
-	binary.LittleEndian.PutUint32(payload[0:], primaryExactVersion)
-	binary.LittleEndian.PutUint32(payload[4:], uint32(len(refs)))
-	encodePageRef(payload[8:8+PageRefSize], next)
-	clear(payload[8+PageRefSize : primaryExactInventoryHeaderBytes])
-	for i, ref := range refs {
-		encodePageRef(payload[primaryExactInventoryHeaderBytes+i*PageRefSize:], ref)
-	}
-	if _, err := sealInitializedPage(dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
-}
-
-func OpenPrimaryExactInventoryPage(src []byte, expected PageRef, bounds PrimaryExactIndexBounds) (PrimaryExactInventoryView, error) {
-	header, payload, err := openPrimaryExactPage(src, expected, PagePrimaryExactInventory, bounds, "inventory")
-	if err != nil {
-		return PrimaryExactInventoryView{}, err
-	}
-	return openPrimaryExactInventoryPagePayload(header, payload, expected, bounds)
-}
-
 // ValidatePrimaryExactInventoryPageLoaded validates an already CRC-verified
 // exact inventory payload during PageCache admission.
 func ValidatePrimaryExactInventoryPageLoaded(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds) error {

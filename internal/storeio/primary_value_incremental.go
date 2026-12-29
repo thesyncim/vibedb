@@ -14,12 +14,6 @@ type PrimaryValueLeafWindowPlanner struct {
 	builder *UnifiedPrimaryLeafBuilder
 }
 
-func NewPrimaryValueLeafWindowPlanner(
-	summaries []vibejson.CompiledPointer,
-) (*PrimaryValueLeafWindowPlanner, error) {
-	return NewPrimaryValueLeafWindowPlannerOptions(summaries, false)
-}
-
 // PlannerOver plans with a builder that the caller owns and keeps.
 func PlannerOver(builder *UnifiedPrimaryLeafBuilder) PrimaryValueLeafWindowPlanner {
 	return PrimaryValueLeafWindowPlanner{builder: builder}

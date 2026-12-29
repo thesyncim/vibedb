@@ -212,8 +212,8 @@ Any other flag bit, or non-zero reserved bytes, fails decoding with
 | 4 | `RecoveryRecordKindConditionalBatch` | Top-level | 32 B `RecoveryConditionalHeader` + framed entries (only kinds 1, 2, 6 allowed) |
 | 5 | `RecoveryRecordKindDeltaBatch` | Top-level | `entryCount` framed entries spanning consecutive generations ending at `generation` |
 | 6 | `RecoveryRecordKindStampedPut` | Batch entry only | Value prefixed by 12 B `RowStamp` (`i64 Wall`, `i32 Logical` LE; nonzero, non-negative) + non-empty row |
-| 7 | `RecoveryRecordKindCompressedBatch` | Wire only -> kind 3 | `VJW1` front-coded LZ4 body ([Section 2.3](#23-vjw1-compressed-batch-body)) |
-| 8 | `RecoveryRecordKindCompressedDeltaBatch` | Wire only -> kind 5 | `VJW1` front-coded LZ4 body ([Section 2.3](#23-vjw1-compressed-batch-body)) |
+| 7 | `recoveryRecordKindCompressedBatch` | Wire only -> kind 3 | `VJW1` front-coded LZ4 body ([Section 2.3](#23-vjw1-compressed-batch-body)) |
+| 8 | `recoveryRecordKindCompressedDeltaBatch` | Wire only -> kind 5 | `VJW1` front-coded LZ4 body ([Section 2.3](#23-vjw1-compressed-batch-body)) |
 | 9 | `RecoveryRecordKindFieldDelta` | Top-level or batch entry | `[op:1B][zigzag uvarint operand][fieldKeyLen:1B][fieldKey]` (`op`: `0=AddInt64`, `1=SetInt64`; `fieldKey` is `"col":`, 3..255 B) |
 
 Batch entry header (`RecoveryBatchEntryHeaderSize = 12` bytes, LE):
@@ -231,14 +231,14 @@ One unrecycled journal window is strictly homogeneous: either **atomic** (kinds
 ## 2.3 `VJW1` compressed batch body
 
 Authoritative sources:
-[`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go),
-[`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go).
+[`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go)
+(shared wire primitives in `github.com/thesyncim/vibecodec/vjw1`).
 
 `VJW1` compresses batch bodies inside the standard `VRED` wire envelope (wire
 kinds `7` and `8`). Decoding maps kind `7` back to logical
 `RecoveryRecordKindBatch` (`3`) and kind `8` back to
 `RecoveryRecordKindDeltaBatch` (`5`), so replay callers see identical semantics.
-The shared Castagnoli helper `vjwChecksum` delegates to `PageChecksum`.
+The shared Castagnoli helper `vjw1.Checksum` delegates to `PageChecksum`.
 
 ### `VJW1` header (`16` bytes, little-endian)
 
@@ -255,7 +255,7 @@ The shared Castagnoli helper `vjwChecksum` delegates to `PageChecksum`.
 Each of `entryCount` entries encodes:
 
 1. `entryKind`: `u8` (validated against the logical batch kind's allowed subset).
-2. `shared`: unsigned LEB128 varint (prefix bytes shared with the previous key, computed via 8-byte-strided `vjwCommonPrefix`; must be `0` for entry 0).
+2. `shared`: unsigned LEB128 varint (prefix bytes shared with the previous key, computed via 8-byte-strided `vjw1.CommonPrefix`; must be `0` for entry 0).
 3. `suffixLen`: unsigned LEB128 varint.
 4. `valueLen`: unsigned LEB128 varint.
 5. `suffix`: `suffixLen` bytes (if `shared == 0`, key aliases `rawBuf` directly with zero arena usage).
@@ -263,8 +263,8 @@ Each of `entryCount` entries encodes:
 
 ### Compression admission rules and cache bounds
 
-`encodeVJWBatchBody` and the zero-copy direct encoder
-`encodeVJWBatchRecordInto` emit a `VJW1` record **only** when all hold:
+The zero-copy direct encoder `encodeVJWBatchRecordInto` emits a `VJW1` record
+**only** when all hold:
 
 - `len(entries) >= vjwBatchMinCompressEntries` (`1`),
 - `uncompressedPadded > int(sectorSize)`,
@@ -273,9 +273,8 @@ Each of `entryCount` entries encodes:
 - `lz4.Compressor.CompressBlock` produces `0 < n < rawLen`, and
 - the sector-padded compressed record is strictly smaller than `uncompressedPadded`.
 
-Pooled `*lz4.Compressor` instances are held in a fixed 4-slot atomic array
-(`vjwCompressorCacheCap = 4`) rather than a `sync.Pool`, bounding retained
-memory across GC cycles; `DrainVJWCompressorCache` clears them explicitly.
+The `*lz4.Compressor` instance is lazily owned by `RecoveryJournal` so retained
+memory stays bounded across GC cycles.
 
 ### Fail-closed validation
 
@@ -770,8 +769,8 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 
 | Component | Repository path | Primary symbols |
 | --- | --- | --- |
-| `VJW1` shared primitives | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go) | `vjwBatchMagic`, `vjwChecksum`, `vjwCommonPrefix` |
-| `VJW1` batch codec | [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) | `encodeVJWBatchBody`, `encodeVJWBatchRecordInto`, `decodeRecoveryCompressedBatchRecord`, `DrainVJWCompressorCache` |
+| `VJW1` shared primitives | `github.com/thesyncim/vibecodec/vjw1` | `BatchMagic`, `Checksum`, `CommonPrefix` |
+| `VJW1` batch codec | [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) | `encodeVJWBatchRecordInto`, `decodeRecoveryCompressedBatchRecord` |
 | Recovery journal header & `VRED` | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) | `EncodeRecoveryJournalHeader`, `DecodeRecoveryJournalHeader`, `EncodeRecoveryRecord`, `DecodeRecoveryRecord`, `AppendRecoveryFieldDeltaValue` |
 | Recovery journal lifecycle & scan | [`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go), [`internal/storeio/recovery_journal_replay.go`](../../internal/storeio/recovery_journal_replay.go), [`internal/storeio/recovery_journal_sync.go`](../../internal/storeio/recovery_journal_sync.go) | `CreateRecoveryJournal`, `RecoveryJournal.Replay`, `RecoveryJournal.GrowCapacity`, `RecoveryJournal.ShrinkCapacity`, `RecoveryJournal.Recycle`, `RecoveryJournal.RecycleResolved`, `RecoveryJournal.RecycleCertifiedPrefix` |
 | Batch & conditional records | [`internal/storeio/recovery_journal_batch.go`](../../internal/storeio/recovery_journal_batch.go), [`internal/storeio/recovery_journal_conditional.go`](../../internal/storeio/recovery_journal_conditional.go) | `RecoveryBatchPlan`, `RecoveryConditionalHeader` |
