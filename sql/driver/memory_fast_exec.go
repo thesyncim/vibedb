@@ -46,85 +46,6 @@ type packedProgKey struct {
 	ops    [exprjit.MaxCols]uint8
 }
 
-func compressedPinnedBudgetOK(prog *exprjit.Program, distinctWidths int) bool {
-	// Matches vibeexpr v0.4.0 tryPlanARM64CompressedNEON(..., pinWidths=true)
-	// caller-saved 24-NEON-register budget conservatively.
-	pinned := 5 + 3*distinctWidths
-	switch prog.Sink {
-	case exprjit.SinkCount:
-		pinned++
-	case exprjit.SinkSumI64:
-		pinned += 2
-	case exprjit.SinkMinMaxSumCount:
-		pinned += 4
-	}
-	consts, nonConsts := 0, 0
-	for _, n := range prog.Nodes {
-		switch n.Op {
-		case exprjit.OpConstI64, exprjit.OpParamI64:
-			consts++
-		case exprjit.OpInBitset64:
-			if n.Mask != 0 {
-				pinned++
-				if n.Imm != 0 {
-					pinned++
-				}
-			}
-			nonConsts++
-		default:
-			nonConsts++
-		}
-	}
-	return pinned+consts+2*nonConsts <= 24
-}
-
-func widthBit(w uint8) uint8 {
-	switch w {
-	case 2:
-		return 1
-	case 4:
-		return 2
-	case 8:
-		return 4
-	case 16:
-		return 8
-	case 32:
-		return 16
-	default:
-		return 0
-	}
-}
-
-func fitsCompressedPinnedAllPages(prog *exprjit.Program, d *memoryColumns, colIndices []int, used [exprjit.MaxCols]bool, numPages int) bool {
-	// Matches vibeexpr v0.4.0 tryPlanARM64CompressedNEON(..., pinWidths=true)
-	// caller-saved 24-NEON-register budget conservatively to avoid the
-	// upstream pinWidths=false codegen bug on multi-width programs.
-	var seen uint8
-	nWidths := 0
-	for pIdx := range numPages {
-		var pSeen uint8
-		pn := 0
-		for c := range prog.NumCols {
-			if !used[c] {
-				continue
-			}
-			b := widthBit(d.fields[colIndices[c]].pages[pIdx].width)
-			if pSeen&b == 0 {
-				pSeen |= b
-				pn++
-			}
-			if seen&b == 0 {
-				seen |= b
-				nWidths++
-			}
-		}
-		if !compressedPinnedBudgetOK(prog, pn) {
-			return false
-		}
-	}
-	return nWidths <= 1 || compressedPinnedBudgetOK(prog, nWidths)
-}
-
 func isZeroDecompWidth(w uint8) bool {
 	return w == 2 || w == 4 || w == 8 || w == 16 || w == 32
 }
@@ -280,10 +201,6 @@ func (e *MemoryFastExecutor) tryEvalZeroDecomp(
 		rowOff += take
 	}
 	if rowOff != m.count {
-		return false, nil
-	}
-
-	if !fitsCompressedPinnedAllPages(prog, d, colIndices, used, len(refField.pages)) {
 		return false, nil
 	}
 

@@ -96,6 +96,7 @@ type MergedPartialAgg struct {
 // Not safe for concurrent use without external synchronization.
 type ShardExprJITExecutor struct {
 	cache     *exprjit.CodeCache
+	instant   *exprjit.InstantJITExecutor
 	lastFP    uint64
 	lastCP    *exprjit.CompiledProgram
 	hasCP     bool
@@ -119,15 +120,21 @@ type ShardExprJITExecutor struct {
 	uctScratch codec.UnifiedTableScratch
 }
 
-// NewShardExprJITExecutor constructs an executor with a bounded code cache,
-// a memlife.Pool-backed off-heap hash table (capacity 4,096 slots), and
-// preallocated encoding scratch slices.
+// NewShardExprJITExecutor constructs an executor backed by a bounded W^X
+// CodeCache and always-on call-#1 InstantJITExecutor, a memlife.Pool-backed
+// off-heap hash table (capacity 4,096 slots), and preallocated encoding scratch.
 func NewShardExprJITExecutor(codeCacheBytes int) *ShardExprJITExecutor {
 	if codeCacheBytes <= 0 {
 		codeCacheBytes = exprjit.DefaultCodeCacheBytes
 	}
+	cache := exprjit.NewCodeCache(codeCacheBytes)
+	instant, err := exprjit.NewInstantJITExecutor(cache)
+	if err != nil {
+		instant = nil
+	}
 	return &ShardExprJITExecutor{
-		cache:      exprjit.NewCodeCache(codeCacheBytes),
+		cache:      cache,
+		instant:    instant,
 		htPool:     defaultPushdownHTPool,
 		gKeys:      make([]int64, 0, defaultPushdownHashCap),
 		gSums:      make([]int64, 0, defaultPushdownHashCap),
@@ -135,8 +142,17 @@ func NewShardExprJITExecutor(codeCacheBytes int) *ShardExprJITExecutor {
 	}
 }
 
+// Stats returns lock-free Tier 0 / Tier 1 / Tier 2 counters for the underlying
+// InstantJITExecutor.
+func (e *ShardExprJITExecutor) Stats() exprjit.InstantJITStats {
+	if e == nil || e.instant == nil {
+		return exprjit.InstantJITStats{}
+	}
+	return e.instant.Stats()
+}
+
 // Close releases cached native code handles, returns or releases any off-heap
-// hash table, and closes the CodeCache.
+// hash table, and closes the InstantJITExecutor and CodeCache.
 func (e *ShardExprJITExecutor) Close() error {
 	if e == nil {
 		return nil
@@ -157,10 +173,18 @@ func (e *ShardExprJITExecutor) Close() error {
 		e.lastFP = 0
 		e.lastProg = exprjit.Program{}
 	}
-	if e.cache != nil {
-		return e.cache.Close()
+	var firstErr error
+	if e.instant != nil {
+		if err := e.instant.Close(); err != nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if e.cache != nil {
+		if err := e.cache.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (e *ShardExprJITExecutor) acquireHashTable() *exprjit.OffHeapHashTable {
@@ -277,24 +301,6 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 		return dst[:0], PartialAggStats{}, ErrPartialAggUnsupported
 	}
 
-	if !e.hasCP || e.lastFP != vp.FP || !e.lastProg.Equal(&vp.Program) {
-		cp, err := e.cache.Compile(&vp.Program)
-		if err != nil {
-			return dst[:0], PartialAggStats{}, err
-		}
-		if e.lastCP != nil {
-			e.lastCP.Release()
-		}
-		e.lastCP = cp
-		e.lastFP = vp.FP
-		e.lastProg = vp.Program
-		n := copy(e.lastNodes[:], vp.Program.Nodes)
-		e.lastProg.Nodes = e.lastNodes[:n]
-		a := copy(e.lastAggs[:], vp.Program.Aggs)
-		e.lastProg.Aggs = e.lastAggs[:a]
-		e.hasCP = true
-	}
-
 	e.in.RowCount = view.RowCount
 	e.in.RowBase = 0
 	e.in.Cols = view.Cols
@@ -321,11 +327,49 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	}
 
 	var res exprjit.EvalResult
-	if err := e.lastCP.Eval(&e.in, &res); err != nil {
-		if ht != nil {
-			e.releaseHashScratch(ht, &res, true)
+	var usedNative bool
+	if e.instant != nil {
+		tier, err := e.instant.EvalWithTier(&vp.Program, &e.in, &res)
+		if err != nil {
+			if ht != nil {
+				e.releaseHashScratch(ht, &res, true)
+			}
+			return dst[:0], PartialAggStats{}, err
 		}
-		return dst[:0], PartialAggStats{}, err
+		e.lastFP = vp.FP
+		if tier == exprjit.InstantTierStencil && e.instant.StencilBank() != nil {
+			usedNative = e.instant.StencilBank().NativeCount() > 0
+		} else {
+			usedNative = exprjit.NativeJITSupported()
+		}
+	} else {
+		if !e.hasCP || e.lastFP != vp.FP || !e.lastProg.Equal(&vp.Program) {
+			cp, err := e.cache.Compile(&vp.Program)
+			if err != nil {
+				if ht != nil {
+					e.releaseHashScratch(ht, &res, true)
+				}
+				return dst[:0], PartialAggStats{}, err
+			}
+			if e.lastCP != nil {
+				e.lastCP.Release()
+			}
+			e.lastCP = cp
+			e.lastFP = vp.FP
+			e.lastProg = vp.Program
+			n := copy(e.lastNodes[:], vp.Program.Nodes)
+			e.lastProg.Nodes = e.lastNodes[:n]
+			a := copy(e.lastAggs[:], vp.Program.Aggs)
+			e.lastProg.Aggs = e.lastAggs[:a]
+			e.hasCP = true
+		}
+		if err := e.lastCP.Eval(&e.in, &res); err != nil {
+			if ht != nil {
+				e.releaseHashScratch(ht, &res, true)
+			}
+			return dst[:0], PartialAggStats{}, err
+		}
+		usedNative = e.lastCP.IsNative()
 	}
 	if res.HashOverflow {
 		if ht != nil {
@@ -336,7 +380,7 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 
 	stats := PartialAggStats{
 		Sink:       sink,
-		UsedNative: e.lastCP.IsNative(),
+		UsedNative: usedNative,
 		IRBytes:    len(irFrame),
 	}
 

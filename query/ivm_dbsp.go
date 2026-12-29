@@ -881,21 +881,107 @@ func (g *DBSPGroupAgg) Len() int {
 	return len(g.groups)
 }
 
+const (
+	dbspScratchMaxTouched = 1 << 16
+	dbspStateMaxHeapCap   = 4096
+)
+
+// DBSPApplyScratch holds reusable scratch state for zero-alloc DBSPGroupAgg
+// delta application via ApplyDeltaInto. Safe to reuse sequentially across calls;
+// pass nil to borrow automatically from the internal memlife.Pool.
+type DBSPApplyScratch struct {
+	touched map[int64]struct{}
+}
+
+func (sc *DBSPApplyScratch) reset() bool {
+	if sc == nil || len(sc.touched) > dbspScratchMaxTouched {
+		if sc != nil {
+			sc.touched = nil
+		}
+		return false
+	}
+	clear(sc.touched)
+	return true
+}
+
+func (s *zGroupState) reset() bool {
+	if s == nil {
+		return false
+	}
+	s.rowWeight = 0
+	s.countVal = 0
+	s.sum = 0
+	if len(s.valCounts) > dbspScratchMaxTouched || cap(s.minHeap) > dbspStateMaxHeapCap || cap(s.maxHeap) > dbspStateMaxHeapCap {
+		s.valCounts = nil
+		s.minHeap = nil
+		s.maxHeap = nil
+		return false
+	}
+	clear(s.valCounts)
+	s.minHeap = s.minHeap[:0]
+	s.maxHeap = s.maxHeap[:0]
+	return true
+}
+
+var (
+	dbspApplyScratchPool = memlife.NewPool(
+		func() *DBSPApplyScratch {
+			return &DBSPApplyScratch{touched: make(map[int64]struct{}, 64)}
+		},
+		(*DBSPApplyScratch).reset,
+	)
+	dbspGroupStatePool = memlife.NewPool(
+		func() *zGroupState { return &zGroupState{} },
+		(*zGroupState).reset,
+	)
+)
+
 // Apply updates aggregate state with all entries in delta and returns the number
-// of distinct group keys touched.
+// of distinct group keys touched. Backed by pooled scratch for 0 B/op, 0 allocs/op
+// on warm steady-state delta cycles.
 func (g *DBSPGroupAgg) Apply(delta *ZSet) int {
-	if delta == nil || delta.Len() == 0 {
+	return g.ApplyDeltaInto(delta, nil)
+}
+
+// ApplyDeltaInto updates aggregate state with all entries in delta using
+// scratch (or a pooled DBSPApplyScratch when scratch is nil) and returns the
+// number of distinct group keys touched. Warm steady-state calls allocate
+// 0 B/op and 0 allocs/op while preserving exact Z-Set semantics.
+func (g *DBSPGroupAgg) ApplyDeltaInto(delta *ZSet, scratch *DBSPApplyScratch) int {
+	if g == nil || delta == nil || delta.count == 0 {
 		return 0
 	}
-	touched := make(map[int64]struct{}, min(delta.Len(), 64))
-	delta.Range(func(row ZRow, w int64) bool {
-		if w == 0 {
-			return true
+	if g.groups == nil {
+		g.groups = make(map[int64]*zGroupState)
+	}
+	pooled := false
+	sc := scratch
+	if sc == nil {
+		sc = dbspApplyScratchPool.Get()
+		pooled = true
+	}
+	if sc.touched == nil {
+		sc.touched = make(map[int64]struct{}, min(delta.count, 64))
+	} else {
+		clear(sc.touched)
+	}
+	touched := sc.touched
+	buf := delta.buf
+	slots := delta.slots
+	for i := range slots {
+		off := i << zSlotShift
+		if buf[off+zSlotStateOff] == zSlotEmpty {
+			continue
 		}
+		w := readZWeight(buf, off)
+		if w == 0 {
+			continue
+		}
+		row := readZRow(buf, off)
 		touched[row.Key] = struct{}{}
 		st := g.groups[row.Key]
 		if st == nil {
-			st = &zGroupState{}
+			st = dbspGroupStatePool.Get()
 			g.groups[row.Key] = st
 		}
 		st.rowWeight += w
@@ -920,10 +1006,16 @@ func (g *DBSPGroupAgg) Apply(delta *ZSet) int {
 		}
 		if st.rowWeight == 0 && len(st.valCounts) == 0 {
 			delete(g.groups, row.Key)
+			dbspGroupStatePool.Put(st)
 		}
-		return true
-	})
-	return len(touched)
+	}
+	n := len(touched)
+	if pooled {
+		dbspApplyScratchPool.Put(sc)
+	} else {
+		clear(touched)
+	}
+	return n
 }
 
 // Get returns the current exact aggregate result for key.

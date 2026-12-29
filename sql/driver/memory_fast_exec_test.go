@@ -361,6 +361,41 @@ func TestMemoryFastExecZeroDecompOps(t *testing.T) {
 		t.Fatalf("OpColRefZigZagW warm allocs/run = %v, want 0", a)
 	}
 
+	// 1c. 11-node multi-width ZigZagW program (val > 100 AND grp BETWEEN 10 AND 50,
+	// value val*3 + grp, SinkMinMaxSumCount) runs directly over packed columns
+	// without fitsCompressedPinnedAllPages workaround, zero []int64 decode buffers,
+	// and 0 B/op, 0 allocs/op warm.
+	valW := tbl.rows.columns.fields[valCol].pages[0].width
+	grpW := tbl.rows.columns.fields[grpCol].pages[0].width
+	if valW == grpW {
+		t.Fatalf("expected multi-width packed columns (val=%d, grp=%d)", valW, grpW)
+	}
+	multiProg := makeFilterAggProgram()
+	if len(multiProg.Nodes) != 11 {
+		t.Fatalf("expected 11-node program, got %d", len(multiProg.Nodes))
+	}
+	multiExec := NewMemoryFastExecutor(exprjit.DefaultCodeCacheBytes)
+	t.Cleanup(func() { _ = multiExec.Close() })
+	var gotMulti exprjit.EvalResult
+	if err := multiExec.EvalExpr(tbl, []int{valCol, grpCol}, [exprjit.MaxCols][]uint64{}, multiProg, &gotMulti); err != nil {
+		t.Fatalf("multi-width ZigZagW EvalExpr: %v", err)
+	}
+	wantMulti := refFilterAggRowByRow(tbl, valCol, grpCol, nil, nil)
+	if gotMulti != wantMulti {
+		t.Fatalf("multi-width ZigZagW mismatch: got=%+v want=%+v", gotMulti, wantMulti)
+	}
+	if multiExec.cols[0] != nil || multiExec.cols[1] != nil {
+		t.Fatalf("expected zero unpacked []int64 decode buffers after multi-width ZigZagW EvalExpr")
+	}
+	if a := testing.AllocsPerRun(10, func() {
+		var r exprjit.EvalResult
+		if err := multiExec.EvalExpr(tbl, []int{valCol, grpCol}, [exprjit.MaxCols][]uint64{}, multiProg, &r); err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("multi-width ZigZagW warm allocs/run = %v, want 0", a)
+	}
+
 	// 2. OpColRefFOR direct packed execution via EvalPacked (width=8 and width=16).
 	const forRows = 4096
 	forBase8 := int64(1000)

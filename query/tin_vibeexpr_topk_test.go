@@ -8,6 +8,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/thesyncim/vibedb-ext/alloctest"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibetin/tin"
 )
@@ -374,6 +375,20 @@ func TestTinVibeExprRankHitsParity(t *testing.T) {
 			want = want[:k]
 			assertScoredEqual(t, fmt.Sprintf("rankHits desc=%v k=%d", desc, k), got, want, true)
 		}
+	}
+
+	// Warm zero-alloc gate for pooled DynamicTopKExecutor.
+	buf := make([]tin.Scored, len(base))
+	copy(buf, base)
+	_ = rankTinTopKHits(buf, false, 10)
+	if a := alloctest.PerRun(50, func() {
+		copy(buf, base)
+		got := rankTinTopKHits(buf, false, 10)
+		if len(got) != 10 {
+			panic("short top-k output")
+		}
+	}); a != 0 {
+		t.Fatalf("rankTinTopKHits warm allocs = %v, want 0", a)
 	}
 }
 

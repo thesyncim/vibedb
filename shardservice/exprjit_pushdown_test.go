@@ -213,6 +213,34 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("MergePartialAggInto warm allocs: got %.2f, want 0", a)
 	}
+
+	// 5) Verify InstantJITExecutor tiers are active from call #1 (zero warmup delay).
+	stencilProg := exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.ConstI64(500),
+			exprjit.Binary(exprjit.OpGt, 0, 1),
+			exprjit.ColRef(1),
+		},
+		FilterNode: 2,
+		ValueNode:  3,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkSumI64,
+	}
+	stencilIR, err := exprjit.EncodeIRFrame(nil, &stencilProg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := exec.Stats()
+	outBuf, _, err = exec.ExecuteIRInto(outBuf[:0], stencilIR, &shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := exec.Stats()
+	if after.Tier0Hits != before.Tier0Hits+1 {
+		t.Fatalf("expected Tier-0 stencil hit on call #1: before=%+v after=%+v", before, after)
+	}
 }
 
 func TestMergePartialAggsRejectsNegativeUCT1Count(t *testing.T) {

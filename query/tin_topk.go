@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/store"
 	exprjit "github.com/thesyncim/vibeexpr"
@@ -15,7 +16,13 @@ import (
 const (
 	tinTopKPoolMaxElems = 1 << 20
 	tinTopKVibeExprMaxK = 1024
+	maxTinTopKExecPools = 64
 )
+
+type tinTopKExecKey struct {
+	k       int
+	minMode bool
+}
 
 type tinTopKScratch struct {
 	scores    *exprjit.OffHeapFloat64Slice
@@ -54,7 +61,68 @@ var (
 		Sink:       exprjit.SinkTopKF64,
 	}
 	tinTopKScratchPool = memlife.NewPool(nil, (*tinTopKScratch).reset)
+	tinTopKExecPoolsMu sync.RWMutex
+	tinTopKExecPools   = make(map[tinTopKExecKey]*memlife.Pool[exprjit.DynamicTopKExecutor], 16)
 )
+
+func newTinTopKExecPool(need int, minMode bool) *memlife.Pool[exprjit.DynamicTopKExecutor] {
+	p := memlife.NewPool(
+		func() *exprjit.DynamicTopKExecutor {
+			e, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+				K:       need,
+				MinMode: minMode,
+				Cache:   tinTopKCodeCache,
+			})
+			if err != nil {
+				return nil
+			}
+			return e
+		},
+		func(e *exprjit.DynamicTopKExecutor) bool {
+			return e != nil
+		},
+	)
+	return &p
+}
+
+func acquireTinTopKExec(need int, minMode bool) (*exprjit.DynamicTopKExecutor, *memlife.Pool[exprjit.DynamicTopKExecutor], error) {
+	key := tinTopKExecKey{k: need, minMode: minMode}
+	tinTopKExecPoolsMu.RLock()
+	pool := tinTopKExecPools[key]
+	tinTopKExecPoolsMu.RUnlock()
+	if pool == nil {
+		tinTopKExecPoolsMu.Lock()
+		pool = tinTopKExecPools[key]
+		if pool == nil && len(tinTopKExecPools) < maxTinTopKExecPools {
+			pool = newTinTopKExecPool(need, minMode)
+			tinTopKExecPools[key] = pool
+		}
+		tinTopKExecPoolsMu.Unlock()
+	}
+	if pool != nil {
+		if exec := pool.Get(); exec != nil {
+			return exec, pool, nil
+		}
+		return nil, nil, exprjit.ErrInvalidIR
+	}
+	exec, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+		K:       need,
+		MinMode: minMode,
+		Cache:   tinTopKCodeCache,
+	})
+	return exec, nil, err
+}
+
+func releaseTinTopKExec(exec *exprjit.DynamicTopKExecutor, pool *memlife.Pool[exprjit.DynamicTopKExecutor]) {
+	if exec == nil {
+		return
+	}
+	if pool != nil {
+		pool.Put(exec)
+		return
+	}
+	_ = exec.Close()
+}
 
 // tinBM25TopKRequest describes a columnar hybrid BM25 + optional SQL filter
 // Top-K query executed through vibeexpr BuildTINBM25TopKProgram and
@@ -103,17 +171,26 @@ func execTinBM25TopK(req *tinBM25TopKRequest, out []tin.Scored) ([]tin.Scored, b
 
 	var count int
 	if len(req.ZoneMaps) > 0 || !req.Desc || len(req.Spec.Filter) > 0 {
-		exec, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-			K:        need,
-			MinMode:  !req.Desc,
-			Cache:    tinTopKCodeCache,
-			ZoneMaps: req.ZoneMaps,
-		})
+		var (
+			exec     *exprjit.DynamicTopKExecutor
+			execPool *memlife.Pool[exprjit.DynamicTopKExecutor]
+			err      error
+		)
+		if len(req.ZoneMaps) == 0 {
+			exec, execPool, err = acquireTinTopKExec(need, !req.Desc)
+		} else {
+			exec, err = exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
+				K:        need,
+				MinMode:  !req.Desc,
+				Cache:    tinTopKCodeCache,
+				ZoneMaps: req.ZoneMaps,
+			})
+		}
 		if err != nil {
 			return nil, false, err
 		}
-		defer func() { _ = exec.Close() }()
 		count, _, err = exec.EvalTopKF64(prog, &in, idx, scores)
+		releaseTinTopKExec(exec, execPool)
 		if err != nil {
 			return nil, false, err
 		}
@@ -213,20 +290,16 @@ func rankTinTopKVibeExpr(hits []tin.Scored, desc bool, need int) ([]tin.Scored, 
 		}
 		col[i] = s
 	}
-	exec, err := exprjit.NewDynamicTopKExecutor(exprjit.DynamicTopKConfig{
-		K:       need,
-		MinMode: !desc,
-		Cache:   tinTopKCodeCache,
-	})
+	exec, execPool, err := acquireTinTopKExec(need, !desc)
 	if err != nil {
 		return nil, false
 	}
-	defer func() { _ = exec.Close() }()
 	idx, outScores := sc.ensureOut(need)
 	var in exprjit.EvalInput
 	in.RowCount = n
 	in.F64Cols[0] = col
 	count, _, err := exec.EvalTopKF64(tinTopKScoreProg, &in, idx, outScores)
+	releaseTinTopKExec(exec, execPool)
 	if err != nil || count == 0 {
 		return nil, err == nil
 	}

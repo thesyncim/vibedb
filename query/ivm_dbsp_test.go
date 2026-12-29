@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb-ext/alloctest"
 )
 
 func TestDBSPZSetAlgebraAndPool(t *testing.T) {
@@ -144,6 +146,60 @@ func TestDBSPGroupAggExtremaAndDeletion(t *testing.T) {
 	agg.Apply(d4)
 	if agg.Len() != 0 {
 		t.Fatalf("expected 0 live groups after deleting all rows, got %d: %+v", agg.Len(), agg.Results())
+	}
+}
+
+func TestDBSPGroupAggApplyDeltaIntoZeroAllocs(t *testing.T) {
+	const n = 10_000
+	const d = 64
+	base, _ := buildBenchDataset(n, 256)
+	defer base.Close()
+
+	agg := NewDBSPGroupAgg()
+	agg.Apply(base)
+	want := agg.Results()
+
+	delta := NewZSet(d * 2)
+	defer delta.Close()
+	undo := NewZSet(d * 2)
+	defer undo.Close()
+	for i := range int64(d) {
+		k := i % 256
+		delta.Apply(ZRow{Key: k, Val: i}, -1)
+		delta.Apply(ZRow{Key: k, Val: n + i}, 1)
+		undo.Apply(ZRow{Key: k, Val: i}, 1)
+		undo.Apply(ZRow{Key: k, Val: n + i}, -1)
+	}
+
+	var sc DBSPApplyScratch
+	// Warm both explicit scratch and pooled nil-scratch paths.
+	if got := agg.ApplyDeltaInto(delta, &sc); got != d {
+		t.Fatalf("ApplyDeltaInto touched=%d, want %d", got, d)
+	}
+	if got := agg.ApplyDeltaInto(undo, &sc); got != d {
+		t.Fatalf("ApplyDeltaInto undo touched=%d, want %d", got, d)
+	}
+	if got := agg.ApplyDeltaInto(delta, nil); got != d {
+		t.Fatalf("ApplyDeltaInto(nil) touched=%d, want %d", got, d)
+	}
+	if got := agg.ApplyDeltaInto(undo, nil); got != d {
+		t.Fatalf("ApplyDeltaInto(nil) undo touched=%d, want %d", got, d)
+	}
+	if !slices.Equal(agg.Results(), want) {
+		t.Fatal("ApplyDeltaInto round-trip altered aggregate results")
+	}
+
+	if a := alloctest.PerRun(50, func() {
+		agg.ApplyDeltaInto(delta, &sc)
+		agg.ApplyDeltaInto(undo, &sc)
+	}); a != 0 {
+		t.Fatalf("ApplyDeltaInto(explicit scratch) warm allocs = %v, want 0", a)
+	}
+	if a := alloctest.PerRun(50, func() {
+		agg.ApplyDeltaInto(delta, nil)
+		agg.ApplyDeltaInto(undo, nil)
+	}); a != 0 {
+		t.Fatalf("ApplyDeltaInto(pooled scratch) warm allocs = %v, want 0", a)
 	}
 }
 
