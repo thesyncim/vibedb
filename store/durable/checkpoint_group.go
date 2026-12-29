@@ -167,7 +167,10 @@ type CheckpointGroupSeedImage struct {
 }
 
 func (o CheckpointGroupOptions) normalized() (CheckpointGroupOptions, error) {
-	o.WALBacked = true
+	if !o.WALBacked {
+		o.WALBacked = true
+		o.WALBackedAdoptExisting = true
+	}
 	if o.CheckpointEvery == 0 {
 		o.CheckpointEvery = defaultWALBackedCheckpointEvery
 	}

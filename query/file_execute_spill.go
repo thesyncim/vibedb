@@ -106,11 +106,18 @@ func (s *spillManager) syncFromManager() {
 	s.size = s.fm.SpilledBytes()
 }
 
+type mappedSpillWriter struct{ w io.Writer }
+
+func (m mappedSpillWriter) Write(p []byte) (int, error) {
+	n, err := m.w.Write(p)
+	return n, mapFilespillErr(err)
+}
+
 func (s *spillManager) writer(file *os.File) io.Writer {
 	if s.limit < 0 && s.cancel == nil {
 		return file
 	}
-	return s.ensureManager().Writer(file)
+	return mappedSpillWriter{w: s.ensureManager().Writer(file)}
 }
 
 func (s *spillManager) runWriter(f *os.File, size int) *bufio.Writer {
@@ -214,12 +221,12 @@ func (s *spillManager) writeSpillStream(prefix string, bufSize int, magic [4]byt
 		buf = encode(buf[:4], i)
 		if err := writeSpillFrame(w, buf); err != nil {
 			_ = f.Close()
-			return spillRun{}, err
+			return spillRun{}, mapFilespillErr(err)
 		}
 	}
 	if err := w.Flush(); err != nil {
 		_ = f.Close()
-		return spillRun{}, err
+		return spillRun{}, mapFilespillErr(err)
 	}
 	return s.finish(f)
 }

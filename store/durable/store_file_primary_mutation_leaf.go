@@ -44,18 +44,17 @@ func (c *Table) preparePrimaryLeafMutation(
 		(len(path.compactSource) != 0 || len(path.leafLease.Page()) != 0) {
 		source := path.compactSource
 		bucket := path.leafRoute.Bucket
-		var (
-			stripe storeio.CompactPrimaryStripeView
-			ok     bool
-		)
+		stripe := &c.primaryStripeScratch
+		defer func() { *stripe = storeio.CompactPrimaryStripeView{} }()
+		var ok bool
 		if len(source) == 0 {
 			source = path.leafLease.Page()
-			stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
+			*stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
 				path.leafLease.Header(), source, c.storeID, bucket,
 			)
 		} else {
 			bucket = path.leaf.Header().Bucket
-			stripe, ok = storeio.AdmittedCompactPrimaryStripe(
+			*stripe, ok = storeio.AdmittedCompactPrimaryStripe(
 				source, c.storeID, bucket,
 			)
 		}

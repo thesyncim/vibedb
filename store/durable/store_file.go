@@ -786,6 +786,7 @@ type tableLeafBuffers struct {
 	// mutated image.
 	primaryLeafMutationScratch *storeio.PrimaryLeafMutationScratch
 	primaryUnifiedBuilder      *storeio.UnifiedPrimaryLeafBuilder
+	primaryStripeScratch       storeio.CompactPrimaryStripeView
 	primaryPendingParents      []filePrimaryPendingParent
 	batchPrimaryMutations      []primaryBatchMutation
 	batchOldRawArena           []byte

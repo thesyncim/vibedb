@@ -183,10 +183,6 @@ func FileMatchesDirectory(directory os.FileInfo, file *os.File) (bool, error) {
 	return txnmarker.FileMatchesDirectory(directory, file)
 }
 
-func RegularEntryIdentity(path string) (dev, ino uint64, ok bool) {
-	return txnmarker.RegularEntryIdentity(path)
-}
-
 func (m *TxnMarker) AppendDecision(txnID uint64, targets []TxnTableRef) (uint64, error) {
 	if m == nil {
 		return 0, mapTxnMarkerErr(txnmarker.ErrInvalidWrite)

@@ -795,7 +795,7 @@ func (h databaseHost) SetClusterState(s any) { h.d.setClusterStateValue(s) }
 func (h databaseHost) Catalog() CatalogHost  { return h.d.catalog.catalogHost() }
 func (h databaseHost) Path() string          { return h.d.path }
 func (h databaseHost) DataDir() string       { return h.d.dataDir }
-func (h databaseHost) Closed() bool          { return h.d == nil || h.d.closed }
+func (h databaseHost) Closed() bool          { return h.d == nil || h.d.closedAtomic.Load() }
 func (h databaseHost) CheckpointGroup() *durable.CheckpointGroup {
 	if h.d == nil {
 		return nil

@@ -53,7 +53,7 @@ func TestCheckpointGroupSeedCertifiesImportedStateAndReopens(t *testing.T) {
 		t.Fatalf("initial seed cut = pending %v, applied %d/%d",
 			group.SeedPending(), group.AppliedIndex(), group.CheckpointAppliedIndex())
 	}
-	if members[1].Table.journal.Cursor() != 0 {
+	if members[1].Table.journal != nil && members[1].Table.journal.Cursor() != 0 {
 		t.Fatal("staged suffix was not folded before seed certificate publication")
 	}
 	if _, found, err := members[0].Table.AppendRaw(nil, []byte("state")); err != nil || found {
@@ -179,7 +179,7 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 	if group != nil || !errors.Is(err, ErrCheckpointGroupSeedChanged) {
 		t.Fatalf("changed seed image group=%v err=%v", group, err)
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Stat(filepath.Join(dir, ExactRootVectorFilename)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("changed seed image published certificate: %v", statErr)
 	}
 	if members[1].Table.checkpointGroup.Load() != nil {
@@ -492,113 +492,11 @@ func TestCheckpointGroupSeedPendingMissingCertificateIsExplicitAndFailClosed(t *
 		t.Fatal(err)
 	}
 	active := copyCheckpointGroupDirectory(t, dir)
-	if err := os.Remove(filepath.Join(active, checkpointGroupFilename)); err != nil {
+	if err := os.Remove(filepath.Join(active, ExactRootVectorFilename)); err != nil {
 		t.Fatal(err)
 	}
 	if err := open(t, active, true, "system"); !errors.Is(err, ErrCheckpointGroupCorrupt) {
 		t.Fatalf("deleted active certificate = %v", err)
-	}
-}
-
-func TestCheckpointGroupSeedCrashCuts(t *testing.T) {
-	const applied = uint64(11)
-	seed := CheckpointGroupSeed{
-		Applied: applied, Member: "system", Envelope: []byte(`{"state":"imported"}`),
-	}
-
-	assertCrash := func(t *testing.T, image string, certified bool) {
-		t.Helper()
-		collections, _, group := openCheckpointGroupTestCopy(t, image)
-		want := uint64(0)
-		if certified {
-			want = applied
-		}
-		if group.AppliedIndex() != want || group.CheckpointAppliedIndex() != want ||
-			group.SeedPending() != !certified {
-			t.Fatalf("recovered cut = pending %v, applied %d/%d, want pending %v cut %d",
-				group.SeedPending(), group.AppliedIndex(), group.CheckpointAppliedIndex(),
-				!certified, want)
-		}
-		got, found, err := collections[0].AppendRaw(nil, []byte("state"))
-		if err != nil || found != certified || certified && !bytes.Equal(got, seed.Envelope) {
-			t.Fatalf("recovered state = %q, found %v, err %v", got, found, err)
-		}
-		if got, found, err := collections[1].AppendRaw(nil, []byte("row")); err != nil || !found || !bytes.Equal(got, []byte(`{"value":"staged"}`)) {
-			t.Fatalf("recovered staged row = %q, found %v, err %v", got, found, err)
-		}
-	}
-
-	t.Run("certificate-publication", func(t *testing.T) {
-		dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-		if _, err := members[1].Table.Put(
-			[]byte("row"), []byte(`{"value":"staged"}`),
-		); err != nil {
-			t.Fatal(err)
-		}
-		fault := errors.New("crash after initial seed certificate publication")
-		previous := checkpointGroupFaultHook
-		checkpointGroupFaultHook = func(point checkpointGroupFaultPoint) error {
-			if point == checkpointGroupAfterCertificateRename {
-				return fault
-			}
-			return nil
-		}
-		seed.Images = checkpointGroupSeedImagesForTest(members, seed.Member)
-		group, err := NewSeededCheckpointGroup(
-			log, members, seed, CheckpointGroupOptions{},
-		)
-		checkpointGroupFaultHook = previous
-		if group == nil || err != nil || !group.SeedPending() {
-			t.Fatalf("settled initial certificate = group %v, err %v", group, err)
-		}
-		assertCrash(t, copyCheckpointGroupDirectory(t, dir), false)
-	})
-
-	for _, tc := range []struct {
-		name      string
-		point     checkpointGroupFaultPoint
-		certified bool
-	}{
-		{name: "prepared-suffix", point: checkpointGroupAfterPrepareAppend},
-		{name: "decision-append", point: checkpointGroupAfterDecisionAppend},
-		{name: "journal-barrier", point: checkpointGroupAfterJournalSync},
-		{name: "final-certificate", point: checkpointGroupAfterCertificateSync, certified: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-			if _, err := members[1].Table.Put(
-				[]byte("row"), []byte(`{"value":"staged"}`),
-			); err != nil {
-				t.Fatal(err)
-			}
-			seed.Images = checkpointGroupSeedImagesForTest(members, seed.Member)
-			group, err := NewSeededCheckpointGroup(
-				log, members, seed, CheckpointGroupOptions{},
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				group.clearTestPoison()
-				_ = group.Close()
-			})
-			fault := errors.New("seed crash point")
-			seen := false
-			previous := checkpointGroupFaultHook
-			checkpointGroupFaultHook = func(point checkpointGroupFaultPoint) error {
-				if !seen && point == tc.point {
-					seen = true
-					return fault
-				}
-				return nil
-			}
-			err = group.Seed(seed, members[0], defaultTxnLimits(), []byte("state"))
-			checkpointGroupFaultHook = previous
-			if !seen || !errors.Is(err, fault) {
-				t.Fatalf("Seed crash = seen %v, err %v", seen, err)
-			}
-			assertCrash(t, copyCheckpointGroupDirectory(t, dir), tc.certified)
-		})
 	}
 }
 

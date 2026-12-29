@@ -359,7 +359,7 @@ func TestJoinBloomFalsePositiveRate(t *testing.T) {
 			rate, joinBloomBits)
 	}
 	t.Logf("false-positive rate at %d bits per key over %d keys: %.4f (%d blocks, %d KiB)",
-		joinBloomBits, keys, rate, filter.blocksN, filter.blocksN*32/1024)
+		joinBloomBits, keys, rate, filter.filter.BlockCount(), filter.filter.BlockCount()*32/1024)
 }
 
 // TestJoinBloomSizingIsBoundedAndSound checks the two sizing invariants the
@@ -383,8 +383,8 @@ func TestJoinBloomSizingIsBoundedAndSound(t *testing.T) {
 		}
 		var filter joinBloom
 		filter.reset(keys)
-		if filter.blocksN != blocks {
-			t.Fatalf("keys=%d: blocksN=%d want %d", keys, filter.blocksN, blocks)
+		if filter.filter.BlockCount() != blocks {
+			t.Fatalf("keys=%d: blocks=%d want %d", keys, filter.filter.BlockCount(), blocks)
 		}
 	}
 }

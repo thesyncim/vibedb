@@ -277,14 +277,16 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 	}
 	var journalErr error
 	if !conditional && !checkpointOnPressure {
-		// The indexed append lane may neither checkpoint nor grow the
-		// journal between proving the source and admitting its replacement.
-		plan, err := c.prepareJournalBatchLocked()
-		if err != nil {
-			return false, err
-		}
-		if !c.journal.PreparedBatchFitsAllocated(plan) {
-			return false, ErrCheckpointGroupPressure
+		if !c.journalReplaying && c.journalEnabled() && !c.journalBypassed() {
+			// The indexed append lane may neither checkpoint nor grow the
+			// journal between proving the source and admitting its replacement.
+			plan, err := c.prepareJournalBatchLocked()
+			if err != nil {
+				return false, err
+			}
+			if !c.journal.PreparedBatchFitsAllocated(plan) {
+				return false, ErrCheckpointGroupPressure
+			}
 		}
 	} else if conditional {
 		if checkpointOnPressure {

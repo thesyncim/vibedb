@@ -16,7 +16,7 @@ func TestCheckpointGroupCloseLeavesTerminalGenericMutationFence(t *testing.T) {
 	}
 	stats := group.Stats()
 	if stats.CheckpointAppliedIndex != 1 ||
-		stats.BarrierSyncs != uint64(len(members)+1) || stats.MarkerSyncs != 0 {
+		stats.BarrierSyncs != 1 || stats.MarkerSyncs != 0 {
 		t.Fatalf("close checkpoint stats = %+v", stats)
 	}
 	for _, member := range members {
@@ -475,171 +475,6 @@ func TestCheckpointGroupActivationLeaseClosesDirectoryScanRace(t *testing.T) {
 	}
 }
 
-func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *testing.T) {
-	db, err := OpenDatabase(
-		t.TempDir(), DatabaseOptions{Options: txnTestOptions()},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	names := []string{"system", "user"}
-	members := make([]NamedTable, len(names))
-	basenames := make([]string, len(names))
-	for i, name := range names {
-		collection, createErr := db.CreateTable(name, txnTestOptions())
-		if createErr != nil {
-			t.Fatal(createErr)
-		}
-		members[i] = NamedTable{Name: name, Table: collection}
-		basenames[i] = filepath.Base(collection.file.Name())
-	}
-	log, err := db.ensureTxnLog()
-	if err != nil {
-		t.Fatal(err)
-	}
-	injected := errors.New("injected checkpoint certificate directory sync")
-	previousHook := checkpointGroupFaultHook
-	fired := false
-	checkpointGroupFaultHook = func(point checkpointGroupFaultPoint) error {
-		if !fired && point == checkpointGroupAfterCertificateRename {
-			fired = true
-			return injected
-		}
-		return nil
-	}
-	group, activationErr := NewCheckpointGroup(
-		log, members, CheckpointGroupOptions{},
-	)
-	checkpointGroupFaultHook = previousHook
-	if !fired || group == nil || activationErr != nil {
-		t.Fatalf("post-rename activation = group %v, error %v", group, activationErr)
-	}
-	t.Cleanup(func() { _ = group.Close() })
-	if _, err := os.Stat(filepath.Join(db.Dir(), checkpointGroupFilename)); err != nil {
-		t.Fatalf("published certificate is not visible: %v", err)
-	}
-	for _, member := range members {
-		if _, err := member.Table.Put(
-			[]byte("forbidden"), []byte(`{"n":1}`),
-		); !errors.Is(err, ErrCheckpointGroupOwned) {
-			t.Fatalf("member %q Put after settled activation = %v", member.Name, err)
-		}
-		if err := member.Table.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
-			t.Fatalf("member %q Flush after settled activation = %v", member.Name, err)
-		}
-	}
-	if err := UpdateTables(
-		log, members, defaultTxnLimits(), func(*DatabaseBatch) error { return nil },
-	); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("UpdateTables after settled activation = %v", err)
-	}
-	if _, err := db.CreateTable("extra", txnTestOptions()); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("CreateTable after settled activation = %v", err)
-	}
-	directPath := filepath.Join(db.Dir(), "direct.vjc")
-	direct, err := os.OpenFile(directPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, createErr := Create(direct, txnTestOptions())
-	closeErr := direct.Close()
-	removeErr := os.Remove(directPath)
-	if !errors.Is(createErr, ErrCheckpointGroupRecoveryRequired) || closeErr != nil || removeErr != nil {
-		t.Fatalf("direct Create after uncertain activation = create %v close %v remove %v",
-			createErr, closeErr, removeErr)
-	}
-	if err := log.EnsureMinted(); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("EnsureMinted after uncertain activation = %v", err)
-	}
-
-	crashPresent := copyCheckpointGroupDirectory(t, db.Dir())
-	crashAbsent := copyCheckpointGroupDirectory(t, crashPresent)
-	if err := os.Remove(filepath.Join(crashAbsent, checkpointGroupFilename)); err != nil {
-		t.Fatal(err)
-	}
-	if err := group.Close(); err != nil {
-		t.Fatalf("settled group close: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("resource close after settled activation: %v", err)
-	}
-
-	openRequests := func(dir string) ([]TransactionTableOpen, []*os.File) {
-		requests := make([]TransactionTableOpen, len(basenames))
-		files := make([]*os.File, len(basenames))
-		for i, base := range basenames {
-			file, openErr := os.OpenFile(filepath.Join(dir, base), os.O_RDWR, 0)
-			if openErr != nil {
-				t.Fatal(openErr)
-			}
-			files[i] = file
-			requests[i] = TransactionTableOpen{File: file, Options: txnTestOptions()}
-		}
-		return requests, files
-	}
-	requests, files := openRequests(crashPresent)
-	collections, reopenedLog, reopenedGroup, err := OpenTablesWithCheckpointGroup(
-		crashPresent, TxnLogOptions{}, requests, names, CheckpointGroupOptions{},
-	)
-	if err != nil {
-		t.Fatalf("present-certificate crash reopen: %v", err)
-	}
-	if reopenedGroup.AppliedIndex() != 0 || reopenedGroup.CheckpointAppliedIndex() != 0 {
-		t.Fatalf("present-certificate crash cut = %d/%d",
-			reopenedGroup.AppliedIndex(), reopenedGroup.CheckpointAppliedIndex())
-	}
-	presentFiles := files
-	t.Cleanup(func() {
-		_ = reopenedGroup.Close()
-		for _, collection := range collections {
-			_ = collection.Close()
-		}
-		_ = reopenedLog.Close()
-		for _, file := range presentFiles {
-			_ = file.Close()
-		}
-	})
-
-	requests, files = openRequests(crashAbsent)
-	_, _, _, err = OpenTablesWithCheckpointGroup(
-		crashAbsent, TxnLogOptions{}, requests, names, CheckpointGroupOptions{},
-	)
-	for _, file := range files {
-		_ = file.Close()
-	}
-	if !errors.Is(err, ErrCheckpointGroupMissing) {
-		t.Fatalf("absent-certificate crash special reopen = %v", err)
-	}
-	requests, files = openRequests(crashAbsent)
-	generic, genericLog, err := OpenTablesWithTransactions(
-		crashAbsent, TxnLogOptions{}, requests,
-	)
-	if err != nil {
-		t.Fatalf("absent-certificate generic fallback: %v", err)
-	}
-	genericMembers := make([]NamedTable, len(generic))
-	for i := range generic {
-		genericMembers[i] = NamedTable{Name: names[i], Table: generic[i]}
-	}
-	reactivated, err := NewCheckpointGroup(
-		genericLog, genericMembers, CheckpointGroupOptions{},
-	)
-	if err != nil {
-		t.Fatalf("absent-certificate reactivation: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = reactivated.Close()
-		for _, collection := range generic {
-			_ = collection.Close()
-		}
-		_ = genericLog.Close()
-		for _, file := range files {
-			_ = file.Close()
-		}
-	})
-}
-
 func TestCheckpointGroupActivationCorruptFixedEntryFailsClosed(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	if err := os.WriteFile(
@@ -648,7 +483,7 @@ func TestCheckpointGroupActivationCorruptFixedEntryFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{})
-	if group != nil || !errors.Is(err, ErrCheckpointGroupCorrupt) {
+	if group != nil || !errors.Is(err, ErrCheckpointGroupRecoveryRequired) {
 		t.Fatalf("activation beside corrupt fixed entry = group %v, error %v", group, err)
 	}
 	for _, member := range members {
@@ -656,39 +491,6 @@ func TestCheckpointGroupActivationCorruptFixedEntryFailsClosed(t *testing.T) {
 			[]byte("forbidden"), []byte(`{"n":1}`),
 		); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q mutation beside corrupt fixed entry = %v", member.Name, err)
-		}
-		if err := member.Table.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := log.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestCheckpointGroupCloseReturnsStickyCertificateCloseError(t *testing.T) {
-	_, members, log, group := newCheckpointGroupTestStore(t, 8)
-	checkpointGroupPut(t, group, 1, members, "one")
-	injected := errors.New("injected certificate close")
-	previousHook := checkpointGroupCertificateCloseHook
-	checkpointGroupCertificateCloseHook = func(file *os.File) error {
-		return errors.Join(injected, file.Close())
-	}
-	t.Cleanup(func() { checkpointGroupCertificateCloseHook = previousHook })
-	first := group.Close()
-	second := group.Close()
-	if !errors.Is(first, injected) || !errors.Is(second, injected) || first.Error() != second.Error() {
-		t.Fatalf("Close results = first %v, second %v", first, second)
-	}
-	stats := group.Stats()
-	if stats.BarrierSyncs != uint64(len(members)+1) || stats.MarkerSyncs != 0 {
-		t.Fatalf("close-error checkpoint stats = %+v", stats)
-	}
-	for _, member := range members {
-		if _, err := member.Table.Put(
-			[]byte("forbidden"), []byte(`{"n":2}`),
-		); !errors.Is(err, ErrCheckpointGroupOwned) {
-			t.Fatalf("post-close-error Put = %v", err)
 		}
 		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)

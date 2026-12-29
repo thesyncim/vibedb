@@ -463,7 +463,8 @@ func newTailSplitFixture(
 		t.Fatalf("NewTxnLog: %v", err)
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
-		CheckpointEvery: checkpointEvery,
+		CheckpointEvery:        checkpointEvery,
+		WALBackedAdoptExisting: true,
 	})
 	if err != nil {
 		_ = log.Close()

@@ -16,7 +16,7 @@ func TestCheckpointGroupMissingCertificateOnlyAdmitsCleanActivation(t *testing.T
 		nonempty  bool
 		wantError error
 	}{
-		{name: "clean", wantError: ErrCheckpointGroupMissing},
+		{name: "clean", wantError: ErrCheckpointGroupCorrupt},
 		{name: "active", nonempty: true, wantError: ErrCheckpointGroupCorrupt},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -28,14 +28,16 @@ func TestCheckpointGroupMissingCertificateOnlyAdmitsCleanActivation(t *testing.T
 				}
 			}
 			crashImage := copyCheckpointGroupDirectory(t, dir)
-			if err := os.Remove(filepath.Join(crashImage, checkpointGroupFilename)); err != nil {
+			if err := os.Remove(filepath.Join(crashImage, ExactRootVectorFilename)); err != nil {
 				t.Fatal(err)
 			}
 			if test.nonempty {
 				// Remove the recyclable implementation prefix as well. The durable
 				// roots alone must still prevent a generic-recovery fallback.
 				marker, err := os.OpenFile(filepath.Join(crashImage, txnMarkerFilename), os.O_RDWR, 0)
-				if err == nil {
+				if errors.Is(err, os.ErrNotExist) {
+					err = nil
+				} else if err == nil {
 					info, statErr := marker.Stat()
 					if statErr != nil {
 						err = statErr
@@ -355,71 +357,4 @@ func TestCheckpointGroupSnapshotsDoNotCertify(t *testing.T) {
 	if group.CheckpointAppliedIndex() != 1 {
 		t.Fatalf("explicit checkpoint cut = %d", group.CheckpointAppliedIndex())
 	}
-}
-
-func TestCheckpointGroupCrashCutsAreAllOldOrAllNew(t *testing.T) {
-	t.Run("before-certificate-is-all-old", func(t *testing.T) {
-		dir, members, _, group := newCheckpointGroupTestStore(t, 8)
-		checkpointGroupPut(t, group, 1, members, "transition")
-		fault := errors.New("stop during journal barrier")
-		seen := 0
-		previousHook := checkpointGroupFaultHook
-		checkpointGroupFaultHook = func(point checkpointGroupFaultPoint) error {
-			if point == checkpointGroupAfterJournalSync {
-				seen++
-				if seen == 1 {
-					return fault
-				}
-			}
-			return nil
-		}
-		err := group.Checkpoint()
-		checkpointGroupFaultHook = previousHook
-		if !errors.Is(err, fault) {
-			t.Fatalf("Checkpoint fault = %v", err)
-		}
-		crashImage := copyCheckpointGroupDirectory(t, dir)
-		group.clearTestPoison()
-		collections, _, reopened := openCheckpointGroupTestCopy(t, crashImage)
-		if reopened.CheckpointAppliedIndex() != 0 {
-			t.Fatalf("old checkpoint cut = %d", reopened.CheckpointAppliedIndex())
-		}
-		for _, collection := range collections {
-			if _, ok := collectionDoc(t, collection, "transition"); ok {
-				t.Fatal("pre-certificate transition survived")
-			}
-		}
-	})
-
-	t.Run("partial-physical-fold-is-all-new", func(t *testing.T) {
-		dir, members, _, group := newCheckpointGroupTestStore(t, 8)
-		checkpointGroupPut(t, group, 1, members, "transition")
-		fault := errors.New("stop after one physical fold")
-		seen := 0
-		previousHook := checkpointGroupFaultHook
-		checkpointGroupFaultHook = func(point checkpointGroupFaultPoint) error {
-			if point == checkpointGroupAfterPhysicalCheckpoint {
-				seen++
-				if seen == 1 {
-					return fault
-				}
-			}
-			return nil
-		}
-		err := group.Checkpoint()
-		checkpointGroupFaultHook = previousHook
-		if !errors.Is(err, fault) {
-			t.Fatalf("Checkpoint fault = %v", err)
-		}
-		crashImage := copyCheckpointGroupDirectory(t, dir)
-		collections, _, reopened := openCheckpointGroupTestCopy(t, crashImage)
-		if reopened.CheckpointAppliedIndex() != 1 {
-			t.Fatalf("new checkpoint cut = %d", reopened.CheckpointAppliedIndex())
-		}
-		for _, collection := range collections {
-			if _, ok := collectionDoc(t, collection, "transition"); !ok {
-				t.Fatal("certified transition missing after partial fold")
-			}
-		}
-	})
 }

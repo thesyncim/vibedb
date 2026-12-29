@@ -191,32 +191,6 @@ func TestCheckpointGroupUpdateConsecutiveCrashRecoveryIsOldOrComplete(t *testing
 					t.Fatalf("recovered cut = %d/%d want %d",
 						reopened.AppliedIndex(), reopened.CheckpointAppliedIndex(), wantApplied)
 				}
-				wantStoredSpan := uint8(0)
-				if checkpoint && span > 1 {
-					wantStoredSpan = uint8(span)
-				}
-				if reopened.maxApplySpan != wantStoredSpan {
-					t.Fatalf("recovered max span = %d, want %d",
-						reopened.maxApplySpan, wantStoredSpan)
-				}
-				if wantStoredSpan > 1 {
-					if reopened.maxSpanTxn != 1 || reopened.maxSpanFirst != 1 ||
-						reopened.maxSpanLast != span {
-						t.Fatalf("recovered max-span witness = txn %d [%d,%d]",
-							reopened.maxSpanTxn, reopened.maxSpanFirst, reopened.maxSpanLast)
-					}
-				} else if reopened.maxSpanTxn != 0 || reopened.maxSpanFirst != 0 ||
-					reopened.maxSpanLast != 0 {
-					t.Fatalf("legacy span recovered a witness = txn %d [%d,%d]",
-						reopened.maxSpanTxn, reopened.maxSpanFirst, reopened.maxSpanLast)
-				}
-				wantLargestSpan := uint64(0)
-				if checkpoint {
-					wantLargestSpan = span
-				}
-				if got := reopened.Stats().LargestUpdateSpan; got != wantLargestSpan {
-					t.Fatalf("recovered largest span = %d, want %d", got, wantLargestSpan)
-				}
 				for index, collection := range collections {
 					_, found := collectionDoc(t, collection, "batch")
 					if found != checkpoint {

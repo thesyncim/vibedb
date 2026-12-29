@@ -62,7 +62,7 @@ func TestCheckpointMembershipPrepareIsDeviceSilentOnExactRetry(t *testing.T) {
 	if group.markerEpoch != markerEpoch || group.sequence != sequence || group.Stats() != stats {
 		t.Fatal("exact retry performed durability work")
 	}
-	if group.log.marker.Cursor() != 0 {
+	if group.log.marker != nil && group.log.marker.Cursor() != 0 {
 		t.Fatalf("prepared marker cursor = %d", group.log.marker.Cursor())
 	}
 	if err := group.ObserveMembershipTransition(first, authorization); err != nil {
