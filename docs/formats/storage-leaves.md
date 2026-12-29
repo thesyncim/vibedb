@@ -214,7 +214,7 @@ using the Castagnoli polynomial (`vibekit/crc32c.Table`).
 - All other builds use `hash/crc32.Checksum`.
 - In-place page patching uses pure-Go `GF(2)` shift matrices via
   [`vibecodec/crc32cpatch`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/crc32cpatch/crc32cpatch.go)
-  (wrapped in `internal/storeio/crc32c_gf2_patch.go`, 4 KiB static table) to
+  (wrapped in `internal/storeio/crc32c_gf2_patch_impl_test.go`, 4 KiB static table) to
   update the trailer CRC32C in O(1) without re-hashing unchanged bytes.
 
 ### Direct I/O and `PageCache`
@@ -748,7 +748,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`page_file_linux.go`](../../internal/storeio/page_file_linux.go),
   [`page_file_other.go`](../../internal/storeio/page_file_other.go),
   [`vibekit/pagechecksum`](https://github.com/thesyncim/vibekit/blob/v0.6.0/pagechecksum/pagechecksum.go),
-  [`crc32c_gf2_patch.go`](../../internal/storeio/crc32c_gf2_patch.go),
+  [`crc32c_gf2_patch_impl_test.go`](../../internal/storeio/crc32c_gf2_patch_impl_test.go),
   [`page_cache.go`](../../internal/storeio/page_cache.go) (`PageCache`, `PageCacheOptions`),
   [`OWNERSHIP.md`](../../store/durable/OWNERSHIP.md).
 - **`VCS1` compact document leaves & `VTD1`:**

@@ -128,7 +128,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 
 | Magic (ASCII) | Hex (LE u32 / bytes) | Role | Endian / integrity | Status | Authoritative source |
 | --- | --- | --- | --- | --- | --- |
-| `VLI2` | `0x32494c56` | Multi-level PGM learned index | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go) |
+| `VLI2` | `0x32494c56` | Multi-level PGM learned index | LE; trailing 4 B CRC32C | Test-only | [`internal/storeio/vli2_pgm_index_impl_test.go`](../../internal/storeio/vli2_pgm_index_impl_test.go) |
 | `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory | LE; CRC32C validated | Live | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go) |
 | `EF01` | `0x31304645` | Succinct Elias-Fano monotone postings | LE; trailing 4 B CRC32C | Live | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) |
 | `BFF1` | `0x31464642` | 3-wise Binary Fuse filter (8-bit / 16-bit) | LE; trailing 4 B CRC32C | Live | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) |
