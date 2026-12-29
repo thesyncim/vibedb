@@ -1,65 +1,32 @@
 package storeio
 
 import (
-	"bytes"
-	"math/bits"
+	"encoding/binary"
 
-	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibecodec/alp"
+	"github.com/thesyncim/vibecodec/bloom"
+	"github.com/thesyncim/vibecodec/compactleaf"
 )
 
-// LeafPredicateOp identifies a compressed-domain scalar predicate evaluated
-// directly against CompactPrimaryStripeView columns.
-type LeafPredicateOp uint8
+// LeafPredicateOp aliases compactleaf.LeafPredicateOp.
+type LeafPredicateOp = compactleaf.LeafPredicateOp
 
 const (
-	LeafPredEqInt LeafPredicateOp = iota
-	LeafPredRangeInt
-	LeafPredEqDecimal
-	LeafPredRangeDecimal
-	LeafPredEqString
-	LeafPredPrefixString
-	LeafPredInStrings
-	LeafPredEqTimestamp
-	LeafPredRangeTimestamp
-	LeafPredEqUUID
-	LeafPredEqIPv4
-	LeafPredIsNull
-	LeafPredIsMissing
-	LeafPredIsNotNull
+	LeafPredEqInt          = compactleaf.LeafPredEqInt
+	LeafPredRangeInt       = compactleaf.LeafPredRangeInt
+	LeafPredEqDecimal      = compactleaf.LeafPredEqDecimal
+	LeafPredRangeDecimal   = compactleaf.LeafPredRangeDecimal
+	LeafPredEqString       = compactleaf.LeafPredEqString
+	LeafPredPrefixString   = compactleaf.LeafPredPrefixString
+	LeafPredInStrings      = compactleaf.LeafPredInStrings
+	LeafPredEqTimestamp    = compactleaf.LeafPredEqTimestamp
+	LeafPredRangeTimestamp = compactleaf.LeafPredRangeTimestamp
+	LeafPredEqUUID         = compactleaf.LeafPredEqUUID
+	LeafPredEqIPv4         = compactleaf.LeafPredEqIPv4
+	LeafPredIsNull         = compactleaf.LeafPredIsNull
+	LeafPredIsMissing      = compactleaf.LeafPredIsMissing
+	LeafPredIsNotNull      = compactleaf.LeafPredIsNotNull
 )
-
-// RequiresPresence reports whether op cannot match when the column key is
-// absent from a leaf template or row.
-func (op LeafPredicateOp) RequiresPresence() bool {
-	return op != LeafPredIsNull && op != LeafPredIsMissing
-}
-
-func (p *LeafPredicate) matchesMissing() bool {
-	match := !p.Op.RequiresPresence()
-	return match != p.Negate
-}
-
-func (op LeafPredicateOp) costRank() uint8 {
-	switch op {
-	case LeafPredIsNull, LeafPredIsMissing, LeafPredIsNotNull:
-		return 0
-	case LeafPredEqInt, LeafPredRangeInt:
-		return 1
-	case LeafPredEqTimestamp, LeafPredRangeTimestamp, LeafPredEqIPv4, LeafPredEqUUID:
-		return 2
-	case LeafPredEqDecimal, LeafPredRangeDecimal:
-		return 3
-	case LeafPredEqString:
-		return 4
-	case LeafPredInStrings:
-		return 5
-	case LeafPredPrefixString:
-		return 6
-	default:
-		return 7
-	}
-}
 
 // LeafPredicate describes one scalar filter predicate over a top-level JSON key.
 // String operands (Str, Strs) are unquoted UTF-8 bytes.
@@ -82,11 +49,7 @@ type LeafPredicate struct {
 }
 
 // LeafQuery describes a filter + late-materialization projection over one
-// CompactPrimaryStripeView:
-//   - Preds are combined with AND (automatically cost-ordered).
-//   - When OrPreds is non-empty, the query evaluates (Preds) AND (OR of OrPreds).
-//   - Project names the top-level JSON keys to decode ONLY for surviving rows.
-//   - When Limit > 0, evaluation stops immediately after Limit matching rows.
+// CompactPrimaryStripeView.
 type LeafQuery struct {
 	Preds   []LeafPredicate
 	OrPreds []LeafPredicate
@@ -97,54 +60,189 @@ type LeafQuery struct {
 // LateMatScratch holds reusable caller-owned buffers so ExecuteLateMat performs
 // zero heap allocations when warm.
 type LateMatScratch struct {
-	fsst         FSSTFilterScratch
-	rowIdx       []uint32
-	valBuf       []byte
-	vals         [][]byte
-	rawBuf       []byte
-	keyBuf       [256]byte
-	unqBuf       [256]byte
-	dictMatch    [4]uint64
-	vccDictMatch [4]uint64
-	vccRefs      [vccMaxRefHoles]compactStreamView
-	vccRefCount  int
-	vccRefValid  bool
-	constants    leafConstants
-	projCols     [64]int // >=0: hole/union col, -1: absent, -2: constant (constSlot c)
-	projAlways   [64]bool
-	projVarIdx   [64]int
-	projStream   [64]compactStreamView
-	pred, or     leafPredicateColumns
-	order        [32]int
-	colCache     StructuralColumn
-	dictCol      TableDictFSSTColumn
-	// Cross-leaf template hole cache for identical shape templates (zero allocs).
-	tplStatic    []byte
-	tplEnds      []byte
-	tplAggHoles  [32]int
-	tplConstants leafConstants
-	tplPredSig   uint64
-	tplOrSig     uint64
-	tplAggSig    uint64
-	tplHasCache  bool
-	tplSupported bool
-	// Stats recorded on the most recent ExecuteLateMat call.
+	inner             compactleaf.LateMatScratch
+	predBuf           [32]compactleaf.LeafPredicate
+	orBuf             [32]compactleaf.LeafPredicate
 	SkippedByTemplate bool
 	ShortCircuited    bool
 }
 
-// ExecuteLateMat runs query directly over v in compressed space using a
-// 3-step pipeline:
-//  1. O(1) LeafMayHaveKey template-presence short-circuit.
-//  2. Cost-ordered compressed-domain predicate evaluation into inline
-//     register-width selection bitmasks (short-circuiting immediately when 0).
-//  3. Late materialization of ONLY query.Project columns ONLY for surviving
-//     rows, calling visit(row, vals, missingMask) with zero heap allocations.
-//
-// missingMask has bit c set when query.Project[c] is absent from row (vals[c]
-// is nil), distinct from an explicit JSON null (vals[c] == "null").
-// Returns (matched, supported, err). If supported is false (e.g., overflow rows
-// or >32 predicates / >64 projections), callers must fall back to full decode.
+// LeafAggOp aliases compactleaf.LeafAggOp.
+type LeafAggOp = compactleaf.LeafAggOp
+
+const (
+	LeafAggCountStar  = compactleaf.LeafAggCountStar
+	LeafAggCount      = compactleaf.LeafAggCount
+	LeafAggSumInt     = compactleaf.LeafAggSumInt
+	LeafAggMinInt     = compactleaf.LeafAggMinInt
+	LeafAggMaxInt     = compactleaf.LeafAggMaxInt
+	LeafAggSumDecimal = compactleaf.LeafAggSumDecimal
+	LeafAggMinDecimal = compactleaf.LeafAggMinDecimal
+	LeafAggMaxDecimal = compactleaf.LeafAggMaxDecimal
+)
+
+// LeafAggSpec aliases compactleaf.LeafAggSpec.
+type LeafAggSpec = compactleaf.LeafAggSpec
+
+// LeafAggAcc aliases compactleaf.LeafAggAcc.
+type LeafAggAcc = compactleaf.LeafAggAcc
+
+const (
+	// MaxLateMatGroupCardinality bounds the flat hash-free per-leaf array.
+	MaxLateMatGroupCardinality = 4096
+	// MaxLateMatGroupAggs bounds inline pointer-free accumulators per group.
+	MaxLateMatGroupAggs = 8
+	// DenseDomainFilterMax bounds the zero-hash O(1) direct-array perfect-hash
+	// bitset domain (65,536 keys = 1,024 uint64 words = 8 KiB L1-resident).
+	DenseDomainFilterMax = bloom.DenseDomainFilterMax
+)
+
+// LeafGroupKey aliases compactleaf.LeafGroupKey.
+type LeafGroupKey = compactleaf.LeafGroupKey
+
+// LeafGroupRow aliases compactleaf.LeafGroupRow.
+type LeafGroupRow = compactleaf.LeafGroupRow
+
+// SplitBlockBloom64Block aliases bloom.SplitBlockBloom64Block.
+type SplitBlockBloom64Block = bloom.SplitBlockBloom64Block
+
+// SplitBlockBloom64 aliases bloom.SplitBlockBloom64.
+type SplitBlockBloom64 = bloom.SplitBlockBloom64
+
+// DenseDomainFilter aliases bloom.DenseDomainFilter.
+type DenseDomainFilter = bloom.DenseDomainFilter
+
+// JoinKeyFilter aliases bloom.JoinKeyFilter.
+type JoinKeyFilter = bloom.JoinKeyFilter
+
+// SplitBlockHashUint64 returns a well-mixed deterministic 64-bit hash for x.
+func SplitBlockHashUint64(x uint64) uint64 { return bloom.SplitBlockHashUint64(x) }
+
+// SplitBlockHashBytes returns a fast deterministic 64-bit hash for b.
+func SplitBlockHashBytes(b []byte) uint64 { return bloom.SplitBlockHashBytes(b) }
+
+// GroupByScratch holds reusable caller-owned, pointer-free flat arrays backed by
+// github.com/thesyncim/vibecodec/compactleaf.
+type GroupByScratch struct {
+	inner   compactleaf.GroupByScratch
+	Groups  []LeafGroupRow
+	LateMat LateMatScratch
+}
+
+// Reset clears accumulated groups for a new query while retaining slice capacity.
+func (g *GroupByScratch) Reset(aggCount int) {
+	if g == nil {
+		return
+	}
+	g.inner.Reset(aggCount)
+	g.Groups = g.inner.Groups
+	g.LateMat.SkippedByTemplate = false
+	g.LateMat.ShortCircuited = false
+}
+
+// Close releases pooled/tracked backing storage held by g.
+func (g *GroupByScratch) Close() error {
+	if g == nil {
+		return nil
+	}
+	err := g.inner.Close()
+	g.Groups = nil
+	return err
+}
+
+// Finalize populates KeyRaw slices backed by the internal key buffer and returns Groups.
+func (g *GroupByScratch) Finalize() []LeafGroupRow {
+	if g == nil {
+		return nil
+	}
+	g.Groups = g.inner.Finalize()
+	return g.Groups
+}
+
+func (v *CompactPrimaryStripeView) toCompactLeafView() compactleaf.StripeView {
+	out := compactleaf.StripeView{
+		Payload:      v.payload,
+		Rows:         v.rows,
+		ShapeCount:   v.shapeCount,
+		ShapeWidth:   v.shapeWidth,
+		ShapeCodes:   v.shapeCodes,
+		RankTable:    v.rankTable,
+		ShapeDir:     v.shapeDir,
+		ShapeData:    v.shapeData,
+		Overflow:     v.overflow,
+		HasUnion:     v.hasUnion,
+		HasTableDict: v.hasTableDict,
+	}
+	if v.dict != nil {
+		out.Dict = &v.dict.inner
+	}
+	return out
+}
+
+func convertLeafPreds(dst *[32]compactleaf.LeafPredicate, src []LeafPredicate) ([]compactleaf.LeafPredicate, bool) {
+	if len(src) == 0 {
+		return nil, true
+	}
+	if len(src) > len(dst) {
+		return nil, false
+	}
+	out := dst[:len(src)]
+	for i := range src {
+		p := &src[i]
+		out[i] = compactleaf.LeafPredicate{
+			Key:    p.Key,
+			Op:     p.Op,
+			IntLo:  p.IntLo,
+			IntHi:  p.IntHi,
+			LoIncl: p.LoIncl,
+			HiIncl: p.HiIncl,
+			DecLo:  alp.ALPDecimal{Mant: p.DecLo.Mant, Scale: p.DecLo.Scale},
+			DecHi:  alp.ALPDecimal{Mant: p.DecHi.Mant, Scale: p.DecHi.Scale},
+			Str:    p.Str,
+			Strs:   p.Strs,
+			TSLo:   p.TSLo,
+			TSHi:   p.TSHi,
+			UUID:   p.UUID,
+			IPv4:   p.IPv4,
+			Negate: p.Negate,
+		}
+	}
+	return out, true
+}
+
+func convertLeafQuery(q *LeafQuery, sc *LateMatScratch) (compactleaf.LeafQuery, bool) {
+	if q == nil {
+		return compactleaf.LeafQuery{}, true
+	}
+	preds, ok := convertLeafPreds(&sc.predBuf, q.Preds)
+	if !ok {
+		return compactleaf.LeafQuery{}, false
+	}
+	orPreds, ok := convertLeafPreds(&sc.orBuf, q.OrPreds)
+	if !ok {
+		return compactleaf.LeafQuery{}, false
+	}
+	return compactleaf.LeafQuery{
+		Preds:   preds,
+		OrPreds: orPreds,
+		Project: q.Project,
+		Limit:   q.Limit,
+	}, true
+}
+
+// WithTableDict returns a shallow copy of v bound to dict so callers holding an
+// external TableDict can drive ExecuteLateMat and ExecuteLateMatAgg over
+// VTD1/VFD1/VFC1 stripes.
+func (v *CompactPrimaryStripeView) WithTableDict(dict *TableDict) CompactPrimaryStripeView {
+	if v == nil {
+		return CompactPrimaryStripeView{}
+	}
+	out := *v
+	out.dict = dict
+	return out
+}
+
+// ExecuteLateMat runs query directly over v in compressed space via compactleaf.
 func (v *CompactPrimaryStripeView) ExecuteLateMat(
 	query *LeafQuery,
 	sc *LateMatScratch,
@@ -153,531 +251,255 @@ func (v *CompactPrimaryStripeView) ExecuteLateMat(
 	if v == nil || query == nil || sc == nil {
 		return 0, false, nil
 	}
-	if !sc.begin(query) || len(query.Project) > len(sc.projCols) {
-		return 0, false, nil
-	}
-	if v.rows == 0 {
-		return 0, true, nil
-	}
-	if len(v.overflow) != 0 {
-		return 0, false, nil
-	}
-
-	if !v.templateMayMatch(query.Preds, query.OrPreds) {
-		sc.SkippedByTemplate = true
-		return 0, true, nil
-	}
-
-	// Ensure reusable vals slice has capacity for query.Project.
-	if cap(sc.vals) < len(query.Project) {
-		sc.vals = make([][]byte, len(query.Project))
-	} else {
-		sc.vals = sc.vals[:len(query.Project)]
-	}
-
-	switch {
-	case v.shapeCount != 1:
-		return v.execLateMatMultiShape(query, sc, visit)
-	case v.hasUnion:
-		return v.execLateMatUnion(query, sc, visit)
-	default:
-		return v.execLateMatStandard(query, sc, visit)
-	}
-}
-
-func (v *CompactPrimaryStripeView) execLateMatStandard(
-	query *LeafQuery,
-	sc *LateMatScratch,
-	visit func(row int, vals [][]byte, missingMask uint64) error,
-) (int, bool, error) {
-	entry, ok := v.standardFilterShape(sc)
+	cq, ok := convertLeafQuery(query, sc)
 	if !ok {
 		return 0, false, nil
 	}
-	// Resolve all referenced keys in one template pass.
-	if !sc.resolveStandardColumns(entry, query.Preds, query.OrPreds, query.Project, nil) {
-		return 0, false, nil
-	}
-	if !sc.orderPredicates(query.Preds, &sc.pred.index) {
-		return 0, true, nil
-	}
-
-	matched := 0
-	selection := leafSelection{view: v, sc: sc}
-	for base := 0; base < v.rows; base += 256 {
-		chunkRows := min(256, v.rows-base)
-		var mask leafSelMask
-		if !selection.selectChunk(query.Preds, query.OrPreds, base, chunkRows, &mask) {
-			return 0, false, nil
-		}
-		if mask.isZero() {
-			continue
-		}
-
-		// Materialize projected columns for surviving rows.
-		aw := mask.activeWords()
-		for wi := range aw {
-			w := mask.words[wi]
-			for w != 0 {
-				bit := bits.TrailingZeros64(w)
-				w &= w - 1
-				row := base + wi*64 + bit
-				matched++
-				if visit != nil {
-					sc.valBuf = sc.valBuf[:0]
-					var missing uint64
-					for c := range query.Project {
-						if sc.projCols[c] == -1 {
-							sc.vals[c] = nil
-							missing |= uint64(1) << uint(c)
-							continue
-						}
-						if sc.projCols[c] == -2 {
-							sc.vals[c] = sc.constants.value(c)
-							continue
-						}
-						start := len(sc.valBuf)
-						var ok bool
-						sc.valBuf, ok = appendStreamValueVCC1(sc.valBuf, &sc.projStream[c], row, sc)
-						if !ok {
-							return 0, false, nil
-						}
-						sc.vals[c] = sc.valBuf[start:]
-					}
-					if err := visit(row, sc.vals, missing); err != nil {
-						return matched, true, err
-					}
-				}
-				if query.Limit > 0 && matched >= query.Limit {
-					return matched, true, nil
-				}
-			}
-		}
-	}
-	return matched, true, nil
+	cv := v.toCompactLeafView()
+	matched, supported, err = cv.ExecuteLateMat(&cq, &sc.inner, visit)
+	sc.SkippedByTemplate = sc.inner.SkippedByTemplate
+	sc.ShortCircuited = sc.inner.ShortCircuited
+	return matched, supported, err
 }
 
-func (v *CompactPrimaryStripeView) execLateMatUnion(
+// ExecuteLateMatAgg evaluates query over v in compressed space and accumulates
+// specs into acc via compactleaf.
+func (v *CompactPrimaryStripeView) ExecuteLateMatAgg(
 	query *LeafQuery,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
 	sc *LateMatScratch,
-	visit func(row int, vals [][]byte, missingMask uint64) error,
-) (int, bool, error) {
-	u, ok := v.unionShapeEntry(0)
+) (matched int, supported bool, err error) {
+	if v == nil || sc == nil {
+		return 0, false, nil
+	}
+	cq, ok := convertLeafQuery(query, sc)
 	if !ok {
 		return 0, false, nil
 	}
-	kv, ok := sc.resolveUnionPredicates(&u, v.dict, query.Preds, query.OrPreds)
+	var cqp *compactleaf.LeafQuery
+	if query != nil {
+		cqp = &cq
+	}
+	cv := v.toCompactLeafView()
+	matched, supported, err = cv.ExecuteLateMatAgg(cqp, specs, acc, &sc.inner)
+	sc.SkippedByTemplate = sc.inner.SkippedByTemplate
+	sc.ShortCircuited = sc.inner.ShortCircuited
+	return matched, supported, err
+}
+
+// ExecuteLateMatGroupBy runs a compressed-domain GROUP BY over v via compactleaf.
+func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
+	query *LeafQuery,
+	group LeafGroupKey,
+	specs []LeafAggSpec,
+	gs *GroupByScratch,
+) (matched int, supported bool, err error) {
+	return v.ExecuteLateMatGroupByWithJoinFilter(query, group, specs, nil, gs)
+}
+
+// ExecuteLateMatGroupByWithJoinFilter runs a compressed-domain GROUP BY with an
+// optional pushed-down join key filter over v via compactleaf.
+func (v *CompactPrimaryStripeView) ExecuteLateMatGroupByWithJoinFilter(
+	query *LeafQuery,
+	group LeafGroupKey,
+	specs []LeafAggSpec,
+	filter *JoinKeyFilter,
+	gs *GroupByScratch,
+) (matched int, supported bool, err error) {
+	if v == nil || gs == nil {
+		return 0, false, nil
+	}
+	cq, ok := convertLeafQuery(query, &gs.LateMat)
 	if !ok {
 		return 0, false, nil
 	}
-	if kv {
-		return v.execLateMatMultiShape(query, sc, visit)
+	var cqp *compactleaf.LeafQuery
+	if query != nil {
+		cqp = &cq
 	}
-	for i := range query.Project {
-		col, always, varIdx, st, kv, ok := u.resolveKey(v.dict, query.Project[i], sc.unqBuf[:0])
-		if !ok {
-			return 0, false, nil
-		}
-		if kv {
-			return v.execLateMatMultiShape(query, sc, visit)
-		}
-		sc.projCols[i] = col
-		sc.projAlways[i] = always
-		sc.projVarIdx[i] = varIdx
-		sc.projStream[i] = st
-	}
-	if !sc.orderPredicates(query.Preds, &sc.pred.index) {
-		return 0, true, nil
-	}
-
-	matched := 0
-	selection := leafSelection{view: v, sc: sc, union: &u}
-	for base := 0; base < u.rows; base += 256 {
-		chunkRows := min(256, u.rows-base)
-		var mask leafSelMask
-		if !selection.selectChunk(query.Preds, query.OrPreds, base, chunkRows, &mask) {
-			return 0, false, nil
-		}
-		if mask.isZero() {
-			continue
-		}
-
-		aw := mask.activeWords()
-		for wi := range aw {
-			w := mask.words[wi]
-			for w != 0 {
-				bit := bits.TrailingZeros64(w)
-				w &= w - 1
-				row := base + wi*64 + bit
-				matched++
-				if visit != nil {
-					sc.valBuf = sc.valBuf[:0]
-					var missing uint64
-					rm := u.rowMask(row)
-					for c := range query.Project {
-						if sc.projCols[c] < 0 {
-							sc.vals[c] = nil
-							missing |= uint64(1) << uint(c)
-							continue
-						}
-						ord := row
-						if !sc.projAlways[c] {
-							if !u.bitAt(rm, sc.projVarIdx[c]) {
-								sc.vals[c] = nil
-								missing |= uint64(1) << uint(c)
-								continue
-							}
-							ord = u.denseOrdinal(row, sc.projVarIdx[c])
-						}
-						start := len(sc.valBuf)
-						var ok bool
-						sc.valBuf, ok = sc.projStream[c].appendValue(sc.valBuf, ord)
-						if !ok {
-							return 0, false, nil
-						}
-						sc.vals[c] = sc.valBuf[start:]
-					}
-					if err := visit(row, sc.vals, missing); err != nil {
-						return matched, true, err
-					}
-				}
-				if query.Limit > 0 && matched >= query.Limit {
-					return matched, true, nil
-				}
-			}
-		}
-	}
-	return matched, true, nil
+	cv := v.toCompactLeafView()
+	matched, supported, err = cv.ExecuteLateMatGroupByWithJoinFilter(cqp, group, specs, filter, &gs.inner)
+	gs.Groups = gs.inner.Groups
+	gs.LateMat.SkippedByTemplate = gs.inner.LateMat.SkippedByTemplate
+	gs.LateMat.ShortCircuited = gs.inner.LateMat.ShortCircuited
+	return matched, supported, err
 }
 
-// execLateMatMultiShape handles multi-shape leaves and union leaves with KV bags
-// by evaluating row predicates directly from the admitted stripe streams.
-func (v *CompactPrimaryStripeView) execLateMatMultiShape(
-	query *LeafQuery,
-	sc *LateMatScratch,
-	visit func(row int, vals [][]byte, missingMask uint64) error,
-) (int, bool, error) {
-	costOrderPreds(query.Preds, sc.order[:len(query.Preds)])
-	matched := 0
-	for row := range v.rows {
-		match, supported := v.matchesLeafRow(row, query.Preds, query.OrPreds, sc)
-		if !supported {
-			return 0, false, nil
-		}
-		if !match {
-			continue
-		}
-		matched++
-		if visit != nil {
-			sc.valBuf = sc.valBuf[:0]
-			var missing uint64
-			for c := range query.Project {
-				val, present, supported := v.readRowField(row, query.Project[c], sc)
-				if !supported {
-					return 0, false, nil
-				}
-				if !present {
-					sc.vals[c] = nil
-					missing |= uint64(1) << uint(c)
-					continue
-				}
-				start := len(sc.valBuf)
-				sc.valBuf = append(sc.valBuf, val...)
-				sc.vals[c] = sc.valBuf[start:]
-			}
-			if err := visit(row, sc.vals, missing); err != nil {
-				return matched, true, err
-			}
-		}
-		if query.Limit > 0 && matched >= query.Limit {
-			return matched, true, nil
-		}
-	}
-	return matched, true, nil
+func (v *CompactPrimaryStripeView) hasVCC1() bool {
+	return v != nil && len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
 }
 
-// resolveStandardColumns walks the template once. Projection binds streams
-// immediately. Aggregates cache hole numbers and open streams only for
-// surviving rows, so a projection must leave that cache intact.
-func (sc *LateMatScratch) resolveStandardColumns(
-	entry compactPrimaryShapeView, preds, orPreds []LeafPredicate,
-	project [][]byte, specs []LeafAggSpec,
+// loadVCC1RefStreams admits and strictly validates the first
+// min(entry.template.holes, vccMaxRefHoles) streams of entry into refs so
+// CrossDelta and CrossFD streams can resolve acyclic refHole chains with zero
+// heap allocations.
+func loadVCC1RefStreams(
+	entry compactPrimaryShapeView,
+	leafRows int,
+	refs *[vccMaxRefHoles]compactStreamView,
+	refCount *int,
 ) bool {
-	var skel [4096]byte
-	var tape [512]vibejson.IndexEntry
-	src, index, ok := compactProjectionTemplateIndex(entry.template, skel[:], tape[:])
-	if !ok || len(index.Entries) == 0 || index.Entries[0].Kind() != document.Object {
-		return false
+	n := entry.template.holes
+	if n > vccMaxRefHoles {
+		n = vccMaxRefHoles
 	}
-
-	predCols, orCols := &sc.pred.index, &sc.or.index
-	constants := &sc.constants
-	if len(specs) != 0 {
-		predCols, orCols = &sc.pred.aggHoles, &sc.or.aggHoles
-		constants = &sc.tplConstants
-	}
-	constants.buf = constants.buf[:0]
-	for i := range preds {
-		predCols[i] = -1
-	}
-	for i := range orPreds {
-		orCols[i] = -1
-	}
-	for i := range project {
-		sc.projCols[i] = -1
-	}
-	for i := range specs {
-		sc.tplAggHoles[i] = -1
-	}
-
-	entries := index.Entries
-	child, hole := 1, 0
-	for range int(entries[0].Count()) {
-		value := child + 1
-		if value >= len(entries) || entries[child].Flags()&document.TapeFlagKey == 0 {
+	raw := entry.streamRaw
+	for h := range n {
+		st, admitted := admittedCompactStreamWithDict(raw, entry.dict)
+		if !admitted || !st.matchesShapeRows(entry.rows, leafRows) {
+			*refCount = 0
 			return false
 		}
-		key, ok := compactProjectionKeyBytes(src, &entries[child], sc.unqBuf[:0])
-		if !ok {
-			return false
-		}
-		holes, ok := compactProjectionSubtreeHoles(entries, value)
-		if !ok {
-			return false
-		}
-
-		// Multiple predicates and outputs can reference the same member.
-		// Copy its literal or open its stream at most once.
-		var stream *compactStreamView
-		constOff := -1
-		bind := func(col *int, slot int, dst *compactStreamView) bool {
-			switch holes {
-			case 0:
-				raw := src[entries[value].Start:entries[value].End]
-				if constOff < 0 {
-					constOff = len(constants.buf)
-					constants.buf = append(constants.buf, raw...)
-				}
-				*col = -2
-				constants.off[slot] = int32(constOff)
-				constants.length[slot] = int32(len(raw))
-			case 1:
-				*col = hole
-				if len(specs) != 0 {
-					return true
-				}
-				if stream != nil {
-					*dst = *stream
-					return true
-				}
-				st, ok := compactProjectionStreamAt(entry, hole, entry.rows)
-				if !ok {
+		if st.kind == compactStreamCrossDelta {
+			if len(st.data) < vccCrossDeltaHdrBytes {
+				*refCount = 0
+				return false
+			}
+			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+			if refHole >= h || refHole >= vccMaxRefHoles {
+				*refCount = 0
+				return false
+			}
+			ref := &refs[refHole]
+			if st.data[3]&vccStreamFlagDate != 0 {
+				if ref.kind != compactStreamDate {
+					*refCount = 0
 					return false
 				}
-				*dst = st
-				stream = dst
-			default:
-				// Referenced nested values with multiple holes need full decode.
+			} else if !isVCCIntBaseKind(ref.kind) {
+				*refCount = 0
 				return false
 			}
-			return true
-		}
-		for i := range preds {
-			if bytes.Equal(key, preds[i].Key) && !bind(&predCols[i], leafPredSlot+i, &sc.pred.stream[i]) {
+		} else if st.kind == compactStreamCrossFD {
+			if len(st.data) < vccCrossFDHdrBytes || st.dictCount == 0 {
+				*refCount = 0
 				return false
 			}
-		}
-		for i := range orPreds {
-			if bytes.Equal(key, orPreds[i].Key) && !bind(&orCols[i], leafOrSlot+i, &sc.or.stream[i]) {
+			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+			refDictCount := int(binary.LittleEndian.Uint16(st.data[2:]))
+			if refHole >= h || refHole >= vccMaxRefHoles {
+				*refCount = 0
 				return false
 			}
-		}
-		for i := range project {
-			if bytes.Equal(key, project[i]) && !bind(&sc.projCols[i], i, &sc.projStream[i]) {
-				return false
-			}
-		}
-		for i := range specs {
-			if specs[i].Op != LeafAggCountStar && bytes.Equal(key, specs[i].Key) && !bind(&sc.tplAggHoles[i], i, nil) {
+			ref := &refs[refHole]
+			if ref.kind != compactStreamDictionary || ref.dictCount != refDictCount {
+				*refCount = 0
 				return false
 			}
 		}
-
-		hole += holes
-		step := int(entries[value].Next)
-		if step <= 0 || step > len(entries)-value {
-			return false
-		}
-		child = value + step
+		refs[h] = st
+		raw = raw[st.encoded:]
 	}
+	*refCount = n
 	return true
 }
 
-func (u *compactPrimaryUnionView) resolveKey(dict *TableDict, key []byte, unq []byte) (col int, always bool, varIdx int, st compactStreamView, inKV bool, ok bool) {
-	keyCursor := 0
-	streamRaw := u.streamRaw
-	vIdx := 0
-	for c := range u.cols {
-		quoted, nextKey, valid := u.nextKey(keyCursor)
-		if !valid {
-			return -1, false, 0, compactStreamView{}, false, false
-		}
-		keyCursor = nextKey
-		isAlways := u.colAlways(c)
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, dict)
-		if !admitted {
-			return -1, false, 0, compactStreamView{}, false, false
-		}
-		streamRaw = streamRaw[stream.encoded:]
-		name, valid := unquoteUnionKey(quoted, unq[:0])
-		if !valid {
-			return -1, false, 0, compactStreamView{}, false, false
-		}
-		if bytes.Equal(name, key) {
-			return c, isAlways, vIdx, stream, false, true
-		}
-		if !isAlways {
-			vIdx++
-		}
+func walkVCC1Chain(refs *[vccMaxRefHoles]compactStreamView, refCount, hole int, depKind uint8, minHdr int, chain *[vccMaxRefHoles]int) (base, depth int, ok bool) {
+	if hole < 0 || hole >= refCount || hole >= vccMaxRefHoles {
+		return 0, 0, false
 	}
-	if u.hasKV {
-		return -2, false, 0, compactStreamView{}, true, true
+	cur := hole
+	for {
+		st := &refs[cur]
+		if st.kind != depKind {
+			return cur, depth, true
+		}
+		if depth >= vccMaxRefHoles || len(st.data) < minHdr {
+			return 0, 0, false
+		}
+		refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+		if refHole >= cur || refHole >= refCount {
+			return 0, 0, false
+		}
+		chain[depth] = cur
+		depth++
+		cur = refHole
 	}
-	return -1, false, 0, compactStreamView{}, false, true
 }
 
-// readRowField extracts a single top-level field from any row (standard, union,
-// or KV bag) for multi-shape / rare-KV fallback.
-func (v *CompactPrimaryStripeView) readRowField(row int, key []byte, sc *LateMatScratch) (val []byte, present, supported bool) {
-	shape := v.rowShape(row)
-	if shape < 0 || shape >= v.shapeCount {
-		return nil, false, false
-	}
-	ord := v.shapeOrdinal(row, shape)
-	if v.isUnionShape(shape) {
-		u, ok := v.unionShapeEntry(shape)
-		if !ok {
-			return nil, false, false
-		}
-		col, always, varIdx, st, kv, ok := u.resolveKey(v.dict, key, sc.unqBuf[:0])
-		if !ok {
-			return nil, false, false
-		}
-		if col == -1 {
-			return nil, false, true
-		}
-		if !kv {
-			if !always {
-				rm := u.rowMask(ord)
-				if !u.bitAt(rm, varIdx) {
-					return nil, false, true
-				}
-				ord = u.denseOrdinal(ord, varIdx)
-			}
-			out, ok := st.appendValue(sc.rawBuf[:0], ord)
-			if !ok {
-				return nil, false, false
-			}
-			sc.rawBuf = out
-			return out, true, true
-		}
-		// Scan KV bag trailer for rare singleton key.
-		kvRaw := u.streamRaw
-		for range u.cols {
-			s, ok := admittedCompactStreamWithDict(kvRaw, v.dict)
-			if !ok {
-				return nil, false, false
-			}
-			kvRaw = kvRaw[s.encoded:]
-		}
-		kvView, ok := openUnionKVWithDict(kvRaw, u.rows, v.dict)
-		if !ok {
-			return nil, false, false
-		}
-		ks, kc, ok := kvView.rowRange(ord)
-		if !ok {
-			return nil, false, false
-		}
-		for i := range kc {
-			quoted, ok := kvView.keys.appendValue(sc.keyBuf[:0], ks+i)
-			if !ok {
-				return nil, false, false
-			}
-			name, ok := unquoteUnionKey(quoted, sc.unqBuf[:0])
-			if !ok {
-				return nil, false, false
-			}
-			if bytes.Equal(name, key) {
-				out, ok := kvView.vals.appendValue(sc.rawBuf[:0], ks+i)
-				if !ok {
-					return nil, false, false
-				}
-				sc.rawBuf = out
-				return out, true, true
-			}
-		}
-		return nil, false, true
-	}
-
-	entry, ok := v.shapeEntry(shape)
+func resolveVCC1IntAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (val int64, isDate, ok bool) {
+	var chain [vccMaxRefHoles]int
+	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossDelta, vccCrossDeltaHdrBytes, &chain)
 	if !ok {
-		return nil, false, false
+		return 0, false, false
 	}
-	var skel [4096]byte
-	var tape [512]vibejson.IndexEntry
-	src, index, ok := compactProjectionTemplateIndex(entry.template, skel[:], tape[:])
-	if !ok || len(index.Entries) == 0 || index.Entries[0].Kind() != document.Object {
-		return nil, false, false
+	val, ok = refs[base].vccIntAt(row)
+	if !ok {
+		return 0, false, false
 	}
-	entries := index.Entries
-	child, hole := 1, 0
-	for range int(entries[0].Count()) {
-		value := child + 1
-		if value >= len(entries) || entries[child].Flags()&document.TapeFlagKey == 0 {
-			return nil, false, false
+	isDate = refs[base].kind == compactStreamDate
+	for i := depth - 1; i >= 0; i-- {
+		if val, isDate, ok = refs[chain[i]].decodeCrossDeltaAt(row, val); !ok {
+			return 0, false, false
 		}
-		k, ok := compactProjectionKeyBytes(src, &entries[child], sc.unqBuf[:0])
-		if !ok {
-			return nil, false, false
-		}
-		holes, ok := compactProjectionSubtreeHoles(entries, value)
-		if !ok {
-			return nil, false, false
-		}
-		if holes == 0 && bytes.Equal(k, key) {
-			rawConst := src[entries[value].Start:entries[value].End]
-			sc.rawBuf = append(sc.rawBuf[:0], rawConst...)
-			return sc.rawBuf, true, true
-		}
-		if holes > 1 && bytes.Equal(k, key) {
-			return nil, false, false
-		}
-		if holes == 1 && bytes.Equal(k, key) {
-			if v.hasVCC1() {
-				if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
-					return nil, false, false
-				}
-				sc.vccRefValid = true
-			} else {
-				sc.vccRefValid = false
-			}
-			st, ok := compactProjectionStreamAt(entry, hole, entry.rows)
-			if !ok {
-				return nil, false, false
-			}
-			out, ok := appendStreamValueVCC1(sc.rawBuf[:0], &st, ord, sc)
-			if !ok {
-				return nil, false, false
-			}
-			sc.rawBuf = out
-			return out, true, true
-		}
-		hole += holes
-		step := int(entries[value].Next)
-		if step <= 0 || step > len(entries)-value {
-			return nil, false, false
-		}
-		child = value + step
 	}
-	return nil, false, true
+	return val, isDate, true
+}
+
+func resolveVCC1DictIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole, row int) (uint32, bool) {
+	var chain [vccMaxRefHoles]int
+	base, depth, ok := walkVCC1Chain(refs, refCount, hole, compactStreamCrossFD, vccCrossFDHdrBytes, &chain)
+	if !ok {
+		return 0, false
+	}
+	refID, ok := refs[base].vccDictIDAt(row)
+	if !ok {
+		return 0, false
+	}
+	for i := depth - 1; i >= 0; i-- {
+		bID, bOK := refs[chain[i]].crossFDIDAt(row, refID)
+		if !bOK {
+			return 0, false
+		}
+		refID = uint32(bID)
+	}
+	return refID, true
+}
+
+func (st *compactStreamView) decodeCrossDeltaValueAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (val int64, isDate, ok bool) {
+	if st.kind != compactStreamCrossDelta || len(st.data) < vccCrossDeltaHdrBytes {
+		return 0, false, false
+	}
+	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+	refVal, _, refOK := resolveVCC1IntAt(refs, refCount, refHole, row)
+	if !refOK {
+		return 0, false, false
+	}
+	return st.decodeCrossDeltaAt(row, refVal)
+}
+
+func (st *compactStreamView) decodeCrossFDValueIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (int, bool) {
+	if st.kind != compactStreamCrossFD || len(st.data) < vccCrossFDHdrBytes {
+		return 0, false
+	}
+	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+	refID, refOK := resolveVCC1DictIDAt(refs, refCount, refHole, row)
+	if !refOK {
+		return 0, false
+	}
+	return st.crossFDIDAt(row, refID)
+}
+
+func vcc1SeekRow(excData []byte, excCount, stride, targetRow int, curIdx *int) (int, bool) {
+	idx := *curIdx
+	for idx < excCount && int(binary.LittleEndian.Uint16(excData[idx*stride:])) < targetRow {
+		idx++
+	}
+	*curIdx = idx
+	if idx < excCount && int(binary.LittleEndian.Uint16(excData[idx*stride:])) == targetRow {
+		return idx * stride, true
+	}
+	return 0, false
+}
+
+func vcc1CrossFDExcSeek(excData []byte, excCount, stride, targetRow int, curIdx *int) (bID int, hit bool) {
+	off, ok := vcc1SeekRow(excData, excCount, stride, targetRow, curIdx)
+	if !ok {
+		return 0, false
+	}
+	if stride == 3 {
+		return int(excData[off+2]), true
+	}
+	return int(binary.LittleEndian.Uint16(excData[off+2:])), true
 }

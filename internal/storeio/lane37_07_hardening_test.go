@@ -90,14 +90,6 @@ func TestCompareNumberToIntTrailingExponentNoPanic(t *testing.T) {
 }
 
 func TestCompactLeafFilterSIMDShortDataNoPanic(t *testing.T) {
-	buf := make([]byte, 16)
-	_, _, _ = sumMinMaxPacked8SIMD(buf, 100)
-	_, _, _ = sumMinMaxPacked16SIMD(buf, 100)
-	_, _, _ = sumMinMaxPacked32SIMD(buf, 100)
-	_, _, _ = sumMinMaxPacked8Scalar(buf, 100)
-	_, _, _ = sumMinMaxPacked16Scalar(buf, 100)
-	_, _, _ = sumMinMaxPacked32Scalar(buf, 100)
-	_ = popcountBytesMasked(buf, 10000)
 	var bf SplitBlockBloom64
 	bf.ResetWithMaxBytes(math.MaxInt, 4096)
 	if got := bf.LenBlocks(); got != 4096/64 {

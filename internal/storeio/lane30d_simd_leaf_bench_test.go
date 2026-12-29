@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -188,38 +187,6 @@ func BenchmarkLane30DLateMatAgg(b *testing.B) {
 	})
 }
 
-func BenchmarkLane30DSumMinMaxSIMD(b *testing.B) {
-	rng := rand.New(rand.NewPCG(1, 2))
-	buf8 := make([]byte, 4096)
-	buf16 := make([]byte, 4096*2)
-	for i := range buf8 {
-		buf8[i] = byte(rng.Uint32())
-	}
-	for i := range buf16 {
-		buf16[i] = byte(rng.Uint32())
-	}
-	b.Run("packed8_4096", func(b *testing.B) {
-		b.ReportAllocs()
-		var s uint64
-		for b.Loop() {
-			s, _, _ = sumMinMaxPacked8SIMD(buf8, 4096)
-		}
-		if s == 0 {
-			b.Fatal("zero")
-		}
-	})
-	b.Run("packed16_4096", func(b *testing.B) {
-		b.ReportAllocs()
-		var s uint64
-		for b.Loop() {
-			s, _, _ = sumMinMaxPacked16SIMD(buf16, 4096)
-		}
-		if s == 0 {
-			b.Fatal("zero")
-		}
-	})
-}
-
 func BenchmarkLane30DALPDecimalFilter(b *testing.B) {
 	const n = 4096
 	corpora := makeALPCorpora(n)
@@ -242,55 +209,6 @@ func BenchmarkLane30DALPDecimalFilter(b *testing.B) {
 				}
 			}
 		})
-	}
-}
-
-func TestLane30DSumMinMaxPackedParity(t *testing.T) {
-	rng := rand.New(rand.NewPCG(30, 909))
-	sizes := []int{0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 512, 4096}
-	maxBuf := make([]byte, 4096*4)
-	for i := range maxBuf {
-		maxBuf[i] = byte(rng.Uint32())
-	}
-	for _, n := range sizes {
-		s1, mn1, mx1 := sumMinMaxPacked8SIMD(maxBuf[:n], n)
-		s2, mn2, mx2 := sumMinMaxPacked8Scalar(maxBuf[:n], n)
-		if s1 != s2 || mn1 != mn2 || mx1 != mx2 {
-			t.Fatalf("packed8 n=%d: got (%d,%d,%d) want (%d,%d,%d)", n, s1, mn1, mx1, s2, mn2, mx2)
-		}
-		p1, pmn1, pmx1 := sumMinMaxPacked16SIMD(maxBuf[:n*2], n)
-		p2, pmn2, pmx2 := sumMinMaxPacked16Scalar(maxBuf[:n*2], n)
-		if p1 != p2 || pmn1 != pmn2 || pmx1 != pmx2 {
-			t.Fatalf("packed16 n=%d: got (%d,%d,%d) want (%d,%d,%d)", n, p1, pmn1, pmx1, p2, pmn2, pmx2)
-		}
-		q1, qmn1, qmx1 := sumMinMaxPacked32SIMD(maxBuf[:n*4], n)
-		q2, qmn2, qmx2 := sumMinMaxPacked32Scalar(maxBuf[:n*4], n)
-		if q1 != q2 || qmn1 != qmn2 || qmx1 != qmx2 {
-			t.Fatalf("packed32 n=%d: got (%d,%d,%d) want (%d,%d,%d)", n, q1, qmn1, qmx1, q2, qmn2, qmx2)
-		}
-	}
-	// Overflow boundary: all 0xff bytes across > 63*64 bytes (triggers multiple flushes).
-	allFF := make([]byte, 8192)
-	for i := range allFF {
-		allFF[i] = 0xff
-	}
-	s1, mn1, mx1 := sumMinMaxPacked8SIMD(allFF, len(allFF))
-	if s1 != uint64(len(allFF))*255 || mn1 != 255 || mx1 != 255 {
-		t.Fatalf("packed8 allFF: got (%d,%d,%d)", s1, mn1, mx1)
-	}
-	// Overflow boundary for packed16: all 0xffff.
-	p1, pmn1, pmx1 := sumMinMaxPacked16SIMD(allFF, len(allFF)/2)
-	if p1 != uint64(len(allFF)/2)*65535 || pmn1 != 65535 || pmx1 != 65535 {
-		t.Fatalf("packed16 allFFFF: got (%d,%d,%d)", p1, pmn1, pmx1)
-	}
-	// Overflow boundary for packed32: all 0xffffffff.
-	big32 := make([]byte, 512*4)
-	for i := range 512 {
-		binary.LittleEndian.PutUint32(big32[i*4:], math.MaxUint32)
-	}
-	q1, qmn1, qmx1 := sumMinMaxPacked32SIMD(big32, 512)
-	if q1 != uint64(512)*math.MaxUint32 || qmn1 != math.MaxUint32 || qmx1 != math.MaxUint32 {
-		t.Fatalf("packed32 allFFFFFFFF: got (%d,%d,%d)", q1, qmn1, qmx1)
 	}
 }
 
@@ -461,8 +379,8 @@ func TestLane30DLateMatAggFusionParityAndZeroAllocs(t *testing.T) {
 						continue
 					}
 					if raw := fields[string(sp.Key)]; raw != nil {
-						if !sp.aggregateRaw(raw, &want[a]) {
-							t.Fatalf("aggregateRaw failed row=%d agg=%d raw=%q", r, a, raw)
+						if !testAggregateRaw(sp, raw, &want[a]) {
+							t.Fatalf("testAggregateRaw failed row=%d agg=%d raw=%q", r, a, raw)
 						}
 					}
 				}

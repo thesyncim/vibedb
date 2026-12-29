@@ -206,14 +206,14 @@ func TestVCC1LateMatFilterAggGroupByParityAndZeroAllocs(t *testing.T) {
 				wantGrpSum[k] += upd
 				wantGrpCnt[k]++
 			}
-			gotGroups := gs.Groups
+			gotGroups := gs.Finalize()
 			if len(gotGroups) != len(wantGrpCnt) {
 				t.Fatalf("GroupBy groups=%d want=%d", len(gotGroups), len(wantGrpCnt))
 			}
 			for _, g := range gotGroups {
 				k := "null"
 				if !g.IsNull {
-					k = string(gs.keyBuf[g.KeyOff : g.KeyOff+g.KeyLen])
+					k = string(g.KeyRaw)
 				}
 				if g.Aggs[0].Count != wantGrpCnt[k] || g.Aggs[1].IntVal != wantGrpSum[k] {
 					t.Fatalf("group %s got=(cnt=%d sum=%d) want=(cnt=%d sum=%d)",

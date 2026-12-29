@@ -1,62 +1,13 @@
 package storeio
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"testing"
 )
 
 func TestLateMatGroupByAndSIMD(t *testing.T) {
-	// 1. Differential parity for SIMD kernels across lengths 0..257.
-	rng := rand.New(rand.NewSource(99))
-	buf := make([]byte, 257*2)
-	for i := range buf {
-		buf[i] = byte(rng.Intn(256))
-	}
-	for n := 0; n <= 257; n++ {
-		s1, mn1, mx1 := sumMinMaxPacked8SIMD(buf[:n], n)
-		s2, mn2, mx2 := sumMinMaxPacked8Scalar(buf[:n], n)
-		if s1 != s2 || mn1 != mn2 || mx1 != mx2 {
-			t.Fatalf("packed8 n=%d got=(%d,%d,%d) want=(%d,%d,%d)", n, s1, mn1, mx1, s2, mn2, mx2)
-		}
-		if n <= 257 {
-			p1, pmn1, pmx1 := sumMinMaxPacked16SIMD(buf[:n*2], n)
-			p2, pmn2, pmx2 := sumMinMaxPacked16Scalar(buf[:n*2], n)
-			if p1 != p2 || pmn1 != pmn2 || pmx1 != pmx2 {
-				t.Fatalf("packed16 n=%d got=(%d,%d,%d) want=(%d,%d,%d)", n, p1, pmn1, pmx1, p2, pmn2, pmx2)
-			}
-		}
-		c1 := popcountBytesSIMD(buf[:n])
-		c2 := popcountBytesScalar(buf[:n])
-		if c1 != c2 {
-			t.Fatalf("popcount n=%d got=%d want=%d", n, c1, c2)
-		}
-	}
-
-	// Verify uint16 accumulator flush boundary (>255*16 = 4080 bytes) with all 0xff!
-	const big = 5000
-	ones := make([]byte, big)
-	for i := range ones {
-		ones[i] = 0xff
-	}
-	s1, mn1, mx1 := sumMinMaxPacked8SIMD(ones, big)
-	s2, mn2, mx2 := sumMinMaxPacked8Scalar(ones, big)
-	if s1 != s2 || mn1 != mn2 || mx1 != mx2 || s1 != uint64(big)*255 {
-		t.Fatalf("packed8 big got=(%d,%d,%d) want=(%d,%d,%d)", s1, mn1, mx1, s2, mn2, mx2)
-	}
-
-	// Verify uint16x8->uint32x4 flush boundary on packed16 (big16 = 70000*8? keep quick check with 1024 all 0xffff).
-	big16 := make([]byte, 1024*2)
-	for i := range 1024 {
-		binary.LittleEndian.PutUint16(big16[i*2:], 0xffff)
-	}
-	p1, pmn1, pmx1 := sumMinMaxPacked16SIMD(big16, 1024)
-	if p1 != uint64(1024)*0xffff || pmn1 != 0xffff || pmx1 != 0xffff {
-		t.Fatalf("packed16 all-max got=(%d,%d,%d)", p1, pmn1, pmx1)
-	}
-
-	// 2. TableDict VTD1/VFD1/VFC1 GROUP BY with ALP1 decimals & 0-alloc gate.
+	// TableDict VTD1/VFD1/VFC1 GROUP BY with ALP1 decimals & 0-alloc gate.
 	train, _ := makeRichLateMatRecords(128, 1)
 	test, _ := makeRichLateMatRecords(128, 2)
 	dict := buildTableDictFromStripe(t, train)
