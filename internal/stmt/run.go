@@ -10,10 +10,35 @@ package stmt
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
+
+func growSlice[T any](s []T, n int) []T { return slices.Grow(s[:0], n)[:n] }
+
+func applyRules(ctx context.Context, rules Rules, in, out *tableaccess.Changes, emit func(batch *tableaccess.Changes, allInOne bool) error) error {
+	if rules == nil {
+		if err := emit(in, true); err != nil {
+			return err
+		}
+	} else {
+		for from := 0; from < in.Len(); {
+			out.Reset()
+			n, refused := rules.Apply(ctx, in, from, out)
+			if err := emit(out, refused == nil && n == in.Len()); err != nil {
+				return err
+			}
+			if refused != nil {
+				return refused
+			}
+			from += n
+		}
+	}
+	in.Reset()
+	return nil
+}
 
 // Source produces a statement's changes: VALUES, a query, the rows an UPDATE
 // or DELETE selects, or a MERGE's actions. It reads tables through scans,
@@ -176,25 +201,9 @@ func (w *Write) run(src Source) error {
 // source has no more.
 func (w *Write) flush(last bool) error {
 	whole := last && w.to.Whole && len(w.to.After) == 0
-	if w.to.Rules == nil {
-		if err := w.apply(&w.in, whole); err != nil {
-			return err
-		}
-	} else {
-		for from := 0; from < w.in.Len(); {
-			w.out.Reset()
-			n, refused := w.to.Rules.Apply(w.ctx, &w.in, from, &w.out)
-			if err := w.apply(&w.out, whole && refused == nil && n == w.in.Len()); err != nil {
-				return err
-			}
-			if refused != nil {
-				return refused
-			}
-			from += n
-		}
-	}
-	w.in.Reset()
-	return nil
+	return applyRules(w.ctx, w.to.Rules, &w.in, &w.out, func(batch *tableaccess.Changes, allInOne bool) error {
+		return w.apply(batch, whole && allInOne)
+	})
 }
 
 // apply writes one batch. whole says nothing can fail after it.

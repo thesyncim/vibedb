@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math/bits"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
@@ -114,25 +113,9 @@ func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 
 // take decides the rows waiting in u.in and empties it.
 func (u *Upsert) take() error {
-	if u.Rules == nil {
-		if err := u.decide(&u.in); err != nil {
-			return err
-		}
-	} else {
-		for from := 0; from < u.in.Len(); {
-			u.ready.Reset()
-			n, refused := u.Rules.Apply(u.ctx, &u.in, from, &u.ready)
-			if err := u.decide(&u.ready); err != nil {
-				return err
-			}
-			if refused != nil {
-				return refused
-			}
-			from += n
-		}
-	}
-	u.in.Reset()
-	return nil
+	return applyRules(u.ctx, u.Rules, &u.in, &u.ready, func(batch *tableaccess.Changes, _ bool) error {
+		return u.decide(batch)
+	})
 }
 
 // decide turns proposed rows into changes and has them written.
@@ -146,8 +129,8 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 		u.oneKey[0], u.oneDoc[0] = rows.New(0)
 		keys, docs = u.oneKey[:], u.oneDoc[:]
 	} else {
-		u.keys = slices.Grow(u.keys[:0], n)[:n]
-		u.docs = slices.Grow(u.docs[:0], n)[:n]
+		u.keys = growSlice(u.keys, n)
+		u.docs = growSlice(u.docs, n)
 		for i := range n {
 			u.keys[i], u.docs[i] = rows.New(i)
 		}
@@ -187,7 +170,7 @@ func (u *Upsert) write() error {
 
 // look finds the rows that keys and docs conflict with.
 func (u *Upsert) look(l *lookup, keys, docs [][]byte) error {
-	l.found = slices.Grow(l.found[:0], len(keys))[:len(keys)]
+	l.found = growSlice(l.found, len(keys))
 	clear(l.found)
 	l.holders.Reset()
 	l.checked = false
@@ -202,11 +185,11 @@ func (u *Upsert) look(l *lookup, keys, docs [][]byte) error {
 	if held == 0 || !u.wrote {
 		return nil
 	}
-	l.keys = slices.Grow(l.keys[:0], held)[:held]
+	l.keys = growSlice(l.keys, held)
 	for i := range held {
 		l.keys[i] = l.holders.Key(i)
 	}
-	l.touched = slices.Grow(l.touched[:0], held)[:held]
+	l.touched = growSlice(l.touched, held)
 	clear(l.touched)
 	l.checked = true
 	return u.Writer.Touched(u.ctx, u.since, l.keys, l.touched)

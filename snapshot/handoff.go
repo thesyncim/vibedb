@@ -370,6 +370,26 @@ func checkClaimHolder(state, owner string) error {
 	return nil
 }
 
+func (h Handoff) pollState(ctx context.Context, ticket string, idle time.Duration, check func(state string) (done bool, err error), wrapReadErr error) error {
+	timer := time.NewTicker(idle)
+	defer timer.Stop()
+	r := handoffRead{args: [1]any{ticket}}
+	for {
+		state, err := r.read(ctx, h.Ledger)
+		if err != nil {
+			return errors.Join(wrapReadErr, err)
+		}
+		if done, err := check(state); done || err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // Cutover keeps the original connections open during catch-up. Once a
 // candidate has verified the seed and caught up, fence the remaining writes
 // and publish their exact final position. The handler must remain available
@@ -379,26 +399,15 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 		return errors.New("expected local publisher and positive poll interval")
 	}
 	wait := func(ticket string) error {
-		timer := time.NewTicker(idle)
-		defer timer.Stop()
-		r := handoffRead{args: [1]any{ticket}}
-		for {
-			state, e := r.read(ctx, h.Ledger)
-			if e != nil {
-				return e
-			}
+		return h.pollState(ctx, ticket, idle, func(state string) (bool, error) {
 			if state == "ready" {
-				return nil
+				return true, nil
 			}
 			if state != "" {
-				return ErrSuperseded
+				return false, ErrSuperseded
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
+			return false, nil
+		}, nil)
 	}
 retry:
 	// Bound catch-up under sustained row traffic. The second pass covers
@@ -476,29 +485,18 @@ retry:
 // Resume therefore returns ErrNotReady until a candidate has won the CAS.
 func (h Handoff) releaseSuffix(ctx context.Context, ticket string, idle time.Duration) error {
 	_, insertErr := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'fenced')", ticket)
-	r := handoffRead{args: [1]any{ticket}}
-	timer := time.NewTicker(idle)
-	defer timer.Stop()
-	for {
-		state, err := r.read(ctx, h.Ledger)
-		if err != nil {
-			return errors.Join(insertErr, err)
-		}
+	return h.pollState(ctx, ticket, idle, func(state string) (bool, error) {
 		switch {
 		case state == "ready":
 			// A fast candidate registered before the insert.
-			return h.release(ctx, ticket)
+			return true, h.release(ctx, ticket)
 		case state == "released" || validSnapshotID(state):
-			return nil
+			return true, nil
 		case state != "fenced":
-			return errors.Join(insertErr, ErrNotReady)
+			return false, errors.Join(insertErr, ErrNotReady)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
+		return false, nil
+	}, insertErr)
 }
 
 // OpenFencedCursor serves the last synced journal after a publisher exit.

@@ -204,11 +204,5 @@ func (r *DurableReader) visitDoc(doc []byte) error { return r.visitRow(nil, doc)
 // decoded straight into the batch buffer, and hands the survivors to the
 // sink. Rejected rows drop out by offset; no surviving row is copied again.
 func (r *DurableReader) flush() error {
-	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
-		return err
-	}
-	if r.batch.Len() == 0 {
-		return nil
-	}
-	return r.sink(&r.batch)
+	return r.eval.flushBatch(r.push, &r.batch, r.sink)
 }

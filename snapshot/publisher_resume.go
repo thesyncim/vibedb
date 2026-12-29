@@ -92,7 +92,7 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 	if err != nil {
 		return err
 	}
-	if len(raw) > 4<<20-sha256.Size {
+	if len(raw) > manifestLimit-sha256.Size {
 		return storeio.ErrJournalGap
 	}
 	digest := sha256.Sum256(raw)
@@ -113,7 +113,7 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 func (c *Cursor) readPublisherState(saved *publisherState) ([32]byte, bool) {
 	block := imageblock.Borrow()
 	defer block.Release()
-	raw, err := dbimage.ReadInto(filepath.Join(c.root, publisherCheckpoint), 4<<20, block[:])
+	raw, err := dbimage.ReadInto(filepath.Join(c.root, publisherCheckpoint), manifestLimit, block[:])
 	if err != nil || len(raw) <= sha256.Size {
 		return [32]byte{}, false
 	}
@@ -127,7 +127,7 @@ func (c *Cursor) readPublisherState(saved *publisherState) ([32]byte, bool) {
 	if err != nil || !validSnapshotID(id) || string(current) != id {
 		return [32]byte{}, false
 	}
-	data, err := dbimage.ReadInto(filepath.Join(c.root, id+".manifest"), 4<<20, block[:])
+	data, err := dbimage.ReadInto(filepath.Join(c.root, id+".manifest"), manifestLimit, block[:])
 	if err != nil {
 		return [32]byte{}, false
 	}

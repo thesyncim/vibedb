@@ -55,6 +55,15 @@ func (p *Pushdown) AppendBinary(dst []byte) []byte {
 	return dst
 }
 
+// stackSlice returns a zero-length slice backed by buf when n fits, or a heap
+// slice capped at maxCap otherwise.
+func stackSlice[T any](buf *[8]T, n, maxCap int) []T {
+	if n <= len(buf) {
+		return buf[:0]
+	}
+	return make([]T, 0, min(n, maxCap))
+}
+
 // DecodePushdown compiles a spec from its wire form. It reports the bytes it
 // consumed, so a request can carry the spec ahead of other fields.
 func DecodePushdown(src []byte) (*Pushdown, int, error) {
@@ -64,12 +73,7 @@ func DecodePushdown(src []byte) (*Pushdown, int, error) {
 		return nil, 0, d.err
 	}
 	var colBuf [8]Column
-	var columns []Column
-	if ncols <= len(colBuf) {
-		columns = colBuf[:0]
-	} else {
-		columns = make([]Column, 0, min(ncols, len(src)/2))
-	}
+	columns := stackSlice(&colBuf, ncols, len(src)/2)
 	for i := 0; i < ncols && d.err == nil; i++ {
 		// NewPushdownColumns copies every name into its own immutable slab.
 		name := byteview.String(d.bytes())
@@ -80,12 +84,7 @@ func DecodePushdown(src []byte) (*Pushdown, int, error) {
 		return nil, 0, d.err
 	}
 	var termBuf [8]Term
-	var terms []Term
-	if nterms <= len(termBuf) {
-		terms = termBuf[:0]
-	} else {
-		terms = make([]Term, 0, min(nterms, len(src)/2))
-	}
+	terms := stackSlice(&termBuf, nterms, len(src)/2)
 	for i := 0; i < nterms && d.err == nil; i++ {
 		t := Term{Column: d.count(), Op: Op(d.byte())}
 		if t.Op != OpIsNull && t.Op != OpNotNull {
@@ -110,13 +109,8 @@ func DecodePushdown(src []byte) (*Pushdown, int, error) {
 	var projBuf [8]int
 	var project []int
 	if n := d.count(); n > 0 {
-		nproj := n - 1
-		if nproj <= len(projBuf) {
-			project = projBuf[:0]
-		} else {
-			project = make([]int, 0, min(nproj, len(src)))
-		}
-		for i := 0; i < nproj && d.err == nil; i++ {
+		project = stackSlice(&projBuf, n-1, len(src))
+		for i := 0; i < n-1 && d.err == nil; i++ {
 			project = append(project, d.count())
 		}
 	}

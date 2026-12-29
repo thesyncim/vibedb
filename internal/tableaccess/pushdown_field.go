@@ -40,6 +40,64 @@ func skipKey(b []byte, i int) (int, bool) {
 	return 0, false
 }
 
+// openJSONObj skips optional leading whitespace, consumes '{', and skips
+// whitespace before the first member or closing '}'.
+func openJSONObj(doc []byte) (int, bool) {
+	n := len(doc)
+	if n == 0 {
+		return 0, false
+	}
+	i := 0
+	if doc[0] != '{' {
+		i = skipWS(doc, 0)
+		if i >= n || doc[i] != '{' {
+			return 0, false
+		}
+	}
+	return skipWS(doc, i+1), true
+}
+
+// skipColonValue advances past ':', optional whitespace, and one JSON value.
+func skipColonValue(doc []byte, i int) (start, end int, ok bool) {
+	n := len(doc)
+	if i < n && doc[i] <= ' ' {
+		i = skipWS(doc, i)
+	}
+	if i >= n || doc[i] != ':' {
+		return 0, 0, false
+	}
+	i++
+	if i < n && doc[i] <= ' ' {
+		i = skipWS(doc, i)
+	}
+	end = skipValue(doc, i)
+	return i, end, end >= 0
+}
+
+// nextJSONMember advances past a member value's trailing whitespace and either
+// reports the closing '}' (done=true) or consumes ',' and whitespace before the
+// next key.
+func nextJSONMember(doc []byte, i int) (next int, done, ok bool) {
+	n := len(doc)
+	if i < n && doc[i] <= ' ' {
+		i = skipWS(doc, i)
+	}
+	if i >= n {
+		return 0, false, false
+	}
+	if doc[i] == '}' {
+		return i, true, true
+	}
+	if doc[i] != ',' {
+		return 0, false, false
+	}
+	i++
+	if i < n && doc[i] <= ' ' {
+		i = skipWS(doc, i)
+	}
+	return i, false, true
+}
+
 // topField finds the last top-level member of doc named name and returns
 // its value bytes. Stored documents were validated when written, so it
 // scans structure without validating it again: one pass over the bytes,
@@ -48,21 +106,11 @@ func skipKey(b []byte, i int) (int, bool) {
 // not an object it can scan this way (a key written with escapes, or
 // malformed bytes); the caller then uses the validating path.
 func topField(doc []byte, name string) (val []byte, found, ok bool) {
-	n := len(doc)
-	if n == 0 {
+	i, objOK := openJSONObj(doc)
+	if !objOK {
 		return nil, false, false
 	}
-	i := 0
-	if doc[0] != '{' {
-		i = skipWS(doc, 0)
-		if i >= n || doc[i] != '{' {
-			return nil, false, false
-		}
-	}
-	i++
-	if i < n && doc[i] <= ' ' {
-		i = skipWS(doc, i)
-	}
+	n := len(doc)
 	if i < n && doc[i] == '}' {
 		return nil, false, true
 	}
@@ -81,40 +129,19 @@ func topField(doc []byte, name string) (val []byte, found, ok bool) {
 		}
 		keyStart := i + 1
 		keyLen := j - keyStart
-		i = j + 1
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		if i >= n || doc[i] != ':' {
-			return nil, false, false
-		}
-		i++
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		start := i
-		i = skipValue(doc, i)
-		if i < 0 {
+		start, end, valOK := skipColonValue(doc, j+1)
+		if !valOK {
 			return nil, false, false
 		}
 		if keyLen == nameLen && (nameLen == 0 || (doc[keyStart] == nameFirst && string(doc[keyStart:j]) == name)) {
-			val, found = doc[start:i], true
+			val, found = doc[start:end], true
 		}
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		if i >= n {
+		var done bool
+		if i, done, ok = nextJSONMember(doc, end); !ok {
 			return nil, false, false
 		}
-		if doc[i] == '}' {
+		if done {
 			return val, found, true
-		}
-		if doc[i] != ',' {
-			return nil, false, false
-		}
-		i++
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
 		}
 	}
 	return nil, false, false
@@ -124,21 +151,11 @@ func topField(doc []byte, name string) (val []byte, found, ok bool) {
 // in a single pass over doc. It reports ok=false when doc has an escaped key,
 // is not an object, or is malformed; the caller then uses the validating path.
 func (pf *projFast) topFieldsInto(doc []byte, starts, ends *[maxMultiProject]int) (present uint16, ok bool) {
-	n := len(doc)
-	if n == 0 {
+	i, objOK := openJSONObj(doc)
+	if !objOK {
 		return 0, false
 	}
-	i := 0
-	if doc[0] != '{' {
-		i = skipWS(doc, 0)
-		if i >= n || doc[i] != '{' {
-			return 0, false
-		}
-	}
-	i++
-	if i < n && doc[i] <= ' ' {
-		i = skipWS(doc, i)
-	}
+	n := len(doc)
 	if i < n && doc[i] == '}' {
 		return 0, true
 	}
@@ -151,20 +168,8 @@ func (pf *projFast) topFieldsInto(doc []byte, starts, ends *[maxMultiProject]int
 			return 0, false
 		}
 		key := doc[i+1 : j]
-		i = j + 1
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		if i >= n || doc[i] != ':' {
-			return 0, false
-		}
-		i++
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		start := i
-		i = skipValue(doc, i)
-		if i < 0 {
+		start, end, valOK := skipColonValue(doc, j+1)
+		if !valOK {
 			return 0, false
 		}
 		var mask uint16
@@ -178,25 +183,16 @@ func (pf *projFast) topFieldsInto(doc []byte, starts, ends *[maxMultiProject]int
 			mask &= mask - 1
 			if string(key) == pf.names[k] {
 				starts[k] = start
-				ends[k] = i
+				ends[k] = end
 				present |= uint16(1) << uint(k)
 			}
 		}
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
-		}
-		if i >= n {
+		var done bool
+		if i, done, ok = nextJSONMember(doc, end); !ok {
 			return 0, false
 		}
-		if doc[i] == '}' {
+		if done {
 			return present, true
-		}
-		if doc[i] != ',' {
-			return 0, false
-		}
-		i++
-		if i < n && doc[i] <= ' ' {
-			i = skipWS(doc, i)
 		}
 	}
 	return 0, false

@@ -303,7 +303,7 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 			}
 			return id, nil
 		}
-		data, e := dbimage.ReadFile(filepath.Join(root, string(old)+".manifest"), 4<<20)
+		data, e := dbimage.ReadFile(filepath.Join(root, string(old)+".manifest"), manifestLimit)
 		if e != nil {
 			return "", e
 		}
@@ -312,7 +312,7 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 			return "", e
 		}
 	}
-	data, err := p.metadata(ctx, id+".manifest", 4<<20)
+	data, err := p.metadata(ctx, id+".manifest", manifestLimit)
 	if err != nil {
 		return "", err
 	}

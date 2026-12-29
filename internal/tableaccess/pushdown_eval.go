@@ -2,6 +2,7 @@ package tableaccess
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math/bits"
 
@@ -54,25 +55,9 @@ func (e *PushEval) Apply(p *Pushdown, b *RowBatch, from int) error {
 			if err != nil {
 				return err
 			}
-			if len(b.views) != 0 {
-				views := b.views
-				for _, r := range sel {
-					src := lo + int(r)
-					if w != src {
-						views[2*w], views[2*w+1] = views[2*src], views[2*src+1]
-					}
-					w++
-				}
-			} else {
-				off := b.off
-				for _, r := range sel {
-					src := lo + int(r)
-					if w != src {
-						d, s := 3*w, 3*src
-						off[d], off[d+1], off[d+2] = off[s], off[s+1], off[s+2]
-					}
-					w++
-				}
+			for _, r := range sel {
+				b.moveRow(w, lo+int(r))
+				w++
 			}
 		}
 		b.truncate(w)
@@ -95,11 +80,7 @@ func (e *PushEval) selectChunk(p *Pushdown, b *RowBatch, lo, hi int) ([]uint16, 
 			dst = e.out[:0]
 		}
 		var err error
-		if t.isInt && t.op <= OpGE {
-			sel, err = e.selectInt(p, t, b, lo, hi, sel, dst)
-		} else {
-			sel, err = e.selectScalar(p, t, b, lo, hi, sel, dst)
-		}
+		sel, err = e.selectTerm(p, t, b, lo, hi, sel, dst)
 		if err != nil || len(sel) == 0 {
 			return sel, err
 		}
@@ -145,104 +126,47 @@ func parseFastInt64(b []byte) (int64, bool) {
 	return v, true
 }
 
-func matchIntOp(op Op, v, ival int64) bool {
-	switch op {
-	case OpEQ:
-		return v == ival
-	case OpNE:
-		return v != ival
-	case OpLT:
-		return v < ival
-	case OpLE:
-		return v <= ival
-	case OpGT:
-		return v > ival
-	default: // OpGE
-		return v >= ival
+// flushBatch applies p to b and delivers any surviving rows to sink.
+func (e *PushEval) flushBatch(p *Pushdown, b *RowBatch, sink Sink) error {
+	if err := e.Apply(p, b, 0); err != nil {
+		return err
 	}
+	if b.Len() == 0 {
+		return nil
+	}
+	return sink(b)
 }
 
-// selectInt narrows sel by an integer comparison in a single fused pass:
-// canonical <=18-digit integers are parsed and compared in registers without
-// materializing a column buffer, and non-canonical cells fall back inline.
-func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
+func selCount(lo, hi int, sel []uint16) int {
+	if sel == nil {
+		return hi - lo
+	}
+	return len(sel)
+}
+
+func selRow(lo, idx int, sel []uint16) (uint16, int) {
+	if sel == nil {
+		rs := uint16(idx)
+		return rs, lo + idx
+	}
+	rs := sel[idx]
+	return rs, lo + int(rs)
+}
+
+// selectTerm narrows sel by t. Canonical <=18-digit integer comparisons are
+// parsed and compared in registers without materializing a column buffer; all
+// other cells and predicates evaluate inline.
+func (e *PushEval) selectTerm(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
 	col := &p.columns[t.col]
 	colName := col.name
 	op := t.op
 	ival := t.ival
+	intFast := t.isInt && op <= OpGE
 	out := dst
 	isViews := len(b.views) != 0
-	var count int
-	if sel == nil {
-		count = hi - lo
-	} else {
-		count = len(sel)
-	}
+	count := selCount(lo, hi, sel)
 	for idx := 0; idx < count; idx++ {
-		var rs uint16
-		if sel == nil {
-			rs = uint16(idx)
-		} else {
-			rs = sel[idx]
-		}
-		row := lo + int(rs)
-		var doc []byte
-		if isViews {
-			doc = b.views[2*row+1]
-		} else {
-			doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
-		}
-		val, found, ok := topField(doc, colName)
-		if ok {
-			if !found {
-				continue
-			}
-			if v, fastOK := parseFastInt64(val); fastOK {
-				if matchIntOp(op, v, ival) {
-					out = append(out, rs)
-				}
-				continue
-			}
-			if e.compare(t, vibejson.RawValue{Src: val}) {
-				out = append(out, rs)
-			}
-			continue
-		}
-		raw, has, err := col.pointer.GetRaw(doc)
-		if err != nil {
-			if isViews {
-				return nil, fmt.Errorf("tableaccess: row %q: %w", b.views[2*row], err)
-			}
-			return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
-		}
-		if has && e.compare(t, raw) {
-			out = append(out, rs)
-		}
-	}
-	return out, nil
-}
-
-// selectScalar narrows sel by a null test or a non-integer comparison.
-func (e *PushEval) selectScalar(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
-	col := &p.columns[t.col]
-	colName := col.name
-	op := t.op
-	out := dst
-	isViews := len(b.views) != 0
-	var count int
-	if sel == nil {
-		count = hi - lo
-	} else {
-		count = len(sel)
-	}
-	for idx := 0; idx < count; idx++ {
-		var rs uint16
-		if sel == nil {
-			rs = uint16(idx)
-		} else {
-			rs = sel[idx]
-		}
-		row := lo + int(rs)
+		rs, row := selRow(lo, idx, sel)
 		var doc []byte
 		if isViews {
 			doc = b.views[2*row+1]
@@ -252,7 +176,17 @@ func (e *PushEval) selectScalar(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi in
 		var raw vibejson.RawValue
 		if val, found, ok := topField(doc, colName); ok {
 			if found {
+				if intFast {
+					if v, fastOK := parseFastInt64(val); fastOK {
+						if acceptSign(op, cmp.Compare(v, ival)) {
+							out = append(out, rs)
+						}
+						continue
+					}
+				}
 				raw.Src = val
+			} else if op != OpIsNull {
+				continue
 			}
 		} else {
 			var has bool
@@ -337,12 +271,7 @@ func (e *PushEval) compare(t *pushTerm, raw vibejson.RawValue) bool {
 		}
 	case t.kind == LitNumber:
 		if v, ok := raw.Int64(); ok && t.isInt {
-			switch {
-			case v < t.ival:
-				sign = -1
-			case v > t.ival:
-				sign = 1
-			}
+			sign = cmp.Compare(v, t.ival)
 		} else {
 			sign = filterterm.CompareValidatedJSONNumbers(raw.Src, t.lit)
 		}

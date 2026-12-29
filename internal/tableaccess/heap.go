@@ -123,13 +123,7 @@ func (r *HeapReader) visitRow(key []byte, value vibejson.RawValue) bool {
 // flush applies the pushdown to the pending batch and hands the survivors
 // to the sink. Lent rows are dropped by moving views, never by copying.
 func (r *HeapReader) flush() error {
-	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
-		return err
-	}
-	if r.batch.Len() == 0 {
-		return nil
-	}
-	return r.sink(&r.batch)
+	return r.eval.flushBatch(r.push, &r.batch, r.sink)
 }
 
 // visitChunk lends a chunk's live rows: the chunk loop resolves each key

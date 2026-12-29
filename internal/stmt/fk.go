@@ -304,12 +304,8 @@ func (f *ForeignKeys) Close() {
 	}
 	for _, k := range f.keys {
 		k.table = ""
-		for i := range k.declared {
-			k.declared[i].ForeignKey = nil
-		}
-		for i := range k.referring {
-			k.referring[i].ForeignKey = nil
-		}
+		clearKeyStates(k.declared)
+		clearKeyStates(k.referring)
 	}
 	f.arena.release()
 	f.spare.release()
@@ -360,8 +356,14 @@ func (f *ForeignKeys) keysOf(table string) (*tableKeys, error) {
 	return keys, nil
 }
 
+func clearKeyStates(states []keyState) {
+	for i := range states {
+		states[i].ForeignKey = nil
+	}
+}
+
 func bindKeys(states []keyState, keys []*ForeignKey) ([]keyState, error) {
-	states = slices.Grow(states[:0], len(keys))[:len(keys)]
+	states = growSlice(states, len(keys))
 	for i, fk := range keys {
 		s := &states[i]
 		s.ForeignKey = fk
@@ -375,18 +377,27 @@ func bindKeys(states []keyState, keys []*ForeignKey) ([]keyState, error) {
 	return states, nil
 }
 
+// compareKeyPair encodes leftDoc with left and rightDoc with right into
+// f.tuple and reports whether both are non-null and equal.
+func (f *ForeignKeys) compareKeyPair(left *rowkey.Encoder, leftDoc []byte, right *rowkey.Encoder, rightDoc []byte) (equal, leftOK, rightOK bool, err error) {
+	if f.tuple, leftOK, err = left.AppendNullable(f.tuple[:0], leftDoc); err != nil {
+		return false, false, false, err
+	}
+	n := len(f.tuple)
+	if f.tuple, rightOK, err = right.AppendNullable(f.tuple, rightDoc); err != nil {
+		return false, leftOK, false, err
+	}
+	return leftOK && rightOK && bytes.Equal(f.tuple[:n], f.tuple[n:]), leftOK, rightOK, nil
+}
+
 // same reports whether two images of a row hold the same key, or both a NULL.
 // known is false when old holds a NULL, which nothing refers to.
 func (f *ForeignKeys) same(e *rowkey.Encoder, doc, old []byte) (same, known bool, err error) {
-	if f.tuple, known, err = e.AppendNullable(f.tuple[:0], old); err != nil {
-		return false, false, err
+	eq, oldOK, docOK, err := f.compareKeyPair(e, old, e, doc)
+	if err != nil {
+		return false, oldOK, err
 	}
-	n := len(f.tuple)
-	var ok bool
-	if f.tuple, ok, err = e.AppendNullable(f.tuple, doc); err != nil {
-		return false, known, err
-	}
-	return ok == known && (!ok || bytes.Equal(f.tuple[:n], f.tuple[n:])), known, nil
+	return oldOK == docOK && (!oldOK || eq), oldOK, nil
 }
 
 // movesReferenced reports whether an update changes a key that may be
@@ -417,15 +428,21 @@ func (f *ForeignKeys) freshKeys(keys *tableKeys, doc []byte) error {
 	return nil
 }
 
+func (f *ForeignKeys) encodeFreshKey(fk *keyState, at int, doc []byte) (bool, error) {
+	var ok bool
+	var err error
+	f.tuple, ok, err = fk.parent.AppendNullable(append(f.tuple[:0], byte(at), byte(at>>8)), doc)
+	return ok, err
+}
+
 // freshKey records that the row at doc took its referenced key in this
 // level. NO ACTION, and the check after SET DEFAULT, let children refer to it.
 func (f *ForeignKeys) freshKey(fk *keyState, at int, doc []byte) error {
 	if !fk.rechecks() {
 		return nil
 	}
-	var ok bool
-	var err error
-	if f.tuple, ok, err = fk.parent.AppendNullable(append(f.tuple[:0], byte(at), byte(at>>8)), doc); err != nil || !ok {
+	ok, err := f.encodeFreshKey(fk, at, doc)
+	if err != nil || !ok {
 		return err
 	}
 	f.fresh.add(f.tuple)
@@ -442,8 +459,7 @@ func (f *ForeignKeys) isFresh(fk *keyState, at int, old []byte) (bool, error) {
 	if f.fresh.len() == 0 {
 		return false, nil
 	}
-	var err error
-	if f.tuple, _, err = fk.parent.AppendNullable(append(f.tuple[:0], byte(at), byte(at>>8)), old); err != nil {
+	if _, err := f.encodeFreshKey(fk, at, old); err != nil {
 		return false, err
 	}
 	_, ok := f.fresh.get(f.tuple)
@@ -457,7 +473,7 @@ func (f *ForeignKeys) check(ctx context.Context, fk *keyState, n int, row func(i
 		if len(f.docs) == 0 {
 			return nil
 		}
-		f.found = slices.Grow(f.found[:0], len(f.docs))[:len(f.docs)]
+		f.found = growSlice(f.found, len(f.docs))
 		clear(f.found)
 		if err := f.Engine.HasParent(ctx, &fk.Reference, f.docs, f.found); err != nil {
 			return err
@@ -731,16 +747,8 @@ func (keys *tableKeys) declaredIndex(target *ForeignKey) int32 {
 
 // follows reports whether child refers to parent.
 func (f *ForeignKeys) follows(fk *keyState, child, parent []byte) (bool, error) {
-	var ok bool
-	var err error
-	if f.tuple, ok, err = fk.child.AppendNullable(f.tuple[:0], child); err != nil || !ok {
-		return false, err
-	}
-	n := len(f.tuple)
-	if f.tuple, ok, err = fk.parent.AppendNullable(f.tuple, parent); err != nil || !ok {
-		return false, err
-	}
-	return bytes.Equal(f.tuple[:n], f.tuple[n:]), nil
+	eq, _, _, err := f.compareKeyPair(&fk.child, child, &fk.parent, parent)
+	return eq, err
 }
 
 // cascaded opens a table once for each event.
