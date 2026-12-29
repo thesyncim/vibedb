@@ -207,6 +207,48 @@ type SafeBoundQuery struct {
 	Edges     [SafeBoundMaxAttrs * 2]SafeBoundEdge
 }
 
+func (q *SafeBoundQuery) greedySpanningBound(n, eCnt int, visited uint8, cur uint64, steps int) uint64 {
+	for range steps {
+		bestStep := ^uint64(0)
+		bestRel := -1
+		for ei := range eCnt {
+			e := q.Edges[ei]
+			lIn := visited&(uint8(1)<<e.LeftRel) != 0
+			rIn := visited&(uint8(1)<<e.RightRel) != 0
+			if lIn == rIn {
+				continue
+			}
+			deg, nextRel := q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg, int(e.LeftRel)
+			if lIn {
+				deg, nextRel = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg, int(e.RightRel)
+			}
+			if deg < bestStep {
+				bestStep, bestRel = deg, nextRel
+			}
+		}
+		if bestRel < 0 {
+			break
+		}
+		cur = safeBoundMulUint64Sat(cur, bestStep)
+		visited |= uint8(1) << uint(bestRel)
+	}
+	for r := range n {
+		if visited&(uint8(1)<<uint(r)) == 0 {
+			cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
+		}
+	}
+	return cur
+}
+
+func edgesConnectRel(edges []SafeBoundEdge, mask, rel int) bool {
+	for _, e := range edges {
+		if (int(e.RightRel) == rel && mask&(1<<e.LeftRel) != 0) || (int(e.LeftRel) == rel && mask&(1<<e.RightRel) != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // EstimateMultiWayJoinBound computes a provably sound upper bound on any
 // 1..6-way star, chain, tree, or cyclic equi-join query (0 B/op, 0 allocs/op).
 func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
@@ -264,49 +306,16 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 		}
 	}
 
-	greedySpanningBound := func(visited uint8, cur uint64, steps int) uint64 {
-		for range steps {
-			bestStep := ^uint64(0)
-			bestRel := -1
-			for ei := range eCnt {
-				e := q.Edges[ei]
-				lIn := visited&(uint8(1)<<e.LeftRel) != 0
-				rIn := visited&(uint8(1)<<e.RightRel) != 0
-				if lIn == rIn {
-					continue
-				}
-				deg, nextRel := q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg, int(e.LeftRel)
-				if lIn {
-					deg, nextRel = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg, int(e.RightRel)
-				}
-				if deg < bestStep {
-					bestStep, bestRel = deg, nextRel
-				}
-			}
-			if bestRel < 0 {
-				break
-			}
-			cur = safeBoundMulUint64Sat(cur, bestStep)
-			visited |= uint8(1) << uint(bestRel)
-		}
-		for r := range n {
-			if visited&(uint8(1)<<uint(r)) == 0 {
-				cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
-			}
-		}
-		return cur
-	}
-
 	for startEdge := range eCnt {
 		e0 := q.Edges[startEdge]
 		if e0.LeftRel == e0.RightRel {
 			continue
 		}
 		seed := EstimateBinaryJoinBound(q.Rels[e0.LeftRel].Cols[e0.LeftCol], q.Rels[e0.RightRel].Cols[e0.RightCol])
-		best = min(best, greedySpanningBound((uint8(1)<<e0.LeftRel)|(uint8(1)<<e0.RightRel), seed, n-2))
+		best = min(best, q.greedySpanningBound(n, eCnt, (uint8(1)<<e0.LeftRel)|(uint8(1)<<e0.RightRel), seed, n-2))
 	}
 	for root := range n {
-		best = min(best, greedySpanningBound(uint8(1)<<uint(root), q.Rels[root].Rows, n-1))
+		best = min(best, q.greedySpanningBound(n, eCnt, uint8(1)<<uint(root), q.Rels[root].Rows, n-1))
 	}
 	if n >= 3 && eCnt >= 3 {
 		for r0 := range n {
@@ -334,7 +343,7 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 					}
 					agm := safeBoundCeilFloat(math.Sqrt(float64(q.Rels[r0].Rows) * float64(q.Rels[r1].Rows) * float64(q.Rels[r2].Rows)))
 					visited := (uint8(1) << uint(r0)) | (uint8(1) << uint(r1)) | (uint8(1) << uint(r2))
-					best = min(best, greedySpanningBound(visited, safeBoundToUint64Ceil(agm), n-3))
+					best = min(best, q.greedySpanningBound(n, eCnt, visited, safeBoundToUint64Ceil(agm), n-3))
 				}
 			}
 		}
@@ -408,23 +417,14 @@ func (q *SafeBoundQuery) ChooseJoinOrder(orderOut []uint8) ([]uint8, uint64) {
 		dpCard[bit] = q.Rels[i].Rows
 		dpLast[bit] = uint8(i)
 	}
-	eCnt := min(int(q.EdgeCount), len(q.Edges))
-	isConnected := func(mask, rel int) bool {
-		for ei := range eCnt {
-			e := q.Edges[ei]
-			if (int(e.RightRel) == rel && mask&(1<<e.LeftRel) != 0) || (int(e.LeftRel) == rel && mask&(1<<e.RightRel) != 0) {
-				return true
-			}
-		}
-		return false
-	}
+	edges := q.Edges[:min(int(q.EdgeCount), len(q.Edges))]
 	for mask := 1; mask < fullMask; mask++ {
 		if dpCost[mask] == ^uint64(0) {
 			continue
 		}
 		var connMask int
 		for cand := range n {
-			if mask&(1<<uint(cand)) == 0 && isConnected(mask, cand) {
+			if mask&(1<<uint(cand)) == 0 && edgesConnectRel(edges, mask, cand) {
 				connMask |= 1 << uint(cand)
 			}
 		}

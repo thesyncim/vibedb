@@ -607,6 +607,10 @@ func (m *DistributedPlanModel) Enforcers(
 	return m.enforcersInto(memo, group, provided, required, &scratch)
 }
 
+func (m *DistributedPlanModel) makeNetEnforcer(op Operator, prov PhysicalProperties, cpu, net, mem float64) Enforcer {
+	return Enforcer{Op: op, Provided: prov, Cost: Cost{Startup: m.Config.NetworkRPCRoundTrip, CPU: cpu, Network: net, Memory: mem}}
+}
+
 func (m *DistributedPlanModel) enforcersInto(
 	memo *Memo,
 	group GroupID,
@@ -630,9 +634,6 @@ func (m *DistributedPlanModel) enforcersInto(
 	// Case 1: Distribution mismatch.
 	distOK := distributionSatisfiesEquiv(provided.Distribution, required.Distribution, logical.Equiv)
 	if !distOK {
-		netEnf := func(op Operator, prov PhysicalProperties, cpu, net, mem float64) Enforcer {
-			return Enforcer{Op: op, Provided: prov, Cost: Cost{Startup: cfg.NetworkRPCRoundTrip, CPU: cpu, Network: net, Memory: mem}}
-		}
 		netCost := totalBytes * cfg.NetworkByteCost
 		switch required.Distribution.Kind {
 		case DistributionReplicated:
@@ -645,7 +646,7 @@ func (m *DistributedPlanModel) enforcersInto(
 				fanout = float64(cfg.DefaultShards)
 				broadcastOrd = provided.Ordering
 			}
-			broadcast := netEnf(OpBroadcast, PhysicalProperties{Distribution: required.Distribution, Ordering: broadcastOrd},
+			broadcast := m.makeNetEnforcer(OpBroadcast, PhysicalProperties{Distribution: required.Distribution, Ordering: broadcastOrd},
 				rows*0.2, netCost*fanout*cfg.BroadcastFanoutPenalty, totalBytes)
 			if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
 				return singleEnforcerChainInto(scratch, broadcast), nil
@@ -653,7 +654,7 @@ func (m *DistributedPlanModel) enforcersInto(
 			return pairEnforcerChainInto(scratch, broadcast, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionHash, DistributionRange:
-			repart := netEnf(OpRepartition, PhysicalProperties{Distribution: required.Distribution},
+			repart := m.makeNetEnforcer(OpRepartition, PhysicalProperties{Distribution: required.Distribution},
 				rows*0.5, netCost, width*float64(max(1, required.Distribution.Partitions))*64)
 			if len(required.Ordering) == 0 {
 				return singleEnforcerChainInto(scratch, repart), nil
@@ -661,7 +662,7 @@ func (m *DistributedPlanModel) enforcersInto(
 			return pairEnforcerChainInto(scratch, repart, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionSingleton:
-			gather := netEnf(OpGather, PhysicalProperties{Distribution: required.Distribution}, rows*0.2, netCost, width*shards)
+			gather := m.makeNetEnforcer(OpGather, PhysicalProperties{Distribution: required.Distribution}, rows*0.2, netCost, width*shards)
 			if len(required.Ordering) == 0 {
 				return singleEnforcerChainInto(scratch, gather), nil
 			}
@@ -669,7 +670,7 @@ func (m *DistributedPlanModel) enforcersInto(
 			orderOnlyProv := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: provided.Ordering}
 			orderOnlyReq := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: required.Ordering}
 			if orderOnlyProv.SatisfiesWithLogical(orderOnlyReq, logical) {
-				mergeGather := netEnf(OpMergeGather, required, rows*math.Log2(max(2, shards))*cfg.SortCompareCPU, netCost, width*shards*16)
+				mergeGather := m.makeNetEnforcer(OpMergeGather, required, rows*math.Log2(max(2, shards))*cfg.SortCompareCPU, netCost, width*shards*16)
 				return pairAlternativeEnforcerChainsInto(scratch, mergeGather, gather, sortEnf), nil
 			}
 			return pairEnforcerChainInto(scratch, gather, sortEnf), nil

@@ -63,9 +63,9 @@ type Pred struct {
 func TruePred() *Pred  { return &Pred{Kind: PredTrue} }
 func FalsePred() *Pred { return &Pred{Kind: PredFalse} }
 
-func AndPred(kids ...*Pred) *Pred {
+func packBoolPred(kind PredKind, kids []*Pred) *Pred {
 	if len(kids) == 0 {
-		return &Pred{Kind: PredAnd}
+		return &Pred{Kind: kind}
 	}
 	packed := make([]Pred, 0, len(kids))
 	for _, k := range kids {
@@ -73,21 +73,11 @@ func AndPred(kids ...*Pred) *Pred {
 			packed = append(packed, *k)
 		}
 	}
-	return &Pred{Kind: PredAnd, Kids: packed}
+	return &Pred{Kind: kind, Kids: packed}
 }
 
-func OrPred(kids ...*Pred) *Pred {
-	if len(kids) == 0 {
-		return &Pred{Kind: PredOr}
-	}
-	packed := make([]Pred, 0, len(kids))
-	for _, k := range kids {
-		if k != nil {
-			packed = append(packed, *k)
-		}
-	}
-	return &Pred{Kind: PredOr, Kids: packed}
-}
+func AndPred(kids ...*Pred) *Pred { return packBoolPred(PredAnd, kids) }
+func OrPred(kids ...*Pred) *Pred  { return packBoolPred(PredOr, kids) }
 
 func NotPred(kid *Pred) *Pred {
 	if kid == nil {

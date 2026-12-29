@@ -1,15 +1,16 @@
 package planner
 
 import (
-	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var ErrInvalidStatistics = errors.New("planner: invalid statistics")
@@ -542,8 +543,10 @@ func (c *StatisticsCatalog) Table(name string) (TableStatistic, bool) {
 	if c == nil {
 		return TableStatistic{}, false
 	}
-	lo := sort.Search(len(c.tables), func(i int) bool { return c.string(c.tables[i].name) >= name })
-	if lo == len(c.tables) || c.string(c.tables[lo].name) != name {
+	lo, ok := slices.BinarySearchFunc(c.tables, name, func(t compactTableStatistic, target string) int {
+		return strings.Compare(c.string(t.name), target)
+	})
+	if !ok {
 		return TableStatistic{}, false
 	}
 	return TableStatistic{catalog: c, index: uint32(lo)}, true
@@ -588,19 +591,16 @@ func (s TableStatistic) PartitionRows(partition string) (Estimate, bool) {
 		return Estimate{}, false
 	}
 	tableName := s.catalog.string(t.name)
-	lo := sort.Search(len(s.catalog.partitions), func(i int) bool {
-		e := s.catalog.partitions[i]
-		et := s.catalog.string(e.table)
-		return et > tableName || (et == tableName && s.catalog.string(e.partition) >= partition)
+	lo, ok := slices.BinarySearchFunc(s.catalog.partitions, partition, func(e compactPartitionStatistic, target string) int {
+		if c := strings.Compare(s.catalog.string(e.table), tableName); c != 0 {
+			return c
+		}
+		return strings.Compare(s.catalog.string(e.partition), target)
 	})
-	if lo == len(s.catalog.partitions) {
+	if !ok {
 		return Estimate{}, false
 	}
-	entry := s.catalog.partitions[lo]
-	if s.catalog.string(entry.table) != tableName || s.catalog.string(entry.partition) != partition {
-		return Estimate{}, false
-	}
-	return entry.rows.public(), true
+	return s.catalog.partitions[lo].rows.public(), true
 }
 
 func (s TableStatistic) Column(path string) (ColumnStatistic, bool) {
@@ -608,17 +608,14 @@ func (s TableStatistic) Column(path string) (ColumnStatistic, bool) {
 	if !ok {
 		return ColumnStatistic{}, false
 	}
-	lo := sort.Search(int(table.columnCount), func(i int) bool {
-		return s.catalog.string(s.catalog.columns[table.columnBase+uint32(i)].path) >= path
+	cols := s.catalog.columns[table.columnBase : table.columnBase+table.columnCount]
+	lo, ok := slices.BinarySearchFunc(cols, path, func(c compactColumnStatistic, target string) int {
+		return strings.Compare(s.catalog.string(c.path), target)
 	})
-	if lo == int(table.columnCount) {
+	if !ok {
 		return ColumnStatistic{}, false
 	}
-	index := table.columnBase + uint32(lo)
-	if s.catalog.string(s.catalog.columns[index].path) != path {
-		return ColumnStatistic{}, false
-	}
-	return ColumnStatistic{catalog: s.catalog, index: index}, true
+	return ColumnStatistic{catalog: s.catalog, index: table.columnBase + uint32(lo)}, true
 }
 
 type ColumnStatistic struct {
@@ -672,37 +669,20 @@ func (s ColumnStatistic) EqualitySelectivity(canonicalScalar string) float64 {
 	return s.EqualitySelectivityEstimate(canonicalScalar).Value
 }
 
-func (s ColumnStatistic) findCommon(entry compactColumnStatistic, targetStr string, targetBytes []byte, isBytes bool) uint32 {
+func (s ColumnStatistic) findCommon(entry compactColumnStatistic, target string) uint32 {
 	if entry.commonCount <= 8 {
 		for i := uint32(0); i < entry.commonCount; i++ {
-			v := s.catalog.string(s.catalog.common[entry.commonBase+i].value)
-			if (!isBytes && v == targetStr) || (isBytes && bytes.Equal([]byte(v), targetBytes)) {
+			if s.catalog.string(s.catalog.common[entry.commonBase+i].value) == target {
 				return i
 			}
 		}
 		return entry.commonCount
 	}
-	lo, hi := uint32(0), entry.commonCount
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		v := s.catalog.string(s.catalog.common[entry.commonBase+mid].value)
-		var cmp int
-		if isBytes {
-			cmp = bytes.Compare([]byte(v), targetBytes)
-		} else {
-			cmp = strings.Compare(v, targetStr)
-		}
-		if cmp < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < entry.commonCount {
-		v := s.catalog.string(s.catalog.common[entry.commonBase+lo].value)
-		if (!isBytes && v == targetStr) || (isBytes && bytes.Equal([]byte(v), targetBytes)) {
-			return lo
-		}
+	vals := s.catalog.common[entry.commonBase : entry.commonBase+entry.commonCount]
+	if lo, ok := slices.BinarySearchFunc(vals, target, func(v compactValueFrequency, want string) int {
+		return cmp.Compare(s.catalog.string(v.value), want)
+	}); ok {
+		return uint32(lo)
 	}
 	return entry.commonCount
 }
@@ -717,7 +697,7 @@ func (s ColumnStatistic) EqualitySelectivityEstimate(canonicalScalar string) Est
 	if !ok {
 		return unknownEstimate(0.1)
 	}
-	return s.equalitySelectivityAt(entry, s.findCommon(entry, canonicalScalar, nil, false))
+	return s.equalitySelectivityAt(entry, s.findCommon(entry, canonicalScalar))
 }
 
 // EqualitySelectivityEstimateBytes is the scratch-buffer form of
@@ -728,7 +708,7 @@ func (s ColumnStatistic) EqualitySelectivityEstimateBytes(canonicalScalar []byte
 	if !ok {
 		return unknownEstimate(0.1)
 	}
-	return s.equalitySelectivityAt(entry, s.findCommon(entry, "", canonicalScalar, true))
+	return s.equalitySelectivityAt(entry, s.findCommon(entry, byteview.String(canonicalScalar)))
 }
 
 func unknownEstimate(v float64) Estimate {
@@ -736,6 +716,24 @@ func unknownEstimate(v float64) Estimate {
 }
 
 func unknownEqualitySelectivity() Estimate { return unknownEstimate(0.1) }
+
+func distinctEqEstimate(nonNull float64, d Estimate) Estimate {
+	return Estimate{
+		Value:      min(1.0, nonNull/max(1.0, d.Value)),
+		Lower:      min(1.0, nonNull/max(1.0, d.Upper)),
+		Upper:      min(1.0, nonNull/max(1.0, d.Lower)),
+		Confidence: d.Confidence,
+	}.Normalize(0.1)
+}
+
+func distinctNeqEstimate(nonNull float64, d Estimate) Estimate {
+	return Estimate{
+		Value:      max(0, nonNull-nonNull/max(1.0, d.Value)),
+		Lower:      max(0, nonNull-nonNull/max(1.0, d.Lower)),
+		Upper:      max(0, nonNull-nonNull/max(1.0, d.Upper)),
+		Confidence: d.Confidence,
+	}.Normalize(0.9)
+}
 
 func (s ColumnStatistic) equalitySelectivityAt(entry compactColumnStatistic, commonIndex uint32) Estimate {
 	if commonIndex < entry.commonCount {

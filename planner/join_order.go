@@ -3,7 +3,7 @@ package planner
 import (
 	"math"
 	"math/bits"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -69,8 +69,9 @@ func (t JoinTableStats) Column(name string) (JoinColumnStats, bool) {
 		return JoinColumnStats{}, false
 	}
 	// Columns are typically sorted by name, but fall back cleanly if not.
-	lo := sort.Search(len(t.Columns), func(i int) bool { return t.Columns[i].Name >= name })
-	if lo < len(t.Columns) && t.Columns[lo].Name == name {
+	if lo, ok := slices.BinarySearchFunc(t.Columns, name, func(c JoinColumnStats, target string) int {
+		return strings.Compare(c.Name, target)
+	}); ok {
 		return t.Columns[lo], true
 	}
 	for i := range t.Columns {

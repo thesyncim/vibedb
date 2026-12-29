@@ -487,18 +487,9 @@ func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 		return append(dst[:0], targets[0]), nil
 	}
 	ordered := append(dst[:0], targets...)
-	if len(ordered) == 2 {
+	if len(ordered) == 1 {
 		if err := validateTxnTable(ordered[0]); err != nil {
 			return nil, err
-		}
-		if err := validateTxnTable(ordered[1]); err != nil {
-			return nil, err
-		}
-		if ordered[0].name == ordered[1].name {
-			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, ordered[0].name)
-		}
-		if ordered[0].name > ordered[1].name {
-			ordered[0], ordered[1] = ordered[1], ordered[0]
 		}
 		return ordered, nil
 	}
@@ -585,6 +576,38 @@ type heapKeyOp struct {
 	remove bool
 }
 
+type heapChunkStageSet struct {
+	ids    []uint32
+	stages []heapChunkStage
+}
+
+func (s *heapChunkStageSet) find(id uint32) int {
+	for i, sid := range s.ids {
+		if sid == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *heapChunkStageSet) getOrAdd(id uint32, old *Chunk, newChunk bool) *heapChunkStage {
+	if idx := s.find(id); idx >= 0 {
+		return &s.stages[idx]
+	}
+	var live uint64
+	if old != nil {
+		live = old.Live
+	}
+	s.ids = append(s.ids, id)
+	s.stages = append(s.stages, heapChunkStage{
+		id:       id,
+		old:      old,
+		live:     live,
+		newChunk: newChunk,
+	})
+	return &s.stages[len(s.stages)-1]
+}
+
 func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) {
 	state, err := c.initLocked()
 	if err != nil {
@@ -596,37 +619,10 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	limitMask := chunkLimitMask(working.StateOptions.ChunkDocuments)
 
 	var stageIDsBuf [8]uint32
-	stageIDs := stageIDsBuf[:0]
 	var stagesBuf [4]heapChunkStage
-	stages := stagesBuf[:0]
+	stageSet := heapChunkStageSet{ids: stageIDsBuf[:0], stages: stagesBuf[:0]}
 	var keyOpsBuf [16]heapKeyOp
 	keyOps := keyOpsBuf[:0]
-
-	findStage := func(id uint32) int {
-		for i, sid := range stageIDs {
-			if sid == id {
-				return i
-			}
-		}
-		return -1
-	}
-	getOrAddStage := func(id uint32, old *Chunk, newChunk bool) *heapChunkStage {
-		if idx := findStage(id); idx >= 0 {
-			return &stages[idx]
-		}
-		var live uint64
-		if old != nil {
-			live = old.Live
-		}
-		stageIDs = append(stageIDs, id)
-		stages = append(stages, heapChunkStage{
-			id:       id,
-			old:      old,
-			live:     live,
-			newChunk: newChunk,
-		})
-		return &stages[len(stages)-1]
-	}
 
 	// WriteBatch deduplicates keys as they arrive, so every entry in
 	// batch.entries addresses a distinct key. Resolving against the initial
@@ -641,7 +637,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			if !found {
 				continue
 			}
-			stage := getOrAddStage(loc.Chunk, old, false)
+			stage := stageSet.getOrAdd(loc.Chunk, old, false)
 			bit := uint64(1) << loc.Slot
 			stage.live &^= bit
 			stage.replace &^= bit
@@ -657,7 +653,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			continue
 		}
 		if found {
-			stage := getOrAddStage(loc.Chunk, old, false)
+			stage := stageSet.getOrAdd(loc.Chunk, old, false)
 			bit := uint64(1) << loc.Slot
 			stage.changed |= bit
 			stage.replace |= bit
@@ -676,14 +672,14 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 			}
 			chunkID = nextChunkID
 			nextChunkID++
-			stage = getOrAddStage(chunkID, nil, true)
+			stage = stageSet.getOrAdd(chunkID, nil, true)
 			slot = 0
 		} else {
 			chunkID = ids[len(ids)-1]
-			if idx := findStage(chunkID); idx >= 0 {
-				stage = &stages[idx]
+			if idx := stageSet.find(chunkID); idx >= 0 {
+				stage = &stageSet.stages[idx]
 			} else {
-				stage = getOrAddStage(chunkID, state.Chunks.Get(chunkID), false)
+				stage = stageSet.getOrAdd(chunkID, state.Chunks.Get(chunkID), false)
 			}
 			freeMask := ^stage.live & limitMask
 			if freeMask == 0 {
@@ -710,7 +706,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 		working.Count++
 	}
 
-	if len(stages) == 0 {
+	if len(stageSet.stages) == 0 {
 		// Every entry was a delete-miss; publish nothing for this participant.
 		return heapTxnPublish{}, nil
 	}
@@ -720,8 +716,8 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	}
 	schema := c.options.Schema
 	postings := c.options.Postings
-	for i := range stages {
-		stage := &stages[i]
+	for i := range stageSet.stages {
+		stage := &stageSet.stages[i]
 		nextChunk, err := buildStoreChunkMulti(
 			working.StateOptions, schema, postings, stage, batch, &c.putScratch,
 		)
@@ -765,23 +761,26 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	return pub, nil
 }
 
+func (c *Table) applyChunkEditLocked(edit heapChunkEdit) (bool, bool) {
+	c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
+	return c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
+}
+
 func (c *Table) publishWriteBatchLocked(pub *heapTxnPublish) {
 	if pub.next == nil {
 		return
 	}
 	c.free = pub.free
 	catalogChanged, secondaryChanged := false, false
-	apply := func(edit heapChunkEdit) {
-		c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
-		cat, sec := c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
+	for i := range int(pub.inlineCount) {
+		cat, sec := c.applyChunkEditLocked(pub.inlineEdits[i])
 		catalogChanged = catalogChanged || cat
 		secondaryChanged = secondaryChanged || sec
 	}
-	for i := range int(pub.inlineCount) {
-		apply(pub.inlineEdits[i])
-	}
 	for _, edit := range pub.extraEdits {
-		apply(edit)
+		cat, sec := c.applyChunkEditLocked(edit)
+		catalogChanged = catalogChanged || cat
+		secondaryChanged = secondaryChanged || sec
 	}
 	c.storePublishedStateLocked(pub.next, catalogChanged, secondaryChanged)
 }

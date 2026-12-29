@@ -59,6 +59,23 @@ func (n *RelNode) columnStat(col ColumnID) (ColumnStatistic, bool) {
 	return ColumnStatistic{}, false
 }
 
+type predRange struct {
+	scalarRange
+	col ColumnID
+}
+
+func findPredRange(ranges []predRange, col ColumnID) ([]predRange, *predRange) {
+	for i := range ranges {
+		if ranges[i].col == col {
+			return ranges, &ranges[i]
+		}
+	}
+	ranges = append(ranges, predRange{col: col})
+	return ranges, &ranges[len(ranges)-1]
+}
+
+func clampPredSel(v, hi float64) float64 { return clampSelectivity(v, 1e-6, hi) }
+
 func (n *RelNode) estimateConjunctSelectivity(conjuncts []Pred, eq *EquivClasses, notNull *ColSet) float64 {
 	if len(conjuncts) == 0 {
 		return 1.0
@@ -93,21 +110,8 @@ func (n *RelNode) estimateConjunctSelectivity(conjuncts []Pred, eq *EquivClasses
 
 	// Merge paired same-column range bounds (e.g. x >= lo AND x <= hi) into one
 	// range selectivity factor rather than treating bounds independently.
-	type predRange struct {
-		scalarRange
-		col ColumnID
-	}
 	var rangesBuf [8]predRange
 	ranges := rangesBuf[:0]
-	findRange := func(col ColumnID) *predRange {
-		for i := range ranges {
-			if ranges[i].col == col {
-				return &ranges[i]
-			}
-		}
-		ranges = append(ranges, predRange{col: col})
-		return &ranges[len(ranges)-1]
-	}
 
 	var selsBuf [8]float64
 	sels := selsBuf[:0]
@@ -125,7 +129,9 @@ func (n *RelNode) estimateConjunctSelectivity(conjuncts []Pred, eq *EquivClasses
 			if c.ValueJSON == "" {
 				sels = append(sels, 0.33)
 			} else {
-				findRange(c.Col).addComparison(c)
+				var r *predRange
+				ranges, r = findPredRange(ranges, c.Col)
+				r.addComparison(c)
 			}
 		default:
 			s := n.estimatePredicateSelectivity(c, priorNotNull)
@@ -160,7 +166,6 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 	if c == nil || c.Kind == PredTrue {
 		return 1.0
 	}
-	clamp := func(v, hi float64) float64 { return clampSelectivity(v, 1e-6, hi) }
 	switch c.Kind {
 	case PredFalse:
 		return 0
@@ -223,7 +228,7 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 					s = cs.EqualitySelectivity(c.ValueJSON)
 				}
 			}
-			return clamp(s, 1.0)
+			return clampPredSel(s, 1.0)
 		case PredNeq:
 			if !hasCol {
 				return 0.9
@@ -233,26 +238,26 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			if c.ValueJSON != "" {
 				eqSel = cs.EqualitySelectivity(c.ValueJSON)
 			}
-			return clamp(max(0, nn-eqSel), nn)
+			return clampPredSel(max(0, nn-eqSel), nn)
 		case PredLike:
 			if hasCol {
 				if c.ValueJSON == "" {
 					nn := nonNullFrac(cs)
-					return clamp(0.15*nn, nn)
+					return clampPredSel(0.15*nn, nn)
 				}
-				return clamp(cs.LikeSelectivityEstimate(c.ValueJSON).Value, 1.0)
+				return clampPredSel(cs.LikeSelectivityEstimate(c.ValueJSON).Value, 1.0)
 			}
 			if c.ValueJSON == "" {
 				return 0.15
 			}
 			kind, _, litRunes := classifyLikePattern(rawLikePattern(c.ValueJSON))
-			return clamp(unknownLikeSelectivity(kind, litRunes).Value, 1.0)
+			return clampPredSel(unknownLikeSelectivity(kind, litRunes).Value, 1.0)
 		default:
 			var bounds scalarRange
 			if c.ValueJSON != "" {
 				bounds.addComparison(c)
 			}
-			return clamp(bounds.estimate(cs, hasCol).Value, 1.0)
+			return clampPredSel(bounds.estimate(cs, hasCol).Value, 1.0)
 		}
 	case PredIn:
 		nonNull := canonicalizeNonNullScalars(c.ValuesJSON)
@@ -267,13 +272,13 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			}
 			s = min(nonNullFrac(cs), sum)
 		}
-		return clamp(s, 1.0)
+		return clampPredSel(s, 1.0)
 	case PredIsNull:
 		if priorNotNull.Contains(c.Col) {
 			return 0
 		}
 		if cs, exists := n.columnStat(c.Col); exists {
-			return clamp(cs.NullFraction(), 1.0)
+			return clampPredSel(cs.NullFraction(), 1.0)
 		}
 		return 0.05
 	case PredIsNotNull:
@@ -285,7 +290,7 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 			if nn <= 0 {
 				return 0
 			}
-			return clamp(nn, 1.0)
+			return clampPredSel(nn, 1.0)
 		}
 		return 0.95
 	default:

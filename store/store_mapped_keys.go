@@ -335,15 +335,6 @@ const (
 
 func storeMappedKeyFingerprint(hash uint64) byte { return byte(hash>>57) + 1 }
 
-// storeMappedKeyMatches returns a high bit for every byte equal to value. The
-// subtraction idiom may mark an adjacent byte after a match because of borrow;
-// that is harmless because callers recheck the control byte and exact key.
-// It never misses a matching byte.
-func storeMappedKeyMatches(word uint64, value byte) uint64 {
-	x := word ^ uint64(value)*storeMappedKeyLo
-	return (x - storeMappedKeyLo) &^ x & storeMappedKeyHi
-}
-
 func storeMappedKeyHasEmpty(word uint64) bool {
 	return (word-storeMappedKeyLo)&^word&storeMappedKeyHi != 0
 }
@@ -358,7 +349,7 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 	index := hash & m.mask
 	for {
 		word := binary.LittleEndian.Uint64(m.controls[index : index+storeMappedKeyGroup])
-		matches := storeMappedKeyMatches(word, fingerprint)
+		matches := matchSWAR8(word, fingerprint)
 		for matches != 0 {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
 			if byte(word>>(lane*8)) == fingerprint {
@@ -424,7 +415,7 @@ func (m *storeMappedKeys) lookup(hash uint64, key []byte) (Location, bool) {
 	flex := m.flexible
 	for {
 		word := binary.LittleEndian.Uint64(controls[index : index+storeMappedKeyGroup])
-		matches := storeMappedKeyMatches(word, fingerprint)
+		matches := matchSWAR8(word, fingerprint)
 		for matches != 0 {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
 			if byte(word>>(lane*8)) == fingerprint {

@@ -143,10 +143,7 @@ func normalizeLEOConfig(cfg LEOConfig) LEOConfig {
 	if cfg.Capacity <= 0 {
 		cfg.Capacity = def.Capacity
 	}
-	if cfg.Capacity < leoMinCapacity {
-		cfg.Capacity = leoMinCapacity
-	}
-	cfg.Capacity = 1 << bits.Len(uint(cfg.Capacity-1))
+	cfg.Capacity = nextIndexPow2(max(cfg.Capacity, leoMinCapacity))
 	if cfg.Alpha <= 0 || cfg.Alpha > 1 || math.IsNaN(cfg.Alpha) {
 		cfg.Alpha = def.Alpha
 	}

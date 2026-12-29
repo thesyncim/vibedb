@@ -335,12 +335,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		}
 		if st.hasUnboundEq && !st.hasEq {
 			if hasCol {
-				nonNull := max(0.0, 1.0-col.NullFraction())
-				d := col.Distinct()
-				factors = append(factors, Estimate{
-					Value: min(1.0, nonNull/max(1.0, d.Value)), Lower: min(1.0, nonNull/max(1.0, d.Upper)),
-					Upper: min(1.0, nonNull/max(1.0, d.Lower)), Confidence: d.Confidence,
-				}.Normalize(0.1))
+				factors = append(factors, distinctEqEstimate(nonNullFrac(col), col.Distinct()))
 			} else {
 				factors = append(factors, unknownEqualitySelectivity())
 			}
@@ -385,12 +380,7 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		}
 		for range st.unboundNeq {
 			if hasCol {
-				nonNull := max(0, 1-col.NullFraction())
-				d := col.Distinct()
-				factors = append(factors, Estimate{
-					Value: max(0, nonNull-nonNull/max(1.0, d.Value)), Lower: max(0, nonNull-nonNull/max(1.0, d.Lower)),
-					Upper: max(0, nonNull-nonNull/max(1.0, d.Upper)), Confidence: d.Confidence,
-				}.Normalize(0.9))
+				factors = append(factors, distinctNeqEstimate(nonNullFrac(col), col.Distinct()))
 			} else {
 				factors = append(factors, unknownEstimate(0.9))
 			}

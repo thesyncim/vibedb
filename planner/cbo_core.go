@@ -179,6 +179,14 @@ type JoinGraphSOTAInfo struct {
 	UseFreeJoinWCOJ      bool
 }
 
+func ufFind(parent []uint8, x uint8) uint8 {
+	for parent[x] != x {
+		parent[x] = parent[parent[x]]
+		x = parent[x]
+	}
+	return x
+}
+
 // AnalyzeJoinGraphSOTA inspects an equijoin graph with zero heap allocations
 // using fixed stack union-find arrays.
 func AnalyzeJoinGraphSOTA(edges []JoinGraphEdgeDesc, relCount int) JoinGraphSOTAInfo {
@@ -192,13 +200,6 @@ func AnalyzeJoinGraphSOTA(edges []JoinGraphEdgeDesc, relCount int) JoinGraphSOTA
 	for i := range relCount {
 		parent[i] = uint8(i)
 	}
-	find := func(x uint8) uint8 {
-		for parent[x] != x {
-			parent[x] = parent[parent[x]]
-			x = parent[x]
-		}
-		return x
-	}
 
 	const maxVarNodes = 64
 	var (
@@ -208,13 +209,6 @@ func AnalyzeJoinGraphSOTA(edges []JoinGraphEdgeDesc, relCount int) JoinGraphSOTA
 		varLen    int
 		varOver   bool
 	)
-	findVar := func(x uint8) uint8 {
-		for varParent[x] != x {
-			varParent[x] = varParent[varParent[x]]
-			x = varParent[x]
-		}
-		return x
-	}
 	internVar := func(rel uint8, col uint32) (uint8, bool) {
 		for i := range varLen {
 			if varRel[i] == rel && varCol[i] == col {
@@ -241,7 +235,7 @@ func AnalyzeJoinGraphSOTA(edges []JoinGraphEdgeDesc, relCount int) JoinGraphSOTA
 		if info.EdgeCount < 255 {
 			info.EdgeCount++
 		}
-		ra, rb := find(e.Left), find(e.Right)
+		ra, rb := ufFind(parent[:relCount], e.Left), ufFind(parent[:relCount], e.Right)
 		if ra == rb {
 			if e.EquiJoin {
 				info.HasCycle = true
@@ -257,7 +251,7 @@ func AnalyzeJoinGraphSOTA(edges []JoinGraphEdgeDesc, relCount int) JoinGraphSOTA
 			la, okL := internVar(e.Left, e.LeftColID)
 			rbv, okR := internVar(e.Right, e.RightColID)
 			if okL && okR {
-				if va, vb := findVar(la), findVar(rbv); va != vb {
+				if va, vb := ufFind(varParent[:varLen], la), ufFind(varParent[:varLen], rbv); va != vb {
 					varParent[vb] = va
 				}
 			}

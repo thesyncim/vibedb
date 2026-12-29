@@ -120,15 +120,11 @@ func (c *Table) deleteIndexLocked(name string) (*storeIndexBuild, bool) {
 	}
 	b := c.indexes[idx]
 	last := len(c.indexes) - 1
+	c.indexes = swapRemoveAt(c.indexes, int(idx))
+	c.indexNames = swapRemoveAt(c.indexNames, int(idx))
 	if int(idx) != last {
-		c.indexes[idx] = c.indexes[last]
-		c.indexNames[idx] = c.indexNames[last]
 		c.indexByName.PutString(c.indexNames[idx], idx)
 	}
-	c.indexes[last] = nil
-	c.indexes = c.indexes[:last]
-	c.indexNames[last] = ""
-	c.indexNames = c.indexNames[:last]
 	return b, true
 }
 
