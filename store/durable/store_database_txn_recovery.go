@@ -725,8 +725,8 @@ func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
 	}
 	log.commitMu.Lock()
 	defer log.commitMu.Unlock()
-	if log.checkpointGroup != nil || log.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := log.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 	if log.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, log.poison)
@@ -880,36 +880,9 @@ func directoryHoldsAnyConditional(root *os.Root) (bool, error) {
 		if !databaseTxnRecoveryJournalName(base) {
 			continue
 		}
-		before, err := root.Lstat(base)
+		file, err := openRegularCatalogFile(root, base, os.O_RDONLY, "recovery journal")
 		if err != nil {
 			return false, err
-		}
-		if !before.Mode().IsRegular() {
-			return false, fmt.Errorf(
-				"%w: recovery journal %q is not a regular non-symlink file",
-				ErrUnsupportedDatabaseLayout, base,
-			)
-		}
-		file, err := root.OpenFile(base, os.O_RDONLY, 0)
-		if err != nil {
-			return false, err
-		}
-		fileInfo, statErr := file.Stat()
-		after, pathErr := root.Lstat(base)
-		if statErr != nil || pathErr != nil || !fileInfo.Mode().IsRegular() ||
-			!after.Mode().IsRegular() || !os.SameFile(before, after) ||
-			!os.SameFile(fileInfo, after) {
-			_ = file.Close()
-			if statErr != nil {
-				return false, statErr
-			}
-			if pathErr != nil {
-				return false, pathErr
-			}
-			return false, fmt.Errorf(
-				"%w: recovery journal %q changed while opening",
-				ErrUnsupportedDatabaseLayout, base,
-			)
 		}
 		holds, _, _, bindingErr := journalConditionalBinding(file)
 		if bindingErr != nil {

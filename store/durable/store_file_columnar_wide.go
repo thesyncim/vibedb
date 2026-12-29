@@ -142,12 +142,19 @@ func (c *Table) AppendColumnarWideBlocks(blocks []PreparedWideBlock) error {
 	return c.writeWideBlocks(blocks, true)
 }
 
-func (c *Table) writeWideBlocks(blocks []PreparedWideBlock, appendExisting bool) error {
+func (c *Table) requireWideColumnarTable() error {
 	if c == nil {
 		return ErrClosed
 	}
 	if !c.isColumnar() || len(c.options.indexes) != 0 {
 		return ErrColumnarLeafMismatch
+	}
+	return nil
+}
+
+func (c *Table) writeWideBlocks(blocks []PreparedWideBlock, appendExisting bool) error {
+	if err := c.requireWideColumnarTable(); err != nil {
+		return err
 	}
 	if len(blocks) == 0 {
 		return nil
@@ -202,11 +209,8 @@ func (c *Table) AppendColumnarWideBatch(
 func (c *Table) writeWideBatch(
 	keys [][]byte, wb *columnbatch.WideBatch, clusterByCols, skipTextCols []int, appendExisting bool,
 ) error {
-	if c == nil {
-		return ErrClosed
-	}
-	if !c.isColumnar() || len(c.options.indexes) != 0 {
-		return ErrColumnarLeafMismatch
+	if err := c.requireWideColumnarTable(); err != nil {
+		return err
 	}
 	if wb == nil || len(keys) != wb.Rows {
 		return columnbatch.ErrInvalidBatch
@@ -297,11 +301,8 @@ func (c *Table) prepareWideColumnarRewriteLocked() (*fileStoreState, error) {
 // Zero background goroutines are spawned.
 func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideSealStats, error) {
 	var stats WideSealStats
-	if c == nil {
-		return stats, ErrClosed
-	}
-	if !c.isColumnar() || len(c.options.indexes) != 0 {
-		return stats, ErrColumnarLeafMismatch
+	if err := c.requireWideColumnarTable(); err != nil {
+		return stats, err
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
@@ -401,11 +402,8 @@ func (c *Table) ExpireWideColumnarBefore(
 	skipTextCols []int,
 ) (WideExpireStats, error) {
 	var stats WideExpireStats
-	if c == nil {
-		return stats, ErrClosed
-	}
-	if !c.isColumnar() || len(c.options.indexes) != 0 {
-		return stats, ErrColumnarLeafMismatch
+	if err := c.requireWideColumnarTable(); err != nil {
+		return stats, err
 	}
 	if partCol < 0 || partCol >= len(c.options.ColumnarCols) {
 		return stats, fmt.Errorf("%w: partition col %d out of range", columnbatch.ErrInvalidColumn, partCol)
@@ -523,18 +521,8 @@ func (c *Table) ExpireWideColumnarBefore(
 				stats.RowsDropped += lp.rows
 			}
 		case expireKeep:
-			lease, err := c.cache.Acquire(lp.ref)
+			rows, err := write.stageRetainedLeafRef(colBuilder, lp.ref, lp.bucket, false)
 			if err != nil {
-				return stats, err
-			}
-			payload := lease.Payload()
-			wv, ok := storeio.AdmittedCachedColumnarWideLeaf(lease.Header(), payload, c.storeID, lp.bucket)
-			if !ok {
-				lease.Release()
-				return stats, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			rows := uint64(wv.Rows())
-			if err := write.stageRetainedLeaf(colBuilder, &lease, &wv); err != nil {
 				return stats, err
 			}
 			stats.KeptBlocks++

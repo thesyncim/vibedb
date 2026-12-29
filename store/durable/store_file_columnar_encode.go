@@ -225,6 +225,29 @@ func partitionColumnarKeysByFenceInto(dst []columnarLeafRange, current []structu
 	return dst
 }
 
+func nextColumnarLeafSlot(
+	isFirst bool,
+	firstBucket storeio.BucketID,
+	firstLocalID uint16,
+	firstFence []byte,
+	prevLastKey, nextFirstKey []byte,
+	allocLocalID func() (uint16, storeio.BucketID, error),
+	w *columnarRewrite,
+) (storeio.BucketID, uint16, []byte, error) {
+	if isFirst {
+		return firstBucket, firstLocalID, firstFence, nil
+	}
+	localID, bucket, err := allocLocalID()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	fence, err := w.fence(prevLastKey, nextFirstKey)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return bucket, localID, fence, nil
+}
+
 func mergeAndEncodeColumnarLeaf(
 	oldKeys [][]byte,
 	oldBatch *columnbatch.Batch,
@@ -256,25 +279,12 @@ func mergeAndEncodeColumnarLeaf(
 		if len(chunkKeys) == 0 {
 			return nil
 		}
-		var (
-			bucket  storeio.BucketID
-			localID uint16
-			fence   []byte
-			err     error
+		bucket, localID, fence, err := nextColumnarLeafSlot(
+			len(out) == 0, firstBucket, firstLocalID, firstFence,
+			prevLastKey, chunkKeys[0], allocLocalID, w,
 		)
-		if len(out) == 0 {
-			bucket = firstBucket
-			localID = firstLocalID
-			fence = firstFence
-		} else {
-			localID, bucket, err = allocLocalID()
-			if err != nil {
-				return err
-			}
-			fence, err = w.fence(prevLastKey, chunkKeys[0])
-			if err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 		if !forceAll {
 			enc, consumed, err := encodeOneColumnarLeafFitting(
@@ -464,10 +474,7 @@ func encodeColumnarLeavesFitting(
 	}
 	// Greedily pack prefixes that fill 64 KiB.
 	out := w.encoded[:0]
-	var (
-		pooledSub *columnbatch.Batch
-		err       error
-	)
+	var pooledSub *columnbatch.Batch
 	defer func() {
 		if pooledSub != nil {
 			columnbatch.PutBatch(pooledSub)
@@ -475,24 +482,16 @@ func encodeColumnarLeavesFitting(
 	}()
 	start := 0
 	for start < len(keys) {
-		var (
-			bucket  storeio.BucketID
-			localID uint16
-			fence   []byte
+		var prevKey []byte
+		if start > 0 {
+			prevKey = keys[start-1]
+		}
+		bucket, localID, fence, err := nextColumnarLeafSlot(
+			len(out) == 0, firstBucket, firstLocalID, firstFence,
+			prevKey, keys[start], allocLocalID, w,
 		)
-		if len(out) == 0 {
-			bucket = firstBucket
-			localID = firstLocalID
-			fence = firstFence
-		} else {
-			localID, bucket, err = allocLocalID()
-			if err != nil {
-				return nil, err
-			}
-			fence, err = w.fence(keys[start-1], keys[start])
-			if err != nil {
-				return nil, err
-			}
+		if err != nil {
+			return nil, err
 		}
 		// Copy sub-batch into a single reused pooled view when start > 0 because
 		// encodeOneColumnarLeafFitting uses splitBatch as its scratch.

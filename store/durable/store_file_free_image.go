@@ -259,21 +259,10 @@ func (c *Table) loadDirtySegments(
 			lease.Release()
 			return nil, err
 		}
-		start := len(dst)
-		for rank := range view.Len() {
-			extent, ok := view.ExtentAt(rank)
-			if !ok {
-				lease.Release()
-				return nil, storeio.ErrFreeLogCorrupt
-			}
-			dst = append(dst, extent)
-		}
-		lease.Release()
-		loaded, err := c.overlayFreeFoldEdits(dst[start:], i)
+		dst, err = c.loadAndOverlayFreeSegmentView(&lease, view, dst, i, false, 0, 0)
 		if err != nil {
 			return nil, err
 		}
-		dst = dst[:start+len(loaded)]
 		c.freeReadBack[i] = true
 	}
 	return dst, nil

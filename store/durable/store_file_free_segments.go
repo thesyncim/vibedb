@@ -41,6 +41,55 @@ func freeLowerBound(set []storeio.FreeExtent, offset uint64) int {
 	return lo
 }
 
+func (c *Table) rebuildReusableIndexOrInvalidate() {
+	if !c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
+		// Construction sizes the maxima arena from cap(c.reusable), so this can
+		// only fail after an internal slice-capacity violation. Publication has
+		// already succeeded; leave an invalid index that makes the next writer
+		// fail closed rather than silently falling back to an inexact lookup.
+		c.freeExtentIndex = storeio.FreeExtentIndex{}
+	}
+}
+
+func (c *Table) loadAndOverlayFreeSegmentView(
+	lease *storeio.PageLease,
+	view storeio.FreeImageView,
+	dst []storeio.FreeExtent,
+	segmentRank int,
+	strict bool,
+	firstOffset, nextOffset uint64,
+) ([]storeio.FreeExtent, error) {
+	start := len(dst)
+	var previousEnd uint64
+	for rank := range view.Len() {
+		extent, ok := view.ExtentAt(rank)
+		if !ok {
+			lease.Release()
+			if strict {
+				return dst, fmt.Errorf("%w: promoted segment extent order", storeio.ErrFreeLogCorrupt)
+			}
+			return dst, storeio.ErrFreeLogCorrupt
+		}
+		if strict {
+			end, endOK := freeExtentEnd(extent)
+			if !endOK || rank == 0 && extent.Offset != firstOffset ||
+				rank != 0 && previousEnd > extent.Offset ||
+				end > nextOffset {
+				lease.Release()
+				return dst, fmt.Errorf("%w: promoted segment extent order", storeio.ErrFreeLogCorrupt)
+			}
+			previousEnd = end
+		}
+		dst = append(dst, extent)
+	}
+	lease.Release()
+	loaded, err := c.overlayFreeFoldEdits(dst[start:], segmentRank)
+	if err != nil {
+		return dst, err
+	}
+	return dst[:start+len(loaded)], nil
+}
+
 func (c *Table) rebuildReusableIndex() error {
 	if c == nil ||
 		!c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
@@ -181,34 +230,14 @@ func (c *Table) promoteFreeSegment(
 		lease.Release()
 		return err
 	}
-	loaded := c.freeImageScratch[:0]
-	var previousEnd uint64
 	nextOffset := ^uint64(0)
 	if segmentRank+1 < len(c.freeSegments) {
 		nextOffset = c.freeSegments[segmentRank+1].FirstOffset
 	}
-	for rank := range view.Len() {
-		extent, ok := view.ExtentAt(rank)
-		if !ok {
-			lease.Release()
-			return fmt.Errorf(
-				"%w: promoted segment extent order", storeio.ErrFreeLogCorrupt,
-			)
-		}
-		end, endOK := freeExtentEnd(extent)
-		if !endOK || rank == 0 && extent.Offset != segment.FirstOffset ||
-			rank != 0 && previousEnd > extent.Offset ||
-			end > nextOffset {
-			lease.Release()
-			return fmt.Errorf(
-				"%w: promoted segment extent order", storeio.ErrFreeLogCorrupt,
-			)
-		}
-		loaded = append(loaded, extent)
-		previousEnd = end
-	}
-	lease.Release()
-	if loaded, err = c.overlayFreeFoldEdits(loaded, segmentRank); err != nil {
+	loaded, err := c.loadAndOverlayFreeSegmentView(
+		&lease, view, c.freeImageScratch[:0], segmentRank, true, segment.FirstOffset, nextOffset,
+	)
+	if err != nil {
 		return err
 	}
 	c.freeImageScratch = loaded
@@ -365,11 +394,7 @@ func (c *Table) releaseNonResidentHolders() {
 	if len(kept) != len(c.reusable) {
 		clear(c.reusable[len(kept):])
 		c.reusable = kept
-		if !c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
-			// As in finalizeReusable: publication has succeeded, so leave an
-			// index that makes the next writer fail closed.
-			c.freeExtentIndex = storeio.FreeExtentIndex{}
-		}
+		c.rebuildReusableIndexOrInvalidate()
 	}
 	c.reclaimer.ForgetPendingRanges(ranges)
 	// The publication may have moved extents that no durable root named from

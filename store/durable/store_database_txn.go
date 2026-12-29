@@ -242,20 +242,13 @@ func (l *TxnLog) ReconfigureUnminted(options TxnLogOptions) error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
-
 	if err := ValidateTxnLogOptions(options); err != nil {
 		return err
 	}
-	if l.poison != nil {
-		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
-	}
-	if l.root == nil || l.rootInfo == nil {
-		return fmt.Errorf("vibedb: transaction log directory is not open")
-	}
-	if err := l.verifyRootDirectoryLocked(); err != nil {
+	if err := l.verifyUnownedRootLocked(); err != nil {
 		return err
 	}
 	if l.marker != nil {
@@ -277,9 +270,30 @@ func (l *TxnLog) ReconfigureUnminted(options TxnLogOptions) error {
 	return nil
 }
 
-func (l *TxnLog) verifyUnownedRootLocked() error {
+func (l *TxnLog) checkNotCheckpointGroupOwnedLocked() error {
 	if l.checkpointGroup != nil || l.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
+	}
+	return nil
+}
+
+func (l *TxnLog) verifyMarkerEntryCurrentLocked() error {
+	current, err := l.marker.EntryCurrent()
+	if err != nil {
+		return fmt.Errorf("vibedb: prove transaction log entry: %w", err)
+	}
+	if !current {
+		return fmt.Errorf(
+			"%w: transaction log entry changed while open",
+			storeio.ErrTxnMarkerCorrupt,
+		)
+	}
+	return nil
+}
+
+func (l *TxnLog) verifyUnownedRootLocked() error {
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 	if l.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
@@ -405,24 +419,14 @@ func (l *TxnLog) Close() error {
 // discovered only after a committed command reaches apply; it is not a lease
 // over future namespace changes.
 func (l *TxnLog) ValidateTables(members []NamedTable) error {
-	ordered, err := validateTxnMembers(members)
-	if err != nil {
-		return err
-	}
-	if len(ordered) == 0 {
-		return nil
-	}
-	if l == nil {
-		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
-	}
-	l.commitMu.Lock()
-	defer l.commitMu.Unlock()
-	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
-	adopt := l.checkpointGroup != nil && l.checkpointGroup.opts.WALBackedAdoptExisting
-	return l.validateTablesForModeLocked(ordered, walBacked, adopt)
+	return l.validateTablesWithMode(members, true, false, false)
 }
 
 func (l *TxnLog) validateTablesForMode(members []NamedTable, walBacked, adoptExisting bool) error {
+	return l.validateTablesWithMode(members, false, walBacked, adoptExisting)
+}
+
+func (l *TxnLog) validateTablesWithMode(members []NamedTable, useGroupMode, walBacked, adoptExisting bool) error {
 	ordered, err := validateTxnMembers(members)
 	if err != nil {
 		return err
@@ -435,6 +439,9 @@ func (l *TxnLog) validateTablesForMode(members []NamedTable, walBacked, adoptExi
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
+	if useGroupMode {
+		return l.validateTablesLocked(ordered)
+	}
 	return l.validateTablesForModeLocked(ordered, walBacked, adoptExisting)
 }
 
@@ -456,15 +463,8 @@ func (l *TxnLog) validateTablesForModeLocked(ordered []NamedTable, walBacked, ad
 		return fmt.Errorf("vibedb: transaction log directory is not open")
 	}
 	if l.marker != nil {
-		current, currentErr := l.marker.EntryCurrent()
-		if currentErr != nil {
-			return fmt.Errorf("vibedb: prove transaction log entry: %w", currentErr)
-		}
-		if !current {
-			return fmt.Errorf(
-				"%w: transaction log entry changed while open",
-				storeio.ErrTxnMarkerCorrupt,
-			)
+		if err := l.verifyMarkerEntryCurrentLocked(); err != nil {
+			return err
 		}
 	}
 	var stackOrder [8]NamedTable
@@ -544,8 +544,8 @@ func (l *TxnLog) registerTableUnlessCheckpointGroup(c *Table) error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 	l.registerTableLocked(c)
 	return nil
@@ -562,8 +562,8 @@ func (l *TxnLog) AdoptTable(c *Table) error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 	if l.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
@@ -622,8 +622,8 @@ func (l *TxnLog) DetachTable(c *Table) error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
+	if err := l.checkNotCheckpointGroupOwnedLocked(); err != nil {
+		return err
 	}
 
 	l.regMu.Lock()

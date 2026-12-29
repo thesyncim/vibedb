@@ -383,6 +383,29 @@ type columnarEncodedLeaf struct {
 	image    []byte
 }
 
+func (c *Table) prepareColumnarTabletRewrite(
+	state *fileStoreState,
+	path *filePrimaryMutationPath,
+	w *columnarRewrite,
+	keys [][]byte,
+) (current []structuralLeaf, tabletID uint32, generation uint64, usedLocal [storeio.TabletLocalIdentityLocalCount / 64]uint64, ranges []columnarLeafRange, err error) {
+	current, err = c.enumerateRewriteLeaves(path, &w.router)
+	if err != nil {
+		return nil, 0, 0, usedLocal, nil, err
+	}
+	if len(current) == 0 {
+		return nil, 0, 0, usedLocal, nil, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	tabletID = path.tabletID()
+	generation = state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return nil, 0, 0, usedLocal, nil, storeio.ErrGenerationOrder
+	}
+	usedLocal = initColumnarUsedLocal(current)
+	ranges = partitionColumnarKeysByFenceInto(w.rangesFor(len(current)), current, keys)
+	return current, tabletID, generation, usedLocal, ranges, nil
+}
+
 func (c *Table) putColumnarTabletLocked(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
@@ -392,22 +415,10 @@ func (c *Table) putColumnarTabletLocked(
 ) error {
 	w := acquireColumnarRewrite()
 	defer w.release()
-	current, err := c.enumerateRewriteLeaves(path, &w.router)
+	current, tabletID, generation, usedLocal, ranges, err := c.prepareColumnarTabletRewrite(state, path, w, inKeys)
 	if err != nil {
 		return err
 	}
-	if len(current) == 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	tabletID := path.tabletID()
-	generation := state.root.Generation + 1
-	if generation == 0 || generation >= uint64(1)<<48 {
-		return storeio.ErrGenerationOrder
-	}
-
-	// Track which localIDs are currently used in this tablet so splits can
-	// allocate free localIDs cleanly without heap allocation.
-	usedLocal := initColumnarUsedLocal(current)
 	var (
 		totalInserted int64
 		retiredLeaves = w.retired[:0]
@@ -422,9 +433,12 @@ func (c *Table) putColumnarTabletLocked(
 		}
 		return allocColumnarLocalID(tabletID, &usedLocal)
 	}
-
-	// Partition incoming keys into the existing leaves of this tablet by fence.
-	ranges := partitionColumnarKeysByFenceInto(w.rangesFor(len(current)), current, inKeys)
+	chunkErr := func(err, splitErr error) error {
+		if errors.Is(err, splitErr) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+			return errColumnarChunkTooLarge
+		}
+		return err
+	}
 
 	existingBatch, mergedBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 
@@ -464,13 +478,7 @@ func (c *Table) putColumnarTabletLocked(
 			// untouched (zero decode, zero COW rewrite) and emit brand-new
 			// leaves right after it.
 			if len(page) >= 48*1024 || view.Len() >= 3072 {
-				var lk []byte
-				var lkOK bool
-				if view.HasKeysOverflow() {
-					lk, lkOK = view.ExtLastKey()
-				} else {
-					lk, lkOK = view.AppendKey(tailLastKeyBuf[:0], view.Len()-1)
-				}
+				lk, lkOK := columnarLeafLastKey(&view, tailLastKeyBuf[:0])
 				if lkOK && bytes.Compare(lk, inKeys[r.start]) < 0 {
 					schemaOK := false
 					if view.HasStripeOverflow() {
@@ -531,10 +539,7 @@ func (c *Table) putColumnarTabletLocked(
 			var allocErr error
 			firstLocal, firstBkt, allocErr = allocLocalID()
 			if allocErr != nil {
-				if errors.Is(allocErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
-					return errColumnarChunkTooLarge
-				}
-				return allocErr
+				return chunkErr(allocErr, ErrPrimaryMacroSplitRequired)
 			}
 			var fenceErr error
 			firstFence, fenceErr = w.fence(tailLastKey, inKeys[r.start])
@@ -557,10 +562,7 @@ func (c *Table) putColumnarTabletLocked(
 			allocLocalID, w,
 		)
 		if encErr != nil {
-			if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
-				return errColumnarChunkTooLarge
-			}
-			return encErr
+			return chunkErr(encErr, ErrPrimaryMacroSplitRequired)
 		}
 		totalInserted += int64(inserted)
 		for _, enc := range encoded {
@@ -580,20 +582,11 @@ func (c *Table) putColumnarTabletLocked(
 	}
 
 	// Preflight bounded anchor-page geometry and exact transaction page budget
-	// before opening a write transaction. Check transaction budget first so an
-	// oversized chunk halves cleanly instead of macro-splitting an under-filled
-	// tablet.
-	if c.structuralTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
-		return storeio.ErrTooManyPages
-	}
+	// before opening a write transaction.
 	layout, planErr := storeio.PlanTabletLayout(newLeaves)
 	pageCount := layout.PageCount()
 	if planErr != nil {
-		if errors.Is(planErr, storeio.ErrSegmentedTabletRouterNoSpace) &&
-			len(inKeys) > 1 && len(stagedImages) > len(current) {
-			return errColumnarChunkTooLarge
-		}
-		return planErr
+		return chunkErr(planErr, storeio.ErrSegmentedTabletRouterNoSpace)
 	}
 	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
 		if len(inKeys) > 1 && len(stagedImages) > len(current) {
