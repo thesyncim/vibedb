@@ -450,7 +450,6 @@ func (c *Table) prepareOverlayPublication(state *fileStoreState, root storeio.St
 // Called under snapshotGate and the reader fence after the router and indexes agree.
 func (c *Table) publishOverlayState(state *fileStoreState, cut, generation uint64) {
 	if state == nil {
-		c.checkRowChanges(generation)
 		c.pageValidator.advanceGeneration(generation)
 		c.writerCut.Store(cut)
 		c.logicalCut.Store(cut)

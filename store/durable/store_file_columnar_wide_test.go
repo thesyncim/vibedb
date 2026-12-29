@@ -699,7 +699,7 @@ func TestColumnarWideAppendRetryAndPinnedExpiry(t *testing.T) {
 		t.Helper()
 		next := first
 		err := s.ScanColumnarRawStripesInto(nil, func(v *ColumnarRawBlockView) error {
-			keys, _, err := v.MaterializeKeysInto(nil, nil)
+			keys, _, err := materializeKeysForTest(v, nil, nil)
 			if err != nil {
 				return err
 			}
@@ -943,4 +943,36 @@ func BenchmarkEncodeBytesColRanks(b *testing.B) {
 			b.Fatalf("encodeBytesColRanks: ok=%v len=%d card=%d", ok, len(ranks), card)
 		}
 	}
+}
+
+func materializeKeysForTest(v *ColumnarRawBlockView, dst [][]byte, arena []byte) ([][]byte, []byte, error) {
+	if !v.wide.HasKeysOverflow() {
+		leaf := v.wide.Leaf()
+		var ok bool
+		dst, arena, ok = leaf.DecodeKeysInto(dst, arena)
+		if !ok {
+			return dst, arena, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		return dst, arena, nil
+	}
+	var keyBuf []byte
+	if v.sc != nil {
+		keyBuf = v.sc.keyBuf[:0]
+	}
+	var err error
+	keyBuf, err = v.table.readColumnarOverflowChainInto(
+		keyBuf, v.wide.KeyOverflowHead(), v.wide.KeyBlockTotalBytes(), v.state,
+	)
+	if v.sc != nil {
+		v.sc.keyBuf = keyBuf
+	}
+	if err != nil {
+		return dst, arena, err
+	}
+	var ok bool
+	dst, arena, ok = storeio.DecodeKeyBlockInto(keyBuf, v.wide.Rows(), dst, arena)
+	if !ok {
+		return dst, arena, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	return dst, arena, nil
 }

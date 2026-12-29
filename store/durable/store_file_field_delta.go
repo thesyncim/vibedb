@@ -391,7 +391,6 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if prepErr != nil {
 		return false, false, nil
 	}
-	c.logRowChange(false, generation, key, newDoc)
 	var held heldWrite
 	if cut, ok := c.heldCut(c.state.Load(), generation, state.root.DocumentCount); ok {
 		held, err = c.journalHeldLocked(cut, recKind, generation, key, recVal)
@@ -846,10 +845,6 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			overlay.abortBatch(&prepared)
 			failStagedFieldDeltas(fc.staged, group, ops, err)
 			return
-		}
-		for i := range c.batchOverlayMutations {
-			mutation := &c.batchOverlayMutations[i]
-			c.logRowChange(false, generation, mutation.key, mutation.value)
 		}
 		nextRoot := state.root
 		nextRoot.Generation = generation

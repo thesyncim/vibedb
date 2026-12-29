@@ -159,7 +159,6 @@ func (c *Table) advanceLogicalCutLocked(view fileLogicalView, generation uint64)
 	if !ok {
 		return storeio.ErrGenerationOrder
 	}
-	c.declareSameRows(generation)
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	c.primaryRouter.Load().AdvanceGeneration(generation)

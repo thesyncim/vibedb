@@ -315,9 +315,6 @@ func (r *structuralRouting) install(edits *columnarStage, value fileStoreState, 
 			}
 			c.primaryRouter.Store(r.nextRouter)
 		}
-		if kind != structuralIngest && edits == nil && docCountDelta == 0 {
-			c.declareSameRows(generation)
-		}
 		c.publishFileState(nextState)
 	}
 	return nextState

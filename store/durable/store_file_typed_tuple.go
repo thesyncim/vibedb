@@ -74,7 +74,6 @@ type TypedTupleSchema struct {
 	varCount    int
 	varOffStart int
 	varDataOff  int
-	stripe      *storeio.VRT1Schema
 	decodeOnly  bool // derived from a table schema; see typedTupleSchemaFromCatalog
 }
 
@@ -345,7 +344,6 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	}
 	cols := make([]typedColumnLayout, len(specs))
 	names := make([]string, len(specs))
-	stripeSpecs := make([]storeio.VRT1ColumnSpec, len(specs))
 	var fixedBytes uint32
 	varCount := 0
 	for i, spec := range specs {
@@ -354,7 +352,6 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 			return nil, fmt.Errorf("%w: column %d has invalid kind %d", ErrTypedTupleSchema, i, spec.Kind)
 		}
 		names[i] = spec.Name
-		stripeSpecs[i] = storeio.VRT1ColumnSpec{Name: spec.Name, Kind: storeio.VRT1ColumnKind(spec.Kind)}
 		if spec.Kind == TypedColText {
 			cols[i] = typedColumnLayout{kind: spec.Kind, offset: uint32(varCount)}
 			varCount++
@@ -362,10 +359,6 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 		}
 		cols[i] = typedColumnLayout{kind: spec.Kind, offset: fixedBytes, size: width}
 		fixedBytes += width
-	}
-	stripeSchema, err := storeio.CompileVRT1Schema(stripeSpecs)
-	if err != nil {
-		return nil, err
 	}
 	bitmapBytes := (len(specs) + 7) / 8
 	fixedStart := typedTupleHeaderBytes + bitmapBytes
@@ -400,7 +393,6 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 		varCount:    varCount,
 		varOffStart: varOffStart,
 		varDataOff:  varDataOff,
-		stripe:      stripeSchema,
 	}, nil
 }
 

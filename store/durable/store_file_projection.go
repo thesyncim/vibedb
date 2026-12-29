@@ -72,38 +72,11 @@ func (s *Snapshot) FilterProjectedRangeWithScratch(
 	if f != nil {
 		fieldCount = f.FieldCount()
 	}
-	return s.FilterProjectedRangeWithMatchScratch(
+	return s.FilterProjectedRangeWithIntegerBatch(
 		f, fieldCount, lower, upper, lowerExclusive,
 		shapeSeen, shapeWork, streamWork, fields, valueScratch, nil, nil, limit,
-		nil, visit, nil,
+		nil, visit, nil, nil,
 	)
-}
-
-// FilterProjectedRangeWithMatchScratch is the late-materializing form of
-// FilterProjectedRangeWithScratch. The first filterCount fields are decoded
-// for every row and passed to match. Remaining fields are decoded only after a
-// match, so filter-only paths never consume late output work. If a compact row
-// cannot answer the selected paths, fallback receives its inline JSON or an
-// overflow value reassembled for this snapshot; the cursor has already retained
-// the row position and continues with the next row after the callback returns.
-func (s *Snapshot) FilterProjectedRangeWithMatchScratch(
-	f *ProjectionFilter,
-	filterCount int,
-	lower, upper []byte,
-	lowerExclusive bool,
-	shapeSeen []int,
-	shapeWork []storeio.UnifiedProjectionShapeWorkspace,
-	streamWork []storeio.UnifiedProjectionStreamWorkspace,
-	fields []storeio.UnifiedProjectionField,
-	valueScratch []byte,
-	fallbackScratch *[]byte,
-	fallbackReserve func(required int64) ([]byte, error),
-	limit int,
-	match func(row uint64, fields []storeio.UnifiedProjectionField) (bool, error),
-	visit func(row uint64, fields []storeio.UnifiedProjectionField) error,
-	fallback func(row uint64, raw []byte) (bool, error),
-) (result ProjectedRangeResult, scratch []byte, err error) {
-	return s.FilterProjectedRangeWithIntegerBatch(f, filterCount, lower, upper, lowerExclusive, shapeSeen, shapeWork, streamWork, fields, valueScratch, fallbackScratch, fallbackReserve, limit, match, visit, fallback, nil)
 }
 
 // FilterProjectedRangeWithIntegerBatch allows a single integer projection to

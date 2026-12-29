@@ -613,7 +613,6 @@ func (cut *primaryCheckpointCut) install(nextState *fileStoreState, tailFold []p
 	if cut.part {
 		c.publishFoldPart(nextState, cut.visible.root.Generation)
 	} else {
-		c.declareSameRows(generation)
 		c.publishFileState(nextState)
 		c.foldOverlayLocked(generation, !retiring)
 	}

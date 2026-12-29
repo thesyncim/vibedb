@@ -796,7 +796,6 @@ func (c *Table) installOnlineCompactionBuildLocked(
 		}
 	}
 	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
@@ -844,7 +843,6 @@ func (c *Table) publishOnlineRootFenced(
 	}
 	c.primaryRouter.Load().AdvanceGeneration(generation)
 	c.pageValidator.update(nextState)
-	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()

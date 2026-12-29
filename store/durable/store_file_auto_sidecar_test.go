@@ -113,19 +113,10 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 	}
 	snap.Close()
 
-	// Verify close hook fires before Munmap.
-	var detachedID [16]byte
-	tbl.RegisterCloseHook(func(id [16]byte) {
-		detachedID = id
-	})
-	wantID := tbl.storeID
 	if err := tbl.Close(); err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	if detachedID != wantID {
-		t.Fatalf("close hook StoreID=%x want %x", detachedID, wantID)
-	}
 
 	// 3. Reopen: zero-rebuild mmap auto-load on Open.
 	f2, err := os.OpenFile(dbPath, os.O_RDWR, 0o600)
