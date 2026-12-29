@@ -94,6 +94,21 @@ func (c *Table) primaryBatchTopologyStarts(
 	)
 }
 
+func firstOversizedTopologyRowError(
+	planStarts func([]int, []storeio.CommonPrimaryLeafRecord) ([]int, error),
+	rows []storeio.CommonPrimaryLeafRecord,
+) error {
+	for at := range rows {
+		if _, singleErr := planStarts(nil, rows[at:at+1]); singleErr != nil {
+			return fmt.Errorf(
+				"%w: primary row %q cannot fit one leaf: %v",
+				ErrDocumentTooLarge, rows[at].Key, singleErr,
+			)
+		}
+	}
+	return nil
+}
+
 // planPrimaryBatchTopologyCanonicalCuts refines a shared cut set until every
 // resulting key range is one canonical VCS1 span for both the currently
 // published rows and the prospective post-batch rows. Planning only the latter
@@ -124,14 +139,8 @@ func (c *Table) planPrimaryBatchTopologyCanonicalCuts(
 		)
 		c.topologyStarts = starts
 		if planErr != nil {
-			for at := range prospective {
-				_, singleErr := planStarts(nil, prospective[at:at+1])
-				if singleErr != nil {
-					return nil, nil, fmt.Errorf(
-						"%w: primary row %q cannot fit one leaf: %v",
-						ErrDocumentTooLarge, prospective[at].Key, singleErr,
-					)
-				}
+			if err := firstOversizedTopologyRowError(planStarts, prospective); err != nil {
+				return nil, nil, err
 			}
 			return nil, nil, planErr
 		}
@@ -212,17 +221,8 @@ func (c *Table) planPrimaryBatchTopologyCanonicalCuts(
 					c.topologyStarts = starts
 					if err != nil {
 						if dataset.prospective {
-							for rowAt := at; rowAt < end; rowAt++ {
-								_, singleErr := planStarts(
-									nil, dataset.rows[rowAt:rowAt+1],
-								)
-								if singleErr != nil {
-									return nil, nil, fmt.Errorf(
-										"%w: primary row %q cannot fit one leaf: %v",
-										ErrDocumentTooLarge,
-										dataset.rows[rowAt].Key, singleErr,
-									)
-								}
+							if singleErr := firstOversizedTopologyRowError(planStarts, dataset.rows[at:end]); singleErr != nil {
+								return nil, nil, singleErr
 							}
 						}
 						return nil, nil, err

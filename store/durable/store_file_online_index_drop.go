@@ -1,14 +1,21 @@
 package durable
 
 import (
-	"cmp"
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
+
+func hasTinIndexName(tins []store.IndexDefinition, name string) bool {
+	for _, tin := range tins {
+		if tin.Name == name {
+			return true
+		}
+	}
+	return false
+}
 
 // onlineIndexDrop describes one catalog removal. physical is the outgoing
 // physical exact index ID when no remaining alias shares its path vector,
@@ -20,23 +27,11 @@ type onlineIndexDrop struct {
 
 // removes reports whether candidate is old without d.name.
 func (d *onlineIndexDrop) removes(old, candidate normalizedFileStoreOptions) bool {
-	if _, kept := lookupIndexNameID(candidate.indexNameIDs, d.name); kept {
+	if _, kept := lookupIndexNameID(candidate.indexNameIDs, d.name); kept || hasTinIndexName(candidate.tinIndexes, d.name) {
 		return false
 	}
-	for _, tin := range candidate.tinIndexes {
-		if tin.Name == d.name {
-			return false
-		}
-	}
-	if _, existed := lookupIndexNameID(old.indexNameIDs, d.name); existed {
-		return true
-	}
-	for _, tin := range old.tinIndexes {
-		if tin.Name == d.name {
-			return true
-		}
-	}
-	return false
+	_, existed := lookupIndexNameID(old.indexNameIDs, d.name)
+	return existed || hasTinIndexName(old.tinIndexes, d.name)
 }
 
 // dropIndexOwned removes one exact or tin index from the catalog in a single
@@ -132,22 +127,12 @@ func (c *Table) dropIndexOwned(
 	c.installPatchedLiveTable(current.live, epoch, nil)
 	lookup := epoch.live.lookup
 	for candidateID, index := range candidate.indexes {
-		resident := &epoch.exact[candidateID]
-		clear(resident.leaves)
-		resident.leaves = resident.leaves[:0]
-		resident.catalog = resident.catalog[:0]
 		oldID := exactIndexID(c.options.indexes, index)
 		if oldID < 0 || oldID >= len(current.exact) {
 			c.recycleUnpublishedOnlineEpochLocked(epoch)
 			return storeio.ErrPrimaryExactIndexCorrupt
 		}
-		source := &current.exact[oldID]
-		resident.catalog = append(resident.catalog, source.catalog...)
-		for at := range source.leaves {
-			carried := source.leaves[at]
-			carried.view = carried.view.WithLive(lookup)
-			resident.leaves = append(resident.leaves, carried)
-		}
+		carryPrimaryExactLeaves(&epoch.exact[candidateID], &current.exact[oldID], lookup, true)
 	}
 	prepared := primaryExactPrepared{active: true, epoch: epoch}
 	err = owner.publish(c, candidate, &prepared, 0, drop, nil)
@@ -188,19 +173,13 @@ func (c *Table) stageDroppedExactRootLocked(
 			packs = append(packs, ref)
 		}
 	}
-	slices.SortFunc(packs, func(a, b storeio.PageRef) int { return cmp.Compare(a.Offset, b.Offset) })
-	packs = slices.Compact(packs)
+	packs = sortCompactPageRefs(packs)
 	var run storeio.FreeExtent
 	for _, ref := range packs {
-		c.rememberRetiredRef(ref)
-		if run.Length != 0 && run.Offset+run.Length == ref.Offset {
-			run.Length += uint64(ref.Length)
-			continue
-		}
-		if err := c.appendExtentRetirement(state, run); err != nil {
+		var err error
+		if run, err = c.retireRefCoalesced(state, run, ref); err != nil {
 			return storeio.PageRef{}, fmt.Errorf("vibedb: retire dropped index leaf: %w", err)
 		}
-		run = storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)}
 	}
 	if err := c.appendExtentRetirement(state, run); err != nil {
 		return storeio.PageRef{}, fmt.Errorf("vibedb: retire dropped index leaf: %w", err)
@@ -239,22 +218,7 @@ func (c *Table) stageDroppedExactRootLocked(
 		entries[candidateID] = entry
 	}
 	lease.Release()
-	rootPage, err := tx.Allocate(
-		storeio.PagePrimaryExactRoot, uint32(c.options.PageSize), 0,
-	)
-	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	if _, err := storeio.EncodePrimaryExactRootPage(
-		rootPage.Bytes(), c.storeID, generation,
-		rootPage.Ref().LogicalID, entries,
-	); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err := rootPage.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return rootPage.Ref(), nil
+	return c.stagePrimaryExactRootPageLocked(tx, generation, entries)
 }
 
 // DropMemberIndex removes one index from a WAL-backed group member's catalog.

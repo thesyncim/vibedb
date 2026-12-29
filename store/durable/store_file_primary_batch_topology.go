@@ -475,16 +475,8 @@ func buildTopologyFloors(
 	floors[0] = sourceFence
 	searchStart := 0
 	for at, cut := range cuts {
-		lo, hi := searchStart, len(unionKeys)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if bytes.Compare(unionKeys[mid], cut) < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		position := lo
+		offset, _ := slices.BinarySearchFunc(unionKeys[searchStart:], cut, bytes.Compare)
+		position := searchStart + offset
 		if position <= 0 || position >= len(unionKeys) ||
 			!bytes.Equal(unionKeys[position], cut) {
 			return nil, storeio.ErrInvalidWrite
@@ -787,12 +779,7 @@ func buildTopologyCommitResult(
 	final := slices.Grow(scratch.finalLeaves[:0], placement.finalLeafCount)[:0]
 	for at := range rows.currentLeaves {
 		if at != rows.sourceIndex {
-			final = append(final, storeio.SegmentedTabletRouterLeaf{
-				LocalID: rows.currentLeaves[at].localID,
-				Fence:   rows.currentLeaves[at].fence,
-				Ref:     rows.currentLeaves[at].ref,
-				Zone:    rows.currentLeaves[at].zone,
-			})
+			final = append(final, structuralRouterLeaf(rows.currentLeaves[at]))
 			continue
 		}
 		for rank := range floorPlan.floors {

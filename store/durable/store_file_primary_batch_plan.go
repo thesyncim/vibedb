@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -81,13 +82,7 @@ func (c *Table) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error
 	slices.SortFunc(
 		c.batchPrimaryMutations,
 		func(a, b primaryBatchMutation) int {
-			if a.resident.Bucket < b.resident.Bucket {
-				return -1
-			}
-			if a.resident.Bucket > b.resident.Bucket {
-				return 1
-			}
-			return bytes.Compare(a.key, b.key)
+			return cmp.Or(cmp.Compare(a.resident.Bucket, b.resident.Bucket), bytes.Compare(a.key, b.key))
 		},
 	)
 	leafIndex := -1

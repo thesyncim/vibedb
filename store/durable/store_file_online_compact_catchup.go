@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"slices"
 
@@ -177,13 +178,7 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		})
 	}
 	slices.SortFunc(mutsAll, func(a, b onlineCompactionDirtyMutation) int {
-		if a.bucket < b.bucket {
-			return -1
-		}
-		if a.bucket > b.bucket {
-			return 1
-		}
-		return bytes.Compare(a.key, b.key)
+		return cmp.Or(cmp.Compare(a.bucket, b.bucket), bytes.Compare(a.key, b.key))
 	})
 	var updated []storeio.CommonPrimaryLeafRecord
 	gen := manifest.TargetGeneration
@@ -289,7 +284,7 @@ func (c *Table) catchupOnlineCompactionBucketLocked(
 					return superseded, updated, false, ovErr
 				}
 				for _, ref := range exts {
-					superseded = append(superseded, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+					superseded = append(superseded, freeExtentOf(ref))
 				}
 			}
 			if !m.found {
@@ -305,17 +300,11 @@ func (c *Table) catchupOnlineCompactionBucketLocked(
 			}
 			build.documents++
 		}
-		rec := storeio.CommonPrimaryLeafRecord{Key: m.key}
-		if len(m.value) <= c.options.InlineValueBytes {
-			rec.Value.Inline = m.value
-		} else {
-			head, ovErr := c.stagePrimaryOverflowChainToSink(sink, m.value, gen)
-			if ovErr != nil {
-				return superseded, updated, false, ovErr
-			}
-			rec.Value.Overflow = head
+		val, ovErr := c.stageCompactionLeafValue(sink, m.value, gen)
+		if ovErr != nil {
+			return superseded, updated, false, ovErr
 		}
-		updated = append(updated, rec)
+		updated = append(updated, storeio.CommonPrimaryLeafRecord{Key: m.key, Value: val})
 	}
 	if len(updated) == 0 || (primarySlotGeometryMaintained(current.root) && len(updated) > storeio.CommonPrimaryLeafWideSlots) {
 		return superseded, updated, false, nil
@@ -355,9 +344,7 @@ func (c *Table) catchupOnlineCompactionBucketLocked(
 		return superseded, updated, false, stageErr
 	}
 	nextLeaf := leafPage.Ref()
-	superseded = append(superseded, storeio.FreeExtent{
-		Offset: path.leafRoute.Ref.Offset, Length: uint64(path.leafRoute.Ref.Length),
-	})
+	superseded = append(superseded, freeExtentOf(path.leafRoute.Ref))
 	if path.directLeaf {
 		build.primary = nextLeaf
 		return superseded, updated, true, nil
@@ -437,9 +424,7 @@ func (c *Table) rewriteCatchupPathToSink(
 			return storeio.PageRef{}, superseded, bErr
 		}
 		childID, childRef = path.rootRoute.ID, branchRef
-		superseded = append(superseded, storeio.FreeExtent{
-			Offset: path.branchRef.Offset, Length: uint64(path.branchRef.Length),
-		})
+		superseded = append(superseded, freeExtentOf(path.branchRef))
 	}
 	rootRef, rErr := rewriteCatalogNodeToSink(
 		sink, curState, &bounds, gen, path.root,
@@ -454,9 +439,7 @@ func (c *Table) rewriteCatchupPathToSink(
 		path.catalogRef,
 		oldPrimary,
 	} {
-		superseded = append(superseded, storeio.FreeExtent{
-			Offset: ref.Offset, Length: uint64(ref.Length),
-		})
+		superseded = append(superseded, freeExtentOf(ref))
 	}
 	return rootRef, superseded, nil
 }

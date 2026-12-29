@@ -44,14 +44,7 @@ func (c *Table) publishOnlineIndexLocked(
 	// A tin declaration adds no exact alias; a new tin name is still a
 	// catalog addition.
 	for _, tin := range candidate.tinIndexes {
-		known := false
-		for _, existing := range c.options.tinIndexes {
-			if existing.Name == tin.Name {
-				known = true
-				break
-			}
-		}
-		if !known {
+		if !hasTinIndexName(c.options.tinIndexes, tin.Name) {
 			goto catalogAddsName
 		}
 	}
@@ -343,19 +336,8 @@ func (c *Table) stageOnlineExactRootLocked(
 		rootEntries[candidateID] = entry
 	}
 
-	rootPage, err := tx.Allocate(
-		storeio.PagePrimaryExactRoot, uint32(c.options.PageSize), 0,
-	)
+	rootRef, err := c.stagePrimaryExactRootPageLocked(tx, generation, rootEntries)
 	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	if _, err := storeio.EncodePrimaryExactRootPage(
-		rootPage.Bytes(), c.storeID, generation,
-		rootPage.Ref().LogicalID, rootEntries,
-	); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err := rootPage.Stage(); err != nil {
 		return storeio.PageRef{}, err
 	}
 	if state.root.ExactIndexRoot != (storeio.PageRef{}) {
@@ -364,6 +346,24 @@ func (c *Table) stageOnlineExactRootLocked(
 		); err != nil {
 			return storeio.PageRef{}, err
 		}
+	}
+	return rootRef, nil
+}
+
+func (c *Table) stagePrimaryExactRootPageLocked(
+	tx *storeio.WriteTransaction, generation uint64, entries []storeio.PrimaryExactRootEntry,
+) (storeio.PageRef, error) {
+	rootPage, err := tx.Allocate(storeio.PagePrimaryExactRoot, uint32(c.options.PageSize), 0)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	if _, err := storeio.EncodePrimaryExactRootPage(
+		rootPage.Bytes(), c.storeID, generation, rootPage.Ref().LogicalID, entries,
+	); err != nil {
+		return storeio.PageRef{}, err
+	}
+	if err := rootPage.Stage(); err != nil {
+		return storeio.PageRef{}, err
 	}
 	return rootPage.Ref(), nil
 }

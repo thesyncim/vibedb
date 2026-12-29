@@ -255,12 +255,8 @@ func (c *Table) freeTabletLocalLocked(tabletID uint32) (uint32, bool) {
 	if !c.primaryRouter.Load().CopyTabletLocalIDs(tabletID, &used) {
 		return 0, false
 	}
-	for i, word := range used {
-		if word != ^uint64(0) {
-			return uint32(i*64 + bits.TrailingZeros64(^word)), true
-		}
-	}
-	return 0, false
+	id, ok := allocNextTabletLocal(&used)
+	return uint32(id), ok
 }
 
 // leafSplitRoomLocked reports whether the cache and the next flush have room
@@ -752,19 +748,8 @@ func (c *Table) ramSplitTabletLeaves(
 	if !ok || !found {
 		return nil, false
 	}
-	inTablet := func(rank int) bool {
-		route, ok := router.RouteAtRank(rank)
-		if !ok {
-			return false
-		}
-		id, _, ok := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
-		return ok && id == tabletID
-	}
-	first := source.Rank()
-	for first > 0 && inTablet(first-1) {
-		first--
-	}
-	for rank := first; rank < router.Len() && inTablet(rank); rank++ {
+	first, last, _ := tabletRankSpan(router, tabletID, source.Rank())
+	for rank := first; rank <= last; rank++ {
 		route, _ := router.RouteAtRank(rank)
 		_, local, _ := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
 		leaf := storeio.SegmentedTabletRouterLeaf{LocalID: uint16(local), Ref: route.Ref}

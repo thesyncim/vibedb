@@ -7,6 +7,37 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+func freeExtentOf(ref storeio.PageRef) storeio.FreeExtent {
+	return storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)}
+}
+
+func (c *Table) stageCompactionLeafValue(
+	sink *storeio.GenerationMigrationChainedSink, value []byte, gen uint64,
+) (storeio.CommonPrimaryLeafValue, error) {
+	if len(value) <= c.options.InlineValueBytes {
+		return storeio.CommonPrimaryLeafValue{Inline: value}, nil
+	}
+	head, err := c.stagePrimaryOverflowChainToSink(sink, value, gen)
+	if err != nil {
+		return storeio.CommonPrimaryLeafValue{}, err
+	}
+	return storeio.CommonPrimaryLeafValue{Overflow: head}, nil
+}
+
+func (c *Table) stageCompactionCatalogAndRouter(
+	result *onlineCompactionBuild, sink *storeio.GenerationMigrationChainedSink,
+) error {
+	var err error
+	if c.options.pageCatalog != nil && c.options.pageCatalog.CanonicalSize() != 0 {
+		result.catalog, err = storeio.StageCanonicalPageCatalog(sink, c.options.pageCatalog, uint32(c.options.PageSize))
+		if err != nil {
+			return err
+		}
+	}
+	result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, c.primaryCatalogBounds(c.state.Load()))
+	return err
+}
+
 func (c *Table) buildOnlineCompactionGeneration(
 	snapshot *Snapshot,
 	manifestStore *storeio.GenerationMigrationManifestStore,
@@ -55,15 +86,10 @@ func (c *Table) buildOnlineCompactionGenerationStage(
 		if err != nil {
 			return result, nil, err
 		}
-		if c.options.pageCatalog != nil && c.options.pageCatalog.CanonicalSize() != 0 {
-			result.catalog, err = storeio.StageCanonicalPageCatalog(sink, c.options.pageCatalog, uint32(c.options.PageSize))
-			if err != nil {
-				return result, nil, err
-			}
+		if err := c.stageCompactionCatalogAndRouter(&result, sink); err != nil {
+			return result, nil, err
 		}
-		state := c.state.Load()
-		result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, c.primaryCatalogBounds(state))
-		return result, sink, err
+		return result, sink, nil
 	}
 	builder, err := storeio.NewPrimaryValueGraphStreamBuilderOptions(
 		sink, c.options.skipIndexes, c.options.OpaqueValues,
@@ -103,17 +129,11 @@ func (c *Table) buildOnlineCompactionGenerationStage(
 		records = records[:len(rows)]
 		for index, source := range rows {
 			key := arena[source.keyAt:source.keyEnd]
-			value := arena[source.valueAt:source.valueEnd]
-			records[index] = storeio.CommonPrimaryLeafRecord{Key: key}
-			if len(value) <= c.options.InlineValueBytes {
-				records[index].Value.Inline = value
-			} else {
-				head, err := c.stagePrimaryOverflowChainToSink(sink, value, manifest.TargetGeneration)
-				if err != nil {
-					return err
-				}
-				records[index].Value.Overflow = head
+			val, err := c.stageCompactionLeafValue(sink, arena[source.valueAt:source.valueEnd], manifest.TargetGeneration)
+			if err != nil {
+				return err
 			}
+			records[index] = storeio.CommonPrimaryLeafRecord{Key: key, Value: val}
 		}
 		var windowPlacements []storeio.PrimaryGraphPlacement
 		if exactBuilder != nil {
@@ -209,18 +229,11 @@ func (c *Table) buildOnlineCompactionGenerationStage(
 			}
 		}
 	}
-	if c.options.pageCatalog != nil && c.options.pageCatalog.CanonicalSize() != 0 {
-		result.catalog, err = storeio.StageCanonicalPageCatalog(sink, c.options.pageCatalog, uint32(c.options.PageSize))
-		if err != nil {
-			return result, nil, err
-		}
-	}
-	state := c.state.Load()
-	result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, c.primaryCatalogBounds(state))
-	if err != nil {
+	if err := c.stageCompactionCatalogAndRouter(&result, sink); err != nil {
 		return result, nil, err
 	}
 	if result.exact != (storeio.PageRef{}) {
+		state := c.state.Load()
 		target := &fileStoreState{root: state.root, fileEnd: state.fileEnd, freeHead: state.freeHead}
 		target.root.Generation++
 		target.root.PrimaryRoot = result.primary
@@ -276,7 +289,7 @@ func (c *Table) stageOnlineCompactionRetirementListForState(
 	retired := slices.Clone(sink.UnreachableExtents())
 	retired = append(retired, extraRetired...)
 	visit := func(ref storeio.PageRef) error {
-		retired = append(retired, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+		retired = append(retired, freeExtentOf(ref))
 		return nil
 	}
 	if err := storeio.VisitPrimaryGraphRefs(c.cache, source.root.PrimaryRoot, storeio.GlobalTabletCatalogBounds{

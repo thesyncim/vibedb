@@ -175,11 +175,9 @@ func (c *Table) createIndexOwned(
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
 	if isTin {
-		for _, existing := range c.options.tinIndexes {
-			if existing.Name == definition.Name {
-				owner.unlock(c)
-				return store.IndexInfo{}, store.ErrIndexExists
-			}
+		if hasTinIndexName(c.options.tinIndexes, definition.Name) {
+			owner.unlock(c)
+			return store.IndexInfo{}, store.ErrIndexExists
 		}
 		if err := c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner); err != nil {
 			owner.unlock(c)
