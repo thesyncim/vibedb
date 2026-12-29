@@ -12,9 +12,6 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -60,9 +57,9 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLTarget(
 }
 
 type schemaDDLOnlineCopy struct {
-	capture *schemachange.SourceCapture
+	capture *schemaddl.SourceCapture
 	source  []byte
-	cursor  schemachange.Cursor
+	cursor  schemaddl.Cursor
 }
 
 func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
@@ -80,7 +77,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	defer statement.Release()
-	var cut replicatedstate.DataReadCut
+	var cut schemaddl.DataReadCut
 	core := a.database
 	core.mu.RLock()
 	err = a.checkLocked()
@@ -123,10 +120,10 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	}
 	target := catalogFile(decoded)
 	identity := target.getReplicatedShardStore()
-	var sourceRelByTable bytemap.Table[replication.RelationID]
+	var sourceRelByTable bytemap.Table[schemaddl.RelationID]
 	sourceRelByTable.Reserve(len(identity.Relations))
 	for _, rel := range identity.Relations {
-		sourceRelByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
+		sourceRelByTable.PutString(rel.Table, schemaddl.RelationID(rel.Relation))
 	}
 	transform, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(statement, identity)
 	defer transform.close()
@@ -203,7 +200,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		created = append(created, path)
 		collection, err := durable.Create(file, candidate.durableOptions())
 		if err == nil && !truncate {
-			var sourceID replication.RelationID
+			var sourceID schemaddl.RelationID
 			var existed bool
 			if ordinal == 0 {
 				sourceID, existed = 1, true
@@ -241,7 +238,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		// A mutable shadow is not a certified rollout target. Its distinct
 		// public receipt carries the snapshot cursor, never a target proof.
 		d, err := online.capture.Descriptor()
-		if err != nil || d.Abort != schemachange.NotAborted {
+		if err != nil || d.Abort != schemaddl.NotAborted {
 			return result, errors.Join(err, ErrTransactionConflict)
 		}
 		file, err := os.Open(directory)
@@ -347,7 +344,7 @@ func (t *table) resolveColumnarSkipTextCols() []int {
 	return skipCols
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
+func copyReplicatedSchemaRelation(ctx context.Context, cut *schemaddl.DataReadCut, id schemaddl.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
 	var shouldExpire func([]byte) (bool, error)
 	if transform != nil && transform.expirePartitions {
 		shouldExpire = transform.shouldExpireDocument

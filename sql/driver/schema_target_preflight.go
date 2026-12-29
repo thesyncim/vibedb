@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -34,7 +33,7 @@ type VerifiedReplicatedSchemaTarget struct {
 	proof           ReplicatedSchemaTargetProof
 	opened          []*table
 	images          []durable.ImageIdentity
-	audit           *replicatedstate.SchemaImageAudit
+	audit           *schemaddl.SchemaImageAudit
 	unlock          func()
 	closed          bool
 }

@@ -10,9 +10,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -70,11 +67,11 @@ func (h schemaDDLHost) SourceRecoveryCommand() ([]byte, bool) {
 	return recovery.Command, true
 }
 
-func (h schemaDDLHost) ActiveTransitionCapture() replicatedstate.TransitionCapture {
+func (h schemaDDLHost) ActiveTransitionCapture() schemaddl.TransitionCapture {
 	return h.a.machine.ActiveTransitionCapture()
 }
 
-func (h schemaDDLHost) AttachTransitionCaptureTarget(target replicatedstate.TransitionCaptureTarget) error {
+func (h schemaDDLHost) AttachTransitionCaptureTarget(target schemaddl.TransitionCaptureTarget) error {
 	return h.a.machine.AttachTransitionCaptureTarget(target)
 }
 
@@ -82,15 +79,15 @@ func (h schemaDDLHost) DrainRetiredCaptureBacklog() error {
 	return h.a.machine.DrainRetiredCaptureBacklog()
 }
 
-func (h schemaDDLHost) BeginTransitionCapture(capture *schemachange.SourceCapture) error {
+func (h schemaDDLHost) BeginTransitionCapture(capture *schemaddl.SourceCapture) error {
 	return h.a.machine.BeginTransitionCapture(capture)
 }
 
-func (h schemaDDLHost) FinishTransitionCapture(capture *schemachange.SourceCapture, expectedApplied uint64) error {
+func (h schemaDDLHost) FinishTransitionCapture(capture *schemaddl.SourceCapture, expectedApplied uint64) error {
 	return h.a.machine.FinishTransitionCapture(capture, expectedApplied)
 }
 
-func (h schemaDDLHost) SnapshotAuthorizationFence() (replicatedstate.SnapshotFence, error) {
+func (h schemaDDLHost) SnapshotAuthorizationFence() (schemaddl.SnapshotFence, error) {
 	return h.a.machine.SnapshotAuthorizationFence()
 }
 
@@ -98,11 +95,11 @@ func (h schemaDDLHost) ReclaimRetiredTransitionCapture(headerDigest [32]byte, sc
 	return h.a.machine.ReclaimRetiredTransitionCapture(headerDigest, schemaGeneration, maxEntries)
 }
 
-func (h schemaDDLHost) SchemaCapture() *schemachange.SourceCapture {
+func (h schemaDDLHost) SchemaCapture() *schemaddl.SourceCapture {
 	return h.a.schemaCapture
 }
 
-func (h schemaDDLHost) SetSchemaCapture(capture *schemachange.SourceCapture) {
+func (h schemaDDLHost) SetSchemaCapture(capture *schemaddl.SourceCapture) {
 	h.a.schemaCapture = capture
 }
 
@@ -217,10 +214,10 @@ func (h schemaDDLHost) BuildShadowImage(
 	expectedApplied uint64,
 	text string,
 	source []byte,
-	capture *schemachange.SourceCapture,
+	capture *schemaddl.SourceCapture,
 	hasPrevious bool,
 	previousCatalog []byte,
-	onReserve func(catalog []byte, cursor schemachange.Cursor) error,
+	onReserve func(catalog []byte, cursor schemaddl.Cursor) error,
 ) ([]byte, bool, error) {
 	online := &schemaDDLOnlineCopy{capture: capture, source: source}
 	reserve := func(target *catalogFile) error {
@@ -442,7 +439,7 @@ func (p *schemaDDLReplayPlan) SourceRelations() []schemaddl.RelationMapping {
 	out := make([]schemaddl.RelationMapping, len(p.sourceRS.Relations))
 	for i, rel := range p.sourceRS.Relations {
 		out[i] = schemaddl.RelationMapping{
-			ID:    replication.RelationID(rel.Relation),
+			ID:    schemaddl.RelationID(rel.Relation),
 			Table: rel.Table,
 		}
 	}
@@ -453,14 +450,14 @@ func (p *schemaDDLReplayPlan) TargetRelations() []schemaddl.RelationMapping {
 	out := make([]schemaddl.RelationMapping, len(p.catalogRS.Relations))
 	for i, rel := range p.catalogRS.Relations {
 		out[i] = schemaddl.RelationMapping{
-			ID:    replication.RelationID(rel.Relation),
+			ID:    schemaddl.RelationID(rel.Relation),
 			Table: rel.Table,
 		}
 	}
 	return out
 }
 
-func (p *schemaDDLReplayPlan) OpenTarget(targetRoot *os.Root, id replication.RelationID) (*durable.Table, int, bool, error) {
+func (p *schemaDDLReplayPlan) OpenTarget(targetRoot *os.Root, id schemaddl.RelationID) (*durable.Table, int, bool, error) {
 	if id == 0 || int(id) > len(p.catalogRS.Relations) {
 		return nil, 0, false, ErrReplicatedSchemaDDLConflict
 	}
@@ -531,7 +528,7 @@ func (p *schemaDDLReplayPlan) ReverseRename(doc []byte, maxDocBytes int) ([]byte
 	return rewriteJSONDocumentRenameColumn(doc, p.rowTransform.renameNewKey, p.rowTransform.renameOldKey, maxDocBytes)
 }
 
-func (p *schemaDDLReplayPlan) ValidateRowChecks(targetID replication.RelationID, doc []byte) error {
+func (p *schemaDDLReplayPlan) ValidateRowChecks(targetID schemaddl.RelationID, doc []byte) error {
 	if targetID == 0 || int(targetID) > len(p.catalogRS.Relations) {
 		return ErrReplicatedSchemaDDLConflict
 	}

@@ -6,14 +6,13 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
-	"github.com/thesyncim/vibedb/internal/schemachange"
 )
 
-func schemaCaptureMatchesRetiredLineage(config schemachange.CaptureConfig, lineage replicatedSchemaLineage) bool {
+func schemaCaptureMatchesRetiredLineage(config schemaddl.CaptureConfig, lineage replicatedSchemaLineage) bool {
 	return schemaddl.SchemaCaptureMatchesTransition(config, lineage.activation.command)
 }
 
-func schemaCaptureMatchesTransition(config schemachange.CaptureConfig, command []byte) bool {
+func schemaCaptureMatchesTransition(config schemaddl.CaptureConfig, command []byte) bool {
 	return schemaddl.SchemaCaptureMatchesTransition(config, command)
 }
 
