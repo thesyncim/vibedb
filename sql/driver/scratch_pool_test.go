@@ -30,34 +30,6 @@ func TestDriverScratchClearsBorrowedValues(t *testing.T) {
 	}
 }
 
-func TestVRS1PoolClearsViewsAndPreservesCache(t *testing.T) {
-	cached := [][]byte{[]byte("cached")}
-	spans := [][]byte{[]byte("row"), []byte("previous row")}
-	in := []string{"first", "second"}
-	r := vrs1Rows{
-		plan:            vrs1QueryPlan{outHeaders: []string{"name"}},
-		cols:            []vrs1ColBuf{{tSpans: cached}, {tSpans: spans[:1]}},
-		colBorrowedMask: 1,
-		inStr:           in[:1],
-	}
-	if !r.resetForPool() || r.plan.outHeaders != nil || r.cols[0].tSpans != nil ||
-		spans[0] != nil || spans[1] != nil || in[0] != "" || in[1] != "" {
-		t.Fatal("borrowed views remained reachable")
-	}
-	if string(cached[0]) != "cached" {
-		t.Fatal("pooled rows cleared shared cache data")
-	}
-	r.rowList = make([]int, 0, maxPooledVRS1Rows+1)
-	if r.resetForPool() {
-		t.Fatal("accepted oversized row list")
-	}
-	r.rowList = nil
-	r.lateTxts = make([][][]byte, 0, maxPooledVRS1Cols+1)
-	if r.resetForPool() {
-		t.Fatal("accepted oversized projection")
-	}
-}
-
 func TestCopyScratchRetention(t *testing.T) {
 	slab := txCopyBulkSlab{quotedKeys: []string{"key"}, chunks: []copySlabChunk{{cols: make([]copySlabColChunk, 1)}}}
 	first := slab.quotedKeys

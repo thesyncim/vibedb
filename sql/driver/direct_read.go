@@ -278,7 +278,7 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
 			d.valueKind = directValueParam1
 		default:
-			if lit, ok := extractVRS1Int64OperandRaw(d.value, [2]int64{}, 0); ok {
+			if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
 				k := orderedkey.AppendInt64Ascending(d.literalKey[:0], lit)
 				if len(k) <= len(d.literalKey) {
 					d.valueKind = directValueLiteral
@@ -481,7 +481,22 @@ func (d *directRead) integer(o sqlast.Operand, params [2]int64, paramCount int) 
 	if o.Kind == sqlast.OperandParam && o.Ordinal >= paramCount && d.computed != nil {
 		return d.computed.integer(o.Ordinal-paramCount, params, paramCount)
 	}
-	return extractVRS1Int64OperandRaw(o, params, paramCount)
+	return extractInt64OperandRaw(o, params, paramCount)
+}
+
+func extractInt64OperandRaw(op sqlast.Operand, params [2]int64, paramCount int) (int64, bool) {
+	switch op.Kind {
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= paramCount {
+			return 0, false
+		}
+		return params[op.Ordinal], true
+	case sqlast.OperandNumber:
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		return v, err == nil
+	default:
+		return 0, false
+	}
 }
 
 // resolveBounds evaluates the planned PK range bounds and LIMIT.

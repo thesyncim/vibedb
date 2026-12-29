@@ -1,7 +1,5 @@
 package driver
 
-import "github.com/thesyncim/vibedb/store/durable"
-
 // TableCaps is an immutable bitmask summarizing static schema, constraint,
 // index, and storage-layout eligibility for a table-layout epoch.
 //
@@ -46,9 +44,6 @@ const (
 	// requirements for BeginCopyBulk (runtime tx, sidecar, and column-type
 	// checks still apply).
 	TableCapCopyBulkEligible
-	// TableCapVRS1Eligible is set when a table satisfies the static metadata
-	// requirements for compileVRS1Schema.
-	TableCapVRS1Eligible
 	// TableCapWideColumnarCopyEligible is set when a USING columnar table
 	// (non-partitioned or partitioned parent) satisfies the static metadata
 	// requirements for direct-to-wide-columnar streaming COPY FROM.
@@ -88,10 +83,6 @@ const (
 		TableCapNoFK |
 		TableCapNoGenerated |
 		TableCapNoIdentity
-
-	vrs1RequiredCaps = TableCapHasSchema |
-		TableCapNotMatView |
-		TableCapPopulated
 )
 
 // Has reports whether every bit in want is set in c.
@@ -166,9 +157,6 @@ func (meta *tableMeta) computeCaps() TableCaps {
 	}
 	if meta.Columnar && caps.Has(wideColumnarCopyRequiredCaps) && !meta.Partitioning.isChild() {
 		caps |= TableCapWideColumnarCopyEligible
-	}
-	if caps.Has(vrs1RequiredCaps) && len(meta.PrimaryKeys) <= 1 && meta.Schema != nil && len(meta.Schema.Fields) <= durable.MaxTypedTupleColumns {
-		caps |= TableCapVRS1Eligible
 	}
 	return caps
 }

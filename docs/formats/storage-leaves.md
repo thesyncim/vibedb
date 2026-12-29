@@ -9,7 +9,7 @@ pointers?
 On disk, every durable table page lives inside a fixed 64-byte header,
 8-byte Castagnoli CRC32C trailer `SJPAGE00` envelope whose `PageKind` byte
 selects exactly one decoder—primarily `VCS1` compact document stripes or `VCSB`
-typed columnar leaves, supplemented by fixed-schema `VRS1`/`VRT1`/`TVR1`
+typed columnar leaves, supplemented by fixed-schema `VRS1`/`VRT1`
 storage and snapshot-pinned `VSB1` sidecar bundles. In memory, tables use
 off-heap anonymous `storemem.Block` regions, L1-resident `InMemColumnarTable`
 micro-stripes, and hybrid hot/sealed `PAX1` blocks wrapping `UCT1` columnar
@@ -36,15 +36,15 @@ standalone packages.
 ```text
 +-----------------------------------------------------------------------------+
 |                            SQL / Driver Layer                               |
-|  VCS1 docs  |  VCSB columnar  |  VRS1/TVR1 fixed-schema  |  PAX1/InMem RAM  |
+|  VCS1 docs  |  VCSB columnar  |  VRS1/VRT1 fixed-schema  |  PAX1/InMem RAM  |
 +------+------+--------+--------+------------+-------------+---------+--------+
        |               |                     |                       |
        v               v                     v                       v
 +--------------+ +--------------+   +-----------------+    +------------------+
-| PagePrimary  | | PagePrimary  |   | TVR1 sidecar    |    | internal/paxblock|
-| Leaf: "VCS1" | | Leaf: "VCSB" |   | envelope + VRS1 |    | hot -> "PAX1"    |
-| (compact     | | (columnbatch |   | + VRT1 tuples   |    | wrapping "UCT1"  |
-|  shapes, VS, | |  StripeEnc)  |   | + VLI2 PK index |    | ("CTR1" / "XCR1" |
+| PagePrimary  | | PagePrimary  |   | VRT1 typed      |    | internal/paxblock|
+| Leaf: "VCS1" | | Leaf: "VCSB" |   | tuples + VRS1   |    | hot -> "PAX1"    |
+| (compact     | | (columnbatch |   | compact stripes |    | wrapping "UCT1"  |
+|  shapes, VS, | |  StripeEnc)  |   |                 |    | ("CTR1" / "XCR1" |
 |  VTD1/VFD1)  | |              |   |                 |    |  / Raw) + BFF1   |
 +------+-------+ +------+-------+   +--------+--------+    +------------------+
        |                |                    |
@@ -63,9 +63,8 @@ standalone packages.
 | `SJINL000` | 8 B ASCII | Inline root superblock (2 copies) | **Live** — dual 4 KiB roots (`internal/storeio`) |
 | `VCS1` (leaf) | `0x31534356` | Compact document primary stripe | **Live** — default `PagePrimaryLeaf` (`store/durable`) |
 | `VCSB` | `0x42534356` | Typed columnar primary leaf | **Live** — columnar `PagePrimaryLeaf` (`store/durable`, `internal/columnbatch`) |
-| `VRS1` | `0x31535256` | Fixed-schema compact typed stripe | **Live** — SQL fixed-schema fast path (`sql/driver`, `store/durable`) |
+| `VRS1` | `0x31535256` | Fixed-schema compact typed stripe | **Live** — `VRT1` compact primary-leaf stripe format (`internal/storeio`) |
 | `VRT1` | `0x31545256` | Fixed-schema single-row typed tuple | **Live** — `Table.SetTypedTupleSchema` (`store/durable`) |
-| `TVR1` | `0x31525654` | Snapshot-pinned `VRS1` envelope | **Live** — `TableVRS1Index` persistence (`store/durable`) |
 | `VS` | `0x5356` (2 B) | Structural string/value column (incl. FSST, ALP, VRT1) | **Live** — embedded in `VCS1`, `VRS1` |
 | `VTD1` | `0x31445456` | Shared table template + FSST dict | **Live** — referenced by `VCS1` leaves |
 | `VFD1` / `VFC1` | `0x31444656` / `0x31434656` | Shared-`TableDict` FSST column | **Live** — embedded in `VCS1` leaves |
@@ -390,7 +389,7 @@ project only requested column indices directly into reusable pooled
 
 ---
 
-## 1.5 Fixed-Schema Stripes, Tuples, and Snapshot Envelopes (`VRS1`, `VRT1`, `TVR1`)
+## 1.5 Fixed-Schema Stripes and Typed Tuples (`VRS1`, `VRT1`)
 
 Fixed-schema SQL tables attach an immutable compiled schema via
 `Table.SetTypedTupleSchema` (`store/durable/store_file_typed_tuple.go`). All
@@ -431,31 +430,9 @@ Column codecs (`VRT1ColumnCodec`): `0=Const`, `1=FOR`, `2=DeltaFOR`,
 `ceil(rowCount / 8)` B bitmap (zeroed tail bits enforced) precedes the codec
 body.
 
-### `TVR1` snapshot-pinned durable `VRS1` envelope (`store/durable/store_file_vrs1_table.go`)
-
-| Offset | Length | Type | Field / constraint |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"TVR1"` (`0x31525654`) |
-| 4 | 1 | `u8` | Version `1` |
-| 5 | 1 | `u8` | Reserved (must be `0`) |
-| 6 | 2 | `u16` | `colCount` |
-| 8 | 16 | `byte[16]` | `StoreID` |
-| 24 | 8 | `u64` | `Generation` |
-| 32 | 8 | `u64` | `PrimaryRoot.Offset` |
-| 40 | 4 | `u32` | `PrimaryRoot.Length` |
-| 44 | 4 | `u32` | Reserved (must be `0`) |
-| 48 | 8 | `u64` | `FileEnd` |
-| 56 | 8 | `u64` | `RowCount` |
-| 64 | 8 | `u64` | `SchemaHash` |
-| 72 | 4 | `u32` | `stripeLen` (`76 + stripeLen + 4 == len(src)`) |
-| 76 | `stripeLen` | `byte[]` | Embedded `VRS1` stripe |
-| `len-4` | 4 | `u32` | Castagnoli CRC32C over `[0, len-4)` |
-
-`TableVRS1Index` pairs a `TVR1` stripe with an optional in-memory `VLI2`
-learned PGM-Index (see [Indexes](indexes.md)) when an `int64` primary key
-column is strictly ascending, plus an atomic `VRS1DeltaOverlay` for live writes.
-The SQL driver routes eligible queries through `sql/driver/vrs1_fixed_schema.go`
-using a wait-free `catalogLayoutEpoch` cache check.
+The historical `TVR1` sidecar envelope and `sql/driver` `VRS1` query/JIT/join
+stack have been retired; active `VRT1` typed tuples and `VRS1` compact
+primary-leaf stripes remain live in `internal/storeio` and `store/durable`.
 
 ---
 
@@ -760,7 +737,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 | `ErrSuperblockCorrupt`, `ErrSuperblockNotFound`, `ErrSuperblockConflict`, `ErrInlineFreeDeltaFull` | `internal/storeio` | Superblocks & inline free delta |
 | `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull` | `internal/storeio` | `VCS1` / `VCSB` leaves |
 | `ErrColumnarLeafMismatch`, `ErrColumnarSchemaMismatch` | `store/durable` | Mixed `VCS1`/`VCSB` guard |
-| `ErrCompactVRT1Corrupt`, `ErrCompactVRT1Schema`, `ErrCompactVRT1Type`, `ErrTableVRS1Corrupt`, `ErrTableVRS1Schema`, `ErrTypedTupleCorrupt`, `ErrTypedTupleSchema`, `ErrTypedTupleType` | `internal/storeio`, `store/durable` | `VRS1`, `VRT1`, `TVR1` |
+| `ErrCompactVRT1Corrupt`, `ErrCompactVRT1Schema`, `ErrCompactVRT1Type`, `ErrTypedTupleCorrupt`, `ErrTypedTupleSchema`, `ErrTypedTupleType` | `internal/storeio`, `store/durable` | `VRS1`, `VRT1` |
 | `ErrALPCorrupt`, `ErrALPWrongMode`, `ErrStructuralCorrupt`, `ErrStructuralWrongKind`, `ErrBWV1Corrupt`, `ErrRANSCorrupt`, `ErrTableDictCorrupt` | `internal/storeio` | Column codecs & `VTD1` |
 | `ErrUnifiedTableCorrupt`, `ErrTreeCorrupt`, `ErrXCR1Corrupt`, `ErrHexPackCorrupt` | `internal/codec` | `UCT1`, `CTR1`, `XCR1`, `HXP1` |
 | `ErrVSB1Corrupt`, `ErrVSK1Corrupt` | `internal/storeio` | Sidecar bundle & skip index |
@@ -794,11 +771,9 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`stripe_codec.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec.go) (`StripeMagic`, `ValidateStripe`, `ValidateWideStripe`),
   [`stripe_codec_encode.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/stripe_codec_encode.go) (`StripeEncoder`),
   [`batch.go`](https://github.com/thesyncim/vibecodec/blob/main/columnbatch/batch.go) (`MaxBatchRows`, `MaxWideStripeRows`, `MaxBatchCols`).
-- **`VRS1` / `VRT1` / `TVR1` fixed-schema storage:**
+- **`VRS1` / `VRT1` fixed-schema storage:**
   [`compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) ([`vibecodec/vrs1`](https://github.com/thesyncim/vibecodec/blob/v0.5.0/vrs1/vrs1.go): `VRT1Schema`, `CompileVRT1Schema`, `CompactVRT1Stripe`),
-  [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`),
-  [`store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) (`TableVRS1Index`, `VRS1ColViewScratch`),
-  [`vrs1_fixed_schema.go`](../../sql/driver/vrs1_fixed_schema.go) (`tryExecVRS1Query`).
+  [`store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) (`TypedTupleSchema`, `SetTypedTupleSchema`).
 - **Column compression codecs (`internal/storeio/`):**
   [`alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) (`ALPView`, `ALPMode`),
   [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),

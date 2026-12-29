@@ -39,10 +39,10 @@ func (f *directPGv3Flusher) flush(buf []byte) error {
 	return f.s.w.writeRaw(buf)
 }
 
-// tryExecuteDirectPGv3 attempts to serve an eligible idle VRS1 SELECT directly
-// into s.w.out as PG v3 DataRow ('D') frames, bypassing query.Cell
-// materialization and cursor iteration. Returns handled=false when the query
-// should take the standard runtime cursor path.
+// tryExecuteDirectPGv3 attempts to serve an eligible idle SELECT directly into
+// s.w.out as PG v3 DataRow ('D') frames, bypassing query.Cell materialization
+// and cursor iteration. Returns handled=false when the query should take the
+// standard runtime cursor path.
 func (s *session) tryExecuteDirectPGv3(p *portal, kind sqlast.Kind, limit int32) (bool, error) {
 	if limit != 0 || kind != sqlast.KindSelect || p.stmt.runtime == nil || len(p.stmt.directColOIDs) == 0 {
 		return false, nil

@@ -45,7 +45,7 @@ func buildFusedBDES(stmtName string, paramFormats []int16, params [][]byte, resu
 }
 
 func TestFusedReadBurst16CoalescedSingleWriteZeroAlloc(t *testing.T) {
-	_, srv := setupVRS1DirectDB(t, 500)
+	_, srv := setupDirectDB(t, 500)
 	s, conn := newFusedTestSession(t, srv, true)
 
 	parse := func(name, sql string) {
@@ -62,7 +62,7 @@ func TestFusedReadBurst16CoalescedSingleWriteZeroAlloc(t *testing.T) {
 	parse("pt1", sqlPt)
 	parse("pt2", sqlPt2)
 
-	// Warm VRS1 cache once.
+	// Warm direct-read cache once.
 	_ = runSessionBytes(t, s, conn, buildFusedBES("pt1", nil, [][]byte{[]byte("1")}, nil))
 	_ = runSessionBytes(t, s, conn, buildFusedBES("pt2", nil, [][]byte{[]byte("1")}, nil))
 
@@ -439,9 +439,6 @@ func BenchmarkFusedReadBurst16(b *testing.B) {
 		b.Fatal(err)
 	}
 	_ = sess.Close()
-	if idx, err := db.RefreshTableVRS1("vdirect"); err != nil || idx == nil {
-		b.Fatalf("RefreshTableVRS1: idx=%v err=%v", idx, err)
-	}
 	srv, err := NewServer(db, Options{Auth: Trust()})
 	if err != nil {
 		b.Fatal(err)

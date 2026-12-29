@@ -3,12 +3,51 @@ package driver
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+func setupDirectReadItemsDB(tb testing.TB, rows int) *Database {
+	tb.Helper()
+	db, err := Open(filepath.Join(tb.TempDir(), "direct_items.vdb"))
+	if err != nil {
+		tb.Fatalf("open: %v", err)
+	}
+	sess, err := db.NewSession(context.Background())
+	if err != nil {
+		_ = db.Close()
+		tb.Fatalf("new session: %v", err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(context.Background(), `CREATE TABLE items (
+		id BIGINT PRIMARY KEY,
+		grp BIGINT NOT NULL,
+		val BIGINT NOT NULL
+	)`); err != nil {
+		_ = db.Close()
+		tb.Fatalf("create table: %v", err)
+	}
+	if err := sess.Begin(context.Background(), TxOptions{}); err != nil {
+		_ = db.Close()
+		tb.Fatalf("begin: %v", err)
+	}
+	for i := 1; i <= rows; i++ {
+		if _, err := sess.Exec(context.Background(), fmt.Sprintf(`INSERT INTO items (id, grp, val) VALUES (%d, %d, %d)`, i, i%8, i*10)); err != nil {
+			_ = db.Close()
+			tb.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if err := sess.Commit(context.Background()); err != nil {
+		_ = db.Close()
+		tb.Fatalf("commit: %v", err)
+	}
+	return db
+}
 
 func TestDirectReadSizesAndZeroAllocs(t *testing.T) {
 	t.Logf("sizeof(directRead)=%d sizeof(PointFieldScratch)=%d sizeof(FieldRangeScratch)=%d",
@@ -21,7 +60,7 @@ func TestDirectReadSizesAndZeroAllocs(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	db := setupConcurrentVRS1DB(t, 256)
+	db := setupDirectReadItemsDB(t, 256)
 	defer db.Close()
 
 	sess, err := db.NewSession(ctx)
@@ -107,7 +146,7 @@ func TestDirectReadSizesAndZeroAllocs(t *testing.T) {
 // as its value does.
 func TestDirectReadComputedBounds(t *testing.T) {
 	ctx := context.Background()
-	db := setupConcurrentVRS1DB(t, 600)
+	db := setupDirectReadItemsDB(t, 600)
 	defer db.Close()
 	sess, err := db.NewSession(ctx)
 	if err != nil {

@@ -227,7 +227,7 @@ func (d *directRead) planColumnar(s *stmt, t *table, prev *directRead) {
 		case d.computed == nil && d.value.Kind == sqlast.OperandParam && d.value.Ordinal == 1:
 			d.valueKind = directValueParam1
 		default:
-			if lit, ok := extractVRS1Int64OperandRaw(d.value, [2]int64{}, 0); ok {
+			if lit, ok := extractInt64OperandRaw(d.value, [2]int64{}, 0); ok {
 				d.valueKind = directValueLiteral
 				binary.LittleEndian.PutUint64(d.literalKey[:8], uint64(lit))
 				d.literalKeyLen = 8

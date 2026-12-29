@@ -38,42 +38,6 @@ func BenchmarkLane31LASCIIFold(b *testing.B) {
 	})
 }
 
-func BenchmarkLane31LVRS1BuildTextDict(b *testing.B) {
-	const nRows = 4096
-	const card = 64
-	vocab := make([][]byte, card)
-	for i := range card {
-		vocab[i] = []byte(fmt.Sprintf("category-%03d-value", i))
-	}
-	spans := make([][]byte, nRows)
-	for i := range nRows {
-		spans[i] = vocab[i%card]
-	}
-	var dict [][]byte
-	var codes []uint32
-	var slots []uint32
-	b.Run("cold_slots", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			var ok bool
-			dict, codes, ok = vrs1BuildTextDict(dict, codes, spans, nil)
-			if !ok || len(dict) != card {
-				b.Fatalf("ok=%v len(dict)=%d", ok, len(dict))
-			}
-		}
-	})
-	b.Run("warm_slots", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			var ok bool
-			dict, codes, slots, ok = vrs1BuildTextDictInto(dict, codes, slots, spans, nil)
-			if !ok || len(dict) != card {
-				b.Fatalf("ok=%v len(dict)=%d", ok, len(dict))
-			}
-		}
-	})
-}
-
 func BenchmarkLane31LStmtInsertVRT1Encode(b *testing.B) {
 	schema, err := durable.CompileTypedTupleSchema([]durable.TypedColumnSpec{
 		{Name: "id", Kind: durable.TypedColInt64, NotNull: true},

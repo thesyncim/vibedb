@@ -45,10 +45,8 @@ type stmt struct {
 	pointPath      string
 	rowKeys        rowKeys
 	pointProjSc    *durable.PointFieldScratch
-	vrs1Cache      *stmtVRS1Cache
 	direct         *directRead
 	fastUpd        *fastIntUpdatePlan
-	vrs1JoinCache  *stmtVRS1JoinCache
 	complexPlan    *complexRouterPlan
 	primaryRange   *primaryRangeProgram
 	returningCTE   *stmt
@@ -403,12 +401,6 @@ func (s *stmt) QueryContext(
 	}
 	if scope != nil {
 		defer func() { err = scope.finish(err) }()
-	}
-	if r, ok, err := s.tryExecVRS1Query(ctx, args); ok {
-		return r, err
-	}
-	if r, ok, err := s.tryExecVRS1JoinQuery(ctx, args); ok {
-		return r, err
 	}
 	if r, ok, err := s.tryExecPGFTSCount(ctx, args); ok {
 		return r, err

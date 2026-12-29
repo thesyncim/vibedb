@@ -141,7 +141,7 @@ func TestParseFusedInt64Param(t *testing.T) {
 }
 
 func TestFusedBESByteForByteParityAndSparsePK(t *testing.T) {
-	_, srv := setupVRS1DirectDB(t, 500)
+	_, srv := setupDirectDB(t, 500)
 
 	i64 := func(v int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(v)) }
 	i32 := func(v int32) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
@@ -188,7 +188,7 @@ func TestFusedBESByteForByteParityAndSparsePK(t *testing.T) {
 					_ = runSessionBytes(t, s, conn, append(appendPGMsg(nil, msgParse, pb), appendPGMsg(nil, msgSync, nil)...))
 
 					fusedReq := buildFusedBES(name, q.pf, q.args, q.rf)
-					// Warm VRS1 cache once so the second call hits WriteDirectPGv3Int64.
+					// Warm direct-read cache once so the second call hits WriteDirectPGv3Int64.
 					_ = runSessionBytes(t, s, conn, fusedReq)
 					fusedOut := runSessionBytes(t, s, conn, fusedReq)
 					if len(fusedOut) > 0 && fusedOut[0] != msgErrorResponse {
@@ -260,9 +260,6 @@ func TestFusedBESByteForByteParityAndSparsePK(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = sess.Close()
-	if _, err := db.RefreshTableVRS1("spk"); err != nil {
-		t.Fatal(err)
-	}
 	sparseSrv := newTestServerWithDB(t, db, Options{})
 	ss, sconn := newFusedTestSession(t, sparseSrv, true)
 	var pb []byte
@@ -296,7 +293,7 @@ func TestFusedBESByteForByteParityAndSparsePK(t *testing.T) {
 }
 
 func TestFusedBESZeroAllocsAndStats(t *testing.T) {
-	_, srv := setupVRS1DirectDB(t, 1000)
+	_, srv := setupDirectDB(t, 1000)
 	s, conn := newFusedTestSession(t, srv, true)
 
 	cases := []struct {
@@ -363,7 +360,7 @@ func TestFusedBESZeroAllocsAndStats(t *testing.T) {
 }
 
 func TestFusedBESRawZeroCopyParityAndAllocs(t *testing.T) {
-	_, srv := setupVRS1DirectDB(t, 500)
+	_, srv := setupDirectDB(t, 500)
 	s, conn := newFusedTestSession(t, srv, true)
 
 	i64 := func(v int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(v)) }
@@ -400,7 +397,7 @@ func TestFusedBESRawZeroCopyParityAndAllocs(t *testing.T) {
 			_ = runSessionBytes(t, s, conn, append(appendPGMsg(nil, msgParse, pb), appendPGMsg(nil, msgSync, nil)...))
 
 			req := buildFusedBES(name, q.pf, q.args, q.rf)
-			// Warm VRS1 cache once.
+			// Warm direct-read cache once.
 			_ = runSessionBytes(t, s, conn, req)
 			wantOut := runSessionBytes(t, s, conn, req)
 
@@ -482,9 +479,6 @@ func BenchmarkFusedBESvsUnfused(b *testing.B) {
 		b.Fatal(err)
 	}
 	_ = sess.Close()
-	if idx, err := db.RefreshTableVRS1("fb"); err != nil || idx == nil {
-		b.Fatalf("RefreshTableVRS1: idx=%v err=%v", idx, err)
-	}
 	srv, err := NewServer(db, Options{Auth: Trust()})
 	if err != nil {
 		b.Fatal(err)

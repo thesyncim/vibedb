@@ -4,6 +4,7 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -265,21 +266,12 @@ func validateAnalyzeColumns(table string, meta *tableMeta, cols []string) error 
 	return nil
 }
 
-func computeTableStatsWithVRS1(
+func computeTableStats(
 	ctx context.Context,
 	meta *tableMeta,
 	snapshot *durable.Snapshot,
-	vrs1Idx *durable.TableVRS1Index,
 	selectedColumns ...string,
 ) (*TableStats, []byte, error) {
-	// Zero-JSON fast path when a snapshot-matching TableVRS1Index is attached.
-	if vrs1Idx != nil && meta != nil {
-		if stats, raw, ok, err := computeTableStatsFromVRS1(ctx, meta, vrs1Idx, selectedColumns...); err != nil {
-			return nil, nil, err
-		} else if ok {
-			return stats, raw, nil
-		}
-	}
 
 	var cols []colStatsAccumulator
 	var colIndex bytemap.Table[uint32]
@@ -488,6 +480,172 @@ func computeTableStatsWithVRS1(
 	return stats, vcs1Raw, nil
 }
 
+func (meta *tableMeta) schemaFieldVCS1Kind(name string) storeio.VCS1Kind {
+	if meta == nil || meta.Schema == nil {
+		return storeio.VCS1KindString
+	}
+	target := "/" + name
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if f.Path != target {
+			continue
+		}
+		var fold foldBuffer
+		sqlType := fold.upper(strings.TrimSpace(f.SQLType))
+		switch {
+		case strings.HasPrefix(sqlType, "INT"), sqlType == "BIGINT", sqlType == "SMALLINT", sqlType == "SERIAL", sqlType == "BIGSERIAL":
+			return storeio.VCS1KindInt64
+		case strings.HasPrefix(sqlType, "DOUBLE"), sqlType == "REAL", strings.HasPrefix(sqlType, "FLOAT"):
+			return storeio.VCS1KindFloat64
+		case sqlType == "BOOLEAN", sqlType == "BOOL":
+			return storeio.VCS1KindBool
+		default:
+			return storeio.VCS1KindString
+		}
+	}
+	return storeio.VCS1KindString
+}
+
+// computeVCS1Correlations computes pairwise Pearson correlation (for numeric/bool
+// columns) and functional dependency strength over a bounded sample of columns
+// that have zero NULLs (so Values[r] aligns row-for-row without extra bitmaps).
+func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []storeio.VCS1CorrEntry {
+	if rowCount < 2 || len(cols) < 2 {
+		return nil
+	}
+	stride := uint64(1)
+	if rowCount > vcs1CorrSampleCap {
+		stride = rowCount / vcs1CorrSampleCap
+		if stride < 1 {
+			stride = 1
+		}
+	}
+	var out []storeio.VCS1CorrEntry
+	seenA := newUint64Set(256)
+	seenB := newUint64Set(256)
+	seenPair := newPairUint64Set(512)
+
+	for i := 0; i < len(cols); i++ {
+		ca := &cols[i]
+		if ca.NullCount != 0 || uint64(len(ca.Values)) != rowCount {
+			continue
+		}
+		for j := i + 1; j < len(cols); j++ {
+			cb := &cols[j]
+			if cb.NullCount != 0 || uint64(len(cb.Values)) != rowCount {
+				continue
+			}
+			seenA.reset()
+			seenB.reset()
+			seenPair.reset()
+			keysA := ca.Values
+			if len(ca.MCVKeys) == len(ca.Values) {
+				keysA = ca.MCVKeys
+			}
+			keysB := cb.Values
+			if len(cb.MCVKeys) == len(cb.Values) {
+				keysB = cb.MCVKeys
+			}
+			numA := ca.Kind != storeio.VCS1KindString
+			numB := cb.Kind != storeio.VCS1KindString
+			var sumX, sumY, sumXX, sumYY, sumXY float64
+			var x0, y0 float64
+			var n float64
+			pairCapped := false
+			for r := uint64(0); r < rowCount; r += stride {
+				ka, kb := keysA[r], keysB[r]
+				seenA.add(ka)
+				seenB.add(kb)
+				if !pairCapped {
+					if seenPair.len() >= vcs1CorrPairHashCap {
+						pairCapped = true
+					} else {
+						seenPair.add(ka, kb)
+					}
+				}
+				if numA && numB {
+					if n == 0 {
+						x0 = vcs1NumericValue(ca.Kind, ca.Values[r])
+						y0 = vcs1NumericValue(cb.Kind, cb.Values[r])
+					}
+					x := vcs1NumericValue(ca.Kind, ca.Values[r]) - x0
+					y := vcs1NumericValue(cb.Kind, cb.Values[r]) - y0
+					sumX += x
+					sumY += y
+					sumXX += x * x
+					sumYY += y * y
+					sumXY += x * y
+				}
+				n++
+			}
+			if n < 2 {
+				continue
+			}
+			var corrMilli int16
+			if numA && numB {
+				dx := n*sumXX - sumX*sumX
+				dy := n*sumYY - sumY*sumY
+				if dx > 0 && dy > 0 {
+					r := (n*sumXY - sumX*sumY) / math.Sqrt(dx*dy)
+					if r > 1 {
+						r = 1
+					} else if r < -1 {
+						r = -1
+					}
+					corrMilli = int16(math.Round(r * 1000))
+				}
+			}
+			ndvA := uint64(seenA.len())
+			ndvB := uint64(seenB.len())
+			jointNDV := uint64(seenPair.len())
+			if pairCapped {
+				jointNDV = max(jointNDV, max(ndvA, ndvB))
+			}
+			var fdAB, fdBA uint16
+			if jointNDV > 0 {
+				fdAB = uint16(min(1000, uint64(math.Round(1000*float64(ndvA)/float64(jointNDV)))))
+				fdBA = uint16(min(1000, uint64(math.Round(1000*float64(ndvB)/float64(jointNDV)))))
+			}
+			var flags uint16
+			if corrMilli >= 300 || corrMilli <= -300 {
+				flags |= storeio.VCS1CorrFlagVCD1
+			}
+			if fdAB >= 800 || fdBA >= 800 {
+				flags |= storeio.VCS1CorrFlagVFD1
+			}
+			out = append(out, storeio.VCS1CorrEntry{
+				ColA:      ca.ColID,
+				ColB:      cb.ColID,
+				CorrMilli: corrMilli,
+				FDABMilli: fdAB,
+				FDBAMilli: fdBA,
+				Flags:     flags,
+				JointNDV:  jointNDV,
+			})
+		}
+	}
+	return out
+}
+
+func vcs1NumericValue(kind storeio.VCS1Kind, orderKey uint64) float64 {
+	switch kind {
+	case storeio.VCS1KindInt64:
+		return float64(int64(orderKey ^ (1 << 63)))
+	case storeio.VCS1KindFloat64:
+		var bits uint64
+		if orderKey&(1<<63) != 0 {
+			bits = orderKey ^ (1 << 63)
+		} else {
+			bits = ^orderKey
+		}
+		return math.Float64frombits(bits)
+	case storeio.VCS1KindBool:
+		return float64(orderKey)
+	default:
+		return 0
+	}
+}
+
 func (c *conn) execAnalyze(
 	ctx context.Context,
 	analyze *sqlast.AnalyzeStmt,
@@ -564,19 +722,15 @@ func (c *conn) execAnalyze(
 		}
 		metaCopy := t.meta.clone()
 		var snapshot *durable.Snapshot
-		var vrs1Idx *durable.TableVRS1Index
 		var snapErr error
 		if t.collection != nil {
 			snapshot, snapErr = t.collection.Snapshot()
-			if snapErr == nil && snapshot != nil {
-				vrs1Idx = t.collection.AttachedVRS1ForSnapshot(snapshot)
-			}
 		}
 		c.db.mu.RUnlock()
 		if snapErr != nil {
 			return nil, snapErr
 		}
-		stats, vcs1Raw, statsErr := computeTableStatsWithVRS1(ctx, metaCopy, snapshot, vrs1Idx, analyze.Columns...)
+		stats, vcs1Raw, statsErr := computeTableStats(ctx, metaCopy, snapshot, analyze.Columns...)
 		if snapshot != nil {
 			if closeErr := snapshot.Close(); closeErr != nil && statsErr == nil {
 				statsErr = closeErr

@@ -20,7 +20,7 @@ import (
 // flushed) for any unsupported statement shape, non-columnar table, OID,
 // format code, or narrowing overflow.
 //
-// This matches Prepared.WriteDirectPGv3's signature so vrs1_wire_direct.go can
+// This matches Prepared.WriteDirectPGv3's signature so direct_wire.go can
 // delegate in-memory/temp preparations with a minimal hook without altering
 // its contract.
 func (p *Prepared) WriteMemoryDirectPGv3(

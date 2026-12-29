@@ -58,6 +58,32 @@ func compareSemiJoinNumeric(a, b semiJoinVal) int {
 	return cmp.Compare(af, bf)
 }
 
+func cmpNulls(aNull, bNull, nullsFirst bool) int {
+	if aNull && bNull {
+		return 0
+	}
+	if aNull {
+		if nullsFirst {
+			return -1
+		}
+		return 1
+	}
+	if nullsFirst {
+		return 1
+	}
+	return -1
+}
+
+func cmpBool(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if !a && b {
+		return -1
+	}
+	return 1
+}
+
 func compareSemiJoinOrder(a, b semiJoinVal, desc, nullsFirst bool) int {
 	if a.kind == sjNull || b.kind == sjNull {
 		return cmpNulls(a.kind == sjNull, b.kind == sjNull, nullsFirst)

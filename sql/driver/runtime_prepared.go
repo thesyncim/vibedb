@@ -513,23 +513,11 @@ func (p *Prepared) queryInto(
 		}
 	}
 	if len(primaryPaths) == 0 && len(keys) == 0 && p.session.conn.columns == nil {
-		if r, ok, qErr := p.statement.tryExecVRS1Query(ctx, args); ok {
-			if qErr != nil {
-				return p.fail(op.finish(qErr))
-			}
-			return p.finishFastRows(&op, dst, r, true)
-		}
-		if r, ok, qErr := p.statement.tryExecVRS1JoinQuery(ctx, args); ok {
-			if qErr != nil {
-				return p.fail(op.finish(qErr))
-			}
-			return p.finishFastJoinRows(&op, dst, r)
-		}
 		if r, ok, qErr := p.statement.tryExecPGFTSCount(ctx, args); ok {
 			if qErr != nil {
 				return p.fail(op.finish(qErr))
 			}
-			return p.finishFastRows(&op, dst, r, false)
+			return p.finishFastRows(&op, dst, r)
 		}
 		if r, ok, qErr := p.statement.tryExecComplexRouterQuery(ctx, args); ok {
 			if qErr != nil {

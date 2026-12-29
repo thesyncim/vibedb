@@ -250,26 +250,6 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 		t.Fatalf("row 1 val = (%d,%v,%v), want %d", v, isNull, ok, wantRow0Val)
 	}
 
-	// Direct zero-JSON VRT1 -> VRS1 build from live snapshot.
-	snap, err := tbl.Snapshot()
-	if err != nil {
-		_ = tbl.Close()
-		t.Fatal(err)
-	}
-	vrs, err := snap.BuildVRS1(schema, 0)
-	_ = snap.Close()
-	if err != nil {
-		_ = tbl.Close()
-		t.Fatalf("BuildVRS1 on pure VRT1: %v", err)
-	}
-	if vrs.Len() != rows {
-		_ = tbl.Close()
-		t.Fatalf("VRS1 rows = %d, want %d", vrs.Len(), rows)
-	}
-	if gotV, isNull, err := vrs.ReadRowInt64(2, 0); err != nil || isNull || gotV != wantRow0Val {
-		_ = tbl.Close()
-		t.Fatalf("VRS1 row 0 val = (%d,%v,%v), want %d", gotV, isNull, err, wantRow0Val)
-	}
 	if err := tbl.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -296,22 +276,6 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 	}
 	if v, isNull, ok := typedRowInt64(got0, schema, 2); !ok || isNull || v != wantRow0Val {
 		t.Fatalf("after reopen row 1 val = (%d,%v,%v), want %d", v, isNull, ok, wantRow0Val)
-	}
-	// Verify exact secondary index still finds every grp=1 row accurately.
-	snap2, err := reopened.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer snap2.Close()
-	vrs2, err := snap2.BuildVRS1(schema, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vrs2.Len() != rows {
-		t.Fatalf("after reopen VRS1 rows = %d, want %d", vrs2.Len(), rows)
-	}
-	if gotV, isNull, err := vrs2.ReadRowInt64(2, 0); err != nil || isNull || gotV != wantRow0Val {
-		t.Fatalf("after reopen VRS1 row 0 val = (%d,%v,%v), want %d", gotV, isNull, err, wantRow0Val)
 	}
 }
 
