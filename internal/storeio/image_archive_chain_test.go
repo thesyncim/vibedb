@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // Use one sector per extension to exercise the frame reader across many

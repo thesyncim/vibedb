@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // AddCommitCheck registers a check that runs at every isolation level.

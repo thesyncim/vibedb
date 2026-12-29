@@ -7,7 +7,7 @@ import (
 	"math"
 	"reflect"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

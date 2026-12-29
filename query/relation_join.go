@@ -9,11 +9,11 @@ import (
 	"sync/atomic"
 	"weak"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // statementRelationJoin is the prepared, relation-valued join pipeline used

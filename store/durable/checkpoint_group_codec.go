@@ -13,8 +13,8 @@ import (
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func equalCheckpointGroupCertificateBody(

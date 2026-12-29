@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // groupCommitMaxBatch bounds how many synchronous writers one leader coalesces

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func TestExecDirectPGv3Int64ParityDeclineAndZeroAllocs(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/statstatements"
+	"github.com/thesyncim/vibedb-ext/statstatements"
 	"github.com/thesyncim/vibedb/internal/telemetry"
 )
 

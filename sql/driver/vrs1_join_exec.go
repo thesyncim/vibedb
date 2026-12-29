@@ -8,10 +8,10 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type vrs1BoundJoinPred struct {

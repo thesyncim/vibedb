@@ -162,7 +162,7 @@ return err
 
 `SELECT ... FOR UPDATE` and its weaker forms lock the selected rows
 until the transaction ends, or until the statement ends in autocommit.
-[`internal/rowlock`](../internal/rowlock/rowlock.go) defines the
+[`vibekit/rowlock`](https://github.com/thesyncim/vibekit/blob/v0.3.1/rowlock/rowlock.go) defines the
 conflict matrix used by the coordinator and by shard leaders, and the
 [embedded driver](../sql/driver/row_lock.go) applies the same matrix to
 its in-process lock table:

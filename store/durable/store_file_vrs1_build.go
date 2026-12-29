@@ -7,10 +7,10 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

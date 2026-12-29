@@ -9,9 +9,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type verifierScratch struct {

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ErrQueryMemory is the sentinel of every query-share refusal.

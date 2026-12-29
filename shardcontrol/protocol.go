@@ -10,8 +10,8 @@ import (
 	"io"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

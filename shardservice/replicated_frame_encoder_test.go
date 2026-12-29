@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type frameEncoderTestWriter struct {

@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/paxblock"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var (

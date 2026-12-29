@@ -43,33 +43,33 @@ type fileJournal[R any] struct {
 	closed     bool
 }
 
-func openFileJournal[R any](path string, maxRecords int, cfg journalConfig[R]) (fileJournal[R], error) {
+func openFileJournal[R any](path string, maxRecords int, cfg journalConfig[R]) (*fileJournal[R], error) {
 	if path == "" || maxRecords <= 0 || maxRecords > cfg.maxLimit {
-		return fileJournal[R]{}, ErrBound
+		return nil, ErrBound
 	}
 	path = filepath.Clean(path)
 	if err := os.MkdirAll(path, 0o700); err != nil {
-		return fileJournal[R]{}, err
+		return nil, err
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fileJournal[R]{}, errors.Join(cfg.invalidErr, err)
+		return nil, errors.Join(cfg.invalidErr, err)
 	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
-		return fileJournal[R]{}, err
+		return nil, err
 	}
 	lock, err := openRegularWithErr(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600, true, cfg.invalidErr)
 	if err != nil {
 		_ = root.Close()
-		return fileJournal[R]{}, err
+		return nil, err
 	}
 	if err = storeio.LockWriter(lock); err != nil {
 		_ = lock.Close()
 		_ = root.Close()
-		return fileJournal[R]{}, err
+		return nil, err
 	}
-	j := fileJournal[R]{
+	j := &fileJournal[R]{
 		cfg: cfg, root: root, lock: lock, maxRecords: maxRecords,
 		records: make([]R, 0, maxRecords),
 		scratch: make([]byte, 0, int(cfg.maxBytes)),
@@ -77,7 +77,7 @@ func openFileJournal[R any](path string, maxRecords int, cfg journalConfig[R]) (
 	j.recordIdx.Reserve(maxRecords)
 	if err = j.recover(); err != nil {
 		_ = j.Close()
-		return fileJournal[R]{}, err
+		return nil, err
 	}
 	return j, nil
 }

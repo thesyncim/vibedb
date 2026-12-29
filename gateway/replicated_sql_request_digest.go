@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"hash"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var (

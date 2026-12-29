@@ -10,10 +10,10 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func openPureVRT1TestTable(t *testing.T, indexed bool) (string, *Table, *TypedTupleSchema) {

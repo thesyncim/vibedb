@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 const (

@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/suspendclock"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/suspendclock"
 )
 
 // stateLeaseTerm is how long a gateway may decide by the roles and views it

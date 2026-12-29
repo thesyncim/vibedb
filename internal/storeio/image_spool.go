@@ -4,7 +4,7 @@ import (
 	"errors"
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ErrImageOverflow requests another capture under the same writer gates.

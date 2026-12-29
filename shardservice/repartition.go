@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/netpoll"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type repartitionPeerSink struct {

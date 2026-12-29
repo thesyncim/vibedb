@@ -3,9 +3,9 @@ package pgwire
 import (
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type directPGv3Flusher struct {

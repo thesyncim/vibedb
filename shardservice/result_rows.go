@@ -8,10 +8,10 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // A result travels as a colwire stream after its column names. No rows is

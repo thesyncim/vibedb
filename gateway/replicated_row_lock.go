@@ -6,10 +6,10 @@ import (
 	"errors"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var replicatedRowLockBufPool = memlife.NewBytePool(256, 64<<10)

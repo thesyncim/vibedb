@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // The batch that finds the journal full checkpoints the table. Its own rows

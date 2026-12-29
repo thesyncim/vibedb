@@ -7,10 +7,10 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	exprjit "github.com/thesyncim/vibeexpr"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

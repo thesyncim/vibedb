@@ -8,9 +8,9 @@ import (
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func (d *database) directorySync(path string) error {

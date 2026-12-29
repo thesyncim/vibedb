@@ -7,8 +7,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibekit/runtimeopt"
 )
 
 const opportunisticPrewriteLimit = 16

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

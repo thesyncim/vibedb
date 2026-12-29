@@ -10,11 +10,11 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // sequenceMeta is a sequence's definition in the SQL catalog, with its

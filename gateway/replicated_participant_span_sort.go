@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // spanRowSortRunBytes is the heap one range-check build holds for rows: past

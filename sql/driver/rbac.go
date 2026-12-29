@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // roleMeta is the durable catalog definition of one SQL role.

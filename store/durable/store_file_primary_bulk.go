@@ -13,13 +13,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pageio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // PrimaryBulkRecord is one key/document pair borrowed by CreateFromRecords for

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 const maxStoreConcurrency = 64

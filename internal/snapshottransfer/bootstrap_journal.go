@@ -23,7 +23,7 @@ var bootstrapJournalMagic = [8]byte{'V', 'B', 'B', 'J', 'R', 'N', 0, 0}
 // also avoids a separate compaction/recovery protocol and bounds live space by
 // MaxRecords * MaxBootstrapJournalBytes.
 type BootstrapFileJournal struct {
-	fileJournal[BootstrapRecord]
+	*fileJournal[BootstrapRecord]
 }
 
 // OpenBootstrapFileJournal opens or creates a single-writer durable journal.
@@ -47,21 +47,21 @@ func OpenBootstrapFileJournal(path string, maxRecords int) (*BootstrapFileJourna
 
 // Close releases the journal lock and directory handle.
 func (journal *BootstrapFileJournal) Close() error {
-	if journal == nil {
+	if journal == nil || journal.fileJournal == nil {
 		return nil
 	}
 	return journal.fileJournal.Close()
 }
 
 func (journal *BootstrapFileJournal) ReadBootstrap(ctx context.Context, operation [32]byte) (BootstrapRecord, error) {
-	if journal == nil {
+	if journal == nil || journal.fileJournal == nil {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
 	return journal.read(ctx, operation)
 }
 
 func (journal *BootstrapFileJournal) PublishBootstrap(ctx context.Context, expected uint64, record BootstrapRecord) error {
-	if journal == nil {
+	if journal == nil || journal.fileJournal == nil {
 		return ErrBootstrapControl
 	}
 	return journal.publish(ctx, expected, record)

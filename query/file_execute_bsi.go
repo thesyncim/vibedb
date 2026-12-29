@@ -6,10 +6,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // FileBSIBundle pairs optional snapshot-pinned numeric (BSI1),

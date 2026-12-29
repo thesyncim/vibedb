@@ -13,10 +13,10 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/internal/suspendclock"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibekit/suspendclock"
 )
 
 var errCatalogUnreachable = errors.New("test: catalog group unreachable")

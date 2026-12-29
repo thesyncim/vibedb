@@ -6,9 +6,9 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const colByteSlabNull = ^uint32(0)

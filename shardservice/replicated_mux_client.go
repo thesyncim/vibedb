@@ -14,11 +14,11 @@ import (
 
 	"golang.org/x/sys/cpu"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibekit/bufpoison"
+	"github.com/thesyncim/vibekit/netpoll"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ReplicatedMuxOptions configures a multiplexed persistent replicated RPC

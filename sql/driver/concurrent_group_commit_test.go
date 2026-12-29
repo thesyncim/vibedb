@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func TestConcurrentGroupCommitMixedAndDupPK(t *testing.T) {

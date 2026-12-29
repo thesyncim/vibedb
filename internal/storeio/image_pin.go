@@ -2,7 +2,7 @@ package storeio
 
 import (
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // SplitPin keeps an oversized journal cut readable after the writer gates

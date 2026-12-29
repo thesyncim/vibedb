@@ -5,7 +5,7 @@ package main
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
+	"github.com/thesyncim/vibekit/runtimeopt"
 )
 
 func main() {

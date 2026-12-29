@@ -89,5 +89,5 @@ capture that interleaving in a regression test using
 ## Source map
 
 - [Shard diagnostics](../../cmd/vibedb-shard/rf3_diagnostics.go)
-- [Process profiles](../../internal/processprofile/profile.go)
+- [Process profiles](https://github.com/thesyncim/vibekit/blob/v0.3.1/processprofile/profile.go)
 - [Fault harness](../../bench/rf3chaos/)

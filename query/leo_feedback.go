@@ -5,7 +5,7 @@ import (
 	"math/bits"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 const (

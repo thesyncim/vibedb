@@ -5,8 +5,8 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type stagedWrite struct {

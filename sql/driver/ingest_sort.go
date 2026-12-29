@@ -9,7 +9,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // ingestSortEntry caches the big-endian 8-byte key prefix beside the arena

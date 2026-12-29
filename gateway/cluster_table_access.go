@@ -7,8 +7,8 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // clusterTable reads and writes one table through a distributed transaction

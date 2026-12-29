@@ -5,9 +5,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // BackendCopyColumnarConsumer is optionally implemented by a backend session

@@ -5,7 +5,7 @@ package storeio
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // PreallocateFile is a no-op on platforms without F_PREALLOCATE or fallocate.

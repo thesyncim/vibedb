@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 type engineGroup struct {

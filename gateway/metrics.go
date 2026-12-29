@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // LatencyBucketCount is the fixed number of logarithmic latency histogram

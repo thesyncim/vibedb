@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchalloc"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 func imageBatchFixture(t testing.TB, count int) (*RecoveryJournal, RecoveryPosition, []byte) {

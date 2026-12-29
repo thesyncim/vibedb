@@ -4,8 +4,8 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // MaxCBODPRelations is the exact bushy DPsub cutoff (2^10 = 1024 subsets).

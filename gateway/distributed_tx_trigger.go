@@ -3,10 +3,10 @@ package gateway
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any) (driver.Result, [][]byte, error) {

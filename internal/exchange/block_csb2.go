@@ -5,8 +5,8 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

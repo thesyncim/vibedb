@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

@@ -12,9 +12,9 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // ExactRootVectorFilename is the opt-in exact-root recovery sidecar.  The

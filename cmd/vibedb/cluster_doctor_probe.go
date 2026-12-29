@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/statstatements"
+	"github.com/thesyncim/vibedb-ext/statstatements"
 )
 
 // Per-target scraped state.

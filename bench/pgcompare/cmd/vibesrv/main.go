@@ -13,10 +13,10 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/pageio"
+	"github.com/thesyncim/vibekit/runtimeopt"
 )
 
 func main() {

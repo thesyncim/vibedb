@@ -1,8 +1,8 @@
 package pgwire
 
 import (
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 var testEncoders = memlife.NewPool(nil, func(e *rowEncoder) bool {

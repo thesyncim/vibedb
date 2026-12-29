@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb-ext/statstatements"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
-	"github.com/thesyncim/vibedb/internal/statstatements"
 )
 
 func BenchmarkParsePrometheusLabels(b *testing.B) {

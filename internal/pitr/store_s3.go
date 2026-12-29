@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 const (

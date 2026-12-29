@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 var snapshotArtifactMagic = [8]byte{'V', 'D', 'B', 'S', 'N', 'A', 'P', 0}

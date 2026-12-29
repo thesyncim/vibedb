@@ -13,8 +13,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // Growing and shrinking a WAL-backed group are device-silent, like every other

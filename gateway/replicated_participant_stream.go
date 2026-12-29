@@ -12,8 +12,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/spill"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // streamChunkIntents is how many writes or read keys a streamed stage or

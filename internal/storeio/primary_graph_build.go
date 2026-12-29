@@ -3,8 +3,8 @@ package storeio
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type tabletStageScratch struct {

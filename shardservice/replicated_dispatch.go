@@ -9,10 +9,10 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // DirectSQLTarget allows an in-process local fused SQL read to materialize

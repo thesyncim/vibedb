@@ -5,7 +5,7 @@ package durable
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 	"golang.org/x/sys/unix"
 )
 

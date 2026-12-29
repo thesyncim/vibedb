@@ -5,8 +5,8 @@ import (
 	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/spill"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 // A cut has one private file for all unpinned entries. Check the original

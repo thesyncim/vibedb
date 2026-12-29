@@ -363,7 +363,6 @@ func (sc *FormulaScratch) encodeStrCol(cols []FormulaColumn, colIdx, rows int) (
 }
 
 func (sc *FormulaScratch) tryEncodeStrDict(vals [][]byte, rows, limit int) bool {
-	sc.rawBuf, sc.trialBuf = sc.rawBuf, sc.trialBuf
 	// Open-addressing dictionary uses row indices instead of copying keys.
 	// Slots hold code+1 (zero = empty); first[code] preserves wire order.
 	maxEntries := min(rows, frlMaxDictStr)

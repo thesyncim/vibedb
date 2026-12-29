@@ -5,8 +5,8 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // ErrLiveSnapshot reports a read that needs folded leaves, asked of a snapshot

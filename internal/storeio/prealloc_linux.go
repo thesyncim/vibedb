@@ -5,7 +5,7 @@ package storeio
 import (
 	"os"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // PreallocateFile reserves physical storage for at least minBytes on f without

@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 var (

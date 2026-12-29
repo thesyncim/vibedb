@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibekit/cpuwait"
 )
 
 const SoakReportSchemaVersion = 2

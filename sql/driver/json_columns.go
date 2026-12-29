@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibemem/memlife"
 
 	"github.com/thesyncim/vibedb/internal/jsonb"
 )

@@ -25,7 +25,7 @@ var sourceJournalCRC = crc32c.Table
 // completed identity could make a retried replica move export a different
 // snapshot. Live space is bounded by maxRecords * MaxSourceJournalBytes.
 type SourceFileJournal struct {
-	fileJournal[SourceControlRecord]
+	*fileJournal[SourceControlRecord]
 }
 
 // OpenSourceFileJournal opens or creates a single-writer durable source-export
@@ -52,14 +52,14 @@ func OpenSourceFileJournal(path string, maxRecords int) (*SourceFileJournal, err
 }
 
 func (journal *SourceFileJournal) ReadSourceExport(ctx context.Context, operation [32]byte) (SourceControlRecord, error) {
-	if journal == nil {
+	if journal == nil || journal.fileJournal == nil {
 		return SourceControlRecord{}, ErrSourceControl
 	}
 	return journal.read(ctx, operation)
 }
 
 func (journal *SourceFileJournal) PublishSourceExport(ctx context.Context, expected uint64, record SourceControlRecord) error {
-	if journal == nil {
+	if journal == nil || journal.fileJournal == nil {
 		return ErrSourceControl
 	}
 	return journal.publish(ctx, expected, record)

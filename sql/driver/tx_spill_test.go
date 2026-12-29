@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // VIBEDB_TX_SPILL_THRESHOLD lowers the spill threshold for the whole test

@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // durableRequestStreamSlack covers the per-wave command framing (headers,

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 func writeTestSealedV2File(t *testing.T, dir, name string) (string, [8]byte) {

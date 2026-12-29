@@ -5,7 +5,7 @@ package storemem
 import (
 	"syscall"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const outsideHeap = true

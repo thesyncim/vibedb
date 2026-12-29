@@ -3,7 +3,7 @@
 // metadata has no file-descriptor, durability, or completion-queue semantics.
 package storemem
 
-import "github.com/thesyncim/vibedb/internal/memlife"
+import "github.com/thesyncim/vibemem/memlife"
 
 // MappedBytes returns the live bytes of anonymous memory currently mapped by
 // Blocks outside the Go heap: the sum of capacities of every successful

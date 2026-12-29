@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 type countingPortalDisk struct {

@@ -6,7 +6,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
-	"github.com/thesyncim/vibedb/internal/spill"
+	"github.com/thesyncim/vibemem/spill"
 )
 
 const recoveryReadWindowBytes = 64 << 10

@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/runtimeopt"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibekit/runtimeopt"
 	"golang.org/x/sys/unix"
 )
 

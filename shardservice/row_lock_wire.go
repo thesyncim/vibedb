@@ -5,7 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/rowlock"
+	"github.com/thesyncim/vibekit/rowlock"
 )
 
 // RowLockOwnerID uniquely identifies one transaction holding distributed row

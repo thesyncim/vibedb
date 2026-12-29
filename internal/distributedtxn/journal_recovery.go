@@ -8,7 +8,7 @@ import (
 	"io"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 func appendJournalEntry(dst []byte, kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) []byte {

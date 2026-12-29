@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/bench/pgcompare"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 const (

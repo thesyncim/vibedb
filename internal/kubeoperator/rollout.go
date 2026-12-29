@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterversion"
-	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (

@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/pageio"
 )
 
 // Multi-table durable write.

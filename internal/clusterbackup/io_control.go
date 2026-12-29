@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/ratelimit"
+	"github.com/thesyncim/vibekit/ratelimit"
 )
 
 const maxTransferConcurrency = 64

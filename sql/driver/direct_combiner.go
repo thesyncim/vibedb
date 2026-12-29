@@ -7,11 +7,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/cpuwait"
-	"github.com/thesyncim/vibedb/internal/memlife"
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/cores"
+	"github.com/thesyncim/vibekit/cpuwait"
+	"github.com/thesyncim/vibekit/pageio"
+	"github.com/thesyncim/vibemem/memlife"
 	"github.com/thesyncim/vibetin/pgfts"
 )
 

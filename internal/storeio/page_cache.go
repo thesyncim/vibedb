@@ -8,7 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/coremesh"
+	"github.com/thesyncim/vibekit/coremesh"
 )
 
 const defaultPrefetchQueue = 64
