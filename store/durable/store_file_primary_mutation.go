@@ -89,7 +89,7 @@ type filePrimaryMutationPath struct {
 	catalog storeio.GlobalTabletCatalogNodeView
 	tablet  storeio.GlobalTabletCatalogTabletRootView
 	anchor  storeio.GlobalTabletCatalogAnchorView
-	leaf    storeio.CommonPrimaryLeafView
+	leaf    storeio.CompactPrimaryStripeView
 
 	rootRoute    storeio.GlobalTabletCatalogNodeRoute
 	catalogRoute storeio.GlobalTabletCatalogNodeRoute
@@ -301,25 +301,22 @@ func (c *Table) acquirePrimaryPath(
 
 func (c *Table) admitPrimaryMutationLeaf(
 	path *filePrimaryMutationPath,
-	state *fileStoreState,
+	_ *fileStoreState,
 ) error {
-	var err error
-	path.leaf, err = storeio.AdmittedPrimaryLeafForMutationWithScratch(
-		path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
-		c.primaryLeafBounds(state),
-		c.primaryLeafMutationScratch,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+		path.leafLease.Header(), path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
 	)
-	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-		if stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, path.leafRoute.Bucket,
-		); ok {
-			return fmt.Errorf(
-				"expand compact mutation bucket=%d rows=%d payload=%d: %w",
-				path.leafRoute.Bucket, stripe.Len(), stripe.EncodedPayloadBytes(), err,
-			)
-		}
+	if !ok {
+		return fmt.Errorf("%w: non-compact primary leaf", storeio.ErrCommonPrimaryLeafCorrupt)
 	}
-	return err
+	if stripe.HasStamps() {
+		return fmt.Errorf(
+			"%w: %w: stamped stripe in a mutation workspace",
+			storeio.ErrInvalidWrite, storeio.ErrPrimaryLeafStampUnsupported,
+		)
+	}
+	path.leaf = stripe
+	return nil
 }
 
 func (c *Table) primaryVolatileBaseOffset(state *fileStoreState) (uint64, error) {

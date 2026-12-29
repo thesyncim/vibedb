@@ -83,32 +83,6 @@ func TestBWV1BetweenAcrossElidedPrefix(t *testing.T) {
 	}
 }
 
-func TestCommonPrimaryLeafWide4KiBNoPanic(t *testing.T) {
-	const n = 245
-	recs := make([]CommonPrimaryLeafRecord, n)
-	for i := range n {
-		recs[i] = CommonPrimaryLeafRecord{
-			Key:   []byte{byte(i / 256), byte(i % 256)},
-			Value: CommonPrimaryLeafValue{Inline: []byte{'x'}},
-		}
-	}
-	// Ensure strict lexical order.
-	for i := range n {
-		recs[i].Key = []byte{byte(i)}
-	}
-	dst := make([]byte, CommonPrimaryLeafNarrowBytes)
-	hdr := CommonPrimaryLeafHeader{
-		StoreID:    [16]byte{1},
-		Generation: 1,
-		Bucket:     0,
-		PageSize:   CommonPrimaryLeafNarrowBytes,
-	}
-	_, err := EncodeCommonPrimaryLeaf(dst, CommonPrimaryLeafWide, hdr, [16]byte{2}, recs, unifiedTestBounds())
-	if err == nil {
-		t.Fatalf("expected error for CommonPrimaryLeafWide 4KiB with %d rows", n)
-	}
-}
-
 func TestCompareNumberToIntTrailingExponentNoPanic(t *testing.T) {
 	for _, raw := range [][]byte{[]byte("1e"), []byte("1E"), []byte("-2.5e")} {
 		_ = compareNumberToInt(raw, 1)

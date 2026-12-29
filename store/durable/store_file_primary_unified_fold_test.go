@@ -154,18 +154,17 @@ func seedBufferedInlinePrimaryLeaf(
 			t.Fatal(err)
 		}
 		defer lease.Release()
-		leaf, err := storeio.AdmittedPrimaryLeafForMutationWithScratch(
-			lease.Page(), collection.storeID, route.Bucket,
-			collection.primaryLeafBounds(state),
-			collection.primaryLeafMutationScratch,
+		leaf, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+			lease.Header(), lease.Page(), collection.storeID, route.Bucket,
 		)
-		if err != nil {
-			t.Fatal(err)
+		if !ok {
+			t.Fatal("non-compact primary leaf")
 		}
-		slot, _, _, found := leaf.LookupRawHashed(route.Hash, key)
+		rank, found := leaf.FindKey(key)
 		if !found {
 			t.Fatal("seed row is missing")
 		}
+		slot, _ := leaf.PostingSlot(rank)
 		ref, _, _, err = collection.cowBufferedPrimaryMutation(
 			state, key, value, false, true, slot, route, &leaf, nil,
 		)

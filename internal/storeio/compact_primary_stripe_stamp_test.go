@@ -225,14 +225,6 @@ func TestStampedRecordsRefusedOutsideTheCompactStripe(t *testing.T) {
 	for row := range records {
 		records[row].Slot = uint8(row)
 	}
-	storeID := unifiedTestStoreID()
-	header := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: CommonPrimaryLeafWideBytes}
-	if _, err := EncodeCommonPrimaryLeaf(
-		make([]byte, CommonPrimaryLeafWideBytes), CommonPrimaryLeafWide, header, storeID, records, unifiedTestBounds(),
-	); !errors.Is(err, ErrPrimaryLeafStampUnsupported) {
-		t.Fatalf("common leaf: err=%v, want ErrPrimaryLeafStampUnsupported", err)
-	}
-
 	_, view := openStampedCompactTestPage(t, records)
 	unstampedReplacement := []CommonPrimaryUnifiedReplacement{{Key: records[3].Key, Value: records[3].Value.Inline, Slot: 3}}
 	if _, ok, err := view.PatchCompactPrimaryStripeReplacements(
@@ -567,58 +559,6 @@ func TestCompactPrimaryStripeStampDictionaryCorruption(t *testing.T) {
 	} {
 		if err := open(tc.damage(payload)); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
 			t.Fatalf("%s: err=%v, want ErrCommonPrimaryLeafCorrupt", tc.name, err)
-		}
-	}
-}
-
-// TestStampedStripeMutationWorkspace opens a stamped stripe through the
-// common mutation workspace. The stamp-less entry refuses it; the stamped
-// entry admits it and returns every row's stamp beside the slot the
-// workspace assigned, with and without reusable scratch.
-func TestStampedStripeMutationWorkspace(t *testing.T) {
-	for _, rows := range []int{40, 200} { // narrow and wide placements
-		records := stampedCompactTestRecords(rows, entryMixStamps(7, 3_600_000_000_000))
-		page, _ := openStampedCompactTestPage(t, records)
-		storeID := unifiedTestStoreID()
-		if _, err := AdmittedPrimaryLeafForMutation(page, storeID, 0, unifiedTestBounds()); !errors.Is(err, ErrPrimaryLeafStampUnsupported) {
-			t.Fatalf("%d rows: stamp-less workspace err=%v, want ErrPrimaryLeafStampUnsupported", rows, err)
-		}
-		for _, scratch := range []*PrimaryLeafMutationScratch{nil, NewPrimaryLeafMutationScratch(CommonPrimaryLeafMaxExtentBytes)} {
-			var stamps PrimaryLeafSlotStamps
-			stamps.BySlot[3] = RowStamp{Wall: 99} // cleared on entry
-			leaf, err := AdmittedPrimaryLeafForMutationStamped(page, storeID, 0, unifiedTestBounds(), scratch, &stamps)
-			if err != nil {
-				t.Fatalf("%d rows: stamped workspace: %v", rows, err)
-			}
-			if !stamps.Stamped {
-				t.Fatalf("%d rows: workspace lost the stamped flag", rows)
-			}
-			used := 0
-			for row := range records {
-				slot, _, ok := leaf.Lookup(records[row].Key)
-				if !ok {
-					t.Fatalf("%d rows: row %d missing from the workspace", rows, row)
-				}
-				if got := stamps.BySlot[slot]; got != records[row].Stamp() {
-					t.Fatalf("%d rows: row %d slot %d stamp %+v, want %+v", rows, row, slot, got, records[row].Stamp())
-				}
-				used++
-			}
-			for slot := range stamps.BySlot {
-				if !stamps.BySlot[slot].IsZero() {
-					used--
-				}
-			}
-			if used != 0 {
-				t.Fatalf("%d rows: %d stamps on slots no row holds", rows, -used)
-			}
-		}
-		// An unstamped stripe reports Stamped=false.
-		plain := stampedCompactTestRecords(rows, func(int) RowStamp { return RowStamp{} })
-		plainPage, _ := openStampedCompactTestPage(t, plain)
-		var stamps PrimaryLeafSlotStamps
-		if _, err := AdmittedPrimaryLeafForMutationStamped(plainPage, storeID, 0, unifiedTestBounds(), nil, &stamps); err != nil || stamps.Stamped {
-			t.Fatalf("%d rows: unstamped stripe: stamped=%v err=%v", rows, stamps.Stamped, err)
 		}
 	}
 }

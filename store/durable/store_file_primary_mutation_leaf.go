@@ -3,7 +3,6 @@ package durable
 import (
 	"bytes"
 	"errors"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -129,7 +128,14 @@ rebuild:
 		}
 		count++
 	}
-	rows := appendLeafRecords(slices.Grow(c.structuralRows[:0], count), &path.leaf)
+	rows, renderErr := path.leaf.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
+	if renderErr != nil {
+		if errors.Is(renderErr, storeio.ErrCommonPrimaryLeafFull) {
+			c.primaryLeafSplitRequired.Add(1)
+			return nil, 0, 0, errPrimaryLeafCapacity
+		}
+		return nil, 0, 0, renderErr
+	}
 	at := len(rows)
 	for rank := range rows {
 		order := bytes.Compare(rows[rank].Key, key)
@@ -157,7 +163,6 @@ rebuild:
 		copy(rows[at+1:], rows[at:])
 		rows[at] = storeio.CommonPrimaryLeafRecord{Key: key, Value: value}
 	}
-	c.structuralRows = rows
 	if len(rows) <= storeio.CommonPrimaryLeafWideSlots {
 		placeCompactSlots(rows)
 	}

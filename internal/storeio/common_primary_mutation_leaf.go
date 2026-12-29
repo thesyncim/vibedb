@@ -1,12 +1,9 @@
 package storeio
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 // PrimaryLeafMutationScratch owns the bounded temporary storage used to render
-// a compact stripe into the existing in-memory mutation envelope.
+// a compact stripe into a reusable record slice and byte heap.
 type PrimaryLeafMutationScratch struct {
 	records []CommonPrimaryLeafRecord
 	heap    []byte
@@ -43,7 +40,6 @@ func (s *PrimaryLeafMutationScratch) grow(size int) {
 	// into the rendered base in place, even on an unindexed 256-row stripe.
 	rows := min(CompactPrimaryStripeMaxRows, size+CommonPrimaryLeafWideSlots)
 	s.records = make([]CommonPrimaryLeafRecord, 0, rows)
-
 }
 
 func (s *PrimaryLeafMutationScratch) reset(count int) bool {
@@ -92,61 +88,6 @@ func PrimaryLeafClass(page []byte) CommonPrimaryLeafClass {
 	return PrimaryLeafClassPayload(page[PageHeaderSize:payloadEnd])
 }
 
-func AdmittedPrimaryLeafForMutation(
-	page []byte,
-	seed [16]byte,
-	bucket BucketID,
-	bounds CommonPrimaryLeafBounds,
-) (CommonPrimaryLeafView, error) {
-	return AdmittedPrimaryLeafForMutationWithScratch(
-		page, seed, bucket, bounds, nil,
-	)
-}
-
-// AdmittedPrimaryLeafForMutationWithScratch renders a compact stripe into an
-// owned raw mutation workspace. The returned bytes never alias the admitted
-// durable page, so callers must copy-on-write. A stamped stripe is refused
-// with ErrPrimaryLeafStampUnsupported: the common workspace stores no stamps,
-// so a caller that re-encodes it from its records would drop every row's
-// version. Such callers use AdmittedPrimaryLeafForMutationStamped.
-func AdmittedPrimaryLeafForMutationWithScratch(
-	page []byte,
-	seed [16]byte,
-	bucket BucketID,
-	bounds CommonPrimaryLeafBounds,
-	scratch *PrimaryLeafMutationScratch,
-) (CommonPrimaryLeafView, error) {
-	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, nil)
-}
-
-// PrimaryLeafSlotStamps carries the row stamps of a stamped compact stripe
-// across a common mutation workspace, which stores none. BySlot is indexed by
-// the workspace's stable slot, so it stays correct while rows are inserted,
-// replaced or deleted in place; a caller sets the stamp of every slot it
-// writes and rejoins BySlot[record.Slot] onto each record before re-encoding
-// the stripe.
-type PrimaryLeafSlotStamps struct {
-	Stamped bool
-	BySlot  [CommonPrimaryLeafWideSlots]RowStamp
-}
-
-// AdmittedPrimaryLeafForMutationStamped is AdmittedPrimaryLeafForMutation-
-// WithScratch for callers that carry stamps: it fills stamps (cleared first)
-// with the stripe's row stamps by slot and admits stamped stripes.
-func AdmittedPrimaryLeafForMutationStamped(
-	page []byte,
-	seed [16]byte,
-	bucket BucketID,
-	bounds CommonPrimaryLeafBounds,
-	scratch *PrimaryLeafMutationScratch,
-	stamps *PrimaryLeafSlotStamps,
-) (CommonPrimaryLeafView, error) {
-	if stamps == nil {
-		return CommonPrimaryLeafView{}, fmt.Errorf("%w: nil slot stamps", ErrInvalidWrite)
-	}
-	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, stamps)
-}
-
 func admittedCompactStripePage(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
 	header, headerOK := decodePageHeader(page)
 	if !headerOK || int(header.PageSize) != len(page) ||
@@ -163,116 +104,4 @@ func admittedCompactStripePage(page []byte, storeID [16]byte, bucket BucketID) (
 		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt)
 	}
 	return stripe, nil
-}
-
-func admittedPrimaryLeafForMutation(
-	page []byte,
-	seed [16]byte,
-	bucket BucketID,
-	bounds CommonPrimaryLeafBounds,
-	scratch *PrimaryLeafMutationScratch,
-	stamps *PrimaryLeafSlotStamps,
-) (CommonPrimaryLeafView, error) {
-	stripe, err := admittedCompactStripePage(page, seed, bucket)
-	if err != nil {
-		return CommonPrimaryLeafView{}, err
-	}
-	if stamps != nil {
-		*stamps = PrimaryLeafSlotStamps{Stamped: stripe.HasStamps()}
-	} else if stripe.HasStamps() {
-		return CommonPrimaryLeafView{}, fmt.Errorf(
-			"%w: %w: stamped stripe in a mutation workspace", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported,
-		)
-	}
-	var records []CommonPrimaryLeafRecord
-	if scratch != nil {
-		var err error
-		records, err = stripe.RenderRecordsWithScratch(scratch)
-		if err != nil {
-			return CommonPrimaryLeafView{}, err
-		}
-	} else {
-		records = make([]CommonPrimaryLeafRecord, stripe.Len())
-		for row := range records {
-			key, decoded := stripe.AppendKey(nil, row)
-			if !decoded {
-				return CommonPrimaryLeafView{}, ErrCommonPrimaryLeafCorrupt
-			}
-			value := CommonPrimaryLeafValue{}
-			if ref, overflow := stripe.OverflowRef(row); overflow {
-				value.Overflow = ref
-			} else {
-				value.Inline, decoded = stripe.AppendValue(nil, row)
-				if !decoded {
-					return CommonPrimaryLeafView{}, ErrCommonPrimaryLeafCorrupt
-				}
-			}
-			stamp, _ := stripe.StampAt(row)
-			records[row] = CommonPrimaryLeafRecord{
-				Key: key, Value: value,
-				StampWall: stamp.Wall, StampLogical: stamp.Logical,
-			}
-		}
-	}
-	for _, attempt := range [...]struct {
-		class    CommonPrimaryLeafClass
-		pageSize uint32
-	}{
-		{CommonPrimaryLeafWide, CommonPrimaryLeafWideBytes},
-		{CommonPrimaryLeafWide, 16 << 10},
-		{CommonPrimaryLeafWide, 32 << 10},
-		{CommonPrimaryLeafWide, 64 << 10},
-	} {
-		if len(records) > attempt.class.slots() {
-			continue
-		}
-		if err := PlaceCommonPrimaryLeafRecords(
-			attempt.class, seed, records,
-		); err != nil {
-			if errors.Is(err, ErrCommonPrimaryLeafNeedsWide) ||
-				errors.Is(err, ErrCommonPrimaryLeafFull) {
-				continue
-			}
-			return CommonPrimaryLeafView{}, err
-		}
-		if stamps != nil && stamps.Stamped {
-			// Placement assigned the slots; move each stamp beside its slot.
-			for i := range records {
-				stamps.BySlot[records[i].Slot] = records[i].Stamp()
-				records[i].SetStamp(RowStamp{})
-			}
-		}
-		var dst []byte
-		if scratch == nil {
-			dst = make([]byte, attempt.pageSize)
-		} else {
-			if int(attempt.pageSize) > len(scratch.page) {
-				return CommonPrimaryLeafView{}, ErrCommonPrimaryLeafFull
-			}
-			dst = scratch.page[:int(attempt.pageSize)]
-		}
-		if _, err := EncodeCommonPrimaryLeaf(
-			dst, attempt.class,
-			CommonPrimaryLeafHeader{
-				StoreID: seed, Generation: stripe.Header().Generation,
-				Bucket: bucket, PageSize: attempt.pageSize,
-			},
-			seed, records, bounds,
-		); err != nil {
-			if errors.Is(err, ErrCommonPrimaryLeafNeedsWide) ||
-				errors.Is(err, ErrCommonPrimaryLeafFull) {
-				if stamps != nil && stamps.Stamped {
-					// The next attempt places again: put the stamps back.
-					for i := range records {
-						records[i].SetStamp(stamps.BySlot[records[i].Slot])
-					}
-					stamps.BySlot = [CommonPrimaryLeafWideSlots]RowStamp{}
-				}
-				continue
-			}
-			return CommonPrimaryLeafView{}, err
-		}
-		return AdmittedCommonPrimaryLeaf(dst, seed, bucket, bounds), nil
-	}
-	return CommonPrimaryLeafView{}, ErrCommonPrimaryLeafFull
 }
