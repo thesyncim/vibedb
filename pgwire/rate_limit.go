@@ -1,8 +1,8 @@
 package pgwire
 
 import (
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibekit/ratelimit"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // roleRate is the pair of GCRA buckets every session of one role shares on

@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // TestExactAggAverageMatchesPostgreSQLNumericDivision pins AVG of a compact

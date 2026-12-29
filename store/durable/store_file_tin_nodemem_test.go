@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 func TestTinBuildAccountsMemoryInNodeLedger(t *testing.T) {

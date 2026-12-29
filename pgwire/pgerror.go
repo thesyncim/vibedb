@@ -12,14 +12,14 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/resourceguard"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // Errors, and the SQLSTATE codes clients branch on.

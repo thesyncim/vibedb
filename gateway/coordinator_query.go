@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -18,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 const (

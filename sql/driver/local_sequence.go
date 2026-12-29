@@ -3,7 +3,7 @@ package driver
 import (
 	sqldriver "database/sql/driver"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 // localSequence is a sequence of a session's temporary tables, of a memory

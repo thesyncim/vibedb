@@ -3,12 +3,12 @@ package shardservice
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // classifySQLDiagnostic mirrors the SQL semantic classes exposed by pgwire.

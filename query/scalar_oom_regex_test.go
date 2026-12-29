@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb-ext/alloctest"
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 func TestScalarEvalArenaOOMBombs(t *testing.T) {

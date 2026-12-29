@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 func assertSQLState53100Retryable(t *testing.T, err error, wantSentinel error) {

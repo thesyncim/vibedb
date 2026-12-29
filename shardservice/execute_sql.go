@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 type shardSQLPreparer interface {

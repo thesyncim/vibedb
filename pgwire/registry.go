@@ -7,12 +7,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/settings"
 )
 
-// The settings registry (internal/settings) is the single list of run-time
+// The settings registry (vibekit/settings) is the single list of run-time
 // settings: name, type, unit, bounds, context, category and description. The
 // parameters table in command.go keeps what only this protocol layer knows
 // (custom checks with protocol-specific messages, the safety argument for a

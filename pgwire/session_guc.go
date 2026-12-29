@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/pageio"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 func trimSpaceExact(s string) string {

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 const (

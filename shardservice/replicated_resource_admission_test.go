@@ -10,8 +10,8 @@ import (
 	"github.com/thesyncim/vibedb-ext/alloctest"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 type fakeResourceAdmission struct {

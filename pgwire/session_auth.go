@@ -7,8 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibekit/nodemem"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // reportStartupFailure tells the client why the connection is being closed,

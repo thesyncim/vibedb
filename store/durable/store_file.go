@@ -6,10 +6,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 type fileStoreState struct {

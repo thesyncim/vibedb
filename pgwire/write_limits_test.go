@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 type writeLimitCall struct{ keys, bytes int64 }

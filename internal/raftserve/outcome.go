@@ -3,9 +3,9 @@ package raftserve
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // ErrProposalAbandoned reports an admitted proposal whose group lost its local

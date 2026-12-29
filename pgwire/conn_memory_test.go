@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/nodemem"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 func TestConnectionMemoryShareEnforced(t *testing.T) {

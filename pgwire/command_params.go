@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // A parameter is one run-time setting this server recognizes.

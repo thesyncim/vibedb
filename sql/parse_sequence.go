@@ -1,6 +1,10 @@
 package sql
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/thesyncim/vibekit/sequence"
+)
 
 func (p *Parser) parseCreateSequence() error {
 	p.createSeq = CreateSequenceStmt{}
@@ -247,39 +251,7 @@ func (p *Parser) parseSignedInt64(context string) (int64, error) {
 
 // SequenceOptions holds parsed sequence options for CREATE SEQUENCE,
 // ALTER SEQUENCE, and GENERATED ... AS IDENTITY ( ... ).
-type SequenceOptions struct {
-	HasDataType bool
-	DataType    string // "SMALLINT", "INTEGER", or "BIGINT"
-
-	HasIncrement bool
-	Increment    int64
-
-	HasMinValue bool
-	NoMinValue  bool
-	MinValue    int64
-
-	HasMaxValue bool
-	NoMaxValue  bool
-	MaxValue    int64
-
-	HasStart bool
-	Start    int64
-
-	HasRestart      bool
-	HasRestartValue bool
-	RestartValue    int64
-
-	HasCache bool
-	Cache    int64
-
-	HasCycle bool
-	Cycle    bool
-
-	HasOwnedBy    bool
-	OwnedByNone   bool
-	OwnedByTable  string
-	OwnedByColumn string
-}
+type SequenceOptions = sequence.Options
 
 // CreateSequenceStmt is one parsed CREATE SEQUENCE statement.
 type CreateSequenceStmt struct {

@@ -9,9 +9,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // numericModifier packs NUMERIC(p,s) into typedColumn.dim. PostgreSQL allows a

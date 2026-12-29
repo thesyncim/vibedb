@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 type stubResourceGuard struct {

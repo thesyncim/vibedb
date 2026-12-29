@@ -7,8 +7,8 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 type nativeDataReader interface {

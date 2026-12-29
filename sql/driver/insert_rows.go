@@ -4,11 +4,11 @@ import (
 	"slices"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 // InsertRows takes one statement's candidate rows through the table's

@@ -5,8 +5,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/resourceguard"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/nodemem"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 func TestNodeMemoryErrorsMapToOutOfMemory(t *testing.T) {

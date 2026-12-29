@@ -115,7 +115,7 @@ type Options struct {
 	// ServerVersion overrides the advertised PostgreSQL version (major.minor,
 	// for example "18.6" -> server_version_num "180006"). Empty defaults to
 	// "16.0" ("160000"), which matches the verbatim psql 18.4 introspection
-	// templates pinned in pgwire/catalog_shim.go and internal/settings.
+	// templates pinned in pgwire/catalog_shim.go and vibekit/settings.
 	ServerVersion string
 
 	// MaxConnections bounds authenticated and authenticating ordinary
