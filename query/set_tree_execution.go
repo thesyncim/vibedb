@@ -212,10 +212,7 @@ func (e *SetTreeExecutor) runPlan(
 func (e *SetTreeExecutor) preflightPlan(plan SetTreePlan) (int, error) {
 	nodes := len(plan.Nodes)
 	if nodes == 0 || plan.Root != nodes-1 {
-		return 0, fmt.Errorf(
-			"query: set-expression root %d does not name final node %d: %w",
-			plan.Root, nodes-1, ErrSetTreePlan,
-		)
+		return 0, fmt.Errorf("query: set-expression root %d does not name final node %d: %w", plan.Root, nodes-1, ErrSetTreePlan)
 	}
 	if e.options.maxNodes >= 0 && nodes > e.options.maxNodes {
 		return 0, &SetTreeNodeBudgetError{Nodes: nodes, Limit: e.options.maxNodes}
@@ -229,56 +226,43 @@ func (e *SetTreeExecutor) preflightPlan(plan SetTreePlan) (int, error) {
 		case SetTreeBinaryNode:
 			if !node.Operation.valid() || node.Left < 0 || node.Right < 0 ||
 				node.Left >= index || node.Right >= index || node.Left == node.Right || stack < 2 {
-				return 0, fmt.Errorf(
-					"query: malformed binary set-expression node %d: %w", index, ErrSetTreePlan,
-				)
+				return 0, fmt.Errorf("query: malformed binary set-expression node %d: %w", index, ErrSetTreePlan)
 			}
 			// The output slot is acquired before two child slots are released.
 			maxSlots = max(maxSlots, stack+1)
 			stack--
 		default:
-			return 0, fmt.Errorf(
-				"query: set-expression node %d has kind %d: %w",
-				index, node.Kind, ErrSetTreePlan,
-			)
+			return 0, fmt.Errorf("query: set-expression node %d has kind %d: %w", index, node.Kind, ErrSetTreePlan)
 		}
 	}
 	if stack != 1 {
-		return 0, fmt.Errorf(
-			"query: set-expression topological plan leaves %d live values: %w",
-			stack, ErrSetTreePlan,
-		)
+		return 0, fmt.Errorf("query: set-expression topological plan leaves %d live values: %w", stack, ErrSetTreePlan)
 	}
 	return maxSlots, nil
 }
 
 func (e *SetTreeExecutor) preparePlanStorage(nodes, slots int) error {
 	var err error
-	e.nodeSlots, err = reserveSetTreeSlice(e.nodeSlots, nodes)
-	if err != nil {
+	if e.nodeSlots, err = reserveSetTreeSlice(e.nodeSlots, nodes); err != nil {
 		return err
 	}
-	e.arities, err = reserveSetTreeSlice(e.arities, nodes)
-	if err != nil {
+	if e.arities, err = reserveSetTreeSlice(e.arities, nodes); err != nil {
 		return err
 	}
-	e.depths, err = reserveSetTreeSlice(e.depths, nodes)
-	if err != nil {
+	if e.depths, err = reserveSetTreeSlice(e.depths, nodes); err != nil {
 		return err
 	}
-	e.parents, err = reserveSetTreeSlice(e.parents, nodes)
-	if err != nil {
+	if e.parents, err = reserveSetTreeSlice(e.parents, nodes); err != nil {
 		return err
 	}
 	clear(e.parents)
 	if len(e.slots) < slots {
-		e.slots, err = reserveSetTreeSlots(e.slots, slots)
-		if err != nil {
-			return err
+		if e.slots, err = reserveRecursiveSlice(e.slots, slots); err != nil {
+			return ErrSetTreeSize
 		}
+		e.slots = e.slots[:slots]
 	}
-	e.free, err = reserveSetTreeSlice(e.free[:0], slots)
-	if err != nil {
+	if e.free, err = reserveSetTreeSlice(e.free[:0], slots); err != nil {
 		return err
 	}
 	e.free = e.free[:0]
@@ -289,28 +273,12 @@ func (e *SetTreeExecutor) preparePlanStorage(nodes, slots int) error {
 	return nil
 }
 
-func reserveSetTreeSlots(slots []setTreeSlot, need int) ([]setTreeSlot, error) {
-	if need < 0 {
-		return slots, ErrSetTreeSize
-	}
-	var err error
-	slots, err = reserveRecursiveSlice(slots, need)
-	if err != nil {
-		return slots, ErrSetTreeSize
-	}
-	if len(slots) < need {
-		slots = slots[:need]
-	}
-	return slots, nil
-}
-
 func reserveSetTreeSlice[T any](slice []T, need int) ([]T, error) {
 	if need < 0 {
 		return slice, ErrSetTreeSize
 	}
 	var err error
-	slice, err = reserveRecursiveSlice(slice[:0], need)
-	if err != nil {
+	if slice, err = reserveRecursiveSlice(slice[:0], need); err != nil {
 		return slice, ErrSetTreeSize
 	}
 	return slice[:need], nil
@@ -321,10 +289,7 @@ func (e *SetTreeExecutor) validatePlan(plan SetTreePlan) error {
 		switch node.Kind {
 		case SetTreeLeafNode:
 			if node.Source < 0 || node.Columns < 0 {
-				return fmt.Errorf(
-					"query: set-expression leaf %d has source/columns %d/%d: %w",
-					index, node.Source, node.Columns, ErrSetTreePlan,
-				)
+				return fmt.Errorf("query: set-expression leaf %d has source/columns %d/%d: %w", index, node.Source, node.Columns, ErrSetTreePlan)
 			}
 			e.arities[index] = node.Columns
 			e.depths[index] = 1
@@ -334,21 +299,16 @@ func (e *SetTreeExecutor) validatePlan(plan SetTreePlan) error {
 			}
 			e.parents[node.Left]++
 			e.parents[node.Right]++
-			leftColumns, rightColumns := e.arities[node.Left], e.arities[node.Right]
-			if leftColumns != rightColumns {
-				return &SetTreeArityError{
-					Node: index, Left: leftColumns, Right: rightColumns,
-				}
+			if leftCols, rightCols := e.arities[node.Left], e.arities[node.Right]; leftCols != rightCols {
+				return &SetTreeArityError{Node: index, Left: leftCols, Right: rightCols}
 			}
-			e.arities[index] = leftColumns
+			e.arities[index] = e.arities[node.Left]
 			e.depths[index] = max(e.depths[node.Left], e.depths[node.Right]) + 1
 		default:
 			return ErrSetTreePlan
 		}
 		if e.options.maxDepth >= 0 && e.depths[index] > e.options.maxDepth {
-			return &SetTreeDepthError{
-				Node: index, Depth: e.depths[index], Limit: e.options.maxDepth,
-			}
+			return &SetTreeDepthError{Node: index, Depth: e.depths[index], Limit: e.options.maxDepth}
 		}
 	}
 	for node := range plan.Nodes {
@@ -357,37 +317,32 @@ func (e *SetTreeExecutor) validatePlan(plan SetTreePlan) error {
 			want = 0
 		}
 		if e.parents[node] != want {
-			return fmt.Errorf(
-				"query: set-expression node %d has %d parents, want %d: %w",
-				node, e.parents[node], want, ErrSetTreePlan,
-			)
+			return fmt.Errorf("query: set-expression node %d has %d parents, want %d: %w", node, e.parents[node], want, ErrSetTreePlan)
 		}
 	}
 	return nil
 }
 
-func (e *SetTreeExecutor) executeLeaf(
-	nodeIndex int,
-	node SetTreeNode,
-	program SetTreeProgram,
-	frame *statementFrame,
-) error {
+func (e *SetTreeExecutor) commitLeafSlot(nodeIndex, slot, rows int, charge int64, frame *statementFrame) {
+	e.slots[slot].kind = setTreeSlotLeaf
+	e.slots[slot].charge = charge
+	e.slots[slot].active = true
+	e.nodeSlots[nodeIndex] = slot
+	e.totalRows += int64(rows)
+	e.observeBytes(frame.intermediate.used)
+}
+
+func (e *SetTreeExecutor) executeLeaf(nodeIndex int, node SetTreeNode, program SetTreeProgram, frame *statementFrame) error {
 	source, err := program.Leaf(node.Source, e.options.cancel)
 	if err != nil {
 		return err
 	}
 	if source == nil {
-		return fmt.Errorf(
-			"query: set-expression leaf %d source %d is nil: %w",
-			nodeIndex, node.Source, ErrSetTreeSource,
-		)
+		return fmt.Errorf("query: set-expression leaf %d source %d is nil: %w", nodeIndex, node.Source, ErrSetTreeSource)
 	}
 	rows, columns := source.Rows(), source.Columns()
 	if rows < 0 || columns < 0 {
-		return fmt.Errorf(
-			"query: set-expression leaf %d has shape %dx%d: %w",
-			nodeIndex, rows, columns, ErrSetTreeSource,
-		)
+		return fmt.Errorf("query: set-expression leaf %d has shape %dx%d: %w", nodeIndex, rows, columns, ErrSetTreeSource)
 	}
 	if columns != node.Columns {
 		return &SetTreeArityError{Node: nodeIndex, Left: node.Columns, Right: columns}
@@ -399,34 +354,20 @@ func (e *SetTreeExecutor) executeLeaf(
 	if err != nil {
 		return err
 	}
-	charge, err := e.slots[slot].leaf.materializeSetTreeLeaf(source, rows, columns, frame,
-		e.options.cancel, "set-expression leaf",
-	)
+	charge, err := e.slots[slot].leaf.materializeSetTreeLeaf(source, rows, columns, frame, e.options.cancel, "set-expression leaf")
 	if err != nil {
 		return err
 	}
-	e.slots[slot].kind = setTreeSlotLeaf
-	e.slots[slot].charge = charge
-	e.slots[slot].active = true
-	e.nodeSlots[nodeIndex] = slot
-	e.totalRows += int64(rows)
-	e.observeBytes(frame.intermediate.used)
+	e.commitLeafSlot(nodeIndex, slot, rows, charge, frame)
 	return nil
 }
 
-func (e *SetTreeExecutor) executeFrameLeaf(
-	nodeIndex int,
-	node SetTreeNode,
-	program setTreeFrameProgram,
-	frame *statementFrame,
-) error {
+func (e *SetTreeExecutor) executeFrameLeaf(nodeIndex int, node SetTreeNode, program setTreeFrameProgram, frame *statementFrame) error {
 	slot, err := e.acquireSlot()
 	if err != nil {
 		return err
 	}
-	rows, charge, err := program.materializeSetTreeLeaf(
-		node.Source, node.Columns, &e.slots[slot].leaf, frame, e.options.cancel,
-	)
+	rows, charge, err := program.materializeSetTreeLeaf(node.Source, node.Columns, &e.slots[slot].leaf, frame, e.options.cancel)
 	if err != nil {
 		if charge > 0 {
 			frame.intermediate.release(charge)
@@ -434,41 +375,21 @@ func (e *SetTreeExecutor) executeFrameLeaf(
 		e.slots[slot].leaf.reset()
 		return err
 	}
-	wantCharge := relationSpoolRetainedBytes(
-		rows, len(e.slots[slot].leaf.columns),
-		int64(e.slots[slot].leaf.dataBytes()),
-	)
-	consistent := false
-	if rows >= 0 && e.slots[slot].leaf.rows == rows &&
-		len(e.slots[slot].leaf.columns) == node.Columns &&
-		e.slots[slot].leaf.dataBytes() == e.slots[slot].leaf.plannedData {
-		consistent = true
-		for column := range e.slots[slot].leaf.columns {
-			if len(e.slots[slot].leaf.columns[column].cells) != rows {
-				consistent = false
-				break
-			}
-		}
+	spool := &e.slots[slot].leaf
+	wantCharge := relationSpoolRetainedBytes(rows, len(spool.columns), int64(spool.dataBytes()))
+	consistent := rows >= 0 && spool.rows == rows && len(spool.columns) == node.Columns && spool.dataBytes() == spool.plannedData
+	for column := 0; consistent && column < len(spool.columns); column++ {
+		consistent = len(spool.columns[column].cells) == rows
 	}
 	if !consistent || charge != wantCharge {
-		frame.intermediate.release(charge)
-		e.slots[slot].leaf.reset()
-		return fmt.Errorf(
-			"query: set-expression prepared leaf %d returned an inconsistent spool: %w",
-			node.Source, ErrSetTreeSource,
-		)
+		abortSpoolReservation(spool, frame, charge)
+		return fmt.Errorf("query: set-expression prepared leaf %d returned an inconsistent spool: %w", node.Source, ErrSetTreeSource)
 	}
 	if err := e.admitRows(nodeIndex, rows); err != nil {
-		frame.intermediate.release(charge)
-		e.slots[slot].leaf.reset()
+		abortSpoolReservation(spool, frame, charge)
 		return err
 	}
-	e.slots[slot].kind = setTreeSlotLeaf
-	e.slots[slot].charge = charge
-	e.slots[slot].active = true
-	e.nodeSlots[nodeIndex] = slot
-	e.totalRows += int64(rows)
-	e.observeBytes(frame.intermediate.used)
+	e.commitLeafSlot(nodeIndex, slot, rows, charge, frame)
 	return nil
 }
 
@@ -530,13 +451,7 @@ func (e *SetTreeExecutor) admitRows(node, rows int) error {
 	return nil
 }
 
-func (dst *relationSpool) materializeSetTreeLeaf(
-	source SetTreeSource,
-	rows, columns int,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	resource string,
-) (charge int64, err error) {
+func (dst *relationSpool) materializeSetTreeLeaf(source SetTreeSource, rows, columns int, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
 	dst.reset()
 	payload := int64(0)
 	for row := 0; row < rows; row++ {
@@ -546,10 +461,7 @@ func (dst *relationSpool) materializeSetTreeLeaf(
 		for column := 0; column < columns; column++ {
 			cell := source.Cell(row, column)
 			if cell.kind < TypeNull || cell.kind > TypeJSON {
-				return 0, fmt.Errorf(
-					"query: set-expression leaf cell %d/%d has type %d: %w",
-					row, column, cell.kind, ErrSetTreeSource,
-				)
+				return 0, fmt.Errorf("query: set-expression leaf cell %d/%d has type %d: %w", row, column, cell.kind, ErrSetTreeSource)
 			}
 			if err := addSpoolCellPayload(&payload, cell, cancel, ErrSetTreeSize); err != nil {
 				return 0, err
@@ -560,14 +472,9 @@ func (dst *relationSpool) materializeSetTreeLeaf(
 	if err != nil {
 		return 0, err
 	}
-	reserved := true
 	defer func() {
-		if err != nil && reserved {
+		if err != nil {
 			abortSpoolReservation(dst, frame, charge)
-		} else if err != nil {
-			dst.reset()
-		} else if reserved {
-			frame.intermediate.release(charge)
 		}
 	}()
 	for row := 0; row < rows; row++ {
@@ -583,15 +490,11 @@ func (dst *relationSpool) materializeSetTreeLeaf(
 		}
 	}
 	if dst.dataBytes() != dst.plannedData {
-		return 0, fmt.Errorf(
-			"query: set-expression leaf changed during materialization: %w",
-			ErrSetTreeSource,
-		)
+		return 0, fmt.Errorf("query: set-expression leaf changed during materialization: %w", ErrSetTreeSource)
 	}
 	if err = cancel.err(); err != nil {
 		return 0, err
 	}
-	reserved = false
 	return charge, nil
 }
 

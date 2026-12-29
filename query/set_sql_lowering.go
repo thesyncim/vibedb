@@ -27,20 +27,13 @@ type setSQLUnpositionedTypeError struct {
 }
 
 func (e *setSQLUnpositionedTypeError) Error() string {
-	return fmt.Sprintf(
-		"query: scalar %s does not accept %s and %s: %v",
-		e.operation, scalarValueTypeName(e.left), scalarValueTypeName(e.right),
-		ErrScalarType,
-	)
+	return fmt.Sprintf("query: scalar %s does not accept %s and %s: %v", e.operation, scalarValueTypeName(e.left), scalarValueTypeName(e.right), ErrScalarType)
 }
 
 func (*setSQLUnpositionedTypeError) Unwrap() error { return ErrScalarType }
 
 func (e *SetSQLArityError) Error() string {
-	return fmt.Sprintf(
-		"query: set-operation operands have %d and %d output columns; set compatibility is ordinal: %v",
-		e.Left, e.Right, ErrSetTreeArity,
-	)
+	return fmt.Sprintf("query: set-operation operands have %d and %d output columns; set compatibility is ordinal: %v", e.Left, e.Right, ErrSetTreeArity)
 }
 
 func (e *SetSQLArityError) Unwrap() error { return ErrSetTreeArity }
@@ -158,29 +151,17 @@ type setSQLLowered struct {
 // SELECT leaves and grouped runners; VALUES leaves alone own the final binding
 // mode. rootArgBase is already the absolute owning-statement base captured at
 // preparation, so nested set and CTE boundaries cannot renumber a placeholder.
-func (r *statementSetSQL) markInsertDocumentOutput(
-	output int,
-	positions []int,
-	depth int,
-) {
-	if r == nil || output < 0 || output >= len(r.Columns()) ||
-		depth > maxInsertDocumentLineageDepth {
+func (r *statementSetSQL) markInsertDocumentOutput(output int, positions []int, depth int) {
+	if r == nil || output < 0 || output >= len(r.Columns()) || depth > maxInsertDocumentLineageDepth {
 		return
 	}
 	for i := range r.leaves {
-		leaf := &r.leaves[i]
-		if leaf.stmt != nil && leaf.tree != nil {
-			leaf.stmt.markInsertDocumentOutput(
-				output, r.rootArgBase+leaf.tree.ParamBase,
-				positions, depth+1,
-			)
+		if leaf := &r.leaves[i]; leaf.stmt != nil && leaf.tree != nil {
+			leaf.stmt.markInsertDocumentOutput(output, r.rootArgBase+leaf.tree.ParamBase, positions, depth+1)
 		}
 	}
 	for i := range r.values {
-		value := &r.values[i]
-		value.runner.markDocumentOutput(
-			value.expr, output, r.rootArgBase, positions,
-		)
+		r.values[i].runner.markDocumentOutput(r.values[i].expr, output, r.rootArgBase, positions)
 	}
 	for i := range r.groups {
 		if group := r.groups[i].runner; group != nil {
@@ -398,11 +379,20 @@ func (r *statementSetSQL) sourceRunner(source int) (setStatementRunner, int) {
 	}
 }
 
-func (r *statementSetSQL) lowerExpr(
-	src string,
-	expr *sqlast.SetExpr,
-	plan *SetTreePlan,
-) (setSQLLowered, error) {
+func (r *statementSetSQL) addLoweredSource(
+	plan *SetTreePlan, kind setSQLSourceKind, index int,
+	runner setStatementRunner, schema []OutputColumn, resolved []setSQLResolvedColumn,
+) setSQLLowered {
+	source := len(r.sourceOrder)
+	r.sourceOrder = append(r.sourceOrder, setSQLSource{kind: kind, index: index, resolved: resolved})
+	columns := len(runner.Columns())
+	node := len(plan.Nodes)
+	plan.Nodes = append(plan.Nodes, NewSetTreeLeaf(source, columns))
+	r.observeRunner(runner)
+	return setSQLLowered{node: node, columns: columns, firstSource: source, schema: schema, resolved: resolved, sourceStart: source, sourceEnd: source + 1}
+}
+
+func (r *statementSetSQL) lowerExpr(src string, expr *sqlast.SetExpr, plan *SetTreePlan) (setSQLLowered, error) {
 	if expr == nil {
 		return setSQLLowered{}, fmt.Errorf("query: nil SQL set-expression node: %w", ErrSetTreePlan)
 	}
@@ -412,29 +402,22 @@ func (r *statementSetSQL) lowerExpr(
 		paramBase := expr.ParamBase
 		if expr.Kind == sqlast.SetTableExpr {
 			if expr.Select == nil || expr.Table == nil || expr.Select.Set != nil {
-				return setSQLLowered{}, fmt.Errorf(
-					"query: invalid TABLE set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan,
-				)
+				return setSQLLowered{}, fmt.Errorf("query: invalid TABLE set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan)
 			}
 		} else {
 			if expr.Select == nil || expr.Select.Set != nil {
-				return setSQLLowered{}, fmt.Errorf(
-					"query: invalid SQL set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan,
-				)
+				return setSQLLowered{}, fmt.Errorf("query: invalid SQL set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan)
 			}
 			paramBase = expr.Select.ParamBase
 			mode.deferScalar = !r.preserveDocumentUnknown
 			mode.preserveDocument = r.preserveDocumentUnknown
 		}
-		stmt, err := prepareTreeInContext(
-			src, expr.Select, 0, r.ctes, r.rootArgBase+paramBase, r.parameterTypeHints, mode,
-		)
+		stmt, err := prepareTreeInContext(src, expr.Select, 0, r.ctes, r.rootArgBase+paramBase, r.parameterTypeHints, mode)
 		if err != nil {
 			return setSQLLowered{}, err
 		}
 		leafIndex := len(r.leaves)
 		r.leaves = append(r.leaves, setSQLLeaf{tree: expr.Select, stmt: stmt})
-		source := len(r.sourceOrder)
 		schema := stmt.AppendSchema(nil)
 		var resolved []setSQLResolvedColumn
 		if expr.Kind == sqlast.SetTableExpr {
@@ -442,24 +425,11 @@ func (r *statementSetSQL) lowerExpr(
 		} else {
 			resolved = resolveSetSQLSelect(expr.Select, schema, r.parameterTypeHints, r.rootArgBase)
 		}
-		r.sourceOrder = append(r.sourceOrder, setSQLSource{
-			kind: setSQLSelectSource, index: leafIndex, resolved: resolved,
-		})
-		columns := len(stmt.Columns())
-		node := len(plan.Nodes)
-		plan.Nodes = append(plan.Nodes, NewSetTreeLeaf(source, columns))
-		r.observeRunner(stmt)
-		return setSQLLowered{
-			node: node, columns: columns, firstSource: source,
-			schema: schema, resolved: resolved,
-			sourceStart: source, sourceEnd: source + 1,
-		}, nil
+		return r.addLoweredSource(plan, setSQLSelectSource, leafIndex, stmt, schema, resolved), nil
 
 	case sqlast.SetValuesExpr:
 		if expr.Values == nil || expr.First == nil {
-			return setSQLLowered{}, fmt.Errorf(
-				"query: invalid VALUES set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan,
-			)
+			return setSQLLowered{}, fmt.Errorf("query: invalid VALUES set leaf at byte %d: %w", expr.Pos, ErrSetTreePlan)
 		}
 		valueIndex := len(r.values)
 		r.values = append(r.values, setSQLValues{expr: expr})
@@ -467,47 +437,25 @@ func (r *statementSetSQL) lowerExpr(
 		if err := value.runner.prepare(expr); err != nil {
 			return setSQLLowered{}, err
 		}
-		source := len(r.sourceOrder)
 		schema := value.runner.AppendSchema(nil)
-		resolved := resolveSetSQLValues(
-			expr, r.parameterTypeHints, r.rootArgBase,
-			r.preserveDocumentUnknown,
-		)
-		r.sourceOrder = append(r.sourceOrder, setSQLSource{
-			kind: setSQLValuesSource, index: valueIndex, resolved: resolved,
-		})
-		columns := len(value.runner.Columns())
+		resolved := resolveSetSQLValues(expr, r.parameterTypeHints, r.rootArgBase, r.preserveDocumentUnknown)
+		lowered := r.addLoweredSource(plan, setSQLValuesSource, valueIndex, &value.runner, schema, resolved)
 		for column := range resolved {
 			if !resolved[column].active {
 				continue
 			}
 			target, ok := setSQLRepresentationForColumn(resolved[column])
 			if !ok {
-				position := setSQLValuesConflictPosition(
-					expr, column, r.parameterTypeHints, r.rootArgBase,
-				)
-				return setSQLLowered{}, setSQLCommonTypeError(
-					sqlast.SetUnionDistinct, position,
-					value.runner.schema[column].Type,
-					setSQLValueTypeForKind(resolved[column].kind),
-				)
+				position := setSQLValuesConflictPosition(expr, column, r.parameterTypeHints, r.rootArgBase)
+				return setSQLLowered{}, setSQLCommonTypeError(sqlast.SetUnionDistinct, position, value.runner.schema[column].Type, setSQLValueTypeForKind(resolved[column].kind))
 			}
-			if err := r.applySetSQLTarget(
-				source, source+1, column, target, expr.Pos,
-			); err != nil {
+			if err := r.applySetSQLTarget(lowered.sourceStart, lowered.sourceEnd, column, target, expr.Pos); err != nil {
 				return setSQLLowered{}, err
 			}
 			schema[column].Type = setSQLValueTypeForRepresentation(target)
 			schema[column].Representation = target
 		}
-		node := len(plan.Nodes)
-		plan.Nodes = append(plan.Nodes, NewSetTreeLeaf(source, columns))
-		r.observeRunner(&value.runner)
-		return setSQLLowered{
-			node: node, columns: columns, firstSource: source,
-			schema: schema, resolved: resolved,
-			sourceStart: source, sourceEnd: source + 1,
-		}, nil
+		return lowered, nil
 
 	case sqlast.SetBinaryExpr:
 		left, err := r.lowerExpr(src, expr.Left, plan)
@@ -519,9 +467,7 @@ func (r *statementSetSQL) lowerExpr(
 			return setSQLLowered{}, err
 		}
 		if left.columns != right.columns {
-			return setSQLLowered{}, &SetSQLArityError{
-				Left: left.columns, Right: right.columns, Pos: expr.Pos,
-			}
+			return setSQLLowered{}, &SetSQLArityError{Left: left.columns, Right: right.columns, Pos: expr.Pos}
 		}
 		resolved, err := r.resolveSetSQLBinary(left, right, expr.Operation, expr.Pos)
 		if err != nil {
@@ -535,15 +481,12 @@ func (r *statementSetSQL) lowerExpr(
 		plan.Nodes = append(plan.Nodes, NewSetTreeBinary(operation, left.node, right.node))
 		return setSQLLowered{
 			node: node, columns: left.columns, firstSource: left.firstSource,
-			schema: left.schema, resolved: resolved,
-			sourceStart: left.sourceStart, sourceEnd: right.sourceEnd,
+			schema: left.schema, resolved: resolved, sourceStart: left.sourceStart, sourceEnd: right.sourceEnd,
 		}, nil
 
 	case sqlast.SetGroupExpr:
 		if expr.Child == nil {
-			return setSQLLowered{}, fmt.Errorf(
-				"query: empty SQL set group at byte %d: %w", expr.Pos, ErrSetTreePlan,
-			)
+			return setSQLLowered{}, fmt.Errorf("query: empty SQL set group at byte %d: %w", expr.Pos, ErrSetTreePlan)
 		}
 		if expr.Tail == nil {
 			// Parentheses already determined this child's binary shape in the AST.
@@ -551,15 +494,9 @@ func (r *statementSetSQL) lowerExpr(
 			return r.lowerExpr(src, expr.Child, plan)
 		}
 		group := &statementSetSQL{
-			expression:              expr.Child,
-			tail:                    expr.Tail,
-			rangeBase:               expr.ParamBase,
-			params:                  expr.Params,
-			ctes:                    r.ctes,
-			rootArgBase:             r.rootArgBase,
-			parameterTypeHints:      r.parameterTypeHints,
-			preserveUnknown:         len(expr.Tail.OrderBy) == 0,
-			preserveDocumentUnknown: r.preserveDocumentUnknown,
+			expression: expr.Child, tail: expr.Tail, rangeBase: expr.ParamBase, params: expr.Params,
+			ctes: r.ctes, rootArgBase: r.rootArgBase, parameterTypeHints: r.parameterTypeHints,
+			preserveUnknown: len(expr.Tail.OrderBy) == 0, preserveDocumentUnknown: r.preserveDocumentUnknown,
 		}
 		if err := group.prepare(src); err != nil {
 			group.Release()
@@ -567,53 +504,45 @@ func (r *statementSetSQL) lowerExpr(
 		}
 		groupIndex := len(r.groups)
 		r.groups = append(r.groups, setSQLGroup{expr: expr, runner: group})
-		source := len(r.sourceOrder)
-		schema := group.AppendSchema(nil)
-		resolved := append([]setSQLResolvedColumn(nil), group.resolved...)
-		r.sourceOrder = append(r.sourceOrder, setSQLSource{
-			kind: setSQLGroupSource, index: groupIndex, resolved: resolved,
-		})
 		if err := r.copySetSQLGroupParams(groupIndex, expr.Pos); err != nil {
 			return setSQLLowered{}, err
 		}
-		columns := len(group.Columns())
-		node := len(plan.Nodes)
-		plan.Nodes = append(plan.Nodes, NewSetTreeLeaf(source, columns))
-		r.observeRunner(group)
-		return setSQLLowered{
-			node: node, columns: columns, firstSource: source,
-			schema: schema, resolved: resolved,
-			sourceStart: source, sourceEnd: source + 1,
-		}, nil
+		return r.addLoweredSource(plan, setSQLGroupSource, groupIndex, group, group.AppendSchema(nil), append([]setSQLResolvedColumn(nil), group.resolved...)), nil
 
 	default:
-		return setSQLLowered{}, fmt.Errorf(
-			"query: SQL set node at byte %d has kind %d: %w",
-			expr.Pos, expr.Kind, ErrSetTreePlan,
-		)
+		return setSQLLowered{}, fmt.Errorf("query: SQL set node at byte %d has kind %d: %w", expr.Pos, expr.Kind, ErrSetTreePlan)
 	}
 }
 
-func setSQLOperation(operation sqlast.SetOperation) (SetTreeOperation, error) {
-	switch operation {
-	case sqlast.SetUnionAll:
-		return SetTreeUnionAll, nil
-	case sqlast.SetUnionDistinct:
-		return SetTreeUnionDistinct, nil
-	case sqlast.SetIntersectAll:
-		return SetTreeIntersectAll, nil
-	case sqlast.SetIntersectDistinct:
-		return SetTreeIntersectDistinct, nil
-	case sqlast.SetExceptAll:
-		return SetTreeExceptAll, nil
-	case sqlast.SetExceptDistinct:
-		return SetTreeExceptDistinct, nil
-	default:
-		return 0, fmt.Errorf(
-			"query: SQL set operation %d cannot be lowered: %w",
-			operation, ErrSetTreePlan,
-		)
+type setSQLOpMeta struct {
+	tree       SetTreeOperation
+	explain    string
+	commonType string
+	valid      bool
+}
+
+var setSQLOpTable = [...]setSQLOpMeta{
+	sqlast.SetUnionAll:          {SetTreeUnionAll, "union all", "UNION common type", true},
+	sqlast.SetUnionDistinct:     {SetTreeUnionDistinct, "union distinct", "UNION common type", true},
+	sqlast.SetIntersectAll:      {SetTreeIntersectAll, "intersect all", "INTERSECT common type", true},
+	sqlast.SetIntersectDistinct: {SetTreeIntersectDistinct, "intersect distinct", "INTERSECT common type", true},
+	sqlast.SetExceptAll:         {SetTreeExceptAll, "except all", "EXCEPT common type", true},
+	sqlast.SetExceptDistinct:    {SetTreeExceptDistinct, "except distinct", "EXCEPT common type", true},
+}
+
+func lookupSetSQLOp(op sqlast.SetOperation) (setSQLOpMeta, bool) {
+	if int(op) < 0 || int(op) >= len(setSQLOpTable) {
+		return setSQLOpMeta{}, false
 	}
+	meta := setSQLOpTable[op]
+	return meta, meta.valid
+}
+
+func setSQLOperation(operation sqlast.SetOperation) (SetTreeOperation, error) {
+	if meta, ok := lookupSetSQLOp(operation); ok {
+		return meta.tree, nil
+	}
+	return 0, fmt.Errorf("query: SQL set operation %d cannot be lowered: %w", operation, ErrSetTreePlan)
 }
 
 func (r *statementSetSQL) observeRunner(runner setStatementRunner) {

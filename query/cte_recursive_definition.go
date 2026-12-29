@@ -40,17 +40,10 @@ type statementRecursiveDefinition struct {
 	runtime   RecursiveCTERuntime
 }
 
-func (owner *Statement) validateRecursiveDefinitionColumns(
-	definition *statementCTE,
-	descriptor *RecursiveCTEDescriptor,
-) error {
+func (owner *Statement) validateRecursiveDefinitionColumns(definition *statementCTE, descriptor *RecursiveCTEDescriptor) error {
 	catalog := owner.cteCatalog()
-	if catalog == nil || catalog.find(definition.tree) != definition ||
-		descriptor.name != definition.definition.Name {
-		return fmt.Errorf(
-			"query: recursive definition %q is not owned by the supplied Statement: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
+	if catalog == nil || catalog.find(definition.tree) != definition || descriptor.name != definition.definition.Name {
+		return fmt.Errorf("query: recursive definition %q is not owned by the supplied Statement: %w", descriptor.name, errStatementRecursiveDefinition)
 	}
 	if len(descriptor.columns) != len(definition.names) {
 		return &RecursiveCTEArityError{
@@ -60,32 +53,20 @@ func (owner *Statement) validateRecursiveDefinitionColumns(
 	}
 	for ordinal := range descriptor.columns {
 		if descriptor.columns[ordinal] != definition.names[ordinal] {
-			return fmt.Errorf(
-				"query: recursive definition %q column %d is %q, descriptor has %q: %w",
-				descriptor.name, ordinal, definition.names[ordinal],
-				descriptor.columns[ordinal], errStatementRecursiveDefinition,
-			)
+			return fmt.Errorf("query: recursive definition %q column %d is %q, descriptor has %q: %w",
+				descriptor.name, ordinal, definition.names[ordinal], descriptor.columns[ordinal], errStatementRecursiveDefinition)
 		}
 	}
 	return nil
 }
 
-func publishRecursiveDefinition(
-	definition *statementCTE,
-	descriptor *RecursiveCTEDescriptor,
-	anchor, recursive *RecursiveCTEStatementTerm,
-	anchorStmt, recursiveStmt *Statement,
-	baseTable string,
-	params int,
-) (*statementRecursiveDefinition, error) {
+func publishRecursiveDefinition(definition *statementCTE, descriptor *RecursiveCTEDescriptor, anchor, recursive *RecursiveCTEStatementTerm, anchorStmt, recursiveStmt *Statement, baseTable string, params int) (*statementRecursiveDefinition, error) {
 	prepared := &statementRecursiveDefinition{
-		definition: definition,
-		descriptor: descriptor,
-		anchor:     anchor, recursive: recursive,
+		definition: definition, descriptor: descriptor,
+		anchor: anchor, recursive: recursive,
 		anchorStmt: anchorStmt, recursiveStmt: recursiveStmt,
-		baseTable: strings.Clone(baseTable),
-		params:    params, references: definition.references,
-		arguments: make([]any, params),
+		baseTable: strings.Clone(baseTable), params: params,
+		references: definition.references, arguments: make([]any, params),
 	}
 	needsRelower := definition.needsFusedRelower()
 	definition.recursiveDefinition = prepared
@@ -101,17 +82,9 @@ func publishRecursiveDefinition(
 // installRecursiveDefinition is the hook a future WITH RECURSIVE
 // lowerer calls after it has prepared the owning Statement and separately
 // prepared both physical terms. It does not parse or mutate SQL AST metadata.
-func (owner *Statement) installRecursiveDefinition(
-	definition *statementCTE,
-	descriptor *RecursiveCTEDescriptor,
-	baseTable string,
-) (*statementRecursiveDefinition, error) {
-	if owner == nil || definition == nil || descriptor == nil ||
-		definition.definition == nil || definition.recursiveDefinition != nil {
-		return nil, fmt.Errorf(
-			"query: recursive definition installation has nil or duplicate state: %w",
-			errStatementRecursiveDefinition,
-		)
+func (owner *Statement) installRecursiveDefinition(definition *statementCTE, descriptor *RecursiveCTEDescriptor, baseTable string) (*statementRecursiveDefinition, error) {
+	if owner == nil || definition == nil || descriptor == nil || definition.definition == nil || definition.recursiveDefinition != nil {
+		return nil, fmt.Errorf("query: recursive definition installation has nil or duplicate state: %w", errStatementRecursiveDefinition)
 	}
 	if err := owner.validateRecursiveDefinitionColumns(definition, descriptor); err != nil {
 		return nil, err
@@ -122,71 +95,44 @@ func (owner *Statement) installRecursiveDefinition(
 		anchor == recursive || anchor.statement == nil || recursive.statement == nil ||
 		anchor.statement == recursive.statement || anchor.statement == owner ||
 		recursive.statement == owner || anchor.target != nil || recursive.target == nil {
-		return nil, fmt.Errorf(
-			"query: recursive definition %q requires distinct prepared anchor and recursive Statements: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
+		return nil, fmt.Errorf("query: recursive definition %q requires distinct prepared anchor and recursive Statements: %w", descriptor.name, errStatementRecursiveDefinition)
 	}
 	params := owner.NumParams()
-	if !anchor.rangeFits(params) ||
-		!recursive.rangeFits(params) ||
-		anchor.rangesOverlap(recursive) {
-		return nil, fmt.Errorf(
-			"query: recursive definition %q has invalid or overlapping term placeholder ranges inside %d owning parameters: %w",
-			descriptor.name, params, errStatementRecursiveDefinition,
-		)
+	if !anchor.rangeFits(params) || !recursive.rangeFits(params) || anchor.rangesOverlap(recursive) {
+		return nil, fmt.Errorf("query: recursive definition %q has invalid or overlapping term placeholder ranges inside %d owning parameters: %w", descriptor.name, params, errStatementRecursiveDefinition)
 	}
 	if baseTable == "" {
 		baseTable = anchor.statement.Table()
 	}
 	if baseTable == "" {
-		return nil, fmt.Errorf(
-			"query: recursive definition %q has no base table: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
+		return nil, fmt.Errorf("query: recursive definition %q has no base table: %w", descriptor.name, errStatementRecursiveDefinition)
 	}
 	return publishRecursiveDefinition(definition, descriptor, anchor, recursive, anchor.statement, recursive.statement, baseTable, params)
 }
 
 func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
-	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 ||
-		term.paramBase > bound {
+	if term == nil || term.statement == nil || term.paramBase < 0 || bound < 0 || term.paramBase > bound {
 		return false
 	}
 	return term.statement.NumParams() <= bound-term.paramBase
 }
 
-func (left *RecursiveCTEStatementTerm) rangesOverlap(
-	right *RecursiveCTEStatementTerm,
-) bool {
+func (left *RecursiveCTEStatementTerm) rangesOverlap(right *RecursiveCTEStatementTerm) bool {
 	leftParams, rightParams := left.statement.NumParams(), right.statement.NumParams()
 	if leftParams == 0 || rightParams == 0 {
 		return false
 	}
-	leftEnd := left.paramBase + leftParams
-	rightEnd := right.paramBase + rightParams
-	return left.paramBase < rightEnd && right.paramBase < leftEnd
+	return left.paramBase < right.paramBase+rightParams && right.paramBase < left.paramBase+leftParams
 }
 
-func (d *statementRecursiveDefinition) materializeInto(
-	parent *Exec,
-	source Source,
-	consumer *Statement,
-	frame *statementFrame,
-	destination *relationSpool,
-	resource string,
-) (charge int64, err error) {
+func (d *statementRecursiveDefinition) materializeInto(parent *Exec, source Source, consumer *Statement, frame *statementFrame, destination *relationSpool, resource string) (charge int64, err error) {
 	if d == nil || d.definition == nil || d.descriptor == nil ||
-		d.definition.recursiveDefinition != d ||
-		d.definition.references != d.references || parent == nil || consumer == nil ||
-		frame == nil || destination == nil || len(frame.args) != d.params {
+		d.definition.recursiveDefinition != d || d.definition.references != d.references ||
+		parent == nil || consumer == nil || frame == nil || destination == nil || len(frame.args) != d.params {
 		if destination != nil {
 			destination.reset()
 		}
-		return 0, fmt.Errorf(
-			"query: recursive definition execution does not match its owning frame: %w",
-			errStatementRecursiveDefinition,
-		)
+		return 0, fmt.Errorf("query: recursive definition execution does not match its owning frame: %w", errStatementRecursiveDefinition)
 	}
 	if !d.active.CompareAndSwap(false, true) {
 		destination.reset()
@@ -197,14 +143,9 @@ func (d *statementRecursiveDefinition) materializeInto(
 		destination.reset()
 		return 0, err
 	}
-	var base Source
-	if d.baseTable == "" {
-		base = source
-	} else {
-		base, err = source.subquerySource(
-			consumer.Table(), d.baseTable,
-		)
-		if err != nil {
+	base := source
+	if d.baseTable != "" {
+		if base, err = source.subquerySource(consumer.Table(), d.baseTable); err != nil {
 			destination.reset()
 			return 0, err
 		}
@@ -214,10 +155,7 @@ func (d *statementRecursiveDefinition) materializeInto(
 	if d.runtime.frame != nil {
 		if d.runtime.frame != &d.execution {
 			destination.reset()
-			return 0, fmt.Errorf(
-				"query: recursive definition %q retained a foreign execution frame: %w",
-				d.descriptor.name, errStatementRecursiveDefinition,
-			)
+			return 0, fmt.Errorf("query: recursive definition %q retained a foreign execution frame: %w", d.descriptor.name, errStatementRecursiveDefinition)
 		}
 		d.runtime.releaseExecution(&d.execution)
 	}
@@ -229,11 +167,7 @@ func (d *statementRecursiveDefinition) materializeInto(
 	remaining := frame.intermediate.remaining()
 	if remaining == 0 {
 		destination.reset()
-		return 0, &IntermediateBudgetError{
-			Resource: "recursive CTE execution",
-			Bytes:    saturatedBytes(frame.intermediate.used, 1),
-			Limit:    frame.intermediate.limit,
-		}
+		return 0, &IntermediateBudgetError{Resource: "recursive CTE execution", Bytes: saturatedBytes(frame.intermediate.used, 1), Limit: frame.intermediate.limit}
 	}
 	childOptions := parent.Options
 	childOptions.IntermediateBytes = remaining
@@ -248,26 +182,17 @@ func (d *statementRecursiveDefinition) materializeInto(
 		d.execution.args = nil
 		clear(d.arguments)
 	}()
-	result, err := d.runtime.executeStatementTerms(
-		d.descriptor, base, &d.execution, childOptions,
-	)
+	result, err := d.runtime.executeStatementTerms(d.descriptor, base, &d.execution, childOptions)
 	if err != nil {
 		destination.reset()
-		return 0, rebaseRecursiveDefinitionBudgetError(
-			err, frame.intermediate.used, frame.intermediate.limit,
-		)
+		return 0, rebaseRecursiveDefinitionBudgetError(err, frame.intermediate.used, frame.intermediate.limit)
 	}
 	if result.relation == nil || len(result.names) != len(d.descriptor.columns) {
 		destination.reset()
-		return 0, fmt.Errorf(
-			"query: recursive definition %q produced no publishable snapshot: %w",
-			d.descriptor.name, errStatementRecursiveDefinition,
-		)
+		return 0, fmt.Errorf("query: recursive definition %q produced no publishable snapshot: %w", d.descriptor.name, errStatementRecursiveDefinition)
 	}
 	liveExecutionBytes := d.execution.intermediate.used
-	if err := frame.intermediate.reserve(
-		"recursive CTE execution", liveExecutionBytes,
-	); err != nil {
+	if err := frame.intermediate.reserve("recursive CTE execution", liveExecutionBytes); err != nil {
 		destination.reset()
 		return 0, err
 	}
@@ -275,26 +200,14 @@ func (d *statementRecursiveDefinition) materializeInto(
 	return destination.materializeRecursiveDefinitionResult(result.relation, frame, parent.Options.Cancel, resource)
 }
 
-func rebaseRecursiveDefinitionBudgetError(
-	err error,
-	outerBytes int64,
-	outerLimit int64,
-) error {
+func rebaseRecursiveDefinitionBudgetError(err error, outerBytes, outerLimit int64) error {
 	var recursive *RecursiveCTEIntermediateError
 	if errors.As(err, &recursive) {
-		return &RecursiveCTEIntermediateError{
-			Name:  recursive.Name,
-			Bytes: saturatedBytes(outerBytes, recursive.Bytes),
-			Limit: outerLimit,
-		}
+		return &RecursiveCTEIntermediateError{Name: recursive.Name, Bytes: saturatedBytes(outerBytes, recursive.Bytes), Limit: outerLimit}
 	}
 	var intermediate *IntermediateBudgetError
 	if errors.As(err, &intermediate) {
-		return &IntermediateBudgetError{
-			Resource: intermediate.Resource,
-			Bytes:    saturatedBytes(outerBytes, intermediate.Bytes),
-			Limit:    outerLimit,
-		}
+		return &IntermediateBudgetError{Resource: intermediate.Resource, Bytes: saturatedBytes(outerBytes, intermediate.Bytes), Limit: outerLimit}
 	}
 	return err
 }
@@ -303,36 +216,22 @@ func rebaseRecursiveDefinitionBudgetError(
 // ordinary CTE spool. Full ownership is required even for shared definitions:
 // reference-local evaluation may immediately reuse the same runtime, and no
 // reference may borrow bytes that the next evaluation can overwrite.
-func (destination *relationSpool) materializeRecursiveDefinitionResult(
-	source *relationSpool,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	resource string,
-) (charge int64, err error) {
-	if destination == nil || source == nil || destination == source ||
-		source.rows < 0 || frame == nil {
-		return 0, fmt.Errorf(
-			"query: recursive definition has an invalid result relation: %w",
-			errStatementRecursiveDefinition,
-		)
+func (destination *relationSpool) materializeRecursiveDefinitionResult(source *relationSpool, frame *statementFrame, cancel *CancelFlag, resource string) (charge int64, err error) {
+	if destination == nil || source == nil || destination == source || source.rows < 0 || frame == nil {
+		return 0, fmt.Errorf("query: recursive definition has an invalid result relation: %w", errStatementRecursiveDefinition)
 	}
 	destination.reset()
 	rows, columns := source.rows, len(source.columns)
 	payload := int64(0)
 	for column := 0; column < columns; column++ {
 		if len(source.columns[column].cells) != rows {
-			return 0, &RecursiveCTEArityError{
-				Name: "", Term: "published column", Expected: rows,
-				Actual: len(source.columns[column].cells),
-			}
+			return 0, &RecursiveCTEArityError{Term: "published column", Expected: rows, Actual: len(source.columns[column].cells)}
 		}
 		for row := 0; row < rows; row++ {
 			if err := cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
-			if err := addSpoolCellPayload(
-				&payload, cellFromScalar(source.scalarAt(column, row)), cancel, ErrRecursiveSize,
-			); err != nil {
+			if err := addSpoolCellPayload(&payload, cellFromScalar(source.scalarAt(column, row)), cancel, ErrRecursiveSize); err != nil {
 				return 0, err
 			}
 		}
@@ -353,10 +252,7 @@ func (destination *relationSpool) materializeRecursiveDefinitionResult(
 			if err = cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
-			destination.columns[column].cells[row], err = destination.ownCell(
-				cellFromScalar(source.scalarAt(column, row)), cancel,
-			)
-			if err != nil {
+			if destination.columns[column].cells[row], err = destination.ownCell(cellFromScalar(source.scalarAt(column, row)), cancel); err != nil {
 				return 0, err
 			}
 		}

@@ -231,27 +231,14 @@ func (s *relationSpool) release() {
 // charging the statement-wide intermediate account incrementally before growing
 // storage. Any error leaves the spool logically empty (and drops newly grown
 // storage if the spool was empty on entry) and releases the complete reservation.
-func (s *relationSpool) materialize(
-	cursor Cursor,
-	columns int,
-	frame *statementFrame,
-	cancel *CancelFlag,
-	resource string,
-) (int64, error) {
+func (s *relationSpool) materialize(cursor Cursor, columns int, frame *statementFrame, cancel *CancelFlag, resource string) (int64, error) {
 	wasEmpty := cap(s.columns) == 0 && s.dataCap == 0
 	s.reset()
 	if columns < 0 {
-		return 0, &IntermediateBudgetError{
-			Resource: resource,
-			Bytes:    math.MaxInt64,
-			Limit:    frame.intermediate.limit,
-		}
+		return 0, &IntermediateBudgetError{Resource: resource, Bytes: math.MaxInt64, Limit: frame.intermediate.limit}
 	}
 	var charge int64
-
-	columnHeaders := saturatedProduct(
-		int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()),
-	)
+	columnHeaders := saturatedProduct(int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()))
 	if err := frame.reserveSpoolBytes(resource, &charge, columnHeaders); err != nil {
 		return s.abortMaterialize(wasEmpty, frame, charge, err)
 	}
@@ -262,10 +249,7 @@ func (s *relationSpool) materialize(
 	// succeeds, and after recording wasEmpty so any later budget failure
 	// returns pooled storage and leaves an initially empty spool zeroed.
 	s.acquirePooled()
-
-	rowCellBytes := saturatedProduct(
-		int64(columns), joinSpoolCellBytes,
-	)
+	rowCellBytes := saturatedProduct(int64(columns), joinSpoolCellBytes)
 	if cap(s.columns) < columns {
 		s.columns = make([]spoolColumn, columns)
 	} else {
@@ -273,22 +257,16 @@ func (s *relationSpool) materialize(
 	}
 
 	rowHint := 0
-	if cursor.res != nil && cursor.res.RowCount > cursor.row &&
-		(cursor.st == nil || !cursor.st.having.active) {
+	if cursor.res != nil && cursor.res.RowCount > cursor.row && (cursor.st == nil || !cursor.st.having.active) {
 		rowHint = cursor.res.RowCount - cursor.row
 		if cursor.skip > 0 {
-			if cursor.skip >= rowHint {
-				rowHint = 0
-			} else {
-				rowHint -= cursor.skip
-			}
+			rowHint = max(rowHint-cursor.skip, 0)
 		}
 		if cursor.left >= 0 && cursor.left < rowHint {
 			rowHint = cursor.left
 		}
 		if frame.intermediate.limit >= 0 && rowCellBytes > 0 {
-			maxRows := frame.intermediate.remaining() / rowCellBytes
-			if int64(rowHint) > maxRows {
+			if maxRows := frame.intermediate.remaining() / rowCellBytes; int64(rowHint) > maxRows {
 				rowHint = int(maxRows)
 			}
 		}
@@ -311,23 +289,17 @@ func (s *relationSpool) materialize(
 				dataHint = cursor.res.resultBytesUsed
 			}
 		} else {
-			dataHint = saturatedProduct(
-				int64(rowHint), saturatedProduct(int64(columns), 16),
-			)
+			dataHint = saturatedProduct(int64(rowHint), saturatedProduct(int64(columns), 16))
 		}
 		if frame.intermediate.limit >= 0 {
 			rowHintBytes := saturatedProduct(int64(rowHint), rowCellBytes)
-			rem := frame.intermediate.remaining()
-			if rowHintBytes >= rem {
+			if rem := frame.intermediate.remaining(); rowHintBytes >= rem {
 				dataHint = 0
 			} else if dataHint > rem-rowHintBytes {
 				dataHint = rem - rowHintBytes
 			}
 		}
-		if dataHint > int64(math.MaxInt) {
-			dataHint = int64(math.MaxInt)
-		}
-		if dataHint > 0 {
+		if dataHint = min(dataHint, int64(math.MaxInt)); dataHint > 0 {
 			s.reserveInitialSlab(int(dataHint))
 		}
 	}
@@ -344,10 +316,7 @@ func (s *relationSpool) materialize(
 			return charge, nil
 		}
 		if rows == math.MaxInt {
-			return s.abortMaterialize(
-				wasEmpty, frame, charge,
-				fmt.Errorf("query: relation spool row count overflows int"),
-			)
+			return s.abortMaterialize(wasEmpty, frame, charge, fmt.Errorf("query: relation spool row count overflows int"))
 		}
 		if err := frame.reserveSpoolBytes(resource, &charge, rowCellBytes); err != nil {
 			return s.abortMaterialize(wasEmpty, frame, charge, err)
@@ -356,9 +325,7 @@ func (s *relationSpool) materialize(
 			if err := cancel.checkpoint(column); err != nil {
 				return s.abortMaterialize(wasEmpty, frame, charge, err)
 			}
-			owned, err := s.ownCellGrow(
-				cursor.Cell(column), cancel, frame, resource, &charge,
-			)
+			owned, err := s.ownCellGrow(cursor.Cell(column), cancel, frame, resource, &charge)
 			if err != nil {
 				return s.abortMaterialize(wasEmpty, frame, charge, err)
 			}
@@ -368,12 +335,7 @@ func (s *relationSpool) materialize(
 	}
 }
 
-func (s *relationSpool) abortMaterialize(
-	wasEmpty bool,
-	frame *statementFrame,
-	charge int64,
-	err error,
-) (int64, error) {
+func (s *relationSpool) abortMaterialize(wasEmpty bool, frame *statementFrame, charge int64, err error) (int64, error) {
 	if wasEmpty {
 		s.release()
 	} else {
@@ -383,28 +345,16 @@ func (s *relationSpool) abortMaterialize(
 	return 0, err
 }
 
-func (frame *statementFrame) reserveSpoolBytes(
-	resource string,
-	charge *int64,
-	additional int64,
-) error {
+func (frame *statementFrame) reserveSpoolBytes(resource string, charge *int64, additional int64) error {
 	if additional < 0 {
-		return &IntermediateBudgetError{
-			Resource: resource,
-			Bytes:    math.MaxInt64,
-			Limit:    frame.intermediate.limit,
-		}
+		return &IntermediateBudgetError{Resource: resource, Bytes: math.MaxInt64, Limit: frame.intermediate.limit}
 	}
 	if additional == 0 {
 		return nil
 	}
 	next := saturatedBytes(*charge, additional)
 	if next == math.MaxInt64 {
-		return &IntermediateBudgetError{
-			Resource: resource,
-			Bytes:    math.MaxInt64,
-			Limit:    frame.intermediate.limit,
-		}
+		return &IntermediateBudgetError{Resource: resource, Bytes: math.MaxInt64, Limit: frame.intermediate.limit}
 	}
 	if err := frame.intermediate.reserve(resource, next-*charge); err != nil {
 		return err
@@ -413,11 +363,7 @@ func (frame *statementFrame) reserveSpoolBytes(
 	return nil
 }
 
-func (frame *statementFrame) reserveSpoolPayload(
-	resource string,
-	charge *int64,
-	currentLen, additional int,
-) error {
+func (frame *statementFrame) reserveSpoolPayload(resource string, charge *int64, currentLen, additional int) error {
 	if additional < 0 || int64(currentLen) > int64(math.MaxInt)-int64(additional) {
 		return fmt.Errorf("query: relation spool payload exceeds address space")
 	}
@@ -429,10 +375,7 @@ func relationCellOwnedBytes(cell Cell) int {
 	return bytes
 }
 
-func relationCellOwnedBytesCancelable(
-	cell Cell,
-	cancel *CancelFlag,
-) (int, error) {
+func relationCellOwnedBytesCancelable(cell Cell, cancel *CancelFlag) (int, error) {
 	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
 		return 0, nil
 	}
@@ -441,45 +384,37 @@ func relationCellOwnedBytesCancelable(
 		case TypeNumber:
 			return encodedCellJSONBytes(cell), cancel.err()
 		case TypeString:
-			encoded, escaped, err := relationEncodedStringBytesCancelable(
-				cell.text, cancel,
-			)
+			encoded, escaped, err := relationEncodedStringBytesCancelable(cell.text, cancel)
 			if err != nil {
 				return 0, err
 			}
-			if encoded == math.MaxInt {
+			if encoded == math.MaxInt || (escaped && len(cell.text) > math.MaxInt-encoded) {
 				return math.MaxInt, nil
 			}
 			if escaped {
-				if len(cell.text) > math.MaxInt-encoded {
-					return math.MaxInt, nil
-				}
 				encoded += len(cell.text)
 			}
 			return encoded, nil
 		}
 		return 0, cancel.err()
 	}
-	bytes := len(cell.raw)
+	n := len(cell.raw)
 	if cell.kind == TypeString {
 		escaped, err := relationJSONStringEscapedCancelable(cell.raw, cancel)
 		if err != nil {
 			return 0, err
 		}
 		if escaped {
-			if len(cell.text) > math.MaxInt-bytes {
+			if len(cell.text) > math.MaxInt-n {
 				return math.MaxInt, nil
 			}
-			bytes += len(cell.text)
+			n += len(cell.text)
 		}
 	}
-	return bytes, cancel.err()
+	return n, cancel.err()
 }
 
-func relationJSONStringEscapedCancelable(
-	raw []byte,
-	cancel *CancelFlag,
-) (bool, error) {
+func relationJSONStringEscapedCancelable(raw []byte, cancel *CancelFlag) (bool, error) {
 	if cancel == nil {
 		return bytes.IndexByte(raw, '\\') >= 0, nil
 	}
@@ -497,10 +432,7 @@ func relationJSONStringEscapedCancelable(
 // relationEncodedStringBytesCancelable returns the exact minimal JSON encoding
 // width of text and whether that encoding cannot lend its quoted interior as
 // decoded text. It is the allocation-free sizing half of appendJSONString.
-func relationEncodedStringBytesCancelable(
-	text string,
-	cancel *CancelFlag,
-) (bytes int, escaped bool, err error) {
+func relationEncodedStringBytesCancelable(text string, cancel *CancelFlag) (bytes int, escaped bool, err error) {
 	bytes = 2 // quotes
 	for i := 0; i < len(text); i++ {
 		if err := cancel.checkpoint(i); err != nil {
@@ -529,11 +461,8 @@ func relationSpoolRetainedBytes(rows, columns int, payload int64) int64 {
 	if rows < 0 || columns < 0 || payload < 0 {
 		return math.MaxInt64
 	}
-	columnHeaders := saturatedProduct(
-		int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()),
-	)
-	cells := saturatedProduct(int64(rows), int64(columns))
-	cellBytes := saturatedProduct(cells, joinSpoolCellBytes)
+	columnHeaders := saturatedProduct(int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()))
+	cellBytes := saturatedProduct(saturatedProduct(int64(rows), int64(columns)), joinSpoolCellBytes)
 	return saturatedBytes(saturatedBytes(columnHeaders, cellBytes), payload)
 }
 

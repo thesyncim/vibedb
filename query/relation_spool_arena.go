@@ -29,6 +29,15 @@ func (s *relationSpool) reserveInitialSlab(hint int) {
 	}
 }
 
+func (s *relationSpool) bumpSlab(idx, need int) (slabID, off uint32, dst []byte) {
+	slab := s.slabs[idx]
+	start := len(slab)
+	end := start + need
+	s.slabs[idx] = slab[:end]
+	s.dataLen += need
+	return uint32(idx), uint32(start), slab[start:end:end]
+}
+
 func (s *relationSpool) allocGrowSpan(need int, frame *statementFrame) (slabID, off uint32, dst []byte) {
 	return s.allocGrowHintSpan(need, 0, frame.remaining())
 }
@@ -40,15 +49,8 @@ func (s *relationSpool) allocGrowHintSpan(need, initialHint int, maxBudgetExtra 
 	if need > relationSpoolMaxSlabBytes {
 		return s.allocLargeSlabSpan(need)
 	}
-	if s.activeSlab < len(s.slabs) {
-		slab := s.slabs[s.activeSlab]
-		if cap(slab)-len(slab) >= need {
-			start := len(slab)
-			end := start + need
-			s.slabs[s.activeSlab] = slab[:end]
-			s.dataLen += need
-			return uint32(s.activeSlab), uint32(start), slab[start:end:end]
-		}
+	if s.activeSlab < len(s.slabs) && cap(s.slabs[s.activeSlab])-len(s.slabs[s.activeSlab]) >= need {
+		return s.bumpSlab(s.activeSlab, need)
 	}
 	return s.allocGrowSlowSpan(need, initialHint, maxBudgetExtra)
 }
@@ -86,12 +88,7 @@ func (s *relationSpool) allocGrowSlowSpan(need, initialHint int, maxBudgetExtra 
 				s.slabs[target], s.slabs[next] = s.slabs[next], s.slabs[target]
 			}
 			s.activeSlab = target
-			slab = s.slabs[target]
-			start := len(slab)
-			end := start + need
-			s.slabs[target] = slab[:end]
-			s.dataLen += need
-			return uint32(target), uint32(start), slab[start:end:end]
+			return s.bumpSlab(target, need)
 		}
 	}
 
@@ -412,24 +409,12 @@ func encodeJSONStringInto(dst []byte, text string, escaped bool, cancel *CancelF
 	return err
 }
 
-func (s *relationSpool) appendOwnedBytesGrow(
-	src []byte,
-	cancel *CancelFlag,
-	frame *statementFrame,
-	resource string,
-	charge *int64,
-) ([]byte, error) {
+func (s *relationSpool) appendOwnedBytesGrow(src []byte, cancel *CancelFlag, frame *statementFrame, resource string, charge *int64) ([]byte, error) {
 	_, _, dst, err := s.appendOwnedBytesGrowSpan(src, cancel, frame, resource, charge)
 	return dst, err
 }
 
-func (s *relationSpool) appendOwnedBytesGrowSpan(
-	src []byte,
-	cancel *CancelFlag,
-	frame *statementFrame,
-	resource string,
-	charge *int64,
-) (slabID, off uint32, dst []byte, err error) {
+func (s *relationSpool) appendOwnedBytesGrowSpan(src []byte, cancel *CancelFlag, frame *statementFrame, resource string, charge *int64) (slabID, off uint32, dst []byte, err error) {
 	if err = frame.reserveSpoolPayload(resource, charge, s.dataLen, len(src)); err != nil {
 		return spoolSlabNone, 0, nil, err
 	}
@@ -452,19 +437,11 @@ func encodeJSONStringSinglePass(dst []byte, text string) (int, bool) {
 	return n, esc
 }
 
-func (s *relationSpool) appendJSONStringGrowSpan(
-	text string,
-	cancel *CancelFlag,
-	frame *statementFrame,
-	resource string,
-	charge *int64,
-) (slabID, off uint32, raw []byte, escaped bool, err error) {
-	if cancel == nil && len(text) <= (relationSpoolMaxSlabBytes-2)/6 &&
-		s.activeSlab < len(s.slabs) {
+func (s *relationSpool) appendJSONStringGrowSpan(text string, cancel *CancelFlag, frame *statementFrame, resource string, charge *int64) (slabID, off uint32, raw []byte, escaped bool, err error) {
+	if cancel == nil && len(text) <= (relationSpoolMaxSlabBytes-2)/6 && s.activeSlab < len(s.slabs) {
 		worst := len(text)*6 + 2
 		slab := s.slabs[s.activeSlab]
-		if cap(slab)-len(slab) >= worst &&
-			(frame == nil || frame.intermediate.limit < 0 || int64(worst) <= frame.intermediate.remaining()) {
+		if cap(slab)-len(slab) >= worst && (frame == nil || frame.intermediate.limit < 0 || int64(worst) <= frame.intermediate.remaining()) {
 			start := len(slab)
 			written, esc := encodeJSONStringSinglePass(slab[start:start+worst], text)
 			if err := frame.reserveSpoolPayload(resource, charge, s.dataLen, written); err != nil {
@@ -495,18 +472,13 @@ func (s *relationSpool) appendJSONStringGrowSpan(
 
 func (s *relationSpool) ownCell(cell Cell, cancel *CancelFlag) (spoolCell, error) {
 	return s.ownCellWith(cell, cancel,
-		func(src []byte) (uint32, uint32, []byte, error) {
-			return s.appendOwnedBytesSpan(src, cancel)
-		},
+		func(src []byte) (uint32, uint32, []byte, error) { return s.appendOwnedBytesSpan(src, cancel) },
 		s.allocPlannedSpan,
-		func(text string) (uint32, uint32, []byte, bool, error) {
-			return s.appendJSONStringSpan(text, cancel)
-		})
+		func(text string) (uint32, uint32, []byte, bool, error) { return s.appendJSONStringSpan(text, cancel) })
 }
 
 func (s *relationSpool) ensureData(additional int) error {
-	if additional < 0 || s.dataLen > s.plannedData ||
-		additional > s.plannedData-s.dataLen {
+	if additional < 0 || s.dataLen > s.plannedData || additional > s.plannedData-s.dataLen {
 		return s.sizingError(additional)
 	}
 	if additional > 0 && (len(s.slabs) == 0 || additional > cap(s.slabs[0])-len(s.slabs[0])) {
@@ -522,20 +494,13 @@ func (s *relationSpool) allocPlannedSpan(need int) (slabID, off uint32, dst []by
 	if need == 0 {
 		return spoolSlabNone, 0, nil, nil
 	}
-	slab := s.slabs[0]
-	start := len(slab)
-	end := start + need
-	s.slabs[0] = slab[:end]
-	s.dataLen += need
-	return 0, uint32(start), slab[start:end:end], nil
+	slabID, off, dst = s.bumpSlab(0, need)
+	return slabID, off, dst, nil
 }
 
 func (s *relationSpool) sizingError(additional int) error {
-	return fmt.Errorf(
-		"%w: planned=%d used=%d additional=%d capacity=%d",
-		errRelationSpoolSizing, s.plannedData, s.dataLen, additional,
-		s.dataCap,
-	)
+	return fmt.Errorf("%w: planned=%d used=%d additional=%d capacity=%d",
+		errRelationSpoolSizing, s.plannedData, s.dataLen, additional, s.dataCap)
 }
 
 func (s *relationSpool) appendOwnedBytes(src []byte, cancel *CancelFlag) ([]byte, error) {

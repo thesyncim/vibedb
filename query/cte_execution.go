@@ -17,12 +17,7 @@ func (d *statementCTE) boundArgs(frame *statementFrame) ([]any, error) {
 	return frame.args[d.argBase : d.argBase+n], nil
 }
 
-func (s *Statement) runRelations(
-	parent *Exec,
-	src Source,
-	args []any,
-	frame *statementFrame,
-) (Source, error) {
+func (s *Statement) runRelations(parent *Exec, src Source, args []any, frame *statementFrame) (Source, error) {
 	if join := s.relationJoin(); join != nil {
 		return join.run(s, parent, src, args, frame)
 	}
@@ -32,11 +27,7 @@ func (s *Statement) runRelations(
 	return s.runDerived(parent, src, args, frame)
 }
 
-func (s *Statement) runCTE(
-	parent *Exec,
-	src Source,
-	frame *statementFrame,
-) (Source, error) {
+func (s *Statement) runCTE(parent *Exec, src Source, frame *statementFrame) (Source, error) {
 	ref := s.cteReference()
 	if ref == nil {
 		return src, nil
@@ -52,9 +43,7 @@ func (s *Statement) runCTE(
 	}
 	ref.spool.reset()
 	ref.activeBytes = 0
-	charge, err := ref.def.materializeInto(
-		parent, src, s, frame, &ref.spool, "CTE reference-local spool",
-	)
+	charge, err := ref.def.materializeInto(parent, src, s, frame, &ref.spool, "CTE reference-local spool")
 	if err != nil {
 		return Source{}, err
 	}
@@ -62,12 +51,7 @@ func (s *Statement) runCTE(
 	return ref.spool.source(), nil
 }
 
-func (d *statementCTE) ensureMaterialized(
-	parent *Exec,
-	src Source,
-	consumer *Statement,
-	frame *statementFrame,
-) error {
+func (d *statementCTE) ensureMaterialized(parent *Exec, src Source, consumer *Statement, frame *statementFrame) error {
 	if d.state == cteReady {
 		return nil
 	}
@@ -78,9 +62,7 @@ func (d *statementCTE) ensureMaterialized(
 	d.spool.reset()
 	d.activeBytes = 0
 	d.activeFrame = nil
-	charge, err := d.materializeInto(
-		parent, src, consumer, frame, &d.spool, "materialized CTE spool",
-	)
+	charge, err := d.materializeInto(parent, src, consumer, frame, &d.spool, "materialized CTE spool")
 	if err != nil {
 		d.state = cteIdle
 		d.activeFrame = nil
@@ -92,25 +74,14 @@ func (d *statementCTE) ensureMaterialized(
 	return nil
 }
 
-func (d *statementCTE) materializeInto(
-	parent *Exec,
-	src Source,
-	consumer *Statement,
-	frame *statementFrame,
-	spool *relationSpool,
-	resource string,
-) (int64, error) {
+func (d *statementCTE) materializeInto(parent *Exec, src Source, consumer *Statement, frame *statementFrame, spool *relationSpool, resource string) (int64, error) {
 	if d != nil && d.recursiveBinding != nil {
 		d.runEvaluations++
-		return d.recursiveBinding.materializeInto(
-			spool, frame, parent.Options.Cancel, resource,
-		)
+		return d.recursiveBinding.materializeInto(spool, frame, parent.Options.Cancel, resource)
 	}
 	if d != nil && d.recursiveDefinition != nil {
 		d.runEvaluations++
-		return d.recursiveDefinition.materializeInto(
-			parent, src, consumer, frame, spool, resource,
-		)
+		return d.recursiveDefinition.materializeInto(parent, src, consumer, frame, spool, resource)
 	}
 	args, err := d.boundArgs(frame)
 	if err != nil {
@@ -118,18 +89,13 @@ func (d *statementCTE) materializeInto(
 	}
 	nestedSource := src
 	if !d.stmt.resolvesOwnSetSources() {
-		nestedSource, err = src.subquerySource(
-			consumer.Table(), d.stmt.Table(),
-		)
-		if err != nil {
+		if nestedSource, err = src.subquerySource(consumer.Table(), d.stmt.Table()); err != nil {
 			return 0, err
 		}
 	}
 	d.exec.Options = parent.Options
 	d.runEvaluations++
-	cursor, err := d.stmt.runIntoFrame(
-		&d.exec, nestedSource, args, frame, "CTE query result",
-	)
+	cursor, err := d.stmt.runIntoFrame(&d.exec, nestedSource, args, frame, "CTE query result")
 	if err != nil {
 		d.cleanupChild(frame)
 		return 0, err
@@ -139,9 +105,7 @@ func (d *statementCTE) materializeInto(
 		d.cleanupChild(frame)
 		return 0, err
 	}
-	charge, materializeErr := spool.materialize(
-		cursor, len(d.names), frame, parent.Options.Cancel, resource,
-	)
+	charge, materializeErr := spool.materialize(cursor, len(d.names), frame, parent.Options.Cancel, resource)
 	frame.intermediate.release(resultBytes)
 	d.cleanupChild(frame)
 	if materializeErr != nil {
@@ -158,21 +122,44 @@ func (d *statementCTE) cleanupChild(frame *statementFrame) {
 	d.stmt.releaseRelations(frame)
 }
 
-func (s *Statement) releaseRelations(frame *statementFrame) {
+func (s *Statement) resetRelations(frame *statementFrame, discard bool) {
 	if s.distinctOn != nil {
-		s.distinctOn.input.releaseRelations(frame)
+		s.distinctOn.input.resetRelations(frame, discard)
 	}
 	if s.extAgg != nil {
-		s.extAgg.input.releaseRelations(frame)
+		s.extAgg.input.resetRelations(frame, discard)
 	}
 	if window := s.window(); window != nil {
-		window.releaseExecution(frame)
+		if discard {
+			window.discardExecution()
+		} else {
+			window.releaseExecution(frame)
+		}
 	}
 	if join := s.relationJoin(); join != nil {
-		join.releaseExecution(frame)
+		if discard {
+			join.discardExecution()
+		} else {
+			join.releaseExecution(frame)
+		}
 	}
 	if scalar := s.scalarStatement(); scalar != nil {
-		scalar.releaseSubqueryRelations(frame)
+		if discard {
+			scalar.discardSubqueryRelations()
+		} else {
+			scalar.releaseSubqueryRelations(frame)
+		}
+	}
+	if discard {
+		s.discardDerived()
+		if ref := s.cteReference(); ref != nil {
+			ref.spool.reset()
+			ref.activeBytes = 0
+		}
+		if s.nested != nil && s.nested.ownsCTEs && s.nested.ctes != nil {
+			s.nested.ctes.discardExecution()
+		}
+		return
 	}
 	s.releaseDerived(frame)
 	s.releaseCTEReference(frame)
@@ -180,6 +167,9 @@ func (s *Statement) releaseRelations(frame *statementFrame) {
 		s.nested.ctes.releaseExecution(frame)
 	}
 }
+
+func (s *Statement) releaseRelations(frame *statementFrame) { s.resetRelations(frame, false) }
+func (s *Statement) discardRelations()                      { s.resetRelations(nil, true) }
 
 func (s *Statement) releaseCTEReference(frame *statementFrame) {
 	ref := s.cteReference()
@@ -189,33 +179,6 @@ func (s *Statement) releaseCTEReference(frame *statementFrame) {
 	ref.spool.reset()
 	frame.intermediate.release(ref.activeBytes)
 	ref.activeBytes = 0
-}
-
-func (s *Statement) discardRelations() {
-	if s.distinctOn != nil {
-		s.distinctOn.input.discardRelations()
-	}
-	if s.extAgg != nil {
-		s.extAgg.input.discardRelations()
-	}
-	if window := s.window(); window != nil {
-		window.discardExecution()
-	}
-	if join := s.relationJoin(); join != nil {
-		join.discardExecution()
-	}
-	if scalar := s.scalarStatement(); scalar != nil {
-		scalar.discardSubqueryRelations()
-	}
-	s.discardDerived()
-	ref := s.cteReference()
-	if ref != nil {
-		ref.spool.reset()
-		ref.activeBytes = 0
-	}
-	if s.nested != nil && s.nested.ownsCTEs && s.nested.ctes != nil {
-		s.nested.ctes.discardExecution()
-	}
 }
 
 func (d *statementCTE) resetState(frame *statementFrame, clearExec bool) {
@@ -381,27 +344,32 @@ func selectRequiresCatalog(tree *sqlast.SelectStmt) bool {
 	return scan.first != "" && scan.first != selectDrivingTable(tree, driveBuf[:0])
 }
 
-func selectDrivingTable(
-	tree *sqlast.SelectStmt,
-	visited []*sqlast.SelectStmt,
-) string {
-	if tree == nil {
-		return ""
-	}
-	for i := range visited {
-		if visited[i] == tree {
-			return ""
+func selectStmtSeen(visited []*sqlast.SelectStmt, tree *sqlast.SelectStmt) bool {
+	for _, v := range visited {
+		if v == tree {
+			return true
 		}
+	}
+	return false
+}
+
+func selectDrivingTable(tree *sqlast.SelectStmt, visited []*sqlast.SelectStmt) string {
+	if tree == nil || selectStmtSeen(visited, tree) {
+		return ""
 	}
 	visited = append(visited, tree)
 	if tree.Set != nil {
-		return setDrivingTable(tree.Set.Root, visited)
+		table := ""
+		walkSetSelectsWithTable(tree.Set.Root, true, 0, func(sel *sqlast.SelectStmt, _ int) bool {
+			table = selectDrivingTable(sel, visited)
+			return table == ""
+		})
+		return table
 	}
 	if len(tree.From) == 0 {
 		return ""
 	}
-	ref := &tree.From[0]
-	switch ref.Kind {
+	switch ref := &tree.From[0]; ref.Kind {
 	case sqlast.RelationTable:
 		return ref.Name
 	case sqlast.RelationDerived, sqlast.RelationCTE:
@@ -409,15 +377,6 @@ func selectDrivingTable(
 	default:
 		return ""
 	}
-}
-
-func setDrivingTable(expr *sqlast.SetExpr, visited []*sqlast.SelectStmt) string {
-	table := ""
-	walkSetSelectsWithTable(expr, true, 0, func(sel *sqlast.SelectStmt, _ int) bool {
-		table = selectDrivingTable(sel, visited)
-		return table == ""
-	})
-	return table
 }
 
 // selectCatalogScan follows executable query edges rather than every lexical
@@ -431,7 +390,7 @@ type selectCatalogScan struct {
 }
 
 func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
-	if tree == nil || tree == s.root || s.saw(tree) {
+	if tree == nil || tree == s.root || selectStmtSeen(s.visited, tree) {
 		return false
 	}
 	// A source-free intermediate cannot forward one plain table snapshot
@@ -439,8 +398,7 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 	// empty. Require a database source even when the descendant reads the same
 	// table as an outer statement.
 	var driveBuf, physBuf [8]*sqlast.SelectStmt
-	if selectDrivingTable(tree, driveBuf[:0]) == "" &&
-		selectHasReachablePhysical(tree, physBuf[:0]) {
+	if selectDrivingTable(tree, driveBuf[:0]) == "" && selectHasReachablePhysical(tree, physBuf[:0]) {
 		return true
 	}
 	if s.root == nil {
@@ -472,17 +430,9 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 	return s.expr(tree.Where) || s.expr(tree.Having)
 }
 
-func selectHasReachablePhysical(
-	tree *sqlast.SelectStmt,
-	visited []*sqlast.SelectStmt,
-) bool {
-	if tree == nil {
+func selectHasReachablePhysical(tree *sqlast.SelectStmt, visited []*sqlast.SelectStmt) bool {
+	if tree == nil || selectStmtSeen(visited, tree) {
 		return false
-	}
-	for i := range visited {
-		if visited[i] == tree {
-			return false
-		}
 	}
 	visited = append(visited, tree)
 	if tree.Set != nil {
@@ -494,8 +444,7 @@ func selectHasReachablePhysical(
 		return found
 	}
 	for i := range tree.From {
-		ref := &tree.From[i]
-		switch ref.Kind {
+		switch ref := &tree.From[i]; ref.Kind {
 		case sqlast.RelationTable:
 			return true
 		case sqlast.RelationDerived, sqlast.RelationCTE:
@@ -528,13 +477,4 @@ func (s *selectCatalogScan) expr(expr *sqlast.Expr) bool {
 		return !found
 	})
 	return found
-}
-
-func (s *selectCatalogScan) saw(tree *sqlast.SelectStmt) bool {
-	for i := range s.visited {
-		if s.visited[i] == tree {
-			return true
-		}
-	}
-	return false
 }

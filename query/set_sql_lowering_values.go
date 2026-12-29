@@ -122,25 +122,16 @@ func (r *setSQLValuesRunner) prepare(expr *sqlast.SetExpr) error {
 			if value.TypedConstant {
 				typedType, representation, ok := setTypedConstantMetadata(value.Cast)
 				if !ok {
-					return fmt.Errorf(
-						"query: VALUES typed constant at byte %d has cast target %d: %w",
-						value.Pos, value.Cast, ErrSetTreePlan,
-					)
+					return fmt.Errorf("query: VALUES typed constant at byte %d has cast target %d: %w", value.Pos, value.Cast, ErrSetTreePlan)
 				}
 				if typedColumns == nil {
 					typedColumns = make([]setSQLTypedColumn, expr.Columns)
 				}
 				typed := &typedColumns[column]
 				if typed.active && typed.target != value.Cast {
-					return &ScalarTypeError{
-						Pos: value.Pos, Operation: "VALUES common type",
-						Left: typed.valueType, Right: typedType,
-					}
+					return &ScalarTypeError{Pos: value.Pos, Operation: "VALUES common type", Left: typed.valueType, Right: typedType}
 				}
-				*typed = setSQLTypedColumn{
-					valueType: typedType, representation: representation,
-					target: value.Cast, active: true,
-				}
+				*typed = setSQLTypedColumn{valueType: typedType, representation: representation, target: value.Cast, active: true}
 			}
 			r.values[at] = prepared
 			at++
@@ -192,12 +183,7 @@ func (r *setSQLValuesRunner) prepare(expr *sqlast.SetExpr) error {
 // VALUES scalar surface. Bare string literals are unknown until a common type
 // is selected, and parameters inherit that selected type. Concrete bool and
 // number values never acquire an unrelated type implicitly.
-func (r *setSQLValuesRunner) applyTypedColumn(
-	expr *sqlast.SetExpr,
-	column int,
-	target sqlast.ScalarCastTarget,
-	targetType ValueType,
-) error {
+func (r *setSQLValuesRunner) applyTypedColumn(expr *sqlast.SetExpr, column int, target sqlast.ScalarCastTarget, targetType ValueType) error {
 	for row := range expr.Values.Rows {
 		value := expr.Values.Rows[row].Values[column]
 		prepared := &r.values[row*expr.Columns+column]
@@ -207,58 +193,36 @@ func (r *setSQLValuesRunner) applyTypedColumn(
 		switch value.Operand.Kind {
 		case sqlast.OperandParam:
 			if prepared.ordinal < 0 || prepared.ordinal >= r.params {
-				return fmt.Errorf("query: invalid typed VALUES parameter ordinal %d: %w",
-					prepared.ordinal, ErrSetTreePlan)
+				return fmt.Errorf("query: invalid typed VALUES parameter ordinal %d: %w", prepared.ordinal, ErrSetTreePlan)
 			}
 			if r.parameterCasts == nil {
 				r.parameterCasts = make([]setSQLParameterCast, r.params)
 			}
 			metadata := &r.parameterCasts[prepared.ordinal]
 			if metadata.active && metadata.target != target {
-				return &ScalarTypeError{
-					Pos: value.Pos, Operation: "VALUES parameter common type",
-					Left:  setSQLValueTypeForCast(metadata.target),
-					Right: targetType,
-				}
+				return &ScalarTypeError{Pos: value.Pos, Operation: "VALUES parameter common type", Left: setSQLValueTypeForCast(metadata.target), Right: targetType}
 			}
-			*metadata = setSQLParameterCast{
-				target: target, pos: value.Pos, active: true,
-			}
+			*metadata = setSQLParameterCast{target: target, pos: value.Pos, active: true}
 		case sqlast.OperandString:
 			if target == sqlast.ScalarCastText {
 				continue
 			}
 			if target != sqlast.ScalarCastBoolean {
-				return fmt.Errorf(
-					"query: VALUES typed column has unsupported target %d: %w",
-					target, ErrSetTreePlan,
-				)
+				return fmt.Errorf("query: VALUES typed column has unsupported target %d: %w", target, ErrSetTreePlan)
 			}
-			cast, err := castScalarBoolean(value.Pos, statementScalarValue{
-				value: classifyLiteral(prepared.literal),
-			})
+			cast, err := castScalarBoolean(value.Pos, statementScalarValue{value: classifyLiteral(prepared.literal)})
 			if err != nil {
 				return err
 			}
 			prepared.literal = literal{kind: kindBool, bval: cast.value.bval}
 		case sqlast.OperandBool:
-			if targetType == TypeBool {
-				continue
-			}
-			return &ScalarTypeError{
-				Pos: value.Pos, Operation: "VALUES common type",
-				Left: targetType, Right: TypeBool,
+			if targetType != TypeBool {
+				return &ScalarTypeError{Pos: value.Pos, Operation: "VALUES common type", Left: targetType, Right: TypeBool}
 			}
 		case sqlast.OperandNumber:
-			return &ScalarTypeError{
-				Pos: value.Pos, Operation: "VALUES common type",
-				Left: targetType, Right: TypeNumber,
-			}
+			return &ScalarTypeError{Pos: value.Pos, Operation: "VALUES common type", Left: targetType, Right: TypeNumber}
 		default:
-			return fmt.Errorf(
-				"query: VALUES typed column has operand kind %d: %w",
-				value.Operand.Kind, ErrSetTreePlan,
-			)
+			return fmt.Errorf("query: VALUES typed column has operand kind %d: %w", value.Operand.Kind, ErrSetTreePlan)
 		}
 	}
 	return nil
@@ -269,15 +233,9 @@ func (r *setSQLValuesRunner) applyTypedColumn(
 // position and performs known-string boolean typinput during preparation;
 // runtime binding then remains the same allocation-free per-value path used by
 // a typed constant inside VALUES itself.
-func (r *setSQLValuesRunner) applySetCommonColumn(
-	expr *sqlast.SetExpr,
-	column int,
-	target OutputRepresentation,
-) error {
-	if r == nil || expr == nil || expr.Values == nil ||
-		column < 0 || column >= len(r.schema) {
-		return fmt.Errorf("query: invalid VALUES common-type column %d: %w",
-			column, ErrSetTreePlan)
+func (r *setSQLValuesRunner) applySetCommonColumn(expr *sqlast.SetExpr, column int, target OutputRepresentation) error {
+	if r == nil || expr == nil || expr.Values == nil || column < 0 || column >= len(r.schema) {
+		return fmt.Errorf("query: invalid VALUES common-type column %d: %w", column, ErrSetTreePlan)
 	}
 	var cast sqlast.ScalarCastTarget
 	var valueType ValueType
@@ -287,17 +245,12 @@ func (r *setSQLValuesRunner) applySetCommonColumn(
 	case OutputSQLText, OutputSQLVarchar, OutputSQLName, OutputSQLBPChar:
 		cast, valueType = sqlast.ScalarCastText, TypeString
 	default:
-		return &ScalarTypeError{
-			Pos: expr.Pos, Operation: "VALUES common type",
-			Left:  r.schema[column].Type,
-			Right: setSQLValueTypeForRepresentation(target),
-		}
+		return &ScalarTypeError{Pos: expr.Pos, Operation: "VALUES common type", Left: r.schema[column].Type, Right: setSQLValueTypeForRepresentation(target)}
 	}
 	if err := r.applyTypedColumn(expr, column, cast, valueType); err != nil {
 		return err
 	}
-	r.schema[column].Type = valueType
-	r.schema[column].Representation = target
+	r.schema[column].Type, r.schema[column].Representation = valueType, target
 	return nil
 }
 
@@ -327,9 +280,7 @@ func setSQLValueTypeForCast(target sqlast.ScalarCastTarget) ValueType {
 	}
 }
 
-func (r *setSQLValuesRunner) prepareValue(
-	value sqlast.SetValue,
-) (setSQLPreparedValue, ValueType, bool, error) {
+func (r *setSQLValuesRunner) prepareValue(value sqlast.SetValue) (setSQLPreparedValue, ValueType, bool, error) {
 	if value.Null {
 		return setSQLPreparedValue{kind: setSQLNullValue}, TypeNull, false, nil
 	}
@@ -337,39 +288,21 @@ func (r *setSQLValuesRunner) prepareValue(
 	case sqlast.OperandParam:
 		ordinal := value.Operand.Ordinal - r.base
 		if ordinal < 0 || ordinal >= r.params {
-			return setSQLPreparedValue{}, TypeAny, true, fmt.Errorf(
-				"query: VALUES placeholder at byte %d is outside [%d,%d): %w",
-				value.Pos, r.base, r.base+r.params, ErrSetTreePlan,
-			)
+			return setSQLPreparedValue{}, TypeAny, true, fmt.Errorf("query: VALUES placeholder at byte %d is outside [%d,%d): %w", value.Pos, r.base, r.base+r.params, ErrSetTreePlan)
 		}
-		return setSQLPreparedValue{
-			kind: setSQLParamValue, ordinal: ordinal,
-		}, TypeAny, true, nil
+		return setSQLPreparedValue{kind: setSQLParamValue, ordinal: ordinal}, TypeAny, true, nil
 	case sqlast.OperandString:
-		return setSQLPreparedValue{
-			kind:    setSQLLiteralValue,
-			literal: literal{kind: kindString, sval: value.Operand.Text},
-		}, TypeString, false, nil
+		return setSQLPreparedValue{kind: setSQLLiteralValue, literal: literal{kind: kindString, sval: value.Operand.Text}}, TypeString, false, nil
 	case sqlast.OperandNumber:
 		number, err := r.literals.numberLiteral(Number(value.Operand.Text))
 		if err != nil {
-			return setSQLPreparedValue{}, TypeAny, false, fmt.Errorf(
-				"query: VALUES number at byte %d: %w", value.Pos, err,
-			)
+			return setSQLPreparedValue{}, TypeAny, false, fmt.Errorf("query: VALUES number at byte %d: %w", value.Pos, err)
 		}
-		return setSQLPreparedValue{
-			kind: setSQLLiteralValue, literal: number,
-		}, TypeNumber, false, nil
+		return setSQLPreparedValue{kind: setSQLLiteralValue, literal: number}, TypeNumber, false, nil
 	case sqlast.OperandBool:
-		return setSQLPreparedValue{
-			kind:    setSQLLiteralValue,
-			literal: literal{kind: kindBool, bval: value.Operand.Bool},
-		}, TypeBool, false, nil
+		return setSQLPreparedValue{kind: setSQLLiteralValue, literal: literal{kind: kindBool, bval: value.Operand.Bool}}, TypeBool, false, nil
 	default:
-		return setSQLPreparedValue{}, TypeAny, false, fmt.Errorf(
-			"query: VALUES scalar at byte %d has operand kind %d: %w",
-			value.Pos, value.Operand.Kind, ErrSetTreePlan,
-		)
+		return setSQLPreparedValue{}, TypeAny, false, fmt.Errorf("query: VALUES scalar at byte %d has operand kind %d: %w", value.Pos, value.Operand.Kind, ErrSetTreePlan)
 	}
 }
 
@@ -525,12 +458,8 @@ func (r *setSQLValuesRunner) resolveValue(
 	}
 }
 
-func (r *setSQLValuesRunner) resolveDocumentValue(
-	ordinal int,
-	args []any,
-) (Cell, error) {
-	position := 0
-	parameter := ordinal + 1
+func (r *setSQLValuesRunner) resolveDocumentValue(ordinal int, args []any) (Cell, error) {
+	position, parameter := 0, ordinal+1
 	if ordinal >= 0 && ordinal < len(r.documentParams) {
 		metadata := r.documentParams[ordinal]
 		position = metadata.position - 1
@@ -539,10 +468,7 @@ func (r *setSQLValuesRunner) resolveDocumentValue(
 		}
 	}
 	if ordinal < 0 || ordinal >= len(args) {
-		return Cell{}, &InsertSelectDocumentParameterError{
-			Pos: position, Parameter: parameter,
-			Cause: fmt.Errorf("placeholder is outside the bound argument range"),
-		}
+		return Cell{}, &InsertSelectDocumentParameterError{Pos: position, Parameter: parameter, Cause: fmt.Errorf("placeholder is outside the bound argument range")}
 	}
 	var raw []byte
 	switch value := args[ordinal].(type) {
@@ -560,19 +486,10 @@ func (r *setSQLValuesRunner) resolveDocumentValue(
 		}
 	}
 	if raw == nil {
-		return Cell{}, &InsertSelectDocumentParameterError{
-			Pos: position, Parameter: parameter,
-			Cause: fmt.Errorf(
-				"must be string, []byte, *string, or *[]byte containing JSON; got %T",
-				args[ordinal],
-			),
-		}
+		return Cell{}, &InsertSelectDocumentParameterError{Pos: position, Parameter: parameter, Cause: fmt.Errorf("must be string, []byte, *string, or *[]byte containing JSON; got %T", args[ordinal])}
 	}
 	if err := vibejson.Validate(raw); err != nil {
-		return Cell{}, &InsertSelectDocumentParameterError{
-			Pos: position, Parameter: parameter,
-			Cause: fmt.Errorf("is not one valid JSON value: %w", err),
-		}
+		return Cell{}, &InsertSelectDocumentParameterError{Pos: position, Parameter: parameter, Cause: fmt.Errorf("is not one valid JSON value: %w", err)}
 	}
 	// The result may outlive the caller's bind buffer until its cursor closes.
 	// Own the exact JSON spelling in the runner's reusable compiler arena before

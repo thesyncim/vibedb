@@ -19,10 +19,7 @@ type CTEColumnAliasArityError struct {
 }
 
 func (e *CTEColumnAliasArityError) Error() string {
-	return fmt.Sprintf(
-		"query: common table expression %q has %d column aliases but its query has %d outputs",
-		e.Name, e.Aliases, e.Outputs,
-	)
+	return fmt.Sprintf("query: common table expression %q has %d column aliases but its query has %d outputs", e.Name, e.Aliases, e.Outputs)
 }
 
 func (e *CTEColumnAliasArityError) Position() int {
@@ -151,34 +148,21 @@ func (c *statementCTEs) find(tree *sqlast.SelectStmt) *statementCTE {
 // anchor and term Statements; both can contribute rows and therefore both must
 // receive the output role. A recursive delta target is execution input rather
 // than an authored producer and is deliberately terminal.
-func (c *statementCTE) markInsertDocumentOutput(
-	output int,
-	positions []int,
-	depth int,
-) {
+func (c *statementCTE) markInsertDocumentOutput(output int, positions []int, depth int) {
 	if c == nil || output < 0 || depth > maxInsertDocumentLineageDepth {
 		return
 	}
 	if recursive := c.recursiveDefinition; recursive != nil {
 		if recursive.anchorStmt != nil {
-			recursive.anchorStmt.markInsertDocumentOutput(
-				output, 0, positions, depth+1,
-			)
+			recursive.anchorStmt.markInsertDocumentOutput(output, 0, positions, depth+1)
 		}
 		if recursive.recursiveStmt != nil {
-			recursive.recursiveStmt.markInsertDocumentOutput(
-				output, 0, positions, depth+1,
-			)
+			recursive.recursiveStmt.markInsertDocumentOutput(output, 0, positions, depth+1)
 		}
 		return
 	}
-	if c.recursiveOwner != nil {
-		return
-	}
-	if c.stmt != nil {
-		c.stmt.markInsertDocumentOutput(
-			output, c.argBase, positions, depth+1,
-		)
+	if c.recursiveOwner == nil && c.stmt != nil {
+		c.stmt.markInsertDocumentOutput(output, c.argBase, positions, depth+1)
 	}
 }
 
@@ -298,11 +282,7 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		if checkReachable && !reachable.has(definition.Query) {
 			mode.tableColumns = nil
 		}
-		child, err := prepareTreeInContext(
-			s.text, definition.Query, 0, catalog, def.argBase,
-			s.parameterTypeHints,
-			mode,
-		)
+		child, err := prepareTreeInContext(s.text, definition.Query, 0, catalog, def.argBase, s.parameterTypeHints, mode)
 		if err != nil {
 			return err
 		}
@@ -323,11 +303,8 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		def.ordinalSpec = make([]string, len(def.names))
 		for ordinal := range def.ordinalSpec {
 			start := len(def.specData)
-			def.specData = append(def.specData, '/')
-			def.specData = strconv.AppendInt(def.specData, int64(ordinal), 10)
-			def.ordinalSpec[ordinal] = byteview.String(
-				def.specData[start:len(def.specData):len(def.specData)],
-			)
+			def.specData = strconv.AppendInt(append(def.specData, '/'), int64(ordinal), 10)
+			def.ordinalSpec[ordinal] = byteview.String(def.specData[start:len(def.specData):len(def.specData)])
 		}
 	}
 	return nil
@@ -514,14 +491,8 @@ func (s *Statement) resolveDrivingPredicate() *sqlast.Expr {
 	return s.tree.Where
 }
 
-func (s *Statement) runFusedCTE(
-	parent *Exec,
-	src Source,
-	frame *statementFrame,
-	intermediateResource string,
-) (Cursor, error) {
-	ref := s.cteReference()
-	def := ref.def
+func (s *Statement) runFusedCTE(parent *Exec, src Source, frame *statementFrame, intermediateResource string) (Cursor, error) {
+	def := s.cteReference().def
 	if err := parent.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
@@ -534,10 +505,7 @@ func (s *Statement) runFusedCTE(
 		return Cursor{}, err
 	}
 	def.runEvaluations++
-	_, err = def.stmt.runIntoFrame(
-		parent, nestedSource, args, frame, intermediateResource,
-	)
-	if err != nil {
+	if _, err = def.stmt.runIntoFrame(parent, nestedSource, args, frame, intermediateResource); err != nil {
 		return Cursor{}, err
 	}
 	return s.cursor(&parent.Result), nil
