@@ -7,6 +7,8 @@ import (
 	"math"
 	"math/bits"
 	"reflect"
+
+	"github.com/thesyncim/vibedb-ext/qcell"
 )
 
 // setOperation is the physical SQL set-operation mode. It is deliberately
@@ -595,6 +597,12 @@ func (left *relationSpool) setRowsEqual(leftRow int, right *relationSpool, right
 	}
 	return true, cancel.err()
 }
+
+func initRowHash(columns int) uint64 { return qcell.InitRowHash(columns) }
+func mixRowHash(hash uint64, column int, kind scalarKind, valueHash uint64) uint64 {
+	return qcell.MixRowHash(hash, column, qcell.Kind(kind), valueHash)
+}
+func finishRowHash(hash uint64) uint64 { return qcell.FinishRowHash(hash) }
 
 func hashSetRow(seed maphash.Seed, relation *relationSpool, row, columns int, cancel *CancelFlag) (uint64, error) {
 	hash := initRowHash(columns)

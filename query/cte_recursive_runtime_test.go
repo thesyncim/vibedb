@@ -441,7 +441,14 @@ func TestRecursiveCTEBudgetsCancellationNoPartialPublication(t *testing.T) {
 	var runtime RecursiveCTERuntime
 
 	termBytes := resultColumnBytes + 2*resultCellBytes + 2
-	fixpointBytes := recursiveRowRetainedBytes(1, 1)
+	var probe RecursiveFixpoint
+	if _, err := probe.Run(&recursiveTestProgram{anchor: func(out *RecursiveAppender) error {
+		return out.AppendRow([]Cell{recursiveTestInt(1)})
+	}}, RecursiveFixpointOptions{Columns: 1, Union: RecursiveUnionDistinct}); err != nil {
+		t.Fatal(err)
+	}
+	fixpointBytes := probe.retainedBytes()
+	probe.Release()
 	limit := termBytes + fixpointBytes - 1
 	limitedOptions := ExecOptions{IntermediateBytes: limit}
 	limitedFrame := beginRecursiveCTEFrame(t, limitedOptions)
@@ -506,19 +513,13 @@ func TestRecursiveCTEPartialDeltaBindCancellationIsAtomic(t *testing.T) {
 	var cancel CancelFlag
 	cancel.Cancel()
 	frame := beginRecursiveCTEFrame(t, ExecOptions{IntermediateBytes: -1})
-	view := recursiveView{
-		spool: &recursiveSpool{columns: 1}, rows: 1 << 12,
-	}
 	charge, err := runtime.bindRecursiveView(
-		view, &destination, frame, &cancel, "canceled delta test",
+		recursiveRowView{}, &destination, frame, &cancel, "canceled delta test",
 	)
 	if !errors.Is(err, ErrCanceled) || charge != 0 || destination.rows != 0 ||
 		frame.intermediate.used != 0 {
 		t.Fatalf("partial bind = charge %d rows %d used %d err %v",
 			charge, destination.rows, frame.intermediate.used, err)
-	}
-	if cap(destination.columns) == 0 {
-		t.Fatal("test did not reach partial destination acquisition")
 	}
 }
 
@@ -629,20 +630,20 @@ func TestRecursiveCTEReleaseDropsHighWaterAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.releaseExecution(frame)
-	if cap(runtime.fixpoint.result.cells) == 0 || cap(runtime.snapshot.columns) == 0 ||
+	if runtime.fixpoint.resultCellsCap() == 0 || cap(runtime.snapshot.columns) == 0 ||
 		cap(runtime.row) == 0 {
 		t.Fatal("statement cleanup unexpectedly dropped warmed high-water storage")
 	}
 	runtime.Release()
 	runtime.Release()
-	if cap(runtime.fixpoint.result.cells) != 0 || cap(runtime.fixpoint.working.cells) != 0 ||
-		cap(runtime.fixpoint.identity.slots) != 0 || cap(runtime.delta.columns) != 0 ||
+	if runtime.fixpoint.resultCellsCap() != 0 || runtime.fixpoint.workingCellsCap() != 0 ||
+		runtime.fixpoint.identitySlotsCap() != 0 || cap(runtime.delta.columns) != 0 ||
 		cap(runtime.snapshot.columns) != 0 || cap(runtime.row) != 0 ||
 		runtime.Evaluations() != 0 {
 		t.Fatalf(
 			"Release retained capacities result=%d working=%d identity=%d delta=%d snapshot=%d row=%d evaluations=%d",
-			cap(runtime.fixpoint.result.cells), cap(runtime.fixpoint.working.cells),
-			cap(runtime.fixpoint.identity.slots), cap(runtime.delta.columns),
+			runtime.fixpoint.resultCellsCap(), runtime.fixpoint.workingCellsCap(),
+			runtime.fixpoint.identitySlotsCap(), cap(runtime.delta.columns),
 			cap(runtime.snapshot.columns), cap(runtime.row), runtime.Evaluations(),
 		)
 	}

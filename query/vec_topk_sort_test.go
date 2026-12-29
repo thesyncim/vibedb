@@ -159,27 +159,23 @@ func TestVecTopKSpoolAndParallelParity(t *testing.T) {
 		{column: 0, descending: true, nulls: windowNullsLast},
 		{column: 1, descending: false, nulls: windowNullsFirst},
 	}
-	var exec windowExecutor
-	var frame statementFrame
-	if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
-		t.Fatal(err)
+	expected := make([]int, spool.rows)
+	for i := range expected {
+		expected[i] = i
 	}
-	plan := windowPlan{order: keys}
-	shape, err := spool.measureWindowExecution(&plan, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := exec.prepare(shape, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := exec.sortRows(&spool, &plan, nil); err != nil {
-		t.Fatal(err)
-	}
+	slices.SortStableFunc(expected, func(a, b int) int {
+		for _, key := range keys {
+			if c := spool.compareWindowOrderCells(spool.columns[key.column].cells[a], spool.columns[key.column].cells[b], key); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
 	var sc vecTopKScratch
 	var got []int
 	for _, k := range []int{1, 10, 50, 250} {
 		got = vecTopKSpool(got, &spool, keys, k, &sc)
-		if !slices.Equal(got, exec.order[:k]) {
+		if !slices.Equal(got, expected[:k]) {
 			t.Fatalf("spool topK k=%d mismatch", k)
 		}
 	}

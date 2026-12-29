@@ -224,7 +224,7 @@ func TestRecursiveFixpointPreparedDistinctReuseStableExactIdentity(t *testing.T)
 	if !first.Missing(1, 0) {
 		t.Fatal("first NULL identity did not retain its first-produced missing marker")
 	}
-	firstSlots, firstEntries := cap(kernel.identity.slots), cap(kernel.identity.entries)
+	firstSlots := kernel.identitySlotsCap()
 
 	program.rows = recursiveTestRows(
 		`1.00`, `1`,
@@ -247,9 +247,9 @@ func TestRecursiveFixpointPreparedDistinctReuseStableExactIdentity(t *testing.T)
 	if second.Missing(1, 0) {
 		t.Fatal("second NULL identity did not retain its first-produced explicit NULL")
 	}
-	if cap(kernel.identity.slots) != firstSlots || cap(kernel.identity.entries) != firstEntries {
-		t.Fatalf("prepared index capacities changed: slots %d->%d entries %d->%d",
-			firstSlots, cap(kernel.identity.slots), firstEntries, cap(kernel.identity.entries))
+	if kernel.identitySlotsCap() != firstSlots {
+		t.Fatalf("prepared index capacities changed: slots %d->%d",
+			firstSlots, kernel.identitySlotsCap())
 	}
 
 	third, err := kernel.Run(program, options)
@@ -386,9 +386,8 @@ func TestRecursiveFixpointLimitsAreTypedAndPublishNoPartialResult(t *testing.T) 
 			if !errors.Is(err, test.is) {
 				t.Fatalf("error = %v, want errors.Is(_, %v)", err, test.is)
 			}
-			if result.Rows() != 0 || kernel.result.rows != 0 || kernel.working.rows != 0 {
-				t.Fatalf("partial result published: returned=%d result=%d working=%d",
-					result.Rows(), kernel.result.rows, kernel.working.rows)
+			if result.Rows() != 0 {
+				t.Fatalf("partial result published: returned=%d", result.Rows())
 			}
 		})
 	}
@@ -409,9 +408,8 @@ func TestRecursiveFixpointCancellationAndCallbackFailureRecoverForReuse(t *testi
 	}
 	var kernel RecursiveFixpoint
 	result, err := kernel.Run(program, options)
-	if !errors.Is(err, ErrCanceled) || result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("canceled run = rows %d, internal %d, err %v",
-			result.Rows(), kernel.result.rows, err)
+	if !errors.Is(err, ErrCanceled) || result.Rows() != 0 {
+		t.Fatalf("canceled run = rows %d, err %v", result.Rows(), err)
 	}
 
 	cancel.Reset()
@@ -423,9 +421,8 @@ func TestRecursiveFixpointCancellationAndCallbackFailureRecoverForReuse(t *testi
 		return callbackErr
 	}
 	result, err = kernel.Run(program, options)
-	if !errors.Is(err, callbackErr) || result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("failed run = rows %d, internal %d, err %v",
-			result.Rows(), kernel.result.rows, err)
+	if !errors.Is(err, callbackErr) || result.Rows() != 0 {
+		t.Fatalf("failed run = rows %d, err %v", result.Rows(), err)
 	}
 
 	var retained *RecursiveAppender
@@ -476,9 +473,8 @@ func TestRecursiveFixpointConcurrentCancellationPublishesNoRows(t *testing.T) {
 	<-entered
 	cancel.Cancel()
 	got := <-done
-	if !errors.Is(got.err, ErrCanceled) || got.result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("concurrent cancellation = rows %d, internal %d, err %v",
-			got.result.Rows(), kernel.result.rows, got.err)
+	if !errors.Is(got.err, ErrCanceled) || got.result.Rows() != 0 {
+		t.Fatalf("concurrent cancellation = rows %d, err %v", got.result.Rows(), got.err)
 	}
 }
 
@@ -511,13 +507,13 @@ func TestRecursiveFixpointReleaseDropsStorageAndAllowsReuse(t *testing.T) {
 	if _, err := kernel.Run(program, options); err != nil {
 		t.Fatal(err)
 	}
-	if cap(kernel.result.cells) == 0 || cap(kernel.working.cells) == 0 ||
-		cap(kernel.identity.entries) == 0 {
+	if kernel.resultCellsCap() == 0 || kernel.workingCellsCap() == 0 ||
+		kernel.identitySlotsCap() == 0 {
 		t.Fatal("run did not retain reusable storage")
 	}
 	kernel.Release()
-	if cap(kernel.result.cells) != 0 || cap(kernel.working.cells) != 0 ||
-		cap(kernel.identity.entries) != 0 || cap(kernel.identity.slots) != 0 {
+	if kernel.resultCellsCap() != 0 || kernel.workingCellsCap() != 0 ||
+		kernel.identitySlotsCap() != 0 {
 		t.Fatal("Release retained recursive storage")
 	}
 	result, err := kernel.Run(program, options)

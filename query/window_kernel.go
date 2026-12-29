@@ -1,48 +1,42 @@
 package query
 
 import (
+	"bytes"
 	"errors"
-	"fmt"
-	"hash/maphash"
-	"math"
-	"reflect"
-)
 
-const (
-	windowIntSize int64 = wordBytes
-	windowU32Size int64 = 4
+	"github.com/thesyncim/vibedb-ext/filterterm"
+	"github.com/thesyncim/vibedb-ext/qcell"
+	"github.com/thesyncim/vibedb-ext/windowkernel"
 )
-
-var windowDistinctEntrySize = int64(reflect.TypeFor[windowDistinctEntry]().Size())
 
 // windowFunctionKind is independent of the SQL AST. Lowering supplies only
 // ordinal input columns and already-validated window metadata.
-type windowFunctionKind uint8
+type windowFunctionKind = windowkernel.FunctionKind
 
 const (
-	windowRowNumber windowFunctionKind = iota
-	windowRank
-	windowDenseRank
-	windowLag
-	windowLead
-	windowCount
-	windowSum
-	windowAvg
-	windowMin
-	windowMax
-	windowNTile
-	windowPercentRank
-	windowCumeDist
-	windowFirstValue
-	windowLastValue
-	windowNthValue
+	windowRowNumber   = windowkernel.RowNumber
+	windowRank        = windowkernel.Rank
+	windowDenseRank   = windowkernel.DenseRank
+	windowLag         = windowkernel.Lag
+	windowLead        = windowkernel.Lead
+	windowCount       = windowkernel.Count
+	windowSum         = windowkernel.Sum
+	windowAvg         = windowkernel.Avg
+	windowMin         = windowkernel.Min
+	windowMax         = windowkernel.Max
+	windowNTile       = windowkernel.NTile
+	windowPercentRank = windowkernel.PercentRank
+	windowCumeDist    = windowkernel.CumeDist
+	windowFirstValue  = windowkernel.FirstValue
+	windowLastValue   = windowkernel.LastValue
+	windowNthValue    = windowkernel.NthValue
 )
 
-type windowNullOrder uint8
+type windowNullOrder = windowkernel.NullOrder
 
 const (
-	windowNullsFirst windowNullOrder = iota
-	windowNullsLast
+	windowNullsFirst = windowkernel.NullsFirst
+	windowNullsLast  = windowkernel.NullsLast
 )
 
 type windowOrderKey struct {
@@ -51,14 +45,14 @@ type windowOrderKey struct {
 	nulls      windowNullOrder
 }
 
-type windowFrameBoundKind uint8
+type windowFrameBoundKind = windowkernel.FrameBoundKind
 
 const (
-	windowUnboundedPreceding windowFrameBoundKind = iota
-	windowPreceding
-	windowCurrentRow
-	windowFollowing
-	windowUnboundedFollowing
+	windowUnboundedPreceding = windowkernel.UnboundedPreceding
+	windowPreceding          = windowkernel.Preceding
+	windowCurrentRow         = windowkernel.CurrentRow
+	windowFollowing          = windowkernel.Following
+	windowUnboundedFollowing = windowkernel.UnboundedFollowing
 )
 
 type windowFrameBound struct {
@@ -74,33 +68,28 @@ type windowRowsFrame struct {
 	exclusion windowFrameExclusion
 }
 
-type windowFrameUnit uint8
+type windowFrameUnit = windowkernel.FrameUnit
 
 const (
-	windowFrameRows windowFrameUnit = iota
-	windowFrameGroups
-	windowFrameRange
+	windowFrameRows   = windowkernel.FrameRows
+	windowFrameGroups = windowkernel.FrameGroups
+	windowFrameRange  = windowkernel.FrameRange
 )
 
-type windowFrameExclusion uint8
+type windowFrameExclusion = windowkernel.FrameExclusion
 
 const (
-	windowExcludeNoOthers windowFrameExclusion = iota
-	windowExcludeCurrentRow
-	windowExcludeGroup
-	windowExcludeTies
+	windowExcludeNoOthers   = windowkernel.ExcludeNoOthers
+	windowExcludeCurrentRow = windowkernel.ExcludeCurrentRow
+	windowExcludeGroup      = windowkernel.ExcludeGroup
+	windowExcludeTies       = windowkernel.ExcludeTies
 )
 
-// windowNullTreatment is physical metadata for the SQL null-treatment clause.
-// The zero value deliberately preserves the historical/default RESPECT NULLS
-// behavior. The engine's explicit null and missing marker are both SQL NULL
-// for navigation, while a selected missing value remains distinguishable in
-// the published result under RESPECT NULLS.
-type windowNullTreatment uint8
+type windowNullTreatment = windowkernel.NullTreatment
 
 const (
-	windowRespectNulls windowNullTreatment = iota
-	windowIgnoreNulls
+	windowRespectNulls = windowkernel.RespectNulls
+	windowIgnoreNulls  = windowkernel.IgnoreNulls
 )
 
 type windowFunctionSpec struct {
@@ -117,14 +106,11 @@ type windowFunctionSpec struct {
 	hasFilter     bool
 	filterColumn  int
 	distinct      bool
-	// float marks SUM or AVG over a float8 argument, which answers float8.
-	float bool
-	// order is MIN or MAX's ordering for the argument type.
-	order ExtremeOrder
+	float         bool
+	order         ExtremeOrder
 }
 
-// windowPlan is borrowed for one synchronous execution. The kernel never
-// retains these slices, which lets prepared lowering own metadata inline.
+// windowPlan is borrowed for one synchronous execution.
 type windowPlan struct {
 	partition []int
 	order     []windowOrderKey
@@ -132,69 +118,128 @@ type windowPlan struct {
 }
 
 var (
-	errWindowInput = errors.New("query: malformed window input")
-	errWindowPlan  = errors.New("query: invalid window plan")
-	errWindowFrame = errors.New("query: invalid window frame")
-	errWindowSize  = errors.New("query: window size overflow")
-	errWindowAlias = errors.New("query: window output aliases input")
+	errWindowInput = windowkernel.ErrWindowInput
+	errWindowPlan  = windowkernel.ErrWindowPlan
+	errWindowFrame = windowkernel.ErrWindowFrame
+	errWindowSize  = windowkernel.ErrWindowSize
+	errWindowAlias = windowkernel.ErrWindowAlias
 )
 
-// windowExecutor is a single-owner prepared physical operator. Its output has
-// one column per function, indexed by original input row ordinal; the internal
-// PARTITION/ORDER permutation never reorders the surrounding relation.
-// execute is not safe for concurrent calls on one executor. Independent
-// executors may read the same immutable relation concurrently.
-type windowExecutor struct {
-	order             []int
-	sortScratch       []int
-	radixPartKeys     []uint64
-	radixOrdKeys      []uint64
-	radixPartNull     []byte
-	radixOrdNull      []byte
-	radixHist         []int
-	deque             []int
-	dequePos          []int32
-	dequeVals         []int64
-	extrema           []int
-	groups            []int
-	nonNull           []int
-	distinctGroupMask uint64
-	distinctCtrl      []byte
-	distinctSlots     []uint32
-	distinctEntries   []windowDistinctEntry
-	numberOut         []byte
-	negative          []byte
-	// numeric prints SUM and AVG with PostgreSQL's numeric scale, and scales
-	// keeps the frame's input display scales so that scale survives
-	// inverse transitions.
-	numeric sqlScalarDecimal
-	scales  windowScales
-
-	aggregate       numberAcc
-	rangeTarget     decimalSum
-	rangeCandidate  decimalSum
-	aggregateLease  aggregateLease
-	aggregateBudget aggregateBudget
-	distinctSeed    maphash.Seed
-	distinctReady   bool
-
-	result relationSpool
+func toQScalar(s scalar) qcell.Scalar {
+	switch s.kind {
+	case kindNull:
+		return qcell.Scalar{Kind: qcell.KindNull, Raw: s.raw}
+	case kindBool:
+		return qcell.Scalar{Kind: qcell.KindBool, Bval: s.bval, Raw: s.raw}
+	case kindNumber:
+		return qcell.Scalar{Kind: qcell.KindNumber, Num: s.num, IsInt: s.isInt, Ival: s.ival, Raw: s.raw}
+	case kindString:
+		return qcell.Scalar{Kind: qcell.KindString, Sval: s.sval, Raw: s.raw}
+	default:
+		return qcell.Scalar{Kind: qcell.KindContainer, Sval: s.sval, Raw: s.raw}
+	}
 }
 
-func (e *windowExecutor) relation() *relationSpool {
-	if e == nil {
+func toQCell(c Cell) qcell.Cell {
+	switch c.kind {
+	case TypeNull:
+		if c.flag&cellMissing != 0 {
+			return qcell.MissingCell()
+		}
+		return qcell.NullCell()
+	case TypeBool:
+		return qcell.BoolCell(c.flag&cellTrue != 0)
+	case TypeNumber:
+		if c.flag&cellInteger != 0 {
+			return qcell.Cell{Kind: qcell.KindNumber, IsInt: true, Int: int64(c.word), Word: c.word, Raw: c.raw}
+		}
+		return qcell.NumberCell(c.raw)
+	case TypeString:
+		return qcell.Cell{Kind: qcell.KindString, Text: c.text, Raw: c.raw}
+	case TypeJSON:
+		return qcell.RawCell(qcell.KindContainer, c.raw)
+	default:
+		return qcell.NullCell()
+	}
+}
+
+func fromQCell(c qcell.Cell) Cell {
+	switch c.Kind {
+	case qcell.KindNull:
+		flag := cellFlag(0)
+		if c.IsMissing() {
+			flag = cellMissing
+		}
+		return Cell{kind: TypeNull, flag: flag, raw: nullBytes}
+	case qcell.KindBool:
+		if c.Bool {
+			return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+		}
+		return Cell{kind: TypeBool, raw: falseBytes}
+	case qcell.KindNumber:
+		if c.IsInt {
+			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(c.Int), raw: c.Raw}
+		}
+		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: c.Raw}
+	case qcell.KindString:
+		return Cell{kind: TypeString, text: c.Text, raw: c.Raw}
+	default:
+		return Cell{kind: TypeJSON, raw: c.Raw}
+	}
+}
+
+func (input *relationSpool) compareWindowOrderCells(left, right spoolCell, key windowOrderKey) int {
+	return windowkernel.CompareOrderValues(
+		toQScalar(input.scalarOf(left)),
+		toQScalar(input.scalarOf(right)),
+		windowkernel.OrderKey{
+			Column:     key.column,
+			Descending: key.descending,
+			Nulls:      key.nulls,
+		},
+	)
+}
+
+func mapWindowErr(err error) error {
+	if err == nil {
 		return nil
 	}
-	return &e.result
+	if errors.Is(err, qcell.ErrCanceled) {
+		return ErrCanceled
+	}
+	var bErr *qcell.IntermediateBudgetError
+	if errors.As(err, &bErr) {
+		return &IntermediateBudgetError{
+			Resource: bErr.Resource,
+			Bytes:    bErr.Bytes,
+			Limit:    bErr.Limit,
+		}
+	}
+	return err
 }
 
-// release drops every retained high-water buffer. It is idempotent; the zero
-// value and a released executor are both ready for another execution.
+// windowExecutor is a single-owner prepared physical operator backed by
+// github.com/thesyncim/vibedb-ext/windowkernel.
+type windowExecutor struct {
+	inner        windowkernel.Executor
+	inSpool      qcell.Spool
+	budget       qcell.IntermediateBudget
+	result       relationSpool
+	orderScratch []windowkernel.OrderKey
+	funcScratch  []windowkernel.FunctionSpec
+}
+
+func (e *windowExecutor) relation() *relationSpool { return &e.result }
+
 func (e *windowExecutor) release() {
 	if e == nil {
 		return
 	}
-	*e = windowExecutor{}
+	e.inner.Release()
+	e.inSpool.Release()
+	e.result.release()
+	e.orderScratch = nil
+	e.funcScratch = nil
 }
 
 func (e *windowExecutor) execute(
@@ -202,488 +247,241 @@ func (e *windowExecutor) execute(
 	plan *windowPlan,
 	frame *statementFrame,
 	cancel *CancelFlag,
-) (charge int64, err error) {
-	shape, baseCharge, resultWasEmpty, workReserved, baseReserved, err := e.beginExecute(input, plan, frame, cancel)
-	if err != nil {
-		return 0, err
-	}
-	var writer windowOutputWriter
-	defer func() {
-		e.finishExecuteDeferred(err, resultWasEmpty, frame, shape.workCharge, workReserved, baseReserved, writer.reservedPayload)
-	}()
-	if err = e.sortRows(input, plan, cancel); err != nil {
-		return 0, err
-	}
-	writer, baseReserved, err = e.beginResultWriter(shape, baseCharge, frame, cancel)
-	if err != nil {
-		return 0, err
-	}
-	if err = e.walk(input, plan, shape, &writer, cancel); err != nil {
-		return 0, err
-	}
-	charge, err = e.completeExecute(shape, frame, &writer, baseReserved, cancel)
-	if err != nil {
-		return 0, err
-	}
-	workReserved = false
-	return charge, nil
-}
-
-func (e *windowExecutor) beginExecute(
-	input *relationSpool,
-	plan *windowPlan,
-	frame *statementFrame,
-	cancel *CancelFlag,
-) (shape windowExecutionShape, baseCharge int64, resultWasEmpty, workReserved bool, baseReserved int64, err error) {
-	if e == nil || frame == nil {
-		return shape, 0, false, false, 0, fmt.Errorf("%w: nil executor or statement frame", errWindowInput)
-	}
-	if input == &e.result {
-		return shape, 0, false, false, 0, errWindowAlias
-	}
-	resultWasEmpty = cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
-	e.result.reset()
-	e.resetTransient()
-	if err = cancel.err(); err != nil {
-		return shape, 0, resultWasEmpty, false, 0, err
-	}
-	shape, err = input.measureWindowExecution(plan, cancel)
-	if err != nil {
-		return shape, 0, resultWasEmpty, false, 0, err
-	}
-	if err = frame.intermediate.reserve("window workspace", shape.workCharge); err != nil {
-		return shape, 0, resultWasEmpty, false, 0, err
-	}
-	workReserved = true
-	if err = e.prepare(shape, cancel); err != nil {
-		frame.intermediate.release(shape.workCharge)
-		return shape, 0, resultWasEmpty, false, 0, err
-	}
-	baseCharge = relationSpoolRetainedBytes(shape.rows, shape.functions, 0)
-	if baseCharge == math.MaxInt64 {
-		frame.intermediate.release(shape.workCharge)
-		return shape, 0, resultWasEmpty, false, 0, errWindowSize
-	}
-	return shape, baseCharge, resultWasEmpty, workReserved, 0, nil
-}
-
-func (e *windowExecutor) beginResultWriter(
-	shape windowExecutionShape,
-	baseCharge int64,
-	frame *statementFrame,
-	cancel *CancelFlag,
-) (windowOutputWriter, int64, error) {
-	if err := frame.intermediate.reserve("window result", baseCharge); err != nil {
-		return windowOutputWriter{}, 0, err
-	}
-	if err := e.result.beginGrow(shape.rows, shape.functions); err != nil {
-		return windowOutputWriter{}, baseCharge, err
-	}
-	return windowOutputWriter{
-		dst:        &e.result,
-		frame:      frame,
-		cancel:     cancel,
-		baseCharge: baseCharge,
-		initialCap: windowInitialDataHint(shape.rows, shape.functions),
-	}, baseCharge, nil
-}
-
-func (e *windowExecutor) finishExecuteDeferred(
-	err error,
-	resultWasEmpty bool,
-	frame *statementFrame,
-	workCharge int64,
-	workReserved bool,
-	baseReserved, writerReserved int64,
-) {
-	if err != nil {
-		if resultWasEmpty {
-			e.result.release()
-		} else {
-			e.result.reset()
-		}
-		e.resetTransient()
-		if held := baseReserved + writerReserved; held > 0 {
-			frame.intermediate.release(held)
-		}
-	}
-	if workReserved {
-		frame.intermediate.release(workCharge)
-	}
-}
-
-func (e *windowExecutor) completeExecute(
-	shape windowExecutionShape,
-	frame *statementFrame,
-	writer *windowOutputWriter,
-	baseReserved int64,
-	cancel *CancelFlag,
 ) (int64, error) {
-	if slack := writer.reservedPayload - writer.payload; slack > 0 {
-		frame.intermediate.release(slack)
-		writer.reservedPayload -= slack
-	}
-	if int64(e.result.dataBytes()) != writer.payload {
-		return 0, fmt.Errorf(
-			"%w: published payload %d, data %d",
-			errWindowSize, writer.payload, e.result.dataBytes(),
-		)
-	}
-	charge := relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
-	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
-		return 0, errWindowSize
+	if input == nil || plan == nil {
+		return 0, errWindowInput
 	}
 	if err := cancel.err(); err != nil {
 		return 0, err
 	}
-	e.result.rows = shape.rows
-	e.result.plannedData = e.result.dataBytes()
-	frame.intermediate.release(shape.workCharge)
-	e.resetTransient()
-	return charge, nil
-}
-
-func (e *windowExecutor) resetTransient() {
-	if e == nil {
-		return
+	if e.result.columns != nil && len(input.columns) > 0 && &e.result == input {
+		return 0, errWindowAlias
 	}
-	e.order = e.order[:0]
-	e.sortScratch = e.sortScratch[:0]
-	e.radixPartKeys = e.radixPartKeys[:0]
-	e.radixOrdKeys = e.radixOrdKeys[:0]
-	e.radixPartNull = e.radixPartNull[:0]
-	e.radixOrdNull = e.radixOrdNull[:0]
-	e.radixHist = e.radixHist[:0]
-	e.deque = e.deque[:0]
-	e.dequePos = e.dequePos[:0]
-	e.dequeVals = e.dequeVals[:0]
-	e.extrema = e.extrema[:0]
-	e.groups = e.groups[:0]
-	e.nonNull = e.nonNull[:0]
-	e.distinctEntries = e.distinctEntries[:0]
-	e.numberOut = e.numberOut[:0]
-	e.negative = e.negative[:0]
-	e.aggregate.reset()
-	e.scales.reset()
-	e.rangeTarget.reset()
-	e.rangeCandidate.reset()
-}
-
-func ensureSliceLen[T any](s []T, n int) []T {
-	if n == 0 {
-		return s[:0]
+	var qCancel *qcell.CancelFlag
+	if cancel != nil {
+		qCancel = &qcell.CancelFlag{}
+		if cancel.Canceled() {
+			qCancel.Cancel()
+		}
 	}
-	if cap(s) < n {
-		return make([]T, n)
-	}
-	return s[:n]
-}
-
-func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag) error {
-	e.order = ensureSliceLen(e.order, shape.rows)
-	e.sortScratch = ensureSliceLen(e.sortScratch, shape.rows)
-	partN, ordN, histN := 0, 0, 0
-	if shape.needsRadixPart {
-		partN = shape.rows
-	}
-	if shape.needsRadixOrd {
-		ordN = shape.rows
-	}
-	if shape.needsRadixPart || shape.needsRadixOrd {
-		histN = radix11Passes * radix11Buckets
-	}
-	e.radixPartKeys = ensureSliceLen(e.radixPartKeys, partN)
-	e.radixPartNull = ensureSliceLen(e.radixPartNull, partN)
-	e.radixOrdKeys = ensureSliceLen(e.radixOrdKeys, ordN)
-	e.radixOrdNull = ensureSliceLen(e.radixOrdNull, ordN)
-	e.radixHist = ensureSliceLen(e.radixHist, histN)
-	e.dequePos = ensureSliceLen(e.dequePos, shape.intDequeCap)
-	e.dequeVals = ensureSliceLen(e.dequeVals, shape.intDequeCap)
-	if shape.distinctEntries != 0 && !e.distinctReady {
-		e.distinctSeed = maphash.MakeSeed()
-		e.distinctReady = true
-	}
-	return e.prepareSharedScratch(shape, cancel)
-}
-
-func (e *windowExecutor) prepareSharedScratch(shape windowExecutionShape, cancel *CancelFlag) error {
-	e.sortScratch = ensureSliceLen(e.sortScratch, shape.rows)
-	if shape.needsDeque {
-		e.deque = ensureSliceCap(e.deque, shape.rows)
-	} else {
-		e.deque = e.deque[:0]
-	}
-	e.extrema = ensureSliceLen(e.extrema, shape.extremaEntries)
-	if shape.needsGroups {
-		e.groups = ensureSliceCap(e.groups, shape.rows+1)
-	} else {
-		e.groups = e.groups[:0]
-	}
-	if shape.needsNonNull {
-		e.nonNull = ensureSliceCap(e.nonNull, shape.rows)
-	} else {
-		e.nonNull = e.nonNull[:0]
-	}
-	if shape.distinctSlots == 0 {
-		e.distinctCtrl = e.distinctCtrl[:0]
-		e.distinctSlots = e.distinctSlots[:0]
-		e.distinctGroupMask = 0
-	} else {
-		ctrlLen := shape.distinctSlots + swissGroupWidth
-		e.distinctCtrl = ensureSliceLen(e.distinctCtrl, ctrlLen)
-		if cancel == nil {
-			fillSwissCtrlEmpty(e.distinctCtrl)
-		} else {
-			for i := 0; i < ctrlLen; i += 4096 {
-				if err := cancel.checkpoint(i); err != nil {
-					return err
-				}
-				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])
+	rows := input.rows
+	cols := len(input.columns)
+	var payload int64
+	for c := range cols {
+		for r := range rows {
+			qc := toQCell(cellFromScalar(input.scalarAt(c, r)))
+			payload += int64(qcell.EncodedCellJSONBytes(qc))
+			if qc.Kind == qcell.KindString && len(qc.Text) > 0 && len(qc.Raw) > 0 && bytes.IndexByte(qc.Raw, '\\') >= 0 {
+				payload += int64(len(qc.Text))
 			}
 		}
-		e.distinctSlots = ensureSliceLen(e.distinctSlots, shape.distinctSlots)
-		e.distinctGroupMask = uint64(shape.distinctSlots/swissGroupWidth - 1)
 	}
-	e.distinctEntries = ensureSliceCap(e.distinctEntries, shape.distinctEntries)
-	e.numberOut = ensureSliceCap(e.numberOut, shape.numberOutputBytes)
-	e.negative = ensureSliceCap(e.negative, shape.negativeBytes)
+	if err := e.inSpool.Begin(rows, cols, payload); err != nil {
+		return 0, mapWindowErr(err)
+	}
+	for c := range cols {
+		for r := range rows {
+			if err := cancel.checkpoint(r); err != nil {
+				e.inSpool.Reset()
+				return 0, err
+			}
+			sc, err := e.inSpool.OwnCell(toQCell(cellFromScalar(input.scalarAt(c, r))), qCancel)
+			if err != nil {
+				e.inSpool.Reset()
+				return 0, mapWindowErr(err)
+			}
+			e.inSpool.Columns[c].Cells[r] = sc
+		}
+	}
+	if cap(e.orderScratch) < len(plan.order) {
+		e.orderScratch = make([]windowkernel.OrderKey, len(plan.order))
+	}
+	order := e.orderScratch[:len(plan.order)]
+	for i, k := range plan.order {
+		order[i] = windowkernel.OrderKey{Column: k.column, Descending: k.descending, Nulls: k.nulls}
+	}
+	if cap(e.funcScratch) < len(plan.functions) {
+		e.funcScratch = make([]windowkernel.FunctionSpec, len(plan.functions))
+	}
+	funcs := e.funcScratch[:len(plan.functions)]
+	for i, f := range plan.functions {
+		funcs[i] = windowkernel.FunctionSpec{
+			Kind:    f.kind,
+			Column:  f.column,
+			Offset:  f.offset,
+			Buckets: f.buckets,
+			Nth:     f.nth,
+			Frame: windowkernel.Frame{
+				Unit:      f.frame.unit,
+				Start:     windowkernel.FrameBound{Kind: f.frame.start.kind, Offset: f.frame.start.offset, RangeOffset: toQScalar(f.frame.start.rangeOffset)},
+				End:       windowkernel.FrameBound{Kind: f.frame.end.kind, Offset: f.frame.end.offset, RangeOffset: toQScalar(f.frame.end.rangeOffset)},
+				Exclusion: f.frame.exclusion,
+			},
+			DefaultVal:    toQScalar(f.defaultVal),
+			HasDefault:    f.hasDefault,
+			NullTreatment: f.nullTreatment,
+			FromLast:      f.fromLast,
+			HasFilter:     f.hasFilter,
+			FilterColumn:  f.filterColumn,
+			Distinct:      f.distinct,
+			Float:         f.float,
+			Order:         qcell.ExtremeOrder(f.order),
+		}
+	}
+	if frame != nil {
+		e.budget.Begin(frame.intermediate.remaining())
+	} else {
+		e.budget.Begin(-1)
+	}
+	wkPlan := windowkernel.Plan{Partition: plan.partition, Order: order, Functions: funcs}
+	_, err := e.inner.Execute(&e.inSpool, &wkPlan, &e.budget, qCancel)
+	e.inSpool.Reset()
+	if err != nil {
+		e.result.reset()
+		return 0, mapWindowErr(err)
+	}
+	res := e.inner.Result()
+	outRows := res.Rows
+	outCols := res.ColumnCount()
+	var outPayload int64
+	for c := range outCols {
+		for r := range outRows {
+			outPayload += int64(resultCellPayloadBytes(fromQCell(res.CellAtOrNull(c, r))))
+		}
+	}
+	if err := e.result.begin(outRows, outCols, outPayload); err != nil {
+		e.result.reset()
+		return 0, err
+	}
+	for c := range outCols {
+		for r := range outRows {
+			sc, err := e.result.ownCell(fromQCell(res.CellAtOrNull(c, r)), cancel)
+			if err != nil {
+				e.result.reset()
+				return 0, err
+			}
+			e.result.columns[c].cells[r] = sc
+		}
+	}
+	e.inner.ResetResult()
+	outCharge := relationSpoolRetainedBytes(outRows, outCols, int64(e.result.dataBytes()))
+	if frame != nil {
+		if err := frame.intermediate.reserve("window result", outCharge); err != nil {
+			e.result.reset()
+			return 0, err
+		}
+	}
+	return outCharge, nil
+}
+
+func validateWindowFrame(frame windowRowsFrame, orderKeyCount ...int) error {
+	if len(orderKeyCount) > 1 {
+		return errWindowFrame
+	}
+	count := -1
+	if len(orderKeyCount) == 1 {
+		count = orderKeyCount[0]
+	}
+	return validateWindowFramePlan(frame, count)
+}
+
+func validateWindowFramePlan(frame windowRowsFrame, orderKeys int) error {
+	if frame.unit > windowFrameRange || frame.exclusion > windowExcludeTies ||
+		frame.start.kind > windowUnboundedFollowing || frame.end.kind > windowUnboundedFollowing {
+		return errWindowFrame
+	}
+	if frame.start.kind == windowUnboundedFollowing ||
+		frame.end.kind == windowUnboundedPreceding {
+		return errWindowFrame
+	}
+	if !validateWindowFrameBound(frame.unit, frame.start) ||
+		!validateWindowFrameBound(frame.unit, frame.end) {
+		return errWindowFrame
+	}
+	if frame.unit == windowFrameRange && windowFrameHasOffset(frame) && orderKeys != 1 {
+		return errWindowFrame
+	}
+	if compareWindowBounds(frame.unit, frame.start, frame.end) > 0 {
+		return errWindowFrame
+	}
 	return nil
 }
 
-func (e *windowExecutor) nextPartitionEnd(
-	input *relationSpool,
-	partition []int,
-	start int,
-	cancel *CancelFlag,
-) (int, error) {
-	end := start + 1
-	for end < len(e.order) {
-		equal, err := input.windowPartitionEqual(
-			partition, e.order[start], e.order[end], cancel,
-		)
-		if err != nil {
-			return 0, err
+func validateWindowFrameBound(unit windowFrameUnit, bound windowFrameBound) bool {
+	bounded := bound.kind == windowPreceding || bound.kind == windowFollowing
+	if unit == windowFrameRange {
+		if !bounded {
+			return bound.offset == 0 && windowScalarUnset(bound.rangeOffset)
 		}
-		if !equal {
-			break
+		if bound.offset != 0 || bound.rangeOffset.kind != kindNumber ||
+			len(bound.rangeOffset.num) == 0 {
+			return false
 		}
-		end++
+		offset := filterterm.ParseDecimal(bound.rangeOffset.num)
+		return offset.Zero || !offset.Neg
 	}
-	return end, nil
+	if !windowScalarUnset(bound.rangeOffset) {
+		return false
+	}
+	if !bounded {
+		return bound.offset == 0
+	}
+	return bound.offset >= 0
 }
 
-func (e *windowExecutor) walk(
-	input *relationSpool,
-	plan *windowPlan,
-	shape windowExecutionShape,
-	writer *windowOutputWriter,
-	cancel *CancelFlag,
-) error {
-	e.aggregateBudget.begin(shape.aggregateBytes)
-	for column, function := range plan.functions {
-		if err := cancel.checkpoint(column); err != nil {
-			return err
-		}
-		for start := 0; start < len(e.order); {
-			end, err := e.nextPartitionEnd(input, plan.partition, start, cancel)
-			if err != nil {
-				return err
-			}
-			if err := e.walkPartition(
-				input, plan.order, function, column, start, end, writer, cancel,
-			); err != nil {
-				return err
-			}
-			start = end
-		}
-	}
-	return cancel.err()
+func windowScalarUnset(value scalar) bool {
+	return value.kind == kindNull && !value.bval && len(value.num) == 0 &&
+		!value.isInt && value.ival == 0 && value.sval == "" && value.raw == nil
 }
 
-func (e *windowExecutor) walkPartition(
-	input *relationSpool,
-	order []windowOrderKey,
-	function windowFunctionSpec,
-	outputColumn, start, end int,
-	writer *windowOutputWriter,
-	cancel *CancelFlag,
-) error {
-	count := end - start
-	e.groups = e.groups[:0]
-	e.nonNull = e.nonNull[:0]
-	if windowFunctionUsesFrame(function.kind) && windowFrameNeedsGroups(function.frame) {
-		if err := e.buildWindowGroups(input, order, start, end, cancel); err != nil {
-			return err
+func windowFrameHasOffset(frame windowRowsFrame) bool {
+	return frame.start.kind == windowPreceding || frame.start.kind == windowFollowing ||
+		frame.end.kind == windowPreceding || frame.end.kind == windowFollowing
+}
+
+func compareWindowBounds(unit windowFrameUnit, left, right windowFrameBound) int {
+	left = normalizeZeroWindowBound(left)
+	right = normalizeZeroWindowBound(right)
+	if left.kind != right.kind {
+		if left.kind < right.kind {
+			return -1
 		}
+		return 1
 	}
-	if function.nullTreatment == windowIgnoreNulls {
-		if err := e.buildWindowNonNull(
-			input, function.column, start, end, cancel,
-		); err != nil {
-			return err
+	switch left.kind {
+	case windowPreceding:
+		if unit == windowFrameRange {
+			return compareScalar(right.rangeOffset, left.rangeOffset)
 		}
-	}
-	switch function.kind {
-	case windowRowNumber:
-		for position := 0; position < count; position++ {
-			if err := cancel.checkpoint(position); err != nil {
-				return err
-			}
-			row := e.order[start+position]
-			if err := writer.put(outputColumn, row, windowIntegerCell(position+1)); err != nil {
-				return err
-			}
+		return compareInts(right.offset, left.offset)
+	case windowFollowing:
+		if unit == windowFrameRange {
+			return compareScalar(left.rangeOffset, right.rangeOffset)
 		}
-	case windowRank, windowDenseRank, windowPercentRank:
-		rank, dense := 1, 1
-		lastRatioRank := -1
-		var lastRatioCell Cell
-		for position := 0; position < count; position++ {
-			if err := cancel.checkpoint(position); err != nil {
-				return err
-			}
-			if position != 0 {
-				peer, err := input.windowPeers(
-					order, e.order[start+position-1], e.order[start+position], cancel,
-				)
-				if err != nil {
-					return err
-				}
-				if !peer {
-					rank = position + 1
-					dense++
-				}
-			}
-			cell := windowIntegerCell(rank)
-			if function.kind == windowDenseRank {
-				cell = windowIntegerCell(dense)
-			} else if function.kind == windowPercentRank {
-				if rank != lastRatioRank {
-					var err error
-					lastRatioCell, err = e.windowRatioCell(rank-1, max(count-1, 1))
-					if err != nil {
-						return err
-					}
-					lastRatioRank = rank
-				}
-				cell = lastRatioCell
-			}
-			if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
-				return err
-			}
-		}
-	case windowCumeDist:
-		for groupStart := 0; groupStart < count; {
-			groupEnd := groupStart + 1
-			for groupEnd < count {
-				peer, err := input.windowPeers(
-					order, e.order[start+groupStart], e.order[start+groupEnd], cancel,
-				)
-				if err != nil {
-					return err
-				}
-				if !peer {
-					break
-				}
-				groupEnd++
-			}
-			cell, err := e.windowRatioCell(groupEnd, count)
-			if err != nil {
-				return err
-			}
-			for position := groupStart; position < groupEnd; position++ {
-				if err := cancel.checkpoint(position); err != nil {
-					return err
-				}
-				if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
-					return err
-				}
-			}
-			groupStart = groupEnd
-		}
-	case windowNTile:
-		for position := 0; position < count; position++ {
-			if err := cancel.checkpoint(position); err != nil {
-				return err
-			}
-			tile, err := windowTile(position, count, function.buckets)
-			if err != nil {
-				return err
-			}
-			if err := writer.put(
-				outputColumn, e.order[start+position], windowIntegerCell(tile),
-			); err != nil {
-				return err
-			}
-		}
-	case windowLag, windowLead:
-		for position := 0; position < count; position++ {
-			if err := cancel.checkpoint(position); err != nil {
-				return err
-			}
-			lead := function.kind == windowLead
-			target, ok := windowOffsetPosition(position, count, function.offset, lead)
-			if function.nullTreatment == windowIgnoreNulls {
-				target, ok = windowNonNullOffsetPosition(
-					e.nonNull, position, function.offset, lead,
-				)
-			}
-			cell := nullCell()
-			if ok {
-				cell = cellFromScalar(input.scalarAt(function.column, e.order[start+target]))
-			} else if function.hasDefault {
-				cell = cellFromScalar(function.defaultVal)
-			}
-			if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
-				return err
-			}
-		}
-	case windowCount:
-		if function.distinct {
-			return e.walkSliding(
-				input, order, function, outputColumn, start, end, writer, true, cancel,
-			)
-		}
-		return e.walkCount(input, order, function, outputColumn, start, end, writer, cancel)
-	case windowSum, windowAvg:
-		return e.walkSliding(
-			input, order, function, outputColumn, start, end, writer, function.distinct, cancel,
-		)
-	case windowMin, windowMax:
-		return e.walkExtreme(input, order, function, outputColumn, start, end, writer, cancel)
-	case windowFirstValue, windowLastValue, windowNthValue:
-		group := 0
-		for position := 0; position < count; position++ {
-			if err := cancel.checkpoint(position); err != nil {
-				return err
-			}
-			selection, err := e.resolveWindowFrameSelection(
-				input, order, function.frame, start, position, count, &group, cancel,
-			)
-			if err != nil {
-				return err
-			}
-			target, ok := windowValuePosition(function, selection, e.nonNull)
-			cell := nullCell()
-			if ok {
-				cell = cellFromScalar(input.scalarAt(function.column, e.order[start+target]))
-			}
-			if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
-				return err
-			}
-		}
+		return compareInts(left.offset, right.offset)
 	default:
-		return errWindowPlan
+		return 0
 	}
-	return cancel.err()
 }
 
-func windowFunctionUsesFrame(kind windowFunctionKind) bool {
-	return kind == windowCount || kind == windowSum || kind == windowAvg ||
-		kind == windowMin || kind == windowMax || kind == windowFirstValue ||
-		kind == windowLastValue || kind == windowNthValue
+func normalizeZeroWindowBound(bound windowFrameBound) windowFrameBound {
+	zero := bound.offset == 0
+	if bound.rangeOffset.kind == kindNumber {
+		zero = filterterm.ParseDecimal(bound.rangeOffset.num).Zero
+	}
+	if (bound.kind == windowPreceding || bound.kind == windowFollowing) && zero {
+		bound.kind = windowCurrentRow
+	}
+	return bound
 }
 
-func windowFunctionIsAggregate(kind windowFunctionKind) bool {
-	return kind >= windowCount && kind <= windowMax
+func compareInts(left, right int) int {
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	default:
+		return 0
+	}
 }

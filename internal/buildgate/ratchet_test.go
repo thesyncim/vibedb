@@ -21,8 +21,8 @@ import (
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
 	// files. Ratcheted down after adopting vibemem v0.4.0, vibecodec v0.9.2,
-	// and vibekit v0.9.0.
-	maxProdLibLOC = 508_196
+	// vibekit v0.9.0, and vibedb-ext v0.9.1 windowkernel/fixpoint.
+	maxProdLibLOC = 503_280
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).

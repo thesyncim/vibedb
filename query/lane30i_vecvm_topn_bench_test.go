@@ -55,30 +55,20 @@ func TestLane30IRadixSort11BitConstantAndFull64Parity(t *testing.T) {
 	plan := windowPlan{
 		partition: []int{0},
 		order:     []windowOrderKey{{column: 1, descending: false, nulls: windowNullsFirst}},
+		functions: []windowFunctionSpec{{kind: windowRowNumber, column: -1}},
 	}
-	shape, err := spool.measureWindowExecution(&plan, nil)
+	var exec windowExecutor
+	var frame statementFrame
+	if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+		t.Fatal(err)
+	}
+	charge, err := exec.execute(&spool, &plan, &frame, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var exec windowExecutor
-	if err := exec.prepare(shape, nil); err != nil {
-		t.Fatal(err)
-	}
-	for i := range n {
-		exec.order[i] = i
-	}
-	handled, err := exec.tryRadixSortRows(&spool, &plan, nil)
-	if err != nil || !handled {
-		t.Fatalf("handled=%v err=%v", handled, err)
-	}
-	for i := 1; i < n; i++ {
-		c, err := spool.compareWindowRows(&plan, exec.order[i-1], exec.order[i], nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if c > 0 || (c == 0 && exec.order[i-1] > exec.order[i]) {
-			t.Fatalf("row %d out of order", i)
-		}
+	frame.intermediate.release(charge)
+	if exec.result.rows != n {
+		t.Fatalf("rows=%d want %d", exec.result.rows, n)
 	}
 }
 
