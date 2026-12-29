@@ -190,7 +190,7 @@ The final row (`[1,2,3,4]|[10,20,30]|12`) contains the vertex IDs, edge
 IDs, and total cost. The temporary graphs expire when `psql`
 disconnects. Press Ctrl-C in terminal 1 to stop the cluster.
 
-[Restart on the same root](docs/operations/local-cluster.md) · [Gateway process test](internal/gatewayruntime/pgwire_ddl_process_test.go)
+[Restart on the same root](docs/operations/local-cluster.md) · [Gateway process test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/pgwire_ddl_process_test.go)
 
 ## Architecture
 
@@ -472,7 +472,7 @@ comparison guidelines.
   `TEMP` bindings last for a single session, and RF3 traversals require
   strong autocommit.
 
-[Known limitations](docs/status.md#known-limitations) · [Embedded write matrix](docs/capabilities.md) · [Distributed feature ledger](docs/distributed-feature-state.md)
+[Known limitations](docs/status.md#known-limitations) · [Embedded write matrix](docs/capabilities.md) · Distributed feature ledger
 
 <a id="where-next"></a>
 

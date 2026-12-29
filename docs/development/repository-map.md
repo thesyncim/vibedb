@@ -11,7 +11,7 @@ where the observed result first diverges:
 | Local and remote Go callers disagree | [Session API](../../vibedb.go), [client](../../remote.go), [server](../../remote_server.go), and [frame codec](../../remote_wire.go) |
 | SQL is accepted but the client receives the wrong type | [SQL driver](../../sql/driver/) and [PostgreSQL wire server](../../pgwire/) |
 | A crash changes the rows returned | [Durable tables](../../store/durable/) and [storage I/O](../../pkg/storeio/) |
-| A routed request behaves differently on another node | [Gateway](../../gateway/), [placement](../../distribution/), and [Raft service](../../internal/raftservice/) |
+| A routed request behaves differently on another node | [Gateway](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway), [placement](https://github.com/thesyncim/vibedb-cluster/blob/main/distribution), and [Raft service](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice) |
 | A search result and graph disagree about a generation | [Corpus snapshot publication](https://github.com/thesyncim/vibedb-corpus/blob/main/snapshot.go) |
 
 ## Layer dependencies
@@ -53,7 +53,7 @@ flowchart TD
 | Package | Responsibility |
 | --- | --- |
 | `vibedb` (root) | Direct SQL sessions and transaction callbacks |
-| [`gateway/sql_session.go`](../../gateway/sql_session.go) | Native cluster sessions and cursor ownership |
+| [`gateway/sql_session.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/sql_session.go) | Native cluster sessions and cursor ownership |
 | `store`, `store/durable` | Heap reference engine and file-backed durable table/database engine |
 | [`corpus`](https://github.com/thesyncim/vibedb-corpus), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal, and analysis |
 | `query`, `planner` | Typed query engine, SQL `SELECT` executor, and bounded memo optimizer |

@@ -12,8 +12,6 @@ SCRIPT = Path(__file__).with_name("test-shard.sh").resolve()
 PREFIX = "github.com/thesyncim/vibedb"
 PACKAGES = [PREFIX + suffix for suffix in (
     "", "/store/durable", "/query", "/store", "/sql/driver", "/pgwire",
-    "/cmd/vibedb-gateway", "/cmd/vibedb-shard", "/internal/gatewayruntime",
-    "/internal/raftservice",
     "/new-package", "/store/durable/new-package",
 )]
 
@@ -47,7 +45,7 @@ sys.exit(99)
 
     def test_disjoint_and_complete_including_new_packages(self):
         selected = []
-        for shard in ("durable", "sql", "process", "core"):
+        for shard in ("durable", "sql", "core"):
             result = self.run_shard(shard, "--list")
             self.assertEqual(result.returncode, 0, result.stderr)
             selected.extend(result.stdout.splitlines())
@@ -97,12 +95,12 @@ sys.exit(99)
 
     def test_serial_execution_and_failure_propagation(self):
         self.env["TEST_STATUS"] = "9"
-        result = self.run_shard("process")
+        result = self.run_shard("sql")
         self.assertEqual(result.returncode, 9)
         args = json.loads(result.stdout.splitlines()[-1])
-        self.assertEqual(args, ["test", "-json", "-p=2", "-timeout=25m",
-                                PREFIX + "/cmd/vibedb-gateway", PREFIX + "/cmd/vibedb-shard",
-                                PREFIX + "/internal/gatewayruntime"])
+        self.assertEqual(args, ["test", "-json", "-p=4", "-timeout=25m",
+                                PREFIX + "/query", PREFIX + "/store",
+                                PREFIX + "/sql/driver", PREFIX + "/pgwire"])
 
     def test_core_runs_tests_then_full_vet(self):
         result = self.run_shard("core")

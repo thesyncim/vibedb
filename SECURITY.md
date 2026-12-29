@@ -53,6 +53,6 @@ reuse the original request identity and bytes.
 
 ## Source map
 
-- [Service TLS](internal/servicetls/), [authorization](internal/serviceauthz/) and [Raft identity](internal/rafttransport/identity.go)
+- [Service TLS](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/servicetls), [authorization](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/serviceauthz) and [Raft identity](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/identity.go)
 - [PostgreSQL server](pgwire/server.go) and [SCRAM](pgwire/scram.go)
 - [Cluster security model](docs/design/security.md)

@@ -15,9 +15,9 @@ deliberate protocol faults to verify that each anomaly remains detectable.
 | --- | --- |
 | [History checker](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/doc.go) | Tests whether a recorded history satisfies each consistency property using its self-contained `histcheck.Timestamp`. |
 | [Simulator](../../internal/snapshotmodel/doc_impl_test.go) | Identifies which protocol rules prevent anomalies under controlled failure schedules. |
-| [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Confirms that an untimestamped `read_batch` can fracture a durable write across two groups when one leg is delayed, whereas a read [at one timestamp](as-of-reads.md) does not. |
-| [Commit timestamp test](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` checks that two real RF3 groups commit a shared transaction at one timestamp and verifies the resulting history. |
-| [As-of history tests](../../internal/replicatedstate/closed_timestamp_history_test.go) | `TestAsOfReadsPassTheHistoryChecker` and `TestClosedTimestampReadsPassTheHistoryChecker` must pass against the real before-image window, and `TestAsOfMutationsAreCaught` must trigger `snapshot-inconsistent`. |
+| [RF3 test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/snapshot_history_rf3_test.go) | Confirms that an untimestamped `read_batch` can fracture a durable write across two groups when one leg is delayed, whereas a read [at one timestamp](as-of-reads.md) does not. |
+| [Commit timestamp test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner_rf3_commit_timestamp_test.go) | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` checks that two real RF3 groups commit a shared transaction at one timestamp and verifies the resulting history. |
+| [As-of history tests](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp_history_test.go) | `TestAsOfReadsPassTheHistoryChecker` and `TestClosedTimestampReadsPassTheHistoryChecker` must pass against the real before-image window, and `TestAsOfMutationsAreCaught` must trigger `snapshot-inconsistent`. |
 
 Run the RF3 reproduction and simulator suites from the repository root:
 
@@ -284,7 +284,7 @@ true time and drags every group forward:
 
 - Consensus is abstracted: logs commit in proposal order, leader changes drop
   in-flight proposals, and node-pair cuts affect only the clock protocol
-  (Raft itself is exercised by [`raftsim`](../../internal/raftsim/doc.go)).
+  (Raft itself is exercised by [`raftsim`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftsim/doc.go)).
 - Per-key linearizability cannot catch cross-key real-time anomalies of
   multi-key writes; timestamp checks cover those when histories carry commit
   timestamps, as in the commit timestamp test above.
@@ -300,4 +300,4 @@ true time and drags every group forward:
 
 - Checker: [vibekit/histcheck/doc.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/doc.go), [check.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/check.go), [consistency.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/consistency.go), [linearize.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/linearize.go)
 - Model: [internal/snapshotmodel/doc_impl_test.go](../../internal/snapshotmodel/doc_impl_test.go), [group.go](../../internal/snapshotmodel/group_impl_test.go), [client.go](../../internal/snapshotmodel/client_impl_test.go), [strict.go](../../internal/snapshotmodel/strict_impl_test.go)
-- Tests: [model_test.go](../../internal/snapshotmodel/model_test.go), [strict_test.go](../../internal/snapshotmodel/strict_test.go), [snapshot_history_rf3_test.go](../../internal/raftservice/snapshot_history_rf3_test.go)
+- Tests: [model_test.go](../../internal/snapshotmodel/model_test.go), [strict_test.go](../../internal/snapshotmodel/strict_test.go), [snapshot_history_rf3_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/snapshot_history_rf3_test.go)

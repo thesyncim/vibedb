@@ -142,12 +142,12 @@ Keep two caveats in mind when relying on this record:
 
 | Claim | Test |
 | --- | --- |
-| Every process and durable image must name the exact current grammar; there is no version ordering or mixed-build admission. | `TestUnreleasedRollingRestartBoundary` in [rolling_restart_test.go](../../internal/buildgate/rolling_restart_test.go) |
-| A restart preserves the participant list. Missing nodes and conflicting grammar reports prevent finalization. | `TestUpgradeRosterSurvivesRestart` in [upgrade_state_test.go](../../internal/clusterversion/upgrade_state_test.go) |
-| The version command reports windows and negotiates peers. | `TestClusterVersionCLI` in [cluster_version_test.go](../../cmd/vibedb/cluster_version_test.go) |
-| The upgrade commands drive the record end to end. | `TestClusterUpgradeCLIEndToEnd` in [cluster_upgrade_test.go](../../cmd/vibedb/cluster_upgrade_test.go) |
-| The record survives a crash mid-roll and can be aborted. | `TestRollingUpgradeMidRollCrashRecoveryAndAbort` in [rolling_upgrade_e2e_test.go](../../internal/gatewayruntime/rolling_upgrade_e2e_test.go) |
+| Every process and durable image must name the exact current grammar; there is no version ordering or mixed-build admission. | `TestUnreleasedRollingRestartBoundary` in rolling_restart_test.go |
+| A restart preserves the participant list. Missing nodes and conflicting grammar reports prevent finalization. | `TestUpgradeRosterSurvivesRestart` in [upgrade_state_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterversion/upgrade_state_test.go) |
+| The version command reports windows and negotiates peers. | `TestClusterVersionCLI` in cluster_version_test.go |
+| The upgrade commands drive the record end to end. | `TestClusterUpgradeCLIEndToEnd` in cluster_upgrade_test.go |
+| The record survives a crash mid-roll and can be aborted. | `TestRollingUpgradeMidRollCrashRecoveryAndAbort` in [rolling_upgrade_e2e_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/rolling_upgrade_e2e_test.go) |
 
 ## Source map
 
-- [internal/buildgate/profile.go](../../internal/buildgate/profile.go) · [internal/clusterversion/](../../internal/clusterversion/) · [internal/gatewayruntime/rolling_upgrade_e2e_test.go](../../internal/gatewayruntime/rolling_upgrade_e2e_test.go) · [internal/kubeoperator/upgrade_control.go](../../internal/kubeoperator/upgrade_control.go) · [cmd/vibedb/cluster_version.go](../../cmd/vibedb/cluster_version.go) · [cmd/vibedb/cluster_upgrade.go](../../cmd/vibedb/cluster_upgrade.go)
+- internal/buildgate/profile.go · [internal/clusterversion/](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterversion) · [internal/gatewayruntime/rolling_upgrade_e2e_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/rolling_upgrade_e2e_test.go) · [internal/kubeoperator/upgrade_control.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/kubeoperator/upgrade_control.go) · cmd/vibedb/cluster_version.go · cmd/vibedb/cluster_upgrade.go

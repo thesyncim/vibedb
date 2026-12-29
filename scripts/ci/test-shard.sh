@@ -3,15 +3,15 @@ set -euo pipefail
 
 export GOEXPERIMENT=${GOEXPERIMENT:-simd}
 
-# Keep mmap-heavy durable package binaries serial. Process has two packages;
-# SQL and core use all four package workers available on hosted runners.
-shard=${1:?usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|process|core [--list]}
+# Keep mmap-heavy durable package binaries serial. SQL and core use all four
+# package workers available on hosted runners.
+shard=${1:?usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|core [--list]}
 case "$shard" in
-  durable|durable-compact|durable-churn|durable-large-cache|sql|process|core) ;;
+  durable|durable-compact|durable-churn|durable-large-cache|sql|core) ;;
   *) echo "unknown test shard: $shard" >&2; exit 2 ;;
 esac
 if [[ $# -gt 2 || ( $# -eq 2 && $2 != --list ) ]]; then
-  echo 'usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|process|core [--list]' >&2
+  echo 'usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|core [--list]' >&2
   exit 2
 fi
 
@@ -27,7 +27,6 @@ while IFS= read -r package; do
   case "${package#github.com/thesyncim/vibedb}" in
     /store/durable) owner=durable ;;
     /query|/store|/sql/*|/pgwire) owner=sql ;;
-    /cmd/vibedb-gateway|/cmd/vibedb-shard|/internal/gatewayruntime) owner=process ;;
     *) owner=core ;;
   esac
   if [[ "$owner" == "$package_shard" ]]; then
@@ -53,7 +52,6 @@ pressure_tests='^(TestFilePrimaryChurnQualification|TestFilePrimaryLargerThanCac
 compact_tests='^TestCompact'
 package_parallelism=1
 case "$shard" in
-  process) package_parallelism=2 ;;
   sql|core) package_parallelism=4 ;;
 esac
 test_args=(-json "-p=${package_parallelism}" -timeout=25m)

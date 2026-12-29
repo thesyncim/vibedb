@@ -14,10 +14,10 @@ the state machine has recomputed the digest chain that binds them. After a yes
 vote, every release page succeeds, and no reader observes a subset of the
 transaction as its final state.
 
-The [replicated state machine](../../internal/replicatedstate/transaction_paged_apply.go)
+The [replicated state machine](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_paged_apply.go)
 implements the commands, page rows, digest chain, release, abort, recovery
 reads, and reopen checks. The gateway's interactive participant
-([replicated_paged_target.go](../../gateway/replicated_paged_target.go)) emits
+([replicated_paged_target.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_paged_target.go)) emits
 them. RF3 transactions, autocommit statements, and `COPY` therefore have no row
 ceiling, and the coordinator has no key or byte ceiling: the gateway workspace
 and the participant spill past bounded heaps and stream large group write sets
@@ -32,12 +32,12 @@ Gateway profiles permit 50,000 to 10 million mutations per transaction
 places still observe it, and neither limits a transaction:
 
 - The one-request planner
-  ([replicated_sql_targets.go](../../gateway/replicated_sql_targets.go)) refuses
+  ([replicated_sql_targets.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_targets.go)) refuses
   a 257th mutation for one relation in one group with
   `ErrTransactionMutationLimit`. The refusal precedes any proposal and moves the
   statement to the interactive path.
 - Materialized-view population
-  ([matview_rows.go](../../gateway/matview_rows.go)) commits separate batches of
+  ([matview_rows.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/matview_rows.go)) commits separate batches of
   at most 256 rows, or fewer when the batch reaches its byte bound, before it
   binds the view name.
 
@@ -223,7 +223,7 @@ MutationDigest = SHA-256("vibedb/txn/page-root\x00" || c_n || n as u64 little-en
 ```
 
 Here `D_i` is the canonical mutation digest of page `i` as computed by the
-outer decoder ([command.go](../../internal/replication/command.go)). The state
+outer decoder ([command.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/command.go)). The state
 machine recomputes `D_i` from the page's relation bytes
 (`CommandView.RelationMutationDigest`) rather than trusting a caller-supplied
 field, and the outer decoder skips its single-command digest check for paged
@@ -264,7 +264,7 @@ so cross-page duplicates vote `ResultUniqueIndexViolation`.
 ## Readers see all or nothing
 
 - Client range and scan reads fail while `TransactionIntentRows != 0` in the
-  group ([data_read.go](../../internal/replicatedstate/data_read.go)),
+  group ([data_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/data_read.go)),
   preventing current-time scans from observing partially released targets. The
   one exception is internal: an online schema copy pins committed rows through
   `CommittedDataReadCutInto` and receives each later release through its
@@ -279,7 +279,7 @@ so cross-page duplicates vote `ResultUniqueIndexViolation`.
 - Every release page publishes at the decided commit timestamp even across
   interleaved foreign entries, raising the entry clock identically to
   `ApplyReleaseTarget` (`planTargetTransition`). The multi-group pattern in
-  [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go)
+  [closed_timestamp_history_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/closed_timestamp_history_test.go)
   tests this with interleaved foreign writes.
 
 ## Recovery
@@ -480,9 +480,9 @@ chunked snapshot streaming, and asynchronous release. See
 
 | Concern | Source | Tests |
 | --- | --- | --- |
-| Command grammar and chain | [internal/distributedtxn](../../internal/distributedtxn/) | [replicated_paged_test.go](../../internal/distributedtxn/replicated_paged_test.go) |
-| Stage, vote, release, abort | [transaction_paged_apply.go](../../internal/replicatedstate/transaction_paged_apply.go) | [transaction_paged_test.go](../../internal/replicatedstate/transaction_paged_test.go) |
-| Record encoding | [transaction_codec.go](../../internal/replicatedstate/transaction_codec.go) | [transaction_paged_codec_test.go](../../internal/replicatedstate/transaction_paged_codec_test.go) |
-| Split, stage, resolve, fence | [replicated_paged_target.go](../../gateway/replicated_paged_target.go), [replicated_participant_store_resolve.go](../../gateway/replicated_participant_store_resolve.go) | [replicated_paged_target_test.go](../../gateway/replicated_paged_target_test.go), [replicated_paged_target_live_test.go](../../gateway/replicated_paged_target_live_test.go) |
-| Streaming write sets | [replicated_participant_stream.go](../../gateway/replicated_participant_stream.go) | [rf3_paged_lease_test.go](../../gateway/rf3_paged_lease_test.go) |
-| Abort by the recovery service | [replicated_request_recovery_service.go](../../gateway/replicated_request_recovery_service.go) | [replicated_request_recovery_abort_test.go](../../gateway/replicated_request_recovery_abort_test.go) |
+| Command grammar and chain | [internal/distributedtxn](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn) | [replicated_paged_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/replicated_paged_test.go) |
+| Stage, vote, release, abort | [transaction_paged_apply.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_paged_apply.go) | [transaction_paged_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_paged_test.go) |
+| Record encoding | [transaction_codec.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_codec.go) | [transaction_paged_codec_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_paged_codec_test.go) |
+| Split, stage, resolve, fence | [replicated_paged_target.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_paged_target.go), [replicated_participant_store_resolve.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_participant_store_resolve.go) | [replicated_paged_target_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_paged_target_test.go), [replicated_paged_target_live_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_paged_target_live_test.go) |
+| Streaming write sets | [replicated_participant_stream.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_participant_stream.go) | [rf3_paged_lease_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/rf3_paged_lease_test.go) |
+| Abort by the recovery service | [replicated_request_recovery_service.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_service.go) | [replicated_request_recovery_abort_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_abort_test.go) |

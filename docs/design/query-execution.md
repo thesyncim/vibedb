@@ -144,7 +144,7 @@ Every cluster `SELECT` executes on one of two paths:
 1. **Pushed-down plan.** Each shard evaluates the statement (or its partial
    aggregate) against a single data cut and sends one reply. The gateway
    combines replies via a k-way merge for `ORDER BY`, partial-state merging
-   for grouping, or the [coordinator](../../gateway/coordinator_query.go) for
+   for grouping, or the [coordinator](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/coordinator_query.go) for
    joins and nested queries; replies outgrowing their tier continue as
    [shard cursors](#shard-cursors). Each RPC attempt is bounded by the
    statement's execution deadline plus transport timeout. Over `pgwire`, that
@@ -274,7 +274,7 @@ result bounds instead of spilling.
 
 The following gaps prevent cluster execution from being bounded purely by
 memory, as measured by `TestClusterLargeQueryProbe` in
-[integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go):
+integration/pgclient:
 
 - **Some merged results are still collected.** Aggregates, groups, `DISTINCT`,
   and full-text plans still collect the merged result under gateway row and
@@ -289,7 +289,7 @@ memory, as measured by `TestClusterLargeQueryProbe` in
   groups execute at the gateway; exchange mailboxes handle only grouped
   aggregates.
 - **Read-write scans track individual keys.** The coordinator spills large read
-  sets to disk. A [regression test](../../internal/distributedtxn/interactive_wide_test.go)
+  sets to disk. A [regression test](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_wide_test.go)
   verifies a conflict on key 65,537 against an in-memory participant; it does
   not qualify every RF3 SQL plan.
 

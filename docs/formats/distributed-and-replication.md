@@ -50,7 +50,7 @@ the Castagnoli polynomial (`internal/crc32c.Table` / `storeio.PageChecksum`).
 ### `CSB2`: multi-column streaming wire frame
 
 Implemented in
-[`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go).
+[`internal/colwire/stream_frame_v2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/stream_frame_v2.go).
 `StreamBatchEncoder` emits strictly ordered frames (`frameSeq = 0, 1, 2, ...`)
 carrying FOR-delta integers, `ALP1` floats/decimals, cross-frame `CSD1`
 dictionaries, and `CSW1` structural/LZ4 text columns. On decode failure,
@@ -84,9 +84,9 @@ for compressed-domain pushdown.
 ### `CSD1` and `CSW1`: streaming delta dictionary and structural column
 
 Implemented in
-[`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go)
+[`internal/colwire/stream_dict.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/stream_dict.go)
 (with direct `pgwire` consumer helpers in
-[`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go)).
+[`pgwire/csb2_direct.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pgwirecluster/csb2_direct.go)).
 
 **`CSD1` (cross-frame delta dictionary, 24-byte header + deltas + bitpacked IDs + 4-byte CRC32C):**
 
@@ -124,8 +124,8 @@ bit, or generation mismatch rolls back appended dictionary entries and returns
 ### `CWPT`: zero-transcode storage passthrough frame
 
 Implemented in
-[`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) and
-[`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go).
+[`internal/colwire/passthrough.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/passthrough.go) and
+[`internal/colwire/passthrough_pushdown.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/passthrough_pushdown.go).
 `CWPT` carries raw `storeio.RawColumnStream` payloads straight from a shard's
 compact storage leaf to the receiver.
 
@@ -166,10 +166,10 @@ exclusive; `passthroughFlagRowMask` is exclusive with both):
 ### `CSBA`: adaptive sparse-filter envelope
 
 Produced by `sqlReadSink.tryAppendCSBA` in
-[`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go)
+[`shardservice/replicated_query_encode.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_query_encode.go)
 and validated by `parseCSBAFrame` in
-[`shardservice/result_rows.go`](../../shardservice/result_rows.go) and
-[`pgwire/csba.go`](../../internal/pgwirecluster/csba.go).
+[`shardservice/result_rows.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/result_rows.go) and
+[`pgwire/csba.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pgwirecluster/csba.go).
 
 When a filtered `CWPT` leaf selects strictly fewer than half its rows
 (`keepRows * 2 < frame.Rows`), the shard attempts to repack only the surviving
@@ -197,9 +197,9 @@ Body layout inside `bodyLen`:
 ### `XCB2`: columnar exchange block framing
 
 Implemented in
-[`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) and
+[`internal/exchange/block_csb2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block_csb2.go) and
 dispatched by `ReadBlock` / `BlockDecoder.Read` in
-[`internal/exchange/block.go`](../../internal/exchange/block.go).
+[`internal/exchange/block.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block.go).
 
 As a little-endian `uint32`, `"XCB2"` is `0x32424358` (~843 MiB), far above
 `MaxBatchBytes` (`4 MiB`), so `isXCB2` separates `XCB2` from `colwire` v1
@@ -207,18 +207,18 @@ blocks without ambiguity.
 
 | Constant | Value | Source |
 | --- | --- | --- |
-| `MaxProducers` | `1,024` | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxQueuedBatches` | `4,096` | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxProducerBatches` | `64` | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxBatchRows` | `65,536` (`64 << 10`) | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxBatchBytes` | `4 MiB` | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxMailboxRows` | `16,777,216` (`16 << 20`) | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxMailboxBytes` | `1 GiB` | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `MaxBlockColumns` | `65,536` (`1 << 16`) | [`internal/exchange/block.go`](../../internal/exchange/block.go) |
-| `MaxBlockCells` | `1,048,576` (`1 << 20`) | [`internal/exchange/block.go`](../../internal/exchange/block.go) |
-| `maxDecodedBlock` | `16 MiB` (`4 * MaxBatchBytes`) | [`internal/exchange/block.go`](../../internal/exchange/block.go) |
-| `xcb2MinRows` | `2` | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) |
-| `xcb2LZ4MinBytes` | `256` (applied only when `nComp + 4 < rawLen - rawLen/8`) | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) |
+| `MaxProducers` | `1,024` | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxQueuedBatches` | `4,096` | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxProducerBatches` | `64` | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxBatchRows` | `65,536` (`64 << 10`) | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxBatchBytes` | `4 MiB` | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxMailboxRows` | `16,777,216` (`16 << 20`) | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxMailboxBytes` | `1 GiB` | [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `MaxBlockColumns` | `65,536` (`1 << 16`) | [`internal/exchange/block.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block.go) |
+| `MaxBlockCells` | `1,048,576` (`1 << 20`) | [`internal/exchange/block.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block.go) |
+| `maxDecodedBlock` | `16 MiB` (`4 * MaxBatchBytes`) | [`internal/exchange/block.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block.go) |
+| `xcb2MinRows` | `2` | [`internal/exchange/block_csb2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block_csb2.go) |
+| `xcb2LZ4MinBytes` | `256` (applied only when `nComp + 4 < rawLen - rawLen/8`) | [`internal/exchange/block_csb2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block_csb2.go) |
 
 **Header layout (`8 + colCount + 4` bytes):**
 
@@ -254,10 +254,10 @@ fall back transparently to `colwire` v1.
 ### `VZT1` and `DBLM1`: zero-transcode shard streaming and predicate transfer
 
 Implemented in
-[`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go),
-[`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go),
-[`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go), and
-[`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go).
+[`gateway/zero_transcode_stream.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/zero_transcode_stream.go),
+[`gateway/exchange_grouped.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/exchange_grouped.go),
+[`gateway/distributed_agg_vzt1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_agg_vzt1.go), and
+[`gateway/distributed_predicate_transfer.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_predicate_transfer.go).
 
 **`VZT1` header (32 bytes, default max frame `64 MiB`):**
 
@@ -310,7 +310,7 @@ headers inside `VZT1` share the single 5-byte magic `"DBLM1"`
 
 Implemented in
 [`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) and
-[`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go).
+[`shardservice/exprjit_pushdown.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/exprjit_pushdown.go).
 
 - **`EJI1` (`0x45 0x4a 0x49 0x31`, LE u32 `0x31494a45`):** 20-byte header
   (`IRWireVersion = 1`) carrying portable verified `exprjit` IR nodes with a
@@ -332,10 +332,10 @@ envelope (`VDBCMD\x00\x00`) whose relation batches use raw mutation records,
 ### `VDBCMD\x00\x00` and `VDBCMP\x00\x00`: command and completion envelopes
 
 Implemented in
-[`internal/replication/command.go`](../../internal/replication/command.go),
-[`internal/replication/command_encode.go`](../../internal/replication/command_encode.go),
-[`internal/replication/completion.go`](../../internal/replication/completion.go),
-and [`internal/replication/types.go`](../../internal/replication/types.go).
+[`internal/replication/command.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/command.go),
+[`internal/replication/command_encode.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/command_encode.go),
+[`internal/replication/completion.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/completion.go),
+and [`internal/replication/types.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/types.go).
 
 Both envelopes use **little-endian** integers and an **8-byte trailer**
 containing `crc32c(u32 LE)` followed immediately by `^crc32c(u32 LE)` over
@@ -390,7 +390,7 @@ and the 8-byte `CRC32C || ^CRC32C` trailer.
 ### `RMB1`: replicated mutation batch codec
 
 Implemented in
-[`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go)
+[`internal/replication/compact_batch_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/compact_batch_codec.go)
 with template/cursor helpers in `compact_batch_template.go` and
 `compact_batch_cursor.go`.
 
@@ -413,7 +413,7 @@ smaller. `CompactBatchCursor.Open` auto-dispatches on `"VCR1"` vs `"RMB1"`.
 ### `VCR1`: vectorized columnar Raft batch codec
 
 Implemented in
-[`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go)
+[`internal/replication/vcr1_columnar_batch_log.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/vcr1_columnar_batch_log.go)
 (helpers in `vcr1_integer.go`, `vcr1_string.go`, `compact_batch_vcr1.go`).
 
 | Offset | Bytes | Type | Field / constraint |
@@ -448,9 +448,9 @@ mode (`padWidth` in bits `7..0`), bit `40` = transposed flat JSON value mode
 ### `JID1` and `JCP1`: apply-time JSON patch descriptors
 
 Implemented in
-[`internal/replication/json_delta.go`](../../internal/replication/json_delta.go)
+[`internal/replication/json_delta.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/json_delta.go)
 and materialized at apply time in
-[`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go)
+[`internal/replicatedstate/json_delta.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/json_delta.go)
 (bounded `memlife.BytePool` scratch `jsonDeltaRowsPool`). Both evaluate at
 Raft apply time against the live row so retries and failover replay the
 logical operation rather than a gateway preimage:
@@ -472,8 +472,8 @@ logical operation rather than a gateway preimage:
 ### `VDBRSM\x00\x00` and hidden transaction state records
 
 Implemented in
-[`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go)
-and [`internal/replicatedstate/transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go).
+[`internal/replicatedstate/state_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/state_codec.go)
+and [`internal/replicatedstate/transaction_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_codec.go).
 Every record in `internal/replicatedstate` uses **little-endian** integers and
 a trailing **32-byte domain-separated SHA-256** checksum over `domain || body`.
 
@@ -497,8 +497,8 @@ a trailing **32-byte domain-separated SHA-256** checksum over `domain || body`.
 ### `VDBSNAP\x00` snapshot artifacts and `UCT1` chunk compression
 
 Implemented in
-[`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go)
-and [`internal/replicatedstate/snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go).
+[`internal/replicatedstate/snapshot_artifact.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact.go)
+and [`internal/replicatedstate/snapshot_uct1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_uct1.go).
 
 An artifact stream consists of four magic-tagged, domain-SHA-256-sealed record
 types: `VDBSNAP\x00` (64-byte fixed header prefix), `VDBSREL\x00` (128-byte
@@ -518,21 +518,21 @@ RPC framing).
 
 | Magic | Hex (LE u32) | Fixed header | Role & source |
 | --- | --- | ---: | --- |
-| `VTC1` | `0x31435456` | `48 B` (+ `76 B`/target) | Inline coordinator record (`<= 64` targets, `<= 32 KiB`); [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
-| `VTP1` | `0x31505456` | `120 B` | Target staging record (`<= 256` intent scopes, `<= 16 MiB` mutation); [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
-| `VTX1` | `0x31585456` | `32 B` | Interactive MVCC decision record (`ver=1` or `2`; distinct from `storeio` `VTD1` `TableDict`); [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
-| `VTI1` | `0x31495456` | `44 B` | Interactive MVCC write-intent record; [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
-| `VTCI` | `0x49435456` | `44 B` (+ `8 B`/participant) | Interactive transaction coordinator lease record; [`internal/distributedtxn/interactive_record.go`](../../internal/distributedtxn/interactive_record.go) |
-| `VTJ1` | `0x314a5456` | `40 B` | Local transaction journal entry; [`internal/distributedtxn/journal.go`](../../internal/distributedtxn/journal.go) |
-| `VTCT` | `0x54435456` | `37 B` total | Compacted coordinator tombstone; [`internal/distributedtxn/journal.go`](../../internal/distributedtxn/journal.go) |
-| `VTTT` | `0x54545456` | `68 B` total | Compacted target tombstone; [`internal/distributedtxn/journal.go`](../../internal/distributedtxn/journal.go) |
-| `VTM1` | `0x314d5456` | `32 B` (+ `80 B`/entry fixed) | Segmented manifest page (`64 KiB` max page, `64 MiB` max manifest); [`internal/distributedtxn/manifest.go`](../../internal/distributedtxn/manifest.go) |
-| `VTCM` | `0x4d435456` | `112 B` (+ `4 B` CRC) | Manifest coordinator descriptor (`ReplicatedManifestCoordinatorRecordBytes = 116`); [`internal/distributedtxn/manifest.go`](../../internal/distributedtxn/manifest.go) |
+| `VTC1` | `0x31435456` | `48 B` (+ `76 B`/target) | Inline coordinator record (`<= 64` targets, `<= 32 KiB`); [`internal/distributedtxn/codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/codec.go) |
+| `VTP1` | `0x31505456` | `120 B` | Target staging record (`<= 256` intent scopes, `<= 16 MiB` mutation); [`internal/distributedtxn/codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/codec.go) |
+| `VTX1` | `0x31585456` | `32 B` | Interactive MVCC decision record (`ver=1` or `2`; distinct from `storeio` `VTD1` `TableDict`); [`internal/distributedtxn/interactive_mvcc.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go) |
+| `VTI1` | `0x31495456` | `44 B` | Interactive MVCC write-intent record; [`internal/distributedtxn/interactive_mvcc.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go) |
+| `VTCI` | `0x49435456` | `44 B` (+ `8 B`/participant) | Interactive transaction coordinator lease record; [`internal/distributedtxn/interactive_record.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_record.go) |
+| `VTJ1` | `0x314a5456` | `40 B` | Local transaction journal entry; [`internal/distributedtxn/journal.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal.go) |
+| `VTCT` | `0x54435456` | `37 B` total | Compacted coordinator tombstone; [`internal/distributedtxn/journal.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal.go) |
+| `VTTT` | `0x54545456` | `68 B` total | Compacted target tombstone; [`internal/distributedtxn/journal.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal.go) |
+| `VTM1` | `0x314d5456` | `32 B` (+ `80 B`/entry fixed) | Segmented manifest page (`64 KiB` max page, `64 MiB` max manifest); [`internal/distributedtxn/manifest.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/manifest.go) |
+| `VTCM` | `0x4d435456` | `112 B` (+ `4 B` CRC) | Manifest coordinator descriptor (`ReplicatedManifestCoordinatorRecordBytes = 116`); [`internal/distributedtxn/manifest.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/manifest.go) |
 
 ### `VTRC`: replicated transaction control body
 
 Implemented in
-[`internal/distributedtxn/replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go).
+[`internal/distributedtxn/replicated_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/replicated_codec.go).
 Carried inside `VDBCMD\x00\x00` kind `7` (`CommandTransaction`) without
 duplicating the outer command's native relation mutation batches.
 
@@ -568,7 +568,7 @@ duplicating the outer command's native relation mutation batches.
 ### Distributed row-lock wire (`Op-18` request / `Kind-19` result)
 
 Implemented in
-[`shardservice/row_lock_wire.go`](../../shardservice/row_lock_wire.go). All
+[`shardservice/row_lock_wire.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_wire.go). All
 multi-byte integers are **big-endian**. `MaxReplicatedRowLockKeys = 1,024`.
 
 **Request (`rowLockRequestHeaderBytes = 47` bytes + key entries):**
@@ -597,8 +597,8 @@ Bit `i` (LSB-first) indicates whether key `i` was acquired or verified held.
 ### `VDRF`: Raft peer transport framing
 
 Implemented in
-[`internal/rafttransport/frame.go`](../../internal/rafttransport/frame.go) and
-[`internal/rafttransport/stream.go`](../../internal/rafttransport/stream.go).
+[`internal/rafttransport/frame.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/frame.go) and
+[`internal/rafttransport/stream.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/stream.go).
 All integers in `VDRF` frames are **big-endian**. Every frame on an
 authenticated peer stream is prefixed by a 4-byte unsigned length
 (`StreamRecordHeaderBytes = 4`).
@@ -629,7 +629,7 @@ authentication material; peer identity is bound strictly by mTLS.
 ### Peer TLS identity and traffic-class ALPN separation
 
 Implemented in
-[`internal/rafttransport/identity.go`](../../internal/rafttransport/identity.go).
+[`internal/rafttransport/identity.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/identity.go).
 Leaf certificates carry a 48-byte private enterprise X.509 extension
 (`1.3.6.1.4.1.<enterprise>.1.1`) binding `(TrustDomain, NodeID)`. Each
 protocol plane uses a distinct TLS ALPN so a credential from one surface
@@ -652,7 +652,7 @@ OID, identity, build profile, or leaf `SubjectPublicKeyInfo`.
 ### `VDBGATE\x00`: internal build compatibility preface
 
 Implemented in
-[`internal/buildgate/preface.go`](../../internal/buildgate/preface.go). Fixed
+`internal/buildgate/preface.go`. Fixed
 `104`-byte preface (`PrefaceBytes`) exchanged during peer handshake:
 
 | Offset | Bytes | Type | Field |
@@ -666,7 +666,7 @@ Implemented in
 ### `VBENROL\x00` / `VBENACK\x00`: enrollment control RPC
 
 Implemented in
-[`internal/rafttransport/enrollment_control.go`](../../internal/rafttransport/enrollment_control.go).
+[`internal/rafttransport/enrollment_control.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/enrollment_control.go).
 Multiplexed on `TrafficShardControl` via `shardcontrol.Mux` discriminator
 `"VBENROL\x00"`. Carries a fixed 232-byte `membershipgrant.Grant` plus
 intent coordinates and a bounded endpoint string. Replies are `"VBENACK\x00"`
@@ -676,7 +676,7 @@ registry's actual current `DirectoryRevision`).
 ### `internal/multiraft`: bounded single-owner scheduling
 
 Implemented in
-[`internal/multiraft/host.go`](../../internal/multiraft/host.go). `Host`
+[`internal/multiraft/host.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/multiraft/host.go). `Host`
 schedules Raft groups on one strict single-owner lane (zero hidden goroutines,
 no wall clock, no sockets). `ExecutionLanes` partitions groups
 deterministically across independent `Host` instances.
@@ -694,7 +694,7 @@ deterministically across independent `Host` instances.
 
 ### Snapshot transfer (`VBSNAP\x00\x00`, `VBSREQ\x00\x00`, `BKI1`) and split artifacts (`VBSPREQ\x00`)
 
-- **Snapshot transfer** ([`internal/snapshottransfer/descriptor.go`](../../internal/snapshottransfer/descriptor.go), [`service.go`](../../internal/snapshottransfer/service.go), [`bki1_wire.go`](../../internal/snapshottransfer/bki1_wire.go)):
+- **Snapshot transfer** ([`internal/snapshottransfer/descriptor.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/descriptor.go), [`service.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/service.go), [`bki1_wire.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/bki1_wire.go)):
   - `VBSNAP\x00\x00` fixed `232`-byte **big-endian** transfer descriptor binding
     `GroupKey`, source/target member IDs, `TargetStore(16)`, incarnations,
     `SchemaGeneration`, `ReplicaSetVersion`, `SnapshotIndex`, `SnapshotTerm`,
@@ -708,7 +708,7 @@ deterministically across independent `Host` instances.
     default `64 KiB`), 12-byte chunk headers (`chunkFlagLZ4 = 0x01`) + 4-byte
     CRC32C, and 36-byte EOF trailer (`chunkCount(u64) | totalRawBytes(u64) | totalRawCRC(u32) | trailerCRC(u32)`).
     Pooled through `imageblock.BorrowBKI1Codec`.
-- **Range-split artifact transfer** ([`internal/splitartifact/protocol.go`](../../internal/splitartifact/protocol.go)):
+- **Range-split artifact transfer** ([`internal/splitartifact/protocol.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/splitartifact/protocol.go)):
   - Multiplexed on the shared `TrafficSnapshot` listener using discriminator
     `"VBSPREQ\x00"` (`RequestBytes = 136`, `IdentityBytes = 112`, big-endian)
     and reply magic `"VBSPRES\x00"` (`ResponseBytes = 72`; status `1` Chunk,
@@ -718,8 +718,8 @@ deterministically across independent `Host` instances.
 ## 5.5 Shared Shard RPC Framing and Lane Codecs
 
 Implemented in
-[`shardservice/wire_frame_shared.go`](../../shardservice/wire_frame_shared.go)
-and [`shardservice/codec_lanes.go`](../../shardservice/codec_lanes.go).
+[`shardservice/wire_frame_shared.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/wire_frame_shared.go)
+and [`shardservice/codec_lanes.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/codec_lanes.go).
 
 Every `shardservice` RPC frame uses a **5-byte big-endian outer header**:
 `tag(u8) | length(u32 BE)` where `length` equals `4 + bodyLen` (read and
@@ -764,24 +764,24 @@ validated against `replicatedFrameByteBudget` before allocation;
 
 | Topic | Source |
 | --- | --- |
-| `CSB2` multi-column stream frame | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`, `OpenCSB2FrameView`) |
-| `CSD1` delta dict & `CSW1` structural/ALP1 | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`, `StreamDictDecoder`, `OpenALPWire`), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go) |
-| `CWPT` passthrough & masked/multi-shape | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go) (`PassthroughDecoder`) |
-| `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](../../shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) |
-| `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go), [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
-| `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go) |
-| `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`, `distBloomFrame`) |
-| `EJI1` IR & `PJA1` partial agg pushdown | [`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) (`IRWireMagic`), [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) (`ShardExprJITExecutor`) |
-| `VDBCMD` & `VDBCMP` envelopes | [`internal/replication/command.go`](../../internal/replication/command.go), [`command_encode.go`](../../internal/replication/command_encode.go), [`completion.go`](../../internal/replication/completion.go), [`types.go`](../../internal/replication/types.go) |
-| `RMB1` & `VCR1` mutation batch codecs | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go), [`vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
-| `JID1` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |
-| `VDBRSM` & transaction state codecs | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
-| `VDBSNAP` artifacts & `UCT1` chunks | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
-| `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go), [`interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go), [`journal.go`](../../internal/distributedtxn/journal.go), [`manifest.go`](../../internal/distributedtxn/manifest.go), [`replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go) |
-| Row-lock wire (`Op-18` / `Kind-19`) | [`shardservice/row_lock_wire.go`](../../shardservice/row_lock_wire.go) (`AppendReplicatedRowLockRequest`, `OpenReplicatedRowLockResultValue`) |
-| `VDRF` Raft transport, TLS & enrollment | [`internal/rafttransport/frame.go`](../../internal/rafttransport/frame.go), [`stream.go`](../../internal/rafttransport/stream.go), [`identity.go`](../../internal/rafttransport/identity.go), [`enrollment_control.go`](../../internal/rafttransport/enrollment_control.go) |
-| `VDBGATE` internal build preface | [`internal/buildgate/preface.go`](../../internal/buildgate/preface.go) (`AppendPreface`, `OpenPreface`) |
-| Multi-Raft scheduler | [`internal/multiraft/host.go`](../../internal/multiraft/host.go) (`Host`, `ExecutionLanes`) |
-| `VBSNAP`, `VBSREQ`, `BKI1` snapshot transfer | [`internal/snapshottransfer/descriptor.go`](../../internal/snapshottransfer/descriptor.go), [`service.go`](../../internal/snapshottransfer/service.go), [`bki1_wire.go`](../../internal/snapshottransfer/bki1_wire.go), [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go) |
-| `VBSPREQ` / `VBSPRES` split artifact stream | [`internal/splitartifact/protocol.go`](../../internal/splitartifact/protocol.go) |
-| Shared shard RPC framing & lanes | [`shardservice/wire_frame_shared.go`](../../shardservice/wire_frame_shared.go), [`shardservice/codec_lanes.go`](../../shardservice/codec_lanes.go) |
+| `CSB2` multi-column stream frame | [`internal/colwire/stream_frame_v2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`, `OpenCSB2FrameView`) |
+| `CSD1` delta dict & `CSW1` structural/ALP1 | [`internal/colwire/stream_dict.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/stream_dict.go) (`StreamDictEncoder`, `StreamDictDecoder`, `OpenALPWire`), [`pgwire/csb2_direct.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pgwirecluster/csb2_direct.go) |
+| `CWPT` passthrough & masked/multi-shape | [`internal/colwire/passthrough.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/passthrough.go), [`internal/colwire/passthrough_pushdown.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire/passthrough_pushdown.go) (`PassthroughDecoder`) |
+| `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pgwirecluster/csba.go) |
+| `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block_csb2.go), [`internal/exchange/block.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/block.go), [`internal/exchange/mailbox.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange/mailbox.go) |
+| `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_agg_vzt1.go) |
+| `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`, `distBloomFrame`) |
+| `EJI1` IR & `PJA1` partial agg pushdown | [`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) (`IRWireMagic`), [`shardservice/exprjit_pushdown.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/exprjit_pushdown.go) (`ShardExprJITExecutor`) |
+| `VDBCMD` & `VDBCMP` envelopes | [`internal/replication/command.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/command.go), [`command_encode.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/command_encode.go), [`completion.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/completion.go), [`types.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/types.go) |
+| `RMB1` & `VCR1` mutation batch codecs | [`internal/replication/compact_batch_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/compact_batch_codec.go), [`vcr1_columnar_batch_log.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/vcr1_columnar_batch_log.go) |
+| `JID1` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/json_delta.go) |
+| `VDBRSM` & transaction state codecs | [`internal/replicatedstate/state_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/state_codec.go), [`transaction_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_codec.go) |
+| `VDBSNAP` artifacts & `UCT1` chunks | [`internal/replicatedstate/snapshot_artifact.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/snapshot_uct1.go) |
+| `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/codec.go), [`interactive_mvcc.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_record.go), [`journal.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/journal.go), [`manifest.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/manifest.go), [`replicated_codec.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/replicated_codec.go) |
+| Row-lock wire (`Op-18` / `Kind-19`) | [`shardservice/row_lock_wire.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/row_lock_wire.go) (`AppendReplicatedRowLockRequest`, `OpenReplicatedRowLockResultValue`) |
+| `VDRF` Raft transport, TLS & enrollment | [`internal/rafttransport/frame.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/frame.go), [`stream.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/stream.go), [`identity.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/identity.go), [`enrollment_control.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/enrollment_control.go) |
+| `VDBGATE` internal build preface | `internal/buildgate/preface.go` (`AppendPreface`, `OpenPreface`) |
+| Multi-Raft scheduler | [`internal/multiraft/host.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/multiraft/host.go) (`Host`, `ExecutionLanes`) |
+| `VBSNAP`, `VBSREQ`, `BKI1` snapshot transfer | [`internal/snapshottransfer/descriptor.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/descriptor.go), [`service.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/service.go), [`bki1_wire.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/bki1_wire.go), [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go) |
+| `VBSPREQ` / `VBSPRES` split artifact stream | [`internal/splitartifact/protocol.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/splitartifact/protocol.go) |
+| Shared shard RPC framing & lanes | [`shardservice/wire_frame_shared.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/wire_frame_shared.go), [`shardservice/codec_lanes.go`](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/codec_lanes.go) |

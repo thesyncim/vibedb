@@ -93,4 +93,4 @@ Remove private keys, certificates, and credential manifests before sharing diagn
 
 ## Source map
 
-- [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) · [cmd/vibedb/cluster_control.go](../../cmd/vibedb/cluster_control.go) · [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go)
+- cmd/vibedb/cluster_dev.go · cmd/vibedb/cluster_control.go · [cmd/vibedb-shard/rf3_diagnostics.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_diagnostics.go)

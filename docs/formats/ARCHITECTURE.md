@@ -67,16 +67,16 @@ not exist on `fbc9715d1`. Current live ownership is:
 | [`internal/codec`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`vibekit/delta`](https://github.com/thesyncim/vibekit/tree/main/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`vibedb-corpus/index`](https://github.com/thesyncim/vibedb-corpus/tree/v0.3.1/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
-| [`internal/colwire`](../../internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
-| [`internal/exchange`](../../internal/exchange) | `XCB2` shuffle blocks and bounded `Mailbox` |
-| [`internal/replication`](../../internal/replication) | `VDBCMD`, `VDBCMP`, `RMB1`, `VCR1`, `JID1`/`JCP1` |
-| [`internal/replicatedstate`](../../internal/replicatedstate) | `VDBRSM`, `VDBT*`, `VDBSNAP`/`UCT1` artifacts |
-| [`internal/distributedtxn`](../../internal/distributedtxn) | `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTCT`, `VTTT`, `VTM1`, `VTCM`, `VTRC` |
+| [`internal/colwire`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
+| [`internal/exchange`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/exchange) | `XCB2` shuffle blocks and bounded `Mailbox` |
+| [`internal/replication`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replication) | `VDBCMD`, `VDBCMP`, `RMB1`, `VCR1`, `JID1`/`JCP1` |
+| [`internal/replicatedstate`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate) | `VDBRSM`, `VDBT*`, `VDBSNAP`/`UCT1` artifacts |
+| [`internal/distributedtxn`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn) | `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTCT`, `VTTT`, `VTM1`, `VTCM`, `VTRC` |
 | [`query`](../../query) | `VQS1` out-of-core spill blocks (`out_of_core_exec.go`), `HLL1`, `DDS1`, `SBF1` |
-| [`internal/rafttransport`](../../internal/rafttransport) | `VDRF` peer frames, mTLS ALPN classes, `VBENROL`/`VBENACK` |
-| [`internal/buildgate`](../../internal/buildgate) | `VDBGATE` 104-byte compatibility preface |
-| [`internal/snapshottransfer`](../../internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
-| [`internal/splitartifact`](../../internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
+| [`internal/rafttransport`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport) | `VDRF` peer frames, mTLS ALPN classes, `VBENROL`/`VBENACK` |
+| [`internal/buildgate`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/buildgate) | `VDBGATE` 104-byte compatibility preface |
+| [`internal/snapshottransfer`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer) | `VBSNAP`, `VBSREQ`/`VBSRES`, `BKI1` transfer wrapper |
+| [`internal/splitartifact`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
 | [`vibecodec/paxblock`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/paxblock.go) | `PAX1` sealed columnar block |
 | [`internal/exprjit`](https://github.com/thesyncim/vibeexpr) | `EJI1` portable verified IR wire frame |
 | [`internal/backupimage`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/backupimage) | `BKI1` chunked LZ4+CRC32C stream |

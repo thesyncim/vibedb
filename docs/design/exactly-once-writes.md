@@ -108,7 +108,7 @@ holders, while the open-request index locates unfinished work even without a
 live pin (inserted alongside the request head and deleted when the request
 becomes terminal or retires on expiry). Retrying a completed wave returns the
 recorded continuation. Batch limits and state transitions are defined in
-[internal/requestledger](../../internal/requestledger/), and
+[internal/requestledger](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger), and
 [topology changes](topology-changes.md) details why unresolved transactions
 delay splits.
 
@@ -190,10 +190,10 @@ observations.
 
 The production planning lease spans 1,048,576 applied entries on the ledger
 group; packed page appends leaving the head in planning
-[renew the lease](../../internal/requestledger/head_page.go) from the applying
+[renew the lease](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/head_page.go) from the applying
 index (an optional commit-clock duration is also supported). On a quiet group,
 an index-only lease can stay open across many recovery scans; see the
-[apply tests](../../internal/replicatedstate/request_ledger_planning_lease_test.go).
+[apply tests](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/request_ledger_planning_lease_test.go).
 
 Expired heads stay indexed throughout cleanup. Retirement atomically deletes
 the head and open-request entry, releases the reservation, and marks the
@@ -251,7 +251,7 @@ driving it so it can resolve the original attempt across leader changes:
 | Any invocation may have been admitted | The gateway retains the recipe, returns `40003`, and settles the attempt before the next statement. |
 
 A refusal on the last invocation cannot rule out an earlier commit; the
-[statement error handler](../../internal/gatewayruntime/pgwire_write.go)
+[statement error handler](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/pgwire_write.go)
 likewise retains recipes recovered from disk.
 
 ## Moving a request-ledger range
@@ -270,8 +270,8 @@ request.
 3. Supply the source machine, a durable topology session, and provisioning for
    all six successor voters before starting.
 
-On Unix, pass [`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
-a [`Workspace`](../../gateway/replicated_request_ledger_split_workspace.go)
+On Unix, pass [`RequestLedgerSplitController.Run`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger_split_controller.go)
+a [`Workspace`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger_split_workspace.go)
 holding a private per-split directory and an external 32-byte secret key,
 supplying `Plan` on the first run. The controller locks the directory, creates
 both staging tables and the transfer journal, persists an authenticated plan
@@ -280,7 +280,7 @@ voter order against the current catalog on reopen (concurrent transfers cannot
 share a workspace).
 
 To automate splits, register controllers in `gatewayruntime.Config.LedgerSplits`.
-The [scheduler](../../gateway/replicated_request_ledger_split_schedule.go)
+The [scheduler](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger_split_schedule.go)
 inspects enrolled sources at startup and on each controller tick, starting a
 transfer once resident plus reserved bytes reach 80% of usable capacity (after
 subtracting the cleanup reserve), or recovering an existing plan or permanent
@@ -291,7 +291,7 @@ ownership (replacements need access to the matching plan, stores, and keys
 because leases do not migrate files across hosts).
 
 For local provisioning, enroll fresh members at incarnation 1 and configure
-[`Voters`](../../gateway/replicated_request_ledger_split_voters.go) with a
+[`Voters`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger_split_voters.go) with a
 capacity budget, six persistent WAL keys in catalog order, and an `Attach`
 callback (leaving `Successors` and `StartSuccessors` empty). The controller
 creates one WAL and SQL store per voter inside the workspace, validates their
@@ -385,7 +385,7 @@ catalog, `C` establishes continuity through 169-byte binary catalog links
 recording each parent identity digest, split operation, cutover digest, child
 ordinal, and three voter identities. The gateway recomputes range, lineage,
 and forwarding digests across every link while checking matching schema and
-security fences. The [verification benchmark](../../gateway/split_receipt_path_test.go)
+security fences. The [verification benchmark](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/split_receipt_path_test.go)
 measured 0.98 µs for one split, 3.52 µs for four, and 6.49 µs for eight on an
 Apple M4 Max with zero heap allocations (covering proof calculation alone,
 excluding catalog traversal, disk, and network).
@@ -425,7 +425,7 @@ a verified copy is restored on a source voter; older catalogs lacking a needed
 link cannot reconstruct it, and if no reachable holder has a matching receipt
 the outcome remains unknown.
 
-The [loopback receipt benchmark](../../cmd/vibedb-shard/rf3_receipt_lookup_test.go)
+The [loopback receipt benchmark](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_receipt_lookup_test.go)
 measures a single proof read including archive I/O (excluding challenge
 construction and pool checkout); on an Apple M4 Max, reused mutual TLS streams
 allocated zero bytes after warmup (pool contention can still allocate
@@ -433,7 +433,7 @@ cancellation hooks). Fresh connections reuse the parsed local leaf and omit
 trailing self-signed CAs while still verifying peer chains against current
 roots, cutting fresh dial plus proof read from roughly 1,273 to 1,139
 allocations (165 kB to 150 kB) and the
-[56 KiB archive benchmark](../../cmd/vibedb-shard/rf3_split_receipts_test.go)
+[56 KiB archive benchmark](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/rf3_split_receipts_test.go)
 (including dial and file/directory syncs, excluding export) from roughly 1,300
 to 1,164 allocations.
 
@@ -517,23 +517,23 @@ state.
 
 | Claim | Test |
 | --- | --- |
-| A split exports a released abort and rejects a prepared or unretired record. | [TestSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
-| After a checkpoint and reopen at each page, a paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
-| The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](../../gateway/replicated_split_abort_test.go) |
-| A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
-| The ledger admits exactly the number of requests its byte arithmetic predicts (11,325 bytes each, 5,184 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |
-| Recovery replays a request abandoned before its execution pin. | `TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin` in [replicated_request_recovery_wire_test.go](../../gateway/replicated_request_recovery_wire_test.go) |
-| Recovery never attempts a request a local call is driving. | `TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest` in [replicated_request_recovery_live_test.go](../../gateway/replicated_request_recovery_live_test.go) |
-| Recovery aborts a stall that can never clear before commit, and never turns a committed coordinator into an abort. | `TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls` and `TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator` in [replicated_request_recovery_abort_test.go](../../gateway/replicated_request_recovery_abort_test.go) |
-| A direct write's result is found through a split receipt. | `TestSplitReceiptPath` in [split_receipt_path_test.go](../../gateway/split_receipt_path_test.go) |
+| A split exports a released abort and rejects a prepared or unretired record. | [TestSplitAbortReceipt](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/split_abort_receipt_test.go) |
+| After a checkpoint and reopen at each page, a paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/split_abort_receipt_test.go) |
+| The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_split_abort_test.go) |
+| A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_service_test.go) |
+| The ledger admits exactly the number of requests its byte arithmetic predicts (11,325 bytes each, 5,184 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_ledger_budget_test.go) |
+| Recovery replays a request abandoned before its execution pin. | `TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin` in [replicated_request_recovery_wire_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_wire_test.go) |
+| Recovery never attempts a request a local call is driving. | `TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest` in [replicated_request_recovery_live_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_live_test.go) |
+| Recovery aborts a stall that can never clear before commit, and never turns a committed coordinator into an abort. | `TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls` and `TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator` in [replicated_request_recovery_abort_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_abort_test.go) |
+| A direct write's result is found through a split receipt. | `TestSplitReceiptPath` in [split_receipt_path_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/split_receipt_path_test.go) |
 
 ## Source map
 
-- Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/requestledger/accounting.go](../../internal/requestledger/accounting.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
-- Live-payload bound: [gateway/replicated_request_payload_bound.go](../../gateway/replicated_request_payload_bound.go)
-- Recovery driver: [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/replicated_request_recovery_service.go](../../gateway/replicated_request_recovery_service.go), [internal/requestledger/not_executed.go](../../internal/requestledger/not_executed.go)
-- Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
-- Active-pin scan: [internal/replicatedstate/execution_pin_read.go](../../internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](../../shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](../../gateway/replicated_native.go)
-- Open-request scan: [internal/requestledger/open_request_index.go](../../internal/requestledger/open_request_index.go), [internal/replicatedstate/request_ledger_open_scan.go](../../internal/replicatedstate/request_ledger_open_scan.go), [shardservice/replicated_open_request_scan.go](../../shardservice/replicated_open_request_scan.go)
-- Direct lane & pgwire outbox: [gateway/replicated_direct_mutation.go](../../gateway/replicated_direct_mutation.go), [internal/gatewayruntime/pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)
-- Chaos gates: [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml), [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml)
+- Ledger & apply: [internal/requestledger/types.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/types.go), [internal/requestledger/accounting.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/accounting.go), [internal/replicatedstate/request_ledger_apply.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/request_ledger_apply.go)
+- Live-payload bound: [gateway/replicated_request_payload_bound.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_payload_bound.go)
+- Recovery driver: [gateway/replicated_request_recovery.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery.go), [gateway/replicated_request_recovery_service.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_recovery_service.go), [internal/requestledger/not_executed.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/not_executed.go)
+- Service, gates & pins: [gateway/replicated_request_service.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_request_stall.go), [internal/routegate/machine.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/routegate/machine.go), [internal/executionpin/transition.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/executionpin/transition.go)
+- Active-pin scan: [internal/replicatedstate/execution_pin_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_native.go)
+- Open-request scan: [internal/requestledger/open_request_index.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/requestledger/open_request_index.go), [internal/replicatedstate/request_ledger_open_scan.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/request_ledger_open_scan.go), [shardservice/replicated_open_request_scan.go](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_open_request_scan.go)
+- Direct lane & pgwire outbox: [gateway/replicated_direct_mutation.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_direct_mutation.go), [internal/gatewayruntime/pgwire_write.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/pgwire_write.go)
+- Chaos gates: `durable-rf3-external.yml`, `durable-rf3-multirelation.yml`

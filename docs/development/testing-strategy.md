@@ -118,4 +118,4 @@ for job definitions and profiles.
 ## Source map
 
 - [internal/storeio/device_fault.go](../../pkg/storeio/device_fault.go) · [recovery_journal_fault.go](../../pkg/storeio/recovery_journal_fault.go)
-- [internal/raftsim/doc.go](../../internal/raftsim/doc.go) · [internal/gatewayruntime/rf3_peer_proxy_test.go](../../internal/gatewayruntime/rf3_peer_proxy_test.go)
+- [internal/raftsim/doc.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftsim/doc.go) · [internal/gatewayruntime/rf3_peer_proxy_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/rf3_peer_proxy_test.go)

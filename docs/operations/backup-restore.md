@@ -175,9 +175,9 @@ Each subcommand emits a single JSON line. `verify` validates the consistency cer
 
 **Isolate the target cluster.** Restore creates an independent cluster while leaving the source running and writable, so decide how you will halt writes to the source before redirecting clients to the target.
 
-No single CLI command performs an end-to-end cluster restore. The sequence below follows the [external-process restore test](../../cmd/vibedb-shard/restore_rf3_process_test.go), constructing replica roots with the logic behind `restore-group` and completing cutover with `restore-activate`. `vibedb-operator` (used by the [Kubernetes test lane](kubernetes.md)) delegates `adopt-restore` to `vibedb-shard adopt-restored-rf3`, so `vibedb-shard` must be available on `PATH`.
+No single CLI command performs an end-to-end cluster restore. The sequence below follows the [external-process restore test](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/restore_rf3_process_test.go), constructing replica roots with the logic behind `restore-group` and completing cutover with `restore-activate`. `vibedb-operator` (used by the [Kubernetes test lane](kubernetes.md)) delegates `adopt-restore` to `vibedb-shard adopt-restored-rf3`, so `vibedb-shard` must be available on `PATH`.
 
-Prepare the sealed operation and schema set with [`internal/clusterrestore`](../../internal/clusterrestore/). Before staging any data, verify that every target identity is fresh:
+Prepare the sealed operation and schema set with [`internal/clusterrestore`](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterrestore). Before staging any data, verify that every target identity is fresh:
 
 - Change the cluster ID or its incarnation. Admission rejects a target
   that matches the source in both.
@@ -388,7 +388,7 @@ The error messages and `prune` output above come from runs against an empty arch
 
 ## Source map
 
-- Backup: [internal/clusterbackup/repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [internal/gatewayruntime/serve_backup.go](../../internal/gatewayruntime/serve_backup.go)
-- Raft log archive: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go), [internal/pitr/continuity.go](../../internal/pitr/continuity.go), [internal/pitr/pitr.go](../../internal/pitr/pitr.go), [internal/pitr/ops.go](../../internal/pitr/ops.go), [internal/pitr/store_s3.go](../../internal/pitr/store_s3.go), checkpoint hold [internal/raftmember/node_checkpoint.go](../../internal/raftmember/node_checkpoint.go)
-- Restore: [internal/clusterrestore/controller.go](../../internal/clusterrestore/controller.go), [cmd/vibedb-shard/adopt_restored_rf3.go](../../cmd/vibedb-shard/adopt_restored_rf3.go)
-- CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)
+- Backup: [internal/clusterbackup/repository.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterbackup/repository.go), [gateway/backup_operation.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/backup_operation.go), [internal/gatewayruntime/serve_backup.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/serve_backup.go)
+- Raft log archive: [cmd/vibedb-shard/pitr_archiver.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/pitr_archiver.go), [internal/pitr/continuity.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/continuity.go), [internal/pitr/pitr.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/pitr.go), [internal/pitr/ops.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/ops.go), [internal/pitr/store_s3.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/pitr/store_s3.go), checkpoint hold [internal/raftmember/node_checkpoint.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmember/node_checkpoint.go)
+- Restore: [internal/clusterrestore/controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clusterrestore/controller.go), [cmd/vibedb-shard/adopt_restored_rf3.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/adopt_restored_rf3.go)
+- CI gate: `restore-rf3-external.yml`

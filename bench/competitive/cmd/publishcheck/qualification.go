@@ -9,8 +9,6 @@ import (
 	"slices"
 )
 
-const qualificationChaosRepetitions = 3
-
 // validateQualification checks the deliberately bounded clean-Ubuntu CI cut.
 // It is evidence that every real harness executed and remained within its
 // contracts, not publication-grade competitive evidence or a superiority claim.
@@ -35,8 +33,8 @@ func validateQualification(directory string) ([]byte, error) {
 		return nil, errors.New("qualification requires its exact schema, Linux, and a clean tree")
 	}
 	for name, want := range map[string]string{
-		"embedded_repetitions": "9", "rf3_repetitions": "3", "chaos_repetitions": "3",
-		"corpus_documents": "256", "measured_operations": "512",
+		"embedded_repetitions": "9",
+		"corpus_documents":     "256", "measured_operations": "512",
 	} {
 		if meta[name] != want {
 			return nil, fmt.Errorf("metadata %s=%q, want %q", name, meta[name], want)
@@ -91,31 +89,6 @@ func validateQualification(directory string) ([]byte, error) {
 		artifacts = append(artifacts, name)
 	}
 
-	for run := 1; run <= qualificationChaosRepetitions; run++ {
-		for _, workload := range []string{"mixed", "read", "write"} {
-			for _, clients := range []string{"1", "8", "32"} {
-				name := fmt.Sprintf("rf3/run-%02d/rf3-%s-clients-%s.tsv", run, workload, clients)
-				t, readErr := readTable(filepath.Join(directory, name))
-				if readErr != nil {
-					return nil, fmt.Errorf("%s: %w", name, readErr)
-				}
-				if err = validateRF3(t, meta["revision"], workload, clients); err != nil {
-					return nil, fmt.Errorf("%s: %w", name, err)
-				}
-				artifacts = append(artifacts, name)
-			}
-		}
-	}
-	chaosName := "rf3-chaos.tsv"
-	chaos, err := readTable(filepath.Join(directory, chaosName))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", chaosName, err)
-	}
-	if err = validateChaosAtLeast(chaos, meta["revision"], qualificationChaosRepetitions); err != nil {
-		return nil, fmt.Errorf("%s: %w", chaosName, err)
-	}
-	artifacts = append(artifacts, chaosName)
-
 	slices.Sort(artifacts)
 	if err = validateExactQualificationArtifacts(directory, artifacts); err != nil {
 		return nil, err
@@ -123,8 +96,8 @@ func validateQualification(directory string) ([]byte, error) {
 	var out bytes.Buffer
 	fmt.Fprintln(&out, "schema\tvibedb.ci-validation\t1")
 	fmt.Fprintln(&out, "result\tpass")
-	fmt.Fprintf(&out, "revision\t%s\nartifacts\t%d\nembedded_repetitions\t%d\nrf3_repetitions\t%d\nchaos_repetitions\t%d\n",
-		meta["revision"], len(artifacts), minimumRepetitions, qualificationChaosRepetitions, qualificationChaosRepetitions)
+	fmt.Fprintf(&out, "revision\t%s\nartifacts\t%d\nembedded_repetitions\t%d\n",
+		meta["revision"], len(artifacts), minimumRepetitions)
 	for _, name := range artifacts {
 		digest, size, digestErr := fileDigest(filepath.Join(directory, name))
 		if digestErr != nil {

@@ -92,11 +92,11 @@ attempt in a new empty root directory.
 
 | Claim | Test |
 | --- | --- |
-| A promotion killed at each phase is finished by rerunning it. Needs the shard binary. | `TestPromotion` in [promotion_test.go](../../cmd/vibedb/promotion_test.go) |
-| A table with a foreign key, a default and a check constraint is promoted with those rules. Needs the shard binary and `psql`. | `TestPromotionConstraints` in [promotion_constraints_test.go](../../cmd/vibedb/promotion_constraints_test.go) |
-| A declaration that differs from the source is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](../../clusterdriver/promotion_parity_test.go) |
+| A promotion killed at each phase is finished by rerunning it. Needs the shard binary. | `TestPromotion` in promotion_test.go |
+| A table with a foreign key, a default and a check constraint is promoted with those rules. Needs the shard binary and `psql`. | `TestPromotionConstraints` in promotion_constraints_test.go |
+| A declaration that differs from the source is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/clusterdriver/promotion_parity_test.go) |
 | A node starts only on a root whose job record is intact, `active` and has no pending cut. | `TestPromotionGate` in [image_test.go](../../pkg/dbimage/image_test.go) |
-| A promotion that carries procedures survives a crash and a retry. | `TestProcedurePromotionCrashAndRetry` in [procedure_promotion_test.go](../../gateway/procedure_promotion_test.go) |
+| A promotion that carries procedures survives a crash and a retry. | `TestProcedurePromotionCrashAndRetry` in [procedure_promotion_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/procedure_promotion_test.go) |
 
 Each table starts as a single range with three voters. Preparation copies the
 verified pages and indexes before Raft computes its initial snapshot, giving

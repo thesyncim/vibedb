@@ -3,7 +3,6 @@ on:
   pull_request:
     paths:
       - '.github/workflows/snapshot-promotion.yml'
-      - 'scripts/ci/rf3-vm.sh'
       - 'scripts/ci/snapshot-*.sh'
       - 'snapshot/**'
       - 'pkg/dbimage/**'

@@ -183,6 +183,6 @@ review the [deployment checklist](operations/production-readiness.md).
 | Embedded write atomicity | [Embedded write matrix](capabilities.md) built from executable cases |
 | Transaction isolation | [Hermitage anomaly cases](../integration/pgcompat/isolation/hermitage_test.go) at read committed, repeatable read, and serializable, plus [locking and savepoint cases](../integration/pgcompat/isolation/locking_test.go). They run on a file catalog through `pgwire`, and against PostgreSQL 18.6 when a reference server is configured. Standalone file catalogs pass 56/56 cases with `VIBEDB_ISOLATION_STRICT=1`. |
 | Query results | A [differential tester](../integration/pgcompat/README.md#seeded) replays generated sessions on VibeDB and PostgreSQL 18.6. Its [ternary logic partitioning](../integration/pgcompat/pgdiff/tlp.go) mode, the technique used by SQLancer, checks that splitting a query by a predicate preserves its result. The nightly run reports mismatches from that mode without failing. |
-| Cluster features | [Distributed feature ledger](distributed-feature-state.md) with commands and fault tests; partial coverage applies only to the linked conditions. |
+| Cluster features | Distributed feature ledger with commands and fault tests; partial coverage applies only to the linked conditions. |
 | Process and failure scenarios | [Qualification workflows](qualification/README.md) |
 | Workload performance | [Benchmark procedures](performance.md) for the target data and concurrency |

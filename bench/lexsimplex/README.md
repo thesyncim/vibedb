@@ -17,7 +17,6 @@ between related legal documents.
 | --- | --- |
 | Whether each endpoint accepts the schema | [TestLexSimplexFeatureParityMatrix](compat_test.go) checks the embedded driver, schema validators and wire endpoint separately |
 | Whether the intended indexes serve the query | [TestLexSimplexJoinMaterializationAndPlans](compat_test.go) inspects lookup, prefix, ranked search and join plans |
-| Whether a dump loads correctly | [Import tests](pgdump_import_test.go) |
 | How much space the data needs | [TestLexSimplexSpaceEfficiency](space_test.go) |
 | Latency, allocations and throughput | [Benchmarks](bench_test.go) for point reads, historical queries, joins and text search |
 

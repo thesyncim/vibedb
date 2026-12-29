@@ -12,7 +12,7 @@ env:
 
 jobs:
   clean-ubuntu-qualification:
-    name: clean Ubuntu competitive and RF3 evidence
+    name: clean Ubuntu competitive evidence
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -23,7 +23,7 @@ jobs:
           cache-dependency-path: |
             go.sum
             bench/competitive/go.sum
-      - name: Run bounded matched-durability and RF3 qualification
+      - name: Run bounded matched-durability qualification
         env:
           EVIDENCE_DIR: ${{ runner.temp }}/vibedb-competitive-evidence
         run: timeout --signal=TERM --kill-after=30s 50m scripts/bench/run-ci-competitive-evidence.sh "${EVIDENCE_DIR}"

@@ -96,7 +96,7 @@ index to global placement; the supervisor persists these declarations in
 `tables.vibejson`. Because the startup loader and
 [online DDL](../api/pgwire.md) follow different validation paths, verify
 online index builds on populated tables over SQL (see the
-[gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go) for
+[gateway tests](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/cluster_multicolumn_unique_and_fk_test.go) for
 composite keys, duplicate rejection, and rollback).
 
 ### `import` (`pg_dump` streaming loader)
@@ -553,5 +553,5 @@ offline; see [backup and restore](../operations/backup-restore.md).
 
 ## Source map
 
-- [cmd/vibedb/](../../cmd/vibedb/) · [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go) · [cmd/vibedb-gateway/](../../cmd/vibedb-gateway/)
-- [cmd/vibedb-verify/main.go](../../cmd/vibedb-verify/main.go) · [cmd/vibedb-operator/](../../cmd/vibedb-operator/) · [cmd/vibedb-kube-qualify/](../../cmd/vibedb-kube-qualify/)
+- [cmd/vibedb/](../../cmd/vibedb/) · [cmd/vibedb-shard/serve_node.go](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/serve_node.go) · [cmd/vibedb-gateway/](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-gateway)
+- [cmd/vibedb-verify/main.go](../../cmd/vibedb-verify/main.go) · [cmd/vibedb-operator/](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-operator) · [cmd/vibedb-kube-qualify/](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-kube-qualify)

@@ -51,6 +51,6 @@ and [replication](../formats/distributed-and-replication.md).
 ## Test coverage
 
 The [embedded write matrix](../capabilities.md) summarizes local commit
-guarantees, while the [distributed feature ledger](../distributed-feature-state.md)
+guarantees, while the distributed feature ledger
 tracks cluster support. For the corresponding process and fault tests, see
 the [qualification guide](../qualification/README.md).

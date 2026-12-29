@@ -3,7 +3,7 @@ package pgclient_test
 import "testing"
 
 // TestORMCompatibilityScorecard emits the consolidated side-by-side
-// compatibility scorecard comparing Embedded vs RF3 Cluster endpoints across
+// compatibility scorecard for the Embedded endpoint across
 // GORM, SQLAlchemy, and Prisma. When run standalone without the ORM test
 // suites, it skips cleanly.
 func TestORMCompatibilityScorecard(t *testing.T) {

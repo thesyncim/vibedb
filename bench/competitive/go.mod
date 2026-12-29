@@ -12,7 +12,6 @@ require (
 	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.8.0
 	go.etcd.io/bbolt v1.5.0
-	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.54.0
 )

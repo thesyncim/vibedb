@@ -83,11 +83,11 @@ By default, a multi-group query can observe different timestamps across groups. 
 - Check [split coverage](hot-shard-splits.md) for every index defined on the table.
 - Review the [version window](upgrades.md) and certificate rotation procedure before replacing a process. The operator owns the external CA lifecycle.
 
-See the [distributed feature ledger](../distributed-feature-state.md) for the test evidence behind each workflow.
+See the distributed feature ledger for the test evidence behind each workflow.
 
 ## Source map
 
-- [Catalog routing](../../gateway/catalog.go)
-- [Replica ownership](../../internal/raftservice/owner.go)
-- [Raft storage](../../internal/raftstore/node_store.go)
-- [Node startup](../../cmd/vibedb-shard/serve_node.go)
+- [Catalog routing](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/catalog.go)
+- [Replica ownership](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/owner.go)
+- [Raft storage](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftstore/node_store.go)
+- [Node startup](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-shard/serve_node.go)

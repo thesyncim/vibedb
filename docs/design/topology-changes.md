@@ -369,16 +369,16 @@ healthy followers within `max(2 ms, 25% of minEWMA)`.
 
 | Claim | Test |
 | --- | --- |
-| A replica move settles correctly when the controller stops at every step boundary. | `TestReplicatedMoveControllerSettlesEveryCrashBoundary` in [replicated_controller_test.go](../../internal/rebalance/replicated_controller_test.go) |
+| A replica move settles correctly when the controller stops at every step boundary. | `TestReplicatedMoveControllerSettlesEveryCrashBoundary` in [replicated_controller_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rebalance/replicated_controller_test.go) |
 | A retried snapshot step keeps its exact execution record. | `TestReplicatedMoveSnapshotRetryRetainsExactExecution` |
-| A transfer to an unresponsive target is aborted and proposals resume. | `TestLeaderTransferToUnresponsiveTargetResumesProposals` in [leader_transfer_repro_test.go](../../internal/raftmember/leader_transfer_repro_test.go) |
+| A transfer to an unresponsive target is aborted and proposals resume. | `TestLeaderTransferToUnresponsiveTargetResumesProposals` in [leader_transfer_repro_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmember/leader_transfer_repro_test.go) |
 | A transfer waits for the target's read-authority promise to lapse. | `TestLeaderTransferWaitsForTargetPromiseToLapse` |
-| A draining frontend keeps a native connection it already accepted. | `TestFrontendDrainKeepsAcceptedNativeConnection` in [frontend_drain_test.go](../../internal/gatewayruntime/frontend_drain_test.go) |
+| A draining frontend keeps a native connection it already accepted. | `TestFrontendDrainKeepsAcceptedNativeConnection` in [frontend_drain_test.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/frontend_drain_test.go) |
 
 ## Source map
 
-- Snapshot & moves: [internal/snapshottransfer/repository.go](../../internal/snapshottransfer/repository.go), [internal/rebalance/replicated_controller.go](../../internal/rebalance/replicated_controller.go)
-- Scaling & drain: [gateway/replicated_scaling.go](../../gateway/replicated_scaling.go), [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go), [internal/gatewayruntime/frontend_drain.go](../../internal/gatewayruntime/frontend_drain.go)
-- Splits & pacing: [autosplit/sketch.go](../../autosplit/sketch.go), [internal/hotshard/controller.go](../../internal/hotshard/controller.go), [internal/splitcontroller/reconcile.go](../../internal/splitcontroller/reconcile.go), [internal/migrationbudget/pressure.go](../../internal/migrationbudget/pressure.go)
-- Catalog convergence: [gateway/replicated_route_convergence.go](../../gateway/replicated_route_convergence.go)
-- CI gates: [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml), [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml)
+- Snapshot & moves: [internal/snapshottransfer/repository.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/snapshottransfer/repository.go), [internal/rebalance/replicated_controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rebalance/replicated_controller.go)
+- Scaling & drain: [gateway/replicated_scaling.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_scaling.go), [internal/gatewayruntime/scaling_controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/scaling_controller.go), [internal/gatewayruntime/frontend_drain.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/frontend_drain.go)
+- Splits & pacing: [autosplit/sketch.go](https://github.com/thesyncim/vibedb-cluster/blob/main/autosplit/sketch.go), [internal/hotshard/controller.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/hotshard/controller.go), [internal/splitcontroller/reconcile.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/splitcontroller/reconcile.go), [internal/migrationbudget/pressure.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/migrationbudget/pressure.go)
+- Catalog convergence: [gateway/replicated_route_convergence.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_route_convergence.go)
+- CI gates: `seamless-scale-in-out.yml`, `dev-hot-split.yml`

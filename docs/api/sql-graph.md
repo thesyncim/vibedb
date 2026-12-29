@@ -162,11 +162,11 @@ With a ready adjacency index, hop-count queries group each batch of up to 64 sou
 
 ### Replicated traversal tests and measurements
 
-- [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go) compares both access paths over random graphs containing parallel edges and equal-cost routes across edge-group and vertex-group placement, autocommit writes, explicit transactions, rollbacks, and upserts.
-- [`TestLiveRF3AdjacencyBackfillMatchesFanOut`](../../gateway/live_graph_adjacency_ddl_test.go) executes the DDL against existing rows while another session inserts, moves, and deletes edges concurrently, comparing both access paths before dropping the index.
-- The [replicated graph test](../../gateway/live_graph_test.go) covers edge updates, deletions, TLS continuations, concurrent writes, and unavailable owners.
+- [`TestLiveRF3AdjacencyMatchesFanOut`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_adjacency_test.go) compares both access paths over random graphs containing parallel edges and equal-cost routes across edge-group and vertex-group placement, autocommit writes, explicit transactions, rollbacks, and upserts.
+- [`TestLiveRF3AdjacencyBackfillMatchesFanOut`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_adjacency_ddl_test.go) executes the DDL against existing rows while another session inserts, moves, and deletes edges concurrently, comparing both access paths before dropping the index.
+- The [replicated graph test](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_test.go) covers edge updates, deletions, TLS continuations, concurrent writes, and unavailable owners.
 
-[`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go) measured weighted routing with two edge shards (median of five runs on a busy host):
+[`BenchmarkLiveRF3Adjacency`](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/live_graph_adjacency_test.go) measured weighted routing with two edge shards (median of five runs on a busy host):
 
 | Access path | Edge reads | Median time |
 | --- | ---: | ---: |
@@ -195,7 +195,7 @@ return shard.ServeTraversal(stream)
 
 Export writes both edge directions to a temporary file mapping, preserving parallel edges and unweighted topology. The writer accepts at most 4,096 neighbor IDs per call, and each exported row (including its index masks) must fit inside the local traversal workspace. Closing the shard releases its temporary files.
 
-In a gateway, obtain `reader` from `traversal.DistanceReader()` and return `query.NamedGraph{Name: "rail", GraphReader: reader}` from `GraphForSession` for authorized identities so clients can invoke the same named SQL functions. The [gateway test](../../gateway/sql_session_test.go) runs a prepared native query across three streams. Later SQL writes leave the published generation unchanged until the graph is exported again.
+In a gateway, obtain `reader` from `traversal.DistanceReader()` and return `query.NamedGraph{Name: "rail", GraphReader: reader}` from `GraphForSession` for authorized identities so clients can invoke the same named SQL functions. The [gateway test](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/sql_session_test.go) runs a prepared native query across three streams. Later SQL writes leave the published generation unchanged until the graph is exported again.
 
 ## Query a sealed graph
 

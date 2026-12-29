@@ -7,7 +7,7 @@ Choose the smallest test that answers your question.
 - To check YAML and bootstrap settings, [render manifests locally](#render-without-a-cluster).
 - To exercise DNS, persistence and restart behavior, run the disposable
   [four-node Kind cluster](#run-locally). Keep its test credentials private.
-- For a `VibeDBCluster` resource, [inspect the operator](../../internal/kubeoperator/).
+- For a `VibeDBCluster` resource, [inspect the operator](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/kubeoperator).
   `vibedb-operator reconcile` coordinates changes to desired state, including
   scaling and upgrades. Raft and the replicated catalog determine membership.
 
@@ -86,4 +86,4 @@ Validation checks manifest structure only; DNS resolution and persistent storage
 
 ## Source map
 
-- [deploy/kubernetes/qualify-kind.sh](../../deploy/kubernetes/qualify-kind.sh) · [Dockerfile](../../deploy/kubernetes/Dockerfile) · [cmd/vibedb-operator/](../../cmd/vibedb-operator) · [internal/kubeoperator/render.go](../../internal/kubeoperator/render.go) · [internal/kubeoperator/reconciler.go](../../internal/kubeoperator/reconciler.go) · [internal/kubeoperator/upgrade_control.go](../../internal/kubeoperator/upgrade_control.go)
+- deploy/kubernetes/qualify-kind.sh · Dockerfile · [cmd/vibedb-operator/](https://github.com/thesyncim/vibedb-cluster/blob/main/cmd/vibedb-operator) · [internal/kubeoperator/render.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/kubeoperator/render.go) · [internal/kubeoperator/reconciler.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/kubeoperator/reconciler.go) · [internal/kubeoperator/upgrade_control.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/kubeoperator/upgrade_control.go)

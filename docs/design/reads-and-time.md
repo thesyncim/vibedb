@@ -317,7 +317,7 @@ Shared timestamps add 12 bytes to each participant and coordinator control,
 while commands reuse existing header space and stored rows keep their size.
 Completion results occupy 36 bytes, recovery summaries 146 bytes, and terminal
 results 172 bytes. Each group defaults to a ceiling of 1,048,576 retained
-controls; the [reclaimer](../../internal/replicatedstate/transaction_reclaim.go)
+controls; the [reclaimer](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/transaction_reclaim.go)
 normally retains retired controls for 65,536 applied entries (evicting older
 retired controls sooner under pressure), deleting at most eight per apply while
 protecting active controls.
@@ -340,7 +340,7 @@ Raft commit order, elections, routing, and catalog fences never depend on UTC.
 Closed timestamps are pure functions of replicated state and need no clock
 assumption for safety, though `ReadStale` freshness bounds assume clock offsets
 stay within the HLC maximum offset. CI runs
-[`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) on
+`clock-fault-matrix.yml` on
 Linux to qualify UTC steps (TLS fail-closed), recovery lease expiry, leader
 isolation, and process `SIGSTOP`/resume.
 
@@ -354,8 +354,8 @@ isolation, and process `SIGSTOP`/resume.
 
 ## Source map
 
-- Data reads: [internal/raftservice/data_read.go](../../internal/raftservice/data_read.go), [gateway/replicated_sql_read.go](../../gateway/replicated_sql_read.go)
-- Read authority: [internal/raftauthority/authority.go](../../internal/raftauthority/authority.go), [clock_linux.go](../../internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](../../internal/raftmember/read_authority.go)
-- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../pkg/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../pkg/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
+- Data reads: [internal/raftservice/data_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftservice/data_read.go), [gateway/replicated_sql_read.go](https://github.com/thesyncim/vibedb-cluster/blob/main/gateway/replicated_sql_read.go)
+- Read authority: [internal/raftauthority/authority.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftauthority/authority.go), [clock_linux.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmember/read_authority.go)
+- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../pkg/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../pkg/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/distributedtxn/interactive_mvcc.go)
 - Conflict clock: [internal/txnclock/clock.go](../../internal/txnclock/clock.go)
-- Entry stamps & commit clock: [internal/raftmodel/entry_stamp.go](../../internal/raftmodel/entry_stamp.go), [internal/replicatedstate/apply.go](../../internal/replicatedstate/apply.go)
+- Entry stamps & commit clock: [internal/raftmodel/entry_stamp.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/raftmodel/entry_stamp.go), [internal/replicatedstate/apply.go](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/replicatedstate/apply.go)

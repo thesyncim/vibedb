@@ -57,7 +57,7 @@ comparisons.
 Use `TestRandomKeyBatchIngestReport` and `BenchmarkRandomKeyBatchIngest`
 in [`store/durable`](../store/durable/) to measure leaf occupancy,
 splits, and syncs by operation window. For RF3 fault testing, run the
-[external process harness](../bench/rf3chaos/README.md) against the
+external process harness against the
 deployment build.
 
 ## Allocation gate
@@ -101,6 +101,6 @@ gate.
 
 ## Source map
 
-- [Allocation gate](../bench/gate/main.go) · [RF3 fault harness](../bench/rf3chaos/main.go)
+- [Allocation gate](../bench/gate/main.go) · RF3 fault harness
 - [Coverage manifest](../bench/competitive/internal/coverage/manifest.go) · [Publication checks](../bench/competitive/cmd/publishcheck)
 - [CI evidence collection](../scripts/bench/run-ci-competitive-evidence.sh)

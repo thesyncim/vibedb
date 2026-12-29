@@ -127,7 +127,7 @@ first body byte identifies the wire version (currently `1`).
 
 Compact requests reference a connection-scoped route handle; if the server
 reports an unknown or evicted handle, retry using a full request. The
-[multiplexer](../../shardservice/replicated_mux_wire.go) defaults to 256
+[multiplexer](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_mux_wire.go) defaults to 256
 in-flight operations and 256 route handles, each configurable up to 4,096.
 
 RF3 validates authorization and the expected serving state before executing
@@ -183,7 +183,7 @@ strings, numbers sort by value, and strings sort by raw byte. The values
 Booleans, nulls, arrays, and objects are rejected.
 
 Native mapper v1 hashes the canonical tuple with xxHash64 and uses the high
-8–24 bits to select a [virtual bucket](../../distribution/bucket.go) (the
+8–24 bits to select a [virtual bucket](https://github.com/thesyncim/vibedb-cluster/blob/main/distribution/bucket.go) (the
 default width of 20 yields 1,048,576 buckets). Rebuild placement artifacts
 whenever tuple encoding or mapper parameters change.
 
@@ -191,12 +191,12 @@ whenever tuple encoding or mapper parameters change.
 
 Cluster services negotiate mutual TLS 1.3 with ALPN selecting the traffic
 class. A critical 48-byte
-[peer certificate](../../internal/rafttransport/identity.go) extension
+[peer certificate](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/rafttransport/identity.go) extension
 encodes the cluster ID, cluster incarnation, and node ID in order (16 bytes
 each); DNS names and common names do not establish peer identity.
 
 After TLS negotiation, peers exchange a fixed 104-byte
-[build preface](../../internal/buildgate/preface.go) and must run the same
+build preface and must run the same
 Git revision across the cluster. When negotiation fails, compare peer
 identities, ALPN, and the preface fields before investigating SQL behavior:
 
@@ -225,7 +225,7 @@ whereas `Retry` leaves execution uncertain.
 
 | Component | Implementation |
 | --- | --- |
-| JSON envelope and point reads | [Gateway dispatcher](../../internal/gatewayruntime/serve.go), [request decoder](../../internal/gatewayruntime/serve_request_wire.go), [key format](../../internal/gatewayruntime/data_wire.go) |
-| Durable writes | [Open](../../internal/gatewayruntime/issuer_open_wire.go), [execute](../../internal/gatewayruntime/durable_exec_batch_wire.go), [acknowledge](../../internal/gatewayruntime/exec_batch_ack_wire.go) |
-| Replica frames and placement | [SQL codec](../../shardservice/codec.go), [RF3 codec](../../shardservice/replicated_wire.go), [placement](../../distribution/) |
-| Operator requests | [Cluster control](../../internal/clustercontrol/control.go), [split control](../../shardcontrol/protocol.go), [TLS profiles](../../internal/servicetls/) |
+| JSON envelope and point reads | [Gateway dispatcher](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/serve.go), [request decoder](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/serve_request_wire.go), [key format](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/data_wire.go) |
+| Durable writes | [Open](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/issuer_open_wire.go), [execute](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/durable_exec_batch_wire.go), [acknowledge](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/gatewayruntime/exec_batch_ack_wire.go) |
+| Replica frames and placement | [SQL codec](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/codec.go), [RF3 codec](https://github.com/thesyncim/vibedb-cluster/blob/main/shardservice/replicated_wire.go), [placement](https://github.com/thesyncim/vibedb-cluster/blob/main/distribution) |
+| Operator requests | [Cluster control](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/clustercontrol/control.go), [split control](https://github.com/thesyncim/vibedb-cluster/blob/main/shardcontrol/protocol.go), [TLS profiles](https://github.com/thesyncim/vibedb-cluster/blob/main/internal/servicetls) |
