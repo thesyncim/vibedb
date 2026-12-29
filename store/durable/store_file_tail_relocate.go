@@ -517,22 +517,7 @@ func (c *Table) stageTailRelocatedTabletLocked(
 		retiredLocator = locator
 		locator = locatorPage.Ref()
 	}
-	bounds := c.primaryMutationBounds(tx)
-	if _, err = storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		bounds, locator, cow.Root,
-	); err != nil {
-		return storeio.PageRef{}, storeio.PageRef{}, storeio.PageRef{}, err
-	}
-	if err = tabletPage.Stage(); err != nil {
+	if err = c.stageTabletRootPage(tabletPage, generation, c.primaryMutationBounds(tx), locator, cow.Root); err != nil {
 		return storeio.PageRef{}, storeio.PageRef{}, storeio.PageRef{}, err
 	}
 	return tabletPage.Ref(), locator, retiredLocator, nil
@@ -547,19 +532,7 @@ func (c *Table) rewriteTailCatalogNode(
 	childID uint32,
 	childRef storeio.PageRef,
 ) (storeio.PageRef, error) {
-	page, err := tx.AllocateLow(storeio.PagePrimaryCatalog, pageBytes, logicalID)
-	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	if _, err = node.RewriteHandle(
-		page.Bytes(), generation, c.primaryMutationBounds(tx), childID, childRef,
-	); err != nil {
-		return storeio.PageRef{}, err
-	}
-	if err = page.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return page.Ref(), nil
+	return c.rewritePrimaryCatalogNodeAt(tx, generation, node, logicalID, 0, true, pageBytes, childID, childRef)
 }
 
 func (c *Table) stageTailRelocatedCatalogPathLocked(

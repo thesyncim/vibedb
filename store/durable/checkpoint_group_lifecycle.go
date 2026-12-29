@@ -37,16 +37,7 @@ func (l *TxnLog) ResetDischargedForCheckpointGroupActivation() error {
 
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	if l.checkpointGroup != nil || l.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
-	}
-	if l.poison != nil {
-		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
-	}
-	if l.root == nil || l.rootInfo == nil {
-		return fmt.Errorf("vibedb: transaction log directory is not open")
-	}
-	if err := l.verifyRootDirectoryLocked(); err != nil {
+	if err := l.verifyUnownedRootLocked(); err != nil {
 		return err
 	}
 	if err := rejectCheckpointGroupCertificate(l.root); err != nil {

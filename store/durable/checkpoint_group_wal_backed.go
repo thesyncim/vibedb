@@ -218,20 +218,24 @@ func walBackedMarkerID(groupID, lineage [sha256.Size]byte) [16]byte {
 	return id
 }
 
-func (g *CheckpointGroup) walBackedCertificateLocked() checkpointGroupCertificate {
-	members := make([]checkpointGroupMember, len(g.members))
-	copy(members, g.members)
+func buildWALBackedCert(seq, applied uint64, groupID, lineage [32]byte, members []checkpointGroupMember) checkpointGroupCertificate {
 	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
 		return bytes.Compare(a.nameDigest[:], b.nameDigest[:])
 	})
 	return checkpointGroupCertificate{
-		sequence:     g.rootVectorSequence,
-		applied:      g.applied,
-		txnHighWater: g.applied,
+		sequence:     seq,
+		applied:      applied,
+		txnHighWater: applied,
 		markerEpoch:  1,
-		markerID:     walBackedMarkerID(g.walGroupID, g.walLineage),
+		markerID:     walBackedMarkerID(groupID, lineage),
 		members:      members,
 	}
+}
+
+func (g *CheckpointGroup) walBackedCertificateLocked() checkpointGroupCertificate {
+	members := make([]checkpointGroupMember, len(g.members))
+	copy(members, g.members)
+	return buildWALBackedCert(g.rootVectorSequence, g.applied, g.walGroupID, g.walLineage, members)
 }
 
 func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
@@ -243,17 +247,7 @@ func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
 			journalID:  m.JournalID,
 		}
 	}
-	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
-		return bytes.Compare(a.nameDigest[:], b.nameDigest[:])
-	})
-	return checkpointGroupCertificate{
-		sequence:     vector.Sequence,
-		applied:      vector.Cut.Applied,
-		txnHighWater: vector.Cut.Applied,
-		markerEpoch:  1,
-		markerID:     walBackedMarkerID(vector.Cut.GroupID, vector.Cut.Lineage),
-		members:      members,
-	}
+	return buildWALBackedCert(vector.Sequence, vector.Cut.Applied, vector.Cut.GroupID, vector.Cut.Lineage, members)
 }
 
 func (o CheckpointGroupOptions) checkMemberLane(name string, c *Table) error {

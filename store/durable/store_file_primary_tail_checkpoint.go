@@ -281,31 +281,15 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	if err := locatorPage.Stage(); err != nil {
 		return nil, err
 	}
-	mutationBounds := c.primaryMutationBounds(tx)
-	if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		mutationBounds, locatorPage.Ref(), partition.Root,
-	); err != nil {
+	if err := c.stageTabletRootPage(tabletPage, generation, c.primaryMutationBounds(tx), locatorPage.Ref(), partition.Root); err != nil {
 		return nil, err
 	}
-	if err := tabletPage.Stage(); err != nil {
-		return nil, err
-	}
-	for _, old := range []storeio.PageRef{
+	oldRefs := [...]storeio.PageRef{
 		source.leafRoute.Ref, locatorRef,
 		source.anchorRoute.Ref, source.tabletRoute.Ref,
-	} {
-		if err := c.appendPrimaryRetirement(base, old); err != nil {
-			return nil, err
-		}
+	}
+	if err := c.appendPrimaryRetirements(base, oldRefs[:]); err != nil {
+		return nil, err
 	}
 
 	router := c.primaryRouter.Load()

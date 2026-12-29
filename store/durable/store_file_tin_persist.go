@@ -214,26 +214,11 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 					layerCount++
 				}
 			}
-			build = &tinSnapshotBuild{
-				generation:        build.generation,
-				pathIndex:         build.pathIndex,
-				pathSlots:         pathSlots,
-				layerCount:        layerCount,
-				baseEpoch:         build.baseEpoch,
-				keys:              build.keys,
-				keyOverrides:      build.keyOverrides,
-				keyAppended:       build.keyAppended,
-				slots:             build.slots,
-				paths:             build.paths,
-				baseKeyToOrdinal:  build.baseKeyToOrdinal,
-				deltaKeyToOrdinal: build.deltaKeyToOrdinal,
-				leafRefs:          build.leafRefs,
-				deltaLeafRefs:     build.deltaLeafRefs,
-				leafRefCount:      build.numLeafRefs(),
-				baseBucketKeys:    build.baseBucketKeys,
-				deltaBucketKeys:   build.deltaBucketKeys,
-				liveRows:          build.liveRows,
-			}
+			build = build.cloneForGeneration(build.generation, build.paths, pathSlots, 0, false)
+			build.readerCount = 0
+			build.sectionCount = 0
+			build.layerCount = layerCount
+			build.dead = nil
 		}
 	}
 	if build.layerCount > 0 {

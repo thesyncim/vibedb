@@ -70,8 +70,7 @@ type journalCommitGroup struct {
 	linger time.Duration
 
 	// deposited, mu, and active/next channels share the leader/deposit write line.
-	mu   sync.Mutex
-	cond sync.Cond // retained for existing test setup compatibility
+	mu sync.Mutex
 	// activeDone is closed when the currently lingering or in-flight fence
 	// resolves (success, recycle, or failure). Waiters with target <=
 	// syncingThrough (or arriving while lingering) block on activeDone.

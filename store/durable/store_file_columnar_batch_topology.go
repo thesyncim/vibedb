@@ -444,19 +444,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}
 			}
-			start := 0
-			if len(effLower) != 0 {
-				lo, hi := 0, len(keys)
-				for lo < hi {
-					mid := int(uint(lo+hi) >> 1)
-					if bytes.Compare(keys[mid], effLower) < 0 {
-						lo = mid + 1
-					} else {
-						hi = mid
-					}
-				}
-				start = lo
-			}
+			start := lowerBoundColumnarKeys(keys, effLower)
 			if start >= len(keys) {
 				return nil
 			}
@@ -468,18 +456,10 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 				if err := columnbatch.DecodeWideStripeChunkInto(batch, stripe, off, chunkRows, nil); err != nil {
 					return err
 				}
-				for i := 0; i < chunkRows; i++ {
-					k := keys[off+i]
-					if len(effUpper) != 0 && bytes.Compare(k, effUpper) >= 0 {
-						return stopErr
-					}
-					if len(prefix) != 0 && !bytes.HasPrefix(k, prefix) {
-						return stopErr
-					}
-					scratch = appendColumnarBatchRowJSON(scratch[:0], batch, i)
-					if err := fn(k, scratch); err != nil {
-						return err
-					}
+				var eErr error
+				scratch, eErr = emitColumnarBatchRows(keys, off, batch, 0, chunkRows, effUpper, prefix, scratch, stopErr, fn)
+				if eErr != nil {
+					return eErr
 				}
 			}
 			return nil
@@ -489,19 +469,7 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		if !kOK {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		start := 0
-		if len(effLower) != 0 {
-			lo, hi := 0, len(keys)
-			for lo < hi {
-				mid := int(uint(lo+hi) >> 1)
-				if bytes.Compare(keys[mid], effLower) < 0 {
-					lo = mid + 1
-				} else {
-					hi = mid
-				}
-			}
-			start = lo
-		}
+		start := lowerBoundColumnarKeys(keys, effLower)
 		if start >= len(keys) {
 			return nil
 		}
@@ -511,20 +479,9 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		if err := view.DecodeInto(batch); err != nil {
 			return err
 		}
-		for i := start; i < len(keys); i++ {
-			k := keys[i]
-			if len(effUpper) != 0 && bytes.Compare(k, effUpper) >= 0 {
-				return stopErr
-			}
-			if len(prefix) != 0 && !bytes.HasPrefix(k, prefix) {
-				return stopErr
-			}
-			scratch = appendColumnarBatchRowJSON(scratch[:0], batch, i)
-			if err := fn(k, scratch); err != nil {
-				return err
-			}
-		}
-		return nil
+		var eErr error
+		scratch, eErr = emitColumnarBatchRows(keys, 0, batch, start, len(keys)-start, effUpper, prefix, scratch, stopErr, fn)
+		return eErr
 	}
 
 	catBounds := storeio.GlobalTabletCatalogBounds{
@@ -629,4 +586,46 @@ func canExtendColumnarBatch(b *columnbatch.Batch, cols []columnbatch.ColSpec, ro
 		}
 	}
 	return true
+}
+
+func lowerBoundColumnarKeys(keys [][]byte, lower []byte) int {
+	if len(lower) == 0 {
+		return 0
+	}
+	lo, hi := 0, len(keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(keys[mid], lower) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func emitColumnarBatchRows(
+	keys [][]byte,
+	keyBase int,
+	batch *columnbatch.Batch,
+	rowStart, rowCount int,
+	effUpper, prefix, scratch []byte,
+	stopErr error,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	for i := 0; i < rowCount; i++ {
+		rowIdx := rowStart + i
+		k := keys[keyBase+rowIdx]
+		if len(effUpper) != 0 && bytes.Compare(k, effUpper) >= 0 {
+			return scratch, stopErr
+		}
+		if len(prefix) != 0 && !bytes.HasPrefix(k, prefix) {
+			return scratch, stopErr
+		}
+		scratch = appendColumnarBatchRowJSON(scratch[:0], batch, rowIdx)
+		if err := fn(k, scratch); err != nil {
+			return scratch, err
+		}
+	}
+	return scratch, nil
 }

@@ -83,7 +83,6 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 	// concurrent depositBump + recycleAdvance + await stay race-free.
 	var tbl Table
 	g := &tbl.journalGroup
-	g.cond.L = &g.mu
 	t1 := g.depositBump(64, 1)
 	g.recycleAdvance(nil)
 	if err := tbl.journalGroupAwait(t1); err != nil {
@@ -118,7 +117,6 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 func BenchmarkJournalGroupAwaitCoveredParallel(b *testing.B) {
 	var tbl Table
 	g := &tbl.journalGroup
-	g.cond.L = &g.mu
 	t1 := g.depositBump(64, 1)
 	g.recycleAdvance(nil)
 
