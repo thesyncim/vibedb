@@ -5,7 +5,6 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,8 +26,6 @@ const rangeCatalogSidecarFilename = indexcodec.RangeCatalogSidecarFilename
 var rangeMapMagic = indexcodec.RangeMapMagic
 
 type rangeIndexMeta = indexcodec.RangeIndexMeta
-
-type rangeCatalogFile = indexcodec.RangeCatalogFile
 
 type rangeIndexEntry struct {
 	mu            sync.RWMutex
@@ -218,72 +215,56 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 	}
 	reg := newRangeRegistry()
 	d.rangeIdx = reg
-
-	raw, err := os.ReadFile(d.rangeCatalogPath())
-	if os.IsNotExist(err) {
-		return reg, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: read range index catalog: %w", err)
-	}
-	var cat rangeCatalogFile
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, fmt.Errorf("vibedb: decode range index catalog: %w", err)
-	}
-	pruned := false
-	for _, meta := range cat.Indexes {
-		t, exists := d.tables.find(meta.Table)
-		if !exists {
-			pruned = true
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vrng"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vrmap"))
-			continue
-		}
-		entry, err := newRangeIndexEntry(d.dataDir, meta, t.meta)
-		if err != nil {
-			return nil, err
-		}
-		var tableGen uint64
-		if t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
-		loaded := false
-		if meta.Kind == "exclude" {
-			mapGen, nextID, idToKey, partSlab, docPartSlot, keyMap, mErr := loadRangeExcludeMapFile(entry.mapPath)
-			if mErr == nil && mapGen == tableGen {
-				if idx, oErr := rangeidx.OpenPartitionedRangeIndex(entry.vrngPath); oErr == nil {
-					entry.partIdx = idx
-					entry.nextDocID = nextID
-					entry.docIDToKey = idToKey
-					entry.partSlab = partSlab
-					entry.docPartSlot = docPartSlot
-					entry.keyMap = keyMap
-					loaded = true
+	if err := sidecarLoadCatalog(d, d.rangeCatalogPath(), "range index catalog",
+		func(m rangeIndexMeta) string { return m.Table },
+		func(m rangeIndexMeta) {
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vrng"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vrmap"))
+		},
+		func(meta rangeIndexMeta, t *table, tableGen uint64) error {
+			entry, err := newRangeIndexEntry(d.dataDir, meta, t.meta)
+			if err != nil {
+				return err
+			}
+			loaded := false
+			if meta.Kind == "exclude" {
+				mapGen, nextID, idToKey, partSlab, docPartSlot, keyMap, mErr := loadRangeExcludeMapFile(entry.mapPath)
+				if mErr == nil && mapGen == tableGen {
+					if idx, oErr := rangeidx.OpenPartitionedRangeIndex(entry.vrngPath); oErr == nil {
+						entry.partIdx = idx
+						entry.nextDocID = nextID
+						entry.docIDToKey = idToKey
+						entry.partSlab = partSlab
+						entry.docPartSlot = docPartSlot
+						entry.keyMap = keyMap
+						loaded = true
+					}
+				}
+			} else {
+				mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, rangeMapMagic)
+				if mErr == nil && mapGen == tableGen {
+					if idx, oErr := rangeidx.OpenRangeIndex(entry.vrngPath); oErr == nil {
+						entry.rangeIdx = idx
+						entry.nextDocID = nextID
+						entry.docIDToKey = idToKey
+						entry.docIDDead = idDead
+						entry.keyMap, _ = buildSidecarKeyToDocID(idToKey, idDead)
+						loaded = true
+					}
 				}
 			}
-		} else {
-			mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, rangeMapMagic)
-			if mErr == nil && mapGen == tableGen {
-				if idx, oErr := rangeidx.OpenRangeIndex(entry.vrngPath); oErr == nil {
-					entry.rangeIdx = idx
-					entry.nextDocID = nextID
-					entry.docIDToKey = idToKey
-					entry.docIDDead = idDead
-					entry.keyMap, _ = buildSidecarKeyToDocID(idToKey, idDead)
-					loaded = true
+			if !loaded {
+				if err := d.rebuildRangeEntryLocked(entry, t); err != nil {
+					return err
 				}
+				_ = entry.persistLocked(tableGen, d.directorySync)
 			}
-		}
-		if !loaded {
-			if err := d.rebuildRangeEntryLocked(entry, t); err != nil {
-				return nil, err
-			}
-			_ = entry.persistLocked(tableGen, d.directorySync)
-		}
-		reg.addEntry(entry)
-	}
-	if pruned {
-		_ = d.persistRangeCatalogLocked()
+			reg.addEntry(entry)
+			return nil
+		},
+		d.persistRangeCatalogLocked,
+	); err != nil {
+		return nil, err
 	}
 	return reg, nil
 }
@@ -399,24 +380,7 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 // --- CREATE INDEX ... USING gist (range_col) ---------------------------------
 
 func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDDL) (sqldriver.Result, error) {
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-
-	t, ok := c.db.tables.find(ddl.tableName)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
-	}
-	reg, err := c.db.rangeRegistryLocked()
-	if err != nil {
-		return nil, err
-	}
-	if skip, err := c.db.checkNewSidecarIndexNameLocked(t, reg.hasIndexName(ddl.indexName), ddl); err != nil {
-		return nil, err
-	} else if skip {
-		return result{}, nil
-	}
+	var reg *rangeRegistry
 	meta := rangeIndexMeta{
 		Kind:        "gist",
 		Table:       ddl.tableName,
@@ -424,29 +388,32 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 		RangeColumn: ddl.colPath,
 		FileBase:    sidecarFileBase("rnggist", ddl.tableName, ddl.indexName),
 	}
-	entry, err := newRangeIndexEntry(c.db.dataDir, meta, t.meta)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.db.rebuildRangeEntryLocked(entry, t); err != nil {
-		return nil, err
-	}
-	var tableGen uint64
-	if t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
-		return nil, err
-	}
-	reg.addEntry(entry)
-	if err := c.db.persistRangeCatalogLocked(); err != nil {
-		reg.removeByKey(rangeRegistryKey(meta))
-		_ = os.Remove(entry.vrngPath)
-		_ = os.Remove(entry.mapPath)
-		return nil, err
-	}
-	c.db.advanceLayoutEpochLocked()
-	return result{}, nil
+	return sidecarCreateIndex(ctx, c, ddl,
+		func() (bool, error) {
+			var err error
+			reg, err = c.db.rangeRegistryLocked()
+			if err != nil {
+				return false, err
+			}
+			return reg.hasIndexName(ddl.indexName), nil
+		},
+		func(t *table, tableGen uint64) (*rangeIndexEntry, []string, error) {
+			entry, err := newRangeIndexEntry(c.db.dataDir, meta, t.meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := c.db.rebuildRangeEntryLocked(entry, t); err != nil {
+				return nil, nil, err
+			}
+			if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
+				return nil, nil, err
+			}
+			return entry, []string{entry.vrngPath, entry.mapPath}, nil
+		},
+		func(entry *rangeIndexEntry) { reg.addEntry(entry) },
+		func() { reg.removeByKey(rangeRegistryKey(meta)) },
+		c.db.persistRangeCatalogLocked,
+	)
 }
 
 func (d *database) tryDropRangeIndexLocked(drop *sqlast.DropIndexStmt) (bool, error) {
@@ -518,24 +485,25 @@ func (e *rangeIndexEntry) deleteKeyLocked(key string) {
 }
 
 func (d *database) maybeFlushRangeEntryLocked(e *rangeIndexEntry, t *table) {
-	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
-		return
+	sidecarMaybeFlush(d, &e.dirty, &e.dirtyOps, t, func(g uint64) error { return e.persistLocked(g, d.directorySync) })
+}
+
+func (d *database) rangeOps() sidecarOps[rangeIndexEntry] {
+	return sidecarOps[rangeIndexEntry]{
+		lock:          func(e *rangeIndexEntry) { e.mu.Lock() },
+		unlock:        func(e *rangeIndexEntry) { e.mu.Unlock() },
+		del:           (*rangeIndexEntry).deleteKeyLocked,
+		upsert:        (*rangeIndexEntry).upsertDocLocked,
+		rebuild:       d.rebuildRangeEntryLocked,
+		markTruncated: func(e *rangeIndexEntry) { e.dirty = true; e.dirtyOps = sidecarFlushDirtyThreshold },
+		after:         d.maybeFlushRangeEntryLocked,
 	}
-	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) rangeOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.rangeIdx == nil || len(seeds) == 0 {
-		return
+	if d.rangeIdx != nil {
+		d.rangeOps().onPutSeeds(&d.rangeIdx.sidecarRegistry, tableName, t, seeds)
 	}
-	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
-		e.mu.Lock()
-		for i := range seeds {
-			e.upsertDocLocked(seeds[i].key, seeds[i].document)
-		}
-		d.maybeFlushRangeEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
@@ -561,58 +529,28 @@ func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
 }
 
 func (d *database) rangeOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.rangeIdx == nil || len(keys) == 0 {
-		return
+	if d.rangeIdx != nil {
+		d.rangeOps().onDeleteKeys(&d.rangeIdx.sidecarRegistry, tableName, t, keys)
 	}
-	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.deleteKeyLocked(k)
-		}
-		d.maybeFlushRangeEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.rangeIdx == nil || state == nil {
-		return
+	if d.rangeIdx != nil {
+		d.rangeOps().onTxTableCommit(&d.rangeIdx.sidecarRegistry, tableName, t, state)
 	}
-	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
-		if state.truncated {
-			_ = d.rebuildRangeEntryLocked(e, t)
-			e.mu.Lock()
-			e.dirty = true
-			e.dirtyOps = sidecarFlushDirtyThreshold
-			d.maybeFlushRangeEntryLocked(e, t)
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Lock()
-		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushRangeEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) rangeOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.rangeIdx == nil || tp == nil || len(tp.edits) == 0 {
-		return
+	if d.rangeIdx != nil {
+		d.rangeOps().onFKEdits(&d.rangeIdx.sidecarRegistry, tableName, t, tp)
 	}
-	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
-		e.mu.Lock()
-		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushRangeEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) rangeOnTruncateTableLocked(tableName string, t *table) {
 	if d.rangeIdx == nil {
 		return
 	}
-	tableGen := sidecarTableGen(t)
-	sidecarVisitTableEntries(&d.rangeIdx.sidecarRegistry, tableName, func(e *rangeIndexEntry) {
+	sidecarOnTruncateTable(&d.rangeIdx.sidecarRegistry, tableName, t, func(e *rangeIndexEntry, tableGen uint64) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
@@ -677,22 +615,13 @@ func compileRangeQueryPlan(sel *sqlast.SelectStmt) *rangeQueryPlan {
 		return nil
 	}
 	var found *rangeQueryPlan
-	var walk func(e *sqlast.Expr)
-	walk = func(e *sqlast.Expr) {
-		if e == nil || found != nil {
-			return
-		}
-		if e.Kind == sqlast.ExprAnd {
-			for _, kid := range e.Kids {
-				walk(kid)
-			}
-			return
-		}
+	sidecarWalkAndExprs(sel.Where, func(e *sqlast.Expr) bool {
 		if p := matchRangeExpr(sel.From[0].Name, e); p != nil {
 			found = p
+			return true
 		}
-	}
-	walk(sel.Where)
+		return false
+	})
 	return found
 }
 
@@ -709,16 +638,8 @@ func matchRangeExpr(tableName string, e *sqlast.Expr) *rangeQueryPlan {
 		if sc == nil {
 			return nil
 		}
-		if sc.Kind == sqlast.ScalarBinary && sc.Op == sqlast.ScalarOverlaps {
-			l, r := unwrapScalarCast(sc.Left), unwrapScalarCast(sc.Right)
-			if l != nil && r != nil {
-				if l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && r.Kind == sqlast.ScalarLiteral {
-					return planFromOperand(tableName, string(l.Path.AppendPointer(nil)), rangeOpOverlaps, r.Value)
-				}
-				if r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && l.Kind == sqlast.ScalarLiteral {
-					return planFromOperand(tableName, string(r.Path.AppendPointer(nil)), rangeOpOverlaps, l.Value)
-				}
-			}
+		if colPath, q, ok := matchSidecarBinaryPathOperand(sc, sqlast.ScalarOverlaps); ok && q.Kind == sqlast.ScalarLiteral {
+			return planFromOperand(tableName, colPath, rangeOpOverlaps, q.Value)
 		}
 		if sc.Kind == sqlast.ScalarFunc && len(sc.Whens) == 2 {
 			var op rangeQueryOp

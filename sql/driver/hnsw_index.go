@@ -37,8 +37,6 @@ type hnswSearchResults = []hnsw.SearchResult
 
 type hnswIndexMeta = indexcodec.HNSWIndexMeta
 
-type hnswCatalogFile = indexcodec.HNSWCatalogFile
-
 type hnswIndexEntry struct {
 	mu             sync.RWMutex
 	meta           hnswIndexMeta
@@ -516,64 +514,52 @@ func (d *database) maybeFlushHNSWEntryLocked(e *hnswIndexEntry, t *table) {
 	}
 }
 
-func (d *database) hnswOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.hnsw == nil || len(seeds) == 0 {
-		return
+func (d *database) hnswOps() sidecarOps[hnswIndexEntry] {
+	return sidecarOps[hnswIndexEntry]{
+		lock:   func(e *hnswIndexEntry) { e.mu.Lock() },
+		unlock: func(e *hnswIndexEntry) { e.mu.Unlock() },
+		del:    (*hnswIndexEntry).deleteKeyLocked,
+		upsert: (*hnswIndexEntry).upsertKeyDocLocked,
 	}
-	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
-		e.mu.Lock()
-		for i := range seeds {
-			e.upsertKeyDocLocked(seeds[i].key, seeds[i].document)
-		}
-		e.mu.Unlock()
-		d.maybeFlushHNSWEntryLocked(e, t)
-	})
+}
+
+func (d *database) hnswOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
+	if d.hnsw != nil {
+		ops := d.hnswOps()
+		ops.unlock = func(e *hnswIndexEntry) { e.mu.Unlock(); d.maybeFlushHNSWEntryLocked(e, t) }
+		ops.onPutSeeds(&d.hnsw.sidecarRegistry, tableName, t, seeds)
+	}
 }
 
 func (d *database) hnswOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.hnsw == nil || len(keys) == 0 {
-		return
+	if d.hnsw != nil {
+		ops := d.hnswOps()
+		ops.unlock = func(e *hnswIndexEntry) { e.mu.Unlock(); d.maybeFlushHNSWEntryLocked(e, t) }
+		ops.onDeleteKeys(&d.hnsw.sidecarRegistry, tableName, t, keys)
 	}
-	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.deleteKeyLocked(k)
-		}
-		e.mu.Unlock()
-		d.maybeFlushHNSWEntryLocked(e, t)
-	})
 }
 
 func (d *database) hnswOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.hnsw == nil || state == nil {
-		return
+	if d.hnsw != nil {
+		ops := d.hnswOps()
+		ops.unlock = func(e *hnswIndexEntry) { e.mu.Unlock(); d.maybeFlushHNSWEntryLocked(e, t) }
+		ops.onTxTableCommit(&d.hnsw.sidecarRegistry, tableName, t, state)
 	}
-	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
-		e.mu.Lock()
-		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertKeyDocLocked)
-		e.mu.Unlock()
-		d.maybeFlushHNSWEntryLocked(e, t)
-	})
 }
 
 func (d *database) hnswOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.hnsw == nil || tp == nil || len(tp.edits) == 0 {
-		return
+	if d.hnsw != nil {
+		ops := d.hnswOps()
+		ops.unlock = func(e *hnswIndexEntry) { e.mu.Unlock(); d.maybeFlushHNSWEntryLocked(e, t) }
+		ops.onFKEdits(&d.hnsw.sidecarRegistry, tableName, t, tp)
 	}
-	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
-		e.mu.Lock()
-		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertKeyDocLocked)
-		e.mu.Unlock()
-		d.maybeFlushHNSWEntryLocked(e, t)
-	})
 }
 
 func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 	if d.hnsw == nil {
 		return
 	}
-	tableGen := sidecarTableGen(t)
-	sidecarVisitTableEntries(&d.hnsw.sidecarRegistry, tableName, func(e *hnswIndexEntry) {
+	sidecarOnTruncateTable(&d.hnsw.sidecarRegistry, tableName, t, func(e *hnswIndexEntry, tableGen uint64) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)

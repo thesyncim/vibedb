@@ -5,7 +5,6 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,8 +33,6 @@ type (
 )
 
 type sparseIndexMeta = indexcodec.SparseIndexMeta
-
-type sparseCatalogFile = indexcodec.SparseCatalogFile
 
 type sparseIndexEntry struct {
 	mu         sync.RWMutex
@@ -155,56 +152,40 @@ func (d *database) sparseRegistryLocked() (*sparseRegistry, error) {
 	}
 	reg := newSparseRegistry()
 	d.sparseIdx = reg
-
-	raw, err := os.ReadFile(d.sparseCatalogPath())
-	if os.IsNotExist(err) {
-		return reg, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: read sparsevec catalog: %w", err)
-	}
-	var cat sparseCatalogFile
-	if err := json.Unmarshal(raw, &cat); err != nil {
-		return nil, fmt.Errorf("vibedb: decode sparsevec catalog: %w", err)
-	}
-	pruned := false
-	for _, meta := range cat.Indexes {
-		t, exists := d.tables.find(meta.Table)
-		if !exists {
-			pruned = true
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vspv"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vsmap"))
-			continue
-		}
-		entry, err := newSparseIndexEntry(d.dataDir, meta)
-		if err != nil {
-			return nil, err
-		}
-		var tableGen uint64
-		if t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
-		loaded := false
-		mapGen, nextID, idToKey, keyToID, mErr := loadVectorMap(entry.mapPath, sparseMapMagic, "sidecar")
-		if mErr == nil && mapGen == tableGen {
-			if idx, oErr := sparsevec.Open(entry.vspvPath); oErr == nil {
-				entry.idx = idx
-				entry.nextDocID = nextID
-				entry.docIDToKey = idToKey
-				entry.keyToDocID = keyToID
-				loaded = true
+	if err := sidecarLoadCatalog(d, d.sparseCatalogPath(), "sparsevec catalog",
+		func(m sparseIndexMeta) string { return m.Table },
+		func(m sparseIndexMeta) {
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vspv"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vsmap"))
+		},
+		func(meta sparseIndexMeta, t *table, tableGen uint64) error {
+			entry, err := newSparseIndexEntry(d.dataDir, meta)
+			if err != nil {
+				return err
 			}
-		}
-		if !loaded {
-			if err := d.rebuildSparseEntryLocked(entry, t); err != nil {
-				return nil, err
+			loaded := false
+			mapGen, nextID, idToKey, keyToID, mErr := loadVectorMap(entry.mapPath, sparseMapMagic, "sidecar")
+			if mErr == nil && mapGen == tableGen {
+				if idx, oErr := sparsevec.Open(entry.vspvPath); oErr == nil {
+					entry.idx = idx
+					entry.nextDocID = nextID
+					entry.docIDToKey = idToKey
+					entry.keyToDocID = keyToID
+					loaded = true
+				}
 			}
-			_ = entry.persistLocked(tableGen, d.directorySync)
-		}
-		reg.addEntry(entry)
-	}
-	if pruned {
-		_ = d.persistSparseCatalogLocked()
+			if !loaded {
+				if err := d.rebuildSparseEntryLocked(entry, t); err != nil {
+					return err
+				}
+				_ = entry.persistLocked(tableGen, d.directorySync)
+			}
+			reg.addEntry(entry)
+			return nil
+		},
+		d.persistSparseCatalogLocked,
+	); err != nil {
+		return nil, err
 	}
 	return reg, nil
 }
@@ -275,54 +256,14 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 }
 
 func (c *conn) execSparseIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDDL) (sqldriver.Result, error) {
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-
-	t, ok := c.db.tables.find(ddl.tableName)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
-	}
-	reg, err := c.db.sparseRegistryLocked()
-	if err != nil {
-		return nil, err
-	}
-	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
-	if t.meta.hasIndexName(ddl.indexName) {
-		if ddl.ifNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
-	}
-	var dim uint32
-	if t.meta != nil && t.meta.Schema != nil {
-		for i := range t.meta.Schema.Fields {
-			if t.meta.Schema.Fields[i].Path == ddl.colPath {
-				st := strings.TrimSpace(t.meta.Schema.Fields[i].SQLType)
-				if l := strings.IndexByte(st, '('); l >= 0 {
-					if r := strings.IndexByte(st[l+1:], ')'); r > 0 {
-						if v, pErr := strconv.Atoi(strings.TrimSpace(st[l+1 : l+1+r])); pErr == nil && v > 0 {
-							dim = uint32(v)
-						}
-					}
-				}
-				break
-			}
-		}
-	}
+	var reg *sparseRegistry
 	quant := "u16"
+	var withDim uint32
 	for _, p := range ddl.withParams {
 		switch {
 		case eqFoldASCII(p.Name, "dim") || eqFoldASCII(p.Name, "dimensions"):
 			if v, pErr := strconv.Atoi(strings.TrimSpace(p.Value)); pErr == nil && v > 0 {
-				dim = uint32(v)
+				withDim = uint32(v)
 			}
 		case eqFoldASCII(p.Name, "quantization"):
 			if eqFoldASCII(strings.TrimSpace(p.Value), "u8") {
@@ -330,37 +271,56 @@ func (c *conn) execSparseIndexDDL(ctx context.Context, ddl *preparedSidecarIndex
 			}
 		}
 	}
-	meta := sparseIndexMeta{
-		Table:        ddl.tableName,
-		Name:         ddl.indexName,
-		ColumnPath:   ddl.colPath,
-		Dim:          dim,
-		Quantization: quant,
-		FileBase:     sidecarFileBase("spv", ddl.tableName, ddl.indexName),
-	}
-	entry, err := newSparseIndexEntry(c.db.dataDir, meta)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.db.rebuildSparseEntryLocked(entry, t); err != nil {
-		return nil, err
-	}
-	var tableGen uint64
-	if t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
-		return nil, err
-	}
-	reg.addEntry(entry)
-	if err := c.db.persistSparseCatalogLocked(); err != nil {
-		reg.removeEntry(meta.Name)
-		_ = os.Remove(entry.vspvPath)
-		_ = os.Remove(entry.mapPath)
-		return nil, err
-	}
-	c.db.advanceLayoutEpochLocked()
-	return result{}, nil
+	return sidecarCreateIndex(ctx, c, ddl,
+		func() (bool, error) {
+			var err error
+			reg, err = c.db.sparseRegistryLocked()
+			if err != nil {
+				return false, err
+			}
+			return reg.hasIndexName(ddl.indexName), nil
+		},
+		func(t *table, tableGen uint64) (*sparseIndexEntry, []string, error) {
+			dim := withDim
+			if dim == 0 && t.meta != nil && t.meta.Schema != nil {
+				for i := range t.meta.Schema.Fields {
+					if t.meta.Schema.Fields[i].Path == ddl.colPath {
+						st := strings.TrimSpace(t.meta.Schema.Fields[i].SQLType)
+						if l := strings.IndexByte(st, '('); l >= 0 {
+							if r := strings.IndexByte(st[l+1:], ')'); r > 0 {
+								if v, pErr := strconv.Atoi(strings.TrimSpace(st[l+1 : l+1+r])); pErr == nil && v > 0 {
+									dim = uint32(v)
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+			meta := sparseIndexMeta{
+				Table:        ddl.tableName,
+				Name:         ddl.indexName,
+				ColumnPath:   ddl.colPath,
+				Dim:          dim,
+				Quantization: quant,
+				FileBase:     sidecarFileBase("spv", ddl.tableName, ddl.indexName),
+			}
+			entry, err := newSparseIndexEntry(c.db.dataDir, meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := c.db.rebuildSparseEntryLocked(entry, t); err != nil {
+				return nil, nil, err
+			}
+			if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
+				return nil, nil, err
+			}
+			return entry, []string{entry.vspvPath, entry.mapPath}, nil
+		},
+		func(entry *sparseIndexEntry) { reg.addEntry(entry) },
+		func() { reg.removeEntry(ddl.indexName) },
+		c.db.persistSparseCatalogLocked,
+	)
 }
 
 func (d *database) tryDropSparseIndexLocked(drop *sqlast.DropIndexStmt) (bool, error) {
@@ -434,79 +394,50 @@ func (e *sparseIndexEntry) deleteKeyLocked(key string) {
 }
 
 func (d *database) maybeFlushSparseEntryLocked(e *sparseIndexEntry, t *table) {
-	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
-		return
+	sidecarMaybeFlush(d, &e.dirty, &e.dirtyOps, t, func(g uint64) error { return e.persistLocked(g, d.directorySync) })
+}
+
+func (d *database) sparseOps() sidecarOps[sparseIndexEntry] {
+	return sidecarOps[sparseIndexEntry]{
+		lock:          func(e *sparseIndexEntry) { e.mu.Lock() },
+		unlock:        func(e *sparseIndexEntry) { e.mu.Unlock() },
+		del:           (*sparseIndexEntry).deleteKeyLocked,
+		upsert:        (*sparseIndexEntry).upsertDocLocked,
+		rebuild:       d.rebuildSparseEntryLocked,
+		markTruncated: func(e *sparseIndexEntry) { e.dirty = true; e.dirtyOps = sidecarFlushDirtyThreshold },
+		after:         d.maybeFlushSparseEntryLocked,
 	}
-	_ = e.persistLocked(sidecarTableGen(t), d.directorySync)
 }
 
 func (d *database) sparseOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	if d.sparseIdx == nil || len(seeds) == 0 {
-		return
+	if d.sparseIdx != nil {
+		d.sparseOps().onPutSeeds(&d.sparseIdx.sidecarRegistry, tableName, t, seeds)
 	}
-	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
-		e.mu.Lock()
-		for i := range seeds {
-			e.upsertDocLocked(seeds[i].key, seeds[i].document)
-		}
-		d.maybeFlushSparseEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) sparseOnDeleteKeysLocked(tableName string, t *table, keys []string) {
-	if d.sparseIdx == nil || len(keys) == 0 {
-		return
+	if d.sparseIdx != nil {
+		d.sparseOps().onDeleteKeys(&d.sparseIdx.sidecarRegistry, tableName, t, keys)
 	}
-	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.deleteKeyLocked(k)
-		}
-		d.maybeFlushSparseEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) sparseOnTxTableCommitLocked(tableName string, t *table, state *txTable) {
-	if d.sparseIdx == nil || state == nil {
-		return
+	if d.sparseIdx != nil {
+		d.sparseOps().onTxTableCommit(&d.sparseIdx.sidecarRegistry, tableName, t, state)
 	}
-	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
-		if state.truncated {
-			_ = d.rebuildSparseEntryLocked(e, t)
-			e.mu.Lock()
-			e.dirty = true
-			e.dirtyOps = sidecarFlushDirtyThreshold
-			d.maybeFlushSparseEntryLocked(e, t)
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Lock()
-		sidecarApplyTxWrites(state, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushSparseEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) sparseOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
-	if d.sparseIdx == nil || tp == nil || len(tp.edits) == 0 {
-		return
+	if d.sparseIdx != nil {
+		d.sparseOps().onFKEdits(&d.sparseIdx.sidecarRegistry, tableName, t, tp)
 	}
-	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
-		e.mu.Lock()
-		sidecarApplyFKEdits(tp, e.deleteKeyLocked, e.upsertDocLocked)
-		d.maybeFlushSparseEntryLocked(e, t)
-		e.mu.Unlock()
-	})
 }
 
 func (d *database) sparseOnTruncateTableLocked(tableName string, t *table) {
 	if d.sparseIdx == nil {
 		return
 	}
-	tableGen := sidecarTableGen(t)
-	sidecarVisitTableEntries(&d.sparseIdx.sidecarRegistry, tableName, func(e *sparseIndexEntry) {
+	sidecarOnTruncateTable(&d.sparseIdx.sidecarRegistry, tableName, t, func(e *sparseIndexEntry, tableGen uint64) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
@@ -579,25 +510,8 @@ func compileSparseQueryPlan(src string, sel *sqlast.SelectStmt) *sparseQueryPlan
 		sel.OrderBy[0].Nulls == sqlast.WindowNullsFirst {
 		return nil
 	}
-	expr := unwrapScalarCast(sel.OrderBy[0].Scalar)
-	if expr == nil || expr.Kind != sqlast.ScalarBinary || expr.Op != sqlast.ScalarVecInnerProduct {
-		return nil
-	}
-	l, r := unwrapScalarCast(expr.Left), unwrapScalarCast(expr.Right)
-	if l == nil || r == nil {
-		return nil
-	}
-	var colPath string
-	var qExpr *sqlast.ScalarExpr
-	switch {
-	case l.Kind == sqlast.ScalarPath && l.Path != nil && l.Path.Source == 0 && len(l.Path.Segments) > 0:
-		colPath, qExpr = string(l.Path.AppendPointer(nil)), r
-	case r.Kind == sqlast.ScalarPath && r.Path != nil && r.Path.Source == 0 && len(r.Path.Segments) > 0:
-		colPath, qExpr = string(r.Path.AppendPointer(nil)), l
-	default:
-		return nil
-	}
-	if qExpr.Kind != sqlast.ScalarLiteral {
+	colPath, qExpr, ok := matchSidecarBinaryPathOperand(unwrapScalarCast(sel.OrderBy[0].Scalar), sqlast.ScalarVecInnerProduct)
+	if !ok || qExpr.Kind != sqlast.ScalarLiteral {
 		return nil
 	}
 

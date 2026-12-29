@@ -3,7 +3,6 @@
 package driver
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,102 +78,85 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 	reg := newHNSWRegistry()
 	d.hnsw = reg
 
-	raw, err := os.ReadFile(d.hnswCatalogPath())
-	if os.IsNotExist(err) {
-		return reg, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: read HNSW catalog: %w", err)
-	}
-	var file hnswCatalogFile
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return nil, fmt.Errorf("vibedb: decode HNSW catalog: %w", err)
-	}
-
 	catalogChanged := false
-	for _, meta := range file.Indexes {
-		t, exists := d.tables.find(meta.Table)
-		if !exists {
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"))
-			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".rbq2"))
-			catalogChanged = true
-			continue
-		}
-		entry, err := d.newHNSWEntryFromMeta(meta)
-		if err != nil {
-			return nil, err
-		}
-		tableGen := uint64(0)
-		if t.collection != nil {
-			tableGen = t.collection.Generation()
-		}
-		loaded := false
-		if mapGen, nextID, idToKey, keyToID, mapErr := loadVectorMap(entry.mapPath, hnswMapMagic, "HNSW"); mapErr == nil && mapGen == tableGen {
-			if meta.Dim == 0 && keyToID.Len() == 0 {
-				entry.nextDocID = nextID
-				entry.docIDToKey = idToKey
-				entry.keyToDocID = keyToID
-				loaded = true
-			} else if idx, loadErr := hnsw.LoadFromFile(entry.vhnswPath); loadErr == nil {
-				entry.idx = idx
-				entry.nextDocID = nextID
-				entry.docIDToKey = idToKey
-				entry.keyToDocID = keyToID
-				entry.meta.Dim = idx.Config().Dim
-				loaded = true
-				if entry.meta.UseVVR1 && idx.Len() > 0 {
-					vvrRaw, vvrErr := os.ReadFile(entry.vvr1Path)
-					if vvrErr == nil {
-						if vvr, openErr := hnsw.OpenVamanaRaBitQZeroCopy(vvrRaw); openErr == nil &&
-							vvr.Bits() == entry.meta.RaBitQBits &&
-							vvr.Dim() == entry.meta.Dim &&
-							vvr.Metric() == entry.metric &&
-							vvr.Len() == idx.Len() {
-							if docIDs, mapErr := loadVVR1MapFile(entry.vvr1MapPath); mapErr == nil && len(docIDs) == vvr.Len() {
-								entry.vvr1 = vvr
-								entry.vvr1DocIDs = docIDs
-								entry.vvr1Dirty = false
+	if err := sidecarLoadCatalog(d, d.hnswCatalogPath(), "HNSW catalog",
+		func(m hnswIndexMeta) string { return m.Table },
+		func(m hnswIndexMeta) {
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vhnsw"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".vhnsw.map"))
+			_ = os.Remove(filepath.Join(d.dataDir, m.FileBase+".rbq2"))
+		},
+		func(meta hnswIndexMeta, t *table, tableGen uint64) error {
+			entry, err := d.newHNSWEntryFromMeta(meta)
+			if err != nil {
+				return err
+			}
+			loaded := false
+			if mapGen, nextID, idToKey, keyToID, mapErr := loadVectorMap(entry.mapPath, hnswMapMagic, "HNSW"); mapErr == nil && mapGen == tableGen {
+				if meta.Dim == 0 && keyToID.Len() == 0 {
+					entry.nextDocID = nextID
+					entry.docIDToKey = idToKey
+					entry.keyToDocID = keyToID
+					loaded = true
+				} else if idx, loadErr := hnsw.LoadFromFile(entry.vhnswPath); loadErr == nil {
+					entry.idx = idx
+					entry.nextDocID = nextID
+					entry.docIDToKey = idToKey
+					entry.keyToDocID = keyToID
+					entry.meta.Dim = idx.Config().Dim
+					loaded = true
+					if entry.meta.UseVVR1 && idx.Len() > 0 {
+						vvrRaw, vvrErr := os.ReadFile(entry.vvr1Path)
+						if vvrErr == nil {
+							if vvr, openErr := hnsw.OpenVamanaRaBitQZeroCopy(vvrRaw); openErr == nil &&
+								vvr.Bits() == entry.meta.RaBitQBits &&
+								vvr.Dim() == entry.meta.Dim &&
+								vvr.Metric() == entry.metric &&
+								vvr.Len() == idx.Len() {
+								if docIDs, mapErr := loadVVR1MapFile(entry.vvr1MapPath); mapErr == nil && len(docIDs) == vvr.Len() {
+									entry.vvr1 = vvr
+									entry.vvr1DocIDs = docIDs
+									entry.vvr1Dirty = false
+								} else {
+									loaded = false
+								}
 							} else {
 								loaded = false
 							}
 						} else {
 							loaded = false
 						}
-					} else {
-						loaded = false
-					}
-				} else if entry.meta.RaBitQBits > 0 && idx.Len() > 0 {
-					if rbq, rbqErr := hnsw.LoadIVFRaBitQExFromFile(entry.rbqPath); rbqErr == nil &&
-						rbq.Bits() == entry.meta.RaBitQBits &&
-						rbq.Dim() == entry.meta.Dim &&
-						rbq.Metric() == entry.metric &&
-						rbq.Len() == idx.Len() {
-						entry.rbqEx = rbq
-						entry.rbqDirty = false
-					} else {
-						loaded = false
+					} else if entry.meta.RaBitQBits > 0 && idx.Len() > 0 {
+						if rbq, rbqErr := hnsw.LoadIVFRaBitQExFromFile(entry.rbqPath); rbqErr == nil &&
+							rbq.Bits() == entry.meta.RaBitQBits &&
+							rbq.Dim() == entry.meta.Dim &&
+							rbq.Metric() == entry.metric &&
+							rbq.Len() == idx.Len() {
+							entry.rbqEx = rbq
+							entry.rbqDirty = false
+						} else {
+							loaded = false
+						}
 					}
 				}
 			}
-		}
-		if !loaded {
-			// Crash-consistency auto-reconciliation: rebuild from the authoritative
-			// durable table and save atomically. The rebuilt graph has
-			// the same nodes, levels and docIDs every time, but its links depend on
-			// worker scheduling, so two rebuilds of one table are equivalent in
-			// recall rather than byte-identical.
-			if err := d.rebuildHNSWEntryLocked(entry, t); err != nil {
-				return nil, fmt.Errorf("vibedb: rebuild HNSW index %q on open: %w", meta.Name, err)
+			if !loaded {
+				if err := d.rebuildHNSWEntryLocked(entry, t); err != nil {
+					return fmt.Errorf("vibedb: rebuild HNSW index %q on open: %w", meta.Name, err)
+				}
+				if err := entry.persistLocked(tableGen, d.directorySync); err != nil {
+					return err
+				}
+				if entry.meta.Dim != meta.Dim {
+					catalogChanged = true
+				}
 			}
-			if err := entry.persistLocked(tableGen, d.directorySync); err != nil {
-				return nil, err
-			}
-			if entry.meta.Dim != meta.Dim {
-				catalogChanged = true
-			}
-		}
-		reg.addEntryLocked(entry)
+			reg.addEntryLocked(entry)
+			return nil
+		},
+		d.persistHNSWCatalogLocked,
+	); err != nil {
+		return nil, err
 	}
 	if catalogChanged {
 		if err := d.persistHNSWCatalogLocked(); err != nil {
