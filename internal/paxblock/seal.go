@@ -6,7 +6,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/codec"
-	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibedb-corpus/index"
 	"github.com/thesyncim/vibekit/crc32c"
 )
 
