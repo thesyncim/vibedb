@@ -3,11 +3,11 @@ package splitcontroller
 import (
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
 
@@ -67,8 +67,8 @@ func (p *Plan) stagesMatchTail(observed *Observation, tail rangesplit.TailCursor
 }
 
 func validChildApplyProfile(
-	profile *sqldriver.ReplicatedApplyCapacityProfile,
-	identity *sqldriver.ReplicatedApplyIdentity,
+	profile *clusterdriver.ReplicatedApplyCapacityProfile,
+	identity *clusterdriver.ReplicatedApplyIdentity,
 	applied uint64,
 ) bool {
 	return profile.Initialized && profile.Applied >= applied &&
@@ -110,7 +110,7 @@ func (p *Plan) childAction(
 			return Action{}, false, ErrTopologyConflict
 		}
 		if status.Phase == ChildPhaseActivated {
-			if status.WALBinding != (sqldriver.ReplicatedShardStoreBinding{}) ||
+			if status.WALBinding != (clusterdriver.ReplicatedShardStoreBinding{}) ||
 				status.RuntimeIdentity != (raftmember.RuntimeIdentity{}) ||
 				len(status.ReadyReplicas) != 0 ||
 				status.ApplyProfile.Applied != applied ||
@@ -152,7 +152,7 @@ func replicatedChildAction(target ChildTarget, status ChildObservation, certific
 		return Action{}, false, ErrTopologyConflict
 	}
 	minimumPhase := ChildPhaseRuntimeAdopted
-	var profile sqldriver.ReplicatedApplyCapacityProfile
+	var profile clusterdriver.ReplicatedApplyCapacityProfile
 	applied := certificate.SourceCut().Applied
 	for index := range status.Members {
 		member := &status.Members[index]
@@ -181,7 +181,7 @@ func replicatedChildAction(target ChildTarget, status ChildObservation, certific
 			}
 		}
 		if member.Phase == ChildPhaseActivated {
-			if member.WALBinding != (sqldriver.ReplicatedShardStoreBinding{}) || member.RuntimeIdentity != (raftmember.RuntimeIdentity{}) ||
+			if member.WALBinding != (clusterdriver.ReplicatedShardStoreBinding{}) || member.RuntimeIdentity != (raftmember.RuntimeIdentity{}) ||
 				member.ApplyProfile.Applied != applied || member.ApplyProfile.SessionCount != 0 || member.ApplyProfile.SessionSlotCount != 0 {
 				return Action{}, false, ErrTopologyConflict
 			}
@@ -248,7 +248,7 @@ func replicatedChildAction(target ChildTarget, status ChildObservation, certific
 
 func childQuorumReady(
 	target ChildTarget,
-	profile sqldriver.ReplicatedApplyCapacityProfile,
+	profile clusterdriver.ReplicatedApplyCapacityProfile,
 	replicas []raftservice.ServingState,
 	replicaCount int,
 	minimumApplied uint64,

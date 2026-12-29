@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -37,7 +38,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
@@ -607,7 +607,7 @@ type rf3FaultFixture struct {
 	credentials               []rf3testfixture.Credential
 	roots                     string
 	profiles                  []*rafttransport.PeerTLS
-	authority                 sqldriver.ReplicatedAuthorityProfile
+	authority                 clusterdriver.ReplicatedAuthorityProfile
 	probeCommand              raftservice.CommandFence
 	manifestPaths             [rf3CommandMembers]string
 	walPaths                  [rf3CommandMembers]string
@@ -689,9 +689,9 @@ func newRF3FaultFixtureWithStorage(t testing.TB, maxRecords uint64, nodeLog bool
 			Root: memberRoot, Table: gateway.ReplicatedCatalogTable,
 			CreateTable: `CREATE TABLE controlplane (PRIMARY KEY (id))`, Identity: identity, Key: key,
 			WAL: walOptions, Bootstrap: rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}), Authority: fixture.authority,
-			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
+			Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+				Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 					ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}})
 		if errors.Is(prepareErr, storeio.ErrStrictAllocationUnsupported) || errors.Is(prepareErr, raftstore.ErrPlatformUnsupported) {

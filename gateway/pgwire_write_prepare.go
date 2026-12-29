@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -600,7 +601,7 @@ func distributedWriteCanBypassCatalogPrepareErr(parsed *sqlast.Statement, err er
 			}
 		}
 		if parsed.Insert.OnConflictUpdate != nil &&
-			(errors.Is(err, ErrDistributedWriteUnsupported) || driver.IsReplicatedConflictProgramError(err)) {
+			(errors.Is(err, ErrDistributedWriteUnsupported) || clusterdriver.IsReplicatedConflictProgramError(err)) {
 			return true
 		}
 	}

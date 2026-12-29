@@ -9,16 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-func persistGatewaySplitPlacement(p sqldriver.ReplicatedPlacementProfile) persistedGatewaySplitPlacement {
+func persistGatewaySplitPlacement(p clusterdriver.ReplicatedPlacementProfile) persistedGatewaySplitPlacement {
 	return persistedGatewaySplitPlacement{
 		Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys),
 		TupleVersion: uint16(p.TupleVersion), MapperVersion: uint16(p.MapperVersion),
@@ -328,7 +328,7 @@ func TestGatewaySplitSourceProfileInventoryMatchesCanonicalSlots(t *testing.T) {
 	// This unit checks the inventory projection only. The composed Linux test
 	// below uses sealed SQL and recomputes both authenticated schema digests.
 	index := entry.SQL.Relations[0]
-	index.Relation, index.Kind, index.Table = 2, sqldriver.ReplicatedShardRelationGlobalIndex, indexProfile.Table
+	index.Relation, index.Kind, index.Table = 2, clusterdriver.ReplicatedShardRelationGlobalIndex, indexProfile.Table
 	entry.SQL.Relations = append(entry.SQL.Relations, index)
 	if !gatewaySplitSourceProfilesMatch(entry, []gateway.ReplicatedTableProfile{profile, indexProfile}) {
 		t.Fatal("colocated exact index mistaken for another base")
@@ -360,7 +360,7 @@ func TestGatewaySplitSourcesSelectSeparateRootsOnSharedHosts(t *testing.T) {
 	otherProfile := profile
 	otherProfile.Table = "other_messages"
 	other.Command.RelationManifestDigest = gatewaySplitSourceDigestFixture(t, other, otherProfile)
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, other, otherProfile))
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, other, otherProfile))
 	if err != nil {
 		t.Fatal(err)
 	}

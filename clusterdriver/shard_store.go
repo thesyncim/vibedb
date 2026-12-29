@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -92,6 +93,7 @@ const (
 	shardStoreOpenReplicatedSnapshotTarget
 )
 
+// TODO(seam): export shardStoreOpenMode constants and ShardStoreOpenPolicy fields in sql/driver.
 type shardStoreOpenPolicy struct {
 	localOpenContext            context.Context
 	openOptions                 ReplicatedOpenOptions
@@ -118,6 +120,7 @@ func InitializeShardStore(path string, binding ShardStoreBinding) (*Database, er
 		return nil, err
 	}
 	binding = ownedShardStoreBinding(binding)
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode: shardStoreOpenInitialize, expected: binding,
 	})
@@ -133,6 +136,7 @@ func InitializeShardStoreIdentity(path string, identity ShardStoreIdentity) (*Da
 	}
 	identity.Distribution = replapply.DistributionName(strings.Clone(string(identity.Distribution)))
 	identity.Shard = replapply.ShardID(strings.Clone(string(identity.Shard)))
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode: shardStoreOpenInitialize, expected: identity.Binding(), expectedIdentity: identity,
 	})
@@ -147,7 +151,7 @@ func OpenShardStore(path string, binding ShardStoreBinding) (*Database, error) {
 		return nil, err
 	}
 	binding = ownedShardStoreBinding(binding)
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +164,7 @@ func OpenShardStore(path string, binding ShardStoreBinding) (*Database, error) {
 		}
 		return nil, err
 	}
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	database, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode: shardStoreOpenExisting, expected: binding,
 	})
@@ -171,12 +176,12 @@ func OpenShardStore(path string, binding ShardStoreBinding) (*Database, error) {
 
 func (d *Database) ShardStoreIdentity() (ShardStoreIdentity, error) {
 	if d == nil || d.connector == nil {
-		return ShardStoreIdentity{}, ErrDatabaseClosed
+		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	d.connector.mu.Lock()
 	if d.connector.closed || d.connector.db == nil {
 		d.connector.mu.Unlock()
-		return ShardStoreIdentity{}, ErrDatabaseClosed
+		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	core := d.connector.db
 	d.connector.mu.Unlock()
@@ -184,7 +189,7 @@ func (d *Database) ShardStoreIdentity() (ShardStoreIdentity, error) {
 	core.mu.RLock()
 	defer core.mu.RUnlock()
 	if core.closed {
-		return ShardStoreIdentity{}, ErrDatabaseClosed
+		return ShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	if core.catalog.hasReplicatedShardStore() {
 		return ShardStoreIdentity{}, fmt.Errorf(

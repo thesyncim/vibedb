@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -38,7 +39,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -799,7 +799,7 @@ func durableRF3ExternalRoute(
 	identities [4]raftstore.Identity,
 	listeners [4]rf3testfixture.ProcessListeners,
 	nodes [durableRF3ExternalNodes]rafttransport.NodeID,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	digest replication.Digest,
 ) gateway.ReplicatedRoute {
 	route := gateway.ReplicatedRoute{

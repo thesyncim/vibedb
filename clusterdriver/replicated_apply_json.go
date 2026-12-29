@@ -2,6 +2,7 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -114,7 +115,7 @@ func decodeReplicatedApplySidecarsVibe(c *vibejson.DecodeCursor, dst *Replicated
 }
 
 func markReplicatedCatalogField(seen *uint64, index int, kind, name string) error {
-	return markCatalogField(seen, index, kind, name)
+	return sqldriver.MarkCatalogField(seen, index, kind, name)
 }
 
 func decodeRequiredReplicatedUint16(c *vibejson.DecodeCursor, label string, dst *uint16) error {

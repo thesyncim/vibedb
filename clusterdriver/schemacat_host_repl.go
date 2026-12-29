@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -13,30 +14,30 @@ func schemaCatErrors() schemacat.Errors {
 		Closed:          ErrReplicatedApplyClosed,
 		CatalogImage:    ErrReplicatedSchemaCatalogImage,
 		DDLConflict:     ErrReplicatedSchemaDDLConflict,
-		TxConflict:      ErrTransactionConflict,
-		CatalogTooLarge: ErrCatalogTooLarge,
+		TxConflict:      driver.ErrTransactionConflict,
+		CatalogTooLarge: driver.ErrCatalogTooLarge,
 	}
 }
 
 func schemaCatLineageDeps() schemacat.LineageDeps {
 	return schemacat.LineageDeps{
-		MaxCatalogBytes: maxCatalogBytes,
+		MaxCatalogBytes: driver.MaxCatalogBytes,
 		CatalogImageErr: ErrReplicatedSchemaCatalogImage,
-		SyncDir:         syncDirectory,
+		SyncDir:         driver.SyncDirectory,
 		SyncHook:        replicatedSchemaDirectorySyncHook,
-		ReadCatalogFile: readCatalogFile,
+		ReadCatalogFile: driver.ReadCatalogFile,
 		ValidateImage:   ValidateReplicatedSchemaCatalogImage,
 	}
 }
 
 func schemaCatActivationDeps() schemacat.ActivationDeps {
 	return schemacat.ActivationDeps{
-		MaxCatalogBytes:      maxCatalogBytes,
+		MaxCatalogBytes:      driver.MaxCatalogBytes,
 		Errors:               schemaCatErrors(),
-		SyncDir:              syncDirectory,
+		SyncDir:              driver.SyncDirectory,
 		SyncHook:             replicatedSchemaDirectorySyncHook,
-		CanonicalCatalogPath: canonicalCatalogPath,
-		ReadCatalogFile:      readCatalogFile,
+		CanonicalCatalogPath: driver.CanonicalCatalogPath,
+		ReadCatalogFile:      driver.ReadCatalogFile,
 		ValidateImage:        ValidateReplicatedSchemaCatalogImage,
 		Lineage:              schemaCatLineageDeps(),
 	}
@@ -113,10 +114,10 @@ type schemaCatPublishHost struct {
 }
 
 func (h schemaCatPublishHost) Valid() bool     { return h.a != nil && h.a.database != nil }
-func (h schemaCatPublishHost) DataDir() string { return h.a.database.dataDir }
-func (h schemaCatPublishHost) Path() string    { return h.a.database.path }
-func (h schemaCatPublishHost) Lock()           { h.a.database.mu.Lock() }
-func (h schemaCatPublishHost) Unlock()         { h.a.database.mu.Unlock() }
+func (h schemaCatPublishHost) DataDir() string { return h.a.database.DataDir() }
+func (h schemaCatPublishHost) Path() string    { return h.a.database.Path() }
+func (h schemaCatPublishHost) Lock()           { h.a.database.Lock() }
+func (h schemaCatPublishHost) Unlock()         { h.a.database.Unlock() }
 func (h schemaCatPublishHost) CheckLocked() error {
 	return h.a.checkLocked()
 }
@@ -124,26 +125,27 @@ func (h schemaCatPublishHost) ObserveSchemaTransition(command []byte) (uint64, b
 	return h.a.machine.ObserveSchemaTransition(command)
 }
 func (h schemaCatPublishHost) HasCheckpointGroup() bool {
-	return h.a.database.checkpointGroup != nil
+	return h.a.database.CheckpointGroup() != nil
 }
 func (h schemaCatPublishHost) FinalizeMembershipTransition(membership durable.CheckpointMembershipWitness, authorization [32]byte, applied uint64, commandDigest [32]byte) error {
-	return h.a.database.checkpointGroup.FinalizeMembershipTransition(membership, authorization, applied, commandDigest)
+	return h.a.database.CheckpointGroup().FinalizeMembershipTransition(membership, authorization, applied, commandDigest)
 }
 func (h schemaCatPublishHost) MarshalCatalogLocked() ([]byte, error) {
-	bound, err := catalogSizeUpperBound(h.a.database.catalog)
+	// TODO(seam): export CatalogHost.MarshalJSON() / CatalogSizeUpperBound / AppendCatalogJSON for CatalogHost in sql/driver/cluster_seam_schema.go
+	bound, err := driver.CatalogSizeUpperBound(h.a.database.Catalog())
 	if err != nil {
 		return nil, err
 	}
-	return appendCatalogJSON(make([]byte, 0, bound), h.a.database.catalog)
+	return driver.AppendCatalogJSON(make([]byte, 0, bound), h.a.database.Catalog())
 }
 func (h schemaCatPublishHost) DirectorySync(dir string) error {
-	return h.a.database.directorySync(dir)
+	return h.a.database.DirectorySync(dir)
 }
 func (h schemaCatPublishHost) WrapCatalogEnvelope(raw []byte) []byte {
-	return wrapCatalogEnvelope(raw)
+	return driver.WrapCatalogEnvelope(raw)
 }
 func (h schemaCatPublishHost) ReplaceCatalogFile(src, dst string) error {
-	return replaceCatalogFile(src, dst)
+	return driver.ReplaceCatalogFile(src, dst)
 }
 
 type schemaCatTransitionHost struct {
@@ -151,16 +153,16 @@ type schemaCatTransitionHost struct {
 }
 
 func (h schemaCatTransitionHost) Valid() bool     { return h.a != nil && h.a.database != nil }
-func (h schemaCatTransitionHost) DataDir() string { return h.a.database.dataDir }
-func (h schemaCatTransitionHost) RLock()          { h.a.database.mu.RLock() }
-func (h schemaCatTransitionHost) RUnlock()        { h.a.database.mu.RUnlock() }
+func (h schemaCatTransitionHost) DataDir() string { return h.a.database.DataDir() }
+func (h schemaCatTransitionHost) RLock()          { h.a.database.RLock() }
+func (h schemaCatTransitionHost) RUnlock()        { h.a.database.RUnlock() }
 func (h schemaCatTransitionHost) CheckLocked() error {
 	return h.a.checkLocked()
 }
 func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64) (schemacat.TransitionSourceState, error) {
 	d := h.a.database
-	base := d.catalog.getReplicatedShardStore()
-	apply := d.catalog.getReplicatedApply()
+	base := d.Catalog().getReplicatedShardStore()
+	apply := d.Catalog().getReplicatedApply()
 	if base == nil || apply == nil {
 		return schemacat.TransitionSourceState{}, ErrReplicatedSchemaCatalogImage
 	}
@@ -177,17 +179,17 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 		return schemacat.TransitionSourceState{}, err
 	}
 	publication := h.a.machine.Published()
-	bound, err := catalogSizeUpperBound(d.catalog)
+	bound, err := driver.CatalogSizeUpperBound(d.Catalog())
 	if err != nil {
 		return schemacat.TransitionSourceState{}, err
 	}
-	canonical, err := appendCatalogJSON(make([]byte, 0, bound), d.catalog)
+	canonical, err := driver.AppendCatalogJSON(make([]byte, 0, bound), d.Catalog())
 	if err != nil {
 		return schemacat.TransitionSourceState{}, err
 	}
 	return schemacat.TransitionSourceState{
-		DataDir:             d.dataDir,
-		Path:                d.path,
+		DataDir:             d.DataDir(),
+		Path:                d.Path(),
 		SchemaGeneration:    base.RelationSchemaGeneration,
 		Applied:             h.a.machine.Applied(),
 		ContentUnchanged:    h.a.machine.ContentUnchangedSince(sourceApplied),
@@ -200,11 +202,11 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 	}, nil
 }
 func (h schemaCatTransitionHost) VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom schemacat.Binding, expectedManifest [32]byte) error {
-	h.a.database.mu.RLock()
-	base := *h.a.database.catalog.getReplicatedShardStore()
-	applyProfile := *h.a.database.catalog.getReplicatedApply()
+	h.a.database.RLock()
+	base := *h.a.database.Catalog().getReplicatedShardStore()
+	applyProfile := *h.a.database.Catalog().getReplicatedApply()
 	from := replicatedStateBindingAt(base, applyProfile.Placement.Range)
-	h.a.database.mu.RUnlock()
+	h.a.database.RUnlock()
 	sourceCatalog, sourceImage, err := openReplicatedSchemaCatalogImage(sourceRaw)
 	sourceRS := sourceCatalog.getReplicatedShardStore()
 	sourceApply := sourceCatalog.getReplicatedApply()
@@ -228,16 +230,16 @@ type schemaCatDiscardHost struct {
 func (h schemaCatDiscardHost) LockShadow(ctx context.Context) (*os.Root, func(), error) {
 	return h.a.lockSchemaDDLShadow(ctx)
 }
-func (h schemaCatDiscardHost) Lock()              { h.a.database.mu.Lock() }
-func (h schemaCatDiscardHost) Unlock()            { h.a.database.mu.Unlock() }
+func (h schemaCatDiscardHost) Lock()              { h.a.database.Lock() }
+func (h schemaCatDiscardHost) Unlock()            { h.a.database.Unlock() }
 func (h schemaCatDiscardHost) CheckLocked() error { return h.a.checkLocked() }
 func (h schemaCatDiscardHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
 }
-func (h schemaCatDiscardHost) Path() string    { return h.a.database.path }
-func (h schemaCatDiscardHost) DataDir() string { return h.a.database.dataDir }
+func (h schemaCatDiscardHost) Path() string    { return h.a.database.Path() }
+func (h schemaCatDiscardHost) DataDir() string { return h.a.database.DataDir() }
 func (h schemaCatDiscardHost) SchemaGeneration() (uint64, bool) {
-	rs := h.a.database.catalog.getReplicatedShardStore()
+	rs := h.a.database.Catalog().getReplicatedShardStore()
 	if rs == nil {
 		return 0, false
 	}
@@ -287,7 +289,7 @@ func (h schemaCatDiscardHost) ShadowFault(stage string) error {
 	return schemaDDLShadowFault(stage)
 }
 func (h schemaCatDiscardHost) SyncDir(path string) error {
-	return syncDirectory(path)
+	return driver.SyncDirectory(path)
 }
 func (h schemaCatDiscardHost) SyncHook(path string) error {
 	if replicatedSchemaDirectorySyncHook != nil {
@@ -308,32 +310,32 @@ func (h schemaCatJournalBuildHost) Valid() bool {
 }
 func (h schemaCatJournalBuildHost) ReadBuildSource(expectedApplied uint64) (string, []byte, uint64, bool, error) {
 	core := h.a.database
-	core.mu.RLock()
+	core.RLock()
 	err := h.a.checkLocked()
 	var source []byte
 	var generation uint64
 	var unchanged bool
 	if err == nil {
-		source, err = appendCatalogJSON(nil, core.catalog)
-		generation = core.catalog.getReplicatedShardStore().RelationSchemaGeneration
+		source, err = driver.AppendCatalogJSON(nil, core.Catalog())
+		generation = core.Catalog().getReplicatedShardStore().RelationSchemaGeneration
 		unchanged = h.a.machine.ContentUnchangedSince(expectedApplied)
 	}
-	directory := core.dataDir
-	core.mu.RUnlock()
+	directory := core.DataDir()
+	core.RUnlock()
 	return directory, source, generation, unchanged, err
 }
 func (h schemaCatJournalBuildHost) RejectMutableShadow(directory string) error {
 	return rejectMutableSchemaShadow(directory)
 }
 func (h schemaCatJournalBuildHost) BuildTarget(ctx context.Context, expectedApplied uint64, text string, hasPrevious bool, previousCatalog []byte, onReserve func(raw []byte) error) (schemacat.DDLTarget, error) {
-	directory := h.a.database.dataDir
+	directory := h.a.database.DataDir()
 	reserve := func(target *catalogFile) error {
 		if hasPrevious {
 			if err := reuseReservedSchemaDDLTarget(directory, target, previousCatalog); err != nil {
 				return err
 			}
 		}
-		raw, err := appendCatalogJSON(nil, *target)
+		raw, err := driver.AppendCatalogJSON(nil, *target)
 		if err != nil {
 			return err
 		}

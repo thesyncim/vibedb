@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -50,21 +51,21 @@ func devTableIndexID(placementOrdinal uint64, declaration int) uint64 {
 	return (placementOrdinal+1)<<32 | uint64(declaration+1)
 }
 
-func devTableRelationSQL(index devTableGlobalIndex, locatorCount int) sqldriver.ReplicatedGlobalIndexRelation {
+func devTableRelationSQL(index devTableGlobalIndex, locatorCount int) clusterdriver.ReplicatedGlobalIndexRelation {
 	if locatorCount < 1 {
 		locatorCount = 1
 	}
-	return sqldriver.ReplicatedGlobalIndexRelation{Table: index.Relation, IndexID: index.IndexID, Incarnation: 1,
-		LocatorCount: uint8(locatorCount), Unique: index.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: uint8(len(index.Paths)),
+	return clusterdriver.ReplicatedGlobalIndexRelation{Table: index.Relation, IndexID: index.IndexID, Incarnation: 1,
+		LocatorCount: uint8(locatorCount), Unique: index.Unique, KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: uint8(len(index.Paths)),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits}
 }
 
-func (schema devTableSchema) globalRelations(locatorCount int) []sqldriver.ReplicatedGlobalIndexRelation {
+func (schema devTableSchema) globalRelations(locatorCount int) []clusterdriver.ReplicatedGlobalIndexRelation {
 	if len(schema.globals) == 0 {
 		return nil
 	}
-	relations := make([]sqldriver.ReplicatedGlobalIndexRelation, len(schema.globals))
+	relations := make([]clusterdriver.ReplicatedGlobalIndexRelation, len(schema.globals))
 	for i, index := range schema.globals {
 		relations[i] = devTableRelationSQL(index, locatorCount)
 		relations[i].Relation = uint16(i + 2)
@@ -379,7 +380,7 @@ func devTableSchemaOf(table devTableProvision) (devTableSchema, error) {
 	for _, global := range schema.globals {
 		schema.statements = append(schema.statements, "CREATE TABLE "+global.Relation+" (PRIMARY KEY (key))")
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(table.Table, table.PrimaryKeys, table.CreateTable,
+	if err := clusterdriver.ValidateReplicatedChildSchemaDefinition(table.Table, table.PrimaryKeys, table.CreateTable,
 		schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 		return devTableSchema{}, err
 	}
@@ -440,7 +441,7 @@ func partitionDevGlobalIndexes(schemas, globals []string) ([][]string, error) {
 	}
 	declared := make([]bytemap.Set, len(schemas))
 	for i, path := range schemas {
-		raw, err := readDevFile(path, sqldriver.ReplicatedChildSchemaMaxBytes)
+		raw, err := readDevFile(path, clusterdriver.ReplicatedChildSchemaMaxBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -475,7 +476,7 @@ func partitionDevGlobalIndexes(schemas, globals []string) ([][]string, error) {
 
 // readDevTableSchema reads and declares one --table-schema file.
 func readDevTableSchema(path string, globals []string) (devTableProvision, error) {
-	raw, err := readDevFile(path, sqldriver.ReplicatedChildSchemaMaxBytes)
+	raw, err := readDevFile(path, clusterdriver.ReplicatedChildSchemaMaxBytes)
 	if err != nil {
 		return devTableProvision{}, err
 	}

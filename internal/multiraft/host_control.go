@@ -3,10 +3,11 @@ package multiraft
 import (
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -422,9 +423,9 @@ func (host *Host) ObserveSchemaTransition(
 func (host *Host) InstallSQLGeneration(
 	key raftmember.GroupKey,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	apply *clusterdriver.ReplicatedApply,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	group, err := host.lookup(key)
 	if err != nil {

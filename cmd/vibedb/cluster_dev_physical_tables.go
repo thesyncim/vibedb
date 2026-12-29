@@ -12,10 +12,10 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -475,7 +475,7 @@ func devPhysicalTableMembersAt(cluster devClusterManifest, table devTableProvisi
 		if err != nil {
 			return nil, group, err
 		}
-		var identity sqldriver.ReplicatedShardStoreIdentity
+		var identity clusterdriver.ReplicatedShardStoreIdentity
 		if err := identity.UnmarshalJSON(raw); err != nil {
 			return nil, group, err
 		}
@@ -488,7 +488,7 @@ func devPhysicalTableMembersAt(cluster devClusterManifest, table devTableProvisi
 			return nil, group, errors.Join(errDevCluster, err)
 		}
 		if initialSchema {
-			if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
+			if err := clusterdriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 				return nil, group, err
 			}
 		} else {
@@ -498,7 +498,7 @@ func devPhysicalTableMembersAt(cluster devClusterManifest, table devTableProvisi
 			if err != nil {
 				return nil, group, err
 			}
-			var apply sqldriver.ReplicatedApplyIdentity
+			var apply clusterdriver.ReplicatedApplyIdentity
 			if err := apply.UnmarshalJSON(raw); err != nil {
 				return nil, group, err
 			}

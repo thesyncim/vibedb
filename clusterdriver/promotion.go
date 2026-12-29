@@ -4,18 +4,24 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	"github.com/thesyncim/vibedb/pkg/dbimage"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // Matches rejects any change in the physical interpretation of existing pages.
 func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 	m := t.meta
-	return m != nil && len(id.Relations) == 1 && slices.Equal(m.primaryKeyPaths(), id.UserPrimaryKeys) &&
-		m.replicatedDigest() == id.Relations[0].SchemaDigest &&
+	if m == nil || len(id.Relations) != 1 {
+		return false
+	}
+	ops := driver.AsTableMetaOps(m)
+	// TODO(seam): tableMeta.Indexes ([]indexMeta) is unexported; expose TableMetaHost.LocalIndexDigest() or RawIndexes() in sql/driver/cluster_seam.go
+	return slices.Equal(ops.PrimaryKeyPaths(), id.UserPrimaryKeys) &&
+		ops.ReplicatedDigest() == id.Relations[0].SchemaDigest &&
 		replicatedLocalIndexDigest(m.Indexes) == id.Relations[0].LocalIndexDigest &&
-		m.Columnar == id.Relations[0].Columnar
+		ops.IsColumnar() == id.Relations[0].Columnar
 }
 
 // BootstrapImage opens a fresh, private RF3 member with the imported pages
@@ -23,7 +29,7 @@ func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot, options ReplicatedApplyOptions, image dbimage.File) (*Database, *ReplicatedApply, ReplicatedApplyIdentity, error) {
 	var zero ReplicatedApplyIdentity
 	if err := replread.InstallBootstrapImage(
-		path, id.RelationCount, options.WALBacked, id.UserStorage, storageIdentityValid(id.UserStorage),
+		path, id.RelationCount, options.WALBacked, id.UserStorage, driver.StorageIdentityValid(id.UserStorage),
 		id.Sidecars.UserRecoveryJournalBytes, replicatedMaxDistinctMutations, replicatedMaxBatchBytes,
 		image, ErrReplicatedApplyMismatch,
 	); err != nil {
@@ -63,7 +69,7 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 		rels[i] = relationDescriptorToReplRead(r)
 	}
 	err = replread.VerifyFreshBootstrapVector(
-		dir, applyMeta.Storage, rels, applyMeta.CaptureStorage, storageIdentityValid, ErrReplicatedApplyMismatch,
+		dir, applyMeta.Storage, rels, applyMeta.CaptureStorage, driver.StorageIdentityValid, ErrReplicatedApplyMismatch,
 	)
 	return image, store, apply, err
 }

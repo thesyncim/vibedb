@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -36,13 +37,13 @@ type RequestLedgerSplitVoters struct {
 // RequestLedgerVoter pairs an adopted runtime with its query source.
 type RequestLedgerVoter struct {
 	Runtime *raftmember.Runtime
-	Reads   *driver.ReplicatedApply
+	Reads   *clusterdriver.ReplicatedApply
 }
 
 type ledgerPrivateVoter struct {
 	wal     *raftstore.Store
 	db      *driver.Database
-	apply   *driver.ReplicatedApply
+	apply   *clusterdriver.ReplicatedApply
 	machine *replicatedstate.Machine
 	runtime *raftmember.Runtime
 }
@@ -65,8 +66,8 @@ func (v *ledgerPrivateVoter) close() error {
 }
 
 type ledgerVoterIdentity struct {
-	SQL   driver.ReplicatedShardStoreIdentity
-	Apply driver.ReplicatedApplyIdentity
+	SQL   clusterdriver.ReplicatedShardStoreIdentity
+	Apply clusterdriver.ReplicatedApplyIdentity
 }
 
 // Bind both randomly allocated SQL storage identities to the exact authenticated
@@ -120,7 +121,7 @@ func (v *RequestLedgerSplitVoters) openMember(ctx context.Context, dir string, r
 	}
 	endpoint := route.Replicas[member]
 	id := raftstore.Identity{Distribution: b.Distribution, Shard: b.Shard, AllocationGeneration: b.AllocationGeneration, MemberID: endpoint.Member, ClusterID: b.ClusterID, ClusterIncarnation: b.ClusterIncarnation, ShardIncarnation: b.ShardIncarnation, GroupID: b.GroupID, StoreID: endpoint.StoreID}
-	authority := driver.ReplicatedAuthorityProfile{ActivePolicyGeneration: b.ActivePolicyGeneration, ProtectionEpoch: b.ProtectionEpoch, OwnershipEpoch: b.OwnershipEpoch, SchemaGeneration: b.SchemaGeneration, RoutingVersion: b.RoutingVersion, RouteGeneration: b.RouteGeneration}
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: b.ActivePolicyGeneration, ProtectionEpoch: b.ProtectionEpoch, OwnershipEpoch: b.OwnershipEpoch, SchemaGeneration: b.SchemaGeneration, RoutingVersion: b.RoutingVersion, RouteGeneration: b.RouteGeneration}
 	walPath, dbPath := filepath.Join(dir, "member.wal"), filepath.Join(dir, "member.vdb")
 	var stored ledgerVoterIdentity
 	var err error
@@ -135,7 +136,7 @@ func (v *RequestLedgerSplitVoters) openMember(ctx context.Context, dir string, r
 		if err != nil {
 			return err
 		}
-		out.db, err = driver.InitializeShardStore(dbPath, driver.ShardStoreBinding{Distribution: route.Distribution, Shard: route.Shard, AllocationGeneration: distribution.ShardAllocationGeneration(b.AllocationGeneration)})
+		out.db, err = clusterdriver.InitializeShardStore(dbPath, clusterdriver.ShardStoreBinding{Distribution: route.Distribution, Shard: route.Shard, AllocationGeneration: distribution.ShardAllocationGeneration(b.AllocationGeneration)})
 		if err != nil {
 			return err
 		}
@@ -168,7 +169,7 @@ func (v *RequestLedgerSplitVoters) openMember(ctx context.Context, dir string, r
 		if err != nil || binding != stored.SQL.Binding {
 			return errors.Join(err, ErrReplicatedCatalogConflict)
 		}
-		out.db, err = driver.OpenReplicatedShardStoreWithApply(dbPath, stored.SQL, stored.Apply)
+		out.db, err = clusterdriver.OpenReplicatedShardStoreWithApply(dbPath, stored.SQL, stored.Apply)
 		if err != nil {
 			return err
 		}
@@ -181,14 +182,14 @@ func (v *RequestLedgerSplitVoters) openMember(ctx context.Context, dir string, r
 	if err != nil {
 		return err
 	}
-	opts := driver.ReplicatedApplyOptions{
+	opts := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8, WALBacked: true,
 		TxnLimits:                  durable.TxnLimits{MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
-		Placement:                  driver.ReplicatedPlacementProfile{Format: driver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: b.OwnedRange},
+		Placement:                  clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: b.OwnedRange},
 		RequestLedgerCapacityBytes: v.CapacityBytes, RequestLedgerCleanupReserveBytes: v.CleanupReserveBytes,
 		RequestLedgerRangeIdentity: child.Identity, RequestLedgerRangeStart: child.Start, RequestLedgerRangeEnd: child.End,
 	}
-	var actual driver.ReplicatedApplyIdentity
+	var actual clusterdriver.ReplicatedApplyIdentity
 	out.apply, actual, out.machine, err = out.db.OpenPrivateLedgerSplitApply(stored.SQL, snap, opts, child)
 	if err != nil {
 		return err

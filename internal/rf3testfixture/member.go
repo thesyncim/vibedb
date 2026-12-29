@@ -9,6 +9,7 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -22,13 +23,13 @@ type MemberOptions struct {
 	Table            string
 	CreateTable      string
 	SchemaStatements []string
-	GlobalIndexes    []sqldriver.ReplicatedGlobalIndexRelation
+	GlobalIndexes    []clusterdriver.ReplicatedGlobalIndexRelation
 	Identity         raftstore.Identity
 	Key              raftstore.Key
 	WAL              raftstore.Options
 	Bootstrap        raftstore.Bootstrap
-	Authority        sqldriver.ReplicatedAuthorityProfile
-	Apply            sqldriver.ReplicatedApplyOptions
+	Authority        clusterdriver.ReplicatedAuthorityProfile
+	Apply            clusterdriver.ReplicatedApplyOptions
 	// SeedDocuments are inserted before the store is bound to replicated apply.
 	// They let an external control-plane process start from an authenticated
 	// catalog head without issuing an unsafe direct write after Raft ownership
@@ -42,9 +43,9 @@ type MemberOptions struct {
 type PreparedMember struct {
 	WAL           *raftstore.Store
 	Database      *sqldriver.Database
-	Apply         *sqldriver.ReplicatedApply
-	Base          sqldriver.ReplicatedShardStoreIdentity
-	ApplyIdentity sqldriver.ReplicatedApplyIdentity
+	Apply         *clusterdriver.ReplicatedApply
+	Base          clusterdriver.ReplicatedShardStoreIdentity
+	ApplyIdentity clusterdriver.ReplicatedApplyIdentity
 	WALPath       string
 	SQLPath       string
 }
@@ -70,7 +71,7 @@ func prepareMember(options MemberOptions, coldSnapshot bool) (*PreparedMember, e
 	walPath := filepath.Join(options.Root, "member.wal")
 	sqlPath := filepath.Join(options.Root, "member.vdb")
 	var wal *raftstore.Store
-	var binding sqldriver.ReplicatedShardStoreBinding
+	var binding clusterdriver.ReplicatedShardStoreBinding
 	var err error
 	if coldSnapshot {
 		binding, err = raftmember.BindingForNewWAL(options.Identity,
@@ -87,7 +88,7 @@ func prepareMember(options MemberOptions, coldSnapshot bool) (*PreparedMember, e
 		}
 		return nil
 	}
-	database, err := sqldriver.InitializeShardStore(sqlPath, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(sqlPath, clusterdriver.ShardStoreBinding{
 		Distribution: distribution.DistributionName(options.Identity.Distribution),
 		Shard:        distribution.ShardID(options.Identity.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(
@@ -140,7 +141,7 @@ func prepareMember(options MemberOptions, coldSnapshot bool) (*PreparedMember, e
 			return closeBoth(err)
 		}
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if !coldSnapshot {
 		binding, err = raftmember.BindingFromWAL(wal, options.Authority)
 	}
@@ -164,7 +165,7 @@ func prepareMember(options MemberOptions, coldSnapshot bool) (*PreparedMember, e
 		if _, err = rand.Read(capture[:]); err != nil {
 			return closeBoth(err)
 		}
-		reserved, reserveErr := sqldriver.NewReplicatedChildApplyIdentity(
+		reserved, reserveErr := clusterdriver.NewReplicatedChildApplyIdentity(
 			base, hex.EncodeToString(storage[:]), hex.EncodeToString(capture[:]), options.Apply,
 		)
 		if reserveErr == nil {

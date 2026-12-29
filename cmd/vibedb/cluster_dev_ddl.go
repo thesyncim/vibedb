@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/resourceguard"
 )
 
@@ -55,7 +55,7 @@ func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string,
 				http.NotFound(w, r)
 				return
 			}
-			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, sqldriver.ReplicatedChildSchemaMaxBytes))
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, clusterdriver.ReplicatedChildSchemaMaxBytes))
 			if err != nil {
 				http.Error(w, "DDL exceeds its size bound", http.StatusBadRequest)
 				return

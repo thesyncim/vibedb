@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -19,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -129,7 +129,7 @@ func TestRF3DynamicLearnerCanceledStageReleasesStorage(t *testing.T) {
 		if err := <-result; !errors.Is(err, context.Canceled) || waiting != 1 {
 			t.Fatalf("attempt %d cancellation: waiting=%d error=%v", attempt, waiting, err)
 		}
-		reopened, err := sqldriver.OpenReplicatedSnapshotTarget(target.SQLPath, target.Base, target.ApplyIdentity)
+		reopened, err := clusterdriver.OpenReplicatedSnapshotTarget(target.SQLPath, target.Base, target.ApplyIdentity)
 		if err != nil {
 			t.Fatalf("attempt %d retained snapshot writer: %v", attempt, err)
 		}

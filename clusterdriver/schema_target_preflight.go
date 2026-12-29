@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -98,7 +99,7 @@ func (v *VerifiedReplicatedSchemaTarget) Prepare(ctx context.Context, authorizat
 	for i, candidate := range v.opened {
 		if !candidate.collection.MatchesDurableImage(v.images[i]) {
 			return ReplicatedSchemaTargetProof{}, fmt.Errorf("schema target relation %d changed after preflight: %w",
-				i, ErrTransactionConflict)
+				i, driver.ErrTransactionConflict)
 		}
 	}
 	proof := v.proof

@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -38,7 +38,7 @@ func schemaDDLPlanFixture(t *testing.T, sql string, indexed bool) (*Snapshot, []
 		for j := range d.Replicas {
 			r := &d.Replicas[j]
 			r.StoreID = [16]byte{byte(1 + i*ServingReplicaCount + j)}
-			db, err := sqldriver.InitializeShardStore(filepath.Join(t.TempDir(), "schema.vdb"), sqldriver.ShardStoreBinding{
+			db, err := clusterdriver.InitializeShardStore(filepath.Join(t.TempDir(), "schema.vdb"), clusterdriver.ShardStoreBinding{
 				Distribution: d.Distribution, Shard: d.Shard, AllocationGeneration: d.AllocationGeneration})
 			if err != nil {
 				t.Fatal(err)
@@ -66,10 +66,10 @@ func schemaDDLPlanFixture(t *testing.T, sql string, indexed bool) (*Snapshot, []
 				t.Fatal(err)
 			}
 			c := d.Command
-			binding := sqldriver.ReplicatedShardStoreBinding{ClusterID: d.Group.ClusterID, ClusterIncarnation: d.Group.ClusterIncarnation,
+			binding := clusterdriver.ReplicatedShardStoreBinding{ClusterID: d.Group.ClusterID, ClusterIncarnation: d.Group.ClusterIncarnation,
 				TopologyRecoveryEpoch: d.Group.TopologyRecoveryEpoch, Distribution: string(d.Distribution), Shard: string(d.Shard),
 				AllocationGeneration: uint64(d.AllocationGeneration), ShardIncarnation: d.Group.ShardIncarnation, GroupID: d.Group.GroupID, MemberID: r.Member, StoreID: r.StoreID,
-				Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: c.ActivePolicyGeneration, ProtectionEpoch: c.ProtectionEpoch,
+				Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: c.ActivePolicyGeneration, ProtectionEpoch: c.ProtectionEpoch,
 					OwnershipEpoch: c.OwnershipEpoch, SchemaGeneration: c.SchemaGeneration, RoutingVersion: c.RoutingVersion, RouteGeneration: c.RouteGeneration}}
 			base, err := db.BindReplicatedShardStore(binding, "messages")
 			if err != nil {
@@ -77,9 +77,9 @@ func schemaDDLPlanFixture(t *testing.T, sql string, indexed bool) (*Snapshot, []
 			}
 			index, term := uint64(1), uint64(1)
 			bootstrap := &pb.Snapshot{Data: []byte("schema-plan-fixture"), Metadata: &pb.SnapshotMetadata{Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}}
-			apply, _, err := db.OpenReplicatedApply(base, bootstrap, sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 8,
+			apply, _, err := db.OpenReplicatedApply(base, bootstrap, clusterdriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
+				Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion, Range: shard.Range}})
 			if err != nil {
 				t.Fatal(err)
@@ -92,7 +92,7 @@ func schemaDDLPlanFixture(t *testing.T, sql string, indexed bool) (*Snapshot, []
 			if err != nil {
 				t.Fatal(err)
 			}
-			logical, err := sqldriver.ReplicatedRelationManifestDigest(base)
+			logical, err := clusterdriver.ReplicatedRelationManifestDigest(base)
 			if err != nil {
 				t.Fatal(err)
 			}

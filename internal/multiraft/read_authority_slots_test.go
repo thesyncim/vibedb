@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -200,9 +201,9 @@ func (r *fakeReadAuthoritySnapshotRuntime) QuiesceSQLGeneration() error {
 
 func (r *fakeReadAuthoritySnapshotRuntime) InstallSQLGeneration(
 	*sqldriver.Database,
-	*sqldriver.ReplicatedApply,
-	sqldriver.ReplicatedShardStoreIdentity,
-	sqldriver.ReplicatedApplyIdentity,
+	*clusterdriver.ReplicatedApply,
+	clusterdriver.ReplicatedShardStoreIdentity,
+	clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	r.quiesced = false
 	r.identity.RelationManifestDigest = r.nextInstallDigest
@@ -595,8 +596,8 @@ func TestExecutionLanePerGroupReadAuthorityImmediateRevocation(t *testing.T) {
 	}
 	assertSiblingStillWarm("after QuiesceSQLGeneration")
 	if err := lane.InstallSQLGeneration(
-		target.identity.Group, &sqldriver.Database{}, &sqldriver.ReplicatedApply{},
-		sqldriver.ReplicatedShardStoreIdentity{}, sqldriver.ReplicatedApplyIdentity{},
+		target.identity.Group, &sqldriver.Database{}, &clusterdriver.ReplicatedApply{},
+		clusterdriver.ReplicatedShardStoreIdentity{}, clusterdriver.ReplicatedApplyIdentity{},
 	); err != nil {
 		t.Fatal(err)
 	}

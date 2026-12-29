@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -52,7 +53,7 @@ func TestWALGenerationActivationSurvivesEveryRestartBoundary(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {
@@ -211,7 +212,7 @@ func TestWALGenerationCompletionKeepsOpenApplyLive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {
@@ -313,7 +314,7 @@ func TestPrepareWALGenerationRejectsCrossShardApplyBeforeBuild(t *testing.T) {
 	if _, err := secondApply.InstallSnapshot(secondBootstrap); err != nil {
 		t.Fatal(err)
 	}
-	preparation, err := secondApply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := secondApply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {

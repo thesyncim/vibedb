@@ -10,7 +10,8 @@ import (
 // ReplicatedGraphProbe is single-owner workspace for one leased data cut.
 // Only bounded scratch survives a call, never a snapshot or schema.
 type ReplicatedGraphProbe struct {
-	core   replread.GraphProbe
+	core replread.GraphProbe
+	// TODO(seam): graphPredicate is unexported in sql/driver; expose a seam wrapper or move predicate matching into replread/clusterdriver.
 	filter graphPredicate
 	host   replReadGraphHost
 }

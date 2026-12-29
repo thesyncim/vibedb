@@ -3,10 +3,10 @@ package multiraft
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -315,7 +315,7 @@ type realQuiescenceHarness struct {
 	// campaigns counts MsgPreVote and MsgVote emitted by non-isolated hosts:
 	// each one is a survivor starting (or restarting) an election attempt.
 	campaigns   int
-	cmdIdentity sqldriver.ReplicatedShardStoreIdentity
+	cmdIdentity clusterdriver.ReplicatedShardStoreIdentity
 	// drop, when set, discards the message from host index from to host
 	// index to: an asymmetric partition.
 	drop func(from, to int, outbound raftmember.OutboundMessage) bool
@@ -335,7 +335,7 @@ func newRealQuiescenceHarness(t *testing.T, quiescenceTicks int) *realQuiescence
 	identities := realTransferIdentities()
 	voters := []uint64{identities[0].MemberID, identities[1].MemberID, identities[2].MemberID}
 	hosts := make([]*Host, replicas)
-	var cmdIdentity sqldriver.ReplicatedShardStoreIdentity
+	var cmdIdentity clusterdriver.ReplicatedShardStoreIdentity
 	var groupKey raftmember.GroupKey
 	reopen := make([]func() *raftmember.Runtime, replicas)
 	limits := testHostLimits()

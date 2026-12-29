@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -22,7 +23,7 @@ import (
 func AdoptRuntime(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	return adoptRuntime(wal, database, apply, 0, false)
 }
@@ -33,7 +34,7 @@ func AdoptRuntime(
 func AdoptPipelinedRuntime(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	return adoptRuntime(wal, database, apply, 0, true)
 }
@@ -44,7 +45,7 @@ func AdoptPipelinedRuntime(
 func AdoptStagedRuntime(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 ) (*Runtime, error) {
 	if expected == 0 {
@@ -58,7 +59,7 @@ func AdoptStagedRuntime(
 func AdoptPipelinedStagedRuntime(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 ) (*Runtime, error) {
 	if expected == 0 {
@@ -75,7 +76,7 @@ func AdoptPipelinedStagedRuntime(
 func AdoptNodeRuntime(
 	persistence *NodeRuntimePersistence,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (*Runtime, error) {
 	if persistence == nil || persistence.stable == nil || persistence.sequencer == nil ||
 		database == nil || apply == nil || persistence.incarnation == 0 {
@@ -175,7 +176,7 @@ func (runtime *Runtime) releaseProposalMemory() {
 // a bound apply claim may adopt from the node-wide log.
 func RuntimeIdentityFromNodeGroup(
 	group *raftstore.GroupView,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (RuntimeIdentity, error) {
 	if apply == nil {
 		return RuntimeIdentity{}, sqldriver.ErrReplicatedApplyClosed
@@ -189,7 +190,7 @@ func RuntimeIdentityFromNodeGroup(
 
 func runtimeIdentityFromNodeGroup(
 	group *raftstore.GroupView,
-	profile sqldriver.ReplicatedApplyCapacityProfile,
+	profile clusterdriver.ReplicatedApplyCapacityProfile,
 ) (RuntimeIdentity, error) {
 	binding, err := BindingFromNodeGroup(group, profile.Binding.Authority)
 	if err != nil {
@@ -218,7 +219,7 @@ func runtimeIdentityFromNodeGroup(
 func adoptRuntime(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	expected uint64,
 	pipelined bool,
 ) (*Runtime, error) {

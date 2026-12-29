@@ -5,10 +5,10 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/splitartifact"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type ReplicatedChildStageActionsOptions struct {
@@ -16,7 +16,7 @@ type ReplicatedChildStageActionsOptions struct {
 	Artifacts rangesplit.ChildArtifactSet
 	Child     uint8
 	Lease     *RuntimeStoreLease
-	Stage     *sqldriver.ReplicatedChildStage
+	Stage     *clusterdriver.ReplicatedChildStage
 	Revision  uint64
 
 	Opener        rafttransport.SnapshotStreamOpener

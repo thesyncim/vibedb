@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -180,7 +180,7 @@ type ownerSubmitAdmissionRig struct {
 	host         *multiraft.Host
 	registry     *raftserve.Registry
 	identity     raftmember.RuntimeIdentity
-	base         sqldriver.ReplicatedShardStoreIdentity
+	base         clusterdriver.ReplicatedShardStoreIdentity
 	commandFence CommandFence
 }
 

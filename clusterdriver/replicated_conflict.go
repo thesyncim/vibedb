@@ -1,10 +1,11 @@
 package clusterdriver
 
 import (
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -27,7 +28,7 @@ func ReplicatedConflictProgram(action *sqlast.InsertConflictUpdate) bool {
 
 // ValidateReplicatedConflictAction resolves both row namespaces against the
 // authenticated declaration and compiles the same projection as local SQL.
-func ValidateReplicatedConflictAction(info TableInfo, action *sqlast.InsertConflictUpdate) error {
+func ValidateReplicatedConflictAction(info sqldriver.TableInfo, action *sqlast.InsertConflictUpdate) error {
 	cols := make([]replstore.ConflictColumnInfo, len(info.Columns))
 	for i, c := range info.Columns {
 		cols[i] = replstore.ConflictColumnInfo{
@@ -68,11 +69,12 @@ func validateConflictTemplateSchema(action *sqlast.InsertConflictUpdate, schema 
 	if schema == nil {
 		return errReplicatedConflictProgram
 	}
+	// TODO(seam): ValidateUpsertConflictAction takes unexported *tableMeta; expose a *store.Schema variant (e.g. ValidateUpsertConflictActionForSchema).
 	meta := &tableMeta{Schema: &schemaMeta{}}
 	for _, field := range schema.Definition().Fields {
 		meta.Schema.Fields = append(meta.Schema.Fields, schemaFieldMeta{Path: field.Path, Types: uint16(field.Types), Required: field.Required})
 	}
-	return validateUpsertConflictAction("", "", meta, action)
+	return sqldriver.ValidateUpsertConflictAction("", "", meta, action)
 }
 
 func decodeConflictBindings(bindings []byte, args []any) error {

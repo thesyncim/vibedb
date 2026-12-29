@@ -12,13 +12,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -92,7 +92,7 @@ func TestEnsureDevTablesThreadsNodeLogNestedDescendantRoots(t *testing.T) {
 				}
 			}
 
-			authority := sqldriver.ReplicatedAuthorityProfile{
+			authority := clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 				SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 			}
@@ -153,11 +153,11 @@ func TestEnsureDevTablesThreadsNodeLogNestedDescendantRoots(t *testing.T) {
 						MemberID: dm.Member, StoreID: storeID,
 					},
 					Key: key, WAL: minimumDevTestWALOptions(), Bootstrap: bootstrap, Authority: authority,
-					Apply: sqldriver.ReplicatedApplyOptions{
+					Apply: clusterdriver.ReplicatedApplyOptions{
 						MaxSessions: 128, RetryWindow: 8,
 						TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
-						Placement: sqldriver.ReplicatedPlacementProfile{
-							Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
+						Placement: clusterdriver.ReplicatedPlacementProfile{
+							Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
 							TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 							Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 						},

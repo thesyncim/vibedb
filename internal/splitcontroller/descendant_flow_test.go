@@ -9,15 +9,15 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -34,7 +34,7 @@ func runFullControllerSplit(
 	rightEndpoint distribution.EndpointID,
 	rightGroupNum byte,
 	splitPoint distribution.KeyspacePoint,
-	indexRelations []sqldriver.ReplicatedShardRelationIdentity,
+	indexRelations []clusterdriver.ReplicatedShardRelationIdentity,
 	indexProfiles []rangesplit.RelationProfile,
 	onMidBackfill func(),
 	onMidPrune func(),
@@ -106,7 +106,7 @@ func runFullControllerSplit(
 		GroupID:              testID(20 + rightGroupNum),
 		MemberID:             1, StoreID: testID(30 + rightGroupNum),
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 		OwnershipEpoch: uint64(rightIdent.OwnershipEpoch), SchemaGeneration: 1,
 		RoutingVersion: uint64(splitPlan.Manifest().Version()), RouteGeneration: catalogAuth.current.Generation() + 1,
@@ -116,7 +116,7 @@ func runFullControllerSplit(
 		t.Fatal(err)
 	}
 	replicaRoot := filepath.Join(t.TempDir(), "replica-1")
-	childSQL := sqldriver.ReplicatedShardStoreIdentity{
+	childSQL := clusterdriver.ReplicatedShardStoreIdentity{
 		Binding: childSQLBinding, LogID: testID(50 + rightGroupNum),
 		UserTable: "docs", Relations: indexRelations,
 		RelationManifestDigest: srcManifestDigest,
@@ -138,12 +138,12 @@ func runFullControllerSplit(
 			WALPath:         filepath.Join(replicaRoot, "child.wal"),
 			SQLPath:         filepath.Join(replicaRoot, "child.vdb"),
 			SQL:             childSQL,
-			Apply: sqldriver.ReplicatedApplyIdentity{
+			Apply: clusterdriver.ReplicatedApplyIdentity{
 				Storage:          "apply-1",
 				CaptureStorage:   "capture-1",
 				ValidationDigest: sha256.Sum256([]byte("e2e-apply-validation")),
 				MaxSessions:      128, RetryWindow: 8,
-				Placement: sqldriver.ReplicatedPlacementProfile{
+				Placement: clusterdriver.ReplicatedPlacementProfile{
 					ShardKeys: []string{"/id"},
 					Range:     rightIdent.Range,
 				},
@@ -475,7 +475,7 @@ func runFullControllerSplit(
 			childShard.nextIndex = childShard.currentState(t).Applied + 1
 			rightChild = childShard
 
-			applyProfile := sqldriver.ReplicatedApplyCapacityProfile{
+			applyProfile := clusterdriver.ReplicatedApplyCapacityProfile{
 				Binding: target.SQL.Binding, Initialized: true,
 				RelationManifestDigest: target.RelationManifestDigest,
 				Applied:                cert.SourceCut().Applied,

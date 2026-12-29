@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // AcquireReplicatedDataRead validates a fresh data cut, then either attaches
@@ -15,7 +16,7 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	ctx context.Context,
 	cut *replread.DataReadCut,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	partialAggregate bool,
 	options query.ExecOptions,
 ) (*ReplicatedReadLease, error) {
@@ -29,7 +30,7 @@ func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
 	ctx context.Context,
 	cut *replread.DataReadCut,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	partialAggregate bool,
 	options query.ExecOptions,
 	dst *ReplicatedReadLease,
@@ -47,7 +48,7 @@ func (a *ReplicatedApply) acquireReplicatedReadLease(
 	ctx context.Context,
 	key replicatedReadReuseKey,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	dst *ReplicatedReadLease,
 	bindWarm func(*ReplicatedReadSession) error,
 	newCold func() (*ReplicatedReadSession, error),
@@ -88,14 +89,14 @@ func (a *ReplicatedApply) acquireReplicatedDataRead(
 	ctx context.Context,
 	cut *replread.DataReadCut,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	partialAggregate bool,
 	options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) (*ReplicatedReadLease, error) {
-	if partialAggregate || !replicatedReadReuseTextBound(text) ||
-		!replicatedReadReuseParamTypesBound(parameterTypes) {
-		return nil, ErrReplicatedReadReuseUnsupported
+	if partialAggregate || !sqldriver.ReplicatedReadReuseTextBound(text) ||
+		!sqldriver.ReplicatedReadReuseParamTypesBound(parameterTypes) {
+		return nil, sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	key, err := a.readReuseDataKey(text, parameterTypes, cutFenceDigest(cut))
 	if err != nil {
@@ -108,7 +109,7 @@ func (a *ReplicatedApply) acquireReplicatedDataRead(
 				return constructErr
 			}
 			if reader != slotReader {
-				return ErrReplicatedReadReuseUnsupported
+				return sqldriver.ErrReplicatedReadReuseUnsupported
 			}
 			return nil
 		},
@@ -127,7 +128,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 	raw []byte,
 	primaryPaths [][]byte,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	partialAggregate bool,
 	options query.ExecOptions,
 ) (*ReplicatedReadLease, error) {
@@ -138,7 +139,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 // AcquireReplicatedPointReadInto uses caller-owned lease storage.
 func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
+	text string, parameterTypes []sqldriver.ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
 	if dst == nil || dst.cache != nil || dst.slot != nil {
@@ -152,7 +153,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 // AcquireReplicatedTrustedPointReadInto is the trusted RF3 leader point-read fast path.
 func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Context,
 	relation replread.RelationID, keyBytes []byte, point replread.PointReadResult, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
+	text string, parameterTypes []sqldriver.ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
 	if dst == nil || dst.cache != nil || dst.slot != nil {
@@ -175,14 +176,14 @@ func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Cont
 
 func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	relation replread.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
+	text string, parameterTypes []sqldriver.ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
 ) (*ReplicatedReadLease, error) {
-	if partialAggregate || !replicatedReadReuseTextBound(text) ||
-		!replicatedReadReuseParamTypesBound(parameterTypes) {
-		return nil, ErrReplicatedReadReuseUnsupported
+	if partialAggregate || !sqldriver.ReplicatedReadReuseTextBound(text) ||
+		!sqldriver.ReplicatedReadReuseParamTypesBound(parameterTypes) {
+		return nil, sqldriver.ErrReplicatedReadReuseUnsupported
 	}
-	if err := replread.ValidatePrimaryPaths(primaryPaths, replicatedReadReuseMaxPath, ErrReplicatedReadReuseUnsupported); err != nil {
+	if err := replread.ValidatePrimaryPaths(primaryPaths, sqldriver.ReplicatedReadReuseMaxPath, sqldriver.ErrReplicatedReadReuseUnsupported); err != nil {
 		return nil, err
 	}
 	var manifest [32]byte
@@ -225,16 +226,17 @@ func (a *ReplicatedApply) installReadLease(
 	slot *replicatedReadReuseSlot,
 	reader *ReplicatedReadSession,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	key replicatedReadReuseKey,
 	dst *ReplicatedReadLease,
 ) (*ReplicatedReadLease, error) {
 	prepared, err := prepareReplicatedRead(ctx, reader, text, parameterTypes)
 	if err == nil {
-		cacheable := prepared.statement.replicatedReadReuseEligible()
+		// TODO(seam): Prepared does not expose Statement()/StmtHost accessor.
+		cacheable := sqldriver.AsStmtHost(prepared.statement).ReplicatedReadReuseEligible()
 		if cacheable {
 			err = a.validateReadReuseKey(key, prepared)
-			if errors.Is(err, ErrReplicatedReadReuseUnsupported) {
+			if errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
 				cacheable, err = false, nil
 			}
 		}
@@ -251,13 +253,14 @@ func (a *ReplicatedApply) installReadLease(
 }
 
 func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, cancel *query.CancelFlag) {
-	replread.SetReadPreparationCancellation(parser, ctx, cancel, contextCheckpoint)
+	replread.SetReadPreparationCancellation(parser, ctx, cancel, sqldriver.ContextCheckpoint)
 }
 
 func prepareReplicatedRead(
 	ctx context.Context, reader *ReplicatedReadSession, text string,
-	parameterTypes []ParamType,
-) (*Prepared, error) {
+	parameterTypes []sqldriver.ParamType,
+) (*sqldriver.Prepared, error) {
+	// TODO(seam): conn.retainReadPreparation is unexported in sql/driver.
 	reader.conn.retainReadPreparation = true
 	defer func() { reader.conn.retainReadPreparation = false }()
 	if len(parameterTypes) == 0 {

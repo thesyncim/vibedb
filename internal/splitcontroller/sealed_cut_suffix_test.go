@@ -8,13 +8,13 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -234,11 +234,11 @@ func (f *sealedFlowFixture) driveToComplete(
 	}
 	child := &ChildObservation{
 		Child: 1, Phase: ChildPhaseActivated,
-		ApplyIdentity: sqldriver.ReplicatedApplyIdentity{
+		ApplyIdentity: clusterdriver.ReplicatedApplyIdentity{
 			Storage: "apply", ValidationDigest: sha256.Sum256([]byte("flow-apply")),
 			MaxSessions: 8, RetryWindow: 8,
 		},
-		ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{
+		ApplyProfile: clusterdriver.ReplicatedApplyCapacityProfile{
 			Binding: f.target.SQL.Binding, Initialized: true,
 			RelationManifestDigest: f.target.RelationManifestDigest,
 			Applied:                certificate.SourceCut().Applied,

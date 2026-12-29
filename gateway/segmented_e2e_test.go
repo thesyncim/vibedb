@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -415,7 +416,7 @@ func newRestartableSegmentedShard(
 ) *restartableSegmentedShard {
 	t.Helper()
 	h := &restartableSegmentedShard{path: filepath.Join(t.TempDir(), "segmented.vdb"), own: own}
-	db, err := sqldriver.InitializeShardStore(h.path, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(h.path, clusterdriver.ShardStoreBinding{
 		Distribution: own.Distribution, Shard: own.Shard,
 		AllocationGeneration: own.AllocationGeneration,
 	})
@@ -456,7 +457,7 @@ func (h *restartableSegmentedShard) restart(t *testing.T) {
 	if err := h.db.Close(); err != nil {
 		t.Fatalf("close shard database: %v", err)
 	}
-	db, err := sqldriver.OpenShardStore(h.path, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.OpenShardStore(h.path, clusterdriver.ShardStoreBinding{
 		Distribution: h.own.Distribution, Shard: h.own.Shard,
 		AllocationGeneration: h.own.AllocationGeneration,
 	})

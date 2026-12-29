@@ -5,15 +5,15 @@ import (
 	"errors"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterbackupservice"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 )
 
 const (
@@ -68,7 +68,7 @@ func (o rf3BackupExecutionOwners) ReadSnapshot(
 	return cut.Snapshot(), cut.Close, nil
 }
 
-func (a *rf3SchemaActivator) currentBackupApply(group raftmember.GroupKey) *sqldriver.ReplicatedApply {
+func (a *rf3SchemaActivator) currentBackupApply(group raftmember.GroupKey) *clusterdriver.ReplicatedApply {
 	if a == nil {
 		return nil
 	}

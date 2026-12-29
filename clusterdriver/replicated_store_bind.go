@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -28,7 +29,7 @@ func (d *Database) BindReplicatedShardStoreStorageIdentity(
 	userTable string,
 	userStorage string,
 ) (ReplicatedShardStoreIdentity, error) {
-	if err := validateStorageIdentity(userStorage); err != nil {
+	if err := sqldriver.ValidateStorageIdentity(userStorage); err != nil {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(
 			"%w: user storage identity: %v", ErrReplicatedShardStoreProfile, err,
 		)
@@ -94,7 +95,7 @@ func (d *Database) bindReplicatedShardStoreCore(
 	persist func(*database) (bool, error),
 ) (ReplicatedShardStoreIdentity, error) {
 	if d == nil || d.connector == nil {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
+		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	adapter := &bindHostAdapter{
 		d:       d,

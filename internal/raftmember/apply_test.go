@@ -6,18 +6,18 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-func testApplyOptions() sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func testApplyOptions() clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128,
 		RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
@@ -25,8 +25,8 @@ func testApplyOptions() sqldriver.ReplicatedApplyOptions {
 			MaxDocuments: 4 * replicatedstate.MaxDistinctMutations,
 			MaxBytes:     384 << 20,
 		},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
@@ -34,7 +34,7 @@ func testApplyOptions() sqldriver.ReplicatedApplyOptions {
 }
 
 func testApplyCommand(
-	identity sqldriver.ReplicatedShardStoreIdentity,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
 	clientEpoch, sequence uint64,
 	key, document []byte,
 ) []byte {
@@ -47,7 +47,7 @@ func testApplyCommand(
 }
 
 func testApplyCommandValue(
-	identity sqldriver.ReplicatedShardStoreIdentity,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
 	clientEpoch, sequence uint64,
 	key, document []byte,
 ) replication.Command {
@@ -78,7 +78,7 @@ func testApplyCommandValue(
 	}
 }
 
-func testApplySessionOpen(identity sqldriver.ReplicatedShardStoreIdentity) []byte {
+func testApplySessionOpen(identity clusterdriver.ReplicatedShardStoreIdentity) []byte {
 	command := testApplyCommandValue(identity, 0, 1, nil, nil)
 	command.Kind = replication.CommandSessionOpen
 	command.NextDeadlineUnixNano = 2_000_000_000_000_000_000
@@ -93,8 +93,8 @@ func testApplySessionOpen(identity sqldriver.ReplicatedShardStoreIdentity) []byt
 
 func applyTestSessionOpen(
 	t testing.TB,
-	claim *sqldriver.ReplicatedApply,
-	identity sqldriver.ReplicatedShardStoreIdentity,
+	claim *clusterdriver.ReplicatedApply,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
 	index uint64,
 ) ([]byte, uint64) {
 	t.Helper()

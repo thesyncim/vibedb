@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -19,7 +20,7 @@ import (
 
 func replstoreErrors() replstore.Errors {
 	return replstore.Errors{
-		DatabaseClosed:     ErrDatabaseClosed,
+		DatabaseClosed:     sqldriver.ErrDatabaseClosed,
 		StoreUnbound:       ErrReplicatedShardStoreUnbound,
 		StoreIdentity:      ErrReplicatedShardStoreIdentityMismatch,
 		StoreProfile:       ErrReplicatedShardStoreProfile,
@@ -294,12 +295,12 @@ func toRSTableValidationView(t *table) replstore.TableValidationView {
 func replstoreValidationHost() replstore.ValidationHost {
 	return replstore.ValidationHost{
 		Errors:         replstoreErrors(),
-		IndexMethodTin: indexMethodTin,
+		IndexMethodTin: sqldriver.IndexMethodTin,
 		CanonicalSidecars: func() replstore.SidecarProfile {
 			return toRSSidecars(canonicalReplicatedShardStoreSidecars())
 		},
-		ValidateStorageIdentity:  validateStorageIdentity,
-		ValidateCatalogTableName: validateCatalogTableName,
+		ValidateStorageIdentity:  sqldriver.ValidateStorageIdentity,
+		ValidateCatalogTableName: sqldriver.ValidateCatalogTableName,
 		ValidateShardStoreIdentity: func(i replstore.ShardStoreIdentity) error {
 			return validateShardStoreIdentity(fromRSShardStoreIdentity(i))
 		},
@@ -312,9 +313,9 @@ func replstoreValidationHost() replstore.ValidationHost {
 		ValidateSidecarsForLimits: func(s replstore.SidecarProfile, l replstore.StoreLimits) error {
 			return validateReplicatedShardStoreSidecarsForLimits(fromRSSidecars(s), fromRSLimits(l))
 		},
-		UnknownCatalogMember: unknownCatalogMember,
+		UnknownCatalogMember: sqldriver.UnknownCatalogMember,
 		MarkCatalogField:     markReplicatedCatalogField,
-		CheckValueByteBound:  checkReplicatedValueByteBound,
+		CheckValueByteBound:  sqldriver.CheckReplicatedValueByteBound,
 		DecodeSystemLimits: func(c *vibejson.DecodeCursor, dst *replstore.StoreLimits) error {
 			var limits ReplicatedShardStoreLimits
 			if err := decodeReplicatedSystemLimitsVibe(c, &limits); err != nil {
@@ -337,29 +338,29 @@ func replstoreValidationHost() replstore.ValidationHost {
 func replstoreChildSchemaHost() replstore.ChildSchemaHost {
 	return replstore.ChildSchemaHost{
 		Errors:                   replstoreErrors(),
-		IndexMethodTin:           indexMethodTin,
-		ValidateStorageIdentity:  validateStorageIdentity,
-		ValidateCatalogTableName: validateCatalogTableName,
+		IndexMethodTin:           sqldriver.IndexMethodTin,
+		ValidateStorageIdentity:  sqldriver.ValidateStorageIdentity,
+		ValidateCatalogTableName: sqldriver.ValidateCatalogTableName,
 		ValidateStoreIdentity: func(id replstore.StoreIdentity) error {
 			return validateReplicatedShardStoreIdentity(fromRSIdentity(id))
 		},
 		ValidateClusterSchemaStmt: func(sqlText string, stmt *sqlast.Statement) error {
 			return ValidateClusterSchemaStatement(sqlText, stmt, ClusterSchemaProvisioning)
 		},
-		ValidatePrimarySchema: validatePrimarySchema,
+		ValidatePrimarySchema: sqldriver.ValidatePrimarySchema,
 		DeclaredTriggersAndValidate: func(ct *sqlast.CreateTableStmt, schema *store.Schema, columnar bool) ([sha256.Size]byte, error) {
 			triggers, err := ReplicatedDeclaredTriggers(ct)
 			if err != nil {
 				return [sha256.Size]byte{}, err
 			}
-			target := &tableMeta{Schema: schemaMetaFrom(schema), Triggers: triggers, Columnar: columnar}
+			target := &tableMeta{Schema: sqldriver.SchemaMetaFrom(schema), Triggers: triggers, Columnar: columnar}
 			if err := target.validateReplicatedTriggers(); err != nil {
 				return [sha256.Size]byte{}, err
 			}
 			return target.replicatedDigest(), nil
 		},
 		CompileLocalIndex: func(def store.IndexDefinition) (replstore.IndexMetaView, error) {
-			meta, err := compileReplicatedLocalIndex(def)
+			meta, err := sqldriver.CompileReplicatedLocalIndex(def)
 			if err != nil {
 				return replstore.IndexMetaView{}, err
 			}
@@ -376,7 +377,7 @@ func replstoreChildSchemaHost() replstore.ChildSchemaHost {
 func (v *replicatedSQLMutationValidator) conflictHost() replstore.ConflictHost {
 	return replstore.ConflictHost{
 		ValidateUpsertAction: func(tableName, alias, primaryKey string, primaryKeys []string, cols []replstore.ConflictColumnInfo, action *sqlast.InsertConflictUpdate) error {
-			meta := &tableMeta{PrimaryKey: primaryKey, PrimaryKeys: cloneStringSlice(primaryKeys), Schema: &schemaMeta{}}
+			meta := &tableMeta{PrimaryKey: primaryKey, PrimaryKeys: sqldriver.CloneStringSlice(primaryKeys), Schema: &schemaMeta{}}
 			for _, col := range cols {
 				meta.Schema.Fields = append(meta.Schema.Fields, schemaFieldMeta{
 					Path:          col.Path,
@@ -386,14 +387,14 @@ func (v *replicatedSQLMutationValidator) conflictHost() replstore.ConflictHost {
 					GeneratedExpr: col.GeneratedExpr,
 				})
 			}
-			return validateUpsertConflictAction(tableName, alias, meta, action)
+			return sqldriver.ValidateUpsertConflictAction(tableName, alias, meta, action)
 		},
 		ValidateTemplateSchema: validateConflictTemplateSchema,
 		BindConflictDefaults: func(action *sqlast.InsertConflictUpdate) (*sqlast.InsertConflictUpdate, error) {
-			return BindConflictDefaults(action, nil, 0, ExprEnv{})
+			return BindConflictDefaults(action, nil, 0, sqldriver.ExprEnv{})
 		},
-		EncodeAssignmentScalar: encodeAssignmentScalar,
-		ValidJSONNumber:        validJSONNumber,
+		EncodeAssignmentScalar: sqldriver.EncodeAssignmentScalar,
+		ValidJSONNumber:        sqldriver.ValidJSONNumber,
 		ValidatePutAt: func(key, candidate []byte, times *hlc.StatementTimes) replstore.MutationValidation {
 			if v == nil {
 				return replstore.MutationValidationInvalid
@@ -403,21 +404,21 @@ func (v *replicatedSQLMutationValidator) conflictHost() replstore.ConflictHost {
 		MaterializeUpdate: func(stmt *query.DMLStatement, exec *query.Exec, current, candidate []byte, args []any, maxDocBytes int, times *hlc.StatementTimes) ([]byte, bool, error) {
 			env := replayEnv(times)
 			env.bind(&exec.Options)
-			return materializeConflictUpdateWithMeta(stmt, exec, current, candidate, args, maxDocBytes, v.meta, env)
+			return sqldriver.MaterializeConflictUpdateWithMeta(stmt, exec, current, candidate, args, maxDocBytes, v.meta, env)
 		},
 		TypedInputReadsClock: func() bool {
 			return v != nil && v.meta != nil && v.meta.typedInputReadsClock()
 		},
 		CoerceTypedColumnsAt: func(value []byte, maxDocBytes int, times *hlc.StatementTimes) ([]byte, error) {
-			return coerceTypedColumnsAt(value, v.meta, maxDocBytes, time.UnixMicro(times.Transaction()).UTC())
+			return sqldriver.CoerceTypedColumnsAt(value, v.meta, maxDocBytes, time.UnixMicro(times.Transaction()).UTC())
 		},
 		ApplyGeneratedColumns: func(value []byte, maxDocBytes int) ([]byte, error) {
 			if v == nil || v.meta == nil {
 				return value, nil
 			}
-			return applyGeneratedColumns(value, v.meta, maxDocBytes, false)
+			return sqldriver.ApplyGeneratedColumns(value, v.meta, maxDocBytes, false)
 		},
-		CanonicalCapturePostimage: canonicalMutationCapturePostimage,
+		CanonicalCapturePostimage: sqldriver.CanonicalMutationCapturePostimage,
 		IsTargetBoundError: func(err error) bool {
 			return errors.Is(err, durable.ErrDocumentTooLarge) || errors.Is(err, query.ErrResultBudget) ||
 				errors.Is(err, query.ErrIntermediateBudget) || errors.Is(err, query.ErrAggregateBudget) ||

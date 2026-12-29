@@ -110,10 +110,94 @@ func SchemaMetaFields(meta *schemaMeta) []store.SchemaField {
 
 // Immutable catalog and protocol constants mirrored for clusterdriver.
 const (
-	CatalogVersion  = catalogVersion
-	MaxCatalogBytes = maxCatalogBytes
-	IndexMethodTin  = indexMethodTin
+	CatalogVersion                  = catalogVersion
+	MaxCatalogBytes                 = maxCatalogBytes
+	IndexMethodTin                  = indexMethodTin
+	ClusterDefaultVirtualBucketBits = clusterDefaultVirtualBucketBits
+	ClusterCurrentTupleVersion      = clusterCurrentTupleVersion
+	ClusterNativeMapperVersion      = clusterNativeMapperVersion
+	ClusterMaxRelationsPerBundle    = clusterMaxRelationsPerBundle
 )
+
+// Exported sentinel errors shared with clusterdriver.
+var (
+	ErrTriggerDependency = errTriggerDependency
+	ErrGraphProjection   = errGraphProjection
+	ErrGraphID           = errGraphID
+	ErrGraphWeight       = errGraphWeight
+	ErrGraphEdgeID       = errGraphEdgeID
+)
+
+// Exported schema/catalog core aliases used by clusterdriver DDL and staging paths.
+type (
+	TableMeta          = tableMeta
+	SchemaMeta         = schemaMeta
+	SchemaFieldMeta    = schemaFieldMeta
+	IndexMeta          = indexMeta
+	CatalogFile        = catalogFile
+	CatalogFileVibe    = catalogFileVibe
+	SchemaDDLTransform = schemaDDLTransform
+	GraphPredicate     = graphPredicate
+)
+
+// AppendCatalogHostJSON encodes catalog's underlying catalogFile as JSON.
+func AppendCatalogHostJSON(dst []byte, catalog CatalogHost) ([]byte, error) {
+	ch, ok := catalog.(catalogHost)
+	if !ok || ch.c == nil {
+		return dst, ErrCatalogCorrupt
+	}
+	return appendCatalogJSON(dst, *ch.c)
+}
+
+// CatalogHostSizeUpperBound returns the JSON encoding size upper bound for catalog.
+func CatalogHostSizeUpperBound(catalog CatalogHost) (int, error) {
+	ch, ok := catalog.(catalogHost)
+	if !ok || ch.c == nil {
+		return 0, ErrCatalogCorrupt
+	}
+	return catalogSizeUpperBound(*ch.c)
+}
+
+// DecodeCatalogHostJSON decodes JSON catalog bytes into a new CatalogFile.
+func DecodeCatalogHostJSON(data []byte) (*CatalogFile, error) {
+	var decoded catalogFileVibe
+	if err := decodeCatalogJSON(data, &decoded); err != nil {
+		return nil, err
+	}
+	c := catalogFile(decoded)
+	return &c, nil
+}
+
+// SchemaReplicatedDigest computes the canonical replicated digest for schema.
+func SchemaReplicatedDigest(schema *store.Schema) [32]byte {
+	return schemaMetaFrom(schema).replicatedDigest()
+}
+
+// ValidateUpsertConflictActionForSchema validates an ON CONFLICT action against schema.
+func ValidateUpsertConflictActionForSchema(table, targetRelation string, schema *store.Schema, action *sqlast.InsertConflictUpdate) error {
+	meta := &tableMeta{Schema: schemaMetaFrom(schema)}
+	return validateUpsertConflictAction(table, targetRelation, meta, action)
+}
+
+// PrepareAlteredSchema prepares schema metadata copied from prev for an altered schema.
+func PrepareAlteredSchema(prev *SchemaMeta, schema *store.Schema) *SchemaMeta {
+	return prev.prepareAltered(schema)
+}
+
+// FindSchemaField looks up path in m.
+func FindSchemaField(m *SchemaMeta, path string) (SchemaFieldMeta, bool) {
+	return m.findField(path)
+}
+
+// CopySchemaColumnMetadata copies src metadata onto path in m.
+func CopySchemaColumnMetadata(m *SchemaMeta, path string, src SchemaFieldMeta) bool {
+	return m.copyColumnMetadata(path, src)
+}
+
+// SetSchemaColumnTypeMeta sets exactNumeric and sqlType metadata for path in m.
+func SetSchemaColumnTypeMeta(m *SchemaMeta, path string, exactNumeric bool, sqlType string) {
+	m.setColumnTypeMeta(path, exactNumeric, sqlType)
+}
 
 // CatalogEnvelopeMagic returns a copy of the catalog integrity envelope magic bytes.
 func CatalogEnvelopeMagic() [integrityEnvelopeMagicBytes]byte { return catalogEnvelopeMagic }

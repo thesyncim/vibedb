@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/snapshot"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // One private RF3 root per seed, retained through catch-up. The ordinary startup gates stay
@@ -134,7 +134,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 		fmt.Fprintf(binding, "%d:%s", len(s), s)
 	}
 	for _, file := range p.schemas {
-		b, err := readDevFile(file, sqldriver.ReplicatedChildSchemaMaxBytes)
+		b, err := readDevFile(file, clusterdriver.ReplicatedChildSchemaMaxBytes)
 		if err != nil {
 			return "", err
 		}

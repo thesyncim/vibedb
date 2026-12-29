@@ -3,6 +3,7 @@ package raftmember
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -15,8 +16,8 @@ import (
 // candidate and is never silently incorporated.
 func PrepareWALGeneration(
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
-	preparation *sqldriver.WALBasePreparation,
+	apply *clusterdriver.ReplicatedApply,
+	preparation *clusterdriver.WALBasePreparation,
 	key raftstore.Key,
 ) (*raftstore.GenerationBuilder, error) {
 	if wal == nil || apply == nil || preparation == nil {
@@ -41,8 +42,8 @@ func PrepareWALGeneration(
 // the SQL apply claim as its durable settler.
 func PublishWALGeneration(
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
-	preparation *sqldriver.WALBasePreparation,
+	apply *clusterdriver.ReplicatedApply,
+	preparation *clusterdriver.WALBasePreparation,
 	builder *raftstore.GenerationBuilder,
 ) error {
 	if wal == nil || apply == nil || preparation == nil || builder == nil {
@@ -56,7 +57,7 @@ func PublishWALGeneration(
 
 func validateGenerationApplyBinding(
 	wal *raftstore.Store,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) error {
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {
@@ -79,16 +80,16 @@ func validateGenerationApplyBinding(
 func OpenBoundSQLWithApplyForGenerationActivation(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (*sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (*sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
 	binding, bootstrap, err := pendingGenerationApplyPrerequisites(wal, authority)
 	if err != nil {
 		return nil, nil, err
 	}
-	options := sqldriver.ReplicatedApplyOptions{
+	options := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: expectedApply.MaxSessions,
 		RetryWindow: expectedApply.RetryWindow,
 		TxnLimits:   expectedApply.TxnLimits,
@@ -96,7 +97,7 @@ func OpenBoundSQLWithApplyForGenerationActivation(
 	}
 	database, claim, err := openBoundSQLPair(
 		path, binding, bootstrap, expectedSQL, expectedApply, options,
-		sqldriver.OpenReplicatedShardStoreWithApply, opening...,
+		clusterdriver.OpenReplicatedShardStoreWithApply, opening...,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -114,19 +115,19 @@ func OpenBoundSQLWithApplyForGenerationActivation(
 
 func pendingGenerationApplyPrerequisites(
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, *pb.Snapshot, error) {
 	if wal == nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, ErrWALUnavailable
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, ErrWALUnavailable
 	}
 	activation, err := wal.PendingGenerationActivation()
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, errors.Join(
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, errors.Join(
 			ErrWALUnavailable, err,
 		)
 	}
 	if wal.RecoveredTornCurrentSlot() || wal.RecoveredTornFamilySlot() {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, ErrWALQuarantined
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, ErrWALQuarantined
 	}
 	identity := wal.Identity()
 	binding := bindingFromIdentity(
@@ -134,7 +135,7 @@ func pendingGenerationApplyPrerequisites(
 	)
 	bootstrap, err := replicatedstate.StaticBootstrapForSnapshot(activation.Snapshot)
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, nil, errors.Join(
+		return clusterdriver.ReplicatedShardStoreBinding{}, nil, errors.Join(
 			ErrWALUnavailable, err,
 		)
 	}

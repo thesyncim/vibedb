@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -40,7 +41,7 @@ func replicatedSchemaManifestValidated(identity ReplicatedShardStoreIdentity,
 		func(defs []store.IndexDefinition) ([sha256.Size]byte, error) {
 			meta := make([]indexMeta, len(defs))
 			for i, index := range defs {
-				compiled, err := compileReplicatedLocalIndex(index)
+				compiled, err := sqldriver.CompileReplicatedLocalIndex(index)
 				if err != nil {
 					return [sha256.Size]byte{}, err
 				}

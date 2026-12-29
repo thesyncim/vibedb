@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -56,7 +56,7 @@ func prepareRF3FaultNodeMember(t testing.TB, fixture *rf3FaultFixture, member in
 	if err != nil {
 		t.Fatal(err)
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if err := vibejson.Unmarshal(raw, &base); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func prepareRF3FaultNodeMember(t testing.TB, fixture *rf3FaultFixture, member in
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		_ = owner.Close()
 		t.Fatal(err)

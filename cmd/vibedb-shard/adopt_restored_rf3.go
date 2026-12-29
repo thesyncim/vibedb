@@ -10,12 +10,12 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/kubeoperator"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -97,7 +97,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 	}
 	key := raftstore.Key{ID: input.WAL.KeyID, Wrapped: []byte(input.WAL.WrappedKey)}
 	copy(key.Material[:], keyMaterial)
-	database, actualApply, err := driver.OpenReplicatedShardStoreWithApplyForSettlement(
+	database, actualApply, err := clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(
 		paths.sql, state.Identity, applyOptions,
 	)
 	if err != nil || !actualApply.Equal(state.Apply) {
@@ -237,7 +237,7 @@ func writeRestoredRF3Artifact(path string, raw []byte) error {
 	return writePrepareRF3File(path, raw, 0o600)
 }
 
-func restoredBindingMatchesPrepare(binding driver.ReplicatedShardStoreBinding, input prepareRF3Manifest, authority driver.ReplicatedAuthorityProfile) bool {
+func restoredBindingMatchesPrepare(binding clusterdriver.ReplicatedShardStoreBinding, input prepareRF3Manifest, authority clusterdriver.ReplicatedAuthorityProfile) bool {
 	var cluster, incarnation, shardIncarnation, group, store [16]byte
 	return decodePrepareRF3ID(input.ClusterID, cluster[:]) && decodePrepareRF3ID(input.ClusterIncarnation, incarnation[:]) &&
 		decodePrepareRF3ID(input.ShardIncarnation, shardIncarnation[:]) && decodePrepareRF3ID(input.GroupID, group[:]) &&
@@ -248,7 +248,7 @@ func restoredBindingMatchesPrepare(binding driver.ReplicatedShardStoreBinding, i
 		binding.GroupID == group && binding.MemberID == input.MemberID && binding.StoreID == store && binding.Authority == authority
 }
 
-func restoredApplyMatchesPrepare(identity driver.ReplicatedApplyIdentity, options driver.ReplicatedApplyOptions) bool {
+func restoredApplyMatchesPrepare(identity clusterdriver.ReplicatedApplyIdentity, options clusterdriver.ReplicatedApplyOptions) bool {
 	return identity.MaxSessions == options.MaxSessions && identity.RetryWindow == options.RetryWindow &&
 		identity.TxnLimits == options.TxnLimits && identity.Placement.Equal(options.Placement) &&
 		identity.RequestLedgerCapacityBytes == options.RequestLedgerCapacityBytes &&
@@ -256,5 +256,5 @@ func restoredApplyMatchesPrepare(identity driver.ReplicatedApplyIdentity, option
 		bytes.Equal(identity.RequestLedgerRangeStart[:], options.RequestLedgerRangeStart[:]) &&
 		bytes.Equal(identity.RequestLedgerRangeEnd[:], options.RequestLedgerRangeEnd[:]) &&
 		bytes.Equal(identity.RequestLedgerRangeIdentity[:], options.RequestLedgerRangeIdentity[:]) &&
-		identity.Format == driver.ReplicatedApplyFormat && identity.Storage != "" && identity.ValidationDigest != ([32]byte{})
+		identity.Format == clusterdriver.ReplicatedApplyFormat && identity.Storage != "" && identity.ValidationDigest != ([32]byte{})
 }

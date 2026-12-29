@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -15,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -328,7 +328,7 @@ func servingBatchHasClientCommand(batch raftmember.AppliedBatch) (bool, error) {
 
 func servingOpenCommand(
 	t testing.TB,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) []byte {
 	t.Helper()
 	command := servingCommand(base, 0, 1)
@@ -385,7 +385,7 @@ func driveServingHostIdle(t testing.TB, host *multiraft.Host) {
 }
 
 func servingCommand(
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	epoch, sequence uint64,
 ) replication.Command {
 	binding := base.Binding
@@ -421,7 +421,7 @@ func servingCommand(
 func newServingRuntime(
 	t testing.TB,
 	seed byte,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity) {
 	return newServingRuntimeWithRetryWindow(t, seed, 8)
 }
 
@@ -429,7 +429,7 @@ func newServingRuntimeWithRetryWindow(
 	t testing.TB,
 	seed byte,
 	retryWindow uint16,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity) {
 	return newServingRuntimeWithVoters(t, seed, retryWindow, 16, nil)
 }
 
@@ -439,7 +439,7 @@ func newServingRuntimeWithVoters(
 	retryWindow uint16,
 	maxSessions uint64,
 	voters []uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity) {
 	return newServingRuntimeWithVotersAndIdentity(
 		t, seed, retryWindow, maxSessions, voters, "orders", "0000-7fff",
 	)
@@ -452,7 +452,7 @@ func newServingRuntimeWithVotersAndIdentity(
 	maxSessions uint64,
 	voters []uint64,
 	distributionName, shardID string,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity) {
 	t.Helper()
 	identity := raftstore.Identity{
 		Distribution: distributionName, Shard: shardID,
@@ -495,9 +495,9 @@ func newServingRuntimeWithVotersAndIdentity(
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.InitializeShardStore(
+	database, err := clusterdriver.InitializeShardStore(
 		filepath.Join(t.TempDir(), "runtime.vdb"),
-		sqldriver.ShardStoreBinding{
+		clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(identity.Distribution),
 			Shard:                distribution.ShardID(identity.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -522,7 +522,7 @@ func newServingRuntimeWithVotersAndIdentity(
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 31, ProtectionEpoch: 37, OwnershipEpoch: 41,
 		SchemaGeneration: 43, RoutingVersion: 47, RouteGeneration: 53,
 	}
@@ -537,13 +537,13 @@ func newServingRuntimeWithVotersAndIdentity(
 	}
 	apply, _, err := raftmember.OpenPreparedApply(
 		wal, database, authority, base,
-		sqldriver.ReplicatedApplyOptions{
+		clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: maxSessions, RetryWindow: retryWindow,
 			TxnLimits: durable.TxnLimits{
 				MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20,
 			},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format:    sqldriver.ReplicatedPlacementProfileFormat,
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format:    clusterdriver.ReplicatedPlacementProfileFormat,
 				ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

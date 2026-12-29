@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -354,7 +355,7 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 			return false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", sqldriver.ErrDependentObjects, colName, table)
 		}
 	}
-	if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
+	if genCol := clusterdriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
 		return false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, colName, table, genCol)
 	}
 	if err := checkDDLColumnFKDependency(table, colName, ptr, "drop", declarations, ct, &ct.Columns[idx]); err != nil {
@@ -466,7 +467,7 @@ func (current *Snapshot) alterDDLDeclarationRenameColumn(
 			return fmt.Errorf("%w: cannot rename indexed column %q of table %q", sqldriver.ErrDependentObjects, oldCol, table)
 		}
 	}
-	if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, oldPtr); genCol != "" {
+	if genCol := clusterdriver.ColumnReferencedByGeneratedSQL(ct.Columns, oldPtr); genCol != "" {
 		return fmt.Errorf("%w: cannot rename column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, oldCol, table, genCol)
 	}
 	if err := checkDDLColumnFKDependency(table, oldCol, oldPtr, "rename", declarations, ct, &ct.Columns[idx]); err != nil {
@@ -475,12 +476,12 @@ func (current *Snapshot) alterDDLDeclarationRenameColumn(
 	ct.Columns[idx].Path = &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: newCol}}}
 	for j := range ct.Columns {
 		if strings.TrimSpace(ct.Columns[j].CheckSQL) != "" {
-			ct.Columns[j].CheckSQL = sqldriver.RewriteCheckColumnName(ct.Columns[j].CheckSQL, oldCol, newCol)
+			ct.Columns[j].CheckSQL = clusterdriver.RewriteCheckColumnName(ct.Columns[j].CheckSQL, oldCol, newCol)
 		}
 	}
 	for j := range ct.CheckSQLs {
 		if strings.TrimSpace(ct.CheckSQLs[j]) != "" {
-			ct.CheckSQLs[j] = sqldriver.RewriteCheckColumnName(ct.CheckSQLs[j], oldCol, newCol)
+			ct.CheckSQLs[j] = clusterdriver.RewriteCheckColumnName(ct.CheckSQLs[j], oldCol, newCol)
 		}
 	}
 	return nil
@@ -544,7 +545,7 @@ func (current *Snapshot) alterDDLDeclarationSetType(
 		return sqlast.NewFeatureNotSupportedError(text, alt.Pos,
 			fmt.Sprintf("ALTER TABLE ALTER COLUMN TYPE on generated column %q is not supported on the cluster endpoint", colName))
 	}
-	if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
+	if genCol := clusterdriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
 		return fmt.Errorf("%w: cannot alter type of column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, colName, table, genCol)
 	}
 	if oldKind != newKind || usingSQL != "" {

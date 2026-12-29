@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -42,7 +43,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		return activation, false, err
 	}
 	if d == nil || d.connector == nil {
-		return activation, false, ErrDatabaseClosed
+		return activation, false, sqldriver.ErrDatabaseClosed
 	}
 	connector := d.connector
 	connector.mu.Lock()
@@ -242,13 +243,13 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	expected = ownedReplicatedShardStoreIdentity(expected)
 	applyOptions.Placement = ownedReplicatedPlacementProfile(applyOptions.Placement)
 	if d == nil || d.connector == nil {
-		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	connector := d.connector
 	connector.mu.Lock()
 	defer connector.mu.Unlock()
 	if connector.closed || connector.db == nil {
-		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	if connector.refs != 0 || connector.isExclusive() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageBusy

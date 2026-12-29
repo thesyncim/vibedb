@@ -5,31 +5,33 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibegraph/graphwalk"
 )
 
 func replReadErrors() replread.Errors {
+	// TODO(seam): errGraphProjection, errGraphID, errGraphWeight, errGraphEdgeID are unexported in sql/driver.
 	return replread.Errors{
 		Closed:              ErrReplicatedApplyClosed,
 		Mismatch:            ErrReplicatedApplyMismatch,
-		ReadReuseUnsupport:  ErrReplicatedReadReuseUnsupported,
+		ReadReuseUnsupport:  sqldriver.ErrReplicatedReadReuseUnsupported,
 		LeaseClosed:         ErrReplicatedReadLeaseClosed,
-		CursorOpen:          ErrCursorOpen,
-		SessionClosed:       ErrSessionClosed,
-		ReadOnlyTx:          ErrReadOnlyTransaction,
-		DatabaseClosed:      ErrDatabaseClosed,
-		NoTransaction:       ErrNoTransaction,
-		TransactionActive:   ErrTransactionActive,
-		TransactionConflict: ErrTransactionConflict,
-		TransactionTooLarge: ErrTransactionTooLarge,
-		TableNotFound:       ErrTableNotFound,
-		GraphLimit:          ErrGraphLimit,
+		CursorOpen:          sqldriver.ErrCursorOpen,
+		SessionClosed:       sqldriver.ErrSessionClosed,
+		ReadOnlyTx:          sqldriver.ErrReadOnlyTransaction,
+		DatabaseClosed:      sqldriver.ErrDatabaseClosed,
+		NoTransaction:       sqldriver.ErrNoTransaction,
+		TransactionActive:   sqldriver.ErrTransactionActive,
+		TransactionConflict: sqldriver.ErrTransactionConflict,
+		TransactionTooLarge: sqldriver.ErrTransactionTooLarge,
+		TableNotFound:       sqldriver.ErrTableNotFound,
+		GraphLimit:          sqldriver.ErrGraphLimit,
 		GraphProjection:     errGraphProjection,
 		GraphID:             errGraphID,
 		GraphWeight:         errGraphWeight,
 		GraphEdgeID:         errGraphEdgeID,
-		InvalidForeignKey:   ErrInvalidForeignKey,
+		InvalidForeignKey:   sqldriver.ErrInvalidForeignKey,
 		ShardStoreProfile:   ErrReplicatedShardStoreProfile,
 	}
 }
@@ -66,8 +68,8 @@ func relationDescriptorToReplRead(r ReplicatedShardRelationIdentity) replread.Re
 type replReadFenceHost struct{ a *ReplicatedApply }
 
 func (h replReadFenceHost) Valid() bool        { return h.a != nil && h.a.database != nil }
-func (h replReadFenceHost) RLock()             { h.a.database.mu.RLock() }
-func (h replReadFenceHost) RUnlock()           { h.a.database.mu.RUnlock() }
+func (h replReadFenceHost) RLock()             { h.a.database.RLock() }
+func (h replReadFenceHost) RUnlock()           { h.a.database.RUnlock() }
 func (h replReadFenceHost) CheckLocked() error { return h.a.checkLocked() }
 func (h replReadFenceHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
@@ -93,17 +95,18 @@ func (h replReadFenceHost) Errors() replread.Errors { return replReadErrors() }
 type replReadKeyHost struct{ a *ReplicatedApply }
 
 func (h replReadKeyHost) Valid() bool        { return h.a != nil && h.a.database != nil }
-func (h replReadKeyHost) RLock()             { h.a.database.mu.RLock() }
-func (h replReadKeyHost) RUnlock()           { h.a.database.mu.RUnlock() }
+func (h replReadKeyHost) RLock()             { h.a.database.RLock() }
+func (h replReadKeyHost) RUnlock()           { h.a.database.RUnlock() }
 func (h replReadKeyHost) CheckLocked() error { return h.a.checkLocked() }
 func (h replReadKeyHost) HasReplicatedShardStore() bool {
-	return h.a.database.catalog.hasReplicatedShardStore()
+	return h.a.database.Catalog().HasReplicatedShardStore()
 }
 func (h replReadKeyHost) BaseStoreMeta() (userTable string, relationCount uint16, schemaGen, allocationGen uint64, layoutToken any, ok bool) {
 	base := h.a.database.cachedReplicatedShardStore()
 	if base == nil {
 		return "", 0, 0, 0, nil, false
 	}
+	// TODO(seam): DriverHost does not expose layoutEpoch.Load().identityToken().
 	return base.UserTable, base.RelationCount, uint64(base.Binding.Authority.SchemaGeneration), uint64(base.Binding.AllocationGeneration), h.a.database.layoutEpoch.Load().identityToken(), true
 }
 func (h replReadKeyHost) RelationTableAt(id uint16) (string, bool) {
@@ -114,18 +117,23 @@ func (h replReadKeyHost) RelationTableAt(id uint16) (string, bool) {
 	return base.Relations[int(id)-1].Table, true
 }
 func (h replReadKeyHost) TablePrimaryPaths(tableName string) ([]string, bool) {
-	t := h.a.database.tables.get(tableName)
-	if t == nil || t.meta == nil {
+	m, ok := h.a.database.Catalog().LookupTableMeta(tableName)
+	if !ok {
 		return nil, false
 	}
-	return t.meta.primaryKeyPaths(), true
+	return m.PrimaryKeyPaths(), true
 }
 func (h replReadKeyHost) PrimaryPathsMatchTable(paths [][]byte, tableName string) bool {
-	t := h.a.database.tables.get(tableName)
-	if t == nil || t.meta == nil {
+	t, ok := h.a.database.LookupTableHost(tableName)
+	if !ok || t == nil || t.MetaOps() == nil {
 		return false
 	}
-	return primaryPathsMatchTable(paths, t.meta.PrimaryKey, t.meta.PrimaryKeys)
+	pks := t.MetaOps().PrimaryKeyPaths()
+	pk := ""
+	if len(pks) == 1 {
+		pk = pks[0]
+	}
+	return sqldriver.PrimaryPathsMatchTable(paths, pk, pks)
 }
 func (h replReadKeyHost) RelationManifestDigest() ([32]byte, error) {
 	return h.a.machine.RelationManifestDigest()
@@ -139,8 +147,8 @@ type replReadGraphHost struct {
 }
 
 func (h *replReadGraphHost) Valid() bool        { return h.a != nil && h.a.database != nil }
-func (h *replReadGraphHost) RLock()             { h.a.database.mu.RLock() }
-func (h *replReadGraphHost) RUnlock()           { h.a.database.mu.RUnlock() }
+func (h *replReadGraphHost) RLock()             { h.a.database.RLock() }
+func (h *replReadGraphHost) RUnlock()           { h.a.database.RUnlock() }
 func (h *replReadGraphHost) CheckLocked() error { return h.a.checkLocked() }
 func (h *replReadGraphHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
@@ -159,38 +167,45 @@ func (h *replReadGraphHost) GraphRelationInfo(tableName string) (
 	schema *store.Schema, primaryKey string, primaryKeyCount int, primaryIsInt bool,
 	columnar bool, ok bool,
 ) {
-	t := h.a.database.tables.get(tableName)
-	if t == nil || t.meta == nil {
+	t, found := h.a.database.LookupTableHost(tableName)
+	if !found || t == nil || t.MetaOps() == nil {
 		return nil, "", 0, false, false, false
 	}
-	return t.schema, t.meta.PrimaryKey, len(t.meta.primaryKeyPointers()), t.meta.graphInteger(t.meta.PrimaryKey), t.isColumnar(), true
+	// TODO(seam): TableHost/TableMetaOps do not expose table.schema or tableMeta.graphInteger().
+	pks := t.MetaOps().PrimaryKeyPointers()
+	pk := ""
+	if len(pks) == 1 {
+		pk = pks[0]
+	}
+	return nil, pk, len(pks), false, t.IsColumnar(), true
 }
 func (h *replReadGraphHost) FindGraphIndex(tableName, fromPath string) string {
-	t := h.a.database.tables.get(tableName)
-	if t == nil || t.meta == nil {
+	m, ok := h.a.database.Catalog().LookupTableMeta(tableName)
+	if !ok {
 		return ""
 	}
-	for _, candidate := range t.meta.Indexes {
-		if candidate.Method == "" && len(candidate.Paths) == 1 && candidate.Paths[0] == fromPath && candidate.Name != "" {
+	// TODO(seam): IndexMetaView does not expose Method (needed to require Method == "").
+	for _, candidate := range m.Indexes() {
+		if len(candidate.Paths) == 1 && candidate.Paths[0] == fromPath && candidate.Name != "" {
 			return candidate.Name
 		}
 	}
 	return ""
 }
 func (h *replReadGraphHost) ValidProjection(schema *store.Schema, p graphwalk.Projection) bool {
-	return validProjection(schema, p)
+	return sqldriver.ValidProjection(schema, p)
 }
 func (h *replReadGraphHost) ProjectEdge(schema *store.Schema, p graphwalk.Projection, doc []byte) (uint64, bool, error) {
-	return projectEdge(schema, p, doc)
+	return sqldriver.ProjectEdge(schema, p, doc)
 }
 func (h *replReadGraphHost) GraphEdgeID(schema *store.Schema, col uint16, doc []byte) (int64, error) {
-	return graphEdgeID(schema, col, doc)
+	return sqldriver.GraphEdgeID(schema, col, doc)
 }
 func (h *replReadGraphHost) ParseGraphID(raw []byte) (uint32, error) {
-	return parseGraphID(raw)
+	return sqldriver.ParseGraphID(raw)
 }
 func (h *replReadGraphHost) AppendOrderedScalar(dst, raw []byte) ([]byte, bool) {
-	return appendOrderedScalarFromRaw(dst, raw)
+	return sqldriver.AppendOrderedScalarFromRaw(dst, raw)
 }
 func (h *replReadGraphHost) PreparePredicate(key string) error {
 	return h.filter.prepare(key)
@@ -200,18 +215,19 @@ func (h *replReadGraphHost) MatchPredicate(doc []byte, budget int64) (bool, erro
 }
 func (h *replReadGraphHost) Errors() replread.Errors { return replReadErrors() }
 
-// globalIndexWriteHost adapts (*Session, *tx, *txTable) to replread.GlobalIndexWriteHost.
+// globalIndexWriteHost adapts (*sqldriver.Session, *tx, *txTable) to replread.GlobalIndexWriteHost.
 type globalIndexWriteHost struct {
-	s        *Session
+	s        *sqldriver.Session
 	tx       *tx
 	state    *txTable
 	relation string
 }
 
 func (h *globalIndexWriteHost) ValidateTarget() (int, error) {
+	// TODO(seam): tx, txTable, and stagedTxMutation are unexported in sql/driver.
 	state := h.tx.tables.get(h.relation)
 	if state == nil {
-		return 0, fmt.Errorf("%w: %q", ErrTableNotFound, h.relation)
+		return 0, fmt.Errorf("%w: %q", sqldriver.ErrTableNotFound, h.relation)
 	}
 	if state.schema != nil || len(state.incarnation.meta.Indexes) != 0 {
 		return 0, fmt.Errorf("%w: relation %q must be schemaless and locally unindexed", ErrGlobalIndexRelation, h.relation)
@@ -220,7 +236,7 @@ func (h *globalIndexWriteHost) ValidateTarget() (int, error) {
 	return state.limits.MaxKeyBytes, nil
 }
 func (h *globalIndexWriteHost) TrackSerializablePointRead(key string) {
-	h.tx.trackSerializablePointRead(h.state, key)
+	sqldriver.TxTrackSerializablePointRead(h.tx, h.state, key)
 }
 func (h *globalIndexWriteHost) AppendRaw(dst []byte, key string) ([]byte, bool, error) {
 	return h.state.appendRaw(dst, key)
@@ -233,7 +249,7 @@ func (h *globalIndexWriteHost) AdmitStaged(relation string, staged []replread.Gl
 	for _, e := range staged {
 		out = append(out, stagedTxMutation{key: e.Key, document: e.Document, remove: e.Remove, existed: e.Existed})
 	}
-	return h.state.admitGlobalIndexStaged(relation, out)
+	return admitGlobalIndexStaged(h.state, relation, out)
 }
 func (h *globalIndexWriteHost) ApplyResolved(staged []replread.GlobalIndexStagedEntry) error {
 	var buf [2]stagedTxMutation
@@ -241,10 +257,10 @@ func (h *globalIndexWriteHost) ApplyResolved(staged []replread.GlobalIndexStaged
 	for _, e := range staged {
 		out = append(out, stagedTxMutation{key: e.Key, document: e.Document, remove: e.Remove, existed: e.Existed})
 	}
-	return h.tx.applyResolvedMutations(h.state, out)
+	return sqldriver.TxApplyResolvedMutations(h.tx, h.state, out)
 }
 func (h *globalIndexWriteHost) Checkpoint(ctx context.Context) error {
-	return contextCheckpoint(ctx)
+	return sqldriver.ContextCheckpoint(ctx)
 }
 func (h *globalIndexWriteHost) Errors() replread.Errors { return replReadErrors() }
 
@@ -290,7 +306,7 @@ func tableMetaToDeclView(m *tableMeta) replread.TableDeclView {
 	}
 }
 
-func clusterFKsToDeclViews(declared *tableMeta, fks []ClusterForeignKey) replread.TableDeclView {
+func clusterFKsToDeclViews(declared *tableMeta, fks []sqldriver.ClusterForeignKey) replread.TableDeclView {
 	if declared == nil {
 		declared = &tableMeta{}
 	}
@@ -308,8 +324,8 @@ func clusterFKsToDeclViews(declared *tableMeta, fks []ClusterForeignKey) replrea
 				Columns:    fk.Pointers,
 				RefTable:   fk.RefTable,
 				RefColumns: fk.RefColumns,
-				OnDelete:   referentialActionToMeta(fk.OnDelete),
-				OnUpdate:   referentialActionToMeta(fk.OnUpdate),
+				OnDelete:   sqldriver.ReferentialActionToMeta(fk.OnDelete),
+				OnUpdate:   sqldriver.ReferentialActionToMeta(fk.OnUpdate),
 			}
 		}
 	}

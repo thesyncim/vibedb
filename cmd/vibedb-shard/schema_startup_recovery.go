@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
@@ -18,19 +19,19 @@ import (
 // A source recovery handle is never adopted into Raft: after its exact final
 // command is proved and the catalog CAS settles, only the target is opened.
 func openRF3RetainedApply(path string, wal rf3RecoveryLog,
-	base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity,
-	opening ...sqldriver.ReplicatedOpenOptions,
-) (sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity, *sqldriver.Database, *sqldriver.ReplicatedApply, error) {
+	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
+	opening ...clusterdriver.ReplicatedOpenOptions,
+) (clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity, *sqldriver.Database, *clusterdriver.ReplicatedApply, error) {
 	if err := validateRF3RecoveryLog(wal); err != nil {
 		return base, applyID, nil, nil, err
 	}
 	targetSelected := false
-	_, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(path)
+	_, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(path)
 	if err != nil {
 		return base, applyID, nil, nil, fmt.Errorf("observe published schema transition: %w", err)
 	}
 	if published {
-		targetBase, targetApply, selected, err := sqldriver.PublishedReplicatedSchemaActivationIdentity(path)
+		targetBase, targetApply, selected, err := clusterdriver.PublishedReplicatedSchemaActivationIdentity(path)
 		if err != nil || !selected {
 			return base, applyID, nil, nil, errors.Join(fmt.Errorf("read published schema activation identity: %w", err), fmt.Errorf("published schema activation is not selectable: selected=%t", selected), schemainstall.ErrConflict)
 		}
@@ -40,7 +41,7 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 		base, applyID = targetBase, targetApply
 		targetSelected = true
 	} else {
-		transition, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(path)
+		transition, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(path)
 		if err != nil {
 			return base, applyID, nil, nil, fmt.Errorf("observe retained schema transition: %w", err)
 		}
@@ -50,14 +51,14 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 				return base, applyID, nil, nil, err
 			}
 			database, source, err := openRF3SchemaSourceLog(path, wal, base, applyID, transition.Bytes(), sourceOpening...)
-			if err != nil && !errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
+			if err != nil && !errors.Is(err, clusterdriver.ErrSchemaSourceNotCommitted) {
 				return base, applyID, nil, nil, fmt.Errorf("open retained schema source transition: %w", err)
 			}
 			if err == nil {
 				if err := settleRF3SchemaSourceBeforeServing(source, database, transition.Bytes()); err != nil {
 					return base, applyID, nil, nil, fmt.Errorf("settle retained schema source transition: %w", err)
 				}
-				targetBase, targetApply, selected, err := sqldriver.PublishedReplicatedSchemaActivationIdentity(path)
+				targetBase, targetApply, selected, err := clusterdriver.PublishedReplicatedSchemaActivationIdentity(path)
 				if err != nil || !selected {
 					return base, applyID, nil, nil, errors.Join(err, fmt.Errorf("settled schema activation is not selectable: selected=%t", selected), schemainstall.ErrConflict)
 				}
@@ -87,16 +88,16 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 // own binding that it has not made the change.
 func rf3SchemaSourceRecoveryOpening(
 	path string, wal rf3RecoveryLog, transition replicatedstate.SchemaTransitionView,
-	opening []sqldriver.ReplicatedOpenOptions,
-) ([]sqldriver.ReplicatedOpenOptions, error) {
-	result := append([]sqldriver.ReplicatedOpenOptions(nil), opening...)
+	opening []clusterdriver.ReplicatedOpenOptions,
+) ([]clusterdriver.ReplicatedOpenOptions, error) {
+	result := append([]clusterdriver.ReplicatedOpenOptions(nil), opening...)
 	if len(result) == 0 {
-		result = []sqldriver.ReplicatedOpenOptions{{}}
+		result = []clusterdriver.ReplicatedOpenOptions{{}}
 	}
 	if len(result) != 1 {
 		return nil, fmt.Errorf("retained schema source opening options: %w", schemainstall.ErrConflict)
 	}
-	source, _, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
+	source, _, err := clusterdriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("observe retained schema cut: %w", err)
 	}
@@ -117,16 +118,16 @@ func rf3SchemaSourceRecoveryOpening(
 }
 
 func rf3SchemaTargetRecoveryOpening(
-	path string, wal rf3RecoveryLog, opening []sqldriver.ReplicatedOpenOptions,
-) ([]sqldriver.ReplicatedOpenOptions, error) {
-	transition, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(path)
+	path string, wal rf3RecoveryLog, opening []clusterdriver.ReplicatedOpenOptions,
+) ([]clusterdriver.ReplicatedOpenOptions, error) {
+	transition, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(path)
 	if err != nil {
 		return opening, fmt.Errorf("observe selected schema transition: %w", err)
 	}
 	if !found {
 		return opening, nil
 	}
-	_, committedApplied, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
+	_, committedApplied, err := clusterdriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("observe selected schema committed cut: %w", err)
 	}
@@ -134,9 +135,9 @@ func rf3SchemaTargetRecoveryOpening(
 	if err != nil {
 		return nil, fmt.Errorf("inspect selected schema committed command: %w", err)
 	}
-	result := append([]sqldriver.ReplicatedOpenOptions(nil), opening...)
+	result := append([]clusterdriver.ReplicatedOpenOptions(nil), opening...)
 	if len(result) == 0 {
-		result = []sqldriver.ReplicatedOpenOptions{{}}
+		result = []clusterdriver.ReplicatedOpenOptions{{}}
 	}
 	if len(result) != 1 {
 		return nil, schemainstall.ErrConflict

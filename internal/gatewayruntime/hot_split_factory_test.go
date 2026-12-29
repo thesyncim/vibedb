@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -18,7 +19,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/internal/topologyscheduler"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestGatewayHotSplitFactoryFreezesPortableAndReplicaLocalIdentity(t *testing.T) {
@@ -96,7 +96,7 @@ func TestGatewayHotSplitFactoryFreezesPortableAndReplicaLocalIdentity(t *testing
 			replica.NativeAddress != native || replica.ControlAddress != control {
 			t.Fatalf("replica[%d] lost exact catalog transport destinations", index)
 		}
-		logical, logicalErr := sqldriver.ReplicatedRelationManifestDigest(replica.SQL)
+		logical, logicalErr := clusterdriver.ReplicatedRelationManifestDigest(replica.SQL)
 		if logicalErr != nil || replication.Digest(logical) != profile.LogicalSchemaDigest || logical == target.RelationManifestDigest {
 			t.Fatalf("child logical schema differs from table or collapsed into machine digest: %v", logicalErr)
 		}
@@ -388,7 +388,7 @@ func gatewayHotSplitFactoryRegistrationPairFixture(
 	otherProfile := profile
 	otherProfile.Table = "other_messages"
 	other.Command.RelationManifestDigest = gatewaySplitSourceDigestFixture(t, other, otherProfile)
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, other, otherProfile))
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, other, otherProfile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,10 +475,10 @@ func gatewaySplitSourceFixture(t testing.TB, source gateway.ReplicatedShardDescr
 	entry := gatewaySplitSource{Group: source.Group, SchemaGeneration: profile.SchemaGeneration,
 		RelationManifestDigest: source.Command.RelationManifestDigest, Table: profile.Table, Template: gatewaySplitTemplateFixture()}
 	entry.SQL = gatewaySplitSourceSQLFixture(t, source, profile)
-	entry.Placement = sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format, ShardKeys: entry.Template.ShardKeys,
+	entry.Placement = clusterdriver.ReplicatedPlacementProfile{Format: entry.Template.Format, ShardKeys: entry.Template.ShardKeys,
 		TupleVersion: distribution.TupleVersion(entry.Template.TupleVersion), MapperVersion: distribution.MapperVersion(entry.Template.MapperVersion),
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(entry.SQL)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(entry.SQL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,19 +489,19 @@ func gatewaySplitSourceFixture(t testing.TB, source gateway.ReplicatedShardDescr
 	return entry
 }
 
-func gatewaySplitSourceSQLFixture(t testing.TB, source gateway.ReplicatedShardDescriptor, profile gateway.ReplicatedTableProfile) sqldriver.ReplicatedShardStoreIdentity {
+func gatewaySplitSourceSQLFixture(t testing.TB, source gateway.ReplicatedShardDescriptor, profile gateway.ReplicatedTableProfile) clusterdriver.ReplicatedShardStoreIdentity {
 	t.Helper()
-	binding := sqldriver.ReplicatedShardStoreBinding{ClusterID: source.Group.ClusterID, ClusterIncarnation: source.Group.ClusterIncarnation,
+	binding := clusterdriver.ReplicatedShardStoreBinding{ClusterID: source.Group.ClusterID, ClusterIncarnation: source.Group.ClusterIncarnation,
 		TopologyRecoveryEpoch: source.Group.TopologyRecoveryEpoch, Distribution: string(source.Distribution), Shard: string(source.Shard),
 		AllocationGeneration: uint64(source.AllocationGeneration), ShardIncarnation: source.Group.ShardIncarnation, GroupID: source.Group.GroupID,
 		MemberID: source.Replicas[0].Member, StoreID: source.Replicas[0].StoreID,
-		Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: source.Command.ActivePolicyGeneration,
+		Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: source.Command.ActivePolicyGeneration,
 			ProtectionEpoch: source.Command.ProtectionEpoch, OwnershipEpoch: source.Command.OwnershipEpoch, SchemaGeneration: source.Command.SchemaGeneration,
 			RoutingVersion: source.Command.RoutingVersion, RouteGeneration: source.Command.RouteGeneration}}
 	template := gatewaySplitTemplateFixture()
-	base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{Distribution: source.Distribution, Shard: source.Shard,
+	base, err := clusterdriver.NewReplicatedChildShardStoreIdentity(clusterdriver.ShardStoreIdentity{Distribution: source.Distribution, Shard: source.Shard,
 		AllocationGeneration: source.AllocationGeneration, LogID: [16]byte{0x81}}, binding, profile.Table, strings.Repeat("91", 32), profile.PrimaryKeys,
-		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: int(profile.MaxKeyBytes), MaxDocumentBytes: int(profile.MaxDocumentBytes),
+		clusterdriver.ReplicatedShardStoreLimits{MaxKeyBytes: int(profile.MaxKeyBytes), MaxDocumentBytes: int(profile.MaxDocumentBytes),
 			MaxBatchDocuments: template.MaxBatchDocuments, MaxBatchBytes: template.MaxBatchBytes})
 	if err != nil {
 		t.Fatal(err)
@@ -512,8 +512,8 @@ func gatewaySplitSourceSQLFixture(t testing.TB, source gateway.ReplicatedShardDe
 func gatewaySplitSourceDigestFixture(t testing.TB, source gateway.ReplicatedShardDescriptor, profile gateway.ReplicatedTableProfile) [32]byte {
 	t.Helper()
 	template := gatewaySplitTemplateFixture()
-	digest, err := sqldriver.ReplicatedSchemaManifest(gatewaySplitSourceSQLFixture(t, source, profile),
-		sqldriver.ReplicatedPlacementProfile{Format: template.Format, ShardKeys: template.ShardKeys,
+	digest, err := clusterdriver.ReplicatedSchemaManifest(gatewaySplitSourceSQLFixture(t, source, profile),
+		clusterdriver.ReplicatedPlacementProfile{Format: template.Format, ShardKeys: template.ShardKeys,
 			TupleVersion: distribution.TupleVersion(template.TupleVersion), MapperVersion: distribution.MapperVersion(template.MapperVersion),
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}, nil)
 	if err != nil {
@@ -557,7 +557,7 @@ func gatewayHotSplitFactoryFixture(
 		MaxDocumentBytes: 4 << 20,
 	}
 	source.Command.RelationManifestDigest = gatewaySplitSourceDigestFixture(t, source, profile)
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, source, profile))
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(gatewaySplitSourceSQLFixture(t, source, profile))
 	if err != nil {
 		t.Fatal(err)
 	}

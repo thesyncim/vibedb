@@ -19,6 +19,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -28,7 +29,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -43,17 +43,17 @@ const (
 )
 
 type rf3EnrollmentReservation struct {
-	Kind                  string                                 `json:"kind"`
-	IntentID              [32]byte                               `json:"intent_id"`
-	IntentDigest          replication.Digest                     `json:"intent_digest"`
-	ManifestDigest        replication.Digest                     `json:"manifest_digest"`
-	Group                 raftmember.GroupKey                    `json:"group"`
-	TargetMember          uint64                                 `json:"target_member"`
-	TargetNode            rafttransport.NodeID                   `json:"target_node"`
-	TargetNodeIncarnation uint64                                 `json:"target_node_incarnation"`
-	TargetStoreID         [16]byte                               `json:"target_store_id"`
-	SQL                   sqldriver.ReplicatedShardStoreIdentity `json:"sql"`
-	Apply                 sqldriver.ReplicatedApplyIdentity      `json:"apply"`
+	Kind                  string                                     `json:"kind"`
+	IntentID              [32]byte                                   `json:"intent_id"`
+	IntentDigest          replication.Digest                         `json:"intent_digest"`
+	ManifestDigest        replication.Digest                         `json:"manifest_digest"`
+	Group                 raftmember.GroupKey                        `json:"group"`
+	TargetMember          uint64                                     `json:"target_member"`
+	TargetNode            rafttransport.NodeID                       `json:"target_node"`
+	TargetNodeIncarnation uint64                                     `json:"target_node_incarnation"`
+	TargetStoreID         [16]byte                                   `json:"target_store_id"`
+	SQL                   clusterdriver.ReplicatedShardStoreIdentity `json:"sql"`
+	Apply                 clusterdriver.ReplicatedApplyIdentity      `json:"apply"`
 }
 
 type rf3EnrollmentReceiverReceipt struct {
@@ -242,11 +242,11 @@ func prepareRF3ManifestFromSpec(
 		manifest.Apply.RequestLedgerRangeEnd = hex.EncodeToString(spec.Apply.RequestLedgerRangeEnd[:])
 		manifest.Apply.RequestLedgerRangeIdentity = hex.EncodeToString(spec.Apply.RequestLedgerRangeIdentity[:])
 	}
-	manifest.GlobalIndexes = make([]sqldriver.ReplicatedGlobalIndexRelation, len(spec.GlobalIndexes))
+	manifest.GlobalIndexes = make([]clusterdriver.ReplicatedGlobalIndexRelation, len(spec.GlobalIndexes))
 	for index, relation := range spec.GlobalIndexes {
-		manifest.GlobalIndexes[index] = sqldriver.ReplicatedGlobalIndexRelation{Relation: relation.Relation, Table: relation.Table,
+		manifest.GlobalIndexes[index] = clusterdriver.ReplicatedGlobalIndexRelation{Relation: relation.Relation, Table: relation.Table,
 			IndexID: relation.IndexID, Incarnation: relation.Incarnation, LocatorCount: relation.LocatorCount, Unique: relation.Unique,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyEncoding(relation.KeyEncoding), KeyArity: relation.KeyArity,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyEncoding(relation.KeyEncoding), KeyArity: relation.KeyArity,
 			TupleVersion: distribution.TupleVersion(relation.TupleVersion), MapperVersion: distribution.MapperVersion(relation.MapperVersion), BucketBits: relation.BucketBits}
 	}
 	manifest.Members = make([]prepareRF3Member, len(spec.InitialVoters))
@@ -266,8 +266,8 @@ func validateRF3Reservation(input prepareRF3Manifest) error {
 }
 
 func validateRF3ReservationInput(input prepareRF3Manifest) (
-	raftstore.Identity, sqldriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID,
-	raftstore.Options, sqldriver.ReplicatedApplyOptions, []byte, error,
+	raftstore.Identity, clusterdriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID,
+	raftstore.Options, clusterdriver.ReplicatedApplyOptions, []byte, error,
 ) {
 	return validatePrepareRF3(rf3ReservationValidationView(input))
 }
@@ -741,7 +741,7 @@ func provisionRF3SnapshotTargetInto(
 		return err
 	}
 	sqlPath := filepath.Join(stage, "member.vdb")
-	database, err := sqldriver.InitializeShardStore(sqlPath, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(sqlPath, clusterdriver.ShardStoreBinding{
 		Distribution: distribution.DistributionName(input.Distribution), Shard: distribution.ShardID(input.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(input.AllocationGeneration),
 	})
@@ -770,7 +770,7 @@ func provisionRF3SnapshotTargetInto(
 	if err != nil {
 		return closeDatabase(err)
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if len(input.GlobalIndexes) == 0 {
 		base, err = database.BindReplicatedShardStore(binding, input.Table)
 	} else {
@@ -779,7 +779,7 @@ func provisionRF3SnapshotTargetInto(
 	if err != nil {
 		return closeDatabase(err)
 	}
-	if err = sqldriver.ValidateReplicatedChildSchema(base, input.CreateTable, input.SchemaStatements, input.GlobalIndexes); err != nil {
+	if err = clusterdriver.ValidateReplicatedChildSchema(base, input.CreateTable, input.SchemaStatements, input.GlobalIndexes); err != nil {
 		return closeDatabase(err)
 	}
 	var storage, capture [32]byte
@@ -789,7 +789,7 @@ func provisionRF3SnapshotTargetInto(
 	if _, err = rand.Read(capture[:]); err != nil {
 		return closeDatabase(err)
 	}
-	reserved, err := sqldriver.NewReplicatedChildApplyIdentity(base, hex.EncodeToString(storage[:]), hex.EncodeToString(capture[:]), applyOptions)
+	reserved, err := clusterdriver.NewReplicatedChildApplyIdentity(base, hex.EncodeToString(storage[:]), hex.EncodeToString(capture[:]), applyOptions)
 	if err == nil {
 		err = database.PrepareReplicatedSnapshotTarget(base, reserved)
 	}

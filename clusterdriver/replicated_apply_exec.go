@@ -3,8 +3,8 @@ package clusterdriver
 import (
 	"errors"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -16,13 +16,18 @@ func (a *ReplicatedApply) observeMutationAttempt(
 	if a == nil || a.table == nil || keys.Len() == 0 {
 		return
 	}
+	collection := a.table.Durable()
+	if collection == nil {
+		return
+	}
 	if a.attemptState == replicatedAttemptIdle ||
-		(a.table.collection.Generation() == a.attemptGeneration &&
-			a.table.collection.PersistenceError() == nil &&
+		(collection.Generation() == a.attemptGeneration &&
+			collection.PersistenceError() == nil &&
 			!errors.Is(updateErr, durable.ErrCommitOutcomeUnknown) &&
 			!(a.attemptState == replicatedAttemptBatch && updateErr == nil)) {
 		return
 	}
+	// TODO(seam): TableHost does not expose table.conflicts (recordWriteIfNoActive / recordBinary).
 	if a.table.conflicts.recordWriteIfNoActive() {
 		return
 	}

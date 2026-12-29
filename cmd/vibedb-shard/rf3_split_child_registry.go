@@ -9,11 +9,11 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -38,7 +38,7 @@ type rf3ManifestSplitChildRegistry struct {
 	Table                string
 	CreateTable          string
 	SchemaStatements     []string
-	GlobalIndexes        []sqldriver.ReplicatedGlobalIndexRelation
+	GlobalIndexes        []clusterdriver.ReplicatedGlobalIndexRelation
 	WAL                  rf3ManifestSplitChildWAL
 	Apply                rf3ManifestSplitChildApply
 	StaticBootstrapPath  string
@@ -223,7 +223,7 @@ func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildA
 	rangeStart := o.optStr(`"request_ledger_range_start"`, sha256.Size*2)
 	rangeEnd := o.optStr(`"request_ledger_range_end"`, sha256.Size*2)
 	rangeIdentity := o.optStr(`"request_ledger_range_identity"`, sha256.Size*2)
-	format := o.u64(`"format"`, uint64(sqldriver.ReplicatedPlacementProfileFormat), uint64(sqldriver.ReplicatedPlacementProfileFormat))
+	format := o.u64(`"format"`, uint64(clusterdriver.ReplicatedPlacementProfileFormat), uint64(clusterdriver.ReplicatedPlacementProfileFormat))
 	if v := o.next(`"shard_keys"`); o.err == nil {
 		r.ShardKeys, o.err = parseRF3ShardKeys(v)
 	}

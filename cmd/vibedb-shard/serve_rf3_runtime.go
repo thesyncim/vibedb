@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -19,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/resourceguard"
 )
 
@@ -69,7 +69,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	// one bounded contention deadline across every startup group and recovery
 	// branch; never reset it for another file or retry recovery. Uncontended
 	// opens remain possible after this deadline: it is not a recovery timeout.
-	opening := sqldriver.ReplicatedOpenOptions{
+	opening := clusterdriver.ReplicatedOpenOptions{
 		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
 	}
 	if manifest.ResourceGuard != nil && manifest.ResourceGuard.DiskGuard() != nil {
@@ -121,7 +121,7 @@ func (s *rf3Startup) loadCredentials() error {
 
 func (s *rf3Startup) currentRegistry() *rafttransport.StaticRegistry { return s.registry }
 
-func (s *rf3Startup) serve(parent context.Context, opening sqldriver.ReplicatedOpenOptions) (resultErr error) {
+func (s *rf3Startup) serve(parent context.Context, opening clusterdriver.ReplicatedOpenOptions) (resultErr error) {
 	manifest := s.manifest
 	var err error
 	s.gate, err = serviceauthz.NewGate(s.policy)
@@ -243,7 +243,7 @@ type rf3PreparedNode struct {
 	listeners  rf3ListenerSet
 }
 
-func (s *rf3Startup) prepareGroups(parent context.Context, opening sqldriver.ReplicatedOpenOptions, retirements []replicaaction.Record) (resultErr error) {
+func (s *rf3Startup) prepareGroups(parent context.Context, opening clusterdriver.ReplicatedOpenOptions, retirements []replicaaction.Record) (resultErr error) {
 	enrollmentPeerStore, err := openRF3EnrollmentPeerStore(s.manifest.ReplicaControl.SourceDataRoot)
 	if err != nil {
 		return err

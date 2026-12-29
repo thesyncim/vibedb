@@ -5,11 +5,11 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Source promotion is performed only when an authenticated later catalog
@@ -25,7 +25,7 @@ type rf3AdoptedSourceResolver struct {
 	observation *splitcontroller.LocalPlanObservationProvider
 	owners      splitcontroller.LocalObservationOwner
 	factory     *splitcontroller.LocalAdmittedGrantFactory
-	makeSource  func(raftmember.RuntimeIdentity, raftservice.CommandFence, *sqldriver.ReplicatedApply, *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error)
+	makeSource  func(raftmember.RuntimeIdentity, raftservice.CommandFence, *clusterdriver.ReplicatedApply, *splitcontroller.RuntimeStoreRegistry) (splitcontroller.AdmittedSourceRuntime, error)
 	live        map[raftmember.GroupKey]rf3RetainedSource
 }
 

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/pkg/dbimage"
 	"github.com/thesyncim/vibedb/pkg/imageblock"
@@ -235,7 +236,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		j.Schemas = make([]string, len(schemas))
 		declarations = make([]devTableProvision, len(schemas))
 		for i, file := range schemas {
-			b, e := readDevFile(file, sqldriver.ReplicatedChildSchemaMaxBytes)
+			b, e := readDevFile(file, clusterdriver.ReplicatedChildSchemaMaxBytes)
 			if e != nil {
 				return e
 			}
@@ -475,7 +476,7 @@ func verifyMember(src sqldriver.ImageTable, name, member string, image dbimage.F
 	if err != nil {
 		return err
 	}
-	var id sqldriver.ReplicatedShardStoreIdentity
+	var id clusterdriver.ReplicatedShardStoreIdentity
 	if err = id.UnmarshalJSON(raw); err != nil {
 		return err
 	}

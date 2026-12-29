@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -19,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitcapture"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3RetainedPruneFactory struct {
@@ -37,7 +37,7 @@ type rf3SplitSourceCut interface {
 	RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error)
 }
 
-var _ rf3SplitSourceCut = (*sqldriver.ReplicatedApply)(nil)
+var _ rf3SplitSourceCut = (*clusterdriver.ReplicatedApply)(nil)
 
 type rf3SplitTopologyTransport interface {
 	gateway.ReplicatedRoundTripper

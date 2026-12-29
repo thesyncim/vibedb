@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -40,7 +41,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	if a == nil || a.database == nil || ctx == nil {
 		return nil, ErrReplicatedApplyClosed
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
 	reader := reuse
@@ -48,8 +49,8 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		reader = &ReplicatedReadSession{}
 	}
 
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
@@ -67,15 +68,15 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	if err != nil {
 		return nil, err
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
 
 	if options.Workers == 0 {
-		options.Workers = driverQueryWorkers
+		options.Workers = sqldriver.DriverQueryWorkers
 	}
 	base := a.database.cachedReplicatedShardStore()
-	state, err := newTransactionTableState(base.UserTable, layout, false)
+	state, err := sqldriver.NewTransactionTableState(base.UserTable, layout, false)
 	if err != nil {
 		return nil, err
 	}
@@ -87,10 +88,11 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	}
 	state.filterSource = query.NewFileFilterSource(state)
 
-	var prepared []*Prepared
+	// TODO(seam): Session/conn/tx/transactionTableLayout unexported internals are not exposed.
+	var prepared []*sqldriver.Prepared
 	if reuse != nil {
 		if reader.session.current != nil || reader.conn.open {
-			return nil, ErrCursorOpen
+			return nil, sqldriver.ErrCursorOpen
 		}
 		if reader.conn.tx != nil {
 			return nil, errors.New("vibedb: reusable replicated read has an active transaction")
@@ -100,19 +102,19 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	reader.conn.db = a.database
 	reader.conn.setDirectWritesFenced(true)
 	reader.conn.exec.Options = options
-	reader.conn.adoptClock(options.Clock)
+	sqldriver.AdoptConnClock(&reader.conn, options.Clock)
 	transaction := &tx{
 		conn:        &reader.conn,
 		readOnly:    true,
-		isolation:   IsolationRepeatableRead,
+		isolation:   sqldriver.IsolationRepeatableRead,
 		layoutEpoch: a.database.layoutEpoch.Load(),
-		tables:      newNameTable[*txTable](1),
+		tables:      sqldriver.NewNameTable[*txTable](1),
 	}
 	transaction.tables.set(state.name, state)
 	transaction.views = transaction.layoutEpoch.views
 	transaction.conn.tx = transaction
-	reader.session = Session{
-		conn: &reader.conn, state: SessionInTransaction, prepared: prepared,
+	reader.session = sqldriver.Session{
+		conn: &reader.conn, state: sqldriver.SessionInTransaction, prepared: prepared,
 	}
 	return reader, nil
 }
@@ -124,7 +126,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutLocked(
 	found bool,
 	raw []byte,
 	proof *replicatedPointSessionProof,
-) (transactionTableLayout, *table, ReplicatedShardRelationIdentity, error) {
+) (transactionTableLayout, sqldriver.TableHost, ReplicatedShardRelationIdentity, error) {
 	return a.pointReadSessionLayoutCheckedLocked(relation, primaryPaths, key, found, raw, proof, false)
 }
 
@@ -136,7 +138,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	raw []byte,
 	proof *replicatedPointSessionProof,
 	trustedPoint bool,
-) (transactionTableLayout, *table, ReplicatedShardRelationIdentity, error) {
+) (transactionTableLayout, sqldriver.TableHost, ReplicatedShardRelationIdentity, error) {
 	base := a.database.cachedReplicatedShardStore()
 	if base == nil {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
@@ -166,10 +168,10 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			fmt.Errorf("%w: relation %d is not the live JSON base relation", ErrReplicatedApplyMismatch, relation)
 	}
 
-	table := a.database.tables.get(base.UserTable)
-	if table == nil || table != a.table || table.meta == nil ||
-		!slices.Equal(table.meta.primaryKeyPaths(), base.UserPrimaryKeys) ||
-		!table.openedReplicatedRelationMatches(descriptor, base.Sidecars) {
+	table, tableOK := a.database.LookupTableHost(base.UserTable)
+	if !tableOK || table == nil || table != a.table || table.MetaOps() == nil ||
+		!slices.Equal(table.MetaOps().PrimaryKeyPaths(), base.UserPrimaryKeys) ||
+		!openedReplicatedRelationMatches(table, descriptor, base.Sidecars) {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live replicated relation metadata differs", ErrReplicatedApplyMismatch)
 	}
@@ -191,7 +193,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	expectedManifest := proof.manifest
 	if !warmProof {
 		expectedManifest, err = replicatedSchemaManifestValidated(
-			*base, a.identity, table.replicatedApplyLocalIndexes(),
+			*base, a.identity, replicatedApplyLocalIndexes(table),
 		)
 	}
 	if err != nil || manifest != expectedManifest {
@@ -210,7 +212,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		relationDescriptorToReplRead(descriptor),
 		base.UserPrimaryKeys,
 		primaryPaths, key, found, raw,
-		primaryPathsMatchStrings, ErrReplicatedApplyMismatch,
+		sqldriver.PrimaryPathsMatchStrings, ErrReplicatedApplyMismatch,
 	); err != nil {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{}, err
 	}
@@ -232,7 +234,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		clear(validator.keyScratch[:cap(validator.keyScratch)])
 		clear(validator.decodeScratch[:cap(validator.decodeScratch)])
 		clear(validator.schemaTape[:cap(validator.schemaTape)])
-		if proof.validatorBytes() > replicatedReadReuseResultBytes {
+		if proof.validatorBytes() > sqldriver.ReplicatedReadReuseResultBytes {
 			validator.keyScratch, validator.decodeScratch, validator.schemaTape = nil, nil, nil
 		}
 	}()
@@ -259,8 +261,8 @@ type replicatedPointSessionProof struct {
 
 const replicatedReadReuseFixedBytes = int64(unsafe.Sizeof(ReplicatedReadSession{})) +
 	int64(unsafe.Sizeof(replicatedReadReuseCache{})) +
-	int64(readReusePreparedSize) +
-	int64(readReuseCatalogLayoutIdentitySize) + 1024
+	int64(sqldriver.ReadReusePreparedSize) +
+	int64(sqldriver.ReadReuseCatalogLayoutIdentitySize) + 1024
 
 func (p *replicatedPointSessionProof) validatorBytes() int64 {
 	v := &p.validator

@@ -5,13 +5,14 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func replApplyErrors() replapply.Errors {
 	return replapply.Errors{
 		Closed:                     ErrReplicatedApplyClosed,
-		DatabaseClosed:             ErrDatabaseClosed,
+		DatabaseClosed:             sqldriver.ErrDatabaseClosed,
 		Mismatch:                   ErrReplicatedApplyMismatch,
 		Busy:                       ErrReplicatedApplyBusy,
 		BasePending:                ErrReplicatedApplyBasePending,
@@ -314,10 +315,10 @@ func (h replApplyHost) Valid() bool {
 }
 
 func (h replApplyHost) Errors() replapply.Errors { return replApplyErrors() }
-func (h replApplyHost) Lock()                    { h.a.database.mu.Lock() }
-func (h replApplyHost) RLock()                   { h.a.database.mu.RLock() }
-func (h replApplyHost) Unlock()                  { h.a.database.mu.Unlock() }
-func (h replApplyHost) RUnlock()                 { h.a.database.mu.RUnlock() }
+func (h replApplyHost) Lock()                    { h.a.database.Lock() }
+func (h replApplyHost) RLock()                   { h.a.database.RLock() }
+func (h replApplyHost) Unlock()                  { h.a.database.Unlock() }
+func (h replApplyHost) RUnlock()                 { h.a.database.RUnlock() }
 func (h replApplyHost) CheckLocked() error       { return h.a.checkLocked() }
 func (h replApplyHost) CheckActivationBaseLocked() error {
 	return h.a.checkActivationBaseLocked()
@@ -327,7 +328,7 @@ func (h replApplyHost) Machine() *replapply.Machine {
 	return h.a.machine
 }
 func (h replApplyHost) CheckpointGroup() *durable.CheckpointGroup {
-	return h.a.database.checkpointGroup
+	return h.a.database.CheckpointGroup()
 }
 func (h replApplyHost) BaseIdentity() (replapply.StoreIdentity, bool) {
 	base := h.a.database.cachedReplicatedShardStore()
@@ -349,14 +350,10 @@ func (h replApplyHost) CaptureTable() *durable.Table {
 	return h.a.database.getReplicatedCaptureTable()
 }
 func (h replApplyHost) EnsureCaptureStorageLocked() (*durable.Table, error) {
-	return h.a.database.ensureReplicatedCaptureStorageLocked()
+	return ensureReplicatedCaptureStorageLocked(h.a.database)
 }
 func (h replApplyHost) RelationTable(name string) *durable.Table {
-	t := h.a.database.tables.get(name)
-	if t == nil {
-		return nil
-	}
-	return t.collection
+	return h.a.database.TableDurable(name)
 }
 func (h replApplyHost) WALBaseState() replapply.WALBaseState {
 	return replapply.WALBaseState(h.a.walBaseState)
@@ -387,7 +384,7 @@ func (h replApplyHost) SetAttempt(state replapply.AttemptState, generation uint6
 	h.a.attemptGeneration = generation
 }
 func (h replApplyHost) UserGeneration() uint64 {
-	return h.a.table.collection.Generation()
+	return h.a.table.Durable().Generation()
 }
 func (h replApplyHost) RecordBatchCompletionStats(captured uint64, complete bool) {
 	h.a.batchCompletionBatches++
@@ -409,25 +406,25 @@ func (h replApplyHost) ScanHook() func() {
 	return captureWALBaseScanHook
 }
 
-// replStorageHost adapts *database to replapply.StorageHost.
+// replStorageHost adapts sqldriver.DriverStoreOps to replapply.StorageHost.
 type replStorageHost struct {
-	d *database
+	d sqldriver.DriverStoreOps
 }
 
-func (d *database) replStorageHost() replStorageHost {
+func newReplStorageHost(d sqldriver.DriverStoreOps) replStorageHost {
 	return replStorageHost{d: d}
 }
 
 func (h replStorageHost) Errors() replapply.Errors                  { return replApplyErrors() }
-func (h replStorageHost) Closed() bool                              { return h.d == nil || h.d.closed }
-func (h replStorageHost) DataDir() string                           { return h.d.dataDir }
-func (h replStorageHost) TxnLog() *durable.TxnLog                   { return h.d.txnLog }
-func (h replStorageHost) CheckpointGroup() *durable.CheckpointGroup { return h.d.checkpointGroup }
+func (h replStorageHost) Closed() bool                              { return h.d == nil || h.d.Closed() }
+func (h replStorageHost) DataDir() string                           { return h.d.DataDir() }
+func (h replStorageHost) TxnLog() *durable.TxnLog                   { return h.d.TxnLog() }
+func (h replStorageHost) CheckpointGroup() *durable.CheckpointGroup { return h.d.CheckpointGroup() }
 func (h replStorageHost) MetaCallbacks() replapply.MetaCallbacks {
 	return replapply.MetaCallbacks{
-		ValidateStorageIdentity:      validateStorageIdentity,
+		ValidateStorageIdentity:      sqldriver.ValidateStorageIdentity,
 		RelationApplyManifestDigest:  replapply.RelationApplyManifestDigest,
-		DefaultDriverTxnMaxDocuments: defaultDriverTxnLimits().MaxDocuments,
+		DefaultDriverTxnMaxDocuments: sqldriver.DefaultDriverTxnLimits().MaxDocuments,
 	}
 }
 func (h replStorageHost) ExistingApply() (*replapply.ApplyMeta, bool) {
@@ -480,33 +477,33 @@ func (h replStorageHost) PersistCatalogLocked(custom func() (bool, error)) (bool
 	if custom != nil {
 		return custom()
 	}
-	return h.d.persistCatalogLocked()
+	return h.d.PersistCatalogLocked()
 }
 func (h replStorageHost) CheckRetirementCapacityLocked(count int) error {
-	return h.d.checkRetirementCapacityLocked(count)
+	return h.d.CheckRetirementCapacityLocked(count)
 }
 func (h replStorageHost) EnsureDataDir() error {
-	return h.d.ensureDataDir()
+	return h.d.EnsureDataDir()
 }
 func (h replStorageHost) NewStorageIdentityLocked() (string, error) {
-	return h.d.newStorageIdentityLocked()
+	return h.d.NewStorageIdentityLocked()
 }
 func (h replStorageHost) CreatePublishableTemp(prefix string) (*os.File, error) {
-	return createPublishableTableTemp(h.d.dataDir, prefix)
+	return sqldriver.CreatePublishableTableTemp(h.d.DataDir(), prefix)
 }
 func (h replStorageHost) PublishTableStorageLocked(
 	tmpPath, finalPath string, file *os.File, table *durable.Table, opts durable.Options,
 ) (*os.File, *durable.Table, error) {
-	return h.d.publishTableStorageLocked(tmpPath, finalPath, file, table, opts)
+	return h.d.PublishTableStorageLocked(tmpPath, finalPath, file, table, opts)
 }
 func (h replStorageHost) DiscardUnpublishedStorageLocked(table *durable.Table, file *os.File, path string) error {
-	return h.d.discardUnpublishedStorageLocked(table, file, path)
+	return h.d.DiscardUnpublishedStorageLocked(table, file, path)
 }
 func (h replStorageHost) AdoptTable(table *durable.Table) error {
-	return h.d.adoptReplicatedApplyTable(table)
+	return adoptReplicatedApplyTable(h.d, table)
 }
 func (h replStorageHost) DetachTable(table *durable.Table) error {
-	return h.d.detachReplicatedApplyTable(table)
+	return detachReplicatedApplyTable(h.d, table)
 }
 
 // replRelationDirHost adapts *ReplicatedApply to replapply.RelationDirHost.
@@ -519,7 +516,7 @@ func (a *ReplicatedApply) replRelationDirHost() replRelationDirHost {
 }
 
 func (h replRelationDirHost) Errors() replapply.Errors { return replApplyErrors() }
-func (h replRelationDirHost) DataDir() string          { return h.a.database.dataDir }
+func (h replRelationDirHost) DataDir() string          { return h.a.database.DataDir() }
 func (h replRelationDirHost) ApplyMeta() (*replapply.ApplyMeta, bool) {
 	m := h.a.database.catalog.getReplicatedApply()
 	if m == nil {
@@ -529,7 +526,7 @@ func (h replRelationDirHost) ApplyMeta() (*replapply.ApplyMeta, bool) {
 	return &conv, true
 }
 func (h replRelationDirHost) CheckpointGroup() *durable.CheckpointGroup {
-	return h.a.database.checkpointGroup
+	return h.a.database.CheckpointGroup()
 }
 func (h replRelationDirHost) BaseRelations() []replapply.RelationIdentity {
 	return toReplRelations(h.a.baseRelations())
@@ -551,7 +548,7 @@ func (h replRelationDirHost) SetRelationDirectory(entries []replapply.AddedRelat
 	h.a.database.setReplicatedRelationDirectory(fromReplAddedRelations(entries))
 }
 func (h replRelationDirHost) DirectorySync(dir string) error {
-	return h.a.database.directorySync(dir)
+	return h.a.database.DirectorySync(dir)
 }
 func (h replRelationDirHost) PlacementRange() replapply.KeyRange {
 	return h.a.identity.Placement.Range
@@ -560,32 +557,37 @@ func (h replRelationDirHost) ValidateBundleRelationName(name string) error {
 	return validateReplicatedBundleRelationName(name)
 }
 
-// replShardStoreHost adapts *Database to replapply.ShardStoreHost.
+// replShardStoreHost adapts *sqldriver.Database to replapply.ShardStoreHost.
 type replShardStoreHost struct {
-	d    *Database
-	core *database
+	d    *sqldriver.Database
+	core sqldriver.DriverHost
 }
 
 func (h *replShardStoreHost) Errors() replapply.Errors { return replApplyErrors() }
 func (h *replShardStoreHost) ConnectorReady() (bool, error) {
-	if h.d == nil || h.d.connector == nil {
-		return false, ErrDatabaseClosed
+	if h.d == nil {
+		return false, sqldriver.ErrDatabaseClosed
 	}
-	h.d.connector.mu.Lock()
-	if h.d.connector.closed || h.d.connector.db == nil {
-		h.d.connector.mu.Unlock()
-		return false, ErrDatabaseClosed
+	// TODO(seam): Database does not expose ConnectorHost().
+	connector := h.d.connectorHost()
+	if connector == nil {
+		return false, sqldriver.ErrDatabaseClosed
 	}
-	h.core = h.d.connector.db
-	h.d.connector.mu.Unlock()
+	connector.Lock()
+	if connector.Closed() || connector.Driver() == nil {
+		connector.Unlock()
+		return false, sqldriver.ErrDatabaseClosed
+	}
+	h.core = connector.Driver()
+	connector.Unlock()
 	return true, nil
 }
-func (h *replShardStoreHost) Lock()        { h.core.mu.Lock() }
-func (h *replShardStoreHost) Unlock()      { h.core.mu.Unlock() }
-func (h *replShardStoreHost) Closed() bool { return h.core.closed }
-func (h *replShardStoreHost) Path() string { return h.core.path }
+func (h *replShardStoreHost) Lock()        { h.core.Lock() }
+func (h *replShardStoreHost) Unlock()      { h.core.Unlock() }
+func (h *replShardStoreHost) Closed() bool { return h.core.Closed() }
+func (h *replShardStoreHost) Path() string { return h.core.Path() }
 func (h *replShardStoreHost) HasReplicatedShardStore() bool {
-	return h.core.catalog.hasReplicatedShardStore()
+	return h.core.Catalog().HasReplicatedShardStore()
 }
 func (h *replShardStoreHost) ShardStore() (*replapply.ShardStoreIdentity, bool) {
 	ss := h.core.catalog.getShardStore()
@@ -603,7 +605,7 @@ func (h *replShardStoreHost) ShardStoreFence() (replapply.ShardStoreFence, bool)
 }
 func (h *replShardStoreHost) HasServingClaim() bool { return h.core.getServingClaim() != nil }
 func (h *replShardStoreHost) SettleCatalogLocked() error {
-	return h.core.settleCatalogLocked()
+	return h.core.SettleCatalogLocked()
 }
 func (h *replShardStoreHost) CatalogWritePending() bool     { return h.core.catalogWritePending }
 func (h *replShardStoreHost) SetCatalogWritePending(p bool) { h.core.catalogWritePending = p }
@@ -614,7 +616,7 @@ func (h *replShardStoreHost) PersistCatalogLocked(custom func() (bool, error)) (
 	if custom != nil {
 		return custom()
 	}
-	return h.core.persistCatalogLocked()
+	return h.core.PersistCatalogLocked()
 }
 func (h *replShardStoreHost) InstallServingClaim(identity replapply.ShardStoreIdentity, fence replapply.ShardStoreFence) {
 	h.core.setServingClaim(&ShardStoreServingClaim{

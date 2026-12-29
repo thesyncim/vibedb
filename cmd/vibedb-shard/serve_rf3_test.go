@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -20,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -125,13 +125,13 @@ func TestRestoredRF3PreparingMarkerIsExplicitAndBounded(t *testing.T) {
 }
 
 func TestRF3PublishedSchemaIdentityAdvancesOnlySchemaContract(t *testing.T) {
-	retained := sqldriver.ReplicatedShardStoreIdentity{
+	retained := clusterdriver.ReplicatedShardStoreIdentity{
 		LogID: [16]byte{1}, UserTable: "docs",
-		Binding: sqldriver.ReplicatedShardStoreBinding{
-			Authority: sqldriver.ReplicatedAuthorityProfile{SchemaGeneration: 7},
+		Binding: clusterdriver.ReplicatedShardStoreBinding{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{SchemaGeneration: 7},
 		},
 	}
-	retainedApply := sqldriver.ReplicatedApplyIdentity{ValidationDigest: [32]byte{2}}
+	retainedApply := clusterdriver.ReplicatedApplyIdentity{ValidationDigest: [32]byte{2}}
 	published := retained.Clone()
 	published.Binding.Authority.SchemaGeneration++
 	publishedApply := retainedApply
@@ -327,7 +327,7 @@ func TestRF3NativeServingAuthorityActivatesTargetOnlyAtFinalOwnedRF3(t *testing.
 		t.Fatal(err)
 	}
 	authority := rf3CommandAuthority()
-	base := sqldriver.ReplicatedShardStoreIdentity{Binding: sqldriver.ReplicatedShardStoreBinding{
+	base := clusterdriver.ReplicatedShardStoreIdentity{Binding: clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 		TopologyRecoveryEpoch: group.TopologyRecoveryEpoch,
 		Distribution:          string(gateway.ReplicatedCatalogDistribution), Shard: string(gateway.ReplicatedCatalogShard), AllocationGeneration: 23,
@@ -429,10 +429,10 @@ func TestRF3NativeServingAuthorityActivatesTargetOnlyAtFinalOwnedRF3(t *testing.
 			}
 		})
 	}
-	for name, mutate := range map[string]func(*sqldriver.ReplicatedShardStoreIdentity){
-		"distribution": func(b *sqldriver.ReplicatedShardStoreIdentity) { b.Binding.Distribution = "data" },
-		"shard":        func(b *sqldriver.ReplicatedShardStoreIdentity) { b.Binding.Shard = "other" },
-		"table":        func(b *sqldriver.ReplicatedShardStoreIdentity) { b.UserTable = "orders" },
+	for name, mutate := range map[string]func(*clusterdriver.ReplicatedShardStoreIdentity){
+		"distribution": func(b *clusterdriver.ReplicatedShardStoreIdentity) { b.Binding.Distribution = "data" },
+		"shard":        func(b *clusterdriver.ReplicatedShardStoreIdentity) { b.Binding.Shard = "other" },
+		"table":        func(b *clusterdriver.ReplicatedShardStoreIdentity) { b.UserTable = "orders" },
 	} {
 		t.Run("noncatalog/"+name, func(t *testing.T) {
 			candidate := base
@@ -602,12 +602,12 @@ func TestLoadRF3WALKeyExactBoundAndCallerClearing(t *testing.T) {
 }
 
 func TestRF3DerivedGroupWALAndCommandIdentities(t *testing.T) {
-	binding := sqldriver.ReplicatedShardStoreBinding{
+	binding := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 3, Distribution: "orders", Shard: "0000-ffff",
 		AllocationGeneration: 4, ShardIncarnation: [16]byte{5}, GroupID: [16]byte{6},
 		MemberID: 2, StoreID: [16]byte{7},
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 8, ProtectionEpoch: 9, OwnershipEpoch: 10,
 			SchemaGeneration: 11, RoutingVersion: 12, RouteGeneration: 13,
 		},

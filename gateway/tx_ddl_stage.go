@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -354,7 +355,7 @@ func (d sessionDDL) stageAlterTable(
 				return driver.Result{}, fmt.Errorf("%w: cannot drop indexed column %q of table %q", driver.ErrDependentObjects, colName, table)
 			}
 		}
-		if genCol := driver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
+		if genCol := clusterdriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
 			return driver.Result{}, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", driver.ErrDependentObjects, colName, table, genCol)
 		}
 		ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -64,7 +65,7 @@ func (d *Database) OpenReplicatedChildStage(
 	expected = ownedReplicatedShardStoreIdentity(expected)
 	applyOptions.Placement = ownedReplicatedPlacementProfile(applyOptions.Placement)
 	if d == nil || d.connector == nil {
-		return nil, ErrDatabaseClosed
+		return nil, sqldriver.ErrDatabaseClosed
 	}
 	claim := &ReplicatedChildStage{base: expected, options: applyOptions}
 	adapter := &childStageOpenHostAdapter{

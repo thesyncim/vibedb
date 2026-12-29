@@ -88,9 +88,9 @@ func (a *ReplicatedApply) SetCheckpointCertificateSyncForTesting(sync func(*os.F
 		return
 	}
 	core := a.database
-	core.mu.RLock()
-	group := core.checkpointGroup
-	core.mu.RUnlock()
+	core.RLock()
+	group := core.CheckpointGroup()
+	core.RUnlock()
 	group.SetCertificateSyncForTesting(sync)
 }
 
@@ -103,6 +103,7 @@ func (a *ReplicatedApply) ValidateWALBasePreparation(preparation *WALBasePrepara
 
 var errWALBaseCaptureMoved = replapply.ErrCaptureMoved
 
+// TODO(seam): attach captureGenerationLocked to driver.DriverHost/DriverStoreOps or S2/S3 host helper
 func (d *database) captureGenerationLocked() uint64 {
 	capture := d.getReplicatedCaptureTable()
 	if capture == nil {
@@ -147,12 +148,12 @@ func (a *ReplicatedApply) awaitWALBaseSettledLocked(ctx context.Context) error {
 			a.walBaseSettled = make(chan struct{})
 		}
 		settled := a.walBaseSettled
-		a.database.mu.Unlock()
+		a.database.Unlock()
 		select {
 		case <-settled:
 		case <-ctx.Done():
 		}
-		a.database.mu.Lock()
+		a.database.Lock()
 		if err := ctx.Err(); err != nil {
 			return err
 		}

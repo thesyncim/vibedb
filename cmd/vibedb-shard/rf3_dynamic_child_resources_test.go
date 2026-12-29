@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -82,7 +82,7 @@ func testRF3MovedChildResources(t *testing.T) (*rf3DynamicChildResources, splitc
 		for relation := range storages {
 			storages[relation] = strings.Repeat(strconv.Itoa(index+1), 62) + strconv.Itoa(relation+10)
 		}
-		replica.SQL, err = sqldriver.NewReplicatedChildShardStoreBundleIdentity(sqldriver.ShardStoreIdentity{
+		replica.SQL, err = clusterdriver.NewReplicatedChildShardStoreBundleIdentity(clusterdriver.ShardStoreIdentity{
 			Distribution: distribution.DistributionName(replica.WAL.Distribution), Shard: distribution.ShardID(replica.WAL.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(replica.WAL.AllocationGeneration), LogID: [16]byte{byte(70 + index)},
 		}, binding, f.bases[0], storages)
@@ -91,7 +91,7 @@ func testRF3MovedChildResources(t *testing.T) (*rf3DynamicChildResources, splitc
 		}
 		options := f.applyOptions
 		options.Placement.Range = fixture.preparation.Descriptor().Range
-		replica.Apply, err = sqldriver.NewReplicatedChildApplyIdentity(replica.SQL, strings.Repeat(strconv.Itoa(index+4), 64), strings.Repeat(strconv.Itoa(index+7), 64), options)
+		replica.Apply, err = clusterdriver.NewReplicatedChildApplyIdentity(replica.SQL, strings.Repeat(strconv.Itoa(index+4), 64), strings.Repeat(strconv.Itoa(index+7), 64), options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func testRF3MovedChildResources(t *testing.T) (*rf3DynamicChildResources, splitc
 			Endpoint: replica.PeerAddress, State: rafttransport.PeerEnrolled}
 	}
 	target.WAL, target.SQL = target.Replicas[0].WAL, target.Replicas[0].SQL.Clone()
-	target.RelationManifestDigest, err = sqldriver.ReplicatedRelationManifestDigest(target.SQL)
+	target.RelationManifestDigest, err = clusterdriver.ReplicatedRelationManifestDigest(target.SQL)
 	if err != nil {
 		t.Fatal(err)
 	}

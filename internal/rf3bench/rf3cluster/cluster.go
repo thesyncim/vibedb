@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -122,15 +123,15 @@ type tableSpec struct {
 
 type nodeShardMeta struct {
 	sqlPath       string
-	base          sqldriver.ReplicatedShardStoreIdentity
-	applyIdentity sqldriver.ReplicatedApplyIdentity
-	authority     sqldriver.ReplicatedAuthorityProfile
-	applyOpts     sqldriver.ReplicatedApplyOptions
+	base          clusterdriver.ReplicatedShardStoreIdentity
+	applyIdentity clusterdriver.ReplicatedApplyIdentity
+	authority     clusterdriver.ReplicatedAuthorityProfile
+	applyOpts     clusterdriver.ReplicatedApplyOptions
 	descriptor    raftstore.GroupDescriptor
 	identity      raftmember.RuntimeIdentity
 	commandFence  raftservice.CommandFence
 	db            *sqldriver.Database
-	apply         *sqldriver.ReplicatedApply
+	apply         *clusterdriver.ReplicatedApply
 }
 
 type rangeInfo struct {

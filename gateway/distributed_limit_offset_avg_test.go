@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	queryplanner "github.com/thesyncim/vibedb-ext/planner"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
@@ -182,9 +183,9 @@ func newThreeShardParityEnv(t testing.TB, rows []parityRow, stats []TableStatist
 			Epoch:                1,
 			RoutingVersion:       version,
 		}
-		db, err := sqldriver.InitializeShardStore(
+		db, err := clusterdriver.InitializeShardStore(
 			filepath.Join(t.TempDir(), addrs[i]+".vdb"),
-			sqldriver.ShardStoreBinding{
+			clusterdriver.ShardStoreBinding{
 				Distribution:         own.Distribution,
 				Shard:                own.Shard,
 				AllocationGeneration: own.AllocationGeneration,

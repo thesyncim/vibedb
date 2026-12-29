@@ -4,9 +4,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
 
@@ -19,7 +19,7 @@ func TestChildReplicaObservationsBindIndependentStoresAndLifecycle(t *testing.T)
 	for index, replica := range target.Replicas {
 		results[index].cut = ChildPlanObservation{RequestDigest: request.RequestDigest, Runtime: &ChildObservation{
 			Child: target.Child, Phase: ChildPhaseActivated, ApplyIdentity: replica.Apply,
-			ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{Binding: replica.SQL.Binding,
+			ApplyProfile: clusterdriver.ReplicatedApplyCapacityProfile{Binding: replica.SQL.Binding,
 				Initialized: true, RelationManifestDigest: target.RelationManifestDigest,
 				MaxSessions: replica.Apply.MaxSessions, RetryWindow: replica.Apply.RetryWindow},
 		}}

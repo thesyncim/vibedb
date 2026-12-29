@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -211,7 +212,7 @@ func (c *shardConn) lookupTarget(id distributedtxn.ID) *ShardResponse {
 		validReleased := status.TargetState == distributedtxn.TargetReleased &&
 			status.Revision == revision+1
 		if !validApplied && !validReleased {
-			return transactionError(sqldriver.ErrDistributedTransactionConflict)
+			return transactionError(clusterdriver.ErrDistributedTransactionConflict)
 		}
 		resp := transactionStatusResponse(status)
 		resp.RowsAffected = rowsAffected
@@ -366,7 +367,7 @@ func (c *shardConn) applyTarget(req *ShardRequest) *ShardResponse {
 		return transactionError(err)
 	} else if found {
 		if revision != tx.Revision+1 {
-			return transactionError(sqldriver.ErrDistributedTransactionConflict)
+			return transactionError(clusterdriver.ErrDistributedTransactionConflict)
 		}
 		_, _ = c.server.journal.TransitionTarget(
 			tx.ID, tx.Revision, distributedtxn.TargetApplied,
@@ -606,7 +607,7 @@ func transactionError(err error) *ShardResponse {
 		errors.Is(err, distributedtxn.ErrJournalBusy) ||
 		errors.Is(err, distributedtxn.ErrInvalidState) ||
 		errors.Is(err, sqldriver.ErrTransactionConflict) ||
-		errors.Is(err, sqldriver.ErrDistributedTransactionConflict) {
+		errors.Is(err, clusterdriver.ErrDistributedTransactionConflict) {
 		return NewErrorResponse(ErrorTransactionConflict, err.Error())
 	}
 	return NewErrorResponse(ErrorMalformedRequest, err.Error())

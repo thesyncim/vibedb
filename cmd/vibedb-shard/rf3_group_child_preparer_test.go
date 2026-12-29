@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing.T) {
@@ -38,12 +38,12 @@ func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing
 		}
 		target := splitcontroller.ChildReplicaTarget{
 			RuntimeRoot: paths.Root, SQLPath: paths.Database, WALPath: paths.WAL,
-			SQL: sqldriver.ReplicatedShardStoreIdentity{
+			SQL: clusterdriver.ReplicatedShardStoreIdentity{
 				UserTable: group.ChildRegistry.Table,
-				Binding:   sqldriver.ReplicatedShardStoreBinding{Distribution: group.Route.Distribution},
+				Binding:   clusterdriver.ReplicatedShardStoreBinding{Distribution: group.Route.Distribution},
 			},
-			Apply: sqldriver.ReplicatedApplyIdentity{
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: group.ChildRegistry.Apply.ShardKeys},
+			Apply: clusterdriver.ReplicatedApplyIdentity{
+				Placement: clusterdriver.ReplicatedPlacementProfile{ShardKeys: group.ChildRegistry.Apply.ShardKeys},
 			},
 		}
 		selected, registry, ok := rf3SplitChildRegistryForTarget(manifest, operation, 1, target)

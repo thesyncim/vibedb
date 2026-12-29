@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -14,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // rf3DynamicDonorServices uses the same live schema inventory as preparation
@@ -46,7 +46,7 @@ type rf3DynamicDonorGroup struct {
 }
 
 func (installer *rf3DynamicLearnerInstaller) registerDonorServices(identity raftmember.RuntimeIdentity,
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 ) (func() error, error) {
 	runtime := installer.factory.runtime
 	if runtime.schemas == nil && runtime.donors == nil {

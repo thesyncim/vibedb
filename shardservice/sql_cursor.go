@@ -14,11 +14,12 @@ import (
 	"golang.org/x/sys/cpu"
 
 	ext "github.com/thesyncim/vibedb-ext"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
@@ -58,7 +59,7 @@ type sqlCursor struct {
 	sql       string
 
 	cut      raftservice.LinearizableDataReadCut
-	session  *sqldriver.ReplicatedReadSession
+	session  *clusterdriver.ReplicatedReadSession
 	prepared *sqldriver.Prepared
 	pages    sqldriver.ReplicatedPages
 	pending  query.Cursor
@@ -625,7 +626,7 @@ func (c *sqlCursor) release() {
 }
 
 type sqlCursorSource interface {
-	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 }
 
 // openSQLCursor prepares a cursor over its already pinned cut and serves

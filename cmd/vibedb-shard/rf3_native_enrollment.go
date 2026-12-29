@@ -1,17 +1,17 @@
 package main
 
 import (
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Native predicates retain the source-certified initial binding, not the
 // latest schema binding, so a recovered target must still prove the original
 // ownership handoff. Published maps are immutable on the concurrent read path.
 func (authority *rf3NativeAuthorities) registerEnrolled(identity raftmember.RuntimeIdentity,
-	spec nodecontrol.PreparationSpec, base sqldriver.ReplicatedShardStoreIdentity,
+	spec nodecontrol.PreparationSpec, base clusterdriver.ReplicatedShardStoreIdentity,
 ) error {
 	if authority == nil || authority.registry == nil || spec.Group != identity.Group ||
 		groupFromBinding(base.Binding) != identity.Group || base.Binding.MemberID != identity.MemberID ||

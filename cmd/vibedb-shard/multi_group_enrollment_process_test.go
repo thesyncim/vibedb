@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -151,9 +152,9 @@ func TestServeRF3ProcessRoutesTwoEnrolledGroups(t *testing.T) {
 	walOptions := raftstore.Options{MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes}
 	authority := rf3CommandAuthority()
-	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
+	apply := clusterdriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
 	identity1, identity2 := rf3EnrolledGroupIdentities()
@@ -265,13 +266,13 @@ func TestServeRF3ProcessRoutesTwoEnrolledGroups(t *testing.T) {
 		// constructor may substitute a profile or initialize a Raft checkpoint.
 		wrongApply := exactApply
 		wrongApply.MaxSessions++
-		if database, err := sqldriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, wrongApply); !errors.Is(err, sqldriver.ErrReplicatedApplyMismatch) {
+		if database, err := clusterdriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, wrongApply); !errors.Is(err, sqldriver.ErrReplicatedApplyMismatch) {
 			if database != nil {
 				_ = database.Close()
 			}
 			t.Fatalf("cold target accepted foreign apply identity: %v", err)
 		}
-		database, err := sqldriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, exactApply)
+		database, err := clusterdriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, exactApply)
 		if err != nil {
 			t.Fatalf("cold target exact apply reopen: %v", err)
 		}
@@ -536,9 +537,9 @@ func TestCombineRF3ProcessGroupsPreflightWithNestedMemberRoster(t *testing.T) {
 		WAL: raftstore.Options{MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 			MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes},
 		Bootstrap: rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}),
-		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
+		Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+			Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 				ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}},
 		Listeners: rf3testfixture.ProcessListeners{Peer: "127.0.0.1:21001", Native: "127.0.0.1:22001",

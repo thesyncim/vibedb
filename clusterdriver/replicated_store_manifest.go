@@ -6,6 +6,7 @@ import (
 	"hash"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
@@ -64,13 +65,13 @@ func (t *table) replicatedCollectionIndexFamiliesMatch() bool {
 		toRSIndexViews(t.meta.Indexes),
 		t.collection.HasIndexes(),
 		t.collection.HasTinIndexes(),
-		indexMethodTin,
+		sqldriver.IndexMethodTin,
 	)
 }
 
 func (t *table) replicatedSchemaMatches() bool {
 	return (t.schema == nil) == (t.meta.Schema == nil) &&
-		schemaMetaFrom(t.schema).replicatedDigest() == t.meta.Schema.replicatedDigest()
+		sqldriver.SchemaMetaFrom(t.schema).replicatedDigest() == t.meta.Schema.replicatedDigest()
 }
 
 func (meta *schemaMeta) replicatedDigest() [sha256.Size]byte {

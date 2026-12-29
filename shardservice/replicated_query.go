@@ -6,11 +6,12 @@ import (
 	"runtime/trace"
 	"time"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -129,7 +130,7 @@ type replicatedSQLReadOwner interface {
 type ReplicatedFollowerDataCut struct {
 	State  raftservice.ServingState
 	Source interface {
-		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 	}
 	Data  *replicatedstate.DataReadCut
 	Close func() error
@@ -160,21 +161,21 @@ type replicatedSQLPointReadSource interface {
 		[]byte,
 		[][]byte,
 		query.ExecOptions,
-	) (*sqldriver.ReplicatedReadSession, error)
+	) (*clusterdriver.ReplicatedReadSession, error)
 }
 
 type replicatedSQLDataReadReuseSource interface {
 	AcquireReplicatedDataRead(
 		context.Context, *replicatedstate.DataReadCut, string,
 		[]sqldriver.ParamType, bool, query.ExecOptions,
-	) (*sqldriver.ReplicatedReadLease, error)
+	) (*clusterdriver.ReplicatedReadLease, error)
 }
 
 type replicatedSQLPointReadReuseSource interface {
 	AcquireReplicatedPointRead(
 		context.Context, replication.RelationID, []byte, bool, []byte, [][]byte,
 		string, []sqldriver.ParamType, bool, query.ExecOptions,
-	) (*sqldriver.ReplicatedReadLease, error)
+	) (*clusterdriver.ReplicatedReadLease, error)
 }
 
 // sqlPointReadEligible is deliberately narrower than the wire's
@@ -460,7 +461,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
 	}
 	var (
 		source interface {
-			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 		}
 		asOfSource  replicatedSQLAsOfReadSource
 		asOfCut     *replicatedstate.AsOfReadCut
@@ -510,7 +511,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
 		} else {
 			var sourceOK bool
 			source, sourceOK = cut.Source().(interface {
-				NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+				NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 			})
 			if !sourceOK {
 				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false

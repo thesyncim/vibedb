@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -247,9 +248,9 @@ type ownerRequest struct {
 	pointReadSlot         *pointReadViewSlot
 	registryChange        func(func(func()) error) error
 	database              *sqldriver.Database
-	apply                 *sqldriver.ReplicatedApply
-	schemaSQL             sqldriver.ReplicatedShardStoreIdentity
-	schemaApply           sqldriver.ReplicatedApplyIdentity
+	apply                 *clusterdriver.ReplicatedApply
+	schemaSQL             clusterdriver.ReplicatedShardStoreIdentity
+	schemaApply           clusterdriver.ReplicatedApplyIdentity
 }
 
 type ownerReply struct {
@@ -582,8 +583,8 @@ type ownerHost interface {
 	FenceCommittedSchemaGeneration(raftmember.GroupKey) error
 	ObserveSchemaTransition(raftmember.GroupKey, []byte) (uint64, bool, error)
 	InstallSQLGeneration(
-		raftmember.GroupKey, *sqldriver.Database, *sqldriver.ReplicatedApply,
-		sqldriver.ReplicatedShardStoreIdentity, sqldriver.ReplicatedApplyIdentity,
+		raftmember.GroupKey, *sqldriver.Database, *clusterdriver.ReplicatedApply,
+		clusterdriver.ReplicatedShardStoreIdentity, clusterdriver.ReplicatedApplyIdentity,
 	) error
 	RunOne() (multiraft.Progress, bool, error)
 	PopOutbound() (raftmember.OutboundMessage, bool)

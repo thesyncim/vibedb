@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -12,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/splitartifact"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func testRCUCoords() (raftmember.GroupKey, ShardActionTarget, raftservice.CommandFence) {
@@ -27,7 +27,7 @@ func testRCUCoords() (raftmember.GroupKey, ShardActionTarget, raftservice.Comman
 	}
 	target := ShardActionTarget{
 		Group: group, Member: 1, Allocation: 1,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 			OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 		},

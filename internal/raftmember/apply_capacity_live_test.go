@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -157,7 +158,7 @@ func TestValidateImmutableBaseApplyCapacityRejectsCrossBindingClaims(t *testing.
 
 	for name, test := range map[string]struct {
 		wal   *raftstore.Store
-		claim *sqldriver.ReplicatedApply
+		claim *clusterdriver.ReplicatedApply
 	}{
 		"first WAL with second claim": {wal: firstWAL, claim: secondClaim},
 		"second WAL with first claim": {wal: secondWAL, claim: firstClaim},

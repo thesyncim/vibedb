@@ -20,9 +20,9 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -34,8 +34,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -467,12 +468,12 @@ type liveRF3AlterReplica struct {
 	identity       raftstore.Identity
 	wal            *raftstore.Store
 	db             *sqldriver.Database
-	genesisBase    sqldriver.ReplicatedShardStoreIdentity
-	genesisApplyID sqldriver.ReplicatedApplyIdentity
-	base           sqldriver.ReplicatedShardStoreIdentity
-	applyID        sqldriver.ReplicatedApplyIdentity
-	apply          *sqldriver.ReplicatedApply
-	applyOpts      sqldriver.ReplicatedApplyOptions
+	genesisBase    clusterdriver.ReplicatedShardStoreIdentity
+	genesisApplyID clusterdriver.ReplicatedApplyIdentity
+	base           clusterdriver.ReplicatedShardStoreIdentity
+	applyID        clusterdriver.ReplicatedApplyIdentity
+	apply          *clusterdriver.ReplicatedApply
+	applyOpts      clusterdriver.ReplicatedApplyOptions
 	owner          *raftservice.Owner
 	peer           *raftservice.AuthenticatedPeerRuntime
 	server         *shardservice.ReplicatedServer
@@ -507,8 +508,8 @@ func startLiveRF3AlterShardGroup(
 	nodeBase, groupSalt byte,
 	existingDirs *[3]string,
 	existingIdentities *[3]raftstore.Identity,
-	existingBases *[3]sqldriver.ReplicatedShardStoreIdentity,
-	existingApplyIDs *[3]sqldriver.ReplicatedApplyIdentity,
+	existingBases *[3]clusterdriver.ReplicatedShardStoreIdentity,
+	existingApplyIDs *[3]clusterdriver.ReplicatedApplyIdentity,
 ) *liveRF3AlterShardGroup {
 	t.Helper()
 	g := &liveRF3AlterShardGroup{
@@ -523,7 +524,7 @@ func startLiveRF3AlterShardGroup(
 		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
@@ -531,11 +532,11 @@ func startLiveRF3AlterShardGroup(
 	for i := range walKey.Material {
 		walKey.Material[i] = byte(i + 1)
 	}
-	applyOpts := sqldriver.ReplicatedApplyOptions{
+	applyOpts := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 64 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -578,7 +579,7 @@ func startLiveRF3AlterShardGroup(
 			if err != nil {
 				t.Fatalf("reopen WAL %s/%d: %v", shard, memberID, err)
 			}
-			base, applyID, found, linErr := sqldriver.RetainedReplicatedSchemaLineageIdentity(
+			base, applyID, found, linErr := clusterdriver.RetainedReplicatedSchemaLineageIdentity(
 				rep.vdbPath, existingBases[member], existingApplyIDs[member],
 			)
 			if linErr != nil {
@@ -590,17 +591,17 @@ func startLiveRF3AlterShardGroup(
 			}
 			rep.genesisBase, rep.genesisApplyID = existingBases[member], existingApplyIDs[member]
 			rep.base, rep.applyID = base, applyID
-			var openOpts []sqldriver.ReplicatedOpenOptions
-			if tr, trFound, trErr := sqldriver.ObservePersistedReplicatedSchemaTransition(rep.vdbPath); trErr == nil && trFound {
-				if _, idx, idxErr := sqldriver.ObservePersistedReplicatedSchemaCut(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
+			var openOpts []clusterdriver.ReplicatedOpenOptions
+			if tr, trFound, trErr := clusterdriver.ObservePersistedReplicatedSchemaTransition(rep.vdbPath); trErr == nil && trFound {
+				if _, idx, idxErr := clusterdriver.ObservePersistedReplicatedSchemaCut(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
 					if entries, entErr := rep.wal.Entries(idx, idx+1, 64<<20); entErr == nil && len(entries) == 1 && len(entries[0].Data) > 0 {
 						if _, cmdBytes, splitErr := raftmodel.SplitEntryData(entries[0].GetData()); splitErr == nil && len(cmdBytes) > 0 {
-							openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(cmdBytes)}}
+							openOpts = []clusterdriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(cmdBytes)}}
 						}
 					}
 				}
 			}
-			rep.db, err = sqldriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, base, applyID, openOpts...)
+			rep.db, err = clusterdriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, base, applyID, openOpts...)
 			if err != nil {
 				_ = rep.wal.Close()
 				t.Fatalf("OpenReplicatedShardStoreWithApply(%s/%d): %v", shard, memberID, err)
@@ -641,8 +642,8 @@ func startLiveRF3AlterShardGroup(
 			if err != nil {
 				t.Fatal(err)
 			}
-			rep.db, err = sqldriver.InitializeShardStore(
-				rep.vdbPath, sqldriver.ShardStoreBinding{
+			rep.db, err = clusterdriver.InitializeShardStore(
+				rep.vdbPath, clusterdriver.ShardStoreBinding{
 					Distribution:         distName,
 					Shard:                shard,
 					AllocationGeneration: distribution.ShardAllocationGeneration(allocGen),
@@ -984,7 +985,7 @@ func startLiveRF3AlterShardGroup(
 		t.Fatalf("shard %s did not elect RF3 leader within timeout", shard)
 	}
 
-	logicalDigest, err := sqldriver.ReplicatedRelationManifestDigest(g.replicas[0].base)
+	logicalDigest, err := clusterdriver.ReplicatedRelationManifestDigest(g.replicas[0].base)
 	if err != nil {
 		t.Fatalf("ReplicatedRelationManifestDigest(%s): %v", shard, err)
 	}
@@ -1275,11 +1276,11 @@ func (c *liveRF3AlterCluster) restartFromDisk() {
 		c.t.Fatalf("SaveSnapshot before restart: %v", err)
 	}
 
-	captureGroup := func(g *liveRF3AlterShardGroup) ([3]string, [3]raftstore.Identity, [3]sqldriver.ReplicatedShardStoreIdentity, [3]sqldriver.ReplicatedApplyIdentity) {
+	captureGroup := func(g *liveRF3AlterShardGroup) ([3]string, [3]raftstore.Identity, [3]clusterdriver.ReplicatedShardStoreIdentity, [3]clusterdriver.ReplicatedApplyIdentity) {
 		var dirs [3]string
 		var ids [3]raftstore.Identity
-		var bases [3]sqldriver.ReplicatedShardStoreIdentity
-		var applyIDs [3]sqldriver.ReplicatedApplyIdentity
+		var bases [3]clusterdriver.ReplicatedShardStoreIdentity
+		var applyIDs [3]clusterdriver.ReplicatedApplyIdentity
 		for m := 0; m < 3; m++ {
 			dirs[m] = g.replicas[m].dir
 			ids[m] = g.replicas[m].identity
@@ -1380,7 +1381,7 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 	type shardActivation struct {
 		group   *liveRF3AlterShardGroup
 		applied uint64
-		targets [3]sqldriver.ReplicatedSchemaDDLTarget
+		targets [3]clusterdriver.ReplicatedSchemaDDLTarget
 	}
 	activations := make([]shardActivation, 0, len(groups))
 	builds := make([]SchemaDDLReplicaBuild, 0, len(groups)*ServingReplicaCount)
@@ -1493,8 +1494,8 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 	for _, act := range activations {
 		g := act.group
 		desc := descByShard[g.shard]
-		var verified [3]*sqldriver.VerifiedReplicatedSchemaTarget
-		var proofs [3]sqldriver.ReplicatedSchemaTargetProof
+		var verified [3]*clusterdriver.VerifiedReplicatedSchemaTarget
+		var proofs [3]clusterdriver.ReplicatedSchemaTargetProof
 		for m := 0; m < 3; m++ {
 			rep := g.replicas[m]
 			v, preErr := rep.apply.PreflightReplicatedSchemaTarget(ctx, act.targets[m].Catalog, act.applied)
@@ -1532,7 +1533,7 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 		if casErr != nil {
 			return fmt.Errorf("cas %s/%d: %w", g.shard, leaderRep.memberID, casErr)
 		}
-		committedCmd, appErr := leaderRep.apply.AppendReplicatedSchemaTransition(nil, proofs[leaderIdx], sqldriver.ReplicatedSchemaTransitionAuthority{
+		committedCmd, appErr := leaderRep.apply.AppendReplicatedSchemaTransition(nil, proofs[leaderIdx], clusterdriver.ReplicatedSchemaTransitionAuthority{
 			RequestDigest:        op,
 			AuthorizationDigest:  authDigest,
 			CatalogCASDigest:     cas,
@@ -1613,7 +1614,7 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				committedIndex := rep.apply.Applied()
 				aliasCmd, aliasErr := rep.apply.AppendReplicatedSchemaTransitionAlias(
 					nil, proofs[m],
-					sqldriver.ReplicatedSchemaTransitionAuthority{
+					clusterdriver.ReplicatedSchemaTransitionAuthority{
 						RequestDigest:        op,
 						AuthorizationDigest:  authDigest,
 						CoordinationSequence: coordSeq,
@@ -1647,15 +1648,15 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			targetBase, targetApply, ok, actErr := sqldriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
+			targetBase, targetApply, ok, actErr := clusterdriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
 			if actErr != nil || !ok {
 				return fmt.Errorf("PublishedReplicatedSchemaActivationIdentity %s/%d: ok=%t err=%v", g.shard, rep.memberID, ok, actErr)
 			}
-			var openOpts []sqldriver.ReplicatedOpenOptions
+			var openOpts []clusterdriver.ReplicatedOpenOptions
 			if m != leaderIdx {
-				openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(committedCmd)}}
+				openOpts = []clusterdriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(committedCmd)}}
 			}
-			nextDB, openErr := sqldriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
+			nextDB, openErr := clusterdriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
 			if openErr != nil {
 				return fmt.Errorf("OpenReplicatedShardStoreWithApply %s/%d: %w", g.shard, rep.memberID, openErr)
 			}
@@ -1674,7 +1675,7 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				_ = nextDB.Close()
 				return fmt.Errorf("InstallSchemaGeneration %s/%d: %w", g.shard, rep.memberID, instErr)
 			}
-			if _, dErr := sqldriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, localCmd); dErr != nil {
+			if _, dErr := clusterdriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, localCmd); dErr != nil {
 				return fmt.Errorf("DrainPublishedReplicatedSchemaSource %s/%d: %w", g.shard, rep.memberID, dErr)
 			}
 			for {

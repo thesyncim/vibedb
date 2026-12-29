@@ -7,14 +7,51 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// ShardStoreOpenMode identifies the catalog/store open policy used by OpenWithPolicy.
+type ShardStoreOpenMode = shardStoreOpenMode
+
+// Exported ShardStoreOpenMode constants matching sql/driver open policies.
+const (
+	ShardStoreOpenGeneric                    ShardStoreOpenMode = shardStoreOpenGeneric
+	ShardStoreOpenInitialize                 ShardStoreOpenMode = shardStoreOpenInitialize
+	ShardStoreOpenExisting                   ShardStoreOpenMode = shardStoreOpenExisting
+	ShardStoreOpenReplicatedExisting         ShardStoreOpenMode = shardStoreOpenReplicatedExisting
+	ShardStoreOpenReplicatedSettlement       ShardStoreOpenMode = shardStoreOpenReplicatedSettlement
+	ShardStoreOpenReplicatedApplyExisting    ShardStoreOpenMode = shardStoreOpenReplicatedApplyExisting
+	ShardStoreOpenReplicatedApplySettlement  ShardStoreOpenMode = shardStoreOpenReplicatedApplySettlement
+	ShardStoreOpenReplicatedChildStageResume ShardStoreOpenMode = shardStoreOpenReplicatedChildStageResume
+	ShardStoreOpenReplicatedSchemaTransition ShardStoreOpenMode = shardStoreOpenReplicatedSchemaTransition
+	ShardStoreOpenReplicatedSnapshotTarget   ShardStoreOpenMode = shardStoreOpenReplicatedSnapshotTarget
+)
+
 // ShardStoreOpenPolicy exports shardStoreOpenPolicy so clusterdriver store and
 // stage workflows can open databases with explicit shard-store open policies.
 type ShardStoreOpenPolicy = shardStoreOpenPolicy
+
+// LayoutToken is an opaque comparable snapshot of a database's catalog layout epoch.
+type LayoutToken = catalogLayoutIdentity
+
+// Exported core aliases used by clusterdriver staging/lifecycle code.
+type (
+	DatabaseCore           = database
+	ConnectorCore          = dbConnector
+	TableCore              = table
+	RetiredTable           = retiredTable
+	TxCore                 = tx
+	TxTableCore            = txTable
+	TxMutation             = txMutation
+	StagedTxMutation       = stagedTxMutation
+	TransactionTableLayout = transactionTableLayout
+	Uint64Map[V any]       = uint64Map[V]
+)
 
 // DriverStoreOps exposes the narrow database storage lifecycle methods needed
 // by clusterdriver replicated store, child stage, snapshot, and restore paths.
 type DriverStoreOps interface {
 	DriverHost
+	Core() *database
+	LayoutToken() LayoutToken
+	SetCheckpointGroup(group *durable.CheckpointGroup)
 	NewStorageIdentityLocked() (string, error)
 	CheckRetirementCapacityLocked(add int) error
 	BuildReplacementStorageLocked(ctx context.Context, name string, old, candidate *table, copyDocuments bool) error
@@ -22,6 +59,26 @@ type DriverStoreOps interface {
 	DiscardUnpublishedStorageLocked(collection *durable.Table, file *os.File, paths ...string) error
 	PublishTableStorageLocked(tmpPath, path string, file *os.File, collection *durable.Table, options durable.Options) (*os.File, *durable.Table, error)
 	LookupTableHost(name string) (TableHost, bool)
+	ReplicatedApplyFile() *os.File
+	SetReplicatedApplyFile(f *os.File)
+	ReplicatedApplyTable() *durable.Table
+	SetReplicatedApplyTable(t *durable.Table)
+	ReplicatedCaptureFile() *os.File
+	SetReplicatedCaptureFile(f *os.File)
+	ReplicatedCaptureTable() *durable.Table
+	SetReplicatedCaptureTable(t *durable.Table)
+	DistributedTxnFile() *os.File
+	SetDistributedTxnFile(f *os.File)
+	DistributedTxnTable() *durable.Table
+	SetDistributedTxnTable(t *durable.Table)
+	SchemaSourceRecovery() any
+	SetSchemaSourceRecovery(v any)
+	ReplicatedSeedPending() bool
+	SetReplicatedSeedPending(v bool)
+	ReplicatedSeedRecovery() bool
+	SetReplicatedSeedRecovery(v bool)
+	ReplicatedSnapshotRecovery() bool
+	SetReplicatedSnapshotRecovery(v bool)
 }
 
 // AsDriverStoreOps returns the DriverStoreOps view of host when backed by *database.
@@ -37,6 +94,21 @@ type driverStoreOps struct {
 	databaseHost
 }
 
+func (h driverStoreOps) Core() *database { return h.d }
+func (h driverStoreOps) LayoutToken() LayoutToken {
+	if h.d == nil {
+		return LayoutToken{}
+	}
+	if epoch := h.d.layoutEpoch.Load(); epoch != nil && epoch.identity != nil {
+		return *epoch.identity
+	}
+	return LayoutToken{}
+}
+func (h driverStoreOps) SetCheckpointGroup(group *durable.CheckpointGroup) {
+	if h.d != nil {
+		h.d.checkpointGroup = group
+	}
+}
 func (h driverStoreOps) NewStorageIdentityLocked() (string, error) {
 	return h.d.newStorageIdentityLocked()
 }
@@ -61,6 +133,119 @@ func (h driverStoreOps) LookupTableHost(name string) (TableHost, bool) {
 		return nil, false
 	}
 	return AsTableHost(t), true
+}
+func (h driverStoreOps) ReplicatedApplyFile() *os.File     { return h.d.getReplicatedApplyFile() }
+func (h driverStoreOps) SetReplicatedApplyFile(f *os.File) { h.d.setReplicatedApplyFile(f) }
+func (h driverStoreOps) ReplicatedApplyTable() *durable.Table {
+	return h.d.getReplicatedApplyTable()
+}
+func (h driverStoreOps) SetReplicatedApplyTable(t *durable.Table) {
+	h.d.setReplicatedApplyTable(t)
+}
+func (h driverStoreOps) ReplicatedCaptureFile() *os.File     { return h.d.getReplicatedCaptureFile() }
+func (h driverStoreOps) SetReplicatedCaptureFile(f *os.File) { h.d.setReplicatedCaptureFile(f) }
+func (h driverStoreOps) ReplicatedCaptureTable() *durable.Table {
+	return h.d.getReplicatedCaptureTable()
+}
+func (h driverStoreOps) SetReplicatedCaptureTable(t *durable.Table) {
+	h.d.setReplicatedCaptureTable(t)
+}
+func (h driverStoreOps) DistributedTxnFile() *os.File     { return h.d.getDistributedTxnFile() }
+func (h driverStoreOps) SetDistributedTxnFile(f *os.File) { h.d.setDistributedTxnFile(f) }
+func (h driverStoreOps) DistributedTxnTable() *durable.Table {
+	return h.d.getDistributedTxnTable()
+}
+func (h driverStoreOps) SetDistributedTxnTable(t *durable.Table) {
+	h.d.setDistributedTxnTable(t)
+}
+func (h driverStoreOps) SchemaSourceRecovery() any       { return h.d.getSchemaSourceRecovery() }
+func (h driverStoreOps) SetSchemaSourceRecovery(v any)   { h.d.setSchemaSourceRecovery(v) }
+func (h driverStoreOps) ReplicatedSeedPending() bool     { return h.d.isReplicatedSeedPending() }
+func (h driverStoreOps) SetReplicatedSeedPending(v bool) { h.d.setReplicatedSeedPending(v) }
+func (h driverStoreOps) ReplicatedSeedRecovery() bool    { return h.d.isReplicatedSeedRecovery() }
+func (h driverStoreOps) SetReplicatedSeedRecovery(v bool) {
+	h.d.setReplicatedSeedRecovery(v)
+}
+func (h driverStoreOps) ReplicatedSnapshotRecovery() bool {
+	return h.d.isReplicatedSnapshotRecovery()
+}
+func (h driverStoreOps) SetReplicatedSnapshotRecovery(v bool) {
+	h.d.setReplicatedSnapshotRecovery(v)
+}
+
+// OpenPolicy mirrors shardStoreOpenPolicy with exported fields so clusterdriver
+// can open databases under explicit shard-store policies without touching
+// unexported sql/driver fields.
+type OpenPolicy struct {
+	LocalOpenContext            context.Context
+	OpenOptions                 any
+	Mode                        ShardStoreOpenMode
+	Expected                    any
+	ExpectedIdentity            any
+	ExpectedReplicated          any
+	ExpectedReplicatedLogID     [16]byte
+	ExpectedReplicatedUserTable string
+	ExpectedReplicatedApply     any
+	ExpectedReplicatedOptions   any
+	PersistIdentity             func(DriverStoreOps) (bool, error)
+	SchemaTransition            []byte
+	SchemaMembershipSelected    bool
+	SchemaMembership            durable.CheckpointMembershipWitness
+	SchemaCheckpointAuthority   [32]byte
+	SchemaAuthorization         [32]byte
+	SchemaCatalogCAS            [32]byte
+	SchemaSourceRecovery        any
+}
+
+// ProtectedStoragePaths aliases protectedStoragePaths for clusterdriver staging.
+type ProtectedStoragePaths = protectedStoragePaths
+
+// CloneTableForReplacement creates a replacement *table copying runtime primary
+// key metadata from orig while replacing meta.
+func CloneTableForReplacement(orig *table, meta *tableMeta) *table {
+	if orig == nil {
+		return &table{meta: meta}
+	}
+	return &table{meta: meta, schema: orig.schema, primary: orig.primary, primaries: orig.primaries}
+}
+
+// OpenWithPolicySpec converts policy to shardStoreOpenPolicy and opens the database.
+func OpenWithPolicySpec(path string, syncDir func(string) error, policy OpenPolicy) (DriverStoreOps, error) {
+	p := shardStoreOpenPolicy{
+		localOpenContext:            policy.LocalOpenContext,
+		mode:                        policy.Mode,
+		expectedReplicatedLogID:     policy.ExpectedReplicatedLogID,
+		expectedReplicatedUserTable: policy.ExpectedReplicatedUserTable,
+		schemaTransition:            policy.SchemaTransition,
+		schemaMembershipSelected:    policy.SchemaMembershipSelected,
+		schemaMembership:            policy.SchemaMembership,
+		schemaCheckpointAuthority:   policy.SchemaCheckpointAuthority,
+		schemaAuthorization:         policy.SchemaAuthorization,
+		schemaCatalogCAS:            policy.SchemaCatalogCAS,
+	}
+	if v, ok := policy.OpenOptions.(ReplicatedOpenOptions); ok {
+		p.openOptions = v
+	}
+	if v, ok := policy.Expected.(ShardStoreBinding); ok {
+		p.expected = v
+	}
+	if v, ok := policy.ExpectedIdentity.(ShardStoreIdentity); ok {
+		p.expectedIdentity = v
+	}
+	if v, ok := policy.ExpectedReplicated.(ReplicatedShardStoreIdentity); ok {
+		p.expectedReplicated = v
+	}
+	if policy.PersistIdentity != nil {
+		fn := policy.PersistIdentity
+		p.persistIdentity = func(db *database) (bool, error) {
+			return fn(driverStoreOps{databaseHost: databaseHost{d: db}})
+		}
+	}
+	ops, err := OpenWithPolicy(path, syncDir, p)
+	if err == nil && policy.SchemaSourceRecovery != nil {
+		ops.SetSchemaSourceRecovery(policy.SchemaSourceRecovery)
+	}
+	return ops, err
 }
 
 // OpenWithPolicy opens a database with an explicit ShardStoreOpenPolicy and

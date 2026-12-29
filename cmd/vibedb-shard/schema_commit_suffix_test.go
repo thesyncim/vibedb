@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -45,7 +46,7 @@ func (o *scriptedSchemaOwner) commitAgain(raw []byte) {
 }
 
 // applyCopies applies the copies apply has not seen.
-func (o *scriptedSchemaOwner) applyCopies(apply *sqldriver.ReplicatedApply) {
+func (o *scriptedSchemaOwner) applyCopies(apply *clusterdriver.ReplicatedApply) {
 	o.t.Helper()
 	for _, entry := range o.copies {
 		if entry.Meta.Index <= apply.Applied() {
@@ -61,8 +62,8 @@ func (o *scriptedSchemaOwner) applyCopies(apply *sqldriver.ReplicatedApply) {
 }
 
 func (o *scriptedSchemaOwner) InstallSchemaGeneration(ctx context.Context, group raftmember.GroupKey,
-	db *sqldriver.Database, apply *sqldriver.ReplicatedApply,
-	base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity,
+	db *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	o.applyCopies(apply)
 	return o.dynamicSchemaOwner.InstallSchemaGeneration(ctx, group, db, apply, base, applyID)
@@ -102,7 +103,7 @@ func (o *scriptedSchemaOwner) commit(data []byte) {
 // store.
 func (o *scriptedSchemaOwner) checkpoint(f *rf3NodeRecoveryFixture) {
 	o.t.Helper()
-	preparation, err := o.apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{Workspace: make([]byte, 8<<20)})
+	preparation, err := o.apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{Workspace: make([]byte, 8<<20)})
 	if err != nil {
 		o.t.Fatal(err)
 	}

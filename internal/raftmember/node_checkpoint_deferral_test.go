@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -21,7 +21,7 @@ type nodeCheckpointFixture struct {
 	t           *testing.T
 	store       *raftstore.NodeStore
 	group       *raftstore.GroupView
-	apply       *sqldriver.ReplicatedApply
+	apply       *clusterdriver.ReplicatedApply
 	identity    RuntimeIdentity
 	persistence *NodeRuntimePersistence
 	runtime     *Runtime
@@ -240,7 +240,7 @@ func TestNodeCheckpointAfterLocalMemberRemovalIsNotFatal(t *testing.T) {
 	// A capture that raced the removal (scheduled while the member was still
 	// present, captured after the removal applied) is declined before the
 	// store sees it, and reported.
-	preparation, err := f.apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := f.apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.DefaultSnapshotArtifactChunkBytes)})
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftsim"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -195,7 +196,7 @@ func memoryRuntimeAtApplyBoundary(
 			}
 			return &Runtime{
 				wal: &raftstore.Store{}, database: &sqldriver.Database{},
-				apply: &sqldriver.ReplicatedApply{}, node: node,
+				apply: &clusterdriver.ReplicatedApply{}, node: node,
 				identity: RuntimeIdentity{MemberID: 1},
 			}, machine
 		}
@@ -668,7 +669,7 @@ func TestRuntimeBatchesCommittedCommandsIntoCapturedResultRanges(t *testing.T) {
 	// fold. Only after checking those exact commits, seal their final cut and
 	// require the resulting certificate to cover every settled command.
 	drainRuntime(t, fixture.runtime, nil)
-	preparation, err := fixture.apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{
+	preparation, err := fixture.apply.CaptureWALBase(clusterdriver.WALBaseCaptureOptions{
 		Workspace: make([]byte, 0, replicatedstate.MaxSnapshotArtifactChunkBytes),
 	})
 	if err != nil {
@@ -743,7 +744,7 @@ func runtimeBatchExpectedPrefix(t testing.TB, fixture runtimeFixture, commands [
 	return min(count, systemPrefix, userPrefix, txnPrefix)
 }
 
-func runtimeBatchSystemPrefix(limits sqldriver.ReplicatedShardStoreLimits, stateBytes, commandBytes, count int) int {
+func runtimeBatchSystemPrefix(limits clusterdriver.ReplicatedShardStoreLimits, stateBytes, commandBytes, count int) int {
 	if stateBytes <= 0 || commandBytes <= 0 || limits.MaxBatchDocuments < 1 || limits.MaxBatchBytes < stateBytes {
 		return 0
 	}
@@ -754,7 +755,7 @@ func TestRuntimeBatchSystemPrefixRespectsExactProfile(t *testing.T) {
 	for _, test := range []struct{ documents, bytes, want int }{
 		{10, 1000, 4}, {18, 350, 6}, {18, 450, 8}, {18, 349, 5}, {18, 49, 0}, {1, 1000, 0},
 	} {
-		limits := sqldriver.ReplicatedShardStoreLimits{MaxBatchDocuments: test.documents, MaxBatchBytes: test.bytes}
+		limits := clusterdriver.ReplicatedShardStoreLimits{MaxBatchDocuments: test.documents, MaxBatchBytes: test.bytes}
 		if got := runtimeBatchSystemPrefix(limits, 50, 50, 8); got != test.want {
 			t.Fatalf("limits=%+v prefix=%d want%d", limits, got, test.want)
 		}

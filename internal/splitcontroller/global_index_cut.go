@@ -4,10 +4,10 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // validateGlobalIndexCut proves that every independently stored global-index
@@ -83,7 +83,7 @@ func canonicalSplitCoverage(
 // validateGlobalIndexRows is kept separate from snapshot acquisition so the
 // byte grammar and exact half-open split boundaries can be qualified directly.
 func validateGlobalIndexRows(
-	relation sqldriver.ReplicatedShardRelationIdentity,
+	relation clusterdriver.ReplicatedShardRelationIdentity,
 	source distribution.KeyRange,
 	children []distribution.KeyRange,
 	rangeRows func(func(key, value []byte) error) error,

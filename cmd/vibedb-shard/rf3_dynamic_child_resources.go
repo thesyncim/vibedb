@@ -7,13 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -212,7 +212,7 @@ func (resources *rf3DynamicChildResources) sourceTemplate(state *rf3SchemaGenera
 		return fail(nil)
 	}
 	template := state.manifest.SplitControl.ChildRegistry
-	description, err := sqldriver.DescribeReplicatedSchemaCatalog(state.path)
+	description, err := clusterdriver.DescribeReplicatedSchemaCatalog(state.path)
 	if err != nil {
 		return fail(err)
 	}

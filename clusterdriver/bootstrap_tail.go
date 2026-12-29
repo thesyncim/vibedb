@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
 	"github.com/thesyncim/vibedb/pkg/storeio"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // BootstrapTail owns a never-served member under the promotion supervisor's
@@ -59,7 +60,7 @@ func OpenBootstrapTail(root, member, table string) (*BootstrapTail, error) {
 
 func (t *BootstrapTail) Apply(rows []storeio.RecoveryBatchEntry) (uint64, [32]byte, error) {
 	if t.apply.closed {
-		return 0, [32]byte{}, ErrDatabaseClosed
+		return 0, [32]byte{}, driver.ErrDatabaseClosed
 	}
 	return t.apply.machine.AdvanceBootstrap(rows, &t.scratch)
 }

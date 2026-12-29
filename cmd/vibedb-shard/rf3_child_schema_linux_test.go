@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Mandatory Linux test: creates real sealed SQL/apply source bundles, allocates
@@ -41,7 +41,7 @@ func TestRF3ChildSQLProvisionsExactSingletonLocalGlobalBundles(t *testing.T) {
 				t.Fatal(err)
 			}
 			if kind == "base-local-global" {
-				description, err := sqldriver.DescribeReplicatedSchemaCatalog(prepared.SQLPath)
+				description, err := clusterdriver.DescribeReplicatedSchemaCatalog(prepared.SQLPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -76,18 +76,18 @@ func TestRF3ChildSQLProvisionsExactSingletonLocalGlobalBundles(t *testing.T) {
 			binding := source.Binding
 			binding.Shard, binding.GroupID, binding.ShardIncarnation = "child", [16]byte{11}, [16]byte{12}
 			binding.AllocationGeneration, binding.StoreID = 2, [16]byte{13}
-			local := sqldriver.ShardStoreIdentity{Distribution: "orders", Shard: "child", AllocationGeneration: 2, LogID: [16]byte{14}}
+			local := clusterdriver.ShardStoreIdentity{Distribution: "orders", Shard: "child", AllocationGeneration: 2, LogID: [16]byte{14}}
 			storages := make([]string, source.RelationCount)
 			for i := range storages {
 				storages[i] = strings.Repeat(fmt.Sprintf("%02x", 32+i), 32)
 			}
-			base, err := sqldriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, source, storages)
+			base, err := clusterdriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, source, storages)
 			if err != nil {
 				t.Fatal(err)
 			}
 			applyOptions := options.Apply
 			applyOptions.Placement.Range.Start = distribution.KeyspacePoint{0x80}
-			apply, err := sqldriver.NewReplicatedChildApplyIdentity(base, strings.Repeat("41", 32), strings.Repeat("42", 32), applyOptions)
+			apply, err := clusterdriver.NewReplicatedChildApplyIdentity(base, strings.Repeat("41", 32), strings.Repeat("42", 32), applyOptions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +99,7 @@ func TestRF3ChildSQLProvisionsExactSingletonLocalGlobalBundles(t *testing.T) {
 				if partial != "fresh" {
 					// Simulate a process dying after base DDL, before any index/global
 					// DDL. Resume must authenticate and finish this exact schema.
-					db, err := sqldriver.InitializeShardStoreIdentity(path, local)
+					db, err := clusterdriver.InitializeShardStoreIdentity(path, local)
 					if err != nil {
 						t.Fatal(err)
 					}

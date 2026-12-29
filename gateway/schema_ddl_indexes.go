@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -15,12 +16,12 @@ import (
 )
 
 func (current *Snapshot) allocateUniqueGlobalIndexRelationName(table, indexName string) (string, error) {
-	base := sqldriver.UniqueGlobalIndexRelationName(table, indexName)
+	base := clusterdriver.UniqueGlobalIndexRelationName(table, indexName)
 	if _, exists := current.Placement(base); !exists {
 		return base, nil
 	}
 	for suffix := 1; suffix < 1000; suffix++ {
-		candidate := sqldriver.UniqueGlobalIndexRelationName(table, fmt.Sprintf("%s_%d", indexName, suffix))
+		candidate := clusterdriver.UniqueGlobalIndexRelationName(table, fmt.Sprintf("%s_%d", indexName, suffix))
 		if _, exists := current.Placement(candidate); !exists {
 			return candidate, nil
 		}
@@ -33,7 +34,7 @@ func indexSchemaDDLGlobalTopology(
 	oldTable string,
 	newDescriptors []IndexDescriptor,
 	newTable string,
-	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	finalRelations []clusterdriver.ReplicatedShardRelationIdentity,
 ) (oldIdx bytemap.Table[uint32], newIdx bytemap.Table[uint32], relIdx bytemap.Table[uint32]) {
 	for i := range oldDescriptors {
 		if oldDescriptors[i].Table == oldTable && oldDescriptors[i].Flags&IndexGlobal != 0 {
@@ -78,17 +79,17 @@ func pruneDroppedGlobalIndexTopology(
 
 func validateNewGlobalIndexRelation(
 	idx IndexDescriptor,
-	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	finalRelations []clusterdriver.ReplicatedShardRelationIdentity,
 	relByTable *bytemap.Table[uint32],
-) (sqldriver.ReplicatedShardRelationIdentity, error) {
+) (clusterdriver.ReplicatedShardRelationIdentity, error) {
 	relIdx, ok := relByTable.GetString(idx.Relation)
 	if !ok {
-		return sqldriver.ReplicatedShardRelationIdentity{}, ErrSchemaRollout
+		return clusterdriver.ReplicatedShardRelationIdentity{}, ErrSchemaRollout
 	}
 	rel := finalRelations[relIdx]
-	if rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+	if rel.Kind != clusterdriver.ReplicatedShardRelationGlobalIndex ||
 		len(idx.Paths) < 1 || len(idx.Paths) > 4 || int(rel.KeyArity) != len(idx.Paths) {
-		return sqldriver.ReplicatedShardRelationIdentity{}, ErrSchemaRollout
+		return clusterdriver.ReplicatedShardRelationIdentity{}, ErrSchemaRollout
 	}
 	return rel, nil
 }
@@ -98,7 +99,7 @@ func (state *Snapshot) updateSchemaDDLGlobalIndexTopology(
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
 	indexes []IndexDescriptor,
-	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	finalRelations []clusterdriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
 	profiles []ReplicatedTableProfile,
 	reconcile bool,
@@ -184,7 +185,7 @@ func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
 	indexes []IndexDescriptor,
-	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	finalRelations []clusterdriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
 	profiles []ReplicatedTableProfile,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
@@ -198,7 +199,7 @@ func (state *Snapshot) reconcileSchemaDDLGlobalIndexTopology(
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
 	indexes []IndexDescriptor,
-	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	finalRelations []clusterdriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
 	profiles []ReplicatedTableProfile,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
@@ -276,7 +277,7 @@ func (current *Snapshot) schemaDDLPlanIndexesParsed(table, sql string, statement
 			if !ok || len(placement.Columns) != 1 {
 				return nil, false, ErrSchemaRollout
 			}
-			dir, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql)
+			dir, hasDir, dirErr := clusterdriver.ParseReplicatedGlobalIndexDDLDirective(sql)
 			if dirErr != nil {
 				return nil, false, dirErr
 			}

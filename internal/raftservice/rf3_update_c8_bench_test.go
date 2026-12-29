@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -21,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -37,7 +37,7 @@ type rf3NodeStoreMember struct {
 	owners    *ExecutionOwners
 	identity  raftmember.RuntimeIdentity
 	command   CommandFence
-	base      sqldriver.ReplicatedShardStoreIdentity
+	base      clusterdriver.ReplicatedShardStoreIdentity
 	syncCount atomic.Int64
 	syncNanos atomic.Int64
 }
@@ -185,9 +185,9 @@ func newRF3NodeStoreCluster(tb testing.TB, simFsync time.Duration) *rf3NodeStore
 		m.sequencer = sequencer
 
 		group := store.Group(1)
-		db, err := sqldriver.InitializeShardStore(
+		db, err := clusterdriver.InitializeShardStore(
 			filepath.Join(memberDir, "shard.vdb"),
-			sqldriver.ShardStoreBinding{
+			clusterdriver.ShardStoreBinding{
 				Distribution:         distribution.DistributionName(dist),
 				Shard:                distribution.ShardID(shard),
 				AllocationGeneration: distribution.ShardAllocationGeneration(allocGen),
@@ -212,7 +212,7 @@ func newRF3NodeStoreCluster(tb testing.TB, simFsync time.Duration) *rf3NodeStore
 			tb.Fatalf("node %d CREATE TABLE: %v", memberID, err)
 		}
 
-		authority := sqldriver.ReplicatedAuthorityProfile{
+		authority := clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: 5,
 			ProtectionEpoch:        7,
 			OwnershipEpoch:         11,
@@ -229,11 +229,11 @@ func newRF3NodeStoreCluster(tb testing.TB, simFsync time.Duration) *rf3NodeStore
 		}
 		m.base = base
 		apply, _, err := raftmember.OpenPreparedNodeApply(
-			group, db, authority, base, sqldriver.ReplicatedApplyOptions{
+			group, db, authority, base, clusterdriver.ReplicatedApplyOptions{
 				MaxSessions: 64, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{
-					Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+				Placement: clusterdriver.ReplicatedPlacementProfile{
+					Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,
 					Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

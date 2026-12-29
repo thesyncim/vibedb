@@ -2,6 +2,7 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ErrSchemaSourceNotCommitted identifies an authenticated prepared source cut,
@@ -31,7 +32,8 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 	if err != nil {
 		return nil, err
 	}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
+	// TODO(seam): export shardStoreOpenReplicatedApplyExisting mode constant and ShardStoreOpenPolicy constructor/fields in sql/driver/cluster_seam_store.go
+	core, err := driver.OpenWithPolicy(path, nil, driver.ShardStoreOpenPolicy{
 		mode:                    shardStoreOpenReplicatedApplyExisting,
 		openOptions:             openOptions,
 		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
@@ -41,5 +43,6 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 	if err != nil {
 		return nil, err
 	}
+	// TODO(seam): wrap driver.DriverStoreOps in Database via exported connector constructor
 	return &Database{connector: &dbConnector{db: core}}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ReplicatedRelationManifestForBinding computes the exact state-machine schema
@@ -11,13 +12,13 @@ import (
 // It does not acquire serving authority, prepare apply storage, or mutate rows.
 func (d *Database) ReplicatedRelationManifestForBinding(identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
 	if d == nil || d.connector == nil {
-		return [32]byte{}, ErrDatabaseClosed
+		return [32]byte{}, sqldriver.ErrDatabaseClosed
 	}
 	connector := d.connector
 	connector.mu.Lock()
 	defer connector.mu.Unlock()
 	if connector.closed || connector.db == nil {
-		return [32]byte{}, ErrDatabaseClosed
+		return [32]byte{}, sqldriver.ErrDatabaseClosed
 	}
 	core := connector.db
 	core.mu.RLock()

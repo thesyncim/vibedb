@@ -4,13 +4,13 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // RegisterDynamic joins a certified, locally adopted learner to the same live
@@ -18,7 +18,7 @@ import (
 // before publishing the execution group, and withdraws on publication failure.
 // Registration never opens, closes, or transfers ownership of the SQL handles.
 func (a *rf3SchemaActivator) RegisterDynamic(identity raftmember.RuntimeIdentity,
-	apply *sqldriver.ReplicatedApply, spec nodecontrol.PreparationSpec,
+	apply *clusterdriver.ReplicatedApply, spec nodecontrol.PreparationSpec,
 	reservationRoot string, log rf3RecoveryLog,
 ) error {
 	if a == nil || a.owners == nil || apply == nil || !filepath.IsAbs(reservationRoot) ||
@@ -81,11 +81,11 @@ func (a *rf3SchemaActivator) RegisterDynamic(identity raftmember.RuntimeIdentity
 	if err != nil {
 		return err
 	}
-	catalog, err := sqldriver.DescribeReplicatedSchemaCatalogImage(rawCatalog)
+	catalog, err := clusterdriver.DescribeReplicatedSchemaCatalogImage(rawCatalog)
 	if err != nil {
 		return err
 	}
-	witness, err := sqldriver.ValidateReplicatedSchemaCatalogImage(rawCatalog)
+	witness, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(rawCatalog)
 	if err != nil || catalog.Store.Binding != profile.Binding || witness.RelationManifestDigest != profile.RelationManifestDigest {
 		return schemainstall.ErrConflict
 	}
@@ -110,9 +110,9 @@ func (a *rf3SchemaActivator) RegisterDynamic(identity raftmember.RuntimeIdentity
 	}
 	for _, index := range ownedSpec.GlobalIndexes {
 		state.manifest.SplitControl.ChildRegistry.GlobalIndexes = append(state.manifest.SplitControl.ChildRegistry.GlobalIndexes,
-			sqldriver.ReplicatedGlobalIndexRelation{Relation: index.Relation, Table: index.Table, IndexID: index.IndexID,
+			clusterdriver.ReplicatedGlobalIndexRelation{Relation: index.Relation, Table: index.Table, IndexID: index.IndexID,
 				Incarnation: index.Incarnation, LocatorCount: index.LocatorCount, Unique: index.Unique,
-				KeyEncoding: sqldriver.ReplicatedRelationKeyEncoding(index.KeyEncoding), KeyArity: index.KeyArity,
+				KeyEncoding: clusterdriver.ReplicatedRelationKeyEncoding(index.KeyEncoding), KeyArity: index.KeyArity,
 				TupleVersion: distribution.TupleVersion(index.TupleVersion), MapperVersion: distribution.MapperVersion(index.MapperVersion),
 				BucketBits: index.BucketBits})
 	}

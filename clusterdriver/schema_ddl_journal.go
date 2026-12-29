@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var ErrReplicatedSchemaDDLConflict = errors.New("vibedb: another schema DDL build is retained or its identity differs")
@@ -38,10 +39,10 @@ func (a *ReplicatedApply) checkAndReadDataDir() (string, error) {
 	if a == nil || a.database == nil {
 		return "", ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
+	a.database.RLock()
 	err := a.checkLocked()
-	directory := a.database.dataDir
-	a.database.mu.RUnlock()
+	directory := a.database.DataDir()
+	a.database.RUnlock()
 	return directory, err
 }
 
@@ -65,7 +66,7 @@ func (a *ReplicatedApply) ObserveRetainedReplicatedSchemaDDLBuild(
 func ObserveStoppedReplicatedSchemaDDLBuild(
 	path string, operation [32]byte,
 ) (ReplicatedSchemaDDLBuildRecord, bool, error) {
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := driver.CanonicalCatalogPath(path)
 	if err != nil || operation == ([32]byte{}) {
 		return ReplicatedSchemaDDLBuildRecord{}, false, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
@@ -82,14 +83,15 @@ func (a *ReplicatedApply) ObserveJournaledReplicatedSchemaDDLBuild(
 	if a == nil || a.database == nil || operation == ([32]byte{}) {
 		return result, false, ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
+	a.database.RLock()
 	err := a.checkLocked()
-	directory := a.database.dataDir
+	directory := a.database.DataDir()
 	var current []byte
 	if err == nil {
-		current, err = appendCatalogJSON(nil, a.database.catalog)
+		// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
+		current, err = driver.AppendCatalogJSON(nil, a.database.Catalog())
 	}
-	a.database.mu.RUnlock()
+	a.database.RUnlock()
 	if err != nil {
 		return result, false, err
 	}
@@ -111,7 +113,7 @@ func removeReservedSchemaDDLImages(directory string, catalog catalogFile) error 
 	for i := range rels {
 		storages[i] = rels[i].Storage
 	}
-	return schemacat.RemoveReservedImages(directory, storages, validateStorageIdentity, ErrReplicatedSchemaDDLConflict)
+	return schemacat.RemoveReservedImages(directory, storages, driver.ValidateStorageIdentity, ErrReplicatedSchemaDDLConflict)
 }
 
 func openSchemaDDLRegular(root *os.Root, name string, flags int) (*os.File, error) {
@@ -128,13 +130,13 @@ func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previou
 	for i := range targetRS.Relations {
 		relation := &targetRS.Relations[i]
 		old := retainedRS.Relations[i]
-		if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
+		if old.Table != relation.Table || driver.ValidateStorageIdentity(old.Storage) != nil {
 			return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
 		}
 		relation.Storage, target.Tables.get(relation.Table).Storage = old.Storage, old.Storage
 	}
 	target.refreshSchemaDDLTargetIdentity(targetRS)
-	raw, err := appendCatalogJSON(nil, *target)
+	raw, err := driver.AppendCatalogJSON(nil, *target)
 	if err != nil || !bytes.Equal(raw, previousCatalog) {
 		return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)
 	}

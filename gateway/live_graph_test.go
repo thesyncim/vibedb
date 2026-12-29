@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -106,9 +107,9 @@ func openGraphCatalog(t testing.TB, edgeDDL string, authority bool, adjacency []
 		}
 		bundled := adjacency != nil && (i == 0) == onVertices
 		if bundled {
-			spec.globalIndexes = []driver.ReplicatedGlobalIndexRelation{{
+			spec.globalIndexes = []clusterdriver.ReplicatedGlobalIndexRelation{{
 				Relation: 2, Table: "services__adjacency", IndexID: 302, Incarnation: 1,
-				LocatorCount: uint8(len(adjacency)), KeyEncoding: driver.ReplicatedRelationKeyCanonicalTuple,
+				LocatorCount: uint8(len(adjacency)), KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 				KeyArity: 1, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion, BucketBits: distribution.DefaultVirtualBucketBits,
 			}}

@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -172,45 +172,45 @@ func TestOperationNamespacePrecedesPreparedRuntimeIdentities(t *testing.T) {
 func bindProjectionSourceAndChildSchemas(t testing.TB, source *gateway.ReplicatedShardDescriptor, target *ChildTarget) PlanSourceSchema {
 	t.Helper()
 	group, command := source.Group, source.Command
-	binding := sqldriver.ReplicatedShardStoreBinding{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
+	binding := clusterdriver.ReplicatedShardStoreBinding{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 		TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, Distribution: string(source.Distribution), Shard: string(source.Shard),
 		AllocationGeneration: uint64(source.AllocationGeneration), ShardIncarnation: group.ShardIncarnation, GroupID: group.GroupID,
 		MemberID: source.Replicas[0].Member, StoreID: source.Replicas[0].StoreID,
-		Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: command.ActivePolicyGeneration, ProtectionEpoch: command.ProtectionEpoch,
+		Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: command.ActivePolicyGeneration, ProtectionEpoch: command.ProtectionEpoch,
 			OwnershipEpoch: command.OwnershipEpoch, SchemaGeneration: command.SchemaGeneration, RoutingVersion: command.RoutingVersion, RouteGeneration: command.RouteGeneration}}
-	base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{Distribution: source.Distribution,
+	base, err := clusterdriver.NewReplicatedChildShardStoreIdentity(clusterdriver.ShardStoreIdentity{Distribution: source.Distribution,
 		Shard: source.Shard, AllocationGeneration: source.AllocationGeneration, LogID: testID(99)}, binding, "docs", fmt.Sprintf("%064x", 11), []string{"/tenant"},
-		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations, MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes})
+		clusterdriver.ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations, MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := PlanSourceSchema{SQL: base, Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
+	schema := PlanSourceSchema{SQL: base, Placement: clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat,
 		ShardKeys: []string{"/tenant"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
-	source.Command.RelationManifestDigest, err = sqldriver.ReplicatedSchemaManifest(schema.SQL, schema.Placement, nil)
+	source.Command.RelationManifestDigest, err = clusterdriver.ReplicatedSchemaManifest(schema.SQL, schema.Placement, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	source.LogicalSchemaDigest, err = sqldriver.ReplicatedRelationManifestDigest(schema.SQL)
+	source.LogicalSchemaDigest, err = clusterdriver.ReplicatedRelationManifestDigest(schema.SQL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range target.Replicas {
 		replica := &target.Replicas[i]
-		local := sqldriver.ShardStoreIdentity{Distribution: distribution.DistributionName(replica.WAL.Distribution), Shard: distribution.ShardID(replica.WAL.Shard),
+		local := clusterdriver.ShardStoreIdentity{Distribution: distribution.DistributionName(replica.WAL.Distribution), Shard: distribution.ShardID(replica.WAL.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(replica.WAL.AllocationGeneration), LogID: replica.SQL.LogID}
-		replica.SQL, err = sqldriver.NewReplicatedChildShardStoreBundleIdentity(local, replica.SQL.Binding, schema.SQL, []string{fmt.Sprintf("%064x", 20+i)})
+		replica.SQL, err = clusterdriver.NewReplicatedChildShardStoreBundleIdentity(local, replica.SQL.Binding, schema.SQL, []string{fmt.Sprintf("%064x", 20+i)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		placement := schema.Placement
 		placement.Range = replica.Apply.Placement.Range
-		replica.Apply, err = sqldriver.NewReplicatedChildApplyIdentity(replica.SQL, fmt.Sprintf("%064x", 30+i), fmt.Sprintf("%064x", 40+i),
-			sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8, TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}, Placement: placement})
+		replica.Apply, err = clusterdriver.NewReplicatedChildApplyIdentity(replica.SQL, fmt.Sprintf("%064x", 30+i), fmt.Sprintf("%064x", 40+i),
+			clusterdriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8, TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}, Placement: placement})
 		if err != nil {
 			t.Fatal(err)
 		}
-		digest, err := sqldriver.ReplicatedSchemaManifest(replica.SQL, placement, nil)
+		digest, err := clusterdriver.ReplicatedSchemaManifest(replica.SQL, placement, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

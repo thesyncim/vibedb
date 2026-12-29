@@ -1,13 +1,13 @@
 package main
 
 import (
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
 type rf3DiagnosticApply interface {
-	ResourceStats() (sqldriver.ReplicatedApplyResourceStats, error)
+	ResourceStats() (clusterdriver.ReplicatedApplyResourceStats, error)
 }
 
 type rf3DiagnosticResourceTotals struct {

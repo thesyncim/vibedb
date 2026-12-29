@@ -5,11 +5,12 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -287,9 +288,9 @@ func (lane *ExecutionLane) ObserveSchemaTransition(key raftmember.GroupKey, comm
 }
 
 func (lane *ExecutionLane) InstallSQLGeneration(
-	key raftmember.GroupKey, database *sqldriver.Database, apply *sqldriver.ReplicatedApply,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	key raftmember.GroupKey, database *sqldriver.Database, apply *clusterdriver.ReplicatedApply,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	return laneDo(lane, key, func(s *ExecutionLanes, k raftmember.GroupKey) error {
 		return s.InstallSQLGeneration(k, database, apply, expectedSQL, expectedApply)

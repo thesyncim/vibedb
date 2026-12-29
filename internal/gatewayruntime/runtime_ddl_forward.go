@@ -13,11 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -30,7 +31,7 @@ const (
 	gatewayDDLForwardTimeout = 2 * time.Minute
 	// SQL can expand sixfold when JSON escaped. Bound the complete envelope
 	// independently, before decoding, as well as the decoded schema statement.
-	maxGatewayDDLForwardRequest         = 6*sqldriver.ReplicatedChildSchemaMaxBytes + 1024
+	maxGatewayDDLForwardRequest         = 6*clusterdriver.ReplicatedChildSchemaMaxBytes + 1024
 	maxGatewayDDLForwardBatchStatements = 64
 	maxGatewayDDLForwardBatchRequest    = maxServeRequestBytes
 	maxGatewayDDLForwardResponse        = 32 << 10
@@ -214,7 +215,7 @@ func (runtime *Runtime) openDDL() error {
 }
 
 func validateGatewayForwardDDL(text string) error {
-	if len(text) == 0 || len(text) > sqldriver.ReplicatedChildSchemaMaxBytes {
+	if len(text) == 0 || len(text) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 		return sqlast.NewFeatureNotSupportedError(text, 0, "distributed DDL exceeds its statement bound")
 	}
 	tree, err := sqlast.ParseStatement(text)

@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
@@ -207,7 +207,7 @@ func deriveGatewayHotSplitChildSource(
 	fence := creation.Fence
 	identity, err := gatewayHotSplitChildReplicaIdentity(origin.Operation, origin.Child, 0, group,
 		child.Distribution, child.Shard, child.AllocationGeneration, creation.Member,
-		sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: fence.ActivePolicyGeneration,
+		clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: fence.ActivePolicyGeneration,
 			ProtectionEpoch: fence.ProtectionEpoch, OwnershipEpoch: fence.OwnershipEpoch,
 			SchemaGeneration: fence.SchemaGeneration, RoutingVersion: fence.RoutingVersion,
 			RouteGeneration: fence.RouteGeneration},
@@ -215,7 +215,7 @@ func deriveGatewayHotSplitChildSource(
 	if err != nil {
 		return gatewaySplitSource{}, errors.Join(errGatewayHotSplitCreationMismatch, err)
 	}
-	digest, err := sqldriver.ReplicatedSchemaManifest(identity.SQL, identity.Apply.Placement, parent.LocalIndexes)
+	digest, err := clusterdriver.ReplicatedSchemaManifest(identity.SQL, identity.Apply.Placement, parent.LocalIndexes)
 	if err != nil || digest != fence.RelationManifestDigest {
 		return gatewaySplitSource{}, errors.Join(errGatewayHotSplitCreationMismatch, err)
 	}

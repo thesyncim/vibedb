@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
@@ -187,7 +188,7 @@ func OpenReplicatedShardStore(
 		return nil, err
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +198,7 @@ func OpenReplicatedShardStore(
 		}
 		return nil, err
 	}
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode:               shardStoreOpenReplicatedExisting,
 		expectedReplicated: expected,
@@ -230,7 +232,7 @@ func OpenReplicatedShardStoreForSettlement(
 	sidecars := canonicalReplicatedShardStoreSidecars()
 	expected = ownedReplicatedShardStoreBinding(expected)
 	userTable = strings.Clone(userTable)
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		return nil, ReplicatedShardStoreIdentity{}, err
 	}
@@ -242,6 +244,7 @@ func OpenReplicatedShardStoreForSettlement(
 		}
 		return nil, ReplicatedShardStoreIdentity{}, err
 	}
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode: shardStoreOpenReplicatedSettlement,
 		expectedReplicated: ReplicatedShardStoreIdentity{
@@ -261,19 +264,19 @@ func OpenReplicatedShardStoreForSettlement(
 // explicit table profile.
 func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity, error) {
 	if d == nil || d.connector == nil {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
+		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	d.connector.mu.Lock()
 	if d.connector.closed || d.connector.db == nil {
 		d.connector.mu.Unlock()
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
+		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	core := d.connector.db
 	d.connector.mu.Unlock()
 	core.mu.RLock()
 	defer core.mu.RUnlock()
 	if core.closed {
-		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
+		return ReplicatedShardStoreIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	if core.catalog.getReplicatedShardStore() == nil {
 		return ReplicatedShardStoreIdentity{}, fmt.Errorf(

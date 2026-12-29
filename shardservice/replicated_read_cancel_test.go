@@ -8,21 +8,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // contextBoundReadSource stands for a read that is executing when its context
 // ends: it reports that it started and then returns the context's own error.
 type contextBoundReadSource struct{ started chan struct{} }
 
-func (s contextBoundReadSource) NewDataReadSession(ctx context.Context, _ *replicatedstate.DataReadCut, _ query.ExecOptions) (*sqldriver.ReplicatedReadSession, error) {
+func (s contextBoundReadSource) NewDataReadSession(ctx context.Context, _ *replicatedstate.DataReadCut, _ query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error) {
 	select {
 	case s.started <- struct{}{}:
 	default:

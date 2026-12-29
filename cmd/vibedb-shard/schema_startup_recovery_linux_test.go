@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -42,10 +43,10 @@ type schemaStartupCatalog struct {
 
 func prepareSchemaStartupTarget(t *testing.T, member *rf3testfixture.PreparedMember, options rf3testfixture.MemberOptions) []byte {
 	t.Helper()
-	local := sqldriver.ShardStoreIdentity{Distribution: distribution.DistributionName(member.Base.Binding.Distribution),
+	local := clusterdriver.ShardStoreIdentity{Distribution: distribution.DistributionName(member.Base.Binding.Distribution),
 		Shard: distribution.ShardID(member.Base.Binding.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(member.Base.Binding.AllocationGeneration), LogID: member.Base.LogID}
 	targetPath := filepath.Join(t.TempDir(), "target.vdb")
-	target, err := sqldriver.InitializeShardStoreIdentity(targetPath, local)
+	target, err := clusterdriver.InitializeShardStoreIdentity(targetPath, local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +71,7 @@ func prepareSchemaStartupTarget(t *testing.T, member *rf3testfixture.PreparedMem
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
-	applyID, err := sqldriver.NewReplicatedChildApplyIdentity(base, member.ApplyIdentity.Storage, member.ApplyIdentity.CaptureStorage, options.Apply)
+	applyID, err := clusterdriver.NewReplicatedChildApplyIdentity(base, member.ApplyIdentity.Storage, member.ApplyIdentity.CaptureStorage, options.Apply)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +104,7 @@ func prepareSchemaStartupTarget(t *testing.T, member *rf3testfixture.PreparedMem
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqldriver.ValidateReplicatedSchemaCatalogImage(raw); err != nil {
+	if _, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(raw); err != nil {
 		t.Fatal(err)
 	}
 	directory, err := member.Apply.ReplicatedSchemaTargetDirectory()
@@ -163,7 +164,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			command, err := member.Apply.AppendReplicatedSchemaTransition(nil, proof, sqldriver.ReplicatedSchemaTransitionAuthority{
+			command, err := member.Apply.AppendReplicatedSchemaTransition(nil, proof, clusterdriver.ReplicatedSchemaTransitionAuthority{
 				RequestDigest: [32]byte{41}, AuthorizationDigest: [32]byte{42}, CatalogCASDigest: cas})
 			if err != nil {
 				t.Fatal(err)
@@ -205,7 +206,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 			if base.Binding.Authority.SchemaGeneration != wantSchema || apply.Applied() != wantApplied {
 				t.Fatalf("startup selected schema/applied %d/%d want %d/%d", base.Binding.Authority.SchemaGeneration, apply.Applied(), wantSchema, wantApplied)
 			}
-			persisted, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(member.SQLPath)
+			persisted, found, err := clusterdriver.ObservePersistedReplicatedSchemaTransition(member.SQLPath)
 			if err != nil || !found || !bytes.Equal(persisted.Bytes(), command) {
 				t.Fatalf("startup changed original witness: %v", err)
 			}
@@ -220,7 +221,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 				if !base.Equal(member.Base) || !applyID.Equal(member.ApplyIdentity) {
 					t.Fatal("uncommitted source identity changed")
 				}
-				if _, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(member.SQLPath); err != nil || published {
+				if _, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(member.SQLPath); err != nil || published {
 					t.Fatalf("uncommitted source published: %v", err)
 				}
 			}

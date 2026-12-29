@@ -4,9 +4,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // TestRF3SplitChildSchemaRefreshKeepsTinIndex pins that restart recovery
@@ -31,7 +31,7 @@ func TestRF3SplitChildSchemaRefreshKeepsTinIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	description, err := sqldriver.DescribeReplicatedSchemaCatalog(prepared.SQLPath)
+	description, err := clusterdriver.DescribeReplicatedSchemaCatalog(prepared.SQLPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,12 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"io"
 	"os"
 	"path/filepath"
@@ -119,7 +119,7 @@ func (schemas *rf3SchemaActivator) newPreparationSource(registry *rafttransport.
 			}
 		}
 		template := state.manifest.SplitControl.ChildRegistry
-		description, err := sqldriver.DescribeReplicatedSchemaCatalog(state.path)
+		description, err := clusterdriver.DescribeReplicatedSchemaCatalog(state.path)
 		if err != nil {
 			return nil, err
 		}

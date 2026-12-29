@@ -13,15 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -118,7 +119,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 	rightRange := distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}
 
 	accountsDDL := `CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant_id TEXT, email TEXT, a TEXT, b TEXT, c TEXT, note TEXT)`
-	globalRels := []sqldriver.ReplicatedGlobalIndexRelation{
+	globalRels := []clusterdriver.ReplicatedGlobalIndexRelation{
 		{
 			Relation:      2,
 			Table:         "accounts__uq_tenant_email",
@@ -126,7 +127,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 			Incarnation:   1,
 			LocatorCount:  1,
 			Unique:        true,
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      2,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -139,7 +140,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 			Incarnation:   1,
 			LocatorCount:  1,
 			Unique:        true,
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      3,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -429,14 +430,14 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 		rightRange := distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}
 
 		itemsDDL := `CREATE TABLE items (id INTEGER PRIMARY KEY, a TEXT, b TEXT, tag TEXT)`
-		idxRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+		idxRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation:      2,
 			Table:         "items__idx_ab",
 			IndexID:       201,
 			Incarnation:   1,
 			LocatorCount:  1,
 			Unique:        true,
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      2,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -664,11 +665,11 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 
 	manifest := config.Manifests[0]
 	_, shard := manifestShardOrdinal(manifest, descriptor.Shard)
-	applies := make([]*sqldriver.ReplicatedApply, ServingReplicaCount)
+	applies := make([]*clusterdriver.ReplicatedApply, ServingReplicaCount)
 	for j := range ServingReplicaCount {
 		r := descriptor.Replicas[j]
 		dir := t.TempDir()
-		db, err := sqldriver.InitializeShardStore(filepath.Join(dir, "schema.vdb"), sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(filepath.Join(dir, "schema.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution: descriptor.Distribution, Shard: descriptor.Shard, AllocationGeneration: descriptor.AllocationGeneration,
 		})
 		if err != nil {
@@ -690,14 +691,14 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 			t.Fatal(err)
 		}
 		c := descriptor.Command
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: descriptor.Group.ClusterID, ClusterIncarnation: descriptor.Group.ClusterIncarnation,
 			TopologyRecoveryEpoch: descriptor.Group.TopologyRecoveryEpoch,
 			Distribution:          string(descriptor.Distribution), Shard: string(descriptor.Shard),
 			AllocationGeneration: uint64(descriptor.AllocationGeneration),
 			ShardIncarnation:     descriptor.Group.ShardIncarnation, GroupID: descriptor.Group.GroupID,
 			MemberID: r.Member, StoreID: r.StoreID,
-			Authority: sqldriver.ReplicatedAuthorityProfile{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: c.ActivePolicyGeneration, ProtectionEpoch: c.ProtectionEpoch,
 				OwnershipEpoch: c.OwnershipEpoch, SchemaGeneration: c.SchemaGeneration,
 				RoutingVersion: c.RoutingVersion, RouteGeneration: c.RouteGeneration,
@@ -712,11 +713,11 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 			Data:     []byte("mc-uq-plan"),
 			Metadata: &pb.SnapshotMetadata{Index: &idxVal, Term: &termVal, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}},
 		}
-		apply, _, err := db.OpenReplicatedApply(base, bootstrap, sqldriver.ReplicatedApplyOptions{
+		apply, _, err := db.OpenReplicatedApply(base, bootstrap, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 96, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			},
@@ -729,12 +730,12 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 			t.Fatal(err)
 		}
 		if j == 0 {
-			logical, err := sqldriver.ReplicatedRelationManifestDigest(base)
+			logical, err := clusterdriver.ReplicatedRelationManifestDigest(base)
 			if err != nil {
 				t.Fatal(err)
 			}
-			manifestDigest, err := sqldriver.ReplicatedSchemaManifest(base, sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			manifestDigest, err := clusterdriver.ReplicatedSchemaManifest(base, clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			}, nil)
@@ -928,27 +929,27 @@ func newLiveRF3ForeignKeyCluster(t *testing.T) (func() (*ReplicatedExecutor, *Ex
 	// Reversed referenced column order (code, tenant_id) referencing UNIQUE (tenant_id, code)!
 	strictDDL := `CREATE TABLE strict_children (id INTEGER PRIMARY KEY, user_code TEXT, tenant_id TEXT, CONSTRAINT fk_st FOREIGN KEY (user_code, tenant_id) REFERENCES parents (code, tenant_id) ON DELETE RESTRICT ON UPDATE RESTRICT)`
 
-	parentUqRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+	parentUqRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 		Relation:      2,
 		Table:         "parents__uq_tenant_code",
 		IndexID:       301,
 		Incarnation:   1,
 		LocatorCount:  1,
 		Unique:        true,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      2,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,
 		BucketBits:    distribution.DefaultVirtualBucketBits,
 	}}
-	childUqRel := []sqldriver.ReplicatedGlobalIndexRelation{{
+	childUqRel := []clusterdriver.ReplicatedGlobalIndexRelation{{
 		Relation:      2,
 		Table:         "cascade_children__uq_tenant_user",
 		IndexID:       302,
 		Incarnation:   1,
 		LocatorCount:  1,
 		Unique:        true,
-		KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+		KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 		KeyArity:      2,
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,

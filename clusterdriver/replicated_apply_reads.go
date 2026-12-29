@@ -3,8 +3,8 @@ package clusterdriver
 import (
 	"crypto/sha256"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 

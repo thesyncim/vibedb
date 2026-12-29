@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // SplitRange performs a live range split under active concurrent workload:
@@ -426,7 +426,7 @@ func exactBytes(src []byte) []byte {
 }
 
 func buildSplitCommand(
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	kind replication.CommandKind,
 	clientID replication.ID128,
 	epoch, sequence uint64,

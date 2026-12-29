@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -16,12 +17,13 @@ type replicatedPointExecution struct {
 }
 
 func (p *replicatedPointExecution) layoutToken() *catalogLayoutIdentity {
+	// TODO(seam): catalogLayoutIdentity is unexported in sql/driver.
 	tok, _ := p.Layout.(*catalogLayoutIdentity)
 	return tok
 }
 
 func (p *replicatedPointExecution) reset() {
-	p.PointExecution.Reset(replicatedReadReuseResultBytes)
+	p.PointExecution.Reset(sqldriver.ReplicatedReadReuseResultBytes)
 }
 
 func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replread.RelationID,
@@ -31,14 +33,15 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	if a == nil || a.database == nil || ctx == nil || reader == nil {
 		return ErrReplicatedApplyClosed
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return err
 	}
+	// TODO(seam): Session/conn unexported fields (current, open, tx, exec, pointExecution, state) are not exposed.
 	if reader.session.current != nil || reader.conn.open || reader.conn.tx != nil {
-		return ErrCursorOpen
+		return sqldriver.ErrCursorOpen
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
@@ -53,28 +56,29 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	if err != nil {
 		return err
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return err
 	}
 	if options.Workers == 0 {
-		options.Workers = driverQueryWorkers
+		options.Workers = sqldriver.DriverQueryWorkers
 	}
 	p := &reader.pointExecution
 	p.Bind(key, raw, found, reader.pointProof.base.UserTable, reader.pointProof.base.UserPrimaryKeys,
 		layout.limits.MaxKeyBytes, a.database.layoutEpoch.Load().identityToken())
 	reader.conn.setPointExecution(p)
 	reader.conn.exec.Options = options
-	reader.conn.adoptClock(options.Clock)
-	reader.session.state = SessionIdle
+	sqldriver.AdoptConnClock(&reader.conn, options.Clock)
+	reader.session.state = sqldriver.SessionIdle
 	return nil
 }
 
-func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
+// TODO(seam): stmt, rows, pointMaterializationBudget, and stmt.pointExecution/conn.pointSource/pointDocs are unexported in sql/driver.
+func queryPointExecution(s sqldriver.StmtHost, ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
 	p := s.pointExecution()
-	if !s.replicatedReadReuseEligible() || s.query.Table() != p.Table {
-		return nil, ErrReplicatedReadReuseUnsupported
+	if !s.ReplicatedReadReuseEligible() || s.Query().Table() != p.Table {
+		return nil, sqldriver.ErrReplicatedReadReuseUnsupported
 	}
-	found, err := p.ValidateCandidates(paths, keys, primaryPathsMatchStrings)
+	found, err := p.ValidateCandidates(paths, keys, sqldriver.PrimaryPathsMatchStrings)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +86,7 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 	if found {
 		if len(keys) <= 1 {
 			if keys != nil {
-				limit, err := driverQueryMemory(s.conn.exec.Options)
+				limit, err := sqldriver.DriverQueryMemory(s.conn.exec.Options)
 				if err != nil {
 					return nil, err
 				}
@@ -96,13 +100,13 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 			source = query.FromValidatedRaw(&s.conn.pointSource)
 		} else {
 			s.conn.pointDocs.Reset()
-			limit, err := driverQueryMemory(s.conn.exec.Options)
+			limit, err := sqldriver.DriverQueryMemory(s.conn.exec.Options)
 			if err != nil {
 				return nil, err
 			}
 			budget := pointMaterializationBudget{limit: limit}
 			for _, key := range keys {
-				if err := contextCheckpoint(ctx); err != nil {
+				if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 					return nil, err
 				}
 				if !bytes.Equal(key, p.Key) {
@@ -118,11 +122,11 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 			source = query.FromSegment(&s.conn.pointDocs)
 		}
 	}
-	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+	cursor, err := s.Query().RunInto(&s.conn.exec, source, args)
 	if err != nil {
 		return nil, err
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
 	s.conn.open = true

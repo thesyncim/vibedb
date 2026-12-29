@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -125,15 +126,15 @@ func (fixture *durableRF3ExternalFixture) verifyRecoveredMultiRelationRoot(t *te
 		}
 		return raw
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
-	var apply sqldriver.ReplicatedApplyIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
+	var apply clusterdriver.ReplicatedApplyIdentity
 	if err := vibejson.Unmarshal(readIdentity("sql-identity.json"), &base); err != nil {
 		t.Fatal(err)
 	}
 	if err := vibejson.Unmarshal(readIdentity("apply-identity.json"), &apply); err != nil {
 		t.Fatal(err)
 	}
-	database, err := sqldriver.OpenReplicatedShardStoreWithApply(filepath.Join(root, "member.vdb"), base, apply)
+	database, err := clusterdriver.OpenReplicatedShardStoreWithApply(filepath.Join(root, "member.vdb"), base, apply)
 	if err != nil {
 		t.Fatalf("open exact recovered role %d member %d: %v", group, member+1, err)
 	}

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -27,8 +28,8 @@ type rf3SchemaOwner interface {
 	QuiesceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error
 	FenceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error
 	InstallSchemaGeneration(context.Context, raftmember.GroupKey, *sqldriver.Database,
-		*sqldriver.ReplicatedApply, sqldriver.ReplicatedShardStoreIdentity,
-		sqldriver.ReplicatedApplyIdentity) error
+		*clusterdriver.ReplicatedApply, clusterdriver.ReplicatedShardStoreIdentity,
+		clusterdriver.ReplicatedApplyIdentity) error
 }
 
 type rf3SchemaArtifactSource interface {
@@ -41,15 +42,15 @@ type rf3SchemaGeneration struct {
 	identity raftmember.RuntimeIdentity
 	path     string
 	wal      rf3RecoveryLog
-	base     sqldriver.ReplicatedShardStoreIdentity
-	applyID  sqldriver.ReplicatedApplyIdentity
-	apply    *sqldriver.ReplicatedApply
+	base     clusterdriver.ReplicatedShardStoreIdentity
+	applyID  clusterdriver.ReplicatedApplyIdentity
+	apply    *clusterdriver.ReplicatedApply
 	// An adopted learner retains the certified portable preparation input.
 	// Cold donor preparation reads this alongside the live schema generation.
 	preparation *nodecontrol.PreparationSpec
 	// Closed after staging: retains only the opaque image audit/target proof,
 	// never open files. Process recovery may reconstruct it by auditing again.
-	verified *sqldriver.VerifiedReplicatedSchemaTarget
+	verified *clusterdriver.VerifiedReplicatedSchemaTarget
 	quiesced bool
 }
 
@@ -64,7 +65,7 @@ var rf3SchemaCoordinationTargetDomain = []byte("vibedb/rf3/schema-coordination-t
 
 func rf3SchemaTransitionAuthority(request schemainstall.Request,
 	authorization schemainstall.Authorization, authorizationDigest, catalogCAS [32]byte,
-) sqldriver.ReplicatedSchemaTransitionAuthority {
+) clusterdriver.ReplicatedSchemaTransitionAuthority {
 	h := sha256.New()
 	_, _ = h.Write(rf3SchemaCoordinationTargetDomain)
 	_, _ = h.Write(authorization.PreparedGroupRoot[:])
@@ -74,7 +75,7 @@ func rf3SchemaTransitionAuthority(request schemainstall.Request,
 	_, _ = h.Write(request.Group.GroupID[:])
 	var target [32]byte
 	h.Sum(target[:0])
-	return sqldriver.ReplicatedSchemaTransitionAuthority{
+	return clusterdriver.ReplicatedSchemaTransitionAuthority{
 		RequestDigest: request.Operation, AuthorizationDigest: authorizationDigest,
 		CatalogCASDigest: catalogCAS, CoordinationSequence: authorization.TargetCatalogGeneration,
 		CoordinationSource: authorization.PreparedGroupRoot, CoordinationTarget: target,
@@ -108,7 +109,7 @@ func newRF3SchemaActivator(
 // whether recovered at restart or adopted at runtime. It carries no
 // preparation; only a certified learner retains one.
 func newRF3HostedGroupGeneration(manifest rf3Manifest, identity raftmember.RuntimeIdentity, log rf3RecoveryLog,
-	base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity, apply *sqldriver.ReplicatedApply,
+	base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity, apply *clusterdriver.ReplicatedApply,
 ) (*rf3SchemaGeneration, error) {
 	group := groupFromBinding(base.Binding)
 	if group == (raftmember.GroupKey{}) || identity.Group != group || validateRF3RecoveryLog(log) != nil || apply == nil ||
@@ -190,19 +191,19 @@ func (a *rf3SchemaActivator) generation(
 // execution pin can be admitted while the exact published transition is
 // drained and its capture is reclaimed.
 func settlePriorRF3SchemaGeneration(ctx context.Context, state *rf3SchemaGeneration) error {
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil {
 		return fmt.Errorf("observe prior published transition: %w", err)
 	}
 	if !found {
 		return nil
 	}
-	drained, err := sqldriver.ObserveDrainedReplicatedSchemaSource(state.path, transition.Bytes())
+	drained, err := clusterdriver.ObserveDrainedReplicatedSchemaSource(state.path, transition.Bytes())
 	if err != nil {
 		return fmt.Errorf("observe prior drained source: %w", err)
 	}
 	if !drained {
-		if _, err = sqldriver.DrainPublishedReplicatedSchemaSource(state.path, transition.Bytes()); err != nil {
+		if _, err = clusterdriver.DrainPublishedReplicatedSchemaSource(state.path, transition.Bytes()); err != nil {
 			return fmt.Errorf("drain prior published source: %w", err)
 		}
 	}
@@ -241,7 +242,7 @@ func (a *rf3SchemaActivator) artifact(
 }
 
 func validateRF3SchemaTarget(
-	request schemainstall.Request, image sqldriver.ReplicatedSchemaCatalogImage,
+	request schemainstall.Request, image clusterdriver.ReplicatedSchemaCatalogImage,
 	contract [sha256.Size]byte,
 ) error {
 	if !image.MatchesRolloutTarget(request.BundleBytes, request.BundleDigest,
@@ -268,11 +269,11 @@ func (a *rf3SchemaActivator) ObserveStaged(
 	if cause := context.Cause(ctx); cause != nil {
 		return [32]byte{}, false, cause
 	}
-	image, err := sqldriver.ValidateReplicatedSchemaCatalogImage(raw)
+	image, err := clusterdriver.ValidateReplicatedSchemaCatalogImage(raw)
 	if err != nil || validateRF3SchemaTarget(request, image, request.ApplyContractDigest) != nil {
 		return [32]byte{}, false, errors.Join(err, schemainstall.ErrConflict)
 	}
-	witness, found, err := sqldriver.ObservePreparedReplicatedSchemaTarget(
+	witness, found, err := clusterdriver.ObservePreparedReplicatedSchemaTarget(
 		state.path, raw, request.Operation,
 	)
 	return witness, found, err
@@ -330,7 +331,7 @@ func (a *rf3SchemaActivator) exactInstallation(
 	if err != nil {
 		return nil, nil, fmt.Errorf("schema activation artifact: %w", err)
 	}
-	witness, found, err := sqldriver.ObservePreparedReplicatedSchemaTarget(
+	witness, found, err := clusterdriver.ObservePreparedReplicatedSchemaTarget(
 		state.path, raw, request.Operation,
 	)
 	wantInstallation := schemainstall.InstallationDigest(request,
@@ -356,7 +357,7 @@ func (a *rf3SchemaActivator) ObserveActive(
 		return false, err
 	}
 	defer clear(raw)
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil || !found {
 		return false, err
 	}
@@ -454,7 +455,7 @@ func (a *rf3SchemaActivator) Commit(
 	if err != nil {
 		return err
 	}
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil || !found {
 		return fmt.Errorf("schema activation observe published transition: %w",
 			errors.Join(err, schemainstall.ErrOutcomeUnknown))
@@ -492,7 +493,7 @@ func (a *rf3SchemaActivator) activate(
 		return fmt.Errorf("schema activation read target bootstrap: %w", err)
 	}
 	authorizationDigest := schemainstall.AuthorizationDigest(authorization)
-	transition, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	var command []byte
 	if err != nil {
 		return fmt.Errorf("schema activation observe published transition: %w", err)
@@ -511,7 +512,7 @@ func (a *rf3SchemaActivator) activate(
 		var found bool
 		if !predecessor {
 			var readErr error
-			persisted, found, readErr = sqldriver.ObservePersistedReplicatedSchemaTransition(state.path)
+			persisted, found, readErr = clusterdriver.ObservePersistedReplicatedSchemaTransition(state.path)
 			if readErr != nil {
 				return readErr
 			}
@@ -553,7 +554,7 @@ func (a *rf3SchemaActivator) activate(
 						nil, proof, authority, adopted, adoptedIndex,
 					)
 				}
-				var proof sqldriver.ReplicatedSchemaTargetProof
+				var proof clusterdriver.ReplicatedSchemaTargetProof
 				var recoverErr error
 				if state.verified != nil {
 					proof, recoverErr = state.verified.ResumePrepared(ctx, state.apply, raw, request.Operation)
@@ -616,7 +617,7 @@ func (a *rf3SchemaActivator) activate(
 		}
 		state.quiesced = true
 	}
-	targetBase, targetApply, found, err := sqldriver.PublishedReplicatedSchemaActivationIdentity(state.path)
+	targetBase, targetApply, found, err := clusterdriver.PublishedReplicatedSchemaActivationIdentity(state.path)
 	if err != nil || !found {
 		return errors.Join(err, schemainstall.ErrOutcomeUnknown)
 	}
@@ -624,14 +625,14 @@ func (a *rf3SchemaActivator) activate(
 	if err != nil {
 		return fmt.Errorf("schema activation bind committed transition: %w", err)
 	}
-	database, err := sqldriver.OpenReplicatedShardStoreWithApply(
+	database, err := clusterdriver.OpenReplicatedShardStoreWithApply(
 		state.path, targetBase, targetApply, opening...,
 	)
 	if err != nil {
 		return fmt.Errorf("schema activation open target database: %w", err)
 	}
-	var apply *sqldriver.ReplicatedApply
-	var got sqldriver.ReplicatedApplyIdentity
+	var apply *clusterdriver.ReplicatedApply
+	var got clusterdriver.ReplicatedApplyIdentity
 	if state.verified != nil {
 		apply, got, err = state.verified.OpenActivatedApply(database, targetBase, bootstrap, replicatedApplyOptions(targetApply))
 	} else {
@@ -699,7 +700,7 @@ func (a *rf3SchemaActivator) drainPreflight(
 		state.mu.Unlock()
 		return nil, replicatedstate.SchemaTransitionView{}, false, errors.Join(err, schemainstall.ErrConflict)
 	}
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	if err != nil || !found {
 		state.mu.Unlock()
 		return nil, replicatedstate.SchemaTransitionView{}, false, err
@@ -720,7 +721,7 @@ func (a *rf3SchemaActivator) ObserveDrained(
 		return false, err
 	}
 	defer state.mu.Unlock()
-	drained, err := sqldriver.ObserveDrainedReplicatedSchemaSource(state.path, transition.Bytes())
+	drained, err := clusterdriver.ObserveDrainedReplicatedSchemaSource(state.path, transition.Bytes())
 	if err != nil || !drained {
 		return false, err
 	}
@@ -739,7 +740,7 @@ func (a *rf3SchemaActivator) DrainOld(
 		return schemainstall.ErrConflict
 	}
 	defer state.mu.Unlock()
-	if _, err = sqldriver.DrainPublishedReplicatedSchemaSource(state.path, transition.Bytes()); err != nil {
+	if _, err = clusterdriver.DrainPublishedReplicatedSchemaSource(state.path, transition.Bytes()); err != nil {
 		return err
 	}
 	for {

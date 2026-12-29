@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -227,7 +228,7 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 		r        *rangeInfo
 		prev     *nodeShardMeta
 		db       *sqldriver.Database
-		apply    *sqldriver.ReplicatedApply
+		apply    *clusterdriver.ReplicatedApply
 		identity raftmember.RuntimeIdentity
 		err      error
 	}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -37,7 +38,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/internal/topologyscheduler"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -106,7 +106,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	if err = os.WriteFile(policyPath, durableRF3ExternalPolicy(t, policyNodes), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	authorityProfile := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
+	authorityProfile := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
 		ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13,
 		RoutingVersion: 17, RouteGeneration: 1}
 	wal := rf3testfixture.DurableGatewayWALOptions()
@@ -120,15 +120,15 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	for index := range key.Material {
 		key.Material[index] = byte(index + 1)
 	}
-	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 64, RetryWindow: 16,
+	apply := clusterdriver.ReplicatedApplyOptions{MaxSessions: 64, RetryWindow: 16,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024,
-			MaxBytes: 384 << 20}, Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			MaxBytes: 384 << 20}, Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		}}
-	groupApply := [3]sqldriver.ReplicatedApplyOptions{apply, apply, apply}
+	groupApply := [3]clusterdriver.ReplicatedApplyOptions{apply, apply, apply}
 	groupApply[2].RequestLedgerCapacityBytes = 64 << 20
 	groupApply[2].RequestLedgerCleanupReserveBytes = 8 << 20
 	groupApply[2].RequestLedgerRangeIdentity = replication.Digest{0x91}
@@ -148,11 +148,11 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 		{`CREATE TABLE messages_email (PRIMARY KEY (key))`},
 		nil,
 	}
-	globalIndexes := [3][]sqldriver.ReplicatedGlobalIndexRelation{
+	globalIndexes := [3][]clusterdriver.ReplicatedGlobalIndexRelation{
 		nil,
 		{{Relation: 2, Table: "messages_email", IndexID: 41, Incarnation: 7,
 			LocatorCount: 1, Unique: true,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			BucketBits:    distribution.DefaultVirtualBucketBits}},
@@ -178,7 +178,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 		if digestErr != nil {
 			t.Fatal(digestErr)
 		}
-		logicalDigest, digestErr := sqldriver.ReplicatedRelationManifestDigest(probe.Base)
+		logicalDigest, digestErr := clusterdriver.ReplicatedRelationManifestDigest(probe.Base)
 		if digestErr != nil {
 			t.Fatal(digestErr)
 		}
@@ -1119,7 +1119,7 @@ func hotMutationIdentities(ordinal byte, distributionName, shard string) (identi
 
 func hotMutationRoute(identities [4]raftstore.Identity,
 	listeners [4]rf3testfixture.ProcessListeners, nodes [5]rafttransport.NodeID,
-	authority sqldriver.ReplicatedAuthorityProfile, digest replication.Digest,
+	authority clusterdriver.ReplicatedAuthorityProfile, digest replication.Digest,
 ) gateway.ReplicatedRoute {
 	route := gateway.ReplicatedRoute{Distribution: distribution.DistributionName(identities[0].Distribution),
 		Shard: distribution.ShardID(identities[0].Shard), Group: replicaProcessGroup(identities[0]),
@@ -1291,7 +1291,7 @@ func hotMutationControlManifest(t *testing.T, root string, groupNodes [3][5]raft
 	identities [4]raftstore.Identity, groupListeners [3][4]rf3testfixture.ProcessListeners,
 	credential rf3testfixture.Credential, roots, policy, gatewayControl string,
 	catalog *gateway.Snapshot,
-	apply sqldriver.ReplicatedApplyOptions,
+	apply clusterdriver.ReplicatedApplyOptions,
 ) []byte {
 	t.Helper()
 	nodes, listeners := groupNodes[0], groupListeners[0]

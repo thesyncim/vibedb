@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -48,7 +49,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/orderedkey"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -305,7 +305,7 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 
 	var (
 		runtime    *raftmember.Runtime
-		base       sqldriver.ReplicatedShardStoreIdentity
+		base       clusterdriver.ReplicatedShardStoreIdentity
 		readSource raftservice.ReadSource
 		buildErr   error
 	)
@@ -1492,7 +1492,7 @@ func processPulse(stop <-chan struct{}, pulse chan<- struct{}) {
 func buildProcessRuntime(
 	root string,
 	member uint64,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
 	return buildProcessRuntimeForRole(root, member, processDataRole)
 }
 
@@ -1500,17 +1500,17 @@ func buildProcessRuntimeForRole(
 	root string,
 	member uint64,
 	role processRuntimeRole,
-) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
+) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
 	if root == "" || member == 0 || member > processVoters {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, errors.New("invalid process runtime identity")
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, errors.New("invalid process runtime identity")
 	}
 	if role != processDataRole && role != processCatalogRole {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, errors.New("invalid process runtime role")
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, errors.New("invalid process runtime role")
 	}
 	identity := processStoreIdentityForRole(role, member)
 	key, err := processWALKeyFromEnvironment()
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, err
 	}
 	options := raftstore.Options{
 		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
@@ -1519,8 +1519,8 @@ func buildProcessRuntimeForRole(
 	// Test fixture only. Retain the expected identities independently of
 	// the SQL state and require an exact match when reopening the pair.
 	var expected struct {
-		Base  sqldriver.ReplicatedShardStoreIdentity
-		Apply sqldriver.ReplicatedApplyIdentity
+		Base  clusterdriver.ReplicatedShardStoreIdentity
+		Apply clusterdriver.ReplicatedApplyIdentity
 	}
 	identities := filepath.Join(root, "restart.json")
 	if os.Getenv(processRestartEnvironment) == "1" {
@@ -1538,7 +1538,7 @@ func buildProcessRuntimeForRole(
 		db, apply, err := raftmember.OpenBoundSQLWithApply(filepath.Join(root, "member.vdb"), wal, processAuthority(), expected.Base, expected.Apply,
 			// The shard waits as long: the kernel can hold the registered
 			// files of a killed io_uring owner after its exit.
-			sqldriver.ReplicatedOpenOptions{WriterLockContext: context.Background(), WriterLockDeadline: time.Now().Add(2 * time.Second)})
+			clusterdriver.ReplicatedOpenOptions{WriterLockContext: context.Background(), WriterLockDeadline: time.Now().Add(2 * time.Second)})
 		if err != nil {
 			return nil, expected.Base, nil, errors.Join(err, wal.Close())
 		}
@@ -1556,10 +1556,10 @@ func buildProcessRuntimeForRole(
 		options,
 	)
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, err
 	}
-	database, err := sqldriver.InitializeShardStore(
-		filepath.Join(root, "member.vdb"), sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(
+		filepath.Join(root, "member.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution:         distribution.DistributionName(identity.Distribution),
 			Shard:                distribution.ShardID(identity.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),
@@ -1567,10 +1567,10 @@ func buildProcessRuntimeForRole(
 	)
 	if err != nil {
 		_ = wal.Close()
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, err
 	}
-	closeBoth := func(cause error) (*raftmember.Runtime, sqldriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, errors.Join(cause, database.Close(), wal.Close())
+	closeBoth := func(cause error) (*raftmember.Runtime, clusterdriver.ReplicatedShardStoreIdentity, raftservice.ReadSource, error) {
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, errors.Join(cause, database.Close(), wal.Close())
 	}
 	session, err := database.NewSession(context.Background())
 	if err != nil {
@@ -1599,11 +1599,11 @@ func buildProcessRuntimeForRole(
 		return closeBoth(err)
 	}
 	apply, applyID, err := raftmember.OpenPreparedApply(
-		wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+		wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -1633,14 +1633,14 @@ func buildProcessRuntimeForRole(
 	}
 	runtime, err := raftmember.AdoptRuntime(wal, database, apply)
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, nil, err
 	}
 	return runtime, base, apply, nil
 }
 
 func buildProcessPeer(
 	runtime *raftmember.Runtime,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 	readSource raftservice.ReadSource,
 	listener *processPeerLinks,
 	member uint64, metrics *raftservice.ProgressMetrics,
@@ -2003,8 +2003,8 @@ func processStoreIdentityForRole(role processRuntimeRole, member uint64) raftsto
 	return processStoreIdentity(member)
 }
 
-func processAuthority() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func processAuthority() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
@@ -2024,7 +2024,7 @@ func processCommandFence(manifest [32]byte) raftservice.CommandFence {
 
 func processCommandFenceFromRuntime(
 	runtime raftmember.RuntimeIdentity,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) raftservice.CommandFence {
 	fence := processCommandFence(runtime.RelationManifestDigest)
 	authority := base.Binding.Authority

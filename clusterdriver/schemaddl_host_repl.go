@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -28,10 +29,10 @@ func (h schemaDDLHost) Valid() bool {
 	return h.a != nil && h.a.database != nil
 }
 
-func (h schemaDDLHost) Lock()    { h.a.database.mu.Lock() }
-func (h schemaDDLHost) RLock()   { h.a.database.mu.RLock() }
-func (h schemaDDLHost) Unlock()  { h.a.database.mu.Unlock() }
-func (h schemaDDLHost) RUnlock() { h.a.database.mu.RUnlock() }
+func (h schemaDDLHost) Lock()    { h.a.database.Lock() }
+func (h schemaDDLHost) RLock()   { h.a.database.RLock() }
+func (h schemaDDLHost) Unlock()  { h.a.database.Unlock() }
+func (h schemaDDLHost) RUnlock() { h.a.database.RUnlock() }
 
 func (h schemaDDLHost) CheckLocked() error {
 	return h.a.checkLocked()
@@ -42,11 +43,11 @@ func (h schemaDDLHost) CheckActivationBaseLocked() error {
 }
 
 func (h schemaDDLHost) Path() string {
-	return h.a.database.path
+	return h.a.database.Path()
 }
 
 func (h schemaDDLHost) DataDir() string {
-	return h.a.database.dataDir
+	return h.a.database.DataDir()
 }
 
 func (h schemaDDLHost) CaptureTable() *durable.Table {
@@ -159,21 +160,22 @@ func (h schemaDDLHost) Errors() schemaddl.Errors {
 		Closed:       ErrReplicatedApplyClosed,
 		Conflict:     ErrReplicatedSchemaDDLConflict,
 		CatalogImage: ErrReplicatedSchemaCatalogImage,
-		TxConflict:   ErrTransactionConflict,
+		TxConflict:   driver.ErrTransactionConflict,
 	}
 }
 
 func (h schemaDDLHost) ShadowSource() ([]byte, uint64, error) {
-	h.a.database.mu.RLock()
-	defer h.a.database.mu.RUnlock()
+	h.a.database.RLock()
+	defer h.a.database.RUnlock()
 	if err := h.a.checkLocked(); err != nil {
 		return nil, 0, err
 	}
 	if err := h.a.checkActivationBaseLocked(); err != nil {
 		return nil, 0, err
 	}
-	raw, err := appendCatalogJSON(nil, h.a.database.catalog)
-	return raw, h.a.database.catalog.getReplicatedShardStore().RelationSchemaGeneration, err
+	// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
+	raw, err := driver.AppendCatalogJSON(nil, h.a.database.Catalog())
+	return raw, h.a.database.Catalog().getReplicatedShardStore().RelationSchemaGeneration, err
 }
 
 func (h schemaDDLHost) ReadBuildRecord(root *os.Root) (schemaddl.BuildRecordView, bool, error) {
@@ -199,8 +201,9 @@ func (h schemaDDLHost) ValidateCatalogImage(raw []byte) (uint64, error) {
 }
 
 func (h schemaDDLHost) LowerShadowDDL(source []byte, statement *query.DMLStatement) (bool, bool, error) {
+	// TODO(seam): export CatalogFile / CatalogFileVibe in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
-	if err := decodeCatalogJSON(source, &decoded); err != nil {
+	if err := driver.DecodeCatalogJSON(source, &decoded); err != nil {
 		return false, false, err
 	}
 	target := catalogFile(decoded)
@@ -220,11 +223,11 @@ func (h schemaDDLHost) BuildShadowImage(
 	online := &schemaDDLOnlineCopy{capture: capture, source: source}
 	reserve := func(target *catalogFile) error {
 		if hasPrevious {
-			if err := reuseReservedSchemaDDLTarget(h.a.database.dataDir, target, previousCatalog); err != nil {
+			if err := reuseReservedSchemaDDLTarget(h.a.database.DataDir(), target, previousCatalog); err != nil {
 				return err
 			}
 		}
-		raw, err := appendCatalogJSON(nil, *target)
+		raw, err := driver.AppendCatalogJSON(nil, *target)
 		if err != nil {
 			return err
 		}
@@ -247,7 +250,7 @@ func (h schemaDDLHost) OpenReplayPlan(source, target []byte, sqlText, dataDir st
 		return nil, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
 	var sourceDecoded catalogFileVibe
-	if err := decodeCatalogJSON(source, &sourceDecoded); err != nil {
+	if err := driver.DecodeCatalogJSON(source, &sourceDecoded); err != nil {
 		return nil, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
 	sourceCatalog := catalogFile(sourceDecoded)
@@ -257,7 +260,7 @@ func (h schemaDDLHost) OpenReplayPlan(source, target []byte, sqlText, dataDir st
 		catalog:     catalog,
 		catalogRS:   catalogRS,
 		sourceRS:    sourceRS,
-		collections: newUint64Map[*durable.Table](len(catalogRS.Relations)),
+		collections: driver.NewUint64Map[*durable.Table](len(catalogRS.Relations)),
 	}
 	if parsed, pErr := sqlast.ParseStatement(sqlText); pErr == nil &&
 		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil {
@@ -267,7 +270,7 @@ func (h schemaDDLHost) OpenReplayPlan(source, target []byte, sqlText, dataDir st
 			if alt.Column.Path != nil && alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
 				addCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
 				if !strings.Contains(addCol, "/") {
-					defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalogRS.UserLimits.MaxDocumentBytes)
+					defaultVal, evalErr := driver.EvalClusterAddedColumnDefault(&alt.Column, catalogRS.UserLimits.MaxDocumentBytes)
 					if evalErr != nil {
 						plan.rowTransform.close()
 						return nil, evalErr
@@ -300,14 +303,14 @@ func (h schemaDDLHost) OpenReplayPlan(source, target []byte, sqlText, dataDir st
 					foundOld := false
 					for _, f := range srcMeta.Schema.Fields {
 						if f.Path == colPtr {
-							oldSQLType = jsonTypeFromStore(store.SchemaType(f.Types))
+							oldSQLType = driver.JSONTypeFromStore(store.SchemaType(f.Types))
 							required = f.Required
 							foundOld = true
 							break
 						}
 					}
-					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
-						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL, srcMeta)
+					if foundOld && driver.AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
+						conv, convErr := driver.NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL, srcMeta)
 						if convErr != nil {
 							plan.rowTransform.close()
 							return nil, convErr
@@ -510,11 +513,11 @@ func (p *schemaDDLReplayPlan) ShouldExpire(doc []byte) (bool, error) {
 func (p *schemaDDLReplayPlan) TransformAfter(after []byte, maxDocBytes int) ([]byte, error) {
 	switch {
 	case p.IsRenaming():
-		return rewriteJSONDocumentRenameColumn(after, p.rowTransform.renameOldKey, p.rowTransform.renameNewKey, maxDocBytes)
+		return driver.RewriteJSONDocumentRenameColumn(after, p.rowTransform.renameOldKey, p.rowTransform.renameNewKey, maxDocBytes)
 	case p.rowTransform.dropKey != "":
-		return RewriteJSONDocumentDropColumn(after, p.rowTransform.dropKey, maxDocBytes)
+		return driver.RewriteJSONDocumentDropColumn(after, p.rowTransform.dropKey, maxDocBytes)
 	case p.rowTransform.addDefaultKey != "":
-		return RewriteJSONDocumentAddDefaultColumn(after, p.rowTransform.addDefaultKey, p.rowTransform.addDefaultVal, maxDocBytes)
+		return driver.RewriteJSONDocumentAddDefaultColumn(after, p.rowTransform.addDefaultKey, p.rowTransform.addDefaultVal, maxDocBytes)
 	case p.rowTransform.typeConv != nil:
 		return p.rowTransform.typeConv.ConvertDocument(after, maxDocBytes)
 	default:
@@ -523,7 +526,7 @@ func (p *schemaDDLReplayPlan) TransformAfter(after []byte, maxDocBytes int) ([]b
 }
 
 func (p *schemaDDLReplayPlan) ReverseRename(doc []byte, maxDocBytes int) ([]byte, error) {
-	return rewriteJSONDocumentRenameColumn(doc, p.rowTransform.renameNewKey, p.rowTransform.renameOldKey, maxDocBytes)
+	return driver.RewriteJSONDocumentRenameColumn(doc, p.rowTransform.renameNewKey, p.rowTransform.renameOldKey, maxDocBytes)
 }
 
 func (p *schemaDDLReplayPlan) ValidateRowChecks(targetID schemaddl.RelationID, doc []byte) error {
@@ -535,7 +538,7 @@ func (p *schemaDDLReplayPlan) ValidateRowChecks(targetID schemaddl.RelationID, d
 	if m == nil || len(m.Checks) == 0 {
 		return nil
 	}
-	return m.validateRowChecks(doc, false, ExprEnv{})
+	return driver.AsTableMetaOps(m).ValidateRowChecks(doc, false, driver.ExprEnv{})
 }
 
 var (

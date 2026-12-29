@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -30,8 +31,8 @@ const (
 var learnerInstallFaultHook func(learnerInstallFaultPoint) error
 
 var (
-	learnerInstallCloseStage    = (*sqldriver.ReplicatedSnapshotStage).Close
-	learnerInstallCloseApply    = (*sqldriver.ReplicatedApply).Close
+	learnerInstallCloseStage    = (*clusterdriver.ReplicatedSnapshotStage).Close
+	learnerInstallCloseApply    = (*clusterdriver.ReplicatedApply).Close
 	learnerInstallCloseDatabase = (*sqldriver.Database).Close
 	learnerInstallCloseWAL      = (*raftstore.Store).Close
 	learnerInstallCloseRuntime  = (*raftmember.Runtime).Close
@@ -50,8 +51,8 @@ func learnerInstallFault(point learnerInstallFaultPoint) error {
 // failed Close can make an Apply, Database, WAL, or Runtime unreachable.
 type LearnerInstallSettlement struct {
 	mu       sync.Mutex
-	stage    *sqldriver.ReplicatedSnapshotStage
-	apply    *sqldriver.ReplicatedApply
+	stage    *clusterdriver.ReplicatedSnapshotStage
+	apply    *clusterdriver.ReplicatedApply
 	database *sqldriver.Database
 	wal      *raftstore.Store
 	runtime  *raftmember.Runtime
@@ -67,7 +68,7 @@ type LearnerInstallSettlement struct {
 // bootstrap journal.
 type NodeLearnerInstallFunc func(
 	context.Context, Descriptor, replicatedstate.SnapshotArtifactManifest, *pb.Snapshot,
-	*sqldriver.Database, *sqldriver.ReplicatedApply,
+	*sqldriver.Database, *clusterdriver.ReplicatedApply,
 ) (raftmember.RuntimeIdentity, error)
 
 // Close retries cleanup of the exact retained owner. It is monotonic: a
@@ -125,8 +126,8 @@ type LearnerInstallPlan struct {
 	Context context.Context
 	Budget  *migrationbudget.Budget
 
-	SQLIdentity       sqldriver.ReplicatedShardStoreIdentity
-	ApplyOptions      sqldriver.ReplicatedApplyOptions
+	SQLIdentity       clusterdriver.ReplicatedShardStoreIdentity
+	ApplyOptions      clusterdriver.ReplicatedApplyOptions
 	StageOptions      replicatedstate.SnapshotArtifactStageOptions
 	StaticBootstrap   *pb.Snapshot
 	ExpectedConfState *pb.ConfState
@@ -135,7 +136,7 @@ type LearnerInstallPlan struct {
 	WALIdentity raftstore.Identity
 	WALKey      raftstore.Key
 	WALOptions  raftstore.Options
-	Authority   sqldriver.ReplicatedAuthorityProfile
+	Authority   clusterdriver.ReplicatedAuthorityProfile
 	Host        *multiraft.Host
 	Settlement  *LearnerInstallSettlement
 	// NodeInstall selects the node-wide durability/adoption path. It is
@@ -178,7 +179,7 @@ func InstallPublishedLearner(plan LearnerInstallPlan) (raftmember.RuntimeIdentit
 	if err != nil {
 		return raftmember.RuntimeIdentity{}, err
 	}
-	var activation sqldriver.ReplicatedChildActivation
+	var activation clusterdriver.ReplicatedChildActivation
 	resumed := false
 	if len(cursor) != 0 {
 		activation, resumed, err = plan.Database.ResumeReplicatedSnapshotActivation(

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
@@ -22,25 +23,24 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
-	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 func TestRestoredApplyMatchesCurrentFormatAndExactOptions(t *testing.T) {
-	options := driver.ReplicatedApplyOptions{MaxSessions: 8, RetryWindow: 4}
-	identity := driver.ReplicatedApplyIdentity{Format: driver.ReplicatedApplyFormat,
+	options := clusterdriver.ReplicatedApplyOptions{MaxSessions: 8, RetryWindow: 4}
+	identity := clusterdriver.ReplicatedApplyIdentity{Format: clusterdriver.ReplicatedApplyFormat,
 		Storage: "prepared", ValidationDigest: [32]byte{1}, MaxSessions: 8, RetryWindow: 4}
 	if !restoredApplyMatchesPrepare(identity, options) {
 		t.Fatal("exact current-format restored apply rejected")
 	}
-	for _, mutate := range []func(*driver.ReplicatedApplyIdentity){
-		func(i *driver.ReplicatedApplyIdentity) { i.Format++ },
-		func(i *driver.ReplicatedApplyIdentity) { i.MaxSessions++ },
-		func(i *driver.ReplicatedApplyIdentity) { i.RetryWindow++ },
-		func(i *driver.ReplicatedApplyIdentity) { i.Storage = "" },
-		func(i *driver.ReplicatedApplyIdentity) { i.ValidationDigest = [32]byte{} },
-		func(i *driver.ReplicatedApplyIdentity) { i.RequestLedgerCapacityBytes++ },
+	for _, mutate := range []func(*clusterdriver.ReplicatedApplyIdentity){
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.Format++ },
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.MaxSessions++ },
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.RetryWindow++ },
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.Storage = "" },
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.ValidationDigest = [32]byte{} },
+		func(i *clusterdriver.ReplicatedApplyIdentity) { i.RequestLedgerCapacityBytes++ },
 	} {
 		changed := identity
 		mutate(&changed)
@@ -115,11 +115,11 @@ type adoptTestRestoreGlobalIndex struct {
 func adoptTestCreateSourceArtifact(
 	t *testing.T,
 	schema adoptTestRestoreSchema,
-	sourceBinding, targetBinding driver.ReplicatedShardStoreBinding,
+	sourceBinding, targetBinding clusterdriver.ReplicatedShardStoreBinding,
 ) ([]byte, replicatedstate.SnapshotArtifactManifest, [32]byte, [32]byte) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), schema.BaseTable+".vdb")
-	db, err := driver.InitializeShardStore(path, driver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(schema.Distribution),
 		Shard:                distribution.ShardID(schema.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(schema.AllocationGeneration),
@@ -148,16 +148,16 @@ func adoptTestCreateSourceArtifact(
 	if err := sess.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var identity driver.ReplicatedShardStoreIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
 	if len(schema.GlobalIndexes) == 0 {
 		identity, err = db.BindReplicatedShardStore(sourceBinding, schema.BaseTable)
 	} else {
-		relations := make([]driver.ReplicatedGlobalIndexRelation, 0, len(schema.GlobalIndexes))
+		relations := make([]clusterdriver.ReplicatedGlobalIndexRelation, 0, len(schema.GlobalIndexes))
 		for _, g := range schema.GlobalIndexes {
-			relations = append(relations, driver.ReplicatedGlobalIndexRelation{
+			relations = append(relations, clusterdriver.ReplicatedGlobalIndexRelation{
 				Relation: g.Relation, Table: g.Table, IndexID: g.IndexID, Incarnation: g.Incarnation,
 				LocatorCount: g.LocatorCount, Unique: g.Unique,
-				KeyEncoding: driver.ReplicatedRelationKeyEncoding(g.KeyEncoding),
+				KeyEncoding: clusterdriver.ReplicatedRelationKeyEncoding(g.KeyEncoding),
 				KeyArity:    g.KeyArity, TupleVersion: distribution.TupleVersion(g.TupleVersion),
 				MapperVersion: distribution.MapperVersion(g.MapperVersion), BucketBits: g.BucketBits,
 			})
@@ -175,7 +175,7 @@ func adoptTestCreateSourceArtifact(
 	if err != nil {
 		t.Fatal(err)
 	}
-	logicalDigest, err := driver.ReplicatedRelationManifestDigest(identity)
+	logicalDigest, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 	targetIncarnation := [16]byte{0x42, 1}
 	sourceClusterID := [16]byte{0x31, 1}
 	sourceIncarnation := [16]byte{0x32, 1}
-	authority := driver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 1, OwnershipEpoch: 1,
 		SchemaGeneration: 13, RoutingVersion: 1, RouteGeneration: 1,
 	}
@@ -252,7 +252,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 			GlobalIndexes: []adoptTestRestoreGlobalIndex{{
 				Relation: 2, Table: "email_claims", IndexID: 41, Incarnation: 7,
 				LocatorCount: 1, Unique: true,
-				KeyEncoding:   uint8(driver.ReplicatedRelationKeyCanonicalTuple),
+				KeyEncoding:   uint8(clusterdriver.ReplicatedRelationKeyCanonicalTuple),
 				KeyArity:      1,
 				TupleVersion:  uint32(distribution.CurrentTupleVersion),
 				MapperVersion: uint32(distribution.NativeMapperVersion),
@@ -279,7 +279,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 			ClusterID: targetClusterID, ClusterIncarnation: targetIncarnation, TopologyRecoveryEpoch: 2,
 			ShardIncarnation: [16]byte{0x70, byte(ord + 1)}, GroupID: [16]byte{0x80, byte(ord + 1)},
 		}
-		sourceBinding := driver.ReplicatedShardStoreBinding{
+		sourceBinding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: sourceGroup.ClusterID, ClusterIncarnation: sourceGroup.ClusterIncarnation,
 			TopologyRecoveryEpoch: sourceGroup.TopologyRecoveryEpoch,
 			Distribution:          schemas[ord].Distribution, Shard: schemas[ord].Shard,
@@ -287,7 +287,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 			ShardIncarnation:     sourceGroup.ShardIncarnation, GroupID: sourceGroup.GroupID,
 			MemberID: 1, StoreID: [16]byte{0x90, byte(ord + 1)}, Authority: sourceAuthority,
 		}
-		targetBinding := driver.ReplicatedShardStoreBinding{
+		targetBinding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: targetGroup.ClusterID, ClusterIncarnation: targetGroup.ClusterIncarnation,
 			TopologyRecoveryEpoch: targetGroup.TopologyRecoveryEpoch,
 			Distribution:          schemas[ord].Distribution, Shard: schemas[ord].Shard,
@@ -494,10 +494,10 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 		MemberID:              1, StoreID: idString(targets[1].Replicas[0].Store[:]),
 		Table: schemas[1].BaseTable, CreateTable: schemas[1].DDL[0],
 		SchemaStatements: schemas[1].DDL[1:],
-		GlobalIndexes: []driver.ReplicatedGlobalIndexRelation{{
+		GlobalIndexes: []clusterdriver.ReplicatedGlobalIndexRelation{{
 			Relation: 2, Table: "email_claims", IndexID: 41, Incarnation: 7,
 			LocatorCount: 1, Unique: true,
-			KeyEncoding:   driver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -26,6 +26,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/dbjob"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -64,18 +65,18 @@ type sequentialSchemaReplica struct {
 	storeID     [16]byte
 	vdbPath     string
 	db          *sqldriver.Database
-	apply       *sqldriver.ReplicatedApply
-	base        sqldriver.ReplicatedShardStoreIdentity
-	applyID     sqldriver.ReplicatedApplyIdentity
+	apply       *clusterdriver.ReplicatedApply
+	base        clusterdriver.ReplicatedShardStoreIdentity
+	applyID     clusterdriver.ReplicatedApplyIdentity
 	bootstrap   *pb.Snapshot
-	applyOpts   sqldriver.ReplicatedApplyOptions
+	applyOpts   clusterdriver.ReplicatedApplyOptions
 	backend     *schemainstall.DirectoryBackend
 	journal     *schemainstall.FileJournal
 	installer   *schemainstall.Installer
 	controlSvc  *schemainstall.ControlService
 	buildSvc    *schemainstall.BuildControlService
 	fenced      bool
-	verified    *sqldriver.VerifiedReplicatedSchemaTarget
+	verified    *clusterdriver.VerifiedReplicatedSchemaTarget
 	committed   []byte
 	committedAt uint64
 }
@@ -144,12 +145,12 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 		MaxDocuments: 1024,
 		MaxBytes:     384 << 20,
 	}
-	applyOpts := sqldriver.ReplicatedApplyOptions{
+	applyOpts := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 128,
 		RetryWindow: 8,
 		TxnLimits:   limits,
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -186,7 +187,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 		repDir := t.TempDir()
 		vdbPath := filepath.Join(repDir, fmt.Sprintf("member-%d.vdb", memberID))
 
-		db, err := sqldriver.InitializeShardStore(vdbPath, sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(vdbPath, clusterdriver.ShardStoreBinding{
 			Distribution:         distName,
 			Shard:                shardID,
 			AllocationGeneration: 1,
@@ -210,7 +211,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 			_ = db.Close()
 			t.Fatalf("seed CREATE TABLE(m%d): %v", memberID, err)
 		}
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID:             dataGroup.ClusterID,
 			ClusterIncarnation:    dataGroup.ClusterIncarnation,
 			TopologyRecoveryEpoch: dataGroup.TopologyRecoveryEpoch,
@@ -221,7 +222,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 			GroupID:               dataGroup.GroupID,
 			MemberID:              memberID,
 			StoreID:               storeID,
-			Authority: sqldriver.ReplicatedAuthorityProfile{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: 1,
 				ProtectionEpoch:        1,
 				OwnershipEpoch:         1,
@@ -251,7 +252,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 		}
 		if m == 0 {
 			manifestDigest = gotManifest
-			logicalDigest, err = sqldriver.ReplicatedRelationManifestDigest(base)
+			logicalDigest, err = clusterdriver.ReplicatedRelationManifestDigest(base)
 			if err != nil {
 				t.Fatalf("ReplicatedRelationManifestDigest: %v", err)
 			}
@@ -807,16 +808,16 @@ func (f *sequentialSchemaFixture) applyDataCommand(command []byte) (uint64, []by
 }
 
 func (f *sequentialSchemaFixture) settlePriorLocked(ctx context.Context, rep *sequentialSchemaReplica) error {
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
 	if err != nil || !found {
 		return err
 	}
-	drained, err := sqldriver.ObserveDrainedReplicatedSchemaSource(rep.vdbPath, transition.Bytes())
+	drained, err := clusterdriver.ObserveDrainedReplicatedSchemaSource(rep.vdbPath, transition.Bytes())
 	if err != nil {
 		return err
 	}
 	if !drained {
-		if _, err = sqldriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, transition.Bytes()); err != nil {
+		if _, err = clusterdriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, transition.Bytes()); err != nil {
 			return err
 		}
 	}
@@ -848,7 +849,7 @@ func (rep *sequentialSchemaReplica) BuildSchemaShadow(ctx context.Context, reque
 		return false, schemainstall.ErrConflict
 	}
 	retained, observeErr := rep.apply.ObserveReplicatedSchemaDDLShadow(request.Operation)
-	if observeErr != nil && !errors.Is(observeErr, sqldriver.ErrReplicatedSchemaDDLConflict) {
+	if observeErr != nil && !errors.Is(observeErr, clusterdriver.ErrReplicatedSchemaDDLConflict) {
 		return false, observeErr
 	}
 	if !retained {
@@ -873,8 +874,8 @@ func (rep *sequentialSchemaReplica) BuildSchemaShadow(ctx context.Context, reque
 	return shadow.NoOp, err
 }
 
-func (rep *sequentialSchemaReplica) BuildSchema(ctx context.Context, request schemainstall.BuildRequest, sql string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
-	var target sqldriver.ReplicatedSchemaDDLTarget
+func (rep *sequentialSchemaReplica) BuildSchema(ctx context.Context, request schemainstall.BuildRequest, sql string) (clusterdriver.ReplicatedSchemaDDLTarget, error) {
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if _, err := schemainstall.BuildRequestDigest(request); err != nil ||
 		uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return target, errors.Join(err, schemainstall.ErrInvalid)
@@ -902,10 +903,10 @@ func (rep *sequentialSchemaReplica) BuildSchema(ctx context.Context, request sch
 }
 
 func (rep *sequentialSchemaReplica) ResumeSchemaBuild(ctx context.Context, operation [32]byte, group raftmember.GroupKey) (
-	schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error,
+	schemainstall.BuildRequest, string, clusterdriver.ReplicatedSchemaDDLTarget, bool, error,
 ) {
 	var request schemainstall.BuildRequest
-	var target sqldriver.ReplicatedSchemaDDLTarget
+	var target clusterdriver.ReplicatedSchemaDDLTarget
 	if ctx == nil || operation == ([32]byte{}) || group != rep.fixture.group {
 		return request, "", target, false, schemainstall.ErrInvalid
 	}
@@ -932,7 +933,7 @@ func (rep *sequentialSchemaReplica) ResumeSchemaBuild(ctx context.Context, opera
 	if err != nil || !found {
 		return request, "", target, false, errors.Join(err, schemainstall.ErrMissing)
 	}
-	publishedTransition, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
+	publishedTransition, published, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
 	if err != nil {
 		return request, "", target, false, err
 	}
@@ -974,7 +975,7 @@ func (rep *sequentialSchemaReplica) ObserveStaged(_ context.Context, request sch
 	if err != nil {
 		return [32]byte{}, false, err
 	}
-	return sqldriver.ObservePreparedReplicatedSchemaTarget(rep.vdbPath, raw, request.Operation)
+	return clusterdriver.ObservePreparedReplicatedSchemaTarget(rep.vdbPath, raw, request.Operation)
 }
 
 func (rep *sequentialSchemaReplica) Stage(ctx context.Context, request schemainstall.Request, _ [32]byte, _ string) ([32]byte, error) {
@@ -1044,7 +1045,7 @@ func (rep *sequentialSchemaReplica) Commit(ctx context.Context, request schemain
 			return casErr
 		}
 		coordTarget := sha256.Sum256(authorization.PreparedGroupRoot[:])
-		auth := sqldriver.ReplicatedSchemaTransitionAuthority{
+		auth := clusterdriver.ReplicatedSchemaTransitionAuthority{
 			RequestDigest: request.Operation, AuthorizationDigest: authDigest,
 			CatalogCASDigest: cas, CoordinationSequence: authorization.TargetCatalogGeneration,
 			CoordinationSource: authorization.PreparedGroupRoot, CoordinationTarget: coordTarget,
@@ -1089,7 +1090,7 @@ func (rep *sequentialSchemaReplica) Commit(ctx context.Context, request schemain
 		}
 		authDigest := schemainstall.AuthorizationDigest(authorization)
 		coordTarget := sha256.Sum256(authorization.PreparedGroupRoot[:])
-		auth := sqldriver.ReplicatedSchemaTransitionAuthority{
+		auth := clusterdriver.ReplicatedSchemaTransitionAuthority{
 			RequestDigest: request.Operation, AuthorizationDigest: authDigest,
 			CoordinationSequence: authorization.TargetCatalogGeneration,
 			CoordinationSource:   authorization.PreparedGroupRoot, CoordinationTarget: coordTarget,
@@ -1120,7 +1121,7 @@ func (rep *sequentialSchemaReplica) Activate(ctx context.Context, request schema
 	if rep.base.Binding.Authority.SchemaGeneration == request.ToSchemaGeneration && !rep.fenced {
 		return nil
 	}
-	targetBase, targetApply, found, err := sqldriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
+	targetBase, targetApply, found, err := clusterdriver.PublishedReplicatedSchemaActivationIdentity(rep.vdbPath)
 	if err != nil || !found {
 		return errors.Join(err, schemainstall.ErrOutcomeUnknown)
 	}
@@ -1132,11 +1133,11 @@ func (rep *sequentialSchemaReplica) Activate(ctx context.Context, request schema
 		_ = rep.db.Close()
 		rep.db = nil
 	}
-	var openOpts []sqldriver.ReplicatedOpenOptions
+	var openOpts []clusterdriver.ReplicatedOpenOptions
 	if rep.index != 0 {
-		openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(rep.committed)}}
+		openOpts = []clusterdriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(rep.committed)}}
 	}
-	nextDB, err := sqldriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
+	nextDB, err := clusterdriver.OpenReplicatedShardStoreWithApply(rep.vdbPath, targetBase, targetApply, openOpts...)
 	if err != nil {
 		return err
 	}
@@ -1154,11 +1155,11 @@ func (rep *sequentialSchemaReplica) Activate(ctx context.Context, request schema
 func (rep *sequentialSchemaReplica) ObserveDrained(ctx context.Context, _ schemainstall.Request, _ schemainstall.Authorization, _ schemainstall.DrainProof, _ [32]byte) (bool, error) {
 	rep.mu.Lock()
 	defer rep.mu.Unlock()
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
 	if err != nil || !found {
 		return false, err
 	}
-	drained, err := sqldriver.ObserveDrainedReplicatedSchemaSource(rep.vdbPath, transition.Bytes())
+	drained, err := clusterdriver.ObserveDrainedReplicatedSchemaSource(rep.vdbPath, transition.Bytes())
 	if err != nil || !drained {
 		return false, err
 	}
@@ -1173,11 +1174,11 @@ func (rep *sequentialSchemaReplica) DrainOld(ctx context.Context, request schema
 	}
 	rep.mu.Lock()
 	defer rep.mu.Unlock()
-	transition, found, err := sqldriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
+	transition, found, err := clusterdriver.ObservePublishedReplicatedSchemaTransition(rep.vdbPath)
 	if err != nil || !found {
 		return errors.Join(err, schemainstall.ErrConflict)
 	}
-	if _, err = sqldriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, transition.Bytes()); err != nil {
+	if _, err = clusterdriver.DrainPublishedReplicatedSchemaSource(rep.vdbPath, transition.Bytes()); err != nil {
 		return err
 	}
 	for {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/pkg/dbimage"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
@@ -225,7 +226,7 @@ func TestPromotionColumnar(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var id sqldriver.ReplicatedShardStoreIdentity
+			var id clusterdriver.ReplicatedShardStoreIdentity
 			if err = id.UnmarshalJSON(raw); err != nil || len(id.Relations) != 1 || !id.Relations[0].Columnar {
 				t.Fatalf("wrong promoted layout in %s: %v", member, err)
 			}

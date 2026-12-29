@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -600,7 +600,7 @@ func TestWALMaintenanceWorkerPanicIsStickyAndReopensGate(t *testing.T) {
 	cluster := newLiveClusterOf(t, 128, 1)
 	m := cluster.elect()
 	previous := walGenerationCapture
-	walGenerationCapture = func(*sqldriver.ReplicatedApply, sqldriver.WALBaseCaptureOptions) (*sqldriver.WALBasePreparation, error) {
+	walGenerationCapture = func(*clusterdriver.ReplicatedApply, clusterdriver.WALBaseCaptureOptions) (*clusterdriver.WALBasePreparation, error) {
 		panic("injected capture panic")
 	}
 	t.Cleanup(func() {

@@ -70,6 +70,7 @@ type ClusterCodec interface {
 type IndexMetaView struct {
 	Name   string
 	Paths  []string
+	Method string
 	Unique bool
 }
 
@@ -219,7 +220,9 @@ type ConnectorHost interface {
 	Lock()
 	Unlock()
 	Closed() bool
+	SetClosed(closed bool)
 	Refs() int
+	IncrementRefs()
 	Exclusive() bool
 	SetExclusive(exclusive bool)
 	Driver() DriverHost
@@ -415,7 +418,7 @@ func (h tableMetaHost) Indexes() []IndexMetaView {
 	}
 	out := make([]IndexMetaView, len(h.m.Indexes))
 	for i, idx := range h.m.Indexes {
-		out[i] = IndexMetaView{Name: idx.Name, Paths: idx.Paths, Unique: idx.Unique}
+		out[i] = IndexMetaView{Name: idx.Name, Paths: idx.Paths, Method: idx.Method, Unique: idx.Unique}
 	}
 	return out
 }
@@ -767,10 +770,20 @@ func (c *dbConnector) connectorHost() ConnectorHost {
 	return connectorHost{c: c}
 }
 
-func (h connectorHost) Lock()                { h.c.mu.Lock() }
-func (h connectorHost) Unlock()              { h.c.mu.Unlock() }
-func (h connectorHost) Closed() bool         { return h.c == nil || h.c.closed }
-func (h connectorHost) Refs() int            { return h.c.refs }
+func (h connectorHost) Lock()        { h.c.mu.Lock() }
+func (h connectorHost) Unlock()      { h.c.mu.Unlock() }
+func (h connectorHost) Closed() bool { return h.c == nil || h.c.closed }
+func (h connectorHost) SetClosed(v bool) {
+	if h.c != nil {
+		h.c.closed = v
+	}
+}
+func (h connectorHost) Refs() int { return h.c.refs }
+func (h connectorHost) IncrementRefs() {
+	if h.c != nil {
+		h.c.refs++
+	}
+}
 func (h connectorHost) Exclusive() bool      { return h.c.isExclusive() }
 func (h connectorHost) SetExclusive(v bool)  { h.c.setExclusive(v) }
 func (h connectorHost) Driver() DriverHost   { return h.c.db.driverHost() }

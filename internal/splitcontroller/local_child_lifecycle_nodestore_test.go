@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -72,7 +73,7 @@ type stagedSplitChildFixture struct {
 	plan            *Plan
 	target          ChildTarget
 	database        *sqldriver.Database
-	stage           *sqldriver.ReplicatedChildStage
+	stage           *clusterdriver.ReplicatedChildStage
 	staticBootstrap *pb.Snapshot
 	certificate     rangesplit.CutoverCertificate
 }
@@ -130,7 +131,7 @@ func newStagedSplitChildFixture(t *testing.T, salt byte) stagedSplitChildFixture
 	}
 
 	childDBPath := filepath.Join(t.TempDir(), "child.vdb")
-	db, err := sqldriver.InitializeShardStore(childDBPath, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(childDBPath, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(target.SQL.Binding.Distribution),
 		Shard:                distribution.ShardID(target.SQL.Binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(target.SQL.Binding.AllocationGeneration),
@@ -172,19 +173,19 @@ func newStagedSplitChildFixture(t *testing.T, salt byte) stagedSplitChildFixture
 	target.SQL = base
 	plan.targets[1] = target
 
-	applyOpts := sqldriver.ReplicatedApplyOptions{
+	applyOpts := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: 4,
 		RetryWindow: 8,
 		TxnLimits:   durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{"/tenant"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         plan.children[1].Range,
 		},
 	}
-	reservedApply, err := sqldriver.NewReplicatedChildApplyIdentity(
+	reservedApply, err := clusterdriver.NewReplicatedChildApplyIdentity(
 		base, strings.Repeat("a", 64), strings.Repeat("b", 64), applyOpts,
 	)
 	if err != nil {
@@ -688,7 +689,7 @@ func TestLocalChildLifecycleSharedNodeStoreValidation(t *testing.T) {
 
 	baseOpts := LocalChildLifecycleOptions{
 		Child:                 1,
-		Stage:                 new(sqldriver.ReplicatedChildStage),
+		Stage:                 new(clusterdriver.ReplicatedChildStage),
 		Database:              new(sqldriver.Database),
 		StaticBootstrap:       new(pb.Snapshot),
 		NodeStore:             nodeStore,

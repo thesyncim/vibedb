@@ -8,10 +8,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const maxGatewaySchemaRolloutManifestBytes = 4 << 20
@@ -63,7 +63,7 @@ func buildGatewaySchemaRolloutPlans(
 			clear(bundle)
 			return operation, nil, errors.Join(err, gateway.ErrSchemaRollout)
 		}
-		if _, err = sqldriver.ValidateReplicatedSchemaCatalogImage(bundle); err != nil {
+		if _, err = clusterdriver.ValidateReplicatedSchemaCatalogImage(bundle); err != nil {
 			clear(bundle)
 			return operation, nil, err
 		}

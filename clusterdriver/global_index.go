@@ -2,10 +2,11 @@ package clusterdriver
 
 import (
 	"context"
-	sqldriver "database/sql/driver"
+	stdsqldriver "database/sql/driver"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -28,7 +29,9 @@ const globalIndexMarkerKey = replread.GlobalIndexMarkerKey
 
 // ApplyGlobalIndexMutation stages one byte-native global-index entry in the
 // active SQL transaction.
-func (s *Session) ApplyGlobalIndexMutation(
+// TODO(seam): Session unexported ready/fail/state/conn/tx are not exposed on sql/driver.Session.
+func ApplyGlobalIndexMutation(
+	s *sqldriver.Session,
 	ctx context.Context,
 	relation string,
 	indexID, incarnation uint64,
@@ -39,11 +42,11 @@ func (s *Session) ApplyGlobalIndexMutation(
 	if err := s.ready(ctx); err != nil {
 		return false, err
 	}
-	if s.state != SessionInTransaction || s.conn.tx == nil {
-		return false, ErrNoTransaction
+	if s.state != sqldriver.SessionInTransaction || s.conn.tx == nil {
+		return false, sqldriver.ErrNoTransaction
 	}
 	if s.conn.tx.refusesWrites() {
-		return false, s.fail(ErrReadOnlyTransaction)
+		return false, s.fail(sqldriver.ErrReadOnlyTransaction)
 	}
 	host := globalIndexWriteHost{s: s, tx: s.conn.tx, relation: relation}
 	changed, err = replread.ApplyGlobalIndexMutation(ctx, &host, replread.GlobalIndexMutation{
@@ -64,7 +67,8 @@ func (s *Session) ApplyGlobalIndexMutation(
 
 // LookupGlobalIndex reads one complete key from a gateway-maintained global
 // index relation at a single durable snapshot.
-func (s *Session) LookupGlobalIndex(
+func LookupGlobalIndex(
+	s *sqldriver.Session,
 	ctx context.Context,
 	relation string,
 	indexID, incarnation uint64,
@@ -76,38 +80,40 @@ func (s *Session) LookupGlobalIndex(
 	visit func(locator []byte) error,
 ) error {
 	keys := [...][]byte{keyTuple}
-	return s.LookupGlobalIndexKeys(
-		ctx, relation, indexID, incarnation, keys[:], locatorCount,
+	return LookupGlobalIndexKeys(
+		s, ctx, relation, indexID, incarnation, keys[:], locatorCount,
 		unique, maxRows, maxBytes, visit,
 	)
 }
 
-func (core *database) validateGlobalIndexRelationLocked(
+func validateGlobalIndexRelationLocked(
+	core sqldriver.DriverStoreOps,
 	relation string,
 	indexID, incarnation uint64,
 	keyTuples [][]byte,
 	locatorCount uint8,
 	unique bool,
 	requireReplicated bool,
-) (*table, bool, error) {
-	if core.closed {
-		return nil, false, sqldriver.ErrBadConn
+) (sqldriver.TableHost, bool, error) {
+	if core.Closed() {
+		return nil, false, stdsqldriver.ErrBadConn
 	}
-	table := core.tables.get(relation)
-	if table == nil {
-		return nil, false, fmt.Errorf("%w: %q", ErrTableNotFound, relation)
+	table, ok := core.LookupTableHost(relation)
+	if !ok || table == nil {
+		return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableNotFound, relation)
 	}
-	if table.schema != nil || len(table.meta.Indexes) != 0 {
+	// TODO(seam): TableHost does not expose table.schema != nil directly.
+	if table.MetaOps() != nil && len(table.MetaOps().Indexes()) != 0 {
 		return nil, false, fmt.Errorf(
 			"%w: relation %q must be schemaless and locally unindexed",
 			ErrGlobalIndexRelation, relation,
 		)
 	}
 	replicatedRelation, replicated := core.catalog.getReplicatedShardStore().globalIndexRelation(relation)
-	checkLimits := requireReplicated || table.collection != nil
+	checkLimits := requireReplicated || table.Durable() != nil
 	maxKeyBytes := 0
 	if checkLimits {
-		limits, limitsErr := table.mutationLimits()
+		limits, limitsErr := table.MutationLimits()
 		if limitsErr != nil {
 			return nil, false, limitsErr
 		}
@@ -125,7 +131,8 @@ func (core *database) validateGlobalIndexRelationLocked(
 
 // LookupGlobalIndexKeys reads a strictly ordered, deduplicated finite key set
 // from one gateway-maintained global index relation at one durable snapshot.
-func (s *Session) LookupGlobalIndexKeys(
+func LookupGlobalIndexKeys(
+	s *sqldriver.Session,
 	ctx context.Context,
 	relation string,
 	indexID, incarnation uint64,
@@ -139,28 +146,29 @@ func (s *Session) LookupGlobalIndexKeys(
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
-	if s.state != SessionIdle {
-		return ErrTransactionActive
+	if s.state != sqldriver.SessionIdle {
+		return sqldriver.ErrTransactionActive
 	}
 	if err := replread.ValidateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
 		return err
 	}
 
 	core := s.conn.db
-	if err := rlockContext(ctx, &core.mu); err != nil {
+	if err := sqldriver.RlockContext(ctx, &core.mu); err != nil {
 		return err
 	}
-	table, replicated, vErr := core.validateGlobalIndexRelationLocked(relation, indexID, incarnation, keyTuples, locatorCount, unique, false)
+	table, replicated, vErr := validateGlobalIndexRelationLocked(core, relation, indexID, incarnation, keyTuples, locatorCount, unique, false)
 	if vErr != nil {
-		core.mu.RUnlock()
+		core.RUnlock()
 		return vErr
 	}
-	if table.collection == nil {
-		core.mu.RUnlock()
+	collection := table.Durable()
+	if collection == nil {
+		core.RUnlock()
 		return nil
 	}
-	snapshot, snapshotErr := table.collection.Snapshot()
-	core.mu.RUnlock()
+	snapshot, snapshotErr := collection.Snapshot()
+	core.RUnlock()
 	if snapshotErr != nil {
 		return snapshotErr
 	}
@@ -172,7 +180,7 @@ func (s *Session) LookupGlobalIndexKeys(
 		}
 	}
 	return replread.LookupGlobalIndexSnapshotKeys(
-		ctx, contextCheckpoint, snapshot, &s.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+		ctx, sqldriver.ContextCheckpoint, snapshot, &s.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
 	)
 }
 
@@ -191,9 +199,9 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	visit func(locator []byte) error,
 ) error {
 	if reader == nil || reader.conn.db == nil || reader.conn.tx == nil {
-		return ErrSessionClosed
+		return sqldriver.ErrSessionClosed
 	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := sqldriver.ContextCheckpoint(ctx); err != nil {
 		return err
 	}
 	if err := replread.ValidateGlobalIndexLookupArgs(relation, indexID, incarnation, keyTuples, locatorCount, maxRows, maxBytes, visit); err != nil {
@@ -201,11 +209,11 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 	}
 
 	core := reader.conn.db
-	if err := rlockContext(ctx, &core.mu); err != nil {
+	if err := sqldriver.RlockContext(ctx, &core.mu); err != nil {
 		return err
 	}
-	_, _, vErr := core.validateGlobalIndexRelationLocked(relation, indexID, incarnation, keyTuples, locatorCount, unique, true)
-	core.mu.RUnlock()
+	_, _, vErr := validateGlobalIndexRelationLocked(core, relation, indexID, incarnation, keyTuples, locatorCount, unique, true)
+	core.RUnlock()
 	if vErr != nil {
 		return vErr
 	}
@@ -214,7 +222,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 		return nil
 	}
 	return replread.LookupGlobalIndexSnapshotKeys(
-		ctx, contextCheckpoint, state.snapshot, &reader.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+		ctx, sqldriver.ContextCheckpoint, state.snapshot, &reader.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
 	)
 }
 
@@ -231,7 +239,9 @@ func (identity *ReplicatedShardStoreIdentity) globalIndexRelation(table string) 
 	return ReplicatedShardRelationIdentity{}, false
 }
 
-func (state *txTable) admitGlobalIndexStaged(
+// TODO(seam): txTable and stagedTxMutation are unexported in sql/driver.
+func admitGlobalIndexStaged(
+	state *txTable,
 	relation string,
 	staged []stagedTxMutation,
 ) error {
@@ -251,14 +261,14 @@ func (state *txTable) admitGlobalIndexStaged(
 	if distinct > state.limits.MaxBatchDocuments {
 		return fmt.Errorf(
 			"%w: global index relation %q would stage %d keys, limit %d: %w",
-			ErrTransactionTooLarge, relation, distinct,
+			sqldriver.ErrTransactionTooLarge, relation, distinct,
 			state.limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
 		)
 	}
 	if stagedBytes > state.limits.MaxBatchBytes {
 		return fmt.Errorf(
 			"%w: global index relation %q would stage %d bytes, limit %d: %w",
-			ErrTransactionTooLarge, relation, stagedBytes,
+			sqldriver.ErrTransactionTooLarge, relation, stagedBytes,
 			state.limits.MaxBatchBytes, durable.ErrBatchTooLarge,
 		)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -28,7 +29,7 @@ type InitialReplicatedRelationSchema struct {
 	Limits       ReplicatedShardStoreLimits
 	LocalIndexes []store.IndexDefinition
 	Schema       *store.Schema
-	Triggers     []TriggerInfo
+	Triggers     []sqldriver.TriggerInfo
 }
 
 // InitialReplicatedRelationManifest computes the exact machine-schema digest
@@ -85,18 +86,18 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 	}
 	indexes := make([]indexMeta, len(schema.LocalIndexes))
 	for i, index := range schema.LocalIndexes {
-		meta, err := compileReplicatedLocalIndex(index)
+		meta, err := sqldriver.CompileReplicatedLocalIndex(index)
 		if err != nil {
 			return ReplicatedShardStoreIdentity{}, err
 		}
 		indexes[i] = meta
 	}
-	description := &tableMeta{Schema: schemaMetaFrom(schema.Schema), Triggers: schema.Triggers, Columnar: schema.Columnar}
+	description := &tableMeta{Schema: sqldriver.SchemaMetaFrom(schema.Schema), Triggers: schema.Triggers, Columnar: schema.Columnar}
 	if err := description.validateReplicatedTriggers(); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
 	identity := ReplicatedShardStoreIdentity{
-		Binding: binding, UserTable: schema.Table, UserPrimaryKeys: cloneStringSlice(schema.PrimaryKeys),
+		Binding: binding, UserTable: schema.Table, UserPrimaryKeys: sqldriver.CloneStringSlice(schema.PrimaryKeys),
 		UserLimits: limits, RelationCount: 1, RelationSchemaGeneration: binding.Authority.SchemaGeneration,
 		Relations: []ReplicatedShardRelationIdentity{{
 			Relation: 1, Kind: ReplicatedShardRelationJSON, Table: schema.Table, Limits: limits,

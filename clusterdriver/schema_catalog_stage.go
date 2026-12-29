@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
@@ -51,13 +52,13 @@ func (a *ReplicatedApply) PrepareReplicatedSchemaTarget(
 func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedApplied uint64, authorization [32]byte,
 	staged *database, target ReplicatedShardStoreIdentity, proof *ReplicatedSchemaTargetProof,
 ) error {
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
+	a.database.Lock()
+	defer a.database.Unlock()
 	if err := a.checkLocked(); err != nil || !a.machine.ContentUnchangedSince(expectedApplied) ||
-		a.database.checkpointGroup == nil {
+		a.database.CheckpointGroup() == nil {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	currentRS := a.database.catalog.getReplicatedShardStore()
+	currentRS := a.database.Catalog().getReplicatedShardStore()
 	if currentRS == nil {
 		return ErrReplicatedSchemaCatalogImage
 	}
@@ -70,17 +71,18 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 		sourceStorages[i] = currentRS.Relations[i].Storage
 	}
 	return schemacat.CheckAndWritePreparedArtifacts(
-		a.database.dataDir, a.database.path,
+		a.database.DataDir(), a.database.Path(),
 		raw, expectedApplied, authorization,
 		target.RelationSchemaGeneration, targetStorages, sourceStorages,
 		func() (durable.CheckpointMembershipWitness, error) {
+			// TODO(seam): *database staged apply/capture table setters & getters not exposed on DriverHost/DriverStoreOps
 			staged.setReplicatedApplyTable(a.database.getReplicatedApplyTable())
 			staged.setReplicatedCaptureTable(a.database.getReplicatedCaptureTable())
 			members, err := replicatedApplyCheckpointMembers(target, staged)
 			if err != nil {
 				return durable.CheckpointMembershipWitness{}, err
 			}
-			return a.database.checkpointGroup.PrepareMembershipTransition(members, authorization)
+			return a.database.CheckpointGroup().PrepareMembershipTransition(members, authorization)
 		},
 		proof,
 		schemaCatActivationDeps(),
@@ -110,7 +112,7 @@ func (a *ReplicatedApply) recoverReplicatedSchemaTarget(
 	if a == nil || a.database == nil || requestDigest == ([32]byte{}) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
-	sourceApplied, err := schemacat.ValidatePreparedMarkerForRecovery(a.database.dataDir, raw, requestDigest, schemaCatActivationDeps())
+	sourceApplied, err := schemacat.ValidatePreparedMarkerForRecovery(a.database.DataDir(), raw, requestDigest, schemaCatActivationDeps())
 	if err != nil {
 		return ReplicatedSchemaTargetProof{}, err
 	}
@@ -126,7 +128,7 @@ func (a *ReplicatedApply) recoverReplicatedSchemaTarget(
 }
 
 func (a *ReplicatedApply) recoverPreparedSchemaTargetProof(raw []byte, requestDigest [32]byte, proof ReplicatedSchemaTargetProof) (ReplicatedSchemaTargetProof, error) {
-	return schemacat.RecoverPreparedProof(a.database.dataDir, raw, requestDigest, proof, schemaCatActivationDeps())
+	return schemacat.RecoverPreparedProof(a.database.DataDir(), raw, requestDigest, proof, schemaCatActivationDeps())
 }
 
 // ObservePreparedReplicatedSchemaTarget settles a durable prepare after a
@@ -153,7 +155,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		return proof, ErrReplicatedApplyClosed
 	}
 	if handoff == nil {
-		if err := rejectMutableSchemaShadow(a.database.dataDir); err != nil {
+		if err := rejectMutableSchemaShadow(a.database.DataDir()); err != nil {
 			return proof, err
 		}
 	}
@@ -161,20 +163,20 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	if err != nil {
 		return proof, err
 	}
-	a.database.mu.RLock()
+	a.database.RLock()
 	if err = a.checkLocked(); err != nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return proof, err
 	}
-	current := a.database.catalog.getReplicatedShardStore()
+	current := a.database.Catalog().getReplicatedShardStore()
 	targetRS := targetCatalog.getReplicatedShardStore()
 	targetApply := targetCatalog.getReplicatedApply()
-	currentSS := a.database.catalog.getShardStore()
-	currentApply := a.database.catalog.getReplicatedApply()
+	currentSS := a.database.Catalog().getShardStore()
+	currentApply := a.database.Catalog().getReplicatedApply()
 	targetSS := targetCatalog.getShardStore()
 	if current == nil || targetRS == nil ||
 		targetApply == nil || currentSS == nil || currentApply == nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}
 	wantBinding := current.Binding
@@ -190,7 +192,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		targetSS == nil ||
 		*targetSS != *currentSS ||
 		!targetApply.equal(wantApply) {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}
 	var currentStorages bytemap.Set
@@ -200,14 +202,15 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	}
 	currentStorages.AddString(currentApply.Storage)
 	currentStorages.AddString(currentApply.CaptureStorage)
-	dataDir := filepath.Join(a.database.dataDir, replicatedSchemaTargetsDirectory)
-	a.database.mu.RUnlock()
+	dataDir := filepath.Join(a.database.DataDir(), replicatedSchemaTargetsDirectory)
+	a.database.RUnlock()
 	directory, err := os.Lstat(dataDir)
 	if err != nil || !directory.IsDir() || directory.Mode()&os.ModeSymlink != 0 {
 		return proof, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 
-	staged := &database{catalog: targetCatalog, tables: newNameTable[*table](len(targetIdentity.Relations))}
+	// TODO(seam): *database / *table staging construction; use driver.NewNameTable when TableHost/CatalogHost staging constructor is exported
+	staged := &database{catalog: targetCatalog, tables: driver.NewNameTable[*table](len(targetIdentity.Relations))}
 	opened := make([]*table, 0, len(targetIdentity.Relations))
 	defer func() {
 		if handoff != nil && handoff.staged == staged && resultErr == nil {
@@ -289,7 +292,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	}
 	for i := range identities {
 		if !opened[i].collection.MatchesDurableImage(identities[i]) {
-			return proof, ErrTransactionConflict
+			return proof, driver.ErrTransactionConflict
 		}
 	}
 	contract, err := schemacat.RelationBundleApplyContractDigest(
@@ -317,11 +320,11 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	} else if handoff != nil {
 		proof.SourceApplied = handoff.expectedApplied
 	} else {
-		a.database.mu.RLock()
+		a.database.RLock()
 		if err := a.checkLocked(); err == nil {
 			proof.SourceApplied = a.machine.Applied()
 		}
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 	}
 	proof.Witness = replicatedSchemaTargetProofDigest(proof)
 	if handoff != nil {

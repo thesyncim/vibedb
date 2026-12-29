@@ -33,6 +33,7 @@ func OpenReplicatedSnapshotTarget(
 	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
 		return nil, err
 	}
+	// TODO(seam): switch to sqldriver.OpenWithPolicy once ShardStoreOpenPolicy fields/modes are exported.
 	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode:                    shardStoreOpenReplicatedSnapshotTarget,
 		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),

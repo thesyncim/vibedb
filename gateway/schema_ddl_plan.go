@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -26,7 +27,7 @@ type SchemaDDLReplicaBuild struct {
 	Node    rafttransport.NodeID
 	Member  uint64
 	Request schemainstall.BuildRequest
-	Target  sqldriver.ReplicatedSchemaDDLTarget
+	Target  clusterdriver.ReplicatedSchemaDDLTarget
 }
 
 type schemaDDLReplicaKey struct {
@@ -101,10 +102,10 @@ func validateAndDescribeSchemaDDLBuilds(
 	expected sqldriver.TableInfo,
 	noOp bool,
 	reconcile bool,
-) (logical replication.Digest, finalRelations []sqldriver.ReplicatedShardRelationIdentity, err error) {
+) (logical replication.Digest, finalRelations []clusterdriver.ReplicatedShardRelationIdentity, err error) {
 	type groupCutEntry struct {
 		group raftmember.GroupKey
-		proof sqldriver.ReplicatedSchemaTargetProof
+		proof clusterdriver.ReplicatedSchemaTargetProof
 	}
 	var groupCuts []groupCutEntry
 	for _, build := range builds {
@@ -136,7 +137,7 @@ func validateAndDescribeSchemaDDLBuilds(
 			r.FromRelationManifestDigest != replication.Digest(desc.Command.RelationManifestDigest) {
 			return logical, nil, ErrSchemaRollout
 		}
-		if err := sqldriver.ValidateReplicatedSchemaDDLTarget(build.Target, r.SourceApplied, r.FromSchemaGeneration); err != nil {
+		if err := clusterdriver.ValidateReplicatedSchemaDDLTarget(build.Target, r.SourceApplied, r.FromSchemaGeneration); err != nil {
 			return logical, nil, err
 		}
 		if noOp {
@@ -156,7 +157,7 @@ func validateAndDescribeSchemaDDLBuilds(
 				groupCuts = slices.Insert(groupCuts, gcPos, groupCutEntry{group: r.Group, proof: proof})
 			}
 		}
-		description, err := sqldriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
+		description, err := clusterdriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
 		if err != nil {
 			return logical, nil, err
 		}
@@ -193,7 +194,7 @@ func validateAndDescribeSchemaDDLBuilds(
 // preserving table placement, replica rosters, durable range/request identities,
 // declarations and lifetime index-ID high-waters. No catalog is published here.
 func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, sql string, builds []SchemaDDLReplicaBuild) (*Snapshot, []SchemaRolloutReplicaPlan, error) {
-	if current == nil || current.Generation() == math.MaxUint64 || operation == ([32]byte{}) || len(sql) == 0 || len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
+	if current == nil || current.Generation() == math.MaxUint64 || operation == ([32]byte{}) || len(sql) == 0 || len(sql) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 		return nil, nil, ErrSchemaRollout
 	}
 	statement, err := query.PrepareDML(sql)
@@ -319,7 +320,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	table, sql string, builds []SchemaDDLReplicaBuild,
 ) (*Snapshot, bool, error) {
 	if current == nil || current.Generation() == math.MaxUint64 || operation == ([32]byte{}) ||
-		len(sql) == 0 || len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
+		len(sql) == 0 || len(sql) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 		return nil, false, ErrSchemaRollout
 	}
 	statement, err := query.PrepareDML(sql)
@@ -483,7 +484,7 @@ func rejectReplicatedUniqueIndex(text string, statement *sqlast.Statement) error
 // exact PostgreSQL SQLSTATE errors (42701, 42703, 42704, 42710, 2BP01, 42P07,
 // 0A000) and reporting whether the statement is an IF [NOT] EXISTS no-op.
 func ValidateReplicatedSchemaDDL(current *Snapshot, table, sql string) (bool, error) {
-	if current == nil || len(sql) == 0 || len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
+	if current == nil || len(sql) == 0 || len(sql) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 		return false, ErrSchemaRollout
 	}
 	statement, err := query.PrepareDML(sql)
@@ -542,12 +543,12 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 		if tree.CreateIndex == nil || !tree.CreateIndex.Unique && !sqldriver.ClusterCoveringIndex(tree.CreateIndex) {
 			return sql, "", nil
 		}
-		if _, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
+		if _, hasDir, dirErr := clusterdriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
 			return "", "", dirErr
 		} else if hasDir {
 			return sql, tree.CreateIndex.Name, nil
 		}
-		if len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
+		if len(sql) > clusterdriver.ReplicatedChildSchemaMaxBytes {
 			return "", "", ErrSchemaRollout
 		}
 		state, stateErr := current.initialCatalogState()
@@ -573,7 +574,7 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 		if err != nil {
 			return "", "", err
 		}
-		formatted = sqldriver.FormatReplicatedGlobalIndexDDLSQL(sql, sqldriver.ReplicatedGlobalIndexDDLDirective{
+		formatted = clusterdriver.FormatReplicatedGlobalIndexDDLSQL(sql, clusterdriver.ReplicatedGlobalIndexDDLDirective{
 			IndexID:    id,
 			Relation:   relName,
 			BucketBits: bucketBits,
@@ -583,14 +584,14 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 		if tree.DropIndex == nil {
 			return sql, "", nil
 		}
-		if _, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
+		if _, hasDir, dirErr := clusterdriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
 			return "", "", dirErr
 		} else if hasDir {
 			return sql, "", nil
 		}
 		for _, idx := range current.indexDescriptors() {
 			if idx.Table == table && idx.Name == tree.DropIndex.Name && idx.Flags&IndexGlobal != 0 {
-				formatted = sqldriver.FormatReplicatedGlobalIndexDDLSQL(sql, sqldriver.ReplicatedGlobalIndexDDLDirective{
+				formatted = clusterdriver.FormatReplicatedGlobalIndexDDLSQL(sql, clusterdriver.ReplicatedGlobalIndexDDLDirective{
 					IndexID:    idx.IndexID,
 					Relation:   idx.Relation,
 					BucketBits: bucketBits,
@@ -604,7 +605,7 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 	}
 }
 
-func sameSchemaDDLRelationTopology(a, b []sqldriver.ReplicatedShardRelationIdentity) bool {
+func sameSchemaDDLRelationTopology(a, b []clusterdriver.ReplicatedShardRelationIdentity) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -644,7 +645,7 @@ func renameSchemaDDLStatistics(stats []TableStatistics, oldTable, newTable strin
 	return out
 }
 
-func (current *Snapshot) validateSchemaDDLDescription(descriptor ReplicatedShardDescriptor, profile ReplicatedTableProfile, member uint64, d sqldriver.ReplicatedSchemaCatalogDescription, indexes []IndexDescriptor, declared sqldriver.TableInfo) error {
+func (current *Snapshot) validateSchemaDDLDescription(descriptor ReplicatedShardDescriptor, profile ReplicatedTableProfile, member uint64, d clusterdriver.ReplicatedSchemaCatalogDescription, indexes []IndexDescriptor, declared sqldriver.TableInfo) error {
 	b := d.Store.Binding
 	want := descriptor.Command
 	if b.ClusterID != descriptor.Group.ClusterID || b.ClusterIncarnation != descriptor.Group.ClusterIncarnation ||
@@ -703,7 +704,7 @@ func (current *Snapshot) validateSchemaDDLDescription(descriptor ReplicatedShard
 		globalCount++
 		found := false
 		for _, actual := range d.Store.Relations[1:] {
-			if actual.Kind == sqldriver.ReplicatedShardRelationGlobalIndex &&
+			if actual.Kind == clusterdriver.ReplicatedShardRelationGlobalIndex &&
 				actual.Table == index.Relation &&
 				actual.IndexID == index.IndexID &&
 				actual.Incarnation == index.Incarnation &&

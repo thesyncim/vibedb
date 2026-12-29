@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -118,7 +119,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 }
 
 func loadAndCheckPreparedMember(
-	root string, table devTableProvision, schema devTableSchema, globals []sqldriver.ReplicatedGlobalIndexRelation,
+	root string, table devTableProvision, schema devTableSchema, globals []clusterdriver.ReplicatedGlobalIndexRelation,
 	member devClusterMember, index int, canonical bool,
 ) (devPrepareManifest, error) {
 	preparePath := filepath.Join(root, fmt.Sprintf("prepare-%s-member-%d.vibejson", table.artifactStem(), index+1))
@@ -151,8 +152,8 @@ func loadAndCheckPreparedMember(
 func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvision, members []devClusterMember, group raftmember.GroupKey, nested bool) ([]byte, error) {
 	schema, route := proof.schema, proof.route
 	globals := schema.globalRelations(len(table.PrimaryKeys))
-	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
+	placement := clusterdriver.ReplicatedPlacementProfile{
+		Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
@@ -192,17 +193,17 @@ func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvi
 		if err != nil {
 			return nil, err
 		}
-		var identity sqldriver.ReplicatedShardStoreIdentity
+		var identity clusterdriver.ReplicatedShardStoreIdentity
 		if proof := member.fresh; proof != nil && proof.sql == sha256.Sum256(identityRaw) {
 			identity = proof.store
 		} else if err := identity.UnmarshalJSON(identityRaw); err != nil {
 			return nil, errors.Join(errDevCluster, err)
 		}
-		if identity.Binding != (sqldriver.ReplicatedShardStoreBinding{
+		if identity.Binding != (clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: group.TopologyRecoveryEpoch,
 			Distribution: table.distribution(), Shard: "all", AllocationGeneration: 1,
 			ShardIncarnation: shardIncarnation, GroupID: groupID, MemberID: member.Member, StoreID: storeID,
-			Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
+			Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: prepare.Authority.ActivePolicyGeneration,
 				ProtectionEpoch: prepare.Authority.ProtectionEpoch, OwnershipEpoch: prepare.Authority.OwnershipEpoch,
 				SchemaGeneration: prepare.Authority.SchemaGeneration, RoutingVersion: prepare.Authority.RoutingVersion,
 				RouteGeneration: prepare.Authority.RouteGeneration},
@@ -211,14 +212,14 @@ func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvi
 		}
 		// The retained statement list authenticates the local-index digest and
 		// every global slot; no index proof is manufactured from a digest.
-		if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, globals); err != nil {
+		if err := clusterdriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, globals); err != nil {
 			return nil, err
 		}
-		portable, err := sqldriver.ReplicatedRelationManifestDigest(identity)
+		portable, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 		if err != nil {
 			return nil, err
 		}
-		actualMachine, err := sqldriver.ReplicatedSchemaManifest(identity, placement, schema.locals)
+		actualMachine, err := clusterdriver.ReplicatedSchemaManifest(identity, placement, schema.locals)
 		if err != nil || actualMachine != route.digest {
 			return nil, errors.Join(errDevCluster, err)
 		}
@@ -292,13 +293,13 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		}) || source.DescendantRoots != descendants {
 		return errDevCluster
 	}
-	if err := sqldriver.ValidateReplicatedChildSchema(source.SQL, table.CreateTable, schema.statements, globals); err != nil {
+	if err := clusterdriver.ValidateReplicatedChildSchema(source.SQL, table.CreateTable, schema.statements, globals); err != nil {
 		return err
 	}
-	placement := sqldriver.ReplicatedPlacementProfile{Format: source.Placement.Format, ShardKeys: slices.Clone(source.Placement.ShardKeys),
+	placement := clusterdriver.ReplicatedPlacementProfile{Format: source.Placement.Format, ShardKeys: slices.Clone(source.Placement.ShardKeys),
 		TupleVersion: distribution.TupleVersion(source.Placement.TupleVersion), MapperVersion: distribution.MapperVersion(source.Placement.MapperVersion),
 		Range: distribution.KeyRange{Start: source.Placement.RangeStart, End: distribution.KeyspaceEnd{Point: source.Placement.RangeEnd, Max: source.Placement.RangeEndMax}}}
-	if placement.Format != sqldriver.ReplicatedPlacementProfileFormat ||
+	if placement.Format != clusterdriver.ReplicatedPlacementProfileFormat ||
 		placement.TupleVersion != distribution.CurrentTupleVersion || placement.MapperVersion != distribution.NativeMapperVersion ||
 		!slices.Equal(placement.ShardKeys, table.PrimaryKeys) || placement.Range.Start != ([8]byte{}) || !placement.Range.End.Max {
 		return errDevCluster
@@ -324,7 +325,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		source.Template.MapperVersion != source.Placement.MapperVersion ||
 		source.Template.MaxBatchDocuments != source.SQL.UserLimits.MaxBatchDocuments ||
 		source.Template.MaxBatchBytes != source.SQL.UserLimits.MaxBatchBytes ||
-		source.SQL.Binding.Authority != (sqldriver.ReplicatedAuthorityProfile{
+		source.SQL.Binding.Authority != (clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: preparedAuthority.ActivePolicyGeneration,
 			ProtectionEpoch:        preparedAuthority.ProtectionEpoch,
 			OwnershipEpoch:         preparedAuthority.OwnershipEpoch,
@@ -334,11 +335,11 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		}) {
 		return errDevCluster
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(source.SQL)
 	if err != nil {
 		return err
 	}
-	machine, err := sqldriver.ReplicatedSchemaManifest(source.SQL, placement, schema.locals)
+	machine, err := clusterdriver.ReplicatedSchemaManifest(source.SQL, placement, schema.locals)
 	if err != nil || machine != source.RelationManifestDigest || logical == ([sha256.Size]byte{}) {
 		return errors.Join(errDevCluster, err)
 	}
@@ -419,8 +420,8 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 		leaders: make([]distribution.EndpointID, len(members)), replicas: make([]gateway.ReplicatedReplicaDescriptor, len(members)),
 		schemaGeneration: 1,
 	}
-	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
+	placement := clusterdriver.ReplicatedPlacementProfile{
+		Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
@@ -428,7 +429,7 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 	if err != nil {
 		return devPreparedRoute{}, err
 	}
-	schema := sqldriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKeys: slices.Clone(table.PrimaryKeys), Triggers: triggers,
+	schema := clusterdriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKeys: slices.Clone(table.PrimaryKeys), Triggers: triggers,
 		LocalIndexes: tableSchema.locals, Schema: definition.Schema}
 	for index, member := range members {
 		node, nodeErr := decodeDev16(member.Node)
@@ -436,20 +437,20 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 		if nodeErr != nil || storeErr != nil {
 			return devPreparedRoute{}, errDevCluster
 		}
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation, TopologyRecoveryEpoch: group.TopologyRecoveryEpoch,
 			Distribution: table.Distribution, Shard: "all", AllocationGeneration: 1,
 			ShardIncarnation: group.ShardIncarnation, GroupID: group.GroupID, MemberID: member.Member, StoreID: store,
-			Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1},
+			Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1},
 		}
 		var digest [sha256.Size]byte
 		var logical [sha256.Size]byte
-		var limits sqldriver.ReplicatedShardStoreLimits
+		var limits clusterdriver.ReplicatedShardStoreLimits
 		var relations []gateway.ReplicatedTableProfile
 		if len(tableSchema.globals) == 0 {
-			digest, limits, err = sqldriver.InitialReplicatedRelationManifest(binding, placement, schema)
+			digest, limits, err = clusterdriver.InitialReplicatedRelationManifest(binding, placement, schema)
 			if err == nil {
-				logical, err = sqldriver.InitialReplicatedLogicalSchemaDigest(binding, placement, schema)
+				logical, err = clusterdriver.InitialReplicatedLogicalSchemaDigest(binding, placement, schema)
 			}
 		} else {
 			digest, logical, limits, relations, err = sealedDevPhysicalBundleRoute(member, table, tableSchema, binding, placement)
@@ -480,29 +481,29 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 }
 
 func sealedDevPhysicalBundleRoute(member devClusterMember, table devTableProvision, schema devTableSchema,
-	binding sqldriver.ReplicatedShardStoreBinding, placement sqldriver.ReplicatedPlacementProfile,
-) ([sha256.Size]byte, [sha256.Size]byte, sqldriver.ReplicatedShardStoreLimits, []gateway.ReplicatedTableProfile, error) {
-	fail := func(err error) ([sha256.Size]byte, [sha256.Size]byte, sqldriver.ReplicatedShardStoreLimits, []gateway.ReplicatedTableProfile, error) {
-		return [sha256.Size]byte{}, [sha256.Size]byte{}, sqldriver.ReplicatedShardStoreLimits{}, nil, err
+	binding clusterdriver.ReplicatedShardStoreBinding, placement clusterdriver.ReplicatedPlacementProfile,
+) ([sha256.Size]byte, [sha256.Size]byte, clusterdriver.ReplicatedShardStoreLimits, []gateway.ReplicatedTableProfile, error) {
+	fail := func(err error) ([sha256.Size]byte, [sha256.Size]byte, clusterdriver.ReplicatedShardStoreLimits, []gateway.ReplicatedTableProfile, error) {
+		return [sha256.Size]byte{}, [sha256.Size]byte{}, clusterdriver.ReplicatedShardStoreLimits{}, nil, err
 	}
 	raw, err := readDevFile(filepath.Join(member.GroupRoot, "sql-identity.vibejson"), 1<<20)
 	if err != nil {
 		return fail(err)
 	}
-	var identity sqldriver.ReplicatedShardStoreIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
 	if err := identity.UnmarshalJSON(raw); err != nil || identity.Binding != binding ||
 		identity.UserTable != table.Table || !slices.Equal(identity.UserPrimaryKeys, table.PrimaryKeys) ||
 		identity.RelationSchemaGeneration != binding.Authority.SchemaGeneration {
 		return fail(errors.Join(errDevCluster, err))
 	}
-	if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
+	if err := clusterdriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 		return fail(err)
 	}
-	digest, err := sqldriver.ReplicatedSchemaManifest(identity, placement, schema.locals)
+	digest, err := clusterdriver.ReplicatedSchemaManifest(identity, placement, schema.locals)
 	if err != nil {
 		return fail(err)
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(identity)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 	if err != nil {
 		return fail(err)
 	}

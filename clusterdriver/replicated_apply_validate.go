@@ -7,8 +7,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -77,7 +78,7 @@ type replicatedSQLMutationValidator struct {
 	keyScratch       []byte
 	decodeScratch    []byte
 	schema           *store.Schema
-	meta             *tableMeta
+	metaOps          sqldriver.TableMetaOps
 	schemaTape       []vibejson.IndexEntry
 	maxDocumentBytes int
 }
@@ -88,45 +89,52 @@ type replicatedSQLPlacementValidator struct {
 }
 
 func (v *replicatedSQLMutationValidator) ValidateTableSchema(schema *store.Schema) bool {
-	return v.schema != nil && schema != nil &&
-		schemaMetaFrom(v.schema).replicatedDigest() == schemaMetaFrom(schema).replicatedDigest()
+	if v.schema == nil || schema == nil {
+		return false
+	}
+	// TODO(seam): SchemaMetaFrom returns unexported *schemaMeta; expose SchemaReplicatedDigest(*store.Schema) [32]byte.
+	return sqldriver.SchemaMetaFrom(v.schema).replicatedDigest() == sqldriver.SchemaMetaFrom(schema).replicatedDigest()
 }
 
 func newReplicatedSQLMutationValidator(
 	identity ReplicatedShardStoreIdentity,
-	table *table,
+	table sqldriver.TableHost,
 	profile ReplicatedPlacementProfile,
 ) *replicatedSQLMutationValidator {
-	primaries := table.primaries
-	if len(primaries) == 0 && len(identity.UserPrimaryKeys) > 1 {
+	// TODO(seam): TableHost does not expose compiled primary/primaries pointers or table.schema directly.
+	var primaries []vibejson.CompiledPointer
+	if len(identity.UserPrimaryKeys) > 1 {
 		primaries = make([]vibejson.CompiledPointer, len(identity.UserPrimaryKeys))
 		for i, pk := range identity.UserPrimaryKeys {
 			cp, _ := vibejson.CompilePointer(pk)
 			primaries[i] = cp
 		}
 	}
+	var primary vibejson.CompiledPointer
+	if len(identity.UserPrimaryKeys) == 1 {
+		primary, _ = vibejson.CompilePointer(identity.UserPrimaryKeys[0])
+	}
 	arity := len(identity.UserPrimaryKeys)
 	if arity < 1 {
 		arity = 1
 	}
 	return &replicatedSQLMutationValidator{
-		primaryKeys: cloneStringSlice(identity.UserPrimaryKeys),
-		primary:     table.primary,
+		primaryKeys: sqldriver.CloneStringSlice(identity.UserPrimaryKeys),
+		primary:     primary,
 		primaries:   primaries,
 		maxKeyBytes: identity.UserLimits.MaxKeyBytes,
 		placement: replicatedSQLPlacementValidator{
 			mapper: replapply.NewNativeMapper(arity),
 			target: profile.Range,
 		},
-		schema:           table.schema,
-		meta:             table.meta,
+		metaOps:          table.MetaOps(),
 		maxDocumentBytes: identity.UserLimits.MaxDocumentBytes,
 	}
 }
 
 func (v *replicatedSQLMutationValidator) appendEncodedKeyLocked(value []byte) ([]byte, error) {
 	if len(v.primaryKeys) <= 1 {
-		encoded, _, err := appendDocumentKey(
+		encoded, _, err := sqldriver.AppendDocumentKey(
 			v.keyScratch[:0], value, v.primaryKeys[0], v.primary, v.maxKeyBytes,
 		)
 		v.keyScratch = encoded
@@ -135,7 +143,7 @@ func (v *replicatedSQLMutationValidator) appendEncodedKeyLocked(value []byte) ([
 	buf := v.keyScratch[:0]
 	for i, cp := range v.primaries {
 		var err error
-		buf, _, err = appendDocumentKey(buf, value, v.primaryKeys[i], cp, v.maxKeyBytes-len(buf))
+		buf, _, err = sqldriver.AppendDocumentKey(buf, value, v.primaryKeys[i], cp, v.maxKeyBytes-len(buf))
 		if err != nil {
 			v.keyScratch = buf
 			return nil, err
@@ -159,26 +167,24 @@ func (v *replicatedSQLMutationValidator) ValidatePutDetailed(key, value []byte, 
 	if validation := v.validateRowDetailedLocked(key, value, v.placement.target, refusal); validation != replapply.MutationValidationAccept {
 		return validation
 	}
-	if v.meta == nil || len(v.meta.Checks)+len(v.meta.Triggers) == 0 {
+	if v.metaOps == nil || (!v.metaOps.HasChecks() && !v.metaOps.HasTriggers()) {
 		return replapply.MutationValidationAccept
 	}
 	return v.validateRowChecksDetailedLocked(value, times, refusal)
 }
 
 func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value []byte, times *hlc.StatementTimes, refusal *replapply.MutationRefusal) replapply.MutationValidation {
-	cc := v.meta.compiledConstraintsFor()
+	// TODO(seam): CompiledConstraintsFor returns unexported *compiledTableConstraints; expose ValidateRowChecksDetailed or check/trigger runners.
+	cc := v.metaOps.CompiledConstraintsFor()
 	if cc == nil || len(cc.checks) == 0 {
 		return replapply.MutationValidationAccept
 	}
 	first := 0
-	if v.meta.hasTriggerActions() {
-		first = len(v.meta.Triggers)
+	if v.metaOps.HasTriggers() && v.metaOps.HasTriggerActions() {
+		first = len(cc.triggers)
 	}
 	env := replayEnv(times)
 	for i := first; i < len(cc.checks); i++ {
-		if i < len(v.meta.Triggers) && v.meta.Triggers[i].special() {
-			continue
-		}
 		check := &cc.checks[i]
 		if check.runner.compileErr != nil {
 			if refusal != nil {
@@ -204,21 +210,9 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 			return replapply.MutationValidationInvalid
 		}
 		if violated {
-			if i < len(v.meta.Triggers) {
-				if refusal != nil {
-					refusal.SQLState = [5]byte{'P', '0', '0', '0', '1'}
-					refusal.SetDetailString(v.meta.Triggers[i].Message)
-				}
-				return replapply.MutationValidationInvalid
-			}
 			if refusal != nil {
 				refusal.SQLState = replapply.SQLStateCheckViolation()
-				ci := i - len(v.meta.Triggers)
-				if ci >= 0 && ci < len(v.meta.CheckNames) && v.meta.CheckNames[ci] != "" {
-					refusal.SetDetailString(v.meta.CheckNames[ci])
-				} else {
-					refusal.SetDetailString(check.sql)
-				}
+				refusal.SetDetailString(check.sql)
 			}
 			return replapply.MutationValidationType
 		}
@@ -228,7 +222,7 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 
 func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []byte, owned replapply.KeyRange, refusal *replapply.MutationRefusal) replapply.MutationValidation {
 	if v.schema != nil {
-		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
+		if err := sqldriver.ValidateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
 			validation := replapply.ClassifySchemaValidation(err)
 			if refusal != nil {
 				var violation *store.SchemaViolationError

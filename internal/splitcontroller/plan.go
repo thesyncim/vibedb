@@ -10,13 +10,13 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -37,7 +37,7 @@ type Plan struct {
 	originCurrent   uint64
 	originNext      uint64
 	targets         [autosplit.MaxSplitChildren]ChildTarget
-	indexRelations  []sqldriver.ReplicatedShardRelationIdentity
+	indexRelations  []clusterdriver.ReplicatedShardRelationIdentity
 	relationDigest  [sha256.Size]byte
 	operation       OperationID
 	sourceAuthority *PlanSourceAuthority
@@ -54,8 +54,8 @@ type PlanSourceAuthority struct {
 }
 
 type PlanSourceSchema struct {
-	SQL          sqldriver.ReplicatedShardStoreIdentity
-	Placement    sqldriver.ReplicatedPlacementProfile
+	SQL          clusterdriver.ReplicatedShardStoreIdentity
+	Placement    clusterdriver.ReplicatedPlacementProfile
 	LocalIndexes []store.IndexDefinition
 }
 
@@ -253,7 +253,7 @@ func newPlan(
 		plan.leaderCounts[child] = uint16(len(descriptor.Leaders))
 	}
 	var seen [autosplit.MaxSplitChildren]bool
-	var relationTemplate []sqldriver.ReplicatedShardRelationIdentity
+	var relationTemplate []clusterdriver.ReplicatedShardRelationIdentity
 	for index := range targets {
 		target := cloneChildTarget(targets[index])
 		child := int(target.Child)

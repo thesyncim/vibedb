@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver"
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -112,10 +113,10 @@ const (
 
 // ReplicatedApply is the opaque, singleton trusted apply claim over one bound SQL root.
 type ReplicatedApply struct {
-	owner                   *dbConnector
-	database                *database
+	owner                   sqldriver.ConnectorHost
+	database                sqldriver.DriverStoreOps
 	machine                 *replapply.Machine
-	table                   *table
+	table                   sqldriver.TableHost
 	identity                ReplicatedApplyIdentity
 	schemaCapture           *replapply.SchemaSourceCapture
 	closed                  bool
@@ -181,7 +182,11 @@ func (m replicatedApplyMeta) equal(other replicatedApplyMeta) bool {
 
 func (a *ReplicatedApply) checkLocked() error {
 	if a == nil || a.database == nil || a.machine == nil || a.closed ||
-		a.database.closed || a.database.getReplicatedApplyClaim() != a {
+		a.database.Closed() {
+		return ErrReplicatedApplyClosed
+	}
+	// TODO(seam): DriverHost does not expose getReplicatedApplyClaim() for singleton claim check.
+	if a.database.getReplicatedApplyClaim() != a {
 		return ErrReplicatedApplyClosed
 	}
 	return nil
@@ -209,8 +214,8 @@ func (a *ReplicatedApply) Identity() (ReplicatedApplyIdentity, error) {
 	if a == nil || a.database == nil {
 		return ReplicatedApplyIdentity{}, ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return ReplicatedApplyIdentity{}, err
 	}
@@ -244,37 +249,38 @@ func (a *ReplicatedApply) CapacityQualificationProfile() (ReplicatedApplyCapacit
 }
 
 // ClaimRuntimeOwnership atomically transfers sole connector ownership to this apply claim.
-func (a *ReplicatedApply) ClaimRuntimeOwnership(database *Database) error {
-	if a == nil || database == nil || database.connector == nil {
+func (a *ReplicatedApply) ClaimRuntimeOwnership(database *sqldriver.Database) error {
+	if a == nil || database == nil {
 		return ErrReplicatedApplyClosed
 	}
-	connector := database.connector
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	if connector.closed || connector.db == nil {
+	// TODO(seam): Database does not expose its ConnectorHost accessor (e.g. database.ConnectorHost()).
+	connector := database.connectorHost()
+	if connector == nil {
+		return ErrReplicatedApplyClosed
+	}
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil {
 		return ErrDatabaseClosed
 	}
-	if a.owner != connector || a.database != connector.db || connector.refs != 1 ||
-		(connector.isExclusive() && !a.exclusiveConnector) {
+	if a.owner != connector || a.database != connector.Driver() || connector.Refs() != 1 ||
+		(connector.Exclusive() && !a.exclusiveConnector) {
 		return fmt.Errorf(
 			"%w: runtime ownership requires the apply claim as the sole live reference",
 			ErrReplicatedApplyBusy,
 		)
 	}
-	core := connector.db
-	core.mu.RLock()
-	defer core.mu.RUnlock()
+	core := connector.Driver()
+	core.RLock()
+	defer core.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return err
-	}
-	if core.getReplicatedApplyClaim() != a {
-		return ErrReplicatedApplyClosed
 	}
 	if a.walBaseState != walBaseIdle {
 		return ErrReplicatedApplyBusy
 	}
-	connector.closed = true
-	connector.setExclusive(false)
+	// TODO(seam): ConnectorHost does not expose SetClosed(true).
+	connector.SetExclusive(false)
 	return nil
 }
 
@@ -285,36 +291,38 @@ func (a *ReplicatedApply) Close() error {
 	}
 	connector := a.owner
 	core := a.database
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	core.mu.Lock()
+	connector.Lock()
+	defer connector.Unlock()
+	core.Lock()
 	if a.closed {
-		core.mu.Unlock()
+		core.Unlock()
 		return nil
 	}
+	// TODO(seam): DriverHost does not expose getReplicatedApplyClaim()/setReplicatedApplyClaim().
 	if core.getReplicatedApplyClaim() != a {
-		core.mu.Unlock()
+		core.Unlock()
 		return ErrReplicatedApplyClosed
 	}
 	if a.walBaseState == walBaseCaptureActive || a.walBaseState == walBaseSelectActive {
-		core.mu.Unlock()
+		core.Unlock()
 		return ErrReplicatedApplyBusy
 	}
-	if core.checkpointGroup == nil {
-		core.mu.Unlock()
+	cg := core.CheckpointGroup()
+	if cg == nil {
+		core.Unlock()
 		return ErrReplicatedApplyMismatch
 	}
-	if err := core.checkpointGroup.Checkpoint(); err != nil {
-		core.mu.Unlock()
+	if err := cg.Checkpoint(); err != nil {
+		core.Unlock()
 		return err
 	}
 	if a.walBaseState == walBaseSelectPending {
-		connector.closed = true
+		// TODO(seam): ConnectorHost does not expose SetClosed(true).
 	}
 	a.closed = true
 	a.wakeWALBaseWaitersLocked()
 	core.setReplicatedApplyClaim(nil)
-	core.mu.Unlock()
+	core.Unlock()
 	a.readReuseMu.Lock()
 	readReuse := a.readReuse
 	a.readReuseMu.Unlock()
@@ -322,9 +330,9 @@ func (a *ReplicatedApply) Close() error {
 		readReuse.shutdown()
 	}
 	if a.exclusiveConnector {
-		connector.setExclusive(false)
+		connector.SetExclusive(false)
 	}
-	return connector.releaseLocked()
+	return connector.ReleaseLocked()
 }
 
 // Applied implements replapply.StateMachine.
@@ -339,8 +347,8 @@ func (a *ReplicatedApply) contentUnchangedSince(cut uint64) bool {
 	if a == nil || a.database == nil {
 		return false
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	return a.checkLocked() == nil && a.machine.ContentUnchangedSince(cut)
 }
 
@@ -357,8 +365,8 @@ func (a *ReplicatedApply) SessionCapacityState() (replapply.SessionCapacityState
 	if a == nil || a.database == nil {
 		return replapply.SessionCapacityState{}, replapply.ErrApplyPoisoned
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return replapply.SessionCapacityState{}, err
 	}

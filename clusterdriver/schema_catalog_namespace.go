@@ -23,12 +23,12 @@ func (a *ReplicatedApply) ReplicatedSchemaTargetDirectory() (string, error) {
 	if a == nil || a.database == nil {
 		return "", ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return "", err
 	}
-	return schemacat.EnsureTargetDirectory(a.database.dataDir, ErrReplicatedSchemaCatalogImage)
+	return schemacat.EnsureTargetDirectory(a.database.DataDir(), ErrReplicatedSchemaCatalogImage)
 }
 
 func syncSchemaNamespaceDirectory(root *os.Root, name string) error {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -354,8 +355,8 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 	type replicaHandle struct {
 		dir   string
 		db    *sqldriver.Database
-		base  sqldriver.ReplicatedShardStoreIdentity
-		apply *sqldriver.ReplicatedApply
+		base  clusterdriver.ReplicatedShardStoreIdentity
+		apply *clusterdriver.ReplicatedApply
 	}
 	replicas := make([]replicaHandle, ServingReplicaCount)
 	manifest, _ := config.Manifests[0], true
@@ -364,7 +365,7 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 	for j := range ServingReplicaCount {
 		r := descriptor.Replicas[j]
 		dir := t.TempDir()
-		db, err := sqldriver.InitializeShardStore(filepath.Join(dir, "schema.vdb"), sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(filepath.Join(dir, "schema.vdb"), clusterdriver.ShardStoreBinding{
 			Distribution: descriptor.Distribution, Shard: descriptor.Shard, AllocationGeneration: descriptor.AllocationGeneration,
 		})
 		if err != nil {
@@ -386,14 +387,14 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 			t.Fatal(err)
 		}
 		c := descriptor.Command
-		binding := sqldriver.ReplicatedShardStoreBinding{
+		binding := clusterdriver.ReplicatedShardStoreBinding{
 			ClusterID: descriptor.Group.ClusterID, ClusterIncarnation: descriptor.Group.ClusterIncarnation,
 			TopologyRecoveryEpoch: descriptor.Group.TopologyRecoveryEpoch,
 			Distribution:          string(descriptor.Distribution), Shard: string(descriptor.Shard),
 			AllocationGeneration: uint64(descriptor.AllocationGeneration),
 			ShardIncarnation:     descriptor.Group.ShardIncarnation, GroupID: descriptor.Group.GroupID,
 			MemberID: r.Member, StoreID: r.StoreID,
-			Authority: sqldriver.ReplicatedAuthorityProfile{
+			Authority: clusterdriver.ReplicatedAuthorityProfile{
 				ActivePolicyGeneration: c.ActivePolicyGeneration, ProtectionEpoch: c.ProtectionEpoch,
 				OwnershipEpoch: c.OwnershipEpoch, SchemaGeneration: c.SchemaGeneration,
 				RoutingVersion: c.RoutingVersion, RouteGeneration: c.RouteGeneration,
@@ -405,11 +406,11 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 		}
 		idx, term := uint64(1), uint64(1)
 		bootstrap := &pb.Snapshot{Data: []byte("uq-plan"), Metadata: &pb.SnapshotMetadata{Index: &idx, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}}
-		apply, _, err := db.OpenReplicatedApply(base, bootstrap, sqldriver.ReplicatedApplyOptions{
+		apply, _, err := db.OpenReplicatedApply(base, bootstrap, clusterdriver.ReplicatedApplyOptions{
 			MaxSessions: 96, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			Placement: clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			},
@@ -422,12 +423,12 @@ func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]b
 			t.Fatal(err)
 		}
 		if j == 0 {
-			logical, err := sqldriver.ReplicatedRelationManifestDigest(base)
+			logical, err := clusterdriver.ReplicatedRelationManifestDigest(base)
 			if err != nil {
 				t.Fatal(err)
 			}
-			manifestDigest, err := sqldriver.ReplicatedSchemaManifest(base, sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+			manifestDigest, err := clusterdriver.ReplicatedSchemaManifest(base, clusterdriver.ReplicatedPlacementProfile{
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			}, nil)

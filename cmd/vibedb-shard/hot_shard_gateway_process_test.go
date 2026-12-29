@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -34,7 +35,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
@@ -88,7 +88,7 @@ type gatewayHotShardLiveFixture struct {
 	clientProfile     *rafttransport.PeerTLS
 	clientNode        rafttransport.NodeID
 	gatewayNode       rafttransport.NodeID
-	authority         sqldriver.ReplicatedAuthorityProfile
+	authority         clusterdriver.ReplicatedAuthorityProfile
 	command           raftservice.CommandFence
 	grantClient       *shardservice.MembershipGrantControlClient
 }
@@ -404,11 +404,11 @@ func gatewayHotShardLiveSnapshot(
 	states []shardservice.ReplicatedMemberState, links []*gatewayHotShardNetworkLink,
 ) *gateway.Snapshot {
 	t.Helper()
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if err := loadRF3IdentityFile(filepath.Join(fixture.root, "member-1", "sql-identity.json"), &base); err != nil {
 		t.Fatal(err)
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(base)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(base)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/netpoll"
@@ -147,7 +148,7 @@ type ExchangeDialFunc func(ctx context.Context, address []byte) (net.Conn, error
 // static ownership identity and executes the admitted statement locally.
 type Server struct {
 	db               *sqldriver.Database
-	claim            *sqldriver.ShardStoreServingClaim
+	claim            *clusterdriver.ShardStoreServingClaim
 	journal          *distributedtxn.Journal
 	readFences       *readFenceSet
 	exchanges        *exchange.Registry
@@ -260,11 +261,11 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 	// Claim first so an unbound, mismatched, or stale store retains its precise
 	// admission error. Opening the journal afterward may create hidden state;
 	// failure closes the claim and an equal-fence retry resumes safely.
-	claim, err := db.ClaimShardStoreServing(sqldriver.ShardStoreBinding{
+	claim, err := db.ClaimShardStoreServing(clusterdriver.ShardStoreBinding{
 		Distribution:         cfg.Distribution,
 		Shard:                cfg.Shard,
 		AllocationGeneration: cfg.AllocationGeneration,
-	}, sqldriver.ShardStoreFence{
+	}, clusterdriver.ShardStoreFence{
 		OwnershipEpoch: cfg.Epoch,
 		RoutingVersion: cfg.RoutingVersion,
 	})

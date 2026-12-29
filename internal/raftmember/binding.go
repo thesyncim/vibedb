@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -40,20 +41,20 @@ var (
 // subsequent bind, settlement, or exact-open operation.
 func BindingFromWAL(
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, error) {
 	if wal == nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, ErrWALUnavailable
+		return clusterdriver.ReplicatedShardStoreBinding{}, ErrWALUnavailable
 	}
 	// Every raft.Storage read crosses Store.checkLocked. This rejects a closed,
 	// poisoned, or pending-unknown handle before any SQL API can be reached.
 	if _, _, err := wal.InitialState(); err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
+		return clusterdriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
 			"%w: inspect stable state: %w", ErrWALUnavailable, err,
 		)
 	}
 	if wal.RecoveredTornCurrentSlot() || wal.RecoveredTornFamilySlot() {
-		return sqldriver.ReplicatedShardStoreBinding{}, ErrWALQuarantined
+		return clusterdriver.ReplicatedShardStoreBinding{}, ErrWALQuarantined
 	}
 
 	identity := wal.Identity()
@@ -65,25 +66,25 @@ func BindingFromWAL(
 // invents an incarnation or SQL identity.
 func BindingFromNodeGroup(
 	group *raftstore.GroupView,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, error) {
 	if group == nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, ErrWALUnavailable
+		return clusterdriver.ReplicatedShardStoreBinding{}, ErrWALUnavailable
 	}
 	if _, _, err := group.InitialState(); err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
+		return clusterdriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
 			"%w: inspect node group stable state: %w", ErrWALUnavailable, err,
 		)
 	}
 	descriptor, err := group.Descriptor()
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
+		return clusterdriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
 			"%w: inspect node group descriptor: %w", ErrWALUnavailable, err,
 		)
 	}
 	node, err := group.NodeIdentity()
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
+		return clusterdriver.ReplicatedShardStoreBinding{}, fmt.Errorf(
 			"%w: inspect node identity: %w", ErrWALUnavailable, err,
 		)
 	}
@@ -99,17 +100,17 @@ func BindingFromNodeGroup(
 func BindingForNewWAL(
 	identity raftstore.Identity,
 	topologyRecoveryEpoch uint64,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) (sqldriver.ReplicatedShardStoreBinding, error) {
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) (clusterdriver.ReplicatedShardStoreBinding, error) {
 	if err := raftstore.ValidateIdentity(identity); err != nil || topologyRecoveryEpoch == 0 {
-		return sqldriver.ReplicatedShardStoreBinding{}, errors.Join(
+		return clusterdriver.ReplicatedShardStoreBinding{}, errors.Join(
 			ErrWALUnavailable, err,
 		)
 	}
 	if authority.ActivePolicyGeneration == 0 || authority.ProtectionEpoch == 0 ||
 		authority.OwnershipEpoch == 0 || authority.SchemaGeneration == 0 ||
 		authority.RoutingVersion == 0 || authority.RouteGeneration == 0 {
-		return sqldriver.ReplicatedShardStoreBinding{}, ErrBindingMismatch
+		return clusterdriver.ReplicatedShardStoreBinding{}, ErrBindingMismatch
 	}
 	return bindingFromIdentity(identity, topologyRecoveryEpoch, authority), nil
 }
@@ -117,9 +118,9 @@ func BindingForNewWAL(
 func bindingFromIdentity(
 	identity raftstore.Identity,
 	topologyRecoveryEpoch uint64,
-	authority sqldriver.ReplicatedAuthorityProfile,
-) sqldriver.ReplicatedShardStoreBinding {
-	return sqldriver.ReplicatedShardStoreBinding{
+	authority clusterdriver.ReplicatedAuthorityProfile,
+) clusterdriver.ReplicatedShardStoreBinding {
+	return clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID:             identity.ClusterID,
 		ClusterIncarnation:    identity.ClusterIncarnation,
 		TopologyRecoveryEpoch: topologyRecoveryEpoch,
@@ -147,16 +148,16 @@ func bindingFromIdentity(
 // This function does not call BeginIncarnation, construct a Node, or grant
 // serving authority.
 func bindPrepared(
-	binding sqldriver.ReplicatedShardStoreBinding,
+	binding clusterdriver.ReplicatedShardStoreBinding,
 	err error,
 	database *sqldriver.Database,
 	userTable string,
-) (sqldriver.ReplicatedShardStoreIdentity, error) {
+) (clusterdriver.ReplicatedShardStoreIdentity, error) {
 	if err != nil {
-		return sqldriver.ReplicatedShardStoreIdentity{}, err
+		return clusterdriver.ReplicatedShardStoreIdentity{}, err
 	}
 	if database == nil {
-		return sqldriver.ReplicatedShardStoreIdentity{}, ErrInvalidDatabase
+		return clusterdriver.ReplicatedShardStoreIdentity{}, ErrInvalidDatabase
 	}
 	return database.BindReplicatedShardStore(binding, userTable)
 }
@@ -164,9 +165,9 @@ func bindPrepared(
 func BindPreparedSQL(
 	wal *raftstore.Store,
 	database *sqldriver.Database,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	userTable string,
-) (sqldriver.ReplicatedShardStoreIdentity, error) {
+) (clusterdriver.ReplicatedShardStoreIdentity, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	return bindPrepared(binding, err, database, userTable)
 }
@@ -176,9 +177,9 @@ func BindPreparedSQL(
 func BindPreparedNodeSQL(
 	group *raftstore.GroupView,
 	database *sqldriver.Database,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	userTable string,
-) (sqldriver.ReplicatedShardStoreIdentity, error) {
+) (clusterdriver.ReplicatedShardStoreIdentity, error) {
 	binding, err := BindingFromNodeGroup(group, authority)
 	return bindPrepared(binding, err, database, userTable)
 }
@@ -199,18 +200,18 @@ func BindPreparedNodeSQL(
 func OpenBoundSQLForSettlement(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	expectedLogID [16]byte,
 	userTable string,
-) (*sqldriver.Database, sqldriver.ReplicatedShardStoreIdentity, error) {
+) (*sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 	}
 	if expectedLogID == ([16]byte{}) {
-		return nil, sqldriver.ReplicatedShardStoreIdentity{}, ErrExpectedSQLLogID
+		return nil, clusterdriver.ReplicatedShardStoreIdentity{}, ErrExpectedSQLLogID
 	}
-	return sqldriver.OpenReplicatedShardStoreForSettlement(
+	return clusterdriver.OpenReplicatedShardStoreForSettlement(
 		path, binding, expectedLogID, userTable,
 	)
 }
@@ -231,8 +232,8 @@ func OpenBoundSQLForSettlement(
 func OpenBoundSQL(
 	path string,
 	wal *raftstore.Store,
-	authority sqldriver.ReplicatedAuthorityProfile,
-	expected sqldriver.ReplicatedShardStoreIdentity,
+	authority clusterdriver.ReplicatedAuthorityProfile,
+	expected clusterdriver.ReplicatedShardStoreIdentity,
 ) (*sqldriver.Database, error) {
 	binding, err := BindingFromWAL(wal, authority)
 	if err != nil {
@@ -244,7 +245,7 @@ func OpenBoundSQL(
 	if expected.Binding != binding {
 		return nil, ErrBindingMismatch
 	}
-	return sqldriver.OpenReplicatedShardStore(path, expected)
+	return clusterdriver.OpenReplicatedShardStore(path, expected)
 }
 
 // OpenBoundNodeSQL opens a previously bound root against one authenticated

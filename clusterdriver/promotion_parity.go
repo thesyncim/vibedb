@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // VerifyDeclaration refuses a cluster declaration whose row rules differ
@@ -13,12 +14,13 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 	if m == nil {
 		return fmt.Errorf("%w: missing source table", ErrReplicatedShardStoreProfile)
 	}
-	compiled, err := CompileClusterTableConstraints(createTable)
+	compiled, err := driver.CompileClusterTableConstraints(createTable)
 	if err != nil {
 		return err
 	}
+	// TODO(seam): export TableMeta / ClusterTableConstraints.Meta() & FKs() accessors in sql/driver/cluster_seam_schema.go
 	var declared *tableMeta
-	var fks []ClusterForeignKey
+	var fks []driver.ClusterForeignKey
 	if compiled != nil {
 		declared, fks = compiled.meta, compiled.fks
 	}
@@ -31,11 +33,12 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 	return replread.VerifyDeclarationViews(
 		tableMetaToDeclView(m),
 		clusterFKsToDeclViews(declared, fks),
-		ReplicatedTriggerPrefix,
+		driver.ReplicatedTriggerPrefix,
 		tableViews,
 	)
 }
 
+// TODO(seam): export SchemaMeta type or CheckDeclaredColumns helper in sql/driver/cluster_seam_schema.go
 func (source *schemaMeta) checkDeclaredColumns(declared *schemaMeta) error {
 	return replread.CheckDeclaredColumns(schemaMetaToFieldViews(source), schemaMetaToFieldViews(declared))
 }

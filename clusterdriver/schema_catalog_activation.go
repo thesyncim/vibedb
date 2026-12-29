@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -33,11 +34,11 @@ func replicatedSchemaActivationMatchesCatalog(catalogPath string) (bool, error) 
 func PublishedReplicatedSchemaActivationIdentity(
 	path string,
 ) (ReplicatedShardStoreIdentity, ReplicatedApplyIdentity, bool, error) {
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := driver.CanonicalCatalogPath(path)
 	if err != nil {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
-	raw, found, err := readCatalogFile(absolute)
+	raw, found, err := driver.ReadCatalogFile(absolute)
 	if err != nil || !found {
 		return ReplicatedShardStoreIdentity{}, ReplicatedApplyIdentity{}, false, err
 	}
@@ -99,13 +100,13 @@ func (a *ReplicatedApply) ReplicatedSchemaCatalogCASDigest(
 		authorizationDigest == ([sha256.Size]byte{}) {
 		return [sha256.Size]byte{}, ErrReplicatedSchemaCatalogImage
 	}
-	a.database.mu.RLock()
+	a.database.RLock()
 	if err := a.checkLocked(); err != nil {
-		a.database.mu.RUnlock()
+		a.database.RUnlock()
 		return [sha256.Size]byte{}, err
 	}
-	path := a.database.path
-	a.database.mu.RUnlock()
+	path := a.database.Path()
+	a.database.RUnlock()
 	return schemacat.ComputeCatalogCASDigest(path, proof, requestDigest, authorizationDigest, schemaCatActivationDeps())
 }
 
@@ -171,7 +172,7 @@ func validateReplicatedOpenRequest(
 	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
 		return "", ReplicatedOpenOptions{}, err
 	}
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := driver.CanonicalCatalogPath(path)
 	if err != nil {
 		return "", ReplicatedOpenOptions{}, err
 	}
@@ -213,7 +214,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err != nil {
 		return nil, err
 	}
-	raw, found, err := readCatalogFile(absolute)
+	raw, found, err := driver.ReadCatalogFile(absolute)
 	if err != nil || !found {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
@@ -260,7 +261,8 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err := activateReplicatedSchemaNamespace(dataDir, marker, expected, openOptions); err != nil {
 		return nil, err
 	}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
+	// TODO(seam): export shardStoreOpenReplicatedSchemaTransition mode constant and ShardStoreOpenPolicy constructor/fields in sql/driver/cluster_seam_store.go
+	core, err := driver.OpenWithPolicy(path, nil, driver.ShardStoreOpenPolicy{
 		mode:                      shardStoreOpenReplicatedSchemaTransition,
 		openOptions:               openOptions,
 		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
@@ -274,6 +276,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	if err != nil {
 		return nil, err
 	}
+	// TODO(seam): wrap driver.DriverStoreOps in Database via exported connector constructor
 	return &Database{connector: &dbConnector{db: core}}, nil
 }
 
@@ -283,5 +286,5 @@ func (a *ReplicatedApply) PersistReplicatedSchemaTransition(command []byte) erro
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
-	return schemacat.PersistTransition(a.database.dataDir, command, schemaCatActivationDeps())
+	return schemacat.PersistTransition(a.database.DataDir(), command, schemaCatActivationDeps())
 }

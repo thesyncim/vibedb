@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -14,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -49,12 +49,12 @@ type persistedPlanSourceAuthority struct {
 	LocalIndexes        []store.IndexDefinition  `json:"local_indexes"`
 }
 
-type persistedLimits sqldriver.ReplicatedShardStoreLimits
-type persistedBinding sqldriver.ReplicatedShardStoreBinding
-type persistedSidecars sqldriver.ReplicatedShardStoreSidecarProfile
-type persistedRelation sqldriver.ReplicatedShardRelationIdentity
-type persistedPlacement sqldriver.ReplicatedPlacementProfile
-type persistedApplySidecars sqldriver.ReplicatedApplySidecarProfile
+type persistedLimits clusterdriver.ReplicatedShardStoreLimits
+type persistedBinding clusterdriver.ReplicatedShardStoreBinding
+type persistedSidecars clusterdriver.ReplicatedShardStoreSidecarProfile
+type persistedRelation clusterdriver.ReplicatedShardRelationIdentity
+type persistedPlacement clusterdriver.ReplicatedPlacementProfile
+type persistedApplySidecars clusterdriver.ReplicatedApplySidecarProfile
 type persistedApplyIdentity struct {
 	Format                           uint16                 `json:"format"`
 	Storage                          string                 `json:"storage"`
@@ -91,14 +91,14 @@ type persistedSQLIdentity struct {
 }
 
 type persistedChildTarget struct {
-	Child                  uint8                                `json:"child"`
-	Endpoint               distribution.EndpointID              `json:"endpoint"`
-	Replicas               []persistedChildReplica              `json:"replicas"`
-	ReplicaSetVersion      uint64                               `json:"replica_set_version"`
-	RelationManifestDigest [32]byte                             `json:"relation_manifest_digest"`
-	TopologyRecoveryEpoch  uint64                               `json:"topology_recovery_epoch"`
-	Authority              sqldriver.ReplicatedAuthorityProfile `json:"authority"`
-	LocalIndexes           []store.IndexDefinition              `json:"local_indexes"`
+	Child                  uint8                                    `json:"child"`
+	Endpoint               distribution.EndpointID                  `json:"endpoint"`
+	Replicas               []persistedChildReplica                  `json:"replicas"`
+	ReplicaSetVersion      uint64                                   `json:"replica_set_version"`
+	RelationManifestDigest [32]byte                                 `json:"relation_manifest_digest"`
+	TopologyRecoveryEpoch  uint64                                   `json:"topology_recovery_epoch"`
+	Authority              clusterdriver.ReplicatedAuthorityProfile `json:"authority"`
+	LocalIndexes           []store.IndexDefinition                  `json:"local_indexes"`
 }
 
 type persistedChildReplica struct {
@@ -268,7 +268,7 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 	var source []PlanSourceAuthority
 	if authority := intent.SourceAuthority; authority != nil {
 		source = []PlanSourceAuthority{{Group: authority.Group, Command: authority.Command, LogicalSchemaDigest: authority.LogicalSchemaDigest, Schema: PlanSourceSchema{
-			SQL: openPersistedSQLIdentity(authority.SQL), Placement: sqldriver.ReplicatedPlacementProfile(authority.Placement), LocalIndexes: cloneSplitLocalIndexes(authority.LocalIndexes)}}}
+			SQL: openPersistedSQLIdentity(authority.SQL), Placement: clusterdriver.ReplicatedPlacementProfile(authority.Placement), LocalIndexes: cloneSplitLocalIndexes(authority.LocalIndexes)}}}
 	}
 	if catalog.Generation() == intent.SourceGeneration ||
 		(published && catalog.Generation() == intent.SourceGeneration+1) {
@@ -376,7 +376,7 @@ func openPersistedChildReplicas(input []persistedChildReplica) []ChildReplicaTar
 	return result
 }
 
-func persistApplyIdentity(identity sqldriver.ReplicatedApplyIdentity) persistedApplyIdentity {
+func persistApplyIdentity(identity clusterdriver.ReplicatedApplyIdentity) persistedApplyIdentity {
 	return persistedApplyIdentity{
 		Format: identity.Format, Storage: identity.Storage, CaptureStorage: identity.CaptureStorage,
 		ValidationProfile: identity.ValidationProfile, ValidationDigest: identity.ValidationDigest,
@@ -393,25 +393,25 @@ func persistApplyIdentity(identity sqldriver.ReplicatedApplyIdentity) persistedA
 	}
 }
 
-func openPersistedApplyIdentity(identity persistedApplyIdentity) sqldriver.ReplicatedApplyIdentity {
-	return sqldriver.ReplicatedApplyIdentity{
+func openPersistedApplyIdentity(identity persistedApplyIdentity) clusterdriver.ReplicatedApplyIdentity {
+	return clusterdriver.ReplicatedApplyIdentity{
 		Format: identity.Format, Storage: identity.Storage, CaptureStorage: identity.CaptureStorage,
 		ValidationProfile: identity.ValidationProfile, ValidationDigest: identity.ValidationDigest,
-		SystemLimits:  sqldriver.ReplicatedShardStoreLimits(identity.SystemLimits),
-		CaptureLimits: sqldriver.ReplicatedShardStoreLimits(identity.CaptureLimits),
+		SystemLimits:  clusterdriver.ReplicatedShardStoreLimits(identity.SystemLimits),
+		CaptureLimits: clusterdriver.ReplicatedShardStoreLimits(identity.CaptureLimits),
 		MaxSessions:   identity.MaxSessions, RetryWindow: identity.RetryWindow,
 		TxnLimits:                        identity.TxnLimits,
-		Placement:                        sqldriver.ReplicatedPlacementProfile(identity.Placement),
+		Placement:                        clusterdriver.ReplicatedPlacementProfile(identity.Placement),
 		RequestLedgerCapacityBytes:       identity.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: identity.RequestLedgerCleanupReserveBytes,
 		RequestLedgerRangeStart:          identity.RequestLedgerRangeStart,
 		RequestLedgerRangeEnd:            identity.RequestLedgerRangeEnd,
 		RequestLedgerRangeIdentity:       identity.RequestLedgerRangeIdentity,
-		Sidecars:                         sqldriver.ReplicatedApplySidecarProfile(identity.Sidecars),
+		Sidecars:                         clusterdriver.ReplicatedApplySidecarProfile(identity.Sidecars),
 	}
 }
 
-func persistSQLIdentity(identity sqldriver.ReplicatedShardStoreIdentity) persistedSQLIdentity {
+func persistSQLIdentity(identity clusterdriver.ReplicatedShardStoreIdentity) persistedSQLIdentity {
 	relations := make([]persistedRelation, len(identity.Relations))
 	for index := range identity.Relations {
 		relations[index] = persistedRelation(identity.Relations[index])
@@ -426,17 +426,17 @@ func persistSQLIdentity(identity sqldriver.ReplicatedShardStoreIdentity) persist
 	}
 }
 
-func openPersistedSQLIdentity(identity persistedSQLIdentity) sqldriver.ReplicatedShardStoreIdentity {
-	relations := make([]sqldriver.ReplicatedShardRelationIdentity, len(identity.Relations))
+func openPersistedSQLIdentity(identity persistedSQLIdentity) clusterdriver.ReplicatedShardStoreIdentity {
+	relations := make([]clusterdriver.ReplicatedShardRelationIdentity, len(identity.Relations))
 	for index := range identity.Relations {
-		relations[index] = sqldriver.ReplicatedShardRelationIdentity(identity.Relations[index])
+		relations[index] = clusterdriver.ReplicatedShardRelationIdentity(identity.Relations[index])
 	}
-	return sqldriver.ReplicatedShardStoreIdentity{
-		Format: identity.Format, Binding: sqldriver.ReplicatedShardStoreBinding(identity.Binding),
+	return clusterdriver.ReplicatedShardStoreIdentity{
+		Format: identity.Format, Binding: clusterdriver.ReplicatedShardStoreBinding(identity.Binding),
 		LogID: identity.LogID, UserTable: identity.UserTable, UserStorage: identity.UserStorage,
 		UserPrimaryKeys:          slices.Clone(identity.UserPrimaryKeys),
-		UserLimits:               sqldriver.ReplicatedShardStoreLimits(identity.UserLimits),
-		Sidecars:                 sqldriver.ReplicatedShardStoreSidecarProfile(identity.Sidecars),
+		UserLimits:               clusterdriver.ReplicatedShardStoreLimits(identity.UserLimits),
+		Sidecars:                 clusterdriver.ReplicatedShardStoreSidecarProfile(identity.Sidecars),
 		RelationCount:            identity.RelationCount,
 		RelationSchemaGeneration: identity.RelationSchemaGeneration,
 		RelationManifestDigest:   identity.RelationManifestDigest, Relations: relations,

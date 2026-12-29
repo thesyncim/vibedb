@@ -6,12 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestRF3DynamicDonorsRecoverJournalAndWithdrawExactReplica(t *testing.T) {
@@ -32,7 +32,7 @@ func TestRF3DynamicDonorsRecoverJournalAndWithdrawExactReplica(t *testing.T) {
 	// Service construction never needs a SQL read; the certified installer
 	// supplies that separately. Every attempt to export this unopened source
 	// remains fenced by ReplicatedApply's own state checks.
-	state := &rf3SchemaGeneration{identity: identity, apply: new(sqldriver.ReplicatedApply)}
+	state := &rf3SchemaGeneration{identity: identity, apply: new(clusterdriver.ReplicatedApply)}
 	schemas := &rf3SchemaActivator{groups: make(map[raftmember.GroupKey]*rf3SchemaGeneration)}
 	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{{Node: node, Capabilities: serviceauthz.CapabilityMembership}})
 	if err != nil {
@@ -106,7 +106,7 @@ func TestRF3DynamicDonorsRecoverJournalAndWithdrawExactReplica(t *testing.T) {
 
 func TestRF3DynamicDonorCutFailsClosedWithoutActiveSQL(t *testing.T) {
 	for _, cut := range []rf3DynamicDonorCut{{}, {state: &rf3SchemaGeneration{}},
-		{state: &rf3SchemaGeneration{apply: new(sqldriver.ReplicatedApply), quiesced: true}}} {
+		{state: &rf3SchemaGeneration{apply: new(clusterdriver.ReplicatedApply), quiesced: true}}} {
 		if snapshot, err := cut.SnapshotArtifactCut(); err == nil || snapshot != nil {
 			t.Fatalf("inactive SQL produced a cut: %v", err)
 		}

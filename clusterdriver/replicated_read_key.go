@@ -2,18 +2,19 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func (a *ReplicatedApply) readReuseKey(
 	relation replread.RelationID,
 	primaryPaths [][]byte,
 	text string,
-	parameterTypes []ParamType,
+	parameterTypes []sqldriver.ParamType,
 	manifest [32]byte,
 ) (replicatedReadReuseKey, error) {
 	key, err := replread.BuildPointReuseKey(
 		replReadKeyHost{a: a}, relation, primaryPaths, text,
-		replicatedReadReuseMaxSQL, len(parameterTypes), replicatedReadReuseMaxParams, manifest,
+		sqldriver.ReplicatedReadReuseMaxSQL, len(parameterTypes), sqldriver.ReplicatedReadReuseMaxParams, manifest,
 	)
 	if err != nil {
 		return replicatedReadReuseKey{}, err
@@ -22,7 +23,7 @@ func (a *ReplicatedApply) readReuseKey(
 }
 
 func (a *ReplicatedApply) readReuseDataKey(
-	text string, parameterTypes []ParamType, manifest [32]byte,
+	text string, parameterTypes []sqldriver.ParamType, manifest [32]byte,
 ) (replicatedReadReuseKey, error) {
 	key, err := replread.BuildDataReuseKey(replReadKeyHost{a: a}, text, manifest)
 	if err != nil {
@@ -31,7 +32,8 @@ func (a *ReplicatedApply) readReuseDataKey(
 	return reuseKeyFromReplRead(key, parameterTypes), nil
 }
 
-func reuseKeyFromReplRead(k replread.ReuseKey, parameterTypes []ParamType) replicatedReadReuseKey {
+func reuseKeyFromReplRead(k replread.ReuseKey, parameterTypes []sqldriver.ParamType) replicatedReadReuseKey {
+	// TODO(seam): catalogLayoutIdentity is unexported in sql/driver; expose an opaque layout token type (e.g. LayoutToken).
 	token, _ := k.LayoutToken.(*catalogLayoutIdentity)
 	return replicatedReadReuseKey{
 		sql:              k.SQL,
@@ -61,15 +63,16 @@ func (k replicatedReadReuseKey) toReplRead() replread.ReuseKey {
 
 // validateReadReuseKey checks the physical relation proved by the prepared statement.
 func (a *ReplicatedApply) validateReadReuseKey(
-	key replicatedReadReuseKey, prepared *Prepared,
+	key replicatedReadReuseKey, prepared *sqldriver.Prepared,
 ) error {
+	// TODO(seam): Prepared/Session/conn unexported fields (statement, session, conn, db, tx, layoutEpoch, preparedReadPrimaryKeyPathsMatch) are not exposed.
 	if prepared == nil || prepared.statement == nil || prepared.statement.query == nil ||
 		prepared.session == nil || prepared.session.conn == nil {
-		return ErrReplicatedReadReuseUnsupported
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	connection := prepared.session.conn
 	if connection.db != a.database || key.layoutToken == nil {
-		return ErrReplicatedReadReuseUnsupported
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	var connToken *catalogLayoutIdentity
 	if connection.pointExecution() != nil {
@@ -77,7 +80,7 @@ func (a *ReplicatedApply) validateReadReuseKey(
 	} else if connection.tx != nil {
 		connToken = connection.tx.layoutEpoch.identityToken()
 	} else {
-		return ErrReplicatedReadReuseUnsupported
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	if err := replread.ValidateReuseKey(
 		replReadKeyHost{a: a},
@@ -88,7 +91,7 @@ func (a *ReplicatedApply) validateReadReuseKey(
 		return err
 	}
 	if !prepared.statement.preparedReadPrimaryKeyPathsMatch(key.primaryPaths[:key.primaryPathCount]) {
-		return ErrReplicatedReadReuseUnsupported
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	return nil
 }

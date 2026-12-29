@@ -2,23 +2,24 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func (d *database) replicatedApplyPath(meta *replicatedApplyMeta) string {
+func replicatedApplyPath(d sqldriver.DriverHost, meta *replicatedApplyMeta) string {
 	if d == nil || meta == nil {
 		return ""
 	}
 	conv := toReplApplyMeta(*meta)
-	return replapply.ApplyPath(d.dataDir, &conv)
+	return replapply.ApplyPath(d.DataDir(), &conv)
 }
 
-func (d *database) replicatedCapturePath(meta *replicatedApplyMeta) string {
+func replicatedCapturePath(d sqldriver.DriverHost, meta *replicatedApplyMeta) string {
 	if d == nil || meta == nil {
 		return ""
 	}
 	conv := toReplApplyMeta(*meta)
-	return replapply.CapturePath(d.dataDir, &conv)
+	return replapply.CapturePath(d.DataDir(), &conv)
 }
 
 func replicatedApplySystemLimits(retryWindow uint16) ReplicatedShardStoreLimits {
@@ -73,7 +74,7 @@ func replicatedApplyTransactionByteFloor(
 	}
 	return replapply.ApplyTransactionByteFloor(
 		toReplStoreIdentity(identity), retryWindow, ledger,
-		defaultDriverTxnLimits().MaxDocuments, ErrReplicatedApplyMismatch,
+		sqldriver.DefaultDriverTxnLimits().MaxDocuments, ErrReplicatedApplyMismatch,
 		transactionDocuments...,
 	)
 }
@@ -86,33 +87,30 @@ func validateReplicatedApplyTable(
 	return replapply.ValidateApplyTable(collection, toReplLimits(limits), sidecars, ErrReplicatedApplyMismatch)
 }
 
-func (d *database) prepareReplicatedApplyStorageLocked(
+func prepareReplicatedApplyStorageLocked(
+	d sqldriver.DriverStoreOps,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-	persist func(*database) (bool, error),
+	persist func(sqldriver.DriverStoreOps) (bool, error),
 ) (ReplicatedApplyIdentity, error) {
 	var custom func() (bool, error)
 	if persist != nil {
 		custom = func() (bool, error) { return persist(d) }
 	}
-	id, err := replapply.PrepareApplyStorage(d.replStorageHost(), toReplStoreIdentity(expected), options, custom)
+	id, err := replapply.PrepareApplyStorage(newReplStorageHost(d), toReplStoreIdentity(expected), options, custom)
 	return fromReplApplyIdentity(id), err
 }
 
-func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Table, error) {
-	return replapply.EnsureCaptureStorage(d.replStorageHost())
+func ensureReplicatedCaptureStorageLocked(d sqldriver.DriverStoreOps) (*durable.Table, error) {
+	return replapply.EnsureCaptureStorage(newReplStorageHost(d))
 }
 
-func (d *database) adoptReplicatedApplyTable(collection *durable.Table) error {
-	if d != nil && d.adoptTable != nil {
-		return d.adoptTable(collection)
-	}
-	return d.txnLog.AdoptTable(collection)
+func adoptReplicatedApplyTable(d sqldriver.DriverHost, collection *durable.Table) error {
+	// TODO(seam): DriverHost does not expose custom adoptTable/detachTable hooks used in tests.
+	return d.TxnLog().AdoptTable(collection)
 }
 
-func (d *database) detachReplicatedApplyTable(collection *durable.Table) error {
-	if d != nil && d.detachTable != nil {
-		return d.detachTable(collection)
-	}
-	return d.txnLog.DetachTable(collection)
+func detachReplicatedApplyTable(d sqldriver.DriverHost, collection *durable.Table) error {
+	// TODO(seam): DriverHost does not expose custom adoptTable/detachTable hooks used in tests.
+	return d.TxnLog().DetachTable(collection)
 }

@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type activeTickFakeHost struct {
@@ -245,8 +245,8 @@ func TestOwnerNotifyPeerDisconnectWakesQuiescentHost(t *testing.T) {
 func TestThreeNodeRF3QuiescentAutomaticFailoverOnLeaderDisconnect(t *testing.T) {
 	const voters = 3
 	runtimes := make([]*raftmember.Runtime, voters)
-	bases := make([]sqldriver.ReplicatedShardStoreIdentity, voters)
-	readSources := make([]*sqldriver.ReplicatedApply, voters)
+	bases := make([]clusterdriver.ReplicatedShardStoreIdentity, voters)
+	readSources := make([]*clusterdriver.ReplicatedApply, voters)
 	for index := range voters {
 		runtimes[index], bases[index], readSources[index] = newRF3Runtime(t, uint64(index+1))
 	}
@@ -621,8 +621,8 @@ func (l *silentBlackholeListener) Accept() (net.Conn, error) {
 func TestThreeNodeRF3QuiescentAutomaticFailoverOnSilentBlackhole(t *testing.T) {
 	const voters = 3
 	runtimes := make([]*raftmember.Runtime, voters)
-	bases := make([]sqldriver.ReplicatedShardStoreIdentity, voters)
-	readSources := make([]*sqldriver.ReplicatedApply, voters)
+	bases := make([]clusterdriver.ReplicatedShardStoreIdentity, voters)
+	readSources := make([]*clusterdriver.ReplicatedApply, voters)
 	for index := range voters {
 		runtimes[index], bases[index], readSources[index] = newRF3Runtime(t, uint64(index+1))
 	}

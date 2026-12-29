@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/repldriver/schemaddl"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -77,17 +78,18 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	defer statement.Release()
 	var cut schemaddl.DataReadCut
 	core := a.database
-	core.mu.RLock()
+	core.RLock()
 	err = a.checkLocked()
 	if err == nil {
 		err = a.checkActivationBaseLocked()
 	}
 	if err == nil && online == nil && !a.machine.ContentUnchangedSince(expectedApplied) {
-		err = ErrTransactionConflict
+		err = driver.ErrTransactionConflict
 	}
 	var raw []byte
 	if err == nil {
-		raw, err = appendCatalogJSON(nil, core.catalog)
+		// TODO(seam): export CatalogHost.MarshalJSON() or AppendCatalogHostJSON in sql/driver/cluster_seam_schema.go
+		raw, err = driver.AppendCatalogJSON(nil, core.Catalog())
 	}
 	if err == nil && online != nil {
 		// The online copy pairs this cut with a capture cursor at the same
@@ -98,22 +100,23 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	} else if err == nil {
 		err = a.machine.DataReadCutInto(nil, expectedApplied, &cut)
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if err != nil {
 		return result, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, cut.Close()) }()
 	if online == nil && cut.Fence().Applied < expectedApplied {
-		return result, ErrTransactionConflict
+		return result, driver.ErrTransactionConflict
 	}
 	if online != nil {
 		online.cursor, err = online.capture.CursorAt(cut.Fence())
 		if err != nil || !bytes.Equal(raw, online.source) {
-			return result, errors.Join(err, ErrTransactionConflict)
+			return result, errors.Join(err, driver.ErrTransactionConflict)
 		}
 	}
+	// TODO(seam): export CatalogFile / CatalogFileVibe in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
-	if err := decodeCatalogJSON(raw, &decoded); err != nil {
+	if err := driver.DecodeCatalogJSON(raw, &decoded); err != nil {
 		return result, err
 	}
 	target := catalogFile(decoded)
@@ -138,7 +141,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	if err != nil {
 		return result, err
 	}
-	// This private catalog is only an identity allocator; it is never serving.
+	// TODO(seam): *database / *table staging construction; use driver.NewNameTable / TableHost when CatalogHost staging constructor is exported
 	staged := &database{dataDir: directory, catalog: target}
 	for ordinal := range identity.Relations {
 		relation := &identity.Relations[ordinal]
@@ -228,7 +231,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 			return result, err
 		}
 	}
-	raw, err = appendCatalogJSON(nil, target)
+	raw, err = driver.AppendCatalogJSON(nil, target)
 	if err != nil {
 		return result, err
 	}
@@ -237,7 +240,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		// public receipt carries the snapshot cursor, never a target proof.
 		d, err := online.capture.Descriptor()
 		if err != nil || d.Abort != schemaddl.NotAborted {
-			return result, errors.Join(err, ErrTransactionConflict)
+			return result, errors.Join(err, driver.ErrTransactionConflict)
 		}
 		file, err := os.Open(directory)
 		if err == nil {
@@ -257,12 +260,12 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	core.mu.RLock()
+	core.RLock()
 	err = a.checkLocked()
 	if err == nil && !a.machine.ContentUnchangedSince(expectedApplied) {
-		err = ErrTransactionConflict
+		err = driver.ErrTransactionConflict
 	}
-	core.mu.RUnlock()
+	core.RUnlock()
 	if err != nil {
 		return result, err
 	}
@@ -327,7 +330,7 @@ func (t *table) resolveColumnarSkipTextCols() []int {
 	var skipCols []int
 	if t.meta != nil && t.meta.Partitioning != nil {
 		for _, colName := range t.meta.Partitioning.SkipColumns {
-			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 && t.columnarCols[idx].Type == columnbatch.TypeBytes {
+			if idx := driver.FindColumnarColIndex(t.columnarCols, colName); idx >= 0 && t.columnarCols[idx].Type == columnbatch.TypeBytes {
 				skipCols = append(skipCols, idx)
 			}
 		}
@@ -354,7 +357,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *schemaddl.DataReadCu
 	var validateChecks func([]byte) error
 	if checkMeta != nil && len(checkMeta.Checks) != 0 {
 		validateChecks = func(doc []byte) error {
-			return checkMeta.validateRowChecks(doc, false, ExprEnv{})
+			return driver.AsTableMetaOps(checkMeta).ValidateRowChecks(doc, false, driver.ExprEnv{})
 		}
 	}
 	return schemaddl.CopySchemaRelation(ctx, cut, id, target, maxDocumentBytes, ErrReplicatedSchemaCatalogImage, shouldExpire, copyDocument, validateChecks)

@@ -25,10 +25,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"golang.org/x/sys/unix"
 )
@@ -1110,7 +1110,7 @@ func inspectFusedTopology(
 			if err != nil {
 				return fusedTopologySnapshot{}, fmt.Errorf("node %d group %s SQL identity: %w", index+1, route.GroupID, err)
 			}
-			var identity sqldriver.ReplicatedShardStoreIdentity
+			var identity clusterdriver.ReplicatedShardStoreIdentity
 			if err := identity.UnmarshalJSON(identityRaw); err != nil {
 				return fusedTopologySnapshot{}, fmt.Errorf("node %d group %s decode SQL identity: %w", index+1, route.GroupID, err)
 			}

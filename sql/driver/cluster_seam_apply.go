@@ -5,7 +5,9 @@ import (
 	sqldriver "database/sql/driver"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/txnclock"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -27,11 +29,14 @@ type TableHost interface {
 	Durable() *durable.Table
 	File() *os.File
 	Meta() *tableMeta
+	Schema() *store.Schema
 	MetaOps() TableMetaOps
 	DurableOptions() durable.Options
 	InitColumnarLayout() error
 	IsColumnar() bool
 	MutationLimits() (durable.Options, error)
+	RecordWriteIfNoActive() bool
+	RecordBinary(keys txnclock.BinaryKeys)
 }
 
 // AsTableHost wraps t in a TableHost adapter. Returns nil when t is nil.
@@ -49,12 +54,19 @@ type tableHost struct {
 func (h tableHost) Durable() *durable.Table         { return h.t.collection }
 func (h tableHost) File() *os.File                  { return h.t.file }
 func (h tableHost) Meta() *tableMeta                { return h.t.meta }
+func (h tableHost) Schema() *store.Schema           { return h.t.schema }
 func (h tableHost) MetaOps() TableMetaOps           { return AsTableMetaOps(h.t.meta) }
 func (h tableHost) DurableOptions() durable.Options { return h.t.durableOptions() }
 func (h tableHost) InitColumnarLayout() error       { return h.t.initColumnarLayout() }
 func (h tableHost) IsColumnar() bool                { return h.t.isColumnar() }
 func (h tableHost) MutationLimits() (durable.Options, error) {
 	return h.t.mutationLimits()
+}
+func (h tableHost) RecordWriteIfNoActive() bool {
+	return h.t.conflicts.recordWriteIfNoActive()
+}
+func (h tableHost) RecordBinary(keys txnclock.BinaryKeys) {
+	h.t.conflicts.recordBinary(keys)
 }
 
 // StmtHost exposes the narrow prepared statement execution and read-reuse

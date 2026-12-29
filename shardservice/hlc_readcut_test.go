@@ -12,16 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/query"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -244,7 +244,7 @@ type followerTestOwner struct {
 	followerErr      error
 	// source, when set, replaces the sentinel read source handed to execution.
 	source interface {
-		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error)
 	}
 }
 
@@ -302,7 +302,7 @@ var errFollowerSnapshotReached = errors.New("follower snapshot reached without R
 
 type followerSentinelReadSource struct{}
 
-func (followerSentinelReadSource) NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error) {
+func (followerSentinelReadSource) NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*clusterdriver.ReplicatedReadSession, error) {
 	return nil, errFollowerSnapshotReached
 }
 
@@ -481,7 +481,7 @@ func TestServerSharedClosedTimestampTrackerShardIsolation(t *testing.T) {
 	}
 
 	openOwned := func(own Ownership, name string) *Server {
-		db, err := sqldriver.InitializeShardStore(filepath.Join(t.TempDir(), name), sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(filepath.Join(t.TempDir(), name), clusterdriver.ShardStoreBinding{
 			Distribution: own.Distribution, Shard: own.Shard, AllocationGeneration: own.AllocationGeneration,
 		})
 		if err != nil {

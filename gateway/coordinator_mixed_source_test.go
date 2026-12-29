@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Two tables on different shards, one read whole and one projected, must come
@@ -31,7 +31,7 @@ func TestCoordinatorReadsWholeAndProjectedTablesFromDifferentShards(t *testing.T
 			t.Fatal(err)
 		}
 		own := shardservice.Ownership{Distribution: name, Shard: "all", AllocationGeneration: 1, Epoch: 1, RoutingVersion: 1}
-		db, err := sqldriver.InitializeShardStore(filepath.Join(t.TempDir(), table+".vdb"), sqldriver.ShardStoreBinding{
+		db, err := clusterdriver.InitializeShardStore(filepath.Join(t.TempDir(), table+".vdb"), clusterdriver.ShardStoreBinding{
 			Distribution: name, Shard: "all", AllocationGeneration: 1,
 		})
 		if err != nil {

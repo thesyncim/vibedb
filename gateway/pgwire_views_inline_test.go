@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -131,9 +132,9 @@ func newFourShardUsersCluster(tb testing.TB, rowCount int) *viewTestCluster {
 	byShard := make(map[distribution.ShardID]shardNode, len(specs))
 	dir := tb.TempDir()
 	for _, spec := range specs {
-		db, err := sqldriver.InitializeShardStore(
+		db, err := clusterdriver.InitializeShardStore(
 			filepath.Join(dir, spec.addr+".vdb"),
-			sqldriver.ShardStoreBinding{
+			clusterdriver.ShardStoreBinding{
 				Distribution:         spec.own.Distribution,
 				Shard:                spec.own.Shard,
 				AllocationGeneration: spec.own.AllocationGeneration,

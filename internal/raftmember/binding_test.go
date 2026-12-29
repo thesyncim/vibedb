@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -25,7 +26,7 @@ func TestBindingFromWALMapsCompleteIdentityWithoutMintingIncarnation(t *testing.
 	if err != nil {
 		t.Fatalf("BindingFromWAL: %v", err)
 	}
-	want := sqldriver.ReplicatedShardStoreBinding{
+	want := clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID:             walIdentity.ClusterID,
 		ClusterIncarnation:    walIdentity.ClusterIncarnation,
 		TopologyRecoveryEpoch: testTopologyRecoveryEpoch,
@@ -263,7 +264,7 @@ func TestClosedAndPoisonedWALRejectBeforeSQLBinding(t *testing.T) {
 		assertSQLRootUnbound(t, database)
 
 		missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
-		if _, err := OpenBoundSQL(missing, wal, authority, sqldriver.ReplicatedShardStoreIdentity{}); !errors.Is(err, ErrWALUnavailable) {
+		if _, err := OpenBoundSQL(missing, wal, authority, clusterdriver.ReplicatedShardStoreIdentity{}); !errors.Is(err, ErrWALUnavailable) {
 			t.Fatalf("OpenBoundSQL(closed WAL) = %v, want ErrWALUnavailable", err)
 		}
 		if _, _, err := OpenBoundSQLForSettlement(
@@ -311,7 +312,7 @@ func TestClosedAndPoisonedWALRejectBeforeSQLBinding(t *testing.T) {
 
 		missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
 		if _, err := OpenBoundSQL(
-			missing, wal, authority, sqldriver.ReplicatedShardStoreIdentity{},
+			missing, wal, authority, clusterdriver.ReplicatedShardStoreIdentity{},
 		); !errors.Is(err, ErrWALUnavailable) {
 			t.Fatalf("OpenBoundSQL(poisoned WAL) = %v, want ErrWALUnavailable", err)
 		}
@@ -378,7 +379,7 @@ func TestRecoveredTornCurrentSlotQuarantinesBeforeSQLMutation(t *testing.T) {
 
 	missing := filepath.Join(t.TempDir(), "must-not-open.vdb")
 	if _, err := OpenBoundSQL(
-		missing, reopened, testAuthorityProfile(), sqldriver.ReplicatedShardStoreIdentity{},
+		missing, reopened, testAuthorityProfile(), clusterdriver.ReplicatedShardStoreIdentity{},
 	); !errors.Is(err, ErrWALQuarantined) {
 		t.Fatalf("OpenBoundSQL(torn WAL) = %v, want ErrWALQuarantined", err)
 	}
@@ -393,8 +394,8 @@ func TestRecoveredTornCurrentSlotQuarantinesBeforeSQLMutation(t *testing.T) {
 
 const testTopologyRecoveryEpoch uint64 = 29
 
-func testAuthorityProfile() sqldriver.ReplicatedAuthorityProfile {
-	return sqldriver.ReplicatedAuthorityProfile{
+func testAuthorityProfile() clusterdriver.ReplicatedAuthorityProfile {
+	return clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 31,
 		ProtectionEpoch:        37,
 		OwnershipEpoch:         41,
@@ -472,10 +473,10 @@ func prepareSQLRoot(
 	t testing.TB,
 	identity raftstore.Identity,
 	name string,
-) (string, *sqldriver.Database, sqldriver.ShardStoreIdentity) {
+) (string, *sqldriver.Database, clusterdriver.ShardStoreIdentity) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name+".vdb")
-	database, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(identity.Distribution),
 		Shard:                distribution.ShardID(identity.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(identity.AllocationGeneration),

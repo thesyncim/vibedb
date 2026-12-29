@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // TestRunArgumentHandling covers the binary's dispatch and validation branches
@@ -63,11 +63,11 @@ func TestRunInitCreatesIdentityAndRetriesExactly(t *testing.T) {
 	if got := run(args); got != 0 {
 		t.Fatalf("first init = %d, want 0", got)
 	}
-	binding := sqldriver.ShardStoreBinding{
+	binding := clusterdriver.ShardStoreBinding{
 		Distribution: "tenant_data", Shard: "-80",
 		AllocationGeneration: distribution.ShardAllocationGeneration(7),
 	}
-	db, err := sqldriver.OpenShardStore(path, binding)
+	db, err := clusterdriver.OpenShardStore(path, binding)
 	if err != nil {
 		t.Fatalf("OpenShardStore after init: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestRunInitCreatesIdentityAndRetriesExactly(t *testing.T) {
 	if got := run(args); got != 0 {
 		t.Fatalf("exact init retry = %d, want 0", got)
 	}
-	db, err = sqldriver.OpenShardStore(path, binding)
+	db, err = clusterdriver.OpenShardStore(path, binding)
 	if err != nil {
 		t.Fatal(err)
 	}

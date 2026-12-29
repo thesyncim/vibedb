@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibegraph/graphprobe"
 )
 
@@ -46,7 +46,7 @@ func (r *ShardResponse) GraphPage() (graphprobe.Page, error) {
 }
 
 type graphProbeSource interface {
-	ReadGraphPageInto(context.Context, *replicatedstate.DataReadCut, graphprobe.Probe, *sqldriver.ReplicatedGraphProbe, []byte, int, int64) (graphprobe.Page, error)
+	ReadGraphPageInto(context.Context, *replicatedstate.DataReadCut, graphprobe.Probe, *clusterdriver.ReplicatedGraphProbe, []byte, int, int64) (graphprobe.Page, error)
 }
 
 func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.DataReadCut, req *ShardRequest, frame *replicatedSQLLease, limit int, work int64, direct bool) (fencedSQLResult, error) {
@@ -55,7 +55,7 @@ func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.Dat
 		return fencedSQLResult{}, errBadGraphRead
 	}
 	if frame.graph == nil {
-		frame.graph = new(sqldriver.ReplicatedGraphProbe)
+		frame.graph = new(clusterdriver.ReplicatedGraphProbe)
 	}
 	var dst []byte
 	var result *GraphReadResult

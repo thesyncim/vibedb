@@ -2,6 +2,7 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func validateReplicatedCatalog(catalog catalogFile) error {
@@ -31,7 +32,7 @@ func (t *table) openedReplicatedRelationMatches(
 		schemaDigest = t.meta.replicatedDigest()
 	}
 	return replstore.OpenedRelationMatches(
-		toRSTableValidationView(t), schemaDigest, toRSRelation(relation), toRSSidecars(sidecars), indexMethodTin,
+		toRSTableValidationView(t), schemaDigest, toRSRelation(relation), toRSSidecars(sidecars), sqldriver.IndexMethodTin,
 	)
 }
 

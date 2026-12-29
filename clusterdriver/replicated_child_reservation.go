@@ -2,6 +2,7 @@ package clusterdriver
 
 import (
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ReserveReplicatedChildApply durably freezes the exact hidden apply and
@@ -26,7 +27,7 @@ func (d *Database) reserveReplicatedChildApply(
 		return err
 	}
 	if d == nil || d.connector == nil {
-		return ErrDatabaseClosed
+		return sqldriver.ErrDatabaseClosed
 	}
 	adapter := &childReservationHostAdapter{d: d, meta: meta, reserved: reserved}
 	return replstore.ReserveChildApply(adapter, toRSIdentity(expected), coldSnapshot, nil, nil)
@@ -37,7 +38,7 @@ func (d *Database) ReplicatedChildApplyReservation(
 	expected ReplicatedShardStoreIdentity,
 ) (ReplicatedApplyIdentity, bool, error) {
 	if d == nil || d.connector == nil {
-		return ReplicatedApplyIdentity{}, false, ErrDatabaseClosed
+		return ReplicatedApplyIdentity{}, false, sqldriver.ErrDatabaseClosed
 	}
 	adapter := &childReservationHostAdapter{d: d}
 	var out ReplicatedApplyIdentity

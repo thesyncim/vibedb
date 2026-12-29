@@ -4,10 +4,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -24,13 +24,13 @@ func TestProcessMemberManifestIsCanonicalJSONWithColdEnrollment(t *testing.T) {
 		ShardIncarnation: [16]byte{3}, GroupID: [16]byte{4}}
 	controlRoot := filepath.Join(root, "shared-control")
 	options := ProcessMemberOptions{Root: root, ControlRoot: controlRoot, Identity: identity,
-		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
+		Apply: clusterdriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
 			TxnLimits:                  durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 			RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 8 << 20,
 			RequestLedgerRangeStart: [32]byte{0x20}, RequestLedgerRangeEnd: [32]byte{0x90},
 			RequestLedgerRangeIdentity: [32]byte{0x5a},
-			Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/home"},
-				Format: sqldriver.ReplicatedPlacementProfileFormat, TupleVersion: distribution.CurrentTupleVersion,
+			Placement: clusterdriver.ReplicatedPlacementProfile{ShardKeys: []string{"/home"},
+				Format: clusterdriver.ReplicatedPlacementProfileFormat, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion}},
 		Key: raftstore.Key{ID: "rf3-command-key"},
 		WAL: raftstore.Options{MaxFileBytes: 1, MaxRecordBytes: 2, MaxRecords: 3,

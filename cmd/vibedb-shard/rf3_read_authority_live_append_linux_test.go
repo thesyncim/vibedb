@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -26,7 +27,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
@@ -159,11 +159,11 @@ func TestServeRF3ReadAuthorityLiveAppendAndRetainedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if err := loadRF3IdentityFile(manifests[0].Groups[0].SQL.IdentityPath, &base); err != nil {
 		t.Fatal(err)
 	}
-	logicalSchema, err := sqldriver.ReplicatedRelationManifestDigest(base)
+	logicalSchema, err := clusterdriver.ReplicatedRelationManifestDigest(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestRF3ReadAuthorityConfigureFailureUnregistersCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = owner.Close() }()
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func rf3ReadAuthorityServingSchemaDigest(
 	if err != nil {
 		t.Fatalf("open RF3 node owner for serving schema digest: %v", err)
 	}
-	set, err := prepareRF3GroupSetOnNode(manifest, profile, sqldriver.ReplicatedOpenOptions{}, owner)
+	set, err := prepareRF3GroupSetOnNode(manifest, profile, clusterdriver.ReplicatedOpenOptions{}, owner)
 	if err != nil {
 		_ = owner.Close()
 		t.Fatalf("open RF3 prepared group for serving schema digest: %v", err)
@@ -930,23 +930,23 @@ func rf3ReadAuthorityPrimaryKeyRead(
 	t testing.TB, bundle rf3ManifestGroup,
 ) shardservice.PrimaryKeyReadRequest {
 	t.Helper()
-	var identity sqldriver.ReplicatedShardStoreIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
 	if err := loadRF3IdentityFile(bundle.SQL.IdentityPath, &identity); err != nil {
 		t.Fatalf("load live authority SQL identity: %v", err)
 	}
-	if _, err := sqldriver.ReplicatedRelationManifestDigest(identity); err != nil {
+	if _, err := clusterdriver.ReplicatedRelationManifestDigest(identity); err != nil {
 		t.Fatalf("validate live authority SQL identity: %v", err)
 	}
 	if identity.UserTable != "docs_live" || !rf3RouteMatchesBinding(bundle.Route, identity.Binding) {
 		t.Fatalf("live authority SQL identity does not match docs_live route: table=%q binding=%+v route=%+v", identity.UserTable, identity.Binding, bundle.Route)
 	}
-	var relation *sqldriver.ReplicatedShardRelationIdentity
+	var relation *clusterdriver.ReplicatedShardRelationIdentity
 	for index := range identity.Relations {
 		candidate := &identity.Relations[index]
 		if candidate.Table != "docs_live" {
 			continue
 		}
-		if relation != nil || candidate.Kind != sqldriver.ReplicatedShardRelationJSON {
+		if relation != nil || candidate.Kind != clusterdriver.ReplicatedShardRelationJSON {
 			t.Fatalf("live authority SQL identity has invalid docs_live base relation: %+v", identity.Relations)
 		}
 		relation = candidate

@@ -7,11 +7,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
 	"go.etcd.io/raft/v3"
@@ -258,7 +259,7 @@ type Runtime struct {
 	wal                    *raftstore.Store
 	stable                 runtimeStableStore
 	database               *sqldriver.Database
-	apply                  *sqldriver.ReplicatedApply
+	apply                  *clusterdriver.ReplicatedApply
 	node                   *raftmodel.Node
 	identity               RuntimeIdentity
 	walGeneration          *walGenerationDriver
@@ -452,9 +453,9 @@ func (runtime *Runtime) ObserveSchemaTransition(command []byte) (uint64, bool, e
 // quiesced and serving-fenced for a retry or process recovery.
 func (runtime *Runtime) InstallSQLGeneration(
 	database *sqldriver.Database,
-	apply *sqldriver.ReplicatedApply,
-	expectedSQL sqldriver.ReplicatedShardStoreIdentity,
-	expectedApply sqldriver.ReplicatedApplyIdentity,
+	apply *clusterdriver.ReplicatedApply,
+	expectedSQL clusterdriver.ReplicatedShardStoreIdentity,
+	expectedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	if runtime == nil || runtime.state != runtimeSchemaQuiesced || runtime.failure != nil ||
 		runtime.node == nil || runtime.stableStore() == nil ||

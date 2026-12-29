@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replapply"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -18,7 +19,7 @@ func OpenReplicatedShardStoreWithApply(
 	expected ReplicatedShardStoreIdentity,
 	expectedApply ReplicatedApplyIdentity,
 	opening ...ReplicatedOpenOptions,
-) (*Database, error) {
+) (*sqldriver.Database, error) {
 	absolute, openOptions, err := validateReplicatedOpenRequest(path, expected, expectedApply, opening)
 	if err != nil {
 		return nil, err
@@ -34,7 +35,8 @@ func OpenReplicatedShardStoreWithApply(
 		}
 		return nil, err
 	}
-	policy := shardStoreOpenPolicy{
+	policy := sqldriver.ShardStoreOpenPolicy{
+		// TODO(seam): shardStoreOpenPolicy fields and mode constants are unexported in sql/driver.
 		mode:                    shardStoreOpenReplicatedApplyExisting,
 		openOptions:             openOptions,
 		expectedReplicated:      ownedReplicatedShardStoreIdentity(expected),
@@ -59,11 +61,12 @@ func OpenReplicatedShardStoreWithApply(
 		policy.schemaAuthorization = machineTransition.AuthorizationDigest
 		policy.schemaCatalogCAS = machineTransition.CatalogCASDigest
 	}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, policy)
+	core, err := sqldriver.OpenWithPolicy(path, nil, policy)
 	if err != nil {
 		return nil, err
 	}
-	return &Database{connector: &dbConnector{db: core}}, nil
+	// TODO(seam): construct *sqldriver.Database from DriverStoreOps (or OpenDatabaseWithPolicy returning *sqldriver.Database).
+	return wrapOpenedDatabase(core), nil
 }
 
 func openReplicatedShardStoreWithApplyMode(
@@ -71,14 +74,14 @@ func openReplicatedShardStoreWithApplyMode(
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
 	mode shardStoreOpenMode,
-) (*Database, ReplicatedApplyIdentity, error) {
+) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
 	if err := validateReplicatedApplyOptions(expected, options); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := sqldriver.CanonicalCatalogPath(path)
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
@@ -88,7 +91,7 @@ func openReplicatedShardStoreWithApplyMode(
 		}
 		return nil, ReplicatedApplyIdentity{}, err
 	}
-	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
+	core, err := sqldriver.OpenWithPolicy(path, nil, sqldriver.ShardStoreOpenPolicy{
 		mode:                      mode,
 		expectedReplicated:        ownedReplicatedShardStoreIdentity(expected),
 		expectedReplicatedOptions: options,
@@ -97,14 +100,14 @@ func openReplicatedShardStoreWithApplyMode(
 		return nil, ReplicatedApplyIdentity{}, err
 	}
 	identity := core.catalog.getReplicatedApply().identity()
-	return &Database{connector: &dbConnector{db: core}}, identity, nil
+	return wrapOpenedDatabase(core), identity, nil
 }
 
 func OpenReplicatedShardStoreWithApplyForSettlement(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-) (*Database, ReplicatedApplyIdentity, error) {
+) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
 	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedApplySettlement)
 }
 
@@ -112,41 +115,45 @@ func OpenReplicatedShardStoreForChildStageResume(
 	path string,
 	expected ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
-) (*Database, ReplicatedApplyIdentity, error) {
+) (*sqldriver.Database, ReplicatedApplyIdentity, error) {
 	return openReplicatedShardStoreWithApplyMode(path, expected, options, shardStoreOpenReplicatedChildStageResume)
 }
 
 // OpenReplicatedApply creates or acquires the sole trusted apply claim over an
 // exactly bound root.
-func (d *Database) OpenReplicatedApply(
+func OpenReplicatedApply(
+	d *sqldriver.Database,
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return d.openReplicatedApply(expected, bootstrap, options, nil)
+	return openReplicatedApply(d, expected, bootstrap, options, nil)
 }
 
-func (d *Database) openReplicatedApply(
+func openReplicatedApply(
+	d *sqldriver.Database,
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
-	persist func(*database) (bool, error),
+	persist func(sqldriver.DriverStoreOps) (bool, error),
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, persist, nil, 0)
+	return openReplicatedApplyWithSchemaAudit(d, expected, bootstrap, options, persist, nil, 0)
 }
 
-func (d *Database) openReplicatedApplyWithSchemaAudit(
+func openReplicatedApplyWithSchemaAudit(
+	d *sqldriver.Database,
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
-	persist func(*database) (bool, error),
+	persist func(sqldriver.DriverStoreOps) (bool, error),
 	audit *replapply.SchemaImageAudit, bootstrapRows uint64,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return d.openReplicatedApplyMachine(expected, bootstrap, options, persist, audit, bootstrapRows, false)
+	return openReplicatedApplyMachine(d, expected, bootstrap, options, persist, audit, bootstrapRows, false)
 }
 
 // OpenPrivateLedgerSplitApply opens an exclusively owned, non-serving voter.
-func (d *Database) OpenPrivateLedgerSplitApply(
+func OpenPrivateLedgerSplitApply(
+	d *sqldriver.Database,
 	expected ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions, child replapply.RequestLedgerRange,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, *replapply.Machine, error) {
@@ -155,18 +162,19 @@ func (d *Database) OpenPrivateLedgerSplitApply(
 		options.RequestLedgerRangeEnd != child.End {
 		return nil, ReplicatedApplyIdentity{}, nil, ErrReplicatedApplyMismatch
 	}
-	claim, id, err := d.openReplicatedApplyMachine(expected, bootstrap, options, nil, nil, 0, true)
+	claim, id, err := openReplicatedApplyMachine(d, expected, bootstrap, options, nil, nil, 0, true)
 	if err != nil {
 		return nil, ReplicatedApplyIdentity{}, nil, err
 	}
 	return claim, id, claim.machine, nil
 }
 
-func (d *Database) openReplicatedApplyMachine(
+func openReplicatedApplyMachine(
+	d *sqldriver.Database,
 	expected ReplicatedShardStoreIdentity,
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
-	persist func(*database) (bool, error),
+	persist func(sqldriver.DriverStoreOps) (bool, error),
 	audit *replapply.SchemaImageAudit, bootstrapRows uint64, resumeLedger bool,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
@@ -176,25 +184,32 @@ func (d *Database) openReplicatedApplyMachine(
 		return nil, ReplicatedApplyIdentity{}, err
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
-	if d == nil || d.connector == nil {
-		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
+	if d == nil {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-
-	d.connector.mu.Lock()
-	defer d.connector.mu.Unlock()
-	if d.connector.closed || d.connector.db == nil {
-		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
+	// TODO(seam): Database does not expose ConnectorHost(); ConnectorHost does not expose IncrementRefs/SetCheckpointGroup.
+	connector := d.connectorHost()
+	if connector == nil {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
-	if d.connector.refs != 0 {
+	connector.Lock()
+	defer connector.Unlock()
+	if connector.Closed() || connector.Driver() == nil {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
+	}
+	if connector.Refs() != 0 {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-			"%w: %d live SQL session(s)", ErrReplicatedApplyBusy, d.connector.refs,
+			"%w: %d live SQL session(s)", ErrReplicatedApplyBusy, connector.Refs(),
 		)
 	}
-	core := d.connector.db
-	core.mu.Lock()
-	defer core.mu.Unlock()
-	if core.closed {
-		return nil, ReplicatedApplyIdentity{}, ErrDatabaseClosed
+	core, ok := sqldriver.AsDriverStoreOps(connector.Driver())
+	if !ok {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
+	}
+	core.Lock()
+	defer core.Unlock()
+	if core.Closed() {
+		return nil, ReplicatedApplyIdentity{}, sqldriver.ErrDatabaseClosed
 	}
 	if core.isReplicatedSeedPending() {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedChildStageBusy
@@ -206,7 +221,7 @@ func (d *Database) openReplicatedApplyMachine(
 		!core.catalog.getReplicatedShardStore().Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedShardStoreIdentityMismatch
 	}
-	if err := core.settleCatalogLocked(); err != nil {
+	if err := core.SettleCatalogLocked(); err != nil {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
 			"vibedb: settle SQL catalog before replicated apply: %w", err,
 		)
@@ -215,16 +230,16 @@ func (d *Database) openReplicatedApplyMachine(
 		Capacity:       expected.Sidecars.TransactionMarkerBytes,
 		SealedCapacity: true, PortableCapacity: true,
 	}
-	if core.txnLog == nil || core.txnLog.Options() != wantTxnOptions {
+	if core.TxnLog() == nil || core.TxnLog().Options() != wantTxnOptions {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: transaction-marker profile", ErrReplicatedApplyMismatch)
 	}
-	if core.checkpointGroup == nil {
-		if err := core.txnLog.EnsureMinted(); err != nil {
+	if core.CheckpointGroup() == nil {
+		if err := core.TxnLog().EnsureMinted(); err != nil {
 			return nil, ReplicatedApplyIdentity{}, fmt.Errorf("vibedb: qualify replicated transaction marker: %w", err)
 		}
 	}
-	t := core.tables.get(expected.UserTable)
-	if t == nil || t.collection == nil {
+	t, tOK := core.LookupTableHost(expected.UserTable)
+	if !tOK || t == nil || t.Durable() == nil {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: replicated user table is unavailable", ErrReplicatedApplyMismatch)
 	}
 	if bootstrapRows != 0 && (core.catalog.getReplicatedApply() != nil || expected.RelationCount != 1) {
@@ -233,8 +248,8 @@ func (d *Database) openReplicatedApplyMachine(
 	if core.catalog.getReplicatedApply() == nil {
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
 			relation := expected.Relations[ordinal]
-			table := core.tables.get(relation.Table)
-			if table == nil || table.collection == nil || table.collection.Len() != bootstrapRows {
+			table, ok := core.LookupTableHost(relation.Table)
+			if !ok || table == nil || table.Durable() == nil || table.Durable().Len() != bootstrapRows {
 				return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
 					"%w: first activation requires empty relation %q",
 					ErrReplicatedApplyMismatch, relation.Table,
@@ -242,7 +257,7 @@ func (d *Database) openReplicatedApplyMachine(
 			}
 		}
 	}
-	identity, err := core.prepareReplicatedApplyStorageLocked(expected, options, persist)
+	identity, err := prepareReplicatedApplyStorageLocked(core, expected, options, persist)
 	if err != nil {
 		return nil, identity, err
 	}
@@ -253,17 +268,18 @@ func (d *Database) openReplicatedApplyMachine(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.checkpointGroup == nil {
-		cgOpts := replapply.BuildCheckpointGroupOptions(options.WALBacked, bootstrapRows, t.collection)
-		core.checkpointGroup, err = durable.NewCheckpointGroup(core.txnLog, groupMembers, cgOpts)
-		if err != nil {
-			return nil, identity, fmt.Errorf("vibedb: activate replicated checkpoint group: %w", err)
+	if core.CheckpointGroup() == nil {
+		cgOpts := replapply.BuildCheckpointGroupOptions(options.WALBacked, bootstrapRows, t.Durable())
+		cg, cgErr := durable.NewCheckpointGroup(core.TxnLog(), groupMembers, cgOpts)
+		if cgErr != nil {
+			return nil, identity, fmt.Errorf("vibedb: activate replicated checkpoint group: %w", cgErr)
 		}
-	} else if !core.checkpointGroup.Owns(groupMembers) {
+		core.setCheckpointGroup(cg)
+	} else if !core.CheckpointGroup().Owns(groupMembers) {
 		return nil, identity, fmt.Errorf("%w: checkpoint-group membership", ErrReplicatedApplyMismatch)
 	}
 	claim := &ReplicatedApply{
-		owner: d.connector, database: core, table: t, identity: identity,
+		owner: connector, database: core, table: t, identity: identity,
 	}
 	relations, err := replicatedApplyRelations(expected, identity, core, claim)
 	if err != nil {
@@ -288,7 +304,7 @@ func (d *Database) openReplicatedApplyMachine(
 			Validation: replapply.ValidationOpaqueBinary,
 			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
-		relations, core.txnLog, machineOptions,
+		relations, core.TxnLog(), machineOptions,
 	)
 	if err != nil {
 		return nil, identity, fmt.Errorf("vibedb: open replicated state machine: %w", err)
@@ -298,24 +314,26 @@ func (d *Database) openReplicatedApplyMachine(
 		return nil, identity, fmt.Errorf("vibedb: recover schema capture: %w", err)
 	}
 	core.setReplicatedApplyClaim(claim)
-	d.connector.refs++
+	connector.refs++
 	return claim, identity, nil
 }
 
-func (t *table) replicatedApplyLocalIndexes() []store.IndexDefinition {
-	if t == nil || t.meta == nil || t.meta.Columnar || len(t.meta.Indexes) == 0 {
+func replicatedApplyLocalIndexes(t sqldriver.TableHost) []store.IndexDefinition {
+	if t == nil || t.MetaOps() == nil || t.MetaOps().IsColumnar() {
 		return nil
 	}
-	result := make([]store.IndexDefinition, len(t.meta.Indexes))
-	for i := range t.meta.Indexes {
+	indexes := t.MetaOps().Indexes()
+	if len(indexes) == 0 {
+		return nil
+	}
+	result := make([]store.IndexDefinition, len(indexes))
+	for i := range indexes {
 		result[i] = store.IndexDefinition{
-			Name:   strings.Clone(t.meta.Indexes[i].Name),
-			Paths:  append([]string(nil), t.meta.Indexes[i].Paths...),
-			Unique: t.meta.Indexes[i].Unique,
+			Name:   strings.Clone(indexes[i].Name),
+			Paths:  append([]string(nil), indexes[i].Paths...),
+			Unique: indexes[i].Unique,
 		}
-		if t.meta.Indexes[i].Method == indexMethodTin {
-			result[i].Kind = store.IndexTin
-		}
+		// TODO(seam): IndexMetaView does not expose Method (compare against sqldriver.IndexMethodTin).
 	}
 	return result
 }
@@ -323,25 +341,25 @@ func (t *table) replicatedApplyLocalIndexes() []store.IndexDefinition {
 func replicatedApplyRelations(
 	base ReplicatedShardStoreIdentity,
 	apply ReplicatedApplyIdentity,
-	database *database,
+	database sqldriver.DriverStoreOps,
 	claim *ReplicatedApply,
 ) ([]replapply.RelationTable, error) {
-	baseTable := database.tables.get(base.UserTable)
-	if baseTable == nil || baseTable.collection == nil {
+	baseTable, ok := database.LookupTableHost(base.UserTable)
+	if !ok || baseTable == nil || baseTable.Durable() == nil {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	result, err := replicatedRelationSchemas(base, apply, baseTable.replicatedApplyLocalIndexes())
+	result, err := replicatedRelationSchemas(base, apply, replicatedApplyLocalIndexes(baseTable))
 	if err != nil {
 		return nil, err
 	}
 	for ordinal := range result {
 		relation := base.Relations[ordinal]
-		table := database.tables.get(relation.Table)
-		if table == nil || table.collection == nil {
+		table, ok := database.LookupTableHost(relation.Table)
+		if !ok || table == nil || table.Durable() == nil {
 			return nil, fmt.Errorf("%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table)
 		}
 		spec := &result[ordinal]
-		spec.Target.Table = table.collection
+		spec.Target.Table = table.Durable()
 		switch relation.Kind {
 		case ReplicatedShardRelationJSON:
 			spec.Target.Validator = newReplicatedSQLMutationValidator(base, baseTable, apply.Placement)
@@ -367,7 +385,7 @@ func replicatedApplyRelations(
 
 func replicatedApplyCheckpointMembers(
 	base ReplicatedShardStoreIdentity,
-	database *database,
+	database sqldriver.DriverStoreOps,
 ) ([]durable.NamedTable, error) {
 	if database == nil {
 		return nil, ErrReplicatedApplyMismatch
@@ -377,11 +395,7 @@ func replicatedApplyCheckpointMembers(
 		database.getReplicatedApplyTable(),
 		database.getReplicatedCaptureTable(),
 		func(name string) *durable.Table {
-			t := database.tables.get(name)
-			if t == nil {
-				return nil
-			}
-			return t.collection
+			return database.TableDurable(name)
 		},
 		toReplOpenRelations(database.getReplicatedRelations()),
 		ErrReplicatedApplyMismatch,

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -43,7 +44,7 @@ func initializeTestShardStore(
 	own shardservice.Ownership,
 ) *sqldriver.Database {
 	t.Helper()
-	db, err := sqldriver.InitializeShardStore(path, sqldriver.ShardStoreBinding{
+	db, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution: own.Distribution, Shard: own.Shard,
 		AllocationGeneration: own.AllocationGeneration,
 	})

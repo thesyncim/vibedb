@@ -5,10 +5,10 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -16,7 +16,7 @@ import (
 // ensurePreparedGroup is used at startup and hot reload. A crash after the
 // registration barrier is recovered by group identity, never by replaying a
 // bootstrap over an existing group's newer log or resetting its incarnation.
-func (owner *rf3NodeOwner) ensurePreparedGroup(manifest rf3Manifest, base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity, opening sqldriver.ReplicatedOpenOptions) (*raftstore.GroupView, error) {
+func (owner *rf3NodeOwner) ensurePreparedGroup(manifest rf3Manifest, base clusterdriver.ReplicatedShardStoreIdentity, applyID clusterdriver.ReplicatedApplyIdentity, opening clusterdriver.ReplicatedOpenOptions) (*raftstore.GroupView, error) {
 	if owner == nil {
 		return nil, raftmember.ErrWALUnavailable
 	}
@@ -57,7 +57,7 @@ func (owner *rf3NodeOwner) ensurePreparedGroup(manifest rf3Manifest, base sqldri
 	// Keep the SQL writer claim through registration. Partial preparation,
 	// foreign SQL identities and non-bootstrap publications cannot create a
 	// durability identity, and an accepted registration never grants SQL access.
-	database, err := sqldriver.OpenReplicatedShardStoreWithApply(manifest.SQL.Path, base, applyID, opening)
+	database, err := clusterdriver.OpenReplicatedShardStoreWithApply(manifest.SQL.Path, base, applyID, opening)
 	if err != nil {
 		return nil, err
 	}

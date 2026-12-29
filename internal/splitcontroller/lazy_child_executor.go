@@ -5,12 +5,12 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -281,7 +281,7 @@ func (executor *LazyReplicatedChildExecutor) open(
 			return errors.Join(ErrTopologyConflict, openErr)
 		}
 	}
-	database, err := sqldriver.OpenReplicatedShardStore(
+	database, err := clusterdriver.OpenReplicatedShardStore(
 		executor.options.Replica.SQLPath, executor.options.Replica.SQL,
 	)
 	identity := executor.options.Replica.Apply
@@ -294,7 +294,7 @@ func (executor *LazyReplicatedChildExecutor) open(
 			return errors.Join(ErrRuntimeStore, reservationErr)
 		}
 	} else {
-		database, identity, err = sqldriver.OpenReplicatedShardStoreForChildStageResume(
+		database, identity, err = clusterdriver.OpenReplicatedShardStoreForChildStageResume(
 			executor.options.Replica.SQLPath, executor.options.Replica.SQL,
 			replicatedApplyOptions(executor.options.Replica.Apply),
 		)
@@ -371,8 +371,8 @@ func (executor *LazyReplicatedChildExecutor) open(
 	return nil
 }
 
-func replicatedApplyOptions(identity sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
-	return sqldriver.ReplicatedApplyOptions{
+func replicatedApplyOptions(identity clusterdriver.ReplicatedApplyIdentity) clusterdriver.ReplicatedApplyOptions {
+	return clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: identity.MaxSessions, RetryWindow: identity.RetryWindow,
 		TxnLimits: identity.TxnLimits, Placement: identity.Placement,
 		RequestLedgerCapacityBytes:       identity.RequestLedgerCapacityBytes,

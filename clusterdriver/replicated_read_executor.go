@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/repldriver/replread"
 	"github.com/thesyncim/vibedb/query"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
@@ -26,7 +27,7 @@ type ReplicatedReadLease struct {
 	generation uint64
 }
 
-func (l *ReplicatedReadLease) QueryInto(ctx context.Context, values []any, dst *Cursor) error {
+func (l *ReplicatedReadLease) QueryInto(ctx context.Context, values []any, dst *sqldriver.Cursor) error {
 	if err := l.live(); err != nil {
 		return err
 	}
@@ -34,7 +35,7 @@ func (l *ReplicatedReadLease) QueryInto(ctx context.Context, values []any, dst *
 }
 
 func (l *ReplicatedReadLease) QueryColumnsInto(
-	ctx context.Context, values []any, sink query.ColumnSink, dst *Cursor,
+	ctx context.Context, values []any, sink query.ColumnSink, dst *sqldriver.Cursor,
 ) (streamed bool, err error) {
 	if err := l.live(); err != nil {
 		return false, err
@@ -43,7 +44,7 @@ func (l *ReplicatedReadLease) QueryColumnsInto(
 }
 
 func (l *ReplicatedReadLease) QueryCandidateKeysInto(
-	ctx context.Context, values []any, primaryPaths [][]byte, keys [][]byte, dst *Cursor,
+	ctx context.Context, values []any, primaryPaths [][]byte, keys [][]byte, dst *sqldriver.Cursor,
 ) error {
 	if err := l.live(); err != nil {
 		return err
@@ -96,14 +97,15 @@ func (l *ReplicatedReadLease) live() error {
 
 type replicatedReadReuseKey struct {
 	sql              string
-	paramTypes       []ParamType
+	paramTypes       []sqldriver.ParamType
 	relation         replread.RelationID
 	primaryPaths     [replread.KeyspaceWidth]string
 	primaryPathCount uint8
 	schemaGeneration uint64
 	allocationGen    uint64
-	layoutToken      *catalogLayoutIdentity
-	manifestDigest   [32]byte
+	// TODO(seam): catalogLayoutIdentity is unexported in sql/driver.
+	layoutToken    *catalogLayoutIdentity
+	manifestDigest [32]byte
 }
 
 func (k replicatedReadReuseKey) owned() replicatedReadReuseKey {
@@ -111,7 +113,7 @@ func (k replicatedReadReuseKey) owned() replicatedReadReuseKey {
 	for i := uint8(0); i < k.primaryPathCount; i++ {
 		k.primaryPaths[i] = strings.Clone(k.primaryPaths[i])
 	}
-	k.paramTypes = append([]ParamType(nil), k.paramTypes...)
+	k.paramTypes = append([]sqldriver.ParamType(nil), k.paramTypes...)
 	return k
 }
 
@@ -149,7 +151,7 @@ type replicatedReadReuseSlot struct {
 	lease        *ReplicatedReadLease
 	key          replicatedReadReuseKey
 	reader       *ReplicatedReadSession
-	prepared     *Prepared
+	prepared     *sqldriver.Prepared
 	cacheable    bool
 	retainedByte int64
 }
@@ -294,12 +296,12 @@ func (c *replicatedReadReuseCache) leaseForInto(slot *replicatedReadReuseSlot, d
 }
 
 func (c *replicatedReadReuseCache) install(
-	slot *replicatedReadReuseSlot, key replicatedReadReuseKey, reader *ReplicatedReadSession, prepared *Prepared, cacheable bool,
+	slot *replicatedReadReuseSlot, key replicatedReadReuseKey, reader *ReplicatedReadSession, prepared *sqldriver.Prepared, cacheable bool,
 ) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || slot == nil || !slot.active || slot.reader != nil {
-		return ErrReplicatedReadReuseUnsupported
+		return sqldriver.ErrReplicatedReadReuseUnsupported
 	}
 	slot.key = key.owned()
 	slot.reader, slot.prepared = reader, prepared
@@ -337,7 +339,7 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(slot *replicatedReadReus
 		err = reader.session.current.Close()
 	}
 	if slot.reader != nil && slot.reader.conn.open {
-		err = errors.Join(err, ErrCursorOpen)
+		err = errors.Join(err, sqldriver.ErrCursorOpen)
 	}
 	if err != nil {
 		return 0, false, err
@@ -346,7 +348,7 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(slot *replicatedReadReus
 		return 0, false, nil
 	}
 	if detachErr := slot.detach(); detachErr != nil {
-		if errors.Is(detachErr, ErrReplicatedReadReuseUnsupported) {
+		if errors.Is(detachErr, sqldriver.ErrReplicatedReadReuseUnsupported) {
 			return 0, false, nil
 		}
 		return 0, false, detachErr
@@ -432,19 +434,19 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 		return 0, false
 	}
 	retained += fixed
-	if !addRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) ||
-		!addRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) ||
-		!addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.Key))+int64(cap(slot.reader.pointExecution.Raw))) ||
-		!addRetainedBytes(&retained, slot.reader.conn.readReuseArgsBytes()) ||
-		!addRetainedBytes(&retained, int64(len(slot.key.sql))) {
+	if !sqldriver.AddRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) ||
+		!sqldriver.AddRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) ||
+		!sqldriver.AddRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.Key))+int64(cap(slot.reader.pointExecution.Raw))) ||
+		!sqldriver.AddRetainedBytes(&retained, sqldriver.ConnReadReuseArgsBytes(&slot.reader.conn)) ||
+		!sqldriver.AddRetainedBytes(&retained, int64(len(slot.key.sql))) {
 		return 0, false
 	}
 	for i := uint8(0); i < slot.key.primaryPathCount; i++ {
-		if !addRetainedBytes(&retained, int64(len(slot.key.primaryPaths[i]))) {
+		if !sqldriver.AddRetainedBytes(&retained, int64(len(slot.key.primaryPaths[i]))) {
 			return 0, false
 		}
 	}
-	return retained, addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), readReuseParamTypeSize)
+	return retained, sqldriver.AddRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), sqldriver.ReadReuseParamTypeSize)
 }
 
 func (c *replicatedReadReuseCache) detachSlotLocked(slot *replicatedReadReuseSlot) {
@@ -519,8 +521,9 @@ func (reader *ReplicatedReadSession) resetForReadReuse() error {
 	if reader == nil || reader.conn.db == nil {
 		return ErrReplicatedReadLeaseClosed
 	}
+	// TODO(seam): Session/conn unexported fields (current, open, tx, state) and conn.resetForReadReuse (use ConnHost.ResetForReadReuse).
 	if reader.session.current != nil || reader.conn.open {
-		return ErrCursorOpen
+		return sqldriver.ErrCursorOpen
 	}
 	if reader.conn.tx != nil {
 		if err := reader.conn.tx.Rollback(); err != nil {
@@ -528,7 +531,7 @@ func (reader *ReplicatedReadSession) resetForReadReuse() error {
 		}
 		reader.conn.tx = nil
 	}
-	reader.session.state = SessionIdle
+	reader.session.state = sqldriver.SessionIdle
 	reader.pointExecution.reset()
 	return reader.conn.resetForReadReuse()
 }

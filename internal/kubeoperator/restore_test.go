@@ -11,12 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -59,7 +59,7 @@ func TestRestoreReceiptMatchesCurrentApplyFormat(t *testing.T) {
 	receipt := restoreReplicaReceipt{Format: 1, Operation: allocation.Operation,
 		GroupOrdinal: allocation.GroupOrdinal, Replica: allocation.ReplicaOrdinal,
 		RootDigest: strings.Repeat("cd", sha256.Size),
-		Apply:      sqldriver.ReplicatedApplyIdentity{Format: sqldriver.ReplicatedApplyFormat, Storage: "apply-storage"}}
+		Apply:      clusterdriver.ReplicatedApplyIdentity{Format: clusterdriver.ReplicatedApplyFormat, Storage: "apply-storage"}}
 	// Format zero is the current unreleased apply grammar, not a missing receipt.
 	if !restoreReceiptMatchesAllocation(receipt, allocation) {
 		t.Fatal("receipt with the current replicated apply format rejected")
@@ -145,7 +145,7 @@ func TestRestoreSchemaRequiresExactOrderedBundleManifest(t *testing.T) {
 	)
 	template.GlobalIndexes = []restoreGlobalIndexTemplate{{
 		Relation: 2, Table: "email_claims", IndexID: 41, Incarnation: 7,
-		LocatorCount: 1, Unique: true, KeyEncoding: uint8(sqldriver.ReplicatedRelationKeyCanonicalTuple),
+		LocatorCount: 1, Unique: true, KeyEncoding: uint8(clusterdriver.ReplicatedRelationKeyCanonicalTuple),
 		KeyArity: 1, TupleVersion: uint32(distribution.CurrentTupleVersion),
 		MapperVersion: uint32(distribution.NativeMapperVersion), BucketBits: distribution.DefaultVirtualBucketBits,
 	}}

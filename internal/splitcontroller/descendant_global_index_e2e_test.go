@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -17,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestControllerRepeatedDescendantSplitsEndToEnd(t *testing.T) {
@@ -239,16 +239,16 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 		MapperVersion: distribution.NativeMapperVersion,
 		BucketBits:    e2eBucketBits,
 	}
-	relLimits := sqldriver.ReplicatedShardStoreLimits{
+	relLimits := clusterdriver.ReplicatedShardStoreLimits{
 		MaxKeyBytes: 256, MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}
-	indexRelations := []sqldriver.ReplicatedShardRelationIdentity{
-		{Relation: 1, Kind: sqldriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
+	indexRelations := []clusterdriver.ReplicatedShardRelationIdentity{
+		{Relation: 1, Kind: clusterdriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
 		{
-			Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
+			Relation: 2, Kind: clusterdriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
 			Limits:  relLimits,
 			IndexID: 101, Incarnation: 1, LocatorCount: 1, Unique: false,
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -461,16 +461,16 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		MapperVersion: distribution.NativeMapperVersion,
 		BucketBits:    e2eBucketBits,
 	}
-	relLimits := sqldriver.ReplicatedShardStoreLimits{
+	relLimits := clusterdriver.ReplicatedShardStoreLimits{
 		MaxKeyBytes: 256, MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}
-	indexRelations := []sqldriver.ReplicatedShardRelationIdentity{
-		{Relation: 1, Kind: sqldriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
+	indexRelations := []clusterdriver.ReplicatedShardRelationIdentity{
+		{Relation: 1, Kind: clusterdriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
 		{
-			Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
+			Relation: 2, Kind: clusterdriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
 			Limits:  relLimits,
 			IndexID: 202, Incarnation: 1, LocatorCount: 1, Unique: true,
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      1,
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -588,7 +588,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		AllocationGeneration: 3, ShardIncarnation: testID(13), GroupID: testID(23),
 		MemberID: 1, StoreID: testID(33),
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 		OwnershipEpoch: uint64(rightIdent.OwnershipEpoch), SchemaGeneration: 1,
 		RoutingVersion: uint64(splitPlan.Manifest().Version()), RouteGeneration: catalogAuth.current.Generation() + 1,
@@ -598,7 +598,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 	replicaRoot := filepath.Join(t.TempDir(), "replica-1")
-	childSQL := sqldriver.ReplicatedShardStoreIdentity{
+	childSQL := clusterdriver.ReplicatedShardStoreIdentity{
 		Binding: childSQLBinding, LogID: testID(53),
 		UserTable: "docs", Relations: indexRelations,
 		RelationManifestDigest: srcManifestDigest,
@@ -614,11 +614,11 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 			SnapshotAddress: "127.0.0.1:9203", WAL: walID, RuntimeRoot: replicaRoot,
 			WALPath: filepath.Join(replicaRoot, "child.wal"), SQLPath: filepath.Join(replicaRoot, "child.vdb"),
 			SQL: childSQL,
-			Apply: sqldriver.ReplicatedApplyIdentity{
+			Apply: clusterdriver.ReplicatedApplyIdentity{
 				Storage: "apply-1", CaptureStorage: "capture-1",
 				ValidationDigest: sha256.Sum256([]byte("e2e-apply-validation")),
 				MaxSessions:      128, RetryWindow: 8,
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: rightIdent.Range},
+				Placement: clusterdriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: rightIdent.Range},
 			},
 			CertificateDigest: sha256.Sum256([]byte("e2e-cert")),
 		}},

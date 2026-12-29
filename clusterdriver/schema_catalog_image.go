@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // ErrReplicatedSchemaCatalogImage identifies a schema-rollout bundle that is
@@ -42,7 +43,7 @@ type ReplicatedSchemaCatalogDescription struct {
 	Store               ReplicatedShardStoreIdentity
 	Placement           ReplicatedPlacementProfile
 	LogicalSchemaDigest [sha256.Size]byte
-	Table               TableInfo
+	Table               driver.TableInfo
 }
 
 func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDescription, error) {
@@ -56,18 +57,18 @@ func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDe
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
 	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalog.getReplicatedApply().Placement,
-		LogicalSchemaDigest: logical, Table: tableInfoFromMeta(identity.UserTable, catalog.Tables.get(identity.UserTable))}, nil
+		LogicalSchemaDigest: logical, Table: driver.TableInfoFromMeta(identity.UserTable, catalog.Tables.get(identity.UserTable))}, nil
 }
 
 // DescribeReplicatedSchemaCatalog reads one retained, bounded canonical catalog
 // for cold control-plane reconstruction such as split-child provisioning after
 // an online schema generation change.
 func DescribeReplicatedSchemaCatalog(path string) (ReplicatedSchemaCatalogDescription, error) {
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := driver.CanonicalCatalogPath(path)
 	if err != nil {
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
-	raw, found, err := readCatalogFile(absolute)
+	raw, found, err := driver.ReadCatalogFile(absolute)
 	if err != nil || !found {
 		return ReplicatedSchemaCatalogDescription{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
@@ -77,10 +78,13 @@ func DescribeReplicatedSchemaCatalog(path string) (ReplicatedSchemaCatalogDescri
 func openReplicatedSchemaCatalogImage(
 	raw []byte,
 ) (catalogFile, ReplicatedSchemaCatalogImage, error) {
-	if len(raw) == 0 || len(raw) > maxCatalogBytes {
+	if len(raw) == 0 || len(raw) > driver.MaxCatalogBytes {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
-	if bytes.HasPrefix(raw, catalogEnvelopeMagic[:]) || bytes.HasPrefix(raw, catalogCommitMagic[:]) {
+	envelopeMagic := driver.CatalogEnvelopeMagic()
+	commitMagic := driver.CatalogCommitMagic()
+	if bytes.HasPrefix(raw, envelopeMagic[:]) || bytes.HasPrefix(raw, commitMagic[:]) {
+		// TODO(seam): export UnwrapCatalogEnvelope in sql/driver/cluster_seam_schema.go
 		unwrapped, err := unwrapCatalogEnvelope(raw)
 		if err != nil {
 			return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
@@ -90,22 +94,23 @@ func openReplicatedSchemaCatalogImage(
 	if len(raw) == 0 || !utf8.Valid(raw) {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
+	// TODO(seam): export CatalogFile / CatalogFileVibe (or opaque catalog handle) in sql/driver/cluster_seam_schema.go
 	var decoded catalogFileVibe
-	if err := decodeCatalogJSON(raw, &decoded); err != nil {
+	if err := driver.DecodeCatalogJSON(raw, &decoded); err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 	catalog := catalogFile(decoded)
 	catalogRS := catalog.getReplicatedShardStore()
 	catalogApply := catalog.getReplicatedApply()
-	if catalog.Version != catalogVersion || catalog.Tables == nil ||
+	if catalog.Version != driver.CatalogVersion || catalog.Tables == nil ||
 		catalogRS == nil || catalogApply == nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
-	bound, err := catalogSizeUpperBound(catalog)
+	bound, err := driver.CatalogSizeUpperBound(catalog)
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
-	canonical, err := appendCatalogJSON(make([]byte, 0, bound), catalog)
+	canonical, err := driver.AppendCatalogJSON(make([]byte, 0, bound), catalog)
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
@@ -115,6 +120,7 @@ func openReplicatedSchemaCatalogImage(
 		)
 	}
 	identity := *catalogRS
+	// TODO(seam): export (*table).replicatedApplyLocalIndexes or TableMetaHost.LocalIndexes in sql/driver/cluster_seam_schema.go
 	manifest, err := ReplicatedSchemaManifest(identity, catalogApply.Placement,
 		(&table{meta: catalog.Tables.get(identity.UserTable)}).replicatedApplyLocalIndexes())
 	if err != nil {
@@ -141,22 +147,22 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 		return ReplicatedSchemaCatalogImage{}, err
 	}
 	if d == nil || d.connector == nil {
-		return ReplicatedSchemaCatalogImage{}, ErrDatabaseClosed
+		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	d.connector.mu.Lock()
-	if d.connector.closed || d.connector.db == nil {
-		d.connector.mu.Unlock()
-		return ReplicatedSchemaCatalogImage{}, ErrDatabaseClosed
+	d.connector.Lock()
+	if d.connector.Closed() || d.connector.Driver() == nil {
+		d.connector.Unlock()
+		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	core := d.connector.db
-	core.mu.RLock()
-	d.connector.mu.Unlock()
-	defer core.mu.RUnlock()
-	if core.closed {
-		return ReplicatedSchemaCatalogImage{}, ErrDatabaseClosed
+	core := d.connector.Driver()
+	core.RLock()
+	d.connector.Unlock()
+	defer core.RUnlock()
+	if core.Closed() {
+		return ReplicatedSchemaCatalogImage{}, driver.ErrDatabaseClosed
 	}
-	current := core.catalog.getReplicatedShardStore()
-	if current == nil || !core.catalog.hasReplicatedApply() ||
+	current := core.Catalog().getReplicatedShardStore()
+	if current == nil || !core.Catalog().HasReplicatedApply() ||
 		current.RelationSchemaGeneration == ^uint64(0) {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
@@ -164,7 +170,7 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	wantBinding.Authority.SchemaGeneration++
 	next := target.getReplicatedShardStore()
 	targetSS := target.getShardStore()
-	coreSS := core.catalog.getShardStore()
+	coreSS := core.Catalog().getShardStore()
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
 		ValidateReplicatedUserTableName(next.UserTable) != nil ||

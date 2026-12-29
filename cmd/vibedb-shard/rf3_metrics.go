@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/clusterbackupservice"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -12,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/servicemetrics"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3MetricsProvider struct {
@@ -117,7 +117,7 @@ func (provider *rf3MetricsProvider) StageMetrics() servicemetrics.StageMetricsSn
 	return result
 }
 
-func addRF3GroupStageMetrics(result *servicemetrics.StageMetricsSnapshot, apply *sqldriver.ReplicatedApply, log rf3RecoveryLog) {
+func addRF3GroupStageMetrics(result *servicemetrics.StageMetricsSnapshot, apply *clusterdriver.ReplicatedApply, log rf3RecoveryLog) {
 	if stats, err := apply.DurabilityStats(); err == nil {
 		result.CheckpointApplied = rf3MetricsAdd(result.CheckpointApplied, stats.CheckpointAppliedIndex)
 		result.Checkpoints = rf3MetricsAdd(result.Checkpoints, stats.Checkpoints)

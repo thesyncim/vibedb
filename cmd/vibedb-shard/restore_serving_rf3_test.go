@@ -3,13 +3,13 @@ package main
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/orderedkey"
 )
 
@@ -25,20 +25,20 @@ func TestRestoreCatalogPreparingAuthorityIsNarrowAndRestoreOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := sqldriver.ReplicatedShardStoreIdentity{UserTable: gateway.ReplicatedCatalogTable,
-		Binding: sqldriver.ReplicatedShardStoreBinding{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
+	base := clusterdriver.ReplicatedShardStoreIdentity{UserTable: gateway.ReplicatedCatalogTable,
+		Binding: clusterdriver.ReplicatedShardStoreBinding{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 			TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, GroupID: group.GroupID, ShardIncarnation: group.ShardIncarnation,
 			Distribution: string(gateway.ReplicatedCatalogDistribution), Shard: string(gateway.ReplicatedCatalogShard),
 			AllocationGeneration: 1, MemberID: 1, StoreID: [16]byte{9},
-			Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1,
+			Authority: clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1,
 				OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1}}}
 	// Resolve the actual engine schema defaults instead of inventing a small
 	// fixture relation that conceals the pre-lookup response admission contract.
-	_, base.UserLimits, err = sqldriver.InitialReplicatedRelationManifest(base.Binding,
-		sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
+	_, base.UserLimits, err = clusterdriver.InitialReplicatedRelationManifest(base.Binding,
+		clusterdriver.ReplicatedPlacementProfile{Format: clusterdriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
-		sqldriver.InitialReplicatedRelationSchema{Table: gateway.ReplicatedCatalogTable, PrimaryKeys: []string{"/id"}})
+		clusterdriver.InitialReplicatedRelationSchema{Table: gateway.ReplicatedCatalogTable, PrimaryKeys: []string{"/id"}})
 	if err != nil || base.UserLimits.MaxDocumentBytes <= 1024 || base.UserLimits.MaxDocumentBytes > gateway.RestoreCatalogReadAdmissionBytes {
 		t.Fatalf("actual catalog schema limits=%+v err=%v", base.UserLimits, err)
 	}

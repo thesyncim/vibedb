@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -12,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/serviceerrors"
 	"google.golang.org/protobuf/proto"
 	"net"
@@ -143,7 +143,7 @@ func supportedRF3MembershipCutWithTarget(
 }
 
 func commandFenceFromPublication(
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	identity raftmember.RuntimeIdentity,
 	replicaSetVersion uint64,
 ) raftservice.CommandFence {
@@ -162,7 +162,7 @@ func commandFenceFromPublication(
 // immutable physical identity, while ownership and routing generations may
 // advance in the applied state after a membership or range transition.
 func currentRF3CommandFence(
-	apply *sqldriver.ReplicatedApply,
+	apply *clusterdriver.ReplicatedApply,
 	identity raftmember.RuntimeIdentity,
 	publication raftmodel.Publication,
 ) (raftservice.CommandFence, error) {
@@ -185,7 +185,7 @@ func currentRF3CommandFence(
 }
 
 func commandFenceFromSnapshotFence(
-	profile sqldriver.ReplicatedApplyCapacityProfile,
+	profile clusterdriver.ReplicatedApplyCapacityProfile,
 	fence replicatedstate.SnapshotFence,
 	identity raftmember.RuntimeIdentity,
 	publication raftmodel.Publication,
@@ -208,7 +208,7 @@ func commandFenceFromSnapshotFence(
 
 func rf3CurrentFenceMatchesProfile(
 	current replicatedstate.Binding,
-	expected sqldriver.ReplicatedShardStoreBinding,
+	expected clusterdriver.ReplicatedShardStoreBinding,
 	identity raftmember.RuntimeIdentity,
 ) bool {
 	return current.ClusterID == replication.ID128(expected.ClusterID) &&

@@ -14,9 +14,9 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -26,8 +26,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/pkg/hlc"
+	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -38,14 +39,14 @@ type liveRF3ShardGroup struct {
 	allocGen   uint64
 	keyRange   distribution.KeyRange
 	group      raftmember.GroupKey
-	bases      [3]sqldriver.ReplicatedShardStoreIdentity
+	bases      [3]clusterdriver.ReplicatedShardStoreIdentity
 	owners     [3]*raftservice.Owner
 	peers      [3]*raftservice.AuthenticatedPeerRuntime
 	servers    [3]*shardservice.ReplicatedServer
 	nodes      [3]rafttransport.NodeID
 	rpcAddrs   [3]string
 	stopMember [3]func()
-	applies    [3]*sqldriver.ReplicatedApply
+	applies    [3]*clusterdriver.ReplicatedApply
 	descriptor ReplicatedShardDescriptor
 	profile    ReplicatedTableProfile
 }
@@ -73,13 +74,13 @@ func startLiveRF3ShardGroup(
 		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{
+	authority := clusterdriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,
 		SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19,
 	}
 
 	var runtimes [3]*raftmember.Runtime
-	var reads [3]*sqldriver.ReplicatedApply
+	var reads [3]*clusterdriver.ReplicatedApply
 	for member := 0; member < 3; member++ {
 		memberID := uint64(member + 1)
 		identity := raftstore.Identity{
@@ -113,8 +114,8 @@ func startLiveRF3ShardGroup(
 		if err != nil {
 			t.Fatal(err)
 		}
-		database, err := sqldriver.InitializeShardStore(
-			filepath.Join(storageRoot, "member.vdb"), sqldriver.ShardStoreBinding{
+		database, err := clusterdriver.InitializeShardStore(
+			filepath.Join(storageRoot, "member.vdb"), clusterdriver.ShardStoreBinding{
 				Distribution:         "data",
 				Shard:                shard,
 				AllocationGeneration: distribution.ShardAllocationGeneration(allocGen),
@@ -152,11 +153,11 @@ func startLiveRF3ShardGroup(
 			t.Fatal(err)
 		}
 		apply, _, err := raftmember.OpenPreparedApply(
-			wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
+			wal, database, authority, base, clusterdriver.ReplicatedApplyOptions{
 				MaxSessions: 32, RetryWindow: 8, WALBacked: true,
 				TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{
-					Format:        sqldriver.ReplicatedPlacementProfileFormat,
+				Placement: clusterdriver.ReplicatedPlacementProfile{
+					Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 					ShardKeys:     []string{"/id"},
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,

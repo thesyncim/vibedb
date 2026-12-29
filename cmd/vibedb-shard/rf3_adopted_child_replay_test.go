@@ -3,21 +3,21 @@ package main
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type rf3AdoptedTestApply struct {
-	identity sqldriver.ReplicatedApplyIdentity
-	profile  sqldriver.ReplicatedApplyCapacityProfile
+	identity clusterdriver.ReplicatedApplyIdentity
+	profile  clusterdriver.ReplicatedApplyCapacityProfile
 	reads    int
 }
 
-func (apply *rf3AdoptedTestApply) Identity() (sqldriver.ReplicatedApplyIdentity, error) {
+func (apply *rf3AdoptedTestApply) Identity() (clusterdriver.ReplicatedApplyIdentity, error) {
 	apply.reads++
 	return apply.identity, nil
 }
-func (apply *rf3AdoptedTestApply) CapacityQualificationProfile() (sqldriver.ReplicatedApplyCapacityProfile, error) {
+func (apply *rf3AdoptedTestApply) CapacityQualificationProfile() (clusterdriver.ReplicatedApplyCapacityProfile, error) {
 	apply.reads++
 	return apply.profile, nil
 }
@@ -25,7 +25,7 @@ func (apply *rf3AdoptedTestApply) CapacityQualificationProfile() (sqldriver.Repl
 func TestRF3AdoptedChildReplayObservesExistingOwnerWithoutReopeningStage(t *testing.T) {
 	resolver, descriptor, owner, _ := testRF3AdoptedSource(t)
 	identity := owner.observation.Identity
-	apply := &rf3AdoptedTestApply{identity: sqldriver.ReplicatedApplyIdentity{Storage: "apply"}, profile: sqldriver.ReplicatedApplyCapacityProfile{Initialized: true, RelationManifestDigest: identity.RelationManifestDigest}}
+	apply := &rf3AdoptedTestApply{identity: clusterdriver.ReplicatedApplyIdentity{Storage: "apply"}, profile: clusterdriver.ReplicatedApplyCapacityProfile{Initialized: true, RelationManifestDigest: identity.RelationManifestDigest}}
 	apply.profile.Binding.MemberID = identity.MemberID
 	apply.profile.Binding.StoreID = identity.StoreID
 	target := splitcontroller.ChildReplicaTarget{Member: identity.MemberID, StoreID: identity.StoreID, Apply: apply.identity}

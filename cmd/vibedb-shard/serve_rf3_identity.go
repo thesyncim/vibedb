@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -12,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"io"
 	"net"
 	"os"
@@ -20,21 +20,21 @@ import (
 )
 
 func loadRF3RetainedIdentities(manifest rf3Manifest) (
-	sqldriver.ReplicatedShardStoreIdentity,
-	sqldriver.ReplicatedApplyIdentity,
+	clusterdriver.ReplicatedShardStoreIdentity,
+	clusterdriver.ReplicatedApplyIdentity,
 	error,
 ) {
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if err := loadRF3IdentityFile(manifest.SQL.IdentityPath, &base); err != nil {
-		return base, sqldriver.ReplicatedApplyIdentity{}, fmt.Errorf(
+		return base, clusterdriver.ReplicatedApplyIdentity{}, fmt.Errorf(
 			"%w: SQL identity: %v", errRF3Serving, err,
 		)
 	}
-	var apply sqldriver.ReplicatedApplyIdentity
+	var apply clusterdriver.ReplicatedApplyIdentity
 	if err := loadRF3IdentityFile(manifest.SQL.ApplyIdentityPath, &apply); err != nil {
 		return base, apply, fmt.Errorf("%w: apply identity: %v", errRF3Serving, err)
 	}
-	lineageBase, lineageApply, retained, err := sqldriver.RetainedReplicatedSchemaLineageIdentity(manifest.SQL.Path, base, apply)
+	lineageBase, lineageApply, retained, err := clusterdriver.RetainedReplicatedSchemaLineageIdentity(manifest.SQL.Path, base, apply)
 	if err != nil {
 		return base, apply, fmt.Errorf("%w: retained schema lineage: %v", errRF3Serving, err)
 	}
@@ -42,7 +42,7 @@ func loadRF3RetainedIdentities(manifest rf3Manifest) (
 		base, apply = lineageBase, lineageApply
 	}
 	publishedBase, publishedApply, published, err :=
-		sqldriver.PublishedReplicatedSchemaActivationIdentity(manifest.SQL.Path)
+		clusterdriver.PublishedReplicatedSchemaActivationIdentity(manifest.SQL.Path)
 	if err != nil {
 		return base, apply, fmt.Errorf("%w: published schema identity: %v", errRF3Serving, err)
 	}
@@ -60,7 +60,7 @@ func loadRF3RetainedIdentities(manifest rf3Manifest) (
 // bundles, but they do not replace the prepared member root; using the current
 // relation digest here would strand authenticated split state after every DDL.
 func loadRF3OriginManifestDigest(manifest rf3Manifest) ([32]byte, error) {
-	var base sqldriver.ReplicatedShardStoreIdentity
+	var base clusterdriver.ReplicatedShardStoreIdentity
 	if err := loadRF3IdentityFile(manifest.SQL.IdentityPath, &base); err != nil {
 		return [32]byte{}, fmt.Errorf("%w: split runtime origin identity: %v", errRF3Serving, err)
 	}
@@ -71,19 +71,19 @@ func loadRF3OriginManifestDigest(manifest rf3Manifest) ([32]byte, error) {
 }
 
 func rf3SchemaSuccessorMatchesRetained(
-	retained sqldriver.ReplicatedShardStoreIdentity,
-	retainedApply sqldriver.ReplicatedApplyIdentity,
-	published sqldriver.ReplicatedShardStoreIdentity,
-	publishedApply sqldriver.ReplicatedApplyIdentity,
+	retained clusterdriver.ReplicatedShardStoreIdentity,
+	retainedApply clusterdriver.ReplicatedApplyIdentity,
+	published clusterdriver.ReplicatedShardStoreIdentity,
+	publishedApply clusterdriver.ReplicatedApplyIdentity,
 ) bool {
 	return rf3SchemaSuccessorMismatch(retained, retainedApply, published, publishedApply) == nil
 }
 
 func rf3SchemaSuccessorMismatch(
-	retained sqldriver.ReplicatedShardStoreIdentity,
-	retainedApply sqldriver.ReplicatedApplyIdentity,
-	published sqldriver.ReplicatedShardStoreIdentity,
-	publishedApply sqldriver.ReplicatedApplyIdentity,
+	retained clusterdriver.ReplicatedShardStoreIdentity,
+	retainedApply clusterdriver.ReplicatedApplyIdentity,
+	published clusterdriver.ReplicatedShardStoreIdentity,
+	publishedApply clusterdriver.ReplicatedApplyIdentity,
 ) error {
 	if retained.Equal(published) && retainedApply.Equal(publishedApply) {
 		return nil
@@ -213,7 +213,7 @@ func validateRF3Address(address string, listener bool) error {
 	return nil
 }
 
-func groupFromBinding(binding sqldriver.ReplicatedShardStoreBinding) raftmember.GroupKey {
+func groupFromBinding(binding clusterdriver.ReplicatedShardStoreBinding) raftmember.GroupKey {
 	return raftmember.GroupKey{
 		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
@@ -221,7 +221,7 @@ func groupFromBinding(binding sqldriver.ReplicatedShardStoreBinding) raftmember.
 	}
 }
 
-func walIdentityFromBinding(binding sqldriver.ReplicatedShardStoreBinding) raftstore.Identity {
+func walIdentityFromBinding(binding clusterdriver.ReplicatedShardStoreBinding) raftstore.Identity {
 	return raftstore.Identity{
 		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		Distribution: binding.Distribution, Shard: binding.Shard,
@@ -235,7 +235,7 @@ func rf3NativeServingAuthority(
 	registry *rafttransport.StaticRegistry,
 	manifest rf3Manifest,
 	group raftmember.GroupKey,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) func(raftservice.ServingState) bool {
 	return func(state raftservice.ServingState) bool {
 		if registry == nil || state.Identity.Group != group ||
@@ -289,7 +289,7 @@ func rf3NativeMoveAuthority(
 	registry *rafttransport.StaticRegistry,
 	manifest rf3Manifest,
 	group raftmember.GroupKey,
-	base sqldriver.ReplicatedShardStoreIdentity,
+	base clusterdriver.ReplicatedShardStoreIdentity,
 ) func(raftservice.ServingState, *shardservice.ReplicatedRequest) bool {
 	return func(state raftservice.ServingState, request *shardservice.ReplicatedRequest) bool {
 		target := manifest.EnrolledTarget
@@ -339,7 +339,7 @@ func rf3NativeMoveAuthority(
 	}
 }
 
-func rf3CatalogMoveRequest(base sqldriver.ReplicatedShardStoreIdentity, request *shardservice.ReplicatedRequest) bool {
+func rf3CatalogMoveRequest(base clusterdriver.ReplicatedShardStoreIdentity, request *shardservice.ReplicatedRequest) bool {
 	if base.Binding.Distribution != string(gateway.ReplicatedCatalogDistribution) ||
 		base.Binding.Shard != string(gateway.ReplicatedCatalogShard) || base.UserTable != gateway.ReplicatedCatalogTable {
 		return false

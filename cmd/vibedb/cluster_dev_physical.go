@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
@@ -29,7 +30,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 )
@@ -550,7 +550,7 @@ func mustDevGroup(members []devClusterMember) (group raftmember.GroupKey) {
 	if err != nil {
 		return group
 	}
-	var identity sqldriver.ReplicatedShardStoreIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
 	if err := identity.UnmarshalJSON(raw); err != nil {
 		return group
 	}

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -36,7 +37,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	"github.com/thesyncim/vibedb/pkg/storeio"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -123,13 +123,13 @@ func TestGatewayAutomaticReplicaReplacementProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	wal := rf3testfixture.DurableGatewayWALOptions()
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
 		ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13,
 		RoutingVersion: 17, RouteGeneration: 1}
-	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 64, RetryWindow: 16,
+	apply := clusterdriver.ReplicatedApplyOptions{MaxSessions: 64, RetryWindow: 16,
 		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024,
-			MaxBytes: 384 << 20}, Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:        sqldriver.ReplicatedPlacementProfileFormat,
+			MaxBytes: 384 << 20}, Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:        clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -161,7 +161,7 @@ func TestGatewayAutomaticReplicaReplacementProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logicalDigest, err := sqldriver.ReplicatedRelationManifestDigest(probe.Base)
+	logicalDigest, err := clusterdriver.ReplicatedRelationManifestDigest(probe.Base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestReplicaProcessCatalogCarriesTwoPhysicalNodeGroups(t *testing.T) {
 			Snapshot: fmt.Sprintf("127.0.0.1:%d", 10003+index*4),
 		}
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 5,
 		ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13,
 		RoutingVersion: 17, RouteGeneration: 19}
 	snapshot := replicaProcessCatalog(t, nodes, primary, secondary, listeners,
@@ -706,7 +706,7 @@ func replicaProcessPolicy(nodes [5]rafttransport.NodeID) []byte {
 func replicaProcessCatalog(t testing.TB, nodes [5]rafttransport.NodeID,
 	identities, secondaryIdentities [4]raftstore.Identity,
 	listeners [4]rf3testfixture.ProcessListeners, groups [2]raftmember.GroupKey,
-	authority sqldriver.ReplicatedAuthorityProfile,
+	authority clusterdriver.ReplicatedAuthorityProfile,
 	relationDigests [2][32]byte, logicalDigest [32]byte,
 ) *gateway.Snapshot {
 	t.Helper()
@@ -813,7 +813,7 @@ func TestReplicaProcessCatalogUsesFreshWALIncarnation(t *testing.T) {
 			Control: fmt.Sprintf("127.0.0.1:%d", 13000+i),
 		}
 	}
-	authority := sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1,
+	authority := clusterdriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1,
 		ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1,
 		RoutingVersion: 1, RouteGeneration: 1}
 	snapshot := replicaProcessCatalog(t, nodes, primary, secondary, listeners,

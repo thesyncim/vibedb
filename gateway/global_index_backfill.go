@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -409,8 +410,8 @@ func translateBackfillUniqueError(err error, metadata IndexMetadata) error {
 		return err
 	}
 	if errors.Is(err, sqldriver.ErrUniqueConstraint) ||
-		errors.Is(err, sqldriver.ErrGlobalIndexUniqueConflict) ||
-		strings.Contains(err.Error(), sqldriver.ErrGlobalIndexUniqueConflict.Error()) ||
+		errors.Is(err, clusterdriver.ErrGlobalIndexUniqueConflict) ||
+		strings.Contains(err.Error(), clusterdriver.ErrGlobalIndexUniqueConflict.Error()) ||
 		strings.Contains(err.Error(), sqldriver.ErrUniqueConstraint.Error()) {
 		return newUniqueIndexBackfillViolation(metadata)
 	}

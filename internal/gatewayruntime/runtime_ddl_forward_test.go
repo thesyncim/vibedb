@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -123,7 +124,7 @@ func TestRuntimeParticipantDDLForwardsAuthenticatedActorOnce(t *testing.T) {
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.As(err, &diagnostic) || diagnostic.SQLState() != "40003" {
 		t.Fatalf("owner unknown completion lost to deterministic sibling: %v", err)
 	}
-	for _, text := range []string{"SELECT 1", "DROP TABLE things; DROP TABLE other", "CREATE UNIQUE INDEX x ON things (value) WHERE value > 0", strings.Repeat("x", sqldriver.ReplicatedChildSchemaMaxBytes+1)} {
+	for _, text := range []string{"SELECT 1", "DROP TABLE things; DROP TABLE other", "CREATE UNIQUE INDEX x ON things (value) WHERE value > 0", strings.Repeat("x", clusterdriver.ReplicatedChildSchemaMaxBytes+1)} {
 		if err := fixture.participant.pgDDL(t.Context(), fixture.actor, text); err == nil {
 			t.Fatalf("unbounded/non-DDL accepted: %.50s", text)
 		}

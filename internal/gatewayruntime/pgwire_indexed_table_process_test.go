@@ -16,12 +16,12 @@ import (
 
 	"github.com/thesyncim/vibedb-ext/loopbackport"
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/topologyscheduler"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // devIndexedTableSchema declares a local index, a unique global index and a
@@ -251,9 +251,9 @@ func devIndexedBundlePlansSplit(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("plan from launcher bundle: %v", err)
 	}
-	globals := make([]sqldriver.ReplicatedGlobalIndexRelation, 0, 2)
+	globals := make([]clusterdriver.ReplicatedGlobalIndexRelation, 0, 2)
 	for _, relation := range source.SQL.Relations[1:] {
-		globals = append(globals, sqldriver.ReplicatedGlobalIndexRelation{Relation: relation.Relation, Table: relation.Table,
+		globals = append(globals, clusterdriver.ReplicatedGlobalIndexRelation{Relation: relation.Relation, Table: relation.Table,
 			IndexID: relation.IndexID, Incarnation: relation.Incarnation, LocatorCount: relation.LocatorCount, Unique: relation.Unique,
 			KeyEncoding: relation.KeyEncoding, KeyArity: relation.KeyArity, TupleVersion: relation.TupleVersion,
 			MapperVersion: relation.MapperVersion, BucketBits: relation.BucketBits})
@@ -269,7 +269,7 @@ func devIndexedBundlePlansSplit(t *testing.T, path string) {
 		}
 		children++
 		for _, replica := range target.Replicas {
-			if err := sqldriver.ValidateReplicatedChildSchema(replica.SQL, declarations[0].CreateTable, statements, globals); err != nil {
+			if err := clusterdriver.ValidateReplicatedChildSchema(replica.SQL, declarations[0].CreateTable, statements, globals); err != nil {
 				t.Fatalf("launcher split child schema: %v", err)
 			}
 		}

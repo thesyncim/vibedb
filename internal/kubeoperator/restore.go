@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -86,8 +87,8 @@ type restoreGlobalIndexTemplate struct {
 // shard-side adopter. SnapshotBase contains only fresh target authority and the
 // sanitized relation image certified by the restore operation.
 type RestoredReplicaState struct {
-	Identity        sqldriver.ReplicatedShardStoreIdentity
-	Apply           sqldriver.ReplicatedApplyIdentity
+	Identity        clusterdriver.ReplicatedShardStoreIdentity
+	Apply           clusterdriver.ReplicatedApplyIdentity
 	SnapshotBase    *pb.Snapshot
 	OperationDigest [sha256.Size]byte
 	GroupOrdinal    uint32
@@ -161,7 +162,7 @@ func openRestoredReplicaArtifacts(root string) (
 func restoreReceiptMatchesAllocation(receipt restoreReplicaReceipt, allocation restoreReplicaAllocation) bool {
 	return receipt.Format == 1 && receipt.Operation == allocation.Operation &&
 		receipt.GroupOrdinal == allocation.GroupOrdinal && receipt.Replica == allocation.ReplicaOrdinal &&
-		len(receipt.RootDigest) == sha256.Size*2 && receipt.Apply.Format == sqldriver.ReplicatedApplyFormat &&
+		len(receipt.RootDigest) == sha256.Size*2 && receipt.Apply.Format == clusterdriver.ReplicatedApplyFormat &&
 		receipt.Apply.Storage != ""
 }
 
@@ -288,13 +289,13 @@ func (f *restoreReplicaFactory) manifestMatchesTemplate(manifest replicatedstate
 	return true
 }
 
-func (f *restoreReplicaFactory) globalRelations() []sqldriver.ReplicatedGlobalIndexRelation {
-	result := make([]sqldriver.ReplicatedGlobalIndexRelation, len(f.template.GlobalIndexes))
+func (f *restoreReplicaFactory) globalRelations() []clusterdriver.ReplicatedGlobalIndexRelation {
+	result := make([]clusterdriver.ReplicatedGlobalIndexRelation, len(f.template.GlobalIndexes))
 	for index, relation := range f.template.GlobalIndexes {
-		result[index] = sqldriver.ReplicatedGlobalIndexRelation{
+		result[index] = clusterdriver.ReplicatedGlobalIndexRelation{
 			Relation: relation.Relation, Table: relation.Table, IndexID: relation.IndexID,
 			Incarnation: relation.Incarnation, LocatorCount: relation.LocatorCount, Unique: relation.Unique,
-			KeyEncoding: sqldriver.ReplicatedRelationKeyEncoding(relation.KeyEncoding), KeyArity: relation.KeyArity,
+			KeyEncoding: clusterdriver.ReplicatedRelationKeyEncoding(relation.KeyEncoding), KeyArity: relation.KeyArity,
 			TupleVersion:  distribution.TupleVersion(relation.TupleVersion),
 			MapperVersion: distribution.MapperVersion(relation.MapperVersion), BucketBits: relation.BucketBits,
 		}
@@ -312,16 +313,16 @@ type restoreReplicaAllocation struct {
 }
 
 type restoreReplicaReceipt struct {
-	Format          uint16                                 `json:"format"`
-	Operation       string                                 `json:"operation"`
-	GroupOrdinal    uint32                                 `json:"group_ordinal"`
-	Replica         uint8                                  `json:"replica"`
-	Identity        sqldriver.ReplicatedShardStoreIdentity `json:"identity"`
-	Apply           sqldriver.ReplicatedApplyIdentity      `json:"apply"`
-	Targets         [3]restoreReplicaTarget                `json:"targets"`
-	SnapshotBase    []byte                                 `json:"snapshot_base"`
-	RootDigest      string                                 `json:"root_digest"`
-	MachineManifest [32]byte                               `json:"machine_manifest"`
+	Format          uint16                                     `json:"format"`
+	Operation       string                                     `json:"operation"`
+	GroupOrdinal    uint32                                     `json:"group_ordinal"`
+	Replica         uint8                                      `json:"replica"`
+	Identity        clusterdriver.ReplicatedShardStoreIdentity `json:"identity"`
+	Apply           clusterdriver.ReplicatedApplyIdentity      `json:"apply"`
+	Targets         [3]restoreReplicaTarget                    `json:"targets"`
+	SnapshotBase    []byte                                     `json:"snapshot_base"`
+	RootDigest      string                                     `json:"root_digest"`
+	MachineManifest [32]byte                                   `json:"machine_manifest"`
 }
 
 type restoreReplicaTarget struct {
@@ -374,7 +375,7 @@ func (f *restoreReplicaFactory) OpenReplica(
 	if err != nil {
 		return restoreservice.ReplicaRoot{}, err
 	}
-	logical, err := sqldriver.ReplicatedRelationManifestDigest(identity)
+	logical, err := clusterdriver.ReplicatedRelationManifestDigest(identity)
 	if err != nil || logical != f.template.logicalSchemaDigest {
 		_ = database.Close()
 		return restoreservice.ReplicaRoot{}, errors.Join(ErrBootstrap, err)
@@ -395,8 +396,8 @@ func (f *restoreReplicaFactory) OpenReplica(
 		if err = database.Close(); err != nil {
 			return restoreservice.ReplicaRoot{}, err
 		}
-		var applyIdentity sqldriver.ReplicatedApplyIdentity
-		database, applyIdentity, err = sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(path, identity, options)
+		var applyIdentity clusterdriver.ReplicatedApplyIdentity
+		database, applyIdentity, err = clusterdriver.OpenReplicatedShardStoreWithApplyForSettlement(path, identity, options)
 		if err != nil || !applyIdentity.Equal(receipt.Apply) {
 			if database != nil {
 				_ = database.Close()
@@ -410,12 +411,12 @@ func (f *restoreReplicaFactory) OpenReplica(
 		Projection: f.template.projection,
 	}
 	root.Recover = func(ctx context.Context, source replicatedstate.SnapshotArtifactManifest) (
-		sqldriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error,
+		clusterdriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error,
 	) {
 		return recoverRestoreReplica(ctx, receiptPath, database, identity, options, bootstrap,
 			operation, group, replica, source, f.template.projection)
 	}
-	root.Commit = func(ctx context.Context, activation sqldriver.ReplicatedChildActivation) ([sha256.Size]byte, error) {
+	root.Commit = func(ctx context.Context, activation clusterdriver.ReplicatedChildActivation) ([sha256.Size]byte, error) {
 		digest, commitErr := commitRestoreReplica(ctx, receiptPath, allocation, identity, activation, operation, group, replica)
 		if commitErr == nil {
 			commitErr = errors.Join(activation.Apply.Close(), database.Close())
@@ -427,20 +428,20 @@ func (f *restoreReplicaFactory) OpenReplica(
 
 func (f *restoreReplicaFactory) binding(
 	operation clusterrestore.Operation, group uint32, replica uint8,
-) (sqldriver.ReplicatedShardStoreBinding, error) {
+) (clusterdriver.ReplicatedShardStoreBinding, error) {
 	target, local := operation.Targets[group], operation.Targets[group].Replicas[replica]
 	cut := operation.Certificate.Groups[group]
 	if cut.SchemaGeneration == 0 || operation.PolicyGeneration == 0 {
-		return sqldriver.ReplicatedShardStoreBinding{}, ErrBootstrap
+		return clusterdriver.ReplicatedShardStoreBinding{}, ErrBootstrap
 	}
-	return sqldriver.ReplicatedShardStoreBinding{
+	return clusterdriver.ReplicatedShardStoreBinding{
 		ClusterID: target.Group.ClusterID, ClusterIncarnation: target.Group.ClusterIncarnation,
 		TopologyRecoveryEpoch: target.Group.TopologyRecoveryEpoch,
 		Distribution:          f.template.Distribution, Shard: f.template.Shard,
 		AllocationGeneration: f.template.AllocationGeneration,
 		ShardIncarnation:     target.Group.ShardIncarnation, GroupID: target.Group.GroupID,
 		MemberID: local.Member, StoreID: local.Store,
-		Authority: sqldriver.ReplicatedAuthorityProfile{
+		Authority: clusterdriver.ReplicatedAuthorityProfile{
 			ActivePolicyGeneration: operation.PolicyGeneration, ProtectionEpoch: 1,
 			OwnershipEpoch: 1, SchemaGeneration: cut.SchemaGeneration,
 			RoutingVersion: 1, RouteGeneration: 1,
@@ -450,13 +451,13 @@ func (f *restoreReplicaFactory) binding(
 
 func (f *restoreReplicaFactory) openOrCreateRoot(
 	path, allocationPath string, operation clusterrestore.Operation, group uint32, replica uint8,
-	binding sqldriver.ReplicatedShardStoreBinding,
-) (restoreReplicaAllocation, *sqldriver.Database, sqldriver.ReplicatedShardStoreIdentity, error) {
+	binding clusterdriver.ReplicatedShardStoreBinding,
+) (restoreReplicaAllocation, *sqldriver.Database, clusterdriver.ReplicatedShardStoreIdentity, error) {
 	allocation, found, err := readRestoreAllocation(allocationPath, operation, group, replica)
 	if err != nil {
-		return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+		return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 	}
-	shardBinding := sqldriver.ShardStoreBinding{
+	shardBinding := clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(binding.Distribution),
 		Shard:                distribution.ShardID(binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration),
@@ -464,32 +465,32 @@ func (f *restoreReplicaFactory) openOrCreateRoot(
 	if found {
 		var logID [16]byte
 		if decodeRestoreHex(logID[:], allocation.LogID) != nil {
-			return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, ErrBootstrap
+			return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, ErrBootstrap
 		}
-		if database, identity, settleErr := sqldriver.OpenReplicatedShardStoreForSettlement(
+		if database, identity, settleErr := clusterdriver.OpenReplicatedShardStoreForSettlement(
 			path, binding, logID, f.template.BaseTable,
 		); settleErr == nil {
 			return allocation, database, identity, nil
 		}
 	}
-	database, err := sqldriver.OpenShardStore(path, shardBinding)
+	database, err := clusterdriver.OpenShardStore(path, shardBinding)
 	if err != nil {
-		if !errors.Is(err, sqldriver.ErrShardStoreUnbound) {
-			return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+		if !errors.Is(err, clusterdriver.ErrShardStoreUnbound) {
+			return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 		}
-		database, err = sqldriver.InitializeShardStore(path, shardBinding)
+		database, err = clusterdriver.InitializeShardStore(path, shardBinding)
 		if err != nil {
-			return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+			return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 		}
 		if err = executeRestoreDDLs(database, f.template.DDL); err != nil {
 			_ = database.Close()
-			return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+			return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 		}
 	}
 	local, err := database.ShardStoreIdentity()
 	if err != nil {
 		_ = database.Close()
-		return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+		return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 	}
 	if !found {
 		storage := restoreStorageIdentity(operation.Digest, group, replica)
@@ -497,10 +498,10 @@ func (f *restoreReplicaFactory) openOrCreateRoot(
 			GroupOrdinal: group, ReplicaOrdinal: replica, LogID: hex.EncodeToString(local.LogID[:]), UserStorage: storage}
 		if err := writeRestoreVibe(allocationPath, &allocation); err != nil {
 			_ = database.Close()
-			return allocation, nil, sqldriver.ReplicatedShardStoreIdentity{}, err
+			return allocation, nil, clusterdriver.ReplicatedShardStoreIdentity{}, err
 		}
 	}
-	var identity sqldriver.ReplicatedShardStoreIdentity
+	var identity clusterdriver.ReplicatedShardStoreIdentity
 	if len(f.template.GlobalIndexes) == 0 {
 		identity, err = database.BindReplicatedShardStoreStorageIdentity(binding, f.template.BaseTable, allocation.UserStorage)
 	} else {
@@ -533,12 +534,12 @@ func executeRestoreDDLs(database *sqldriver.Database, ddls []string) error {
 	return session.Close()
 }
 
-func restoreApplyOptions(in bootstrapApply) (sqldriver.ReplicatedApplyOptions, error) {
-	options := sqldriver.ReplicatedApplyOptions{
+func restoreApplyOptions(in bootstrapApply) (clusterdriver.ReplicatedApplyOptions, error) {
+	options := clusterdriver.ReplicatedApplyOptions{
 		MaxSessions: in.MaxSessions, RetryWindow: in.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxTables: in.MaxTables, MaxDocuments: in.MaxDocuments, MaxBytes: in.MaxBytes},
-		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:    sqldriver.ReplicatedPlacementProfileFormat,
+		Placement: clusterdriver.ReplicatedPlacementProfile{
+			Format:    clusterdriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: append([]string(nil), in.ShardKeys...), TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -555,7 +556,7 @@ func restoreApplyOptions(in bootstrapApply) (sqldriver.ReplicatedApplyOptions, e
 		{in.RequestLedgerRangeIdentity, &options.RequestLedgerRangeIdentity},
 	} {
 		if field.raw != "" && decodeRestoreHex(field.dst[:], field.raw) != nil {
-			return sqldriver.ReplicatedApplyOptions{}, ErrBootstrap
+			return clusterdriver.ReplicatedApplyOptions{}, ErrBootstrap
 		}
 	}
 	return options, nil
@@ -574,29 +575,29 @@ func restoreRF3Bootstrap(operation clusterrestore.Operation, group uint32, templ
 }
 
 func recoverRestoreReplica(
-	ctx context.Context, receiptPath string, database *sqldriver.Database, identity sqldriver.ReplicatedShardStoreIdentity,
-	options sqldriver.ReplicatedApplyOptions, bootstrap *pb.Snapshot,
+	ctx context.Context, receiptPath string, database *sqldriver.Database, identity clusterdriver.ReplicatedShardStoreIdentity,
+	options clusterdriver.ReplicatedApplyOptions, bootstrap *pb.Snapshot,
 	operation clusterrestore.Operation, group uint32, replica uint8,
 	source replicatedstate.SnapshotArtifactManifest,
 	projection []replicatedstate.ProjectionRow,
-) (sqldriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error) {
+) (clusterdriver.ReplicatedChildActivation, [sha256.Size]byte, bool, error) {
 	if cause := context.Cause(ctx); cause != nil {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, cause
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, cause
 	}
 	receipt, found, err := readRestoreReceipt(receiptPath, operation, group, replica)
 	if err != nil || !found {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
 	var snapshot pb.Snapshot
 	if err = proto.Unmarshal(receipt.SnapshotBase, &snapshot); err != nil {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
 	certificate, err := replicatedstate.OpenSnapshotBase(&snapshot)
 	if err != nil {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
 	if certificate.Manifest.State.Applied != source.State.Applied || certificate.Manifest.State.LastTerm != source.State.LastTerm {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, ErrBootstrap
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, ErrBootstrap
 	}
 	// The group installer verifies the unchanged data image once against the
 	// complete source artifact in the fresh validation domain. Source and target
@@ -604,28 +605,28 @@ func recoverRestoreReplica(
 	if projection != nil {
 		expectedImage, imageErr := replicatedstate.ProjectionImageDigest(identity.UserTable, receipt.Apply.ValidationDigest, projection)
 		if imageErr != nil || certificate.Manifest.ImageDigest != expectedImage {
-			return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, errors.Join(ErrBootstrap, imageErr)
+			return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, errors.Join(ErrBootstrap, imageErr)
 		}
 	}
 	activation, resumed, err := database.ResumeReplicatedSnapshotActivation(identity, certificate.Manifest, bootstrap, options)
 	if err != nil || !resumed {
 		_ = database.Close()
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, errors.Join(ErrBootstrap, err)
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, errors.Join(ErrBootstrap, err)
 	}
 	if err = errors.Join(activation.Apply.Close(), database.Close()); err != nil {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
 	var digest [sha256.Size]byte
 	if err := decodeRestoreHex(digest[:], receipt.RootDigest); err != nil {
-		return sqldriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
+		return clusterdriver.ReplicatedChildActivation{}, [sha256.Size]byte{}, false, err
 	}
 	return activation, digest, true, nil
 }
 
 func commitRestoreReplica(
 	ctx context.Context, receiptPath string, allocation restoreReplicaAllocation,
-	identity sqldriver.ReplicatedShardStoreIdentity,
-	activation sqldriver.ReplicatedChildActivation, operation clusterrestore.Operation,
+	identity clusterdriver.ReplicatedShardStoreIdentity,
+	activation clusterdriver.ReplicatedChildActivation, operation clusterrestore.Operation,
 	group uint32, replica uint8,
 ) ([sha256.Size]byte, error) {
 	if cause := context.Cause(ctx); cause != nil {

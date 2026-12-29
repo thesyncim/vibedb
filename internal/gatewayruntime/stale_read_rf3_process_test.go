@@ -22,14 +22,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/pkg/hlc"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -1289,7 +1289,7 @@ func staleReadGroupLeaderWithin(ctx context.Context, cluster fusedProcessCluster
 			if err != nil {
 				return -1, err
 			}
-			var identity sqldriver.ReplicatedShardStoreIdentity
+			var identity clusterdriver.ReplicatedShardStoreIdentity
 			if err := identity.UnmarshalJSON(identityRaw); err != nil {
 				return -1, err
 			}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/clusterdriver"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -403,7 +404,7 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 // operator file. Reconstruct the columns, local indexes and global indexes of
 // the cold split template from the retained catalog.
 func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
-	description sqldriver.ReplicatedSchemaCatalogDescription,
+	description clusterdriver.ReplicatedSchemaCatalogDescription,
 ) (rf3ManifestSplitChildRegistry, error) {
 	if description.Store.UserTable != registry.Table || description.Table.Name != registry.Table {
 		return registry, errRF3Serving
@@ -431,7 +432,7 @@ func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 		// table of a global index that was dropped.
 		keep := tree.CreateIndex == nil || tree.CreateIndex.Table != registry.Table
 		if tree.CreateTable != nil {
-			at := slices.IndexFunc(registry.GlobalIndexes, func(global sqldriver.ReplicatedGlobalIndexRelation) bool {
+			at := slices.IndexFunc(registry.GlobalIndexes, func(global clusterdriver.ReplicatedGlobalIndexRelation) bool {
 				return global.Table == tree.CreateTable.Table
 			})
 			if keep = at >= 0; keep {
@@ -478,13 +479,13 @@ func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 }
 
 // rf3RetainedGlobalIndexes describes the global indexes among store's relations.
-func rf3RetainedGlobalIndexes(store sqldriver.ReplicatedShardStoreIdentity) []sqldriver.ReplicatedGlobalIndexRelation {
-	var globals []sqldriver.ReplicatedGlobalIndexRelation
+func rf3RetainedGlobalIndexes(store clusterdriver.ReplicatedShardStoreIdentity) []clusterdriver.ReplicatedGlobalIndexRelation {
+	var globals []clusterdriver.ReplicatedGlobalIndexRelation
 	for _, relation := range store.Relations[:store.RelationCount] {
-		if relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex {
+		if relation.Kind != clusterdriver.ReplicatedShardRelationGlobalIndex {
 			continue
 		}
-		globals = append(globals, sqldriver.ReplicatedGlobalIndexRelation{
+		globals = append(globals, clusterdriver.ReplicatedGlobalIndexRelation{
 			Relation: relation.Relation, Table: relation.Table, IndexID: relation.IndexID,
 			Incarnation: relation.Incarnation, LocatorCount: relation.LocatorCount, Unique: relation.Unique,
 			KeyEncoding: relation.KeyEncoding, KeyArity: relation.KeyArity,
@@ -503,10 +504,10 @@ func parseRF3ChildSchemaStatements(node vibejson.Node, used int) ([]string, erro
 	iter, _ := node.ArrayIter()
 	for range count {
 		value, present := iter.Next()
-		if !present || used >= sqldriver.ReplicatedChildSchemaMaxBytes {
+		if !present || used >= clusterdriver.ReplicatedChildSchemaMaxBytes {
 			return nil, errInvalidRF3Manifest
 		}
-		statement, err := rf3ManifestSQLText(value, sqldriver.ReplicatedChildSchemaMaxBytes-used)
+		statement, err := rf3ManifestSQLText(value, clusterdriver.ReplicatedChildSchemaMaxBytes-used)
 		if err != nil {
 			return nil, err
 		}
@@ -536,12 +537,12 @@ func rf3ManifestSQLText(node vibejson.Node, maximum int) (string, error) {
 	return string(value), nil
 }
 
-func parseRF3ChildGlobalIndexes(node vibejson.Node) ([]sqldriver.ReplicatedGlobalIndexRelation, error) {
+func parseRF3ChildGlobalIndexes(node vibejson.Node) ([]clusterdriver.ReplicatedGlobalIndexRelation, error) {
 	count, ok := node.ArrayLen()
 	if !ok || count < 1 || count >= replication.MaxRelationsPerBundle {
 		return nil, errInvalidRF3Manifest
 	}
-	result := make([]sqldriver.ReplicatedGlobalIndexRelation, count)
+	result := make([]clusterdriver.ReplicatedGlobalIndexRelation, count)
 	iter, _ := node.ArrayIter()
 	for i := range result {
 		value, present := iter.Next()
@@ -550,14 +551,14 @@ func parseRF3ChildGlobalIndexes(node vibejson.Node) ([]sqldriver.ReplicatedGloba
 			return nil, errInvalidRF3Manifest
 		}
 		o := newRF3Obj(&fields)
-		result[i] = sqldriver.ReplicatedGlobalIndexRelation{
+		result[i] = clusterdriver.ReplicatedGlobalIndexRelation{
 			Relation:      uint16(o.u64(`"relation"`, uint64(i+2), uint64(i+2))),
 			Table:         o.str(`"table"`, maxRF3ManifestStringBytes),
 			IndexID:       o.posU64(`"index_id"`),
 			Incarnation:   o.posU64(`"incarnation"`),
 			LocatorCount:  uint8(o.u64(`"locator_count"`, 1, 8)),
 			Unique:        o.bool(`"unique"`),
-			KeyEncoding:   sqldriver.ReplicatedRelationKeyEncoding(o.u64(`"key_encoding"`, 1, 255)),
+			KeyEncoding:   clusterdriver.ReplicatedRelationKeyEncoding(o.u64(`"key_encoding"`, 1, 255)),
 			KeyArity:      uint8(o.u64(`"key_arity"`, 1, 255)),
 			TupleVersion:  distribution.TupleVersion(o.u64(`"tuple_version"`, 1, 255)),
 			MapperVersion: distribution.MapperVersion(o.u64(`"mapper_version"`, 1, 255)),
@@ -570,7 +571,7 @@ func parseRF3ChildGlobalIndexes(node vibejson.Node) ([]sqldriver.ReplicatedGloba
 	return result, nil
 }
 
-func rf3SplitChildSchemaMatchesRetained(registry rf3ManifestSplitChildRegistry, base sqldriver.ReplicatedShardStoreIdentity) bool {
-	return registry.Table == base.UserTable && sqldriver.ValidateReplicatedChildSchema(base,
+func rf3SplitChildSchemaMatchesRetained(registry rf3ManifestSplitChildRegistry, base clusterdriver.ReplicatedShardStoreIdentity) bool {
+	return registry.Table == base.UserTable && clusterdriver.ValidateReplicatedChildSchema(base,
 		registry.CreateTable, registry.SchemaStatements, registry.GlobalIndexes) == nil
 }

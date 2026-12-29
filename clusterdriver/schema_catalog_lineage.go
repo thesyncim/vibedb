@@ -4,12 +4,13 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
 	replicatedSchemaOriginName      = schemacat.OriginName
 	replicatedSchemaLineageName     = schemacat.LineageName
-	replicatedSchemaLineageMaxBytes = maxCatalogBytes + (1 << 20)
+	replicatedSchemaLineageMaxBytes = driver.MaxCatalogBytes + (1 << 20)
 )
 
 // The bounded lineage slot replaces only a fully selected, drained rollout.
@@ -27,7 +28,7 @@ func readSchemaLineageFile(directory, name string, maximum int64) ([]byte, bool,
 }
 
 func writeSchemaLineageFile(directory, name string, raw []byte) error {
-	return schemacat.WriteLineageFile(directory, name, raw, syncDirectory, replicatedSchemaDirectorySyncHook)
+	return schemacat.WriteLineageFile(directory, name, raw, driver.SyncDirectory, replicatedSchemaDirectorySyncHook)
 }
 
 func encodeReplicatedSchemaLineage(record replicatedSchemaLineage) ([]byte, error) {
@@ -54,7 +55,7 @@ func schemaProofRetired(directory string, digest [32]byte, generation uint64) (b
 // startup anchor only through the locally selected, drained lineage slot.
 // Generic successor validation stays limited to exactly one generation.
 func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedShardStoreIdentity, retainedApply ReplicatedApplyIdentity) (ReplicatedShardStoreIdentity, ReplicatedApplyIdentity, bool, error) {
-	absolute, err := canonicalCatalogPath(path)
+	absolute, err := driver.CanonicalCatalogPath(path)
 	if err != nil {
 		return retained, retainedApply, false, err
 	}
@@ -63,7 +64,7 @@ func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedSha
 	if err != nil || !found {
 		return retained, retainedApply, false, err
 	}
-	origin, _, err := readSchemaLineageFile(directory, replicatedSchemaOriginName, maxCatalogBytes)
+	origin, _, err := readSchemaLineageFile(directory, replicatedSchemaOriginName, driver.MaxCatalogBytes)
 	if err != nil {
 		return retained, retainedApply, false, err
 	}

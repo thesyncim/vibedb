@@ -26,8 +26,8 @@ func (a *ReplicatedApply) ObserveReplicatedSchemaTransition(
 	if a == nil || a.database == nil {
 		return 0, false, ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return 0, false, err
 	}
@@ -42,8 +42,8 @@ func (a *ReplicatedApply) ObserveReplicatedSchemaTransitionAlias(
 	if a == nil || a.database == nil {
 		return 0, false, ErrReplicatedApplyClosed
 	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
+	a.database.RLock()
+	defer a.database.RUnlock()
 	if err := a.checkLocked(); err != nil {
 		return 0, false, err
 	}

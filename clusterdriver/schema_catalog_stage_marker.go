@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/internal/repldriver/schemacat"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -39,7 +40,7 @@ func decodeReplicatedSchemaStageMarker(raw []byte) (replicatedSchemaStageMarker,
 }
 
 func readReplicatedSchemaStageMarker(dataDir string) (replicatedSchemaStageMarker, bool, error) {
-	m, found, err := schemacat.ReadStageMarker(dataDir, syncDirectory, ErrReplicatedSchemaCatalogImage)
+	m, found, err := schemacat.ReadStageMarker(dataDir, driver.SyncDirectory, ErrReplicatedSchemaCatalogImage)
 	if err != nil || !found {
 		return replicatedSchemaStageMarker{}, found, err
 	}
@@ -47,19 +48,19 @@ func readReplicatedSchemaStageMarker(dataDir string) (replicatedSchemaStageMarke
 }
 
 func addReplicatedSchemaStageProtection(dataDir string, protected *protectedStoragePaths) error {
-	return schemacat.AddStageProtection(dataDir, syncDirectory, ErrReplicatedSchemaCatalogImage, protected.set)
+	return schemacat.AddStageProtection(dataDir, driver.SyncDirectory, ErrReplicatedSchemaCatalogImage, protected.set)
 }
 
 func writeReplicatedSchemaStageMarker(dataDir string, marker replicatedSchemaStageMarker) error {
-	return schemacat.WriteStageMarker(dataDir, stageMarkerToSchemacat(marker), syncDirectory, replicatedSchemaDirectorySyncHook, schemaProofRetired, ErrReplicatedSchemaCatalogImage)
+	return schemacat.WriteStageMarker(dataDir, stageMarkerToSchemacat(marker), driver.SyncDirectory, replicatedSchemaDirectorySyncHook, schemaProofRetired, ErrReplicatedSchemaCatalogImage)
 }
 
 func readReplicatedSchemaTargetCatalog(dataDir string, expected ReplicatedSchemaCatalogImage) ([]byte, error) {
-	return schemacat.ReadTargetCatalog(dataDir, expected, maxCatalogBytes, ValidateReplicatedSchemaCatalogImage, ErrReplicatedSchemaCatalogImage)
+	return schemacat.ReadTargetCatalog(dataDir, expected, driver.MaxCatalogBytes, ValidateReplicatedSchemaCatalogImage, ErrReplicatedSchemaCatalogImage)
 }
 
 func writeReplicatedSchemaTargetCatalog(dataDir string, raw []byte, expected ReplicatedSchemaCatalogImage) error {
-	return schemacat.WriteTargetCatalog(dataDir, raw, expected, maxCatalogBytes, ValidateReplicatedSchemaCatalogImage, syncDirectory, replicatedSchemaDirectorySyncHook, schemaProofRetired, ErrReplicatedSchemaCatalogImage)
+	return schemacat.WriteTargetCatalog(dataDir, raw, expected, driver.MaxCatalogBytes, ValidateReplicatedSchemaCatalogImage, driver.SyncDirectory, replicatedSchemaDirectorySyncHook, schemaProofRetired, ErrReplicatedSchemaCatalogImage)
 }
 
 func schemaStageStorageIDs(identity ReplicatedShardStoreIdentity) ([][32]byte, error) {
