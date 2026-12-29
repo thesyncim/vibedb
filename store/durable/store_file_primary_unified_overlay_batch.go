@@ -454,10 +454,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		state := &prepared.buckets[index]
 		bucket := &o.buckets[state.slot]
 		if head := bucket.head.Load(); state.newBucket || head == 0 || o.records[head-1].generation <= folded {
-			for slot := range bucket.usedSlots {
-				bucket.usedSlots[slot].Store(0)
-			}
-			bucket.usedSlotsEpoch.Store(folded + 1)
+			bucket.resetUsedSlots(folded + 1)
 		}
 		if state.newBucket {
 			bucket.bucket.Store(state.bucket)
@@ -523,18 +520,12 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 		for i := range bucket.insertSlots {
 			bucket.insertSlots[i].Store(0)
 		}
-		for i := range bucket.usedSlots {
-			bucket.usedSlots[i].Store(0)
-		}
-		bucket.usedSlotsEpoch.Store(folded + 1)
+		bucket.resetUsedSlots(folded + 1)
 		o.bucketCount.Add(1)
 	} else {
 		prevHead := bucket.head.Load()
 		if prevHead == 0 || o.records[prevHead-1].generation <= folded {
-			for i := range bucket.usedSlots {
-				bucket.usedSlots[i].Store(0)
-			}
-			bucket.usedSlotsEpoch.Store(folded + 1)
+			bucket.resetUsedSlots(folded + 1)
 		}
 	}
 	if bucket.usedSlotsEpoch.Load() == folded+1 {
