@@ -651,6 +651,15 @@ func relationJoinKeyOperatorOrigin(
 
 func (s *Statement) positionRelationJoinError(err error, path *sqlast.PathExpr) error {
 	if column, ok := err.(*RelationColumnError); ok && path != nil {
+		if column.Relation == "relation" && s.tree != nil &&
+			path.Source >= 0 && path.Source < len(s.tree.From) {
+			ref := &s.tree.From[path.Source]
+			if ref.Alias != "" {
+				column.Relation = ref.Alias
+			} else if ref.Name != "" {
+				column.Relation = ref.Name
+			}
+		}
 		column.Pos = path.Pos
 		if column.Matches == 0 {
 			column.Pos = relationColumnPosition(s.text, path.Pos)

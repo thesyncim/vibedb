@@ -356,6 +356,9 @@ func (c *conn) parsePrepareStatement(
 		}
 		return nil, nil, "", err
 	}
+	if err := c.expandStatementDeclaredStars(ctx, tree, src); err != nil {
+		return nil, nil, "", err
+	}
 	return tree, parser, ownedText, nil
 }
 
