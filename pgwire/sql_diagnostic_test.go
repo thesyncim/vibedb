@@ -21,10 +21,10 @@ func (e *transportedSQLDiagnostic) SQLHint() string          { return e.hint }
 func (e *transportedSQLDiagnostic) SQLPosition() (int, bool) { return e.position, e.hasPosition }
 
 func TestTransportedSQLDiagnosticPreservesFieldsAndConvertsPosition(t *testing.T) {
-	const source = `SELECT 'é' / 0`
-	bytePosition := strings.Index(source, "/")
+	const source = `SELECT CAST('é' AS INT)`
+	bytePosition := strings.Index(source, "AS")
 	err := &transportedSQLDiagnostic{
-		state: "22012", message: "division by zero", hint: "use a nonzero divisor",
+		state: "22P02", message: "invalid input syntax for type integer", hint: "use digits",
 		position: bytePosition, hasPosition: true,
 	}
 	got := asPGErrorIn(err, source)
@@ -35,6 +35,15 @@ func TestTransportedSQLDiagnosticPreservesFieldsAndConvertsPosition(t *testing.T
 	}
 	if !errors.Is(got, err) {
 		t.Fatal("transported diagnostic lost its typed cause")
+	}
+
+	// PostgreSQL 18.6 omits source position for division by zero (22012).
+	divErr := &transportedSQLDiagnostic{
+		state: "22012", message: "division by zero", hint: "use a nonzero divisor",
+		position: bytePosition, hasPosition: true,
+	}
+	if divGot := asPGErrorIn(divErr, source); divGot.code != divErr.state || divGot.position != 0 {
+		t.Fatalf("22012 diagnostic = %+v, want code=22012 position=0", divGot)
 	}
 }
 

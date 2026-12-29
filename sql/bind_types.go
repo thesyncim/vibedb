@@ -506,42 +506,25 @@ func (b *typeBinder) jsonExtractScalar(owner *SelectStmt, p *PathExpr, asText bo
 	if rootType != SQLTypeJSON && rootType != SQLTypeJSONB {
 		return nil
 	}
-	basePath := &PathExpr{
-		Source:   p.Source,
-		Type:     rootType,
-		Segments: p.Segments[:1],
-		Pos:      p.Pos,
-	}
+	basePath := &PathExpr{Source: p.Source, Type: rootType, Segments: p.Segments[:1], Pos: p.Pos}
 	fnName := "jsonb_extract_path"
+	if rootType == SQLTypeJSON {
+		fnName = "json_extract_path"
+	}
 	if asText {
-		fnName = "jsonb_extract_path_text"
+		fnName += "_text"
 	}
 	args := make([]ScalarWhen, len(p.Segments))
-	args[0] = ScalarWhen{
-		Result: &ScalarExpr{Kind: ScalarPath, Path: basePath, Pos: p.Pos},
-		Pos:    p.Pos,
-	}
+	args[0] = ScalarWhen{Result: &ScalarExpr{Kind: ScalarPath, Path: basePath, Pos: p.Pos}, Pos: p.Pos}
 	for i := 1; i < len(p.Segments); i++ {
 		seg := p.Segments[i]
 		key := seg.Key
 		if seg.IsIndex {
 			key = strconv.Itoa(seg.Index)
 		}
-		args[i] = ScalarWhen{
-			Result: &ScalarExpr{
-				Kind:  ScalarLiteral,
-				Value: Operand{Kind: OperandString, Text: key, Pos: p.Pos},
-				Pos:   p.Pos,
-			},
-			Pos: p.Pos,
-		}
+		args[i] = ScalarWhen{Result: &ScalarExpr{Kind: ScalarLiteral, Value: Operand{Kind: OperandString, Text: key, Pos: p.Pos}, Pos: p.Pos}, Pos: p.Pos}
 	}
-	return &ScalarExpr{
-		Kind:  ScalarFunc,
-		Value: Operand{Kind: OperandString, Text: fnName, Pos: p.Pos},
-		Whens: args,
-		Pos:   p.Pos,
-	}
+	return &ScalarExpr{Kind: ScalarFunc, Value: Operand{Kind: OperandString, Text: fnName, Pos: p.Pos}, Whens: args, Pos: p.Pos}
 }
 
 // capture types every outer reference of a correlated or LATERAL query about
@@ -973,8 +956,13 @@ func funcType(name string) SQLType {
 	case "lower", "upper", "initcap", "btrim", "trim", "ltrim", "rtrim",
 		"lpad", "rpad", "left", "right", "substr", "substring", "replace",
 		"repeat", "reverse", "translate", "split_part", "regexp_replace",
-		"regexp_substr", "concat", "concat_ws", "md5", "chr", "to_char":
+		"regexp_substr", "concat", "concat_ws", "md5", "chr", "to_char",
+		"json_extract_path_text", "jsonb_extract_path_text":
 		return SQLTypeText
+	case "json_extract_path":
+		return SQLTypeJSON
+	case "jsonb_extract_path":
+		return SQLTypeJSONB
 	}
 	return SQLTypeUnknown
 }

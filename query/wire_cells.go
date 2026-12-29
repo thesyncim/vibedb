@@ -58,14 +58,13 @@ func (c Cell) CleanSpelling() ([]byte, bool) {
 
 // CleanStringSpelling is [Cell.CleanSpelling] for a loop over borrowed cells:
 // it returns nil unless c is a string whose spelling has no escape sequence.
-// It may also return nil for an empty string.
 func CleanStringSpelling(c *Cell) []byte {
 	if c.kind != TypeString || len(c.raw) < 2 || len(c.text) != len(c.raw)-2 ||
 		c.raw[0] != '"' {
 		return nil
 	}
 	view := byteview.Bytes(c.text)
-	if len(view) == 0 || &view[0] != &c.raw[1] {
+	if len(view) == 0 && c.raw[1] != '"' || len(view) > 0 && &view[0] != &c.raw[1] {
 		return nil
 	}
 	return c.raw

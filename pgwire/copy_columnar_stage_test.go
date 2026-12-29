@@ -296,11 +296,13 @@ func TestCopyColumnarStageBinaryParityAndFailClosed(t *testing.T) {
 			t.Fatalf("badBin[%d] unexpectedly succeeded", i)
 		}
 	}
-	// int2 overflow & bad bool & bad float in TEXT.
+	// int syntax, int2/int4 overflow, bad bool, bad float, and trailing backslash in TEXT.
 	for _, tc := range []struct {
 		spec CopyStageColumnSpec
 		line string
 	}{
+		{CopyStageColInt64(32), "bad\n"},
+		{CopyStageColInt64(64), "bad\n"},
 		{CopyStageColInt64(16), "40000\n"},
 		{CopyStageColInt64(32), "3000000000\n"},
 		{CopyStageColBool(), "maybe\n"},
@@ -308,8 +310,12 @@ func TestCopyColumnarStageBinaryParityAndFailClosed(t *testing.T) {
 		{CopyStageColText(), "bad\\\n"},
 	} {
 		st, _ := NewCopyColumnarStage([]CopyStageColumnSpec{tc.spec}, CopyStageOptions{Format: CopyStageText})
-		if err := st.Feed([]byte(tc.line), nil); err == nil {
+		err := st.Feed([]byte(tc.line), nil)
+		if err == nil {
 			t.Fatalf("expected TEXT error for %q", tc.line)
+		}
+		if tc.line == "bad\n" && asPGError(err).code != sqlstateInvalidTextRepresentation {
+			t.Fatalf("TEXT %q SQLSTATE = %q, want %q", tc.line, asPGError(err).code, sqlstateInvalidTextRepresentation)
 		}
 	}
 	// Verify JSONB version byte rejection and invalid JSON rejection.
