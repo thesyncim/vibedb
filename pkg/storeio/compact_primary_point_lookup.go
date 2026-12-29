@@ -1,8 +1,6 @@
 package storeio
 
 import (
-	"bytes"
-
 	"github.com/thesyncim/vibecodec/compactprimary"
 )
 
@@ -27,30 +25,6 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 		cpScratch = &sc.lookup
 	}
 	return k.FindKeyPointScratch(key, cpScratch)
-}
-
-func readFrontBlockHeadChecked(data []byte, block, minCursor, maxLen int) (head []byte, cursor int, ok bool) {
-	return compactprimary.ReadFrontBlockHeadChecked(data, block, minCursor, maxLen)
-}
-
-func seekFrontBlock(data []byte, loBlock, hiBlock, minCursor, maxLen int, key []byte) (outBlock int, exact bool, ok bool) {
-	for loBlock < hiBlock {
-		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		head, _, ok := readFrontBlockHeadChecked(data, midBlock, minCursor, maxLen)
-		if !ok {
-			return 0, false, false
-		}
-		cmp := bytes.Compare(head, key)
-		if cmp == 0 {
-			return midBlock, true, true
-		}
-		if cmp < 0 {
-			loBlock = midBlock + 1
-		} else {
-			hiBlock = midBlock
-		}
-	}
-	return loBlock, false, true
 }
 
 func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPointScratch) (int, bool) {

@@ -3,6 +3,7 @@ package query
 import (
 	"reflect"
 
+	"github.com/thesyncim/vibedb-ext/planner"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -173,6 +174,7 @@ type JoinTableIndexMeta struct {
 	Indexes        []JoinIndexInfo
 	RowCount       uint64
 	EstimatedBytes int64
+	Stats          planner.JoinTableStats
 }
 
 type inljKeySourceKind uint8

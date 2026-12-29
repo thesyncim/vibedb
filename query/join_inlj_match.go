@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
 )
@@ -490,10 +491,39 @@ func estimateOperandRowsWithIndexes(meta JoinTableIndexMeta, localEqs []inljLoca
 	if rows <= 0 {
 		rows = 1
 	}
-	if m, ok := matchLocalFilterIndex(meta.Indexes, localEqs); ok {
-		if m.fullMatch && (m.index.Primary || m.index.Unique) {
-			return 1
+	m, hasMatch := matchLocalFilterIndex(meta.Indexes, localEqs)
+	if hasMatch && m.fullMatch && (m.index.Primary || m.index.Unique) {
+		return 1
+	}
+	if meta.Stats.Analyzed && len(meta.Stats.Columns) > 0 && len(localEqs) > 0 {
+		est := rows
+		matchedStats := false
+		for i, eq := range localEqs {
+			dup := false
+			for j := 0; j < i; j++ {
+				if localEqs[j].path == eq.path {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			col := strings.TrimPrefix(eq.path, "/")
+			for k := range meta.Stats.Columns {
+				cs := &meta.Stats.Columns[k]
+				if cs.Name == col && cs.DistinctEstimate > 0 {
+					est /= float64(cs.DistinctEstimate)
+					matchedStats = true
+					break
+				}
+			}
 		}
+		if matchedStats {
+			return max(1, min(rows, est))
+		}
+	}
+	if hasMatch {
 		if m.fullMatch {
 			return max(1, min(rows, max(2, rows*0.02)))
 		}

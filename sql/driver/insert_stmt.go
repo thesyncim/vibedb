@@ -462,7 +462,7 @@ type memoryInsert struct {
 // insertRowsMemory runs INSERT into a memory or temporary table. selected
 // holds the rows of its query, if it has one. The caller fires BEFORE
 // STATEMENT triggers and owns the savepoint of a statement with triggers.
-func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args []any, selected [][]byte, actions bool, arbiter string, triggers *dmlTriggers, returning *query.Statement, returned *query.Cursor) (int64, error) {
+func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args []any, selected [][]byte, actions bool, arbiter string, triggers *dmlTriggers, returning *query.Statement, returned *query.Cursor, recordTxUndo bool) (int64, error) {
 	if returning != nil && returned == nil {
 		return 0, errors.New("vibedb: internal RETURNING cursor is nil")
 	}
@@ -533,8 +533,15 @@ func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args
 		*last = append(*last, &w.returning)
 	}
 	rows, err := w.write.Run(ctx, source, dml.Target{Txn: access, Writer: access, Rules: rules, After: w.after})
-	if err == nil && returning != nil {
-		*returned = w.returning.cursor
+	if err == nil {
+		if recordTxUndo {
+			for _, u := range access.undo {
+				c.temps.txUndo = append(c.temps.txUndo, tempTxUndo{tbl: t, key: u.key, old: u.old})
+			}
+		}
+		if returning != nil {
+			*returned = w.returning.cursor
+		}
 	}
 	return rows, conflictError(err)
 }

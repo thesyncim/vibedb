@@ -871,3 +871,77 @@ func TestOptimizeJoinsWithFilterStatusAndIdempotency(t *testing.T) {
 		}
 	})
 }
+
+func TestINLJEstimateUsesAnalyzedNDV(t *testing.T) {
+	sqlText := `SELECT r.room_id, r.kind FROM rooms r JOIN room_members m ON r.tenant_id = m.tenant_id AND r.room_id = m.room_id WHERE r.tenant_id = 1 AND m.user_id = 1 AND r.deleted_at = 0`
+	parsed, err := sqlast.Parse(sqlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := PrepareParsedStatementWithParameterTypes(sqlText, parsed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+
+	stmt.proveJoinDomains(func(_, _ string) SQLPathDomain { return SQLPathDomainNumeric })
+	resolve := func(analyzed bool) func(string) (JoinTableIndexMeta, bool) {
+		return func(table string) (JoinTableIndexMeta, bool) {
+			switch table {
+			case "rooms":
+				return JoinTableIndexMeta{
+					RowCount: 5000,
+					Indexes: []JoinIndexInfo{
+						{Primary: true, Unique: true, ColumnCount: 2, Columns: [8]string{"/tenant_id", "/room_id"}},
+						{Name: "idx_rooms", Prefixable: true, ColumnCount: 3, Columns: [8]string{"/tenant_id", "/deleted_at", "/room_id"}},
+					},
+					Stats: planner.JoinTableStats{
+						RowCount: 5000,
+						Analyzed: analyzed,
+						Columns: []planner.JoinColumnStats{
+							{Name: "tenant_id", NonNullCount: 5000, DistinctEstimate: 2},
+							{Name: "deleted_at", NonNullCount: 5000, DistinctEstimate: 1},
+							{Name: "room_id", NonNullCount: 5000, DistinctEstimate: 5000},
+						},
+					},
+				}, true
+			case "room_members":
+				return JoinTableIndexMeta{
+					RowCount: 25000,
+					Indexes: []JoinIndexInfo{
+						{Primary: true, Unique: true, ColumnCount: 3, Columns: [8]string{"/tenant_id", "/room_id", "/user_id"}},
+						{Name: "idx_rm", Prefixable: true, ColumnCount: 3, Columns: [8]string{"/tenant_id", "/user_id", "/room_id"}},
+					},
+					Stats: planner.JoinTableStats{
+						RowCount: 25000,
+						Analyzed: analyzed,
+						Columns: []planner.JoinColumnStats{
+							{Name: "tenant_id", NonNullCount: 25000, DistinctEstimate: 2},
+							{Name: "user_id", NonNullCount: 25000, DistinctEstimate: 600},
+							{Name: "room_id", NonNullCount: 25000, DistinctEstimate: 5000},
+						},
+					},
+				}, true
+			default:
+				return JoinTableIndexMeta{}, false
+			}
+		}
+	}
+
+	// Without ANALYZE stats, fallback heuristic keeps rooms (100 < 500) as outer.
+	if err := stmt.ConfigureJoinIndexes(resolve(false)); err != nil {
+		t.Fatal(err)
+	}
+	if rj := stmt.relationJoin(); rj != nil && rj.execPlan != nil && rj.execPlan.firstOperand != 0 {
+		t.Fatalf("without ANALYZE expected rooms (0) first, got operand %d", rj.execPlan.firstOperand)
+	}
+
+	// With ANALYZE NDV stats, room_members (~21 rows) beats rooms (~2500 rows) as outer.
+	if err := stmt.ConfigureJoinIndexes(resolve(true)); err != nil {
+		t.Fatal(err)
+	}
+	rj := stmt.relationJoin()
+	if rj == nil || rj.execPlan == nil || rj.execPlan.firstOperand != 1 {
+		t.Fatalf("with ANALYZE expected room_members (1) first, got execPlan=%+v", rj)
+	}
+}

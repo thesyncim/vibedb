@@ -39,8 +39,11 @@ func (c *conn) execInsertTemp(ctx context.Context, s *stmt, args []any, returnin
 		}
 	}
 
-	c.temps.beforeWrite()
 	actions := tbl.meta.hasTriggerActions()
+	useRowUndo := !actions && !tree.HasConflictAction() && c.triggerDepth == 0 && returning == nil && s.insertSource == nil && c.temps.canUseRowUndo(tbl)
+	if !useRowUndo {
+		c.temps.beforeWrite()
+	}
 	var triggers dmlTriggers
 	if actions {
 		meta := tbl.meta
@@ -70,7 +73,7 @@ func (c *conn) execInsertTemp(ctx context.Context, s *stmt, args []any, returnin
 		}
 	}
 
-	if !actions && !tree.HasConflictAction() && c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
+	if !useRowUndo && !actions && !tree.HasConflictAction() && c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
 		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -87,7 +90,7 @@ func (c *conn) execInsertTemp(ctx context.Context, s *stmt, args []any, returnin
 			return nil, err
 		}
 	}
-	affected, err := c.insertRowsMemory(ctx, s, tbl, args, selected, actions, arbiter, &triggers, returning, returned)
+	affected, err := c.insertRowsMemory(ctx, s, tbl, args, selected, actions, arbiter, &triggers, returning, returned, useRowUndo)
 	if err != nil {
 		return nil, err
 	}

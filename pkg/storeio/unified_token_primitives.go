@@ -30,33 +30,3 @@ func unifiedTokenUvarintLen(value uint32) int {
 		return 5
 	}
 }
-
-func putUnifiedTokenUvarint(dst []byte, value uint32) int {
-	n := 0
-	for value >= 0x80 {
-		dst[n] = byte(value) | 0x80
-		value >>= 7
-		n++
-	}
-	dst[n] = byte(value)
-	return n + 1
-}
-
-func readUnifiedTokenUvarint(src []byte) (uint32, int, bool) {
-	var value uint32
-	for i := 0; i < 5 && i < len(src); i++ {
-		b := src[i]
-		if i == 4 && b > 0x0f {
-			return 0, 0, false
-		}
-		value |= uint32(b&0x7f) << (7 * i)
-		if b&0x80 == 0 {
-			// Reject non-minimal encodings so one value has one wire spelling.
-			if i != 0 && b == 0 {
-				return 0, 0, false
-			}
-			return value, i + 1, true
-		}
-	}
-	return 0, 0, false
-}
