@@ -5,11 +5,355 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+type columnarDenseGroupScratch struct {
+	present [vcsbDenseGroupCap]uint32
+	cnt     [vcsbDenseGroupCap]int64
+	sum     [vcsbDenseGroupCap]int64
+	seen    []int32
+	gen     uint32
+}
+
+var columnarDenseGroupPool = sync.Pool{
+	New: func() any {
+		return &columnarDenseGroupScratch{
+			seen: make([]int32, 0, 64),
+		}
+	},
+}
+
+func (d *columnarDenseGroupScratch) reset() {
+	d.gen++
+	if d.gen == 0 {
+		clear(d.present[:])
+		d.gen = 1
+	}
+	d.seen = d.seen[:0]
+}
+
+type columnarDenseInt64GroupSpec struct {
+	groupValPath int
+	sumNumPath   int
+	hasSum       bool
+	orderByGroup bool
+	orderDesc    bool
+}
+
+func (p *plan) matchColumnarDenseInt64Group() (columnarDenseInt64GroupSpec, bool) {
+	if p == nil || !p.grouped || p.where != nil || len(p.groupCols) != 1 ||
+		len(p.groupPostOrder) != 0 || len(p.columns) == 0 {
+		return columnarDenseInt64GroupSpec{}, false
+	}
+	spec := columnarDenseInt64GroupSpec{
+		groupValPath: p.groupCols[0],
+		sumNumPath:   -1,
+	}
+	if len(p.order) > 1 {
+		return columnarDenseInt64GroupSpec{}, false
+	}
+	if len(p.order) == 1 {
+		if p.order[0].slot != 0 {
+			return columnarDenseInt64GroupSpec{}, false
+		}
+		spec.orderByGroup = true
+		spec.orderDesc = p.order[0].dir.descending()
+	}
+	for _, pc := range p.columns {
+		switch pc.agg {
+		case aggNone:
+			if pc.slot != 0 {
+				return columnarDenseInt64GroupSpec{}, false
+			}
+		case aggCount:
+			if pc.value >= 0 {
+				return columnarDenseInt64GroupSpec{}, false
+			}
+		case aggSum:
+			if pc.num < 0 || pc.num >= len(p.numPaths) {
+				return columnarDenseInt64GroupSpec{}, false
+			}
+			if !spec.hasSum {
+				spec.hasSum = true
+				spec.sumNumPath = pc.num
+			} else if spec.sumNumPath != pc.num {
+				return columnarDenseInt64GroupSpec{}, false
+			}
+		default:
+			return columnarDenseInt64GroupSpec{}, false
+		}
+	}
+	return spec, true
+}
+
+func (d *columnarDenseGroupScratch) accumulateSafe(keys, vals []int64, hasSum bool) bool {
+	gen := d.gen
+	present := &d.present
+	cnt := &d.cnt
+	sum := &d.sum
+	seen := d.seen
+	if hasSum {
+		if len(vals) < len(keys) {
+			return false
+		}
+		_ = vals[len(keys)-1]
+		for i, k := range keys {
+			if uint64(k) >= vcsbDenseGroupCap {
+				d.seen = seen
+				return false
+			}
+			idx := int(k)
+			if present[idx] != gen {
+				present[idx] = gen
+				cnt[idx] = 1
+				sum[idx] = vals[i]
+				seen = append(seen, int32(idx))
+			} else {
+				cnt[idx]++
+				sum[idx] += vals[i]
+			}
+		}
+	} else {
+		for _, k := range keys {
+			if uint64(k) >= vcsbDenseGroupCap {
+				d.seen = seen
+				return false
+			}
+			idx := int(k)
+			if present[idx] != gen {
+				present[idx] = gen
+				cnt[idx] = 1
+				sum[idx] = 0
+				seen = append(seen, int32(idx))
+			} else {
+				cnt[idx]++
+			}
+		}
+	}
+	d.seen = seen
+	return true
+}
+
+func (d *columnarDenseGroupScratch) accumulateChecked(keys, vals []int64, hasSum bool) bool {
+	gen := d.gen
+	present := &d.present
+	cnt := &d.cnt
+	sum := &d.sum
+	seen := d.seen
+	if hasSum {
+		if len(vals) < len(keys) {
+			return false
+		}
+		_ = vals[len(keys)-1]
+		for i, k := range keys {
+			if uint64(k) >= vcsbDenseGroupCap {
+				d.seen = seen
+				return false
+			}
+			idx := int(k)
+			v := vals[i]
+			if present[idx] != gen {
+				present[idx] = gen
+				cnt[idx] = 1
+				sum[idx] = v
+				seen = append(seen, int32(idx))
+			} else {
+				s := sum[idx] + v
+				if ((sum[idx] ^ s) & (v ^ s)) < 0 {
+					d.seen = seen
+					return false
+				}
+				cnt[idx]++
+				sum[idx] = s
+			}
+		}
+	} else {
+		return d.accumulateSafe(keys, nil, false)
+	}
+	d.seen = seen
+	return true
+}
+
+func (p *plan) emitColumnarDenseGroups(e *Exec, d *columnarDenseGroupScratch, spec columnarDenseInt64GroupSpec) error {
+	seen := d.seen
+	if spec.orderByGroup && len(seen) > 1 {
+		if spec.orderDesc {
+			slices.SortFunc(seen, func(a, b int32) int { return cmp.Compare(b, a) })
+		} else {
+			slices.SortFunc(seen, func(a, b int32) int { return cmp.Compare(a, b) })
+		}
+	}
+	outRows := len(seen)
+	if p.hasLimit && p.limit < outRows {
+		outRows = p.limit
+	}
+	r := &e.Result
+	if err := r.prepare(p, outRows); err != nil {
+		return err
+	}
+	cnt := &d.cnt
+	sum := &d.sum
+	for ci, pc := range p.columns {
+		cells := r.Columns[ci].Cells
+		switch pc.agg {
+		case aggNone:
+			for row := 0; row < outRows; row++ {
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(int64(seen[row]))}
+			}
+		case aggCount:
+			for row := 0; row < outRows; row++ {
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt[seen[row]])}
+			}
+		case aggSum:
+			for row := 0; row < outRows; row++ {
+				cells[row] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(sum[seen[row]])}
+			}
+		}
+	}
+	r.RowCount = outRows
+	return nil
+}
+
+func (p *plan) tryRunFileColumnarDenseInt64Group(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	projCols []int,
+	sc *fileColumnarScratch,
+	stats ExecStats,
+) (bool, error) {
+	spec, ok := p.matchColumnarDenseInt64Group()
+	if !ok {
+		return false, nil
+	}
+	gSlot := sc.valToBatch[spec.groupValPath]
+	if gSlot < 0 || gSlot >= len(projCols) {
+		return false, nil
+	}
+	gPhys := projCols[gSlot]
+	vPhys := -1
+	if spec.hasSum {
+		vSlot := sc.numToBatch[spec.sumNumPath]
+		if vSlot < 0 || vSlot >= len(projCols) {
+			return false, nil
+		}
+		vPhys = projCols[vSlot]
+	}
+
+	gCol, vCol, batches, peakRows, hit := lookupVCSBCachedCols(snapshot, gPhys, vPhys)
+	if !hit || gCol.hasNulls || (spec.hasSum && vCol.hasNulls) {
+		return false, nil
+	}
+
+	d := columnarDenseGroupPool.Get().(*columnarDenseGroupScratch)
+	d.reset()
+	var okAcc bool
+	if !spec.hasSum || vCol.safeSum {
+		okAcc = d.accumulateSafe(gCol.vals, vCol.vals, spec.hasSum)
+	} else {
+		okAcc = d.accumulateChecked(gCol.vals, vCol.vals, spec.hasSum)
+	}
+	if !okAcc {
+		columnarDenseGroupPool.Put(d)
+		return false, nil
+	}
+	err := p.emitColumnarDenseGroups(e, d, spec)
+	columnarDenseGroupPool.Put(d)
+	if err != nil {
+		return true, err
+	}
+	e.finishFileColumnarStats(stats, 1, len(projCols), uint64(len(gCol.vals)), batches, peakRows)
+	return true, nil
+}
+
+func tryProcessColumnarDenseBatchInto(
+	p *plan, sc *fileColumnarScratch, b *columnbatch.Batch,
+	spec columnarDenseInt64GroupSpec, groups *columnarGroupTable,
+) bool {
+	if b.Rows == 0 {
+		return true
+	}
+	gSlot := sc.valToBatch[spec.groupValPath]
+	if gSlot < 0 || gSlot >= len(b.Cols) {
+		return false
+	}
+	gCol := &b.Cols[gSlot]
+	if gCol.Type != columnbatch.TypeInt64 || gCol.HasNulls() {
+		return false
+	}
+	var vals []int64
+	if spec.hasSum {
+		vSlot := sc.numToBatch[spec.sumNumPath]
+		if vSlot < 0 || vSlot >= len(b.Cols) {
+			return false
+		}
+		vCol := &b.Cols[vSlot]
+		if vCol.Type != columnbatch.TypeInt64 || vCol.HasNulls() {
+			return false
+		}
+		vals = vCol.I64[:b.Rows]
+	}
+	d := columnarDenseGroupPool.Get().(*columnarDenseGroupScratch)
+	d.reset()
+	if !d.accumulateChecked(gCol.I64[:b.Rows], vals, spec.hasSum) {
+		columnarDenseGroupPool.Put(d)
+		return false
+	}
+	// Verify no cross-batch int64 overflow before mutating groups.
+	if spec.hasSum && len(groups.entries) > 0 {
+		mask := uint64(len(groups.buckets) - 1)
+		for _, keyIdx := range d.seen {
+			k := int64(keyIdx)
+			h := columnbatch.MixHash64(0, uint64(k))
+			slot := h & mask
+			for {
+				idx := groups.buckets[slot]
+				if idx == 0 {
+					break
+				}
+				e := &groups.entries[idx-1]
+				if e.hash == h && !groups.keys[e.keyStart].isNull && groups.keys[e.keyStart].i64 == k {
+					aggs := groups.aggs[e.aggStart:]
+					s := d.sum[keyIdx]
+					for ci, pc := range p.columns {
+						if pc.agg == aggSum {
+							if _, ok := checkedAddInt64(aggs[ci].sumI64, s); !ok {
+								columnarDenseGroupPool.Put(d)
+								return false
+							}
+						}
+					}
+					break
+				}
+				slot = (slot + 1) & mask
+			}
+		}
+	}
+	// Merge compact dense results (usually 5..100 entries) into groups table.
+	for _, keyIdx := range d.seen {
+		k := int64(keyIdx)
+		gIdx := groups.findOrInsertInt64(k, columnbatch.TypeInt64, 0, p.columns)
+		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+		c := d.cnt[keyIdx]
+		s := d.sum[keyIdx]
+		for ci, pc := range p.columns {
+			switch pc.agg {
+			case aggCount:
+				aggs[ci].count += c
+			case aggSum:
+				aggs[ci].colType = columnbatch.TypeInt64
+				aggs[ci].sumI64 += s
+				aggs[ci].count += c
+			}
+		}
+	}
+	columnarDenseGroupPool.Put(d)
+	return true
+}
 
 func (p *plan) emitColumnarGroupRow(e *Exec, r *Result, pt *columnarGroupTable, ei, rowOut int) error {
 	entry := &pt.entries[ei]
@@ -141,6 +485,11 @@ func (p *plan) processColumnarGroupBatch(
 	where *compiledPredicate, pred *columnarPredScratch, sel []uint16,
 	hashes *[]uint64, aggOps *[]columnarAggOp,
 ) error {
+	if where == nil && sel == nil {
+		if spec, ok := p.matchColumnarDenseInt64Group(); ok && tryProcessColumnarDenseBatchInto(p, sc, b, spec, groups) {
+			return nil
+		}
+	}
 	sel, active, err := where.filterColumnar(b, sc.valToBatch, sel, pred)
 	if err != nil || active == 0 {
 		return err
@@ -296,6 +645,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
+	if handled, err := p.tryRunFileColumnarDenseInt64Group(e, snapshot, projCols, sc, stats); handled || err != nil {
+		return handled, err
+	}
+
 	sc.groups.reset()
 
 	var rowsScanned uint64
