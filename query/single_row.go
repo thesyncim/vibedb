@@ -28,7 +28,7 @@ func (e *Exec) SetSingleRow(headers []string, cells []Cell) error {
 	} else {
 		r.Columns = r.Columns[:len(cells)]
 	}
-	if r.fileData.dataCap == 0 && len(cells) <= 4 {
+	if r.fileData.cap() == 0 && len(cells) <= 4 {
 		var size int64
 		for _, c := range cells {
 			size += OwnedCellBytes(c)
@@ -40,8 +40,7 @@ func (e *Exec) SetSingleRow(headers []string, cells []Cell) error {
 				data  [256]byte
 			})
 			first.slabs[0] = first.data[:0]
-			r.fileData.slabs = first.slabs[:]
-			r.fileData.dataCap = len(first.data)
+			r.fileData.InstallInlineSlab(first.slabs[:])
 		}
 	}
 	for i, c := range cells {
@@ -138,7 +137,6 @@ func (b *SingleRowBuffer) Result() Result {
 	b.slabs[0] = b.data[:0]
 	var r Result
 	r.Columns = b.columns[:0]
-	r.fileData.slabs = b.slabs[:]
-	r.fileData.dataCap = len(b.data)
+	r.fileData.InstallInlineSlab(b.slabs[:])
 	return r
 }

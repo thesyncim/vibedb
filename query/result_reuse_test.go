@@ -39,7 +39,7 @@ func TestResultReuseScrubsFullCapacityAndEnforcesCap(t *testing.T) {
 		}
 	}
 	result.ResetForReuse(size - 1)
-	if result.ReuseCapacityBytes() != 0 || result.Columns != nil || result.fileData.cap() != 0 || result.fileData.slabs != nil {
+	if result.ReuseCapacityBytes() != 0 || result.Columns != nil || result.fileData.cap() != 0 || result.fileData.SlabCount() != 0 {
 		t.Fatal("oversized result retained")
 	}
 }

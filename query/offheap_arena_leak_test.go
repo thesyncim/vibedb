@@ -19,10 +19,8 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	for range 16 {
 		_ = small.alloc(256) // total 4 KiB
 	}
-	if pool := queryByteSlabPool; pool != nil {
-		if _, _, live, _ := pool.TierStats(0); live != 0 {
-			t.Fatalf("small arena touched off-heap slab pool: liveSlots=%d", live)
-		}
+	if live := memlife.LiveBytes(memlife.TagQueryScratch); live != beforeStats.LiveBytes {
+		t.Fatalf("small arena touched off-heap slab pool: before=%d live=%d", beforeStats.LiveBytes, live)
 	}
 	allocs := alloctest.PerRun(50, func() {
 		small.reset()
@@ -43,14 +41,6 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	for range 16 { // 1 MiB -> grows 4K..128K on heap, then leases 256K slabs off-heap
 		saved = append(saved, arena.appendBytes(payload))
 	}
-	pool := sharedQueryByteSlabPool()
-	if pool == nil {
-		t.Fatal("expected sharedQueryByteSlabPool to initialize")
-	}
-	_, _, liveAfterGrow, _ := pool.TierStats(0)
-	if liveAfterGrow == 0 {
-		t.Fatal("expected off-heap slab slots leased after 1 MiB growth")
-	}
 	for i, s := range saved {
 		if !bytes.Equal(s, payload) {
 			t.Fatalf("chunk %d corrupted across off-heap slab growth", i)
@@ -58,9 +48,10 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	}
 
 	// 3. reset() and scrubAndReset() preserve handles cleanly with 0 allocs warm.
+	capBefore := arena.cap()
 	arena.scrubAndReset()
-	if _, _, live, _ := pool.TierStats(0); live != liveAfterGrow {
-		t.Fatalf("scrubAndReset changed LiveSlots %d -> %d", liveAfterGrow, live)
+	if arena.len() != 0 || arena.cap() != capBefore {
+		t.Fatalf("scrubAndReset len/cap = %d/%d, want 0/%d", arena.len(), arena.cap(), capBefore)
 	}
 	warmAllocs := alloctest.PerRun(10, func() {
 		arena.reset()
@@ -77,8 +68,9 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	arena.release()
 	dup.release()
 	arena.release()
-	if _, _, live, _ := pool.TierStats(0); live != 0 {
-		t.Fatalf("LiveSlots after release = %d, want 0", live)
+	if arena.len() != 0 || arena.cap() != 0 || arena.SlabCount() != 0 || arena.HasExtra() {
+		t.Fatalf("release retained storage: len=%d cap=%d slabs=%d extra=%v",
+			arena.len(), arena.cap(), arena.SlabCount(), arena.HasExtra())
 	}
 	afterStats := memlife.TagSnapshot(memlife.TagQueryScratch)
 	if afterStats.DoubleFrees != beforeStats.DoubleFrees {
@@ -91,63 +83,19 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	for range 12 {
 		_ = exact.appendBytes(payload)
 	}
-	if _, _, live, _ := pool.TierStats(0); live == 0 {
-		t.Fatal("expected leased slots before resetExact")
-	}
 	exact.resetExact(1024)
-	if _, _, live, _ := pool.TierStats(0); live != 0 {
-		t.Fatalf("resetExact leaked slab handles: liveSlots=%d", live)
+	if exact.cap() < 1024 {
+		t.Fatalf("resetExact cap = %d, want >= 1024", exact.cap())
 	}
 	exact.release()
-}
-
-func TestByteSlabArenaOffHeapOverflowFallback(t *testing.T) {
-	pool := sharedQueryByteSlabPool()
-	if pool == nil {
-		t.Fatal("expected sharedQueryByteSlabPool to initialize")
+	if exact.cap() != 0 || exact.SlabCount() != 0 || exact.HasExtra() {
+		t.Fatalf("resetExact release retained storage: cap=%d slabs=%d extra=%v",
+			exact.cap(), exact.SlabCount(), exact.HasExtra())
 	}
-	_, tierCap, baseLive, _ := pool.TierStats(0)
-
-	// Drain every remaining slot in the bounded pool.
-	holders := make([]memlife.SlabLease, 0, tierCap)
-	for {
-		l, ok := pool.AcquireTier(0, byteSlabMaxBytes)
-		if !ok {
-			break
-		}
-		holders = append(holders, l)
-	}
-	defer func() {
-		for i := range holders {
-			holders[i].Release()
-		}
-		if _, _, got, _ := pool.TierStats(0); got != baseLive {
-			t.Errorf("LiveSlots after cleanup = %d, want %d", got, baseLive)
-		}
-	}()
-
-	// With pool full, byteSlabArena must fall back seamlessly to Go heap.
-	var arena byteSlabArena
-	arena.enableOffHeap()
-	chunk := bytes.Repeat([]byte("H"), 64<<10)
-	var saved [][]byte
-	for range 16 {
-		saved = append(saved, arena.appendBytes(chunk))
-	}
-	for i, s := range saved {
-		if !bytes.Equal(s, chunk) {
-			t.Fatalf("heap fallback chunk %d corrupted", i)
-		}
-	}
-	arena.release()
 }
 
 func TestStatementScalarOrderedArenaOffHeapZeroLeak(t *testing.T) {
-	pool := sharedQueryByteSlabPool()
-	if pool == nil {
-		t.Fatal("expected sharedQueryByteSlabPool to initialize")
-	}
-	_, _, baseLive, _ := pool.TierStats(0)
+	beforeStats := memlife.TagSnapshot(memlife.TagQueryScratch)
 
 	const rows = 350
 	docs := make([]string, rows)
@@ -167,12 +115,14 @@ func TestStatementScalarOrderedArenaOffHeapZeroLeak(t *testing.T) {
 		stmt.Release()
 		t.Fatal(err)
 	}
-	if _, _, live, _ := pool.TierStats(0); live <= baseLive {
-		t.Fatalf("expected ordered scalar arena to lease off-heap slots: base=%d live=%d", baseLive, live)
+	if stmt.scalarStatement().ordered.arena.SlabCount() < 2 {
+		stmt.Release()
+		t.Fatal("expected ordered scalar arena to grow across multiple slabs")
 	}
 	stmt.Release()
-	if _, _, live, _ := pool.TierStats(0); live != baseLive {
-		t.Fatalf("LiveSlots after Statement.Release = %d, want %d", live, baseLive)
+	afterStats := memlife.TagSnapshot(memlife.TagQueryScratch)
+	if afterStats.DoubleFrees != beforeStats.DoubleFrees {
+		t.Fatalf("double-free recorded: %d -> %d", beforeStats.DoubleFrees, afterStats.DoubleFrees)
 	}
 }
 

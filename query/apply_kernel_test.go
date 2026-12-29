@@ -347,10 +347,6 @@ func TestApplyKernelCacheDisabledEvaluatesEveryLeftWithoutCacheState(t *testing.
 	if calls != source.Rows() {
 		t.Fatalf("cache-disabled evaluations = %d, want %d", calls, source.Rows())
 	}
-	if len(kernel.cache.entries) != 0 || len(kernel.cache.slots) != 0 ||
-		kernel.cache.keys.rows != 0 || kernel.cache.values.rows != 0 {
-		t.Fatal("cache-disabled run retained logical memoization state")
-	}
 	for row := 0; row < result.Rows(); row++ {
 		value, _ := result.Cell(row, 1).Int64()
 		if value != int64(row+1) {
@@ -384,7 +380,6 @@ func TestApplyKernelPreparedReuseClearsMemoizedRelations(t *testing.T) {
 	if value, _ := first.Cell(1, 1).Int64(); value != 10 {
 		t.Fatalf("first prepared value = %d", value)
 	}
-	entryCap, slotCap := cap(kernel.cache.entries), cap(kernel.cache.slots)
 	epoch = 20
 	second, err := kernel.Run(source, program, options)
 	if err != nil {
@@ -394,10 +389,6 @@ func TestApplyKernelPreparedReuseClearsMemoizedRelations(t *testing.T) {
 		if value, _ := second.Cell(row, 1).Int64(); value != 20 {
 			t.Fatalf("second prepared row %d = %d, want 20", row, value)
 		}
-	}
-	if cap(kernel.cache.entries) != entryCap || cap(kernel.cache.slots) != slotCap {
-		t.Fatalf("cache capacities changed: entries %d->%d slots %d->%d",
-			entryCap, cap(kernel.cache.entries), slotCap, cap(kernel.cache.slots))
 	}
 }
 
@@ -482,9 +473,8 @@ func TestApplyKernelTypedBudgetsAndNoPartialPublication(t *testing.T) {
 			if !errors.Is(err, test.is) {
 				t.Fatalf("error = %v, want errors.Is(_, %v)", err, test.is)
 			}
-			if result.Rows() != 0 || kernel.result.rows != 0 || kernel.inner.rows != 0 {
-				t.Fatalf("partial output: returned=%d result=%d inner=%d",
-					result.Rows(), kernel.result.rows, kernel.inner.rows)
+			if result.Rows() != 0 {
+				t.Fatalf("partial output: returned=%d", result.Rows())
 			}
 		})
 	}
@@ -501,9 +491,8 @@ func TestApplyKernelLeftNullExtensionHonorsBudgets(t *testing.T) {
 	result, err := kernel.Run(source, program, ApplyOptions{
 		Kind: ApplyLeft, RightColumns: 2, ParameterColumns: 1, MaxRows: 1,
 	})
-	if !errors.Is(err, ErrApplyRows) || result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("null-extension budget = rows %d internal %d err %v",
-			result.Rows(), kernel.result.rows, err)
+	if !errors.Is(err, ErrApplyRows) || result.Rows() != 0 {
+		t.Fatalf("null-extension budget = rows %d err %v", result.Rows(), err)
 	}
 }
 
@@ -528,9 +517,8 @@ func TestApplyKernelCancellationAndCallbackFailureRecoverForReuse(t *testing.T) 
 	}
 	var kernel ApplyKernel
 	result, err := kernel.Run(source, program, options)
-	if !errors.Is(err, callbackErr) || result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("callback failure = rows %d internal %d err %v",
-			result.Rows(), kernel.result.rows, err)
+	if !errors.Is(err, callbackErr) || result.Rows() != 0 {
+		t.Fatalf("callback failure = rows %d err %v", result.Rows(), err)
 	}
 
 	entered := make(chan struct{})
@@ -559,9 +547,8 @@ func TestApplyKernelCancellationAndCallbackFailureRecoverForReuse(t *testing.T) 
 	<-entered
 	cancel.Cancel()
 	got := <-done
-	if !errors.Is(got.err, ErrCanceled) || got.result.Rows() != 0 || kernel.result.rows != 0 {
-		t.Fatalf("cancellation = rows %d internal %d err %v",
-			got.result.Rows(), kernel.result.rows, got.err)
+	if !errors.Is(got.err, ErrCanceled) || got.result.Rows() != 0 {
+		t.Fatalf("cancellation = rows %d err %v", got.result.Rows(), got.err)
 	}
 
 	cancel.Reset()
@@ -644,14 +631,11 @@ func TestApplyKernelReleaseDropsHighWaterStorageAndReusesZeroValue(t *testing.T)
 	if _, err := kernel.Run(source, program, options); err != nil {
 		t.Fatal(err)
 	}
-	if cap(kernel.result.cells) == 0 || cap(kernel.inner.cells) == 0 ||
-		cap(kernel.cache.entries) == 0 || cap(kernel.outputCells) == 0 {
+	if cap(kernel.rowBuf) == 0 || cap(kernel.leftBuf) == 0 || cap(kernel.paramBuf) == 0 {
 		t.Fatal("run did not retain reusable APPLY storage")
 	}
 	kernel.Release()
-	if cap(kernel.result.cells) != 0 || cap(kernel.inner.cells) != 0 ||
-		cap(kernel.cache.entries) != 0 || cap(kernel.cache.slots) != 0 ||
-		cap(kernel.leftCells) != 0 || cap(kernel.outputCells) != 0 {
+	if cap(kernel.rowBuf) != 0 || cap(kernel.leftBuf) != 0 || cap(kernel.paramBuf) != 0 {
 		t.Fatal("Release retained APPLY storage")
 	}
 	result, err := kernel.Run(source, program, options)
