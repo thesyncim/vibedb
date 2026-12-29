@@ -25,7 +25,7 @@ func discardReceiptStage(root *os.Root) error {
 	if err := root.Remove(receiptStageName); err != nil {
 		return err
 	}
-	return syncReceiptRoot(root)
+	return syncRF3TemplateDirectory(root)
 }
 
 // Compare against the immutable published file while the normal writer
@@ -102,7 +102,7 @@ func (s *receiptStage) finish() (bool, error) {
 	if s.next == nil {
 		if s.prior != nil && s.matched == s.size {
 			// A prior rename may have succeeded before its directory sync.
-			return false, syncReceiptRoot(s.root)
+			return false, syncRF3TemplateDirectory(s.root)
 		}
 		// Empty first publication or a strict prefix of the old archive.
 		if err := s.start(); err != nil {

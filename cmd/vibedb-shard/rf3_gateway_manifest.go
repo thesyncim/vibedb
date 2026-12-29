@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibejson"
@@ -83,309 +84,95 @@ type rf3ManifestGateway struct {
 	InitialNodeDirectoryPath    string                   `json:"initial_node_directory"`
 }
 
-type rf3ManifestGatewayPeer struct {
-	Address string `json:"address"`
-	NodeID  string `json:"node_id"`
-}
+type rf3ManifestGatewayPeer = rf3spec.GatewayPeer
 
 func parseRF3ManifestGateway(node vibejson.Node) (*rf3ManifestGateway, error) {
 	fields, ok := node.ObjectIter()
 	if !ok {
 		return nil, errInvalidRF3Manifest
 	}
-	result := new(rf3ManifestGateway)
-	value, err := nextRF3Field(&fields, `"catalog_path"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogPath, err = rf3ManifestAbsolutePath(value, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"catalog_route_seed_path"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogRouteSeedPath, err = rf3ManifestAbsolutePath(value, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"catalog_bootstrap_if_missing"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogBootstrapIfMissing, ok = value.Bool(); !ok {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"catalog_relation"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogRelation, err = rf3ManifestPositiveUint64(value); err != nil || result.CatalogRelation > math.MaxUint16 {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"catalog_attempts"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogAttempts, err = rf3ManifestPositiveUint64(value); err != nil || result.CatalogAttempts > math.MaxInt {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"catalog_attempt_timeout_millis"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogAttemptTimeoutMillis, err = rf3ManifestPositiveUint64(value); err != nil || result.CatalogAttemptTimeoutMillis > uint64(math.MaxInt64/1_000_000) {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"catalog_session_lease_millis"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogSessionLeaseMillis, err = rf3ManifestPositiveUint64(value); err != nil || result.CatalogSessionLeaseMillis > uint64(math.MaxInt64/1_000_000) {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"catalog_session_journal"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogSessionJournal, err = rf3ManifestAbsolutePath(value, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"catalog_client_id"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogClientID, err = rf3ManifestHexString(value, 16, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"catalog_retry_home"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.CatalogRetryHome, err = rf3ManifestHexString(value, 8, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"durable_ack_key"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.DurableAckKeyPath, err = rf3ManifestAbsolutePath(value, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"listen"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.ListenAddress, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"pg_listen"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.PGListenAddress, err = rf3ManifestOptionalString(value, maxRF3ManifestStringBytes); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"pg_ddl_socket"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.PGDDLSocket, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"tls"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.TLS, err = parseRF3ManifestTLS(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"tls_handshake_timeout_millis"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.TLSHandshakeTimeoutMillis, err = rf3ManifestOptionalUint64(value); err != nil || result.TLSHandshakeTimeoutMillis > uint64(math.MaxInt64/1_000_000) {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"authorization_policy"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.AuthorizationPolicy, err = rf3ManifestAbsolutePath(value, false); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"shard_peers"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.ShardPeers, err = parseRF3ManifestGatewayPeers(value); err != nil {
-		return nil, err
-	}
-	unsigned := []struct {
-		name string
-		dest *uint64
-	}{
-		{`"max_connections"`, &result.MaxConnections},
-		{`"max_handshakes"`, &result.MaxHandshakes},
-		{`"max_shard_connections"`, &result.MaxShardConnections},
-		{`"max_shard_handshakes"`, &result.MaxShardHandshakes},
-		{`"max_native_read_concurrency"`, &result.MaxNativeReadConcurrency},
-	}
+	o := newRF3Obj(&fields)
+	r := new(rf3ManifestGateway)
+	const maxMillis = uint64(math.MaxInt64 / 1_000_000)
 	maxInt := uint64(^uint(0) >> 1)
-	for _, item := range unsigned {
-		value, err = nextRF3Field(&fields, item.name)
-		if err != nil {
-			return nil, err
-		}
-		if *item.dest, err = rf3ManifestOptionalUint64(value); err != nil || *item.dest > maxInt {
+
+	r.CatalogPath = o.absPath(`"catalog_path"`, false)
+	r.CatalogRouteSeedPath = o.absPath(`"catalog_route_seed_path"`, false)
+	r.CatalogBootstrapIfMissing = o.bool(`"catalog_bootstrap_if_missing"`)
+	r.CatalogRelation = o.u64(`"catalog_relation"`, 1, math.MaxUint16)
+	r.CatalogAttempts = o.u64(`"catalog_attempts"`, 1, math.MaxInt)
+	r.CatalogAttemptTimeoutMillis = o.u64(`"catalog_attempt_timeout_millis"`, 1, maxMillis)
+	r.CatalogSessionLeaseMillis = o.u64(`"catalog_session_lease_millis"`, 1, maxMillis)
+	r.CatalogSessionJournal = o.absPath(`"catalog_session_journal"`, false)
+	r.CatalogClientID = o.hexStr(`"catalog_client_id"`, 16, false)
+	r.CatalogRetryHome = o.hexStr(`"catalog_retry_home"`, 8, false)
+	r.DurableAckKeyPath = o.absPath(`"durable_ack_key"`, false)
+	r.ListenAddress = o.str(`"listen"`, maxRF3ManifestStringBytes)
+	r.PGListenAddress = o.optStr(`"pg_listen"`, maxRF3ManifestStringBytes)
+	r.PGDDLSocket = o.absPath(`"pg_ddl_socket"`, true)
+	if v := o.next(`"tls"`); o.err == nil {
+		r.TLS, o.err = parseRF3ManifestTLS(v)
+	}
+	r.TLSHandshakeTimeoutMillis = o.u64(`"tls_handshake_timeout_millis"`, 0, maxMillis)
+	r.AuthorizationPolicy = o.absPath(`"authorization_policy"`, false)
+	if v := o.next(`"shard_peers"`); o.err == nil {
+		r.ShardPeers, o.err = parseRF3ManifestGatewayPeers(v)
+	}
+	r.MaxConnections = o.u64(`"max_connections"`, 0, maxInt)
+	r.MaxHandshakes = o.u64(`"max_handshakes"`, 0, maxInt)
+	r.MaxShardConnections = o.u64(`"max_shard_connections"`, 0, maxInt)
+	r.MaxShardHandshakes = o.u64(`"max_shard_handshakes"`, 0, maxInt)
+	r.MaxNativeReadConcurrency = o.u64(`"max_native_read_concurrency"`, 0, maxInt)
+	r.MaxNativeReadBytes = o.u64(`"max_native_read_bytes"`, 0, math.MaxUint64)
+	r.MaxNativeScatterConcurrency = o.u64(`"max_native_scatter_concurrency"`, 0, maxInt)
+	if v := o.next(`"table_catalogs"`); o.err == nil {
+		r.TableCatalogs, o.err = parseRF3ManifestGatewayPaths(v, maxRF3ManifestGroups)
+	}
+	r.TableCatalogsPath = o.absPath(`"table_catalogs_path"`, true)
+	r.HotShardCapacityPath = o.absPath(`"hot_shard_capacity"`, true)
+	r.HotShardIntervalMillis = o.u64(`"hot_shard_interval_millis"`, 0, maxMillis)
+	r.ReplicaControlManifestPath = o.absPath(`"replica_control_manifest"`, true)
+	r.ControlParticipantOnly = o.bool(`"control_participant_only"`)
+	r.DDLOwnerAddress = o.optStr(`"ddl_owner_address"`, maxRF3ManifestStringBytes)
+	r.DDLOwnerNode = o.optStr(`"ddl_owner_node"`, 32)
+	r.BackupRepositoryPath = o.absPath(`"backup_repository"`, true)
+	r.BackupMaxBackups = o.u64(`"backup_max_backups"`, 0, maxInt)
+	r.BackupMaxArtifacts = o.u64(`"backup_max_artifacts"`, 0, maxInt)
+	r.BackupMaxArtifactBytes = o.u64(`"backup_max_artifact_bytes"`, 0, maxInt)
+	r.BackupMaxDiskBytes = o.u64(`"backup_max_disk_bytes"`, 0, maxInt)
+	r.ControllerIntervalMillis = o.u64(`"controller_interval_millis"`, 0, min(maxInt, maxMillis))
+	r.SchemaRolloutPlan = o.absPath(`"schema_rollout_plan"`, true)
+	r.SchemaRolloutOnce = o.bool(`"schema_rollout_once"`)
+	r.InitialNodeDirectoryPath = o.absPath(`"initial_node_directory"`, true)
+	if err := o.end(); err != nil {
+		return nil, err
+	}
+	if r.DDLOwnerAddress != "" || r.DDLOwnerNode != "" {
+		if !r.ControlParticipantOnly || r.PGListenAddress == "" ||
+			validateRF3Address(r.DDLOwnerAddress, false) != nil {
 			return nil, errInvalidRF3Manifest
 		}
-	}
-	value, err = nextRF3Field(&fields, `"max_native_read_bytes"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.MaxNativeReadBytes, err = rf3ManifestOptionalUint64(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"max_native_scatter_concurrency"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.MaxNativeScatterConcurrency, err = rf3ManifestOptionalUint64(value); err != nil || result.MaxNativeScatterConcurrency > maxInt {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"table_catalogs"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.TableCatalogs, err = parseRF3ManifestGatewayPaths(value, maxRF3ManifestGroups); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"table_catalogs_path"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.TableCatalogsPath, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"hot_shard_capacity"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.HotShardCapacityPath, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"hot_shard_interval_millis"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.HotShardIntervalMillis, err = rf3ManifestOptionalUint64(value); err != nil {
-		return nil, err
-	}
-	if result.HotShardIntervalMillis > uint64(math.MaxInt64/1_000_000) {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"replica_control_manifest"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.ReplicaControlManifestPath, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"control_participant_only"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.ControlParticipantOnly, ok = value.Bool(); !ok {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"ddl_owner_address"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.DDLOwnerAddress, err = rf3ManifestOptionalString(value, maxRF3ManifestStringBytes); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"ddl_owner_node"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.DDLOwnerNode, err = rf3ManifestOptionalString(value, 32); err != nil {
-		return nil, err
-	}
-	if result.DDLOwnerAddress != "" || result.DDLOwnerNode != "" {
-		if !result.ControlParticipantOnly || result.PGListenAddress == "" ||
-			validateRF3Address(result.DDLOwnerAddress, false) != nil {
+		if _, valid := rf3GatewayNodeID(r.DDLOwnerNode); !valid {
 			return nil, errInvalidRF3Manifest
 		}
-		if _, valid := rf3GatewayNodeID(result.DDLOwnerNode); !valid {
-			return nil, errInvalidRF3Manifest
-		}
-	} else if result.ControlParticipantOnly && result.PGListenAddress != "" {
+	} else if r.ControlParticipantOnly && r.PGListenAddress != "" {
 		return nil, errInvalidRF3Manifest
 	}
-	value, err = nextRF3Field(&fields, `"backup_repository"`)
-	if err != nil {
-		return nil, err
+	if !distinctStrings(r.CatalogPath, r.CatalogRouteSeedPath, r.CatalogSessionJournal, r.DurableAckKeyPath) {
+		return nil, errInvalidRF3Manifest
 	}
-	if result.BackupRepositoryPath, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	unsigned = []struct {
-		name string
-		dest *uint64
-	}{
-		{`"backup_max_backups"`, &result.BackupMaxBackups},
-		{`"backup_max_artifacts"`, &result.BackupMaxArtifacts},
-		{`"backup_max_artifact_bytes"`, &result.BackupMaxArtifactBytes},
-		{`"backup_max_disk_bytes"`, &result.BackupMaxDiskBytes},
-		{`"controller_interval_millis"`, &result.ControllerIntervalMillis},
-	}
-	for _, item := range unsigned {
-		value, err = nextRF3Field(&fields, item.name)
-		if err != nil {
-			return nil, err
-		}
-		if *item.dest, err = rf3ManifestOptionalUint64(value); err != nil || *item.dest > maxInt {
-			return nil, errInvalidRF3Manifest
+	return r, nil
+}
+
+func distinctStrings(values ...string) bool {
+	for i := range values {
+		for j := range i {
+			if values[i] == values[j] {
+				return false
+			}
 		}
 	}
-	if result.ControllerIntervalMillis > uint64(math.MaxInt64/1_000_000) {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"schema_rollout_plan"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.SchemaRolloutPlan, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	value, err = nextRF3Field(&fields, `"schema_rollout_once"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.SchemaRolloutOnce, ok = value.Bool(); !ok {
-		return nil, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"initial_node_directory"`)
-	if err != nil {
-		return nil, err
-	}
-	if result.InitialNodeDirectoryPath, err = rf3ManifestOptionalAbsolutePath(value); err != nil {
-		return nil, err
-	}
-	if _, _, extra := fields.Next(); extra {
-		return nil, errInvalidRF3Manifest
-	}
-	if result.CatalogPath == result.CatalogRouteSeedPath ||
-		result.CatalogPath == result.CatalogSessionJournal ||
-		result.CatalogPath == result.DurableAckKeyPath ||
-		result.CatalogRouteSeedPath == result.CatalogSessionJournal ||
-		result.CatalogRouteSeedPath == result.DurableAckKeyPath ||
-		result.CatalogSessionJournal == result.DurableAckKeyPath {
-		return nil, errInvalidRF3Manifest
-	}
-	return result, nil
+	return true
 }
 
 func parseRF3ManifestGatewayPeers(node vibejson.Node) ([]rf3ManifestGatewayPeer, error) {
@@ -395,46 +182,23 @@ func parseRF3ManifestGatewayPeers(node vibejson.Node) ([]rf3ManifestGatewayPeer,
 	}
 	iter, _ := node.ArrayIter()
 	result := make([]rf3ManifestGatewayPeer, 0, count)
-	var nodes bytemap.Set
+	var nodes, addresses bytemap.Set
 	nodes.Reserve(count)
-	var addresses bytemap.Set
 	addresses.Reserve(count)
 	for range count {
 		value, present := iter.Next()
-		if !present {
+		fields, objOK := value.ObjectIter()
+		if !present || !objOK {
 			return nil, errInvalidRF3Manifest
 		}
-		fields, ok := value.ObjectIter()
-		if !ok {
+		o := newRF3Obj(&fields)
+		address := o.str(`"address"`, maxRF3ManifestStringBytes)
+		nodeID := o.nodeID(`"node_id"`)
+		if err := o.end(); err != nil || validateRF3Address(address, false) != nil {
 			return nil, errInvalidRF3Manifest
-		}
-		addressNode, err := nextRF3Field(&fields, `"address"`)
-		if err != nil {
-			return nil, err
-		}
-		address, err := rf3ManifestString(addressNode, maxRF3ManifestStringBytes)
-		if err != nil {
-			return nil, err
-		}
-		if validateRF3Address(address, false) != nil {
-			return nil, errInvalidRF3Manifest
-		}
-		nodeNode, err := nextRF3Field(&fields, `"node_id"`)
-		if err != nil {
-			return nil, err
-		}
-		nodeID, err := rf3ManifestNodeID(nodeNode)
-		if err != nil {
-			return nil, err
 		}
 		nodeText := hex.EncodeToString(nodeID[:])
-		if !nodes.AddString(nodeText) {
-			return nil, errInvalidRF3Manifest
-		}
-		if !addresses.AddString(address) {
-			return nil, errInvalidRF3Manifest
-		}
-		if _, _, extra := fields.Next(); extra {
+		if !nodes.AddString(nodeText) || !addresses.AddString(address) {
 			return nil, errInvalidRF3Manifest
 		}
 		result = append(result, rf3ManifestGatewayPeer{Address: address, NodeID: nodeText})
@@ -470,50 +234,30 @@ func parseRF3ManifestGatewayPaths(node vibejson.Node, maximum int) ([]string, er
 }
 
 func rf3ManifestAbsolutePath(node vibejson.Node, optional bool) (string, error) {
-	value, err := rf3ManifestString(node, maxRF3ManifestStringBytes)
-	if err != nil {
-		if optional {
-			if raw, ok := node.StringBytes(); ok && len(raw) == 0 {
-				return "", nil
-			}
-		}
-		return "", errInvalidRF3Manifest
-	}
-	if !filepath.IsAbs(value) || filepath.Clean(value) != value || value == string(filepath.Separator) {
-		return "", errInvalidRF3Manifest
-	}
-	return value, nil
-}
-
-func rf3ManifestOptionalAbsolutePath(node vibejson.Node) (string, error) {
 	raw, ok := node.StringBytes()
-	if !ok || len(raw) == 0 {
-		if ok && len(raw) == 0 {
+	if !ok {
+		return "", errInvalidRF3Manifest
+	}
+	if len(raw) == 0 {
+		if optional {
 			return "", nil
 		}
 		return "", errInvalidRF3Manifest
 	}
-	return rf3ManifestAbsolutePath(node, false)
-}
-
-func rf3ManifestOptionalUint64(node vibejson.Node) (uint64, error) {
-	value, ok := node.Uint64()
-	if !ok {
-		return 0, errInvalidRF3Manifest
+	value, err := rf3ManifestString(node, maxRF3ManifestStringBytes)
+	if err != nil || !filepath.IsAbs(value) || filepath.Clean(value) != value || value == string(filepath.Separator) {
+		return "", errInvalidRF3Manifest
 	}
 	return value, nil
 }
 
 func rf3ManifestHexString(node vibejson.Node, bytesCount int, allowZero bool) (string, error) {
 	value, err := rf3ManifestString(node, bytesCount*2)
-	if err != nil || len(value) != bytesCount*2 {
+	if err != nil || len(value) != bytesCount*2 || strings.ToLower(value) != value {
 		return "", errInvalidRF3Manifest
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || (!allowZero && bytes.Equal(decoded, make([]byte, bytesCount))) {
-		return "", errInvalidRF3Manifest
-	}
-	if strings.ToLower(value) != value {
 		return "", errInvalidRF3Manifest
 	}
 	return value, nil

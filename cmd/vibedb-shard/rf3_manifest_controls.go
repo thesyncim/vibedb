@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"math"
-	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/replicaaction"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
@@ -16,100 +15,54 @@ func parseRF3ManifestSplitControl(node vibejson.Node, grouped bool) (rf3Manifest
 	if !ok {
 		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestSplitControl
-	value, err := nextRF3Field(&fields, `"journal_path"`)
-	if err != nil {
-		return result, err
+	o := newRF3Obj(&fields)
+	r := rf3ManifestSplitControl{
+		JournalPath:  o.absPath(`"journal_path"`, false),
+		MaxRecords:   o.posInt(`"max_records"`),
+		MaxFileBytes: o.posI64(`"max_file_bytes"`),
 	}
-	if result.JournalPath, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil ||
-		!filepath.IsAbs(result.JournalPath) || filepath.Clean(result.JournalPath) != result.JournalPath {
-		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
-	}
-	value, err = nextRF3Field(&fields, `"max_records"`)
-	if err != nil {
-		return result, err
-	}
-	if result.MaxRecords, err = rf3ManifestPositiveInt(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"max_file_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.MaxFileBytes, err = rf3ManifestPositiveInt64(value); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"grants"`)
-	if err != nil {
-		return result, err
+	value := o.next(`"grants"`)
+	if o.err != nil {
+		return r, o.err
 	}
 	count, ok := value.ArrayLen()
 	if !ok || count == 0 || count > protocol.AbsoluteMaxGrants {
 		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
 	}
 	grants, _ := value.ArrayIter()
-	result.Grants = make([]protocol.ActionGrant, 0, count)
+	r.Grants = make([]protocol.ActionGrant, 0, count)
 	for range count {
 		grantNode, present := grants.Next()
-		if !present {
-			return rf3ManifestSplitControl{}, errInvalidRF3Manifest
-		}
 		grantFields, object := grantNode.ObjectIter()
-		if !object {
+		if !present || !object {
 			return rf3ManifestSplitControl{}, errInvalidRF3Manifest
 		}
-		nodeValue, fieldErr := nextRF3Field(&grantFields, `"node_id"`)
-		if fieldErr != nil {
-			return rf3ManifestSplitControl{}, fieldErr
+		go_ := newRF3Obj(&grantFields)
+		nodeID := go_.nodeID(`"node_id"`)
+		actions := go_.u64(`"actions"`, 1, math.MaxUint16)
+		if err := go_.end(); err != nil {
+			return rf3ManifestSplitControl{}, err
 		}
-		nodeID, fieldErr := rf3ManifestNodeID(nodeValue)
-		if fieldErr != nil {
-			return rf3ManifestSplitControl{}, fieldErr
-		}
-		actionsValue, fieldErr := nextRF3Field(&grantFields, `"actions"`)
-		if fieldErr != nil {
-			return rf3ManifestSplitControl{}, fieldErr
-		}
-		actions, fieldErr := rf3ManifestPositiveUint64(actionsValue)
-		if fieldErr != nil || actions > math.MaxUint16 {
-			return rf3ManifestSplitControl{}, errInvalidRF3Manifest
-		}
-		if _, _, extra := grantFields.Next(); extra {
-			return rf3ManifestSplitControl{}, errInvalidRF3Manifest
-		}
-		result.Grants = append(result.Grants, protocol.ActionGrant{Node: nodeID, Actions: uint16(actions)})
+		r.Grants = append(r.Grants, protocol.ActionGrant{Node: nodeID, Actions: uint16(actions)})
 	}
 	if _, extra := grants.Next(); extra {
 		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
 	}
 	if grouped {
-		value, err = nextRF3Field(&fields, `"max_operations"`)
-		if err != nil {
-			return result, err
-		}
-		if result.MaxOperations, err = rf3ManifestPositiveInt(value); err != nil || result.MaxOperations > maxRF3SplitChildOperations {
-			return result, errInvalidRF3Manifest
-		}
-	} else {
-		value, err = nextRF3Field(&fields, `"child_registry"`)
-		if err != nil {
-			return result, err
-		}
-		if result.ChildRegistry, err = parseRF3ManifestSplitChildRegistry(value); err != nil {
-			return result, err
-		}
+		r.MaxOperations = int(o.u64(`"max_operations"`, 1, maxRF3SplitChildOperations))
+	} else if v := o.next(`"child_registry"`); o.err == nil {
+		r.ChildRegistry, o.err = parseRF3ManifestSplitChildRegistry(v)
 	}
-	if _, _, extra := fields.Next(); extra {
+	if err := o.end(); err != nil {
+		return r, err
+	}
+	if r.MaxRecords > 1<<20 || r.MaxFileBytes > 1<<40 || r.MaxFileBytes < int64(protocol.MaxPayloadBytes) {
 		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
 	}
-	if result.MaxRecords > 1<<20 || result.MaxFileBytes > 1<<40 ||
-		result.MaxFileBytes < int64(protocol.MaxPayloadBytes) {
-		return rf3ManifestSplitControl{}, errInvalidRF3Manifest
-	}
-	if _, err = protocol.NewAuthorizer(result.Grants); err != nil {
+	if _, err := protocol.NewAuthorizer(r.Grants); err != nil {
 		return rf3ManifestSplitControl{}, errors.Join(errInvalidRF3Manifest, err)
 	}
-	return result, nil
+	return r, nil
 }
 
 func parseRF3ManifestReplicaControl(node vibejson.Node) (rf3ManifestReplicaControl, error) {
@@ -117,111 +70,28 @@ func parseRF3ManifestReplicaControl(node vibejson.Node) (rf3ManifestReplicaContr
 	if !ok {
 		return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestReplicaControl
-	stringsOut := []*string{
-		&result.ActionJournalPath, &result.SourceDataRoot,
-		&result.SourceJournalPath, &result.SourceRepositoryPath,
+	o := newRF3Obj(&fields)
+	r := rf3ManifestReplicaControl{
+		ActionJournalPath:      o.absPath(`"action_journal_path"`, false),
+		MaxActionRecords:       int(o.u64(`"max_action_records"`, 1, replicaaction.AbsoluteMaxReplicaActionRecords)),
+		SourceDataRoot:         o.absPath(`"source_data_root"`, false),
+		SourceJournalPath:      o.absPath(`"source_journal_path"`, false),
+		MaxSourceRecords:       int(o.u64(`"max_source_records"`, 1, snapshottransfer.AbsoluteMaxSourceRecords)),
+		SourceRepositoryPath:   o.absPath(`"source_repository_path"`, false),
+		MaxSourceArtifacts:     int(o.u64(`"max_source_artifacts"`, 1, 4096)),
+		MaxSourceConcurrent:    int(o.u64(`"max_source_concurrent"`, 1, snapshottransfer.AbsoluteMaxSourceConcurrency)),
+		MaxSourceArtifactBytes: o.posU64(`"max_source_artifact_bytes"`),
+		MaxSourceDiskBytes:     o.posU64(`"max_source_disk_bytes"`),
+		SourceChunkBytes:       uint32(o.u64(`"source_chunk_bytes"`, snapshottransfer.MinChunkBytes, snapshottransfer.AbsoluteMaxChunkBytes)),
 	}
-	stringNames := [...]string{
-		`"action_journal_path"`, `"source_data_root"`,
-		`"source_journal_path"`, `"source_repository_path"`,
+	if v := o.next(`"migration_budget"`); o.err == nil {
+		r.Migration, o.err = parseRF3ManifestMigrationBudget(v)
 	}
-	value, err := nextRF3Field(&fields, stringNames[0])
-	if err != nil {
-		return result, err
-	}
-	if *stringsOut[0], err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return result, err
-	}
-	value, err = nextRF3Field(&fields, `"max_action_records"`)
-	if err != nil {
-		return result, err
-	}
-	if result.MaxActionRecords, err = rf3ManifestPositiveInt(value); err != nil ||
-		result.MaxActionRecords > replicaaction.AbsoluteMaxReplicaActionRecords {
+	if err := o.end(); err != nil || r.MaxSourceDiskBytes < r.MaxSourceArtifactBytes ||
+		!distinctStrings(r.ActionJournalPath, r.SourceDataRoot, r.SourceJournalPath, r.SourceRepositoryPath) {
 		return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
 	}
-	for index := 1; index < len(stringsOut); index++ {
-		value, err = nextRF3Field(&fields, stringNames[index])
-		if err != nil {
-			return result, err
-		}
-		if *stringsOut[index], err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-			return result, err
-		}
-		if index == 2 {
-			value, err = nextRF3Field(&fields, `"max_source_records"`)
-			if err != nil {
-				return result, err
-			}
-			if result.MaxSourceRecords, err = rf3ManifestPositiveInt(value); err != nil ||
-				result.MaxSourceRecords > snapshottransfer.AbsoluteMaxSourceRecords {
-				return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
-			}
-		}
-	}
-	positiveInts := []*int{&result.MaxSourceArtifacts, &result.MaxSourceConcurrent}
-	positiveIntNames := [...]string{`"max_source_artifacts"`, `"max_source_concurrent"`}
-	for index := range positiveInts {
-		value, err = nextRF3Field(&fields, positiveIntNames[index])
-		if err != nil {
-			return result, err
-		}
-		if *positiveInts[index], err = rf3ManifestPositiveInt(value); err != nil {
-			return result, err
-		}
-	}
-	uint64Out := []*uint64{&result.MaxSourceArtifactBytes, &result.MaxSourceDiskBytes}
-	uint64Names := [...]string{`"max_source_artifact_bytes"`, `"max_source_disk_bytes"`}
-	for index := range uint64Out {
-		value, err = nextRF3Field(&fields, uint64Names[index])
-		if err != nil {
-			return result, err
-		}
-		if *uint64Out[index], err = rf3ManifestPositiveUint64(value); err != nil {
-			return result, err
-		}
-	}
-	value, err = nextRF3Field(&fields, `"source_chunk_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	chunk, err := rf3ManifestPositiveUint64(value)
-	if err != nil || chunk > math.MaxUint32 {
-		return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
-	}
-	result.SourceChunkBytes = uint32(chunk)
-	value, err = nextRF3Field(&fields, `"migration_budget"`)
-	if err != nil {
-		return result, err
-	}
-	if result.Migration, err = parseRF3ManifestMigrationBudget(value); err != nil {
-		return rf3ManifestReplicaControl{}, err
-	}
-	if _, _, extra := fields.Next(); extra ||
-		result.MaxSourceArtifacts > 4096 ||
-		result.MaxSourceConcurrent > snapshottransfer.AbsoluteMaxSourceConcurrency ||
-		result.SourceChunkBytes < snapshottransfer.MinChunkBytes ||
-		result.SourceChunkBytes > snapshottransfer.AbsoluteMaxChunkBytes ||
-		result.MaxSourceArtifactBytes == 0 ||
-		result.MaxSourceDiskBytes < result.MaxSourceArtifactBytes {
-		return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
-	}
-	paths := [...]string{
-		result.ActionJournalPath, result.SourceDataRoot,
-		result.SourceJournalPath, result.SourceRepositoryPath,
-	}
-	for index, path := range paths {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-			return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
-		}
-		for prior := 0; prior < index; prior++ {
-			if path == paths[prior] {
-				return rf3ManifestReplicaControl{}, errInvalidRF3Manifest
-			}
-		}
-	}
-	return result, nil
+	return r, nil
 }
 
 func parseRF3ManifestMigrationBudget(node vibejson.Node) (rf3ManifestMigrationBudget, error) {
@@ -229,32 +99,23 @@ func parseRF3ManifestMigrationBudget(node vibejson.Node) (rf3ManifestMigrationBu
 	if !ok {
 		return rf3ManifestMigrationBudget{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestMigrationBudget
-	value, err := nextRF3Field(&fields, `"max_active"`)
-	if err != nil {
-		return result, err
-	}
-	if result.MaxActive, err = rf3ManifestPositiveInt(value); err != nil {
-		return result, err
-	}
-	limits := []*rf3ManifestRateLimit{
-		&result.CPU, &result.DiskRead, &result.DiskWrite,
-		&result.NetworkSend, &result.NetworkReceive,
-	}
-	names := [...]string{`"cpu"`, `"disk_read"`, `"disk_write"`, `"network_send"`, `"network_receive"`}
-	for index := range limits {
-		value, err = nextRF3Field(&fields, names[index])
-		if err != nil {
-			return result, err
-		}
-		if *limits[index], err = parseRF3ManifestRateLimit(value); err != nil {
-			return rf3ManifestMigrationBudget{}, err
+	o := newRF3Obj(&fields)
+	r := rf3ManifestMigrationBudget{MaxActive: o.posInt(`"max_active"`)}
+	for _, item := range [...]struct {
+		name string
+		dst  *rf3ManifestRateLimit
+	}{
+		{`"cpu"`, &r.CPU}, {`"disk_read"`, &r.DiskRead}, {`"disk_write"`, &r.DiskWrite},
+		{`"network_send"`, &r.NetworkSend}, {`"network_receive"`, &r.NetworkReceive},
+	} {
+		if v := o.next(item.name); o.err == nil {
+			*item.dst, o.err = parseRF3ManifestRateLimit(v)
 		}
 	}
-	if _, _, extra := fields.Next(); extra || result.config().Validate() != nil {
+	if err := o.end(); err != nil || r.config().Validate() != nil {
 		return rf3ManifestMigrationBudget{}, errInvalidRF3Manifest
 	}
-	return result, nil
+	return r, nil
 }
 
 func parseRF3ManifestRateLimit(node vibejson.Node) (rf3ManifestRateLimit, error) {
@@ -262,23 +123,13 @@ func parseRF3ManifestRateLimit(node vibejson.Node) (rf3ManifestRateLimit, error)
 	if !ok {
 		return rf3ManifestRateLimit{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestRateLimit
-	value, err := nextRF3Field(&fields, `"bytes_per_second"`)
-	if err != nil {
-		return result, err
+	o := newRF3Obj(&fields)
+	r := rf3ManifestRateLimit{
+		BytesPerSecond: o.posU64(`"bytes_per_second"`),
+		BurstBytes:     o.posU64(`"burst_bytes"`),
 	}
-	if result.BytesPerSecond, err = rf3ManifestPositiveUint64(value); err != nil {
-		return result, err
+	if err := o.end(); err != nil {
+		return rf3ManifestRateLimit{}, err
 	}
-	value, err = nextRF3Field(&fields, `"burst_bytes"`)
-	if err != nil {
-		return result, err
-	}
-	if result.BurstBytes, err = rf3ManifestPositiveUint64(value); err != nil {
-		return result, err
-	}
-	if _, _, extra := fields.Next(); extra {
-		return rf3ManifestRateLimit{}, errInvalidRF3Manifest
-	}
-	return result, nil
+	return r, nil
 }

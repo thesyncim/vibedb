@@ -394,60 +394,45 @@ func runClusterPolicyShow(args []string) int {
 	return 0
 }
 
-func runClusterPolicyGrant(args []string) int {
-	flags := flag.NewFlagSet("cluster policy grant", flag.ContinueOnError)
-	var (
-		policyPath string
-		nodeIDHex  string
-		capsList   scaleInitStringList
-	)
-	flags.StringVar(&policyPath, "policy", "", "path to authorization-policy.vibejson")
-	flags.StringVar(&nodeIDHex, "node-id", "", "64-hex node_id principal")
-	flags.Var(&capsList, "capabilities", "comma-separated capability names to grant")
-	if !parseCommandFlags(os.Stderr, flags, "cluster policy grant", args) {
-		return 2
-	}
-	if policyPath == "" || nodeIDHex == "" || len(capsList) == 0 {
-		return usageError(os.Stderr, "cluster policy grant", "--policy, --node-id and --capabilities are required")
-	}
-	node, err := parseScaleNodeID(nodeIDHex)
-	if err != nil {
-		return usageError(os.Stderr, "cluster policy grant", "--node-id: %v", err)
-	}
-	gen, err := mutatePolicyPrincipal(policyPath, node, capsList, nil, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster policy grant: %v\n", err)
-		return 1
-	}
-	fmt.Fprintf(os.Stdout, "generation=%d node_id=%s\n", gen, hex.EncodeToString(node[:]))
-	return 0
-}
+func runClusterPolicyGrant(args []string) int  { return runClusterPolicyMutate(args, true) }
+func runClusterPolicyRevoke(args []string) int { return runClusterPolicyMutate(args, false) }
 
-func runClusterPolicyRevoke(args []string) int {
-	flags := flag.NewFlagSet("cluster policy revoke", flag.ContinueOnError)
+func runClusterPolicyMutate(args []string, grant bool) int {
+	cmd, capsDesc, reqDesc := "cluster policy revoke", "comma-separated capability names to revoke", "--policy, --node-id and one of --capabilities or --all are required"
+	if grant {
+		cmd, capsDesc, reqDesc = "cluster policy grant", "comma-separated capability names to grant", "--policy, --node-id and --capabilities are required"
+	}
+	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	var (
-		policyPath string
-		nodeIDHex  string
-		capsList   scaleInitStringList
-		revokeAll  bool
+		policyPath, nodeIDHex string
+		capsList              scaleInitStringList
+		revokeAll             bool
 	)
 	flags.StringVar(&policyPath, "policy", "", "path to authorization-policy.vibejson")
 	flags.StringVar(&nodeIDHex, "node-id", "", "64-hex node_id principal")
-	flags.Var(&capsList, "capabilities", "comma-separated capability names to revoke")
-	flags.BoolVar(&revokeAll, "all", false, "remove the principal entirely from the policy")
-	if !parseCommandFlags(os.Stderr, flags, "cluster policy revoke", args) {
+	flags.Var(&capsList, "capabilities", capsDesc)
+	if !grant {
+		flags.BoolVar(&revokeAll, "all", false, "remove the principal entirely from the policy")
+	}
+	if !parseCommandFlags(os.Stderr, flags, cmd, args) {
 		return 2
 	}
-	if policyPath == "" || nodeIDHex == "" || !revokeAll && len(capsList) == 0 {
-		return usageError(os.Stderr, "cluster policy revoke", "--policy, --node-id and one of --capabilities or --all are required")
+	if policyPath == "" || nodeIDHex == "" || (grant && len(capsList) == 0) || (!grant && !revokeAll && len(capsList) == 0) {
+		return usageError(os.Stderr, cmd, "%s", reqDesc)
 	}
 	node, err := parseScaleNodeID(nodeIDHex)
 	if err != nil {
-		return usageError(os.Stderr, "cluster policy revoke", "--node-id: %v", err)
+		return usageError(os.Stderr, cmd, "--node-id: %v", err)
 	}
-	gen, err := mutatePolicyPrincipal(policyPath, node, nil, capsList, revokeAll)
+	var add, remove []string
+	if grant {
+		add = capsList
+	} else {
+		remove = capsList
+	}
+	gen, err := mutatePolicyPrincipal(policyPath, node, add, remove, revokeAll)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster policy revoke: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", cmd, err)
 		return 1
 	}
 	fmt.Fprintf(os.Stdout, "generation=%d node_id=%s\n", gen, hex.EncodeToString(node[:]))

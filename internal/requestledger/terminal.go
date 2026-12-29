@@ -127,22 +127,10 @@ func AppendTerminal(dst []byte, record TerminalRecord) ([]byte, error) {
 	var out []byte
 	dst, out = growZeroed(dst, terminalHeaderBytes, terminalHeaderBytes+len(record.Result)+checksumBytes)
 	copy(out[:4], terminalMagic[:])
-	out[8] = byte(record.Outcome)
-	if record.AffectedRowsValid {
-		out[9] = 1
-	}
-	binary.LittleEndian.PutUint32(out[12:16], record.TerminalTransitionTag)
-	binary.LittleEndian.PutUint64(out[16:24], record.Revision)
-	binary.LittleEndian.PutUint64(out[24:32], record.FinalWaveCount)
-	binary.LittleEndian.PutUint64(out[32:40], uint64(record.AffectedRows))
-	binary.LittleEndian.PutUint64(out[40:48], uint64(len(record.Result)))
-	binary.LittleEndian.PutUint64(out[48:56], record.CatalogGeneration)
-	putDigest(out[64:96], record.KeyDigest)
-	putDigest(out[96:128], record.RequestDigest)
-	putDigest(out[128:160], record.PlanRoot)
-	putDigest(out[160:192], record.TerminalContractDigest)
-	putDigest(out[192:224], record.ResultDigest)
-	putDigest(out[224:256], record.TerminalStateDigest)
+	encodeTerminalCommon(out, record.Outcome, record.AffectedRowsValid, record.TerminalTransitionTag,
+		record.Revision, record.FinalWaveCount, record.AffectedRows, len(record.Result), record.CatalogGeneration,
+		record.KeyDigest, record.RequestDigest, record.PlanRoot, record.TerminalContractDigest,
+		record.ResultDigest, record.TerminalStateDigest)
 	putDigest(out[256:288], record.TerminalSummaryDigest)
 	copy(out[288:304], record.PinID[:])
 	putDigest(out[304:336], record.PinDigest)
@@ -158,16 +146,60 @@ func AppendTerminal(dst []byte, record TerminalRecord) ([]byte, error) {
 	return dst, nil
 }
 
-func OpenTerminal(raw []byte) (TerminalRecord, error) {
-	if len(raw) < terminalHeaderBytes+checksumBytes || len(raw) > MaxLifecyclePayloadBytes ||
-		!magicOK(raw, terminalMagic) || !zeroBytes(raw[4:8]) || raw[9] > 1 ||
-		!zeroBytes(raw[10:12]) || !zeroBytes(raw[56:64]) ||
-		!checksumOK(raw) {
-		return TerminalRecord{}, ErrCorrupt
+func encodeTerminalCommon(
+	out []byte, outcome Outcome, affectedRowsValid bool, transitionTag uint32,
+	revision, finalWaveCount uint64, affectedRows int64, resultLen int, catalogGeneration uint64,
+	keyDigest, requestDigest, planRoot, contractDigest, resultDigest, stateDigest Digest,
+) {
+	out[8] = byte(outcome)
+	if affectedRowsValid {
+		out[9] = 1
 	}
-	resultBytes := binary.LittleEndian.Uint64(raw[40:48])
-	want, ok := exactLength(terminalHeaderBytes+checksumBytes, resultBytes)
-	if !ok || want != len(raw) {
+	binary.LittleEndian.PutUint32(out[12:16], transitionTag)
+	binary.LittleEndian.PutUint64(out[16:24], revision)
+	binary.LittleEndian.PutUint64(out[24:32], finalWaveCount)
+	binary.LittleEndian.PutUint64(out[32:40], uint64(affectedRows))
+	binary.LittleEndian.PutUint64(out[40:48], uint64(resultLen))
+	binary.LittleEndian.PutUint64(out[48:56], catalogGeneration)
+	putDigest(out[64:96], keyDigest)
+	putDigest(out[96:128], requestDigest)
+	putDigest(out[128:160], planRoot)
+	putDigest(out[160:192], contractDigest)
+	putDigest(out[192:224], resultDigest)
+	putDigest(out[224:256], stateDigest)
+}
+
+func openTerminalFrame(raw []byte, headerBytes, maxBytes int, magic [4]byte) bool {
+	if len(raw) < headerBytes+checksumBytes || len(raw) > maxBytes ||
+		!magicOK(raw, magic) || !zeroBytes(raw[4:8]) || raw[9] > 1 ||
+		!zeroBytes(raw[10:12]) || !zeroBytes(raw[56:64]) || !checksumOK(raw) {
+		return false
+	}
+	want, ok := exactLength(headerBytes+checksumBytes, binary.LittleEndian.Uint64(raw[40:48]))
+	return ok && want == len(raw)
+}
+
+func validTerminalCommon(
+	keyDigest, requestDigest, planRoot, contractDigest, stateDigest, retirementDigest, finalContDigest,
+	pinDigest, routeSchemaDigest, ackTokenDigest Digest, ackToken AckToken,
+	catalogGen, revision, finalWaveCount uint64, pinID PinID, transitionTag uint32,
+	outcome Outcome, affectedRows int64, affectedRowsValid bool, result []byte, resultDigest Digest,
+) bool {
+	return nonzeroDigest(keyDigest) && nonzeroDigest(requestDigest) && nonzeroDigest(planRoot) &&
+		nonzeroDigest(contractDigest) && nonzeroDigest(stateDigest) &&
+		nonzeroDigest(retirementDigest) && nonzeroDigest(finalContDigest) &&
+		catalogGen != 0 && pinID != (PinID{}) &&
+		ackToken != (AckToken{}) && ackTokenDigest == AckTokenDigest(ackToken) &&
+		nonzeroDigest(pinDigest) && nonzeroDigest(routeSchemaDigest) &&
+		revision != 0 && finalWaveCount != 0 && transitionTag != 0 &&
+		outcome.Valid() && affectedRows >= 0 &&
+		(outcome == OutcomeCommitted) == affectedRowsValid &&
+		(outcome != OutcomeAborted || affectedRows == 0) &&
+		len(result) <= MaxTerminalResultBytes && resultDigest == ResultDigest(result)
+}
+
+func OpenTerminal(raw []byte) (TerminalRecord, error) {
+	if !openTerminalFrame(raw, terminalHeaderBytes, MaxLifecyclePayloadBytes, terminalMagic) {
 		return TerminalRecord{}, ErrCorrupt
 	}
 	record := TerminalRecord{
@@ -195,21 +227,15 @@ func OpenTerminal(raw []byte) (TerminalRecord, error) {
 }
 
 func validateTerminal(record TerminalRecord) error {
-	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) || !nonzeroDigest(record.PlanRoot) ||
-		!nonzeroDigest(record.TerminalContractDigest) || !nonzeroDigest(record.TerminalStateDigest) ||
-		!nonzeroDigest(record.TerminalSummaryDigest) || !nonzeroDigest(record.RetirementWitnessDigest) ||
-		!nonzeroDigest(record.FinalContinuationDigest) || record.CatalogGeneration == 0 || record.PinID == (PinID{}) ||
+	if !validTerminalCommon(record.KeyDigest, record.RequestDigest, record.PlanRoot,
+		record.TerminalContractDigest, record.TerminalStateDigest, record.RetirementWitnessDigest,
+		record.FinalContinuationDigest, record.PinDigest, record.RouteSchemaCertificateDigest,
+		record.AckTokenDigest, record.AckToken, record.CatalogGeneration, record.Revision,
+		record.FinalWaveCount, record.PinID, record.TerminalTransitionTag, record.Outcome,
+		record.AffectedRows, record.AffectedRowsValid, record.Result, record.ResultDigest) ||
 		!nonzeroDigest(record.PreparedTerminalDigest) ||
 		!nonzeroDigest(record.SchemaPinReleaseCertificateDigest) ||
-		!nonzeroDigest(record.AckTokenDigest) || record.AckToken == (AckToken{}) ||
-		!nonzeroDigest(record.PinDigest) || !nonzeroDigest(record.RouteSchemaCertificateDigest) ||
-		record.Revision == 0 || record.FinalWaveCount == 0 || record.TerminalTransitionTag == 0 ||
-		!record.Outcome.Valid() || record.AffectedRows < 0 ||
-		(record.Outcome == OutcomeCommitted) != record.AffectedRowsValid ||
-		record.Outcome == OutcomeAborted && record.AffectedRows != 0 ||
-		len(record.Result) > MaxTerminalResultBytes || record.ResultDigest != ResultDigest(record.Result) ||
-		record.TerminalSummaryDigest != terminalSummaryDigest(record) ||
-		record.AckTokenDigest != AckTokenDigest(record.AckToken) {
+		record.TerminalSummaryDigest != terminalSummaryDigest(record) {
 		return ErrCorrupt
 	}
 	return nil

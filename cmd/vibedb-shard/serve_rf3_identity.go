@@ -173,25 +173,14 @@ func readRF3BoundedFile(path string, maximum int) ([]byte, error) {
 }
 
 func validateRF3Addresses(manifest rf3Manifest) error {
-	if manifest.Listeners.Peer == manifest.Listeners.Native ||
-		manifest.Listeners.Peer == manifest.Listeners.Snapshot ||
-		manifest.Listeners.Peer == manifest.Listeners.Control ||
-		manifest.Listeners.Native == manifest.Listeners.Snapshot ||
-		manifest.Listeners.Native == manifest.Listeners.Control ||
-		manifest.Listeners.Snapshot == manifest.Listeners.Control {
+	l := manifest.Listeners
+	if !distinctStrings(l.Peer, l.Native, l.Snapshot, l.Control) {
 		return fmt.Errorf("%w: peer, native, snapshot, and control listeners must differ", errRF3Serving)
 	}
-	if err := validateRF3Address(manifest.Listeners.Peer, true); err != nil {
-		return err
-	}
-	if err := validateRF3Address(manifest.Listeners.Native, true); err != nil {
-		return err
-	}
-	if err := validateRF3Address(manifest.Listeners.Snapshot, true); err != nil {
-		return err
-	}
-	if err := validateRF3Address(manifest.Listeners.Control, true); err != nil {
-		return err
+	for _, addr := range [...]string{l.Peer, l.Native, l.Snapshot, l.Control} {
+		if err := validateRF3Address(addr, true); err != nil {
+			return err
+		}
 	}
 	for _, bundle := range manifest.groupBundles() {
 		for _, member := range bundle.Members[:bundle.MemberCount] {

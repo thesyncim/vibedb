@@ -237,20 +237,28 @@ func (l *Ledger) isCoveredByHighwater(key RequestKey) (bool, error) {
 // LookupInto checks keyDigest at nowUnixNano and copies any cached result bytes
 // into dst[:0], enabling zero-allocation hot duplicate checks when dst has
 // sufficient capacity.
-func (l *Ledger) LookupInto(dst []byte, keyDigest Digest, nowUnixNano int64) (EntrySnapshot, []byte, bool) {
+func (l *Ledger) lockLiveEntry(keyDigest Digest, nowUnixNano int64) (*ledgerShard, *ledgerEntry) {
 	if !nonzeroDigest(keyDigest) {
-		return EntrySnapshot{}, dst[:0], false
+		return nil, nil
 	}
 	shard := &l.shards[ledgerShardIndex(keyDigest)]
 	shard.mu.Lock()
 	entry := shard.find(keyDigest)
 	if entry == nil {
 		shard.mu.Unlock()
-		return EntrySnapshot{}, dst[:0], false
+		return nil, nil
 	}
 	if entry.expired(nowUnixNano) {
 		l.deleteEntryLocked(shard, entry, true)
 		shard.mu.Unlock()
+		return nil, nil
+	}
+	return shard, entry
+}
+
+func (l *Ledger) LookupInto(dst []byte, keyDigest Digest, nowUnixNano int64) (EntrySnapshot, []byte, bool) {
+	shard, entry := l.lockLiveEntry(keyDigest, nowUnixNano)
+	if entry == nil {
 		return EntrySnapshot{}, dst[:0], false
 	}
 	snap := entry.snapshot()
@@ -266,19 +274,8 @@ func (l *Ledger) LookupInto(dst []byte, keyDigest Digest, nowUnixNano int64) (En
 // lock, performing zero allocations and zero payload copies. fn must not retain
 // the slice or call back into Ledger.
 func (l *Ledger) LookupView(keyDigest Digest, nowUnixNano int64, fn func(EntrySnapshot, []byte)) bool {
-	if !nonzeroDigest(keyDigest) {
-		return false
-	}
-	shard := &l.shards[ledgerShardIndex(keyDigest)]
-	shard.mu.Lock()
-	entry := shard.find(keyDigest)
+	shard, entry := l.lockLiveEntry(keyDigest, nowUnixNano)
 	if entry == nil {
-		shard.mu.Unlock()
-		return false
-	}
-	if entry.expired(nowUnixNano) {
-		l.deleteEntryLocked(shard, entry, true)
-		shard.mu.Unlock()
 		return false
 	}
 	snap := entry.snapshot()

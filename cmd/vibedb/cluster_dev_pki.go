@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	cryptorand "crypto/rand"
@@ -23,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"math/big"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -78,41 +76,9 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 			return nil, "", err
 		}
 	} else {
-		certificatePEM, readErr := os.ReadFile(caCertificatePath)
-		if readErr != nil || len(certificatePEM) == 0 || len(certificatePEM) > 1<<20 {
-			return nil, "", errors.Join(errDevCluster, readErr)
-		}
-		block, rest := pem.Decode(certificatePEM)
-		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-			return nil, "", errDevCluster
-		}
-		caDER = append([]byte(nil), block.Bytes...)
-		caCert, err = x509.ParseCertificate(caDER)
-		if err != nil || !caCert.IsCA || !caCert.BasicConstraintsValid {
+		caCert, caDER, caKey, err = loadClusterCA(caCertificatePath, caKeyPath)
+		if err != nil {
 			return nil, "", errors.Join(errDevCluster, err)
-		}
-		keyPEM, readErr := os.ReadFile(caKeyPath)
-		if readErr != nil || len(keyPEM) == 0 || len(keyPEM) > 1<<20 {
-			return nil, "", errors.Join(errDevCluster, readErr)
-		}
-		keyBlock, keyRest := pem.Decode(keyPEM)
-		if keyBlock == nil || len(bytes.TrimSpace(keyRest)) != 0 {
-			return nil, "", errDevCluster
-		}
-		if caKey, err = x509.ParseECPrivateKey(keyBlock.Bytes); err != nil {
-			parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-			if parseErr != nil {
-				return nil, "", errors.Join(errDevCluster, err, parseErr)
-			}
-			var ok bool
-			caKey, ok = parsed.(*ecdsa.PrivateKey)
-			if !ok {
-				return nil, "", errDevCluster
-			}
-		}
-		caPublic, ok := caCert.PublicKey.(*ecdsa.PublicKey)
-		if !ok || !caKey.PublicKey.Equal(caPublic) {
-			return nil, "", errDevCluster
 		}
 	}
 	roots := filepath.Join(root, "roots.pem")
@@ -120,23 +86,6 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 	if err = writeDevExclusive(roots, rootsPEM); err != nil {
 		return nil, "", err
 	}
-	// Every leaf uses the same subject and validity window. Only the
-	// serial, public key and authenticated peer extension vary by node.
-	subject := pkix.Name{CommonName: "VibeDB local node"}
-	rawSubject, err := asn1.Marshal(subject.ToRDNSequence())
-	if err != nil {
-		return nil, "", err
-	}
-	leaf := x509.Certificate{
-		SerialNumber: new(big.Int), RawSubject: rawSubject,
-		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * 24 * time.Hour),
-		KeyUsage:        x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		ExtraExtensions: make([]pkix.Extension, 1),
-	}
-	var chain, private bytes.Buffer
-	chain.Grow(1024 + len(rootsPEM))
-	private.Grow(256)
 	rootsHash := sha256.Sum256(rootsPEM)
 	result := make([][2]string, len(nodes))
 	for i, node := range nodes {
@@ -144,45 +93,25 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 		if e != nil {
 			return nil, "", e
 		}
-		extension, e := rafttransport.PeerIdentityExtension(devIdentityOID, rafttransport.PeerIdentity{TrustDomain: domain, Node: node})
-		if e != nil {
-			return nil, "", e
-		}
-		leaf.SerialNumber.SetInt64(int64(i) + 2)
-		leaf.ExtraExtensions[0] = extension
-		der, e := x509.CreateCertificate(cryptorand.Reader, &leaf, caCert, &key.PublicKey, caKey)
+		certPEM, keyPEM, spki, e := signClusterLeafCert(caCert, caDER, caKey, key, leafCertSpec{
+			subject:  pkix.Name{CommonName: "VibeDB local node"},
+			oid:      devIdentityOID,
+			identity: rafttransport.PeerIdentity{TrustDomain: domain, Node: node},
+			validity: 30 * 24 * time.Hour,
+		})
 		if e != nil {
 			return nil, "", e
 		}
 		certPath := filepath.Join(root, fmt.Sprintf("node-%d-cert.pem", i+1))
 		keyPath := filepath.Join(root, fmt.Sprintf("node-%d-key.pem", i+1))
-		chain.Reset()
-		if e = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: der}); e != nil {
-			return nil, "", e
-		}
-		chain.Write(rootsPEM)
-		certPEM := chain.Bytes()
-		keyDER, e := x509.MarshalECPrivateKey(key)
-		if e != nil {
-			return nil, "", e
-		}
 		if e = writeDevExclusive(certPath, certPEM); e != nil {
 			return nil, "", e
 		}
-		private.Reset()
-		if e = pem.Encode(&private, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); e != nil {
-			return nil, "", e
-		}
-		keyPEM := private.Bytes()
 		if e = writeDevExclusive(keyPath, keyPEM); e != nil {
 			return nil, "", e
 		}
 		if issued != nil {
-			spki, e := x509.MarshalPKIXPublicKey(&key.PublicKey)
-			if e != nil {
-				return nil, "", e
-			}
-			issued.PutString(certPath, devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: rootsHash})
+			issued.PutString(certPath, devIssuedIdentity{node: node, pin: spki, certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: rootsHash})
 		}
 		result[i] = [2]string{certPath, keyPath}
 	}

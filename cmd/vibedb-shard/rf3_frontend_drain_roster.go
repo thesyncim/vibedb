@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -101,12 +100,8 @@ func loadRF3CanonicalSourceRoster(path string) (*rf3CanonicalSourceRoster, error
 	if !bytes.Equal(trailer, digest[:]) {
 		return nil, errRF3CanonicalSourceRoster
 	}
-	var roster rf3CanonicalSourceRoster
-	if err = vibejson.Unmarshal(body, &roster); err != nil {
-		return nil, errors.Join(errRF3CanonicalSourceRoster, err)
-	}
-	canonical, err := vibejson.Marshal(&roster)
-	if err != nil || !bytes.Equal(canonical, body) || roster.Format != rf3CanonicalSourceRosterFormat || !roster.Floor.Valid() ||
+	roster, err := decodeCanonicalRF3[rf3CanonicalSourceRoster](body)
+	if err != nil || roster.Format != rf3CanonicalSourceRosterFormat || !roster.Floor.Valid() ||
 		len(roster.Seeds) == 0 || len(roster.Seeds) > frontenddrain.MaxPreparedAckSourceRoster {
 		return nil, errors.Join(errRF3CanonicalSourceRoster, err)
 	}
@@ -144,49 +139,7 @@ func persistRF3CanonicalSourceRoster(path string, roster rf3CanonicalSourceRoste
 	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return errors.Join(errRF3CanonicalSourceRoster, statErr)
 	}
-	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".frontend-drain-source-roster-*")
-	if err != nil {
-		return errors.Join(errRF3CanonicalSourceRoster, err)
-	}
-	temporaryPath := temporary.Name()
-	keep := false
-	defer func() {
-		_ = temporary.Close()
-		if !keep {
-			_ = os.Remove(temporaryPath)
-		}
-	}()
-	if err = temporary.Chmod(0o600); err == nil {
-		var written int
-		written, err = temporary.Write(raw)
-		if err == nil && written != len(raw) {
-			err = io.ErrShortWrite
-		}
-	}
-	if err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return errors.Join(errRF3CanonicalSourceRoster, err)
-	}
-	if err = os.Rename(temporaryPath, path); err != nil {
-		return errors.Join(errRF3CanonicalSourceRoster, err)
-	}
-	keep = true
-	directoryFile, err := os.Open(directory)
-	if err != nil {
-		return errors.Join(errRF3CanonicalSourceRoster, err)
-	}
-	if err = directoryFile.Sync(); err == nil {
-		err = directoryFile.Close()
-	} else {
-		_ = directoryFile.Close()
-	}
-	if err != nil {
+	if err = writeRF3DurableMarker(path, raw); err != nil {
 		return errors.Join(errRF3CanonicalSourceRoster, err)
 	}
 	return nil

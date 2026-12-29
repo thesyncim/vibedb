@@ -218,34 +218,29 @@ func rf3DiagnosticAuthorityStatus(status raftmember.ReadAuthorityEvidenceStatus)
 	}
 }
 
+var rf3DiagnosticAuthorityObservationErrorNames = map[raftmember.ReadAuthorityEvidenceError]string{
+	raftmember.ReadAuthorityEvidenceErrorLeaderIncarnation: "leader_incarnation",
+	raftmember.ReadAuthorityEvidenceErrorConfiguration:     "configuration",
+	raftmember.ReadAuthorityEvidenceErrorClockFault:        "clock_fault",
+	raftmember.ReadAuthorityEvidenceErrorUnavailable:       "unavailable",
+}
+
 func rf3DiagnosticAuthorityObservationError(err raftmember.ReadAuthorityEvidenceError) string {
-	switch err {
-	case raftmember.ReadAuthorityEvidenceErrorLeaderIncarnation:
-		return "leader_incarnation"
-	case raftmember.ReadAuthorityEvidenceErrorConfiguration:
-		return "configuration"
-	case raftmember.ReadAuthorityEvidenceErrorClockFault:
-		return "clock_fault"
-	case raftmember.ReadAuthorityEvidenceErrorUnavailable:
-		return "unavailable"
-	default:
-		return ""
-	}
+	return rf3DiagnosticAuthorityObservationErrorNames[err]
+}
+
+var rf3DiagnosticAuthorityGateInputNames = map[int]string{
+	raftmember.ReadAuthorityGateMessage:  "message",
+	raftmember.ReadAuthorityGateTick:     "tick",
+	raftmember.ReadAuthorityGateCampaign: "campaign",
+	raftmember.ReadAuthorityGateTransfer: "transfer",
 }
 
 func rf3DiagnosticAuthorityGateInputName(index int) string {
-	switch index {
-	case raftmember.ReadAuthorityGateMessage:
-		return "message"
-	case raftmember.ReadAuthorityGateTick:
-		return "tick"
-	case raftmember.ReadAuthorityGateCampaign:
-		return "campaign"
-	case raftmember.ReadAuthorityGateTransfer:
-		return "transfer"
-	default:
-		return "unknown"
+	if name, ok := rf3DiagnosticAuthorityGateInputNames[index]; ok {
+		return name
 	}
+	return "unknown"
 }
 
 func rf3DiagnosticAuthorityGateJSON(metrics raftmember.ReadAuthorityGateMetrics) rf3DiagnosticAuthorityGate {

@@ -164,52 +164,22 @@ func parseBootstrapRF3ManifestGroups(node vibejson.Node) ([]bootstrapRF3Manifest
 }
 
 func parseBootstrapRF3ManifestGroupFields(fields *vibejson.ObjectIter, group bootstrapRF3ManifestGroup) (bootstrapRF3ManifestGroup, error) {
-	key, node, present := fields.Next()
-	if !present || !bytes.Equal(key.Raw().Bytes(), []byte(`"source_node"`)) {
-		return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
-	}
-	var err error
-	if group.SourceNode, err = rf3ManifestNodeID(node); err != nil {
+	o := newRF3Obj(fields)
+	group.SourceNode = o.nodeID(`"source_node"`)
+	group.SourceSnapshotAddress = o.str(`"source_snapshot_address"`, maxRF3ManifestStringBytes)
+	group.RepositoryPath = o.str(`"repository_path"`, maxRF3ManifestStringBytes)
+	group.CursorPath = o.str(`"cursor_path"`, maxRF3ManifestStringBytes)
+	group.JournalPath = o.str(`"journal_path"`, maxRF3ManifestStringBytes)
+	group.StaticBootstrapPath = o.str(`"static_bootstrap_path"`, maxRF3ManifestStringBytes)
+	wrapped := o.str(`"wal_wrapped_key"`, 2*raftstore.MaxWrappedKeyBytes)
+	group.MaxArtifactBytes = o.posU64(`"max_artifact_bytes"`)
+	if err := o.end(); err != nil {
 		return bootstrapRF3ManifestGroup{}, err
 	}
-	strings := []*string{
-		&group.SourceSnapshotAddress, &group.RepositoryPath, &group.CursorPath,
-		&group.JournalPath, &group.StaticBootstrapPath,
-	}
-	names := [...]string{
-		`"source_snapshot_address"`, `"repository_path"`, `"cursor_path"`,
-		`"journal_path"`, `"static_bootstrap_path"`,
-	}
-	for index := range strings {
-		key, node, present = fields.Next()
-		if !present || !bytes.Equal(key.Raw().Bytes(), []byte(names[index])) {
-			return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
-		}
-		if *strings[index], err = rf3ManifestString(node, maxRF3ManifestStringBytes); err != nil {
-			return bootstrapRF3ManifestGroup{}, err
-		}
-	}
-	key, node, present = fields.Next()
-	if !present || !bytes.Equal(key.Raw().Bytes(), []byte(`"wal_wrapped_key"`)) {
+	decoded, err := hex.DecodeString(wrapped)
+	if err != nil || len(decoded) == 0 || hex.EncodeToString(decoded) != wrapped {
 		return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
 	}
-	wrapped, err := rf3ManifestString(node, 2*raftstore.MaxWrappedKeyBytes)
-	if err != nil {
-		return bootstrapRF3ManifestGroup{}, err
-	}
-	group.WALWrappedKey, err = hex.DecodeString(wrapped)
-	if err != nil || len(group.WALWrappedKey) == 0 || hex.EncodeToString(group.WALWrappedKey) != wrapped {
-		return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
-	}
-	key, node, present = fields.Next()
-	if !present || !bytes.Equal(key.Raw().Bytes(), []byte(`"max_artifact_bytes"`)) {
-		return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
-	}
-	if group.MaxArtifactBytes, err = rf3ManifestPositiveUint64(node); err != nil {
-		return bootstrapRF3ManifestGroup{}, err
-	}
-	if _, _, extra := fields.Next(); extra {
-		return bootstrapRF3ManifestGroup{}, errInvalidBootstrapRF3Manifest
-	}
+	group.WALWrappedKey = decoded
 	return group, nil
 }

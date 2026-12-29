@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -108,34 +110,13 @@ func newRF3CapacityControl(
 }
 
 func compareRF3CapacityGroups(left, right raftmember.GroupKey) int {
-	if left.ClusterID != right.ClusterID {
-		return compareRF3CapacityBytes(left.ClusterID[:], right.ClusterID[:])
-	}
-	if left.ClusterIncarnation != right.ClusterIncarnation {
-		return compareRF3CapacityBytes(left.ClusterIncarnation[:], right.ClusterIncarnation[:])
-	}
-	if left.TopologyRecoveryEpoch < right.TopologyRecoveryEpoch {
-		return -1
-	}
-	if left.TopologyRecoveryEpoch > right.TopologyRecoveryEpoch {
-		return 1
-	}
-	if left.ShardIncarnation != right.ShardIncarnation {
-		return compareRF3CapacityBytes(left.ShardIncarnation[:], right.ShardIncarnation[:])
-	}
-	return compareRF3CapacityBytes(left.GroupID[:], right.GroupID[:])
-}
-
-func compareRF3CapacityBytes(left, right []byte) int {
-	for index := range left {
-		if left[index] < right[index] {
-			return -1
-		}
-		if left[index] > right[index] {
-			return 1
-		}
-	}
-	return 0
+	return cmp.Or(
+		bytes.Compare(left.ClusterID[:], right.ClusterID[:]),
+		bytes.Compare(left.ClusterIncarnation[:], right.ClusterIncarnation[:]),
+		cmp.Compare(left.TopologyRecoveryEpoch, right.TopologyRecoveryEpoch),
+		bytes.Compare(left.ShardIncarnation[:], right.ShardIncarnation[:]),
+		bytes.Compare(left.GroupID[:], right.GroupID[:]),
+	)
 }
 
 type rf3LiveCapacitySource struct{ state *rf3SchemaGeneration }

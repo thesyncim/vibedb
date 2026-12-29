@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibejson"
 )
@@ -19,15 +20,7 @@ const devCatalogGenesisPlanFormat = 1
 // files consumed by the private storage-side genesis lane. The route and
 // local identity remain in devCatalogGenesisConfig; ConfigDigest binds those
 // fields to this sidecar so changing either input cannot reuse a prior plan.
-type devCatalogGenesisPlan struct {
-	Format                     uint16 `json:"format"`
-	CatalogPath                string `json:"catalog_path"`
-	InitialNodeDirectoryPath   string `json:"initial_node_directory"`
-	CatalogDigest              string `json:"catalog_digest"`
-	InitialNodeDirectoryDigest string `json:"initial_node_directory_digest"`
-	ConfigDigest               string `json:"config_digest"`
-	CombinedDigest             string `json:"combined_digest"`
-}
+type devCatalogGenesisPlan = rf3spec.CatalogGenesisPlan
 
 // A proof lives only during one fresh bootstrap. Resume always decodes
 // persisted records. Re-read and authenticate the files at each boundary.

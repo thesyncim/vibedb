@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -141,31 +142,15 @@ func validateRF3EnrollmentPeerDirectory(raw []byte, directory rf3EnrollmentPeerD
 }
 
 func compareRF3EnrollmentPeerReceipt(left, right rf3EnrollmentPeerReceipt) int {
-	if result := bytes.Compare(left.Group.ClusterID[:], right.Group.ClusterID[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.Group.ClusterIncarnation[:], right.Group.ClusterIncarnation[:]); result != 0 {
-		return result
-	}
-	if left.Group.TopologyRecoveryEpoch < right.Group.TopologyRecoveryEpoch {
-		return -1
-	}
-	if left.Group.TopologyRecoveryEpoch > right.Group.TopologyRecoveryEpoch {
-		return 1
-	}
-	if result := bytes.Compare(left.Group.ShardIncarnation[:], right.Group.ShardIncarnation[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.Group.GroupID[:], right.Group.GroupID[:]); result != 0 {
-		return result
-	}
-	if left.MemberID < right.MemberID {
-		return -1
-	}
-	if left.MemberID > right.MemberID {
-		return 1
-	}
-	return bytes.Compare(left.EnrollmentDigest[:], right.EnrollmentDigest[:])
+	return cmp.Or(
+		bytes.Compare(left.Group.ClusterID[:], right.Group.ClusterID[:]),
+		bytes.Compare(left.Group.ClusterIncarnation[:], right.Group.ClusterIncarnation[:]),
+		cmp.Compare(left.Group.TopologyRecoveryEpoch, right.Group.TopologyRecoveryEpoch),
+		bytes.Compare(left.Group.ShardIncarnation[:], right.Group.ShardIncarnation[:]),
+		bytes.Compare(left.Group.GroupID[:], right.Group.GroupID[:]),
+		cmp.Compare(left.MemberID, right.MemberID),
+		bytes.Compare(left.EnrollmentDigest[:], right.EnrollmentDigest[:]),
+	)
 }
 
 func (store *rf3EnrollmentPeerStore) snapshot() []rf3EnrollmentPeerReceipt {

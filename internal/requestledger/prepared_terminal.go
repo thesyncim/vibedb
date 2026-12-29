@@ -91,22 +91,10 @@ func AppendPreparedTerminal(dst []byte, record PreparedTerminalRecord) ([]byte, 
 	var out []byte
 	dst, out = growZeroed(dst, preparedTerminalHeaderBytes, preparedTerminalHeaderBytes+len(record.Result)+checksumBytes)
 	copy(out[:4], preparedTerminalMagic[:])
-	out[8] = byte(record.Outcome)
-	if record.AffectedRowsValid {
-		out[9] = 1
-	}
-	binary.LittleEndian.PutUint32(out[12:16], record.TerminalTransitionTag)
-	binary.LittleEndian.PutUint64(out[16:24], record.Revision)
-	binary.LittleEndian.PutUint64(out[24:32], record.FinalWaveCount)
-	binary.LittleEndian.PutUint64(out[32:40], uint64(record.AffectedRows))
-	binary.LittleEndian.PutUint64(out[40:48], uint64(len(record.Result)))
-	binary.LittleEndian.PutUint64(out[48:56], record.CatalogGeneration)
-	putDigest(out[64:96], record.KeyDigest)
-	putDigest(out[96:128], record.RequestDigest)
-	putDigest(out[128:160], record.PlanRoot)
-	putDigest(out[160:192], record.TerminalContractDigest)
-	putDigest(out[192:224], record.ResultDigest)
-	putDigest(out[224:256], record.TerminalStateDigest)
+	encodeTerminalCommon(out, record.Outcome, record.AffectedRowsValid, record.TerminalTransitionTag,
+		record.Revision, record.FinalWaveCount, record.AffectedRows, len(record.Result), record.CatalogGeneration,
+		record.KeyDigest, record.RequestDigest, record.PlanRoot, record.TerminalContractDigest,
+		record.ResultDigest, record.TerminalStateDigest)
 	putDigest(out[256:288], record.RetirementWitnessDigest)
 	putDigest(out[288:320], record.FinalContinuationDigest)
 	putDigest(out[320:352], record.AckTokenDigest)
@@ -121,15 +109,8 @@ func AppendPreparedTerminal(dst []byte, record PreparedTerminalRecord) ([]byte, 
 }
 
 func OpenPreparedTerminal(raw []byte) (PreparedTerminalRecord, error) {
-	if len(raw) < preparedTerminalHeaderBytes+checksumBytes || len(raw) > MaxPreparedTerminalRecordBytes ||
-		!magicOK(raw, preparedTerminalMagic) || !zeroBytes(raw[4:8]) || raw[9] > 1 ||
-		!zeroBytes(raw[10:12]) || !zeroBytes(raw[56:64]) || !zeroBytes(raw[496:528]) ||
-		!checksumOK(raw) {
-		return PreparedTerminalRecord{}, ErrCorrupt
-	}
-	resultBytes := binary.LittleEndian.Uint64(raw[40:48])
-	want, ok := exactLength(preparedTerminalHeaderBytes+checksumBytes, resultBytes)
-	if !ok || want != len(raw) {
+	if !openTerminalFrame(raw, preparedTerminalHeaderBytes, MaxPreparedTerminalRecordBytes, preparedTerminalMagic) ||
+		!zeroBytes(raw[496:528]) {
 		return PreparedTerminalRecord{}, ErrCorrupt
 	}
 	record := PreparedTerminalRecord{
@@ -154,17 +135,12 @@ func OpenPreparedTerminal(raw []byte) (PreparedTerminalRecord, error) {
 }
 
 func validatePreparedTerminal(record PreparedTerminalRecord) error {
-	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
-		!nonzeroDigest(record.PlanRoot) || !nonzeroDigest(record.TerminalContractDigest) ||
-		!nonzeroDigest(record.TerminalStateDigest) || !nonzeroDigest(record.RetirementWitnessDigest) ||
-		!nonzeroDigest(record.FinalContinuationDigest) || record.AckToken == (AckToken{}) ||
-		record.AckTokenDigest != AckTokenDigest(record.AckToken) || record.CatalogGeneration == 0 ||
-		record.PinID == (PinID{}) || !nonzeroDigest(record.PinDigest) ||
-		!nonzeroDigest(record.RouteSchemaCertificateDigest) || record.Revision == 0 ||
-		record.FinalWaveCount == 0 || record.TerminalTransitionTag == 0 || !record.Outcome.Valid() ||
-		record.AffectedRows < 0 || (record.Outcome == OutcomeCommitted) != record.AffectedRowsValid ||
-		record.Outcome == OutcomeAborted && record.AffectedRows != 0 ||
-		len(record.Result) > MaxPreparedTerminalResultBytes || record.ResultDigest != ResultDigest(record.Result) ||
+	if !validTerminalCommon(record.KeyDigest, record.RequestDigest, record.PlanRoot,
+		record.TerminalContractDigest, record.TerminalStateDigest, record.RetirementWitnessDigest,
+		record.FinalContinuationDigest, record.PinDigest, record.RouteSchemaCertificateDigest,
+		record.AckTokenDigest, record.AckToken, record.CatalogGeneration, record.Revision,
+		record.FinalWaveCount, record.PinID, record.TerminalTransitionTag, record.Outcome,
+		record.AffectedRows, record.AffectedRowsValid, record.Result, record.ResultDigest) ||
 		record.PreparedDigest != preparedTerminalDigest(record) {
 		return ErrCorrupt
 	}

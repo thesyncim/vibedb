@@ -154,23 +154,7 @@ func rf3SchemaTargetRecoveryOpening(
 // deliberately different: it cannot prove commit or compaction and fails
 // closed, as do gaps and malformed reads.
 func rf3SchemaCommittedTransitionAlias(wal rf3SchemaWALReader, committedApplied uint64) ([]byte, error) {
-	if wal == nil || committedApplied == 0 {
-		return nil, schemainstall.ErrConflict
-	}
-	entries, err := wal.Entries(committedApplied, committedApplied+1, 1<<20)
-	if errors.Is(err, raft.ErrCompacted) {
-		return nil, nil
-	}
-	if err != nil || len(entries) != 1 || entries[0].GetIndex() != committedApplied ||
-		entries[0].GetType() != raftpb.EntryNormal || len(entries[0].GetData()) == 0 {
-		return nil, errors.Join(err, schemainstall.ErrConflict)
-	}
-	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
-	if err != nil || len(command) == 0 {
-		// A clock tick carries no command, exactly like an empty entry.
-		return nil, errors.Join(err, schemainstall.ErrConflict)
-	}
-	return append([]byte(nil), command...), nil
+	return readRF3SchemaTransitionAlias(wal, committedApplied, true)
 }
 
 // rf3SchemaLiveTransitionAlias reads the entry at the live apply tip while a
@@ -180,20 +164,30 @@ func rf3SchemaCommittedTransitionAlias(wal rf3SchemaWALReader, committedApplied 
 // committed here yet", not a conflict, and return no alias so the caller keeps
 // waiting. A malformed or mismatched read still fails closed.
 func rf3SchemaLiveTransitionAlias(wal rf3SchemaWALReader, applied uint64) ([]byte, error) {
+	return readRF3SchemaTransitionAlias(wal, applied, false)
+}
+
+func readRF3SchemaTransitionAlias(wal rf3SchemaWALReader, index uint64, strict bool) ([]byte, error) {
 	if wal == nil {
 		return nil, schemainstall.ErrConflict
 	}
-	if applied == 0 {
+	if index == 0 {
+		if strict {
+			return nil, schemainstall.ErrConflict
+		}
 		return nil, nil
 	}
-	entries, err := wal.Entries(applied, applied+1, 1<<20)
+	entries, err := wal.Entries(index, index+1, 1<<20)
 	if errors.Is(err, raft.ErrCompacted) {
 		return nil, nil
 	}
-	if err != nil || len(entries) != 1 || entries[0].GetIndex() != applied {
+	if err != nil || len(entries) != 1 || entries[0].GetIndex() != index {
 		return nil, errors.Join(err, schemainstall.ErrConflict)
 	}
 	if entries[0].GetType() != raftpb.EntryNormal || len(entries[0].GetData()) == 0 {
+		if strict {
+			return nil, schemainstall.ErrConflict
+		}
 		return nil, nil
 	}
 	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
@@ -201,7 +195,10 @@ func rf3SchemaLiveTransitionAlias(wal rf3SchemaWALReader, applied uint64) ([]byt
 		return nil, errors.Join(err, schemainstall.ErrConflict)
 	}
 	if len(command) == 0 {
-		// A clock tick: not committed here yet, like an empty entry.
+		// A clock tick carries no command, exactly like an empty entry.
+		if strict {
+			return nil, schemainstall.ErrConflict
+		}
 		return nil, nil
 	}
 	return append([]byte(nil), command...), nil

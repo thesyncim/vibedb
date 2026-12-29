@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/cmd/internal/rf3spec"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
@@ -75,22 +76,8 @@ type devClusterMember struct {
 
 // devReadAuthority is copied verbatim into every RF3 member preparation. The
 // flag is opt-in; an absent section is the durable default-off contract.
-type devReadAuthority struct {
-	Enabled              bool                         `json:"enabled"`
-	FeatureVersion       uint32                       `json:"feature_version"`
-	PolicyVersion        uint32                       `json:"policy_version"`
-	MaxGrantMillis       uint64                       `json:"max_grant_millis"`
-	ClockRatePPM         uint32                       `json:"clock_rate_ppm"`
-	RoundingMarginMillis uint64                       `json:"rounding_margin_millis"`
-	Voters               []uint64                     `json:"voters"`
-	Capabilities         []devReadAuthorityCapability `json:"capabilities"`
-}
-
-type devReadAuthorityCapability struct {
-	MemberID      uint64 `json:"member_id"`
-	PolicyVersion uint32 `json:"policy_version"`
-	Enabled       bool   `json:"enabled"`
-}
+type devReadAuthority rf3spec.ReadAuthority
+type devReadAuthorityCapability = rf3spec.VoterCapability
 
 func newDevReadAuthority(enabled bool) *devReadAuthority {
 	if !enabled {
@@ -273,39 +260,9 @@ type devGatewayConfig struct {
 // frontend process opens. PlanPath is finalized after the catalog and initial
 // node directory are written; startup validates that immutable sidecar before
 // using this lane.
-type devCatalogGenesisConfig struct {
-	PlanPath                 string `json:"plan_path"`
-	CatalogPath              string `json:"catalog_path"`
-	InitialNodeDirectoryPath string `json:"initial_node_directory"`
-	SessionJournal           string `json:"session_journal"`
-	ClientID                 string `json:"client_id"`
-	RetryHome                string `json:"retry_home"`
-	Distribution             string `json:"distribution"`
-	Shard                    string `json:"shard"`
-	ClusterID                string `json:"cluster_id"`
-	ClusterIncarnation       string `json:"cluster_incarnation"`
-	TopologyRecoveryEpoch    uint64 `json:"topology_recovery_epoch"`
-	AllocationGeneration     uint64 `json:"allocation_generation"`
-	ShardIncarnation         string `json:"shard_incarnation"`
-	GroupID                  string `json:"group_id"`
-	MemberID                 uint64 `json:"member_id"`
-	StoreID                  string `json:"store_id"`
-	NodeID                   string `json:"node_id"`
-	NodeIncarnation          uint64 `json:"node_incarnation"`
-	Relation                 uint64 `json:"relation"`
-}
-
-type devGatewayTLS struct {
-	Certificate string `json:"certificate"`
-	Key         string `json:"key"`
-	Roots       string `json:"roots"`
-	IdentityOID string `json:"identity_oid"`
-}
-
-type devGatewayShardPeer struct {
-	Address string `json:"address"`
-	NodeID  string `json:"node_id"`
-}
+type devCatalogGenesisConfig = rf3spec.CatalogGenesisConfig
+type devGatewayTLS = rf3spec.TLS
+type devGatewayShardPeer = rf3spec.GatewayPeer
 
 // These persisted types deliberately mirror the gateway's strict public
 // replica-control grammar without importing command-local implementation.
@@ -449,14 +406,7 @@ type devPrepareManifest struct {
 	ReadAuthority       *devReadAuthority                         `json:"read_authority,omitempty"`
 	Members             []devPrepareMember                        `json:"members"`
 }
-type devPrepareAuthority struct {
-	ActivePolicyGeneration uint64 `json:"active_policy_generation"`
-	ProtectionEpoch        uint64 `json:"protection_epoch"`
-	OwnershipEpoch         uint64 `json:"ownership_epoch"`
-	SchemaGeneration       uint64 `json:"schema_generation"`
-	RoutingVersion         uint64 `json:"routing_version"`
-	RouteGeneration        uint64 `json:"route_generation"`
-}
+type devPrepareAuthority = rf3spec.Authority
 type devPrepareWAL struct {
 	KeyID           string `json:"key_id"`
 	KeyMaterialPath string `json:"key_material_path"`
@@ -467,27 +417,12 @@ type devPrepareWAL struct {
 	MaxEntries      uint64 `json:"max_entries"`
 	MaxLiveBytes    int64  `json:"max_live_bytes"`
 }
-type devPrepareApply struct {
-	MaxSessions                      uint64   `json:"max_sessions"`
-	RetryWindow                      uint16   `json:"retry_window"`
-	MaxTables                        int      `json:"max_collections"`
-	MaxDocuments                     int      `json:"max_documents"`
-	MaxBytes                         int64    `json:"max_bytes"`
-	ShardKeys                        []string `json:"shard_keys"`
-	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
-}
+type devPrepareApply rf3spec.Apply
 
 func (a devPrepareApply) equal(other devPrepareApply) bool {
-	return a.MaxSessions == other.MaxSessions &&
-		a.RetryWindow == other.RetryWindow &&
-		a.MaxTables == other.MaxTables &&
-		a.MaxDocuments == other.MaxDocuments &&
-		a.MaxBytes == other.MaxBytes &&
-		slices.Equal(a.ShardKeys, other.ShardKeys) &&
+	return a.MaxSessions == other.MaxSessions && a.RetryWindow == other.RetryWindow &&
+		a.MaxTables == other.MaxTables && a.MaxDocuments == other.MaxDocuments &&
+		a.MaxBytes == other.MaxBytes && slices.Equal(a.ShardKeys, other.ShardKeys) &&
 		a.RequestLedgerCapacityBytes == other.RequestLedgerCapacityBytes &&
 		a.RequestLedgerCleanupReserveBytes == other.RequestLedgerCleanupReserveBytes &&
 		a.RequestLedgerRangeStart == other.RequestLedgerRangeStart &&
@@ -495,36 +430,11 @@ func (a devPrepareApply) equal(other devPrepareApply) bool {
 		a.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity
 }
 
-type devPrepareListeners struct {
-	Peer     string `json:"peer"`
-	Native   string `json:"native"`
-	Snapshot string `json:"snapshot"`
-	Control  string `json:"control"`
-}
-type devPrepareTLS struct {
-	Certificate string `json:"certificate"`
-	Key         string `json:"key"`
-	Roots       string `json:"roots"`
-	IdentityOID string `json:"identity_oid"`
-}
-type devPrepareSplitControl struct {
-	MaxRecords           int                     `json:"max_records"`
-	MaxFileBytes         int64                   `json:"max_file_bytes"`
-	Grants               []devPrepareActionGrant `json:"grants"`
-	MaxChildOperations   int                     `json:"max_child_operations"`
-	StageCheckpointBytes uint64                  `json:"stage_checkpoint_bytes"`
-}
-type devPrepareActionGrant struct {
-	NodeID  string `json:"node_id"`
-	Actions uint16 `json:"actions"`
-}
-type devPrepareMember struct {
-	MemberID      uint64 `json:"member_id"`
-	NodeID        string `json:"node_id"`
-	PeerAddress   string `json:"peer_address"`
-	StoreID       string `json:"store_id,omitempty"`
-	NativeAddress string `json:"native_address,omitempty"`
-}
+type devPrepareListeners = rf3spec.Listeners
+type devPrepareTLS = rf3spec.TLS
+type devPrepareSplitControl = rf3spec.SplitControl
+type devPrepareActionGrant = rf3spec.ActionGrant
+type devPrepareMember = rf3spec.Member
 type devPolicy struct {
 	Generation uint64         `json:"generation"`
 	Principals []devPrincipal `json:"principals"`

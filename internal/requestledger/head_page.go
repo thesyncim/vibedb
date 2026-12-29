@@ -155,18 +155,7 @@ func NewHeadWithContract(
 	terminalContractDigest Digest,
 	plan []byte,
 ) (HeadRecord, error) {
-	if _, err := OpenPlan(plan); err != nil {
-		return HeadRecord{}, err
-	}
-	keyDigest, err := KeyDigest(key)
-	if err != nil {
-		return HeadRecord{}, err
-	}
-	if !nonzeroDigest(requestDigest) || !nonzeroDigest(terminalContractDigest) {
-		return HeadRecord{}, ErrCorrupt
-	}
-	root := planRootValidated(keyDigest, plan)
-	return newHeadValidated(key, keyDigest, requestDigest, terminalContractDigest, root, defaultExecutionContract(root), plan), nil
+	return newHeadWithContract(key, requestDigest, terminalContractDigest, ExecutionContract{}, true, plan)
 }
 
 func NewHeadWithExecutionContract(
@@ -174,6 +163,17 @@ func NewHeadWithExecutionContract(
 	requestDigest Digest,
 	terminalContractDigest Digest,
 	contract ExecutionContract,
+	plan []byte,
+) (HeadRecord, error) {
+	return newHeadWithContract(key, requestDigest, terminalContractDigest, contract, false, plan)
+}
+
+func newHeadWithContract(
+	key RequestKey,
+	requestDigest Digest,
+	terminalContractDigest Digest,
+	contract ExecutionContract,
+	useDefault bool,
 	plan []byte,
 ) (HeadRecord, error) {
 	if _, err := OpenPlan(plan); err != nil {
@@ -187,7 +187,35 @@ func NewHeadWithExecutionContract(
 		return HeadRecord{}, ErrCorrupt
 	}
 	root := planRootValidated(keyDigest, plan)
+	if useDefault {
+		contract = defaultExecutionContract(root)
+	}
 	return newHeadValidated(key, keyDigest, requestDigest, terminalContractDigest, root, contract, plan), nil
+}
+
+func applyExecutionContract(head *HeadRecord, contract ExecutionContract) {
+	head.CatalogGeneration = contract.CatalogGeneration
+	head.PinID = contract.PinID
+	head.PinDigest = contract.PinDigest
+	head.RouteSchemaCertificateDigest = contract.RouteSchemaCertificateDigest
+	head.MaxPendingWaveBytes = contract.MaxPendingWaveBytes
+	head.MaxContinuationBytes = contract.MaxContinuationBytes
+	head.MaxTerminalBytes = contract.MaxTerminalBytes
+	head.MaxActivePayloadBytes = contract.MaxActivePayloadBytes
+	head.MaxActivePayloadChunks = contract.MaxActivePayloadChunks
+	head.PlanBuildID = contract.PlanBuildID
+	head.PlanBuildGeneration = contract.PlanBuildGeneration
+	head.PlanningLeaseSpan = contract.PlanningLeaseSpan
+	head.PlanningLeaseExpiryIndex = UnmaterializedPlanningLeaseExpiryIndex
+	head.PlanningLeaseGeneration = contract.PlanningLeaseGeneration
+	head.PlanningLeaseDurationNanos = contract.PlanningLeaseDurationNanos
+	head.TerminalTransitionTag = contract.TerminalTransitionTag
+	head.FinalWaveCount = contract.FinalWaveCount
+	head.TerminalStateDigest = contract.TerminalStateDigest
+	head.TerminalSummaryDigest = contract.TerminalSummaryDigest
+	head.AbortTerminalTransitionTag = contract.AbortTerminalTransitionTag
+	head.AbortFinalWaveCount = contract.AbortFinalWaveCount
+	head.AbortTerminalStateDigest = contract.AbortTerminalStateDigest
 }
 
 func newHeadValidated(
@@ -204,28 +232,8 @@ func newHeadValidated(
 		TerminalContractDigest: terminalContractDigest,
 		PlanRoot:               root, Revision: 1,
 		Phase: PhasePlanning, TotalPlanBytes: uint64(len(plan)),
-		CatalogGeneration: contract.CatalogGeneration, PinID: contract.PinID,
-		PinDigest:                    contract.PinDigest,
-		RouteSchemaCertificateDigest: contract.RouteSchemaCertificateDigest,
-		MaxPendingWaveBytes:          contract.MaxPendingWaveBytes,
-		MaxContinuationBytes:         contract.MaxContinuationBytes,
-		MaxTerminalBytes:             contract.MaxTerminalBytes,
-		MaxActivePayloadBytes:        contract.MaxActivePayloadBytes,
-		MaxActivePayloadChunks:       contract.MaxActivePayloadChunks,
-		PlanBuildID:                  contract.PlanBuildID,
-		PlanBuildGeneration:          contract.PlanBuildGeneration,
-		PlanningLeaseSpan:            contract.PlanningLeaseSpan,
-		PlanningLeaseExpiryIndex:     UnmaterializedPlanningLeaseExpiryIndex,
-		PlanningLeaseGeneration:      contract.PlanningLeaseGeneration,
-		PlanningLeaseDurationNanos:   contract.PlanningLeaseDurationNanos,
-		TerminalTransitionTag:        contract.TerminalTransitionTag,
-		FinalWaveCount:               contract.FinalWaveCount,
-		TerminalStateDigest:          contract.TerminalStateDigest,
-		TerminalSummaryDigest:        contract.TerminalSummaryDigest,
-		AbortTerminalTransitionTag:   contract.AbortTerminalTransitionTag,
-		AbortFinalWaveCount:          contract.AbortFinalWaveCount,
-		AbortTerminalStateDigest:     contract.AbortTerminalStateDigest,
 	}
+	applyExecutionContract(&head, contract)
 	if len(plan) <= MaxInlinePlanBytes {
 		head.Phase = PhaseSealed
 		head.InlinePlan = plan[:len(plan):len(plan)]
@@ -269,33 +277,14 @@ func NewPagedHeadWithExecutionContract(
 		totalPlanBytes <= MaxInlinePlanBytes || totalPlanBytes > MaxPlanBytes {
 		return HeadRecord{}, ErrCorrupt
 	}
-	return HeadRecord{
+	head := HeadRecord{
 		Key: key, KeyDigest: keyDigest, RequestDigest: requestDigest,
 		TerminalContractDigest: terminalContractDigest, PlanRoot: planRoot,
 		Revision: 1, Phase: PhasePlanning, TotalPlanBytes: totalPlanBytes,
-		PlanPageCount:     (totalPlanBytes + MaxPlanPageBytes - 1) / MaxPlanPageBytes,
-		CatalogGeneration: contract.CatalogGeneration, PinID: contract.PinID,
-		PinDigest:                    contract.PinDigest,
-		RouteSchemaCertificateDigest: contract.RouteSchemaCertificateDigest,
-		MaxPendingWaveBytes:          contract.MaxPendingWaveBytes,
-		MaxContinuationBytes:         contract.MaxContinuationBytes,
-		MaxTerminalBytes:             contract.MaxTerminalBytes,
-		MaxActivePayloadBytes:        contract.MaxActivePayloadBytes,
-		MaxActivePayloadChunks:       contract.MaxActivePayloadChunks,
-		PlanBuildID:                  contract.PlanBuildID,
-		PlanBuildGeneration:          contract.PlanBuildGeneration,
-		PlanningLeaseSpan:            contract.PlanningLeaseSpan,
-		PlanningLeaseExpiryIndex:     UnmaterializedPlanningLeaseExpiryIndex,
-		PlanningLeaseGeneration:      contract.PlanningLeaseGeneration,
-		PlanningLeaseDurationNanos:   contract.PlanningLeaseDurationNanos,
-		TerminalTransitionTag:        contract.TerminalTransitionTag,
-		FinalWaveCount:               contract.FinalWaveCount,
-		TerminalStateDigest:          contract.TerminalStateDigest,
-		TerminalSummaryDigest:        contract.TerminalSummaryDigest,
-		AbortTerminalTransitionTag:   contract.AbortTerminalTransitionTag,
-		AbortFinalWaveCount:          contract.AbortFinalWaveCount,
-		AbortTerminalStateDigest:     contract.AbortTerminalStateDigest,
-	}, nil
+		PlanPageCount: (totalPlanBytes + MaxPlanPageBytes - 1) / MaxPlanPageBytes,
+	}
+	applyExecutionContract(&head, contract)
+	return head, nil
 }
 
 func AppendHead(dst []byte, head HeadRecord) ([]byte, error) {

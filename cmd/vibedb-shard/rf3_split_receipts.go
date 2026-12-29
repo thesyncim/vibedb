@@ -227,14 +227,7 @@ func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptR
 	if r != nil {
 		r.reset()
 	}
-	return syncReceiptRoot(root)
-}
-func syncReceiptRoot(root *os.Root) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return syncRF3TemplateDirectory(root)
 }
 
 // A cache slot owns one reference to each open file. An export pins
@@ -508,5 +501,5 @@ func (c rf3SplitReceiptCheckpoint) inheritReceipts(ctx context.Context) error {
 		}
 	}
 	// Covers local links and a retry after an ambiguous directory barrier.
-	return syncReceiptRoot(root)
+	return syncRF3TemplateDirectory(root)
 }

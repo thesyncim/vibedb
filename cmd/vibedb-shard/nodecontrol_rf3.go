@@ -371,20 +371,40 @@ func (preparer *rf3NodeControlPreparer) ObservePrepared(
 	return rf3ReservationProof(intent), true, nil
 }
 
-func persistRF3EnrollmentSpec(root string, payload []byte) error {
-	if root == "" || len(payload) == 0 || len(payload) > maxRF3EnrollmentPayloadBytes {
-		return nodecontrol.ErrControl
-	}
-	path := filepath.Join(root, rf3EnrollmentSpecFile)
-	if prior, err := readRF3BoundedFile(path, maxRF3EnrollmentPayloadBytes); err == nil {
-		if bytes.Equal(prior, payload) {
+func persistRF3EnrollmentMarker(root, name string, maxBytes int, raw []byte) error {
+	path := filepath.Join(root, name)
+	if prior, err := readRF3BoundedFile(path, maxBytes); err == nil {
+		if bytes.Equal(prior, raw) {
 			return nil
 		}
 		return nodecontrol.ErrConflict
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeRF3DurableMarker(path, payload)
+	return writeRF3DurableMarker(path, raw)
+}
+
+func readRF3CanonicalEnrollmentFile[T any](root, name string, maxBytes int) (T, bool, error) {
+	var value T
+	raw, err := readRF3BoundedFile(filepath.Join(root, name), maxBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return value, false, nil
+	}
+	if err != nil {
+		return value, false, err
+	}
+	value, err = decodeCanonicalRF3[T](raw)
+	if err != nil {
+		return value, false, errors.Join(nodecontrol.ErrJournalCorrupt, err)
+	}
+	return value, true, nil
+}
+
+func persistRF3EnrollmentSpec(root string, payload []byte) error {
+	if root == "" || len(payload) == 0 || len(payload) > maxRF3EnrollmentPayloadBytes {
+		return nodecontrol.ErrControl
+	}
+	return persistRF3EnrollmentMarker(root, rf3EnrollmentSpecFile, maxRF3EnrollmentPayloadBytes, payload)
 }
 
 func rf3EnrollmentDescriptorBytes(descriptor snapshottransfer.Descriptor) ([]byte, replication.Digest, error) {
@@ -424,16 +444,7 @@ func persistRF3EnrollmentDescriptor(
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, rf3EnrollmentDescriptorFile)
-	if prior, readErr := readRF3BoundedFile(path, 256<<10); readErr == nil {
-		if bytes.Equal(prior, encoded) {
-			return nil
-		}
-		return nodecontrol.ErrConflict
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
-	}
-	return writeRF3DurableMarker(path, encoded)
+	return persistRF3EnrollmentMarker(root, rf3EnrollmentDescriptorFile, 256<<10, encoded)
 }
 
 func readRF3EnrollmentDescriptor(
@@ -442,26 +453,18 @@ func readRF3EnrollmentDescriptor(
 	if root == "" || !intent.Valid() {
 		return snapshottransfer.Descriptor{}, false, nodecontrol.ErrControl
 	}
-	raw, err := readRF3BoundedFile(filepath.Join(root, rf3EnrollmentDescriptorFile), 256<<10)
-	if errors.Is(err, os.ErrNotExist) {
-		return snapshottransfer.Descriptor{}, false, nil
-	}
-	if err != nil {
+	receipt, found, err := readRF3CanonicalEnrollmentFile[rf3EnrollmentDescriptorReceipt](root, rf3EnrollmentDescriptorFile, 256<<10)
+	if err != nil || !found {
 		return snapshottransfer.Descriptor{}, false, err
 	}
-	var receipt rf3EnrollmentDescriptorReceipt
-	if err = vibejson.Unmarshal(raw, &receipt); err != nil {
-		return snapshottransfer.Descriptor{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, err)
-	}
-	canonical, marshalErr := vibejson.Marshal(&receipt)
-	if marshalErr != nil || !bytes.Equal(canonical, raw) || receipt.Kind != rf3EnrollmentPayloadKind ||
+	if receipt.Kind != rf3EnrollmentPayloadKind ||
 		!receipt.Intent.Valid() || receipt.Intent.Digest() != intent.Digest() ||
 		receipt.IntentID != intent.IntentID || receipt.IntentDigest != intent.Digest() ||
 		receipt.Group != intent.Group || receipt.TargetMember != intent.Target.Member ||
 		receipt.TargetNode != intent.Target.Node || receipt.TargetIncarnation != intent.Target.NodeIncarnation ||
 		receipt.TargetStoreID != intent.Target.StoreID || len(receipt.Descriptor) != snapshottransfer.DescriptorBytes ||
 		receipt.DescriptorDigest != sha256.Sum256(receipt.Descriptor) {
-		return snapshottransfer.Descriptor{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, marshalErr)
+		return snapshottransfer.Descriptor{}, false, nodecontrol.ErrJournalCorrupt
 	}
 	descriptor, err := snapshottransfer.OpenDescriptor(receipt.Descriptor)
 	if err != nil || descriptor.Group != intent.Group || descriptor.TargetMember != intent.Target.Member ||
@@ -498,16 +501,7 @@ func persistRF3EnrollmentRuntime(
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, rf3EnrollmentRuntimeFile)
-	if prior, readErr := readRF3BoundedFile(path, 256<<10); readErr == nil {
-		if bytes.Equal(prior, encoded) {
-			return nil
-		}
-		return nodecontrol.ErrConflict
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
-	}
-	return writeRF3DurableMarker(path, encoded)
+	return persistRF3EnrollmentMarker(root, rf3EnrollmentRuntimeFile, 256<<10, encoded)
 }
 
 func readRF3EnrollmentRuntime(
@@ -517,20 +511,9 @@ func readRF3EnrollmentRuntime(
 	if root == "" || !intent.Valid() || !proof.Valid() || !descriptor.Valid() {
 		return raftmember.RuntimeIdentity{}, false, nodecontrol.ErrControl
 	}
-	raw, err := readRF3BoundedFile(filepath.Join(root, rf3EnrollmentRuntimeFile), 256<<10)
-	if errors.Is(err, os.ErrNotExist) {
-		return raftmember.RuntimeIdentity{}, false, nil
-	}
-	if err != nil {
+	receipt, found, err := readRF3CanonicalEnrollmentFile[rf3EnrollmentRuntimeReceipt](root, rf3EnrollmentRuntimeFile, 256<<10)
+	if err != nil || !found {
 		return raftmember.RuntimeIdentity{}, false, err
-	}
-	var receipt rf3EnrollmentRuntimeReceipt
-	if err = vibejson.Unmarshal(raw, &receipt); err != nil {
-		return raftmember.RuntimeIdentity{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, err)
-	}
-	canonical, marshalErr := vibejson.Marshal(&receipt)
-	if marshalErr != nil || !bytes.Equal(canonical, raw) {
-		return raftmember.RuntimeIdentity{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, marshalErr)
 	}
 	_, descriptorDigest, digestErr := rf3EnrollmentDescriptorBytes(descriptor)
 	if digestErr != nil || receipt.Kind != rf3EnrollmentPayloadKind || receipt.IntentID != intent.IntentID ||
@@ -656,24 +639,16 @@ func (adopter *rf3NodeControlAdopter) ObserveAdopted(
 }
 
 func readRF3EnrollmentReservation(root string) (rf3EnrollmentReservation, bool, error) {
-	raw, err := readRF3BoundedFile(filepath.Join(root, rf3EnrollmentReservationFile), 256<<10)
-	if errors.Is(err, os.ErrNotExist) {
-		return rf3EnrollmentReservation{}, false, nil
-	}
-	if err != nil {
+	reservation, found, err := readRF3CanonicalEnrollmentFile[rf3EnrollmentReservation](root, rf3EnrollmentReservationFile, 256<<10)
+	if err != nil || !found {
 		return rf3EnrollmentReservation{}, false, err
 	}
-	var reservation rf3EnrollmentReservation
-	if err = vibejson.Unmarshal(raw, &reservation); err != nil || reservation.Kind != rf3EnrollmentPayloadKind ||
+	if reservation.Kind != rf3EnrollmentPayloadKind ||
 		reservation.IntentID == ([32]byte{}) || reservation.IntentDigest == (replication.Digest{}) ||
 		reservation.ManifestDigest == (replication.Digest{}) || reservation.TargetMember == 0 ||
 		reservation.TargetNode == (rafttransport.NodeID{}) || reservation.TargetNodeIncarnation == 0 ||
 		reservation.TargetStoreID == ([16]byte{}) {
-		return rf3EnrollmentReservation{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, err)
-	}
-	canonical, marshalErr := vibejson.Marshal(&reservation)
-	if marshalErr != nil || !bytes.Equal(canonical, raw) {
-		return rf3EnrollmentReservation{}, false, errors.Join(nodecontrol.ErrJournalCorrupt, marshalErr)
+		return rf3EnrollmentReservation{}, false, nodecontrol.ErrJournalCorrupt
 	}
 	return reservation, true, nil
 }

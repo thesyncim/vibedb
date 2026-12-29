@@ -191,93 +191,25 @@ func parseRF3ManifestGroupRoute(node vibejson.Node) (rf3ManifestGroupRoute, erro
 	if !ok {
 		return rf3ManifestGroupRoute{}, errInvalidRF3Manifest
 	}
-	var route rf3ManifestGroupRoute
-	fixed := []*[16]byte{
-		&route.Group.ClusterID, &route.Group.ClusterIncarnation,
-		&route.Group.ShardIncarnation, &route.Group.GroupID, &route.StoreID,
+	o := newRF3Obj(&fields)
+	route := rf3ManifestGroupRoute{
+		Group: raftmember.GroupKey{
+			ClusterID:             [16]byte(o.nodeID(`"cluster_id"`)),
+			ClusterIncarnation:    [16]byte(o.nodeID(`"cluster_incarnation"`)),
+			TopologyRecoveryEpoch: o.posU64(`"topology_recovery_epoch"`),
+			ShardIncarnation:      [16]byte(o.nodeID(`"shard_incarnation"`)),
+			GroupID:               [16]byte(o.nodeID(`"group_id"`)),
+		},
+		Distribution:         o.str(`"distribution"`, maxRF3ManifestStringBytes),
+		Shard:                o.str(`"shard"`, maxRF3ManifestStringBytes),
+		AllocationGeneration: o.posU64(`"allocation_generation"`),
+		MemberID:             o.posU64(`"member_id"`),
+		StoreID:              [16]byte(o.nodeID(`"store_id"`)),
+		MemberRoot:           o.absPath(`"member_root"`, false),
+		SplitRuntimeRoot:     o.absPath(`"split_runtime_root"`, false),
+		MembershipGrantPath:  o.absPath(`"membership_grant_path"`, false),
 	}
-	names := [...]string{
-		`"cluster_id"`, `"cluster_incarnation"`, `"shard_incarnation"`, `"group_id"`, `"store_id"`,
-	}
-	for index := 0; index < 2; index++ {
-		value, err := nextRF3Field(&fields, names[index])
-		if err != nil {
-			return route, err
-		}
-		decoded, err := rf3ManifestNodeID(value)
-		if err != nil {
-			return route, err
-		}
-		*fixed[index] = [16]byte(decoded)
-	}
-	value, err := nextRF3Field(&fields, `"topology_recovery_epoch"`)
-	if err != nil {
-		return route, err
-	}
-	if route.Group.TopologyRecoveryEpoch, err = rf3ManifestPositiveUint64(value); err != nil {
-		return route, err
-	}
-	for index := 2; index < 4; index++ {
-		value, err = nextRF3Field(&fields, names[index])
-		if err != nil {
-			return route, err
-		}
-		decoded, err := rf3ManifestNodeID(value)
-		if err != nil {
-			return route, err
-		}
-		*fixed[index] = [16]byte(decoded)
-	}
-	value, err = nextRF3Field(&fields, `"distribution"`)
-	if err != nil {
-		return route, err
-	}
-	if route.Distribution, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return route, err
-	}
-	value, err = nextRF3Field(&fields, `"shard"`)
-	if err != nil {
-		return route, err
-	}
-	if route.Shard, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return route, err
-	}
-	value, err = nextRF3Field(&fields, `"allocation_generation"`)
-	if err != nil {
-		return route, err
-	}
-	if route.AllocationGeneration, err = rf3ManifestPositiveUint64(value); err != nil {
-		return route, err
-	}
-	value, err = nextRF3Field(&fields, `"member_id"`)
-	if err != nil {
-		return route, err
-	}
-	if route.MemberID, err = rf3ManifestPositiveUint64(value); err != nil {
-		return route, err
-	}
-	value, err = nextRF3Field(&fields, names[4])
-	if err != nil {
-		return route, err
-	}
-	decodedStore, err := rf3ManifestNodeID(value)
-	if err != nil {
-		return route, err
-	}
-	route.StoreID = [16]byte(decodedStore)
-	paths := []*string{&route.MemberRoot, &route.SplitRuntimeRoot, &route.MembershipGrantPath}
-	pathNames := [...]string{`"member_root"`, `"split_runtime_root"`, `"membership_grant_path"`}
-	for index := range paths {
-		value, err = nextRF3Field(&fields, pathNames[index])
-		if err != nil {
-			return route, err
-		}
-		if *paths[index], err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil ||
-			!filepath.IsAbs(*paths[index]) || filepath.Clean(*paths[index]) != *paths[index] {
-			return rf3ManifestGroupRoute{}, errInvalidRF3Manifest
-		}
-	}
-	if _, _, extra := fields.Next(); extra || route.MemberRoot == string(filepath.Separator) ||
+	if err := o.end(); err != nil ||
 		route.SplitRuntimeRoot != filepath.Join(route.MemberRoot, "split-runtime") ||
 		route.MembershipGrantPath != filepath.Join(route.MemberRoot, "membership-grant") {
 		return rf3ManifestGroupRoute{}, errInvalidRF3Manifest
@@ -286,71 +218,42 @@ func parseRF3ManifestGroupRoute(node vibejson.Node) (rf3ManifestGroupRoute, erro
 }
 
 func parseRF3ManifestWAL(node vibejson.Node) (rf3ManifestWAL, error) {
+	w, path, err := parseRF3WALFields(node, true)
+	w.Path = path
+	return w, err
+}
+
+func parseRF3WALFields(node vibejson.Node, withPath bool) (rf3ManifestWAL, string, error) {
 	fields, ok := node.ObjectIter()
 	if !ok {
-		return rf3ManifestWAL{}, errInvalidRF3Manifest
+		return rf3ManifestWAL{}, "", errInvalidRF3Manifest
 	}
-	var result rf3ManifestWAL
-	value, err := nextRF3Field(&fields, `"path"`)
-	if err != nil {
-		return result, err
+	o := newRF3Obj(&fields)
+	var path string
+	if withPath {
+		path = o.str(`"path"`, maxRF3ManifestStringBytes)
 	}
-	if result.Path, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return rf3ManifestWAL{}, err
+	keyID := o.str(`"key_id"`, raftstore.MaxKeyIDBytes)
+	var keyMaterialPath string
+	if withPath {
+		keyMaterialPath = o.str(`"key_material_path"`, maxRF3ManifestStringBytes)
+	} else {
+		keyMaterialPath = o.absPath(`"key_material_path"`, false)
 	}
-	value, err = nextRF3Field(&fields, `"key_id"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
+	result := rf3ManifestWAL{
+		KeyID: keyID, KeyMaterialPath: keyMaterialPath,
+		Options: raftstore.Options{
+			MaxFileBytes:   o.posI64(`"max_file_bytes"`),
+			MaxRecordBytes: o.posInt(`"max_record_bytes"`),
+			MaxRecords:     o.posU64(`"max_records"`),
+			MaxEntries:     o.posU64(`"max_entries"`),
+			MaxLiveBytes:   o.posI64(`"max_live_bytes"`),
+		},
 	}
-	if result.KeyID, err = rf3ManifestString(value, raftstore.MaxKeyIDBytes); err != nil {
-		return rf3ManifestWAL{}, err
+	if err := o.end(); err != nil {
+		return rf3ManifestWAL{}, "", err
 	}
-	value, err = nextRF3Field(&fields, `"key_material_path"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.KeyMaterialPath, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	value, err = nextRF3Field(&fields, `"max_file_bytes"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.Options.MaxFileBytes, err = rf3ManifestPositiveInt64(value); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	value, err = nextRF3Field(&fields, `"max_record_bytes"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.Options.MaxRecordBytes, err = rf3ManifestPositiveInt(value); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	value, err = nextRF3Field(&fields, `"max_records"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.Options.MaxRecords, err = rf3ManifestPositiveUint64(value); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	value, err = nextRF3Field(&fields, `"max_entries"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.Options.MaxEntries, err = rf3ManifestPositiveUint64(value); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	value, err = nextRF3Field(&fields, `"max_live_bytes"`)
-	if err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if result.Options.MaxLiveBytes, err = rf3ManifestPositiveInt64(value); err != nil {
-		return rf3ManifestWAL{}, err
-	}
-	if _, _, extra := fields.Next(); extra {
-		return rf3ManifestWAL{}, errInvalidRF3Manifest
-	}
-	return result, nil
+	return result, path, nil
 }
 
 func parseRF3ManifestSQL(node vibejson.Node) (rf3ManifestSQL, error) {
@@ -358,20 +261,14 @@ func parseRF3ManifestSQL(node vibejson.Node) (rf3ManifestSQL, error) {
 	if !ok {
 		return rf3ManifestSQL{}, errInvalidRF3Manifest
 	}
-	var result rf3ManifestSQL
-	values := []*string{&result.Path, &result.IdentityPath, &result.ApplyIdentityPath}
-	names := [...]string{`"path"`, `"identity_path"`, `"apply_identity_path"`}
-	for index := range names {
-		value, err := nextRF3Field(&fields, names[index])
-		if err != nil {
-			return rf3ManifestSQL{}, err
-		}
-		if *values[index], err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
-			return rf3ManifestSQL{}, err
-		}
+	o := newRF3Obj(&fields)
+	result := rf3ManifestSQL{
+		Path:              o.str(`"path"`, maxRF3ManifestStringBytes),
+		IdentityPath:      o.str(`"identity_path"`, maxRF3ManifestStringBytes),
+		ApplyIdentityPath: o.str(`"apply_identity_path"`, maxRF3ManifestStringBytes),
 	}
-	if _, _, extra := fields.Next(); extra {
-		return rf3ManifestSQL{}, errInvalidRF3Manifest
+	if err := o.end(); err != nil {
+		return rf3ManifestSQL{}, err
 	}
 	return result, nil
 }

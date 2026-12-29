@@ -115,6 +115,37 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 	return proof.splitSource(root, table, members, group, nested)
 }
 
+func loadAndCheckPreparedMember(
+	root string, table devTableProvision, schema devTableSchema, globals []sqldriver.ReplicatedGlobalIndexRelation,
+	member devClusterMember, index int, canonical bool,
+) (devPrepareManifest, error) {
+	preparePath := filepath.Join(root, fmt.Sprintf("prepare-%s-member-%d.vibejson", table.artifactStem(), index+1))
+	raw, err := readDevFile(preparePath, 1<<20)
+	if err != nil {
+		return devPrepareManifest{}, err
+	}
+	var prepare devPrepareManifest
+	if canonical {
+		if err = vibejson.Unmarshal(raw, &prepare); err != nil {
+			return devPrepareManifest{}, errors.Join(errDevCluster, err)
+		}
+		if canon, merr := marshalDevManifest(&prepare); merr != nil || !bytes.Equal(canon, raw) {
+			return devPrepareManifest{}, errors.Join(errDevCluster, merr)
+		}
+	} else if prepare, err = member.verifiedPreparation(raw); err != nil {
+		return devPrepareManifest{}, errors.Join(errDevCluster, err)
+	}
+	if prepare.Root != devMemberRoot(member) || prepare.MemberID != member.Member || prepare.StoreID != member.Store ||
+		prepare.Table != table.Table || prepare.CreateTable != table.CreateTable ||
+		!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
+		prepare.Distribution != table.distribution() || prepare.Shard != "all" || prepare.AllocationGeneration != 1 ||
+		prepare.GroupID != table.GroupID || prepare.ShardIncarnation != table.ShardIncarnation ||
+		!slices.Equal(prepare.Apply.ShardKeys, table.PrimaryKeys) || len(prepare.Members) != devClusterRF3 {
+		return devPrepareManifest{}, errDevCluster
+	}
+	return prepare, nil
+}
+
 func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvision, members []devClusterMember, group raftmember.GroupKey, nested bool) ([]byte, error) {
 	schema, route := proof.schema, proof.route
 	globals := schema.globalRelations(len(table.PrimaryKeys))
@@ -128,20 +159,9 @@ func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvi
 	var machine [sha256.Size]byte
 	var apply devPrepareApply
 	for index, member := range members {
-		preparePath := filepath.Join(root, fmt.Sprintf("prepare-%s-member-%d.vibejson", table.artifactStem(), index+1))
-		raw, readErr := readDevFile(preparePath, 1<<20)
-		if readErr != nil {
-			return nil, readErr
-		}
-		prepare, err := member.verifiedPreparation(raw)
-		if err != nil ||
-			prepare.Root != devMemberRoot(member) || prepare.MemberID != member.Member || prepare.StoreID != member.Store ||
-			prepare.Table != table.Table || prepare.CreateTable != table.CreateTable ||
-			!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
-			prepare.Distribution != table.distribution() || prepare.Shard != "all" || prepare.AllocationGeneration != 1 ||
-			prepare.GroupID != table.GroupID || prepare.ShardIncarnation != table.ShardIncarnation ||
-			!slices.Equal(prepare.Apply.ShardKeys, table.PrimaryKeys) || len(prepare.Members) != devClusterRF3 {
-			return nil, errors.Join(errDevCluster, err)
+		prepare, err := loadAndCheckPreparedMember(root, table, schema, globals, member, index, false)
+		if err != nil {
+			return nil, err
 		}
 		clusterID, clusterErr := decodeDev16(prepare.ClusterID)
 		clusterIncarnation, incarnationErr := decodeDev16(prepare.ClusterIncarnation)
@@ -284,24 +304,9 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 	var apply devPrepareApply
 	var preparedAuthority devPrepareAuthority
 	for index, member := range members {
-		preparePath := filepath.Join(root, fmt.Sprintf("prepare-%s-member-%d.vibejson", table.artifactStem(), index+1))
-		prepareRaw, readErr := readDevFile(preparePath, 1<<20)
-		if readErr != nil {
-			return readErr
-		}
-		var prepare devPrepareManifest
-		if err := vibejson.Unmarshal(prepareRaw, &prepare); err != nil {
-			return errors.Join(errDevCluster, err)
-		}
-		canonicalPrepare, marshalErr := marshalDevManifest(&prepare)
-		if marshalErr != nil || !bytes.Equal(canonicalPrepare, prepareRaw) ||
-			prepare.Root != devMemberRoot(member) || prepare.MemberID != member.Member || prepare.StoreID != member.Store ||
-			prepare.Table != table.Table || prepare.CreateTable != table.CreateTable || prepare.Distribution != table.distribution() ||
-			!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
-			prepare.Shard != "all" || prepare.AllocationGeneration != 1 || prepare.GroupID != table.GroupID ||
-			prepare.ShardIncarnation != table.ShardIncarnation || !slices.Equal(prepare.Apply.ShardKeys, table.PrimaryKeys) ||
-			len(prepare.Members) != devClusterRF3 {
-			return errors.Join(errDevCluster, marshalErr)
+		prepare, err := loadAndCheckPreparedMember(root, table, schema, globals, member, index, true)
+		if err != nil {
+			return err
 		}
 		if index == 0 {
 			apply = prepare.Apply
