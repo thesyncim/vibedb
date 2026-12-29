@@ -79,32 +79,37 @@ func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 			a.table = live
 		}
 	}
+	if a.before == nil || !a.changeMode {
+		for i := len(a.undo) - 1; i >= 0; i-- {
+			u := &a.undo[i]
+			if !a.changeMode {
+				for j := range t.fks {
+					t.fks[j].unlink(u.key)
+				}
+			}
+			if u.old == nil {
+				if a.before == nil {
+					t.rows.remove(u.key)
+				}
+				continue
+			}
+			key := u.key
+			if a.before == nil {
+				key, _ = t.rows.put(u.key, u.old)
+			}
+			if !a.changeMode {
+				for j := range t.fks {
+					f := &t.fks[j]
+					if err := f.encode(u.old); err != nil {
+						return err
+					}
+					f.link(key, f.scratch)
+				}
+			}
+		}
+	}
 	if a.before != nil {
 		t.rows = *a.before
-		a.forget()
-		return nil
-	}
-	for i := len(a.undo) - 1; i >= 0; i-- {
-		u := &a.undo[i]
-		if !a.changeMode {
-			for j := range t.fks {
-				t.fks[j].unlink(u.key)
-			}
-		}
-		if u.old == nil {
-			t.rows.remove(u.key)
-			continue
-		}
-		key, _ := t.rows.put(u.key, u.old)
-		if !a.changeMode {
-			for j := range t.fks {
-				f := &t.fks[j]
-				if err := f.encode(u.old); err != nil {
-					return err
-				}
-				f.link(key, f.scratch)
-			}
-		}
 	}
 	a.forget()
 	return nil
@@ -409,7 +414,7 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		}
 		if kind == tableaccess.Delete || c.Moves(i) {
 			privDel := kind == tableaccess.Delete && a.privateDelete
-			recordUndo := a.before == nil && !privDel
+			recordUndo := !privDel
 			var ownedOldKey string
 			if recordUndo {
 				if t.rows.columns == nil {
@@ -436,9 +441,7 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
 			return a.c.duplicateKey(byteview.String(raw))
 		}
-		if a.before == nil {
-			a.undo = append(a.undo, memoryUndo{key: key})
-		}
+		a.undo = append(a.undo, memoryUndo{key: key})
 		if !a.changeMode && old != nil && t.incoming != 0 {
 			a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
 		}
@@ -463,9 +466,7 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 	a.snapshotForWrite()
 	if fresh {
 		key, document = t.rows.insert(key, document)
-		if a.before == nil {
-			a.undo = append(a.undo, memoryUndo{key: key})
-		}
+		a.undo = append(a.undo, memoryUndo{key: key})
 	} else {
 		if t.rows.columns == nil {
 			t.rows.replace(row, document, false)
@@ -474,9 +475,7 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		} else {
 			key, document = t.rows.put(key, document)
 		}
-		if a.before == nil {
-			a.undo = append(a.undo, memoryUndo{key: key, old: old})
-		}
+		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}
 	if directory != nil {
 		directory.keep = false
