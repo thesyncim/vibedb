@@ -320,12 +320,13 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 		if p.tok.kind != tokNumber {
 			return 0, p.errHere("generate_series " + label + " must be an integer literal")
 		}
-		v, err := strconv.ParseInt(p.tok.text, 10, 64)
+		raw := p.tok.text
+		if neg {
+			raw = "-" + raw
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil {
 			return 0, p.errHere("generate_series " + label + " must be a 64-bit integer")
-		}
-		if neg {
-			v = -v
 		}
 		p.advance()
 		return v, nil

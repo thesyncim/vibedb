@@ -276,7 +276,7 @@ func (e *SetExpr) scanRecursiveCTE(kind CTEReferenceKind, scan *recursiveCTEScan
 		return
 	}
 	switch e.Kind {
-	case SetSelectExpr:
+	case SetSelectExpr, SetTableExpr:
 		e.Select.scanRecursiveCTE(true, kind, scan)
 	case SetBinaryExpr:
 		e.Left.scanRecursiveCTE(kind, scan)

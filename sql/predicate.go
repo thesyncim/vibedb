@@ -132,22 +132,20 @@ func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos 
 	if inner == nil {
 		return inner, nil
 	}
-	if p.atKeyword(kwIs) {
-		var left *ScalarExpr
-		if inner.Kind == ExprScalarTruth && !inner.Negated && inner.ScalarLeft != nil {
-			left = inner.ScalarLeft
-		} else {
-			left = p.newScalarPredicate(inner, openPos)
-		}
-		return p.parseScalarCondition(ctx, left, openPos)
-	}
-	if inner.Kind != ExprScalarTruth || inner.Negated || inner.ScalarLeft == nil {
+	if !p.atKeyword(kwIs) &&
+		(p.atKeyword(kwAnd) || p.atKeyword(kwOr) || !scalarContinues(p.tok) && !p.booleanContinues()) {
 		return inner, nil
 	}
-	if p.atKeyword(kwAnd) || p.atKeyword(kwOr) || !scalarContinues(p.tok) && !p.booleanContinues() {
-		return inner, nil
+	if inner.Kind == ExprScalarTruth && !inner.Negated && inner.ScalarLeft != nil {
+		return p.parseScalarCondition(ctx, inner.ScalarLeft, openPos)
 	}
-	return p.parseScalarCondition(ctx, inner.ScalarLeft, openPos)
+	if p.atKeyword(kwIs) || p.tok.kind == tokDoubleColon {
+		return p.parseScalarCondition(ctx, p.newScalarPredicate(inner, openPos), openPos)
+	}
+	if _, isCmp := comparisonOp(p.tok.kind); isCmp {
+		return p.parseScalarCondition(ctx, p.newScalarPredicate(inner, openPos), openPos)
+	}
+	return inner, nil
 }
 
 func (p *Parser) newScalarTruth(left *ScalarExpr, negated bool, pos int) *Expr {
@@ -324,9 +322,10 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			peek := p.lx
 			next := peek.next()
 			notPredTail = next.kind == tokIdent &&
-				(next.kw == kwIn || next.kw == kwBetween || next.kw == kwSimilar)
+				(next.kw == kwIn || next.kw == kwBetween || next.kw == kwLike || next.kw == kwIlike || next.kw == kwSimilar)
 		}
-		if _, isCmp := comparisonOp(p.tok.kind); isCmp || p.atKeyword(kwIs) || p.atKeyword(kwIn) || p.atKeyword(kwBetween) || notPredTail {
+		if _, isCmp := comparisonOp(p.tok.kind); isCmp || p.atKeyword(kwIs) || p.atKeyword(kwIn) || p.atKeyword(kwBetween) ||
+			p.atKeyword(kwLike) || p.atKeyword(kwIlike) || p.atKeyword(kwSimilar) || notPredTail {
 			left := p.newScalar(ScalarLiteral, pos)
 			left.Value = value
 			return p.parseScalarCondition(ctx, left, pos)

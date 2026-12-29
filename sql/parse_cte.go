@@ -95,24 +95,22 @@ func (p *Parser) parseWithClause() error {
 			}
 			p.advance()
 			continue
-		case !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && p.tok.kind != tokLParen:
-			return p.errHere("expected SELECT, WITH ... SELECT, or a parenthesized query expression in a common table expression body")
+		case !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) && !p.atKeyword(kwTable) && p.tok.kind != tokLParen:
+			return p.errHere("expected SELECT, WITH ... SELECT, VALUES, TABLE, or a parenthesized query expression in a common table expression body")
 		}
 
 		// activeCTEs contains only earlier siblings at this point. The current
 		// definition is appended after its body parses, which is precisely the
 		// non-recursive visibility rule.
-		var query *SelectStmt
+		var outerRanges *correlationRangeScope
+		var capture *correlationCapture
 		if p.correlation != nil && p.correlation.capture != nil {
 			// A CTE body is a nested lexical query but remains inside the
 			// containing LATERAL/predicate correlation context. Its own FROM
 			// aliases resolve first; only actual misses reach the outer scopes.
-			query, err = p.parseSubqueryScoped(
-				false, p.correlation.outerRanges, p.correlation.capture,
-			)
-		} else {
-			query, err = p.parseSubquery(false)
+			outerRanges, capture = p.correlation.outerRanges, p.correlation.capture
 		}
+		query, err := p.parseSubqueryScopedInternal(false, outerRanges, capture, true)
 		if err != nil {
 			return err
 		}
