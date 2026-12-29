@@ -316,25 +316,6 @@ func structuralIndexOfBucket(
 	return -1
 }
 
-// appendLeafRecords appends a leaf's rows in lexical order to dst as
-// build-and-mutate records. Keys and inline bytes borrow the leaf page, so the
-// caller must keep the page leased through the re-encode.
-func appendLeafRecords(
-	dst []storeio.CommonPrimaryLeafRecord, leaf *storeio.CommonPrimaryLeafView,
-) []storeio.CommonPrimaryLeafRecord {
-	it := leaf.AllRows()
-	for {
-		row, ok := it.Next()
-		if !ok {
-			break
-		}
-		dst = append(dst, storeio.CommonPrimaryLeafRecord{
-			Key: row.Key, Value: row.Value,
-		})
-	}
-	return dst
-}
-
 // fitStructuralLeaf places and encodes rows into the sole VCS1 grammar and
 // returns the planner-selected extent. Splits may assign fresh
 // stable slots because their exact-index contribution is rebuilt in the same

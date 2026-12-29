@@ -297,22 +297,30 @@ retryAfterUnifiedFold:
 			}
 			canonicalReady = true
 		}
-		leaf, workspaceErr := storeio.AdmittedPrimaryLeafForMutationWithScratch(
-			leafLease.Page(), c.storeID, resident.Bucket,
-			c.primaryLeafBounds(state),
-			c.primaryLeafMutationScratch,
+		leaf, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+			leafLease.Header(), leafLease.Page(), c.storeID, resident.Bucket,
 		)
-		if workspaceErr != nil {
+		if !ok || leaf.HasStamps() {
 			leafLease.Release()
-			if errors.Is(workspaceErr, storeio.ErrCommonPrimaryLeafFull) {
-				return false, errPrimaryLeafCapacity
+			var workspaceErr error
+			if !ok {
+				workspaceErr = fmt.Errorf("%w: non-compact primary leaf", storeio.ErrCommonPrimaryLeafCorrupt)
+			} else {
+				workspaceErr = fmt.Errorf(
+					"%w: %w: stamped stripe in a mutation workspace",
+					storeio.ErrInvalidWrite, storeio.ErrPrimaryLeafStampUnsupported,
+				)
 			}
 			if deleting {
 				return false, fmt.Errorf("admit unified delete fallback: %w", workspaceErr)
 			}
 			return false, workspaceErr
 		}
-		slot, _, _, found := leaf.LookupRawHashed(resident.Hash, keyBytes)
+		rank, found := leaf.FindKey(keyBytes)
+		var slot uint8
+		if found {
+			slot, _ = leaf.PostingSlot(rank)
+		}
 		if deleting && !found {
 			leafLease.Release()
 			return false, nil
@@ -403,7 +411,11 @@ func (c *Table) mutatePrimaryTransactionalLocked(
 		}
 		return false, err
 	}
-	slot, _, _, found := path.leaf.LookupRawHashed(path.leafRoute.Hash, keyBytes)
+	rank, found := path.leaf.FindKey(keyBytes)
+	var slot uint8
+	if found {
+		slot, _ = path.leaf.PostingSlot(rank)
+	}
 	if deleting && !found {
 		path.Release()
 		return false, nil

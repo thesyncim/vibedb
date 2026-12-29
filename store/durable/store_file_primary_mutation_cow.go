@@ -13,23 +13,26 @@ import (
 // not the row's posting, so unique terms cannot be checked against it here.
 func (c *Table) collectOldPrimaryOverflowExtents(
 	state *fileStoreState,
-	leaf *storeio.CommonPrimaryLeafView,
-	hash uint64,
+	leaf *storeio.CompactPrimaryStripeView,
 	key []byte,
 ) (storeio.PageRef, bool, error) {
-	_, oldValue, ok := leaf.LookupHashed(hash, key)
-	if !ok || !oldValue.IsOverflow() {
+	rank, ok := leaf.FindKey(key)
+	if !ok {
+		return storeio.PageRef{}, false, nil
+	}
+	head, isOverflow := leaf.OverflowRef(rank)
+	if !isOverflow {
 		return storeio.PageRef{}, false, nil
 	}
 	extents, err := c.collectPrimaryOverflowExtents(
-		c.overflowRetireScratch[:0], oldValue.Overflow,
+		c.overflowRetireScratch[:0], head,
 		c.primaryLeafBounds(state),
 	)
 	if err != nil {
 		return storeio.PageRef{}, false, err
 	}
 	c.overflowRetireScratch = extents
-	return oldValue.Overflow, true, nil
+	return head, true, nil
 }
 
 func (c *Table) cowBufferedPrimaryMutation(
@@ -38,7 +41,7 @@ func (c *Table) cowBufferedPrimaryMutation(
 	deleting, found bool,
 	slot uint8,
 	resident storeio.ResidentPrimaryRoute,
-	leaf *storeio.CommonPrimaryLeafView,
+	leaf *storeio.CompactPrimaryStripeView,
 	compactSource []byte,
 ) (
 	nextLeaf storeio.PageRef,
@@ -126,13 +129,6 @@ func (c *Table) cowBufferedPrimaryMutation(
 			NextLogicalID:     state.root.NextLogicalID + uint64(overflowPages),
 			AllocationQuantum: state.root.PageSize,
 		}
-		// leaf is already the writer-owned raw mutation workspace. Rebind its
-		// overflow-validation bounds directly; the durable input and output on
-		// either side of this bridge remain compact VCS1.
-		releaf := storeio.AdmittedCommonPrimaryLeaf(
-			leaf.PersistentBytes(), c.storeID, resident.Bucket, leafBounds,
-		)
-		preparePath.leaf = releaf
 	}
 
 	leafImage, leafBytes, _, prepareErr := c.preparePrimaryLeafMutation(
@@ -158,7 +154,7 @@ func (c *Table) cowBufferedPrimaryMutation(
 	oldOverflowVolatile := false
 	c.overflowRetireScratch = c.overflowRetireScratch[:0]
 	if found {
-		oldHead, hasOldOverflow, cErr := c.collectOldPrimaryOverflowExtents(state, leaf, resident.Hash, key)
+		oldHead, hasOldOverflow, cErr := c.collectOldPrimaryOverflowExtents(state, leaf, key)
 		if cErr != nil {
 			c.unadmitPrimaryMutationFrames()
 			return storeio.PageRef{}, false, false, cErr
@@ -553,18 +549,11 @@ func (c *Table) cowPrimaryMutation(
 		}
 		value = storeio.CommonPrimaryLeafValue{Overflow: firstRef}
 		leafBounds = c.primaryMutationLeafBounds(tx)
-		releaf, admitErr := storeio.AdmittedPrimaryLeafForMutation(
-			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket, leafBounds,
-		)
-		if admitErr != nil {
-			return storeio.PageRef{}, false, false, admitErr
-		}
-		path.leaf = releaf
 	}
 	// Retire the superseded value's overflow chain, if the replaced or deleted key
 	// held one, through the ordinary retirement accounting.
 	if found {
-		_, hasOldOverflow, cErr := c.collectOldPrimaryOverflowExtents(state, &path.leaf, path.leafRoute.Hash, key)
+		_, hasOldOverflow, cErr := c.collectOldPrimaryOverflowExtents(state, &path.leaf, key)
 		if cErr != nil {
 			return storeio.PageRef{}, false, false, cErr
 		}

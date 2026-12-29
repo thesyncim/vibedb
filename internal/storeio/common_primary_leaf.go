@@ -1,7 +1,6 @@
 package storeio
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -44,8 +43,6 @@ const (
 	commonPrimaryLeafGroupCount    = CommonPrimaryLeafNormalSlots /
 		commonPrimaryLeafGroupSize
 	commonPrimaryLeafLowerBits    = 8
-	commonPrimaryLeafControlLive  = byte(0x80)
-	commonPrimaryLeafControlTag   = byte(0x7f)
 	commonPrimaryLeafWideHash     = 128
 	commonPrimaryLeafEscapeLength = 127
 	commonPrimaryLeafPageKind     = PagePrimaryLeaf
@@ -313,8 +310,8 @@ type commonPrimaryLeafPlacer struct {
 
 // PlaceCommonPrimaryLeafRecords assigns each record its stable slot for the
 // given class and seed, writing the slot back into records in place. It is the
-// deterministic placement step a build runs before EncodeCommonPrimaryLeaf, and
-// it fails closed when the records cannot be placed within the class.
+// deterministic placement check used by planners and structural splits, and it
+// fails closed when the records cannot be placed within the class.
 func PlaceCommonPrimaryLeafRecords(
 	class CommonPrimaryLeafClass,
 	seed [16]byte,
@@ -470,19 +467,6 @@ func commonPrimaryLeafSipBack(v0, v1, v2, v3 *uint64) {
 	*v2 = bits.RotateLeft64(*v2, 32)
 }
 
-func commonPrimaryLeafValueBytes(value CommonPrimaryLeafValue) int {
-	if len(value.Inline) != 0 {
-		if value.Overflow.LogicalID != 0 {
-			return 0
-		}
-		return len(value.Inline)
-	}
-	if value.Overflow.LogicalID != 0 {
-		return PageRefSize
-	}
-	return 0
-}
-
 func commonPrimaryLeafValidateBounds(
 	bounds CommonPrimaryLeafBounds,
 ) bool {
@@ -536,280 +520,6 @@ func commonPrimaryLeafValidateExpectedRef(
 	}
 	return ref.Offset != 0 && ref.LogicalID == logicalID &&
 		commonPrimaryLeafRefInBounds(ref, bounds, CommonPrimaryLeafNarrowBytes, CommonPrimaryLeafMaxExtentBytes, commonPrimaryLeafPageKind, selectingGeneration)
-}
-
-// EncodeCommonPrimaryLeaf writes one immutable leaf image into dst from records
-// whose slots PlaceCommonPrimaryLeafRecords already assigned. It validates the
-// class, geometry, and every overflow PageRef against bounds, seals the image,
-// and returns the slice aliasing dst. It allocates nothing.
-func EncodeCommonPrimaryLeaf(
-	dst []byte,
-	class CommonPrimaryLeafClass,
-	header CommonPrimaryLeafHeader,
-	seed [16]byte,
-	records []CommonPrimaryLeafRecord,
-	bounds CommonPrimaryLeafBounds,
-) ([]byte, error) {
-	extent := int(header.PageSize)
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(header.Bucket)
-	if class.slots() == 0 || extent < CommonPrimaryLeafNarrowBytes ||
-		extent > 64<<10 || !validPhysicalPageSize(header.PageSize) ||
-		len(dst) < extent || header.StoreID == ([16]byte{}) ||
-		header.Generation == 0 || header.Generation >= uint64(1)<<48 ||
-		seed == ([16]byte{}) || len(records) > class.slots() ||
-		(extent == CommonPrimaryLeafNarrowBytes && len(records) > unifiedNarrowExtentMaxRows) ||
-		!logicalOK ||
-		!commonPrimaryLeafValidateBounds(bounds) {
-		return nil, fmt.Errorf("%w: primary leaf identity/class/bounds", ErrInvalidWrite)
-	}
-	if stampedPrimaryRecords(records) {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported)
-	}
-	layout := commonPrimaryLeafLayoutFor(class, len(records), extent)
-	heapEnd := layout.heapStart
-	for rank := range records {
-		record := &records[rank]
-		valueBytes := commonPrimaryLeafValueBytes(record.Value)
-		if len(record.Key) == 0 ||
-			len(record.Key) > CommonPrimaryLeafMaxKeyBytes ||
-			valueBytes == 0 {
-			return nil, fmt.Errorf("%w: primary leaf key/value", ErrInvalidWrite)
-		}
-		if rank != 0 && bytes.Compare(records[rank-1].Key, record.Key) >= 0 {
-			return nil, fmt.Errorf("%w: primary leaf keys not lexical", ErrInvalidWrite)
-		}
-		if record.Value.IsOverflow() &&
-			!commonPrimaryLeafValidateOverflow(
-				record.Value.Overflow, logicalID, header.Generation, bounds,
-			) {
-			return nil, fmt.Errorf(
-				"%w: primary leaf overflow ref row=%d ref=%+v leaf_generation=%d bounds=%+v",
-				ErrInvalidWrite, rank, record.Value.Overflow, header.Generation, bounds,
-			)
-		}
-		heapEnd += len(record.Key) + valueBytes
-		if len(record.Key) >= commonPrimaryLeafEscapeLength {
-			heapEnd++
-		}
-	}
-	payloadCapacity := extent - PageHeaderSize - PageTrailerSize
-	if heapEnd > payloadCapacity {
-		return nil, ErrCommonPrimaryLeafFull
-	}
-	payload, err := InitPage(dst, PageHeader{
-		StoreID: header.StoreID, Generation: header.Generation,
-		LogicalID: logicalID, PageSize: uint32(extent),
-		PayloadLength: uint32(heapEnd), Kind: commonPrimaryLeafPageKind,
-	})
-	if err != nil {
-		return nil, err
-	}
-	commonPrimaryLeafSetEnvelopeHeader(payload, class, len(records))
-	stashCount, err := encodePrimaryEnvelopeSlots(payload, &layout, class, seed, records, false)
-	if err != nil {
-		return nil, err
-	}
-	cursor := layout.heapStart
-	for rank := range records {
-		record := &records[rank]
-		commonPrimaryLeafPutBoundary(payload, &layout, rank, uint16(cursor))
-		cursor = appendPrimaryEnvelopeKey(payload, cursor, record.Key)
-		if record.Value.IsOverflow() {
-			encodePageRef(payload[cursor:cursor+PageRefSize], record.Value.Overflow)
-			cursor += PageRefSize
-		} else {
-			cursor += copy(payload[cursor:], record.Value.Inline)
-		}
-	}
-	return finishPrimaryEnvelope(dst[:extent], payload, &layout, len(records), cursor, stashCount)
-}
-
-func commonPrimaryLeafSetEnvelopeHeader(payload []byte, class CommonPrimaryLeafClass, count int) {
-	if count == 0 {
-		payload[2] = byte(class) | 0x80
-	} else {
-		payload[0] = byte(count - 1)
-		payload[2] = byte(class)
-	}
-}
-
-func encodePrimaryEnvelopeSlots(
-	payload []byte,
-	layout *commonPrimaryLeafLayout,
-	class CommonPrimaryLeafClass,
-	seed [16]byte,
-	records []CommonPrimaryLeafRecord,
-	unified bool,
-) (int, error) {
-	slotClass := class
-	label := "primary"
-	if unified {
-		slotClass = CommonPrimaryLeafWide
-		label = "unified"
-	}
-	stashCount := 0
-	var occupied [4]uint64
-	var wideHashes [CommonPrimaryLeafWideSlots - CommonPrimaryLeafNormalSlots]uint64
-	for rank := range records {
-		record := &records[rank]
-		slot := int(record.Slot)
-		if slot >= slotClass.slots() {
-			return 0, fmt.Errorf("%w: %s leaf slot", ErrInvalidWrite, label)
-		}
-		bit := uint64(1) << uint(slot&63)
-		if occupied[slot>>6]&bit != 0 {
-			return 0, fmt.Errorf("%w: duplicate %s leaf slot", ErrInvalidWrite, label)
-		}
-		occupied[slot>>6] |= bit
-		hash := commonPrimaryLeafHash(seed, record.Key)
-		if slot < CommonPrimaryLeafNormalSlots {
-			if !commonPrimaryLeafNormalCandidate(hash, record.Slot) {
-				return 0, fmt.Errorf("%w: %s leaf candidate slot", ErrInvalidWrite, label)
-			}
-			payload[layout.controlStart+slot] =
-				commonPrimaryLeafControlLive | byte(hash>>57)
-			payload[layout.normalRankStart+slot] = byte(rank)
-		} else {
-			stash := slot - CommonPrimaryLeafNormalSlots
-			payload[layout.stashBitmap+stash/8] |= byte(1) << uint(stash&7)
-			payload[layout.stashRankStart+stash] = byte(rank)
-			wideHashes[stash] = hash
-			stashCount++
-		}
-		commonPrimaryLeafPutKeyLength(payload, layout, rank, len(record.Key))
-		if record.Value.IsOverflow() {
-			payload[layout.overflowStart+rank/8] |= byte(1) << uint(rank&7)
-		}
-	}
-	if slotClass == CommonPrimaryLeafWide {
-		for stash, hash := range wideHashes {
-			if payload[layout.stashBitmap+stash/8]&(byte(1)<<uint(stash&7)) == 0 {
-				continue
-			}
-			commonPrimaryLeafInsertWideHash(payload, *layout, hash, stash)
-		}
-	}
-	return stashCount, nil
-}
-
-func appendPrimaryEnvelopeKey(payload []byte, cursor int, key []byte) int {
-	if len(key) >= commonPrimaryLeafEscapeLength {
-		payload[cursor] = byte(len(key) - 1)
-		cursor++
-	}
-	return cursor + copy(payload[cursor:], key)
-}
-
-func finishPrimaryEnvelope(page, payload []byte, layout *commonPrimaryLeafLayout, count, cursor, stashCount int) ([]byte, error) {
-	commonPrimaryLeafPutBoundary(payload, layout, count, uint16(cursor))
-	commonPrimaryLeafBuildCheckpoints(payload, layout, count+1)
-	if stashCount >= 0 {
-		payload[1] = byte(stashCount)
-	}
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
-}
-
-func commonPrimaryLeafInsertWideHash(
-	payload []byte, layout commonPrimaryLeafLayout, hash uint64, stash int,
-) {
-	home := int(hash>>32) & (commonPrimaryLeafWideHash - 1)
-	for probe := range commonPrimaryLeafWideHash {
-		at := layout.stashHashStart +
-			(home+probe)&(commonPrimaryLeafWideHash-1)
-		if payload[at] == 0 {
-			payload[at] = byte(stash + 1)
-			return
-		}
-	}
-	panic("common primary leaf wide directory full")
-}
-
-func commonPrimaryLeafPutKeyLength(
-	payload []byte, layout *commonPrimaryLeafLayout, rank, length int,
-) {
-	code := min(length, commonPrimaryLeafEscapeLength)
-	bit := rank * 7
-	at := layout.keyLengthStart + bit/8
-	shift := uint(bit & 7)
-	word := uint16(payload[at]) | uint16(code)<<shift
-	if at+1 < layout.overflowStart {
-		word |= uint16(payload[at+1]) << 8
-	}
-	payload[at] = byte(word)
-	if at+1 < layout.overflowStart {
-		payload[at+1] = byte(word >> 8)
-	}
-}
-
-func commonPrimaryLeafKeyCode(
-	payload []byte, layout *commonPrimaryLeafLayout, rank int,
-) int {
-	bit := rank * 7
-	at := layout.keyLengthStart + bit/8
-	shift := uint(bit & 7)
-	word := uint16(payload[at])
-	if at+1 < layout.overflowStart {
-		word |= uint16(payload[at+1]) << 8
-	}
-	return int(word>>shift) & 0x7f
-}
-
-func commonPrimaryLeafPutBoundary(
-	payload []byte, layout *commonPrimaryLeafLayout,
-	index int, offset uint16,
-) {
-	payload[layout.lowStart+index] = byte(offset)
-	position := int(offset>>commonPrimaryLeafLowerBits) + index
-	payload[layout.highStart+position/8] |= byte(1) << uint(position&7)
-}
-
-func commonPrimaryLeafBuildCheckpoints(
-	payload []byte, layout *commonPrimaryLeafLayout, boundaries int,
-) {
-	for index := 0; index < boundaries; index += layout.checkpointStride {
-		position, ok := commonPrimaryLeafSelectFromStart(
-			payload, layout, index,
-		)
-		if !ok {
-			panic("common primary leaf invalid boundary bitmap")
-		}
-		at := layout.checkpointStart +
-			(index/layout.checkpointStride)*layout.checkpointWidth
-		if layout.checkpointWidth == 1 {
-			if position > 255 {
-				panic("common primary leaf one-byte checkpoint overflow")
-			}
-			payload[at] = byte(position)
-		} else {
-			binary.LittleEndian.PutUint16(payload[at:], uint16(position))
-		}
-	}
-}
-
-func commonPrimaryLeafSelectFromStart(
-	payload []byte, layout *commonPrimaryLeafLayout, target int,
-) (int, bool) {
-	remaining := target
-	for byteIndex := 0; byteIndex < layout.highBytes; byteIndex++ {
-		value := payload[layout.highStart+byteIndex]
-		count := bits.OnesCount8(value)
-		if remaining >= count {
-			remaining -= count
-			continue
-		}
-		for value != 0 {
-			bit := bits.TrailingZeros8(value)
-			if remaining == 0 {
-				return byteIndex*8 + bit, true
-			}
-			value &= value - 1
-			remaining--
-		}
-	}
-	return 0, false
 }
 
 func commonPrimaryLeafOverlaps(dst, src []byte) bool {

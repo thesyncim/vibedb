@@ -2,6 +2,7 @@ package durable
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -220,28 +221,7 @@ func (c *Table) highestRelocatableOverflowEndLocked(
 		}
 		return maxEnd
 	}
-	view := storeio.AdmittedCommonPrimaryLeaf(
-		lease.Page(), c.storeID, route.Bucket, bounds,
-	)
-	if !view.HasOverflowRows() {
-		return 0
-	}
-	it := view.AllRows()
-	for {
-		_, raw, isOverflow, ok := it.NextRawBorrowed()
-		if !ok {
-			break
-		}
-		if !isOverflow {
-			continue
-		}
-		ref := storeio.DecodePrimaryOverflowRef(raw)
-		if !c.hasLowerHoleForOverflowLocked(ref, fileEnd) {
-			continue
-		}
-		maxEnd = max(maxEnd, ref.Offset+uint64(ref.Length))
-	}
-	return maxEnd
+	return 0
 }
 
 func (c *Table) hasLowHoleForTailTargetLocked(
@@ -290,7 +270,10 @@ func (c *Table) stageTailRelocatedLeafLocked(
 	} else if storeio.PrimaryLeafClassPayload(path.leafLease.Payload()) == storeio.CommonPrimaryLeafCompact {
 		leafPage, aborted, err = c.stageCompactTailLeafLocked(tx, state, path, generation, leafBounds, ovReloc)
 	} else {
-		leafPage, err = c.stageCommonTailLeafLocked(tx, state, path, generation, leafBounds, ovReloc)
+		return storeio.PageRef{}, false, fmt.Errorf(
+			"%w: unsupported primary leaf class %d",
+			storeio.ErrCommonPrimaryLeafCorrupt, storeio.PrimaryLeafClassPayload(path.leafLease.Payload()),
+		)
 	}
 	if err != nil || aborted {
 		return storeio.PageRef{}, aborted, err
@@ -387,52 +370,6 @@ func (c *Table) stageCompactTailLeafLocked(
 	}
 	copy(leafPage.Bytes(), image)
 	return leafPage, false, nil
-}
-
-func (c *Table) stageCommonTailLeafLocked(
-	tx *storeio.WriteTransaction,
-	state *fileStoreState,
-	path *filePrimaryMutationPath,
-	generation uint64,
-	leafBounds storeio.CommonPrimaryLeafBounds,
-	ovReloc *tailOverflowReloc,
-) (storeio.TransactionPage, error) {
-	srcLeafPage := path.leafLease.Page()
-	leafPage, err := tx.AllocateLow(
-		storeio.PagePrimaryLeaf, path.leafRoute.Ref.Length, path.leafRoute.Ref.LogicalID,
-	)
-	if err != nil {
-		return storeio.TransactionPage{}, err
-	}
-	leafView := storeio.AdmittedCommonPrimaryLeaf(
-		srcLeafPage, c.storeID, path.leafRoute.Bucket, leafBounds,
-	)
-	if ovReloc.budget <= 0 || !leafView.HasOverflowRows() {
-		if err = storeio.CopyPageWithGeneration(leafPage.Bytes(), srcLeafPage, generation); err != nil {
-			return storeio.TransactionPage{}, err
-		}
-		return leafPage, nil
-	}
-	header := path.leafLease.Header()
-	header.Generation = generation
-	payload, err := storeio.InitPage(leafPage.Bytes(), header)
-	if err != nil {
-		return storeio.TransactionPage{}, err
-	}
-	copy(payload, path.leafLease.Payload())
-	if err = leafView.RewriteOverflowRefs(
-		payload, func(head storeio.PageRef) (storeio.PageRef, error) {
-			return c.relocateOverflowChainLowLocked(
-				tx, state.fileEnd, head, leafBounds, generation, ovReloc,
-			)
-		},
-	); err != nil {
-		return storeio.TransactionPage{}, err
-	}
-	if _, err = storeio.SealPage(leafPage.Bytes()); err != nil {
-		return storeio.TransactionPage{}, err
-	}
-	return leafPage, nil
 }
 
 func tailRelocationImproved(

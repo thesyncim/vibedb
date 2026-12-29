@@ -171,6 +171,11 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 		lease.Release()
 		return encodeErr
 	}
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafColumnar {
+		class := storeio.PrimaryLeafClassPayload(lease.Payload())
+		lease.Release()
+		return fmt.Errorf("%w: unsupported primary leaf class %d", storeio.ErrCommonPrimaryLeafCorrupt, class)
+	}
 	// Draw the checkpointed leaf toward its sorted-rank target rather than its
 	// last physical offset, so churn pulls each leaf back into lexical order
 	// instead of scattering it. See primaryLeafPlacementHint.
@@ -183,48 +188,9 @@ func (cut *primaryCheckpointCut) foldSerial(lane *primaryFoldLane, pending *file
 		lease.Release()
 		return allocateErr
 	}
-	header.Generation = generation
-	var initErr error
-	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
-		initErr = storeio.RestampColumnarPrimaryLeafPage(
-			page.Bytes(), lease.Page(), generation, pending.leafRoute.Bucket,
-		)
-	} else {
-		var payload []byte
-		payload, initErr = storeio.InitPage(
-			page.Bytes(), header,
-		)
-		if initErr == nil {
-			copy(payload, lease.Payload())
-			// A leaf carrying a volatile overflow head must have its chain minted
-			// durable in this checkpoint transaction and its head patched to the
-			// durable one in place before the leaf seals; a head the base already
-			// made durable is carried forward untouched. Reading the volatile chain
-			// resolves against the visible bounds it was minted under.
-			view := storeio.AdmittedCommonPrimaryLeaf(
-				lease.Page(), c.storeID, pending.leafRoute.Bucket,
-				c.primaryLeafBounds(visible),
-			)
-			if view.HasOverflowRows() {
-				initErr = view.RewriteOverflowRefs(
-					payload, func(head storeio.PageRef) (storeio.PageRef, error) {
-						if head.Offset < base.fileEnd {
-							return head, nil
-						}
-						// The volatile chain is superseded by the durable one minted
-						// here; restaging records its extents so their memory-only
-						// frames drop once this checkpoint publishes.
-						return c.restagePrimaryOverflowChain(
-							tx, head, c.primaryLeafBounds(visible), generation,
-						)
-					},
-				)
-			}
-			if initErr == nil {
-				_, initErr = storeio.SealPage(page.Bytes())
-			}
-		}
-	}
+	initErr := storeio.RestampColumnarPrimaryLeafPage(
+		page.Bytes(), lease.Page(), generation, pending.leafRoute.Bucket,
+	)
 	lease.Release()
 	if initErr != nil {
 		return initErr

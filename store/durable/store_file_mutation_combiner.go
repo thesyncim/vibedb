@@ -2,6 +2,7 @@ package durable
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -343,7 +344,6 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 		return false, err
 	}
 	defer lease.Release()
-	page := lease.Page()
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafCompact {
 		leaf, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
@@ -365,15 +365,10 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 		}
 		return found, nil
 	}
-	leaf, err := storeio.AdmittedPrimaryLeafForMutationWithScratch(
-		page, c.storeID, route.Bucket,
-		c.primaryLeafBounds(&state), c.primaryLeafMutationScratch,
+	return false, fmt.Errorf(
+		"%w: unsupported primary leaf class %d",
+		storeio.ErrCommonPrimaryLeafCorrupt, storeio.PrimaryLeafClassPayload(lease.Payload()),
 	)
-	if err != nil {
-		return false, err
-	}
-	_, _, _, found := leaf.LookupRawHashed(route.Hash, key)
-	return found, nil
 }
 
 func (c *Table) applyPrimaryMutationDirect(

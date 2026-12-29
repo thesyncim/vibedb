@@ -150,7 +150,6 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	if err != nil {
 		return nil, err
 	}
-	leafBounds := c.primaryLeafBounds(visible)
 	for index := range lineage.leaves {
 		leaf := &lineage.leaves[index]
 		bucketValue, bucketOK := storeio.MakeTabletLocalIdentityBucket(
@@ -199,31 +198,9 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 			}
 			copy(page.Bytes(), image)
 		} else {
-			view := storeio.AdmittedCommonPrimaryLeaf(
-				lease.Page(), c.storeID, bucket, leafBounds,
-			)
-			if view.HasOverflowRows() {
-				lease.Release()
-				return nil, ErrCheckpointGroupPressure
-			}
-			header.Generation = generation
-			page, acquireErr = tx.AllocateNear(
-				storeio.PagePrimaryLeaf, header.PageSize, leaf.volatile.LogicalID,
-				primaryLeafPlacementHint(bucket, layout.DataStart),
-			)
-			if acquireErr != nil {
-				lease.Release()
-				return nil, acquireErr
-			}
-			payload, initErr := storeio.InitPage(page.Bytes(), header)
-			if initErr == nil {
-				copy(payload, lease.Payload())
-				_, initErr = storeio.SealPage(page.Bytes())
-			}
+			class := storeio.PrimaryLeafClassPayload(lease.Payload())
 			lease.Release()
-			if initErr != nil {
-				return nil, initErr
-			}
+			return nil, fmt.Errorf("%w: unsupported primary leaf class %d", storeio.ErrCommonPrimaryLeafCorrupt, class)
 		}
 		if stageErr := page.Stage(); stageErr != nil {
 			return nil, stageErr
