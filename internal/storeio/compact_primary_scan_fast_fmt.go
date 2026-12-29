@@ -76,18 +76,23 @@ var compactDateYearPrefix = func() (out [204]uint64) {
 	return
 }()
 
+// writeCompactDate1900 writes exact 12 bytes "\"YYYY-MM-DD\"" for ordinals in
+// 1900-03-01..2099-12-31 (694020..767008).
+func writeCompactDate1900(dst []byte, ordinal int32) {
+	// 2939745 == floor(2^32 / 1461) + 1 is exact across this range.
+	d := uint64(ordinal - 694020)
+	cycle := (d * 2939745) >> 32
+	packed := compactDateTail6[d-cycle*1461]
+	yr := compactDateYearPrefix[cycle*4+(packed>>56)]
+	binary.LittleEndian.PutUint64(dst, yr|packed<<40)
+	binary.LittleEndian.PutUint32(dst[8:], uint32(packed>>24))
+}
+
 // writeCompactDate12Fast writes exact 12 bytes "\"YYYY-MM-DD\"" into dst[:12].
 func writeCompactDate12Fast(dst []byte, ordinal int32) {
 	_ = dst[11]
 	if uint32(ordinal-694020) < 767009-694020 {
-		// 1900-03-01..2099-12-31 has an exact 1461-day 4-year cycle (2000 is leap).
-		// 2939745 == floor(2^32 / 1461) + 1 is exact across this range.
-		d := uint64(ordinal - 694020)
-		cycle := (d * 2939745) >> 32
-		packed := compactDateTail6[d-cycle*1461]
-		yr := compactDateYearPrefix[cycle*4+(packed>>56)]
-		binary.LittleEndian.PutUint64(dst, yr|packed<<40)
-		binary.LittleEndian.PutUint32(dst[8:], uint32(packed>>24))
+		writeCompactDate1900(dst, ordinal)
 		return
 	}
 	writeCompactDate12Slow(dst, ordinal)
@@ -216,44 +221,11 @@ func scanCopyTiny(dst, src []byte) int {
 		*(*[16]byte)(dst) = *(*[16]byte)(src[:16])
 		return n
 	}
-	return scanCopyTinySlow(dst, src)
-}
-
-func scanCopyTinySlow(dst, src []byte) int {
-	n := len(src)
 	if n <= 32 && cap(src) >= 32 {
 		*(*[32]byte)(dst) = *(*[32]byte)(src[:32])
 		return n
 	}
-	if n > 16 {
-		return scanCopyFast(dst, src)
-	}
-	if n >= 8 {
-		binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
-		binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
-		return n
-	}
-	return scanCopyUnder8(dst, src)
-}
-
-func scanCopyUnder8(dst, src []byte) int {
-	n := len(src)
-	if n >= 4 {
-		binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
-		binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
-		return n
-	}
-	if n == 0 {
-		return 0
-	}
-	dst[0] = src[0]
-	if n > 1 {
-		dst[n-1] = src[n-1]
-		if n == 3 {
-			dst[1] = src[1]
-		}
-	}
-	return n
+	return scanCopyFast(dst, src)
 }
 
 var scanPow10 = [7]int64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000}

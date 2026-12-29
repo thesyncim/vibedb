@@ -236,11 +236,7 @@ func (stripe *CompactPrimaryStripeView) loadInplaceShapeCache(shape int, out *in
 		refHole := int16(-1)
 		isDep := st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD
 		if hasVCC1Flag && isDep {
-			minHdr := vccCrossDeltaHdrBytes
-			if st.kind == compactStreamCrossFD {
-				minHdr = vccCrossFDHdrBytes
-			}
-			if len(st.data) < minHdr {
+			if len(st.data) < vccCrossMinHdr(st.kind) {
 				return false
 			}
 			rh := int(binary.LittleEndian.Uint16(st.data[0:]))
@@ -283,25 +279,7 @@ func (stripe *CompactPrimaryStripeView) findKeyFrom(key []byte, minRank int) (in
 		stripe.key.kind == compactStreamAlphabet || stripe.key.kind == compactStreamDelta || stripe.key.kind == compactStreamDeltaPack {
 		return stripe.FindKey(key)
 	}
-	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	lo, hi := minRank, stripe.rows
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		candidate, ok := stripe.key.appendValue(scratch[:0], mid)
-		if !ok {
-			return 0, false
-		}
-		if bytes.Compare(candidate, key) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo >= stripe.rows {
-		return 0, false
-	}
-	candidate, ok := stripe.key.appendValue(scratch[:0], lo)
-	return lo, ok && bytes.Equal(candidate, key)
+	return stripe.binarySearchKeyFrom(key, minRank, true)
 }
 
 func (stripe *CompactPrimaryStripeView) collectInplaceScalarPatchWrite(
@@ -391,10 +369,8 @@ func TryPatchCompactLeafInPlaceReplacements(
 			return nil, 0, false, nil
 		}
 		if dup == nil {
-			for prev := 0; prev < i; prev++ {
-				if bytes.Equal(replacements[prev].Key, rep.Key) {
-					return nil, 0, false, nil
-				}
+			if hasDuplicateReplacementKey(replacements, i) {
+				return nil, 0, false, nil
 			}
 		} else {
 			mask := uint64(len(dup.slots) - 1)

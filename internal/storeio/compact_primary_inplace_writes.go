@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"math"
 )
 
 func (stream *compactStreamView) recordVCCRef(
@@ -195,10 +194,10 @@ func applyInplaceColumnWrites(
 			crc = CRC32CPatchBytes(oldCRC, stripe.page[24:32], page[24:32], trailer-32)
 		}
 	}
-	if useInc {
-		var oldBuf [16]byte
-		for i := range writes {
-			w := writes[i]
+	var oldBuf [16]byte
+	for i := range writes {
+		w := writes[i]
+		if useInc {
 			byteStart := w.bitOff >> 3
 			byteEnd := (w.bitOff + int(w.width) + 7) >> 3
 			pageStart := PageHeaderSize + w.dataOff + byteStart
@@ -208,16 +207,11 @@ func applyInplaceColumnWrites(
 				copy(oldBuf[:n], page[pageStart:pageEnd])
 				compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
 				crc = CRC32CPatchBytes(crc, oldBuf[:n], page[pageStart:pageEnd], trailer-pageEnd)
-			} else {
-				compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
-				useInc = false
+				continue
 			}
+			useInc = false
 		}
-	} else {
-		for i := range writes {
-			w := writes[i]
-			compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
-		}
+		compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
 	}
 	if useInc {
 		binary.LittleEndian.PutUint32(page[trailer:trailer+4], crc)
@@ -325,6 +319,37 @@ func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
 	}
 }
 
+func inplaceFixedDeltaWrite(stream *compactStreamView, streamDataOff, hdrLen, maxWidth, coord int, lo, val int64) (inplaceColumnWrite, bool, bool) {
+	width := int(stream.width)
+	if width > maxWidth || val < lo {
+		return inplaceColumnWrite{}, false, false
+	}
+	delta := uint64(val) - uint64(lo)
+	var maxDelta uint64
+	if width > 0 {
+		maxDelta = (^uint64(0) >> (64 - uint(maxWidth))) >> (uint(maxWidth) - uint(width))
+	}
+	if delta > maxDelta {
+		return inplaceColumnWrite{}, false, false
+	}
+	if width == 0 {
+		return inplaceColumnWrite{}, false, true
+	}
+	bitOff := coord * width
+	if (bitOff+width+7)/8 > len(stream.data)-hdrLen {
+		return inplaceColumnWrite{}, false, false
+	}
+	if compactReadBits(stream.data[hdrLen:], bitOff, width) == delta {
+		return inplaceColumnWrite{}, false, true
+	}
+	return inplaceColumnWrite{
+		dataOff: streamDataOff + hdrLen,
+		bitOff:  bitOff,
+		width:   uint8(width),
+		value:   delta,
+	}, true, true
+}
+
 func (stream *compactStreamView) computeInplaceColumnWrite(
 	streamDataOff int,
 	coord int,
@@ -337,7 +362,7 @@ func (stream *compactStreamView) computeInplaceColumnWrite(
 	width := int(stream.width)
 	switch stream.kind {
 	case compactStreamFOR:
-		if len(stream.data) < 8 || width > 64 {
+		if len(stream.data) < 8 {
 			return inplaceColumnWrite{}, false, false
 		}
 		val, valid := CanonicalIntValue(newValue)
@@ -345,70 +370,18 @@ func (stream *compactStreamView) computeInplaceColumnWrite(
 			return inplaceColumnWrite{}, false, false
 		}
 		lo := int64(binary.LittleEndian.Uint64(stream.data))
-		if val < lo {
-			return inplaceColumnWrite{}, false, false
-		}
-		delta := uint64(val) - uint64(lo)
-		var maxDelta uint64
-		if width > 0 {
-			maxDelta = ^uint64(0) >> (64 - uint(width))
-		}
-		if delta > maxDelta {
-			return inplaceColumnWrite{}, false, false
-		}
-		if width == 0 {
-			return inplaceColumnWrite{}, false, true
-		}
-		bitOff := coord * width
-		if (bitOff+width+7)/8 > len(stream.data)-8 {
-			return inplaceColumnWrite{}, false, false
-		}
-		if compactReadBits(stream.data[8:], bitOff, width) == delta {
-			return inplaceColumnWrite{}, false, true
-		}
-		return inplaceColumnWrite{
-			dataOff: streamDataOff + 8,
-			bitOff:  bitOff,
-			width:   uint8(width),
-			value:   delta,
-		}, true, true
+		return inplaceFixedDeltaWrite(stream, streamDataOff, 8, 64, coord, lo, val)
 
 	case compactStreamDate:
-		if len(stream.data) < 4 || width > 32 {
+		if len(stream.data) < 4 {
 			return inplaceColumnWrite{}, false, false
 		}
 		ordinal, valid := compactDateOrdinal(newValue)
 		if !valid {
 			return inplaceColumnWrite{}, false, false
 		}
-		lo := int32(binary.LittleEndian.Uint32(stream.data))
-		if ordinal < lo {
-			return inplaceColumnWrite{}, false, false
-		}
-		delta := uint64(uint32(ordinal) - uint32(lo))
-		var maxDelta uint64
-		if width > 0 {
-			maxDelta = uint64(math.MaxUint32) >> (32 - uint(width))
-		}
-		if delta > maxDelta {
-			return inplaceColumnWrite{}, false, false
-		}
-		if width == 0 {
-			return inplaceColumnWrite{}, false, true
-		}
-		bitOff := coord * width
-		if (bitOff+width+7)/8 > len(stream.data)-4 {
-			return inplaceColumnWrite{}, false, false
-		}
-		if compactReadBits(stream.data[4:], bitOff, width) == delta {
-			return inplaceColumnWrite{}, false, true
-		}
-		return inplaceColumnWrite{
-			dataOff: streamDataOff + 4,
-			bitOff:  bitOff,
-			width:   uint8(width),
-			value:   delta,
-		}, true, true
+		lo := int64(int32(binary.LittleEndian.Uint32(stream.data)))
+		return inplaceFixedDeltaWrite(stream, streamDataOff, 4, 32, coord, lo, int64(ordinal))
 
 	case compactStreamDictionary:
 		if stream.dictCount <= 0 {

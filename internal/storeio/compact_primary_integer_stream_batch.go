@@ -90,19 +90,15 @@ func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder
 		}
 		dec.kind = intFastGeneric
 		return true
-	case compactStreamDelta:
-		if !unifiedCompactIntegerStreamExactDeltaKind(v, false) {
+	case compactStreamDelta, compactStreamDeltaPack:
+		packed := v.kind == compactStreamDeltaPack
+		if !unifiedCompactIntegerStreamExactDeltaKind(v, packed) {
 			return false
 		}
 		dec.kind = intFastDelta
-		dec.data = v.data
-		dec.deltaRow = -1
-		return true
-	case compactStreamDeltaPack:
-		if !unifiedCompactIntegerStreamExactDeltaKind(v, true) {
-			return false
+		if packed {
+			dec.kind = intFastDeltaPack
 		}
-		dec.kind = intFastDeltaPack
 		dec.data = v.data
 		dec.deltaRow = -1
 		return true
@@ -151,6 +147,29 @@ func unpack7x32(dst *[32]int64, base int64, dict *[256]int64, data []byte, byteO
 	}
 }
 
+func unpack7Batch(dst *[32]int64, base int64, dict *[256]int64, data []byte, row, n int) {
+	byteOff := (row >> 3) * 7
+	if n == 32 && byteOff+30 <= len(data) {
+		unpack7x32(dst, base, dict, data, byteOff)
+		return
+	}
+	unpackReservoir(dst, base, dict, data, byteOff, 7, n)
+}
+
+func unpack4Tail(dst *[32]int64, base int64, dict *[256]int64, src []byte, n int) {
+	for i := range n {
+		b := src[i>>1]
+		if i&1 != 0 {
+			b >>= 4
+		}
+		if dict != nil {
+			dst[i] = dict[b&0x0f]
+		} else {
+			dst[i] = base + int64(b&0x0f)
+		}
+	}
+}
+
 // decodeBatch fills dst[:n] for rows [row, row+n). row must be a multiple of
 // 32 (guaranteeing byte alignment for every packed bit width) and 1 <= n <= 32.
 func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool {
@@ -191,21 +210,9 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				}
 				return true
 			}
-			src := d.data[row>>1:]
-			for i := range n {
-				b := src[i>>1]
-				if i&1 != 0 {
-					b >>= 4
-				}
-				dst[i] = dict[b&0x0f]
-			}
+			unpack4Tail(dst, 0, dict, d.data[row>>1:], n)
 		case 7:
-			byteOff := (row >> 3) * 7
-			if n == 32 && byteOff+30 <= len(d.data) {
-				unpack7x32(dst, 0, dict, d.data, byteOff)
-				return true
-			}
-			unpackReservoir(dst, 0, dict, d.data, byteOff, 7, n)
+			unpack7Batch(dst, 0, dict, d.data, row, n)
 		case 8:
 			src := d.data[row : row+n]
 			for i, b := range src {
@@ -228,21 +235,9 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				compactUnpackFOR4x32SIMD(dst, (*[16]uint8)(d.data[row>>1:]), base)
 				return true
 			}
-			src := d.data[row>>1:]
-			for i := range n {
-				b := src[i>>1]
-				if i&1 != 0 {
-					b >>= 4
-				}
-				dst[i] = base + int64(b&0x0f)
-			}
+			unpack4Tail(dst, base, nil, d.data[row>>1:], n)
 		case 7:
-			byteOff := (row >> 3) * 7
-			if n == 32 && byteOff+30 <= len(d.data) {
-				unpack7x32(dst, base, nil, d.data, byteOff)
-				return true
-			}
-			unpackReservoir(dst, base, nil, d.data, byteOff, 7, n)
+			unpack7Batch(dst, base, nil, d.data, row, n)
 		case 8:
 			if n == 32 {
 				compactUnpackFOR8x32SIMD(dst, (*[32]uint8)(d.data[row:row+32]), base)

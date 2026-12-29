@@ -69,6 +69,30 @@ func (v *compactStreamView) uvarintDeltaIntegerSeq(
 	return value, block, steps, value, cursor, true
 }
 
+func copyCompactPointValBytes(val CompactPointValue, raw []byte, valueBuf *[]byte) CompactPointValue {
+	switch val.Kind {
+	case CompactPointString, CompactPointRaw:
+		start := len(*valueBuf)
+		*valueBuf = append(*valueBuf, raw...)
+		copied := (*valueBuf)[start:]
+		val.Raw = copied
+		if val.Kind == CompactPointString {
+			val.Text = copied[1 : len(copied)-1]
+		}
+	case CompactPointNull:
+		val.Raw = compactJSONNull
+	case CompactPointBool:
+		if val.BoolVal {
+			val.Raw = compactJSONTrue
+		} else {
+			val.Raw = compactJSONFalse
+		}
+	case CompactPointInt64:
+		val.Raw = nil
+	}
+	return val
+}
+
 func (sc *MaskProjectScratch) decodeDictCached(st *compactStreamView, id int, seen *uint64) (CompactPointValue, bool) {
 	if id >= 0 && id < 64 && *seen&(uint64(1)<<uint(id)) != 0 {
 		return sc.dictVals[id], true
@@ -81,17 +105,7 @@ func (sc *MaskProjectScratch) decodeDictCached(st *compactStreamView, id int, se
 	if !ok {
 		return CompactPointValue{}, false
 	}
-	if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
-		start := len(sc.valueBuf)
-		sc.valueBuf = append(sc.valueBuf, raw...)
-		copied := sc.valueBuf[start:]
-		val.Raw = copied
-		if val.Kind == CompactPointString {
-			val.Text = copied[1 : len(copied)-1]
-		}
-	} else {
-		val.Raw = nil
-	}
+	val = copyCompactPointValBytes(val, raw, &sc.valueBuf)
 	if id >= 0 && id < 64 {
 		sc.dictVals[id] = val
 		*seen |= uint64(1) << uint(id)
@@ -155,35 +169,19 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 		return true
 	}
 	switch st.kind {
-	case compactStreamDeltaPack:
+	case compactStreamDeltaPack, compactStreamDelta:
+		isPacked := st.kind == compactStreamDeltaPack
 		primed := false
-		var dpBlock, dpSteps, dpBitPos int
-		var dpVal int64
+		var blk, stp, pos int
+		var iv, prevVal int64
 		for ri, rank := range ranks {
 			coord := st.shapeCoordinate(rank, ords[ri])
-			var iv int64
 			var ok bool
-			iv, dpBlock, dpSteps, dpVal, dpBitPos, ok = st.packedDeltaIntegerSeq(
-				0, coord, primed, dpBlock, dpSteps, dpVal, dpBitPos,
-			)
-			if !ok {
-				return false
+			if isPacked {
+				iv, blk, stp, prevVal, pos, ok = st.packedDeltaIntegerSeq(0, coord, primed, blk, stp, prevVal, pos)
+			} else {
+				iv, blk, stp, prevVal, pos, ok = st.uvarintDeltaIntegerSeq(0, coord, primed, blk, stp, prevVal, pos)
 			}
-			primed = true
-			cols[ri] = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
-		}
-		return true
-	case compactStreamDelta:
-		primed := false
-		var uvBlock, uvSteps, uvCursor int
-		var uvVal int64
-		for ri, rank := range ranks {
-			coord := st.shapeCoordinate(rank, ords[ri])
-			var iv int64
-			var ok bool
-			iv, uvBlock, uvSteps, uvVal, uvCursor, ok = st.uvarintDeltaIntegerSeq(
-				0, coord, primed, uvBlock, uvSteps, uvVal, uvCursor,
-			)
 			if !ok {
 				return false
 			}
@@ -287,16 +285,11 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 					if !ok {
 						return false
 					}
-					if plainStr {
-						raw := sc.valueBuf[start:]
-						cols[ri] = CompactPointValue{Kind: CompactPointString, Text: raw[1 : len(raw)-1], Raw: raw}
-					} else {
-						val, vok := parseCompactPointScalar(sc.valueBuf[start:], sc.KeepRaw)
-						if !vok {
-							return false
-						}
-						cols[ri] = val
+					val, vok := parseMaskScalar(sc.valueBuf[start:], plainStr, sc.KeepRaw)
+					if !vok {
+						return false
 					}
+					cols[ri] = val
 				}
 				return true
 			}
@@ -319,16 +312,11 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 					return false
 				}
 				sc.valueBuf = out
-				if plainStr {
-					raw := out[start:]
-					cols[ri] = CompactPointValue{Kind: CompactPointString, Text: raw[1 : len(raw)-1], Raw: raw}
-				} else {
-					val, vok := parseCompactPointScalar(out[start:], sc.KeepRaw)
-					if !vok {
-						return false
-					}
-					cols[ri] = val
+				val, vok := parseMaskScalar(out[start:], plainStr, sc.KeepRaw)
+				if !vok {
+					return false
 				}
+				cols[ri] = val
 			}
 			return true
 		}

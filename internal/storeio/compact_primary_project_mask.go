@@ -237,34 +237,22 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 	}
 	if len(v.slots) == 0 {
 		// Dense stripe: rank == posting slot ID.
-		if !needKeys && len(v.overflow) == 0 {
-			for wordIdx, word := range selected {
-				for ; word != 0; word &= word - 1 {
-					rank := wordIdx*64 + bits.TrailingZeros64(word)
-					if rank < first {
-						continue
-					}
-					if rank >= last {
-						break
-					}
+		fastDense := !needKeys && len(v.overflow) == 0
+		for wordIdx, word := range selected {
+			for ; word != 0; word &= word - 1 {
+				rank := wordIdx*64 + bits.TrailingZeros64(word)
+				if rank < first {
+					continue
+				}
+				if rank >= last {
+					break
+				}
+				if fastDense {
 					sc.slots = append(sc.slots, uint8(rank))
 					sc.ranks = append(sc.ranks, rank)
-				}
-			}
-		} else {
-			for wordIdx, word := range selected {
-				for ; word != 0; word &= word - 1 {
-					rank := wordIdx*64 + bits.TrailingZeros64(word)
-					if rank < first {
-						continue
-					}
-					if rank >= last {
-						break
-					}
-					if !sc.collectCandidate(v, rank, uint8(rank), lower, upper, lowerExclusive, hasBounds, needKeys) {
-						sc.rowCount = 0
-						return 0, false, nil
-					}
+				} else if !sc.collectCandidate(v, rank, uint8(rank), lower, upper, lowerExclusive, hasBounds, needKeys) {
+					sc.rowCount = 0
+					return 0, false, nil
 				}
 			}
 		}
@@ -355,16 +343,7 @@ func (v *CompactPrimaryStripeView) ExtractRowColumns(
 }
 
 func (sc *MaskProjectScratch) copyConstVal(val CompactPointValue) CompactPointValue {
-	if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
-		start := len(sc.valueBuf)
-		sc.valueBuf = append(sc.valueBuf, val.Raw...)
-		copied := sc.valueBuf[start:]
-		val.Raw = copied
-		if val.Kind == CompactPointString {
-			val.Text = copied[1 : len(copied)-1]
-		}
-	}
-	return val
+	return copyCompactPointValBytes(val, val.Raw, &sc.valueBuf)
 }
 
 func (v *CompactPrimaryStripeView) resolveMaskRowShapes(sc *MaskProjectScratch) bool {
@@ -400,6 +379,30 @@ func (v *CompactPrimaryStripeView) resolveMaskRowShapes(sc *MaskProjectScratch) 
 		sc.shapes = append(sc.shapes, shape)
 		sc.ordinals = append(sc.ordinals, ord)
 	}
+	return true
+}
+
+func loadVCC1RefForCross(
+	stream compactStreamView,
+	hole int,
+	dict *TableDict,
+	rawRefs *[vccMaxRefHoles][]byte,
+	vccRefs *[vccMaxRefHoles]compactStreamView,
+	vccParsed *uint32,
+) bool {
+	if (stream.kind != compactStreamCrossDelta && stream.kind != compactStreamCrossFD) || len(stream.data) < 2 {
+		return true
+	}
+	refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+	if refHole >= hole || refHole >= vccMaxRefHoles || *vccParsed&(uint32(1)<<uint(refHole)) != 0 {
+		return true
+	}
+	refStream, refOK := admittedCompactStreamWithDict(rawRefs[refHole], dict)
+	if !refOK {
+		return false
+	}
+	vccRefs[refHole] = refStream
+	*vccParsed |= uint32(1) << uint(refHole)
 	return true
 }
 
@@ -466,16 +469,8 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 						sc.shapeVCCRefs[s][h] = stream
 						vccParsed |= uint32(1) << uint(h)
 					}
-					if (stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) && len(stream.data) >= 2 {
-						refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-						if refHole < h && refHole < vccMaxRefHoles && vccParsed&(uint32(1)<<uint(refHole)) == 0 {
-							refStream, refOK := admittedCompactStreamWithDict(rawRefs[refHole], v.dict)
-							if !refOK {
-								return false
-							}
-							sc.shapeVCCRefs[s][refHole] = refStream
-							vccParsed |= uint32(1) << uint(refHole)
-						}
+					if !loadVCC1RefForCross(stream, h, v.dict, &rawRefs, &sc.shapeVCCRefs[s], &vccParsed) {
+						return false
 					}
 				}
 				streamRaw = streamRaw[stream.encoded:]
@@ -490,26 +485,21 @@ func (v *CompactPrimaryStripeView) openMaskShapeStreams(projKeys []string, hasVC
 func (sc *MaskProjectScratch) decodeMaskSingleShapeColumn(ci, commonShape, colBase, nRows int, hasVCC1 bool) (handled, ok bool) {
 	tpl := &sc.cache[sc.shapeTplIdx[commonShape]]
 	mi := tpl.projMembers[ci]
-	if mi < 0 {
+	if mi < 0 || tpl.subKind[ci] == maskSubMissing {
 		for ri := range nRows {
 			sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
 		}
 		return true, true
 	}
 	m := &tpl.members[mi]
-	switch tpl.subKind[ci] {
-	case maskSubMissing:
-		for ri := range nRows {
-			sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
-		}
-		return true, true
-	case maskSubConst:
+	if tpl.subKind[ci] == maskSubConst {
 		val := sc.copyConstVal(tpl.subConst[ci])
 		for ri := range nRows {
 			sc.cols[colBase+ri] = val
 		}
 		return true, true
-	case maskSubDirectHole:
+	}
+	if tpl.subKind[ci] == maskSubDirectHole {
 		h := int(tpl.subHole[ci])
 		return true, sc.decodeSingleShapeDirectColumn(commonShape, &sc.shapeStreams[commonShape][h], h, hasVCC1, colBase, nRows)
 	}
@@ -654,29 +644,29 @@ func (sc *MaskProjectScratch) decodeMaskMultiShapeColumn(ci, colBase, nRows int,
 			switch {
 			case isCross:
 				val, ok = decodeVCC1PointCell(*st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf, sc.KeepRaw)
-			case packedAt >= 0 && ti < maxMaskCachedShapes:
+			case (packedAt >= 0 || uvAt >= 0) && ti < maxMaskCachedShapes:
 				bit := uint16(1) << uint(ti)
 				var iv int64
-				iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.packedDeltaIntegerSeq(
-					packedAt, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
-				)
-				if ok {
-					dpPrimedMask |= bit
-					val, ok = sc.decodeDeltaPointValue(st, compactStreamDeltaPack, iv, plainStr)
+				if packedAt >= 0 {
+					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.packedDeltaIntegerSeq(
+						packedAt, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+					)
+					if ok {
+						dpPrimedMask |= bit
+						val, ok = sc.decodeDeltaPointValue(st, compactStreamDeltaPack, iv, plainStr)
+					} else {
+						dpPrimedMask &^= bit
+					}
 				} else {
-					dpPrimedMask &^= bit
-				}
-			case uvAt >= 0 && ti < maxMaskCachedShapes:
-				bit := uint16(1) << uint(ti)
-				var iv int64
-				iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.uvarintDeltaIntegerSeq(
-					uvAt, coord, uvPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
-				)
-				if ok {
-					uvPrimedMask |= bit
-					val, ok = sc.decodeDeltaPointValue(st, compactStreamDelta, iv, plainStr)
-				} else {
-					uvPrimedMask &^= bit
+					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = st.uvarintDeltaIntegerSeq(
+						uvAt, coord, uvPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+					)
+					if ok {
+						uvPrimedMask |= bit
+						val, ok = sc.decodeDeltaPointValue(st, compactStreamDelta, iv, plainStr)
+					} else {
+						uvPrimedMask &^= bit
+					}
 				}
 			case st.kind == compactStreamAlphabet && ti < maxMaskCachedShapes:
 				bit := uint16(1) << uint(ti)

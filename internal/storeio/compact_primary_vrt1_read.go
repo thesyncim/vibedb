@@ -96,28 +96,59 @@ func (s CompactVRT1Stripe) columnBlock(col int) (codec VRT1ColumnCodec, nulls, b
 	return codec, nulls, blk[pos:], nil
 }
 
+func (s CompactVRT1Stripe) openColumnBlock(col int, want VRT1ColumnKind, allowTimestamp bool) (codec VRT1ColumnCodec, nulls, body []byte, err error) {
+	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
+		return 0, nil, nil, ErrCompactVRT1Schema
+	}
+	kind := s.schema.cols[col].kind
+	if kind != want && !(allowTimestamp && kind == VRT1ColTimestamp) {
+		return 0, nil, nil, ErrCompactVRT1Type
+	}
+	return s.columnBlock(col)
+}
+
+func (s CompactVRT1Stripe) openRowBlock(col, row int, want VRT1ColumnKind, allowTimestamp bool) (codec VRT1ColumnCodec, nulls, body []byte, err error) {
+	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
+		return 0, nil, nil, ErrCompactVRT1Schema
+	}
+	kind := s.schema.cols[col].kind
+	if kind != want && !(allowTimestamp && kind == VRT1ColTimestamp) {
+		return 0, nil, nil, ErrCompactVRT1Type
+	}
+	if row < 0 || row >= s.rowCount {
+		return 0, nil, nil, fmt.Errorf("%w: row %d out of range", ErrCompactVRT1Corrupt, row)
+	}
+	return s.columnBlock(col)
+}
+
 func (s CompactVRT1Stripe) checkNullAt(nulls []byte, row int) bool {
 	return len(nulls) != 0 && (nulls[row>>3]&(1<<(uint(row)&7))) != 0
 }
 
+func (s CompactVRT1Stripe) openDeltaFOR(nulls, body []byte, rows int) (firstV, minD int64, width uint8, firstNonNull int, packed []byte, err error) {
+	if len(body) < 17 {
+		return 0, 0, 0, 0, nil, ErrCompactVRT1Corrupt
+	}
+	firstV = int64(binary.LittleEndian.Uint64(body[0:8]))
+	minD = int64(binary.LittleEndian.Uint64(body[8:16]))
+	width = body[16]
+	if width > 64 {
+		return 0, 0, 0, 0, nil, ErrCompactVRT1Corrupt
+	}
+	for firstNonNull < rows && s.checkNullAt(nulls, firstNonNull) {
+		firstNonNull++
+	}
+	if firstNonNull >= rows || len(body)-17 != packedBytes(rows-1-firstNonNull, int(width)) {
+		return 0, 0, 0, 0, nil, ErrCompactVRT1Corrupt
+	}
+	return firstV, minD, width, firstNonNull, body[17:], nil
+}
+
 // ReadRowInt64 projects a single int64/timestamp value without decoding the column.
 func (s CompactVRT1Stripe) ReadRowInt64(col, row int) (int64, bool, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return 0, false, ErrCompactVRT1Schema
-	}
-	kind := s.schema.cols[col].kind
-	if kind != VRT1ColInt64 && kind != VRT1ColTimestamp {
-		return 0, false, ErrCompactVRT1Type
-	}
-	if row < 0 || row >= s.rowCount {
-		return 0, false, fmt.Errorf("%w: row %d out of range", ErrCompactVRT1Corrupt, row)
-	}
-	codec, nulls, body, err := s.columnBlock(col)
-	if err != nil {
-		return 0, false, err
-	}
-	if s.checkNullAt(nulls, row) {
-		return 0, true, nil
+	codec, nulls, body, err := s.openRowBlock(col, row, VRT1ColInt64, true)
+	if err != nil || s.checkNullAt(nulls, row) {
+		return 0, err == nil, err
 	}
 	switch codec {
 	case vrt1CodecConst:
@@ -126,47 +157,23 @@ func (s CompactVRT1Stripe) ReadRowInt64(col, row int) (int64, bool, error) {
 		}
 		return int64(binary.LittleEndian.Uint64(body)), false, nil
 	case vrt1CodecFOR:
-		if len(body) < 9 {
+		if len(body) < 9 || body[8] > 64 || len(body)-9 != packedBytes(s.rowCount, int(body[8])) {
 			return 0, false, ErrCompactVRT1Corrupt
 		}
-		minV := binary.LittleEndian.Uint64(body[0:8])
-		width := body[8]
-		if width > 64 || len(body)-9 != vrt1PackedBytes(s.rowCount, width) {
-			return 0, false, ErrCompactVRT1Corrupt
-		}
-		return int64(minV + vrt1UnpackBitAt(body[9:], row, width)), false, nil
+		return int64(binary.LittleEndian.Uint64(body[0:8]) + compactReadBits(body[9:], row*int(body[8]), int(body[8]))), false, nil
 	case vrt1CodecDeltaFOR:
-		if len(body) < 17 {
-			return 0, false, ErrCompactVRT1Corrupt
+		firstV, minD, width, firstNonNull, packed, err := s.openDeltaFOR(nulls, body, s.rowCount)
+		if err != nil {
+			return 0, false, err
 		}
-		firstV := int64(binary.LittleEndian.Uint64(body[0:8]))
-		minD := int64(binary.LittleEndian.Uint64(body[8:16]))
-		width := body[16]
-		if width > 64 {
-			return 0, false, ErrCompactVRT1Corrupt
-		}
-		firstNonNull := 0
-		for firstNonNull < s.rowCount && s.checkNullAt(nulls, firstNonNull) {
-			firstNonNull++
-		}
-		if firstNonNull >= s.rowCount {
-			return 0, false, ErrCompactVRT1Corrupt
-		}
-		deltaCount := s.rowCount - 1 - firstNonNull
-		if len(body)-17 != vrt1PackedBytes(deltaCount, width) {
-			return 0, false, ErrCompactVRT1Corrupt
-		}
-		cur := uint64(firstV)
 		if row == firstNonNull {
 			return firstV, false, nil
 		}
-		packed := body[17:]
+		cur := uint64(firstV)
 		for i := firstNonNull + 1; i <= row; i++ {
-			if s.checkNullAt(nulls, i) {
-				continue
+			if !s.checkNullAt(nulls, i) {
+				cur += uint64(minD) + compactReadBits(packed, (i-(firstNonNull+1))*int(width), int(width))
 			}
-			delta := vrt1UnpackBitAt(packed, i-(firstNonNull+1), width)
-			cur += uint64(minD) + delta
 		}
 		return int64(cur), false, nil
 	default:
@@ -191,23 +198,19 @@ func vrt1OpenTextDict(body []byte, rows int) (dictCount, endsOff, dataOff, codes
 	return dictCount, endsOff, dataOff, codesOff, true
 }
 
+func vrt1TextDictSpan(body []byte, endsOff, code int) (uint32, uint32) {
+	var start uint32
+	if code > 0 {
+		start = binary.LittleEndian.Uint32(body[endsOff+(code-1)*4:])
+	}
+	return start, binary.LittleEndian.Uint32(body[endsOff+code*4:])
+}
+
 // ReadRowText projects a single text value into dst.
 func (s CompactVRT1Stripe) ReadRowText(dst []byte, col, row int, scratch *VRT1StripeScratch) ([]byte, bool, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return dst, false, ErrCompactVRT1Schema
-	}
-	if s.schema.cols[col].kind != VRT1ColText {
-		return dst, false, ErrCompactVRT1Type
-	}
-	if row < 0 || row >= s.rowCount {
-		return dst, false, fmt.Errorf("%w: row %d out of range", ErrCompactVRT1Corrupt, row)
-	}
-	codec, nulls, body, err := s.columnBlock(col)
-	if err != nil {
-		return dst, false, err
-	}
-	if s.checkNullAt(nulls, row) {
-		return dst, true, nil
+	codec, nulls, body, err := s.openRowBlock(col, row, VRT1ColText, false)
+	if err != nil || s.checkNullAt(nulls, row) {
+		return dst, err == nil, err
 	}
 	switch codec {
 	case vrt1CodecTextDict:
@@ -219,13 +222,8 @@ func (s CompactVRT1Stripe) ReadRowText(dst []byte, col, row int, scratch *VRT1St
 		if code >= dictCount {
 			return dst, false, ErrCompactVRT1Corrupt
 		}
-		var start uint32
-		if code > 0 {
-			start = binary.LittleEndian.Uint32(body[endsOff+(code-1)*4:])
-		}
-		end := binary.LittleEndian.Uint32(body[endsOff+code*4:])
-		dataLen := uint32(codesOff - dataOff)
-		if end < start || end > dataLen {
+		start, end := vrt1TextDictSpan(body, endsOff, code)
+		if end < start || end > uint32(codesOff-dataOff) {
 			return dst, false, ErrCompactVRT1Corrupt
 		}
 		return append(dst, body[dataOff+int(start):dataOff+int(end)]...), false, nil
@@ -248,23 +246,12 @@ func (s CompactVRT1Stripe) ReadRowText(dst []byte, col, row int, scratch *VRT1St
 
 // ProjectInt64ColumnInto decodes one int64/timestamp column with zero heap allocs warm.
 func (s CompactVRT1Stripe) ProjectInt64ColumnInto(dst []int64, nullsDst []byte, col int) ([]int64, []byte, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return nil, nil, ErrCompactVRT1Schema
-	}
-	kind := s.schema.cols[col].kind
-	if kind != VRT1ColInt64 && kind != VRT1ColTimestamp {
-		return nil, nil, ErrCompactVRT1Type
-	}
-	codec, nulls, body, err := s.columnBlock(col)
+	codec, nulls, body, err := s.openColumnBlock(col, VRT1ColInt64, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	n := s.rowCount
-	if cap(dst) < n {
-		dst = make([]int64, n)
-	} else {
-		dst = dst[:n]
-	}
+	dst = vrt1EnsureSlice(dst, n)
 	nullsDst = copyNullBitmapInto(nullsDst, nulls, n)
 	switch codec {
 	case vrt1CodecConst:
@@ -287,46 +274,24 @@ func (s CompactVRT1Stripe) ProjectInt64ColumnInto(dst []int64, nullsDst []byte, 
 		}
 		return dst, nullsDst, nil
 	case vrt1CodecFOR:
-		if len(body) < 9 {
+		if len(body) < 9 || body[8] > 64 || len(body)-9 != packedBytes(n, int(body[8])) {
 			return nil, nil, ErrCompactVRT1Corrupt
 		}
-		minV := binary.LittleEndian.Uint64(body[0:8])
-		width := body[8]
-		if width > 64 || len(body)-9 != vrt1PackedBytes(n, width) {
-			return nil, nil, ErrCompactVRT1Corrupt
-		}
-		packed := body[9:]
+		minV, width, packed := binary.LittleEndian.Uint64(body[0:8]), body[8], body[9:]
 		for i := range n {
 			if s.checkNullAt(nulls, i) {
 				dst[i] = 0
-				continue
+			} else {
+				dst[i] = int64(minV + compactReadBits(packed, i*int(width), int(width)))
 			}
-			dst[i] = int64(minV + vrt1UnpackBitAt(packed, i, width))
 		}
 		return dst, nullsDst, nil
 	case vrt1CodecDeltaFOR:
-		if len(body) < 17 {
-			return nil, nil, ErrCompactVRT1Corrupt
+		firstV, minD, width, firstNonNull, packed, err := s.openDeltaFOR(nulls, body, n)
+		if err != nil {
+			return nil, nil, err
 		}
-		firstV := int64(binary.LittleEndian.Uint64(body[0:8]))
-		minD := int64(binary.LittleEndian.Uint64(body[8:16]))
-		width := body[16]
-		if width > 64 {
-			return nil, nil, ErrCompactVRT1Corrupt
-		}
-		firstNonNull := 0
-		for firstNonNull < n && s.checkNullAt(nulls, firstNonNull) {
-			dst[firstNonNull] = 0
-			firstNonNull++
-		}
-		if firstNonNull >= n {
-			return nil, nil, ErrCompactVRT1Corrupt
-		}
-		deltaCount := n - 1 - firstNonNull
-		if len(body)-17 != vrt1PackedBytes(deltaCount, width) {
-			return nil, nil, ErrCompactVRT1Corrupt
-		}
-		packed := body[17:]
+		clear(dst[:firstNonNull])
 		cur := uint64(firstV)
 		dst[firstNonNull] = firstV
 		for i := firstNonNull + 1; i < n; i++ {
@@ -334,7 +299,7 @@ func (s CompactVRT1Stripe) ProjectInt64ColumnInto(dst []int64, nullsDst []byte, 
 				dst[i] = 0
 				continue
 			}
-			cur += uint64(minD) + vrt1UnpackBitAt(packed, i-(firstNonNull+1), width)
+			cur += uint64(minD) + compactReadBits(packed, (i-(firstNonNull+1))*int(width), int(width))
 			dst[i] = int64(cur)
 		}
 		return dst, nullsDst, nil
@@ -345,13 +310,7 @@ func (s CompactVRT1Stripe) ProjectInt64ColumnInto(dst []int64, nullsDst []byte, 
 
 // ProjectFloat64ColumnInto decodes one float64 column via ALP with zero allocs warm.
 func (s CompactVRT1Stripe) ProjectFloat64ColumnInto(dst []float64, nullsDst []byte, col int, scratch *VRT1StripeScratch) ([]float64, []byte, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return nil, nil, ErrCompactVRT1Schema
-	}
-	if s.schema.cols[col].kind != VRT1ColFloat64 {
-		return nil, nil, ErrCompactVRT1Type
-	}
-	codec, nulls, body, err := s.columnBlock(col)
+	codec, nulls, body, err := s.openColumnBlock(col, VRT1ColFloat64, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -375,13 +334,7 @@ func (s CompactVRT1Stripe) ProjectFloat64ColumnInto(dst []float64, nullsDst []by
 
 // ProjectBoolColumnInto decodes one packed bool column with zero allocs warm.
 func (s CompactVRT1Stripe) ProjectBoolColumnInto(dst []bool, nullsDst []byte, col int) ([]bool, []byte, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return nil, nil, ErrCompactVRT1Schema
-	}
-	if s.schema.cols[col].kind != VRT1ColBool {
-		return nil, nil, ErrCompactVRT1Type
-	}
-	codec, nulls, body, err := s.columnBlock(col)
+	codec, nulls, body, err := s.openColumnBlock(col, VRT1ColBool, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -389,11 +342,7 @@ func (s CompactVRT1Stripe) ProjectBoolColumnInto(dst []bool, nullsDst []byte, co
 	if codec != vrt1CodecBoolPack || len(body) != vrt1BitmapBytes(n) || !vrt1UnusedBitmapBitsZero(body, n) {
 		return nil, nil, ErrCompactVRT1Corrupt
 	}
-	if cap(dst) < n {
-		dst = make([]bool, n)
-	} else {
-		dst = dst[:n]
-	}
+	dst = vrt1EnsureSlice(dst, n)
 	for i := range n {
 		if s.checkNullAt(nulls, i) {
 			dst[i] = false
@@ -406,22 +355,12 @@ func (s CompactVRT1Stripe) ProjectBoolColumnInto(dst []bool, nullsDst []byte, co
 
 // ProjectUUIDColumnInto decodes one UUID column with zero allocs warm.
 func (s CompactVRT1Stripe) ProjectUUIDColumnInto(dst [][16]byte, nullsDst []byte, col int) ([][16]byte, []byte, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return nil, nil, ErrCompactVRT1Schema
-	}
-	if s.schema.cols[col].kind != VRT1ColUUID {
-		return nil, nil, ErrCompactVRT1Type
-	}
-	codec, nulls, body, err := s.columnBlock(col)
+	codec, nulls, body, err := s.openColumnBlock(col, VRT1ColUUID, false)
 	if err != nil {
 		return nil, nil, err
 	}
 	n := s.rowCount
-	if cap(dst) < n {
-		dst = make([][16]byte, n)
-	} else {
-		dst = dst[:n]
-	}
+	dst = vrt1EnsureSlice(dst, n)
 	switch codec {
 	case vrt1CodecConst:
 		if len(body) != 16 {
@@ -457,22 +396,12 @@ func (s CompactVRT1Stripe) ProjectUUIDColumnInto(dst [][16]byte, nullsDst []byte
 
 // ProjectTextColumnInto decodes one text column with zero heap allocs warm.
 func (s CompactVRT1Stripe) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]byte, nullsDst []byte, col int, scratch *VRT1StripeScratch) ([]byte, [][]byte, []byte, error) {
-	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
-		return nil, nil, nil, ErrCompactVRT1Schema
-	}
-	if s.schema.cols[col].kind != VRT1ColText {
-		return nil, nil, nil, ErrCompactVRT1Type
-	}
-	codec, nulls, body, err := s.columnBlock(col)
+	codec, nulls, body, err := s.openColumnBlock(col, VRT1ColText, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	n := s.rowCount
-	if cap(dstSpans) < n {
-		dstSpans = make([][]byte, n)
-	} else {
-		dstSpans = dstSpans[:n]
-	}
+	dstSpans = vrt1EnsureSlice(dstSpans, n)
 	nullsDst = copyNullBitmapInto(nullsDst, nulls, n)
 	switch codec {
 	case vrt1CodecTextDict:
@@ -502,11 +431,7 @@ func (s CompactVRT1Stripe) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]b
 			if code >= dictCount {
 				return nil, nil, nil, ErrCompactVRT1Corrupt
 			}
-			var st uint32
-			if code > 0 {
-				st = binary.LittleEndian.Uint32(body[endsOff+(code-1)*4:])
-			}
-			en := binary.LittleEndian.Uint32(body[endsOff+code*4:])
+			st, en := vrt1TextDictSpan(body, endsOff, code)
 			dstSpans[i] = data[st:en]
 		}
 		return dstBytes, dstSpans, nullsDst, nil
@@ -542,11 +467,7 @@ func copyNullBitmapInto(dst, src []byte, rows int) []byte {
 		return dst[:0]
 	}
 	nb := vrt1BitmapBytes(rows)
-	if cap(dst) < nb {
-		dst = make([]byte, nb)
-	} else {
-		dst = dst[:nb]
-	}
+	dst = vrt1EnsureSlice(dst, nb)
 	copy(dst, src[:nb])
 	return dst
 }

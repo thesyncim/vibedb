@@ -38,23 +38,15 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 	for replacementIndex := range replacements {
 		replacement := &replacements[replacementIndex]
 		if len(replacement.Key) == 0 || len(replacement.Value) == 0 ||
-			!replacement.ScalarPatch.valid() {
+			!replacement.ScalarPatch.valid() || hasDuplicateReplacementKey(replacements, replacementIndex) {
 			return 0, false, nil
-		}
-		for previous := 0; previous < replacementIndex; previous++ {
-			if bytes.Equal(replacements[previous].Key, replacement.Key) {
-				return 0, false, nil
-			}
 		}
 		rank, found := v.FindKey(replacement.Key)
 		if !found || v.IsOverflow(rank) {
 			return 0, false, nil
 		}
-		if v.Len() <= CommonPrimaryLeafWideSlots {
-			admittedSlot, slotOK := v.PostingSlot(rank)
-			if !slotOK || admittedSlot != replacement.Slot {
-				return 0, false, nil
-			}
+		if slotOK, _ := v.verifyReplacementSlot(rank, replacement.Slot, false); !slotOK {
+			return 0, false, nil
 		}
 		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.valid() {
 			return 0, false, nil
@@ -166,11 +158,8 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	if !found || v.IsOverflow(rank) {
 		return 0, 0, false, nil
 	}
-	if v.Len() <= CommonPrimaryLeafWideSlots {
-		admittedSlot, slotOK := v.PostingSlot(rank)
-		if !slotOK || admittedSlot != slot {
-			return 0, 0, false, nil
-		}
+	if slotOK, _ := v.verifyReplacementSlot(rank, slot, false); !slotOK {
+		return 0, 0, false, nil
 	}
 	if patch.exact() {
 		return -1, -1, true, nil

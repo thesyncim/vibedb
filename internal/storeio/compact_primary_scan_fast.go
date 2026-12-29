@@ -304,6 +304,40 @@ func (f *CompactPrimaryScanFast) packFixedHole(
 	}
 }
 
+func (f *CompactPrimaryScanFast) prepareAffineExtHole(
+	sv *compactStreamView, static []byte, isRankAffine bool, baseOff, pos, skelUsed int, okFixed bool,
+) (hole scanExtHole, fHole scanSkeletonHole, est, newPos, newSkelUsed int, newOKFixed, ok bool) {
+	pfx, ok1 := sv.dictionaryEntry(0)
+	sfx, ok2 := sv.dictionaryEntry(1)
+	if !ok1 || !ok2 {
+		return hole, fHole, 0, pos, skelUsed, okFixed, false
+	}
+	pad, width := sv.data[0]&1, sv.data[1]
+	est = len(static) + len(pfx) + int(digitsMaxForPad(pad, width)) + len(sfx)
+	js, jp := static, pfx
+	if isRankAffine && !okFixed {
+		if jLen := len(static) + len(pfx); jLen > 0 && jLen <= 32 && skelUsed+32 <= len(f.skelBuf) {
+			copy(f.skelBuf[skelUsed:], static)
+			copy(f.skelBuf[skelUsed+len(static):], pfx)
+			js, jp, skelUsed = f.skelBuf[skelUsed:skelUsed+jLen:skelUsed+32], nil, skelUsed+32
+		}
+	}
+	kind, fk := scanExtRankAffine, scanHoleRankAffine
+	if !isRankAffine {
+		kind, fk = scanExtPrefixIntLinear, scanExtPrefixIntLinear
+	}
+	hole = scanExtHole{
+		kind: kind, pad: pad, width: width,
+		base:   int64(binary.LittleEndian.Uint64(sv.data[2:])),
+		step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
+		static: js, prefix: jp, suffix: sfx,
+	}
+	if okFixed {
+		fHole, pos, okFixed = f.packFixedHole(baseOff, pos, fk, pad, width, 0, 0, 0, hole.base, hole.step, static, pfx, sfx, nil, nil, nil)
+	}
+	return hole, fHole, est, pos, skelUsed, okFixed, true
+}
+
 func (f *CompactPrimaryScanFast) prepareExtShape(
 	d *CompactPrimaryScanDecoder, s, opsBase, holes, skelUsed, maxRow int, meta *compactPrimaryScanShape,
 ) (newSkelUsed, newMaxRow int) {
@@ -364,40 +398,14 @@ func (f *CompactPrimaryScanFast) prepareExtShape(
 				okFixed = false
 			}
 		case sv.kind == compactStreamRankAffine && len(sv.data) == 18:
-			pfx, ok1 := sv.dictionaryEntry(0)
-			sfx, ok2 := sv.dictionaryEntry(1)
-			if !ok1 || !ok2 {
+			var est int
+			var ok bool
+			eOps[h], hOps[h], est, pos, skelUsed, okFixed, ok = f.prepareAffineExtHole(sv, static, true, baseOff, pos, skelUsed, okFixed)
+			if !ok {
 				okExt = false
 				break
 			}
-			pad, width := sv.data[0]&1, sv.data[1]
-			digitsMax := 20
-			if pad != 0 && int(width) > digitsMax {
-				digitsMax = int(width)
-			}
-			estMax += len(static) + len(pfx) + digitsMax + len(sfx)
-			joinedStatic, joinedPfx := static, pfx
-			if !okFixed {
-				if jLen := len(static) + len(pfx); jLen > 0 && jLen <= 32 && skelUsed+32 <= len(f.skelBuf) {
-					jOff := skelUsed
-					copy(f.skelBuf[jOff:], static)
-					copy(f.skelBuf[jOff+len(static):], pfx)
-					joinedStatic, joinedPfx = f.skelBuf[jOff:jOff+jLen:jOff+32], nil
-					skelUsed += 32
-				}
-			}
-			eOps[h] = scanExtHole{
-				kind: scanExtRankAffine, pad: pad, width: width,
-				base:   int64(binary.LittleEndian.Uint64(sv.data[2:])),
-				step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
-				static: joinedStatic, prefix: joinedPfx, suffix: sfx,
-			}
-			if okFixed {
-				hOps[h], pos, okFixed = f.packFixedHole(
-					baseOff, pos, scanHoleRankAffine, pad, width, 0, 0, 0,
-					eOps[h].base, eOps[h].step, static, pfx, sfx, nil, nil, nil,
-				)
-			}
+			estMax += est
 		case sv.kind == compactStreamFOR && len(sv.data) >= 8 && sv.width <= 56:
 			estMax += len(static) + 21
 			eOps[h] = scanExtHole{
@@ -428,36 +436,28 @@ func (f *CompactPrimaryScanFast) prepareExtShape(
 				)
 			}
 		case sv.kind == compactStreamPrefixInt && sv.dictCount == 2 && len(sv.data) >= 2:
-			pfx, ok1 := sv.dictionaryEntry(0)
-			sfx, ok2 := sv.dictionaryEntry(1)
-			if !ok1 || !ok2 {
-				okExt = false
-				break
-			}
-			pad, width := sv.data[0]&1, sv.data[1]
-			digitsMax := 20
-			if pad != 0 && int(width) > digitsMax {
-				digitsMax = int(width)
-			}
-			estMax += len(static) + len(pfx) + digitsMax + len(sfx)
 			if sv.data[0]&2 != 0 {
 				if len(sv.data) != 18 {
 					okExt = false
 					break
 				}
-				eOps[h] = scanExtHole{
-					kind: scanExtPrefixIntLinear, pad: pad, width: width,
-					base:   int64(binary.LittleEndian.Uint64(sv.data[2:])),
-					step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
-					static: static, prefix: pfx, suffix: sfx,
+				var est int
+				var ok bool
+				eOps[h], hOps[h], est, pos, skelUsed, okFixed, ok = f.prepareAffineExtHole(sv, static, false, baseOff, pos, skelUsed, okFixed)
+				if !ok {
+					okExt = false
+					break
 				}
-				if okFixed {
-					hOps[h], pos, okFixed = f.packFixedHole(
-						baseOff, pos, scanExtPrefixIntLinear, pad, width, 0, 0, 0,
-						eOps[h].base, eOps[h].step, static, pfx, sfx, nil, nil, nil,
-					)
-				}
+				estMax += est
 			} else {
+				pfx, ok1 := sv.dictionaryEntry(0)
+				sfx, ok2 := sv.dictionaryEntry(1)
+				if !ok1 || !ok2 {
+					okExt = false
+					break
+				}
+				pad, width := sv.data[0]&1, sv.data[1]
+				estMax += len(static) + len(pfx) + int(digitsMaxForPad(pad, width)) + len(sfx)
 				k := scanExtPrefixIntRestart
 				if sv.data[0]&4 != 0 {
 					k = scanExtPrefixIntPacked

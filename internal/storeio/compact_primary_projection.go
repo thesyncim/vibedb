@@ -141,62 +141,28 @@ func (v *compactStreamView) projectionValueLen(row int) (length, peak int, ok bo
 		current := int(length)
 		peak := current
 		for at := block*compactStreamRestart + 1; at <= row; at++ {
-			if cursor >= len(v.data) {
+			nextCur, prefix, suffix, stepOK := stepFrontEntry(v.data, cursor, current, math.MaxInt)
+			if !stepOK {
 				return 0, 0, false
 			}
-			packed := v.data[cursor]
-			cursor++
-			prefix, suffix := int(packed>>4), int(packed&15)
-			if packed == 0xff {
-				var n int
-				var ok bool
-				var p, s uint64
-				p, n, ok = readCompactUvarint(v.data[cursor:])
-				if !ok || n <= 0 || n > len(v.data)-cursor || p > uint64(math.MaxInt) {
-					return 0, 0, false
-				}
-				cursor += n
-				s, n, ok = readCompactUvarint(v.data[cursor:])
-				if !ok || n <= 0 || n > len(v.data)-cursor || s > uint64(math.MaxInt) {
-					return 0, 0, false
-				}
-				cursor += n
-				prefix, suffix = int(p), int(s)
-			}
-			if prefix < 0 || prefix > current || suffix > len(v.data)-cursor {
-				return 0, 0, false
-			}
-			var next int
-			next, ok = compactProjectionSafeAdd2(prefix, suffix)
-			if !ok {
-				return 0, 0, false
-			}
-			current = next
+			current = prefix + suffix
 			if current > peak {
 				peak = current
 			}
-			cursor += suffix
+			cursor = nextCur + suffix
 		}
 		return current, peak, true
-	case compactStreamFOR:
-		if v.width == 64 {
-			return 0, 0, false
+	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
+		var value int64
+		var ok bool
+		if v.kind == compactStreamFOR {
+			if v.width == 64 {
+				return 0, 0, false
+			}
+			value, ok = unifiedIntegerFORValue(*v, row)
+		} else {
+			value, ok = unifiedDeltaValue(*v, row, v.kind == compactStreamDeltaPack)
 		}
-		value, ok := unifiedIntegerFORValue(*v, row)
-		if !ok {
-			return 0, 0, false
-		}
-		nDigits := canonicalIntRenderedLen(value)
-		return nDigits, nDigits, true
-	case compactStreamDelta:
-		value, ok := unifiedDeltaValue(*v, row, false)
-		if !ok {
-			return 0, 0, false
-		}
-		nDigits := canonicalIntRenderedLen(value)
-		return nDigits, nDigits, true
-	case compactStreamDeltaPack:
-		value, ok := unifiedDeltaValue(*v, row, true)
 		if !ok {
 			return 0, 0, false
 		}
@@ -396,7 +362,7 @@ func (s *compactProjectionSequentialState) advance(
 			} else {
 				u = compactReadBits(v.data[s.cursor:], bit, s.width)
 			}
-			delta := int64(u>>1) ^ -int64(u&1)
+			delta := compactZigzagDecode(u)
 			value, ok := unifiedCheckedIntegerAdd(s.value, delta)
 			if !ok {
 				return false
@@ -424,8 +390,7 @@ func (s *compactProjectionSequentialState) advance(
 			return false
 		}
 	}
-	delta := int64(u>>1) ^ -int64(u&1)
-	value, ok := unifiedCheckedIntegerAdd(s.value, delta)
+	value, ok := unifiedCheckedIntegerAdd(s.value, compactZigzagDecode(u))
 	if !ok {
 		return false
 	}

@@ -56,33 +56,27 @@ func (c *TypedIngestColumn) hasNullInRange(start, count int) bool {
 	if c.NullCount == 0 || len(c.Nulls) == 0 || count <= 0 {
 		return false
 	}
-	end := start + count
 	firstWord := start >> 6
-	lastWord := (end - 1) >> 6
 	if firstWord >= len(c.Nulls) {
 		return false
 	}
-	if lastWord >= len(c.Nulls) {
-		lastWord = len(c.Nulls) - 1
+	end := start + count
+	lastWord := min((end-1)>>6, len(c.Nulls)-1)
+	firstMask := ^uint64(0) << (uint(start) & 63)
+	lastMask := ^uint64(0)
+	if rem := uint(end) & 63; rem != 0 {
+		lastMask = (uint64(1) << rem) - 1
 	}
 	if firstWord == lastWord {
-		mask := ^uint64(0) << (uint(start) & 63)
-		if rem := uint(end) & 63; rem != 0 {
-			mask &= (uint64(1) << rem) - 1
-		}
-		return (c.Nulls[firstWord] & mask) != 0
+		return (c.Nulls[firstWord] & firstMask & lastMask) != 0
 	}
-	if (c.Nulls[firstWord] & (^uint64(0) << (uint(start) & 63))) != 0 {
+	if (c.Nulls[firstWord] & firstMask) != 0 {
 		return true
 	}
 	for w := firstWord + 1; w < lastWord; w++ {
 		if c.Nulls[w] != 0 {
 			return true
 		}
-	}
-	lastMask := ^uint64(0)
-	if rem := uint(end) & 63; rem != 0 {
-		lastMask = (uint64(1) << rem) - 1
 	}
 	return (c.Nulls[lastWord] & lastMask) != 0
 }
@@ -489,57 +483,21 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureBoolStream(col *TypedIngest
 	dataBytes := (rowCount*int(width) + 7) / 8
 	data := slices.Grow(e.stream.data[0][:0], dataBytes)[:dataBytes]
 	clear(data)
-	if width == 1 {
-		if !hasNulls {
-			// Standard false=0, true=1 case: pack 8 bools per byte.
-			i := 0
-			for ; i+8 <= rowCount; i += 8 {
-				var b byte
-				if bools[i] {
-					b |= 1 << 0
-				}
-				if bools[i+1] {
-					b |= 1 << 1
-				}
-				if bools[i+2] {
-					b |= 1 << 2
-				}
-				if bools[i+3] {
-					b |= 1 << 3
-				}
-				if bools[i+4] {
-					b |= 1 << 4
-				}
-				if bools[i+5] {
-					b |= 1 << 5
-				}
-				if bools[i+6] {
-					b |= 1 << 6
-				}
-				if bools[i+7] {
-					b |= 1 << 7
-				}
-				data[i>>3] = b
-			}
-			for ; i < rowCount; i++ {
-				if bools[i] {
-					data[i>>3] |= byte(1) << (uint(i) & 7)
+	if width == 1 && !hasNulls {
+		// Standard false=0, true=1 case: pack 8 bools per byte.
+		i := 0
+		for ; i+8 <= rowCount; i += 8 {
+			var b byte
+			for k := range 8 {
+				if bools[i+k] {
+					b |= 1 << uint(k)
 				}
 			}
-		} else {
-			for i := range rowCount {
-				r := rowStart + i
-				var code uint8
-				if col.IsNull(r) {
-					code = dictMap[1]
-				} else if bools[i] {
-					code = dictMap[2]
-				} else {
-					code = dictMap[0]
-				}
-				if code != 0 {
-					data[i>>3] |= byte(1) << (uint(i) & 7)
-				}
+			data[i>>3] = b
+		}
+		for ; i < rowCount; i++ {
+			if bools[i] {
+				data[i>>3] |= byte(1) << (uint(i) & 7)
 			}
 		}
 	} else {
@@ -554,7 +512,7 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureBoolStream(col *TypedIngest
 				code = dictMap[0]
 			}
 			if code != 0 {
-				bit := i * 2
+				bit := i * int(width)
 				data[bit>>3] |= code << (uint(bit) & 7)
 			}
 		}
@@ -604,15 +562,13 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 		return vals, nil
 	}
 
-	arena := e.colArena[:0]
-	// Pass 1: append tokens into contiguous arena, packing (start<<32)|end into
-	// a single int64 slot per row (-1 for null) to halve scratch cache footprint
-	// and keep slice growth from invalidating earlier byte slices.
-	e.intBuf = slices.Grow(e.intBuf[:0], rowCount)[:rowCount]
-	spans := e.intBuf
-	switch col.Kind {
-	case TypedIngestInt64:
-		ints := col.Ints
+	if col.Kind == TypedIngestFloat64 || col.Kind == TypedIngestBytes || col.Kind == TypedIngestInt64 {
+		arena := e.colArena[:0]
+		// Pass 1: append tokens into contiguous arena, packing (start<<32)|end into
+		// a single int64 slot per row (-1 for null) to halve scratch cache footprint
+		// and keep slice growth from invalidating earlier byte slices.
+		e.intBuf = slices.Grow(e.intBuf[:0], rowCount)[:rowCount]
+		spans := e.intBuf
 		for i := range rowCount {
 			r := rowStart + i
 			if hasNulls && col.IsNull(r) {
@@ -620,58 +576,37 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 				continue
 			}
 			s := len(arena)
-			arena = strconv.AppendInt(arena, ints[r], 10)
+			switch col.Kind {
+			case TypedIngestInt64:
+				arena = strconv.AppendInt(arena, col.Ints[r], 10)
+			case TypedIngestFloat64:
+				v := col.Floats[r]
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, fmt.Errorf("%w: non-finite float value", ErrInvalidWrite)
+				}
+				if v == 0 {
+					v = 0
+				}
+				var ok bool
+				if arena, ok = appendFastShortFloat(arena, v); !ok {
+					arena = pginput.AppendFloat8(arena, v)
+				}
+			case TypedIngestBytes:
+				arena = vibejson.AppendStringHTML(arena, byteview.String(col.Data[col.Offsets[r]:col.Offsets[r+1]]))
+			}
 			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
 		}
-	case TypedIngestFloat64:
-		floats := col.Floats
+		e.colArena = arena
 		for i := range rowCount {
-			r := rowStart + i
-			if hasNulls && col.IsNull(r) {
-				spans[i] = -1
-				continue
+			if packed := spans[i]; packed < 0 {
+				vals[i] = typedNullBytes
+			} else {
+				vals[i] = arena[uint32(uint64(packed)>>32):uint32(packed)]
 			}
-			v := floats[r]
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return nil, fmt.Errorf("%w: non-finite float value", ErrInvalidWrite)
-			}
-			if v == 0 {
-				v = 0
-			}
-			s := len(arena)
-			encoded, ok := appendFastShortFloat(arena, v)
-			if !ok {
-				encoded = pginput.AppendFloat8(arena, v)
-			}
-			arena = encoded
-			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
 		}
-	case TypedIngestBytes:
-		data := col.Data
-		offs := col.Offsets
-		for i := range rowCount {
-			r := rowStart + i
-			if hasNulls && col.IsNull(r) {
-				spans[i] = -1
-				continue
-			}
-			s := len(arena)
-			arena = vibejson.AppendStringHTML(arena, byteview.String(data[offs[r]:offs[r+1]]))
-			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown typed ingest column kind", ErrInvalidWrite)
+		return vals, nil
 	}
-	e.colArena = arena
-	for i := range rowCount {
-		packed := spans[i]
-		if packed < 0 {
-			vals[i] = typedNullBytes
-			continue
-		}
-		vals[i] = arena[uint32(uint64(packed)>>32):uint32(packed)]
-	}
-	return vals, nil
+	return nil, fmt.Errorf("%w: unknown typed ingest column kind", ErrInvalidWrite)
 }
 
 func (e *CompactPrimaryTypedIngestEncoder) prepareKeys(
@@ -742,6 +677,14 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		probe = min(hi, max(1, probe))
 	}
 
+	nextFitProbe := func(cur, lo, hiBound, denom int) (int, bool) {
+		next := int(uint64(cur) * uint64(targetFill) / uint64(max(denom, 1)))
+		if next <= lo || next >= hiBound {
+			next = lo + (hiBound-lo)/2
+		}
+		next = min(next, hi)
+		return next, next > lo && next < hiBound
+	}
 	count, failed := 0, hi+1
 	lastCount, lastExtent := 0, 0
 	for count+1 < failed {
@@ -750,14 +693,10 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		if errors.Is(err, ErrCommonPrimaryLeafFull) {
 			lastCount = 0
 			failed = probe
-			next := int(uint64(probe) * uint64(targetFill) / uint64(limit+limit/8))
-			if next <= count || next >= failed {
-				next = count + (failed-count)/2
-			}
-			if next <= count || next >= failed {
+			var ok bool
+			if probe, ok = nextFitProbe(probe, count, failed, limit+limit/8); !ok {
 				break
 			}
-			probe = next
 			continue
 		}
 		if err != nil {
@@ -765,6 +704,7 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		}
 		need := PageHeaderSize + len(payload) + PageTrailerSize
 		lastCount, lastExtent = probe, extent
+		denom := limit + limit/8
 		if need <= limit {
 			count = probe
 			if need >= accept || count == hi {
@@ -776,23 +716,14 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 				}
 				break
 			}
+			denom = need
 		} else {
 			failed = probe
 		}
-		var next int
-		if need <= limit {
-			next = int(uint64(probe) * uint64(targetFill) / uint64(max(need, 1)))
-		} else {
-			next = int(uint64(probe) * uint64(targetFill) / uint64(limit+limit/8))
-		}
-		if next <= count || next >= failed {
-			next = count + (failed-count)/2
-		}
-		next = min(next, hi)
-		if next <= count || next >= failed {
+		var ok bool
+		if probe, ok = nextFitProbe(probe, count, failed, denom); !ok {
 			break
 		}
-		probe = next
 	}
 	if count == 0 {
 		return 0, nil, 0, fmt.Errorf("%w: typed ingest record exceeds extent", ErrInvalidWrite)

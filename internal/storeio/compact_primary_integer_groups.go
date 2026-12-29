@@ -48,6 +48,73 @@ type IntegerGroupBatch struct {
 	Sums   [32]int64
 }
 
+func (v *CompactPrimaryStripeView) prepareSingleShapeIntegerGroups(
+	groupResolver, sumResolver *UnifiedHoleResolver,
+	keyScratch []byte,
+	groupDec, sumDec *integerStreamFastDecoder,
+) (sameCol, ok bool) {
+	entry, ok := v.shapeEntry(0)
+	if !ok || entry.rows != v.rows {
+		return false, false
+	}
+	groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
+	if groupHole < 0 || groupHole >= entry.template.holes {
+		return false, false
+	}
+	groupStream, ok := compactIntegerStreamRawAt(entry, groupHole, v.rows)
+	if !ok || !prepareIntegerStreamFast(groupStream, groupDec) {
+		return false, false
+	}
+	if sumResolver != nil {
+		sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
+		if sumHole < 0 || sumHole >= entry.template.holes {
+			return false, false
+		}
+		if sumHole == groupHole {
+			return true, true
+		}
+		sumStream, ok := compactIntegerStreamRawAt(entry, sumHole, v.rows)
+		if !ok || !prepareIntegerStreamFast(sumStream, sumDec) {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func (v *CompactPrimaryStripeView) resolveMultiShapeIntegerStreams(
+	shape int,
+	groupResolver, sumResolver *UnifiedHoleResolver,
+	keyScratch []byte,
+) (IntegerGroupShapeWorkspace, bool) {
+	entry, ok := v.shapeEntry(shape)
+	if !ok || entry.rows < 0 {
+		return IntegerGroupShapeWorkspace{}, false
+	}
+	groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
+	if groupHole < 0 || groupHole >= entry.template.holes {
+		// UnifiedHoleAbsent and UnifiedHoleContainer are both negative;
+		// neither has SQL's all-integer semantics required by this lane.
+		return IntegerGroupShapeWorkspace{}, false
+	}
+	groupStream, ok := compactIntegerStreamAt(entry, groupHole, v.rows)
+	if !ok {
+		return IntegerGroupShapeWorkspace{}, false
+	}
+	var sumStream compactStreamView
+	if sumResolver != nil {
+		sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
+		if sumHole < 0 || sumHole >= entry.template.holes {
+			return IntegerGroupShapeWorkspace{}, false
+		}
+		if sumHole == groupHole {
+			sumStream = groupStream
+		} else if sumStream, ok = compactIntegerStreamAt(entry, sumHole, v.rows); !ok {
+			return IntegerGroupShapeWorkspace{}, false
+		}
+	}
+	return IntegerGroupShapeWorkspace{rows: entry.rows, group: groupStream, sum: sumStream}, true
+}
+
 // SupportsIntegerGroups reports whether this compact stripe's templates and
 // streams pass strict integer-group admission without requiring caller-owned
 // shape workspace buffers. keyScratch is caller-owned scratch for escaped
@@ -63,62 +130,13 @@ func (v *CompactPrimaryStripeView) SupportsIntegerGroups(
 		return v.rows == 0
 	}
 	if v.shapeCount == 1 {
-		entry, ok := v.shapeEntry(0)
-		if !ok || entry.rows != v.rows {
-			return false
-		}
-		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
-		if groupHole < 0 || groupHole >= entry.template.holes {
-			return false
-		}
-		groupStream, ok := compactIntegerStreamRawAt(entry, groupHole, v.rows)
-		if !ok {
-			return false
-		}
-		var groupDec integerStreamFastDecoder
-		if !prepareIntegerStreamFast(groupStream, &groupDec) {
-			return false
-		}
-		if sumResolver != nil {
-			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
-			if sumHole < 0 || sumHole >= entry.template.holes {
-				return false
-			}
-			if sumHole != groupHole {
-				sumStream, ok := compactIntegerStreamRawAt(entry, sumHole, v.rows)
-				if !ok {
-					return false
-				}
-				var sumDec integerStreamFastDecoder
-				if !prepareIntegerStreamFast(sumStream, &sumDec) {
-					return false
-				}
-			}
-		}
-		return true
+		var groupDec, sumDec integerStreamFastDecoder
+		_, ok := v.prepareSingleShapeIntegerGroups(groupResolver, sumResolver, keyScratch, &groupDec, &sumDec)
+		return ok
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
-		entry, ok := v.shapeEntry(shape)
-		if !ok || entry.rows < 0 {
+		if _, ok := v.resolveMultiShapeIntegerStreams(shape, groupResolver, sumResolver, keyScratch); !ok {
 			return false
-		}
-		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
-		if groupHole < 0 || groupHole >= entry.template.holes {
-			return false
-		}
-		if _, ok := compactIntegerStreamAt(entry, groupHole, v.rows); !ok {
-			return false
-		}
-		if sumResolver != nil {
-			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
-			if sumHole < 0 || sumHole >= entry.template.holes {
-				return false
-			}
-			if sumHole != groupHole {
-				if _, ok := compactIntegerStreamAt(entry, sumHole, v.rows); !ok {
-					return false
-				}
-			}
 		}
 	}
 	return true
@@ -184,39 +202,10 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 	// dictionary spellings once into stack tables and unpack 32-row batches via
 	// SIMD/reservoir kernels without per-row shape lookups or ASCII reparsing.
 	if v.shapeCount == 1 {
-		entry, ok := v.shapeEntry(0)
-		if !ok || entry.rows != v.rows {
-			return false, nil
-		}
-		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
-		if groupHole < 0 || groupHole >= entry.template.holes {
-			return false, nil
-		}
-		groupStream, ok := compactIntegerStreamRawAt(entry, groupHole, v.rows)
+		var groupDec, sumDec integerStreamFastDecoder
+		sameCol, ok := v.prepareSingleShapeIntegerGroups(groupResolver, sumResolver, keyScratch, &groupDec, &sumDec)
 		if !ok {
 			return false, nil
-		}
-		var groupDec integerStreamFastDecoder
-		if !prepareIntegerStreamFast(groupStream, &groupDec) {
-			return false, nil
-		}
-		var (
-			sumDec  integerStreamFastDecoder
-			sameCol bool
-		)
-		if sumResolver != nil {
-			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
-			if sumHole < 0 || sumHole >= entry.template.holes {
-				return false, nil
-			}
-			if sumHole == groupHole {
-				sameCol = true
-			} else {
-				sumStream, ok := compactIntegerStreamRawAt(entry, sumHole, v.rows)
-				if !ok || !prepareIntegerStreamFast(sumStream, &sumDec) {
-					return false, nil
-				}
-			}
 		}
 		clear(usedOrdinals)
 		if visitBatch != nil {
@@ -229,10 +218,9 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 				if sumResolver != nil {
 					if sameCol {
 						sums = batch.Groups[:n]
+					} else if !sumDec.decodeBatch(row, n, &batch.Sums) {
+						return false, nil
 					} else {
-						if !sumDec.decodeBatch(row, n, &batch.Sums) {
-							return false, nil
-						}
 						sums = batch.Sums[:n]
 					}
 				}
@@ -247,28 +235,20 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 				if !groupDec.decodeBatch(row, n, &groupBuf) {
 					return false, nil
 				}
-				if sumResolver != nil {
-					if sameCol {
-						for i := range n {
-							if err := visit(row+i, groupBuf[i], groupBuf[i]); err != nil {
-								return false, err
-							}
-						}
-					} else {
-						if !sumDec.decodeBatch(row, n, &sumBuf) {
-							return false, nil
-						}
-						for i := range n {
-							if err := visit(row+i, groupBuf[i], sumBuf[i]); err != nil {
-								return false, err
-							}
+				if sumResolver != nil && !sameCol && !sumDec.decodeBatch(row, n, &sumBuf) {
+					return false, nil
+				}
+				for i := range n {
+					var sv int64
+					if sumResolver != nil {
+						if sameCol {
+							sv = groupBuf[i]
+						} else {
+							sv = sumBuf[i]
 						}
 					}
-				} else {
-					for i := range n {
-						if err := visit(row+i, groupBuf[i], 0); err != nil {
-							return false, err
-						}
+					if err := visit(row+i, groupBuf[i], sv); err != nil {
+						return false, err
 					}
 				}
 			}
@@ -278,38 +258,11 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 	}
 	defer clear(shapeWork[:v.shapeCount])
 	for shape := 0; shape < v.shapeCount; shape++ {
-		entry, ok := v.shapeEntry(shape)
-		if !ok || entry.rows < 0 {
-			return false, nil
-		}
-		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
-		if groupHole < 0 || groupHole >= entry.template.holes {
-			// UnifiedHoleAbsent and UnifiedHoleContainer are both negative;
-			// neither has SQL's all-integer semantics required by this lane.
-			return false, nil
-		}
-		groupStream, ok := compactIntegerStreamAt(entry, groupHole, v.rows)
+		ws, ok := v.resolveMultiShapeIntegerStreams(shape, groupResolver, sumResolver, keyScratch)
 		if !ok {
 			return false, nil
 		}
-		var sumStream compactStreamView
-		if sumResolver != nil {
-			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
-			if sumHole < 0 || sumHole >= entry.template.holes {
-				return false, nil
-			}
-			if sumHole == groupHole {
-				sumStream = groupStream
-			} else {
-				sumStream, ok = compactIntegerStreamAt(entry, sumHole, v.rows)
-				if !ok {
-					return false, nil
-				}
-			}
-		}
-		shapeWork[shape] = IntegerGroupShapeWorkspace{
-			rows: entry.rows, group: groupStream, sum: sumStream,
-		}
+		shapeWork[shape] = ws
 	}
 	// Prepare every target stream before invoking the first callback. The row
 	// loop then follows physical order, while shapeSeen carries each stream's
@@ -320,29 +273,11 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		for base := 0; base < v.rows; base += 32 {
 			n := min(32, v.rows-base)
 			for i := range n {
-				row := base + i
-				shape := v.rowShape(row)
-				if shape < 0 || shape >= v.shapeCount {
-					return false, nil
-				}
-				ordinal := shapeSeen[shape]
-				shapeSeen[shape]++
-				entry := &shapeWork[shape]
-				if ordinal >= entry.rows {
-					return false, nil
-				}
-				group, ok := unifiedCompactIntegerValue(entry.group, entry.group.shapeCoordinate(row, ordinal))
+				group, sum, ok := v.nextMultiShapeIntegerRow(base+i, shapeSeen, shapeWork, sumResolver != nil)
 				if !ok {
 					return false, nil
 				}
-				batch.Groups[i] = group
-				if sumResolver != nil {
-					sum, ok := unifiedCompactIntegerValue(entry.sum, entry.sum.shapeCoordinate(row, ordinal))
-					if !ok {
-						return false, nil
-					}
-					batch.Sums[i] = sum
-				}
+				batch.Groups[i], batch.Sums[i] = group, sum
 			}
 			var sums []int64
 			if sumResolver != nil {
@@ -353,27 +288,10 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 			}
 		}
 	} else {
-		for row := 0; row < v.rows; row++ {
-			shape := v.rowShape(row)
-			if shape < 0 || shape >= v.shapeCount {
-				return false, nil
-			}
-			ordinal := shapeSeen[shape]
-			shapeSeen[shape]++
-			entry := &shapeWork[shape]
-			if ordinal >= entry.rows {
-				return false, nil
-			}
-			group, ok := unifiedCompactIntegerValue(entry.group, entry.group.shapeCoordinate(row, ordinal))
+		for row := range v.rows {
+			group, sum, ok := v.nextMultiShapeIntegerRow(row, shapeSeen, shapeWork, sumResolver != nil)
 			if !ok {
 				return false, nil
-			}
-			var sum int64
-			if sumResolver != nil {
-				sum, ok = unifiedCompactIntegerValue(entry.sum, entry.sum.shapeCoordinate(row, ordinal))
-				if !ok {
-					return false, nil
-				}
 			}
 			if err := visit(row, group, sum); err != nil {
 				return false, err
@@ -386,4 +304,28 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		}
 	}
 	return true, nil
+}
+
+func (v *CompactPrimaryStripeView) nextMultiShapeIntegerRow(
+	row int, shapeSeen []int, shapeWork []IntegerGroupShapeWorkspace, needSum bool,
+) (group, sum int64, ok bool) {
+	shape := v.rowShape(row)
+	if shape < 0 || shape >= v.shapeCount {
+		return 0, 0, false
+	}
+	ordinal := shapeSeen[shape]
+	shapeSeen[shape]++
+	entry := &shapeWork[shape]
+	if ordinal >= entry.rows {
+		return 0, 0, false
+	}
+	if group, ok = unifiedCompactIntegerValue(entry.group, entry.group.shapeCoordinate(row, ordinal)); !ok {
+		return 0, 0, false
+	}
+	if needSum {
+		if sum, ok = unifiedCompactIntegerValue(entry.sum, entry.sum.shapeCoordinate(row, ordinal)); !ok {
+			return 0, 0, false
+		}
+	}
+	return group, sum, true
 }

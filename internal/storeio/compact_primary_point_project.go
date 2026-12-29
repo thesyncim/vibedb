@@ -132,15 +132,7 @@ func (sc *CompactPointScratch) ensureTemplateRaw(rawTemplate []byte, holes int) 
 		ends:   rawTemplate[8 : 8+endsBytes],
 		static: rawTemplate[8+endsBytes:],
 	}
-	previous := uint32(0)
-	for segment := 0; segment <= tpl.holes; segment++ {
-		value := readUint32(tpl.ends[segment*4:])
-		if value < previous || uint64(value) > uint64(len(tpl.static)) {
-			return false
-		}
-		previous = value
-	}
-	if int(previous) != len(tpl.static) {
+	if !validateTemplateEnds(tpl.holes, tpl.ends, tpl.static) {
 		return false
 	}
 	// Verify every hole sits in a JSON value position (after ':'), never inside
@@ -453,23 +445,9 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	}
 
 	tpl := &entry.template
-	idx := -1
-	for i := range sc.multiCache {
-		c := &sc.multiCache[i]
-		if c.valid && c.holes == tpl.holes &&
-			bytes.Equal(c.static, tpl.static) &&
-			bytes.Equal(c.ends, tpl.ends) {
-			idx = i
-			break
-		}
-	}
+	idx := lookupMaskTemplateCache(sc.multiCache[:], &sc.multiCacheNext, tpl)
 	if idx < 0 {
-		idx = sc.multiCacheNext
-		sc.multiCacheNext = (sc.multiCacheNext + 1) % maxPointCachedShapes
-		if !sc.multiCache[idx].parse(tpl) {
-			sc.multiCache[idx].valid = false
-			return CompactPointValue{}, false, false
-		}
+		return CompactPointValue{}, false, false
 	}
 	c := &sc.multiCache[idx]
 
@@ -578,16 +556,8 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 			var val CompactPointValue
 			var decOK bool
 			if hasVCC1 && (stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) {
-				if len(stream.data) >= 2 {
-					refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-					if refHole < h && refHole < vccMaxRefHoles && vccParsed&(uint32(1)<<uint(refHole)) == 0 {
-						refStream, refOK := admittedCompactStreamWithDict(rawRefs[refHole], v.dict)
-						if !refOK {
-							return CompactPointValue{}, false, false
-						}
-						vccRefs[refHole] = refStream
-						vccParsed |= uint32(1) << uint(refHole)
-					}
+				if !loadVCC1RefForCross(stream, h, v.dict, &rawRefs, &vccRefs, &vccParsed) {
+					return CompactPointValue{}, false, false
 				}
 				val, decOK = decodeCompactPointCellVCC1(&stream, h, shapeRow, &vccRefs, sc)
 			} else {
@@ -607,38 +577,33 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 			dst[i] = CompactPointValue{Kind: CompactPointMissing}
 			continue
 		}
-		mem := c.members[mi]
-		if mem.holeEnd == mem.holeStart {
-			raw := tpl.static[mem.valStart:mem.valEnd]
-			val, ok := parseCompactPointRaw(raw)
-			if !ok {
-				if len(raw) == 0 {
-					return CompactPointValue{}, false, false
-				}
-				dst[i] = CompactPointValue{Kind: CompactPointRaw, Raw: raw}
-				continue
-			}
-			dst[i] = val
-			continue
+		var ok bool
+		if dst[i], ok = staticOrResultPointValue(tpl.static, c.members[mi], sc.results[:]); !ok {
+			return CompactPointValue{}, false, false
 		}
-		dst[i] = sc.results[mem.holeStart]
 	}
 	if whereKey != "" {
-		mem := c.members[whereMember]
-		if mem.holeEnd == mem.holeStart {
-			raw := tpl.static[mem.valStart:mem.valEnd]
-			val, ok := parseCompactPointRaw(raw)
-			if !ok {
-				if len(raw) == 0 {
-					return CompactPointValue{}, false, false
-				}
-				return CompactPointValue{Kind: CompactPointRaw, Raw: raw}, true, true
-			}
-			return val, true, true
+		val, ok := staticOrResultPointValue(tpl.static, c.members[whereMember], sc.results[:])
+		if !ok {
+			return CompactPointValue{}, false, false
 		}
-		return sc.results[mem.holeStart], true, true
+		return val, true, true
 	}
 	return CompactPointValue{}, true, true
+}
+
+func staticOrResultPointValue(static []byte, mem maskProjectMember, results []CompactPointValue) (CompactPointValue, bool) {
+	if mem.holeEnd != mem.holeStart {
+		return results[mem.holeStart], true
+	}
+	raw := static[mem.valStart:mem.valEnd]
+	if val, ok := parseCompactPointRaw(raw); ok {
+		return val, true
+	}
+	if len(raw) == 0 {
+		return CompactPointValue{}, false
+	}
+	return CompactPointValue{Kind: CompactPointRaw, Raw: raw}, true
 }
 
 func decodeCompactPointCellVCC1(stream *compactStreamView, hole, row int, vccRefs *[vccMaxRefHoles]compactStreamView, sc *CompactPointScratch) (CompactPointValue, bool) {
@@ -775,27 +740,7 @@ func decodeCompactPointDictRawInto(src []byte, dictCount, dirEnd, dataStart int,
 	if !ok {
 		return false
 	}
-	switch val.Kind {
-	case CompactPointString, CompactPointRaw:
-		start := len(sc.valueBuf)
-		sc.valueBuf = append(sc.valueBuf, raw...)
-		copied := sc.valueBuf[start:]
-		val.Raw = copied
-		if val.Kind == CompactPointString {
-			val.Text = copied[1 : len(copied)-1]
-		}
-	case CompactPointNull:
-		val.Raw = compactJSONNull
-	case CompactPointBool:
-		if val.BoolVal {
-			val.Raw = compactJSONTrue
-		} else {
-			val.Raw = compactJSONFalse
-		}
-	case CompactPointInt64:
-		val.Raw = nil
-	}
-	*out = val
+	*out = copyCompactPointValBytes(val, raw, &sc.valueBuf)
 	return true
 }
 
@@ -989,46 +934,9 @@ func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 		}
 		return CompactPointValue{}, false
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		neg := false
-		j := 0
-		if raw[0] == '-' {
-			neg = true
-			j = 1
-		}
-		if j >= len(raw) || (len(raw)-j > 1 && raw[j] == '0') {
+		v, ok := unifiedCanonicalInt64Value(raw)
+		if !ok {
 			return CompactPointValue{}, false
-		}
-		var mag uint64
-		const (
-			maxNeg      = uint64(1) << 63
-			maxNegDiv10 = maxNeg / 10
-			maxNegMod10 = maxNeg % 10
-		)
-		for ; j < len(raw); j++ {
-			c := raw[j]
-			if c < '0' || c > '9' {
-				return CompactPointValue{}, false
-			}
-			d := uint64(c - '0')
-			if mag > maxNegDiv10 || (mag == maxNegDiv10 && d > maxNegMod10) {
-				return CompactPointValue{}, false
-			}
-			mag = mag*10 + d
-		}
-		var v int64
-		if neg {
-			if mag == maxNeg {
-				v = math.MinInt64
-			} else if mag == 0 {
-				return CompactPointValue{}, false
-			} else {
-				v = -int64(mag)
-			}
-		} else {
-			if mag > math.MaxInt64 {
-				return CompactPointValue{}, false
-			}
-			v = int64(mag)
 		}
 		return CompactPointValue{Kind: CompactPointInt64, IntVal: v, Raw: raw}, true
 	default:

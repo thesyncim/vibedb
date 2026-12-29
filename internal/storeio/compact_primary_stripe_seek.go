@@ -3,8 +3,12 @@ package storeio
 import "bytes"
 
 func (v *CompactPrimaryStripeView) binarySearchKey(key []byte, requireExact bool) (int, bool) {
+	return v.binarySearchKeyFrom(key, 0, requireExact)
+}
+
+func (v *CompactPrimaryStripeView) binarySearchKeyFrom(key []byte, minRank int, requireExact bool) (int, bool) {
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	lo, hi := 0, v.rows
+	lo, hi := minRank, v.rows
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		candidate, ok := v.key.appendValue(scratch[:0], mid)

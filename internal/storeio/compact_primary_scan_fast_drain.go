@@ -145,24 +145,8 @@ func (f *CompactPrimaryScanFast) skipBaseRow(
 				return false, ErrCommonPrimaryLeafCorrupt
 			}
 		}
-		meta := &d.shapes[shape]
-		firstStream := int(meta.first)
-		holes := int(meta.holes)
-		for hole := range holes {
-			streamAt := firstStream + hole
-			fast := &d.streamFast[streamAt]
-			sv := &d.streamView[streamAt]
-			if fast.kind == scanHoleRankAffine {
-				if row >= sv.count {
-					return false, ErrCommonPrimaryLeafCorrupt
-				}
-				d.streams[streamAt].next = row + 1
-			} else {
-				if ordinal >= sv.count {
-					return false, ErrCommonPrimaryLeafCorrupt
-				}
-				d.streams[streamAt].next = ordinal + 1
-			}
+		if !d.advanceFixedHoleStates(shape, row, ordinal) {
+			return false, ErrCommonPrimaryLeafCorrupt
 		}
 	}
 	d.keyState.value = value
@@ -219,33 +203,12 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 	}
 	d.prepare(v, bucket)
 	f.prepare(d, v, bucket)
-	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
-		startRow != d.keyState.next || limit > d.key.count || limit > int(d.leafRows) ||
-		v.shapeCount > len(d.shapes) {
+	firstKey, ok := f.drainStartKey(d, v, startRow, limit)
+	if !ok {
 		if shapeBlock != nil {
 			*shapeBlock = -1
 		}
 		return dst, startRow, false, nil
-	}
-	firstKey := d.keyBase + int64(startRow)*d.keyStep
-	lastKey := d.keyBase + int64(limit-1)*d.keyStep
-	keyCap := int64(100_000_000)
-	if d.keyWidth == 9 {
-		keyCap = 1_000_000_000
-	}
-	if firstKey < 0 || lastKey < 0 || firstKey >= keyCap || lastKey >= keyCap {
-		if shapeBlock != nil {
-			*shapeBlock = -1
-		}
-		return dst, startRow, false, nil
-	}
-	for s := range v.shapeCount {
-		if d.shapeMaxRow[s] == 0 && f.extMask&(1<<uint(s)) == 0 {
-			if shapeBlock != nil {
-				*shapeBlock = -1
-			}
-			return dst, startRow, false, nil
-		}
 	}
 
 	out, keyEnd := d.initDrainBuffer(dst, f.maxRowBytes)
@@ -273,6 +236,29 @@ func (f *CompactPrimaryScanFast) drainLeafWithBlock(
 	d.keyState.next = row
 	d.lastRow = row - 1
 	return out, row, handled, err
+}
+
+func (f *CompactPrimaryScanFast) drainStartKey(d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, startRow, limit int) (int64, bool) {
+	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
+		startRow != d.keyState.next || limit > d.key.count || limit > int(d.leafRows) ||
+		v.shapeCount > len(d.shapes) {
+		return 0, false
+	}
+	firstKey := d.keyBase + int64(startRow)*d.keyStep
+	lastKey := d.keyBase + int64(limit-1)*d.keyStep
+	keyCap := int64(100_000_000)
+	if d.keyWidth == 9 {
+		keyCap = 1_000_000_000
+	}
+	if firstKey < 0 || lastKey < 0 || firstKey >= keyCap || lastKey >= keyCap {
+		return 0, false
+	}
+	for s := range v.shapeCount {
+		if d.shapeMaxRow[s] == 0 && f.extMask&(1<<uint(s)) == 0 {
+			return 0, false
+		}
+	}
+	return firstKey, true
 }
 
 // Only the digits change between callbacks. Reserve enough space for the
@@ -370,10 +356,7 @@ func (v *CompactPrimaryStripeView) initDrainOrdinals(row int, next []int) bool {
 
 func (f *CompactPrimaryScanFast) emitShape10Buf(valBuf *[512]byte, shape, row, ordinal int) (int, bool) {
 	plan := &f.extCompiled[shape]
-	if plan.fastID == 1 {
-		return emitCompiledShape10F32Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
-	}
-	return emitCompiledShape10F64Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
+	return emitCompiledShape10Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf, plan.fastID != 1)
 }
 
 // drainShape10 keeps two-bit shape codes and the four ordinal counters in
@@ -476,6 +459,7 @@ func (f *CompactPrimaryScanFast) drainShape10(
 	return out, row, true, nil
 }
 
+// drainRows renders rows [row, limit) across any admitted compact shape.
 func (f *CompactPrimaryScanFast) drainRows(
 	d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, out []byte,
 	keyEnd, row, limit int,
@@ -534,10 +518,8 @@ func (f *CompactPrimaryScanFast) drainRows(
 			case f.extCompiledMask&(1<<uint(shape)) != 0 && ordinal < int(f.extCompiled[shape].safeOrd):
 				plan := &f.extCompiled[shape]
 				switch plan.fastID {
-				case 1:
-					pos, ok = emitCompiledShape10F32(out, keyEnd, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
-				case 2:
-					pos, ok = emitCompiledShape10F64(out, keyEnd, plan, row, ordinal, &f.skelBuf, &f.bitsBuf)
+				case 1, 2:
+					pos, ok = emitCompiledShape10(out, keyEnd, plan, row, ordinal, &f.skelBuf, &f.bitsBuf, plan.fastID != 1)
 				default:
 					pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, ordinal, f.dictOL[:], d.fragments[:], f.skelBuf[:])
 				}
@@ -545,7 +527,12 @@ func (f *CompactPrimaryScanFast) drainRows(
 				out, pos, ok = f.appendExtRow(d, out, keyEnd, shape, row, ordinal, f.dictOL[:], d.fragments[:], dateLimit)
 				pairDst = out[prefix+int(width)-2 : prefix+int(width)]
 			default:
-				out, pos, ok = f.emitFragmentRow(d, out, keyEnd, shape, row, ordinal, dateLimit)
+				var res []byte
+				res, ok = d.appendFastRow(out[:keyEnd], &d.shapes[shape], d.shapeMaxRow[shape], shape, row, ordinal)
+				pos = len(res)
+				if len(res) > len(out) {
+					out = res[:cap(res)]
+				}
 				pairDst = out[prefix+int(width)-2 : prefix+int(width)]
 			}
 			if !ok {
@@ -607,87 +594,6 @@ func (f *CompactPrimaryScanFast) emitFixedRow(
 		}
 	}
 	return keyEnd + n, true
-}
-
-// emitFragmentRow renders variable-width holes. The output buffer includes
-// room for the wide fragment copies beyond the end of the current value.
-func (f *CompactPrimaryScanFast) emitFragmentRow(
-	d *CompactPrimaryScanDecoder, out []byte, pos, shape, row, ordinal int, dateLimit int32,
-) ([]byte, int, bool) {
-	meta := &d.shapes[shape]
-	holes := int(meta.holes)
-	ops := d.holeOps[meta.first : int(meta.first)+holes]
-	frags := d.fragments[:]
-	for i := range ops {
-		op := &ops[i]
-		switch op.kind {
-		case scanHoleDictFrag16, scanHoleDictFrag32, scanHoleDictFrag:
-			id, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
-			if !ok || id >= uint64(op.dCount) {
-				return out, pos, false
-			}
-			ol := f.dictOL[int(op.dFirst)+int(id)]
-			start, size := int(ol&0xffff), int(ol>>16)
-			switch {
-			case op.kind == scanHoleDictFrag16 && start+16 <= len(frags):
-				*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[start:])
-			case op.kind == scanHoleDictFrag32 && start+32 <= len(frags):
-				*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[start:])
-			default:
-				scanCopyFast(out[pos:], frags[start:start+size])
-			}
-			pos += size
-		case scanHoleRankAffine:
-			value := op.base + op.step*int64(row)
-			if value < 0 {
-				return out, pos, false
-			}
-			if len(op.data) != 0 {
-				pos += scanCopyFast(out[pos:], op.data)
-			}
-			pos += scanCopyFast(out[pos:], op.prefix)
-			var ok bool
-			pos, ok = scanAppendPaddedUint(out, pos, value, op.pad, op.width)
-			if !ok {
-				return out, pos, false
-			}
-			if len(op.suffix) == 1 {
-				out[pos] = op.suffix[0]
-				pos++
-			} else if len(op.suffix) != 0 {
-				pos += scanCopyFast(out[pos:], op.suffix)
-			}
-		case scanHoleFOR, scanHoleDate:
-			offset, ok := scanReadBitsWord(op.data, ordinal, int(op.width), op.mask)
-			if !ok {
-				return out, pos, false
-			}
-			pos += scanCopyFast(out[pos:], op.prefix)
-			if op.kind == scanHoleFOR {
-				pos += writeCanonicalIntFast(out[pos:], op.base+int64(offset))
-				continue
-			}
-			day := int32(op.base) + int32(offset)
-			if day >= 0 && day < dateLimit {
-				writeCompactDate12Fast(out[pos:], day)
-				pos += 12
-			} else {
-				tmp := appendCompactDateArithmetic(out[:pos], day)
-				if len(tmp) > len(out) {
-					out = tmp
-				}
-				pos = len(tmp)
-			}
-		default:
-			return out, pos, false
-		}
-	}
-	tailStart := uint32(0)
-	if holes != 0 {
-		tailStart = meta.ends[holes-1]
-	}
-	pos += scanCopyFast(out[pos:], meta.static[tailStart:meta.ends[holes]])
-	return out, pos, true
 }
 
 func growScanFastOut(out []byte, need int) []byte {

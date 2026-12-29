@@ -32,6 +32,19 @@ func (s *compactProjectionVCCState) ensure(v *CompactPrimaryStripeView, shape in
 	return s.valid
 }
 
+func canonicalIntOrBorrowedField(entry []byte) UnifiedProjectionField {
+	if integer, canonical := CanonicalIntValue(entry); canonical {
+		return UnifiedProjectionField{
+			Integer: integer,
+			Kind:    UnifiedProjectionFieldInteger,
+		}
+	}
+	return UnifiedProjectionField{
+		JSON: entry,
+		Kind: UnifiedProjectionFieldBorrowedJSON,
+	}
+}
+
 func (v *CompactPrimaryStripeView) projectionVCCFieldAt(
 	shape int,
 	view *compactStreamView,
@@ -75,17 +88,7 @@ func (v *CompactPrimaryStripeView) projectionVCCFieldAt(
 		if !ok {
 			return valueScratch, false
 		}
-		if integer, canonical := CanonicalIntValue(entry); canonical {
-			*field = UnifiedProjectionField{
-				Integer: integer,
-				Kind:    UnifiedProjectionFieldInteger,
-			}
-			return valueScratch, true
-		}
-		*field = UnifiedProjectionField{
-			JSON: entry,
-			Kind: UnifiedProjectionFieldBorrowedJSON,
-		}
+		*field = canonicalIntOrBorrowedField(entry)
 		return valueScratch, true
 	default:
 		return valueScratch, false
@@ -111,17 +114,7 @@ func (v *compactStreamView) projectionFieldAt(
 		return valueScratch, true
 	}
 	if value, dictionary := v.projectionDictionaryEntry(row); dictionary {
-		if integer, canonical := CanonicalIntValue(value); canonical {
-			*field = UnifiedProjectionField{
-				Integer: integer,
-				Kind:    UnifiedProjectionFieldInteger,
-			}
-			return valueScratch, true
-		}
-		*field = UnifiedProjectionField{
-			JSON: value,
-			Kind: UnifiedProjectionFieldBorrowedJSON,
-		}
+		*field = canonicalIntOrBorrowedField(value)
 		return valueScratch, true
 	}
 	if v.kind == compactStreamPrefixInt || v.kind == compactStreamRankAffine {
@@ -220,19 +213,10 @@ func (v *CompactPrimaryStripeView) prepareProjectionShape(
 	}
 	var skeleton [1024]byte
 	var tape [128]vibejson.IndexEntry
-	filled, index, ok := compactProjectionTemplateIndex(
-		entry.template, skeleton[:], tape[:],
-	)
+	filled, index, ok := buildBoundedTemplateIndex(entry.template, keyScratch, skeleton[:], tape[:])
 	if !ok {
 		meta.unsupported = true
 		return false
-	}
-	for _, e := range index.Entries {
-		if e.Flags()&document.TapeFlagEscaped != 0 &&
-			uint64(e.End-e.Start) > uint64(cap(keyScratch)) {
-			meta.unsupported = true
-			return false
-		}
 	}
 	if !resolveCompactProjectionFieldsLast(
 		filled, index, resolvers, keyScratch, streams,
@@ -267,22 +251,32 @@ func (v *CompactPrimaryStripeView) prepareProjectionShape(
 	return true
 }
 
+func buildBoundedTemplateIndex(
+	entry compactPrimaryTemplateView,
+	keyScratch, skeleton []byte,
+	tape []vibejson.IndexEntry,
+) ([]byte, vibejson.Index, bool) {
+	filled, index, ok := compactProjectionTemplateIndex(entry, skeleton, tape)
+	if !ok {
+		return nil, vibejson.Index{}, false
+	}
+	for _, e := range index.Entries {
+		if e.Flags()&document.TapeFlagEscaped != 0 && uint64(e.End-e.Start) > uint64(cap(keyScratch)) {
+			return nil, vibejson.Index{}, false
+		}
+	}
+	return filled, index, true
+}
+
 // Projection admission must not grow the reusable filter when a later
 // snapshot contains a wider template. Use fixed stack arenas and the existing
 // path walker; shapes exceeding either arena use the generic reader.
 func (resolver *UnifiedHoleResolver) resolveProjectionTemplate(entry compactPrimaryTemplateView, keyScratch []byte) int {
 	var skeleton [1024]byte
 	var tape [128]vibejson.IndexEntry
-	filled, index, ok := compactProjectionTemplateIndex(
-		entry, skeleton[:], tape[:],
-	)
+	filled, index, ok := buildBoundedTemplateIndex(entry, keyScratch, skeleton[:], tape[:])
 	if !ok {
 		return UnifiedHoleContainer
-	}
-	for _, e := range index.Entries {
-		if e.Flags()&document.TapeFlagEscaped != 0 && uint64(e.End-e.Start) > uint64(cap(keyScratch)) {
-			return UnifiedHoleContainer
-		}
 	}
 	local := *resolver
 	// Decoded keys cannot exceed their admitted spellings. Reuse the caller's

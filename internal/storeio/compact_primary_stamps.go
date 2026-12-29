@@ -231,10 +231,7 @@ func (s *compactPrimaryStampView) at(row int) RowStamp {
 			return RowStamp{}
 		}
 	}
-	return RowStamp{
-		Wall:    s.base.Wall + int64(compactReadBits(s.walls, index*s.wallWidth, s.wallWidth)),
-		Logical: s.base.Logical + int32(compactReadBits(s.logicals, index*s.logicalWidth, s.logicalWidth)),
-	}
+	return s.entry(index)
 }
 
 // entry returns dictionary entry i.

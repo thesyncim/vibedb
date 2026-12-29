@@ -81,25 +81,13 @@ func (w *ColumnBlockWorkspace) loadUnion(
 			denseCount := 0
 			var cBuf [32]byte
 			var kBuf [256]byte
-			pos := 0
-			for r := range start {
-				cb, valid := kv.counts.appendValue(cBuf[:0], r)
-				if !valid {
-					return false
-				}
-				c, ok := parseASCIIUint(cb)
-				if !ok || c < 0 {
-					return false
-				}
-				pos += c
+			pos, _, okRange := kv.rowRange(start)
+			if !okRange {
+				return false
 			}
 			for r := range rows {
-				cb, valid := kv.counts.appendValue(cBuf[:0], start+r)
-				if !valid {
-					return false
-				}
-				c, ok := parseASCIIUint(cb)
-				if !ok || c < 0 {
+				c, ok := kv.countAt(start+r, &cBuf)
+				if !ok {
 					return false
 				}
 				found := false
@@ -130,20 +118,7 @@ func (w *ColumnBlockWorkspace) loadUnion(
 				pos += c
 			}
 			dst.nulls = nulls
-			if denseCount == 0 {
-				w.blocks[i] = ColumnBlock{Kind: ColumnBlockMissing}
-				continue
-			}
-			if denseCount == rows {
-				nulls = nil
-			}
-			w.blocks[i] = ColumnBlock{
-				Kind:  ColumnBlockJSON,
-				Nulls: nulls,
-				Count: denseCount,
-				Data:  dst.data,
-				Spans: dst.spans,
-			}
+			w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, rows)
 			continue
 		}
 		dst := &w.columns[i]
@@ -186,15 +161,19 @@ func (w *ColumnBlockWorkspace) loadUnion(
 			}
 			dst.spans = append(dst.spans, ColumnSpan{Start: uint32(vStart), End: uint32(len(dst.data))})
 		}
-		w.blocks[i] = ColumnBlock{
-			Kind:  ColumnBlockJSON,
-			Nulls: nulls,
-			Count: denseCount,
-			Data:  dst.data,
-			Spans: dst.spans,
-		}
+		w.blocks[i] = finishUnionBlock(dst, nulls, denseCount, rows)
 	}
 	return true
+}
+
+func finishUnionBlock(dst *columnBlockScratch, nulls []uint64, denseCount, rows int) ColumnBlock {
+	if denseCount == 0 {
+		return ColumnBlock{Kind: ColumnBlockMissing}
+	}
+	if denseCount == rows {
+		nulls = nil
+	}
+	return ColumnBlock{Kind: ColumnBlockJSON, Nulls: nulls, Count: denseCount, Data: dst.data, Spans: dst.spans}
 }
 
 // prepareUnionProjectionShape resolves requested RFC 6901 paths against a
