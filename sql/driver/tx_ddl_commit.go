@@ -483,8 +483,7 @@ func (cs *txDDLCommitState) rollbackTxnLogLocked() error {
 		}
 	}
 	for _, col := range cs.detachedOld {
-		if err := d.txnLog.AdoptTable(col); err != nil {
-			d.retainTxnReattachLocked(col)
+		if err := d.reattachTxnTableLocked(col); err != nil {
 			rErr = errors.Join(rErr, err)
 		}
 	}
@@ -746,47 +745,7 @@ func (d *database) buildTxDDLStorageLocked(
 	return d.buildReplacementStorageCoreLocked(
 		ctx, old, candidate, false, false, "transactional DDL SQL storage", nil,
 		func(collection *durable.Table, _ uint64) error {
-			batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
-			batchBytes := 0
-			flush := func() error {
-				if len(batch) == 0 {
-					return nil
-				}
-				if candidate.isColumnar() {
-					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
-						return putErr
-					}
-				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
-					for i := range batch {
-						if putErr := write.Put([]byte(batch[i].key), batch[i].document); putErr != nil {
-							return putErr
-						}
-					}
-					return nil
-				}); updateErr != nil {
-					return updateErr
-				}
-				clear(batch)
-				batch = batch[:0]
-				batchBytes = 0
-				return nil
-			}
-			emitDoc := func(key string, doc []byte) error {
-				entryBytes := len(key) + len(doc)
-				if entryBytes > collection.MaxBatchBytes() {
-					return durable.ErrBatchTooLarge
-				}
-				if len(batch) == collection.MaxBatchDocuments() ||
-					batchBytes > collection.MaxBatchBytes()-entryBytes {
-					if flushErr := flush(); flushErr != nil {
-						return flushErr
-					}
-				}
-				batch = append(batch, seedDocument{key: key, document: doc})
-				batchBytes += entryBytes
-				return nil
-			}
-
+			batch := newRawSeedBatch(collection.MaxBatchDocuments(), collection.MaxBatchBytes())
 			var err error
 			if copyExisting && old != nil && old.collection != nil {
 				var snap *durable.Snapshot
@@ -796,14 +755,13 @@ func (d *database) buildTxDDLStorageLocked(
 						if cpErr := contextCheckpoint(ctx); cpErr != nil {
 							return cpErr
 						}
-						ks := string(key)
-						if m, shadowed := state.writes.get(ks); shadowed {
+						if m, shadowed := state.writes.get(byteview.String(key)); shadowed {
 							if m.remove {
 								return nil
 							}
-							return emitDoc(ks, m.document())
+							return batch.add(candidate, collection, append([]byte(nil), key...), m.document())
 						}
-						return emitDoc(ks, append([]byte(nil), document...))
+						return batch.add(candidate, collection, append([]byte(nil), key...), append([]byte(nil), document...))
 					})
 					if closeErr := snap.Close(); closeErr != nil {
 						err = errors.Join(err, closeErr)
@@ -816,13 +774,13 @@ func (d *database) buildTxDDLStorageLocked(
 					if m.remove || (copyExisting && old != nil && old.collection != nil && m.existed) {
 						continue
 					}
-					if err = emitDoc(key, m.document()); err != nil {
+					if err = batch.add(candidate, collection, byteview.Bytes(key), m.document()); err != nil {
 						break
 					}
 				}
 			}
 			if err == nil {
-				err = flush()
+				err = batch.flush(candidate, collection)
 			}
 			return err
 		},

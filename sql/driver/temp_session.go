@@ -383,7 +383,7 @@ func (s *Session) TempTableBatchInto(
 // requested top-level columns into scratch.Cols[c][row]. It returns handled=false
 // for non-objects or escaped keys so the caller falls back to CompiledPointer.
 func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScratch, row int) (bool, error) {
-	i := skipJSONWS(doc, 0)
+	i := skipWS(doc, 0)
 	if i >= len(doc) || doc[i] != '{' {
 		return false, nil
 	}
@@ -395,7 +395,7 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 	remaining := len(cols)
 	first := true
 	for {
-		i = skipJSONWS(doc, i)
+		i = skipWS(doc, i)
 		if i >= len(doc) {
 			return false, nil
 		}
@@ -406,7 +406,7 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 			if doc[i] != ',' {
 				return false, nil
 			}
-			i = skipJSONWS(doc, i+1)
+			i = skipWS(doc, i+1)
 		}
 		first = false
 		if i >= len(doc) || doc[i] != '"' {
@@ -424,12 +424,12 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 			return false, nil
 		}
 		key := doc[kStart:kEnd]
-		i = skipJSONWS(doc, kEnd+1)
+		i = skipWS(doc, kEnd+1)
 		if i >= len(doc) || doc[i] != ':' {
 			return false, nil
 		}
-		vStart := skipJSONWS(doc, i+1)
-		vEnd, ok := skipTrustedJSONVal(doc, vStart)
+		vStart := skipWS(doc, i+1)
+		vEnd, ok := skipFlatJSONValue(doc, vStart)
 		if !ok {
 			return false, nil
 		}
@@ -456,67 +456,6 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 		if remaining == 0 {
 			return true, nil
 		}
-	}
-}
-
-func skipJSONWS(b []byte, i int) int {
-	return skipWS(b, i)
-}
-
-func skipTrustedJSONVal(b []byte, i int) (int, bool) {
-	if i >= len(b) {
-		return 0, false
-	}
-	switch b[i] {
-	case '"':
-		i++
-		for i < len(b) {
-			if b[i] == '\\' {
-				i += 2
-				continue
-			}
-			if b[i] == '"' {
-				return i + 1, true
-			}
-			i++
-		}
-		return 0, false
-	case '{', '[':
-		depth := 1
-		i++
-		for i < len(b) && depth > 0 {
-			switch b[i] {
-			case '"':
-				i++
-				for i < len(b) {
-					if b[i] == '\\' {
-						i += 2
-						continue
-					}
-					if b[i] == '"' {
-						i++
-						break
-					}
-					i++
-				}
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-			i++
-		}
-		return i, depth == 0
-	default:
-		for i < len(b) {
-			switch b[i] {
-			case ',', '}', ']', ' ', '\t', '\r', '\n':
-				return i, true
-			}
-			i++
-		}
-		return i, true
 	}
 }
 

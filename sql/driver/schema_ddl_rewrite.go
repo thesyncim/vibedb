@@ -550,42 +550,32 @@ func coerceJSONValueToType(raw []byte, target sqlast.JSONType, colName string) (
 		return nil, fmt.Errorf("%w: cannot cast value of column %q to BOOLEAN", query.ErrScalarType, colName)
 
 	case sqlast.TypeArray:
-		if raw[0] == '"' {
-			str, err := decodeJSONStringValue(raw)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid input syntax for type array on column %q", query.ErrScalarInvalidText, colName)
-			}
-			trimmed := strings.TrimSpace(str)
-			if len(trimmed) == 0 || vibejson.Validate([]byte(trimmed)) != nil {
-				return nil, fmt.Errorf("%w: invalid JSON array syntax on column %q", query.ErrScalarInvalidText, colName)
-			}
-			if trimmed[0] != '[' {
-				return nil, fmt.Errorf("%w: JSON value on column %q is not an ARRAY", query.ErrScalarType, colName)
-			}
-			return []byte(trimmed), nil
-		}
-		return nil, fmt.Errorf("%w: cannot cast value of column %q to ARRAY", query.ErrScalarType, colName)
+		return coerceJSONContainerText(raw, '[', "array", "ARRAY", colName)
 
 	case sqlast.TypeObject:
-		if raw[0] == '"' {
-			str, err := decodeJSONStringValue(raw)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid input syntax for type object on column %q", query.ErrScalarInvalidText, colName)
-			}
-			trimmed := strings.TrimSpace(str)
-			if len(trimmed) == 0 || vibejson.Validate([]byte(trimmed)) != nil {
-				return nil, fmt.Errorf("%w: invalid JSON object syntax on column %q", query.ErrScalarInvalidText, colName)
-			}
-			if trimmed[0] != '{' {
-				return nil, fmt.Errorf("%w: JSON value on column %q is not an OBJECT", query.ErrScalarType, colName)
-			}
-			return []byte(trimmed), nil
-		}
-		return nil, fmt.Errorf("%w: cannot cast value of column %q to OBJECT", query.ErrScalarType, colName)
+		return coerceJSONContainerText(raw, '{', "object", "OBJECT", colName)
 
 	default:
 		return nil, fmt.Errorf("%w: cannot cast value of column %q to %s", query.ErrScalarType, colName, target.String())
 	}
+}
+
+func coerceJSONContainerText(raw []byte, wantOpen byte, lowerLabel, upperLabel, colName string) ([]byte, error) {
+	if raw[0] != '"' {
+		return nil, fmt.Errorf("%w: cannot cast value of column %q to %s", query.ErrScalarType, colName, upperLabel)
+	}
+	str, err := decodeJSONStringValue(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid input syntax for type %s on column %q", query.ErrScalarInvalidText, lowerLabel, colName)
+	}
+	trimmed := strings.TrimSpace(str)
+	if len(trimmed) == 0 || vibejson.Validate([]byte(trimmed)) != nil {
+		return nil, fmt.Errorf("%w: invalid JSON %s syntax on column %q", query.ErrScalarInvalidText, lowerLabel, colName)
+	}
+	if trimmed[0] != wantOpen {
+		return nil, fmt.Errorf("%w: JSON value on column %q is not an %s", query.ErrScalarType, colName, upperLabel)
+	}
+	return []byte(trimmed), nil
 }
 
 func decodeJSONStringValue(raw []byte) (string, error) {
@@ -596,21 +586,26 @@ func decodeJSONStringValue(raw []byte) (string, error) {
 	return s, nil
 }
 
-func parseStrictIntegerText(s string) ([]byte, bool) {
+func stripOptionalSign(s string) (body string, neg bool, ok bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
-		return nil, false
+		return "", false, false
 	}
-	neg := false
-	i := 0
 	if trimmed[0] == '+' {
-		i = 1
+		trimmed = trimmed[1:]
 	} else if trimmed[0] == '-' {
 		neg = true
-		i = 1
+		trimmed = trimmed[1:]
 	}
-	digits := trimmed[i:]
-	if len(digits) == 0 {
+	if len(trimmed) == 0 {
+		return "", false, false
+	}
+	return trimmed, neg, true
+}
+
+func parseStrictIntegerText(s string) ([]byte, bool) {
+	digits, neg, ok := stripOptionalSign(s)
+	if !ok {
 		return nil, false
 	}
 	for j := 0; j < len(digits); j++ {
@@ -632,20 +627,8 @@ func parseStrictIntegerText(s string) ([]byte, bool) {
 }
 
 func parseStrictNumericText(s string) ([]byte, bool) {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return nil, false
-	}
-	neg := false
-	i := 0
-	if trimmed[0] == '+' {
-		i = 1
-	} else if trimmed[0] == '-' {
-		neg = true
-		i = 1
-	}
-	body := trimmed[i:]
-	if len(body) == 0 {
+	body, neg, ok := stripOptionalSign(s)
+	if !ok {
 		return nil, false
 	}
 	// Validate strict decimal / scientific notation grammar (no fractions like "1/2").
@@ -694,7 +677,7 @@ func parseStrictNumericText(s string) ([]byte, bool) {
 		intPart = "0"
 	}
 	var out strings.Builder
-	out.Grow(len(trimmed) + 2)
+	out.Grow(len(body) + 3)
 	if neg {
 		out.WriteByte('-')
 	}

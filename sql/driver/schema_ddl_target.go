@@ -440,29 +440,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 	if !ok {
 		return ErrReplicatedSchemaCatalogImage
 	}
-	batch := make([]seedDocument, 0, target.MaxBatchDocuments())
-	batchBytes := 0
-	flush := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if len(batch) == 0 {
-			return nil
-		}
-		if err := target.Update(func(write *durable.WriteBatch) error {
-			for _, row := range batch {
-				if err := write.Put([]byte(row.key), row.document); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		clear(batch)
-		batch, batchBytes = batch[:0], 0
-		return nil
-	}
+	batch := newRawSeedBatch(target.MaxBatchDocuments(), target.MaxBatchBytes())
 	err := snapshot.RangeDocuments(func(key, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -488,21 +466,13 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 				return err
 			}
 		}
-		size := len(key) + len(doc)
-		if size > target.MaxBatchBytes() {
-			return durable.ErrBatchTooLarge
+		if err := batch.addContext(ctx, nil, target, bytes.Clone(key), doc); err != nil {
+			return err
 		}
-		if len(batch) == cap(batch) || batchBytes > target.MaxBatchBytes()-size {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		batch = append(batch, seedDocument{key: string(key), document: doc})
-		batchBytes += size
 		return nil
 	})
 	if err == nil {
-		err = flush()
+		err = batch.flushContext(ctx, nil, target)
 	}
 	return err
 }

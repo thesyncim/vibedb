@@ -231,6 +231,71 @@ func cellToInsertOperand(cell query.Cell, extraArgs *[]any, baseArgLen int) (sql
 	}
 }
 
+func resolveAutoPartitionChild(
+	pm *tablePartitionMeta,
+	targetName string,
+	kNum int64,
+	kStr string,
+	kIsNum bool,
+	missingSeen *bytemap.Set,
+	missingBuckets *[]int64,
+) (string, error) {
+	if pm.IntervalNS <= 0 || !kIsNum {
+		return "", fmt.Errorf("vibedb: no partition of relation %q found for row key %q", targetName, kStr)
+	}
+	bStart, _, ok := alignedBucket(kNum, pm.IntervalNS)
+	if !ok {
+		return "", fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
+	}
+	var bucketKey [8]byte
+	binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
+	if missingSeen.Add(bucketKey[:]) {
+		*missingBuckets = append(*missingBuckets, bStart)
+	}
+	return autoChildTableName(targetName, bStart), nil
+}
+
+func appendPartitionInsertGroup(
+	groups *[]insertPartitionGroup,
+	groupIdx *bytemap.Table[uint32],
+	childName string,
+	row sqlast.InsertRow,
+) {
+	idx, exists := groupIdx.GetString(childName)
+	if !exists {
+		idx = uint32(len(*groups))
+		groupIdx.PutString(childName, idx)
+		*groups = append(*groups, insertPartitionGroup{name: childName})
+	}
+	(*groups)[idx].rows = append((*groups)[idx].rows, row)
+}
+
+func setEmptyReturning(returning *query.Statement, returned *query.Cursor) error {
+	if returning == nil || returned == nil {
+		return nil
+	}
+	res := initMergedReturningResult(returning)
+	cur, err := query.NewResultCursor(&res)
+	if err != nil {
+		return err
+	}
+	*returned = cur
+	return nil
+}
+
+func checkPartitionWriteAllowed(t *tx) error {
+	if t.done {
+		return errors.New("vibedb: transaction is finished")
+	}
+	if err := t.conn.requireDirectWriteAllowed(); err != nil {
+		return err
+	}
+	if t.refusesWrites() {
+		return ErrReadOnlyTransaction
+	}
+	return nil
+}
+
 func (c *conn) collectPartitionInsertSelectGroups(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -305,7 +370,6 @@ func (c *conn) collectPartitionInsertSelectGroups(
 
 	var groupIdx bytemap.Table[uint32]
 	var missingSeen bytemap.Set
-	var bucketKey [8]byte
 	baseArgLen := len(args)
 	cancellable := ctx.Done() != nil
 	for {
@@ -327,17 +391,9 @@ func (c *conn) collectPartitionInsertSelectGroups(
 		}
 		childName, _, found := pm.findForKey(kNum, kStr, kIsNum)
 		if !found {
-			if pm.IntervalNS <= 0 || !kIsNum {
-				return nil, nil, nil, fmt.Errorf("vibedb: no partition of relation %q found for row key %q", parentName, kStr)
-			}
-			bStart, _, ok := alignedBucket(kNum, pm.IntervalNS)
-			if !ok {
-				return nil, nil, nil, fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
-			}
-			childName = autoChildTableName(parentName, bStart)
-			binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
-			if missingSeen.Add(bucketKey[:]) {
-				missingBuckets = append(missingBuckets, bStart)
+			childName, kErr = resolveAutoPartitionChild(pm, parentName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets)
+			if kErr != nil {
+				return nil, nil, nil, kErr
 			}
 		}
 		rowVals := make([]sqlast.Operand, numCols)
@@ -348,13 +404,7 @@ func (c *conn) collectPartitionInsertSelectGroups(
 			}
 			rowVals[i] = op
 		}
-		idx, exists := groupIdx.GetString(childName)
-		if !exists {
-			idx = uint32(len(groups))
-			groupIdx.PutString(childName, idx)
-			groups = append(groups, insertPartitionGroup{name: childName})
-		}
-		groups[idx].rows = append(groups[idx].rows, sqlast.InsertRow{Values: rowVals})
+		appendPartitionInsertGroup(&groups, &groupIdx, childName, sqlast.InsertRow{Values: rowVals})
 	}
 	return cols, groups, missingBuckets, nil
 }
@@ -424,23 +474,14 @@ func (c *conn) ensureInsertAutoPartitions(
 	}
 	var missingBuckets []int64
 	var missingSeen bytemap.Set
-	var bucketKey [8]byte
 	for r := range tree.Rows {
 		kNum, kStr, kIsNum, kErr := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, parentMeta, args)
 		if kErr != nil {
 			return kErr
 		}
 		if _, _, found := pm.findForKey(kNum, kStr, kIsNum); !found {
-			if !kIsNum {
-				return fmt.Errorf("vibedb: no partition of relation %q found for row key %q", targetName, kStr)
-			}
-			bStart, _, ok := alignedBucket(kNum, pm.IntervalNS)
-			if !ok {
-				return fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
-			}
-			binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
-			if missingSeen.Add(bucketKey[:]) {
-				missingBuckets = append(missingBuckets, bStart)
+			if _, kErr = resolveAutoPartitionChild(pm, targetName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets); kErr != nil {
+				return kErr
 			}
 		}
 	}
@@ -579,14 +620,8 @@ func (c *conn) tryExecPartitionedInTx(
 		if statement.Kind() != query.DMLInsert {
 			return false, nil, nil
 		}
-		if t.done {
-			return true, nil, errors.New("vibedb: transaction is finished")
-		}
-		if err := t.conn.requireDirectWriteAllowed(); err != nil {
+		if err := checkPartitionWriteAllowed(t); err != nil {
 			return true, nil, err
-		}
-		if t.refusesWrites() {
-			return true, nil, ErrReadOnlyTransaction
 		}
 		if prepared != nil && prepared.insertSource != nil {
 			return true, nil, errors.New("vibedb: INSERT ... SELECT directly into a child partition is not supported; insert into the partitioned parent table instead")
@@ -606,14 +641,8 @@ func (c *conn) tryExecPartitionedInTx(
 	if err := contextCheckpoint(ctx); err != nil {
 		return true, nil, err
 	}
-	if t.done {
-		return true, nil, errors.New("vibedb: transaction is finished")
-	}
-	if err := t.conn.requireDirectWriteAllowed(); err != nil {
+	if err := checkPartitionWriteAllowed(t); err != nil {
 		return true, nil, err
-	}
-	if t.refusesWrites() {
-		return true, nil, ErrReadOnlyTransaction
 	}
 	if prepared != nil {
 		if err := prepared.validateTransactionViewDependencies(); err != nil {
@@ -657,19 +686,13 @@ func (c *conn) tryExecPartitionedInTx(
 			tree := statement.Tree().Insert
 			cols = tree.Columns
 			if len(tree.Rows) == 0 {
-				if returning != nil && returned != nil {
-					res := initMergedReturningResult(returning)
-					cur, cerr := query.NewResultCursor(&res)
-					if cerr != nil {
-						return true, nil, cerr
-					}
-					*returned = cur
+				if cerr := setEmptyReturning(returning, returned); cerr != nil {
+					return true, nil, cerr
 				}
 				return true, result{affected: 0}, nil
 			}
 			var groupIdx bytemap.Table[uint32]
 			var missingSeen bytemap.Set
-			var bucketKey [8]byte
 			for r := range tree.Rows {
 				kNum, kStr, kIsNum, kErr := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, parentMeta, args)
 				if kErr != nil {
@@ -677,36 +700,17 @@ func (c *conn) tryExecPartitionedInTx(
 				}
 				childName, _, found := pm.findForKey(kNum, kStr, kIsNum)
 				if !found {
-					if pm.IntervalNS <= 0 || !kIsNum {
-						return true, nil, fmt.Errorf("vibedb: no partition of relation %q found for row key %q", targetName, kStr)
-					}
-					bStart, _, ok := alignedBucket(kNum, pm.IntervalNS)
-					if !ok {
-						return true, nil, fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
-					}
-					childName = autoChildTableName(targetName, bStart)
-					binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
-					if missingSeen.Add(bucketKey[:]) {
-						missingBuckets = append(missingBuckets, bStart)
+					childName, kErr = resolveAutoPartitionChild(pm, targetName, kNum, kStr, kIsNum, &missingSeen, &missingBuckets)
+					if kErr != nil {
+						return true, nil, kErr
 					}
 				}
-				idx, exists := groupIdx.GetString(childName)
-				if !exists {
-					idx = uint32(len(groups))
-					groupIdx.PutString(childName, idx)
-					groups = append(groups, insertPartitionGroup{name: childName})
-				}
-				groups[idx].rows = append(groups[idx].rows, tree.Rows[r])
+				appendPartitionInsertGroup(&groups, &groupIdx, childName, tree.Rows[r])
 			}
 		}
 		if len(groups) == 0 {
-			if returning != nil && returned != nil {
-				res := initMergedReturningResult(returning)
-				cur, cerr := query.NewResultCursor(&res)
-				if cerr != nil {
-					return true, nil, cerr
-				}
-				*returned = cur
+			if cerr := setEmptyReturning(returning, returned); cerr != nil {
+				return true, nil, cerr
 			}
 			return true, result{affected: 0}, nil
 		}
@@ -814,6 +818,17 @@ func updateAssignsPartitionKey(u *sqlast.UpdateStmt, keyCol string) bool {
 	return false
 }
 
+func cloneChildFilterFrom(filter *sqlast.SelectStmt, childName string) *sqlast.SelectStmt {
+	if filter == nil || len(filter.From) == 0 {
+		return filter
+	}
+	f := *filter
+	from := slices.Clone(f.From)
+	from[0].Name = childName
+	f.From = from
+	return &f
+}
+
 func prepareChildChangeDML(origTree *sqlast.Statement, childName string, hasLimit bool, remaining int64) (*query.DMLStatement, error) {
 	childTree := *origTree
 	var limitOp *sqlast.Operand
@@ -827,13 +842,7 @@ func prepareChildChangeDML(origTree *sqlast.Statement, childName string, hasLimi
 		if hasLimit {
 			u.Limit = limitOp
 		}
-		if u.Filter != nil && len(u.Filter.From) > 0 {
-			f := *u.Filter
-			from := slices.Clone(f.From)
-			from[0].Name = childName
-			f.From = from
-			u.Filter = &f
-		}
+		u.Filter = cloneChildFilterFrom(u.Filter, childName)
 		childTree.Update = &u
 	} else {
 		del := *origTree.Delete
@@ -841,13 +850,7 @@ func prepareChildChangeDML(origTree *sqlast.Statement, childName string, hasLimi
 		if hasLimit {
 			del.Limit = limitOp
 		}
-		if del.Filter != nil && len(del.Filter.From) > 0 {
-			f := *del.Filter
-			from := slices.Clone(f.From)
-			from[0].Name = childName
-			f.From = from
-			del.Filter = &f
-		}
+		del.Filter = cloneChildFilterFrom(del.Filter, childName)
 		childTree.Delete = &del
 	}
 	var scratch query.DMLScratch
@@ -866,13 +869,8 @@ func (c *conn) execPartitionedSavepointLoopLimited(
 	returned *query.Cursor,
 ) (bool, sqldriver.Result, error) {
 	if count == 0 || (hasLimit && remaining <= 0) {
-		if returning != nil && returned != nil {
-			res := initMergedReturningResult(returning)
-			cur, cerr := query.NewResultCursor(&res)
-			if cerr != nil {
-				return true, nil, cerr
-			}
-			*returned = cur
+		if cerr := setEmptyReturning(returning, returned); cerr != nil {
+			return true, nil, cerr
 		}
 		return true, result{affected: 0}, nil
 	}
@@ -971,13 +969,8 @@ func (c *conn) execPartitionedUpdateWithMovement(
 	returned *query.Cursor,
 ) (bool, sqldriver.Result, error) {
 	if len(matched) == 0 || (hasLimit && remaining <= 0) {
-		if returning != nil && returned != nil {
-			res := initMergedReturningResult(returning)
-			cur, cerr := query.NewResultCursor(&res)
-			if cerr != nil {
-				return true, nil, cerr
-			}
-			*returned = cur
+		if cerr := setEmptyReturning(returning, returned); cerr != nil {
+			return true, nil, cerr
 		}
 		return true, result{affected: 0}, nil
 	}
@@ -1131,13 +1124,8 @@ func (c *conn) execPartitionedUpdateWithMovement(
 		if err := t.releaseSavepoint(spName); err != nil {
 			return true, nil, err
 		}
-		if returning != nil && returned != nil {
-			res := initMergedReturningResult(returning)
-			cur, cerr := query.NewResultCursor(&res)
-			if cerr != nil {
-				return true, nil, cerr
-			}
-			*returned = cur
+		if cerr := setEmptyReturning(returning, returned); cerr != nil {
+			return true, nil, cerr
 		}
 		return true, result{affected: 0}, nil
 	}
@@ -1237,27 +1225,4 @@ func (c *conn) execPartitionedUpdateWithMovement(
 		*returned = cur
 	}
 	return true, result{affected: totalAffected}, nil
-}
-
-func (c *conn) insertPartitionedLocked(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	parent *table,
-	source *insertSelectPlan,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
-	return nil, errors.New("vibedb: internal error: partitioned INSERT must execute through transactional routing")
-}
-
-func (c *conn) changePartitionedRowsLocked(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	parent *table,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
-	return nil, errors.New("vibedb: internal error: partitioned UPDATE/DELETE must execute through transactional routing")
 }

@@ -63,10 +63,7 @@ func (d *database) rollbackDroppedTableRetireLocked(
 	if !detached {
 		return nil
 	}
-	adoptErr := d.txnLog.AdoptTable(t.collection)
-	if adoptErr != nil {
-		d.retainTxnReattachLocked(t.collection)
-	}
+	adoptErr := d.reattachTxnTableLocked(t.collection)
 	return adoptErr
 }
 
@@ -125,25 +122,8 @@ func (d *database) dropTableLockedContextJob(
 		if pm.DefaultChild != "" {
 			childNames = append(childNames, pm.DefaultChild)
 		}
-		for len(childNames) > 0 {
-			avail := maxRetiredTables - len(d.retired)
-			if avail <= 0 {
-				if err := d.settleDroppedTablesLocked(); err != nil {
-					return nil, err
-				}
-				avail = maxRetiredTables - len(d.retired)
-				if avail <= 0 {
-					return nil, fmt.Errorf("%w: retirement queue full during CASCADE DROP", ErrTooManyRetiredTables)
-				}
-			}
-			n := len(childNames)
-			if n > avail {
-				n = avail
-			}
-			if _, err := d.dropPartitionBatchLocked(ctx, name, pm, childNames[:n]); err != nil {
-				return nil, err
-			}
-			childNames = childNames[n:]
+		if _, err := d.dropPartitionChildrenBatchedLocked(ctx, name, pm, childNames, "CASCADE DROP"); err != nil {
+			return nil, err
 		}
 	}
 	retire, detached, err := d.prepareDropTableRetireLocked(name, t, "table")

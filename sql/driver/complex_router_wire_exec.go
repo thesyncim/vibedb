@@ -114,6 +114,12 @@ func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
 	return nil
 }
 
+func (cache *complexDBCache) releaseRowSlot(rows *complexRouterRows) {
+	if rows != nil {
+		cache.rowSlot.Store(rows)
+	}
+}
+
 func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
 	if s.query == nil || s.conn == nil || s.conn.db == nil ||
 		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.pointExecution() != nil ||
@@ -178,9 +184,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() ||
 		(plan.acctTable != "" && (at == nil || at.collection == nil || at.meta == nil || at.meta.isMaterializedView())) {
 		db.mu.RUnlock()
-		if rows != nil {
-			cache.rowSlot.Store(rows)
-		}
+		cache.releaseRowSlot(rows)
 		return nil, false, nil
 	}
 	pTok := complexTableToken{name: plan.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
@@ -198,18 +202,14 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	pSnap, err := pt.collection.Snapshot()
 	if err != nil {
 		db.mu.RUnlock()
-		if rows != nil {
-			cache.rowSlot.Store(rows)
-		}
+		cache.releaseRowSlot(rows)
 		return nil, false, nil
 	}
 	mSnap, err := mt.collection.Snapshot()
 	if err != nil {
 		_ = pSnap.Close()
 		db.mu.RUnlock()
-		if rows != nil {
-			cache.rowSlot.Store(rows)
-		}
+		cache.releaseRowSlot(rows)
 		return nil, false, nil
 	}
 	var aSnap *durable.Snapshot
@@ -219,9 +219,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 			_ = pSnap.Close()
 			_ = mSnap.Close()
 			db.mu.RUnlock()
-			if rows != nil {
-				cache.rowSlot.Store(rows)
-			}
+			cache.releaseRowSlot(rows)
 			return nil, false, nil
 		}
 	}
@@ -250,15 +248,11 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		_ = aSnap.Close()
 	}
 	if idx == nil {
-		if rows != nil {
-			cache.rowSlot.Store(rows)
-		}
+		cache.releaseRowSlot(rows)
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		if rows != nil {
-			cache.rowSlot.Store(rows)
-		}
+		cache.releaseRowSlot(rows)
 		return nil, true, err
 	}
 	return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil

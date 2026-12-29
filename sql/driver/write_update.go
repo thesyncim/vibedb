@@ -127,6 +127,45 @@ func assignsKey(update *sqlast.UpdateStmt, meta *tableMeta) bool {
 	return false
 }
 
+func resolveCompositePKPointKey(
+	where *sqlast.Expr,
+	meta *tableMeta,
+	args []any,
+	maxKeyBytes int,
+	dst []string,
+) ([]string, bool, error) {
+	if where == nil || len(meta.PrimaryKeys) <= 1 || len(meta.PrimaryKeys) > compositePKMaxCols {
+		return dst, false, nil
+	}
+	ops, arity, ok := matchCompositePKPointPredicate(where, meta.PrimaryKeys)
+	if !ok {
+		return dst, false, nil
+	}
+	var keyBuf [256]byte
+	key, matchable, err := bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, maxKeyBytes)
+	if err != nil {
+		return dst, true, err
+	}
+	clear(dst)
+	if !matchable {
+		return dst[:0], true, nil
+	}
+	return append(dst[:0], string(key)), true, nil
+}
+
+func (c *conn) finishMatchedMutationKeys(keys []string, window mutationWindow, selector mutationKeySelector, budget *mutationMatchBudget) ([]string, error) {
+	if window.limited {
+		if err := budget.admitSelection(selector.keys); err != nil {
+			return nil, err
+		}
+		c.matchKeys = selector.keys
+		return c.matchKeys, nil
+	}
+	sortMutationKeys(keys)
+	c.matchKeys = keys
+	return keys, nil
+}
+
 // changedKeysLocked returns the keys of the rows an UPDATE or DELETE selects.
 // The key an UPDATE names may have no row.
 func (c *conn) changedKeysLocked(ctx context.Context, statement *query.DMLStatement, args []any, t *table, limits durable.Options, w *changeWork) ([]string, error) {
@@ -157,21 +196,10 @@ func (c *conn) changedKeysLocked(ctx context.Context, statement *query.DMLStatem
 		isPrimaryPredicate(filter.Where, t.rowKeyPath()) {
 		return c.bindPointPredicateKeys(filter.Where, args, limits.MaxKeyBytes)
 	}
-	if u := tree.Update; u != nil && filter != nil && u.Limit == nil && len(u.OrderBy) == 0 &&
-		filter.Where != nil && len(t.meta.PrimaryKeys) > 1 && len(t.meta.PrimaryKeys) <= compositePKMaxCols {
-		if ops, arity, ok := matchCompositePKPointPredicate(filter.Where, t.meta.PrimaryKeys); ok {
-			var keyBuf [256]byte
-			key, matchable, err := bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
-			if err != nil {
-				return nil, err
-			}
-			clear(c.pointKeys)
-			if !matchable {
-				c.pointKeys = c.pointKeys[:0]
-				return c.pointKeys, nil
-			}
-			c.pointKeys = append(c.pointKeys[:0], string(key))
-			return c.pointKeys, nil
+	if u := tree.Update; u != nil && filter != nil && u.Limit == nil && len(u.OrderBy) == 0 {
+		if keys, matched, err := resolveCompositePKPointKey(filter.Where, t.meta, args, limits.MaxKeyBytes, c.pointKeys); matched {
+			c.pointKeys = keys
+			return keys, err
 		}
 	}
 	return c.matchingKeysLocked(ctx, statement, args, t, limits, len(w.rows.document))
@@ -205,23 +233,11 @@ func (c *conn) matchingKeysLocked(
 		where, t.rowKeyPath(), args, c.pointKeys,
 		limits.MaxKeyBytes)
 	c.pointKeys = keys
-	if !point && err == nil && where != nil && len(t.meta.PrimaryKeys) > 1 && len(t.meta.PrimaryKeys) <= compositePKMaxCols {
-		if ops, arity, ok := matchCompositePKPointPredicate(where, t.meta.PrimaryKeys); ok {
-			var keyBuf [256]byte
-			var key []byte
-			var matchable bool
-			key, matchable, err = bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
-			if err == nil {
-				clear(c.pointKeys)
-				if !matchable {
-					c.pointKeys = c.pointKeys[:0]
-				} else {
-					c.pointKeys = append(c.pointKeys[:0], string(key))
-				}
-				keys = c.pointKeys
-				point = true
-			}
-		}
+	if !point && err == nil {
+		var matched bool
+		keys, matched, err = resolveCompositePKPointKey(where, t.meta, args, limits.MaxKeyBytes, c.pointKeys)
+		c.pointKeys = keys
+		point = matched
 	}
 	if point || err != nil {
 		if err != nil {
@@ -268,11 +284,7 @@ func (c *conn) matchingKeysLocked(
 			sortMutationKeys(present)
 			return present, nil
 		}
-		if err := budget.admitSelection(selector.keys); err != nil {
-			return nil, err
-		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
+		return c.finishMatchedMutationKeys(present, window, selector, &budget)
 	}
 
 	clear(c.matchKeys)
@@ -297,15 +309,7 @@ func (c *conn) matchingKeysLocked(
 		if err := filter.Done(); err != nil {
 			return nil, err
 		}
-		if window.limited {
-			if err := budget.admitSelection(selector.keys); err != nil {
-				return nil, err
-			}
-			c.matchKeys = selector.keys
-			return c.matchKeys, nil
-		}
-		c.matchKeys = keys
-		return keys, nil
+		return c.finishMatchedMutationKeys(keys, window, selector, &budget)
 	}
 	snapshot := t.collection.SnapshotLatestInto
 	if statement.UsesFullText() {
@@ -322,16 +326,7 @@ func (c *conn) matchingKeysLocked(
 	if err := filter.Done(); err != nil {
 		return nil, err
 	}
-	if window.limited {
-		if err := budget.admitSelection(selector.keys); err != nil {
-			return nil, err
-		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
-	}
-	sortMutationKeys(keys)
-	c.matchKeys = keys
-	return keys, nil
+	return c.finishMatchedMutationKeys(keys, window, selector, &budget)
 }
 
 // sortMutationKeys puts the rows of an UPDATE or DELETE in primary-key order,

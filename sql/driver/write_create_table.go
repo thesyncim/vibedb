@@ -337,13 +337,10 @@ func (d *database) createTableLockedContextJob(
 		}
 	}
 	columnar := false
-	if ct := statement.Tree().CreateTable; ct != nil && ct.AccessMethod != "" {
-		switch ct.AccessMethod {
-		case "columnar":
-			columnar = true
-		case "row", "heap", "document":
-		default:
-			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
+	if ct := statement.Tree().CreateTable; ct != nil {
+		var amErr error
+		if columnar, amErr = parseTableAccessMethod(ct.AccessMethod, false); amErr != nil {
+			return nil, amErr
 		}
 	}
 	var partMeta *tablePartitionMeta

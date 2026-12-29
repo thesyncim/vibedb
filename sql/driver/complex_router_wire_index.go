@@ -345,6 +345,15 @@ func (d *complexAcctRowDecoder) reset() {
 	d.tsvBuf = d.tsvBuf[:0]
 }
 
+func readComplexStringField(c *vibejson.DecodeCursor, tmp []byte) (string, []byte, error) {
+	rv, err := c.Raw()
+	if err != nil {
+		return "", tmp, err
+	}
+	s, out := stringifyComplexRawValue(rv, tmp)
+	return s, out, nil
+}
+
 func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	if err := c.BeginObject("acct"); err != nil {
 		return c, err
@@ -360,17 +369,15 @@ func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibe
 		}
 		switch k {
 		case p.scopeCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.scope, d.tmp, rerr = readComplexStringField(&c, d.tmp); rerr != nil {
 				return c, rerr
 			}
-			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
 		case p.acctKeyCol:
-			rv, rerr := c.Raw()
-			if rerr != nil {
+			var rerr error
+			if d.acctKey, d.tmp, rerr = readComplexStringField(&c, d.tmp); rerr != nil {
 				return c, rerr
 			}
-			d.acctKey, d.tmp = stringifyComplexRawValue(rv, d.tmp)
 		case p.acctTSVCol:
 			var rerr error
 			if d.tsvBuf, rerr = readComplexTSVField(&c, d.tsvBuf); rerr != nil {

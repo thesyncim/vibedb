@@ -37,50 +37,38 @@ type partitionRange struct {
 	points         []partitionPoint
 }
 
-func (r *partitionRange) applyLower(num int64, str string, isNum, exclusive bool) {
+func (r *partitionRange) applyBound(num int64, str string, isNum, exclusive, isLower bool) {
 	if r.empty {
 		return
 	}
 	r.isNum = r.isNum || isNum
-	if !r.hasLower {
-		r.hasLower = true
-		r.lowerNum = num
-		r.lowerStr = str
-		r.lowerExclusive = exclusive
+	has := &r.hasUpper
+	bNum, bStr, bExcl := &r.upperNum, &r.upperStr, &r.upperExclusive
+	wantSign := -1
+	if isLower {
+		has = &r.hasLower
+		bNum, bStr, bExcl = &r.lowerNum, &r.lowerStr, &r.lowerExclusive
+		wantSign = 1
+	}
+	if !*has {
+		*has, *bNum, *bStr, *bExcl = true, num, str, exclusive
 	} else {
-		cmp := comparePartitionKey(num, str, r.lowerNum, r.lowerStr, r.isNum)
-		if cmp > 0 {
-			r.lowerNum = num
-			r.lowerStr = str
-			r.lowerExclusive = exclusive
+		cmp := comparePartitionKey(num, str, *bNum, *bStr, r.isNum)
+		if cmp == wantSign {
+			*bNum, *bStr, *bExcl = num, str, exclusive
 		} else if cmp == 0 && exclusive {
-			r.lowerExclusive = true
+			*bExcl = true
 		}
 	}
 	r.checkEmpty()
 }
 
+func (r *partitionRange) applyLower(num int64, str string, isNum, exclusive bool) {
+	r.applyBound(num, str, isNum, exclusive, true)
+}
+
 func (r *partitionRange) applyUpper(num int64, str string, isNum, exclusive bool) {
-	if r.empty {
-		return
-	}
-	r.isNum = r.isNum || isNum
-	if !r.hasUpper {
-		r.hasUpper = true
-		r.upperNum = num
-		r.upperStr = str
-		r.upperExclusive = exclusive
-	} else {
-		cmp := comparePartitionKey(num, str, r.upperNum, r.upperStr, r.isNum)
-		if cmp < 0 {
-			r.upperNum = num
-			r.upperStr = str
-			r.upperExclusive = exclusive
-		} else if cmp == 0 && exclusive {
-			r.upperExclusive = true
-		}
-	}
-	r.checkEmpty()
+	r.applyBound(num, str, isNum, exclusive, false)
 }
 
 func partitionPointsEqual(a, b partitionPoint) bool {
@@ -213,46 +201,63 @@ func wholeFloatPartitionPoint(f float64) (partitionPoint, bool) {
 	return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
 }
 
+func parsePartitionPointText(keyType, raw string, isNumLit bool) (partitionPoint, bool) {
+	num, str, isNum, err := parsePartitionBoundKey(keyType, raw, isNumLit)
+	if err != nil {
+		return partitionPoint{}, false
+	}
+	return partitionPoint{num: num, str: str, isNum: isNum}, true
+}
+
+func intPartitionPoint(n int64) (partitionPoint, bool) {
+	return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
+}
+
+func timePartitionPoint(t time.Time) (partitionPoint, bool) {
+	utc := t.UTC()
+	return partitionPoint{num: utc.UnixNano(), str: utc.Format(time.RFC3339Nano), isNum: true}, true
+}
+
 func anyToPartitionPoint(val any, keyType string) (partitionPoint, bool) {
 	switch v := val.(type) {
 	case int64:
-		return partitionPoint{num: v, str: strconv.FormatInt(v, 10), isNum: true}, true
+		return intPartitionPoint(v)
 	case *int64:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: *v, str: strconv.FormatInt(*v, 10), isNum: true}, true
+		return intPartitionPoint(*v)
 	case int:
-		return partitionPoint{num: int64(v), str: strconv.Itoa(v), isNum: true}, true
+		return intPartitionPoint(int64(v))
 	case *int:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: int64(*v), str: strconv.Itoa(*v), isNum: true}, true
+		return intPartitionPoint(int64(*v))
 	case int32:
-		return partitionPoint{num: int64(v), str: strconv.FormatInt(int64(v), 10), isNum: true}, true
+		return intPartitionPoint(int64(v))
 	case *int32:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: int64(*v), str: strconv.FormatInt(int64(*v), 10), isNum: true}, true
+		return intPartitionPoint(int64(*v))
 	case uint32:
-		return partitionPoint{num: int64(v), str: strconv.FormatUint(uint64(v), 10), isNum: true}, true
+		return intPartitionPoint(int64(v))
 	case *uint32:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: int64(*v), str: strconv.FormatUint(uint64(*v), 10), isNum: true}, true
+		return intPartitionPoint(int64(*v))
 	case uint64:
 		if v > math.MaxInt64 {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: int64(v), str: strconv.FormatUint(v, 10), isNum: true}, true
+		return intPartitionPoint(int64(v))
 	case *uint64:
 		if v == nil || *v > math.MaxInt64 {
 			return partitionPoint{}, false
 		}
-		return partitionPoint{num: int64(*v), str: strconv.FormatUint(*v, 10), isNum: true}, true
+		return intPartitionPoint(int64(*v))
 	case float64:
 		return wholeFloatPartitionPoint(v)
 	case *float64:
@@ -268,59 +273,33 @@ func anyToPartitionPoint(val any, keyType string) (partitionPoint, bool) {
 		}
 		return wholeFloatPartitionPoint(float64(*v))
 	case time.Time:
-		utc := v.UTC()
-		return partitionPoint{num: utc.UnixNano(), str: utc.Format(time.RFC3339Nano), isNum: true}, true
+		return timePartitionPoint(v)
 	case *time.Time:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		utc := v.UTC()
-		return partitionPoint{num: utc.UnixNano(), str: utc.Format(time.RFC3339Nano), isNum: true}, true
+		return timePartitionPoint(*v)
 	case query.Number:
-		num, str, isNum, err := parsePartitionBoundKey(keyType, string(v), true)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, string(v), true)
 	case *query.Number:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		num, str, isNum, err := parsePartitionBoundKey(keyType, string(*v), true)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, string(*v), true)
 	case string:
-		num, str, isNum, err := parsePartitionBoundKey(keyType, v, false)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, v, false)
 	case *string:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		num, str, isNum, err := parsePartitionBoundKey(keyType, *v, false)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, *v, false)
 	case []byte:
-		num, str, isNum, err := parsePartitionBoundKey(keyType, string(v), false)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, string(v), false)
 	case *[]byte:
 		if v == nil {
 			return partitionPoint{}, false
 		}
-		num, str, isNum, err := parsePartitionBoundKey(keyType, string(*v), false)
-		if err != nil {
-			return partitionPoint{}, false
-		}
-		return partitionPoint{num: num, str: str, isNum: isNum}, true
+		return parsePartitionPointText(keyType, string(*v), false)
 	default:
 		return partitionPoint{}, false
 	}

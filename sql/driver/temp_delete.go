@@ -39,6 +39,14 @@ func (c *conn) execDeleteTemp(
 	return c.changeRowsMemory(ctx, s, tbl, args, returning, returned)
 }
 
+func (c *conn) finishEmptyTempReturning(returning *query.Statement, returned *query.Cursor) error {
+	if returning == nil || returned == nil {
+		return nil
+	}
+	c.pointDocs.Reset()
+	return c.runReturningFromPointDocs(returning, returned)
+}
+
 func (c *conn) runReturningFromPointDocs(returning *query.Statement, returned *query.Cursor) error {
 	rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
 	if err != nil {
@@ -183,11 +191,8 @@ func (c *conn) execPermDeleteWithTempDep(
 		}
 	}
 	if len(pkVals) == 0 {
-		if returning != nil && returned != nil {
-			c.pointDocs.Reset()
-			if err := c.runReturningFromPointDocs(returning, returned); err != nil {
-				return nil, err
-			}
+		if err := c.finishEmptyTempReturning(returning, returned); err != nil {
+			return nil, err
 		}
 		return result{affected: 0}, nil
 	}
