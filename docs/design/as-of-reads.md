@@ -81,7 +81,7 @@ exactly repeatable result must pass an absolute timestamp.
 ### Executing the query
 
 The shard opens the query through `NewAsOfReadSession`
-([replicated_read_session.go](../../sql/driver/replicated_read_session.go)).
+([replicated_read_session.go](../../clusterdriver/replicated_read_session.go)).
 The session pins the latest published cut, then overlays the before-images
 above `T` for every relation the query is admitted to read, as if they were
 private uncommitted writes. Planning, index selection, and execution then run
@@ -271,7 +271,7 @@ for the commands.
 | --- | --- | --- |
 | Clause parsing and timestamp bounds | [as_of.go](../../gateway/as_of.go), [profile.go](../../gateway/profile.go) | [as_of_test.go](../../gateway/as_of_test.go) |
 | Replica selection and retry | [replicated_query.go](../../gateway/replicated_query.go) | [as_of_test.go](../../gateway/as_of_test.go) |
-| SQL session over a rewound cut | [replicated_read_session.go](../../sql/driver/replicated_read_session.go), [replicated_query_execute.go](../../shardservice/replicated_query_execute.go) | [replicated_as_of_test.go](../../shardservice/replicated_as_of_test.go) |
+| SQL session over a rewound cut | [replicated_read_session.go](../../clusterdriver/replicated_read_session.go), [replicated_query_execute.go](../../shardservice/replicated_query_execute.go) | [replicated_as_of_test.go](../../shardservice/replicated_as_of_test.go) |
 | Window, pool, floor, bounds, staging | [before_images.go](../../internal/replicatedstate/before_images.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
 | As-of cut and point lookup | [as_of_read.go](../../internal/replicatedstate/as_of_read.go), [data_read.go](../../internal/replicatedstate/data_read.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
 | Closed timestamp | [closed_timestamp.go](../../internal/replicatedstate/closed_timestamp.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |

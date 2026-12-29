@@ -195,7 +195,7 @@ Subsystem-local control and persistence families are also live at `fbc9715d1`:
 `VRL*` (`internal/requestledger`), `VRG*` (`internal/routegate`), `VEL*`
 (`internal/executionpin`), `VMB1` (`shardservice/mutation_batch.go`), `VSC1`
 (`shardcontrol/journal.go`), `VPIT` (`internal/pitr`), `VNS1`/`VIS1`/`VRPL`
-(`gateway/`), `VDPA` (`sql/driver/distributed_transaction.go`), `VDBRWAL\x00`/
+(`gateway/`), `VDPA` (`clusterdriver/distributed_transaction.go`), `VDBRWAL\x00`/
 `VDBRREC\x00`/`VDBSEGH\x00`/`VDBNODE\x00` (`internal/raftstore`), and
 `VBCLUSBK`/`VBCONSBK`/`VBRSTACT`/`VBRSGRNT` (`internal/clusterbackup`,
 `internal/clusterrestore`).

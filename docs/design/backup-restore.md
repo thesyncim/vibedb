@@ -249,7 +249,7 @@ than inconsistent.
 | [`TestServiceAsOfFailsClosedOnPrunedHistoryMissingHookAndLaggingCut`](../../internal/clusterbackupservice/service_test.go) | The shard service refuses a timestamp it cannot rewind to. |
 | [`TestRestoreRefusesBackupFromAnotherBuildBeforeReadingArtifacts`](../../internal/clusterbackup/build_identity_test.go) | Restore rejects another build's backup before reading artifact data. |
 | [`TestRestoreStagingRootPublishesPermitLastAndReopensExactArtifacts`](../../internal/clusterbackup/staging_root_test.go) | The staging permit is written after the artifacts, and a reopened directory must match it. |
-| [`TestReplicatedRestoreRebuildsLocalExactIndexes`](../../sql/driver/replicated_restore_local_index_test.go) | Every local index posting on the target is implied by a restored row. |
+| [`TestReplicatedRestoreRebuildsLocalExactIndexes`](../../clusterdriver/replicated_restore_local_index_test.go) | Every local index posting on the target is implied by a restored row. |
 | [`TestRestoreIndexAuditProvesGlobalIndexesAcrossGroups`](../../gateway/restore_index_audit_test.go) | The audit accepts matching index and base rows and reports a mismatch. |
 | [`TestRestoreActivationRequiresIndependentTargetCapabilityBeforeEffects`](../../gateway/restore_activation_test.go) | Activation checks the operator's capabilities before it changes anything. |
 | [`TestRestoredRF3ExternalProcessServingAndFailover`](../../cmd/vibedb-shard/restore_rf3_process_test.go) | Real restored processes serve only after the activation witness is committed to the target catalog and read back, and keep serving across a failover. It is the CI gate below. |

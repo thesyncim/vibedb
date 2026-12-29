@@ -1,5 +1,3 @@
-//go:build !norepl
-
 package driver
 
 import (
