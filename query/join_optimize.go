@@ -528,12 +528,7 @@ func (j *statementRelationJoin) configureINLJ(
 	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
 	for i := range j.stages {
 		st.stagePlans[i] = inljStagePlan{}
-		stage := &j.stages[i]
-		opIdx := i + 1
-		if reordered && i < len(j.execPlan.stages) {
-			stage = &j.execPlan.stages[i]
-			opIdx = j.execPlan.rightOperand[i]
-		}
+		stage, opIdx := j.stageAndOperand(i)
 		op := &j.operands[opIdx]
 		if op.lateral != nil || op.fn != nil {
 			continue
@@ -999,12 +994,7 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 	}
 	conjuncts := st.whereConjuncts
 	for i := range j.stages {
-		stage := &j.stages[i]
-		opIdx := i + 1
-		if reordered && i < len(j.execPlan.stages) {
-			stage = &j.execPlan.stages[i]
-			opIdx = j.execPlan.rightOperand[i]
-		}
+		stage, opIdx := j.stageAndOperand(i)
 		if stage.ref.Join == sqlast.JoinLeft && stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual &&
 			len(st.stagePlans[i].leftOnEqs) == 0 {
 			st.stagePlans[i].leftOnEqs = appendSourceEqualities(st.stagePlans[i].leftOnEqs[:0], stage.ref.On.Expr, stage.index)

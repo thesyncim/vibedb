@@ -623,63 +623,31 @@ func (r *statementSetSQL) observeRunner(runner setStatementRunner) {
 	} else if collection != "" && collection != r.driving {
 		r.requiresCatalog = true
 	}
-	runnerCatalog := runnerRequiresCatalog(runner)
+	var runnerCatalog, runnerDirect, runnerGenJoin bool
+	var runnerJoins int
+	switch v := runner.(type) {
+	case *Statement:
+		runnerCatalog = v.RequiresCatalog()
+		runnerJoins = v.NumJoins()
+		runnerDirect = v.UsesDirectCatalogExecution()
+		runnerGenJoin = v.UsesGeneralizedRelationJoin()
+	case *statementSetSQL:
+		runnerCatalog = v.requiresCatalog
+		runnerJoins = v.joins
+		runnerDirect = v.directCatalog
+		runnerGenJoin = v.generalizedJoin
+	}
 	r.requiresCatalog = r.requiresCatalog || runnerCatalog
-	r.joins += runnerNumJoins(runner)
-	r.generalizedJoin = r.generalizedJoin || runnerGeneralizedJoin(runner)
+	r.joins += runnerJoins
+	r.generalizedJoin = r.generalizedJoin || runnerGenJoin
 	// A set can route multiple ordinary single-table leaves from one
 	// durable catalog even though none of those leaves requires a catalog by
 	// itself. A leaf that does require one is different: it must itself be a
 	// direct durable consumer. In particular, a legacy projected join requires
 	// coherence but still needs the driver's heap adapter; allowing a surrounding
 	// set to erase that fact routes fan-out into the semi-join-only file backend.
-	r.directBlocked = r.directBlocked ||
-		runnerCatalog && !runnerUsesDirectCatalog(runner)
+	r.directBlocked = r.directBlocked || runnerCatalog && !runnerDirect
 	r.directCatalog = (r.requiresCatalog || r.generalizedJoin) && !r.directBlocked
-}
-
-func runnerRequiresCatalog(runner setStatementRunner) bool {
-	switch v := runner.(type) {
-	case *Statement:
-		return v.RequiresCatalog()
-	case *statementSetSQL:
-		return v.requiresCatalog
-	default:
-		return false
-	}
-}
-
-func runnerNumJoins(runner setStatementRunner) int {
-	switch v := runner.(type) {
-	case *Statement:
-		return v.NumJoins()
-	case *statementSetSQL:
-		return v.joins
-	default:
-		return 0
-	}
-}
-
-func runnerUsesDirectCatalog(runner setStatementRunner) bool {
-	switch v := runner.(type) {
-	case *Statement:
-		return v.UsesDirectCatalogExecution()
-	case *statementSetSQL:
-		return v.directCatalog
-	default:
-		return false
-	}
-}
-
-func runnerGeneralizedJoin(runner setStatementRunner) bool {
-	switch v := runner.(type) {
-	case *Statement:
-		return v.UsesGeneralizedRelationJoin()
-	case *statementSetSQL:
-		return v.generalizedJoin
-	default:
-		return false
-	}
 }
 
 func (r *statementSetSQL) prepareTail() error {

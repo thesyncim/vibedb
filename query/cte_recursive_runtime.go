@@ -289,21 +289,7 @@ func PrepareRecursiveCTEDescriptor(
 			name, ErrRecursiveCTEConfig,
 		)
 	}
-	return prepareRecursiveCTEDescriptor(
-		name, aliases, anchor, recursive, union, materialization, limits,
-	)
-}
-
-func prepareRecursiveCTEDescriptor(
-	name string,
-	aliases []string,
-	anchor, recursive RecursiveCTETerm,
-	union RecursiveUnionMode,
-	materialization RecursiveCTEMaterialization,
-	limits RecursiveCTELimits,
-) (*RecursiveCTEDescriptor, error) {
-	if name == "" || recursiveCTETermNil(anchor) || recursiveCTETermNil(recursive) || !union.valid() ||
-		!materialization.valid() {
+	if name == "" || !union.valid() || !materialization.valid() {
 		return nil, fmt.Errorf("query: malformed recursive CTE descriptor: %w", ErrRecursiveCTEConfig)
 	}
 	anchorColumns, recursiveColumns := anchor.RecursiveCTEColumns(), recursive.RecursiveCTEColumns()

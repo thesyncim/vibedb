@@ -501,13 +501,6 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 	return b.evalProbeDoc(raw, pr)
 }
 
-// memberOf is [compiledPredicate.member] over a caller-supplied set: the same
-// short-set linear scan and long-set binary search, reading a binding's
-// alternatives instead of a compiled node's.
-func memberOf(lits []scalar, cell scalar) bool {
-	return memberOfSemantic(semanticDefault, lits, cell)
-}
-
 func memberOfSemantic(sem semanticOrder, lits []scalar, cell scalar) bool {
 	if sem != semanticDefault {
 		for i := range lits {

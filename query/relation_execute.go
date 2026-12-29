@@ -498,18 +498,6 @@ func appendRelationPathColumn(
 	return dst, cancel.err()
 }
 
-func skipFlatWS(raw []byte, i int) int {
-	for i < len(raw) {
-		switch raw[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
-}
-
 func skipFlatString(raw []byte, i int) (end int, escaped bool, ok bool) {
 	// raw[i] must be '"'.
 	i++
@@ -581,11 +569,11 @@ func skipFlatValue(raw []byte, i int) (end int, ok bool) {
 }
 
 func flatScanObject(raw []byte, visit func(kBytes []byte, v vibejson.RawValue)) bool {
-	i := skipFlatWS(raw, 0)
+	i := skipFlatJSONWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
 		return false
 	}
-	i = skipFlatWS(raw, i+1)
+	i = skipFlatJSONWS(raw, i+1)
 	if i < len(raw) && raw[i] == '}' {
 		return true
 	}
@@ -598,22 +586,22 @@ func flatScanObject(raw []byte, visit func(kBytes []byte, v vibejson.RawValue)) 
 		if !strOK || escaped {
 			return false
 		}
-		i = skipFlatWS(raw, kEnd)
+		i = skipFlatJSONWS(raw, kEnd)
 		if i >= len(raw) || raw[i] != ':' {
 			return false
 		}
-		vStart := skipFlatWS(raw, i+1)
+		vStart := skipFlatJSONWS(raw, i+1)
 		vEnd, valOK := skipFlatValue(raw, vStart)
 		if !valOK {
 			return false
 		}
 		visit(raw[kStart:kEnd-1], vibejson.RawValue{Src: raw[vStart:vEnd]})
-		i = skipFlatWS(raw, vEnd)
+		i = skipFlatJSONWS(raw, vEnd)
 		if i >= len(raw) {
 			return false
 		}
 		if raw[i] == ',' {
-			i = skipFlatWS(raw, i+1)
+			i = skipFlatJSONWS(raw, i+1)
 			continue
 		}
 		return raw[i] == '}'

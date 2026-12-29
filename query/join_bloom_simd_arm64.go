@@ -65,6 +65,47 @@ func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64)
 	}
 }
 
+func probeNEONBloom4(
+	blocks []joinBloomBlock,
+	mask uint32,
+	h0, h1, h2, h3 uint64,
+	one, s0, s1 archsimd.Uint32x4,
+	right archsimd.Int32x4,
+) (ok0, ok1, ok2, ok3 bool) {
+	p0 := &blocks[uint32(h0>>32)&mask]
+	p1 := &blocks[uint32(h1>>32)&mask]
+	p2 := &blocks[uint32(h2>>32)&mask]
+	p3 := &blocks[uint32(h3>>32)&mask]
+
+	b00 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[:4]))
+	b01 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[4:]))
+	b10 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[:4]))
+	b11 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[4:]))
+	b20 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[:4]))
+	b21 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[4:]))
+	b30 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[:4]))
+	b31 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[4:]))
+
+	l0 := archsimd.BroadcastUint32x4(uint32(h0))
+	l1 := archsimd.BroadcastUint32x4(uint32(h1))
+	l2 := archsimd.BroadcastUint32x4(uint32(h2))
+	l3 := archsimd.BroadcastUint32x4(uint32(h3))
+
+	m0 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32()).AndNot(b00).
+		Or(one.Shift(l0.Mul(s1).Shift(right).BitsToInt32()).AndNot(b01)).ReshapeToUint64s()
+	m1 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32()).AndNot(b10).
+		Or(one.Shift(l1.Mul(s1).Shift(right).BitsToInt32()).AndNot(b11)).ReshapeToUint64s()
+	m2 := one.Shift(l2.Mul(s0).Shift(right).BitsToInt32()).AndNot(b20).
+		Or(one.Shift(l2.Mul(s1).Shift(right).BitsToInt32()).AndNot(b21)).ReshapeToUint64s()
+	m3 := one.Shift(l3.Mul(s0).Shift(right).BitsToInt32()).AndNot(b30).
+		Or(one.Shift(l3.Mul(s1).Shift(right).BitsToInt32()).AndNot(b31)).ReshapeToUint64s()
+
+	return (m0.GetElem(0) | m0.GetElem(1)) == 0,
+		(m1.GetElem(0) | m1.GetElem(1)) == 0,
+		(m2.GetElem(0) | m2.GetElem(1)) == 0,
+		(m3.GetElem(0) | m3.GetElem(1)) == 0
+}
+
 // joinBloomTestBatch probes four keys per iteration using two contiguous NEON
 // loads per 32-byte block and branchless signature testing (w &^ b == 0).
 // Overlapping four independent block loads eliminates the transposed stack
@@ -81,40 +122,7 @@ func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, a
 	s1 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[4:]))
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
-		p0 := &blocks[uint32(h0>>32)&mask]
-		p1 := &blocks[uint32(h1>>32)&mask]
-		p2 := &blocks[uint32(h2>>32)&mask]
-		p3 := &blocks[uint32(h3>>32)&mask]
-
-		b00 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[:4]))
-		b01 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[4:]))
-		b10 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[:4]))
-		b11 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[4:]))
-		b20 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[:4]))
-		b21 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[4:]))
-		b30 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[:4]))
-		b31 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[4:]))
-
-		l0 := archsimd.BroadcastUint32x4(uint32(h0))
-		l1 := archsimd.BroadcastUint32x4(uint32(h1))
-		l2 := archsimd.BroadcastUint32x4(uint32(h2))
-		l3 := archsimd.BroadcastUint32x4(uint32(h3))
-
-		m0 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32()).AndNot(b00).
-			Or(one.Shift(l0.Mul(s1).Shift(right).BitsToInt32()).AndNot(b01)).ReshapeToUint64s()
-		m1 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32()).AndNot(b10).
-			Or(one.Shift(l1.Mul(s1).Shift(right).BitsToInt32()).AndNot(b11)).ReshapeToUint64s()
-		m2 := one.Shift(l2.Mul(s0).Shift(right).BitsToInt32()).AndNot(b20).
-			Or(one.Shift(l2.Mul(s1).Shift(right).BitsToInt32()).AndNot(b21)).ReshapeToUint64s()
-		m3 := one.Shift(l3.Mul(s0).Shift(right).BitsToInt32()).AndNot(b30).
-			Or(one.Shift(l3.Mul(s1).Shift(right).BitsToInt32()).AndNot(b31)).ReshapeToUint64s()
-
-		ok0 := (m0.GetElem(0) | m0.GetElem(1)) == 0
-		ok1 := (m1.GetElem(0) | m1.GetElem(1)) == 0
-		ok2 := (m2.GetElem(0) | m2.GetElem(1)) == 0
-		ok3 := (m3.GetElem(0) | m3.GetElem(1)) == 0
-
+		ok0, ok1, ok2, ok3 := probeNEONBloom4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3], one, s0, s1, right)
 		admitted[i] = ok0
 		admitted[i+1] = ok1
 		admitted[i+2] = ok2
@@ -153,65 +161,30 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 	s1 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[4:]))
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
-		p0 := &blocks[uint32(h0>>32)&mask]
-		p1 := &blocks[uint32(h1>>32)&mask]
-		p2 := &blocks[uint32(h2>>32)&mask]
-		p3 := &blocks[uint32(h3>>32)&mask]
-
-		b00 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[:4]))
-		b01 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[4:]))
-		b10 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[:4]))
-		b11 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[4:]))
-		b20 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[:4]))
-		b21 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[4:]))
-		b30 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[:4]))
-		b31 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[4:]))
-
-		l0 := archsimd.BroadcastUint32x4(uint32(h0))
-		l1 := archsimd.BroadcastUint32x4(uint32(h1))
-		l2 := archsimd.BroadcastUint32x4(uint32(h2))
-		l3 := archsimd.BroadcastUint32x4(uint32(h3))
-
-		m0 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32()).AndNot(b00).
-			Or(one.Shift(l0.Mul(s1).Shift(right).BitsToInt32()).AndNot(b01)).ReshapeToUint64s()
-		m1 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32()).AndNot(b10).
-			Or(one.Shift(l1.Mul(s1).Shift(right).BitsToInt32()).AndNot(b11)).ReshapeToUint64s()
-		m2 := one.Shift(l2.Mul(s0).Shift(right).BitsToInt32()).AndNot(b20).
-			Or(one.Shift(l2.Mul(s1).Shift(right).BitsToInt32()).AndNot(b21)).ReshapeToUint64s()
-		m3 := one.Shift(l3.Mul(s0).Shift(right).BitsToInt32()).AndNot(b30).
-			Or(one.Shift(l3.Mul(s1).Shift(right).BitsToInt32()).AndNot(b31)).ReshapeToUint64s()
-
-		z0 := m0.GetElem(0) | m0.GetElem(1)
-		z1 := m1.GetElem(0) | m1.GetElem(1)
-		z2 := m2.GetElem(0) | m2.GetElem(1)
-		z3 := m3.GetElem(0) | m3.GetElem(1)
-
+		ok0, ok1, ok2, ok3 := probeNEONBloom4(blocks, mask, hashes[i], hashes[i+1], hashes[i+2], hashes[i+3], one, s0, s1, right)
 		// hits <= i <= n-4, so writing up to four slots stays strictly within dst[:n].
-		if z0 == 0 {
+		if ok0 {
 			dst[hits] = uint32(i)
 			hits++
 		}
-		if z1 == 0 {
+		if ok1 {
 			dst[hits] = uint32(i + 1)
 			hits++
 		}
-		if z2 == 0 {
+		if ok2 {
 			dst[hits] = uint32(i + 2)
 			hits++
 		}
-		if z3 == 0 {
+		if ok3 {
 			dst[hits] = uint32(i + 3)
 			hits++
 		}
 	}
-	if i < n {
-		for ; i < n; i++ {
-			h := hashes[i]
-			if blocks[uint32(h>>32)&mask].test(uint32(h)) {
-				dst[hits] = uint32(i)
-				hits++
-			}
+	for ; i < n; i++ {
+		h := hashes[i]
+		if blocks[uint32(h>>32)&mask].test(uint32(h)) {
+			dst[hits] = uint32(i)
+			hits++
 		}
 	}
 	return hits

@@ -266,15 +266,7 @@ func (j *statementRelationJoin) runWithINLJ(
 	idxSource := j.resolveJoinIndexSource(parent, src)
 	canUseINLJ := j.provenDomains || (parent != nil && parent.Options.JoinIndexSource != nil)
 	if canUseINLJ {
-		st := j.ensureINLJ()
-		clear(st.operandFiltered)
-		clear(st.stageFiltered)
-		if !st.extraPrepared {
-			if !st.configured {
-				j.prepareOperandFilters(owner)
-			}
-			j.attachStageExtraWhere(owner)
-		}
+		j.resetINLJFilters(owner)
 	}
 
 	if canUseINLJ && idxSource != nil {
@@ -344,12 +336,7 @@ func (j *statementRelationJoin) runWithINLJ(
 		}
 		j.spools[target].reset()
 
-		stage := &j.stages[i]
-		opIdx := i + 1
-		if reordered && i < len(j.execPlan.stages) {
-			stage = &j.execPlan.stages[i]
-			opIdx = j.execPlan.rightOperand[i]
-		}
+		stage, opIdx := j.stageAndOperand(i)
 		op := &j.operands[opIdx]
 
 		var (
@@ -600,16 +587,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		}
 		// Copy numeric text if it borrows j.literalText (which the next
 		// joinOperand call resets).
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) <= len(st.localKeyText[c]) {
-				n := copy(st.localKeyText[c][:], val.num)
-				val.num = st.localKeyText[c][:n]
-			} else {
-				cp := make([]byte, len(val.num))
-				copy(cp, val.num)
-				val.num = cp
-			}
-		}
+		val, _ = copyDecimalKeyText(val, &st.localKeyText[c], true)
 		st.localProbeKeys[c] = scalarToJoinKeyValue(val)
 	}
 
@@ -663,13 +641,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 				charge := st.maskRecv.charge
 				emitted := st.maskRecv.emitted
 				st.maskRecv = inljMaskBatchState{}
-				op.spool.rows = emitted
-				op.spool.plannedData = op.spool.dataLen
-				op.active = charge
-				op.bound = &op.spool
-				if index < len(st.operandFiltered) {
-					st.operandFiltered[index] = true
-				}
+				j.finishIndexedOperand(index, emitted, charge)
 				return nil
 			}
 		}
@@ -721,14 +693,19 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		}
 		emitted++
 	}
+	j.finishIndexedOperand(index, emitted, charge)
+	return nil
+}
+
+func (j *statementRelationJoin) finishIndexedOperand(index, emitted int, charge int64) {
+	op := &j.operands[index]
 	op.spool.rows = emitted
 	op.spool.plannedData = op.spool.dataLen
 	op.active = charge
 	op.bound = &op.spool
-	if index < len(st.operandFiltered) {
+	if st := j.inlj; st != nil && index < len(st.operandFiltered) {
 		st.operandFiltered[index] = true
 	}
-	return nil
 }
 
 // bindOperandView lets the same evaluator filter a full scan or an indexed
@@ -1576,15 +1553,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	if idxSource == nil {
 		return Cursor{}, false, nil
 	}
-	st := j.ensureINLJ()
-	clear(st.operandFiltered)
-	clear(st.stageFiltered)
-	if !st.extraPrepared {
-		if !st.configured {
-			j.prepareOperandFilters(s)
-		}
-		j.attachStageExtraWhere(s)
-	}
+	st := j.resetINLJFilters(s)
 	var bBatch BatchJoinKeyProber
 	fs, aProj, _, _, aProjKeys, bProjKeys, findBKeySpec, ok := j.planFusedAB(true, idxSource, args, limitVal, e.Options.Cancel, &bBatch)
 	if !ok {
@@ -1642,11 +1611,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 		}
 		if srcIdx == plan.bOpIdx {
 			if spec, isKey := findBKeySpec(key); isKey {
-				kind := leftPKEmitConst
-				if spec.kind == leftPKKeyFromA {
-					kind = leftPKEmitA
-				}
-				outSpecs[i] = inljLeftPKEmitSpec{kind: kind, idx: spec.idx}
+				outSpecs[i] = inljLeftPKEmitSpec{kind: emitKindForKeySource(spec.kind), idx: spec.idx}
 				continue
 			}
 		}
@@ -1999,11 +1964,7 @@ func (j *statementRelationJoin) compileLeftPKEmitSpecs(
 		if idx := findKeyIndex(plan.bProjKeys, k); idx >= 0 {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitB, idx: idx, name: k}
 		} else if spec, isKey := findBKeySpec(k); isKey {
-			kind := leftPKEmitConst
-			if spec.kind == leftPKKeyFromA {
-				kind = leftPKEmitA
-			}
-			plan.bEmit[i] = inljLeftPKEmitSpec{kind: kind, idx: spec.idx, name: k}
+			plan.bEmit[i] = inljLeftPKEmitSpec{kind: emitKindForKeySource(spec.kind), idx: spec.idx, name: k}
 		} else if ci, okC := findConst(st.operandFilters[plan.bOpIdx].eqs, k); okC {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitConst, idx: ci, name: k}
 		} else {
@@ -2021,13 +1982,7 @@ func (j *statementRelationJoin) compileLeftPKEmitSpecs(
 				continue
 			}
 			spec := plan.cKeySpecs[ck]
-			kind := leftPKEmitConst
-			if spec.kind == leftPKKeyFromA {
-				kind = leftPKEmitA
-			} else if spec.kind == leftPKKeyFromB {
-				kind = leftPKEmitB
-			}
-			plan.cEmit[i] = inljLeftPKEmitSpec{kind: kind, idx: spec.idx, name: k}
+			plan.cEmit[i] = inljLeftPKEmitSpec{kind: emitKindForKeySource(spec.kind), idx: spec.idx, name: k}
 			matched = true
 			break
 		}
@@ -2293,6 +2248,17 @@ func trimSlash(s string) string {
 	return s
 }
 
+func emitKindForKeySource(src inljLeftPKKeySource) inljLeftPKEmitKind {
+	switch src {
+	case leftPKKeyFromA:
+		return leftPKEmitA
+	case leftPKKeyFromB:
+		return leftPKEmitB
+	default:
+		return leftPKEmitConst
+	}
+}
+
 func (j *statementRelationJoin) addFusedConst(
 	op sqlast.Operand, args []any, consts []JoinKeyValue, cTexts [][64]byte, nConst *int,
 ) (int, bool) {
@@ -2301,12 +2267,9 @@ func (j *statementRelationJoin) addFusedConst(
 		return -1, false
 	}
 	idx := *nConst
-	if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-		if len(val.num) > len(cTexts[idx]) {
-			return -1, false
-		}
-		n := copy(cTexts[idx][:], val.num)
-		val.num = cTexts[idx][:n]
+	val, ok := copyDecimalKeyText(val, &cTexts[idx], false)
+	if !ok {
+		return -1, false
 	}
 	kv := scalarToJoinKeyValue(val)
 	if kv.Kind != TypeBool && kv.Kind != TypeString && (kv.Kind != TypeNumber || !kv.IsInt) {
@@ -2388,12 +2351,9 @@ func (j *statementRelationJoin) bindFusedAKeys(
 		if !known || val.kind == kindNull {
 			return false, nil
 		}
-		if val.kind == kindNumber && !val.isInt && len(val.num) > 0 {
-			if len(val.num) > len(aText[c]) {
-				return false, nil
-			}
-			n := copy(aText[c][:], val.num)
-			val.num = aText[c][:n]
+		val, ok := copyDecimalKeyText(val, &aText[c], false)
+		if !ok {
+			return false, nil
 		}
 		aKeys[c] = scalarToJoinKeyValue(val)
 	}
