@@ -20,8 +20,8 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down after Stage 3E (vibevec v0.2.0 adoption).
-	maxProdLibLOC = 1_366_591
+	// files. Ratcheted down after Stage 3F (corpus/ extracted to vibedb-corpus).
+	maxProdLibLOC = 1_339_572
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
@@ -29,7 +29,7 @@ const (
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.
-	maxLargeFuncs300 = 130
+	maxLargeFuncs300 = 127
 )
 
 type ratchetFunc struct {

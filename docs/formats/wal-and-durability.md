@@ -708,10 +708,10 @@ segment (`ErrLSNGap` on gaps).
 ## 2.10 Corpus disk formats (`VDELTA01`, `VLXS0001`, `VREC0001`, manifest)
 
 Authoritative sources:
-[`corpus/delta/format.go`](../../corpus/delta/format.go),
-[`corpus/lexstats/format.go`](../../corpus/lexstats/format.go),
-[`corpus/recfile/format.go`](../../corpus/recfile/format.go),
-[`corpus/manifest/schema.go`](../../corpus/manifest/schema.go).
+[`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go),
+[`corpus/lexstats/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/lexstats/format.go),
+[`corpus/recfile/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/recfile/format.go),
+[`corpus/manifest/schema.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/manifest/schema.go).
 
 All three binary corpus sidecars use **little-endian** encoding and **XXH64**
 (`github.com/cespare/xxhash/v2`) checksums.
@@ -785,4 +785,4 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 | Streaming backup (`BKI1`) | [`internal/backupimage/stream.go`](../../internal/backupimage/stream.go) | `Codec`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto` |
 | Cluster backup | [`internal/clusterbackup/certificate.go`](../../internal/clusterbackup/certificate.go), [`chunks.go`](../../internal/clusterbackup/chunks.go), [`consistent.go`](../../internal/clusterbackup/consistent.go), [`staging_root.go`](../../internal/clusterbackup/staging_root.go) | `Certificate`, `ChunkRecipe`, `ConsistentCertificate`, `RestoreStagingPermit` |
 | PITR archive (`VPIT`) | [`internal/pitr/codec.go`](../../internal/pitr/codec.go) | `SegmentEncoder`, `SegmentDecoder`, `WALRecord` |
-| Corpus formats | [`corpus/delta/format.go`](../../corpus/delta/format.go), [`corpus/lexstats/format.go`](../../corpus/lexstats/format.go), [`corpus/recfile/format.go`](../../corpus/recfile/format.go), [`corpus/manifest/schema.go`](../../corpus/manifest/schema.go) | `Header`, `GenerationManifest`, `ArtifactRef`, `DeltaRef`, `SidecarRef` |
+| Corpus formats | [`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go), [`corpus/lexstats/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/lexstats/format.go), [`corpus/recfile/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/recfile/format.go), [`corpus/manifest/schema.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/manifest/schema.go) | `Header`, `GenerationManifest`, `ArtifactRef`, `DeltaRef`, `SidecarRef` |

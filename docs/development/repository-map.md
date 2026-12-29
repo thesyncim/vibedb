@@ -12,7 +12,7 @@ where the observed result first diverges:
 | SQL is accepted but the client receives the wrong type | [SQL driver](../../sql/driver/) and [PostgreSQL wire server](../../pgwire/) |
 | A crash changes the rows returned | [Durable tables](../../store/durable/) and [storage I/O](../../internal/storeio/) |
 | A routed request behaves differently on another node | [Gateway](../../gateway/), [placement](../../distribution/), and [Raft service](../../internal/raftservice/) |
-| A search result and graph disagree about a generation | [Corpus snapshot publication](../../corpus/snapshot.go) |
+| A search result and graph disagree about a generation | [Corpus snapshot publication](https://github.com/thesyncim/vibedb-corpus/blob/main/snapshot.go) |
 
 ## Layer dependencies
 
@@ -55,7 +55,7 @@ flowchart TD
 | `vibedb` (root) | Direct SQL sessions and transaction callbacks |
 | [`gateway/sql_session.go`](../../gateway/sql_session.go) | Native cluster sessions and cursor ownership |
 | `store`, `store/durable` | Heap reference engine and file-backed durable table/database engine |
-| [`corpus`](../../corpus/), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal, and analysis |
+| [`corpus`](https://github.com/thesyncim/vibedb-corpus), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal, and analysis |
 | `query`, `planner` | Typed query engine, SQL `SELECT` executor, and bounded memo optimizer |
 | `sql`, `sql/driver`, `pgwire` | SQL parser, `database/sql` and typed runtime, and PostgreSQL v3 wire server |
 | `distribution`, `autosplit` | Placement tuple codec, virtual buckets, manifests, and SABLE hot-shard sketches |

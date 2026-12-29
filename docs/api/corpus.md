@@ -157,7 +157,7 @@ Because the reader acquired its snapshot prior to publication, both its search h
 
 A generation number binds the text index, the graph view, and the application's mapping from document IDs to node ordinals. Because the same document ID can map to a different node ordinal in a subsequent generation, keep each generation's mapping alive until the last reader holding that generation calls `Release`.
 
-1. Create a [builder](../../corpus/builder.go) with `corpus.NewBuilder`, insert documents via `Add` or `AddBatch`, and persist the generation's document-to-node mapping before exposing the snapshot.
+1. Create a [builder](https://github.com/thesyncim/vibedb-corpus/blob/main/builder.go) with `corpus.NewBuilder`, insert documents via `Add` or `AddBatch`, and persist the generation's document-to-node mapping before exposing the snapshot.
 2. Attach a `graph.Reader` built for the same generation using `SetGraph`, then call `Build` (or `Discard` if abandoning construction).
 3. Pass the initial snapshot to `corpus.NewEngine`. For updates, build each successor snapshot independently and publish it with `Engine.Publish` using a strictly higher generation number; non-increasing generations return `ErrStaleGeneration`.
 
@@ -362,4 +362,4 @@ GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
 
 ## Check the implementation
 
-The [end-to-end test](../../corpus/facade_test.go) exercises corpus construction and generation swaps; see [snapshot lifetime](../../corpus/snapshot.go), [search methods](../../corpus/search.go), and [graph types](https://github.com/thesyncim/vibegraph/blob/main/graph/graph.go). For mutable SQL tables, use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding). For a fixed generation exposed to SQL, [bind a distance reader](sql-graph.md#query-a-sealed-graph). Labels, multiple element tables, vertex filters, `VALID FROM`, and `WITH` options remain unsupported.
+The [end-to-end test](https://github.com/thesyncim/vibedb-corpus/blob/main/facade_test.go) exercises corpus construction and generation swaps; see [snapshot lifetime](https://github.com/thesyncim/vibedb-corpus/blob/main/snapshot.go), [search methods](https://github.com/thesyncim/vibedb-corpus/blob/main/search.go), and [graph types](https://github.com/thesyncim/vibegraph/blob/main/graph/graph.go). For mutable SQL tables, use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding). For a fixed generation exposed to SQL, [bind a distance reader](sql-graph.md#query-a-sealed-graph). Labels, multiple element tables, vertex filters, `VALID FROM`, and `WITH` options remain unsupported.

@@ -33,7 +33,7 @@ to the chapter that owns the detail.
 development build, and incompatible changes can retain version number
 **0**. Always match codecs to the writer's revision and validate
 against the [golden images](../internal/storeio/testdata/format0/README.md)
-before interpreting a file. The [corpus snapshot](../corpus/persist.go)
+before interpreting a file. The [corpus snapshot](https://github.com/thesyncim/vibedb-corpus/blob/main/persist.go)
 uses a separate format.
 
 Every decoder fails closed. A record whose checksum verifies but whose
