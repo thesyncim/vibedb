@@ -283,32 +283,38 @@ func (d *sqlScalarDecimal) roundToInt64(raw []byte, halfEven bool) (int64, bool)
 		// |value| < 0.1 rounds to zero.
 		return 0, true
 	}
-	scale, err := d.parseNumber(&d.a, raw)
+	a := d.inner.A()
+	den := d.inner.B()
+	left := d.inner.Pow()
+	result := d.inner.Result()
+	rem := d.inner.Rem()
+	aux := d.inner.Aux()
+	scale, err := d.parseNumber(a, raw)
 	if err != nil || scale >= 0 {
 		return 0, false
 	}
 	if -scale > math.MaxInt32 {
 		return 0, true
 	}
-	d.den.SetInt64(1)
-	if err := d.mulPow10(&d.den, -scale); err != nil {
+	den.SetInt64(1)
+	if err := d.mulPow10(den, -scale); err != nil {
 		return 0, false
 	}
-	neg := d.a.Sign() < 0
-	d.left.Abs(&d.a)
-	d.result.QuoRem(&d.left, &d.den, &d.rem)
-	d.aux.Lsh(&d.rem, 1)
-	cmp := d.aux.Cmp(&d.den)
-	if cmp > 0 || cmp == 0 && (!halfEven || d.result.Bit(0) != 0) {
-		d.result.Add(&d.result, aggregateBigOne)
+	neg := a.Sign() < 0
+	left.Abs(a)
+	result.QuoRem(left, den, rem)
+	aux.Lsh(rem, 1)
+	cmp := aux.Cmp(den)
+	if cmp > 0 || cmp == 0 && (!halfEven || result.Bit(0) != 0) {
+		result.Add(result, aggregateBigOne)
 	}
 	if neg {
-		d.result.Neg(&d.result)
+		result.Neg(result)
 	}
-	if !d.result.IsInt64() {
+	if !result.IsInt64() {
 		return 0, false
 	}
-	return d.result.Int64(), true
+	return result.Int64(), true
 }
 
 // inferParameterOperand gives an untyped parameter operand of arithmetic the

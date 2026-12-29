@@ -44,26 +44,26 @@ func (d *sqlScalarDecimal) loadAggregateSum(
 	scale := smallScale
 	switch {
 	case sum == nil:
-		d.a.SetInt64(smallCoeff)
+		d.inner.A().SetInt64(smallCoeff)
 	case !sum.big:
-		d.a.SetInt64(sum.smallCoeff)
+		d.inner.A().SetInt64(sum.smallCoeff)
 		scale = sum.smallScale
 	default:
 		if !sum.scale.IsInt64() {
 			return budget.budgetError(math.MaxInt64)
 		}
-		d.a.Set(&sum.coeff)
+		d.inner.A().Set(&sum.coeff)
 		scale = sum.scale.Int64()
 	}
 	// An integral sum (dscale 0) keeps its exponent: 3e400 needs no
 	// materialized zeros to print exactly.
 	if dscale > 0 && scale > -int64(dscale) {
 		shift := scale + int64(dscale)
-		need := aggregateAccBaseBytes + 8*(scalarDecimalDigitsUpper(&d.a)+shift+64)
+		need := aggregateAccBaseBytes + 8*(scalarDecimalDigitsUpper(d.inner.A())+shift+64)
 		if err := lease.reserve(budget, need); err != nil {
 			return err
 		}
-		if err := d.mulPow10(&d.a, shift); err != nil {
+		if err := d.mulPow10(d.inner.A(), shift); err != nil {
 			return budget.budgetError(math.MaxInt64)
 		}
 		scale = -int64(dscale)
@@ -71,43 +71,44 @@ func (d *sqlScalarDecimal) loadAggregateSum(
 	// A frame that lost its widest-scale inputs can hold trailing zeros
 	// below its display scale (1.50 + 20 - 1.50); PostgreSQL's sum is exact
 	// at dscale, so drop them.
-	for scale < -int64(dscale) && d.a.Sign() != 0 {
+	for scale < -int64(dscale) && d.inner.A().Sign() != 0 {
 		step := min(-int64(dscale)-scale, int64(len(aggregateBigPow10)-1))
-		d.pow.QuoRem(&d.a, &aggregateBigPow10[step], &d.rem)
-		if d.rem.Sign() != 0 {
+		d.inner.Pow().QuoRem(d.inner.A(), &aggregateBigPow10[step], d.inner.Rem())
+		if d.inner.Rem().Sign() != 0 {
 			break
 		}
-		d.a.Set(&d.pow)
+		d.inner.A().Set(d.inner.Pow())
 		scale += step
 	}
-	if d.a.Sign() == 0 && scale < -int64(dscale) {
+	if d.inner.A().Sign() == 0 && scale < -int64(dscale) {
 		scale = -int64(dscale)
 	}
-	d.leftScale = scale
+	d.inner.SetLeftScale(scale)
 	return nil
 }
 
 // average divides the loaded sum by count as numeric_div does, leaving the
-// quotient in d.result and returning its scale.
+// quotient in d.inner.Result() and returning its scale.
 func (d *sqlScalarDecimal) average(count int, budget *aggregateBudget) (int64, error) {
-	d.b.SetInt64(int64(count))
-	d.rightScale = 0
+	d.inner.B().SetInt64(int64(count))
+	d.inner.SetRightScale(0)
 	return d.divide(0, budget)
 }
 
 // aggregateNumberLen bounds appendAggregateNumber's output for coefficient ×
 // 10^scale and reports whether it is positional.
 func (d *sqlScalarDecimal) aggregateNumberLen(coefficient *big.Int, scale int64) (int64, bool) {
-	d.digits = d.appendBigDecimal(d.digits[:0], coefficient)
-	negative := d.digits[0] == '-'
-	digits := len(d.digits)
+	digitsBuf := d.appendBigDecimal(d.inner.Digits()[:0], coefficient)
+	d.inner.SetDigits(digitsBuf)
+	negative := digitsBuf[0] == '-'
+	digits := len(digitsBuf)
 	if negative {
 		digits--
 	}
 	if width, fixed := fixedJSONWidth(digits, negative, scale); fixed {
 		return width, true
 	}
-	return int64(len(d.digits) + 24), false
+	return int64(len(digitsBuf) + 24), false
 }
 
 // appendAggregateNumber writes the coefficient digits last measured by
@@ -115,7 +116,7 @@ func (d *sqlScalarDecimal) aggregateNumberLen(coefficient *big.Int, scale int64)
 // survives: positional when fixed, exponent form otherwise.
 func (d *sqlScalarDecimal) appendAggregateNumber(dst []byte, scale int64, fixed bool) []byte {
 	start := len(dst)
-	dst = append(dst, d.digits...)
+	dst = append(dst, d.inner.Digits()...)
 	if fixed {
 		return finishFixedJSON(dst, start, scale)
 	}
@@ -139,21 +140,22 @@ func (d *sqlScalarDecimal) appendAggregateNumber(dst []byte, scale int64, fixed 
 // appendWideExponentSum writes an integral sum whose exponent does not fit in
 // int64, such as 3e10^96, as coefficient digits and its exact exponent.
 func (d *sqlScalarDecimal) appendWideExponentSum(dst []byte, sum *decimalSum, lease *aggregateLease, budget *aggregateBudget) ([]byte, error) {
-	d.digits = d.appendBigDecimal(d.digits[:0], &sum.coeff)
+	digitsBuf := d.appendBigDecimal(d.inner.Digits()[:0], &sum.coeff)
+	d.inner.SetDigits(digitsBuf)
 	trailing := 0
-	for len(d.digits)-trailing > 1 && d.digits[len(d.digits)-1-trailing] == '0' {
+	for len(digitsBuf)-trailing > 1 && digitsBuf[len(digitsBuf)-1-trailing] == '0' {
 		trailing++
 	}
-	digits := d.digits[:len(d.digits)-trailing]
-	d.aux.SetInt64(int64(trailing))
-	d.aux.Add(&d.aux, &sum.scale)
-	width := int64(len(digits)) + 2 + int64(d.aux.BitLen()/3) + 2
+	digits := digitsBuf[:len(digitsBuf)-trailing]
+	d.inner.Aux().SetInt64(int64(trailing))
+	d.inner.Aux().Add(d.inner.Aux(), &sum.scale)
+	width := int64(len(digits)) + 2 + int64(d.inner.Aux().BitLen()/3) + 2
 	if err := lease.reserve(budget, int64(len(dst))+width); err != nil {
 		return dst, err
 	}
 	dst = append(dst, digits...)
 	dst = append(dst, 'e')
-	return d.aux.Append(dst, 10), nil
+	return d.inner.Aux().Append(dst, 10), nil
 }
 
 func aggregateNumberInt64(coefficient *big.Int, scale int64) (int64, bool) {
@@ -206,13 +208,13 @@ func (d *sqlScalarDecimal) aggregateCell(
 	if err := d.loadAcc(a, budget); err != nil {
 		return dst, Cell{}, err
 	}
-	coefficient, scale := &d.a, d.leftScale
+	coefficient, scale := d.inner.A(), d.inner.LeftScale()
 	if average {
 		var err error
 		if scale, err = d.average(a.inputCount(), budget); err != nil {
 			return dst, Cell{}, err
 		}
-		coefficient = &d.result
+		coefficient = d.inner.Result()
 	}
 	width, fixed := d.aggregateNumberLen(coefficient, scale)
 	if err := lease.reserve(budget, int64(len(dst))+width); err != nil {
@@ -316,12 +318,13 @@ func (w *Workspace) floatSumCell(a *aggAcc, average bool) (Cell, error) {
 
 // float64Value rounds coefficient × 10^scale to the nearest double.
 func (d *sqlScalarDecimal) float64Value(coefficient *big.Int, scale int64) (float64, error) {
-	d.digits = d.appendBigDecimal(d.digits[:0], coefficient)
+	digitsBuf := d.appendBigDecimal(d.inner.Digits()[:0], coefficient)
 	if scale != 0 {
-		d.digits = append(d.digits, 'e')
-		d.digits = strconv.AppendInt(d.digits, scale, 10)
+		digitsBuf = append(digitsBuf, 'e')
+		digitsBuf = strconv.AppendInt(digitsBuf, scale, 10)
 	}
-	f, err := strconv.ParseFloat(byteview.String(d.digits), 64)
+	d.inner.SetDigits(digitsBuf)
+	f, err := strconv.ParseFloat(byteview.String(digitsBuf), 64)
 	if err != nil && !math.IsInf(f, 0) && f != 0 {
 		return 0, err
 	}
@@ -332,19 +335,17 @@ var numericAverageUnits = memlife.NewPool(nil, (*sqlScalarDecimal).resetAverage)
 
 func (d *sqlScalarDecimal) resetAverage() bool {
 	const maxBytes = 256 << 10
-	total := int64(cap(d.digits)) + int64(cap(d.parse)) + readReuseStatementSliceBytes(d.chunks)
-	for _, v := range [...]*big.Int{&d.a, &d.b, &d.left, &d.right, &d.result, &d.den, &d.rem, &d.aux, &d.tmp, &d.pow, &d.chunk} {
+	total := int64(cap(d.inner.Digits()))
+	for _, v := range [...]*big.Int{d.inner.A(), d.inner.B(), d.inner.Result(), d.inner.Pow(), d.inner.Rem(), d.inner.Aux()} {
 		total += readReuseStatementSliceBytes(v.Bits())
 		if total > maxBytes {
 			return false
 		}
 		v.SetInt64(0)
 	}
-	d.lease = aggregateLease{}
-	d.leftScale, d.rightScale = 0, 0
-	d.digits = memlife.ReuseBytes(d.digits, maxBytes)
-	d.parse = memlife.ReuseBytes(d.parse, maxBytes)
-	d.chunks = memlife.ReuseCap(d.chunks, maxBytes/8)
+	d.inner.SetLeftScale(0)
+	d.inner.SetRightScale(0)
+	d.inner.SetDigits(memlife.ReuseBytes(d.inner.Digits(), maxBytes))
 	return true
 }
 
@@ -358,21 +359,24 @@ func AppendNumericAverage(dst, sum, count []byte, budget int64) ([]byte, error) 
 	defer numericAverageUnits.Put(d)
 	var b aggregateBudget
 	b.begin(budget)
-	var err error
-	if d.leftScale, err = d.parseNumber(&d.a, sum); err != nil {
+	ls, err := d.parseNumber(d.inner.A(), sum)
+	if err != nil {
 		return dst, err
 	}
-	if d.rightScale, err = d.parseNumber(&d.b, count); err != nil {
+	d.inner.SetLeftScale(ls)
+	rs, err := d.parseNumber(d.inner.B(), count)
+	if err != nil {
 		return dst, err
 	}
-	if d.b.Sign() == 0 {
+	d.inner.SetRightScale(rs)
+	if d.inner.B().Sign() == 0 {
 		return dst, &ScalarDivisionByZeroError{}
 	}
 	scale, err := d.divide(0, &b)
 	if err != nil {
 		return dst, err
 	}
-	width, fixed := d.aggregateNumberLen(&d.result, scale)
+	width, fixed := d.aggregateNumberLen(d.inner.Result(), scale)
 	if width > budget {
 		return dst, b.budgetError(width)
 	}
