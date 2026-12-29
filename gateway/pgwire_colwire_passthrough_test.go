@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pgwirecluster"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -187,6 +188,7 @@ func TestRawColwirePassthroughZeroAllocs(t *testing.T) {
 		Value:       frame,
 	}
 	var dec colwire.Decoder
+	var src pgwirecluster.ColwireSource
 	var br pgwire.BackendRows
 	run := func() {
 		raw.Populated = false
@@ -199,7 +201,10 @@ func TestRawColwirePassthroughZeroAllocs(t *testing.T) {
 		if err != nil || len(rest) != 0 {
 			panic(err)
 		}
-		if err := br.SetColwireBatch(&dec, nil); err != nil {
+		if err := src.ResetBatch(&dec, nil); err != nil {
+			panic(err)
+		}
+		if err := br.SetDirectSource(&src); err != nil {
 			panic(err)
 		}
 		if err := br.Close(); err != nil {

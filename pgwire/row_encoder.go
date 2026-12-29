@@ -1,11 +1,11 @@
 package pgwire
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -120,11 +120,11 @@ type rowEncoder struct {
 	largest int  // the largest DataRow of this execution so far
 	last    bool // no run follows the loaded one
 
-	cw      *ColwireDataRowWriter
-	schema  []column
-	formats []int16
-	cwDec   *colwire.Decoder
-	cwFrom  int
+	direct     DirectBatchWriter
+	directFrom int
+	schema     []column
+	directCols []DirectColumn
+	formats    []int16
 }
 
 type encodedColumn struct {
@@ -147,8 +147,8 @@ var wireOps = func() (ops [2][oidJSONB + 1]wireOp) {
 func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.schema = cols
 	e.formats = formats
-	e.cwDec = nil
-	e.cwFrom = 0
+	e.direct = nil
+	e.directFrom = 0
 	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
 	for i := range cols {
 		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
@@ -169,21 +169,40 @@ func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.largest, e.last = 0, false
 }
 
-func (e *rowEncoder) beginColwire(dec *colwire.Decoder, skip int) error {
-	if e.cw == nil {
-		e.cw = new(ColwireDataRowWriter)
-	}
-	if err := e.cw.beginBatch(dec, e.schema, e.formats); err != nil {
-		return err
-	}
-	if skip > 0 {
-		var scratch [256]byte
-		if err := e.cw.skipTo(skip, scratch[:0]); err != nil {
-			return err
+func (e *rowEncoder) fillDirectCols() []DirectColumn {
+	e.directCols = slices.Grow(e.directCols[:0], len(e.schema))[:len(e.schema)]
+	for i := range e.schema {
+		e.directCols[i] = DirectColumn{
+			OID:         e.schema[i].typ.oid,
+			BPCharWidth: e.schema[i].bpcharWidth,
 		}
 	}
-	e.cwDec = dec
-	return nil
+	return e.directCols
+}
+
+func (e *rowEncoder) resetDirect(cols []DirectColumn, formats []int16) {
+	e.schema = nil
+	e.formats = formats
+	e.direct = nil
+	e.directFrom = 0
+	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
+	for i := range cols {
+		oid, format := cols[i].OID, formatFor(formats, i)&1
+		op := opUnknown
+		if uint32(oid) < uint32(len(wireOps[0])) {
+			op = wireOps[format][oid]
+		}
+		if op == opUnknown {
+			if array := newArrayEncoder(oid, format); array != nil {
+				op, e.cols[i].array = opArray, array
+			}
+		} else if op == opString && oid == oidBPChar && format == formatText && cols[i].BPCharWidth > 0 {
+			op = opBPChar
+		}
+		e.cols[i].op = op
+		e.cols[i].bpcharWidth = cols[i].BPCharWidth
+	}
+	e.largest, e.last = 0, false
 }
 
 // release drops the borrowed run, so an idle session retains no result.
@@ -193,10 +212,10 @@ func (e *rowEncoder) release() {
 	}
 	e.schema = nil
 	e.formats = nil
-	e.cwDec = nil
-	e.cwFrom = 0
-	if e.cw != nil {
-		e.cw.Release()
+	e.directFrom = 0
+	if e.direct != nil {
+		e.direct.Release()
+		e.direct = nil
 	}
 }
 
@@ -216,9 +235,11 @@ func (e *rowEncoder) load(rows *query.Cursor, n int) error {
 // as the largest so far would take dst past limit, but always appends a row to
 // an empty dst. On an error dst ends with the last whole row.
 func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, error) {
-	if e.cwDec != nil {
-		dst, next, err := e.cw.appendPlannedRange(dst, e.cwFrom+from, e.cwFrom+to, limit, &e.largest)
-		return dst, next - e.cwFrom, err
+	if e.direct != nil {
+		var next int
+		var err error
+		dst, next, e.largest, err = e.direct.AppendRange(dst, e.directFrom+from, e.directFrom+to, limit, e.largest)
+		return dst, next - e.directFrom, err
 	}
 	if width := len(e.cols); width > 0 && width <= 8 && to-from >= 2 {
 		if fastDst, next, handled := e.tryAppendAllInt8Rows(dst, from, to, limit); handled {
@@ -261,8 +282,8 @@ const encodeSlack = 32
 // row of rest would end in, so that a result is refused before its first row
 // leaves. scratch may be overwritten past its length.
 func (e *rowEncoder) verify(from, to int, rest query.Cursor, scratch []byte) error {
-	if e.cwDec != nil {
-		return e.cw.verifyPlannedRange(e.cwFrom+from, e.cwFrom+to)
+	if e.direct != nil {
+		return e.direct.VerifyRange(e.directFrom+from, e.directFrom+to)
 	}
 	scratch = scratch[len(scratch):]
 	check := rowEncoder{cols: append(e.ahead[:0], e.cols...)}
@@ -614,3 +635,135 @@ func appendBPCharField(dst, text []byte, width int32, end int) ([]byte, error) {
 func appendFixed8(dst []byte, v uint64) []byte {
 	return pgv3enc.AppendInt64Bin(dst, int64(v))
 }
+
+// WireOp identifies a resolved column type + format operation for direct
+// PostgreSQL v3 DataRow encoders outside package pgwire.
+type WireOp = wireOp
+
+const (
+	OpUnknown           WireOp = opUnknown
+	OpString            WireOp = opString
+	OpBPChar            WireOp = opBPChar
+	OpJSON              WireOp = opJSON
+	OpJSONBBinary       WireOp = opJSONBBinary
+	OpInt2              WireOp = opInt2
+	OpInt2Binary        WireOp = opInt2Binary
+	OpInt4              WireOp = opInt4
+	OpInt4Binary        WireOp = opInt4Binary
+	OpInt8              WireOp = opInt8
+	OpInt8Binary        WireOp = opInt8Binary
+	OpFloat8            WireOp = opFloat8
+	OpFloat8Binary      WireOp = opFloat8Binary
+	OpBool              WireOp = opBool
+	OpBoolBinary        WireOp = opBoolBinary
+	OpNumeric           WireOp = opNumeric
+	OpNumericBinary     WireOp = opNumericBinary
+	OpBytea             WireOp = opBytea
+	OpByteaBinary       WireOp = opByteaBinary
+	OpTimestamp         WireOp = opTimestamp
+	OpTimestampTZ       WireOp = opTimestampTZ
+	OpTimestampBinary   WireOp = opTimestampBinary
+	OpTimestampTZBinary WireOp = opTimestampTZBinary
+	OpDateBinary        WireOp = opDateBinary
+	OpTimeBinary        WireOp = opTimeBinary
+	OpTimeTZBinary      WireOp = opTimeTZBinary
+	OpIntervalBinary    WireOp = opIntervalBinary
+	OpUUIDBinary        WireOp = opUUIDBinary
+	OpArray             WireOp = opArray
+
+	MaxDataRowBytes  = maxDataRowBytes
+	MaxResultColumns = maxResultColumns
+	MsgDataRow       = msgDataRow
+	EncodeSlack      = encodeSlack
+	PGEpochUnix      = pgEpochUnix
+	PGEpochDays      = pgEpochDays
+	FormatText       = formatText
+	FormatBinary     = formatBinary
+)
+
+// CellRowEncoder exposes pgwire's rowEncoder for rare fallback paths in direct
+// wire-frame encoders (for example escaped strings or exponent numerics) so
+// PostgreSQL v3 wire parity stays single-sourced.
+type CellRowEncoder struct {
+	enc rowEncoder
+}
+
+func (e *CellRowEncoder) Reset(cols []DirectColumn, formats []int16) {
+	e.enc.resetDirect(cols, formats)
+}
+
+func (e *CellRowEncoder) SetColumn(i int, cells []query.Cell) {
+	e.enc.cols[i].cells = cells
+}
+
+func (e *CellRowEncoder) AppendRange(dst []byte, from, to, limit, largest int) ([]byte, int, int, error) {
+	e.enc.largest = largest
+	dst, next, err := e.enc.appendRows(dst, from, to, limit)
+	return dst, next, e.enc.largest, err
+}
+
+func (e *CellRowEncoder) AppendRow(dst []byte, row int) ([]byte, error) {
+	return e.enc.appendRow(dst, row)
+}
+
+func (e *CellRowEncoder) VerifyRange(from, to int, scratch []byte) error {
+	return e.enc.verifyRange(from, to, scratch)
+}
+
+func (e *CellRowEncoder) Release() {
+	e.enc.release()
+}
+
+func FastWireOp(oid int32, format int16) WireOp {
+	f := format & 1
+	if uint32(oid) < uint32(len(wireOps[0])) {
+		return wireOps[f][oid]
+	}
+	return opUnknown
+}
+
+func WireOpFor(oid int32, format int16) WireOp  { return wireOpFor(oid, format) }
+func FormatFor(codes []int16, index int) int16  { return formatFor(codes, index) }
+func AppendField(dst, value []byte) []byte      { return appendField(dst, value) }
+func AppendFixed8(dst []byte, v uint64) []byte  { return appendFixed8(dst, v) }
+func AppendUint32(dst []byte, v uint32) []byte  { return appendUint32(dst, v) }
+func AppendIntField(dst []byte, v int64) []byte { return appendIntField(dst, v) }
+func AppendNumericField(dst []byte, neg bool, d uint64, s int) []byte {
+	return appendNumericField(dst, neg, d, s)
+}
+func AppendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
+	return appendAlignedBase10000(dst, u, fracGroups, sign, dscale)
+}
+func AppendParsedField(dst, text []byte, op WireOp, end int) ([]byte, error) {
+	return appendParsedField(dst, text, op, end)
+}
+func AppendPGNumericBinary(dst, raw []byte, end int) ([]byte, error) {
+	spec, err := parsePGNumericSpec(raw)
+	if err != nil {
+		return dst, cellNotBinary()
+	}
+	if len(dst)+4+spec.wireLen > end {
+		return dst, rowTooLarge()
+	}
+	return appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec), nil
+}
+func AppendPGNumericBinaryUnchecked(dst, raw []byte) []byte {
+	spec, _ := parsePGNumericSpec(raw)
+	at := len(dst)
+	dst = append(dst, 0, 0, 0, 0)
+	dst = appendPGNumericBinarySpec(dst, spec)
+	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+	return dst
+}
+func AppendISODate(dst []byte, y, m, d int) []byte     { return appendISODate(dst, y, m, d) }
+func AppendISOTime(dst []byte, h, m, s, us int) []byte { return appendISOTime(dst, h, m, s, us) }
+func CivilFromDays(z int64) (y, m, d int)              { return civilFromDays(z) }
+func ParseASCIIInt64(b []byte) (int64, error)          { return parseASCIIInt64(b) }
+func HasExponent(b []byte) bool                        { return hasExponent(b) }
+func IsZeroNumber(b []byte) bool                       { return isZero(b) }
+func Pow10(n int) uint64                               { return pow10[n] }
+func RowTooLarge() error                               { return rowTooLarge() }
+func RowWidthMismatch() error                          { return rowWidthMismatch() }
+func CellTypeMismatch() error                          { return cellTypeMismatch() }
+func CellNotBinary() error                             { return cellNotBinary() }
+func NewInternalError(msg string) error                { return newError(sqlstateInternalError, msg) }

@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"slices"
 
@@ -158,42 +159,35 @@ func appendCSB2DecimalFORTextBounded(dst []byte, mant int64, scale uint8) []byte
 	return appendScaledIntNumericText(dst, mant, int(scale), false)
 }
 
-func appendCSB2BytesField(dst, raw []byte, op wireOp, end int) ([]byte, error) {
+func appendCSB2BytesField(dst, raw []byte, op pgwire.WireOp, end int) ([]byte, error) {
 	switch op {
-	case opString, opJSON, opNumeric:
+	case pgwire.OpString, pgwire.OpJSON, pgwire.OpNumeric:
 		return appendBoundedField(dst, raw, end)
-	case opJSONBBinary:
+	case pgwire.OpJSONBBinary:
 		return appendBoundedJSONBField(dst, raw, end)
-	case opNumericBinary:
+	case pgwire.OpNumericBinary:
 		return appendCSB2DecimalField(dst, raw, op, end)
 	default:
-		return appendParsedField(dst, raw, op, end)
+		return pgwire.AppendParsedField(dst, raw, op, end)
 	}
 }
 
-func appendCSB2DecimalField(dst, raw []byte, op wireOp, end int) ([]byte, error) {
+func appendCSB2DecimalField(dst, raw []byte, op pgwire.WireOp, end int) ([]byte, error) {
 	switch op {
-	case opNumeric:
-		if hasExponent(raw) {
+	case pgwire.OpNumeric:
+		if pgwire.HasExponent(raw) {
 			return appendJSONNumberField(dst, raw)
 		}
 		return appendBoundedField(dst, trimNegZero(raw), end)
-	case opString, opJSON:
+	case pgwire.OpString, pgwire.OpJSON:
 		return appendBoundedField(dst, raw, end)
-	case opNumericBinary:
+	case pgwire.OpNumericBinary:
 		if neg, digits, scale, ok := parsePlainDecimalBytes(raw); ok {
-			return appendNumericField(dst, neg, digits, scale), nil
+			return pgwire.AppendNumericField(dst, neg, digits, scale), nil
 		}
-		spec, err := parsePGNumericSpec(raw)
-		if err != nil {
-			return dst, cellNotBinary()
-		}
-		if len(dst)+4+spec.wireLen > end {
-			return dst, rowTooLarge()
-		}
-		return appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec), nil
+		return pgwire.AppendPGNumericBinary(dst, raw, end)
 	default:
-		return appendParsedField(dst, raw, op, end)
+		return pgwire.AppendParsedField(dst, raw, op, end)
 	}
 }
 

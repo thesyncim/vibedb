@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -149,21 +150,21 @@ func (p *ReplicatedGraphProbe) emit(id uint32, weight uint64, edge int64) {
 // ReadGraphPageInto reads only the pinned publication. Vertex membership is a
 // primary-key lookup. Adjacency has no table-scan fallback. Range transitions
 // can leave physical rows behind, so ownership is tested against this cut.
-func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphwalk.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) (graphwalk.Page, error) {
+func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphprobe.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) (graphprobe.Page, error) {
 	if a == nil || a.database == nil || p == nil || ctx == nil || !g.Valid() || limit < g.Width() {
-		return graphwalk.Page{}, ErrReplicatedApplyMismatch
+		return graphprobe.Page{}, ErrReplicatedApplyMismatch
 	}
 	if err := ctx.Err(); err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	id := replication.RelationID(g.Relation)
 	snap, ok := cut.Relation(id)
 	if !ok || snap == nil || !a.machine.OwnsDataReadCut(cut) {
-		return graphwalk.Page{}, ErrReplicatedApplyMismatch
+		return graphprobe.Page{}, ErrReplicatedApplyMismatch
 	}
 	layout, adjacent, err := a.graphAdjacency(cut, id, g)
 	if err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	if adjacent {
 		p.pending, p.projection, p.layout = 0, g.Projection, layout
@@ -180,14 +181,14 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	}
 	index, schema, err := a.graphIndex(cut, id, g)
 	if err != nil {
-		return graphwalk.Page{}, err
+		return graphprobe.Page{}, err
 	}
 	if !validProjection(schema, g.Projection) {
-		return graphwalk.Page{}, errGraphProjection
+		return graphprobe.Page{}, errGraphProjection
 	}
 	if len(g.Predicate) > 0 {
 		if err := p.filter.prepare(byteview.String(g.Predicate)); err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 	}
 	p.pending = 0
@@ -216,24 +217,24 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	if p.counting {
 		if cut.FullOwnership() {
 			if uint64(snap.Len()) > math.MaxUint32 {
-				return graphwalk.Page{}, ErrGraphLimit
+				return graphprobe.Page{}, ErrGraphLimit
 			}
 			p.count = uint32(snap.Len())
 		} else {
 			p.row, err = snap.RangeRawBuffer(p.row, p.visit)
 			if err != nil {
-				return graphwalk.Page{}, err
+				return graphprobe.Page{}, err
 			}
 		}
-		return graphwalk.Page{IDs: binary.LittleEndian.AppendUint32(p.out, p.count)}, nil
+		return graphprobe.Page{IDs: binary.LittleEndian.AppendUint32(p.out, p.count)}, nil
 	}
 	if index != "" {
 		bound, err := snap.IndexProbeMemoryBound()
 		if err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		if bound.ExactSingleWithMasksBytes() > work {
-			return graphwalk.Page{}, query.ErrWorkBudget
+			return graphprobe.Page{}, query.ErrWorkBudget
 		}
 		if bound.ExactSingleWorkspaceBytes > 64<<10 {
 			defer p.index.Release()
@@ -241,25 +242,25 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	}
 	for ids := g.IDs; len(ids) > 0; ids = ids[4:] {
 		if err := ctx.Err(); err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		n := binary.LittleEndian.Uint32(ids)
 		raw := strconv.AppendUint(p.number[:0], uint64(n), 10)
 		if index == "" {
 			key, valid := appendOrderedScalarFromRaw(p.key[:0], raw)
 			if !valid {
-				return graphwalk.Page{}, errGraphID
+				return graphprobe.Page{}, errGraphID
 			}
 			if !cut.FullOwnership() && !cut.OwnsKey(id, key) {
 				continue
 			}
 			exists, err := snap.ContainsKey(key)
 			if err != nil {
-				return graphwalk.Page{}, err
+				return graphprobe.Page{}, err
 			}
 			if exists {
 				if len(p.out)+4 > limit {
-					return graphwalk.Page{}, query.ErrResultBudget
+					return graphprobe.Page{}, query.ErrResultBudget
 				}
 				p.out = binary.LittleEndian.AppendUint32(p.out, n)
 			}
@@ -267,29 +268,29 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 		}
 		probe, err := vibejson.BuildIndex(raw, p.entry[:])
 		if err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		p.masks, err = snap.AppendIndexMasksInto(p.masks[:0], &p.index, index, probe)
 		if err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		if len(p.masks) > 0 {
 			p.row, err = snap.RangeMasksBoundsRawBuffer(p.masks, g.Start, nil, p.row, false, p.visit)
 			if err == errPageFull {
 				p.flushRecords()
-				return graphwalk.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
+				return graphprobe.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
 			}
 			if err != nil {
-				return graphwalk.Page{}, err
+				return graphprobe.Page{}, err
 			}
 		}
 		g.Start = nil
 	}
 	p.flushRecords()
-	return graphwalk.Page{IDs: p.out}, nil
+	return graphprobe.Page{IDs: p.out}, nil
 }
 
-func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphwalk.Probe) (string, *store.Schema, error) {
+func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphprobe.Probe) (string, *store.Schema, error) {
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
 	if err := a.checkLocked(); err != nil {

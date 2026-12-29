@@ -161,9 +161,9 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | --- | --- | --- | --- | --- | --- |
 | `CSB2` | `0x32425343` | Multi-column streaming wire frame | LE; trailing 4 B CRC32C | Live | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) |
 | `CSD1` | `0x31445343` | Cross-frame delta dictionary frame | LE; trailing 4 B CRC32C | Live | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) |
-| `CSW1` | `0x31575343` | Structural / `ALP1` wire column | LE; trailing 4 B CRC32C | Live | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) |
+| `CSW1` | `0x31575343` | Structural / `ALP1` wire column | LE; trailing 4 B CRC32C | Live | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go) |
 | `CWPT` | `0x54505743` | Zero-transcode storage passthrough frame | LE; header CRC32C over body | Live | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) |
-| `CSBA` | `0x41425343` | Adaptive sparse-filter envelope over `CSB2` | LE; body CRC32C + inner `CSB2` CRC32C | Live | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go), [`pgwire/csba.go`](../../pgwire/csba.go) |
+| `CSBA` | `0x41425343` | Adaptive sparse-filter envelope over `CSB2` | LE; body CRC32C + inner `CSB2` CRC32C | Live | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go), [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) |
 | `XCB2` | `0x32424358` | Distributed shuffle exchange block | LE; header CRC32C + conditional body CRC32C | Live | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) |
 | `VZT1` | `0x31545a56` | Zero-transcode shard streaming tunnel | LE; dual CRC32C (header + frame) | Live | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
 | `DBLM1` | `44 42 4c 4d 31` | Unified predicate-transfer Bloom filter (standalone and inside `VZT1`) | LE; header CRC32C over hdr+payload | Live | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go), [`zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |

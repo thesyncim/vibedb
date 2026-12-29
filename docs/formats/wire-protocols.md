@@ -397,8 +397,8 @@ Subquery enrichment recursion is bounded at `maxRowDescSubqueryDepth = 8`.
 ## 4.3 Error and Notice Response Fields and SQLSTATE Mapping
 
 Implemented in [`pgwire/pgerror.go`](../../pgwire/pgerror.go),
-[`pgwire/pgerror_repl.go`](../../pgwire/pgerror_repl.go), and
-[`pgwire/pgerror_norepl.go`](../../pgwire/pgerror_norepl.go).
+[`pgwire/pgerror_repl.go`](../../gateway/pgwire_errors.go), and
+[`pgwire/pgerror_norepl.go`](../../pgwire/pgerror.go).
 
 ### `ErrorResponse` (`'E'`) and `NoticeResponse` (`'N'`) fields
 
@@ -613,7 +613,7 @@ v3 `DataRow` (`'D'`) frames.
 
 Implemented in [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go),
 [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go),
-and [`pgwire/cwpt_direct.go`](../../pgwire/cwpt_direct.go). Live-wired through
+and [`pgwire/cwpt_direct.go`](../../internal/pgwirecluster/cwpt_direct.go). Live-wired through
 `BackendRows.SetCWPTStream` (called from
 [`gateway/pgwire_query.go`](../../gateway/pgwire_query.go)). All integers are
 **little-endian**.
@@ -648,8 +648,8 @@ prepend an 8-byte meta header (`shapeCount u16`, `shapeWidth u8`, `reserved u8=0
 
 ### `CSBA` adaptive envelope and `CSB2` (**live-wired** inside `SetCWPTStream`)
 
-Implemented in [`pgwire/csba.go`](../../pgwire/csba.go) (`ParseCSBAFrame`,
-`csbaStreamState`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go)
+Implemented in [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) (`ParseCSBAFrame`,
+`csbaStreamState`), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go)
 (`CSB2DataRowWriter`), and
 [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go).
 `CSBA` wraps a `CSB2` frame with column types and optional per-column NULL
@@ -718,7 +718,7 @@ stripe layout itself, see [Storage leaves](storage-leaves.md).
   NEON/AVX2 byte-swap helpers (`binary_blit_simd_*.go`) for packed LE single
   columns. Called by `AppendPipelineBinaryDataRows` (`pgwire/pipeline_batch.go`)
   and `pgwire/row_encoder.go`.
-- `ColwireDataRowWriter` ([`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go))
+- `ColwireDataRowWriter` ([`pgwire/colwire_direct.go`](../../internal/pgwirecluster/colwire_direct.go))
   is **live-wired** in `pgwire/row_encoder.go` and `pgwire/backend.go` for
   `colwire.Decoder` and `CWPT`/`CSBA` batches. It falls back transparently to
   `rowEncoder` on `errDirectNeedFallback` (e.g. escaped JSON strings under text
@@ -788,11 +788,11 @@ error status codes (`1..26`, `255`), see
 | Extended query, portal lifecycle, error recovery | [`pgwire/extended.go`](../../pgwire/extended.go) (`extended`, `rejectExtended`, `finishExtendedBatch`, `handleParse`, `handleBind`), [`pgwire/session_extended.go`](../../pgwire/session_extended.go) (`execute`, `executeRuntimeQuery`, `sendRuntimeRows`), [`pgwire/extended_bind.go`](../../pgwire/extended_bind.go) (`bindParameter`) |
 | Direct pipeline async DML & standalone pipeline batch | [`pgwire/session_extended_direct_pipeline.go`](../../pgwire/session_extended_direct_pipeline.go) (`directPipelineDepth`, `directPooledSession`), [`pgwire/pipeline_batch.go`](../../pgwire/pipeline_batch.go) (`ExecutePipelinedBatchInto`, `PipelineWriteBatchExecutor`) |
 | `RowDescription` OID & `attnum` enrichment | [`pgwire/rowdesc_oid.go`](../../pgwire/rowdesc_oid.go) (`rowDescCatalog`, `pgCatalogOIDAlloc`, `lookupTableColumn`) |
-| Error/Notice encoding & SQLSTATE classification | [`pgwire/pgerror.go`](../../pgwire/pgerror.go) (`pgError`, `errorResponse`, `asPGError`, `asPGErrorIn`, `errorTreeAcyclic`), [`pgwire/pgerror_repl.go`](../../pgwire/pgerror_repl.go), [`pgwire/pgerror_norepl.go`](../../pgwire/pgerror_norepl.go) |
+| Error/Notice encoding & SQLSTATE classification | [`pgwire/pgerror.go`](../../pgwire/pgerror.go) (`pgError`, `errorResponse`, `asPGError`, `asPGErrorIn`, `errorTreeAcyclic`), [`pgwire/pgerror_repl.go`](../../gateway/pgwire_errors.go), [`pgwire/pgerror_norepl.go`](../../pgwire/pgerror.go) |
 | `PGCOPY` binary & text/CSV `COPY` | [`pgwire/copy.go`](../../pgwire/copy.go), [`pgwire/copy_binary.go`](../../pgwire/copy_binary.go) (`copyBinaryDecoder`, `resolveCopyBinaryKind`, `convertCopyBinaryFieldSlot`, `appendCopyBinaryCell`), [`pgwire/copy_from.go`](../../pgwire/copy_from.go), [`pgwire/copy_to.go`](../../pgwire/copy_to.go), [`pgwire/copy_export_direct.go`](../../pgwire/copy_export_direct.go) (`BackendCopyDirectExporter`) |
 | `VDB1` compact native binary wire | [`pgwire/binary_wire.go`](../../pgwire/binary_wire.go) (`binaryWireMagic`, `binaryStartup`, `binaryLoop`, `tryBinaryExecInline`, `tryBinaryDMLInline`, `BinaryClient`, `DialBinary`), [`pgwire/session.go`](../../pgwire/session.go) (`serve`), [`pgwire/reactor.go`](../../pgwire/reactor.go) |
-| `CWPT` passthrough & pushdown framing | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) (`PassthroughDecoder`, `AppendPassthroughBatch`), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go), [`pgwire/cwpt_direct.go`](../../pgwire/cwpt_direct.go) (`CWPTDataRowWriter`), [`pgwire/backend.go`](../../pgwire/backend.go) (`BackendRows.SetCWPTStream`), [`gateway/pgwire_query.go`](../../gateway/pgwire_query.go) |
-| `CSBA`, `CSB2`, `CSD1`, `CSW1` | [`pgwire/csba.go`](../../pgwire/csba.go) (`IsCSBA`, `ParseCSBAFrame`, `csbaStreamState`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) (`CSB2DataRowWriter`), [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`), [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`) |
+| `CWPT` passthrough & pushdown framing | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) (`PassthroughDecoder`, `AppendPassthroughBatch`), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go), [`pgwire/cwpt_direct.go`](../../internal/pgwirecluster/cwpt_direct.go) (`CWPTDataRowWriter`), [`pgwire/backend.go`](../../pgwire/backend.go) (`BackendRows.SetCWPTStream`), [`gateway/pgwire_query.go`](../../gateway/pgwire_query.go) |
+| `CSBA`, `CSB2`, `CSD1`, `CSW1` | [`pgwire/csba.go`](../../internal/pgwirecluster/csba.go) (`IsCSBA`, `ParseCSBAFrame`, `csbaStreamState`), [`pgwire/csb2_direct.go`](../../internal/pgwirecluster/csb2_direct.go) (`CSB2DataRowWriter`), [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`), [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`) |
 | `VRS1` direct PGv3 writer | [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
-| Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go) (`ColwireDataRowWriter`) |
+| Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../internal/pgwirecluster/colwire_direct.go) (`ColwireDataRowWriter`) |
 | Native SQL TCP wire v1 (`VD`) | [`remote_wire.go`](../../remote_wire.go) (`packet`, `remoteErrors`), [`remote.go`](../../remote.go), [`docs/reference/native-wire.md`](../reference/native-wire.md) |

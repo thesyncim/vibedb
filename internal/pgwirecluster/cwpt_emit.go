@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"slices"
 	"strconv"
@@ -13,7 +14,7 @@ import (
 
 func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, random bool) ([]byte, error) {
 	rowStart := len(dst)
-	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(len(plans)>>8), byte(len(plans)))
+	dst = append(dst, pgwire.MsgDataRow, 0, 0, 0, 0, byte(len(plans)>>8), byte(len(plans)))
 	for c := range plans {
 		p := &plans[c]
 		if p.maskMode == storeio.RawColAbsent {
@@ -47,8 +48,8 @@ func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, ra
 		}
 	}
 	rowLen := len(dst) - rowStart - 1
-	if rowLen > maxDataRowBytes {
-		return dst[:rowStart], rowTooLarge()
+	if rowLen > pgwire.MaxDataRowBytes {
+		return dst[:rowStart], pgwire.RowTooLarge()
 	}
 	binary.BigEndian.PutUint32(dst[rowStart+1:rowStart+5], uint32(rowLen))
 	return dst, nil
@@ -79,22 +80,22 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		return append(dst, p.dictWire[sp.start:sp.end]...), nil
 
 	case cwptOpIntText:
-		return appendIntField(slices.Grow(dst, 24), p.ints[row]), nil
+		return pgwire.AppendIntField(slices.Grow(dst, 24), p.ints[row]), nil
 
 	case cwptOpInt8Bin:
-		return appendFixed8(dst, uint64(p.ints[row])), nil
+		return pgwire.AppendFixed8(dst, uint64(p.ints[row])), nil
 
 	case cwptOpInt4Bin:
 		v := p.ints[row]
 		if v != int64(int32(v)) {
-			return dst, cellNotBinary()
+			return dst, pgwire.CellNotBinary()
 		}
 		return binary.BigEndian.AppendUint64(dst, (uint64(4)<<32)|uint64(uint32(v))), nil
 
 	case cwptOpInt2Bin:
 		v := p.ints[row]
 		if v != int64(int16(v)) {
-			return dst, cellNotBinary()
+			return dst, pgwire.CellNotBinary()
 		}
 		at := len(dst)
 		dst = slices.Grow(dst, 6)[:at+6]
@@ -117,7 +118,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		return dst, nil
 
 	case cwptOpIntFloat8Bin:
-		return appendFixed8(dst, math.Float64bits(float64(p.ints[row]))), nil
+		return pgwire.AppendFixed8(dst, math.Float64bits(float64(p.ints[row]))), nil
 
 	case cwptOpIntNumericBin:
 		return appendScaledIntNumericBinary(dst, p.ints[row], 0), nil
@@ -150,13 +151,13 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 	case cwptOpFSSTText, cwptOpFSSTJSON, cwptOpFSSTJSONBBin:
 		val := p.decodedBytes(row)
 		if p.emit == cwptOpFSSTText {
-			return appendField(dst, val), nil
+			return pgwire.AppendField(dst, val), nil
 		}
 		extra := uint32(2)
 		if p.emit == cwptOpFSSTJSONBBin {
 			extra = 3
 		}
-		dst = appendUint32(dst, uint32(len(val))+extra)
+		dst = pgwire.AppendUint32(dst, uint32(len(val))+extra)
 		if p.emit == cwptOpFSSTJSONBBin {
 			dst = append(dst, 1)
 		}
@@ -178,14 +179,14 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 			return dst, colwire.ErrCorrupt
 		}
 		switch p.op {
-		case opJSON:
+		case pgwire.OpJSON:
 			return appendJSONNumberField(dst, raw)
-		case opJSONBBinary:
+		case pgwire.OpJSONBBinary:
 			return appendJSONBNumberField(dst, raw)
-		case opNumeric, opNumericBinary, opFloat8, opFloat8Binary:
+		case pgwire.OpNumeric, pgwire.OpNumericBinary, pgwire.OpFloat8, pgwire.OpFloat8Binary:
 			return emitParsedCell(dst, raw, raw, p.op)
 		default:
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
 
 	case cwptOpTSRowSlow:
@@ -194,7 +195,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		if err != nil {
 			return dst, colwire.ErrCorrupt
 		}
-		return appendParsedField(dst, raw, p.op, len(dst)+maxDataRowBytes)
+		return pgwire.AppendParsedField(dst, raw, p.op, len(dst)+pgwire.MaxDataRowBytes)
 
 	case cwptOpDictSlow:
 		code := int(p.ints[row])
@@ -217,7 +218,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 
 	case cwptOpRawJSONBBin:
 		val := p.decodedBytes(row)
-		dst = appendUint32(dst, uint32(len(val)+1))
+		dst = pgwire.AppendUint32(dst, uint32(len(val)+1))
 		dst = append(dst, 1)
 		return append(dst, val...), nil
 
@@ -238,52 +239,44 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 	}
 }
 
-func emitParsedCell(dst, raw, text []byte, op wireOp) ([]byte, error) {
+func emitParsedCell(dst, raw, text []byte, op pgwire.WireOp) ([]byte, error) {
 	switch op {
-	case opTimestamp, opTimestampTZ, opTimestampBinary, opTimestampTZBinary,
-		opDateBinary, opTimeBinary, opTimeTZBinary, opIntervalBinary, opUUIDBinary,
-		opBytea, opByteaBinary:
-		return appendParsedField(dst, text, op, len(dst)+maxDataRowBytes)
-	case opNumeric:
+	case pgwire.OpTimestamp, pgwire.OpTimestampTZ, pgwire.OpTimestampBinary, pgwire.OpTimestampTZBinary,
+		pgwire.OpDateBinary, pgwire.OpTimeBinary, pgwire.OpTimeTZBinary, pgwire.OpIntervalBinary, pgwire.OpUUIDBinary,
+		pgwire.OpBytea, pgwire.OpByteaBinary:
+		return pgwire.AppendParsedField(dst, text, op, len(dst)+pgwire.MaxDataRowBytes)
+	case pgwire.OpNumeric:
 		return appendNumericTextField(dst, raw)
-	case opNumericBinary:
-		spec, err := parsePGNumericSpec(raw)
+	case pgwire.OpNumericBinary:
+		return pgwire.AppendPGNumericBinary(dst, raw, len(dst)+pgwire.MaxDataRowBytes)
+	case pgwire.OpInt8, pgwire.OpInt4, pgwire.OpInt2, pgwire.OpInt8Binary, pgwire.OpInt4Binary, pgwire.OpInt2Binary:
+		v, err := pgwire.ParseASCIIInt64(raw)
 		if err != nil {
-			return dst, cellNotBinary()
-		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendPGNumericBinarySpec(dst, spec)
-		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-		return dst, nil
-	case opInt8, opInt4, opInt2, opInt8Binary, opInt4Binary, opInt2Binary:
-		v, err := parseASCIIInt64(raw)
-		if err != nil {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
 		switch op {
-		case opInt8, opInt4, opInt2:
-			return appendIntField(slices.Grow(dst, 24), v), nil
-		case opInt8Binary:
-			return appendFixed8(dst, uint64(v)), nil
-		case opInt4Binary:
+		case pgwire.OpInt8, pgwire.OpInt4, pgwire.OpInt2:
+			return pgwire.AppendIntField(slices.Grow(dst, 24), v), nil
+		case pgwire.OpInt8Binary:
+			return pgwire.AppendFixed8(dst, uint64(v)), nil
+		case pgwire.OpInt4Binary:
 			if v != int64(int32(v)) {
-				return dst, cellNotBinary()
+				return dst, pgwire.CellNotBinary()
 			}
-			return appendUint32(append(dst, 0, 0, 0, 4), uint32(v)), nil
-		case opInt2Binary:
+			return pgwire.AppendUint32(append(dst, 0, 0, 0, 4), uint32(v)), nil
+		case pgwire.OpInt2Binary:
 			if v != int64(int16(v)) {
-				return dst, cellNotBinary()
+				return dst, pgwire.CellNotBinary()
 			}
 			return binary.BigEndian.AppendUint16(append(dst, 0, 0, 0, 2), uint16(v)), nil
 		}
-	case opFloat8, opFloat8Binary:
+	case pgwire.OpFloat8, pgwire.OpFloat8Binary:
 		f, err := strconv.ParseFloat(string(raw), 64)
 		if err != nil {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
-		if op == opFloat8Binary {
-			return appendFixed8(dst, math.Float64bits(f)), nil
+		if op == pgwire.OpFloat8Binary {
+			return pgwire.AppendFixed8(dst, math.Float64bits(f)), nil
 		}
 		at := len(dst)
 		dst = append(dst, 0, 0, 0, 0)
@@ -291,11 +284,11 @@ func emitParsedCell(dst, raw, text []byte, op wireOp) ([]byte, error) {
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
 	}
-	return dst, cellTypeMismatch()
+	return dst, pgwire.CellTypeMismatch()
 }
 
 func appendPGMicrosTextCached(dst []byte, p *cwptColPlan, pgMicros int64, withTZ bool) []byte {
-	return p.timestamp.appendField(dst, pgMicros+pgEpochUnix*1_000_000, withTZ)
+	return p.timestamp.appendField(dst, pgMicros+pgwire.PGEpochUnix*1_000_000, withTZ)
 }
 
 // appendStructuralDirect decodes directly into dst and backpatches the 4-byte

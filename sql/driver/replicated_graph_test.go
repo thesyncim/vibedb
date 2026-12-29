@@ -9,14 +9,14 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func graphProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.DataReadCut, graphwalk.Probe) {
+func graphProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.DataReadCut, graphprobe.Probe) {
 	t.Helper()
 	_, db, binding, _ := prepareReplicatedTestRoot(t, "graph-probe", false)
 	t.Cleanup(func() { db.Close() })
@@ -64,7 +64,7 @@ func graphProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.
 	schema := db.connector.db.tables.get("docs").schema
 	src, _ := schema.FieldOrdinal("/source_id")
 	dst, _ := schema.FieldOrdinal("/target_id")
-	return a, cut, graphwalk.Probe{Relation: 1, SchemaHash: schema.Hash, Source: uint16(src + 1), Target: uint16(dst + 1), IDs: make([]byte, 4)}
+	return a, cut, graphprobe.Probe{Relation: 1, SchemaHash: schema.Hash, Source: uint16(src + 1), Target: uint16(dst + 1), IDs: make([]byte, 4)}
 }
 
 func TestReplicatedGraphProbe(t *testing.T) {

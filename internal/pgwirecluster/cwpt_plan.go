@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"bytes"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"slices"
 
@@ -9,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// cwptEmitOp resolves (RawStreamKind, StructuralKind, wireOp) once per column
+// cwptEmitOp resolves (RawStreamKind, StructuralKind, pgwire.WireOp) once per column
 // per batch so the per-row loop executes a single flat switch.
 type cwptEmitOp uint8
 
@@ -55,7 +56,7 @@ type cwptSpan struct {
 // warm CWPTDataRowWriter calls perform zero heap allocations.
 type cwptColPlan struct {
 	emit      cwptEmitOp
-	op        wireOp
+	op        pgwire.WireOp
 	maskMode  storeio.RawColMaskMode
 	alpScale  uint8
 	raw       *storeio.RawStreamView
@@ -104,14 +105,10 @@ func (w *CWPTDataRowWriter) preparePlans(
 	for c := range ncols {
 		p := &plans[c]
 		p.reset()
-		oid, fmtCode := oids[c], formatFor(formats, c)&1
-		if uint32(oid) < uint32(len(wireOps[0])) {
-			p.op = wireOps[fmtCode][oid]
-		} else {
-			p.op = opUnknown
-		}
-		if p.op == opUnknown {
-			return newError(sqlstateInternalError, "unhandled CWPT result column type")
+		oid, fmtCode := oids[c], pgwire.FormatFor(formats, c)&1
+		p.op = pgwire.FastWireOp(oid, fmtCode)
+		if p.op == pgwire.OpUnknown {
+			return pgwire.NewInternalError("unhandled CWPT result column type")
 		}
 		var raw *storeio.RawStreamView
 		var mode storeio.RawColMaskMode
@@ -213,24 +210,24 @@ func (w *CWPTDataRowWriter) preparePlans(
 
 func (p *cwptColPlan) planInt() error {
 	switch p.op {
-	case opInt8, opInt4, opInt2, opJSON, opNumeric:
+	case pgwire.OpInt8, pgwire.OpInt4, pgwire.OpInt2, pgwire.OpJSON, pgwire.OpNumeric:
 		p.emit = cwptOpIntText
-	case opInt8Binary:
+	case pgwire.OpInt8Binary:
 		p.emit = cwptOpInt8Bin
-	case opInt4Binary:
+	case pgwire.OpInt4Binary:
 		p.emit = cwptOpInt4Bin
-	case opInt2Binary:
+	case pgwire.OpInt2Binary:
 		p.emit = cwptOpInt2Bin
-	case opJSONBBinary:
+	case pgwire.OpJSONBBinary:
 		p.emit = cwptOpIntJSONBBin
-	case opFloat8:
+	case pgwire.OpFloat8:
 		p.emit = cwptOpIntFloat8Text
-	case opFloat8Binary:
+	case pgwire.OpFloat8Binary:
 		p.emit = cwptOpIntFloat8Bin
-	case opNumericBinary:
+	case pgwire.OpNumericBinary:
 		p.emit = cwptOpIntNumericBin
 	default:
-		return cellTypeMismatch()
+		return pgwire.CellTypeMismatch()
 	}
 	return nil
 }
@@ -238,9 +235,9 @@ func (p *cwptColPlan) planInt() error {
 // Alphabet and compact date streams already contain canonical JSON tokens.
 func (p *cwptColPlan) planRawJSON() {
 	switch p.op {
-	case opJSON:
+	case pgwire.OpJSON:
 		p.emit = cwptOpFSSTText
-	case opJSONBBinary:
+	case pgwire.OpJSONBBinary:
 		p.emit = cwptOpRawJSONBBin
 	default:
 		p.emit = cwptOpRawDictSlow
@@ -292,7 +289,7 @@ func (p *cwptColPlan) prepareDict(entries [][]byte) error {
 	p.dictNull = slices.Grow(p.dictNull[:0], n)[:n]
 	p.dictBuf = p.dictBuf[:0]
 	switch p.op {
-	case opJSON, opJSONBBinary, opString, opBool, opBoolBinary:
+	case pgwire.OpJSON, pgwire.OpJSONBBinary, pgwire.OpString, pgwire.OpBool, pgwire.OpBoolBinary:
 		p.dictWire = p.dictWire[:0]
 		p.dictSpans = slices.Grow(p.dictSpans[:0], n)[:n]
 		p.emit = cwptOpDictWire
@@ -321,33 +318,33 @@ func (p *cwptColPlan) prepareDict(entries [][]byte) error {
 		}
 		start := len(p.dictWire)
 		switch p.op {
-		case opJSON:
-			p.dictWire = appendField(p.dictWire, entry)
-		case opJSONBBinary:
-			p.dictWire = appendUint32(p.dictWire, uint32(1+len(entry)))
+		case pgwire.OpJSON:
+			p.dictWire = pgwire.AppendField(p.dictWire, entry)
+		case pgwire.OpJSONBBinary:
+			p.dictWire = pgwire.AppendUint32(p.dictWire, uint32(1+len(entry)))
 			p.dictWire = append(p.dictWire, 1)
 			p.dictWire = append(p.dictWire, entry...)
-		case opString:
+		case pgwire.OpString:
 			text, err := p.entryText(entry)
 			if err != nil {
 				return err
 			}
-			p.dictWire = appendField(p.dictWire, text)
-		case opBool, opBoolBinary:
+			p.dictWire = pgwire.AppendField(p.dictWire, text)
+		case pgwire.OpBool, pgwire.OpBoolBinary:
 			var value byte
 			switch string(entry) {
 			case "true":
 				value = 't'
-				if p.op == opBoolBinary {
+				if p.op == pgwire.OpBoolBinary {
 					value = 1
 				}
 			case "false":
 				value = 'f'
-				if p.op == opBoolBinary {
+				if p.op == pgwire.OpBoolBinary {
 					value = 0
 				}
 			default:
-				return cellTypeMismatch()
+				return pgwire.CellTypeMismatch()
 			}
 			p.dictWire = append(p.dictWire, 0, 0, 0, 1, value)
 		}
@@ -380,13 +377,13 @@ func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
 			p.ints = ints
 			p.alpScale = sc
 			switch p.op {
-			case opNumericBinary:
+			case pgwire.OpNumericBinary:
 				p.emit = cwptOpALPNumericBinFast
 				return nil
-			case opNumeric, opJSON:
+			case pgwire.OpNumeric, pgwire.OpJSON:
 				p.emit = cwptOpALPNumericTextFast
 				return nil
-			case opJSONBBinary:
+			case pgwire.OpJSONBBinary:
 				p.emit = cwptOpALPJSONBBinFast
 				return nil
 			}
@@ -396,18 +393,18 @@ func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
 
 	case storeio.StructuralTimestamp:
 		switch p.op {
-		case opTimestampBinary, opTimestampTZBinary:
-			if ints, _, ok := raw.DecodeTimestampMicros(p.ints, pgEpochUnix*1_000_000); ok {
+		case pgwire.OpTimestampBinary, pgwire.OpTimestampTZBinary:
+			if ints, _, ok := raw.DecodeTimestampMicros(p.ints, pgwire.PGEpochUnix*1_000_000); ok {
 				p.ints = ints
 				p.emit = cwptOpInt8Bin
 				return nil
 			}
 			p.emit = cwptOpTSRowSlow
 			return nil
-		case opTimestamp, opTimestampTZ:
-			if ints, isUTC, ok := raw.DecodeTimestampMicros(p.ints, pgEpochUnix*1_000_000); ok && isUTC {
+		case pgwire.OpTimestamp, pgwire.OpTimestampTZ:
+			if ints, isUTC, ok := raw.DecodeTimestampMicros(p.ints, pgwire.PGEpochUnix*1_000_000); ok && isUTC {
 				p.ints = ints
-				if p.op == opTimestampTZ {
+				if p.op == pgwire.OpTimestampTZ {
 					p.emit = cwptOpTSMicrosTZText
 				} else {
 					p.emit = cwptOpTSMicrosText
@@ -419,7 +416,7 @@ func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
 		}
 
 	case storeio.StructuralUUID:
-		if p.op == opUUIDBinary {
+		if p.op == pgwire.OpUUIDBinary {
 			p.emit = cwptOpUUIDBin
 			return nil
 		}
@@ -443,14 +440,14 @@ func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
 
 func (p *cwptColPlan) planString(text, json, jsonb cwptEmitOp) error {
 	switch p.op {
-	case opString:
+	case pgwire.OpString:
 		p.emit = text
-	case opJSON:
+	case pgwire.OpJSON:
 		p.emit = json
-	case opJSONBBinary:
+	case pgwire.OpJSONBBinary:
 		p.emit = jsonb
 	default:
-		return cellTypeMismatch()
+		return pgwire.CellTypeMismatch()
 	}
 	return nil
 }

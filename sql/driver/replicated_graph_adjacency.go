@@ -8,7 +8,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -25,7 +25,7 @@ import (
 // An adjacency probe uses the ordinary graph probe fields with locator
 // ordinals instead of schema ordinals: Source is 1 (the single key column),
 // Target, Edge and Weight are one-based locator positions, and SchemaHash is
-// graphwalk.AdjacencyFence for the index incarnation.
+// graphprobe.AdjacencyFence for the index incarnation.
 type adjacencyLayout struct {
 	locators             uint8
 	target, weight, edge uint16
@@ -33,7 +33,7 @@ type adjacencyLayout struct {
 
 // graphAdjacency reports whether relation id is a global index relation that
 // can serve g. It never falls back to another lane: a fence mismatch fails.
-func (a *ReplicatedApply) graphAdjacency(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphwalk.Probe) (adjacencyLayout, bool, error) {
+func (a *ReplicatedApply) graphAdjacency(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphprobe.Probe) (adjacencyLayout, bool, error) {
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
 	if err := a.checkLocked(); err != nil {
@@ -52,7 +52,7 @@ func (a *ReplicatedApply) graphAdjacency(cut *replicatedstate.DataReadCut, id re
 	}
 	n := uint16(rel.LocatorCount)
 	if rel.Unique || rel.KeyArity != 1 || rel.TupleVersion != distribution.CurrentTupleVersion ||
-		g.SchemaHash != graphwalk.AdjacencyFence(rel.IndexID, rel.Incarnation) ||
+		g.SchemaHash != graphprobe.AdjacencyFence(rel.IndexID, rel.Incarnation) ||
 		g.Source != 1 || g.Target == 0 || g.Target > n || g.Edge > n || g.Weight > n ||
 		g.Filter != 0 || len(g.Value) != 0 || len(g.Predicate) != 0 || len(g.IDs) == 0 {
 		return adjacencyLayout{}, false, ErrReplicatedApplyMismatch
@@ -62,22 +62,22 @@ func (a *ReplicatedApply) graphAdjacency(cut *replicatedstate.DataReadCut, id re
 
 // readAdjacency scans one key range per source. Entries are ordered by edge
 // key within a source, and a continuation resumes at the first unread entry.
-func (p *ReplicatedGraphProbe) readAdjacency(ctx context.Context, g graphwalk.Probe) (graphwalk.Page, error) {
+func (p *ReplicatedGraphProbe) readAdjacency(ctx context.Context, g graphprobe.Probe) (graphprobe.Page, error) {
 	snap, ok := p.cut.Relation(p.relation)
 	if !ok || snap == nil {
-		return graphwalk.Page{}, ErrReplicatedApplyMismatch
+		return graphprobe.Page{}, ErrReplicatedApplyMismatch
 	}
 	if p.adjacent == nil {
 		p.adjacent = p.acceptAdjacent
 	}
 	for ids := g.IDs; len(ids) > 0; ids = ids[4:] {
 		if err := ctx.Err(); err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		raw := strconv.AppendUint(p.number[:0], uint64(binary.LittleEndian.Uint32(ids)), 10)
 		prefix, valid := orderedkey.AppendNumber(p.prefix[:0], raw, orderedkey.Ascending)
 		if !valid {
-			return graphwalk.Page{}, errGraphID
+			return graphprobe.Page{}, errGraphID
 		}
 		// Ascending numbers end in a zero terminator, so the successor of
 		// the prefix is the same bytes with the last one incremented.
@@ -86,7 +86,7 @@ func (p *ReplicatedGraphProbe) readAdjacency(ctx context.Context, g graphwalk.Pr
 		lower := prefix
 		if len(g.Start) > 0 {
 			if len(g.Start) <= len(prefix) || string(g.Start[:len(prefix)]) != string(prefix) {
-				return graphwalk.Page{}, ErrReplicatedApplyMismatch
+				return graphprobe.Page{}, ErrReplicatedApplyMismatch
 			}
 			lower = g.Start
 		}
@@ -95,15 +95,15 @@ func (p *ReplicatedGraphProbe) readAdjacency(ctx context.Context, g graphwalk.Pr
 		err := snap.RangeBoundsKeysBuffer(lower, end, p.adjacent)
 		if err == errPageFull {
 			p.flushRecords()
-			return graphwalk.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
+			return graphprobe.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
 		}
 		if err != nil {
-			return graphwalk.Page{}, err
+			return graphprobe.Page{}, err
 		}
 		g.Start = nil
 	}
 	p.flushRecords()
-	return graphwalk.Page{IDs: p.out}, nil
+	return graphprobe.Page{IDs: p.out}, nil
 }
 
 func (p *ReplicatedGraphProbe) acceptAdjacent(key, _ []byte) error {

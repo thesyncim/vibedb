@@ -433,7 +433,11 @@ func (s *postgresSession) handleRawColwireInto(ctx context.Context, p *postgresS
 		return false, rows.SetMaterialized(query.Cursor{}, nil)
 	}
 	if raw.IsCWPT {
-		if err := rows.SetCWPTStream(raw.Buf, s.releaseRawColwire); err != nil {
+		if err := s.cwptSource.Reset(raw.Buf, s.releaseRawColwire); err != nil {
+			_ = s.releaseRawColwire()
+			return false, err
+		}
+		if err := rows.SetDirectSource(&s.cwptSource); err != nil {
 			_ = s.releaseRawColwire()
 			return false, err
 		}
@@ -447,7 +451,11 @@ func (s *postgresSession) handleRawColwireInto(ctx context.Context, p *postgresS
 		return false, decErr
 	}
 	if len(rest) == 0 {
-		if err := rows.SetColwireBatch(&s.colwireDec, s.releaseRawColwire); err != nil {
+		if err := s.colwireSource.ResetBatch(&s.colwireDec, s.releaseRawColwire); err != nil {
+			_ = s.releaseRawColwire()
+			return false, err
+		}
+		if err := rows.SetDirectSource(&s.colwireSource); err != nil {
 			_ = s.releaseRawColwire()
 			return false, err
 		}
@@ -461,7 +469,11 @@ func (s *postgresSession) handleRawColwireInto(ctx context.Context, p *postgresS
 			release: s.releaseRawColwire,
 			session: s,
 		}
-		if err := rows.SetColwireStream(&s.colwireStream); err != nil {
+		if err := s.colwireSource.ResetStream(&s.colwireStream); err != nil {
+			_ = s.releaseRawColwire()
+			return false, err
+		}
+		if err := rows.SetDirectSource(&s.colwireSource); err != nil {
 			_ = s.releaseRawColwire()
 			return false, err
 		}

@@ -1,11 +1,9 @@
-//go:build !norepl && !nograph
-
-package graphwalk
+package graphprobe
 
 import (
 	"encoding/binary"
-	"errors"
 
+	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -15,7 +13,7 @@ import (
 // Source projects Target for every exact match. IDs and results are packed
 // little-endian uint32s. Blocks packs up to eight weights before their ID records.
 type Probe struct {
-	Projection
+	graphwalk.Projection
 	SchemaHash               uint64
 	Relation, Source, Target uint16
 	IDs                      []byte
@@ -40,7 +38,7 @@ func (p Probe) Valid() bool {
 	if p.Source == 0 {
 		return p.Target == 0 && len(p.IDs) <= 8 && len(p.Start) == 0
 	}
-	return len(p.Start) <= replication.MaxMutationKeyBytes && p.Target != 0 && len(p.IDs) > 0 && len(p.IDs) <= 4*Batch
+	return len(p.Start) <= replication.MaxMutationKeyBytes && p.Target != 0 && len(p.IDs) > 0 && len(p.IDs) <= 4*graphwalk.Batch
 }
 
 // Page returns either a complete result or a resume key plus the number
@@ -56,7 +54,7 @@ func (p Page) Finish() []byte {
 	return binary.LittleEndian.AppendUint32(data, uint32(p.Skip)<<16|uint32(len(p.Next)))
 }
 
-var ErrPage = errors.New("vibedb: malformed graph page")
+var ErrPage = graphwalk.ErrPage
 
 func DecodePage(data []byte) (Page, error) {
 	if len(data) < 4 {
@@ -65,7 +63,7 @@ func DecodePage(data []byte) (Page, error) {
 	end := len(data) - 4
 	word := binary.LittleEndian.Uint32(data[end:])
 	n, skip := int(uint16(word)), uint16(word>>16)
-	if n > replication.MaxMutationKeyBytes || n > end || (end-n)%4 != 0 || skip >= Batch ||
+	if n > replication.MaxMutationKeyBytes || n > end || (end-n)%4 != 0 || skip >= graphwalk.Batch ||
 		n == 0 && skip != 0 || n > 0 && n == end {
 		return Page{}, ErrPage
 	}

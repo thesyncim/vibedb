@@ -139,6 +139,9 @@ func FrontendContinuationEnvelopeFromContext(
 // across TLS and PostgreSQL startup without depending on gatewayruntime. The
 // optional interface is intentionally structural so ordinary net.Conn users
 // remain source compatible.
+// FrontendConnectionContextCarrier mirrors pgwire.FrontendConnectionContextCarrier
+// structurally so protocol servers and authorization code share the contract
+// without introducing a package dependency from serviceauthz to pgwire.
 type FrontendConnectionContextCarrier interface {
 	FrontendConnectionContext(context.Context) context.Context
 }

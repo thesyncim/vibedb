@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -60,7 +60,7 @@ func (l *graphReadLane) read(ctx context.Context, b *graphBarrier) error {
 	probe.IDs = l.src[:]
 	l.direct.Graph = &l.result
 	p, err := g.readPage(ctx, b.group, probe, l.floor, laneBytes, &l.req, &l.direct, &b.index)
-	l.req.GraphRead = graphwalk.Probe{}
+	l.req.GraphRead = graphprobe.Probe{}
 	if err != nil {
 		return err
 	}
@@ -70,8 +70,8 @@ func (l *graphReadLane) read(ctx context.Context, b *graphBarrier) error {
 	return nil
 }
 
-func (l *graphReadLane) page() graphwalk.Page {
-	return graphwalk.Page{IDs: l.buf[:l.n], Next: l.buf[l.n:l.end]}
+func (l *graphReadLane) page() graphprobe.Page {
+	return graphprobe.Page{IDs: l.buf[:l.n], Next: l.buf[l.n:l.end]}
 }
 
 func (a *graphAnswer) dispatch(n int) {

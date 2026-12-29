@@ -1,8 +1,9 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"bytes"
 	"fmt"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -153,7 +154,7 @@ func encodeTableViaRowEncoderOracle(
 		t.Fatal(err)
 	}
 	var dec colwire.Decoder
-	var re rowEncoder
+	var re pgwire.CellRowEncoder
 	var out []byte
 	rem := wire
 	for len(rem) > 0 {
@@ -516,7 +517,7 @@ func BenchmarkCWPTToPGWireEndToEnd(b *testing.B) {
 					if derr != nil {
 						b.Fatal(derr)
 					}
-					out, derr = cdw.AppendBatch(out, &dec, cols, fmts.formats)
+					out, derr = cdw.AppendBatch(out, &dec, directCols(cols), fmts.formats)
 					if derr != nil {
 						b.Fatalf("cdw: err=%v", derr)
 					}

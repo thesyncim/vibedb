@@ -1,9 +1,10 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"testing"
 
@@ -356,20 +357,20 @@ func buildEscapedTextWire(t testing.TB, rows int, mixPlainAndNull bool) []byte {
 	})
 }
 
-func encodeViaRowEncoder(t testing.TB, dec *colwire.Decoder, enc *rowEncoder, dst []byte, cols []column, formats []int16) []byte {
+func encodeViaRowEncoder(t testing.TB, dec *colwire.Decoder, enc *pgwire.CellRowEncoder, dst []byte, cols []column, formats []int16) []byte {
 	t.Helper()
-	enc.reset(cols, formats)
-	defer enc.release()
+	enc.Reset(directCols(cols), formats)
+	defer enc.Release()
 	for c := range cols {
 		cells, err := dec.Column(c)
 		if err != nil {
 			t.Fatal(err)
 		}
-		enc.cols[c].cells = cells
+		enc.SetColumn(c, cells)
 	}
 	for r := range dec.Rows() {
 		var err error
-		if dst, err = enc.appendRow(dst, r); err != nil {
+		if dst, err = enc.AppendRow(dst, r); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -379,7 +380,7 @@ func encodeViaRowEncoder(t testing.TB, dec *colwire.Decoder, enc *rowEncoder, ds
 func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 	var dec colwire.Decoder
 	var cw ColwireDataRowWriter
-	var re rowEncoder
+	var re pgwire.CellRowEncoder
 	var got, want []byte
 
 	for _, rows := range []int{1, 32, 257} {
@@ -389,7 +390,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 					t.Fatal(err)
 				}
 				var err error
-				got, err = cw.AppendBatch(got[:0], &dec, fx.cols, fx.formats)
+				got, err = cw.AppendBatch(got[:0], &dec, directCols(fx.cols), fx.formats)
 				if err != nil {
 					t.Fatalf("direct: %v", err)
 				}
@@ -401,7 +402,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 		}
 	}
 
-	// Verify mid-batch fallback (exponent numeric at row 5) matches rowEncoder
+	// Verify mid-batch fallback (exponent numeric at row 5) matches pgwire.CellRowEncoder
 	// byte-for-byte with zero duplicate rows.
 	t.Run("mid_batch_exponent_fallback", func(t *testing.T) {
 		cols := []column{{name: "id", typ: typeInt8}, {name: "n", typ: typeNumeric}}
@@ -418,7 +419,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			t.Fatal(err)
 		}
 		var err error
-		got, err = cw.AppendBatch(got[:0], &dec, cols, formats)
+		got, err = cw.AppendBatch(got[:0], &dec, directCols(cols), formats)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -434,7 +435,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			if _, err := dec.Decode(fx.wire); err != nil {
 				t.Fatal(err)
 			}
-			if !cw.planBatch(&dec, fx.cols, fx.formats) {
+			if !cw.planBatch(&dec, directCols(fx.cols), fx.formats) {
 				t.Fatalf("%s fell back in planBatch; modes=%v", fx.name, cw.plans)
 			}
 			switch fx.name {
@@ -484,7 +485,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			t.Fatal(err)
 		}
 		var err error
-		got, err = cw.AppendBatch(got[:0], &dec, cols, formats)
+		got, err = cw.AppendBatch(got[:0], &dec, directCols(cols), formats)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -533,7 +534,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			if sp.raw[0] != '-' && (sp.raw[0] < '0' || sp.raw[0] > '9') {
 				continue // non-JSON tokens are rejected by query.ParseJSONCellInto
 			}
-			gotTxt, err := appendDirectRaw(nil, []byte(sp.raw), opFloat8, 128)
+			gotTxt, err := appendDirectRaw(nil, []byte(sp.raw), pgwire.OpFloat8, 128)
 			if err != nil {
 				t.Fatalf("%s text: %v", sp.raw, err)
 			}
@@ -541,7 +542,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			if !bytes.Equal(gotTxt[4:], wantTxt) {
 				t.Fatalf("%s text = %q, want %q", sp.raw, gotTxt[4:], wantTxt)
 			}
-			gotBin, err := appendDirectRaw(nil, []byte(sp.raw), opFloat8Binary, 128)
+			gotBin, err := appendDirectRaw(nil, []byte(sp.raw), pgwire.OpFloat8Binary, 128)
 			if err != nil {
 				t.Fatalf("%s bin: %v", sp.raw, err)
 			}
@@ -561,11 +562,11 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 		if _, err := dec.Decode(wire); err != nil {
 			t.Fatal(err)
 		}
-		if !cw.planBatch(&dec, cols, formats) || cw.plans[0].mode != cwModeDirectJSON {
+		if !cw.planBatch(&dec, directCols(cols), formats) || cw.plans[0].mode != cwModeDirectJSON {
 			t.Fatalf("uniform array mode = %v, want cwModeDirectJSON", cw.plans[0].mode)
 		}
 		var err error
-		got, err = cw.AppendBatch(got[:0], &dec, cols, formats)
+		got, err = cw.AppendBatch(got[:0], &dec, directCols(cols), formats)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -585,15 +586,16 @@ func TestColwireDirectZeroAllocs(t *testing.T) {
 			if _, err := dec.Decode(fx.wire); err != nil {
 				t.Fatal(err)
 			}
+			dcols := directCols(fx.cols)
 			var err error
-			if dst, err = cw.AppendBatch(dst[:0], &dec, fx.cols, fx.formats); err != nil {
+			if dst, err = cw.AppendBatch(dst[:0], &dec, dcols, fx.formats); err != nil {
 				t.Fatal(err)
 			}
 			allocs := testing.AllocsPerRun(100, func() {
 				if _, err := dec.Decode(fx.wire); err != nil {
 					t.Fatal(err)
 				}
-				dst, err = cw.AppendBatch(dst[:0], &dec, fx.cols, fx.formats)
+				dst, err = cw.AppendBatch(dst[:0], &dec, dcols, fx.formats)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -621,7 +623,7 @@ func BenchmarkColwireToPGWire(b *testing.B) {
 			}
 			b.Run(fmt.Sprintf("%s/rows=%d/before", fx.name, rows), func(b *testing.B) {
 				var dec colwire.Decoder
-				var re rowEncoder
+				var re pgwire.CellRowEncoder
 				dst := make([]byte, 0, 2<<20)
 				if _, err := dec.Decode(fx.wire); err != nil {
 					b.Fatal(err)
@@ -648,7 +650,7 @@ func BenchmarkColwireToPGWire(b *testing.B) {
 					b.Fatal(err)
 				}
 				var err error
-				dst, err = cw.AppendBatch(dst[:0], &dec, fx.cols, fx.formats)
+				dst, err = cw.AppendBatch(dst[:0], &dec, directCols(fx.cols), fx.formats)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -659,7 +661,7 @@ func BenchmarkColwireToPGWire(b *testing.B) {
 					if _, err := dec.Decode(fx.wire); err != nil {
 						b.Fatal(err)
 					}
-					dst, err = cw.AppendBatch(dst[:0], &dec, fx.cols, fx.formats)
+					dst, err = cw.AppendBatch(dst[:0], &dec, directCols(fx.cols), fx.formats)
 					if err != nil {
 						b.Fatal(err)
 					}

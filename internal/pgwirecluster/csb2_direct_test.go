@@ -1,10 +1,11 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"testing"
 	"time"
@@ -83,16 +84,11 @@ func quoteCellBytes(s []byte) []byte {
 	return b
 }
 
-func (re *rowEncoder) loadCSB2(cols []column, formats []int16, batch []colwire.StreamColData, nulls [][]uint64) {
+func loadCSB2(re *pgwire.CellRowEncoder, cols []column, formats []int16, batch []colwire.StreamColData, nulls [][]uint64) {
 	rows := len(batch[0].Ints)
-	re.reset(cols, formats)
+	re.Reset(directCols(cols), formats)
 	for c := range cols {
-		if cap(re.cols[c].cells) < rows {
-			re.cols[c].cells = make([]query.Cell, rows)
-		} else {
-			re.cols[c].cells = re.cols[c].cells[:rows]
-		}
-		cells := re.cols[c].cells
+		cells := make([]query.Cell, rows)
 		for r := range rows {
 			if nulls != nil && csb2IsNull(nulls[c], r) {
 				cells[r] = query.NullCell()
@@ -109,15 +105,16 @@ func (re *rowEncoder) loadCSB2(cols []column, formats []int16, batch []colwire.S
 				cells[r] = query.FloatSpellingCell(batch[c].Floats[r], nil)
 			}
 		}
+		re.SetColumn(c, cells)
 	}
 }
 
 func encodeWithRowEncoder(t testing.TB, cols []column, formats []int16, batch []colwire.StreamColData, nulls [][]uint64) []byte {
 	t.Helper()
 	rows := len(batch[0].Ints)
-	var re rowEncoder
-	re.loadCSB2(cols, formats, batch, nulls)
-	dst, _, err := re.appendRows(nil, 0, rows, 1<<30)
+	var re pgwire.CellRowEncoder
+	loadCSB2(&re, cols, formats, batch, nulls)
+	dst, _, _, err := re.AppendRange(nil, 0, rows, 1<<30, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +158,7 @@ func TestCSB2ToPGWireExactParity(t *testing.T) {
 					t.Fatal(err)
 				}
 				var n int
-				got, n, err = cw.AppendCSB2Batch(got[:0], dec, frame, cols, fc.formats, nulls)
+				got, n, err = cw.AppendCSB2Batch(got[:0], dec, frame, directCols(cols), fc.formats, nulls)
 				if err != nil || n != rows {
 					t.Fatalf("frame %d: n=%d err=%v", f, n, err)
 				}
@@ -202,7 +199,7 @@ func TestCSB2ToPGWireEdgeCasesAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		var cw CSB2DataRowWriter
-		got, n, err := cw.AppendCSB2Batch(nil, dec, frame, cols, []int16{fmtCode}, nil)
+		got, n, err := cw.AppendCSB2Batch(nil, dec, frame, directCols(cols), []int16{fmtCode}, nil)
 		if err != nil || n != 8 {
 			t.Fatalf("fmt=%d n=%d err=%v", fmtCode, n, err)
 		}
@@ -224,7 +221,7 @@ func TestCSB2ToPGWireEdgeCasesAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		var cw CSB2DataRowWriter
-		got, n, err := cw.AppendCSB2Batch(nil, dec, frame, cols, []int16{fmtCode}, nil)
+		got, n, err := cw.AppendCSB2Batch(nil, dec, frame, directCols(cols), []int16{fmtCode}, nil)
 		if err != nil || n != 4 {
 			t.Fatalf("pre1970 fmt=%d n=%d err=%v", fmtCode, n, err)
 		}
@@ -243,16 +240,16 @@ func TestCSB2ToPGWireEdgeCasesAndFailClosed(t *testing.T) {
 	}
 	var cw CSB2DataRowWriter
 	for i := range len(frame) {
-		if _, _, err := cw.AppendCSB2Batch(nil, dec, frame[:i], cols, []int16{formatBinary}, nil); !errors.Is(err, colwire.ErrStreamBatchCorrupt) {
+		if _, _, err := cw.AppendCSB2Batch(nil, dec, frame[:i], directCols(cols), []int16{formatBinary}, nil); !errors.Is(err, colwire.ErrStreamBatchCorrupt) {
 			t.Fatalf("trunc %d: %v", i, err)
 		}
 	}
 	bad := bytes.Clone(frame)
 	bad[len(bad)-1] ^= 1
-	if _, _, err := cw.AppendCSB2Batch(nil, dec, bad, cols, []int16{formatBinary}, nil); err == nil {
+	if _, _, err := cw.AppendCSB2Batch(nil, dec, bad, directCols(cols), []int16{formatBinary}, nil); err == nil {
 		t.Fatal("accepted corrupt CRC")
 	}
-	if _, _, err := cw.AppendCSB2Batch(nil, dec, frame, cols[:4], []int16{formatBinary}, nil); !errors.Is(err, colwire.ErrStreamBatchSchema) {
+	if _, _, err := cw.AppendCSB2Batch(nil, dec, frame, directCols(cols[:4]), []int16{formatBinary}, nil); !errors.Is(err, colwire.ErrStreamBatchSchema) {
 		t.Fatalf("bad schema err=%v", err)
 	}
 	if dec.FrameSeq() != 0 {
@@ -262,7 +259,7 @@ func TestCSB2ToPGWireEdgeCasesAndFailClosed(t *testing.T) {
 	badInner := bytes.Clone(frame)
 	badInner[len(badInner)-5] ^= 0x40
 	binary.LittleEndian.PutUint32(badInner[len(badInner)-4:], storeio.PageChecksum(badInner[:len(badInner)-4]))
-	if _, _, err := cw.AppendCSB2Batch(nil, dec, badInner, cols, []int16{formatBinary}, nil); err == nil {
+	if _, _, err := cw.AppendCSB2Batch(nil, dec, badInner, directCols(cols), []int16{formatBinary}, nil); err == nil {
 		t.Fatal("accepted corrupt inner column")
 	}
 	if dec.FrameSeq() != 0 {
@@ -291,7 +288,7 @@ func TestCSB2RowErrorRollsBackFrame(t *testing.T) {
 	var w CSB2DataRowWriter
 	cols[0].typ = typeInt2
 	formats := []int16{formatBinary}
-	got, n, err := w.AppendCSB2Batch([]byte("prefix"), dec, frame, cols, formats, nil)
+	got, n, err := w.AppendCSB2Batch([]byte("prefix"), dec, frame, directCols(cols), formats, nil)
 	if err == nil || n != 0 || string(got) != "prefix" || dec.FrameSeq() != 0 {
 		t.Fatalf("failed frame returned %q, n=%d, err=%v, seq=%d", got, n, err, dec.FrameSeq())
 	}
@@ -300,7 +297,7 @@ func TestCSB2RowErrorRollsBackFrame(t *testing.T) {
 	}
 
 	cols[0].typ = typeInt8
-	got, n, err = w.AppendCSB2Batch(got, dec, frame, cols, formats, nil)
+	got, n, err = w.AppendCSB2Batch(got, dec, frame, directCols(cols), formats, nil)
 	want := append([]byte("prefix"), encodeWithRowEncoder(t, cols, formats, batch, nil)...)
 	if err != nil || n != 8 || dec.FrameSeq() != 1 || !bytes.Equal(got, want) {
 		t.Fatalf("retry returned %d bytes, n=%d, err=%v, seq=%d", len(got), n, err, dec.FrameSeq())
@@ -330,8 +327,10 @@ func TestCSB2ToPGWireZeroAllocs(t *testing.T) {
 		dec := colwire.NewStreamBatchDecoder(spec)
 		var cw CSB2DataRowWriter
 		dst := make([]byte, 0, rows*256)
+		dcols := directCols(cols)
+		fmts := []int16{fc.code}
 		for i := range 20 {
-			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[i], cols, []int16{fc.code}, nil)
+			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[i], dcols, fmts, nil)
 			if err != nil {
 				t.Fatal(fc.name, i, err)
 			}
@@ -339,7 +338,7 @@ func TestCSB2ToPGWireZeroAllocs(t *testing.T) {
 		idx := 20
 		allocs := testing.AllocsPerRun(100, func() {
 			var err error
-			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[idx], cols, []int16{fc.code}, nil)
+			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[idx], dcols, fmts, nil)
 			idx++
 			if err != nil {
 				t.Fatalf("%s frame %d: %v", fc.name, idx-1, err)
@@ -364,7 +363,7 @@ func FuzzCSB2ToPGWire(f *testing.F) {
 		if mode&1 != 0 {
 			fmtCode = formatBinary
 		}
-		_, _, _ = cw.AppendCSB2Batch(nil, dec, data, cols, []int16{fmtCode}, nil)
+		_, _, _ = cw.AppendCSB2Batch(nil, dec, data, directCols(cols), []int16{fmtCode}, nil)
 	})
 }
 
@@ -394,7 +393,7 @@ func BenchmarkCSB2ToPGWire(b *testing.B) {
 			dec := colwire.NewStreamBatchDecoder(spec)
 			var cw CSB2DataRowWriter
 			dst := make([]byte, 0, rows*256)
-			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[0], cols, []int16{fc.code}, nil)
+			dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[0], directCols(cols), []int16{fc.code}, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -406,7 +405,7 @@ func BenchmarkCSB2ToPGWire(b *testing.B) {
 				if slot == 0 {
 					dec.Reset()
 				}
-				dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[slot], cols, []int16{fc.code}, nil)
+				dst, _, err = cw.AppendCSB2Batch(dst[:0], dec, frames[slot], directCols(cols), []int16{fc.code}, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -417,10 +416,10 @@ func BenchmarkCSB2ToPGWire(b *testing.B) {
 		})
 
 		b.Run("RowEncoder/"+fc.name, func(b *testing.B) {
-			var re rowEncoder
+			var re pgwire.CellRowEncoder
 			dst := make([]byte, 0, rows*256)
-			re.loadCSB2(cols, []int16{fc.code}, batch, nil)
-			dst, _, err = re.appendRows(dst[:0], 0, rows, 1<<30)
+			loadCSB2(&re, cols, []int16{fc.code}, batch, nil)
+			dst, _, _, err = re.AppendRange(dst[:0], 0, rows, 1<<30, 0)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -428,7 +427,7 @@ func BenchmarkCSB2ToPGWire(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				dst, _, err = re.appendRows(dst[:0], 0, rows, 1<<30)
+				dst, _, _, err = re.AppendRange(dst[:0], 0, rows, 1<<30, 0)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -5,11 +5,12 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/graphprobe"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 )
 
 func packedGraphRequest() ShardRequest {
-	return ShardRequest{Distribution: "services", Shard: "left", AllocationGeneration: 1, RoutingVersion: 2, OwnershipEpoch: 3, ExecutionMode: ExecutionReadOnly, ReadPolicy: ReadStrong, MaxRows: 1, MaxResultBytes: 256 << 10, GraphRead: graphwalk.Probe{Relation: 1, Source: 2, Target: 3, SchemaHash: 4, IDs: []byte{0, 0, 0, 0, 255, 255, 255, 255}}}
+	return ShardRequest{Distribution: "services", Shard: "left", AllocationGeneration: 1, RoutingVersion: 2, OwnershipEpoch: 3, ExecutionMode: ExecutionReadOnly, ReadPolicy: ReadStrong, MaxRows: 1, MaxResultBytes: 256 << 10, GraphRead: graphprobe.Probe{Relation: 1, Source: 2, Target: 3, SchemaHash: 4, IDs: []byte{0, 0, 0, 0, 255, 255, 255, 255}}}
 }
 
 func TestGraphProbeWire(t *testing.T) {
@@ -55,7 +56,7 @@ func TestGraphProbeWire(t *testing.T) {
 	}
 	var result GraphReadResult
 	for _, ids := range [][]byte{nil, r.GraphRead.IDs, make([]byte, 4096)} {
-		data := (graphwalk.Page{IDs: bytes.Clone(ids)}).Finish()
+		data := (graphprobe.Page{IDs: bytes.Clone(ids)}).Finish()
 		packed := encodeGraphRow(nil, data)
 		if !bytes.Equal(packed, encodeResponse(t, result.set(data))) {
 			t.Fatal("graph row differs from ordinary SQL framing")
@@ -81,7 +82,7 @@ func BenchmarkGraphProbeWire(b *testing.B) {
 	r.GraphRead.IDs = make([]byte, 4*graphwalk.Batch)
 	buf := make([]byte, 0, 512)
 	out := make([]byte, 0, 2048)
-	data := (graphwalk.Page{IDs: make([]byte, 1024, 1028)}).Finish()
+	data := (graphprobe.Page{IDs: make([]byte, 1024, 1028)}).Finish()
 	b.ReportAllocs()
 	for b.Loop() {
 		frame, err := AppendRequestBytes(buf[:0], &r)

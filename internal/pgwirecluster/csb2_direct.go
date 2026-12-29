@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math"
 	"math/bits"
 	"slices"
@@ -21,7 +22,7 @@ const (
 	csb2MaxPlainDecAbs  = int64(10_000_000_000_000_000) // 10^16
 
 	// Seconds from 1970-01-01 to 2000-01-01 (10957 * 86400) in microseconds.
-	csb2PGEpochUnixMicros int64 = pgEpochDays * 86400 * 1_000_000
+	csb2PGEpochUnixMicros int64 = pgwire.PGEpochDays * 86400 * 1_000_000
 )
 
 // csb2EmitOp is resolved once per column per frame so the row loop runs a
@@ -62,10 +63,10 @@ const (
 )
 
 type csb2ColState struct {
-	op       wireOp
+	op       pgwire.WireOp
 	emit     csb2EmitOp
 	decScale uint8
-	dictOp   wireOp
+	dictOp   pgwire.WireOp
 	uuidMode uint8
 	tsWidth  uint8
 
@@ -123,7 +124,7 @@ func (w *CSB2DataRowWriter) AppendCSB2Batch(
 	dst []byte,
 	dec *colwire.StreamBatchDecoder,
 	frame []byte,
-	cols []column,
+	cols []pgwire.DirectColumn,
 	formats []int16,
 	nulls [][]uint64,
 ) ([]byte, int, error) {
@@ -167,16 +168,16 @@ func (w *CSB2DataRowWriter) AppendCSB2Batch(
 
 // prepareColumns returns the maximum field bytes per row, or -1 when any
 // column requires a per-row size check.
-func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols []column, formats []int16) (int, error) {
+func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols []pgwire.DirectColumn, formats []int16) (int, error) {
 	rowCount := w.view.RowCount
 	allBounded := true
 	rowMaxBytes := 0
 	for i := range cols {
-		format := formatFor(formats, i)
+		format := pgwire.FormatFor(formats, i)
 		st := &w.cols[i]
-		st.op = wireOpFor(cols[i].typ.oid, format)
-		if st.op == opUnknown {
-			return 0, newError(sqlstateInternalError, "unhandled result column type")
+		st.op = pgwire.WireOpFor(cols[i].OID, format)
+		if st.op == pgwire.OpUnknown {
+			return 0, pgwire.NewInternalError("unhandled result column type")
 		}
 		enc, payload := w.view.Column(i)
 
@@ -188,25 +189,25 @@ func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols
 				return 0, colwire.ErrStreamBatchCorrupt
 			}
 			switch st.op {
-			case opInt8, opNumeric:
+			case pgwire.OpInt8, pgwire.OpNumeric:
 				st.emit = csb2EmitInt8Text
 				rowMaxBytes += 24
-			case opInt4:
+			case pgwire.OpInt4:
 				st.emit = csb2EmitInt4Text
 				rowMaxBytes += 15
-			case opInt2:
+			case pgwire.OpInt2:
 				st.emit = csb2EmitInt2Text
 				rowMaxBytes += 10
-			case opInt8Binary:
+			case pgwire.OpInt8Binary:
 				st.emit = csb2EmitInt8Bin
 				rowMaxBytes += 12
-			case opInt4Binary:
+			case pgwire.OpInt4Binary:
 				st.emit = csb2EmitInt4Bin
 				rowMaxBytes += 8
-			case opInt2Binary:
+			case pgwire.OpInt2Binary:
 				st.emit = csb2EmitInt2Bin
 				rowMaxBytes += 6
-			case opNumericBinary:
+			case pgwire.OpNumericBinary:
 				st.emit = csb2EmitIntNumericBin
 				rowMaxBytes += 24
 			default:
@@ -221,19 +222,19 @@ func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols
 				return 0, colwire.ErrStreamBatchCorrupt
 			}
 			switch st.op {
-			case opFloat8Binary:
+			case pgwire.OpFloat8Binary:
 				st.emit = csb2EmitFloat8Bin
 				rowMaxBytes += 12
-			case opFloat8:
+			case pgwire.OpFloat8:
 				st.emit = csb2EmitFloat8Text
 				rowMaxBytes += 28
 			default:
-				return 0, cellTypeMismatch()
+				return 0, pgwire.CellTypeMismatch()
 			}
 
 		case colwire.StreamEncALPDecimal:
-			if (st.op == opNumericBinary || st.op == opNumeric) && w.prepareDecimalFOR(st, payload, rowCount) {
-				if st.op == opNumericBinary {
+			if (st.op == pgwire.OpNumericBinary || st.op == pgwire.OpNumeric) && w.prepareDecimalFOR(st, payload, rowCount) {
+				if st.op == pgwire.OpNumericBinary {
 					st.emit = csb2EmitDecimalFORBin
 					rowMaxBytes += 24
 				} else {
@@ -259,7 +260,7 @@ func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols
 			if len(st.dictIDs) != rowCount {
 				return 0, colwire.ErrStreamBatchCorrupt
 			}
-			if st.op == opString || st.op == opJSON || st.op == opNumeric || st.op == opJSONBBinary {
+			if st.op == pgwire.OpString || st.op == pgwire.OpJSON || st.op == pgwire.OpNumeric || st.op == pgwire.OpJSONBBinary {
 				if err := w.ensureDictFramed(st, dec, i, w.view.FrameSeq == 0); err != nil {
 					return 0, err
 				}
@@ -288,9 +289,9 @@ func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols
 				return 0, err
 			}
 			switch st.op {
-			case opString, opJSON, opNumeric:
+			case pgwire.OpString, pgwire.OpJSON, pgwire.OpNumeric:
 				st.emit = csb2EmitBytesRaw
-			case opJSONBBinary:
+			case pgwire.OpJSONBBinary:
 				st.emit = csb2EmitBytesJSONBBin
 			default:
 				st.emit = csb2EmitBytesFallback
@@ -310,7 +311,7 @@ func (w *CSB2DataRowWriter) prepareColumns(dec *colwire.StreamBatchDecoder, cols
 
 func (w *CSB2DataRowWriter) emitRows(dst []byte, dec *colwire.StreamBatchDecoder, nulls [][]uint64, rowMaxBytes int) ([]byte, error) {
 	rowCount, width := w.view.RowCount, len(w.cols)
-	if rowMaxBytes >= 0 && rowMaxBytes <= maxDataRowBytes-4*width && rowCount <= math.MaxInt/(7+rowMaxBytes) {
+	if rowMaxBytes >= 0 && rowMaxBytes <= pgwire.MaxDataRowBytes-4*width && rowCount <= math.MaxInt/(7+rowMaxBytes) {
 		dst = slices.Grow(dst, rowCount*(7+rowMaxBytes))
 		if nulls == nil {
 			return w.emitRowsBoundedNoNulls(dst, rowCount, width)
@@ -320,23 +321,23 @@ func (w *CSB2DataRowWriter) emitRows(dst []byte, dec *colwire.StreamBatchDecoder
 
 	for row := range rowCount {
 		start := len(dst)
-		end := start + 5 + maxDataRowBytes - 4*width
+		end := start + 5 + pgwire.MaxDataRowBytes - 4*width
 		if cap(dst)-len(dst) < 7 {
 			dst = slices.Grow(dst, 7+width*16)
 		}
-		dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+		dst = append(dst, pgwire.MsgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
 		for ci := range width {
 			if nulls != nil && csb2IsNull(nulls[ci], row) {
 				if cap(dst)-len(dst) < 4 {
-					dst = slices.Grow(dst, encodeSlack)
+					dst = slices.Grow(dst, pgwire.EncodeSlack)
 				}
 				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
 				end += 4
 				continue
 			}
 			end += 4
-			if cap(dst)-len(dst) < encodeSlack {
-				dst = slices.Grow(dst, encodeSlack)
+			if cap(dst)-len(dst) < pgwire.EncodeSlack {
+				dst = slices.Grow(dst, pgwire.EncodeSlack)
 			}
 			var err error
 			dst, err = w.emitCell(dst, dec, &w.cols[ci], ci, row, end)
@@ -345,7 +346,7 @@ func (w *CSB2DataRowWriter) emitRows(dst []byte, dec *colwire.StreamBatchDecoder
 			}
 		}
 		if len(dst) > end {
-			return dst, rowTooLarge()
+			return dst, pgwire.RowTooLarge()
 		}
 		binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
 	}
@@ -358,14 +359,14 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 	for row := range rowCount {
 		start := len(dst)
 		dst = dst[:start+7]
-		dst[start] = msgDataRow
+		dst[start] = pgwire.MsgDataRow
 		dst[start+5] = wHi
 		dst[start+6] = wLo
 		for ci := range width {
 			st := &cols[ci]
 			switch st.emit {
 			case csb2EmitInt8Text:
-				dst = appendIntField(dst, int64(st.ints[row]))
+				dst = pgwire.AppendIntField(dst, int64(st.ints[row]))
 			case csb2EmitInt8Bin:
 				at := len(dst)
 				dst = dst[:at+12]
@@ -415,7 +416,7 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNulls(dst []byte, rowCount, width int
 	wHi, wLo := byte(width>>8), byte(width)
 	for row := range rowCount {
 		start := len(dst)
-		dst = append(dst, msgDataRow, 0, 0, 0, 0, wHi, wLo)
+		dst = append(dst, pgwire.MsgDataRow, 0, 0, 0, 0, wHi, wLo)
 		for ci := range width {
 			if csb2IsNull(nulls[ci], row) {
 				dst = binary.BigEndian.AppendUint32(dst, 0xffffffff)
@@ -435,31 +436,31 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNulls(dst []byte, rowCount, width int
 func emitCellBounded(dst []byte, st *csb2ColState, row int) ([]byte, error) {
 	switch st.emit {
 	case csb2EmitInt8Text:
-		return appendIntField(dst, int64(st.ints[row])), nil
+		return pgwire.AppendIntField(dst, int64(st.ints[row])), nil
 	case csb2EmitInt4Text:
 		v := int64(st.ints[row])
 		if v != int64(int32(v)) {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
-		return appendIntField(dst, v), nil
+		return pgwire.AppendIntField(dst, v), nil
 	case csb2EmitInt2Text:
 		v := int64(st.ints[row])
 		if v != int64(int16(v)) {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
-		return appendIntField(dst, v), nil
+		return pgwire.AppendIntField(dst, v), nil
 	case csb2EmitInt8Bin:
-		return appendFixed8(dst, st.ints[row]), nil
+		return pgwire.AppendFixed8(dst, st.ints[row]), nil
 	case csb2EmitInt4Bin:
 		v := int64(st.ints[row])
 		if v != int64(int32(v)) {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
 		return append(dst, 0, 0, 0, 4, byte(v>>24), byte(v>>16), byte(v>>8), byte(v)), nil
 	case csb2EmitInt2Bin:
 		v := int64(st.ints[row])
 		if v != int64(int16(v)) {
-			return dst, cellTypeMismatch()
+			return dst, pgwire.CellTypeMismatch()
 		}
 		return append(dst, 0, 0, 0, 2, byte(v>>8), byte(v)), nil
 	case csb2EmitIntNumericBin:
@@ -469,9 +470,9 @@ func emitCellBounded(dst []byte, st *csb2ColState, row int) ([]byte, error) {
 		if neg {
 			u = -u
 		}
-		return appendNumericField(dst, neg, u, 0), nil
+		return pgwire.AppendNumericField(dst, neg, u, 0), nil
 	case csb2EmitFloat8Bin:
-		return appendFixed8(dst, math.Float64bits(st.floats[row])), nil
+		return pgwire.AppendFixed8(dst, math.Float64bits(st.floats[row])), nil
 	case csb2EmitFloat8Text:
 		if cap(dst)-len(dst) < 28 {
 			return appendFloat8TextField(dst, st.floats[row]), nil
@@ -484,7 +485,7 @@ func emitCellBounded(dst []byte, st *csb2ColState, row int) ([]byte, error) {
 		if neg {
 			u = -u
 		}
-		return appendNumericField(dst, neg, u, int(st.decScale)), nil
+		return pgwire.AppendNumericField(dst, neg, u, int(st.decScale)), nil
 	case csb2EmitDecimalFORText:
 		if cap(dst)-len(dst) < 24 {
 			return appendScaledIntNumericText(dst, st.decVals[row], int(st.decScale), false), nil
@@ -510,7 +511,7 @@ func emitCellBounded(dst []byte, st *csb2ColState, row int) ([]byte, error) {
 	case csb2EmitTimestampUTCBin:
 		delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
 		unixMicros := st.tsBase + int64(delta)*st.tsScale
-		return appendFixed8(dst, uint64(unixMicros-csb2PGEpochUnixMicros)), nil
+		return pgwire.AppendFixed8(dst, uint64(unixMicros-csb2PGEpochUnixMicros)), nil
 	case csb2EmitTimestampUTCText:
 		delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
 		unixMicros := st.tsBase + int64(delta)*st.tsScale
@@ -546,15 +547,15 @@ func (w *CSB2DataRowWriter) emitCell(dst []byte, dec *colwire.StreamBatchDecoder
 	case csb2EmitBytesRaw:
 		raw := st.strRows[row]
 		if len(dst)+4+len(raw) > end {
-			return dst, rowTooLarge()
+			return dst, pgwire.RowTooLarge()
 		}
-		return appendField(dst, raw), nil
+		return pgwire.AppendField(dst, raw), nil
 	case csb2EmitBytesJSONBBin:
 		raw := st.strRows[row]
 		if len(dst)+5+len(raw) > end {
-			return dst, rowTooLarge()
+			return dst, pgwire.RowTooLarge()
 		}
-		return append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
+		return append(append(pgwire.AppendUint32(dst, uint32(1+len(raw))), 1), raw...), nil
 	case csb2EmitBytesFallback:
 		return appendCSB2BytesField(dst, st.strRows[row], st.op, end)
 	default:
@@ -570,7 +571,7 @@ func (w *CSB2DataRowWriter) ensureDictFramed(st *csb2ColState, dec *colwire.Stre
 	if !reset && st.dictOp == st.op && st.dictGen == gen && st.dictCount == count {
 		return nil
 	}
-	isJSONB := st.op == opJSONBBinary
+	isJSONB := st.op == pgwire.OpJSONBBinary
 	prefixLen := 4
 	if isJSONB {
 		prefixLen = 5
@@ -653,7 +654,7 @@ func (w *CSB2DataRowWriter) prepareDecimalFOR(st *csb2ColState, payload []byte, 
 	if minVal > maxVal {
 		return false
 	}
-	if st.op == opNumericBinary && (minVal <= -csb2MaxPlainDecAbs || maxVal >= csb2MaxPlainDecAbs) {
+	if st.op == pgwire.OpNumericBinary && (minVal <= -csb2MaxPlainDecAbs || maxVal >= csb2MaxPlainDecAbs) {
 		return false
 	}
 	packedLen := columnbatch.PackedByteLen(rowCount, int(width))
@@ -695,7 +696,7 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 	inner := payload[csb2CSW1HeaderBytes:bodyEnd]
 
 	// Direct zero-round-trip bypass 1: CSW1 UUID -> binary 16 B OR direct text 36 B.
-	if hdrKind == storeio.StructuralUUID && (st.op == opUUIDBinary || st.op == opString || st.op == opJSON) {
+	if hdrKind == storeio.StructuralUUID && (st.op == pgwire.OpUUIDBinary || st.op == pgwire.OpString || st.op == pgwire.OpJSON) {
 		mode, caseBits, raw, ok := parseCSW1UUIDRaw(inner, rowCount)
 		if !ok {
 			return -1, colwire.ErrStreamDictCorrupt
@@ -703,7 +704,7 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 		st.uuidMode = mode
 		st.uuidBits = caseBits
 		st.uuidData = raw
-		if st.op == opUUIDBinary {
+		if st.op == pgwire.OpUUIDBinary {
 			st.emit = csb2EmitUUIDBin
 			return 20, nil
 		}
@@ -712,7 +713,7 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 	}
 
 	// Direct zero-round-trip bypass 2: CSW1 IPv4 -> direct text via LUT.
-	if hdrKind == storeio.StructuralIP && (st.op == opString || st.op == opJSON) {
+	if hdrKind == storeio.StructuralIP && (st.op == pgwire.OpString || st.op == pgwire.OpJSON) {
 		if raw, ok := parseCSW1IPv4Raw(inner, rowCount); ok {
 			st.ipData = raw
 			st.emit = csb2EmitIPv4Text
@@ -722,7 +723,7 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 
 	// Direct zero-round-trip bypass 3: CSW1 UTC timestamp (frac <= 6).
 	if hdrKind == storeio.StructuralTimestamp &&
-		(st.op == opTimestampBinary || st.op == opTimestampTZBinary || st.op == opTimestamp || st.op == opTimestampTZ) {
+		(st.op == pgwire.OpTimestampBinary || st.op == pgwire.OpTimestampTZBinary || st.op == pgwire.OpTimestamp || st.op == pgwire.OpTimestampTZ) {
 		base, scale, width, tsData, ok := parseCSW1TimestampUTC(inner, rowCount)
 		if ok {
 			st.tsBase = base
@@ -731,10 +732,10 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 			st.tsData = tsData
 			st.timestamp.second = math.MinInt64
 			switch st.op {
-			case opTimestampBinary, opTimestampTZBinary:
+			case pgwire.OpTimestampBinary, pgwire.OpTimestampTZBinary:
 				st.emit = csb2EmitTimestampUTCBin
 				return 12, nil
-			case opTimestamp:
+			case pgwire.OpTimestamp:
 				st.emit = csb2EmitTimestampUTCText
 				return 36, nil
 			default:
@@ -757,9 +758,9 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 		return -1, colwire.ErrStreamDictCorrupt
 	}
 	switch st.op {
-	case opString, opJSON, opNumeric:
+	case pgwire.OpString, pgwire.OpJSON, pgwire.OpNumeric:
 		st.emit = csb2EmitBytesRaw
-	case opJSONBBinary:
+	case pgwire.OpJSONBBinary:
 		st.emit = csb2EmitBytesJSONBBin
 	default:
 		st.emit = csb2EmitBytesFallback

@@ -1,7 +1,8 @@
-package pgwire
+package pgwirecluster
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/pgwire"
 	"math/bits"
 	"slices"
 
@@ -62,14 +63,14 @@ func (w *CWPTDataRowWriter) nextKeepMaskRow() int {
 	return (w.keepMaskWord-1)*64 + tz
 }
 
-func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
+func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []pgwire.DirectColumn, formats []int16) error {
 	ncols := len(cols)
-	if dec.Columns() != ncols || ncols > maxResultColumns {
-		return rowWidthMismatch()
+	if dec.Columns() != ncols || ncols > pgwire.MaxResultColumns {
+		return pgwire.RowWidthMismatch()
 	}
 	w.oids = slices.Grow(w.oids[:0], ncols)[:ncols]
 	for i := range ncols {
-		w.oids[i] = cols[i].typ.oid
+		w.oids[i] = cols[i].OID
 	}
 	w.isMulti = dec.IsMultiShape()
 	w.multiDec = dec
@@ -101,7 +102,7 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 	return w.preparePlans(&w.plans, -1, dec, w.oids, formats)
 }
 
-func (w *CWPTDataRowWriter) beginCSBA(src []byte, cols []column, formats []int16) (rest []byte, rows int, err error) {
+func (w *CWPTDataRowWriter) beginCSBA(src []byte, cols []pgwire.DirectColumn, formats []int16) (rest []byte, rows int, err error) {
 	w.csbaActive = true
 	return w.csba.begin(src, cols, formats)
 }
@@ -113,7 +114,7 @@ func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, 
 	width := len(w.oids)
 	for row := from; row < to; row++ {
 		start := len(dst)
-		next := start + *largest + encodeSlack
+		next := start + *largest + pgwire.EncodeSlack
 		if next > limit && start != 0 {
 			return dst, row, nil
 		}
@@ -244,8 +245,8 @@ func (w *CWPTDataRowWriter) AppendFrame(
 	keep []uint32,
 ) ([]byte, error) {
 	ncols := dec.Columns()
-	if len(oids) != ncols || ncols > maxResultColumns {
-		return dst, rowWidthMismatch()
+	if len(oids) != ncols || ncols > pgwire.MaxResultColumns {
+		return dst, pgwire.RowWidthMismatch()
 	}
 	rows := dec.Rows()
 	if rows == 0 {
@@ -264,7 +265,7 @@ func (w *CWPTDataRowWriter) AppendFrame(
 		for _, r := range keep {
 			row := int(r)
 			if row < 0 || row >= rows {
-				return dst, newError(sqlstateInternalError, "cwpt row index out of range")
+				return dst, pgwire.NewInternalError("cwpt row index out of range")
 			}
 			var err error
 			if dst, err = w.emitRow(dst, w.plans, skip+row, true); err != nil {
@@ -349,7 +350,7 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 			}
 		}
 		if pos != len(keep) {
-			return dst, newError(sqlstateInternalError, "cwpt row index out of range")
+			return dst, pgwire.NewInternalError("cwpt row index out of range")
 		}
 		return dst, nil
 	}
