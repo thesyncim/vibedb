@@ -62,7 +62,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 
 | Magic (ASCII) | Hex (LE u32 / bytes) | Role | Endian / integrity | Status | Authoritative source |
 | --- | --- | --- | --- | --- | --- |
-| `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block | LE; optional trailing 4 B CRC32C | Live | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) |
+| `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block | LE; optional trailing 4 B CRC32C | Live | [`internal/storeio/alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) |
 | `BWV1` | `0x31565742` | MSB-first ByteSlice bank column (32 B hdr) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) |
 | `VS` | `0x5356` (2 B) | Structural string / FSST / timestamp / ALP column header | LE; enclosing container | Live | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) |
 | `VTD1` | `0x31445456` | Shared immutable `TableDict` template + FSST dict | LE; trailing 4 B CRC32C | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |

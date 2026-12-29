@@ -460,7 +460,7 @@ using a wait-free `catalogLayoutEpoch` cache check.
 
 ## 1.6 Column Compression Codecs and Frames
 
-### `ALP1` adaptive lossless float64 and exact decimal (`internal/storeio/alp_codec.go`)
+### `ALP1` adaptive lossless float64 and exact decimal ([`vibecodec/alp`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go))
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -479,7 +479,7 @@ Float64 encoding verifies bit-exactness with
 `-0.0`, NaN payloads, infinities, and subnormals are routed through the
 exception stream without precision loss.
 
-### `VS` structural string column and FSST (`internal/storeio/structural_column.go`, `structural_fsst.go`)
+### `VS` structural string column and FSST (`internal/storeio/structural_column.go`, [`vibecodec/structuralfsst`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go))
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -799,9 +799,9 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) (`TableVRS1Index`, `VRS1ColViewScratch`),
   [`vrs1_fixed_schema.go`](../../sql/driver/vrs1_fixed_schema.go) (`tryExecVRS1Query`).
 - **Column compression codecs (`internal/storeio/`):**
-  [`alp_codec.go`](../../internal/storeio/alp_codec.go) (`ALPView`, `ALPMode`),
+  [`alp_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/alp/alp_codec.go) (`ALPView`, `ALPMode`),
   [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
-  [`structural_fsst.go`](../../internal/storeio/structural_fsst.go),
+  [`structural_fsst.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.1/structuralfsst/structural_fsst.go),
   [`bwv1_byteslice.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/bwv1/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
   [`rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
 - **Modern multi-column codec suite (`internal/codec/`):**
