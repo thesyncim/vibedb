@@ -60,26 +60,26 @@ func TestOnlineIndexOrderMatchesSort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if terms > 700 && len(order.ranges) < 2 {
-			t.Fatalf("%d ranges", len(order.ranges))
+		if terms > 700 && len(order.Ranges) < 2 {
+			t.Fatalf("%d ranges", len(order.Ranges))
 		}
 		at, last := 0, ""
-		for i := range order.ranges {
-			part := &order.ranges[i]
-			for i := 0; i < len(part.items); {
-				end, key := part.termEnd(i), string(part.key(&part.items[i]))
+		for i := range order.Ranges {
+			part := &order.Ranges[i]
+			for i := 0; i < len(part.Items); {
+				end, key := part.TermEnd(i), string(part.Key(&part.Items[i]))
 				if key == last {
 					t.Fatalf("term %q is in two runs", key)
 				}
 				last = key
 				for ; i < end; i++ {
-					item := &part.items[i]
+					item := &part.Items[i]
 					var bits uint64
-					for ; at < len(rows) && rows[at].key == key && rows[at].tile == item.tile; at++ {
+					for ; at < len(rows) && rows[at].key == key && rows[at].tile == item.Tile; at++ {
 						bits |= rows[at].bit
 					}
-					if bits == 0 || bits != item.bits {
-						t.Fatalf("term %q tile %d: %x, want %x", key, item.tile, item.bits, bits)
+					if bits == 0 || bits != item.Bits {
+						t.Fatalf("term %q tile %d: %x, want %x", key, item.Tile, item.Bits, bits)
 					}
 				}
 			}
@@ -214,17 +214,17 @@ func TestOnlineIndexColumnsMatchDocuments(t *testing.T) {
 					t.Fatal(err)
 				}
 				for id, bucket := range build.buckets {
-					for walk := bucket.walk(); walk.next(); {
-						if owner, ok := build.owners.get(walk.key); !ok || owner != id {
-							t.Fatalf("term %x is in bucket %d, not %d (%v)", walk.key, id, owner, ok)
+					for walk := bucket.walk(); walk.Next(); {
+						if owner, ok := build.owners.get(walk.Key()); !ok || owner != id {
+							t.Fatalf("term %x is in bucket %d, not %d (%v)", walk.Key(), id, owner, ok)
 						}
-						build.owners.set(walk.key, id+1)
-						if owner, ok := build.owners.get(walk.key); !ok || owner != id+1 {
-							t.Fatalf("term %x did not move", walk.key)
+						build.owners.set(walk.Key(), id+1)
+						if owner, ok := build.owners.get(walk.Key()); !ok || owner != id+1 {
+							t.Fatalf("term %x did not move", walk.Key())
 						}
-						build.owners.set(walk.key, onlineUniqueNoOwner)
-						if _, ok := build.owners.get(walk.key); ok {
-							t.Fatalf("term %x was not removed", walk.key)
+						build.owners.set(walk.Key(), onlineUniqueNoOwner)
+						if _, ok := build.owners.get(walk.Key()); ok {
+							t.Fatalf("term %x was not removed", walk.Key())
 						}
 					}
 				}

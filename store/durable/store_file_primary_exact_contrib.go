@@ -285,15 +285,16 @@ func (c *Table) derivePublishedContribution(
 			contrib.masks[termID][quadrant] |= bit
 		}
 		if plan != nil && !(vrtSchema != nil && IsTypedTuple(raw)) {
-			mask, extractErr := plan.ExtractFieldsInto(raw, &ts.extractSc)
+			ex := ts.ExtractScratch()
+			mask, extractErr := plan.ExtractFieldsInto(raw, ex)
 			if extractErr == nil {
-				ts.resetForPlan(plan, mask)
+				ts.ResetForPlan(plan, mask)
 				for indexID := range indexes {
 					key, present, termErr := plan.EncodeIndexTermInto(
-						indexID, &ts.extractSc, ts,
+						indexID, ex, ts,
 					)
 					if termErr != nil {
-						return termErr
+						return mapExactTrieErr(termErr)
 					}
 					if present {
 						recordTerm(indexID, key)
@@ -302,7 +303,7 @@ func (c *Table) derivePublishedContribution(
 				return nil
 			}
 			if !errors.Is(extractErr, ErrExactPlanMalformedJSON) {
-				return extractErr
+				return mapExactTrieErr(extractErr)
 			}
 		}
 		for indexID, exact := range indexes {

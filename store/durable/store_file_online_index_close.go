@@ -179,12 +179,12 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	for i := range changes {
 		after := &changes[i].after
 		bucket := changes[i].bucket
-		for walk := after.walk(); walk.next(); {
-			if d, ok := deltas.GetPtr(walk.key); ok {
-				d.rows += walk.rows()
+		for walk := after.walk(); walk.Next(); {
+			if d, ok := deltas.GetPtr(walk.Key()); ok {
+				d.rows += walk.Rows()
 				d.holder = bucket
 			} else {
-				deltas.Put(walk.key, onlineUniqueTermDelta{rows: walk.rows(), holder: bucket})
+				deltas.Put(walk.Key(), onlineUniqueTermDelta{rows: walk.Rows(), holder: bucket})
 			}
 		}
 	}
@@ -216,8 +216,8 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	// The moved buckets' terms now name their owners, so a later delta is
 	// checked against the state this one accepted.
 	for i := range changes {
-		for walk := changes[i].before.walk(); walk.next(); {
-			tb := walk.key
+		for walk := changes[i].before.walk(); walk.Next(); {
+			tb := walk.Key()
 			if owner, ok := b.owners.get(tb); ok && owner == changes[i].bucket {
 				b.owners.set(tb, onlineUniqueNoOwner)
 			}
@@ -438,7 +438,7 @@ func (e *onlineIndexDeltaEmitter) terms(
 ) bool {
 	at := 0
 	old, fresh := change.before.walk(), change.after.walk()
-	hasOld, hasFresh := old.next(), fresh.next()
+	hasOld, hasFresh := old.Next(), fresh.Next()
 	for hasOld || hasFresh {
 		var before, after [4]uint64
 		var termBytes []byte
@@ -448,15 +448,15 @@ func (e *onlineIndexDeltaEmitter) terms(
 		} else if !hasFresh {
 			order = -1
 		} else {
-			order = bytes.Compare(old.key, fresh.key)
+			order = bytes.Compare(old.Key(), fresh.Key())
 		}
 		if order <= 0 {
-			termBytes, before = old.key, old.masks
-			hasOld = old.next()
+			termBytes, before = old.Key(), old.Masks()
+			hasOld = old.Next()
 		}
 		if order >= 0 {
-			termBytes, after = fresh.key, fresh.masks
-			hasFresh = fresh.next()
+			termBytes, after = fresh.Key(), fresh.Masks()
+			hasFresh = fresh.Next()
 		}
 		chainHash := primaryExactTermChainHash(
 			storeio.IndexTermRouteHash(e.c.storeID, termBytes), e.indexID,

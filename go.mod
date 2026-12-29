@@ -13,7 +13,7 @@ require (
 	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.6.0
 	github.com/thesyncim/vibemem v0.3.0
-	github.com/thesyncim/vibetin v0.3.0
+	github.com/thesyncim/vibetin v0.4.0
 	github.com/thesyncim/vibevec v0.2.0
 	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.51.0
