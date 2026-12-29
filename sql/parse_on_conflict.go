@@ -200,12 +200,8 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string, allow
 			)
 		}
 		if entry.documentRoot {
-			pos := path.Pos
-			if entry.qualifiedFieldPos != 0 {
-				pos = entry.qualifiedFieldPos - 1
-			}
 			return newFeatureNotSupportedError(
-				p.lx.src, pos,
+				p.lx.src, qualifiedFieldErrorPos(entry),
 				"ON CONFLICT assignment expressions cannot read the reserved whole-document value",
 			)
 		}
@@ -274,12 +270,8 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string, allow
 		}
 		column := path.Segments[1].Key
 		if column == DocumentColumn || column == "$key" {
-			pos := path.Pos
-			if entry.qualifiedFieldPos != 0 {
-				pos = entry.qualifiedFieldPos - 1
-			}
 			return newFeatureNotSupportedError(
-				p.lx.src, pos,
+				p.lx.src, qualifiedFieldErrorPos(entry),
 				"ON CONFLICT assignment expressions cannot read reserved \"$doc\" or \"$key\" values",
 			)
 		}
@@ -293,6 +285,13 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string, allow
 		}
 	}
 	return nil
+}
+
+func qualifiedFieldErrorPos(entry *pendingPath) int {
+	if entry.qualifiedFieldPos != 0 {
+		return entry.qualifiedFieldPos - 1
+	}
+	return entry.path.Pos
 }
 
 func (p *Parser) atExcludedRelation() bool {

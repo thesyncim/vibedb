@@ -77,20 +77,7 @@ func (p *Parser) parseAlterTableBody() error {
 }
 
 func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
-	p.alter.Action = op.Action
-	p.alter.Column = op.Column
-	p.alter.ForeignKey = op.ForeignKey
-	p.alter.Exclude = op.Exclude
-	p.alter.PrimaryKey = op.PrimaryKey
-	p.alter.UniqueColumns = op.UniqueColumns
-	p.alter.OldName = op.OldName
-	p.alter.NewName = op.NewName
-	p.alter.UsingExpr = op.UsingExpr
-	p.alter.UsingSQL = op.UsingSQL
-	p.alter.PartitionChild = op.PartitionChild
-	p.alter.PartitionBound = op.PartitionBound
-	p.alter.ExpireBefore = op.ExpireBefore
-	p.alter.IfNotExists = op.IfNotExists
+	p.alter.AlterTableOp = op
 	p.alter.IfExists = p.alter.TableIfExists || op.IfExists
 }
 
@@ -98,6 +85,26 @@ func (p *Parser) acceptOptionalColumn() {
 	if tokenTextEqual(p.tok, "COLUMN") {
 		p.advance()
 	}
+}
+
+func (p *Parser) parseAlterColumnPath() (ColumnDef, error) {
+	p.acceptOptionalColumn()
+	pos := p.tok.pos
+	path, err := p.parsePath(false)
+	if err != nil {
+		return ColumnDef{}, err
+	}
+	return ColumnDef{Path: path, Pos: pos}, nil
+}
+
+func (p *Parser) parseAlterPartitionName(verb string) (string, error) {
+	p.advance() // verb
+	if !tokenTextEqual(p.tok, "PARTITION") {
+		return "", p.errHere("expected PARTITION after " + verb)
+	}
+	p.advance() // PARTITION
+	child, _, err := p.parseTableName()
+	return child, err
 }
 
 func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
@@ -129,9 +136,7 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 		op.Action, op.OldName, op.NewName = AlterRenameConstraint, oldName, newName
 		return op, nil
 	}
-	p.acceptOptionalColumn()
-	colPos := p.tok.pos
-	path, err := p.parsePath(false)
+	col, err := p.parseAlterColumnPath()
 	if err != nil {
 		return op, err
 	}
@@ -143,7 +148,7 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 	if err != nil {
 		return op, err
 	}
-	op.Action, op.Column, op.NewName = AlterRenameColumn, ColumnDef{Path: path, Pos: colPos}, newCol
+	op.Action, op.Column, op.NewName = AlterRenameColumn, col, newCol
 	return op, nil
 }
 
@@ -213,13 +218,11 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 
 	case tokenTextEqual(p.tok, "ALTER"):
 		p.advance()
-		p.acceptOptionalColumn()
-		colPos := p.tok.pos
-		path, err := p.parsePath(false)
+		col, err := p.parseAlterColumnPath()
 		if err != nil {
 			return op, err
 		}
-		op.Column = ColumnDef{Path: path, Pos: colPos}
+		op.Column = col
 		switch {
 		case p.atKeyword(kwSet):
 			p.advance()
@@ -283,12 +286,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		return op, nil
 
 	case tokenTextEqual(p.tok, "ATTACH"):
-		p.advance() // ATTACH
-		if !tokenTextEqual(p.tok, "PARTITION") {
-			return op, p.errHere("expected PARTITION after ATTACH")
-		}
-		p.advance() // PARTITION
-		child, _, err := p.parseTableName()
+		child, err := p.parseAlterPartitionName("ATTACH")
 		if err != nil {
 			return op, err
 		}
@@ -296,26 +294,18 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		if err != nil {
 			return op, err
 		}
-		op.Action = AlterAttachPartition
-		op.PartitionChild = child
-		op.PartitionBound = spec
+		op.Action, op.PartitionChild, op.PartitionBound = AlterAttachPartition, child, spec
 		return op, nil
 
 	case tokenTextEqual(p.tok, "DETACH"):
-		p.advance() // DETACH
-		if !tokenTextEqual(p.tok, "PARTITION") {
-			return op, p.errHere("expected PARTITION after DETACH")
-		}
-		p.advance() // PARTITION
-		child, _, err := p.parseTableName()
+		child, err := p.parseAlterPartitionName("DETACH")
 		if err != nil {
 			return op, err
 		}
 		if tokenTextEqual(p.tok, "CONCURRENTLY") {
 			p.advance()
 		}
-		op.Action = AlterDetachPartition
-		op.PartitionChild = child
+		op.Action, op.PartitionChild = AlterDetachPartition, child
 		return op, nil
 
 	case tokenTextEqual(p.tok, "EXPIRE"):

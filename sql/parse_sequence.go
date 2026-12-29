@@ -79,14 +79,10 @@ func (p *Parser) parseDropSequence() error {
 	}
 	behavior := p.acceptDropBehavior()
 	p.dropSeq.Restrict = behavior == dropRestrict
-	if multiple || behavior == dropCascade {
-		if err := p.expectEnd(); err != nil {
-			return err
-		}
-		if multiple {
-			return p.featureNotSupportedHere("DROP SEQUENCE of multiple sequences is not supported")
-		}
-		return p.featureNotSupportedHere("DROP SEQUENCE CASCADE is not supported; remove dependencies explicitly")
+	if err := p.rejectUnsupportedDrop(multiple, behavior,
+		"DROP SEQUENCE of multiple sequences is not supported",
+		"DROP SEQUENCE CASCADE is not supported; remove dependencies explicitly"); err != nil {
+		return err
 	}
 	return p.expectEnd()
 }

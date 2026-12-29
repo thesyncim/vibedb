@@ -105,46 +105,38 @@ func (p *Parser) parseWindowOnlyCall(
 			return nil, err
 		}
 		w.Buckets, w.HasBuckets = buckets, true
-	case WindowFirstValue, WindowLastValue:
+	case WindowFirstValue, WindowLastValue, WindowNthValue, WindowLag, WindowLead:
 		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
 		if err != nil {
 			return nil, err
 		}
 		w.Argument, w.ArgumentScalar = argument, argScalar
-	case WindowNthValue:
-		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
-		if err != nil {
-			return nil, err
-		}
-		w.Argument, w.ArgumentScalar = argument, argScalar
-		if err := p.expect(tokComma, "',' between NTH_VALUE arguments"); err != nil {
-			return nil, err
-		}
-		nth, err := p.parsePositiveWindowCount("NTH_VALUE position")
-		if err != nil {
-			return nil, err
-		}
-		w.Nth, w.HasNth = nth, true
-	case WindowLag, WindowLead:
-		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
-		if err != nil {
-			return nil, err
-		}
-		w.Argument, w.ArgumentScalar = argument, argScalar
-		if p.tok.kind == tokComma {
-			p.advance()
-			offset, err := p.parseWindowCount(kind.String() + " offset")
+		switch kind {
+		case WindowNthValue:
+			if err := p.expect(tokComma, "',' between NTH_VALUE arguments"); err != nil {
+				return nil, err
+			}
+			nth, err := p.parsePositiveWindowCount("NTH_VALUE position")
 			if err != nil {
 				return nil, err
 			}
-			w.Offset, w.HasOffset = offset, true
+			w.Nth, w.HasNth = nth, true
+		case WindowLag, WindowLead:
 			if p.tok.kind == tokComma {
 				p.advance()
-				value, isNull, err := p.parseWindowDefault()
+				offset, err := p.parseWindowCount(kind.String() + " offset")
 				if err != nil {
 					return nil, err
 				}
-				w.Default, w.DefaultNull, w.HasDefault = value, isNull, true
+				w.Offset, w.HasOffset = offset, true
+				if p.tok.kind == tokComma {
+					p.advance()
+					value, isNull, err := p.parseWindowDefault()
+					if err != nil {
+						return nil, err
+					}
+					w.Default, w.DefaultNull, w.HasDefault = value, isNull, true
+				}
 			}
 		}
 	}

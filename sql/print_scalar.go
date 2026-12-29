@@ -25,14 +25,14 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 	case ScalarNull:
 		p.word("NULL")
 	case ScalarUnary:
+		op := "+"
 		switch e.Op {
 		case ScalarNegative:
-			p.word("-")
+			op = "-"
 		case ScalarBitNot:
-			p.word("~")
-		default:
-			p.word("+")
+			op = "~"
 		}
+		p.word(op)
 		p.scalar(e.Left, 4)
 	case ScalarBinary:
 		p.binary(e)
@@ -116,19 +116,15 @@ func (p *printer) group(e *ScalarExpr) {
 		p.scalar(e, 5)
 		return
 	}
-	p.word("(")
-	p.scalar(e, 1)
-	p.raw(")")
+	p.paren(func() { p.scalar(e, 1) })
 }
 
 func (p *printer) subquery(s *SelectStmt) {
-	p.word("(")
 	var spec *CorrelationSpec
 	if s != nil {
 		spec = s.Correlation
 	}
-	p.query(s, p.scope, spec)
-	p.raw(")")
+	p.paren(func() { p.query(s, p.scope, spec) })
 }
 
 func (p *printer) binary(e *ScalarExpr) {

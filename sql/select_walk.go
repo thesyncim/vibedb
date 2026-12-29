@@ -183,24 +183,12 @@ func (w *selectWalk) statement(tree *Statement) error {
 		if err := w.assignments(s.Assignments); err != nil {
 			return err
 		}
-		if err := w.query(s.Filter); err != nil {
-			return err
-		}
-		if err := w.orderBy(s.OrderBy); err != nil {
-			return err
-		}
-		if err := w.query(s.Returning); err != nil {
+		if err := w.mutation(s.Filter, s.OrderBy, s.Returning); err != nil {
 			return err
 		}
 	}
 	if s := tree.Delete; s != nil {
-		if err := w.query(s.Filter); err != nil {
-			return err
-		}
-		if err := w.orderBy(s.OrderBy); err != nil {
-			return err
-		}
-		if err := w.query(s.Returning); err != nil {
+		if err := w.mutation(s.Filter, s.OrderBy, s.Returning); err != nil {
 			return err
 		}
 	}
@@ -250,12 +238,11 @@ func (w *selectWalk) statement(tree *Statement) error {
 		}
 	}
 	if s := tree.AlterTable; s != nil {
-		if err := w.alterTable(&s.Column, s.Exclude, s.UsingExpr); err != nil {
+		if err := w.alterTable(&s.AlterTableOp); err != nil {
 			return err
 		}
 		for i := range s.Actions {
-			op := &s.Actions[i]
-			if err := w.alterTable(&op.Column, op.Exclude, op.UsingExpr); err != nil {
+			if err := w.alterTable(&s.Actions[i]); err != nil {
 				return err
 			}
 		}
@@ -283,16 +270,26 @@ func (w *selectWalk) statement(tree *Statement) error {
 	return nil
 }
 
-func (w *selectWalk) alterTable(column *ColumnDef, exclude *ExcludeConstraintDef, using *ScalarExpr) error {
-	if err := w.columnDef(column); err != nil {
+func (w *selectWalk) mutation(filter *SelectStmt, order []OrderTerm, returning *SelectStmt) error {
+	if err := w.query(filter); err != nil {
 		return err
 	}
-	if exclude != nil {
-		if err := w.predicate(exclude.Where); err != nil {
+	if err := w.orderBy(order); err != nil {
+		return err
+	}
+	return w.query(returning)
+}
+
+func (w *selectWalk) alterTable(op *AlterTableOp) error {
+	if err := w.columnDef(&op.Column); err != nil {
+		return err
+	}
+	if op.Exclude != nil {
+		if err := w.predicate(op.Exclude.Where); err != nil {
 			return err
 		}
 	}
-	return w.scalar(using)
+	return w.scalar(op.UsingExpr)
 }
 
 func (w *selectWalk) columnDef(c *ColumnDef) error {
@@ -451,22 +448,19 @@ func (w *selectWalk) orderBy(terms []OrderTerm) error {
 // SELECT list including FILTER, aggregate ORDER BY and window definitions,
 // WHERE, HAVING and the keys of WINDOW, DISTINCT ON, GROUP BY and ORDER BY.
 func EachExpr(s *SelectStmt, scalar func(*ScalarExpr) error, predicate func(*Expr) error) error {
-	list := func(exprs []*ScalarExpr) error {
-		for _, e := range exprs {
-			if e == nil {
-				continue
-			}
-			if err := scalar(e); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	one := func(e *ScalarExpr) error {
 		if e == nil {
 			return nil
 		}
 		return scalar(e)
+	}
+	list := func(exprs []*ScalarExpr) error {
+		for _, e := range exprs {
+			if err := one(e); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	condition := func(e *Expr) error {
 		if e == nil {
@@ -594,22 +588,10 @@ func (w *blockWalk) statement(tree *Statement) bool {
 				return true
 			}
 		}
-		if w.clause(s.Filter) || w.sortKeys(s.OrderBy) {
-			return true
-		}
-		if len(s.ReturningSources) != 0 {
-			w.path = inPostimage
-		}
-		return w.clause(s.Returning)
+		return w.mutationTarget(s.Filter, s.OrderBy, len(s.ReturningSources) != 0, s.Returning)
 	case tree.Delete != nil:
 		s := tree.Delete
-		if w.clause(s.Filter) || w.sortKeys(s.OrderBy) {
-			return true
-		}
-		if len(s.ReturningSources) != 0 {
-			w.path = inPostimage
-		}
-		return w.clause(s.Returning)
+		return w.mutationTarget(s.Filter, s.OrderBy, len(s.ReturningSources) != 0, s.Returning)
 	case tree.Merge != nil:
 		// MERGE binds its columns when it runs. Until then a path keeps the
 		// qualifier it was written with, and a query inside an expression does
@@ -623,6 +605,16 @@ func (w *blockWalk) statement(tree *Statement) bool {
 		return w.merge(tree.Merge)
 	}
 	return false
+}
+
+func (w *blockWalk) mutationTarget(filter *SelectStmt, order []OrderTerm, hasReturningSources bool, returning *SelectStmt) bool {
+	if w.clause(filter) || w.sortKeys(order) {
+		return true
+	}
+	if hasReturningSources {
+		w.path = inPostimage
+	}
+	return w.clause(returning)
 }
 
 func (w *blockWalk) merge(s *MergeStmt) bool {

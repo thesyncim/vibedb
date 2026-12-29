@@ -195,6 +195,21 @@ func (p *Parser) tryPGCatalogScalarFunc(head token, ctx scalarExprContext) (*Sca
 	return node, true, nil
 }
 
+func (p *Parser) finishScalarFunc(name string, pos int, args ...*ScalarExpr) (*ScalarExpr, error) {
+	if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+		return nil, err
+	}
+	node := p.newScalar(ScalarFunc, pos)
+	node.Value = Operand{Kind: OperandString, Text: name, Pos: pos}
+	if len(args) != 0 {
+		node.Whens = p.scalarState().whenRuns.allocDirty(len(args))
+		for i, arg := range args {
+			node.Whens[i] = ScalarWhen{Result: arg, Pos: arg.Pos}
+		}
+	}
+	return node, nil
+}
+
 func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*ScalarExpr, error) {
 	head := p.tok
 	p.advance()
@@ -237,60 +252,30 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		if err != nil {
 			return nil, err
 		}
-		if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
-			return nil, err
-		}
-		node := p.newScalar(ScalarFunc, head.pos)
-		node.Value = Operand{Kind: OperandString, Text: "strpos", Pos: head.pos}
-		node.Whens = state.whenRuns.allocDirty(2)
-		node.Whens[0] = ScalarWhen{Result: haystack, Pos: haystack.Pos}
-		node.Whens[1] = ScalarWhen{Result: sub, Pos: sub.Pos}
-		return node, nil
+		return p.finishScalarFunc("strpos", head.pos, haystack, sub)
 	}
 	// Support SQL-standard TRIM([BOTH|LEADING|TRAILING] [chars] FROM str).
 	if name == "trim" && p.tok.kind != tokRParen {
-		trimName := "btrim"
-		hasDir := false
+		trimName, hasDir := "btrim", false
 		if p.tok.kind == tokIdent {
 			switch {
 			case equalFoldASCII(p.tok.text, "both"):
 				trimName, hasDir = "btrim", true
-				p.advance()
 			case equalFoldASCII(p.tok.text, "leading"):
 				trimName, hasDir = "ltrim", true
-				p.advance()
 			case equalFoldASCII(p.tok.text, "trailing"):
 				trimName, hasDir = "rtrim", true
+			}
+			if hasDir {
 				p.advance()
 			}
 		}
-		if hasDir && p.acceptKeyword(kwFrom) {
+		if p.acceptKeyword(kwFrom) {
 			strExpr, err := p.parseScalarExpression(ctx)
 			if err != nil {
 				return nil, err
 			}
-			if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
-				return nil, err
-			}
-			node := p.newScalar(ScalarFunc, head.pos)
-			node.Value = Operand{Kind: OperandString, Text: trimName, Pos: head.pos}
-			node.Whens = state.whenRuns.allocDirty(1)
-			node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
-			return node, nil
-		}
-		if !hasDir && p.acceptKeyword(kwFrom) {
-			strExpr, err := p.parseScalarExpression(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
-				return nil, err
-			}
-			node := p.newScalar(ScalarFunc, head.pos)
-			node.Value = Operand{Kind: OperandString, Text: "btrim", Pos: head.pos}
-			node.Whens = state.whenRuns.allocDirty(1)
-			node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
-			return node, nil
+			return p.finishScalarFunc(trimName, head.pos, strExpr)
 		}
 		if hasDir || p.tok.kind != tokComma {
 			first, err := p.parseScalarExpression(ctx)
@@ -302,41 +287,21 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 				if err != nil {
 					return nil, err
 				}
-				if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+				return p.finishScalarFunc(trimName, head.pos, strExpr, first)
+			}
+			if hasDir {
+				return nil, p.errHere("expected FROM in TRIM expression")
+			}
+			// Ordinary trim(str) or trim(str, chars) call.
+			if p.tok.kind == tokComma {
+				p.advance()
+				second, err := p.parseScalarExpression(ctx)
+				if err != nil {
 					return nil, err
 				}
-				node := p.newScalar(ScalarFunc, head.pos)
-				node.Value = Operand{Kind: OperandString, Text: trimName, Pos: head.pos}
-				node.Whens = state.whenRuns.allocDirty(2)
-				node.Whens[0] = ScalarWhen{Result: strExpr, Pos: strExpr.Pos}
-				node.Whens[1] = ScalarWhen{Result: first, Pos: first.Pos}
-				return node, nil
+				return p.finishScalarFunc(name, head.pos, first, second)
 			}
-			if !hasDir {
-				// Ordinary trim(str) or trim(str, chars) call.
-				args := [2]*ScalarExpr{first}
-				nargs := 1
-				if p.tok.kind == tokComma {
-					p.advance()
-					second, err := p.parseScalarExpression(ctx)
-					if err != nil {
-						return nil, err
-					}
-					args[1] = second
-					nargs = 2
-				}
-				if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
-					return nil, err
-				}
-				node := p.newScalar(ScalarFunc, head.pos)
-				node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
-				node.Whens = state.whenRuns.allocDirty(nargs)
-				for i := range nargs {
-					node.Whens[i] = ScalarWhen{Result: args[i], Pos: args[i].Pos}
-				}
-				return node, nil
-			}
-			return nil, p.errHere("expected FROM in TRIM expression")
+			return p.finishScalarFunc(name, head.pos, first)
 		}
 	}
 	start := len(state.arguments)
@@ -344,12 +309,19 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		clear(state.arguments[start:])
 		state.arguments = state.arguments[:start]
 	}()
+	parseArg := func() error {
+		arg, err := p.parseScalarExpression(ctx)
+		if err != nil {
+			return err
+		}
+		state.arguments = append(state.arguments, arg)
+		return nil
+	}
 	if p.tok.kind != tokRParen {
 		for {
 			if len(state.arguments)-start == 1024 {
 				return nil, p.errHere("a scalar function accepts at most 1024 arguments")
 			}
-			// Support PostgreSQL EXTRACT(field FROM expr) syntax.
 			if name == "md5" && len(state.arguments) == start {
 				if arg, ok, err := p.tryParseMD5ByteaArg(); err != nil {
 					return nil, err
@@ -366,11 +338,9 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 					lit := p.newScalar(ScalarLiteral, fieldTok.pos)
 					lit.Value = Operand{Kind: OperandString, Text: fieldTok.text, Pos: fieldTok.pos}
 					state.arguments = append(state.arguments, lit)
-					arg, err := p.parseScalarExpression(ctx)
-					if err != nil {
+					if err := parseArg(); err != nil {
 						return nil, err
 					}
-					state.arguments = append(state.arguments, arg)
 					break
 				}
 				path, err := p.continuePath(fieldTok, ctx == scalarSelect)
@@ -380,63 +350,42 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 				arg := p.newScalar(ScalarPath, fieldTok.pos)
 				arg.Path = path
 				state.arguments = append(state.arguments, arg)
-			} else if name == "parse_ident" && len(state.arguments) == start+1 &&
-				p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "strict") {
-				peek := p.lx
-				t1 := peek.next()
-				t2 := peek.next()
-				if t1.kind == tokEq && t2.kind == tokGt {
-					p.advance() // strict
-					p.advance() // =
-					p.advance() // >
-					arg, err := p.parseScalarExpression(ctx)
-					if err != nil {
-						return nil, err
-					}
-					state.arguments = append(state.arguments, arg)
-				} else {
-					arg, err := p.parseScalarExpression(ctx)
-					if err != nil {
-						return nil, err
-					}
-					state.arguments = append(state.arguments, arg)
-				}
 			} else {
-				arg, err := p.parseScalarExpression(ctx)
-				if err != nil {
+				if name == "parse_ident" && len(state.arguments) == start+1 &&
+					p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "strict") {
+					peek := p.lx
+					if peek.next().kind == tokEq && peek.next().kind == tokGt {
+						p.advance() // strict
+						p.advance() // =
+						p.advance() // >
+					}
+				}
+				if err := parseArg(); err != nil {
 					return nil, err
 				}
-				state.arguments = append(state.arguments, arg)
 			}
 			// Support SQL-standard SUBSTRING(str FROM start [FOR length]) and
 			// SUBSTRING(str FOR length) syntax.
 			if name == "substring" && len(state.arguments) == start+1 {
-				if p.acceptKeyword(kwFrom) {
-					startExpr, err := p.parseScalarExpression(ctx)
-					if err != nil {
+				hasFrom := p.acceptKeyword(kwFrom)
+				hasFor := !hasFrom && p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR")
+				if hasFrom {
+					if err := parseArg(); err != nil {
 						return nil, err
 					}
-					state.arguments = append(state.arguments, startExpr)
-					if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR") {
-						p.advance()
-						forExpr, err := p.parseScalarExpression(ctx)
-						if err != nil {
-							return nil, err
-						}
-						state.arguments = append(state.arguments, forExpr)
-					}
-					break
-				}
-				if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR") {
-					p.advance()
+					hasFor = p.tok.kind == tokIdent && tokenTextEqual(p.tok, "FOR")
+				} else if hasFor {
 					one := p.newScalar(ScalarLiteral, p.tok.pos)
 					one.Value = Operand{Kind: OperandNumber, Text: "1", Pos: p.tok.pos}
 					state.arguments = append(state.arguments, one)
-					forExpr, err := p.parseScalarExpression(ctx)
-					if err != nil {
+				}
+				if hasFor {
+					p.advance()
+					if err := parseArg(); err != nil {
 						return nil, err
 					}
-					state.arguments = append(state.arguments, forExpr)
+				}
+				if hasFrom || hasFor {
 					break
 				}
 			}
@@ -446,20 +395,14 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 			p.advance()
 		}
 	}
-	if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
-		return nil, err
-	}
-	node := p.newScalar(ScalarFunc, head.pos)
-	node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
 	args := state.arguments[start:]
 	if name == "pg_input_is_valid" && len(args) != 2 {
+		if err := p.expect(tokRParen, "')' after function arguments"); err != nil {
+			return nil, err
+		}
 		return nil, p.errAt(head.pos, "pg_input_is_valid requires 2 arguments")
 	}
-	node.Whens = state.whenRuns.allocDirty(len(args))
-	for i, arg := range args {
-		node.Whens[i] = ScalarWhen{Result: arg, Pos: arg.Pos}
-	}
-	return node, nil
+	return p.finishScalarFunc(name, head.pos, args...)
 }
 
 // parseSQLValueFuncPrecision parses the "(n)" precision of CURRENT_TIME,
@@ -474,14 +417,7 @@ func (p *Parser) parseSQLValueFuncPrecision(name string, head token) (*ScalarExp
 	lit := p.newScalar(ScalarLiteral, p.tok.pos)
 	lit.Value = Operand{Kind: OperandNumber, Text: p.tok.text, Pos: p.tok.pos}
 	p.advance()
-	if err := p.expect(tokRParen, "')' after the precision"); err != nil {
-		return nil, err
-	}
-	node := p.newScalar(ScalarFunc, head.pos)
-	node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
-	node.Whens = p.scalarState().whenRuns.allocDirty(1)
-	node.Whens[0] = ScalarWhen{Result: lit, Pos: lit.Pos}
-	return node, nil
+	return p.finishScalarFunc(name, head.pos, lit)
 }
 
 // tryParseMD5ByteaArg accepts md5('<literal>'::bytea) and
