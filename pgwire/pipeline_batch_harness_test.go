@@ -209,14 +209,6 @@ func (s *PipelineBatchScratch) Reset() {
 	s.skipUntilSync = false
 }
 
-// SetErrorRecovery sets whether leading messages should be skipped until the
-// next Sync boundary (useful when resuming across TCP read chunks).
-func (s *PipelineBatchScratch) SetErrorRecovery(inRecovery bool) {
-	if s != nil {
-		s.skipUntilSync = inRecovery
-	}
-}
-
 // InErrorRecovery reports whether scratch is currently skipping messages until
 // the next Sync frame.
 func (s *PipelineBatchScratch) InErrorRecovery() bool {
