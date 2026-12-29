@@ -28,34 +28,10 @@ type RoleInfo struct {
 	MemberOf    []string
 }
 
-// pgRolesColumns defines the standard PostgreSQL pg_catalog.pg_roles projection
-// order used when expanding `SELECT * FROM pg_catalog.pg_roles`.
-var pgRolesColumns = []string{
-	"oid",
-	"rolname",
-	"rolsuper",
-	"rolinherit",
-	"rolcreaterole",
-	"rolcreatedb",
-	"rolcanlogin",
-	"rolreplication",
-	"rolbypassrls",
-	"rolconnlimit",
-	"rolpassword",
-	"rolvaliduntil",
-}
-
-// pgAuthMembersColumns defines the standard PostgreSQL pg_catalog.pg_auth_members
-// projection order used when expanding `SELECT * FROM pg_catalog.pg_auth_members`.
-var pgAuthMembersColumns = []string{
-	"oid",
-	"roleid",
-	"member",
-	"grantor",
-	"admin_option",
-	"inherit_option",
-	"set_option",
-}
+var (
+	pgRolesColumns       = []string{"oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin", "rolreplication", "rolbypassrls", "rolconnlimit", "rolpassword", "rolvaliduntil"}
+	pgAuthMembersColumns = []string{"oid", "roleid", "member", "grantor", "admin_option", "inherit_option", "set_option"}
+)
 
 // snapshotEmbeddedRolesLocked collects sorted RoleInfo entries from the
 // embedded database catalog. Caller must hold d.mu.RLock or d.mu.Lock.
@@ -277,34 +253,30 @@ func (snap *pgCatalogSnapshot) populateVirtualCatalogDB(depNames []string) (*sto
 	return &db, nil
 }
 
-// ExpandVirtualPGRolesStar expands `SELECT * FROM [pg_catalog.]pg_roles` and
-// `SELECT * FROM [pg_catalog.]pg_auth_members` (including `alias.*`) into the
-// canonical PostgreSQL column projection so clients receive typed SQL columns
-// instead of a single raw JSON document column.
-func singleFromRelationName(tree *sqlast.SelectStmt) (string, bool) {
+func expandVirtualPGTableStar(text string, tree *sqlast.SelectStmt, name1 string, cols1 []string, name2 string, cols2 []string) (string, bool) {
 	if tree == nil || tree.With != nil || tree.Set != nil ||
 		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
-		return "", false
-	}
-	return tree.From[0].Name, true
-}
-
-func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
-	fromName, ok := singleFromRelationName(tree)
-	if !ok {
 		return text, false
 	}
+	canon := canonicalVirtualCatalogTable(tree.From[0].Name)
 	var cols []string
-	var fold foldBuffer
-	switch fold.lower(fromName) {
-	case "pg_roles", "pg_catalog.pg_roles":
-		cols = pgRolesColumns
-	case "pg_auth_members", "pg_catalog.pg_auth_members":
-		cols = pgAuthMembersColumns
+	switch canon {
+	case name1:
+		cols = cols1
+	case name2:
+		cols = cols2
 	default:
 		return text, false
 	}
 	return expandVirtualPGStar(text, tree, cols)
+}
+
+// ExpandVirtualPGRolesStar expands `SELECT * FROM [pg_catalog.]pg_roles` and
+// `SELECT * FROM [pg_catalog.]pg_auth_members` (including `alias.*`) into the
+// canonical PostgreSQL column projection so clients receive typed SQL columns
+// instead of a single raw JSON document column.
+func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
+	return expandVirtualPGTableStar(text, tree, "pg_roles", pgRolesColumns, "pg_auth_members", pgAuthMembersColumns)
 }
 
 func expandVirtualPGStar(text string, tree *sqlast.SelectStmt, cols []string) (string, bool) {

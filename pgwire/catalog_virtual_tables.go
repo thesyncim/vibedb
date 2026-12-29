@@ -381,9 +381,9 @@ func virtualCatalogSortMode(col string) virtualCatalogSortKind {
 	}
 }
 
-// compareVirtualCatalogCell defines a strict weak ordering over virtual catalog
-// cells using column-typed comparisons so int64 columns (such as 64-bit queryid)
-// never lose precision via float64 and mixed text values never create cycles.
+// compareVirtualCatalogCellVal defines a strict weak ordering over virtual
+// catalog cells using column-typed comparisons so int64 columns (such as
+// 64-bit queryid) never lose precision via float64.
 func compareVirtualCatalogCellVal(ac, bc catalogCell, mode virtualCatalogSortKind, desc bool) bool {
 	var a, b string
 	if ac.valid {
@@ -392,25 +392,15 @@ func compareVirtualCatalogCellVal(ac, bc catalogCell, mode virtualCatalogSortKin
 	if bc.valid {
 		b = bc.val
 	}
-	return compareVirtualCatalogStrings(a, b, mode, desc)
-}
-
-func compareVirtualCatalogStrings(a, b string, mode virtualCatalogSortKind, desc bool) bool {
 	switch mode {
 	case virtualSortInt64:
 		ia, errA := strconv.ParseInt(a, 10, 64)
 		ib, errB := strconv.ParseInt(b, 10, 64)
 		if errA == nil && errB == nil {
-			if desc {
-				return ia > ib
-			}
-			return ia < ib
+			return (ia > ib) == desc && ia != ib
 		}
 		if (errA == nil) != (errB == nil) {
-			if desc {
-				return errA != nil
-			}
-			return errA == nil
+			return (errA == nil) != desc
 		}
 	case virtualSortFloat64:
 		fa, errA := strconv.ParseFloat(a, 64)
@@ -418,22 +408,13 @@ func compareVirtualCatalogStrings(a, b string, mode virtualCatalogSortKind, desc
 		okA := errA == nil && !math.IsNaN(fa) && !math.IsInf(fa, 0)
 		okB := errB == nil && !math.IsNaN(fb) && !math.IsInf(fb, 0)
 		if okA && okB {
-			if desc {
-				return fa > fb
-			}
-			return fa < fb
+			return (fa > fb) == desc && fa != fb
 		}
 		if okA != okB {
-			if desc {
-				return !okA
-			}
-			return okA
+			return okA != desc
 		}
 	}
-	if desc {
-		return a > b
-	}
-	return a < b
+	return (a > b) == desc && a != b
 }
 
 type virtualCatalogProj struct {

@@ -10,15 +10,9 @@ func (a *catalogAnswer) jdbcPublicTables(_ string) *fixedResult {
 	b := newCatalogRowBuilder(len(cols), len(a.tables))
 	for _, table := range a.tables {
 		b.addNull()
-		b.add("public")
-		b.add(table.Name)
-		b.add("TABLE")
+		b.addAll("public", table.Name, "TABLE")
 		b.addNull()
-		b.add("")
-		b.add("")
-		b.add("")
-		b.add("")
-		b.add("")
+		b.addAll("", "", "", "", "")
 	}
 	return catalogResult(cols, b.materialize())
 }

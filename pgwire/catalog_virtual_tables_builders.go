@@ -71,63 +71,53 @@ func parseSequenceCellInt64(cell query.Cell) (int64, bool) {
 	return 0, false
 }
 
-func (s *session) probeSequenceCurrval(name string) (int64, bool) {
-	if s == nil || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
-		return 0, false
-	}
+func (s *session) querySequenceCurrval(name string) (int64, bool, error) {
 	ctx := s.operationContext()
 	escaped := strings.ReplaceAll(name, "'", "''")
 	stmt, err := s.sql.Prepare(ctx, "SELECT currval('"+escaped+"')")
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	defer func() { _ = stmt.Close() }()
 	var rows BackendRows
 	if err := stmt.QueryInto(ctx, nil, &rows); err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
+		return 0, false, nil
+	}
+	val, ok := parseSequenceCellInt64(rows.Cell(0))
+	return val, ok, nil
+}
+
+func (s *session) probeSequenceCurrval(name string) (int64, bool) {
+	if s == nil || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
 		return 0, false
 	}
-	return parseSequenceCellInt64(rows.Cell(0))
+	val, ok, err := s.querySequenceCurrval(name)
+	if err != nil {
+		return 0, false
+	}
+	return val, ok
 }
 
 func (s *session) probeSequenceLastValues(meta *catalogMetadataSnapshot) []catalogSequenceMeta {
 	if meta == nil || len(meta.sequences) == 0 {
 		return nil
 	}
-	ctx := s.operationContext()
 	live := make([]catalogSequenceMeta, 0, len(meta.sequences))
 	for _, seq := range meta.sequences {
-		escaped := strings.ReplaceAll(seq.Name, "'", "''")
-		stmt, err := s.sql.Prepare(ctx, "SELECT currval('"+escaped+"')")
-		if err != nil {
-			live = append(live, seq)
-			continue
-		}
-		var rows BackendRows
-		qErr := stmt.QueryInto(ctx, nil, &rows)
-		if qErr == nil {
-			if rows.Next() {
-				if val, ok := parseSequenceCellInt64(rows.Cell(0)); ok {
-					if !seq.restarted || val != seq.preRestartLast {
-						seq.HasLast = true
-						seq.LastValue = val
-						seq.restarted = false
-						s.server.updateSequenceLastValue(seq.Name, val)
-					}
-				}
-			}
-			_ = rows.Close()
-			_ = stmt.Close()
-			live = append(live, seq)
-			continue
-		}
-		_ = stmt.Close()
+		val, ok, qErr := s.querySequenceCurrval(seq.Name)
 		if errors.Is(qErr, sqldriver.ErrSequenceNotFound) {
 			s.server.deleteCatalogSequence(seq.Name)
 			continue
+		}
+		if qErr == nil && ok && (!seq.restarted || val != seq.preRestartLast) {
+			seq.HasLast = true
+			seq.LastValue = val
+			seq.restarted = false
+			s.server.updateSequenceLastValue(seq.Name, val)
 		}
 		live = append(live, seq)
 	}
