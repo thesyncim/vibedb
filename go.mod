@@ -12,6 +12,7 @@ require (
 	github.com/thesyncim/vibekit v0.2.0
 	github.com/thesyncim/vibemem v0.1.2
 	github.com/thesyncim/vibetin v0.1.0
+	github.com/thesyncim/vibevec v0.2.0
 	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.47.0
 	google.golang.org/protobuf v1.36.11

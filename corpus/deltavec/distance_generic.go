@@ -3,7 +3,7 @@ package deltavec
 import (
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 // SIMD dispatch hooks overridden in distance_arm64.go (NEON) and

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
-	"github.com/thesyncim/vibedb/internal/hybrid"
+	"github.com/thesyncim/vibevec/hnsw"
+	"github.com/thesyncim/vibevec/hybrid"
 	"github.com/thesyncim/vibetin/tin"
 )
 

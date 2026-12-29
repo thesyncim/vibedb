@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/sparsevec"
+	"github.com/thesyncim/vibevec/sparsevec"
 	"github.com/thesyncim/vibetin/trgm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"

@@ -14,7 +14,7 @@ import (
 
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibekit/cores"
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 )

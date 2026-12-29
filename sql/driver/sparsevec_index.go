@@ -14,7 +14,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibekit/bytemap"
-	"github.com/thesyncim/vibedb/internal/sparsevec"
+	"github.com/thesyncim/vibevec/sparsevec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"

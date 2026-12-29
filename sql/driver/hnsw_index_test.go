@@ -17,7 +17,7 @@ import (
 	"time"
 
 	ext "github.com/thesyncim/vibedb-ext"
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibevec/hnsw"
 )
 
 func formatVecText(v []float32) string {

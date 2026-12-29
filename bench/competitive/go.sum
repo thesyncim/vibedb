@@ -110,6 +110,8 @@ github.com/thesyncim/vibemem v0.1.2 h1:dk2tgfMeGMV8CvmUfVaQso1U3M/7ZvtNOhjWCXW4w
 github.com/thesyncim/vibemem v0.1.2/go.mod h1:ZmMIQKWYrw1+bdvdbiXJ3CFl/47oOk0G9qyapBWVYeM=
 github.com/thesyncim/vibetin v0.1.0 h1:ApgEs2Fi2tIBRCXK0peWXkx8LW6BeSN+0PnVQrLkbc8=
 github.com/thesyncim/vibetin v0.1.0/go.mod h1:MKFmujQ6Kn0kAxmVHzSTOD880JoY2fa9ipW6yEtjvfg=
+github.com/thesyncim/vibevec v0.2.0 h1:lwTc1MShsYo9GTtg8h38iHQHBcT3nInW7984hj9zxLs=
+github.com/thesyncim/vibevec v0.2.0/go.mod h1:PAN03//0NSydwZ0+f1k7NXloVDZ5Yc1mkOavr8xHvDA=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 go.etcd.io/bbolt v1.5.0 h1:S7GAl7Fxv12yohbwFfIbQCGDWbQbtDGPET4P/bD4lxU=

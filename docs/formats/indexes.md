@@ -539,8 +539,8 @@ Not safe for concurrent mutation.
 
 ### 3.4.1 `VVR1` Flat Vamana + RaBitQ-ex Vector Graph
 
-Authoritative sources: [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go),
-[`internal/hnsw/filtered_vvr.go`](../../internal/hnsw/filtered_vvr.go).
+Authoritative sources: [`internal/hnsw/vamana_rabitq_flat.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/vamana_rabitq_flat.go),
+[`internal/hnsw/filtered_vvr.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/filtered_vvr.go).
 
 `VVR1` pairs a flat, single-layer Vamana proximity graph (default `R = 32`,
 `LBuild = 100`, DiskANN RobustPrune `alpha = 1.2`) with inline 4-bit (or
@@ -584,8 +584,8 @@ zero-padding checks, and validates every degree and active neighbor ID so
 
 ### 3.4.2 `VHNSW001` and `VHNSW002` Dense HNSW Sidecars
 
-Authoritative sources: [`internal/hnsw/persist.go`](../../internal/hnsw/persist.go),
-[`internal/hnsw/sealed_v2.go`](../../internal/hnsw/sealed_v2.go).
+Authoritative sources: [`internal/hnsw/persist.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/persist.go),
+[`internal/hnsw/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/sealed_v2.go).
 
 - **`VHNSW001` (`.vhnsw`):** 72-byte LE header + optional 1 MiB-chunked LZ4
   body (`maxLZ4ChunkSize = 4 MiB`) + 44-byte footer.
@@ -606,10 +606,10 @@ Authoritative sources: [`internal/hnsw/persist.go`](../../internal/hnsw/persist.
 
 ### 3.4.3 `RBQ1`, `RBQ2`, `IVR1`, and `IRX1` RaBitQ Quantizers
 
-Authoritative sources: [`internal/hnsw/rabitq.go`](../../internal/hnsw/rabitq.go),
-[`internal/hnsw/rabitq_ex.go`](../../internal/hnsw/rabitq_ex.go),
-[`internal/hnsw/ivf_rabitq.go`](../../internal/hnsw/ivf_rabitq.go),
-[`internal/hnsw/ivf_rabitq_ex.go`](../../internal/hnsw/ivf_rabitq_ex.go).
+Authoritative sources: [`internal/hnsw/rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq.go),
+[`internal/hnsw/rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq_ex.go),
+[`internal/hnsw/ivf_rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq.go),
+[`internal/hnsw/ivf_rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq_ex.go).
 
 All four formats use deterministic multi-block FWHT orthogonal rotation (0 B
 rotation matrix RAM) and Castagnoli CRC32C over the payload stored inside the
@@ -627,10 +627,10 @@ header:
 
 ### 3.4.4 `VCOLB001`/`VCOLB002` (ColBERT) and `VSPV0001`/`VSPV002` (Sparse Vectors)
 
-Authoritative sources: [`internal/colbert/persist.go`](../../internal/colbert/persist.go),
-[`internal/colbert/sealed_v2.go`](../../internal/colbert/sealed_v2.go),
-[`internal/sparsevec/persist.go`](../../internal/sparsevec/persist.go),
-[`internal/sparsevec/sealed_v2.go`](../../internal/sparsevec/sealed_v2.go).
+Authoritative sources: [`internal/colbert/persist.go`](https://github.com/thesyncim/vibevec/blob/main/colbert/persist.go),
+[`internal/colbert/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/colbert/sealed_v2.go),
+[`internal/sparsevec/persist.go`](https://github.com/thesyncim/vibevec/blob/main/sparsevec/persist.go),
+[`internal/sparsevec/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/sparsevec/sealed_v2.go).
 
 - **ColBERT `.vcolb` (`VCOLB001`):** 64-byte LE header (`magic[8]`, `ver=1`,
   `flags` bit `0`=asymmetric query, `dim: u32`, `quant: u8`, `pad[3]`,
@@ -966,11 +966,11 @@ are **no longer present** in the source tree at revision `fbc9715d1`:
 | `EF01` Elias-Fano sequence | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) | `EliasFano`, `BuildEliasFano`, `MarshalInto`, `UnmarshalEliasFano`, `UnmarshalInto` |
 | `TRG1` roaring trigrams | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) | `TrigramIndex`, `TrigramScratch`, `BuildTrigramIndex`, `OpenTRG1` |
 | In-memory slab ART | [`internal/index/art_swar.go`](../../internal/index/art_swar.go) | `ART`, `NewART`, `ErrARTOverflow`, `artLeafFlag` |
-| `VVR1` Vamana + RaBitQ-ex | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go), [`internal/hnsw/filtered_vvr.go`](../../internal/hnsw/filtered_vvr.go) | `VamanaRaBitQ`, `VamanaRaBitQConfig`, `OpenVamanaRaBitQZeroCopy`, `FilteredVVRScratch`, `FilteredSearchMode` |
-| `VHNSW001` / `VHNSW002` | [`internal/hnsw/persist.go`](../../internal/hnsw/persist.go), [`internal/hnsw/sealed_v2.go`](../../internal/hnsw/sealed_v2.go) | `SaveToFile`, `WriteToWithOptions`, `VHNSW002Magic`, `ErrDocIDLookupNotBuilt` |
-| `RBQ1` / `RBQ2` / `IVR1` / `IRX1` | [`internal/hnsw/rabitq.go`](../../internal/hnsw/rabitq.go), [`internal/hnsw/rabitq_ex.go`](../../internal/hnsw/rabitq_ex.go), [`internal/hnsw/ivf_rabitq.go`](../../internal/hnsw/ivf_rabitq.go), [`internal/hnsw/ivf_rabitq_ex.go`](../../internal/hnsw/ivf_rabitq_ex.go) | `RaBitQStore`, `RaBitQExStore`, `IVFRaBitQ`, `IVFRaBitQEx`, `UnmarshalIVFRaBitQEx` |
-| ColBERT `VCOLB001` / `002` | [`internal/colbert/persist.go`](../../internal/colbert/persist.go), [`internal/colbert/sealed_v2.go`](../../internal/colbert/sealed_v2.go) | `Save`, `Open`, `Verify`, `VCOLB002Magic`, `vcolbV2Meta` |
-| SparseVec `VSPV0001` / `002` | [`internal/sparsevec/persist.go`](../../internal/sparsevec/persist.go), [`internal/sparsevec/sealed_v2.go`](../../internal/sparsevec/sealed_v2.go) | `Save`, `Open`, `Verify`, `VSPV002Magic`, `vspvV2Meta`, `vspvTermEntry` |
+| `VVR1` Vamana + RaBitQ-ex | [`internal/hnsw/vamana_rabitq_flat.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/vamana_rabitq_flat.go), [`internal/hnsw/filtered_vvr.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/filtered_vvr.go) | `VamanaRaBitQ`, `VamanaRaBitQConfig`, `OpenVamanaRaBitQZeroCopy`, `FilteredVVRScratch`, `FilteredSearchMode` |
+| `VHNSW001` / `VHNSW002` | [`internal/hnsw/persist.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/persist.go), [`internal/hnsw/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/sealed_v2.go) | `SaveToFile`, `WriteToWithOptions`, `VHNSW002Magic`, `ErrDocIDLookupNotBuilt` |
+| `RBQ1` / `RBQ2` / `IVR1` / `IRX1` | [`internal/hnsw/rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq.go), [`internal/hnsw/rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/rabitq_ex.go), [`internal/hnsw/ivf_rabitq.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq.go), [`internal/hnsw/ivf_rabitq_ex.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/ivf_rabitq_ex.go) | `RaBitQStore`, `RaBitQExStore`, `IVFRaBitQ`, `IVFRaBitQEx`, `UnmarshalIVFRaBitQEx` |
+| ColBERT `VCOLB001` / `002` | [`internal/colbert/persist.go`](https://github.com/thesyncim/vibevec/blob/main/colbert/persist.go), [`internal/colbert/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/colbert/sealed_v2.go) | `Save`, `Open`, `Verify`, `VCOLB002Magic`, `vcolbV2Meta` |
+| SparseVec `VSPV0001` / `002` | [`internal/sparsevec/persist.go`](https://github.com/thesyncim/vibevec/blob/main/sparsevec/persist.go), [`internal/sparsevec/sealed_v2.go`](https://github.com/thesyncim/vibevec/blob/main/sparsevec/sealed_v2.go) | `Save`, `Open`, `Verify`, `VSPV002Magic`, `vspvV2Meta`, `vspvTermEntry` |
 | SQL driver vector persistence | [`sql/driver/hnsw_index.go`](../../sql/driver/hnsw_index.go), [`sql/driver/hnsw_persist.go`](../../sql/driver/hnsw_persist.go) | `hnswMapMagic`, `vvr1MapMagic`, `hnswFlushDirtyThreshold`, `saveVVR1MapFile`, `loadVVR1MapFile` |
 | `PGB1`, BMW, and `BP1S` | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go), [`internal/pgfts/bm25_bmw_wand.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bmw_wand.go), [`internal/pgfts/config.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/config.go), [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | `BP128Index`, `UnmarshalBP128Index`, `BP128BMWIndex`, `BMWStats`, `BP128TableIndex`, `DecodeBP128TableIndex` |
 | `tin` FTS engine & wire | [`internal/tin/sealed_stream.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream.go), [`internal/tin/sealed_stream_write.go`](https://github.com/thesyncim/vibetin/blob/main/tin/sealed_stream_write.go), [`internal/tin/segment.go`](https://github.com/thesyncim/vibetin/blob/main/tin/segment.go), [`internal/tin/snapshot_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/snapshot_wire.go), [`internal/tin/seal_wire.go`](https://github.com/thesyncim/vibetin/blob/main/tin/seal_wire.go), [`internal/tin/distributed.go`](https://github.com/thesyncim/vibetin/blob/main/tin/distributed.go) | `CompactDict`, `streamMagic`, `MarshalSegment`, `MarshalSnapshot`, `MarshalSealed`, `ShardStats` |
