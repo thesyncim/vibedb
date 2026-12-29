@@ -276,11 +276,7 @@ func (s *session) handleParse() error {
 		return err
 	}
 	ownedName := stmt.name
-	added := retained - s.statementBytes
-	s.statementBytes = retained
-	if err := s.syncConnMem(); err != nil {
-		s.statementBytes -= added
-		stmt.release()
+	if err := s.commitAdmittedStatement(stmt, retained); err != nil {
 		return err
 	}
 	if old != nil {
@@ -301,6 +297,17 @@ func (s *session) handleParse() error {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
 	}
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectParseComplete, s.w.parseComplete)
+}
+
+func (s *session) commitAdmittedStatement(stmt *prepared, retained int) error {
+	added := retained - s.statementBytes
+	s.statementBytes = retained
+	if err := s.syncConnMem(); err != nil {
+		s.statementBytes -= added
+		stmt.release()
+		return err
+	}
+	return nil
 }
 
 func (s *session) admitPreparedStatement(

@@ -355,12 +355,7 @@ func (s *scanner) parseChannelIdent() (string, error) {
 		break
 	}
 	raw := s.src[start:s.pos]
-	return foldASCIIIdentifier(raw), nil
-}
-
-// foldASCIIIdentifier folds ASCII A-Z to a-z without allocating when already lowercase.
-func foldASCIIIdentifier(s string) string {
-	return asciiLowerIfUpper(s)
+	return asciiLowerIfUpper(raw), nil
 }
 
 func parseNotifyCmd(src, kw string, allowStar, allowPayload bool, check func() error) (cmd *notifyCommand, err error) {

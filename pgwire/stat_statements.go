@@ -484,53 +484,39 @@ func (s *sqlNormSink) writeString(str string) {
 	}
 }
 
+func (s *sqlNormSink) finishID() (int64, bool) {
+	if s.trimCount == 0 {
+		return 0, false
+	}
+	if id := int64(s.trimH); id != 0 {
+		return id, true
+	}
+	return 1, true
+}
+
 // hashNormalizedSQL computes the pg_stat_statements FNV-1a queryID in a single
-// streaming pass with zero allocations regardless of SQL length. It produces
-// the exact same queryID as normalizeSQLForStats.
+// streaming pass with zero allocations regardless of SQL length.
 func hashNormalizedSQL(raw string) (int64, bool) {
 	sink := sqlNormSink{h: fnvOffset64}
 	sink.scan(raw)
-	if sink.trimCount == 0 {
-		return 0, false
-	}
-	id := int64(sink.trimH)
-	if id == 0 {
-		id = 1
-	}
-	return id, true
+	return sink.finishID()
 }
 
-// normalizeSQLForStats normalizes SQL text for pg_stat_statements fingerprinting:
-//   - strips line (-- ...) and nested block (/* ... */) comments
-//   - collapses runs of whitespace to a single ASCII space
-//   - replaces single-quoted strings, E'...' strings, dollar-quoted strings,
-//     and standalone numeric literals with "$?"
-//   - preserves double-quoted identifiers and positional parameters ($1, $2, ?)
-//   - trims leading/trailing whitespace and trailing semicolons
-//
-// It appends into dst and returns a non-zero 64-bit FNV-1a queryID.
+// normalizeSQLForStats normalizes SQL text for pg_stat_statements fingerprinting.
 func normalizeSQLForStats(dst []byte, raw string) (int64, []byte) {
 	return normalizeSQLForStatsCapped(dst, raw, 0)
 }
 
 func normalizeSQLForStatsCapped(dst []byte, raw string, maxCollect int) (int64, []byte) {
 	baseLen := len(dst)
-	sink := sqlNormSink{
-		buf:        dst,
-		collect:    true,
-		maxCollect: maxCollect,
-		h:          fnvOffset64,
-	}
+	sink := sqlNormSink{buf: dst, collect: true, maxCollect: maxCollect, h: fnvOffset64}
 	sink.scan(raw)
-	if sink.trimCount == 0 {
+	id, ok := sink.finishID()
+	if !ok {
 		return 0, sink.buf[:baseLen]
 	}
 	if maxLen := baseLen + sink.trimCount; maxLen < len(sink.buf) {
 		sink.buf = sink.buf[:maxLen]
-	}
-	id := int64(sink.trimH)
-	if id == 0 {
-		id = 1
 	}
 	return id, sink.buf
 }
@@ -567,29 +553,14 @@ func (sink *sqlNormSink) scan(raw string) {
 		// Line comment: -- ...\n
 		if c == '-' && i+1 < n && raw[i+1] == '-' {
 			emitSpace()
-			i += 2
-			for i < n && raw[i] != '\n' {
-				i++
-			}
+			i, _ = skipLineCommentCancelable(raw, i, nil)
 			continue
 		}
 
 		// Block comment (supports PostgreSQL nesting): /* ... */
 		if c == '/' && i+1 < n && raw[i+1] == '*' {
 			emitSpace()
-			i += 2
-			depth := 1
-			for i < n && depth > 0 {
-				if raw[i] == '/' && i+1 < n && raw[i+1] == '*' {
-					depth++
-					i += 2
-				} else if raw[i] == '*' && i+1 < n && raw[i+1] == '/' {
-					depth--
-					i += 2
-				} else {
-					i++
-				}
-			}
+			i, _, _ = skipBlockCommentCancelable(raw, i, nil)
 			continue
 		}
 
@@ -621,18 +592,7 @@ func (sink *sqlNormSink) scan(raw string) {
 		if c == '\'' {
 			flushSpace()
 			sink.writePlaceholder()
-			i++
-			for i < n {
-				if raw[i] == '\'' {
-					i++
-					if i < n && raw[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
+			i, _ = skipQuotedCancelable(raw, i, '\'', nil)
 			prevWasIdent = false
 			continue
 		}
@@ -641,18 +601,7 @@ func (sink *sqlNormSink) scan(raw string) {
 		if c == '"' {
 			flushSpace()
 			start := i
-			i++
-			for i < n {
-				if raw[i] == '"' {
-					i++
-					if i < n && raw[i] == '"' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
+			i, _ = skipQuotedCancelable(raw, i, '"', nil)
 			sink.writeString(raw[start:i])
 			prevWasIdent = true
 			continue
@@ -660,18 +609,10 @@ func (sink *sqlNormSink) scan(raw string) {
 
 		// Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
 		if c == '$' {
-			if endTag, ok := matchDollarQuoteTag(raw, i); ok {
-				tag := raw[i:endTag]
+			if end, ok, _ := skipDollarQuotedCancelable(raw, i, nil); ok {
 				flushSpace()
 				sink.writePlaceholder()
-				i = endTag
-				for i < n {
-					if raw[i] == '$' && i+len(tag) <= n && raw[i:i+len(tag)] == tag {
-						i += len(tag)
-						break
-					}
-					i++
-				}
+				i = end
 				prevWasIdent = false
 				continue
 			}
@@ -710,28 +651,6 @@ func (sink *sqlNormSink) scan(raw string) {
 		i++
 		prevWasIdent = false
 	}
-}
-
-func matchDollarQuoteTag(s string, pos int) (int, bool) {
-	n := len(s)
-	if pos >= n || s[pos] != '$' {
-		return 0, false
-	}
-	if pos+1 < n && s[pos+1] == '$' {
-		return pos + 2, true
-	}
-	j := pos + 1
-	if j >= n || !((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '_') {
-		return 0, false
-	}
-	j++
-	for j < n && shapeWordByte(s[j]) {
-		j++
-	}
-	if j < n && s[j] == '$' {
-		return j + 1, true
-	}
-	return 0, false
 }
 
 func skipSQLNumber(s string, i int) int {

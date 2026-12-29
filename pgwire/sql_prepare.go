@@ -753,11 +753,7 @@ func (s *session) executeSQLPrepare(cmd *sqlPrepareCommand) error {
 	}
 	ownedName := stmt.name
 	stmt.fromSQL, stmt.prepareSQL, stmt.prepareTime = true, strings.Clone(cmd.fullSQL), time.Now().UTC()
-	added := retained - s.statementBytes
-	s.statementBytes = retained
-	if err := s.syncConnMem(); err != nil {
-		s.statementBytes -= added
-		stmt.release()
+	if err := s.commitAdmittedStatement(stmt, retained); err != nil {
 		return err
 	}
 	s.statements.set(ownedName, stmt)

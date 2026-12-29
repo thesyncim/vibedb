@@ -267,21 +267,19 @@ func (s *scanner) parameterName() string {
 	return string(name)
 }
 
-// readDoubleQuoted reads a double-quoted identifier at s.pos with "" escaping.
-// It returns ok=false on cancellation or an unterminated quote.
-func (s *scanner) readDoubleQuoted() (string, bool) {
+func (s *scanner) readQuoted(quote byte) (string, bool) {
 	var stack [128]byte
 	out := stack[:0]
 	for i := s.pos + 1; i < len(s.src); i++ {
 		if s.canceledAt(i) {
 			return "", false
 		}
-		if s.src[i] != '"' {
+		if s.src[i] != quote {
 			out = append(out, s.src[i])
 			continue
 		}
-		if i+1 < len(s.src) && s.src[i+1] == '"' {
-			out = append(out, '"')
+		if i+1 < len(s.src) && s.src[i+1] == quote {
+			out = append(out, quote)
 			i++
 			continue
 		}
@@ -289,6 +287,11 @@ func (s *scanner) readDoubleQuoted() (string, bool) {
 		return string(out), true
 	}
 	return "", false
+}
+
+// readDoubleQuoted reads a double-quoted identifier at s.pos with "" escaping.
+func (s *scanner) readDoubleQuoted() (string, bool) {
+	return s.readQuoted('"')
 }
 
 // parameterNamePart reads one identifier of a parameter name at the current
@@ -425,27 +428,7 @@ func (s *scanner) quoted() (string, bool) {
 	if s.cancelErr != nil || s.pos >= len(s.src) || s.src[s.pos] != '\'' {
 		return "", false
 	}
-	var stack [128]byte
-	out := stack[:0]
-	i := s.pos + 1
-	for i < len(s.src) {
-		if s.canceledAt(i) {
-			return "", false
-		}
-		if s.src[i] != '\'' {
-			out = append(out, s.src[i])
-			i++
-			continue
-		}
-		if i+1 < len(s.src) && s.src[i+1] == '\'' {
-			out = append(out, '\'')
-			i += 2
-			continue
-		}
-		s.pos = i + 1
-		return string(out), true
-	}
-	return "", false
+	return s.readQuoted('\'')
 }
 
 // number reads an unsigned integer literal.
@@ -494,6 +477,27 @@ type statementIterator struct {
 	nextCheck int
 }
 
+func skipSQLNonCodeCancelable(src string, i int, check func() error) (int, bool, error) {
+	switch src[i] {
+	case '\'', '"':
+		end, err := skipQuotedCancelable(src, i, src[i], check)
+		return end, true, err
+	case '$':
+		return skipDollarQuotedCancelable(src, i, check)
+	case '-':
+		if i+1 < len(src) && src[i+1] == '-' {
+			end, err := skipLineCommentCancelable(src, i, check)
+			return end, true, err
+		}
+	case '/':
+		if i+1 < len(src) && src[i+1] == '*' {
+			end, _, err := skipBlockCommentCancelable(src, i, check)
+			return end, true, err
+		}
+	}
+	return i, false, nil
+}
+
 func (s *statementIterator) next() (string, bool, error) {
 	for !s.done {
 		start := s.pos
@@ -502,65 +506,28 @@ func (s *statementIterator) next() (string, bool, error) {
 			if err := cancellationAt(s.check, i, &s.nextCheck); err != nil {
 				return "", false, err
 			}
-			switch s.src[i] {
-			case '\'':
-				end, err := skipQuotedCancelable(s.src, i, '\'', s.check)
-				if err != nil {
-					return "", false, err
-				}
-				i = end
-			case '"':
-				end, err := skipQuotedCancelable(s.src, i, '"', s.check)
-				if err != nil {
-					return "", false, err
-				}
-				i = end
-			case '$':
-				end, isDollar, err := skipDollarQuotedCancelable(s.src, i, s.check)
-				if err != nil {
-					return "", false, err
-				}
-				if isDollar {
-					i = end
-				} else {
-					i++
-				}
-			case '-':
-				if i+1 < len(s.src) && s.src[i+1] == '-' {
-					end, err := skipLineCommentCancelable(s.src, i, s.check)
-					if err != nil {
-						return "", false, err
-					}
-					i = end
-				} else {
-					i++
-				}
-			case '/':
-				if i+1 < len(s.src) && s.src[i+1] == '*' {
-					end, _, err := skipBlockCommentCancelable(s.src, i, s.check)
-					if err != nil {
-						return "", false, err
-					}
-					i = end
-				} else {
-					i++
-				}
-			case ';':
-				text := s.src[start:i]
-				s.pos = i + 1
-				trimmed, err := trimSpaceCancelable(text, s.check)
-				if err != nil {
-					return "", false, err
-				}
-				if trimmed != "" {
-					s.saw = true
-					return text, true, nil
-				}
-				i = s.pos
-				start = i
-			default:
-				i++
+			if next, skipped, err := skipSQLNonCodeCancelable(s.src, i, s.check); err != nil {
+				return "", false, err
+			} else if skipped {
+				i = next
+				continue
 			}
+			if s.src[i] != ';' {
+				i++
+				continue
+			}
+			text := s.src[start:i]
+			s.pos = i + 1
+			trimmed, err := trimSpaceCancelable(text, s.check)
+			if err != nil {
+				return "", false, err
+			}
+			if trimmed != "" {
+				s.saw = true
+				return text, true, nil
+			}
+			i = s.pos
+			start = i
 		}
 		s.done = true
 		s.pos = len(s.src)
@@ -688,43 +655,17 @@ func rewriteNumberedParameters(
 		if err := cancellationAt(check, i, &nextCheck); err != nil {
 			return "", nil, 0, err
 		}
+		if next, skipped, err := skipSQLNonCodeCancelable(src, i, check); err != nil {
+			return "", nil, 0, err
+		} else if skipped {
+			i = next
+			continue
+		}
 		switch src[i] {
-		case '\'', '"':
-			end, err := skipQuotedCancelable(src, i, src[i], check)
-			if err != nil {
-				return "", nil, 0, err
-			}
-			i = end
-		case '-':
-			if i+1 < len(src) && src[i+1] == '-' {
-				end, err := skipLineCommentCancelable(src, i, check)
-				if err != nil {
-					return "", nil, 0, err
-				}
-				i = end
-				continue
-			}
-			i++
-		case '/':
-			if i+1 < len(src) && src[i+1] == '*' {
-				end, _, err := skipBlockCommentCancelable(src, i, check)
-				if err != nil {
-					return "", nil, 0, err
-				}
-				i = end
-				continue
-			}
-			i++
 		case '?':
 			sawQuestion = true
 			i++
 		case '$':
-			if end, isDollar, dqErr := skipDollarQuotedCancelable(src, i, check); dqErr != nil {
-				return "", nil, 0, dqErr
-			} else if isDollar {
-				i = end
-				continue
-			}
 			start := i
 			i++
 			var digitCheck int
