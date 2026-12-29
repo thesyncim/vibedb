@@ -5,7 +5,6 @@ package driver
 import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -103,6 +102,6 @@ func (v *replicatedSQLMutationValidator) conflictPlan(template []byte) (*replica
 }
 
 // MaterializeConflict evaluates against the participant's atomic snapshot.
-func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, program, current []byte, found bool, times *hlc.StatementTimes) ([]byte, bool, replicatedstate.MutationValidation) {
+func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, program, current []byte, found bool, times *hlc.StatementTimes) ([]byte, bool, replstore.MutationValidation) {
 	return replstore.MaterializeConflict(v.conflictHost(), v.mu.Lock, v.mu.Unlock, &v.conflict, v.schema, v.maxDocumentBytes, key, candidate, program, current, found, times)
 }

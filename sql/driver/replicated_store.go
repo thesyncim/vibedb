@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 )
 
@@ -101,8 +100,8 @@ type ReplicatedGlobalIndexRelation struct {
 	Unique        bool                          `json:"unique"`
 	KeyEncoding   ReplicatedRelationKeyEncoding `json:"key_encoding"`
 	KeyArity      uint8                         `json:"key_arity"`
-	TupleVersion  distribution.TupleVersion     `json:"tuple_version"`
-	MapperVersion distribution.MapperVersion    `json:"mapper_version"`
+	TupleVersion  replstore.TupleVersion        `json:"tuple_version"`
+	MapperVersion replstore.MapperVersion       `json:"mapper_version"`
 	BucketBits    uint8                         `json:"bucket_bits"`
 }
 
@@ -122,8 +121,8 @@ type ReplicatedShardRelationIdentity struct {
 	Unique           bool
 	KeyEncoding      ReplicatedRelationKeyEncoding
 	KeyArity         uint8
-	TupleVersion     distribution.TupleVersion
-	MapperVersion    distribution.MapperVersion
+	TupleVersion     replstore.TupleVersion
+	MapperVersion    replstore.MapperVersion
 	BucketBits       uint8
 }
 
@@ -132,9 +131,9 @@ type ReplicatedShardRelationIdentity struct {
 // point.
 func (r ReplicatedShardRelationIdentity) GlobalIndexStorageKeyPoint(
 	key []byte,
-) (distribution.KeyspacePoint, bool) {
+) (replstore.KeyspacePoint, bool) {
 	if r.Kind != ReplicatedShardRelationGlobalIndex {
-		return distribution.KeyspacePoint{}, false
+		return replstore.KeyspacePoint{}, false
 	}
 	return r.globalIndexProfile().GlobalIndexStorageKeyPoint(key)
 }
@@ -142,8 +141,8 @@ func (r ReplicatedShardRelationIdentity) GlobalIndexStorageKeyPoint(
 func validReplicatedGlobalIndexPlacement(
 	encoding ReplicatedRelationKeyEncoding,
 	arity uint8,
-	tuple distribution.TupleVersion,
-	mapper distribution.MapperVersion,
+	tuple replstore.TupleVersion,
+	mapper replstore.MapperVersion,
 	bucketBits uint8,
 ) bool {
 	return replstore.ValidGlobalIndexPlacement(replstore.KeyEncoding(encoding), arity, tuple, mapper, bucketBits)

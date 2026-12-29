@@ -9,11 +9,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -399,9 +396,9 @@ func (v *replicatedSQLMutationValidator) conflictHost() replstore.ConflictHost {
 		},
 		EncodeAssignmentScalar: encodeAssignmentScalar,
 		ValidJSONNumber:        validJSONNumber,
-		ValidatePutAt: func(key, candidate []byte, times *hlc.StatementTimes) replicatedstate.MutationValidation {
+		ValidatePutAt: func(key, candidate []byte, times *hlc.StatementTimes) replstore.MutationValidation {
 			if v == nil {
-				return replicatedstate.MutationValidationInvalid
+				return replstore.MutationValidationInvalid
 			}
 			return v.ValidatePutAt(key, candidate, times)
 		},
@@ -750,17 +747,17 @@ func (h *childStageOpenHostAdapter) RelationCollection(name string) *durable.Tab
 	}
 	return t.collection
 }
-func (h *childStageOpenHostAdapter) ValidatePublishedApplyForStage(expected replstore.StoreIdentity, stage *rangesplit.ChildStage) error {
+func (h *childStageOpenHostAdapter) ValidatePublishedApplyForStage(expected replstore.StoreIdentity, stage *replstore.ChildStage) error {
 	if apply := h.core.catalog.getReplicatedApply(); apply != nil {
 		cursor, ok := stage.Cursor()
-		if !ok || cursor.Phase() != rangesplit.ChildStageSealed ||
+		if !ok || cursor.Phase() != replstore.ChildStageSealed ||
 			!apply.matchesOptions(fromRSIdentity(expected), h.applyOptions) || h.core.getReplicatedApplyTable() == nil {
 			return ErrReplicatedChildStageProof
 		}
 	}
 	return nil
 }
-func (h *childStageOpenHostAdapter) InstallStageClaim(stage *rangesplit.ChildStage, owned distribution.KeyRange) {
+func (h *childStageOpenHostAdapter) InstallStageClaim(stage *replstore.ChildStage, owned replstore.KeyRange) {
 	t := h.core.tables.get(h.claim.base.UserTable)
 	h.claim.owner = h.d.connector
 	h.claim.database = h.core
@@ -784,11 +781,11 @@ func (h *childStageActivateHostAdapter) Errors() replstore.Errors { return repls
 func (h *childStageActivateHostAdapter) Base() replstore.StoreIdentity {
 	return toRSIdentity(h.s.base)
 }
-func (h *childStageActivateHostAdapter) Owned() distribution.KeyRange { return h.s.owned }
-func (h *childStageActivateHostAdapter) Stage() *rangesplit.ChildStage {
+func (h *childStageActivateHostAdapter) Owned() replstore.KeyRange { return h.s.owned }
+func (h *childStageActivateHostAdapter) Stage() *replstore.ChildStage {
 	return h.s.stage
 }
-func (h *childStageActivateHostAdapter) StateBinding() replicatedstate.Binding {
+func (h *childStageActivateHostAdapter) StateBinding() replstore.Binding {
 	return replicatedStateBindingAt(h.s.base, h.s.owned)
 }
 func (h *childStageActivateHostAdapter) LockAndVerifyForActivate() (bool, error) {
@@ -847,11 +844,11 @@ func (h *childStageActivateHostAdapter) SetCheckpointGroup(g *durable.Checkpoint
 	h.s.database.checkpointGroup = g
 }
 func (h *childStageActivateHostAdapter) PrepareSingleTarget(
-	certificate rangesplit.CutoverCertificate,
+	certificate replstore.CutoverCertificate,
 	staticBootstrap *pb.Snapshot,
-	system replicatedstate.TableTarget,
-	artifactOptions replicatedstate.SnapshotArtifactOptions,
-) (*replicatedstate.StagedSnapshotPreparation, []durable.NamedTable, *durable.Table, error) {
+	system replstore.TableTarget,
+	artifactOptions replstore.SnapshotArtifactOptions,
+) (*replstore.StagedSnapshotPreparation, []durable.NamedTable, *durable.Table, error) {
 	core := h.s.database
 	validator := newReplicatedSQLMutationValidator(h.s.base, h.s.table, h.identity.Placement)
 	groupMembers, err := replicatedApplyCheckpointMembers(h.s.base, core)
@@ -860,15 +857,15 @@ func (h *childStageActivateHostAdapter) PrepareSingleTarget(
 	}
 	prepared, err := h.s.stage.PrepareReplicatedChild(
 		certificate,
-		rangesplit.ChildActivationTarget{
+		replstore.ChildActivationTarget{
 			Binding: replicatedStateBindingAt(h.s.base, h.s.owned), StaticBootstrap: staticBootstrap,
 			System: system,
-			User: replicatedstate.UserTable{
+			User: replstore.UserTable{
 				Name:         h.s.base.UserTable,
 				LocalIndexes: h.s.table.replicatedApplyLocalIndexes(),
-				Target: replicatedstate.TableTarget{
+				Target: replstore.TableTarget{
 					Table:                  h.s.table.collection,
-					Validation:             replicatedstate.ValidationProfile(h.identity.ValidationProfile),
+					Validation:             replstore.ValidationProfile(h.identity.ValidationProfile),
 					ValidationDigest:       h.identity.ValidationDigest,
 					Validator:              validator,
 					ObserveMutationAttempt: h.claim.observeMutationAttempt,
@@ -885,11 +882,11 @@ func (h *childStageActivateHostAdapter) PrepareSingleTarget(
 	return prepared, groupMembers, h.s.table.collection, nil
 }
 func (h *childStageActivateHostAdapter) PrepareBundleTarget(
-	certificate rangesplit.CutoverCertificate,
+	certificate replstore.CutoverCertificate,
 	staticBootstrap *pb.Snapshot,
-	system replicatedstate.TableTarget,
-	artifactOptions replicatedstate.SnapshotArtifactOptions,
-) (*replicatedstate.StagedSnapshotPreparation, []durable.NamedTable, []replicatedstate.RelationTable, error) {
+	system replstore.TableTarget,
+	artifactOptions replstore.SnapshotArtifactOptions,
+) (*replstore.StagedSnapshotPreparation, []durable.NamedTable, []replstore.RelationTable, error) {
 	core := h.s.database
 	groupMembers, err := replicatedApplyCheckpointMembers(h.s.base, core)
 	if err != nil {
@@ -901,7 +898,7 @@ func (h *childStageActivateHostAdapter) PrepareBundleTarget(
 	}
 	prepared, err := h.s.stage.PrepareReplicatedChildBundle(
 		certificate,
-		rangesplit.ChildBundleActivationTarget{
+		replstore.ChildBundleActivationTarget{
 			Binding: replicatedStateBindingAt(h.s.base, h.s.owned), StaticBootstrap: staticBootstrap,
 			System: system, Relations: relations,
 			TxnLog: core.txnLog, MachineOptions: h.claim.servingMachineOptions(h.s.base),
@@ -913,7 +910,7 @@ func (h *childStageActivateHostAdapter) PrepareBundleTarget(
 	}
 	return prepared, groupMembers, relations, nil
 }
-func (h *childStageActivateHostAdapter) InstallActivatedClaim(machine *replicatedstate.Machine, baseDigest [32]byte) {
+func (h *childStageActivateHostAdapter) InstallActivatedClaim(machine *replstore.Machine, baseDigest [32]byte) {
 	h.claim.machine = machine
 	h.claim.activationBasePending = baseDigest
 	h.s.database.setReplicatedChildStageClaim(nil)

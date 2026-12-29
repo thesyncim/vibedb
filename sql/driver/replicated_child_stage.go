@@ -7,10 +7,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -31,8 +28,8 @@ type ReplicatedChildStage struct {
 	table    *table
 	base     ReplicatedShardStoreIdentity
 	options  ReplicatedApplyOptions
-	stage    *rangesplit.ChildStage
-	owned    distribution.KeyRange
+	stage    *replstore.ChildStage
+	owned    replstore.KeyRange
 	closed   bool
 }
 
@@ -42,18 +39,18 @@ type ReplicatedChildActivation struct {
 	Apply            *ReplicatedApply
 	ApplyIdentity    ReplicatedApplyIdentity
 	SnapshotBase     *pb.Snapshot
-	ArtifactManifest replicatedstate.SnapshotArtifactManifest
+	ArtifactManifest replstore.SnapshotArtifactManifest
 }
 
 // OpenReplicatedChildStage exclusively claims the already-bound final user
 // table for one exact child artifact.
 func (d *Database) OpenReplicatedChildStage(
 	expected ReplicatedShardStoreIdentity,
-	partitioner *rangesplit.Partitioner,
-	artifact rangesplit.ChildArtifactManifest,
+	partitioner *replstore.Partitioner,
+	artifact replstore.ChildArtifactManifest,
 	persistedCursor []byte,
 	applyOptions ReplicatedApplyOptions,
-	stageOptions rangesplit.ChildStageOptions,
+	stageOptions replstore.ChildStageOptions,
 ) (*ReplicatedChildStage, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, err
@@ -85,8 +82,8 @@ func (d *Database) OpenReplicatedChildStage(
 
 func validateReplicatedChildArtifactProfile(
 	expected ReplicatedShardStoreIdentity,
-	partitioner *rangesplit.Partitioner,
-	artifact rangesplit.ChildArtifactManifest,
+	partitioner *replstore.Partitioner,
+	artifact replstore.ChildArtifactManifest,
 	options ReplicatedApplyOptions,
 ) error {
 	return replstore.ValidateChildArtifactProfile(
@@ -107,14 +104,14 @@ func expectedTxnLogOptions(expected ReplicatedShardStoreIdentity) durable.TxnLog
 }
 
 // Cursor returns the detached current durable stage cursor.
-func (s *ReplicatedChildStage) Cursor() (rangesplit.ChildStageCursor, bool) {
+func (s *ReplicatedChildStage) Cursor() (replstore.ChildStageCursor, bool) {
 	if s == nil {
-		return rangesplit.ChildStageCursor{}, false
+		return replstore.ChildStageCursor{}, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.stage == nil {
-		return rangesplit.ChildStageCursor{}, false
+		return replstore.ChildStageCursor{}, false
 	}
 	return s.stage.Cursor()
 }
@@ -132,15 +129,15 @@ func (s *ReplicatedChildStage) ArtifactComplete() bool {
 // ReceiveArtifact streams verified child chunks directly into the final user table.
 func (s *ReplicatedChildStage) ReceiveArtifact(
 	r io.Reader,
-	persist rangesplit.ChildStageCursorPersistence,
-) (rangesplit.ChildArtifactManifest, error) {
+	persist replstore.ChildStageCursorPersistence,
+) (replstore.ChildArtifactManifest, error) {
 	if s == nil {
-		return rangesplit.ChildArtifactManifest{}, ErrReplicatedChildStageClosed
+		return replstore.ChildArtifactManifest{}, ErrReplicatedChildStageClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.stage == nil {
-		return rangesplit.ChildArtifactManifest{}, ErrReplicatedChildStageClosed
+		return replstore.ChildArtifactManifest{}, ErrReplicatedChildStageClosed
 	}
 	return s.stage.ReceiveArtifact(r, persist)
 }
@@ -148,8 +145,8 @@ func (s *ReplicatedChildStage) ReceiveArtifact(
 // ApplyTailBatch applies one verified consecutive translated batch directly to
 // the final user table and persists its caller-owned progress cursor.
 func (s *ReplicatedChildStage) ApplyTailBatch(
-	batch rangesplit.TailBatch,
-	persist rangesplit.ChildStageCursorPersistence,
+	batch replstore.TailBatch,
+	persist replstore.ChildStageCursorPersistence,
 ) error {
 	if s == nil {
 		return ErrReplicatedChildStageClosed
@@ -166,17 +163,17 @@ func (s *ReplicatedChildStage) ApplyTailBatch(
 // row against the sealed child image, and atomically transfers this exclusive
 // claim to normal ReplicatedApply.
 func (s *ReplicatedChildStage) Activate(
-	certificate rangesplit.CutoverCertificate,
+	certificate replstore.CutoverCertificate,
 	staticBootstrap *pb.Snapshot,
-	artifactOptions replicatedstate.SnapshotArtifactOptions,
+	artifactOptions replstore.SnapshotArtifactOptions,
 ) (ReplicatedChildActivation, error) {
 	return s.activate(certificate, staticBootstrap, artifactOptions, nil)
 }
 
 func (s *ReplicatedChildStage) activate(
-	certificate rangesplit.CutoverCertificate,
+	certificate replstore.CutoverCertificate,
 	staticBootstrap *pb.Snapshot,
-	artifactOptions replicatedstate.SnapshotArtifactOptions,
+	artifactOptions replstore.SnapshotArtifactOptions,
 	persist func(*database) (bool, error),
 ) (ReplicatedChildActivation, error) {
 	if s == nil {

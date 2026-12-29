@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/repldriver/replstore"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -136,9 +135,9 @@ func (d *Database) bindReplicatedShardStoreCore(
 					return ReplicatedShardStoreIdentity{}, &ShardStoreError{
 						Op: "bind " + bindLabel, Path: adapter.core.path,
 						Expected: ShardStoreBinding{
-							Distribution:         distribution.DistributionName(binding.Distribution),
-							Shard:                distribution.ShardID(binding.Shard),
-							AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration),
+							Distribution:         replstore.DistributionName(binding.Distribution),
+							Shard:                replstore.ShardID(binding.Shard),
+							AllocationGeneration: replstore.ShardAllocationGeneration(binding.AllocationGeneration),
 						},
 						Actual: *local, Err: ErrReplicatedShardStoreIdentityMismatch,
 					}
