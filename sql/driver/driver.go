@@ -760,8 +760,7 @@ func (c *conn) Close() error {
 	c.releaseSessionGraphs()
 	c.exec.Release()
 	c.releaseJoinIndexSource()
-	snapshotErr := c.joinSnapshot.Close()
-	snapshotErr = errors.Join(snapshotErr, c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
+	snapshotErr := c.closeSnapshots()
 	owner := c.owner
 	err := snapshotErr
 	if owner != nil {
@@ -778,28 +777,9 @@ func (c *conn) Close() error {
 	c.exec = query.Exec{}
 	c.args = nil
 	c.runtimeArgs = nil
-	c.pointDocs = store.Segment{}
-	c.pointRaw = nil
-	c.pointKeyRaw = nil
-	c.pointKeyEnds = nil
-	c.pointKeys = nil
-	c.matchKeys = nil
-	c.insertSeeds = nil
 	c.fileInsert, c.fileChange, c.fileUpsert, c.memoryInsert, c.memoryChange = nil, nil, nil, nil, nil
-	c.insertKeyRaw = nil
 	c.triggerScratch = nil
-	c.insertSeen = nil
-	c.insertTape = nil
-	c.joinCatalog = nil
-	c.joinSnapshot = durable.DatabaseSnapshot{}
-	c.insertSnapshot = durable.Snapshot{}
-	c.querySnap = durable.Snapshot{}
-	c.querySnapInUse = false
-	c.columnarSnap = durable.Snapshot{}
-	c.colKeys = nil
-	c.colDocs = nil
-	c.rowset = rows{closed: true}
-	c.tx = nil
+	c.clearTransientState()
 	if c.memory != nil {
 		if c.temps.inTx {
 			c.temps.rollbackTx()
@@ -840,6 +820,33 @@ func (c *conn) requireDirectWriteAllowed() error {
 		return ErrDirectWriteFenced
 	}
 	return nil
+}
+
+func (c *conn) closeSnapshots() error {
+	return errors.Join(c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
+}
+
+func (c *conn) clearTransientState() {
+	c.pointDocs = store.Segment{}
+	c.pointRaw = nil
+	c.pointKeyRaw = nil
+	c.pointKeyEnds = nil
+	c.pointKeys = nil
+	c.matchKeys = nil
+	c.insertSeeds = nil
+	c.insertKeyRaw = nil
+	c.insertSeen = nil
+	c.insertTape = nil
+	c.joinCatalog = nil
+	c.joinSnapshot = durable.DatabaseSnapshot{}
+	c.insertSnapshot = durable.Snapshot{}
+	c.querySnap = durable.Snapshot{}
+	c.querySnapInUse = false
+	c.columnarSnap = durable.Snapshot{}
+	c.colKeys = nil
+	c.colDocs = nil
+	c.rowset = rows{closed: true}
+	c.tx = nil
 }
 
 func (c *conn) resetArgs(n int) []any {

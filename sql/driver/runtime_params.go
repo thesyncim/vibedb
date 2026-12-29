@@ -130,22 +130,9 @@ func statementParamKindsInto(kinds []ParamKind, statement *sqlast.Statement) []P
 	for i := range kinds {
 		kinds[i] = ParamScalar
 	}
-	switch statement.Kind {
-	case sqlast.KindInsert:
-		if statement.Insert.Source != nil {
-			markInsertSourceDocumentParams(kinds, statement.Insert.Source)
-		} else if len(statement.Insert.Columns) == 0 {
-			for i := range statement.Insert.Rows {
-				if len(statement.Insert.Rows[i].Values) != 0 {
-					markDocumentParam(kinds, statement.Insert.Rows[i].Values[0])
-				}
-			}
-		}
-	case sqlast.KindUpdate:
-		if len(statement.Update.Assignments) == 0 {
-			markDocumentParam(kinds, statement.Update.Doc)
-		}
-	}
+	visitDocumentParams(statement, func(op sqlast.Operand) {
+		markDocumentParam(kinds, op)
+	})
 	return kinds
 }
 
@@ -157,7 +144,7 @@ func statementDocumentParamPositions(
 		return nil
 	}
 	var positions []int
-	record := func(operand sqlast.Operand) {
+	visitDocumentParams(statement, func(operand sqlast.Operand) {
 		if operand.Kind != sqlast.OperandParam || operand.Ordinal < 0 ||
 			operand.Ordinal >= len(kinds) || kinds[operand.Ordinal] != ParamDocument {
 			return
@@ -166,34 +153,37 @@ func statementDocumentParamPositions(
 			positions = make([]int, len(kinds))
 		}
 		positions[operand.Ordinal] = operand.Pos + 1
-	}
+	})
+	return positions
+}
+
+// visitDocumentParams visits only VALUES leaves that directly feed a
+// one-column INSERT query result, whole-row INSERT values, or whole-row UPDATE
+// docs. VALUES is scalar everywhere else.
+func visitDocumentParams(statement *sqlast.Statement, visit func(sqlast.Operand)) {
 	switch statement.Kind {
 	case sqlast.KindInsert:
 		if statement.Insert.Source != nil {
-			if statement.Insert.Source.Set != nil {
-				recordInsertSourceDocumentPositions(
-					statement.Insert.Source.Set.Root, record,
-				)
+			if statement.Insert.Source.Set != nil &&
+				statement.Insert.Source.Set.Root != nil &&
+				statement.Insert.Source.Set.Root.Columns == 1 {
+				visitInsertSourceDocumentParams(statement.Insert.Source.Set.Root, visit)
 			}
 		} else if len(statement.Insert.Columns) == 0 {
 			for i := range statement.Insert.Rows {
 				if len(statement.Insert.Rows[i].Values) != 0 {
-					record(statement.Insert.Rows[i].Values[0])
+					visit(statement.Insert.Rows[i].Values[0])
 				}
 			}
 		}
 	case sqlast.KindUpdate:
 		if len(statement.Update.Assignments) == 0 {
-			record(statement.Update.Doc)
+			visit(statement.Update.Doc)
 		}
 	}
-	return positions
 }
 
-func recordInsertSourceDocumentPositions(
-	expression *sqlast.SetExpr,
-	record func(sqlast.Operand),
-) {
+func visitInsertSourceDocumentParams(expression *sqlast.SetExpr, visit func(sqlast.Operand)) {
 	if expression == nil {
 		return
 	}
@@ -205,14 +195,14 @@ func recordInsertSourceDocumentPositions(
 		for row := range expression.Values.Rows {
 			values := expression.Values.Rows[row].Values
 			if len(values) == 1 && !values[0].Null {
-				record(values[0].Operand)
+				visit(values[0].Operand)
 			}
 		}
 	case sqlast.SetBinaryExpr:
-		recordInsertSourceDocumentPositions(expression.Left, record)
-		recordInsertSourceDocumentPositions(expression.Right, record)
+		visitInsertSourceDocumentParams(expression.Left, visit)
+		visitInsertSourceDocumentParams(expression.Right, visit)
 	case sqlast.SetGroupExpr:
-		recordInsertSourceDocumentPositions(expression.Child, record)
+		visitInsertSourceDocumentParams(expression.Child, visit)
 	}
 }
 
@@ -230,43 +220,6 @@ func (s *stmt) applyInsertSourceDocumentParams() {
 			s.paramPositions = make([]int, len(s.paramKinds))
 		}
 		s.paramPositions[ordinal] = position + 1
-	}
-}
-
-// markInsertSourceDocumentParams marks only VALUES leaves that directly feed
-// the one-column INSERT query result. VALUES is scalar everywhere else: a
-// standalone VALUES statement, a SELECT predicate, and a set tail retain
-// ordinary SQL parameter inference. Binary and grouped set nodes preserve the
-// one-column ordinal contract, so all of their VALUES leaves are document
-// producers while SELECT-leaf predicate parameters remain scalar.
-func markInsertSourceDocumentParams(kinds []ParamKind, source *sqlast.SelectStmt) {
-	if source == nil || source.Set == nil || source.Set.Root == nil ||
-		source.Set.Root.Columns != 1 {
-		return
-	}
-	markInsertSourceSetDocumentParams(kinds, source.Set.Root)
-}
-
-func markInsertSourceSetDocumentParams(kinds []ParamKind, expression *sqlast.SetExpr) {
-	if expression == nil {
-		return
-	}
-	switch expression.Kind {
-	case sqlast.SetValuesExpr:
-		if expression.Columns != 1 || expression.Values == nil {
-			return
-		}
-		for row := range expression.Values.Rows {
-			values := expression.Values.Rows[row].Values
-			if len(values) == 1 && !values[0].Null {
-				markDocumentParam(kinds, values[0].Operand)
-			}
-		}
-	case sqlast.SetBinaryExpr:
-		markInsertSourceSetDocumentParams(kinds, expression.Left)
-		markInsertSourceSetDocumentParams(kinds, expression.Right)
-	case sqlast.SetGroupExpr:
-		markInsertSourceSetDocumentParams(kinds, expression.Child)
 	}
 }
 
@@ -306,12 +259,7 @@ func (c *conn) runtimeValuesOrdered(kinds []ParamKind, order []int, expectedInpu
 }
 
 func (c *conn) runtimeValues(kinds []ParamKind, values []any) ([]any, error) {
-	if cap(c.args) < len(values) {
-		c.args = make([]any, len(values))
-	} else if len(c.args) > len(values) {
-		clear(c.args[len(values):])
-	}
-	c.args = c.args[:len(values)]
+	c.resetArgs(len(values))
 	clear(c.args)
 
 	total := 0
@@ -454,14 +402,6 @@ func normalizeRuntimeValue(argument any) (any, error) {
 
 func runtimeArgumentBytes(value any) int {
 	switch value := value.(type) {
-	case string:
-		return len(value)
-	case []byte:
-		return len(value)
-	case query.Number:
-		return len(value)
-	case vibejson.RawValue:
-		return len(value.Bytes())
 	case *string:
 		if value == nil {
 			return 4
@@ -477,9 +417,7 @@ func runtimeArgumentBytes(value any) int {
 			return 4
 		}
 		return len(*value)
-	case nil:
-		return 4
 	default:
-		return 8
+		return sqlArgumentBytes(value)
 	}
 }

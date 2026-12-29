@@ -12,13 +12,16 @@ import (
 	"github.com/thesyncim/vibeexpr/jsonb"
 )
 
+func isJSONSQLType(st string) bool {
+	return st == "JSON" || st == "JSONB"
+}
+
 func (meta *tableMeta) hasJSONColumns() bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}
 	for i := range meta.Schema.Fields {
-		st := meta.Schema.Fields[i].SQLType
-		if st == "JSON" || st == "JSONB" {
+		if isJSONSQLType(meta.Schema.Fields[i].SQLType) {
 			return true
 		}
 	}
@@ -28,7 +31,7 @@ func (meta *tableMeta) hasJSONColumns() bool {
 func (meta *tableMeta) hasGeneratedJSONColumns() bool {
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
-		if f.GeneratedExpr != "" && (f.SQLType == "JSON" || f.SQLType == "JSONB") {
+		if f.GeneratedExpr != "" && isJSONSQLType(f.SQLType) {
 			return true
 		}
 	}
@@ -43,8 +46,7 @@ func (meta *tableMeta) isJSONColumn(colName string) bool {
 	ptr := appendUpdateColumnPointer(scratch[:0], colName)
 	for i := range meta.Schema.Fields {
 		if meta.Schema.Fields[i].Path == string(ptr) {
-			st := meta.Schema.Fields[i].SQLType
-			return st == "JSON" || st == "JSONB"
+			return isJSONSQLType(meta.Schema.Fields[i].SQLType)
 		}
 	}
 	return false
@@ -72,7 +74,7 @@ func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) (
 	jsonKeys := jsonKeysBuf[:0]
 	for i := range meta.Schema.Fields {
 		f := meta.Schema.Fields[i]
-		if f.SQLType != "JSON" && f.SQLType != "JSONB" {
+		if !isJSONSQLType(f.SQLType) {
 			continue
 		}
 		key, ok := unescapeTopLevelPointerKey(f.Path)

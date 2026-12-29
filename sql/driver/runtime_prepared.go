@@ -195,6 +195,20 @@ func (p *Prepared) ParamType(index int) ParamType {
 	return types[index]
 }
 
+func paramPositionAt(p *Prepared, index int, base, input []int) int {
+	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
+		return -1
+	}
+	positions := base
+	if len(p.statement.paramOrder) > 0 {
+		positions = input
+	}
+	if index >= len(positions) || positions[index] == 0 {
+		return -1
+	}
+	return positions[index] - 1
+}
+
 // ParamTypePosition reports the zero-based authored byte offset at which a
 // placeholder acquired its analyzed SQL type. It returns -1 when the type was
 // not inferred from a positioned SQL context or the index is out of range.
@@ -202,17 +216,10 @@ func (p *Prepared) ParamTypePosition(index int) int {
 	if p != nil && p.backend != nil {
 		return p.backend.ParamTypePosition(index)
 	}
-	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
+	if p == nil || p.statement == nil {
 		return -1
 	}
-	positions := p.statement.paramTypePositions
-	if len(p.statement.paramOrder) > 0 {
-		positions = p.statement.inputParamTypePositions
-	}
-	if index >= len(positions) || positions[index] == 0 {
-		return -1
-	}
-	return positions[index] - 1
+	return paramPositionAt(p, index, p.statement.paramTypePositions, p.statement.inputParamTypePositions)
 }
 
 // ParamTypeTargetDefault reports whether ParamType was chosen only by
@@ -241,17 +248,18 @@ func (p *Prepared) ParamPosition(index int) int {
 	if p != nil && p.backend != nil {
 		return p.backend.ParamPosition(index)
 	}
-	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
+	if p == nil || p.statement == nil {
 		return -1
 	}
-	positions := p.statement.paramPositions
-	if len(p.statement.paramOrder) > 0 {
-		positions = p.statement.inputParamPositions
+	return paramPositionAt(p, index, p.statement.paramPositions, p.statement.inputParamPositions)
+}
+
+func (p *Prepared) outputStatement() *stmt {
+	s := p.statement
+	if sp := s.sqlPrepare; sp != nil && sp.returnsRows() {
+		return sp.target
 	}
-	if index >= len(positions) || positions[index] == 0 {
-		return -1
-	}
-	return positions[index] - 1
+	return s
 }
 
 // Columns returns immutable borrowed output names for a SELECT. It returns nil
@@ -263,38 +271,24 @@ func (p *Prepared) Columns() []string {
 	if p == nil || p.statement == nil {
 		return nil
 	}
-	if p.statement.explain {
-		return []string{"QUERY PLAN"}
-	}
-	if p.statement.mutationCTE {
-		return p.statement.mutCTECols
-	}
 	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose && !cmd.IsMove {
 		cols, _ := cmd.Columns(&p.statement.conn.portals)
 		return cols
 	}
-	if sp := p.statement.sqlPrepare; sp != nil && sp.returnsRows() {
-		t := sp.target
-		if t.explain {
-			return []string{"QUERY PLAN"}
-		}
-		if t.mutationCTE {
-			return t.mutCTECols
-		}
-		if proc := t.outputProcedure(); proc != nil {
-			return proc.OutputColumns()
-		}
-		if t.query != nil {
-			return t.query.Columns()
-		}
+	t := p.outputStatement()
+	if t.explain {
+		return []string{"QUERY PLAN"}
 	}
-	if proc := p.statement.outputProcedure(); proc != nil {
+	if t.mutationCTE {
+		return t.mutCTECols
+	}
+	if proc := t.outputProcedure(); proc != nil {
 		return proc.OutputColumns()
 	}
-	if p.statement.query == nil {
+	if t.query == nil {
 		return nil
 	}
-	return p.statement.query.Columns()
+	return t.query.Columns()
 }
 
 // AppendSchema appends the typed SELECT output schema to dst.
@@ -305,49 +299,28 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	if p == nil || p.statement == nil {
 		return dst
 	}
-	if p.statement.explain {
+	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose && !cmd.IsMove {
+		return append(dst, cmd.Schema(&p.statement.conn.portals)...)
+	}
+	t := p.outputStatement()
+	if t.explain {
 		return append(dst, query.OutputColumn{
 			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString, Representation: query.OutputSQLText,
 		})
 	}
-	if p.statement.mutationCTE {
-		return append(dst, p.statement.mutCTESchema...)
+	if t.mutationCTE {
+		return append(dst, t.mutCTESchema...)
 	}
-	if proc := p.statement.outputProcedure(); proc != nil {
+	if proc := t.outputProcedure(); proc != nil {
 		return proc.AppendOutputSchema(dst)
 	}
-	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose && !cmd.IsMove {
-		return append(dst, cmd.Schema(&p.statement.conn.portals)...)
-	}
-	if sp := p.statement.sqlPrepare; sp != nil && sp.returnsRows() {
-		t := sp.target
-		if t.explain {
-			return append(dst, query.OutputColumn{
-				Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString, Representation: query.OutputSQLText,
-			})
-		}
-		if t.mutationCTE {
-			return append(dst, t.mutCTESchema...)
-		}
-		if proc := t.outputProcedure(); proc != nil {
-			return proc.AppendOutputSchema(dst)
-		}
-		if t.query != nil {
-			start := len(dst)
-			dst = t.query.AppendSchema(dst)
-			if t.virtualCatalog {
-				t.applyVirtualCatalogOutputSchema(dst[start:])
-			}
-			return dst
-		}
-	}
-	if p.statement.query == nil {
+	if t.query == nil {
 		return dst
 	}
 	start := len(dst)
-	dst = p.statement.query.AppendSchema(dst)
-	if p.statement.virtualCatalog {
-		p.statement.applyVirtualCatalogOutputSchema(dst[start:])
+	dst = t.query.AppendSchema(dst)
+	if t.virtualCatalog {
+		t.applyVirtualCatalogOutputSchema(dst[start:])
 	}
 	return dst
 }

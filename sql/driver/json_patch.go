@@ -405,15 +405,10 @@ func patchJSONObjectInto(
 		valLen := len(value.Bytes())
 		baseBytes += int64(len(key.Bytes()) + 1 + valLen)
 		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode object key: %w", textErr)
-			}
-			keyBytes = keyText
+		var textErr error
+		keyBytes, keyText, textErr = decodeJSONObjectKey(key, keyText)
+		if textErr != nil {
+			return nil, fmt.Errorf("vibedb: decode object key: %w", textErr)
 		}
 		if hashSlots == nil {
 			for i := range patches {
