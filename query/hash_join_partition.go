@@ -266,6 +266,7 @@ func (h *hashJoin) checkKeyDomains() error {
 				continue
 			}
 			if err := validateRelationJoinKeyDomains(
+				stage.keySemAt(i),
 				stage.keyPositions[i], stage.keyReversed[i], h.kinds[0][i], scalar{kind: kind}, true,
 			); err != nil {
 				return h.plan.translateSQLPathComparisonError(err)

@@ -479,7 +479,7 @@ func (p *plan) tryRunLateMatGroupBy(
 	stats ExecStats,
 	fastIntOK bool,
 ) (Result, ExecStats, bool, error) {
-	if disableLateMatForBench.Load() || p == nil || skipFilter != nil || !p.grouped || len(p.groupCols) != 1 ||
+	if disableLateMatForBench.Load() || p == nil || skipFilter != nil || !p.grouped || len(p.groupOrders) != 0 || len(p.groupCols) != 1 ||
 		(p.hasLimit && p.limit == 0) || len(p.columns) > storeio.MaxLateMatGroupAggs+1 {
 		return Result{}, ExecStats{}, false, nil
 	}

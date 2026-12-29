@@ -77,6 +77,7 @@ type joinBinding struct {
 	// this byte records only live domains observed on the build side.
 	mode          joinBindMode
 	sqlInnerKinds uint8
+	sem           semanticOrder
 	// Pack both scan flags into the remaining padding before lits.
 	filtering, overflowed bool
 
@@ -175,6 +176,8 @@ func (b *joinBinding) reset() {
 	b.keys = b.keys[:0]
 	b.mode = joinBindNone
 	b.sqlInnerKinds = 0
+	b.sem = semanticDefault
+	b.build.sem = semanticDefault
 	b.snapshot = store.Snapshot{}
 	b.plan = nil
 	b.candidates = 0
@@ -246,6 +249,8 @@ func (p *plan) bindJoinsWith(
 		}
 		j := &p.joins[i]
 		b := &w.joins[j.slot]
+		b.sem = j.sem
+		b.build.sem = j.sem
 		if err := bindOne(j, b, limit); err != nil {
 			return err
 		}
@@ -282,6 +287,8 @@ func (j *planJoin) finishBindCollect(
 		b.bloom.disable()
 	}
 	b.plan = j.inner
+	b.sem = j.sem
+	b.build.sem = j.sem
 	j.installStrategy(b, overflowed, stats)
 	j.recordSQLInnerKinds(b)
 	return b.scan.cancel.err()
@@ -315,6 +322,8 @@ func (j *planJoin) bind(
 	matches []tin.Query,
 ) error {
 	b.reset()
+	b.sem = j.sem
+	b.build.sem = j.sem
 	b.scan.cancel = cancel
 	// Slots are statement-global, so the clause's inner scan aliases the
 	// outer binding: bindMatches already parsed its ==> nodes against this
@@ -436,8 +445,13 @@ func (j *planJoin) installStrategy(b *joinBinding, overflowed bool, stats *ExecS
 	// invite a future reader to wire it into a path where a false positive has
 	// no exact probe behind it to correct it.
 	b.bloom.disable()
-	slices.SortFunc(b.lits, compareScalar)
-	b.lits = slices.CompactFunc(b.lits, func(a, c scalar) bool { return compareScalar(a, c) == 0 })
+	if b.sem != semanticDefault {
+		slices.SortFunc(b.lits, func(a, c scalar) int { return compareSemantic(b.sem, a, c) })
+		b.lits = slices.CompactFunc(b.lits, func(a, c scalar) bool { return compareSemantic(b.sem, a, c) == 0 })
+	} else {
+		slices.SortFunc(b.lits, compareScalar)
+		b.lits = slices.CompactFunc(b.lits, func(a, c scalar) bool { return compareScalar(a, c) == 0 })
+	}
 	b.mode = joinBindSet
 	if stats != nil {
 		stats.JoinMemberships++

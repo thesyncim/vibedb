@@ -45,8 +45,8 @@ func (j *joinTargets) end() {
 // read keeps what the statement needs of cursor, which the first write may
 // overwrite. width is the statement's JoinKey, and once says that no row
 // matches twice. update is nil for DELETE.
-func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, width int, once bool, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
-	return j.readWithKey(ctx, cursor, once, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, width int, once bool, update *sqlast.UpdateStmt, returningSources []sqlast.PathExpr, maxKeyBytes, maxDocumentBytes int) error {
+	return j.readWithKey(ctx, cursor, once, update, returningSources, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
 		if width == 0 {
 			return table.joinedTargetKey(cur, 0, maxKeyBytes)
 		}
@@ -63,8 +63,8 @@ func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *tab
 	})
 }
 
-func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *tempTable, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
-	return j.readWithKey(ctx, cursor, false, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *tempTable, update *sqlast.UpdateStmt, returningSources []sqlast.PathExpr, maxKeyBytes, maxDocumentBytes int) error {
+	return j.readWithKey(ctx, cursor, false, update, returningSources, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
 		if tbl.syntheticPK {
 			key, ok := extractTempRowID(cur.Cell(0).Payload())
 			if !ok {
@@ -79,7 +79,7 @@ func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *t
 	})
 }
 
-func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, once bool, update *sqlast.UpdateStmt, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
+func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, once bool, update *sqlast.UpdateStmt, returningSources []sqlast.PathExpr, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
 	if !once {
 		if j.seen == nil {
 			j.seen = bytemap.NewSet(0)
@@ -112,6 +112,7 @@ func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, onc
 		}
 		j.keys = append(j.keys, key)
 		if update == nil {
+			j.source.capture(cursor, 1, returningSources)
 			continue
 		}
 		for i := range j.width {
@@ -128,7 +129,7 @@ func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, onc
 			}
 			j.ends = append(j.ends, len(j.arena))
 		}
-		j.source.capture(cursor, update)
+		j.source.capture(cursor, 1+j.width, returningSources)
 	}
 	if sorted {
 		return nil

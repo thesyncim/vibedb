@@ -285,9 +285,15 @@ func (s *setExpressionParser) parseTail(first *SelectStmt) (*SetTail, error) {
 				return nil, s.errHere("LIMIT/FETCH is given twice")
 			}
 			seenLimit = true
-			operand, err := s.owner.parseFetch(&s.tok, s.advance, s.parseRowCount)
+			operand, withTies, err := s.owner.parseFetch(&s.tok, s.advance, s.parseRowCount)
 			if err != nil {
 				return nil, err
+			}
+			if withTies {
+				if len(tail.OrderBy) == 0 {
+					return nil, s.owner.errAt(operand.Pos, "FETCH ... WITH TIES requires an ORDER BY clause")
+				}
+				tail.FetchWithTies = true
 			}
 			tail.Limit = operand
 		default:

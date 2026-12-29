@@ -50,8 +50,21 @@ func compareSQLPathScalars(
 	op Op,
 	right scalar,
 ) (tri, error) {
+	return compareSQLPathScalarsSemantic(semanticDefault, pos, left, op, right)
+}
+
+func compareSQLPathScalarsSemantic(
+	sem semanticOrder,
+	pos int,
+	left scalar,
+	op Op,
+	right scalar,
+) (tri, error) {
 	if left.kind == kindNull || right.kind == kindNull {
 		return triUnknown, nil
+	}
+	if sem == semanticJSONB {
+		return boolTri(acceptSign(compareJSONBScalars(left, right), op)), nil
 	}
 	if left.kind != right.kind || left.kind == kindContainer {
 		return triFalse, &sqlPathComparisonError{
@@ -59,7 +72,7 @@ func compareSQLPathScalars(
 			operator: sqlast.CmpOp(op).String(), right: sqlComparisonType(right),
 		}
 	}
-	return boolTri(acceptSign(compareScalar(left, right), op)), nil
+	return boolTri(acceptSign(compareSemantic(sem, left, right), op)), nil
 }
 
 // hasRuntimeSQLPathComparison is a compile-time walk. Its result is packed
@@ -123,16 +136,16 @@ func (p *compiledPredicate) validateSQLPathDomains(
 	}
 	switch p.kind {
 	case predCmpPath:
-		_, err := compareSQLPathScalars(
-			int(p.lit.ival), cols[p.col][row], p.op, cols[p.slot][row],
+		_, err := compareSQLPathScalarsSemantic(
+			p.sem, int(p.lit.ival), cols[p.col][row], p.op, cols[p.slot][row],
 		)
 		return err
 	case predCmpPathBound:
 		if p.slot < 0 || p.slot >= len(correlations) {
 			return nil
 		}
-		_, err := compareSQLPathScalars(
-			int(p.lit.ival), cols[p.col][row], p.op, correlations[p.slot],
+		_, err := compareSQLPathScalarsSemantic(
+			p.sem, int(p.lit.ival), cols[p.col][row], p.op, correlations[p.slot],
 		)
 		if comparison, ok := err.(*sqlPathComparisonError); ok && p.lit.bval {
 			comparison.left, comparison.right = comparison.right, comparison.left

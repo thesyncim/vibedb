@@ -236,7 +236,7 @@ func (s *fileSmallScan) compileTopKPred(pred *compiledPredicate) int {
 		})
 		return idx
 	case predCmp:
-		if pred.col < 0 || pred.col >= len(s.maskValColMap) {
+		if pred.sem != semanticDefault || pred.col < 0 || pred.col >= len(s.maskValColMap) {
 			return -1
 		}
 		if s.topKIsConst[pred.col] {

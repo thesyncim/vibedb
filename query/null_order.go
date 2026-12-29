@@ -34,6 +34,20 @@ func compareOrderedScalar(a, b scalar, direction Direction) int {
 	return cmp
 }
 
+func compareOrderedScalarSemantic(sem semanticOrder, a, b scalar, direction Direction) int {
+	if sem == semanticDefault {
+		return compareOrderedScalar(a, b, direction)
+	}
+	if a.kind == kindNull || b.kind == kindNull {
+		return compareOrderedNulls(a.kind == kindNull, b.kind == kindNull, direction)
+	}
+	cmp := compareSemantic(sem, a, b)
+	if direction.descending() {
+		return -cmp
+	}
+	return cmp
+}
+
 // compareOrderedNulls orders two values of which at least one is NULL.
 func compareOrderedNulls(aNull, bNull bool, direction Direction) int {
 	switch {

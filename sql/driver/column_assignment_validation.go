@@ -21,7 +21,7 @@ func validateUpsertConflictAction(table, targetRelation string, meta *tableMeta,
 	if err := validateUpsertColumnAssignments(table, targetRelation, meta, action.Assignments); err != nil {
 		return err
 	}
-	return validateUpsertPredicateColumns(targetRelation, meta, action.Where)
+	return validateUpsertPredicateColumns(targetRelation, meta, action.Where, true)
 }
 
 // validateUpsertColumnAssignments resolves the deliberately flat conflict SET
@@ -52,7 +52,7 @@ func validateUpsertColumnAssignments(
 			}
 		}
 		if err := validateUpsertScalarColumns(
-			targetRelation, meta, assignment.Expr,
+			targetRelation, meta, assignment.Expr, false,
 		); err != nil {
 			return err
 		}
@@ -70,56 +70,58 @@ func validateUpsertScalarColumns(
 	targetRelation string,
 	meta *tableMeta,
 	expression *sqlast.ScalarExpr,
+	allowNested bool,
 ) error {
 	if expression == nil {
 		return nil
 	}
-	if err := validateUpsertScalarPath(targetRelation, meta, expression.Path); err != nil {
+	if err := validateUpsertScalarPath(targetRelation, meta, expression.Path, allowNested); err != nil {
 		return err
 	}
-	if err := validateUpsertScalarColumns(targetRelation, meta, expression.Left); err != nil {
+	if err := validateUpsertScalarColumns(targetRelation, meta, expression.Left, allowNested); err != nil {
 		return err
 	}
-	if err := validateUpsertScalarColumns(targetRelation, meta, expression.Right); err != nil {
+	if err := validateUpsertScalarColumns(targetRelation, meta, expression.Right, allowNested); err != nil {
 		return err
 	}
 	for i := range expression.Whens {
 		when := &expression.Whens[i]
-		if err := validateUpsertPredicateColumns(targetRelation, meta, when.Predicate); err != nil {
+		if err := validateUpsertPredicateColumns(targetRelation, meta, when.Predicate, allowNested); err != nil {
 			return err
 		}
-		if err := validateUpsertScalarColumns(targetRelation, meta, when.Match); err != nil {
+		if err := validateUpsertScalarColumns(targetRelation, meta, when.Match, allowNested); err != nil {
 			return err
 		}
-		if err := validateUpsertScalarColumns(targetRelation, meta, when.Result); err != nil {
+		if err := validateUpsertScalarColumns(targetRelation, meta, when.Result, allowNested); err != nil {
 			return err
 		}
 	}
-	return validateUpsertScalarColumns(targetRelation, meta, expression.Else)
+	return validateUpsertScalarColumns(targetRelation, meta, expression.Else, allowNested)
 }
 
 func validateUpsertPredicateColumns(
 	targetRelation string,
 	meta *tableMeta,
 	expression *sqlast.Expr,
+	allowNested bool,
 ) error {
 	if expression == nil {
 		return nil
 	}
-	if err := validateUpsertScalarPath(targetRelation, meta, expression.Path); err != nil {
+	if err := validateUpsertScalarPath(targetRelation, meta, expression.Path, allowNested); err != nil {
 		return err
 	}
-	if err := validateUpsertScalarPath(targetRelation, meta, expression.RightPath); err != nil {
+	if err := validateUpsertScalarPath(targetRelation, meta, expression.RightPath, allowNested); err != nil {
 		return err
 	}
-	if err := validateUpsertScalarColumns(targetRelation, meta, expression.ScalarLeft); err != nil {
+	if err := validateUpsertScalarColumns(targetRelation, meta, expression.ScalarLeft, allowNested); err != nil {
 		return err
 	}
-	if err := validateUpsertScalarColumns(targetRelation, meta, expression.ScalarRight); err != nil {
+	if err := validateUpsertScalarColumns(targetRelation, meta, expression.ScalarRight, allowNested); err != nil {
 		return err
 	}
 	for i := range expression.Kids {
-		if err := validateUpsertPredicateColumns(targetRelation, meta, expression.Kids[i]); err != nil {
+		if err := validateUpsertPredicateColumns(targetRelation, meta, expression.Kids[i], allowNested); err != nil {
 			return err
 		}
 	}
@@ -130,6 +132,7 @@ func validateUpsertScalarPath(
 	targetRelation string,
 	meta *tableMeta,
 	path *sqlast.PathExpr,
+	allowNested bool,
 ) error {
 	if path == nil {
 		return nil
@@ -148,7 +151,7 @@ func validateUpsertScalarPath(
 			path.Pos, path.Source,
 		)
 	}
-	if len(path.Segments) != 1 || path.Segments[0].IsIndex {
+	if len(path.Segments) == 0 || path.Segments[0].IsIndex || (!allowNested && len(path.Segments) != 1) {
 		return &query.RelationColumnError{
 			Relation: relation,
 			Column:   path.Spec(),
@@ -157,6 +160,13 @@ func validateUpsertScalarPath(
 	}
 	column := path.Segments[0].Key
 	if unresolved {
+		if len(path.Segments) != 1 {
+			return &query.RelationColumnError{
+				Relation: relation,
+				Column:   path.Spec(),
+				Pos:      path.Pos,
+			}
+		}
 		matches := 0
 		if meta.declaredTopLevelColumn(column) {
 			// The target row and EXCLUDED expose the same declared columns.

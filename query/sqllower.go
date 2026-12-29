@@ -245,6 +245,7 @@ func (s *Statement) buildColumns(args []any) error {
 
 // buildGroupBy lowers GROUP BY.
 func (s *Statement) buildGroupBy() error {
+	s.q.groupOrders = nil
 	for _, key := range s.tree.GroupBy {
 		relation := relationBinding{}
 		if key != nil {
@@ -255,7 +256,18 @@ func (s *Statement) buildGroupBy() error {
 			s.q.groupBy = append(s.q.groupBy, relation.ordinalSpec...)
 			continue
 		}
+		idx := len(s.q.groupBy)
 		s.q.groupBy = append(s.q.groupBy, s.spec(key))
+		if key != nil {
+			if sem := semanticOrderOf(key.Type); sem != semanticDefault {
+				if len(s.q.groupOrders) <= idx {
+					next := make([]semanticOrder, idx+1)
+					copy(next, s.q.groupOrders)
+					s.q.groupOrders = next
+				}
+				s.q.groupOrders[idx] = sem
+			}
+		}
 	}
 	return nil
 }
@@ -287,7 +299,7 @@ func (s *Statement) buildOrderBy() error {
 			return fmt.Errorf("query: malformed ORDER BY path")
 		}
 		dir := sqlOrderDirection(term.Desc, term.Nulls)
-		s.q.orderBy = append(s.q.orderBy, orderSpec{path: s.spec(path), dir: dir})
+		s.q.orderBy = append(s.q.orderBy, orderSpec{path: s.spec(path), dir: dir, sem: semanticOrderOf(path.Type)})
 	}
 	return nil
 }
@@ -460,6 +472,7 @@ func (s *Statement) buildJoins(args []any) error {
 		// From[0] is the smaller build side.
 		join := JoinOn(joined.Name, s.spec(cond.Right), s.localSpec(cond.Left))
 		join.origin = joinOriginSQL
+		join.sem = mergeSemanticOrder(semanticOrderOf(cond.Left.Type), semanticOrderOf(cond.Right.Type))
 		s.q.joins = append(s.q.joins, join.As(joined.Alias))
 		return s.buildWhere(args)
 	}
@@ -484,6 +497,7 @@ func (s *Statement) buildJoins(args []any) error {
 			join = LeftJoinOn(ref.Name, s.spec(cond.Left), s.localSpec(cond.Right))
 		}
 		join.origin = joinOriginSQL
+		join.sem = mergeSemanticOrder(semanticOrderOf(cond.Left.Type), semanticOrderOf(cond.Right.Type))
 		s.q.joins = append(s.q.joins, join.As(ref.Alias))
 	}
 	if err := s.checkSingleFanOut(); err != nil {

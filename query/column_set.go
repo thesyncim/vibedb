@@ -140,6 +140,9 @@ func (c *colCompiler) setTail(b *colBlock, tail *sqlast.SetTail) *colBlock {
 	if tail == nil {
 		return b
 	}
+	if tail.FetchWithTies {
+		return nil
+	}
 	if o := &b.output; len(o.order) != 0 || b.limit.set || b.offset.set || len(o.exprs) != b.width {
 		outer := &colBlock{width: b.width, sources: []*colSource{{query: b}}}
 		for i, e := range o.exprs[:b.width] {

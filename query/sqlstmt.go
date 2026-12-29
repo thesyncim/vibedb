@@ -279,6 +279,16 @@ type nestedStatements struct {
 	decorrelated []statementDecorrelatedExists
 	ownsCTEs     bool
 	driving      string
+	outerParams  []outerParamBinding
+}
+
+// outerParamBinding maps a correlation binding inherited from an enclosing
+// query level to the parameter index holding its value in this Statement's args.
+type outerParamBinding struct {
+	depth    int
+	source   int
+	segments []sqlast.Segment
+	argIdx   int
 }
 
 const statementRootIntermediateResource = "query source result"
@@ -292,15 +302,16 @@ const (
 )
 
 type statementSubquery struct {
-	tree    *sqlast.SelectStmt
-	stmt    *Statement
-	exec    Exec
-	use     subqueryUse
-	preview bool
-	values  []any
-	slots   []subqueryScalar
-	hasNull bool
-	exists  bool
+	tree       *sqlast.SelectStmt
+	stmt       *Statement
+	exec       Exec
+	use        subqueryUse
+	preview    bool
+	allowJSONB bool
+	values     []any
+	slots      []subqueryScalar
+	hasNull    bool
+	exists     bool
 	// resultBytes and activeBytes are the two reservations that can coexist
 	// while a child Result is copied into owned predicate values. resultBytes
 	// is released as soon as the copy completes; activeBytes stays charged
@@ -453,6 +464,8 @@ type unknownOutputPrepareMode struct {
 	mutationJoin bool
 	// Table batches also use the relation pipeline, including in child queries.
 	tableColumns *tableBatchColumnIndex
+	// Inherited outer correlation bindings already bound in this child's args.
+	outerParams []outerParamBinding
 }
 
 // PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
@@ -594,6 +607,9 @@ func prepareTreeInCorrelationContext(
 	}()
 	if correlation != nil && correlation.apply != nil {
 		s.correlation = &correlation.apply.correlation
+	}
+	if len(mode.outerParams) > 0 {
+		s.ensureNested().outerParams = mode.outerParams
 	}
 	if selectHasWindows(tree) {
 		if err := s.prepareWindow(ctes, argBase, correlation); err != nil {

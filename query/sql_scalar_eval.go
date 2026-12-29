@@ -617,6 +617,8 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 		left, right := r.values[node.left].value, r.values[node.right].value
 		if left.kind == kindNull || right.kind == kindNull {
 			out = triUnknown
+		} else if node.sem != semanticDefault {
+			out = boolTri(acceptSign(compareSemantic(node.sem, left, right), Op(node.op)))
 		} else if left.kind == kindNumber && right.kind == kindNumber && left.isInt && right.isInt {
 			var sign int
 			if left.ival < right.ival {

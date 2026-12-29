@@ -226,6 +226,7 @@ func (j *statementRelationJoin) walkStage(
 			if !isNull {
 				if !keyOK {
 					if err := validateRelationJoinKeyDomains(
+						stage.keySemAt(0),
 						stage.keyPositions[0], stage.keyReversed[0],
 						j.keyKinds[0], val, probeRightSide,
 					); err != nil {

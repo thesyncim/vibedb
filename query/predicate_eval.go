@@ -90,6 +90,9 @@ func acceptMask(op Op) uint8 {
 // supported by the hoisted span/selection-vector evaluator without needing
 // per-row evalScratch state.
 func (p *compiledPredicate) canSelectSpan() bool {
+	if p.sem != semanticDefault {
+		return false
+	}
 	switch p.kind {
 	case predCmp, predIn, predExists, predIsNull, predIsString:
 		return true
@@ -119,6 +122,9 @@ func (p *compiledPredicate) canSelectSpan() bool {
 // It declines, returning false, for shapes that require per-row evalScratch
 // state or non-conjunctive boolean trees.
 func (p *compiledPredicate) selectSpan(dst []int, cols [][]scalar, lo, hi int) ([]int, bool) {
+	if p.sem != semanticDefault {
+		return dst, false
+	}
 	switch p.kind {
 	case predCmp:
 		col, lit, accept := cols[p.col][lo:hi], p.lit, acceptMask(p.op)
@@ -316,13 +322,16 @@ func (p *compiledPredicate) filterSpan(sel []int, cols [][]scalar) []int {
 func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool {
 	switch p.kind {
 	case predCmp:
+		if p.sem != semanticDefault {
+			return evalCmpSemantic(p.sem, cols[p.col][row], p.op, p.lit)
+		}
 		return evalCmp(cols[p.col][row], p.op, p.lit)
 	case predCmpPath:
 		if s.err != nil {
 			return false
 		}
 		left, right := cols[p.col][row], cols[p.slot][row]
-		value, err := compareSQLPathScalars(int(p.lit.ival), left, p.op, right)
+		value, err := compareSQLPathScalarsSemantic(p.sem, int(p.lit.ival), left, p.op, right)
 		if err != nil {
 			s.parkError(err)
 			return false
@@ -333,7 +342,7 @@ func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool 
 			return false
 		}
 		left, right := cols[p.col][row], s.correlations[p.slot]
-		value, err := compareSQLPathScalars(int(p.lit.ival), left, p.op, right)
+		value, err := compareSQLPathScalarsSemantic(p.sem, int(p.lit.ival), left, p.op, right)
 		if err != nil {
 			// A left-authored outer operand was normalized to local-left execution.
 			// Reorient only the cold diagnostic; the already-normalized operator is
@@ -351,6 +360,9 @@ func (p *compiledPredicate) eval(cols [][]scalar, row int, s *evalScratch) bool 
 			return false
 		}
 		right := s.correlations[p.slot]
+		if p.sem != semanticDefault {
+			return right.kind != kindNull && evalCmpSemantic(p.sem, cols[p.col][row], p.op, right)
+		}
 		return right.kind != kindNull && evalCmp(cols[p.col][row], p.op, right)
 	case predCorrelationKnown:
 		return p.slot >= 0 && p.slot < len(s.correlations) &&
@@ -735,6 +747,14 @@ func likeMatchBytes(pattern string, text []byte, insensitive bool) bool {
 // handles a short run better than a search; larger ones binary-search.
 func (p *compiledPredicate) member(cell scalar) bool {
 	if cell.kind == kindNull {
+		return false
+	}
+	if p.sem != semanticDefault {
+		for i := range p.lits {
+			if compareSemantic(p.sem, p.lits[i], cell) == 0 {
+				return true
+			}
+		}
 		return false
 	}
 	if len(p.lits) <= inLinearMax {

@@ -117,6 +117,9 @@ func (b *leafQueryBuilder) compileAtom(cp *compiledPredicate, dst *storeio.LeafP
 	if cp == nil {
 		return false
 	}
+	if cp.sem != semanticDefault {
+		return false
+	}
 	switch cp.kind {
 	case predIsNull:
 		key, ok := b.topKey(cp.col)

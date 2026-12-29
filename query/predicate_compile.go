@@ -18,6 +18,7 @@ import (
 // candidates.go uses to prune candidate rows through Segment.Postings.
 type compiledPredicate struct {
 	kind        predKind
+	sem         semanticOrder
 	col         int
 	op          Op
 	insensitive bool
@@ -64,7 +65,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		}
 		cp := c.nodes.one()
 		*cp = compiledPredicate{
-			kind: predCmpPath, col: left, slot: right, op: p.op,
+			kind: predCmpPath, sem: p.sem, col: left, slot: right, op: p.op,
 			lit: scalar{ival: int64(p.slot)},
 		}
 		return cp, nil
@@ -79,7 +80,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		}
 		cp := c.nodes.one()
 		*cp = compiledPredicate{
-			kind: predCmpPathBound, col: col, slot: int(p.slot), op: p.op,
+			kind: predCmpPathBound, sem: p.sem, col: col, slot: int(p.slot), op: p.op,
 			lit: scalar{
 				ival: int64(provenance.operatorPos),
 				bval: provenance.reversed,
@@ -97,19 +98,23 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 			return nil, err
 		}
 		cp := c.nodes.one()
-		*cp = compiledPredicate{kind: predCmp, col: col, op: p.op, lit: classifyLiteral(lit)}
-		// Every scalar comparison compiles one vibejson needle. Equality uses it
-		// for exact probes; ordered durable indexes use the same typed bytes as a
-		// lower or upper bound. The older Segment posting family remains equality-
-		// only and limited to one top-level field.
-		if needle, ok := c.eqNeedle(cp.lit); ok {
-			idx, err := c.buildNeedleIndex(needle)
-			if err != nil {
-				return nil, err
-			}
-			cp.needle = idx
-			if p.op == Eq && reg.paths[col].single {
-				cp.probe = postProbe{kind: postEq, path: reg.paths[col].name, needle: idx}
+		*cp = compiledPredicate{kind: predCmp, sem: p.sem, col: col, op: p.op, lit: classifyLiteral(lit)}
+		// Semantic orders (INTERVAL, JSONB, TIMETZ) must not use byte-equality
+		// needles or raw-order durable range probes.
+		if p.sem == semanticDefault {
+			// Every scalar comparison compiles one vibejson needle. Equality uses it
+			// for exact probes; ordered durable indexes use the same typed bytes as a
+			// lower or upper bound. The older Segment posting family remains equality-
+			// only and limited to one top-level field.
+			if needle, ok := c.eqNeedle(cp.lit); ok {
+				idx, err := c.buildNeedleIndex(needle)
+				if err != nil {
+					return nil, err
+				}
+				cp.needle = idx
+				if p.op == Eq && reg.paths[col].single {
+					cp.probe = postProbe{kind: postEq, path: reg.paths[col].name, needle: idx}
+				}
 			}
 		}
 		return cp, nil
@@ -120,9 +125,9 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		}
 		cp := c.nodes.one()
 		*cp = compiledPredicate{
-			kind: predCmpBound, col: col, op: p.op, slot: int(p.slot),
+			kind: predCmpBound, sem: p.sem, col: col, op: p.op, slot: int(p.slot),
 		}
-		if p.op == Eq && reg.paths[col].single {
+		if p.sem == semanticDefault && p.op == Eq && reg.paths[col].single {
 			cp.probe = postProbe{kind: postEq, path: reg.paths[col].name}
 		}
 		return cp, nil
@@ -142,6 +147,13 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 				return nil, err
 			}
 			lits = append(lits, classifyLiteral(lit))
+		}
+		if p.sem != semanticDefault {
+			slices.SortStableFunc(lits, func(a, b scalar) int { return compareSemantic(p.sem, a, b) })
+			lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareSemantic(p.sem, a, b) == 0 })
+			cp := c.nodes.one()
+			*cp = compiledPredicate{kind: predIn, sem: p.sem, col: col, op: Eq, lits: lits}
+			return cp, nil
 		}
 		slices.SortStableFunc(lits, compareScalar)
 		lits = slices.CompactFunc(lits, func(a, b scalar) bool { return compareScalar(a, b) == 0 })

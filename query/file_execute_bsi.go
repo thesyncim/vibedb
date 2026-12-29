@@ -228,6 +228,9 @@ func (p *plan) collectBSIPreds(node *compiledPredicate, b *FileBSIBundle, sc *fi
 	if node == nil {
 		return true
 	}
+	if node.sem != semanticDefault {
+		return false
+	}
 	switch node.kind {
 	case predAnd:
 		for _, k := range node.kids {

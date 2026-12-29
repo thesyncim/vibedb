@@ -525,10 +525,11 @@ func (j *statementRelationJoin) validateSingleStageComparison(
 		lk := leftKinds[l]
 		for r := 0; r < rightCount; r++ {
 			rk := rightKinds[r]
-			if lk == rk && lk != kindContainer {
+			if comparison.sem == semanticJSONB || (lk == rk && lk != kindContainer) {
 				continue
 			}
-			if _, err := compareSQLPathScalars(
+			if _, err := compareSQLPathScalarsSemantic(
+				comparison.sem,
 				comparison.pos,
 				scalar{kind: lk}, comparison.op,
 				scalar{kind: rk},
@@ -579,7 +580,11 @@ func (j *statementRelationJoin) validateLateralStageComparisonDomains(
 			}
 			for l := 0; l < leftCount; l++ {
 				for r := 0; r < rightCount; r++ {
-					if _, err := compareSQLPathScalars(
+					if comparison.sem == semanticJSONB {
+						continue
+					}
+					if _, err := compareSQLPathScalarsSemantic(
+						comparison.sem,
 						comparison.pos,
 						scalar{kind: leftKinds[l]}, comparison.op,
 						scalar{kind: rightKinds[r]},
@@ -693,26 +698,35 @@ func (j *statementRelationJoin) hashStageRow(
 		if build {
 			j.keyKinds[i] |= uint8(1) << value.kind
 		} else if err := validateRelationJoinKeyDomains(
+			stage.keySemAt(i),
 			stage.keyPositions[i], stage.keyReversed[i],
 			j.keyKinds[i], value, fromRight,
 		); err != nil {
 			return 0, false, err
 		}
-		part := hashJoinValue(j.seed, value)
+		part := hashSemanticValue(j.seed, stage.keySemAt(i), value)
 		hash ^= bits.RotateLeft64(part+uint64(i)*0x517cc1b727220a95, (i*17+11)&63)
 		hash *= 0x9ddfea08eb382d69
 	}
 	return hash, known, nil
 }
 
+func (stage *relationJoinStage) keySemAt(i int) semanticOrder {
+	if i < len(stage.keySem) {
+		return stage.keySem[i]
+	}
+	return semanticDefault
+}
+
 func validateRelationJoinKeyDomains(
+	sem semanticOrder,
 	operatorPos int,
 	reversed bool,
 	buildKinds uint8,
 	probe scalar,
 	probeRight bool,
 ) error {
-	if buildKinds == 0 || (probe.kind != kindContainer && buildKinds == uint8(1)<<probe.kind) {
+	if sem == semanticJSONB || buildKinds == 0 || (probe.kind != kindContainer && buildKinds == uint8(1)<<probe.kind) {
 		return nil
 	}
 	for kind := kindBool; kind <= kindContainer; kind++ {
@@ -727,8 +741,8 @@ func validateRelationJoinKeyDomains(
 		if reversed {
 			left, right = right, left
 		}
-		if _, err := compareSQLPathScalars(
-			operatorPos, left, Eq, right,
+		if _, err := compareSQLPathScalarsSemantic(
+			sem, operatorPos, left, Eq, right,
 		); err != nil {
 			return err
 		}

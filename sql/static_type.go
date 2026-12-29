@@ -196,6 +196,11 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 		default:
 			return SQLTypeNumeric
 		}
+	case ScalarCastJSON:
+		if hint == ScalarCastHintJSONB {
+			return SQLTypeJSONB
+		}
+		return SQLTypeUnknown
 	default:
 		return SQLTypeUnknown
 	}

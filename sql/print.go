@@ -282,7 +282,7 @@ func (p *printer) selectBody(s *SelectStmt) {
 		})
 	}
 	p.orderBy(s, ext.DistinctOn)
-	p.rowCounts(s.Limit, s.Offset)
+	p.rowCounts(s.Limit, s.Offset, ext.FetchWithTies)
 	p.locking(s, ext.LockTables)
 }
 
@@ -680,7 +680,7 @@ func (p *printer) direction(desc bool, nulls WindowNullOrder) {
 	}
 }
 
-func (p *printer) rowCounts(limit, offset *Operand) {
+func (p *printer) rowCounts(limit, offset *Operand, withTies bool) {
 	offsetFirst := limit != nil && offset != nil && offset.Kind == OperandParam &&
 		limit.Kind == OperandParam && offset.Ordinal < limit.Ordinal
 	if offsetFirst {
@@ -688,8 +688,14 @@ func (p *printer) rowCounts(limit, offset *Operand) {
 		p.operand(*offset)
 	}
 	if limit != nil {
-		p.word("LIMIT")
-		p.operand(*limit)
+		if withTies {
+			p.word("FETCH FIRST")
+			p.operand(*limit)
+			p.word("ROWS WITH TIES")
+		} else {
+			p.word("LIMIT")
+			p.operand(*limit)
+		}
 	}
 	if offset != nil && !offsetFirst {
 		p.word("OFFSET")
@@ -783,7 +789,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 	if len(tail.OrderBy) == 0 && tail.Limit == nil && tail.Offset == nil {
 		p.word("LIMIT ALL")
 	}
-	p.rowCounts(tail.Limit, tail.Offset)
+	p.rowCounts(tail.Limit, tail.Offset, tail.FetchWithTies)
 }
 
 func (e *SetExpr) precedence() int {

@@ -928,6 +928,9 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	hasLimit := false
 	limit := 0
 	if sel.Limit != nil {
+		if sel.FetchWithTies() {
+			return nil, false, nil
+		}
 		v, vok := parseOperandInt64(*sel.Limit, args)
 		if !vok || v < 0 {
 			return nil, false, nil

@@ -293,10 +293,14 @@ func (t *tx) readJoinTargets(ctx context.Context, m *txStatement, join *query.St
 	if err != nil {
 		return err
 	}
+	var retSources []sqlast.PathExpr
 	if tree.Update != nil {
 		w.rows.joined = &w.joined
+		retSources = tree.Update.ReturningSources
+	} else if tree.Delete != nil {
+		retSources = tree.Delete.ReturningSources
 	}
-	return w.joined.read(ctx, &cursor, state.incarnation, m.statement.JoinKey(), !join.RequiresCatalog(), tree.Update, m.limits.MaxKeyBytes, m.limits.MaxDocumentBytes)
+	return w.joined.read(ctx, &cursor, state.incarnation, m.statement.JoinKey(), !join.RequiresCatalog(), tree.Update, retSources, m.limits.MaxKeyBytes, m.limits.MaxDocumentBytes)
 }
 
 // mutationTargetSource reads the rows of m's table that where can match, when
@@ -593,7 +597,9 @@ func (r *changedReturning) Changed(ctx context.Context, c *tableaccess.Changes) 
 	for i := range c.Len() {
 		_, document := c.Old(i)
 		if r.joined != nil {
-			_, document = c.New(i)
+			if c.Kind(0) != tableaccess.Delete {
+				_, document = c.New(i)
+			}
 			document = r.joined.returned(r.row, document)
 			r.row++
 		}

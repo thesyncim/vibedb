@@ -120,6 +120,9 @@ func (out *maskAggPlan) appendPredicates(
 	if node.col < 0 || node.col >= len(valMap) {
 		return false
 	}
+	if node.sem != semanticDefault {
+		return false
+	}
 	col := valMap[node.col]
 	if node.kind == predIn {
 		return in != nil && in.add(col, node.lits)

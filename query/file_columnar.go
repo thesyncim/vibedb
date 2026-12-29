@@ -412,6 +412,9 @@ func (pred *compiledPredicate) canEvalColumnar() bool {
 	if pred == nil {
 		return true
 	}
+	if pred.sem != semanticDefault {
+		return false
+	}
 	switch pred.kind {
 	case predCmp:
 		return pred.lit.kind == kindNumber || pred.lit.kind == kindString || pred.lit.kind == kindBool

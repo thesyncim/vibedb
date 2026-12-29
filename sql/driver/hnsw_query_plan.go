@@ -385,6 +385,9 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 }
 
 func parseSidecarLimitOffset(sel *sqlast.SelectStmt) (constLimit, limitOrd, constOffset, offsetOrd int, ok bool) {
+	if sel.FetchWithTies() {
+		return 0, 0, 0, 0, false
+	}
 	limitOrd, offsetOrd = -1, -1
 	switch sel.Limit.Kind {
 	case sqlast.OperandNumber:

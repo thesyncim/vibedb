@@ -303,6 +303,23 @@ func aggregateDomain(agg sqlast.AggKind, path *sqlast.PathExpr) scalarCaseDomain
 	return caseDomainNumeric
 }
 
+func (r *statementScalar) nodeSemanticOrder(root int32) semanticOrder {
+	if root < 0 || int(root) >= len(r.nodes) {
+		return semanticDefault
+	}
+	node := &r.nodes[root]
+	if o := semanticOrderOf(node.sqlType); o != semanticDefault {
+		return o
+	}
+	if node.isJSONB {
+		return semanticJSONB
+	}
+	if node.isInterval {
+		return semanticInterval
+	}
+	return semanticDefault
+}
+
 func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	if root < 0 || int(root) >= len(r.nodes) {
 		return caseDomainDynamic

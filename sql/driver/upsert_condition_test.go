@@ -117,3 +117,73 @@ func TestUpsertConditionValidatesNamesAndCandidateBeforeBranch(t *testing.T) {
 		t.Fatal("false condition hid invalid candidate")
 	}
 }
+
+func TestUpsertConditionNestedPathsMemoryAndFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"memory", ":memory:"},
+		{"file", filepath.Join(t.TempDir(), "nested.vdb")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("vibedb", tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE TABLE docs (id TEXT PRIMARY KEY, meta JSONB NOT NULL, tags JSONB)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO docs (id, meta, tags) VALUES ('d1', '{"ver":2,"active":true}', '["alpha","beta"]')`); err != nil {
+				t.Fatal(err)
+			}
+			// Dot path + EXCLUDED nested comparison: stale version skipped.
+			res, err := db.Exec(`INSERT INTO docs (id, meta, tags) VALUES ('d1', '{"ver":1,"active":true}', '["old"]') ON CONFLICT (id) DO UPDATE SET meta = EXCLUDED.meta WHERE EXCLUDED.meta.ver > docs.meta.ver`)
+			if err != nil {
+				t.Fatalf("dot path skip: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 0 {
+				t.Fatalf("stale update RowsAffected = %d, want 0", n)
+			}
+			// Dot path + array index + boolean dot field: newer version updates.
+			res, err = db.Exec(`INSERT INTO docs (id, meta, tags) VALUES ('d1', '{"ver":5,"active":true}', '["new","v5"]') ON CONFLICT (id) DO UPDATE SET meta = EXCLUDED.meta, tags = EXCLUDED.tags WHERE EXCLUDED.meta.ver > docs.meta.ver AND docs.meta.active = true AND docs.tags[0] IS NOT NULL`)
+			if err != nil {
+				t.Fatalf("dot path + index update: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				t.Fatalf("newer update RowsAffected = %d, want 1", n)
+			}
+			// JSON arrow operator ->> and -> in WHERE with table alias.
+			res, err = db.Exec(`INSERT INTO docs AS d (id, meta, tags) VALUES ('d1', '{"ver":6,"active":false}', '["v6"]') ON CONFLICT (id) DO UPDATE SET meta = EXCLUDED.meta WHERE d.meta->>'ver' = '5' AND EXCLUDED.meta->>'active' = 'false' AND d.tags->>0 = 'new'`)
+			if err != nil {
+				t.Fatalf("json arrow update: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				t.Fatalf("json arrow update RowsAffected = %d, want 1", n)
+			}
+			// Missing top-level column with nested path is rejected.
+			if _, err := db.Prepare(`INSERT INTO docs (id, meta) VALUES ('d1', '{}') ON CONFLICT (id) DO UPDATE SET meta = EXCLUDED.meta WHERE docs.missing.ver > 0`); err == nil {
+				t.Fatal("missing nested column accepted")
+			}
+			// Nested path in SET remains rejected.
+			if _, err := db.Prepare(`INSERT INTO docs (id, meta) VALUES ('d1', '{}') ON CONFLICT (id) DO UPDATE SET meta = EXCLUDED.meta.ver WHERE docs.meta.ver > 0`); err == nil {
+				t.Fatal("nested path in SET accepted")
+			}
+			// Verify persisted state (and reopen for file-backed DB).
+			if tc.name == "file" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = sql.Open("vibedb", tc.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			if err := db.QueryRow(`SELECT meta->>'ver' FROM docs WHERE id = 'd1'`).Scan(&got); err != nil || got != "6" {
+				t.Fatalf("persisted meta.ver = %q, err = %v, want 6", got, err)
+			}
+		})
+	}
+}

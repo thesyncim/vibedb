@@ -328,6 +328,7 @@ type relationJoinComparison struct {
 	op          Op
 	pos         int
 	keyCovered  bool
+	sem         semanticOrder
 }
 
 type relationJoinStage struct {
@@ -337,6 +338,7 @@ type relationJoinStage struct {
 	rightOffset   int
 	outputColumns int
 	keys          []relationJoinKey
+	keySem        []semanticOrder
 	// keyPositions and keyReversed are cold SQL-diagnostic provenance. Keeping
 	// them parallel to keys preserves the compact relationJoinKey used by every
 	// hash/probe row while retaining the authored operator and operand order.
@@ -562,6 +564,12 @@ func (s *Statement) prepareRelationJoin(argBase int, correlation *lateralPrepare
 			}
 			right.column -= stage.rightOffset
 			stage.keys[k] = relationJoinKey{left: left, right: right}
+			if sem := mergeSemanticOrder(semanticOrderOf(cond.Keys[k].Left.Type), semanticOrderOf(cond.Keys[k].Right.Type)); sem != semanticDefault {
+				if len(stage.keySem) == 0 {
+					stage.keySem = make([]semanticOrder, len(cond.Keys))
+				}
+				stage.keySem[k] = sem
+			}
 			stage.keyPositions[k], stage.keyReversed[k] =
 				relationJoinKeyOperatorOrigin(cond, &cond.Keys[k])
 		}

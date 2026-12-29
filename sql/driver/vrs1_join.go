@@ -95,7 +95,7 @@ func (s *stmt) matchVRS1JoinQuery(
 	sel := s.tree.Select
 	if sel.With != nil || sel.Distinct || sel.DistinctGrouped ||
 		sel.Having != nil || len(sel.Windows) != 0 ||
-		len(sel.OrderBy) > 1 || sel.Offset != nil ||
+		len(sel.OrderBy) > 1 || sel.Offset != nil || sel.FetchWithTies() ||
 		sel.Set != nil || sel.LockMode != 0 || sel.Correlation != nil {
 		return vrs1JoinPlan{}, false
 	}

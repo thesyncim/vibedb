@@ -166,6 +166,7 @@ func (c *conn) execPermDeleteWithTempDep(
 	}
 	var pkVals []any
 	var retDocs [][]byte
+	var joined joinedReturning
 	var seen inlineSeenStrings
 	for cur.Next() {
 		oldDoc, pkScalar, keep, mErr := c.nextTempDepMatch(&cur, permTbl, pkPtr, limits.MaxKeyBytes, &seen)
@@ -177,6 +178,7 @@ func (c *conn) execPermDeleteWithTempDep(
 		}
 		pkVals = append(pkVals, pkScalar)
 		if returning != nil {
+			joined.capture(&cur, 1, tree.ReturningSources)
 			retDocs = append(retDocs, append([]byte(nil), oldDoc...))
 		}
 	}
@@ -216,8 +218,8 @@ func (c *conn) execPermDeleteWithTempDep(
 	}
 	if returning != nil {
 		c.pointDocs.Reset()
-		for _, d := range retDocs {
-			if _, err := c.pointDocs.Append(d); err != nil {
+		for i, d := range retDocs {
+			if _, err := c.pointDocs.Append(joined.document(i, d)); err != nil {
 				return nil, err
 			}
 		}

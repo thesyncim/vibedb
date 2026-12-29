@@ -700,11 +700,15 @@ func (c *conn) changeRowsMemory(
 			return nil, rErr
 		}
 		var updTree *sqlast.UpdateStmt
+		var retSources []sqlast.PathExpr
 		if isUpdate {
 			updTree = s.tree.Update
+			retSources = updTree.ReturningSources
 			w.rows.joined = &w.joined
+		} else if s.tree.Delete != nil {
+			retSources = s.tree.Delete.ReturningSources
 		}
-		if err = w.joined.readTemp(ctx, &cur, tbl, updTree, limits.MaxKeyBytes, limits.MaxDocumentBytes); err != nil {
+		if err = w.joined.readTemp(ctx, &cur, tbl, updTree, retSources, limits.MaxKeyBytes, limits.MaxDocumentBytes); err != nil {
 			return nil, err
 		}
 		keys = w.joined.keys

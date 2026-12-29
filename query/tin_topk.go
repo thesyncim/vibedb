@@ -79,7 +79,7 @@ func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPr
 	if !s.hasLimit {
 		return tinTopKSpec{}
 	}
-	if s.tree == nil || s.tree.Distinct || s.tree.Having != nil || len(s.tree.GroupBy) != 0 {
+	if s.tree == nil || s.tree.Distinct || s.tree.FetchWithTies() || s.tree.Having != nil || len(s.tree.GroupBy) != 0 {
 		return tinTopKSpec{}
 	}
 	if r.hasAggregate || p.grouped || p.hasAggregate || p.singleRow || p.runtimeSQLPaths {

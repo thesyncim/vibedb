@@ -306,7 +306,7 @@ func (r *statementScalar) executeOrdered(
 	// into the unchanged OFFSET/LIMIT slice. The plan-pointer match
 	// proves this execution's scan was restricted for this statement's
 	// own plan; any foreign or unrestricted scan sorts normally.
-	ranked := r.tinTopKPlan != nil && exec.Workspace.tinTopKPlan == r.tinTopKPlan
+	ranked := !s.tree.FetchWithTies() && r.tinTopKPlan != nil && exec.Workspace.tinTopKPlan == r.tinTopKPlan
 
 	perRow := saturatedBytes(
 		scalarOrderRowBytes,
@@ -398,7 +398,7 @@ func (r *statementScalar) executeOrdered(
 		// fewer rows. Stability carries over exactly (sequence
 		// tiebreak), and downstream slices rows[first:last] unchanged.
 		k := 0
-		if s.hasLimit {
+		if s.hasLimit && !s.tree.FetchWithTies() {
 			if k = s.offset + s.limit; k < 0 || k >= len(ordered.rows) {
 				k = 0
 			}
@@ -441,6 +441,12 @@ func (r *statementScalar) executeOrdered(
 	last := len(ordered.rows)
 	if s.hasLimit {
 		last = first + min(s.limit, len(ordered.rows)-first)
+		if s.tree.FetchWithTies() && last > first && last < len(ordered.rows) {
+			nth := ordered.rows[last-1]
+			for last < len(ordered.rows) && ordered.compare(nth, ordered.rows[last]) == 0 {
+				last++
+			}
+		}
 	}
 	selected := ordered.rows[first:last]
 	rows := len(selected)
@@ -606,7 +612,8 @@ func (r *statementScalar) publishEmptyOrdered(
 
 func (o *statementScalarOrdered) compare(left, right statementScalarOrderRow) int {
 	for key := range o.order {
-		cmp := compareOrderedScalar(
+		cmp := compareOrderedScalarSemantic(
+			o.order[key].sem,
 			o.values[left.keyBase+key],
 			o.values[right.keyBase+key],
 			sqlOrderDirection(o.order[key].desc, o.order[key].nulls),

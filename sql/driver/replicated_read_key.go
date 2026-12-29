@@ -265,7 +265,7 @@ func (s *stmt) replicatedReadReuseEligible() bool {
 		return false
 	}
 	if selectTree.Limit != nil {
-		if selectTree.Limit.Kind != sqlast.OperandNumber {
+		if selectTree.FetchWithTies() || selectTree.Limit.Kind != sqlast.OperandNumber {
 			return false
 		}
 		limit, err := strconv.ParseInt(selectTree.Limit.Text, 10, 64)

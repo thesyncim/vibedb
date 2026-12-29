@@ -70,7 +70,7 @@ func (p *Parser) parseInsertConflictUpdate() error {
 		if err = p.validateUpdatePredicateExpression(predicate); err != nil {
 			return err
 		}
-		if err = p.resolveConflictScalarPaths(pendingBase, p.ins.Table, p.ins.Alias); err != nil {
+		if err = p.resolveConflictScalarPaths(pendingBase, p.ins.Table, p.ins.Alias, true); err != nil {
 			return err
 		}
 		p.pending = p.pending[:pendingBase]
@@ -144,7 +144,7 @@ func (p *Parser) parseConflictAssignment() (
 		return Operand{}, false, UpdateAssignment{}, err
 	}
 	if err := p.resolveConflictScalarPaths(
-		pendingBase, p.ins.Table, p.ins.Alias,
+		pendingBase, p.ins.Table, p.ins.Alias, false,
 	); err != nil {
 		return Operand{}, false, UpdateAssignment{}, err
 	}
@@ -173,7 +173,7 @@ func (p *Parser) parseConflictAssignment() (
 // is present in both row namespaces (ambiguous) or absent from both
 // (undefined). Explicit current values use virtual Source 0 and EXCLUDED uses
 // Source 1 until query lowers them into its private two-row envelope.
-func (p *Parser) resolveConflictScalarPaths(base int, table, alias string) error {
+func (p *Parser) resolveConflictScalarPaths(base int, table, alias string, allowNested bool) error {
 	target := table
 	if alias != "" {
 		target = alias
@@ -262,7 +262,7 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string) error
 				"ON CONFLICT assignment expressions may read only the explicitly qualified INSERT target row or EXCLUDED",
 			)
 		}
-		if len(path.Segments) != 2 || path.Segments[1].IsIndex {
+		if len(path.Segments) < 2 || path.Segments[1].IsIndex || (!allowNested && len(path.Segments) != 2) {
 			pos := path.Pos
 			if entry.nestedPos != 0 {
 				pos = entry.nestedPos - 1

@@ -174,7 +174,7 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 }
 
 func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan, paramBase int) bool {
-	if sel.Limit == nil {
+	if sel.Limit == nil || sel.FetchWithTies() {
 		return false
 	}
 	switch sel.Limit.Kind {

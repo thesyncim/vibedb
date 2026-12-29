@@ -224,12 +224,18 @@ func (o joinProbeOptions) normalize(n int) (workers, morselSize int) {
 // appendMatchesHash appends all matching build rows for cell using a
 // precomputed canonical hash h, preserving ascending store.Location order.
 func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, cell scalar, h uint64) ([]joinProbePair, int) {
-	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
+	if b.allInt64 && b.sem == semanticDefault && cell.kind == kindNumber && cell.isInt {
 		return b.appendMatchesInt64PairHash(dst, probeIdx, cell.ival, h)
 	}
 	found := 0
 	for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		if matchJoinScalar(&b.values[i], cell) {
+		matched := false
+		if b.sem != semanticDefault {
+			matched = compareSemantic(b.sem, b.values[i], cell) == 0
+		} else {
+			matched = matchJoinScalar(&b.values[i], cell)
+		}
+		if matched {
 			dst = append(dst, makeJoinProbePair(probeIdx, b.rows[i]))
 			found++
 		}
@@ -240,10 +246,16 @@ func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, 
 // hasHash reports whether cell has any matching build row using a precomputed
 // canonical hash h.
 func (b *joinBuild) hasHash(cell scalar, h uint64) bool {
-	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
+	if b.allInt64 && b.sem == semanticDefault && cell.kind == kindNumber && cell.isInt {
 		return b.hasInt64Hash(cell.ival, h)
 	}
 	for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
+		if b.sem != semanticDefault {
+			if compareSemantic(b.sem, b.values[i], cell) == 0 {
+				return true
+			}
+			continue
+		}
 		if matchJoinScalar(&b.values[i], cell) {
 			return true
 		}
@@ -285,6 +297,9 @@ func (b *joinBuild) hasInt64Hash(want int64, h uint64) bool {
 }
 
 func (b *joinBuild) canonicalHash(cell scalar) uint64 {
+	if b.sem != semanticDefault {
+		return hashSemanticValue(b.seed, b.sem, cell)
+	}
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
 		return hashExactJoinInt64(b.seed, cell.ival)
 	}

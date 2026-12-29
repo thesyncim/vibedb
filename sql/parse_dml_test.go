@@ -474,8 +474,15 @@ func TestDeclaredColumnUpdateAssignments(t *testing.T) {
 		statement.Update.Assignments[2].Value.Kind != OperandNull {
 		t.Fatalf("assignments = %#v", statement.Update.Assignments)
 	}
-	if _, err := ParseStatement(`SELECT id FROM employees WHERE note = NULL`); err == nil {
-		t.Fatal("comparison accepted NULL after assignment-only support")
+	nullCmp, err := ParseStatement(`SELECT id FROM employees WHERE note = NULL`)
+	if err != nil {
+		t.Fatalf("comparison rejected NULL under standard 3VL: %v", err)
+	}
+	if nullCmp.Select == nil || nullCmp.Select.Where == nil ||
+		nullCmp.Select.Where.Kind != ExprScalarCompare ||
+		nullCmp.Select.Where.ScalarRight == nil ||
+		nullCmp.Select.Where.ScalarRight.Kind != ScalarNull {
+		t.Fatalf("unexpected NULL comparison AST: %#v", nullCmp.Select)
 	}
 }
 

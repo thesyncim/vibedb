@@ -138,6 +138,7 @@ func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJo
 		stage.comparisons = append(stage.comparisons, relationJoinComparison{
 			left: expr.Path, right: expr.RightPath,
 			op: Op(expr.Op), pos: expr.Value.Pos,
+			sem: mergeSemanticOrder(semanticOrderOf(expr.Path.Type), semanticOrderOf(expr.RightPath.Type)),
 		})
 	}
 	if expr.Kind == sqlast.ExprLike && expr.Value.Kind == sqlast.OperandString {

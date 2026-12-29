@@ -79,25 +79,38 @@ func (r *statementScalar) compileScalarSubquery(
 		correlated = true
 		depIndices = make([]int32, len(sub.Correlation.Bindings))
 		bindingPos = make([]int, len(sub.Correlation.Bindings))
+		childOuterParams := make([]outerParamBinding, len(sub.Correlation.Bindings))
 		for i := range sub.Correlation.Bindings {
 			b := &sub.Correlation.Bindings[i]
 			if b.Depth != 1 {
-				return 0, sqlast.NewFeatureNotSupportedError(
-					s.text, b.Pos,
-					"multi-level outer correlation inside SELECT scalar subqueries is not supported yet",
-				)
+				argIdx, ok := lookupOuterParamBinding(s, b)
+				if !ok {
+					return 0, sqlast.NewFeatureNotSupportedError(
+						s.text, b.Pos,
+						"multi-level outer correlation inside SELECT scalar subqueries is not supported yet",
+					)
+				}
+				depIndices[i] = ^int32(argIdx)
+				bindingPos[i] = b.Pos
+			} else {
+				outerPath := &sqlast.PathExpr{
+					Source:   b.Source,
+					Segments: b.Segments,
+					Pos:      b.Pos,
+				}
+				nodeIdx, depErr := r.compileDependency(s, outerPath, sqlast.AggNone, b.Pos)
+				if depErr != nil {
+					return 0, depErr
+				}
+				depIndices[i] = r.nodes[nodeIdx].dependency
+				bindingPos[i] = b.Pos
 			}
-			outerPath := &sqlast.PathExpr{
-				Source:   b.Source,
-				Segments: b.Segments,
-				Pos:      b.Pos,
+			childOuterParams[i] = outerParamBinding{
+				depth:    b.Depth,
+				source:   b.Source,
+				segments: b.Segments,
+				argIdx:   sub.Params + i,
 			}
-			nodeIdx, depErr := r.compileDependency(s, outerPath, sqlast.AggNone, b.Pos)
-			if depErr != nil {
-				return 0, depErr
-			}
-			depIndices[i] = r.nodes[nodeIdx].dependency
-			bindingPos[i] = b.Pos
 		}
 		cloned, cloneErr := cloneCorrelatedScalarSubquery(s.text, sub)
 		if cloneErr != nil {
@@ -106,6 +119,7 @@ func (r *statementScalar) compileScalarSubquery(
 		childStmt, err = prepareTreeInContext(
 			s.text, &cloned, childLimit, s.cteCatalog(),
 			s.paramBase+sub.ParamBase, nil,
+			unknownOutputPrepareMode{outerParams: childOuterParams},
 		)
 	} else {
 		childStmt, err = prepareTreeInContext(
@@ -230,6 +244,11 @@ func (sub *statementScalarSubquery) runSingle(
 		copy(sub.args[:sub.origParams], ctx.args[sub.paramBase:sub.paramBase+sub.origParams])
 	}
 	for b, depIdx := range sub.depIndices {
+		if depIdx < 0 {
+			// Inherited from an outer query level: already bound in ctx.args.
+			sub.args[sub.origParams+b] = ctx.args[^depIdx]
+			continue
+		}
 		cell := result.Columns[depIdx].Cells[row]
 		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b],
 			b < len(sub.containerOK) && sub.containerOK[b])
@@ -295,6 +314,21 @@ func (sub *statementScalarSubquery) runSingle(
 		return statementScalarValue{}, &CardinalityViolationError{}
 	}
 	return val, nil
+}
+
+func lookupOuterParamBinding(s *Statement, b *sqlast.CorrelationBinding) (int, bool) {
+	if s == nil || s.nested == nil || b == nil {
+		return 0, false
+	}
+	wantDepth := b.Depth - 1
+	for i := range s.nested.outerParams {
+		o := &s.nested.outerParams[i]
+		if o.depth == wantDepth && o.source == b.Source &&
+			lateralSegmentsEqual(o.segments, b.Segments) {
+			return o.argIdx, true
+		}
+	}
+	return 0, false
 }
 
 func bindScalarSubqueryCorrelationCell(

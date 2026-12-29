@@ -331,13 +331,46 @@ func TestDeclaredReturningRowAssignments(t *testing.T) {
 			const del = "DELETE FROM tally WHERE id=2 RETURNING *"
 			rows, err = db.QueryContext(ctx, del)
 			check(del, rows, err, 2, 10, 8)
-			for _, q := range []string{
-				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
-				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING v.*",
-				"DELETE FROM tally AS t USING (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
-			} {
-				if _, err := db.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "joined source columns") {
-					t.Fatalf("unsafe joined projection %s: %v", q, err)
+			{
+				rows, err = db.QueryContext(ctx, "UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *")
+				if err != nil {
+					t.Fatal("UPDATE FROM RETURNING *:", err)
+				}
+				cols, err := rows.Columns()
+				if err != nil || !slices.Equal(cols, []string{"id", "z", "a", "label", "i"}) {
+					rows.Close()
+					t.Fatalf("UPDATE FROM RETURNING * cols = %v, %v", cols, err)
+				}
+				var id, z, a, vi int
+				var label string
+				if !rows.Next() || rows.Scan(&id, &z, &a, &label, &vi) != nil || id != 1 || z != 42 || a != 9 || label != "dog" || vi != 9 {
+					rows.Close()
+					t.Fatalf("UPDATE FROM RETURNING * row = (%d,%d,%d,%q,%d), err=%v", id, z, a, label, vi, rows.Err())
+				}
+				rows.Close()
+
+				var only int
+				if err := db.QueryRowContext(ctx, "UPDATE tally AS t SET z=43 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING v.*").Scan(&only); err != nil || only != 9 {
+					t.Fatalf("UPDATE FROM RETURNING v.* = %d, %v", only, err)
+				}
+
+				rows, err = db.QueryContext(ctx, "DELETE FROM tally AS t USING (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *")
+				if err != nil {
+					t.Fatal("DELETE USING RETURNING *:", err)
+				}
+				cols, err = rows.Columns()
+				if err != nil || !slices.Equal(cols, []string{"id", "z", "a", "label", "i"}) {
+					rows.Close()
+					t.Fatalf("DELETE USING RETURNING * cols = %v, %v", cols, err)
+				}
+				if !rows.Next() || rows.Scan(&id, &z, &a, &label, &vi) != nil || id != 1 || z != 43 || a != 9 || label != "dog" || vi != 9 {
+					rows.Close()
+					t.Fatalf("DELETE USING RETURNING * row = (%d,%d,%d,%q,%d), err=%v", id, z, a, label, vi, rows.Err())
+				}
+				rows.Close()
+				// Re-insert so the rest of the test sees the original row.
+				if _, err := db.ExecContext(ctx, "INSERT INTO tally (id,z,a,label) VALUES (1,42,9,'dog')"); err != nil {
+					t.Fatal(err)
 				}
 			}
 			const joined = "UPDATE tally AS t SET z=v.i+1 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING t.z, v.i, t.z+v.i"

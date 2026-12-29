@@ -361,7 +361,7 @@ func (b *joinBinding) matches(cell scalar, pr *joinProbe) bool {
 	}
 	switch b.mode {
 	case joinBindSet:
-		return memberOf(b.lits, cell)
+		return memberOfSemantic(b.sem, b.lits, cell)
 	case joinBindProbe:
 		// One binding names one inner table, so the backend is fixed for
 		// the whole execution and this branch is perfectly predicted rather
@@ -413,7 +413,7 @@ func (b *joinBinding) sqlComparisonError(
 	slot int,
 	origin joinOrigin,
 ) error {
-	if cell.kind == kindNull || b.sqlInnerKinds == 0 {
+	if b.sem == semanticJSONB || cell.kind == kindNull || b.sqlInnerKinds == 0 {
 		return nil
 	}
 	leftBit := uint8(1 << uint(cell.kind-1))
@@ -505,6 +505,18 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 // short-set linear scan and long-set binary search, reading a binding's
 // alternatives instead of a compiled node's.
 func memberOf(lits []scalar, cell scalar) bool {
+	return memberOfSemantic(semanticDefault, lits, cell)
+}
+
+func memberOfSemantic(sem semanticOrder, lits []scalar, cell scalar) bool {
+	if sem != semanticDefault {
+		for i := range lits {
+			if compareSemantic(sem, lits[i], cell) == 0 {
+				return true
+			}
+		}
+		return false
+	}
 	if len(lits) <= inLinearMax {
 		for i := range lits {
 			if compareScalar(lits[i], cell) == 0 {

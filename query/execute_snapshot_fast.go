@@ -136,7 +136,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
-	if p.where != nil || !p.grouped || len(p.groupCols) != 1 || len(p.columns) != 2 {
+	if p.where != nil || !p.grouped || len(p.groupOrders) != 0 || len(p.groupCols) != 1 || len(p.columns) != 2 {
 		return false, nil
 	}
 	projected, countColumn := false, -1

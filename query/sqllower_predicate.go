@@ -328,8 +328,10 @@ func (s *Statement) pathCompareForm(e *sqlast.Expr) (leafForm, error) {
 			s.c.not(IsNull(right)),
 		),
 	}
+	p := comparePaths(left, Op(e.Op), right, operatorPos)
+	p.sem = mergeSemanticOrder(semanticOrderOf(e.Path.Type), semanticOrderOf(e.RightPath.Type))
 	return leafForm{
-		pred:  comparePaths(left, Op(e.Op), right, operatorPos),
+		pred:  p,
 		guard: guard,
 	}, nil
 }
@@ -593,9 +595,12 @@ func (s *Statement) subqueryCompareForm(e *sqlast.Expr) (leafForm, error) {
 	if sub == nil {
 		return leafForm{}, fmt.Errorf("query: missing prepared scalar subquery")
 	}
+	sem := semanticOrderOf(e.Path.Type)
 	if sub.preview {
+		p := Cmp(s.spec(e.Path), Op(e.Op), int64(0))
+		p.sem = sem
 		return leafForm{
-			pred:  Cmp(s.spec(e.Path), Op(e.Op), int64(0)),
+			pred:  p,
 			guard: s.c.not(IsNull(s.spec(e.Path))),
 		}, nil
 	}
@@ -603,8 +608,10 @@ func (s *Statement) subqueryCompareForm(e *sqlast.Expr) (leafForm, error) {
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
 	spec := s.spec(e.Path)
+	p := Cmp(spec, Op(e.Op), sub.values[0])
+	p.sem = sem
 	return leafForm{
-		pred:  Cmp(spec, Op(e.Op), sub.values[0]),
+		pred:  p,
 		guard: s.c.not(IsNull(spec)),
 	}, nil
 }
@@ -614,14 +621,19 @@ func (s *Statement) subqueryInForm(e *sqlast.Expr, spec string) (leafForm, error
 	if sub == nil {
 		return leafForm{}, fmt.Errorf("query: missing prepared IN subquery")
 	}
+	sem := semanticOrderOf(e.Path.Type)
 	if sub.preview {
+		p := In(spec, int64(0))
+		p.sem = sem
 		return leafForm{
-			pred:  In(spec, int64(0)),
+			pred:  p,
 			guard: s.c.not(IsNull(spec)),
 		}, nil
 	}
+	p := In(spec, sub.values...)
+	p.sem = sem
 	return leafForm{
-		pred:    In(spec, sub.values...),
+		pred:    p,
 		guard:   s.c.not(IsNull(spec)),
 		noFalse: sub.hasNull,
 	}, nil
@@ -644,8 +656,10 @@ func (s *Statement) compareForm(
 		// shape can still arrive, and it means what SQL means.
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
+	p := Cmp(spec, Op(op), value)
+	p.sem = semanticOrderOf(path.Type)
 	return leafForm{
-		pred:  Cmp(spec, Op(op), value),
+		pred:  p,
 		guard: s.c.not(IsNull(spec)),
 	}, nil
 }
@@ -672,8 +686,10 @@ func (s *Statement) inForm(e *sqlast.Expr, spec string, args []any) (leafForm, e
 		}
 		values = append(values, value)
 	}
+	p := In(spec, values...)
+	p.sem = semanticOrderOf(e.Path.Type)
 	return leafForm{
-		pred:    In(spec, values...),
+		pred:    p,
 		guard:   s.c.not(IsNull(spec)),
 		noFalse: nullAlternative,
 	}, nil

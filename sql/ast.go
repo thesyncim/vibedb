@@ -118,6 +118,7 @@ type SelectExtensions struct {
 	GroupByScalars []*ScalarExpr
 	AsOf           *AsOfSystemTime
 	LockTables     []string
+	FetchWithTies  bool
 }
 
 // DistinctOnExprs returns the DISTINCT ON keys, or nil when absent.
@@ -151,6 +152,11 @@ func (s *SelectStmt) LockTables() []string {
 		return nil
 	}
 	return s.Extensions.LockTables
+}
+
+// FetchWithTies reports whether the row cap came from FETCH ... WITH TIES.
+func (s *SelectStmt) FetchWithTies() bool {
+	return s != nil && s.Extensions != nil && s.Extensions.FetchWithTies
 }
 
 // A WithClause owns the common table expressions declared for one SELECT. Its
