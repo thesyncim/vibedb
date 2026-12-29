@@ -52,7 +52,7 @@ require (
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/thesyncim/vibecodec v0.8.0 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
-	github.com/thesyncim/vibeexpr v0.4.0 // indirect
+	github.com/thesyncim/vibeexpr v0.5.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibemem v0.3.3 // indirect
 	github.com/thesyncim/vibetin v0.4.0 // indirect

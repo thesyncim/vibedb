@@ -8,7 +8,7 @@ require (
 	github.com/thesyncim/vibecodec v0.8.0
 	github.com/thesyncim/vibedb-corpus v0.3.1
 	github.com/thesyncim/vibedb-ext v0.8.1
-	github.com/thesyncim/vibeexpr v0.4.0
+	github.com/thesyncim/vibeexpr v0.5.0
 	github.com/thesyncim/vibegraph v0.4.0
 	github.com/thesyncim/vibejson v0.12.0
 	github.com/thesyncim/vibekit v0.8.0
