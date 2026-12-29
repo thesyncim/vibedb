@@ -392,14 +392,18 @@ func (d *database) loadCatalogTableMetasLocked(paths *protectedStoragePaths) err
 }
 
 func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths) error {
-	replicatedApply := d.catalog.getReplicatedApply()
-	replicatedChildApply := d.catalog.getReplicatedChildApply()
-	replicatedShardStore := d.catalog.getReplicatedShardStore()
-	registerPair := func(meta *replicatedApplyMeta, prefix string) error {
+	rs := currentReplicatedStorageSeam()
+	if rs == nil {
+		return nil
+	}
+	registerPair := func(spec ReplicatedStorageSpec, prefix string) error {
 		for _, pair := range [...]struct{ path, owner string }{
-			{d.replicatedApplyPath(meta), prefix + "apply"},
-			{d.replicatedCapturePath(meta), prefix + "capture"},
+			{spec.ApplyPath, prefix + "apply"},
+			{spec.CapturePath, prefix + "capture"},
 		} {
+			if pair.path == "" {
+				continue
+			}
 			if previous, duplicate := paths.get(pair.path); duplicate {
 				return fmt.Errorf("vibedb: SQL catalog storage %q aliases %s storage %q", previous, pair.owner, filepath.Base(pair.path))
 			}
@@ -407,21 +411,22 @@ func (d *database) registerReplicatedCatalogAliases(paths *protectedStoragePaths
 		}
 		return nil
 	}
-	if replicatedApply != nil {
-		if err := registerPair(replicatedApply, "replicated "); err != nil {
-			return err
-		}
+	active, hasActive, err := rs.ActiveApplySpec(d.dataDir, d.catalog.catalogHost())
+	if err != nil {
+		return err
 	}
-	if replicatedChildApply != nil {
-		if replicatedApply != nil {
-			return ErrReplicatedApplyMismatch
-		}
-		if err := replicatedChildApply.validate(replicatedShardStore); err != nil {
-			return err
-		}
-		if err := registerPair(replicatedChildApply, "reserved replicated "); err != nil {
-			return err
-		}
+	reserved, hasReserved, err := rs.ReservedApplySpec(d.dataDir, d.catalog.catalogHost())
+	if err != nil {
+		return err
+	}
+	if hasActive && hasReserved {
+		return ErrReplicatedApplyMismatch
+	}
+	if hasActive {
+		return registerPair(active, "replicated ")
+	}
+	if hasReserved {
+		return registerPair(reserved, "reserved replicated ")
 	}
 	return nil
 }
@@ -474,8 +479,10 @@ func (d *database) finalizeOpenDatabaseLocked(
 	if err := removeStaleTxSpills(d.path); err != nil {
 		return fmt.Errorf("vibedb: remove stale transaction spill files: %w", err)
 	}
-	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {
-		return fmt.Errorf("vibedb: recover prepared schema target: %w", err)
+	if rs := currentReplicatedStorageSeam(); rs != nil {
+		if err := rs.AddSchemaStageProtection(d.dataDir, paths.set); err != nil {
+			return fmt.Errorf("vibedb: recover prepared schema target: %w", err)
+		}
 	}
 	// Namespace cleanup follows complete transaction membership validation and
 	// recovery. Before that proof, a catalog-omitted path may still be an
@@ -483,7 +490,7 @@ func (d *database) finalizeOpenDatabaseLocked(
 	if err := d.recoverOrphanedTableStorage(paths); err != nil {
 		return err
 	}
-	if replicatedShardStore := d.catalog.getReplicatedShardStore(); replicatedShardStore != nil {
+	if d.catalog.hasReplicatedShardStore() {
 		if err := d.validateReplicatedCatalog(); err != nil {
 			return fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
 		}

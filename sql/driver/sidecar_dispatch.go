@@ -412,10 +412,6 @@ func (d *database) sidecarsOnTruncateTableLocked(tableName string, t *table) {
 	d.pgftsOnTruncateTableLocked(tableName, t)
 }
 
-func (d *database) sidecarsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
-	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(tableName, t, seeds, false)
-}
-
 func (d *database) sidecarsOnPutSeedsMaybeSkipPGFTSLocked(tableName string, t *table, seeds []seedDocument, skipPGFTS bool) {
 	d.rangeOnPutSeedsLocked(tableName, t, seeds)
 	d.trgmOnPutSeedsLocked(tableName, t, seeds)

@@ -87,14 +87,6 @@ func (c *conn) rejectExistingSeedsForTable(
 	return c.rejectExistingSeedsMode(ctx, t.collection, seeds, t.isColumnar())
 }
 
-func (c *conn) rejectExistingSeeds(
-	ctx context.Context,
-	collection *durable.Table,
-	seeds []seedDocument,
-) error {
-	return c.rejectExistingSeedsMode(ctx, collection, seeds, false)
-}
-
 func (c *conn) rejectExistingSeedsMode(
 	ctx context.Context,
 	collection *durable.Table,
