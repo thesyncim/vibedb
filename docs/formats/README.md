@@ -167,7 +167,7 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `XCB2` | `0x32424358` | Distributed shuffle exchange block | LE; header CRC32C + conditional body CRC32C | Live | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) |
 | `VZT1` | `0x31545a56` | Zero-transcode shard streaming tunnel | LE; dual CRC32C (header + frame) | Live | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
 | `DBLM1` | `44 42 4c 4d 31` | Unified predicate-transfer Bloom filter (standalone and inside `VZT1`) | LE; header CRC32C over hdr+payload | Live | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go), [`zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
-| `EJI1` | `0x31494a45` | Portable verified `exprjit` IR wire frame | LE; trailing 4 B CRC32C | Live | [`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) |
+| `EJI1` | `0x31494a45` | Portable verified `exprjit` IR wire frame | LE; trailing 4 B CRC32C | Live | [`internal/exprjit/ir_wire.go`](https://github.com/thesyncim/vibeexpr/blob/main/ir_wire.go) |
 | `PJA1` | `0x31414a50` | Shard `exprjit` partial aggregate frame | LE; trailing 4 B CRC32C | Live | [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) |
 | `VDB1\x00\x01\x00\x00` | `56 44 42 31 00 01 00 00` | Native binary client wire protocol | Protocol-specific | Live | [`pgwire/binary_wire.go`](../../pgwire/binary_wire.go) |
 | `VDBCMD\x00\x00` | `56 44 42 43 4d 44 00 00` | Outer deterministic replication command | LE; 8 B `CRC32C \|\| ^CRC32C` | Live | [`internal/replication/command.go`](../../internal/replication/command.go) |

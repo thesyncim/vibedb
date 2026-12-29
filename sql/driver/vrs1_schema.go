@@ -3,12 +3,12 @@ package driver
 import (
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 

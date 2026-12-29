@@ -1,9 +1,9 @@
 package driver
 
 import (
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 // tryExecVRS1AggJIT executes eligible ungrouped aggregates and single-column

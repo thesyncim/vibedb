@@ -7,9 +7,9 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/paxblock"
 	"github.com/thesyncim/vibedb/store"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func querySingleInt64(t *testing.T, s *Session, sqlText string) int64 {

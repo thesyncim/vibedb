@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibecodec/colview"
-	"github.com/thesyncim/vibedb/internal/exprjit"
+	exprjit "github.com/thesyncim/vibeexpr"
 )
 
 func TestVRS1DirectPGv3PipelineParityAndZeroAllocs(t *testing.T) {
