@@ -9,6 +9,7 @@ require (
 	github.com/dgraph-io/badger/v4 v4.9.5
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibejson v0.11.1
+	github.com/thesyncim/vibekit v0.3.1
 	go.etcd.io/bbolt v1.5.0
 	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.51.0
@@ -48,12 +49,11 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	github.com/thesyncim/vibecodec v0.2.1 // indirect
+	github.com/thesyncim/vibecodec v0.3.0 // indirect
 	github.com/thesyncim/vibedb-corpus v0.2.0 // indirect
 	github.com/thesyncim/vibedb-ext v0.2.0 // indirect
 	github.com/thesyncim/vibeexpr v0.1.0 // indirect
 	github.com/thesyncim/vibegraph v0.2.0 // indirect
-	github.com/thesyncim/vibekit v0.3.1 // indirect
 	github.com/thesyncim/vibemem v0.2.0 // indirect
 	github.com/thesyncim/vibetin v0.1.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect

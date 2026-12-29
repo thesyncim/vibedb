@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibecodec/pipe"
 	exprjit "github.com/thesyncim/vibeexpr"
 )
 

@@ -64,7 +64,7 @@ not exist on `fbc9715d1`. Current live ownership is:
 | Package | Live contents at `fbc9715d1` |
 | --- | --- |
 | [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VSB1`, `VST1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
-| [`internal/codec`](../../internal/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
+| [`internal/codec`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`vibekit/delta`](https://github.com/thesyncim/vibekit/tree/main/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`internal/index`](../../internal/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
 | [`internal/colwire`](../../internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
@@ -79,7 +79,7 @@ not exist on `fbc9715d1`. Current live ownership is:
 | [`internal/splitartifact`](../../internal/splitartifact) | `VBSPREQ`/`VBSPRES` range-split streaming |
 | [`internal/paxblock`](../../internal/paxblock) | `PAX1` sealed columnar block |
 | [`internal/exprjit`](https://github.com/thesyncim/vibeexpr) | `EJI1` portable verified IR wire frame |
-| [`internal/backupimage`](../../internal/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
+| [`internal/backupimage`](https://github.com/thesyncim/vibecodec/tree/v0.3.0/backupimage) | `BKI1` chunked LZ4+CRC32C stream |
 | [`vibekit/crc32c`](https://github.com/thesyncim/vibekit/tree/main/crc32c) | Shared Castagnoli CRC32C table and helpers |
 
 ## Resolved collisions and remaining overlaps at `fbc9715d1`

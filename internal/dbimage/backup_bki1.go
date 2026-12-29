@@ -9,7 +9,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/backupimage"
+	"github.com/thesyncim/vibecodec/backupimage"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 

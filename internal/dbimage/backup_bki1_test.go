@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/backupimage"
+	"github.com/thesyncim/vibecodec/backupimage"
 )
 
 func makeBenchDBImageBytes(rows int) []byte {

@@ -647,7 +647,7 @@ and entry count (`u16 LE`). Maximum frame size is
 ## 2.9 Streaming backup (`BKI1`), cluster backups, and PITR (`VPIT`)
 
 Authoritative sources:
-[`internal/backupimage/stream.go`](../../internal/backupimage/stream.go),
+[`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go),
 [`internal/clusterbackup/certificate.go`](../../internal/clusterbackup/certificate.go),
 [`internal/clusterbackup/chunks.go`](../../internal/clusterbackup/chunks.go),
 [`internal/clusterbackup/consistent.go`](../../internal/clusterbackup/consistent.go),
@@ -782,7 +782,7 @@ Exclusive lock: `.manifest.lock`; staging: `staging/`; reader pins: `pins/`;
 | Node store & checkpoints | [`internal/raftstore/node_store.go`](../../internal/raftstore/node_store.go), [`node_store_checkpoint.go`](../../internal/raftstore/node_store_checkpoint.go), [`node_sequencer.go`](../../internal/raftstore/node_sequencer.go), [`ready_sync_darwin.go`](../../internal/raftstore/ready_sync_darwin.go), [`ready_sync_linux.go`](../../internal/raftstore/ready_sync_linux.go) | `NodeStore`, `Submission`, `publishCheckpointPinnedKey`, `syncReadyRecord` |
 | Replicated snapshots & `UCT1` | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_artifact_writer.go`](../../internal/replicatedstate/snapshot_artifact_writer.go), [`snapshot_artifact_reader.go`](../../internal/replicatedstate/snapshot_artifact_reader.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) | `WriteSnapshotArtifact`, `EncodeSnapshotChunkUCT1`, `DecodeSnapshotChunkUCT1Into` |
 | Snapshot WAL | [`snapshot/wal.go`](../../snapshot/wal.go) | `Position`, `ParsePosition`, `validWALTarget` |
-| Streaming backup (`BKI1`) | [`internal/backupimage/stream.go`](../../internal/backupimage/stream.go) | `Codec`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto` |
+| Streaming backup (`BKI1`) | [`internal/backupimage/stream.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/backupimage/stream.go) | `Codec`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto` |
 | Cluster backup | [`internal/clusterbackup/certificate.go`](../../internal/clusterbackup/certificate.go), [`chunks.go`](../../internal/clusterbackup/chunks.go), [`consistent.go`](../../internal/clusterbackup/consistent.go), [`staging_root.go`](../../internal/clusterbackup/staging_root.go) | `Certificate`, `ChunkRecipe`, `ConsistentCertificate`, `RestoreStagingPermit` |
 | PITR archive (`VPIT`) | [`internal/pitr/codec.go`](../../internal/pitr/codec.go) | `SegmentEncoder`, `SegmentDecoder`, `WALRecord` |
 | Corpus formats | [`corpus/delta/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/delta/format.go), [`corpus/lexstats/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/lexstats/format.go), [`corpus/recfile/format.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/recfile/format.go), [`corpus/manifest/schema.go`](https://github.com/thesyncim/vibedb-corpus/blob/main/manifest/schema.go) | `Header`, `GenerationManifest`, `ArtifactRef`, `DeltaRef`, `SidecarRef` |
