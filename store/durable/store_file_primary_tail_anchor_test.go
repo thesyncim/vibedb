@@ -341,10 +341,10 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 		t.Fatalf("leave system cut pending before certify: %v", err)
 	}
 	group.mu.Lock()
-	certErr := group.certifyLocked()
+	certErr := group.checkpointWALBackedLocked()
 	group.mu.Unlock()
 	if certErr != nil {
-		t.Fatalf("certifyLocked: %v", certErr)
+		t.Fatalf("checkpointWALBackedLocked: %v", certErr)
 	}
 	baseline := group.Stats()
 	err = group.UpdateConsecutive(

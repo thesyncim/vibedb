@@ -106,7 +106,7 @@ func newNormalBatchFixtureWithOptions(
 		{Name: "docs", Table: user.Table},
 	}
 	group, err := durable.NewCheckpointGroup(
-		log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+		log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +189,7 @@ func (f normalBatchFixture) crashReopen(t testing.TB) normalBatchFixture {
 	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
 		dir, durable.TxnLogOptions{}, requests,
 		[]string{systemTableName, "docs"},
-		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+		durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1668,7 +1668,7 @@ func TestApplyNormalBatchCheckpointRecoveryPublishesCompleteBatch(t *testing.T) 
 	if reopened.machine.Applied() != want.Applied {
 		t.Fatalf("recovered applied = %d, want %d", reopened.machine.Applied(), want.Applied)
 	}
-	if stats := reopened.group.Stats(); stats.LargestUpdateSpan != uint64(len(entries)) {
+	if stats := reopened.group.Stats(); stats.AppliedIndex != want.Applied || stats.CheckpointAppliedIndex != want.Applied {
 		t.Fatalf("recovered checkpoint-group stats = %+v", stats)
 	}
 	value, found, err := reopened.user.Table.AppendRaw(nil, []byte("k1"))

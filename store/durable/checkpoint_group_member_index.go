@@ -74,12 +74,6 @@ func (g *CheckpointGroup) memberForIndexDDL(member string) (*Table, error) {
 	if err := g.checkUsableLocked(); err != nil {
 		return nil, err
 	}
-	if !g.walBacked {
-		return nil, fmt.Errorf(
-			"%w: online index DDL requires a WAL-backed group",
-			ErrCheckpointGroupOwned,
-		)
-	}
 	c := g.memberByName(member)
 	if c == nil {
 		return nil, fmt.Errorf(

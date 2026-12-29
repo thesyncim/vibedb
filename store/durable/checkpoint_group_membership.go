@@ -124,10 +124,7 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	sourceCert := g.certificateLocked()
-	if g.walBacked {
-		sourceCert = g.walBackedCertificateLocked()
-	}
+	sourceCert := g.walBackedCertificateLocked()
 	record, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != witness ||
 		record.authorization != authorization {
@@ -163,19 +160,10 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
-	if g.walBacked {
-		if g.rootVectorSequence >= math.MaxUint64-2 {
-			return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
-		}
-	} else if g.sequence >= math.MaxUint64-1 || g.markerEpoch == math.MaxUint64 {
+	if g.rootVectorSequence >= math.MaxUint64-2 {
 		return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
 	}
-	currentCert := func() checkpointGroupCertificate {
-		if g.walBacked {
-			return g.walBackedCertificateLocked()
-		}
-		return g.certificateLocked()
-	}
+	currentCert := g.walBackedCertificateLocked
 	order := checkpointMembershipLockOrder(ordered)
 	lockCheckpointMembershipTables(order)
 	fast, fastErr := g.buildMembershipCertificate(currentCert(), ordered, authorization)
@@ -191,15 +179,8 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		}
 	}
 	unlockCheckpointMembershipTables(order)
-	if err := g.checkpointLocked(); err != nil {
+	if err := g.checkpointWALBackedLocked(); err != nil {
 		return CheckpointMembershipWitness{}, err
-	}
-	if !g.walBacked {
-		// An empty marker is essential: after a catalog-selected target reopen there
-		// must be no retained decision whose participants name the old stores.
-		if err := g.recycleMarkerLocked(); err != nil {
-			return CheckpointMembershipWitness{}, err
-		}
 	}
 	lockCheckpointMembershipTables(order)
 	defer unlockCheckpointMembershipTables(order)
@@ -341,68 +322,6 @@ func checkpointMembershipMembersFromTables(
 	return target, nil
 }
 
-func (l *TxnLog) selectCheckpointMembershipForRecovery(
-	file *os.File,
-	source checkpointGroupCertificate,
-	members []checkpointGroupMember,
-	authority checkpointMembershipRecoveryAuthority,
-) (checkpointGroupCertificate, error) {
-	if file == nil || source.sequence == math.MaxUint64 ||
-		authority.authorization == ([sha256.Size]byte{}) {
-		return checkpointGroupCertificate{}, ErrCheckpointMembershipTransition
-	}
-	record, err := l.openCheckpointMembershipCertificate()
-	if err != nil || checkpointMembershipWitness(record) != authority.witness ||
-		record.authorization != authority.authorization ||
-		record.source != checkpointMembershipSourceDigest(source) {
-		return checkpointGroupCertificate{}, errors.Join(ErrCheckpointMembershipTransition, err)
-	}
-	target, err := checkpointMembershipMembersFromTables(members)
-	if err != nil || record.target != checkpointMembershipTargetDigest(target) ||
-		!slices.EqualFunc(record.members, target, func(a, b checkpointMembershipMember) bool {
-			return a == b
-		}) {
-		return checkpointGroupCertificate{}, errors.Join(ErrCheckpointMembershipTransition, err)
-	}
-	selected := source
-	selected.sequence++
-	selected.members = members
-	// Retention seals bind membership lineage and cannot cross replacement.
-	selected.retentionApplied = 0
-	selected.retentionCommitment = [24]byte{}
-	if err := validateCheckpointGroupCertificateMembers(selected, members); err != nil {
-		return checkpointGroupCertificate{}, errors.Join(ErrCheckpointMembershipTransition, err)
-	}
-	encoded, err := encodeCheckpointGroupCertificate(selected)
-	if err != nil {
-		return checkpointGroupCertificate{}, errors.Join(ErrCheckpointMembershipTransition, err)
-	}
-	// A process restart may see a complete membership write whose caller
-	// never observed Sync. Fence that authority before publishing its target.
-	if err := l.syncCheckpointMembershipCertificate(record); err != nil {
-		return checkpointGroupCertificate{}, err
-	}
-	if _, err := file.WriteAt(
-		encoded, int64(selected.sequence%checkpointGroupSlots)*checkpointGroupSlotBytes,
-	); err != nil {
-		return checkpointGroupCertificate{}, journalCommitOutcomeUnknown(err)
-	}
-	if checkpointGroupFaultHook != nil {
-		if err := checkpointGroupFaultHook(checkpointGroupAfterCertificateWrite); err != nil {
-			return checkpointGroupCertificate{}, err
-		}
-	}
-	if err := pageio.DataSync(file); err != nil {
-		return checkpointGroupCertificate{}, journalCommitOutcomeUnknown(err)
-	}
-	if checkpointGroupFaultHook != nil {
-		if err := checkpointGroupFaultHook(checkpointGroupAfterCertificateSync); err != nil {
-			return checkpointGroupCertificate{}, err
-		}
-	}
-	return selected, nil
-}
-
 func (l *TxnLog) validateSelectedCheckpointMembership(
 	selected checkpointGroupCertificate,
 	members []checkpointGroupMember,
@@ -425,39 +344,6 @@ func (l *TxnLog) validateSelectedCheckpointMembership(
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
 	return nil
-}
-
-func (l *TxnLog) validCheckpointMembershipSuccessor(previous, selected checkpointGroupCertificate) bool {
-	if previous.sequence == math.MaxUint64 || previous.sequence+1 != selected.sequence ||
-		previous.applied != selected.applied ||
-		previous.txnHighWater != selected.txnHighWater ||
-		previous.txnBase != selected.txnBase ||
-		previous.markerEpoch != selected.markerEpoch ||
-		previous.markerID != selected.markerID ||
-		previous.seedApplied != selected.seedApplied ||
-		previous.seedState != selected.seedState ||
-		previous.seedMember != selected.seedMember ||
-		previous.maxApplySpan != selected.maxApplySpan ||
-		previous.maxSpanTxn != selected.maxSpanTxn ||
-		previous.maxSpanFirst != selected.maxSpanFirst ||
-		previous.maxSpanLast != selected.maxSpanLast ||
-		selected.retentionApplied != 0 || selected.retentionCommitment != ([24]byte{}) {
-		return false
-	}
-	record, err := l.openCheckpointMembershipCertificate()
-	if err != nil || record.source != checkpointMembershipSourceDigest(previous) ||
-		len(record.members) != len(selected.members) {
-		return false
-	}
-	for i := range selected.members {
-		member := selected.members[i]
-		if record.members[i].nameDigest != member.nameDigest ||
-			record.members[i].storeID != member.storeID ||
-			record.members[i].journalID != member.journalID {
-			return false
-		}
-	}
-	return true
 }
 
 func encodeCheckpointMembershipCertificate(c checkpointMembershipCertificate) ([]byte, error) {

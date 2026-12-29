@@ -193,11 +193,8 @@ func installWALBackedMemberFloors(
 	return nil
 }
 
-func checkpointGroupMemberLimit(walBacked bool) int {
-	if walBacked {
-		return storeio.RootVectorMaxMembers
-	}
-	return checkpointGroupMaxMembers
+func checkpointGroupMemberLimit(_ bool) int {
+	return storeio.RootVectorMaxMembers
 }
 
 var walBackedRetentionDomain = []byte("vibedb/checkpoint-group/wal-backed-retention/v1\x00")

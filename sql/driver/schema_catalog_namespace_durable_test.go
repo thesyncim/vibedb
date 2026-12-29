@@ -45,7 +45,7 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer log.Close()
-	group, err := durable.NewCheckpointGroup(log, source, durable.CheckpointGroupOptions{})
+	group, err := durable.NewCheckpointGroup(log, source, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 		requests[i] = durable.TransactionTableOpen{File: file, Options: durable.Options{}}
 	}
 	collections, recoveredLog, recovered, err := durable.OpenTablesWithCheckpointMembershipTransition(
-		dir, durable.TxnLogOptions{}, requests, []string{"system", "user"}, witness, authorization, durable.CheckpointGroupOptions{})
+		dir, durable.TxnLogOptions{}, requests, []string{"system", "user"}, witness, authorization, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,18 +55,6 @@ func CheckpointGroupNamesMembers(dir string, names []string) (hasSidecar bool, n
 			}
 		}
 	}
-	log := &TxnLog{root: root}
-	file, cert, certErr := log.openCheckpointGroupCertificate(os.O_RDONLY)
-	if certErr == nil {
-		_ = file.Close()
-		for _, member := range cert.members {
-			mark(member.nameDigest)
-		}
-		return true, named, nil
-	}
-	if !errors.Is(certErr, os.ErrNotExist) {
-		return true, nil, certErr
-	}
 	if _, statErr := root.Lstat(ExactRootVectorFilename); errors.Is(statErr, os.ErrNotExist) {
 		return false, nil, nil
 	} else if statErr != nil {
@@ -256,14 +244,10 @@ func (g *CheckpointGroup) AddMember(member NamedTable) error {
 }
 
 func (g *CheckpointGroup) addMemberLocked(member NamedTable) error {
-	sequence := g.sequence
-	if g.walBacked {
-		sequence = g.rootVectorSequence
-	}
-	if sequence > math.MaxUint64-2 {
+	if g.rootVectorSequence > math.MaxUint64-2 {
 		return ErrCheckpointGroupSequence
 	}
-	if err := g.checkpointLocked(); err != nil {
+	if err := g.checkpointWALBackedLocked(); err != nil {
 		return err
 	}
 	g.log.commitMu.Lock()
@@ -273,9 +257,6 @@ func (g *CheckpointGroup) addMemberLocked(member NamedTable) error {
 	}
 	if g.log.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, g.log.poison)
-	}
-	if !g.walBacked && (g.log.marker == nil || g.file == nil) {
-		return ErrCheckpointGroupCorrupt
 	}
 
 	c := member.Table
@@ -302,14 +283,11 @@ func (g *CheckpointGroup) addMemberLocked(member NamedTable) error {
 	if err := g.opts.checkMemberLane(member.Name, c); err != nil {
 		return err
 	}
-	if !g.walBacked && c.journal.Cursor() != 0 {
-		return fmt.Errorf("%w: lazy member %q journal is not empty", ErrTxnTable, member.Name)
-	}
 	if c.Len() != 0 {
 		return fmt.Errorf("%w: lazy member %q must be empty", ErrCheckpointGroupCorrupt, member.Name)
 	}
 	if c.Generation() == 0 || c.Generation() != c.DurableGeneration() ||
-		(g.walBacked && c.journal != nil && c.journal.Cursor() != 0) {
+		(c.journal != nil && c.journal.Cursor() != 0) {
 		return fmt.Errorf("%w: lazy member %q has unflushed state", ErrCheckpointGroupCorrupt, member.Name)
 	}
 	matches, err := storeio.FileMatchesDirectory(g.log.rootInfo, c.file)
@@ -321,7 +299,7 @@ func (g *CheckpointGroup) addMemberLocked(member NamedTable) error {
 	}
 	for _, existing := range g.members {
 		if existing.storeID == c.storeID ||
-			((!g.walBacked || c.journalID != ([16]byte{})) && existing.journalID == c.journalID) {
+			(c.journalID != ([16]byte{}) && existing.journalID == c.journalID) {
 			return fmt.Errorf("%w: duplicate member identity for %q", ErrTxnTable, member.Name)
 		}
 	}
@@ -342,20 +320,14 @@ func (g *CheckpointGroup) addMemberLocked(member NamedTable) error {
 	if err := g.log.validateCheckpointGroupDirectoryMembership(nextMembers); err != nil {
 		return err
 	}
-	if g.walBacked {
-		if err := g.publishWALMemberLocked(c, nextMembers, order); err != nil {
-			return err
-		}
-	} else if err := g.publishJournalMemberLocked(c, nextMembers); err != nil {
+	if err := g.publishWALMemberLocked(c, nextMembers, order); err != nil {
 		return err
 	}
 
 	g.log.registerTableLocked(c)
 	c.checkpointGroup.Store(g)
-	if g.walBacked {
-		// The new member's budget window starts at the add, not at zero.
-		c.walBackedRetiredBaseline.Store(c.walBackedRetiredBytes())
-	}
+	// The new member's budget window starts at the add, not at zero.
+	c.walBackedRetiredBaseline.Store(c.walBackedRetiredBytes())
 	g.members = nextMembers
 	g.namedMembers = checkpointNamedMembers(nextMembers)
 	g.rebuildNameIndex()
@@ -401,47 +373,5 @@ func (g *CheckpointGroup) publishWALMemberLocked(c *Table, nextMembers []checkpo
 	}
 
 	g.rootVectorSequence = selected.Sequence
-	return nil
-}
-
-func (g *CheckpointGroup) publishJournalMemberLocked(c *Table, nextMembers []checkpointGroupMember) error {
-	nextCert := g.certificateLocked()
-	nextCert.sequence = g.sequence + 1
-	nextCert.applied = g.certApplied.Load()
-	nextCert.txnHighWater = g.certTxn.Load()
-	nextCert.maxApplySpan = g.certMaxApplySpan
-	nextCert.maxSpanTxn = g.certMaxSpanTxn
-	nextCert.maxSpanFirst = g.certMaxSpanFirst
-	nextCert.maxSpanLast = g.certMaxSpanLast
-	nextCert.members = nextMembers
-	if nextCert.retentionApplied != 0 {
-		nextCert.retentionCommitment = checkpointRetentionSealCommitment(nextCert, nextCert.retentionApplied)
-	}
-
-	newFile, mayBePublished, err := g.log.createCheckpointGroupCertificate(nextCert)
-	if err != nil {
-		if mayBePublished {
-			return g.poisonLocked(journalCommitOutcomeUnknown(err))
-		}
-		return err
-	}
-	newInfo, statErr := newFile.Stat()
-	if statErr != nil {
-		_ = newFile.Close()
-		return g.poisonLocked(journalCommitOutcomeUnknown(statErr))
-	}
-	oldFile := g.file
-	g.file = newFile
-	g.fileInfo = newInfo
-	if oldFile != nil {
-		_ = oldFile.Close()
-	}
-
-	if c.journal != nil {
-		_ = c.journal.SetBufferedWrites(g.opts.BufferedJournalWrites)
-	}
-	c.pinCheckpointGroupAdaptiveJournalLocked()
-	g.sequence = nextCert.sequence
-	g.retentionCommitment = nextCert.retentionCommitment
 	return nil
 }

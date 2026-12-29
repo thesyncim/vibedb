@@ -729,42 +729,6 @@ func appendUniqueRecoveryBatch(
 	}
 }
 
-func TestCheckpointGroupSequentialRecoveryBudgetsEntries(
-	t *testing.T,
-) {
-	perOperation := uint64(primaryStructuralRetryLimit + 1)
-	for name, test := range map[string]struct {
-		entries uint64
-		want    uint64
-		ok      bool
-	}{
-		"empty": {
-			entries: 0, want: 0, ok: true,
-		},
-		"entries": {
-			entries: 3, want: 3 * perOperation, ok: true,
-		},
-		"largest fitting": {
-			entries: ^uint64(0) / perOperation,
-			want:    (^uint64(0) / perOperation) * perOperation,
-			ok:      true,
-		},
-		"multiplication overflow": {
-			entries: ^uint64(0)/perOperation + 1,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			got, ok := checkpointGroupSequentialRecoveryGenerationBudget(
-				test.entries,
-			)
-			if got != test.want || ok != test.ok {
-				t.Fatalf("budget = %d,%t, want %d,%t",
-					got, ok, test.want, test.ok)
-			}
-		})
-	}
-}
-
 func assertDurableRaw(
 	t *testing.T, collection *Table, key, want string,
 ) {

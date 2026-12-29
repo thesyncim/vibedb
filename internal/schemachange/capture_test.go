@@ -98,7 +98,7 @@ func newCaptureFixtureWithLimits(t testing.TB, checkpoint bool, documentBytes, b
 	f.options = replicatedstate.Options{MaxSessions: 128, RetryWindow: 8, TransitionCaptureTarget: f.target,
 		TxnLimits: durable.TxnLimits{MaxTables: 4, MaxDocuments: 133, MaxBytes: 64 << 20}}
 	if checkpoint {
-		f.options.CheckpointGroup, err = durable.NewCheckpointGroup(f.log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+		f.options.CheckpointGroup, err = durable.NewCheckpointGroup(f.log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -610,7 +610,7 @@ func reopenCaptureCrashImage(t *testing.T, f *captureFixture) (*SourceCapture, *
 		opens = append(opens, durable.TransactionTableOpen{File: file, Options: options[i]})
 	}
 	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(dir, durable.TxnLogOptions{}, opens,
-		[]string{replicatedstate.SystemTableName, "base", "other", "capture"}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+		[]string{replicatedstate.SystemTableName, "base", "other", "capture"}, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,12 +646,7 @@ func TestCaptureAbortCrashRecoveryNeverPoisonsNextWrite(t *testing.T) {
 		phase       durable.CheckpointGroupFaultPhaseForFacadeTest
 		duringApply bool
 	}{
-		{"prepare", durable.CheckpointGroupFaultAfterPrepareAppendForFacadeTest, true},
 		{"decision", durable.CheckpointGroupFaultAfterDecisionAppendForFacadeTest, true},
-		{"journal_sync", durable.CheckpointGroupFaultAfterJournalSyncForFacadeTest, false},
-		{"physical", durable.CheckpointGroupFaultAfterPhysicalCheckpointForFacadeTest, false},
-		{"certificate_write", durable.CheckpointGroupFaultAfterCertificateWriteForFacadeTest, false},
-		{"certificate_sync", durable.CheckpointGroupFaultAfterCertificateSyncForFacadeTest, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newCaptureFixture(t, true)
@@ -788,7 +783,6 @@ func TestCaptureFinishExactCutAndReopen(t *testing.T) {
 
 func TestCaptureFinishCrashRecovery(t *testing.T) {
 	for _, phase := range []durable.CheckpointGroupFaultPhaseForFacadeTest{
-		durable.CheckpointGroupFaultAfterPrepareAppendForFacadeTest,
 		durable.CheckpointGroupFaultAfterDecisionAppendForFacadeTest,
 	} {
 		t.Run(fmt.Sprint(phase), func(t *testing.T) {

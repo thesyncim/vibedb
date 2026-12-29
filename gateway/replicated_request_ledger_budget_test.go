@@ -75,7 +75,7 @@ func newBudgetLedgerMachine(t *testing.T, capacity, cleanupReserve uint64) *repl
 	group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
 		{Name: replicatedstate.SystemTableName, Table: system.Table},
 		{Name: "docs", Table: user.Table},
-	}, durable.CheckpointGroupOptions{CheckpointEvery: 1 << 20, BufferedJournalWrites: true})
+	}, durable.CheckpointGroupOptions{CheckpointEvery: 1 << 20, WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}

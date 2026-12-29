@@ -254,7 +254,7 @@ func newRelationBundleFixtureWithSystemOptions(
 	var group *durable.CheckpointGroup
 	if checkpoint {
 		group, err = durable.NewCheckpointGroup(
-			log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+			log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -1643,7 +1643,7 @@ func assertRecoveredRelationBundleCut(
 			{File: files[2], Options: durable.Options{}},
 		},
 		[]string{systemTableName, "base", "global"},
-		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
+		durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1715,12 +1715,7 @@ func TestRelationBundleCheckpointCrashPhasesNeverRecoverSkew(t *testing.T) {
 		phase       durable.CheckpointGroupFaultPhaseForFacadeTest
 		duringApply bool
 	}{
-		{"prepare_append", durable.CheckpointGroupFaultAfterPrepareAppendForFacadeTest, true},
 		{"decision_append", durable.CheckpointGroupFaultAfterDecisionAppendForFacadeTest, true},
-		{"journal_sync", durable.CheckpointGroupFaultAfterJournalSyncForFacadeTest, false},
-		{"physical_checkpoint", durable.CheckpointGroupFaultAfterPhysicalCheckpointForFacadeTest, false},
-		{"certificate_write", durable.CheckpointGroupFaultAfterCertificateWriteForFacadeTest, false},
-		{"certificate_sync", durable.CheckpointGroupFaultAfterCertificateSyncForFacadeTest, false},
 	}
 	for _, test := range phases {
 		t.Run(test.name, func(t *testing.T) {

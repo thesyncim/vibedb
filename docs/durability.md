@@ -216,10 +216,9 @@ moves a journal-backed reader back to an older checkpoint.
 ## Replicated checkpoints
 
 RF3 persists commands via [Raft consensus](design/replication.md) and
-applies committed changes in memory. A group certificate
-(`checkpoint.vgc`) or exact-root vector (`checkpoint.roots`) defines
-the durable starting point from which recovery replays later committed
-entries.
+applies committed changes in memory. An exact-root vector
+(`checkpoint.roots`) defines the durable starting point from which
+recovery replays later committed entries.
 
 ### Root selection and retention
 

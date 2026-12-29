@@ -323,7 +323,7 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
 		{Name: systemTableName, Table: system.Table},
 		{Name: "docs", Table: user.Table},
-	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024, WALBacked: true, WALBackedAdoptExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}

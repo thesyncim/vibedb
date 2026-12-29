@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func newCheckpointGroupTestStore(
@@ -154,9 +156,9 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 
 	t.Run("maximum", func(t *testing.T) {
 		_, members, log := newCheckpointGroupTestResources(
-			t, names(checkpointGroupMaxMembers)...,
+			t, names(storeio.RootVectorMaxMembers)...,
 		)
-		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{})
+		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{WALBackedAdoptExisting: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,17 +166,17 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 	})
 
 	t.Run("one-over", func(t *testing.T) {
-		requests := make([]TransactionTableOpen, checkpointGroupMaxMembers+1)
+		requests := make([]TransactionTableOpen, storeio.RootVectorMaxMembers+1)
 		if _, _, _, err := OpenTablesWithCheckpointGroup(
 			filepath.Join(t.TempDir(), "must-not-open"), TxnLogOptions{},
-			requests, names(checkpointGroupMaxMembers+1), CheckpointGroupOptions{},
+			requests, names(storeio.RootVectorMaxMembers+1), CheckpointGroupOptions{},
 		); !errors.Is(err, ErrTxnTable) {
 			t.Fatalf("oversized recovery admission = %v", err)
 		}
 		dir, members, log := newCheckpointGroupTestResources(
-			t, names(checkpointGroupMaxMembers+1)...,
+			t, names(storeio.RootVectorMaxMembers+1)...,
 		)
-		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{})
+		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{WALBackedAdoptExisting: true})
 		if group != nil || !errors.Is(err, ErrTxnTable) {
 			t.Fatalf("oversized group=%v err=%v", group, err)
 		}

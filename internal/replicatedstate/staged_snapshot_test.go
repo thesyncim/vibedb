@@ -421,7 +421,7 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 		{Name: TransitionCaptureTableName, Table: capture},
 	}
 	group, err := durable.NewSeededCheckpointGroup(
-		txnLog, members, seed, durable.CheckpointGroupOptions{},
+		txnLog, members, seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -478,10 +478,11 @@ func TestPreparedStagedSnapshotGenerationFenceRejectsMutationBeforeAttach(t *tes
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = txnLog.Close() })
+	machineOpts := stagedSnapshotMachineOptions(t, dir, user)
 	prepared, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
 		UserTable{Name: "docs", Target: user}, txnLog,
-		stagedSnapshotMachineOptions(t, dir, user),
+		machineOpts,
 		StagedSnapshotCut{
 			Applied: 9, Term: 4,
 			EntryDigest: sha256.Sum256([]byte("generation-fenced-seed")),
@@ -501,13 +502,17 @@ func TestPreparedStagedSnapshotGenerationFenceRejectsMutationBeforeAttach(t *tes
 			Table: user.Table, Generation: prepared.UserGeneration(),
 		}},
 	}
+	members := []durable.NamedTable{
+		{Name: SystemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
+	}
+	if capTbl := machineOpts.TransitionCaptureTarget.Table; capTbl != nil {
+		members = append(members, durable.NamedTable{Name: TransitionCaptureTableName, Table: capTbl})
+	}
 	group, err := durable.NewSeededCheckpointGroup(
 		txnLog,
-		[]durable.NamedTable{
-			{Name: SystemTableName, Table: system.Table},
-			{Name: "docs", Table: user.Table},
-		},
-		seed, durable.CheckpointGroupOptions{},
+		members,
+		seed, durable.CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true},
 	)
 	if group != nil || !errors.Is(err, durable.ErrCheckpointGroupSeedChanged) ||
 		system.Table.Len() != 0 {
