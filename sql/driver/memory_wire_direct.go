@@ -166,6 +166,25 @@ func (d *memoryColumns) isIntCol(slot int) bool {
 	return d.fields[slot].text == nil
 }
 
+func exprCompareOp(op sqlast.CmpOp) (exprjit.Op, bool) {
+	switch op {
+	case sqlast.OpEq:
+		return exprjit.OpEq, true
+	case sqlast.OpNe:
+		return exprjit.OpNe, true
+	case sqlast.OpLt:
+		return exprjit.OpLt, true
+	case sqlast.OpLe:
+		return exprjit.OpLe, true
+	case sqlast.OpGt:
+		return exprjit.OpGt, true
+	case sqlast.OpGe:
+		return exprjit.OpGe, true
+	default:
+		return 0, false
+	}
+}
+
 // compileFilterExpr lowers a simple WHERE predicate over integer columns
 // of d into an exprjit DAG reusing e.wireProg / e.optNodes.
 func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *MemoryFastExecutor) (int, int, bool) {
@@ -175,6 +194,14 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 	nodes := e.optNodes[:0]
 	var colMap [exprjit.MaxCols]int
 	numCols := 0
+	push := func(n exprjit.Node) (int32, bool) {
+		if len(nodes) >= exprjit.MaxOps {
+			return -1, false
+		}
+		idx := int32(len(nodes))
+		nodes = append(nodes, n)
+		return idx, true
+	}
 	colNode := func(slot int) (int32, bool) {
 		if !d.isIntCol(slot) {
 			return -1, false
@@ -184,87 +211,66 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				return int32(i), true
 			}
 		}
-		if numCols >= exprjit.MaxCols || len(nodes) >= exprjit.MaxOps {
+		if numCols >= exprjit.MaxCols {
 			return -1, false
 		}
 		colMap[numCols] = slot
 		e.wireCols[numCols] = slot
-		idx := int32(len(nodes))
-		nodes = append(nodes, exprjit.ColRef(uint8(numCols)))
+		idx, ok := push(exprjit.ColRef(uint8(numCols)))
+		if !ok {
+			return -1, false
+		}
 		numCols++
 		return idx, true
 	}
-	// Reserve column refs in a deterministic pass, then build expressions.
 	var lower func(ex *sqlast.Expr) (int32, bool)
 	lower = func(ex *sqlast.Expr) (int32, bool) {
 		if ex == nil || ex.Subquery != nil || ex.RightPath != nil {
 			return -1, false
 		}
-		maybeNegate := func(idx int32, negated bool) (int32, bool) {
-			if !negated {
-				return idx, true
-			}
-			if len(nodes)+1 > exprjit.MaxOps {
-				return -1, false
-			}
-			nIdx := int32(len(nodes))
-			nodes = append(nodes, exprjit.Unary(exprjit.OpNot, idx))
-			return nIdx, true
-		}
 		switch ex.Kind {
 		case sqlast.ExprCompare:
-			slot := d.colSlot(ex.Path)
-			lhs, ok := colNode(slot)
+			lhs, ok := colNode(d.colSlot(ex.Path))
 			if !ok {
 				return -1, false
 			}
 			rhsVal, ok := columnInt(&ex.Value, args)
-			if !ok || len(nodes)+2 > exprjit.MaxOps {
+			op, opOK := exprCompareOp(ex.Op)
+			if !ok || !opOK {
 				return -1, false
 			}
-			rhs := int32(len(nodes))
-			nodes = append(nodes, exprjit.ConstI64(rhsVal))
-			var op exprjit.Op
-			switch ex.Op {
-			case sqlast.OpEq:
-				op = exprjit.OpEq
-			case sqlast.OpNe:
-				op = exprjit.OpNe
-			case sqlast.OpLt:
-				op = exprjit.OpLt
-			case sqlast.OpLe:
-				op = exprjit.OpLe
-			case sqlast.OpGt:
-				op = exprjit.OpGt
-			case sqlast.OpGe:
-				op = exprjit.OpGe
-			default:
+			rhs, ok := push(exprjit.ConstI64(rhsVal))
+			if !ok {
 				return -1, false
 			}
-			idx := int32(len(nodes))
-			nodes = append(nodes, exprjit.Binary(op, lhs, rhs))
-			return maybeNegate(idx, ex.Negated)
+			idx, ok := push(exprjit.Binary(op, lhs, rhs))
+			if !ok || !ex.Negated {
+				return idx, ok
+			}
+			return push(exprjit.Unary(exprjit.OpNot, idx))
 		case sqlast.ExprBetween:
 			if len(ex.List) != 2 {
 				return -1, false
 			}
-			slot := d.colSlot(ex.Path)
-			lhs, ok := colNode(slot)
+			lhs, ok := colNode(d.colSlot(ex.Path))
 			if !ok {
 				return -1, false
 			}
 			loVal, ok1 := columnInt(&ex.List[0], args)
 			hiVal, ok2 := columnInt(&ex.List[1], args)
-			if !ok1 || !ok2 || len(nodes)+3 > exprjit.MaxOps {
+			if !ok1 || !ok2 {
 				return -1, false
 			}
-			lo := int32(len(nodes))
-			nodes = append(nodes, exprjit.ConstI64(loVal))
-			hi := int32(len(nodes))
-			nodes = append(nodes, exprjit.ConstI64(hiVal))
-			idx := int32(len(nodes))
-			nodes = append(nodes, exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
-			return maybeNegate(idx, ex.Negated)
+			lo, ok1 := push(exprjit.ConstI64(loVal))
+			hi, ok2 := push(exprjit.ConstI64(hiVal))
+			if !ok1 || !ok2 {
+				return -1, false
+			}
+			idx, ok := push(exprjit.Ternary(exprjit.OpBetween, lhs, lo, hi))
+			if !ok || !ex.Negated {
+				return idx, ok
+			}
+			return push(exprjit.Unary(exprjit.OpNot, idx))
 		case sqlast.ExprAnd, sqlast.ExprOr:
 			if len(ex.Kids) == 0 {
 				return -1, false
@@ -281,13 +287,8 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				}
 				if acc < 0 {
 					acc = sub
-				} else {
-					if len(nodes)+1 > exprjit.MaxOps {
-						return -1, false
-					}
-					nxt := int32(len(nodes))
-					nodes = append(nodes, exprjit.Binary(comb, acc, sub))
-					acc = nxt
+				} else if acc, ok = push(exprjit.Binary(comb, acc, sub)); !ok {
+					return -1, false
 				}
 			}
 			return acc, true
@@ -296,12 +297,10 @@ func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *Mem
 				return -1, false
 			}
 			sub, ok := lower(ex.Kids[0])
-			if !ok || len(nodes)+1 > exprjit.MaxOps {
+			if !ok {
 				return -1, false
 			}
-			nxt := int32(len(nodes))
-			nodes = append(nodes, exprjit.Unary(exprjit.OpNot, sub))
-			return nxt, true
+			return push(exprjit.Unary(exprjit.OpNot, sub))
 		default:
 			return -1, false
 		}
@@ -358,6 +357,23 @@ func (d *memoryColumns) singleIntAggSlot(cols []sqlast.ResultColumn, keySlot int
 		}
 	}
 	return valSlot, true
+}
+
+func appendPGDirectAgg(dst []byte, agg sqlast.AggKind, cnt uint64, sum, minV, maxV int64, oid int32, fmtCode int16) ([]byte, bool) {
+	switch agg {
+	case sqlast.AggCount:
+		return appendPGDirectInt64(dst, int64(cnt), oid, fmtCode)
+	case sqlast.AggSum:
+		return appendPGDirectInt64(dst, sum, oid, fmtCode)
+	case sqlast.AggMin:
+		return appendPGDirectInt64(dst, minV, oid, fmtCode)
+	case sqlast.AggMax:
+		return appendPGDirectInt64(dst, maxV, oid, fmtCode)
+	case sqlast.AggAvg:
+		return appendPGDirectFloat64(dst, float64(sum)/float64(cnt), oid, fmtCode)
+	default:
+		return dst, false
+	}
 }
 
 func (p *Prepared) writeMemoryDirectAgg(
@@ -468,22 +484,11 @@ func (p *Prepared) writeMemoryDirectAgg(
 		oid := colOIDs[i]
 		fmtCode := pgDirectFormatFor(formats, i)
 		col := &sel.Columns[i]
-		if col.Agg == sqlast.AggCount {
-			dst, ok = appendPGDirectInt64(dst, int64(res.Count), oid, fmtCode)
-		} else if res.Count == 0 {
+		if col.Agg != sqlast.AggCount && res.Count == 0 {
 			dst = pgv3enc.AppendNull(dst)
 			ok = true
 		} else {
-			switch col.Agg {
-			case sqlast.AggSum:
-				dst, ok = appendPGDirectInt64(dst, res.Sum, oid, fmtCode)
-			case sqlast.AggMin:
-				dst, ok = appendPGDirectInt64(dst, res.Min, oid, fmtCode)
-			case sqlast.AggMax:
-				dst, ok = appendPGDirectInt64(dst, res.Max, oid, fmtCode)
-			case sqlast.AggAvg:
-				dst, ok = appendPGDirectFloat64(dst, float64(res.Sum)/float64(res.Count), oid, fmtCode)
-			}
+			dst, ok = appendPGDirectAgg(dst, col.Agg, res.Count, res.Sum, res.Min, res.Max, oid, fmtCode)
 		}
 		if !ok {
 			return dst[:baseLen], 0, false, nil
@@ -548,8 +553,7 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 			fmtCode := pgDirectFormatFor(formats, i)
 			col := &sel.Columns[i]
 			var ok bool
-			switch col.Agg {
-			case sqlast.AggNone:
+			if col.Agg == sqlast.AggNone {
 				if keyDict != nil {
 					code := uint64(g.Key)
 					if int(code) >= len(keyDict.values) {
@@ -560,16 +564,8 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 				} else {
 					dst, ok = appendPGDirectInt64(dst, g.Key, oid, fmtCode)
 				}
-			case sqlast.AggCount:
-				dst, ok = appendPGDirectInt64(dst, int64(g.Count), oid, fmtCode)
-			case sqlast.AggSum:
-				dst, ok = appendPGDirectInt64(dst, g.Sum, oid, fmtCode)
-			case sqlast.AggMin:
-				dst, ok = appendPGDirectInt64(dst, g.Min, oid, fmtCode)
-			case sqlast.AggMax:
-				dst, ok = appendPGDirectInt64(dst, g.Max, oid, fmtCode)
-			case sqlast.AggAvg:
-				dst, ok = appendPGDirectFloat64(dst, float64(g.Sum)/float64(g.Count), oid, fmtCode)
+			} else {
+				dst, ok = appendPGDirectAgg(dst, col.Agg, uint64(g.Count), g.Sum, g.Min, g.Max, oid, fmtCode)
 			}
 			if !ok {
 				if !flushedAny {

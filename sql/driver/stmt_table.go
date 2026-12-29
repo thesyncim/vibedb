@@ -196,19 +196,8 @@ func (r *columnarSnapshotReader) Get(ctx context.Context, keys [][]byte, dst *ta
 func (r *columnarSnapshotReader) Ordered() bool { return true }
 
 func (r *columnarSnapshotReader) appendKey(dst, doc []byte) ([]byte, error) {
-	t, maxKeyBytes := r.state.incarnation, r.state.limits.MaxKeyBytes
-	if len(t.primaries) <= 1 {
-		dst, _, err := appendDocumentKey(dst, doc, t.meta.PrimaryKey, t.primary, maxKeyBytes)
-		return dst, err
-	}
-	for i, cp := range t.primaries {
-		var err error
-		dst, _, err = appendDocumentKey(dst, doc, t.meta.PrimaryKeys[i], cp, maxKeyBytes-len(dst))
-		if err != nil {
-			return dst, err
-		}
-	}
-	return dst, nil
+	t := r.state.incarnation
+	return appendPrimaryKey(dst, doc, t.meta.PrimaryKey, t.primary, t.meta.PrimaryKeys, t.primaries, r.state.limits.MaxKeyBytes)
 }
 
 func (r *columnarSnapshotReader) visitDoc(doc []byte) error {

@@ -311,6 +311,27 @@ func (meta *tableMeta) resolveCopyExportCols(requested []string) ([]copyExportCo
 	return cols, paths, true
 }
 
+func beginCopyDirectExport(
+	cols []copyExportCol,
+	opts CopyExportOptions,
+	begin func(numCols int, binary bool) error,
+	flushFrame func(frame []byte) error,
+) (*copyExportScratch, copyDirectEmitter, error) {
+	sc := copyExportScratchPool.Get()
+	sc.ensureCols(len(cols))
+	exp := newCopyDirectEmitter(cols, opts, sc, flushFrame)
+	if err := begin(len(cols), opts.Format == CopyExportBinary); err != nil {
+		copyExportScratchPool.Put(sc)
+		return nil, exp, err
+	}
+	if err := exp.writeStreamHeader(); err != nil {
+		sc.frame = exp.frame
+		copyExportScratchPool.Put(sc)
+		return nil, exp, err
+	}
+	return sc, exp, nil
+}
+
 // ExportCopyDirect streams a plain table directly from compressed durable leaf
 // ColumnBlocks (or columnar memoryColumns) into 128 KiB PostgreSQL CopyData
 // frames without SQL parsing, planning, BackendRows, query.Cell boxing, or JSON
@@ -388,17 +409,11 @@ func (s *Session) ExportCopyDirect(
 		return 0, false, nil
 	}
 
-	sc := copyExportScratchPool.Get()
-	sc.ensureCols(len(cols))
-	defer copyExportScratchPool.Put(sc)
-
-	exp := newCopyDirectEmitter(cols, opts, sc, flushFrame)
-	if err := begin(len(cols), opts.Format == CopyExportBinary); err != nil {
+	sc, exp, err := beginCopyDirectExport(cols, opts, begin, flushFrame)
+	if err != nil {
 		return 0, true, err
 	}
-	if err := exp.writeStreamHeader(); err != nil {
-		return exp.rows, true, err
-	}
+	defer copyExportScratchPool.Put(sc)
 
 	_, err = snap.VisitColumnBlocks(
 		pf,
@@ -454,17 +469,11 @@ func exportMemoryCopyDirect(
 		colOrdinals[i] = ord
 	}
 
-	sc := copyExportScratchPool.Get()
-	sc.ensureCols(len(cols))
-	defer copyExportScratchPool.Put(sc)
-
-	exp := newCopyDirectEmitter(cols, opts, sc, flushFrame)
-	if err := begin(len(cols), opts.Format == CopyExportBinary); err != nil {
+	sc, exp, err := beginCopyDirectExport(cols, opts, begin, flushFrame)
+	if err != nil {
 		return 0, true, err
 	}
-	if err := exp.writeStreamHeader(); err != nil {
-		return exp.rows, true, err
-	}
+	defer copyExportScratchPool.Put(sc)
 
 	// Pre-format every memoryDictionary column ONCE across the whole table.
 	numCols := len(cols)

@@ -264,6 +264,26 @@ func appendCopyNull(dst []byte, opts CopyExportOptions, isLast bool, sep byte) [
 	return append(dst, sep)
 }
 
+func appendBinaryU32(dst []byte, v uint32) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint32(b[0:4], 4)
+	binary.BigEndian.PutUint32(b[4:8], v)
+	return append(dst, b[:]...)
+}
+
+func appendBinaryU64(dst []byte, v uint64) []byte {
+	var b [12]byte
+	binary.BigEndian.PutUint32(b[0:4], 8)
+	binary.BigEndian.PutUint64(b[4:12], v)
+	return append(dst, b[:]...)
+}
+
+func appendBinaryLenPrefix(dst []byte, n int) []byte {
+	var l [4]byte
+	binary.BigEndian.PutUint32(l[:], uint32(n))
+	return append(dst, l[:]...)
+}
+
 func appendBinaryInt(dst []byte, v int64, kind copyExportColKind) []byte {
 	switch kind {
 	case ceInt2:
@@ -272,25 +292,13 @@ func appendBinaryInt(dst []byte, v int64, kind copyExportColKind) []byte {
 		binary.BigEndian.PutUint16(b[4:6], uint16(int16(v)))
 		return append(dst, b[:]...)
 	case ceInt4:
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], uint32(int32(v)))
-		return append(dst, b[:]...)
+		return appendBinaryU32(dst, uint32(int32(v)))
 	case ceFloat4:
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], math.Float32bits(float32(v)))
-		return append(dst, b[:]...)
+		return appendBinaryU32(dst, math.Float32bits(float32(v)))
 	case ceFloat8:
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], math.Float64bits(float64(v)))
-		return append(dst, b[:]...)
+		return appendBinaryU64(dst, math.Float64bits(float64(v)))
 	default:
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], uint64(v))
-		return append(dst, b[:]...)
+		return appendBinaryU64(dst, uint64(v))
 	}
 }
 
@@ -399,6 +407,19 @@ func parseFloat64Fast(raw []byte) (float64, bool) {
 	return fastconv.ParseFloat64Fast(raw)
 }
 
+func parseCopyCivilDays(val []byte) (int64, bool) {
+	if len(val) < 10 || val[4] != '-' || val[7] != '-' {
+		return 0, false
+	}
+	y, okY := parseASCII4Digits(val[0:4])
+	m, okM := parseASCII2Digits(val[5:7])
+	d, okD := parseASCII2Digits(val[8:10])
+	if !okY || !okM || !okD {
+		return 0, false
+	}
+	return fastDaysFromCivil(y, m, d) - copyExportPGEpochDays, true
+}
+
 func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw []byte, kind copyExportColKind) ([]byte, []byte, []byte, error) {
 	if len(raw) == 0 || bytes.Equal(raw, jsonNullBytes) {
 		return append(dst, 0xff, 0xff, 0xff, 0xff), tmp, unescape, nil
@@ -406,7 +427,7 @@ func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw 
 	if kind == ceTimestamp || kind == ceTimestamptz {
 		if raw[0] == '"' && len(raw) == 29 && raw[28] == '"' &&
 			raw[11] == 'T' && raw[20] == '.' && raw[27] == 'Z' &&
-			raw[5] == '-' && raw[8] == '-' && raw[14] == ':' && raw[17] == ':' {
+			raw[14] == ':' && raw[17] == ':' {
 			val := raw[1:28]
 			var dayBaseUs int64
 			if e.hasLastDate &&
@@ -414,13 +435,11 @@ func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw 
 				binary.LittleEndian.Uint16(val[8:10]) == binary.LittleEndian.Uint16(e.lastDate[8:10]) {
 				dayBaseUs = e.lastDayBaseUs
 			} else {
-				y, okY := parseASCII4Digits(val[0:4])
-				m, okM := parseASCII2Digits(val[5:7])
-				d, okD := parseASCII2Digits(val[8:10])
-				if !okY || !okM || !okD {
+				days, ok := parseCopyCivilDays(val)
+				if !ok {
 					return appendBinaryJSONField(dst, tmp, unescape, raw, kind)
 				}
-				dayBaseUs = (fastDaysFromCivil(y, m, d) - copyExportPGEpochDays) * 86400 * 1_000_000
+				dayBaseUs = days * 86400 * 1_000_000
 				copy(e.lastDate[:], val[0:10])
 				e.lastDayBaseUs = dayBaseUs
 				e.hasLastDate = true
@@ -432,8 +451,7 @@ func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw 
 			f1, ok1 := parseASCII2Digits(val[22:24])
 			f2, ok2 := parseASCII2Digits(val[24:26])
 			if okH && okMi && okS && ok0 && ok1 && ok2 {
-				micro := f0*10000 + f1*100 + f2
-				return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, micro), tmp, unescape, nil
+				return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, f0*10000+f1*100+f2), tmp, unescape, nil
 			}
 		}
 	}
@@ -448,47 +466,27 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 			return dst, tmp, unescape, errors.New("vibedb: non-integer JSON value in binary integer COPY export")
 		}
 		return appendBinaryInt(dst, v, kind), tmp, unescape, nil
-	case ceFloat4:
+	case ceFloat4, ceFloat8:
 		f, ok := parseFloat64Fast(raw)
 		if !ok {
 			var err error
-			f, err = strconv.ParseFloat(byteview.String(raw), 64)
-			if err != nil {
+			if f, err = strconv.ParseFloat(byteview.String(raw), 64); err != nil {
 				return dst, tmp, unescape, err
 			}
 		}
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], math.Float32bits(float32(f)))
-		return append(dst, b[:]...), tmp, unescape, nil
-	case ceFloat8:
-		f, ok := parseFloat64Fast(raw)
-		if !ok {
-			var err error
-			f, err = strconv.ParseFloat(byteview.String(raw), 64)
-			if err != nil {
-				return dst, tmp, unescape, err
-			}
+		if kind == ceFloat4 {
+			return appendBinaryU32(dst, math.Float32bits(float32(f))), tmp, unescape, nil
 		}
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], math.Float64bits(f))
-		return append(dst, b[:]...), tmp, unescape, nil
+		return appendBinaryU64(dst, math.Float64bits(f)), tmp, unescape, nil
 	case ceBool:
 		if raw[0] == 't' {
 			return append(dst, 0, 0, 0, 1, 1), tmp, unescape, nil
 		}
 		return append(dst, 0, 0, 0, 1, 0), tmp, unescape, nil
 	case ceJSON:
-		var l [4]byte
-		binary.BigEndian.PutUint32(l[:], uint32(len(raw)))
-		dst = append(dst, l[:]...)
-		return append(dst, raw...), tmp, unescape, nil
+		return append(appendBinaryLenPrefix(dst, len(raw)), raw...), tmp, unescape, nil
 	case ceJSONB:
-		var l [4]byte
-		binary.BigEndian.PutUint32(l[:], uint32(len(raw)+1))
-		dst = append(dst, l[:]...)
-		dst = append(dst, copyExportJSONBVer)
+		dst = append(appendBinaryLenPrefix(dst, len(raw)+1), copyExportJSONBVer)
 		return append(dst, raw...), tmp, unescape, nil
 	}
 	var val []byte
@@ -504,42 +502,27 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 	switch kind {
 	case ceBytea:
 		if len(val) >= 2 && val[0] == '\\' && (val[1] == 'x' || val[1] == 'X') {
-			n := hex.DecodedLen(len(val) - 2)
-			var l [4]byte
-			binary.BigEndian.PutUint32(l[:], uint32(n))
-			dst = append(dst, l[:]...)
+			dst = appendBinaryLenPrefix(dst, hex.DecodedLen(len(val)-2))
 			var err error
 			dst, err = hex.AppendDecode(dst, val[2:])
 			return dst, tmp, unescape, err
 		}
-		var l [4]byte
-		binary.BigEndian.PutUint32(l[:], uint32(len(val)))
-		dst = append(dst, l[:]...)
-		return append(dst, val...), tmp, unescape, nil
+		return append(appendBinaryLenPrefix(dst, len(val)), val...), tmp, unescape, nil
 	case ceUUID:
 		var u [16]byte
 		if !parseCopyUUID(val, &u) {
 			return dst, tmp, unescape, errors.New("vibedb: invalid uuid in binary COPY export")
 		}
-		var b [20]byte
-		binary.BigEndian.PutUint32(b[0:4], 16)
-		copy(b[4:20], u[:])
-		return append(dst, b[:]...), tmp, unescape, nil
+		return append(appendBinaryLenPrefix(dst, 16), u[:]...), tmp, unescape, nil
 	case ceDate:
-		if len(val) != 10 || val[4] != '-' || val[7] != '-' {
+		if len(val) != 10 {
 			return dst, tmp, unescape, errors.New("vibedb: invalid date in binary COPY export")
 		}
-		y, okY := parseASCII4Digits(val[0:4])
-		m, okM := parseASCII2Digits(val[5:7])
-		d, okD := parseASCII2Digits(val[8:10])
-		if !okY || !okM || !okD {
+		days, ok := parseCopyCivilDays(val)
+		if !ok {
 			return dst, tmp, unescape, errors.New("vibedb: invalid date in binary COPY export")
 		}
-		days := fastDaysFromCivil(y, m, d) - copyExportPGEpochDays
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], uint32(int32(days)))
-		return append(dst, b[:]...), tmp, unescape, nil
+		return appendBinaryU32(dst, uint32(int32(days))), tmp, unescape, nil
 	case ceTimestamp, ceTimestamptz:
 		var ok bool
 		tmp, ok = parseFastCanonicalTimestamp(tmp[:0], val, kind == ceTimestamptz)
@@ -554,21 +537,15 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 			}
 			tmp = append(tmp[:0], s...)
 		}
-		y, _ := parseASCII4Digits(tmp[0:4])
-		m, _ := parseASCII2Digits(tmp[5:7])
-		d, _ := parseASCII2Digits(tmp[8:10])
+		days, _ := parseCopyCivilDays(tmp)
 		h, _ := parseASCII2Digits(tmp[11:13])
 		mi, _ := parseASCII2Digits(tmp[14:16])
 		se, _ := parseASCII2Digits(tmp[17:19])
 		micro := int(tmp[20]-'0')*100000 + int(tmp[21]-'0')*10000 + int(tmp[22]-'0')*1000 +
 			int(tmp[23]-'0')*100 + int(tmp[24]-'0')*10 + int(tmp[25]-'0')
-		dayBaseUs := (fastDaysFromCivil(y, m, d) - copyExportPGEpochDays) * 86400 * 1_000_000
-		return appendBinaryTimestamp(dst, dayBaseUs, h, mi, se, micro), tmp, unescape, nil
+		return appendBinaryTimestamp(dst, days*86400*1_000_000, h, mi, se, micro), tmp, unescape, nil
 	default:
-		var l [4]byte
-		binary.BigEndian.PutUint32(l[:], uint32(len(val)))
-		dst = append(dst, l[:]...)
-		return append(dst, val...), tmp, unescape, nil
+		return append(appendBinaryLenPrefix(dst, len(val)), val...), tmp, unescape, nil
 	}
 }
 
@@ -596,11 +573,7 @@ func appendPGTimestampText(dst, raw []byte, withTZ bool) ([]byte, bool) {
 }
 
 func appendBinaryTimestamp(dst []byte, dayBaseUs int64, h, mi, se, micro int) []byte {
-	us := dayBaseUs + (int64(h)*3600+int64(mi)*60+int64(se))*1_000_000 + int64(micro)
-	var b [12]byte
-	binary.BigEndian.PutUint32(b[0:4], 8)
-	binary.BigEndian.PutUint64(b[4:12], uint64(us))
-	return append(dst, b[:]...)
+	return appendBinaryU64(dst, uint64(dayBaseUs+(int64(h)*3600+int64(mi)*60+int64(se))*1_000_000+int64(micro)))
 }
 
 func unescapeJSONStringBytes(dst, raw []byte) ([]byte, bool) {
@@ -632,11 +605,6 @@ func parseCopyUUID(raw []byte, out *[16]byte) bool {
 	return err == nil
 }
 
-func swarCopyHasByte(w uint64, b byte) uint64 {
-	x := w ^ (uint64(b) * 0x0101010101010101)
-	return (x - 0x0101010101010101) & ^x & 0x8080808080808080
-}
-
 func appendCopyTextDirect(dst, src []byte, delim byte) []byte {
 	start := 0
 	n := len(src)
@@ -646,7 +614,7 @@ func appendCopyTextDirect(dst, src []byte, delim byte) []byte {
 			w := binary.LittleEndian.Uint64(src[i : i+8])
 			// Fast reject: backslash (0x5c), delim, and control bytes < 0x0e (\b,\t,\n,\v,\f,\r).
 			hasCtrl := (w - 0x0e0e0e0e0e0e0e0e) & ^w & 0x8080808080808080
-			mask := hasCtrl | swarCopyHasByte(w, '\\') | swarCopyHasByte(w, delim)
+			mask := hasCtrl | fastconv.SWARMatchByte(w, '\\') | fastconv.SWARMatchByte(w, delim)
 			if mask != 0 {
 				i += bits.TrailingZeros64(mask) / 8
 				break
@@ -696,7 +664,7 @@ func appendCopyCSVDirect(dst, src []byte, opts CopyExportOptions) []byte {
 		i := 0
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(src[i : i+8])
-			mask := swarCopyHasByte(w, opts.Delim) | swarCopyHasByte(w, opts.Quote) | swarCopyHasByte(w, '\n') | swarCopyHasByte(w, '\r')
+			mask := fastconv.SWARMatchByte(w, opts.Delim) | fastconv.SWARMatchByte(w, opts.Quote) | fastconv.SWARMatchByte(w, '\n') | fastconv.SWARMatchByte(w, '\r')
 			if mask != 0 {
 				needQuote = true
 				break

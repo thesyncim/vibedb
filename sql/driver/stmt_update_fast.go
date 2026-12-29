@@ -85,25 +85,11 @@ func (p *Prepared) validateFastIntUpdate(
 	ctx context.Context,
 	paramCount int,
 ) (*sqlast.UpdateStmt, *sqlast.UpdateAssignment, *conn, *database, bool) {
-	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
-		p.closed || p.statement == nil {
+	if paramCount < 1 || paramCount > 2 {
 		return nil, nil, nil, nil, false
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, nil, nil, nil, false
-	}
-	s := p.statement
-	c := p.session.conn
-	if p.session.state != SessionIdle || p.session.current != nil ||
-		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointExecution() != nil || s.mutationCTE || s.mutation == nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
-		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
-		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return nil, nil, nil, nil, false
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
+	c, s, ok := p.eligibleForDirectWrite(ctx)
+	if !ok || s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
 		return nil, nil, nil, nil, false
 	}
 	upd := s.tree.Update
@@ -111,7 +97,6 @@ func (p *Prepared) validateFastIntUpdate(
 		upd.Limit != nil || len(upd.Assignments) != 1 ||
 		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
 		upd.Filter.From[0].Kind != sqlast.RelationTable ||
-		paramCount < 1 || paramCount > 2 || c.db == nil ||
 		upd.Assignments[0].Column == "" {
 		return nil, nil, nil, nil, false
 	}
@@ -267,14 +252,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, pl.entry.fieldKey, pl.op, operand)
 			drainNow := h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(tbl.collection, before, derr))) &&
 				!tbl.conflicts.recordWriteNoActiveAtomic() && db.enqueuePendingConflict(tbl, pkKey, nil, 0)
-			ack := tbl.releaseTable()
-			db.mu.RUnlock()
-			if drainNow {
-				db.mu.Lock()
-				db.drainPendingConflictsLocked()
-				db.mu.Unlock()
-			}
-			if ackErr := ack.Wait(); derr == nil {
+			if ackErr := finishDirectTableWriteRLock(db, tbl, drainNow); derr == nil {
 				derr = ackErr
 			}
 		}
@@ -398,14 +376,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 			drainNow = true
 		}
 	}
-	ack := tbl.releaseTable()
-	db.mu.RUnlock()
-	if drainNow {
-		db.mu.Lock()
-		db.drainPendingConflictsLocked()
-		db.mu.Unlock()
-	}
-	if err := ack.Wait(); err != nil {
+	if err := finishDirectTableWriteRLock(db, tbl, drainNow); err != nil {
 		for i := range k {
 			outErrs[i] = errors.Join(batchErr, err)
 		}

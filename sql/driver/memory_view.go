@@ -106,26 +106,25 @@ func (c *conn) execMemoryRefreshMatView(ctx context.Context, ddl *preparedViewDD
 
 func (c *conn) execMemoryDropView(drop *sqlast.DropViewStmt) (driver.Result, error) {
 	tc := c.temps
+	var exists bool
+	var err error
+	isGraph := tc.propertyGraphs.get(drop.Name) != nil
 	if drop.Materialized {
-		_, exists, err := checkDropMatViewTarget(drop, tc.tables, tc.views, tc.propertyGraphs.get(drop.Name) != nil, isTempMatView)
-		if err != nil || !exists {
-			return result{}, err
-		}
-		if err := tc.checkViewDependents(drop.Name, false); err != nil {
-			return nil, err
-		}
-		tc.tables.remove(drop.Name)
-		tc.epoch++
-		return result{}, nil
+		_, exists, err = checkDropMatViewTarget(drop, tc.tables, tc.views, isGraph, isTempMatView)
+	} else {
+		exists, err = checkDropViewTarget(drop, tc.tables, tc.views, isGraph, tempTableWrapper)
 	}
-	exists, err := checkDropViewTarget(drop, tc.tables, tc.views, tc.propertyGraphs.get(drop.Name) != nil, tempTableWrapper)
 	if err != nil || !exists {
 		return result{}, err
 	}
-	if err := tc.checkViewDependents(drop.Name, true); err != nil {
+	if err := tc.checkViewDependents(drop.Name, !drop.Materialized); err != nil {
 		return nil, err
 	}
-	tc.views.remove(drop.Name)
+	if drop.Materialized {
+		tc.tables.remove(drop.Name)
+	} else {
+		tc.views.remove(drop.Name)
+	}
 	tc.epoch++
 	return result{}, nil
 }

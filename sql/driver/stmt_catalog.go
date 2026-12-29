@@ -82,10 +82,7 @@ func (s *stmt) snapshotCatalogDependenciesLocked(
 		}
 		if t.meta.isUnpopulatedMatView() {
 			s.conn.releaseJoinCatalog(collections)
-			return nil, fmt.Errorf(
-				"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-				ErrMaterializedViewNotPopulated, dependency.name,
-			)
+			return nil, errUnpopulatedMatView(dependency.name)
 		}
 		collections = append(collections, durable.NamedTable{
 			Name: dependency.name, Table: t.collection,
@@ -139,6 +136,13 @@ func (s *stmt) validateCatalogDependenciesForExplain(ctx context.Context) error 
 		return err
 	}
 	return contextCheckpoint(ctx)
+}
+
+func errUnpopulatedMatView(name string) error {
+	return fmt.Errorf(
+		"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+		ErrMaterializedViewNotPopulated, name,
+	)
 }
 
 func (c *conn) releaseJoinCatalog(collections []durable.NamedTable) {

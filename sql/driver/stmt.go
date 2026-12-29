@@ -282,19 +282,11 @@ func (s *stmt) Close() error {
 	// as the bounded SQL input. Keep only the scalar parameter count needed by
 	// NumInput after Close; a caller retaining a closed Stmt must not retain the
 	// parser and compiler high-water storage with it.
-	s.tree = nil
-	s.parser = nil
-	s.query = nil
-	s.mutation = nil
-	s.insertSource = nil
-	s.fastUpd = nil
 	if s.views != nil && s.views.ddl != nil && s.views.ddl.refreshPlan != nil {
 		_ = s.views.ddl.refreshPlan.Close()
 	}
-	s.views = nil
 	if s.returningCTE != nil {
 		_ = s.returningCTE.Close()
-		s.returningCTE = nil
 	}
 	if s.hnswPlan != nil {
 		s.hnswPlan.release()
@@ -302,8 +294,6 @@ func (s *stmt) Close() error {
 	if s.sidecar != nil {
 		s.sidecar.release()
 	}
-	s.seqDDL = nil
-	s.extDDL = nil
 	if s.funcDDL != nil {
 		if s.funcDDL.call != nil {
 			_ = s.funcDDL.call.Close()
@@ -312,89 +302,36 @@ func (s *stmt) Close() error {
 			_ = s.funcDDL.doBlock.Close()
 		}
 	}
-	s.funcDDL = nil
-	s.hnswDDL = nil
-	s.hnswPlan = nil
-	s.sidecar = nil
-	s.pointPredicate = nil
-	s.pointProjSc = nil
-	s.direct = nil
-	s.vrs1JoinCache = nil
 	if p := s.projection; p != nil && s.conn != nil && s.conn.temps != nil {
 		p.schema = nil
 		clear(p.cells)
 		clear(p.result.Columns)
 		s.conn.temps.spareProjection = p
 	}
-	s.projection = nil
-	s.pointPath, s.rowKeys = "", rowKeys{}
-	s.pointCandidate = false
-	s.primaryRange = nil
-	s.primaryPoint = false
-	s.serialPointSafe = false
-	s.indexLookup, s.rowQuery = false, false
-	s.serialMutationSafe = false
-	s.catalogJoin = false
-	s.virtualCatalog = false
-	s.tempOp = false
-	s.hasTempDep = false
+	params := s.params
 	if s.paramInputs > 0 {
-		s.params = s.paramInputs
-		s.paramInputs = 0
+		params = s.paramInputs
 	}
-	s.paramOrder = nil
-	s.paramKinds = nil
-	s.inputParamKinds = nil
-	s.inputParamTypes = nil
-	s.inputParamTypePositions = nil
-	s.inputParamTypeTargetDefaults = nil
-	s.inputParamPositions = nil
-	s.paramTypes = nil
-	s.paramTypePositions = nil
-	s.paramTypeTargetDefaults = nil
-	s.paramPositions = nil
-	s.paramColumnTypes = nil
-	s.timestampCols = nil
-	s.mutCTECols = nil
-	s.mutCTESchema = nil
-	s.dependencies = nil
-	s.rbacChecks = nil
-	s.rbacSuperuser = false
-	s.rbacAction = ""
-	s.explain = false
-	s.analyze = false
-	s.primaryRangePathOwned = false
-	s.conn = nil
-	s.text = ""
-	s.origText = ""
-	s.reuseRetainedBytes = 0
+	*s = stmt{closed: true, params: params}
 	return nil
 }
 
-func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
+func (s *stmt) checkQueryCall(n int) error {
 	if s.closed {
-		return nil, errors.New("vibedb: statement is closed")
+		return errors.New("vibedb: statement is closed")
 	}
 	if s.mutationCTE {
 		if err := s.checkRBAC(); err != nil {
-			return nil, err
+			return err
 		}
-		if err := s.checkArgumentCount(len(values)); err != nil {
-			return nil, err
-		}
-		if err := checkSQLValues(values); err != nil {
-			return nil, err
-		}
-		args, err := s.conn.bindPositionalValues(values, s.paramOrder, s.NumInput())
-		if err != nil {
-			return nil, err
-		}
-		return s.queryMutationCTEArgs(backgroundContext, args)
+	} else if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
+		return fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
-		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
-	}
-	if err := s.checkArgumentCount(len(values)); err != nil {
+	return s.checkArgumentCount(n)
+}
+
+func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
+	if err := s.checkQueryCall(len(values)); err != nil {
 		return nil, err
 	}
 	if err := checkSQLValues(values); err != nil {
@@ -403,6 +340,9 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 	args, err := s.conn.bindPositionalValues(values, s.paramOrder, s.NumInput())
 	if err != nil {
 		return nil, err
+	}
+	if s.mutationCTE {
+		return s.queryMutationCTEArgs(backgroundContext, args)
 	}
 	return s.queryRows(backgroundContext, args)
 }
@@ -414,29 +354,7 @@ func (s *stmt) QueryContext(
 	ctx context.Context,
 	values []sqldriver.NamedValue,
 ) (rowset sqldriver.Rows, err error) {
-	if s.closed {
-		return nil, errors.New("vibedb: statement is closed")
-	}
-	if s.mutationCTE {
-		if err := s.checkRBAC(); err != nil {
-			return nil, err
-		}
-		if err := s.checkArgumentCount(len(values)); err != nil {
-			return nil, err
-		}
-		if err := checkSQLNamedValues(values); err != nil {
-			return nil, err
-		}
-		args, err := s.conn.bindNamedValues(values, s.paramOrder, s.NumInput())
-		if err != nil {
-			return nil, err
-		}
-		return s.queryMutationCTEArgs(ctx, args)
-	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
-		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
-	}
-	if err := s.checkArgumentCount(len(values)); err != nil {
+	if err := s.checkQueryCall(len(values)); err != nil {
 		return nil, err
 	}
 	if err := checkSQLNamedValues(values); err != nil {
@@ -445,6 +363,9 @@ func (s *stmt) QueryContext(
 	args, err := s.conn.bindNamedValues(values, s.paramOrder, s.NumInput())
 	if err != nil {
 		return nil, err
+	}
+	if s.mutationCTE {
+		return s.queryMutationCTEArgs(ctx, args)
 	}
 	scope, err := s.conn.beginContextCancellation(ctx)
 	if err != nil {

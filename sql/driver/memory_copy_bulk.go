@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,39 +85,15 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if !okPath || strings.ContainsAny(fName, "~/") {
 			return nil, false, nil
 		}
-		if f.Identity != "" || f.GeneratedExpr != "" || f.DefaultSQL != "" || f.ExactNumeric {
-			return nil, false, nil
-		}
-		width, limit := classifyTypedSQLType(f.SQLType)
-		if f.SQLType != "" && width < typedInt2 && width != typedVarchar {
-			return nil, false, nil
-		}
 		inIdx := input.position(fName)
 		if inIdx < 0 {
 			return nil, false, nil
 		}
-		st := store.SchemaType(f.Types) &^ store.SchemaNull
-		lo, hi := int64(math.MinInt64), int64(math.MaxInt64)
-		if width >= typedInt2 {
-			bits := width.integerBits()
-			lo, hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
-		} else if width == typedVarchar {
-			hi = int64(limit)
-		}
-		isPK := f.Path == tbl.meta.PrimaryKey
-		var isText, isTextPK bool
-		switch st {
-		case store.SchemaInteger:
-			maxDoc += 20
-		case store.SchemaString:
-			isText = true
-			if isPK {
-				isTextPK = true
-			}
-			maxDoc += 6*maxColumnTextBytes + 2
-		default:
+		lo, hi, isText, isPK, extra, ok := classifyMemoryColumnField(f, fName, tbl.meta.PrimaryKey)
+		if !ok {
 			return nil, false, nil
 		}
+		maxDoc += extra
 		if isPK {
 			pkIdx = len(meta)
 		}
@@ -127,10 +102,10 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 			name:      fName,
 			isText:    isText,
 			isPK:      isPK,
-			isTextPK:  isTextPK,
+			isTextPK:  isText && isPK,
 			lo:        lo,
 			hi:        hi,
-			schemaTyp: st,
+			schemaTyp: store.SchemaType(f.Types) &^ store.SchemaNull,
 		})
 	}
 	if pkIdx < 0 {
@@ -142,11 +117,7 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		return strings.Compare(a.name, b.name)
 	})
 	for i := range meta {
-		sep := byte(',')
-		if i == 0 {
-			sep = '{'
-		}
-		meta[i].prefix = append(appendJSONString([]byte{sep}, meta[i].name), ':')
+		meta[i].prefix = columnFieldPrefix(i, meta[i].name)
 		meta[i].fieldIdx = i
 		maxDoc += len(meta[i].prefix)
 	}
@@ -314,7 +285,7 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 				first = id
 			} else if !d.appendID(at, first, id) {
 				// Distinguish duplicate key from valid unsorted integer PK.
-				if d.idMatches(at-1, first, id) {
+				if d.idRow(first, at, id) >= 0 {
 					return fmt.Errorf("duplicate key value violates unique constraint %q", w.tbl.name+"_pkey")
 				}
 				return fallback()
@@ -353,31 +324,6 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 	m.count = prevCount + rows
 	committed = true
 	return nil
-}
-
-func (d *memoryColumns) idMatches(last int, first, id int64) bool {
-	if last < 0 {
-		return false
-	}
-	if d.id(last, first) == id {
-		return true
-	}
-	if d.gap == 0 || id-first < int64(d.gap) {
-		return id >= first && id-first <= int64(last)
-	}
-	lo, hi := d.gap, last+1
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		k := d.id(mid, first)
-		if k < id {
-			lo = mid + 1
-		} else if k > id {
-			hi = mid
-		} else {
-			return true
-		}
-	}
-	return false
 }
 
 func (w *MemoryCopyBulkWriter) unpackAndWriteBatch(cols []CopyColumnBatch, rows int) error {

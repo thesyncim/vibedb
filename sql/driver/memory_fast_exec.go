@@ -319,7 +319,7 @@ func (e *MemoryFastExecutor) GroupByRadixInto(
 	if len(keyNulls) > 0 || len(valNulls) > 0 {
 		out := 0
 		for i := range m.count {
-			if isRowNull(keyNulls, i) || isRowNull(valNulls, i) {
+			if colview.IsNullBit(keyNulls, i) || colview.IsNullBit(valNulls, i) {
 				continue
 			}
 			keys[out] = keys[i]

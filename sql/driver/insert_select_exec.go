@@ -497,10 +497,7 @@ func (c *conn) runInsertSourceLocked(
 			}
 			if table.meta.isUnpopulatedMatView() {
 				c.releaseJoinCatalog(collections)
-				return query.Cursor{}, 0, fmt.Errorf(
-					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-					ErrMaterializedViewNotPopulated, dependency.name,
-				)
+				return query.Cursor{}, 0, errUnpopulatedMatView(dependency.name)
 			}
 			collections = append(collections, durable.NamedTable{
 				Name: dependency.name, Table: table.collection,
@@ -549,10 +546,7 @@ func (c *conn) runInsertSourceLocked(
 		)
 	}
 	if table.meta.isUnpopulatedMatView() {
-		return query.Cursor{}, 0, fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, statement.Table(),
-		)
+		return query.Cursor{}, 0, errUnpopulatedMatView(statement.Table())
 	}
 	if table.collection == nil {
 		return statement.RunIntermediateInto(
@@ -710,17 +704,7 @@ func (t *tx) stageInsertSelect(
 			return dst, err
 		}
 		var key string
-		if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-			c.insertKeyRaw, key, _, err = appendTableDocumentKeyBudgeted(
-				c.insertKeyRaw, document, state.incarnation,
-				state.limits.MaxKeyBytes, &intermediate,
-			)
-		} else {
-			c.insertKeyRaw, key, _, err = appendDocumentKeyBudgeted(
-				c.insertKeyRaw, document, state.primaryKey,
-				state.primary, state.limits.MaxKeyBytes, &intermediate,
-			)
-		}
+		c.insertKeyRaw, key, err = state.appendKeyBudgeted(c.insertKeyRaw, document, &intermediate)
 		if err != nil {
 			return dst, err
 		}
@@ -811,10 +795,7 @@ func (t *tx) runInsertSource(
 		for _, dependency := range plan.dependencies {
 			if st := t.tables.get(dependency.name); st != nil && st.incarnation != nil &&
 				st.incarnation.meta.isUnpopulatedMatView() {
-				return query.Cursor{}, 0, fmt.Errorf(
-					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-					ErrMaterializedViewNotPopulated, dependency.name,
-				)
+				return query.Cursor{}, 0, errUnpopulatedMatView(dependency.name)
 			}
 		}
 		source, err := t.conn.materializeTransactionJoinSource(
@@ -827,10 +808,7 @@ func (t *tx) runInsertSource(
 	}
 	if st := t.tables.get(statement.Table()); st != nil && st.incarnation != nil &&
 		st.incarnation.meta.isUnpopulatedMatView() {
-		return query.Cursor{}, 0, fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, statement.Table(),
-		)
+		return query.Cursor{}, 0, errUnpopulatedMatView(statement.Table())
 	}
 	source, err := t.querySource(statement.Table())
 	if err != nil {
