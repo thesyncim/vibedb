@@ -162,7 +162,7 @@ func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *E
 	if len(published) != len(g.members) {
 		g.walBackedVector = published
 	}
-	vector, err := appendWALBackedRootsLocked(scratch.outgoing, published, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied))
+	vector, err := appendWALBackedRootsLocked(scratch.outgoing, published, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied), g.walBackedSeedLocked())
 	for i := len(order) - 1; i >= 0; i-- {
 		order[i].writer.Unlock()
 	}

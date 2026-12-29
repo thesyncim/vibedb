@@ -127,7 +127,7 @@ func compareWALBackedVectorMembers(left, right RootVectorMember) int {
 	return bytes.Compare(left.JournalID[:], right.JournalID[:])
 }
 
-func appendWALBackedRootsLocked(dst []RootVectorMember, members []checkpointGroupMember, sequence uint64, cut RootVectorCut) (RootVector, error) {
+func appendWALBackedRootsLocked(dst []RootVectorMember, members []checkpointGroupMember, sequence uint64, cut RootVectorCut, seed RootVectorSeed) (RootVector, error) {
 	vectorMembers := slices.Grow(dst[:0], len(members))[:len(members)]
 	for i, member := range members {
 		image, err := member.collection.exactRootImageLocked()
@@ -145,8 +145,21 @@ func appendWALBackedRootsLocked(dst []RootVectorMember, members []checkpointGrou
 	return RootVector{
 		Sequence: sequence,
 		Cut:      cut,
+		Seed:     seed,
 		Members:  vectorMembers,
 	}, nil
+}
+
+func (g *CheckpointGroup) walBackedSeedLocked() RootVectorSeed {
+	if g.seedApplied == 0 {
+		return RootVectorSeed{}
+	}
+	return RootVectorSeed{
+		Applied: g.seedApplied,
+		State:   g.seedState,
+		Member:  g.seedMember,
+		Txn:     g.txn,
+	}
 }
 
 func installWALBackedMemberFloors(
@@ -218,7 +231,7 @@ func walBackedMarkerID(groupID, lineage [sha256.Size]byte) [16]byte {
 	return id
 }
 
-func buildWALBackedCert(seq, applied uint64, groupID, lineage [32]byte, members []checkpointGroupMember) checkpointGroupCertificate {
+func buildWALBackedCert(seq, applied uint64, groupID, lineage [32]byte, seed RootVectorSeed, members []checkpointGroupMember) checkpointGroupCertificate {
 	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
 		return bytes.Compare(a.nameDigest[:], b.nameDigest[:])
 	})
@@ -228,6 +241,9 @@ func buildWALBackedCert(seq, applied uint64, groupID, lineage [32]byte, members 
 		txnHighWater: applied,
 		markerEpoch:  1,
 		markerID:     walBackedMarkerID(groupID, lineage),
+		seedApplied:  seed.Applied,
+		seedState:    seed.State,
+		seedMember:   seed.Member,
 		members:      members,
 	}
 }
@@ -235,7 +251,7 @@ func buildWALBackedCert(seq, applied uint64, groupID, lineage [32]byte, members 
 func (g *CheckpointGroup) walBackedCertificateLocked() checkpointGroupCertificate {
 	members := make([]checkpointGroupMember, len(g.members))
 	copy(members, g.members)
-	return buildWALBackedCert(g.rootVectorSequence, g.applied, g.walGroupID, g.walLineage, members)
+	return buildWALBackedCert(g.rootVectorSequence, g.applied, g.walGroupID, g.walLineage, g.walBackedSeedLocked(), members)
 }
 
 func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
@@ -247,7 +263,7 @@ func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
 			journalID:  m.JournalID,
 		}
 	}
-	return buildWALBackedCert(vector.Sequence, vector.Cut.Applied, vector.Cut.GroupID, vector.Cut.Lineage, members)
+	return buildWALBackedCert(vector.Sequence, vector.Cut.Applied, vector.Cut.GroupID, vector.Cut.Lineage, vector.Seed, members)
 }
 
 func (o CheckpointGroupOptions) checkMemberLane(name string, c *Table) error {

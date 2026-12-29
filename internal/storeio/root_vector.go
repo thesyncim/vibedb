@@ -20,11 +20,13 @@ const (
 	// RootVectorBankHeaderBytes leaves enough room for the fixed cut and
 	// identity commitments while keeping every member descriptor and root image
 	// at a deterministic offset.
-	RootVectorBankHeaderBytes = 256
-	RootVectorMemberBytes     = 64
-	RootVectorRootBytes       = InlineSuperblockSize
-	RootVectorBankChecksum    = sha256.Size
-	RootVectorFormat          = uint16(1)
+	RootVectorBankHeaderBytes     = 256
+	RootVectorSeedBankHeaderBytes = 384
+	RootVectorMemberBytes         = 64
+	RootVectorRootBytes           = InlineSuperblockSize
+	RootVectorBankChecksum        = sha256.Size
+	RootVectorFormat              = uint16(1)
+	RootVectorFormatSeed          = uint16(2)
 	// RootVectorMaxMembers is the encoding's own bound, not a policy: the
 	// largest member count whose page-aligned bank size still fits the
 	// header's 32-bit bank-size field.
@@ -66,12 +68,29 @@ type RootVectorMember struct {
 	Root       InlineSuperblock
 }
 
+// RootVectorSeed records the immutable seed provenance and monotonic txn
+// high-water for a seeded exact-root vector (encoded in RootVectorFormatSeed).
+// A zero RootVectorSeed marks an unseeded RootVectorFormat bank.
+type RootVectorSeed struct {
+	Applied uint64
+	State   [sha256.Size]byte
+	Member  [sha256.Size]byte
+	Txn     uint64
+}
+
 // RootVector is one complete, self-authenticating bank payload.  Sequence is a
 // bank publication sequence and is not part of the logical cut.
 type RootVector struct {
 	Sequence uint64
 	Cut      RootVectorCut
+	Seed     RootVectorSeed
 	Members  []RootVectorMember
+}
+
+// HasSeed reports whether vector carries seed provenance metadata.
+func (v RootVector) HasSeed() bool {
+	return v.Seed.Applied != 0 || v.Seed.State != ([sha256.Size]byte{}) ||
+		v.Seed.Member != ([sha256.Size]byte{}) || v.Seed.Txn != 0
 }
 
 // RootVectorMemberFloor is the minimum exact-root generation and maximum
@@ -97,15 +116,48 @@ const (
 	rootVectorChecksumOffset       = 204
 	rootVectorReservedOffset       = rootVectorChecksumOffset + RootVectorBankChecksum
 	rootVectorDescriptorOffset     = RootVectorBankHeaderBytes
+	rootVectorSeedAppliedOffset    = RootVectorBankHeaderBytes
+	rootVectorSeedStateOffset      = rootVectorSeedAppliedOffset + 8
+	rootVectorSeedMemberOffset     = rootVectorSeedStateOffset + sha256.Size
+	rootVectorSeedTxnOffset        = rootVectorSeedMemberOffset + sha256.Size
+	rootVectorSeedReservedOffset   = rootVectorSeedTxnOffset + 8
 )
 
-// RootVectorBankBytes returns the exact fixed bank size for memberCount.
-func RootVectorBankBytes(memberCount int) (int, error) {
+func rootVectorBankBytesForHeader(headerBytes, memberCount int) (int, error) {
 	if memberCount <= 0 || memberCount > RootVectorMaxMembers {
 		return 0, fmt.Errorf("%w: member count %d", ErrRootVectorMember, memberCount)
 	}
-	used := RootVectorBankHeaderBytes + memberCount*(RootVectorMemberBytes+RootVectorRootBytes)
-	return (used + InlineSuperblockSize - 1) &^ (InlineSuperblockSize - 1), nil
+	used := uint64(headerBytes) + uint64(memberCount)*(RootVectorMemberBytes+RootVectorRootBytes)
+	aligned := (used + InlineSuperblockSize - 1) &^ (InlineSuperblockSize - 1)
+	if aligned > uint64(math.MaxUint32&^(InlineSuperblockSize-1)) {
+		return 0, fmt.Errorf("%w: member count %d exceeds 32-bit bank size", ErrRootVectorMember, memberCount)
+	}
+	return int(aligned), nil
+}
+
+// RootVectorBankBytes returns the exact fixed bank size for an unseeded bank.
+func RootVectorBankBytes(memberCount int) (int, error) {
+	return rootVectorBankBytesForHeader(RootVectorBankHeaderBytes, memberCount)
+}
+
+// RootVectorSeedBankBytes returns the exact fixed bank size for a seeded bank.
+func RootVectorSeedBankBytes(memberCount int) (int, error) {
+	return rootVectorBankBytesForHeader(RootVectorSeedBankHeaderBytes, memberCount)
+}
+
+// RootVectorBankBytesForVector returns the exact fixed bank size for vector.
+func RootVectorBankBytesForVector(vector RootVector) (int, error) {
+	if vector.HasSeed() {
+		return RootVectorSeedBankBytes(len(vector.Members))
+	}
+	return RootVectorBankBytes(len(vector.Members))
+}
+
+func rootVectorHeaderGeometry(vector RootVector) (uint16, int) {
+	if vector.HasSeed() {
+		return RootVectorFormatSeed, RootVectorSeedBankHeaderBytes
+	}
+	return RootVectorFormat, RootVectorBankHeaderBytes
 }
 
 // RootVectorFileBytes returns the two-bank file size for memberCount.
@@ -117,7 +169,8 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 	if err := validateRootVector(vector); err != nil {
 		return nil, err
 	}
-	bankBytes, err := RootVectorBankBytes(len(vector.Members))
+	format, headerBytes := rootVectorHeaderGeometry(vector)
+	bankBytes, err := rootVectorBankBytesForHeader(headerBytes, len(vector.Members))
 	if err != nil {
 		return nil, err
 	}
@@ -127,8 +180,8 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 	dst = dst[:bankBytes]
 	clear(dst)
 	copy(dst[:8], rootVectorMagic[:])
-	binary.LittleEndian.PutUint16(dst[8:10], RootVectorFormat)
-	binary.LittleEndian.PutUint16(dst[10:12], RootVectorBankHeaderBytes)
+	binary.LittleEndian.PutUint16(dst[8:10], format)
+	binary.LittleEndian.PutUint16(dst[10:12], uint16(headerBytes))
 	binary.LittleEndian.PutUint32(dst[rootVectorBankBytesOffset:rootVectorBankBytesOffset+4], uint32(bankBytes))
 	binary.LittleEndian.PutUint32(dst[rootVectorMemberCountOffset:rootVectorMemberCountOffset+4], uint32(len(vector.Members)))
 	binary.LittleEndian.PutUint64(dst[rootVectorSequenceOffset:rootVectorSequenceOffset+8], vector.Sequence)
@@ -137,21 +190,27 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 	copy(dst[rootVectorEntryDigestOffset:rootVectorEntryDigestOffset+sha256.Size], vector.Cut.EntryDigest[:])
 	copy(dst[rootVectorLineageOffset:rootVectorLineageOffset+sha256.Size], vector.Cut.Lineage[:])
 	copy(dst[rootVectorGroupIDOffset:rootVectorGroupIDOffset+sha256.Size], vector.Cut.GroupID[:])
+	if format == RootVectorFormatSeed {
+		binary.LittleEndian.PutUint64(dst[rootVectorSeedAppliedOffset:rootVectorSeedAppliedOffset+8], vector.Seed.Applied)
+		copy(dst[rootVectorSeedStateOffset:rootVectorSeedStateOffset+sha256.Size], vector.Seed.State[:])
+		copy(dst[rootVectorSeedMemberOffset:rootVectorSeedMemberOffset+sha256.Size], vector.Seed.Member[:])
+		binary.LittleEndian.PutUint64(dst[rootVectorSeedTxnOffset:rootVectorSeedTxnOffset+8], vector.Seed.Txn)
+	}
 
 	identity := rootVectorIdentityCommitment(vector.Members)
 	copy(dst[rootVectorIdentityOffset:rootVectorIdentityOffset+sha256.Size], identity[:])
 
 	for index, member := range vector.Members {
-		descriptorOffset := rootVectorDescriptorOffset + index*RootVectorMemberBytes
+		descriptorOffset := headerBytes + index*RootVectorMemberBytes
 		copy(dst[descriptorOffset:descriptorOffset+32], member.NameDigest[:])
 		copy(dst[descriptorOffset+32:descriptorOffset+48], member.StoreID[:])
 		copy(dst[descriptorOffset+48:descriptorOffset+64], member.JournalID[:])
-		rootOffset := rootVectorDescriptorOffset + len(vector.Members)*RootVectorMemberBytes + index*RootVectorRootBytes
+		rootOffset := headerBytes + len(vector.Members)*RootVectorMemberBytes + index*RootVectorRootBytes
 		if _, err := EncodeInlineSuperblock(dst[rootOffset:rootOffset+RootVectorRootBytes], member.Root); err != nil {
 			return nil, fmt.Errorf("%w: member %d root: %v", ErrRootVectorCorrupt, index, err)
 		}
 	}
-	rootCommitment := rootVectorRootsCommitment(vector, dst)
+	rootCommitment := rootVectorRootsCommitment(vector, headerBytes, dst)
 	copy(dst[rootVectorRootCommitmentOffset:rootVectorRootCommitmentOffset+sha256.Size], rootCommitment[:])
 	checksum := rootVectorChecksum(dst)
 	copy(dst[rootVectorChecksumOffset:rootVectorReservedOffset], checksum[:])
@@ -169,13 +228,19 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 	if len(src) < RootVectorBankHeaderBytes+RootVectorBankChecksum {
 		return RootVector{}, fmt.Errorf("%w: short bank", ErrRootVectorCorrupt)
 	}
-	if string(src[:8]) != string(rootVectorMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != RootVectorFormat ||
-		binary.LittleEndian.Uint16(src[10:12]) != RootVectorBankHeaderBytes {
+	if string(src[:8]) != string(rootVectorMagic[:]) {
+		return RootVector{}, fmt.Errorf("%w: magic/version/header", ErrRootVectorCorrupt)
+	}
+	format := binary.LittleEndian.Uint16(src[8:10])
+	headerBytes := int(binary.LittleEndian.Uint16(src[10:12]))
+	switch {
+	case format == RootVectorFormat && headerBytes == RootVectorBankHeaderBytes:
+	case format == RootVectorFormatSeed && headerBytes == RootVectorSeedBankHeaderBytes:
+	default:
 		return RootVector{}, fmt.Errorf("%w: magic/version/header", ErrRootVectorCorrupt)
 	}
 	memberCount := int(binary.LittleEndian.Uint32(src[rootVectorMemberCountOffset : rootVectorMemberCountOffset+4]))
-	bankBytes, err := RootVectorBankBytes(memberCount)
+	bankBytes, err := rootVectorBankBytesForHeader(headerBytes, memberCount)
 	if err != nil {
 		return RootVector{}, err
 	}
@@ -190,7 +255,10 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 	if !allZero(src[rootVectorReservedOffset:RootVectorBankHeaderBytes]) {
 		return RootVector{}, fmt.Errorf("%w: reserved header bytes", ErrRootVectorCorrupt)
 	}
-	contentEnd := rootVectorDescriptorOffset + memberCount*(RootVectorMemberBytes+RootVectorRootBytes)
+	if format == RootVectorFormatSeed && !allZero(src[rootVectorSeedReservedOffset:RootVectorSeedBankHeaderBytes]) {
+		return RootVector{}, fmt.Errorf("%w: reserved seed header bytes", ErrRootVectorCorrupt)
+	}
+	contentEnd := headerBytes + memberCount*(RootVectorMemberBytes+RootVectorRootBytes)
 	if !allZero(src[contentEnd:]) {
 		return RootVector{}, fmt.Errorf("%w: noncanonical bank padding", ErrRootVectorCorrupt)
 	}
@@ -208,16 +276,25 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 	copy(vector.Cut.EntryDigest[:], src[rootVectorEntryDigestOffset:rootVectorEntryDigestOffset+sha256.Size])
 	copy(vector.Cut.Lineage[:], src[rootVectorLineageOffset:rootVectorLineageOffset+sha256.Size])
 	copy(vector.Cut.GroupID[:], src[rootVectorGroupIDOffset:rootVectorGroupIDOffset+sha256.Size])
+	if format == RootVectorFormatSeed {
+		vector.Seed.Applied = binary.LittleEndian.Uint64(src[rootVectorSeedAppliedOffset : rootVectorSeedAppliedOffset+8])
+		copy(vector.Seed.State[:], src[rootVectorSeedStateOffset:rootVectorSeedStateOffset+sha256.Size])
+		copy(vector.Seed.Member[:], src[rootVectorSeedMemberOffset:rootVectorSeedMemberOffset+sha256.Size])
+		vector.Seed.Txn = binary.LittleEndian.Uint64(src[rootVectorSeedTxnOffset : rootVectorSeedTxnOffset+8])
+		if !vector.HasSeed() {
+			return RootVector{}, fmt.Errorf("%w: empty seed metadata in format 2 bank", ErrRootVectorCorrupt)
+		}
+	}
 	if err := validateRootVectorHeader(vector); err != nil {
 		return RootVector{}, err
 	}
 	for index := range vector.Members {
-		descriptorOffset := rootVectorDescriptorOffset + index*RootVectorMemberBytes
+		descriptorOffset := headerBytes + index*RootVectorMemberBytes
 		member := &vector.Members[index]
 		copy(member.NameDigest[:], src[descriptorOffset:descriptorOffset+32])
 		copy(member.StoreID[:], src[descriptorOffset+32:descriptorOffset+48])
 		copy(member.JournalID[:], src[descriptorOffset+48:descriptorOffset+64])
-		rootOffset := rootVectorDescriptorOffset + memberCount*RootVectorMemberBytes + index*RootVectorRootBytes
+		rootOffset := headerBytes + memberCount*RootVectorMemberBytes + index*RootVectorRootBytes
 		member.Root, err = DecodeInlineSuperblock(src[rootOffset : rootOffset+RootVectorRootBytes])
 		if err != nil {
 			return RootVector{}, fmt.Errorf("%w: member %d root: %v", ErrRootVectorCorrupt, index, err)
@@ -231,7 +308,7 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 	if !bytes.Equal(src[rootVectorIdentityOffset:rootVectorIdentityOffset+sha256.Size], identity[:]) {
 		return RootVector{}, fmt.Errorf("%w: member identity commitment", ErrRootVectorIdentity)
 	}
-	rootCommitment := rootVectorRootsCommitment(vector, nil)
+	rootCommitment := rootVectorRootsCommitment(vector, headerBytes, nil)
 	if !bytes.Equal(src[rootVectorRootCommitmentOffset:rootVectorRootCommitmentOffset+sha256.Size], rootCommitment[:]) {
 		return RootVector{}, fmt.Errorf("%w: root commitment", ErrRootVectorCorrupt)
 	}
@@ -359,6 +436,24 @@ func validateRootVectorHeader(vector RootVector) error {
 	} else if vector.Cut.Term == 0 || vector.Cut.EntryDigest == ([sha256.Size]byte{}) {
 		return fmt.Errorf("%w: applied cut lacks Raft identity", ErrRootVectorCut)
 	}
+	if vector.HasSeed() {
+		if vector.Seed.Applied <= 1 || vector.Seed.State == ([sha256.Size]byte{}) ||
+			vector.Seed.Member == ([sha256.Size]byte{}) {
+			return fmt.Errorf("%w: invalid seed metadata", ErrRootVectorCut)
+		}
+		switch {
+		case vector.Cut.Applied == 0:
+			if vector.Seed.Txn != 0 {
+				return fmt.Errorf("%w: zero cut has nonzero seed txn", ErrRootVectorCut)
+			}
+		case vector.Cut.Applied < vector.Seed.Applied:
+			return fmt.Errorf("%w: cut below seed applied index", ErrRootVectorCut)
+		case vector.Cut.Applied == vector.Seed.Applied && vector.Seed.Txn == 0:
+			return fmt.Errorf("%w: seeded cut missing txn", ErrRootVectorCut)
+		case vector.Cut.Applied > vector.Seed.Applied && vector.Seed.Txn < 2:
+			return fmt.Errorf("%w: post-seed cut missing bind txn", ErrRootVectorCut)
+		}
+	}
 	return nil
 }
 
@@ -440,7 +535,7 @@ var (
 	rootVectorChecksumZero [RootVectorBankChecksum]byte
 )
 
-func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]byte {
+func rootVectorRootsCommitment(vector RootVector, headerBytes int, encoded []byte) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = h.Write(rootVectorRootsDomain)
 	var scalar [8]byte
@@ -453,6 +548,14 @@ func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]b
 	_, _ = h.Write(vector.Cut.EntryDigest[:])
 	_, _ = h.Write(vector.Cut.Lineage[:])
 	_, _ = h.Write(vector.Cut.GroupID[:])
+	if vector.HasSeed() {
+		binary.LittleEndian.PutUint64(scalar[:], vector.Seed.Applied)
+		_, _ = h.Write(scalar[:])
+		_, _ = h.Write(vector.Seed.State[:])
+		_, _ = h.Write(vector.Seed.Member[:])
+		binary.LittleEndian.PutUint64(scalar[:], vector.Seed.Txn)
+		_, _ = h.Write(scalar[:])
+	}
 	var image []byte
 	if encoded == nil {
 		block := imageblock.Borrow()
@@ -466,7 +569,7 @@ func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]b
 		if encoded != nil {
 			// The encoder just wrote the canonical image. The decoder still
 			// reconstructs it independently to verify the commitment.
-			start := rootVectorDescriptorOffset + len(vector.Members)*RootVectorMemberBytes + i*RootVectorRootBytes
+			start := headerBytes + len(vector.Members)*RootVectorMemberBytes + i*RootVectorRootBytes
 			_, _ = h.Write(encoded[start : start+RootVectorRootBytes])
 			continue
 		}
@@ -512,6 +615,9 @@ func ValidateRootVectorSuccessor(older, newer RootVector) error {
 		(newer.Cut.Term != older.Cut.Term || newer.Cut.EntryDigest != older.Cut.EntryDigest) {
 		return ErrRootVectorCut
 	}
+	if newer.HasSeed() && newer.Seed.Txn < older.Seed.Txn {
+		return ErrRootVectorSequence
+	}
 	for index := range older.Members {
 		if newer.Members[index].Root.Generation < older.Members[index].Root.Generation {
 			return ErrRootVectorSequence
@@ -520,9 +626,12 @@ func ValidateRootVectorSuccessor(older, newer RootVector) error {
 	return nil
 }
 
-// RootVectorSameIdentity checks group lineage and ordered member identities.
+// RootVectorSameIdentity checks group lineage, seed identity, and ordered member identities.
 func RootVectorSameIdentity(left, right RootVector) bool {
 	if left.Cut.GroupID != right.Cut.GroupID || left.Cut.Lineage != right.Cut.Lineage ||
+		left.HasSeed() != right.HasSeed() ||
+		left.Seed.Applied != right.Seed.Applied || left.Seed.State != right.Seed.State ||
+		left.Seed.Member != right.Seed.Member ||
 		len(left.Members) != len(right.Members) {
 		return false
 	}
@@ -536,11 +645,12 @@ func RootVectorSameIdentity(left, right RootVector) bool {
 	return true
 }
 
-// RootVectorSameContent compares the logical cut and canonical member images,
-// ignoring the bank publication sequence.
+// RootVectorSameContent compares the logical cut, seed metadata, and canonical
+// member images, ignoring the bank publication sequence.
 func RootVectorSameContent(left, right RootVector) bool {
 	if !RootVectorSameIdentity(left, right) || left.Cut.Applied != right.Cut.Applied ||
-		left.Cut.Term != right.Cut.Term || left.Cut.EntryDigest != right.Cut.EntryDigest {
+		left.Cut.Term != right.Cut.Term || left.Cut.EntryDigest != right.Cut.EntryDigest ||
+		left.Seed.Txn != right.Seed.Txn {
 		return false
 	}
 	block := imageblock.Borrow()

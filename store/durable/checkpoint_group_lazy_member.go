@@ -374,6 +374,7 @@ func (g *CheckpointGroup) publishWALMemberLocked(c *Table, nextMembers []checkpo
 		nil, vectorMembers,
 		g.rootVectorSequence+1,
 		walBackedCut(g.walGroupID, g.walLineage, g.applied),
+		g.walBackedSeedLocked(),
 	)
 	if err != nil {
 		return err

@@ -24,6 +24,7 @@ const ExactRootVectorFilename = "checkpoint.roots"
 // These aliases keep the durable owner API usable without making callers
 // import the storage codec package merely to describe a cut or member image.
 type RootVectorCut = storeio.RootVectorCut
+type RootVectorSeed = storeio.RootVectorSeed
 type RootVectorMember = storeio.RootVectorMember
 type RootVector = storeio.RootVector
 type RootVectorMemberFloor = storeio.RootVectorMemberFloor
@@ -126,24 +127,36 @@ func openExactRootVectorCheckpoint(path string, memberCount int, exclusive bool)
 		return nil, fmt.Errorf("%w: bank size %d", storeio.ErrRootVectorCorrupt, checkpoint.bankBytes)
 	}
 	if memberCount != 0 {
-		want, sizeErr := storeio.RootVectorBankBytes(memberCount)
-		if sizeErr != nil || want != checkpoint.bankBytes {
+		wantV1, sizeErr := storeio.RootVectorBankBytes(memberCount)
+		wantV2, seedSizeErr := storeio.RootVectorSeedBankBytes(memberCount)
+		if (sizeErr != nil || wantV1 != checkpoint.bankBytes) &&
+			(seedSizeErr != nil || wantV2 != checkpoint.bankBytes) {
 			closeFile()
 			return nil, fmt.Errorf("%w: member count or bank size", storeio.ErrRootVectorMember)
 		}
 	} else {
-		// Each member adds more than a page, so the bank size names exactly
-		// one member count.
-		candidate := (checkpoint.bankBytes - storeio.RootVectorBankHeaderBytes) /
-			(storeio.RootVectorMemberBytes + storeio.RootVectorRootBytes)
-		if candidateBytes, sizeErr := storeio.RootVectorBankBytes(candidate); sizeErr == nil &&
-			candidateBytes == checkpoint.bankBytes {
-			checkpoint.memberCount = candidate
+		// Accept any geometry matching either format 1 or format 2; bank
+		// decoding verifies the exact header format and member count.
+		for _, headerBytes := range []int{storeio.RootVectorBankHeaderBytes, storeio.RootVectorSeedBankHeaderBytes} {
+			candidate := (checkpoint.bankBytes - headerBytes) /
+				(storeio.RootVectorMemberBytes + storeio.RootVectorRootBytes)
+			if candidate <= 0 {
+				continue
+			}
+			var candidateBytes int
+			var sizeErr error
+			if headerBytes == storeio.RootVectorSeedBankHeaderBytes {
+				candidateBytes, sizeErr = storeio.RootVectorSeedBankBytes(candidate)
+			} else {
+				candidateBytes, sizeErr = storeio.RootVectorBankBytes(candidate)
+			}
+			if sizeErr == nil && candidateBytes == checkpoint.bankBytes {
+				checkpoint.memberCount = 0
+				return checkpoint, nil
+			}
 		}
-		if checkpoint.memberCount == 0 {
-			closeFile()
-			return nil, fmt.Errorf("%w: unrecognized bank geometry", storeio.ErrRootVectorCorrupt)
-		}
+		closeFile()
+		return nil, fmt.Errorf("%w: unrecognized bank geometry", storeio.ErrRootVectorCorrupt)
 	}
 	return checkpoint, nil
 }
@@ -299,7 +312,7 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	if initialSequence == 0 || initialSequence == ^uint64(0) {
 		return storeio.ErrRootVectorSequence
 	}
-	bankBytes, err := storeio.RootVectorBankBytes(len(vector.Members))
+	bankBytes, err := storeio.RootVectorBankBytesForVector(vector)
 	if err != nil {
 		return err
 	}
