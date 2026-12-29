@@ -58,41 +58,31 @@ type stmtStatsKey struct {
 	queryID  int64
 }
 
-// stmtStatsStripe holds one shard's execution counters padded to 128 bytes
-// (Apple Silicon / server cache-line size) to eliminate cross-core false sharing.
-type stmtStatsStripe struct {
+type stmtStatsCounters struct {
 	calls      atomic.Uint64
 	totalNanos atomic.Uint64
 	minNanos   atomic.Uint64
 	maxNanos   atomic.Uint64
 	rows       atomic.Int64
-	_          [88]byte // 5*8 + 88 = 128 bytes
 }
 
-func (s *stmtStatsStripe) record(nanos uint64, rows int64) {
-	s.calls.Add(1)
-	s.totalNanos.Add(nanos)
+func (c *stmtStatsCounters) record(nanos uint64, rows int64) {
+	c.calls.Add(1)
+	c.totalNanos.Add(nanos)
 	if rows > 0 {
-		s.rows.Add(rows)
+		c.rows.Add(rows)
 	}
-	for {
-		old := s.minNanos.Load()
-		if nanos >= old {
-			break
-		}
-		if s.minNanos.CompareAndSwap(old, nanos) {
-			break
-		}
+	for old := c.minNanos.Load(); nanos < old && !c.minNanos.CompareAndSwap(old, nanos); old = c.minNanos.Load() {
 	}
-	for {
-		old := s.maxNanos.Load()
-		if nanos <= old {
-			break
-		}
-		if s.maxNanos.CompareAndSwap(old, nanos) {
-			break
-		}
+	for old := c.maxNanos.Load(); nanos > old && !c.maxNanos.CompareAndSwap(old, nanos); old = c.maxNanos.Load() {
 	}
+}
+
+// stmtStatsStripe holds one shard's execution counters padded to 128 bytes
+// (Apple Silicon / server cache-line size) to eliminate cross-core false sharing.
+type stmtStatsStripe struct {
+	stmtStatsCounters
+	_ [88]byte // 5*8 + 88 = 128 bytes
 }
 
 type stmtStatsEntry struct {
@@ -103,13 +93,9 @@ type stmtStatsEntry struct {
 	// extra allocation. Once shards is lazily installed, all subsequent updates
 	// go exclusively to shards[shardIdx&(stmtStatsShards-1)]; totals() and
 	// snapshot() aggregate inline plus every shard.
-	calls      atomic.Uint64
-	totalNanos atomic.Uint64
-	minNanos   atomic.Uint64
-	maxNanos   atomic.Uint64
-	rows       atomic.Int64
-	shards     atomic.Pointer[[stmtStatsShards]stmtStatsStripe]
-	_          [56]byte // prevent false sharing across hot entries
+	stmtStatsCounters
+	shards atomic.Pointer[[stmtStatsShards]stmtStatsStripe]
+	_      [56]byte // prevent false sharing across hot entries
 }
 
 func (e *stmtStatsEntry) ensureShards() *[stmtStatsShards]stmtStatsStripe {
@@ -140,29 +126,7 @@ func (e *stmtStatsEntry) recordShard(shardIdx uint64, dur time.Duration, rows in
 		sp[shardIdx&(stmtStatsShards-1)].record(nanos, rows)
 		return
 	}
-	e.calls.Add(1)
-	e.totalNanos.Add(nanos)
-	if rows > 0 {
-		e.rows.Add(rows)
-	}
-	for {
-		old := e.minNanos.Load()
-		if nanos >= old {
-			break
-		}
-		if e.minNanos.CompareAndSwap(old, nanos) {
-			break
-		}
-	}
-	for {
-		old := e.maxNanos.Load()
-		if nanos <= old {
-			break
-		}
-		if e.maxNanos.CompareAndSwap(old, nanos) {
-			break
-		}
-	}
+	e.record(nanos, rows)
 }
 
 func (e *stmtStatsEntry) totals() (calls, totalNanos, minNanos, maxNanos uint64, rows int64) {

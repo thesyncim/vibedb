@@ -2,12 +2,11 @@
 
 package pgwire
 
-import "github.com/thesyncim/vibedb/internal/bytemap"
+import (
+	"strings"
 
-type pgParameterContextEntry struct {
-	name string
-	ctx  pgParameterContext
-}
+	"github.com/thesyncim/vibedb/internal/bytemap"
+)
 
 // pgParameterContextTable lists every run-time parameter PostgreSQL defines,
 // by lower-case name, with the context that governs when it may change. A name
@@ -18,412 +17,117 @@ type pgParameterContextEntry struct {
 var pgParameterContextTable bytemap.Table[pgParameterContext]
 
 func init() {
-	entries := [...]pgParameterContextEntry{
-		{"role", pgContextSession},
-		{"session_authorization", pgContextSession},
-		{"is_superuser", pgContextInternal},
-		{"allow_alter_system", pgContextSighup},
-		{"allow_in_place_tablespaces", pgContextSession},
-		{"allow_system_table_mods", pgContextSession},
-		{"application_name", pgContextSession},
-		{"archive_cleanup_command", pgContextSighup},
-		{"archive_command", pgContextSighup},
-		{"archive_library", pgContextSighup},
-		{"archive_mode", pgContextPostmaster},
-		{"archive_timeout", pgContextSighup},
-		{"array_nulls", pgContextSession},
-		{"authentication_timeout", pgContextSighup},
-		{"autovacuum", pgContextSighup},
-		{"autovacuum_analyze_scale_factor", pgContextSighup},
-		{"autovacuum_analyze_threshold", pgContextSighup},
-		{"autovacuum_freeze_max_age", pgContextPostmaster},
-		{"autovacuum_max_workers", pgContextSighup},
-		{"autovacuum_multixact_freeze_max_age", pgContextPostmaster},
-		{"autovacuum_naptime", pgContextSighup},
-		{"autovacuum_vacuum_cost_delay", pgContextSighup},
-		{"autovacuum_vacuum_cost_limit", pgContextSighup},
-		{"autovacuum_vacuum_insert_scale_factor", pgContextSighup},
-		{"autovacuum_vacuum_insert_threshold", pgContextSighup},
-		{"autovacuum_vacuum_max_threshold", pgContextSighup},
-		{"autovacuum_vacuum_scale_factor", pgContextSighup},
-		{"autovacuum_vacuum_threshold", pgContextSighup},
-		{"autovacuum_work_mem", pgContextSighup},
-		{"autovacuum_worker_slots", pgContextPostmaster},
-		{"backend_flush_after", pgContextSession},
-		{"backslash_quote", pgContextSession},
-		{"backtrace_functions", pgContextSession},
-		{"bgwriter_delay", pgContextSighup},
-		{"bgwriter_flush_after", pgContextSighup},
-		{"bgwriter_lru_maxpages", pgContextSighup},
-		{"bgwriter_lru_multiplier", pgContextSighup},
-		{"block_size", pgContextInternal},
-		{"bonjour", pgContextPostmaster},
-		{"bonjour_name", pgContextPostmaster},
-		{"bytea_output", pgContextSession},
-		{"check_function_bodies", pgContextSession},
-		{"checkpoint_completion_target", pgContextSighup},
-		{"checkpoint_flush_after", pgContextSighup},
-		{"checkpoint_timeout", pgContextSighup},
-		{"checkpoint_warning", pgContextSighup},
-		{"client_connection_check_interval", pgContextSession},
-		{"client_encoding", pgContextSession},
-		{"client_min_messages", pgContextSession},
-		{"cluster_name", pgContextPostmaster},
-		{"commit_delay", pgContextSession},
-		{"commit_siblings", pgContextSession},
-		{"commit_timestamp_buffers", pgContextPostmaster},
-		{"compute_query_id", pgContextSession},
-		{"config_file", pgContextPostmaster},
-		{"constraint_exclusion", pgContextSession},
-		{"cpu_index_tuple_cost", pgContextSession},
-		{"cpu_operator_cost", pgContextSession},
-		{"cpu_tuple_cost", pgContextSession},
-		{"createrole_self_grant", pgContextSession},
-		{"cursor_tuple_fraction", pgContextSession},
-		{"data_checksums", pgContextInternal},
-		{"data_directory", pgContextPostmaster},
-		{"data_directory_mode", pgContextInternal},
-		{"data_sync_retry", pgContextPostmaster},
-		{"datestyle", pgContextSession},
-		{"deadlock_timeout", pgContextSession},
-		{"debug_assertions", pgContextInternal},
-		{"debug_discard_caches", pgContextSession},
-		{"debug_io_direct", pgContextPostmaster},
-		{"debug_logical_replication_streaming", pgContextSession},
-		{"debug_parallel_query", pgContextSession},
-		{"debug_pretty_print", pgContextSession},
-		{"debug_print_parse", pgContextSession},
-		{"debug_print_plan", pgContextSession},
-		{"debug_print_rewritten", pgContextSession},
-		{"default_statistics_target", pgContextSession},
-		{"default_table_access_method", pgContextSession},
-		{"default_tablespace", pgContextSession},
-		{"default_text_search_config", pgContextSession},
-		{"default_toast_compression", pgContextSession},
-		{"default_transaction_deferrable", pgContextSession},
-		{"default_transaction_isolation", pgContextSession},
-		{"default_transaction_read_only", pgContextSession},
-		{"dynamic_library_path", pgContextSession},
-		{"dynamic_shared_memory_type", pgContextPostmaster},
-		{"effective_cache_size", pgContextSession},
-		{"effective_io_concurrency", pgContextSession},
-		{"enable_async_append", pgContextSession},
-		{"enable_bitmapscan", pgContextSession},
-		{"enable_distinct_reordering", pgContextSession},
-		{"enable_gathermerge", pgContextSession},
-		{"enable_group_by_reordering", pgContextSession},
-		{"enable_hashagg", pgContextSession},
-		{"enable_hashjoin", pgContextSession},
-		{"enable_incremental_sort", pgContextSession},
-		{"enable_indexonlyscan", pgContextSession},
-		{"enable_indexscan", pgContextSession},
-		{"enable_material", pgContextSession},
-		{"enable_memoize", pgContextSession},
-		{"enable_mergejoin", pgContextSession},
-		{"enable_nestloop", pgContextSession},
-		{"enable_parallel_append", pgContextSession},
-		{"enable_parallel_hash", pgContextSession},
-		{"enable_partition_pruning", pgContextSession},
-		{"enable_partitionwise_aggregate", pgContextSession},
-		{"enable_partitionwise_join", pgContextSession},
-		{"enable_presorted_aggregate", pgContextSession},
-		{"enable_self_join_elimination", pgContextSession},
-		{"enable_seqscan", pgContextSession},
-		{"enable_sort", pgContextSession},
-		{"enable_tidscan", pgContextSession},
-		{"escape_string_warning", pgContextSession},
-		{"event_source", pgContextPostmaster},
-		{"event_triggers", pgContextSession},
-		{"exit_on_error", pgContextSession},
-		{"extension_control_path", pgContextSession},
-		{"external_pid_file", pgContextPostmaster},
-		{"extra_float_digits", pgContextSession},
-		{"file_copy_method", pgContextSession},
-		{"file_extend_method", pgContextSighup},
-		{"from_collapse_limit", pgContextSession},
-		{"fsync", pgContextSighup},
-		{"full_page_writes", pgContextSighup},
-		{"geqo", pgContextSession},
-		{"geqo_effort", pgContextSession},
-		{"geqo_generations", pgContextSession},
-		{"geqo_pool_size", pgContextSession},
-		{"geqo_seed", pgContextSession},
-		{"geqo_selection_bias", pgContextSession},
-		{"geqo_threshold", pgContextSession},
-		{"gin_fuzzy_search_limit", pgContextSession},
-		{"gin_pending_list_limit", pgContextSession},
-		{"gss_accept_delegation", pgContextSighup},
-		{"hash_mem_multiplier", pgContextSession},
-		{"hba_file", pgContextPostmaster},
-		{"hot_standby", pgContextPostmaster},
-		{"hot_standby_feedback", pgContextSighup},
-		{"huge_page_size", pgContextPostmaster},
-		{"huge_pages", pgContextPostmaster},
-		{"huge_pages_status", pgContextInternal},
-		{"icu_validation_level", pgContextSession},
-		{"ident_file", pgContextPostmaster},
-		{"idle_in_transaction_session_timeout", pgContextSession},
-		{"idle_replication_slot_timeout", pgContextSighup},
-		{"idle_session_timeout", pgContextSession},
-		{"ignore_checksum_failure", pgContextSession},
-		{"ignore_invalid_pages", pgContextPostmaster},
-		{"ignore_system_indexes", pgContextBackend},
-		{"in_hot_standby", pgContextInternal},
-		{"integer_datetimes", pgContextInternal},
-		{"intervalstyle", pgContextSession},
-		{"io_combine_limit", pgContextSession},
-		{"io_max_combine_limit", pgContextPostmaster},
-		{"io_max_concurrency", pgContextPostmaster},
-		{"io_method", pgContextPostmaster},
-		{"io_workers", pgContextSighup},
-		{"jit", pgContextSession},
-		{"jit_above_cost", pgContextSession},
-		{"jit_debugging_support", pgContextBackend},
-		{"jit_dump_bitcode", pgContextSession},
-		{"jit_expressions", pgContextSession},
-		{"jit_inline_above_cost", pgContextSession},
-		{"jit_optimize_above_cost", pgContextSession},
-		{"jit_profiling_support", pgContextBackend},
-		{"jit_provider", pgContextPostmaster},
-		{"jit_tuple_deforming", pgContextSession},
-		{"join_collapse_limit", pgContextSession},
-		{"krb_caseins_users", pgContextSighup},
-		{"krb_server_keyfile", pgContextSighup},
-		{"lc_messages", pgContextSession},
-		{"lc_monetary", pgContextSession},
-		{"lc_numeric", pgContextSession},
-		{"lc_time", pgContextSession},
-		{"listen_addresses", pgContextPostmaster},
-		{"lo_compat_privileges", pgContextSession},
-		{"local_preload_libraries", pgContextSession},
-		{"lock_timeout", pgContextSession},
-		{"log_autovacuum_min_duration", pgContextSighup},
-		{"log_checkpoints", pgContextSighup},
-		{"log_connections", pgContextBackend},
-		{"log_destination", pgContextSighup},
-		{"log_directory", pgContextSighup},
-		{"log_disconnections", pgContextBackend},
-		{"log_duration", pgContextSession},
-		{"log_error_verbosity", pgContextSession},
-		{"log_executor_stats", pgContextSession},
-		{"log_file_mode", pgContextSighup},
-		{"log_filename", pgContextSighup},
-		{"log_hostname", pgContextSighup},
-		{"log_line_prefix", pgContextSighup},
-		{"log_lock_failures", pgContextSession},
-		{"log_lock_waits", pgContextSession},
-		{"log_min_duration_sample", pgContextSession},
-		{"log_min_duration_statement", pgContextSession},
-		{"log_min_error_statement", pgContextSession},
-		{"log_min_messages", pgContextSession},
-		{"log_parameter_max_length", pgContextSession},
-		{"log_parameter_max_length_on_error", pgContextSession},
-		{"log_parser_stats", pgContextSession},
-		{"log_planner_stats", pgContextSession},
-		{"log_recovery_conflict_waits", pgContextSighup},
-		{"log_replication_commands", pgContextSession},
-		{"log_rotation_age", pgContextSighup},
-		{"log_rotation_size", pgContextSighup},
-		{"log_startup_progress_interval", pgContextSighup},
-		{"log_statement", pgContextSession},
-		{"log_statement_sample_rate", pgContextSession},
-		{"log_statement_stats", pgContextSession},
-		{"log_temp_files", pgContextSession},
-		{"log_timezone", pgContextSighup},
-		{"log_transaction_sample_rate", pgContextSession},
-		{"log_truncate_on_rotation", pgContextSighup},
-		{"logging_collector", pgContextPostmaster},
-		{"logical_decoding_work_mem", pgContextSession},
-		{"maintenance_io_concurrency", pgContextSession},
-		{"maintenance_work_mem", pgContextSession},
-		{"max_active_replication_origins", pgContextPostmaster},
-		{"max_connections", pgContextPostmaster},
-		{"max_files_per_process", pgContextPostmaster},
-		{"max_function_args", pgContextInternal},
-		{"max_identifier_length", pgContextInternal},
-		{"max_index_keys", pgContextInternal},
-		{"max_locks_per_transaction", pgContextPostmaster},
-		{"max_logical_replication_workers", pgContextPostmaster},
-		{"max_notify_queue_pages", pgContextPostmaster},
-		{"max_parallel_apply_workers_per_subscription", pgContextSighup},
-		{"max_parallel_maintenance_workers", pgContextSession},
-		{"max_parallel_workers", pgContextSession},
-		{"max_parallel_workers_per_gather", pgContextSession},
-		{"max_pred_locks_per_page", pgContextSighup},
-		{"max_pred_locks_per_relation", pgContextSighup},
-		{"max_pred_locks_per_transaction", pgContextPostmaster},
-		{"max_prepared_transactions", pgContextPostmaster},
-		{"max_replication_slots", pgContextPostmaster},
-		{"max_slot_wal_keep_size", pgContextSighup},
-		{"max_stack_depth", pgContextSession},
-		{"max_standby_archive_delay", pgContextSighup},
-		{"max_standby_streaming_delay", pgContextSighup},
-		{"max_sync_workers_per_subscription", pgContextSighup},
-		{"max_wal_senders", pgContextPostmaster},
-		{"max_wal_size", pgContextSighup},
-		{"max_worker_processes", pgContextPostmaster},
-		{"md5_password_warnings", pgContextSession},
-		{"min_dynamic_shared_memory", pgContextPostmaster},
-		{"min_parallel_index_scan_size", pgContextSession},
-		{"min_parallel_table_scan_size", pgContextSession},
-		{"min_wal_size", pgContextSighup},
-		{"multixact_member_buffers", pgContextPostmaster},
-		{"multixact_offset_buffers", pgContextPostmaster},
-		{"notify_buffers", pgContextPostmaster},
-		{"num_os_semaphores", pgContextInternal},
-		{"oauth_validator_libraries", pgContextSighup},
-		{"output_plugin_libraries", pgContextSession},
-		{"parallel_leader_participation", pgContextSession},
-		{"parallel_setup_cost", pgContextSession},
-		{"parallel_tuple_cost", pgContextSession},
-		{"password_encryption", pgContextSession},
-		{"plan_cache_mode", pgContextSession},
-		{"port", pgContextPostmaster},
-		{"post_auth_delay", pgContextBackend},
-		{"pre_auth_delay", pgContextSighup},
-		{"primary_conninfo", pgContextSighup},
-		{"primary_slot_name", pgContextSighup},
-		{"quote_all_identifiers", pgContextSession},
-		{"random_page_cost", pgContextSession},
-		{"recovery_end_command", pgContextSighup},
-		{"recovery_init_sync_method", pgContextSighup},
-		{"recovery_min_apply_delay", pgContextSighup},
-		{"recovery_prefetch", pgContextSighup},
-		{"recovery_target", pgContextPostmaster},
-		{"recovery_target_action", pgContextPostmaster},
-		{"recovery_target_inclusive", pgContextPostmaster},
-		{"recovery_target_lsn", pgContextPostmaster},
-		{"recovery_target_name", pgContextPostmaster},
-		{"recovery_target_time", pgContextPostmaster},
-		{"recovery_target_timeline", pgContextPostmaster},
-		{"recovery_target_xid", pgContextPostmaster},
-		{"recursive_worktable_factor", pgContextSession},
-		{"remove_temp_files_after_crash", pgContextSighup},
-		{"reserved_connections", pgContextPostmaster},
-		{"restart_after_crash", pgContextSighup},
-		{"restore_command", pgContextSighup},
-		{"restrict_nonsystem_relation_kind", pgContextSession},
-		{"row_security", pgContextSession},
-		{"scram_iterations", pgContextSession},
-		{"search_path", pgContextSession},
-		{"segment_size", pgContextInternal},
-		{"send_abort_for_crash", pgContextSighup},
-		{"send_abort_for_kill", pgContextSighup},
-		{"seq_page_cost", pgContextSession},
-		{"serializable_buffers", pgContextPostmaster},
-		{"server_encoding", pgContextInternal},
-		{"server_version", pgContextInternal},
-		{"server_version_num", pgContextInternal},
-		{"session_preload_libraries", pgContextSession},
-		{"session_replication_role", pgContextSession},
-		{"shared_buffers", pgContextPostmaster},
-		{"shared_memory_size", pgContextInternal},
-		{"shared_memory_size_in_huge_pages", pgContextInternal},
-		{"shared_memory_type", pgContextPostmaster},
-		{"shared_preload_libraries", pgContextPostmaster},
-		{"ssl", pgContextSighup},
-		{"ssl_ca_file", pgContextSighup},
-		{"ssl_cert_file", pgContextSighup},
-		{"ssl_ciphers", pgContextSighup},
-		{"ssl_crl_dir", pgContextSighup},
-		{"ssl_crl_file", pgContextSighup},
-		{"ssl_dh_params_file", pgContextSighup},
-		{"ssl_groups", pgContextSighup},
-		{"ssl_key_file", pgContextSighup},
-		{"ssl_library", pgContextInternal},
-		{"ssl_max_protocol_version", pgContextSighup},
-		{"ssl_min_protocol_version", pgContextSighup},
-		{"ssl_passphrase_command", pgContextSighup},
-		{"ssl_passphrase_command_supports_reload", pgContextSighup},
-		{"ssl_prefer_server_ciphers", pgContextSighup},
-		{"ssl_tls13_ciphers", pgContextSighup},
-		{"standard_conforming_strings", pgContextSession},
-		{"statement_timeout", pgContextSession},
-		{"stats_fetch_consistency", pgContextSession},
-		{"subtransaction_buffers", pgContextPostmaster},
-		{"summarize_wal", pgContextSighup},
-		{"superuser_reserved_connections", pgContextPostmaster},
-		{"sync_replication_slots", pgContextSighup},
-		{"synchronize_seqscans", pgContextSession},
-		{"synchronized_standby_slots", pgContextSighup},
-		{"synchronous_commit", pgContextSession},
-		{"synchronous_standby_names", pgContextSighup},
-		{"syslog_facility", pgContextSighup},
-		{"syslog_ident", pgContextSighup},
-		{"syslog_sequence_numbers", pgContextSighup},
-		{"syslog_split_messages", pgContextSighup},
-		{"tcp_keepalives_count", pgContextSession},
-		{"tcp_keepalives_idle", pgContextSession},
-		{"tcp_keepalives_interval", pgContextSession},
-		{"tcp_user_timeout", pgContextSession},
-		{"temp_buffers", pgContextSession},
-		{"temp_file_limit", pgContextSession},
-		{"temp_tablespaces", pgContextSession},
-		{"timezone", pgContextSession},
-		{"timezone_abbreviations", pgContextSession},
-		{"trace_connection_negotiation", pgContextPostmaster},
-		{"trace_notify", pgContextSession},
-		{"trace_sort", pgContextSession},
-		{"track_activities", pgContextSession},
-		{"track_activity_query_size", pgContextPostmaster},
-		{"track_commit_timestamp", pgContextPostmaster},
-		{"track_cost_delay_timing", pgContextSession},
-		{"track_counts", pgContextSession},
-		{"track_functions", pgContextSession},
-		{"track_io_timing", pgContextSession},
-		{"track_wal_io_timing", pgContextSession},
-		{"transaction_buffers", pgContextPostmaster},
-		{"transaction_deferrable", pgContextSession},
-		{"transaction_isolation", pgContextSession},
-		{"transaction_read_only", pgContextSession},
-		{"transaction_timeout", pgContextSession},
-		{"transform_null_equals", pgContextSession},
-		{"unix_socket_directories", pgContextPostmaster},
-		{"unix_socket_group", pgContextPostmaster},
-		{"unix_socket_permissions", pgContextPostmaster},
-		{"update_process_title", pgContextSession},
-		{"vacuum_buffer_usage_limit", pgContextSession},
-		{"vacuum_cost_delay", pgContextSession},
-		{"vacuum_cost_limit", pgContextSession},
-		{"vacuum_cost_page_dirty", pgContextSession},
-		{"vacuum_cost_page_hit", pgContextSession},
-		{"vacuum_cost_page_miss", pgContextSession},
-		{"vacuum_failsafe_age", pgContextSession},
-		{"vacuum_freeze_min_age", pgContextSession},
-		{"vacuum_freeze_table_age", pgContextSession},
-		{"vacuum_max_eager_freeze_failure_rate", pgContextSession},
-		{"vacuum_multixact_failsafe_age", pgContextSession},
-		{"vacuum_multixact_freeze_min_age", pgContextSession},
-		{"vacuum_multixact_freeze_table_age", pgContextSession},
-		{"vacuum_truncate", pgContextSession},
-		{"wal_block_size", pgContextInternal},
-		{"wal_buffers", pgContextPostmaster},
-		{"wal_compression", pgContextSession},
-		{"wal_consistency_checking", pgContextSession},
-		{"wal_decode_buffer_size", pgContextPostmaster},
-		{"wal_init_zero", pgContextSession},
-		{"wal_keep_size", pgContextSighup},
-		{"wal_level", pgContextPostmaster},
-		{"wal_log_hints", pgContextPostmaster},
-		{"wal_receiver_create_temp_slot", pgContextSighup},
-		{"wal_receiver_status_interval", pgContextSighup},
-		{"wal_receiver_timeout", pgContextSighup},
-		{"wal_recycle", pgContextSession},
-		{"wal_retrieve_retry_interval", pgContextSighup},
-		{"wal_segment_size", pgContextInternal},
-		{"wal_sender_timeout", pgContextSession},
-		{"wal_skip_threshold", pgContextSession},
-		{"wal_summary_keep_time", pgContextSighup},
-		{"wal_sync_method", pgContextSighup},
-		{"wal_writer_delay", pgContextSighup},
-		{"wal_writer_flush_after", pgContextSighup},
-		{"work_mem", pgContextSession},
-		{"xmlbinary", pgContextSession},
-		{"xmloption", pgContextSession},
-		{"zero_damaged_pages", pgContextSession},
-	}
-	pgParameterContextTable.Reserve(len(entries))
-	for _, e := range entries {
-		pgParameterContextTable.PutString(e.name, e.ctx)
+	pgParameterContextTable.Reserve(402)
+	for _, group := range [...]struct {
+		ctx   pgParameterContext
+		names string
+	}{
+		{pgContextBackend, `
+ignore_system_indexes jit_debugging_support jit_profiling_support log_connections log_disconnections
+post_auth_delay
+`},
+		{pgContextInternal, `
+is_superuser block_size data_checksums data_directory_mode debug_assertions huge_pages_status
+in_hot_standby integer_datetimes max_function_args max_identifier_length max_index_keys
+num_os_semaphores segment_size server_encoding server_version server_version_num shared_memory_size
+shared_memory_size_in_huge_pages ssl_library wal_block_size wal_segment_size
+`},
+		{pgContextPostmaster, `
+archive_mode autovacuum_freeze_max_age autovacuum_multixact_freeze_max_age autovacuum_worker_slots
+bonjour bonjour_name cluster_name commit_timestamp_buffers config_file data_directory
+data_sync_retry debug_io_direct dynamic_shared_memory_type event_source external_pid_file hba_file
+hot_standby huge_page_size huge_pages ident_file ignore_invalid_pages io_max_combine_limit
+io_max_concurrency io_method jit_provider listen_addresses logging_collector
+max_active_replication_origins max_connections max_files_per_process max_locks_per_transaction
+max_logical_replication_workers max_notify_queue_pages max_pred_locks_per_transaction
+max_prepared_transactions max_replication_slots max_wal_senders max_worker_processes
+min_dynamic_shared_memory multixact_member_buffers multixact_offset_buffers notify_buffers port
+recovery_target recovery_target_action recovery_target_inclusive recovery_target_lsn
+recovery_target_name recovery_target_time recovery_target_timeline recovery_target_xid
+reserved_connections serializable_buffers shared_buffers shared_memory_type shared_preload_libraries
+subtransaction_buffers superuser_reserved_connections trace_connection_negotiation
+track_activity_query_size track_commit_timestamp transaction_buffers unix_socket_directories
+unix_socket_group unix_socket_permissions wal_buffers wal_decode_buffer_size wal_level wal_log_hints
+`},
+		{pgContextSession, `
+role session_authorization allow_in_place_tablespaces allow_system_table_mods application_name
+array_nulls backend_flush_after backslash_quote backtrace_functions bytea_output
+check_function_bodies client_connection_check_interval client_encoding client_min_messages
+commit_delay commit_siblings compute_query_id constraint_exclusion cpu_index_tuple_cost
+cpu_operator_cost cpu_tuple_cost createrole_self_grant cursor_tuple_fraction datestyle
+deadlock_timeout debug_discard_caches debug_logical_replication_streaming debug_parallel_query
+debug_pretty_print debug_print_parse debug_print_plan debug_print_rewritten
+default_statistics_target default_table_access_method default_tablespace default_text_search_config
+default_toast_compression default_transaction_deferrable default_transaction_isolation
+default_transaction_read_only dynamic_library_path effective_cache_size effective_io_concurrency
+enable_async_append enable_bitmapscan enable_distinct_reordering enable_gathermerge
+enable_group_by_reordering enable_hashagg enable_hashjoin enable_incremental_sort
+enable_indexonlyscan enable_indexscan enable_material enable_memoize enable_mergejoin
+enable_nestloop enable_parallel_append enable_parallel_hash enable_partition_pruning
+enable_partitionwise_aggregate enable_partitionwise_join enable_presorted_aggregate
+enable_self_join_elimination enable_seqscan enable_sort enable_tidscan escape_string_warning
+event_triggers exit_on_error extension_control_path extra_float_digits file_copy_method
+from_collapse_limit geqo geqo_effort geqo_generations geqo_pool_size geqo_seed geqo_selection_bias
+geqo_threshold gin_fuzzy_search_limit gin_pending_list_limit hash_mem_multiplier
+icu_validation_level idle_in_transaction_session_timeout idle_session_timeout
+ignore_checksum_failure intervalstyle io_combine_limit jit jit_above_cost jit_dump_bitcode
+jit_expressions jit_inline_above_cost jit_optimize_above_cost jit_tuple_deforming
+join_collapse_limit lc_messages lc_monetary lc_numeric lc_time lo_compat_privileges
+local_preload_libraries lock_timeout log_duration log_error_verbosity log_executor_stats
+log_lock_failures log_lock_waits log_min_duration_sample log_min_duration_statement
+log_min_error_statement log_min_messages log_parameter_max_length log_parameter_max_length_on_error
+log_parser_stats log_planner_stats log_replication_commands log_statement log_statement_sample_rate
+log_statement_stats log_temp_files log_transaction_sample_rate logical_decoding_work_mem
+maintenance_io_concurrency maintenance_work_mem max_parallel_maintenance_workers
+max_parallel_workers max_parallel_workers_per_gather max_stack_depth md5_password_warnings
+min_parallel_index_scan_size min_parallel_table_scan_size output_plugin_libraries
+parallel_leader_participation parallel_setup_cost parallel_tuple_cost password_encryption
+plan_cache_mode quote_all_identifiers random_page_cost recursive_worktable_factor
+restrict_nonsystem_relation_kind row_security scram_iterations search_path seq_page_cost
+session_preload_libraries session_replication_role standard_conforming_strings statement_timeout
+stats_fetch_consistency synchronize_seqscans synchronous_commit tcp_keepalives_count
+tcp_keepalives_idle tcp_keepalives_interval tcp_user_timeout temp_buffers temp_file_limit
+temp_tablespaces timezone timezone_abbreviations trace_notify trace_sort track_activities
+track_cost_delay_timing track_counts track_functions track_io_timing track_wal_io_timing
+transaction_deferrable transaction_isolation transaction_read_only transaction_timeout
+transform_null_equals update_process_title vacuum_buffer_usage_limit vacuum_cost_delay
+vacuum_cost_limit vacuum_cost_page_dirty vacuum_cost_page_hit vacuum_cost_page_miss
+vacuum_failsafe_age vacuum_freeze_min_age vacuum_freeze_table_age
+vacuum_max_eager_freeze_failure_rate vacuum_multixact_failsafe_age vacuum_multixact_freeze_min_age
+vacuum_multixact_freeze_table_age vacuum_truncate wal_compression wal_consistency_checking
+wal_init_zero wal_recycle wal_sender_timeout wal_skip_threshold work_mem xmlbinary xmloption
+zero_damaged_pages
+`},
+		{pgContextSighup, `
+allow_alter_system archive_cleanup_command archive_command archive_library archive_timeout
+authentication_timeout autovacuum autovacuum_analyze_scale_factor autovacuum_analyze_threshold
+autovacuum_max_workers autovacuum_naptime autovacuum_vacuum_cost_delay autovacuum_vacuum_cost_limit
+autovacuum_vacuum_insert_scale_factor autovacuum_vacuum_insert_threshold
+autovacuum_vacuum_max_threshold autovacuum_vacuum_scale_factor autovacuum_vacuum_threshold
+autovacuum_work_mem bgwriter_delay bgwriter_flush_after bgwriter_lru_maxpages
+bgwriter_lru_multiplier checkpoint_completion_target checkpoint_flush_after checkpoint_timeout
+checkpoint_warning file_extend_method fsync full_page_writes gss_accept_delegation
+hot_standby_feedback idle_replication_slot_timeout io_workers krb_caseins_users krb_server_keyfile
+log_autovacuum_min_duration log_checkpoints log_destination log_directory log_file_mode log_filename
+log_hostname log_line_prefix log_recovery_conflict_waits log_rotation_age log_rotation_size
+log_startup_progress_interval log_timezone log_truncate_on_rotation
+max_parallel_apply_workers_per_subscription max_pred_locks_per_page max_pred_locks_per_relation
+max_slot_wal_keep_size max_standby_archive_delay max_standby_streaming_delay
+max_sync_workers_per_subscription max_wal_size min_wal_size oauth_validator_libraries pre_auth_delay
+primary_conninfo primary_slot_name recovery_end_command recovery_init_sync_method
+recovery_min_apply_delay recovery_prefetch remove_temp_files_after_crash restart_after_crash
+restore_command send_abort_for_crash send_abort_for_kill ssl ssl_ca_file ssl_cert_file ssl_ciphers
+ssl_crl_dir ssl_crl_file ssl_dh_params_file ssl_groups ssl_key_file ssl_max_protocol_version
+ssl_min_protocol_version ssl_passphrase_command ssl_passphrase_command_supports_reload
+ssl_prefer_server_ciphers ssl_tls13_ciphers summarize_wal sync_replication_slots
+synchronized_standby_slots synchronous_standby_names syslog_facility syslog_ident
+syslog_sequence_numbers syslog_split_messages wal_keep_size wal_receiver_create_temp_slot
+wal_receiver_status_interval wal_receiver_timeout wal_retrieve_retry_interval wal_summary_keep_time
+wal_sync_method wal_writer_delay wal_writer_flush_after
+`},
+	} {
+		for _, name := range strings.Fields(group.names) {
+			pgParameterContextTable.PutString(name, group.ctx)
+		}
 	}
 }

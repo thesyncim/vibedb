@@ -233,30 +233,15 @@ func startsShape(text string) bool {
 }
 
 func isShapeTypedStringHead(w string) bool {
-	switch len(w) {
-	case 3:
-		return strings.EqualFold(w, "int")
-	case 4:
-		return strings.EqualFold(w, "bool") || strings.EqualFold(w, "text") ||
-			strings.EqualFold(w, "date") || strings.EqualFold(w, "time") ||
-			strings.EqualFold(w, "char") || strings.EqualFold(w, "int2") ||
-			strings.EqualFold(w, "int4") || strings.EqualFold(w, "int8") ||
-			strings.EqualFold(w, "json")
-	case 5:
-		return strings.EqualFold(w, "jsonb")
-	case 6:
-		return strings.EqualFold(w, "bigint") || strings.EqualFold(w, "timetz") ||
-			strings.EqualFold(w, "bpchar")
-	case 7:
-		return strings.EqualFold(w, "boolean") || strings.EqualFold(w, "integer") ||
-			strings.EqualFold(w, "numeric") || strings.EqualFold(w, "decimal") ||
-			strings.EqualFold(w, "varchar")
-	case 8:
-		return strings.EqualFold(w, "smallint") || strings.EqualFold(w, "interval")
-	case 9:
-		return strings.EqualFold(w, "timestamp") || strings.EqualFold(w, "character")
-	case 11:
-		return strings.EqualFold(w, "timestamptz")
+	var buf [12]byte
+	if len(w) < 3 || len(w) > len(buf) {
+		return false
+	}
+	switch string(appendASCIIUpper(buf[:0], w)) {
+	case "INT", "BOOL", "TEXT", "DATE", "TIME", "CHAR", "INT2", "INT4", "INT8", "JSON",
+		"JSONB", "BIGINT", "TIMETZ", "BPCHAR", "BOOLEAN", "INTEGER", "NUMERIC",
+		"DECIMAL", "VARCHAR", "SMALLINT", "INTERVAL", "TIMESTAMP", "CHARACTER", "TIMESTAMPTZ":
+		return true
 	}
 	return false
 }

@@ -20,13 +20,7 @@ func (srv *Server) buildStatActivityTable() ([]column, catalogRowBuilder) {
 	b := newCatalogRowBuilder(len(cols), len(snaps))
 	for _, a := range snaps {
 		b.addInt64(int64(a.pid))
-		b.add(a.datname)
-		b.add(a.usename)
-		b.add(a.appName)
-		b.add(a.clientAddr)
-		b.add(a.backendStart)
-		b.add(a.state)
-		b.add(a.query)
+		b.addAll(a.datname, a.usename, a.appName, a.clientAddr, a.backendStart, a.state, a.query)
 	}
 	return cols, b
 }
@@ -51,13 +45,14 @@ func (srv *Server) buildStatStatementsTable() ([]column, catalogRowBuilder) {
 	b := newCatalogRowBuilder(len(cols), len(snaps))
 	for _, st := range snaps {
 		b.addInt64(st.queryID)
-		b.add(st.datname)
-		b.add(st.usename)
+		b.addAll(st.datname, st.usename)
 		b.addUint64(st.calls)
-		b.add(strconv.FormatFloat(st.totalExecTime, 'f', 3, 64))
-		b.add(strconv.FormatFloat(st.minExecTime, 'f', 3, 64))
-		b.add(strconv.FormatFloat(st.maxExecTime, 'f', 3, 64))
-		b.add(strconv.FormatFloat(st.meanExecTime, 'f', 3, 64))
+		b.addAll(
+			strconv.FormatFloat(st.totalExecTime, 'f', 3, 64),
+			strconv.FormatFloat(st.minExecTime, 'f', 3, 64),
+			strconv.FormatFloat(st.maxExecTime, 'f', 3, 64),
+			strconv.FormatFloat(st.meanExecTime, 'f', 3, 64),
+		)
 		b.addInt64(st.rows)
 		b.add(st.query)
 	}
@@ -145,25 +140,10 @@ func buildSequenceCatalogTable(
 ) ([]column, catalogRowBuilder) {
 	switch tableName {
 	case "pg_catalog.pg_sequences", "pg_sequences":
-		cols := textCols(
-			"schemaname",
-			"sequencename",
-			"sequenceowner",
-			"data_type",
-			"start_value",
-			"min_value",
-			"max_value",
-			"increment_by",
-			"cycle",
-			"cache_size",
-			"last_value",
-		)
+		cols := textCols("schemaname", "sequencename", "sequenceowner", "data_type", "start_value", "min_value", "max_value", "increment_by", "cycle", "cache_size", "last_value")
 		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
-			b.add("public")
-			b.add(seq.Name)
-			b.add(user)
-			b.add(seq.DataType)
+			b.addAll("public", seq.Name, user, seq.DataType)
 			b.addInt64(seq.StartValue)
 			b.addInt64(seq.MinValue)
 			b.addInt64(seq.MaxValue)
@@ -178,29 +158,10 @@ func buildSequenceCatalogTable(
 		}
 		return cols, b
 	case "information_schema.sequences":
-		cols := textCols(
-			"sequence_catalog",
-			"sequence_schema",
-			"sequence_name",
-			"data_type",
-			"numeric_precision",
-			"numeric_precision_radix",
-			"numeric_scale",
-			"start_value",
-			"minimum_value",
-			"maximum_value",
-			"increment",
-			"cycle_option",
-		)
+		cols := textCols("sequence_catalog", "sequence_schema", "sequence_name", "data_type", "numeric_precision", "numeric_precision_radix", "numeric_scale", "start_value", "minimum_value", "maximum_value", "increment", "cycle_option")
 		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
-			b.add(database)
-			b.add("public")
-			b.add(seq.Name)
-			b.add(seq.DataType)
-			b.add(catalogSequenceNumericPrecision(seq.DataType))
-			b.add("2")
-			b.add("0")
+			b.addAll(database, "public", seq.Name, seq.DataType, catalogSequenceNumericPrecision(seq.DataType), "2", "0")
 			b.addInt64(seq.StartValue)
 			b.addInt64(seq.MinValue)
 			b.addInt64(seq.MaxValue)
@@ -349,33 +310,14 @@ func buildVirtualCatalogTableWithMeta(
 			if t.MaterializedView != nil {
 				continue
 			}
-			b.add(database)
-			b.add("public")
-			b.add(t.Name)
-			b.add("BASE TABLE")
+			b.addAll(database, "public", t.Name, "BASE TABLE")
 		}
 		for _, v := range views {
-			b.add(database)
-			b.add("public")
-			b.add(v.Name)
-			b.add("VIEW")
+			b.addAll(database, "public", v.Name, "VIEW")
 		}
 		return cols, b
 	case "information_schema.columns":
-		cols := textCols(
-			"table_catalog",
-			"table_schema",
-			"table_name",
-			"column_name",
-			"ordinal_position",
-			"column_default",
-			"is_nullable",
-			"data_type",
-			"is_identity",
-			"identity_generation",
-			"is_generated",
-			"generation_expression",
-		)
+		cols := textCols("table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "is_identity", "identity_generation", "is_generated", "generation_expression")
 		colHint := 0
 		for i := range tables {
 			colHint += len(tables[i].Columns)
@@ -401,15 +343,10 @@ func buildVirtualCatalogTableWithMeta(
 						}
 					}
 				}
-				b.add(database)
-				b.add("public")
-				b.add(t.Name)
-				b.add(colName)
+				b.addAll(database, "public", t.Name, colName)
 				b.addInt64(int64(i + 1))
 				b.addOpt(colDefault, colDefault != "")
-				b.add(boolWord(c.Required, "NO", "YES"))
-				b.add(asciiLowerIfUpper(c.Types.String()))
-				b.add(isIdentity)
+				b.addAll(boolWord(c.Required, "NO", "YES"), asciiLowerIfUpper(c.Types.String()), isIdentity)
 				b.addOpt(idGen, idGen != "")
 				b.add(isGenerated)
 				b.addOpt(genExpr, genExpr != "")
@@ -420,37 +357,14 @@ func buildVirtualCatalogTableWithMeta(
 		cols := textCols("table_catalog", "table_schema", "table_name", "view_definition")
 		b := newCatalogRowBuilder(len(cols), len(views))
 		for _, v := range views {
-			b.add(database)
-			b.add("public")
-			b.add(v.Name)
-			b.add(v.Query)
+			b.addAll(database, "public", v.Name, v.Query)
 		}
 		return cols, b
 	case "information_schema.table_constraints":
-		cols := textCols(
-			"constraint_catalog",
-			"constraint_schema",
-			"constraint_name",
-			"table_catalog",
-			"table_schema",
-			"table_name",
-			"constraint_type",
-			"is_deferrable",
-			"initially_deferred",
-			"enforced",
-		)
+		cols := textCols("constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "constraint_type", "is_deferrable", "initially_deferred", "enforced")
 		b := newCatalogRowBuilder(len(cols), len(tables)*2)
 		appendRow := func(cName, tName, cType string) {
-			b.add(database)
-			b.add("public")
-			b.add(cName)
-			b.add(database)
-			b.add("public")
-			b.add(tName)
-			b.add(cType)
-			b.add("NO")
-			b.add("NO")
-			b.add("YES")
+			b.addAll(database, "public", cName, database, "public", tName, cType, "NO", "NO", "YES")
 		}
 		for _, t := range tables {
 			if pkCols := tablePrimaryKeyColumns(t, meta); len(pkCols) > 0 {
@@ -470,26 +384,10 @@ func buildVirtualCatalogTableWithMeta(
 		}
 		return cols, b
 	case "information_schema.key_column_usage":
-		cols := textCols(
-			"constraint_catalog",
-			"constraint_schema",
-			"constraint_name",
-			"table_catalog",
-			"table_schema",
-			"table_name",
-			"column_name",
-			"ordinal_position",
-			"position_in_unique_constraint",
-		)
+		cols := textCols("constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "position_in_unique_constraint")
 		b := newCatalogRowBuilder(len(cols), len(tables)*2)
 		appendKCU := func(cName, tName, colName string, ord int, posInUnique int, hasPos bool) {
-			b.add(database)
-			b.add("public")
-			b.add(cName)
-			b.add(database)
-			b.add("public")
-			b.add(tName)
-			b.add(colName)
+			b.addAll(database, "public", cName, database, "public", tName, colName)
 			b.addInt64(int64(ord))
 			if hasPos {
 				b.addInt64(int64(posInUnique))
@@ -526,17 +424,7 @@ func buildVirtualCatalogTableWithMeta(
 		}
 		return cols, b
 	case "information_schema.referential_constraints":
-		cols := textCols(
-			"constraint_catalog",
-			"constraint_schema",
-			"constraint_name",
-			"unique_constraint_catalog",
-			"unique_constraint_schema",
-			"unique_constraint_name",
-			"match_option",
-			"update_rule",
-			"delete_rule",
-		)
+		cols := textCols("constraint_catalog", "constraint_schema", "constraint_name", "unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name", "match_option", "update_rule", "delete_rule")
 		if meta == nil {
 			return cols, newCatalogRowBuilder(len(cols), 0)
 		}
@@ -549,15 +437,7 @@ func buildVirtualCatalogTableWithMeta(
 			}
 			for _, fk := range tm.ForeignKeys {
 				uniqName, _ := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tables, tableIdx, meta)
-				b.add(database)
-				b.add("public")
-				b.add(fk.Name)
-				b.add(database)
-				b.add("public")
-				b.add(uniqName)
-				b.add("NONE")
-				b.add(fk.OnUpdate)
-				b.add(fk.OnDelete)
+				b.addAll(database, "public", fk.Name, database, "public", uniqName, "NONE", fk.OnUpdate, fk.OnDelete)
 			}
 		}
 		return cols, b
@@ -568,20 +448,14 @@ func buildVirtualCatalogTableWithMeta(
 			if t.MaterializedView != nil {
 				continue
 			}
-			b.add("public")
-			b.add(t.Name)
-			b.add(user)
-			b.add(boolWord(len(t.Indexes) > 0 || t.PrimaryKey != "", "true", "false"))
+			b.addAll("public", t.Name, user, boolWord(len(t.Indexes) > 0 || t.PrimaryKey != "", "true", "false"))
 		}
 		return cols, b
 	case "pg_catalog.pg_views", "pg_views":
 		cols := textCols("schemaname", "viewname", "viewowner", "definition")
 		b := newCatalogRowBuilder(len(cols), len(views))
 		for _, v := range views {
-			b.add("public")
-			b.add(v.Name)
-			b.add(user)
-			b.add(v.Query)
+			b.addAll("public", v.Name, user, v.Query)
 		}
 		return cols, b
 	case "pg_catalog.pg_matviews", "pg_matviews":
@@ -591,13 +465,9 @@ func buildVirtualCatalogTableWithMeta(
 			if t.MaterializedView == nil {
 				continue
 			}
-			b.add("public")
-			b.add(t.Name)
-			b.add(user)
+			b.addAll("public", t.Name, user)
 			b.addNull()
-			b.add(boolWord(len(t.Indexes) > 0, "true", "false"))
-			b.add(boolWord(t.MaterializedView.Populated, "true", "false"))
-			b.add(t.MaterializedView.Query)
+			b.addAll(boolWord(len(t.Indexes) > 0, "true", "false"), boolWord(t.MaterializedView.Populated, "true", "false"), t.MaterializedView.Query)
 		}
 		return cols, b
 	case "pg_catalog.pg_indexes", "pg_indexes":
@@ -610,10 +480,7 @@ func buildVirtualCatalogTableWithMeta(
 					paths[i] = strings.TrimPrefix(p, "/")
 				}
 				def := "CREATE INDEX " + idx.Name + " ON public." + t.Name + " (" + strings.Join(paths, ", ") + ")"
-				b.add("public")
-				b.add(t.Name)
-				b.add(idx.Name)
-				b.add(def)
+				b.addAll("public", t.Name, idx.Name, def)
 			}
 		}
 		return cols, b

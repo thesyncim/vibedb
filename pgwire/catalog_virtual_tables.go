@@ -50,6 +50,12 @@ func (b *catalogRowBuilder) add(val string) {
 	b.vals = append(b.vals, val)
 }
 
+func (b *catalogRowBuilder) addAll(vals ...string) {
+	for _, v := range vals {
+		b.add(v)
+	}
+}
+
 func (b *catalogRowBuilder) addNull() {
 	idx := len(b.vals)
 	word := idx >> 6
@@ -97,14 +103,6 @@ type catalogCell struct {
 }
 
 func cellVal(s string) catalogCell { return catalogCell{val: s, valid: true} }
-
-func (b *catalogRowBuilder) cell(row, col int) catalogCell {
-	idx := row*b.ncols + col
-	if b.valid != nil && b.valid[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
-		return catalogCell{}
-	}
-	return catalogCell{val: b.vals[idx], valid: true}
-}
 
 // materialize returns the builder's contiguous backing slices directly with
 // zero allocation and zero copy.
@@ -297,9 +295,7 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 			return nil, false, nil
 		}
 		var views []sqldriver.ViewInfo
-		if lister, ok := s.sql.(interface {
-			Views(context.Context) ([]sqldriver.ViewInfo, error)
-		}); ok {
+		if lister, ok := s.sql.(rowDescViewLister); ok {
 			if v, vErr := lister.Views(s.operationContext()); vErr == nil {
 				views = v
 			}
@@ -307,49 +303,7 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		meta := s.server.catalogMetaSnapshot()
 		allCols, table = buildVirtualCatalogTableWithMeta(q.table, s.database, s.user, tables, views, meta)
 	}
-	if len(allCols) == 0 {
-		return nil, false, nil
-	}
-
-	predIdxs, ok := resolveCatalogPredIdxs(allCols, q.preds)
-	if !ok {
-		return nil, false, nil
-	}
-
-	nrows := table.rowCount()
-	matched := make([]int, 0, nrows)
-	for r := range nrows {
-		match := true
-		for pi, pred := range q.preds {
-			c := table.cell(r, predIdxs[pi])
-			if !catalogPredMatches(c.val, c.valid, pred) {
-				match = false
-				break
-			}
-		}
-		if match {
-			matched = append(matched, r)
-		}
-	}
-
-	if q.orderCol != "" {
-		if idx, exists := findCatalogColIndex(allCols, q.orderCol); exists {
-			mode := virtualCatalogSortMode(q.orderCol)
-			sort.SliceStable(matched, func(i, j int) bool {
-				return compareVirtualCatalogCellVal(table.cell(matched[i], idx), table.cell(matched[j], idx), mode, q.orderDesc)
-			})
-		}
-	}
-
-	if q.limit >= 0 && q.limit < len(matched) {
-		matched = matched[:q.limit]
-	}
-
-	projCols, projIdxs, ok := resolveCatalogProjection(allCols, &q)
-	if !ok {
-		return nil, false, nil
-	}
-	return catalogResult(projCols, table.materializeSelected(matched, projIdxs)), true, nil
+	return filterSortProjectFixedRows(allCols, table.materialize(), &q)
 }
 
 func filterSortProjectFixedRows(allCols []column, allRows fixedRows, q *virtualCatalogQuery) (*fixedResult, bool, error) {

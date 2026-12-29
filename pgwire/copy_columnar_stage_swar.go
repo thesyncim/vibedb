@@ -59,18 +59,55 @@ func swarHasZeroByte(x uint64) uint64 {
 
 // swarFindTextNewline returns the index of the first '\n' in buf, or -1 if none.
 func swarFindTextNewline(buf []byte) int {
-	n := len(buf)
 	const nlMask = uint64('\n') * swarMask01
 	i := 0
-	for n-i >= 8 {
+	for len(buf)-i >= 8 {
 		w := binary.LittleEndian.Uint64(buf[i : i+8])
 		if m := swarHasZeroByte(w ^ nlMask); m != 0 {
 			return i + bits.TrailingZeros64(m)>>3
 		}
 		i += 8
 	}
-	for ; i < n; i++ {
+	for ; i < len(buf); i++ {
 		if buf[i] == '\n' {
+			return i
+		}
+	}
+	return -1
+}
+
+// swarFindAny2 returns the index of the first byte equal to a or b, or -1.
+func swarFindAny2(src []byte, a, b byte) int {
+	ma, mb := uint64(a)*swarMask01, uint64(b)*swarMask01
+	i := 0
+	for len(src)-i >= 8 {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		if m := swarHasZeroByte(w^ma) | swarHasZeroByte(w^mb); m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for ; i < len(src); i++ {
+		if src[i] == a || src[i] == b {
+			return i
+		}
+	}
+	return -1
+}
+
+// swarFindAny4 returns the index of the first byte matching a, b, c, or d, or -1.
+func swarFindAny4(src []byte, a, b, c, d byte) int {
+	ma, mb, mc, md := uint64(a)*swarMask01, uint64(b)*swarMask01, uint64(c)*swarMask01, uint64(d)*swarMask01
+	i := 0
+	for len(src)-i >= 8 {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		if m := swarHasZeroByte(w^ma) | swarHasZeroByte(w^mb) | swarHasZeroByte(w^mc) | swarHasZeroByte(w^md); m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for ; i < len(src); i++ {
+		if x := src[i]; x == a || x == b || x == c || x == d {
 			return i
 		}
 	}
@@ -80,104 +117,41 @@ func swarFindTextNewline(buf []byte) int {
 // swarFindTextDelimOrEscape returns the index of the first delim or '\\' byte
 // in src, or -1 if none.
 func swarFindTextDelimOrEscape(src []byte, delim byte) int {
-	n := len(src)
-	delimMask := uint64(delim) * swarMask01
-	const bsMask = uint64('\\') * swarMask01
-	i := 0
-	for n-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		if m := swarHasZeroByte(w^delimMask) | swarHasZeroByte(w^bsMask); m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for ; i < n; i++ {
-		if src[i] == delim || src[i] == '\\' {
-			return i
-		}
-	}
-	return -1
+	return swarFindAny2(src, delim, '\\')
 }
 
 // swarFindTextSpecial returns the index of the first byte in src matching
 // delim, '\\', '\n', or '\r', or -1 if src contains none of them.
 func swarFindTextSpecial(src []byte, delim byte) int {
-	n := len(src)
-	delimMask := uint64(delim) * swarMask01
-	const bsMask = uint64('\\') * swarMask01
-	const nlMask = uint64('\n') * swarMask01
-	const crMask = uint64('\r') * swarMask01
-	i := 0
-	for n-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		xd := w ^ delimMask
-		xb := w ^ bsMask
-		xn := w ^ nlMask
-		xr := w ^ crMask
-		m := (((xd - swarMask01) &^ xd) |
-			((xb - swarMask01) &^ xb) |
-			((xn - swarMask01) &^ xn) |
-			((xr - swarMask01) &^ xr)) & swarMask80
-		if m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for ; i < n; i++ {
-		c := src[i]
-		if c == delim || c == '\\' || c == '\n' || c == '\r' {
-			return i
-		}
-	}
-	return -1
+	return swarFindAny4(src, delim, '\\', '\n', '\r')
 }
 
 // swarFindTextEscape returns the index of the first byte in src requiring
 // PostgreSQL COPY TEXT escaping ('\\', delimiter, or control '\b'..'\r'),
 // or -1 if src can be copied verbatim.
 func swarFindTextEscape(src []byte, delimiter byte) int {
-	n := len(src)
 	const bsMask = uint64('\\') * swarMask01
 	const lt0E = uint64(0x0e) * swarMask01
-	i := 0
-	if delimiter >= '\b' && delimiter <= '\r' {
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i : i+8])
-			xb := w ^ bsMask
-			m := (((w - lt0E) &^ w) | ((xb - swarMask01) &^ xb)) & swarMask80
-			if m != 0 {
-				for j := i; j < i+8; j++ {
-					if c := src[j]; c == '\\' || (c >= '\b' && c <= '\r') {
-						return j
-					}
-				}
-			}
-			i += 8
-		}
-		for ; i < n; i++ {
-			if c := src[i]; c == '\\' || (c >= '\b' && c <= '\r') {
-				return i
-			}
-		}
-		return -1
-	}
+	checkDelim := delimiter < '\b' || delimiter > '\r'
 	delimMask := uint64(delimiter) * swarMask01
-	for n-i >= 8 {
+	i := 0
+	for len(src)-i >= 8 {
 		w := binary.LittleEndian.Uint64(src[i : i+8])
-		xb := w ^ bsMask
-		xd := w ^ delimMask
-		m := (((w - lt0E) &^ w) | ((xb - swarMask01) &^ xb) | ((xd - swarMask01) &^ xd)) & swarMask80
-		if m != 0 {
+		m := ((w - lt0E) &^ w) | swarHasZeroByte(w^bsMask)
+		if checkDelim {
+			m |= swarHasZeroByte(w ^ delimMask)
+		}
+		if m&swarMask80 != 0 {
 			for j := i; j < i+8; j++ {
-				if c := src[j]; c == '\\' || c == delimiter || (c >= '\b' && c <= '\r') {
+				if c := src[j]; c == '\\' || (checkDelim && c == delimiter) || (c >= '\b' && c <= '\r') {
 					return j
 				}
 			}
 		}
 		i += 8
 	}
-	for ; i < n; i++ {
-		if c := src[i]; c == '\\' || c == delimiter || (c >= '\b' && c <= '\r') {
+	for ; i < len(src); i++ {
+		if c := src[i]; c == '\\' || (checkDelim && c == delimiter) || (c >= '\b' && c <= '\r') {
 			return i
 		}
 	}
@@ -187,51 +161,22 @@ func swarFindTextEscape(src []byte, delimiter byte) int {
 // swarFindCSVSpecial returns the index of the first byte in src matching
 // delim, quote, escape, '\n', or '\r', or -1 if src contains none of them.
 func swarFindCSVSpecial(src []byte, delim, quote, escape byte) int {
-	n := len(src)
-	delimMask := uint64(delim) * swarMask01
-	quoteMask := uint64(quote) * swarMask01
-	const nlMask = uint64('\n') * swarMask01
-	const crMask = uint64('\r') * swarMask01
-	i := 0
 	if escape == quote {
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i : i+8])
-			xd := w ^ delimMask
-			xq := w ^ quoteMask
-			xn := w ^ nlMask
-			xr := w ^ crMask
-			m := (((xd - swarMask01) &^ xd) |
-				((xq - swarMask01) &^ xq) |
-				((xn - swarMask01) &^ xn) |
-				((xr - swarMask01) &^ xr)) & swarMask80
-			if m != 0 {
-				return i + bits.TrailingZeros64(m)>>3
-			}
-			i += 8
-		}
-	} else {
-		escMask := uint64(escape) * swarMask01
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i : i+8])
-			xd := w ^ delimMask
-			xq := w ^ quoteMask
-			xe := w ^ escMask
-			xn := w ^ nlMask
-			xr := w ^ crMask
-			m := (((xd - swarMask01) &^ xd) |
-				((xq - swarMask01) &^ xq) |
-				((xe - swarMask01) &^ xe) |
-				((xn - swarMask01) &^ xn) |
-				((xr - swarMask01) &^ xr)) & swarMask80
-			if m != 0 {
-				return i + bits.TrailingZeros64(m)>>3
-			}
-			i += 8
-		}
+		return swarFindAny4(src, delim, quote, '\n', '\r')
 	}
-	for ; i < n; i++ {
-		c := src[i]
-		if c == delim || c == quote || c == '\n' || c == '\r' || (escape != quote && c == escape) {
+	md, mq, me := uint64(delim)*swarMask01, uint64(quote)*swarMask01, uint64(escape)*swarMask01
+	const mn, mr = uint64('\n') * swarMask01, uint64('\r') * swarMask01
+	i := 0
+	for len(src)-i >= 8 {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		m := swarHasZeroByte(w^md) | swarHasZeroByte(w^mq) | swarHasZeroByte(w^me) | swarHasZeroByte(w^mn) | swarHasZeroByte(w^mr)
+		if m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for ; i < len(src); i++ {
+		if c := src[i]; c == delim || c == quote || c == escape || c == '\n' || c == '\r' {
 			return i
 		}
 	}
@@ -598,6 +543,21 @@ func parseFloat64Fast(raw []byte) (float64, bool) {
 	return v, true
 }
 
+func writeDateYYYYMMDD(out []byte, y, m, d int) {
+	yh := y / 100
+	yl := y - yh*100
+	out[0] = fastconv.DigitPairs[yh*2]
+	out[1] = fastconv.DigitPairs[yh*2+1]
+	out[2] = fastconv.DigitPairs[yl*2]
+	out[3] = fastconv.DigitPairs[yl*2+1]
+	out[4] = '-'
+	out[5] = fastconv.DigitPairs[m*2]
+	out[6] = fastconv.DigitPairs[m*2+1]
+	out[7] = '-'
+	out[8] = fastconv.DigitPairs[d*2]
+	out[9] = fastconv.DigitPairs[d*2+1]
+}
+
 // appendPGDateDaysDirect decodes PostgreSQL's 4-byte big-endian int32 days
 // since 2000-01-01 directly into canonical "YYYY-MM-DD" without time.Time or
 // intermediate stack buffer copies.
@@ -613,25 +573,13 @@ func appendPGDateDaysDirect(dst, raw []byte) ([]byte, error) {
 		return dst, newError(sqlstateNumericValueOutOfRange, "a binary date parameter is out of supported range")
 	}
 	y, m, d := civilFromDays(int64(days) + pgEpochUnixDays)
-	yh := y / 100
-	yl := y - yh*100
 	start := len(dst)
 	if cap(dst)-start < 10 {
 		dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 	} else {
 		dst = dst[:start+10]
 	}
-	out := dst[start : start+10]
-	out[0] = fastconv.DigitPairs[yh*2]
-	out[1] = fastconv.DigitPairs[yh*2+1]
-	out[2] = fastconv.DigitPairs[yl*2]
-	out[3] = fastconv.DigitPairs[yl*2+1]
-	out[4] = '-'
-	out[5] = fastconv.DigitPairs[m*2]
-	out[6] = fastconv.DigitPairs[m*2+1]
-	out[7] = '-'
-	out[8] = fastconv.DigitPairs[d*2]
-	out[9] = fastconv.DigitPairs[d*2+1]
+	writeDateYYYYMMDD(dst[start:start+10], y, m, d)
 	return dst, nil
 }
 
@@ -658,27 +606,19 @@ func appendPGTimestampMicrosDirect(dst, raw []byte, withTZ bool) ([]byte, error)
 // into dst (avoiding stack-buffer memmove), optionally reusing cache across
 // rows within one batch.
 func appendPGTimestampMicrosCached(dst, raw []byte, withTZ bool, cache *pgTimestampCache) ([]byte, error) {
+	tsName := "timestamp"
+	if withTZ {
+		tsName = "timestamptz"
+	}
 	if len(raw) != 8 {
-		name := "timestamp"
-		if withTZ {
-			name = "timestamptz"
-		}
-		return dst, badBinary(name, len(raw), 8)
+		return dst, badBinary(tsName, len(raw), 8)
 	}
 	us := int64(binary.BigEndian.Uint64(raw[:8]))
 	if us == math.MinInt64 || us == math.MaxInt64 {
-		name := "timestamp"
-		if withTZ {
-			name = "timestamptz"
-		}
-		return dst, newError(sqlstateNumericValueOutOfRange, "a binary "+name+" parameter is infinite")
+		return dst, newError(sqlstateNumericValueOutOfRange, "a binary "+tsName+" parameter is infinite")
 	}
 	if us < minISOTimestampMicros || us > maxISOTimestampMicros {
-		name := "timestamp"
-		if withTZ {
-			name = "timestamptz"
-		}
-		return dst, newError(sqlstateNumericValueOutOfRange, "a binary "+name+" parameter is out of supported range")
+		return dst, newError(sqlstateNumericValueOutOfRange, "a binary "+tsName+" parameter is out of supported range")
 	}
 
 	start := len(dst)
@@ -717,18 +657,7 @@ func appendPGTimestampMicrosCached(dst, raw []byte, withTZ bool, cache *pgTimest
 			}
 			dayStartUS = us - dayUS
 			y, m, d := civilFromDays(days + pgEpochUnixDays)
-			yh := y / 100
-			yl := y - yh*100
-			out[0] = fastconv.DigitPairs[yh*2]
-			out[1] = fastconv.DigitPairs[yh*2+1]
-			out[2] = fastconv.DigitPairs[yl*2]
-			out[3] = fastconv.DigitPairs[yl*2+1]
-			out[4] = '-'
-			out[5] = fastconv.DigitPairs[m*2]
-			out[6] = fastconv.DigitPairs[m*2+1]
-			out[7] = '-'
-			out[8] = fastconv.DigitPairs[d*2]
-			out[9] = fastconv.DigitPairs[d*2+1]
+			writeDateYYYYMMDD(out[0:10], y, m, d)
 			if cache != nil {
 				copy(cache.prefixBuf[0:10], out[0:10])
 				cache.dayStartUS = dayStartUS

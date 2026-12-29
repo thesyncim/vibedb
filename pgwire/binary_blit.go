@@ -60,34 +60,21 @@ func (c *BlitColumn) validate(nRows int) error {
 		return errBlitShortNulls
 	}
 	switch c.Kind {
-	case BlitInt32:
+	case BlitInt32, BlitInt64, BlitFloat64:
+		stride := 8
+		n := len(c.Int64)
+		if c.Kind == BlitInt32 {
+			stride, n = 4, len(c.Int32)
+		} else if c.Kind == BlitFloat64 {
+			n = len(c.Float64)
+		}
 		if c.Raw != nil {
-			if len(c.Raw) < nRows*4 {
+			if len(c.Raw) < nRows*stride {
 				return errBlitShortColumn
 			}
 			return nil
 		}
-		if len(c.Int32) < nRows {
-			return errBlitShortColumn
-		}
-	case BlitInt64:
-		if c.Raw != nil {
-			if len(c.Raw) < nRows*8 {
-				return errBlitShortColumn
-			}
-			return nil
-		}
-		if len(c.Int64) < nRows {
-			return errBlitShortColumn
-		}
-	case BlitFloat64:
-		if c.Raw != nil {
-			if len(c.Raw) < nRows*8 {
-				return errBlitShortColumn
-			}
-			return nil
-		}
-		if len(c.Float64) < nRows {
+		if n < nRows {
 			return errBlitShortColumn
 		}
 	case BlitUUID:
@@ -448,27 +435,7 @@ func blitSingleInt32LERows(out, src []byte, nRows int, msgLen uint32) {
 	_ = out[nRows*rowStride-1]
 	_ = src[nRows*4-1]
 	hdr0 := (uint64(msgDataRow) << 56) | (uint64(msgLen) << 24) | (uint64(1) << 8)
-	r := 0
-	for ; r+4 <= nRows; r += 4 {
-		s := src[r*4 : r*4+16]
-		d := out[r*rowStride : r*rowStride+rowStride*4]
-		binary.BigEndian.PutUint64(d[0:8], hdr0)
-		d[8], d[9], d[10] = 0, 0, 4
-		binary.BigEndian.PutUint32(d[11:15], binary.LittleEndian.Uint32(s[0:4]))
-
-		binary.BigEndian.PutUint64(d[15:23], hdr0)
-		d[23], d[24], d[25] = 0, 0, 4
-		binary.BigEndian.PutUint32(d[26:30], binary.LittleEndian.Uint32(s[4:8]))
-
-		binary.BigEndian.PutUint64(d[30:38], hdr0)
-		d[38], d[39], d[40] = 0, 0, 4
-		binary.BigEndian.PutUint32(d[41:45], binary.LittleEndian.Uint32(s[8:12]))
-
-		binary.BigEndian.PutUint64(d[45:53], hdr0)
-		d[53], d[54], d[55] = 0, 0, 4
-		binary.BigEndian.PutUint32(d[56:60], binary.LittleEndian.Uint32(s[12:16]))
-	}
-	for ; r < nRows; r++ {
+	for r := range nRows {
 		row := out[r*rowStride : r*rowStride+rowStride]
 		binary.BigEndian.PutUint64(row[0:8], hdr0)
 		row[8], row[9], row[10] = 0, 0, 4
@@ -486,27 +453,7 @@ func blitSingleInt64LERows(out, src []byte, nRows int, msgLen uint32) {
 	_ = out[nRows*rowStride-1]
 	_ = src[nRows*8-1]
 	hdr0 := (uint64(msgDataRow) << 56) | (uint64(msgLen) << 24) | (uint64(1) << 8)
-	r := 0
-	for ; r+4 <= nRows; r += 4 {
-		s := src[r*8 : r*8+32]
-		d := out[r*rowStride : r*rowStride+rowStride*4]
-		binary.BigEndian.PutUint64(d[0:8], hdr0)
-		d[8], d[9], d[10] = 0, 0, 8
-		binary.BigEndian.PutUint64(d[11:19], binary.LittleEndian.Uint64(s[0:8]))
-
-		binary.BigEndian.PutUint64(d[19:27], hdr0)
-		d[27], d[28], d[29] = 0, 0, 8
-		binary.BigEndian.PutUint64(d[30:38], binary.LittleEndian.Uint64(s[8:16]))
-
-		binary.BigEndian.PutUint64(d[38:46], hdr0)
-		d[46], d[47], d[48] = 0, 0, 8
-		binary.BigEndian.PutUint64(d[49:57], binary.LittleEndian.Uint64(s[16:24]))
-
-		binary.BigEndian.PutUint64(d[57:65], hdr0)
-		d[65], d[66], d[67] = 0, 0, 8
-		binary.BigEndian.PutUint64(d[68:76], binary.LittleEndian.Uint64(s[24:32]))
-	}
-	for ; r < nRows; r++ {
+	for r := range nRows {
 		row := out[r*rowStride : r*rowStride+rowStride]
 		binary.BigEndian.PutUint64(row[0:8], hdr0)
 		row[8], row[9], row[10] = 0, 0, 8
@@ -514,60 +461,39 @@ func blitSingleInt64LERows(out, src []byte, nRows int, msgLen uint32) {
 	}
 }
 
+func blitApply(dst, src []byte, count, srcWidth, dstWidth int, fn func(dst, src []byte, count int)) ([]byte, error) {
+	if count < 0 || len(src) < count*srcWidth {
+		return dst, errBlitShortColumn
+	}
+	n := count * dstWidth
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	fn(dst[start:start+n], src[:count*srcWidth], count)
+	return dst, nil
+}
+
 // BlitSwapInt32LEToBEInto byte-swaps count packed little-endian int32 values
 // into dst in big-endian wire order using NEON/AVX2 SIMD when available.
 func BlitSwapInt32LEToBEInto(dst, src []byte, count int) ([]byte, error) {
-	if count < 0 || len(src) < count*4 {
-		return dst, errBlitShortColumn
-	}
-	n := count * 4
-	start := len(dst)
-	dst = slices.Grow(dst, n)
-	dst = dst[:start+n]
-	blitSwapInt32LEToBE(dst[start:start+n], src[:n], count)
-	return dst, nil
+	return blitApply(dst, src, count, 4, 4, blitSwapInt32LEToBE)
 }
 
 // BlitSwapInt64LEToBEInto byte-swaps count packed little-endian int64/float64
 // values into dst in big-endian wire order using NEON/AVX2 SIMD when available.
 func BlitSwapInt64LEToBEInto(dst, src []byte, count int) ([]byte, error) {
-	if count < 0 || len(src) < count*8 {
-		return dst, errBlitShortColumn
-	}
-	n := count * 8
-	start := len(dst)
-	dst = slices.Grow(dst, n)
-	dst = dst[:start+n]
-	blitSwapInt64LEToBE(dst[start:start+n], src[:n], count)
-	return dst, nil
+	return blitApply(dst, src, count, 8, 8, blitSwapInt64LEToBE)
 }
 
 // BlitFrameInt32LEInto frames count packed little-endian int32 values into
 // contiguous 8-byte PostgreSQL binary field tuples ([0,0,0,4, be32(v)]).
 func BlitFrameInt32LEInto(dst, src []byte, count int) ([]byte, error) {
-	if count < 0 || len(src) < count*4 {
-		return dst, errBlitShortColumn
-	}
-	n := count * 8
-	start := len(dst)
-	dst = slices.Grow(dst, n)
-	dst = dst[:start+n]
-	blitFrameInt32LEToFields(dst[start:start+n], src[:count*4], count)
-	return dst, nil
+	return blitApply(dst, src, count, 4, 8, blitFrameInt32LEToFields)
 }
 
 // BlitFrameInt64LEInto frames count packed little-endian int64/float64 values
 // into contiguous 12-byte PostgreSQL binary field tuples ([0,0,0,8, be64(v)]).
 func BlitFrameInt64LEInto(dst, src []byte, count int) ([]byte, error) {
-	if count < 0 || len(src) < count*8 {
-		return dst, errBlitShortColumn
-	}
-	n := count * 12
-	start := len(dst)
-	dst = slices.Grow(dst, n)
-	dst = dst[:start+n]
-	blitFrameInt64LEToFields(dst[start:start+n], src[:count*8], count)
-	return dst, nil
+	return blitApply(dst, src, count, 8, 12, blitFrameInt64LEToFields)
 }
 
 // appendTextDataRowsRef encodes cols as PostgreSQL text DataRow messages

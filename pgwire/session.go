@@ -101,64 +101,33 @@ func (s *session) resetReadDeadlineState() {
 	s.readDeadlineDur = 0
 }
 
-func (s *session) resetWriteDeadlineState() {
-	s.writeDeadlineArmed = false
-	s.writeDeadlineSetAt = time.Time{}
-	s.writeDeadlineDur = 0
-}
-
-// refreshReadDeadline keeps the connection's read deadline ahead of wait
-// without issuing a SetReadDeadline syscall on every message.
-func (s *session) refreshReadDeadline(wait time.Duration) {
+func (s *session) refreshDeadline(conn net.Conn, setFn func(time.Time) error, wait time.Duration, armed *bool, setAt *time.Time, dur *time.Duration) {
 	if wait <= 0 {
-		if s.readDeadlineArmed {
-			s.resetReadDeadlineState()
-			deadline(s.conn, s.conn.SetReadDeadline, 0)
+		if *armed {
+			*armed, *setAt, *dur = false, time.Time{}, 0
+			deadline(conn, setFn, 0)
 		}
 		return
 	}
 	if wait < minDeadlineRefreshInterval {
-		s.readDeadlineArmed = true
-		s.readDeadlineSetAt = time.Time{}
-		s.readDeadlineDur = 0
-		deadline(s.conn, s.conn.SetReadDeadline, wait)
+		*armed, *setAt, *dur = true, time.Time{}, 0
+		deadline(conn, setFn, wait)
 		return
 	}
 	now := time.Now()
 	margin := min(wait/4, time.Second)
-	if !s.readDeadlineArmed || s.readDeadlineDur != wait || s.readDeadlineSetAt.IsZero() || now.Sub(s.readDeadlineSetAt) >= margin {
-		s.readDeadlineArmed = true
-		s.readDeadlineSetAt = now
-		s.readDeadlineDur = wait
-		_ = s.conn.SetReadDeadline(now.Add(wait))
+	if !*armed || *dur != wait || setAt.IsZero() || now.Sub(*setAt) >= margin {
+		*armed, *setAt, *dur = true, now, wait
+		_ = setFn(now.Add(wait))
 	}
 }
 
-// refreshWriteDeadline keeps conn's write deadline ahead of wt without issuing
-// a SetWriteDeadline syscall on every Sync or flush.
+func (s *session) refreshReadDeadline(wait time.Duration) {
+	s.refreshDeadline(s.conn, s.conn.SetReadDeadline, wait, &s.readDeadlineArmed, &s.readDeadlineSetAt, &s.readDeadlineDur)
+}
+
 func (s *session) refreshWriteDeadline(conn net.Conn, wt time.Duration) {
-	if wt <= 0 {
-		if s.writeDeadlineArmed {
-			s.resetWriteDeadlineState()
-			deadline(conn, conn.SetWriteDeadline, 0)
-		}
-		return
-	}
-	if wt < minDeadlineRefreshInterval {
-		s.writeDeadlineArmed = true
-		s.writeDeadlineSetAt = time.Time{}
-		s.writeDeadlineDur = 0
-		deadline(conn, conn.SetWriteDeadline, wt)
-		return
-	}
-	now := time.Now()
-	margin := min(wt/4, time.Second)
-	if !s.writeDeadlineArmed || s.writeDeadlineDur != wt || s.writeDeadlineSetAt.IsZero() || now.Sub(s.writeDeadlineSetAt) >= margin {
-		s.writeDeadlineArmed = true
-		s.writeDeadlineSetAt = now
-		s.writeDeadlineDur = wt
-		_ = conn.SetWriteDeadline(now.Add(wt))
-	}
+	s.refreshDeadline(conn, conn.SetWriteDeadline, wt, &s.writeDeadlineArmed, &s.writeDeadlineSetAt, &s.writeDeadlineDur)
 }
 
 // out and push implement authConn, which is how a SASL mechanism reaches the

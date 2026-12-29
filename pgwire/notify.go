@@ -362,9 +362,7 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 	h.rebuildSnapshotLocked()
 }
 
-// publish delivers (pid, channel, payload) to every session currently listening
-// on channel without blocking on slow or stalled listeners. Wait-free on the
-// hub lookup path.
+// deliverLocal fans out (pid, channel, payload) to current local listeners.
 func (h *notifyHub) publish(pid int32, channel, payload string) int {
 	subs := h.snap.Load().lookup(channel)
 	if len(subs) == 0 {
@@ -479,34 +477,17 @@ func newNotifyOrigin() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-// publishNotification delivers (pid, channel, payload) to local listeners
-// immediately and, when a cluster NotificationBroker is configured, broadcasts
-// the committed event to remote gateways.
 func (s *Server) publishNotification(ctx context.Context, pid int32, channel, payload string) {
-	if s == nil || s.notifyHub == nil {
-		return
-	}
-	// Always deliver locally first so same-server listeners (including self)
-	// receive the notification synchronously before ReadyForQuery, and single-
-	// server / embedded deployments incur zero broker overhead.
-	s.notifyHub.publish(pid, channel, payload)
-	if s.notifyBroker == nil || s.notifyClosed.Load() {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	_ = s.notifyBroker.Publish(ctx, NotificationEvent{
-		Origin:  s.notifyOrigin,
-		PID:     pid,
-		Channel: channel,
-		Payload: payload,
-	})
+	s.publishNotificationImpl(ctx, pid, channel, payload, false)
 }
 
 // publishNotificationCloneIfNeeded avoids cloning channel and payload when
 // neither local subscribers nor a cluster broker exist.
 func (s *Server) publishNotificationCloneIfNeeded(ctx context.Context, pid int32, channel, payload string) {
+	s.publishNotificationImpl(ctx, pid, channel, payload, true)
+}
+
+func (s *Server) publishNotificationImpl(ctx context.Context, pid int32, channel, payload string, clone bool) {
 	if s == nil || s.notifyHub == nil {
 		return
 	}
@@ -515,10 +496,12 @@ func (s *Server) publishNotificationCloneIfNeeded(ctx context.Context, pid int32
 	if len(subs) == 0 && !hasBroker {
 		return
 	}
-	ch := strings.Clone(channel)
-	pl := strings.Clone(payload)
+	if clone {
+		channel = strings.Clone(channel)
+		payload = strings.Clone(payload)
+	}
 	if len(subs) > 0 {
-		n := notification{pid: pid, channel: ch, payload: pl}
+		n := notification{pid: pid, channel: channel, payload: payload}
 		for _, sub := range subs {
 			sub.enqueueNotification(n)
 		}
@@ -532,8 +515,8 @@ func (s *Server) publishNotificationCloneIfNeeded(ctx context.Context, pid int32
 	_ = s.notifyBroker.Publish(ctx, NotificationEvent{
 		Origin:  s.notifyOrigin,
 		PID:     pid,
-		Channel: ch,
-		Payload: pl,
+		Channel: channel,
+		Payload: payload,
 	})
 }
 
@@ -541,22 +524,16 @@ func (s *Server) publishNotificationCloneIfNeeded(ctx context.Context, pid int32
 // cluster NotificationBroker, filtering out events originated by this Server
 // so local listeners never observe duplicates.
 func (s *Server) deliverExternalNotification(ev NotificationEvent) {
-	if s == nil || s.notifyHub == nil || s.notifyClosed.Load() {
+	if s == nil || s.notifyHub == nil || s.notifyClosed.Load() ||
+		(ev.Origin != "" && ev.Origin == s.notifyOrigin) ||
+		validateNotifyChannel(ev.Channel) != nil || validateNotifyPayload(ev.Payload) != nil {
 		return
 	}
-	if ev.Origin != "" && ev.Origin == s.notifyOrigin {
-		return
-	}
-	if validateNotifyChannel(ev.Channel) != nil || validateNotifyPayload(ev.Payload) != nil {
-		return
-	}
-	subs := s.notifyHub.snap.Load().lookup(ev.Channel)
-	if len(subs) == 0 {
-		return
-	}
-	n := notification{pid: ev.PID, channel: strings.Clone(ev.Channel), payload: strings.Clone(ev.Payload)}
-	for _, sub := range subs {
-		sub.enqueueNotification(n)
+	if subs := s.notifyHub.snap.Load().lookup(ev.Channel); len(subs) > 0 {
+		n := notification{pid: ev.PID, channel: strings.Clone(ev.Channel), payload: strings.Clone(ev.Payload)}
+		for _, sub := range subs {
+			sub.enqueueNotification(n)
+		}
 	}
 }
 

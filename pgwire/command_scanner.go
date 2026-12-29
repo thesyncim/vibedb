@@ -37,6 +37,14 @@ func indexByteCancelable(src string, needle byte, check func() error) (int, erro
 	return -1, nil
 }
 
+func skipLineCommentCancelable(src string, start int, check func() error) (int, error) {
+	n, err := indexByteCancelable(src[start:], '\n', check)
+	if err != nil || n < 0 {
+		return len(src), err
+	}
+	return start + n + 1, nil
+}
+
 func skipBlockCommentCancelable(src string, start int, check func() error) (int, bool, error) {
 	depth := 1
 	i := start + 2
@@ -189,16 +197,12 @@ func (s *scanner) skip() {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
 			s.pos++
 		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			i, err := indexByteCancelable(s.src[s.pos:], '\n', s.check)
+			end, err := skipLineCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return
 			}
-			if i < 0 {
-				s.pos = len(s.src)
-			} else {
-				s.pos += i + 1
-			}
+			s.pos = end
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
 			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
@@ -371,16 +375,12 @@ func (s *scanner) rest() (string, bool) {
 			s.pos = end
 			semanticEnd = end
 		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
-			i, err := indexByteCancelable(s.src[s.pos:], '\n', s.check)
+			end, err := skipLineCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
 				s.cancelErr = err
 				return "", false
 			}
-			if i < 0 {
-				s.pos = len(s.src)
-			} else {
-				s.pos += i + 1
-			}
+			s.pos = end
 		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
 			end, ok, err := skipBlockCommentCancelable(s.src, s.pos, s.check)
 			if err != nil {
@@ -520,15 +520,11 @@ func (s *statementIterator) next() (string, bool, error) {
 				}
 			case '-':
 				if i+1 < len(s.src) && s.src[i+1] == '-' {
-					n, err := indexByteCancelable(s.src[i:], '\n', s.check)
+					end, err := skipLineCommentCancelable(s.src, i, s.check)
 					if err != nil {
 						return "", false, err
 					}
-					if n < 0 {
-						i = len(s.src)
-					} else {
-						i += n + 1
-					}
+					i = end
 				} else {
 					i++
 				}
@@ -584,43 +580,23 @@ func (s *statementIterator) next() (string, bool, error) {
 	return "", false, nil
 }
 
-// skipQuoted advances past a quoted run starting at i, where the quote is
-// escaped by doubling. It is used for both string literals and quoted
-// identifiers because this dialect escapes both the same way, and because
-// standard_conforming_strings is reported as on, so a backslash is an ordinary
-// byte.
-func skipQuotedChecked(src string, i int, quote byte) (int, bool) {
-	i++
-	for i < len(src) {
-		if src[i] != quote {
-			i++
-			continue
-		}
-		if i+1 < len(src) && src[i+1] == quote {
-			i += 2
-			continue
-		}
-		return i + 1, true
-	}
-	return len(src), false
-}
-
+// skipQuotedCheckedCancelable advances past a quoted run starting at i, where
+// the quote is escaped by doubling. It is used for both string literals and
+// quoted identifiers because standard_conforming_strings is reported as on.
 func skipQuotedCheckedCancelable(
 	src string,
 	i int,
 	quote byte,
 	check func() error,
 ) (int, bool, error) {
-	if check == nil {
-		end, ok := skipQuotedChecked(src, i, quote)
-		return end, ok, nil
-	}
 	start := i
 	i++
 	next := 0
 	for i < len(src) {
-		if err := cancellationAt(check, i-start, &next); err != nil {
-			return 0, false, err
+		if check != nil {
+			if err := cancellationAt(check, i-start, &next); err != nil {
+				return 0, false, err
+			}
 		}
 		if src[i] != quote {
 			i++
@@ -714,15 +690,11 @@ func rewriteNumberedParameters(
 			i = end
 		case '-':
 			if i+1 < len(src) && src[i+1] == '-' {
-				n, err := indexByteCancelable(src[i:], '\n', check)
+				end, err := skipLineCommentCancelable(src, i, check)
 				if err != nil {
 					return "", nil, 0, err
 				}
-				if n < 0 {
-					i = len(src)
-				} else {
-					i += n + 1
-				}
+				i = end
 				continue
 			}
 			i++

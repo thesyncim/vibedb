@@ -52,34 +52,7 @@ const (
 func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 	rawSQL := strings.TrimSpace(col.SQLType)
 	if rawSQL == "" {
-		switch sqldriver.ColumnSQLType(col) {
-		case sqlast.SQLTypeInt2:
-			return copyBinInt2
-		case sqlast.SQLTypeInt4:
-			return copyBinInt4
-		case sqlast.SQLTypeInt8:
-			return copyBinInt8
-		case sqlast.SQLTypeFloat4:
-			return copyBinFloat4
-		case sqlast.SQLTypeFloat8:
-			return copyBinFloat8
-		case sqlast.SQLTypeBool:
-			return copyBinBool
-		case sqlast.SQLTypeBytea:
-			return copyBinBytea
-		case sqlast.SQLTypeUUID:
-			return copyBinUUID
-		case sqlast.SQLTypeDate:
-			return copyBinDate
-		case sqlast.SQLTypeTimestamp:
-			return copyBinTimestamp
-		case sqlast.SQLTypeTimestampTZ:
-			return copyBinTimestamptz
-		case sqlast.SQLTypeJSON:
-			return copyBinJSON
-		case sqlast.SQLTypeJSONB:
-			return copyBinJSONB
-		}
+		rawSQL = sqldriver.ColumnSQLType(col).String()
 	}
 	var buf [32]byte
 	switch string(appendASCIIUpper(buf[:0], rawSQL)) {
@@ -156,6 +129,24 @@ func (d *copyBinaryDecoder) reset(numCols int) {
 // tuple with zero-copy field slices pointing into chunk (or d.pending when a
 // tuple spans CopyData frames). Validates header, flags, extension length,
 // column count, field lengths, and trailing bytes fail-closed.
+func validateCopyBinaryHeader(buf []byte) (ready bool, err error) {
+	if len(buf) < copyBinaryHeaderLen {
+		return false, nil
+	}
+	if string(buf[:11]) != copyBinarySignature {
+		return false, newError(sqlstateCopyDataException, "COPY file signature not recognized")
+	}
+	if flags := binary.BigEndian.Uint32(buf[11:15]); flags != 0 {
+		return false, newError(sqlstateFeatureNotSupported,
+			fmt.Sprintf("unsupported COPY binary flags 0x%x", flags))
+	}
+	if extLen := binary.BigEndian.Uint32(buf[15:19]); extLen != 0 {
+		return false, newError(sqlstateFeatureNotSupported,
+			fmt.Sprintf("unsupported COPY binary header extension length %d", extLen))
+	}
+	return true, nil
+}
+
 func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []copyField) error) error {
 	if len(chunk) == 0 {
 		return nil
@@ -175,24 +166,15 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 
 	off := 0
 	if !d.headerDone {
-		if len(buf)-off < copyBinaryHeaderLen {
+		ready, err := validateCopyBinaryHeader(buf[off:])
+		if err != nil {
+			return err
+		}
+		if !ready {
 			if !usingPending {
 				d.pending = append(d.pending[:0], buf[off:]...)
 			}
 			return nil
-		}
-		if string(buf[off:off+11]) != copyBinarySignature {
-			return newError(sqlstateCopyDataException, "COPY file signature not recognized")
-		}
-		flags := binary.BigEndian.Uint32(buf[off+11 : off+15])
-		if flags != 0 {
-			return newError(sqlstateFeatureNotSupported,
-				fmt.Sprintf("unsupported COPY binary flags 0x%x", flags))
-		}
-		extLen := binary.BigEndian.Uint32(buf[off+15 : off+19])
-		if extLen != 0 {
-			return newError(sqlstateFeatureNotSupported,
-				fmt.Sprintf("unsupported COPY binary header extension length %d", extLen))
 		}
 		off += copyBinaryHeaderLen
 		d.headerDone = true
@@ -275,74 +257,87 @@ func (d *copyBinaryDecoder) finish() error {
 	return nil
 }
 
-// convertCopyBinaryFieldSlot decodes one non-null PG binary COPY field into
-// slot (appending any retained decoded text bytes into arena).
-func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValueSlot, arena *[]byte) (any, error) {
+func decodeCopyBinaryInt(raw []byte, kind copyBinaryKind) (int64, error) {
 	switch kind {
 	case copyBinInt2:
 		if len(raw) != 2 {
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for smallint: got %d bytes, want 2", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for smallint: got %d bytes, want 2", len(raw)))
 		}
-		slot.i64 = int64(int16(binary.BigEndian.Uint16(raw)))
-		return &slot.i64, nil
+		return int64(int16(binary.BigEndian.Uint16(raw))), nil
 	case copyBinInt4:
 		if len(raw) != 4 {
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for integer: got %d bytes, want 4", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for integer: got %d bytes, want 4", len(raw)))
 		}
-		slot.i64 = int64(int32(binary.BigEndian.Uint32(raw)))
-		return &slot.i64, nil
-	case copyBinInt8:
+		return int64(int32(binary.BigEndian.Uint32(raw))), nil
+	default:
 		if len(raw) != 8 {
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for bigint: got %d bytes, want 8", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for bigint: got %d bytes, want 8", len(raw)))
 		}
-		slot.i64 = int64(binary.BigEndian.Uint64(raw))
-		return &slot.i64, nil
+		return int64(binary.BigEndian.Uint64(raw)), nil
+	}
+}
+
+func decodeCopyBinaryFloat(raw []byte, kind copyBinaryKind) (float64, error) {
+	var v float64
+	name := "float"
+	switch kind {
 	case copyBinFloat4:
 		if len(raw) != 4 {
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for real: got %d bytes, want 4", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for real: got %d bytes, want 4", len(raw)))
 		}
-		v := float64(math.Float32frombits(binary.BigEndian.Uint32(raw)))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, newError(sqlstateNumericValueOutOfRange, "non-finite real value is not supported")
-		}
-		slot.f64 = v
-		return &slot.f64, nil
+		v, name = float64(math.Float32frombits(binary.BigEndian.Uint32(raw))), "real"
 	case copyBinFloat8:
 		if len(raw) != 8 {
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for double precision: got %d bytes, want 8", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for double precision: got %d bytes, want 8", len(raw)))
 		}
-		v := math.Float64frombits(binary.BigEndian.Uint64(raw))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, newError(sqlstateNumericValueOutOfRange, "non-finite double precision value is not supported")
-		}
-		slot.f64 = v
-		return &slot.f64, nil
-	case copyBinFloatAny:
-		var v float64
+		v, name = math.Float64frombits(binary.BigEndian.Uint64(raw)), "double precision"
+	default:
 		switch len(raw) {
 		case 4:
 			v = float64(math.Float32frombits(binary.BigEndian.Uint32(raw)))
 		case 8:
 			v = math.Float64frombits(binary.BigEndian.Uint64(raw))
 		default:
-			return nil, newError(sqlstateCopyDataException,
-				fmt.Sprintf("incorrect binary data format for float: got %d bytes, want 4 or 8", len(raw)))
+			return 0, newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for float: got %d bytes, want 4 or 8", len(raw)))
 		}
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, newError(sqlstateNumericValueOutOfRange, "non-finite float value is not supported")
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, newError(sqlstateNumericValueOutOfRange, "non-finite "+name+" value is not supported")
+	}
+	return v, nil
+}
+
+func decodeCopyBinaryBool(raw []byte) (bool, error) {
+	if len(raw) != 1 || raw[0] > 1 {
+		return false, newError(sqlstateCopyDataException, "incorrect binary data format for boolean")
+	}
+	return raw[0] != 0, nil
+}
+
+// convertCopyBinaryFieldSlot decodes one non-null PG binary COPY field into
+// slot (appending any retained decoded text bytes into arena).
+func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValueSlot, arena *[]byte) (any, error) {
+	switch kind {
+	case copyBinInt2, copyBinInt4, copyBinInt8:
+		v, err := decodeCopyBinaryInt(raw, kind)
+		if err != nil {
+			return nil, err
+		}
+		slot.i64 = v
+		return &slot.i64, nil
+	case copyBinFloat4, copyBinFloat8, copyBinFloatAny:
+		v, err := decodeCopyBinaryFloat(raw, kind)
+		if err != nil {
+			return nil, err
 		}
 		slot.f64 = v
 		return &slot.f64, nil
 	case copyBinBool:
-		if len(raw) != 1 || raw[0] > 1 {
-			return nil, newError(sqlstateCopyDataException, "incorrect binary data format for boolean")
+		b, err := decodeCopyBinaryBool(raw)
+		if err != nil {
+			return nil, err
 		}
-		slot.boolean = raw[0] != 0
+		slot.boolean = b
 		return &slot.boolean, nil
 	case copyBinBytea:
 		var bs boundValueSlot
@@ -536,34 +531,8 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		dst = append(dst, copyBinaryJSONBVer)
 		return append(dst, raw...), scratch, nil
 	default:
-		var val []byte
-		switch cell.Type() {
-		case query.TypeString:
-			val, _ = cell.TextBytes()
-		case query.TypeBool:
-			if b, _ := cell.Bool(); b {
-				val = copyTrueBytes
-			} else {
-				val = copyFalseBytes
-			}
-		case query.TypeNumber:
-			if iv, ok := cell.Int64(); ok {
-				scratch = appendInt64Fast(scratch[:0], iv)
-				val = scratch
-			} else if raw := cell.Payload(); raw != nil {
-				val = raw
-			} else {
-				scratch = cell.AppendJSON(scratch[:0])
-				val = scratch
-			}
-		default:
-			if raw := cell.Payload(); raw != nil {
-				val = raw
-			} else {
-				scratch = cell.AppendJSON(scratch[:0])
-				val = scratch
-			}
-		}
+		val, nextScratch := copyCellTextBytes(cell, copyBinText, scratch)
+		scratch = nextScratch
 		dst = appendUint32(dst, uint32(len(val)))
 		return append(dst, val...), scratch, nil
 	}

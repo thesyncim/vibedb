@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibedb/query"
 )
 
 // appendScaledIntNumericBinary encodes mant * 10^(-scale) directly into
@@ -61,6 +62,9 @@ func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale u
 	// Groups are stored least-significant first in groups[0:n].
 	// Weight is the exponent of the most-significant group relative to decimal point.
 	weight := n - 1 - fracGroups
+	if n == 0 {
+		weight = 0
+	}
 	// Trim trailing zero groups (least significant).
 	lo := 0
 	for lo < n && groups[lo] == 0 {
@@ -134,13 +138,11 @@ func appendScaledIntNumericText(dst []byte, mant int64, scale int, jsonb bool) [
 
 func appendJSONNumberField(dst, raw []byte) ([]byte, error) {
 	if hasExponent(raw) {
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		var ok bool
-		dst, ok = appendPositionalDecimal(dst, raw)
-		if !ok {
-			return dst[:at], rowTooLarge()
+		if query.PositionalNumberLen(raw) > maxDataRowBytes {
+			return dst, rowTooLarge()
 		}
+		at := len(dst)
+		dst = query.AppendPositionalNumber(append(dst, 0, 0, 0, 0), raw)
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
 	}
@@ -151,11 +153,10 @@ func appendJSONBNumberField(dst, raw []byte) ([]byte, error) {
 	at := len(dst)
 	dst = append(dst, 0, 0, 0, 0, 1)
 	if hasExponent(raw) {
-		var ok bool
-		dst, ok = appendPositionalDecimal(dst, raw)
-		if !ok {
+		if query.PositionalNumberLen(raw) > maxDataRowBytes {
 			return dst[:at], rowTooLarge()
 		}
+		dst = query.AppendPositionalNumber(dst, raw)
 	} else {
 		dst = append(dst, raw...)
 	}
@@ -168,110 +169,4 @@ func appendNumericTextField(dst, raw []byte) ([]byte, error) {
 		raw = raw[1:]
 	}
 	return appendJSONNumberField(dst, raw)
-}
-
-// appendPositionalDecimal expands a JSON number with an exponent (e.g. 1.5e-4,
-// 2.5E+3) into exact positional digits without float64.
-func appendPositionalDecimal(dst, raw []byte) ([]byte, bool) {
-	i := 0
-	neg := false
-	if i < len(raw) && raw[i] == '-' {
-		neg = true
-		i++
-	}
-	var digits [128]byte
-	dn := 0
-	intLen := 0
-	seenDot := false
-	for i < len(raw) {
-		c := raw[i]
-		if c|0x20 == 'e' {
-			break
-		}
-		if c == '.' {
-			seenDot = true
-			i++
-			continue
-		}
-		if c < '0' || c > '9' {
-			return dst, false
-		}
-		if dn < len(digits) {
-			digits[dn] = c
-			dn++
-		}
-		if !seenDot {
-			intLen++
-		}
-		i++
-	}
-	exp := 0
-	if i < len(raw) && raw[i]|0x20 == 'e' {
-		i++
-		eneg := false
-		if i < len(raw) && (raw[i] == '+' || raw[i] == '-') {
-			eneg = raw[i] == '-'
-			i++
-		}
-		for i < len(raw) {
-			c := raw[i]
-			if c < '0' || c > '9' {
-				return dst, false
-			}
-			if exp > maxDataRowBytes {
-				return dst, false
-			}
-			exp = exp*10 + int(c-'0')
-			i++
-		}
-		if eneg {
-			exp = -exp
-		}
-	}
-	lead := 0
-	for lead < dn && digits[lead] == '0' {
-		lead++
-	}
-	if lead == dn {
-		if neg {
-			dst = append(dst, '-')
-		}
-		return append(dst, '0'), true
-	}
-	point := intLen + exp
-	d := digits[lead:dn]
-	point -= lead
-	extra := 0
-	switch {
-	case point <= 0:
-		extra = 2 + (-point) + len(d)
-	case point >= len(d):
-		extra = point
-	default:
-		extra = 1 + len(d)
-	}
-	if extra > maxDataRowBytes {
-		return dst, false
-	}
-	if neg {
-		dst = append(dst, '-')
-	}
-	switch {
-	case point <= 0:
-		dst = append(dst, '0', '.')
-		for range -point {
-			dst = append(dst, '0')
-		}
-		return append(dst, d...), true
-	case point >= len(d):
-		dst = append(dst, d...)
-		for range point - len(d) {
-			dst = append(dst, '0')
-		}
-		return dst, true
-	default:
-		dst = append(dst, d[:point]...)
-		dst = append(dst, '.')
-		return append(dst, d[point:]...), true
-	}
 }

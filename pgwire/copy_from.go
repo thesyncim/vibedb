@@ -434,15 +434,8 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		}
 		if copyErr != nil || eofMarker {
 			pending = pending[:0]
-		} else if usingPending {
-			if consumed == len(pending) {
-				pending = pending[:0]
-			} else if consumed > 0 {
-				rem := copy(pending, pending[consumed:])
-				pending = pending[:rem]
-			}
-		} else if consumed < len(body) {
-			pending = append(pending[:0], body[consumed:]...)
+		} else {
+			compactPending(&pending, usingPending, body, consumed)
 		}
 	}
 	if cmd.format == copyFormatBinary {

@@ -140,44 +140,27 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		binary.LittleEndian.PutUint64(dst[at+12:at+20], binary.LittleEndian.Uint64(u[8:16]))
 		return dst, nil
 
-	case cwptOpIPv4Text:
+	case cwptOpIPv4Text, cwptOpIPv4JSON, cwptOpIPv4JSONBBin:
 		ip, ok := p.raw.IPv4Bytes(row)
 		if !ok {
 			return dst, colwire.ErrCorrupt
 		}
-		return appendIPv4Field(dst, ip, false, false), nil
+		return appendIPv4Field(dst, ip, p.emit != cwptOpIPv4Text, p.emit == cwptOpIPv4JSONBBin), nil
 
-	case cwptOpIPv4JSON:
-		ip, ok := p.raw.IPv4Bytes(row)
-		if !ok {
-			return dst, colwire.ErrCorrupt
+	case cwptOpFSSTText, cwptOpFSSTJSON, cwptOpFSSTJSONBBin:
+		val := p.decodedBytes(row)
+		if p.emit == cwptOpFSSTText {
+			return appendField(dst, val), nil
 		}
-		return appendIPv4Field(dst, ip, true, false), nil
-
-	case cwptOpIPv4JSONBBin:
-		ip, ok := p.raw.IPv4Bytes(row)
-		if !ok {
-			return dst, colwire.ErrCorrupt
+		extra := uint32(2)
+		if p.emit == cwptOpFSSTJSONBBin {
+			extra = 3
 		}
-		return appendIPv4Field(dst, ip, true, true), nil
-
-	case cwptOpFSSTText:
-		val := p.decodedBytes(row)
-		return appendField(dst, val), nil
-
-	case cwptOpFSSTJSON:
-		val := p.decodedBytes(row)
-		dst = appendUint32(dst, uint32(len(val)+2))
-		dst = append(dst, '"')
-		dst = append(dst, val...)
-		return append(dst, '"'), nil
-
-	case cwptOpFSSTJSONBBin:
-		val := p.decodedBytes(row)
-		dst = appendUint32(dst, uint32(len(val)+3))
-		dst = append(dst, 1, '"')
-		dst = append(dst, val...)
-		return append(dst, '"'), nil
+		dst = appendUint32(dst, uint32(len(val))+extra)
+		if p.emit == cwptOpFSSTJSONBBin {
+			dst = append(dst, 1)
+		}
+		return append(append(append(dst, '"'), val...), '"'), nil
 
 	case cwptOpALPNumericBinFast:
 		return appendScaledIntNumericBinary(dst, p.ints[row], int(p.alpScale)), nil

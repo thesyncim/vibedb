@@ -351,28 +351,9 @@ func plainNumber(cell *query.Cell) (neg bool, digits uint64, scale int, ok bool)
 // zeros. digits is at most 10^16 unless scale is 0.
 func appendNumericField(dst []byte, neg bool, digits uint64, scale int) []byte {
 	pad := -scale & 3
-	digits *= pow10[pad]
-	var groups [5]uint16 // least significant first
-	n := 0
-	for digits != 0 {
-		groups[n] = uint16(digits % 10000)
-		digits /= 10000
-		n++
-	}
-	low := 0
-	for low < n && groups[low] == 0 {
-		low++
-	}
-	weight, sign := n-(scale+pad)/4-1, uint16(0)
-	if n == 0 {
-		weight = 0
-	} else if neg {
+	var sign uint16
+	if neg && digits != 0 {
 		sign = pgNumericNeg
 	}
-	dst = append(dst, 0, 0, 0, byte(8+2*(n-low)), 0, byte(n-low),
-		byte(weight>>8), byte(weight), byte(sign>>8), byte(sign), byte(scale>>8), byte(scale))
-	for i := n - 1; i >= low; i-- {
-		dst = append(dst, byte(groups[i]>>8), byte(groups[i]))
-	}
-	return dst
+	return appendAlignedBase10000(dst, digits*pow10[pad], (scale+pad)/4, sign, uint16(scale))
 }

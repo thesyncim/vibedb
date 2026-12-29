@@ -12,22 +12,14 @@ import (
 )
 
 func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
-	var buf []byte
-	usingPending := len(s.pending) > 0
-	if usingPending {
-		s.pending = append(s.pending, chunk...)
-		buf = s.pending
-	} else {
-		buf = chunk
-	}
+	buf, usingPending := s.prepareChunkBuf(chunk)
 	delim := s.opts.Delimiter
 	quote := s.opts.Quote
 	escape := s.opts.Escape
 	nullStr := s.opts.NullStr
 	nullIsEmpty := len(nullStr) == 0
 	slabs := s.slabs
-	specs := s.specs
-	numCols := len(specs)
+	numCols := len(s.specs)
 	batchRows := s.batchRows
 	n := len(buf)
 	consumed := 0
@@ -182,16 +174,7 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 						break
 					}
 					if buf[pos+1] == '\n' {
-						s.lineNum++
-						if colIdx != numCols {
-							s.pending = s.pending[:0]
-							return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
-						}
-						consumed = pos + 2
-						i = consumed
-						wordMask = 0
-						complete = true
-						break
+						pos++
 					}
 				}
 				if buf[pos] == '\n' {
@@ -291,55 +274,9 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 				if slab.Kind == CopyStageBytes {
 					slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
 				}
-			} else {
-				switch slab.Kind {
-				case CopyStageInt64:
-					v, ok := parseInt64SWAR(raw)
-					if !ok {
-						s.pending = s.pending[:0]
-						return copyTextParseErr(copyTextErrIntSyntax, s.lineNum)
-					}
-					if !copyStageIntFits(v, specs[colIdx].IntBits) {
-						s.pending = s.pending[:0]
-						return copyTextParseErr(copyTextErrIntRange, s.lineNum)
-					}
-					slab.Ints[row] = v
-				case CopyStageFloat64:
-					v, ok := parseFloat64Fast(raw)
-					if !ok {
-						s.pending = s.pending[:0]
-						return copyTextParseErr(copyTextErrFloatSyntax, s.lineNum)
-					}
-					if math.IsNaN(v) || math.IsInf(v, 0) {
-						s.pending = s.pending[:0]
-						return copyTextParseErr(copyTextErrFloatRange, s.lineNum)
-					}
-					slab.Floats[row] = v
-				case CopyStageBool:
-					if len(raw) == 4 && binary.LittleEndian.Uint32(raw) == uint32('t')|uint32('r')<<8|uint32('u')<<16|uint32('e')<<24 {
-						slab.Bools[row] = true
-					} else if len(raw) == 5 && binary.LittleEndian.Uint32(raw) == uint32('f')|uint32('a')<<8|uint32('l')<<16|uint32('s')<<24 && raw[4] == 'e' {
-						slab.Bools[row] = false
-					} else if len(raw) == 1 && raw[0] == 't' {
-						slab.Bools[row] = true
-					} else if len(raw) == 1 && raw[0] == 'f' {
-						slab.Bools[row] = false
-					} else {
-						b, ok := parseCopyBool(raw)
-						if !ok {
-							s.pending = s.pending[:0]
-							return copyTextParseErr(copyTextErrBoolSyntax, s.lineNum)
-						}
-						slab.Bools[row] = b
-					}
-				default:
-					if !arenaSafe && uint64(len(slab.Data))+uint64(len(raw)) > math.MaxUint32 {
-						s.pending = s.pending[:0]
-						return copyTextParseErr(copyTextErrArenaOverflow, s.lineNum)
-					}
-					slab.Data = append(slab.Data, raw...)
-					slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-				}
+			} else if ek := s.storeUnescapedScalar(colIdx, row, raw, arenaSafe); ek != 0 {
+				s.pending = s.pending[:0]
+				return copyTextParseErr(ek, s.lineNum)
 			}
 
 			colIdx++
@@ -370,188 +307,12 @@ func (s *CopyColumnarStage) feedCSVFast(chunk []byte, onBatch func(cols []CopyCo
 	}
 
 doneCSV:
-	if usingPending {
-		if consumed == len(s.pending) {
-			s.pending = s.pending[:0]
-		} else if consumed > 0 {
-			rem := copy(s.pending, s.pending[consumed:])
-			s.pending = s.pending[:rem]
-		}
-	} else if consumed < len(chunk) {
-		s.pending = append(s.pending[:0], chunk[consumed:]...)
-	}
-	return nil
-}
-
-func (s *CopyColumnarStage) decodeCSVLineInto(line []byte, row int) error {
-	delim := s.opts.Delimiter
-	quote := s.opts.Quote
-	escape := s.opts.Escape
-	nullStr := s.opts.NullStr
-	numCols := len(s.specs)
-	n := len(line)
-	if n == 0 {
-		if numCols != 1 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d", s.lineNum))
-		}
-		return s.storeTextField(0, row, nil, false, nullStr, true)
-	}
-	colIdx := 0
-	i := 0
-	for {
-		if colIdx >= numCols {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
-		}
-		if i < n && line[i] == quote {
-			i++
-			start := i
-			needScratch := false
-			closed := false
-			s.fieldScratch = s.fieldScratch[:0]
-			for i < n {
-				chunkStart := i
-				for n-i >= 8 {
-					w := binary.LittleEndian.Uint64(line[i : i+8])
-					m := swarMatchByte(w, quote)
-					if escape != quote {
-						m |= swarMatchByte(w, escape)
-					}
-					if m != 0 {
-						i += bits.TrailingZeros64(m) >> 3
-						break
-					}
-					i += 8
-				}
-				if needScratch && i > chunkStart {
-					s.fieldScratch = append(s.fieldScratch, line[chunkStart:i]...)
-				}
-				if i >= n {
-					break
-				}
-				c := line[i]
-				if c == escape {
-					if escape == quote {
-						if i+1 < n && line[i+1] == quote {
-							if !needScratch {
-								s.fieldScratch = append(s.fieldScratch[:0], line[start:i]...)
-								needScratch = true
-							}
-							s.fieldScratch = append(s.fieldScratch, quote)
-							i += 2
-							continue
-						}
-						closed = true
-						if !needScratch {
-							startSlice := line[start:i]
-							i++
-							if err := s.storeTextField(colIdx, row, startSlice, false, nullStr, false); err != nil {
-								return err
-							}
-							goto afterQuoted
-						}
-						i++
-						break
-					}
-					if i+1 >= n {
-						return newError(sqlstateCopyDataException, "invalid CSV line: trailing escape character")
-					}
-					if !needScratch {
-						s.fieldScratch = append(s.fieldScratch[:0], line[start:i]...)
-						needScratch = true
-					}
-					s.fieldScratch = append(s.fieldScratch, line[i+1])
-					i += 2
-					continue
-				}
-				if c == quote {
-					closed = true
-					if !needScratch {
-						startSlice := line[start:i]
-						i++
-						if err := s.storeTextField(colIdx, row, startSlice, false, nullStr, false); err != nil {
-							return err
-						}
-						goto afterQuoted
-					}
-					i++
-					break
-				}
-				if needScratch {
-					s.fieldScratch = append(s.fieldScratch, c)
-				}
-				i++
-			}
-			if !closed {
-				return newError(sqlstateCopyDataException, "invalid CSV line: unterminated quoted field")
-			}
-			if err := s.storeTextField(colIdx, row, s.fieldScratch, false, nullStr, false); err != nil {
-				return err
-			}
-		afterQuoted:
-			colIdx++
-			if i == n {
-				break
-			}
-			if line[i] != delim {
-				return newError(sqlstateCopyDataException, "invalid CSV line: unexpected trailing character after quoted field")
-			}
-			i++
-			if i == n {
-				if colIdx >= numCols {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
-				}
-				if err := s.storeTextField(colIdx, row, nil, false, nullStr, true); err != nil {
-					return err
-				}
-				colIdx++
-				break
-			}
-			continue
-		}
-		start := i
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(line[i : i+8])
-			m := swarMatchByte(w, delim) | swarMatchByte(w, quote)
-			if m != 0 {
-				i += bits.TrailingZeros64(m) >> 3
-				break
-			}
-			i += 8
-		}
-		for i < n && line[i] != delim {
-			if line[i] == quote {
-				return newError(sqlstateCopyDataException, "invalid CSV line: unescaped quote in unquoted field")
-			}
-			i++
-		}
-		if err := s.storeTextField(colIdx, row, line[start:i], false, nullStr, true); err != nil {
-			return err
-		}
-		colIdx++
-		if i == n {
-			break
-		}
-		i++
-		if i == n {
-			if colIdx >= numCols {
-				return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
-			}
-			if err := s.storeTextField(colIdx, row, nil, false, nullStr, true); err != nil {
-				return err
-			}
-			colIdx++
-			break
-		}
-	}
-	if colIdx != numCols {
-		return newError(sqlstateCopyDataException, fmt.Sprintf("missing data for columns at line %d: got %d, expected %d", s.lineNum, colIdx, numCols))
-	}
+	s.compactPendingBuf(usingPending, chunk, consumed)
 	return nil
 }
 
 func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBackslash bool, nullStr string, allowNull bool) error {
 	slab := &s.slabs[colIdx]
-	sp := &s.specs[colIdx]
 	if allowNull && len(raw) == len(nullStr) && byteview.String(raw) == nullStr {
 		slab.setNull(row)
 		if slab.Kind == CopyStageBytes {
@@ -565,7 +326,7 @@ func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBacks
 				return err
 			}
 			if uint64(len(slab.Data)) > math.MaxUint32 {
-				return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
+				return copyTextParseErr(copyTextErrArenaOverflow, s.lineNum)
 			}
 			slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
 			return nil
@@ -576,42 +337,10 @@ func (s *CopyColumnarStage) storeTextField(colIdx, row int, raw []byte, hasBacks
 		}
 		raw = s.fieldScratch
 	}
-	switch slab.Kind {
-	case CopyStageInt64:
-		v, ok := parseInt64SWAR(raw)
-		if !ok {
-			return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type integer at line %d", s.lineNum))
-		}
-		if !copyStageIntFits(v, sp.IntBits) {
-			return newError(sqlstateNumericValueOutOfRange, fmt.Sprintf("integer out of range at line %d", s.lineNum))
-		}
-		slab.Ints[row] = v
-		return nil
-	case CopyStageFloat64:
-		v, ok := parseFloat64Fast(raw)
-		if !ok {
-			return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type double precision at line %d", s.lineNum))
-		}
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return newError(sqlstateNumericValueOutOfRange, fmt.Sprintf("non-finite float value at line %d", s.lineNum))
-		}
-		slab.Floats[row] = v
-		return nil
-	case CopyStageBool:
-		b, ok := parseCopyBool(raw)
-		if !ok {
-			return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type boolean at line %d", s.lineNum))
-		}
-		slab.Bools[row] = b
-		return nil
-	default:
-		if uint64(len(slab.Data))+uint64(len(raw)) > math.MaxUint32 {
-			return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
-		}
-		slab.Data = append(slab.Data, raw...)
-		slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-		return nil
+	if ek := s.storeUnescapedScalar(colIdx, row, raw, false); ek != 0 {
+		return copyTextParseErr(ek, s.lineNum)
 	}
+	return nil
 }
 
 // feedBinaryFast decodes PostgreSQL COPY FORMAT BINARY tuples in a single
@@ -623,38 +352,24 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 	if s.eofSeen {
 		return newError(sqlstateCopyDataException, "COPY binary data found after end-of-data trailer")
 	}
-	var buf []byte
-	usingPending := len(s.pending) > 0
-	if usingPending {
-		s.pending = append(s.pending, chunk...)
-		buf = s.pending
-	} else {
-		buf = chunk
-	}
+	buf, usingPending := s.prepareChunkBuf(chunk)
 	off := 0
 	if !s.headerDone {
-		if len(buf)-off < copyBinaryHeaderLen {
+		ready, err := validateCopyBinaryHeader(buf[off:])
+		if err != nil {
+			return err
+		}
+		if !ready {
 			if !usingPending {
 				s.pending = append(s.pending[:0], buf[off:]...)
 			}
 			return nil
 		}
-		if string(buf[off:off+11]) != copyBinarySignature {
-			return newError(sqlstateCopyDataException, "COPY file signature not recognized")
-		}
-		if flags := binary.BigEndian.Uint32(buf[off+11 : off+15]); flags != 0 {
-			return newError(sqlstateFeatureNotSupported, fmt.Sprintf("unsupported COPY binary flags 0x%x", flags))
-		}
-		if extLen := binary.BigEndian.Uint32(buf[off+15 : off+19]); extLen != 0 {
-			return newError(sqlstateFeatureNotSupported, fmt.Sprintf("unsupported COPY binary header extension length %d", extLen))
-		}
 		off += copyBinaryHeaderLen
 		s.headerDone = true
 	}
 
-	specs := s.specs
-	slabs := s.slabs
-	numCols := len(specs)
+	numCols := len(s.specs)
 	batchRows := s.batchRows
 	bufLen := len(buf)
 	var tsCache pgTimestampCache
@@ -664,10 +379,10 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 	// bytes per remaining row (or 27 bytes per 12 wire bytes).
 	arenaSafe := true
 	maxRowsInBuf := uint64(bufLen / 2)
-	for c := range slabs {
-		if slabs[c].Kind == CopyStageBytes {
+	for c := range s.slabs {
+		if s.slabs[c].Kind == CopyStageBytes {
 			var maxAdd uint64
-			switch specs[c].binKind {
+			switch s.specs[c].binKind {
 			case copyBinTimestamp, copyBinTimestamptz:
 				maxAdd = maxRowsInBuf * 27
 			case copyBinDate:
@@ -675,7 +390,7 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			default:
 				maxAdd = uint64(bufLen)
 			}
-			if uint64(len(slabs[c].Data))+maxAdd > math.MaxUint32 {
+			if uint64(len(s.slabs[c].Data))+maxAdd > math.MaxUint32 {
 				arenaSafe = false
 				break
 			}
@@ -710,7 +425,7 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			flen := int(int32(binary.BigEndian.Uint32(buf[off : off+4])))
 			off += 4
 			if flen == -1 {
-				slab := &slabs[c]
+				slab := &s.slabs[c]
 				slab.Nulls[rowWord] |= rowBit
 				slab.NullCount++
 				if slab.Kind == CopyStageBytes {
@@ -727,86 +442,8 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			}
 			raw := buf[off : off+flen]
 			off += flen
-			slab := &slabs[c]
-			switch specs[c].binKind {
-			case copyBinInt8:
-				if flen != 8 {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for bigint: got %d bytes, want 8", flen))
-				}
-				slab.Ints[row] = int64(binary.BigEndian.Uint64(raw[:8]))
-			case copyBinInt4:
-				if flen != 4 {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for integer: got %d bytes, want 4", flen))
-				}
-				slab.Ints[row] = int64(int32(binary.BigEndian.Uint32(raw[:4])))
-			case copyBinInt2:
-				if flen != 2 {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for smallint: got %d bytes, want 2", flen))
-				}
-				slab.Ints[row] = int64(int16(binary.BigEndian.Uint16(raw[:2])))
-			case copyBinFloat8:
-				if flen != 8 {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for double precision: got %d bytes, want 8", flen))
-				}
-				v := math.Float64frombits(binary.BigEndian.Uint64(raw[:8]))
-				if math.IsNaN(v) || math.IsInf(v, 0) {
-					return newError(sqlstateNumericValueOutOfRange, "non-finite double precision value is not supported")
-				}
-				slab.Floats[row] = v
-			case copyBinFloat4:
-				if flen != 4 {
-					return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for real: got %d bytes, want 4", flen))
-				}
-				v := float64(math.Float32frombits(binary.BigEndian.Uint32(raw[:4])))
-				if math.IsNaN(v) || math.IsInf(v, 0) {
-					return newError(sqlstateNumericValueOutOfRange, "non-finite real value is not supported")
-				}
-				slab.Floats[row] = v
-			case copyBinBool:
-				if flen != 1 || raw[0] > 1 {
-					return newError(sqlstateCopyDataException, "incorrect binary data format for boolean")
-				}
-				slab.Bools[row] = raw[0] != 0
-			case copyBinText:
-				if !arenaSafe && uint64(len(slab.Data))+uint64(flen) > math.MaxUint32 {
-					return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
-				}
-				slab.Data = append(slab.Data, raw...)
-				slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-			case copyBinTimestamptz:
-				var err error
-				slab.Data, err = appendPGTimestampMicrosCached(slab.Data, raw, true, &tsCache)
-				if err != nil {
-					return err
-				}
-				if !arenaSafe && uint64(len(slab.Data)) > math.MaxUint32 {
-					return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
-				}
-				slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-			case copyBinTimestamp:
-				var err error
-				slab.Data, err = appendPGTimestampMicrosCached(slab.Data, raw, false, &tsCache)
-				if err != nil {
-					return err
-				}
-				if !arenaSafe && uint64(len(slab.Data)) > math.MaxUint32 {
-					return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
-				}
-				slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-			case copyBinDate:
-				var err error
-				slab.Data, err = appendPGDateDaysDirect(slab.Data, raw)
-				if err != nil {
-					return err
-				}
-				if !arenaSafe && uint64(len(slab.Data)) > math.MaxUint32 {
-					return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
-				}
-				slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
-			default:
-				if err := s.storeBinaryField(c, row, raw); err != nil {
-					return err
-				}
+			if err := s.storeBinaryField(c, row, raw, &tsCache, arenaSafe); err != nil {
+				return err
 			}
 		}
 		if !complete {
@@ -822,81 +459,34 @@ func (s *CopyColumnarStage) feedBinaryFast(chunk []byte, onBatch func(cols []Cop
 			}
 		}
 	}
-	if usingPending {
-		if off == len(s.pending) {
-			s.pending = s.pending[:0]
-		} else if off > 0 {
-			rem := copy(s.pending, s.pending[off:])
-			s.pending = s.pending[:rem]
-		}
-	} else if off < len(chunk) {
-		s.pending = append(s.pending[:0], chunk[off:]...)
-	}
+	s.compactPendingBuf(usingPending, chunk, off)
 	return nil
 }
 
-func (s *CopyColumnarStage) storeBinaryField(colIdx, row int, raw []byte) error {
+func (s *CopyColumnarStage) storeBinaryField(colIdx, row int, raw []byte, tsCache *pgTimestampCache, arenaSafe bool) error {
 	slab := &s.slabs[colIdx]
 	sp := &s.specs[colIdx]
 	switch sp.binKind {
-	case copyBinInt2:
-		if len(raw) != 2 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for smallint: got %d bytes, want 2", len(raw)))
+	case copyBinInt2, copyBinInt4, copyBinInt8:
+		v, err := decodeCopyBinaryInt(raw, sp.binKind)
+		if err != nil {
+			return err
 		}
-		slab.Ints[row] = int64(int16(binary.BigEndian.Uint16(raw)))
+		slab.Ints[row] = v
 		return nil
-	case copyBinInt4:
-		if len(raw) != 4 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for integer: got %d bytes, want 4", len(raw)))
-		}
-		slab.Ints[row] = int64(int32(binary.BigEndian.Uint32(raw)))
-		return nil
-	case copyBinInt8:
-		if len(raw) != 8 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for bigint: got %d bytes, want 8", len(raw)))
-		}
-		slab.Ints[row] = int64(binary.BigEndian.Uint64(raw))
-		return nil
-	case copyBinFloat4:
-		if len(raw) != 4 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for real: got %d bytes, want 4", len(raw)))
-		}
-		v := float64(math.Float32frombits(binary.BigEndian.Uint32(raw)))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return newError(sqlstateNumericValueOutOfRange, "non-finite real value is not supported")
-		}
-		slab.Floats[row] = v
-		return nil
-	case copyBinFloat8:
-		if len(raw) != 8 {
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for double precision: got %d bytes, want 8", len(raw)))
-		}
-		v := math.Float64frombits(binary.BigEndian.Uint64(raw))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return newError(sqlstateNumericValueOutOfRange, "non-finite double precision value is not supported")
-		}
-		slab.Floats[row] = v
-		return nil
-	case copyBinFloatAny:
-		var v float64
-		switch len(raw) {
-		case 4:
-			v = float64(math.Float32frombits(binary.BigEndian.Uint32(raw)))
-		case 8:
-			v = math.Float64frombits(binary.BigEndian.Uint64(raw))
-		default:
-			return newError(sqlstateCopyDataException, fmt.Sprintf("incorrect binary data format for float: got %d bytes, want 4 or 8", len(raw)))
-		}
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return newError(sqlstateNumericValueOutOfRange, "non-finite float value is not supported")
+	case copyBinFloat4, copyBinFloat8, copyBinFloatAny:
+		v, err := decodeCopyBinaryFloat(raw, sp.binKind)
+		if err != nil {
+			return err
 		}
 		slab.Floats[row] = v
 		return nil
 	case copyBinBool:
-		if len(raw) != 1 || raw[0] > 1 {
-			return newError(sqlstateCopyDataException, "incorrect binary data format for boolean")
+		b, err := decodeCopyBinaryBool(raw)
+		if err != nil {
+			return err
 		}
-		slab.Bools[row] = raw[0] != 0
+		slab.Bools[row] = b
 		return nil
 	case copyBinBytea:
 		var bs boundValueSlot
@@ -916,18 +506,10 @@ func (s *CopyColumnarStage) storeBinaryField(colIdx, row int, raw []byte) error 
 			slab.Data = slab.Data[:start]
 			return err
 		}
-	case copyBinTimestamp:
+	case copyBinTimestamp, copyBinTimestamptz:
 		start := len(slab.Data)
 		var err error
-		slab.Data, err = appendPGTimestampMicrosDirect(slab.Data, raw, false)
-		if err != nil {
-			slab.Data = slab.Data[:start]
-			return err
-		}
-	case copyBinTimestamptz:
-		start := len(slab.Data)
-		var err error
-		slab.Data, err = appendPGTimestampMicrosDirect(slab.Data, raw, true)
+		slab.Data, err = appendPGTimestampMicrosCached(slab.Data, raw, sp.binKind == copyBinTimestamptz, tsCache)
 		if err != nil {
 			slab.Data = slab.Data[:start]
 			return err
@@ -949,7 +531,7 @@ func (s *CopyColumnarStage) storeBinaryField(colIdx, row int, raw []byte) error 
 	default:
 		slab.Data = append(slab.Data, raw...)
 	}
-	if uint64(len(slab.Data)) > math.MaxUint32 {
+	if !arenaSafe && uint64(len(slab.Data)) > math.MaxUint32 {
 		return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
 	}
 	slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))

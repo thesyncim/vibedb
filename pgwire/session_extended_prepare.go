@@ -149,6 +149,17 @@ func (p *prepared) release() {
 	p.statEntry = nil
 }
 
+// statementCommandTag maps transaction and savepoint statement kinds to their
+// PostgreSQL CommandComplete tags (ROLLBACK TO SAVEPOINT reports ROLLBACK).
+var statementCommandTag = [...]string{
+	kindBegin:               "BEGIN",
+	kindCommit:              "COMMIT",
+	kindRollback:            "ROLLBACK",
+	kindSavepoint:           "SAVEPOINT",
+	kindReleaseSavepoint:    "RELEASE",
+	kindRollbackToSavepoint: "ROLLBACK",
+}
+
 // prepare turns statement text into a prepared statement, classifying it first
 // so that a refusal carries the right SQLSTATE.
 func (s *session) prepare(
@@ -176,40 +187,21 @@ func (s *session) prepare(
 	case kindCatalogSQL:
 
 	case kindBegin, kindCommit, kindRollback:
-		mode, err := parseTransactionCommandCancelable(
-			text, kind, s.cancelCheck,
-		)
+		mode, err := parseTransactionCommandCancelable(text, kind, s.cancelCheck)
 		if err != nil {
 			return nil, s.backendError(err, text)
 		}
 		p.txMode = mode
-		switch kind {
-		case kindBegin:
-			p.tag = "BEGIN"
-		case kindCommit:
-			p.tag = "COMMIT"
-		case kindRollback:
-			p.tag = "ROLLBACK"
-		}
+		p.tag = statementCommandTag[kind]
 		return p, nil
 
 	case kindSavepoint, kindReleaseSavepoint, kindRollbackToSavepoint:
-		name, err := parseSavepointCommandCancelable(
-			text, kind, s.cancelCheck,
-		)
+		name, err := parseSavepointCommandCancelable(text, kind, s.cancelCheck)
 		if err != nil {
 			return nil, s.backendError(err, text)
 		}
 		p.savepointName = name
-		switch kind {
-		case kindSavepoint:
-			p.tag = "SAVEPOINT"
-		case kindReleaseSavepoint:
-			p.tag = "RELEASE"
-		case kindRollbackToSavepoint:
-			// PostgreSQL reports ROLLBACK for ROLLBACK TO SAVEPOINT.
-			p.tag = "ROLLBACK"
-		}
+		p.tag = statementCommandTag[kind]
 		return p, nil
 
 	case kindUnknown:
@@ -301,69 +293,57 @@ func (s *session) prepare(
 		p.copy = cmd
 		return p, nil
 
-	case kindListen:
-		cmd, err := parseListenCancelable(text, s.cancelCheck)
+	case kindListen, kindUnlisten, kindNotify:
+		var (
+			cmd *notifyCommand
+			err error
+		)
+		switch kind {
+		case kindListen:
+			cmd, err = parseListenCancelable(text, s.cancelCheck)
+			p.tag = "LISTEN"
+		case kindUnlisten:
+			cmd, err = parseUnlistenCancelable(text, s.cancelCheck)
+			p.tag = "UNLISTEN"
+		default:
+			cmd, err = parseNotifyCancelable(text, s.cancelCheck)
+			p.tag = "NOTIFY"
+		}
 		if err != nil {
 			return nil, s.backendError(err, text)
 		}
 		p.notify = cmd
-		p.tag = "LISTEN"
-		return p, nil
-
-	case kindUnlisten:
-		cmd, err := parseUnlistenCancelable(text, s.cancelCheck)
-		if err != nil {
-			return nil, s.backendError(err, text)
-		}
-		p.notify = cmd
-		p.tag = "UNLISTEN"
-		return p, nil
-
-	case kindNotify:
-		cmd, err := parseNotifyCancelable(text, s.cancelCheck)
-		if err != nil {
-			return nil, s.backendError(err, text)
-		}
-		p.notify = cmd
-		p.tag = "NOTIFY"
 		return p, nil
 	}
 
 	// A SELECT tries pg_notify() and the compatibility shim before the stored-row front end.
 	if kind == kindSelect {
-		if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
-			return nil, s.backendError(err, text)
-		} else if ok {
-			p.kind = kindPGNotify
-			p.pgNotify = pgCmd
-			p.wireParams = wireParams
-			if wireParams > 0 {
-				p.paramTypes = make([]sqldriver.ParamType, wireParams)
+		setTextParams := func(n int) {
+			p.wireParams = n
+			if n > 0 {
+				p.paramTypes = make([]sqldriver.ParamType, n)
 				for i := range p.paramTypes {
 					p.paramTypes[i] = sqldriver.ParamTypeText
 				}
 			}
+		}
+		if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
+			return nil, s.backendError(err, text)
+		} else if ok {
+			p.kind, p.pgNotify, p.tag = kindPGNotify, pgCmd, "SELECT 1"
+			setTextParams(wireParams)
 			p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
-			p.tag = "SELECT 1"
 			return p, nil
 		}
 		if calls, wireParams, ok, err := parseSettingSelectCancelable(text, s.cancelCheck); err != nil {
 			return nil, s.backendError(err, text)
 		} else if ok {
-			p.kind = kindSettingSelect
-			p.settingCalls = calls
-			p.wireParams = wireParams
-			if wireParams > 0 {
-				p.paramTypes = make([]sqldriver.ParamType, wireParams)
-				for i := range p.paramTypes {
-					p.paramTypes[i] = sqldriver.ParamTypeText
-				}
-			}
+			p.kind, p.settingCalls, p.tag = kindSettingSelect, calls, "SELECT 1"
+			setTextParams(wireParams)
 			p.cols = make([]column, len(calls))
 			for i, call := range calls {
 				p.cols[i] = column{name: call.alias, typ: typeText}
 			}
-			p.tag = "SELECT 1"
 			return p, nil
 		}
 		if fixed, ok, err := parsePGInputErrorInfoCancelable(text, s.cancelCheck); err != nil {

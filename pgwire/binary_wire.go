@@ -103,33 +103,33 @@ func (s *session) writeBinaryHandshakeErr(status byte, msg string) {
 	}
 }
 
-func (s *session) binaryStartup() error {
+func (s *session) readBinaryName(dst *[binMaxNameBytes]byte, allowEmpty bool, errMsg string) (int, error) {
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
-		return err
+		return 0, err
 	}
-	userLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if userLen == 0 || userLen > binMaxNameBytes {
-		s.writeBinaryHandshakeErr(binStatusBadProtocol, "invalid user length")
-		return ErrBinaryWireProtocol
+	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if (!allowEmpty && n == 0) || n > binMaxNameBytes {
+		s.writeBinaryHandshakeErr(binStatusBadProtocol, errMsg)
+		return 0, ErrBinaryWireProtocol
 	}
-	var userBuf [binMaxNameBytes]byte
-	if _, err := io.ReadFull(s.r.br, userBuf[:userLen]); err != nil {
-		return err
-	}
-	if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
-		return err
-	}
-	dbLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if dbLen > binMaxNameBytes {
-		s.writeBinaryHandshakeErr(binStatusBadProtocol, "invalid database length")
-		return ErrBinaryWireProtocol
-	}
-	var dbBuf [binMaxNameBytes]byte
-	if dbLen > 0 {
-		if _, err := io.ReadFull(s.r.br, dbBuf[:dbLen]); err != nil {
-			return err
+	if n > 0 {
+		if _, err := io.ReadFull(s.r.br, dst[:n]); err != nil {
+			return 0, err
 		}
+	}
+	return n, nil
+}
+
+func (s *session) binaryStartup() error {
+	var userBuf, dbBuf [binMaxNameBytes]byte
+	userLen, err := s.readBinaryName(&userBuf, false, "invalid user length")
+	if err != nil {
+		return err
+	}
+	dbLen, err := s.readBinaryName(&dbBuf, true, "invalid database length")
+	if err != nil {
+		return err
 	}
 	if s.server.opts.RequireTLS {
 		s.writeBinaryHandshakeErr(binStatusTLSRequired, "TLS is required for this server")
@@ -369,6 +369,61 @@ func (s *session) writeBinaryWrites(n int) bool {
 	return true
 }
 
+func scanBinaryInt64DMLBatch(
+	data []byte,
+	flags byte,
+	nParams int,
+	stmtID uint32,
+	firstParams [2]int64,
+	paramsBuf *[pipeDMLMaxBatch][2]int64,
+	startOff int,
+) (k, off int) {
+	reqLen := binExecReq1Len
+	if nParams == 2 {
+		reqLen = binExecReq2Len
+	}
+	paramsBuf[0] = firstParams
+	k = 1
+	off = startOff
+	for k < pipeDMLMaxBatch && off+reqLen <= len(data) {
+		f := data[off : off+reqLen]
+		if f[0] != binOpExecInt64 || f[1] != flags ||
+			int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
+			binary.BigEndian.Uint32(f[4:8]) != stmtID {
+			break
+		}
+		var opParams [2]int64
+		opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
+		if nParams == 2 {
+			opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
+		}
+		paramsBuf[k] = opParams
+		k++
+		off += reqLen
+	}
+	return k, off
+}
+
+func scanBinaryTypedInsertBatch(
+	data []byte,
+	stmtID uint32,
+	nParams int,
+	insRows *[pipeDMLMaxBatch]sqldriver.DirectInsertRow,
+	startOff int,
+) (k, off int) {
+	k = 1
+	off = startOff
+	for k < pipeDMLMaxBatch && off < len(data) {
+		sid, np, consumed, valid := decodeBinaryTypedInsertFrame(data[off:], &insRows[k])
+		if !valid || sid != stmtID || np != nParams {
+			break
+		}
+		k++
+		off += consumed
+	}
+	return k, off
+}
+
 func (s *session) tryExecBinaryDMLBatch(
 	stmt *prepared,
 	flags byte,
@@ -388,26 +443,7 @@ func (s *session) tryExecBinaryDMLBatch(
 	if err != nil || len(peek) < reqLen {
 		return false, true
 	}
-	paramsBuf := &s.fusedFlusher.dmlParams
-	paramsBuf[0] = firstParams
-	k := 1
-	off := 0
-	for k < pipeDMLMaxBatch && off+reqLen <= len(peek) {
-		f := peek[off : off+reqLen]
-		if f[0] != binOpExecInt64 || f[1] != flags ||
-			int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
-			binary.BigEndian.Uint32(f[4:8]) != stmtID {
-			break
-		}
-		var opParams [2]int64
-		opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
-		if nParams == 2 {
-			opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
-		}
-		paramsBuf[k] = opParams
-		k++
-		off += reqLen
-	}
+	k, off := scanBinaryInt64DMLBatch(peek, flags, nParams, stmtID, firstParams, &s.fusedFlusher.dmlParams, 0)
 	if k < 2 {
 		return false, true
 	}
@@ -416,6 +452,12 @@ func (s *session) tryExecBinaryDMLBatch(
 	}
 	_, _ = s.r.br.Discard(off)
 	return true, s.writeBinaryWrites(k)
+}
+
+func putBinaryReplyHdr(buf []byte, off int, rows uint32) {
+	buf[off] = binStatusOK
+	binary.BigEndian.PutUint32(buf[off+1:off+5], rows)
+	binary.BigEndian.PutUint32(buf[off+5:off+9], uint32(len(buf)-off-binReplyHdrLen))
 }
 
 func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, nParams int) bool {
@@ -487,9 +529,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		)
 		s.w.out = written
 		if handled && err == nil {
-			written[0] = binStatusOK
-			binary.BigEndian.PutUint32(written[1:5], uint32(rows))
-			binary.BigEndian.PutUint32(written[5:9], uint32(len(written)-binReplyHdrLen))
+			putBinaryReplyHdr(written, 0, uint32(rows))
 			_, werr := s.conn.Write(written)
 			s.w.out = written[:0]
 			return werr == nil
@@ -528,9 +568,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 			return true
 		}
 	}
-	out[0] = binStatusOK
-	binary.BigEndian.PutUint32(out[1:5], rowCount)
-	binary.BigEndian.PutUint32(out[5:9], uint32(len(out)-binReplyHdrLen))
+	putBinaryReplyHdr(out, 0, rowCount)
 	_, werr := s.conn.Write(out)
 	s.w.out = out[:0]
 	return werr == nil
@@ -541,6 +579,10 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 // session idle checks, operation context, and repeated stmtID metadata across
 // pipelined batches.
 func (s *session) drainBinaryInlineFrames(in, dst []byte) ([]byte, int) {
+	return s.execBinaryInlineFrames(in, dst, pipeDMLMaxBatch)
+}
+
+func (s *session) execBinaryInlineFrames(in, dst []byte, maxFrames int) ([]byte, int) {
 	if len(in) < binExecReq1Len || in[0] != binOpExecInt64 {
 		return dst, 0
 	}
@@ -557,7 +599,7 @@ func (s *session) drainBinaryInlineFrames(in, dst []byte) ([]byte, int) {
 		lastSeq  int8
 	)
 	pos := 0
-	for len(in)-pos >= binExecReq1Len {
+	for frames := 0; frames < maxFrames && len(in)-pos >= binExecReq1Len; frames++ {
 		frame := in[pos:]
 		if frame[0] != binOpExecInt64 {
 			break
@@ -612,9 +654,7 @@ func (s *session) drainBinaryInlineFrames(in, dst []byte) ([]byte, int) {
 			dst = dst[:baseLen]
 			break
 		}
-		written[baseLen] = binStatusOK
-		binary.BigEndian.PutUint32(written[baseLen+1:baseLen+5], uint32(rows))
-		binary.BigEndian.PutUint32(written[baseLen+5:baseLen+9], uint32(len(written)-baseLen-binReplyHdrLen))
+		putBinaryReplyHdr(written, baseLen, uint32(rows))
 		dst = written
 		pos += step
 	}
@@ -625,59 +665,8 @@ func (s *session) drainBinaryInlineFrames(in, dst []byte) ([]byte, int) {
 // SELECT directly on the reactor goroutine into dst with zero allocations and
 // zero bufio overhead.
 func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int, ok bool) {
-	if len(in) < binExecReq1Len || in[0] != binOpExecInt64 {
-		return dst, 0, false
-	}
-	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle || s.notifyPending.Load() {
-		return dst, 0, false
-	}
-	flags := in[1]
-	nParams := int(binary.BigEndian.Uint16(in[2:4]))
-	stmtID := binary.BigEndian.Uint32(in[4:8])
-	if nParams > 2 || int(stmtID) >= len(s.binaryStmts) {
-		return dst, 0, false
-	}
-	consumed = binExecReq1Len
-	var params [2]int64
-	params[0] = int64(binary.BigEndian.Uint64(in[8:16]))
-	if nParams == 2 {
-		if len(in) < binExecReq2Len {
-			return dst, 0, false
-		}
-		consumed = binExecReq2Len
-		params[1] = int64(binary.BigEndian.Uint64(in[16:24]))
-	}
-	stmt := s.binaryStmts[stmtID]
-	if stmt == nil || stmt.directWriter == nil || len(stmt.directColOIDs) == 0 {
-		return dst, 0, false
-	}
-	if stmt.directSeqParamCount >= 0 && int(stmt.directSeqParamCount) != nParams {
-		return dst, 0, false
-	}
-	fmts := binaryFormatSlice[:]
-	if flags&binFlagBinaryResult == 0 {
-		fmts = textFormatSlice[:]
-	}
-	baseLen := len(dst)
-	if cap(dst)-baseLen < binReplyHdrLen+64 {
-		return dst, 0, false
-	}
-	written, rows, handled, werr := stmt.directWriter.WriteDirectPGv3Int64(
-		s.operationContext(),
-		dst[:baseLen+binReplyHdrLen],
-		stmt.directColOIDs,
-		fmts,
-		params,
-		nParams,
-		inlineRejectFlush,
-	)
-	if !handled || werr != nil {
-		return dst[:baseLen], 0, false
-	}
-	written[baseLen] = binStatusOK
-	binary.BigEndian.PutUint32(written[baseLen+1:baseLen+5], uint32(rows))
-	binary.BigEndian.PutUint32(written[baseLen+5:baseLen+9], uint32(len(written)-baseLen-binReplyHdrLen))
-	return written, consumed, true
+	out, consumed = s.execBinaryInlineFrames(in, dst, 1)
+	return out, consumed, consumed > 0
 }
 
 // tryBinaryDMLInline executes one or more back-to-back VDB1 DML frames
@@ -716,26 +705,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 		if !stmt.writesInOrder(nParams) || stmt.runtime.Kind() == sqlast.KindInsert {
 			return 0, false, true
 		}
-		paramsBuf := &s.fusedFlusher.dmlParams
-		paramsBuf[0] = firstParams
-		k := 1
-		off := reqLen
-		for k < pipeDMLMaxBatch && off+reqLen <= len(data) {
-			f := data[off : off+reqLen]
-			if f[0] != binOpExecInt64 || f[1] != flags ||
-				int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
-				binary.BigEndian.Uint32(f[4:8]) != stmtID {
-				break
-			}
-			var opParams [2]int64
-			opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
-			if nParams == 2 {
-				opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
-			}
-			paramsBuf[k] = opParams
-			k++
-			off += reqLen
-		}
+		k, off := scanBinaryInt64DMLBatch(data, flags, nParams, stmtID, firstParams, &s.fusedFlusher.dmlParams, reqLen)
 		if !s.runWrites(stmt, k) {
 			return 0, false, true
 		}
@@ -754,15 +724,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 		if !stmt.writesInOrder(nParams) {
 			return 0, false, true
 		}
-		k := 1
-		for k < pipeDMLMaxBatch && off < len(data) {
-			sid, np, c, v := decodeBinaryTypedInsertFrame(data[off:], &insRows[k])
-			if !v || sid != stmtID || np != nParams {
-				break
-			}
-			k++
-			off += c
-		}
+		k, off := scanBinaryTypedInsertBatch(data, stmtID, nParams, insRows, off)
 		if !s.runWrites(stmt, k) {
 			return 0, false, true
 		}
@@ -885,6 +847,16 @@ func (c *BinaryClient) ExecInt64(stmtID uint32, param int64, dst []byte) (uint32
 	return c.readOneReply(dst)
 }
 
+func growDst(dst []byte, need int) ([]byte, int) {
+	start := len(dst)
+	if cap(dst)-start < need {
+		grown := make([]byte, start, start+need)
+		copy(grown, dst)
+		dst = grown
+	}
+	return dst[:start+need], start
+}
+
 func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
 	if peek, err := c.br.Peek(binReplyHdrLen); err == nil {
 		if avail := c.br.Buffered(); avail > len(peek) {
@@ -897,13 +869,8 @@ func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
 		rows := binary.BigEndian.Uint32(peek[1:5])
 		plen := int(binary.BigEndian.Uint32(peek[5:9]))
 		if len(peek) >= binReplyHdrLen+plen {
-			start := len(dst)
-			if cap(dst)-start < plen {
-				grown := make([]byte, start, start+plen)
-				copy(grown, dst)
-				dst = grown
-			}
-			dst = dst[:start+plen]
+			var start int
+			dst, start = growDst(dst, plen)
 			if plen > 0 {
 				copy(dst[start:], peek[binReplyHdrLen:binReplyHdrLen+plen])
 			}
@@ -919,13 +886,8 @@ func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
 	}
 	rows := binary.BigEndian.Uint32(c.hdrBuf[1:5])
 	plen := int(binary.BigEndian.Uint32(c.hdrBuf[5:9]))
-	start := len(dst)
-	if cap(dst)-start < plen {
-		grown := make([]byte, start, start+plen)
-		copy(grown, dst)
-		dst = grown
-	}
-	dst = dst[:start+plen]
+	var start int
+	dst, start = growDst(dst, plen)
 	if plen > 0 {
 		if _, err := io.ReadFull(c.br, dst[start:]); err != nil {
 			return 0, dst[:start], err
@@ -985,13 +947,8 @@ func (c *BinaryClient) ExecInt64Pipeline(stmtID uint32, ids []int64, dst []byte)
 			if len(hdr) < step {
 				break
 			}
-			start := len(dst)
-			if cap(dst)-start < plen {
-				grown := make([]byte, start, start+plen)
-				copy(grown, dst)
-				dst = grown
-			}
-			dst = dst[:start+plen]
+			var start int
+			dst, start = growDst(dst, plen)
 			if plen > 0 {
 				copy(dst[start:], hdr[binReplyHdrLen:step])
 			}
@@ -1116,13 +1073,8 @@ func (s *session) handleBinaryTypedInsert() bool {
 				return false
 			}
 			tlen := int(binary.BigEndian.Uint16(lb[:]))
-			start := len(argBuf)
-			if cap(argBuf)-start < tlen {
-				grown := make([]byte, start, max(cap(argBuf)*2, start+tlen))
-				copy(grown, argBuf)
-				argBuf = grown
-			}
-			argBuf = argBuf[:start+tlen]
+			var start int
+			argBuf, start = growDst(argBuf, tlen)
 			if tlen > 0 {
 				if _, err := io.ReadFull(s.r.br, argBuf[start:]); err != nil {
 					return false
@@ -1145,16 +1097,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 	discardBytes := 0
 	if avail := s.r.br.Buffered(); avail >= 8 {
 		if peek, err := s.r.br.Peek(avail); err == nil {
-			off := 0
-			for k < pipeDMLMaxBatch && off < len(peek) {
-				sid, np, consumed, valid := decodeBinaryTypedInsertFrame(peek[off:], &insRows[k])
-				if !valid || sid != stmtID || np != nParams {
-					break
-				}
-				k++
-				off += consumed
-			}
-			discardBytes = off
+			k, discardBytes = scanBinaryTypedInsertBatch(peek, stmtID, nParams, insRows, 0)
 		}
 	}
 	handled := s.runWrites(stmt, k)

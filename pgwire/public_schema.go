@@ -24,69 +24,27 @@ const (
 )
 
 func classifyPublicWord(word string) publicWordClass {
-	switch len(word) {
-	case 2:
-		if eqFoldASCIIUpper(word, "IF") {
-			return publicWordGuard
-		}
-		if eqFoldASCIIUpper(word, "ON") {
-			return publicWordOn
-		}
-	case 3:
-		if eqFoldASCIIUpper(word, "NOT") {
-			return publicWordGuard
-		}
-	case 4:
-		if eqFoldASCIIUpper(word, "FROM") || eqFoldASCIIUpper(word, "JOIN") || eqFoldASCIIUpper(word, "INTO") {
-			return publicWordTableIntro
-		}
-		if eqFoldASCIIUpper(word, "DROP") {
-			return publicWordDDL
-		}
-		if eqFoldASCIIUpper(word, "ONLY") {
-			return publicWordGuard
-		}
-	case 5:
-		if eqFoldASCIIUpper(word, "ALTER") {
-			return publicWordDDL
-		}
-		if eqFoldASCIIUpper(word, "TABLE") {
-			return publicWordDDLTableIntro
-		}
-		if eqFoldASCIIUpper(word, "INDEX") {
-			return publicWordIndex
-		}
-		if eqFoldASCIIUpper(word, "USING") {
-			return publicWordTableIntro
-		}
-	case 6:
-		if eqFoldASCIIUpper(word, "PUBLIC") {
-			return publicWordPublic
-		}
-		if eqFoldASCIIUpper(word, "CREATE") {
-			return publicWordDDL
-		}
-		if eqFoldASCIIUpper(word, "UPDATE") {
-			return publicWordTableIntro
-		}
-		if eqFoldASCIIUpper(word, "EXISTS") {
-			return publicWordGuard
-		}
-	case 8:
-		if eqFoldASCIIUpper(word, "TRUNCATE") {
-			return publicWordTruncate
-		}
-		if eqFoldASCIIUpper(word, "SEQUENCE") {
-			return publicWordDDLTableIntro
-		}
-	case 10:
-		if eqFoldASCIIUpper(word, "REFERENCES") {
-			return publicWordDDLTableIntro
-		}
-	case 12:
-		if eqFoldASCIIUpper(word, "CONCURRENTLY") {
-			return publicWordGuard
-		}
+	var buf [16]byte
+	if len(word) > len(buf) {
+		return publicWordOther
+	}
+	switch string(appendASCIIUpper(buf[:0], word)) {
+	case "IF", "NOT", "ONLY", "EXISTS", "CONCURRENTLY":
+		return publicWordGuard
+	case "ON":
+		return publicWordOn
+	case "FROM", "JOIN", "INTO", "USING", "UPDATE":
+		return publicWordTableIntro
+	case "DROP", "ALTER", "CREATE":
+		return publicWordDDL
+	case "TABLE", "SEQUENCE", "REFERENCES":
+		return publicWordDDLTableIntro
+	case "INDEX":
+		return publicWordIndex
+	case "PUBLIC":
+		return publicWordPublic
+	case "TRUNCATE":
+		return publicWordTruncate
 	}
 	return publicWordOther
 }
@@ -145,25 +103,7 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 				continue
 			}
 		}
-		if quoted {
-			if expectTable && word == "public" {
-				end := s.pos
-				if s.symbol('.') {
-					if lowered == nil {
-						lowered = []byte(text)
-					}
-					for i := start; i < end; i++ {
-						lowered[i] = ' '
-					}
-					lowered[s.pos-1] = ' '
-				}
-			}
-			firstWord = false
-			expectTable = false
-			continue
-		}
-		cls := classifyPublicWord(word)
-		if expectTable && cls == publicWordPublic {
+		blankPublic := func() {
 			end := s.pos
 			if s.symbol('.') {
 				if lowered == nil {
@@ -174,6 +114,18 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 				}
 				lowered[s.pos-1] = ' '
 			}
+		}
+		if quoted {
+			if expectTable && word == "public" {
+				blankPublic()
+			}
+			firstWord = false
+			expectTable = false
+			continue
+		}
+		cls := classifyPublicWord(word)
+		if expectTable && cls == publicWordPublic {
+			blankPublic()
 		}
 		if firstWord {
 			ddl = cls == publicWordDDL || cls == publicWordTruncate

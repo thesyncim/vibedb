@@ -357,132 +357,110 @@ func (w *writer) fixedRow(cols []column, values []string, valid []uint64, off in
 		return newError(sqlstateProgramLimitExceeded,
 			"a fixed result row has too many columns for the PostgreSQL protocol boundary")
 	}
-	size := 2 + 4*len(values)
-	for i, val := range values {
-		if valid != nil && valid[(off+i)>>6]&(uint64(1)<<((off+i)&63)) == 0 {
-			continue
-		}
-		n := len(val)
-		if formatFor(formats, i) == formatBinary {
-			switch cols[i].typ.oid {
-			case 1009: // fixed text[] values for current_schemas(false|true)
-				switch val {
-				case "{public}":
-					n = 30 // 20-byte header + 4-byte len + 6-byte "public"
-				case "{pg_catalog,public}":
-					n = 44 // 20-byte header + (4+10) + (4+6)
-				default:
-					return newError(sqlstateInternalError, "invalid fixed search path")
-				}
-			case oidInt4:
-				n = 4
-				if _, err := strconv.ParseInt(val, 10, 32); err != nil {
-					return newError(sqlstateInternalError,
-						"a fixed column declared int4 does not contain an int32")
-				}
-			case oidInt8:
-				n = 8
-				if _, err := strconv.ParseInt(val, 10, 64); err != nil {
-					return newError(sqlstateInternalError,
-						"a fixed column declared int8 does not contain an int64")
-				}
-			case oidNumeric:
-				spec, err := parsePGNumericSpec(val)
-				if err != nil {
-					return newError(sqlstateInternalError,
-						"a fixed column declared numeric does not contain a number")
-				}
-				n = 8
-				if !spec.isNaN && !spec.isZero {
-					n = spec.wireLen
-				}
-			case oidFloat8:
-				n = 8
-				if _, err := strconv.ParseFloat(val, 64); err != nil {
-					return newError(sqlstateInternalError,
-						"a fixed column declared float8 does not contain a float64")
-				}
-			case oidBool:
-				n = 1
-				if val != "t" && val != "f" {
-					return newError(sqlstateInternalError,
-						"a fixed column declared bool does not contain t or f")
-				}
-			}
-		}
-		if n > maxDataRowBytes-size {
-			return newError(sqlstateProgramLimitExceeded,
-				"a fixed result row exceeds the PostgreSQL message bound")
-		}
-		size += n
+	if w.err != nil {
+		return nil
 	}
-	w.begin(msgDataRow)
+	if w.out == nil {
+		w.allocOut()
+	}
+	start := len(w.out)
+	w.out = append(w.out, msgDataRow, 0, 0, 0, 0)
 	w.int16(len(values))
+	size := 2 + 4*len(values)
+	fail := func(err error) error {
+		w.out = w.out[:start]
+		return err
+	}
 	for i, val := range values {
 		if valid != nil && valid[(off+i)>>6]&(uint64(1)<<((off+i)&63)) == 0 {
 			w.int32(-1)
 			continue
 		}
+		fieldStart := len(w.out)
+		n := len(val)
 		if formatFor(formats, i) == formatBinary {
 			switch cols[i].typ.oid {
-			case 1009:
-				if val == "{pg_catalog,public}" {
-					w.int32(44)
-					w.int32(1) // dimensions
-					w.int32(0) // no nulls
-					w.int32(oidText)
-					w.int32(2) // dimension length
-					w.int32(1) // lower bound
-					w.int32(10)
-					w.rawString("pg_catalog")
-					w.int32(6)
-					w.rawString("public")
-					continue
+			case 1009: // fixed text[] values for current_schemas(false|true)
+				var elems []string
+				switch val {
+				case "{public}":
+					elems = []string{"public"}
+				case "{pg_catalog,public}":
+					elems = []string{"pg_catalog", "public"}
+				default:
+					return fail(newError(sqlstateInternalError, "invalid fixed search path"))
 				}
-				w.int32(30)
-				w.int32(1) // dimensions
-				w.int32(0) // no nulls
+				w.int32(0)
+				w.int32(1)
+				w.int32(0)
 				w.int32(oidText)
-				w.int32(1) // dimension length
-				w.int32(1) // lower bound
-				w.int32(6)
-				w.rawString("public")
-				continue
+				w.int32(int32(len(elems)))
+				w.int32(1)
+				for _, e := range elems {
+					w.int32(int32(len(e)))
+					w.rawString(e)
+				}
+				n = len(w.out) - fieldStart - 4
+				binary.BigEndian.PutUint32(w.out[fieldStart:], uint32(n))
 			case oidInt4:
-				n, _ := strconv.ParseInt(val, 10, 32)
+				v, err := strconv.ParseInt(val, 10, 32)
+				if err != nil {
+					return fail(newError(sqlstateInternalError, "a fixed column declared int4 does not contain an int32"))
+				}
+				n = 4
 				w.int32(4)
-				w.out = binary.BigEndian.AppendUint32(w.out, uint32(n))
-				continue
+				w.out = binary.BigEndian.AppendUint32(w.out, uint32(v))
 			case oidInt8:
-				n, _ := strconv.ParseInt(val, 10, 64)
+				v, err := strconv.ParseInt(val, 10, 64)
+				if err != nil {
+					return fail(newError(sqlstateInternalError, "a fixed column declared int8 does not contain an int64"))
+				}
+				n = 8
 				w.int32(8)
-				w.out = appendUint64(w.out, uint64(n))
-				continue
+				w.out = appendUint64(w.out, uint64(v))
 			case oidNumeric:
-				spec, _ := parsePGNumericSpec(val)
-				lenPos := len(w.out)
+				spec, err := parsePGNumericSpec(val)
+				if err != nil {
+					return fail(newError(sqlstateInternalError, "a fixed column declared numeric does not contain a number"))
+				}
 				w.int32(0)
 				w.out = appendPGNumericBinarySpec(w.out, spec)
-				binary.BigEndian.PutUint32(w.out[lenPos:], uint32(len(w.out)-lenPos-4))
-				continue
+				n = len(w.out) - fieldStart - 4
+				binary.BigEndian.PutUint32(w.out[fieldStart:], uint32(n))
 			case oidFloat8:
-				f, _ := strconv.ParseFloat(val, 64)
+				f, err := strconv.ParseFloat(val, 64)
+				if err != nil {
+					return fail(newError(sqlstateInternalError, "a fixed column declared float8 does not contain a float64"))
+				}
+				n = 8
 				w.int32(8)
 				w.out = appendUint64(w.out, math.Float64bits(f))
-				continue
 			case oidBool:
+				if val != "t" && val != "f" {
+					return fail(newError(sqlstateInternalError, "a fixed column declared bool does not contain t or f"))
+				}
+				n = 1
 				w.int32(1)
 				if val == "t" {
 					w.out = append(w.out, 1)
 				} else {
 					w.out = append(w.out, 0)
 				}
-				continue
+			default:
+				w.int32(int32(n))
+				w.rawString(val)
 			}
+		} else {
+			w.int32(int32(n))
+			w.rawString(val)
 		}
-		w.int32(int32(len(val)))
-		w.rawString(val)
+		if n > maxDataRowBytes-size {
+			return fail(newError(sqlstateProgramLimitExceeded,
+				"a fixed result row exceeds the PostgreSQL message bound"))
+		}
+		size += n
 	}
+	w.msgStart = start
 	w.end()
 	return nil
 }

@@ -623,12 +623,9 @@ func (s *session) invalidateRuntimePortals(current *portal) {
 	}
 }
 
-// closeRuntimePortals applies PostgreSQL's non-holdable portal lifetime at a
-// transaction boundary. Prepared statements survive; every bound runtime
-// portal and its copied arguments, result formats, snapshot, and cursor do not.
-func (s *session) closeRuntimePortals() {
+func (s *session) dropPortals(match func(*portal) bool) bool {
 	changed := false
-	if p := s.portals.unnamed; p != nil && p.stmt != nil && p.stmt.runtime != nil {
+	if p := s.portals.unnamed; p != nil && match(p) {
 		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
@@ -636,7 +633,7 @@ func (s *session) closeRuntimePortals() {
 	}
 	if s.portals.namedLen() != 0 {
 		for name, candidate := range s.portals.eachNamed {
-			if candidate.stmt == nil || candidate.stmt.runtime == nil {
+			if !match(candidate) {
 				continue
 			}
 			s.portals.deleteNamed(name)
@@ -645,7 +642,14 @@ func (s *session) closeRuntimePortals() {
 			changed = true
 		}
 	}
-	if changed {
+	return changed
+}
+
+// closeRuntimePortals applies PostgreSQL's non-holdable portal lifetime at a
+// transaction boundary. Prepared statements survive; every bound runtime
+// portal and its copied arguments, result formats, snapshot, and cursor do not.
+func (s *session) closeRuntimePortals() {
+	if s.dropPortals(func(p *portal) bool { return p.stmt != nil && p.stmt.runtime != nil }) {
 		_ = s.syncConnMem()
 	}
 }
@@ -671,21 +675,7 @@ func (s *session) releaseStatements() {
 }
 
 func (s *session) deallocateAllStatements(running *prepared) {
-	if p := s.portals.unnamed; p != nil && p.stmt != running {
-		s.portals.unnamed = nil
-		s.portalBytes -= p.retainedBytes
-		s.recyclePortal(p)
-	}
-	if s.portals.namedLen() != 0 {
-		for name, p := range s.portals.eachNamed {
-			if p.stmt == running {
-				continue
-			}
-			s.portals.deleteNamed(name)
-			s.portalBytes -= p.retainedBytes
-			s.recyclePortal(p)
-		}
-	}
+	s.dropPortals(func(p *portal) bool { return p.stmt != running })
 	s.releaseStatements()
 	s.dropParked()
 	s.statementBytes = 0

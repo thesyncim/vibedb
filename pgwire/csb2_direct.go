@@ -371,67 +371,6 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				dst = dst[:at+12]
 				binary.BigEndian.PutUint32(dst[at:at+4], 8)
 				binary.BigEndian.PutUint64(dst[at+4:at+12], st.ints[row])
-			case csb2EmitInt4Bin:
-				v := int64(st.ints[row])
-				if v != int64(int32(v)) {
-					return dst, cellTypeMismatch()
-				}
-				at := len(dst)
-				dst = dst[:at+8]
-				binary.BigEndian.PutUint64(dst[at:at+8], (uint64(4)<<32)|uint64(uint32(v)))
-			case csb2EmitInt2Bin:
-				v := int64(st.ints[row])
-				if v != int64(int16(v)) {
-					return dst, cellTypeMismatch()
-				}
-				at := len(dst)
-				dst = dst[:at+6]
-				binary.BigEndian.PutUint32(dst[at:at+4], 2)
-				binary.BigEndian.PutUint16(dst[at+4:at+6], uint16(v))
-			case csb2EmitFloat8Bin:
-				at := len(dst)
-				dst = dst[:at+12]
-				binary.BigEndian.PutUint32(dst[at:at+4], 8)
-				binary.BigEndian.PutUint64(dst[at+4:at+12], math.Float64bits(st.floats[row]))
-			case csb2EmitFloat8Text:
-				dst = appendCSB2Float8TextBounded(dst, st.floats[row])
-			case csb2EmitDecimalFORBin:
-				v := st.decVals[row]
-				neg := v < 0
-				u := uint64(v)
-				if neg {
-					u = -u
-				}
-				dst = appendNumericField(dst, neg, u, int(st.decScale))
-			case csb2EmitDecimalFORText:
-				dst = appendCSB2DecimalFORTextBounded(dst, st.decVals[row], st.decScale)
-			case csb2EmitUUIDBin:
-				off := row * 16
-				at := len(dst)
-				dst = dst[:at+20]
-				s := st.uuidData[off : off+16]
-				binary.BigEndian.PutUint32(dst[at:at+4], 16)
-				binary.LittleEndian.PutUint64(dst[at+4:at+12], binary.LittleEndian.Uint64(s[0:8]))
-				binary.LittleEndian.PutUint64(dst[at+12:at+20], binary.LittleEndian.Uint64(s[8:16]))
-			case csb2EmitUUIDText:
-				dst = appendCSB2UUIDTextBounded(dst, st, row)
-			case csb2EmitIPv4Text:
-				dst = appendIPv4Field(dst, [4]byte(st.ipData[row*4:row*4+4]), false, false)
-			case csb2EmitTimestampUTCBin:
-				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
-				unixMicros := st.tsBase + int64(delta)*st.tsScale
-				at := len(dst)
-				dst = dst[:at+12]
-				binary.BigEndian.PutUint32(dst[at:], 8)
-				binary.BigEndian.PutUint64(dst[at+4:], uint64(unixMicros-csb2PGEpochUnixMicros))
-			case csb2EmitTimestampUTCText:
-				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
-				unixMicros := st.tsBase + int64(delta)*st.tsScale
-				dst = st.timestamp.appendField(dst, unixMicros, false)
-			case csb2EmitTimestampTZUTCText:
-				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
-				unixMicros := st.tsBase + int64(delta)*st.tsScale
-				dst = st.timestamp.appendField(dst, unixMicros, true)
 			case csb2EmitDictFramed:
 				id := int(st.dictIDs[row])
 				if id < 0 || id >= st.dictCount {
@@ -828,16 +767,21 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 	return -1, nil
 }
 
-func parseCSW1UUIDRaw(inner []byte, rows int) (mode uint8, caseBits, raw []byte, ok bool) {
-	if len(inner) < csb2StructHdrBytes+1 ||
+func csw1StructBody(inner []byte, kind storeio.StructuralKind, rows, minBody int) ([]byte, bool) {
+	if len(inner) < csb2StructHdrBytes+minBody ||
 		inner[0] != 'V' || inner[1] != 'S' || inner[2] != 1 ||
-		storeio.StructuralKind(inner[3]) != storeio.StructuralUUID {
+		storeio.StructuralKind(inner[3]) != kind ||
+		int(binary.LittleEndian.Uint32(inner[4:8])) != rows {
+		return nil, false
+	}
+	return inner[csb2StructHdrBytes:], true
+}
+
+func parseCSW1UUIDRaw(inner []byte, rows int) (mode uint8, caseBits, raw []byte, ok bool) {
+	body, valid := csw1StructBody(inner, storeio.StructuralUUID, rows, 1)
+	if !valid {
 		return 0, nil, nil, false
 	}
-	if int(binary.LittleEndian.Uint32(inner[4:8])) != rows {
-		return 0, nil, nil, false
-	}
-	body := inner[csb2StructHdrBytes:]
 	mode = body[0]
 	body = body[1:]
 	if mode > 2 {
@@ -858,35 +802,18 @@ func parseCSW1UUIDRaw(inner []byte, rows int) (mode uint8, caseBits, raw []byte,
 }
 
 func parseCSW1IPv4Raw(inner []byte, rows int) ([]byte, bool) {
-	if len(inner) < csb2StructHdrBytes+1 ||
-		inner[0] != 'V' || inner[1] != 'S' || inner[2] != 1 ||
-		storeio.StructuralKind(inner[3]) != storeio.StructuralIP {
+	body, valid := csw1StructBody(inner, storeio.StructuralIP, rows, 1)
+	if !valid || body[0] != 4 || len(body)-1 != rows*4 {
 		return nil, false
 	}
-	if int(binary.LittleEndian.Uint32(inner[4:8])) != rows {
-		return nil, false
-	}
-	body := inner[csb2StructHdrBytes:]
-	if body[0] != 4 {
-		return nil, false
-	}
-	data := body[1:]
-	if len(data) != rows*4 {
-		return nil, false
-	}
-	return data, true
+	return body[1:], true
 }
 
 func parseCSW1TimestampUTC(inner []byte, rows int) (base, scale int64, width uint8, tsData []byte, ok bool) {
-	if len(inner) < csb2StructHdrBytes+4 ||
-		inner[0] != 'V' || inner[1] != 'S' || inner[2] != 1 ||
-		storeio.StructuralKind(inner[3]) != storeio.StructuralTimestamp {
+	body, valid := csw1StructBody(inner, storeio.StructuralTimestamp, rows, 4)
+	if !valid {
 		return 0, 0, 0, nil, false
 	}
-	if int(binary.LittleEndian.Uint32(inner[4:8])) != rows {
-		return 0, 0, 0, nil, false
-	}
-	body := inner[csb2StructHdrBytes:]
 	sep, frac, sufLen, w := body[0], body[1], int(body[2]), body[3]
 	if (sep != 'T' && sep != ' ') || frac > 6 || w > 64 {
 		return 0, 0, 0, nil, false

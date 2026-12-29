@@ -123,8 +123,38 @@ func validatePGOID(raw string) (val uint32, code string) {
 }
 
 func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool) {
-	norm := strings.ToLower(strings.TrimSpace(typ))
-	norm = strings.TrimPrefix(norm, "pg_catalog.")
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(typ)), "pg_catalog.")
+	checkInt := func(bits int, name string) (string, string, bool, bool) {
+		_, err := pginput.Integer(val, bits, nil)
+		if err == nil {
+			return "", "", false, true
+		}
+		if errors.Is(err, pginput.ErrIntegerRange) {
+			return name + " out of range", "22003", true, true
+		}
+		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
+	}
+	checkFloat := func(bits int, name string) (string, string, bool, bool) {
+		if ok, err := pginput.Float(val, bits, nil); err == nil && ok {
+			return "", "", false, true
+		} else if err == nil {
+			if _, ferr := strconv.ParseFloat(strings.TrimSpace(val), bits); errors.Is(ferr, strconv.ErrRange) {
+				return fmt.Sprintf("value %q is out of range for type %s", val, name), "22003", true, true
+			}
+		}
+		return fmt.Sprintf("invalid input syntax for type %s: %q", name, val), "22P02", true, true
+	}
+	checkWidth := func(label string) (string, string, bool, bool) {
+		open := strings.IndexByte(norm, '(')
+		n, err := strconv.Atoi(norm[open+1 : len(norm)-1])
+		if err != nil || n <= 0 {
+			return "", "", false, false
+		}
+		if utf8.RuneCountInString(val) <= n || strings.TrimRight(val, " ") == val[:min(len(val), n)] {
+			return "", "", false, true
+		}
+		return fmt.Sprintf("value too long for type %s(%d)", label, n), "22001", true, true
+	}
 	switch norm {
 	case "bool", "boolean":
 		if _, ok := pginput.Boolean(val); ok {
@@ -132,32 +162,11 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 		}
 		return fmt.Sprintf("invalid input syntax for type boolean: %q", val), "22P02", true, true
 	case "int2", "smallint":
-		_, err := pginput.Integer(val, 16, nil)
-		if err == nil {
-			return "", "", false, true
-		}
-		if errors.Is(err, pginput.ErrIntegerRange) {
-			return "smallint out of range", "22003", true, true
-		}
-		return fmt.Sprintf("invalid input syntax for type smallint: %q", val), "22P02", true, true
+		return checkInt(16, "smallint")
 	case "int4", "int", "integer":
-		_, err := pginput.Integer(val, 32, nil)
-		if err == nil {
-			return "", "", false, true
-		}
-		if errors.Is(err, pginput.ErrIntegerRange) {
-			return "integer out of range", "22003", true, true
-		}
-		return fmt.Sprintf("invalid input syntax for type integer: %q", val), "22P02", true, true
+		return checkInt(32, "integer")
 	case "int8", "bigint":
-		_, err := pginput.Integer(val, 64, nil)
-		if err == nil {
-			return "", "", false, true
-		}
-		if errors.Is(err, pginput.ErrIntegerRange) {
-			return "bigint out of range", "22003", true, true
-		}
-		return fmt.Sprintf("invalid input syntax for type bigint: %q", val), "22P02", true, true
+		return checkInt(64, "bigint")
 	case "oid":
 		if _, errCode := validatePGOID(val); errCode == "" {
 			return "", "", false, true
@@ -170,8 +179,6 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 			if _, errCode := validatePGOID(tok); errCode == "22003" {
 				return fmt.Sprintf("value %q is out of range for type oid", tok), "22003", true, true
 			} else if errCode != "" {
-				// PostgreSQL's uint32in advances past leading digits before reporting
-				// the offending suffix inside oidvector (e.g. "01XYZ" -> "XYZ").
 				trimmed := strings.TrimLeft(tok, "0123456789")
 				if trimmed == "" {
 					trimmed = tok
@@ -187,44 +194,15 @@ func pgInputErrorInfo(val, typ string) (msg, code string, hasErr, supported bool
 		}
 		return fmt.Sprintf("invalid input syntax for type uuid: %q", val), "22P02", true, true
 	case "float4", "real":
-		if ok, err := pginput.Float(val, 32, nil); err == nil && ok {
-			return "", "", false, true
-		} else if err == nil {
-			if _, ferr := strconv.ParseFloat(strings.TrimSpace(val), 32); errors.Is(ferr, strconv.ErrRange) {
-				return fmt.Sprintf("value %q is out of range for type real", val), "22003", true, true
-			}
-		}
-		return fmt.Sprintf("invalid input syntax for type real: %q", val), "22P02", true, true
+		return checkFloat(32, "real")
 	case "float8", "double precision":
-		if ok, err := pginput.Float(val, 64, nil); err == nil && ok {
-			return "", "", false, true
-		} else if err == nil {
-			if _, ferr := strconv.ParseFloat(strings.TrimSpace(val), 64); errors.Is(ferr, strconv.ErrRange) {
-				return fmt.Sprintf("value %q is out of range for type double precision", val), "22003", true, true
-			}
-		}
-		return fmt.Sprintf("invalid input syntax for type double precision: %q", val), "22P02", true, true
+		return checkFloat(64, "double precision")
 	}
 	if strings.HasPrefix(norm, "varchar(") && strings.HasSuffix(norm, ")") {
-		n, err := strconv.Atoi(norm[8 : len(norm)-1])
-		if err != nil || n <= 0 {
-			return "", "", false, false
-		}
-		if utf8.RuneCountInString(val) <= n || strings.TrimRight(val, " ") == val[:min(len(val), n)] {
-			return "", "", false, true
-		}
-		return fmt.Sprintf("value too long for type character varying(%d)", n), "22001", true, true
+		return checkWidth("character varying")
 	}
 	if (strings.HasPrefix(norm, "char(") || strings.HasPrefix(norm, "bpchar(") || strings.HasPrefix(norm, "character(")) && strings.HasSuffix(norm, ")") {
-		open := strings.IndexByte(norm, '(')
-		n, err := strconv.Atoi(norm[open+1 : len(norm)-1])
-		if err != nil || n <= 0 {
-			return "", "", false, false
-		}
-		if utf8.RuneCountInString(val) <= n || strings.TrimRight(val, " ") == val[:min(len(val), n)] {
-			return "", "", false, true
-		}
-		return fmt.Sprintf("value too long for type character(%d)", n), "22001", true, true
+		return checkWidth("character")
 	}
 	return "", "", false, false
 }

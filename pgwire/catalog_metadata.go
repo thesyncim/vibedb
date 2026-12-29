@@ -117,18 +117,24 @@ func (tm *catalogTableMeta) columnByName(name string) (catalogColumnMeta, bool) 
 	return tm.Columns[idx], true
 }
 
-func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
-	if i, ok := tm.findColumn(cm.Name); ok {
-		tm.Columns[i] = cm
-		return
+func upsertIndexed[T any](items *[]T, idx **bytemap.Table[uint32], item T, name func(*T) string) int {
+	key := name(&item)
+	if i, ok := findIndexed(*items, *idx, key, name); ok {
+		(*items)[i] = item
+		return i
 	}
-	i := uint32(len(tm.Columns))
-	tm.Columns = append(tm.Columns, cm)
-	if tm.colIdx != nil {
-		tm.colIdx.PutString(cm.Name, i)
+	i := len(*items)
+	*items = append(*items, item)
+	if *idx != nil {
+		(*idx).PutString(key, uint32(i))
 	} else {
-		ensureSliceIdx(tm.Columns, &tm.colIdx, (*catalogColumnMeta).name)
+		ensureSliceIdx(*items, idx, name)
 	}
+	return i
+}
+
+func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
+	upsertIndexed(&tm.Columns, &tm.colIdx, cm, (*catalogColumnMeta).name)
 }
 
 func (tm *catalogTableMeta) deleteColumn(name string) {
@@ -219,18 +225,7 @@ func (r *catalogMetadataRegistry) findTableLocked(name string) (int, bool) {
 }
 
 func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
-	if i, ok := r.findTableLocked(tm.Name); ok {
-		r.tables[i] = tm
-		return i
-	}
-	i := len(r.tables)
-	r.tables = append(r.tables, tm)
-	if r.tableIdx != nil {
-		r.tableIdx.PutString(tm.Name, uint32(i))
-	} else {
-		ensureSliceIdx(r.tables, &r.tableIdx, (*catalogTableMeta).name)
-	}
-	return i
+	return upsertIndexed(&r.tables, &r.tableIdx, tm, (*catalogTableMeta).name)
 }
 
 func (r *catalogMetadataRegistry) deleteTableAtLocked(i int) {
@@ -242,17 +237,7 @@ func (r *catalogMetadataRegistry) findSequenceLocked(name string) (int, bool) {
 }
 
 func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
-	if i, ok := r.findSequenceLocked(seq.Name); ok {
-		r.seqs[i] = seq
-		return
-	}
-	i := len(r.seqs)
-	r.seqs = append(r.seqs, seq)
-	if r.seqIdx != nil {
-		r.seqIdx.PutString(seq.Name, uint32(i))
-	} else {
-		ensureSliceIdx(r.seqs, &r.seqIdx, (*catalogSequenceMeta).name)
-	}
+	upsertIndexed(&r.seqs, &r.seqIdx, seq, (*catalogSequenceMeta).name)
 }
 
 func (r *catalogMetadataRegistry) deleteSequenceAtLocked(i int) {
@@ -659,37 +644,26 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 		cm.DefaultSQL = ""
 		tm.setColumn(cm)
 	case sqlast.AlterRenameColumn:
-		oldName := pathToColumnName(at.Column.Path)
-		newName := at.NewName
-		tm.renameColumn(oldName, newName)
-		for i, pk := range tm.PrimaryKey {
-			if pk == oldName {
-				tm.PrimaryKey[i] = newName
-			}
-		}
-		for i := range tm.Uniques {
-			for j, c := range tm.Uniques[i].Columns {
+		oldName, newName := pathToColumnName(at.Column.Path), at.NewName
+		replaceName := func(cols []string) {
+			for i, c := range cols {
 				if c == oldName {
-					tm.Uniques[i].Columns[j] = newName
+					cols[i] = newName
 				}
 			}
+		}
+		tm.renameColumn(oldName, newName)
+		replaceName(tm.PrimaryKey)
+		for i := range tm.Uniques {
+			replaceName(tm.Uniques[i].Columns)
 		}
 		for i := range tm.ForeignKeys {
-			for j, c := range tm.ForeignKeys[i].Columns {
-				if c == oldName {
-					tm.ForeignKeys[i].Columns[j] = newName
-				}
-			}
+			replaceName(tm.ForeignKeys[i].Columns)
 		}
 		for oi := range r.tables {
-			other := &r.tables[oi]
-			for i := range other.ForeignKeys {
-				if other.ForeignKeys[i].RefTable == at.Table {
-					for j, c := range other.ForeignKeys[i].RefColumns {
-						if c == oldName {
-							other.ForeignKeys[i].RefColumns[j] = newName
-						}
-					}
+			for i := range r.tables[oi].ForeignKeys {
+				if r.tables[oi].ForeignKeys[i].RefTable == at.Table {
+					replaceName(r.tables[oi].ForeignKeys[i].RefColumns)
 				}
 			}
 		}

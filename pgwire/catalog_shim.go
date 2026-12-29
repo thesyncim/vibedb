@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"cmp"
-	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -356,9 +355,7 @@ func (s *session) catalogShim(
 		return nil, false, nil
 	}
 	var views []sqldriver.ViewInfo
-	if lister, ok := s.sql.(interface {
-		Views(context.Context) ([]sqldriver.ViewInfo, error)
-	}); ok {
+	if lister, ok := s.sql.(rowDescViewLister); ok {
 		if v, vErr := lister.Views(s.operationContext()); vErr == nil {
 			views = v
 		}
@@ -443,9 +440,7 @@ func (a *catalogAnswer) listDatabases(_ string) *fixedResult {
 	cols := textCols("Name", "Owner", "Encoding", "Locale Provider", "Collate",
 		"Ctype", "Locale", "ICU Rules", "Access privileges")
 	b := newCatalogRowBuilder(len(cols), 1)
-	b.add(a.database)
-	b.add(a.user)
-	b.add("UTF8")
+	b.addAll(a.database, a.user, "UTF8")
 	for range 6 {
 		b.addNull()
 	}
@@ -455,8 +450,7 @@ func (a *catalogAnswer) listDatabases(_ string) *fixedResult {
 func (a *catalogAnswer) listSchemas(_ string) *fixedResult {
 	cols := textCols("Name", "Owner")
 	b := newCatalogRowBuilder(len(cols), 1)
-	b.add("public")
-	b.add(a.user)
+	b.addAll("public", a.user)
 	return catalogResult(cols, b.materialize())
 }
 
@@ -466,10 +460,7 @@ func (a *catalogAnswer) listRelations(_ string) *fixedResult {
 	cols := textCols("Schema", "Name", "Type", "Owner")
 	b := newCatalogRowBuilder(len(cols), len(a.tables))
 	for i := range a.tables {
-		b.add("public")
-		b.add(a.tables[i].Name)
-		b.add("table")
-		b.add(a.user)
+		b.addAll("public", a.tables[i].Name, "table", a.user)
 	}
 	return catalogResult(cols, b.materialize())
 }
@@ -478,10 +469,7 @@ func (a *catalogAnswer) listViews(_ string) *fixedResult {
 	cols := textCols("Schema", "Name", "Type", "Owner")
 	b := newCatalogRowBuilder(len(cols), len(a.views))
 	for i := range a.views {
-		b.add("public")
-		b.add(a.views[i].Name)
-		b.add("view")
-		b.add(a.user)
+		b.addAll("public", a.views[i].Name, "view", a.user)
 	}
 	return catalogResult(cols, b.materialize())
 }
@@ -497,16 +485,11 @@ func (*catalogAnswer) listFunctions(string) *fixedResult {
 
 func (a *catalogAnswer) listRoles(_ string) *fixedResult {
 	cols := []column{
-		{name: "rolname", typ: typeText},
-		{name: "rolsuper", typ: typeBool},
-		{name: "rolinherit", typ: typeBool},
-		{name: "rolcreaterole", typ: typeBool},
-		{name: "rolcreatedb", typ: typeBool},
-		{name: "rolcanlogin", typ: typeBool},
-		{name: "rolconnlimit", typ: typeInt8},
-		{name: "rolvaliduntil", typ: typeText},
-		{name: "rolreplication", typ: typeBool},
-		{name: "rolbypassrls", typ: typeBool},
+		{name: "rolname", typ: typeText}, {name: "rolsuper", typ: typeBool},
+		{name: "rolinherit", typ: typeBool}, {name: "rolcreaterole", typ: typeBool},
+		{name: "rolcreatedb", typ: typeBool}, {name: "rolcanlogin", typ: typeBool},
+		{name: "rolconnlimit", typ: typeInt8}, {name: "rolvaliduntil", typ: typeText},
+		{name: "rolreplication", typ: typeBool}, {name: "rolbypassrls", typ: typeBool},
 	}
 	if a == nil || len(a.roles) == 0 {
 		return catalogResult(cols, fixedRows{})
@@ -551,11 +534,7 @@ func (a *catalogAnswer) listIndexes(_ string) *fixedResult {
 	})
 	b := newCatalogRowBuilder(len(cols), len(entries))
 	for _, entry := range entries {
-		b.add("public")
-		b.add(entry.name)
-		b.add("index")
-		b.add(a.user)
-		b.add(entry.table)
+		b.addAll("public", entry.name, "index", a.user, entry.table)
 	}
 	return catalogResult(cols, b.materialize())
 }
@@ -579,27 +558,19 @@ func (a *catalogAnswer) resolveOID(name string) *fixedResult {
 	}
 	b := newCatalogRowBuilder(len(cols), 1)
 	b.addUint64(uint64(tableOID))
-	b.add("public")
-	b.add(t.Name)
+	b.addAll("public", t.Name)
 	return catalogResult(cols, b.materialize())
 }
 
 func (a *catalogAnswer) tableDetail(capture string) *fixedResult {
 	cols := []column{
-		{name: "relchecks", typ: typeInt8},
-		{name: "relkind", typ: typeText},
-		{name: "relhasindex", typ: typeBool},
-		{name: "relhasrules", typ: typeBool},
-		{name: "relhastriggers", typ: typeBool},
-		{name: "relrowsecurity", typ: typeBool},
-		{name: "relforcerowsecurity", typ: typeBool},
-		{name: "relhasoids", typ: typeBool},
-		{name: "relispartition", typ: typeBool},
-		{name: "reloptions", typ: typeText},
-		{name: "reltablespace", typ: typeInt8},
-		{name: "reloftype", typ: typeText},
-		{name: "relpersistence", typ: typeText},
-		{name: "relreplident", typ: typeText},
+		{name: "relchecks", typ: typeInt8}, {name: "relkind", typ: typeText},
+		{name: "relhasindex", typ: typeBool}, {name: "relhasrules", typ: typeBool},
+		{name: "relhastriggers", typ: typeBool}, {name: "relrowsecurity", typ: typeBool},
+		{name: "relforcerowsecurity", typ: typeBool}, {name: "relhasoids", typ: typeBool},
+		{name: "relispartition", typ: typeBool}, {name: "reloptions", typ: typeText},
+		{name: "reltablespace", typ: typeInt8}, {name: "reloftype", typ: typeText},
+		{name: "relpersistence", typ: typeText}, {name: "relreplident", typ: typeText},
 		{name: "amname", typ: typeText},
 	}
 	t := a.tableByOID(capture)
@@ -618,32 +589,16 @@ func (a *catalogAnswer) tableDetail(capture string) *fixedResult {
 		}
 	}
 	b := newCatalogRowBuilder(len(cols), 1)
-	b.add("0")
-	b.add(relkind)
-	b.add(relhasindex)
-	b.add("f")
-	b.add("f")
-	b.add("f")
-	b.add("f")
-	b.add("f")
-	b.add("f")
-	b.add("")
-	b.add("0")
-	b.add("")
-	b.add("p")
-	b.add("d")
+	b.addAll("0", relkind, relhasindex, "f", "f", "f", "f", "f", "f", "", "0", "", "p", "d")
 	b.addNull()
 	return catalogResult(cols, b.materialize())
 }
 
 func (a *catalogAnswer) tableColumns(capture string) *fixedResult {
 	cols := []column{
-		{name: "attname", typ: typeText},
-		{name: "format_type", typ: typeText},
-		{name: "default", typ: typeText},
-		{name: "attnotnull", typ: typeBool},
-		{name: "attcollation", typ: typeText},
-		{name: "attidentity", typ: typeText},
+		{name: "attname", typ: typeText}, {name: "format_type", typ: typeText},
+		{name: "default", typ: typeText}, {name: "attnotnull", typ: typeBool},
+		{name: "attcollation", typ: typeText}, {name: "attidentity", typ: typeText},
 		{name: "attgenerated", typ: typeText},
 	}
 	t := a.tableByOID(capture)
@@ -666,18 +621,12 @@ func (a *catalogAnswer) tableColumns(capture string) *fixedResult {
 
 func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 	cols := []column{
-		{name: "relname", typ: typeText},
-		{name: "indisprimary", typ: typeBool},
-		{name: "indisunique", typ: typeBool},
-		{name: "indisclustered", typ: typeBool},
-		{name: "indisvalid", typ: typeBool},
-		{name: "pg_get_indexdef", typ: typeText},
-		{name: "pg_get_constraintdef", typ: typeText},
-		{name: "contype", typ: typeText},
-		{name: "condeferrable", typ: typeBool},
-		{name: "condeferred", typ: typeBool},
-		{name: "indisreplident", typ: typeBool},
-		{name: "reltablespace", typ: typeInt8},
+		{name: "relname", typ: typeText}, {name: "indisprimary", typ: typeBool},
+		{name: "indisunique", typ: typeBool}, {name: "indisclustered", typ: typeBool},
+		{name: "indisvalid", typ: typeBool}, {name: "pg_get_indexdef", typ: typeText},
+		{name: "pg_get_constraintdef", typ: typeText}, {name: "contype", typ: typeText},
+		{name: "condeferrable", typ: typeBool}, {name: "condeferred", typ: typeBool},
+		{name: "indisreplident", typ: typeBool}, {name: "reltablespace", typ: typeInt8},
 		{name: "conperiod", typ: typeBool},
 	}
 	t := a.tableByOID(capture)
@@ -689,20 +638,10 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 	// "exact (id)" — the honest spelling of what these indexes are.
 	b := newCatalogRowBuilder(len(cols), 1+len(t.Indexes))
 	primaryColumn := pointerDisplayName(t.PrimaryKey)
-	b.add(t.Name + "_pkey")
-	b.add("t")
-	b.add("t")
-	b.add("f")
-	b.add("t")
-	b.add("CREATE UNIQUE INDEX " + t.Name + "_pkey ON public." + t.Name +
-		" USING exact (" + primaryColumn + ")")
-	b.add("PRIMARY KEY (" + primaryColumn + ")")
-	b.add("p")
-	b.add("f")
-	b.add("f")
-	b.add("f")
-	b.add("0")
-	b.add("f")
+	b.addAll(t.Name+"_pkey", "t", "t", "f", "t",
+		"CREATE UNIQUE INDEX "+t.Name+"_pkey ON public."+t.Name+" USING exact ("+primaryColumn+")",
+		"PRIMARY KEY ("+primaryColumn+")",
+		"p", "f", "f", "f", "0", "f")
 	sorted := slices.Clone(t.Indexes)
 	slices.SortFunc(sorted, func(x, y sqldriver.IndexInfo) int {
 		return cmp.Compare(x.Name, y.Name)
@@ -741,10 +680,8 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 
 func (*catalogAnswer) tableForeignKeys(string) *fixedResult {
 	return catalogResult([]column{
-		{name: "sametable", typ: typeBool},
-		{name: "conname", typ: typeText},
-		{name: "condef", typ: typeText},
-		{name: "ontable", typ: typeText},
+		{name: "sametable", typ: typeBool}, {name: "conname", typ: typeText},
+		{name: "condef", typ: typeText}, {name: "ontable", typ: typeText},
 	}, fixedRows{})
 }
 
@@ -754,25 +691,18 @@ func (*catalogAnswer) tableReferencedBy(string) *fixedResult {
 
 func (*catalogAnswer) tablePolicies(string) *fixedResult {
 	return catalogResult([]column{
-		{name: "polname", typ: typeText},
-		{name: "polpermissive", typ: typeBool},
-		{name: "roles", typ: typeText},
-		{name: "qual", typ: typeText},
-		{name: "withcheck", typ: typeText},
-		{name: "cmd", typ: typeText},
+		{name: "polname", typ: typeText}, {name: "polpermissive", typ: typeBool},
+		{name: "roles", typ: typeText}, {name: "qual", typ: typeText},
+		{name: "withcheck", typ: typeText}, {name: "cmd", typ: typeText},
 	}, fixedRows{})
 }
 
 func (*catalogAnswer) tableStatistics(string) *fixedResult {
 	return catalogResult([]column{
-		{name: "oid", typ: typeInt8},
-		{name: "stxrelid", typ: typeText},
-		{name: "nsp", typ: typeText},
-		{name: "stxname", typ: typeText},
-		{name: "columns", typ: typeText},
-		{name: "ndist_enabled", typ: typeBool},
-		{name: "deps_enabled", typ: typeBool},
-		{name: "mcv_enabled", typ: typeBool},
+		{name: "oid", typ: typeInt8}, {name: "stxrelid", typ: typeText},
+		{name: "nsp", typ: typeText}, {name: "stxname", typ: typeText},
+		{name: "columns", typ: typeText}, {name: "ndist_enabled", typ: typeBool},
+		{name: "deps_enabled", typ: typeBool}, {name: "mcv_enabled", typ: typeBool},
 		{name: "stxstattarget", typ: typeInt8},
 	}, fixedRows{})
 }
@@ -787,10 +717,8 @@ func (*catalogAnswer) tableInheritanceParents(string) *fixedResult {
 
 func (*catalogAnswer) tablePartitionChildren(string) *fixedResult {
 	return catalogResult([]column{
-		{name: "oid", typ: typeText},
-		{name: "relkind", typ: typeText},
-		{name: "inhdetachpending", typ: typeBool},
-		{name: "partbound", typ: typeText},
+		{name: "oid", typ: typeText}, {name: "relkind", typ: typeText},
+		{name: "inhdetachpending", typ: typeBool}, {name: "partbound", typ: typeText},
 	}, fixedRows{})
 }
 
@@ -852,23 +780,27 @@ FROM pg_catalog.pg_namespace n
 WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
 ORDER BY 1`
 
-const psqlListTables = `SELECT n.nspname as "Schema",
-  c.relname as "Name",
-  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
-  pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
-FROM pg_catalog.pg_class c
-     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
-WHERE c.relkind IN ('r','p','')
-      AND n.nspname <> 'pg_catalog'
+const psqlRelKindCase = `CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type"`
+
+const psqlVisibleFilter = `      AND n.nspname <> 'pg_catalog'
       AND n.nspname !~ '^pg_toast'
       AND n.nspname <> 'information_schema'
   AND pg_catalog.pg_table_is_visible(c.oid)
 ORDER BY 1,2`
 
+const psqlListTables = `SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  ` + psqlRelKindCase + `,
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+WHERE c.relkind IN ('r','p','')
+` + psqlVisibleFilter
+
 const psqlListIndexes = `SELECT n.nspname as "Schema",
   c.relname as "Name",
-  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+  ` + psqlRelKindCase + `,
   pg_catalog.pg_get_userbyid(c.relowner) as "Owner",
   c2.relname as "Table"
 FROM pg_catalog.pg_class c
@@ -877,38 +809,26 @@ FROM pg_catalog.pg_class c
      LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
      LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid
 WHERE c.relkind IN ('i','I','')
-      AND n.nspname <> 'pg_catalog'
-      AND n.nspname !~ '^pg_toast'
-      AND n.nspname <> 'information_schema'
-  AND pg_catalog.pg_table_is_visible(c.oid)
-ORDER BY 1,2`
+` + psqlVisibleFilter
 
 const psqlListRelations = `SELECT n.nspname as "Schema",
   c.relname as "Name",
-  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+  ` + psqlRelKindCase + `,
   pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
 FROM pg_catalog.pg_class c
      LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
 WHERE c.relkind IN ('r','p','v','m','S','f','')
-      AND n.nspname <> 'pg_catalog'
-      AND n.nspname !~ '^pg_toast'
-      AND n.nspname <> 'information_schema'
-  AND pg_catalog.pg_table_is_visible(c.oid)
-ORDER BY 1,2`
+` + psqlVisibleFilter
 
 const psqlListViews = `SELECT n.nspname as "Schema",
   c.relname as "Name",
-  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+  ` + psqlRelKindCase + `,
   pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
 FROM pg_catalog.pg_class c
      LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('v','')
-      AND n.nspname <> 'pg_catalog'
-      AND n.nspname !~ '^pg_toast'
-      AND n.nspname <> 'information_schema'
-  AND pg_catalog.pg_table_is_visible(c.oid)
-ORDER BY 1,2`
+` + psqlVisibleFilter
 
 const psqlListFunctions = `SELECT n.nspname as "Schema",
   p.proname as "Name",

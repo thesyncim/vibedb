@@ -108,17 +108,25 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 
 	safe := cmd.exportSafeOptions()
 
+	flushIfFull := func() error {
+		if len(buf) < copyExportFrameBytes+5 {
+			return nil
+		}
+		var fErr error
+		buf, fErr = s.w.flushCopyDataFrame(buf)
+		if fErr != nil {
+			return fErr
+		}
+		buf = beginCopyDataFrame(buf)
+		return nil
+	}
+
 	if cmd.format == copyFormatBinary {
 		buf = appendCopyBinaryHeader(buf)
 	} else if cmd.header {
 		buf = appendCopyHeaderRow(buf, colNames, cmd)
-		if len(buf) >= copyExportFrameBytes+5 {
-			var fErr error
-			buf, fErr = s.w.flushCopyDataFrame(buf)
-			if fErr != nil {
-				return fErr
-			}
-			buf = beginCopyDataFrame(buf)
+		if fErr := flushIfFull(); fErr != nil {
+			return fErr
 		}
 	}
 
@@ -144,13 +152,8 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 				}
 			}
 			count++
-			if len(buf) >= copyExportFrameBytes+5 {
-				var fErr error
-				buf, fErr = s.w.flushCopyDataFrame(buf)
-				if fErr != nil {
-					return fErr
-				}
-				buf = beginCopyDataFrame(buf)
+			if fErr := flushIfFull(); fErr != nil {
+				return fErr
 			}
 		}
 		buf = appendCopyBinaryTrailer(buf)
@@ -177,13 +180,8 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			}
 			buf = append(buf, '\n')
 			count++
-			if len(buf) >= copyExportFrameBytes+5 {
-				var fErr error
-				buf, fErr = s.w.flushCopyDataFrame(buf)
-				if fErr != nil {
-					return fErr
-				}
-				buf = beginCopyDataFrame(buf)
+			if fErr := flushIfFull(); fErr != nil {
+				return fErr
 			}
 		}
 	}
@@ -223,82 +221,50 @@ func appendCopyCell(dst, cellScratch []byte, cell query.Cell, cmd *copyCommand) 
 	return appendCopyCellTyped(dst, cellScratch, cell, copyBinText, cmd)
 }
 
+func copyCellTextBytes(cell query.Cell, kind copyBinaryKind, scratch []byte) ([]byte, []byte) {
+	switch cell.Type() {
+	case query.TypeString:
+		val, _ := cell.TextBytes()
+		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
+			if formatted, ok := appendTimestampText(scratch[:0], val, kind == copyBinTimestamptz); ok {
+				return formatted, formatted
+			}
+		}
+		return val, scratch
+	case query.TypeBool:
+		if b, _ := cell.Bool(); b {
+			return copyTrueBytes, scratch
+		}
+		return copyFalseBytes, scratch
+	case query.TypeNumber:
+		if iv, ok := cell.Int64(); ok {
+			scratch = appendInt64Fast(scratch[:0], iv)
+			return scratch, scratch
+		}
+	}
+	if raw := cell.Payload(); raw != nil {
+		return raw, scratch
+	}
+	scratch = cell.AppendJSON(scratch[:0])
+	return scratch, scratch
+}
+
 func appendCopyCellTyped(dst, cellScratch []byte, cell query.Cell, kind copyBinaryKind, cmd *copyCommand) ([]byte, []byte) {
 	if cell.IsNull() {
 		return append(dst, cmd.nullStr...), cellScratch
 	}
-	var val []byte
-	switch cell.Type() {
-	case query.TypeString:
-		val, _ = cell.TextBytes()
-		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
-			if formatted, ok := appendTimestampText(cellScratch[:0], val, kind == copyBinTimestamptz); ok {
-				cellScratch = formatted
-				val = cellScratch
-			}
-		}
-	case query.TypeBool:
-		if b, _ := cell.Bool(); b {
-			val = copyTrueBytes
-		} else {
-			val = copyFalseBytes
-		}
-	case query.TypeNumber:
-		if iv, ok := cell.Int64(); ok {
-			cellScratch = appendInt64Fast(cellScratch[:0], iv)
-			val = cellScratch
-			break
-		}
-		fallthrough
-	default:
-		if raw := cell.Payload(); raw != nil {
-			val = raw
-		} else {
-			cellScratch = cell.AppendJSON(cellScratch[:0])
-			val = cellScratch
-		}
-	}
+	val, next := copyCellTextBytes(cell, kind, cellScratch)
 	if cmd.format == copyFormatCSV {
-		return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), cellScratch
+		return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), next
 	}
-	return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), cellScratch
+	return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), next
 }
 
 func appendCopyCellForceQuote(dst, cellScratch []byte, cell query.Cell, kind copyBinaryKind, cmd *copyCommand) ([]byte, []byte) {
 	if cell.IsNull() {
 		return append(dst, cmd.nullStr...), cellScratch
 	}
-	var val []byte
-	switch cell.Type() {
-	case query.TypeString:
-		val, _ = cell.TextBytes()
-		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
-			if formatted, ok := appendTimestampText(cellScratch[:0], val, kind == copyBinTimestamptz); ok {
-				cellScratch = formatted
-				val = cellScratch
-			}
-		}
-	case query.TypeBool:
-		if b, _ := cell.Bool(); b {
-			val = copyTrueBytes
-		} else {
-			val = copyFalseBytes
-		}
-	case query.TypeNumber:
-		if iv, ok := cell.Int64(); ok {
-			cellScratch = appendInt64Fast(cellScratch[:0], iv)
-			val = cellScratch
-			break
-		}
-		fallthrough
-	default:
-		if raw := cell.Payload(); raw != nil {
-			val = raw
-		} else {
-			cellScratch = cell.AppendJSON(cellScratch[:0])
-			val = cellScratch
-		}
-	}
+	val, next := copyCellTextBytes(cell, kind, cellScratch)
 	dst = append(dst, cmd.quote)
 	for _, b := range val {
 		if b == cmd.quote {
@@ -309,5 +275,5 @@ func appendCopyCellForceQuote(dst, cellScratch []byte, cell query.Cell, kind cop
 			dst = append(dst, b)
 		}
 	}
-	return append(dst, cmd.quote), cellScratch
+	return append(dst, cmd.quote), next
 }

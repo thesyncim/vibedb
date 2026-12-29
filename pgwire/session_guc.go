@@ -289,19 +289,15 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 	// Outside a block each statement is a transaction of its own, begun
 	// with the session's default modes, so those are what SHOW reports.
 	inBlock := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
-	if eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY") {
-		on := s.boolParam("default_transaction_read_only")
-		if inBlock {
-			on = s.transactionReadOnly
+	if eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY") || eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
+		col, on := "transaction_read_only", s.transactionReadOnly
+		if eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
+			col, on = "transaction_deferrable", s.transactionDeferrable
 		}
-		return singleTextResult("transaction_read_only", boolSetting(on), "SHOW"), nil
-	}
-	if eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
-		on := s.boolParam("default_transaction_deferrable")
-		if inBlock {
-			on = s.transactionDeferrable
+		if !inBlock {
+			on = s.boolParam("default_" + col)
 		}
-		return singleTextResult("transaction_deferrable", boolSetting(on), "SHOW"), nil
+		return singleTextResult(col, boolSetting(on), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") {
 		isoRaw, _ := s.getParamView("default_transaction_isolation")
@@ -744,24 +740,18 @@ func (s *session) setParameter(name string, p *parameter, value string) {
 // applied to the live transaction in place, so its work is kept.
 func (s *session) applySetTransaction(cmd *setTransaction) error {
 	if cmd.session {
-		if cmd.isolation {
-			value := isolationName(cmd.mode.isolation, cmd.mode.uncommitted)
-			if err := s.applySet(setCommand{name: "default_transaction_isolation", value: value}); err != nil {
-				return err
-			}
-		}
-		if cmd.mode.deferrableSet {
-			if err := s.applySet(setCommand{name: "default_transaction_deferrable", value: boolSetting(cmd.mode.deferrable)}); err != nil {
-				return err
-			}
-		}
-		if cmd.access {
-			value := "off"
-			if cmd.mode.readOnly {
-				value = "on"
-			}
-			if err := s.applySet(setCommand{name: "default_transaction_read_only", value: value}); err != nil {
-				return err
+		for _, item := range [...]struct {
+			on        bool
+			name, val string
+		}{
+			{cmd.isolation, "default_transaction_isolation", isolationName(cmd.mode.isolation, cmd.mode.uncommitted)},
+			{cmd.mode.deferrableSet, "default_transaction_deferrable", boolSetting(cmd.mode.deferrable)},
+			{cmd.access, "default_transaction_read_only", boolSetting(cmd.mode.readOnly)},
+		} {
+			if item.on {
+				if err := s.applySet(setCommand{name: item.name, value: item.val}); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

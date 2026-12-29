@@ -52,25 +52,13 @@ type copyExportSafeOptions struct {
 
 func (cmd *copyCommand) exportSafeOptions() copyExportSafeOptions {
 	d, q, e := cmd.delimiter, cmd.quote, cmd.escape
-	isDigitOrSign := func(b byte) bool {
-		return b == '-' || (b >= '0' && b <= '9')
-	}
-	intSafe := !isDigitOrSign(d) && !isDigitOrSign(q) && !isDigitOrSign(e)
-	if intSafe && len(cmd.nullStr) > 0 && isDigitOrSign(cmd.nullStr[0]) {
-		intSafe = false
-	}
-	boolSafe := d != 't' && d != 'f' && q != 't' && q != 'f' && e != 't' && e != 'f' &&
-		cmd.nullStr != "t" && cmd.nullStr != "f"
-	tsSafe := !isDigitOrSign(d) && d != ':' && d != ' ' && d != '+' &&
-		!isDigitOrSign(q) && q != ':' && q != ' ' && q != '+' &&
-		!isDigitOrSign(e) && e != ':' && e != ' ' && e != '+'
-	if tsSafe && len(cmd.nullStr) > 0 && isDigitOrSign(cmd.nullStr[0]) {
-		tsSafe = false
-	}
+	isDigitOrSign := func(b byte) bool { return b == '-' || (b >= '0' && b <= '9') }
+	nullDigit := len(cmd.nullStr) > 0 && isDigitOrSign(cmd.nullStr[0])
+	tsOK := func(b byte) bool { return !isDigitOrSign(b) && b != ':' && b != ' ' && b != '+' }
 	return copyExportSafeOptions{
-		intSafe:  intSafe,
-		boolSafe: boolSafe,
-		tsSafe:   tsSafe,
+		intSafe:  !nullDigit && !isDigitOrSign(d) && !isDigitOrSign(q) && !isDigitOrSign(e),
+		boolSafe: d != 't' && d != 'f' && q != 't' && q != 'f' && e != 't' && e != 'f' && cmd.nullStr != "t" && cmd.nullStr != "f",
+		tsSafe:   !nullDigit && tsOK(d) && tsOK(q) && tsOK(e),
 	}
 }
 
@@ -141,21 +129,9 @@ func copyTextEscapeChar(c, delimiter byte) byte {
 }
 
 func appendCopyTextEscapedTailScalar(dst, src []byte, start int, delimiter byte) []byte {
-	n := len(src)
-	if delimiter >= '\b' && delimiter <= '\r' {
-		for i := start; i < n; i++ {
-			c := src[i]
-			if c == '\\' || uint8(c-'\b') <= '\r'-'\b' {
-				dst = append(dst, src[start:i]...)
-				dst = append(dst, '\\', copyTextEscapeChar(c, delimiter))
-				start = i + 1
-			}
-		}
-		return append(dst, src[start:]...)
-	}
-	for i := start; i < n; i++ {
-		c := src[i]
-		if c == '\\' || c == delimiter || uint8(c-'\b') <= '\r'-'\b' {
+	checkDelim := delimiter < '\b' || delimiter > '\r'
+	for i := start; i < len(src); i++ {
+		if c := src[i]; c == '\\' || (checkDelim && c == delimiter) || uint8(c-'\b') <= '\r'-'\b' {
 			dst = append(dst, src[start:i]...)
 			dst = append(dst, '\\', copyTextEscapeChar(c, delimiter))
 			start = i + 1
@@ -166,27 +142,7 @@ func appendCopyTextEscapedTailScalar(dst, src []byte, start int, delimiter byte)
 
 func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
 	n := len(src)
-	var first int
-	if n < 8 {
-		first = -1
-		if delimiter >= '\b' && delimiter <= '\r' {
-			for i := 0; i < n; i++ {
-				if c := src[i]; c == '\\' || uint8(c-'\b') <= '\r'-'\b' {
-					first = i
-					break
-				}
-			}
-		} else {
-			for i := 0; i < n; i++ {
-				if c := src[i]; c == '\\' || c == delimiter || uint8(c-'\b') <= '\r'-'\b' {
-					first = i
-					break
-				}
-			}
-		}
-	} else {
-		first = swarFindTextEscape(src, delimiter)
-	}
+	first := swarFindTextEscape(src, delimiter)
 	if first < 0 {
 		return append(dst, src...)
 	}
@@ -214,17 +170,7 @@ func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, null
 	needsQuote := checkNull && n == len(nullStr) && byteview.String(src) == nullStr
 	first := -1
 	if !needsQuote {
-		if n < 8 {
-			for i := 0; i < n; i++ {
-				c := src[i]
-				if c == delimiter || c == quote || c == '\n' || c == '\r' || (!sameEsc && c == escape) {
-					first = i
-					break
-				}
-			}
-		} else {
-			first = swarFindCSVSpecial(src, delimiter, quote, escape)
-		}
+		first = swarFindCSVSpecial(src, delimiter, quote, escape)
 		if first < 0 {
 			return append(dst, src...)
 		}

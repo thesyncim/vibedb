@@ -111,126 +111,60 @@ func classify(src string) (statementKind, string) {
 func eqUpperASCII(s, upper string) bool { return eqFoldASCIIUpper(s, upper) }
 
 func classifyWord(word string, s *scanner) (statementKind, string) {
-	switch len(word) {
-	case 0:
+	if word == "" {
 		return kindEmpty, ""
-	case 2:
-		if eqUpperASCII(word, "DO") {
-			return kindCatalogSQL, ""
-		}
-	case 3:
-		switch {
-		case eqUpperASCII(word, "SET"):
-			if eqUpperASCII(s.word(), "ROLE") {
-				// Distinguish SQL `SET ROLE <name|NONE|DEFAULT>` from GUC
-				// assignment `SET role = <val>` / `SET role TO <val>`.
-				if !s.symbol('=') && !eqUpperASCII(s.peekWord(), "TO") {
-					return kindCatalogSQL, ""
-				}
-			}
-			return kindSet, ""
-		case eqUpperASCII(word, "END"):
-			return kindCommit, ""
-		}
-	case 4:
-		switch {
-		case eqUpperASCII(word, "WITH"):
-			return kindSelect, ""
-		case eqUpperASCII(word, "DROP"), eqUpperASCII(word, "CALL"):
-			return kindCatalogSQL, ""
-		case eqUpperASCII(word, "SHOW"):
-			return kindShow, ""
-		case eqUpperASCII(word, "COPY"):
-			return kindCopy, ""
-		case eqUpperASCII(word, "MOVE"):
-			return kindCatalogSQL, unsupportedStatementReason("MOVE")
-		case eqUpperASCII(word, "LOCK"):
-			return kindCatalogSQL, unsupportedStatementReason("LOCK")
-		}
-	case 5:
-		switch {
-		case eqUpperASCII(word, "TABLE"):
-			return kindSelect, ""
-		case eqUpperASCII(word, "MERGE"), eqUpperASCII(word, "ALTER"),
-			eqUpperASCII(word, "GRANT"), eqUpperASCII(word, "FETCH"),
-			eqUpperASCII(word, "CLOSE"):
-			return kindCatalogSQL, ""
-		case eqUpperASCII(word, "BEGIN"), eqUpperASCII(word, "START"):
-			return kindBegin, ""
-		case eqUpperASCII(word, "ABORT"):
-			return kindRollback, ""
-		case eqUpperASCII(word, "RESET"):
-			if eqUpperASCII(s.peekWord(), "ROLE") {
-				return kindCatalogSQL, ""
-			}
-			return kindReset, ""
-		}
-	case 6:
-		switch {
-		case eqUpperASCII(word, "SELECT"), eqUpperASCII(word, "VALUES"):
-			return kindSelect, ""
-		case eqUpperASCII(word, "INSERT"), eqUpperASCII(word, "UPDATE"),
-			eqUpperASCII(word, "DELETE"), eqUpperASCII(word, "CREATE"),
-			eqUpperASCII(word, "REVOKE"):
-			return kindCatalogSQL, ""
-		case eqUpperASCII(word, "COMMIT"):
-			return kindCommit, ""
-		case eqUpperASCII(word, "NOTIFY"):
-			return kindNotify, ""
-		case eqUpperASCII(word, "LISTEN"):
-			return kindListen, ""
-		case eqUpperASCII(word, "VACUUM"):
-			return kindCatalogSQL, unsupportedStatementReason("VACUUM")
-		}
-	case 7:
-		switch {
-		case eqUpperASCII(word, "EXPLAIN"):
-			return kindSelect, ""
-		case eqUpperASCII(word, "COMMENT"), eqUpperASCII(word, "REFRESH"),
-			eqUpperASCII(word, "ANALYZE"), eqUpperASCII(word, "ANALYSE"):
-			return kindCatalogSQL, ""
-		case eqUpperASCII(word, "RELEASE"):
-			return kindReleaseSavepoint, ""
-		case eqUpperASCII(word, "DISCARD"):
-			return kindDiscard, ""
-		case eqUpperASCII(word, "REPLACE"):
-			return kindCatalogSQL, unsupportedStatementReason("REPLACE")
-		case eqUpperASCII(word, "REINDEX"):
-			return kindCatalogSQL, unsupportedStatementReason("REINDEX")
-		case eqUpperASCII(word, "CLUSTER"):
-			return kindCatalogSQL, unsupportedStatementReason("CLUSTER")
-		case eqUpperASCII(word, "PREPARE"):
-			return kindCatalogSQL, unsupportedStatementReason("PREPARE")
-		case eqUpperASCII(word, "EXECUTE"):
-			return kindCatalogSQL, unsupportedStatementReason("EXECUTE")
-		case eqUpperASCII(word, "DECLARE"):
-			return kindCatalogSQL, unsupportedStatementReason("DECLARE")
-		}
-	case 8:
-		switch {
-		case eqUpperASCII(word, "ROLLBACK"):
-			// ROLLBACK TO is a savepoint command, not a transaction-ending
-			// ROLLBACK. Peek before committing the kind so chained-transaction
-			// and bare-ROLLBACK parsing stay on the terminal path.
-			if eqUpperASCII(s.peekWord(), "TO") {
-				return kindRollbackToSavepoint, ""
-			}
-			return kindRollback, ""
-		case eqUpperASCII(word, "TRUNCATE"):
-			return kindCatalogSQL, ""
-		case eqUpperASCII(word, "UNLISTEN"):
-			return kindUnlisten, ""
-		}
-	case 9:
-		if eqUpperASCII(word, "SAVEPOINT") {
-			return kindSavepoint, ""
-		}
-	case 10:
-		if eqUpperASCII(word, "DEALLOCATE") {
-			return kindDeallocate, ""
-		}
 	}
-	return kindCatalogSQL, ""
+	var buf [16]byte
+	if len(word) > len(buf) {
+		return kindCatalogSQL, ""
+	}
+	switch string(appendASCIIUpper(buf[:0], word)) {
+	case "SET":
+		if eqUpperASCII(s.word(), "ROLE") && !s.symbol('=') && !eqUpperASCII(s.peekWord(), "TO") {
+			return kindCatalogSQL, ""
+		}
+		return kindSet, ""
+	case "RESET":
+		if eqUpperASCII(s.peekWord(), "ROLE") {
+			return kindCatalogSQL, ""
+		}
+		return kindReset, ""
+	case "ROLLBACK":
+		if eqUpperASCII(s.peekWord(), "TO") {
+			return kindRollbackToSavepoint, ""
+		}
+		return kindRollback, ""
+	case "END", "COMMIT":
+		return kindCommit, ""
+	case "BEGIN", "START":
+		return kindBegin, ""
+	case "ABORT":
+		return kindRollback, ""
+	case "WITH", "TABLE", "SELECT", "VALUES", "EXPLAIN":
+		return kindSelect, ""
+	case "SHOW":
+		return kindShow, ""
+	case "COPY":
+		return kindCopy, ""
+	case "NOTIFY":
+		return kindNotify, ""
+	case "LISTEN":
+		return kindListen, ""
+	case "UNLISTEN":
+		return kindUnlisten, ""
+	case "RELEASE":
+		return kindReleaseSavepoint, ""
+	case "DISCARD":
+		return kindDiscard, ""
+	case "SAVEPOINT":
+		return kindSavepoint, ""
+	case "DEALLOCATE":
+		return kindDeallocate, ""
+	case "MOVE", "LOCK", "VACUUM", "REPLACE", "REINDEX", "CLUSTER", "PREPARE", "EXECUTE", "DECLARE":
+		return kindCatalogSQL, unsupportedStatementReason(string(appendASCIIUpper(buf[:0], word)))
+	default:
+		return kindCatalogSQL, ""
+	}
 }
 
 func classifyCancelable(

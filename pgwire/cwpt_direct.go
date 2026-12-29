@@ -162,24 +162,22 @@ func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, 
 	return dst, to, nil
 }
 
+func resetCWPTPlans(plans []cwptColPlan) {
+	for i := range plans {
+		plans[i].reset()
+		clear(plans[i].entries[:cap(plans[i].entries)])
+		plans[i].entries = plans[i].entries[:0]
+		clear(plans[i].dictText[:cap(plans[i].dictText)])
+		plans[i].dictText = plans[i].dictText[:0]
+	}
+}
+
 // Release drops borrowed references into the last CWPT buffer while preserving
 // slice capacities for reuse.
 func (w *CWPTDataRowWriter) Release() {
-	for i := range w.plans {
-		w.plans[i].reset()
-		clear(w.plans[i].entries[:cap(w.plans[i].entries)])
-		w.plans[i].entries = w.plans[i].entries[:0]
-		clear(w.plans[i].dictText[:cap(w.plans[i].dictText)])
-		w.plans[i].dictText = w.plans[i].dictText[:0]
-	}
+	resetCWPTPlans(w.plans)
 	for s := range w.multi {
-		for i := range w.multi[s] {
-			w.multi[s][i].reset()
-			clear(w.multi[s][i].entries[:cap(w.multi[s][i].entries)])
-			w.multi[s][i].entries = w.multi[s][i].entries[:0]
-			clear(w.multi[s][i].dictText[:cap(w.multi[s][i].dictText)])
-			w.multi[s][i].dictText = w.multi[s][i].dictText[:0]
-		}
+		resetCWPTPlans(w.multi[s])
 	}
 	w.isMulti = false
 	w.multiDec = nil

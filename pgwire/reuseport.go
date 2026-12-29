@@ -60,14 +60,7 @@ func (s *Server) ServeListeners(lns []net.Listener) error {
 			for j := i; j < len(lns); j++ {
 				_ = lns[j].Close()
 			}
-			switch s.lifecycleState() {
-			case serverClosed:
-				return ErrServerClosed
-			case serverDraining, serverAdmissionDrained:
-				return ErrServerDraining
-			default:
-				return ErrServerClosed
-			}
+			return s.acceptStateError(ErrServerClosed)
 		}
 	}
 
@@ -118,12 +111,5 @@ func (s *Server) ServeListeners(lns []net.Listener) error {
 		}(shardIdx, ln)
 	}
 	wg.Wait()
-	switch s.lifecycleState() {
-	case serverClosed:
-		return ErrServerClosed
-	case serverDraining, serverAdmissionDrained:
-		return ErrServerDraining
-	default:
-		return firstErr
-	}
+	return s.acceptStateError(firstErr)
 }
