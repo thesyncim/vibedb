@@ -30,14 +30,7 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksInto(
 	name string,
 	prefix ...vibejson.Index,
 ) ([]store.Mask, bool, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return dst, false, ErrClosed
-	}
-	if workspace == nil {
-		var local IndexWorkspace
-		workspace = &local
-	}
-	return s.appendPrimaryExactPrefixRangeMasks(
+	return s.AppendIndexPrefixRangeCandidateMasksInto(
 		dst, workspace, name, prefix, store.IndexRange{},
 	)
 }
