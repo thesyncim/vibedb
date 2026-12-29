@@ -343,7 +343,7 @@ Key protocol invariants:
   the run before flushing. Thus a non-streamed result fails before its first
   row or not at all.
 - **Standalone pipelined batch executor (`ExecutePipelinedBatchInto`):**
-  [`pgwire/pipeline_batch.go`](../../pgwire/pipeline_batch.go) decodes
+  [`pgwire/pipeline_batch_harness_test.go`](../../pgwire/pipeline_batch_harness_test.go) decodes
   consecutive `Bind`/`Execute`/`Describe`/`Close`/`Flush`/`Sync` frames under
   one `Begin`/`End` snapshot, with optional `PipelineWriteBatchExecutor` to
   coalesce `N >= 2` consecutive writes before `Sync` into one durable commit.
@@ -786,7 +786,7 @@ error status codes (`1..26`, `255`), see
 | SCRAM-SHA-256 and Trust authentication | [`pgwire/scram.go`](../../pgwire/scram.go) (`Trust`, `SCRAM`, `NewVerifier`, `scramAuth`, `parseClientFirst`, `parseClientFinal`) |
 | Simple query state machine & command tags | [`pgwire/session_simple.go`](../../pgwire/session_simple.go) (`simpleQuery`, `preflightSimpleQuery`, `runSimple`, `appendRuntimeCommandTag`) |
 | Extended query, portal lifecycle, error recovery | [`pgwire/extended.go`](../../pgwire/extended.go) (`extended`, `rejectExtended`, `finishExtendedBatch`, `handleParse`, `handleBind`), [`pgwire/session_extended.go`](../../pgwire/session_extended.go) (`execute`, `executeRuntimeQuery`, `sendRuntimeRows`), [`pgwire/extended_bind.go`](../../pgwire/extended_bind.go) (`bindParameter`) |
-| Direct pipeline async DML & standalone pipeline batch | [`pgwire/session_extended_direct_pipeline.go`](../../pgwire/session_extended_direct_pipeline.go) (`directPipelineDepth`, `directPooledSession`), [`pgwire/pipeline_batch.go`](../../pgwire/pipeline_batch.go) (`ExecutePipelinedBatchInto`, `PipelineWriteBatchExecutor`) |
+| Direct pipeline async DML & standalone pipeline batch | [`pgwire/session_extended_direct_pipeline.go`](../../pgwire/session_extended_direct_pipeline.go) (`directPipelineDepth`, `directPooledSession`), [`pgwire/pipeline_batch_harness_test.go`](../../pgwire/pipeline_batch_harness_test.go) (`ExecutePipelinedBatchInto`, `PipelineWriteBatchExecutor`) |
 | `RowDescription` OID & `attnum` enrichment | [`pgwire/rowdesc_oid.go`](../../pgwire/rowdesc_oid.go) (`rowDescCatalog`, `pgCatalogOIDAlloc`, `lookupTableColumn`) |
 | Error/Notice encoding & SQLSTATE classification | [`pgwire/pgerror.go`](../../pgwire/pgerror.go) (`pgError`, `errorResponse`, `asPGError`, `asPGErrorIn`, `errorTreeAcyclic`), [`pgwire/pgerror_repl.go`](../../gateway/pgwire_errors.go), [`pgwire/pgerror_norepl.go`](../../pgwire/pgerror.go) |
 | `PGCOPY` binary & text/CSV `COPY` | [`pgwire/copy.go`](../../pgwire/copy.go), [`pgwire/copy_binary.go`](../../pgwire/copy_binary.go) (`copyBinaryDecoder`, `resolveCopyBinaryKind`, `convertCopyBinaryFieldSlot`, `appendCopyBinaryCell`), [`pgwire/copy_from.go`](../../pgwire/copy_from.go), [`pgwire/copy_to.go`](../../pgwire/copy_to.go), [`pgwire/copy_export_direct.go`](../../pgwire/copy_export_direct.go) (`BackendCopyDirectExporter`) |
