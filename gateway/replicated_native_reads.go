@@ -15,10 +15,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 // ReplicatedPointRead selects one explicit consistency contract. A

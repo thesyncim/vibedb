@@ -8,8 +8,8 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // encodeSettingsCatalog renders the catalog's setting defaults. The catalog is

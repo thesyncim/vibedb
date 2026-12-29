@@ -11,12 +11,12 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {

@@ -3,9 +3,9 @@ package pgwire
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // BackendSessionDefaults is implemented by a BackendSession whose catalog

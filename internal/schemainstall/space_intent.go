@@ -3,8 +3,8 @@
 package schemainstall
 
 import (
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 // SchemaDDLSpaceIntent classifies the statement a build request carries by

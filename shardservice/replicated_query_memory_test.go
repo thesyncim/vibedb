@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 func TestReplicatedSQLMemoryReportsShedAndReleases(t *testing.T) {

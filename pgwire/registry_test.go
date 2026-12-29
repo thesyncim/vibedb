@@ -3,7 +3,7 @@ package pgwire
 import (
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // Every parameter this layer accepts is defined in the registry, so its type,

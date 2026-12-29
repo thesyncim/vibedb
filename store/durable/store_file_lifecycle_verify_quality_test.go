@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 func TestVerifyTinSidecarPathTableBoundary(t *testing.T) {

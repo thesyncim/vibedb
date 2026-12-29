@@ -4,6 +4,11 @@ import (
 	"math"
 	"runtime"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storemem"
+	"github.com/thesyncim/vibekit/nodemem"
+	"github.com/thesyncim/vibekit/resourceguard"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // arenaOutsideHeap mirrors the arena_mmap.go build constraint.
@@ -119,5 +124,46 @@ func TestArenaMappedBytesAllocatesNothing(t *testing.T) {
 	})
 	if counted > raw {
 		t.Fatalf("counted allocateArena/releaseArena allocations = %v, raw = %v", counted, raw)
+	}
+}
+
+func TestOffHeapProvidersWiredAndZeroAlloc(t *testing.T) {
+	if allocs := testing.AllocsPerRun(1000, func() { _ = resourceguard.OffHeapMappedBytes() }); allocs != 0 {
+		t.Fatalf("resourceguard.OffHeapMappedBytes allocations = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { _ = offHeapStatsSnapshot() }); allocs != 0 {
+		t.Fatalf("offHeapStatsSnapshot allocations = %v, want 0", allocs)
+	}
+
+	baseMapped := resourceguard.OffHeapMappedBytes()
+	blk, err := storemem.Allocate(64 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blk.Close()
+	if blk.OutsideHeap() {
+		want := uint64(cap(blk.Bytes()))
+		if got := resourceguard.OffHeapMappedBytes() - baseMapped; got != want {
+			t.Fatalf("OffHeapMappedBytes delta = %d, want %d", got, want)
+		}
+	}
+
+	ledger := nodemem.NewLedger(nodemem.PlanFor(128 << 20))
+	if ledger == nil {
+		t.Fatal("expected non-nil ledger")
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { _ = ledger.Stats() }); allocs != 0 {
+		t.Fatalf("ledger.Stats allocations = %v, want 0", allocs)
+	}
+	const sz = 16 << 10
+	before := ledger.Stats().OffHeap
+	memlife.AddLive(memlife.TagStoreIOArena, sz)
+	defer memlife.SubLive(memlife.TagStoreIOArena, sz)
+	mid := ledger.Stats().OffHeap
+	if mid.TotalLiveBytes != before.TotalLiveBytes+sz {
+		t.Fatalf("OffHeap TotalLiveBytes = %d, want %d", mid.TotalLiveBytes, before.TotalLiveBytes+sz)
+	}
+	if got := resourceguard.OffHeapMappedBytes(); got < sz {
+		t.Fatalf("OffHeapMappedBytes = %d, want >= %d", got, sz)
 	}
 }

@@ -7,11 +7,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/nodemem"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // A session is one client connection.

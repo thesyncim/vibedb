@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/sequence"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 type rcuNoopViewStore struct{}

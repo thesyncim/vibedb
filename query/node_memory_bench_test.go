@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // BenchmarkNodeMemoryCharge measures one warm Segment statement with no node

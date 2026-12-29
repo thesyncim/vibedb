@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 // --- Atomic Commit of Transactional DDL + DML under d.mu.Lock() ---

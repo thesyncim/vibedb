@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 func BenchmarkClusterSequencesAdoptLookupForget(b *testing.B) {

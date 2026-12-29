@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 const (

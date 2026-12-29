@@ -12,9 +12,9 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftstore"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibekit/crc32c"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 // InjectDiskPressureENOSPC drives the cluster's resourceguard.DiskSpaceGuard

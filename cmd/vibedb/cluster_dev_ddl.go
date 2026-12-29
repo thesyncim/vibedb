@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 // Only the local dev supervisor owns provisioning paths and child processes.

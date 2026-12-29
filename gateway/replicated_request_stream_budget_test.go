@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/shardservice"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // takeDurableRequestStreamBudget reserves everything but leave bytes and

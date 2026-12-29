@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/settings"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

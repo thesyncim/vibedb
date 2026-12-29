@@ -3,8 +3,8 @@ package driver
 import (
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 // AlterSettingAuthority answers the privilege questions an ALTER ... SET asks

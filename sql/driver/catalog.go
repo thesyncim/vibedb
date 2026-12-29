@@ -12,14 +12,14 @@ import (
 	"github.com/thesyncim/vibecodec/columnbatch"
 	ext "github.com/thesyncim/vibedb-ext"
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/sequence"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/resourceguard"
+	"github.com/thesyncim/vibekit/sequence"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 const catalogVersion = 0

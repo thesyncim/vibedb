@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/settings"
 )
 
 func newBenchSimpleSession(b *testing.B, query string) (*Server, *session) {

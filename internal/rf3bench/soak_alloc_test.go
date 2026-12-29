@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 func TestSoakHarnessHotPathBoundedAllocs(t *testing.T) {

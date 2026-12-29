@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 var (

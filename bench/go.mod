@@ -10,7 +10,7 @@ require (
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.4.0
 	github.com/thesyncim/vibeexpr v0.2.0
-	github.com/thesyncim/vibekit v0.3.1
+	github.com/thesyncim/vibekit v0.4.0
 )
 
 require (

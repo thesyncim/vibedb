@@ -7,9 +7,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/sequence"
 )
 
 func newSequenceState(t testing.TB, text string) sequence.State {

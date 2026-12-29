@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 func TestSchemaDDLSpaceIntent(t *testing.T) {

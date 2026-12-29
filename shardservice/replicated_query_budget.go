@@ -6,10 +6,10 @@ import (
 	"math"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibekit/nodemem"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

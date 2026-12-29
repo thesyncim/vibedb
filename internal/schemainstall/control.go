@@ -10,7 +10,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 var (

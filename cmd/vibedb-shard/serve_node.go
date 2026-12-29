@@ -24,11 +24,11 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibekit/bytemap"
+	"github.com/thesyncim/vibekit/resourceguard"
 )
 
 // rf3EmbeddedGateway owns the resources that are shared by the embedded

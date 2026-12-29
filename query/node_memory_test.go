@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // nodeMemoryLedger is a ledger whose query share is 35% of bound.

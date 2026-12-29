@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibekit/nodemem"
 )
 
 // TestSimpleCacheReusesRuntime proves repeated identical simple queries share

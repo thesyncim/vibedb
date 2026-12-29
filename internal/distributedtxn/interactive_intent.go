@@ -5,7 +5,7 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibekit/settings"
 	"github.com/thesyncim/vibemem/memlife"
 )
 
