@@ -169,9 +169,9 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		}
 		core := db.connector.db
 		core.mu.RLock()
-		if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil ||
-			core.replicatedApplyFile != nil || core.replicatedCaptureTable != nil ||
-			core.replicatedCaptureFile != nil {
+		if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil ||
+			core.getReplicatedApplyFile() != nil || core.getReplicatedCaptureTable() != nil ||
+			core.getReplicatedCaptureFile() != nil {
 			core.mu.RUnlock()
 			t.Fatal("definite failure retained a published apply descriptor or handle")
 		}
@@ -267,9 +267,9 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 				t.Fatalf("faulted two-store activation = %p,%+v,%v", claim, identity, err)
 			}
 			core.mu.RLock()
-			published := core.catalog.ReplicatedApply != nil
-			live := core.replicatedApplyTable != nil || core.replicatedApplyFile != nil ||
-				core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil
+			published := core.catalog.hasReplicatedApply()
+			live := core.getReplicatedApplyTable() != nil || core.getReplicatedApplyFile() != nil ||
+				core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil
 			core.mu.RUnlock()
 			if published || live {
 				t.Fatalf("faulted activation retained catalog=%t live=%t", published, live)
@@ -305,9 +305,9 @@ func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
 		t.Fatalf("failed adoption = %p,%+v,%v", claim, identity, err)
 	}
 	core.mu.RLock()
-	published := core.catalog.ReplicatedApply != nil
-	retained := core.replicatedApplyTable != nil || core.replicatedApplyFile != nil ||
-		core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil
+	published := core.catalog.hasReplicatedApply()
+	retained := core.getReplicatedApplyTable() != nil || core.getReplicatedApplyFile() != nil ||
+		core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil
 	core.mu.RUnlock()
 	if published || retained {
 		t.Fatalf("failure ownership: published=%t retained=%t, want both false", published, retained)
@@ -414,10 +414,10 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 		t.Fatalf("activation close calls = %d, want one temporary close", closeCalls)
 	}
 	core.mu.RLock()
-	if core.replicatedApplyTable == nil || core.replicatedApplyFile == nil ||
-		core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil ||
-		core.replicatedApplyTable == temporary[0] ||
-		core.catalog.ReplicatedApply == nil || len(core.retired) != 0 {
+	if core.getReplicatedApplyTable() == nil || core.getReplicatedApplyFile() == nil ||
+		core.getReplicatedCaptureTable() != nil || core.getReplicatedCaptureFile() != nil ||
+		core.getReplicatedApplyTable() == temporary[0] ||
+		!core.catalog.hasReplicatedApply() || len(core.retired) != 0 {
 		core.mu.RUnlock()
 		t.Fatal("activation did not directly adopt the published hidden table with lazy capture")
 	}
@@ -448,8 +448,8 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		core := database.connector.db
 		core.mu.RLock()
 		defer core.mu.RUnlock()
-		if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil ||
-			core.replicatedApplyFile != nil {
+		if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil ||
+			core.getReplicatedApplyFile() != nil {
 			t.Fatal("reserved name mutated apply catalog or storage ownership")
 		}
 	})

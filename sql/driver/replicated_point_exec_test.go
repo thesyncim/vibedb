@@ -84,7 +84,7 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 	if err := acquire(true); err != nil {
 		t.Fatal(err)
 	}
-	if lease.slot.reader.conn.tx != nil || lease.slot.reader.conn.pointRead == nil {
+	if lease.slot.reader.conn.tx != nil || lease.slot.reader.conn.pointExecution() == nil {
 		t.Fatal("warm point rebuilt a transaction")
 	}
 	if err := acquire(true); !errors.Is(err, ErrReplicatedReadLeaseClosed) {
@@ -100,8 +100,19 @@ func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 
 	// Warm identity proofs must notice in-place mutations, not just a changed
 	// catalog pointer. Exercise both independently validated identities.
+	origStore := f.claim.database.catalog.getReplicatedShardStore()
+	badStore := origStore.Clone()
+	badStore.RelationManifestDigest[0] ^= 1
+	corrupted := false
 	for _, mutate := range []func(){
-		func() { f.claim.database.catalog.ReplicatedShardStore.RelationManifestDigest[0] ^= 1 },
+		func() {
+			corrupted = !corrupted
+			if corrupted {
+				f.claim.database.catalog.setReplicatedShardStore(&badStore)
+			} else {
+				f.claim.database.catalog.setReplicatedShardStore(origStore)
+			}
+		},
 		func() { f.claim.identity.ValidationDigest[0] ^= 1 },
 	} {
 		run(true)

@@ -5,6 +5,7 @@ package driver
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -206,18 +207,37 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 						Materialized: true,
 					},
 				}),
-				ReplicatedShardStore: &ReplicatedShardStoreIdentity{
-					UserTable:       "items",
-					UserPrimaryKeys: []string{"/id"},
-					RelationCount:   1,
-					Relations: []ReplicatedShardRelationIdentity{{
-						Relation: 1,
-						Kind:     ReplicatedShardRelationJSON,
-						Table:    "items",
-					}},
-				},
-				ReplicatedApply: &replicatedApplyMeta{},
 			}
+			rs := &ReplicatedShardStoreIdentity{
+				Format: ReplicatedShardStoreFormat,
+				Binding: ReplicatedShardStoreBinding{
+					ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
+					TopologyRecoveryEpoch: 1, Distribution: "d", Shard: "s",
+					AllocationGeneration: 1, ShardIncarnation: [16]byte{3},
+					GroupID: [16]byte{4}, MemberID: 1, StoreID: [16]byte{5},
+					Authority: ReplicatedAuthorityProfile{
+						ActivePolicyGeneration: 1, ProtectionEpoch: 1,
+						OwnershipEpoch: 1, SchemaGeneration: 1,
+						RoutingVersion: 1, RouteGeneration: 1,
+					},
+				},
+				LogID:           [16]byte{6},
+				UserTable:       "items",
+				UserStorage:     strings.Repeat("a", storageIdentityBytes*2),
+				UserPrimaryKeys: []string{"/id"},
+				UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 1024, MaxBatchDocuments: 1, MaxBatchBytes: 2048},
+				Sidecars:        ReplicatedShardStoreSidecarProfile{UserRecoveryJournalBytes: ReplicatedUserRecoveryJournalBytes, TransactionMarkerBytes: 1 << 20},
+				RelationCount:   1,
+				Relations: []ReplicatedShardRelationIdentity{{
+					Relation: 1,
+					Kind:     ReplicatedShardRelationJSON,
+					Table:    "items",
+					Storage:  strings.Repeat("a", storageIdentityBytes*2),
+					Limits:   ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 1024, MaxBatchDocuments: 1, MaxBatchBytes: 2048},
+				}},
+			}
+			target.setReplicatedShardStore(rs)
+			target.setReplicatedApply(&replicatedApplyMeta{Format: ReplicatedApplyFormat})
 			dirSQL := FormatReplicatedGlobalIndexDDLSQL(tc.sql, ReplicatedGlobalIndexDDLDirective{
 				IndexID:    42,
 				Relation:   "items__" + tc.name,
@@ -228,14 +248,14 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 				t.Fatalf("PrepareDML: %v", err)
 			}
 			defer stmt.Release()
-			_, noOp, err := target.lowerReplicatedSchemaDDL(stmt)
+			_, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(stmt, rs)
 			if err != nil || noOp {
 				t.Fatalf("lowerReplicatedSchemaDDL: noOp=%t err=%v", noOp, err)
 			}
-			if len(target.ReplicatedShardStore.Relations) != 2 {
-				t.Fatalf("relations len = %d, want 2", len(target.ReplicatedShardStore.Relations))
+			if len(rs.Relations) != 2 {
+				t.Fatalf("relations len = %d, want 2", len(rs.Relations))
 			}
-			rel := target.ReplicatedShardStore.Relations[1]
+			rel := rs.Relations[1]
 			if rel.Kind != ReplicatedShardRelationGlobalIndex || !rel.Unique || rel.KeyArity != tc.wantArity {
 				t.Fatalf("relation = %+v, want unique global index KeyArity=%d", rel, tc.wantArity)
 			}

@@ -142,7 +142,7 @@ func (a *ReplicatedApply) CaptureWALBase(
 		return nil, ErrReplicatedApplyBusy
 	}
 	group := core.checkpointGroup
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	if group == nil || base == nil || base.RelationCount == 0 {
 		core.mu.Unlock()
 		return nil, ErrReplicatedApplyMismatch
@@ -311,7 +311,7 @@ func (a *ReplicatedApply) ValidateWALBasePreparation(
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return err
 	}
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	if core.checkpointGroup == nil || base == nil ||
 		!a.matchesWALBaseManifest(certificate.Manifest, *base) {
 		return ErrReplicatedApplyMismatch
@@ -327,10 +327,11 @@ var errWALBaseCaptureMoved = errors.New("vibedb: a schema change wrote its captu
 // captureGenerationLocked identifies the content of the capture table. A
 // schema build changes it without moving Applied.
 func (d *database) captureGenerationLocked() uint64 {
-	if d.replicatedCaptureTable == nil {
+	capture := d.getReplicatedCaptureTable()
+	if capture == nil {
 		return 0
 	}
-	return d.replicatedCaptureTable.Generation()
+	return capture.Generation()
 }
 
 func (a *ReplicatedApply) openWALBasePreparation(
@@ -397,7 +398,7 @@ func (a *ReplicatedApply) PublishWALGenerationSelection(
 		core.mu.Unlock()
 		return ErrReplicatedApplyBusy
 	}
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	if core.checkpointGroup == nil || base == nil ||
 		!a.matchesWALBaseManifest(certificate.Manifest, *base) {
 		core.mu.Unlock()
@@ -480,7 +481,7 @@ func (a *ReplicatedApply) SettleGenerationActivation(
 		return ErrReplicatedApplyBusy
 	}
 	group := core.checkpointGroup
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	if group == nil || base == nil || base.RelationCount == 0 ||
 		!a.matchesWALBaseManifest(certificate.Manifest, *base) ||
 		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) {
@@ -534,7 +535,7 @@ func (a *ReplicatedApply) LatchGenerationActivation(
 	if a.walBaseState == walBaseCaptureActive || a.walBaseState == walBaseSelectActive {
 		return ErrReplicatedApplyBusy
 	}
-	base := core.catalog.ReplicatedShardStore
+	base := core.catalog.getReplicatedShardStore()
 	if core.checkpointGroup == nil || base == nil || base.RelationCount == 0 ||
 		!a.matchesWALBaseManifest(certificate.Manifest, *base) ||
 		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) ||

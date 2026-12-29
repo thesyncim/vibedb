@@ -344,7 +344,8 @@ func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 		{key: "a", document: sameDocs[0]},
 		{key: "b", document: sameDocs[1]},
 	}
-	c := conn{routing: router}
+	c := conn{}
+	c.setClusterRouter(router)
 
 	if err := c.routeInsertSeedsWithBinding(binding, seeds); err != nil {
 		t.Fatal(err)
@@ -385,16 +386,16 @@ func TestPlacedInsertStreamingRoutingIsAtomicAndZeroAllocation(t *testing.T) {
 	allocs = testing.AllocsPerRun(1_000, func() {
 		routeErr = unplaced.routeInsertSeedsWithBinding(nil, seeds)
 	})
-	if routeErr != nil || allocs != 0 || unplaced.routing != nil {
+	if routeErr != nil || allocs != 0 || unplaced.clusterRouterRaw() != nil {
 		t.Fatalf("unplaced seed route = %v, %.2f allocs, router=%p",
-			routeErr, allocs, unplaced.routing)
+			routeErr, allocs, unplaced.clusterRouterRaw())
 	}
 	allocs = testing.AllocsPerRun(1_000, func() {
 		routeErr = unplaced.routeInsertStagedWithBinding(nil, staged)
 	})
-	if routeErr != nil || allocs != 0 || unplaced.routing != nil {
+	if routeErr != nil || allocs != 0 || unplaced.clusterRouterRaw() != nil {
 		t.Fatalf("unplaced transaction route = %v, %.2f allocs, router=%p",
-			routeErr, allocs, unplaced.routing)
+			routeErr, allocs, unplaced.clusterRouterRaw())
 	}
 
 	got := insertSelectStagedRowBytesFor(
@@ -534,7 +535,8 @@ func BenchmarkInsertSelectPublicationStreamingRouting(b *testing.B) {
 	staged := []stagedTxMutation{{key: "stable", document: document}}
 
 	b.Run("placed seeds warmed", func(b *testing.B) {
-		c := conn{routing: distribution.NewRouter()}
+		c := conn{}
+		c.setClusterRouter(distribution.NewRouter())
 		if err := c.routeInsertSeedsWithBinding(binding, seeds); err != nil {
 			b.Fatal(err)
 		}
@@ -547,7 +549,8 @@ func BenchmarkInsertSelectPublicationStreamingRouting(b *testing.B) {
 		}
 	})
 	b.Run("placed transaction warmed", func(b *testing.B) {
-		c := conn{routing: distribution.NewRouter()}
+		c := conn{}
+		c.setClusterRouter(distribution.NewRouter())
 		if err := c.routeInsertStagedWithBinding(binding, staged); err != nil {
 			b.Fatal(err)
 		}

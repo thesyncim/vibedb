@@ -17,9 +17,20 @@ import (
 )
 
 func validateReplicatedCatalog(catalog catalogFile) error {
-	r := catalog.getReplicatedShardStore()
+	r, err := catalog.getReplicatedShardStoreErr()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrReplicatedShardStoreProfile, err)
+	}
+	apply, err := catalog.getReplicatedApplyErr()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrReplicatedApplyMismatch, err)
+	}
+	childApply, err := catalog.getReplicatedChildApplyErr()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrReplicatedApplyMismatch, err)
+	}
 	if r == nil {
-		if catalog.getReplicatedApply() != nil || catalog.getReplicatedChildApply() != nil {
+		if apply != nil || childApply != nil {
 			return fmt.Errorf("%w: replicated apply requires a replicated shard binding", ErrReplicatedApplyMismatch)
 		}
 		return nil
@@ -27,17 +38,20 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 	if err := validateReplicatedShardStoreIdentity(*r); err != nil {
 		return err
 	}
-	if catalog.getReplicatedApply() != nil && catalog.getReplicatedChildApply() != nil {
+	if apply != nil && childApply != nil {
 		return ErrReplicatedApplyMismatch
 	}
-	if err := catalog.getReplicatedChildApply().validate(r); err != nil {
+	if err := childApply.validate(r); err != nil {
 		return err
 	}
-	local := catalog.getShardStore()
+	local, err := catalog.getShardStoreErr()
+	if err != nil {
+		return fmt.Errorf("%w: local shard identity: %v", ErrReplicatedShardStoreProfile, err)
+	}
 	if local == nil {
 		return fmt.Errorf("%w: local shard identity is missing", ErrReplicatedShardStoreProfile)
 	}
-	if catalog.getShardStoreFence() != nil {
+	if catalog.hasShardStoreFence() {
 		return fmt.Errorf("%w: local serving fence is present", ErrReplicatedShardStoreProfile)
 	}
 	if r.LogID != local.LogID || r.Binding.Distribution != string(local.Distribution) ||

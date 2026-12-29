@@ -237,7 +237,7 @@ func (c *conn) lookupPersistentPropertyGraphFast(ctx context.Context, name strin
 		}
 		return c.temps.propertyGraphs.get(name), nil, nil, nil
 	}
-	if c.db == nil || c.pointRead != nil {
+	if c.db == nil || c.pointExecution() != nil {
 		return nil, nil, nil, nil
 	}
 	if c.tx != nil && c.tx.ddl != nil && c.tx.ddl.propertyGraphsCloned {

@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -135,10 +134,6 @@ type dbConnector struct {
 	db     *database
 	closed bool
 	refs   int
-	// exclusive is held only by a non-serving replicated child stage and the
-	// apply claim produced directly from it. It prevents SQL readers from racing
-	// in-place image construction or the immediate Raft ownership handoff.
-	exclusive bool
 }
 
 const (
@@ -252,10 +247,12 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	c.refs++
 	cn := &conn{
 		db: c.db, owner: c,
-		directWritesFenced: c.db.catalog.getReplicatedShardStore() != nil,
 		exec: query.Exec{Options: query.ExecOptions{
 			Workers: driverQueryWorkers,
 		}},
+	}
+	if c.db.catalog.hasReplicatedShardStore() {
+		cn.setDirectWritesFenced(true)
 	}
 	cn.sequences.Source = connSequences{cn}
 	cn.exec.Options.Sequences = &cn.sequences
@@ -334,7 +331,6 @@ type conn struct {
 	runtimeArgs           []any
 	pointDocs             store.Segment
 	pointSource           query.ValidatedRawSource
-	pointRead             *replicatedPointExecution
 	pointRaw              []byte
 	pointKeyRaw           []byte
 	pointKeyEnds          []int
@@ -376,14 +372,10 @@ type conn struct {
 	// pinnedNames is scratch space for one statement's executable closure
 	// during a scoped begin. It is consumed synchronously before the next
 	// begin and never retained, so scope resolution allocates nothing.
-	pinnedNames []string
-	rowset      rows
-	tx          *tx
-	owner       *dbConnector
-	// routing is the per-connection Router used by the cluster facade's write
-	// preflight. It is created on first placed write and stays nil for the
-	// default single-store path.
-	routing          *distribution.Router
+	pinnedNames      []string
+	rowset           rows
+	tx               *tx
+	owner            *dbConnector
 	sequences        sequence.Session
 	temps            *tempCatalog
 	activeRole       string
@@ -405,10 +397,6 @@ type conn struct {
 	argsRawValidated bool
 	open             bool
 	closed           bool
-	// directWritesFenced is immutable for this connection. Bind holds the
-	// connector lock and requires refs==0, so Connect either precedes bind and
-	// makes it return Busy, or observes the durable replicated binding here.
-	directWritesFenced bool
 	// retainReadPreparation is enabled only during private cache preparation.
 	retainReadPreparation bool
 	querySnapInUse        bool
@@ -820,7 +808,7 @@ func (c *conn) Close() error {
 	}
 	c.portals.release()
 	c.temps = nil
-	c.routing = nil
+	c.releaseClusterState()
 	c.activeRole = ""
 	return err
 }

@@ -124,7 +124,7 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 	if err != nil || !found || revision != 2 || rows != 1 {
 		t.Fatalf("reopened status = revision %d rows %d found %v err %v", revision, rows, found, err)
 	}
-	assertDistributedTransactionStateProfile(t, db.connector.db.distributedTxnTable)
+	assertDistributedTransactionStateProfile(t, db.connector.db.getDistributedTxnTable())
 }
 
 func TestDistributedTargetStateCodecGoldenBoundaries(t *testing.T) {

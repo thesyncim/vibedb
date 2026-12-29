@@ -14,7 +14,7 @@ import (
 )
 
 func (s *stmt) vrs1QueryEligible() bool {
-	if s.query == nil || s.conn == nil || s.conn.db == nil || s.conn.pointRead != nil ||
+	if s.query == nil || s.conn == nil || s.conn.db == nil || s.conn.pointExecution() != nil ||
 		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.clock.depth != 0 ||
 		s.mutationCTE || s.mutation != nil || s.explain || s.referencesGraph ||
 		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||

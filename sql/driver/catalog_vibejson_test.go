@@ -18,10 +18,11 @@ func testCanonicalCatalogImage(t testing.TB) []byte {
 		"alpha": {PrimaryKey: "/key", Indexes: []indexMeta{{Name: "by_kind", Paths: []string{"/kind"}}}},
 	}), Views: testNameTable(map[string]*viewMeta{
 		"active": {Query: "SELECT id FROM zeta", Outputs: []string{"id"}, TableDependencies: []string{"zeta"}},
-	}), ShardStore: &ShardStoreIdentity{
+	})}
+	catalog.setShardStore(&ShardStoreIdentity{
 		Distribution: "catalog-distribution", Shard: "catalog-shard",
 		AllocationGeneration: 1, LogID: [16]byte{1},
-	}}
+	})
 	encoded := catalogFileVibe(catalog)
 	raw, err := vibejson.Marshal(&encoded)
 	if err != nil {
@@ -43,7 +44,8 @@ func TestCatalogVibeJSONCanonicalOwnershipAndTrailingRejection(t *testing.T) {
 	if got := catalogFile(decoded).Tables.get("alpha").PrimaryKey; got != "/key" {
 		t.Fatalf("decoded catalog aliases caller bytes: %q", got)
 	}
-	if got := catalogFile(decoded).ShardStore.Distribution; got != "catalog-distribution" {
+	cat := catalogFile(decoded)
+	if got := cat.getShardStore().Distribution; got != "catalog-distribution" {
 		t.Fatalf("nested identity aliases caller bytes: %q", got)
 	}
 	reencoded, err := vibejson.Marshal(&decoded)
@@ -137,7 +139,8 @@ func TestCatalogVibeEncoderUsesCallerCapacityAndRejectsMalformedNestedMetadata(t
 	if encodeErr != nil || len(raw) == 0 || cap(raw) != bound {
 		t.Fatalf("catalog encoder did not retain caller capacity: bytes=%d cap=%d bound=%d err=%v", len(raw), cap(raw), bound, encodeErr)
 	}
-	malformed := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2}}
+	malformed := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{})}
+	malformed.setReplicatedShardStore(&ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2})
 	deferred := func() (raw []byte, err error, recovered any) {
 		defer func() { recovered = recover() }()
 		raw, err = malformed.MarshalJSON()

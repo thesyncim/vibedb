@@ -138,7 +138,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	var fold foldBuffer
 	if t.done || t.readOnly || t.hasPendingDDL() || t.isolation == IsolationSerializable ||
 		t.primaryMutationGuard != nil || len(t.savepoints) > 0 ||
-		db.replicatedApplyTable != nil || db.replicatedChildStageClaim != nil ||
+		db.getReplicatedApplyTable() != nil || db.getReplicatedChildStageClaim() != nil ||
 		c.clusterBinding(tableName) != nil ||
 		(c.temps != nil && c.temps.tables.get(fold.lower(tableName)) != nil) {
 		return nil, false, nil

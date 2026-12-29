@@ -54,11 +54,11 @@ func (activeReplicationHooks) IsSystemTable(name string) bool {
 }
 
 func (activeReplicationHooks) HasReplicatedApply(d *database) bool {
-	return d != nil && d.replicatedApplyTable != nil
+	return d != nil && d.getReplicatedApplyTable() != nil
 }
 
 func (activeReplicationHooks) HasChildStageClaim(d *database) bool {
-	return d != nil && d.replicatedChildStageClaim != nil
+	return d != nil && d.getReplicatedChildStageClaim() != nil
 }
 
 func (activeReplicationHooks) HasActiveReadCut(state *txTable) bool {

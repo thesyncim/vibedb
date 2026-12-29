@@ -31,7 +31,7 @@ type simpleMultiInsertPlan struct {
 
 func (c *conn) tryExecSimpleMultiInsert(ctx context.Context, src string) (sqldriver.Result, bool, error) {
 	if c == nil || c.db == nil || c.open || c.tx != nil || c.memory != nil ||
-		c.activeRole != "" || c.clock.depth != 0 || c.pointRead != nil ||
+		c.activeRole != "" || c.clock.depth != 0 || c.pointExecution() != nil ||
 		c.exec.Options.Graph != nil {
 		return nil, false, nil
 	}

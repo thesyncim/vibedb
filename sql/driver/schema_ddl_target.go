@@ -147,18 +147,18 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	target := catalogFile(decoded)
+	identity := target.getReplicatedShardStore()
 	var sourceRelByTable bytemap.Table[replication.RelationID]
-	sourceRelByTable.Reserve(len(target.ReplicatedShardStore.Relations))
-	for _, rel := range target.ReplicatedShardStore.Relations {
+	sourceRelByTable.Reserve(len(identity.Relations))
+	for _, rel := range identity.Relations {
 		sourceRelByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
 	}
-	transform, noOp, err := target.lowerReplicatedSchemaDDLWithTransform(statement)
+	transform, noOp, err := target.lowerReplicatedSchemaDDLForIdentity(statement, identity)
 	defer transform.close()
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLTarget{NoOp: noOp}, err
 	}
 	truncate := transform.truncate
-	identity := target.ReplicatedShardStore
 	if identity.RelationSchemaGeneration == ^uint64(0) || identity.Binding.Authority.SchemaGeneration == ^uint64(0) {
 		return result, ErrReplicatedSchemaCatalogImage
 	}
@@ -179,11 +179,12 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		meta := target.Tables.get(relation.Table)
 		meta.Storage, relation.Storage, meta.Materialized = storage, storage, true
 	}
-	target.refreshSchemaDDLTargetIdentity()
+	target.refreshSchemaDDLTargetIdentity(identity)
 	if reserve != nil {
 		if err := reserve(&target); err != nil {
 			return result, err
 		}
+		identity = target.getReplicatedShardStore()
 	}
 	created := make([]string, 0, len(identity.Relations))
 	defer func() {
@@ -305,15 +306,20 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	return ReplicatedSchemaDDLTarget{Catalog: raw, Proof: proof}, nil
 }
 
-func (target *catalogFile) refreshSchemaDDLTargetIdentity() {
-	identity := target.ReplicatedShardStore
+func (target *catalogFile) refreshSchemaDDLTargetIdentity(identity *ReplicatedShardStoreIdentity) {
+	if identity == nil {
+		identity = target.getReplicatedShardStore()
+	}
 	identity.RelationCount = uint16(len(identity.Relations))
 	identity.UserStorage = identity.Relations[0].Storage
 	meta := target.Tables.get(identity.UserTable)
 	identity.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(meta.Indexes)
 	identity.Relations[0].SchemaDigest = meta.replicatedDigest()
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(*identity)
-	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(*identity, target.ReplicatedApply.Placement)
+	target.setReplicatedShardStore(identity)
+	apply := target.getReplicatedApply()
+	apply.ValidationDigest = replicatedApplyProfileDigest(*identity, apply.Placement)
+	target.setReplicatedApply(apply)
 }
 
 // ReplicatedGlobalIndexDDLDirective carries coordinator-allocated global-index

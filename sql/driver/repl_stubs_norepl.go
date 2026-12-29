@@ -224,16 +224,24 @@ type replicatedStoreIdentityVibe struct {
 	identity ReplicatedShardStoreIdentity
 }
 
-func (v replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+func (v *replicatedStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
+}
+
+func (v *replicatedStoreIdentityVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
 }
 
 type replicatedApplyMetaVibe struct {
 	meta replicatedApplyMeta
 }
 
-func (v replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
+func (v *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	return w.RawUnchecked(`{}`)
+}
+
+func (v *replicatedApplyMetaVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return c, errNoReplBuild
 }
 
 func (d *database) replicatedApplyPath(*replicatedApplyMeta) string   { return "" }
@@ -254,7 +262,7 @@ func validateReplicatedCatalog(c catalogFile) error {
 	return nil
 }
 func (d *database) validateReplicatedCatalog() error {
-	if d != nil && (d.catalog.getReplicatedShardStore() != nil || d.catalog.getReplicatedApply() != nil || d.catalog.getReplicatedChildApply() != nil) {
+	if d != nil && (d.catalog.hasReplicatedShardStore() || d.catalog.hasReplicatedApply() || d.catalog.hasReplicatedChildApply()) {
 		return errNoReplBuild
 	}
 	return nil

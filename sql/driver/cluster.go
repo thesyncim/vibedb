@@ -189,10 +189,12 @@ func (c *conn) clusterBinding(table string) *placementBinding {
 // Router per connection is safe because database/sql never uses a connection
 // concurrently, and the Router reuses scratch buffers across calls.
 func (c *conn) clusterRouter() *distribution.Router {
-	if c.routing == nil {
-		c.routing = distribution.NewRouter()
+	if r := c.clusterRouterRaw(); r != nil {
+		return r
 	}
-	return c.routing
+	r := distribution.NewRouter()
+	c.setClusterRouter(r)
+	return r
 }
 
 // routeInsertDocuments routes every post-coercion document of a placed insert to

@@ -261,7 +261,7 @@ func (core *database) validateGlobalIndexRelationLocked(
 			ErrGlobalIndexRelation, relation,
 		)
 	}
-	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
+	replicatedRelation, replicated := core.catalog.getReplicatedShardStore().globalIndexRelation(relation)
 	if (requireReplicated && !replicated) || (replicated && replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex) {
 		return nil, false, fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
 	}

@@ -124,8 +124,8 @@ func activateAndReopenReplicatedSchemaTarget(
 	if err != nil {
 		t.Fatal(err)
 	}
-	nextIdentity := catalog.ReplicatedShardStore.Clone()
-	applyID := catalog.ReplicatedApply.identity()
+	nextIdentity := catalog.getReplicatedShardStore().Clone()
+	applyID := catalog.getReplicatedApply().identity()
 	if err = errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}

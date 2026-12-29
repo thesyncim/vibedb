@@ -49,7 +49,7 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	if err := d.stagedFailureError(); err != nil {
 		return err
 	}
-	if d.bulkLoad || d.cluster != nil || d.catalog.ReplicatedShardStore != nil || d.catalog.ShardStore != nil || d.catalog.Sequences.len()+d.catalog.Roles.len()+d.catalog.Grants.len() > 0 {
+	if d.bulkLoad || d.clusterRoutingState() != nil || d.catalog.hasReplicatedShardStore() || d.catalog.hasShardStore() || d.catalog.Sequences.len()+d.catalog.Roles.len()+d.catalog.Grants.len() > 0 {
 		return errors.New("snapshot requires a standalone catalog without sequences or roles")
 	}
 	if err := d.settleCatalogLocked(); err != nil {

@@ -61,7 +61,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 	identity, err := db.BindReplicatedShardStore(binding, "employees")
 	if errors.Is(err, storeio.ErrStrictAllocationUnsupported) {
 		core := db.connector.db
-		if !identity.IsZero() || core.catalog.ReplicatedShardStore != nil || core.tables.get("employees").collection != nil {
+		if !identity.IsZero() || core.catalog.hasReplicatedShardStore() || core.tables.get("employees").collection != nil {
 			t.Fatal("unsupported allocation retained a partial bind")
 		}
 		t.Skip("strict allocation requires Linux; exercised in Docker")

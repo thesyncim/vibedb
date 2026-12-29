@@ -21,7 +21,7 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := catalog.ReplicatedShardStore
+			base := catalog.getReplicatedShardStore()
 			if shape.local {
 				catalog.Tables.get(base.UserTable).Indexes = []indexMeta{{Name: "by_email", Paths: []string{"/email"}}}
 				base.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(catalog.Tables.get(base.UserTable).Indexes)
@@ -50,8 +50,9 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 					t.Fatal(err)
 				}
 				meta := replicatedApplyMetaFromIdentity(apply)
-				catalog.ReplicatedApply = &meta
-				catalog.ReplicatedChildApply = nil
+				catalog.setReplicatedShardStore(base)
+				catalog.setReplicatedApply(&meta)
+				catalog.setReplicatedChildApply(nil)
 				raw, err := appendCatalogJSON(nil, catalog)
 				if err != nil {
 					t.Fatal(err)
@@ -73,8 +74,10 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				if err != nil || !bytes.Equal(again, raw) {
 					t.Fatalf("catalog roundtrip changed: %v", err)
 				}
-				catalog.ReplicatedApply.Placement.Range.Start = distribution.KeyspacePoint{0x80}
-				catalog.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(*base, catalog.ReplicatedApply.Placement)
+				applyMeta := catalog.getReplicatedApply()
+				applyMeta.Placement.Range.Start = distribution.KeyspacePoint{0x80}
+				applyMeta.ValidationDigest = replicatedApplyProfileDigest(*base, applyMeta.Placement)
+				catalog.setReplicatedApply(applyMeta)
 				narrowRaw, err := appendCatalogJSON(nil, catalog)
 				if err != nil {
 					t.Fatal(err)

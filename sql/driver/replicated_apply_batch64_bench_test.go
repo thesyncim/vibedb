@@ -335,8 +335,8 @@ func newReplicatedApplyBatch64Fixture(
 	core := database.connector.db
 	core.mu.RLock()
 	group := core.checkpointGroup
-	system := core.replicatedApplyTable
-	capture := core.replicatedCaptureTable
+	system := core.getReplicatedApplyTable()
+	capture := core.getReplicatedCaptureTable()
 	userTable := core.tables.get(identity.UserTable)
 	core.mu.RUnlock()
 	if group == nil || system == nil || capture != nil || userTable == nil || userTable.collection == nil {

@@ -20,7 +20,7 @@ func (c *catalogFile) migrateFormatOnOpen() (int, error) {
 	}
 	if steps > 0 {
 		c.ensureObjectMaps()
-		if c.ReplicatedShardStore == nil && c.ShardStore == nil {
+		if !c.hasReplicatedShardStore() && !c.hasShardStore() {
 			c.FormatVersion = "1.1"
 		}
 	}

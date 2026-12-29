@@ -116,7 +116,7 @@ func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
 
 func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
 	if s.query == nil || s.conn == nil || s.conn.db == nil ||
-		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.pointRead != nil ||
+		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.pointExecution() != nil ||
 		s.conn.columns != nil || s.conn.clock.depth != 0 ||
 		s.mutation != nil || s.mutationCTE || s.explain || s.views != nil ||
 		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||

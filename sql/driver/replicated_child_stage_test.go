@@ -218,7 +218,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("invalid artifact options activation = %+v, %v", result, err)
 	}
 	core.mu.RLock()
-	if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil {
+	if core.catalog.hasReplicatedApply() || core.getReplicatedApplyTable() != nil {
 		core.mu.RUnlock()
 		t.Fatal("artifact preflight failure published hidden apply storage")
 	}
@@ -400,7 +400,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	}
 	core.mu.RLock()
 	if core.tables.get("docs").collection != finalTable ||
-		core.replicatedChildStageClaim != nil || core.replicatedApplyClaim != activated.Apply {
+		core.getReplicatedChildStageClaim() != nil || core.getReplicatedApplyClaim() != activated.Apply {
 		core.mu.RUnlock()
 		t.Fatal("activation copied user storage or failed claim handoff")
 	}

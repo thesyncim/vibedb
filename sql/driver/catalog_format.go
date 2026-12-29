@@ -18,7 +18,7 @@ var catalogFormatMigrations = func() *clusterversion.FormatMigrationRegistry[*ca
 		// Standalone catalogs record the upgraded format_version explicitly;
 		// replicated shard catalogs keep empty format_version if originally
 		// unversioned so canonical shard image digests stay byte-identical.
-		if c.ReplicatedShardStore == nil && c.ShardStore == nil {
+		if !c.hasReplicatedShardStore() && !c.hasShardStore() {
 			c.FormatVersion = clusterversion.FormatV1_1.String()
 		}
 		return nil

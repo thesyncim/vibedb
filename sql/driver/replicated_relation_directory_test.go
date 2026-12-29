@@ -111,9 +111,10 @@ func (r *relationStepReplica) addedRelations() []string {
 	core := r.db.connector.db
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	names := make([]string, len(core.replicatedRelations))
-	for i := range core.replicatedRelations {
-		names[i] = core.replicatedRelations[i].entry.Name
+	replicatedRelations := core.getReplicatedRelations()
+	names := make([]string, len(replicatedRelations))
+	for i := range replicatedRelations {
+		names[i] = replicatedRelations[i].entry.Name
 	}
 	return names
 }
@@ -236,7 +237,7 @@ func TestReplicatedApplyRelationStepCreatesStorageOnEveryReplica(t *testing.T) {
 		}
 		core := replicas[i].db.connector.db
 		core.mu.RLock()
-		rows := core.replicatedRelations[0].table.Len()
+		rows := core.getReplicatedRelations()[0].table.Len()
 		core.mu.RUnlock()
 		if rows != 1 {
 			t.Fatalf("replica %d added relation holds %d rows", i, rows)

@@ -132,7 +132,7 @@ func (l *writerLock) await(ctx context.Context, try func() bool) error {
 // lock is given up, by unlockWriter. It settles what the statement would not
 // expect to find held, and reports whether t's changes are held.
 func (d *database) holdWritesLocked(name string, t *table) bool {
-	if t.collection == nil || t.isColumnar() || d.catalog.ReplicatedShardStore != nil ||
+	if t.collection == nil || t.isColumnar() || d.catalog.hasReplicatedShardStore() ||
 		d.stageHasDerivedIndexesLocked(name) {
 		d.mu.settle(nil)
 		return false

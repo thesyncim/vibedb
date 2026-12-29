@@ -350,7 +350,7 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, applyID := *catalog.ReplicatedShardStore, catalog.ReplicatedApply.identity()
+	target, applyID := *catalog.getReplicatedShardStore(), catalog.getReplicatedApply().identity()
 	if err := errors.Join(claim.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}

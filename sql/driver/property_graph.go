@@ -442,7 +442,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 		}
 		return nil
 	}
-	if c.db == nil || c.pointRead != nil {
+	if c.db == nil || c.pointExecution() != nil {
 		return errors.New("vibedb: session graph needs local tables")
 	}
 	if err := c.db.checkRolePrivilege(c.activeRole, p.Vertices, uint8(sqlast.PrivSelect)); err != nil {

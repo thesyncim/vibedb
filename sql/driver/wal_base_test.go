@@ -184,12 +184,12 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 	core.mu.RLock()
 	group := core.checkpointGroup
 	members := []durable.NamedTable{
-		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
+		{Name: replicatedstate.SystemTableName, Table: core.getReplicatedApplyTable()},
 		{Name: "docs", Table: core.tables.get("docs").collection},
 	}
-	if core.replicatedCaptureTable != nil {
+	if core.getReplicatedCaptureTable() != nil {
 		members = append(members, durable.NamedTable{
-			Name: replicatedstate.TransitionCaptureTableName, Table: core.replicatedCaptureTable,
+			Name: replicatedstate.TransitionCaptureTableName, Table: core.getReplicatedCaptureTable(),
 		})
 	}
 	core.mu.RUnlock()

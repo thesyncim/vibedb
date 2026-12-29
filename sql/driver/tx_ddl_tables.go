@@ -112,7 +112,7 @@ func (t *tx) stageCreateTable(
 	if err != nil {
 		return nil, err
 	}
-	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
+	if err := d.clusterRoutingState().validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
 	}
 

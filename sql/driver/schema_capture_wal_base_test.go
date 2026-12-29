@@ -190,14 +190,14 @@ func TestSchemaCleanupWaitsForSelectedCheckpoint(t *testing.T) {
 	if drained, err := DrainPublishedReplicatedSchemaSource(path, command); err != nil || !drained {
 		t.Fatalf("drain=%v err=%v", drained, err)
 	}
-	rows := claim.database.replicatedCaptureTable.Len()
+	rows := claim.database.getReplicatedCaptureTable().Len()
 	claim.walBaseState = walBaseSelectPending
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if done, err := claim.ReclaimReplicatedSchemaCapture(ctx, command, 1024); done || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cleanup during settlement: done=%v err=%v", done, err)
 	}
-	if claim.database.replicatedCaptureTable.Len() != rows {
+	if claim.database.getReplicatedCaptureTable().Len() != rows {
 		t.Fatal("cleanup removed rows the checkpoint has to be compared with")
 	}
 	finished := make(chan error, 1)
@@ -241,7 +241,7 @@ func TestDiscardOrphanedShadowWithoutCapture(t *testing.T) {
 	}
 	// Simulate an older binary that lost the uncheckpointed capture header on SIGKILL.
 	var key [8]byte
-	raw, ok, err := claim.database.replicatedCaptureTable.AppendRaw(nil, key[:])
+	raw, ok, err := claim.database.getReplicatedCaptureTable().AppendRaw(nil, key[:])
 	if err != nil || !ok {
 		t.Fatalf("capture header missing: ok=%v err=%v", ok, err)
 	}
@@ -250,7 +250,7 @@ func TestDiscardOrphanedShadowWithoutCapture(t *testing.T) {
 		t.Fatalf("clear capture header: done=%v err=%v", done, err)
 	}
 	claim.schemaCapture = nil
-	if claim.database.replicatedCaptureTable.Len() != 0 {
+	if claim.database.getReplicatedCaptureTable().Len() != 0 {
 		t.Fatal("capture table still non-empty")
 	}
 	if err := claim.DiscardReplicatedSchemaDDLShadow(t.Context(), [32]byte{105}); !errors.Is(err, ErrReplicatedSchemaDDLConflict) {

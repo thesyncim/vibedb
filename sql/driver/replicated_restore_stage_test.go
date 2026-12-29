@@ -131,7 +131,7 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 
 	core := target.connector.db
 	core.mu.RLock()
-	if core.replicatedApplyTable.Len() != 0 || core.replicatedCaptureTable.Len() != 0 {
+	if core.getReplicatedApplyTable().Len() != 0 || core.getReplicatedCaptureTable().Len() != 0 {
 		core.mu.RUnlock()
 		t.Fatal("restore copied source system or capture authority")
 	}
@@ -209,7 +209,7 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	}
 	reopenedCore := reopened.connector.db
 	reopenedCore.mu.RLock()
-	capCol := reopenedCore.replicatedCaptureTable
+	capCol := reopenedCore.getReplicatedCaptureTable()
 	reopenedCore.mu.RUnlock()
 	if capCol != nil {
 		t.Fatalf("resumed restored bundle unexpectedly materialized capture table %p", capCol)

@@ -118,13 +118,17 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 		t.Fatal(err)
 	}
 	target := catalogFile(decoded)
-	target.ReplicatedShardStore.Binding.Authority.SchemaGeneration++
-	target.ReplicatedShardStore.RelationSchemaGeneration++
-	target.ReplicatedShardStore.RelationManifestDigest =
-		replicatedRelationManifestDigest(*target.ReplicatedShardStore)
-	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
-		*target.ReplicatedShardStore, target.ReplicatedApply.Placement,
+	rs := target.getReplicatedShardStore()
+	apply := target.getReplicatedApply()
+	rs.Binding.Authority.SchemaGeneration++
+	rs.RelationSchemaGeneration++
+	rs.RelationManifestDigest =
+		replicatedRelationManifestDigest(*rs)
+	apply.ValidationDigest = replicatedApplyProfileDigest(
+		*rs, apply.Placement,
 	)
+	target.setReplicatedShardStore(rs)
+	target.setReplicatedApply(apply)
 	targetRaw, err := appendCatalogJSON(nil, target)
 	if err != nil {
 		t.Fatal(err)
@@ -135,12 +139,16 @@ func TestReplicatedSchemaCatalogTargetFencesNonSchemaLineageChanges(t *testing.T
 		t.Fatalf("target witness = %+v, %v", witness, err)
 	}
 
-	target.ReplicatedShardStore.Binding.Authority.RoutingVersion++
-	target.ReplicatedShardStore.RelationManifestDigest =
-		replicatedRelationManifestDigest(*target.ReplicatedShardStore)
-	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
-		*target.ReplicatedShardStore, target.ReplicatedApply.Placement,
+	rs = target.getReplicatedShardStore()
+	apply = target.getReplicatedApply()
+	rs.Binding.Authority.RoutingVersion++
+	rs.RelationManifestDigest =
+		replicatedRelationManifestDigest(*rs)
+	apply.ValidationDigest = replicatedApplyProfileDigest(
+		*rs, apply.Placement,
 	)
+	target.setReplicatedShardStore(rs)
+	target.setReplicatedApply(apply)
 	targetRaw, err = appendCatalogJSON(nil, target)
 	if err != nil {
 		t.Fatal(err)

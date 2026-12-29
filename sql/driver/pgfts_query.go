@@ -222,7 +222,7 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 	if s.sidecar == nil || s.sidecar.pgftsPlan == nil || !s.sidecar.pgftsPlan.countOnly {
 		return nil, false, nil
 	}
-	if s.conn.tx != nil || s.conn.pointRead != nil || s.tempOp || s.hasTempDep ||
+	if s.conn.tx != nil || s.conn.pointExecution() != nil || s.tempOp || s.hasTempDep ||
 		s.explain || s.mutation != nil || s.views != nil || s.conn.columns != nil ||
 		s.query == nil || s.outputProcedure() != nil || s.portal != nil {
 		return nil, false, nil

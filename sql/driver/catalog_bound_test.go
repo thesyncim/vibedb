@@ -134,13 +134,17 @@ func TestCatalogSizePreflightAccountsForPlacementShardKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("base catalog bound: %v", err)
 	}
+	rs := catalog.getReplicatedShardStore()
+	apply := catalog.getReplicatedApply()
 	primary := "/" + strings.Repeat("x", 4096)
-	catalog.ReplicatedShardStore.UserPrimaryKeys = []string{primary}
-	catalog.Tables.get(catalog.ReplicatedShardStore.UserTable).PrimaryKey = primary
-	catalog.ReplicatedApply.Placement.ShardKeys = []string{primary}
-	catalog.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
-		*catalog.ReplicatedShardStore, catalog.ReplicatedApply.Placement,
+	rs.UserPrimaryKeys = []string{primary}
+	catalog.Tables.get(rs.UserTable).PrimaryKey = primary
+	apply.Placement.ShardKeys = []string{primary}
+	apply.ValidationDigest = replicatedApplyProfileDigest(
+		*rs, apply.Placement,
 	)
+	catalog.setReplicatedShardStore(rs)
+	catalog.setReplicatedApply(apply)
 	bound, err := catalogSizeUpperBound(catalog)
 	if err != nil {
 		t.Fatalf("catalog bound: %v", err)

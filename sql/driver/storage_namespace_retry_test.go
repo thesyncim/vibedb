@@ -112,10 +112,10 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 	claim, identity, err := db.openReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 		func(current *database) (bool, error) {
-			failedPath = current.replicatedApplyFile.Name()
+			failedPath = current.getReplicatedApplyFile().Name()
 			failedJournal = durable.RecoveryJournalPath(failedPath)
 			blocker = filepath.Join(failedJournal, "blocker")
-			failedTable := current.replicatedApplyTable
+			failedTable := current.getReplicatedApplyTable()
 			current.closeTable = func(got *durable.Table) error {
 				if got != failedTable {
 					return errors.New("closed the wrong replicated apply table")
@@ -153,9 +153,9 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 	}
 
 	core.mu.RLock()
-	applyMeta := core.catalog.ReplicatedApply
-	applyTable := core.replicatedApplyTable
-	applyFile := core.replicatedApplyFile
+	applyMeta := core.catalog.getReplicatedApply()
+	applyTable := core.getReplicatedApplyTable()
+	applyFile := core.getReplicatedApplyFile()
 	retired := append([]retiredTable(nil), core.retired...)
 	core.mu.RUnlock()
 	if applyMeta != nil || applyTable != nil || applyFile != nil {

@@ -100,14 +100,16 @@ func TestTriggerStatementReplicatedDDL(t *testing.T) {
 	v, _, _ := employeeValidator(t)
 	m := &tableMeta{Schema: schemaMetaFrom(v.schema)}
 	initial := m.replicatedDigest()
-	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
+	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m})}
+	rs := &ReplicatedShardStoreIdentity{UserTable: "employees"}
+	target.setReplicatedApply(&replicatedApplyMeta{})
 	apply := func(sql string) {
 		q, err := query.PrepareDML(sql)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer q.Release()
-		if _, _, err = target.lowerReplicatedSchemaDDL(q); err != nil {
+		if _, _, err = target.lowerReplicatedSchemaDDLForIdentity(q, rs); err != nil {
 			t.Fatal(err)
 		}
 	}

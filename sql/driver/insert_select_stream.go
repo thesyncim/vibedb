@@ -740,7 +740,7 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 		return false
 	}
 	d := c.db
-	if d.closed || d.replicatedApplyTable != nil || d.replicatedChildStageClaim != nil {
+	if d.closed || d.getReplicatedApplyTable() != nil || d.getReplicatedChildStageClaim() != nil {
 		return false
 	}
 	// Settle the catalog and revalidate the prepared view bindings first, as

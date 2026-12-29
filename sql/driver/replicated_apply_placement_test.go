@@ -302,7 +302,7 @@ func TestReplicatedApplyCapacityQualificationProfile(t *testing.T) {
 	storageKey[0] = 1
 	copy(storageKey[1:], digest[:])
 	core := database.connector.db
-	document, found, err := core.replicatedApplyTable.AppendRaw(nil, storageKey[:])
+	document, found, err := core.getReplicatedApplyTable().AppendRaw(nil, storageKey[:])
 	if err != nil || !found {
 		t.Fatalf("retained completion = %q, %t, %v", document, found, err)
 	}
@@ -370,7 +370,7 @@ func TestReplicatedApplyMaximumRetryWindowCreatesAndReopens(t *testing.T) {
 	if identity.SystemLimits != limits {
 		t.Fatalf("created maximum retry-window limits = %+v, want %+v", identity.SystemLimits, limits)
 	}
-	collection := database.connector.db.replicatedApplyTable
+	collection := database.connector.db.getReplicatedApplyTable()
 	if collection.MaxBatchDocuments() != limits.MaxBatchDocuments ||
 		collection.MaxBatchBytes() != limits.MaxBatchBytes {
 		t.Fatalf(
@@ -432,10 +432,11 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	hiddenPath := core.replicatedApplyPath(core.catalog.ReplicatedApply)
-	if core.catalog.ReplicatedApply == nil || core.replicatedApplyTable == nil ||
-		core.catalog.ReplicatedApply.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) ||
-		core.replicatedApplyTable.SealedRecoveryJournalBytes() !=
+	applyMeta := core.catalog.getReplicatedApply()
+	hiddenPath := core.replicatedApplyPath(applyMeta)
+	if applyMeta == nil || core.getReplicatedApplyTable() == nil ||
+		applyMeta.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) ||
+		core.getReplicatedApplyTable().SealedRecoveryJournalBytes() !=
 			identity.Sidecars.SystemRecoveryJournalBytes ||
 		core.catalog.Tables.len() != 1 || core.tables.get("docs") == nil {
 		core.mu.RUnlock()

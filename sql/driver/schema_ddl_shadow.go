@@ -165,7 +165,7 @@ func (a *ReplicatedApply) schemaDDLShadowSource() ([]byte, uint64, error) {
 		return nil, 0, err
 	}
 	raw, err := appendCatalogJSON(nil, a.database.catalog)
-	return raw, a.database.catalog.ReplicatedShardStore.RelationSchemaGeneration, err
+	return raw, a.database.catalog.getReplicatedShardStore().RelationSchemaGeneration, err
 }
 
 func (a *ReplicatedApply) lockSchemaDDLShadow(ctx context.Context) (*os.Root, func(), error) {

@@ -74,7 +74,7 @@ func corruptReplicatedApplyTableForTest(
 	core.mu.Lock()
 	defer core.mu.Unlock()
 	table := core.tables.get(identity.UserTable)
-	if core.checkpointGroup == nil || core.replicatedApplyTable == nil ||
+	if core.checkpointGroup == nil || core.getReplicatedApplyTable() == nil ||
 		table == nil || table.collection == nil {
 		t.Fatal("replicated apply checkpoint group is unavailable")
 	}
@@ -225,9 +225,9 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	core := database.connector.db
 	core.mu.RLock()
 	group := core.checkpointGroup
-	system := core.replicatedApplyTable
+	system := core.getReplicatedApplyTable()
 	user := core.tables.get(base.UserTable).collection
-	capture := core.replicatedCaptureTable
+	capture := core.getReplicatedCaptureTable()
 	core.mu.RUnlock()
 	if group == nil {
 		t.Fatal("replicated apply did not attach a checkpoint group")
@@ -517,8 +517,8 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	core.mu.RLock()
 	baseTable := core.tables.get("docs").collection
 	globalTable := core.tables.get("email_claims").collection
-	systemTable := core.replicatedApplyTable
-	captureTable := core.replicatedCaptureTable
+	systemTable := core.getReplicatedApplyTable()
+	captureTable := core.getReplicatedCaptureTable()
 	group := core.checkpointGroup
 	core.mu.RUnlock()
 	if group == nil || !group.Owns([]durable.NamedTable{

@@ -94,7 +94,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	if options.Workers == 0 {
 		options.Workers = driverQueryWorkers
 	}
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	state, err := newTransactionTableState(base.UserTable, layout, false)
 	if err != nil {
 		return nil, err
@@ -165,7 +165,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	proof *replicatedPointSessionProof,
 	trustedPoint bool,
 ) (transactionTableLayout, *table, ReplicatedShardRelationIdentity, error) {
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	if base == nil {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			ErrReplicatedApplyMismatch

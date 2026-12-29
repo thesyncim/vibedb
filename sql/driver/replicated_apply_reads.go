@@ -24,7 +24,7 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	}
 	a.database.mu.Lock()
 	defer a.database.mu.Unlock()
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	if err := a.checkLocked(); err != nil || base == nil {
 		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
@@ -81,7 +81,7 @@ func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCapture
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return nil, 0, err
 	}
-	if base := a.database.catalog.getReplicatedShardStore(); base == nil || base.RelationCount == 0 {
+	if base := a.database.cachedReplicatedShardStore(); base == nil || base.RelationCount == 0 {
 		return nil, 0, ErrReplicatedApplyMismatch
 	}
 	cut, err := a.machine.Snapshot()
@@ -278,7 +278,7 @@ func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, 
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	if base == nil || base.RelationCount == 0 {
 		return nil, ErrReplicatedApplyMismatch
 	}
@@ -463,7 +463,7 @@ func (a *ReplicatedApply) BuildBundleSnapshotBase() (
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return nil, replicatedstate.SnapshotArtifactManifest{}, err
 	}
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	if base == nil || base.RelationCount == 0 {
 		return nil, replicatedstate.SnapshotArtifactManifest{}, ErrReplicatedApplyMismatch
 	}

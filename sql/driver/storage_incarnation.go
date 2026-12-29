@@ -79,14 +79,14 @@ func (d *database) newStorageIdentityLocked() (string, error) {
 }
 
 func (d *database) storagePathInUseLocked(path string) bool {
-	if d.catalog.ReplicatedApply != nil &&
-		(d.replicatedApplyPath(d.catalog.ReplicatedApply) == path ||
-			d.replicatedCapturePath(d.catalog.ReplicatedApply) == path) {
+	if apply := d.catalog.getReplicatedApply(); apply != nil &&
+		(d.replicatedApplyPath(apply) == path ||
+			d.replicatedCapturePath(apply) == path) {
 		return true
 	}
-	if d.catalog.ReplicatedChildApply != nil &&
-		(d.replicatedApplyPath(d.catalog.ReplicatedChildApply) == path ||
-			d.replicatedCapturePath(d.catalog.ReplicatedChildApply) == path) {
+	if childApply := d.catalog.getReplicatedChildApply(); childApply != nil &&
+		(d.replicatedApplyPath(childApply) == path ||
+			d.replicatedCapturePath(childApply) == path) {
 		return true
 	}
 	for _, meta := range d.catalog.Tables.all {
@@ -117,13 +117,14 @@ func (d *database) recoverOrphanedTableStorage(protected *protectedStoragePaths)
 
 	var protectedNames bytemap.Set
 	protectedNames.Reserve(len(protected.entries) * 2)
+	replicatedApply := d.catalog.getReplicatedApply()
 	for _, entry := range protected.entries {
 		path, name := entry.path, entry.name
 		base := filepath.Base(path)
 		protectedNames.AddString(base)
 		meta := d.catalog.Tables.get(name)
 		protectJournal := meta != nil && meta.Materialized
-		if apply := d.catalog.ReplicatedApply; apply != nil &&
+		if apply := replicatedApply; apply != nil &&
 			(d.replicatedApplyPath(apply) == path || d.replicatedCapturePath(apply) == path) {
 			protectJournal = true
 		}
@@ -495,7 +496,7 @@ func (d *database) dropIndexStorageLockedContext(
 	if err := d.checkDropIndexPropertyGraphLocked(tableName, indexName); err != nil {
 		return err
 	}
-	if t.collection == nil || t.isColumnar() || d.catalog.ReplicatedShardStore != nil {
+	if t.collection == nil || t.isColumnar() || d.catalog.hasReplicatedShardStore() {
 		return d.replaceTableStorageLockedContext(
 			ctx, tableName, indexes, t.schema, true,
 		)

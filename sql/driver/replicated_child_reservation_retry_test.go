@@ -19,8 +19,8 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
-			base := *catalog.ReplicatedShardStore
-			catalog.ReplicatedChildApply = nil
+			base := *catalog.getReplicatedShardStore()
+			catalog.setReplicatedChildApply(nil)
 			root := t.TempDir()
 			parent := filepath.Join(root, "catalog-parent")
 			injected := errors.New("injected directory fence")
@@ -43,7 +43,7 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 			if err := db.ReserveReplicatedChildApply(base, reserved); err == nil {
 				t.Fatal("faulted reservation acknowledged")
 			}
-			if core.catalog.ReplicatedChildApply == nil {
+			if !core.catalog.hasReplicatedChildApply() {
 				t.Fatal("lost pending reservation")
 			}
 			for range 2 {
@@ -78,7 +78,8 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 			if err := decodeCatalogJSON(raw, &reopened); err != nil {
 				t.Fatal(err)
 			}
-			if reopened.ReplicatedChildApply == nil || !reopened.ReplicatedChildApply.identity().Equal(reserved) {
+			reopenedCat := catalogFile(reopened)
+			if childApply := reopenedCat.getReplicatedChildApply(); childApply == nil || !childApply.identity().Equal(reserved) {
 				t.Fatal("acknowledged reservation missing from persisted catalog")
 			}
 			before := fences

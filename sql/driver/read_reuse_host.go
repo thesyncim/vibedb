@@ -60,7 +60,7 @@ func (c *conn) resetForReadReuse() error {
 	}
 	c.pointDocs = store.Segment{}
 	c.pointSource = query.ValidatedRawSource{}
-	c.pointRead = nil
+	c.resetClusterStateForReadReuse()
 	c.pointRaw = nil
 	c.pointKeyRaw = nil
 	c.pointKeyEnds = nil
@@ -81,7 +81,6 @@ func (c *conn) resetForReadReuse() error {
 	c.colDocs = nil
 	c.rowset = rows{closed: true}
 	c.tx = nil
-	c.routing = nil
 	c.open = false
 	c.closed = false
 	return err

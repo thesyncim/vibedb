@@ -49,7 +49,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	baseCut := cut.BaseDataCut()
 	if base == nil || baseCut == nil || !a.machine.OwnsAsOfReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
@@ -166,7 +166,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
-	base := a.database.catalog.getReplicatedShardStore()
+	base := a.database.cachedReplicatedShardStore()
 	if base == nil || !a.machine.OwnsDataReadCut(cut) ||
 		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return nil, ErrReplicatedApplyMismatch

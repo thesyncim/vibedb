@@ -101,7 +101,7 @@ func rejectReplicatedStrictAllocationUnsupported(
 	core.mu.RLock()
 	table := core.tables.get("docs")
 	invalid := !identity.IsZero() ||
-		core.catalog.ReplicatedShardStore != nil || core.catalogWritePending ||
+		core.catalog.hasReplicatedShardStore() || core.catalogWritePending ||
 		table == nil || table.meta.Materialized ||
 		table.meta.SealedRecoveryJournalBytes != 0 ||
 		table.collection != nil || table.file != nil ||
@@ -637,7 +637,7 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		core.mu.RLock()
 		afterTable := core.tables.get("docs")
 		afterMarkerOptions := core.txnLog.Options()
-		published := core.catalog.ReplicatedShardStore
+		published := core.catalog.getReplicatedShardStore()
 		core.mu.RUnlock()
 		afterEntries, readErr := os.ReadDir(core.dataDir)
 		if readErr != nil {
@@ -821,13 +821,13 @@ func TestBindReplicatedShardStoreRejectsLivePreexistingMarker(t *testing.T) {
 		!errors.Is(err, durable.ErrTransactionLogRecoveryRequired) {
 		t.Fatalf("bind with live ordinary marker = %+v, %v", identity, err)
 	}
-	if persistCalls != 0 || core.catalog.ReplicatedShardStore != nil ||
+	if persistCalls != 0 || core.catalog.hasReplicatedShardStore() ||
 		core.tables.get("docs") != priorTable || priorTable.meta.Storage != priorStorage ||
 		priorTable.meta.Materialized || priorTable.collection != nil || priorTable.file != nil ||
 		core.txnLog.Options() != priorOptions {
 		t.Fatalf(
 			"live-marker refusal mutated state: persist=%d catalog=%+v table=%+v options=%+v",
-			persistCalls, core.catalog.ReplicatedShardStore, priorTable, core.txnLog.Options(),
+			persistCalls, core.catalog.getReplicatedShardStore(), priorTable, core.txnLog.Options(),
 		)
 	}
 	if _, statErr := os.Stat(filepath.Join(core.dataDir, "txn.vtm")); statErr != nil {
@@ -865,7 +865,7 @@ func TestBindReplicatedShardStoreMarkerMintResidueSettlesExactly(t *testing.T) {
 	wantMarkerSize := int64(2*storeio.TxnMarkerHeaderSize) +
 		int64(ReplicatedTransactionMarkerBytes)
 	core.mu.RLock()
-	published := core.catalog.ReplicatedShardStore
+	published := core.catalog.getReplicatedShardStore()
 	table := core.tables.get("docs")
 	publishedExactly := published != nil && published.Equal(identity) &&
 		table != nil && table.meta.Materialized &&
