@@ -368,7 +368,7 @@ func (t *tx) checkDistributedTargetLocked() error {
 }
 
 type pointExecutionSeam interface {
-	QueryPointExecution(stmt StmtHost, point any, ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*rows, error)
+	QueryPointExecution(stmt StmtHost, point any, ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*PointRows, error)
 }
 
 func (s *stmt) queryPointExecution(ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte) (*rows, error) {
