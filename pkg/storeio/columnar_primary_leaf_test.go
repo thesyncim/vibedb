@@ -345,14 +345,29 @@ func TestColumnarAppendCanonical(t *testing.T) {
 	h := CommonPrimaryLeafHeader{StoreID: [16]byte{1}, Generation: 3, Bucket: 7}
 	var b ColumnarPrimaryLeafBuilder
 	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	bounds := CommonPrimaryLeafBounds{
+		FileEnd:           16 << 20,
+		NextLogicalID:     PrimaryFirstDynamicLogicalID + 1024,
+		AllocationQuantum: physicalPageQuantum,
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(7)
 	for _, n := range []int{1, 2, 14, 15, 16, 17, 31, 32, 33, 255, 256, 511} {
 		keys, batch := makeTestColumnarBatch(n + 1)
 		for _, prefix := range []string{"", "a-long-shared-prefix-for-extended-tags-"} {
 			for i := range keys {
 				keys[i] = []byte(fmt.Sprintf("%s%08d", prefix, i))
 			}
-			block := encodeColumnarKeyBlock(nil, keys[:n])
-			v := ColumnarPrimaryLeafView{rows: n, cols: len(batch.Cols), keyBlock: block}
+			_, base := makeTestColumnarBatch(n)
+			basePage, err := EncodeBestColumnarPrimaryLeaf(make([]byte, len(dst)), h, keys[:n], base, &b)
+			columnbatch.PutBatch(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := PageRef{Offset: 1 << 20, LogicalID: logicalID, Generation: 3, Length: uint32(len(basePage)), Kind: PagePrimaryLeaf}
+			v, err := OpenColumnarPrimaryLeaf(basePage, h.StoreID, 7, ref, 3, bounds)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, suffix := range []string{"", "-extra-long-suffix-for-extended-tags"} {
 				keys[n] = []byte(fmt.Sprintf("%s%08d%s", prefix, n, suffix))
 				want, err := EncodeBestColumnarPrimaryLeaf(make([]byte, len(dst)), h, keys, batch, &b)
@@ -384,7 +399,20 @@ func BenchmarkColumnarLeafAppend(b *testing.B) {
 	h := CommonPrimaryLeafHeader{StoreID: [16]byte{1}, Generation: 3, Bucket: 7}
 	keys, batch := makeTestColumnarBatch(1025)
 	defer columnbatch.PutBatch(batch)
-	v := ColumnarPrimaryLeafView{rows: 1024, cols: len(batch.Cols), keyBlock: encodeColumnarKeyBlock(nil, keys[:1024])}
+	_, base := makeTestColumnarBatch(1024)
+	defer columnbatch.PutBatch(base)
+	var initBuilder ColumnarPrimaryLeafBuilder
+	basePage, err := EncodeBestColumnarPrimaryLeaf(make([]byte, CommonPrimaryLeafMaxExtentBytes), h, keys[:1024], base, &initBuilder)
+	if err != nil {
+		b.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(7)
+	bounds := CommonPrimaryLeafBounds{FileEnd: 16 << 20, NextLogicalID: PrimaryFirstDynamicLogicalID + 1024, AllocationQuantum: physicalPageQuantum}
+	ref := PageRef{Offset: 1 << 20, LogicalID: logicalID, Generation: 3, Length: uint32(len(basePage)), Kind: PagePrimaryLeaf}
+	v, err := OpenColumnarPrimaryLeaf(basePage, h.StoreID, 7, ref, 3, bounds)
+	if err != nil {
+		b.Fatal(err)
+	}
 	for _, name := range []string{"decode_rebuild", "append"} {
 		b.Run(name, func(b *testing.B) {
 			var builder ColumnarPrimaryLeafBuilder

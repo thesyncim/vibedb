@@ -487,6 +487,109 @@ func TestDynamicTopKZeroAllocsWarm(t *testing.T) {
 	})
 }
 
+type topKIntEntry struct {
+	key   int64
+	rowID uint32
+	valid bool
+}
+
+type topKFltEntry struct {
+	key   float64
+	rowID uint32
+	valid bool
+}
+
+func topKOutranksTest(aValid, bValid bool, aRowID, bRowID uint32, spec OrderSpec, keyCmp int) bool {
+	if !aValid || !bValid {
+		if aValid != bValid {
+			if spec.NullsLast {
+				return aValid
+			}
+			return !aValid
+		}
+		if spec.TieBreakAsc {
+			return aRowID < bRowID
+		}
+		return aRowID > bRowID
+	}
+	if keyCmp != 0 {
+		if spec.Desc {
+			return keyCmp > 0
+		}
+		return keyCmp < 0
+	}
+	if spec.TieBreakAsc {
+		return aRowID < bRowID
+	}
+	return aRowID > bRowID
+}
+
+func intOutranks(a, b topKIntEntry, spec OrderSpec) bool {
+	var c int
+	if a.key < b.key {
+		c = -1
+	} else if a.key > b.key {
+		c = 1
+	}
+	return topKOutranksTest(a.valid, b.valid, a.rowID, b.rowID, spec, c)
+}
+
+func fltOutranks(a, b topKFltEntry, spec OrderSpec) bool {
+	an, bn := math.IsNaN(a.key), math.IsNaN(b.key)
+	var c int
+	switch {
+	case an && bn:
+		c = 0
+	case an:
+		c = 1
+	case bn:
+		c = -1
+	case a.key < b.key:
+		c = -1
+	case a.key > b.key:
+		c = 1
+	}
+	return topKOutranksTest(a.valid, b.valid, a.rowID, b.rowID, spec, c)
+}
+
+func siftUpInt(h []topKIntEntry, i int, _ OrderSpec) {
+	for i > 0 {
+		p := (i - 1) >> 1
+		if !(h[i].key < h[p].key || (h[i].key == h[p].key && h[i].rowID > h[p].rowID)) {
+			break
+		}
+		h[i], h[p] = h[p], h[i]
+		i = p
+	}
+}
+
+func siftDownInt(h []topKIntEntry, i int, _ OrderSpec) {
+	n := len(h)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		worst := l
+		if r := l + 1; r < n && (h[r].key < h[l].key || (h[r].key == h[l].key && h[r].rowID > h[l].rowID)) {
+			worst = r
+		}
+		if !(h[worst].key < h[i].key || (h[worst].key == h[i].key && h[worst].rowID > h[i].rowID)) {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
+func drainIntRowIDs(dst []uint32, h []topKIntEntry, _ OrderSpec) []uint32 {
+	dst = dst[:0]
+	for _, e := range h {
+		dst = append(dst, e.rowID)
+	}
+	return dst
+}
+
 func fullScanHeapInt64(dst []uint32, heap []topKIntEntry, col colview.ColView, k int, spec OrderSpec) ([]uint32, []topKIntEntry) {
 	vals := col.Ints[:col.RowCount]
 	heap = heap[:0]

@@ -1,138 +1,169 @@
 package storeio
 
 import (
-	"bytes"
-	"encoding/binary"
-	"fmt"
+	"errors"
 
+	"github.com/thesyncim/vibecodec/columnarleaf"
 	"github.com/thesyncim/vibecodec/columnbatch"
 )
 
 const (
-	columnarPrimaryMagic       = "VCSB"
-	ColumnarPrimaryLeafVersion = uint8(1)
-	columnarPrimaryHeaderBytes = 24
-	columnarKeyRestartInterval = 16
-	ColumnarPrimaryLeafMaxRows = columnbatch.MaxBatchRows
+	columnarPrimaryMagic = "VCSB"
+
+	ColumnarPrimaryLeafVersion               = columnarleaf.ColumnarPrimaryLeafVersion
+	ColumnarPrimaryLeafMaxRows               = columnarleaf.ColumnarPrimaryLeafMaxRows
+	ColumnarPrimaryLeafMaxPayload            = columnarleaf.ColumnarPrimaryLeafMaxPayload
+	ColumnarWideLeafMaxRows                  = columnarleaf.ColumnarWideLeafMaxRows
+	ColumnarWideMaxStripeBytes               = columnarleaf.ColumnarWideMaxStripeBytes
+	ColumnarWideSkipMagic                    = columnarleaf.ColumnarWideSkipMagic
+	ColumnarWideSkipVersion                  = columnarleaf.ColumnarWideSkipVersion
+	ColumnarWideSkipMaxBoundBytes            = columnarleaf.ColumnarWideSkipMaxBoundBytes
+	ColumnarWideSkipMaxInlineVTT1BytesPerCol = columnarleaf.ColumnarWideSkipMaxInlineVTT1BytesPerCol
+	ColumnarWideSkipMaxTotalBytes            = columnarleaf.ColumnarWideSkipMaxTotalBytes
 )
 
-// ColumnarPrimaryLeafBuilder owns reusable scratch buffers for encoding "VCSB"
-// typed columnar primary leaves without steady-state heap allocations.
-type ColumnarPrimaryLeafBuilder struct {
-	payload   []byte
-	keyBlock  []byte
-	stripeBuf []byte
-	encoder   columnbatch.StripeEncoder
-	size      int // of the payload that EncodeBestColumnarPrimaryLeaf built last
+// Type aliases and zero-cost view wrappers backed by
+// github.com/thesyncim/vibecodec/columnarleaf.
+type (
+	ColumnarPrimaryLeafBuilder = columnarleaf.ColumnarPrimaryLeafBuilder
+	ColumnarWideLeafBuilder    = columnarleaf.ColumnarWideLeafBuilder
+	WideBlockSkipView          = columnarleaf.WideBlockSkipView
+)
+
+// ColumnarPrimaryLeafView wraps columnarleaf.ColumnarPrimaryLeafView, converting
+// Header, StripeOverflowHead, and KeyOverflowHead to storeio types.
+type ColumnarPrimaryLeafView struct {
+	columnarleaf.ColumnarPrimaryLeafView
 }
 
-// ColumnarPrimaryLeafMaxPayload is the size of the largest payload of a leaf.
-const ColumnarPrimaryLeafMaxPayload = CommonPrimaryLeafMaxExtentBytes - PageHeaderSize - PageTrailerSize
+func (v ColumnarPrimaryLeafView) Header() CommonPrimaryLeafHeader {
+	return fromColumnarLeafHeader(v.ColumnarPrimaryLeafView.Header())
+}
 
-// Size returns the payload size of the last EncodeBestColumnarPrimaryLeaf,
-// also when it did not fit, and 0 if there was no payload.
-func (b *ColumnarPrimaryLeafBuilder) Size() int { return b.size }
+func (v ColumnarPrimaryLeafView) StripeOverflowHead() PageRef {
+	return fromColumnarPageRef(v.ColumnarPrimaryLeafView.StripeOverflowHead())
+}
 
-// ResetScratch bounds retained temporary encodings after oversized leaf
-// attempts. No returned payload may still be in use.
-func (b *ColumnarPrimaryLeafBuilder) ResetScratch() {
-	b.encoder.ResetScratch()
-	if cap(b.payload) > 2*CommonPrimaryLeafMaxExtentBytes {
-		b.payload = nil
-	}
-	if cap(b.keyBlock) > 2*CommonPrimaryLeafMaxExtentBytes {
-		b.keyBlock = nil
-	}
-	if cap(b.stripeBuf) > 2*CommonPrimaryLeafMaxExtentBytes {
-		b.stripeBuf = nil
+func (v ColumnarPrimaryLeafView) KeyOverflowHead() PageRef {
+	return fromColumnarPageRef(v.ColumnarPrimaryLeafView.KeyOverflowHead())
+}
+
+func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeafHeader, key []byte, batch *columnbatch.Batch, b *ColumnarPrimaryLeafBuilder) ([]byte, error) {
+	p, err := v.ColumnarPrimaryLeafView.EncodeAppended(dst, toColumnarLeafHeader(h), key, batch, b)
+	return p, mapColumnarLeafErr(err)
+}
+
+// ColumnarWideLeafView wraps columnarleaf.ColumnarWideLeafView, exposing
+// storeio-typed Leaf, Header, and overflow PageRef accessors.
+type ColumnarWideLeafView struct {
+	ColumnarPrimaryLeafView
+	skip WideBlockSkipView
+}
+
+func wrapWideLeafView(w columnarleaf.ColumnarWideLeafView) ColumnarWideLeafView {
+	return ColumnarWideLeafView{
+		ColumnarPrimaryLeafView: ColumnarPrimaryLeafView{w.Leaf()},
+		skip:                    w.SkipMeta(),
 	}
 }
 
-// ColumnarPrimaryLeafExtentClass returns the 4 KiB-aligned extent class
-// (4/8/12/16/24/32/48/64 KiB) required for a columnar leaf payload of payloadLen
-// bytes.
+func (w ColumnarWideLeafView) Leaf() ColumnarPrimaryLeafView { return w.ColumnarPrimaryLeafView }
+func (w ColumnarWideLeafView) Rows() int                     { return w.Len() }
+func (w ColumnarWideLeafView) Cols() int                     { return w.NumCols() }
+func (w ColumnarWideLeafView) SkipMeta() WideBlockSkipView   { return w.skip }
+func (w ColumnarWideLeafView) LastKey(dst []byte) ([]byte, bool) {
+	if w.HasKeysOverflow() {
+		ek, ok := w.ExtLastKey()
+		return append(dst, ek...), ok
+	}
+	if w.Len() == 0 {
+		return dst, false
+	}
+	return w.AppendKey(dst, w.Len()-1)
+}
+
+func toColumnarLeafHeader(h CommonPrimaryLeafHeader) columnarleaf.CommonPrimaryLeafHeader {
+	return columnarleaf.CommonPrimaryLeafHeader{
+		StoreID:    h.StoreID,
+		Generation: h.Generation,
+		Bucket:     columnarleaf.BucketID(h.Bucket),
+		PageSize:   h.PageSize,
+	}
+}
+
+func fromColumnarLeafHeader(h columnarleaf.CommonPrimaryLeafHeader) CommonPrimaryLeafHeader {
+	return CommonPrimaryLeafHeader{
+		StoreID:    h.StoreID,
+		Generation: h.Generation,
+		Bucket:     BucketID(h.Bucket),
+		PageSize:   h.PageSize,
+	}
+}
+
+func toColumnarLeafBounds(b CommonPrimaryLeafBounds) columnarleaf.CommonPrimaryLeafBounds {
+	return columnarleaf.CommonPrimaryLeafBounds{
+		FileEnd:           b.FileEnd,
+		NextLogicalID:     b.NextLogicalID,
+		AllocationQuantum: b.AllocationQuantum,
+	}
+}
+
+func toColumnarPageHeader(h PageHeader) columnarleaf.PageHeader {
+	return columnarleaf.PageHeader{
+		StoreID:       h.StoreID,
+		Generation:    h.Generation,
+		LogicalID:     h.LogicalID,
+		PageSize:      h.PageSize,
+		PayloadLength: h.PayloadLength,
+		Kind:          columnarleaf.PageKind(h.Kind),
+	}
+}
+
+func toColumnarPageRef(r PageRef) columnarleaf.PageRef {
+	return columnarleaf.PageRef{
+		Offset:     r.Offset,
+		LogicalID:  r.LogicalID,
+		Generation: r.Generation,
+		Length:     r.Length,
+		Kind:       columnarleaf.PageKind(r.Kind),
+	}
+}
+
+func fromColumnarPageRef(r columnarleaf.PageRef) PageRef {
+	return PageRef{
+		Offset:     r.Offset,
+		LogicalID:  r.LogicalID,
+		Generation: r.Generation,
+		Length:     r.Length,
+		Kind:       PageKind(r.Kind),
+	}
+}
+
+func mapColumnarLeafErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, columnarleaf.ErrCommonPrimaryLeafFull) {
+		return ErrCommonPrimaryLeafFull
+	}
+	if errors.Is(err, columnarleaf.ErrCommonPrimaryLeafCorrupt) {
+		return errors.Join(ErrCommonPrimaryLeafCorrupt, err)
+	}
+	if errors.Is(err, columnarleaf.ErrInvalidWrite) && !errors.Is(err, ErrInvalidWrite) {
+		return errors.Join(ErrInvalidWrite, err)
+	}
+	return err
+}
+
 func ColumnarPrimaryLeafExtentClass(payloadLen int) int {
-	return compactPrimaryStripeExtentClass(PageHeaderSize + payloadLen + PageTrailerSize)
+	return columnarleaf.ColumnarPrimaryLeafExtentClass(payloadLen)
 }
 
-func validateStrictSortedKeys(keys [][]byte, maxRows int, label string) error {
-	if len(keys) > maxRows {
-		return fmt.Errorf("%w: %s key count %d exceeds %d", ErrInvalidWrite, label, len(keys), maxRows)
-	}
-	for i := range keys {
-		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
-			return fmt.Errorf("%w: %s key length", ErrInvalidWrite, label)
-		}
-		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return fmt.Errorf("%w: %s keys not strictly sorted", ErrInvalidWrite, label)
-		}
-	}
-	return nil
+func BuildColumnarPrimaryLeafPayload(keys [][]byte, batch *columnbatch.Batch, builder *ColumnarPrimaryLeafBuilder) ([]byte, error) {
+	p, err := columnarleaf.BuildColumnarPrimaryLeafPayload(keys, batch, builder)
+	return p, mapColumnarLeafErr(err)
 }
 
-// BuildColumnarPrimaryLeafPayload encodes sorted primary keys and their aligned
-// typed columnar batch into a canonical version-1 "VCSB" primary leaf payload.
-// The returned slice borrows builder's internal buffer until the next build.
-func BuildColumnarPrimaryLeafPayload(
-	keys [][]byte,
-	batch *columnbatch.Batch,
-	builder *ColumnarPrimaryLeafBuilder,
-) ([]byte, error) {
-	if builder == nil || batch == nil {
-		return nil, fmt.Errorf("%w: columnar leaf input", ErrInvalidWrite)
-	}
-	rows := batch.Rows
-	if rows < 0 || rows > ColumnarPrimaryLeafMaxRows || len(keys) != rows {
-		return nil, fmt.Errorf("%w: columnar leaf row count mismatch", ErrInvalidWrite)
-	}
-	if len(batch.Cols) > columnbatch.MaxBatchCols {
-		return nil, fmt.Errorf("%w: columnar leaf col count", ErrInvalidWrite)
-	}
-	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows, "columnar leaf"); err != nil {
-		return nil, err
-	}
-
-	keyBlock := encodeColumnarKeyBlock(builder.keyBlock[:0], keys)
-	return builder.buildPayload(keyBlock, batch)
-}
-
-func (builder *ColumnarPrimaryLeafBuilder) buildPayload(keyBlock []byte, batch *columnbatch.Batch) ([]byte, error) {
-	builder.keyBlock = keyBlock
-	rows := batch.Rows
-	stripeData, err := builder.encoder.EncodeBatch(builder.stripeBuf[:0], batch)
-	if err != nil {
-		return nil, fmt.Errorf("%w: columnar stripe encode: %w", ErrInvalidWrite, err)
-	}
-	builder.stripeBuf = stripeData
-
-	totalLen := uint64(columnarPrimaryHeaderBytes) + uint64(len(keyBlock)) + uint64(len(stripeData))
-	if totalLen > uint64(MaxPhysicalPageSize) {
-		return nil, ErrCommonPrimaryLeafFull
-	}
-	n := int(totalLen)
-	if cap(builder.payload) < n {
-		builder.payload = make([]byte, n, min(int(MaxPhysicalPageSize), max(n, 2*cap(builder.payload))))
-	} else {
-		builder.payload = builder.payload[:n]
-	}
-	p := builder.payload
-	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = 0 // flags
-	binary.LittleEndian.PutUint16(p[6:8], uint16(len(batch.Cols)))
-	binary.LittleEndian.PutUint32(p[8:12], uint32(rows))
-	binary.LittleEndian.PutUint32(p[12:16], uint32(len(keyBlock)))
-	binary.LittleEndian.PutUint32(p[16:20], uint32(len(stripeData)))
-	binary.LittleEndian.PutUint32(p[20:24], 0) // reserved
-	copy(p[columnarPrimaryHeaderBytes:], keyBlock)
-	copy(p[columnarPrimaryHeaderBytes+len(keyBlock):], stripeData)
-	return p, nil
-}
-
-// EncodeBestColumnarPrimaryLeaf encodes a sorted keyed columnbatch into a
-// sealed PagePrimaryLeaf at its smallest extent class (4/8/12/16/24/32/48/64 KiB).
-// Returns ErrCommonPrimaryLeafFull if the encoded leaf exceeds
-// CommonPrimaryLeafMaxExtentBytes (64 KiB).
 func EncodeBestColumnarPrimaryLeaf(
 	dst []byte,
 	header CommonPrimaryLeafHeader,
@@ -140,184 +171,10 @@ func EncodeBestColumnarPrimaryLeaf(
 	batch *columnbatch.Batch,
 	builder *ColumnarPrimaryLeafBuilder,
 ) ([]byte, error) {
-	if builder == nil {
-		return nil, fmt.Errorf("%w: columnar leaf builder", ErrInvalidWrite)
-	}
-	builder.size = 0
-	payloadBytes, err := BuildColumnarPrimaryLeafPayload(keys, batch, builder)
-	if err != nil {
-		return nil, err
-	}
-	builder.size = len(payloadBytes)
-	return sealColumnarPayload(dst, header, payloadBytes)
+	p, err := columnarleaf.EncodeBestColumnarPrimaryLeaf(dst, toColumnarLeafHeader(header), keys, batch, builder)
+	return p, mapColumnarLeafErr(err)
 }
 
-func sealColumnarPayload(dst []byte, header CommonPrimaryLeafHeader, payloadBytes []byte) ([]byte, error) {
-	extent := ColumnarPrimaryLeafExtentClass(len(payloadBytes))
-	if extent > CommonPrimaryLeafMaxExtentBytes {
-		return nil, ErrCommonPrimaryLeafFull
-	}
-	if extent > len(dst) {
-		return nil, fmt.Errorf("%w: columnar leaf destination buffer too small", ErrInvalidWrite)
-	}
-	header.PageSize = uint32(extent)
-	return encodeColumnarPrimaryLeafPayload(dst[:extent], header, payloadBytes)
-}
-
-func encodeColumnarPrimaryLeafPayload(
-	dst []byte,
-	header CommonPrimaryLeafHeader,
-	payloadBytes []byte,
-) ([]byte, error) {
-	extent := int(header.PageSize)
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(header.Bucket)
-	if !logicalOK || header.StoreID == ([16]byte{}) || header.Generation == 0 ||
-		extent < int(physicalPageQuantum) || extent%int(physicalPageQuantum) != 0 ||
-		extent > int(MaxPhysicalPageSize) || len(dst) < extent ||
-		len(payloadBytes) > extent-PageHeaderSize-PageTrailerSize {
-		return nil, fmt.Errorf("%w: columnar leaf page", ErrInvalidWrite)
-	}
-	payload, err := InitPage(dst, PageHeader{
-		StoreID:       header.StoreID,
-		Generation:    header.Generation,
-		LogicalID:     logicalID,
-		PageSize:      header.PageSize,
-		PayloadLength: uint32(len(payloadBytes)),
-		Kind:          PagePrimaryLeaf,
-	})
-	if err != nil {
-		return nil, err
-	}
-	copy(payload, payloadBytes)
-	page := dst[:extent]
-	if _, err := sealInitializedPage(page); err != nil {
-		return nil, err
-	}
-	return page, nil
-}
-
-// encodeColumnarKeyBlock encodes strictly sorted keys into a compact
-// restart-anchor front-coded binary block.
-//
-// Layout:
-//   - [0 .. numRestarts*4): uint32 LE byte offset of each restart anchor
-//   - For each restart anchor (i % 16 == 0): uvarint(len) + raw key bytes
-//   - For each non-restart key (i % 16 != 0):
-//     if sharedPrefix < 15 && suffixLen < 15: 1 byte (sharedPrefix<<4 | suffixLen) + suffix
-//     else: 0xff + uvarint(sharedPrefix) + uvarint(suffixLen) + suffix
-func encodeColumnarKeyBlock(dst []byte, keys [][]byte) []byte {
-	rows := len(keys)
-	if rows == 0 {
-		return dst[:0]
-	}
-	numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-	tableBytes := numRestarts * 4
-	if cap(dst) < tableBytes {
-		dst = make([]byte, tableBytes)
-	} else {
-		dst = dst[:tableBytes]
-		clear(dst)
-	}
-	var prev []byte
-	for i, key := range keys {
-		dst = appendColumnarKey(dst, i, prev, key)
-		prev = key
-	}
-	return dst
-}
-
-func appendColumnarKey(dst []byte, i int, prev, cur []byte) []byte {
-	if i%columnarKeyRestartInterval == 0 {
-		binary.LittleEndian.PutUint32(dst[i/columnarKeyRestartInterval*4:], uint32(len(dst)))
-		dst = binary.AppendUvarint(dst, uint64(len(cur)))
-		return append(dst, cur...)
-	}
-	shared := 0
-	for shared < min(len(prev), len(cur)) && prev[shared] == cur[shared] {
-		shared++
-	}
-	suffix := cur[shared:]
-	if shared < 15 && len(suffix) < 15 {
-		dst = append(dst, byte(shared<<4|len(suffix)))
-	} else {
-		dst = append(dst, 0xff)
-		dst = binary.AppendUvarint(dst, uint64(shared))
-		dst = binary.AppendUvarint(dst, uint64(len(suffix)))
-	}
-	return append(dst, suffix...)
-}
-
-// EncodeAppended seals the original key sequence followed by key. The
-// caller supplies the complete extended batch. Only the final restart
-// interval needs decoding. Restart offsets are absolute within the block.
-func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeafHeader, key []byte, batch *columnbatch.Batch, b *ColumnarPrimaryLeafBuilder) ([]byte, error) {
-	if b == nil || batch == nil || v.flags != 0 || v.rows <= 0 || v.rows >= ColumnarPrimaryLeafMaxRows || batch.Rows != v.rows+1 || len(batch.Cols) != v.cols || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
-		return nil, ErrInvalidWrite
-	}
-	var buf [CommonPrimaryLeafMaxKeyBytes]byte
-	prev, ok := v.AppendKey(buf[:0], v.rows-1)
-	if !ok {
-		return nil, ErrCommonPrimaryLeafCorrupt
-	}
-	if bytes.Compare(prev, key) >= 0 {
-		return nil, ErrInvalidWrite
-	}
-	block := b.keyBlock[:0]
-	if v.rows%columnarKeyRestartInterval == 0 {
-		table := v.rows / columnarKeyRestartInterval * 4
-		for off := 0; off < table; off += 4 {
-			block = binary.LittleEndian.AppendUint32(block, binary.LittleEndian.Uint32(v.keyBlock[off:])+4)
-		}
-		block = binary.LittleEndian.AppendUint32(block, 0)
-		block = append(block, v.keyBlock[table:]...)
-	} else {
-		block = append(block, v.keyBlock...)
-	}
-	block = appendColumnarKey(block, v.rows, prev, key)
-	payload, err := b.buildPayload(block, batch)
-	if err != nil {
-		return nil, err
-	}
-	return sealColumnarPayload(dst, h, payload)
-}
-
-// ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCSB"
-// typed columnar PagePrimaryLeaf (legacy v1 or wide WSK1/overflow).
-type ColumnarPrimaryLeafView struct {
-	page               []byte
-	header             CommonPrimaryLeafHeader
-	flags              uint8
-	rows               int
-	cols               int
-	keyBlock           []byte
-	stripeData         []byte
-	skipSection        []byte
-	stripeOverflowHead PageRef
-	stripeTotal        uint32
-	keyOverflowHead    PageRef
-	keyBlockTotal      uint32
-	extFirstKey        []byte
-	extLastKey         []byte
-	trustedCRC         bool
-}
-
-func validateColumnarSelector(
-	storeID [16]byte,
-	bucket BucketID,
-	expected PageRef,
-	selectingGeneration uint64,
-	bounds CommonPrimaryLeafBounds,
-) error {
-	if storeID == ([16]byte{}) ||
-		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
-		return fmt.Errorf("%w: columnar leaf selector", ErrCommonPrimaryLeafCorrupt)
-	}
-	return nil
-}
-
-// OpenColumnarPrimaryLeaf validates and opens a "VCSB" primary leaf from raw
-// page bytes, verifying page CRC32C, page identity/bounds, columnar header,
-// strict key-block ordering/bounds, and embedded VCSB stripe CRC32C/bounds.
 func OpenColumnarPrimaryLeaf(
 	src []byte,
 	storeID [16]byte,
@@ -326,27 +183,10 @@ func OpenColumnarPrimaryLeaf(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) (ColumnarPrimaryLeafView, error) {
-	if err := validateColumnarSelector(storeID, bucket, expected, selectingGeneration, bounds); err != nil {
-		return ColumnarPrimaryLeafView{}, err
-	}
-	pageHeader, payload, err := OpenPage(src)
-	if err != nil {
-		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: %w", ErrCommonPrimaryLeafCorrupt, err)
-	}
-	if !pageHeader.matches(storeID, expected) {
-		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar leaf identity", ErrCommonPrimaryLeafCorrupt)
-	}
-	view, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
-	if err != nil {
-		return ColumnarPrimaryLeafView{}, err
-	}
-	view.page = src[:pageHeader.PageSize:pageHeader.PageSize]
-	view.trustedCRC = true
-	return view, nil
+	v, err := columnarleaf.OpenColumnarPrimaryLeaf(src, storeID, columnarleaf.BucketID(bucket), toColumnarPageRef(expected), selectingGeneration, toColumnarLeafBounds(bounds))
+	return ColumnarPrimaryLeafView{v}, mapColumnarLeafErr(err)
 }
 
-// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCSB"
-// primary leaf payload during PageCache admission without re-hashing the outer page.
 func ValidateColumnarPrimaryLeafLoaded(
 	pageHeader PageHeader,
 	payload []byte,
@@ -356,177 +196,115 @@ func ValidateColumnarPrimaryLeafLoaded(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) error {
-	if err := validateColumnarSelector(storeID, bucket, expected, selectingGeneration, bounds); err != nil {
-		return err
-	}
-	if !pageHeader.matches(storeID, expected) ||
-		pageHeader.PayloadLength != uint32(len(payload)) {
-		return fmt.Errorf("%w: columnar leaf identity", ErrCommonPrimaryLeafCorrupt)
-	}
-	_, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
-	return err
+	return mapColumnarLeafErr(columnarleaf.ValidateColumnarPrimaryLeafLoaded(
+		toColumnarPageHeader(pageHeader), payload, storeID, columnarleaf.BucketID(bucket),
+		toColumnarPageRef(expected), selectingGeneration, toColumnarLeafBounds(bounds),
+	))
 }
 
-// AdmittedCachedColumnarPrimaryLeaf opens a "VCSB" leaf payload whose enclosing
-// page was already checksum- and structure-validated by PageCache admission.
-// It performs zero allocations and skips redundant full-page/stripe re-hashing.
 func AdmittedCachedColumnarPrimaryLeaf(
 	pageHeader PageHeader,
 	payload []byte,
 	storeID [16]byte,
 	bucket BucketID,
 ) (ColumnarPrimaryLeafView, bool) {
-	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
-	if !logicalOK || pageHeader.StoreID != storeID ||
-		pageHeader.LogicalID != logicalID || pageHeader.Kind != PagePrimaryLeaf ||
-		pageHeader.Generation == 0 || pageHeader.PayloadLength != uint32(len(payload)) {
-		return ColumnarPrimaryLeafView{}, false
-	}
-	view, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, false)
-	if err != nil {
-		return ColumnarPrimaryLeafView{}, false
-	}
-	view.trustedCRC = true
-	return view, true
+	v, ok := columnarleaf.AdmittedCachedColumnarPrimaryLeaf(
+		toColumnarPageHeader(pageHeader), payload, storeID, columnarleaf.BucketID(bucket),
+	)
+	return ColumnarPrimaryLeafView{v}, ok
 }
 
-func validateInlineKeyBlockHeader(keyBlock []byte, rows int, fullValidate bool) string {
-	if rows == 0 && len(keyBlock) != 0 {
-		return "non-empty key block for zero rows"
-	}
-	if rows > 0 {
-		numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-		if uint64(numRestarts)*4 > uint64(len(keyBlock)) {
-			return "restart table bounds"
-		}
-	}
-	if fullValidate {
-		if err := validateColumnarKeyBlock(keyBlock, rows); err != nil {
-			return err.Error()
-		}
-	}
-	return ""
+func DecodeKeyBlockInto(data []byte, rows int, dst [][]byte, arena []byte) ([][]byte, []byte, bool) {
+	return columnarleaf.DecodeKeyBlockInto(data, rows, dst, arena)
 }
 
-func openColumnarPrimaryLeafPayload(
-	payload []byte,
-	pageHeader PageHeader,
+func RestampColumnarPrimaryLeafPage(dst, src []byte, generation uint64, bucket BucketID) error {
+	return mapColumnarLeafErr(columnarleaf.RestampColumnarPrimaryLeafPage(dst, src, generation, columnarleaf.BucketID(bucket)))
+}
+
+func EncodeColumnarKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
+	out, err := columnarleaf.EncodeColumnarKeyBlockInto(dst, keys)
+	return out, mapColumnarLeafErr(err)
+}
+
+func BuildColumnarWideLeafInline(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	keyBlock []byte,
+	stripeData []byte,
+	skipMeta []byte,
+	rowCount, colCount int,
+	builder *ColumnarWideLeafBuilder,
+) ([]byte, bool, error) {
+	p, fitted, err := columnarleaf.BuildColumnarWideLeafInline(dst, toColumnarLeafHeader(header), keyBlock, stripeData, skipMeta, rowCount, colCount, builder)
+	return p, fitted, mapColumnarLeafErr(err)
+}
+
+func BuildColumnarWideLeafExternal(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	rowCount, colCount int,
+	inlineKeyBlock []byte,
+	keysOverflow bool,
+	firstKey, lastKey []byte,
+	keyOverflowHead PageRef,
+	keyBlockTotal uint32,
+	inlineStripe []byte,
+	stripeOverflow bool,
+	stripeOverflowHead PageRef,
+	stripeTotal uint32,
+	skipMeta []byte,
+	builder *ColumnarWideLeafBuilder,
+) ([]byte, error) {
+	p, err := columnarleaf.BuildColumnarWideLeafExternal(
+		dst, toColumnarLeafHeader(header), rowCount, colCount,
+		inlineKeyBlock, keysOverflow, firstKey, lastKey, toColumnarPageRef(keyOverflowHead), keyBlockTotal,
+		inlineStripe, stripeOverflow, toColumnarPageRef(stripeOverflowHead), stripeTotal,
+		skipMeta, builder,
+	)
+	return p, mapColumnarLeafErr(err)
+}
+
+func OpenColumnarWideLeafView(
+	src []byte,
+	storeID [16]byte,
 	bucket BucketID,
-	fullValidate bool,
-) (ColumnarPrimaryLeafView, error) {
-	corrupt := func(what string) (ColumnarPrimaryLeafView, error) {
-		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
-	}
-	if len(payload) < columnarPrimaryHeaderBytes {
-		return corrupt("short header")
-	}
-	if string(payload[0:4]) != columnarPrimaryMagic {
-		return corrupt("magic")
-	}
-	if payload[4] != ColumnarPrimaryLeafVersion {
-		return corrupt("version")
-	}
-	if payload[5] != 0 {
-		return openColumnarWideLeafPayload(payload, pageHeader, bucket, fullValidate)
-	}
-	colCount := int(binary.LittleEndian.Uint16(payload[6:8]))
-	rowCountU32 := binary.LittleEndian.Uint32(payload[8:12])
-	keyBlockLenU32 := binary.LittleEndian.Uint32(payload[12:16])
-	stripeLenU32 := binary.LittleEndian.Uint32(payload[16:20])
-	reserved := binary.LittleEndian.Uint32(payload[20:24])
-	if reserved != 0 {
-		return corrupt("reserved")
-	}
-	if colCount > columnbatch.MaxBatchCols || rowCountU32 > ColumnarPrimaryLeafMaxRows {
-		return corrupt("counts")
-	}
-	if uint64(columnarPrimaryHeaderBytes)+uint64(keyBlockLenU32)+uint64(stripeLenU32) != uint64(len(payload)) {
-		return corrupt("section bounds")
-	}
-	rows := int(rowCountU32)
-	keyBlockLen := int(keyBlockLenU32)
-	stripeLen := int(stripeLenU32)
-	keyBlock := payload[columnarPrimaryHeaderBytes : columnarPrimaryHeaderBytes+keyBlockLen]
-	stripeData := payload[columnarPrimaryHeaderBytes+keyBlockLen : columnarPrimaryHeaderBytes+keyBlockLen+stripeLen]
-
-	if msg := validateInlineKeyBlockHeader(keyBlock, rows, fullValidate); msg != "" {
-		return corrupt(msg)
-	}
-	if fullValidate {
-		stripeCols, stripeRows, err := columnbatch.ValidateStripe(stripeData)
-		if err != nil {
-			return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: columnar stripe: %w", ErrCommonPrimaryLeafCorrupt, err)
-		}
-		if stripeCols != colCount || stripeRows != rows {
-			return corrupt("stripe header count mismatch")
-		}
-	}
-
-	return ColumnarPrimaryLeafView{
-		header: CommonPrimaryLeafHeader{
-			StoreID:    pageHeader.StoreID,
-			Generation: pageHeader.Generation,
-			Bucket:     bucket,
-			PageSize:   pageHeader.PageSize,
-		},
-		rows:       rows,
-		cols:       colCount,
-		keyBlock:   keyBlock,
-		stripeData: stripeData,
-	}, nil
+	expected PageRef,
+	selectingGeneration uint64,
+	bounds CommonPrimaryLeafBounds,
+) (ColumnarWideLeafView, error) {
+	v, err := columnarleaf.OpenColumnarWideLeafView(src, storeID, columnarleaf.BucketID(bucket), toColumnarPageRef(expected), selectingGeneration, toColumnarLeafBounds(bounds))
+	return wrapWideLeafView(v), mapColumnarLeafErr(err)
 }
 
-func validateColumnarKeyBlock(data []byte, rows int) error {
-	if rows == 0 {
-		if len(data) != 0 {
-			return fmt.Errorf("trailing key bytes")
-		}
-		return nil
-	}
-	numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-	tableBytes := numRestarts * 4
-	if tableBytes > len(data) {
-		return fmt.Errorf("restart table truncated")
-	}
-	var prevBuf [CommonPrimaryLeafMaxKeyBytes]byte
-	var curBuf [CommonPrimaryLeafMaxKeyBytes]byte
-	prev := prevBuf[:0]
-	cursor := tableBytes
-	for i := range rows {
-		if i%columnarKeyRestartInterval == 0 {
-			block := i / columnarKeyRestartInterval
-			off := int(binary.LittleEndian.Uint32(data[block*4:]))
-			if off != cursor || off < tableBytes || off >= len(data) {
-				return fmt.Errorf("restart offset mismatch")
-			}
-			klen, n := binary.Uvarint(data[cursor:])
-			if n <= 0 || klen == 0 || klen > CommonPrimaryLeafMaxKeyBytes || uint64(len(data)-cursor-n) < klen {
-				return fmt.Errorf("restart key bounds")
-			}
-			cursor += n
-			cur := append(curBuf[:0], data[cursor:cursor+int(klen)]...)
-			cursor += int(klen)
-			if i > 0 && bytes.Compare(prev, cur) >= 0 {
-				return fmt.Errorf("keys not strictly sorted")
-			}
-			prev = append(prevBuf[:0], cur...)
-			continue
-		}
-		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(prev))
-		if !ok || shared+suffixLen == 0 {
-			return fmt.Errorf("key prefix/suffix bounds")
-		}
-		cursor = next
-		cur := append(curBuf[:0], prev[:shared]...)
-		cur = append(cur, data[cursor:cursor+suffixLen]...)
-		cursor += suffixLen
-		if bytes.Compare(prev, cur) >= 0 {
-			return fmt.Errorf("keys not strictly sorted")
-		}
-		prev = append(prevBuf[:0], cur...)
-	}
-	if cursor != len(data) {
-		return fmt.Errorf("trailing key bytes")
-	}
-	return nil
+func AdmittedCachedColumnarWideLeaf(
+	pageHeader PageHeader,
+	payload []byte,
+	storeID [16]byte,
+	bucket BucketID,
+) (ColumnarWideLeafView, bool) {
+	v, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(
+		toColumnarPageHeader(pageHeader), payload, storeID, columnarleaf.BucketID(bucket),
+	)
+	return wrapWideLeafView(v), ok
+}
+
+func BuildColumnarWideSkipMetaInto(
+	dst []byte,
+	wb *columnbatch.WideBatch,
+	skipTextCols []int,
+	builder *ColumnarWideLeafBuilder,
+) ([]byte, error) {
+	out, err := columnarleaf.BuildColumnarWideSkipMetaInto(dst, wb, skipTextCols, builder)
+	return out, mapColumnarLeafErr(err)
+}
+
+func StripColumnarWideSkipVTT1Into(dst, src []byte, expectCols int) ([]byte, error) {
+	out, err := columnarleaf.StripColumnarWideSkipVTT1Into(dst, src, expectCols)
+	return out, mapColumnarLeafErr(err)
+}
+
+func OpenWideBlockSkipView(src []byte, expectCols int) (WideBlockSkipView, error) {
+	v, err := columnarleaf.OpenWideBlockSkipView(src, expectCols)
+	return v, mapColumnarLeafErr(err)
 }

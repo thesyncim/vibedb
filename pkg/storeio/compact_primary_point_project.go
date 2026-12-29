@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/compactprimary"
-	"github.com/thesyncim/vibecodec/vkl1"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -82,8 +81,7 @@ type CompactPointScratch struct {
 	lastAlphaLen   int
 	alphaCode      [256]uint8
 
-	// Ephemeral pointer-free VKL1 restart-block locator (zero bytes on disk).
-	vkl1   vkl1.LeafModel
+	// Ephemeral pointer-free VKL1 restart-block locator lives inside lookup.
 	lookup compactprimary.PointLookupScratch
 
 	unqBuf   []byte
