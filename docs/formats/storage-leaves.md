@@ -11,9 +11,8 @@ On disk, every durable table page lives inside a fixed 64-byte header,
 selects exactly one decoder—primarily `VCS1` compact document stripes or `VCSB`
 typed columnar leaves, supplemented by fixed-schema `VRS1`/`VRT1`
 storage and snapshot-pinned `VSB1` sidecar bundles. In memory, tables use
-off-heap anonymous `storemem.Block` regions, L1-resident `InMemColumnarTable`
-micro-stripes, and hybrid hot/sealed `PAX1` blocks wrapping `UCT1` columnar
-frames. Multi-byte integers throughout this chapter are **little-endian** unless
+off-heap anonymous `storemem.Block` regions. Multi-byte integers throughout this
+chapter are **little-endian** unless
 explicitly stated otherwise, byte ranges are half-open `[start, end)`, and
 **CRC32C** always refers to the Castagnoli polynomial (`0x82F63B78` reflected,
 shared table in `internal/crc32c.Table`, computed via `storeio.PageChecksum`).
@@ -76,7 +75,7 @@ standalone packages.
 | `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` codec | **Live** — backend inside `UCT1` (`internal/codec`) |
 | `AFM1`, `HXP1`, `GSH1`, `CMDL`, `CNCD` | see Section 1.7 | Sub-codecs inside `CTR1` | **Live** — `internal/codec` |
 | `FRL1` | `0x314c5246` | Cross-column formula synthesis frame | **Codec library** — `internal/codec/formula_synth.go` |
-| `PAX1` | `0x31584150` | Sealed hybrid in-memory block | **Live** — `store/pax_table.go`, `store/inmem_columnar.go`, `sql/driver/memory_pax_exec.go` |
+| `PAX1` | `0x31584150` | Sealed hybrid in-memory block | **Codec library** — `vibecodec/paxblock` (`store/pax_*.go`, `store/inmem_*.go`, and `sql/driver/memory_pax_exec.go` retired) |
 | `VSB1` | `0x31425356` | Snapshot-pinned sidecar bundle (v2) | **Live** — `store/durable` sidecar bundle |
 | `VZM1` | `0x314d5a56` | Extent zonemaps | **Live** — `VSB1` section 0 |
 | `TBI1` / `BSI1` | `0x31494254` / `0x31495342` | Table numeric bit-sliced index | **Live** — `VSB1` section 1 |
@@ -660,16 +659,10 @@ hot data arrays:
    exposed through `storemem.MappedBytes()`. `Block.Close` is idempotent and
    retains the mapping metadata on release error so callers can retry. Used by
    `store` mapped documents/keys/packed indexes and `store/durable` scratch.
-2. **L1-resident columnar micro-stripes (`store/inmem_columnar.go`)**:
-   `InMemColumnarTable` stores typed columns (`InMemColInt64`, `InMemColFloat64`,
-   `InMemColBool`, `InMemColDictString`) in `InMemStripeSize = 1024`-row stripes
-   (`inMemBitWords = 16` `u64` words = 128 B null/selection bitmap per stripe).
-   Primary-key lookups use a pointer-free 16-slot SWAR SwissTable
-   (`inMemSwissIndex`) storing only 4-byte `rowID`s and verifying exact keys
-   against the FOR-delta PK stripe.
-3. **Hybrid hot/sealed `PAX1` blocks ([`vibecodec/paxblock/seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go), `store/pax_table.go`)**:
+2. **Hybrid hot/sealed `PAX1` blocks ([`vibecodec/paxblock/seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go))**:
    Mutable hot rows ingest into typed column slices; `Block.Seal` synchronously
-   (zero background goroutines) seals them into an immutable `PAX1` frame:
+   (zero background goroutines) seals them into an immutable `PAX1` frame
+   (the former `store/inmem_*.go` and `store/pax_*.go` wrappers have been retired):
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |
@@ -732,7 +725,6 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 | `alpMaxRows` / `structuralMaxRows` | `1 << 24` | `internal/storeio` |
 | `vpc2MaxFrameLen` / `vpc2MaxRawBody` / `stripeMaxArenaSize` | `64 MiB` | `internal/storeio`, `internal/columnbatch` |
 | `vsbMaxFileBytes` | `(1 << 31) - 1` | `internal/storeio` |
-| `InMemStripeSize` | `1024` rows | `store` |
 | `ErrPageCorrupt`, `ErrPageCacheClosed`, `ErrPageCachePinned`, `ErrPageCacheReference`, `ErrPageLeaseClosed`, `ErrDirectIOUnsupported` | `internal/storeio` | Page envelope, cache, direct I/O |
 | `ErrSuperblockCorrupt`, `ErrSuperblockNotFound`, `ErrSuperblockConflict`, `ErrInlineFreeDeltaFull` | `internal/storeio` | Superblocks & inline free delta |
 | `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull` | `internal/storeio` | `VCS1` / `VCSB` leaves |
@@ -809,7 +801,5 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`codec.go`](https://github.com/thesyncim/vibekit/blob/main/bitmap/codec.go).
 - **In-memory engines:**
   [`store.go`](../../store/store.go),
-  [`inmem_columnar.go`](../../store/inmem_columnar.go) (`InMemStripeSize`, `inMemSwissIndex`),
-  [`pax_table.go`](../../store/pax_table.go) (`PAXTableSchema`),
   [`seal.go`](https://github.com/thesyncim/vibecodec/blob/v0.4.0/paxblock/seal.go) (`Block.Seal`, `SealStats`),
   [`block.go`](../../internal/storemem/block.go) (`Block`, `MappedBytes`).
