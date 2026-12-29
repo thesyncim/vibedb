@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
+	"github.com/thesyncim/vibedb-corpus/smartskip"
 )
 
 var wideSkipCRCTable = crc32.MakeTable(crc32.Castagnoli)
@@ -60,12 +61,18 @@ func (s *vsk1HashSet) add(h uint64) bool {
 }
 
 func hashBytesFNV64(b []byte) uint64 {
-	h := vsk1FNVOffset64
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64
 	for _, c := range b {
 		h ^= uint64(c)
-		h *= vsk1FNVPrime64
+		h *= fnvPrime64
 	}
-	return vsk1Mix64(h)
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+	return h ^ (h >> 31)
 }
 
 // encodeColumnFilter builds a CRC32C-protected standalone VTT1
@@ -79,14 +86,14 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 	rows int,
 	colVTTBudget int,
 ) ([]byte, bool, error) {
-	if colVTTBudget <= vsk1TTHdrLen || rows <= 0 {
+	if colVTTBudget <= smartskip.VTT1HeaderLen || rows <= 0 {
 		return dst, false, nil
 	}
 	var localBuilder ColumnarWideLeafBuilder
 	if builder == nil {
 		builder = &localBuilder
 	}
-	maxSafeKeys := colVTTBudget - vsk1TTHdrLen
+	maxSafeKeys := colVTTBudget - smartskip.VTT1HeaderLen
 	// Size hash sets so load factor stays <= 0.5 up to maxSafeKeys.
 	minSlots := (maxSafeKeys + 1) * 2
 	builder.tokSet.reset(minSlots)
@@ -133,11 +140,11 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 				continue
 			}
 		}
-		if !hasFold && vsk1TextHasFoldToASCII(s) {
+		if !hasFold && smartskip.TextHasFoldToASCII(s) {
 			hasFold = true
 		}
 		// Extract & deduplicate token hashes.
-		rawHashes = vsk1AppendValueTokenHashes(rawHashes[:0], s)
+		rawHashes = smartskip.AppendValueTokenHashes(rawHashes[:0], s)
 		for _, h := range rawHashes {
 			if builder.tokSet.add(h) {
 				if len(builder.tokSet.uniq)+len(builder.triSet.uniq) > maxSafeKeys {
@@ -147,7 +154,7 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 			}
 		}
 		// Extract & deduplicate trigram hashes.
-		rawHashes = vsk1AppendValueTrigramHashes(rawHashes[:0], s)
+		rawHashes = smartskip.AppendValueTrigramHashes(rawHashes[:0], s)
 		for _, h := range rawHashes {
 			if builder.triSet.add(h) {
 				if len(builder.tokSet.uniq)+len(builder.triSet.uniq) > maxSafeKeys {
@@ -175,9 +182,9 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 		triSeed     uint32
 	)
 	start := len(dst)
-	dst = slices.Grow(dst, vsk1TTHdrLen)[:start+vsk1TTHdrLen]
+	dst = slices.Grow(dst, smartskip.VTT1HeaderLen)[:start+smartskip.VTT1HeaderLen]
 	if len(uniqTok) > 0 {
-		if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(uniqTok, 0x544f4b4e, &builder.vttScratch); ok {
+		if fp, sl, sc, sd, ok := smartskip.BuildFuse8Filter(uniqTok, 0x544f4b4e, &builder.vttScratch); ok {
 			if len(dst)-start+len(fp) > colVTTBudget {
 				return dst[:start], false, nil
 			}
@@ -189,7 +196,7 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 		}
 	}
 	if len(uniqTri) > 0 {
-		if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(uniqTri, 0x54524947, &builder.vttScratch); ok {
+		if fp, sl, sc, sd, ok := smartskip.BuildFuse8Filter(uniqTri, 0x54524947, &builder.vttScratch); ok {
 			if len(dst)-start+len(fp) > colVTTBudget {
 				return dst[:start], false, nil
 			}
@@ -204,7 +211,7 @@ func (builder *ColumnarWideLeafBuilder) encodeColumnFilter(
 		flags |= VSK1TTFlagHasFoldToASCII
 	}
 
-	finalizeVTT1Header(dst, start, flags, tokSegLen, tokSegCount, tokSeed, triSegLen, triSegCount, triSeed)
+	smartskip.FinalizeVTT1Header(dst, start, flags, tokSegLen, tokSegCount, tokSeed, triSegLen, triSegCount, triSeed)
 	return dst, true, nil
 }
 
@@ -224,7 +231,7 @@ func (b *ColumnarWideLeafBuilder) appendColumnFilter(dst []byte, start int, wb *
 		}
 	}
 	budget = min(budget, ColumnarWideSkipMaxInlineVTT1BytesPerCol)
-	if budget <= vsk1TTHdrLen {
+	if budget <= smartskip.VTT1HeaderLen {
 		return dst, nil
 	}
 	at := len(dst)

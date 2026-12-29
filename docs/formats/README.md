@@ -83,8 +83,8 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | `TBI1` | `0x31494254` | Snapshot-pinned table `BSI1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi.go`](../../store/durable/store_file_bsi.go) |
 | `TDI1` | `0x31494454` | Snapshot-pinned table `VBD1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go) |
 | `TVC1` | `0x31435654` | Snapshot-pinned table `VCD1`/`VDF1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_vcc1.go`](../../store/durable/store_file_vcc1.go) |
-| `VSK1` | `0x314b5356` | Smart skip index with Binary-Fuse/XOR filters | LE; header + payload CRC32C | Live | [`internal/storeio/vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go) |
-| `VTT1` | `0x31545456` | Standalone token + trigram skip-filter trailer | LE; header CRC32C | Live | [`internal/storeio/vsk1_token_skip.go`](../../internal/storeio/vsk1_token_skip.go) |
+| `VSK1` | `0x314b5356` | Smart skip index with Binary-Fuse/XOR filters | LE; header + payload CRC32C | Live | [`smartskip/vsk1_smart_skip_index.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_smart_skip_index.go) |
+| `VTT1` | `0x31545456` | Standalone token + trigram skip-filter trailer | LE; header CRC32C | Live | [`smartskip/vsk1_token_skip.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/smartskip/vsk1_token_skip.go) |
 | `WSK1` | `0x314b5357` | Wide columnar block skip trailer | LE; header CRC32C | Live | [`internal/storeio/columnar_wide_block.go`](../../internal/storeio/columnar_wide_block.go), [`columnar_wide_skip_encode.go`](../../internal/storeio/columnar_wide_skip_encode.go), [`columnar_wide_skip_view.go`](../../internal/storeio/columnar_wide_skip_view.go) |
 | `VRA1` | `0x31415256` | 8-way interleaved rANS column codec | LE; trailing 4 B CRC32C | Live | [`internal/storeio/rans_column_codec.go`](https://github.com/thesyncim/vibecodec/blob/v0.3.0/rans/rans_column_codec.go) |
 | `PAX1` | `0x31584150` | Sealed PAX columnar block with zonemaps/filters | LE; trailing 4 B CRC32C | Live | [`internal/paxblock/seal.go`](../../internal/paxblock/seal.go) |
@@ -130,15 +130,15 @@ at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 | Magic (ASCII) | Hex (LE u32 / bytes) | Role | Endian / integrity | Status | Authoritative source |
 | --- | --- | --- | --- | --- | --- |
 | `VLI2` | `0x32494c56` | Multi-level PGM learned index | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go) |
-| `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory | LE; CRC32C validated | Live | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go) |
-| `EF01` | `0x31304645` | Succinct Elias-Fano monotone postings | LE; trailing 4 B CRC32C | Live | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) |
-| `BFF1` | `0x31464642` | 3-wise Binary Fuse filter (8-bit / 16-bit) | LE; trailing 4 B CRC32C | Live | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) |
-| `TRG1` | `0x31475254` | Roaring trigram substring `LIKE` index | LE; CRC32C validated | Live | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) |
+| `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory | LE; CRC32C validated | Live | [`index/learned_cdf.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/learned_cdf.go) |
+| `EF01` | `0x31304645` | Succinct Elias-Fano monotone postings | LE; trailing 4 B CRC32C | Live | [`index/elias_fano.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/elias_fano.go) |
+| `BFF1` | `0x31464642` | 3-wise Binary Fuse filter (8-bit / 16-bit) | LE; trailing 4 B CRC32C | Live | [`index/binary_fuse.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/binary_fuse.go) |
+| `TRG1` | `0x31475254` | Roaring trigram substring `LIKE` index | LE; CRC32C validated | Live | [`index/trigram_roaring.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/index/trigram_roaring.go) |
 | `VBM1` | `0x314d4256` | Canonical 64K Array/Bitmap/Run container | LE; trailing 4 B CRC32C | Live | [`vibekit/bitmap/codec.go`](https://github.com/thesyncim/vibekit/blob/main/bitmap/codec.go) |
-| `VRP1` | `0x31505256` | Hybrid Roaring + Run + Elias-Fano postings | LE; trailing 4 B CRC32C | Live | [`internal/storeio/roaring_postings.go`](../../internal/storeio/roaring_postings.go) |
-| `BSI1` | `0x31495342` | Bit-sliced index over `VRP1` slices | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) |
-| `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) |
-| `VZM1` | `0x314d5a56` | Column-major extent zonemap table | LE; CRC32C validated | Live | [`internal/storeio/zonemap_table.go`](../../internal/storeio/zonemap_table.go) |
+| `VRP1` | `0x31505256` | Hybrid Roaring + Run + Elias-Fano postings | LE; trailing 4 B CRC32C | Live | [`postings/roaring_postings.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/roaring_postings.go) |
+| `BSI1` | `0x31495342` | Bit-sliced index over `VRP1` slices | LE; trailing 4 B CRC32C | Live | [`postings/vrp1_bsi.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi.go) |
+| `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` | LE; trailing 4 B CRC32C | Live | [`postings/vrp1_bsi_dict.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/postings/vrp1_bsi_dict.go) |
+| `VZM1` | `0x314d5a56` | Column-major extent zonemap table | LE; CRC32C validated | Live | [`zonemap/zonemap_table.go`](https://github.com/thesyncim/vibedb-corpus/blob/v0.3.1/zonemap/zonemap_table.go) |
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph | LE; header CRC32C | Live | [`internal/hnsw/vamana_rabitq_flat.go`](https://github.com/thesyncim/vibevec/blob/main/hnsw/vamana_rabitq_flat.go) |
 | `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index | LE; header CRC32C | Live | [`internal/pgfts/bm25_bp128.go`](https://github.com/thesyncim/vibetin/blob/main/pgfts/bm25_bp128.go) |
 | `BP1S` | `0x53315042` | Snapshot-pinned durable `PGB1` sidecar | LE; header CRC32C | Live | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) |

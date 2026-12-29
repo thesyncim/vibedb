@@ -20,7 +20,7 @@ import (
 	"math"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/index"
+	"github.com/thesyncim/vibedb-corpus/index"
 )
 
 var nextBlockGen atomic.Uint64
