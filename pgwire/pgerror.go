@@ -782,8 +782,23 @@ func asPGErrorIn(err error, src string) *pgError {
 	if e.code == sqlstateNumericValueOutOfRange {
 		var integerRange *query.ScalarIntegerRangeError
 		if errors.As(err, &integerRange) {
+			if lit, pos, ok := extractLeadingLiteralCast(src, integerRange.Type.String()); ok {
+				e.message = `value "` + lit + `" is out of range for type ` + integerRange.Type.String()
+				e.position = pos
+			}
 			return e
 		}
+		if typ := strings.TrimSuffix(e.message, " out of range"); typ != e.message {
+			if lit, pos, ok := extractLeadingLiteralCast(src, typ); ok {
+				e.message = `value "` + lit + `" is out of range for type ` + typ
+				e.position = pos
+				return e
+			}
+		}
+	}
+	if e.message == "step size cannot equal zero" {
+		e.position = 0
+		return e
 	}
 	var diagnosticPosition interface{ SQLPosition() (int, bool) }
 	if e.position == 0 && errors.As(err, &diagnosticPosition) {
@@ -826,6 +841,77 @@ func singleInsertIntegerErrorType(msg string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// extractLeadingLiteralCast recognizes `SELECT '<lit>'::<int type>` so
+// out-of-range literal casts report PG's value-bearing message and caret
+// position without exposing arbitrary runtime CAST inputs from query.
+func extractLeadingLiteralCast(src, typ string) (lit string, pos int, ok bool) {
+	i := 0
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i+6 > len(src) || !strings.EqualFold(src[i:i+6], "SELECT") {
+		return "", 0, false
+	}
+	i += 6
+	if i >= len(src) || (src[i] != ' ' && src[i] != '\t' && src[i] != '\n' && src[i] != '\r') {
+		return "", 0, false
+	}
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i >= len(src) || src[i] != '\'' {
+		return "", 0, false
+	}
+	quotePos := i
+	i++
+	start := i
+	for i < len(src) && src[i] != '\'' {
+		i++
+	}
+	if i >= len(src) {
+		return "", 0, false
+	}
+	lit = src[start:i]
+	i++
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	if i+2 > len(src) || src[i] != ':' || src[i+1] != ':' {
+		return "", 0, false
+	}
+	i += 2
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+		i++
+	}
+	rest := src[i:]
+	if len(rest) >= 11 && strings.EqualFold(rest[:11], "pg_catalog.") {
+		rest = rest[11:]
+	}
+	end := 0
+	for end < len(rest) && ((rest[end] >= 'a' && rest[end] <= 'z') || (rest[end] >= 'A' && rest[end] <= 'Z') || (rest[end] >= '0' && rest[end] <= '9') || rest[end] == '_') {
+		end++
+	}
+	castName := strings.ToLower(rest[:end])
+	tail := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[end:]), ";"))
+	if tail != "" {
+		return "", 0, false
+	}
+	switch typ {
+	case "smallint":
+		ok = castName == "int2" || castName == "smallint"
+	case "integer":
+		ok = castName == "int4" || castName == "int" || castName == "integer"
+	case "bigint":
+		ok = castName == "int8" || castName == "bigint"
+	default:
+		ok = false
+	}
+	if !ok {
+		return "", 0, false
+	}
+	return lit, charPosition(src, quotePos), true
 }
 
 func scanSingleInsertLiteral(src string, wantLit bool) (lit string, pos int, ok bool) {

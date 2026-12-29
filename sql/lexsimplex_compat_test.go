@@ -334,9 +334,12 @@ func TestLexSimplexVectorAndRangeOperatorsAndFunctions(t *testing.T) {
 			}
 			checkStatementInvariants(t, stmt)
 		}
-		// Single '&' remains refused as unsupported bitwise operator.
-		if _, err := Parse(`SELECT id FROM docs WHERE flags & 1 = 1`); err == nil || !strings.Contains(err.Error(), "bitwise") {
-			t.Fatalf("single & error = %v, want bitwise refusal", err)
+		// Single '&' now parses as bitwise AND; '^' remains refused.
+		if _, err := Parse(`SELECT id FROM docs WHERE flags & 1 = 1`); err != nil {
+			t.Fatalf("single & parse error = %v", err)
+		}
+		if _, err := Parse(`SELECT id FROM docs WHERE flags ^ 1 = 1`); err == nil || !strings.Contains(err.Error(), "bitwise") {
+			t.Fatalf("single ^ error = %v, want bitwise refusal", err)
 		}
 	})
 

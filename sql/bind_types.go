@@ -901,6 +901,12 @@ func ScalarType(e *ScalarExpr) SQLType {
 	case ScalarCast:
 		return CastType(e.Cast, e.CastHint)
 	case ScalarUnary:
+		if e.Op == ScalarBitNot {
+			if l := ScalarType(e.Left); l.IsInteger() {
+				return l
+			}
+			return SQLTypeInt8
+		}
 		return NegateType(ScalarType(e.Left))
 	case ScalarBinary:
 		switch e.Op {
@@ -925,6 +931,12 @@ func ScalarType(e *ScalarExpr) SQLType {
 			l := ScalarType(e.Left)
 			if l.IsInteger() {
 				return l
+			}
+			return SQLTypeInt8
+		case ScalarBitAnd, ScalarBitOr, ScalarBitXor:
+			l, r := ScalarType(e.Left), ScalarType(e.Right)
+			if l.IsInteger() && r.IsInteger() {
+				return ArithmeticType(l, r)
 			}
 			return SQLTypeInt8
 		case ScalarDistinct, ScalarNotDistinct:
@@ -968,6 +980,10 @@ func funcType(name string) SQLType {
 		return SQLTypeJSON
 	case "jsonb_extract_path":
 		return SQLTypeJSONB
+	case "parse_ident":
+		return SQLTypeArray
+	case "random":
+		return SQLTypeFloat8
 	}
 	return SQLTypeUnknown
 }

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func (p *Parser) acceptWithOrdinality() bool {
@@ -405,6 +405,35 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 	}
 	colNames := [1]string{colName}
 	return p.buildDerivedValuesTableRef(ref, alias, colNames[:], rows, pos), nil
+}
+
+// parseScalarFuncTableRef lowers FROM parse_ident(...) [AS alias] into a
+// single-row derived SELECT whose lone output column carries the function result.
+func (p *Parser) parseScalarFuncTableRef(fnName string, ref TableRef, pos int) (TableRef, error) {
+	expr, err := p.parseBuiltinScalarFunc(fnName, scalarSelect)
+	if err != nil {
+		return ref, err
+	}
+	alias, err := p.parseTableAlias()
+	if err != nil {
+		return ref, err
+	}
+	if alias == "" {
+		alias = fnName
+	}
+	state := p.setState()
+	cols := state.columns.allocDirty(1)
+	outputs := state.outputs.allocDirty(1)
+	cols[0] = ResultColumn{Alias: alias, Scalar: expr, Pos: pos}
+	outputs[0] = SetOutputColumn{Name: alias, Pos: pos}
+	query := state.firsts.one()
+	*query = SelectStmt{Columns: cols}
+	ref.Kind = RelationDerived
+	ref.Query = query
+	ref.Alias = alias
+	ref.HasAlias = true
+	ref.Pos = pos
+	return ref, p.rejectDuplicateRangeAlias(ref)
 }
 
 func (p *Parser) buildDerivedValuesTableRef(

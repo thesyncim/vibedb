@@ -97,6 +97,9 @@ func scalarOutputName(expr *sqlast.ScalarExpr) string {
 			return outputName(&sub.Columns[0])
 		}
 	case sqlast.ScalarCast:
+		if expr.FunctionalCast {
+			return expr.CastTypeName()
+		}
 		if name := scalarNonCastOutputName(expr.Left); name != "" {
 			return name
 		}

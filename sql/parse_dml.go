@@ -390,35 +390,44 @@ func (p *Parser) parseTableIdent(expectedErr string, allowSubquery bool) (token,
 
 // parseTableName reads the table an INSERT, UPDATE, or DELETE names.
 func (p *Parser) parseTableName() (string, int, error) {
+	name, _, pos, err := p.parseTableNameWithAlias()
+	return name, pos, err
+}
+
+// parseTableNameWithAlias reads the target table name and preserves the raw
+// unquoted default alias (matching SELECT ... FROM CASE_TBL).
+func (p *Parser) parseTableNameWithAlias() (string, string, int, error) {
 	pos := p.tok.pos
 	headTok, name, err := p.parseTableIdent("expected a table name", true)
 	if err != nil {
-		return "", pos, err
+		return "", "", pos, err
 	}
+	rawAlias := p.internToken(headTok)
 	if p.tok.kind != tokDot {
-		return name, pos, nil
+		return name, rawAlias, pos, nil
 	}
 	isTemp := equalFoldASCII(name, "pg_temp")
 	isPublic := isPublicSchemaToken(headTok)
 	if !isTemp && !isPublic {
-		return "", pos, p.errHere("qualified table names (schema.table) are not supported")
+		return "", "", pos, p.errHere("qualified table names (schema.table) are not supported")
 	}
 	p.advance() // '.'
 	expected := "expected a table name after pg_temp."
 	if isPublic {
 		expected = "expected a table name after public."
 	}
-	_, tbl, err := p.parseTableIdent(expected, false)
+	tblTok, tbl, err := p.parseTableIdent(expected, false)
 	if err != nil {
-		return "", pos, err
+		return "", "", pos, err
 	}
 	if p.tok.kind == tokDot {
-		return "", pos, p.errHere("qualified table names (schema.table) are not supported")
+		return "", "", pos, p.errHere("qualified table names (schema.table) are not supported")
 	}
+	tblAlias := p.internToken(tblTok)
 	if isPublic {
-		return tbl, pos, nil
+		return tbl, tblAlias, pos, nil
 	}
-	return "pg_temp." + tbl, pos, nil
+	return "pg_temp." + tbl, tblAlias, pos, nil
 }
 
 // parseMutationTargetAlias parses a target range name. PostgreSQL accepts the
@@ -466,16 +475,27 @@ func (p *Parser) beginFilter(name string, pos int) {
 }
 
 func (p *Parser) beginMutationFilter(name, alias string, pos int) {
+	p.beginMutationFilterWithDefault(name, alias, name, pos)
+}
+
+func (p *Parser) beginMutationFilterWithDefault(name, alias, defaultAlias string, pos int) {
 	p.out = &p.sel
 	*p.out = SelectStmt{}
 	p.columns = append(p.columns[:0], ResultColumn{Agg: AggCount, Pos: pos})
 	p.out.Columns = p.columns
-	p.from = append(p.from[:0], mutationTargetRef(name, alias, pos))
+	p.from = append(p.from[:0], mutationTargetRefDefault(name, alias, defaultAlias, pos))
 	p.out.From = p.from
 }
 
 func mutationTargetRef(name, alias string, pos int) TableRef {
-	ref := TableRef{Name: name, Alias: name, Join: JoinNone, Pos: pos}
+	return mutationTargetRefDefault(name, alias, name, pos)
+}
+
+func mutationTargetRefDefault(name, alias, defaultAlias string, pos int) TableRef {
+	if defaultAlias == "" {
+		defaultAlias = name
+	}
+	ref := TableRef{Name: name, Alias: defaultAlias, Join: JoinNone, Pos: pos}
 	if alias != "" {
 		ref.Alias, ref.HasAlias = alias, true
 	}

@@ -3,6 +3,9 @@ package query
 import (
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -120,6 +123,12 @@ func (r *statementScalar) evalCast(
 		}
 		return castScalarBoolean(node.pos, left)
 	case sqlast.ScalarCastNumeric:
+		if node.isOID {
+			return r.castScalarOID(node, left)
+		}
+		if node.sqlType == sqlast.SQLTypeFloat4 || node.sqlType == sqlast.SQLTypeFloat8 {
+			return castScalarFloat(node, left, arena)
+		}
 		if node.sqlType.IsInteger() {
 			var source sqlast.SQLType
 			if node.left >= 0 && int(node.left) < len(r.nodes) {
@@ -147,6 +156,75 @@ func (r *statementScalar) evalCast(
 	default:
 		return statementScalarValue{}, fmt.Errorf("query: invalid scalar CAST target %d", node.cast)
 	}
+}
+
+// OIDRangeError matches PostgreSQL's SQLSTATE 22003 "OID out of range".
+type OIDRangeError struct{}
+
+func (e *OIDRangeError) Error() string    { return "OID out of range" }
+func (e *OIDRangeError) SQLState() string { return "22003" }
+
+func (r *statementScalar) castScalarOID(node *statementScalarNode, left statementScalarValue) (statementScalarValue, error) {
+	var v int64
+	switch left.value.kind {
+	case kindString:
+		n, err := pginput.Integer(left.value.sval, 64, nil)
+		if err == pginput.ErrIntegerRange || (err == nil && (n < 0 || n > math.MaxUint32)) {
+			return statementScalarValue{}, &OIDRangeError{}
+		}
+		if err != nil {
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: "OID"}
+		}
+		v = n
+	case kindNumber:
+		if left.value.isInt {
+			v = left.value.ival
+		} else {
+			n, ok := r.decimal.roundToInt64(left.value.num, false)
+			if !ok {
+				return statementScalarValue{}, &OIDRangeError{}
+			}
+			v = n
+		}
+		if v < 0 || v > math.MaxUint32 {
+			return statementScalarValue{}, &OIDRangeError{}
+		}
+	default:
+		return statementScalarValue{}, &ScalarTypeError{
+			Pos: node.pos, Operation: "cast to oid", Left: valueTypeOfScalar(left.value), Right: TypeAny,
+		}
+	}
+	return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, nil
+}
+
+func castScalarFloat(node *statementScalarNode, left statementScalarValue, arena *[]byte) (statementScalarValue, error) {
+	var f float64
+	switch left.value.kind {
+	case kindNumber:
+		var ok bool
+		f, ok = scalarNumberToFloat64(left.value)
+		if !ok {
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: "FLOAT"}
+		}
+	case kindString:
+		var err error
+		f, err = strconv.ParseFloat(strings.TrimSpace(left.value.sval), 64)
+		if err != nil {
+			return statementScalarValue{}, &ScalarInvalidTextError{Pos: node.pos, Target: "FLOAT"}
+		}
+	default:
+		return statementScalarValue{}, &ScalarTypeError{
+			Pos: node.pos, Operation: "cast to " + node.sqlType.String(), Left: valueTypeOfScalar(left.value), Right: TypeAny,
+		}
+	}
+	start := len(*arena)
+	if node.sqlType == sqlast.SQLTypeFloat4 {
+		*arena = pginput.AppendFloat4(*arena, float32(f))
+	} else {
+		*arena = pginput.AppendFloat8(*arena, f)
+	}
+	raw := (*arena)[start:len(*arena):len(*arena)]
+	return statementScalarValue{value: scalar{kind: kindNumber, num: raw, raw: raw}}, nil
 }
 
 func appendPGQChar(dst []byte, s string) []byte {

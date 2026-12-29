@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -16,7 +17,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 	switch name {
 	case "length", "char_length", "character_length", "octet_length", "strpos", "ascii",
 		"abs", "ceil", "ceiling", "floor", "round", "trunc", "power", "pow", "sqrt",
-		"mod", "gcd", "lcm", "sign", "ln", "log", "log10", "exp", "pi",
+		"mod", "gcd", "lcm", "sign", "ln", "log", "log10", "exp", "pi", "random",
 		"extract", "json_array_length", "jsonb_array_length",
 		"array_length", "array_lower", "array_ndims", "array_upper", "cardinality", "regexp_count",
 		"graph_cost", "graph_distance", "graph_node_count", "nextval", "currval", "setval", "lastval":
@@ -252,6 +253,11 @@ func (r *statementScalar) evalFunc(
 		return r.evalMiscFunc(name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
 	case "parse_ident":
 		return r.evalParseIdent(argIdx, arena)
+	case "random":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: function random expects 0 arguments, got %d", ErrScalarType, argc)
+		}
+		return statementScalarValue{value: arenaFloatScalar(arena, rand.Float64())}, nil
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}

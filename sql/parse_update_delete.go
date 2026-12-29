@@ -5,7 +5,7 @@ package sql
 func (p *Parser) parseUpdate() error {
 	p.upd = UpdateStmt{}
 	p.advance() // UPDATE
-	name, pos, err := p.parseTableName()
+	name, defaultAlias, pos, err := p.parseTableNameWithAlias()
 	if err != nil {
 		return err
 	}
@@ -16,7 +16,7 @@ func (p *Parser) parseUpdate() error {
 	}
 	p.upd.Alias, p.upd.AliasPos = alias, aliasPos
 	p.setHiddenMutationTarget(name, alias)
-	p.beginMutationFilter(name, alias, pos)
+	p.beginMutationFilterWithDefault(name, alias, defaultAlias, pos)
 	if err := p.expectKeyword(kwSet, "SET"); err != nil {
 		return err
 	}
@@ -200,7 +200,7 @@ func (p *Parser) parseDelete() error {
 	if err := p.expectKeyword(kwFrom, "FROM after DELETE"); err != nil {
 		return err
 	}
-	name, pos, err := p.parseTableName()
+	name, defaultAlias, pos, err := p.parseTableNameWithAlias()
 	if err != nil {
 		return err
 	}
@@ -210,7 +210,7 @@ func (p *Parser) parseDelete() error {
 		return err
 	}
 	p.setHiddenMutationTarget(name, alias)
-	p.beginMutationFilter(name, alias, pos)
+	p.beginMutationFilterWithDefault(name, alias, defaultAlias, pos)
 	if p.acceptKeyword(kwUsing) {
 		if err := p.parseDMLJoinTables(); err != nil {
 			return err

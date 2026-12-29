@@ -259,9 +259,12 @@ func (p *Parser) continueSelectPredicate(
 
 func scalarStarts(tok token) bool {
 	switch tok.kind {
-	case tokNumber, tokString, tokParam, tokLParen, tokPlus, tokMinus:
+	case tokNumber, tokString, tokParam, tokLParen, tokPlus, tokMinus, tokRegexMatch:
 		return true
 	case tokIdent:
+		if equalFoldASCII(tok.text, "float8") || equalFoldASCII(tok.text, "float4") {
+			return true
+		}
 		if _, ok := conditionalScalarOp(tok); ok {
 			return true
 		}
@@ -296,10 +299,19 @@ func isJSONScalarExpr(e *ScalarExpr) bool {
 	return false
 }
 
+func (p *Parser) atFloatCastCall() bool {
+	if p.tok.kind != tokIdent || (!equalFoldASCII(p.tok.text, "float8") && !equalFoldASCII(p.tok.text, "float4")) {
+		return false
+	}
+	peek := p.lx
+	return peek.next().kind == tokLParen
+}
+
 func scalarContinues(tok token) bool {
 	switch tok.kind {
 	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONArrow, tokJSONText,
-		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket, tokLShift, tokRShift:
+		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket, tokLShift, tokRShift,
+		tokBitAnd, tokBitOr, tokBitXor:
 		return true
 	case tokNumber:
 		// The legacy lexer keeps a directly adjacent negative sign in a JSON
@@ -530,6 +542,12 @@ func scalarBinaryToken(tok token) (ScalarOp, int, int, bool) {
 		return ScalarShiftLeft, 1, tok.pos, false
 	case tokRShift:
 		return ScalarShiftRight, 1, tok.pos, false
+	case tokBitAnd:
+		return ScalarBitAnd, 1, tok.pos, false
+	case tokBitOr:
+		return ScalarBitOr, 1, tok.pos, false
+	case tokBitXor:
+		return ScalarBitXor, 1, tok.pos, false
 	case tokVecCosineDist:
 		return ScalarVecCosineDist, 1, tok.pos, false
 	case tokVecL2Dist:
@@ -561,7 +579,7 @@ func (p *Parser) parseScalarUnary(ctx scalarExprContext) (*ScalarExpr, error) {
 	}
 	state.depth++
 	defer func() { state.depth-- }()
-	if p.tok.kind != tokPlus && p.tok.kind != tokMinus {
+	if p.tok.kind != tokPlus && p.tok.kind != tokMinus && p.tok.kind != tokRegexMatch {
 		left, err := p.parseScalarPrimary(ctx)
 		if err != nil {
 			return nil, err
@@ -569,8 +587,11 @@ func (p *Parser) parseScalarUnary(ctx scalarExprContext) (*ScalarExpr, error) {
 		return p.parseScalarTypecasts(left, ctx)
 	}
 	pos, op := p.tok.pos, ScalarPositive
-	if p.tok.kind == tokMinus {
+	switch p.tok.kind {
+	case tokMinus:
 		op = ScalarNegative
+	case tokRegexMatch:
+		op = ScalarBitNot
 	}
 	p.advance()
 	child, err := p.parseScalarUnary(ctx)
@@ -723,6 +744,25 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		return p.parseScalarCase(ctx)
 	case p.atKeyword(kwCast):
 		return p.parseScalarCast(ctx)
+	// PostgreSQL functional type casts float8(expr) and float4(expr).
+	case p.atFloatCastCall():
+		hint := ScalarCastHintFloat8
+		if equalFoldASCII(p.tok.text, "float4") {
+			hint = ScalarCastHintFloat4
+		}
+		castPos := p.tok.pos
+		p.advance() // float8/float4
+		p.advance() // '('
+		child, err := p.parseScalarExpression(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after float cast"); err != nil {
+			return nil, err
+		}
+		node := p.newScalar(ScalarCast, castPos)
+		node.Cast, node.CastHint, node.Left, node.FunctionalCast = ScalarCastNumeric, hint, child, true
+		return node, nil
 	case p.tok.kind == tokNumber, p.tok.kind == tokString,
 		p.tok.kind == tokParam, p.atKeyword(kwTrue), p.atKeyword(kwFalse):
 		value, err := p.parseOperand()

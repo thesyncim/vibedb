@@ -98,7 +98,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		"lastval", "lcm", "left", "length", "localtime", "localtimestamp", "ln", "log", "log10", "lower", "lpad", "ltrim",
 		"md5", "mod", "nextval", "now", "obj_description", "octet_length",
 		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_input_is_valid", "pg_table_is_visible",
-		"pi", "pow", "power",
+		"pi", "pow", "power", "random",
 		"regexp_count", "regexp_like", "regexp_replace", "regexp_substr",
 		"repeat", "replace", "reverse", "right", "round", "rpad", "rtrim",
 		"session_user", "setval", "sign", "similar_to_escape", "split_part", "sqrt", "starts_with",

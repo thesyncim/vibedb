@@ -291,6 +291,13 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 			return p.finishPlainTableName(ref, head)
 		}
+		if tokenTextEqual(p.tok, "PARSE_IDENT") {
+			head := p.tok
+			peek := p.lx
+			if peek.next().kind == tokLParen {
+				return p.parseScalarFuncTableRef("parse_ident", ref, head.pos)
+			}
+		}
 		if err := p.checkNameable("a table name"); err != nil {
 			return ref, err
 		}

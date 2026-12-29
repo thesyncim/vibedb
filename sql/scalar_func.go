@@ -31,7 +31,7 @@ var scalarFuncNames = [...]string{
 	"md5", "mod", "nextval", "now", "obj_description",
 	"octet_length", "parse_ident", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
 	"pg_input_is_valid", "pg_stat_statements_reset", "pg_table_is_visible", "phraseto_tsquery", "pi",
-	"plainto_tsquery", "position", "pow", "power", "regexp_count",
+	"plainto_tsquery", "position", "pow", "power", "random", "regexp_count",
 	"regexp_like", "regexp_replace", "regexp_substr", "repeat", "replace",
 	"reverse", "right", "round", "rpad", "rrf_score",
 	"rtrim", "session_user", "set_config", "setval", "setweight",

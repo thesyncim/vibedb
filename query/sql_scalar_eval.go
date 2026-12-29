@@ -144,6 +144,13 @@ func (r *statementScalar) evalUnaryNode(node *statementScalarNode, arena *[]byte
 		v, err := node.evalIntegerNegate(left.value)
 		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, err
 	}
+	if node.op == sqlast.ScalarBitNot {
+		a, ok := scalarInt64(left.value)
+		if !ok {
+			return statementScalarValue{}, &ScalarIntegerRangeError{Pos: node.pos, Type: sqlast.SQLTypeInt8}
+		}
+		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: ^a}}, nil
+	}
 	if node.op == sqlast.ScalarPositive {
 		return left, nil
 	}
@@ -340,6 +347,12 @@ func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
 		return evalIntShiftLeft(a, b, sqlast.SQLTypeInt8), true
 	case sqlast.ScalarShiftRight:
 		return evalIntShiftRight(a, b, sqlast.SQLTypeInt8), true
+	case sqlast.ScalarBitAnd:
+		return a & b, true
+	case sqlast.ScalarBitOr:
+		return a | b, true
+	case sqlast.ScalarBitXor:
+		return a ^ b, true
 	default:
 		return 0, false
 	}
@@ -395,6 +408,14 @@ func scalarOperationName(op sqlast.ScalarOp) string {
 		return "bitwise shift left"
 	case sqlast.ScalarShiftRight:
 		return "bitwise shift right"
+	case sqlast.ScalarBitAnd:
+		return "bitwise and"
+	case sqlast.ScalarBitOr:
+		return "bitwise or"
+	case sqlast.ScalarBitXor:
+		return "bitwise xor"
+	case sqlast.ScalarBitNot:
+		return "bitwise not"
 	case sqlast.ScalarConcat:
 		return "concatenation"
 	case sqlast.ScalarSubscript:

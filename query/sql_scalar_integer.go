@@ -95,6 +95,12 @@ func (node *statementScalarNode) evalIntegerBinary(left, right scalar) (int64, e
 		return evalIntShiftLeft(a, b, node.sqlType), nil
 	case sqlast.ScalarShiftRight:
 		return evalIntShiftRight(a, b, node.sqlType), nil
+	case sqlast.ScalarBitAnd:
+		return a & b, nil
+	case sqlast.ScalarBitOr:
+		return a | b, nil
+	case sqlast.ScalarBitXor:
+		return a ^ b, nil
 	default:
 		return 0, fmt.Errorf("query: invalid integer operation %d", node.op)
 	}
@@ -162,6 +168,9 @@ func (node *statementScalarNode) evalIntegerNegate(operand scalar) (int64, error
 	if node.op == sqlast.ScalarPositive {
 		return node.checkIntegerRange(a)
 	}
+	if node.op == sqlast.ScalarBitNot {
+		return node.checkIntegerRange(^a)
+	}
 	v, ok := checkedSubInt64(0, a)
 	if !ok {
 		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
@@ -212,6 +221,19 @@ func (r *statementScalar) castScalarInteger(
 	case kindNumber:
 		if left.value.isInt {
 			v = left.value.ival
+			break
+		}
+		if source == sqlast.SQLTypeFloat4 {
+			f, ok := scalarNumberToFloat64(left.value)
+			if !ok {
+				return statementScalarValue{}, &ScalarIntegerRangeError{Pos: node.pos, Type: target}
+			}
+			f32 := float32(f)
+			r32 := math.RoundToEven(float64(f32))
+			if math.IsNaN(r32) || math.IsInf(r32, 0) || r32 < -9223372036854775808.0 || r32 >= 9223372036854775808.0 {
+				return statementScalarValue{}, &ScalarIntegerRangeError{Pos: node.pos, Type: target}
+			}
+			v = int64(r32)
 			break
 		}
 		n, ok := r.decimal.roundToInt64(left.value.num, source.IsFloat())

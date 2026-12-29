@@ -230,7 +230,7 @@ func (lx *lexer) next() token {
 		if lx.accept('|') {
 			return token{kind: tokConcat, pos: start}
 		}
-		return errorToken(start, "bitwise operators are not supported")
+		return token{kind: tokBitOr, pos: start}
 	case ':':
 		if lx.accept(':') {
 			return token{kind: tokDoubleColon, pos: start}
@@ -242,8 +242,10 @@ func (lx *lexer) next() token {
 		if lx.accept('&') {
 			return token{kind: tokOverlaps, pos: start}
 		}
-		return errorToken(start, "bitwise operators are not supported")
-	case '^', '#':
+		return token{kind: tokBitAnd, pos: start}
+	case '#':
+		return token{kind: tokBitXor, pos: start}
+	case '^':
 		return errorToken(start, "bitwise operators are not supported")
 	case '~':
 		if lx.accept('*') {
@@ -358,6 +360,20 @@ func (lx *lexer) lexEscapeString() token {
 				buf = append(buf, '\f')
 			case '\\', '\'':
 				buf = append(buf, esc)
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				val := int(esc - '0')
+				for range 2 {
+					if lx.pos >= len(lx.src) {
+						break
+					}
+					d := lx.src[lx.pos]
+					if d < '0' || d > '7' {
+						break
+					}
+					val = val*8 + int(d-'0')
+					lx.pos++
+				}
+				buf = append(buf, byte(val))
 			default:
 				buf = append(buf, esc)
 			}

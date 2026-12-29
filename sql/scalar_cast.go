@@ -38,7 +38,7 @@ var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"boolean", ScalarCastBoolean, ScalarCastHintNone, true, true, true, false},
 	{"numeric", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
 	{"decimal", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
-	{"oid", ScalarCastNumeric, ScalarCastHintNone, true, false, false, false},
+	{"oid", ScalarCastNumeric, ScalarCastHintOID, true, false, false, false},
 	{"int", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, false},
 	{"int2", ScalarCastNumeric, ScalarCastHintInt2, true, true, true, true},
 	{"int4", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, true},
