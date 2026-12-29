@@ -53,7 +53,9 @@ func (c *conn) expandSelectDeclaredStars(
 	if sel.With != nil {
 		for i := range sel.With.CTEs {
 			cte := &sel.With.CTEs[i]
-			if err := c.expandSelectDeclaredStars(ctx, cte.Query, src, visited); err != nil {
+			if cte.ColumnArityDeferred && len(cte.Columns) > 0 {
+				visited[cte.Query] = true
+			} else if err := c.expandSelectDeclaredStars(ctx, cte.Query, src, visited); err != nil {
 				return err
 			}
 			if err := c.expandSelectDeclaredStars(ctx, cte.Recursive.Anchor, src, visited); err != nil {
@@ -69,7 +71,9 @@ func (c *conn) expandSelectDeclaredStars(
 	}
 	for i := range sel.From {
 		ref := &sel.From[i]
-		if ref.Kind == sqlast.RelationDerived || ref.Kind == sqlast.RelationCTE {
+		if (ref.Kind == sqlast.RelationDerived || ref.Kind == sqlast.RelationCTE) &&
+			!(len(sel.From) == 1 && ref.Query != nil && len(ref.Query.Columns) == 1 &&
+				isStarResultColumn(&ref.Query.Columns[0]) && hasStarResultColumn(sel)) {
 			if err := c.expandSelectDeclaredStars(ctx, ref.Query, src, visited); err != nil {
 				return err
 			}
@@ -103,44 +107,29 @@ func (c *conn) expandSelectDeclaredStars(
 	return c.expandDeclaredStarColumns(ctx, sel, src)
 }
 
-func (c *conn) expandSetDeclaredStars(
-	ctx context.Context,
-	expr *sqlast.SetExpr,
-	src string,
-	visited map[*sqlast.SelectStmt]bool,
-) error {
-	if expr == nil {
+func (c *conn) expandSetDeclaredStars(ctx context.Context, expr *sqlast.SetExpr, src string, visited map[*sqlast.SelectStmt]bool) error {
+	if expr == nil || expr.Table != nil {
 		return nil
 	}
-	if err := c.expandSelectDeclaredStars(ctx, expr.Select, src, visited); err != nil {
-		return err
+	for _, s := range []*sqlast.SetExpr{expr.Left, expr.Right, expr.Child} {
+		if err := c.expandSetDeclaredStars(ctx, s, src, visited); err != nil {
+			return err
+		}
 	}
-	if err := c.expandSetDeclaredStars(ctx, expr.Left, src, visited); err != nil {
-		return err
-	}
-	if err := c.expandSetDeclaredStars(ctx, expr.Right, src, visited); err != nil {
-		return err
-	}
-	return c.expandSetDeclaredStars(ctx, expr.Child, src, visited)
+	return c.expandSelectDeclaredStars(ctx, expr.Select, src, visited)
 }
 
-func (c *conn) expandExprDeclaredStars(
-	ctx context.Context,
-	expr *sqlast.Expr,
-	src string,
-	visited map[*sqlast.SelectStmt]bool,
-) error {
+func (c *conn) expandExprDeclaredStars(ctx context.Context, expr *sqlast.Expr, src string, visited map[*sqlast.SelectStmt]bool) error {
 	if expr == nil {
 		return nil
 	}
 	if err := c.expandSelectDeclaredStars(ctx, expr.Subquery, src, visited); err != nil {
 		return err
 	}
-	if err := c.expandScalarDeclaredStars(ctx, expr.ScalarLeft, src, visited); err != nil {
-		return err
-	}
-	if err := c.expandScalarDeclaredStars(ctx, expr.ScalarRight, src, visited); err != nil {
-		return err
+	for _, sc := range []*sqlast.ScalarExpr{expr.ScalarLeft, expr.ScalarRight} {
+		if err := c.expandScalarDeclaredStars(ctx, sc, src, visited); err != nil {
+			return err
+		}
 	}
 	for _, kid := range expr.Kids {
 		if err := c.expandExprDeclaredStars(ctx, kid, src, visited); err != nil {
@@ -150,34 +139,24 @@ func (c *conn) expandExprDeclaredStars(
 	return nil
 }
 
-func (c *conn) expandScalarDeclaredStars(
-	ctx context.Context,
-	sc *sqlast.ScalarExpr,
-	src string,
-	visited map[*sqlast.SelectStmt]bool,
-) error {
+func (c *conn) expandScalarDeclaredStars(ctx context.Context, sc *sqlast.ScalarExpr, src string, visited map[*sqlast.SelectStmt]bool) error {
 	if sc == nil {
 		return nil
 	}
-	if err := c.expandScalarDeclaredStars(ctx, sc.Left, src, visited); err != nil {
-		return err
-	}
-	if err := c.expandScalarDeclaredStars(ctx, sc.Right, src, visited); err != nil {
-		return err
-	}
-	if err := c.expandScalarDeclaredStars(ctx, sc.Else, src, visited); err != nil {
-		return err
+	for _, child := range []*sqlast.ScalarExpr{sc.Left, sc.Right, sc.Else} {
+		if err := c.expandScalarDeclaredStars(ctx, child, src, visited); err != nil {
+			return err
+		}
 	}
 	for i := range sc.Whens {
 		arm := &sc.Whens[i]
 		if err := c.expandExprDeclaredStars(ctx, arm.Predicate, src, visited); err != nil {
 			return err
 		}
-		if err := c.expandScalarDeclaredStars(ctx, arm.Match, src, visited); err != nil {
-			return err
-		}
-		if err := c.expandScalarDeclaredStars(ctx, arm.Result, src, visited); err != nil {
-			return err
+		for _, child := range []*sqlast.ScalarExpr{arm.Match, arm.Result} {
+			if err := c.expandScalarDeclaredStars(ctx, child, src, visited); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -194,18 +173,17 @@ type expandedStarEntry struct {
 	merged int32
 }
 
-func (c *conn) expandDeclaredStarColumns(ctx context.Context, sel *sqlast.SelectStmt, src string) error {
-	if sel == nil || len(sel.Columns) == 0 || len(sel.From) == 0 {
-		return nil
-	}
-	hasStar := false
+func hasStarResultColumn(sel *sqlast.SelectStmt) bool {
 	for i := range sel.Columns {
 		if isStarResultColumn(&sel.Columns[i]) {
-			hasStar = true
-			break
+			return true
 		}
 	}
-	if !hasStar {
+	return false
+}
+
+func (c *conn) expandDeclaredStarColumns(ctx context.Context, sel *sqlast.SelectStmt, src string) error {
+	if sel == nil || len(sel.Columns) == 0 || len(sel.From) == 0 || !hasStarResultColumn(sel) {
 		return nil
 	}
 

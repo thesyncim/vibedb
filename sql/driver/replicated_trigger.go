@@ -273,10 +273,10 @@ func (m *tableMeta) replicatedDigest() [sha256.Size]byte {
 		if tr.special() {
 			// Same length-prefixed option bytes as tr.options(), without
 			// allocating a concatenated copy of the trigger body.
-			binary.LittleEndian.PutUint64(h.fields[:8], uint64(len(tr.Body))+1)
-			h.fields[8] = tr.optionFlag()
-			_, _ = h.Write(h.fields[:9])
-			h.writeText(tr.Body)
+			binary.LittleEndian.PutUint32(h.fields[:4], uint32(len(tr.Body))+1)
+			h.fields[4] = tr.optionFlag()
+			_, _ = h.Write(h.fields[:5])
+			h.writeRaw(tr.Body)
 		}
 	}
 	return h.finish()

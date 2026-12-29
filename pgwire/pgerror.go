@@ -658,19 +658,29 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 }
 
 func matchSQLASTError(err error, preRuntime bool) *pgError {
-	if err == nil {
-		return nil
-	}
-	if pg := matchSQLASTErrorDirect(err, preRuntime); pg != nil {
+	if pg := matchSQLASTErrorTree(err, preRuntime); pg != nil {
 		return pg
-	}
-	for unwrapped := errors.Unwrap(err); unwrapped != nil; unwrapped = errors.Unwrap(unwrapped) {
-		if pg := matchSQLASTErrorDirect(unwrapped, preRuntime); pg != nil {
-			return pg
-		}
 	}
 	if !preRuntime && errors.Is(err, sqldriver.ErrConflictTarget) {
 		return newError(sqlstateInvalidColumnReference, sqldriver.ErrConflictTarget.Error())
+	}
+	return nil
+}
+
+func matchSQLASTErrorTree(err error, preRuntime bool) *pgError {
+	for err != nil {
+		if pg := matchSQLASTErrorDirect(err, preRuntime); pg != nil {
+			return pg
+		}
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				if pg := matchSQLASTErrorTree(sub, preRuntime); pg != nil {
+					return pg
+				}
+			}
+			return nil
+		}
+		err = errors.Unwrap(err)
 	}
 	return nil
 }

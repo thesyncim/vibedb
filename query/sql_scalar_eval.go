@@ -263,7 +263,7 @@ func (r *statementScalar) evalBinaryNode(
 		v, err := node.evalIntegerBinary(left.value, right.value)
 		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: v}}, err
 	}
-	if node.sqlType.IsFloat() || isNonFiniteFloat(left.value) || isNonFiniteFloat(right.value) {
+	if isNonFiniteFloat(left.value) || isNonFiniteFloat(right.value) {
 		return evalFloatBinary(node, left.value, right.value, arena)
 	}
 	if left.value.isInt && right.value.isInt {
