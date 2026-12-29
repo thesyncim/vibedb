@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 func setupColumnarBenchDB(tb testing.TB, rows int, sealWide bool) (*Database, *Session) {

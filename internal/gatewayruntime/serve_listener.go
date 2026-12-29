@@ -10,8 +10,8 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/internal/serviceerrors"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibekit/serviceerrors"
 )
 
 type repeatedFlag []string

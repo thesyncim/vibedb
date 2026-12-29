@@ -1,6 +1,6 @@
 package store
 
-import "github.com/thesyncim/vibedb/internal/storekey"
+import "github.com/thesyncim/vibekit/storekey"
 
 // Location is the exact pointer-free row address — chunk plus stable slot —
 // used everywhere a document is named without its key: by the key directory,

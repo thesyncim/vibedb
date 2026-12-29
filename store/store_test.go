@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibekit/storekey"
 )
 
 func TestStoreChunkVectorSparseTraversal(t *testing.T) {

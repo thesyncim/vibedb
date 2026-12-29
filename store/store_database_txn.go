@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/storekey"
+	"github.com/thesyncim/vibekit/storekey"
 	"github.com/thesyncim/vibemem/memlife"
 )
 

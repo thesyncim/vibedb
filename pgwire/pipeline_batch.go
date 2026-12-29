@@ -7,7 +7,7 @@ import (
 	"io"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 var (

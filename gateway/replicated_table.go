@@ -10,8 +10,8 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibekit/orderedkey"
+	"github.com/thesyncim/vibekit/tablename"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )

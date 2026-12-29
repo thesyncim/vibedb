@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 func verifyTestOptions() durable.Options {

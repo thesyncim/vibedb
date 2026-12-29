@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // phantomRecorder records interactive transactions as a histcheck
@@ -92,7 +92,7 @@ func TestInteractivePhantomWriteSkewIsSerializable(t *testing.T) {
 			}{{t1, s1, histcheck.Mutation{Key: "b/1", Value: "t1"}}, {t2, s2, histcheck.Mutation{Key: "a/2", Value: "t2"}}} {
 				op := histcheck.TxnOp{Scans: []histcheck.Scan{step.scan}, Writes: []histcheck.Mutation{step.w}, Outcome: histcheck.Fail}
 				if ts, err := step.tx.Commit(ctx); err == nil {
-					op.Outcome, op.TS = histcheck.OK, ts
+					op.Outcome, op.TS = histcheck.OK, histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}
 				}
 				rec.add(op)
 			}
@@ -142,7 +142,7 @@ func TestInteractivePhantomWriteSkewConcurrentHistory(t *testing.T) {
 				}
 				op := histcheck.TxnOp{Scans: []histcheck.Scan{sc}, Writes: []histcheck.Mutation{{Key: key, Value: val}}, Outcome: histcheck.Fail}
 				if ts, err := tx.Commit(ctx); err == nil {
-					op.Outcome, op.TS = histcheck.OK, ts
+					op.Outcome, op.TS = histcheck.OK, histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}
 				}
 				rec.add(op)
 			}
@@ -288,7 +288,7 @@ func TestInteractivePhantomSkewAcrossSkewedClocks(t *testing.T) {
 		}
 		op := histcheck.TxnOp{Scans: []histcheck.Scan{step.scan}, Writes: []histcheck.Mutation{step.w}, Outcome: histcheck.Fail}
 		if ts, err := step.tx.Commit(ctx); err == nil {
-			op.Outcome, op.TS = histcheck.OK, ts
+			op.Outcome, op.TS = histcheck.OK, histcheck.Timestamp{WallTime: ts.WallTime, Logical: ts.Logical}
 		}
 		rec.add(op)
 	}

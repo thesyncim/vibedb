@@ -3,8 +3,8 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // Standard PostgreSQL type OIDs used at the direct wire boundary so sql/driver

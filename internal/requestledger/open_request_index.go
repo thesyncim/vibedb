@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
-	"github.com/thesyncim/vibedb/internal/systemkey"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 // The open-request index names every request head that is not yet

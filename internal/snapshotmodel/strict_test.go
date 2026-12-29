@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/histcheck"
+	"github.com/thesyncim/vibekit/histcheck"
 )
 
 // strictChaos runs StrictOrder under every fault at once: two seconds of

@@ -27,7 +27,7 @@ Follow these rules at failure boundaries:
 | --- | --- |
 | Refusal before admission | Return the specific refusal sentinel, such as `ErrDurableSQLNotAdmitted`, `ErrServingFence`, or `ErrIngressFull`. |
 | Lost reply after possible admission | Preserve `ErrOutcomeUnknown`. Because the write may have committed, retrying with a new request ID can apply it twice. |
-| Service shutdown | Use `internal/serviceerrors` so cleanup preserves the underlying error. |
+| Service shutdown | Use `github.com/thesyncim/vibekit/serviceerrors` so cleanup preserves the underlying error. |
 
 Generate the request ID before transmitting a request, and keep that ID
 paired with the canonical encoded bytes for every

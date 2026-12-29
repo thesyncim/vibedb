@@ -7,7 +7,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/routegate"
-	"github.com/thesyncim/vibedb/internal/systemkey"
+	"github.com/thesyncim/vibekit/systemkey"
 )
 
 const (

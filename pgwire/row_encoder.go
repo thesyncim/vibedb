@@ -6,8 +6,8 @@ import (
 	"slices"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // DataRow encoding. A result is read as runs of consecutive rows, each column

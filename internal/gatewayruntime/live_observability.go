@@ -16,9 +16,9 @@ import (
 
 	"github.com/thesyncim/vibedb-ext/statstatements"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
-	"github.com/thesyncim/vibedb/internal/telemetry"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibekit/resourceguard"
+	"github.com/thesyncim/vibekit/telemetry"
 )
 
 const (

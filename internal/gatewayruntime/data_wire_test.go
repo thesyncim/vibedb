@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/tablename"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibekit/tablename"
 )
 
 const testNativeRequestID = "00112233445566778899aabbccddeeff"

@@ -13,7 +13,7 @@ deliberate protocol faults to verify that each anomaly remains detectable.
 
 | Component | Role |
 | --- | --- |
-| [History checker](../../internal/histcheck/doc.go) | Tests whether a recorded history satisfies each consistency property; its only shared implementation type is `hlc.Timestamp`. |
+| [History checker](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/doc.go) | Tests whether a recorded history satisfies each consistency property using its self-contained `histcheck.Timestamp`. |
 | [Simulator](../../internal/snapshotmodel/doc_impl_test.go) | Identifies which protocol rules prevent anomalies under controlled failure schedules. |
 | [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Confirms that an untimestamped `read_batch` can fracture a durable write across two groups when one leg is delayed, whereas a read [at one timestamp](as-of-reads.md) does not. |
 | [Commit timestamp test](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` checks that two real RF3 groups commit a shared transaction at one timestamp and verifies the resulting history. |
@@ -118,7 +118,7 @@ because every write becomes a variable constrained by observations. In
 95% of short traces while exhausting full-length traces; the RF3 reproduction
 needs only four operations. `TestModelSweepWithoutAnyTimestamps` shows which
 checks still operate with both write and read timestamps stripped. See also the
-[handwritten cases](../../internal/histcheck/histcheck_test.go).
+[handwritten cases](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/histcheck_test.go).
 
 ## Model rules (both modes)
 
@@ -298,6 +298,6 @@ true time and drags every group forward:
 
 ## Source map
 
-- Checker: [internal/histcheck/doc.go](../../internal/histcheck/doc.go), [check.go](../../internal/histcheck/check.go), [consistency.go](../../internal/histcheck/consistency.go), [linearize.go](../../internal/histcheck/linearize.go)
+- Checker: [vibekit/histcheck/doc.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/doc.go), [check.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/check.go), [consistency.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/consistency.go), [linearize.go](https://github.com/thesyncim/vibekit/blob/v0.5.0/histcheck/linearize.go)
 - Model: [internal/snapshotmodel/doc_impl_test.go](../../internal/snapshotmodel/doc_impl_test.go), [group.go](../../internal/snapshotmodel/group_impl_test.go), [client.go](../../internal/snapshotmodel/client_impl_test.go), [strict.go](../../internal/snapshotmodel/strict_impl_test.go)
 - Tests: [model_test.go](../../internal/snapshotmodel/model_test.go), [strict_test.go](../../internal/snapshotmodel/strict_test.go), [snapshot_history_rf3_test.go](../../internal/raftservice/snapshot_history_rf3_test.go)

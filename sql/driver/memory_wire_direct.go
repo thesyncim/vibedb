@@ -4,10 +4,10 @@ import (
 	"context"
 	"math"
 
-	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	exprjit "github.com/thesyncim/vibeexpr"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgv3enc"
 )
 
 // WriteMemoryDirectPGv3 executes an eligible idle in-memory or temp-table

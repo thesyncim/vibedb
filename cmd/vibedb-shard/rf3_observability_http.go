@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
-	"github.com/thesyncim/vibedb/internal/telemetry"
 	"github.com/thesyncim/vibekit/resourceguard"
+	"github.com/thesyncim/vibekit/telemetry"
 )
 
 const (
