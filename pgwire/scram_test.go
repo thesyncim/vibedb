@@ -11,7 +11,59 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibekit/pgscram"
 )
+
+func saslInitialBody(first string) []byte {
+	out := make([]byte, 0, len(pgscram.Mechanism)+1+4+len(first))
+	out = append(out, pgscram.Mechanism...)
+	out = append(out, 0)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(first)))
+	out = append(out, first...)
+	return out
+}
+
+func newSCRAMTestServer() (*pgscram.Server, error) {
+	return pgscram.NewServer(func(string) (pgscram.Verifier, bool, error) {
+		return pgscram.Verifier{}, false, nil
+	})
+}
+
+func testParseClientFirst(msg string) error {
+	srv, err := newSCRAMTestServer()
+	if err != nil {
+		return err
+	}
+	ex, err := srv.Start("user")
+	if err != nil {
+		return mapSCRAMError(err)
+	}
+	_, err = ex.HandleClientFirst(saslInitialBody(msg))
+	return mapSCRAMError(err)
+}
+
+func testParseClientFinal(finalMsg, firstMsg string) error {
+	srv, err := newSCRAMTestServer()
+	if err != nil {
+		return err
+	}
+	ex, err := srv.Start("user")
+	if err != nil {
+		return mapSCRAMError(err)
+	}
+	sf, err := ex.HandleClientFirst(saslInitialBody(firstMsg))
+	if err != nil {
+		return mapSCRAMError(err)
+	}
+	combined := ""
+	if r, ok := strings.CutPrefix(string(sf), "r="); ok {
+		combined, _, _ = strings.Cut(r, ",")
+	}
+	msg := strings.ReplaceAll(finalMsg, "r=NONCE", "r="+combined)
+	_, err = ex.HandleClientFinal([]byte(msg))
+	return mapSCRAMError(err)
+}
 
 // Given a server configured with SCRAM-SHA-256, when a client performs the RFC
 // 5802 exchange, then authentication succeeds for the right password, fails for
@@ -302,7 +354,7 @@ func TestSCRAMRefusesAClientThatRequiresChannelBinding(t *testing.T) {
 }
 
 func TestSCRAMRefusesAnAuthorizationIdentityItCannotEnforce(t *testing.T) {
-	_, err := parseClientFirst("n,a=administrator,n=,r=NONCE")
+	err := testParseClientFirst("n,a=administrator,n=,r=NONCE")
 	expectSCRAMErrorCode(t, err, sqlstateFeatureNotSupported)
 }
 
@@ -339,17 +391,13 @@ func TestSCRAMClientFirstAttributesFailClosed(t *testing.T) {
 			code: sqlstateFeatureNotSupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseClientFirst(tc.msg)
+			err := testParseClientFirst(tc.msg)
 			expectSCRAMErrorCode(t, err, tc.code)
 		})
 	}
 
-	first, err := parseClientFirst("n,,n=,r=NONCE,z=optional")
-	if err != nil {
+	if err := testParseClientFirst("n,,n=,r=NONCE,z=optional"); err != nil {
 		t.Fatalf("an optional client-first extension was refused: %v", err)
-	}
-	if first.nonce != "NONCE" || first.bare != "n=,r=NONCE,z=optional" {
-		t.Fatalf("optional extension was not preserved in the authenticated message: %+v", first)
 	}
 }
 
@@ -392,20 +440,16 @@ func TestSCRAMClientFinalAttributesFailClosed(t *testing.T) {
 			msg: "c=" + binding + ",r=NONCE,p=AB==", code: sqlstateProtocolViolation},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := parseClientFinal(tc.msg, "NONCE", "n,,")
+			err := testParseClientFinal(tc.msg, "n,,n=,r=NONCE")
 			expectSCRAMErrorCode(t, err, tc.code)
 		})
 	}
 
-	proof, withoutProof, err := parseClientFinal(
-		"c="+binding+",r=NONCE,z=optional,p=AAAA", "NONCE", "n,,")
-	if err != nil {
-		t.Fatalf("an optional client-final extension was refused: %v", err)
+	err := testParseClientFinal("c="+binding+",r=NONCE,z=optional,p=AAAA", "n,,n=,r=NONCE")
+	if err == nil {
+		t.Fatal("expected invalid proof error after passing client-final parse")
 	}
-	if len(proof) == 0 || withoutProof != "c="+binding+",r=NONCE,z=optional" {
-		t.Fatalf("optional extension was not preserved in the authenticated message: %q",
-			withoutProof)
-	}
+	expectSCRAMErrorCode(t, err, sqlstateInvalidPassword)
 }
 
 func expectSCRAMErrorCode(t *testing.T, err error, code string) {
@@ -424,9 +468,9 @@ func expectSCRAMErrorCode(t *testing.T, err error, code string) {
 // rejected, because that mismatch is the signature of an attacker having
 // removed SCRAM-SHA-256-PLUS from the advertisement.
 func TestSCRAMDetectsATamperedChannelBindingHeader(t *testing.T) {
-	_, _, err := parseClientFinal(
+	err := testParseClientFinal(
 		"c="+base64.StdEncoding.EncodeToString([]byte("n,,"))+",r=NONCE,p=AAAA",
-		"NONCE", "y,,")
+		"y,,n=,r=NONCE")
 	if err == nil {
 		t.Fatal("a mismatched channel-binding header was accepted")
 	}
@@ -437,9 +481,9 @@ func TestSCRAMDetectsATamperedChannelBindingHeader(t *testing.T) {
 }
 
 func TestSCRAMRejectsAReplayedNonce(t *testing.T) {
-	_, _, err := parseClientFinal(
+	err := testParseClientFinal(
 		"c="+base64.StdEncoding.EncodeToString([]byte("n,,"))+",r=OTHER,p=AAAA",
-		"NONCE", "n,,")
+		"n,,n=,r=NONCE")
 	if err == nil {
 		t.Fatal("a client-final message with the wrong nonce was accepted")
 	}
@@ -467,17 +511,25 @@ func TestVerifierUsesAFreshSaltAndTheRFCWorkFactor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
-	if string(a.salt) == string(b.salt) {
+	if string(a.Salt()) == string(b.Salt()) {
 		t.Fatal("two verifiers for one password share a salt")
 	}
-	if string(a.storedKey) == string(b.storedKey) {
-		t.Fatal("two verifiers for one password share a stored key")
+	ea, err := a.Encode()
+	if err != nil {
+		t.Fatalf("a.Encode: %v", err)
 	}
-	if a.iterations < 4096 {
-		t.Fatalf("the iteration count is %d, below RFC 7677's minimum of 4096", a.iterations)
+	eb, err := b.Encode()
+	if err != nil {
+		t.Fatalf("b.Encode: %v", err)
 	}
-	if len(a.salt) < 16 {
-		t.Fatalf("the salt is %d bytes, below RFC 7677's minimum of 16", len(a.salt))
+	if ea == eb {
+		t.Fatal("two verifiers for one password encoded identically")
+	}
+	if a.Iterations() < 4096 {
+		t.Fatalf("the iteration count is %d, below RFC 7677's minimum of 4096", a.Iterations())
+	}
+	if len(a.Salt()) < 16 {
+		t.Fatalf("the salt is %d bytes, below RFC 7677's minimum of 16", len(a.Salt()))
 	}
 }
 

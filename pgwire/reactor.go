@@ -283,11 +283,7 @@ func (p *reactorPool) handOffToShard(sess *session, origConn net.Conn, shardIdx 
 	// Unregister origConn's FD from Go's runtime netpoller immediately.
 	_ = origConn.Close()
 
-	// Bind session transport to rc (reusing existing 4 KiB / 8 KiB buffers)
-	// and release idle startup scratch to keep per-connection RSS low.
-	if len(sess.r.buf) == 0 && cap(sess.r.buf) > 0 {
-		sess.r.buf = nil
-	}
+	// Bind session transport to rc (reusing existing 4 KiB / 8 KiB buffers).
 	if len(sess.w.out) == 0 && cap(sess.w.out) > 0 {
 		sess.w.out = nil
 	}

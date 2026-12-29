@@ -678,9 +678,9 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	// all numSelects*len(selReq) bytes. Inline handoff keeps it strictly at
 	// setup + the initial DML turn.
 	const setupAllowance = 256
-	if rc.sess.r.received > int64(setupAllowance+len(updReq)) {
+	if rc.sess.r.received() > int64(setupAllowance+len(updReq)) {
 		t.Fatalf("selects after write fell back to slow reader path: r.received=%d, want <= %d",
-			rc.sess.r.received, setupAllowance+len(updReq))
+			rc.sess.r.received(), setupAllowance+len(updReq))
 	}
 }
 

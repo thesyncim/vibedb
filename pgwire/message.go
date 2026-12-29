@@ -1,100 +1,54 @@
 package pgwire
 
-import "errors"
+import (
+	"bytes"
+	"encoding/binary"
 
-// Decoding a frontend message body into its fields.
-//
-// The decoder fills a caller-owned [frontendMessage] rather than returning a
-// new one, so a session that handles a million Binds reuses one set of slices
-// instead of allocating a parameter vector per message. Every slice it produces
-// is a view into the reader's body buffer and is therefore valid only until the
-// next message is read; a handler that needs a value to outlive the message —
-// a portal's bound parameters, above all — copies it, and says so where it
-// does.
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibekit/pgproto"
+)
 
-// errUnknownMessage reports a frontend tag that is not in the protocol at all.
-var errUnknownMessage = errors.New("pgwire: unrecognized frontend message type")
+var (
+	errUnknownMessage           = pgproto.ErrUnknownMessage
+	errUnimplementedSubprotocol = pgproto.ErrUnimplementedSubprotocol
+	errBadTarget                = pgproto.ErrBadTarget
+	errBadFormat                = pgproto.ErrBadFormat
+	errBadRowLimit              = pgproto.ErrBadRowLimit
+)
 
-// errUnimplementedSubprotocol reports a message that is part of the protocol
-// and belongs to a subprotocol this server does not implement. It is separate
-// from errUnknownMessage because the two deserve different answers: an
-// unrecognized tag is a protocol violation, and a recognized one from a
-// subprotocol we never invited the client into is a missing feature.
-var errUnimplementedSubprotocol = errors.New(
-	"pgwire: this server implements neither the copy subprotocol nor the function-call " +
-		"subprotocol")
-
-// errBadTarget reports a Describe or Close naming neither a statement nor a
-// portal.
-var errBadTarget = errors.New(
-	"pgwire: Describe and Close must name a prepared statement ('S') or a portal ('P')")
-
-// errBadFormat reports a format code that is neither text nor binary.
-var errBadFormat = errors.New("pgwire: format code must be 0 (text) or 1 (binary)")
-
-// errBadRowLimit reports a negative Execute row limit.
-var errBadRowLimit = errors.New("pgwire: Execute row limit must not be negative")
-
-// A frontendMessage is one decoded client message. Which fields are meaningful
-// depends on tag; the rest keep whatever the previous decode left, which is
-// harmless because every handler reads only the fields its own tag defines.
 type frontendMessage struct {
-	tag byte
+	inner pgproto.FrontendMessage
 
-	// name is the prepared-statement name for Parse, Describe 'S' and Close
-	// 'S', and the statement a Bind draws from.
-	name string
-	// portal is the portal name for Bind, Execute, Describe 'P' and Close 'P'.
-	portal string
-	// query is the statement text of Query and Parse.
-	query string
-	// target is the 'S' or 'P' of Describe and Close.
-	target byte
-	// maxRows is Execute's row limit; zero means "all rows".
-	maxRows int32
-
-	// paramOIDs are the parameter types declared by Parse. Bind uses compatible
-	// declarations to select an unambiguous scalar decoder; analyzed statement
-	// types fill positions the client left unspecified.
-	paramOIDs []int32
-	// paramFormats and resultFormats are Bind's format-code arrays, already
-	// validated to be text or binary.
+	tag           byte
+	name          string
+	portal        string
+	query         string
+	target        byte
+	maxRows       int32
+	paramOIDs     []int32
 	paramFormats  []int16
 	resultFormats []int16
-	// params are Bind's parameter values, nil for a SQL NULL. They view the
-	// reader's buffer.
-	params [][]byte
-
-	// payload is the uninterpreted body of an authentication response, which
-	// the SASL exchange reads and nothing else does.
-	payload []byte
+	params        [][]byte
+	payload       []byte
 }
 
-// reset drops every view the previous message left behind.
-//
-// It clears to capacity rather than truncating to zero, and that distinction is
-// the whole point. A parameter slice viewing a body larger than
-// [retainedBuffer] points into storage the reader deliberately did not keep, and
-// truncating with params[:0] leaves those pointers live past len — where the
-// garbage collector still finds them, because it scans a slice to its capacity.
-// The observable effect is that one rejected multi-megabyte Bind pins its whole
-// body for as long as the session lives, which is exactly what the reader's
-// retained-buffer cap exists to prevent.
 func (m *frontendMessage) reset() {
-	m.releaseBodyViews()
 	m.tag = 0
+	m.name = ""
+	m.portal = ""
+	m.query = ""
 	m.target = 0
 	m.maxRows = 0
 	m.paramOIDs = m.paramOIDs[:0]
 	m.paramFormats = m.paramFormats[:0]
 	m.resultFormats = m.resultFormats[:0]
+	clear(m.params[:cap(m.params)])
+	m.params = m.params[:0]
+	m.payload = nil
 }
 
-// releaseBodyViews drops every slice or string that aliases the current reader
-// body. dispatch calls it immediately after handling the message, so a rejected
-// 16 MiB message cannot remain pinned while an idle client sends nothing else.
-// The typed/count slices themselves are reusable session storage and remain.
 func (m *frontendMessage) releaseBodyViews() {
+	m.inner.ReleaseBodyViews()
 	clear(m.params[:cap(m.params)])
 	m.params = m.params[:0]
 	m.name = ""
@@ -103,132 +57,169 @@ func (m *frontendMessage) releaseBodyViews() {
 	m.query = ""
 }
 
-// decode fills m from one message body.
-//
-// It validates shape and nothing else: that the fields are present, that the
-// counts are possible, that a format code is one of the two that exist, and
-// that the body was consumed exactly. Whether the named portal exists, whether
-// the parameter count matches the statement, and whether the SQL is anything
-// this engine can run are all decisions for layers that know about sessions.
+// decode decodes one frontend message body into m. Common hot tags use
+// zero-copy byteview.String views and preserve m's reusable slice capacities so
+// steady-state pipelines allocate 0 B/op.
 func (m *frontendMessage) decode(tag byte, body []byte) error {
 	m.reset()
 	m.tag = tag
-	f := fields{b: body}
 	switch tag {
 	case msgQuery:
-		m.query = f.cstringView()
-
-	case msgParse:
-		m.name = f.nameView()
-		m.query = f.cstringView()
-		n := f.count(4)
-		m.paramOIDs = m.paramOIDs[:0]
-		for range n {
-			m.paramOIDs = append(m.paramOIDs, f.int32())
+		i := bytes.IndexByte(body, 0)
+		if i < 0 {
+			return errUnterminated
 		}
+		if i+1 != len(body) {
+			return errTrailing
+		}
+		m.query = byteview.String(body[:i])
+		return nil
 
 	case msgBind:
-		m.portal = f.nameView()
-		m.name = f.nameView()
+		b := body
+		pi := bytes.IndexByte(b, 0)
+		if pi < 0 {
+			return errUnterminated
+		}
+		if pi > maxIdentifier {
+			return errNameTooLong
+		}
+		m.portal = byteview.String(b[:pi])
+		b = b[pi+1:]
+		si := bytes.IndexByte(b, 0)
+		if si < 0 {
+			return errUnterminated
+		}
+		if si > maxIdentifier {
+			return errNameTooLong
+		}
+		m.name = byteview.String(b[:si])
+		b = b[si+1:]
 		var err error
-		if m.paramFormats, err = f.decodeFormats(m.paramFormats); err != nil {
+		if b, m.paramFormats, err = decodeFormatsZC(b, m.paramFormats); err != nil {
 			return err
 		}
-		// A parameter is an int32 length followed by that many bytes, so four
-		// bytes is the smallest one can be and count's bound is exact.
-		n := f.count(4)
+		if len(b) < 2 {
+			return errTruncated
+		}
+		n := int(int16(binary.BigEndian.Uint16(b)))
+		b = b[2:]
+		if n < 0 || n > maxParameters || n*4 > len(b) {
+			return errImpossibleCount
+		}
 		m.params = m.params[:0]
 		for range n {
-			size := f.int32()
+			if len(b) < 4 {
+				return errTruncated
+			}
+			size := int(int32(binary.BigEndian.Uint32(b)))
+			b = b[4:]
 			if size == -1 {
-				// -1 is the protocol's SQL NULL. It is the only negative length
-				// with a meaning, and every other one is a malformed message.
 				m.params = append(m.params, nil)
 				continue
 			}
-			m.params = append(m.params, f.slice(int(size)))
+			if size < 0 || size > len(b) {
+				return errTruncated
+			}
+			m.params = append(m.params, b[:size])
+			b = b[size:]
 		}
-		if m.resultFormats, err = f.decodeFormats(m.resultFormats); err != nil {
+		if b, m.resultFormats, err = decodeFormatsZC(b, m.resultFormats); err != nil {
 			return err
 		}
+		if len(b) != 0 {
+			return errTrailing
+		}
+		return nil
 
 	case msgDescribe, msgClose:
-		m.target = f.uint8()
-		name := f.nameView()
+		if len(body) < 1 {
+			return errTruncated
+		}
+		m.target = body[0]
+		rest := body[1:]
+		i := bytes.IndexByte(rest, 0)
+		if i < 0 {
+			return errUnterminated
+		}
+		if i > maxIdentifier {
+			return errNameTooLong
+		}
+		if i+1 != len(rest) {
+			return errTrailing
+		}
+		name := byteview.String(rest[:i])
 		if m.target == targetPortal {
 			m.portal = name
 		} else {
 			m.name = name
 		}
-		if !f.bad() && m.target != targetStatement && m.target != targetPortal {
+		if m.target != targetStatement && m.target != targetPortal {
 			return errBadTarget
 		}
+		return nil
 
 	case msgExecute:
-		m.portal = f.nameView()
-		m.maxRows = f.int32()
-		if !f.bad() && m.maxRows < 0 {
+		i := bytes.IndexByte(body, 0)
+		if i < 0 {
+			return errUnterminated
+		}
+		if i > maxIdentifier {
+			return errNameTooLong
+		}
+		m.portal = byteview.String(body[:i])
+		rest := body[i+1:]
+		if len(rest) < 4 {
+			return errTruncated
+		}
+		m.maxRows = int32(binary.BigEndian.Uint32(rest))
+		if len(rest) != 4 {
+			return errTrailing
+		}
+		if m.maxRows < 0 {
 			return errBadRowLimit
 		}
+		return nil
 
 	case msgSync, msgFlush, msgTerminate:
-		// All three are bodiless; end below rejects a body that is not.
-
-	case msgPasswordOrSASL:
-		m.payload = f.slice(len(f.b))
-
-	case msgFunctionCall, msgCopyData, msgCopyDone, msgCopyFail:
-		// These are protocol features this server does not implement. They are
-		// named rather than swept into the default case so the session can
-		// answer 0A000 — a missing feature — instead of 08P01, which would tell
-		// the client its message was malformed when it was merely unwelcome.
-		return errUnimplementedSubprotocol
-
-	default:
-		return errUnknownMessage
+		if len(body) != 0 {
+			return errTrailing
+		}
+		return nil
 	}
-	return f.end()
+
+	err := m.inner.Decode(tag, body)
+	m.name = m.inner.Name
+	m.portal = m.inner.Portal
+	m.query = m.inner.Query
+	m.target = m.inner.Target
+	m.maxRows = m.inner.MaxRows
+	m.paramOIDs = append(m.paramOIDs[:0], m.inner.ParamOIDs...)
+	m.payload = m.inner.Payload
+	return err
 }
 
-// decodeFormats reads one of Bind's two format-code arrays into dst's storage.
-//
-// A format code is validated here rather than where it is used because an
-// invalid one is a malformed message, not a request this server is declining:
-// there are exactly two format codes in the protocol and a third value has no
-// meaning to reject on policy grounds.
-func (f *fields) decodeFormats(dst []int16) ([]int16, error) {
-	n := f.count(2)
+func decodeFormatsZC(b []byte, dst []int16) ([]byte, []int16, error) {
+	if len(b) < 2 {
+		return nil, dst, errTruncated
+	}
+	n := int(int16(binary.BigEndian.Uint16(b)))
+	b = b[2:]
+	if n < 0 || n > maxParameters || n*2 > len(b) {
+		return nil, dst, errImpossibleCount
+	}
 	dst = dst[:0]
 	for range n {
-		code := f.int16()
-		if f.bad() {
-			break
-		}
+		code := int16(binary.BigEndian.Uint16(b))
+		b = b[2:]
 		if code != formatText && code != formatBinary {
-			return dst, errBadFormat
+			return nil, dst, errBadFormat
 		}
-		dst = append(dst, int16(code))
+		dst = append(dst, code)
 	}
-	return dst, nil
+	return b, dst, nil
 }
 
-// formatFor answers the format code for the index'th item under the protocol's
-// three-case rule: no codes means every item is text, one code applies to every
-// item, and otherwise there is one code per item.
-//
-// The rule is stated once, here, because getting it wrong for result columns
-// and right for parameters (or the reverse) produces a server that works with
-// one client and silently mis-encodes for another.
 func formatFor(codes []int16, index int) int16 {
-	switch len(codes) {
-	case 0:
-		return formatText
-	case 1:
-		return codes[0]
-	default:
-		if index < 0 || index >= len(codes) {
-			return formatText
-		}
-		return codes[index]
-	}
+	return pgproto.FormatFor(codes, index)
 }

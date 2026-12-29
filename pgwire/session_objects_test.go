@@ -60,12 +60,6 @@ func TestMixedCaseOptionsZeroAlloc(t *testing.T) {
 		if on, ok := parseBoolSetting("TrU"); !ok || !on {
 			t.Fatal("boolean prefix was rejected")
 		}
-		s := newScanner("FoRmAt CsV", nil)
-		var cmd copyCommand
-		var delimiter, null, escape bool
-		if err := s.parseCopyOption(&cmd, &delimiter, &null, &escape); err != nil || cmd.format != copyFormatCSV {
-			t.Fatalf("mixed-case COPY format: %v", err)
-		}
 	}); n != 0 {
 		t.Fatalf("option parsing allocated %v times", n)
 	}

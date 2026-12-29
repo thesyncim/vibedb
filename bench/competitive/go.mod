@@ -10,7 +10,7 @@ require (
 	github.com/thesyncim/vibedb v0.0.0
 	github.com/thesyncim/vibedb-ext v0.8.0
 	github.com/thesyncim/vibejson v0.12.0
-	github.com/thesyncim/vibekit v0.6.0
+	github.com/thesyncim/vibekit v0.8.0
 	go.etcd.io/bbolt v1.5.0
 	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.51.0

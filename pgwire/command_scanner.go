@@ -1,166 +1,41 @@
 package pgwire
 
 import (
-	"strconv"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+	"errors"
+
+	"github.com/thesyncim/vibekit/pgscan"
 )
 
-const protocolCancelByteInterval = 4 << 10
+const protocolCancelByteInterval = pgscan.CancelByteInterval
 
-func cancellationAt(
-	check func() error,
-	at int,
-	next *int,
-) error {
-	if check == nil || at < *next {
-		return nil
-	}
-	*next = at + protocolCancelByteInterval
-	return check()
+func cancellationAt(check func() error, at int, next *int) error {
+	return pgscan.CancellationAt(check, at, next)
 }
 
 func indexByteCancelable(src string, needle byte, check func() error) (int, error) {
-	if check == nil {
-		return strings.IndexByte(src, needle), nil
-	}
-	next := 0
-	for i := 0; i < len(src); i++ {
-		if err := cancellationAt(check, i, &next); err != nil {
-			return -1, err
-		}
-		if src[i] == needle {
-			return i, nil
-		}
-	}
-	return -1, nil
+	return pgscan.IndexByteCancelable(src, needle, check)
 }
 
 func skipLineCommentCancelable(src string, start int, check func() error) (int, error) {
-	n, err := indexByteCancelable(src[start:], '\n', check)
-	if err != nil || n < 0 {
-		return len(src), err
-	}
-	return start + n + 1, nil
+	return pgscan.SkipLineCommentCancelable(src, start, check)
 }
 
 func skipBlockCommentCancelable(src string, start int, check func() error) (int, bool, error) {
-	depth := 1
-	i := start + 2
-	next := 0
-	for i+1 < len(src) {
-		if err := cancellationAt(check, i, &next); err != nil {
-			return 0, false, err
-		}
-		c := src[i]
-		if c == '/' && src[i+1] == '*' {
-			depth++
-			i += 2
-			continue
-		}
-		if c == '*' && src[i+1] == '/' {
-			depth--
-			i += 2
-			if depth == 0 {
-				return i, true, nil
-			}
-			continue
-		}
-		i++
-	}
-	return len(src), false, nil
+	return pgscan.SkipBlockCommentCancelable(src, start, check)
 }
 
 func indexStringCancelable(src, needle string, check func() error) (int, error) {
-	if check == nil {
-		return strings.Index(src, needle), nil
-	}
-	if needle == "" {
-		if err := check(); err != nil {
-			return -1, err
-		}
-		return 0, nil
-	}
-	for start := 0; start+len(needle) <= len(src); start += protocolCancelByteInterval {
-		if err := check(); err != nil {
-			return -1, err
-		}
-		end := min(len(src), start+protocolCancelByteInterval+len(needle)-1)
-		if index := strings.Index(src[start:end], needle); index >= 0 {
-			return start + index, nil
-		}
-	}
-	return -1, nil
+	return pgscan.IndexStringCancelable(src, needle, check)
 }
 
 func trimSpaceCancelable(src string, check func() error) (string, error) {
-	if check == nil {
-		return strings.TrimSpace(src), nil
-	}
-	next := 0
-	start := 0
-	for start < len(src) {
-		if err := cancellationAt(check, start, &next); err != nil {
-			return "", err
-		}
-		r, size := utf8.DecodeRuneInString(src[start:])
-		if !unicode.IsSpace(r) {
-			break
-		}
-		start += size
-	}
-	next = 0
-	end := len(src)
-	for end > start {
-		if err := cancellationAt(check, len(src)-end, &next); err != nil {
-			return "", err
-		}
-		r, size := utf8.DecodeLastRuneInString(src[start:end])
-		if !unicode.IsSpace(r) {
-			break
-		}
-		end -= size
-	}
-	return src[start:end], nil
+	return pgscan.TrimSpaceCancelable(src, check)
 }
 
 func validUTF8Cancelable(src string, check func() error) (bool, error) {
-	if check == nil {
-		return utf8.ValidString(src), nil
-	}
-	for start := 0; start < len(src); {
-		if err := check(); err != nil {
-			return false, err
-		}
-		end := min(len(src), start+protocolCancelByteInterval)
-		if end < len(src) && !utf8.RuneStart(src[end]) {
-			// Keep a valid multi-byte rune wholly inside the next chunk. A valid
-			// encoding has at most UTFMax-1 continuation bytes; a longer run is
-			// invalid and can be rejected by the ordinary validator immediately.
-			boundary := end
-			for boundary > start && end-boundary < utf8.UTFMax &&
-				!utf8.RuneStart(src[boundary]) {
-				boundary--
-			}
-			if utf8.RuneStart(src[boundary]) {
-				end = boundary
-			}
-		}
-		if end == start || !utf8.ValidString(src[start:end]) {
-			return false, nil
-		}
-		start = end
-	}
-	return true, nil
+	return pgscan.ValidUTF8Cancelable(src, check)
 }
 
-// A scanner walks SQL text past whitespace and comments. It is the smallest
-// thing that can answer "what is the first word" and "where does this statement
-// end" without a second SQL parser, and it deliberately understands only the
-// four lexical constructs this dialect has: '--' to end of line, '/* */',
-// single-quoted strings with ” escaping, and double-quoted identifiers with ""
-// escaping.
 type scanner struct {
 	src       string
 	pos       int
@@ -451,308 +326,52 @@ func (s *scanner) number() (string, bool) {
 }
 
 func isWordByte(c byte) bool {
-	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	return pgscan.IsWordByte(c)
 }
 
-// statementIterator walks a simple-query message one statement at a time.
-//
-// The simple query protocol allows several statements in one message, and a
-// naive split on ';' would cut a semicolon inside a string literal, a quoted
-// identifier, or a comment. That is not a hypothetical: a WHERE clause
-// comparing against a document value containing a semicolon is ordinary. The
-// iterator therefore tracks exactly the four constructs this dialect's lexer
-// tracks, and nothing else.
-//
-// It is an iterator rather than a []string builder for a security reason: a
-// legal 16 MiB message can contain millions of semicolons. Materializing one
-// string header per separator turned the input bound into hundreds of
-// megabytes of allocation before the first statement reached the parser.
 type statementIterator struct {
-	src       string
-	pos       int
-	done      bool
-	saw       bool
-	sentEmpty bool
-	check     func() error
-	nextCheck int
-}
-
-func skipSQLNonCodeCancelable(src string, i int, check func() error) (int, bool, error) {
-	switch src[i] {
-	case '\'', '"':
-		end, err := skipQuotedCancelable(src, i, src[i], check)
-		return end, true, err
-	case '$':
-		return skipDollarQuotedCancelable(src, i, check)
-	case '-':
-		if i+1 < len(src) && src[i+1] == '-' {
-			end, err := skipLineCommentCancelable(src, i, check)
-			return end, true, err
-		}
-	case '/':
-		if i+1 < len(src) && src[i+1] == '*' {
-			end, _, err := skipBlockCommentCancelable(src, i, check)
-			return end, true, err
-		}
-	}
-	return i, false, nil
+	src   string
+	check func() error
+	inner pgscan.StatementIterator
+	init  bool
 }
 
 func (s *statementIterator) next() (string, bool, error) {
-	for !s.done {
-		start := s.pos
-		i := start
-		for i < len(s.src) {
-			if err := cancellationAt(s.check, i, &s.nextCheck); err != nil {
-				return "", false, err
-			}
-			if next, skipped, err := skipSQLNonCodeCancelable(s.src, i, s.check); err != nil {
-				return "", false, err
-			} else if skipped {
-				i = next
-				continue
-			}
-			if s.src[i] != ';' {
-				i++
-				continue
-			}
-			text := s.src[start:i]
-			s.pos = i + 1
-			trimmed, err := trimSpaceCancelable(text, s.check)
-			if err != nil {
-				return "", false, err
-			}
-			if trimmed != "" {
-				s.saw = true
-				return text, true, nil
-			}
-			i = s.pos
-			start = i
-		}
-		s.done = true
-		s.pos = len(s.src)
-		text := s.src[start:]
-		trimmed, err := trimSpaceCancelable(text, s.check)
-		if err != nil {
-			return "", false, err
-		}
-		if trimmed != "" {
-			s.saw = true
-			return text, true, nil
-		}
+	if !s.init {
+		s.inner = pgscan.NewStatementIterator(s.src, s.check)
+		s.init = true
 	}
-	// An empty statement between two semicolons is dropped rather than answered
-	// with an EmptyQueryResponse: PostgreSQL's grammar has no production for it,
-	// and a client counting one response per statement it wrote would be handed
-	// one more than it expected. A query string that is empty *in its entirety*
-	// is a different thing, and does get an EmptyQueryResponse, which is why the
-	// iterator yields one empty statement when everything was empty.
-	if !s.saw && !s.sentEmpty {
-		s.sentEmpty = true
-		return "", true, nil
-	}
-	return "", false, nil
+	return s.inner.Next()
 }
 
-// skipQuotedCheckedCancelable advances past a quoted run starting at i, where
-// the quote is escaped by doubling. It is used for both string literals and
-// quoted identifiers because standard_conforming_strings is reported as on.
-func skipQuotedCheckedCancelable(
-	src string,
-	i int,
-	quote byte,
-	check func() error,
-) (int, bool, error) {
-	start := i
-	i++
-	next := 0
-	for i < len(src) {
-		if check != nil {
-			if err := cancellationAt(check, i-start, &next); err != nil {
-				return 0, false, err
-			}
-		}
-		if src[i] != quote {
-			i++
-			continue
-		}
-		if i+1 < len(src) && src[i+1] == quote {
-			i += 2
-			continue
-		}
-		return i + 1, true, nil
-	}
-	return len(src), false, nil
+func skipSQLNonCodeCancelable(src string, i int, check func() error) (int, bool, error) {
+	return pgscan.SkipSQLNonCodeCancelable(src, i, check)
 }
 
-// Numbered parameters.
-//
-// Every PostgreSQL client library writes $1, $2, $3; this dialect's placeholder
-// is '?'. That is not a cosmetic difference — it is the difference between a
-// server real drivers can run a parameterized query against and one they
-// cannot, because a driver builds the placeholder text itself and does not ask
-// what spelling the server prefers. So a statement's numbered parameters are
-// rewritten to '?' here, in front of the parser, and the mapping is kept so
-// Bind can reorder the values.
-//
-// Rewriting rather than teaching the parser a second placeholder syntax is the
-// deliberate choice, and the reason is that '$n' and '?' are not the same
-// feature. '?' is positional: the n-th placeholder takes the n-th argument.
-// '$n' names an argument, so it may appear out of order and may appear more
-// than once, and "$1 = a AND $1 = b" is an ordinary thing for a driver to
-// generate. Making the engine's literal binding understand naming would change
-// a compiler this package has no business changing. Rewriting handles the whole
-// of it: "$2, $1" becomes "?, ?" with the arguments swapped at Bind, and a
-// repeated "$1" becomes two '?' bound to one value.
-//
-// The rewrite preserves byte offsets. A "$12" becomes "?" followed by two
-// spaces rather than a shorter string, so a parse error's position still points
-// at the same byte of the statement the client wrote — which is the whole point
-// of reporting a position at all.
-
-// errMixedPlaceholders reports a statement using both spellings, which has no
-// unambiguous reading: the two count parameters differently and there is no
-// rule for interleaving them that a client could have intended.
-var errMixedPlaceholders = newError(sqlstateSyntaxError,
-	"a statement may use '?' placeholders or $n numbered parameters, not both")
-
-// rewriteNumberedParameters replaces $n with '?', preserving byte offsets, and
-// returns the mapping from each '?' position to its 1-based parameter number
-// along with the highest number seen.
-//
-// A statement with no $n is returned unchanged with a nil order, which is the
-// signal that binding is positional and needs no permutation.
-func rewriteNumberedParameters(
-	src string,
-	check func() error,
-) (string, []int, int, error) {
-	hasDollar := false
-	if check == nil {
-		hasDollar = strings.IndexByte(src, '$') >= 0
-	} else {
-		idx, err := indexByteCancelable(src, '$', check)
-		if err != nil {
-			return "", nil, 0, err
-		}
-		hasDollar = idx >= 0
-	}
-	if !hasDollar {
-		return src, nil, 0, nil
-	}
-	var (
-		order       []int
-		highest     int
-		sawQuestion bool
-		out         []byte
-		copied      int
-		nextCheck   int
-	)
-	// The scan is a straight pass with the same four lexical constructs the
-	// splitter tracks, because a '$1' inside a string literal or a comment is
-	// text and not a parameter. out is allocated lazily on the first real $n
-	// so statements containing only dollar-quoted literals allocate nothing.
-	for i := 0; i < len(src); {
-		if err := cancellationAt(check, i, &nextCheck); err != nil {
-			return "", nil, 0, err
-		}
-		if next, skipped, err := skipSQLNonCodeCancelable(src, i, check); err != nil {
-			return "", nil, 0, err
-		} else if skipped {
-			i = next
-			continue
-		}
-		switch src[i] {
-		case '?':
-			sawQuestion = true
-			i++
-		case '$':
-			start := i
-			i++
-			var digitCheck int
-			for i < len(src) && src[i] >= '0' && src[i] <= '9' {
-				if err := cancellationAt(check, i-start, &digitCheck); err != nil {
-					return "", nil, 0, err
-				}
-				i++
-			}
-			digits := src[start+1 : i]
-			if digits == "" {
-				// The scanner has already skipped any dollar-quoted body.
-				// Leave a lone '$' for the SQL parser.
-				continue
-			}
-			n, err := strconv.Atoi(digits)
-			if err != nil || n < 1 {
-				return "", nil, 0, newError(sqlstateSyntaxError,
-					"$"+digits+" is not a usable parameter number")
-			}
-			if n > maxParameters {
-				return "", nil, 0, newError(sqlstateSyntaxError,
-					"$"+digits+" exceeds the "+strconv.Itoa(maxParameters)+
-						" parameters a Bind message can carry")
-			}
-			if out == nil {
-				out = make([]byte, 0, len(src))
-			}
-			var appendErr error
-			out, appendErr = appendStringCancelable(out, src[copied:start], check)
-			if appendErr != nil {
-				return "", nil, 0, appendErr
-			}
-			order = append(order, n)
-			if n > highest {
-				highest = n
-			}
-			// One '?' plus one space per remaining byte of "$n", so every later
-			// byte keeps the offset the client wrote it at.
-			out = append(out, '?')
-			for range i - start - 1 {
-				out = append(out, ' ')
-			}
-			copied = i
-		default:
-			i++
-		}
-	}
-	if order == nil {
-		return src, nil, 0, nil
-	}
-	if sawQuestion {
-		return "", nil, 0, errMixedPlaceholders
-	}
-	var appendErr error
-	out, appendErr = appendStringCancelable(out, src[copied:], check)
-	if appendErr != nil {
-		return "", nil, 0, appendErr
-	}
-	return string(out), order, highest, nil
+func skipQuotedCheckedCancelable(src string, i int, quote byte, check func() error) (int, bool, error) {
+	return pgscan.SkipQuotedCheckedCancelable(src, i, quote, check)
 }
 
-func skipQuotedCancelable(
-	src string,
-	i int,
-	quote byte,
-	check func() error,
-) (int, error) {
-	end, _, err := skipQuotedCheckedCancelable(src, i, quote, check)
-	return end, err
+func skipQuotedCancelable(src string, i int, quote byte, check func() error) (int, error) {
+	return pgscan.SkipQuotedCancelable(src, i, quote, check)
 }
 
-func appendStringCancelable(
-	dst []byte,
-	src string,
-	check func() error,
-) ([]byte, error) {
-	if check == nil {
-		return append(dst, src...), nil
-	}
-	for len(src) > 0 {
-		if err := check(); err != nil {
-			return dst, err
+func appendStringCancelable(dst []byte, src string, check func() error) ([]byte, error) {
+	return pgscan.AppendStringCancelable(dst, src, check)
+}
+
+var errMixedPlaceholders = newError(sqlstateSyntaxError, pgscan.ErrMixedPlaceholders.Error())
+
+func rewriteNumberedParameters(src string, check func() error) (string, []int, int, error) {
+	out, order, highest, err := pgscan.RewriteNumberedParameters(src, check)
+	if err != nil {
+		if errors.Is(err, pgscan.ErrMixedPlaceholders) {
+			return "", nil, 0, errMixedPlaceholders
 		}
-		chunk := min(len(src), protocolCancelByteInterval)
-		dst = append(dst, src[:chunk]...)
-		src = src[chunk:]
+		if errors.Is(err, pgscan.ErrInvalidParameter) {
+			return "", nil, 0, newError(sqlstateProtocolViolation, err.Error())
+		}
+		return "", nil, 0, err
 	}
-	return dst, nil
+	return out, order, highest, nil
 }

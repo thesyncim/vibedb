@@ -11,7 +11,7 @@ require (
 	github.com/thesyncim/vibeexpr v0.3.0
 	github.com/thesyncim/vibegraph v0.4.0
 	github.com/thesyncim/vibejson v0.12.0
-	github.com/thesyncim/vibekit v0.6.0
+	github.com/thesyncim/vibekit v0.8.0
 	github.com/thesyncim/vibemem v0.3.0
 	github.com/thesyncim/vibetin v0.4.0
 	github.com/thesyncim/vibevec v0.2.0

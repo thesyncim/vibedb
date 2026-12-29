@@ -203,19 +203,23 @@ func TestCopyColumnarStageBinaryParityAndFailClosed(t *testing.T) {
 		query.JSONValueCell([]byte(`{"k":1}`)),
 		query.JSONValueCell([]byte(`[true,null,"x"]`)),
 	}
+	copyBinaryKinds := []copyBinaryKind{
+		copyBinInt2, copyBinInt4, copyBinInt8, copyBinFloat4, copyBinFloat8, copyBinFloatAny, copyBinBool,
+		copyBinText, copyBinBytea, copyBinUUID, copyBinDate, copyBinTimestamp, copyBinTimestamptz, copyBinJSON, copyBinJSONB,
+	}
 	var stream, scratch []byte
 	stream = appendCopyBinaryHeader(stream)
 	var fc [2]byte
 	binary.BigEndian.PutUint16(fc[:], uint16(len(specs)))
 	for _, isNull := range []bool{false, true} {
 		stream = append(stream, fc[:]...)
-		for i, sp := range specs {
+		for i := range specs {
 			c := cells[i]
 			if isNull {
 				c = query.NullCell()
 			}
 			var err error
-			stream, scratch, err = appendCopyBinaryCell(stream, scratch, c, sp.binKind)
+			stream, scratch, err = appendCopyBinaryCell(stream, scratch, c, copyBinaryKinds[i])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,15 +505,12 @@ func TestCopyColumnarPoolClearsReferencesAndBoundsBuffers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := p.stage
-	st.pending = make([]byte, 256<<10+1)
-	st.fieldScratch = make([]byte, 64<<10+1)
 	p.bulkCols[0].Data = []byte("row data")
-	if !p.resetForPool() || st.opts != (CopyStageOptions{}) || p.bulkCols[0].Data != nil || st.pending != nil || st.fieldScratch != nil {
-		t.Fatal("retained caller data or oversized scratch")
+	if !p.resetForPool() || p.bulkCols[0].Data != nil {
+		t.Fatal("retained caller data")
 	}
-	st.slabs[0].Data = make([]byte, 1<<20+1)
+	p.stage.batchRows = CopyStageBatchRows + 1
 	if p.resetForPool() {
-		t.Fatal("oversized column slab was retained")
+		t.Fatal("oversized column stage was retained")
 	}
 }

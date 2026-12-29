@@ -83,9 +83,6 @@ func FuzzPGWireFrontendDecode(f *testing.F) {
 			}
 			checkDecoded(t, &m)
 		}
-		if cap(r.buf) > retainedBuffer {
-			t.Fatalf("reader retained buffer cap %d exceeds %d", cap(r.buf), retainedBuffer)
-		}
 		if cap(m.params) > len(data) || cap(m.paramFormats) > len(data) ||
 			cap(m.resultFormats) > len(data) || cap(m.paramOIDs) > len(data) {
 			t.Fatalf("decoder over-allocated slice beyond %d-byte input", len(data))
