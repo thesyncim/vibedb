@@ -288,16 +288,19 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	return nil
 }
 
+func (c *Table) canAbsorbOverlayBase() bool {
+	return c != nil && c.overlay() != nil &&
+		c.overlay().hasPending() &&
+		!c.overlay().ramSplitActive.Load() &&
+		len(c.primaryPendingOverflowRetire) == 0 &&
+		c.primaryTailSplit == nil
+}
+
 // canAbsorbTouchedOverlayIntoBatchCOW reports whether the current batch can fold
 // only its touched pending overlay bucket(s) into volatile COW leaves without
 // forcing a synchronous barrier across unrelated dirty overlay buckets.
 func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
-	if c == nil || c.overlay() == nil ||
-		!c.overlay().hasPending() ||
-		c.overlay().ramSplitActive.Load() ||
-		c.overlay().nearFull() ||
-		len(c.primaryPendingOverflowRetire) != 0 ||
-		c.primaryTailSplit != nil {
+	if !c.canAbsorbOverlayBase() || c.overlay().nearFull() {
 		return false
 	}
 	if c.primaryExactActive() {
@@ -308,11 +311,7 @@ func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
 }
 
 func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
-	if c == nil || c.overlay() == nil ||
-		!c.overlay().hasPending() ||
-		c.overlay().ramSplitActive.Load() ||
-		len(c.primaryPendingOverflowRetire) != 0 ||
-		c.primaryTailSplit != nil {
+	if !c.canAbsorbOverlayBase() {
 		return false
 	}
 	state := c.state.Load()

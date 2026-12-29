@@ -632,6 +632,13 @@ func (c *Table) publishPrimaryBatch(staged stagedPrimaryBatch) {
 // in process-global order before calling this per member; single-table
 // Update acquires the gate itself via publishPrimaryBatch. The writer must
 // already be held. Infallible by construction — see publishPrimaryBatch.
+func (c *Table) advanceBatchTxnWatermark(root *storeio.StateRoot, watermark storeio.TxnWatermark) {
+	if wm := c.effectiveTxnWatermark(watermark); wm != (storeio.TxnWatermark{}) {
+		c.txnWatermark = wm
+		root.TxnWatermark = advanceTxnWatermark(root.TxnWatermark, wm)
+	}
+}
+
 func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	if staged.tailSplit != nil {
 		c.publishPrimaryTailBatchGateHeld(staged)
@@ -643,10 +650,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		nextRoot := state.root
 		nextRoot.Generation = generation
 		nextRoot.DocumentCount = staged.overlayCount
-		if wm := c.effectiveTxnWatermark(staged.txnWatermark); wm != (storeio.TxnWatermark{}) {
-			c.txnWatermark = wm
-			nextRoot.TxnWatermark = advanceTxnWatermark(nextRoot.TxnWatermark, wm)
-		}
+		c.advanceBatchTxnWatermark(&nextRoot, staged.txnWatermark)
 		var nextState *fileStoreState
 		var cut uint64
 		if staged.syncOverlay && staged.held.cut == 0 {
@@ -687,10 +691,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.Generation = generation
 	nextRoot.NextLogicalID = c.batchPrimaryNextLogicalID
 	nextRoot.DocumentCount = uint64(int64(state.root.DocumentCount) + int64(totalDelta))
-	if wm := c.effectiveTxnWatermark(staged.txnWatermark); wm != (storeio.TxnWatermark{}) {
-		c.txnWatermark = wm
-		nextRoot.TxnWatermark = advanceTxnWatermark(nextRoot.TxnWatermark, wm)
-	}
+	c.advanceBatchTxnWatermark(&nextRoot, staged.txnWatermark)
 	var nextState *fileStoreState
 	if !staged.columnarCut {
 		nextState = c.nextFileState(nextRoot, c.batchPrimaryFileEnd, state.freeHead)

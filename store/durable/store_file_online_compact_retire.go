@@ -117,13 +117,7 @@ func (c *Table) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, e
 	if state.root.MigrationManifestOffset == 0 {
 		return onlineRetirementCleared, 0, nil
 	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-		c.file, int64(state.root.MigrationManifestOffset),
-	)
-	if err != nil {
-		return 0, 0, err
-	}
-	manifest, err := manifestStore.Load()
+	manifestStore, manifest, err := c.openOnlineMigrationManifest(state.root.MigrationManifestOffset)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -303,13 +297,7 @@ func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []stor
 	if state.root.MigrationManifestOffset == 0 {
 		return false, nil, true, nil
 	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-		c.file, int64(state.root.MigrationManifestOffset),
-	)
-	if err != nil {
-		return false, nil, false, err
-	}
-	manifest, err := manifestStore.Load()
+	manifestStore, manifest, err := c.openOnlineMigrationManifest(state.root.MigrationManifestOffset)
 	if err != nil {
 		return false, nil, false, err
 	}
@@ -384,13 +372,7 @@ func (c *Table) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
 	if state == nil || state.root.MigrationManifestOffset == 0 {
 		return storeio.ErrPublicationConflict
 	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-		c.file, int64(state.root.MigrationManifestOffset),
-	)
-	if err != nil {
-		return err
-	}
-	manifest, err := manifestStore.Load()
+	manifestStore, manifest, err := c.openOnlineMigrationManifest(state.root.MigrationManifestOffset)
 	if err != nil {
 		return err
 	}
@@ -466,11 +448,7 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 	if err != nil {
 		return err
 	}
-	descriptor, err := emptyMigrationPublicationDescriptor()
-	if err != nil {
-		return err
-	}
-	if err = tx.SetPublicationDescriptor(descriptor); err != nil {
+	if err = c.setEmptyMigrationPublicationDescriptor(tx); err != nil {
 		return err
 	}
 	next := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: freeLog.head}
@@ -525,12 +503,7 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
-	if c.deferredCanonicalLane() {
-		err = c.flushPublishedPhysicalLocked()
-	} else {
-		err = c.waitPublished(generation)
-	}
-	if err != nil {
+	if err = c.waitOnlineMigrationDurabilityLocked(generation); err != nil {
 		if intent != nil {
 			return c.poisonJournal(fmt.Errorf(
 				"vibedb: make online compaction retirement durable: %w", err,

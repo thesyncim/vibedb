@@ -266,6 +266,39 @@ func assignStableLineageSlots(baseRows, finalRows []storeio.CommonPrimaryLeafRec
 	}
 }
 
+func copyTabletLocalIDUsage(
+	router *storeio.ResidentPrimaryRouter, tabletID uint32,
+) (used [storeio.TabletLocalIdentityLocalCount / 64]uint64, count int, ok bool) {
+	if !router.CopyTabletLocalIDs(tabletID, &used) {
+		return used, 0, false
+	}
+	for _, word := range used {
+		count += bits.OnesCount64(word)
+	}
+	return used, count, true
+}
+
+func tabletRankSpan(
+	router *storeio.ResidentPrimaryRouter, tabletID uint32, rank int,
+) (first, last int, ok bool) {
+	inTablet := func(r int) bool {
+		rt, rtOK := router.RouteAtRank(r)
+		if !rtOK {
+			return false
+		}
+		tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(rt.Bucket))
+		return tOK && tid == tabletID
+	}
+	first, last = rank, rank
+	for first > 0 && inTablet(first-1) {
+		first--
+	}
+	for last+1 < router.Len() && inTablet(last+1) {
+		last++
+	}
+	return first, last, true
+}
+
 func allocNextTabletLocal(allUsed *[storeio.TabletLocalIdentityLocalCount / 64]uint64) (uint16, bool) {
 	for w := range allUsed {
 		if inv := ^allUsed[w]; inv != 0 {
@@ -337,31 +370,7 @@ func spliceMultiSplitRouter(
 	if !srcOK {
 		return nil, errIndexedTailRetry
 	}
-	startRank := srcRoute.Rank()
-	for startRank > 0 {
-		prev, pOK := router.RouteAtRank(startRank - 1)
-		if !pOK {
-			break
-		}
-		tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(prev.Bucket))
-		if !tOK || tid != tabletID {
-			break
-		}
-		startRank--
-	}
-	endRank := srcRoute.Rank()
-	totalLen := router.Len()
-	for endRank+1 < totalLen {
-		nxt, nOK := router.RouteAtRank(endRank + 1)
-		if !nOK {
-			break
-		}
-		tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(nxt.Bucket))
-		if !tOK || tid != tabletID {
-			break
-		}
-		endRank++
-	}
+	startRank, endRank, _ := tabletRankSpan(router, tabletID, srcRoute.Rank())
 	var leafStack [indexedTailLimit + 16]storeio.SegmentedTabletRouterLeaf
 	allLeaves := leafStack[:0]
 	for r := startRank; r <= endRank; r++ {
@@ -564,13 +573,9 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 	if anchorCount <= 0 || anchorCount >= storeio.SegmentedTabletRouterRowsPerPage {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
 	}
-	var allUsed [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	if !router.CopyTabletLocalIDs(tabletID, &allUsed) {
+	allUsed, usedCount, usedOK := copyTabletLocalIDUsage(router, tabletID)
+	if !usedOK {
 		return stagedPrimaryBatch{}, errIndexedTailRetry
-	}
-	usedCount := 0
-	for _, word := range allUsed {
-		usedCount += bits.OnesCount64(word)
 	}
 	if usedCount >= storeio.TabletLocalIdentityLocalCount {
 		return stagedPrimaryBatch{}, errIndexedTailRetry

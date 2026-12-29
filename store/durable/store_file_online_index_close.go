@@ -23,6 +23,22 @@ func sortedRouterBuckets(router *storeio.ResidentPrimaryRouter) ([]storeio.Bucke
 	return present, true
 }
 
+func carryPrimaryExactLeaves(
+	dst, src *primaryExactResident, lookup storeio.IndexTermLeafLiveLookup, copyCatalog bool,
+) {
+	clear(dst.leaves)
+	dst.leaves = dst.leaves[:0]
+	dst.catalog = dst.catalog[:0]
+	if copyCatalog {
+		dst.catalog = append(dst.catalog, src.catalog...)
+	}
+	for at := range src.leaves {
+		carried := src.leaves[at]
+		carried.view = carried.view.WithLive(lookup)
+		dst.leaves = append(dst.leaves, carried)
+	}
+}
+
 func bucketIDSliceContains(sorted []storeio.BucketID, id storeio.BucketID) bool {
 	_, ok := slices.BinarySearch(sorted, id)
 	return ok
@@ -262,26 +278,19 @@ func (b *onlineIndexBuild) closeLocked(
 	c.installPatchedLiveTable(base.live, epoch, nil)
 	lookup := epoch.live.lookup
 	for candidateID, index := range candidate.indexes {
-		resident := &epoch.exact[candidateID]
-		clear(resident.leaves)
-		resident.leaves = resident.leaves[:0]
-		resident.catalog = resident.catalog[:0]
-		var source *primaryExactResident
 		if uint32(candidateID) == targetID {
-			source = &base.exact[targetID]
-		} else {
-			oldID := exactIndexID(c.options.indexes, index)
-			if oldID < 0 || current == nil || oldID >= len(current.exact) {
-				continue
-			}
-			source = &current.exact[oldID]
-			resident.catalog = append(resident.catalog, source.catalog...)
+			carryPrimaryExactLeaves(&epoch.exact[candidateID], &base.exact[targetID], lookup, false)
+			continue
 		}
-		for at := range source.leaves {
-			carried := source.leaves[at]
-			carried.view = carried.view.WithLive(lookup)
-			resident.leaves = append(resident.leaves, carried)
+		oldID := exactIndexID(c.options.indexes, index)
+		if oldID < 0 || current == nil || oldID >= len(current.exact) {
+			resident := &epoch.exact[candidateID]
+			clear(resident.leaves)
+			resident.leaves = resident.leaves[:0]
+			resident.catalog = resident.catalog[:0]
+			continue
 		}
+		carryPrimaryExactLeaves(&epoch.exact[candidateID], &current.exact[oldID], lookup, true)
 	}
 
 	emit := onlineIndexDeltaEmitter{

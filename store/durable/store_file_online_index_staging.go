@@ -367,15 +367,7 @@ func (c *Table) commitStagingRegionLocked(
 		return nil, err
 	}
 	tx, err := c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize: uint32(c.options.PageSize),
-			FileEnd:  state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-			Reusable: c.reusable, ReuseJournal: c.reuseJournal,
-			ReusableIndex:    &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
+		c.options.maxTransactionPages, c.primaryWriteTxOptions(state, generation),
 	)
 	if err != nil {
 		return nil, err
@@ -529,8 +521,7 @@ func (c *Table) retireStagingLeftoversLocked(
 		}
 		live = append(live, ref)
 	}
-	slices.SortFunc(live, func(a, b storeio.PageRef) int { return cmp.Compare(a.Offset, b.Offset) })
-	live = slices.Compact(live)
+	live = sortCompactPageRefs(live)
 	var hole storeio.FreeExtent
 	at := 0
 	for _, dead := range staging.written {
@@ -542,18 +533,32 @@ func (c *Table) retireStagingLeftoversLocked(
 			// A referenced region page that the build did not write.
 			return storeio.ErrPrimaryExactIndexCorrupt
 		}
-		c.rememberRetiredRef(dead)
-		if hole.Length != 0 && hole.Offset+hole.Length == dead.Offset {
-			hole.Length += uint64(dead.Length)
-			continue
-		}
-		if err := c.appendExtentRetirement(state, hole); err != nil {
+		var err error
+		if hole, err = c.retireRefCoalesced(state, hole, dead); err != nil {
 			return err
 		}
-		hole = storeio.FreeExtent{Offset: dead.Offset, Length: uint64(dead.Length)}
 	}
 	if at != len(live) {
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}
 	return c.appendExtentRetirement(state, hole)
+}
+
+func sortCompactPageRefs(refs []storeio.PageRef) []storeio.PageRef {
+	slices.SortFunc(refs, func(a, b storeio.PageRef) int { return cmp.Compare(a.Offset, b.Offset) })
+	return slices.Compact(refs)
+}
+
+func (c *Table) retireRefCoalesced(
+	state *fileStoreState, run storeio.FreeExtent, ref storeio.PageRef,
+) (storeio.FreeExtent, error) {
+	c.rememberRetiredRef(ref)
+	if run.Length != 0 && run.Offset+run.Length == ref.Offset {
+		run.Length += uint64(ref.Length)
+		return run, nil
+	}
+	if err := c.appendExtentRetirement(state, run); err != nil {
+		return run, err
+	}
+	return storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)}, nil
 }

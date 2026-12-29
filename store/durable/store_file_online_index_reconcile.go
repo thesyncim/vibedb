@@ -18,6 +18,15 @@ import (
 // concurrent split replaces the routing vector and shifts every later rank,
 // but the keys already verified stay behind the cursor, so the pass finishes
 // after one visit per leaf plus one per partition at any write rate.
+func appendWideStripeSplitKey(dst []byte, stripe *storeio.CompactPrimaryStripeView) ([]byte, bool) {
+	var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	key, ok := stripe.AppendKey(keyScratch[:0], stripe.Len()/2)
+	if !ok {
+		return dst, false
+	}
+	return append(dst[:0], key...), true
+}
+
 func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 	ctx context.Context,
 	owner indexDDLOwner,
@@ -68,15 +77,12 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 				return storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
-				var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-				key, decoded := stripe.AppendKey(
-					keyScratch[:0], stripe.Len()/2,
-				)
+				var decoded bool
+				splitKey, decoded = appendWideStripeSplitKey(splitKey, &stripe)
 				if !decoded {
 					lease.Release()
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}
-				splitKey = append(splitKey, key...)
 				lease.Release()
 				break
 			}
@@ -278,12 +284,11 @@ func (b *onlineIndexBuild) scanLeaf(
 		// Writes to a table without exact indexes may grow stripes past the
 		// 256-slot geometry postings address. The caller splits this one
 		// under the writer and rescans its halves.
-		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-		key, decoded := stripe.AppendKey(keyScratch[:0], stripe.Len()/2)
+		var decoded bool
+		work.splitKey, decoded = appendWideStripeSplitKey(work.splitKey, &stripe)
 		if !decoded {
 			return onlineIndexBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		work.splitKey = append(work.splitKey[:0], key...)
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
 	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint32
@@ -507,17 +512,7 @@ func (b *onlineIndexBuild) prepareResident(
 			oldID >= len(currentEpoch.exact) {
 			continue
 		}
-		old := &currentEpoch.exact[oldID]
-		resident := &fresh.exact[candidateID]
-		resident.leaves = resident.leaves[:0]
-		for leafAt := range old.leaves {
-			carried := old.leaves[leafAt]
-			carried.view = carried.view.WithLive(fresh.live.lookup)
-			resident.leaves = append(resident.leaves, carried)
-		}
-		resident.catalog = append(
-			resident.catalog[:0], old.catalog...,
-		)
+		carryPrimaryExactLeaves(&fresh.exact[candidateID], &currentEpoch.exact[oldID], fresh.live.lookup, true)
 	}
 	return primaryExactPrepared{active: true, epoch: fresh}, nil
 }

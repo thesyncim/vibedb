@@ -170,6 +170,23 @@ func emptyMigrationPublicationDescriptor() ([]byte, error) {
 	return storeio.EncodePublicationDescriptor(make([]byte, 4096), nil)
 }
 
+func (c *Table) setEmptyMigrationPublicationDescriptor(tx *storeio.WriteTransaction) error {
+	descriptor, err := emptyMigrationPublicationDescriptor()
+	if err != nil {
+		return err
+	}
+	return tx.SetPublicationDescriptor(descriptor)
+}
+
+func (c *Table) openOnlineMigrationManifest(offset uint64) (*storeio.GenerationMigrationManifestStore, storeio.GenerationMigrationManifest, error) {
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(c.file, int64(offset))
+	if err != nil {
+		return nil, storeio.GenerationMigrationManifest{}, err
+	}
+	manifest, err := manifestStore.Load()
+	return manifestStore, manifest, err
+}
+
 // beginOnlineGenerationMigrationLocked installs a crash-discoverable locator
 // for the two authenticated manifest slots and creates the initial source cut.
 // The caller owns writer exclusively.
@@ -185,14 +202,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 		return nil, storeio.GenerationMigrationManifest{}, storeio.ErrInvalidWrite
 	}
 	if state.root.MigrationManifestOffset != 0 {
-		manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-			c.file, int64(state.root.MigrationManifestOffset),
-		)
-		if err != nil {
-			return nil, storeio.GenerationMigrationManifest{}, err
-		}
-		manifest, err := manifestStore.Load()
-		return manifestStore, manifest, err
+		return c.openOnlineMigrationManifest(state.root.MigrationManifestOffset)
 	}
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
@@ -215,11 +225,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	if err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
-	descriptor, err := emptyMigrationPublicationDescriptor()
-	if err != nil {
-		return nil, storeio.GenerationMigrationManifest{}, err
-	}
-	if err := tx.SetPublicationDescriptor(descriptor); err != nil {
+	if err := c.setEmptyMigrationPublicationDescriptor(tx); err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
 	nextState := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: state.freeHead}
@@ -258,12 +264,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
 	abort = false
-	if c.deferredCanonicalLane() {
-		err = c.flushPublishedPhysicalLocked()
-	} else {
-		err = c.waitPublished(generation)
-	}
-	if err != nil {
+	if err := c.waitOnlineMigrationDurabilityLocked(generation); err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
 	manifest, err := manifestStore.Load()
@@ -308,11 +309,7 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 	if err := c.file.Truncate(int64(tx.FileEnd())); err != nil {
 		return reservation, 0, err
 	}
-	descriptor, err := emptyMigrationPublicationDescriptor()
-	if err != nil {
-		return reservation, 0, err
-	}
-	if err := tx.SetPublicationDescriptor(descriptor); err != nil {
+	if err := c.setEmptyMigrationPublicationDescriptor(tx); err != nil {
 		return reservation, 0, err
 	}
 	nextState := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: state.freeHead}
@@ -322,12 +319,7 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 		return reservation, 0, err
 	}
 	abort = false
-	if c.deferredCanonicalLane() {
-		err = c.flushPublishedPhysicalLocked()
-	} else {
-		err = c.waitPublished(generation)
-	}
-	return reservation, nextState.fileEnd, err
+	return reservation, nextState.fileEnd, c.waitOnlineMigrationDurabilityLocked(generation)
 }
 
 func (c *Table) growOnlineMigrationStaging(
@@ -423,13 +415,7 @@ func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 	}
 	c.writer.Unlock()
 	if state := &current; state.root.MigrationManifestOffset != 0 {
-		manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-			c.file, int64(state.root.MigrationManifestOffset),
-		)
-		if err != nil {
-			return total, err
-		}
-		manifest, err := manifestStore.Load()
+		manifestStore, manifest, err := c.openOnlineMigrationManifest(state.root.MigrationManifestOffset)
 		if err != nil {
 			return total, err
 		}

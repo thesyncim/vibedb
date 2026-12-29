@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -300,13 +299,9 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		!lastOK || lastRoute.Bucket != selected.Bucket || lastRoute.Ref != selected.Ref {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
-	var allUsed [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	if !router.CopyTabletLocalIDs(tabletID, &allUsed) {
+	allUsed, usedCount, usedOK := copyTabletLocalIDUsage(router, tabletID)
+	if !usedOK {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-	}
-	usedCount := 0
-	for _, word := range allUsed {
-		usedCount += bits.OnesCount64(word)
 	}
 	if usedCount == 0 || allUsed[tailSourceLocal>>6]&(uint64(1)<<uint(tailSourceLocal&63)) == 0 {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
