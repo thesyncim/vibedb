@@ -98,7 +98,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		"lastval", "lcm", "left", "length", "localtime", "localtimestamp", "ln", "log", "log10", "lower", "lpad", "ltrim",
 		"md5", "mod", "nextval", "now", "obj_description", "octet_length",
 		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_input_is_valid", "pg_table_is_visible",
-		"pi", "pow", "power",
+		"pi", "pow", "power", "random",
 		"regexp_count", "regexp_like", "regexp_replace", "regexp_substr",
 		"repeat", "replace", "reverse", "right", "round", "rpad", "rtrim",
 		"session_user", "setval", "sign", "similar_to_escape", "split_part", "sqrt", "starts_with",
@@ -272,6 +272,22 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		return arenaStringValue(arena, start), nil
 	}
 	if isPGCoreExtFallback(name) {
+		if name == "to_char" && len(argIdx) == 2 {
+			first := r.values[argIdx[0]]
+			second := r.values[argIdx[1]]
+			if first.isNull() || second.isNull() {
+				return nullScalarValue(), nil
+			}
+			if first.value.kind == kindNumber && second.value.kind == kindString {
+				start := len(*arena)
+				var err error
+				*arena, err = appendPGToCharNumber(*arena, first, second.value.sval)
+				if err != nil {
+					return statementScalarValue{}, err
+				}
+				return arenaStringValue(arena, start), nil
+			}
+		}
 		if def, ok := lookupCorePGExtFunc(name); ok {
 			argc := len(argIdx)
 			if argc < def.MinArgs || (def.MaxArgs >= 0 && argc > def.MaxArgs) {

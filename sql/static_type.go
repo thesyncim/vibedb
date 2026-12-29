@@ -36,6 +36,7 @@ const (
 	SQLTypeJSON
 	SQLTypeJSONB
 	SQLTypeArray
+	SQLTypeName
 )
 
 // HasExtremes reports whether PostgreSQL 16 defines min and max over the
@@ -113,9 +114,40 @@ func (t SQLType) String() string {
 		return "jsonb"
 	case SQLTypeArray:
 		return "array"
+	case SQLTypeName:
+		return "name"
 	default:
 		return "unknown"
 	}
+}
+
+// PGNameMaxBytes is PostgreSQL's NAMEDATALEN - 1 (63 bytes).
+const PGNameMaxBytes = 63
+
+// TruncatePGName truncates s to at most 63 bytes without splitting a multi-byte
+// UTF-8 sequence, matching PostgreSQL's namestrcpy / pg_mbcliplen behavior.
+func TruncatePGName(s string) string {
+	if len(s) <= PGNameMaxBytes {
+		return s
+	}
+	end := PGNameMaxBytes
+	for end > 0 && (s[end]&0xC0) == 0x80 {
+		end--
+	}
+	return s[:end]
+}
+
+// TruncatePGNameBytes truncates b to at most 63 bytes without splitting a
+// multi-byte UTF-8 sequence.
+func TruncatePGNameBytes(b []byte) []byte {
+	if len(b) <= PGNameMaxBytes {
+		return b
+	}
+	end := PGNameMaxBytes
+	for end > 0 && (b[end]&0xC0) == 0x80 {
+		end--
+	}
+	return b[:end]
 }
 
 // IntegerBounds returns the inclusive range of an integer type.
@@ -173,6 +205,8 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 			return SQLTypeText
 		case ScalarCastHintBPChar:
 			return SQLTypeBPChar
+		case ScalarCastHintName:
+			return SQLTypeName
 		case ScalarCastHintTimestamp:
 			return SQLTypeTimestamp
 		case ScalarCastHintTimestamptz:

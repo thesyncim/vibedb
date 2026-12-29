@@ -54,6 +54,9 @@ const (
 	tokTSMatch         // @@
 	tokLShift          // <<
 	tokRShift          // >>
+	tokBitAnd          // &
+	tokBitOr           // |
+	tokBitXor          // #
 )
 
 // A token is one lexeme. text is a slice of the source for identifiers,

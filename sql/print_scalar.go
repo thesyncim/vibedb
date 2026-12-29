@@ -25,9 +25,12 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 	case ScalarNull:
 		p.word("NULL")
 	case ScalarUnary:
-		if e.Op == ScalarNegative {
+		switch e.Op {
+		case ScalarNegative:
 			p.word("-")
-		} else {
+		case ScalarBitNot:
+			p.word("~")
+		default:
 			p.word("+")
 		}
 		p.scalar(e.Left, 4)
@@ -97,7 +100,7 @@ func (e *ScalarExpr) precedence() int {
 		return 4
 	case ScalarBinary:
 		switch e.Op {
-		case ScalarConcat, ScalarShiftLeft, ScalarShiftRight, ScalarVecCosineDist, ScalarVecL2Dist, ScalarVecInnerProduct:
+		case ScalarConcat, ScalarShiftLeft, ScalarShiftRight, ScalarBitAnd, ScalarBitOr, ScalarBitXor, ScalarVecCosineDist, ScalarVecL2Dist, ScalarVecInnerProduct:
 			return 1
 		case ScalarAdd, ScalarSubtract:
 			return 2
@@ -166,6 +169,13 @@ func (p *printer) cast(e *ScalarExpr) {
 		p.typedConstant(e.Cast, e.CastHint, e.Left.Value)
 		return
 	}
+	if e.FunctionalCast {
+		p.word(numericTypeName(e.CastHint))
+		p.raw("(")
+		p.scalar(e.Left, 1)
+		p.raw(")")
+		return
+	}
 	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && e.Left.Path.textStep() {
 		p.word("(")
 		p.printPath(e.Left.Path, true)
@@ -201,7 +211,11 @@ func (p *printer) cast(e *ScalarExpr) {
 			p.raw("json")
 		}
 	case ScalarCastArray:
-		p.raw("text[]")
+		if e.CastHint == ScalarCastHintName {
+			p.raw("name[]")
+		} else {
+			p.raw("text[]")
+		}
 	case ScalarCastVector:
 		p.raw("vector")
 	}
@@ -214,6 +228,7 @@ var binaryOpSpellings = [...]struct {
 	{ScalarAdd, "+"}, {ScalarSubtract, "-"}, {ScalarMultiply, "*"},
 	{ScalarDivide, "/"}, {ScalarModulo, "%"}, {ScalarConcat, "||"},
 	{ScalarShiftLeft, "<<"}, {ScalarShiftRight, ">>"},
+	{ScalarBitAnd, "&"}, {ScalarBitOr, "|"}, {ScalarBitXor, "#"},
 	{ScalarVecCosineDist, "<=>"}, {ScalarVecL2Dist, "<->"}, {ScalarVecInnerProduct, "<#>"},
 }
 
@@ -233,6 +248,9 @@ func textTypeName(hint ScalarCastHint) string {
 	if hint == ScalarCastHintQChar {
 		return `"char"`
 	}
+	if hint == ScalarCastHintName {
+		return "name"
+	}
 	if s := [...]string{
 		ScalarCastHintInterval: "interval", ScalarCastHintTimestamp: "timestamp",
 		ScalarCastHintTimestamptz: "timestamptz", ScalarCastHintOther: "date",
@@ -243,6 +261,9 @@ func textTypeName(hint ScalarCastHint) string {
 }
 
 func numericTypeName(hint ScalarCastHint) string {
+	if hint == ScalarCastHintOID {
+		return "oid"
+	}
 	if hint >= ScalarCastHintInt2 && hint <= ScalarCastHintFloat8 {
 		return [...]string{"int2", "int4", "int8", "float4", "float8"}[hint-ScalarCastHintInt2]
 	}

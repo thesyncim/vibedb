@@ -112,6 +112,18 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 				cols[i].typ = typeInt8
 				continue
 			}
+			if expr.Kind == sqlast.ScalarCast && expr.Cast == sqlast.ScalarCastArray {
+				if expr.CastHint == sqlast.ScalarCastHintName {
+					cols[i].typ = columnType{oid: 1003, size: -1}
+				} else {
+					cols[i].typ = columnType{oid: 1009, size: -1}
+				}
+				continue
+			}
+			if expr.Kind == sqlast.ScalarFunc && expr.Value.Text == "parse_ident" {
+				cols[i].typ = columnType{oid: 1009, size: -1}
+				continue
+			}
 			if expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
 				continue
 			}

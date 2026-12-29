@@ -29,9 +29,9 @@ var scalarFuncNames = [...]string{
 	"levenshtein_less_equal", "ln", "localtime", "localtimestamp", "log",
 	"log10", "lower", "lower_inf", "lpad", "ltrim",
 	"md5", "mod", "nextval", "now", "obj_description",
-	"octet_length", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
+	"octet_length", "parse_ident", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
 	"pg_input_is_valid", "pg_stat_statements_reset", "pg_table_is_visible", "phraseto_tsquery", "pi",
-	"plainto_tsquery", "position", "pow", "power", "regexp_count",
+	"plainto_tsquery", "position", "pow", "power", "random", "regexp_count",
 	"regexp_like", "regexp_replace", "regexp_substr", "repeat", "replace",
 	"reverse", "right", "round", "rpad", "rrf_score",
 	"rtrim", "session_user", "set_config", "setval", "setweight",
@@ -287,6 +287,27 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 				arg := p.newScalar(ScalarPath, fieldTok.pos)
 				arg.Path = path
 				state.arguments = append(state.arguments, arg)
+			} else if name == "parse_ident" && len(state.arguments) == start+1 &&
+				p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "strict") {
+				peek := p.lx
+				t1 := peek.next()
+				t2 := peek.next()
+				if t1.kind == tokEq && t2.kind == tokGt {
+					p.advance() // strict
+					p.advance() // =
+					p.advance() // >
+					arg, err := p.parseScalarExpression(ctx)
+					if err != nil {
+						return nil, err
+					}
+					state.arguments = append(state.arguments, arg)
+				} else {
+					arg, err := p.parseScalarExpression(ctx)
+					if err != nil {
+						return nil, err
+					}
+					state.arguments = append(state.arguments, arg)
+				}
 			} else {
 				arg, err := p.parseScalarExpression(ctx)
 				if err != nil {

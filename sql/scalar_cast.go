@@ -22,7 +22,7 @@ var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"char", ScalarCastText, ScalarCastHintBPChar, true, true, true, false},
 	{"character", ScalarCastText, ScalarCastHintBPChar, true, true, false, false},
 	{"bpchar", ScalarCastText, ScalarCastHintBPChar, true, false, false, false},
-	{"name", ScalarCastText, ScalarCastHintNone, true, false, false, false},
+	{"name", ScalarCastText, ScalarCastHintName, true, true, true, false},
 	{"regconfig", ScalarCastText, ScalarCastHintOther, true, false, false, false},
 	{"regclass", ScalarCastText, ScalarCastHintOther, true, false, false, false},
 	{"uuid", ScalarCastText, ScalarCastHintOther, true, false, false, false},
@@ -38,7 +38,7 @@ var scalarTypeSpecs = [...]scalarTypeSpec{
 	{"boolean", ScalarCastBoolean, ScalarCastHintNone, true, true, true, false},
 	{"numeric", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
 	{"decimal", ScalarCastNumeric, ScalarCastHintNone, true, true, false, false},
-	{"oid", ScalarCastNumeric, ScalarCastHintNone, true, false, false, false},
+	{"oid", ScalarCastNumeric, ScalarCastHintOID, true, false, false, false},
 	{"int", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, false},
 	{"int2", ScalarCastNumeric, ScalarCastHintInt2, true, true, true, true},
 	{"int4", ScalarCastNumeric, ScalarCastHintInt4, true, true, true, true},
@@ -519,6 +519,9 @@ func (p *Parser) finishScalarCast(child *ScalarExpr, pos int, postfix bool) (*Sc
 	node.CastHint = castTargetHint(target, name)
 	if quoted && name == "char" && target == ScalarCastText {
 		node.CastHint = ScalarCastHintQChar
+	}
+	if target == ScalarCastArray && equalFoldASCII(name, "name") {
+		node.CastHint = ScalarCastHintName
 	}
 	node.TypeMod = typeMod
 	if withTZ && node.CastHint == ScalarCastHintTimestamp {

@@ -113,6 +113,125 @@ func TestFindKeyPointParityAndZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestFindKeyPointAlphabetSuffixEdgeCase(t *testing.T) {
+	// suffix[0] == alphabet[0] with len(suffix) > 1:
+	// "p" + "a"*k + "az" sorts in descending order of k ("paaaaaz" < "paaz" < "paz")
+	// because 'a' < 'z' at the first byte of suffix. Middle-code length comparison
+	// alone returns the wrong sign when candLen != targetLen.
+	buildView := func(t *testing.T, keys [][]byte) CompactPrimaryStripeView {
+		t.Helper()
+		var s compactStreamScratch
+		enc, ok := s.encodeAlphabet(0, keys, 0)
+		if !ok {
+			t.Fatalf("encodeAlphabet rejected keys")
+		}
+		if len(enc.dict) != 3 {
+			t.Fatalf("expected 3 dict entries (alphabet, prefix, suffix), got %d", len(enc.dict))
+		}
+		dictDir := make([]byte, 4)
+		aEnd := len(enc.dict[0])
+		pEnd := aEnd + len(enc.dict[1])
+		dictDir[0], dictDir[1] = byte(aEnd), byte(aEnd>>8)
+		dictDir[2], dictDir[3] = byte(pEnd), byte(pEnd>>8)
+		dictData := make([]byte, 0, pEnd+len(enc.dict[2]))
+		dictData = append(dictData, enc.dict[0]...)
+		dictData = append(dictData, enc.dict[1]...)
+		dictData = append(dictData, enc.dict[2]...)
+		return CompactPrimaryStripeView{
+			rows: len(keys),
+			key: compactStreamView{
+				kind:      enc.kind,
+				width:     enc.width,
+				count:     enc.count,
+				dictCount: len(enc.dict),
+				dictDir:   dictDir,
+				dictData:  dictData,
+				data:      enc.data,
+			},
+		}
+	}
+
+	const block = compactStreamRestart
+	// Multi-byte suffix starting with alphabet[0] ('a'): "az".
+	// Block 0 (rows 0..63) contains 63 keys "paa" + 6-bit {a,b} + "az" followed
+	// by "paaz" (row 63, mid="a", len 1). Every key in block 0 is strictly < "paz"
+	// because at index 2 they have 'a' < 'z'. Block 1 starts at "paz" (row 64,
+	// mid="", len 0), followed by "pbaz" (row 65, mid="b", len 1).
+	keys := make([][]byte, 0, block+2)
+	for i := 0; i < block-1; i++ {
+		k := make([]byte, 0, 11)
+		k = append(k, "paa"...)
+		for bit := 5; bit >= 0; bit-- {
+			if (i>>uint(bit))&1 == 0 {
+				k = append(k, 'a')
+			} else {
+				k = append(k, 'b')
+			}
+		}
+		k = append(k, "az"...)
+		keys = append(keys, k)
+	}
+	keys = append(keys, []byte("paaz")) // row 63 (block-1)
+	keys = append(keys, []byte("paz"))  // row 64 (block, block 1 header)
+	keys = append(keys, []byte("pbaz")) // row 65
+	view := buildView(t, keys)
+	var sc CompactPointScratch
+	// Confirm the encoded dictionary has alphabet[0] == 'a' and suffix == "az".
+	if len(view.key.dictData) == 0 || view.key.dictData[0] != 'a' || string(view.key.dictData[len(view.key.dictData)-2:]) != "az" {
+		t.Fatalf("unexpected alphabet/suffix dictData=%q", view.key.dictData)
+	}
+	// Probing "paaz" (rank 63) compares first against block 1 header "paz"
+	// (candLen=0, targetLen=1). Without the fix, findAlphabetKeyFast compares
+	// middle lengths only, falsely concludes "paz" < "paaz", searches right,
+	// and reports "paaz" missing. With the fix, it falls back (handled=false).
+	if got, ok, handled := view.findAlphabetKeyFast(keys[block-1], &sc); handled {
+		t.Fatalf("expected findAlphabetKeyFast to fall back for %q, got (%d,%v,true)", keys[block-1], got, ok)
+	}
+	if got, ok := view.FindKeyPointScratch(keys[block-1], &sc); !ok || got != block-1 {
+		t.Fatalf("FindKeyPointScratch(%q) = (%d,%v), want (%d,true)", keys[block-1], got, ok, block-1)
+	}
+	// Also verify the block-header exact hit for keys[block] ("paz") when
+	// candLen == targetLen (midBlock = 1 hits immediately).
+	if got, ok, handled := view.findAlphabetKeyFast(keys[block], &sc); !handled || !ok || got != block {
+		t.Fatalf("expected exact block-header hit for keys[block], got (%d,%v,%v)", got, ok, handled)
+	}
+	// Single-block view where block header shares targetLen with target, so
+	// the block binary search succeeds and the variable-length inner loop
+	// hits the r > 0 && l != targetLen && suffixMayReorder guard.
+	innerKeys := [][]byte{
+		[]byte("paaaz"), // r=0, mid="aa" (len 2)
+		[]byte("paaz"),  // r=1, mid="a"  (len 1)
+		[]byte("pabaz"), // r=2, mid="ab" (len 2)
+		[]byte("pbaz"),  // r=3, mid="b"  (len 1)
+	}
+	innerView := buildView(t, innerKeys)
+	if got, ok, handled := innerView.findAlphabetKeyFast([]byte("pabaz"), &sc); handled {
+		t.Fatalf("expected inner-loop fallback for %q, got (%d,%v,true)", "pabaz", got, ok)
+	}
+	// Single-byte suffix equal to alphabet[0] ("a") cannot reorder prefix-related lengths.
+	// Keep middle length <= 32 (findAlphabetKeyFast's fast-path cap).
+	singleKeys := make([][]byte, 0, 34)
+	singleKeys = append(singleKeys, []byte("pa"))
+	for i := 1; i <= 32; i++ {
+		k := make([]byte, 0, 1+i+1)
+		k = append(k, 'p')
+		for j := 0; j < i; j++ {
+			k = append(k, 'a')
+		}
+		k = append(k, 'a')
+		singleKeys = append(singleKeys, k)
+	}
+	// Add one 'b' key so alphabet is {'a','b'} and suffix is "a".
+	singleKeys = append(singleKeys, []byte("pba"))
+	singleView := buildView(t, singleKeys)
+	for i, k := range singleKeys {
+		got, ok, handled := singleView.findAlphabetKeyFast(k, &sc)
+		if !handled || !ok || got != i {
+			t.Fatalf("single-byte suffix key[%d]=%q: got (%d,%v,%v), want (%d,true,true)", i, k, got, ok, handled, i)
+		}
+	}
+}
+
 func TestProjectPointFieldsParityAndFallbacks(t *testing.T) {
 	const n = 128
 	recs := make([]CommonPrimaryLeafRecord, n)

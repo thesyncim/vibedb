@@ -58,7 +58,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 	case sqlast.ScalarNull:
 		r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarNull, pos: expr.Pos})
 	case sqlast.ScalarUnary:
-		if expr.Op != sqlast.ScalarPositive && expr.Op != sqlast.ScalarNegative {
+		if expr.Op != sqlast.ScalarPositive && expr.Op != sqlast.ScalarNegative && expr.Op != sqlast.ScalarBitNot {
 			return 0, fmt.Errorf("query: invalid scalar unary operation %d", expr.Op)
 		}
 		left, err := r.compileExpr(s, expr.Left)
@@ -79,7 +79,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 			return root, err
 		}
-		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.BitShift() &&
+		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() && !expr.Op.Bitwise() &&
 			expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
 			expr.Op != sqlast.ScalarOverlaps {
 			return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
@@ -163,10 +163,15 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 			isJSONB:       expr.CastHint == sqlast.ScalarCastHintJSONB,
 			isQChar:       expr.CastHint == sqlast.ScalarCastHintQChar,
+			isOID:         expr.CastHint == sqlast.ScalarCastHintOID,
+			isName:        expr.CastHint == sqlast.ScalarCastHintName,
 			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 			timestampKind: castTSKind,
 			typeMod:       expr.TypeMod,
+		}
+		if expr.CastHint == sqlast.ScalarCastHintFloat4 || expr.CastHint == sqlast.ScalarCastHintFloat8 {
+			node.sqlType = sqlast.CastType(expr.Cast, expr.CastHint)
 		}
 		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
 			return 0, err
@@ -384,6 +389,8 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 			} else if expr.CastHint == sqlast.ScalarCastHintQChar {
 				var buf [4]byte
 				operand.Text = string(appendPGQChar(buf[:0], operand.Text))
+			} else if expr.CastHint == sqlast.ScalarCastHintName {
+				operand.Text = sqlast.TruncatePGName(operand.Text)
 			}
 			return operand, true, true, nil
 		case sqlast.OperandBool:

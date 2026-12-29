@@ -3,6 +3,8 @@ package sql
 import (
 	"slices"
 	"strconv"
+
+	"github.com/thesyncim/vibeexpr/pginput"
 )
 
 func (p *Parser) acceptWithOrdinality() bool {
@@ -274,6 +276,40 @@ func (p *Parser) parseUnnestFunctionRef(ref TableRef, pos int) (TableRef, error)
 func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, error) {
 	p.advance() // '('
 	parseIntArg := func(label string) (int64, error) {
+		if p.tok.kind == tokString {
+			raw := p.internToken(p.tok)
+			strPos := p.tok.pos
+			p.advance()
+			bits := 64
+			if p.tok.kind == tokDoubleColon {
+				p.advance()
+				if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog") {
+					p.advance()
+					if err := p.expect(tokDot, "'.' after pg_catalog"); err != nil {
+						return 0, err
+					}
+				}
+				if p.tok.kind != tokIdent {
+					return 0, p.errHere("expected integer type after '::' in generate_series")
+				}
+				switch {
+				case equalFoldASCII(p.tok.text, "int2"), equalFoldASCII(p.tok.text, "smallint"):
+					bits = 16
+				case equalFoldASCII(p.tok.text, "int4"), equalFoldASCII(p.tok.text, "int"), equalFoldASCII(p.tok.text, "integer"):
+					bits = 32
+				case equalFoldASCII(p.tok.text, "int8"), equalFoldASCII(p.tok.text, "bigint"):
+					bits = 64
+				default:
+					return 0, p.errHere("generate_series " + label + " must be an integer literal")
+				}
+				p.advance()
+			}
+			v, err := pginput.Integer(raw, bits, nil)
+			if err != nil {
+				return 0, p.errAt(strPos, "generate_series "+label+" must be a 64-bit integer")
+			}
+			return v, nil
+		}
 		neg := false
 		if p.tok.kind == tokMinus {
 			neg = true
@@ -313,7 +349,7 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 			return ref, err
 		}
 		if stepVal == 0 {
-			return ref, p.errHere("generate_series step size cannot equal zero")
+			return ref, p.errHere("step size cannot equal zero")
 		}
 	}
 	if err := p.expect(tokRParen, "')' after generate_series(...)"); err != nil {
@@ -369,6 +405,35 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 	}
 	colNames := [1]string{colName}
 	return p.buildDerivedValuesTableRef(ref, alias, colNames[:], rows, pos), nil
+}
+
+// parseScalarFuncTableRef lowers FROM parse_ident(...) [AS alias] into a
+// single-row derived SELECT whose lone output column carries the function result.
+func (p *Parser) parseScalarFuncTableRef(fnName string, ref TableRef, pos int) (TableRef, error) {
+	expr, err := p.parseBuiltinScalarFunc(fnName, scalarSelect)
+	if err != nil {
+		return ref, err
+	}
+	alias, err := p.parseTableAlias()
+	if err != nil {
+		return ref, err
+	}
+	if alias == "" {
+		alias = fnName
+	}
+	state := p.setState()
+	cols := state.columns.allocDirty(1)
+	outputs := state.outputs.allocDirty(1)
+	cols[0] = ResultColumn{Alias: alias, Scalar: expr, Pos: pos}
+	outputs[0] = SetOutputColumn{Name: alias, Pos: pos}
+	query := state.firsts.one()
+	*query = SelectStmt{Columns: cols}
+	ref.Kind = RelationDerived
+	ref.Query = query
+	ref.Alias = alias
+	ref.HasAlias = true
+	ref.Pos = pos
+	return ref, p.rejectDuplicateRangeAlias(ref)
 }
 
 func (p *Parser) buildDerivedValuesTableRef(

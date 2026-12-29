@@ -54,6 +54,8 @@ const (
 	typedOID
 	// DOUBLE PRECISION, REAL and FLOAT: stored as float8out spells the value.
 	typedFloat8
+	// NAME: internal PostgreSQL identifier type truncated to 63 bytes.
+	typedName
 )
 
 var typedColumnLabels = [...]string{
@@ -76,6 +78,7 @@ var typedColumnLabels = [...]string{
 	typedInt8:        "bigint",
 	typedOID:         "oid",
 	typedFloat8:      "double precision",
+	typedName:        "name",
 }
 
 // typedColumn is one top-level column with a typed input function.
@@ -107,6 +110,8 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 			return typedTime, 0
 		case eqFoldASCII(sqlType, "UUID"):
 			return typedUUID, 0
+		case eqFoldASCII(sqlType, "NAME"):
+			return typedName, 0
 		}
 	case 5:
 		if eqFoldASCII(sqlType, "BYTEA") {
@@ -588,6 +593,9 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 				out, changed, err = col.assignOID(val.Src, &val, textScratch[:0], outScratch[:0])
 			case typedVarchar, typedBPChar, typedText:
 				out, changed, err = col.assignText(&val, textScratch[:0])
+				quote = true
+			case typedName:
+				out, changed, err = col.assignName(&val, textScratch[:0])
 				quote = true
 			case typedNumeric:
 				out, changed, err = col.assignNumeric(&val, textScratch[:0], outScratch[:0])

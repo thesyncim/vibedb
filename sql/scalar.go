@@ -67,6 +67,12 @@ const (
 	// ScalarShiftLeft and ScalarShiftRight are PostgreSQL's integer << and >> operators.
 	ScalarShiftLeft
 	ScalarShiftRight
+	// ScalarBitAnd, ScalarBitOr, ScalarBitXor, and ScalarBitNot are PostgreSQL's
+	// integer bitwise &, |, #, and ~ operators.
+	ScalarBitAnd
+	ScalarBitOr
+	ScalarBitXor
+	ScalarBitNot
 )
 
 // Conditional reports whether op selects among its operands. Variadic SQL
@@ -76,6 +82,9 @@ func (op ScalarOp) Conditional() bool { return op >= ScalarCoalesce && op <= Sca
 
 // BitShift reports whether op is an integer bitwise shift (<< or >>).
 func (op ScalarOp) BitShift() bool { return op == ScalarShiftLeft || op == ScalarShiftRight }
+
+// Bitwise reports whether op is an integer bitwise operator (&, |, #, ~, <<, >>).
+func (op ScalarOp) Bitwise() bool { return op >= ScalarShiftLeft && op <= ScalarBitNot }
 
 // NullSafeComparison reports a total equality predicate: NULL compares equal
 // to NULL and different from a live scalar value.
@@ -132,9 +141,14 @@ const (
 	// ScalarCastHintQChar marks a cast to PostgreSQL's quoted 1-byte "char"
 	// type (pg_catalog."char", OID 18), which interprets \NNN octal escapes.
 	ScalarCastHintQChar
+	// ScalarCastHintName marks a cast or typed constant for PostgreSQL's
+	// internal NAME type (OID 19), which truncates to NAMEDATALEN-1 (63) bytes.
+	ScalarCastHintName
 	// ScalarCastHintJSONB marks a cast to JSONB (canonical sorted-key,
 	// whitespace-free JSON), distinct from text-preserving JSON.
 	ScalarCastHintJSONB
+	// ScalarCastHintOID marks a cast to PostgreSQL's 32-bit unsigned OID type.
+	ScalarCastHintOID
 )
 
 // IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.
@@ -160,12 +174,13 @@ func (h ScalarCastHint) TimestampTypeKind() TimestampTypeKind {
 // Literal and Null are source-independent; Unary and Binary retain authored
 // grouping through their exact child shape; Case retains ordered lazy arms.
 type ScalarExpr struct {
-	Kind  ScalarExprKind
-	Op    ScalarOp
-	Path  *PathExpr
-	Value Operand
-	Agg   AggKind
-	Cast  ScalarCastTarget
+	Kind           ScalarExprKind
+	Op             ScalarOp
+	FunctionalCast bool
+	Path           *PathExpr
+	Value          Operand
+	Agg            AggKind
+	Cast           ScalarCastTarget
 	// TypedConstant marks PostgreSQL's type 'string' spelling. It is set only
 	// on the ScalarCast introduced by that grammar production, allowing the
 	// compiler to perform typinput once at prepare and the output-name resolver
