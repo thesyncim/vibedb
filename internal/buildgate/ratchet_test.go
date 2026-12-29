@@ -20,9 +20,9 @@ import (
 // functions; never raise them to silence a regression.
 const (
 	// maxProdLibLOC caps total lines across non-test, non-cmd/ root-module Go
-	// files. Ratcheted down in S5 waves 1+2+3 (leaves ~9k headroom for
-	// PG-A/B/C and colwire).
-	maxProdLibLOC = 1_270_000
+	// files. Ratcheted down after adopting vibecodec v0.3.0, vibeexpr v0.2.0,
+	// vibedb-ext v0.3.0, and Wave 4/5 query consolidations.
+	maxProdLibLOC = 1_248_623
 
 	// maxUnsafeProdFiles caps non-test root-module Go files that import
 	// "unsafe". Must stay aligned with UNSAFE.md (internal/unsafeaudit).
@@ -30,7 +30,7 @@ const (
 
 	// maxLargeFuncs300 caps non-test root-module functions whose AST body span
 	// (fset.Position(End).Line - fset.Position(Pos).Line + 1) is >= 300 lines.
-	maxLargeFuncs300 = 55
+	maxLargeFuncs300 = 54
 )
 
 type ratchetFunc struct {
