@@ -260,6 +260,11 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 
 	adoptExisting := options.WALBackedAdoptExisting
 	if err := validateWALBackedOpenSidecars(log, adoptExisting); err != nil {
+		if errors.Is(err, ErrCheckpointGroupMissing) {
+			if cleanErr := log.validateMissingCheckpointGroupActivation(requests, names, seedPendingMember, snapshotTarget, true); cleanErr != nil {
+				return nil, nil, nil, errors.Join(cleanErr, log.Close())
+			}
+		}
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	rvPath := filepath.Join(log.dir, ExactRootVectorFilename)
@@ -383,7 +388,7 @@ func openWALBackedRootVectorState(
 	if seedPendingMember != "" && vector.HasSeed() && vector.Seed.Member != sha256.Sum256([]byte(seedPendingMember)) {
 		return fail(fmt.Errorf("%w: seed member mismatch", ErrCheckpointGroupCorrupt))
 	}
-	if snapshotTarget && vector.Cut.Applied <= 1 {
+	if snapshotTarget && vector.Seed.Applied <= 1 {
 		return fail(ErrCheckpointGroupSeedChanged)
 	}
 	if options.WALBackedGroupID != ([sha256.Size]byte{}) && options.WALBackedGroupID != vector.Cut.GroupID {

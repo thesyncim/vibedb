@@ -317,7 +317,7 @@ func TestCheckpointGroupWALBackedOpenSeedPendingAndSnapshotTarget(t *testing.T) 
 	if _, _, _, err := reopen("missing", false); !errors.Is(err, ErrTxnTable) {
 		t.Fatalf("outside seedMember = %v, want ErrTxnTable", err)
 	}
-	// Snapshot target reopen at cut <= 1 fails with ErrCheckpointGroupSeedChanged.
+	// Non-seeded snapshot target reopen at cut <= 1 fails with ErrCheckpointGroupSeedChanged.
 	if _, _, _, err := reopen("system", true); !errors.Is(err, ErrCheckpointGroupSeedChanged) {
 		t.Fatalf("snapshot reopen at cut 0 = %v, want ErrCheckpointGroupSeedChanged", err)
 	}
@@ -349,10 +349,52 @@ func TestCheckpointGroupWALBackedOpenSeedPendingAndSnapshotTarget(t *testing.T) 
 		_ = tbl.Close()
 	}
 
-	// Snapshot target reopen now succeeds at applied 2 (> 1).
-	tbls, l, g, err = reopen("system", true)
+	// Non-seeded store at applied 2 is still rejected by snapshot target reopen
+	// (matches format-0 certificate.seedApplied <= 1).
+	if _, _, _, err := reopen("system", true); !errors.Is(err, ErrCheckpointGroupSeedChanged) {
+		t.Fatalf("non-seeded snapshot reopen at applied 2 = %v, want ErrCheckpointGroupSeedChanged", err)
+	}
+
+	// A seeded WAL-backed group with seedApplied > 1 reopens as a snapshot target
+	// both before Seed() (cut 0) and after Seed().
+	seedDir := t.TempDir()
+	sFile, sTbl, sOpts := createWALBackedTable(t, seedDir, "system.vjc", true)
+	uFile, uTbl, uOpts := createWALBackedTable(t, seedDir, "user.vjc", false)
+	sLog, err := NewTxnLog(seedDir, TxnLogOptions{})
 	if err != nil {
-		t.Fatalf("OpenTablesWithSnapshotCheckpointGroup(WALBacked): %v", err)
+		t.Fatalf("NewTxnLog(seed): %v", err)
+	}
+	seedEnv := []byte("snapshot-seed-envelope")
+	seed := CheckpointGroupSeed{
+		Applied:  2,
+		Member:   "system",
+		Envelope: seedEnv,
+		Images:   []CheckpointGroupSeedImage{{Table: uTbl, Generation: uTbl.Generation()}},
+	}
+	sGroup, err := NewSeededCheckpointGroup(sLog, []NamedTable{
+		{Name: "system", Table: sTbl},
+		{Name: "user", Table: uTbl},
+	}, seed, CheckpointGroupOptions{WALBacked: true})
+	if err != nil {
+		t.Fatalf("NewSeededCheckpointGroup(WALBacked): %v", err)
+	}
+	_ = sGroup.Close()
+	_ = sLog.Close()
+	_ = sTbl.Close()
+	_ = uTbl.Close()
+	_ = sFile.Close()
+	_ = uFile.Close()
+
+	sf := openWALBackedTableFile(t, seedDir, "system.vjc")
+	uf := openWALBackedTableFile(t, seedDir, "user.vjc")
+	tbls, l, g, err = OpenTablesWithSnapshotCheckpointGroup(seedDir, TxnLogOptions{}, []TransactionTableOpen{
+		{File: sf, Options: sOpts},
+		{File: uf, Options: uOpts},
+	}, []string{"system", "user"}, "system", CheckpointGroupOptions{WALBacked: true})
+	if err != nil {
+		_ = sf.Close()
+		_ = uf.Close()
+		t.Fatalf("OpenTablesWithSnapshotCheckpointGroup(WALBacked, seeded): %v", err)
 	}
 	defer func() {
 		_ = g.Close()
@@ -361,8 +403,9 @@ func TestCheckpointGroupWALBackedOpenSeedPendingAndSnapshotTarget(t *testing.T) 
 			_ = tbl.Close()
 		}
 	}()
-	if !g.IsWALBacked() || g.AppliedIndex() != 2 {
-		t.Fatalf("snapshot reopened = wal:%v applied:%d, want true/2", g.IsWALBacked(), g.AppliedIndex())
+	if !g.IsWALBacked() || !g.SeedActivationPending() || g.AppliedIndex() != 0 {
+		t.Fatalf("seeded snapshot reopened = wal:%v pending:%v applied:%d, want true/true/0",
+			g.IsWALBacked(), g.SeedActivationPending(), g.AppliedIndex())
 	}
 }
 

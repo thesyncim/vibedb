@@ -134,6 +134,13 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 		return err
 	}
 
+	if checkpointGroupFaultHook != nil {
+		if hookErr := checkpointGroupFaultHook(checkpointGroupAfterDecisionAppend); hookErr != nil {
+			poisoned := journalCommitOutcomeUnknown(hookErr)
+			log.poison, g.poison = poisoned, poisoned
+			return poisoned
+		}
+	}
 	// Publish all dirty members atomically in RAM. Durability is guaranteed by
 	// the external Raft WAL up to the next exact-root-vector checkpoint.
 	g.publishCheckpointGroupStagedGateHeld(order, staged, txnID, applied)
