@@ -73,11 +73,7 @@ func populatePGAvailableExtensions(col *store.Table, snap *pgCatalogSnapshot) er
 		w = w.RawUnchecked(`{"name":`).String(row.Name).
 			RawUnchecked(`,"default_version":`).String(row.DefaultVersion).
 			RawUnchecked(`,"installed_version":`)
-		if row.Installed {
-			w = w.String(row.InstalledVersion)
-		} else {
-			w = w.RawUnchecked("null")
-		}
+		w = appendOptionalStringJSON(w, row.InstalledVersion, row.Installed)
 		w = w.RawUnchecked(`,"comment":`).String(row.Comment).
 			RawByteUnchecked('}')
 		buf = w.Bytes()
@@ -92,13 +88,13 @@ func populatePGAvailableExtensions(col *store.Table, snap *pgCatalogSnapshot) er
 // and `SELECT * FROM [pg_catalog.]pg_available_extensions` (including `alias.*`)
 // into their canonical PostgreSQL typed column lists.
 func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string, bool) {
-	if tree == nil || tree.With != nil || tree.Set != nil ||
-		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
+	fromName, ok := singleFromRelationName(tree)
+	if !ok {
 		return text, false
 	}
 	var cols []string
 	var fold foldBuffer
-	switch fold.lower(tree.From[0].Name) {
+	switch fold.lower(fromName) {
 	case "pg_extension", "pg_catalog.pg_extension":
 		cols = pgExtensionColumns
 	case "pg_available_extensions", "pg_catalog.pg_available_extensions":

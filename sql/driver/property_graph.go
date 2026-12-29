@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -464,40 +465,18 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	var v, e *table
 	var indexes graphIndexes
 	tx := c.tx
-	if tx != nil && tx.ddl != nil {
-		eff := tx.effectiveTablesLocked()
-		v, e = eff.get(p.Vertices), eff.get(p.Edges)
-		if v == nil || e == nil {
-			return ErrTableNotFound
-		}
-		if v.isColumnar() || e.isColumnar() {
-			return errors.New("vibedb: session graph needs row-store tables")
-		}
-		var err error
-		indexes, err = p.check(v.meta, e.meta)
-		if err != nil {
-			return err
-		}
-		if indexes.source == "" {
-			return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
-		}
-	} else if compiled != nil && epoch != nil && c.db.layoutEpoch.Load() == epoch {
+	if (tx == nil || tx.ddl == nil) && compiled != nil && epoch != nil && c.db.layoutEpoch.Load() == epoch {
 		v, e, indexes = compiled.vTable, compiled.eTable, compiled.indexes
 	} else {
-		v, e = c.db.tables.get(p.Vertices), c.db.tables.get(p.Edges)
-		if v == nil || e == nil {
-			return ErrTableNotFound
+		tables := c.db.tables
+		if tx != nil && tx.ddl != nil {
+			tables = tx.effectiveTablesLocked()
 		}
-		if v.isColumnar() || e.isColumnar() {
-			return errors.New("vibedb: session graph needs row-store tables")
-		}
+		v, e = tables.get(p.Vertices), tables.get(p.Edges)
 		var err error
-		indexes, err = p.check(v.meta, e.meta)
+		indexes, err = p.checkTables(v, e, false, false)
 		if err != nil {
 			return err
-		}
-		if indexes.source == "" {
-			return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
 		}
 	}
 	if !read {
@@ -514,26 +493,12 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 				tx.markSerializableRead(p.Vertices)
 				tx.markSerializableRead(p.Edges)
 			}
-			vt, et := tx.tables.get(p.Vertices), tx.tables.get(p.Edges)
-			if vt != nil && !vt.truncated {
-				w.vtx, w.vsnap = vt, vt.snapshot
-			} else if vt != nil {
-				w.vtx = vt
-			} else if v.collection != nil {
-				if err := v.collection.SnapshotInto(&w.vertexSnapshot); err != nil {
-					return err
-				}
-				w.vsnap = &w.vertexSnapshot
+			var err error
+			if w.vtx, w.vsnap, err = bindGraphDDLSnapshot(tx.tables.get(p.Vertices), v, &w.vertexSnapshot); err != nil {
+				return err
 			}
-			if et != nil && !et.truncated {
-				w.etx, w.esnap = et, et.snapshot
-			} else if et != nil {
-				w.etx = et
-			} else if e.collection != nil {
-				if err := e.collection.SnapshotInto(&w.edgeSnapshot); err != nil {
-					return err
-				}
-				w.esnap = &w.edgeSnapshot
+			if w.etx, w.esnap, err = bindGraphDDLSnapshot(tx.tables.get(p.Edges), e, &w.edgeSnapshot); err != nil {
+				return err
 			}
 		} else {
 			vt, et := tx.tables.get(p.Vertices), tx.tables.get(p.Edges)
@@ -579,6 +544,22 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	w.graph, w.count, w.indexes = p, uint32(n), indexes
 	w.bindEdgeSnapshot()
 	return nil
+}
+
+func bindGraphDDLSnapshot(txTbl *txTable, tbl *table, ownSnap *durable.Snapshot) (*txTable, *durable.Snapshot, error) {
+	if txTbl != nil {
+		if !txTbl.truncated {
+			return txTbl, txTbl.snapshot, nil
+		}
+		return txTbl, nil, nil
+	}
+	if tbl.collection != nil {
+		if err := tbl.collection.SnapshotInto(ownSnap); err != nil {
+			return nil, nil, err
+		}
+		return nil, ownSnap, nil
+	}
+	return nil, nil, nil
 }
 
 var _ query.GraphCatalog = (*sessionGraphs)(nil)

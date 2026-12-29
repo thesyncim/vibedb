@@ -213,6 +213,37 @@ func (p *fkMutationPlan) isKeyShadowed(tableName, key string) bool {
 	return false
 }
 
+func fkDocMatchesTuple(
+	doc []byte,
+	ptrs []vibejson.CompiledPointer,
+	perm []int,
+	targetTuple []byte,
+	rawBuf [][]byte,
+	tupleBuf []byte,
+) (bool, error) {
+	vals, hasNull, err := extractFKRawValues(doc, ptrs, rawBuf)
+	if err != nil || hasNull {
+		return false, err
+	}
+	tk, ok := appendOrderedTupleFromRaw(tupleBuf, vals, perm)
+	return ok && bytes.Equal(tk, targetTuple), nil
+}
+
+func (p *fkMutationPlan) trackFKSerializableRead(tableName, pkKey string, coarse bool) {
+	if p.tx == nil || p.tx.isolation != IsolationSerializable {
+		return
+	}
+	st := p.tx.tables.get(tableName)
+	if st == nil {
+		return
+	}
+	if coarse {
+		st.serialReadCoarse = true
+		return
+	}
+	p.tx.trackSerializablePointRead(st, pkKey)
+}
+
 // parentTupleExists checks if parentName currently has a live row whose
 // refCols equal rawVals, observing plan edits + tx overlay + snapshot.
 func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, rawVals [][]byte) (bool, error) {
@@ -231,11 +262,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			return false, nil
 		}
 		keyStr := byteview.String(keyBytes)
-		if p.tx != nil && p.tx.isolation == IsolationSerializable {
-			if st := p.tx.tables.get(parentName); st != nil {
-				p.tx.trackSerializablePointRead(st, keyStr)
-			}
-		}
+		p.trackFKSerializableRead(parentName, keyStr, false)
 		if tp := p.tablePlan(parentName); tp != nil {
 			if idx := tp.findEdit(keyBytes); idx >= 0 {
 				return !tp.edits[idx].remove, nil
@@ -257,11 +284,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	}
 
 	// UNIQUE index backing.
-	if p.tx != nil && p.tx.isolation == IsolationSerializable {
-		if st := p.tx.tables.get(parentName); st != nil {
-			st.serialReadCoarse = true
-		}
-	}
+	p.trackFKSerializableRead(parentName, "", true)
 	targetTuple, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
 	if !ok {
 		return false, nil
@@ -273,15 +296,6 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	var docValsBuf [store.MaxIndexColumns][]byte
 	var tupleBuf [128]byte
 
-	docMatches := func(doc []byte) (bool, error) {
-		vals, hasNull, err := extractFKRawValues(doc, refPtrs, docValsBuf[:0])
-		if err != nil || hasNull {
-			return false, err
-		}
-		tk, ok := appendOrderedTupleFromRaw(tupleBuf[:0], vals, perm)
-		return ok && bytes.Equal(tk, targetTuple), nil
-	}
-
 	// 1. Check plan edits first.
 	parentPlan := p.tablePlan(parentName)
 	if parentPlan != nil && len(parentPlan.edits) > 0 {
@@ -290,7 +304,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			if ed.remove {
 				continue
 			}
-			matched, err := docMatches(ed.newDoc)
+			matched, err := fkDocMatchesTuple(ed.newDoc, refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return false, err
 			}
@@ -309,7 +323,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			if parentPlan != nil && parentPlan.findEditString(k) >= 0 {
 				continue
 			}
-			matched, err := docMatches(m.document())
+			matched, err := fkDocMatchesTuple(m.document(), refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return false, err
 			}
@@ -324,7 +338,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			if p.isKeyShadowed(parentName, k) {
 				continue
 			}
-			if found, err := docMatches(doc); err != nil || found {
+			if found, err := fkDocMatchesTuple(doc, refPtrs, perm, targetTuple, docValsBuf[:0], tupleBuf[:0]); err != nil || found {
 				return found, err
 			}
 		}
@@ -412,11 +426,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 			return nil, nil
 		}
 		pkStr := byteview.String(pkBytes)
-		if p.tx != nil && p.tx.isolation == IsolationSerializable {
-			if st := p.tx.tables.get(childName); st != nil {
-				p.tx.trackSerializablePointRead(st, pkStr)
-			}
-		}
+		p.trackFKSerializableRead(childName, pkStr, false)
 		doc, present, err := p.effectiveDoc(childName, pkStr)
 		if err != nil || !present {
 			return nil, err
@@ -428,24 +438,11 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		p.scratch.children = p.appendMatchRow(p.scratch.children, pkBytes, bytes.Clone(doc))
 		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil
 	}
-	if p.tx != nil && p.tx.isolation == IsolationSerializable {
-		if st := p.tx.tables.get(childName); st != nil {
-			st.serialReadCoarse = true
-		}
-	}
+	p.trackFKSerializableRead(childName, "", true)
 
 	var matched []fkMatchedRow
 	var rawBuf [store.MaxIndexColumns][]byte
 	var tupleBuf [128]byte
-
-	docMatches := func(doc []byte) (bool, error) {
-		vals, hasNull, err := extractFKRawValues(doc, childPtrs, rawBuf[:0])
-		if err != nil || hasNull {
-			return false, err
-		}
-		tk, ok := appendOrderedTupleFromRaw(tupleBuf[:0], vals, nil)
-		return ok && bytes.Equal(tk, targetTuple), nil
-	}
 
 	if p.memory != nil {
 		matched, err = p.memoryChildren(ctx, childName, fk, targetTuple, existsOnly)
@@ -479,7 +476,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 			doc = vrtBuf
 		}
 		if !hasIdx {
-			ok, err := docMatches(doc)
+			ok, err := fkDocMatchesTuple(doc, childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
 			if !ok || err != nil {
 				return err
 			}
@@ -492,7 +489,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 	}
 	if snap != nil {
 		if childTable.isColumnar() {
-			err := p.scanColumnarFKChildren(ctx, childName, childTable, snap, fk, parentRawVals, docMatches, existsOnly, &matched)
+			err := p.scanColumnarFKChildren(ctx, childName, childTable, snap, fk, parentRawVals, childPtrs, targetTuple, existsOnly, &matched)
 			if err != nil {
 				return nil, err
 			}
@@ -524,7 +521,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 			if childPlan != nil && childPlan.findEditString(k) >= 0 {
 				continue
 			}
-			ok, err := docMatches(m.document())
+			ok, err := fkDocMatchesTuple(m.document(), childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return nil, err
 			}
@@ -544,7 +541,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 			if ed.remove {
 				continue
 			}
-			ok, err := docMatches(ed.newDoc)
+			ok, err := fkDocMatchesTuple(ed.newDoc, childPtrs, nil, targetTuple, rawBuf[:0], tupleBuf[:0])
 			if err != nil {
 				return nil, err
 			}

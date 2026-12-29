@@ -121,6 +121,39 @@ func (plan *insertSelectPlan) rowDocument(
 	return cell.Payload(), rowDocBuf, nil
 }
 
+func (plan *insertSelectPlan) prepareRowDocument(
+	insert *sqlast.InsertStmt,
+	cursor *query.Cursor,
+	rowDocBuf []byte,
+	row int,
+	meta *tableMeta,
+	maxBytes int,
+	env ExprEnv,
+) (document, nextBuf []byte, err error) {
+	document, nextBuf, err = plan.rowDocument(insert, cursor, rowDocBuf, row, maxBytes)
+	if err != nil {
+		return nil, nextBuf, err
+	}
+	document, err = applyColumnDefaultsAndIdentity(document, meta, maxBytes, insert.Overriding, env)
+	return document, nextBuf, err
+}
+
+func checkInsertSelectBatchBytes(keyLen, docLen, curBytes, maxBytes int, tableName string, inTx bool) error {
+	if keyLen <= maxBytes-curBytes && docLen <= maxBytes-curBytes-keyLen {
+		return nil
+	}
+	if inTx {
+		return fmt.Errorf(
+			"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
+			ErrTransactionTooLarge, maxBytes, tableName, durable.ErrBatchTooLarge,
+		)
+	}
+	return fmt.Errorf(
+		"vibedb: INSERT SELECT exceeds the %d-byte durable batch limit: %w",
+		maxBytes, durable.ErrBatchTooLarge,
+	)
+}
+
 const insertSelectIntermediateResource = "INSERT SELECT source, atomic staging, and RETURNING"
 
 type insertSelectIntermediateBudget struct {
@@ -128,19 +161,23 @@ type insertSelectIntermediateBudget struct {
 	used  int64
 }
 
+func normalizeIntermediateBudget(limit int64) (int64, error) {
+	if limit < -1 {
+		return 0, fmt.Errorf("query: IntermediateBytes must be -1, zero, or positive, got %d", limit)
+	}
+	if limit == 0 {
+		return query.DefaultIntermediateBytes, nil
+	}
+	return limit, nil
+}
+
 func newInsertSelectIntermediateBudget(
 	options query.ExecOptions,
 	sourceBytes int64,
 ) (insertSelectIntermediateBudget, error) {
-	limit := options.IntermediateBytes
-	switch {
-	case limit < -1:
-		return insertSelectIntermediateBudget{}, fmt.Errorf(
-			"query: IntermediateBytes must be -1, zero, or positive, got %d",
-			limit,
-		)
-	case limit == 0:
-		limit = query.DefaultIntermediateBytes
+	limit, err := normalizeIntermediateBudget(options.IntermediateBytes)
+	if err != nil {
+		return insertSelectIntermediateBudget{}, err
 	}
 	budget := insertSelectIntermediateBudget{limit: limit}
 	if err := budget.admit(sourceBytes); err != nil {
@@ -347,12 +384,8 @@ func (c *conn) insertSelectLocked(
 			}
 		}
 		var document []byte
-		document, rowDocBuf, err = source.rowDocument(tree, &cursor, rowDocBuf, row, limits.MaxDocumentBytes)
-		if err != nil {
-			return nil, err
-		}
-		document, err = applyColumnDefaultsAndIdentity(
-			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(),
+		document, rowDocBuf, err = source.prepareRowDocument(
+			tree, &cursor, rowDocBuf, row, t.meta, limits.MaxDocumentBytes, c.exprEnv(),
 		)
 		if err != nil {
 			return nil, err
@@ -387,12 +420,8 @@ func (c *conn) insertSelectLocked(
 				limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
 			)
 		}
-		if len(key) > limits.MaxBatchBytes-stagedBytes ||
-			len(document) > limits.MaxBatchBytes-stagedBytes-len(key) {
-			return nil, fmt.Errorf(
-				"vibedb: INSERT SELECT exceeds the %d-byte durable batch limit: %w",
-				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-			)
+		if err := checkInsertSelectBatchBytes(len(key), len(document), stagedBytes, limits.MaxBatchBytes, tree.Table, false); err != nil {
+			return nil, err
 		}
 		if err := intermediate.admit(insertSelectStagedRowBytesFor(
 			document, key, c.insertTape,
@@ -676,12 +705,8 @@ func (t *tx) stageInsertSelect(
 			}
 		}
 		var document []byte
-		document, rowDocBuf, err = plan.rowDocument(insert, &cursor, rowDocBuf, row, state.limits.MaxDocumentBytes)
-		if err != nil {
-			return dst, err
-		}
-		document, err = applyColumnDefaultsAndIdentity(
-			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(),
+		document, rowDocBuf, err = plan.prepareRowDocument(
+			insert, &cursor, rowDocBuf, row, txTableMeta, state.limits.MaxDocumentBytes, c.exprEnv(),
 		)
 		if err != nil {
 			return dst, err
@@ -736,13 +761,8 @@ func (t *tx) stageInsertSelect(
 				state.limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
 			)
 		}
-		if len(key) > state.limits.MaxBatchBytes-nextBytes ||
-			len(document) > state.limits.MaxBatchBytes-nextBytes-len(key) {
-			return dst, fmt.Errorf(
-				"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
-				ErrTransactionTooLarge, state.limits.MaxBatchBytes,
-				insert.Table, durable.ErrBatchTooLarge,
-			)
+		if err := checkInsertSelectBatchBytes(len(key), len(document), nextBytes, state.limits.MaxBatchBytes, insert.Table, true); err != nil {
+			return dst, err
 		}
 		if err := intermediate.admit(insertSelectStagedRowBytesFor(
 			document, key, state.validationTape,

@@ -331,6 +331,11 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			return err
 		}
 	}
+	w.updateKeyBounds(keyArena, keyOffs, rows)
+	return w.stageBatch(keyArena, docArena, keyOffs, docOffs, holeLens, trackHoles, rows)
+}
+
+func (w *CopyBulkWriter) updateKeyBounds(keyArena []byte, keyOffs []uint32, rows int) {
 	for r := range rows {
 		kb := keyArena[keyOffs[r]:keyOffs[r+1]]
 		if !w.hasMaxKey {
@@ -343,7 +348,6 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			w.maxKey = append(w.maxKey[:0], kb...)
 		}
 	}
-	return w.stageBatch(keyArena, docArena, keyOffs, docOffs, holeLens, trackHoles, rows)
 }
 
 // Close releases temporary scratch buffers retained on w.

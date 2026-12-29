@@ -28,33 +28,32 @@ func canonicalVirtualCatalogTable(name string) string {
 	if c0 != 'p' && c0 != 'i' {
 		return ""
 	}
+	var fold foldBuffer
 	if c0 == 'i' {
 		if !hasPrefixFoldASCII(name, "information_schema.") {
 			return ""
 		}
-		rest := name[len("information_schema."):]
-		switch {
-		case eqFoldASCII(rest, "tables"):
+		switch fold.lower(name[len("information_schema."):]) {
+		case "tables":
 			return "information_schema.tables"
-		case eqFoldASCII(rest, "columns"):
+		case "columns":
 			return "information_schema.columns"
-		case eqFoldASCII(rest, "views"):
+		case "views":
 			return "information_schema.views"
-		case eqFoldASCII(rest, "table_constraints"):
+		case "table_constraints":
 			return "information_schema.table_constraints"
-		case eqFoldASCII(rest, "key_column_usage"):
+		case "key_column_usage":
 			return "information_schema.key_column_usage"
-		case eqFoldASCII(rest, "referential_constraints"):
+		case "referential_constraints":
 			return "information_schema.referential_constraints"
-		case eqFoldASCII(rest, "constraint_column_usage"):
+		case "constraint_column_usage":
 			return "information_schema.constraint_column_usage"
-		case eqFoldASCII(rest, "sequences"):
+		case "sequences":
 			return "information_schema.sequences"
-		case eqFoldASCII(rest, "schemata"):
+		case "schemata":
 			return "information_schema.schemata"
-		default:
-			return ""
 		}
+		return ""
 	}
 	rest := name
 	if hasPrefixFoldASCII(name, "pg_catalog.") {
@@ -66,7 +65,6 @@ func canonicalVirtualCatalogTable(name string) string {
 	if !hasPrefixFoldASCII(rest, "pg_") {
 		return ""
 	}
-	var fold foldBuffer
 	switch fold.lower(rest[3:]) {
 	case "namespace":
 		return "pg_namespace"
@@ -108,9 +106,8 @@ func canonicalVirtualCatalogTable(name string) string {
 		return "pg_extension"
 	case "available_extensions":
 		return "pg_available_extensions"
-	default:
-		return ""
 	}
+	return ""
 }
 
 func isVirtualCatalogTable(name string) bool {
@@ -379,11 +376,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		tableIdx: bytemap.NewTable[uint32](d.tables.len()),
 	}
 
-	tableNames := make([]string, 0, d.tables.len())
-	for name := range d.tables.all {
-		tableNames = append(tableNames, name)
-	}
-	slices.Sort(tableNames)
+	tableNames := sortedNameTableKeys(d.tables)
 
 	snap.tables = make([]pgCatalogTableSnap, 0, len(tableNames))
 	var pkSet bytemap.Set
@@ -422,11 +415,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	}
 	snap.indexTables()
 
-	viewNames := make([]string, 0, d.catalog.Views.len())
-	for name := range d.catalog.Views.all {
-		viewNames = append(viewNames, name)
-	}
-	slices.Sort(viewNames)
+	viewNames := sortedNameTableKeys(d.catalog.Views)
 	snap.views = make([]pgCatalogViewSnap, 0, len(viewNames))
 	for _, name := range viewNames {
 		vm := d.catalog.Views.get(name)
@@ -442,11 +431,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 
 	snap.propertyGraphs = pgPropertyGraphRows(d.catalog.PropertyGraphs, snap.oids)
 
-	seqNames := make([]string, 0, d.catalog.Sequences.len())
-	for name := range d.catalog.Sequences.all {
-		seqNames = append(seqNames, name)
-	}
-	slices.Sort(seqNames)
+	seqNames := sortedNameTableKeys(d.catalog.Sequences)
 	snap.sequences = make([]pgCatalogSeqSnap, 0, len(seqNames))
 	seqSnap := d.seqSnap.Load()
 	for _, name := range seqNames {
@@ -537,12 +522,66 @@ func buildPGCatalogTableSnap(
 	}
 }
 
+func sortedNameTableKeys[T any](nt *nameTable[T]) []string {
+	if nt == nil || nt.len() == 0 {
+		return nil
+	}
+	names := make([]string, 0, nt.len())
+	for name := range nt.all {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 func columnNameFromPointer(ptr string) string {
 	trimmed := strings.TrimPrefix(ptr, "/")
 	if !strings.Contains(trimmed, "~") {
 		return trimmed
 	}
 	return strings.ReplaceAll(strings.ReplaceAll(trimmed, "~1", "/"), "~0", "~")
+}
+
+func columnNamesFromPointers(ptrs []string) []string {
+	cols := make([]string, len(ptrs))
+	for i, ptr := range ptrs {
+		cols[i] = columnNameFromPointer(ptr)
+	}
+	return cols
+}
+
+func formatPGIndexDef(tableName, indexName string, unique bool, method string, ptrs []string) string {
+	prefix := "CREATE INDEX"
+	if unique {
+		prefix = "CREATE UNIQUE INDEX"
+	}
+	using := ""
+	if method != "" {
+		using = " USING " + method
+	}
+	return prefix + " " + indexName + " ON public." + tableName + using + " (" + strings.Join(columnNamesFromPointers(ptrs), ", ") + ")"
+}
+
+func appendPGCatalogJSONBCol(
+	cols []pgCatalogColSnap,
+	colByPtr *bytemap.Table[int64],
+	seenPtr *bytemap.Set,
+	name, ptr string,
+	notNull bool,
+) []pgCatalogColSnap {
+	if !seenPtr.AddString(ptr) {
+		return cols
+	}
+	attnum := int64(len(cols) + 1)
+	cols = append(cols, pgCatalogColSnap{
+		attnum:  attnum,
+		name:    name,
+		pointer: ptr,
+		pgType:  pgBuiltinTypes[18], // jsonb
+		notNull: notNull,
+	})
+	colByPtr.PutString(ptr, attnum)
+	return cols
 }
 
 func appendPGCatalogJSONBCols(
@@ -553,18 +592,7 @@ func appendPGCatalogJSONBCols(
 	notNull bool,
 ) []pgCatalogColSnap {
 	for _, ptr := range paths {
-		if !seenPtr.AddString(ptr) {
-			continue
-		}
-		attnum := int64(len(cols) + 1)
-		cols = append(cols, pgCatalogColSnap{
-			attnum:  attnum,
-			name:    columnNameFromPointer(ptr),
-			pointer: ptr,
-			pgType:  pgBuiltinTypes[18], // jsonb
-			notNull: notNull,
-		})
-		colByPtr.PutString(ptr, attnum)
+		cols = appendPGCatalogJSONBCol(cols, colByPtr, seenPtr, columnNameFromPointer(ptr), ptr, notNull)
 	}
 	return cols
 }

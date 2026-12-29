@@ -559,18 +559,13 @@ func (p *fkMutationPlan) propagateDelete(
 					return err
 				}
 			}
-		case fkActionSetNull:
+		case fkActionSetNull, fkActionSetDefault:
 			var nullBuf [store.MaxIndexColumns][]byte
-			nullVals := fkNullValues(&nullBuf, len(ref.fk.Columns))
-			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{{children: children, newRawVals: nullVals}}, depth+1); err != nil {
-				return err
-			}
-		case fkActionSetDefault:
-			defVals, err := p.resolveFKActionDefaults(ref)
+			targetVals, err := p.fkActionTargetValues(ref, ref.fk.OnDelete, &nullBuf)
 			if err != nil {
 				return err
 			}
-			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{{children: children, newRawVals: defVals}}, depth+1); err != nil {
+			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{{children: children, newRawVals: targetVals}}, depth+1); err != nil {
 				return err
 			}
 		}
@@ -671,16 +666,13 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 					}
 				}
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
-			case fkActionSetNull:
+			case fkActionSetNull, fkActionSetDefault:
 				var nullBuf [store.MaxIndexColumns][]byte
-				nullVals := fkNullValues(&nullBuf, len(ref.fk.Columns))
-				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: nullVals})
-			case fkActionSetDefault:
-				defVals, err := p.resolveFKActionDefaults(ref)
+				targetVals, err := p.fkActionTargetValues(ref, ref.fk.OnUpdate, &nullBuf)
 				if err != nil {
 					return err
 				}
-				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: defVals})
+				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
 			}
 		}
 		if len(groups) > 0 {
@@ -778,30 +770,22 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			var newKeyOff, newKeyLen uint32
 			changed := false
 			if p.memory == nil || !p.memory.tables.get(childName).syntheticPK {
+				var keyBytes []byte
 				if len(childTable.primaries) <= 1 {
 					var keyBuf [128]byte
-					keyBytes, _, keyErr := appendDocumentKey(keyBuf[:0], patched, childTable.meta.PrimaryKey, childTable.primary, limits.MaxKeyBytes)
+					var keyErr error
+					keyBytes, _, keyErr = appendDocumentKey(keyBuf[:0], patched, childTable.meta.PrimaryKey, childTable.primary, limits.MaxKeyBytes)
 					if keyErr != nil {
 						return keyErr
-					}
-					if !bytes.Equal(keyBytes, childKey) {
-						changed = true
-						newKeyOff = uint32(len(p.scratch.matchKeys))
-						newKeyLen = uint32(len(keyBytes))
-						p.scratch.matchKeys = append(p.scratch.matchKeys, keyBytes...)
 					}
 				} else {
 					keyStr, keyErr := childTable.documentKey(patched, limits.MaxKeyBytes)
 					if keyErr != nil {
 						return keyErr
 					}
-					if keyStr != byteview.String(childKey) {
-						changed = true
-						newKeyOff = uint32(len(p.scratch.matchKeys))
-						newKeyLen = uint32(len(keyStr))
-						p.scratch.matchKeys = append(p.scratch.matchKeys, keyStr...)
-					}
+					keyBytes = byteview.Bytes(keyStr)
 				}
+				newKeyOff, newKeyLen, changed = p.appendChangedKey(childKey, keyBytes)
 			}
 			planned = append(planned, plannedChildWrite{
 				oldKeyOff: child.keyOff,
@@ -850,6 +834,23 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 		nextUpdates = append(nextUpdates, fkRowUpdate{oldDoc: w.curDoc, newDoc: w.patched})
 	}
 	return p.propagateUpdateBatch(ctx, childName, nextUpdates, depth)
+}
+
+func (p *fkMutationPlan) appendChangedKey(oldKey, newKey []byte) (off, length uint32, changed bool) {
+	if bytes.Equal(newKey, oldKey) {
+		return 0, 0, false
+	}
+	off = uint32(len(p.scratch.matchKeys))
+	length = uint32(len(newKey))
+	p.scratch.matchKeys = append(p.scratch.matchKeys, newKey...)
+	return off, length, true
+}
+
+func (p *fkMutationPlan) fkActionTargetValues(ref referencingFK, action string, nullBuf *[store.MaxIndexColumns][]byte) ([][]byte, error) {
+	if action == fkActionSetNull {
+		return fkNullValues(nullBuf, len(ref.fk.Columns)), nil
+	}
+	return p.resolveFKActionDefaults(ref)
 }
 
 func fkNullValues(buf *[store.MaxIndexColumns][]byte, n int) [][]byte {

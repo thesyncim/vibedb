@@ -126,13 +126,25 @@ func (s *Session) CheckTablePrivilege(ctx context.Context, table string, priv sq
 	return s.conn.db.checkRolePrivilege(s.conn.activeRole, table, uint8(priv))
 }
 
+func roleInfoOID(r RoleInfo, oids *pgCatalogOIDAllocator) int64 {
+	if r.OID != 0 {
+		return r.OID
+	}
+	return oids.oidFor("role:" + r.Name)
+}
+
+func cmpRoleInfoName(a, b RoleInfo) int {
+	return strings.Compare(a.Name, b.Name)
+}
+
+func cmpRoleInfoToName(r RoleInfo, target string) int {
+	return strings.Compare(r.Name, target)
+}
+
 func populatePGRoles(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, r := range snap.roles {
-		oid := r.OID
-		if oid == 0 {
-			oid = snap.oids.oidFor("role:" + r.Name)
-		}
+		oid := roleInfoOID(r, snap.oids)
 		w := newPGJSONBuilder(buf[:0])
 		w = w.RawUnchecked(`{"oid":`).Int(oid).
 			RawUnchecked(`,"rolname":`).String(r.Name).
@@ -145,11 +157,7 @@ func populatePGRoles(col *store.Table, snap *pgCatalogSnapshot) error {
 			RawUnchecked(`,"rolbypassrls":`).Bool(r.BypassRLS).
 			RawUnchecked(`,"rolconnlimit":`).Int(int64(r.ConnLimit)).
 			RawUnchecked(`,"rolpassword":"********","rolvaliduntil":`)
-		if r.ValidUntil != "" {
-			w = w.String(r.ValidUntil)
-		} else {
-			w = w.RawUnchecked("null")
-		}
+		w = appendOptionalStringJSON(w, r.ValidUntil, r.ValidUntil != "")
 		w = w.RawByteUnchecked('}')
 		buf = w.Bytes()
 		if err := putCatalogRow(col, i+1, buf); err != nil {
@@ -163,36 +171,26 @@ func populatePGAuthMembers(col *store.Table, snap *pgCatalogSnapshot) error {
 	if len(snap.roles) == 0 {
 		return nil
 	}
-	roleOID := func(r RoleInfo) int64 {
-		if r.OID != 0 {
-			return r.OID
-		}
-		return snap.oids.oidFor("role:" + r.Name)
-	}
-	sorted := slices.IsSortedFunc(snap.roles, func(a, b RoleInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	sorted := slices.IsSortedFunc(snap.roles, cmpRoleInfoName)
 	var oidByName bytemap.Table[int64]
 	if !sorted {
 		oidByName.Reserve(len(snap.roles))
 		for _, r := range snap.roles {
-			oidByName.PutString(r.Name, roleOID(r))
+			oidByName.PutString(r.Name, roleInfoOID(r, snap.oids))
 		}
 	}
 	var buf []byte
 	seq := 0
 	for _, member := range snap.roles {
-		memberOID := roleOID(member)
+		memberOID := roleInfoOID(member, snap.oids)
 		parents := slices.Clone(member.MemberOf)
 		slices.Sort(parents)
 		for _, parent := range parents {
 			var parentOID int64
 			var ok bool
 			if sorted {
-				if idx, found := slices.BinarySearchFunc(snap.roles, parent, func(r RoleInfo, target string) int {
-					return strings.Compare(r.Name, target)
-				}); found {
-					parentOID = roleOID(snap.roles[idx])
+				if idx, found := slices.BinarySearchFunc(snap.roles, parent, cmpRoleInfoToName); found {
+					parentOID = roleInfoOID(snap.roles[idx], snap.oids)
 					ok = true
 				}
 			} else {
@@ -240,7 +238,7 @@ func assignSortedRoleOIDs(roles []RoleInfo, oids *pgCatalogOIDAllocator) []RoleI
 		return nil
 	}
 	sorted := slices.Clone(roles)
-	slices.SortFunc(sorted, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(sorted, cmpRoleInfoName)
 	for i := range sorted {
 		if sorted[i].OID == 0 {
 			sorted[i].OID = oids.oidFor("role:" + sorted[i].Name)
@@ -283,14 +281,22 @@ func (snap *pgCatalogSnapshot) populateVirtualCatalogDB(depNames []string) (*sto
 // `SELECT * FROM [pg_catalog.]pg_auth_members` (including `alias.*`) into the
 // canonical PostgreSQL column projection so clients receive typed SQL columns
 // instead of a single raw JSON document column.
-func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
+func singleFromRelationName(tree *sqlast.SelectStmt) (string, bool) {
 	if tree == nil || tree.With != nil || tree.Set != nil ||
 		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
+		return "", false
+	}
+	return tree.From[0].Name, true
+}
+
+func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
+	fromName, ok := singleFromRelationName(tree)
+	if !ok {
 		return text, false
 	}
 	var cols []string
 	var fold foldBuffer
-	switch fold.lower(tree.From[0].Name) {
+	switch fold.lower(fromName) {
 	case "pg_roles", "pg_catalog.pg_roles":
 		cols = pgRolesColumns
 	case "pg_auth_members", "pg_catalog.pg_auth_members":
